@@ -4,8 +4,12 @@
 //! `READY=1` means local startup only (SEAM-19 §3.5 L547; INV-DEP-31 keeps management and data readiness apart): the
 //! configuration is valid, every `<mount>/nv-stx/` pool root exists (0700, SEAM-04 §3.4), and both local listeners
 //! are bound and listening. Pool provisioning proper (`POOL.desc`, `LOCK`, segments) is CP-014's, with the data path. No
-//! metadata connection is made yet. Until the nvrpc/1 acceptor (D9-1b), an accepted connection is closed at once with
-//! no bytes: fail closed, never a fake `HELLO_ACK` (XO D2).
+//! metadata connection is made yet.
+//!
+//! `rpc.sock` (SEAM-12 0x0021) is opened through the shared SEQPACKET helper (`nv_stx_transport::local_ipc::seqpacket`,
+//! D9-1b). In a `bed-file-identity` build its connections go to the nvrpc/1 acceptor ([`crate::acceptor`]), after storage
+//! verified its own bed identity before READY; a production build has no identity source yet, so an accepted connection
+//! is closed at once with no bytes: fail closed, never a fake `HELLO_ACK` (XO D2).
 
 use std::io;
 use std::os::fd::{AsFd, OwnedFd};
@@ -17,6 +21,7 @@ use std::time::Duration;
 
 use nv_stx_runtime::notify::{Notifier, spawn_watchdog, watchdog_interval};
 use nv_stx_runtime::service::{ShutdownSignals, SignalEvent};
+use nv_stx_transport::local_ipc::seqpacket::SeqpacketListener;
 use rustix::fs::{FlockOperation, Mode, OFlags};
 use rustix::io::Errno;
 use rustix::net::{AddressFamily, SocketAddrUnix, SocketFlags, SocketType};
@@ -97,37 +102,46 @@ pub(crate) fn prepare_pools(cfg: &StorageConfig) -> Result<(), StartError> {
     Ok(())
 }
 
-/// A bound local listener, and the identity of the socket file it bound (so the stop unlinks only its own file).
-pub(crate) struct LocalListener {
-    fd: Arc<OwnedFd>,
+/// The identity of a bound socket file (so the stop unlinks only its own file).
+pub(crate) struct SocketFile {
     path: PathBuf,
     dev: u64,
     ino: u64,
 }
 
-/// One accept thread per listener. tokio's `AsyncFd::new` is deprecated as unsound and its replacement is `unsafe`,
-/// which this crate forbids; a thread that polls with a 200 ms timeout and checks `stop` is safe and bounded.
-struct Acceptor {
+/// A bound local stream listener (`payload.sock`) and its socket file.
+pub(crate) struct LocalListener {
+    fd: Arc<OwnedFd>,
+    file: SocketFile,
+}
+
+/// One accept thread per listener that closes what it accepts. tokio's `AsyncFd::new` is deprecated as unsound and its
+/// replacement is `unsafe`, which this crate forbids; a thread that polls with a 200 ms timeout and checks `stop` is
+/// safe and bounded.
+struct CloseAcceptor {
     stop: Arc<AtomicBool>,
     thread: Option<std::thread::JoinHandle<()>>,
 }
 
-impl Acceptor {
-    fn spawn(which: &'static str, fd: Arc<OwnedFd>) -> Result<Self, StartError> {
+impl CloseAcceptor {
+    fn spawn<F: AsFd + Send + Sync + 'static>(
+        which: &'static str,
+        fd: Arc<F>,
+    ) -> Result<Self, StartError> {
         let stop = Arc::new(AtomicBool::new(false));
         let flag = Arc::clone(&stop);
         let thread = std::thread::Builder::new()
             .name(format!("storage-{which}-accept"))
-            .spawn(move || accept_loop(which, &fd, &flag))
+            .spawn(move || accept_loop(which, &*fd, &flag))
             .map_err(|e| internal("accept thread", e))?;
-        Ok(Acceptor {
+        Ok(CloseAcceptor {
             stop,
             thread: Some(thread),
         })
     }
 }
 
-impl Drop for Acceptor {
+impl Drop for CloseAcceptor {
     fn drop(&mut self) {
         self.stop.store(true, Ordering::Relaxed);
         if let Some(t) = self.thread.take() {
@@ -137,7 +151,7 @@ impl Drop for Acceptor {
 }
 
 /// Accepts each connection and closes it at once with no bytes (XO D2: never a fake `HELLO_ACK`, never a frame read).
-fn accept_loop(which: &str, fd: &OwnedFd, stop: &AtomicBool) {
+fn accept_loop<F: AsFd>(which: &str, fd: &F, stop: &AtomicBool) {
     use rustix::event::{PollFd, PollFlags, Timespec};
     let timeout = Timespec {
         tv_sec: 0,
@@ -159,7 +173,7 @@ fn accept_loop(which: &str, fd: &OwnedFd, stop: &AtomicBool) {
                 drop(conn);
                 tracing::debug!(
                     socket = which,
-                    "connection closed: no nvrpc/1 acceptor yet (D9-1a)"
+                    "connection closed: no acceptor in this build (D9-1a)"
                 );
             }
             Err(Errno::AGAIN | Errno::INTR | Errno::CONNABORTED) => {}
@@ -172,7 +186,16 @@ fn accept_loop(which: &str, fd: &OwnedFd, stop: &AtomicBool) {
     }
 }
 
-impl LocalListener {
+impl SocketFile {
+    fn of(path: &Path) -> Result<Self, StartError> {
+        let md = std::fs::symlink_metadata(path).map_err(|e| internal("socket file", e))?;
+        Ok(SocketFile {
+            path: path.to_path_buf(),
+            dev: md.dev(),
+            ino: md.ino(),
+        })
+    }
+
     /// Removes the socket file, but only if it is still the one this listener bound.
     fn unlink(&self) {
         if let Ok(md) = std::fs::symlink_metadata(&self.path)
@@ -219,6 +242,40 @@ fn live(path: &Path, kind: LocalKind) -> Result<bool, StartError> {
 /// not exist yet; it moves into the `Binder` when P4b lands.
 pub(crate) fn bind_local(path: &Path, kind: LocalKind) -> Result<LocalListener, StartError> {
     // SEAM-12 INV-NET-05: the 0x0021/0x0022 rows only; interim service-local bind until P4b's Binder (XO D3)
+    clear_stale(path, kind)?;
+    let fd = rustix::net::socket_with(
+        AddressFamily::UNIX,
+        socket_type(kind),
+        SocketFlags::CLOEXEC | SocketFlags::NONBLOCK,
+        None,
+    )
+    .map_err(|e| internal("socket", e))?;
+    let addr = SocketAddrUnix::new(path).map_err(|e| internal("socket path", e))?;
+    rustix::net::bind(&fd, &addr).map_err(|e| internal(&format!("bind {}", path.display()), e))?;
+    std::fs::set_permissions(path, std::fs::Permissions::from_mode(0o660))
+        .map_err(|e| internal("socket mode", e))?;
+    rustix::net::listen(&fd, 128).map_err(|e| internal("listen", e))?;
+    Ok(LocalListener {
+        fd: Arc::new(fd),
+        file: SocketFile::of(path)?,
+    })
+}
+
+/// Step 6, `rpc.sock` (0x0021): the shared SEQPACKET helper (#569) binds it, mode 0660, `CLOEXEC`, listening, after
+/// D9-1a's stale-socket judgement (the helper refuses an existing path and never removes one). Non-blocking, so its
+/// accept thread can watch the stop flag.
+pub(crate) fn bind_rpc(path: &Path) -> Result<(Arc<SeqpacketListener>, SocketFile), StartError> {
+    // SEAM-12 INV-NET-05: the 0x0021 row only; interim service-local bind until P4b's Binder (XO D3)
+    clear_stale(path, STORAGE_RPC_KIND)?;
+    let l = SeqpacketListener::bind(path, 0o660)
+        .map_err(|e| internal(&format!("bind {}", path.display()), e))?;
+    rustix::io::ioctl_fionbio(l.as_fd(), true).map_err(|e| internal("rpc.sock non-blocking", e))?;
+    Ok((Arc::new(l), SocketFile::of(path)?))
+}
+
+/// D9-1a's stale-socket judgement: an absent path is fine; a socket nothing accepts on is removed; a live socket or a
+/// non-socket refuses the start (never stolen).
+fn clear_stale(path: &Path, kind: LocalKind) -> Result<(), StartError> {
     match std::fs::symlink_metadata(path) {
         Err(e) if e.kind() == io::ErrorKind::NotFound => {}
         Ok(md) if md.file_type().is_socket() => {
@@ -239,25 +296,7 @@ pub(crate) fn bind_local(path: &Path, kind: LocalKind) -> Result<LocalListener, 
         }
         Err(e) => return Err(internal(&format!("{}", path.display()), e)),
     }
-    let fd = rustix::net::socket_with(
-        AddressFamily::UNIX,
-        socket_type(kind),
-        SocketFlags::CLOEXEC | SocketFlags::NONBLOCK,
-        None,
-    )
-    .map_err(|e| internal("socket", e))?;
-    let addr = SocketAddrUnix::new(path).map_err(|e| internal("socket path", e))?;
-    rustix::net::bind(&fd, &addr).map_err(|e| internal(&format!("bind {}", path.display()), e))?;
-    std::fs::set_permissions(path, std::fs::Permissions::from_mode(0o660))
-        .map_err(|e| internal("socket mode", e))?;
-    rustix::net::listen(&fd, 128).map_err(|e| internal("listen", e))?;
-    let md = std::fs::symlink_metadata(path).map_err(|e| internal("socket file", e))?;
-    Ok(LocalListener {
-        fd: Arc::new(fd),
-        path: path.to_path_buf(),
-        dev: md.dev(),
-        ino: md.ino(),
-    })
+    Ok(())
 }
 
 /// `<runtime_dir>/storage/`: created 0750 only when absent (the bed); an existing one is never chmodded or chowned,
@@ -340,11 +379,16 @@ async fn start_and_serve(cfg: &StorageConfig) -> Result<(), StartError> {
     let mut signals = ShutdownSignals::install().map_err(|e| internal("signals", e))?;
     // a malformed NOTIFY_SOCKET refuses the start here, before any pool or socket file is written (step 7 uses it)
     let notifier = Notifier::from_env().map_err(|e| internal("NOTIFY_SOCKET", e))?;
+    // D9-1b plan §2 (bed build): storage's own identity is loaded and verified before any pool or socket file is
+    // written, so a refusal (exit 78) leaves nothing behind and never reports READY
+    #[cfg(feature = "bed-file-identity")]
+    let ident = crate::acceptor::BedIdentity::load(&cfg.identity)
+        .map_err(|e| StartError::Config(format!("bed identity refused: {e}")))?;
     // step 5
     prepare_pools(cfg)?;
     // step 6
     let _lock = storage_runtime_dir(cfg)?;
-    let rpc = bind_local(&cfg.rpc_socket(), STORAGE_RPC_KIND)?;
+    let (rpc_listener, rpc) = bind_rpc(&cfg.rpc_socket())?;
     let payload = match bind_local(&cfg.payload_socket(), STORAGE_PAYLOAD_KIND) {
         Ok(l) => l,
         Err(e) => {
@@ -352,15 +396,26 @@ async fn start_and_serve(cfg: &StorageConfig) -> Result<(), StartError> {
             return Err(e);
         }
     };
-    // the accept threads run before READY, so a peer that connects at READY is served (closed, XO D2)
+    // the accept threads run before READY, so a peer that connects at READY is served
+    #[cfg(feature = "bed-file-identity")]
+    let rpc_acceptor =
+        crate::acceptor::ProcessCtx::new(ident, &cfg.rpc_socket(), cfg.topology.clone())
+            .map_err(|e| internal("nvrpc/1 acceptor", e))
+            .and_then(|ctx| {
+                crate::acceptor::Acceptor::spawn(rpc_listener, Arc::new(ctx))
+                    .map_err(|e| internal("nvrpc/1 acceptor", e))
+            });
+    // a production build has no identity source yet: accept and close (XO D2, fail closed)
+    #[cfg(not(feature = "bed-file-identity"))]
+    let rpc_acceptor = CloseAcceptor::spawn("rpc", rpc_listener);
     let acceptors = match (
-        Acceptor::spawn("rpc", Arc::clone(&rpc.fd)),
-        Acceptor::spawn("payload", Arc::clone(&payload.fd)),
+        rpc_acceptor,
+        CloseAcceptor::spawn("payload", Arc::clone(&payload.fd)),
     ) {
-        (Ok(a), Ok(b)) => [a, b],
+        (Ok(a), Ok(b)) => (a, b),
         (Err(e), _) | (_, Err(e)) => {
             rpc.unlink();
-            payload.unlink();
+            payload.file.unlink();
             return Err(e);
         }
     };
@@ -382,13 +437,17 @@ async fn start_and_serve(cfg: &StorageConfig) -> Result<(), StartError> {
         None => None,
     };
     if let Err(e) = notifier.ready() {
+        drop(acceptors);
         rpc.unlink();
-        payload.unlink();
+        payload.file.unlink();
         return Err(internal("READY=1", e));
     }
     // a READY storage that serves nothing must say so (plan §9.1 M9)
-    let _ = notifier.status("local startup only: no nvrpc/1 acceptor yet (D9-1a)");
-    tracing::info!(rpc = %rpc.path.display(), payload = %payload.path.display(), "ready (local startup)");
+    #[cfg(feature = "bed-file-identity")]
+    let _ = notifier.status("bed nvrpc/1 acceptor (no method served before D9-1)");
+    #[cfg(not(feature = "bed-file-identity"))]
+    let _ = notifier.status("local startup only: no nvrpc/1 acceptor in this build (D9-1a)");
+    tracing::info!(rpc = %rpc.path.display(), payload = %payload.file.path.display(), "ready (local startup)");
     // step 8
     let mut tick = tokio::time::interval(Duration::from_secs(1));
     loop {
@@ -406,10 +465,11 @@ async fn start_and_serve(cfg: &StorageConfig) -> Result<(), StartError> {
             }
         }
     }
-    // step 9: STOPPING=1, stop accepting, then remove only our own socket files
+    // step 9: STOPPING=1, stop accepting (a Ready nvrpc/1 session gets its GOAWAY within one poll slice, plan §3
+    // step 8), then remove only our own socket files
     let _ = notifier.stopping();
     drop(acceptors);
     rpc.unlink();
-    payload.unlink();
+    payload.file.unlink();
     Ok(())
 }

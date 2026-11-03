@@ -24,8 +24,10 @@ provider-fabric = ["dep:nv-stx-fabric-transport"]
 # accepts the `identity.files` table of its config only in a build with this feature. SEAM-19 §3.10: a development
 # posture is never a configuration key, so a production build refuses the table as an unknown key (exit 78). It carries
 # service and meta-plane identity paths only, never an S3 credential source (D9-1a plan Q1). In no other feature set;
-# never in `default` or `generic`.
-bed-file-identity = []
+# never in `default` or `generic`. D9-1b (SEAM-13 0.23 §3.15a): it enables nv-stx-identity's `bed-files` (the signers
+# decoder and `Pkcs8KeyStore`), which the bed's nvrpc/1 acceptor on rpc.sock uses; a production build has neither and
+# keeps D9-1a's accept-and-close.
+bed-file-identity = ["nv-stx-identity/bed-files"]
 
 [dependencies]
 nv-stx-runtime = { workspace = true }
@@ -68,12 +70,22 @@ tracing = { workspace = true }
 # Both [library], already in the graph (nv-stx-runtime, nv-stx-transport, nv-stx-extension).
 tokio = { workspace = true, features = ["rt", "macros", "time"] }
 rustix = { workspace = true, features = ["net", "fs", "event", "process"] }
+# D9-1b (the bed nvrpc/1 acceptor, SEAM-08 §3.6): prost to decode `proto::Hello` and encode `HelloAck`/RESPONSE bodies
+# (OD-RPC-01 (a)); aws-lc-rs `SystemRandom` for the HELLO_ACK nonce, the per-process `InstanceId` and the per-session
+# `cap_key_id`; zeroize for the frame buffers (SEAM-08 INV-RPC-19). All three [library], already in the graph.
+prost = { workspace = true }
+aws-lc-rs = { workspace = true }
+zeroize = { workspace = true }
 
 # D35 CT-FFI-11 (generic host): the native-absence oracle for the bin unit test and tests/ct_ffi_11_artifact.rs.
 [dev-dependencies]
 nv-stx-testkit = { workspace = true }
 # D9-1a config tests build effective-config files
 serde_json = { workspace = true }
+# D9-1b: the in-process initiator and the bed fixtures of tests/storage_acceptor.rs (and the bed configs of
+# tests/storage_start.rs and tests/ct_ffi_11_artifact.rs): `bed-test-pki` is SEAM-13 0.23's scratch CA, test tooling
+# that only dev-dependencies enable (SEAM-13 §3.15a)
+nv-stx-identity = { workspace = true, features = ["bed-files", "bed-test-pki"] }
 
 [lints]
 workspace = true

@@ -3,7 +3,14 @@
 //! without CP-015 built in. When `NVSTX_SHIM_LIB` names a built shim, its directory is put on `LD_LIBRARY_PATH`, so
 //! the shim is findable and only not loaded (D35 plan-check R-G).
 #![cfg(target_os = "linux")] // /proc and glibc LD_DEBUG; other workstation targets build nothing here
-#![allow(clippy::unwrap_used, clippy::expect_used, clippy::panic)] // an integration-test file; SEAM-01 §3.11
+#![allow(
+    clippy::unwrap_used,
+    clippy::expect_used,
+    clippy::panic,
+    clippy::print_stderr
+)] // an integration-test file; SEAM-01 §3.11
+
+mod support;
 
 use std::path::{Path, PathBuf};
 
@@ -24,26 +31,19 @@ fn valid_config() -> PathBuf {
     std::fs::create_dir_all(&dir).expect("scratch");
     // D9-1a §9: the start refuses a missing pool root (78), so the pool exists before the run
     std::fs::create_dir_all(dir.join("pool")).expect("pool root");
+    #[cfg_attr(not(feature = "bed-file-identity"), allow(unused_mut))]
     let mut values = json!({
         "pools": [dir.join("pool").to_str().expect("utf-8")],
         "metadata": { "pd_endpoints": ["127.0.0.1:2379"] },
         "runtime_dir": dir.to_str().expect("utf-8")
     });
-    if cfg!(feature = "bed-file-identity") {
-        use std::os::unix::fs::PermissionsExt;
-        let key = |name: &str| {
-            let p = dir.join(name);
-            std::fs::write(&p, b"test placeholder, not a key\n").expect("write");
-            std::fs::set_permissions(&p, std::fs::Permissions::from_mode(0o600)).expect("chmod");
-            p.to_str().expect("utf-8").to_owned()
-        };
-        values["identity"] = json!({ "files": {
-            "service_cert_chain": "/etc/nvstx-test/storage.pem",
-            "service_key": key("service.key"),
-            "trust_bundle": "/etc/nvstx-test/ca.pem",
-            "metadata_cert_chain": "/etc/nvstx-test/meta.pem",
-            "metadata_key": key("meta.key")
-        }});
+    // D9-1b: a bed build verifies its own identity before READY (SEAM-13 0.23 §3.15a): real bed files
+    #[cfg(feature = "bed-file-identity")]
+    {
+        let bed = support::bed::Bed::new();
+        let (identity, topology) = support::bed::StorageFiles::valid(&bed).write(&dir);
+        values["identity"] = identity;
+        values["topology"] = topology;
     }
     let mut env = Map::new();
     env.insert("schema".into(), json!(nv_stx_config::effective::SCHEMA));
@@ -118,6 +118,19 @@ fn ct_ffi_11_storage_artifact_loads_no_native_code() {
         lib_path = format!("{}:{lib_path}", dir.display());
     }
     let config = valid_config();
+    // D9-1b: in an unmapped user namespace a bed start is refused (78) by design, before any native code could load;
+    // the traced run needs READY, so it is not made there (reported, never a silent pass)
+    #[cfg(feature = "bed-file-identity")]
+    if support::bed::unmapped() {
+        assert_eq!(
+            exit_code(&["--config", config.to_str().expect("utf-8")]),
+            Some(78)
+        );
+        eprintln!(
+            "unmapped user namespace: the bed start is refused (78); the traced run was not made"
+        );
+        return;
+    }
     // D9-1a §9: storage now serves until SIGTERM, so the run waits for READY=1, stops it and then reads the trace
     let run = run_traced_until_ready(
         Path::new(env!("CARGO_BIN_EXE_nv-stx-storage")),

@@ -41,6 +41,9 @@ pub(crate) const ROLE: &str = "storage";
 pub(crate) const MAX_POOLS: usize = 16;
 /// Bounds of the `metadata.pd_endpoints` list.
 pub(crate) const MAX_PD_ENDPOINTS: usize = 3;
+/// The HELLO topology label bound (SEAM-08 §3.6, `nv_stx_rpc::hello::MAX_LABEL`).
+#[cfg(feature = "bed-file-identity")]
+pub(crate) const MAX_TOPOLOGY_LABEL: usize = nv_stx_rpc::hello::MAX_LABEL;
 
 #[derive(Debug, Deserialize)]
 #[serde(deny_unknown_fields)]
@@ -51,6 +54,23 @@ pub(crate) struct Values {
     runtime_dir: Option<String>,
     #[cfg(feature = "bed-file-identity")]
     identity: Identity,
+    /// D9-1b: the SEAM-19 bootstrap `[topology]` keys (SEAM-11 meaning), carried into the effective config as nv-stx8
+    /// carries them for the lb; storage's HELLO_ACK sends them. Bed build only: the HELLO exists only there.
+    #[cfg(feature = "bed-file-identity")]
+    topology: TopologyValues,
+}
+
+/// The SEAM-19 bootstrap `topology.site`, `topology.rack` and `topology.server` keys (SEAM-11 owns their meaning).
+#[cfg(feature = "bed-file-identity")]
+#[derive(Clone, Debug, Deserialize, PartialEq, Eq)]
+#[serde(deny_unknown_fields)]
+pub(crate) struct TopologyValues {
+    /// SEAM-02 `SiteName`.
+    pub(crate) site: String,
+    /// SEAM-02 `RackName`.
+    pub(crate) rack: String,
+    /// SEAM-02 `ServerName`.
+    pub(crate) server: String,
 }
 
 #[derive(Debug, Deserialize)]
@@ -73,12 +93,17 @@ struct Identity {
 #[derive(Clone, Debug, Deserialize, PartialEq, Eq)]
 #[serde(deny_unknown_fields)]
 pub(crate) struct IdentityFiles {
-    /// Storage's service certificate chain for the nvrpc HELLO (SEAM-08 §3.6).
+    /// Storage's service certificate chain for the nvrpc HELLO (SEAM-08 §3.6), PEM, leaf first.
     pub(crate) service_cert_chain: PathBuf,
-    /// Its private key (0600, owned by storage's uid).
+    /// Its private key, PKCS#8 PEM (0600, owned by storage's uid).
     pub(crate) service_key: PathBuf,
-    /// The CA bundle storage verifies its peers against.
+    /// The CA bundle storage verifies its peers against (PEM).
     pub(crate) trust_bundle: PathBuf,
+    /// D9-1b, SEAM-13 0.23 §3.15a: storage's own kind-2 `ServiceAdmissionDecision`, the raw COSE_Sign1 bytes (at most
+    /// 4,096; 0600, owned by storage's uid, never a symlink).
+    pub(crate) admission_result: PathBuf,
+    /// D9-1b, SEAM-13 0.23 §3.15a: the bed admission-signers file (0600, owned by storage's uid, never a symlink).
+    pub(crate) admission_signers: PathBuf,
     /// CP-019's meta-plane client certificate chain for PD/TiKV mTLS.
     pub(crate) metadata_cert_chain: PathBuf,
     /// Its private key (0600, owned by storage's uid).
@@ -97,6 +122,9 @@ pub(crate) struct StorageConfig {
     /// The bed's identity files.
     #[cfg(feature = "bed-file-identity")]
     pub(crate) identity: IdentityFiles,
+    /// The bed's topology labels (each 1-63 bytes, SEAM-08 §3.6).
+    #[cfg(feature = "bed-file-identity")]
+    pub(crate) topology: TopologyValues,
     /// The effective-config generation.
     pub(crate) generation: u64,
 }
@@ -225,28 +253,135 @@ fn pd_endpoints(raw: &[String]) -> Result<Vec<SocketAddr>, StorageConfigError> {
     Ok(out)
 }
 
-/// A private key file: a regular file, mode 0600 or tighter (no group or other bits), owned by this process's uid.
+/// Why an owner cannot be accepted as this process's own (the shared rule of the private files and the acceptor's
+/// `SO_PEERCRED` check; nv-stx7's finding on D9-1a, mirroring nv-stx-lb's `check_key_facts`).
 #[cfg(feature = "bed-file-identity")]
-fn private_key_file(p: &Path, key: &'static str) -> Result<(), StorageConfigError> {
-    use std::os::unix::fs::MetadataExt;
-    let md = std::fs::symlink_metadata(p).map_err(|_| field(key, "cannot be read"))?;
-    if !md.file_type().is_file() {
-        return Err(field(key, "must be a regular file (no symlink)"));
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) enum OwnerRefusal {
+    /// This process's uid is the kernel overflow uid: it runs in a user namespace that does not map it, where every
+    /// unmapped owner (root's included) reads as that same uid, so ownership cannot be established.
+    Unmapped,
+    /// Another uid.
+    Foreign,
+}
+
+/// The owner rule, pure so that it holds in every environment: `owner` must be this process's effective uid `me`, and
+/// `me` must not be the kernel overflow uid (fail closed in an unmapped user namespace).
+#[cfg(feature = "bed-file-identity")]
+pub(crate) fn owner_rule(owner: u32, me: u32, overflow: u32) -> Result<(), OwnerRefusal> {
+    // SEAM-13 INV-ID-56: an owner that cannot be told apart from ours is never accepted (to switch to
+    // nv_stx_identity::keystore::check_owned_by_process once SEAM-13 0.24 merges)
+    if me == overflow {
+        return Err(OwnerRefusal::Unmapped);
     }
-    if md.mode() & 0o077 != 0 {
-        return Err(field(key, "must be mode 0600 or tighter"));
-    }
-    // The owner of /proc/self is this process's effective uid (no libc call needed).
-    let me = std::fs::metadata("/proc/self")
-        .map_err(|_| field(key, "cannot read this process's uid"))?;
-    if md.uid() != me.uid() {
-        return Err(field(key, "must be owned by storage's uid"));
+    if owner != me {
+        return Err(OwnerRefusal::Foreign);
     }
     Ok(())
 }
 
-/// Reads and validates storage's effective configuration (SEAM-19 §3.10, `nv-stx.storage-config.v1`).
+/// This process's view of uids: its effective uid, from field 2 of the `Uid:` line of `/proc/self/status` (the owner of
+/// `/proc/self` would read as root for a non-dumpable process, which would let a root-owned key pass as ours), and the
+/// kernel overflow uid (`/proc/sys/kernel/overflowuid`), what an unmapped uid reads as. `None` when either is
+/// unreadable, which every caller refuses (fail closed).
+#[cfg(feature = "bed-file-identity")]
+pub(crate) fn read_process_uids() -> Option<(u32, u32)> {
+    let status = std::fs::read_to_string("/proc/self/status").ok()?;
+    let me = status
+        .lines()
+        .find_map(|l| l.strip_prefix("Uid:"))
+        .and_then(|ids| ids.split_whitespace().nth(1))
+        .and_then(|euid| euid.parse::<u32>().ok())?;
+    let overflow = std::fs::read_to_string("/proc/sys/kernel/overflowuid")
+        .ok()
+        .and_then(|s| s.trim().parse::<u32>().ok())?;
+    Some((me, overflow))
+}
+
+/// Where the key-file check reads this process's view of uids: `(me, overflow)` for the key it reports against.
+/// [`process_uids`] in the product; a test may pass another view of the same process (`config/tests.rs`).
+#[cfg(feature = "bed-file-identity")]
+pub(crate) type UidView = fn(&'static str) -> Result<(u32, u32), StorageConfigError>;
+
+/// [`read_process_uids`] as a configuration refusal for `key`.
+#[cfg(feature = "bed-file-identity")]
+pub(crate) fn process_uids(key: &'static str) -> Result<(u32, u32), StorageConfigError> {
+    read_process_uids().ok_or_else(|| field(key, "cannot read this process's uid view"))
+}
+
+/// What [`check_key_facts`] judges about a private file, read without following a symlink.
+#[cfg(feature = "bed-file-identity")]
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) struct KeyFileFacts {
+    /// A regular file (a symlink is not).
+    pub(crate) regular: bool,
+    /// The permission bits.
+    pub(crate) mode: u32,
+    /// The owner, as this process sees it.
+    pub(crate) owner: u32,
+}
+
+/// The private-file rule, pure: a regular file, mode 0600 or tighter (no group or other bits), and [`owner_rule`].
+#[cfg(feature = "bed-file-identity")]
+pub(crate) fn check_key_facts(
+    f: KeyFileFacts,
+    me: u32,
+    overflow: u32,
+    key: &'static str,
+) -> Result<(), StorageConfigError> {
+    if !f.regular {
+        return Err(field(key, "must be a regular file (no symlink)"));
+    }
+    if f.mode & 0o077 != 0 {
+        return Err(field(key, "must be mode 0600 or tighter"));
+    }
+    match owner_rule(f.owner, me, overflow) {
+        Ok(()) => Ok(()),
+        Err(OwnerRefusal::Unmapped) => Err(field(
+            key,
+            "cannot establish file ownership (this process's uid is unmapped)",
+        )),
+        Err(OwnerRefusal::Foreign) => Err(field(key, "must be owned by storage's uid")),
+    }
+}
+
+/// A private file on disk, judged by [`check_key_facts`] against `uids`.
+#[cfg(feature = "bed-file-identity")]
+fn private_key_file(p: &Path, key: &'static str, uids: UidView) -> Result<(), StorageConfigError> {
+    use std::os::unix::fs::MetadataExt;
+    let md = std::fs::symlink_metadata(p).map_err(|_| field(key, "cannot be read"))?;
+    let (me, overflow) = uids(key)?;
+    let facts = KeyFileFacts {
+        regular: md.file_type().is_file(),
+        mode: md.mode(),
+        owner: md.uid(),
+    };
+    check_key_facts(facts, me, overflow, key)
+}
+
+/// Reads and validates storage's effective configuration (SEAM-19 §3.10, `nv-stx.storage-config.v1`), with this
+/// process's own view of uids for the private files.
+#[cfg(feature = "bed-file-identity")]
 pub(crate) fn parse(bytes: &[u8]) -> Result<StorageConfig, StorageConfigError> {
+    parse_with(bytes, process_uids)
+}
+
+/// Reads and validates storage's effective configuration (SEAM-19 §3.10, `nv-stx.storage-config.v1`).
+#[cfg(not(feature = "bed-file-identity"))]
+pub(crate) fn parse(bytes: &[u8]) -> Result<StorageConfig, StorageConfigError> {
+    parse_inner(bytes)
+}
+
+/// [`parse`], with the private files judged against `uids`.
+#[cfg(feature = "bed-file-identity")]
+pub(crate) fn parse_with(bytes: &[u8], uids: UidView) -> Result<StorageConfig, StorageConfigError> {
+    parse_inner(bytes, uids)
+}
+
+fn parse_inner(
+    bytes: &[u8],
+    #[cfg(feature = "bed-file-identity")] uids: UidView,
+) -> Result<StorageConfig, StorageConfigError> {
     // SEAM-19 INV-DEP-41: the envelope, its digest, the role and every unknown key are refused here
     let eff =
         EffectiveConfig::<Values>::parse(bytes, ROLE).map_err(StorageConfigError::Effective)?;
@@ -275,15 +410,41 @@ pub(crate) fn parse(bytes: &[u8]) -> Result<StorageConfig, StorageConfigError> {
             (&f.trust_bundle, "identity.files.trust_bundle"),
             (&f.metadata_cert_chain, "identity.files.metadata_cert_chain"),
             (&f.metadata_key, "identity.files.metadata_key"),
+            (&f.admission_result, "identity.files.admission_result"),
+            (&f.admission_signers, "identity.files.admission_signers"),
         ] {
             if !p.is_absolute() {
                 return Err(field(key, "must be an absolute path"));
             }
         }
         // SEAM-08 INV-RPC-19: only paths in the config; private keys must not be readable by anyone else
-        private_key_file(&f.service_key, "identity.files.service_key")?;
-        private_key_file(&f.metadata_key, "identity.files.metadata_key")?;
+        private_key_file(&f.service_key, "identity.files.service_key", uids)?;
+        private_key_file(&f.metadata_key, "identity.files.metadata_key", uids)?;
+        // SEAM-13 INV-ID-56: the bed admission files follow the private-file discipline (0600, storage's uid, no
+        // symlink), as the lb's do (§3.15a)
+        private_key_file(&f.admission_result, "identity.files.admission_result", uids)?;
+        private_key_file(
+            &f.admission_signers,
+            "identity.files.admission_signers",
+            uids,
+        )?;
         f
+    };
+    #[cfg(feature = "bed-file-identity")]
+    let topology = {
+        let t = v.topology;
+        for (s, key) in [
+            (&t.site, "topology.site"),
+            (&t.rack, "topology.rack"),
+            (&t.server, "topology.server"),
+        ] {
+            // SEAM-08 §3.6 rule 6: a HELLO topology label is 1-63 bytes; a label the peer would refuse is a
+            // configuration error now
+            if s.is_empty() || s.len() > MAX_TOPOLOGY_LABEL {
+                return Err(field(key, "must be 1-63 bytes"));
+            }
+        }
+        t
     };
     Ok(StorageConfig {
         pools,
@@ -291,6 +452,8 @@ pub(crate) fn parse(bytes: &[u8]) -> Result<StorageConfig, StorageConfigError> {
         runtime_dir,
         #[cfg(feature = "bed-file-identity")]
         identity,
+        #[cfg(feature = "bed-file-identity")]
+        topology,
         generation: eff.generation,
     })
 }
