@@ -1,6 +1,6 @@
 {
   "x-nv-stx-seam": "SEAM-16",
-  "x-nv-stx-seam-version": "0.17",
+  "x-nv-stx-seam-version": "0.18",
   "schema": "nv-stx.ext.hook-catalogue.v1",
   "description": "SEAM-16 §3.9, §3.9.1 and §3.10.4 in machine-readable form: each hook's code, name, subscribability, byte access and declarable modes with their class, and each class's default and allowed failure policies for required and optional declarations. A class without `required` refuses a required declaration (§3.10.4). CT-EXT-81 holds this file equal to the seam document. Callbacks (0x0100-0x01FF) are declared in `callbacks[]` and are not listed.",
   "classes": {
