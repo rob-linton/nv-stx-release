@@ -1,0 +1,13 @@
+{
+  "payload": "nv-stx pre-release signing check v1",
+  "signatures": {
+    "nvstx-prerelease-root-2026-11": "uP4Dzcvz5wjlqwowLhvfbORiJJyYNuw4WpfowgBo56NlyjvB4FQKDiMI4osmY7cVttsaJTBN490ySyHERzESBw==",
+    "nvstx-prerelease-publisher-2026-11": "ag3YAnT2kLB/SDxsVuGGXBStwtUfTEKNOMvGG/l7swq4RlPj/HsHSYArHfKe6K0KuYKWCdCDbgx/EclhMCU0CA==",
+    "nvstx-prerelease-builder-2026-11": "/U7tVXzmmDyTU6blU/j8JqIgFgBTZ1PpgY3zkbuPD3SNwi+XAA4SMHi9wkIzSfBw/gBr2AtaNhzEEN29SsTWCA=="
+  },
+  "unlisted": {
+    "public_key": "dQeJ07YU0IGIdSJAb3fHlAcc6l1LolKyDl8+zWQsLuQ=",
+    "signature": "9J4B1D+DKja6QoT+zB/lhzbM9g8YqKcLoNa+P3ufSCwSCPPng7zyHPlmsINWzsb4mz/6tu1mdwodul7gGP/nDQ==",
+    "note": "a throwaway Ed25519 key generated in memory on the signing host and never stored; its signature must verify under no listed key"
+  }
+}
