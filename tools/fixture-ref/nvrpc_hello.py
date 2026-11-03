@@ -13,8 +13,10 @@ file small.
 The expectation follows the §3.6 structural rules as amended in SEAM-08 0.2, checked in field order: `ok` or
 `err <Reason>` (Reason names match nv_stx_rpc::hello::HelloError::name()).
 
-Output: one case per line, tab-separated: name, message (hello | hello_ack), transport (uds | mtls), body hex,
-expectation.
+Output: one case per line, tab-separated: name, message (hello | hello_ack | hello_ack_peer), transport (uds | mtls),
+body hex, expectation. SEAM-08 0.6: `hello_ack` is received by an `Lb` initiator and `hello_ack_peer` by a `Storage`
+initiator; the permit-key fields (§3.6 rule 14) are required on the first and refused on the second, since the sample
+acceptor is `Storage`. The permit key in these cases is a fixed test vector, never a real key.
 Regenerate: python3 -I tools/fixture-ref/nvrpc_hello.py schemas/rpc/v1/fixtures/hello.v1/cases.tsv
 Check:      python3 -I tools/fixture-ref/nvrpc_hello.py --check schemas/rpc/v1/fixtures/hello.v1/cases.tsv
 """
@@ -101,8 +103,23 @@ def hello(h):
     return out
 
 
-def hello_ack(h, cap_key_id):
-    return f_msg(1, None if h is None else hello(h)) + f_varint(2, cap_key_id)
+# SEAM-08 0.6 §3.6 rule 14: the session permit key of a Storage acceptor's ack to an Lb initiator. A fixed TEST
+# VECTOR, never a real key.
+PERMIT_KEY = (bytes([0x6B] * 16), bytes([0x4B] * 16), (1 << 33) + 3)
+
+
+def hello_ack(h, cap_key_id, permit_key=PERMIT_KEY):
+    key_ref, key_bytes, gen = permit_key
+    return (f_msg(1, None if h is None else hello(h)) + f_varint(2, cap_key_id) + f_bytes(3, key_ref)
+            + f_bytes(4, key_bytes) + f_varint(5, gen))
+
+
+def reference_permit_key(acceptor_role, initiator, permit_key):
+    """§3.6 rule 14: all three fields on a Storage (3) acceptor's ack to an Lb initiator, none on any other pairing."""
+    key_ref, key_bytes, gen = permit_key
+    if acceptor_role == 3 and initiator == "lb":
+        return "ok" if len(key_ref) == 16 and len(key_bytes) == 16 and gen != 0 else "err PermitKey"
+    return "ok" if not key_ref and not key_bytes and gen == 0 else "err UnexpectedPermitKey"
 
 
 def sample(transport):
@@ -199,14 +216,18 @@ def changed(transport, **kw):
 def cases():
     c = []
 
-    def add(name, transport, h, msg="hello", cap_key_id=7):
+    def add(name, transport, h, msg="hello", cap_key_id=7, permit_key=PERMIT_KEY):
         if msg == "hello":
             body, expect = hello(h), reference_validate(h, transport)
         else:
-            body = hello_ack(h, cap_key_id)
+            # hello_ack: received by an Lb initiator; hello_ack_peer: received by a Storage initiator (C4)
+            body = hello_ack(h, cap_key_id, permit_key)
             expect = "err Missing" if h is None else reference_validate(h, transport)
             if expect == "ok" and cap_key_id == 0:
                 expect = "err ZeroCapKeyId"
+            if expect == "ok":
+                initiator = "lb" if msg == "hello_ack" else "storage"
+                expect = reference_permit_key(h["role"], initiator, permit_key)
         c.append((name, msg, transport, body, expect))
 
     add("valid-uds", "uds", sample("uds"))
@@ -229,6 +250,16 @@ def cases():
     add("ack-cap-key-id-0", "uds", sample("uds"), msg="hello_ack", cap_key_id=0)
     add("ack-without-hello", "uds", None, msg="hello_ack", cap_key_id=7)
     add("ack-bad-inner-hello", "mtls", changed("mtls", nonce=b""), msg="hello_ack", cap_key_id=9)
+    # 0.6 permit key (§3.6 rule 14), both halves of the pairing rule
+    no_key = (b"", b"", 0)
+    add("ack-permit-key-mtls", "mtls", sample("mtls"), msg="hello_ack")
+    add("ack-permit-key-absent", "uds", sample("uds"), msg="hello_ack", permit_key=no_key)
+    add("ack-permit-key-15", "uds", sample("uds"), msg="hello_ack",
+        permit_key=(PERMIT_KEY[0], bytes([0x4B] * 15), PERMIT_KEY[2]))
+    add("ack-permit-key-generation-0", "uds", sample("uds"), msg="hello_ack",
+        permit_key=(PERMIT_KEY[0], PERMIT_KEY[1], 0))
+    add("ack-peer-without-key", "uds", sample("uds"), msg="hello_ack_peer", permit_key=no_key)
+    add("ack-peer-with-key", "uds", sample("uds"), msg="hello_ack_peer")
     return c
 
 

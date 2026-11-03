@@ -3,7 +3,7 @@
 | Field | Value |
 |---|---|
 | Seam ID / slug / code | SEAM-08 / lb-storage-rpc / RPC |
-| Version | 0.5 (draft for M0 freeze) |
+| Version | 0.6 (draft for M0 freeze) |
 | Status | Draft: [ARCH] items are architecture decisions; [PROPOSED] items need M0 review |
 | Date | 31 October 2026 |
 | Guarding skill | `.claude/skills/nv-stx-seam-lb-storage-rpc/SKILL.md` |
@@ -409,6 +409,7 @@ stateDiagram-v2
 | `trust_bundle_generation` | u64 | generation of the trust bundle the sender verifies peers against; input to the channel-binding proof (SEAM-13 §3.14) | [PROPOSED] |
 | `service_cert_chain` | `Option<Vec<DER>>`, ≤ 8 KiB | the sender's admitted service certificate chain; required on Unix-domain sessions (the receiver verifies `channel_binding_proof` with its key, SEAM-13 §3.14); absent on mTLS sessions, where the TLS handshake supplies it | [PROPOSED] |
 | `cap_key_id` | u32 | `HELLO_ACK` only: chosen by the acceptor, unique per acceptor instance generation; names this session's capability MAC key and is the value SEAM-14 `CapHeader.session_key_id` carries | [PROPOSED] (SEAM-14 §3.15, OD-AUZ-04 (a)) |
+| `permit_key_ref`, `permit_key`, `permit_key_generation` | 16 B, 16 B (secret), u64 | (0.6) `HELLO_ACK` only, from a `Storage` acceptor to an `Lb` initiator: the session's permit MAC key, its name and its session epoch (rule 14) | [PROPOSED] (OD-RPC-08 decided; XO ruling, 3 November 2026) |
 | `cap_key_share` | `Option<bytes>`, ephemeral public key, ≤ 256 B | required from both sides on Unix-domain sessions, absent on mTLS. The session capability key is derived as SEAM-14 §3.15.1 (requested from SEAM-14) defines: on mTLS from a TLS 1.3 exporter (RFC 8446 §7.5) under the SEAM-14 label; on Unix-domain sessions by ephemeral ECDH over both shares plus HKDF. The shares are bound by `channel_binding_proof` (requested addition to the SEAM-13 §3.14 transcript) | [PROPOSED] (SEAM-14 OD-AUZ-04 (a): "SEAM-08 handshake for local IPC") |
 
 Rules:
@@ -424,7 +425,8 @@ Rules:
 5. [PROPOSED] Capability key lifetime: a session has exactly one capability MAC key (`cap_key_id`) for its life.
    Rotation opens a new session (new HELLO, new `cap_key_id`) and drains the old one with `GOAWAY`; capabilities
    MACed under the old `cap_key_id` stop verifying when the old session ends (SEAM-14 §3.15 revocation on session
-   teardown). Key material is never sent in a frame and never logged.
+   teardown). Capability key material is never sent in a frame and never logged. (0.6: the permit key of rule 14
+   is the one key a frame carries.)
 6. [PROPOSED] (0.2) **Wire form and structural validation.**
    - The bodies are `Hello` and `HelloAck` in `schemas/rpc/v1/envelope.proto`. A `HelloAck` is the acceptor's own
      `Hello` plus `cap_key_id`, which is never 0.
@@ -444,7 +446,10 @@ Rules:
        (§5 staged rollout);
      - `nonce` is 32 bytes and `channel_binding_proof` is non-empty;
      - on a Unix-domain session, `service_cert_chain` is non-empty, has no empty certificate and totals at most
-       8 KiB, and `cap_key_share` is 1-256 bytes. On an mTLS session both are absent.
+       8 KiB, and `cap_key_share` is 1-256 bytes. On an mTLS session both are absent;
+     - (0.6) the `HelloAck` permit-key fields follow rule 14: all three on a `Storage` acceptor's ack to an `Lb`
+       initiator, with `permit_key_ref` and `permit_key` 16 bytes each and `permit_key_generation` non-zero, and
+       none on any other pairing.
    - A body that passes is structurally valid and still unauthenticated. The SEAM-13 §3.15 checks 5-6 of
      `admission_result`, the `admission_ref` lineage, the `channel_binding_proof` and the SEAM-14 §3.15.1 key
      derivation run before `Ready`.
@@ -529,6 +534,37 @@ Rules:
       - any other status → `ERR_INTERNAL`.
 
       These hold until this seam's `RPC_*` codes are registered (SEAM-20 §3.6).
+14. [PROPOSED] (0.6) **The permit key** (OD-RPC-08 decided; XO ruling of 3 November 2026).
+    - **Who sends it.** On a session whose acceptor is `Storage` and whose initiator is `Lb`, the acceptor creates a
+      fresh random 16-byte permit key and sends it in `HELLO_ACK`:
+      - `permit_key_ref` (field 3), 16 random bytes that name the key;
+      - `permit_key` (field 4), the 16-byte key;
+      - `permit_key_generation` (field 5), the session epoch: a `u64`, never 0, counting the sessions this storage
+        instance has accepted, strictly increasing within one `InstanceRef` generation. With the random
+        `permit_key_ref` it names the key uniquely across restarts.
+    - **Other pairings.** All three are required on that pairing and absent on every other one. Storage-to-storage
+      sessions carry no permit in 0.6. A missing field, a field on the wrong pairing, a wrong length or generation 0
+      is `PROTOCOL_VIOLATION` (rule 6).
+    - **Secrecy.** It is the one key a frame carries (contrast rule 5). On mTLS it travels inside TLS; on a
+      Unix-domain session only the two peer processes see it (§3.7, `SO_PEERCRED`). It is never logged or traced
+      (SEAM-18 `NeverEmit`), `Debug` redacts it, and it is zeroized when dropped.
+    - **Use.** The lb MACs every `FinalValidationPermit` of the session under it (§3.28).
+    - **Generation.** Storage creates the key with `nv_stx_rpc::permit::PermitKey::generate` (aws-lc-rs
+      `SystemRandom`). An RNG failure is an error, never a fallback, and the session is not accepted without a key.
+    - **Retention, bounded.** Storage retains each key by (`permit_key_ref`, `permit_key_generation`) in memory past
+      the end of its session, and only while a staged candidate that cites it can still be reconciled: never longer
+      than the reconcile window. It zeroizes the key when the last such candidate is published or abandoned. That is
+      what makes the permit verifiable after the session ends (OD-RPC-08); a key kept only for the session would not
+      be.
+    - **(a) The verdict is durable before publication.** The worker writes its verified-permit verdict into the staged
+      candidate (or its `StagingLease` or marker path; SEAM-05 §3.12, §3.25). The verdict is bound to `commit_id`,
+      `permit_id`, `actual_len` and the digest, and sits behind the same `fdatasync` as the records, before any
+      publication step. The verdict is never inferred from a key's presence or absence.
+    - **(b) Recovery never re-verifies.** The key is never persisted: no key in TiKV, on XFS or in a journal, and no
+      derived or regenerated key. A storage instance that restarts holds none of the old keys. Its recovery acts only
+      on the recorded verdict (SEAM-05 §3.7 crash-state table and §3.25 recovery; INV-IO-21, INV-IO-22). A candidate with no recorded
+      verified verdict is abandoned, `NotCommitted` only after fencing, and never published. `Reconcile` answers from
+      the recorded verdict, never by verifying again.
 
 ### 3.7 Peer authentication per transport
 
@@ -565,7 +601,7 @@ LB refreshes and retries once. Every `CAPABILITY_INVALID` is audited (§7).
 |---|---|---|---|
 | 1 | Envelope `scope.namespace` is in the session peer's authorized namespace set | `NAMESPACE_MISMATCH` | [ARCH] (MVP §12 L874, L934) |
 | 2 | Capability decodes within SEAM-14 bounds and its MAC verifies under this session's capability key (`session_key_id` = HELLO `cap_key_id`, §3.6) (SEAM-14 steps 1-2) | `CAPABILITY_INVALID` (`AUZ_CAPABILITY_INVALID`) | [ARCH] (MVP §9 L613); order and code SEAM-14 [PROPOSED] |
-| 3 | Holder binding (SEAM-14 step 3): worker identity and device context equal this worker; instance generation equals this worker's current HELLO generation and execution generation matches the `ExecutionRef` | wrong worker or device context: `CAPABILITY_INVALID` (`AUZ_CAPABILITY_INVALID`); stale instance or execution generation: `STALE_GENERATION` (`AUZ_STALE_GENERATION`) | [ARCH] only the corresponding worker and device context may use it (MVP §9 L613); fence replaced instances (MVP §12 L973) |
+| 3 | Holder binding (SEAM-14 step 3): the holder `InstanceRef` and the device context (`device_context_digest`, SEAM-14 §3.15) equal this worker; the instance generation equals this worker's current HELLO generation. (0.6, D4b) The token carries no execution generation; the execution comparison is the stream's `ExecutionRef` check (§3.9 `Accepted.exec`, §3.14 permit `exec`) | wrong worker or device context: `CAPABILITY_INVALID` (`AUZ_CAPABILITY_INVALID`); stale instance or execution generation: `STALE_GENERATION` (`AUZ_STALE_GENERATION`) | [ARCH] only the corresponding worker and device context may use it (MVP §9 L613); fence replaced instances (MVP §12 L973) |
 | 4 | Lifetime on the holder's monotonic clock, plus trusted time when both sides have it (SEAM-14 step 4) | `CAPABILITY_INVALID` (`AUZ_CAPABILITY_INVALID`); re-issued once by the issuing kernel (SEAM-20 `refresh`) | [ARCH] short-lived (MVP §9 L613); time base SEAM-14 [PROPOSED] |
 | 5 | In SEAM-14 order: request tenant, namespace, bucket, exact key, internal generation, byte range and operation lie within the capability (step 5); holder admission, policy generation and guard digest, writer fencing counter (when relevant) and binding/provider profile are current or refresh succeeds (step 6); the capability is not on the session's revocation list (step 7) | step 5 or 7: `CAPABILITY_INVALID` (`AUZ_CAPABILITY_INVALID`); step 6: `STALE_GENERATION` (`AUZ_STALE_GENERATION`) | [ARCH] (MVP §9 L613; MVP §6 L494; MKT §16 L716) |
 | 6 | Required namespace capability set (profile) is implemented by this worker | `DECLINED_INELIGIBLE` | [ARCH] (CONF §1.2 L56; MVP §4 L333) |
@@ -874,7 +910,7 @@ owns the binding requirements of MVP §12 L954 and the rule that publication wai
 | `checksums` | `ChecksumSet` (SEAM-07 vocabulary) | values of every validated `x-amz-checksum-*` header or trailer (trailers arrive only at end of body); the worker writes them into the version or part record | [PROPOSED] |
 | `validated` | `ValidatedChecks` bitset (SEAM-05 §3.9 bits: `FRAMING`, `LENGTH`, `STREAM_SIGNATURE`, `TRAILER`, `CHECKSUMS`) | every bit required by the request must be set | [PROPOSED] |
 | `issuer` | LB `InstanceRef` (`InstanceId` + `instance_generation`, SEAM-11) | | [PROPOSED] |
-| `auth` | MAC or signature under the LB service identity | verifiable after the session ends and persisted with the staged manifest, so reconcile can prove delivery (OD-RPC-08 option (b)) | [ARCH] authenticated permit (MVP §12 L954); form [PROPOSED] |
+| `auth` | MAC under the session's permit key (0.6: `alg` 1 HMAC-SHA256, §3.6 rule 14, §3.28) | verifiable after the session ends and persisted with the staged manifest, so reconcile can prove delivery (OD-RPC-08 option (b)) | [ARCH] authenticated permit (MVP §12 L954); form [PROPOSED] |
 
 [PROPOSED] The permit has no wall-clock expiry (no `issued_at`/`expires_at` field): the worker applies the
 relative "Permit wait after last window" timeout of §3.18 on its own monotonic clock (INV-RPC-27).
@@ -1377,13 +1413,33 @@ P5-2).
   - At most 8 checksums, each with an ASCII algorithm name of 1-16 bytes and a value of 1-64 bytes.
   - `validated` sets only the SEAM-05 bits 0-4.
   - `issuer` is a valid `InstanceRef`.
-  - `auth` is `{ alg, key_ref (1-64 bytes), value (1-512 bytes) }`.
-- **No registered `auth` algorithm.** 0.5 registers no `auth.alg` (OD-RPC-08: the choice between MAC and signature,
-  and its key, is open with SEAM-13/05). A receiver therefore refuses every permit with `PERMIT_MISMATCH`, and
-  nothing publishes through a relayed upload until that decision registers an algorithm. There is never an
-  unauthenticated default.
-- **Scope.** These are structural checks only. The worker's own length and digest match is SEAM-09 §3.10, and it
-  still runs before publication.
+  - `auth` is `{ alg, key_ref (1-64 bytes), value (1-512 bytes), key_generation }` (field 4 since 0.6).
+- **The registered `auth` algorithm (0.6, OD-RPC-08 decided; D14).** `alg` 1 is `HMAC_SHA256` (aws-lc-rs) under the
+  session's permit key (§3.6 rule 14). With `alg` 1, `key_ref` is exactly 16 bytes and equals the session's
+  `permit_key_ref`, `key_generation` equals `permit_key_generation`, and `value` is the full 32-byte tag. Any other
+  `alg` (0 included) is refused with `PERMIT_MISMATCH`: there is never an unauthenticated default.
+- **MAC input.** The tag is HMAC-SHA256(permit key, input), where the input is the concatenation below, every integer
+  big-endian at its stated width. One function in `nv-stx-rpc` (`permit::permit_mac_input`) validates the fields it
+  covers and encodes them, and both the signer (the lb) and the verifier (storage) call it, so the two cannot drift.
+  ```
+  "nv-stx/permit/v1\0"                                   17 bytes; the NUL is part of the label
+  permit_id 16 ‖ tenant 16 ‖ namespace 16
+  target kind u8 (1 = Put) ‖ target.commit_id 16
+  exec.worker 16 ‖ exec.instance_generation u64 ‖ exec.execution_generation u64
+  actual_len u64
+  digest.alg u32 ‖ digest.value 32
+  content_md5 16
+  validated u32
+  checksum count u8, then per checksum: algorithm length u8 ‖ algorithm ‖ value length u8 ‖ value
+  issuer.instance_id 16 ‖ issuer.generation u64
+  auth.key_ref 16 ‖ auth.key_generation u64
+  ```
+  `auth.alg` is not in the input: it selects the function, and only `alg` 1 exists. `auth.value` is the output.
+- **Verification.** The binding check above, then the `alg` 1 field rules, then the key looked up by (`key_ref`,
+  `key_generation`), then a constant-time tag comparison. On a live stream the key must be that session's key; a
+  `Reconcile` looks up a retained key (§3.6 rule 14). Every refusal is `PERMIT_MISMATCH` and is audited as a security
+  event, naming the cause (unknown algorithm, unknown key, bad tag), never the key or the tag (§7).
+- **Scope.** The worker's own length and digest match is SEAM-09 §3.10, and it still runs before publication.
 
 **Completion and reconciliation**
 - `Completed.outcome` matches the target: `Committed` for a Put, carrying the stream's `CommitId`, and `ReadDone`
@@ -1559,6 +1615,7 @@ code. S3-facing mapping is SEAM-07.
 | Forwarded control traffic is re-encrypted under the admitted endpoint policy; the baseline ingress topology (HAProxy TCP to nv-stx-lb, TLS termination and per-request selection there) is unchanged by optional inspection gateways | [ARCH] (NVI §5 L152; MVP §12 L876) |
 | Pre-authentication budgets apply before any credential lookup reaches C2 | [ARCH] (MVP §7 L504; CHECK L66) |
 | Security-relevant rejections (`CAPABILITY_INVALID`, `NAMESPACE_MISMATCH`, `PERMIT_MISMATCH`, forged local peer) emit audit events with no foreign identifiers | [PROPOSED] (SEAM-18) |
+| (0.6) The permit key is a secret. It crosses the seam only in `HELLO_ACK`, from a `Storage` acceptor to an `Lb` initiator. It is never logged, traced, persisted or echoed in an error; `Debug` redacts it; it is zeroized when dropped (§3.6 rule 14). The permit tag is compared in constant time (§3.28) | [PROPOSED] |
 | `ErrorStatus` detail parameters, `origin` and `vendor` never echo credentials, foreign IDs or object keys of another request (SEAM-20 detail-key sensitivity rules) | [ARCH] style of PCFG L93; applied here [PROPOSED] |
 
 **Never crosses this seam:** client secret keys; the SigV4 `Authorization` header value [PROPOSED] (presigned
@@ -1640,7 +1697,7 @@ thermally guarded scenarios. Performance numbers from fsp01 are not representati
 | CT-RPC-09 | Policy generation advanced or plugin gate enabled after the LB check: worker refreshes or rejects; gate not bypassed | real-card |
 | CT-RPC-10 | Parity suite: the same S3/multipart/retention/lock scenarios produce identical outcomes over local IPC and remote transport; original request bytes preserved (encoded keys, duplicate slashes); this is the release-gate "protocol/path parity for S3, local and RDMA work" (COV L91; MVP §18 L1317) | real-card + multi-card |
 | CT-RPC-11 | Invalid streaming signature, trailer or checksum after windows reached the worker: never published | real-card |
-| CT-RPC-12 | Permit with wrong length, digest, execution generation or commit ID: `PERMIT_MISMATCH`, abandoned | real-card |
+| CT-RPC-12 | Permit with wrong length, digest, execution generation or commit ID: `PERMIT_MISMATCH`, abandoned. (0.6) The unit and golden half: the HMAC-SHA256 tag over the §3.28 input matches the independent `nvrpc_exec.py` vectors. A reordered field, a moved checksum, `key_generation + 1`, the label without its NUL, a flipped tag bit, another session's key, an unknown key and `alg` 0 or 2 are each refused. Every covered field changes the tag. The `HELLO_ACK` permit-key pairing rule is tested both ways | unit + golden-fixture + real-card |
 | CT-RPC-13 | LB killed before the permit: staged data only, reclaimed by CP-017 | real-card |
 | CT-RPC-14 | Session cut after the permit: `Reconcile` with fence yields one definitive outcome; no duplicate publication across repeated runs | real-card (fault) |
 | CT-RPC-15 | Credit decline: exactly one alternate, then overload response; delegation depth 1; no chains | unit + real-card |
@@ -1722,7 +1779,7 @@ thermally guarded scenarios. Performance numbers from fsp01 are not representati
 | OD-RPC-05 | Where the CP-019 metadata adapter endpoint runs (MVP §12 L880; diagram L128-L129) | (a) inside nv-stx-storage; (b) separate process; (c) in-process in nv-stx-lb with broker credentials | (a); (c) contradicts "no raw database/PD credential" for the LB, so it is excluded unless the broker boundary is proven equivalent | M0 with SEAM-03 |
 | OD-RPC-06 | Load report distribution at 64 nodes | (a) direct push over existing sessions; (b) rack-level aggregation | (a) up to 64 storage nodes; measure; must not reuse the CP-020 telemetry path (MVP §16 L1163) | M3 scale test |
 | OD-RPC-07 | Capability issuer | (a) LB-side kernel mints, bound to the worker; (b) metadata adapter mints | (a), with format owned by SEAM-14 | M0 with SEAM-14 |
-| OD-RPC-08 | Permit authentication form | (a) only the authenticated session; (b) MAC/signature under LB service identity, persisted with staged manifest | (b), so reconcile and recovery can prove delivery after session loss; (b) adopted by OD-RPC-17 (31 October 2026); the choice between MAC and signature and its key management stay open. 0.5 fixes only the carriage `PermitAuth { alg, key_ref, value }` and registers no `alg`, so every permit is refused (`PERMIT_MISMATCH`) until this decision registers one (§3.29); a key that lives only for the session is not acceptable, because reconcile after a lost session could not verify it | M0 with SEAM-13/05 |
+| OD-RPC-08 | Permit authentication form | (a) only the authenticated session; (b) MAC/signature under LB service identity, persisted with staged manifest | (b), so reconcile and recovery can prove delivery after session loss; (b) adopted by OD-RPC-17 (31 October 2026). 0.5 fixed only the carriage `PermitAuth { alg, key_ref, value }`. **Decided in 0.6 (3 November 2026; D14 and the XO ruling on the key):** a MAC, `alg` 1 HMAC-SHA256 through aws-lc-rs, under a fresh 16-byte permit key per storage session sent in `HELLO_ACK` with its session epoch as `key_generation` (§3.6 rule 14, §3.28). Storage retains the key past the session while a staged manifest citing it can be reconciled, so a key that lived only for the session (not acceptable, because reconcile after a lost session could not verify it) is avoided; the key is never persisted | Decided 3 November 2026 (0.6) |
 | OD-RPC-09 | Capability expiry time base on cards with unreliable clocks | (a) wall-clock with bounded skew policy; (b) issuer-relative TTL checked against receive time | defer to SEAM-14/06 time policy; this seam uses relative budgets only | M0 |
 | OD-RPC-10 | Who mints `CommitId` | (a) LB at pin; (b) worker at accept | Decided (b): the storage kernel allocates the CommitId at W1 when it accepts the Dispatch (SEAM-05 §3.5, SEAM-02 ID 0x0006); it is returned in `Accepted.commit_id`, and the LB reconciles with it after `Accepted` | Decided 31 October 2026 (cross-seam audit) |
 | OD-RPC-11 | Protection write topology | (a) coordinator fan-out to each target; (b) chained replication | (a): no forwarding chains, simpler fencing | M0 with SEAM-05/11 |
@@ -1945,3 +2002,4 @@ A change to this seam updates, in the same change set:
 | 0.3 | 3 November 2026 | WP-D0-16 P3b-2 (lane nv-stx8; D36; plan `PLANS/implementation/notes/WP-D0-16-P3b2-session-machine.md`; HELD; stacked on 0.2's #432). **(1)** `envelope.proto` gains the `GoAway` (fields 1-3), `Ping` (`fixed64` field 1) and `Credit` (field 1) bodies and the GOAWAY reason codes 1-4. A code this release does not know reads as `DRAIN`, and 0 is invalid. **(2)** §3.6 rules 8-12: the handshake gate (one HELLO or HELLO_ACK, or a SESSION_ERROR, before `Ready`; the decoder limits follow the session, so `INLINE_PAYLOAD` is defined only when negotiated), streams and control-event credits (`max_streams` counts both sides; EVENT spends a credit; STREAM_CREDIT returns them), liveness (one outstanding PING, misses counted per interval, so a late PONG matches), GOAWAY (the last-accepted mark, unprocessed streams safe to reselect, budget = the minimum, a mark that only lowers, drain-to-empty closes OK) and closed-is-final. All are implemented once, in `nv-stx-rpc::machine`. **(3)** Rule 6 adds the role pairing: `Lb` with `Lb` is never a session, and C4 is `Storage` with `Storage` (nv-stx7's #432 advisory (d)). **(4)** OD-RPC-20 (STREAM_CREDIT on stream 0), default (a) refused. **(5)** §10 CT-RPC-01 names `session.v1/`, and §3.22 points its drain rows at rule 11. **(6)** Fixes from nv-stx7's non-author review of #446: the GOAWAY sender opens no new stream, and a peer REQUEST after its own GOAWAY is a violation; `max_streams` is counted per side (F1); a later GOAWAY encodes the lowest mark sent (F2); a RESPONSE comes only from the non-opener (F3); frames and credits for never-opened streams are violations (A1); `drain_budget_ms` 0 means no drain time (A3). The `SESSION_ERROR` body is still not defined, because SEAM-20's `schemas/errors/error-status.v1.proto` is not on main; the machine emits `Close { status }`, and the service renders SESSION_ERROR once the body exists. No INV, CT, status number, method ID or feature bit changes. `SEAM_VERSION` 0.3 with the catalogue and the `features.toml` and `envelope.proto` headers |
 | 0.4 | 3 November 2026 | WP-D0-16 P3b-3 (lane nv-stx8; D36; plan `PLANS/implementation/notes/WP-D0-16-P3b3-session-error.md`; HELD; stacked on SEAM-20 0.14's #462). It closes the 0.3 gap with the SESSION_ERROR body. `envelope.proto` gains `SessionError { status = 1; ErrorStatus error = 2 }` (the §3.4 sketch, unchanged), importing `errors/error-status.v1.proto`. New §3.6 rule 13: a received SESSION_ERROR reports open streams as abandoned, then the peer's error classified by the SEAM-20 decoder (never success); a sent one leaves out the operator fields before `Ready`; and the default SEAM-20 codes for session-level statuses. Rule 12 covers rules 8-13. `nv-stx-rpc` gains the `nv-stx-errors` edge (L1 → L0; SEAM-20 was already consumed), prost mirrors of the SEAM-20 messages (`proto::errors`), `Action::PeerError`, `Session::session_error` and `session_error_for`. CT-RPC-01's `session.v1/` gains the SESSION_ERROR cases. No INV, CT, status number, method ID or feature bit changes. `SEAM_VERSION` 0.4 with the catalogue and the `features.toml` and `envelope.proto` headers |
 | 0.5 | 3 November 2026 | WP-D0-16 P5-1 (lane nv-stx8; D36, the gateway leg of the S2b-2 walking skeleton; plan `PLANS/implementation/notes/WP-D0-16-P5-gateway-walking-skeleton.md`; HELD; stacked on 0.4's #468). It fixes the field numbers §3.4 and §3.9-§3.14 leave to the schema (new §3.28, all [PROPOSED]). `envelope.proto` gains `RequestIds`, `EnvelopeScope`, `Envelope` and `ResponseEnvelope`, with body members 16-19 and 16-18 and 20-63 reserved. New `exec.proto` holds the walking-skeleton subset: `ReserveCredits`/`CreditGrant`, `ReleaseCredits`, `Dispatch` (targets `Read`/`Put`), `Reconcile`/`ReconcileResult`, the events `Accepted`, `WindowGrant`, `WindowPosted`, `WindowReleased`, `StreamEnd` and `FinalValidationPermit`, `Completed` and `Cancel`; every later member is a `reserved` number. New `common.proto` takes `InstanceRef`, moved from `envelope.proto` unchanged (same package, name and field numbers, so the wire is unchanged), which avoids an import cycle. §3.28 states the structural rules. `Completed` is the terminal `OK` response body. `OpClass` and `CancelReason` codes are given. The carriage bounds of the opaque owner encodings are given. `local_ipc` only in 0.5, so another known transport is `TRANSPORT_UNAVAILABLE`, never substituted. Every permit is refused until OD-RPC-08 registers an `auth` algorithm (`PermitAuth { alg, key_ref, value }`). §3.2's layout notes where 0.5 put the code. CT-RPC-01 gains `exec.v1/` (61 cases from the independent `tools/fixture-ref/nvrpc_exec.py`, each with the verdict it is built to have) and a mirror-against-proto test. `nv-stx-rpc::exec` implements the rules with both-halves unit tests. SEAM-09 0.11 records the `local_ipc` descriptor reading and corrects its PUT diagram. No INV, CT ID, status number, method ID or feature bit changes. `SEAM_VERSION` 0.5 with the catalogue and the `features.toml`, `envelope.proto`, `exec.proto` and `common.proto` headers |
+| 0.6 | 3 November 2026 | WP-D0-16 P5 permit MAC (lane nv-stx8; D36; plan `PLANS/implementation/notes/WP-D0-16-P5-seam-08-0.6-permit-mac.md`; HELD). **OD-RPC-08 is decided** (D14; the XO ruling on the key, 3 November 2026). **(1)** `PermitAuth.alg` 1 is HMAC-SHA256 through aws-lc-rs, and `PermitAuth` gains `key_generation = 4`. **(2)** §3.6 rule 14 defines the per-session permit key. A `Storage` acceptor sends a fresh random 16-byte key to an `Lb` initiator in `HELLO_ACK`, with `permit_key_ref = 3`, `permit_key = 4` and `permit_key_generation = 5` (the session epoch). The three are absent on every other pairing. Storage creates the key with `PermitKey::generate` (aws-lc-rs `SystemRandom`, no fallback). It retains the key past the session while a staged candidate citing it can be reconciled, bounded by the reconcile window. Rules agreed with nv-stx, the consumer: (a) the verified-permit verdict is durable in the staged candidate before publication, behind the records' `fdatasync`; (b) recovery never re-verifies, because the key is never persisted, so a candidate without a recorded verdict is abandoned (SEAM-05 §3.25). Rule 5 is scoped to capability keys. **(3)** §3.28 gives the fixed MAC input, which one shared `permit_mac_input` builds for the signer and the verifier, and the verification order with a constant-time compare. **(4)** §3.8 check 3 follows SEAM-14 0.12 (D4b, nv-stx7): the holder is an `InstanceRef` with a device context, and the execution comparison is the stream's `ExecutionRef` check. **(5)** §7 adds the permit-key secrecy row, and CT-RPC-12 gains its unit and golden half. No INV ID, CT ID, status number, method ID or feature bit changes. `SEAM_VERSION` 0.6 with the catalogue and the proto and `features.toml` headers |

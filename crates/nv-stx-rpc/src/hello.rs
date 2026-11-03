@@ -16,8 +16,10 @@ use nv_stx_types::generation::{
 };
 use nv_stx_types::id::{AdmissionId, InstanceId, NodeId};
 use nv_stx_types::topology::{InstanceRef, ServiceInstanceRef, ServiceRole};
+use zeroize::Zeroize;
 
 use crate::features::FeatureSet;
+use crate::permit::{PERMIT_KEY_LEN, PERMIT_KEY_REF_LEN, PermitKey};
 use crate::proto;
 use crate::session::{
     Limits, NegotiationError, Offer, Versions, agree_limits, negotiate_features, negotiate_major,
@@ -107,6 +109,11 @@ pub enum HelloError {
     UnexpectedKeyShare,
     /// `HELLO_ACK.cap_key_id` is 0.
     ZeroCapKeyId,
+    /// On a `Storage` acceptor's ack to an `Lb` initiator, a permit-key field is missing, of the wrong length, or the
+    /// generation is 0 (0.6, §3.6 rule 14).
+    PermitKey,
+    /// A permit-key field is present on any other pairing (0.6, §3.6 rule 14).
+    UnexpectedPermitKey,
     /// Version or feature negotiation failed.
     Negotiation(NegotiationError),
 }
@@ -142,6 +149,8 @@ impl HelloError {
             HelloError::KeyShareLength => "KeyShareLength",
             HelloError::UnexpectedKeyShare => "UnexpectedKeyShare",
             HelloError::ZeroCapKeyId => "ZeroCapKeyId",
+            HelloError::PermitKey => "PermitKey",
+            HelloError::UnexpectedPermitKey => "UnexpectedPermitKey",
             HelloError::Negotiation(_) => "Negotiation",
         }
     }
@@ -236,6 +245,9 @@ pub struct ValidHelloAck {
     pub hello: ValidHello,
     /// This session's capability MAC key ID.
     pub cap_key_id: NonZeroU32,
+    /// This session's permit key: present exactly on a `Storage` acceptor's ack to an `Lb` initiator (0.6, §3.6
+    /// rule 14). Its `Debug` redacts the key bytes.
+    pub permit_key: Option<PermitKey>,
 }
 
 fn u16_field(v: u32) -> Result<u16, HelloError> {
@@ -426,17 +438,52 @@ pub fn validate_hello(h: proto::Hello, transport: Transport) -> Result<ValidHell
     })
 }
 
-/// Validates a received HELLO_ACK body.
+/// Validates a received HELLO_ACK body. `initiator` is the receiving side's own role (the ack's receiver initiated
+/// the session); it decides whether the permit-key fields must be present (§3.6 rule 14).
 pub fn validate_hello_ack(
-    a: proto::HelloAck,
+    mut a: proto::HelloAck,
     transport: Transport,
+    initiator: ServiceRole,
+) -> Result<ValidHelloAck, HelloError> {
+    let result = validate_hello_ack_fields(&mut a, transport, initiator);
+    // The wire copy of the key is wiped whatever the outcome; only the validated PermitKey keeps it.
+    a.permit_key.zeroize();
+    result
+}
+
+fn validate_hello_ack_fields(
+    a: &mut proto::HelloAck,
+    transport: Transport,
+    initiator: ServiceRole,
 ) -> Result<ValidHelloAck, HelloError> {
     let hello = validate_hello(
-        a.hello.ok_or(HelloError::Missing { field: "hello" })?,
+        a.hello
+            .take()
+            .ok_or(HelloError::Missing { field: "hello" })?,
         transport,
     )?;
     let cap_key_id = NonZeroU32::new(a.cap_key_id).ok_or(HelloError::ZeroCapKeyId)?;
-    Ok(ValidHelloAck { hello, cap_key_id })
+    // SEAM-08 OD-RPC-08: the permit key travels only from a Storage acceptor to an Lb initiator
+    let permit_key = if hello.role == ServiceRole::Storage && initiator == ServiceRole::Lb {
+        let key_ref = <[u8; PERMIT_KEY_REF_LEN]>::try_from(a.permit_key_ref.as_slice())
+            .map_err(|_| HelloError::PermitKey)?;
+        let key = <[u8; PERMIT_KEY_LEN]>::try_from(a.permit_key.as_slice())
+            .map_err(|_| HelloError::PermitKey)?;
+        let generation = NonZeroU64::new(a.permit_key_generation).ok_or(HelloError::PermitKey)?;
+        Some(PermitKey::new(key_ref, generation, key))
+    } else if !a.permit_key_ref.is_empty()
+        || !a.permit_key.is_empty()
+        || a.permit_key_generation != 0
+    {
+        return Err(HelloError::UnexpectedPermitKey);
+    } else {
+        None
+    };
+    Ok(ValidHelloAck {
+        hello,
+        cap_key_id,
+        permit_key,
+    })
 }
 
 /// What this side offers in its own HELLO.
@@ -774,23 +821,94 @@ mod tests {
 
     #[test]
     fn hello_ack_needs_its_hello_and_a_key_id() {
-        let ack = |cap_key_id, hello| proto::HelloAck { hello, cap_key_id };
-        let v = validate_hello_ack(ack(7, Some(sample(Transport::Uds))), Transport::Uds).unwrap();
+        // The sample HELLO is a Storage acceptor's; an Lb initiator receives it with the permit key (rule 14).
+        let ack = |cap_key_id, hello| proto::HelloAck {
+            hello,
+            cap_key_id,
+            permit_key_ref: vec![0x6B; 16],
+            permit_key: vec![0x4B; 16],
+            permit_key_generation: 1,
+        };
+        let lb = ServiceRole::Lb;
+        let v =
+            validate_hello_ack(ack(7, Some(sample(Transport::Uds))), Transport::Uds, lb).unwrap();
         assert_eq!(v.cap_key_id.get(), 7);
         assert_eq!(
-            validate_hello_ack(ack(0, Some(sample(Transport::Uds))), Transport::Uds),
+            validate_hello_ack(ack(0, Some(sample(Transport::Uds))), Transport::Uds, lb),
             Err(HelloError::ZeroCapKeyId)
         );
         assert_eq!(
-            validate_hello_ack(ack(7, None), Transport::Uds),
+            validate_hello_ack(ack(7, None), Transport::Uds, lb),
             Err(HelloError::Missing { field: "hello" })
         );
         let mut bad = sample(Transport::Uds);
         bad.nonce.clear();
         assert_eq!(
-            validate_hello_ack(ack(7, Some(bad)), Transport::Uds),
+            validate_hello_ack(ack(7, Some(bad)), Transport::Uds, lb),
             Err(HelloError::NonceLength)
         );
+    }
+
+    // SEAM-08 OD-RPC-08: both halves of the permit-key pairing rule (Storage -> Lb only)
+    #[test]
+    fn hello_ack_permit_key_pairing() {
+        let ack = |key_ref: Vec<u8>, key: Vec<u8>, generation| proto::HelloAck {
+            hello: Some(sample(Transport::Uds)),
+            cap_key_id: 7,
+            permit_key_ref: key_ref,
+            permit_key: key,
+            permit_key_generation: generation,
+        };
+        let (lb, storage) = (ServiceRole::Lb, ServiceRole::Storage);
+        // PRESERVE: the Lb initiator gets the key, named by its ref and generation.
+        let v =
+            validate_hello_ack(ack(vec![0x6B; 16], vec![0x4B; 16], 3), Transport::Uds, lb).unwrap();
+        let k = v.permit_key.expect("the Storage -> Lb ack carries the key");
+        assert_eq!(k.key_ref(), &[0x6B; 16]);
+        assert_eq!(k.generation().get(), 3);
+        // PRESERVE: a Storage initiator (peer session) gets no key and needs none.
+        let v = validate_hello_ack(ack(vec![], vec![], 0), Transport::Uds, storage).unwrap();
+        assert!(v.permit_key.is_none());
+        // DENY on the Storage -> Lb pairing: absent, short, long, generation 0.
+        for (r, k, g) in [
+            (vec![], vec![], 0),
+            (vec![0x6B; 16], vec![], 3),
+            (vec![], vec![0x4B; 16], 3),
+            (vec![0x6B; 15], vec![0x4B; 16], 3),
+            (vec![0x6B; 16], vec![0x4B; 17], 3),
+            (vec![0x6B; 16], vec![0x4B; 16], 0),
+        ] {
+            assert_eq!(
+                validate_hello_ack(ack(r, k, g), Transport::Uds, lb),
+                Err(HelloError::PermitKey)
+            );
+        }
+        // DENY on a Storage -> Storage ack: any permit-key field present.
+        for (r, k, g) in [
+            (vec![0x6B; 16], vec![0x4B; 16], 3),
+            (vec![0x6B; 16], vec![], 0),
+            (vec![], vec![0x4B; 16], 0),
+            (vec![], vec![], 3),
+        ] {
+            assert_eq!(
+                validate_hello_ack(ack(r, k, g), Transport::Uds, storage),
+                Err(HelloError::UnexpectedPermitKey)
+            );
+        }
+        // The key never appears in Debug output, of the wire body or of the validated ack.
+        let wire = ack(vec![0x6B; 16], vec![0x4B; 16], 3);
+        let shown = format!("{wire:?}");
+        assert!(
+            !shown.contains("75, 75"),
+            "wire Debug leaks the key: {shown}"
+        );
+        let v = validate_hello_ack(wire, Transport::Uds, lb).unwrap();
+        let shown = format!("{v:?}");
+        assert!(
+            !shown.contains("75, 75"),
+            "validated Debug leaks the key: {shown}"
+        );
+        assert!(shown.contains("<redacted>"));
     }
 
     #[test]

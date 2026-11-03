@@ -9,6 +9,10 @@ publish.workspace = true
 # SEAM-08 0.2 §3.2: the protobuf bodies (OD-RPC-01 (a): prost, derive only; no prost-build, no protoc, no build.rs)
 # and the SEAM-02 identity and generation types HELLO carries (L1 -> L0, the edge §3.2 allows).
 [dependencies]
+# SEAM-08 0.6 (OD-RPC-08, D14): the permit MAC is HMAC-SHA256 through aws-lc-rs, the workspace crypto provider
+# (SEAM-01); the permit key is zeroized on drop
+aws-lc-rs = { workspace = true }
+zeroize = { workspace = true }
 # SEAM-08 0.4: the SESSION_ERROR body carries SEAM-20's ErrorStatus, decoded by nv_stx_errors::map::rpc (L1 -> L0)
 nv-stx-errors = { workspace = true }
 nv-stx-types = { workspace = true }

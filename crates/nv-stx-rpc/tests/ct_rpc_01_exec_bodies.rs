@@ -5,8 +5,10 @@
 //! under the reference's fixed context. A second test checks the prost mirror against both `.proto` files.
 #![allow(clippy::expect_used, clippy::panic, clippy::indexing_slicing)] // test file (SEAM-01 §3.11)
 
+use core::num::NonZeroU64;
 use nv_stx_rpc::exec::{self as ex, ExecError, PermitContext, TargetKind};
 use nv_stx_rpc::features::{Feature, FeatureSet};
+use nv_stx_rpc::permit::{PermitKey, permit_mac_input, sign_permit};
 use nv_stx_rpc::proto::exec as px;
 use nv_stx_rpc::proto::{Envelope, EnvelopeScope, ResponseEnvelope};
 use prost::Message;
@@ -78,6 +80,13 @@ fn ct_rpc_01_exec_bodies_golden_fixtures() {
         commit_id: &COMMIT,
         total_len: 5,
     };
+    // The reference's session permit key (a fixed test vector, SEAM-08 0.6 §3.6 rule 14).
+    let key = PermitKey::new(
+        [0x6B; 16],
+        NonZeroU64::new((1 << 33) + 3).expect("non-zero"),
+        [0x4B; 16],
+    );
+    let (mut signed_ok, mut mac_input) = (None, None);
     let mut seen = std::collections::BTreeMap::<String, usize>::new();
     for line in CASES
         .lines()
@@ -107,7 +116,17 @@ fn ct_rpc_01_exec_bodies_golden_fixtures() {
                 verdict(ex::validate_accepted(&a, k, &s))
             }
             "event" => verdict(ex::validate_event(&round(name, &bytes), 1 << 20)),
-            "permit" => verdict(ex::validate_permit(&round(name, &bytes), &cx)),
+            "permit" => {
+                let p: px::FinalValidationPermit = round(name, &bytes);
+                if name == "permit-signed-ok" {
+                    signed_ok = Some(p.clone());
+                }
+                verdict(ex::validate_permit(&p, &cx, &key))
+            }
+            "permit-mac-input" => {
+                mac_input = Some(bytes.clone());
+                "-".to_owned()
+            }
             "permit-binding" => verdict(ex::validate_permit_binding(&round(name, &bytes), &cx)),
             "completed-put" => verdict(ex::validate_completed(
                 &round(name, &bytes),
@@ -130,7 +149,17 @@ fn ct_rpc_01_exec_bodies_golden_fixtures() {
         assert_eq!(got, want, "{name}");
         *seen.entry(message.to_owned()).or_default() += 1;
     }
-    assert_eq!(seen.len(), 13, "{seen:?}");
+    assert_eq!(seen.len(), 14, "{seen:?}");
+    // §3.28: the shared encoder writes exactly the reference's MAC input, and signing reproduces the reference's tag.
+    let p = signed_ok.expect("permit-signed-ok");
+    assert_eq!(
+        Some(permit_mac_input(&p).expect("valid")),
+        mac_input,
+        "MAC input"
+    );
+    let mut resigned = p.clone();
+    sign_permit(&mut resigned, &key).expect("sign");
+    assert_eq!(resigned, p, "sign_permit reproduces the reference tag");
 }
 
 fn truncations<M: Message + Default + PartialEq>(name: &str, bytes: &[u8]) {
@@ -177,11 +206,15 @@ fn ct_rpc_02_exec_bodies_truncated() {
             }
             "credit-grant" => truncations::<px::CreditGrant>(name, &bytes),
             "cancel" => truncations::<px::Cancel>(name, &bytes),
+            "permit-mac-input" => continue, // raw MAC input bytes, not a protobuf message
             other => panic!("{name}: message {other}"),
         }
         n += 1;
     }
-    assert_eq!(n, 59, "every golden case but the two unknown-variant ones");
+    assert_eq!(
+        n, 71,
+        "every golden case but the two unknown-variant ones and the MAC input"
+    );
 }
 
 /// (file, message, field, tag) for every field of the mirrored messages.
@@ -350,6 +383,7 @@ const FIELDS: &[(&str, &str, &str, u32)] = &[
     ("exec", "PermitAuth", "alg", 1),
     ("exec", "PermitAuth", "key_ref", 2),
     ("exec", "PermitAuth", "value", 3),
+    ("exec", "PermitAuth", "key_generation", 4),
     ("exec", "Cancel", "reason", 1),
     ("exec", "Cancel", "transport_reason", 2),
     ("exec", "Cancel", "fence_seq", 3),

@@ -7,6 +7,7 @@
 
 use nv_stx_rpc::hello::{Transport, validate_hello, validate_hello_ack};
 use nv_stx_rpc::proto::{Hello, HelloAck};
+use nv_stx_types::topology::ServiceRole;
 use prost::Message;
 
 const CASES: &str = include_str!("../../../schemas/rpc/v1/fixtures/hello.v1/cases.tsv");
@@ -41,11 +42,18 @@ fn ct_rpc_01_hello_bodies_golden_fixtures() {
                 let re = h.encode_to_vec();
                 (validate_hello(h, t).map(|_| ()), re)
             }
-            "hello_ack" => {
+            // SEAM-08 OD-RPC-08: the receiver of `hello_ack` is an Lb initiator, of `hello_ack_peer` a Storage
+            // initiator (the permit-key pairing rule)
+            "hello_ack" | "hello_ack_peer" => {
                 let a =
                     HelloAck::decode(bytes.as_slice()).unwrap_or_else(|e| panic!("{name}: {e}"));
                 let re = a.encode_to_vec();
-                (validate_hello_ack(a, t).map(|_| ()), re)
+                let initiator = if message == "hello_ack" {
+                    ServiceRole::Lb
+                } else {
+                    ServiceRole::Storage
+                };
+                (validate_hello_ack(a, t, initiator).map(|_| ()), re)
             }
             other => panic!("{name}: message {other}"),
         };

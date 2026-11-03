@@ -646,15 +646,18 @@ pub struct ChecksumValue {
 /// The permit authenticator (OD-RPC-08 (b)).
 #[derive(Clone, PartialEq, Eq, ::prost::Message)]
 pub struct PermitAuth {
-    /// Algorithm code; none is registered in 0.5.
+    /// Algorithm code; 0.6 registers 1, HMAC-SHA256.
     #[prost(uint32, tag = "1")]
     pub alg: u32,
-    /// Key reference.
+    /// Key reference (16 bytes with `alg` 1: `HelloAck.permit_key_ref`).
     #[prost(bytes = "vec", tag = "2")]
     pub key_ref: Vec<u8>,
-    /// MAC or signature.
+    /// The MAC (the 32-byte tag with `alg` 1).
     #[prost(bytes = "vec", tag = "3")]
     pub value: Vec<u8>,
+    /// The key's session epoch (`HelloAck.permit_key_generation`; 0.6).
+    #[prost(uint64, tag = "4")]
+    pub key_generation: u64,
 }
 
 /// `CANCEL` (0x20).

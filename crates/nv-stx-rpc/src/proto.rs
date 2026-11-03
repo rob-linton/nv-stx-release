@@ -158,8 +158,9 @@ pub struct Hello {
     pub cap_key_share: Vec<u8>,
 }
 
-/// `HELLO_ACK` (0x02).
+/// `HELLO_ACK` (0x02). `Debug` is written by hand: `permit_key` is a secret (SEAM-08 0.6 §3.6 rule 14).
 #[derive(Clone, PartialEq, Eq, ::prost::Message)]
+#[prost(skip_debug)]
 pub struct HelloAck {
     /// The acceptor's own HELLO fields.
     #[prost(message, optional, tag = "1")]
@@ -167,6 +168,28 @@ pub struct HelloAck {
     /// Never 0.
     #[prost(uint32, tag = "2")]
     pub cap_key_id: u32,
+    /// 0.6: names the session's permit key (16 bytes; Storage acceptor to Lb initiator only).
+    #[prost(bytes = "vec", tag = "3")]
+    pub permit_key_ref: Vec<u8>,
+    /// 0.6: the session's 16-byte permit key. Secret.
+    #[prost(bytes = "vec", tag = "4")]
+    pub permit_key: Vec<u8>,
+    /// 0.6: the session epoch, never 0 on the Storage-to-Lb pairing.
+    #[prost(uint64, tag = "5")]
+    pub permit_key_generation: u64,
+}
+
+impl core::fmt::Debug for HelloAck {
+    fn fmt(&self, f: &mut core::fmt::Formatter<'_>) -> core::fmt::Result {
+        // SEAM-08 OD-RPC-08: the permit key is a secret; only its length is shown
+        f.debug_struct("HelloAck")
+            .field("hello", &self.hello)
+            .field("cap_key_id", &self.cap_key_id)
+            .field("permit_key_ref", &self.permit_key_ref)
+            .field("permit_key_len", &self.permit_key.len())
+            .field("permit_key_generation", &self.permit_key_generation)
+            .finish()
+    }
 }
 
 /// `GOAWAY` (0x40).

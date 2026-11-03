@@ -11,6 +11,9 @@ use crate::proto;
 use crate::proto::exec as px;
 use crate::status::RpcStatus;
 
+pub mod client;
+pub mod server;
+
 /// SEAM-02 identifier length.
 pub const ID_LEN: usize = 16;
 /// `Dispatch.op` (S3OperationWire) carriage bound.
@@ -116,6 +119,16 @@ pub const PAYLOAD_CLASSES: core::ops::RangeInclusive<u32> = 0x0401..=0x0404;
 pub const DIGEST_SHA256: u32 = 1;
 /// SEAM-05 `ValidatedChecks` bits 0-4.
 pub const VALIDATED_KNOWN: u32 = 0x1F;
+/// `CancelReason::CLIENT_ABORT`: client disconnect or abort.
+pub const CANCEL_CLIENT_ABORT: u32 = 1;
+/// `CancelReason::DEADLINE`: the lb's deadline expired.
+pub const CANCEL_DEADLINE: u32 = 2;
+/// `CancelReason::PAYLOAD_INVALID`: signature, trailer, checksum or length invalid; the worker abandons.
+pub const CANCEL_PAYLOAD_INVALID: u32 = 3;
+/// `CancelReason::DRAIN`: worker drain.
+pub const CANCEL_DRAIN: u32 = 4;
+/// `CancelReason::REVOKED`: capability, admission or session revoked.
+pub const CANCEL_REVOKED: u32 = 5;
 /// `CancelReason::TRANSPORT`.
 pub const CANCEL_TRANSPORT: u32 = 6;
 
@@ -186,12 +199,22 @@ pub enum ExecError {
         /// The `TransportKind` code.
         kind: u32,
     },
-    /// The permit's `auth.alg` is not one this release implements. In 0.5 none is registered, so every permit is
-    /// refused until OD-RPC-08's form is decided (never an unauthenticated default).
+    /// The permit's `auth.alg` is not one this release implements (0.6: only 1, HMAC-SHA256; never an
+    /// unauthenticated default).
     PermitAuthUnsupported {
         /// The algorithm code.
         alg: u32,
     },
+    /// An `auth` field breaks the rule `alg` 1 fixes (`key_ref` 16 bytes, `key_generation` non-zero, `value` 32
+    /// bytes; §3.28).
+    PermitAuthMalformed {
+        /// The field.
+        field: &'static str,
+    },
+    /// No retained permit key has this (`key_ref`, `key_generation`) (§3.6 rule 14).
+    PermitKeyUnknown,
+    /// The permit's tag does not verify under its key (§3.28).
+    PermitTagInvalid,
     /// The permit is bound to another stream, execution, commit or length.
     PermitBinding {
         /// The binding that failed.
@@ -207,9 +230,11 @@ impl ExecError {
             ExecError::RequiredFeatureUnknown => RpcStatus::RequiredFeatureUnknown,
             ExecError::NamespaceMismatch => RpcStatus::NamespaceMismatch,
             ExecError::TransportUnsupported { .. } => RpcStatus::TransportUnavailable,
-            ExecError::PermitAuthUnsupported { .. } | ExecError::PermitBinding { .. } => {
-                RpcStatus::PermitMismatch
-            }
+            ExecError::PermitAuthUnsupported { .. }
+            | ExecError::PermitAuthMalformed { .. }
+            | ExecError::PermitKeyUnknown
+            | ExecError::PermitTagInvalid
+            | ExecError::PermitBinding { .. } => RpcStatus::PermitMismatch,
             _ => RpcStatus::ProtocolViolation,
         }
     }
@@ -232,6 +257,9 @@ impl ExecError {
             ExecError::Inconsistent { .. } => "Inconsistent",
             ExecError::TransportUnsupported { .. } => "TransportUnsupported",
             ExecError::PermitAuthUnsupported { .. } => "PermitAuthUnsupported",
+            ExecError::PermitAuthMalformed { .. } => "PermitAuthMalformed",
+            ExecError::PermitKeyUnknown => "PermitKeyUnknown",
+            ExecError::PermitTagInvalid => "PermitTagInvalid",
             ExecError::PermitBinding { .. } => "PermitBinding",
         }
     }
@@ -836,21 +864,18 @@ pub fn validate_permit_binding(
     Ok(())
 }
 
-/// Permit `auth.alg` codes this release implements. Empty in 0.5: OD-RPC-08 leaves MAC or signature, and its key,
-/// open with SEAM-13/05.
-pub const PERMIT_AUTH_ALGS: [u32; 0] = [];
+/// Permit `auth.alg` codes this release implements (0.6, OD-RPC-08 decided): 1, HMAC-SHA256
+/// ([`crate::permit::PERMIT_ALG_HMAC_SHA256`]).
+pub const PERMIT_AUTH_ALGS: [u32; 1] = [crate::permit::PERMIT_ALG_HMAC_SHA256];
 
-/// Checks a permit completely: [`validate_permit_binding`], then `auth.alg`. In 0.5 no algorithm is registered, so
-/// every permit is refused here: there is no unauthenticated default (SEAM-08 OD-RPC-08; INV-RPC-06). Verifying the
-/// MAC or signature itself arrives with the registered algorithm.
-pub fn validate_permit(p: &px::FinalValidationPermit, cx: &PermitContext<'_>) -> Result<()> {
-    validate_permit_binding(p, cx)?;
-    let alg = need(&p.auth, "auth")?.alg;
-    if PERMIT_AUTH_ALGS.contains(&alg) {
-        Ok(())
-    } else {
-        Err(ExecError::PermitAuthUnsupported { alg })
-    }
+/// Checks a permit completely: [`validate_permit_binding`], then the MAC under the key `keys` names
+/// ([`crate::permit::verify_permit`]). There is no unauthenticated default (SEAM-08 OD-RPC-08; INV-RPC-06).
+pub fn validate_permit(
+    p: &px::FinalValidationPermit,
+    cx: &PermitContext<'_>,
+    keys: &impl crate::permit::PermitKeys,
+) -> Result<()> {
+    crate::permit::verify_permit(p, cx, keys)
 }
 
 /// Checks a `Completed` for a dispatch of `kind` (§3.9).

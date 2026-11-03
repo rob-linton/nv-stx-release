@@ -2578,9 +2578,11 @@ version = "0.1.0"
 name = "nv-stx-rpc"
 version = "0.1.0"
 dependencies = [
+ "aws-lc-rs",
  "nv-stx-errors",
  "nv-stx-types",
  "prost 0.14.4",
+ "zeroize",
 ]
 
 [[package]]

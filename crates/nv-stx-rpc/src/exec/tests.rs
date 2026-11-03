@@ -640,6 +640,7 @@ fn permit() -> FinalValidationPermit {
             alg: 1,
             key_ref: vec![1; 8],
             value: vec![2; 32],
+            key_generation: 1,
         }),
     }
 }
@@ -685,9 +686,9 @@ fn permit_binding_both_halves() {
 }
 
 #[test]
-fn no_permit_is_accepted_until_an_auth_algorithm_is_registered() {
-    // SEAM-08 OD-RPC-08: no unauthenticated default (plan D14). A permit that binds correctly is still refused, for every
-    // algorithm code, because 0.5 registers none.
+fn only_the_registered_auth_algorithm_is_accepted() {
+    // SEAM-08 OD-RPC-08: no unauthenticated default (D14). 0.6 registers alg 1 (HMAC-SHA256) only.
+    use crate::permit::{PermitKey, sign_permit};
     let s = scope();
     let x = exec_ref();
     let cx = PermitContext {
@@ -696,24 +697,41 @@ fn no_permit_is_accepted_until_an_auth_algorithm_is_registered() {
         commit_id: &COMMIT,
         total_len: 5,
     };
-    for alg in [0, 1, 2, u32::MAX] {
-        let mut p = permit();
+    let key = PermitKey::new(
+        [0x6B; 16],
+        core::num::NonZeroU64::new(3).expect("3"),
+        [0x4B; 16],
+    );
+    assert_eq!(PERMIT_AUTH_ALGS, [1]);
+    // PRESERVE: a permit signed under the session key passes the full check.
+    let mut signed = permit();
+    sign_permit(&mut signed, &key).expect("sign");
+    assert_eq!(validate_permit(&signed, &cx, &key), Ok(()));
+    // DENY: every other algorithm code, with a well-formed binding and tag.
+    for alg in [0, 2, u32::MAX] {
+        let mut p = signed.clone();
         p.auth.as_mut().expect("a").alg = alg;
         assert!(validate_permit_binding(&p, &cx).is_ok());
         assert_eq!(
-            validate_permit(&p, &cx),
+            validate_permit(&p, &cx, &key),
             Err(ExecError::PermitAuthUnsupported { alg })
         );
-        assert_eq!(
-            ExecError::PermitAuthUnsupported { alg }.status(),
-            RpcStatus::PermitMismatch
-        );
     }
-    // A binding defect is reported before the algorithm.
-    let mut p = permit();
+    for e in [
+        ExecError::PermitAuthUnsupported { alg: 0 },
+        ExecError::PermitAuthMalformed {
+            field: "auth.value",
+        },
+        ExecError::PermitKeyUnknown,
+        ExecError::PermitTagInvalid,
+    ] {
+        assert_eq!(e.status(), RpcStatus::PermitMismatch, "{e:?}");
+    }
+    // A binding defect is reported before the MAC.
+    let mut p = signed;
     p.actual_len = 6;
     assert_eq!(
-        validate_permit(&p, &cx).map_err(ExecError::name),
+        validate_permit(&p, &cx, &key).map_err(ExecError::name),
         Err("PermitBinding")
     );
 }

@@ -1,5 +1,5 @@
 // x-nv-stx-seam: SEAM-08
-// x-nv-stx-seam-version: 0.5
+// x-nv-stx-seam-version: 0.6
 //
 // nvrpc/1 session messages (SEAM-08 §3.6): the bodies of the HELLO (0x01) and HELLO_ACK (0x02) frames. Field numbers
 // are append-only and never reused; a retired number goes into `reserved` (§5). The SEAM-02, SEAM-09, SEAM-11 and
@@ -78,6 +78,11 @@ message Hello {
 message HelloAck {
   Hello hello = 1;
   uint32 cap_key_id = 2;                      // never 0; names this session's capability MAC key (SEAM-14 §3.15)
+  // 0.6, §3.6 rule 14: the session's permit MAC key. All three only from a Storage acceptor to an Lb initiator,
+  // absent on every other pairing. permit_key is a secret: never logged, traced or persisted.
+  bytes permit_key_ref = 3;                   // 16 random bytes; names the key (PermitAuth.key_ref)
+  bytes permit_key = 4;                       // 16 bytes; the HMAC-SHA256 key
+  uint64 permit_key_generation = 5;           // session epoch, never 0 (PermitAuth.key_generation)
 }
 
 // GOAWAY (0x40, stream 0; §3.6 rule 11, §3.22).
