@@ -14,5 +14,6 @@
 pub const SEAM_VERSION: &str = "0.27";
 
 pub mod bootstrap;
+pub mod effective;
 pub mod updater_journal;
 pub mod upgrade_record;

@@ -11,7 +11,59 @@
 )]
 mod signing;
 
-fn main() {}
+// WP-D0-16 P5-3a: the lb's SEAM-19 §3.10 effective configuration (`nv-stx.lb-config.v1`)
+mod config;
+
+/// SEAM-19 L553 exit codes.
+const EXIT_OK: u8 = 0;
+/// Usage error (no `--config`, an extra argument): never restarted.
+const EXIT_USAGE: u8 = 64;
+/// Configuration invalid: never restarted (`RestartPreventExitStatus=64 69 78`).
+const EXIT_CONFIG: u8 = 78;
+
+// The exit status is returned from `main`, so destructors run (no `std::process::exit`, which the workspace denies:
+// services exit through nv-stx-runtime, which has no exit API yet).
+fn main() -> std::process::ExitCode {
+    std::process::ExitCode::from(run(std::env::args_os().skip(1)))
+}
+
+/// The lb's start, from its arguments (SEAM-19 §3.2: `nv-stx-lb --config <path>`, nothing else).
+///
+/// P5-3a validates the configuration and stops. The storage session, the `lb.s3` listener and the sd_notify
+/// `READY=1` follow in P5-3c/d. A refusal is a `tracing::error!` event naming the rule and the key path (SEAM-18
+/// owns the subscriber; until it is installed the event is not written anywhere, and the exit status alone carries
+/// the outcome). The configuration holds paths and addresses only, never a secret (SEAM-08 INV-RPC-19).
+fn run(args: impl IntoIterator<Item = std::ffi::OsString>) -> u8 {
+    let mut args = args.into_iter();
+    let path = match (args.next(), args.next(), args.next()) {
+        (Some(flag), Some(path), None) if flag == "--config" => std::path::PathBuf::from(path),
+        _ => {
+            tracing::error!(rule = "usage", "nv-stx-lb takes exactly `--config <path>`");
+            return EXIT_USAGE;
+        }
+    };
+    match config::load(&path) {
+        Ok(cfg) => {
+            tracing::info!(
+                generation = cfg.generation,
+                frontend = ?cfg.frontend.addresses,
+                interface = cfg.frontend.interface.as_str(),
+                lb_s3_port = ?cfg.lb_s3.port,
+                storage_rpc = %cfg.storage_rpc_socket().display(),
+                storage_payload = %cfg.storage_payload_socket().display(),
+                "configuration valid"
+            );
+            #[cfg(feature = "bed-file-identity")]
+            tracing::info!(identity = ?cfg.identity, "bed file identity (paths only)");
+            EXIT_OK
+        }
+        Err(e) => {
+            // SEAM-19 INV-DEP-30: exit 78 is never restarted and never looks ready
+            tracing::error!(rule = e.rule(), error = %e, "configuration refused");
+            EXIT_CONFIG
+        }
+    }
+}
 
 /// CT-FFI-11 (SEAM-10 §10, unit half, generic host): with or without CP-015 built in, this process maps no shim or
 /// vendor library, locks no memory and holds no device context. CP-015 is never activated here, so its being linked
@@ -22,7 +74,9 @@ mod ct_ffi_11 {
 
     #[test]
     fn ct_ffi_11_idle_lb_loads_no_native_code() {
-        super::main();
+        // The real start path up to the first configuration read (no arguments: usage, 64). `main` would read this
+        // test binary's own argv and exit the process.
+        assert_eq!(super::run(std::iter::empty()), super::EXIT_USAGE);
         let o = observe_self().unwrap();
         assert!(
             o.harness_healthy(),

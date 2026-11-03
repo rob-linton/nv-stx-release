@@ -17,6 +17,11 @@ generic = ["provider-cp-013", "provider-cp-018", "provider-cp-021"]
 # D35 item 4 (SEAM-10 §3.24; SEAM-01 §3.3 [fabric-providers]): the non-NVIDIA RDMA provider. In neither `default`
 # nor `generic`; with the null-backend fabric shim only, it cannot register on any host.
 provider-fabric = ["dep:nv-stx-fabric-transport"]
+# WP-D0-16 P5-3a (the XO's ruling: a file-backed SEAM-13 CertResolver for the bed and dev profile only): the lb accepts
+# the `identity.files` table of its config only in a build with this feature. SEAM-19 §3.10: a development posture is
+# never a configuration key, so a production build refuses the table as an unknown key (exit 78). In no other feature
+# set; never in `default` or `generic`.
+bed-file-identity = []
 
 [dependencies]
 nv-stx-runtime = { workspace = true }
@@ -47,10 +52,16 @@ nv-stx-cp-021-s3 = { workspace = true, optional = true }
 nv-stx-fabric-transport = { workspace = true, optional = true }
 # D36 D7: the cached SigV4 kSigning is zeroized on drop (SEAM-14 INV-AUZ-19)
 zeroize = { workspace = true }
+# WP-D0-16 P5-3a: the `nv-stx.lb-config.v1` values (deny unknown keys) and the start diagnostics; both [library], no
+# provider crate (the operator's standing order of 3 November 2026)
+serde = { workspace = true }
+tracing = { workspace = true }
 
 # D35 CT-FFI-11 (generic host): the native-absence oracle for the bin unit test and tests/ct_ffi_11_artifact.rs.
 [dev-dependencies]
 nv-stx-testkit = { workspace = true }
+# P5-3a config tests build effective-config files
+serde_json = { workspace = true }
 
 [lints]
 workspace = true
