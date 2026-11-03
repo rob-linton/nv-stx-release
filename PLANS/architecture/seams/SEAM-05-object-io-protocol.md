@@ -3,7 +3,7 @@
 | Field | Value |
 |---|---|
 | Seam ID / slug / code | SEAM-05 / object-io-protocol / IO |
-| Version | 0.2 (draft for M0 freeze) |
+| Version | 0.3 (draft for M0 freeze) |
 | Status | Draft: [ARCH] items are architecture decisions; [PROPOSED] items need M0 review |
 | Date | 31 October 2026 |
 | Guarding skill | `.claude/skills/nv-stx-seam-object-io-protocol/SKILL.md` |
@@ -680,6 +680,32 @@ Byte homes of the logical fields [PROPOSED] (IO defines meaning only; bytes are 
 | `generation`, `tenant_id`, `namespace_id`, `bucket_id` | SEAM-03 `ObjectVersion.generation` and key prefix; tenant and namespace are also in the SEAM-04 page header |
 | `MultipartAssembly.parts` | SEAM-04 §3.13 part-manifest entries of an `ASSEMBLY` manifest, each referencing a part's own manifest by `manifest_id` and root digest (no extent is copied); part number, part generation and checksums in SEAM-03 `MultipartPart` (`0x31`) |
 | `page_extent_bound` | Not persisted; ≤ 509 entries follows from the SEAM-04 32 KiB page (128 B header, 64 B entries, 4 B CRC) |
+
+**Pipeline digest (0.3)** [PROPOSED]. SEAM-03 requires `ObjectVersion.representation.pipeline_digest`: alg 1, which
+is SHA-256, with 32 bytes (SEAM-03 §3.6.2 representation row). IO defines its input, which is the bucket's pinned
+transform selection at publication (SEAM-02 §3.13 `BucketContext`). The digest is SHA-256 over these, concatenated:
+1. the 19-byte label `"nv-stx/pipeline/v1\0"`;
+2. `pipeline_generation` (u64);
+3. the DM-CBE of `deduplication` (`Selection<DedupSelection>`);
+4. the DM-CBE of `compression` (`Selection<CodecSelection>`);
+5. the DM-CBE of `encryption` (`BucketEncryptionSummary`: profile ID, mode, security domain);
+6. `record_format_version` (u16).
+
+Two versions share a digest exactly when they were published under the same pinned pipeline, so a reuse or GET
+planner can compare one value. The bucket name, bucket ID and generation are not inputs. The function is
+`nv_stx_object_io::pipeline::digest::pipeline_digest` (INV-IO-53, CT-IO-58). For a bucket with no transforms and
+encryption `none`, at pipeline generation 1, profile `[0x0E; 16]`, security domain `[0x0F; 16]` and
+`record_format_version` 1, the input is 67 bytes and the digest is
+`358fa5741531a7db3104902914feadf56a0f9a8eecf8b6679e500228f9f48a14`.
+
+**Permit verdict (0.3)** [PROPOSED]. SEAM-08 0.6 §3.6 rule 14 (a) requires the worker's verified-permit verdict to be
+durable before any publication step. Its logical content is
+`PermitVerdict { commit_id: CommitId, permit_id: [u8; 16], actual_len: u64, digest: [u8; 32] }`, the values the
+worker matched (INV-IO-19, INV-IO-20).
+- **Byte home:** the SEAM-03 StagingLease (`0x24`) body, when that body is defined.
+- **Walking skeleton until then:** it has no StagingLease record (WP-D0-13 S2b-2, B7), so it publishes in the same
+  request that verified the permit. A crash before the commit leaves no recorded verdict, and SEAM-08 rule 14 (b)
+  then abandons the candidate (`NotCommitted` only after fencing). Nothing is ever published by re-verifying.
 
 ### 3.13 Validation gates, hook positions and release decision
 
@@ -1448,6 +1474,7 @@ development session owns [ARCH] (MVP §20 L1536; PDE §6 L131). Names are stable
 | INV-IO-50 | No cancellation or management action invents successful durability, releases retained protection, drops the last valid copy or reclaims a live buffer early | [ARCH] (ADMIN §4 L151; §9.3 L299) |
 | INV-IO-51 | Live metrics, telemetry, the console and external monitoring never block storage, discard required audit records or enter the durability/availability path | [ARCH] (MVP §16 L1169; §18 L1313) |
 | INV-IO-52 | A transaction conflict on any guard key is retried with full guard re-evaluation and is never reported as a precondition failure | [PROPOSED] |
+| INV-IO-53 | Every `ObjectVersion.representation.pipeline_digest` is the §3.12 pipeline digest of the bucket's pinned selection at publication, computed only by `nv_stx_object_io::pipeline::digest::pipeline_digest`, never a constant, a placeholder or a digest of anything else | [PROPOSED] (0.3) |
 
 ## 5 Versioning and compatibility
 
@@ -1673,6 +1700,7 @@ privileged API (MKT §16 L720; PDE §7 L153).
 | CT-IO-55 | Conflict on a non-head guard key (quota, policy stripe) during an `If-None-Match: *` PUT: retried with full re-evaluation and committed when the condition still holds; 412 only when the head changed (INV-IO-52) | real-card |
 | CT-IO-56 | Raw sub-record range read releases only bytes covered by a verified checksum; compressed/encrypted records are verified whole before slicing (OD-IO-21) | real-card |
 | CT-IO-57 | Read audit A2 under a namespace policy that requires read audit: no GET/range response byte precedes the begin record's `AuditRef`; a stream killed after the first byte leaves a begin record reconciled as `interrupted`; at the SEAM-18 `recovery-floor` tier such reads are refused with `TEL_AUDIT_RESERVE_FULL` while unaudited reads continue (SEAM-18 §3.7, §3.9; OD-TEL-05) | real-card |
+| CT-IO-58 | The §3.12 pipeline digest (INV-IO-53, 0.3). **Golden:** the §3.12 example selection gives the stated 67-byte input and digest, computed independently from the text (a Python `hashlib` byte string, recorded in the test). **PRESERVE:** two contexts that differ only in bucket ID, bucket name or bucket generation give one digest. **DENY:** a change of pipeline generation, either selection, the encryption summary or `record_format_version` each changes the digest. **Falsification:** dropping any one input turns its DENY red | unit |
 
 ## 11 Related seams
 
@@ -1902,3 +1930,4 @@ A change to this seam updates, in the same change set (router skill `nv-stx-seam
 | 0.1 | 31 October 2026 | Operator decisions D1-D23 recorded; §14 source trace row for MVP §6 L468-L486 now reads "record directory and optional fingerprint index" instead of "chunk directory", matching MVP §6 L477 as amended by operator decision, 31 October 2026 (D15), which closes SEAM-03 OD-MD-20 and SEAM-04 OD-PF-19 at option (a). Wording only: no contract, ID, guard or effect changes (E9 and §11 already name RecordDirectory `0x22` with the optional FingerprintIndex `0x21`), no OD-IO row changes, no M0 §11 recommendation routed to this seam; version stays 0.1 (pre-freeze draft) |
 | 0.1 | 1 November 2026 | D25-D29 sweep (lane nv-stx, doc owner): §9 fsp01 facts follow D26 (DOCA 3.5.0098) and run control follows D25 (`card-guard` heartbeat, throttle-signal pull-back, no run cap); version unchanged (editorial, no contract change) |
 | 0.2 | 1 November 2026 | Gate A pass, WP-M0-18 task 8 (lane nv-stx5, with lane nv-stx as document owner, and SEAM-18 0.4). OD-IO-18 closed at its recommended default: the in-commit `audit.required` outbox event (E11, SEAM-18 path T1) is the publication's audit source; the separate `VersionSeq`-ordered spool is not adopted; export is SEAM-18's (R1 `audit-sealer`, R2 copies). §12 row and the E11 tag updated; `SEAM_VERSION` 0.2. No new INV, CT or OD; no behaviour change and no [ARCH] statement changed |
+| 0.3 | 3 November 2026 | Pipeline digest and permit verdict (lane nv-stx, owner; D36 WP-D0-13 X5-b2, the first real PUT). **Why:** SEAM-03 §3.6.2 requires `representation.pipeline_digest` (SHA-256, 32 bytes) on every ObjectVersion, but no seam defined its input, and the only writer (CP-019's `tikv-pd-fit` scenario) wrote a constant. SEAM-08 0.6 rule 14 (a) (#507) needs a home for the verified-permit verdict. **Change (§3.12):** the pipeline digest is defined (label, pipeline generation, both selections, the encryption summary and the record format version, in SEAM-02 DM-CBE), with a golden example. `PermitVerdict` gets its logical content and byte home: the StagingLease body, plus the skeleton's interim rule that a crash before commit abandons the candidate. New INV-IO-53 and CT-IO-58. Code: `nv_stx_object_io::pipeline::digest`; object-io gains the aws-lc-rs edge (SEAM-01 INV-WS-10, the one crypto API), which the engine's running SHA-256 for permit matching also uses. `SEAM_VERSION` 0.3. No OD changed and no [ARCH] statement changed |

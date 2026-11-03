@@ -8,4 +8,4 @@
 pub mod pipeline;
 
 /// Version of the seam document this crate implements (`PLANS/architecture/seams/SEAM-05-object-io-protocol.md`).
-pub const SEAM_VERSION: &str = "0.2";
+pub const SEAM_VERSION: &str = "0.3";
