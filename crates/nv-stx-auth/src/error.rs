@@ -1,6 +1,7 @@
 //! `AuthError` (SEAM-14 §3.1 `src/error.rs`, §6). Each variant maps to one §6 `AUZ_*` code; the SEAM-20 fragment
 //! `schemas/errors/auz.v1.toml` that registers them does not exist yet, so `code()` is checked against the §6 table.
-//! Variants arrive with the module that raises them; so far `s3cred` (§3.8).
+//! Variants arrive with the module that raises them: `s3cred` (§3.8), `local` (§3.4) and its login-attempt throttle
+//! `local::limiter` (§3.5.1, `RateLimited`).
 
 /// Why an authentication or authorization operation was refused.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -32,6 +33,12 @@ pub enum AuthError {
     /// `AUZ_STALE_GENERATION`: a scoped capability's holder instance generation, admission, policy or fence is stale
     /// (§3.15 steps 3b and 6; 0.12).
     StaleGeneration,
+    /// `AUZ_RATE_LIMITED`: a login-attempt backoff is active (§3.5.1); the same answer for existing and unknown
+    /// accounts. Rendered as HTTP 429 with `Retry-After: retry_after_s`.
+    RateLimited {
+        /// Whole seconds until the later active backoff ends (at least 1).
+        retry_after_s: u32,
+    },
 }
 
 impl AuthError {
@@ -47,11 +54,12 @@ impl AuthError {
             Self::LoginFailed => Some("AUZ_LOGIN_FAILED"),
             Self::CapabilityInvalid => Some("AUZ_CAPABILITY_INVALID"),
             Self::StaleGeneration => Some("AUZ_STALE_GENERATION"),
+            Self::RateLimited { .. } => Some("AUZ_RATE_LIMITED"),
         }
     }
 
     /// Every variant, for the §6 table test.
-    pub const ALL: [AuthError; 9] = [
+    pub const ALL: [AuthError; 10] = [
         Self::CredentialUnknown,
         Self::CredentialRevoked,
         Self::ServiceNotAssigned,
@@ -61,6 +69,7 @@ impl AuthError {
         Self::LoginFailed,
         Self::CapabilityInvalid,
         Self::StaleGeneration,
+        Self::RateLimited { retry_after_s: 1 },
     ];
 }
 

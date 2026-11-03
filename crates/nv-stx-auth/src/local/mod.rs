@@ -7,14 +7,21 @@
 //! - the [`LocalCredentialStore`] trait, implemented by the services;
 //! - [`LocalAccountAuthenticator::verify`].
 //!
-//! The broker's `LoginTransaction` and `AuthenticationResult` (§3.5, §3.6), the login-attempt throttle (§3.5.1) and
-//! sessions (§3.7) come in later slices. The throttle is checked by the broker before a hash permit is taken.
+//! WP-D0-05 slice S3b: the login-attempt throttle [`AttemptLimiter`] (§3.5.1) and
+//! [`LocalAccountAuthenticator::login`], which runs it in the §3.5.1 order (throttle → hash permit → verify → record),
+//! with local-socket attempts served first for a hash permit. Under the permit the throttle is checked again and the
+//! outcome is recorded before the permit is released, so a concurrent burst stays within the window (nv-stx7's B1).
+//! The broker must call `login`, never `verify`, which takes no throttle.
+//!
+//! The broker's `LoginTransaction` and `AuthenticationResult` (§3.5, §3.6) and sessions (§3.7) come in later slices.
 
+pub mod limiter;
 pub mod password;
 
 use core::fmt;
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::{Condvar, Mutex};
+use std::time::Instant;
 
 use aws_lc_rs::rand::{SecureRandom, SystemRandom};
 use nv_stx_types::generation::CredentialGeneration;
@@ -23,6 +30,10 @@ use nv_stx_types::principal::AuthorityScope;
 use zeroize::Zeroizing;
 
 use crate::AuthError;
+pub use limiter::{
+    AccountKey, Attempt, AttemptLimiter, KeyClass, LoginChannel, MECHANISM_LOCAL, Subject,
+    ThrottleEvent, Throttled,
+};
 pub use password::{PasswordPolicy, PhcString, PolicyError, Verified};
 
 /// Concurrent hash computations per host (SEAM-14 §3.4).
@@ -181,41 +192,78 @@ pub struct HashStats {
     pub peak_in_flight: u64,
 }
 
+#[derive(Default)]
+struct PermitState {
+    in_flight: usize,
+    /// Local-socket attempts waiting for a permit; while any waits, no remote attempt takes one (§3.5.1).
+    local_waiting: usize,
+}
+
 struct Permits {
-    in_flight: Mutex<usize>,
+    state: Mutex<PermitState>,
     freed: Condvar,
+}
+
+/// Whether an attempt may take a hash permit now. A local-socket attempt (already counted in `local_waiting` while it
+/// waits) takes any free permit; a remote one also waits while any local-socket attempt waits.
+const fn may_take(s: &PermitState, local: bool) -> bool {
+    // SEAM-14 INV-AUZ-02: local-socket attempts are served before any queued remote attempt, so a remote flood delays
+    // a break-glass login by at most one hash computation (§3.5.1 "Hash permits")
+    s.in_flight < HASH_PERMITS && (local || s.local_waiting == 0)
 }
 
 struct PermitGuard<'a>(&'a Permits);
 
 impl Drop for PermitGuard<'_> {
     fn drop(&mut self) {
-        let mut n = self
+        let mut s = self
             .0
-            .in_flight
+            .state
             .lock()
             .unwrap_or_else(std::sync::PoisonError::into_inner);
-        *n -= 1;
-        self.0.freed.notify_one();
+        s.in_flight -= 1;
+        // local and remote waiters wait on different conditions, so wake them all to re-check
+        self.0.freed.notify_all();
     }
 }
 
 impl Permits {
-    fn acquire(&self, peak: &AtomicU64) -> PermitGuard<'_> {
-        let mut n = self
-            .in_flight
+    fn acquire(&self, peak: &AtomicU64, channel: LoginChannel) -> PermitGuard<'_> {
+        let mut s = self
+            .state
             .lock()
             .unwrap_or_else(std::sync::PoisonError::into_inner);
-        while *n >= HASH_PERMITS {
-            n = self
+        let local = channel == LoginChannel::LocalSocket;
+        if local {
+            s.local_waiting += 1;
+        }
+        while !may_take(&s, local) {
+            s = self
                 .freed
-                .wait(n)
+                .wait(s)
                 .unwrap_or_else(std::sync::PoisonError::into_inner);
         }
-        *n += 1;
-        peak.fetch_max(*n as u64, Ordering::Relaxed);
+        if local {
+            s.local_waiting -= 1;
+        }
+        s.in_flight += 1;
+        if local && s.local_waiting == 0 && s.in_flight < HASH_PERMITS {
+            // remote waiters held back by this attempt may have gone back to sleep while a permit is still free
+            self.freed.notify_all();
+        }
+        peak.fetch_max(s.in_flight as u64, Ordering::Relaxed);
         PermitGuard(self)
     }
+}
+
+/// The result of [`LocalAccountAuthenticator::login`]: the login result and the throttle events the broker emits as
+/// `mgt.session.login_throttled` (§3.21).
+#[derive(Debug)]
+pub struct LoginOutcome {
+    /// The login result. `AUZ_RATE_LIMITED` when a backoff was active (no hash, no lookup).
+    pub result: Result<LocalVerified, AuthError>,
+    /// Windows that entered a backoff period with this attempt.
+    pub audit: Vec<ThrottleEvent>,
 }
 
 /// Verifies local passwords against one store, fixed at construction (INV-AUZ-04).
@@ -253,7 +301,7 @@ impl<S: LocalCredentialStore> LocalAccountAuthenticator<S> {
             policy,
             dummy,
             permits: Permits {
-                in_flight: Mutex::new(0),
+                state: Mutex::new(PermitState::default()),
                 freed: Condvar::new(),
             },
             computed: AtomicU64::new(0),
@@ -310,7 +358,83 @@ impl<S: LocalCredentialStore> LocalAccountAuthenticator<S> {
         login: &LoginName,
         secret: &SecretBytes,
     ) -> Result<LocalVerified, AuthError> {
-        let _permit = self.permits.acquire(&self.peak);
+        let _permit = self.permits.acquire(&self.peak, LoginChannel::Remote);
+        self.verify_held(realm, login, secret)
+    }
+
+    /// One login in the SEAM-14 §3.5.1 order: the throttle, then one hash permit (a local-socket attempt first), then
+    /// [`verify`](Self::verify), then the outcome recorded in the throttle windows.
+    ///
+    /// - `attempt` must name exactly what is verified: this store's authority, `realm`, [`MECHANISM_LOCAL`] and
+    ///   `login`'s text. Otherwise the result is `InvalidInput` and nothing is counted or computed, so no caller can
+    ///   key its failures away from the account it guesses against.
+    /// - A throttled attempt is `AUZ_RATE_LIMITED` with no hash permit, lookup or computation, and is not counted.
+    /// - The throttle is checked again once the permit is held, and the outcome is recorded before the permit is
+    ///   released. So at most [`HASH_PERMITS`] attempts per key are ever between a passed check and their record, and
+    ///   a burst of concurrent attempts verifies at most `free + HASH_PERMITS - 1` per window, not one per attempt
+    ///   (nv-stx7's review B1 of #558). An attempt refused by the second check waited for a permit but computes
+    ///   nothing.
+    /// - Only `AUZ_LOGIN_FAILED` is counted (§3.5.1 "What is counted"); a success resets the (account, source)
+    ///   window only.
+    /// - `now` is the monotonic clock, read for each check and again after the hash.
+    pub fn login(
+        &self,
+        limiter: &AttemptLimiter,
+        attempt: &Attempt<'_>,
+        realm: RealmId,
+        login: &LoginName,
+        secret: &SecretBytes,
+        now: &dyn Fn() -> Instant,
+    ) -> LoginOutcome {
+        // SEAM-14 INV-AUZ-41: the throttle key is the account being verified, never a caller's choice (§3.5.1)
+        let bound = matches!(attempt.subject(), Subject::Account(k)
+            if k.authority == self.store.store_scope()
+                && k.realm == realm
+                && k.mechanism == MECHANISM_LOCAL
+                && k.login == login.as_str());
+        if !bound {
+            return LoginOutcome {
+                result: Err(AuthError::InvalidInput),
+                audit: Vec::new(),
+            };
+        }
+        // SEAM-14 INV-AUZ-41: the throttle is checked before a hash permit is taken (§3.5.1 "Hash permits")
+        if let Err(t) = limiter.check(attempt, now()) {
+            return LoginOutcome {
+                result: Err(t.into()),
+                audit: Vec::new(),
+            };
+        }
+        let permit = self.permits.acquire(&self.peak, attempt.channel());
+        // SEAM-14 INV-AUZ-41: checked again under the permit, so attempts that queued together cannot all pass the
+        // first check before any failure is recorded (nv-stx7's review B1 of #558)
+        if let Err(t) = limiter.check(attempt, now()) {
+            return LoginOutcome {
+                result: Err(t.into()),
+                audit: Vec::new(),
+            };
+        }
+        let result = self.verify_held(realm, login, secret);
+        // recorded while the permit is held: the next attempt for this key re-checks only after this outcome counts
+        let audit = match &result {
+            Err(AuthError::LoginFailed) => limiter.record_failure(attempt, now()),
+            Ok(_) => {
+                limiter.record_success(attempt, now());
+                Vec::new()
+            }
+            Err(_) => Vec::new(),
+        };
+        drop(permit);
+        LoginOutcome { result, audit }
+    }
+
+    /// The verification itself; the caller holds one hash permit.
+    fn verify_held(
+        &self,
+        realm: RealmId,
+        login: &LoginName,
+        secret: &SecretBytes,
+    ) -> Result<LocalVerified, AuthError> {
         let record = self
             .store
             .lookup(realm, login)
@@ -348,5 +472,29 @@ impl<S: LocalCredentialStore> LocalAccountAuthenticator<S> {
             generation: rec.generation,
             must_change: rec.must_change,
         })
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    /// The permit rule of §3.5.1 "Hash permits", deterministically (the threaded order test in CT-AUZ-59 shows the
+    /// behaviour; this pins the rule itself).
+    #[test]
+    fn a_waiting_local_attempt_holds_back_remote_ones_never_the_reverse() {
+        let st = |in_flight, local_waiting| PermitState {
+            in_flight,
+            local_waiting,
+        };
+        // DENY: a free permit while a local-socket attempt waits is not for a remote attempt
+        assert!(!may_take(&st(1, 1), false));
+        // PRESERVE: it is for the local one; and with no local waiter, remote takes a free permit
+        assert!(may_take(&st(1, 1), true));
+        assert!(may_take(&st(1, 0), false));
+        assert!(may_take(&st(0, 0), false));
+        // nobody exceeds the two permits
+        assert!(!may_take(&st(HASH_PERMITS, 0), false));
+        assert!(!may_take(&st(HASH_PERMITS, 1), true));
     }
 }
