@@ -202,11 +202,18 @@ impl BomExpectation {
                 Some(_) => Err(BomError::Invalid { path }),
             }
         };
-        // DOCA is optional: `doca` absent or null, or `doca.release` null, means no DOCA in the BOM
+        // DOCA is optional, but only explicitly: `doca` absent, `doca: null` or `doca.release: null` means no DOCA. A
+        // `doca` object without a `release` key (`{}`, a misspelt key) is a malformed BOM, never read as "no DOCA"
+        // (a missing value is not a none; nv-stx's review of #527)
         let doca = match v.get("doca") {
             None | Some(Value::Null) => None,
-            Some(_) => match at(Dimension::Doca.bom_path()) {
-                None | Some(Value::Null) => None,
+            Some(Value::Object(o)) => match o.get("release") {
+                None => {
+                    return Err(BomError::Missing {
+                        path: Dimension::Doca.bom_path(),
+                    });
+                }
+                Some(Value::Null) => None,
                 Some(Value::String(s)) if !s.is_empty() => Some(s.clone()),
                 Some(_) => {
                     return Err(BomError::Invalid {
@@ -214,6 +221,7 @@ impl BomExpectation {
                     });
                 }
             },
+            Some(_) => return Err(BomError::Invalid { path: "doca" }),
         };
         Ok(Self(NodeFacts {
             part_number: req(Dimension::CardPart)?,

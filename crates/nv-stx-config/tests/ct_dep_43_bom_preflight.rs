@@ -141,6 +141,59 @@ fn ct_dep_43_doca_present_vs_absent_mismatch_both_ways() {
     assert_eq!(preflight(&bom_none, &no_doca), Ok(()));
 }
 
+/// nv-stx's review of #527: "no DOCA" is only ever explicit. A `doca` object without `release` (`{}` or a misspelt
+/// key) is a malformed BOM, refused, never read as none, so it cannot pass a node that lacks DOCA (a missing value is
+/// not a none). PRESERVE: absent `doca`, `doca: null` and `doca.release: null` still mean no DOCA.
+#[test]
+fn ct_dep_43_a_doca_object_without_release_is_refused_never_none() {
+    // DENY
+    for (doca, err) in [
+        (
+            json!({}),
+            BomError::Missing {
+                path: "doca.release",
+            },
+        ),
+        (
+            json!({ "relaese": "3.5.0098" }),
+            BomError::Missing {
+                path: "doca.release",
+            },
+        ),
+        (
+            json!({ "runtime_package": "doca-runtime 1-3.5.0098" }),
+            BomError::Missing {
+                path: "doca.release",
+            },
+        ),
+        (json!("3.5.0098"), BomError::Invalid { path: "doca" }),
+        (json!(true), BomError::Invalid { path: "doca" }),
+    ] {
+        let mut v = bom_value();
+        v["doca"] = doca.clone();
+        assert_eq!(
+            BomExpectation::from_json(&v.to_string()),
+            Err(err),
+            "doca = {doca}"
+        );
+    }
+    // PRESERVE: the three explicit spellings of "no DOCA"
+    let mut absent = bom_value();
+    absent.as_object_mut().unwrap().remove("doca");
+    let mut null = bom_value();
+    null["doca"] = Value::Null;
+    let mut release_null = bom_value();
+    release_null["doca"]["release"] = Value::Null;
+    for v in [absent, null, release_null] {
+        assert_eq!(
+            BomExpectation::from_json(&v.to_string()).unwrap().0.doca,
+            None,
+            "{}",
+            v["doca"]
+        );
+    }
+}
+
 #[test]
 fn ct_dep_64_bom_limits_are_never_a_start_condition() {
     // published limits far below any temperature, and even a non-null abort, are not read by the preflight
