@@ -5,7 +5,9 @@
 //! `action` (§3.9, the re-exported `ActionId`), `s3cred` (§3.8, the `CredentialAuthority` and SigV4 key derivation,
 //! with `s3cred::seal` for dev-only sealed test credentials; WP-D0-17 slice 1), `error` (§3.1, `AuthError`) and
 //! `local` (§3.4, the Argon2id password policy and `LocalAccountAuthenticator::verify`; WP-D0-05 slice S3a) and
-//! `decision` (§3.11, the authorization-provider trait and the zero-provider `OwnerOnlyEvaluator`; 0.14).
+//! `decision` (§3.11, the authorization-provider trait and the zero-provider `OwnerOnlyEvaluator`; 0.14), and
+//! `token`, `realm` and `session` (§3.7, opaque tokens, the session `Audience` and node-scope sessions; WP-D0-05
+//! slice S3c).
 #![forbid(unsafe_code)]
 
 pub mod action;
@@ -14,7 +16,10 @@ pub mod decision;
 pub mod error;
 pub mod guard;
 pub mod local;
+pub mod realm;
 pub mod s3cred;
+pub mod session;
+pub mod token;
 
 pub use error::AuthError;
 
