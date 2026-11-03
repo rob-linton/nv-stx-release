@@ -278,14 +278,15 @@ pub fn run_traced_until_ready(
             "harness: no READY=1 within {ready_timeout:?} from a running child (NO DATA)"
         )));
     }
-    let child = guard
+    // the child stays inside the kill guard on every path, including a failed pid conversion or SIGTERM
+    let id = guard
         .0
-        .take()
+        .as_ref()
+        .map(std::process::Child::id)
         .ok_or_else(|| Error::other("harness: child lost"))?;
-    let pid = rustix::process::Pid::from_raw(i32::try_from(child.id()).map_err(Error::other)?)
+    let pid = rustix::process::Pid::from_raw(i32::try_from(id).map_err(Error::other)?)
         .ok_or_else(|| Error::other("harness: pid 0"))?;
     rustix::process::kill_process(pid, rustix::process::Signal::TERM).map_err(Error::from)?;
-    let mut guard = KillOnDrop(Some(child));
     let stop_deadline = Instant::now() + std::time::Duration::from_secs(20);
     let status = loop {
         if let Some(s) = guard
