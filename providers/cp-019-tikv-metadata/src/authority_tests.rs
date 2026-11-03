@@ -569,4 +569,18 @@ fn a_bucket_catalog_entry_never_changes_without_its_record() {
     check(&[put(&nk, &e43), put(&rk_other, &active43)]).unwrap();
     // DENY: a body that does not decode
     assert!(check(&[put(&nk, b"\xff\xff"), put(&rk, &active)]).is_err());
+    // Only each key's LAST mutation counts: the commit applies the buffer in order (lane nv-stx's A1 on #555).
+    // DENY: 0x03 put Active then put Deleting, with a 0x02 put (the committed record is not Active)
+    let e = check(&[put(&nk, &e42), put(&rk, &active), put(&rk, &deleting)]).unwrap_err();
+    assert_eq!(code(&e), md::MD_VALUE_MALFORMED);
+    // DENY: 0x03 put Active then deleted, with a 0x02 put (no record is committed)
+    assert!(check(&[put(&nk, &e42), put(&rk, &active), del(&rk)]).is_err());
+    // DENY: 0x02 deleted then put again naming a bucket whose record leaves Active
+    assert!(check(&[del(&nk), put(&nk, &e42), put(&rk, &deleting)]).is_err());
+    // PRESERVE pair: 0x03 put Deleting then put Active, with the 0x02 put, commits an Active record
+    check(&[put(&nk, &e42), put(&rk, &deleting), put(&rk, &active)]).unwrap();
+    // PRESERVE pair: a 0x02 put then delete is a released name; with the record's write it passes
+    check(&[put(&nk, &e42), del(&nk), put(&rk, &deleting)]).unwrap();
+    // DENY: a released name whose only record mutation is a delete (no record write is committed)
+    assert!(check(&[del(&nk), put(&rk, &deleting), del(&rk)]).is_err());
 }
