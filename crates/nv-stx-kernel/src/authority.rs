@@ -12,23 +12,25 @@
 //! `cargo xtask check-layers` refuses a call to it, or to the other kernel-only constructors, in every other package
 //! (SEAM-02 INV-DM-32, CT-DM-12). This function is the only path.
 
+use std::collections::BTreeSet;
 use std::sync::Arc;
 
 use nv_stx_errors::Deadline;
 use nv_stx_types::DomainError;
 use nv_stx_types::context::{
-    AccessClass, AdmissionRef, BucketContext, EndpointBinding, FencingRef, ObjectTarget,
-    OperationCode, RequestContext, RequestContextParts, StorageFormatVersion,
+    AccessClass, AdmissionRef, BucketContext, ContextClaim, EndpointBinding, FencingRef,
+    ObjectTarget, ObjectTargetClaim, OperationCode, RequestContext, RequestContextParts,
+    StorageFormatVersion,
 };
 use nv_stx_types::generation::{
-    NamespaceEpoch, PlacementGeneration, PolicyGeneration, WriterFenceRef,
+    EndpointGeneration, NamespaceEpoch, PlacementGeneration, PolicyGeneration, WriterFenceRef,
 };
 use nv_stx_types::handle::ByteRange;
-use nv_stx_types::id::RequestId;
-use nv_stx_types::principal::{AuthorityScope, PrincipalContext};
+use nv_stx_types::id::{BucketId, EndpointId, RequestId};
+use nv_stx_types::principal::{AuthorityScope, PrincipalContext, PrincipalHome};
 use nv_stx_types::profile::NamespaceProfileRef;
 use nv_stx_types::scope::{BucketScope, NamespaceScope};
-use nv_stx_types::topology::ServiceInstanceRef;
+use nv_stx_types::topology::{ServiceInstanceRef, ServiceRole};
 
 /// What authentication and the credential binding established for one request: the namespace the credential and the
 /// endpoint both belong to, the principal, and the namespace's current profile, policy generation and epoch.
@@ -182,6 +184,183 @@ pub fn mint_request_context(
         },
         admission: local.admission,
         deadline: req.deadline,
+    })?;
+    Ok(Arc::new(ctx))
+}
+
+// ---------------------------------------------------------------------------------------------------------------
+// Re-validation of a received ContextClaim (SEAM-02 §3.13 `ContextAuthority::revalidate`; D36 D9-0).
+// ---------------------------------------------------------------------------------------------------------------
+
+/// The authenticated peer of an `nvrpc/1` session (SEAM-08 §3.8 row 1): its instance and the namespaces it is
+/// authorized to act in. It has no public constructor: the session-verification path (HELLO over mTLS or a checked
+/// local socket, SEAM-13) builds it, and until that exists only tests can, through the sealed `test-doubles` feature.
+#[derive(Clone, Debug)]
+pub struct AuthenticatedPeer {
+    instance: ServiceInstanceRef,
+    namespaces: BTreeSet<NamespaceScope>,
+}
+
+impl AuthenticatedPeer {
+    /// The peer instance.
+    pub fn instance(&self) -> ServiceInstanceRef {
+        self.instance
+    }
+
+    /// A test peer no session verified. Only tests can reach it (the same seal as
+    /// [`AuthenticatedNamespaceAuthority::for_test`]); every check of [`revalidate`] still applies to it.
+    // SEAM-01 INV-WS-40: sealed to listed dev edges; INV-WS-15: never in an artifact
+    #[cfg(any(test, feature = "test-doubles"))]
+    pub fn for_test(instance: ServiceInstanceRef, namespaces: BTreeSet<NamespaceScope>) -> Self {
+        Self {
+            instance,
+            namespaces,
+        }
+    }
+}
+
+/// The namespace values a claim is re-checked against (SEAM-02 §3.13 (b)).
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct LiveNamespace {
+    /// The namespace's current security profile.
+    pub profile: NamespaceProfileRef,
+    /// Its current policy generation.
+    pub policy_generation: PolicyGeneration,
+    /// Its storage format version.
+    pub storage_format: StorageFormatVersion,
+    /// Its current namespace epoch.
+    pub namespace_epoch: NamespaceEpoch,
+}
+
+/// The receiver's current authority (SEAM-02 §3.13 (a), (b)). nv-stx-storage implements it over CP-019 reads.
+/// Every getter answers `None` for anything the asked scope does not own, so an answer never crosses namespaces.
+pub trait LiveAuthority {
+    /// The current admission of a service instance, if it holds one.
+    fn admission(&self, service: &ServiceInstanceRef) -> Option<AdmissionRef>;
+    /// The current values of a namespace, if it exists and is active.
+    fn namespace(&self, scope: &NamespaceScope) -> Option<LiveNamespace>;
+    /// The current generation of an endpoint of that namespace.
+    fn endpoint(&self, scope: &NamespaceScope, endpoint: EndpointId) -> Option<EndpointGeneration>;
+    /// The current bucket context of a bucket that namespace owns (never another namespace's bucket).
+    fn bucket(&self, scope: &NamespaceScope, bucket: BucketId) -> Option<BucketContext>;
+}
+
+/// Re-validate a received [`ContextClaim`] and mint a fresh local context (SEAM-02 §3.13; D36 D9-0). A claim is never
+/// converted into a context: its issuer must be the authenticated peer and currently admitted, its scope must be one
+/// the peer is authorized for, and every generation and the epoch must equal the receiver's current authority. Only
+/// then is a context minted, with this service as issuer and the deadline from the SEAM-08 envelope budget, never from
+/// the claim.
+///
+/// # Errors
+/// - `ScopeMismatch` (concealed, INV-DM-18): the peer is not the issuer, the admission names another instance, the
+///   issuer role is not `Lb` or `Storage`, the issuer holds no admission, the scope is not the peer's, the namespace,
+///   endpoint or bucket is unknown to the scope, the principal acts under node authority or has another tenant as
+///   home.
+/// - `StaleGeneration`: the admission, profile, policy generation, storage format, namespace epoch, writer-fence epoch,
+///   endpoint generation or bucket context differs from current authority.
+/// - `UnsupportedSchema`: a resolved object target (the receiver resolves for itself; peer-hop resolved claims arrive
+///   with D9-4).
+/// - `MalformedEncoding`: an extension entry (decode already refuses it).
+// SEAM-02 INV-DM-09: a received claim is re-validated against authenticated authority, never converted
+pub fn revalidate(
+    claim: &ContextClaim,
+    peer: &AuthenticatedPeer,
+    live: &dyn LiveAuthority,
+    local: &LocalService,
+    deadline: Deadline,
+) -> Result<Arc<RequestContext>, DomainError> {
+    // (a) the issuer is the authenticated peer, admitted now
+    if peer.instance != claim.issuer || claim.admission.service != claim.issuer {
+        return Err(DomainError::ScopeMismatch);
+    }
+    if !matches!(claim.issuer.role, ServiceRole::Lb | ServiceRole::Storage) {
+        return Err(DomainError::ScopeMismatch);
+    }
+    match live.admission(&claim.issuer) {
+        None => return Err(DomainError::ScopeMismatch),
+        Some(a) if a != claim.admission => return Err(DomainError::StaleGeneration),
+        Some(_) => {}
+    }
+    // SEAM-08 INV-RPC-01: the scope is one the peer is authorized for, checked before anything about the scope is read
+    if !peer.namespaces.contains(&claim.scope) {
+        return Err(DomainError::ScopeMismatch);
+    }
+    // SEAM-14 INV-AUZ-13 and SEAM-02 INV-DM-30: no node authority at namespace scope; a tenant principal is this tenant's
+    if matches!(claim.principal.authority, AuthorityScope::Node(_)) {
+        return Err(DomainError::ScopeMismatch);
+    }
+    if matches!(claim.principal.home, PrincipalHome::Tenant(t) if t != claim.scope.tenant) {
+        return Err(DomainError::ScopeMismatch);
+    }
+    // (b) every re-checked value equals current authority
+    let ns = live
+        .namespace(&claim.scope)
+        .ok_or(DomainError::ScopeMismatch)?;
+    let current = LiveNamespace {
+        profile: claim.profile,
+        policy_generation: claim.policy_generation,
+        storage_format: claim.storage_format,
+        namespace_epoch: claim.fencing.namespace_epoch,
+    };
+    if ns != current {
+        return Err(DomainError::StaleGeneration);
+    }
+    if claim
+        .fencing
+        .writer
+        .as_ref()
+        .is_some_and(|w| w.namespace_epoch != ns.namespace_epoch)
+    {
+        return Err(DomainError::StaleGeneration);
+    }
+    if let Some(e) = &claim.endpoint {
+        match live.endpoint(&claim.scope, e.endpoint) {
+            None => return Err(DomainError::ScopeMismatch),
+            Some(g) if g != e.generation => return Err(DomainError::StaleGeneration),
+            Some(_) => {}
+        }
+    }
+    if let Some(b) = &claim.bucket {
+        match live.bucket(&claim.scope, b.bucket) {
+            None => return Err(DomainError::ScopeMismatch),
+            Some(current) if &current != b => return Err(DomainError::StaleGeneration),
+            Some(_) => {}
+        }
+    }
+    // (c) no extension entry is carried (decode refuses one; checked again here)
+    if !claim.extensions.is_empty() {
+        return Err(DomainError::MalformedEncoding);
+    }
+    // the receiver resolves for itself: a resolution is never taken from bytes
+    let object = match &claim.object {
+        None => None,
+        Some(ObjectTargetClaim::Unresolved { key, selector }) => Some(ObjectTarget::Unresolved {
+            key: key.clone(),
+            selector: *selector,
+        }),
+        Some(ObjectTargetClaim::Resolved(_)) => return Err(DomainError::UnsupportedSchema),
+    };
+    let ctx = RequestContext::mint(RequestContextParts {
+        request_id: claim.request_id,
+        issuer: local.issuer,
+        scope: claim.scope,
+        endpoint: claim.endpoint,
+        profile: ns.profile,
+        policy_generation: ns.policy_generation,
+        storage_format: ns.storage_format,
+        principal: claim.principal,
+        operation: claim.operation,
+        access: claim.access,
+        bucket: claim.bucket.clone(),
+        object,
+        authorized_range: claim.authorized_range,
+        fencing: FencingRef {
+            namespace_epoch: ns.namespace_epoch,
+            writer: claim.fencing.writer,
+            placement: claim.fencing.placement,
+        },
+        admission: local.admission,
+        deadline,
     })?;
     Ok(Arc::new(ctx))
 }
@@ -550,6 +729,351 @@ mod tests {
                 nv_stx_errors::md::MD_SCOPE_VIOLATION,
                 "{purpose:?}"
             );
+        }
+    }
+
+    /// SEAM-02 CT-DM-13, the re-validation half (D36 D9-0): `revalidate` over claims that crossed the wire.
+    mod revalidate_claims {
+        use super::*;
+        use nv_stx_types::Cbe;
+        use nv_stx_types::context::ContextClaim;
+        use std::collections::HashMap;
+
+        /// A map-backed receiver authority; each getter answers only for the scope that owns the value.
+        #[derive(Clone)]
+        struct Live {
+            admissions: HashMap<ServiceInstanceRef, AdmissionRef>,
+            namespaces: HashMap<NamespaceScope, LiveNamespace>,
+            endpoints: HashMap<(NamespaceScope, EndpointId), EndpointGeneration>,
+            buckets: HashMap<(NamespaceScope, BucketId), BucketContext>,
+        }
+
+        impl LiveAuthority for Live {
+            fn admission(&self, s: &ServiceInstanceRef) -> Option<AdmissionRef> {
+                self.admissions.get(s).copied()
+            }
+            fn namespace(&self, s: &NamespaceScope) -> Option<LiveNamespace> {
+                self.namespaces.get(s).copied()
+            }
+            fn endpoint(&self, s: &NamespaceScope, e: EndpointId) -> Option<EndpointGeneration> {
+                self.endpoints.get(&(*s, e)).copied()
+            }
+            fn bucket(&self, s: &NamespaceScope, b: BucketId) -> Option<BucketContext> {
+                self.buckets.get(&(*s, b)).cloned()
+            }
+        }
+
+        fn lb() -> LocalService {
+            let issuer = ServiceInstanceRef {
+                node: NodeId::from_bytes([30; 16]).unwrap(),
+                role: ServiceRole::Lb,
+            };
+            LocalService {
+                issuer,
+                admission: AdmissionRef {
+                    admission: AdmissionId::from_bytes([31; 16]).unwrap(),
+                    generation: AdmissionGeneration::new(2).unwrap(),
+                    service: issuer,
+                },
+            }
+        }
+
+        /// The lb's claim for namespace 2: bucket 20, an unresolved key, epoch 1, as bytes then decoded.
+        fn claim() -> ContextClaim {
+            let mut p = parts(2);
+            p.bucket = Some(owned_bucket(2, 20));
+            p.object = Some(ObjectTarget::Unresolved {
+                key: ObjectKey::from_wire_bytes(b"photos/a.jpg").unwrap(),
+                selector: PublicVersionSelector::Current,
+            });
+            let ctx = mint_request_context(&authority(2, 1), &lb(), p).unwrap();
+            ContextClaim::from_cbe_slice(&ctx.to_claim().to_cbe_vec()).unwrap()
+        }
+
+        /// The storage receiver's current authority, matching the claim.
+        fn live() -> Live {
+            let a = authority(2, 1);
+            let ep = a.endpoint.unwrap();
+            let b = owned_bucket(2, 20);
+            Live {
+                admissions: HashMap::from([(lb().issuer, lb().admission)]),
+                namespaces: HashMap::from([(
+                    ns(2),
+                    LiveNamespace {
+                        profile: a.profile,
+                        policy_generation: a.policy_generation,
+                        storage_format: a.storage_format,
+                        namespace_epoch: a.namespace_epoch,
+                    },
+                )]),
+                endpoints: HashMap::from([((ns(2), ep.endpoint), ep.generation)]),
+                buckets: HashMap::from([((ns(2), b.scope.bucket), b.context)]),
+            }
+        }
+
+        fn peer() -> AuthenticatedPeer {
+            AuthenticatedPeer::for_test(lb().issuer, BTreeSet::from([ns(2)]))
+        }
+
+        fn deadline() -> Deadline {
+            Deadline::after(Instant::now(), Duration::from_millis(1234))
+        }
+
+        fn check(
+            c: &ContextClaim,
+            p: &AuthenticatedPeer,
+            l: &Live,
+        ) -> Result<Arc<RequestContext>, DomainError> {
+            revalidate(c, p, l, &local(), deadline())
+        }
+
+        /// PRESERVE: lb mint, claim, bytes, decode, revalidate gives the lb's scope, principal, generations, bucket
+        /// and object, with this storage instance as issuer and admission and the deadline it was given.
+        #[test]
+        fn ct_dm_13_a_current_claim_from_its_issuer_is_revalidated() {
+            let c = claim();
+            let d = deadline();
+            let ctx = revalidate(&c, &peer(), &live(), &local(), d).unwrap();
+            assert_eq!(*ctx.scope(), ns(2));
+            assert_eq!(*ctx.principal(), c.principal);
+            assert_eq!(ctx.policy_generation(), c.policy_generation);
+            assert_eq!(*ctx.profile(), c.profile);
+            assert_eq!(ctx.bucket(), c.bucket.as_ref());
+            assert_eq!(
+                ctx.fencing().namespace_epoch,
+                NamespaceEpoch::new(1).unwrap()
+            );
+            assert_eq!(ctx.request_id(), c.request_id);
+            assert_eq!(ctx.issuer(), local().issuer);
+            assert_eq!(*ctx.admission(), local().admission);
+            assert_eq!(ctx.deadline(), d);
+            assert!(
+                matches!(ctx.object(), Some(ObjectTarget::Unresolved { key, .. }) if key.as_bytes() == b"photos/a.jpg")
+            );
+        }
+
+        /// DENY, the issuer (a): another peer, another admission service, a role that never sends claims, no
+        /// admission, and an admission at another generation.
+        #[test]
+        fn ct_dm_13_the_issuer_must_be_the_admitted_peer() {
+            let other = ServiceInstanceRef {
+                node: NodeId::from_bytes([40; 16]).unwrap(),
+                role: ServiceRole::Lb,
+            };
+            assert_eq!(
+                check(
+                    &claim(),
+                    &AuthenticatedPeer::for_test(other, BTreeSet::from([ns(2)])),
+                    &live()
+                )
+                .unwrap_err(),
+                DomainError::ScopeMismatch,
+                "peer is not the issuer"
+            );
+            let mut c = claim();
+            c.admission.service = other;
+            assert_eq!(
+                check(&c, &peer(), &live()).unwrap_err(),
+                DomainError::ScopeMismatch,
+                "admission of another instance"
+            );
+            let mut c = claim();
+            let agent = ServiceInstanceRef {
+                node: c.issuer.node,
+                role: ServiceRole::Agent,
+            };
+            c.issuer = agent;
+            c.admission.service = agent;
+            assert_eq!(
+                check(
+                    &c,
+                    &AuthenticatedPeer::for_test(agent, BTreeSet::from([ns(2)])),
+                    &live()
+                )
+                .unwrap_err(),
+                DomainError::ScopeMismatch,
+                "an agent never sends a claim"
+            );
+            let mut l = live();
+            l.admissions.clear();
+            assert_eq!(
+                check(&claim(), &peer(), &l).unwrap_err(),
+                DomainError::ScopeMismatch,
+                "not admitted"
+            );
+            let mut l = live();
+            let mut a = lb().admission;
+            a.generation = AdmissionGeneration::new(3).unwrap();
+            l.admissions.insert(lb().issuer, a);
+            assert_eq!(
+                check(&claim(), &peer(), &l).unwrap_err(),
+                DomainError::StaleGeneration,
+                "re-admitted since"
+            );
+        }
+
+        /// DENY, the scope (SEAM-08 §3.8 row 1): a scope outside the peer's set, and an unknown namespace, are the
+        /// concealed `ScopeMismatch`; the peer's set is checked before the scope is read, so a foreign namespace's
+        /// staleness is never answered.
+        #[test]
+        fn ct_dm_13_the_scope_must_be_the_peers_and_known() {
+            let p3 = AuthenticatedPeer::for_test(lb().issuer, BTreeSet::from([ns(3)]));
+            assert_eq!(
+                check(&claim(), &p3, &live()).unwrap_err(),
+                DomainError::ScopeMismatch
+            );
+            let mut l = live();
+            l.namespaces.clear();
+            assert_eq!(
+                check(&claim(), &peer(), &l).unwrap_err(),
+                DomainError::ScopeMismatch
+            );
+            // a peer not authorized for the scope learns nothing, even when the receiver's values are stale
+            let mut stale = live();
+            if let Some(n) = stale.namespaces.get_mut(&ns(2)) {
+                n.policy_generation = PolicyGeneration::new(9).unwrap();
+            }
+            assert_eq!(
+                check(&claim(), &p3, &stale).unwrap_err(),
+                DomainError::ScopeMismatch
+            );
+        }
+
+        /// DENY, current values (b): each re-checked value one step off current authority is `StaleGeneration`; an
+        /// endpoint or bucket the scope does not own is `ScopeMismatch`.
+        #[test]
+        fn ct_dm_13_every_rechecked_value_must_be_current() {
+            let stale_ns = |f: &dyn Fn(&mut LiveNamespace)| {
+                let mut l = live();
+                if let Some(n) = l.namespaces.get_mut(&ns(2)) {
+                    f(n);
+                }
+                check(&claim(), &peer(), &l).unwrap_err()
+            };
+            assert_eq!(
+                stale_ns(&|n| n.profile.profile_version = ProfileVersion::new(4).unwrap()),
+                DomainError::StaleGeneration,
+                "profile"
+            );
+            assert_eq!(
+                stale_ns(&|n| n.policy_generation = PolicyGeneration::new(5).unwrap()),
+                DomainError::StaleGeneration,
+                "policy"
+            );
+            assert_eq!(
+                stale_ns(&|n| n.storage_format = StorageFormatVersion(2)),
+                DomainError::StaleGeneration,
+                "storage format"
+            );
+            assert_eq!(
+                stale_ns(&|n| n.namespace_epoch = NamespaceEpoch::new(2).unwrap()),
+                DomainError::StaleGeneration,
+                "epoch"
+            );
+
+            let ep = authority(2, 1).endpoint.unwrap();
+            let mut l = live();
+            l.endpoints
+                .insert((ns(2), ep.endpoint), EndpointGeneration::new(2).unwrap());
+            assert_eq!(
+                check(&claim(), &peer(), &l).unwrap_err(),
+                DomainError::StaleGeneration,
+                "endpoint"
+            );
+            let mut l = live();
+            l.endpoints.clear();
+            assert_eq!(
+                check(&claim(), &peer(), &l).unwrap_err(),
+                DomainError::ScopeMismatch,
+                "unknown endpoint"
+            );
+
+            let b = owned_bucket(2, 20).scope.bucket;
+            let mut l = live();
+            if let Some(c) = l.buckets.get_mut(&(ns(2), b)) {
+                c.bucket_generation = nv_stx_types::generation::BucketGeneration::new(2).unwrap();
+            }
+            assert_eq!(
+                check(&claim(), &peer(), &l).unwrap_err(),
+                DomainError::StaleGeneration,
+                "bucket generation"
+            );
+            let mut l = live();
+            if let Some(c) = l.buckets.get_mut(&(ns(2), b)) {
+                c.pipeline_generation =
+                    nv_stx_types::generation::PipelineGeneration::new(2).unwrap();
+            }
+            assert_eq!(
+                check(&claim(), &peer(), &l).unwrap_err(),
+                DomainError::StaleGeneration,
+                "pipeline generation"
+            );
+            // another namespace's bucket with the same ID: the receiver answers only for the owning scope
+            let mut l = live();
+            let ctx = l.buckets.remove(&(ns(2), b)).unwrap();
+            l.buckets.insert((ns(3), b), ctx);
+            assert_eq!(
+                check(&claim(), &peer(), &l).unwrap_err(),
+                DomainError::ScopeMismatch,
+                "foreign bucket"
+            );
+
+            // a writer fence granted under another epoch
+            let mut c = claim();
+            c.fencing.writer = Some(WriterFenceRef {
+                identity_digest: [1; 32],
+                fencing_counter: FencingCounter::new(1).unwrap(),
+                session: LockSessionId::from_bytes([12; 16]).unwrap(),
+                namespace_epoch: NamespaceEpoch::new(2).unwrap(),
+            });
+            assert_eq!(
+                check(&c, &peer(), &live()).unwrap_err(),
+                DomainError::StaleGeneration,
+                "writer fence epoch"
+            );
+        }
+
+        /// DENY, the principal and the object: node authority, another tenant's principal, and a resolution taken
+        /// from bytes are refused.
+        #[test]
+        fn ct_dm_13_principal_and_object_rules() {
+            let mut c = claim();
+            c.principal.authority = AuthorityScope::Node(NodeId::from_bytes([8; 16]).unwrap());
+            assert_eq!(
+                check(&c, &peer(), &live()).unwrap_err(),
+                DomainError::ScopeMismatch,
+                "node authority"
+            );
+            let mut c = claim();
+            c.principal.home = PrincipalHome::Tenant(TenantId::from_bytes([2; 16]).unwrap());
+            assert_eq!(
+                check(&c, &peer(), &live()).unwrap_err(),
+                DomainError::ScopeMismatch,
+                "foreign home tenant"
+            );
+            let mut c = claim();
+            c.object = Some(ObjectTargetClaim::Resolved(
+                nv_stx_types::context::ResolvedVersionClaim {
+                    object: nv_stx_types::version::ObjectIdentity {
+                        bucket: owned_bucket(2, 20).scope,
+                        key: ObjectKey::from_wire_bytes(b"photos/a.jpg").unwrap(),
+                    },
+                    generation: nv_stx_types::id::InternalGenerationId::from_bytes([50; 16])
+                        .unwrap(),
+                    seq: nv_stx_types::version::VersionSeq::FIRST,
+                    public: nv_stx_types::version::PublicVersionId::Null,
+                    kind: nv_stx_types::version::VersionKind::DeleteMarker,
+                    manifest: None,
+                    logical_length: None,
+                },
+            ));
+            assert_eq!(
+                check(&c, &peer(), &live()).unwrap_err(),
+                DomainError::UnsupportedSchema,
+                "resolved target"
+            );
+            // PRESERVE on the same fixtures: the unmodified claim still passes
+            assert!(check(&claim(), &peer(), &live()).is_ok());
         }
     }
 }
