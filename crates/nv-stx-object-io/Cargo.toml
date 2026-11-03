@@ -20,6 +20,11 @@ nv-stx-encoded-store = { workspace = true }
 # SEAM-05 0.3 §3.12: the pipeline digest (SHA-256) and the engine's running payload digest for permit matching;
 # aws-lc-rs is the workspace's one crypto API (SEAM-01 INV-WS-10)
 aws-lc-rs = { workspace = true }
+# X5-b2 (pipeline::publication): SEAM-03 MetadataAuthority and record bodies (L2), the SEAM-04 manifest page and
+# locator codecs (L1), the SEAM-06 version-protection.v1 bytes (L2). All lower layers than object-io (L4)
+nv-stx-metadata = { workspace = true }
+nv-stx-format   = { workspace = true }
+nv-stx-locks    = { workspace = true }
 
 [dev-dependencies]
 tokio = { workspace = true, features = ["sync", "rt", "rt-multi-thread", "macros", "time", "test-util"] }
