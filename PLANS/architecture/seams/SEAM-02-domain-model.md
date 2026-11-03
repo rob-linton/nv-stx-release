@@ -3,7 +3,7 @@
 | Field | Value |
 |---|---|
 | Seam ID / slug / code | SEAM-02 / domain-model / DM |
-| Version | 0.24 (draft for M0 freeze) |
+| Version | 0.26 (draft for M0 freeze) |
 | Status | Draft: [ARCH] items are architecture decisions; [PROPOSED] items need M0 review |
 | Date | 3 November 2026 |
 | Guarding skill | `.claude/skills/nv-stx-seam-domain-model/SKILL.md` |
@@ -1443,6 +1443,29 @@ its planes and the `actions.v1.json` registry. DM hosts the text type for the sa
 | Forms | Text: the identifier itself, also in JSON. DM-CBE: 2-byte big-endian length then the bytes; a length above 128, or bytes that break a rule above, are refused on decode |
 | Not here | Registry membership. Whether an action exists (`actions.v1.json`), and its plane-specific semantics, are checked by `nv-stx-auth`, not by the text type |
 
+### 3.13d Provider attachments (0.26)
+
+[PROPOSED] (0.26, D37) **Provider attachments.** The operator's directives of 3 November 2026 make S3-visible
+versioning, lifecycle and Object Lock a provider's concern; core keeps at most an opaque, provider-owned field (D37
+plan §5a). `ProviderAttachment` (module `attachment`) is that field's one shape.
+
+```rust
+pub struct ProviderAttachment {
+    provider: ProviderRef,     // the provider release that owns `bytes` (§3.10, 0.10)
+    schema: NonZeroU16,        // the provider's own schema number for `bytes`; 0 is refused
+    bytes: Vec<u8>,            // 1..=1,024 bytes, opaque to core
+}
+```
+
+| Rule | Text |
+|---|---|
+| Opaque | Core never interprets `bytes`: it carries, stores, compares and copies them only. The provider named by `provider` owns their meaning, encoding and version (`schema`) |
+| Routing | Core routes an attachment to a provider by `provider` alone, never by anything inside `bytes` |
+| Bounds | `bytes` is 1..=1,024 bytes (`PROVIDER_ATTACHMENT_BYTES_MAX`). The whole DM-CBE form is at most 1,096 bytes (`PROVIDER_ATTACHMENT_CBE_MAX`) |
+| Absence | "No provider" is the absence of the attachment (`Option<ProviderAttachment>` = `None`), never an attachment with empty or filler bytes. The holder of the field (SEAM-03 ObjectVersion R5) states when it may be absent |
+| Constructor | `ProviderAttachment::new(provider, schema, bytes)` refuses `schema` 0 and `bytes` outside 1..=1,024 bytes with `MalformedEncoding`. There is no mint gate: any crate may build one, because core grants an attachment no authority |
+| Not here | Which providers may attach to which record, and how core checks that the bucket's binding names the attachment's provider: SEAM-16 (the provider class) and SEAM-05 (publication sequencing), D37 step 2b |
+
 ### 3.14 Namespace-bound scoped tokens and object references
 
 [ARCH] Continuation tokens, upload IDs, lock tokens and restore handles cannot be replayed in another
@@ -1610,6 +1633,7 @@ TiKV key encoding (order-preserving, MD) and **not** the RPC wire framing (SEAM-
 | `ObjectTargetClaim` | u16 variant: `0x0001` `Unresolved` then `key` as `ObjectKey` and `selector` as `PublicVersionSelector`; `0x0002` `Resolved` then `ResolvedVersionClaim`; any other value refused (0.24) |
 | `ResolvedVersionClaim` | `object` as `ObjectIdentity`, `generation` (16), `seq` as `VersionSeq`, `public` as `PublicVersionId`, `kind` as `VersionKind`, `manifest` as `Option<ManifestId>`, `logical_length` as `Option<LogicalLength>`. A delete marker has neither manifest nor length and an object version has both; anything else is refused (0.24) |
 | `WriterFenceRef` | `identity_digest` (32), `fencing_counter` u64, `session` (16), `namespace_epoch` u64; no struct header (0.24) |
+| `ProviderAttachment` | struct code `0x0203`, version 1, then `provider` as `ProviderRef` (64), `schema` u16 (non-zero), `bytes` as a long byte string (2-byte length, 1..=1,024). At most 1,096 bytes. A struct code other than `0x0203` and a version other than 1 are `UnsupportedSchema`; `schema` 0, an empty or over-1,024-byte `bytes`, truncation and a trailing byte are `MalformedEncoding` (0.26, §3.13d) |
 | `FencingRef` | `namespace_epoch` u64, `writer` as `Option<WriterFenceRef>`, `placement` as `Option<PlacementGeneration>`; no struct header (0.24) |
 | `Option<T>` | `0x00`, or `0x01` followed by `T`; any other tag ⇒ reject |
 | enum | 2-byte variant code + payload |
@@ -1743,7 +1767,8 @@ Recorded assignments:
 |---|---|---|---|
 | `0x0201` | SEAM-02 | `CapabilityBinding v1` (and its decoded form `CapabilityBindingClaim`; §3.13, 0.22) | assigned |
 | `0x0202` | SEAM-02 | `ContextClaim v1` (§3.13, 0.24) | assigned |
-| `0x0203`-`0x02FF` | SEAM-02 | DM structs (profile records, lifecycle record, `WriterFenceRef`, and the §3.7a `ResourceOwnerRef`, `ResourceId`, `ClockQualityObservation`, `EvidenceProvenance`); individual codes assigned at the M0 freeze | reserved |
+| `0x0203` | SEAM-02 | `ProviderAttachment v1` (§3.13d, 0.26) | assigned |
+| `0x0204`-`0x02FF` | SEAM-02 | DM structs (profile records, lifecycle record, `WriterFenceRef`, and the §3.7a `ResourceOwnerRef`, `ResourceId`, `ClockQualityObservation`, `EvidenceProvenance`); individual codes assigned at the M0 freeze | reserved |
 | `0x1401`-`0x14FF` | SEAM-14 | `CapHeader`, `CapBody` of the scoped capability token, MAC input `"NXCAP1" ‖ DM-CBE(header) ‖ DM-CBE(body)` (SEAM-14 §3.15); individual codes assigned in SEAM-14 | reserved |
 | `0x1501` | SEAM-15 | `KeyRef v1` (SEAM-15 §3.3; moved from `0x0060`, which is the `KeyId` ID-kind code, not a struct code) | assigned |
 | `0x1502` | SEAM-15 | `KeyTransportReport v1` (SEAM-15 §3.19, 0.3; hashed for SEAM-22 `LeaseRecord.transport_digest`) | assigned |
@@ -1806,6 +1831,7 @@ serde = { version = "<pinned by SEAM-01>", optional = true, default-features = f
 | `action` | `ActionId`, `ACTION_ID_MAX` (semantics SEAM-14 §3.9; re-exported by `nv-stx-auth::action`) (§3.13c, 0.9) |
 | `profile` | `NamespaceSecurityProfile`, `BucketEncryptionProfile`, `BucketTransformConfig`, `Selection<T>`, `ProviderRef`, `CodecSelection`, `DedupSelection` (the last four first, 0.10), profile and capability registries (§3.9-§3.12) |
 | `repr` | `ReprTag`, `RecordRepresentation`, registry (§3.11) |
+| `attachment` | `ProviderAttachment`, `PROVIDER_ATTACHMENT_BYTES_MAX`, `PROVIDER_ATTACHMENT_CBE_MAX` (§3.13d, 0.26) |
 | `context` | `RequestContext`, `ContextClaim`, `ExtensionContext`, `CapabilityBinding`, `EndpointBinding`, `BucketContext`, `BucketEncryptionSummary` (the last two first, 0.10) (§3.13) |
 | `token` | scoped-token header codec; sealing uses SEAM-13 ring keys, by the kernel or, for kinds 1, 6, 7 and 8, inside CP-019 (§3.14) |
 | `lifecycle` | state enums and `fn transition(from, event) -> Result<to, DomainError>` (§3.15) |
@@ -1864,6 +1890,7 @@ serde = { version = "<pinned by SEAM-01>", optional = true, default-features = f
 | INV-DM-43 | A `CodecSelection`, `DedupSelection` or `EncryptionSummary::Encrypted` carries only a code its §3.10/§3.13 set admits. The family's `none` code (`0x0101`, `0x0301`, `0x0201`) never appears as a selected value, so `Selection::None` and `EncryptionSummary::None` are the only spellings of "none". A code from another family, an unassigned or reserved code, `0x0000`, or the backup-segment suite `0x0203` as a bucket suite is refused on construction and on decode with `UnknownRepresentation`, never read as `none` (MVP §4 L339). Since 0.11 a selected `lz4` codec (`0x0102`) also carries one of the §3.11 versions 1, 2 or 3; any other version is refused the same way | [PROPOSED] (0.10; lz4 versions 0.11) | CT-DM-30, CT-DM-31 |
 | INV-DM-44 | Every `nvstx-dcbor-v1` value has exactly one byte string. The encoder writes only that form (E1-E4) and the strict decoder accepts only that form (D1-D6, in order): an accepted input re-encodes to itself, so two different byte strings never decode to the same value | [PROPOSED] (0.13) | CT-DM-32 |
 | INV-DM-45 | A profile COSE_Sign1 is accepted only if the whole object is strict, untagged, has a protected header of `alg` ES256/ES384 with only the allowed labels, an empty unprotected header, an embedded payload and a signature of the algorithm's fixed length, and the caller's verifier accepts the Sig_structure; the payload is decoded only after the signature verifies. The builder never emits an object the verifier would refuse | [PROPOSED] (0.13) | CT-DM-33 |
+| INV-DM-46 | A `ProviderAttachment` is carried, never interpreted, by core: core code reads only its `provider` (to route) and never the content of `bytes`. A decoded attachment always has `schema` ≠ 0 and 1..=1,024 bytes, and "no provider" is expressed by absence, never by an attachment with empty or filler bytes (§3.13d) | [PROPOSED] (0.26) | CT-DM-36 |
 
 ## 5 Versioning and compatibility
 
@@ -2112,6 +2139,7 @@ row); the DM-specific items mapped onto each stage are [PROPOSED].
 | CT-DM-33 | COSE_Sign1 subset (INV-DM-45). **PRESERVE:** the oracle's ES256 and ES384 objects, with and without `x5chain` (one certificate and two), verify under aws-lc-rs and return the described payload; given the reference signature, the builder reproduces each reference object byte for byte and hands the signer the oracle's Sig_structure; a fresh-key round trip for both algorithms. **DENY (each with its class):** a tampered signature, payload or protected header and a wrong `external_aad` (`BadSignature`); a DER signature (`SignatureLength`); the tagged form (`Encoding`, before COSE parsing); a non-empty unprotected header; an unknown `alg`; a one-element `x5chain` array and a `kid` in the protected header (`ProtectedHeader`); a nil payload; a validly signed non-deterministic payload (`Payload`); every single-bit flip of a valid object; another key; a DER or failing signer at build. **Fuzz:** `fuzz/fuzz_targets/cose_sign1_parse.rs`. **Falsification:** dropping the signature-length check lets the DER vector reach the verifier | unit + golden-fixture + fuzz |
 | CT-DM-34 | `ArtifactKind` (§3.7c, 0.15). **PRESERVE:** the ten wire values equal SEAM-19's `artifact_kind` list, transcribed literally in the test. Each value round-trips through `as_str`/`FromStr` and through serde JSON. `nv-stx-package`'s manifest goldens (`ct_dep_11`, `ct_ext_82`) still parse through the re-export. **DENY:** an unknown value, a different case (`Core`) and another separator (`data_service`) are refused by `FromStr` and by serde. **Falsification:** `rename_all = "snake_case"` fails the PRESERVE half and `ct_dep_11` | unit + golden-fixture |
 | CT-DM-35 | (0.22) DM-CBE of `CapabilityBinding` and its components (§3.13, §3.16, §3.16a `0x0201`; INV-DM-32, INV-DM-40). Oracle: `crates/nv-stx-types/tests/vectors/capability-binding-v1.txt`, written by the independent `tools/fixture-ref/dm_capability_binding_ref.py` (its own DM-CBE writer from this section; `--check` reproduces it). **PRESERVE:** a kernel-built binding (with and without fence and binding) encodes to the reference bytes; the claim decoded from them re-encodes byte for byte and equals, field by field, the binding it came from; `ServiceInstanceRef`, `InstanceRef`, `AdmissionRef`, `OperationCode`, `ObjectKey` and the empty `ExtensionContext` round-trip. **DENY:** every truncation, a trailing byte, struct code `0x0202` and `0x0000` (`UnsupportedSchema`), schema version 2, an `Option` tag 2, an all-zero ID, a zero generation, an empty or invalid-UTF-8 key, an `ExtensionContext` with one entry; `ObjectVersionIdentity` and `CapabilityBinding` have no decoder and no conversion from a claim (compile-fail doctests), and `CapabilityBinding::new` outside the kernel fails `check-layers` (CT-DM-12). **Falsification:** encoding `fence` before `range` breaks the reference bytes; accepting a non-empty `ExtensionContext` accepts the one-entry case | unit + golden-vector + compile-fail |
+| CT-DM-36 | (0.26) DM-CBE of `ProviderAttachment` (§3.13d, §3.16, §3.16a `0x0203`; INV-DM-46, INV-DM-40). Oracle: `crates/nv-stx-types/tests/vectors/provider-attachment-v1.txt`, written by the independent reference `tools/fixture-ref/dm_provider_attachment_ref.py` from this text (`--check` reproduces it). **PRESERVE:** a 1-byte and a 1,024-byte (1,096-byte encoded) attachment decode and re-encode byte for byte, and `new` builds the same bytes. **DENY:** `schema` 0, empty `bytes`, 1,025 bytes, a declared length longer than the input, struct code `0x0202`, version 2, and a trailing byte are each refused; `new` refuses `schema` 0, empty and 1,025-byte `bytes`. **Falsification:** a decoder that accepts `schema` 0, or skips the trailing-byte check, goes red on the oracle's negatives | unit + golden-vector |
 
 ## 11 Related seams
 
@@ -2357,6 +2385,7 @@ Registries are append-only: never renumber ID kinds, representation codes, struc
 | A digest identifies bytes; exact release by digest; final whole-artifact digest validated (§3.7b) | DIST §2 L37; DIST §4 L113, L117 |
 | Deterministic CBOR and COSE_Sign1 for signed objects; one strict L1 crate; libraries confined; independent goldens; floats refused; fuzzing (§3.16b, [PROPOSED]) | RFC 8949 §4.2.1; RFC 9052 §4.2, §4.4; RFC 9053 §2.1; RFC 9360 §2; `PLANS/implementation/notes/WP-M0-17-cbor-cose-qualification.md` §4 and §7 (nv-stx review of #80, R1-R7) |
 | `ArtifactKind` declared for L1 carriers (§3.7c, [PROPOSED]) | SEAM-19 §3.14 and OD-DEP-09 (the kind set); SEAM-01 §3.3 (L1 may depend only on L0); §3.7b precedent; nv-stx owner ruling D-A, 2 November 2026 (`PLANS/implementation/notes/WP-D1-03-task2-slice3-plan-request.md` §2) |
+| `ProviderAttachment`: core keeps at most an opaque, provider-owned field for versioning, lifecycle and Object Lock (§3.13d, [PROPOSED]) | Operator directives of 3 November 2026 ("object versioning and lifecycle are plugins"; Object Lock moves to the plugin with versioning), relayed by the XO; D37 plan §5a (`PLANS/implementation/notes/D37-versioning-lock-ec-plugin-split-plan.md`, #545) |
 
 ## Changelog
 
@@ -2394,3 +2423,4 @@ Registries are append-only: never renumber ID kinds, representation codes, struc
 | 0.22 | 3 November 2026 | D36 D4a, the DM half of the SEAM-14 scoped capability (lane nv-stx7, routed by the XO on 3 November 2026; HELD; reviewer nv-stx, the SEAM-02 owner, whose two asks are in this change; consumer nv-stx8 through D4b). §3.13: `CapabilityBinding` is kernel-built (`new` behind `mint-ids`, a `check-layers` kernel-only constructor) and has no decoder; the decoder yields `CapabilityBindingClaim` (plain values), which a holder compares and never converts. §3.16: DM-CBE rows for `ServiceInstanceRef`, `InstanceRef`, `AdmissionRef`, `OperationCode`, `ExtensionContext` (count 0 only in this version), `ObjectVersionIdentity` (encode only) and `CapabilityBinding`/`CapabilityBindingClaim`. §3.16a: the first individual DM struct code, `0x0201` `CapabilityBinding v1`; the reserved row narrows to `0x0202`-`0x02FF`. INV-DM-32 and CT-DM-12 name `CapabilityBinding`. **Added:** CT-DM-35 (oracle `tools/fixture-ref/dm_capability_binding_ref.py`). No ID kind, existing encoding, OD or [ARCH] statement changed. `SEAM_VERSION` 0.22 in `nv-stx-types` and `nv-stx-dcbor`; DM schema headers at 0.22 |
 | 0.23 | 3 November 2026 | The kernel issues 0x00D6 `ScopedCapabilityId` (lane nv-stx7; XO ruling of 3 November 2026: for a `Dispatch` the nv-stx-lb kernel draws the ID through the kernel minter when it authorizes, SEAM-14 0.12 §3.15; HELD; reviewer nv-stx, kernel and SEAM-02 owner). §3.2 gains a single-kind row for 0x00D6 whose "Issued by" names the kernel, so the kernel minter's oracle (`nv-stx-kernel::ids`, which reads single-kind rows only) sees it; SEAM-14 still allocates and specifies the kind, and the AUZ range row keeps naming it (CT-DM-26 requires the mention for another seam's code). `nv-stx-kernel::ids::mint` gains `ScopedCapabilityKind` (21 kernel-issued kinds). No new ID kind, prefix, encoding, mint grant, INV, CT or OD. `SEAM_VERSION` 0.23 in `nv-stx-types` and `nv-stx-dcbor`; DM schema headers at 0.23 |
 | 0.24 | 3 November 2026 | D36 X6 (lane nv-stx, owner), stacked on 0.23 (#510), in the SEAM-02 queue order the XO set (#498 at 0.22, #510 at 0.23, this at 0.24). **§3.13:** the `ContextClaim` v1 bytes. Struct code `0x0202` (§3.16a, `struct-codes.v1.json`); the schema version is `claim_version` 1; the 16 fields follow `RequestContext` order; there is no `deadline` (the receiver uses the SEAM-08 envelope budget). Decoding yields only plain values (`ContextClaim`, `ObjectTargetClaim`, `ResolvedVersionClaim`), never a context, `ResolvedVersion` or `ObjectVersionIdentity` (the INV-DM-32 text is extended). An object without a bucket, an inconsistent `Resolved` target, any extension entry and every unlisted enum code are refused. **§3.16:** DM-CBE rows for `EndpointBinding`, `NamespaceProfileRef`, `PrincipalContext`, `WriterFenceRef`, `FencingRef`, `ResolvedVersionClaim`, and the enum codes this version assigns (`TrustClass`, `PrincipalKind`, `PrincipalHome`, `AuthorityScope`, `AccessClass`, `ObjectTargetClaim`). **CT-DM-13** gains its encoding half, with vectors from the independent oracle `tools/fixture-ref/dm_context_claim.py`. **CT-DM-26** (nv-stx7's F3 in the #510 review): the checks for another seam's kind (the `prefix`, the `0x.... `Name`` pair, the retired row) now search only §3.2, so a changelog mention no longer satisfies them. No new INV, CT or OD. Two INV texts are extended to cover the new forms: INV-DM-32 (no decoder yields a context or a `ResolvedVersion`) and INV-DM-42 (one encoding per value for the 0.24 enums and `ResolvedVersionClaim`; nv-stx7's #534 review A1/A2). No existing encoding, code or ID kind changed. `SEAM_VERSION` 0.24 in `nv-stx-types` and `nv-stx-dcbor`; DM schema headers at 0.24 |
+| 0.26 | 3 November 2026 | D37 step 2a (lane nv-stx, owner; HELD; drafted as 0.25 and renumbered 0.26 per the XO's ruling, since nv-stx7's MintToken #560 keeps 0.25), from the operator directives of 3 November 2026 (versioning, lifecycle and Object Lock are plugin concerns; core keeps at most an opaque provider-owned field) and the XO's correction of #512. **§3.13d (new):** `ProviderAttachment { provider: ProviderRef, schema: NonZeroU16, bytes: 1..=1,024 }`, module `attachment`: opaque to core, routed on `provider` only, absence means no provider. **§3.16:** its DM-CBE row (struct code `0x0203` v1, at most 1,096 bytes). **§3.16a:** `0x0203` assigned; the reserved range now starts at `0x0204` (`struct-codes.v1.json`). **§3.18:** module `attachment`. New INV-DM-46 and CT-DM-36 (oracle `tools/fixture-ref/dm_provider_attachment_ref.py`, vectors `tests/vectors/provider-attachment-v1.txt`). §14 trace row. First holder: SEAM-03 ObjectVersion field 64 (R5, SEAM-03 0.20). No existing encoding, code or ID kind changed. `SEAM_VERSION` 0.26 in `nv-stx-types` and `nv-stx-dcbor`; DM schema headers at 0.26 |

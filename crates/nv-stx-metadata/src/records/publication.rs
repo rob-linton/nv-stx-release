@@ -10,14 +10,17 @@
 
 use crate::error::MdCodecError;
 use crate::lb_adapter::release_state_from_code;
+use nv_stx_types::Cbe;
+use nv_stx_types::ProviderAttachment;
 use nv_stx_types::processing::ReleaseState;
 use prost::Message;
 
 /// `schema_version` of every v1 body (§3.6.11).
 pub const SCHEMA_VERSION: u16 = 1;
 
-/// R5: the SEAM-06 `version-protection.v1` bytes carried verbatim in ObjectVersion field 64.
-pub const MAX_PROTECTION_LEN: usize = 1024;
+/// R5 (0.20): ObjectVersion field 64 is absent or one SEAM-02 `ProviderAttachment`, at most this many bytes.
+pub const MAX_PROVIDER_ATTACHMENT_LEN: usize =
+    nv_stx_types::attachment::PROVIDER_ATTACHMENT_CBE_MAX;
 /// R3 bounds.
 pub const MAX_ETAG_LEN: usize = 64;
 pub const MAX_USER_METADATA: usize = 2048;
@@ -206,7 +209,8 @@ pub struct Representation {
     pub record_format_version: u32,
 }
 
-/// `0x0302`, family `0x11`. Fields 1-19 are the immutable section, 64 the SEAM-06 protection section (R5).
+/// `0x0302`, family `0x11`. Fields 1-19 are the immutable core section; 20 is reserved for the core
+/// `published_under` and refused until defined; 64 is the optional provider attachment (R5, 0.20).
 #[derive(Clone, PartialEq, ::prost::Message)]
 pub struct ObjectVersion {
     #[prost(bytes = "vec", tag = "1")]
@@ -247,8 +251,10 @@ pub struct ObjectVersion {
     pub binding_set_generation: u64,
     #[prost(bytes = "vec", tag = "19")]
     pub owner_principal: Vec<u8>,
+    /// Empty = absent (no versioning/lock provider bound); otherwise the DM-CBE of one `ProviderAttachment`, whose
+    /// provider bytes MD never interprets (R5).
     #[prost(bytes = "vec", tag = "64")]
-    pub protection: Vec<u8>,
+    pub provider_attachment: Vec<u8>,
 }
 
 /// `0x0303`, family `0x19`.
@@ -424,8 +430,15 @@ impl Body for ObjectVersion {
             (EntryKind::DeleteMarker, None) => {}
             _ => return Err(bad("manifest_root present exactly for kind Object")),
         }
-        if self.protection.is_empty() || self.protection.len() > MAX_PROTECTION_LEN {
-            return Err(bad("protection section absent or above 1 KiB"));
+        // SEAM-03 INV-MD-38: R5, field 64 is absent or exactly one structurally valid attachment, never filler;
+        // the provider's own bytes are not interpreted here (SEAM-02 §3.13d).
+        if !self.provider_attachment.is_empty()
+            && (self.provider_attachment.len() > MAX_PROVIDER_ATTACHMENT_LEN
+                || ProviderAttachment::from_cbe_slice(&self.provider_attachment).is_err())
+        {
+            return Err(bad(
+                "provider_attachment is not one SEAM-02 ProviderAttachment",
+            ));
         }
         Ok(())
     }

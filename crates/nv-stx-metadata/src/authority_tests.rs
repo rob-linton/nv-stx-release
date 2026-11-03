@@ -652,7 +652,7 @@ fn version(gen_: &InternalGenerationId, seq: u64) -> ObjectVersion {
         placement_generation: 0,
         binding_set_generation: 0,
         owner_principal: vec![6; 16],
-        protection: vec![0xA5; 4], // test filler for SEAM-06's bytes (R5), never decoded by MD
+        provider_attachment: vec![], // R5 (0.20): absent, no versioning/lock provider bound
     }
 }
 

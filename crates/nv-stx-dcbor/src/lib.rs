@@ -22,7 +22,7 @@
 )]
 
 /// Version of the seam document this crate implements (`PLANS/architecture/seams/SEAM-02-domain-model.md`).
-pub const SEAM_VERSION: &str = "0.24";
+pub const SEAM_VERSION: &str = "0.26";
 
 /// The profile name carried in seam text and in any consumer's format registry.
 pub const PROFILE: &str = "nvstx-dcbor-v1";
