@@ -369,7 +369,14 @@ impl Window {
             "2",
         ];
         if let Some(t) = to {
-            a.extend(["--network-counter", &net, "--network-canary-to", t]);
+            a.extend([
+                "--network-counter",
+                &net,
+                "--network-canary-to",
+                t,
+                "--network-unit",
+                "packets",
+            ]);
         }
         cli(&a, env)
     }
@@ -404,6 +411,10 @@ fn a_window_with_heartbeat_and_canaries_is_measured() {
     assert_eq!(
         m["network_packets"]["value"], 0,
         "the canaries fall outside the window's reads"
+    );
+    assert_eq!(
+        m["network_packets"]["unit"], "packets",
+        "the window records its counter's unit"
     );
     // an absent counter is `unavailable`, never 0
     assert!(
