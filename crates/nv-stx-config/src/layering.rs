@@ -412,6 +412,24 @@ impl fmt::Display for LayeringError {
     }
 }
 
+impl LayeringError {
+    /// The registered SEAM-20 code of this refusal: `DEP_CONFIG_UNKNOWN_KEY` (DEP 20) for an unknown key. The other
+    /// refusals are SEAM-19 §6 `DEP_CONFIG_INVALID`, which is not registered yet, so they report no code (`None`).
+    pub const fn code(&self) -> Option<nv_stx_errors::ErrorCode> {
+        match self {
+            // SEAM-20 INV-ERR-02: the registered code, from the generated registry (SEAM-19 INV-DEP-41's refusal)
+            Self::UnknownKey { .. } => Some(nv_stx_errors::dep::DEP_CONFIG_UNKNOWN_KEY),
+            Self::BadKeyPath { .. }
+            | Self::BadDeclaration { .. }
+            | Self::LayerOrder { .. }
+            | Self::NotPermitted { .. }
+            | Self::WrongKind { .. }
+            | Self::Missing { .. }
+            | Self::FloorViolation { .. } => None,
+        }
+    }
+}
+
 impl std::error::Error for LayeringError {}
 
 /// Merges the layers over the registry's defaults (§3.10).

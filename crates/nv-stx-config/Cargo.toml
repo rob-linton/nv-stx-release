@@ -11,6 +11,9 @@ publish.workspace = true
 nv-stx-dcbor = { workspace = true }
 # L0: upgrade_id decodes through SEAM-02 `OperationId::from_bytes`, so an all-zero ID is refused (INV-DM-24)
 nv-stx-types = { workspace = true }
+# L0 (SEAM-20 INV-ERR-02): the refusals report their registered codes, DEP_CONFIG_UNKNOWN_KEY (DEP 20) and
+# DEP_PLATFORM_UNSUPPORTED (DEP 25), from the generated registry, never a second local definition
+nv-stx-errors = { workspace = true }
 # SEAM-19 §3.10: the node bootstrap file `node.toml` (OD-DEP-11 TOML); parse only (SEAM-01 §3.14 `toml` row: `std`,
 # `parse`, `serde`, never `display`), the workspace pin's feature set
 toml = { workspace = true }
@@ -30,7 +33,7 @@ workspace = true
 
 [package.metadata.nv-stx]
 seams-owned    = ["SEAM-19"]
-seams-consumed = ["SEAM-02"]
+seams-consumed = ["SEAM-02", "SEAM-20"]
 layer          = "codec"
 role           = "library"
 unsafe-policy  = "forbid"
