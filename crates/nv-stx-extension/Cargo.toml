@@ -50,6 +50,11 @@ required-features = ["cabi-prototype"]
 name = "ct_ext_93_cabi_module"
 required-features = ["cabi-prototype"]
 
+# CT-EXT-96: the lending data-path dispatch (SEAM-16 0.20), with the counting allocator as its global allocator
+[[test]]
+name = "ct_ext_96_lent_batch"
+required-features = ["cabi-prototype"]
+
 # Tests only: the real SDK worker loop on the other end of a real SOCK_SEQPACKET pair (rustix `net` builds the pair
 # safely). Dev edges are outside the layering rules, and nothing here reaches a release graph.
 [dev-dependencies]

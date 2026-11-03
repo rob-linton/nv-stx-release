@@ -16,11 +16,13 @@
 //! Precondition, as for the shim: the release store is read-only to the service account (SEAM-19), so no writer can
 //! change the inode between the hash and the load. The loader is not a defence against a writer of the store.
 //!
-//! Batches run synchronously through module-owned staging buffers: the inputs are copied in, the provider writes the
-//! staged outputs, and the outputs are copied back only after the operation's completion. If the provider fail-stops
-//! or never completes, the staging is leaked rather than freed, so a provider that still holds a pointer can never
-//! write into freed memory, and the caller's buffers are never lent to the provider at all (§3.19.4: outstanding
-//! buffers stay pinned until completion or qualified fencing).
+//! Batches run synchronously. The data path lends its own buffers ([`CAbiModule::run_batch_lent`], SEAM-16 0.20
+//! §3.19.4, D36): the caller moves a [`LentBatch`] in, the provider reads and writes those buffers in place, and the
+//! batch comes back with the completion, with no copy and no allocation once the descriptor arrays have grown. If the
+//! provider fail-stops or never completes, the lent buffers are leaked rather than freed, so a provider that still
+//! holds a pointer can never write into freed memory (§3.19.4: outstanding buffers stay pinned until completion or
+//! qualified fencing). [`CAbiModule::run_batch`] wraps that path for callers that hold only borrowed slices, by
+//! copying; it is never the data path.
 
 use std::ffi::{CStr, CString, c_void};
 use std::fmt;
@@ -140,6 +142,30 @@ pub struct CAbiModule {
     family_version: (u16, u16),
     fail_stopped: AtomicBool,
     next_op: AtomicU64,
+    /// The descriptor arrays lent with each batch, reused so a steady batch size allocates nothing (§3.19.4 0.20).
+    in_desc: Vec<ProviderBuf>,
+    out_desc: Vec<ProviderBuf>,
+}
+
+/// Buffers a data-path caller owns and lends to the provider for one batch with
+/// [`CAbiModule::run_batch_lent`] (SEAM-16 0.20 §3.19.4). Each buffer is its own allocation, so no output overlaps an
+/// input or another output by construction.
+#[derive(Debug, Default)]
+pub struct LentBatch {
+    /// The batch's input buffers, read by the provider.
+    pub inputs: Vec<Box<[u8]>>,
+    /// The batch's output buffers, written by the provider.
+    pub outputs: Vec<Box<[u8]>>,
+}
+
+/// Why a lent batch did not complete, and whether its buffers came back. `returned` is `None` only after a fail-stop
+/// during the batch, when the buffers are leaked because the provider may still hold them.
+#[derive(Debug)]
+pub struct LentError {
+    /// The failure.
+    pub error: CAbiError,
+    /// The batch, when the provider holds nothing of it.
+    pub returned: Option<LentBatch>,
 }
 
 impl fmt::Debug for CAbiModule {
@@ -264,6 +290,8 @@ impl CAbiModule {
             family,
             fail_stopped: AtomicBool::new(false),
             next_op: AtomicU64::new(1),
+            in_desc: Vec::new(),
+            out_desc: Vec::new(),
         })
     }
 
@@ -282,87 +310,130 @@ impl CAbiModule {
         self.fail_stopped.load(Ordering::Acquire)
     }
 
-    /// Runs one batch to its completion. The provider sees only module-owned copies: `inputs` are copied in, and the
-    /// staged outputs are copied into `outputs` after the completion arrives. Waits at most `timeout`, then cancels and
-    /// waits [`CANCEL_GRACE`] more for the owed completion; without one, the module fail-stops and the staging leaks.
-    /// Returns the provider's `out_len`, which is never above the outputs' total length (a larger one is refused as
-    /// `Provider(NVSTX_E_INTERNAL)` and the outputs are left untouched). Takes `&mut self`: one batch is in flight per
-    /// module at a time, so no other caller can collect this operation's completion.
+    /// Runs one batch to its completion over borrowed slices, by copying: `inputs` are copied into owned buffers, the
+    /// batch runs through [`CAbiModule::run_batch_lent`], and the outputs are copied back only after a successful
+    /// completion. **Never the data path** (SEAM-16 0.20 §3.19.4, D36): the copy exists for a caller that holds only
+    /// borrowed slices, whose lifetime ends when this call returns, so they can never be lent to a provider that may
+    /// keep a pointer past a fail-stop. A data-path caller owns its buffers and lends them with `run_batch_lent`.
+    /// Returns the provider's `out_len`, never above the outputs' total length (a larger one is refused as
+    /// `Provider(NVSTX_E_INTERNAL)` and the outputs are left untouched).
     pub fn run_batch(
         &mut self,
         inputs: &[&[u8]],
         outputs: &mut [&mut [u8]],
         timeout: Duration,
     ) -> Result<u32, CAbiError> {
+        let batch = LentBatch {
+            inputs: inputs.iter().map(|s| Box::<[u8]>::from(*s)).collect(),
+            outputs: outputs
+                .iter()
+                .map(|s| vec![0u8; s.len()].into_boxed_slice())
+                .collect(),
+        };
+        match self.run_batch_lent(batch, timeout) {
+            Ok((back, out_len)) => {
+                for (dst, src) in outputs.iter_mut().zip(&back.outputs) {
+                    dst.copy_from_slice(src);
+                }
+                Ok(out_len)
+            }
+            Err(e) => Err(e.error),
+        }
+    }
+
+    /// Runs one batch to its completion by lending the caller's buffers to the provider, with no copy and, once the
+    /// module's descriptor arrays have grown to the batch size, no allocation (SEAM-16 0.20 §3.19.4; the D36 data
+    /// path). The batch moves in and comes back with the completion's `out_len`, which is never above the outputs'
+    /// total length (a larger one is refused as `Provider(NVSTX_E_INTERNAL)`, the batch returned).
+    ///
+    /// The batch is returned on every path where the provider holds nothing: a refusal before acceptance, a completion
+    /// with an error status, an `out_len` above the outputs, an overflowing deadline, or a module already fail-stopped.
+    /// On a fail-stop during the batch (a panic, a completion that never comes within `timeout` plus [`CANCEL_GRACE`],
+    /// or a `poll` count above the host's array) the batch is leaked, never freed and never returned (`returned:
+    /// None`), because the provider may still hold its pointers (§3.19.4 lifetime rules; INV-EXT-30).
+    pub fn run_batch_lent(
+        &mut self,
+        mut batch: LentBatch,
+        timeout: Duration,
+    ) -> Result<(LentBatch, u32), LentError> {
+        let back = |error: CAbiError, batch: LentBatch| {
+            Err(LentError {
+                error,
+                returned: Some(batch),
+            })
+        };
         if self.is_fail_stopped() {
-            return Err(CAbiError::FailStopped);
+            return back(CAbiError::FailStopped, batch);
         }
         let (Some(submit), Some(poll), Some(cancel)) =
             (self.table.submit_batch, self.table.poll, self.table.cancel)
         else {
-            return Err(CAbiError::BadTable("a table function is missing".into()));
+            return back(
+                CAbiError::BadTable("a table function is missing".into()),
+                batch,
+            );
         };
-        let staged_in: Vec<Vec<u8>> = inputs.iter().map(|s| s.to_vec()).collect();
-        let mut staged_out: Vec<Vec<u8>> = outputs.iter().map(|s| vec![0u8; s.len()]).collect();
-        let in_desc: Vec<ProviderBuf> = staged_in
-            .iter()
-            .map(|b| desc(b.as_ptr(), b.len()))
-            .collect();
-        let out_desc: Vec<ProviderBuf> = staged_out
-            .iter_mut()
-            .map(|b| desc(b.as_mut_ptr().cast_const(), b.len()))
-            .collect();
-        let (Ok(n_in), Ok(n_out)) = (u32::try_from(in_desc.len()), u32::try_from(out_desc.len()))
-        else {
-            return Err(CAbiError::Provider(abi::NVSTX_E_LIMIT_EXCEEDED));
+        let (Ok(n_in), Ok(n_out)) = (
+            u32::try_from(batch.inputs.len()),
+            u32::try_from(batch.outputs.len()),
+        ) else {
+            return back(CAbiError::Provider(abi::NVSTX_E_LIMIT_EXCEEDED), batch);
         };
         // a timeout so large the deadline overflows is refused before anything is submitted (no completion owed)
         let Some(deadline) = Instant::now().checked_add(timeout) else {
-            return Err(CAbiError::Provider(abi::NVSTX_E_INVALID_ARGUMENT));
+            return back(CAbiError::Provider(abi::NVSTX_E_INVALID_ARGUMENT), batch);
         };
+        // the module's descriptor arrays are reused across batches: once grown, filling them allocates nothing
+        self.in_desc.clear();
+        self.in_desc
+            .extend(batch.inputs.iter().map(|b| desc(b.as_ptr(), b.len())));
+        self.out_desc.clear();
+        self.out_desc.extend(
+            batch
+                .outputs
+                .iter_mut()
+                .map(|b| desc(b.as_mut_ptr().cast_const(), b.len())),
+        );
         let op_id = self.next_op.fetch_add(1, Ordering::Relaxed);
-        // SAFETY: ownership: the descriptors and the staged buffers they point to are owned by this call and lent to
-        // the provider until the operation's completion; they are leaked, never freed, if no completion arrives.
-        // bounds: each descriptor names exactly its staged buffer's length, and n_in/n_out are the arrays' lengths.
-        // aliasing: every staged buffer is a separate allocation, so no output overlaps an input or another output,
-        // and Rust touches none of them until the completion. lifetime: they live until the completion below, or
-        // forever (leaked) on fail-stop.
+        // SAFETY: ownership: the batch's buffers are the caller's, moved into this call and lent to the provider until
+        // the operation's completion; the descriptor arrays are the module's; on a fail-stop both are leaked, never
+        // freed. bounds: each descriptor names exactly its buffer's length (a zero-length buffer's dangling pointer is
+        // never dereferenced: the shim treats length 0 as an empty slice), and n_in/n_out are the arrays' lengths.
+        // aliasing: every buffer is its own Box, so no output overlaps an input or another output, and Rust touches
+        // none of them until the completion. lifetime: they live until the completion below, or forever on fail-stop.
         let status = unsafe {
             submit(
                 self.ctx,
-                in_desc.as_ptr(),
+                self.in_desc.as_ptr(),
                 n_in,
-                out_desc.as_ptr(),
+                self.out_desc.as_ptr(),
                 n_out,
                 op_id,
             )
         };
         if status == NVSTX_E_PANIC {
-            return Err(self.fail_stop(staged_in, staged_out, in_desc, out_desc));
+            return Err(self.fail_stop(batch));
         }
         if status != NVSTX_OK {
             // refused, not accepted: no completion is owed and nothing is outstanding
-            return Err(CAbiError::Provider(status));
+            return back(CAbiError::Provider(status), batch);
         }
         let mut cancelled_at: Option<Instant> = None;
         loop {
             match self.poll_for(poll, op_id) {
-                Err(()) => return Err(self.fail_stop(staged_in, staged_out, in_desc, out_desc)),
+                Err(()) => return Err(self.fail_stop(batch)),
                 Ok(Some(done)) => {
                     if done.status != NVSTX_OK {
-                        return Err(CAbiError::Provider(done.status));
+                        return back(CAbiError::Provider(done.status), batch);
                     }
                     // out_len is the provider's word; a caller slices its outputs with it, so a count above what the
                     // batch could hold is a provider defect, refused here and never handed on (the completion arrived,
                     // so nothing is outstanding)
-                    let capacity: u64 = staged_out.iter().map(|b| b.len() as u64).sum();
+                    let capacity: u64 = batch.outputs.iter().map(|b| b.len() as u64).sum();
                     if u64::from(done.out_len) > capacity {
-                        return Err(CAbiError::Provider(abi::NVSTX_E_INTERNAL));
+                        return back(CAbiError::Provider(abi::NVSTX_E_INTERNAL), batch);
                     }
-                    for (dst, src) in outputs.iter_mut().zip(&staged_out) {
-                        dst.copy_from_slice(src);
-                    }
-                    return Ok(done.out_len);
+                    return Ok((batch, done.out_len));
                 }
                 Ok(None) => {}
             }
@@ -375,7 +446,7 @@ impl CAbiModule {
                     cancelled_at = Some(now);
                 }
                 Some(t) if now >= t + CANCEL_GRACE => {
-                    return Err(self.fail_stop(staged_in, staged_out, in_desc, out_desc));
+                    return Err(self.fail_stop(batch));
                 }
                 _ => {}
             }
@@ -410,21 +481,20 @@ impl CAbiModule {
             .copied())
     }
 
-    /// Marks the module fail-stopped and leaks the batch's staging, which the provider may still reference.
-    fn fail_stop(
-        &self,
-        staged_in: Vec<Vec<u8>>,
-        staged_out: Vec<Vec<u8>>,
-        in_desc: Vec<ProviderBuf>,
-        out_desc: Vec<ProviderBuf>,
-    ) -> CAbiError {
+    /// Marks the module fail-stopped and leaks the lent batch and the descriptor arrays, which the provider may still
+    /// reference: the outer vectors are leaked whole, so no buffer inside them is ever dropped, and the module keeps no
+    /// descriptor allocation that its own drop could free.
+    fn fail_stop(&mut self, batch: LentBatch) -> LentError {
         self.fail_stopped.store(true, Ordering::Release);
-        for b in staged_in.into_iter().chain(staged_out) {
-            let _: &mut [u8] = b.leak();
+        let LentBatch { inputs, outputs } = batch;
+        let _: &mut [Box<[u8]>] = inputs.leak();
+        let _: &mut [Box<[u8]>] = outputs.leak();
+        let _: &mut [ProviderBuf] = std::mem::take(&mut self.in_desc).leak();
+        let _: &mut [ProviderBuf] = std::mem::take(&mut self.out_desc).leak();
+        LentError {
+            error: CAbiError::FailStopped,
+            returned: None,
         }
-        let _: &mut [ProviderBuf] = in_desc.leak();
-        let _: &mut [ProviderBuf] = out_desc.leak();
-        CAbiError::FailStopped
     }
 }
 
