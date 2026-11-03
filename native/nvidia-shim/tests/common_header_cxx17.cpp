@@ -63,7 +63,7 @@ static const nvstx_layout_entry_cxx provider_layout_cxx[] = {
     NVSTX_OFF(nvstx_provider_api_v1_t, family_major),
     NVSTX_OFF(nvstx_provider_api_v1_t, family_minor),
     NVSTX_OFF(nvstx_provider_api_v1_t, reserved0),
-    NVSTX_OFF(nvstx_provider_api_v1_t, release_digest),
+    NVSTX_OFF(nvstx_provider_api_v1_t, reserved1),
     NVSTX_OFF(nvstx_provider_api_v1_t, describe),
     NVSTX_OFF(nvstx_provider_api_v1_t, init),
     NVSTX_OFF(nvstx_provider_api_v1_t, submit_batch),

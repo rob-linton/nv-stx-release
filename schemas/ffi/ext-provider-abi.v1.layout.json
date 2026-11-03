@@ -20,7 +20,7 @@
     "nvstx_provider_api_v1_t.family_major": 80,
     "nvstx_provider_api_v1_t.family_minor": 82,
     "nvstx_provider_api_v1_t.reserved0": 84,
-    "nvstx_provider_api_v1_t.release_digest": 88,
+    "nvstx_provider_api_v1_t.reserved1": 88,
     "nvstx_provider_api_v1_t.describe": 120,
     "nvstx_provider_api_v1_t.init": 128,
     "nvstx_provider_api_v1_t.submit_batch": 136,

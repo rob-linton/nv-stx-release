@@ -6,6 +6,7 @@
 // SEAM-01 INV-WS-05: a test target of nv-stx-nvidia-sys, whose every module is allowlisted
 // (schemas/workspace/unsafe-allowlist.toml); the unsafe here reads the units' static tables only.
 #![allow(unsafe_code)]
+#![allow(clippy::expect_used, clippy::panic)] // test code (helpers outside #[test] read the golden and the tables)
 
 use std::collections::BTreeMap;
 use std::ffi::{CStr, c_char};

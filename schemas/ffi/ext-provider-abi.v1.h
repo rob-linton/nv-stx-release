@@ -35,15 +35,17 @@ typedef struct nvstx_provider_buf {
   uint32_t flags;
 } nvstx_provider_buf_t;
 
-/* The provider's table, filled by nvstx_provider_query_v1. release_digest is the provider's own claim: the host
- * compares it with the digest it verified on the opened file descriptor and refuses on any difference. */
+/* The provider's table, filled by nvstx_provider_query_v1. reserved0 and reserved1 are zero in v1.0, and the host
+ * refuses any other value. The release is identified by the file descriptor the host verified, never by the table: a
+ * provider cannot know the digest of the release that contains it (that digest covers the manifest, which lists this
+ * library's own file hash). */
 typedef struct nvstx_provider_api_v1 {
   nvstx_hdr_t hdr;                 /*   0 */
   char        family[64];          /*  16 NUL-terminated, e.g. "nv-stx.transform.codec.v1" */
   uint16_t    family_major;        /*  80 */
   uint16_t    family_minor;        /*  82 */
   uint32_t    reserved0;           /*  84 zero */
-  uint8_t     release_digest[32];  /*  88 */
+  uint8_t     reserved1[32];       /*  88 zero */
   nvstx_status_t (*describe)(void *out, uint64_t out_size);                                   /* 120 */
   nvstx_status_t (*init)(const void *cfg, uint64_t cfg_len, nvstx_provider_ctx_t *ctx);      /* 128 */
   nvstx_status_t (*submit_batch)(nvstx_provider_ctx_t ctx, const nvstx_provider_buf_t *in, uint32_t n_in,
@@ -61,7 +63,7 @@ nvstx_status_t nvstx_provider_query_v1(uint32_t major, uint32_t minor, nvstx_pro
 NVSTX_STATIC_ASSERT(sizeof(nvstx_provider_ctx_t) == 16, "nvstx_provider_ctx_t is 16 bytes");
 NVSTX_STATIC_ASSERT(sizeof(nvstx_provider_buf_t) == 24, "nvstx_provider_buf_t is 24 bytes");
 NVSTX_STATIC_ASSERT(offsetof(nvstx_provider_api_v1_t, family) == 16, "family at 16");
-NVSTX_STATIC_ASSERT(offsetof(nvstx_provider_api_v1_t, release_digest) == 88, "release_digest at 88");
+NVSTX_STATIC_ASSERT(offsetof(nvstx_provider_api_v1_t, reserved1) == 88, "reserved1 at 88");
 NVSTX_STATIC_ASSERT(offsetof(nvstx_provider_api_v1_t, describe) == 120, "describe at 120");
 NVSTX_STATIC_ASSERT(offsetof(nvstx_provider_api_v1_t, fini) == 160, "fini at 160");
 NVSTX_STATIC_ASSERT(sizeof(nvstx_provider_api_v1_t) == 168, "nvstx_provider_api_v1_t is 168 bytes");
