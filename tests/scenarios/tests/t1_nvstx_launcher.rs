@@ -555,3 +555,146 @@ fn precheck_accepts_this_launcher_with_a_matching_release_record() {
     );
     std::fs::remove_dir_all(d).unwrap();
 }
+
+/// XO GO (3 November 2026): precheck's `nvstx-local-start` row starts the arm on loopback with the binaries it is
+/// given and is green only when both report READY=1. The paid launch never starts with an arm that cannot come up.
+/// - **PRESERVE:** two READY stubs are green. So is a foreign-target bed build (the T1-37 arm64 pair on an x86 host,
+///   or the reverse) with a host build of the same source revision, tree, package, profile and features.
+/// - **DENY** (red, the reason named):
+///   - an lb that exits 0 without READY (today's P5-3a lb);
+///   - a storage that refuses its argv (64);
+///   - an lb that never sends READY;
+///   - no storage binary;
+///   - a foreign-target build with no host build;
+///   - a host build of another revision.
+/// - **No residue:** the scratch directory (under the TMPDIR the test gives precheck) is removed after every case.
+#[test]
+fn precheck_local_start_is_green_only_when_both_binaries_report_ready() {
+    for t in ["python3", "sha256sum", "setsid", "ip", "openssl"] {
+        need(t);
+    }
+    let d = std::env::temp_dir().join(format!("t1-local-start-{}", std::process::id()));
+    let _ = std::fs::remove_dir_all(&d);
+    let tmp = d.join("tmp");
+    std::fs::create_dir_all(&tmp).unwrap();
+    let (lb, st) = (d.join("nv-stx-lb"), d.join("nv-stx-storage"));
+    for b in [&lb, &st] {
+        std::fs::write(b, STUB).unwrap();
+        chmod(b, "755");
+    }
+    let t1 = PathBuf::from(env!("CARGO_MANIFEST_DIR"))
+        .join("../../tests/benchmarks/d36-raw-s3/t1/bed/t1_bed.py");
+    let cfg = d.join("cfg.json");
+    let row = |extra: serde_json::Value, env: &[(&str, &str)]| {
+        let mut c = serde_json::json!({
+            "hosts": {"storage": {"alias": "s"}, "client": {"alias": "c"}}, "outbox": d.display().to_string(),
+            "nvstx_launcher": launcher().display().to_string(), "nvstx_binary": lb.display().to_string(),
+            "nvstx_storage_binary": st.display().to_string(), "nvstx_local_start_timeout_s": 10});
+        for (k, v) in extra.as_object().unwrap() {
+            if v.is_null() {
+                c.as_object_mut().unwrap().remove(k);
+            } else {
+                c[k] = v.clone();
+            }
+        }
+        std::fs::write(&cfg, c.to_string()).unwrap();
+        let mut p = Command::new("python3");
+        p.args(["-I", "-B"])
+            .arg(&t1)
+            .args(["precheck", "--mode", "bed", "--config"])
+            .arg(&cfg)
+            .env("TMPDIR", &tmp);
+        for (k, v) in env {
+            p.env(k, v);
+        }
+        let o = p.output().unwrap();
+        let doc: serde_json::Value = serde_json::from_slice(&o.stdout).unwrap();
+        let r = doc["checks"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .find(|c| c["id"] == "nvstx-local-start")
+            .expect("the nvstx-local-start row")
+            .clone();
+        let left: Vec<_> = std::fs::read_dir(&tmp).unwrap().collect();
+        assert!(left.is_empty(), "precheck left scratch behind: {left:?}");
+        (
+            r["ok"].as_bool().unwrap(),
+            r["what"].as_str().unwrap().to_owned(),
+        )
+    };
+    let none = serde_json::json!({});
+    // PRESERVE: both READY
+    let (ok, what) = row(none.clone(), &[]);
+    assert!(ok, "{what}");
+    // DENY: each way the arm fails to come up is red with its reason
+    for (env, want) in [
+        (("STUB_EXIT", "nv-stx-lb:0"), "without READY=1"),
+        (
+            ("STUB_EXIT", "nv-stx-storage:64"),
+            "storage refused its argv",
+        ),
+    ] {
+        let (ok, what) = row(none.clone(), &[env]);
+        assert!(!ok && what.contains(want), "{env:?}: {what}");
+    }
+    let (ok, what) = row(
+        serde_json::json!({"nvstx_local_start_timeout_s": 2}),
+        &[("STUB_NO_READY", "nv-stx-lb")],
+    );
+    assert!(!ok && what.contains("no READY=1 within"), "{what}");
+    let (ok, what) = row(
+        serde_json::json!({"nvstx_storage_binary": serde_json::Value::Null}),
+        &[],
+    );
+    assert!(!ok && what.contains("no nvstx_storage_binary"), "{what}");
+    // cross-arch: bed records naming the other server triple than this host's
+    let (host, foreign) = if std::env::consts::ARCH == "aarch64" {
+        ("aarch64-unknown-linux-gnu", "x86_64-unknown-linux-gnu")
+    } else {
+        ("x86_64-unknown-linux-gnu", "aarch64-unknown-linux-gnu")
+    };
+    let rec = |name: &str, package: &str, target: &str, rev: &str, bin: &Path| {
+        let p = d.join(name);
+        std::fs::write(
+            &p,
+            serde_json::json!({"package": package, "profile": "release", "features": ["generic"],
+                               "target": target, "source": {"revision": rev, "dirty": false, "tree_sha256": "ab"},
+                               "binary": {"sha256": sha256(bin)}})
+            .to_string(),
+        )
+        .unwrap();
+        p.display().to_string()
+    };
+    let bed = serde_json::json!({
+        "nvstx_build_record": rec("lb-bed.json", "nv-stx-lb", foreign, "r1", &lb),
+        "nvstx_storage_build_record": rec("st-bed.json", "nv-stx-storage", foreign, "r1", &st)});
+    let (ok, what) = row(bed.clone(), &[]);
+    assert!(
+        !ok && what.contains("cannot run on this"),
+        "a foreign build with no host build: {what}"
+    );
+    let (hlb, hst) = (d.join("host-lb"), d.join("host-storage"));
+    for b in [&hlb, &hst] {
+        std::fs::write(b, STUB).unwrap();
+        chmod(b, "755");
+    }
+    let with_host = |rev: &str| {
+        let mut c = bed.clone();
+        c["nvstx_local_start"] = serde_json::json!({
+            "lb_binary": hlb.display().to_string(),
+            "lb_record": rec("lb-host.json", "nv-stx-lb", host, rev, &hlb),
+            "storage_binary": hst.display().to_string(),
+            "storage_record": rec("st-host.json", "nv-stx-storage", host, rev, &hst)});
+        c
+    };
+    let (ok, what) = row(with_host("r2"), &[]);
+    assert!(
+        !ok && what.contains("not the bed build's source"),
+        "another revision: {what}"
+    );
+    // PRESERVE (cross-arch): the same revision's host build comes up
+    let (ok, what) = row(with_host("r1"), &[]);
+    assert!(ok, "{what}");
+    std::fs::remove_dir_all(&d).unwrap();
+}
