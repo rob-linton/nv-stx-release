@@ -460,13 +460,21 @@ pub enum IncludeSite {
     Literal(&'static str, String),
     /// Anything else (`concat!`, `env!`, a raw, byte or escaped string, a macro): check-layers cannot follow it.
     Computed(&'static str),
+    /// A `use` that renames the `include` macro (`use std::include as x;`, also grouped): the sites are found by the
+    /// name `include!`, so a renamed call escapes them (#509 review F1).
+    Aliased,
+    /// A `#[path]` inside an inline module block (`mod m { #[path = "f"] mod f; }`): rustc resolves it below the
+    /// inline module's directory (the Reference's mod-rs rule), which check-layers does not model (#509 review F2).
+    InlinePath,
 }
 
 /// The `include!` and `#[path]` (also `cfg_attr(…, path = …)`) sites of `raw`, found on the [`scan_code`] text so a
 /// comment or string never counts; the argument is read from `raw` at the same byte offset (`scan_code` keeps
-/// offsets). `include_str!` and `include_bytes!` are data, not code, and are not sites.
+/// offsets). `include_str!` and `include_bytes!` are data, not code, and are not sites. A `use` renaming `include`
+/// is [`IncludeSite::Aliased`], and a `#[path]` inside an inline module is [`IncludeSite::InlinePath`].
 pub fn include_sites(raw: &str) -> Vec<IncludeSite> {
     let code = scan_code(raw);
+    let inline = inline_mod_spans(&code);
     let mut out = Vec::new();
     for (pat, what) in [
         // no trailing `\s*`: the scanned text blanks the opening quote too, so the argument's start is found in `raw`
@@ -476,10 +484,49 @@ pub fn include_sites(raw: &str) -> Vec<IncludeSite> {
     ] {
         let Ok(re) = Regex::new(pat) else { continue };
         for m in re.find_iter(&code) {
-            out.push(literal_at(raw, m.end(), what));
+            let inside = inline.iter().any(|&(s, e)| s < m.start() && m.start() < e);
+            out.push(if what == "#[path]" && inside {
+                IncludeSite::InlinePath
+            } else {
+                literal_at(raw, m.end(), what)
+            });
         }
     }
+    // `r#include` is already `  include` in the scanned text; `[^;]` spans a grouped, multi-line `use`
+    if let Ok(re) = Regex::new(r"\buse\b[^;]*?\binclude\s+as\b") {
+        out.extend(re.find_iter(&code).map(|_| IncludeSite::Aliased));
+    }
     out
+}
+
+/// The byte spans of `code` (already stripped) inside an inline module block, as (opening brace, closing brace). An
+/// unbalanced block runs to the end of the text (fail closed).
+fn inline_mod_spans(code: &str) -> Vec<(usize, usize)> {
+    let Ok(re) = Regex::new(r"\bmod\s+\w+\s*\{") else {
+        return Vec::new();
+    };
+    let b = code.as_bytes();
+    re.find_iter(code)
+        .map(|m| {
+            let open = m.end() - 1;
+            let mut depth = 0usize;
+            let mut end = b.len();
+            for (k, &c) in b.iter().enumerate().skip(open) {
+                match c {
+                    b'{' => depth += 1,
+                    b'}' => {
+                        depth = depth.saturating_sub(1);
+                        if depth == 0 {
+                            end = k;
+                            break;
+                        }
+                    }
+                    _ => {}
+                }
+            }
+            (open, end)
+        })
+        .collect()
 }
 
 fn literal_at(raw: &str, at: usize, what: &'static str) -> IncludeSite {
@@ -521,6 +568,26 @@ pub fn follow_includes(
                         "a computed {w} in {}; check-layers cannot follow it, so the sealed-constructor scans cannot read its code",
                         from.display()
                     ));
+                    continue;
+                }
+                // SEAM-01 INV-WS-40: both forms escape the follow, so product code may not use them (0.43, #509 F1,
+                // F2); test code may, since no sealed-constructor rule reads it
+                IncludeSite::Aliased => {
+                    if product {
+                        errs.push(format!(
+                            "a renamed include macro (`use … include as …`) in product code {}; check-layers finds include sites by name, so it cannot follow the alias",
+                            from.display()
+                        ));
+                    }
+                    continue;
+                }
+                IncludeSite::InlinePath => {
+                    if product {
+                        errs.push(format!(
+                            "a #[path] inside an inline module in product code {}; rustc resolves it below the inline module's directory, which check-layers does not model (fail closed)",
+                            from.display()
+                        ));
+                    }
                     continue;
                 }
                 IncludeSite::Literal(w, l) => (w, l),
@@ -2373,7 +2440,8 @@ mod tests {
 
     /// CT-WS-23 (SEAM-01 0.43, follow-up G): `include!` and `#[path]` hide nothing from the sealed-constructor scans.
     /// DENY: a `.txt` included by `include!` or `#[path]` (also via `cfg_attr`) that calls `RequestContext::mint`, a
-    /// two-level chain, a computed include, an out-of-package include in product code and a missing target.
+    /// two-level chain, a computed include, an out-of-package include in product code, a missing target, a renamed
+    /// include macro (plain and grouped) and a `#[path]` inside an inline module (#509 review F1, F2).
     #[test]
     fn ct_ws_23_include_and_path_targets_are_scanned() {
         let d = pkg_dir(
@@ -2399,6 +2467,22 @@ mod tests {
                     "#[path = \"../../elsewhere.rs\"]\nmod m;\n",
                 ),
                 ("src/missing.rs", "include!(\"nope.txt\");\n"),
+                // #509 review F1: a renamed include macro, plain and grouped (multi-line)
+                (
+                    "src/alias.rs",
+                    "use std::include as nvinc;\nnvinc!(\"hidden.txt\");\n",
+                ),
+                (
+                    "src/group.rs",
+                    "use std::{\n    include as nvinc,\n    vec,\n};\nnvinc!(\"hidden.txt\");\n",
+                ),
+                // #509 review F2: rustc compiles src/inl/forge.txt; the decoy src/forge.txt is clean
+                (
+                    "src/inline.rs",
+                    "mod inl {\n    #[path = \"forge.txt\"]\n    mod f;\n}\n",
+                ),
+                ("src/forge.txt", "fn clean() {}\n"),
+                ("src/inl/forge.txt", MINT),
             ],
         );
         // the out-of-package target exists, so the refusal is the package rule, not a missing file
@@ -2413,6 +2497,9 @@ mod tests {
             ("src/escaped.rs", "a computed include!"),
             ("src/outside.rs", "reaches outside the package"),
             ("src/missing.rs", "names no readable file"),
+            ("src/alias.rs", "a renamed include macro"),
+            ("src/group.rs", "a renamed include macro"),
+            ("src/inline.rs", "inside an inline module"),
         ] {
             let e = scan_with_includes(&d, entry, true);
             assert!(e.iter().any(|x| x.contains(needle)), "{entry}: {e:?}");
@@ -2438,12 +2525,28 @@ mod tests {
                     "tests/t.rs",
                     "#[path = \"../../shared-preserve.rs\"]\nmod shared;\n",
                 ),
+                // near misses of #509 F1/F2: a file-level #[path] after an inline module, a cast of a local named
+                // `include`, a rename of another item whose name starts with `include`
+                (
+                    "src/near.rs",
+                    "mod inl {\n    fn x() {}\n}\n#[path = \"clean.txt\"]\nmod f;\nuse crate::include_helpers as h;\nfn g(include: u8) -> u32 {\n    include as u32\n}\n",
+                ),
+                // an inline-module #[path] in test code (no sealed rule reads it)
+                (
+                    "tests/inl.rs",
+                    "mod inl {\n    #[path = \"x.txt\"]\n    mod f;\n}\n",
+                ),
             ],
         );
         let shared = d.parent().unwrap().join("shared-preserve.rs");
         std::fs::write(&shared, "fn helper() {}\n").unwrap();
         assert!(scan_with_includes(&d, "src/lib.rs", true).is_empty());
         assert!(scan_with_includes(&d, "tests/t.rs", false).is_empty());
+        let near = scan_with_includes(&d, "src/near.rs", true);
+        assert!(near.is_empty(), "{near:?}");
+        assert!(scan_with_includes(&d, "tests/inl.rs", false).is_empty());
+        // the same inline-module #[path] is refused once the file is product code (the paired negative)
+        assert!(!scan_with_includes(&d, "tests/inl.rs", true).is_empty());
         // the same out-of-package #[path] from product code is refused (the paired negative)
         assert!(!scan_with_includes(&d, "tests/t.rs", true).is_empty());
         let _ = std::fs::remove_file(&shared);
