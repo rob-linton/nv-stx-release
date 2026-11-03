@@ -9,7 +9,7 @@ publish.workspace = true
 [features]
 gate = []
 full = ["gate"]
-# Provisional (SEAM-16 0.19, SEAM-01 0.46; WP-M0-15 F46): the `providers::cabi` loader of the provider C ABI v1 for
+# Provisional (SEAM-16 0.19, SEAM-01 0.47; WP-M0-15 F46): the `providers::cabi` loader of the provider C ABI v1 for
 # the CT-EXT-46 cdylib-vs-static prototype. No service enables it, and check-layers refuses an artifact that does
 # (CT-EXT-95), because OD-WS-04 / OD-EXT-03 are not decided.
 cabi-prototype = ["dep:nv-stx-provider-abi", "dep:nv-stx-package"]

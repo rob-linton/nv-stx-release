@@ -1,7 +1,7 @@
 //! `nv-stx-provider-abi`: the export shim of the provider C ABI v1 for Rust providers built as `cdylib`
 //! (SEAM-16 §3.19.4; the normative text is `schemas/ffi/ext-provider-abi.v1.h`).
 //!
-//! Provisional (SEAM-16 0.19, SEAM-01 0.46; WP-M0-15 F46): it exists for the CT-EXT-46 cdylib-vs-static prototype
+//! Provisional (SEAM-16 0.19, SEAM-01 0.47; WP-M0-15 F46): it exists for the CT-EXT-46 cdylib-vs-static prototype
 //! while OD-EXT-03 / OD-WS-04 stay open. A provider author writes safe Rust against [`CAbiProvider`] and calls
 //! [`export_provider!`] once; the shim exports `nvstx_provider_query_v1` and the six table functions. Every export
 //! wraps `catch_unwind`: a panic returns `NVSTX_E_PANIC` and fail-stops the provider library for the life of the

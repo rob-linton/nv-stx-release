@@ -834,7 +834,7 @@ fn check_core_plugin_boundary(ws: &Workspace, layers: &Layers) -> Findings {
     f
 }
 
-/// The feature of `nv-stx-extension` that compiles the provisional `CAbiModule` loader (SEAM-16 0.19, SEAM-01 0.46).
+/// The feature of `nv-stx-extension` that compiles the provisional `CAbiModule` loader (SEAM-16 0.19, SEAM-01 0.47).
 const CABI_PROTOTYPE: &str = "cabi-prototype";
 
 /// SEAM-16 CT-EXT-95: while SEAM-01 OD-WS-04 / SEAM-16 OD-EXT-03 are open, the provisional C ABI loader is test

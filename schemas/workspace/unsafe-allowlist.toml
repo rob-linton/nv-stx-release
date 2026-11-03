@@ -1,5 +1,5 @@
 # x-nv-stx-seam: SEAM-01
-# x-nv-stx-seam-version: 0.46
+# x-nv-stx-seam-version: 0.47
 #
 # The only crates and modules where `unsafe` may appear (SEAM-01 §3.10; INV-WS-05). Enforced by
 # `cargo xtask check-unsafe`, which also requires the SEAM-10 §3.15 four-clause `// SAFETY:` comment
@@ -9,7 +9,7 @@
 #
 # Conditional entries, added only when their decision selects the crate:
 #   nv-stx-secret-mem   restricted ["arena"]     SEAM-15  (SEAM-15 OD-KEY-07 (b); nv-stx-kms-client stays forbid)
-#   (nv-stx-provider-abi is listed below since 0.46 as a provisional entry, with nv-stx-extension's `providers::cabi`:
+#   (nv-stx-provider-abi is listed below since 0.47 as a provisional entry, with nv-stx-extension's `providers::cabi`:
 #   the CT-EXT-46 prototype; both are removed if OD-WS-04 / OD-EXT-03 select static)
 crate = [
   { name = "nv-stx-nvidia-sys",    policy = "native",     modules = ["*"],              owner-seam = "SEAM-10", qualification = "CT-FFI-*" },
@@ -19,9 +19,9 @@ crate = [
   { name = "nv-stx-fabric",        policy = "restricted", modules = ["ffi"],            owner-seam = "SEAM-10", qualification = "CT-FFI-37" },
   { name = "nv-stx-transport",     policy = "restricted", modules = ["buffer::raw"],    owner-seam = "SEAM-09", qualification = "CT-TR-*" },
   # linked into nv-stx-storage (feature full) and nv-stx-lb (feature gate, SEAM-16 OD-EXT-04); `providers::cabi` is
-  # provisional (0.46) and compiled only under the non-default feature `cabi-prototype`, which no artifact enables:
+  # provisional (0.47) and compiled only under the non-default feature `cabi-prototype`, which no artifact enables:
   { name = "nv-stx-extension",     policy = "restricted", modules = ["sandbox::spawn", "providers::cabi"], owner-seam = "SEAM-16", qualification = "CT-EXT-*" },
-  # provisional (0.46): the provider C ABI export shim of the CT-EXT-46 prototype (SEAM-16 §3.19.4)
+  # provisional (0.47): the provider C ABI export shim of the CT-EXT-46 prototype (SEAM-16 §3.19.4)
   { name = "nv-stx-provider-abi",  policy = "native",     modules = ["generated"],      owner-seam = "SEAM-16", qualification = "CT-EXT-93" },
   # removed when SEAM-15 OD-KEY-07 (b) moves secret_memory into nv-stx-secret-mem:
   { name = "nv-stx-kms-core",      policy = "restricted", modules = ["secret_memory"],  owner-seam = "SEAM-22", qualification = "CT-KMS-*" },
