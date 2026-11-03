@@ -1017,6 +1017,16 @@ impl Cbe for ObjectTargetClaim {
 /// and admitted, every generation and the epoch are current) and only then mints a fresh local context; nothing
 /// converts a claim into a context (INV-DM-32). It holds no secret, key material, plaintext, ACL grant or RDMA
 /// descriptor (INV-DM-37).
+///
+/// No conversion exists (CT-DM-13, INV-DM-32):
+/// ```compile_fail
+/// use nv_stx_types::context::{ContextClaim, RequestContext};
+/// fn convert(c: ContextClaim) -> RequestContext { RequestContext::try_from(c).unwrap() }
+/// ```
+/// ```compile_fail
+/// use nv_stx_types::context::{ContextClaim, RequestContext};
+/// fn convert(c: ContextClaim) -> RequestContext { c.into() }
+/// ```
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct ContextClaim {
     /// The request.

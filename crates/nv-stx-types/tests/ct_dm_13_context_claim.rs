@@ -138,6 +138,66 @@ fn ct_dm_13_every_truncation_is_refused() {
     }
 }
 
+/// CT-DM-24 (INV-DM-37): the claim's complete field list, each with its type, so nothing secret can be added
+/// unnoticed. The pattern has no `..`, so a new field fails to compile here and must be reviewed; every type is a DM
+/// value type (IDs, generations, scopes, codes), none holds key material, a credential secret, plaintext, an ACL grant
+/// or an RDMA descriptor.
+#[test]
+fn ct_dm_24_the_claim_carries_only_dm_value_types() {
+    use nv_stx_types::BucketContext;
+    use nv_stx_types::context::{
+        AccessClass, AdmissionRef, EndpointBinding, ExtensionContext, FencingRef, OperationCode,
+        StorageFormatVersion,
+    };
+    use nv_stx_types::generation::PolicyGeneration;
+    use nv_stx_types::handle::ByteRange;
+    use nv_stx_types::id::RequestId;
+    use nv_stx_types::principal::PrincipalContext;
+    use nv_stx_types::profile::NamespaceProfileRef;
+    use nv_stx_types::scope::NamespaceScope;
+    use nv_stx_types::topology::ServiceInstanceRef;
+
+    let full = cases().into_iter().find(|c| c.name == "ok-full").unwrap();
+    let ContextClaim {
+        request_id,
+        issuer,
+        scope,
+        endpoint,
+        profile,
+        policy_generation,
+        storage_format,
+        principal,
+        operation,
+        access,
+        bucket,
+        object,
+        authorized_range,
+        fencing,
+        admission,
+        extensions,
+    } = ContextClaim::from_cbe_slice(&full.bytes).unwrap();
+    let _: (RequestId, ServiceInstanceRef, NamespaceScope) = (request_id, issuer, scope);
+    let _: (
+        Option<EndpointBinding>,
+        NamespaceProfileRef,
+        PolicyGeneration,
+    ) = (endpoint, profile, policy_generation);
+    let _: (
+        StorageFormatVersion,
+        PrincipalContext,
+        OperationCode,
+        AccessClass,
+    ) = (storage_format, principal, operation, access);
+    let _: (
+        Option<BucketContext>,
+        Option<ObjectTargetClaim>,
+        Option<ByteRange>,
+    ) = (bucket, object, authorized_range);
+    let _: (FencingRef, AdmissionRef) = (fencing, admission);
+    assert!(extensions.is_empty(), "claim v1 carries no extension entry");
+    let _: ExtensionContext = extensions;
+}
+
 /// The kernel half: a context built by the kernel's constructor (here through the features the kernel enables).
 #[cfg(all(feature = "mint-context", feature = "mint-ids"))]
 mod kernel {
