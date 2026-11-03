@@ -104,8 +104,9 @@ def hello(h):
 
 
 # SEAM-08 0.6 §3.6 rule 14: the session permit key of a Storage acceptor's ack to an Lb initiator. A fixed TEST
-# VECTOR, never a real key.
-PERMIT_KEY = (bytes([0x6B] * 16), bytes([0x4B] * 16), (1 << 33) + 3)
+# VECTOR, never a real key. 0.8: the key is 32 bytes (the SHA-256 output length, RFC 2104 §3); the ref stays 16.
+PERMIT_KEY_LEN = 32
+PERMIT_KEY = (bytes([0x6B] * 16), bytes([0x4B] * PERMIT_KEY_LEN), (1 << 33) + 3)
 
 
 def hello_ack(h, cap_key_id, permit_key=PERMIT_KEY):
@@ -118,7 +119,7 @@ def reference_permit_key(acceptor_role, initiator, permit_key):
     """§3.6 rule 14: all three fields on a Storage (3) acceptor's ack to an Lb initiator, none on any other pairing."""
     key_ref, key_bytes, gen = permit_key
     if acceptor_role == 3 and initiator == "lb":
-        return "ok" if len(key_ref) == 16 and len(key_bytes) == 16 and gen != 0 else "err PermitKey"
+        return "ok" if len(key_ref) == 16 and len(key_bytes) == PERMIT_KEY_LEN and gen != 0 else "err PermitKey"
     return "ok" if not key_ref and not key_bytes and gen == 0 else "err UnexpectedPermitKey"
 
 
@@ -256,10 +257,19 @@ def cases():
     add("ack-permit-key-absent", "uds", sample("uds"), msg="hello_ack", permit_key=no_key)
     add("ack-permit-key-15", "uds", sample("uds"), msg="hello_ack",
         permit_key=(PERMIT_KEY[0], bytes([0x4B] * 15), PERMIT_KEY[2]))
+    # 0.8: a well-formed 0.6/0.7-length (16-byte) key and a 31-byte key are refused (the XO's refusal case)
+    add("ack-permit-key-16", "uds", sample("uds"), msg="hello_ack",
+        permit_key=(PERMIT_KEY[0], bytes([0x4B] * 16), PERMIT_KEY[2]))
+    add("ack-permit-key-31", "uds", sample("uds"), msg="hello_ack",
+        permit_key=(PERMIT_KEY[0], bytes([0x4B] * 31), PERMIT_KEY[2]))
     add("ack-permit-key-generation-0", "uds", sample("uds"), msg="hello_ack",
         permit_key=(PERMIT_KEY[0], PERMIT_KEY[1], 0))
     add("ack-peer-without-key", "uds", sample("uds"), msg="hello_ack_peer", permit_key=no_key)
     add("ack-peer-with-key", "uds", sample("uds"), msg="hello_ack_peer")
+    # 0.6 key hygiene (#507 retroactive gates): a permit-key field written twice is refused before any decode, because
+    # a protobuf decoder merges a repeated bytes field into one buffer (and could leave a copy of the key behind).
+    dup = hello_ack(sample("uds"), 7) + f_bytes(4, bytes([0x4C] * PERMIT_KEY_LEN))
+    c.append(("ack-permit-key-duplicated", "hello_ack", "uds", dup, "err DuplicateField"))
     return c
 
 

@@ -171,7 +171,8 @@ pub struct HelloAck {
     /// 0.6: names the session's permit key (16 bytes; Storage acceptor to Lb initiator only).
     #[prost(bytes = "vec", tag = "3")]
     pub permit_key_ref: Vec<u8>,
-    /// 0.6: the session's 16-byte permit key. Secret.
+    /// 0.6: the session's permit key, 32 bytes since 0.8. Secret. An acceptor writes it with
+    /// `PermitKey::write_to_ack`.
     #[prost(bytes = "vec", tag = "4")]
     pub permit_key: Vec<u8>,
     /// 0.6: the session epoch, never 0 on the Storage-to-Lb pairing.
@@ -189,6 +190,21 @@ impl core::fmt::Debug for HelloAck {
             .field("permit_key_len", &self.permit_key.len())
             .field("permit_key_generation", &self.permit_key_generation)
             .finish()
+    }
+}
+
+impl HelloAck {
+    /// Wipes the permit key this ack may carry (`permit_key`); every other field is left as is.
+    pub fn wipe_secrets(&mut self) {
+        zeroize::Zeroize::zeroize(&mut self.permit_key);
+    }
+}
+
+// SEAM-08 OD-RPC-08: the permit key is zeroized when dropped (§3.6 rule 14), on every path: a decoded ack dropped
+// before validation, a clone, and every error return.
+impl Drop for HelloAck {
+    fn drop(&mut self) {
+        self.wipe_secrets();
     }
 }
 
