@@ -149,7 +149,9 @@ fn read_bounded(
     too_large: &'static str,
 ) -> Result<Zeroizing<Vec<u8>>, LbConfigError> {
     let limit = u64::try_from(cap).unwrap_or(u64::MAX).saturating_add(1);
-    let mut bytes = Zeroizing::new(Vec::new());
+    // sized once (every cap here is at most 64 KiB), so `read_to_end` never reallocates and leaves no unwiped copy of
+    // a key file behind (SEAM-13 INV-ID-14); `Zeroizing` wipes this one buffer
+    let mut bytes = Zeroizing::new(Vec::with_capacity(cap.saturating_add(1)));
     f.take(limit)
         .read_to_end(&mut bytes)
         .map_err(|_| field(key, "cannot be read"))?;
