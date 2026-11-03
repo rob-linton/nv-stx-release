@@ -549,6 +549,18 @@ fn precheck_accepts_this_launcher_with_a_matching_release_record() {
     )
     .unwrap();
     chmod(&placeholder, "755");
+    // and a copy with no marker whose storage line is not the CLI (the pre-D9 stub's argv): the row reads the line
+    let other_line = d.join("nvstx-launcher-other.sh");
+    std::fs::write(
+        &other_line,
+        text.replacen(
+            "\nSTORAGE_ARGS=(--config @STORAGE_CONFIG@)\n",
+            "\nSTORAGE_ARGS=(--data-dir @DATA_DIR@)\n",
+            1,
+        ),
+    )
+    .unwrap();
+    chmod(&other_line, "755");
     let cfg = d.join("cfg.json");
     let write_cfg = |l: &Path| {
         std::fs::write(
@@ -625,13 +637,19 @@ fn precheck_accepts_this_launcher_with_a_matching_release_record() {
         assert!(!err.contains("A3.1 "), "{what}: the lb row moved: {err}");
     }
     write_rec(&srec, "nv-stx-storage", bed, &st_sha);
-    // DENY D9: red for a launcher whose storage line carries the old placeholder marker
-    write_cfg(&placeholder);
-    let err = precheck();
-    assert!(
-        err.contains("D9-storage-cli ") && !err.contains("A3.1 ") && !err.contains("A3.1-storage "),
-        "{err}"
-    );
+    // DENY D9: red for a launcher whose storage line carries the old placeholder marker, and for one whose storage
+    // line is not the D9-1a CLI though no marker is left
+    for l in [&placeholder, &other_line] {
+        write_cfg(l);
+        let err = precheck();
+        assert!(
+            err.contains("D9-storage-cli ")
+                && !err.contains("A3.1 ")
+                && !err.contains("A3.1-storage "),
+            "{}: {err}",
+            l.display()
+        );
+    }
     std::fs::remove_dir_all(d).unwrap();
 }
 
