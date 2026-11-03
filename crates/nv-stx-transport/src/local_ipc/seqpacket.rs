@@ -4,7 +4,7 @@
 //! offers `SOCK_SEQPACKET`, so this is the one place both services open, accept, send and receive it, over rustix's
 //! safe wrappers (no `unsafe` here).
 //!
-//! A packet that does not fit the caller's buffer is refused ([`SeqpacketError::Truncated`]), never cut short: the
+//! A packet that does not fit the caller's buffer is refused (`SeqpacketError::Truncated`), never cut short: the
 //! kernel would otherwise drop the rest of the packet silently.
 
 use std::os::fd::{AsFd, BorrowedFd, OwnedFd};
