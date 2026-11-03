@@ -24,11 +24,15 @@ rustls = { workspace = true }
 rustls-webpki = { workspace = true }
 # keystore: every in-memory copy of a PKCS#8 private key document is zeroized on drop (SEAM-13 §3.5 baseline, 0.14)
 zeroize = { workspace = true }
+# cert: the SEAM-13 0.21 `mgmt` profile (MK certificate and MTK leaf), signed through a SigningKey adapter over
+# ServiceKeyStore::sign; aws_lc_rs only (SEAM-01 0.29 `[library]`, confined normal = ["nv-stx-identity"])
+rcgen = { workspace = true }
 
 [dev-dependencies]
 # src/registry_check.rs only (SEAM-20 0.12): every IdCode is a registered, Active ID code; a test-only L2 -> L0 edge
 nv-stx-errors = { workspace = true }
-rcgen = { workspace = true }
+# tests/ct_id_63_mgmt_tls.rs only: the independent parser of the `mgmt` certificate fields (dependency-policy `[tool]`)
+x509-parser = { workspace = true }
 # examples/crypto-bench.rs only (WP-M0-10 task 4): Argon2id (OD-AUZ-03), MD5 (OD-S3-20) and two CRC32C candidates
 # (OD-PF-02 / OD-TR-03), which aws-lc-rs 1.18.2 lacks; no normal dependency of this crate changes
 argon2 = { workspace = true }

@@ -2339,6 +2339,7 @@ dependencies = [
  "rcgen",
  "rustls",
  "rustls-webpki",
+ "x509-parser",
  "zeroize",
 ]
 

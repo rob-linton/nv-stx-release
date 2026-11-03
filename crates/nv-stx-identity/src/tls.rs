@@ -24,6 +24,8 @@ use rustls::{
     RootCertStore, ServerConfig, SignatureScheme,
 };
 
+pub mod mgmt;
+
 /// Certificate-signature verification algorithms of the KMS profile at M1: ECDSA P-256 leaves and
 /// P-384 CAs (SEAM-13 §3.13 "Certificate signatures"). Nothing else is accepted, in the chain or in
 /// TLS 1.3 `CertificateVerify`.
@@ -373,6 +375,10 @@ pub enum TlsConfigError {
     Rustls(rustls::Error),
     /// The certificate verifier could not be built (for example an empty root store).
     Verifier(rustls::server::VerifierBuilderError),
+    /// A certificate chain does not have the profile's shape (`mgmt`: exactly `[MTK leaf, MK certificate]`).
+    ChainShape,
+    /// The key store could not provide the profile's key.
+    KeyStore(crate::keystore::KeyStoreError),
 }
 
 impl fmt::Display for TlsConfigError {
@@ -380,6 +386,10 @@ impl fmt::Display for TlsConfigError {
         match self {
             TlsConfigError::Rustls(e) => write!(f, "TLS configuration rejected: {e}"),
             TlsConfigError::Verifier(e) => write!(f, "certificate verifier not built: {e}"),
+            TlsConfigError::ChainShape => {
+                f.write_str("certificate chain does not have the profile's shape")
+            }
+            TlsConfigError::KeyStore(e) => write!(f, "key store: {e}"),
         }
     }
 }
@@ -389,6 +399,8 @@ impl std::error::Error for TlsConfigError {
         match self {
             TlsConfigError::Rustls(e) => Some(e),
             TlsConfigError::Verifier(e) => Some(e),
+            TlsConfigError::ChainShape => None,
+            TlsConfigError::KeyStore(e) => Some(e),
         }
     }
 }

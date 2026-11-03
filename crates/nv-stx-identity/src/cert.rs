@@ -1,0 +1,313 @@
+//! Certificate profiles (SEAM-13 §3.2 `src/cert.rs`, §3.12).
+//!
+//! This slice (SEAM-13 0.21, WP-D0-05 S2) implements the `mgmt` profile: the chain `[MTK leaf, MK certificate]` that
+//! the built-in management host presents on `agent.mgmt` (§3.5 step 4, §3.12 "Certificate profile `mgmt`").
+//!
+//! * The MK certificate is self-signed by `MK` (CA, pathLen 0, keyCertSign); it only carries `MK`'s public key to the
+//!   client, which authenticates it by the `(NodeId, fingerprint)` pin (INV-ID-54), never by validity.
+//! * The MTK leaf is a fresh P-256 key per issuance, created in the role key store, and signed by `MK` with
+//!   serverAuth only.
+//! * Both signatures go through [`ServiceKeyStore::sign`]: no private key leaves the store (INV-ID-14).
+//! * The issue time is the caller's trusted time ([`IssueTime`]); nothing here reads a clock.
+
+use core::fmt;
+use std::net::IpAddr;
+use std::time::Duration;
+
+use rcgen::{
+    BasicConstraints, CertificateParams, DistinguishedName, DnType, ExtendedKeyUsagePurpose, IsCa,
+    Issuer, KeyIdMethod, KeyUsagePurpose, PKCS_ECDSA_P256_SHA256, PublicKeyData, SanType,
+    SerialNumber, SignatureAlgorithm, SigningKey,
+};
+use rustls::pki_types::CertificateDer;
+
+use crate::keystore::{KeyStoreError, ServiceKeyStore};
+use nv_stx_types::id::NodeId;
+
+/// The MTK leaf's lifetime: `notAfter` = issue + 30 days (SEAM-13 §3.12 profile `mgmt`).
+pub const MGMT_LEAF_LIFETIME_S: u64 = 30 * 86_400;
+
+/// The validity skew: `notBefore` = issue − 300 s (SEAM-13 §3.12, as the `svc` profile).
+pub const SKEW_S: u64 = 300;
+
+/// The MK certificate's `notAfter`, 9999-12-31T23:59:59Z (RFC 5280 §4.1.2.5): `MK` is authenticated by the pin, never
+/// by validity (SEAM-13 §3.12 profile `mgmt`).
+pub const MK_CERT_NOT_AFTER_UNIX_S: u64 = 253_402_300_799;
+
+/// DER prefix of an ECDSA P-256 SubjectPublicKeyInfo (`id-ecPublicKey`, `prime256v1`, then the BIT STRING header of a
+/// 65-byte uncompressed point), the only form `ServiceKeyStore` produces.
+const P256_SPKI_PREFIX: [u8; 26] = [
+    0x30, 0x59, 0x30, 0x13, 0x06, 0x07, 0x2a, 0x86, 0x48, 0xce, 0x3d, 0x02, 0x01, 0x06, 0x08, 0x2a,
+    0x86, 0x48, 0xce, 0x3d, 0x03, 0x01, 0x07, 0x03, 0x42, 0x00,
+];
+
+/// Length of a P-256 SubjectPublicKeyInfo DER: the prefix plus the 65-byte point.
+pub const P256_SPKI_LEN: usize = 91;
+
+/// Seconds since the Unix epoch, from the caller's trusted clock (SEAM-06 `TrustedClock`). The agent refuses to issue
+/// on an untrusted clock: a card that boots a year behind would otherwise issue a leaf every client rejects.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord)]
+pub struct IssueTime(pub u64);
+
+/// A subject alternative name of the MTK leaf: the `agent.mgmt` binding's DNS names and addresses (SEAM-12).
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum MgmtSan {
+    /// A DNS name.
+    Dns(String),
+    /// An IP address.
+    Ip(IpAddr),
+}
+
+/// The issued `mgmt` chain.
+#[derive(Clone)]
+pub struct MgmtChain {
+    /// `[MTK leaf, MK certificate]`, exactly as the server presents it.
+    pub chain: Vec<CertificateDer<'static>>,
+    /// The key-store name of this issuance's `MTK`.
+    pub mtk_name: String,
+    /// The leaf's `notAfter`, Unix seconds.
+    pub not_after: u64,
+}
+
+impl fmt::Debug for MgmtChain {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.debug_struct("MgmtChain")
+            .field("certificates", &self.chain.len())
+            .field("mtk_name", &self.mtk_name)
+            .field("not_after", &self.not_after)
+            .finish()
+    }
+}
+
+/// Why a certificate could not be issued.
+#[derive(Debug)]
+#[non_exhaustive]
+pub enum CertError {
+    /// The key store refused or failed (an existing `MTK` name is `KeyStore(Exists)`: one key per issuance).
+    KeyStore(KeyStoreError),
+    /// A key-store public key is not the P-256 SubjectPublicKeyInfo this profile signs with.
+    BadSpki,
+    /// The issue time is outside what the profile can encode.
+    TimeOutOfRange,
+    /// The certificate encoder refused the parameters (the message only, never key material).
+    Encode(String),
+    /// The CSPRNG failed while drawing a serial.
+    Random,
+}
+
+impl fmt::Display for CertError {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        match self {
+            CertError::KeyStore(e) => write!(f, "key store: {e}"),
+            CertError::BadSpki => {
+                f.write_str("key store public key is not a P-256 SubjectPublicKeyInfo")
+            }
+            CertError::TimeOutOfRange => f.write_str("issue time outside the encodable range"),
+            CertError::Encode(m) => write!(f, "certificate encoding: {m}"),
+            CertError::Random => f.write_str("system CSPRNG failed"),
+        }
+    }
+}
+
+impl std::error::Error for CertError {}
+
+impl From<KeyStoreError> for CertError {
+    fn from(e: KeyStoreError) -> Self {
+        CertError::KeyStore(e)
+    }
+}
+
+/// The 65-byte uncompressed point of a P-256 SubjectPublicKeyInfo, or `BadSpki`.
+fn p256_point(spki: &[u8]) -> Result<&[u8], CertError> {
+    if spki.len() != P256_SPKI_LEN || spki[..P256_SPKI_PREFIX.len()] != P256_SPKI_PREFIX {
+        return Err(CertError::BadSpki);
+    }
+    Ok(&spki[P256_SPKI_PREFIX.len()..])
+}
+
+/// A P-256 public key, as rcgen's `PublicKeyData` (the MTK leaf's subject key).
+struct P256Public {
+    point: Vec<u8>,
+}
+
+impl PublicKeyData for P256Public {
+    fn der_bytes(&self) -> &[u8] {
+        &self.point
+    }
+
+    fn algorithm(&self) -> &'static SignatureAlgorithm {
+        &PKCS_ECDSA_P256_SHA256
+    }
+}
+
+/// rcgen's `SigningKey` over a key in a [`ServiceKeyStore`]: every signature is `ServiceKeyStore::sign` (ECDSA P-256
+/// SHA-256, ASN.1 DER), so the private key never leaves the store (SEAM-13 INV-ID-14).
+struct KeyStoreSigner<'a, S: ServiceKeyStore + ?Sized> {
+    store: &'a S,
+    name: &'a str,
+    point: Vec<u8>,
+}
+
+impl<'a, S: ServiceKeyStore + ?Sized> KeyStoreSigner<'a, S> {
+    fn new(store: &'a S, name: &'a str) -> Result<Self, CertError> {
+        let spki = store.public_key_spki(name)?;
+        let point = p256_point(&spki)?.to_vec();
+        let signer = Self { store, name, point };
+        // The SPKI rcgen writes into the certificate must be the store's own bytes, or the client's fingerprint (over
+        // the store's SPKI at activation) would never match. P-256 SPKI DER is unique; this makes a mismatch an
+        // issue-time error, never a pin failure at the client.
+        if signer.subject_public_key_info() != spki {
+            return Err(CertError::BadSpki);
+        }
+        Ok(signer)
+    }
+}
+
+impl<S: ServiceKeyStore + ?Sized> PublicKeyData for KeyStoreSigner<'_, S> {
+    fn der_bytes(&self) -> &[u8] {
+        &self.point
+    }
+
+    fn algorithm(&self) -> &'static SignatureAlgorithm {
+        &PKCS_ECDSA_P256_SHA256
+    }
+}
+
+impl<S: ServiceKeyStore + ?Sized> SigningKey for KeyStoreSigner<'_, S> {
+    fn sign(&self, msg: &[u8]) -> Result<Vec<u8>, rcgen::Error> {
+        // SEAM-13 INV-ID-14: the store signs; no private key bytes cross this boundary.
+        self.store
+            .sign(self.name, msg)
+            .map_err(|_| rcgen::Error::RemoteKeyError)
+    }
+}
+
+/// A 16-byte serial with the top bit cleared (SEAM-13 §3.12).
+fn serial() -> Result<SerialNumber, CertError> {
+    use aws_lc_rs::rand::{SecureRandom, SystemRandom};
+    let mut b = [0u8; 16];
+    SystemRandom::new()
+        .fill(&mut b)
+        .map_err(|_| CertError::Random)?;
+    b[0] &= 0x7f;
+    // A leading zero byte would make the DER INTEGER shorter than 16 bytes; keep it 16 with a non-zero first byte.
+    if b[0] == 0 {
+        b[0] = 0x01;
+    }
+    Ok(SerialNumber::from_slice(&b))
+}
+
+/// Sets `p`'s validity to `[not_before, not_after]`, Unix seconds. rcgen's date type comes from the `time` crate, which
+/// SEAM-01's deny wrappers confine to rcgen's chain, so it is reached through `date_time_ymd` and never named here.
+fn set_validity(
+    p: &mut CertificateParams,
+    not_before: u64,
+    not_after: u64,
+) -> Result<(), CertError> {
+    let epoch = rcgen::date_time_ymd(1970, 1, 1);
+    let since = |secs: u64| {
+        Duration::from_secs(secs)
+            .try_into()
+            .ok()
+            .and_then(|d| epoch.checked_add(d))
+            .ok_or(CertError::TimeOutOfRange)
+    };
+    p.not_before = since(not_before)?;
+    p.not_after = since(not_after)?;
+    Ok(())
+}
+
+fn node_text(node_id: &NodeId) -> String {
+    node_id.to_text()
+}
+
+/// The MK certificate's parameters (SEAM-13 §3.12 profile `mgmt`, MK column).
+fn mk_params(node_id: &NodeId, now: IssueTime) -> Result<CertificateParams, CertError> {
+    let not_before = now.0.checked_sub(SKEW_S).ok_or(CertError::TimeOutOfRange)?;
+    let mut p = CertificateParams::default();
+    set_validity(&mut p, not_before, MK_CERT_NOT_AFTER_UNIX_S)?;
+    p.serial_number = Some(serial()?);
+    let mut dn = DistinguishedName::new();
+    dn.push(DnType::CommonName, format!("mk.{}", node_text(node_id)));
+    p.distinguished_name = dn;
+    p.is_ca = IsCa::Ca(BasicConstraints::Constrained(0));
+    p.key_usages = vec![KeyUsagePurpose::KeyCertSign];
+    p.extended_key_usages = Vec::new();
+    p.key_identifier_method = KeyIdMethod::Sha256;
+    Ok(p)
+}
+
+/// The MTK leaf's parameters (SEAM-13 §3.12 profile `mgmt`, leaf column).
+fn leaf_params(
+    node_id: &NodeId,
+    sans: &[MgmtSan],
+    now: IssueTime,
+) -> Result<(CertificateParams, u64), CertError> {
+    let not_before = now.0.checked_sub(SKEW_S).ok_or(CertError::TimeOutOfRange)?;
+    let not_after = now
+        .0
+        .checked_add(MGMT_LEAF_LIFETIME_S)
+        .ok_or(CertError::TimeOutOfRange)?;
+    let mut p = CertificateParams::default();
+    set_validity(&mut p, not_before, not_after)?;
+    p.serial_number = Some(serial()?);
+    let mut dn = DistinguishedName::new();
+    dn.push(DnType::CommonName, format!("mgmt.{}", node_text(node_id)));
+    p.distinguished_name = dn;
+    p.is_ca = IsCa::ExplicitNoCa;
+    p.key_usages = vec![KeyUsagePurpose::DigitalSignature];
+    // SEAM-13 INV-ID-54: the leaf is a server certificate only.
+    p.extended_key_usages = vec![ExtendedKeyUsagePurpose::ServerAuth];
+    p.use_authority_key_identifier_extension = true;
+    p.key_identifier_method = KeyIdMethod::Sha256;
+    let mut out = Vec::with_capacity(sans.len());
+    for s in sans {
+        out.push(match s {
+            MgmtSan::Dns(d) => SanType::DnsName(
+                d.clone()
+                    .try_into()
+                    .map_err(|e: rcgen::Error| CertError::Encode(e.to_string()))?,
+            ),
+            MgmtSan::Ip(a) => SanType::IpAddress(*a),
+        });
+    }
+    p.subject_alt_names = out;
+    Ok((p, not_after))
+}
+
+/// Issues the `mgmt` chain (SEAM-13 §3.5 step 4, §3.12): creates a fresh `MTK` under `mtk_name` in `store` (an existing
+/// name is `KeyStore(Exists)`, so every issuance has its own key), then signs the MK certificate and the MTK leaf with
+/// `mk_name`. Returns `[MTK leaf, MK certificate]`.
+///
+/// # Errors
+/// [`CertError`]; nothing is returned on any failure. A failure after `MTK` was created leaves that unused key in the
+/// store, and its name stays taken.
+pub fn issue_mgmt_chain<S: ServiceKeyStore + ?Sized>(
+    store: &S,
+    mk_name: &str,
+    mtk_name: &str,
+    node_id: &NodeId,
+    sans: &[MgmtSan],
+    now: IssueTime,
+) -> Result<MgmtChain, CertError> {
+    let mk = KeyStoreSigner::new(store, mk_name)?;
+    let mk_p = mk_params(node_id, now)?;
+    let (leaf_p, not_after) = leaf_params(node_id, sans, now)?;
+    // SEAM-13 INV-ID-14: MTK is generated inside the store and only its public key comes out.
+    let mtk_spki = store.generate(mtk_name)?;
+    let mtk = P256Public {
+        point: p256_point(&mtk_spki)?.to_vec(),
+    };
+    let mk_cert = mk_p
+        .self_signed(&mk)
+        .map_err(|e| CertError::Encode(e.to_string()))?;
+    let issuer = Issuer::from_params(&mk_p, &mk);
+    let leaf = leaf_p
+        .signed_by(&mtk, &issuer)
+        .map_err(|e| CertError::Encode(e.to_string()))?;
+    Ok(MgmtChain {
+        chain: vec![leaf.into(), mk_cert.into()],
+        mtk_name: mtk_name.to_owned(),
+        not_after,
+    })
+}
