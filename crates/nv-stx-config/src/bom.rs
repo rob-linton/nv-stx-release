@@ -274,6 +274,14 @@ impl fmt::Display for PlatformUnsupported {
     }
 }
 
+impl PlatformUnsupported {
+    /// The registered SEAM-20 code: `DEP_PLATFORM_UNSUPPORTED` (DEP 25, `unsupported_feature`, retry `no`).
+    pub const fn code(&self) -> nv_stx_errors::ErrorCode {
+        // SEAM-20 INV-ERR-02: the registered code, from the generated registry (SEAM-19 §3.27, §6)
+        nv_stx_errors::dep::DEP_PLATFORM_UNSUPPORTED
+    }
+}
+
 impl std::error::Error for PlatformUnsupported {}
 
 /// Compares the node's facts with the BOM: exact equality on every dimension.

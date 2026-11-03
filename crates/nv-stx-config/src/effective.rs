@@ -45,8 +45,9 @@ pub struct EffectiveConfig<T> {
 
 /// Why a file is refused. A role exits 78 on any of them (SEAM-19 L553, §6), with no restart loop.
 ///
-/// SEAM-19 §6 names the codes `DEP_CONFIG_INVALID` and `DEP_CONFIG_UNKNOWN_KEY`. They are not yet registered in
-/// `schemas/errors/dep.v1.toml`, so [`ConfigError::rule`] names the rule as text until they are.
+/// SEAM-19 §6 names the codes `DEP_CONFIG_INVALID` and `DEP_CONFIG_UNKNOWN_KEY`. `DEP_CONFIG_UNKNOWN_KEY` is registered
+/// (SEAM-20 0.20, DEP ordinal 20) and [`ConfigError::code`] returns it. `DEP_CONFIG_INVALID` is not registered yet,
+/// so the other refusals report no code and [`ConfigError::rule`] names them as text until it is.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub enum ConfigError {
     /// Larger than [`MAX_FILE_BYTES`].
@@ -68,12 +69,26 @@ pub enum ConfigError {
 }
 
 impl ConfigError {
-    /// The SEAM-19 §6 name of the refusal: `DEP_CONFIG_UNKNOWN_KEY` for an unknown key, else `DEP_CONFIG_INVALID`.
+    /// An unknown key: the envelope check and serde's `deny_unknown_fields` both say "unknown field `<name>`". A
+    /// `values` type failure that merely echoes such text (`invalid type: string "unknown field", ...`) is not one.
+    fn is_unknown_key(&self) -> bool {
+        matches!(self, ConfigError::Values(m) if m.starts_with("unknown field `"))
+    }
+
+    /// The registered SEAM-20 code of this refusal: `DEP_CONFIG_UNKNOWN_KEY` (DEP 20) for an unknown key; `None` for
+    /// the other refusals (SEAM-19 §6 `DEP_CONFIG_INVALID`, not registered yet), never an invented code.
+    pub fn code(&self) -> Option<nv_stx_errors::ErrorCode> {
+        // SEAM-20 INV-ERR-02: the registered code, from the generated registry (SEAM-19 INV-DEP-41's refusal)
+        self.is_unknown_key()
+            .then_some(nv_stx_errors::dep::DEP_CONFIG_UNKNOWN_KEY)
+    }
+
+    /// The SEAM-19 §6 name of the refusal: the registry's name of [`code`](Self::code) (`DEP_CONFIG_UNKNOWN_KEY`) for
+    /// an unknown key, else `DEP_CONFIG_INVALID`.
     pub fn rule(&self) -> &'static str {
-        match self {
-            ConfigError::Values(m) if m.contains("unknown field") => "DEP_CONFIG_UNKNOWN_KEY",
-            _ => "DEP_CONFIG_INVALID",
-        }
+        self.code()
+            .and_then(nv_stx_errors::ErrorCode::name)
+            .unwrap_or("DEP_CONFIG_INVALID")
     }
 }
 

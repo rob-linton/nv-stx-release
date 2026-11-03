@@ -2062,6 +2062,7 @@ version = "0.1.0"
 dependencies = [
  "aws-lc-rs",
  "nv-stx-dcbor",
+ "nv-stx-errors",
  "nv-stx-types",
  "serde",
  "serde_json",
