@@ -61,7 +61,7 @@ kernel_issued!(
     PinKind,                     // 0x0025 storage kernel
     ProposalKind,                // 0x0026 storage kernel
     MetadataDeploymentKind,      // 0x002C kernel at metadata-deployment bootstrap
-    ScopedCapabilityKind,        // 0x00D6 lb kernel at authorization, storage kernel per PEER hop (SEAM-02 0.23)
+    ScopedCapabilityKind, // 0x00D6 lb kernel at authorization, storage kernel per PEER hop (SEAM-02 0.23)
 );
 
 /// A fresh ID of the kernel-issued kind `K`, drawn from `entropy`.
