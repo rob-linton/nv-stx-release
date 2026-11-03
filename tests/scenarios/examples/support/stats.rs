@@ -5,7 +5,8 @@
 //!
 //! Method: nearest-rank percentiles; 95 % bootstrap CIs from a fixed-seed xorshift64, so a run is reproducible; a
 //! difference counts only when the CIs do not overlap.
-// the harness uses every item; the attribute keeps an unused helper from failing clippy -D warnings
+// `ci_verdict` is copied with the rest but the harness judges the derived statistic's CI directly; the attribute keeps
+// it from failing clippy -D warnings
 #![allow(dead_code)]
 
 use std::fmt::Write as _;

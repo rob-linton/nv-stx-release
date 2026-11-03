@@ -24,11 +24,12 @@
 //! - `cdylib_spin`: the built-in falsification arm, only at null / 4 KiB / batch 1. It is the cdylib arm plus a 1 µs
 //!   busy-wait, which must show as +1 µs ± 20 % at p50.
 //!
-//! **Reported** per cell: each arm's percentiles with 95 % bootstrap CIs, and two derived statistics with bootstrap
+//! **Reported** per cell: each arm's percentiles with 95 % bootstrap CIs, and three derived statistics with bootstrap
 //! CIs of the statistic itself:
 //! - `call_overhead = p50(cdylib) − p50(static) − p50(copy)`;
 //! - `ratio = (p50(cdylib) − p50(static)) / p50(static)`, the M7 / SEAM-16 §3.19.3 quantity, whose 2 % threshold is
-//!   at 1 MiB records.
+//!   at 1 MiB records;
+//! - `ratio_call_only = call_overhead / p50(static)`, the same without the prototype's staging copies.
 //!
 //! aes and lz4 also report MB/s.
 //!
