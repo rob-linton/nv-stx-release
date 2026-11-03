@@ -285,10 +285,11 @@ pub fn revalidate(
     if !peer.namespaces.contains(&claim.scope) {
         return Err(DomainError::ScopeMismatch);
     }
-    // SEAM-14 INV-AUZ-13 and SEAM-02 INV-DM-30: no node authority at namespace scope; a tenant principal is this tenant's
+    // SEAM-14 INV-AUZ-13: a node-authority principal never acts at namespace scope
     if matches!(claim.principal.authority, AuthorityScope::Node(_)) {
         return Err(DomainError::ScopeMismatch);
     }
+    // SEAM-02 INV-DM-30: a tenant principal's home is the claim's own tenant
     if matches!(claim.principal.home, PrincipalHome::Tenant(t) if t != claim.scope.tenant) {
         return Err(DomainError::ScopeMismatch);
     }
