@@ -32,7 +32,8 @@ static LEAKED: AtomicI32 = AtomicI32::new(-1);
 
 /// One fixed tree, `<tmp>/nvstx-sbx`, reused by every run and by the child processes the tests start, so no
 /// per-process directory is left behind. It is created idempotently and never removed (tests run concurrently), and
-/// the only file a run creates (`scratch/new`) is deleted by the probe that creates it.
+/// the only file a run creates (`scratch/new-<pid>`, one name per probing process, because concurrent test processes on
+/// one host share the tree) is deleted by the probe that creates it.
 fn dirs() -> &'static PathBuf {
     PKG.get_or_init(|| {
         let base = std::env::temp_dir().join("nvstx-sbx");
@@ -163,6 +164,16 @@ fn p_landlock() -> i32 {
     else {
         return 100;
     };
+    // one scratch file per probing process. The tree is shared by every test process on the host, and with one fixed
+    // name a concurrent run could unlink this run's file between its create and its unlink, so the unlink below failed
+    // (exit 16; train-20261103T011238Z, reproduced 12 of 80 under 8 concurrent processes, 0 of 16 sequentially)
+    let Ok(scratch) = CString::new(format!(
+        "{}-{}",
+        scratch.to_string_lossy(),
+        rustix::process::getpid().as_raw_nonzero()
+    )) else {
+        return 100;
+    };
     let mut bad = 0;
     // denied: outside the rule set, and writing into the read-only package
     if open_errno(c"/etc/hostname", OFlags::RDONLY) != libc::EACCES {
@@ -175,7 +186,7 @@ fn p_landlock() -> i32 {
     if open_errno(file, OFlags::RDONLY) != 0 {
         bad |= 4;
     }
-    if open_errno(scratch, OFlags::CREATE | OFlags::WRONLY) != 0 {
+    if open_errno(&scratch, OFlags::CREATE | OFlags::WRONLY) != 0 {
         bad |= 8;
     }
     // per-run cleanup of the one file this probe creates (REMOVE_FILE is granted beneath scratch)
@@ -813,4 +824,51 @@ fn generic_host_sandbox_facts() {
     ];
     let text: String = facts.iter().map(|(k, v)| format!("{k}={v}\n")).collect();
     std::fs::write(path, text).unwrap();
+}
+
+/// Regression for the cross-process race on the shared scratch tree (train-20261103T011238Z: exit 16 when another
+/// test process unlinked this run's `scratch/new`). Runs `landlock_denies_outside_paths` in 8 processes at once, 4
+/// rounds, as concurrent cargo runs on one host would, and requires every run to pass. Before the per-process scratch
+/// name, the same check failed 12 of 80 runs with `Exited(16)`; one after another, 0 of 16.
+#[test]
+fn landlock_probe_survives_concurrent_runs() {
+    use std::process::{Command, Stdio};
+    let exe = std::env::current_exe().unwrap();
+    let one = || {
+        let mut c = Command::new(&exe);
+        c.args([
+            "--exact",
+            "sandbox::spawn::tests::landlock_denies_outside_paths",
+            "--test-threads=1",
+        ])
+        .stdout(Stdio::piped())
+        .stderr(Stdio::piped());
+        c
+    };
+    let mut failed = Vec::new();
+    let mut ran = 0;
+    for _ in 0..4 {
+        let kids: Vec<_> = (0..8).map(|_| one().spawn().unwrap()).collect();
+        for k in kids {
+            let o = k.wait_with_output().unwrap();
+            ran += 1;
+            let text = String::from_utf8_lossy(&o.stdout).to_string()
+                + &String::from_utf8_lossy(&o.stderr);
+            // the child must have run exactly the one test, so a filter that matched nothing cannot pass vacuously
+            if !o.status.success() || !text.contains("1 passed") {
+                failed.push(
+                    text.lines()
+                        .find(|l| l.contains("left:"))
+                        .unwrap_or("no result line")
+                        .to_owned(),
+                );
+            }
+        }
+    }
+    assert_eq!(ran, 32);
+    assert!(
+        failed.is_empty(),
+        "{} of {ran} concurrent runs failed: {failed:?}",
+        failed.len()
+    );
 }
