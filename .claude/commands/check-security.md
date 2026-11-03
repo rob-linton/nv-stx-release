@@ -1,5 +1,5 @@
 ---
-allowed-tools: Bash(git rev-parse*), Bash(git fetch*), Bash(git merge-base*), Bash(git diff*), Bash(git status*), Bash(git log*), Bash(git ls-files*), Bash(gitleaks*), Bash(cargo deny*), Bash(cargo tree*), Bash(tools/build-train/remote-cargo*), Bash(shellcheck*), Bash(bash -n*), Bash(grep*), Bash(rg*), Bash(sed*), Bash(awk*), Bash(sort*), Bash(wc*), Bash(mktemp*), Bash(echo*), Bash(printf*), Read, Grep, Glob
+allowed-tools: Agent, Bash(git rev-parse*), Bash(git fetch*), Bash(git merge-base*), Bash(git diff*), Bash(git status*), Bash(git log*), Bash(git ls-files*), Bash(gitleaks*), Bash(cargo deny*), Bash(cargo tree*), Bash(tools/build-train/remote-cargo*), Bash(shellcheck*), Bash(bash -n*), Bash(grep*), Bash(rg*), Bash(sed*), Bash(awk*), Bash(sort*), Bash(wc*), Bash(mktemp*), Bash(echo*), Bash(printf*), Read, Grep, Glob
 description: Execute real security detectors (secrets, cargo-deny, unsafe/FFI, shellcheck + authz both-halves) on the merge-base change-set and emit the machine-verdict line. Non-interactive, unattended.
 argument-hint: "(no args — scans the current branch's change-set vs origin/main)"
 ---
@@ -13,6 +13,23 @@ This step must **EXECUTE detectors, not describe them**. Reading code is not an 
 
 **detect ≠ fix.** This command DETECTS and REPORTS. It NEVER auto-applies a critical/high security
 fix and merges it — a BLOCK is relayed to a human for review, never silently patched.
+
+**Run it in ONE fresh-context subagent (cost).** Every tool turn re-reads the caller's whole context: 86
+completed lane runs (31 Oct-3 Nov 2026) cost a median 5.9M tokens, 99% of it the lane's own ~550K context
+re-read on each of ~12 turns. Unless you are already the subagent running this gate (your prompt says so),
+resolve `ROOT="$(git rev-parse --show-toplevel)"` in the tree you changed, then make exactly ONE `Agent`
+call (`subagent_type: general-purpose`) with this prompt:
+```
+You are the subagent running /check-security. Read <ROOT>/.claude/commands/check-security.md and follow
+its Procedure from Step 0 through Step 4, skipping this paragraph. Run every command from <ROOT> (cd there
+first). Lane, for remote-cargo --lane: <LANE>.
+Rules: detect and report only, never edit code; absolute paths only; Read takes integer offset/limit and
+only files; cargo only through tools/build-train/remote-cargo; never git stash/checkout/switch/reset/
+restore/clean or sudo in any form. Return the full report, ending with the SECURITY VERDICT line as the
+last line.
+```
+Print the agent's report verbatim, its verdict line last, then go on per "After the verdict". If it
+returns no parseable verdict line, run the Agent once more; if that fails too, run the Procedure yourself.
 
 ---
 
