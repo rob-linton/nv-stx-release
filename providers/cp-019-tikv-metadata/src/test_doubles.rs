@@ -15,6 +15,7 @@
 // SEAM-03 INV-MD-61 OD-MD-29: every stand-in here leaves when its owner's record or API lands
 
 use crate::lb_adapter::{EndpointDirectory, GuardStandIns, ServiceAssignments};
+use crate::token_seal::{RingKey, RingKeyState, TokenRootRing};
 use aws_lc_rs::rand::SystemRandom;
 use core::num::NonZeroU64;
 use nv_stx_auth::AuthError;
@@ -24,7 +25,7 @@ use nv_stx_auth::s3cred::{
     SealedSecret, SecretOpener,
 };
 use nv_stx_types::generation::{CredentialGeneration, EndpointGeneration};
-use nv_stx_types::id::{CredentialId, EndpointId, NodeId, PrincipalId};
+use nv_stx_types::id::{ClusterId, CredentialId, EndpointId, NodeId, PrincipalId};
 use nv_stx_types::{NamespaceScope, ServiceInstanceRef};
 use zeroize::Zeroizing;
 
@@ -63,6 +64,13 @@ pub struct FixtureParts {
     /// `(namespace, tenant root principal)`: the `namespace_owner` stand-ins (SEAM-03 0.18, OD-MD-29; a `PrincipalId`
     /// is never zero by construction; a namespace listed twice is refused).
     pub namespace_owners: Vec<(NamespaceScope, PrincipalId)>,
+    /// `(key_id, state, not_after_ms, key)`: the `cp019-token-root` ring (SEAM-03 0.19 §3.10, OD-MD-29 B2; a key ID
+    /// listed twice is refused).
+    pub token_root: Vec<(u32, RingKeyState, u64, Zeroizing<[u8; 32]>)>,
+    /// The ring member new tokens are sealed under; it must be listed in `token_root`.
+    pub token_root_active: Option<u32>,
+    /// The cluster's `authority_id` for the tokens CP-019 seals (SEAM-03 0.19, OD-MD-29).
+    pub cluster: ClusterId,
 }
 
 /// The skeleton's endpoint directory, assignments, credential records, mirror generations, ring key and clock (see the
@@ -74,6 +82,9 @@ pub struct LbAdapterFixture {
     principal_mirrors: Vec<(NamespaceScope, PrincipalId, NonZeroU64)>,
     tenant_mirrors: Vec<(NamespaceScope, NonZeroU64)>,
     namespace_owners: Vec<(NamespaceScope, PrincipalId)>,
+    token_root: Vec<(u32, RingKeyState, u64, Zeroizing<[u8; 32]>)>,
+    token_root_active: Option<u32>,
+    cluster: ClusterId,
     opener: RingSecretOpener,
     now_ms: u64,
 }
@@ -132,6 +143,18 @@ impl LbAdapterFixture {
         {
             return Err(AuthError::InvalidInput);
         }
+        // one member per key ID, and the active ID names a member: a ring the sealer could misread is refused here
+        let ring = &parts.token_root;
+        if ring
+            .iter()
+            .enumerate()
+            .any(|(i, (id, ..))| ring.iter().take(i).any(|(e, ..)| e == id))
+            || parts
+                .token_root_active
+                .is_some_and(|a| !ring.iter().any(|(id, ..)| *id == a))
+        {
+            return Err(AuthError::InvalidInput);
+        }
         Ok(Self {
             endpoints: parts.endpoints,
             assignments: parts.assignments,
@@ -139,9 +162,17 @@ impl LbAdapterFixture {
             principal_mirrors,
             tenant_mirrors,
             namespace_owners: parts.namespace_owners,
+            token_root: parts.token_root,
+            token_root_active: parts.token_root_active,
+            cluster: parts.cluster,
             opener: RingSecretOpener::new([(RING_KEY_ID, parts.ring_key)])?,
             now_ms: parts.now_ms,
         })
+    }
+
+    /// The cluster's `authority_id` for sealed tokens (OD-MD-29 stand-in).
+    pub fn cluster(&self) -> ClusterId {
+        self.cluster
     }
 
     /// The marker's length (keeps the marker referenced by the fixture's own code).
@@ -227,6 +258,22 @@ impl GuardStandIns for &LbAdapterFixture {
             .iter()
             .find(|(s, _)| s == scope)
             .map(|(_, p)| *p)
+    }
+}
+
+// SEAM-03 OD-MD-29: the `cp019-token-root` ring of the skeleton (OD-MD-18 custody), sealed to test-doubles (B2)
+impl TokenRootRing for &LbAdapterFixture {
+    fn key(&self, key_id: u32) -> Option<RingKey<'_>> {
+        self.token_root.iter().find(|(id, ..)| *id == key_id).map(
+            |(_, state, not_after_ms, secret)| RingKey {
+                secret,
+                state: *state,
+                not_after_ms: *not_after_ms,
+            },
+        )
+    }
+    fn active(&self) -> Option<u32> {
+        self.token_root_active
     }
 }
 

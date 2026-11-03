@@ -54,6 +54,9 @@ pub enum DomainError {
     /// DM-CBE input that is truncated, has trailing bytes, an out-of-range tag, an unsorted or duplicate set, or a
     /// count beyond the input (SEAM-02 §3.16); `DM_MALFORMED_ENCODING`, kind `payload_invalid`.
     MalformedEncoding,
+    /// A scoped token fails any check (SEAM-02 §3.14, §6); `DM_TOKEN_INVALID`: one uniform error whatever the cause,
+    /// so nothing about another scope is disclosed.
+    TokenInvalid,
 }
 
 impl fmt::Display for DomainError {
@@ -76,6 +79,8 @@ impl fmt::Display for DomainError {
             Self::KeyTooLong => f.write_str("the object key is longer than 1024 bytes"),
             Self::InvalidUtf8 => f.write_str("the value is not valid UTF-8"),
             Self::ContextWidening => f.write_str("the request context cannot be widened"),
+            // SEAM-02 INV-DM-19: the same text for every cause
+            Self::TokenInvalid => f.write_str("the token is invalid"),
         }
     }
 }
@@ -102,6 +107,7 @@ impl DomainError {
             Self::KeyTooLong => dm::DM_KEY_TOO_LONG,
             Self::InvalidUtf8 => dm::DM_INVALID_UTF8,
             Self::ContextWidening => dm::DM_CONTEXT_WIDENING,
+            Self::TokenInvalid => dm::DM_TOKEN_INVALID,
         }
     }
 }
@@ -226,6 +232,7 @@ mod tests {
             (DomainError::KeyTooLong, "DM_KEY_TOO_LONG"),
             (DomainError::InvalidUtf8, "DM_INVALID_UTF8"),
             (DomainError::ContextWidening, "DM_CONTEXT_WIDENING"),
+            (DomainError::TokenInvalid, "DM_TOKEN_INVALID"),
             (
                 DomainError::InvalidName {
                     kind: NameKind::ObjectKey,
