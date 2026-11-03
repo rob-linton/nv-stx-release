@@ -50,6 +50,13 @@ crc-fast = { workspace = true }
 name = "crypto-probe"
 test = true
 
+# SEAM-13 §3.15a (0.22): the bed's admission fixtures (test tooling for the D36 loopback bed; never packaged). Its own
+# tests run under `cargo test --all-features`.
+[[example]]
+name = "bed-admission-fixtures"
+required-features = ["bed-files"]
+test = true
+
 [lints]
 workspace = true
 

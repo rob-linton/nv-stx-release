@@ -1408,12 +1408,24 @@ HELLO. The check is a refusal-only precheck, never an authority: it reads the sy
 feed, and nothing is cached as valid. Storage's §3.15 checks 5-6 at HELLO stay the gate.
 
 The lb's own HELLO_FINISH proof is made with its file-backed service key through `keystore::Pkcs8KeyStore` (a one-key
-`ServiceKeyStore` over the PKCS#8 document; it answers only for its own name, never generates, zeroizes on drop).
+`ServiceKeyStore` over the PKCS#8 document; it answers only for its own name, never generates, zeroizes on drop). At
+load the lb also refuses unless that key's `public_key_spki()` equals `peer_binding::leaf_spki` of its own leaf
+certificate, so its proofs and its decision bind the same key.
+
+In a bed, the lb's HELLO_ACK check of storage's decision (§3.15 checks 5-6) uses the same signers file's
+`member_keys()`, trust domain and cluster, and `is_revoked` always false (a bed has no revocation feed). Until a
+`TrustBundle` exists, both sides of a bed session send `trust_bundle_generation` 1 and sign `transcript_v1` with
+`signer_trust_bundle_generation` 1.
 
 **Bed-only exception, time at HELLO_ACK.** When the lb verifies storage's decision at HELLO_ACK (§3.15 checks 5-6), a
 `bed-file-identity` build may read the system clock in place of SEAM-06 `TrustedTime`, which the bed does not yet provide.
 This is not refusal-only (a fast clock can accept an expired decision), so it is confined to that build, the lb logs the
 clock source with the verdict, and a production build uses `TrustedTime` (§3.15 check 2) with no fallback.
+
+A bed writes both files with the test tool `nv-stx-identity` example `bed-admission-fixtures` (feature `bed-files`; an
+`example` artifact, never packaged). It plays one fixture verifier member, takes the issue time as an argument
+(`--now-ms`; it reads no clock), writes files 0600 without overwriting, and verifies every decision it writes with
+`verify_decision` against the signers file it writes.
 
 `decision::signers` and `keystore::Pkcs8KeyStore` exist only with nv-stx-identity's feature `bed-files`, which nv-stx-lb's
 `bed-file-identity` enables (and tests); a production build contains no unsigned-trust-root decoder (INV-ID-56). A
