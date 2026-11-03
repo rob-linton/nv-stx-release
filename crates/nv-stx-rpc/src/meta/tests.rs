@@ -12,6 +12,9 @@ use crate::proto::envelope::Body as Req;
 use crate::proto::response_envelope::Body as Resp;
 use crate::proto::{EnvelopeScope, RequestIds, ResponseEnvelope};
 
+type ReqBody = fn(Vec<u8>) -> Req;
+type RespBody = fn(Vec<u8>) -> Resp;
+
 fn negotiated() -> FeatureSet {
     FeatureSet::default()
         .with(Feature::CORE_V1)
@@ -49,7 +52,7 @@ fn envelope(method: u32, body: Req) -> proto::Envelope {
 #[test]
 fn request_bounds_at_their_edges() {
     #[rustfmt::skip]
-    let cases: &[(u32, fn(Vec<u8>) -> Req, usize)] = &[
+    let cases: &[(u32, ReqBody, usize)] = &[
         (method::RESOLVE_READ, Req::ResolveRead, MAX_RESOLVE_READ),
         (method::LOOKUP_CREDENTIAL, Req::LookupCredential, MAX_LOOKUP_CREDENTIAL),
         (method::READ_POLICY_STATE, Req::ReadPolicyState, MAX_READ_POLICY_STATE),
@@ -125,7 +128,7 @@ fn a_credential_answer_is_never_printed_and_is_handed_over_wiped() {
 #[test]
 fn response_bounds_and_a_foreign_body_put_back() {
     #[rustfmt::skip]
-    let cases: &[(u32, fn(Vec<u8>) -> Resp, usize)] = &[
+    let cases: &[(u32, RespBody, usize)] = &[
         (method::RESOLVE_READ, Resp::LbReadPlan, MAX_LB_READ_PLAN),
         (method::LOOKUP_CREDENTIAL, Resp::CredentialAnswer, MAX_CREDENTIAL_ANSWER),
         (method::READ_POLICY_STATE, Resp::PolicyStateAnswer, MAX_POLICY_STATE_ANSWER),

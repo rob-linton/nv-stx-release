@@ -307,7 +307,7 @@ pub struct Envelope {
     #[prost(bytes = "vec", tag = "15")]
     pub ext: Vec<u8>,
     /// The request body.
-    #[prost(oneof = "envelope::Body", tags = "16, 17, 18, 19")]
+    #[prost(oneof = "envelope::Body", tags = "16, 17, 18, 19, 20, 21, 22")]
     pub body: Option<envelope::Body>,
 }
 
@@ -372,7 +372,7 @@ pub struct ResponseEnvelope {
     #[prost(message, optional, tag = "3")]
     pub required: Option<FeatureSet>,
     /// The result body.
-    #[prost(oneof = "response_envelope::Body", tags = "16, 17, 18")]
+    #[prost(oneof = "response_envelope::Body", tags = "16, 17, 18, 19, 20, 21")]
     pub body: Option<response_envelope::Body>,
 }
 
