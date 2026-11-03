@@ -230,8 +230,10 @@ fn bed_preconditions_fail_closed_and_name_what_is_missing() {
     let a31 = |sha: &str| {
         std::fs::write(
             &rec,
-            json!({"profile": "release", "artifact_kind": "bin", "binary": {"sha256": sha}})
-                .to_string(),
+            // the lb's bed build record (#496: package nv-stx-lb, built with bed-file-identity)
+            json!({"profile": "release", "artifact_kind": "bin", "package": "nv-stx-lb",
+                   "features": ["generic", "bed-file-identity"], "binary": {"sha256": sha}})
+            .to_string(),
         )
         .unwrap();
         let c = d.join("cfg-a31.json");

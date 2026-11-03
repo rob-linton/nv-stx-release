@@ -2,15 +2,27 @@
 //! 3 November 2026), run with bash against two stub binaries (storage and lb): a small Python program that sends
 //! `READY=1` over the launcher's `NOTIFY_SOCKET` and `STOPPING=1` on SIGTERM, and records its argv and the order of
 //! starts and stops. It serves nothing: readiness is sd_notify, never a TCP accept (SEAM-12 INV-NET-10).
-//! - **PRESERVE:** start runs storage, then lb, each READY before the next; health 0; pid prints the lb's live PID;
-//!   empty removes only each data dir's `nvstx/` subtree and the arm is ready again; stop stops lb, then storage; a
-//!   second stop is a no-op; health fails once stopped. Precheck accepts this launcher with the lb binary's record.
-//! - **DENY:** a wildcard or public listen is a usage error (2) and nothing starts; a binary whose sha256 is not its
-//!   recorded one, and a TLS key or credential fixture wider than 0600, are NO DATA (3) and nothing runs; an lb that
-//!   never sends READY makes start NO DATA (3) and both processes are stopped; the lb's argv never carries the
-//!   credential fixture (SEAM-08 INV-RPC-19: the lb never holds a client secret), only storage's does.
-//! - **Harness health:** `python3` and `sha256sum` must exist; a test environment without them is NO DATA, reported as
-//!   a panic naming the tool, never a pass.
+//! - **PRESERVE:**
+//!   - start runs storage, then lb, each READY before the next; health 0; pid prints the lb's live PID;
+//!   - the lb gets exactly `--config <R>/nvstx/lb-config.json` (WP-D0-16 P5-3a, #530). That file is a SEAM-19 §3.10
+//!     effective config: digest recomputed here, role `lb`, release the lb's sha256, file 0600. Its `values` are
+//!     exactly the `nv-stx.lb-config.v1` bed tree sourced from arm.env, with the interface that holds the address;
+//!   - empty removes only each data dir's `nvstx/` subtree and the arm is ready again;
+//!   - stop stops lb, then storage; a second stop is a no-op; health fails once stopped;
+//!   - precheck accepts this launcher with an lb bed build record (`bed-file-identity`) and a storage record;
+//!   - its D9 row goes green once the storage line is no longer the placeholder.
+//! - **DENY:**
+//!   - a wildcard or public listen is a usage error (2) and nothing starts;
+//!   - NO DATA (3), and nothing runs: a binary whose sha256 is not its recorded one; a TLS key, service key or
+//!     credential fixture wider than 0600; a listen address no interface holds; a launcher with no config writer;
+//!   - an lb that never sends READY, refuses its argv (64) or config (78), or exits 0 before READY makes start NO DATA
+//!     (3), and both processes are stopped. Any other exit is 1;
+//!   - the lb's argv and config never carry the credential fixture's path or contents (SEAM-08 INV-RPC-19: the lb
+//!     never holds a client secret); only storage's argv does;
+//!   - precheck A3.1 refuses a record of other bytes, one without `bed-file-identity`, and one of another package.
+//!     A3.1-storage refuses other bytes, and D9-storage-cli is red while the storage line is the placeholder.
+//! - **Harness health:** `python3`, `sha256sum`, `setsid` and `ip` must exist. A test environment without them is NO
+//!   DATA, reported as a panic naming the tool, never a pass.
 #![allow(clippy::unwrap_used, clippy::expect_used, clippy::panic)]
 
 use std::path::{Path, PathBuf};
@@ -20,10 +32,19 @@ const STUB: &str = r#"#!/usr/bin/env python3
 import os, signal, socket, sys, time
 name = os.path.basename(sys.argv[0])
 a = sys.argv[1:]
-run = a[a.index("--run-dir") + 1]
+if "--run-dir" in a:
+    run = a[a.index("--run-dir") + 1]
+elif len(a) == 2 and a[0] == "--config":  # the lb's P5-3a CLI: `--config <path>` only, the file in R/nvstx
+    run = os.path.dirname(a[1])
+else:
+    sys.exit(64)
 open(os.path.join(run, name + ".argv"), "w").write("\n".join(a))
 def note(line):
     open(os.path.join(run, "order.log"), "a").write(line + "\n")
+# STUB_EXIT=<name>:<code>: exit before READY, as a binary refusing its argv (64) or config (78), or the P5-3a lb (0)
+if os.environ.get("STUB_EXIT", "").startswith(name + ":"):
+    note("exit " + name)
+    sys.exit(int(os.environ["STUB_EXIT"].split(":")[1]))
 def notify(msg):
     s = socket.socket(socket.AF_UNIX, socket.SOCK_DGRAM)
     s.sendto(msg.encode(), os.environ["NOTIFY_SOCKET"])
@@ -85,7 +106,7 @@ struct Bed {
 
 impl Bed {
     fn new(name: &str, listen: &str) -> Bed {
-        for t in ["python3", "sha256sum", "setsid"] {
+        for t in ["python3", "sha256sum", "setsid", "ip"] {
             need(t);
         }
         let root = std::env::temp_dir().join(format!("t1-nvstx-{name}-{}", std::process::id()));
@@ -94,12 +115,14 @@ impl Bed {
         for d in ["rem/nvstx", "d1", "d2", "pki"] {
             std::fs::create_dir_all(root.join(d)).unwrap();
         }
-        for f in ["pki/cert.pem", "pki/ca.pem"] {
+        for f in ["pki/cert.pem", "pki/ca.pem", "pki/svc-cert.pem"] {
             std::fs::write(root.join(f), "test certificate").unwrap();
         }
-        let key = root.join("pki/key.pem");
-        std::fs::write(&key, "test key").unwrap();
-        chmod(&key, "600");
+        for k in ["pki/key.pem", "pki/svc-key.pem"] {
+            let key = root.join(k);
+            std::fs::write(&key, "test key").unwrap();
+            chmod(&key, "600");
+        }
         let fixture = root.join("cred-fixture");
         std::fs::write(&fixture, "access_key_id=t1test\n").unwrap();
         chmod(&fixture, "600");
@@ -122,13 +145,16 @@ impl Bed {
         let r = &self.root;
         let body = format!(
             "NVSTX_STORAGE_BIN={}\nNVSTX_LB_BIN={}\nNVSTX_LISTEN={listen}\nNVSTX_DATA_DIRS={},{}\n\
-             NVSTX_TLS_CERT={}\nNVSTX_TLS_KEY={}\nNVSTX_CA={}\nNVSTX_CRED_FIXTURE={}\n",
+             NVSTX_TLS_CERT={}\nNVSTX_TLS_KEY={}\nNVSTX_SERVICE_CERT={}\nNVSTX_SERVICE_KEY={}\nNVSTX_CA={}\n\
+             NVSTX_CRED_FIXTURE={}\n",
             r.join("nv-stx-storage").display(),
             r.join("nv-stx-lb").display(),
             r.join("d1").display(),
             r.join("d2").display(),
             r.join("pki/cert.pem").display(),
             r.join("pki/key.pem").display(),
+            r.join("pki/svc-cert.pem").display(),
+            r.join("pki/svc-key.pem").display(),
             r.join("pki/ca.pem").display(),
             r.join("cred-fixture").display()
         );
@@ -175,6 +201,67 @@ fn code(o: &Output) -> i32 {
     o.status.code().unwrap_or(-1)
 }
 
+/// The launcher's lb config is a SEAM-19 §3.10 effective config whose `values` are exactly the `nv-stx.lb-config.v1`
+/// tree of `services/nv-stx-lb/src/config.rs` in the `bed-file-identity` build, sourced from arm.env.
+fn check_lb_config(b: &Bed, path: &Path, port: u16) {
+    use std::os::unix::fs::PermissionsExt;
+    let bytes = std::fs::read(path).unwrap();
+    assert_eq!(
+        std::fs::metadata(path).unwrap().permissions().mode() & 0o777,
+        0o600
+    );
+    let mut env: serde_json::Value = serde_json::from_slice(&bytes).unwrap();
+    // the digest: sha256 of the canonical JSON without `digest`. The file's keys are sorted and it has no whitespace,
+    // so re-serializing what was parsed reproduces the canonical bytes whatever serde_json's map order is
+    let digest = env
+        .as_object_mut()
+        .unwrap()
+        .remove("digest")
+        .unwrap()
+        .as_str()
+        .unwrap()
+        .to_owned();
+    let body = serde_json::to_vec(&env).unwrap();
+    let hex: String = aws_lc_rs::digest::digest(&aws_lc_rs::digest::SHA256, &body)
+        .as_ref()
+        .iter()
+        .map(|x| format!("{x:02x}"))
+        .collect();
+    assert_eq!(digest, hex, "digest");
+    assert!(
+        !bytes.ends_with(b"\n") && !bytes.contains(&b' '),
+        "canonical: no whitespace"
+    );
+    assert_eq!(env["schema"], "nv-stx.effective-config.v1");
+    assert_eq!(env["role"], "lb");
+    assert_eq!(env["generation"], "1");
+    assert_eq!(env["preset"], "t1-bed-generic-host");
+    assert_eq!(
+        env["release"],
+        sha256(&b.root.join("nv-stx-lb")),
+        "release is the lb's sha256"
+    );
+    let r = &b.root;
+    let p = |f: &str| r.join(f).display().to_string();
+    assert_eq!(
+        env["values"],
+        serde_json::json!({
+            "net": {"frontend": {"interface": "lo", "address": "127.0.0.1"},
+                    "listeners": {"lb_s3": {"port": port}}},
+            "runtime_dir": b.rem.join("nvstx/run").display().to_string(),
+            "identity": {"files": {"service_cert_chain": p("pki/svc-cert.pem"), "service_key": p("pki/svc-key.pem"),
+                                   "trust_bundle": p("pki/ca.pem"), "s3_cert_chain": p("pki/cert.pem"),
+                                   "s3_key": p("pki/key.pem")}}
+        })
+    );
+    // SEAM-08 INV-RPC-19: neither the credential fixture's path nor its contents reach the lb's config
+    let text = String::from_utf8(bytes).unwrap();
+    assert!(
+        !text.contains("cred-fixture") && !text.contains("t1test"),
+        "{text}"
+    );
+}
+
 #[test]
 fn storage_starts_before_the_lb_and_stops_after_it() {
     let b = Bed::new("ok", "127.0.0.1:19443");
@@ -185,11 +272,10 @@ fn storage_starts_before_the_lb_and_stops_after_it() {
     let pid = b.run("pid", &[]);
     assert_eq!(code(&pid), 0);
     let pid: u32 = String::from_utf8_lossy(&pid.stdout).trim().parse().unwrap();
-    assert!(
-        b.argv("lb").contains("--listen\n127.0.0.1:19443"),
-        "{}",
-        b.argv("lb")
-    );
+    // the lb's P5-3a CLI (#530): `--config <R>/nvstx/lb-config.json`, nothing else
+    let cfg_path = b.rem.join("nvstx/lb-config.json");
+    assert_eq!(b.argv("lb"), format!("--config\n{}", cfg_path.display()));
+    check_lb_config(&b, &cfg_path, 19443);
     assert!(
         Path::new(&format!("/proc/{pid}")).exists(),
         "lb pid {pid} is not alive"
@@ -243,11 +329,13 @@ fn only_the_recorded_bytes_run_with_private_key_and_fixture() {
         ("storage digest", "storage.sha256"),
         ("lb digest", "lb.sha256"),
         ("tls key", "key"),
+        ("service key", "svc-key"),
         ("credential fixture", "fixture"),
     ] {
         let b = Bed::new("deny", "127.0.0.1:19444");
         match prep {
             "key" => chmod(&b.root.join("pki/key.pem"), "644"),
+            "svc-key" => chmod(&b.root.join("pki/svc-key.pem"), "644"),
             "fixture" => chmod(&b.root.join("cred-fixture"), "644"),
             f => std::fs::write(b.rem.join("nvstx").join(f), "0".repeat(64) + "\n").unwrap(),
         }
@@ -280,6 +368,80 @@ fn an_lb_that_never_sends_ready_is_no_data_and_both_stop() {
     assert!(!b.rem.join("nvstx/lb.pid").exists() && !b.rem.join("nvstx/storage.pid").exists());
 }
 
+/// SEAM-19 L553 during start: an lb that refuses its argv (64) or its config (78), or validates and stops without READY
+/// (the P5-3a lb, exit 0), is NO DATA (3), never a pass, and storage is stopped too. Any other exit is a product
+/// failure (1). The stderr tail of a 78 is reported.
+#[test]
+fn an_lb_refusal_or_an_exit_before_ready_is_no_data_and_both_stop() {
+    for (exit, want, note) in [
+        ("64", 3, "argv"),
+        ("78", 3, "config"),
+        ("0", 3, "without READY"),
+        ("70", 1, "exited 70"),
+    ] {
+        let b = Bed::new(&format!("lbexit{exit}"), "127.0.0.1:19446");
+        let o = b.run("start", &[("STUB_EXIT", &format!("nv-stx-lb:{exit}"))]);
+        let err = String::from_utf8_lossy(&o.stderr);
+        assert_eq!(code(&o), want, "lb exit {exit}: {o:?}");
+        assert!(err.contains(note), "lb exit {exit}: {err}");
+        let order = b.order();
+        assert_eq!(
+            order,
+            [
+                "start nv-stx-storage",
+                "exit nv-stx-lb",
+                "stop nv-stx-storage"
+            ],
+            "lb exit {exit}"
+        );
+        assert!(!b.rem.join("nvstx/lb.pid").exists() && !b.rem.join("nvstx/storage.pid").exists());
+        assert_ne!(code(&b.run("health", &[])), 0);
+    }
+}
+
+/// The lb binds a named address on an interface of this host (SEAM-12 INV-NET-01): a private listen address that no
+/// interface holds (127.0.0.2 is loopback-routed but not assigned on Linux `lo`), or a launcher with no
+/// effective-config writer beside it or in a checkout above it, is NO DATA and nothing runs.
+#[test]
+fn an_unheld_address_or_an_absent_writer_is_no_data_and_nothing_runs() {
+    let b = Bed::new("unheld", "127.0.0.2:19447");
+    let o = b.run("start", &[]);
+    assert_eq!(code(&o), 3, "{o:?}");
+    assert!(String::from_utf8_lossy(&o.stderr).contains("no interface"));
+    assert!(b.order().is_empty(), "a binary ran");
+    drop(b);
+    // a copy of the launcher alone in a scratch directory: no writer beside it, no checkout above it
+    let b = Bed::new("nowriter", "127.0.0.1:19448");
+    let lone = b.root.join("lone");
+    std::fs::create_dir_all(&lone).unwrap();
+    std::fs::copy(launcher(), lone.join("nvstx-launcher.sh")).unwrap();
+    let o = Command::new("bash")
+        .arg(lone.join("nvstx-launcher.sh"))
+        .args(["start", "--remote-dir"])
+        .arg(&b.rem)
+        .output()
+        .unwrap();
+    assert_eq!(code(&o), 3, "{o:?}");
+    assert!(String::from_utf8_lossy(&o.stderr).contains("effective_config_ref.py"));
+    assert!(b.order().is_empty(), "a binary ran");
+    // PRESERVE (paired): with the writer copied beside it, as the bed procedure does, the same copy starts
+    std::fs::copy(
+        PathBuf::from(env!("CARGO_MANIFEST_DIR"))
+            .join("../../tools/fixture-ref/effective_config_ref.py"),
+        lone.join("effective_config_ref.py"),
+    )
+    .unwrap();
+    let o = Command::new("bash")
+        .arg(lone.join("nvstx-launcher.sh"))
+        .args(["start", "--remote-dir"])
+        .arg(&b.rem)
+        .env("NVSTX_START_TIMEOUT_S", "10")
+        .output()
+        .unwrap();
+    assert_eq!(code(&o), 0, "{o:?}");
+    check_lb_config(&b, &b.rem.join("nvstx/lb-config.json"), 19448);
+}
+
 /// `t1_bed.py precheck --mode bed` stops naming `nvstx-launcher` and `A3.1` once the launcher exists and the record
 /// names the lb binary (the moment the real lb binary and its `xtask dist` record land).
 #[test]
@@ -290,29 +452,48 @@ fn precheck_accepts_this_launcher_with_a_matching_release_record() {
     std::fs::create_dir_all(&d).unwrap();
     let bin = d.join("nv-stx-lb");
     std::fs::write(&bin, STUB).unwrap();
-    let rec = d.join("record.json");
-    let write_rec = |sha: &str| {
+    let sbin = d.join("nv-stx-storage");
+    std::fs::write(&sbin, format!("{STUB}\n# storage")).unwrap();
+    let (rec, srec) = (d.join("record.json"), d.join("storage-record.json"));
+    let write_rec = |at: &Path, package: &str, features: &str, sha: &str| {
         std::fs::write(
-            &rec,
+            at,
             format!(
-                r#"{{"profile": "release", "artifact_kind": "bin", "binary": {{"sha256": "{sha}"}}}}"#
+                r#"{{"profile": "release", "artifact_kind": "bin", "package": "{package}", "features": {features},
+                    "binary": {{"sha256": "{sha}"}}}}"#
             ),
         )
         .unwrap();
     };
-    let cfg = d.join("cfg.json");
+    // a copy of the launcher whose storage line is no longer the placeholder: the D9 row's paired positive
+    let filled = d.join("nvstx-launcher.sh");
+    let text = std::fs::read_to_string(launcher()).unwrap();
+    assert!(text.contains("\nSTORAGE_ARGS_STATUS=placeholder\n"));
     std::fs::write(
-        &cfg,
-        format!(
-            r#"{{"hosts": {{"storage": {{"alias": "s"}}, "client": {{"alias": "c"}}}}, "outbox": "{}",
-               "nvstx_launcher": "{}", "nvstx_build_record": "{}", "nvstx_binary": "{}"}}"#,
-            d.display(),
-            launcher().display(),
-            rec.display(),
-            bin.display()
-        ),
+        &filled,
+        text.replace("\nSTORAGE_ARGS_STATUS=placeholder\n", "\n"),
     )
     .unwrap();
+    chmod(&filled, "755");
+    let cfg = d.join("cfg.json");
+    let write_cfg = |l: &Path| {
+        std::fs::write(
+            &cfg,
+            format!(
+                r#"{{"hosts": {{"storage": {{"alias": "s"}}, "client": {{"alias": "c"}}}}, "outbox": "{}",
+                   "nvstx_launcher": "{}", "nvstx_build_record": "{}", "nvstx_binary": "{}",
+                   "nvstx_storage_build_record": "{}", "nvstx_storage_binary": "{}"}}"#,
+                d.display(),
+                l.display(),
+                rec.display(),
+                bin.display(),
+                srec.display(),
+                sbin.display()
+            ),
+        )
+        .unwrap();
+    };
+    write_cfg(&launcher());
     let t1 = PathBuf::from(env!("CARGO_MANIFEST_DIR"))
         .join("../../tests/benchmarks/d36-raw-s3/t1/bed/t1_bed.py");
     let precheck = || {
@@ -325,19 +506,51 @@ fn precheck_accepts_this_launcher_with_a_matching_release_record() {
             .unwrap();
         String::from_utf8_lossy(&o.stderr).into_owned()
     };
-    // DENY: a record of other bytes still fails A3.1
-    write_rec(&"0".repeat(64));
+    let bed = r#"["generic", "bed-file-identity"]"#;
+    let (lb_sha, st_sha) = (sha256(&bin), sha256(&sbin));
+    write_rec(&srec, "nv-stx-storage", r#"["generic"]"#, &st_sha);
+    // DENY A3.1: a record of other bytes; the lb's bytes without the bed feature (a production lb refuses the
+    // launcher's identity.files, 78); the lb's sha256 under another package
+    for (package, features, sha, what) in [
+        ("nv-stx-lb", bed, "0".repeat(64), "other bytes"),
+        (
+            "nv-stx-lb",
+            r#"["generic"]"#,
+            lb_sha.clone(),
+            "no bed-file-identity",
+        ),
+        ("nv-stx-storage", bed, lb_sha.clone(), "another package"),
+    ] {
+        write_rec(&rec, package, features, &sha);
+        let err = precheck();
+        assert!(err.contains("A3.1 "), "{what}: {err}");
+        assert!(
+            !err.contains("nvstx-launcher "),
+            "the launcher is present: {err}"
+        );
+    }
+    // PRESERVE A3.1: the bed build record of exactly the launched lb
+    write_rec(&rec, "nv-stx-lb", bed, &lb_sha);
     let err = precheck();
-    assert!(err.contains("A3.1 "), "{err}");
     assert!(
-        !err.contains("nvstx-launcher "),
-        "the launcher is present: {err}"
+        !err.contains("A3.1 ")
+            && !err.contains("nvstx-launcher ")
+            && !err.contains("A3.1-storage "),
+        "{err}"
     );
-    // PRESERVE: the record of exactly the launched binary
-    write_rec(&sha256(&bin));
+    // D9: red while the launcher's storage line is the placeholder
+    assert!(err.contains("D9-storage-cli "), "{err}");
+    // DENY A3.1-storage: a storage record of other bytes
+    write_rec(&srec, "nv-stx-storage", r#"["generic"]"#, &"0".repeat(64));
+    assert!(precheck().contains("A3.1-storage "));
+    write_rec(&srec, "nv-stx-storage", r#"["generic"]"#, &st_sha);
+    // PRESERVE D9: green once the storage line is real (the marker removed)
+    write_cfg(&filled);
     let err = precheck();
     assert!(
-        !err.contains("A3.1 ") && !err.contains("nvstx-launcher "),
+        !err.contains("D9-storage-cli ")
+            && !err.contains("A3.1 ")
+            && !err.contains("A3.1-storage "),
         "{err}"
     );
     std::fs::remove_dir_all(d).unwrap();
