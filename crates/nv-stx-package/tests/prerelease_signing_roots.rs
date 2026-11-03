@@ -5,6 +5,7 @@
 //! cases: a signature by an unlisted key verifies under no listed key; a changed payload, a changed timestamp and a
 //! `fixture-` key in a pre-release policy are refused (INV-DEP-52). No private key is involved: the signatures were
 //! made on the fleet signing host and only their public bytes are committed (packaging/trust/SIGNING-ROOTS.md).
+#![allow(clippy::expect_used, clippy::panic)] // an integration-test file; SEAM-01 §3.11 allows these in tests
 
 use nv_stx_package::dsse::{b64_decode, pae, verify_signature};
 use nv_stx_package::trust::TrustKeyRef;
