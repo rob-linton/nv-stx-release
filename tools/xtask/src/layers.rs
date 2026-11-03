@@ -2690,6 +2690,66 @@ mod tests {
         }
     }
 
+    /// CT-WS-60 R1, erasure coding (operator, 3 November 2026: "erasure coding is a plugin"): no EC or Galois-field
+    /// library in the core or named by a data service; CP-012 keeps its own, and storage reaches it only through CP-012.
+    #[test]
+    fn ct_ws_60_r1_erasure_coding_stays_in_its_provider() {
+        let l = layers();
+        // DENY: the core directly (the object engine, the agent), transitively (via the format crate), and a data
+        // service directly.
+        for (pkgs, msg) in [
+            (
+                vec![test_pkg(
+                    "nv-stx-object-io",
+                    meta(None),
+                    &["reed-solomon-erasure"],
+                )],
+                "INV-WS-60: nv-stx-object-io must never depend on reed-solomon-erasure",
+            ),
+            (
+                vec![test_pkg("nv-stx-agent", meta(None), &["isa-l"])],
+                "INV-WS-60: nv-stx-agent must never depend on isa-l",
+            ),
+            (
+                vec![
+                    test_pkg("nv-stx-object-io", meta(None), &["nv-stx-format"]),
+                    test_pkg("nv-stx-format", meta(None), &["galois_2p8"]),
+                ],
+                "INV-WS-60: nv-stx-object-io must never depend on galois_2p8 (via nv-stx-format)",
+            ),
+            (
+                vec![test_pkg(
+                    "nv-stx-storage",
+                    meta(None),
+                    &["reed-solomon-simd"],
+                )],
+                "INV-WS-60: nv-stx-storage must never depend on reed-solomon-simd",
+            ),
+            (
+                vec![test_pkg("nv-stx-kms", meta(None), &["gf256"])],
+                "INV-WS-60: nv-stx-kms must never depend on gf256",
+            ),
+        ] {
+            let f = check_forbidden(&ws(pkgs), &l);
+            assert!(f.has(msg), "{msg}: {f:?}");
+        }
+        // PRESERVE: CP-012 names an EC library, and storage's optional CP-012 edge reaches it through the provider.
+        let mut w = ws(vec![
+            test_pkg("nv-stx-storage", meta(None), &["nv-stx-cp-012-ec"]),
+            test_pkg(
+                "nv-stx-cp-012-ec",
+                meta(Some("static")),
+                &["reed-solomon-erasure"],
+            ),
+        ]);
+        if let Some(p) = w.pkgs.get_mut("nv-stx-storage") {
+            p.deps[0].optional = true;
+        }
+        let f = check_forbidden(&w, &l);
+        assert!(!f.has("INV-WS-60"), "{f:?}");
+        assert!(check_core_plugin_boundary(&w, &l).ok());
+    }
+
     /// CT-WS-60 R2 and R3: an artifact's provider edges are optional, and no package links a plugin.
     #[test]
     fn ct_ws_60_r2_r3_optional_provider_edges_and_no_plugin_links() {

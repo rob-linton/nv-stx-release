@@ -224,10 +224,13 @@ transitive = true
 [[forbidden]]
 rule = "INV-WS-60"         # R1, the core/plugin boundary (CT-WS-60): no hardware or vendor library in the core. The
                            # L2n native adapters are their own layer, reached only from [native-providers] and
-                           # [fabric-providers]; hardware integration lives in providers (L5).
+                           # [fabric-providers]; hardware integration lives in providers (L5). Erasure coding is a
+                           # provider too (CP-012 behind SEAM-04's ProtectionProvider; operator, 3 November 2026:
+                           # "erasure coding is a plugin"), so the EC and Galois-field families are banned here.
 from = ["@L0", "@L1", "@L2", "@L3", "@L4", "@L5p", "nv-stx-agent", "nv-stxctl"]
 to = ["tss-esapi*", "tpm2-*", "tss2-*", "ibverbs*", "rdma-*", "rdmacm*", "libfabric*", "ofi-*", "nvml-*", "cudarc",
       "cuda-*", "cust", "cust_core", "cust_raw", "doca-*", "nixl*", "cuobj*", "nvidia-*",
+      "reed-solomon*", "reed_solomon*", "isa-l*", "isal*", "gf-*", "gf256*", "galois*", "leopard-*", "erasure-*",
       "nv-stx-nvidia", "nv-stx-nvidia-sys", "nv-stx-fabric", "nv-stx-fabric-sys", "nv-stx-fabric-transport",
       "nv-stx-cp-*", "nv-stx-authn-reference"]
 transitive = true
@@ -235,9 +238,11 @@ transitive = true
 [[forbidden]]
 rule = "INV-WS-60"         # R1, the data services' half (CT-WS-60): lb, storage and kms name no vendor family or L2n
                            # adapter themselves. Direct edges only: their optional provider edges (R2) legitimately
-                           # reach vendor code, through the provider, when the profile selects it.
+                           # reach vendor code, through the provider, when the profile selects it. The same holds
+                           # for erasure coding (reached only through the optional CP-012).
 from = ["nv-stx-lb", "nv-stx-storage", "nv-stx-kms"]
 to = ["tss-esapi*", "tpm2-*", "tss2-*", "ibverbs*", "rdma-*", "rdmacm*", "libfabric*", "ofi-*", "nvml-*", "cudarc",
       "cuda-*", "cust", "cust_core", "cust_raw", "doca-*", "nixl*", "cuobj*", "nvidia-*",
+      "reed-solomon*", "reed_solomon*", "isa-l*", "isal*", "gf-*", "gf256*", "galois*", "leopard-*", "erasure-*",
       "nv-stx-nvidia", "nv-stx-nvidia-sys", "nv-stx-fabric", "nv-stx-fabric-sys"]
 transitive = false
