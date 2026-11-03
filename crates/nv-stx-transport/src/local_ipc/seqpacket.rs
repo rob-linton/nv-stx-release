@@ -66,8 +66,15 @@ impl From<std::io::Error> for SeqpacketError {
 pub struct SeqpacketSocket(OwnedFd);
 
 impl SeqpacketSocket {
-    /// Sends `packet` as one packet. SEQPACKET sends all of it or fails; a count that differs is an error anyway.
+    /// Sends `packet` as one packet. SEQPACKET sends all of it or fails; a count that differs is an error anyway. An
+    /// empty packet is refused: the receiver could not tell it from a close ([`SeqpacketError::Closed`]).
     pub fn send(&self, packet: &[u8]) -> Result<(), SeqpacketError> {
+        if packet.is_empty() {
+            return Err(SeqpacketError::Io(std::io::Error::new(
+                std::io::ErrorKind::InvalidInput,
+                "seqpacket: an empty packet reads as a close",
+            )));
+        }
         let n = send(&self.0, packet, SendFlags::NOSIGNAL)?;
         if n != packet.len() {
             return Err(SeqpacketError::Io(std::io::Error::new(

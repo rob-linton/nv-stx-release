@@ -43,6 +43,7 @@ fn packets_keep_their_boundaries_and_the_peer_is_known() {
     s.send(b"ack").expect("send");
     let n = c.recv(&mut buf).expect("recv");
     assert_eq!(&buf[..n], b"ack");
+    std::fs::remove_dir_all(&d).expect("cleanup");
 }
 
 #[test]
@@ -62,9 +63,19 @@ fn an_oversized_packet_is_refused_not_cut_and_a_close_is_reported() {
     // PRESERVE: a packet of exactly the buffer's size is accepted.
     c.send(&[9u8; 64]).expect("send");
     assert_eq!(s.recv(&mut small).expect("recv"), 64);
+    // DENY: an empty packet is refused at the sender (the receiver would read it as a close) ...
+    assert!(matches!(
+        c.send(&[]),
+        Err(SeqpacketError::Io(e)) if e.kind() == std::io::ErrorKind::InvalidInput
+    ));
+    // ... PRESERVE: and nothing was sent, so the next packet is the next one read, not a close.
+    c.send(b"after").expect("send");
+    let n = s.recv(&mut small).expect("recv");
+    assert_eq!(&small[..n], b"after");
     // DENY: a closed peer is Closed, never a zero-length frame.
     drop(c);
     assert!(matches!(s.recv(&mut small), Err(SeqpacketError::Closed)));
+    std::fs::remove_dir_all(&d).expect("cleanup");
 }
 
 #[test]
@@ -77,4 +88,5 @@ fn bind_never_replaces_an_existing_file_and_connect_to_nothing_fails() {
     assert_eq!(std::fs::read(&path).expect("read"), b"not a socket");
     // DENY: nothing listening at a path.
     assert!(connect(&d.join("absent.sock")).is_err());
+    std::fs::remove_dir_all(&d).expect("cleanup");
 }

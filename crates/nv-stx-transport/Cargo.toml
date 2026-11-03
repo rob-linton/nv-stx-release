@@ -23,7 +23,8 @@ mint = []
 
 # WP-M0-13 (design note D3, D5): test-only. crc32c is the independent reference CRC-32C the tests check the product
 # `Crc32c` (nv-stx-format, SEAM-04 OD-PF-02) against (crc32c stays test-only in dependency-policy.toml), and rustix `net` for
-# the probe's SOCK_SEQPACKET/SOCK_STREAM sockets and SO_PEERCRED (safe wrappers; the library itself has no socket code).
+# the probe's SOCK_SEQPACKET/SOCK_STREAM sockets and SO_PEERCRED (safe wrappers; the library's one socket module is
+# `local_ipc::seqpacket`, over the normal `net` dependency above; `param` is the probes' only addition).
 [dev-dependencies]
 crc32c = { workspace = true }
 rustix = { workspace = true, features = ["net", "param"] }
