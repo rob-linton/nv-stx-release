@@ -1,5 +1,5 @@
 // x-nv-stx-seam: SEAM-08
-// x-nv-stx-seam-version: 0.6
+// x-nv-stx-seam-version: 0.7
 //
 // nvrpc/1 exec service (C1) bodies, SEAM-08 0.5 (§3.9-§3.14): the walking-skeleton subset of ReserveCredits,
 // ReleaseCredits, Dispatch (DelegatedOperation) and Reconcile, the exec stream events, CANCEL, and the

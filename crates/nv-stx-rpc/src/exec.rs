@@ -87,6 +87,8 @@ pub const MAX_GRANTS: usize = 65_535;
 pub mod service {
     /// C1.
     pub const EXEC: u32 = 1;
+    /// C2 (the CP-019 LB adapter, §3.20; bodies since 0.7, [`crate::meta`]).
+    pub const META: u32 = 2;
 }
 
 /// EXEC method IDs (§3.9).
@@ -333,36 +335,7 @@ pub fn validate_envelope(e: &proto::Envelope, negotiated: FeatureSet) -> Result<
             method: e.method,
         });
     }
-    // SEAM-08 INV-RPC-05: a required feature outside the session's negotiated set rejects the message, never stripped
-    if let Some(r) = e.required
-        && !FeatureSet::from(r).is_subset_of(negotiated)
-    {
-        return Err(ExecError::RequiredFeatureUnknown);
-    }
-    let ids = need(&e.ids, "ids")?;
-    id(&ids.request_id, "ids.request_id")?;
-    if ids.route_attempt == 0 {
-        return Err(ExecError::Zero {
-            field: "ids.route_attempt",
-        });
-    }
-    // SEAM-08 INV-RPC-08: delegation depth is 1; a worker never re-delegates
-    if ids.delegation_depth != 1 {
-        return Err(ExecError::DelegationDepth);
-    }
-    let scope = need(&e.scope, "scope")?;
-    validate_scope(scope)?;
-    // SEAM-08 INV-RPC-27: deadlines cross the wire only as a relative budget, never 0
-    if e.budget_ms == 0 {
-        return Err(ExecError::Zero { field: "budget_ms" });
-    }
-    if e.trace.len() != TRACE_LEN {
-        return Err(ExecError::Length { field: "trace" });
-    }
-    nonzero(e.config_generation, "config_generation")?;
-    if !e.ext.is_empty() {
-        return Err(ExecError::Unexpected { field: "ext" });
-    }
+    let (ids, scope) = validate_header(e, negotiated)?;
     let body = need(&e.body, "body")?;
     use proto::envelope::Body;
     match (e.method, body) {
@@ -397,7 +370,46 @@ pub fn validate_envelope(e: &proto::Envelope, negotiated: FeatureSet) -> Result<
     }
 }
 
-fn no_commit_id(ids: &proto::RequestIds) -> Result<()> {
+/// The §3.4 header checks every EXEC and META envelope passes (SEAM-08 0.7 §3.28): required features within the
+/// negotiated set, the ids, the scope, the budget, the trace, the configuration generation and an empty `ext`.
+pub(crate) fn validate_header(
+    e: &proto::Envelope,
+    negotiated: FeatureSet,
+) -> Result<(&proto::RequestIds, &proto::EnvelopeScope)> {
+    // SEAM-08 INV-RPC-05: a required feature outside the session's negotiated set rejects the message, never stripped
+    if let Some(r) = e.required
+        && !FeatureSet::from(r).is_subset_of(negotiated)
+    {
+        return Err(ExecError::RequiredFeatureUnknown);
+    }
+    let ids = need(&e.ids, "ids")?;
+    id(&ids.request_id, "ids.request_id")?;
+    if ids.route_attempt == 0 {
+        return Err(ExecError::Zero {
+            field: "ids.route_attempt",
+        });
+    }
+    // SEAM-08 INV-RPC-08: delegation depth is 1; a worker never re-delegates
+    if ids.delegation_depth != 1 {
+        return Err(ExecError::DelegationDepth);
+    }
+    let scope = need(&e.scope, "scope")?;
+    validate_scope(scope)?;
+    // SEAM-08 INV-RPC-27: deadlines cross the wire only as a relative budget, never 0
+    if e.budget_ms == 0 {
+        return Err(ExecError::Zero { field: "budget_ms" });
+    }
+    if e.trace.len() != TRACE_LEN {
+        return Err(ExecError::Length { field: "trace" });
+    }
+    nonzero(e.config_generation, "config_generation")?;
+    if !e.ext.is_empty() {
+        return Err(ExecError::Unexpected { field: "ext" });
+    }
+    Ok((ids, scope))
+}
+
+pub(crate) fn no_commit_id(ids: &proto::RequestIds) -> Result<()> {
     if ids.commit_id.is_empty() {
         Ok(())
     } else {
