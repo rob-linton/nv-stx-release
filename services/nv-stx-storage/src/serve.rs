@@ -2,7 +2,8 @@
 //! the storage binary and lb READY top priority", and the XO's rulings D1-D3).
 //!
 //! `READY=1` means local startup only (SEAM-19 §3.5 L547; INV-DEP-31 keeps management and data readiness apart): the
-//! configuration is valid, every `<pool>/nvstx/` exists (0700), and both local listeners are bound and listening. No
+//! configuration is valid, every `<mount>/nv-stx/` pool root exists (0700, SEAM-04 §3.4), and both local listeners
+//! are bound and listening. Pool provisioning proper (`POOL.desc`, `LOCK`, segments) is CP-014's, with the data path. No
 //! metadata connection is made yet. Until the nvrpc/1 acceptor (D9-1b), an accepted connection is closed at once with
 //! no bytes: fail closed, never a fake `HELLO_ACK` (XO D2).
 
@@ -54,7 +55,7 @@ fn internal(what: &str, e: impl core::fmt::Display) -> StartError {
     StartError::Internal(format!("{what}: {e}"))
 }
 
-/// Step 5: every pool root exists as a real directory, and `<pool>/nvstx/` is created 0700 (or already is a real
+/// Step 5: every configured mount exists as a real directory, and its `nv-stx/` pool root is created 0700 (or already is a real
 /// directory). Nothing else is written.
 pub(crate) fn prepare_pools(cfg: &StorageConfig) -> Result<(), StartError> {
     for pool in &cfg.pools {
@@ -315,7 +316,7 @@ pub(crate) fn run(cfg: &StorageConfig) -> u8 {
         match start_and_serve(cfg).await {
             Ok(()) => 0,
             Err(e) => {
-                // SEAM-19 INV-DEP-30: 78 and 70 are never restarted into a loop, and the process never looked ready
+                // SEAM-19 INV-DEP-30: a refused start never sent READY=1; 78 is never restarted (70 follows the unit)
                 tracing::error!(error = %e, "start refused");
                 eprintln_reason(&e);
                 e.exit_code()
@@ -337,6 +338,8 @@ fn eprintln_reason(e: &StartError) {
 async fn start_and_serve(cfg: &StorageConfig) -> Result<(), StartError> {
     // step 4: the stop path exists before any long step
     let mut signals = ShutdownSignals::install().map_err(|e| internal("signals", e))?;
+    // a malformed NOTIFY_SOCKET refuses the start here, before any pool or socket file is written (step 7 uses it)
+    let notifier = Notifier::from_env().map_err(|e| internal("NOTIFY_SOCKET", e))?;
     // step 5
     prepare_pools(cfg)?;
     // step 6
@@ -362,7 +365,6 @@ async fn start_and_serve(cfg: &StorageConfig) -> Result<(), StartError> {
         }
     };
     // step 7: READY only now, with both listeners bound (SEAM-19 §3.5 L547)
-    let notifier = Notifier::from_env().map_err(|e| internal("NOTIFY_SOCKET", e))?;
     let heartbeat = Arc::new(AtomicU64::new(0));
     let _watchdog = match watchdog_interval(|k| std::env::var(k).ok()) {
         Some(interval) => {

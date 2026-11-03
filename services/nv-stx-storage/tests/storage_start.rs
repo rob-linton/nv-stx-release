@@ -13,7 +13,7 @@
     clippy::indexing_slicing
 )] // an integration-test file; SEAM-01 §3.11
 
-use std::os::unix::fs::{FileTypeExt, PermissionsExt};
+use std::os::unix::fs::{FileTypeExt, MetadataExt, PermissionsExt};
 use std::os::unix::net::UnixDatagram;
 use std::path::{Path, PathBuf};
 use std::process::{Child, Command, Stdio};
@@ -193,7 +193,7 @@ fn storage_starts_binds_reports_ready_and_stops_cleanly() {
         assert!(md.file_type().is_socket(), "{} is a socket", p.display());
         assert_eq!(mode(p), 0o660, "{} mode", p.display());
     }
-    assert_eq!(mode(&pool.join("nvstx")), 0o700, "pool subtree mode");
+    assert_eq!(mode(&pool.join("nv-stx")), 0o700, "pool subtree mode");
     // rpc.sock is SEQPACKET (SEAM-12 0x0021): a STREAM connect is refused, a SEQPACKET one is accepted and then closed
     // with no bytes (XO D2: never a fake HELLO_ACK)
     assert!(
@@ -233,7 +233,7 @@ fn storage_starts_binds_reports_ready_and_stops_cleanly() {
         "payload.sock left behind"
     );
     // the pool subtree stays (only sockets are removed)
-    assert!(pool.join("nvstx").is_dir());
+    assert!(pool.join("nv-stx").is_dir());
 }
 
 #[test]
@@ -271,13 +271,13 @@ fn a_missing_or_symlinked_pool_refuses_the_start() {
     let mut st = Storage::spawn(&s.0, &cfg, true);
     assert_eq!(st.wait_for("READY=1"), Err(Some(78)));
     assert!(std::fs::symlink_metadata(s.0.join("run/storage/rpc.sock")).is_err());
-    // DENY: a pool whose `nvstx` subtree is a symlink (78), and nothing written through it
+    // DENY: a mount whose `nv-stx` pool root (SEAM-04 §3.4) is a symlink (78), and nothing written through it
     let s = scratch("symsub");
     let pool = s.0.join("pool");
     let elsewhere = s.0.join("elsewhere");
     std::fs::create_dir(&pool).expect("pool");
     std::fs::create_dir(&elsewhere).expect("target");
-    std::os::unix::fs::symlink(&elsewhere, pool.join("nvstx")).expect("symlink");
+    std::os::unix::fs::symlink(&elsewhere, pool.join("nv-stx")).expect("symlink");
     let cfg = config(&s.0, &pool);
     let mut st = Storage::spawn(&s.0, &cfg, true);
     assert_eq!(st.wait_for("READY=1"), Err(Some(78)));
@@ -290,6 +290,154 @@ fn a_missing_or_symlinked_pool_refuses_the_start() {
     let cfg = config(&s.0, &s.0.join("link"));
     let mut st = Storage::spawn(&s.0, &cfg, true);
     assert_eq!(st.wait_for("READY=1"), Err(Some(78)));
+}
+
+/// `O_CLOEXEC` as `/proc/<pid>/fdinfo` reports it (octal `flags:`).
+const O_CLOEXEC: u32 = 0o2_000_000;
+
+/// The `fdinfo` flags of every fd of `pid` whose `/proc/<pid>/fd` link satisfies `want`.
+fn fd_flags(pid: u32, want: impl Fn(&str) -> bool) -> Vec<u32> {
+    let mut out = Vec::new();
+    for e in std::fs::read_dir(format!("/proc/{pid}/fd")).expect("harness: /proc fd") {
+        let e = e.expect("harness: fd entry");
+        let Ok(link) = std::fs::read_link(e.path()) else {
+            continue;
+        };
+        if !want(&link.to_string_lossy()) {
+            continue;
+        }
+        let n = e.file_name().to_string_lossy().into_owned();
+        let info =
+            std::fs::read_to_string(format!("/proc/{pid}/fdinfo/{n}")).expect("harness: fdinfo");
+        let flags = info
+            .lines()
+            .find_map(|l| l.strip_prefix("flags:"))
+            .map(|f| u32::from_str_radix(f.trim(), 8).expect("harness: octal flags"))
+            .expect("harness: flags line");
+        out.push(flags);
+    }
+    out
+}
+
+/// The inode of the listening socket bound at `path`, from the kernel's own table (`/proc/<pid>/net/unix`: Num
+/// RefCount Protocol Flags Type St Inode Path; a listener has Flags `00010000`, `__SO_ACCEPTCON`).
+fn listener_inode(pid: u32, path: &Path) -> String {
+    let table =
+        std::fs::read_to_string(format!("/proc/{pid}/net/unix")).expect("harness: net/unix");
+    let p = path.to_str().expect("utf-8");
+    let found: Vec<String> = table
+        .lines()
+        .filter_map(|l| {
+            let c: Vec<&str> = l.split_whitespace().collect();
+            (c.len() >= 8 && c[3] == "00010000" && c[7] == p).then(|| c[6].to_owned())
+        })
+        .collect();
+    assert_eq!(found.len(), 1, "one listener at {p}: {found:?}");
+    found[0].clone()
+}
+
+#[test]
+fn listener_and_lock_fds_are_cloexec_and_a_second_storage_is_refused() {
+    // Storage will spawn workers (SEAM-16): no listening fd and not the runtime lock may survive an exec.
+    let s = scratch("fds");
+    let pool = s.0.join("pool");
+    std::fs::create_dir(&pool).expect("pool");
+    let cfg = config(&s.0, &pool);
+    let rpc = s.0.join("run/storage/rpc.sock");
+    let payload = s.0.join("run/storage/payload.sock");
+    let mut st = Storage::spawn(&s.0, &cfg, true);
+    st.wait_for("READY=1").expect("READY=1");
+    let pid = st.child.as_ref().expect("running").id();
+    for p in [&rpc, &payload] {
+        let ino = listener_inode(pid, p);
+        let link = format!("socket:[{ino}]");
+        let flags = fd_flags(pid, |l| l == link);
+        assert_eq!(flags.len(), 1, "storage holds one fd for {}", p.display());
+        assert_ne!(
+            flags[0] & O_CLOEXEC,
+            0,
+            "{} listener fd is inheritable",
+            p.display()
+        );
+    }
+    let lock = fd_flags(pid, |l| l.ends_with("/run/storage/.lock"));
+    assert_eq!(lock.len(), 1, "storage holds the runtime-dir lock");
+    assert_ne!(lock[0] & O_CLOEXEC, 0, "the runtime lock fd is inheritable");
+    // DENY: a second storage on the same runtime directory is refused by the lock (70), never reaching the probe or the
+    // unlink; the first keeps the very socket files it bound
+    let before = std::fs::symlink_metadata(&rpc).expect("rpc.sock");
+    let mut second = Command::new(EXE);
+    second
+        .args(["--config", cfg.to_str().expect("utf-8")])
+        .env_remove("NOTIFY_SOCKET")
+        .stdin(Stdio::null())
+        .stdout(Stdio::null())
+        .stderr(Stdio::piped());
+    let mut second = Storage {
+        child: Some(second.spawn().expect("harness: spawn")),
+        notify: None,
+    };
+    let mut err = second
+        .child
+        .as_mut()
+        .and_then(|c| c.stderr.take())
+        .expect("harness: stderr pipe");
+    assert_eq!(second.exit_code(), Some(70));
+    let mut text = String::new();
+    std::io::Read::read_to_string(&mut err, &mut text).expect("harness: stderr");
+    assert!(
+        text.contains("another nv-stx-storage holds"),
+        "refused by the lock: {text}"
+    );
+    let after = std::fs::symlink_metadata(&rpc).expect("rpc.sock still there");
+    assert_eq!(
+        (before.dev(), before.ino()),
+        (after.dev(), after.ino()),
+        "rpc.sock was replaced"
+    );
+    assert!(connect(&rpc, SocketType::SEQPACKET).is_ok());
+    st.sigterm();
+    assert_eq!(st.exit_code(), Some(0));
+}
+
+#[test]
+fn a_symlinked_runtime_dir_refuses_the_start() {
+    // DENY: `<runtime_dir>/storage` is a symlink: 70, no READY=1, and nothing (lock, socket) created through it. Its
+    // PRESERVE pair is storage_starts_binds_reports_ready_and_stops_cleanly (the directory absent, then created).
+    let s = scratch("symrun");
+    let pool = s.0.join("pool");
+    std::fs::create_dir(&pool).expect("pool");
+    let cfg = config(&s.0, &pool);
+    let elsewhere = s.0.join("elsewhere");
+    std::fs::create_dir(&elsewhere).expect("target");
+    std::fs::create_dir(s.0.join("run")).expect("run");
+    std::os::unix::fs::symlink(&elsewhere, s.0.join("run/storage")).expect("symlink");
+    let mut st = Storage::spawn(&s.0, &cfg, true);
+    assert_eq!(st.wait_for("READY=1"), Err(Some(70)));
+    assert_eq!(std::fs::read_dir(&elsewhere).expect("dir").count(), 0);
+}
+
+#[test]
+fn a_malformed_notify_socket_refuses_before_any_file_is_written() {
+    // DENY: a relative NOTIFY_SOCKET is refused (70) before the pools and sockets, so no socket file is left behind
+    let s = scratch("badnotify");
+    let pool = s.0.join("pool");
+    std::fs::create_dir(&pool).expect("pool");
+    let cfg = config(&s.0, &pool);
+    let mut cmd = Command::new(EXE);
+    cmd.args(["--config", cfg.to_str().expect("utf-8")])
+        .env("NOTIFY_SOCKET", "relative/notify.sock")
+        .stdin(Stdio::null())
+        .stdout(Stdio::null())
+        .stderr(Stdio::null());
+    let mut st = Storage {
+        child: Some(cmd.spawn().expect("harness: spawn")),
+        notify: None,
+    };
+    assert_eq!(st.exit_code(), Some(70));
+    assert!(std::fs::symlink_metadata(s.0.join("run/storage/rpc.sock")).is_err());
+    assert!(std::fs::symlink_metadata(s.0.join("run/storage/payload.sock")).is_err());
+    assert!(std::fs::symlink_metadata(pool.join("nv-stx")).is_err());
 }
 
 #[test]

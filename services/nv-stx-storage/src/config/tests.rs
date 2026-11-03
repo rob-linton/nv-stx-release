@@ -100,8 +100,8 @@ fn a_valid_config_gives_the_pools_endpoints_and_sockets() {
     assert_eq!(
         c.pool_subtrees().collect::<Vec<_>>(),
         vec![
-            PathBuf::from("/srv/nv-stx/pools/p0/nvstx"),
-            PathBuf::from("/mnt/nvme1/nvstx")
+            PathBuf::from("/srv/nv-stx/pools/p0/nv-stx"),
+            PathBuf::from("/mnt/nvme1/nv-stx")
         ]
     );
     assert_eq!(c.generation, 4);

@@ -32,8 +32,9 @@ pub(crate) const STORAGE_RPC_KIND: LocalKind = LocalKind::Seqpacket;
 pub(crate) const STORAGE_PAYLOAD_KIND: LocalKind = LocalKind::Stream;
 /// The longest Unix socket path `bind` takes: `sun_path` is 108 bytes on Linux, one of them the NUL.
 pub(crate) const MAX_SOCKET_PATH: usize = 107;
-/// The subtree of each pool that storage owns; the T1 launcher's `empty` (A3.7) removes exactly this.
-pub(crate) const POOL_SUBTREE: &str = "nvstx";
+/// The pool root inside each configured mount (SEAM-04 §3.4: `<mount_ref>/nv-stx/`, owner storage, mode 0700, holding
+/// `POOL.desc`, `LOCK` and the segment tree). The T1 launcher's `empty` (A3.7) removes exactly this.
+pub(crate) const POOL_SUBTREE: &str = "nv-stx";
 /// The SEAM-02 `ServiceRole` name the effective config must carry.
 pub(crate) const ROLE: &str = "storage";
 /// Bounds of the `pools` list.
@@ -111,7 +112,7 @@ impl StorageConfig {
         self.runtime_dir.join(STORAGE_PAYLOAD_SOCKET)
     }
 
-    /// `<pool>/nvstx`, the only place storage writes in each pool.
+    /// `<mount>/nv-stx`, the SEAM-04 §3.4 pool root: the only place storage writes in each configured mount.
     pub(crate) fn pool_subtrees(&self) -> impl Iterator<Item = PathBuf> + '_ {
         self.pools.iter().map(|p| p.join(POOL_SUBTREE))
     }
@@ -183,7 +184,7 @@ fn pools(raw: &[String]) -> Result<Vec<PathBuf>, StorageConfigError> {
             return Err(field("pools", "must not be the root directory"));
         }
         // SEAM-04 INV-PF-10: paths resolve beneath one pool; no pool lies inside another, so no write under one
-        // pool's `nvstx/` subtree lands in another pool, and `empty` of one pool never removes another's data
+        // mount's `nv-stx/` pool root lands in another, and `empty` of one pool never removes another's data
         if out
             .iter()
             .any(|q| q.starts_with(&path) || path.starts_with(q))
