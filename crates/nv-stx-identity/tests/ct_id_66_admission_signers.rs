@@ -111,7 +111,15 @@ fn ct_id_66_construction_rules() {
         );
         ([t; 16], p)
     };
-    for td in ["prod", "", "dev-", "Dev-x", "dev-A", "development", "dev-a b"] {
+    for td in [
+        "prod",
+        "",
+        "dev-",
+        "Dev-x",
+        "dev-A",
+        "development",
+        "dev-a b",
+    ] {
         assert!(
             AdmissionSigners::new(td, [1; 16], vec![pt(1)]).is_err(),
             "trust domain {td:?}"
