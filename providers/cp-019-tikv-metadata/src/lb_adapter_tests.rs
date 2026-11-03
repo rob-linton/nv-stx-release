@@ -156,6 +156,13 @@ fn store() -> MemPolicyStore {
             0x46,
             CredentialState::Disabled,
         ),
+        // the stored state Expired (SEAM-14 §3.8), beside the Active record whose expiry has passed
+        record(
+            scope(0x11, 0x22),
+            "NXSSSSSSSSSSSSSSSSSS",
+            0x48,
+            CredentialState::Expired,
+        ),
         expired,
     ] {
         for (k, v) in credential_rows(&r).unwrap() {
@@ -300,10 +307,12 @@ fn deny_foreign_and_missing_keys_answer_identically() {
         format!("{m}"),
         "indistinguishable rendering"
     );
-    // a revoked, a disabled and an expired key in the right namespace (SEAM-14 §3.8: only Active derives)
+    // a revoked, a disabled, a stored-Expired and a past-expiry key in the right namespace (SEAM-14 §3.8: only an
+    // Active, unexpired record derives)
     for akid in [
         "NXRRRRRRRRRRRRRRRRRR",
         "NXDDDDDDDDDDDDDDDDDD",
+        "NXSSSSSSSSSSSSSSSSSS",
         "NXEEEEEEEEEEEEEEEEEE",
     ] {
         assert_eq!(

@@ -171,7 +171,7 @@ fn certs(path: &Path) -> Result<Vec<CertificateDer<'static>>, String> {
 
 /// RFC 4648 §4 base64 of exactly 30 bytes (40 characters, no padding), decoded; canonical by construction when
 /// [`secret_text`] of the result gives the same text back (checked by the caller).
-fn decode_secret_text(text: &[u8]) -> Option<Zeroizing<[u8; SECRET_LEN]>> {
+pub(crate) fn decode_secret_text(text: &[u8]) -> Option<Zeroizing<[u8; SECRET_LEN]>> {
     const ALPHABET: &[u8; 64] = b"ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789+/";
     if text.len() != 40 {
         return None;
@@ -222,11 +222,73 @@ fn now_ms() -> Result<u64, String> {
     u64::try_from(d.as_millis()).map_err(|_| "the host clock is out of range".to_string())
 }
 
+/// Where step 5 writes the record. The tool uses [`TikvWriter`]; the success-path test records the rows instead, so
+/// the whole tool (gate, files, records, fragment, report) runs to exit 0 without a metadata store.
+pub(crate) trait CredentialWriter {
+    /// Writes `rec` as its coupled `0x08` + `0x45` rows, insert-if-absent; nothing is written on a refusal.
+    ///
+    /// # Errors
+    /// A message naming the class of the store's refusal, never a value.
+    fn write(&self, a: &Args, rec: &S3CredentialRecord) -> Result<(), String>;
+}
+
+/// The real write: `bed_source::seed_credential` over the meta-plane mTLS client of `--pd`, `--ca`, `--cert`, `--key`.
+pub(crate) struct TikvWriter;
+
+impl CredentialWriter for TikvWriter {
+    fn write(&self, a: &Args, rec: &S3CredentialRecord) -> Result<(), String> {
+        install_crypto_provider()
+            .map_err(|_| "the aws-lc-rs crypto provider cannot be installed")?;
+        let tls = MetaTls {
+            ca: a.ca.clone(),
+            cert: a.cert.clone(),
+            key: a.key.clone(),
+        };
+        let rt = tokio::runtime::Builder::new_multi_thread()
+            .enable_all()
+            .build()
+            .map_err(|_| "no async runtime")?;
+        rt.block_on(async {
+            let write = async {
+                let client = tikv_client::TransactionClient::new_with_config(
+                    vec![a.pd.clone()],
+                    client_config(&tls, Duration::from_secs(10)),
+                )
+                .await
+                .map_err(|_| "the metadata store cannot be reached".to_string())?;
+                seed_credential(&client, rec).await.map_err(|e| {
+                    format!(
+                        "the metadata store refused the record: {}",
+                        e.code().name().unwrap_or("an unregistered code")
+                    )
+                })
+            };
+            tokio::time::timeout(STORE_LIMIT, write)
+                .await
+                .unwrap_or_else(|_| {
+                    Err("the metadata store did not answer in time (a record may have been stored in an unnamed \
+                         namespace; seed again)"
+                        .into())
+                })
+        })
+    }
+}
+
 /// Runs the tool; returns its exit code. Messages go to `err`, the one result line to `out`.
 pub(crate) fn run(
     args: impl IntoIterator<Item = OsString>,
     out: &mut dyn Write,
     err: &mut dyn Write,
+) -> i32 {
+    run_with(args, out, err, &TikvWriter)
+}
+
+/// [`run`] with the store write supplied.
+pub(crate) fn run_with(
+    args: impl IntoIterator<Item = OsString>,
+    out: &mut dyn Write,
+    err: &mut dyn Write,
+    writer: &dyn CredentialWriter,
 ) -> i32 {
     let a = match parse(args) {
         Ok(a) => a,
@@ -235,7 +297,7 @@ pub(crate) fn run(
             return EXIT_USAGE;
         }
     };
-    match seed(&a) {
+    match seed(&a, writer) {
         Ok(line) => {
             let _ = writeln!(out, "{line}");
             EXIT_WRITTEN
@@ -247,7 +309,7 @@ pub(crate) fn run(
     }
 }
 
-fn seed(a: &Args) -> Result<String, String> {
+fn seed(a: &Args, writer: &dyn CredentialWriter) -> Result<String, String> {
     // 2. the gate, before any connection or file write
     let chain = certs(&a.cert)?;
     let anchors = certs(&a.ca)?;
@@ -298,6 +360,7 @@ fn seed(a: &Args) -> Result<String, String> {
         &seal_path,
         &token_path,
         &mut fragment,
+        writer,
     );
     if result.is_err() {
         let _ = std::fs::remove_file(&a.emit);
@@ -315,6 +378,7 @@ fn seed_and_emit(
     seal_path: &Path,
     token_path: &Path,
     fragment: &mut std::fs::File,
+    writer: &dyn CredentialWriter,
 ) -> Result<String, String> {
     // 4. the records
     let rng = SystemRandom::new();
@@ -381,39 +445,7 @@ fn seed_and_emit(
     BedConfigSource::from_json(&bytes, domain)
         .map_err(|e| format!("the fragment does not load: {e}"))?;
     // 5. TiKV
-    install_crypto_provider().map_err(|_| "the aws-lc-rs crypto provider cannot be installed")?;
-    let tls = MetaTls {
-        ca: a.ca.clone(),
-        cert: a.cert.clone(),
-        key: a.key.clone(),
-    };
-    let rt = tokio::runtime::Builder::new_multi_thread()
-        .enable_all()
-        .build()
-        .map_err(|_| "no async runtime")?;
-    rt.block_on(async {
-        let write = async {
-            let client = tikv_client::TransactionClient::new_with_config(
-                vec![a.pd.clone()],
-                client_config(&tls, Duration::from_secs(10)),
-            )
-            .await
-            .map_err(|_| "the metadata store cannot be reached".to_string())?;
-            seed_credential(&client, &rec).await.map_err(|e| {
-                format!(
-                    "the metadata store refused the record: {}",
-                    e.code().name().unwrap_or("an unregistered code")
-                )
-            })
-        };
-        tokio::time::timeout(STORE_LIMIT, write)
-            .await
-            .unwrap_or_else(|_| {
-                Err("the metadata store did not answer in time (a record may have been stored in an unnamed \
-                     namespace; seed again)"
-                    .into())
-            })
-    })?;
+    writer.write(a, &rec)?;
     // 6. the fragment
     fragment
         .write_all(&bytes)

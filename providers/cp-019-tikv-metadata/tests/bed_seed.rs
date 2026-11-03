@@ -360,6 +360,153 @@ fn preserve_a_dev_leaf_with_good_files_passes_every_gate_and_only_then_connects(
     assert!(!err.contains(SECRET_TEXT), "{err}");
 }
 
+/// Records what the tool would write to TiKV (the real write is scenario S10's), so the success path runs end to end.
+#[derive(Default)]
+struct Recording(std::sync::Mutex<Vec<nv_stx_auth::s3cred::S3CredentialRecord>>);
+
+impl seed::CredentialWriter for Recording {
+    fn write(
+        &self,
+        _a: &seed::Args,
+        rec: &nv_stx_auth::s3cred::S3CredentialRecord,
+    ) -> Result<(), String> {
+        // the rows the real write would insert must encode (codecs and the R18 pair) before anything is reported
+        nv_stx_cp_019_tikv_metadata::record_value::credential_rows(rec)
+            .map_err(|e| format!("rows: {:?}", e.code()))?;
+        self.0.lock().unwrap().push(rec.clone());
+        Ok(())
+    }
+}
+
+#[test]
+fn preserve_the_success_path_reports_ids_only_and_emits_a_loadable_fragment() {
+    use nv_stx_auth::s3cred::seal::RingSecretOpener;
+    use nv_stx_auth::s3cred::{CredentialKind, CredentialState, SecretOpener};
+    let (pd, conns) = pd_stub();
+    let i = inputs("success", "dev-t1", &pd);
+    let rec = Recording::default();
+    let (mut out, mut err) = (Vec::new(), Vec::new());
+    let code = seed::run_with(argv(&i, &[]), &mut out, &mut err, &rec);
+    let (out, err) = (
+        String::from_utf8(out).unwrap(),
+        String::from_utf8(err).unwrap(),
+    );
+    assert_eq!(code, seed::EXIT_WRITTEN, "{err}");
+    assert!(err.is_empty(), "{err}");
+    settle();
+    assert_eq!(
+        conns.load(Ordering::SeqCst),
+        0,
+        "the recording writer opens no connection"
+    );
+    // exactly one JSON line of exactly the six IDs
+    let lines: Vec<&str> = out.lines().collect();
+    assert_eq!(lines.len(), 1, "{out}");
+    let report: serde_json::Value = serde_json::from_str(lines[0]).unwrap();
+    let mut keys: Vec<&str> = report
+        .as_object()
+        .unwrap()
+        .keys()
+        .map(String::as_str)
+        .collect();
+    keys.sort_unstable();
+    assert_eq!(
+        keys,
+        [
+            "access_key_id",
+            "credential",
+            "namespace",
+            "principal",
+            "tenant",
+            "trust_domain"
+        ]
+    );
+    assert_eq!(report["trust_domain"], "dev-t1");
+    // the written record is the reported one, sealed under the seal key file's key, opening to the secret file's secret
+    let written = rec.0.lock().unwrap();
+    assert_eq!(written.len(), 1);
+    let r = &written[0];
+    assert_eq!(report["access_key_id"], r.access_key_id.as_str());
+    assert_eq!(report["credential"], r.credential_id.to_text());
+    assert_eq!(report["tenant"], r.scope.tenant.to_text());
+    assert_eq!(report["principal"], r.principal_id.to_text());
+    assert!(nv_stx_auth::s3cred::is_record_access_key_id(
+        &r.access_key_id
+    ));
+    assert_eq!(
+        (
+            r.kind,
+            r.state,
+            r.credential_generation.get(),
+            r.expires_at_ms
+        ),
+        (CredentialKind::Permanent, CredentialState::Active, 1, None)
+    );
+    let secret = seed::decode_secret_text(SECRET_TEXT.as_bytes()).unwrap();
+    let opener = RingSecretOpener::new([(1, zeroize::Zeroizing::new([0x6B; 32]))]).unwrap();
+    assert_eq!(
+        *opener
+            .open(r.scope, r.credential_id, &r.sealed_secret)
+            .unwrap(),
+        *secret
+    );
+    // no secret or key material in the output: the secret's text and hex, and both key files' hex
+    let secret_hex: String = secret.iter().map(|b| format!("{b:02x}")).collect();
+    for leak in [
+        SECRET_TEXT,
+        secret_hex.as_str(),
+        &"6b".repeat(32),
+        &"7c".repeat(32),
+    ] {
+        assert!(!out.contains(leak), "stdout leaks key material");
+    }
+    drop(written);
+    // the fragment: a new 0600 file naming the record's scope, the owner, explicit none, the lb node and key paths only
+    let md = std::fs::metadata(&i.emit).unwrap();
+    assert_eq!(md.permissions().mode() & 0o777, 0o600);
+    let text = std::fs::read_to_string(&i.emit).unwrap();
+    for leak in [
+        SECRET_TEXT,
+        secret_hex.as_str(),
+        &"6b".repeat(32),
+        &"7c".repeat(32),
+    ] {
+        assert!(!text.contains(leak), "the fragment leaks key material");
+    }
+    let f: serde_json::Value = serde_json::from_str(&text).unwrap();
+    assert_eq!(f["schema"], "nv-stx.bed-metadata-source.v1");
+    assert_eq!(f["trust_domain"], "dev-t1");
+    assert_eq!(f["endpoints"][0]["tenant"], report["tenant"]);
+    assert_eq!(f["endpoints"][0]["namespace"], report["namespace"]);
+    assert_eq!(f["endpoints"][0]["generation"], 7);
+    assert_eq!(
+        f["assignments"][0]["node"],
+        NodeId::from_bytes([0x4C; 16]).unwrap().to_text()
+    );
+    assert_eq!(f["namespaces"][0]["owner"], report["principal"]);
+    assert_eq!(f["namespaces"][0]["default_bucket_profile"], "none");
+    assert_eq!(
+        f["s3_credential_seal"][0]["key_file"],
+        i.seal.display().to_string()
+    );
+    assert_eq!(
+        f["token_root"][0]["key_file"],
+        i.token.display().to_string()
+    );
+    // a second run onto the same fragment path is refused before anything is written (the file is never replaced)
+    let (code2, _, err2) = {
+        let (mut o, mut e) = (Vec::new(), Vec::new());
+        let c = seed::run_with(argv(&i, &[]), &mut o, &mut e, &rec);
+        (c, o, String::from_utf8(e).unwrap())
+    };
+    assert_eq!(code2, seed::EXIT_REFUSED, "{err2}");
+    assert_eq!(
+        rec.0.lock().unwrap().len(),
+        1,
+        "nothing written by the refused second run"
+    );
+}
+
 #[test]
 fn d7_every_fit_pki_leaf_uri_is_the_seam13_form() {
     // the run tag of tikv-pd-fit (hyphens, uppercase) becomes `dev-` + up to 16 [a-z0-9]
