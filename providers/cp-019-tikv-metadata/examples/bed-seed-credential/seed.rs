@@ -75,7 +75,9 @@ pub(crate) const EXIT_WRITTEN: i32 = 0;
 pub(crate) const EXIT_REFUSED: i32 = 1;
 pub(crate) const EXIT_USAGE: i32 = 2;
 
-/// How long the TiKV connection and write may take before the tool gives up (nothing is written on a timeout).
+/// How long the TiKV connection and write may take before the tool gives up. A timeout during the commit can leave the
+/// record stored (TiKV may apply a commit whose answer never arrives); the tool then reports a refusal and removes the
+/// fragment, and the orphaned credential sits in a fresh random namespace nothing names. Seed again.
 const STORE_LIMIT: Duration = Duration::from_secs(30);
 
 /// The parsed arguments.
@@ -406,7 +408,11 @@ fn seed_and_emit(
         };
         tokio::time::timeout(STORE_LIMIT, write)
             .await
-            .unwrap_or_else(|_| Err("the metadata store did not answer in time".into()))
+            .unwrap_or_else(|_| {
+                Err("the metadata store did not answer in time (a record may have been stored in an unnamed \
+                     namespace; seed again)"
+                    .into())
+            })
     })?;
     // 6. the fragment
     fragment

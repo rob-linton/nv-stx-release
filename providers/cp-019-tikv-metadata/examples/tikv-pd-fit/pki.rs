@@ -165,8 +165,8 @@ pub(crate) fn run_domain(run: &str) -> String {
     format!("dev-{}", if id.is_empty() { "run" } else { &id })
 }
 
-/// SAN URI 1 of a run leaf (SEAM-13 §3.12): the run's dev domain, a run-scoped cluster and node ID in their SEAM-02 text
-/// forms, and the role. The CN label `role` maps onto the §3.12 role set: `tikv-pd` (the leaf PD and TiKV present) is
+/// SAN URI 1 of a run leaf (SEAM-13 §3.12): the run's dev domain, a fresh random cluster and node ID per leaf in their
+/// SEAM-02 text forms (nothing in the fit run compares them across leaves), and the role. The CN label `role` maps onto the §3.12 role set: `tikv-pd` (the leaf PD and TiKV present) is
 /// role `metadata-tikv`; `storage/q/cp-019` keeps its qualifier, tagged with the run's ID.
 fn svc_uri(run: &str, role: &str) -> Result<String, String> {
     use nv_stx_types::id::{ClusterId, NodeId};

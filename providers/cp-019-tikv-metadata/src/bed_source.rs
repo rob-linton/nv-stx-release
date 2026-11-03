@@ -220,11 +220,11 @@ struct SealRow {
     key_file: PathBuf,
 }
 
-/// A namespace's default bucket profile. v1 has exactly one value, the explicit `none` (SEAM-07 OD-S3-28 (a): no
-/// compression binding, no encryption profile); a missing or other value refuses the file.
 /// One `cp019-token-root` ring member: `(key_id, state, not_after_ms, key)`.
 type RingMember = (u32, RingKeyState, u64, Zeroizing<[u8; RING_KEY_LEN]>);
 
+/// A namespace's default bucket profile. v1 has exactly one value, the explicit `none` (SEAM-07 OD-S3-28 (a): no
+/// compression binding, no encryption profile); a missing or other value refuses the file.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum DefaultBucketProfile {
     /// Explicit `none`.
@@ -326,7 +326,9 @@ pub fn read_key_file(path: &Path) -> Result<Zeroizing<[u8; RING_KEY_LEN]>, BedSo
         _ => None,
     };
     let mut key = Zeroizing::new([0u8; RING_KEY_LEN]);
-    for (k, pair) in key.iter_mut().zip(text.chunks_exact(2)) {
+    // the length is exactly 2 * RING_KEY_LEN (checked above), so there is no remainder
+    let (pairs, _) = text.as_chunks::<2>();
+    for (k, pair) in key.iter_mut().zip(pairs) {
         *k = (nibble(pair[0]).ok_or_else(bad)? << 4) | nibble(pair[1]).ok_or_else(bad)?;
     }
     Ok(key)
