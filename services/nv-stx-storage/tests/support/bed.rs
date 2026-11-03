@@ -165,6 +165,22 @@ pub struct StorageFiles {
     pub bundle_pem: String,
     /// The PKCS#8 key written as `service_key` (normally the leaf's).
     pub key_pkcs8: Vec<u8>,
+    /// A public file (`"service_cert_chain"` or `"trust_bundle"`) written as a FIFO in place of its content (normally
+    /// none).
+    pub fifo: Option<&'static str>,
+}
+
+/// Replaces the file at `path` with a FIFO that no process writes.
+fn make_fifo(path: &str) {
+    let _ = std::fs::remove_file(path);
+    rustix::fs::mknodat(
+        rustix::fs::CWD,
+        path,
+        rustix::fs::FileType::Fifo,
+        rustix::fs::Mode::from_bits_truncate(0o644),
+        0,
+    )
+    .expect("harness: mkfifo");
 }
 
 impl StorageFiles {
@@ -179,6 +195,7 @@ impl StorageFiles {
             signers: bed.signers_bytes(),
             bundle_pem: bed.ca.cert_pem(),
             key_pkcs8,
+            fifo: None,
         }
     }
 
@@ -190,6 +207,12 @@ impl StorageFiles {
             0o644,
         );
         let bundle = write(&dir.join("bundle.pem"), self.bundle_pem.as_bytes(), 0o644);
+        match self.fifo {
+            None => {}
+            Some("service_cert_chain") => make_fifo(&chain),
+            Some("trust_bundle") => make_fifo(&bundle),
+            Some(other) => panic!("harness: no public identity file {other}"),
+        }
         let key = write(
             &dir.join("storage.key"),
             pem("PRIVATE KEY", &self.key_pkcs8).as_bytes(),

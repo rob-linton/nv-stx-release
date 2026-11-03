@@ -124,8 +124,10 @@ fn uids() -> Result<(u32, u32), IdentityRefused> {
         .ok_or_else(|| refused("uid view", "/proc/self/status or overflowuid unreadable"))
 }
 
-/// Reads an identity file with no symlink followed, bounded by `cap` bytes. A private file must also pass
-/// `check_key_facts` (regular, 0600 or tighter, owned by storage's mapped uid) on the opened descriptor.
+/// Reads an identity file with no symlink followed, bounded by `cap` bytes. The open never blocks (`O_NONBLOCK`: a FIFO
+/// at the path would otherwise block the start until a writer appears), and anything but a regular file is refused on
+/// the opened descriptor before a byte is read. A private file must also pass `check_key_facts` (regular, 0600 or
+/// tighter, owned by storage's mapped uid) on that descriptor.
 fn read_identity_file(
     path: &Path,
     cap: u64,
@@ -134,13 +136,18 @@ fn read_identity_file(
 ) -> Result<Zeroizing<Vec<u8>>, IdentityRefused> {
     use std::io::Read;
     use std::os::unix::fs::MetadataExt;
+    // O_NONBLOCK: opening a FIFO for reading returns at once; it has no effect on a regular file's reads
     let fd = rustix::fs::open(
         path,
-        rustix::fs::OFlags::RDONLY | rustix::fs::OFlags::CLOEXEC | rustix::fs::OFlags::NOFOLLOW,
+        rustix::fs::OFlags::RDONLY
+            | rustix::fs::OFlags::CLOEXEC
+            | rustix::fs::OFlags::NOFOLLOW
+            | rustix::fs::OFlags::NONBLOCK,
         rustix::fs::Mode::empty(),
     )
     .map_err(|e| refused(key, e))?;
     let file = std::fs::File::from(fd);
+    // fstat on the descriptor actually opened, before any read: a FIFO, device, socket or directory is refused
     let md = file.metadata().map_err(|e| refused(key, e))?;
     if !md.file_type().is_file() {
         return Err(refused(key, "not a regular file"));
@@ -351,7 +358,29 @@ pub(crate) struct ProcessCtx {
     instance_id: [u8; 16],
     topology: TopologyValues,
     epoch: AtomicU64,
-    active: AtomicUsize,
+    /// The sessions holding a [`SessionSlot`].
+    active: Arc<AtomicUsize>,
+}
+
+/// One of the [`MAX_SESSIONS`] session slots. It is released on drop, so a session thread that unwinds from a panic,
+/// or a thread that never starts, still gives its slot back.
+struct SessionSlot(Arc<AtomicUsize>);
+
+impl SessionSlot {
+    /// Takes a slot, or `None` when all [`MAX_SESSIONS`] are held (the count is left unchanged).
+    fn claim(active: &Arc<AtomicUsize>) -> Option<Self> {
+        if active.fetch_add(1, Ordering::AcqRel) >= MAX_SESSIONS {
+            active.fetch_sub(1, Ordering::AcqRel);
+            return None;
+        }
+        Some(Self(Arc::clone(active)))
+    }
+}
+
+impl Drop for SessionSlot {
+    fn drop(&mut self) {
+        self.0.fetch_sub(1, Ordering::AcqRel);
+    }
 }
 
 impl ProcessCtx {
@@ -381,7 +410,7 @@ impl ProcessCtx {
             instance_id,
             topology,
             epoch: AtomicU64::new(1),
-            active: AtomicUsize::new(0),
+            active: Arc::new(AtomicUsize::new(0)),
         })
     }
 }
@@ -466,27 +495,25 @@ fn accept_loop(listener: &SeqpacketListener, ctx: &Arc<ProcessCtx>, stop: &Arc<A
             }
         };
         // SEAM-08 INV-RPC-16: bounded: at most MAX_SESSIONS sessions; a further connection is closed at once
-        if ctx.active.fetch_add(1, Ordering::AcqRel) >= MAX_SESSIONS {
-            ctx.active.fetch_sub(1, Ordering::AcqRel);
+        let Some(slot) = SessionSlot::claim(&ctx.active) else {
             drop(sock);
             tracing::warn!(
                 limit = MAX_SESSIONS,
                 "nvrpc/1 connection closed: session limit"
             );
             continue;
-        }
+        };
         let (c, s) = (Arc::clone(ctx), Arc::clone(stop));
         match std::thread::Builder::new()
             .name("storage-rpc-session".into())
             .spawn(move || {
+                // the slot is released when this closure ends, returns or unwinds
+                let _slot = slot;
                 serve_connection(sock, &c, &s);
-                c.active.fetch_sub(1, Ordering::AcqRel);
             }) {
             Ok(h) => sessions.push(h),
-            Err(e) => {
-                ctx.active.fetch_sub(1, Ordering::AcqRel);
-                tracing::warn!(error = %e, "nvrpc/1 session thread not started");
-            }
+            // a thread that was not started dropped its closure, and the slot with it
+            Err(e) => tracing::warn!(error = %e, "nvrpc/1 session thread not started"),
         }
     }
     for h in sessions {
@@ -1245,5 +1272,82 @@ mod tests {
         assert!(s.contains(Feature::PERMIT_SHA256));
         assert!(!s.contains(Feature::META_POLICY_STATE));
         assert_eq!(o.role, ServiceRole::Storage);
+    }
+
+    #[test]
+    fn a_session_slot_is_released_when_its_thread_panics() {
+        let active = Arc::new(AtomicUsize::new(0));
+        let mut slots: Vec<SessionSlot> = (0..MAX_SESSIONS)
+            .map(|_| SessionSlot::claim(&active).expect("a free slot"))
+            .collect();
+        // DENY: a claim beyond MAX_SESSIONS is refused and leaves the count at the limit
+        assert!(SessionSlot::claim(&active).is_none());
+        assert_eq!(active.load(Ordering::Acquire), MAX_SESSIONS);
+        // a session thread that panics while holding its slot still releases it (the unwind runs the guard)
+        let one = slots.pop().expect("a held slot");
+        let joined = std::thread::spawn(move || {
+            let _slot = one;
+            panic!("a session thread panicked");
+        })
+        .join();
+        assert!(joined.is_err());
+        assert_eq!(active.load(Ordering::Acquire), MAX_SESSIONS - 1);
+        // PRESERVE: the freed slot can be claimed again, and dropping every slot returns the count to zero
+        let again = SessionSlot::claim(&active).expect("the freed slot");
+        drop(again);
+        drop(slots);
+        assert_eq!(active.load(Ordering::Acquire), 0);
+    }
+
+    fn scratch_path(tag: &str) -> std::path::PathBuf {
+        std::path::PathBuf::from(format!("/tmp/nvs-acc-{}-{tag}", std::process::id()))
+    }
+
+    /// `read_identity_file` on `path` for a public file, run on its own thread: `None` when it has not returned
+    /// within 5 s (it blocked).
+    fn read_public_bounded(path: &Path) -> Option<Result<Vec<u8>, String>> {
+        let (tx, rx) = std::sync::mpsc::channel();
+        let p = path.to_path_buf();
+        std::thread::spawn(move || {
+            let r = read_identity_file(&p, MAX_PEM_FILE, false, "identity.files.trust_bundle")
+                .map(|b| b.to_vec())
+                .map_err(|e| e.0);
+            let _ = tx.send(r);
+        });
+        rx.recv_timeout(Duration::from_secs(5)).ok()
+    }
+
+    #[test]
+    fn a_fifo_or_device_at_an_identity_path_is_refused_without_blocking() {
+        let fifo = scratch_path("fifo");
+        let _ = std::fs::remove_file(&fifo);
+        rustix::fs::mknodat(
+            rustix::fs::CWD,
+            &fifo,
+            rustix::fs::FileType::Fifo,
+            rustix::fs::Mode::from_bits_truncate(0o644),
+            0,
+        )
+        .expect("mkfifo");
+        let got = read_public_bounded(&fifo);
+        let _ = std::fs::remove_file(&fifo);
+        // DENY: a FIFO with no writer: the open returns at once (O_NONBLOCK) and the fstat refuses it before any read
+        let got = got.expect("read_identity_file blocked opening a FIFO");
+        assert!(
+            matches!(&got, Err(e) if e.contains("not a regular file")),
+            "FIFO: {got:?}"
+        );
+        // DENY: a character device (it reads as empty) is refused by the same check, not by a later parse
+        let got = read_public_bounded(Path::new("/dev/null")).expect("/dev/null blocked");
+        assert!(
+            matches!(&got, Err(e) if e.contains("not a regular file")),
+            "/dev/null: {got:?}"
+        );
+        // PRESERVE: a regular file at a path is read whole
+        let regular = scratch_path("regular");
+        std::fs::write(&regular, b"a public identity file").expect("write");
+        let got = read_public_bounded(&regular);
+        let _ = std::fs::remove_file(&regular);
+        assert_eq!(got, Some(Ok(b"a public identity file".to_vec())));
     }
 }

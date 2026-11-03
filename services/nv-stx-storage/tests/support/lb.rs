@@ -183,6 +183,21 @@ impl Conn {
     }
 }
 
+/// The transport binding the HELLO_FINISH proof is signed over (SEAM-13 §3.14: the signer's own `SO_PEERCRED` values
+/// over the exact socket path).
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum ProofBinding {
+    /// The lb's own euid, egid and pid over the path it dialled (valid).
+    Own,
+    /// Storage's pid, as `SO_PEERCRED` reports it on this socket, in place of the lb's own (the acceptor's binding
+    /// reflected: in the one-uid bed only the pid tells the two sides apart).
+    PeerPid,
+    /// The lb's own pid plus one.
+    OtherPid,
+    /// The lb's own credentials over another socket path.
+    OtherPath,
+}
+
 /// The lb's identity and HELLO choices.
 pub struct Lb {
     pub leaf: BedLeaf,
@@ -200,6 +215,8 @@ pub struct Lb {
     pub proof_key: Vec<u8>,
     /// The side the proof is made with (`Initiator` unless changed).
     pub proof_side: SignerSide,
+    /// The transport binding the proof is made over (`Own` unless changed).
+    pub proof_binding: ProofBinding,
 }
 
 impl Lb {
@@ -240,6 +257,7 @@ impl Lb {
             features_required: FeatureSet::EMPTY.with(Feature::CORE_V1),
             proof_key,
             proof_side: SignerSide::Initiator,
+            proof_binding: ProofBinding::Own,
         }
     }
 }
@@ -426,12 +444,24 @@ impl Initiator {
             ack.cap_key_id.get(),
         )
         .expect("the session capability key derives");
-        // the lb signs with its own credentials (SEAM-13 §3.14)
+        // the lb signs with its own credentials (SEAM-13 §3.14), unless `proof_binding` breaks one of them
+        let own_pid = u32::try_from(rustix::process::getpid().as_raw_nonzero().get()).expect("pid");
+        let storage_pid = u32::try_from(storage.pid).expect("pid");
+        let mut path = self.path.as_os_str().as_bytes().to_vec();
+        let pid = match lb.proof_binding {
+            ProofBinding::Own => own_pid,
+            ProofBinding::PeerPid => storage_pid,
+            ProofBinding::OtherPid => own_pid.wrapping_add(1),
+            ProofBinding::OtherPath => {
+                path.extend_from_slice(b".other");
+                own_pid
+            }
+        };
         fields.transport_binding = peer_binding::unix_transport_binding(
-            self.path.as_os_str().as_bytes(),
+            &path,
             rustix::process::geteuid().as_raw(),
             rustix::process::getegid().as_raw(),
-            u32::try_from(rustix::process::getpid().as_raw_nonzero().get()).expect("pid"),
+            pid,
         );
         Acked { ack, fields }
     }

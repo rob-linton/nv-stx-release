@@ -37,7 +37,7 @@ use nv_stx_rpc::proto;
 use prost::Message;
 use serde_json::{Map, Value, json};
 use support::bed::{Bed, ROLE_LB, ROLE_STORAGE, StorageFiles, now, unmapped};
-use support::lb::{Got, Initiator, Lb};
+use support::lb::{Got, Initiator, Lb, ProofBinding};
 
 const EXE: &str = env!("CARGO_BIN_EXE_nv-stx-storage");
 const WAIT: Duration = Duration::from_secs(20);
@@ -132,6 +132,13 @@ impl Storage {
 
     /// Waits for a notify line equal to `want`; `Err(code)` when the child exits first.
     fn wait_for(&mut self, want: &str) -> Result<(), Option<i32>> {
+        self.wait_bounded(want).unwrap_or_else(|| {
+            panic!("harness: no {want} within {WAIT:?} from a running child (NO DATA)")
+        })
+    }
+
+    /// [`Self::wait_for`], with `None` when the child neither sent `want` nor exited within [`WAIT`].
+    fn wait_bounded(&mut self, want: &str) -> Option<Result<(), Option<i32>>> {
         let deadline = Instant::now() + WAIT;
         let mut buf = [0u8; 2048];
         while Instant::now() < deadline {
@@ -140,17 +147,17 @@ impl Storage {
                     .lines()
                     .any(|l| l == want)
             {
-                return Ok(());
+                return Some(Ok(()));
             }
             if let Some(st) = self
                 .child
                 .as_mut()
                 .and_then(|c| c.try_wait().ok().flatten())
             {
-                return Err(st.code());
+                return Some(Err(st.code()));
             }
         }
-        panic!("harness: no {want} within {WAIT:?} from a running child (NO DATA)");
+        None
     }
 
     fn alive(&mut self) -> bool {
@@ -352,6 +359,38 @@ fn a_storage_decision_under_role_lb_is_refused() {
 }
 
 #[test]
+fn an_lb_decision_under_hello_role_storage_is_refused() {
+    // DENY: the HELLO-role half of check 3. A valid Lb decision with its own clientAuth leaf (checks 1 and 2 pass),
+    // presented under HELLO role Storage. The admission_ref role is Storage too, so nv-stx-rpc's structural
+    // AdmissionRoleMismatch does not fire, and the Storage/Storage pairing is allowed by negotiation: only the
+    // acceptor's `vh.role != Lb` refuses it
+    with_storage("hellorole", |rpc, bed, _| {
+        let storage = u32::try_from(ROLE_STORAGE).expect("role");
+        let mut lb = Lb::valid(bed);
+        lb.role = storage;
+        lb.admission_ref.service.as_mut().expect("service").role = storage;
+        refused_at_hello(rpc, &lb, FAILED, id::ID_ROLE_MISMATCH);
+    });
+}
+
+#[test]
+fn an_lb_proof_over_another_transport_binding_is_refused() {
+    // DENY: a valid key, side and transcript, signed over a transport binding that is not the lb's own SO_PEERCRED
+    // over the dialled path (SEAM-13 §3.14): storage's pid in place of the lb's, the lb's pid plus one, another path
+    with_storage("binding", |rpc, bed, _| {
+        for b in [
+            ProofBinding::PeerPid,
+            ProofBinding::OtherPid,
+            ProofBinding::OtherPath,
+        ] {
+            let mut lb = Lb::valid(bed);
+            lb.proof_binding = b;
+            refused_at_finish(rpc, bed, &lb);
+        }
+    });
+}
+
+#[test]
 fn an_admission_ref_naming_another_decision_is_refused() {
     with_storage("aref", |rpc, bed, _| {
         for which in ["admission_id", "generation", "node_id"] {
@@ -520,4 +559,49 @@ fn a_bad_own_identity_refuses_the_start() {
     let mut f = StorageFiles::valid(&bed);
     f.signers = Bed::new().signers_bytes();
     assert_eq!(start("own-signer", &f), Err(Some(78)));
+}
+
+/// Startup: a FIFO no process writes, at a public identity path (`service_cert_chain`, `trust_bundle`), refuses the
+/// start (exit 78, no READY, no rpc.sock) within the wait, never blocking it; the valid files reach READY.
+#[test]
+fn a_fifo_at_a_public_identity_file_refuses_the_start() {
+    let unmapped = unmapped();
+    if unmapped {
+        eprintln!(
+            "unmapped user namespace: every bed start is refused (78) at the private signers file, before a public file is opened"
+        );
+    }
+    let bed = Bed::new();
+    let start = |tag: &str, files: &StorageFiles| -> Result<(), Option<i32>> {
+        let s = scratch(tag);
+        let mut st = Storage::spawn(&s.0, files);
+        let r = st.wait_bounded("READY=1").unwrap_or_else(|| {
+            panic!(
+                "{tag}: storage neither became READY nor exited within {WAIT:?}: the start blocked"
+            )
+        });
+        if r.is_err() {
+            assert!(
+                std::fs::symlink_metadata(&st.rpc).is_err(),
+                "{tag}: a refused start left rpc.sock"
+            );
+        } else {
+            st.sigterm();
+            assert_eq!(st.exit_code(), Some(0));
+        }
+        r
+    };
+    // PRESERVE
+    let preserve = if unmapped { Err(Some(78)) } else { Ok(()) };
+    assert_eq!(start("fifo-ok", &StorageFiles::valid(&bed)), preserve);
+    // DENY: each public file as a FIFO
+    for which in ["service_cert_chain", "trust_bundle"] {
+        let mut f = StorageFiles::valid(&bed);
+        f.fifo = Some(which);
+        assert_eq!(
+            start(&format!("fifo-{which}"), &f),
+            Err(Some(78)),
+            "{which}"
+        );
+    }
 }
