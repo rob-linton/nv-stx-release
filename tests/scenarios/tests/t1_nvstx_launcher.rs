@@ -436,6 +436,7 @@ fn d9_1b_storage_inputs_are_all_or_none_private_and_bounded() {
         ("symlink", "admission-file-not-0600"),
         ("64-byte label", "topology label"),
         ("two labels", "site,rack,server"),
+        ("trailing comma", "site,rack,server"),
     ] {
         let b = Bed::new("d91b-deny", "127.0.0.1:19449");
         let mut keys = files(&b);
@@ -450,6 +451,7 @@ fn d9_1b_storage_inputs_are_all_or_none_private_and_bounded() {
                 keys[0].1 = link.display().to_string();
             }
             "64-byte label" => keys[2].1 = format!("bed,{long},storage-0"),
+            "trailing comma" => keys[2].1 = "bed,rack-1,storage-0,".to_owned(),
             _ => keys[2].1 = "bed,storage-0".to_owned(),
         }
         with(&b, &keys);
@@ -514,13 +516,18 @@ fn p5_3c_1_lb_admission_inputs_are_both_or_none_and_private() {
     for (what, reason) in [
         ("one key", "the lb's admission inputs are all or none"),
         ("0644 file", "admission-file-not-0600"),
+        ("symlink", "admission-file-not-0600"),
     ] {
         let b = Bed::new("lbadm-deny", "127.0.0.1:19450");
         let mut keys = files(&b);
-        if what == "one key" {
-            keys.truncate(1);
-        } else {
-            chmod(&b.root.join("pki/lb-admission.cose"), "644");
+        match what {
+            "one key" => keys.truncate(1),
+            "0644 file" => chmod(&b.root.join("pki/lb-admission.cose"), "644"),
+            _ => {
+                let link = b.root.join("pki/lb-link.cose");
+                std::os::unix::fs::symlink(b.root.join("pki/lb-admission.cose"), &link).unwrap();
+                keys[0].1 = link.display().to_string();
+            }
         }
         with(&b, &keys);
         let o = b.run("start", &[]);

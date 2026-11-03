@@ -460,7 +460,7 @@ s = os.path.join({d:?}, "scratch"); os.makedirs(s)
 t1_bed._scratch_pki(s, i, scratch_meta=True)
 res = {{}}
 for name, crt in (("client", t["client_cert"]), ("server", t["cert"]), ("scratch-meta", s + "/meta.crt"),
-                  ("storage-svc", s + "/st-svc.crt")):
+                  ("storage-svc", s + "/st-svc.crt"), ("lb-svc", s + "/svc.crt")):
     u = uri(crt)
     g = SVC.fullmatch(u)
     res[name] = [u, bool(g) and g.group(1) == i["run"], g.group(2) if g else None]
@@ -476,10 +476,24 @@ print(json.dumps(res))
         ("server", "metadata-pd"),
         ("scratch-meta", "storage"),
         ("storage-svc", "storage"),
+        ("lb-svc", "lb"),
     ] {
         assert_eq!(r[leaf][1], true, "{leaf}: {}", r[leaf][0]);
         assert_eq!(r[leaf][2], role, "{leaf}: {}", r[leaf][0]);
     }
+    // the lb's leaf names the same trust domain and cluster as storage's (its own node)
+    let domain_cluster = |u: &Value| {
+        u.as_str()
+            .unwrap()
+            .split("/node/")
+            .next()
+            .unwrap()
+            .to_owned()
+    };
+    assert_eq!(
+        domain_cluster(&r["lb-svc"][0]),
+        domain_cluster(&r["storage-svc"][0])
+    );
     for leaf in ["client", "scratch-meta"] {
         let u = r[leaf][0].as_str().unwrap();
         assert!(u.ends_with(&format!("/q/cp-019.{run}")), "{leaf}: {u}");
@@ -588,6 +602,8 @@ print(json.dumps(res))
         format!("storage:{pki}/st-svc.crt:{pki}/storage-admission.cose")
     );
     assert!(arg("--now-ms").parse::<u64>().is_ok(), "{r}");
+    // the fixture member's signing key stays inside the run's scratch PKI (removed with the scratch)
+    assert_eq!(arg("--member-key"), format!("{pki}/member.key"));
     assert_eq!(
         w["env"],
         json!({"NVSTX_STORAGE_ADMISSION_RESULT": format!("{pki}/storage-admission.cose"),

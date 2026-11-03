@@ -597,7 +597,8 @@ print(json.dumps(out))"
 ///   carries the two admission files as storage-host paths and the topology; both files are put and chmod 600.
 ///   Without the key no tool runs and arm.env carries none of them.
 /// - **DENY:** a static `nvstx_meta.admission` block is refused (NoData, no launcher run); a failing tool makes the
-///   arm NoData naming its stderr, and no launcher runs.
+///   arm NoData naming its stderr, and no launcher runs; `nvstx_admission_roles` naming a role other than storage and
+///   lb is NoData, and neither the tool nor the launcher runs.
 #[test]
 fn the_bed_mints_the_d9_1b_decision_per_session() {
     let d = scratch("d91b");
@@ -617,7 +618,8 @@ base = {{'hosts': {{'storage': {{'alias': 'l'}}, 'client': {{'alias': 'l'}}}}, '
 out = {{}}\n\
 for key, extra, fail in (('with', {{'nvstx_admission_tool': tool}}, False), ('without', {{}}, False), \
 ('both', {{'nvstx_admission_tool': tool, 'nvstx_admission_roles': ['storage', 'lb']}}, False), \
-('static', {{'nvstx_meta': dict(meta, admission={{'result': 'x', 'signers': 'y'}})}}, False), ('fail', {{'nvstx_admission_tool': tool}}, True)):\n\
+('static', {{'nvstx_meta': dict(meta, admission={{'result': 'x', 'signers': 'y'}})}}, False), ('fail', {{'nvstx_admission_tool': tool}}, True), \
+('roles', {{'nvstx_admission_tool': tool, 'nvstx_admission_roles': ['storage', 'kms']}}, False)):\n\
 \x20   if os.path.exists(os.environ['FAKE_ARGV']): os.remove(os.environ['FAKE_ARGV'])\n\
 \x20   if fail: os.environ['FAKE_FAIL'] = '1'\n\
 \x20   else: os.environ.pop('FAKE_FAIL', None)\n\
@@ -629,6 +631,12 @@ for key, extra, fail in (('with', {{'nvstx_admission_tool': tool}}, False), ('wi
 \x20   out[key] = {{'ok': ok, 'why': why, 'argv': argv, 'launcher': any('/opt/nvstx-launcher.sh' in a for a in t.calls), \
 'env': [l for l in env.splitlines() if 'ADMISSION' in l or 'TOPOLOGY' in l], 'puts': t.puts, \
 'chmod': [c for c in t.calls if c[:2] == ['chmod', '600']]}}\n\
+stale = [os.path.join(d, 'pki', n) for n in ('signers.cbor', 'storage-admission.cose', 'lb-admission.cose', 'member.key')]\n\
+for p in stale: open(p, 'w').write('a previous session')\n\
+r = t1_bed_run.Run(t1_bed.Session('rehearsal', dict(base, nvstx_admission_tool=tool), transport=T()))\n\
+os.environ.pop('FAKE_FAIL', None)\n\
+r.d9_1b_inputs(os.path.join(d, 'pki'))\n\
+out['stale_left'] = [os.path.basename(p) for p in stale if os.path.exists(p)]\n\
 print(json.dumps(out))"
     ));
     let w = &r["with"];
@@ -712,6 +720,9 @@ print(json.dumps(out))"
         .filter(|p| p.as_str().unwrap().ends_with("pki/signers.cbor"))
         .count();
     assert_eq!(signers_puts, 1, "the shared signers file is put once: {r}");
+    // a reused run_dir: the previous session's tool outputs and member key are cleared before minting (the tool never
+    // overwrites, so a stale file would otherwise refuse the new session)
+    assert_eq!(r["stale_left"], json!([]), "{r}");
     let wo = &r["without"];
     assert_eq!(wo["ok"], true, "{r}");
     assert_eq!(wo["argv"], json!([]), "no tool without the key: {r}");
@@ -728,6 +739,17 @@ print(json.dumps(out))"
         assert!(c["why"].as_str().unwrap().contains(want), "{case}: {r}");
         assert_eq!(c["launcher"], false, "{case}: the launcher ran: {r}");
     }
+    // DENY: roles other than a non-empty subset of storage and lb make the arm NoData before the tool runs
+    let roles = &r["roles"];
+    assert_eq!(roles["ok"], false, "{r}");
+    assert!(
+        roles["why"].as_str().unwrap().contains(
+            "D9-1b inputs: nvstx_admission_roles ['storage', 'kms'] is not a non-empty list of storage and lb"
+        ),
+        "{r}"
+    );
+    assert_eq!(roles["argv"], json!([]), "the tool ran for bad roles: {r}");
+    assert_eq!(roles["launcher"], false, "bad roles: the launcher ran: {r}");
     std::fs::remove_dir_all(d).unwrap();
 }
 
