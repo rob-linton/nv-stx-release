@@ -16,6 +16,11 @@ mod journal;
 #[cfg_attr(not(test), allow(dead_code))]
 mod upgrade;
 
+// WP-D0-04 T2d: startup step 2 (node.toml, exit 78) and the BOM preflight over one probe snapshot (exit 69); the
+// service main wires them in when it lands.
+#[cfg_attr(not(test), allow(dead_code))]
+mod lifecycle;
+
 mod build_info {
     //! Build information embedded by `cargo xtask dist` through `option_env!` (SEAM-01 §3.16).
 
