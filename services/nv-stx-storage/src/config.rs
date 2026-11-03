@@ -438,7 +438,7 @@ fn parse_inner(
             (&t.rack, "topology.rack"),
             (&t.server, "topology.server"),
         ] {
-            // SEAM-08 §3.6 rule 6: a HELLO topology label is 1-63 bytes; a label the peer would refuse is a
+            // A HELLO topology label is 1-63 bytes (SEAM-08 §3.6 rule 6); a label the peer would refuse is a
             // configuration error now
             if s.is_empty() || s.len() > MAX_TOPOLOGY_LABEL {
                 return Err(field(key, "must be 1-63 bytes"));

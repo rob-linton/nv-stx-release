@@ -365,7 +365,7 @@ impl ProcessCtx {
         SystemRandom::new()
             .fill(&mut instance_id)
             .map_err(|_| refused("instance id", "system CSPRNG failed"))?;
-        // SEAM-02 InstanceId::from_bytes refuses all-zero; one fixed bit keeps the random id non-zero
+        // InstanceId::from_bytes (SEAM-02) refuses all-zero; one fixed bit keeps the random id non-zero
         instance_id[0] |= 1;
         let pid = u32::try_from(rustix::process::getpid().as_raw_nonzero().get())
             .map_err(|_| refused("pid", "out of range"))?;
@@ -957,7 +957,7 @@ fn handshake(
         acceptor,
         initiator_nonce: vh.nonce,
         acceptor_nonce: nonce,
-        // SEAM-13 §3.14: our own SO_PEERCRED values over the exact bound socket path
+        // SEAM-13 INV-ID-55: our own SO_PEERCRED values over the exact bound socket path (§3.14)
         transport_binding: peer_binding::unix_transport_binding(
             &ctx.socket_path,
             ctx.uid,
@@ -1014,12 +1014,12 @@ fn handshake(
             features_supported: Some(ours.offer.supported().into()),
             features_required: Some(ours.offer.required().into()),
             role: u32::from(STORAGE_ROLE),
-            // SEAM-11 OD-TOP-25: no instance registry yet; a random InstanceId at generation 1 per process (bed)
+            // SEAM-11 OD-TOP-02: no instance registry yet; a random 16-byte InstanceId at generation 1 per process (bed)
             instance: Some(proto::InstanceRef {
                 instance_id: ctx.instance_id.to_vec(),
                 generation: 1,
             }),
-            // SEAM-11 OD-TOP-25: topology generation 1 in the bed, as the lb sends
+            // SEAM-11 OD-TOP-04: no cluster topology counter yet; generation 1 in the bed, as the lb sends
             topology: Some(proto::Topology {
                 site: t.site.clone(),
                 rack: t.rack.clone(),
@@ -1032,7 +1032,7 @@ fn handshake(
             max_frame_body: ours.limits.max_frame_body,
             max_streams: ours.limits.max_streams,
             initial_event_credits: ours.limits.initial_event_credits,
-            payload_transports: vec![1], // SEAM-09 TransportKind::LocalIpc (0x01), the local owned relay
+            payload_transports: vec![1], // TransportKind::LocalIpc (0x01, SEAM-09), the local owned relay
             nonce: nonce.to_vec(),
             channel_binding_proof: proof,
             trust_bundle_generation: BED_TRUST_BUNDLE_GENERATION,
@@ -1086,7 +1086,7 @@ fn handshake(
     let finish = match finish {
         Ok(f) => f,
         Err(hello::HelloError::MissingProof | hello::HelloError::ProofLength) => {
-            // SEAM-08 §3.6 rule 15: a missing, empty or oversized proof is ID_KEY_POSSESSION_FAILED
+            // SEAM-08 INV-RPC-18: a missing, empty or oversized proof is ID_KEY_POSSESSION_FAILED (§3.6 rule 15)
             conn.refuse(id_refusal(IdCode::KeyPossessionFailed), "lb proof");
             return None;
         }
@@ -1096,7 +1096,7 @@ fn handshake(
         }
     };
     let lb_fields = TranscriptFields {
-        // SEAM-13 §3.14: the lb's own credentials as the kernel reports them, over the same path
+        // SEAM-13 INV-ID-57: the lb's own credentials as the kernel reports them, over the same path (§3.14)
         transport_binding: peer_binding::unix_transport_binding(
             &ctx.socket_path,
             cred.uid,
