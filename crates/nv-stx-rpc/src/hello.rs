@@ -524,7 +524,8 @@ fn validate_hello_ack_fields(
         let key_ref = <[u8; PERMIT_KEY_REF_LEN]>::try_from(a.permit_key_ref.as_slice())
             .map_err(|_| HelloError::PermitKey)?;
         let generation = NonZeroU64::new(a.permit_key_generation).ok_or(HelloError::PermitKey)?;
-        // The key bytes go straight into the zeroizing PermitKey: no [u8; 16] copy on the stack.
+        // The key bytes go straight into the zeroizing PermitKey: no key copy on the stack, and any length but
+        // PERMIT_KEY_LEN (32; a 0.6-length 16-byte key included) is refused.
         Some(
             PermitKey::from_slices(&key_ref, generation, &a.permit_key)
                 .ok_or(HelloError::PermitKey)?,
