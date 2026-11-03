@@ -13,12 +13,16 @@ libc = { workspace = true }
 [build-dependencies]
 cc = { workspace = true }
 
+[dev-dependencies]
+# CT-EXT-86 reads the provider ABI layout golden (schemas/ffi/ext-provider-abi.v1.layout.json); test code only.
+serde_json = { workspace = true }
+
 [lints]
 workspace = true
 
 [package.metadata.nv-stx]
 seams-owned    = ["SEAM-10"]
-seams-consumed = ["SEAM-01", "SEAM-02", "SEAM-18", "SEAM-20"]
+seams-consumed = ["SEAM-01", "SEAM-02", "SEAM-16", "SEAM-18", "SEAM-20"]
 layer          = "native"
 role           = "library"
 unsafe-policy  = "native"

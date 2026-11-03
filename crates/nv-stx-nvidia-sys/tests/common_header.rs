@@ -1,7 +1,8 @@
 //! WP-M0-15 T5-08 precursor (SEAM-10 0.7 §3.3; F47 part 1): the shared convention header `native/include/nvstx_common.h`
 //! and the shim header compile together in one strict C11 and one C++17 translation unit (built by `build.rs`), and the
 //! shared layouts and the new `NVSTX_E_PANIC` hold in both. Each unit returns how many checks it ran, so a unit that
-//! ran none is NO DATA and fails here, never a pass. The SEAM-16 provider header joins the units in F47 part 2.
+//! ran none is NO DATA and fails here, never a pass. Since SEAM-16 0.16 (F47 part 2) the SEAM-16 provider header
+//! `schemas/ffi/ext-provider-abi.v1.h` shares both units, and CT-EXT-86 checks its layout against its golden.
 // SEAM-01 INV-WS-05: a test target of nv-stx-nvidia-sys, whose every module is allowlisted
 // (schemas/workspace/unsafe-allowlist.toml); the unsafe here calls the two units' check functions only.
 #![allow(unsafe_code)]

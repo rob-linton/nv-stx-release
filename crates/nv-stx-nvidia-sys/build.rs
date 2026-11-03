@@ -17,14 +17,19 @@ fn main() {
         .flag_if_supported("-std=c11")
         .warnings(true)
         .compile("nvstx_layout_probe");
-    // T5-08 precursor (WP-M0-15 F47): both headers in one strict C11 and one C++17 unit (tests/common_header.rs)
+    // T5-08 precursor (WP-M0-15 F47): the shim, shared and provider headers in one strict C11 and one C++17 unit
+    // (tests/common_header.rs, tests/ct_ext_86_provider_abi_layout.rs). The provider header is SEAM-16's
+    // (schemas/ffi/ext-provider-abi.v1.h, since SEAM-16 0.16); this crate only compiles it into the test units.
+    let provider_dir = "../../schemas/ffi";
     let c11 = "../../native/nvidia-shim/tests/common_header_c11.c";
     let cxx17 = "../../native/nvidia-shim/tests/common_header_cxx17.cpp";
     println!("cargo:rerun-if-changed={c11}");
     println!("cargo:rerun-if-changed={cxx17}");
+    println!("cargo:rerun-if-changed={provider_dir}/ext-provider-abi.v1.h");
     cc::Build::new()
         .file(c11)
         .include(header_dir)
+        .include(provider_dir)
         .flag("-std=c11")
         .flag("-pedantic")
         .warnings(true)
@@ -34,6 +39,7 @@ fn main() {
         .cpp(true)
         .file(cxx17)
         .include(header_dir)
+        .include(provider_dir)
         .flag("-std=c++17")
         .warnings(true)
         .warnings_into_errors(true)
