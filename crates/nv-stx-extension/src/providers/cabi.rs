@@ -102,6 +102,18 @@ pub const LEAK_CAP_BYTES: u64 = 64 * 1024 * 1024;
 /// Per family: (batches, bytes) leaked by fail-stops in this process.
 static LEAKS: Mutex<BTreeMap<String, (u64, u64)>> = Mutex::new(BTreeMap::new());
 
+/// Set once any family reaches the cap, so a batch's check is one load until then (the data path's fast path).
+static ANY_CAPPED: AtomicBool = AtomicBool::new(false);
+
+/// Whether `family` has reached the leak cap.
+fn capped(family: &str) -> Option<(u64, u64)> {
+    if !ANY_CAPPED.load(Ordering::Acquire) {
+        return None;
+    }
+    let (batches, bytes) = leaked(family);
+    (batches >= LEAK_CAP_BATCHES || bytes >= LEAK_CAP_BYTES).then_some((batches, bytes))
+}
+
 fn leaks() -> MutexGuard<'static, BTreeMap<String, (u64, u64)>> {
     // the tally is plain counters, consistent after any panic, so a poisoned lock is still safe to read and update
     LEAKS.lock().unwrap_or_else(PoisonError::into_inner)
@@ -403,6 +415,10 @@ impl CAbiModule {
         if self.is_fail_stopped() {
             return back(CAbiError::FailStopped, batch);
         }
+        // a family that reached the leak cap is disabled for its loaded modules too, not only for new loads
+        if let Some((batches, bytes)) = capped(&self.family) {
+            return back(CAbiError::LeakCap { batches, bytes }, batch);
+        }
         let (Some(submit), Some(poll), Some(cancel)) =
             (self.table.submit_batch, self.table.poll, self.table.cancel)
         else {
@@ -524,15 +540,17 @@ impl CAbiModule {
     /// descriptor allocation that its own drop could free.
     fn fail_stop(&mut self, batch: LentBatch) -> LentError {
         self.fail_stopped.store(true, Ordering::Release);
-        let desc_bytes = (self.in_desc.capacity() + self.out_desc.capacity())
-            * std::mem::size_of::<ProviderBuf>();
-        let buf_bytes: usize = batch
-            .inputs
+        // the byte count comes from the module's own descriptors of this batch, never through the lent buffers, which
+        // the provider may still be using
+        let desc_bytes = ((self.in_desc.capacity() + self.out_desc.capacity())
+            * std::mem::size_of::<ProviderBuf>()) as u64;
+        let buf_bytes: u64 = self
+            .in_desc
             .iter()
-            .chain(&batch.outputs)
-            .map(|b| b.len())
-            .sum();
-        let leaked_bytes = (buf_bytes + desc_bytes) as u64;
+            .chain(&self.out_desc)
+            .map(|d| d.len)
+            .fold(0u64, u64::saturating_add);
+        let leaked_bytes = buf_bytes.saturating_add(desc_bytes);
         let (family_batches, family_bytes) = {
             let mut tally = leaks();
             let e = tally.entry(self.family.clone()).or_insert((0, 0));
@@ -540,6 +558,9 @@ impl CAbiModule {
             e.1 = e.1.saturating_add(leaked_bytes);
             *e
         };
+        if family_batches >= LEAK_CAP_BATCHES || family_bytes >= LEAK_CAP_BYTES {
+            ANY_CAPPED.store(true, Ordering::Release);
+        }
         tracing::error!(
             family = %self.family,
             leaked_bytes,

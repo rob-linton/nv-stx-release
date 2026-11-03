@@ -55,7 +55,8 @@ fn copy(i: u64) -> (PathBuf, [u8; 32]) {
 }
 
 /// DENY: after `LEAK_CAP_BATCHES` fail-stops of one family, the next load of that family is refused with `LeakCap`
-/// before anything is read or loaded, and the tally reports the leaked batches and bytes. PRESERVE: every load below the
+/// before anything is read or loaded, the tally reports the leaked batches and bytes, and a module of the family loaded
+/// before the cap is refused its next batch too (the batch returned untouched). PRESERVE: every load below the
 /// cap succeeds and its module answers a batch before it is made to fail-stop; the tally grows by exactly one batch per
 /// fail-stop, so the cap trips on the count it claims.
 #[test]
@@ -66,6 +67,18 @@ fn ct_ext_96_the_leak_cap_disables_a_family_that_keeps_fail_stopping() {
         "harness: a fresh process starts with no leaks"
     );
     let mut paths = Vec::new();
+    // a module of the family loaded before the cap, which never fail-stops itself
+    let (kp, kd) = copy(1000);
+    let mut keeper = CAbiModule::load(&File::open(&kp).unwrap(), &kd, XOR, b"").expect("keeper");
+    let small = || LentBatch {
+        inputs: vec![Box::from(&b"ok"[..])],
+        outputs: vec![vec![0u8; 2].into_boxed_slice()],
+    };
+    assert!(
+        keeper.run_batch_lent(small(), T).is_ok(),
+        "PRESERVE: the keeper answers below the cap"
+    );
+    paths.push(kp);
     for i in 0..LEAK_CAP_BATCHES {
         let (path, digest) = copy(i);
         let mut m = CAbiModule::load(&File::open(&path).unwrap(), &digest, XOR, b"")
@@ -102,6 +115,21 @@ fn ct_ext_96_the_leak_cap_disables_a_family_that_keeps_fail_stopping() {
     assert_eq!(e, CAbiError::LeakCap { batches, bytes });
     assert_eq!(batches, LEAK_CAP_BATCHES);
     assert_eq!(e.code_name(), "EXT_PROVIDER_UNAVAILABLE");
+    // DENY: the cap disables the family's already-loaded modules too; the keeper's batch comes back untouched
+    let b = small();
+    let addr = b.outputs[0].as_ptr() as usize;
+    let e = keeper.run_batch_lent(b, T).unwrap_err();
+    assert_eq!(e.error, CAbiError::LeakCap { batches, bytes });
+    let back = e
+        .returned
+        .expect("nothing was submitted, so the batch comes back");
+    assert_eq!(back.outputs[0].as_ptr() as usize, addr);
+    assert_eq!(
+        &back.outputs[0][..],
+        &[0u8, 0][..],
+        "the provider never saw it"
+    );
+    drop(keeper);
     paths.push(path);
     for p in paths {
         let _ = std::fs::remove_file(p);
