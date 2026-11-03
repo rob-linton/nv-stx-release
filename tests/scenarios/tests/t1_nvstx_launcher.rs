@@ -41,6 +41,8 @@ else:
 open(os.path.join(run, name + ".argv"), "w").write("\n".join(a))
 def note(line):
     open(os.path.join(run, "order.log"), "a").write(line + "\n")
+    if os.environ.get("STUB_ORDER_LOG"):  # a copy outside the run dir, for callers that delete it (precheck)
+        open(os.environ["STUB_ORDER_LOG"], "a").write(line + "\n")
 # STUB_EXIT=<name>:<code>: exit before READY, as a binary refusing its argv (64) or config (78), or the P5-3a lb (0)
 if os.environ.get("STUB_EXIT", "").startswith(name + ":"):
     note("exit " + name)
@@ -586,6 +588,7 @@ fn precheck_local_start_is_green_only_when_both_binaries_report_ready() {
     let t1 = PathBuf::from(env!("CARGO_MANIFEST_DIR"))
         .join("../../tests/benchmarks/d36-raw-s3/t1/bed/t1_bed.py");
     let cfg = d.join("cfg.json");
+    let order = d.join("order.log");
     let row = |extra: serde_json::Value, env: &[(&str, &str)]| {
         let mut c = serde_json::json!({
             "hosts": {"storage": {"alias": "s"}, "client": {"alias": "c"}}, "outbox": d.display().to_string(),
@@ -604,11 +607,21 @@ fn precheck_local_start_is_green_only_when_both_binaries_report_ready() {
             .arg(&t1)
             .args(["precheck", "--mode", "bed", "--config"])
             .arg(&cfg)
-            .env("TMPDIR", &tmp);
+            .env("TMPDIR", &tmp)
+            .env("STUB_ORDER_LOG", &order);
+        let _ = std::fs::remove_file(&order);
         for (k, v) in env {
             p.env(k, v);
         }
         let o = p.output().unwrap();
+        // no stub outlives the case: every process that started was stopped (an early exit never started)
+        let log = std::fs::read_to_string(&order).unwrap_or_default();
+        for name in log.lines().filter_map(|l| l.strip_prefix("start ")) {
+            assert!(
+                log.lines().any(|l| l == format!("stop {name}")),
+                "{name} started and was never stopped: {log}"
+            );
+        }
         let doc: serde_json::Value = serde_json::from_slice(&o.stdout).unwrap();
         let r = doc["checks"]
             .as_array()
