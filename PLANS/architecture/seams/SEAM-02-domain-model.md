@@ -3,7 +3,7 @@
 | Field | Value |
 |---|---|
 | Seam ID / slug / code | SEAM-02 / domain-model / DM |
-| Version | 0.23 (draft for M0 freeze) |
+| Version | 0.24 (draft for M0 freeze) |
 | Status | Draft: [ARCH] items are architecture decisions; [PROPOSED] items need M0 review |
 | Date | 3 November 2026 |
 | Guarding skill | `.claude/skills/nv-stx-seam-domain-model/SKILL.md` |
@@ -1251,26 +1251,33 @@ of a bucket for one request. SEAM-03 §3.16 returns it in `PolicyStateAnswer.buc
   - A `BucketContext` is therefore 70 bytes (nothing selected, no encryption) to 210 bytes (everything selected,
     encrypted).
 
-Field table (sizes are for the canonical binary encoding of §3.16):
+Field table (sizes are for the canonical binary encoding of §3.16, as the `ContextClaim` carries each field (0.24);
+an optional field adds its 1-byte presence flag):
 
 | Field | Type | Bytes | Required | Source of truth |
 |---|---|---|---|---|
 | `request_id` | `RequestId` | 16 | yes | Receiving service |
 | `issuer` | `ServiceInstanceRef` | 16 + 2 | yes | Minting kernel |
 | `scope` | `NamespaceScope` | 32 | yes | Endpoint registry + credential binding (NET, AUZ) |
-| `endpoint` | `EndpointId` + `EndpointGeneration` | 16 + 8 | yes for S3; management uses the target namespace's resolution | NET |
+| `endpoint` | `Option<EndpointBinding>` | 1 + (16 + 8) | yes for S3; management uses the target namespace's resolution | NET |
 | `profile` | `NamespaceProfileId` + `ProfileVersion` + `TrustClass` | 16 + 8 + 2 | yes | MD (profile record) |
 | `policy_generation` | u64 | 8 | yes | MD / AUZ |
 | `storage_format` | u16 | 2 | yes | PF |
-| `principal` | `PrincipalContext` | 16 + 2 + 18 + 24 + 18 (enums are 2-byte code + payload, §3.16) | yes | AUZ |
+| `principal` | `PrincipalContext` | 16 + 2 + (2 or 18) + 24 + 18 (enums are 2-byte code + payload, §3.16; `home` is 2 for `System`) | yes | AUZ |
 | `operation`, `access` | u16, u16 | 4 | yes | S3 / MGT |
-| `bucket` | `BucketContext` | 70-210 (0.10) | for bucket-scoped operations | MD |
-| `object` | `ObjectTarget` | 2 + key (≤ 1,024) + 16..80 | for object-scoped operations | Request, then resolver |
-| `authorized_range` | `ByteRange` | 16 | when ranged | AUZ decision |
-| `fencing` | `FencingRef` | 8 + optional | yes | LK / TOP |
+| `bucket` | `Option<BucketContext>` | 1 + (70-210) (0.10) | for bucket-scoped operations | MD |
+| `object` | `Option<ObjectTargetClaim>` | 1 + 2 + either `Unresolved`: key (2 + ≤ 1,024) + selector (2 or 18), or `Resolved`: 48 + key (2 + ≤ 1,024) + 16 + 8 + public (2 or 18) + 2 + manifest (1 or 17) + length (1 or 9) (0.24) | for object-scoped operations | Request, then resolver |
+| `authorized_range` | `Option<ByteRange>` | 1 + 16 | when ranged | AUZ decision |
+| `fencing` | `FencingRef` | 8 + writer (1 or 65) + placement (1 or 9) | yes | LK / TOP |
 | `admission` | `AdmissionRef` | 16 + 8 + 18 | yes | ID (nv-stx-verifier) |
-| `deadline` | remaining budget ms (u32) | 4 | yes | ERR |
-| `extensions` | `ExtensionContext` | ≤ 4,096 total [PROPOSED] | yes (may be empty) | Profile / future layer |
+| `deadline` | `nv_stx_errors::Deadline` | none: not in the claim (0.24). It is a process-local monotonic instant, and each hop derives its own from the SEAM-08 envelope's relative budget (SEAM-08 INV-RPC-27) | yes (in the context) | ERR |
+| `extensions` | `ExtensionContext` | 4 (count; only 0 in claim v1); ≤ 4,096 total once entries exist [PROPOSED] | yes (may be empty) | Profile / future layer |
+
+[PROPOSED] (0.24) The claim decoder checks structure only: codes, lengths, presence flags, non-zero IDs and generations,
+the object-needs-a-bucket rule and the resolved kind/manifest/length rule. Whether the claim's values are true (the
+resolved object lies in the claim's scope and bucket, the principal's home tenant is the scope's tenant, the
+generations and epoch are current, the issuer is the peer) is `revalidate`'s check against live authority, never the
+decoder's.
 
 [PROPOSED] The RequestContext never contains SigV4 secrets, root KMS credentials, raw database connections,
 unrestricted object URLs, key material, plaintext, ACL grants or raw RDMA descriptors. This extends to the
@@ -1328,6 +1335,47 @@ Bytes never become a `CapabilityBinding` or an `ObjectVersionIdentity`: neither 
 the same bytes yields `CapabilityBindingClaim`, the same fields as plain values, with the object as `ObjectIdentity`
 plus `InternalGenerationId`. A holder compares a claim with the binding its own kernel built for the request and
 never converts a claim into a binding or an identity; no `From`/`TryFrom` between them exists (CT-DM-35).
+
+[PROPOSED] (0.24, D36 X6) **`ContextClaim` v1 bytes.** `ContextClaim` is DM-CBE struct code `0x0202`. The struct
+header's schema version is the claim's `claim_version` (1; any other value is `UnsupportedSchema`), not a second
+field. The fields follow `RequestContext`'s declared order, each in its §3.16 form:
+
+1. `request_id`;
+2. `issuer`;
+3. `scope`;
+4. `endpoint` (`Option<EndpointBinding>`);
+5. `profile` (`NamespaceProfileRef`);
+6. `policy_generation`;
+7. `storage_format` (u16, SEAM-04's value carried unchanged);
+8. `principal` (`PrincipalContext`);
+9. `operation`;
+10. `access` (`AccessClass`);
+11. `bucket` (`Option<BucketContext>`);
+12. `object` (`Option<ObjectTargetClaim>`);
+13. `authorized_range` (`Option<ByteRange>`);
+14. `fencing` (`FencingRef`);
+15. `admission`;
+16. `extensions`.
+
+The claim **never carries `deadline`**. That is a process-local monotonic instant: the receiver derives its own from
+the SEAM-08 envelope's relative budget, and no absolute time crosses the wire (SEAM-08 INV-RPC-27).
+
+Decoding yields only plain values: `ContextClaim`, whose `object` is an `ObjectTargetClaim`, whose `Resolved` arm
+is a `ResolvedVersionClaim` (the `ObjectIdentity`, the `InternalGenerationId`, `seq`, `public`, `kind`, `manifest`,
+`logical_length`). Bytes never become a `RequestContext`, `ResolvedVersion` or `ObjectVersionIdentity`, and no
+`From`/`TryFrom` links a claim to a context (INV-DM-32). `RequestContext::to_claim` is total.
+
+The decoder refuses:
+- an object without a bucket (`ScopeMismatch`, as `mint` does);
+- a `Resolved` target whose kind, manifest and length disagree (`MalformedEncoding`, as `ResolvedVersion::new` does);
+- an enum code `0x0000` or any unlisted code (INV-DM-42);
+- a trailing byte;
+- any extension entry, since this version carries none, so an unknown critical extension is never skipped
+  (INV-DM-10).
+
+Check (c) of `revalidate` is therefore a decode refusal. The enum codes this version assigns are in the §3.16 rows:
+`TrustClass`, `PrincipalKind`, `PrincipalHome`, `AccessClass` and `ObjectTargetClaim`. CT-DM-13 holds the vectors,
+and the oracle is `tools/fixture-ref/dm_context_claim.py`.
 
 `ExtensionContext` (reserved authenticated extension context, [ARCH] CONF §1.3 L74):
 
@@ -1549,6 +1597,19 @@ TiKV key encoding (order-preserving, MD) and **not** the RPC wire framing (SEAM-
 | `ExtensionContext` | 4-byte entry count. In this version the type holds no entries, so only a count of 0 decodes and any entry is refused (`MalformedEncoding`); entries, their key rule and the 4,096-byte bound arrive with the context encoding, so nothing is ever carried outside a MAC (0.22) |
 | `ObjectVersionIdentity` | `BucketScope` (48) then the key as `ObjectKey` then `generation` (16); no struct header. **Encode only:** no decoder exists (INV-DM-32; 0.22) |
 | `CapabilityBinding`, `CapabilityBindingClaim` | struct code `0x0201`, version 1, then `version` (the `ObjectVersionIdentity` form), `range` as `ByteRange`, `operation` u16, `worker` as `ServiceInstanceRef`, `fence` as `Option<FencingCounter>`, `provider_profile` u64, `binding` as `Option` of `BindingId` (16) then `BindingGeneration` u64, `policy` u64. `CapabilityBinding` encodes only; the decoder yields `CapabilityBindingClaim`, whose encoding is byte-identical (§3.13; 0.22) |
+| `ContextClaim` | struct code `0x0202`, version 1 (= `claim_version`), then the 16 fields of §3.13 (0.24) in order: `request_id` (16), `issuer` as `ServiceInstanceRef`, `scope` as `NamespaceScope`, `endpoint` as `Option<EndpointBinding>`, `profile` as `NamespaceProfileRef`, `policy_generation` u64, `storage_format` u16, `principal` as `PrincipalContext`, `operation` u16, `access` as `AccessClass`, `bucket` as `Option<BucketContext>`, `object` as `Option<ObjectTargetClaim>`, `authorized_range` as `Option<ByteRange>`, `fencing` as `FencingRef`, `admission` as `AdmissionRef`, `extensions` as `ExtensionContext`. No `deadline`. Decoding yields only the claim (§3.13; 0.24) |
+| `EndpointBinding` | `endpoint` (16) then `generation` u64; no struct header (0.24) |
+| `TrustClass` | u16: `0x0001` `trusted-infrastructure`, `0x0002` `confidential-namespace`; any other value refused (0.24). The code carries the class; whether a build admits it is INV-DM-11's rule, not the decoder's |
+| `NamespaceProfileRef` | `profile_id` (16), `profile_version` u64, `trust_class` as `TrustClass`; no struct header (0.24) |
+| `PrincipalKind` | u16: `0x0001` `LocalUser`, `0x0002` `ServiceAccount`, `0x0003` `MappedExternal`, `0x0004` `ServiceIdentity`, `0x0005` `NodeMaintenance`; any other value refused (0.24) |
+| `PrincipalHome` | u16 variant: `0x0001` `System` (no payload), `0x0002` `Tenant` then `TenantId` (16); any other value refused. A namespace is not encodable (INV-DM-30; 0.24) |
+| `AuthorityScope` | u16 §3.6 wire value (`1` `Node`, `2` `Cluster`, `3` `Console`), then that ID (16); any other value refused (0.24) |
+| `PrincipalContext` | `principal` (16), `kind` as `PrincipalKind`, `home` as `PrincipalHome`, `credential` as `CredentialRef` (24), `authority` as `AuthorityScope`; no struct header (0.24) |
+| `AccessClass` | u16: `0x0001` `Read`, `0x0002` `Write`, `0x0003` `Delete`, `0x0004` `List`, `0x0005` `Admin`, `0x0006` `LockControl`; any other value refused (0.24) |
+| `ObjectTargetClaim` | u16 variant: `0x0001` `Unresolved` then `key` as `ObjectKey` and `selector` as `PublicVersionSelector`; `0x0002` `Resolved` then `ResolvedVersionClaim`; any other value refused (0.24) |
+| `ResolvedVersionClaim` | `object` as `ObjectIdentity`, `generation` (16), `seq` as `VersionSeq`, `public` as `PublicVersionId`, `kind` as `VersionKind`, `manifest` as `Option<ManifestId>`, `logical_length` as `Option<LogicalLength>`. A delete marker has neither manifest nor length and an object version has both; anything else is refused (0.24) |
+| `WriterFenceRef` | `identity_digest` (32), `fencing_counter` u64, `session` (16), `namespace_epoch` u64; no struct header (0.24) |
+| `FencingRef` | `namespace_epoch` u64, `writer` as `Option<WriterFenceRef>`, `placement` as `Option<PlacementGeneration>`; no struct header (0.24) |
 | `Option<T>` | `0x00`, or `0x01` followed by `T`; any other tag ⇒ reject |
 | enum | 2-byte variant code + payload |
 | set, map | 4-byte count + entries sorted by their own DM-CBE bytes, duplicates ⇒ reject; a count that the remaining bytes cannot hold ⇒ reject before any allocation |
@@ -1680,7 +1741,8 @@ Recorded assignments:
 | Code(s) | Owner | Struct | Status |
 |---|---|---|---|
 | `0x0201` | SEAM-02 | `CapabilityBinding v1` (and its decoded form `CapabilityBindingClaim`; §3.13, 0.22) | assigned |
-| `0x0202`-`0x02FF` | SEAM-02 | DM structs (profile records, `ContextClaim`, lifecycle record, `WriterFenceRef`, and the §3.7a `ResourceOwnerRef`, `ResourceId`, `ClockQualityObservation`, `EvidenceProvenance`); individual codes assigned at the M0 freeze | reserved |
+| `0x0202` | SEAM-02 | `ContextClaim v1` (§3.13, 0.24) | assigned |
+| `0x0203`-`0x02FF` | SEAM-02 | DM structs (profile records, lifecycle record, `WriterFenceRef`, and the §3.7a `ResourceOwnerRef`, `ResourceId`, `ClockQualityObservation`, `EvidenceProvenance`); individual codes assigned at the M0 freeze | reserved |
 | `0x1401`-`0x14FF` | SEAM-14 | `CapHeader`, `CapBody` of the scoped capability token, MAC input `"NXCAP1" ‖ DM-CBE(header) ‖ DM-CBE(body)` (SEAM-14 §3.15); individual codes assigned in SEAM-14 | reserved |
 | `0x1501` | SEAM-15 | `KeyRef v1` (SEAM-15 §3.3; moved from `0x0060`, which is the `KeyId` ID-kind code, not a struct code) | assigned |
 | `0x1502` | SEAM-15 | `KeyTransportReport v1` (SEAM-15 §3.19, 0.3; hashed for SEAM-22 `LeaseRecord.transport_digest`) | assigned |
@@ -1787,7 +1849,7 @@ serde = { version = "<pinned by SEAM-01>", optional = true, default-features = f
 | INV-DM-29 | Restore and DR promotion issue a new `NamespaceEpoch` and never reactivate old credentials or writer ownership | [ARCH] (MVP §6 L466; §7 L572) | CT-DM-17 |
 | INV-DM-30 | Users and service accounts are principals and accounting dimensions, never a containment parent between namespace and bucket | [ARCH] (MVP §6 L456; ADMIN §6 L206) | CT-DM-23 |
 | INV-DM-31 | Authenticated extension context exists in profile, context and record formats from the first implementation | [ARCH] (CONF §1.3 L74; MVP §4 L339) | CT-DM-10 |
-| INV-DM-32 | Only `nv-stx-kernel` constructs `RequestContext`, `ResolvedVersion`, `ObjectVersionIdentity` or (0.22) `CapabilityBinding` (feature `mint-context`, and the kernel-only constructors behind `mint-ids`), and no decoder yields `ObjectVersionIdentity` or `CapabilityBinding` from bytes (decoded bindings are `CapabilityBindingClaim`s); authority-issued IDs are drawn only inside the OD-DM-17 per-kind allowlist (kernel: every kind; `services/nv-stx-verifier`: 0x0019 and 0x00E0-0x00E7; `services/nv-stx-console`: 0x0016, 0x0017, 0x001D, 0x00C0-0x00CF and 0x00E8; `nv-stx-metadata`, CP-019 and every provider: none), enforced by SEAM-01 `layers.toml` `[mint]`/`[mint.kinds]`; SEAM-03 returns unminted `VersionRecordView` values that the kernel mints after the ownership check; RPC-received contexts are claims that must be re-validated | [PROPOSED] (enforces MVP §4 L333; MKT §4 L155; IDs come from authority, MKT §9 L281); same OD and default as SEAM-01 INV-WS-40 and CT-WS-23 (OD-DM-17) | CT-DM-12, CT-DM-13 |
+| INV-DM-32 | Only `nv-stx-kernel` constructs `RequestContext`, `ResolvedVersion`, `ObjectVersionIdentity` or (0.22) `CapabilityBinding` (feature `mint-context`, and the kernel-only constructors behind `mint-ids`), and no decoder yields `ObjectVersionIdentity` or `CapabilityBinding` from bytes (decoded bindings are `CapabilityBindingClaim`s), nor (0.24) a `RequestContext` or `ResolvedVersion` (decoded contexts are `ContextClaim`s, decoded resolved versions `ResolvedVersionClaim`s); authority-issued IDs are drawn only inside the OD-DM-17 per-kind allowlist (kernel: every kind; `services/nv-stx-verifier`: 0x0019 and 0x00E0-0x00E7; `services/nv-stx-console`: 0x0016, 0x0017, 0x001D, 0x00C0-0x00CF and 0x00E8; `nv-stx-metadata`, CP-019 and every provider: none), enforced by SEAM-01 `layers.toml` `[mint]`/`[mint.kinds]`; SEAM-03 returns unminted `VersionRecordView` values that the kernel mints after the ownership check; RPC-received contexts are claims that must be re-validated | [PROPOSED] (enforces MVP §4 L333; MKT §4 L155; IDs come from authority, MKT §9 L281); same OD and default as SEAM-01 INV-WS-40 and CT-WS-23 (OD-DM-17) | CT-DM-12, CT-DM-13 |
 | INV-DM-33 | No DM operation combines identities from two namespaces; native cross-namespace copy/clone/reference is unrepresentable | [ARCH] (MVP §6 L450; §18 L1300; CONF §15.3 L633; COV §6 L164) | CT-DM-18 |
 | INV-DM-34 | Request IDs, transfer IDs, object keys, chunk IDs and upload IDs are never metric labels; DM types do not implement conversion into TEL's label type | [ARCH] (MVP §16 L1129, L1137) + [PROPOSED] enforcement | CT-DM-24 |
 | INV-DM-35 | `a`, `a/` and `a/b` are distinct folder prefixes; folder descriptors are separate namespace entities | [ARCH] (MVP §13 L985) | CT-DM-04 |
@@ -2026,7 +2088,11 @@ row); the DM-specific items mapped onto each stage are [PROPOSED].
 | CT-DM-10 | Profile registry: `confidential-namespace` ⇒ `ProfileNotImplemented` in every baseline build; unknown profile ID ⇒ `UnknownProfile`; implemented-but-not-admitted ⇒ `ProfileNotAdmitted`; no fallback path returns a weaker profile | unit |
 | CT-DM-11 | Trust class and `profile_id` immutable; downgrade-class change without `allow_downgrade_class` rejected; confidential profile accepts tightening only (fixture for future layer) | unit |
 | CT-DM-12 | `RequestContext`, `ResolvedVersion`, `ObjectVersionIdentity`, `CapabilityBinding` (0.22) and `TypedId::generate` are not constructible without features `mint-context` / `mint-ids` (trybuild compile-fail in `nv-stx-plugin-sdk`, `nv-stx-s3`, `nv-stx-extension`, `nv-stx-metadata`); SEAM-01 lint (CT-WS-23) fails if any crate other than `nv-stx-kernel` enables `mint-context`, if any crate outside the OD-DM-17 allowlist (kernel, `services/nv-stx-verifier`, `services/nv-stx-console`) enables `mint-ids`, or if the verifier or console calls `TypedId::generate` for a kind outside its `[mint.kinds]` entry or calls a `ResolvedVersion`/`ObjectVersionIdentity` constructor | unit (compile-fail, static) |
-| CT-DM-13 | `ContextClaim` re-validation: peer ≠ issuer, stale policy/bucket/pipeline generation, stale epoch, widened range, and a stale pooled request context reused for another request or namespace (CONF §13.2 L499) ⇒ rejected; `narrowed()` cannot widen | unit + real-card (local IPC) + multi-card (remote) |
+| CT-DM-13 | `ContextClaim` re-validation: peer ≠ issuer, stale policy/bucket/pipeline generation, stale epoch, widened range, and a stale pooled request context reused for another request or namespace (CONF §13.2 L499) ⇒ rejected; `narrowed()` cannot widen. **Encoding half (0.24):**
+- **Vectors.** `crates/nv-stx-types/tests/vectors/context-claim-v1.txt` comes from the independent oracle `tools/fixture-ref/dm_context_claim.py`, written from this document's §3.13 and §3.16 text alone.
+- **PRESERVE:** a minimal claim, a full claim (every option present, a `Resolved` target, a writer fence, a tenant home, console authority) and an `Unresolved` claim with selector `Id` each round-trip byte for byte. A minted context's `to_claim` round-trips. Two contexts that differ only in `deadline` give byte-identical claims.
+- **DENY:** schema version 2; another struct code; truncation at every field boundary; a trailing byte; a zero request ID; `0x0000` and an unlisted code for each enum of 0.24; an extension count of 1; a presence byte 2; an object without a bucket; a `Resolved` delete marker with a manifest. Each is refused.
+- **Falsification:** encoding `access` before `operation` fails the vectors | unit + real-card (local IPC) + multi-card (remote) |
 | CT-DM-14 | Scoped tokens: replay of continuation token, object ref, lock token, restore handle, cursor and catalog snapshot cursor in another namespace, bucket or authority scope (node vs cluster; a console-issued token replayed on a node or cluster endpoint, and a node- or cluster-issued token presented to the console) ⇒ uniform `TokenInvalid` with no disclosure; `authority_scope` 0 or above 3 rejected; expired and stale scope generation rejected; text form with any prefix or padding rejected | unit + real-card |
 | CT-DM-15 | Limits: 10,000 vs 10,001 parts; 5 MiB minimum part (not final); 5 GiB maximum part; 50,000 GiB object total; offset + length overflow ⇒ `LengthOverflow` | unit + property |
 | CT-DM-16 | Generations: `next()` from `u64::MAX` ⇒ `GenerationOverflow`; cross-kind comparison does not compile; JSON is a decimal string; numeric JSON rejected | unit + compile-fail |
@@ -2330,3 +2396,4 @@ Registries are append-only: never renumber ID kinds, representation codes, struc
 | 0.21 | 3 November 2026 | `DeploymentRole` home (drafted by lane nv-stx8 at the SEAM-11 owner nv-stx3's request; numbered 0.21 after #448 (0.19) and #450 (0.20) merged; XO order of 3 November 2026; D36 WP-D0-16 P4 prerequisite; HELD; reviewers nv-stx (SEAM-02 owner) and nv-stx3 (SEAM-11 owner)). §3.7 declares SEAM-11's `DeploymentRole`: `#[non_exhaustive]`, `#[repr(u8)]`, codes 1-11, with SEAM-11 §3.8 owning the meaning, codes and text forms. It is declared in L0 because L2 `nv-stx-net` needs it and cannot depend on `nv-stx-topology`, which already depends on `nv-stx-net`. §3.18 `topology` module row; §11 SEAM-11 row. No ID kind, encoding, INV, CT or OD changed (SEAM-11 0.5 adds INV-TOP-51 and CT-TOP-56). `SEAM_VERSION` 0.21 in `nv-stx-types` and `nv-stx-dcbor`; the `schemas/records/dm/*` and `schemas/errors/dm.v1.toml` headers at 0.21 |
 | 0.22 | 3 November 2026 | D36 D4a, the DM half of the SEAM-14 scoped capability (lane nv-stx7, routed by the XO on 3 November 2026; HELD; reviewer nv-stx, the SEAM-02 owner, whose two asks are in this change; consumer nv-stx8 through D4b). §3.13: `CapabilityBinding` is kernel-built (`new` behind `mint-ids`, a `check-layers` kernel-only constructor) and has no decoder; the decoder yields `CapabilityBindingClaim` (plain values), which a holder compares and never converts. §3.16: DM-CBE rows for `ServiceInstanceRef`, `InstanceRef`, `AdmissionRef`, `OperationCode`, `ExtensionContext` (count 0 only in this version), `ObjectVersionIdentity` (encode only) and `CapabilityBinding`/`CapabilityBindingClaim`. §3.16a: the first individual DM struct code, `0x0201` `CapabilityBinding v1`; the reserved row narrows to `0x0202`-`0x02FF`. INV-DM-32 and CT-DM-12 name `CapabilityBinding`. **Added:** CT-DM-35 (oracle `tools/fixture-ref/dm_capability_binding_ref.py`). No ID kind, existing encoding, OD or [ARCH] statement changed. `SEAM_VERSION` 0.22 in `nv-stx-types` and `nv-stx-dcbor`; DM schema headers at 0.22 |
 | 0.23 | 3 November 2026 | The kernel issues 0x00D6 `ScopedCapabilityId` (lane nv-stx7; XO ruling of 3 November 2026: for a `Dispatch` the nv-stx-lb kernel draws the ID through the kernel minter when it authorizes, SEAM-14 0.12 §3.15; HELD; reviewer nv-stx, kernel and SEAM-02 owner). §3.2 gains a single-kind row for 0x00D6 whose "Issued by" names the kernel, so the kernel minter's oracle (`nv-stx-kernel::ids`, which reads single-kind rows only) sees it; SEAM-14 still allocates and specifies the kind, and the AUZ range row keeps naming it (CT-DM-26 requires the mention for another seam's code). `nv-stx-kernel::ids::mint` gains `ScopedCapabilityKind` (21 kernel-issued kinds). No new ID kind, prefix, encoding, mint grant, INV, CT or OD. `SEAM_VERSION` 0.23 in `nv-stx-types` and `nv-stx-dcbor`; DM schema headers at 0.23 |
+| 0.24 | 3 November 2026 | D36 X6 (lane nv-stx, owner), stacked on 0.23 (#510), in the SEAM-02 queue order the XO set (#498 at 0.22, #510 at 0.23, this at 0.24). **§3.13:** the `ContextClaim` v1 bytes. Struct code `0x0202` (§3.16a, `struct-codes.v1.json`); the schema version is `claim_version` 1; the 16 fields follow `RequestContext` order; there is no `deadline` (the receiver uses the SEAM-08 envelope budget). Decoding yields only plain values (`ContextClaim`, `ObjectTargetClaim`, `ResolvedVersionClaim`), never a context, `ResolvedVersion` or `ObjectVersionIdentity` (the INV-DM-32 text is extended). An object without a bucket, an inconsistent `Resolved` target, any extension entry and every unlisted enum code are refused. **§3.16:** DM-CBE rows for `EndpointBinding`, `NamespaceProfileRef`, `PrincipalContext`, `WriterFenceRef`, `FencingRef`, `ResolvedVersionClaim`, and the enum codes this version assigns (`TrustClass`, `PrincipalKind`, `PrincipalHome`, `AuthorityScope`, `AccessClass`, `ObjectTargetClaim`). **CT-DM-13** gains its encoding half, with vectors from the independent oracle `tools/fixture-ref/dm_context_claim.py`. **CT-DM-26** (nv-stx7's F3 in the #510 review): the checks for another seam's kind (the `prefix`, the `0x.... `Name`` pair, the retired row) now search only §3.2, so a changelog mention no longer satisfies them. No existing encoding, code, ID kind, INV or OD changed. `SEAM_VERSION` 0.24 in `nv-stx-types` and `nv-stx-dcbor`; DM schema headers at 0.24 |

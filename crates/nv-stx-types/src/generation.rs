@@ -327,6 +327,25 @@ pub struct WriterFenceRef {
     pub namespace_epoch: NamespaceEpoch,
 }
 
+impl Cbe for WriterFenceRef {
+    /// `identity_digest` (32), `fencing_counter` u64, `session` (16), `namespace_epoch` u64; no struct header (SEAM-02
+    /// §3.16, 0.24).
+    fn encode(&self, w: &mut Writer) {
+        w.raw(&self.identity_digest);
+        self.fencing_counter.encode(w);
+        self.session.encode(w);
+        self.namespace_epoch.encode(w);
+    }
+    fn decode(r: &mut Reader<'_>) -> Result<Self, DomainError> {
+        Ok(Self {
+            identity_digest: r.array::<32>()?,
+            fencing_counter: FencingCounter::decode(r)?,
+            session: crate::id::LockSessionId::decode(r)?,
+            namespace_epoch: NamespaceEpoch::decode(r)?,
+        })
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;

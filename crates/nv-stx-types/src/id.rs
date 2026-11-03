@@ -340,6 +340,14 @@ mod tests {
             .iter()
             .map(|(c, p, n, _)| (*c, (*p).to_owned(), (*n).to_owned()))
             .collect();
+        // SEAM-02 0.24 (nv-stx7's #510 review F3): every SEAM-02 check reads §3.2 only, so a mention elsewhere (a
+        // changelog row, a CT row) can never stand in for the registry row or the range-row pair
+        let sec = SEAM02
+            .split("\n### 3.2 ")
+            .nth(1)
+            .and_then(|s| s.split("\n### 3.3 ").next())
+            .unwrap_or_default();
+        assert!(sec.len() > 1_000, "SEAM-02 §3.2 not found");
         for (code, prefix, name) in &reg {
             let (_, _, owner, has_table) =
                 block_owner(*code).unwrap_or_else(|| panic!("{name}: {code:#06x} in no block"));
@@ -348,18 +356,18 @@ mod tests {
                     .iter()
                     .any(|(c, p, n)| c == code && p == prefix && n == name)
             };
-            let retired_row = SEAM02.contains(&format!("| `{prefix}` | `{name}` (retired"));
+            let retired_row = sec.contains(&format!("| `{prefix}` | `{name}` (retired"));
             if core::ptr::eq(owner, SEAM02) {
-                assert!(row(SEAM02) || retired_row, "{name}: not a SEAM-02 §3.2 row");
+                assert!(row(sec) || retired_row, "{name}: not a SEAM-02 §3.2 row");
             } else {
                 // the SEAM-02 range row lists the prefix, and names the code unless it abbreviates the block
                 assert!(
-                    SEAM02.contains(&format!("`{prefix}`")),
+                    sec.contains(&format!("`{prefix}`")),
                     "{name}: prefix `{prefix}` missing from SEAM-02 §3.2"
                 );
                 if !(0x0090..=0x009F).contains(code) {
                     assert!(
-                        SEAM02.contains(&format!("0x{code:04X} `{name}`")),
+                        sec.contains(&format!("0x{code:04X} `{name}`")),
                         "{name}: SEAM-02 §3.2 range row lacks 0x{code:04X} `{name}`"
                     );
                 }
@@ -390,11 +398,6 @@ mod tests {
             }
         }
         // reverse: every `0x.... `Name`` pair in SEAM-02 §3.2 is registered
-        let sec = SEAM02
-            .split("\n### 3.2 ")
-            .nth(1)
-            .and_then(|s| s.split("\n### 3.3 ").next())
-            .unwrap_or_default();
         for w in sec.split("0x00").skip(1) {
             let (hexs, rest) = w.split_at(w.len().min(2));
             let Some(n) = rest.strip_prefix(" `").and_then(|r| r.split('`').next()) else {

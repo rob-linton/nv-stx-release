@@ -310,6 +310,40 @@ impl TrustClass {
     }
 }
 
+// SEAM-02 INV-DM-42: one code per class, others refused (§3.16, 0.24). Whether a build admits a class is INV-DM-11's
+// rule at profile resolution, not the decoder's: the code only carries it.
+impl Cbe for TrustClass {
+    fn encode(&self, w: &mut Writer) {
+        w.u16(match self {
+            Self::TrustedInfrastructure => 0x0001,
+            Self::ConfidentialNamespace => 0x0002,
+        });
+    }
+    fn decode(r: &mut Reader<'_>) -> Result<Self, DomainError> {
+        match r.u16()? {
+            0x0001 => Ok(Self::TrustedInfrastructure),
+            0x0002 => Ok(Self::ConfidentialNamespace),
+            _ => Err(DomainError::MalformedEncoding),
+        }
+    }
+}
+
+impl Cbe for NamespaceProfileRef {
+    /// `profile_id` (16), `profile_version` u64, `trust_class`; no struct header (§3.16, 0.24).
+    fn encode(&self, w: &mut Writer) {
+        self.profile_id.encode(w);
+        self.profile_version.encode(w);
+        self.trust_class.encode(w);
+    }
+    fn decode(r: &mut Reader<'_>) -> Result<Self, DomainError> {
+        Ok(Self {
+            profile_id: crate::id::NamespaceProfileId::decode(r)?,
+            profile_version: crate::generation::ProfileVersion::decode(r)?,
+            trust_class: TrustClass::decode(r)?,
+        })
+    }
+}
+
 /// The namespace security profile a request runs under (SEAM-02 §3.13 `profile`): its identity, version and trust
 /// class, carried in the trusted request context (MVP §4 L333; CONF §1.2 L48).
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]

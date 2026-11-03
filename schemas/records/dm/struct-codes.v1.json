@@ -1,10 +1,11 @@
 {
   "x-nv-stx-seam": "SEAM-02",
-  "x-nv-stx-seam-version": "0.23",
+  "x-nv-stx-seam-version": "0.24",
   "description": "DM-CBE struct-code registry (SEAM-02 §3.16a). High byte: the owning seam's number written as hex digits; low byte assigned by that seam, append-only, 0x00 reserved; 0x0000 invalid. Each entry is a code or an inclusive range in one seam's block. The owning seam lists its codes in its own document and adds them here in the same change. nv-stx-types canon tests check every entry against the rules and for overlap (CT-DM-26 unit half).",
   "codes": [
     { "from": "0x0201", "to": "0x0201", "owner_seam": 2, "struct": "CapabilityBinding v1, decoded as CapabilityBindingClaim (SEAM-02 §3.13, 0.22)", "status": "assigned" },
-    { "from": "0x0202", "to": "0x02FF", "owner_seam": 2, "struct": "DM structs (profile records, ContextClaim, lifecycle record, WriterFenceRef, §3.7a ResourceOwnerRef, ResourceId, ClockQualityObservation, EvidenceProvenance); individual codes assigned at the M0 freeze", "status": "reserved" },
+    { "from": "0x0202", "to": "0x0202", "owner_seam": 2, "struct": "ContextClaim v1 (SEAM-02 §3.13, 0.24)", "status": "assigned" },
+    { "from": "0x0203", "to": "0x02FF", "owner_seam": 2, "struct": "DM structs (profile records, lifecycle record, WriterFenceRef, §3.7a ResourceOwnerRef, ResourceId, ClockQualityObservation, EvidenceProvenance); individual codes assigned at the M0 freeze", "status": "reserved" },
     { "from": "0x1401", "to": "0x1401", "owner_seam": 14, "struct": "CapHeader v1 of the scoped capability token (SEAM-14 §3.15, 0.12)", "status": "assigned" },
     { "from": "0x1402", "to": "0x1402", "owner_seam": 14, "struct": "CapBody v1 of the scoped capability token (SEAM-14 §3.15, 0.12)", "status": "assigned" },
     { "from": "0x1403", "to": "0x14FF", "owner_seam": 14, "struct": "further SEAM-14 structs; individual codes assigned in SEAM-14", "status": "reserved" },
