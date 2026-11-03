@@ -517,12 +517,11 @@ cfg = {{'hosts': {{'storage': {{'alias': 'l'}}, 'client': {{'alias': 'l'}}}}, 'o
 'nvstx_launcher': '/opt/nvstx-launcher.sh', 'nvstx_binary': os.path.join(d, 'lb'), 'nvstx_storage_binary': os.path.join(d, 'st')}}\n\
 out = {{}}\n\
 for key, meta in (('deny', None), ('preserve', {{'pd_endpoints': ['127.0.0.1:2379'], 'ca': os.path.join(d, 'meta-ca.crt'), \
-'cert': os.path.join(d, 'meta.crt'), 'key': os.path.join(d, 'meta.key')}})):\n\
-    if meta: cfg['nvstx_meta'] = meta\n\
-    t = T(); s = t1_bed.Session('rehearsal', cfg, transport=t); r = t1_bed_run.Run(s)\n\
-    ok, why = r.arm_start('nvstx')\n\
-    env = os.path.join(d, 'nvstx-arm.env')\n\
-    out[key] = {{'ok': ok, 'why': why, 'launcher': any('/opt/nvstx-launcher.sh' in a for a in t.calls), \
+'cert': os.path.join(d, 'meta.crt'), 'key': os.path.join(d, 'meta.key')}})):\n    if meta: cfg['nvstx_meta'] = meta\n\
+    \x20   t = T(); s = t1_bed.Session('rehearsal', cfg, transport=t); r = t1_bed_run.Run(s)\n\
+    \x20   ok, why = r.arm_start('nvstx')\n\
+    \x20   env = os.path.join(d, 'nvstx-arm.env')\n\
+    \x20   out[key] = {{'ok': ok, 'why': why, 'launcher': any('/opt/nvstx-launcher.sh' in a for a in t.calls), \
 'env': open(env).read() if meta else None, 'puts': t.puts, \
 'trust': open(os.path.join(d, 'storage-trust.pem')).read() if meta else None}}\n\
 print(json.dumps(out))"
