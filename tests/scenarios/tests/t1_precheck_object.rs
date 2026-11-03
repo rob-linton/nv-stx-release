@@ -13,6 +13,7 @@
 //!   - storage writes the segment but serves GET from memory: red after the restart;
 //!   - the lb answers 503: "not serving (503)";
 //!   - the lb returns other bytes: both digests named;
+//!   - the lb cuts its GET reply short: a red row naming `IncompleteRead`, never a crash of the precheck;
 //!   - the lb writes the pool itself: "the lb holds a pool file open";
 //!   - a red `nvstx-local-start`, a missing config block, or `meta = none` without T1_TEST;
 //!   - local_meta's preflight refusing low MemAvailable and a bound port;
@@ -30,7 +31,7 @@ a = sys.argv[1:]
 def arg(k):
     return [a[i + 1] for i in range(len(a) - 1) if a[i] == k]
 run, rt = arg("--run-dir")[0], arg("--runtime-dir")[0]
-mounts = [os.path.dirname(x) for x in arg("--data-dir")]
+mounts = arg("--data-dir")  # the launcher's <data dir>/nvstx: storage writes only under the dir it is given
 mode = os.environ.get("STUB_STORAGE", "disk")
 def note(line):
     if os.environ.get("STUB_ORDER_LOG"):
@@ -154,9 +155,9 @@ class H(http.server.BaseHTTPRequestHandler):
         if len(parts) == 1:
             return self.reply(200)
         if mode == "lb-writes":
-            # the lb writes the pool itself: <scratch>/data/a/nv-stx/... from runtime_dir <scratch>/rem/nvstx/run
-            root = os.path.join(os.path.dirname(os.path.dirname(os.path.dirname(rt))), "data", "a", "nv-stx",
-                                "a", "00", "alloc1", "s", "00")
+            # the lb writes the pool itself: <scratch>/data/a/nvstx/nv-stx/... from runtime_dir <scratch>/rem/nvstx/run
+            root = os.path.join(os.path.dirname(os.path.dirname(os.path.dirname(rt))), "data", "a", "nvstx",
+                                "nv-stx", "a", "00", "alloc1", "s", "00")
             os.makedirs(root, exist_ok=True)
             f = open(os.path.join(root, "lb.seg"), "wb")
             f.write(body)
@@ -173,6 +174,11 @@ class H(http.server.BaseHTTPRequestHandler):
             return self.reply(404, b"<Error><Code>NoSuchKey</Code></Error>")
         if mode == "flip":
             data = bytes([data[0] ^ 1]) + data[1:]
+        if mode == "cut":  # a reply cut short: Content-Length promises more than is sent, then the connection closes
+            self.send_response(200)
+            self.send_header("Content-Length", str(len(data) + 100))
+            self.end_headers()
+            return self.wfile.write(data)
         self.reply(200, data)
 srv = http.server.ThreadingHTTPServer((addr, port), H)
 ctx = ssl.SSLContext(ssl.PROTOCOL_TLS_SERVER)
@@ -312,6 +318,7 @@ fn the_object_row_is_green_only_for_a_real_write_and_read_back() {
         ),
         (("STUB_LB", "503"), "not serving (503)"),
         (("STUB_LB", "flip"), "returned other bytes"),
+        (("STUB_LB", "cut"), "did not reach the lb: IncompleteRead"),
         (("STUB_LB", "lb-writes"), "the lb holds a pool file open"),
     ] {
         let d = scratch(env.1);
