@@ -17,9 +17,11 @@ use std::collections::HashMap;
 
 use aws_lc_rs::constant_time::verify_slices_are_equal;
 use aws_lc_rs::signature::{
-    ECDSA_P256_SHA256_ASN1, ECDSA_P384_SHA384_ASN1, UnparsedPublicKey, VerificationAlgorithm,
+    ECDSA_P256_SHA256_ASN1, ECDSA_P256_SHA256_FIXED, ECDSA_P384_SHA384_ASN1, UnparsedPublicKey,
+    VerificationAlgorithm,
 };
 
+use crate::evidence::bundle::forwarder_message;
 use crate::evidence::{
     ChallengeStore, EvidenceBundle, EvidenceFormat, EvidenceRequest, IdCode, IdentityTypes,
     TPM2_QUOTE_TASK_ID, TrustRoot, limits,
@@ -265,8 +267,9 @@ pub struct VerifyInputs<'a, T: IdentityTypes> {
     pub now_ms: u64,
     /// The submitted bundle.
     pub bundle: &'a EvidenceBundle<T>,
-    /// SHA-256 over the canonical bundle (the canonical encoding arrives with the CBOR codec; until
-    /// then the caller computes it). The forwarder signature is checked over these 32 bytes.
+    /// The bundle digest: [`crate::evidence::bundle::OpenedBundle::digest`], SHA-256 of the manifest (§3.8, 0.20).
+    /// The caller fills `bundle` and this from the same opened bundle. Check 9 verifies the forwarder signature over
+    /// [`forwarder_message`] of these 32 bytes.
     pub bundle_digest: &'a [u8; 32],
     /// Parser for `bundle.format`.
     pub parser: &'a dyn EvidenceParser,
@@ -492,8 +495,8 @@ pub fn verify_evidence<T: IdentityTypes>(
     })
 }
 
-/// Check 9: `forwarder_sig` is the node's current MK (ECDSA P-256, §3.5) signature over the bundle
-/// digest, at the association's key epoch.
+/// Check 9: `forwarder_sig` is the node's current MK (ECDSA P-256, §3.5) signature, fixed `r || s`, over
+/// [`forwarder_message`] of the bundle digest (§3.8, 0.20), at the association's key epoch.
 fn check_forwarder<T: IdentityTypes>(v: &VerifyInputs<'_, T>) -> Result<(), VerifyError> {
     let b = v.bundle;
     if v.association.node != b.node {
@@ -502,8 +505,10 @@ fn check_forwarder<T: IdentityTypes>(v: &VerifyInputs<'_, T>) -> Result<(), Veri
     if b.key_epoch != v.association.key_epoch {
         return Err(fail(IdCode::KeyPossessionFailed, 9));
     }
-    UnparsedPublicKey::new(&ECDSA_P256_SHA256_ASN1, &v.association.mk_public_key)
-        .verify(v.bundle_digest, &b.forwarder_sig)
+    // SEAM-13 INV-ID-06: the forwarder signs the domain-separated message, never the bare digest, so no other MK
+    // signature can stand in for it
+    UnparsedPublicKey::new(&ECDSA_P256_SHA256_FIXED, &v.association.mk_public_key)
+        .verify(&forwarder_message(v.bundle_digest), &b.forwarder_sig)
         .map_err(|_| fail(IdCode::KeyPossessionFailed, 9))
 }
 
@@ -516,7 +521,8 @@ mod tests {
     use aws_lc_rs::digest::{SHA256, digest};
     use aws_lc_rs::rand::SystemRandom;
     use aws_lc_rs::signature::{
-        ECDSA_P256_SHA256_ASN1_SIGNING, ECDSA_P384_SHA384_ASN1_SIGNING, EcdsaKeyPair, KeyPair,
+        ECDSA_P256_SHA256_ASN1_SIGNING, ECDSA_P256_SHA256_FIXED_SIGNING,
+        ECDSA_P384_SHA384_ASN1_SIGNING, EcdsaKeyPair, KeyPair,
     };
 
     use super::*;
@@ -614,6 +620,8 @@ mod tests {
     struct World {
         device: EcdsaKeyPair,
         mk: EcdsaKeyPair,
+        /// The same MK as a PKCS#8 document, so a test can sign with it in another encoding.
+        mk_pkcs8: aws_lc_rs::pkcs8::Document,
         other_mk: EcdsaKeyPair,
         admission: FormatAdmission<T>,
         refs: ReferenceSet,
@@ -642,8 +650,15 @@ mod tests {
     impl World {
         fn new() -> Self {
             let device = EcdsaKeyPair::generate(&ECDSA_P384_SHA384_ASN1_SIGNING).expect("dev key");
-            let mk = EcdsaKeyPair::generate(&ECDSA_P256_SHA256_ASN1_SIGNING).expect("mk");
-            let other_mk = EcdsaKeyPair::generate(&ECDSA_P256_SHA256_ASN1_SIGNING).expect("mk2");
+            // the forwarder signature is fixed `r || s` over the §3.8 forwarder message (0.20)
+            let mk_pkcs8 = EcdsaKeyPair::generate_pkcs8(
+                &ECDSA_P256_SHA256_FIXED_SIGNING,
+                &SystemRandom::new(),
+            )
+            .expect("mk");
+            let mk = EcdsaKeyPair::from_pkcs8(&ECDSA_P256_SHA256_FIXED_SIGNING, mk_pkcs8.as_ref())
+                .expect("mk");
+            let other_mk = EcdsaKeyPair::generate(&ECDSA_P256_SHA256_FIXED_SIGNING).expect("mk2");
             let mut admission = FormatAdmission::new();
             admission
                 .admit(BF3.into(), EvidenceFormat::Bf3SpdmRedfishV1)
@@ -669,6 +684,7 @@ mod tests {
             Self {
                 device,
                 mk,
+                mk_pkcs8,
                 other_mk,
                 admission,
                 refs: ReferenceSet::new(meas(), 5).expect("refs"),
@@ -816,7 +832,7 @@ mod tests {
             &w.mk
         };
         let fwd = signer
-            .sign(&rng, &digest_bytes)
+            .sign(&rng, &forwarder_message(&digest_bytes))
             .expect("fwd")
             .as_ref()
             .to_vec();
@@ -1265,7 +1281,7 @@ mod tests {
         let rng = SystemRandom::new();
         let signer = if signer_other { &w.other_mk } else { &w.mk };
         let sig = signer
-            .sign(&rng, &digest_bytes)
+            .sign(&rng, &forwarder_message(&digest_bytes))
             .expect("sig")
             .as_ref()
             .to_vec();
@@ -1349,6 +1365,70 @@ mod tests {
         assert!(ok.measurements.is_empty());
     }
 
+    /// Check 9 (SEAM-13 §3.8, 0.20): the forwarder signs the domain-separated forwarder message, fixed `r || s`.
+    /// DENY: the right MK's signature over the bare digest, and a DER signature over the right message, are refused.
+    /// PRESERVE: the right signature over the forwarder message verifies (same world, same bundle shape).
+    #[test]
+    fn check_9_needs_the_forwarder_message_and_a_fixed_signature() {
+        let mut w = World::new();
+        let class: String = DEV.into();
+        let assoc = w.association.clone();
+        let digest_bytes = [0x5Au8; 32];
+        let rng = SystemRandom::new();
+        let der_mk = EcdsaKeyPair::from_pkcs8(&ECDSA_P256_SHA256_ASN1_SIGNING, w.mk_pkcs8.as_ref())
+            .expect("same MK, DER signer");
+        let bare =
+            w.mk.sign(&rng, &digest_bytes)
+                .expect("sig")
+                .as_ref()
+                .to_vec();
+        let der = der_mk
+            .sign(&rng, &forwarder_message(&digest_bytes))
+            .expect("sig")
+            .as_ref()
+            .to_vec();
+        for (id, sig) in [(20, bare), (21, der)] {
+            let (mut bundle, d) = dev_bundle(&mut w, id, false);
+            bundle.forwarder_sig = sig;
+            let inputs = VerifyInputs {
+                domain: TrustDomainKind::Development,
+                admission: &w.admission,
+                hardware_class: &class,
+                now_ms: w.now + 1,
+                bundle: &bundle,
+                bundle_digest: &d,
+                parser: &SyntheticParser,
+                chain: &w.chain,
+                requested: Some(&w.requested),
+                references: &w.refs,
+                association: &assoc,
+            };
+            assert_eq!(
+                verify_evidence(&mut w.store, &inputs).map(|_| ()),
+                Err(VerifyError {
+                    code: IdCode::KeyPossessionFailed,
+                    check: 9,
+                }),
+                "challenge {id}"
+            );
+        }
+        let (bundle, d) = dev_bundle(&mut w, 22, false);
+        let inputs = VerifyInputs {
+            domain: TrustDomainKind::Development,
+            admission: &w.admission,
+            hardware_class: &class,
+            now_ms: w.now + 1,
+            bundle: &bundle,
+            bundle_digest: &d,
+            parser: &SyntheticParser,
+            chain: &w.chain,
+            requested: Some(&w.requested),
+            references: &w.refs,
+            association: &assoc,
+        };
+        assert!(verify_evidence(&mut w.store, &inputs).is_ok());
+    }
+
     /// INV-ID-45: real device evidence verified in a development domain is still not
     /// hardware-measured.
     #[test]
@@ -1368,7 +1448,11 @@ mod tests {
         ev.extend_from_slice(&sig);
         ev.push(u8::try_from(sig.len()).expect("len"));
         let d = [7u8; 32];
-        let fwd = w.mk.sign(&rng, &d).expect("fwd").as_ref().to_vec();
+        let fwd =
+            w.mk.sign(&rng, &forwarder_message(&d))
+                .expect("fwd")
+                .as_ref()
+                .to_vec();
         let bundle = EvidenceBundle::<T> {
             id: 1,
             challenge: 1,

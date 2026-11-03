@@ -1,0 +1,57 @@
+x-nv-stx-seam: SEAM-13
+x-nv-stx-seam-version: 0.20
+; The two lines above are the schema header that `cargo xtask check-schemas` reads; they are not CDDL rules.
+;
+; SEAM-13 §3.8 evidence-bundle wire form, v1 (0.20; D35.2 slice 3d). The bundle travels as four parts:
+;   manifest         the `nvstx-dcbor-v1` map below (SEAM-02 §3.16b), at most 8192 bytes;
+;   forwarder_sig    MK's ES256 signature, fixed 64-byte r || s (RFC 9053 §2.1), over the forwarder message
+;                    "nv-stx/evidence-bundle/v1" || 0x00 || SHA-256(manifest);
+;   vendor_evidence  at most 262144 bytes, opaque (parsed only by the verifier worker after the bundle opens);
+;   vendor_cert_chain at most 8 DER certificates of 1..=8192 bytes, leaf first.
+; The bundle digest is SHA-256(manifest): the decision's `evidence_digest`. The manifest commits to each blob by
+; length and SHA-256, so the digest identifies the blobs too, and a blob changed after sealing does not open.
+; Codec: crates/nv-stx-identity/src/evidence/bundle.rs. Independent reference and vectors:
+; tools/fixture-ref/evidence_bundle_ref.py, crates/nv-stx-identity/tests/vectors/evidence-bundle-v1.txt (CT-ID-64).
+
+manifest = {
+  1 => 1,                        ; version
+  2 => bstr .size 16,            ; evidence_id (SEAM-02 kind 0x00E1); keys 2-4 are never all zero (INV-DM-24)
+  3 => bstr .size 16,            ; challenge_id
+  4 => bstr .size 16,            ; node_id (the forwarding node)
+  5 => format,
+  6 => 1..65535,                 ; format_version
+  7 => uint,                     ; key_epoch (the forwarder's MK epoch)
+  8 => descriptor,               ; vendor_evidence (length 0 only for DevelopmentNone; §3.8 row 3 refuses empty
+                                 ; evidence for every other format)
+  9 => [0*8 descriptor],         ; vendor_cert_chain, leaf first; each length 1..8192
+  10 => collection,
+  11 => [0*32 observation],      ; RuntimeObserved claims only; a key may repeat (several loaded digests)
+  ? 21 => { * (uint / tstr) => any },  ; non-critical extensions; a negative (critical) key is refused
+}
+
+; EvidenceFormat codes (#467, §3.8 challenge wire form): append-only, 0 never valid.
+format = 1 / 2 / 3 / 4           ; Bf3SpdmRedfishV1 / Bf4Pending / DevelopmentNone / Tpm20QuoteV1
+
+descriptor = [
+  length: uint,                  ; the blob's length in bytes
+  sha256: bstr .size 32,         ; SHA-256 of the blob
+]
+
+; RuntimeObserved and informational: the collection report never decides anything. The collection path itself is
+; the observation `device.collection_path`.
+collection = {
+  1 => uint,                     ; elapsed_ms, on the collector's monotonic clock (never its wall clock)
+  ? 2 => ascii-text-128,         ; task_id (a Redfish task)
+  ? 3 => ascii-text-256,         ; source as observed (a BMC address or certificate fingerprint)
+}
+ascii-text-128 = tstr .regexp "[ -~]{1,128}"   ; printable ASCII, 1..128 bytes
+ascii-text-256 = tstr .regexp "[ -~]{1,256}"   ; printable ASCII, 1..256 bytes
+
+; The decision's claim form (§3.10 key 12). `class` must be the key's registry class (claim-keys.v1.toml), and for an
+; observation that class must be RuntimeObserved (3): an agent never reports a measured or authorized claim (INV-ID-04).
+observation = {
+  "key" => tstr,                 ; a registered claim key
+  "class" => 3,                  ; RuntimeObserved
+  "coverage" => 1 / 2 / 3,       ; Covered / NotCovered / Unknown
+  "value" => bstr / tstr / uint / bool / [uint, bstr],   ; the last form is a digest [alg, bytes]
+}
