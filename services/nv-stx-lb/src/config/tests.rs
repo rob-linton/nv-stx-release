@@ -248,7 +248,8 @@ fn the_bed_build_takes_paths_and_checks_the_key_files() {
     // A 0600 key owned by another uid is refused. The rule is proven in every environment by
     // key_file_rules_hold_in_every_environment; this real-file probe adds the filesystem path where the host allows it:
     // the root-owned 0600 SSH host key, read by a mapped non-root process. Where that precondition does not hold (the
-    // aarch64 leg's unmapped namespace reads root's file as our own overflow uid), the probe is not run, and it says so.
+    // aarch64 leg's unmapped namespace reads root's file as our own overflow uid), the probe is not run; the pure test
+    // carries the rule there, and the_process_view_of_ownership_is_fail_closed the unmapped real path.
     let foreign = "/etc/ssh/ssh_host_ed25519_key";
     let (me, _) = process_uids("probe").expect("harness: the process uid view");
     let probe_ok = {
@@ -301,7 +302,7 @@ fn key_file_rules_hold_in_every_environment() {
                 assert_eq!(key, K);
                 rule
             }
-            other => panic!("not a field refusal: {other:?}"),
+            other => panic!("expected a field refusal, got {other:?}"),
         })
     };
     // PRESERVE: our own regular file at 0600 and at 0400.

@@ -224,7 +224,7 @@ pub(crate) fn process_uids(key: &'static str) -> Result<(u32, u32), LbConfigErro
         .ok_or_else(|| {
             field(
                 key,
-                "cannot establish file ownership (this process's uid is unmapped)",
+                "cannot establish file ownership (the kernel overflow uid is unreadable)",
             )
         })?;
     Ok((me, overflow))
