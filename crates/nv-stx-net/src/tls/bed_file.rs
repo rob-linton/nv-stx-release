@@ -64,6 +64,8 @@ pub enum BedFileError {
     KeyPermissions,
     /// The key file is not owned by this process's uid.
     KeyOwner,
+    /// This process's effective uid cannot be established (unreadable, or unmapped in a user namespace).
+    KeyOwnerUnknown,
     /// The opened key file is not the file that was checked (replaced between the check and the open).
     KeyChanged,
     /// The chain file holds no certificate.
@@ -94,6 +96,9 @@ impl fmt::Display for BedFileError {
             }
             BedFileError::KeyOwner => {
                 f.write_str("the private key file must be owned by this process's uid")
+            }
+            BedFileError::KeyOwnerUnknown => {
+                f.write_str("this process's uid cannot be established, so the key file's owner cannot be checked")
             }
             BedFileError::KeyChanged => {
                 f.write_str("the private key file changed between its check and its open")
@@ -144,6 +149,29 @@ fn read_bounded(f: File, which: BedFile) -> Result<Zeroizing<Vec<u8>>, BedFileEr
     Ok(buf)
 }
 
+/// The effective uid in a `/proc/self/status` text (the second field of its `Uid:` line), unless it equals the kernel
+/// overflow uid `overflow` (an unmapped uid, whose files cannot be told apart from other unmapped owners).
+fn euid_from(status: &str, overflow: &str) -> Option<u32> {
+    let euid = status
+        .lines()
+        .find_map(|l| l.strip_prefix("Uid:"))
+        .and_then(|ids| ids.split_whitespace().nth(1))
+        .and_then(|e| e.parse::<u32>().ok())?;
+    let overflow = overflow.trim().parse::<u32>().ok()?;
+    (euid != overflow).then_some(euid)
+}
+
+/// This process's effective uid, the same view as nv-stx-lb's P5-3a key-file check: the `Uid:` line of
+/// `/proc/self/status`, never the owner of `/proc/self`, which reads as root for a non-dumpable process (for example
+/// one started from a binary with file capabilities). An unreadable or unmapped uid fails closed.
+fn process_euid() -> Result<u32, BedFileError> {
+    let status =
+        std::fs::read_to_string("/proc/self/status").map_err(|_| BedFileError::KeyOwnerUnknown)?;
+    let overflow = std::fs::read_to_string("/proc/sys/kernel/overflowuid")
+        .map_err(|_| BedFileError::KeyOwnerUnknown)?;
+    euid_from(&status, &overflow).ok_or(BedFileError::KeyOwnerUnknown)
+}
+
 /// Opens the key file after the same checks as the lb's P5-3a validation (regular file, no symlink, 0600 or tighter,
 /// owned by this process's uid), and refuses an open handle that is not the checked file.
 fn open_key(path: &Path) -> Result<File, BedFileError> {
@@ -155,9 +183,8 @@ fn open_key(path: &Path) -> Result<File, BedFileError> {
     if md.mode() & 0o077 != 0 {
         return Err(BedFileError::KeyPermissions);
     }
-    // The owner of /proc/self is this process's effective uid (no libc call needed).
-    let me = std::fs::metadata("/proc/self").map_err(|_| BedFileError::KeyOwner)?;
-    if md.uid() != me.uid() {
+    let me = process_euid()?;
+    if md.uid() != me {
         return Err(BedFileError::KeyOwner);
     }
     let f = File::open(path).map_err(|_| BedFileError::Unreadable(BedFile::Key))?;
@@ -304,6 +331,25 @@ mod tests {
             names(&["Bucket.S3.example"]).unwrap(),
             ["bucket.s3.example"]
         );
+    }
+
+    /// CT-NET-46, INV-NET-37: the owner check compares against the effective uid of `/proc/self/status` (the lb's view),
+    /// not the owner of `/proc/self`, which is root for a non-dumpable process. PRESERVE: the effective uid (second
+    /// field) is read, also when it differs from the real one. DENY: an unmapped uid (equal to the overflow uid), a
+    /// missing or malformed `Uid:` line and an unreadable overflow uid establish no uid.
+    #[test]
+    fn ct_net_46_owner_check_uses_the_effective_uid() {
+        let status =
+            "Name:\tnv-stx-lb\nUid:\t1000\t1001\t1001\t1001\nGid:\t1000\t1000\t1000\t1000\n";
+        assert_eq!(euid_from(status, "65534\n"), Some(1001));
+        assert_eq!(
+            euid_from("Uid:\t65534\t65534\t65534\t65534\n", "65534\n"),
+            None
+        );
+        assert_eq!(euid_from("Gid:\t1000\t1000\n", "65534\n"), None);
+        assert_eq!(euid_from("Uid:\t1000\n", "65534\n"), None);
+        assert_eq!(euid_from("Uid:\t1000\tx\n", "65534\n"), None);
+        assert_eq!(euid_from(status, ""), None);
     }
 
     /// CT-NET-46 DENY (no valid key needed): the chain and key files.

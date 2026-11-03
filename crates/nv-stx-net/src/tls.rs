@@ -22,7 +22,9 @@
 //! crate never depends on `nv-stx-identity`.
 
 use core::fmt;
+use core::time::Duration;
 use std::sync::Arc;
+use std::time::Instant;
 
 use rustls::crypto::{CryptoProvider, GetRandomFailed, SupportedKxGroup, aws_lc_rs};
 use rustls::server::{ClientHello, NoServerSessionStorage, ProducesTickets, ResolvesServerCert};
@@ -217,31 +219,60 @@ fn provider(groups: &[&'static dyn SupportedKxGroup]) -> CryptoProvider {
     }
 }
 
+/// The oldest a `tls.s3` ticket key may be and still open a ticket: two rotation periods (2 h, inside SEAM-13 §3.25's
+/// 4 h `ticket_lifetime_s`). A ticket is never older than the key that sealed it, so this bounds the ticket's age too.
+const S3_TICKET_KEY_MAX_AGE: Duration =
+    Duration::from_secs((S3_TICKET_ROTATION_S as u64).saturating_mul(2));
+
 /// One ticket key of a `tls.s3` rotator. The pinned aws-lc-rs provider exposes no single-key ticketer, only
-/// `Ticketer::new()`, itself a 6 h rotator; the outer [`TicketRotator`] drops each of these after at most two of its own
-/// 1 h periods, so the inner one never rolls and acts as one key.
+/// `Ticketer::new()`, itself a 6 h rotator; the outer [`TicketRotator`] replaces each of these every 1 h, so the inner
+/// one never rolls and acts as one key.
+///
+/// The outer rotator rolls lazily, on the next encrypt or decrypt after its period, and keeps the replaced key as
+/// `previous` until the roll after that. On a configuration that saw no handshake for hours, that `previous` key would
+/// still open its old tickets, so each key also refuses to decrypt once it is older than [`S3_TICKET_KEY_MAX_AGE`] on
+/// the monotonic clock (a wall-clock step cannot extend it); the client then gets a full handshake.
 #[derive(Debug)]
-struct TicketKey(Arc<dyn ProducesTickets>);
+struct TicketKey {
+    inner: Arc<dyn ProducesTickets>,
+    born: Instant,
+}
+
+impl TicketKey {
+    /// Decrypts `cipher` as of `now`: nothing once the key is older than [`S3_TICKET_KEY_MAX_AGE`].
+    fn decrypt_at(&self, cipher: &[u8], now: Instant) -> Option<Vec<u8>> {
+        // SEAM-12 INV-NET-17: a tls.s3 ticket is accepted for at most two rotation periods, idle or not.
+        if now.saturating_duration_since(self.born) > S3_TICKET_KEY_MAX_AGE {
+            return None;
+        }
+        self.inner.decrypt(cipher)
+    }
+}
 
 impl ProducesTickets for TicketKey {
     fn enabled(&self) -> bool {
-        self.0.enabled()
+        self.inner.enabled()
     }
     fn lifetime(&self) -> u32 {
-        self.0.lifetime()
+        self.inner.lifetime()
     }
     fn encrypt(&self, plain: &[u8]) -> Option<Vec<u8>> {
-        self.0.encrypt(plain)
+        self.inner.encrypt(plain)
     }
     fn decrypt(&self, cipher: &[u8]) -> Option<Vec<u8>> {
-        self.0.decrypt(cipher)
+        self.decrypt_at(cipher, Instant::now())
     }
 }
 
 /// The `TicketRotator` generator for `tls.s3`: a fresh random ticket key.
 fn s3_ticket_key() -> Result<Box<dyn ProducesTickets>, GetRandomFailed> {
     aws_lc_rs::Ticketer::new()
-        .map(|t| Box::new(TicketKey(t)) as Box<dyn ProducesTickets>)
+        .map(|inner| {
+            Box::new(TicketKey {
+                inner,
+                born: Instant::now(),
+            }) as Box<dyn ProducesTickets>
+        })
         .map_err(|_| GetRandomFailed)
 }
 
@@ -421,6 +452,36 @@ mod tests {
                 rustls::NamedGroup::secp256r1
             ]
         );
+    }
+
+    /// CT-NET-14 (unit part), INV-NET-17: a tls.s3 ticket key opens its tickets up to two rotation periods after it was
+    /// made and never later, however long the configuration sat idle (the outer rotator rolls only on use, so its
+    /// `previous` key alone would not bound the age). PRESERVE: at 1 h and exactly 2 h the ticket opens. DENY: one
+    /// second past 2 h it does not, and a key with no time limit (the inner aws-lc-rs ticketer) still would.
+    #[test]
+    fn ct_net_14_s3_ticket_key_refuses_tickets_older_than_two_periods() {
+        let born = Instant::now();
+        let key = TicketKey {
+            inner: aws_lc_rs::Ticketer::new().unwrap(),
+            born,
+        };
+        let ticket = key.encrypt(b"session state").unwrap();
+        let at = |s: u64| born.checked_add(Duration::from_secs(s)).unwrap();
+        assert_eq!(
+            key.decrypt_at(&ticket, at(3600)).as_deref(),
+            Some(&b"session state"[..])
+        );
+        assert!(key.decrypt_at(&ticket, at(7200)).is_some(), "the 2 h edge");
+        assert!(key.decrypt_at(&ticket, at(7201)).is_none(), "past 2 h");
+        assert!(
+            key.inner.decrypt(&ticket).is_some(),
+            "the inner ticketer has no age limit of its own"
+        );
+        assert_eq!(S3_TICKET_KEY_MAX_AGE, Duration::from_secs(7200));
+        // The generator's keys carry the guard.
+        let fresh = s3_ticket_key().unwrap();
+        let t = fresh.encrypt(b"x").unwrap();
+        assert_eq!(fresh.decrypt(&t).as_deref(), Some(&b"x"[..]));
     }
 
     /// DENY: each policy refuses the other identity shape, and every unimplemented policy refuses rather than weakens.
