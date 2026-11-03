@@ -499,6 +499,83 @@ print(json.dumps(out))"
     std::fs::remove_dir_all(d).unwrap();
 }
 
+/// The bed procedure's nv-stx arm after the storage CLI swap (D9-1a): storage's config needs a metadata plane, and the
+/// bed's PD/TiKV is a follow-up. DENY: with no `nvstx_meta` block, `arm_start` is NoData ("no bed metadata plane yet")
+/// and the launcher is never run. PRESERVE (paired): with the block, the launcher's start is run and the arm.env
+/// written carries the PD endpoints and the storage-service, metadata and trust paths, and no credential fixture
+/// (XO Q1 (b)); the trust bundle is the session CA followed by the meta CA. A recording transport, no host touched.
+#[test]
+fn the_nvstx_arm_needs_a_metadata_plane_and_carries_no_credential() {
+    let d = scratch("nvstx-meta");
+    let r = py(&format!(
+        "import os\nimport t1_bed, t1_bed_run\nd = {d:?}\n\
+class T:\n    def __init__(self): self.calls = []; self.puts = []\n    def run(self, h, argv, timeout=0, env=None):\n        self.calls.append(argv); return 0, '', ''\n    def put(self, h, src, dst): self.puts.append(dst)\n    def get(self, *a): pass\n\
+os.makedirs(os.path.join(d, 'pki'))\n\
+for n, body in (('pki/ca.crt', 'SESSION-CA\\n'), ('meta-ca.crt', 'META-CA\\n'), ('meta.crt', 'm'), ('meta.key', 'k'), ('lb', 'x'), ('st', 'y')):\n    open(os.path.join(d, n), 'w').write(body)\n\
+cfg = {{'hosts': {{'storage': {{'alias': 'l'}}, 'client': {{'alias': 'l'}}}}, 'outbox': os.path.join(d, 'ob'), 'run_dir': d, \
+'remote_dir': os.path.join(d, 'rem'), 'bindir': d, 'profile': 'rehearsal', 'arms': ['nvstx'], 'drives': ['/x/d1'], \
+'nvstx_launcher': '/opt/nvstx-launcher.sh', 'nvstx_binary': os.path.join(d, 'lb'), 'nvstx_storage_binary': os.path.join(d, 'st')}}\n\
+out = {{}}\n\
+for key, meta in (('deny', None), ('preserve', {{'pd_endpoints': ['127.0.0.1:2379'], 'ca': os.path.join(d, 'meta-ca.crt'), \
+'cert': os.path.join(d, 'meta.crt'), 'key': os.path.join(d, 'meta.key')}})):\n\
+    if meta: cfg['nvstx_meta'] = meta\n\
+    t = T(); s = t1_bed.Session('rehearsal', cfg, transport=t); r = t1_bed_run.Run(s)\n\
+    ok, why = r.arm_start('nvstx')\n\
+    env = os.path.join(d, 'nvstx-arm.env')\n\
+    out[key] = {{'ok': ok, 'why': why, 'launcher': any('/opt/nvstx-launcher.sh' in a for a in t.calls), \
+'env': open(env).read() if meta else None, 'puts': t.puts, \
+'trust': open(os.path.join(d, 'storage-trust.pem')).read() if meta else None}}\n\
+print(json.dumps(out))"
+    ));
+    let deny = &r["deny"];
+    assert_eq!(deny["ok"], false, "{r}");
+    assert!(
+        deny["why"]
+            .as_str()
+            .unwrap()
+            .contains("no bed metadata plane yet"),
+        "{r}"
+    );
+    assert_eq!(deny["launcher"], false, "the launcher ran: {r}");
+    let pre = &r["preserve"];
+    assert_eq!(pre["launcher"], true, "{r}");
+    let env = pre["env"].as_str().unwrap();
+    let rem = d.join("rem/pki");
+    for want in [
+        "NVSTX_PD_ENDPOINTS=127.0.0.1:2379\n".to_owned(),
+        format!("NVSTX_METADATA_CERT={}/metadata.crt\n", rem.display()),
+        format!("NVSTX_METADATA_KEY={}/metadata.key\n", rem.display()),
+        format!("NVSTX_STORAGE_TRUST={}/storage-trust.pem\n", rem.display()),
+        format!(
+            "NVSTX_STORAGE_SERVICE_CERT={}/storage-service.crt\n",
+            rem.display()
+        ),
+        format!(
+            "NVSTX_STORAGE_SERVICE_KEY={}/storage-service.key\n",
+            rem.display()
+        ),
+    ] {
+        assert!(env.contains(&want), "{want:?} not in arm.env: {env}");
+    }
+    assert!(
+        !env.contains("CRED") && !env.contains("creds"),
+        "a credential in arm.env: {env}"
+    );
+    assert_eq!(pre["trust"], "SESSION-CA\nMETA-CA\n", "{r}");
+    let puts: Vec<&str> = pre["puts"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .map(|p| p.as_str().unwrap())
+        .collect();
+    assert!(
+        puts.iter().any(|p| p.ends_with("pki/metadata.key")),
+        "{puts:?}"
+    );
+    assert!(!puts.iter().any(|p| p.contains("creds")), "{puts:?}");
+    std::fs::remove_dir_all(d).unwrap();
+}
+
 /// The procedure's writer (`Run.write_outbox`, the code the session calls) produces an outbox the real
 /// `t1_analyse.py` accepts: the consumer test. A MinIO-only Tier 1 with ten windows per configuration, a background
 /// row for each, and warp figures equal to the driver's means; the analysis must score the rows (no NoData from a

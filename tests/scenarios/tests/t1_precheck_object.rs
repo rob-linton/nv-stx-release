@@ -26,12 +26,14 @@ use std::path::{Path, PathBuf};
 use std::process::Command;
 
 const STORAGE: &str = r#"#!/usr/bin/env python3
-import fcntl, hashlib, os, signal, socket, sys, threading
+import fcntl, hashlib, json, os, signal, socket, sys, threading
 a = sys.argv[1:]
-def arg(k):
-    return [a[i + 1] for i in range(len(a) - 1) if a[i] == k]
-run, rt = arg("--run-dir")[0], arg("--runtime-dir")[0]
-mounts = arg("--data-dir")  # the launcher's <data dir>/nvstx: storage writes only under the dir it is given
+if len(a) != 2 or a[0] != "--config":  # storage's D9-1a CLI: `--config <path>` only
+    sys.exit(64)
+cfg = json.load(open(a[1]))["values"]
+rt, mounts = cfg["runtime_dir"], cfg["pools"]  # the pool mounts; storage creates <mount>/nv-stx/ itself (SEAM-04)
+if not all(os.path.isdir(m) and not os.path.islink(m) for m in mounts):
+    sys.exit(78)  # as D9-1a storage: a missing or symlinked mount is a config refusal
 mode = os.environ.get("STUB_STORAGE", "disk")
 def note(line):
     if os.environ.get("STUB_ORDER_LOG"):
@@ -155,8 +157,8 @@ class H(http.server.BaseHTTPRequestHandler):
         if len(parts) == 1:
             return self.reply(200)
         if mode == "lb-writes":
-            # the lb writes the pool itself: <scratch>/data/a/nvstx/nv-stx/... from runtime_dir <scratch>/rem/nvstx/run
-            root = os.path.join(os.path.dirname(os.path.dirname(os.path.dirname(rt))), "data", "a", "nvstx",
+            # the lb writes the pool itself: <scratch>/data/a/nv-stx/... from runtime_dir <scratch>/rem/nvstx/run
+            root = os.path.join(os.path.dirname(os.path.dirname(os.path.dirname(rt))), "data", "a",
                                 "nv-stx", "a", "00", "alloc1", "s", "00")
             os.makedirs(root, exist_ok=True)
             f = open(os.path.join(root, "lb.seg"), "wb")
@@ -380,6 +382,72 @@ print(s3obj.sign("POST", "/", [], h, hashlib.sha256(b"Param1=value1").hexdigest(
          SignedHeaders=content-type;host;x-amz-date, \
          Signature=ff11897932ad3f4e8b18135d722051e5ac45fc38421b1da7b9d196a0fe09473a"
     );
+}
+
+/// The meta client leaf storage presents (local_meta's, and ScratchArm's scratch one) carries SAN URI 1 in the SEAM-13
+/// §3.12 `svc-uri` form that nv-stx5's seeding tool verifies. The oracle is a regex transcribed here from the ABNF
+/// (domain `dev-` 1*16 [a-z0-9], `cl_`/`nd_` + 26 SEAM-02 canonical base32, role, `q/cp-019.<run>`), never the
+/// format string under test; the pre-fix shape `nvstx://dev/<run>/node/run-host/role/storage/q/cp-019` must fail it.
+/// The server leaf's role is `metadata-pd`, and both rows' leaves share the one run identity.
+#[test]
+fn the_meta_leaves_carry_the_seam_13_svc_uri() {
+    need("openssl");
+    let d = scratch("san");
+    let out = py(&format!(
+        r#"
+import json, re, subprocess, os, local_meta, t1_bed
+ID = r"[0-7][0-9a-hjkmnp-tv-z]{{25}}"
+SVC = re.compile(r"nvstx://dev-([a-z0-9]{{1,16}})/cl_" + ID + r"/node/nd_" + ID +
+                 r"/role/(agent|lb|storage|kms|console|verifier|plugin-worker|metadata-tikv|metadata-pd|frontend)"
+                 r"(/q/[a-z0-9._-]{{1,63}})?")
+def uri(crt):
+    t = subprocess.run(["openssl", "x509", "-in", crt, "-noout", "-ext", "subjectAltName"], capture_output=True,
+                       text=True, check=True).stdout
+    return re.search(r"URI:(\S+?)(,|$)", t, re.M).group(1)
+i = local_meta.run_identity()
+m = os.path.join({d:?}, "meta"); os.makedirs(m)
+t = local_meta.make_pki(m, i)
+s = os.path.join({d:?}, "scratch"); os.makedirs(s)
+t1_bed._scratch_pki(s, i, scratch_meta=True)
+res = {{}}
+for name, crt in (("client", t["client_cert"]), ("server", t["cert"]), ("scratch-meta", s + "/meta.crt"),
+                  ("storage-svc", s + "/st-svc.crt")):
+    u = uri(crt)
+    g = SVC.fullmatch(u)
+    res[name] = [u, bool(g) and g.group(1) == i["run"], g.group(2) if g else None]
+res["old"] = bool(SVC.fullmatch("nvstx://dev/local-meta-ab12_cd/node/run-host/role/storage/q/cp-019"))
+res["run"] = i["run"]
+print(json.dumps(res))
+"#
+    ));
+    let r: Value = serde_json::from_str(&out).unwrap();
+    let run = r["run"].as_str().unwrap();
+    for (leaf, role) in [
+        ("client", "storage"),
+        ("server", "metadata-pd"),
+        ("scratch-meta", "storage"),
+        ("storage-svc", "storage"),
+    ] {
+        assert_eq!(r[leaf][1], true, "{leaf}: {}", r[leaf][0]);
+        assert_eq!(r[leaf][2], role, "{leaf}: {}", r[leaf][0]);
+    }
+    for leaf in ["client", "scratch-meta"] {
+        let u = r[leaf][0].as_str().unwrap();
+        assert!(u.ends_with(&format!("/q/cp-019.{run}")), "{leaf}: {u}");
+    }
+    // one run identity: the meta client and the scratch meta leaf name the same cluster and storage node
+    let prefix = |u: &Value| {
+        u.as_str()
+            .unwrap()
+            .split("/role/")
+            .next()
+            .unwrap()
+            .to_owned()
+    };
+    assert_eq!(prefix(&r["client"][0]), prefix(&r["scratch-meta"][0]));
+    assert_eq!(prefix(&r["client"][0]), prefix(&r["storage-svc"][0]));
+    assert_eq!(r["old"], false, "the oracle accepts the pre-fix shape");
+    std::fs::remove_dir_all(&d).unwrap();
 }
 
 /// local_meta's pins are tikv-pd-METHOD.md's amd64 rows (the cp-019 `binary_pins_are_the_method_values` pattern), and
