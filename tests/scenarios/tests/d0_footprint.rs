@@ -176,12 +176,39 @@ fn ct_dep_07_existing_workload_needs_the_whole_interval_within_one_percent() {
     );
 }
 
+/// The DT_NEEDED sonames of `p` as binutils' `readelf -d` reports them: an independent reader, so the fixture's base
+/// manifest never comes from the tool under test. aarch64's `/bin/true` also lists the dynamic loader, which a
+/// libc-only manifest missed (main red on arm64, 3 November 2026).
+fn readelf_needed(p: &Path) -> Vec<String> {
+    let o = Command::new("readelf")
+        .args(["-d", "--wide"])
+        .arg(p)
+        .env("LC_ALL", "C")
+        .output()
+        .expect("NO DATA: readelf (binutils) is not installed in this test environment");
+    assert!(o.status.success(), "NO DATA: readelf -d failed: {o:?}");
+    String::from_utf8_lossy(&o.stdout)
+        .lines()
+        .filter(|l| l.contains("(NEEDED)"))
+        .filter_map(|l| {
+            let s = l.split_once('[')?.1;
+            Some(s.split_once(']')?.0.to_owned())
+        })
+        .collect()
+}
+
 #[test]
 fn installed_bytes_count_the_package_and_needed_libraries_outside_the_base() {
     let d = scratch("inst");
     std::fs::copy("/bin/true", d.join("true")).unwrap();
     std::fs::write(d.join("files"), "true\n").unwrap();
-    std::fs::write(d.join("base"), "libc.so.6\n").unwrap();
+    // the base manifest is exactly what an independent reader says the binary needs, on any arch
+    let needed = readelf_needed(&d.join("true"));
+    assert!(
+        needed.iter().any(|n| n == "libc.so.6"),
+        "harness: readelf found no libc.so.6 in /bin/true: {needed:?}"
+    );
+    std::fs::write(d.join("base"), needed.join("\n") + "\n").unwrap();
     std::fs::write(d.join("empty-base"), "").unwrap();
     std::fs::create_dir_all(d.join("nolib")).unwrap();
     let run = |files: &str, base: &str, lib: Option<&Path>| {
@@ -200,16 +227,27 @@ fn installed_bytes_count_the_package_and_needed_libraries_outside_the_base() {
         let a: Vec<&str> = a.iter().map(String::as_str).collect();
         cli(&a, &[]).1
     };
-    // PRESERVE: libc is in the base manifest, so only the package bytes count
+    // PRESERVE: every NEEDED library is in the base manifest, so only the package bytes count
     let doc = run("files", "base", None);
     assert_eq!(doc["verdict"], "met", "{doc}");
-    assert_eq!(doc["files"][0]["needed"][0], "libc.so.6");
+    // the tool's ELF reader agrees with readelf, entry for entry
+    assert_eq!(doc["files"][0]["needed"], json!(needed), "{doc}");
     let true_len = std::fs::metadata(d.join("true")).unwrap().len();
-    assert_eq!(doc["total_bytes"], true_len);
-    // a NEEDED library outside the base manifest is counted at its size
+    assert_eq!(doc["total_bytes"], true_len, "{doc}");
+    // NEEDED libraries outside the base manifest are each counted at their size
     let doc = run("files", "empty-base", None);
-    assert_eq!(doc["extra_needed"][0]["soname"], "libc.so.6", "{doc}");
-    assert!(doc["total_bytes"].as_u64().unwrap() > true_len);
+    let extra = doc["extra_needed"].as_array().unwrap();
+    let mut sonames: Vec<&str> = extra
+        .iter()
+        .map(|e| e["soname"].as_str().unwrap())
+        .collect();
+    sonames.sort_unstable();
+    let mut want: Vec<&str> = needed.iter().map(String::as_str).collect();
+    want.sort_unstable();
+    assert_eq!(sonames, want, "{doc}");
+    let extra_bytes: u64 = extra.iter().map(|e| e["bytes"].as_u64().unwrap()).sum();
+    assert!(extra_bytes > 0, "{doc}");
+    assert_eq!(doc["total_bytes"], true_len + extra_bytes, "{doc}");
     // DENY: one it cannot find is NO DATA, never counted as 0
     let doc = run("files", "empty-base", Some(&d.join("nolib")));
     assert_eq!(doc["verdict"], "NoData", "{doc}");
