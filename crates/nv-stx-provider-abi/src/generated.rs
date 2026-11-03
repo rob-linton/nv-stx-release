@@ -371,8 +371,11 @@ fn guard(body: impl FnOnce() -> Status) -> Status {
     }
     match catch_unwind(AssertUnwindSafe(body)) {
         Ok(status) => status,
-        Err(_) => {
+        Err(payload) => {
             FAIL_STOPPED.store(true, Ordering::Release);
+            // the payload's own Drop could panic again, here, with no catch_unwind around it, and abort the host:
+            // leak it instead (once per library, which is fail-stopped from now on)
+            let _ = Box::leak(payload);
             NVSTX_E_PANIC
         }
     }

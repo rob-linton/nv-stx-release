@@ -40,6 +40,12 @@ name = "cabi_fixture_bad"
 crate-type = ["cdylib"]
 required-features = ["cabi-prototype"]
 
+# a family outside BASIC_RECORD_FAMILIES, refused before init (CT-EXT-93, the family binding)
+[[example]]
+name = "cabi_fixture_other"
+crate-type = ["cdylib"]
+required-features = ["cabi-prototype"]
+
 [[test]]
 name = "ct_ext_93_cabi_module"
 required-features = ["cabi-prototype"]

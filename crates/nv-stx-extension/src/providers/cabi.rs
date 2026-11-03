@@ -41,6 +41,17 @@ pub const MAX_LIBRARY_BYTES: u64 = 64 * 1024 * 1024;
 /// How long after a cancel the loader keeps waiting for the owed completion before it fail-stops the module.
 pub const CANCEL_GRACE: Duration = Duration::from_millis(500);
 
+/// The families whose completion record is the 16-byte [`BasicCompletion`], the only record this loader's `poll`
+/// buffer holds. The record is family-defined (§3.19.4 0.19), so a family outside this list could write a larger record
+/// past the host's array; such a library is refused before `init`. Every entry is a test family of this prototype
+/// (the CT-EXT-93/94 fixture and the CT-EXT-46 measurement providers of `tests/scenarios`).
+pub const BASIC_RECORD_FAMILIES: &[&str] = &[
+    "nv-stx.test.xor.v1",
+    "nv-stx.test.null.v1",
+    "nv-stx.test.aes-gcm.v1",
+    "nv-stx.test.lz4.v1",
+];
+
 /// Why a module could not be loaded or used. Every variant is fail-closed: nothing falls back to another provider.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub enum CAbiError {
@@ -56,6 +67,9 @@ pub enum CAbiError {
     QueryRefused(Status),
     /// The table broke a §3.19.4 rule.
     BadTable(String),
+    /// The library's family is not the admitted one, or its completion record is not one this loader can receive
+    /// ([`BASIC_RECORD_FAMILIES`]). Refused before `init`, so the provider never ran.
+    Family(String),
     /// `init` returned a non-zero status.
     InitRefused(Status),
     /// The provider refused the batch or completed it with a non-zero status. The completion was received, so no
@@ -138,9 +152,14 @@ impl fmt::Debug for CAbiModule {
 }
 
 impl CAbiModule {
-    /// Loads the provider library open on `file`, whose bytes must hash to `admitted`, and initialises one instance
-    /// with `cfg`.
-    pub fn load(file: &File, admitted: &[u8; 32], cfg: &[u8]) -> Result<CAbiModule, CAbiError> {
+    /// Loads the provider library open on `file`, whose bytes must hash to `admitted` and whose table must declare
+    /// the admitted `family`, and initialises one instance with `cfg`.
+    pub fn load(
+        file: &File,
+        admitted: &[u8; 32],
+        family: &str,
+        cfg: &[u8],
+    ) -> Result<CAbiModule, CAbiError> {
         // A duplicate descriptor, kept open for the life of the process once the library is loaded. dlopen first
         // matches an already-loaded object by its name, and `/proc/self/fd/<n>` names a descriptor number, which the
         // kernel reuses after a close. With a number that is never closed, the name belongs to this library alone, and
@@ -213,7 +232,21 @@ impl CAbiModule {
         if status != NVSTX_OK {
             return Err(CAbiError::QueryRefused(status));
         }
-        let family = validate_table(&table)?;
+        let declared = validate_table(&table)?;
+        // SEAM-16 INV-EXT-42: activation binds the admitted family's ABI. The completion record is family-defined, and
+        // `poll` hands the provider an array of 16-byte BasicCompletion records, so only a family known to use that
+        // record may run; checked before init, so a refused provider never executed
+        if declared != family {
+            return Err(CAbiError::Family(format!(
+                "the library declares `{declared}`, the admission names `{family}`"
+            )));
+        }
+        if !BASIC_RECORD_FAMILIES.contains(&family) {
+            return Err(CAbiError::Family(format!(
+                "`{family}` has no completion record this loader can receive"
+            )));
+        }
+        let family = declared;
         let mut ctx = ProviderCtx::default();
         let init = table.init.ok_or(CAbiError::BadTable("init".into()))?;
         // SAFETY: ownership: `cfg` is the caller's, lent for this call; `ctx` is a local the provider writes. bounds:
@@ -360,7 +393,8 @@ impl CAbiModule {
                 &mut n,
             )
         };
-        if status != NVSTX_OK {
+        // a count above the array it was given is a provider defect: its records cannot be trusted, so it fail-stops
+        if status != NVSTX_OK || n as usize > records.len() {
             return Err(());
         }
         Ok(records
@@ -408,9 +442,8 @@ fn mapped_from(addr: usize, file: &File) -> Result<bool, String> {
     use std::os::unix::fs::MetadataExt;
     let md = file.metadata().map_err(|e| e.to_string())?;
     let (dev, ino) = (md.dev(), md.ino());
-    // glibc's encoding of st_dev (gnu_dev_major / gnu_dev_minor)
-    let major = ((dev >> 8) & 0xfff) | ((dev >> 32) & !0xfff);
-    let minor = (dev & 0xff) | ((dev >> 12) & !0xff);
+    // libc's own decoding of st_dev (glibc's gnu_dev_major / gnu_dev_minor, with their 32-bit masks)
+    let (major, minor) = (u64::from(libc::major(dev)), u64::from(libc::minor(dev)));
     let maps = std::fs::read_to_string("/proc/self/maps").map_err(|e| e.to_string())?;
     for line in maps.lines() {
         let mut f = line.split_whitespace();

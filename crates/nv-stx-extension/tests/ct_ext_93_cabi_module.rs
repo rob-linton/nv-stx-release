@@ -79,12 +79,57 @@ fn xor(b: &[u8]) -> Vec<u8> {
     b.iter().map(|x| x ^ 0x5A).collect()
 }
 
+/// The family the xor fixture declares and its admission names.
+const XOR: &str = "nv-stx.test.xor.v1";
+
+/// CT-EXT-93 DENY (nv-stx3's R1 on #564): the loader binds the admitted family before `init`. (a) The xor library
+/// admitted as another family is refused. (b) A library whose family is the admitted one but uses a completion record
+/// this loader cannot receive (`cabi_fixture_other`, family `nv-stx.test.other.v1`, not in `BASIC_RECORD_FAMILIES`)
+/// is refused. Its `init` panics, so a refusal reported as `Family` and not `InitRefused(-63)` proves init never ran.
+/// PRESERVE: the same xor library admitted as its own family loads and round-trips.
+#[test]
+fn ct_ext_93_the_admitted_family_is_bound_before_init() {
+    let (path, digest) = copy_of("cabi_fixture");
+    let e = CAbiModule::load(
+        &File::open(&path).unwrap(),
+        &digest,
+        "nv-stx.test.aes-gcm.v1",
+        b"",
+    )
+    .unwrap_err();
+    assert!(matches!(e, CAbiError::Family(_)), "{e:?}");
+    assert_eq!(e.code_name(), "EXT_PROVIDER_UNAVAILABLE");
+    let mut m = CAbiModule::load(&File::open(&path).unwrap(), &digest, XOR, b"").expect("PRESERVE");
+    let mut out = vec![0u8; 3];
+    assert_eq!(
+        m.run_batch(&[b"abc"], &mut [&mut out], Duration::from_secs(2)),
+        Ok(3)
+    );
+    assert_eq!(out, xor(b"abc"));
+    drop(m);
+
+    let (other, other_digest) = copy_of("cabi_fixture_other");
+    let e = CAbiModule::load(
+        &File::open(&other).unwrap(),
+        &other_digest,
+        "nv-stx.test.other.v1",
+        b"",
+    )
+    .unwrap_err();
+    assert!(
+        matches!(e, CAbiError::Family(_)),
+        "refused before init, not {e:?}"
+    );
+    let _ = std::fs::remove_file(&path);
+    let _ = std::fs::remove_file(&other);
+}
+
 /// CT-EXT-93 PRESERVE: the admitted library loads, declares its family, round-trips batches, and stays mapped after
 /// the module is dropped (never `dlclose`).
 #[test]
 fn ct_ext_93_an_admitted_library_loads_and_round_trips() {
     let (path, digest) = copy_of("cabi_fixture");
-    let mut m = CAbiModule::load(&File::open(&path).unwrap(), &digest, b"").expect("load");
+    let mut m = CAbiModule::load(&File::open(&path).unwrap(), &digest, XOR, b"").expect("load");
     assert_eq!(m.family(), "nv-stx.test.xor.v1");
     assert_eq!(m.family_version(), (1, 0));
     for msg in [&b"hello"[..], b"a longer batch of bytes", b""] {
@@ -109,7 +154,7 @@ fn ct_ext_93_an_admitted_library_loads_and_round_trips() {
 #[test]
 fn ct_ext_93_an_out_len_above_the_outputs_is_refused() {
     let (path, digest) = copy_of("cabi_fixture");
-    let mut m = CAbiModule::load(&File::open(&path).unwrap(), &digest, b"").expect("load");
+    let mut m = CAbiModule::load(&File::open(&path).unwrap(), &digest, XOR, b"").expect("load");
     let mut out = vec![0xEEu8; 8];
     let over: &[u8] = b"OVERLEN.";
     assert_eq!(
@@ -137,11 +182,12 @@ fn ct_ext_93_a_wrong_digest_is_refused_before_dlopen() {
     let (path, digest) = copy_of("cabi_fixture");
     let mut wrong = digest;
     wrong[0] ^= 1;
-    let e = CAbiModule::load(&File::open(&path).unwrap(), &wrong, b"").unwrap_err();
+    let e = CAbiModule::load(&File::open(&path).unwrap(), &wrong, XOR, b"").unwrap_err();
     assert_eq!(e, CAbiError::DigestMismatch);
     assert_eq!(e.code_name(), "EXT_PROVIDER_UNAVAILABLE");
     assert!(!mapped(&path), "a refused library is never loaded");
-    let m = CAbiModule::load(&File::open(&path).unwrap(), &digest, b"").expect("paired positive");
+    let m =
+        CAbiModule::load(&File::open(&path).unwrap(), &digest, XOR, b"").expect("paired positive");
     assert!(mapped(&path));
     drop(m);
     let _ = std::fs::remove_file(&path);
@@ -152,7 +198,7 @@ fn ct_ext_93_a_wrong_digest_is_refused_before_dlopen() {
 #[test]
 fn ct_ext_93_a_refused_query_refuses_the_library() {
     let (path, digest) = copy_of("cabi_fixture_bad");
-    let e = CAbiModule::load(&File::open(&path).unwrap(), &digest, b"").unwrap_err();
+    let e = CAbiModule::load(&File::open(&path).unwrap(), &digest, XOR, b"").unwrap_err();
     assert_eq!(e, CAbiError::QueryRefused(-61), "NVSTX_E_INTERNAL");
     let _ = std::fs::remove_file(&path);
 }
@@ -169,13 +215,13 @@ fn ct_ext_93_a_reused_descriptor_number_never_returns_another_library() {
     let first = File::open(&bad).unwrap();
     let first_fd = std::os::fd::AsRawFd::as_raw_fd(&first);
     assert_eq!(
-        CAbiModule::load(&first, &bad_digest, b"").unwrap_err(),
+        CAbiModule::load(&first, &bad_digest, XOR, b"").unwrap_err(),
         CAbiError::QueryRefused(-61)
     );
     drop(first);
     let second = File::open(&good).unwrap();
     let reused = std::os::fd::AsRawFd::as_raw_fd(&second) == first_fd;
-    let m = CAbiModule::load(&second, &good_digest, b"")
+    let m = CAbiModule::load(&second, &good_digest, XOR, b"")
         .unwrap_or_else(|e| panic!("the good library (fd reused: {reused}): {e:?}"));
     assert_eq!(m.family(), "nv-stx.test.xor.v1");
     drop(m);
@@ -189,7 +235,7 @@ fn ct_ext_93_a_reused_descriptor_number_never_returns_another_library() {
 #[test]
 fn ct_ext_94_a_panic_fail_stops_the_provider_and_the_host_survives() {
     let (path, digest) = copy_of("cabi_fixture");
-    let mut m = CAbiModule::load(&File::open(&path).unwrap(), &digest, b"").expect("load");
+    let mut m = CAbiModule::load(&File::open(&path).unwrap(), &digest, XOR, b"").expect("load");
     let mut out = vec![0u8; 8];
     let ok: &[u8] = b"ok";
     let panic_op: &[u8] = b"PANIC!!!";
@@ -208,7 +254,7 @@ fn ct_ext_94_a_panic_fail_stops_the_provider_and_the_host_survives() {
         Err(CAbiError::FailStopped)
     );
     // the same library (same inode, same statics): its query now answers NVSTX_E_PANIC
-    let again = CAbiModule::load(&File::open(&path).unwrap(), &digest, b"").unwrap_err();
+    let again = CAbiModule::load(&File::open(&path).unwrap(), &digest, XOR, b"").unwrap_err();
     assert_eq!(
         again,
         CAbiError::QueryRefused(-63),
@@ -223,7 +269,7 @@ fn ct_ext_94_a_panic_fail_stops_the_provider_and_the_host_survives() {
 #[test]
 fn ct_ext_94_a_missing_completion_fail_stops_without_touching_caller_buffers() {
     let (path, digest) = copy_of("cabi_fixture");
-    let mut m = CAbiModule::load(&File::open(&path).unwrap(), &digest, b"").expect("load");
+    let mut m = CAbiModule::load(&File::open(&path).unwrap(), &digest, XOR, b"").expect("load");
     let mut out = vec![0xEEu8; 8];
     let timeout = Duration::from_millis(100);
     let start = Instant::now();
