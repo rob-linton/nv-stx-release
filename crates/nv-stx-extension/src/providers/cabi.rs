@@ -24,12 +24,14 @@
 //! qualified fencing). [`CAbiModule::run_batch`] wraps that path for callers that hold only borrowed slices, by
 //! copying; it is never the data path.
 
+use std::collections::BTreeMap;
 use std::ffi::{CStr, CString, c_void};
 use std::fmt;
 use std::fs::File;
 use std::os::fd::AsRawFd;
 use std::os::unix::fs::FileExt;
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
+use std::sync::{Mutex, MutexGuard, PoisonError};
 use std::time::{Duration, Instant};
 
 use nv_stx_provider_abi::abi::{
@@ -77,8 +79,37 @@ pub enum CAbiError {
     /// The provider refused the batch or completed it with a non-zero status. The completion was received, so no
     /// buffer is outstanding.
     Provider(Status),
-    /// The provider panicked or never completed: the module is fail-stopped and its staging buffers stay leaked.
+    /// The provider panicked or never completed: the module is fail-stopped and its lent buffers stay leaked.
     FailStopped,
+    /// The family's fail-stops in this process have leaked [`LEAK_CAP_BATCHES`] batches or [`LEAK_CAP_BYTES`] bytes,
+    /// so the loader refuses the family until the process restarts (SEAM-16 0.20 §3.19.4). Nothing was loaded.
+    LeakCap {
+        /// Lent batches the family's fail-stops have leaked.
+        batches: u64,
+        /// Bytes those batches hold.
+        bytes: u64,
+    },
+}
+
+/// A family whose fail-stops have leaked this many lent batches in this process is refused by [`CAbiModule::load`]
+/// until the process restarts. A leaked batch is the safe end of a fail-stop (the provider may still hold it), so a
+/// provider that keeps failing must not be allowed to keep leaking.
+pub const LEAK_CAP_BATCHES: u64 = 4;
+
+/// The same cap in bytes: the lent buffers and descriptor arrays the family's fail-stops have leaked.
+pub const LEAK_CAP_BYTES: u64 = 64 * 1024 * 1024;
+
+/// Per family: (batches, bytes) leaked by fail-stops in this process.
+static LEAKS: Mutex<BTreeMap<String, (u64, u64)>> = Mutex::new(BTreeMap::new());
+
+fn leaks() -> MutexGuard<'static, BTreeMap<String, (u64, u64)>> {
+    // the tally is plain counters, consistent after any panic, so a poisoned lock is still safe to read and update
+    LEAKS.lock().unwrap_or_else(PoisonError::into_inner)
+}
+
+/// The lent batches and bytes that `family`'s fail-stops have leaked in this process (for metrics and operators).
+pub fn leaked(family: &str) -> (u64, u64) {
+    leaks().get(family).copied().unwrap_or((0, 0))
 }
 
 impl fmt::Display for CAbiError {
@@ -186,6 +217,13 @@ impl CAbiModule {
         family: &str,
         cfg: &[u8],
     ) -> Result<CAbiModule, CAbiError> {
+        // SEAM-16 INV-EXT-30: a fail-stop leaks the lent batch rather than free memory the provider may still hold, so
+        // a family that keeps fail-stopping is refused here, before anything is read or loaded, once its leaks reach
+        // the cap
+        let (batches, bytes) = leaked(family);
+        if batches >= LEAK_CAP_BATCHES || bytes >= LEAK_CAP_BYTES {
+            return Err(CAbiError::LeakCap { batches, bytes });
+        }
         // A duplicate descriptor, kept open for the life of the process once the library is loaded. dlopen first
         // matches an already-loaded object by its name, and `/proc/self/fd/<n>` names a descriptor number, which the
         // kernel reuses after a close. With a number that is never closed, the name belongs to this library alone, and
@@ -486,6 +524,31 @@ impl CAbiModule {
     /// descriptor allocation that its own drop could free.
     fn fail_stop(&mut self, batch: LentBatch) -> LentError {
         self.fail_stopped.store(true, Ordering::Release);
+        let desc_bytes = (self.in_desc.capacity() + self.out_desc.capacity())
+            * std::mem::size_of::<ProviderBuf>();
+        let buf_bytes: usize = batch
+            .inputs
+            .iter()
+            .chain(&batch.outputs)
+            .map(|b| b.len())
+            .sum();
+        let leaked_bytes = (buf_bytes + desc_bytes) as u64;
+        let (family_batches, family_bytes) = {
+            let mut tally = leaks();
+            let e = tally.entry(self.family.clone()).or_insert((0, 0));
+            e.0 += 1;
+            e.1 = e.1.saturating_add(leaked_bytes);
+            *e
+        };
+        tracing::error!(
+            family = %self.family,
+            leaked_bytes,
+            family_leaked_batches = family_batches,
+            family_leaked_bytes = family_bytes,
+            cap_batches = LEAK_CAP_BATCHES,
+            cap_bytes = LEAK_CAP_BYTES,
+            "provider fail-stopped: its lent batch is leaked, never freed; the family is refused once the cap is reached"
+        );
         let LentBatch { inputs, outputs } = batch;
         let _: &mut [Box<[u8]>] = inputs.leak();
         let _: &mut [Box<[u8]>] = outputs.leak();
