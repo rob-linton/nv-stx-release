@@ -15,7 +15,8 @@ nv-stx-types = { workspace = true }
 # `parse`, `serde`, never `display`), the workspace pin's feature set
 toml = { workspace = true }
 # SEAM-19 §3.10 (WP-D0-16 P5-3a): the effective-config file is canonical JSON with a SHA-256 digest; serde, serde_json
-# and aws-lc-rs are all [library] (schemas/workspace/dependency-policy.toml)
+# and aws-lc-rs are all [library] (schemas/workspace/dependency-policy.toml). serde_json also reads the SEAM-19 §3.27
+# platform BOM record (`nv-stx.platform-bom.v1`, src/bom.rs)
 aws-lc-rs = { workspace = true }
 serde = { workspace = true }
 serde_json = { workspace = true }
