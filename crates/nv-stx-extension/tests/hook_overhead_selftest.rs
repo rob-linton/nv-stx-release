@@ -6,64 +6,178 @@
 
 use std::path::{Path, PathBuf};
 use std::process::Command;
+use std::time::SystemTime;
 
-/// The built example, which must not be older than its source or than any library source it links: a build that skips
-/// examples (`--test`, `--lib`, `--examples`, which builds only the example's test harness) can leave a stale
-/// executable, and a run against it proves nothing about the current code. Observed twice: while writing this test,
-/// and when a `--examples` run left an example built before a `src/resolver.rs` change, so the zero-allocation
-/// falsification read `pass`. Missing or stale is a failure, never a skip.
+/// The built example, which must not be older than any source it was built from. A build that skips examples
+/// (`--test`, `--lib`, `--examples`, which builds only the example's test harness) can leave a stale executable, and a
+/// run against it proves nothing about the current code. That was observed twice: while writing this test, and when a
+/// `--examples` run left an example built before a `src/resolver.rs` change, so the zero-allocation falsification read
+/// `pass`. Missing or stale is a failure, never a skip.
+///
+/// "Built from" is cargo's own record: the dep-info file cargo writes beside the uplifted executable
+/// (`examples/hook_overhead.d`). It lists every source the example and its local dependencies were compiled from. A
+/// `#[cfg(test)]`-only module is not among them, and a change to one rightly does not relink the example. Comparing
+/// against every file under `src/` instead failed every train whose union changed `src/sandbox/spawn/tests.rs`
+/// (train-20261103T021158Z). The comparison is on cargo's own rebuild basis (source mtimes against the build), so it
+/// can disagree with cargo only when cargo's freshness is itself wrong.
 fn example() -> PathBuf {
-    let exe = find_example();
-    let dir = Path::new(env!("CARGO_MANIFEST_DIR"));
-    let mtime = |p: &Path| std::fs::metadata(p).and_then(|m| m.modified()).unwrap();
-    let mut sources = vec![dir.join("examples/hook_overhead.rs")];
-    rust_files(&dir.join("src"), &mut sources);
-    let newest = sources.iter().max_by_key(|p| mtime(p)).unwrap();
+    let me = std::env::current_exe().unwrap();
+    let dir = me.parent().and_then(Path::parent).unwrap().join("examples");
+    let exe = dir.join("hook_overhead");
+    let dep_info = dir.join("hook_overhead.d");
     assert!(
-        mtime(&exe) >= mtime(newest),
-        "{} is older than {}: rebuild the examples (run `cargo test -p nv-stx-extension` with all targets)",
+        exe.is_file() && dep_info.is_file(),
+        "no {} with its dep-info {}: build the examples (run `cargo test -p nv-stx-extension` with all targets)",
         exe.display(),
-        newest.display()
+        dep_info.display()
     );
+    let text = std::fs::read_to_string(&dep_info).unwrap();
+    if let Err(why) = stale_against_dep_info(&exe, &text, Path::new(env!("CARGO_MANIFEST_DIR"))) {
+        panic!(
+            "{why}: rebuild the examples (run `cargo test -p nv-stx-extension` with all targets)"
+        );
+    }
     exe
 }
 
-/// Every `.rs` file under `dir`, recursively.
-fn rust_files(dir: &Path, out: &mut Vec<PathBuf>) {
-    for e in std::fs::read_dir(dir).unwrap() {
-        let p = e.unwrap().path();
-        if p.is_dir() {
-            rust_files(&p, out);
-        } else if p.extension().is_some_and(|x| x == "rs") {
-            out.push(p);
+/// The prerequisites of the dep-info rule for `exe`: Makefile syntax, `\ ` an escaped space, `\` + newline a
+/// continuation.
+fn dep_info_sources(exe: &Path, text: &str) -> Result<Vec<PathBuf>, String> {
+    let joined = text.replace("\\\n", " ");
+    let rule = joined
+        .lines()
+        .find(|l| !l.trim().is_empty())
+        .ok_or("the dep-info is empty")?;
+    let (target, deps) = rule
+        .split_once(": ")
+        .ok_or_else(|| format!("the dep-info rule has no target: {rule:.80}"))?;
+    let canon = |p: &Path| std::fs::canonicalize(p).unwrap_or_else(|_| p.to_path_buf());
+    if canon(Path::new(target.trim())) != canon(exe) {
+        return Err(format!(
+            "the dep-info names {}, not {}",
+            target.trim(),
+            exe.display()
+        ));
+    }
+    let mut out = Vec::new();
+    let mut cur = String::new();
+    let mut chars = deps.chars().peekable();
+    while let Some(c) = chars.next() {
+        match c {
+            '\\' if chars.peek() == Some(&' ') => {
+                cur.push(' ');
+                chars.next();
+            }
+            ' ' | '\t' => {
+                if !cur.is_empty() {
+                    out.push(PathBuf::from(std::mem::take(&mut cur)));
+                }
+            }
+            _ => cur.push(c),
         }
     }
+    if !cur.is_empty() {
+        out.push(PathBuf::from(cur));
+    }
+    Ok(out)
 }
 
-/// `<target>/<profile>/examples/hook_overhead` (the uplifted name), else the newest `hook_overhead-<hash>`.
-fn find_example() -> PathBuf {
-    let me = std::env::current_exe().unwrap();
-    let dir = me.parent().and_then(Path::parent).unwrap().join("examples");
-    if dir.join("hook_overhead").is_file() {
-        return dir.join("hook_overhead");
+/// `Ok` when `exe` is at least as new as every source its dep-info lists. The list must name the example's source and
+/// at least one library source of this crate (`crate_dir`), so an empty or foreign list never passes.
+fn stale_against_dep_info(exe: &Path, text: &str, crate_dir: &Path) -> Result<(), String> {
+    let mtime = |p: &Path| -> Result<SystemTime, String> {
+        std::fs::metadata(p)
+            .and_then(|m| m.modified())
+            .map_err(|e| format!("{}: {e} (built from a file that is gone)", p.display()))
+    };
+    let sources = dep_info_sources(exe, text)?;
+    if !sources.contains(&crate_dir.join("examples/hook_overhead.rs"))
+        || !sources.iter().any(|s| s.starts_with(crate_dir.join("src")))
+    {
+        return Err(format!(
+            "the dep-info for {} does not list this crate's example and library sources",
+            exe.display()
+        ));
     }
-    std::fs::read_dir(&dir)
-        .into_iter()
-        .flatten()
-        .filter_map(Result::ok)
-        .filter(|e| {
-            let n = e.file_name().to_string_lossy().into_owned();
-            n.starts_with("hook_overhead-") && !n.contains('.')
-        })
-        .filter_map(|e| Some((e.metadata().ok()?.modified().ok()?, e.path())))
-        .max()
-        .map(|(_, p)| p)
-        .unwrap_or_else(|| {
-            panic!(
-                "no hook_overhead executable in {}: build the examples (run `cargo test` without --lib)",
-                dir.display()
-            )
-        })
+    let built = mtime(exe)?;
+    for s in &sources {
+        if mtime(s)? > built {
+            return Err(format!("{} is older than {}", exe.display(), s.display()));
+        }
+    }
+    Ok(())
+}
+
+/// The guard itself (no example involved): a listed source newer than the executable is stale; a newer file that is
+/// not listed (a `#[cfg(test)]`-only module) is not; and an empty, foreign or incomplete dep-info never passes.
+#[test]
+fn stale_guard_compares_only_the_sources_cargo_built_from() {
+    use std::fs::File;
+    use std::time::Duration;
+    let root = std::env::temp_dir().join(format!("hook-guard-{}", std::process::id()));
+    let _ = std::fs::remove_dir_all(&root);
+    let krate = root.join("my crate");
+    std::fs::create_dir_all(krate.join("src/sandbox")).unwrap();
+    std::fs::create_dir_all(krate.join("examples")).unwrap();
+    // a fixed instant: the test sets every mtime itself, so it needs no clock
+    let t0 = SystemTime::UNIX_EPOCH + Duration::from_secs(1_700_000_000);
+    let at = |p: &Path, t: SystemTime| {
+        File::create(p).unwrap();
+        File::options()
+            .write(true)
+            .open(p)
+            .unwrap()
+            .set_modified(t)
+            .unwrap();
+    };
+    let example_src = krate.join("examples/hook_overhead.rs");
+    let lib = krate.join("src/lib.rs");
+    let test_only = krate.join("src/sandbox/tests.rs");
+    let exe = root.join("hook_overhead");
+    at(&example_src, t0);
+    at(&lib, t0);
+    at(&test_only, t0);
+    at(&exe, t0 + Duration::from_secs(60));
+    let esc = |p: &Path| p.display().to_string().replace(' ', "\\ ");
+    let dep = format!(
+        "{}: {} \\\n {}\n",
+        exe.display(),
+        esc(&example_src),
+        esc(&lib)
+    );
+    // PRESERVE: everything listed is older than the executable
+    assert_eq!(stale_against_dep_info(&exe, &dep, &krate), Ok(()));
+    // PRESERVE: a newer cfg(test)-only file is not listed, so it does not make the example stale (the train's case)
+    at(&test_only, t0 + Duration::from_secs(120));
+    assert_eq!(stale_against_dep_info(&exe, &dep, &krate), Ok(()));
+    // DENY: a newer listed library source does
+    at(&lib, t0 + Duration::from_secs(120));
+    let e = stale_against_dep_info(&exe, &dep, &krate).unwrap_err();
+    assert!(e.contains("is older than") && e.contains("lib.rs"), "{e}");
+    at(&lib, t0);
+    // DENY: an empty dep-info, one for another executable, one missing the library, and a listed file that is gone
+    assert!(stale_against_dep_info(&exe, "", &krate).is_err());
+    let other = dep.replacen(&exe.display().to_string(), "/elsewhere/hook_overhead", 1);
+    assert!(
+        stale_against_dep_info(&exe, &other, &krate)
+            .unwrap_err()
+            .contains("names")
+    );
+    let no_lib = format!("{}: {}\n", exe.display(), esc(&example_src));
+    assert!(stale_against_dep_info(&exe, &no_lib, &krate).is_err());
+    let gone = format!(
+        "{}: {} {} {}\n",
+        exe.display(),
+        esc(&example_src),
+        esc(&lib),
+        esc(&krate.join("src/gone.rs"))
+    );
+    assert!(
+        stale_against_dep_info(&exe, &gone, &krate)
+            .unwrap_err()
+            .contains("gone")
+    );
+    let _ = std::fs::remove_dir_all(&root);
 }
 
 #[test]
