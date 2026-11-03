@@ -540,6 +540,27 @@ fn local_meta_refusals_render_and_life() {
     assert_eq!(b["wrong-binary"][2], json!([]), "{r}");
     assert_eq!(b["good"], json!(["ok", "0o755"]), "{r}");
     assert_eq!(b["tampered-cache"], "the pinned pd", "{r}");
+    // the download cap: an endless mirror stream is read to tar_len + 1 at most, refused, nothing left
+    assert_eq!(b["endless"][0], "refused", "{r}");
+    assert!(
+        b["endless"][1]
+            .as_str()
+            .unwrap()
+            .contains("not the pinned tarball"),
+        "{r}"
+    );
+    assert_eq!(b["endless"][2], json!([]), "{r}");
+    assert_eq!(b["endless"][3], true, "read past the cap: {r}");
+    // a cut download is refused with its cause, and no partial tarball stays in the cache
+    assert_eq!(b["cut"][0], "refused", "{r}");
+    assert!(
+        b["cut"][1]
+            .as_str()
+            .unwrap()
+            .contains("cannot fetch pd-v8.5.8-linux-amd64.tar.gz: IncompleteRead"),
+        "{r}"
+    );
+    assert_eq!(b["cut"][2], json!([]), "{r}");
     assert_eq!(
         r["render"],
         json!({"loopback": true, "status_off": true, "allowed_cn": true, "wildcard_refused": true})
@@ -607,6 +628,24 @@ with open(os.path.join(cache, "pd-server"), "wb") as f:
     f.write(b"tampered")
 got = lm.ensure_binaries(cache, pins={"pd": pin}, fetch=fetch_with(good))
 res["tampered-cache"] = open(got["pd"], "rb").read().decode()
+# the real download loop (no fetch= hook; urlopen faked): an endless stream is read only to the pinned length plus
+# one byte and refused; a cut download (IncompleteRead) is refused; neither leaves a partial file
+import http.client, urllib.request
+class Endless:
+    def __init__(self): self.read_total = 0
+    def __enter__(self): return self
+    def __exit__(self, *a): return False
+    def read(self, n):
+        self.read_total += n; return b"x" * n
+class Cut(Endless):
+    def read(self, n): raise http.client.IncompleteRead(b"x", 10)
+for case, stream in (("endless", Endless()), ("cut", Cut())):
+    urllib.request.urlopen = lambda url, timeout=0, s=stream: s
+    c2 = os.path.join(D, "cache-" + case)
+    try:
+        lm.ensure_binaries(c2, pins={"pd": pin}); res[case] = ["ok"]
+    except lm.Refused as e:
+        res[case] = ["refused", str(e), sorted(os.listdir(c2)), stream.read_total <= pin["tar_len"] + 1]
 out["binaries"] = res
 
 tls = {"ca": "/c/ca.crt", "cert": "/c/s.crt", "key": "/c/s.key", "allowed_cn": ["tikv-pd.r", "storage/q/cp-019.r"]}
