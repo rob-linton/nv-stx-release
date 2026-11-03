@@ -7,6 +7,26 @@
 //! (§3.4), `handle` (§3.5, `ByteRange`), `principal` (§3.6, `CredentialRef`), `guard` (§3.13b, `PolicyGuardKey`,
 //! `PolicyGuardSet`), `processing` (SEAM-16's shared `ReleaseState`, OD-EXT-02), `action` (§3.13c, `ActionId`),
 //! `repr` (§3.11, `ReprTag`), `context` (§3.13, `BucketContext`) and `DomainError` (§6).
+//!
+//! The mint seal (§3.13, 0.27; CT-DM-12): this crate re-exports only the type [`MintToken`], which names the token the
+//! kernel-only constructors take. Nothing here builds one:
+//!
+//! ```compile_fail
+//! let forged = nv_stx_types::MintToken { _private: () };
+//! ```
+//!
+//! ```compile_fail
+//! let forged: nv_stx_types::MintToken = Default::default();
+//! ```
+//!
+//! ```compile_fail
+//! let forged = nv_stx_types::token(); // the constructor is never re-exported
+//! ```
+//!
+//! ```
+//! fn takes_a_seal(_seal: &nv_stx_types::MintToken) {}
+//! let _ = takes_a_seal;
+//! ```
 #![forbid(unsafe_code)]
 
 pub mod action;
@@ -50,9 +70,11 @@ pub use profile::{
     CodecSelection, DedupSelection, HardwareClass, ProfileId, ProfileRef, ProviderRef, Selection,
 };
 pub use repr::ReprTag;
+// SEAM-02 INV-DM-32: the seal of the kernel-only constructors; only the type is re-exported, never `token()`
+pub use nv_stx_mint_seal::MintToken;
 pub use scope::{BucketScope, NamespaceScope, TenantScope};
 pub use topology::{DeploymentRole, HostClass, InstanceRef, ServiceInstanceRef, ServiceRole};
 pub use version::{PublicVersionId, PublicVersionSelector, VersionKind, VersionSeq, VersionToken};
 
 /// Version of the seam document this crate implements (`PLANS/architecture/seams/SEAM-02-domain-model.md`).
-pub const SEAM_VERSION: &str = "0.26";
+pub const SEAM_VERSION: &str = "0.27";

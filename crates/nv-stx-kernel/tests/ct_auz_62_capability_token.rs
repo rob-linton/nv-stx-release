@@ -72,8 +72,11 @@ fn fixture() -> Fixture {
 
 fn fixture_with_op(op: u16) -> Fixture {
     let obj = object(2);
+    // SEAM-02 INV-DM-32: this crate's own test takes the token (0.27; nv-stx-kernel is a confined dependent of the seal)
+    let seal = nv_stx_mint_seal::token();
     let binding = CapabilityBinding::new(
-        ObjectVersionIdentity::new(obj.clone(), tid::<_>(4)),
+        &seal,
+        ObjectVersionIdentity::new(&seal, obj.clone(), tid::<_>(4)),
         ByteRange::new(0, 1024).unwrap(),
         OperationCode(op),
         ServiceInstanceRef {

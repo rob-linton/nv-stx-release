@@ -167,8 +167,11 @@ fn ct_dm_35_kernel_binding_encodes_to_the_reference_and_its_claim_matches() {
         role: ServiceRole::Storage,
     };
     let binding_id: BindingId = tid::<_>(6);
+    // SEAM-02 INV-DM-32: this crate's own tests may take the token (0.27; nv-stx-types is a confined dependent of the seal)
+    let seal = nv_stx_mint_seal::token();
     let full = CapabilityBinding::new(
-        ObjectVersionIdentity::new(object.clone(), generation),
+        &seal,
+        ObjectVersionIdentity::new(&seal, object.clone(), generation),
         ByteRange::new(0, 1024).unwrap(),
         OperationCode(21),
         worker,
@@ -184,7 +187,8 @@ fn ct_dm_35_kernel_binding_encodes_to_the_reference_and_its_claim_matches() {
     assert_eq!(claim.to_cbe_vec(), full.to_cbe_vec());
 
     let minimal = CapabilityBinding::new(
-        ObjectVersionIdentity::new(object, generation),
+        &seal,
+        ObjectVersionIdentity::new(&seal, object, generation),
         ByteRange::new(0, 1024).unwrap(),
         OperationCode(21),
         worker,

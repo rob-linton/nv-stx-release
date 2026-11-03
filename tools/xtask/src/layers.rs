@@ -359,6 +359,12 @@ pub fn check(ws: &Workspace, layers: &Layers) -> Findings {
                 files.push((rel, text));
             }
         }
+        // SEAM-02 INV-DM-32: the source half of the MintToken seal (SEAM-01 0.46, CT-WS-62)
+        for (rel, text) in &files {
+            for e in mint_seal_violations(&p.name, rel, text) {
+                f.err(format!("INV-WS-40: {}: {rel}: {e}", p.name));
+            }
+        }
         // SEAM-01 INV-WS-40: [mint.dev-only] constructors only in the owner and in its grantees' dev-only code (0.39)
         let test_only = test_only_src_files(&files);
         for (rel, text) in &files {
@@ -395,6 +401,10 @@ pub fn check(ws: &Workspace, layers: &Layers) -> Findings {
                 // the kernel-only scan does not depend on the file's kind, so a walked file is already covered
                 if own.is_none() {
                     for e in kernel_only_constructor_violations(&p.name, ttext) {
+                        f.err(format!("INV-WS-40: {shown} (included from {rel}): {e}"));
+                    }
+                    // an included file is compiled as the includer's: read it under the includer's kind
+                    for e in mint_seal_violations(&p.name, rel, ttext) {
                         f.err(format!("INV-WS-40: {shown} (included from {rel}): {e}"));
                     }
                 }
@@ -1375,8 +1385,9 @@ pub const KERNEL_ONLY_CONSTRUCTORS: &[(&str, &str)] = &[
 /// `RequestContext::with_resolved`, `ResolvedVersion::new`, `ObjectVersionIdentity::new` and (0.22)
 /// `CapabilityBinding::new`. Their `mint-context` /
 /// `mint-ids` cfg gate is not a seal: the kernel enables both features on `nv-stx-types`, and Cargo feature unification
-/// then compiles them into every crate whose graph contains the kernel (lb, storage, agent, kms). So this static scan is
-/// the seal, run over every package except `nv-stx-kernel` and `nv-stx-types` (#360 review, 2 November 2026). Since
+/// then compiles them into every crate whose graph contains the kernel (lb, storage, agent, kms). This static scan, run
+/// over every package except `nv-stx-kernel` and `nv-stx-types` (#360 review, 2 November 2026), is a second fence; since
+/// SEAM-01 0.46 the structural seal is the `&MintToken` parameter (`mint_seal_violations`, CT-WS-62). Since
 /// SEAM-01 0.39 (#463 review F3) it refuses every route, not only a direct call: a path with or without a call, a
 /// qualified path, an `impl … for` the type (its `Self::`), a rename of the type, and `::mint`, `::with_resolved` or
 /// `::new` on a macro metavariable.
@@ -1419,6 +1430,84 @@ pub fn kernel_only_constructor_violations(pkg: &str, src: &str) -> Vec<String> {
         }
     }
     v.into_iter().collect()
+}
+
+/// The packages that may name the SEAM-02 mint seal (0.27): the type's re-exporter and its only caller. The manifest
+/// edge is confined by `dependency-policy.toml` `[first-party.confined]` (check-deps, INV-WS-57); these source rules
+/// close what an edge rule cannot see.
+pub const MINT_SEAL_HOLDERS: &[&str] = &["nv-stx-types", "nv-stx-kernel"];
+
+/// SEAM-02 0.27 (INV-DM-32), SEAM-01 0.46: the source half of the `MintToken` seal, for one file of `pkg` at `rel`
+/// (package-relative). Four rules:
+/// - no package other than [`MINT_SEAL_HOLDERS`] names `MintToken` or `nv_stx_mint_seal` at all. A zero-sized token
+///   could be forged with `transmute(())` or `mem::zeroed` in an unsafe-allowlisted module; naming the type is refused
+///   everywhere outside the holders, and calling a kernel-only constructor stays refused by
+///   [`kernel_only_constructor_violations`];
+/// - `nv-stx-types` product code (`src/`) re-exports only `nv_stx_mint_seal::MintToken`, never the crate, a glob or
+///   `token`, and never calls `token`;
+/// - `nv-stx-kernel` product code re-exports neither the seal crate nor `MintToken`;
+/// - no public `nv-stx-kernel` item (fn, const, static, type alias or field) returns or holds a `MintToken`: the
+///   kernel's token is `pub(crate)`.
+///
+/// The seal crate itself (`nv-stx-mint-seal`) defines the type and is exempt; nothing else is.
+pub fn mint_seal_violations(pkg: &str, rel: &str, src: &str) -> Vec<String> {
+    let code = scan_code(src);
+    let has = |pat: &str| Regex::new(pat).is_ok_and(|re| re.is_match(&code));
+    let mut v = Vec::new();
+    if pkg == "nv-stx-mint-seal" {
+        return v;
+    }
+    if !MINT_SEAL_HOLDERS.contains(&pkg) {
+        if has(r"\bMintToken\b") {
+            v.push(format!(
+                "{pkg} names MintToken; only {MINT_SEAL_HOLDERS:?} may (SEAM-02 INV-DM-32, the mint seal)"
+            ));
+        }
+        if has(r"\bnv_stx_mint_seal\b") {
+            v.push(format!(
+                "{pkg} names nv_stx_mint_seal; only {MINT_SEAL_HOLDERS:?} may (SEAM-02 INV-DM-32)"
+            ));
+        }
+        return v;
+    }
+    if !rel.starts_with("src/") {
+        return v; // the holders' own tests may take a token
+    }
+    if pkg == "nv-stx-types" {
+        let Ok(re) = Regex::new(r"\bpub\s+use\s+(?:::)?nv_stx_mint_seal\b[^;]*;") else {
+            return v;
+        };
+        for m in re.find_iter(&code) {
+            let s: String = m.as_str().split_whitespace().collect();
+            if s != "pubusenv_stx_mint_seal::MintToken;" {
+                v.push(format!(
+                    "nv-stx-types re-exports `{}`; only `pub use nv_stx_mint_seal::MintToken;` is allowed (INV-DM-32)",
+                    m.as_str()
+                ));
+            }
+        }
+        if has(r"\bnv_stx_mint_seal\s*::\s*(?:\{[^}]*)?\btoken\b") {
+            v.push(
+                "nv-stx-types calls nv_stx_mint_seal::token; only the kernel may (INV-DM-32)"
+                    .to_owned(),
+            );
+        }
+    }
+    if pkg == "nv-stx-kernel" {
+        if has(r"\bpub\s+use\s+[^;]*\b(?:nv_stx_mint_seal|MintToken)\b") {
+            v.push("nv-stx-kernel re-exports the mint seal or MintToken (INV-DM-32)".to_owned());
+        }
+        if has(r"\bpub\s+(?:const|static|fn|type)\b[^;{=]*\bMintToken\b")
+            || has(r"\bpub\s+(?:const|static)\s+[A-Za-z_][A-Za-z0-9_]*\s*:[^=;]*\bMintToken\b")
+            || has(r"\bpub\s+[a-z_][a-z0-9_]*\s*:\s*[^,;)]*\bMintToken\b")
+        {
+            v.push(
+                "a public nv-stx-kernel item returns or holds a MintToken; the kernel's token is pub(crate) (INV-DM-32)"
+                    .to_owned(),
+            );
+        }
+    }
+    v
 }
 
 /// A `[kms-providers]` package may name only its listed `nv_stx_kms_core` modules (CT-WS-37).
@@ -3062,5 +3151,115 @@ mod tests {
             "{f:?}"
         );
         assert!(!f.has("nv-stx-journal"), "{f:?}");
+    }
+
+    /// CT-WS-62 (SEAM-01 0.46; SEAM-02 0.27 INV-DM-32): the source half of the MintToken seal.
+    /// DENY: a non-holder naming the type (a by-name `mem::zeroed` or `transmute` forgery; an unsafe-allowlisted
+    /// module is no exception, and an inferred forgery is refused at its constructor call by CT-WS-23) or the seal crate; nv-stx-types re-exporting the crate, a glob or
+    /// `token`, or calling `token` in product code; the kernel re-exporting the seal or the type, or a public item that
+    /// returns or holds a token. PRESERVE: types' one `pub use nv_stx_mint_seal::MintToken;`, the kernel's
+    /// `pub(crate) const SEAL`, and both holders' own tests taking a token.
+    #[test]
+    fn ct_ws_62_mint_seal_source_rules() {
+        for (pkg, src) in [
+            (
+                "nv-stx-nvidia-sys",
+                "let t: MintToken = unsafe { core::mem::zeroed() };",
+            ),
+            (
+                "nv-stx-transport",
+                "let t = unsafe { core::mem::transmute::<(), nv_stx_types::MintToken>(()) };",
+            ),
+            ("nv-stx-lb", "let t = nv_stx_mint_seal::token();"),
+            ("nv-stx-storage", "use nv_stx_types::MintToken as Seal;"),
+            ("nv-stx-auth", "fn f(_: &MintToken) {}"),
+        ] {
+            assert!(
+                !mint_seal_violations(pkg, "src/lib.rs", src).is_empty(),
+                "{pkg}: {src}"
+            );
+            // a non-holder is refused in its tests too: its test build links the kernel's graph
+            assert!(
+                !mint_seal_violations(pkg, "tests/t.rs", src).is_empty(),
+                "{pkg} tests: {src}"
+            );
+        }
+        for src in [
+            "pub use nv_stx_mint_seal;",
+            "pub use nv_stx_mint_seal::*;",
+            "pub use nv_stx_mint_seal::{MintToken, token};",
+            "pub use nv_stx_mint_seal::token;",
+            "fn f() { let _ = nv_stx_mint_seal::token(); }",
+            "use nv_stx_mint_seal::{token}; fn f() { let _ = token(); }",
+        ] {
+            assert!(
+                !mint_seal_violations("nv-stx-types", "src/lib.rs", src).is_empty(),
+                "types: {src}"
+            );
+        }
+        for src in [
+            "pub use nv_stx_mint_seal::MintToken;",
+            "pub use nv_stx_types::MintToken;",
+            "pub fn seal() -> MintToken { nv_stx_mint_seal::token() }",
+            "pub const SEAL: nv_stx_types::MintToken = nv_stx_mint_seal::token();",
+            "pub static SEAL: MintToken = nv_stx_mint_seal::token();",
+            "pub struct Leak { pub seal: MintToken }",
+        ] {
+            assert!(
+                !mint_seal_violations("nv-stx-kernel", "src/authority.rs", src).is_empty(),
+                "kernel: {src}"
+            );
+        }
+        // PRESERVE
+        assert!(
+            mint_seal_violations(
+                "nv-stx-types",
+                "src/lib.rs",
+                "pub use nv_stx_mint_seal::MintToken;"
+            )
+            .is_empty()
+        );
+        assert!(
+            mint_seal_violations(
+                "nv-stx-types",
+                "src/context.rs",
+                "pub fn mint(_seal: &crate::MintToken, p: Parts) -> Self { Self::from(p) }"
+            )
+            .is_empty()
+        );
+        assert!(
+            mint_seal_violations(
+                "nv-stx-kernel",
+                "src/authority.rs",
+                "pub(crate) const SEAL: nv_stx_types::MintToken = nv_stx_mint_seal::token();\n\
+             pub fn mint_request_context(a: &A) -> R { RequestContext::mint(&SEAL, p) }"
+            )
+            .is_empty()
+        );
+        for pkg in MINT_SEAL_HOLDERS {
+            assert!(
+                mint_seal_violations(pkg, "tests/t.rs", "let seal = nv_stx_mint_seal::token();")
+                    .is_empty(),
+                "{pkg}"
+            );
+        }
+        // the seal crate defines the type and its constructor
+        assert!(
+            mint_seal_violations(
+                "nv-stx-mint-seal",
+                "src/lib.rs",
+                "pub struct MintToken { _private: () }\npub const fn token() -> MintToken { MintToken { _private: () } }"
+            )
+            .is_empty()
+        );
+        // comments and string literals are not code
+        assert!(
+            mint_seal_violations(
+                "nv-stx-lb",
+                "src/lib.rs",
+                "// MintToken\nlet s = \"nv_stx_mint_seal\";"
+            )
+            .is_empty()
+        );
     }
 }

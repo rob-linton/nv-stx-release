@@ -14,6 +14,9 @@ serde = ["dep:serde"]
 
 [dependencies]
 nv-stx-errors = { workspace = true }
+# SEAM-02 0.27 §3.13, INV-DM-32: the kernel-only constructors take a `&MintToken`; this crate re-exports the type only,
+# never `token()` (SEAM-01 [first-party.confined] and the check-layers re-export rule)
+nv-stx-mint-seal = { workspace = true }
 serde = { workspace = true, optional = true }
 
 [dev-dependencies]

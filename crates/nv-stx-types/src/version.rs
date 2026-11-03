@@ -295,9 +295,13 @@ pub struct ObjectVersionIdentity {
 
 impl ObjectVersionIdentity {
     /// The kernel's constructor (OD-DM-17).
-    // SEAM-02 INV-DM-32: only the kernel mints identities
+    // SEAM-02 INV-DM-32: only the kernel mints identities; the token is the seal (0.27)
     #[cfg(feature = "mint-ids")]
-    pub fn new(object: ObjectIdentity, generation: InternalGenerationId) -> Self {
+    pub fn new(
+        _seal: &crate::MintToken,
+        object: ObjectIdentity,
+        generation: InternalGenerationId,
+    ) -> Self {
         Self { object, generation }
     }
 
@@ -362,9 +366,10 @@ impl ResolvedVersion {
     ///
     /// # Errors
     /// `MalformedEncoding` when the manifest and length do not match the kind.
-    // SEAM-02 INV-DM-32: only the kernel mints a resolved version
+    // SEAM-02 INV-DM-32: only the kernel mints a resolved version; the token is the seal (0.27)
     #[cfg(feature = "mint-ids")]
     pub fn new(
+        _seal: &crate::MintToken,
         identity: ObjectVersionIdentity,
         seq: VersionSeq,
         public: PublicVersionId,

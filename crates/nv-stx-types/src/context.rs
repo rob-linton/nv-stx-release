@@ -351,14 +351,15 @@ pub struct CapabilityBinding {
 }
 
 impl CapabilityBinding {
-    /// The kernel's constructor (OD-DM-17).
-    // SEAM-02 INV-DM-32: only the kernel builds a capability binding
+    /// The kernel's constructor (OD-DM-17). `_seal` is the kernel's [`crate::MintToken`] (0.27).
+    // SEAM-02 INV-DM-32: only the kernel builds a capability binding; the token is the seal
     #[cfg(feature = "mint-ids")]
     #[allow(
         clippy::too_many_arguments,
-        reason = "the eight SEAM-02 §3.13 fields, in their declared order"
+        reason = "the token, then the eight SEAM-02 §3.13 fields in their declared order"
     )]
     pub fn new(
+        _seal: &crate::MintToken,
         version: ObjectVersionIdentity,
         range: ByteRange,
         operation: OperationCode,
@@ -624,9 +625,9 @@ impl RequestContext {
     ///
     /// # Errors
     /// `ScopeMismatch` when an object is named without a bucket.
-    // SEAM-02 INV-DM-32: only the kernel mints a context
+    // SEAM-02 INV-DM-32: only the kernel mints a context; the token is the seal (0.27)
     #[cfg(feature = "mint-context")]
-    pub fn mint(p: RequestContextParts) -> Result<Self, DomainError> {
+    pub fn mint(_seal: &crate::MintToken, p: RequestContextParts) -> Result<Self, DomainError> {
         if p.object.is_some() && p.bucket.is_none() {
             return Err(DomainError::ScopeMismatch);
         }
@@ -762,8 +763,13 @@ impl RequestContext {
     /// `ScopeMismatch` (concealed, INV-DM-18) when the version belongs to another namespace, bucket or key, or the
     /// context names no unresolved object; `ContextWidening` when the context is already resolved.
     // SEAM-02 INV-DM-18: a resolved version is checked against the context's own scope, bucket and exact key
+    // SEAM-02 INV-DM-32: kernel-only; the token is the seal (0.27)
     #[cfg(feature = "mint-context")]
-    pub fn with_resolved(mut self, r: ResolvedVersion) -> Result<Self, DomainError> {
+    pub fn with_resolved(
+        mut self,
+        _seal: &crate::MintToken,
+        r: ResolvedVersion,
+    ) -> Result<Self, DomainError> {
         let key = match &self.object {
             Some(ObjectTarget::Unresolved { key, .. }) => key,
             Some(ObjectTarget::Resolved(_)) => return Err(DomainError::ContextWidening),

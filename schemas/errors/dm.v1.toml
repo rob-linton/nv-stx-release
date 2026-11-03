@@ -1,5 +1,5 @@
 x-nv-stx-seam = "SEAM-02"
-x-nv-stx-seam-version = "0.26"
+x-nv-stx-seam-version = "0.27"
 
 # SEAM-02 domain-model codes, domain 0x02 (SEAM-20 §3.4 fragment format; OD-ERR-02 (a)).
 # Meanings and table order: SEAM-02 §6 (ordinals 1-20 in that order, codes listed left to right within a row). Kind
