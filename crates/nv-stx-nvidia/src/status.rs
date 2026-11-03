@@ -32,6 +32,9 @@ pub enum ShimStatus {
     InternalException,
     Internal,
     VendorUnknown,
+    /// A Rust panic caught at a provider export (SEAM-10 0.7, §3.5; SEAM-16 §3.19.4). The NVIDIA shim never
+    /// returns it.
+    Panic,
     /// A value outside the §3.5 table (a newer shim, or corruption): always an error.
     Unknown(i32),
 }
@@ -70,6 +73,7 @@ const TABLE: &[(i32, ShimStatus)] = &[
     ),
     (sys::NVSTX_E_INTERNAL, ShimStatus::Internal),
     (sys::NVSTX_E_VENDOR_UNKNOWN, ShimStatus::VendorUnknown),
+    (sys::NVSTX_E_PANIC, ShimStatus::Panic),
 ];
 
 impl ShimStatus {
@@ -108,7 +112,8 @@ mod tests {
 
     #[test]
     fn ct_ffi_02_every_header_status_round_trips() {
-        assert_eq!(TABLE.len(), 24, "§3.5 lists 24 error statuses");
+        // 25 since SEAM-10 0.7 added NVSTX_E_PANIC (-63)
+        assert_eq!(TABLE.len(), 25, "§3.5 lists 25 error statuses");
         for (raw, s) in TABLE {
             assert_eq!(ShimStatus::from_raw(*raw), *s);
             assert_eq!(s.raw(), *raw);

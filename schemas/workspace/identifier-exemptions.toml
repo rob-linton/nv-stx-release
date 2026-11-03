@@ -1,5 +1,5 @@
 # x-nv-stx-seam: SEAM-01
-# x-nv-stx-seam-version: 0.41
+# x-nv-stx-seam-version: 0.42
 #
 # Grandfathered cloud resource identifiers (SEAM-01 §3.21, INV-WS-58, CT-WS-57). Each entry names one committed evidence
 # file that named an identifier from `nv-stx-testkit::secrets::IDENTIFIER_PATTERNS` (today the EC2 instance ID) before
@@ -43,12 +43,6 @@ reason = "build record written before SEAM-01 0.22; it names its builder by inst
 path   = "evidence/builds/wp-d1-05/builder-start-stop.txt"
 sha256 = "3bae79ad31ca95db6e464e0af5a82e355cabf918cac830f2d4da40249beaf6e7"
 count  = 11
-reason = "build record written before SEAM-01 0.22; it names its builder by instance ID"
-
-[[grandfathered]]
-path   = "evidence/builds/wp-m0-02/aarch64-ci/README.md"
-sha256 = "113cf408f0d07b669af82012ea8d9c5725ed6e975fdf025bbaf22dad60abafd1"
-count  = 1
 reason = "build record written before SEAM-01 0.22; it names its builder by instance ID"
 
 [[grandfathered]]

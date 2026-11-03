@@ -28,43 +28,12 @@ extern "C" {
 /* SEAM-10 §3.6: ABI version and the seam document version (diagnostic only, §3.2 step 4). */
 #define NVSTX_SHIM_ABI_MAJOR 1u
 #define NVSTX_SHIM_ABI_MINOR 0u
-#define NVSTX_SHIM_SEAM_VERSION "0.6"
+#define NVSTX_SHIM_SEAM_VERSION "0.7"
 
-/* ---- §3.5 status codes: 0 is the only success value ---- */
-typedef int32_t nvstx_status_t;
-#define NVSTX_OK                       0
-#define NVSTX_E_INVALID_ARGUMENT      (-1)
-#define NVSTX_E_OUT_OF_BOUNDS         (-2)
-#define NVSTX_E_STALE_HANDLE          (-3)
-#define NVSTX_E_WRONG_HANDLE_KIND     (-4)
-#define NVSTX_E_ABI_MISMATCH          (-5)
-#define NVSTX_E_OWNER_MISMATCH        (-6)
-#define NVSTX_E_UNSUPPORTED           (-10)
-#define NVSTX_E_NOT_QUALIFIED         (-11)
-#define NVSTX_E_LIMIT_EXCEEDED        (-12)
-#define NVSTX_E_QUEUE_FULL            (-20)
-#define NVSTX_E_NO_MEMORY             (-21)
-#define NVSTX_E_RESOURCE_EXHAUSTED    (-22)
-#define NVSTX_E_BUSY                  (-23)
-#define NVSTX_E_NOT_CANCELLABLE       (-24)
-#define NVSTX_E_CANCELLED             (-30)
-#define NVSTX_E_DEVICE_ERROR          (-40)
-#define NVSTX_E_DATA_INTEGRITY        (-41)
-#define NVSTX_E_REMOTE_ERROR          (-42)
-#define NVSTX_E_TRANSPORT_UNAVAILABLE (-43)
-#define NVSTX_E_FENCED                (-50)
-#define NVSTX_E_FENCE_UNPROVEN        (-51)
-#define NVSTX_E_INTERNAL_EXCEPTION    (-60)
-#define NVSTX_E_INTERNAL              (-61)
-#define NVSTX_E_VENDOR_UNKNOWN        (-62)
-
-/* §3.5 vendor component ids (nvstx_error_detail_t.vendor_component, nvstx_log_record_t.component). */
-#define NVSTX_VC_SHIM  1u
-#define NVSTX_VC_DOCA  2u
-#define NVSTX_VC_NIXL  3u
-#define NVSTX_VC_CUOBJ 4u
-#define NVSTX_VC_LIBC  5u
-#define NVSTX_VC_UCX   6u
+/* ---- §3.3, §3.5 shared conventions (0.7): the status type and values, vendor component ids, nvstx_hdr_t and
+ * nvstx_error_detail_t live in native/include/nvstx_common.h, which the SEAM-16 provider C ABI includes too. The
+ * include is relative to this header, so no build needs another include path. ---- */
+#include "../../include/nvstx_common.h"
 
 /* §3.13 build flags (nvstx_build_info_t.build_flags). Production admission rejects FAULT_INJECTION, NULL_BACKEND
  * and SANITIZER builds (§3.2 step 4, §3.19). */
@@ -72,14 +41,6 @@ typedef int32_t nvstx_status_t;
 #define NVSTX_BUILD_NULL_BACKEND    0x2u
 #define NVSTX_BUILD_SANITIZER       0x4u
 #define NVSTX_BUILD_DEBUG           0x8u
-
-/* ---- §3.3 common header: every crossing struct begins with it (exceptions listed in §3.3) ---- */
-typedef struct nvstx_hdr {
-  uint32_t struct_size;    /* 0 */
-  uint32_t struct_version; /* 4 */
-  uint64_t required_flags; /* 8  unknown bits => NVSTX_E_ABI_MISMATCH, never stripped */
-} nvstx_hdr_t;
-NVSTX_STATIC_ASSERT(sizeof(nvstx_hdr_t) == 16, "nvstx_hdr_t is 16 bytes (SEAM-10 §3.3)");
 
 /* ---- §3.4 handles: values, not pointers. raw = kind(8) | slot(24) | generation(32); raw == 0 is NULL ---- */
 typedef struct nvstx_handle {
@@ -95,18 +56,6 @@ NVSTX_STATIC_ASSERT(sizeof(nvstx_handle_t) == 8, "nvstx_handle_t is 8 bytes (SEA
 #define NVSTX_HK_KEY    0x06u
 #define NVSTX_HK_PEER   0x07u
 #define NVSTX_HK_DOMAIN 0x08u /* reserved: no function in ABI v1.0 (OD-FFI-20) */
-
-/* ---- §3.5 error detail (begins with struct_size, §3.3 exception) ---- */
-typedef struct nvstx_error_detail {
-  uint32_t struct_size;      /*  0 */
-  uint32_t struct_version;   /*  4 */
-  int64_t  vendor_code;      /*  8  raw vendor error value, 0 if none */
-  uint32_t vendor_component; /* 16  NVSTX_VC_* */
-  uint32_t message_id;       /* 20  stable id in schemas/errors/nvstx-shim-status.v1.json */
-  char     message[96];      /* 24  NUL-terminated; no addresses, keys, tokens or payload */
-} nvstx_error_detail_t;
-NVSTX_STATIC_ASSERT(sizeof(nvstx_error_detail_t) == 120, "nvstx_error_detail_t is 120 bytes (SEAM-10 §3.5)");
-NVSTX_STATIC_ASSERT(offsetof(nvstx_error_detail_t, message) == 24, "message at offset 24");
 
 /* ---- §3.6 auxiliary structs ---- */
 typedef struct nvstx_name {

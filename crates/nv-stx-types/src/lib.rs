@@ -49,4 +49,4 @@ pub use topology::{DeploymentRole, HostClass, InstanceRef, ServiceInstanceRef, S
 pub use version::{PublicVersionId, PublicVersionSelector, VersionKind, VersionSeq, VersionToken};
 
 /// Version of the seam document this crate implements (`PLANS/architecture/seams/SEAM-02-domain-model.md`).
-pub const SEAM_VERSION: &str = "0.21";
+pub const SEAM_VERSION: &str = "0.22";

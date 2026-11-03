@@ -95,6 +95,20 @@ pub struct ServiceInstanceRef {
     pub role: ServiceRole,
 }
 
+impl Cbe for ServiceInstanceRef {
+    /// `node` (16) then `role` (u16); no struct header (SEAM-02 §3.16; 0.22).
+    fn encode(&self, w: &mut Writer) {
+        self.node.encode(w);
+        self.role.encode(w);
+    }
+    fn decode(r: &mut Reader<'_>) -> Result<Self, DomainError> {
+        Ok(Self {
+            node: NodeId::decode(r)?,
+            role: ServiceRole::decode(r)?,
+        })
+    }
+}
+
 /// The fenced identity of one service-role instance, carried on the wire (shape from SEAM-11 §3.3; semantics
 /// SEAM-11). A restarted, re-admitted or re-authorized instance has a higher `generation`.
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
@@ -103,6 +117,20 @@ pub struct InstanceRef {
     pub id: InstanceId,
     /// Its current generation.
     pub generation: InstanceGeneration,
+}
+
+impl Cbe for InstanceRef {
+    /// `id` (16) then `generation` (u64); no struct header (SEAM-02 §3.16; 0.22).
+    fn encode(&self, w: &mut Writer) {
+        self.id.encode(w);
+        self.generation.encode(w);
+    }
+    fn decode(r: &mut Reader<'_>) -> Result<Self, DomainError> {
+        Ok(Self {
+            id: InstanceId::decode(r)?,
+            generation: InstanceGeneration::decode(r)?,
+        })
+    }
 }
 
 /// The host class of a D35 `generic-host` node (SEAM-02 §3.7, 0.12; SEAM-11 OD-TOP-26). The text forms are SEAM-19

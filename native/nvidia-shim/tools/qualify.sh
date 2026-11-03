@@ -277,6 +277,9 @@ mutant() {  # mutant NAME FILE SED-EXPR [SANITIZER] [TEST] [FI]: copy the shim, 
   local name=$1 file=$2 expr=$3 san=${4:-} test=${5:-nvstx_unit_tests} fi=${6:-OFF}
   local m="$WORK/mutant-$name"
   cp -a "$SHIM" "$m"
+  # the shim header includes ../../include/nvstx_common.h relative to itself (SEAM-10 0.7, §3.3); from the copy that
+  # resolves to $WORK/include, so the shared header sits there unedited (a mutant must still BUILD, see below)
+  [ -d "$WORK/include" ] || cp -a "$REPO/native/include" "$WORK/include"
   sed -i "$expr" "$m/$file"
   if cmp -s "$SHIM/$file" "$m/$file"; then echo "MUTANT $name did not change $file"; bad=$((bad + 1)); return; fi
   run diff -u "$SHIM/$file" "$m/$file"

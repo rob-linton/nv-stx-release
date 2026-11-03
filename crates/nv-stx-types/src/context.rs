@@ -141,18 +141,21 @@ impl Cbe for BucketContext {
 // encoding arrive with the cross-process path (SEAM-08/16).
 // ---------------------------------------------------------------------------------------------------------------
 
+use crate::canon::StructCode;
 use crate::generation::{
-    AdmissionGeneration, EndpointGeneration, NamespaceEpoch, PlacementGeneration, PolicyGeneration,
-    WriterFenceRef,
+    AdmissionGeneration, BindingGeneration, EndpointGeneration, FencingCounter, NamespaceEpoch,
+    PlacementGeneration, PolicyGeneration, ProviderProfileGeneration, WriterFenceRef,
 };
 use crate::handle::ByteRange;
-use crate::id::{AdmissionId, EndpointId, RequestId};
+use crate::id::{AdmissionId, BindingId, EndpointId, InternalGenerationId, RequestId};
 use crate::name::ObjectKey;
 use crate::principal::PrincipalContext;
 use crate::profile::NamespaceProfileRef;
 use crate::scope::NamespaceScope;
 use crate::topology::ServiceInstanceRef;
-use crate::version::{ObjectVersionIdentity, PublicVersionSelector, ResolvedVersion};
+use crate::version::{
+    ObjectIdentity, ObjectVersionIdentity, PublicVersionSelector, ResolvedVersion,
+};
 
 /// The storage format version the request runs under; values are owned by SEAM-04 (PF).
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
@@ -242,6 +245,311 @@ impl ExtensionContext {
     /// Whether it carries no entry (always, in this slice).
     pub const fn is_empty(&self) -> bool {
         true
+    }
+}
+
+impl Cbe for OperationCode {
+    /// The code as u16 (SEAM-02 §3.16; 0.22). The registry and its validity are SEAM-07's and SEAM-17's.
+    fn encode(&self, w: &mut Writer) {
+        w.u16(self.0);
+    }
+    fn decode(r: &mut Reader<'_>) -> Result<Self, DomainError> {
+        Ok(Self(r.u16()?))
+    }
+}
+
+impl Cbe for AdmissionRef {
+    /// `admission` (16), `generation` (u64), then `service` as `ServiceInstanceRef`; no struct header (§3.16; 0.22).
+    fn encode(&self, w: &mut Writer) {
+        self.admission.encode(w);
+        self.generation.encode(w);
+        self.service.encode(w);
+    }
+    fn decode(r: &mut Reader<'_>) -> Result<Self, DomainError> {
+        Ok(Self {
+            admission: AdmissionId::decode(r)?,
+            generation: AdmissionGeneration::decode(r)?,
+            service: ServiceInstanceRef::decode(r)?,
+        })
+    }
+}
+
+impl Cbe for ExtensionContext {
+    /// A 4-byte entry count (SEAM-02 §3.16 map rule; 0.22). The type holds no entries in this version, so only a
+    /// count of 0 decodes.
+    fn encode(&self, w: &mut Writer) {
+        w.u32(0);
+    }
+    fn decode(r: &mut Reader<'_>) -> Result<Self, DomainError> {
+        // SEAM-02 INV-DM-10: an entry this version cannot carry under a MAC is refused, never skipped
+        match r.u32()? {
+            0 => Ok(Self::empty()),
+            _ => Err(DomainError::MalformedEncoding),
+        }
+    }
+}
+
+// ---------------------------------------------------------------------------------------------------------------
+// CapabilityBinding (SEAM-02 §3.13, 0.22; D36 D4a): the DM fields a SEAM-14 scoped capability is bound to.
+// ---------------------------------------------------------------------------------------------------------------
+
+/// DM-CBE struct code of `CapabilityBinding v1` (SEAM-02 §3.16a).
+pub const CAPABILITY_BINDING_CODE: u16 = 0x0201;
+/// Schema version of `CapabilityBinding` (SEAM-02 §3.16).
+pub const CAPABILITY_BINDING_VERSION: u16 = 1;
+
+fn capability_binding_code() -> StructCode {
+    // 0x0201 is a valid SEAM-02 struct code (high byte spells seam 2, low byte non-zero); the fallback is unreachable
+    StructCode::new(CAPABILITY_BINDING_CODE).unwrap_or_else(|_| unreachable_code())
+}
+
+#[allow(
+    clippy::panic,
+    reason = "const-validated code: StructCode::new(0x0201) cannot fail"
+)]
+fn unreachable_code() -> StructCode {
+    panic!("CAPABILITY_BINDING_CODE is a valid struct code")
+}
+
+/// The DM fields a scoped capability binds (SEAM-02 §3.13; [ARCH] MVP §9 L613): the exact object version, the byte
+/// range, the operation, the worker, the writer fence where relevant, the provider profile, the plugin binding and the
+/// policy generation. Built only by nv-stx-kernel (`new` behind `mint-ids`, sealed by `check-layers`; INV-DM-32).
+///
+/// **Encode only.** Bytes never become a `CapabilityBinding`: they decode to a [`CapabilityBindingClaim`], which a
+/// holder compares with the binding its own kernel built ([`CapabilityBinding::is_claimed_by`]) and never converts.
+///
+/// ```compile_fail
+/// // CT-DM-35: CapabilityBinding is not `Cbe`, so it has no decoder
+/// fn needs_cbe<T: nv_stx_types::Cbe>() {}
+/// needs_cbe::<nv_stx_types::context::CapabilityBinding>();
+/// ```
+///
+/// The paired positive (same paths, so the failures above are the missing impls, not a typo): the claim is `Cbe`.
+///
+/// ```
+/// fn needs_cbe<T: nv_stx_types::Cbe>() {}
+/// needs_cbe::<nv_stx_types::context::CapabilityBindingClaim>();
+/// needs_cbe::<nv_stx_types::version::ObjectIdentity>();
+/// ```
+///
+/// ```compile_fail
+/// // CT-DM-35: no conversion from a decoded claim into a binding
+/// fn f(c: nv_stx_types::context::CapabilityBindingClaim) -> nv_stx_types::context::CapabilityBinding {
+///     c.into()
+/// }
+/// ```
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct CapabilityBinding {
+    version: ObjectVersionIdentity,
+    range: ByteRange,
+    operation: OperationCode,
+    worker: ServiceInstanceRef,
+    fence: Option<FencingCounter>,
+    provider_profile: ProviderProfileGeneration,
+    binding: Option<(BindingId, BindingGeneration)>,
+    policy: PolicyGeneration,
+}
+
+impl CapabilityBinding {
+    /// The kernel's constructor (OD-DM-17).
+    // SEAM-02 INV-DM-32: only the kernel builds a capability binding
+    #[cfg(feature = "mint-ids")]
+    #[allow(
+        clippy::too_many_arguments,
+        reason = "the eight SEAM-02 §3.13 fields, in their declared order"
+    )]
+    pub fn new(
+        version: ObjectVersionIdentity,
+        range: ByteRange,
+        operation: OperationCode,
+        worker: ServiceInstanceRef,
+        fence: Option<FencingCounter>,
+        provider_profile: ProviderProfileGeneration,
+        binding: Option<(BindingId, BindingGeneration)>,
+        policy: PolicyGeneration,
+    ) -> Self {
+        Self {
+            version,
+            range,
+            operation,
+            worker,
+            fence,
+            provider_profile,
+            binding,
+            policy,
+        }
+    }
+
+    /// The exact object version.
+    pub fn version(&self) -> &ObjectVersionIdentity {
+        &self.version
+    }
+
+    /// The byte range.
+    pub fn range(&self) -> ByteRange {
+        self.range
+    }
+
+    /// The operation.
+    pub fn operation(&self) -> OperationCode {
+        self.operation
+    }
+
+    /// The worker the capability is for.
+    pub fn worker(&self) -> ServiceInstanceRef {
+        self.worker
+    }
+
+    /// The writer fence, for an operation under a SEAM-06 writer lock.
+    pub fn fence(&self) -> Option<FencingCounter> {
+        self.fence
+    }
+
+    /// The provider profile generation.
+    pub fn provider_profile(&self) -> ProviderProfileGeneration {
+        self.provider_profile
+    }
+
+    /// The plugin binding and its generation, when one applies.
+    pub fn binding(&self) -> Option<(BindingId, BindingGeneration)> {
+        self.binding
+    }
+
+    /// The policy generation.
+    pub fn policy(&self) -> PolicyGeneration {
+        self.policy
+    }
+
+    /// Appends the DM-CBE encoding: struct code `0x0201`, version 1, then the fields in declared order (SEAM-02
+    /// §3.16). Byte-identical to the encoding of the claim a holder decodes from it.
+    pub fn encode_cbe(&self, w: &mut Writer) {
+        w.struct_header(capability_binding_code(), CAPABILITY_BINDING_VERSION);
+        self.version.encode_cbe(w);
+        encode_tail(
+            w,
+            self.range,
+            self.operation,
+            self.worker,
+            self.fence,
+            self.provider_profile,
+            self.binding,
+            self.policy,
+        );
+    }
+
+    /// The canonical encoding as a new buffer.
+    pub fn to_cbe_vec(&self) -> Vec<u8> {
+        let mut w = Writer::new();
+        self.encode_cbe(&mut w);
+        w.into_bytes()
+    }
+
+    /// Whether `claim` names exactly this binding, field by field (the holder's check, SEAM-14 §3.15 step 5). A claim
+    /// is compared, never converted (INV-DM-32).
+    pub fn is_claimed_by(&self, claim: &CapabilityBindingClaim) -> bool {
+        self.version.object() == &claim.object
+            && self.version.generation() == claim.generation
+            && self.range == claim.range
+            && self.operation == claim.operation
+            && self.worker == claim.worker
+            && self.fence == claim.fence
+            && self.provider_profile == claim.provider_profile
+            && self.binding == claim.binding
+            && self.policy == claim.policy
+    }
+}
+
+/// A `CapabilityBinding` as decoded from bytes (SEAM-02 §3.13, 0.22): the same fields as plain values, with the
+/// object as an [`ObjectIdentity`] plus an [`InternalGenerationId`]. A claim authorizes nothing by itself: the holder
+/// compares it with the binding its own kernel built ([`CapabilityBinding::is_claimed_by`]) and never converts it.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct CapabilityBindingClaim {
+    /// The exact object.
+    pub object: ObjectIdentity,
+    /// The internal generation.
+    pub generation: InternalGenerationId,
+    /// The byte range.
+    pub range: ByteRange,
+    /// The operation.
+    pub operation: OperationCode,
+    /// The worker.
+    pub worker: ServiceInstanceRef,
+    /// The writer fence, when present.
+    pub fence: Option<FencingCounter>,
+    /// The provider profile generation.
+    pub provider_profile: ProviderProfileGeneration,
+    /// The plugin binding and its generation, when present.
+    pub binding: Option<(BindingId, BindingGeneration)>,
+    /// The policy generation.
+    pub policy: PolicyGeneration,
+}
+
+#[allow(
+    clippy::too_many_arguments,
+    reason = "the seven fields after the version, shared by the binding and the claim encoders"
+)]
+fn encode_tail(
+    w: &mut Writer,
+    range: ByteRange,
+    operation: OperationCode,
+    worker: ServiceInstanceRef,
+    fence: Option<FencingCounter>,
+    provider_profile: ProviderProfileGeneration,
+    binding: Option<(BindingId, BindingGeneration)>,
+    policy: PolicyGeneration,
+) {
+    range.encode(w);
+    operation.encode(w);
+    worker.encode(w);
+    w.option(fence.as_ref());
+    provider_profile.encode(w);
+    match binding {
+        None => w.u8(0),
+        Some((id, generation)) => {
+            w.u8(1);
+            id.encode(w);
+            generation.encode(w);
+        }
+    }
+    policy.encode(w);
+}
+
+impl Cbe for CapabilityBindingClaim {
+    /// Struct code `0x0201`, version 1, then the fields in declared order; byte-identical to the binding it names.
+    fn encode(&self, w: &mut Writer) {
+        w.struct_header(capability_binding_code(), CAPABILITY_BINDING_VERSION);
+        self.object.encode(w);
+        self.generation.encode(w);
+        encode_tail(
+            w,
+            self.range,
+            self.operation,
+            self.worker,
+            self.fence,
+            self.provider_profile,
+            self.binding,
+            self.policy,
+        );
+    }
+    fn decode(r: &mut Reader<'_>) -> Result<Self, DomainError> {
+        if r.struct_header(capability_binding_code())? != CAPABILITY_BINDING_VERSION {
+            return Err(DomainError::UnsupportedSchema);
+        }
+        Ok(Self {
+            object: ObjectIdentity::decode(r)?,
+            generation: InternalGenerationId::decode(r)?,
+            range: ByteRange::decode(r)?,
+            operation: OperationCode::decode(r)?,
+            worker: ServiceInstanceRef::decode(r)?,
+            fence: r.option()?,
+            provider_profile: ProviderProfileGeneration::decode(r)?,
+            binding: match r.u8()? {
+                0 => None,
+                1 => Some((BindingId::decode(r)?, BindingGeneration::decode(r)?)),
+                _ => return Err(DomainError::MalformedEncoding),
+            },
+            policy: PolicyGeneration::decode(r)?,
+        })
     }
 }
 
