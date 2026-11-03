@@ -20,13 +20,15 @@ use aws_lc_rs::signature::{ECDSA_P256_SHA256_FIXED, ParsedPublicKey};
 use nv_stx_dcbor::DValue;
 
 use super::codec::{MAX_MEMBER_KEYS, MemberKey};
+use crate::names;
 
 /// Largest admission-signers file (16 members are about 1.4 KiB).
 pub const SIGNERS_FILE_CAP: usize = 4096;
 /// The only `version` value.
 pub const SIGNERS_FILE_VERSION: u64 = 1;
-/// Largest `<id>` of a `dev-<id>` trust domain (SEAM-13 §3.12 URI ABNF: `"dev-" 1*16( %x61-7A / DIGIT )`).
-pub const MAX_DEV_ID_LEN: usize = 16;
+/// Largest `<id>` of a `dev-<id>` trust domain (SEAM-13 §3.12 URI ABNF: `"dev-" 1*16( %x61-7A / DIGIT )`); the one
+/// definition is [`crate::names`]'s.
+pub use crate::names::MAX_DEV_ID_LEN;
 
 /// The decoded file. Built only by [`decode_admission_signers`] or [`AdmissionSigners::new`], so every value has passed
 /// the rules above.
@@ -142,19 +144,17 @@ impl AdmissionSigners {
 
 /// `dev-<id>` exactly as the §3.12 URI ABNF writes a development domain: `"dev-" 1*16( %x61-7A / DIGIT )`, so `<id>`
 /// is 1 to [`MAX_DEV_ID_LEN`] lowercase letters or digits (no `-`), and the name can appear in a SAN URI unchanged.
+/// The rule itself is [`names::is_dev_trust_domain`]; this function only maps a refusal: a name without the `dev-`
+/// prefix (`prod` included) is [`SignersError::ProductionTrustDomain`], a `dev-` name with a bad `<id>` is
+/// [`SignersError::Malformed`].
 fn check_trust_domain(td: &str) -> Result<(), SignersError> {
-    // SEAM-13 INV-ID-56: the unsigned signers file is a development trust root only
-    let Some(id) = td.strip_prefix("dev-") else {
-        return Err(SignersError::ProductionTrustDomain);
-    };
-    let ok = (1..=MAX_DEV_ID_LEN).contains(&id.len())
-        && id
-            .bytes()
-            .all(|b| b.is_ascii_lowercase() || b.is_ascii_digit());
-    if ok {
+    if names::is_dev_trust_domain(td) {
         Ok(())
-    } else {
+    } else if td.starts_with(names::DEV_TRUST_DOMAIN_PREFIX) {
         Err(SignersError::Malformed)
+    } else {
+        // SEAM-13 INV-ID-56: the unsigned signers file is a development trust root only
+        Err(SignersError::ProductionTrustDomain)
     }
 }
 

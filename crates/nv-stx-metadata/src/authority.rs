@@ -26,6 +26,7 @@ use nv_stx_types::{NamespaceScope, PolicyGuardSet, PublicVersionSelector, Versio
 
 use crate::error::MdCodecError;
 use crate::key::{DomainClass, KeyBuf, esc_into};
+use crate::records::credential;
 use crate::records::policy_state;
 use crate::records::publication::{
     self as bodies, Body, ManifestRootRef, ObjectHead, ObjectVersion, ObjectVersionOrder,
@@ -527,6 +528,7 @@ read_set_key!(
     BucketRecordKey,
     BucketPolicyDocumentKey,
     S3CredentialByIdKey,
+    S3CredentialKey,
 );
 
 impl RecordKey for VersionReleaseRowKey {
@@ -642,6 +644,16 @@ pub trait Record: Sized + Send + Sync {
     /// # Errors
     /// `MD_VALUE_MALFORMED` when the body's own key field cannot form a key.
     fn self_key(&self) -> Result<Option<Self::Key>, MdError> {
+        Ok(None)
+    }
+    /// The encoded key a body names for itself under `ns`, for a reader with no `MetadataScope` (0.21, R17; CP-019's
+    /// `decode_record`, which serves the LB adapter's `ReadPolicyState` reads, OD-MD-30). `Some` exactly for a body
+    /// whose own key is a [`NamespaceKey`] built from its fields (S3CredentialBody); the reader compares it with the key
+    /// it read under and refuses a mismatch (`MD_VALUE_MALFORMED`).
+    ///
+    /// # Errors
+    /// `MD_VALUE_MALFORMED` or `MD_KEY_MALFORMED` when the body's own key fields cannot form a key.
+    fn self_key_in(&self, _ns: &NamespaceScope) -> Result<Option<Vec<u8>>, MdError> {
         Ok(None)
     }
 }
@@ -813,6 +825,77 @@ policy_state_record!(
     S3CredentialByIdKey,
     FAMILY_S3_CREDENTIAL_BY_ID
 );
+
+/// S3Credential family tag (§3.4.4 `0x08`; body since 0.21, §3.6.11 R17).
+pub const FAMILY_S3_CREDENTIAL: u8 = 0x08;
+
+/// S3Credential `0x08` key (§3.4.4): `access_key_id:esc`. Only the SEAM-14 §3.8 form (`NX` and 18 base32 characters,
+/// R17) forms a key. `Debug` shows the length only: MD never renders an access key ID.
+#[derive(Clone, PartialEq, Eq)]
+pub struct S3CredentialKey {
+    pub access_key_id: Vec<u8>,
+}
+
+impl core::fmt::Debug for S3CredentialKey {
+    fn fmt(&self, f: &mut core::fmt::Formatter<'_>) -> core::fmt::Result {
+        f.debug_struct("S3CredentialKey")
+            .field("access_key_id_len", &self.access_key_id.len())
+            .finish()
+    }
+}
+
+impl ReadSetKey for S3CredentialKey {
+    const FAMILY: u8 = FAMILY_S3_CREDENTIAL;
+    fn tail(&self, k: &mut KeyBuf) -> Result<(), MdError> {
+        // SEAM-03 INV-MD-09: R17, an access key ID outside the SEAM-14 §3.8 form never forms a key
+        if !credential::is_access_key_id(&self.access_key_id) {
+            return Err(MdCodecError::KeyMalformed(
+                "access_key_id is not NX and 18 base32 characters",
+            )
+            .into());
+        }
+        k.esc(&self.access_key_id);
+        Ok(())
+    }
+}
+
+impl Record for credential::S3CredentialBody {
+    const DOMAIN: DomainClass = DomainClass::Namespace;
+    const FAMILY: u8 = FAMILY_S3_CREDENTIAL;
+    const SCHEMA_ID: u16 = <credential::S3CredentialBody as Body>::SCHEMA_ID;
+    const SCHEMA_VERSION: u16 = credential::S3_CREDENTIAL_SCHEMA_VERSION;
+    type Key = S3CredentialKey;
+    fn encode_body(&self, out: &mut Vec<u8>) -> Result<(), MdError> {
+        out.extend_from_slice(&bodies::encode_body(self)?);
+        Ok(())
+    }
+    fn decode_body(body: &[u8], schema_version: u16) -> Result<Self, MdError> {
+        check_schema_version(schema_version, credential::S3_CREDENTIAL_SCHEMA_VERSION)?;
+        Ok(bodies::decode_body(body)?)
+    }
+    fn self_key(&self) -> Result<Option<S3CredentialKey>, MdError> {
+        // SEAM-03 INV-MD-38: R17, the body's access_key_id is the key it is stored under (as R9)
+        Ok(Some(self.own_key()?))
+    }
+    fn self_key_in(&self, ns: &NamespaceScope) -> Result<Option<Vec<u8>>, MdError> {
+        // SEAM-03 INV-MD-38: R17, the same check for a scope-free reader (OD-MD-30)
+        Ok(Some(self.own_key()?.encode_in(ns)?))
+    }
+}
+
+impl credential::S3CredentialBody {
+    fn own_key(&self) -> Result<S3CredentialKey, MdError> {
+        if !credential::is_access_key_id(&self.access_key_id) {
+            return Err(MdCodecError::ValueMalformed(
+                "access_key_id is not NX and 18 base32 characters",
+            )
+            .into());
+        }
+        Ok(S3CredentialKey {
+            access_key_id: self.access_key_id.clone(),
+        })
+    }
+}
 
 /// §3.7a `HeadCondition`: MD's head-state check. The S3 `If-Match`/`If-None-Match` semantics are SEAM-07's and guard
 /// G3 is SEAM-05's; the kernel maps a `Conditional` onto this, and MD compares stored head state only.

@@ -1,5 +1,5 @@
 # x-nv-stx-seam: SEAM-03
-# x-nv-stx-seam-version: 0.20
+# x-nv-stx-seam-version: 0.21
 #
 # SEAM-03 record family registry (§3.4.4-§3.4.7; §3.5 rules). GENERATED from the seam document by
 # tools/fixture-ref/md_registry.py --write; never edit by hand (the document changes first, then regenerate).
@@ -21,7 +21,7 @@ family = [
   { domain = "namespace", tag = 0x05, name = "PolicyStripe", tuple = ["scope_kind:u8", "scope_id:id128", "stripe:u16"], shape = "policy-stripe", optional = false, schemas = [{ id = 0x0305, version = 1, file = "publication.v1.proto", message = "PolicyStripe" }] },
   { domain = "namespace", tag = 0x06, name = "PolicyDocument", tuple = ["scope_kind:u8", "scope_id:id128", "doc_kind:u8"], shape = "plain", optional = false, schemas = [{ id = 0x030A, version = 1, file = "policy-state.v1.proto", message = "PolicyDocument" }] },
   { domain = "namespace", tag = 0x07, name = "IdentityMapping", tuple = ["subject_kind:u8", "subject_id:id128"], alt_tuple = ["sid:esc"], shape = "identity-mapping", optional = false, schemas = [] },
-  { domain = "namespace", tag = 0x08, name = "S3Credential", tuple = ["access_key_id:esc"], shape = "plain", optional = false, schemas = [] },
+  { domain = "namespace", tag = 0x08, name = "S3Credential", tuple = ["access_key_id:esc"], shape = "plain", optional = false, schemas = [{ id = 0x030C, version = 1, file = "s3-credential.v1.proto", message = "S3CredentialBody" }] },
   { domain = "namespace", tag = 0x09, name = "ProviderProfile", tuple = ["service_role:u16", "generation:inv_u64"], shape = "plain", optional = false, schemas = [] },
   { domain = "namespace", tag = 0x0A, name = "BucketConfigDocument", tuple = ["bucket_id:id128", "config_kind:u16"], shape = "plain", optional = false, schemas = [] },
   { domain = "namespace", tag = 0x0B, name = "Idempotency", tuple = ["actor_id:id128", "idem_key:esc"], shape = "plain", optional = false, schemas = [] },

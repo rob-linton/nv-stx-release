@@ -16,6 +16,7 @@ pub mod claims;
 pub mod decision;
 pub mod evidence;
 pub mod keystore;
+pub mod names;
 pub mod node;
 pub mod peer_binding;
 pub mod policy;

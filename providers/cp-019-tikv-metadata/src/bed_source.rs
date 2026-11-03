@@ -1,0 +1,723 @@
+//! The bed-only metadata source of the LB adapter (SEAM-03 0.21 §3.16, OD-MD-29; the XO's Q1 (b) ruling of 3 November
+//! 2026, conditions C1-C5). It exists only in a build with this crate's `bed-config-source` feature, which is in
+//! neither `default` nor `generic` and which no other feature of this crate enables (C1).
+//!
+//! [`BedConfigSource`] answers the adapter ports that have no record or API yet from one JSON file
+//! (`nv-stx.bed-metadata-source.v1`, at most 64 KiB, unknown keys refused at every level):
+//! - the endpoint directory (SEAM-12 EndpointRecord `0x19`);
+//! - the lb service assignments (SEAM-11 ServiceAssignment `0x0E`);
+//! - the principal and tenant mirror generations (SEAM-03 OD-MD-24) and the namespace owner (SEAM-14 §3.3
+//!   `TenantRecord.root_principal`);
+//! - the namespace default bucket profile, which v1 accepts only as the explicit `none` (SEAM-07 OD-S3-28 (a));
+//! - the `cp019-token-root` and `s3-credential-seal` ring members (SEAM-13 §3.19), each a key file holding the 32-byte
+//!   key as 64 lowercase hex characters, which the operator fills by SSM parameter name
+//!   (`ssm-secrets.py get <name> --out <file>`); the JSON holds paths only (C5);
+//! - the cluster's `authority_id` for sealed tokens.
+//!
+//! It also supplies [`BedHostClock`], the host wall clock, in place of SEAM-06's trusted clock, which has no
+//! implementation yet. Each of these is an OD-MD-29 stand-in that leaves with its owner's record or API, and evidence
+//! from a bed build never counts for T1-100 or a DoD row (C4).
+//!
+//! The S3 credential itself is **not** here: it is the real `0x08` record (SEAM-03 §3.6.11 R17), read from TiKV by the
+//! adapter (C3).
+//!
+//! **Runtime gate (C2).** [`BedConfigSource::load`] takes a [`DevTrustDomain`], which only
+//! [`DevTrustDomain::from_verified`] makes: from SEAM-13 `VerifiedLeaf`s (chains verified to the node's trust bundle),
+//! never from a configuration string. A `prod` leaf, two leaves of different domains or a domain outside the §3.12
+//! ABNF `dev-` + 1..=16 `[a-z0-9]` refuses, so a non-dev node never starts the source. The file's own `trust_domain`
+//! must also equal the verified one (a second check, never the gate).
+// SEAM-03 INV-MD-61 OD-MD-29: every stand-in here leaves when its owner's record or API lands
+
+use std::fmt;
+use std::io::Read;
+use std::os::unix::fs::MetadataExt;
+use std::path::{Path, PathBuf};
+
+use crate::lb_adapter::{EndpointDirectory, GuardStandIns, ServiceAssignments};
+use crate::token_seal::{RingKey, RingKeyState, TokenRootRing};
+use core::num::NonZeroU64;
+use nv_stx_auth::AuthError;
+use nv_stx_auth::s3cred::seal::RingSecretOpener;
+use nv_stx_auth::s3cred::{Clock, SECRET_LEN, SealedSecret, SecretOpener};
+use nv_stx_identity::evidence::IdCode;
+use nv_stx_identity::names::{VerifiedLeaf, require_dev};
+use nv_stx_types::generation::EndpointGeneration;
+use nv_stx_types::id::{
+    ClusterId, CredentialId, EndpointId, NamespaceId, NodeId, PrincipalId, TenantId,
+};
+use nv_stx_types::{NamespaceScope, ServiceInstanceRef};
+use serde::Deserialize;
+use zeroize::Zeroizing;
+
+/// The schema name the file must carry.
+pub const SCHEMA: &str = "nv-stx.bed-metadata-source.v1";
+/// The largest file accepted.
+pub const MAX_FILE_LEN: u64 = 64 * 1024;
+/// A ring key file is exactly this many raw bytes.
+pub const RING_KEY_LEN: usize = 32;
+
+/// Marks the bed source in a binary: a build without the feature must not contain it (the storage artifact check,
+/// D9-1b, looks for these bytes in both halves).
+#[used]
+static BED_SOURCE_MARKER: [u8; 24] = *b"nvstx-bed-config-source1";
+
+/// The trust domain of the node's verified identity, known to be a development domain (C2). Its only constructor is
+/// [`DevTrustDomain::from_verified`].
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct DevTrustDomain(String);
+
+impl DevTrustDomain {
+    /// The node's development trust domain from its verified service leaf and, where the node holds one, its verified
+    /// meta-plane leaf (SEAM-13 §3.1: every leaf of one node carries the same domain).
+    ///
+    /// # Errors
+    /// [`BedSourceError::Identity`]: `ID_TRUST_DOMAIN_MISMATCH` for a `prod` leaf or two leaves of different domains;
+    /// the codes `require_dev` names for anything else. Never a fallback.
+    pub fn from_verified(
+        svc: &VerifiedLeaf,
+        meta: Option<&VerifiedLeaf>,
+    ) -> Result<Self, BedSourceError> {
+        let mut leaves = vec![svc];
+        leaves.extend(meta);
+        // SEAM-13 INV-ID-17: a production identity never starts the bed source; the domain comes from verified leaves only
+        require_dev(&leaves)
+            .map(Self)
+            .map_err(BedSourceError::Identity)
+    }
+
+    /// The domain, `dev-<id>`.
+    pub fn as_str(&self) -> &str {
+        &self.0
+    }
+}
+
+/// Why the bed source refuses to start. Each refusal names a key and a rule, never a value; the caller exits 78.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub enum BedSourceError {
+    /// The trust-domain gate (C2).
+    Identity(IdCode),
+    /// The file cannot be read, or is larger than [`MAX_FILE_LEN`].
+    File { path: PathBuf, rule: &'static str },
+    /// The JSON does not parse as the schema, or names an unknown key. The parser's position only, never a value.
+    Shape { line: usize, column: usize },
+    /// A field breaks its rule.
+    Field {
+        key: &'static str,
+        rule: &'static str,
+    },
+    /// A ring key file breaks its rule.
+    KeyFile { path: PathBuf, rule: &'static str },
+}
+
+impl BedSourceError {
+    /// The SEAM-19 rule name of a configuration refusal (the storage precedent, `config.rs`), or the SEAM-13 code
+    /// name of a trust-domain refusal.
+    pub fn rule(&self) -> &'static str {
+        match self {
+            Self::Identity(c) => c.as_str(),
+            Self::Shape { .. } => "DEP_CONFIG_UNKNOWN_KEY",
+            Self::File { .. } | Self::Field { .. } | Self::KeyFile { .. } => "DEP_CONFIG_INVALID",
+        }
+    }
+}
+
+impl fmt::Display for BedSourceError {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        match self {
+            Self::Identity(c) => write!(
+                f,
+                "the node's trust domain refuses the bed source: {}",
+                c.as_str()
+            ),
+            Self::File { path, rule } | Self::KeyFile { path, rule } => {
+                write!(f, "`{}`: {rule}", path.display())
+            }
+            Self::Shape { line, column } => write!(
+                f,
+                "not a {SCHEMA} document, or an unknown key (line {line}, column {column})"
+            ),
+            Self::Field { key, rule } => write!(f, "`{key}`: {rule}"),
+        }
+    }
+}
+
+impl std::error::Error for BedSourceError {}
+
+fn field(key: &'static str, rule: &'static str) -> BedSourceError {
+    BedSourceError::Field { key, rule }
+}
+
+#[derive(Deserialize)]
+#[serde(deny_unknown_fields)]
+struct File {
+    schema: String,
+    trust_domain: String,
+    cluster: String,
+    #[serde(default)]
+    endpoints: Vec<EndpointRow>,
+    #[serde(default)]
+    assignments: Vec<AssignmentRow>,
+    #[serde(default)]
+    namespaces: Vec<NamespaceRow>,
+    #[serde(default)]
+    token_root: Vec<TokenRootRow>,
+    #[serde(default)]
+    token_root_active: Option<u32>,
+    #[serde(default)]
+    s3_credential_seal: Vec<SealRow>,
+}
+
+#[derive(Deserialize)]
+#[serde(deny_unknown_fields)]
+struct EndpointRow {
+    endpoint: String,
+    generation: u64,
+    tenant: String,
+    namespace: String,
+}
+
+#[derive(Deserialize)]
+#[serde(deny_unknown_fields)]
+struct AssignmentRow {
+    node: String,
+    tenant: String,
+    namespace: String,
+}
+
+#[derive(Deserialize)]
+#[serde(deny_unknown_fields)]
+struct NamespaceRow {
+    tenant: String,
+    namespace: String,
+    tenant_mirror: u64,
+    #[serde(default)]
+    principal_mirrors: Vec<PrincipalMirrorRow>,
+    #[serde(default)]
+    owner: Option<String>,
+    default_bucket_profile: String,
+}
+
+#[derive(Deserialize)]
+#[serde(deny_unknown_fields)]
+struct PrincipalMirrorRow {
+    principal: String,
+    generation: u64,
+}
+
+#[derive(Deserialize)]
+#[serde(deny_unknown_fields)]
+struct TokenRootRow {
+    key_id: u32,
+    state: String,
+    not_after_ms: u64,
+    key_file: PathBuf,
+}
+
+#[derive(Deserialize)]
+#[serde(deny_unknown_fields)]
+struct SealRow {
+    key_id: u32,
+    key_file: PathBuf,
+}
+
+/// A namespace's default bucket profile. v1 has exactly one value, the explicit `none` (SEAM-07 OD-S3-28 (a): no
+/// compression binding, no encryption profile); a missing or other value refuses the file.
+/// One `cp019-token-root` ring member: `(key_id, state, not_after_ms, key)`.
+type RingMember = (u32, RingKeyState, u64, Zeroizing<[u8; RING_KEY_LEN]>);
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum DefaultBucketProfile {
+    /// Explicit `none`.
+    None,
+}
+
+struct NamespaceFacts {
+    scope: NamespaceScope,
+    tenant_mirror: NonZeroU64,
+    principal_mirrors: Vec<(PrincipalId, NonZeroU64)>,
+    owner: Option<PrincipalId>,
+    default_bucket_profile: DefaultBucketProfile,
+}
+
+/// The bed's stand-ins, loaded from one file under a verified development trust domain (see the module note).
+pub struct BedConfigSource {
+    trust_domain: DevTrustDomain,
+    cluster: ClusterId,
+    endpoints: Vec<(EndpointId, EndpointGeneration, NamespaceScope)>,
+    assignments: Vec<(NodeId, NamespaceScope)>,
+    namespaces: Vec<NamespaceFacts>,
+    token_root: Vec<RingMember>,
+    token_root_active: Option<u32>,
+    seal: RingSecretOpener,
+    seal_key_ids: Vec<u32>,
+}
+
+impl fmt::Debug for BedConfigSource {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        // key bytes are never rendered: ring members show their IDs only
+        f.debug_struct("BedConfigSource")
+            .field("trust_domain", &self.trust_domain)
+            .field("endpoints", &self.endpoints.len())
+            .field("assignments", &self.assignments.len())
+            .field("namespaces", &self.namespaces.len())
+            .field(
+                "token_root",
+                &self
+                    .token_root
+                    .iter()
+                    .map(|(id, ..)| *id)
+                    .collect::<Vec<_>>(),
+            )
+            .field("s3_credential_seal", &self.seal_key_ids)
+            .finish_non_exhaustive()
+    }
+}
+
+fn parse_id<T: core::str::FromStr>(s: &str, key: &'static str) -> Result<T, BedSourceError> {
+    s.parse()
+        .map_err(|_| field(key, "is not a canonical ID of its kind"))
+}
+
+fn scope_of(
+    tenant: &str,
+    namespace: &str,
+    key: &'static str,
+) -> Result<NamespaceScope, BedSourceError> {
+    Ok(NamespaceScope {
+        tenant: parse_id::<TenantId>(tenant, key)?,
+        namespace: parse_id::<NamespaceId>(namespace, key)?,
+    })
+}
+
+fn generation(g: u64, key: &'static str) -> Result<NonZeroU64, BedSourceError> {
+    // SEAM-02 INV-DM-22: a generation is never 0
+    NonZeroU64::new(g).ok_or_else(|| field(key, "is 0; a generation starts at 1"))
+}
+
+fn duplicate<T: PartialEq>(items: &[T]) -> bool {
+    items
+        .iter()
+        .enumerate()
+        .any(|(i, a)| items[..i].contains(a))
+}
+
+/// Reads one ring key file: an absolute path to a regular file (not a symlink), mode 0600 or tighter, owned by this
+/// process's uid, holding the [`RING_KEY_LEN`]-byte key as exactly 64 lowercase hex characters, with one trailing
+/// newline allowed. Hex, because an SSM parameter is text: `ssm-secrets.py get <name> --out <file>` writes the key file
+/// as stored, with no conversion step. The path is the only thing an error names (C5).
+///
+/// # Errors
+/// [`BedSourceError::KeyFile`] naming the path and the rule.
+pub fn read_key_file(path: &Path) -> Result<Zeroizing<[u8; RING_KEY_LEN]>, BedSourceError> {
+    let mut text = read_private_file(path, 2 * RING_KEY_LEN + 1)?;
+    if text.last() == Some(&b'\n') {
+        text.pop();
+    }
+    let bad = || BedSourceError::KeyFile {
+        path: path.to_path_buf(),
+        rule: "is not exactly 64 lowercase hex characters",
+    };
+    if text.len() != 2 * RING_KEY_LEN {
+        return Err(bad());
+    }
+    let nibble = |c: u8| match c {
+        b'0'..=b'9' => Some(c - b'0'),
+        b'a'..=b'f' => Some(c - b'a' + 10),
+        _ => None,
+    };
+    let mut key = Zeroizing::new([0u8; RING_KEY_LEN]);
+    for (k, pair) in key.iter_mut().zip(text.chunks_exact(2)) {
+        *k = (nibble(pair[0]).ok_or_else(bad)? << 4) | nibble(pair[1]).ok_or_else(bad)?;
+    }
+    Ok(key)
+}
+
+/// Reads a secret-bearing file of at most `max` bytes: an absolute path to a regular file (not a symlink), mode 0600 or
+/// tighter, owned by this process's uid. The bytes are wiped when dropped; the path is the only thing an error names.
+///
+/// # Errors
+/// [`BedSourceError::KeyFile`] naming the path and the rule.
+pub fn read_private_file(path: &Path, max: usize) -> Result<Zeroizing<Vec<u8>>, BedSourceError> {
+    let bad = |rule| BedSourceError::KeyFile {
+        path: path.to_path_buf(),
+        rule,
+    };
+    if !path.is_absolute() {
+        return Err(bad("must be an absolute path"));
+    }
+    let before = std::fs::symlink_metadata(path).map_err(|_| bad("cannot be read"))?;
+    if !before.file_type().is_file() {
+        return Err(bad("must be a regular file (no symlink)"));
+    }
+    if before.mode() & 0o077 != 0 {
+        return Err(bad("must be mode 0600 or tighter"));
+    }
+    // the owner of /proc/self is this process's effective uid (no libc call needed; the storage precedent)
+    let me = std::fs::metadata("/proc/self").map_err(|_| bad("cannot read this process's uid"))?;
+    if before.uid() != me.uid() {
+        return Err(bad("must be owned by this process's uid"));
+    }
+    let f = std::fs::File::open(path).map_err(|_| bad("cannot be read"))?;
+    // the file opened is the file checked: a swap between the check and the open changes the inode
+    let after = f.metadata().map_err(|_| bad("cannot be read"))?;
+    if (after.dev(), after.ino()) != (before.dev(), before.ino()) {
+        return Err(bad("changed while it was being opened"));
+    }
+    let cap = u64::try_from(max)
+        .map_err(|_| bad("cannot be read"))?
+        .saturating_add(1);
+    let mut bytes = Zeroizing::new(Vec::with_capacity(max.saturating_add(1)));
+    f.take(cap)
+        .read_to_end(&mut bytes)
+        .map_err(|_| bad("cannot be read"))?;
+    if bytes.len() > max {
+        return Err(bad("is longer than its format allows"));
+    }
+    Ok(bytes)
+}
+
+/// Writes one S3 credential as its real coupled rows (SEAM-03 §3.6.11 R17 + R18): the `0x08` record and its `0x45`
+/// index, owner-stamped to the credential's scope, in one TiKV transaction, each insert-if-absent. CP-019's own
+/// coupling check runs over the pair before anything is sent. Used by the bed seed tool and its real-TiKV scenario;
+/// it is not a product write path (a product credential write needs SEAM-03 to define a non-publication commit's
+/// reconcile identity, SEAM-20 INV-ERR-13, which `TikvTxn` refuses without).
+///
+/// # Errors
+/// The codecs' refusals, `MD_VALUE_MALFORMED` from the coupling check, or the store's failure class; a key that
+/// already exists aborts the transaction and writes nothing.
+pub async fn seed_credential(
+    client: &tikv_client::TransactionClient,
+    rec: &nv_stx_auth::s3cred::S3CredentialRecord,
+) -> Result<(), nv_stx_metadata::authority::MdError> {
+    use crate::authority::{CoupledWrite, check_bucket_context_coupling, map_client_error};
+    use nv_stx_metadata::authority::Record;
+    use nv_stx_metadata::records::policy_state::S3CredentialById;
+    let [(k08, v08), (k45, v45)] = crate::record_value::credential_rows(rec)?;
+    let (mut b08, mut b45) = (Vec::new(), Vec::new());
+    crate::record_value::credential_body(rec).encode_body(&mut b08)?;
+    S3CredentialById {
+        access_key_id: rec.access_key_id.as_bytes().to_vec(),
+    }
+    .encode_body(&mut b45)?;
+    // SEAM-03 INV-MD-38: R18, the pair is coupled before anything is written
+    check_bucket_context_coupling([
+        CoupledWrite {
+            key: &k08,
+            put: Some((1, &b08)),
+        },
+        CoupledWrite {
+            key: &k45,
+            put: Some((1, &b45)),
+        },
+    ])?;
+    let mut txn = client
+        .begin_optimistic()
+        .await
+        .map_err(|e| map_client_error(&e, None))?;
+    let written = async {
+        txn.insert(k08, v08).await?;
+        txn.insert(k45, v45).await?;
+        txn.commit().await
+    }
+    .await;
+    match written {
+        Ok(_) => Ok(()),
+        Err(e) => {
+            let _ = txn.rollback().await;
+            Err(map_client_error(&e, None))
+        }
+    }
+}
+
+fn ring_state(s: &str) -> Result<RingKeyState, BedSourceError> {
+    match s {
+        "active" => Ok(RingKeyState::Active),
+        "verify-only" => Ok(RingKeyState::VerifyOnly),
+        "retired" => Ok(RingKeyState::Retired),
+        _ => Err(field(
+            "token_root[].state",
+            "is not one of active, verify-only, retired",
+        )),
+    }
+}
+
+impl BedConfigSource {
+    /// Loads the file at `path` for a node whose verified trust domain is `domain`.
+    ///
+    /// # Errors
+    /// [`BedSourceError`], naming the key or path and the rule; never a value.
+    pub fn load(path: &Path, domain: &DevTrustDomain) -> Result<Self, BedSourceError> {
+        let bad = |rule| BedSourceError::File {
+            path: path.to_path_buf(),
+            rule,
+        };
+        let md = std::fs::metadata(path).map_err(|_| bad("cannot be read"))?;
+        if md.len() > MAX_FILE_LEN {
+            return Err(bad("is larger than 64 KiB"));
+        }
+        let mut bytes = Vec::new();
+        std::fs::File::open(path)
+            .and_then(|f| f.take(MAX_FILE_LEN + 1).read_to_end(&mut bytes))
+            .map_err(|_| bad("cannot be read"))?;
+        if bytes.len() as u64 > MAX_FILE_LEN {
+            return Err(bad("is larger than 64 KiB"));
+        }
+        Self::from_json(&bytes, domain)
+    }
+
+    /// [`load`](Self::load) over bytes already read (the file checks aside).
+    ///
+    /// # Errors
+    /// As [`load`](Self::load).
+    pub fn from_json(bytes: &[u8], domain: &DevTrustDomain) -> Result<Self, BedSourceError> {
+        let file: File = serde_json::from_slice(bytes).map_err(|e| BedSourceError::Shape {
+            line: e.line(),
+            column: e.column(),
+        })?;
+        if file.schema != SCHEMA {
+            return Err(field("schema", "is not nv-stx.bed-metadata-source.v1"));
+        }
+        // a second check, never the gate: the gate is the verified domain the caller holds
+        if file.trust_domain != domain.as_str() {
+            return Err(field(
+                "trust_domain",
+                "differs from the node's verified trust domain",
+            ));
+        }
+        let cluster = parse_id::<ClusterId>(&file.cluster, "cluster")?;
+        let endpoints = file
+            .endpoints
+            .iter()
+            .map(|r| {
+                let g = generation(r.generation, "endpoints[].generation")?;
+                Ok((
+                    parse_id::<EndpointId>(&r.endpoint, "endpoints[].endpoint")?,
+                    EndpointGeneration::new(g.get())
+                        .ok_or_else(|| field("endpoints[].generation", "is 0"))?,
+                    scope_of(&r.tenant, &r.namespace, "endpoints[].namespace")?,
+                ))
+            })
+            .collect::<Result<Vec<_>, BedSourceError>>()?;
+        // one current generation per endpoint: two rows would make the answer depend on list order
+        let ids: Vec<_> = endpoints.iter().map(|(e, ..)| *e).collect();
+        if duplicate(&ids) {
+            return Err(field("endpoints[].endpoint", "is listed twice"));
+        }
+        let assignments = file
+            .assignments
+            .iter()
+            .map(|r| {
+                Ok((
+                    parse_id::<NodeId>(&r.node, "assignments[].node")?,
+                    scope_of(&r.tenant, &r.namespace, "assignments[].namespace")?,
+                ))
+            })
+            .collect::<Result<Vec<_>, BedSourceError>>()?;
+        let namespaces = file
+            .namespaces
+            .iter()
+            .map(|r| {
+                let principal_mirrors = r
+                    .principal_mirrors
+                    .iter()
+                    .map(|m| {
+                        Ok((
+                            parse_id::<PrincipalId>(
+                                &m.principal,
+                                "namespaces[].principal_mirrors[].principal",
+                            )?,
+                            generation(
+                                m.generation,
+                                "namespaces[].principal_mirrors[].generation",
+                            )?,
+                        ))
+                    })
+                    .collect::<Result<Vec<_>, BedSourceError>>()?;
+                let principals: Vec<_> = principal_mirrors.iter().map(|(p, _)| *p).collect();
+                if duplicate(&principals) {
+                    return Err(field(
+                        "namespaces[].principal_mirrors[].principal",
+                        "is listed twice",
+                    ));
+                }
+                // SEAM-07 OD-S3-28: v1 knows only the explicit none; anything else is refused, never read as none
+                if r.default_bucket_profile != "none" {
+                    return Err(field(
+                        "namespaces[].default_bucket_profile",
+                        "is not the explicit none",
+                    ));
+                }
+                Ok(NamespaceFacts {
+                    scope: scope_of(&r.tenant, &r.namespace, "namespaces[].namespace")?,
+                    tenant_mirror: generation(r.tenant_mirror, "namespaces[].tenant_mirror")?,
+                    principal_mirrors,
+                    owner: r
+                        .owner
+                        .as_deref()
+                        .map(|o| parse_id::<PrincipalId>(o, "namespaces[].owner"))
+                        .transpose()?,
+                    default_bucket_profile: DefaultBucketProfile::None,
+                })
+            })
+            .collect::<Result<Vec<_>, BedSourceError>>()?;
+        let scopes: Vec<_> = namespaces.iter().map(|n| n.scope).collect();
+        if duplicate(&scopes) {
+            return Err(field("namespaces[].namespace", "is listed twice"));
+        }
+        let token_ids: Vec<u32> = file.token_root.iter().map(|r| r.key_id).collect();
+        if duplicate(&token_ids) {
+            return Err(field("token_root[].key_id", "is listed twice"));
+        }
+        if file
+            .token_root_active
+            .is_some_and(|a| !token_ids.contains(&a))
+        {
+            return Err(field("token_root_active", "names no token_root member"));
+        }
+        let token_root = file
+            .token_root
+            .iter()
+            .map(|r| {
+                Ok((
+                    r.key_id,
+                    ring_state(&r.state)?,
+                    r.not_after_ms,
+                    read_key_file(&r.key_file)?,
+                ))
+            })
+            .collect::<Result<Vec<_>, BedSourceError>>()?;
+        let seal_key_ids: Vec<u32> = file.s3_credential_seal.iter().map(|r| r.key_id).collect();
+        if duplicate(&seal_key_ids) {
+            return Err(field("s3_credential_seal[].key_id", "is listed twice"));
+        }
+        let members = file
+            .s3_credential_seal
+            .iter()
+            .map(|r| Ok((r.key_id, read_key_file(&r.key_file)?)))
+            .collect::<Result<Vec<_>, BedSourceError>>()?;
+        let seal = RingSecretOpener::new(members)
+            .map_err(|_| field("s3_credential_seal", "is not a usable ring"))?;
+        Ok(Self {
+            trust_domain: domain.clone(),
+            cluster,
+            endpoints,
+            assignments,
+            namespaces,
+            token_root,
+            token_root_active: file.token_root_active,
+            seal,
+            seal_key_ids,
+        })
+    }
+
+    /// The verified development trust domain this source was loaded under.
+    pub fn trust_domain(&self) -> &DevTrustDomain {
+        &self.trust_domain
+    }
+
+    /// The cluster's `authority_id` for sealed tokens (OD-MD-29 stand-in).
+    pub fn cluster(&self) -> ClusterId {
+        self.cluster
+    }
+
+    /// The namespace's default bucket profile, or `None` for a namespace the file does not list (OD-MD-29 stand-in;
+    /// read by CreateBucket once that path exists).
+    pub fn default_bucket_profile(&self, scope: &NamespaceScope) -> Option<DefaultBucketProfile> {
+        self.facts(scope).map(|n| n.default_bucket_profile)
+    }
+
+    /// The marker's length (keeps the marker referenced by the source's own code).
+    pub fn marker_len() -> usize {
+        BED_SOURCE_MARKER.len()
+    }
+
+    fn facts(&self, scope: &NamespaceScope) -> Option<&NamespaceFacts> {
+        // SEAM-03 INV-MD-02: keyed by the whole (tenant, namespace) scope, never by the namespace ID alone
+        self.namespaces.iter().find(|n| n.scope == *scope)
+    }
+}
+
+impl EndpointDirectory for BedConfigSource {
+    fn namespace_of(&self, e: &EndpointId, g: EndpointGeneration) -> Option<NamespaceScope> {
+        self.endpoints
+            .iter()
+            .find(|(id, gen_, _)| id == e && *gen_ == g)
+            .map(|(_, _, s)| *s)
+    }
+}
+
+impl ServiceAssignments for BedConfigSource {
+    fn is_assigned(&self, peer: &ServiceInstanceRef, scope: &NamespaceScope) -> bool {
+        self.assignments
+            .iter()
+            .any(|(node, s)| *node == peer.node && s == scope)
+    }
+}
+
+impl GuardStandIns for BedConfigSource {
+    fn principal_mirror(
+        &self,
+        scope: &NamespaceScope,
+        principal: &PrincipalId,
+    ) -> Option<NonZeroU64> {
+        self.facts(scope)?
+            .principal_mirrors
+            .iter()
+            .find(|(p, _)| p == principal)
+            .map(|(_, g)| *g)
+    }
+    fn tenant_mirror(&self, scope: &NamespaceScope) -> Option<NonZeroU64> {
+        self.facts(scope).map(|n| n.tenant_mirror)
+    }
+    fn namespace_owner(&self, scope: &NamespaceScope) -> Option<PrincipalId> {
+        self.facts(scope)?.owner
+    }
+}
+
+// SEAM-03 OD-MD-29: the `cp019-token-root` ring of the bed (SEAM-13 §3.19 custody is OD-MD-18), from 0600 key files
+impl TokenRootRing for BedConfigSource {
+    fn key(&self, key_id: u32) -> Option<RingKey<'_>> {
+        self.token_root.iter().find(|(id, ..)| *id == key_id).map(
+            |(_, state, not_after_ms, secret)| RingKey {
+                secret,
+                state: *state,
+                not_after_ms: *not_after_ms,
+            },
+        )
+    }
+    fn active(&self) -> Option<u32> {
+        self.token_root_active
+    }
+}
+
+impl SecretOpener for BedConfigSource {
+    fn open(
+        &self,
+        scope: NamespaceScope,
+        credential_id: CredentialId,
+        sealed: &SealedSecret,
+    ) -> Result<Zeroizing<[u8; SECRET_LEN]>, AuthError> {
+        self.seal.open(scope, credential_id, sealed)
+    }
+}
+
+/// The host wall clock, in place of SEAM-06's trusted clock (OD-MD-29 stand-in, bed builds only). SEAM-14 OD-AUZ-05
+/// asks for trusted time; no `TrustedClock` implementation exists yet, so the bed reads the host clock and its
+/// evidence says so. A clock before 1970 answers "no trusted time", never a guess.
+#[derive(Clone, Copy, Debug, Default)]
+pub struct BedHostClock;
+
+impl Clock for BedHostClock {
+    fn now_ms(&self) -> Option<u64> {
+        // the one deliberate wall-clock read: this type exists to stand in for trusted time on the bed (OD-MD-29)
+        #[allow(clippy::disallowed_methods)]
+        let d = std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .ok()?;
+        u64::try_from(d.as_millis()).ok()
+    }
+}
+
+#[cfg(test)]
+#[path = "bed_source_tests.rs"]
+mod tests;

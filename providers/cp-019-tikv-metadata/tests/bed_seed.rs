@@ -1,0 +1,380 @@
+//! The bed seed tool (`examples/bed-seed-credential`), both halves, without a metadata store (the XO's Q1 (b) ruling:
+//! C2 tool side, C5; SEAM-03 0.21 OD-MD-29). Its real-TiKV half is scenario S10 of `tikv-pd-fit`.
+//!
+//! The "before any connection" claims are proven with a TCP listener standing in for PD that counts connections: a
+//! refusal leaves it at 0, and a seed that passes every gate connects to it (and then fails, since the stub is not PD).
+#![allow(
+    clippy::unwrap_used,
+    clippy::expect_used,
+    clippy::panic,
+    clippy::indexing_slicing
+)]
+
+#[allow(dead_code)]
+#[path = "../examples/tikv-pd-fit/pki.rs"]
+mod pki;
+#[allow(dead_code)]
+#[path = "../examples/bed-seed-credential/seed.rs"]
+mod seed;
+
+use std::ffi::OsString;
+use std::net::TcpListener;
+use std::os::unix::fs::PermissionsExt;
+use std::path::{Path, PathBuf};
+use std::sync::Arc;
+use std::sync::atomic::{AtomicUsize, Ordering};
+use std::time::Duration;
+
+use nv_stx_identity::names::svc_uri_of;
+use nv_stx_types::id::{ClusterId, EndpointId, NodeId};
+use rcgen::string::Ia5String;
+use rcgen::{
+    BasicConstraints, CertificateParams, CertifiedIssuer, DistinguishedName, DnType,
+    ExtendedKeyUsagePurpose, IsCa, Issuer, KeyPair, KeyUsagePurpose, SanType,
+};
+
+/// A private 0700 directory, removed on drop.
+struct Dir(PathBuf);
+
+impl Dir {
+    fn new(tag: &str) -> Self {
+        let p = std::env::temp_dir().join(format!("nvstx-bed-seed-{tag}-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&p);
+        std::fs::create_dir_all(&p).unwrap();
+        std::fs::set_permissions(&p, std::fs::Permissions::from_mode(0o700)).unwrap();
+        Self(p)
+    }
+    fn file(&self, name: &str, bytes: &[u8], mode: u32) -> PathBuf {
+        let p = self.0.join(name);
+        std::fs::write(&p, bytes).unwrap();
+        std::fs::set_permissions(&p, std::fs::Permissions::from_mode(mode)).unwrap();
+        p
+    }
+}
+
+impl Drop for Dir {
+    fn drop(&mut self) {
+        let _ = std::fs::remove_dir_all(&self.0);
+    }
+}
+
+fn dn(cn: &str) -> DistinguishedName {
+    let mut d = DistinguishedName::new();
+    d.push(DnType::CommonName, cn);
+    d
+}
+
+/// A meta-issuing CA and one client leaf of `domain` (SEAM-13 §3.12 URI 1, role `storage/q/cp-019.t1`), as PEM
+/// files `ca.pem`, `cert.pem`, `key.pem` in `d`.
+fn pki_files(d: &Dir, domain: &str) -> (PathBuf, PathBuf, PathBuf) {
+    let ca_key = KeyPair::generate_for(&rcgen::PKCS_ECDSA_P256_SHA256).unwrap();
+    let mut p = CertificateParams::default();
+    p.distinguished_name = dn("meta-issuing-test");
+    p.is_ca = IsCa::Ca(BasicConstraints::Constrained(0));
+    p.key_usages = vec![KeyUsagePurpose::KeyCertSign];
+    let ca = CertifiedIssuer::self_signed(p, ca_key).unwrap();
+    let uri = format!(
+        "nvstx://{domain}/{}/node/{}/role/storage/q/cp-019.t1",
+        ClusterId::from_bytes([0x31; 16]).unwrap().to_text(),
+        NodeId::from_bytes([0x42; 16]).unwrap().to_text()
+    );
+    let key = KeyPair::generate_for(&rcgen::PKCS_ECDSA_P256_SHA256).unwrap();
+    let mut l = CertificateParams::default();
+    l.distinguished_name = dn("storage/q/cp-019.t1");
+    l.subject_alt_names = vec![SanType::URI(Ia5String::try_from(uri).unwrap())];
+    l.is_ca = IsCa::ExplicitNoCa;
+    l.key_usages = vec![KeyUsagePurpose::DigitalSignature];
+    l.extended_key_usages = vec![ExtendedKeyUsagePurpose::ClientAuth];
+    l.use_authority_key_identifier_extension = true;
+    let i: &Issuer<'_, KeyPair> = &ca;
+    let cert = l.signed_by(&key, i).unwrap();
+    (
+        d.file("ca.pem", pem("CERTIFICATE", ca.der()).as_bytes(), 0o644),
+        d.file("cert.pem", pem("CERTIFICATE", cert.der()).as_bytes(), 0o644),
+        d.file(
+            "key.pem",
+            pem("PRIVATE KEY", &key.serialize_der()).as_bytes(),
+            0o600,
+        ),
+    )
+}
+
+/// RFC 7468 PEM of `der` (rcgen is built without its `pem` feature here).
+fn pem(label: &str, der: &[u8]) -> String {
+    const A: &[u8; 64] = b"ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789+/";
+    let mut b64 = String::new();
+    for c in der.chunks(3) {
+        let n = c.len();
+        let v = (u32::from(c[0]) << 16)
+            | (u32::from(*c.get(1).unwrap_or(&0)) << 8)
+            | u32::from(*c.get(2).unwrap_or(&0));
+        for i in 0..4 {
+            b64.push(if i <= n {
+                char::from(A[((v >> (18 - 6 * i)) & 63) as usize])
+            } else {
+                '='
+            });
+        }
+    }
+    let mut out = format!("-----BEGIN {label}-----\n");
+    for line in b64.as_bytes().chunks(64) {
+        out.push_str(std::str::from_utf8(line).unwrap());
+        out.push('\n');
+    }
+    out.push_str(&format!("-----END {label}-----\n"));
+    out
+}
+
+/// The 40-character canonical base64 text of a 30-byte secret (no `+`, `/` or padding needed for this one).
+const SECRET_TEXT: &str = "Q1BedSeedSecretForTestsOnly0123456789ABC";
+
+#[test]
+fn harness_the_test_secret_is_a_canonical_40_character_text() {
+    // the oracle for every secret-file case below: without this, a refusal could come from a bad fixture
+    assert_eq!(SECRET_TEXT.len(), 40);
+}
+
+/// A PD stand-in that counts connections and closes each at once.
+fn pd_stub() -> (String, Arc<AtomicUsize>) {
+    let l = TcpListener::bind("127.0.0.1:0").unwrap();
+    let addr = l.local_addr().unwrap().to_string();
+    let n = Arc::new(AtomicUsize::new(0));
+    let c = Arc::clone(&n);
+    std::thread::spawn(move || {
+        for s in l.incoming() {
+            c.fetch_add(1, Ordering::SeqCst);
+            drop(s);
+        }
+    });
+    (addr, n)
+}
+
+struct Inputs {
+    d: Dir,
+    pd: String,
+    ca: PathBuf,
+    cert: PathBuf,
+    key: PathBuf,
+    secret: PathBuf,
+    seal: PathBuf,
+    token: PathBuf,
+    emit: PathBuf,
+}
+
+fn inputs(tag: &str, domain: &str, pd: &str) -> Inputs {
+    let d = Dir::new(tag);
+    let (ca, cert, key) = pki_files(&d, domain);
+    let secret = d.file("secret", SECRET_TEXT.as_bytes(), 0o600);
+    // key files hold the 32-byte key as 64 lowercase hex characters (an SSM parameter is text)
+    let seal = d.file("seal-1", "6b".repeat(32).as_bytes(), 0o600);
+    let token = d.file("token-root-1", "7c".repeat(32).as_bytes(), 0o600);
+    let emit = d.0.join("bed-source.json");
+    Inputs {
+        d,
+        pd: pd.to_string(),
+        ca,
+        cert,
+        key,
+        secret,
+        seal,
+        token,
+        emit,
+    }
+}
+
+fn argv(i: &Inputs, extra: &[(&str, &str)]) -> Vec<OsString> {
+    let p = |x: &Path| x.display().to_string();
+    let mut v = vec![
+        ("--pd", i.pd.clone()),
+        ("--ca", p(&i.ca)),
+        ("--cert", p(&i.cert)),
+        ("--key", p(&i.key)),
+        (
+            "--endpoint-id",
+            EndpointId::from_bytes([0x45; 16]).unwrap().to_text(),
+        ),
+        ("--endpoint-generation", "7".to_string()),
+        (
+            "--lb-node",
+            NodeId::from_bytes([0x4C; 16]).unwrap().to_text(),
+        ),
+        ("--secret-file", p(&i.secret)),
+        ("--seal-key-file", p(&i.seal)),
+        ("--seal-key-id", "1".to_string()),
+        ("--token-root-key-file", p(&i.token)),
+        ("--emit-bed-source", p(&i.emit)),
+    ];
+    for (k, val) in extra {
+        if let Some(e) = v.iter_mut().find(|(f, _)| f == k) {
+            e.1 = (*val).to_string();
+        } else {
+            v.push((k, (*val).to_string()));
+        }
+    }
+    v.into_iter()
+        .flat_map(|(f, val)| [OsString::from(f), OsString::from(val)])
+        .collect()
+}
+
+fn run(args: Vec<OsString>) -> (i32, String, String) {
+    let (mut out, mut err) = (Vec::new(), Vec::new());
+    let code = seed::run(args, &mut out, &mut err);
+    (
+        code,
+        String::from_utf8(out).unwrap(),
+        String::from_utf8(err).unwrap(),
+    )
+}
+
+/// Waits briefly for the stub to see what it will see (a refused run sees nothing; give a connection time to land).
+fn settle() {
+    std::thread::sleep(Duration::from_millis(200));
+}
+
+#[test]
+fn usage_errors_exit_2() {
+    let (pd, _) = pd_stub();
+    let i = inputs("usage", "dev-t1", &pd);
+    assert_eq!(run(vec![]).0, seed::EXIT_USAGE);
+    let mut a = argv(&i, &[]);
+    a.extend([OsString::from("--secret"), OsString::from("x")]);
+    assert_eq!(run(a).0, seed::EXIT_USAGE, "unknown flag");
+    let mut a = argv(&i, &[]);
+    a.truncate(a.len() - 2);
+    assert_eq!(run(a).0, seed::EXIT_USAGE, "missing --emit-bed-source");
+    let mut a = argv(&i, &[]);
+    a.extend([OsString::from("--pd"), OsString::from("127.0.0.1:1")]);
+    assert_eq!(run(a).0, seed::EXIT_USAGE, "a flag given twice");
+    assert_eq!(
+        run(argv(&i, &[("--endpoint-generation", "0")])).0,
+        seed::EXIT_USAGE
+    );
+}
+
+#[test]
+fn c5_no_flag_carries_a_secret() {
+    // every secret input is a file: the flag table has no flag that takes a secret value
+    for f in seed::FLAGS {
+        let secretish = ["secret", "seal-key", "token-root", "key"]
+            .iter()
+            .any(|w| f.contains(w));
+        assert!(
+            !secretish || f.ends_with("-file") || *f == "--key" || *f == "--seal-key-id",
+            "{f}"
+        );
+    }
+    // `--key` is the TLS key's path (rustls reads it), `--seal-key-id` a member number: neither is key material
+    assert!(seed::FLAGS.contains(&"--secret-file") && !seed::FLAGS.contains(&"--secret"));
+}
+
+#[test]
+fn c2_a_production_or_bare_dev_leaf_is_refused_before_any_connection() {
+    for (tag, domain) in [("prod", "prod"), ("bare", "dev")] {
+        let (pd, conns) = pd_stub();
+        let i = inputs(tag, domain, &pd);
+        let (code, out, err) = run(argv(&i, &[]));
+        settle();
+        assert_eq!(code, seed::EXIT_REFUSED, "{domain}: {err}");
+        assert_eq!(conns.load(Ordering::SeqCst), 0, "{domain}: connected");
+        assert!(out.is_empty());
+        assert!(!i.emit.exists(), "{domain}: a fragment was left");
+    }
+}
+
+#[test]
+fn deny_bad_private_files_and_a_mismatched_domain_before_any_connection() {
+    let (pd, conns) = pd_stub();
+    let i = inputs("files", "dev-t1", &pd);
+    let open = i.d.file("open", SECRET_TEXT.as_bytes(), 0o644);
+    let short = i.d.file("short", &SECRET_TEXT.as_bytes()[..39], 0o600);
+    let dash = i.d.file(
+        "dash",
+        "Q1BedSeedSecretForTestsOnly0123456789A-C".as_bytes(),
+        0o600,
+    );
+    // raw key bytes, not the 64-hex text form
+    let seal31 = i.d.file("seal31", &[0x6B; 32], 0o600);
+    // each case names the reason it must be refused for, so a refusal for another reason fails the test
+    let cases: Vec<(&str, Vec<OsString>, &str)> = vec![
+        (
+            "secret 0644",
+            argv(&i, &[("--secret-file", &open.display().to_string())]),
+            "must be mode 0600 or tighter",
+        ),
+        (
+            "secret 39 chars",
+            argv(&i, &[("--secret-file", &short.display().to_string())]),
+            "40-character canonical base64",
+        ),
+        (
+            "secret not base64",
+            argv(&i, &[("--secret-file", &dash.display().to_string())]),
+            "40-character canonical base64",
+        ),
+        (
+            "seal key as raw bytes",
+            argv(&i, &[("--seal-key-file", &seal31.display().to_string())]),
+            "is not exactly 64 lowercase hex characters",
+        ),
+        (
+            "--trust-domain differs",
+            argv(&i, &[("--trust-domain", "dev-t2")]),
+            "--trust-domain differs",
+        ),
+    ];
+    for (what, a, why) in cases {
+        let (code, out, err) = run(a);
+        assert_eq!(code, seed::EXIT_REFUSED, "{what}: {err}");
+        assert!(
+            err.contains(why),
+            "{what}: refused for another reason: {err}"
+        );
+        assert!(out.is_empty(), "{what}");
+        // the refusal never echoes the secret
+        assert!(
+            !err.contains(SECRET_TEXT) && !err.contains("SeedSecret"),
+            "{what}: {err}"
+        );
+    }
+    settle();
+    assert_eq!(conns.load(Ordering::SeqCst), 0, "a refused run connected");
+}
+
+#[test]
+fn preserve_a_dev_leaf_with_good_files_passes_every_gate_and_only_then_connects() {
+    let (pd, conns) = pd_stub();
+    let i = inputs("ok", "dev-t1", &pd);
+    // a secret file with one trailing newline (what `ssm-secrets.py get --out` may write) is accepted
+    std::fs::write(&i.secret, format!("{SECRET_TEXT}\n")).unwrap();
+    let (code, out, err) = run(argv(&i, &[("--trust-domain", "dev-t1")]));
+    settle();
+    // the stub is not PD: the write fails after connecting, so nothing is reported and no fragment is left
+    assert_eq!(code, seed::EXIT_REFUSED, "{err}");
+    assert!(
+        conns.load(Ordering::SeqCst) >= 1,
+        "the gate passed but no connection was made: {err}"
+    );
+    assert!(err.contains("metadata store"), "{err}");
+    assert!(out.is_empty());
+    assert!(!i.emit.exists());
+    assert!(!err.contains(SECRET_TEXT), "{err}");
+}
+
+#[test]
+fn d7_every_fit_pki_leaf_uri_is_the_seam13_form() {
+    // the run tag of tikv-pd-fit (hyphens, uppercase) becomes `dev-` + up to 16 [a-z0-9]
+    assert_eq!(
+        pki::run_domain("Run-2026-11-04T0300Z-abc"),
+        "dev-run20261104t0300"
+    );
+    assert_eq!(pki::run_domain("---"), "dev-run");
+    let run = pki::RunPki::generate("fit-4b2c").unwrap();
+    for (what, der) in [
+        ("server", &run.server.cert_der),
+        ("client_meta", &run.client_meta.cert_der),
+        ("client_svc", &run.client_svc.cert_der),
+    ] {
+        let uri = svc_uri_of(der).unwrap_or_else(|c| panic!("{what}: {}", c.as_str()));
+        assert_eq!(uri.trust_domain(), "dev-fit4b2c", "{what}");
+    }
+}

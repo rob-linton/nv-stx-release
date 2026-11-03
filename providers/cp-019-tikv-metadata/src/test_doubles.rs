@@ -3,10 +3,14 @@
 //! [`LbAdapterFixture`] stands in for four facts that have no record or API yet:
 //! - the endpoint directory (SEAM-12 EndpointRecord);
 //! - the service assignments (SEAM-11 ServiceAssignment);
-//! - the S3 credential records (SEAM-14 S3Credential);
+//! - the S3 credential records (SEAM-14 S3Credential), which since SEAM-03 0.21 it hands out only as real encoded
+//!   `0x08`/`0x45` rows ([`LbAdapterFixture::credential_rows`], [`LbAdapterFixture::store`]): the adapter reads them
+//!   from a store like any other record;
 //! - the `s3-credential-seal` ring key (SEAM-13 §3.19);
-//! - since SEAM-03 0.17, the `ReadPolicyState` guard generations with no record yet (`GuardStandIns`): the `0x08`
-//!   credential generation (from the credential records above) and the OD-MD-24 principal and tenant mirrors.
+//! - since SEAM-03 0.17, the `ReadPolicyState` guard generations with no record yet (`GuardStandIns`): the OD-MD-24
+//!   principal and tenant mirrors (since 0.21 the `0x08` credential generation is read from the record).
+//!
+//! [`MemPolicyStore`] is an in-memory store of real encoded values for the adapter's tests.
 //!
 //! It also supplies a fixed clock for the credential authority. It exists only under `cfg(test)` or the
 //! `test-doubles` feature, which SEAM-01 `[mint.dev-only]` seals to nv-stx-storage's `[dev-dependencies]`.
@@ -14,19 +18,24 @@
 //! `xtask dist` refuses the feature in any artifact (SEAM-01 INV-WS-15, INV-WS-40).
 // SEAM-03 INV-MD-61 OD-MD-29: every stand-in here leaves when its owner's record or API lands
 
-use crate::lb_adapter::{EndpointDirectory, GuardStandIns, ServiceAssignments};
+use crate::lb_adapter::{
+    EndpointDirectory, GuardStandIns, PolicySnapshot, PolicyStateStore, ServiceAssignments,
+};
 use crate::token_seal::{RingKey, RingKeyState, TokenRootRing};
 use aws_lc_rs::rand::SystemRandom;
 use core::num::NonZeroU64;
+use core::sync::atomic::{AtomicUsize, Ordering};
 use nv_stx_auth::AuthError;
 use nv_stx_auth::s3cred::seal::{RingSecretOpener, seal_secret};
 use nv_stx_auth::s3cred::{
-    Clock, CredentialKind, CredentialState, RecordLookup, S3CredentialRecord, SECRET_LEN,
-    SealedSecret, SecretOpener,
+    Clock, CredentialKind, CredentialState, S3CredentialRecord, SECRET_LEN, SealedSecret,
+    SecretOpener,
 };
+use nv_stx_metadata::authority::MdError;
 use nv_stx_types::generation::{CredentialGeneration, EndpointGeneration};
 use nv_stx_types::id::{ClusterId, CredentialId, EndpointId, NodeId, PrincipalId};
 use nv_stx_types::{NamespaceScope, ServiceInstanceRef};
+use std::collections::BTreeMap;
 use zeroize::Zeroizing;
 
 /// Marks this fixture in a binary: a release build without the feature must not contain it.
@@ -198,12 +207,81 @@ impl ServiceAssignments for &LbAdapterFixture {
     }
 }
 
-impl RecordLookup for &LbAdapterFixture {
-    fn lookup(&self, scope: NamespaceScope, access_key_id: &str) -> Option<S3CredentialRecord> {
-        self.records
-            .iter()
-            .find(|r| r.scope == scope && r.access_key_id == access_key_id)
-            .cloned()
+impl LbAdapterFixture {
+    /// Every fixture credential as its two stored rows (SEAM-03 0.21: the real `0x08` record and its `0x45` index),
+    /// for a [`MemPolicyStore`] or a real store.
+    ///
+    /// # Errors
+    /// The record codecs' refusals.
+    pub fn credential_rows(&self) -> Result<Vec<crate::record_value::Row>, MdError> {
+        let mut rows = Vec::new();
+        for r in &self.records {
+            rows.extend(crate::record_value::credential_rows(r)?);
+        }
+        Ok(rows)
+    }
+
+    /// A [`MemPolicyStore`] holding every fixture credential.
+    ///
+    /// # Errors
+    /// The record codecs' refusals.
+    pub fn store(&self) -> Result<MemPolicyStore, MdError> {
+        let mut m = MemPolicyStore::default();
+        for (k, v) in self.credential_rows()? {
+            m.insert(k, v);
+        }
+        Ok(m)
+    }
+}
+
+/// An in-memory metadata store of real encoded values: every snapshot sees the map as it was when it opened. It counts
+/// snapshots (a refusal before any read opens none) and can fail like a lost quorum. Test-only.
+#[derive(Default)]
+pub struct MemPolicyStore {
+    map: BTreeMap<Vec<u8>, Vec<u8>>,
+    snapshots: AtomicUsize,
+    down: bool,
+}
+
+impl MemPolicyStore {
+    /// Stores the encoded `value` at `key` as is (a test may plant a misplaced or malformed value).
+    pub fn insert(&mut self, key: Vec<u8>, value: Vec<u8>) {
+        self.map.insert(key, value);
+    }
+    /// Removes `key`.
+    pub fn remove(&mut self, key: &[u8]) {
+        self.map.remove(key);
+    }
+    /// Every later snapshot fails with `MD_QUORUM_UNAVAILABLE`.
+    pub fn set_down(&mut self, down: bool) {
+        self.down = down;
+    }
+    /// Snapshots opened so far.
+    pub fn snapshots(&self) -> usize {
+        self.snapshots.load(Ordering::SeqCst)
+    }
+}
+
+/// One [`MemPolicyStore`] snapshot.
+pub struct MemSnapshot(BTreeMap<Vec<u8>, Vec<u8>>);
+
+impl PolicySnapshot for MemSnapshot {
+    async fn get(&mut self, key: Vec<u8>) -> Result<Option<Vec<u8>>, MdError> {
+        Ok(self.0.get(&key).cloned())
+    }
+}
+
+impl PolicyStateStore for MemPolicyStore {
+    type Snapshot = MemSnapshot;
+    async fn snapshot(&self) -> Result<MemSnapshot, MdError> {
+        self.snapshots.fetch_add(1, Ordering::SeqCst);
+        if self.down {
+            return Err(nv_stx_errors::NvStxError::builder(
+                nv_stx_errors::md::MD_QUORUM_UNAVAILABLE,
+            )
+            .build());
+        }
+        Ok(MemSnapshot(self.map.clone()))
     }
 }
 
@@ -219,23 +297,6 @@ impl SecretOpener for &LbAdapterFixture {
 }
 
 impl GuardStandIns for &LbAdapterFixture {
-    fn credential_generation(
-        &self,
-        scope: &NamespaceScope,
-        credential: &CredentialId,
-        access_key_id: &[u8],
-    ) -> Option<NonZeroU64> {
-        // the same records LookupCredential serves: one source for the credential's generation, matched on both the
-        // credential ID and the access key ID (nv-stx review of #535, advisory 2)
-        self.records
-            .iter()
-            .find(|r| {
-                r.scope == *scope
-                    && r.credential_id == *credential
-                    && r.access_key_id.as_bytes() == access_key_id
-            })
-            .and_then(|r| NonZeroU64::new(r.credential_generation.get()))
-    }
     fn principal_mirror(
         &self,
         scope: &NamespaceScope,
