@@ -119,7 +119,8 @@ fn stale_guard_compares_only_the_sources_cargo_built_from() {
     let krate = root.join("my crate");
     std::fs::create_dir_all(krate.join("src/sandbox")).unwrap();
     std::fs::create_dir_all(krate.join("examples")).unwrap();
-    let t0 = SystemTime::now() - Duration::from_secs(3600);
+    // a fixed instant: the test sets every mtime itself, so it needs no clock
+    let t0 = SystemTime::UNIX_EPOCH + Duration::from_secs(1_700_000_000);
     let at = |p: &Path, t: SystemTime| {
         File::create(p).unwrap();
         File::options()
