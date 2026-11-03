@@ -61,6 +61,14 @@ impl Dimension {
 }
 
 /// The values of every dimension: what a BOM expects, or what the node reports.
+///
+/// The preflight compares these, not `nv_stx_package::PlatformFacts`: that is the §3.15 step-5 artifact-verification
+/// input and stays free of preflight-only fields (nv-stx's SEAM-19 ruling, 3 November 2026).
+///
+/// **Obligation on the agent wiring** (same ruling): the agent builds `NodeFacts` and `PlatformFacts` from ONE probe
+/// snapshot with ONE constructor, so the fields they share (card, kernel, glibc, BSP, DOCA) always take the same
+/// value. A test must pin that equality. Two independent probes could let the preflight pass on one value while
+/// artifact verification checks another.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct NodeFacts {
     /// Card part number.
