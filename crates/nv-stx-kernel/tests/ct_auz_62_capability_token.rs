@@ -10,16 +10,19 @@
     clippy::arithmetic_side_effects
 )]
 
+use std::num::NonZeroU64;
+
 use nv_stx_auth::capability::{
     CapBodyClaim, CapHeader, CapKind, CapOps, CurrencyCheck, HolderBinding, HolderContext,
     MAX_TOKEN_LEN, MintRequest, Refusal, RequestFacts, SeenTable, SessionCapKey,
-    device_context_digest, mint, verify,
+    device_context_digest, guard_digest, mint, verify,
 };
 use nv_stx_auth::error::AuthError;
 use nv_stx_types::context::{AdmissionRef, CapabilityBinding, OperationCode};
 use nv_stx_types::generation::{
     AdmissionGeneration, InstanceGeneration, PolicyGeneration, ProviderProfileGeneration,
 };
+use nv_stx_types::guard::{PolicyGuardKey, PolicyGuardSet};
 use nv_stx_types::handle::ByteRange;
 use nv_stx_types::id::{IdKind, ScopedCapabilityId, TypedId};
 use nv_stx_types::name::ObjectKey;
@@ -64,11 +67,15 @@ struct Fixture {
 }
 
 fn fixture() -> Fixture {
+    fixture_with_op(20)
+}
+
+fn fixture_with_op(op: u16) -> Fixture {
     let obj = object(2);
     let binding = CapabilityBinding::new(
         ObjectVersionIdentity::new(obj.clone(), tid::<_>(4)),
         ByteRange::new(0, 1024).unwrap(),
-        OperationCode(20),
+        OperationCode(op),
         ServiceInstanceRef {
             node: tid::<_>(5),
             role: ServiceRole::Storage,
@@ -216,6 +223,59 @@ fn ok_check(t: &[u8], h: &Holder, f: &Fixture, seen: &mut SeenTable) -> Result<(
 
 fn code(r: Result<(), Refusal>) -> AuthError {
     r.expect_err("refused").error
+}
+
+const VECTORS: &str = include_str!("vectors/capability-token-v1.txt");
+
+fn vector(name: &str) -> Vec<u8> {
+    let hex = VECTORS
+        .lines()
+        .find_map(|l| l.strip_prefix(&format!("{name}=")))
+        .unwrap_or_else(|| panic!("no vector {name}"));
+    (0..hex.len())
+        .step_by(2)
+        .map(|i| u8::from_str_radix(&hex[i..i + 2], 16).unwrap())
+        .collect()
+}
+
+/// PRESERVE against the independent reference (`tools/fixture-ref/capability_token_ref.py`): the kernel-minted PUT
+/// and GET tokens, the device context digest and the guard digests are byte-identical to the reference, and the
+/// reference token verifies at its holder.
+#[test]
+fn ct_auz_62_tokens_and_digests_equal_the_independent_reference() {
+    assert_eq!(device().to_vec(), vector("device-context-digest"));
+    let empty = PolicyGuardSet::new(vec![]).unwrap();
+    assert_eq!(guard_digest(&empty).to_vec(), vector("guard-digest-empty"));
+    let two = PolicyGuardSet::new(vec![
+        (
+            PolicyGuardKey::NsPolicy { stripe: 7 },
+            NonZeroU64::new(5).unwrap(),
+        ),
+        (
+            PolicyGuardKey::BucketPolicy {
+                bucket: tid::<_>(3),
+            },
+            NonZeroU64::new(2).unwrap(),
+        ),
+    ])
+    .unwrap();
+    assert_eq!(guard_digest(&two).to_vec(), vector("guard-digest-two"));
+    let f = fixture();
+    assert_eq!(put_token(&f), vector("token-put-stage"));
+    let g = fixture_with_op(21);
+    assert_eq!(
+        token(&g, CapKind::ObjectRead, CapOps::READ, device()).unwrap(),
+        vector("token-get-read")
+    );
+    assert!(
+        ok_check(
+            &vector("token-put-stage"),
+            &holder(),
+            &f,
+            &mut SeenTable::new(16)
+        )
+        .is_ok()
+    );
 }
 
 /// PRESERVE: a kernel-minted PUT token verifies at its holder for a request inside it.

@@ -516,6 +516,12 @@ impl From<AuthError> for Refusal {
 
 /// The per-session first-seen table of step 4. Bounded; an unexpired entry is never evicted, and a full table refuses
 /// a new token (an evicted entry would restart a token's lifetime on re-presentation).
+///
+/// Residual, stated rather than hidden: an *expired* entry is reclaimed when room is needed, so a token re-presented
+/// after its entry was reclaimed starts a new first-sight window. Only the session peer can present a token MACed
+/// under the session key, and that peer is the issuer, which can mint a fresh one anyway; with trusted time on both
+/// sides the `issued_at_ms + ttl_ms` check of step 4 still refuses it, and session teardown ends every token
+/// (§3.15.1). So this widens nothing an issuer could not do; it is not a replay path for a third party.
 #[derive(Debug)]
 pub struct SeenTable {
     first_seen: HashMap<[u8; 16], (u64, u64)>,
