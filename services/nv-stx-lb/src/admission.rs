@@ -59,14 +59,20 @@ const K_KEY: &str = "identity.files.service_key";
 /// What the load-time check produced, for the storage session (P5-3c-2). Holds no secret in its `Debug`.
 pub(crate) struct BedIdentity {
     /// The decision bytes, sent verbatim as HELLO `admission_result` (§3.15a).
-    #[allow(dead_code, reason = "sent as HELLO admission_result by the P5-3c-2 session driver")]
+    #[allow(
+        dead_code,
+        reason = "sent as HELLO admission_result by the P5-3c-2 session driver"
+    )]
     pub(crate) admission_result: Vec<u8>,
     /// Derived from the verified payload, never configured (§3.15a).
     pub(crate) admission_ref: AdmissionRef,
     /// The decision's `not_after_ms`.
     pub(crate) not_after_ms: u64,
     /// The signers file, for the HELLO_ACK check of storage's decision (§3.15a).
-    #[allow(dead_code, reason = "verifies storage's decision at HELLO_ACK in P5-3c-2")]
+    #[allow(
+        dead_code,
+        reason = "verifies storage's decision at HELLO_ACK in P5-3c-2"
+    )]
     pub(crate) signers: AdmissionSigners,
     /// The lb's service key, whose public key is the leaf's SPKI (checked).
     #[allow(dead_code, reason = "signs the HELLO_FINISH proof in P5-3c-2")]
@@ -109,7 +115,10 @@ pub(crate) fn system_now_ms() -> Result<u64, LbConfigError> {
 
 /// Opens `p` without following a final symlink and without blocking on a FIFO, then `fstat`s the descriptor: the
 /// checks then judge the file actually opened, never a path that could be swapped between a check and the read.
-fn open_regular(p: &Path, key: &'static str) -> Result<(std::fs::File, KeyFileFacts), LbConfigError> {
+fn open_regular(
+    p: &Path,
+    key: &'static str,
+) -> Result<(std::fs::File, KeyFileFacts), LbConfigError> {
     let fd = open(
         p,
         OFlags::RDONLY | OFlags::NOFOLLOW | OFlags::CLOEXEC | OFlags::NONBLOCK,
@@ -182,12 +191,11 @@ pub(crate) fn load(
     let chain = CertificateDer::pem_slice_iter(&pem)
         .collect::<Result<Vec<_>, _>>()
         .map_err(|_| field(K_CERT, "not a PEM certificate chain"))?;
-    let leaf = chain
-        .first()
-        .ok_or(field(K_CERT, "holds no certificate"))?;
-    let spki = leaf_spki(leaf.as_ref()).ok_or(field(K_CERT, "the leaf certificate does not parse"))?;
-    let spki_sha256 =
-        leaf_spki_sha256(leaf.as_ref()).ok_or(field(K_CERT, "the leaf certificate does not parse"))?;
+    let leaf = chain.first().ok_or(field(K_CERT, "holds no certificate"))?;
+    let spki =
+        leaf_spki(leaf.as_ref()).ok_or(field(K_CERT, "the leaf certificate does not parse"))?;
+    let spki_sha256 = leaf_spki_sha256(leaf.as_ref())
+        .ok_or(field(K_CERT, "the leaf certificate does not parse"))?;
 
     // 2. The service key: a private file, PKCS#8 PEM, into the one-key store; its public key must be the leaf's.
     let pem = read_private(
@@ -224,7 +232,8 @@ pub(crate) fn load(
         "larger than 4096 bytes",
     )?;
     // SEAM-13 INV-ID-56: the unsigned file is a development trust root only; a `prod` domain is refused by the decoder
-    let signers = decode_admission_signers(&bytes).map_err(|e| field(K_SIGNERS, signers_rule(e)))?;
+    let signers =
+        decode_admission_signers(&bytes).map_err(|e| field(K_SIGNERS, signers_rule(e)))?;
 
     // 4. The admission decision: a private file, bounded, then §3.10 rule 2.
     let decision_bytes = read_private(
@@ -235,7 +244,7 @@ pub(crate) fn load(
         "larger than 4096 bytes",
     )?;
     let members = signers.member_keys();
-    // SEAM-13 §3.15a: a bed has no revocation feed; the check is refusal-only, and storage's HELLO check stays the gate
+    // SEAM-13 INV-ID-56: a bed has no revocation feed (§3.15a); the check is refusal-only, storage's HELLO check the gate
     let not_revoked = |_: &[u8; 16], _: u64| false;
     let ctx = VerifyContext {
         trust_domain: signers.trust_domain(),
@@ -249,10 +258,11 @@ pub(crate) fn load(
         // SEAM-13 INV-ID-08: a decision for another key is refused
         presented_spki_sha256: Some(spki_sha256),
     };
-    let verified = verify_decision(&decision_bytes, &ctx).map_err(|e| LbConfigError::Admission {
-        rule: decision_rule(e),
-        id_code: e.code().as_str(),
-    })?;
+    let verified =
+        verify_decision(&decision_bytes, &ctx).map_err(|e| LbConfigError::Admission {
+            rule: decision_rule(e),
+            id_code: e.code().as_str(),
+        })?;
     drop(members);
 
     // 5. The lb role, and the derived admission_ref.
@@ -289,11 +299,15 @@ pub(crate) fn load(
     })
 }
 
+/// The rule of a malformed signers file (`SignersError::Malformed`).
+const SIGNERS_MALFORMED: &str = "malformed (not the canonical SEAM-13 §3.15a map, or a trust domain other than \
+                                 dev- followed by 1 to 16 of [a-z0-9])";
+
 /// The rule a refused signers file broke (`SignersError`, SEAM-13 §3.15a).
 fn signers_rule(e: SignersError) -> &'static str {
     match e {
         SignersError::TooLarge => "larger than 4096 bytes",
-        SignersError::Malformed => "not a canonical admission-signers map (SEAM-13 §3.15a)",
+        SignersError::Malformed => SIGNERS_MALFORMED,
         SignersError::UnsupportedVersion => "unsupported admission-signers version",
         SignersError::ProductionTrustDomain => {
             "names a non-development trust domain (only dev-<id>, INV-ID-56)"

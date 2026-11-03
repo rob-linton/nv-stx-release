@@ -67,8 +67,9 @@ impl ServiceKeyStore for MemStore {
         if self.pair(name).is_ok() {
             return Err(KeyStoreError::Exists);
         }
-        let doc = EcdsaKeyPair::generate_pkcs8(&ECDSA_P256_SHA256_ASN1_SIGNING, &SystemRandom::new())
-            .map_err(|_| KeyStoreError::Crypto)?;
+        let doc =
+            EcdsaKeyPair::generate_pkcs8(&ECDSA_P256_SHA256_ASN1_SIGNING, &SystemRandom::new())
+                .map_err(|_| KeyStoreError::Crypto)?;
         self.0
             .borrow_mut()
             .push((name.to_owned(), Zeroizing::new(doc.as_ref().to_vec())));
@@ -163,8 +164,9 @@ pub(crate) struct Member {
 
 impl Member {
     pub(crate) fn new(tag: u8) -> Member {
-        let doc = EcdsaKeyPair::generate_pkcs8(&ECDSA_P256_SHA256_FIXED_SIGNING, &SystemRandom::new())
-            .expect("member key");
+        let doc =
+            EcdsaKeyPair::generate_pkcs8(&ECDSA_P256_SHA256_FIXED_SIGNING, &SystemRandom::new())
+                .expect("member key");
         let pair = EcdsaKeyPair::from_pkcs8(&ECDSA_P256_SHA256_FIXED_SIGNING, doc.as_ref())
             .expect("member pair");
         let mut point = [0u8; 65];
@@ -190,7 +192,11 @@ impl Member {
 
 /// A kind-2 development decision for the lb role (code 2), bound to `spki_sha256`, named for `signer`, issued at
 /// `now_ms` for [`TTL_MS`].
-pub(crate) fn lb_decision(spki_sha256: [u8; 32], signer: &Member, now_ms: u64) -> AdmissionDecision {
+pub(crate) fn lb_decision(
+    spki_sha256: [u8; 32],
+    signer: &Member,
+    now_ms: u64,
+) -> AdmissionDecision {
     AdmissionDecision {
         common: DecisionCommon {
             admission_id: [0xAD; 16],
@@ -235,8 +241,12 @@ pub(crate) fn lb_decision(spki_sha256: [u8; 32], signer: &Member, now_ms: u64) -
 
 /// The signers file naming `members`, written by `encode_admission_signers`.
 pub(crate) fn signers_file(members: &[&Member]) -> Vec<u8> {
-    let s = AdmissionSigners::new(TD, CLUSTER, members.iter().map(|m| (m.id, m.point)).collect())
-        .expect("signers");
+    let s = AdmissionSigners::new(
+        TD,
+        CLUSTER,
+        members.iter().map(|m| (m.id, m.point)).collect(),
+    )
+    .expect("signers");
     encode_admission_signers(&s).expect("encode")
 }
 

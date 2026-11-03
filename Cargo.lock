@@ -2411,6 +2411,7 @@ dependencies = [
 name = "nv-stx-lb"
 version = "0.1.0"
 dependencies = [
+ "aws-lc-rs",
  "nv-stx-admission",
  "nv-stx-auth",
  "nv-stx-billing",
@@ -2419,6 +2420,7 @@ dependencies = [
  "nv-stx-cp-015-nvidia-transport",
  "nv-stx-cp-018-authz",
  "nv-stx-cp-021-s3",
+ "nv-stx-dcbor",
  "nv-stx-errors",
  "nv-stx-extension",
  "nv-stx-extension-api",
@@ -2438,6 +2440,8 @@ dependencies = [
  "nv-stx-topology",
  "nv-stx-transport",
  "nv-stx-types",
+ "rustix",
+ "rustls",
  "serde",
  "serde_json",
  "tracing",
