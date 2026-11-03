@@ -23,7 +23,7 @@ fn cargo(root: &Path, args: &[&str], jobs: &Option<String>) -> Command {
     if let Some(j) = jobs
         && matches!(
             args.first(),
-            Some(&"clippy") | Some(&"test") | Some(&"build")
+            Some(&"clippy") | Some(&"test") | Some(&"build") | Some(&"check")
         )
     {
         c.args(["-j", j]);
@@ -34,6 +34,24 @@ fn cargo(root: &Path, args: &[&str], jobs: &Option<String>) -> Command {
 /// The arguments of ci's default-feature test step: every workspace member's tests, with the features the members
 /// enable on one another. Unchanged by SEAM-01 0.26, which adds the feature-package step beside it.
 pub(crate) const DEFAULT_TEST_ARGS: &[&str] = &["test", "--workspace", "--locked"];
+
+/// CT-WS-60 R4: the `[artifacts]` packages that may link a provider (SEAM-01 §3.6), each built with none.
+pub(crate) const ZERO_PROVIDER_SERVICES: &[&str] = &["nv-stx-lb", "nv-stx-storage", "nv-stx-kms"];
+
+/// The zero-provider build of one data service: no default features, every target, the locked lockfile.
+pub(crate) fn zero_provider_args(pkg: &str) -> Vec<String> {
+    [
+        "check",
+        "--locked",
+        "-p",
+        pkg,
+        "--no-default-features",
+        "--all-targets",
+    ]
+    .iter()
+    .map(|s| (*s).to_owned())
+    .collect()
+}
 
 /// Which feature-package step (SEAM-01 §3.21, CT-WS-47).
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -124,6 +142,15 @@ pub fn run(root: &Path, o: &Opts) -> Result<bool> {
         "test (feature packages, all features)",
         feature_pkgs.is_empty() || run_status(&mut cargo(root, &test_args, j))?,
     );
+    // CT-WS-60 R4 (SEAM-01 0.43): every data service builds with no provider, one invocation each so no other
+    // package's features unify in; the core-only artifacts link none at all (INV-WS-09)
+    let mut zero = true;
+    for pkg in ZERO_PROVIDER_SERVICES {
+        let args = zero_provider_args(pkg);
+        let args: Vec<&str> = args.iter().map(String::as_str).collect();
+        zero &= run_status(&mut cargo(root, &args, j))?;
+    }
+    step("zero-provider build", zero);
     step("check-layers", crate::layers::run(root)?);
     step("check-seams", crate::seams::run(root, false)?);
     step("check-unsafe", crate::unsafe_check::run(root)?);
@@ -279,5 +306,36 @@ mod tests {
     #[test]
     fn ct_ws_47_default_test_step_is_unchanged() {
         assert_eq!(DEFAULT_TEST_ARGS, ["test", "--workspace", "--locked"]);
+    }
+
+    /// CT-WS-60 R4 (SEAM-01 0.43): the zero-provider build covers exactly the `[artifacts]` packages that may link a
+    /// provider, so a new data service cannot be left out, and each invocation builds one package with no default
+    /// features and every target.
+    #[test]
+    fn ct_ws_60_zero_provider_build_covers_every_artifact_that_may_link_a_provider() {
+        let l =
+            crate::layers::Layers::parse(include_str!("../../../schemas/workspace/layers.toml"))
+                .expect("layers.toml parses");
+        let may_link: Vec<&str> = l
+            .artifacts
+            .iter()
+            .filter(|(_, edges)| edges.iter().any(|e| l.layer_of(e) == Some("L5")))
+            .map(|(name, _)| name.as_str())
+            .collect();
+        let mut want: Vec<&str> = ZERO_PROVIDER_SERVICES.to_vec();
+        want.sort_unstable();
+        assert_eq!(may_link, want);
+        for pkg in ZERO_PROVIDER_SERVICES {
+            let a = zero_provider_args(pkg);
+            assert_eq!(selected(&a), [*pkg], "one package per invocation");
+            for flag in ["--no-default-features", "--all-targets", "--locked"] {
+                assert!(a.iter().any(|x| x == flag), "{pkg}: {flag}");
+            }
+            assert!(
+                !a.iter()
+                    .any(|x| x == "--workspace" || x == "--all-features"),
+                "{a:?}"
+            );
+        }
     }
 }

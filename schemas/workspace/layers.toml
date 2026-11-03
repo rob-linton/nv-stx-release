@@ -220,3 +220,14 @@ from = ["@L7", "@L8"]
 to = ["qdrant-client", "faiss", "hnsw_rs", "candle-core", "ort", "tch", "cudarc", "llama-cpp-2",
       "sgx_tstd", "sev", "tdx-guest"]
 transitive = true
+
+[[forbidden]]
+rule = "INV-WS-60"         # R1, the core/plugin boundary (CT-WS-60): no hardware or vendor library in the core. The
+                           # L2n native adapters are their own layer, reached only from [native-providers] and
+                           # [fabric-providers]; hardware integration lives in providers (L5).
+from = ["@L0", "@L1", "@L2", "@L3", "@L4", "@L5p", "nv-stx-agent", "nv-stxctl"]
+to = ["tss-esapi*", "tpm2-*", "tss2-*", "ibverbs*", "rdma-*", "rdmacm*", "libfabric*", "ofi-*", "nvml-*", "cudarc",
+      "cuda-*", "cust", "cust_core", "cust_raw", "doca-*", "nixl*", "cuobj*", "nvidia-*",
+      "nv-stx-nvidia", "nv-stx-nvidia-sys", "nv-stx-fabric", "nv-stx-fabric-sys", "nv-stx-fabric-transport",
+      "nv-stx-cp-*", "nv-stx-authn-reference"]
+transitive = true
