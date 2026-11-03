@@ -340,8 +340,8 @@ mod tests {
             .iter()
             .map(|(c, p, n, _)| (*c, (*p).to_owned(), (*n).to_owned()))
             .collect();
-        // SEAM-02 0.24 (nv-stx7's #510 review F3): every SEAM-02 check reads §3.2 only, so a mention elsewhere (a
-        // changelog row, a CT row) can never stand in for the registry row or the range-row pair
+        // SEAM-02 INV-DM-40: every SEAM-02 check reads §3.2 only (0.24, nv-stx7's #510 review F3), so a mention
+        // elsewhere (a changelog row, a CT row) can never stand in for the registry row or the range-row pair
         let sec = SEAM02
             .split("\n### 3.2 ")
             .nth(1)
