@@ -25,6 +25,7 @@ use std::sync::Arc;
 use std::sync::atomic::{AtomicUsize, Ordering};
 use std::time::Duration;
 
+use nv_stx_cp_019_tikv_metadata::bed_source::{UidView, process_uids};
 use nv_stx_identity::names::svc_uri_of;
 use nv_stx_types::id::{ClusterId, EndpointId, NodeId};
 use rcgen::string::Ia5String;
@@ -216,9 +217,32 @@ fn argv(i: &Inputs, extra: &[(&str, &str)]) -> Vec<OsString> {
         .collect()
 }
 
+/// The uid view of a mapped process (this process's uid; an overflow uid that never equals it), so the file rules are
+/// proven in every environment, an unmapped user namespace included; `bed_source`'s tests cover the real view.
+fn mapped_uids() -> Result<(u32, u32), &'static str> {
+    let (me, _) = process_uids()?;
+    Ok((me, u32::MAX))
+}
+
+/// A view in which every file this test writes belongs to another uid.
+fn foreign_uids() -> Result<(u32, u32), &'static str> {
+    let (me, _) = process_uids()?;
+    Ok((me.wrapping_add(1), u32::MAX))
+}
+
+/// A view in which this process's uid is the overflow uid (an unmapped user namespace).
+fn unmapped_uids() -> Result<(u32, u32), &'static str> {
+    let (me, _) = process_uids()?;
+    Ok((me, me))
+}
+
 fn run(args: Vec<OsString>) -> (i32, String, String) {
+    run_viewed(args, mapped_uids)
+}
+
+fn run_viewed(args: Vec<OsString>, uids: UidView) -> (i32, String, String) {
     let (mut out, mut err) = (Vec::new(), Vec::new());
-    let code = seed::run(args, &mut out, &mut err);
+    let code = seed::run_with(args, &mut out, &mut err, &seed::TikvWriter, uids);
     (
         code,
         String::from_utf8(out).unwrap(),
@@ -336,6 +360,28 @@ fn deny_bad_private_files_and_a_mismatched_domain_before_any_connection() {
             "{what}: {err}"
         );
     }
+    // B1 (owner review): good 0600 files, judged by a view in which another uid owns them, or in which ownership
+    // cannot be established, are refused before any connection
+    for (what, uids, why) in [
+        (
+            "files owned by another uid",
+            foreign_uids as UidView,
+            "must be owned by this process's uid",
+        ),
+        (
+            "an unmapped uid",
+            unmapped_uids as UidView,
+            "cannot establish file ownership",
+        ),
+    ] {
+        let (code, out, err) = run_viewed(argv(&i, &[]), uids);
+        assert_eq!(code, seed::EXIT_REFUSED, "{what}: {err}");
+        assert!(
+            err.contains(why),
+            "{what}: refused for another reason: {err}"
+        );
+        assert!(out.is_empty(), "{what}");
+    }
     settle();
     assert_eq!(conns.load(Ordering::SeqCst), 0, "a refused run connected");
 }
@@ -386,7 +432,7 @@ fn preserve_the_success_path_reports_ids_only_and_emits_a_loadable_fragment() {
     let i = inputs("success", "dev-t1", &pd);
     let rec = Recording::default();
     let (mut out, mut err) = (Vec::new(), Vec::new());
-    let code = seed::run_with(argv(&i, &[]), &mut out, &mut err, &rec);
+    let code = seed::run_with(argv(&i, &[]), &mut out, &mut err, &rec, mapped_uids);
     let (out, err) = (
         String::from_utf8(out).unwrap(),
         String::from_utf8(err).unwrap(),
@@ -496,7 +542,7 @@ fn preserve_the_success_path_reports_ids_only_and_emits_a_loadable_fragment() {
     // a second run onto the same fragment path is refused before anything is written (the file is never replaced)
     let (code2, _, err2) = {
         let (mut o, mut e) = (Vec::new(), Vec::new());
-        let c = seed::run_with(argv(&i, &[]), &mut o, &mut e, &rec);
+        let c = seed::run_with(argv(&i, &[]), &mut o, &mut e, &rec, mapped_uids);
         (c, o, String::from_utf8(e).unwrap())
     };
     assert_eq!(code2, seed::EXIT_REFUSED, "{err2}");

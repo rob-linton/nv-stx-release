@@ -189,8 +189,32 @@ fn keys(d: &Dir) -> (PathBuf, PathBuf) {
     )
 }
 
+/// The uid view of a mapped process: this process's own uid, and an overflow uid that can never equal it (`u32::MAX`,
+/// the invalid uid `(uid_t)-1`). Every test except the real-view one loads with it, so each rule is proven in every
+/// environment, the aarch64 leg's unmapped user namespace included (nv-stx-lb's `config/tests.rs` pattern).
+fn mapped_uids() -> Result<(u32, u32), &'static str> {
+    let (me, _) = process_uids()?;
+    Ok((me, u32::MAX))
+}
+
+/// Whether this process runs in a user namespace that does not map its uid. The oracle is `/proc/self/uid_map`, which
+/// has no lines in that case, a source the product does not read; the test asserts it agrees with the product's
+/// `me == overflowuid` view.
+fn unmapped() -> bool {
+    let map = std::fs::read_to_string("/proc/self/uid_map").expect("harness: /proc/self/uid_map");
+    let unmapped = map.lines().next().is_none();
+    let (me, overflow) = process_uids().expect("harness: the process uid view");
+    assert_eq!(
+        unmapped,
+        me == overflow,
+        "uid_map ({} lines) disagrees with me={me} overflowuid={overflow}",
+        map.lines().count()
+    );
+    unmapped
+}
+
 fn load(v: &serde_json::Value) -> Result<BedConfigSource, BedSourceError> {
-    BedConfigSource::from_json(&serde_json::to_vec(v).unwrap(), &dev_t1())
+    BedConfigSource::from_json_with(&serde_json::to_vec(v).unwrap(), &dev_t1(), mapped_uids)
 }
 
 #[test]
@@ -457,7 +481,7 @@ fn c5_key_files_are_private_regular_and_exact() {
     assert!(load(&doc(&token, &seal)).is_ok());
     let nl = d.file("seal-nl", &[hex_key(0x6B), b"\n".to_vec()].concat(), 0o600);
     assert!(load(&doc(&token, &nl)).is_ok());
-    assert_eq!(*read_key_file(&seal).unwrap(), [0x6B; 32]);
+    assert_eq!(*read_key_file_with(&seal, mapped_uids).unwrap(), [0x6B; 32]);
     // a file larger than 64 KiB is refused before it is parsed
     let big = d.file("big.json", &vec![b' '; 64 * 1024 + 1], 0o600);
     assert!(matches!(
@@ -469,7 +493,85 @@ fn c5_key_files_are_private_regular_and_exact() {
         &serde_json::to_vec(&doc(&token, &seal)).unwrap(),
         0o600,
     );
-    assert!(BedConfigSource::load(&ok, &dev_t1()).is_ok());
+    assert!(BedConfigSource::load_with(&ok, &dev_t1(), mapped_uids).is_ok());
+}
+
+/// The owner of a file we just wrote, as the filesystem reports it: the uid every view below is built around, so the
+/// rule is exercised the same way whether or not this process's uid is mapped.
+fn owner_of(p: &Path) -> u32 {
+    use std::os::unix::fs::MetadataExt;
+    std::fs::symlink_metadata(p).unwrap().uid()
+}
+
+#[test]
+fn b1_the_owner_rule_holds_in_every_environment() {
+    // the pure rule: DENY another owner, and our own uid when it is the overflow uid; PRESERVE our own mapped uid
+    let unmapped_rule = "cannot establish file ownership (this process's uid is unmapped)";
+    let other_rule = "must be owned by this process's uid";
+    assert_eq!(check_owner(1000, 1000, 65534), Ok(()));
+    assert_eq!(check_owner(0, 1000, 65534), Err(other_rule));
+    assert_eq!(check_owner(1001, 1000, 65534), Err(other_rule));
+    assert_eq!(check_owner(65534, 65534, 65534), Err(unmapped_rule));
+    assert_eq!(check_owner(0, 65534, 65534), Err(unmapped_rule));
+    // through real files: every key read takes the view it is given, and refuses before it opens anything
+    let d = Dir::new("owner");
+    let (token, seal) = keys(&d);
+    let owner = owner_of(&seal);
+    thread_local!(static VIEW: core::cell::Cell<Result<(u32, u32), &'static str>> =
+        const { core::cell::Cell::new(Err("unset")) });
+    fn view() -> Result<(u32, u32), &'static str> {
+        VIEW.with(core::cell::Cell::get)
+    }
+    let with = |v: Result<(u32, u32), &'static str>| {
+        VIEW.with(|c| c.set(v));
+        BedConfigSource::from_json_with(
+            &serde_json::to_vec(&doc(&token, &seal)).unwrap(),
+            &dev_t1(),
+            view,
+        )
+    };
+    let unreadable = "cannot read this process's uid";
+    for (what, v, rule) in [
+        (
+            "another uid",
+            Ok((owner.wrapping_add(1), u32::MAX)),
+            other_rule,
+        ),
+        ("our uid unmapped", Ok((owner, owner)), unmapped_rule),
+        ("an unreadable view", Err(unreadable), unreadable),
+    ] {
+        match with(v) {
+            Err(BedSourceError::KeyFile { rule: r, .. }) => assert_eq!(r, rule, "{what}"),
+            other => panic!("{what}: {other:?}"),
+        }
+        VIEW.with(|c| c.set(v));
+        assert!(read_private_file_with(&seal, 65, view).is_err(), "{what}");
+    }
+    // PRESERVE: the same files, owned by the uid the view reports, mapped
+    assert!(with(Ok((owner, u32::MAX))).is_ok());
+}
+
+#[test]
+fn b1_the_process_view_of_ownership_is_fail_closed() {
+    // The product's own view (`process_uids`): in a user namespace that does not map this uid (the aarch64 leg), the
+    // files are refused because ownership cannot be established; a mapped process takes its own files
+    let d = Dir::new("real-view");
+    let (token, seal) = keys(&d);
+    let got =
+        BedConfigSource::from_json(&serde_json::to_vec(&doc(&token, &seal)).unwrap(), &dev_t1());
+    if unmapped() {
+        match got {
+            Err(BedSourceError::KeyFile { rule, .. }) => assert_eq!(
+                rule,
+                "cannot establish file ownership (this process's uid is unmapped)"
+            ),
+            other => panic!("an unmapped process must refuse: {other:?}"),
+        }
+    } else {
+        assert!(got.is_ok(), "a mapped process takes its own files: {got:?}");
+        // and the product view reports the euid that owns the files it just wrote
+        assert_eq!(process_uids().unwrap().0, owner_of(&seal));
+    }
 }
 
 #[test]

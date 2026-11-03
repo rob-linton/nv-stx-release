@@ -2,6 +2,10 @@
 //! record's body. Used where a record is written outside `TikvTxn` (the bed seed tool, whose write has no
 //! publication marker, SEAM-20 INV-ERR-13) and by the fixtures; every value is read back through
 //! [`crate::authority::decode_record`] before it is returned, so a writer never produces what the reader refuses.
+//!
+//! Not a product write path: these functions only build bytes. The one caller that sends them to TiKV is
+//! `bed_source::seed_credential` (bed seed tool and its real-TiKV scenario); a product credential write waits for
+//! SEAM-03 to define a non-publication commit's reconcile identity (SEAM-20 INV-ERR-13) and goes through `TikvTxn`.
 
 use nv_stx_auth::s3cred::{CredentialKind, CredentialState, S3CredentialRecord};
 use nv_stx_metadata::authority::{

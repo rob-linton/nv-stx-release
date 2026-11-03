@@ -309,7 +309,18 @@ fn duplicate<T: PartialEq>(items: &[T]) -> bool {
 /// # Errors
 /// [`BedSourceError::KeyFile`] naming the path and the rule.
 pub fn read_key_file(path: &Path) -> Result<Zeroizing<[u8; RING_KEY_LEN]>, BedSourceError> {
-    let mut text = read_private_file(path, 2 * RING_KEY_LEN + 1)?;
+    read_key_file_with(path, process_uids)
+}
+
+/// [`read_key_file`], with ownership judged against `uids`.
+///
+/// # Errors
+/// As [`read_key_file`].
+pub fn read_key_file_with(
+    path: &Path,
+    uids: UidView,
+) -> Result<Zeroizing<[u8; RING_KEY_LEN]>, BedSourceError> {
+    let mut text = read_private_file_with(path, 2 * RING_KEY_LEN + 1, uids)?;
     if text.last() == Some(&b'\n') {
         text.pop();
     }
@@ -340,6 +351,61 @@ pub fn read_key_file(path: &Path) -> Result<Zeroizing<[u8; RING_KEY_LEN]>, BedSo
 /// # Errors
 /// [`BedSourceError::KeyFile`] naming the path and the rule.
 pub fn read_private_file(path: &Path, max: usize) -> Result<Zeroizing<Vec<u8>>, BedSourceError> {
+    read_private_file_with(path, max, process_uids)
+}
+
+/// Where a private-file check reads this process's uids, `(me, overflow)`, or the rule that refuses when it cannot.
+/// [`process_uids`] in the product; a test may pass another view of the same process.
+pub type UidView = fn() -> Result<(u32, u32), &'static str>;
+
+/// This process's view: its effective uid, from field 2 of the `Uid:` line of `/proc/self/status` (the owner of
+/// `/proc/self` reads as root for a non-dumpable process, which would let a root-owned file pass as ours), and the
+/// kernel overflow uid (`/proc/sys/kernel/overflowuid`), what an unmapped uid reads as. Either file unreadable fails
+/// closed. The rule nv-stx-lb's `config::process_uids` keeps.
+///
+/// # Errors
+/// The rule naming which view could not be read.
+pub fn process_uids() -> Result<(u32, u32), &'static str> {
+    let me = std::fs::read_to_string("/proc/self/status")
+        .ok()
+        .and_then(|status| {
+            status
+                .lines()
+                .find_map(|l| l.strip_prefix("Uid:"))
+                .and_then(|ids| ids.split_whitespace().nth(1))
+                .and_then(|euid| euid.parse::<u32>().ok())
+        })
+        .ok_or("cannot read this process's uid")?;
+    let overflow = std::fs::read_to_string("/proc/sys/kernel/overflowuid")
+        .ok()
+        .and_then(|s| s.trim().parse::<u32>().ok())
+        .ok_or("cannot establish file ownership (the kernel overflow uid is unreadable)")?;
+    Ok((me, overflow))
+}
+
+/// The owner rule, pure so that it holds in every environment: the file's `owner` is this process's uid `me`. When
+/// `me` is the overflow uid, this process runs in a user namespace that does not map it, and every unmapped owner
+/// (root's included) reads as that same uid, so ownership cannot be established and the file is refused.
+pub(crate) fn check_owner(owner: u32, me: u32, overflow: u32) -> Result<(), &'static str> {
+    // SEAM-13 INV-ID-14: a key another user controls is never accepted, nor one whose owner cannot be told from ours
+    if me == overflow {
+        return Err("cannot establish file ownership (this process's uid is unmapped)");
+    }
+    if owner != me {
+        return Err("must be owned by this process's uid");
+    }
+    Ok(())
+}
+
+/// [`read_private_file`], with ownership judged against `uids`.
+///
+/// # Errors
+/// As [`read_private_file`].
+pub fn read_private_file_with(
+    path: &Path,
+    max: usize,
+    uids: UidView,
+) -> Result<Zeroizing<Vec<u8>>, BedSourceError> {
     let bad = |rule| BedSourceError::KeyFile {
         path: path.to_path_buf(),
         rule,
@@ -354,11 +420,8 @@ pub fn read_private_file(path: &Path, max: usize) -> Result<Zeroizing<Vec<u8>>, 
     if before.mode() & 0o077 != 0 {
         return Err(bad("must be mode 0600 or tighter"));
     }
-    // the owner of /proc/self is this process's effective uid (no libc call needed; the storage precedent)
-    let me = std::fs::metadata("/proc/self").map_err(|_| bad("cannot read this process's uid"))?;
-    if before.uid() != me.uid() {
-        return Err(bad("must be owned by this process's uid"));
-    }
+    let (me, overflow) = uids().map_err(bad)?;
+    check_owner(before.uid(), me, overflow).map_err(bad)?;
     let f = std::fs::File::open(path).map_err(|_| bad("cannot be read"))?;
     // the file opened is the file checked: a swap between the check and the open changes the inode
     let after = f.metadata().map_err(|_| bad("cannot be read"))?;
@@ -449,6 +512,18 @@ impl BedConfigSource {
     /// # Errors
     /// [`BedSourceError`], naming the key or path and the rule; never a value.
     pub fn load(path: &Path, domain: &DevTrustDomain) -> Result<Self, BedSourceError> {
+        Self::load_with(path, domain, process_uids)
+    }
+
+    /// [`load`](Self::load), with the key files' ownership judged against `uids`.
+    ///
+    /// # Errors
+    /// As [`load`](Self::load).
+    pub fn load_with(
+        path: &Path,
+        domain: &DevTrustDomain,
+        uids: UidView,
+    ) -> Result<Self, BedSourceError> {
         let bad = |rule| BedSourceError::File {
             path: path.to_path_buf(),
             rule,
@@ -464,7 +539,7 @@ impl BedConfigSource {
         if bytes.len() as u64 > MAX_FILE_LEN {
             return Err(bad("is larger than 64 KiB"));
         }
-        Self::from_json(&bytes, domain)
+        Self::from_json_with(&bytes, domain, uids)
     }
 
     /// [`load`](Self::load) over bytes already read (the file checks aside).
@@ -472,6 +547,18 @@ impl BedConfigSource {
     /// # Errors
     /// As [`load`](Self::load).
     pub fn from_json(bytes: &[u8], domain: &DevTrustDomain) -> Result<Self, BedSourceError> {
+        Self::from_json_with(bytes, domain, process_uids)
+    }
+
+    /// [`from_json`](Self::from_json), with the key files' ownership judged against `uids`.
+    ///
+    /// # Errors
+    /// As [`load`](Self::load).
+    pub fn from_json_with(
+        bytes: &[u8],
+        domain: &DevTrustDomain,
+        uids: UidView,
+    ) -> Result<Self, BedSourceError> {
         let file: File = serde_json::from_slice(bytes).map_err(|e| BedSourceError::Shape {
             line: e.line(),
             column: e.column(),
@@ -584,7 +671,7 @@ impl BedConfigSource {
                     r.key_id,
                     ring_state(&r.state)?,
                     r.not_after_ms,
-                    read_key_file(&r.key_file)?,
+                    read_key_file_with(&r.key_file, uids)?,
                 ))
             })
             .collect::<Result<Vec<_>, BedSourceError>>()?;
@@ -595,7 +682,7 @@ impl BedConfigSource {
         let members = file
             .s3_credential_seal
             .iter()
-            .map(|r| Ok((r.key_id, read_key_file(&r.key_file)?)))
+            .map(|r| Ok((r.key_id, read_key_file_with(&r.key_file, uids)?)))
             .collect::<Result<Vec<_>, BedSourceError>>()?;
         let seal = RingSecretOpener::new(members)
             .map_err(|_| field("s3_credential_seal", "is not a usable ring"))?;

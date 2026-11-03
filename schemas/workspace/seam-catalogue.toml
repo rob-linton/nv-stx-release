@@ -194,7 +194,7 @@ skill   = ".claude/skills/nv-stx-seam-console-distribution/SKILL.md"
 id      = "SEAM-24"
 slug    = "backup-recovery"
 code    = "BAK"
-version = "0.2"
+version = "0.3"
 doc     = "PLANS/architecture/seams/SEAM-24-backup-recovery.md"
 skill   = ".claude/skills/nv-stx-seam-backup-recovery/SKILL.md"
 

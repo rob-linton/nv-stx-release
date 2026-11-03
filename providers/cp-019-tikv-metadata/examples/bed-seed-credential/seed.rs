@@ -38,7 +38,8 @@ use nv_stx_auth::s3cred::{
     CredentialKind, CredentialState, S3CredentialRecord, SECRET_LEN, secret_text,
 };
 use nv_stx_cp_019_tikv_metadata::bed_source::{
-    BedConfigSource, DevTrustDomain, read_key_file, read_private_file, seed_credential,
+    BedConfigSource, DevTrustDomain, UidView, process_uids, read_key_file_with,
+    read_private_file_with, seed_credential,
 };
 use nv_stx_cp_019_tikv_metadata::client::{MetaTls, client_config, install_crypto_provider};
 use nv_stx_identity::names::{LeafUsage, VerifiedLeaf};
@@ -280,15 +281,16 @@ pub(crate) fn run(
     out: &mut dyn Write,
     err: &mut dyn Write,
 ) -> i32 {
-    run_with(args, out, err, &TikvWriter)
+    run_with(args, out, err, &TikvWriter, process_uids)
 }
 
-/// [`run`] with the store write supplied.
+/// [`run`] with the store write and the process's uid view (judging the private files' owner) supplied.
 pub(crate) fn run_with(
     args: impl IntoIterator<Item = OsString>,
     out: &mut dyn Write,
     err: &mut dyn Write,
     writer: &dyn CredentialWriter,
+    uids: UidView,
 ) -> i32 {
     let a = match parse(args) {
         Ok(a) => a,
@@ -297,7 +299,7 @@ pub(crate) fn run_with(
             return EXIT_USAGE;
         }
     };
-    match seed(&a, writer) {
+    match seed(&a, writer, uids) {
         Ok(line) => {
             let _ = writeln!(out, "{line}");
             EXIT_WRITTEN
@@ -309,7 +311,7 @@ pub(crate) fn run_with(
     }
 }
 
-fn seed(a: &Args, writer: &dyn CredentialWriter) -> Result<String, String> {
+fn seed(a: &Args, writer: &dyn CredentialWriter, uids: UidView) -> Result<String, String> {
     // 2. the gate, before any connection or file write
     let chain = certs(&a.cert)?;
     let anchors = certs(&a.ca)?;
@@ -324,15 +326,15 @@ fn seed(a: &Args, writer: &dyn CredentialWriter) -> Result<String, String> {
         return Err("--trust-domain differs from the verified leaf's trust domain".into());
     }
     // 3. the private files
-    let mut text = read_private_file(&a.secret_file, 41).map_err(|e| e.to_string())?;
+    let mut text = read_private_file_with(&a.secret_file, 41, uids).map_err(|e| e.to_string())?;
     if text.last() == Some(&b'\n') {
         text.pop();
     }
     let secret = decode_secret_text(&text)
         .filter(|s| secret_text(s)[..] == text[..])
         .ok_or("--secret-file is not the 40-character canonical base64 text of a 30-byte secret")?;
-    let seal_key = read_key_file(&a.seal_key_file).map_err(|e| e.to_string())?;
-    read_key_file(&a.token_root_key_file).map_err(|e| e.to_string())?;
+    let seal_key = read_key_file_with(&a.seal_key_file, uids).map_err(|e| e.to_string())?;
+    read_key_file_with(&a.token_root_key_file, uids).map_err(|e| e.to_string())?;
     let absolute = |p: &Path| -> Result<PathBuf, String> {
         if p.is_absolute() {
             Ok(p.to_path_buf())
@@ -361,6 +363,7 @@ fn seed(a: &Args, writer: &dyn CredentialWriter) -> Result<String, String> {
         &token_path,
         &mut fragment,
         writer,
+        uids,
     );
     if result.is_err() {
         let _ = std::fs::remove_file(&a.emit);
@@ -379,6 +382,7 @@ fn seed_and_emit(
     token_path: &Path,
     fragment: &mut std::fs::File,
     writer: &dyn CredentialWriter,
+    uids: UidView,
 ) -> Result<String, String> {
     // 4. the records
     let rng = SystemRandom::new();
@@ -442,7 +446,7 @@ fn seed_and_emit(
         "s3_credential_seal": [{ "key_id": a.seal_key_id, "key_file": seal_path }],
     });
     let bytes = serde_json::to_vec_pretty(&doc).map_err(|_| "the fragment does not encode")?;
-    BedConfigSource::from_json(&bytes, domain)
+    BedConfigSource::from_json_with(&bytes, domain, uids)
         .map_err(|e| format!("the fragment does not load: {e}"))?;
     // 5. TiKV
     writer.write(a, &rec)?;
