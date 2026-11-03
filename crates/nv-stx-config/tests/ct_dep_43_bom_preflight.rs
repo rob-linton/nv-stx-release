@@ -1,0 +1,198 @@
+//! CT-DEP-43 (the preflight decision; the agent's call before any role starts comes with the agent wiring) and the
+//! CT-DEP-64 preflight half (SEAM-19 §3.27, INV-DEP-54). The oracle is the committed fsp01 BOM record
+//! `evidence/bom/bf3-b3220-fsp01-dev/bom.json.raw`, written from real card probes by another lane.
+//! - PRESERVE: the record parses, and facts equal to its values pass.
+//! - DENY: each dimension changed alone is refused with exactly that dimension; several changed are all reported;
+//!   DOCA present vs absent mismatches both ways.
+//! - BOM limits are never a start condition: limits far below any temperature, or a non-null `abort`, do not refuse.
+#![allow(clippy::unwrap_used, clippy::expect_used, clippy::panic)] // an integration-test file; SEAM-01 §3.11
+
+use nv_stx_config::bom::{
+    BomError, BomExpectation, DIMENSIONS, Dimension, Mismatch, NodeFacts, preflight,
+};
+use serde_json::{Value, json};
+
+fn bom_text() -> String {
+    std::fs::read_to_string(format!(
+        "{}/../../evidence/bom/bf3-b3220-fsp01-dev/bom.json.raw",
+        env!("CARGO_MANIFEST_DIR")
+    ))
+    .unwrap_or_else(|e| panic!("harness: the committed fsp01 BOM is unreadable (NO DATA): {e}"))
+}
+
+fn bom_value() -> Value {
+    serde_json::from_str(&bom_text()).unwrap()
+}
+
+/// The facts the fsp01 card reported, copied from the record by path (independently of the parser).
+fn fsp01_facts() -> NodeFacts {
+    let v = bom_value();
+    let s = |p: &str| -> String {
+        p.split('.')
+            .fold(&v, |c, k| &c[k])
+            .as_str()
+            .unwrap()
+            .to_owned()
+    };
+    NodeFacts {
+        part_number: s("card.part_number"),
+        psid: s("card.psid"),
+        generation: s("card.generation"),
+        execution_mode: s("card.execution_mode"),
+        firmware: s("firmware"),
+        bsp: s("os.bsp"),
+        doca: Some(s("doca.release")),
+        kernel: s("os.kernel"),
+        glibc: s("os.glibc"),
+        systemd: s("os.systemd"),
+        cgroup_mode: s("os.cgroup_mode"),
+    }
+}
+
+/// The JSON object holding a dimension's leaf: the top level, or the named child object.
+fn obj<'a>(v: &'a mut Value, parent: Option<&str>) -> &'a mut serde_json::Map<String, Value> {
+    match parent {
+        Some(p) => v[p].as_object_mut().unwrap(),
+        None => v.as_object_mut().unwrap(),
+    }
+}
+
+/// `facts` with one dimension changed.
+fn changed(mut f: NodeFacts, d: Dimension) -> NodeFacts {
+    let x = "something-else".to_owned();
+    match d {
+        Dimension::CardPart => f.part_number = x,
+        Dimension::CardPsid => f.psid = x,
+        Dimension::CardGeneration => f.generation = x,
+        Dimension::Mode => f.execution_mode = x,
+        Dimension::Firmware => f.firmware = x,
+        Dimension::Bsp => f.bsp = x,
+        Dimension::Doca => f.doca = Some(x),
+        Dimension::Kernel => f.kernel = x,
+        Dimension::Glibc => f.glibc = x,
+        Dimension::Systemd => f.systemd = x,
+        Dimension::CgroupMode => f.cgroup_mode = x,
+    }
+    f
+}
+
+#[test]
+fn ct_dep_43_the_fsp01_bom_parses_and_its_own_facts_pass() {
+    let bom = BomExpectation::from_json(&bom_text()).unwrap();
+    // the parser reads the same values the record holds (spot-checked against the D26 OS row: kernel, glibc, DOCA)
+    assert_eq!(bom.0, fsp01_facts());
+    assert_eq!(bom.0.kernel, "6.8.0-1030-bluefield");
+    assert_eq!(bom.0.glibc, "2.39");
+    assert_eq!(bom.0.doca.as_deref(), Some("3.5.0098"));
+    assert_eq!(preflight(&bom, &fsp01_facts()), Ok(()));
+}
+
+#[test]
+fn ct_dep_43_each_dimension_alone_is_refused_with_its_name() {
+    let bom = BomExpectation::from_json(&bom_text()).unwrap();
+    assert_eq!(DIMENSIONS.len(), 11);
+    for d in DIMENSIONS {
+        let node = changed(fsp01_facts(), d);
+        let err = preflight(&bom, &node).expect_err("a changed dimension must be refused");
+        assert_eq!(err.mismatches.len(), 1, "{d:?}: {err:?}");
+        let m = &err.mismatches[0];
+        assert_eq!(m.dimension, d);
+        assert_eq!(m.found.as_deref(), Some("something-else"));
+        assert!(err.to_string().contains(d.bom_path()), "{err}");
+    }
+}
+
+#[test]
+fn ct_dep_43_every_mismatch_is_reported_in_order() {
+    let bom = BomExpectation::from_json(&bom_text()).unwrap();
+    let node = changed(
+        changed(fsp01_facts(), Dimension::CgroupMode),
+        Dimension::Kernel,
+    );
+    let err = preflight(&bom, &node).unwrap_err();
+    let dims: Vec<Dimension> = err.mismatches.iter().map(|m| m.dimension).collect();
+    assert_eq!(dims, [Dimension::Kernel, Dimension::CgroupMode]);
+    assert_eq!(
+        err.mismatches[0].expected.as_deref(),
+        Some("6.8.0-1030-bluefield")
+    );
+}
+
+#[test]
+fn ct_dep_43_doca_present_vs_absent_mismatch_both_ways() {
+    let bom = BomExpectation::from_json(&bom_text()).unwrap();
+    let mut no_doca = fsp01_facts();
+    no_doca.doca = None;
+    let err = preflight(&bom, &no_doca).unwrap_err();
+    assert_eq!(
+        err.mismatches,
+        [Mismatch {
+            dimension: Dimension::Doca,
+            expected: Some("3.5.0098".into()),
+            found: None
+        }]
+    );
+    // a BOM without DOCA refuses a node that has it, and accepts one that has none
+    let mut v = bom_value();
+    v["doca"] = Value::Null;
+    let bom_none = BomExpectation::from_json(&v.to_string()).unwrap();
+    assert_eq!(bom_none.0.doca, None);
+    assert!(preflight(&bom_none, &fsp01_facts()).is_err());
+    assert_eq!(preflight(&bom_none, &no_doca), Ok(()));
+}
+
+#[test]
+fn ct_dep_64_bom_limits_are_never_a_start_condition() {
+    // published limits far below any temperature, and even a non-null abort, are not read by the preflight
+    let mut v = bom_value();
+    v["limits"] = json!({ "abort": { "asic_c": 1 }, "published": [{ "part": "BF3 B3220 ASIC", "value": 1, "observed": 91 }] });
+    let bom = BomExpectation::from_json(&v.to_string()).unwrap();
+    assert_eq!(preflight(&bom, &fsp01_facts()), Ok(()));
+}
+
+#[test]
+fn ct_dep_43_unreadable_boms_are_refused() {
+    assert_eq!(BomExpectation::from_json("not json"), Err(BomError::Syntax));
+    let mut v = bom_value();
+    v["schema"] = json!("nv-stx.platform-bom.v2");
+    assert!(matches!(
+        BomExpectation::from_json(&v.to_string()),
+        Err(BomError::UnsupportedSchema { found: Some(_) })
+    ));
+    let mut v = bom_value();
+    v.as_object_mut().unwrap().remove("schema");
+    assert_eq!(
+        BomExpectation::from_json(&v.to_string()),
+        Err(BomError::UnsupportedSchema { found: None })
+    );
+    for d in DIMENSIONS.into_iter().filter(|d| *d != Dimension::Doca) {
+        let path = d.bom_path();
+        let (parent, leaf) = path
+            .rsplit_once('.')
+            .map_or((None, path), |(p, l)| (Some(p), l));
+        let mut v = bom_value();
+        obj(&mut v, parent).remove(leaf);
+        assert_eq!(
+            BomExpectation::from_json(&v.to_string()),
+            Err(BomError::Missing { path }),
+            "{path}"
+        );
+        for bad in [json!(""), json!(5), json!(["x"])] {
+            let mut v = bom_value();
+            obj(&mut v, parent).insert(leaf.to_owned(), bad.clone());
+            assert_eq!(
+                BomExpectation::from_json(&v.to_string()),
+                Err(BomError::Invalid { path }),
+                "{path} = {bad}"
+            );
+        }
+    }
+    let mut v = bom_value();
+    v["doca"]["release"] = json!(3);
+    assert_eq!(
+        BomExpectation::from_json(&v.to_string()),
+        Err(BomError::Invalid {
+            path: "doca.release"
+        })
+    );
+}

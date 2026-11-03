@@ -1,0 +1,284 @@
+//! The platform BOM preflight (SEAM-19 §3.27, CT-DEP-43): the agent compares the node's observed facts with the BOM
+//! bound to the selected preset, before any role starts.
+//!
+//! [`BomExpectation::from_json`] reads the preflight dimensions of a `nv-stx.platform-bom.v1` record (card, mode,
+//! firmware, BSP, DOCA, kernel, glibc, systemd, cgroup mode). [`preflight`] compares them with [`NodeFacts`] and
+//! reports every mismatch, never only the first. A mismatch is the §6 `DEP_PLATFORM_UNSUPPORTED` case: the agent
+//! exits 69, starts no role and leaves platform services untouched. The BOM's `limits` are never read here: they are
+//! information only and never a start condition (INV-DEP-54, CT-DEP-64). Pure: no file, probe or clock.
+
+use std::fmt;
+
+use serde_json::Value;
+
+/// The BOM record's schema tag.
+pub const SCHEMA: &str = "nv-stx.platform-bom.v1";
+
+/// A preflight dimension, in the §3.27 rule's order.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord)]
+pub enum Dimension {
+    /// Card part number.
+    CardPart,
+    /// Card PSID.
+    CardPsid,
+    /// Card generation (`bf3`, `bf4`).
+    CardGeneration,
+    /// Card operating/execution mode (`dpu`, ...).
+    Mode,
+    /// NIC/DPU firmware.
+    Firmware,
+    /// BSP release.
+    Bsp,
+    /// DOCA release, or none.
+    Doca,
+    /// Kernel release.
+    Kernel,
+    /// glibc version.
+    Glibc,
+    /// systemd version.
+    Systemd,
+    /// cgroup mode (OD-DEP-23).
+    CgroupMode,
+}
+
+impl Dimension {
+    /// The BOM record path of this dimension.
+    pub const fn bom_path(self) -> &'static str {
+        match self {
+            Self::CardPart => "card.part_number",
+            Self::CardPsid => "card.psid",
+            Self::CardGeneration => "card.generation",
+            Self::Mode => "card.execution_mode",
+            Self::Firmware => "firmware",
+            Self::Bsp => "os.bsp",
+            Self::Doca => "doca.release",
+            Self::Kernel => "os.kernel",
+            Self::Glibc => "os.glibc",
+            Self::Systemd => "os.systemd",
+            Self::CgroupMode => "os.cgroup_mode",
+        }
+    }
+}
+
+/// The values of every dimension: what a BOM expects, or what the node reports.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct NodeFacts {
+    /// Card part number.
+    pub part_number: String,
+    /// Card PSID.
+    pub psid: String,
+    /// Card generation.
+    pub generation: String,
+    /// Card operating/execution mode.
+    pub execution_mode: String,
+    /// NIC/DPU firmware version.
+    pub firmware: String,
+    /// BSP release.
+    pub bsp: String,
+    /// DOCA release; `None` when no DOCA is installed.
+    pub doca: Option<String>,
+    /// Kernel release.
+    pub kernel: String,
+    /// glibc version.
+    pub glibc: String,
+    /// systemd version.
+    pub systemd: String,
+    /// cgroup mode.
+    pub cgroup_mode: String,
+}
+
+impl NodeFacts {
+    fn get(&self, d: Dimension) -> Option<&str> {
+        match d {
+            Dimension::CardPart => Some(&self.part_number),
+            Dimension::CardPsid => Some(&self.psid),
+            Dimension::CardGeneration => Some(&self.generation),
+            Dimension::Mode => Some(&self.execution_mode),
+            Dimension::Firmware => Some(&self.firmware),
+            Dimension::Bsp => Some(&self.bsp),
+            Dimension::Doca => self.doca.as_deref(),
+            Dimension::Kernel => Some(&self.kernel),
+            Dimension::Glibc => Some(&self.glibc),
+            Dimension::Systemd => Some(&self.systemd),
+            Dimension::CgroupMode => Some(&self.cgroup_mode),
+        }
+    }
+}
+
+/// What a BOM requires of the node: the same dimensions as [`NodeFacts`].
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct BomExpectation(pub NodeFacts);
+
+/// Every dimension, in the §3.27 order.
+pub const DIMENSIONS: [Dimension; 11] = [
+    Dimension::CardPart,
+    Dimension::CardPsid,
+    Dimension::CardGeneration,
+    Dimension::Mode,
+    Dimension::Firmware,
+    Dimension::Bsp,
+    Dimension::Doca,
+    Dimension::Kernel,
+    Dimension::Glibc,
+    Dimension::Systemd,
+    Dimension::CgroupMode,
+];
+
+/// Why a BOM record could not be read for preflight.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum BomError {
+    /// Not JSON.
+    Syntax,
+    /// `schema` is absent or names another schema.
+    UnsupportedSchema {
+        /// The value found, if it was a string.
+        found: Option<String>,
+    },
+    /// A required dimension is absent.
+    Missing {
+        /// Its record path.
+        path: &'static str,
+    },
+    /// A dimension is not a non-empty string.
+    Invalid {
+        /// Its record path.
+        path: &'static str,
+    },
+}
+
+impl fmt::Display for BomError {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        match self {
+            Self::Syntax => f.write_str("the platform BOM is not JSON"),
+            Self::UnsupportedSchema { found: Some(s) } => {
+                write!(f, "platform BOM schema {s:?} is not {SCHEMA:?}")
+            }
+            Self::UnsupportedSchema { found: None } => {
+                write!(f, "platform BOM must name schema = {SCHEMA:?}")
+            }
+            Self::Missing { path } => write!(f, "platform BOM: `{path}` is missing"),
+            Self::Invalid { path } => {
+                write!(f, "platform BOM: `{path}` must be a non-empty string")
+            }
+        }
+    }
+}
+
+impl std::error::Error for BomError {}
+
+impl BomExpectation {
+    /// Reads the preflight dimensions of a `nv-stx.platform-bom.v1` record. Only these fields are judged here (the
+    /// full record is the BOM schema's); `doca` may be `null` or absent (no DOCA); `limits` is never read.
+    ///
+    /// # Errors
+    /// [`BomError`]: not JSON, another schema, or a dimension missing or not a non-empty string.
+    pub fn from_json(text: &str) -> Result<Self, BomError> {
+        let v: Value = serde_json::from_str(text).map_err(|_| BomError::Syntax)?;
+        match v.get("schema") {
+            Some(Value::String(s)) if s == SCHEMA => {}
+            Some(Value::String(s)) => {
+                return Err(BomError::UnsupportedSchema {
+                    found: Some(s.clone()),
+                });
+            }
+            _ => return Err(BomError::UnsupportedSchema { found: None }),
+        }
+        let at = |path: &'static str| -> Option<&Value> {
+            path.split('.').try_fold(&v, |cur, seg| cur.get(seg))
+        };
+        let req = |d: Dimension| -> Result<String, BomError> {
+            let path = d.bom_path();
+            match at(path) {
+                None | Some(Value::Null) => Err(BomError::Missing { path }),
+                Some(Value::String(s)) if !s.is_empty() => Ok(s.clone()),
+                Some(_) => Err(BomError::Invalid { path }),
+            }
+        };
+        // DOCA is optional: `doca` absent or null, or `doca.release` null, means no DOCA in the BOM
+        let doca = match v.get("doca") {
+            None | Some(Value::Null) => None,
+            Some(_) => match at(Dimension::Doca.bom_path()) {
+                None | Some(Value::Null) => None,
+                Some(Value::String(s)) if !s.is_empty() => Some(s.clone()),
+                Some(_) => {
+                    return Err(BomError::Invalid {
+                        path: Dimension::Doca.bom_path(),
+                    });
+                }
+            },
+        };
+        Ok(Self(NodeFacts {
+            part_number: req(Dimension::CardPart)?,
+            psid: req(Dimension::CardPsid)?,
+            generation: req(Dimension::CardGeneration)?,
+            execution_mode: req(Dimension::Mode)?,
+            firmware: req(Dimension::Firmware)?,
+            bsp: req(Dimension::Bsp)?,
+            doca,
+            kernel: req(Dimension::Kernel)?,
+            glibc: req(Dimension::Glibc)?,
+            systemd: req(Dimension::Systemd)?,
+            cgroup_mode: req(Dimension::CgroupMode)?,
+        }))
+    }
+}
+
+/// One dimension the node does not match.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct Mismatch {
+    /// The dimension.
+    pub dimension: Dimension,
+    /// What the BOM requires (`None`: no DOCA).
+    pub expected: Option<String>,
+    /// What the node reports (`None`: no DOCA).
+    pub found: Option<String>,
+}
+
+/// The node is not the platform the BOM qualifies (§6 `DEP_PLATFORM_UNSUPPORTED`: exit 69, no role starts). Every
+/// mismatching dimension is listed, in the §3.27 order.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct PlatformUnsupported {
+    /// The mismatches (never empty).
+    pub mismatches: Vec<Mismatch>,
+}
+
+impl fmt::Display for PlatformUnsupported {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.write_str("platform not in the qualified BOM:")?;
+        for m in &self.mismatches {
+            write!(
+                f,
+                " {} expected {} found {};",
+                m.dimension.bom_path(),
+                m.expected.as_deref().unwrap_or("none"),
+                m.found.as_deref().unwrap_or("none")
+            )?;
+        }
+        Ok(())
+    }
+}
+
+impl std::error::Error for PlatformUnsupported {}
+
+/// Compares the node's facts with the BOM: exact equality on every dimension.
+///
+/// # Errors
+/// [`PlatformUnsupported`] listing every mismatching dimension.
+pub fn preflight(bom: &BomExpectation, node: &NodeFacts) -> Result<(), PlatformUnsupported> {
+    let mismatches: Vec<Mismatch> = DIMENSIONS
+        .iter()
+        .filter_map(|&d| {
+            let (want, got) = (bom.0.get(d), node.get(d));
+            (want != got).then(|| Mismatch {
+                dimension: d,
+                expected: want.map(str::to_owned),
+                found: got.map(str::to_owned),
+            })
+        })
+        .collect();
+    if mismatches.is_empty() {
+        Ok(())
+    } else {
+        Err(PlatformUnsupported { mismatches })
+    }
+}
