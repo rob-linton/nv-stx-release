@@ -26,6 +26,10 @@ Output: one case per line, tab-separated: name, message, body hex, verdict.
   message: envelope | response | accepted-put | accepted-read | event | permit | permit-binding | permit-mac-input |
            completed-put | completed-read | reconcile-fence | reconcile-nofence | credit-grant | cancel
   (permit-mac-input: the body is the raw §3.28 MAC input of permit-signed-ok, not a protobuf message.)
+  SEAM-08 0.7 adds: meta-envelope (meta::validate_meta_envelope, negotiated {0, 1, 5, 15}), meta-envelope-base (the
+  same with {0, 1, 5}), meta-response-<method> (meta::take_response_body for META method 1, 4 or 8). Their bodies are
+  SEAM-03's own golden bodies from schemas/rpc/fixtures/md-lb-adapter/v1/cases.hex; a verdict `ok:<name>` names the
+  SEAM-03 case the carried body must equal byte for byte.
 Regenerate: python3 -I tools/fixture-ref/nvrpc_exec.py schemas/rpc/v1/fixtures/exec.v1/cases.tsv
 Check:      python3 -I tools/fixture-ref/nvrpc_exec.py --check schemas/rpc/v1/fixtures/exec.v1/cases.tsv
 """
@@ -380,7 +384,81 @@ def cases():
         ("cancel-transport-without-reason", "cancel", cancel(6), "Inconsistent"),
         ("cancel-unknown-reason", "cancel", cancel(99), "ok"),
     ]
+    c += meta_cases()
     return c
+
+
+# --- SEAM-08 0.7 META bodies (§3.20, §3.28): SEAM-03's own golden bodies, read from its fixture file, embedded as the
+# envelope members (wire-identical to the messages). An `ok:<name>` verdict names the SEAM-03 case whose bytes the
+# carried body must equal byte for byte.
+MD_CASES = "schemas/rpc/fixtures/md-lb-adapter/v1/cases.hex"
+
+
+def md_case(name):
+    """The hex body of SEAM-03 golden case `name` (blocks: '# name:', '# op:', '# expect:', then hex lines)."""
+    with open(MD_CASES, encoding="utf-8") as f:  # its comment header holds a non-ASCII section sign
+        lines = f.read().split("\n")
+    out, inside = [], False
+    for line in lines:
+        if line.startswith("# name: "):
+            if inside:
+                break
+            inside = line[len("# name: "):] == name
+            continue
+        if inside and line and not line.startswith("#"):
+            out.append(line.strip())
+        elif inside and not line and out:
+            break
+    if not out:
+        raise ValueError(f"SEAM-03 case {name} not found")
+    return bytes.fromhex("".join(out))
+
+
+PS = 1 << 15  # feature bit 15 meta.policy-state
+
+
+def meta_cases():
+    rr, lc, rp = md_case("resolve-read"), md_case("lookup-credential"), md_case("read-policy-state")
+    lrp, ca, psa = md_case("lb-read-plan"), md_case("credential-answer-restricted"), md_case("policy-state-answer")
+    with_ps = feature_set(FEATURES | PS)
+    err = error_status(0x0E000025, 7, 1, 1, b"auz.service_not_assigned")
+    return [
+        # --- META request envelopes: verdicts of meta::validate_meta_envelope, negotiated {0, 1, 5, 15}
+        ("meta-resolve-read", "meta-envelope", envelope(20, rr, service=2, method=1), "ok:resolve-read"),
+        ("meta-lookup-credential", "meta-envelope", envelope(21, lc, service=2, method=4), "ok:lookup-credential"),
+        ("meta-read-policy-state", "meta-envelope", envelope(22, rp, service=2, method=8, required=with_ps),
+         "ok:read-policy-state"),
+        ("meta-read-policy-state-not-required", "meta-envelope", envelope(22, rp, service=2, method=8),
+         "RequiredFeatureUnknown"),
+        ("meta-method-2", "meta-envelope", envelope(20, rr, service=2, method=2), "MethodUnsupported"),
+        ("meta-method-9", "meta-envelope", envelope(20, rr, service=2, method=9), "MethodUnsupported"),
+        ("meta-exec-envelope", "meta-envelope", envelope(18, dispatch()), "MethodUnsupported"),
+        ("meta-body-mismatch", "meta-envelope", envelope(20, rr, service=2, method=4), "BodyMismatch"),
+        ("meta-no-body", "meta-envelope", envelope(20, None, service=2, method=1), "Missing"),
+        ("meta-commit-id", "meta-envelope",
+         envelope(21, lc, service=2, method=4, ids=request_ids(commit=COMMIT)), "Unexpected"),
+        ("meta-lookup-credential-513", "meta-envelope", envelope(21, bytes([0x0A]) * 513, service=2, method=4),
+         "Length"),
+        ("meta-budget-0", "meta-envelope", envelope(21, lc, service=2, method=4, budget=0), "Zero"),
+        # The same META envelope given to EXEC's validator is refused there.
+        ("meta-to-exec-validator", "envelope", envelope(21, lc, service=2, method=4), "MethodUnsupported"),
+        # Without bit 15 negotiated (the base session {0, 1, 5}), method 8 is refused before its body.
+        ("meta-read-policy-state-not-negotiated", "meta-envelope-base",
+         envelope(22, rp, service=2, method=8, required=with_ps), "RequiredFeatureUnknown"),
+        # --- META responses: verdicts of meta::take_response_body for the method in the message name
+        ("meta-response-lb-read-plan", "meta-response-1", response(0, body_tag=19, body=lrp), "ok:lb-read-plan"),
+        ("meta-response-credential-answer", "meta-response-4", response(0, body_tag=20, body=ca),
+         "ok:credential-answer-restricted"),
+        ("meta-response-policy-state-answer", "meta-response-8", response(0, body_tag=21, body=psa),
+         "ok:policy-state-answer"),
+        ("meta-response-other-method", "meta-response-1", response(0, body_tag=20, body=ca), "BodyMismatch"),
+        ("meta-response-error-with-body", "meta-response-4", response(4, error=err, body_tag=20, body=ca),
+         "Unexpected"),
+        ("meta-response-error", "meta-response-4", response(4, error=err), "Inconsistent"),
+        ("meta-response-empty-body", "meta-response-4", response(0, body_tag=20, body=b""), "Length"),
+        ("meta-response-credential-2049", "meta-response-4", response(0, body_tag=20, body=bytes([1]) * 2049),
+         "Length"),
+    ]
 
 
 def render():

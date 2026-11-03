@@ -318,6 +318,7 @@ pub mod envelope {
     // (the full delegated operation), and boxing it would only add an allocation on the hot path.
     #[allow(clippy::large_enum_variant)]
     #[derive(Clone, PartialEq, Eq, ::prost::Oneof)]
+    #[prost(skip_debug)]
     pub enum Body {
         /// EXEC 1.
         #[prost(message, tag = "16")]
@@ -331,6 +332,30 @@ pub mod envelope {
         /// EXEC 4.
         #[prost(message, tag = "19")]
         Reconcile(super::exec::Reconcile),
+        /// META 1 (0.7): `nvstx.md.lb.v1.ResolveReadRequest`, its encoded bytes (wire-identical to the message).
+        #[prost(bytes = "vec", tag = "20")]
+        ResolveRead(Vec<u8>),
+        /// META 4 (0.7): `nvstx.md.lb.v1.LookupCredentialRequest`, encoded.
+        #[prost(bytes = "vec", tag = "21")]
+        LookupCredential(Vec<u8>),
+        /// META 8 (0.7): `nvstx.md.lb.v1.ReadPolicyStateRequest`, encoded.
+        #[prost(bytes = "vec", tag = "22")]
+        ReadPolicyState(Vec<u8>),
+    }
+
+    impl core::fmt::Debug for Body {
+        fn fmt(&self, f: &mut core::fmt::Formatter<'_>) -> core::fmt::Result {
+            // META bodies are SEAM-03's encodings: shown by length only (SEAM-08 0.7 §3.28)
+            match self {
+                Body::ReserveCredits(b) => f.debug_tuple("ReserveCredits").field(b).finish(),
+                Body::ReleaseCredits(b) => f.debug_tuple("ReleaseCredits").field(b).finish(),
+                Body::Dispatch(b) => f.debug_tuple("Dispatch").field(b).finish(),
+                Body::Reconcile(b) => f.debug_tuple("Reconcile").field(b).finish(),
+                Body::ResolveRead(b) => write!(f, "ResolveRead({} bytes)", b.len()),
+                Body::LookupCredential(b) => write!(f, "LookupCredential({} bytes)", b.len()),
+                Body::ReadPolicyState(b) => write!(f, "ReadPolicyState({} bytes)", b.len()),
+            }
+        }
     }
 }
 
@@ -355,6 +380,7 @@ pub struct ResponseEnvelope {
 pub mod response_envelope {
     /// A `ResponseEnvelope` body.
     #[derive(Clone, PartialEq, Eq, ::prost::Oneof)]
+    #[prost(skip_debug)]
     pub enum Body {
         /// EXEC 1.
         #[prost(message, tag = "16")]
@@ -365,6 +391,29 @@ pub mod response_envelope {
         /// EXEC 4.
         #[prost(message, tag = "18")]
         ReconcileResult(super::exec::ReconcileResult),
+        /// META 1 (0.7): `nvstx.md.lb.v1.LbReadPlan`, encoded.
+        #[prost(bytes = "vec", tag = "19")]
+        LbReadPlan(Vec<u8>),
+        /// META 4 (0.7): `nvstx.md.lb.v1.CredentialAnswer`, encoded. It holds the scoped signing key: never logged.
+        #[prost(bytes = "vec", tag = "20")]
+        CredentialAnswer(Vec<u8>),
+        /// META 8 (0.7): `nvstx.md.lb.v1.PolicyStateAnswer`, encoded.
+        #[prost(bytes = "vec", tag = "21")]
+        PolicyStateAnswer(Vec<u8>),
+    }
+
+    impl core::fmt::Debug for Body {
+        fn fmt(&self, f: &mut core::fmt::Formatter<'_>) -> core::fmt::Result {
+            // SEAM-08 INV-RPC-19: META results are shown by length only; CredentialAnswer carries a signing key
+            match self {
+                Body::CreditGrant(b) => f.debug_tuple("CreditGrant").field(b).finish(),
+                Body::Completed(b) => f.debug_tuple("Completed").field(b).finish(),
+                Body::ReconcileResult(b) => f.debug_tuple("ReconcileResult").field(b).finish(),
+                Body::LbReadPlan(b) => write!(f, "LbReadPlan({} bytes)", b.len()),
+                Body::CredentialAnswer(b) => write!(f, "CredentialAnswer({} bytes)", b.len()),
+                Body::PolicyStateAnswer(b) => write!(f, "PolicyStateAnswer({} bytes)", b.len()),
+            }
+        }
     }
 }
 

@@ -24,10 +24,11 @@ pub mod features;
 pub mod frame;
 pub mod hello;
 pub mod machine;
+pub mod meta;
 pub mod permit;
 pub mod proto;
 pub mod session;
 pub mod status;
 
 /// Version of the seam document this crate implements (`PLANS/architecture/seams/SEAM-08-lb-storage-rpc.md`).
-pub const SEAM_VERSION: &str = "0.6";
+pub const SEAM_VERSION: &str = "0.7";

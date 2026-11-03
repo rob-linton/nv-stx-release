@@ -8,12 +8,36 @@
 use core::num::NonZeroU64;
 use nv_stx_rpc::exec::{self as ex, ExecError, PermitContext, TargetKind};
 use nv_stx_rpc::features::{Feature, FeatureSet};
+use nv_stx_rpc::meta::{self, MetaRequest};
 use nv_stx_rpc::permit::{PermitKey, permit_mac_input, sign_permit};
 use nv_stx_rpc::proto::exec as px;
 use nv_stx_rpc::proto::{Envelope, EnvelopeScope, ResponseEnvelope};
 use prost::Message;
 
 const CASES: &str = include_str!("../../../schemas/rpc/v1/fixtures/exec.v1/cases.tsv");
+/// SEAM-03's own golden bodies (`tools/fixture-ref/md_lb_adapter.py`), the independent oracle of the META carriage.
+const MD_CASES: &str = include_str!("../../../schemas/rpc/fixtures/md-lb-adapter/v1/cases.hex");
+
+/// The bytes of SEAM-03 golden case `name`.
+fn md_case(name: &str) -> Vec<u8> {
+    let mut lines = MD_CASES
+        .lines()
+        .skip_while(|l| *l != format!("# name: {name}"));
+    assert!(lines.next().is_some(), "SEAM-03 case {name} not found");
+    let hexed: String = lines
+        .skip_while(|l| l.starts_with('#'))
+        .take_while(|l| !l.is_empty() && !l.starts_with('#'))
+        .collect();
+    hex(&hexed)
+}
+
+/// `ok:<name>` when `got` equals SEAM-03's golden body `<name>` (named by the case's own verdict), else a mismatch.
+fn same_as_seam_03(want: &str, got: &[u8]) -> String {
+    match want.strip_prefix("ok:") {
+        Some(md) if md_case(md) == got => want.to_owned(),
+        _ => format!("ok, but the body is not SEAM-03's {want}"),
+    }
+}
 const COMMIT: [u8; 16] = [0xC0; 16];
 
 fn hex(s: &str) -> Vec<u8> {
@@ -144,12 +168,44 @@ fn ct_rpc_01_exec_bodies_golden_fixtures() {
             }
             "credit-grant" => verdict(ex::validate_credit_grant(&round(name, &bytes))),
             "cancel" => verdict(ex::validate_cancel(&round(name, &bytes))),
+            // SEAM-08 0.7 META bodies: an `ok:<name>` case's carried bytes must equal SEAM-03's golden body <name>
+            "meta-envelope" | "meta-envelope-base" => {
+                let e: Envelope = round(name, &bytes);
+                let negotiated = if message == "meta-envelope" {
+                    negotiated().with(Feature::META_POLICY_STATE)
+                } else {
+                    negotiated()
+                };
+                match meta::validate_meta_envelope(&e, negotiated) {
+                    Ok(
+                        MetaRequest::ResolveRead(b)
+                        | MetaRequest::LookupCredential(b)
+                        | MetaRequest::ReadPolicyState(b),
+                    ) => same_as_seam_03(want, b),
+                    Err(e) => e.name().to_owned(),
+                }
+            }
+            "meta-response-1" | "meta-response-4" | "meta-response-8" => {
+                let mut r: ResponseEnvelope = round(name, &bytes);
+                let method: u32 = message
+                    .rsplit('-')
+                    .next()
+                    .and_then(|m| m.parse().ok())
+                    .expect("method");
+                match meta::take_response_body(&mut r, method) {
+                    Ok(b) => {
+                        assert!(r.body.is_none(), "{name}: the body was moved out");
+                        same_as_seam_03(want, &b)
+                    }
+                    Err(e) => e.name().to_owned(),
+                }
+            }
             other => panic!("{name}: message {other}"),
         };
         assert_eq!(got, want, "{name}");
         *seen.entry(message.to_owned()).or_default() += 1;
     }
-    assert_eq!(seen.len(), 14, "{seen:?}");
+    assert_eq!(seen.len(), 19, "{seen:?}");
     // §3.28: the shared encoder writes exactly the reference's MAC input, and signing reproduces the reference's tag.
     let p = signed_ok.expect("permit-signed-ok");
     assert_eq!(
@@ -195,8 +251,12 @@ fn ct_rpc_02_exec_bodies_truncated() {
         }
         let bytes = hex(body);
         match message {
-            "envelope" => truncations::<Envelope>(name, &bytes),
-            "response" => truncations::<ResponseEnvelope>(name, &bytes),
+            "envelope" | "meta-envelope" | "meta-envelope-base" => {
+                truncations::<Envelope>(name, &bytes)
+            }
+            "response" | "meta-response-1" | "meta-response-4" | "meta-response-8" => {
+                truncations::<ResponseEnvelope>(name, &bytes)
+            }
             "accepted-put" | "accepted-read" => truncations::<px::Accepted>(name, &bytes),
             "event" => truncations::<px::StreamEvent>(name, &bytes),
             "permit" | "permit-binding" => truncations::<px::FinalValidationPermit>(name, &bytes),
@@ -212,7 +272,7 @@ fn ct_rpc_02_exec_bodies_truncated() {
         n += 1;
     }
     assert_eq!(
-        n, 71,
+        n, 93,
         "every golden case but the two unknown-variant ones and the MAC input"
     );
 }
@@ -244,6 +304,9 @@ const FIELDS: &[(&str, &str, &str, u32)] = &[
     ("envelope", "Envelope", "release_credits", 17),
     ("envelope", "Envelope", "dispatch", 18),
     ("envelope", "Envelope", "reconcile", 19),
+    ("envelope", "Envelope", "resolve_read", 20),
+    ("envelope", "Envelope", "lookup_credential", 21),
+    ("envelope", "Envelope", "read_policy_state", 22),
     ("envelope", "Envelope", "ext", 15),
     ("envelope", "ResponseEnvelope", "status", 1),
     ("envelope", "ResponseEnvelope", "error", 2),
@@ -251,6 +314,9 @@ const FIELDS: &[(&str, &str, &str, u32)] = &[
     ("envelope", "ResponseEnvelope", "credit_grant", 16),
     ("envelope", "ResponseEnvelope", "completed", 17),
     ("envelope", "ResponseEnvelope", "reconcile_result", 18),
+    ("envelope", "ResponseEnvelope", "lb_read_plan", 19),
+    ("envelope", "ResponseEnvelope", "credential_answer", 20),
+    ("envelope", "ResponseEnvelope", "policy_state_answer", 21),
     ("exec", "ReserveCredits", "op_class", 1),
     ("exec", "ReserveCredits", "est_bytes", 2),
     ("exec", "ReserveCredits", "est_cpu_us", 3),

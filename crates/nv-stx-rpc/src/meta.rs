@@ -1,0 +1,152 @@
+//! The C2 META service's wire rules (SEAM-08 0.7 §3.20, §3.28 "META bodies"): methods 1 `ResolveRead`,
+//! 4 `LookupCredential` and 8 `ReadPolicyState`, whose bodies are SEAM-03's `md-lb-adapter.v1` messages.
+//!
+//! `nv-stx-rpc` is L1 and cannot depend on `nv-stx-metadata` (L2), where SEAM-03's prost mirror lives, so it carries
+//! each body as its encoded bytes. That is wire-identical to the embedded message. These checks are structural; the
+//! strict SEAM-03 decode (`nv_stx_metadata::lb_adapter::wire::decode_*`) runs in the service and is never skipped.
+
+use zeroize::Zeroizing;
+
+use crate::exec::{self, ExecError, service};
+use crate::features::{Feature, FeatureSet};
+use crate::proto;
+use crate::status::RpcStatus;
+
+/// META method IDs (§3.20).
+pub mod method {
+    /// `ResolveRead`.
+    pub const RESOLVE_READ: u32 = 1;
+    /// `LookupCredential`.
+    pub const LOOKUP_CREDENTIAL: u32 = 4;
+    /// `ReadPolicyState` (feature bit 15 `meta.policy-state`).
+    pub const READ_POLICY_STATE: u32 = 8;
+}
+
+/// `ResolveReadRequest` carriage bound.
+pub const MAX_RESOLVE_READ: usize = 4_096;
+/// `LookupCredentialRequest` carriage bound.
+pub const MAX_LOOKUP_CREDENTIAL: usize = 512;
+/// `ReadPolicyStateRequest` carriage bound.
+pub const MAX_READ_POLICY_STATE: usize = 2_048;
+/// `LbReadPlan` carriage bound.
+pub const MAX_LB_READ_PLAN: usize = 16_384;
+/// `CredentialAnswer` carriage bound.
+pub const MAX_CREDENTIAL_ANSWER: usize = 2_048;
+/// `PolicyStateAnswer` carriage bound (it carries SEAM-03 0.16's bucket-policy document, at most 20,480 bytes).
+pub const MAX_POLICY_STATE_ANSWER: usize = 32_768;
+
+/// A structurally valid META request: the method and its SEAM-03 body bytes, borrowed from the envelope.
+#[derive(Clone, Copy, PartialEq, Eq)]
+pub enum MetaRequest<'a> {
+    /// META 1: `nvstx.md.lb.v1.ResolveReadRequest`, encoded.
+    ResolveRead(&'a [u8]),
+    /// META 4: `nvstx.md.lb.v1.LookupCredentialRequest`, encoded.
+    LookupCredential(&'a [u8]),
+    /// META 8: `nvstx.md.lb.v1.ReadPolicyStateRequest`, encoded.
+    ReadPolicyState(&'a [u8]),
+}
+
+impl core::fmt::Debug for MetaRequest<'_> {
+    fn fmt(&self, f: &mut core::fmt::Formatter<'_>) -> core::fmt::Result {
+        match self {
+            MetaRequest::ResolveRead(b) => write!(f, "ResolveRead({} bytes)", b.len()),
+            MetaRequest::LookupCredential(b) => write!(f, "LookupCredential({} bytes)", b.len()),
+            MetaRequest::ReadPolicyState(b) => write!(f, "ReadPolicyState({} bytes)", b.len()),
+        }
+    }
+}
+
+fn bounded(b: &[u8], max: usize, field: &'static str) -> Result<(), ExecError> {
+    if b.is_empty() || b.len() > max {
+        Err(ExecError::Length { field })
+    } else {
+        Ok(())
+    }
+}
+
+/// Checks a META `REQUEST` envelope (§3.28 "META bodies"): the shared header checks, a supported method, its own
+/// non-empty and bounded body, no `ids.commit_id`, and bit 15 for method 8. EXEC envelopes go to
+/// [`exec::validate_envelope`].
+pub fn validate_meta_envelope(
+    e: &proto::Envelope,
+    negotiated: FeatureSet,
+) -> Result<MetaRequest<'_>, ExecError> {
+    if e.service != service::META
+        || !matches!(
+            e.method,
+            method::RESOLVE_READ | method::LOOKUP_CREDENTIAL | method::READ_POLICY_STATE
+        )
+    {
+        return Err(ExecError::MethodUnsupported {
+            service: e.service,
+            method: e.method,
+        });
+    }
+    let (ids, _scope) = exec::validate_header(e, negotiated)?;
+    // §3.20: SEAM-03's context fields replace the ContextClaim/capability pair; a META request names no commit
+    exec::no_commit_id(ids)?;
+    use proto::envelope::Body;
+    match (e.method, e.body.as_ref()) {
+        (method::RESOLVE_READ, Some(Body::ResolveRead(b))) => {
+            bounded(b, MAX_RESOLVE_READ, "resolve_read")?;
+            Ok(MetaRequest::ResolveRead(b))
+        }
+        (method::LOOKUP_CREDENTIAL, Some(Body::LookupCredential(b))) => {
+            bounded(b, MAX_LOOKUP_CREDENTIAL, "lookup_credential")?;
+            Ok(MetaRequest::LookupCredential(b))
+        }
+        (method::READ_POLICY_STATE, Some(Body::ReadPolicyState(b))) => {
+            // SEAM-08 INV-RPC-05: ReadPolicyState needs bit 15 negotiated and declared as required
+            let required = e.required.map(FeatureSet::from).unwrap_or_default();
+            if !negotiated.contains(Feature::META_POLICY_STATE)
+                || !required.contains(Feature::META_POLICY_STATE)
+            {
+                return Err(ExecError::RequiredFeatureUnknown);
+            }
+            bounded(b, MAX_READ_POLICY_STATE, "read_policy_state")?;
+            Ok(MetaRequest::ReadPolicyState(b))
+        }
+        (_, None) => Err(ExecError::Missing { field: "body" }),
+        _ => Err(ExecError::BodyMismatch),
+    }
+}
+
+/// Takes the body of an `OK` META response for `method` out of the response (§3.28 "META bodies"): it must be that
+/// method's member, non-empty and within its bound. The bytes come back in a zeroizing buffer, because a
+/// `CredentialAnswer` holds the scoped signing key (SEAM-07 §3.6.4). A non-`OK` response is refused here; its
+/// `ErrorStatus` is the authoritative outcome, and the caller reads it from `r.error`.
+pub fn take_response_body(
+    r: &mut proto::ResponseEnvelope,
+    method: u32,
+) -> Result<Zeroizing<Vec<u8>>, ExecError> {
+    use proto::response_envelope::Body;
+    if r.status != RpcStatus::Ok.to_wire() {
+        if r.body.is_some() {
+            return Err(ExecError::Unexpected { field: "body" });
+        }
+        return Err(ExecError::Inconsistent {
+            rule: "a non-OK response carries no body; read its ErrorStatus",
+        });
+    }
+    let (bytes, max, field) = match (method, r.body.take()) {
+        (method::RESOLVE_READ, Some(Body::LbReadPlan(b))) => (b, MAX_LB_READ_PLAN, "lb_read_plan"),
+        (method::LOOKUP_CREDENTIAL, Some(Body::CredentialAnswer(b))) => {
+            (b, MAX_CREDENTIAL_ANSWER, "credential_answer")
+        }
+        (method::READ_POLICY_STATE, Some(Body::PolicyStateAnswer(b))) => {
+            (b, MAX_POLICY_STATE_ANSWER, "policy_state_answer")
+        }
+        (_, None) => return Err(ExecError::Missing { field: "body" }),
+        (_, Some(other)) => {
+            // Put a foreign body back untouched, and refuse it.
+            r.body = Some(other);
+            return Err(ExecError::BodyMismatch);
+        }
+    };
+    let bytes = Zeroizing::new(bytes);
+    bounded(&bytes, max, field)?;
+    Ok(bytes)
+}
+
+#[cfg(test)]
+mod tests;
