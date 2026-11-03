@@ -9,10 +9,8 @@ pub(crate) mod facts;
 use std::fmt;
 use std::io;
 
-use nv_stx_config::bom::{BomExpectation, PlatformUnsupported, preflight as bom_preflight};
+use nv_stx_config::bom::PlatformUnsupported;
 use nv_stx_config::bootstrap::BootstrapError;
-
-use facts::ProbeSnapshot;
 
 /// sysexits `EX_CONFIG`: a configuration error, never restarted by the supervisor (SEAM-19 §3.12 step 2).
 pub(crate) const EX_CONFIG: u8 = 78;
@@ -64,15 +62,6 @@ impl fmt::Display for StartupError {
 }
 
 impl std::error::Error for StartupError {}
-
-/// The §3.27 preflight over the node's one snapshot: Ok, or [`StartupError::Platform`] (exit 69) listing every mismatch.
-pub(crate) fn preflight(
-    bom: &BomExpectation,
-    snapshot: &ProbeSnapshot,
-) -> Result<(), StartupError> {
-    let (node, _platform) = facts::facts(snapshot);
-    bom_preflight(bom, &node).map_err(StartupError::Platform)
-}
 
 #[cfg(test)]
 mod tests;

@@ -113,9 +113,19 @@ impl NodeFacts {
     }
 }
 
-/// What a BOM requires of the node: the same dimensions as [`NodeFacts`].
+/// What a BOM requires of the node (the same dimensions as [`NodeFacts`]), and the card slug it binds.
 #[derive(Debug, Clone, PartialEq, Eq)]
-pub struct BomExpectation(pub NodeFacts);
+pub struct BomExpectation {
+    /// The compared dimensions.
+    pub facts: NodeFacts,
+    /// The manifest card slug (`target.cards`, e.g. `bf3-b3220`) this BOM binds to the card's part number, PSID and
+    /// generation. It is not compared: the probes never yield a slug. After the preflight passes, the agent takes
+    /// `PlatformFacts.card` from here (nv-stx's SEAM-19 ruling, 3 November 2026), never from a probe.
+    pub card_slug: String,
+}
+
+/// The BOM record path of the card slug.
+pub const CARD_SLUG_PATH: &str = "card.slug";
 
 /// Every dimension, in the §3.27 order.
 pub const DIMENSIONS: [Dimension; 11] = [
@@ -175,11 +185,12 @@ impl fmt::Display for BomError {
 impl std::error::Error for BomError {}
 
 impl BomExpectation {
-    /// Reads the preflight dimensions of a `nv-stx.platform-bom.v1` record. Only these fields are judged here (the
-    /// full record is the BOM schema's); `doca` may be `null` or absent (no DOCA); `limits` is never read.
+    /// Reads the preflight dimensions and the card slug of a `nv-stx.platform-bom.v1` record. Only these fields are
+    /// judged here (the full record is the BOM schema's); `doca` may be `null` or absent (no DOCA); `card.slug` is
+    /// required; `limits` is never read.
     ///
     /// # Errors
-    /// [`BomError`]: not JSON, another schema, or a dimension missing or not a non-empty string.
+    /// [`BomError`]: not JSON, another schema, or a dimension or `card.slug` missing or not a non-empty string.
     pub fn from_json(text: &str) -> Result<Self, BomError> {
         let v: Value = serde_json::from_str(text).map_err(|_| BomError::Syntax)?;
         match v.get("schema") {
@@ -223,7 +234,7 @@ impl BomExpectation {
             },
             Some(_) => return Err(BomError::Invalid { path: "doca" }),
         };
-        Ok(Self(NodeFacts {
+        let facts = NodeFacts {
             part_number: req(Dimension::CardPart)?,
             psid: req(Dimension::CardPsid)?,
             generation: req(Dimension::CardGeneration)?,
@@ -235,7 +246,22 @@ impl BomExpectation {
             glibc: req(Dimension::Glibc)?,
             systemd: req(Dimension::Systemd)?,
             cgroup_mode: req(Dimension::CgroupMode)?,
-        }))
+        };
+        // the card slug binding is required (nv-stx's SEAM-19 ruling): absent or null is Missing, never "no slug"
+        let card_slug = match at(CARD_SLUG_PATH) {
+            None | Some(Value::Null) => {
+                return Err(BomError::Missing {
+                    path: CARD_SLUG_PATH,
+                });
+            }
+            Some(Value::String(s)) if !s.is_empty() => s.clone(),
+            Some(_) => {
+                return Err(BomError::Invalid {
+                    path: CARD_SLUG_PATH,
+                });
+            }
+        };
+        Ok(Self { facts, card_slug })
     }
 }
 
@@ -284,7 +310,7 @@ pub fn preflight(bom: &BomExpectation, node: &NodeFacts) -> Result<(), PlatformU
     let mismatches: Vec<Mismatch> = DIMENSIONS
         .iter()
         .filter_map(|&d| {
-            let (want, got) = (bom.0.get(d), node.get(d));
+            let (want, got) = (bom.facts.get(d), node.get(d));
             (want != got).then(|| Mismatch {
                 dimension: d,
                 expected: want.map(str::to_owned),

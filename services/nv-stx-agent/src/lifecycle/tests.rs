@@ -8,8 +8,8 @@ use nv_stx_config::bom::{BomExpectation, Dimension};
 use nv_stx_package::sha256;
 
 use super::bootstrap::{MAX_BOOTSTRAP_BYTES, load};
-use super::facts::{ProbeSnapshot, facts};
-use super::{EX_CONFIG, EX_UNAVAILABLE, StartupError, preflight};
+use super::facts::{ProbeSnapshot, admit};
+use super::{EX_CONFIG, EX_UNAVAILABLE, StartupError};
 
 fn root() -> PathBuf {
     PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("../..")
@@ -93,18 +93,19 @@ fn every_bootstrap_failure_is_a_configuration_error_exit_78() {
     let _ = std::fs::remove_file(p);
 }
 
-/// A snapshot with the fsp01 card's values, read from the committed BOM record by path.
+/// The fsp01 BOM, revision 2 (r1 plus the `card.slug` binding; r1 stays frozen for its benchmark pins).
 /// (The BOM parser's independence from the record is CT-DEP-43's, in nv-stx-config; here the values only seed a probe.)
 fn fsp01_bom() -> BomExpectation {
     BomExpectation::from_json(
-        &std::fs::read_to_string(root().join("evidence/bom/bf3-b3220-fsp01-dev/bom.json.raw"))
+        &std::fs::read_to_string(root().join("evidence/bom/bf3-b3220-fsp01-dev-r2/bom.json.raw"))
             .unwrap(),
     )
     .unwrap()
 }
 
+/// A snapshot of the fsp01 card. It carries no card slug: probes never yield one.
 fn fsp01_snapshot() -> ProbeSnapshot {
-    let b = fsp01_bom().0;
+    let b = fsp01_bom().facts;
     ProbeSnapshot {
         triple: "aarch64-unknown-linux-gnu".into(),
         os: "Ubuntu 24.04.4".into(),
@@ -112,7 +113,6 @@ fn fsp01_snapshot() -> ProbeSnapshot {
         glibc: b.glibc,
         bsp: b.bsp,
         doca: b.doca,
-        card_slug: "bf3-b3220".into(),
         card_part_number: b.part_number,
         card_psid: b.psid,
         card_generation: b.generation,
@@ -126,36 +126,53 @@ fn fsp01_snapshot() -> ProbeSnapshot {
 
 #[test]
 fn one_snapshot_gives_both_fact_sets_and_their_shared_fields_agree() {
+    let bom = fsp01_bom();
     let snap = fsp01_snapshot();
-    let (node, platform) = facts(&snap);
+    let (node, platform) = admit(&bom, &snap).unwrap();
     // the obligation (nv-stx's ruling on #527): the fields both structs carry take the same value
     assert_eq!(node.kernel, platform.kernel);
     assert_eq!(node.glibc, platform.glibc);
     assert_eq!(node.bsp, platform.bsp);
     assert_eq!(node.doca, platform.doca);
-    // and they follow the snapshot together: one probe value change moves both
+    // the card (nv-stx's slug ruling): PlatformFacts.card is the admitting BOM's slug, bound to the part, PSID and
+    // generation the preflight compared
+    assert_eq!(platform.card, bom.card_slug);
+    assert_eq!(platform.card, "bf3-b3220");
+    assert_eq!(
+        (&node.part_number, &node.psid, &node.generation),
+        (
+            &bom.facts.part_number,
+            &bom.facts.psid,
+            &bom.facts.generation
+        )
+    );
+    // the shared fields follow the snapshot together (a BOM qualifying the changed values admits it)
     let mut other = snap.clone();
     other.kernel = "6.8.0-9999-bluefield".into();
     other.doca = None;
-    let (node2, platform2) = facts(&other);
+    let mut other_bom = bom.clone();
+    other_bom.facts.kernel = other.kernel.clone();
+    other_bom.facts.doca = None;
+    other_bom.card_slug = "bf3-b3220-test".into();
+    let (node2, platform2) = admit(&other_bom, &other).unwrap();
     assert_eq!(
         (node2.kernel.as_str(), platform2.kernel.as_str()),
         ("6.8.0-9999-bluefield", "6.8.0-9999-bluefield")
     );
     assert_eq!((node2.doca, platform2.doca), (None, None));
-    // the card is carried under each struct's own identity
-    assert_eq!(platform.card, "bf3-b3220");
-    assert_eq!(node.part_number, snap.card_part_number);
+    // and the card follows the admitting BOM, never the snapshot
+    assert_eq!(platform2.card, "bf3-b3220-test");
 }
 
 #[test]
 fn the_preflight_passes_the_bom_card_and_refuses_a_mismatch_with_exit_69() {
     let bom = fsp01_bom();
     let snap = fsp01_snapshot();
-    assert!(preflight(&bom, &snap).is_ok());
+    assert!(admit(&bom, &snap).is_ok());
     let mut other = snap;
     other.cgroup_mode = "tmpfs".into();
-    let e = preflight(&bom, &other).unwrap_err();
+    // no fact set is produced for a node the BOM does not admit
+    let e = admit(&bom, &other).unwrap_err();
     assert_eq!(e.exit_code(), EX_UNAVAILABLE);
     match &e {
         StartupError::Platform(p) => {
