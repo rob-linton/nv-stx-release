@@ -6,6 +6,10 @@ edition.workspace = true
 rust-version.workspace = true
 publish.workspace = true
 
+[features]
+# SEAM-14 §3.15 (0.12): `capability::mint`, the token issuer; only nv-stx-kernel enables it (SEAM-01 [mint] "*/mint")
+mint = []
+
 [dependencies]
 # SEAM-03 OD-MD-25 (a): PolicyGuardKey and PolicyGuardSet are declared in nv-stx-types and re-exported by `guard`
 nv-stx-types = { workspace = true }
