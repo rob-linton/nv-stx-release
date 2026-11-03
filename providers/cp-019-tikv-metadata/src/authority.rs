@@ -189,11 +189,13 @@ pub fn check_bucket_context_coupling<'a>(
 ) -> Result<(), MdError> {
     let mut inputs = Vec::new();
     let mut records = Vec::new();
-    // (tenant, namespace, bucket) of each 0x03 put, with whether it leaves the record Active
-    let mut record_puts = Vec::new();
-    // the bucket each 0x02 put names, and the (tenant, namespace) of each 0x02 delete
-    let mut catalog_puts = Vec::new();
-    let mut catalog_deletes = Vec::new();
+    // The write buffer keeps every mutation and the commit applies them in order, so for 0x03 and 0x02 only each
+    // key's LAST mutation is what the commit stores (lane nv-stx's A1 on #555): an earlier put that a later put or
+    // delete of the same key overrides must never satisfy the rule.
+    // 0x03: (tenant, namespace, bucket) -> Some(leaves the record Active) for a final put, None for a final delete
+    let mut record_last: Vec<(_, [u8; 16], Option<bool>)> = Vec::new();
+    // 0x02: key -> (tenant, namespace) and Some(bucket named) for a final put, None for a final delete
+    let mut catalog_last: Vec<(&[u8], _, Option<[u8; 16]>)> = Vec::new();
     for w in writes {
         let (h, mut r) = read_header(w.key)?;
         if h.domain != DomainClass::Namespace {
@@ -208,19 +210,29 @@ pub fn check_bucket_context_coupling<'a>(
             (FAMILY_BUCKET_RECORD, put) => {
                 let bucket = r.id()?;
                 records.push((ns, bucket));
-                if let Some((version, body)) = put {
-                    let rec = BucketRecord::decode_body(body, version)?;
-                    record_puts.push((ns, bucket, rec.state == BucketState::Active as i32));
-                }
+                let state = match put {
+                    Some((version, body)) => Some(
+                        BucketRecord::decode_body(body, version)?.state
+                            == BucketState::Active as i32,
+                    ),
+                    None => None,
+                };
+                record_last.retain(|(n, b, _)| !(*n == ns && *b == bucket));
+                record_last.push((ns, bucket, state));
             }
-            (FAMILY_BUCKET_NAME_CATALOG, Some((version, body))) => {
-                let entry = BucketNameEntry::decode_body(body, version)?;
-                let bucket: [u8; 16] = entry.bucket_id.as_slice().try_into().map_err(|_| {
-                    MdCodecError::ValueMalformed("catalog bucket_id is not 16 bytes")
-                })?;
-                catalog_puts.push((ns, bucket));
+            (FAMILY_BUCKET_NAME_CATALOG, put) => {
+                let named = match put {
+                    Some((version, body)) => {
+                        let entry = BucketNameEntry::decode_body(body, version)?;
+                        Some(entry.bucket_id.as_slice().try_into().map_err(|_| {
+                            MdCodecError::ValueMalformed("catalog bucket_id is not 16 bytes")
+                        })?)
+                    }
+                    None => None,
+                };
+                catalog_last.retain(|(k, _, _)| *k != w.key);
+                catalog_last.push((w.key, ns, named));
             }
-            (FAMILY_BUCKET_NAME_CATALOG, None) => catalog_deletes.push(ns),
             _ => {}
         }
     }
@@ -233,15 +245,16 @@ pub fn check_bucket_context_coupling<'a>(
     }
     // SEAM-03 INV-MD-38: (0.18) the catalog entry carries the context's bucket_generation and the owner, so it is an
     // input too; and it names only an Active bucket, so the read side's refusal of one that is not is corruption
-    for (ns, bucket) in &catalog_puts {
-        match record_puts.iter().find(|(n, b, _)| n == ns && b == bucket) {
-            None => {
+    for (_, ns, named) in &catalog_last {
+        let Some(bucket) = named else { continue };
+        match record_last.iter().find(|(n, b, _)| n == ns && b == bucket) {
+            None | Some((_, _, None)) => {
                 return Err(MdCodecError::ValueMalformed(
                     "a bucket catalog entry written without its BucketRecord",
                 )
                 .into());
             }
-            Some((_, _, false)) => {
+            Some((_, _, Some(false))) => {
                 return Err(MdCodecError::ValueMalformed(
                     "a bucket catalog entry names a bucket that is not Active",
                 )
@@ -250,10 +263,12 @@ pub fn check_bucket_context_coupling<'a>(
             Some(_) => {}
         }
     }
-    if catalog_deletes
-        .iter()
-        .any(|ns| !record_puts.iter().any(|(n, _, _)| n == ns))
-    {
+    if catalog_last.iter().any(|(_, ns, named)| {
+        named.is_none()
+            && !record_last
+                .iter()
+                .any(|(n, _, state)| n == ns && state.is_some())
+    }) {
         return Err(MdCodecError::ValueMalformed(
             "a bucket catalog entry deleted without a BucketRecord write",
         )
