@@ -4,12 +4,17 @@
 //!   parenthesis and task 6's "CP-007 gate and CP-008 job elements" sentence, parsed from the document. Every component
 //!   it names is in the list, so neither the list nor the tool is its own source.
 //! - **PRESERVE:** `attach` then `check` passes.
-//! - **DENY:** a report without the list, with one entry dropped, or with the statement altered fails `check` (3).
+//! - **DENY:**
+//!   - `check` fails (3) on a report without the list, one entry dropped, or the statement altered;
+//!   - `check` also fails (3) on entries that carry only their id, an altered component name, or a missing reason
+//!     (#528 review, nv-stx3);
+//!   - malformed reports stay inside the exit contract: `check` 3, `attach` 2, never a crash.
 #![allow(clippy::unwrap_used, clippy::expect_used, clippy::panic)]
 
 use serde_json::{Value, json};
 use std::path::{Path, PathBuf};
 use std::process::Command;
+use std::sync::atomic::{AtomicUsize, Ordering};
 
 fn root() -> PathBuf {
     Path::new(env!("CARGO_MANIFEST_DIR")).join("..")
@@ -25,8 +30,15 @@ fn list() -> Value {
     .unwrap()
 }
 
+static SEQ: AtomicUsize = AtomicUsize::new(0);
+
 fn tool(cmd: &str, report: &Value) -> (i32, String, String) {
-    let f = std::env::temp_dir().join(format!("d0-ab-{}-{cmd}.json", std::process::id()));
+    // one file per call: the tests run in parallel in one process
+    let f = std::env::temp_dir().join(format!(
+        "d0-ab-{}-{}-{cmd}.json",
+        std::process::id(),
+        SEQ.fetch_add(1, Ordering::SeqCst)
+    ));
     std::fs::write(&f, report.to_string()).unwrap();
     let o = Command::new("python3")
         .args(["-I", "-B"])
@@ -105,7 +117,55 @@ fn a_report_must_carry_the_whole_list() {
     assert_eq!(rc, 3);
     assert!(err.contains("AC-03"), "{err}");
     // DENY: the statement altered
-    let mut quiet = attached;
+    let mut quiet = attached.clone();
     quiet["absent_components"]["statement"] = json!("complete");
     assert_eq!(tool("check", &quiet).0, 3);
+    // DENY (#528 review 1): entries that carry only their id lose the names and reasons; an altered component too
+    let mut ids_only = attached.clone();
+    let ids: Vec<Value> = attached["absent_components"]["components"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .map(|c| json!({"id": c["id"]}))
+        .collect();
+    ids_only["absent_components"]["components"] = json!(ids);
+    let (rc, _, err) = tool("check", &ids_only);
+    assert_eq!(rc, 3, "an id-only list passed: {err}");
+    assert!(
+        err.contains("AC-01: its component is missing or altered"),
+        "{err}"
+    );
+    let mut renamed = attached.clone();
+    renamed["absent_components"]["components"][6]["component"] = json!("CP-007 gate (simulated)");
+    let (rc, _, err) = tool("check", &renamed);
+    assert_eq!(rc, 3);
+    assert!(err.contains("AC-07: its component"), "{err}");
+    let mut no_reason = attached;
+    no_reason["absent_components"]["components"][0]
+        .as_object_mut()
+        .unwrap()
+        .remove("why_absent");
+    assert_eq!(tool("check", &no_reason).0, 3, "a missing reason");
+}
+
+/// #528 review 2: malformed input stays inside the exit contract: `check` gives 3 (never read as complete) and
+/// `attach` gives 2 (usage), never a crash (exit 1).
+#[test]
+fn a_malformed_report_is_refused_within_the_exit_contract() {
+    for bad in [
+        json!([1, 2]),
+        json!("text"),
+        json!({"absent_components": {"statement": "x", "components": "AC-01"}}),
+        json!({"absent_components": {"statement": "x", "components": ["AC-01"]}}),
+        json!({"absent_components": []}),
+    ] {
+        let (rc, _, err) = tool("check", &bad);
+        assert_eq!(rc, 3, "check {bad}: {err}");
+        assert!(!err.contains("Traceback"), "{err}");
+    }
+    for bad in [json!([1, 2]), json!("text"), json!(7)] {
+        let (rc, _, err) = tool("attach", &bad);
+        assert_eq!(rc, 2, "attach {bad}: {err}");
+        assert!(!err.contains("Traceback"), "{err}");
+    }
 }
