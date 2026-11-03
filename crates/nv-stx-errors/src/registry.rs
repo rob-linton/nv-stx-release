@@ -313,7 +313,7 @@ mod tests {
                 include_str!("../../../schemas/errors/fixtures/dep/codes.v1.json"),
                 "DEP_",
                 0x13,
-                19,
+                25,
             ),
             (
                 include_str!("../../../schemas/errors/fixtures/ext/codes.v1.json"),

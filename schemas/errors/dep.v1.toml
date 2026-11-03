@@ -4,10 +4,13 @@ x-nv-stx-seam-version = "0.27"
 # SEAM-19 deployment-runtime codes, domain 0x13 (SEAM-20 §3.4 fragment format; OD-ERR-02 (a)).
 # Meanings: SEAM-19 §6 and the §3.15 verification steps. Kind and retry: SEAM-20 §3.6 DEP rows (SEAM-19 §6 gives
 # free-text retry and no kind, so only the codes §3.6 classifies are registered here). Ordinals 1-19 follow SEAM-19 §6
-# table order of the classified codes; a code classified later takes the next free ordinal (SEAM-20 §3.6). The
+# table order of the classified codes; a code classified later takes the next free ordinal (SEAM-20 §3.6; 20-25 since
+# SEAM-20 0.20). The
 # retired-before-first-use DEP_JOURNAL_UNAVAILABLE and DEP_STATE_BUDGET_EXHAUSTED are never registered (host-journal
-# persistence failures are SEAM-17's MGT_LOCAL_PERSIST_FAILED). Effect `none` for every code: a verification or
-# readiness refusal happens before any side effect (SEAM-19 INV-DEP-13). Names, ordinals and kinds are append-only
+# persistence failures are SEAM-17's MGT_LOCAL_PERSIST_FAILED). Default effect `none` for every code but one: a
+# verification or readiness refusal happens before any side effect (SEAM-19 INV-DEP-13). The exceptions since 0.20
+# are the core-upgrade codes: DEP_ACTIVATION_UNCERTAIN is `unknown`, and the two post-boundary codes (ordinals 23
+# and 24) allow `partial`. Names, ordinals and kinds are append-only
 # (INV-ERR-03). `cargo xtask codegen` (generator `errors-registry`) validates this file (CT-ERR-01) and emits
 # crates/nv-stx-errors/src/generated/dep.rs; never edit the generated file by hand.
 
@@ -260,3 +263,86 @@ message        = "The role is draining and takes no new work."
 status         = "active"
 since          = "0.4"
 source         = "(MVP §12 L860); SEAM-19 §6, §3.13; SEAM-20 §3.6"
+
+# Ordinals 20-25: classified by SEAM-20 0.20 §3.6, appended in the order of its rows (append-only, INV-ERR-03).
+
+[[code]]
+name           = "DEP_CONFIG_UNKNOWN_KEY"
+ordinal        = 20
+kind           = "validation_failed"
+retry          = "no"
+retry_allowed  = ["no"]
+effect         = "none"
+message_id     = "dep.config_unknown_key"
+message        = "The configuration layer has an unknown key; the layer is rejected and the previous generation stays in effect."
+status         = "active"
+since          = "0.20"
+source         = "SEAM-19 §3.10, §6, INV-DEP-41; SEAM-20 §3.6"
+
+[[code]]
+name           = "DEP_ACTIVATION_UNCERTAIN"
+ordinal        = 21
+kind           = "outcome_unknown"
+retry          = "reconcile"
+retry_allowed  = ["reconcile"]
+effect         = "unknown"
+message_id     = "dep.activation_uncertain"
+message        = "The core activation state is unknown; reconcile by operation ID and loaded digest before any retry."
+status         = "active"
+since          = "0.20"
+source         = "(PDE §5 L115); SEAM-19 §3.18.2 R5/R6, §6; SEAM-20 §3.6"
+
+[[code]]
+name           = "DEP_UPGRADE_INTERRUPTED"
+ordinal        = 22
+kind           = "state_conflict"
+retry          = "no"
+retry_allowed  = ["no"]
+effect         = "none"
+message_id     = "dep.upgrade_interrupted"
+message        = "The core upgrade was interrupted before the unsafe boundary; nothing was installed. Plan it again."
+status         = "active"
+since          = "0.20"
+source         = "SEAM-19 §3.18.2 R1, §6; SEAM-20 §3.6"
+
+[[code]]
+name           = "DEP_LOADED_DIGEST_MISMATCH"
+ordinal        = 23
+kind           = "state_conflict"
+retry          = "no"
+retry_allowed  = ["no"]
+effect         = "none"
+effect_allowed = ["partial"]
+message_id     = "dep.loaded_digest_mismatch"
+message        = "After the upgrade boundary the running core is not the target release; nothing reverts automatically."
+status         = "active"
+since          = "0.20"
+source         = "SEAM-19 §3.18.2 R4/R6, §6, OD-DEP-03; SEAM-20 §3.6"
+
+[[code]]
+name           = "DEP_INSTALL_INCOMPLETE"
+ordinal        = 24
+kind           = "state_conflict"
+retry          = "no"
+retry_allowed  = ["no"]
+effect         = "none"
+effect_allowed = ["partial"]
+message_id     = "dep.install_incomplete"
+message        = "The core install did not complete after the upgrade boundary; nothing reverts automatically."
+status         = "active"
+since          = "0.20"
+source         = "SEAM-19 §3.18.2 R4, §6, OD-DEP-03; SEAM-20 §3.6"
+
+[[code]]
+name           = "DEP_PLATFORM_UNSUPPORTED"
+ordinal        = 25
+kind           = "unsupported_feature"
+retry          = "no"
+retry_allowed  = ["no"]
+effect         = "none"
+effect_allowed = []
+message_id     = "dep.platform_unsupported"
+message        = "This card's platform is not in the qualified bill of materials for the selected preset."
+status         = "active"
+since          = "0.20"
+source         = "SEAM-19 §3.27 BOM preflight, §6, CT-DEP-43; SEAM-20 §3.6"

@@ -1,5 +1,5 @@
 {
-  "description": "Hand-written golden values for the DEP domain (SEAM-20 §3.4 layout: domain 0x13 in bits 31-24, reserved bits 23-16 zero, ordinal in bits 15-0; ordinals in SEAM-19 §6 table order of the codes SEAM-20 §3.6 classifies). Each value is \"<u32 hex> <kind> <default retry> <default effect>\" copied from the SEAM-20 §3.6 DEP rows. Independent of the generator and of schemas/errors/dep.v1.toml: crates/nv-stx-errors tests compare the generated registry with this file.",
+  "description": "Hand-written golden values for the DEP domain (SEAM-20 §3.4 layout: domain 0x13 in bits 31-24, reserved bits 23-16 zero, ordinal in bits 15-0; ordinals 1-19 in SEAM-19 §6 table order of the codes SEAM-20 §3.6 classifies, then 20-25 (SEAM-20 0.20) in the order of their §3.6 rows). Each value is \"<u32 hex> <kind> <default retry> <default effect>\" copied from the SEAM-20 §3.6 DEP rows. Independent of the generator and of schemas/errors/dep.v1.toml: crates/nv-stx-errors tests compare the generated registry with this file.",
   "domain": "0x13",
   "codes": {
     "DEP_PRESET_UNFIT": "0x13000001 insufficient_capacity after_change none",
@@ -20,6 +20,12 @@
     "DEP_REVOCATION_STALE": "0x13000010 freshness_unavailable after_change none",
     "DEP_ROLLBACK_REFUSED": "0x13000011 permission_denied no none",
     "DEP_NOT_READY": "0x13000012 not_ready reselect none",
-    "DEP_DRAINING": "0x13000013 not_ready reselect none"
+    "DEP_DRAINING": "0x13000013 not_ready reselect none",
+    "DEP_CONFIG_UNKNOWN_KEY": "0x13000014 validation_failed no none",
+    "DEP_ACTIVATION_UNCERTAIN": "0x13000015 outcome_unknown reconcile unknown",
+    "DEP_UPGRADE_INTERRUPTED": "0x13000016 state_conflict no none",
+    "DEP_LOADED_DIGEST_MISMATCH": "0x13000017 state_conflict no none",
+    "DEP_INSTALL_INCOMPLETE": "0x13000018 state_conflict no none",
+    "DEP_PLATFORM_UNSUPPORTED": "0x13000019 unsupported_feature no none"
   }
 }
