@@ -166,12 +166,16 @@ fn p_landlock() -> i32 {
     };
     // one scratch file per probing process. The tree is shared by every test process on the host, and with one fixed
     // name a concurrent run could unlink this run's file between its create and its unlink, so the unlink below failed
-    // (exit 16; train-20261103T011238Z, reproduced 12 of 80 under 8 concurrent processes, 0 of 16 sequentially)
-    let Ok(scratch) = CString::new(format!(
-        "{}-{}",
-        scratch.to_string_lossy(),
-        rustix::process::getpid().as_raw_nonzero()
-    )) else {
+    // (exit 16; train-20261103T011238Z, reproduced 12 of 80 under 8 concurrent processes, 0 of 16 sequentially).
+    // The name is built on this stack, never the heap: the probe runs in the clone3 child before exec, a copy of one
+    // thread of the multi-threaded test process with no fork handlers run, so a malloc lock another thread held at the
+    // clone stays held, and an allocation here can block forever (a heap-built name hung this test twice after #532).
+    let mut buf = [0u8; 512];
+    let pid = rustix::process::getpid()
+        .as_raw_nonzero()
+        .get()
+        .unsigned_abs();
+    let Some(scratch) = pid_suffixed(&mut buf, scratch.to_bytes(), pid) else {
         return 100;
     };
     let mut bad = 0;
@@ -186,14 +190,98 @@ fn p_landlock() -> i32 {
     if open_errno(file, OFlags::RDONLY) != 0 {
         bad |= 4;
     }
-    if open_errno(&scratch, OFlags::CREATE | OFlags::WRONLY) != 0 {
+    if open_errno(scratch, OFlags::CREATE | OFlags::WRONLY) != 0 {
         bad |= 8;
     }
     // per-run cleanup of the one file this probe creates (REMOVE_FILE is granted beneath scratch)
-    if rustix::fs::unlink(scratch.as_c_str()).is_err() {
+    if rustix::fs::unlink(scratch).is_err() {
         bad |= 16;
     }
     bad
+}
+
+/// `<base>-<pid>` and a NUL, written into `buf` without allocating, so a probe may call it in the clone3 child.
+fn pid_suffixed<'a>(buf: &'a mut [u8], base: &[u8], pid: u32) -> Option<&'a CStr> {
+    let mut digits = [0u8; 10];
+    let mut n = pid;
+    let mut k = 0;
+    loop {
+        digits[k] = b'0' + (n % 10) as u8;
+        n /= 10;
+        k += 1;
+        if n == 0 {
+            break;
+        }
+    }
+    let len = base.len() + 1 + k + 1;
+    if len > buf.len() {
+        return None;
+    }
+    buf[..base.len()].copy_from_slice(base);
+    buf[base.len()] = b'-';
+    for (dst, d) in buf[base.len() + 1..base.len() + 1 + k]
+        .iter_mut()
+        .zip(digits[..k].iter().rev())
+    {
+        *dst = *d;
+    }
+    buf[len - 1] = 0;
+    CStr::from_bytes_with_nul(&buf[..len]).ok()
+}
+
+/// The pid-suffixed scratch name is exact, NUL-terminated and refused when it does not fit.
+#[test]
+fn pid_suffixed_names_without_allocating() {
+    let mut buf = [0u8; 64];
+    assert_eq!(
+        pid_suffixed(&mut buf, b"/tmp/nvstx-sbx/scratch/new", 4_194_304).map(CStr::to_bytes),
+        Some(&b"/tmp/nvstx-sbx/scratch/new-4194304"[..])
+    );
+    assert_eq!(
+        pid_suffixed(&mut buf, b"x", 0).map(CStr::to_bytes),
+        Some(&b"x-0"[..])
+    );
+    assert_eq!(
+        pid_suffixed(&mut buf, b"x", u32::MAX).map(CStr::to_bytes),
+        Some(&b"x-4294967295"[..])
+    );
+    let mut small = [0u8; 4];
+    assert_eq!(
+        pid_suffixed(&mut small, b"x", 12),
+        None,
+        "x-12 plus NUL is 5 bytes"
+    );
+}
+
+/// The probes run in the clone3 child before exec, where an allocation can deadlock on a lock another thread held
+/// at the clone (a copy of one thread, with no fork handlers). This guard reads every probe's source and refuses a
+/// heap-allocating construct; a probe needs only precomputed `CString`s and stack buffers.
+#[test]
+fn probes_do_not_allocate_after_clone() {
+    let src = include_str!("tests.rs");
+    let mut probes = 0;
+    for chunk in src.split("\nfn p_").skip(1) {
+        let body = chunk.split("\nfn ").next().unwrap_or(chunk);
+        let name = body.split('(').next().unwrap_or("?");
+        for banned in [
+            "format!(",
+            "CString::new",
+            "to_string",
+            "to_owned",
+            "to_vec",
+            "vec!",
+            "Vec::",
+            "String::",
+            "Box::new",
+        ] {
+            assert!(
+                !body.contains(banned),
+                "probe p_{name} uses `{banned}` after clone3"
+            );
+        }
+        probes += 1;
+    }
+    assert!(probes >= 5, "harness: found {probes} probes");
 }
 
 fn p_limits_and_fds() -> i32 {
