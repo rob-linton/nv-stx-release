@@ -791,13 +791,16 @@ const PLUGIN_LAYER: &str = "L6";
 
 /// CT-WS-60, the core/plugin boundary (the operator's standing order of 3 November 2026: no plugin code drifts into
 /// the core).
-/// - R2: every dependency of an `[artifacts]` package on a provider (layer L5) is `optional = true`. The selected
-///   profile decides what is linked, an unselected provider is physically absent (MVP L1342), and a zero-provider
-///   build exists (the `ci` step "zero-provider build").
+/// - R2: every normal dependency of an `[artifacts]` package on a provider (layer L5) is `optional = true`. The
+///   selected profile decides what is linked, an unselected provider is physically absent (MVP L1342), and a
+///   zero-provider build exists (the `ci` step "zero-provider build"). A dev or build edge links nothing into the
+///   artifact, so R2 does not apply to it.
 /// - R3: no first-party package depends on a plugin (layer L6), in any edge kind. Plugins run only as sandboxed
 ///   workers (SEAM-16 INV-EXT-01) and are never linked into another package.
 ///
-/// R1 (no hardware or vendor library in the core) is a `[[forbidden]]` row in `layers.toml`.
+/// R1 (no hardware or vendor library in the core) is two `[[forbidden]]` rows in `layers.toml`: the core
+/// (transitive), and the data services lb, storage and kms (direct edges only, since their optional provider edges
+/// reach vendor code through the provider).
 fn check_core_plugin_boundary(ws: &Workspace, layers: &Layers) -> Findings {
     let mut f = Findings::default();
     for p in ws.pkgs.values() {
@@ -2653,6 +2656,38 @@ mod tests {
         ]);
         let f = check_forbidden(&fine, &l);
         assert!(!f.has("INV-WS-60"), "{f:?}");
+        // DENY (the data services' row): lb, storage and kms naming a vendor family or an L2n adapter themselves.
+        for (from, to) in [
+            ("nv-stx-storage", "ibverbs"),
+            ("nv-stx-kms", "tss-esapi"),
+            ("nv-stx-lb", "nv-stx-nvidia"),
+        ] {
+            let w = ws(vec![test_pkg(from, meta(None), &[to])]);
+            assert!(
+                check_forbidden(&w, &l)
+                    .has(&format!("INV-WS-60: {from} must never depend on {to}")),
+                "{from} -> {to}"
+            );
+        }
+        // PRESERVE (the data services' row is direct only): storage's optional CP-015 edge, whose closure reaches
+        // nv-stx-nvidia, passes, and so does the same edge from lb.
+        for from in ["nv-stx-storage", "nv-stx-lb"] {
+            let mut w = ws(vec![
+                test_pkg(from, meta(None), &["nv-stx-cp-015-nvidia-transport"]),
+                test_pkg(
+                    "nv-stx-cp-015-nvidia-transport",
+                    meta(Some("static")),
+                    &["nv-stx-nvidia"],
+                ),
+                test_pkg("nv-stx-nvidia", meta(None), &["nv-stx-nvidia-sys"]),
+            ]);
+            if let Some(p) = w.pkgs.get_mut(from) {
+                p.deps[0].optional = true;
+            }
+            let f = check_forbidden(&w, &l);
+            assert!(!f.has("INV-WS-60"), "{from}: {f:?}");
+            assert!(check_core_plugin_boundary(&w, &l).ok(), "{from}");
+        }
     }
 
     /// CT-WS-60 R2 and R3: an artifact's provider edges are optional, and no package links a plugin.

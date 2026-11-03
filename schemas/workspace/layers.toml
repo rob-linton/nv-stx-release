@@ -231,3 +231,13 @@ to = ["tss-esapi*", "tpm2-*", "tss2-*", "ibverbs*", "rdma-*", "rdmacm*", "libfab
       "nv-stx-nvidia", "nv-stx-nvidia-sys", "nv-stx-fabric", "nv-stx-fabric-sys", "nv-stx-fabric-transport",
       "nv-stx-cp-*", "nv-stx-authn-reference"]
 transitive = true
+
+[[forbidden]]
+rule = "INV-WS-60"         # R1, the data services' half (CT-WS-60): lb, storage and kms name no vendor family or L2n
+                           # adapter themselves. Direct edges only: their optional provider edges (R2) legitimately
+                           # reach vendor code, through the provider, when the profile selects it.
+from = ["nv-stx-lb", "nv-stx-storage", "nv-stx-kms"]
+to = ["tss-esapi*", "tpm2-*", "tss2-*", "ibverbs*", "rdma-*", "rdmacm*", "libfabric*", "ofi-*", "nvml-*", "cudarc",
+      "cuda-*", "cust", "cust_core", "cust_raw", "doca-*", "nixl*", "cuobj*", "nvidia-*",
+      "nv-stx-nvidia", "nv-stx-nvidia-sys", "nv-stx-fabric", "nv-stx-fabric-sys"]
+transitive = false
