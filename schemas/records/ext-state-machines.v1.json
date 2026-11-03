@@ -1,6 +1,6 @@
 {
   "x-nv-stx-seam": "SEAM-16",
-  "x-nv-stx-seam-version": "0.16",
+  "x-nv-stx-seam-version": "0.18",
   "schema": "nv-stx.ext.state-machines.v1",
   "description": "SEAM-16's installation (§3.7.2), binding (§3.7.3), evidence (§3.16.2), job (§3.18.1) and release (§3.16.3) state machines in machine-readable form. `initial` lists the entries from `[*]`, `final` the exits to `[*]`, and `transitions` every other edge, each with the document's label in `on`. Release has no diagram: its edges are the §3.16.3 table's event rows, and an authorised disposition is a separate rule (`disposition`), never an event edge. CT-EXT-09 holds this file equal to the seam document and to `nv-stx-extension-api::lifecycle`.",
   "machines": {
