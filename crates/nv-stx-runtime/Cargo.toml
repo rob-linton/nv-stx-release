@@ -9,6 +9,16 @@ publish.workspace = true
 [lints]
 workspace = true
 
+# SEAM-01 §3.13: tokio is the only async runtime in shipped artifacts (OD-WS-11); `service` builds it and turns the
+# systemd stop signals into events. `signal` brings signal-hook-registry (tokio's signal backend).
+[dependencies]
+tokio = { workspace = true, features = ["rt", "rt-multi-thread", "signal", "time"] }
+# a failed watchdog ping is logged (SEAM-18 owns the fields; CLAUDE.md: log with tracing::)
+tracing = { workspace = true }
+
+[dev-dependencies]
+tokio = { workspace = true, features = ["rt", "rt-multi-thread", "signal", "time", "macros"] }
+
 [package.metadata.nv-stx]
 seams-owned    = ["SEAM-19"]
 seams-consumed = ["SEAM-01", "SEAM-20"]

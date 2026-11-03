@@ -103,6 +103,10 @@ crates = [
   # target. quinn core and UDP:
   "quinn", "quinn-proto", "quinn-udp", "socket2", "mio", "rustc-hash", "lru-slab", "tinyvec", "fastbloom", "foldhash",
   "siphasher", "libm", "rand_pcg", "chacha20", "web-time", "portable-atomic",
+  # WP-D0-04 S2 (SEAM-19 §3.13, SEAM-01 §3.13): signal-hook-registry 1.4.8, tokio's own Unix signal backend, arriving
+  # with tokio's `signal` feature in nv-stx-runtime (the service stop signals). Transitive only: no first-party
+  # manifest names it. Its dependencies errno and libc are already classified; no build script, no `links`.
+  "signal-hook-registry",
   # web-transport-quinn and its moq-dev crates (exact pins in the root manifest), HTTP and URL types:
   "web-transport-quinn", "web-transport-proto", "web-transport-trait", "kio", "http", "sfv", "base64", "url",
   "form_urlencoded", "percent-encoding", "pin-utils", "smallvec",

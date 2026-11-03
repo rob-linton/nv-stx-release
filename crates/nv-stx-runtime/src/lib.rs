@@ -8,7 +8,9 @@
 /// Version of the seam document this crate implements (`PLANS/architecture/seams/SEAM-19-deployment-runtime.md`).
 pub const SEAM_VERSION: &str = "0.27";
 
+pub mod notify;
 pub mod panic;
+pub mod service;
 
 pub use panic::{
     FailStopGuard, PanicPolicyError, Policy, RequestPanicked, contain_request, fail_stop_scope,
