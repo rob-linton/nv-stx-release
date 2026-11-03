@@ -379,6 +379,15 @@ fn each_fits_condition_can_fail() {
     let (_, doc, _) = score(&run, &s);
     assert_eq!(status(&doc, "memory_max:agent"), "unavailable");
     assert_eq!(doc["verdict"], "Partial");
+    // an unreadable charge in every sample is NoData, never a peak of 0 that passes
+    let mut s = samples();
+    for line in s.iter_mut().filter(|l| l["kind"] == "sample") {
+        line["units"]["lb"]["memory_peak"] = Value::Null;
+        line["units"]["lb"]["memory_current"] = Value::Null;
+    }
+    let (_, doc, _) = score(&run, &s);
+    assert_eq!(status(&doc, "memory_max:lb"), "NoData");
+    assert_eq!(doc["verdict"], "NoData");
     std::fs::remove_dir_all(&d).unwrap();
 }
 
