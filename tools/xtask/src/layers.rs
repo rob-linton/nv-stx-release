@@ -336,6 +336,8 @@ pub fn check(ws: &Workspace, layers: &Layers) -> Findings {
     f.extend(check_fabric_feature_sets(ws, layers));
     // 4c. the core/plugin boundary: provider edges from artifacts stay optional, and nothing links a plugin (CT-WS-60)
     f.extend(check_core_plugin_boundary(ws, layers));
+    // 4d. the provisional C ABI loader stays out of every artifact while OD-WS-04 is open (SEAM-16 CT-EXT-95)
+    f.extend(check_cabi_prototype_absent(ws, layers));
     // 5. mint features, dev-only sealed features and kernel features
     f.extend(check_feature_grants(ws, layers));
     f.extend(check_dev_only_features(ws, layers));
@@ -825,6 +827,62 @@ fn check_core_plugin_boundary(ws: &Workspace, layers: &Layers) -> Findings {
                      optional dependency behind a feature, so an unselected provider is physically absent (MVP L1342, \
                      CT-WS-60)",
                     p.name, d.name
+                ));
+            }
+        }
+    }
+    f
+}
+
+/// The feature of `nv-stx-extension` that compiles the provisional `CAbiModule` loader (SEAM-16 0.19, SEAM-01 0.47).
+const CABI_PROTOTYPE: &str = "cabi-prototype";
+
+/// SEAM-16 CT-EXT-95: while SEAM-01 OD-WS-04 / SEAM-16 OD-EXT-03 are open, the provisional C ABI loader is test
+/// tooling. No `[artifacts]` package enables `nv-stx-extension/cabi-prototype`, neither on its dependency edge nor
+/// through any of its own features (`<dep>/cabi-prototype` or `<dep>?/cabi-prototype`, whatever the dependency key, so
+/// a renamed edge is caught too). And no other feature of `nv-stx-extension` itself chains to `cabi-prototype`: the
+/// services enable `gate` and `full`, so `full = ["gate", "cabi-prototype"]` would put the loader into storage with no
+/// artifact naming it. Every chain has a last link that names `cabi-prototype` directly, so the direct check suffices.
+fn check_cabi_prototype_absent(ws: &Workspace, layers: &Layers) -> Findings {
+    let mut f = Findings::default();
+    let forwards = |v: &str| {
+        v.strip_suffix(CABI_PROTOTYPE)
+            .is_some_and(|head| head.ends_with('/'))
+    };
+    if let Some(ext) = ws.pkgs.get("nv-stx-extension") {
+        for (feat, vals) in ext.features.iter().filter(|(k, _)| *k != CABI_PROTOTYPE) {
+            if vals.iter().any(|v| v == CABI_PROTOTYPE) {
+                f.err(format!(
+                    "SEAM-16 CT-EXT-95: nv-stx-extension feature `{feat}` enables {CABI_PROTOTYPE}; the provisional \
+                     C ABI loader stays a feature of its own, which no other feature enables, while OD-WS-04 / \
+                     OD-EXT-03 are open"
+                ));
+            }
+        }
+    }
+    for p in ws
+        .pkgs
+        .values()
+        .filter(|p| layers.artifacts.contains_key(&p.name))
+    {
+        // SEAM-01 INV-WS-60 OD-WS-04: the provider artifact form is undecided, so no release graph presumes cdylib
+        if p.deps.iter().any(|d| {
+            d.name == "nv-stx-extension"
+                && d.kind == DepKind::Normal
+                && d.features.iter().any(|x| x == CABI_PROTOTYPE)
+        }) {
+            f.err(format!(
+                "SEAM-16 CT-EXT-95: {} enables nv-stx-extension/{CABI_PROTOTYPE} on its dependency edge; the \
+                 provisional C ABI loader is test tooling while OD-WS-04 / OD-EXT-03 are open",
+                p.name
+            ));
+        }
+        for (feat, vals) in &p.features {
+            if vals.iter().any(|v| forwards(v)) {
+                f.err(format!(
+                    "SEAM-16 CT-EXT-95: {} feature `{feat}` enables nv-stx-extension/{CABI_PROTOTYPE}; the \
+                     provisional C ABI loader is test tooling while OD-WS-04 / OD-EXT-03 are open",
+                    p.name
                 ));
             }
         }
@@ -2687,6 +2745,99 @@ mod tests {
             let f = check_forbidden(&w, &l);
             assert!(!f.has("INV-WS-60"), "{from}: {f:?}");
             assert!(check_core_plugin_boundary(&w, &l).ok(), "{from}");
+        }
+    }
+
+    /// SEAM-16 CT-EXT-95: no artifact enables the provisional C ABI loader, neither on its `nv-stx-extension` edge nor
+    /// through a feature forward; the real lb, storage and kms manifests pass.
+    #[test]
+    fn ct_ext_95_no_artifact_enables_the_cabi_prototype() {
+        let l = layers();
+        // DENY: on the dependency edge
+        let edge = ws(vec![test_pkg(
+            "nv-stx-storage",
+            meta(None),
+            &["nv-stx-extension/full,cabi-prototype"],
+        )]);
+        let f = check_cabi_prototype_absent(&edge, &l);
+        assert!(
+            f.has("SEAM-16 CT-EXT-95: nv-stx-storage enables nv-stx-extension/cabi-prototype"),
+            "{f:?}"
+        );
+        // DENY: through a feature forward, plain and weak
+        for fwd in [
+            "nv-stx-extension/cabi-prototype",
+            "nv-stx-extension?/cabi-prototype",
+        ] {
+            let mut p = test_pkg("nv-stx-lb", meta(None), &["nv-stx-extension/gate"]);
+            p.features.insert("default".into(), vec![fwd.into()]);
+            let f = check_cabi_prototype_absent(&ws(vec![p]), &l);
+            assert!(
+                f.has("SEAM-16 CT-EXT-95: nv-stx-lb feature `default` enables"),
+                "{fwd}: {f:?}"
+            );
+        }
+        // DENY: through a renamed dependency key (`ext = { package = "nv-stx-extension" }`)
+        let mut p = test_pkg("nv-stx-lb", meta(None), &["nv-stx-extension/gate"]);
+        p.features
+            .insert("default".into(), vec!["ext?/cabi-prototype".into()]);
+        let f = check_cabi_prototype_absent(&ws(vec![p]), &l);
+        assert!(
+            f.has("SEAM-16 CT-EXT-95: nv-stx-lb feature `default` enables"),
+            "renamed: {f:?}"
+        );
+        // DENY: nv-stx-extension's own `full` (which storage enables) chaining to the loader, with storage's edge clean
+        let mut ext = service_from_manifest(
+            "nv-stx-extension",
+            include_str!("../../../crates/nv-stx-extension/Cargo.toml"),
+        );
+        ext.features
+            .insert("full".into(), vec!["gate".into(), "cabi-prototype".into()]);
+        let storage = test_pkg("nv-stx-storage", meta(None), &["nv-stx-extension/full"]);
+        let f = check_cabi_prototype_absent(&ws(vec![ext, storage]), &l);
+        assert!(
+            f.has("SEAM-16 CT-EXT-95: nv-stx-extension feature `full` enables cabi-prototype"),
+            "{f:?}"
+        );
+        // PRESERVE: the real nv-stx-extension manifest (its `cabi-prototype` feature only names its own dependencies)
+        let real_ext = service_from_manifest(
+            "nv-stx-extension",
+            include_str!("../../../crates/nv-stx-extension/Cargo.toml"),
+        );
+        assert!(
+            real_ext.features.contains_key("cabi-prototype"),
+            "harness: the real feature is parsed"
+        );
+        let f = check_cabi_prototype_absent(&ws(vec![real_ext]), &l);
+        assert!(f.ok(), "real nv-stx-extension: {f:?}");
+        // PRESERVE: the same edges with the services' real features, and a non-artifact (a test crate) may enable it
+        let fine = ws(vec![
+            test_pkg("nv-stx-storage", meta(None), &["nv-stx-extension/full"]),
+            test_pkg(
+                "nv-stx-scenarios",
+                meta(None),
+                &["nv-stx-extension/cabi-prototype"],
+            ),
+        ]);
+        assert!(check_cabi_prototype_absent(&fine, &l).ok());
+        // PRESERVE: the real manifests
+        for (name, manifest) in [
+            (
+                "nv-stx-lb",
+                include_str!("../../../services/nv-stx-lb/Cargo.toml"),
+            ),
+            (
+                "nv-stx-storage",
+                include_str!("../../../services/nv-stx-storage/Cargo.toml"),
+            ),
+            (
+                "nv-stx-kms",
+                include_str!("../../../services/nv-stx-kms/Cargo.toml"),
+            ),
+        ] {
+            let real = service_from_manifest(name, manifest);
+            let f = check_cabi_prototype_absent(&ws(vec![real]), &l);
+            assert!(f.ok(), "{name}: {f:?}");
         }
     }
 

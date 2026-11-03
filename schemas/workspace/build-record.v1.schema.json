@@ -3,7 +3,7 @@
   "$id": "https://nv-stx.invalid/schemas/workspace/build-record.v1.schema.json",
   "title": "nv-stx build record v1 (SEAM-01 §3.16)",
   "x-nv-stx-seam": "SEAM-01",
-  "x-nv-stx-seam-version": "0.45",
+  "x-nv-stx-seam-version": "0.47",
   "description": "Written last by `cargo xtask dist` (atomic rename), so its presence implies every output exists. Readers reject a missing or unknown `schema` (SEAM-01 §5, CT-WS-40). Validated by `cargo xtask evidence validate`.",
   "type": "object",
   "additionalProperties": false,

@@ -7,7 +7,7 @@
  * functions, no macro with a brace. Every name carries the nvstx_provider_ prefix so this header and the NVIDIA
  * shim header can share one translation unit.
  * x-nv-stx-seam: SEAM-16
- * x-nv-stx-seam-version: 0.18
+ * x-nv-stx-seam-version: 0.19
  */
 #ifndef NVSTX_EXT_PROVIDER_ABI_V1_H
 #define NVSTX_EXT_PROVIDER_ABI_V1_H
@@ -27,7 +27,8 @@ typedef struct nvstx_provider_ctx {
   uint64_t lo;
 } nvstx_provider_ctx_t;
 
-/* A borrowed buffer: valid only between submit_batch and that operation's completion. */
+/* A borrowed buffer: valid only between submit_batch and that operation's completion. Within one batch no output
+ * overlaps an input or another output (SEAM-16 0.19 §3.19.4). */
 typedef struct nvstx_provider_buf {
   uint64_t ptr;
   uint64_t len;
@@ -50,6 +51,8 @@ typedef struct nvstx_provider_api_v1 {
   nvstx_status_t (*init)(const void *cfg, uint64_t cfg_len, nvstx_provider_ctx_t *ctx);      /* 128 */
   nvstx_status_t (*submit_batch)(nvstx_provider_ctx_t ctx, const nvstx_provider_buf_t *in, uint32_t n_in,
                                  const nvstx_provider_buf_t *out, uint32_t n_out, uint64_t op_id); /* 136 */
+  /* completions holds max records of the family's completion record (family-defined, SEAM-16 0.19 §3.19.4; the host
+   * admits only a family whose record it knows), and *n is never above max. */
   nvstx_status_t (*poll)(nvstx_provider_ctx_t ctx, void *completions, uint32_t max, uint32_t *n); /* 144 */
   nvstx_status_t (*cancel)(nvstx_provider_ctx_t ctx, uint64_t op_id);                          /* 152 */
   nvstx_status_t (*fini)(nvstx_provider_ctx_t ctx);  /* 160 only when no operation is in flight */
