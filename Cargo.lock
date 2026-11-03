@@ -2635,6 +2635,8 @@ dependencies = [
  "nv-stx-cp-010-compression",
  "nv-stx-cp-011-crypto-at-rest",
  "nv-stx-cp-012-ec",
+ "nv-stx-extension",
+ "nv-stx-provider-abi",
  "nv-stx-testkit",
  "rcgen",
  "rustls",

@@ -1,0 +1,684 @@
+//! CT-EXT-46 off card (S0.15 PR-3; WP-M0-15 F46 / task 5; SEAM-16 0.19 §3.19.3-§3.19.4): per-batch dispatch of a
+//! trusted provider called statically against the same provider loaded as a cdylib by the provisional `CAbiModule`.
+//! Test tooling, never packaged. Its numbers are **builder evidence, never card evidence**: CT-EXT-46 stays a
+//! real-card CT, and OD-EXT-03 (static or cdylib) stays open; this feeds it without settling it.
+//!
+//! - `provider_dispatch run [--max-batches N] [--providers null,aes,lz4] [--rev REV] [--out-dir DIR]`: prints a JSON
+//!   summary on stdout. With `--out-dir`, it also writes the raw per-batch nanoseconds to
+//!   `<provider>-<window>-<batch>-<arm>.csv`; without it, no file is written.
+//! - `provider_dispatch selftest`: checks the statistics functions against known values; exits non-zero on a
+//!   mismatch.
+//!
+//! **Cells.** One per (provider ∈ {null, aes, lz4}) × (window ∈ {4 KiB, 64 KiB, 1 MiB}) × (batch ∈ {1, 16, 256}).
+//! - The providers are `support/providers.rs`. null is the dispatch probe; aes is CP-011's AES-256-GCM seal; lz4 is
+//!   CP-010's LZ4 block encode.
+//! - A cell whose buffers the free memory cannot hold is "not run", with the reason, never 0.
+//! - Each cell's arms are interleaved batch by batch, so builder drift lands on every arm alike.
+//! - A 10 % warm-up is discarded.
+//!
+//! **Arms.**
+//! - `static`: `<P as CAbiProvider>::submit` on the caller's slices, the same provider code with no C ABI between.
+//! - `copy`: only the staging `CAbiModule::run_batch` does around the call (inputs copied in, zeroed outputs
+//!   allocated, outputs copied back), so the copy time is reported apart from the call time.
+//! - `cdylib`: `CAbiModule::run_batch` on the fixture library (hash, dlopen, table, submit, poll).
+//! - `cdylib_spin`: the built-in falsification arm, only at null / 4 KiB / batch 1. It is the cdylib arm plus a 1 µs
+//!   busy-wait, which must show as +1 µs ± 20 % at p50.
+//!
+//! **Reported** per cell: each arm's percentiles with 95 % bootstrap CIs, and two derived statistics with bootstrap
+//! CIs of the statistic itself:
+//! - `call_overhead = p50(cdylib) − p50(static) − p50(copy)`;
+//! - `ratio = (p50(cdylib) − p50(static)) / p50(static)`, the M7 / SEAM-16 §3.19.3 quantity, whose 2 % threshold is
+//!   at 1 MiB records.
+//!
+//! aes and lz4 also report MB/s.
+//!
+//! **Correctness, against an independent oracle, before and after timing.**
+//! - aes: every output window is opened with aws-lc-rs directly, using a nonce this harness computes itself.
+//! - lz4: every window round-trips through CP-010's decoder.
+//! - null: `out_len` 0 and untouched outputs.
+//! - In every case the static and cdylib outputs must be byte-identical.
+//! - The cdylib `op_id` is the module's own counter, so the check batch is a fresh module's first call (op_id 1), and
+//!   the check after timing uses 1 + the number of calls it served.
+//!
+//! **Harness health.** `performance_outcome` is `NoData`, and no number is a measurement, on any of:
+//! - a debug build;
+//! - a failed statistics self-test before or after the run;
+//! - an undetected spin;
+//! - a missing fixture, or one older than a source in its dep-info;
+//! - a load failure, a fail-stop or a provider error;
+//! - a correctness mismatch.
+#![forbid(unsafe_code)]
+#![allow(clippy::print_stdout, clippy::print_stderr)] // test tooling reports on stdout and stderr (SEAM-01 §3.11)
+
+#[path = "support/providers.rs"]
+mod providers;
+#[path = "support/stats.rs"]
+mod stats;
+
+use std::collections::BTreeMap;
+use std::fmt::Write as _;
+use std::fs::File;
+use std::hint::black_box;
+use std::path::{Path, PathBuf};
+use std::process::ExitCode;
+use std::time::{Duration, Instant};
+
+use aws_lc_rs::aead::{AES_256_GCM, Aad, LessSafeKey, Nonce, UnboundKey};
+use aws_lc_rs::digest::{SHA256, digest};
+use nv_stx_cp_010_compression::{Lz4Form, SoftwareCodec};
+use nv_stx_cp_011_crypto_at_rest::TAG_LEN;
+use nv_stx_extension::providers::cabi::CAbiModule;
+use nv_stx_provider_abi::{CAbiProvider, Submitted};
+use providers::{AAD, KEY, LZ4_PREFIX, out_window};
+use stats::{Arm, nanos};
+
+const WINDOWS: [usize; 3] = [4 << 10, 64 << 10, 1 << 20];
+const BATCHES: [usize; 3] = [1, 16, 256];
+/// About this many bytes per arm per cell, between `MIN_BATCHES` and `--max-batches` batches.
+const BYTES_PER_ARM: usize = 64 << 20;
+const MIN_BATCHES: usize = 50;
+const SPIN: Duration = Duration::from_micros(1);
+const SEED: u64 = 0x5EED_0046;
+const BATCH_TIMEOUT: Duration = Duration::from_secs(30);
+/// SEAM-16 §3.19.3 / OD-EXT-03: the cdylib overhead threshold at 1 MiB records, in percent.
+const THRESHOLD_PCT: f64 = 2.0;
+
+fn main() -> ExitCode {
+    let args: Vec<String> = std::env::args().skip(1).collect();
+    match args.first().map(String::as_str) {
+        Some("run") => match Options::parse(&args[1..]) {
+            Ok(o) => run(&o),
+            Err(e) => usage(&e),
+        },
+        Some("selftest") => stats::selftest(),
+        _ => usage("missing subcommand"),
+    }
+}
+
+fn usage(e: &str) -> ExitCode {
+    eprintln!(
+        "provider_dispatch: {e}\nusage: provider_dispatch run [--max-batches N] [--providers null,aes,lz4] \
+         [--rev REV] [--out-dir DIR] | selftest"
+    );
+    ExitCode::from(2)
+}
+
+struct Options {
+    max_batches: usize,
+    providers: Vec<String>,
+    rev: String,
+    out_dir: Option<PathBuf>,
+}
+
+impl Options {
+    fn parse(a: &[String]) -> Result<Options, String> {
+        let mut o = Options {
+            max_batches: 2_000,
+            providers: vec!["null".into(), "aes".into(), "lz4".into()],
+            rev: "unknown".into(),
+            out_dir: None,
+        };
+        let mut it = a.iter();
+        while let Some(flag) = it.next() {
+            let v = it.next().ok_or(format!("{flag} needs a value"))?;
+            match flag.as_str() {
+                "--max-batches" => o.max_batches = v.parse().map_err(|_| format!("bad {flag}"))?,
+                "--providers" => o.providers = v.split(',').map(str::to_owned).collect(),
+                "--rev" => o.rev = v.clone(),
+                "--out-dir" => o.out_dir = Some(PathBuf::from(v)),
+                _ => return Err(format!("unknown option {flag}")),
+            }
+        }
+        if o.max_batches < MIN_BATCHES {
+            return Err(format!("need --max-batches >= {MIN_BATCHES}"));
+        }
+        if let Some(p) = o
+            .providers
+            .iter()
+            .find(|p| !["null", "aes", "lz4"].contains(&p.as_str()))
+        {
+            return Err(format!("unknown provider {p}"));
+        }
+        if o.rev.contains('"') || o.rev.contains('\\') {
+            return Err("--rev must not contain a quote or a backslash".into());
+        }
+        Ok(o)
+    }
+}
+
+/// `<target>/<profile>/examples/lib<name>.so` beside this binary, checked against cargo's dep-info: the library must
+/// not be older than any source it was built from (the rule of `nv-stx-extension`'s `ct_ext_93_cabi_module.rs`). An
+/// `Err` is NO DATA.
+fn fixture(name: &str) -> Result<PathBuf, String> {
+    let me = std::env::current_exe().map_err(|e| format!("current_exe: {e}"))?;
+    let dir = me.parent().ok_or("current_exe has no parent")?;
+    let so = dir.join(format!("lib{name}.so"));
+    if !so.is_file() {
+        return Err(format!(
+            "{} is missing; build with `cargo build --release -p nv-stx-scenarios --examples`",
+            so.display()
+        ));
+    }
+    let dep_info = [
+        dir.join(format!("lib{name}.d")),
+        dir.join(format!("{name}.d")),
+    ]
+    .into_iter()
+    .find(|p| p.is_file())
+    .ok_or(format!("no cargo dep-info beside {}", so.display()))?;
+    let text =
+        std::fs::read_to_string(&dep_info).map_err(|e| format!("{}: {e}", dep_info.display()))?;
+    let joined = text.replace("\\\n", " ");
+    let rule = joined
+        .lines()
+        .find(|l| !l.trim().is_empty())
+        .ok_or("empty dep-info")?;
+    let (_, deps) = rule.split_once(": ").ok_or("dep-info has no rule")?;
+    let mtime = |p: &Path| {
+        std::fs::metadata(p)
+            .and_then(|m| m.modified())
+            .map_err(|e| format!("{}: {e}", p.display()))
+    };
+    let built = mtime(&so)?;
+    let mut listed = 0;
+    for src in deps.split_whitespace().filter(|s| s.ends_with(".rs")) {
+        if mtime(Path::new(src))? > built {
+            return Err(format!(
+                "{} is older than {src}; rebuild the examples",
+                so.display()
+            ));
+        }
+        listed += 1;
+    }
+    if listed < 2 {
+        return Err(format!("the dep-info of {name} lists {listed} sources"));
+    }
+    Ok(so)
+}
+
+/// Loads a fixture the way a host admits one: the digest is the file's own sha256. Returns the module and that
+/// digest in hex.
+fn load(name: &str) -> Result<(CAbiModule, String), String> {
+    let so = fixture(name)?;
+    let bytes = std::fs::read(&so).map_err(|e| format!("{}: {e}", so.display()))?;
+    let d = digest(&SHA256, &bytes);
+    let mut admitted = [0u8; 32];
+    admitted.copy_from_slice(d.as_ref());
+    let file = File::open(&so).map_err(|e| format!("{}: {e}", so.display()))?;
+    let module =
+        CAbiModule::load(&file, &admitted, &[]).map_err(|e| format!("load {name}: {e}"))?;
+    let hex = admitted.iter().fold(String::new(), |mut s, b| {
+        let _ = write!(s, "{b:02x}");
+        s
+    });
+    Ok((module, hex))
+}
+
+/// provider_cost's compressible corpus (D36): words of the object model, chosen by a seeded xorshift.
+fn compressible(len: usize, seed: u64) -> Vec<u8> {
+    let words: [&[u8]; 8] = [
+        b"bucket ",
+        b"object ",
+        b"manifest ",
+        b"replica ",
+        b"stripe ",
+        b"tenant ",
+        b"namespace ",
+        b"record ",
+    ];
+    let mut rng = stats::XorShift::new(seed | 1);
+    let mut out = Vec::with_capacity(len + 16);
+    while out.len() < len {
+        out.extend_from_slice(words[(rng.next() >> 32) as usize % 8]);
+    }
+    out.truncate(len);
+    out
+}
+
+/// The oracle: whether `outs` (with `out_len`) is what the provider must produce for `inputs` at `op_id`, checked
+/// by code that is not the provider's: aws-lc-rs's own AEAD open with a nonce built here, CP-010's decoder, zeros.
+fn verify(
+    prov: &str,
+    op_id: u64,
+    inputs: &[Vec<u8>],
+    outs: &[Vec<u8>],
+    out_len: u32,
+) -> Result<(), String> {
+    let mut expected_len = 0usize;
+    for (i, (input, out)) in inputs.iter().zip(outs).enumerate() {
+        let n = input.len();
+        match prov {
+            "null" => {
+                if out.iter().any(|b| *b != 0) {
+                    return Err(format!("null: output window {i} was written"));
+                }
+            }
+            "aes" => {
+                // the nonce layout, built here and not by provider code: op_id BE, then the window index BE
+                let mut nonce = [0u8; 12];
+                nonce[..8].copy_from_slice(&op_id.to_be_bytes());
+                let idx = u32::try_from(i).map_err(|_| "window index over u32")?;
+                nonce[8..].copy_from_slice(&idx.to_be_bytes());
+                let key = UnboundKey::new(&AES_256_GCM, &KEY).map_err(|_| "aes: key")?;
+                let key = LessSafeKey::new(key);
+                let mut buf = out[..n].to_vec();
+                let tag = &out[n..n + TAG_LEN];
+                key.open_in_place_separate_tag(
+                    Nonce::assume_unique_for_key(nonce),
+                    Aad::from(AAD),
+                    tag,
+                    &mut buf,
+                )
+                .map_err(|_| format!("aes: window {i} does not authenticate at op_id {op_id}"))?;
+                if buf != *input {
+                    return Err(format!("aes: window {i} opens to other bytes"));
+                }
+                expected_len += n + TAG_LEN;
+            }
+            _ => {
+                let mut p = [0u8; LZ4_PREFIX];
+                p.copy_from_slice(&out[..LZ4_PREFIX]);
+                let len = u32::from_le_bytes(p) as usize;
+                let body = &out[LZ4_PREFIX..];
+                if len == 0 {
+                    if body[..n] != input[..] {
+                        return Err(format!("lz4: raw window {i} differs from its input"));
+                    }
+                    expected_len += LZ4_PREFIX + n;
+                } else {
+                    if len > body.len() {
+                        return Err(format!("lz4: window {i} claims {len} bytes"));
+                    }
+                    let mut buf = vec![0u8; n];
+                    SoftwareCodec
+                        .decode_into(Lz4Form::Block, &body[..len], &mut buf)
+                        .map_err(|e| format!("lz4: window {i} does not decode: {e:?}"))?;
+                    if buf != *input {
+                        return Err(format!("lz4: window {i} decodes to other bytes"));
+                    }
+                    expected_len += LZ4_PREFIX + len;
+                }
+            }
+        }
+    }
+    if out_len as usize != expected_len {
+        return Err(format!(
+            "{prov}: out_len {out_len}, expected {expected_len}"
+        ));
+    }
+    Ok(())
+}
+
+fn zero(outs: &mut [Vec<u8>]) {
+    for o in outs {
+        o.fill(0);
+    }
+}
+
+fn static_batch<P: CAbiProvider>(
+    p: &P,
+    op_id: u64,
+    inputs: &[Vec<u8>],
+    outs: &mut [Vec<u8>],
+) -> Result<u32, String> {
+    let ins: Vec<&[u8]> = inputs.iter().map(Vec::as_slice).collect();
+    let mut os: Vec<&mut [u8]> = outs.iter_mut().map(Vec::as_mut_slice).collect();
+    match p.submit(op_id, &ins, &mut os) {
+        Ok(Submitted::Completed { status: 0, out_len }) => Ok(out_len),
+        other => Err(format!("static submit: {other:?}")),
+    }
+}
+
+fn cdylib_batch(
+    m: &mut CAbiModule,
+    inputs: &[Vec<u8>],
+    outs: &mut [Vec<u8>],
+) -> Result<u32, String> {
+    let ins: Vec<&[u8]> = inputs.iter().map(Vec::as_slice).collect();
+    let mut os: Vec<&mut [u8]> = outs.iter_mut().map(Vec::as_mut_slice).collect();
+    m.run_batch(&ins, &mut os, BATCH_TIMEOUT)
+        .map_err(|e| format!("run_batch: {e}"))
+}
+
+/// The correctness gate: the static arm and the module's next call, both at `op_id`, each through the oracle, and
+/// byte-identical to each other.
+fn check<P: CAbiProvider>(
+    prov: &str,
+    p: &P,
+    m: &mut CAbiModule,
+    op_id: u64,
+    inputs: &[Vec<u8>],
+    outs_s: &mut [Vec<u8>],
+    outs_c: &mut [Vec<u8>],
+) -> Result<(), String> {
+    zero(outs_s);
+    zero(outs_c);
+    let ls = static_batch(p, op_id, inputs, outs_s)?;
+    let lc = cdylib_batch(m, inputs, outs_c)?;
+    verify(prov, op_id, inputs, outs_s, ls).map_err(|e| format!("static arm: {e}"))?;
+    verify(prov, op_id, inputs, outs_c, lc).map_err(|e| format!("cdylib arm: {e}"))?;
+    if ls != lc || outs_s != outs_c {
+        return Err(format!("{prov}: the static and cdylib outputs differ"));
+    }
+    Ok(())
+}
+
+fn mem_available() -> Option<usize> {
+    let m = std::fs::read_to_string("/proc/meminfo").ok()?;
+    let kb: usize = m
+        .lines()
+        .find_map(|l| l.strip_prefix("MemAvailable:"))?
+        .trim()
+        .trim_end_matches("kB")
+        .trim()
+        .parse()
+        .ok()?;
+    kb.checked_mul(1024)
+}
+
+struct Cell {
+    json: String,
+    issues: Vec<String>,
+    spin: Option<(f64, f64)>,
+}
+
+#[allow(clippy::too_many_lines)] // one cell's whole protocol, kept in order so it reads top to bottom
+fn cell<P: CAbiProvider>(
+    prov: &str,
+    window: usize,
+    batch: usize,
+    o: &Options,
+    clock: f64,
+    shas: &mut BTreeMap<String, String>,
+) -> Cell {
+    let head = format!("\"provider\":\"{prov}\",\"window\":{window},\"batch\":{batch}");
+    let bytes = window * batch;
+    let out_w = out_window(prov, window);
+    // inputs, two output sets, run_batch's staged copies and the copy arm's: about 5x the batch, plus a margin
+    let need = bytes * 3 + out_w * batch * 3 + (64 << 20);
+    if let Some(avail) = mem_available()
+        && avail < need
+    {
+        return Cell {
+            json: format!(
+                "{{{head},\"not_run\":\"needs about {need} bytes, MemAvailable {avail}\"}}"
+            ),
+            issues: Vec::new(),
+            spin: None,
+        };
+    }
+    let fail = |issues: Vec<String>| Cell {
+        json: format!("{{{head},\"no_data\":{:?}}}", issues.join("; ")),
+        issues,
+        spin: None,
+    };
+    let fixture_name = format!("cabi_fixture_{prov}");
+    let (mut module, sha) = match load(&fixture_name) {
+        Ok(v) => v,
+        Err(e) => return fail(vec![e]),
+    };
+    shas.insert(fixture_name, sha);
+    let Ok(p) = P::init(&[]) else {
+        return fail(vec![format!("{prov}: static init refused")]);
+    };
+    let inputs: Vec<Vec<u8>> = (0..batch)
+        .map(|i| compressible(window, SEED.wrapping_add(i as u64)))
+        .collect();
+    let mut outs_s = vec![vec![0u8; out_w]; batch];
+    let mut outs_c = vec![vec![0u8; out_w]; batch];
+
+    // before timing: a fresh module's first call has op_id 1
+    if let Err(e) = check(prov, &p, &mut module, 1, &inputs, &mut outs_s, &mut outs_c) {
+        return fail(vec![format!("correctness before timing: {e}")]);
+    }
+    let mut calls: u64 = 1;
+
+    let n = (BYTES_PER_ARM / bytes.max(1)).clamp(MIN_BATCHES, o.max_batches);
+    let warm = n / 10;
+    let with_spin = prov == "null" && window == WINDOWS[0] && batch == 1;
+    let (mut ts, mut tc, mut td, mut tp) = (
+        Vec::with_capacity(n),
+        Vec::with_capacity(n),
+        Vec::with_capacity(n),
+        Vec::new(),
+    );
+    let per = |t0: Instant| (nanos(t0.elapsed()) - clock).max(0.0);
+    let mut issues = Vec::new();
+    for k in 0..warm + n {
+        let keep = k >= warm;
+        // static
+        let ins: Vec<&[u8]> = inputs.iter().map(Vec::as_slice).collect();
+        let mut os: Vec<&mut [u8]> = outs_s.iter_mut().map(Vec::as_mut_slice).collect();
+        let t0 = Instant::now();
+        let r = p.submit(2 + k as u64, &ins, &mut os);
+        let t = per(t0);
+        if !matches!(r, Ok(Submitted::Completed { status: 0, .. })) {
+            issues.push(format!("static submit during timing: {r:?}"));
+            break;
+        }
+        black_box(&os);
+        if keep {
+            ts.push(t);
+        }
+        // copy: what run_batch does around the call
+        let t0 = Instant::now();
+        let staged_in: Vec<Vec<u8>> = inputs.iter().map(|s| s.to_vec()).collect();
+        let staged_out: Vec<Vec<u8>> = outs_c.iter().map(|s| vec![0u8; s.len()]).collect();
+        black_box(&staged_in);
+        for (d, s) in outs_c.iter_mut().zip(&staged_out) {
+            d.copy_from_slice(s);
+        }
+        let t = per(t0);
+        drop(staged_in);
+        if keep {
+            tc.push(t);
+        }
+        // cdylib
+        let ins: Vec<&[u8]> = inputs.iter().map(Vec::as_slice).collect();
+        let mut os: Vec<&mut [u8]> = outs_c.iter_mut().map(Vec::as_mut_slice).collect();
+        let t0 = Instant::now();
+        let r = module.run_batch(&ins, &mut os, BATCH_TIMEOUT);
+        let t = per(t0);
+        calls += 1;
+        if let Err(e) = r {
+            issues.push(format!("run_batch during timing: {e}"));
+            break;
+        }
+        if keep {
+            td.push(t);
+        }
+        // the falsification arm: the cdylib call plus a 1 µs spin
+        if with_spin {
+            let t0 = Instant::now();
+            let r = module.run_batch(&ins, &mut os, BATCH_TIMEOUT);
+            stats::spin(SPIN);
+            let t = per(t0);
+            calls += 1;
+            if let Err(e) = r {
+                issues.push(format!("run_batch (spin arm) during timing: {e}"));
+                break;
+            }
+            if keep {
+                tp.push(t);
+            }
+        }
+    }
+    if module.is_fail_stopped() {
+        issues.push("the module fail-stopped".into());
+    }
+    if issues.is_empty()
+        && let Err(e) = check(
+            prov,
+            &p,
+            &mut module,
+            1 + calls,
+            &inputs,
+            &mut outs_s,
+            &mut outs_c,
+        )
+    {
+        issues.push(format!("correctness after timing: {e}"));
+    }
+    if !issues.is_empty() {
+        return fail(issues);
+    }
+
+    let seed =
+        SEED ^ ((window as u64) << 16) ^ (batch as u64) ^ (u64::from(prov.as_bytes()[0]) << 40);
+    let (s, c, d) = (
+        Arm::new(ts, seed),
+        Arm::new(tc, seed ^ 1),
+        Arm::new(td, seed ^ 2),
+    );
+    let der = stats::derived(
+        &s.samples,
+        &c.samples,
+        &d.samples,
+        stats::BOOTSTRAP_RESAMPLES,
+        seed ^ 3,
+    );
+    let call_verdict = if der.call_ci.0 > 0.0 || der.call_ci.1 < 0.0 {
+        "distinct"
+    } else {
+        "inconclusive"
+    };
+    let mut j = String::new();
+    let _ = write!(
+        j,
+        "{{{head},\"batches\":{n},\"warmup_batches\":{warm},\"out_window\":{out_w},\
+         \"arms\":{{\"static\":{},\"copy\":{},\"cdylib\":{}}},\
+         \"call_overhead_ns\":{{\"p50_difference\":{:.1},\"ci\":[{:.1},{:.1}],\"verdict_vs_zero\":\"{call_verdict}\"}},\
+         \"copy_p50_ns\":{:.1}",
+        s.json(),
+        c.json(),
+        d.json(),
+        der.call,
+        der.call_ci.0,
+        der.call_ci.1,
+        c.p50,
+    );
+    if prov != "null" {
+        let mbps = |p50: f64| {
+            if p50 > 0.0 {
+                bytes as f64 / p50 * 1000.0
+            } else {
+                f64::NAN
+            }
+        };
+        let _ = write!(
+            j,
+            ",\"ratio_cdylib_vs_static\":{{\"p50\":{:.5},\"ci\":[{:.5},{:.5}]{}}},\
+             \"mb_per_s\":{{\"static\":{:.1},\"cdylib\":{:.1}}}",
+            der.ratio,
+            der.ratio_ci.0,
+            der.ratio_ci.1,
+            if window == 1 << 20 {
+                format!(
+                    ",\"threshold_pct\":{THRESHOLD_PCT},\"note\":\"builder evidence; does not decide OD-EXT-03\""
+                )
+            } else {
+                String::new()
+            },
+            mbps(s.p50),
+            mbps(d.p50),
+        );
+    }
+    let spin = if with_spin {
+        let sp = Arm::new(tp.clone(), seed ^ 4);
+        let _ = write!(j, ",\"cdylib_spin_1us\":{}", sp.json());
+        Some((sp.p50, d.p50))
+    } else {
+        None
+    };
+    j.push('}');
+
+    if let Some(dir) = &o.out_dir {
+        for (arm, v) in [
+            ("static", &s.samples),
+            ("copy", &c.samples),
+            ("cdylib", &d.samples),
+            ("cdylib_spin", &tp),
+        ] {
+            if v.is_empty() {
+                continue;
+            }
+            let body = v.iter().fold(String::new(), |mut acc, x| {
+                let _ = writeln!(acc, "{x:.1}");
+                acc
+            });
+            let path = dir.join(format!("{prov}-{window}-{batch}-{arm}.csv"));
+            if let Err(e) = std::fs::write(&path, body) {
+                return fail(vec![format!("{}: {e}", path.display())]);
+            }
+        }
+    }
+    Cell {
+        json: j,
+        issues: Vec::new(),
+        spin,
+    }
+}
+
+fn run(o: &Options) -> ExitCode {
+    let debug = cfg!(debug_assertions);
+    let (pre_ok, pre_a, pre_b) = stats::self_test();
+    let clock = stats::clock_pair_ns();
+    let mut shas = BTreeMap::new();
+    let mut cells = Vec::new();
+    let mut issues = Vec::new();
+    let mut spin = None;
+    for prov in &o.providers {
+        for &window in &WINDOWS {
+            for &batch in &BATCHES {
+                let c = match prov.as_str() {
+                    "null" => cell::<providers::Null>(prov, window, batch, o, clock, &mut shas),
+                    "aes" => cell::<providers::Aes>(prov, window, batch, o, clock, &mut shas),
+                    _ => cell::<providers::Lz4>(prov, window, batch, o, clock, &mut shas),
+                };
+                issues.extend(
+                    c.issues
+                        .iter()
+                        .map(|i| format!("{prov}/{window}/{batch}: {i}")),
+                );
+                spin = spin.or(c.spin);
+                cells.push(c.json);
+            }
+        }
+    }
+    let (post_ok, post_a, post_b) = stats::self_test();
+    let spin_ns = nanos(SPIN);
+    let (detected, shift) = match spin {
+        Some((with, without)) => {
+            let shift = with - without;
+            ((shift - spin_ns).abs() <= 0.2 * spin_ns, shift)
+        }
+        None => (false, f64::NAN),
+    };
+    let outcome = if debug || !pre_ok || !post_ok || !detected || !issues.is_empty() {
+        "NoData"
+    } else {
+        "Measured"
+    };
+    let fixtures = shas
+        .iter()
+        .map(|(k, v)| format!("\"{k}\":\"{v}\""))
+        .collect::<Vec<_>>()
+        .join(",");
+    let mut j = String::new();
+    let _ = write!(
+        j,
+        "{{\"schema\":\"nv-stx.wp-m0-15.provider-dispatch.v0\",\"quantity\":\"CT-EXT-46 per-batch dispatch, static vs cdylib\",\
+         \"evidence\":\"builder evidence, not card evidence\",\"build\":\"{}\",\"rev\":\"{}\",\"fixtures_sha256\":{{{fixtures}}},\
+         \"clock_pair_ns\":{clock:.1},\
+         \"self_test\":{{\"pre\":{{\"ok\":{pre_ok},\"a_ns\":{pre_a:.0},\"b_ns\":{pre_b:.0}}},\
+         \"post\":{{\"ok\":{post_ok},\"a_ns\":{post_a:.0},\"b_ns\":{post_b:.0}}}}},\
+         \"falsification\":{{\"arm\":\"null/4096/1 cdylib + 1 us spin\",\"spin_ns\":{spin_ns:.0},\"p50_shift_ns\":{shift:.1},\"detected\":{detected}}},\
+         \"issues\":{:?},\"cpu_pinning\":\"not set by the harness\",\"cells\":[{}],\"performance_outcome\":\"{outcome}\"}}",
+        if debug { "debug" } else { "release" },
+        o.rev,
+        issues,
+        cells.join(","),
+    );
+    println!("{j}");
+    ExitCode::SUCCESS
+}

@@ -28,6 +28,13 @@ aws-lc-rs                    = { workspace = true }
 nv-stx-cp-010-compression    = { path = "../../providers/cp-010-compression" }
 nv-stx-cp-011-crypto-at-rest = { path = "../../providers/cp-011-crypto-at-rest" }
 nv-stx-cp-012-ec             = { path = "../../providers/cp-012-ec" }
+# the CT-EXT-46 builder measurement (examples/provider_dispatch.rs; S0.15 PR-3): the provisional provider C ABI shim
+# that the cdylib fixtures export through, and the loader behind its non-default `cabi-prototype` feature (SEAM-16
+# 0.19 §3.19.4). This crate is no [artifacts] package, so check-layers' CT-EXT-95 still holds; the same edges on
+# nv-stx-extension would have named aws-lc-rs and the providers there (SEAM-01 §3.14), which the XO ruled out (option
+# (b), 3 November 2026).
+nv-stx-extension             = { workspace = true, features = ["cabi-prototype"] }
+nv-stx-provider-abi          = { workspace = true }
 # the test-only counting allocator (SEAM-01 0.18, CT-WS-56): `tests/d36_provider_alloc.rs` installs it as that test
 # binary's #[global_allocator] to prove the provider-hook body path allocates nothing (D36)
 nv-stx-alloc-count           = { workspace = true }
@@ -51,6 +58,21 @@ test = true
 [[example]]
 name = "s3drv"
 test = true
+
+# CT-EXT-46 off card (S0.15 PR-3; builder evidence, never card evidence): `provider_dispatch` times one batch through a
+# provider called statically against the same provider loaded as a cdylib by `CAbiModule`. The three fixtures export
+# the providers of examples/support/providers.rs through `export_provider!`; test tooling, never packaged.
+[[example]]
+name = "cabi_fixture_null"
+crate-type = ["cdylib"]
+
+[[example]]
+name = "cabi_fixture_aes"
+crate-type = ["cdylib"]
+
+[[example]]
+name = "cabi_fixture_lz4"
+crate-type = ["cdylib"]
 
 [lints]
 workspace = true
