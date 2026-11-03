@@ -110,8 +110,9 @@ crates/
   nv-stx-backup/            SEAM-24  RecoveryProvider, CheckpointProposal, backup manifest schema (L2) (proposed here)
   nv-stx-platform/          SEAM-26  SoftwareIntegrationDescriptor, ownership registry, NVIDIA adapter traits (L2) (proposed here)
   nv-stx-provider-sdk/      SEAM-16  published facade for privileged providers + deterministic doubles (L2) (proposed here)
-  nv-stx-provider-abi/      SEAM-16  generated C ABI export shim for `cdylib` providers; exists only if OD-WS-04 /
-                                     OD-EXT-03 selects `cdylib` (L2) (proposed by SEAM-16 OD-EXT-03)
+  nv-stx-provider-abi/      SEAM-16  generated C ABI export shim for `cdylib` providers (L2; proposed by SEAM-16
+                                     OD-EXT-03); provisional since 0.45 for the CT-EXT-46 prototype, removed if OD-WS-04 /
+                                     OD-EXT-03 selects static
   nv-stx-nvidia-sys/        SEAM-10  checked-in raw bindings and runtime loader for native/nvidia-shim (L2n)
   nv-stx-nvidia/            SEAM-10  safe wrappers, capability discovery (L2n)
   nv-stx-fabric-sys/        SEAM-10  checked-in raw bindings and runtime loader for native/fabric-shim (L2n) (0.16)
@@ -159,7 +160,7 @@ Rationale for the additions [PROPOSED]:
 | `nv-stx-plugin-sdk-macros` | Rust requires proc macros in their own crate; `#[hook("put.admit")]` is the documented authoring shape (MKT §11 L555-L570) |
 | `nv-stx-provider-sdk` | The architecture requires a companion provider SDK with typed interfaces, default implementations and deterministic doubles (MKT §9 L418) |
 | `nv-stx-secret-mem` (conditional) | SEAM-15 OD-KEY-07 (b): the `nv-stx-kms-client` locked key arena needs `mlock`/`madvise`, and one reviewed implementation should serve both `nv-stx-kms-client` and `nv-stx-kms-core`, so the client stays `forbid` and `nv-stx-kms-core::secret_memory` moves into this crate. Created only if OD-KEY-07 (b) is confirmed |
-| `nv-stx-provider-abi` (conditional) | Independently loaded providers need an explicitly versioned C ABI with no unwind across it (MVP §4 L292, L304; MKT §5 L184); SEAM-16 OD-EXT-03 proposes a generated export shim so provider authors write no `unsafe`. Created only if `cdylib` is selected |
+| `nv-stx-provider-abi` (provisional, 0.45) | Independently loaded providers need an explicitly versioned C ABI with no unwind across it (MVP §4 L292, L304; MKT §5 L184); SEAM-16 OD-EXT-03 proposes a generated export shim so provider authors write no `unsafe`. Since 0.45 it exists provisionally for the CT-EXT-46 cdylib-vs-static prototype (WP-M0-15 F46; D20), with `nv-stx-extension::providers::cabi` compiled only under that crate's non-default `cabi-prototype` feature, which no artifact enables (`check-layers`, SEAM-16 CT-EXT-95). Both are removed if OD-WS-04 / OD-EXT-03 selects static |
 | `nv-stx-runtime` | Six service binaries need one panic policy, runtime builder, signal and readiness handling (§3.12); divergence would break the fail-stop rules |
 | `nv-stx-backup`, `nv-stx-billing`, `nv-stx-platform` | Homes for the contracts of SEAM-24, SEAM-25 and SEAM-26, which were added to the catalogue after brief section 4 (OD-WS-08) |
 | `providers/authn-reference/` | M1 requires one real developer reference `AuthenticationProvider` integration (CPD §2 L91), and the provider family needs no new mandatory CP identifier (CPD §2 L83) |
@@ -205,7 +206,7 @@ carry their own [ARCH] citations in §3.3, §3.10 and §3.15.
 | nv-stx-backup | lib | L2 | SEAM-24 | forbid | portable | backup |
 | nv-stx-platform | lib | L2 | SEAM-26 | forbid | portable | framework |
 | nv-stx-provider-sdk | lib (facade) | L2 | SEAM-16 | forbid | portable | framework |
-| nv-stx-provider-abi (conditional, OD-WS-04) | lib (generated export shim) | L2 | SEAM-16 | native (generated shims only) | portable | framework |
+| nv-stx-provider-abi (provisional since 0.45, OD-WS-04) | lib (generated export shim) | L2 | SEAM-16 | native (generated shims only) | portable | framework |
 | nv-stx-nvidia-sys | lib (checked-in bindgen output and loader; no `links`, no vendor headers needed to build, SEAM-10 OD-FFI-18) | L2n | SEAM-10 | native | portable build; loads the shim only on a card, reports unavailable elsewhere | storage-transport |
 | nv-stx-nvidia | lib | L2n | SEAM-10 | restricted(`ffi`) | portable build; capabilities unavailable off card | storage-transport |
 | nv-stx-fabric-sys | lib (checked-in bindings and loader for `native/fabric-shim`; no `build.rs`, no `links`; SEAM-10 §3.24) | L2n | SEAM-10 | native | portable build; loads the fabric shim only when its provider activates | storage-transport |
@@ -835,8 +836,9 @@ crate = [
   { name = "nv-stx-fabric-sys",    policy = "native",     modules = ["*"],              owner-seam = "SEAM-10", qualification = "CT-FFI-37" },
   { name = "nv-stx-fabric",        policy = "restricted", modules = ["ffi"],            owner-seam = "SEAM-10", qualification = "CT-FFI-37" },
   { name = "nv-stx-transport",     policy = "restricted", modules = ["buffer::raw"],    owner-seam = "SEAM-09", qualification = "CT-TR-*" },
-  # linked into nv-stx-storage (feature full) and nv-stx-lb (feature gate, SEAM-16 OD-EXT-04):
-  { name = "nv-stx-extension",     policy = "restricted", modules = ["sandbox::spawn"], owner-seam = "SEAM-16", qualification = "CT-EXT-*" },
+  # linked into nv-stx-storage (feature full) and nv-stx-lb (feature gate, SEAM-16 OD-EXT-04); `providers::cabi` is
+  # provisional (0.45) and compiled only under the non-default feature `cabi-prototype`, which no artifact enables:
+  { name = "nv-stx-extension",     policy = "restricted", modules = ["sandbox::spawn", "providers::cabi"], owner-seam = "SEAM-16", qualification = "CT-EXT-*" },
   # removed when SEAM-15 OD-KEY-07 (b) moves secret_memory into nv-stx-secret-mem:
   { name = "nv-stx-kms-core",      policy = "restricted", modules = ["secret_memory"],  owner-seam = "SEAM-22", qualification = "CT-KMS-*" },
   # only if SEAM-15 OD-KEY-07 (b) is confirmed; nv-stx-kms-client itself stays forbid:
@@ -844,8 +846,8 @@ crate = [
   { name = "nv-stx-plugin-sdk-rt", policy = "native",     modules = ["generated"],      owner-seam = "SEAM-16", qualification = "CT-EXT-*" },
   # the single `unsafe impl RegistrableMemory` (SEAM-10 §3.1, §3.15):
   { name = "nv-stx-cp-015-nvidia-transport", policy = "restricted", modules = ["native_mem"], owner-seam = "SEAM-10", qualification = "CT-FFI-*" },
-  # only if OD-WS-04 / OD-EXT-03 selects cdylib:
-  { name = "nv-stx-provider-abi",  policy = "native",     modules = ["generated"],      owner-seam = "SEAM-16", qualification = "CT-EXT-*" },
+  # provisional since 0.45 (the CT-EXT-46 prototype); removed if OD-WS-04 / OD-EXT-03 selects static:
+  { name = "nv-stx-provider-abi",  policy = "native",     modules = ["generated"],      owner-seam = "SEAM-16", qualification = "CT-EXT-93" },
   # (0.18) the test-only counting allocator, a single-purpose crate: T layer, dev-dependency only, never in a
   # release graph (CT-WS-56):
   { name = "nv-stx-alloc-count",   policy = "restricted", modules = ["counting"],       owner-seam = "SEAM-01", qualification = "CT-WS-56" },
