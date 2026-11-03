@@ -9,6 +9,8 @@
 //! - `spin`: `put.admit` busy-waits 3 s before answering (a slow gate for the F82 deadline and kill tests; it spins on
 //!   `Instant`, which the vDSO serves, because a sleep syscall is outside the allowlist);
 //! - `forbidden-hook`: `put.admit` makes the forbidden `socket` call while its invocation is in flight;
+//! - `listen`: tries to open a TCP listener (`TcpListener::bind`, so `socket`, `bind`, `listen`) before serving,
+//!   the CT-EXT-54 case "no plugin can open a listener";
 //! - anything else: the normal worker.
 #![forbid(unsafe_code)]
 #![allow(clippy::panic)] // the `panic` mode is the fixture's purpose; SEAM-01 §3.11 allows panics in test code
@@ -51,6 +53,11 @@ fn main() -> ExitCode {
     if mode().as_deref() == Some("forbidden".as_ref()) {
         // the result does not matter: under the production allowlist the process never returns from `socket`
         let _ = std::net::UdpSocket::bind("127.0.0.1:0");
+    }
+    if mode().as_deref() == Some("listen".as_ref()) {
+        // CT-EXT-54: under the production allowlist the process is killed at `socket`; if a listener ever opened, the
+        // worker would still go on to serve, and the test's DENY half would fail
+        let _listener = std::net::TcpListener::bind("127.0.0.1:0");
     }
     nv_stx_plugin_sdk::run(
         "seccomp-worker",
