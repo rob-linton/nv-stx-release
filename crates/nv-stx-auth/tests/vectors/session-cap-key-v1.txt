@@ -1,0 +1,10 @@
+# SEAM-14 0.13 CT-AUZ-63 vectors, written by tools/fixture-ref/session_cap_key_ref.py (RFC 7748 §6.1 keys).
+alice-private=77076d0a7318a57d3c16c17251b26645df4c2f87ebc0992ab177fba51db92c2a
+alice-public=8520f0098930a754748b7ddcb43ef75a0dbf3a0d26381af4eba4a98eaa9b4e6a
+bob-private=5dab087e624a8a4b79e17f8b83800ee66f3bb1292618b6fd1c2f8b27ff88e0eb
+bob-public=de9edb7d7b7dc1b4d35b61c2ece435373f8343c85b78674dadfc7e146f882b4f
+initiator-nonce=000102030405060708090a0b0c0d0e0f
+acceptor-nonce=101112131415161718191a1b1c1d1e1f
+session-key-77=ee1dad88592a5b1db14c29f0af4ca357af8df8b98a4788ede56cad22d68600d5
+session-key-78=a73a02bad69e75c77f8afab09078da2b703ce313cf36e3dfd3e0b8e794d9392c
+session-key-77-swapped-nonces=798efe314d5bb85fd12f655c1be937a01971fcb3716db9f58305e114d28016da
