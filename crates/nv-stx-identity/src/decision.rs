@@ -6,6 +6,9 @@
 //! rule 2 verification (CT-ID-03, CT-ID-39).
 
 pub mod codec;
+/// The bed admission-signers file (§3.15a, 0.22): an unsigned development trust root, only in `bed-files` builds.
+#[cfg(feature = "bed-files")]
+pub mod signers;
 
 pub use codec::{
     AdmissionDecision, DecisionClaim, DecisionCommon, DecisionError, DecisionKind, DecisionMode,

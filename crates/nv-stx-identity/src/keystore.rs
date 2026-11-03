@@ -290,6 +290,90 @@ pub fn key_path(store: &FileKeyStore, name: &str) -> PathBuf {
     store.path(name)
 }
 
+/// A one-key store over a PKCS#8 P-256 document the caller has read (SEAM-13 §3.15a, 0.22): the bed's file-backed
+/// service key (`identity.files.service_key`) behind the [`ServiceKeyStore`] surface, so [`crate::peer_binding`]
+/// signs the same way in the bed as with a [`FileKeyStore`]. Only in builds with feature `bed-files` (enabled by
+/// nv-stx-lb's `bed-file-identity`), never in a production build. It answers only for its own key name, cannot
+/// generate, and zeroizes its copy of the document on drop.
+#[cfg(feature = "bed-files")]
+pub struct Pkcs8KeyStore {
+    name: String,
+    pair: EcdsaKeyPair,
+    pkcs8: Zeroizing<Vec<u8>>,
+}
+
+#[cfg(feature = "bed-files")]
+impl Pkcs8KeyStore {
+    /// Wraps the DER PKCS#8 document `pkcs8` (the caller decodes the PEM) under key name `name`.
+    ///
+    /// # Errors
+    /// [`KeyStoreError::BadName`] for a name outside `[a-z0-9-]{1,64}`; [`KeyStoreError::Malformed`] when the document
+    /// is not a P-256 PKCS#8 key.
+    pub fn new(name: &str, pkcs8: Zeroizing<Vec<u8>>) -> Result<Self, KeyStoreError> {
+        check_name(name)?;
+        let pair = EcdsaKeyPair::from_pkcs8(&ECDSA_P256_SHA256_ASN1_SIGNING, &pkcs8)
+            .map_err(|_| KeyStoreError::Malformed)?;
+        Ok(Self {
+            name: name.to_owned(),
+            pair,
+            pkcs8,
+        })
+    }
+
+    fn own(&self, name: &str) -> Result<(), KeyStoreError> {
+        if name == self.name {
+            Ok(())
+        } else {
+            Err(KeyStoreError::NotFound)
+        }
+    }
+}
+
+#[cfg(feature = "bed-files")]
+impl fmt::Debug for Pkcs8KeyStore {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        // SEAM-13 INV-ID-14: the key's name only, never its bytes
+        f.debug_struct("Pkcs8KeyStore")
+            .field("name", &self.name)
+            .finish_non_exhaustive()
+    }
+}
+
+#[cfg(feature = "bed-files")]
+impl ServiceKeyStore for Pkcs8KeyStore {
+    fn generate(&self, name: &str) -> Result<Vec<u8>, KeyStoreError> {
+        // the bed key exists before the process starts; a one-key store never creates one
+        self.own(name)?;
+        Err(KeyStoreError::Exists)
+    }
+
+    fn public_key_spki(&self, name: &str) -> Result<Vec<u8>, KeyStoreError> {
+        self.own(name)?;
+        spki(&self.pair)
+    }
+
+    fn sign(&self, name: &str, msg: &[u8]) -> Result<Vec<u8>, KeyStoreError> {
+        self.own(name)?;
+        let sig = self
+            .pair
+            .sign(&SystemRandom::new(), msg)
+            .map_err(|_| KeyStoreError::Crypto)?;
+        Ok(sig.as_ref().to_vec())
+    }
+
+    fn derive_secret(&self, name: &str, info: &[u8]) -> Result<Zeroizing<[u8; 32]>, KeyStoreError> {
+        self.own(name)?;
+        let prk = Salt::new(HKDF_SHA256, DERIVE_SALT_V1).extract(&self.pkcs8);
+        let info = [info];
+        let okm = prk
+            .expand(&info, Len32)
+            .map_err(|_| KeyStoreError::Crypto)?;
+        let mut out = Zeroizing::new([0u8; 32]);
+        okm.fill(&mut out[..]).map_err(|_| KeyStoreError::Crypto)?;
+        Ok(out)
+    }
+}
+
 /// The store directory.
 impl AsRef<Path> for FileKeyStore {
     fn as_ref(&self) -> &Path {

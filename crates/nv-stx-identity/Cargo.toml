@@ -12,6 +12,10 @@ endpoint = []
 collect-bf3 = []
 verify-bf3 = ["verifier"]   # the BF3 parser implements attest::EvidenceParser
 verify-tpm = ["verifier"]   # the Tpm20QuoteV1 parser implements attest::EvidenceParser (SEAM-13 §3.27.1, 0.13)
+# SEAM-13 §3.15a (0.22): the bed's unsigned admission-signers decoder (`decision::signers`, INV-ID-56) and the one-key
+# `keystore::Pkcs8KeyStore`. Enabled only by nv-stx-lb's `bed-file-identity` (a development build) and by tests, so a
+# production build contains no unsigned-trust-root decoder. Never in `default`.
+bed-files = []
 
 [dependencies]
 # SEAM-13 §3.6: `claims` re-exports nv_stx_types::ClaimClass (declared in SEAM-02, semantics owned here); L2 -> L0
@@ -44,6 +48,13 @@ crc-fast = { workspace = true }
 # `cargo test --workspace` (xtask ci, the build train) run them.
 [[example]]
 name = "crypto-probe"
+test = true
+
+# SEAM-13 §3.15a (0.22): the bed's admission fixtures (test tooling for the D36 loopback bed; never packaged). Its own
+# tests run under `cargo test --all-features`.
+[[example]]
+name = "bed-admission-fixtures"
+required-features = ["bed-files"]
 test = true
 
 [lints]

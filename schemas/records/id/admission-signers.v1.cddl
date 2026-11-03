@@ -1,0 +1,26 @@
+x-nv-stx-seam: SEAM-13
+x-nv-stx-seam-version: 0.22
+; The two lines above are the schema header that `cargo xtask check-schemas` reads; they are not CDDL rules.
+;
+; SEAM-13 §3.15a bed admission-signers file, v1 (0.22): the unsigned development stand-in for the signed §3.4
+; TrustBundle that a `bed-file-identity` build of nv-stx-lb reads from `identity.files.admission_signers`. A SEAM-02
+; §3.16b `nvstx-dcbor-v1` map of at most 4,096 bytes, decoded strictly (duplicate or unsorted keys, non-canonical heads
+; and trailing bytes refused). Codec: crates/nv-stx-identity/src/decision/signers.rs (feature "bed-files").
+; Independent reference and vectors: tools/fixture-ref/id_admission_signers_ref.py,
+; crates/nv-stx-identity/tests/vectors/admission-signers-v1.txt (CT-ID-66).
+
+admission-signers = {
+  1 => 1,                              ; version
+  2 => trust-domain,
+  3 => bstr .size 16,                  ; cluster_id, not all zero
+  4 => [ 1*16 signer ],                ; member_ids and keys distinct
+}
+
+; "dev-<id>" exactly as the §3.12 URI ABNF writes a development domain: "dev-" 1*16( %x61-7A / DIGIT ), so <id> is 1 to
+; 16 lowercase letters or digits with no "-"; never "prod" (INV-ID-56)
+trust-domain = tstr .regexp "dev-[a-z0-9]{1,16}"
+
+signer = {
+  1 => bstr .size 16,                  ; member_id (VerifierMemberId), not all zero
+  2 => bstr .size 65,                  ; public_key: uncompressed SEC 1 P-256 point (0x04 || x || y), a valid point
+}
