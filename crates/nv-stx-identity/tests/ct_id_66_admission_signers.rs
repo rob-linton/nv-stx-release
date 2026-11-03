@@ -111,7 +111,7 @@ fn ct_id_66_construction_rules() {
         );
         ([t; 16], p)
     };
-    for td in ["prod", "dev-", "Dev-x", "dev-A", "development", "dev-a b"] {
+    for td in ["prod", "", "dev-", "Dev-x", "dev-A", "development", "dev-a b"] {
         assert!(
             AdmissionSigners::new(td, [1; 16], vec![pt(1)]).is_err(),
             "trust domain {td:?}"
@@ -120,6 +120,11 @@ fn ct_id_66_construction_rules() {
     assert_eq!(
         AdmissionSigners::new("prod", [1; 16], vec![pt(1)]),
         Err(SignersError::ProductionTrustDomain)
+    );
+    assert_eq!(
+        AdmissionSigners::new("dev-a", [1; 16], vec![pt(0)]),
+        Err(SignersError::ZeroId),
+        "all-zero member_id"
     );
     let seventeen: Vec<_> = (1..=17).map(pt).collect();
     assert_eq!(
