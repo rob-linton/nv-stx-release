@@ -1169,7 +1169,8 @@ pub struct RequestContext {
     request_id: RequestId,
     issuer: ServiceInstanceRef,               // who minted it (node + role)
     scope: NamespaceScope,                    // tenant + namespace
-    endpoint: EndpointBinding,                // EndpointId + EndpointGeneration it arrived on
+    endpoint: Option<EndpointBinding>,        // EndpointId + EndpointGeneration it arrived on; S3: always Some;
+                                              // management: None (the target namespace's resolution) (0.24 text; code since 0.16)
     profile: NamespaceProfileRef,             // profile_id, profile_version, trust_class
     policy_generation: PolicyGeneration,
     storage_format: StorageFormatVersion,     // u16; values owned by PF
