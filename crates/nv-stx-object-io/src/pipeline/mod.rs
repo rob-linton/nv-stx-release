@@ -17,6 +17,7 @@
 //! The CP-014 store and SEAM-03 commit functions plug into [`write`] and [`read`] in WP-D0-13 S2b-2.
 
 pub mod batch;
+pub mod digest;
 pub mod durable;
 pub mod engine;
 pub mod export;

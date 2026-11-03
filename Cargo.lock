@@ -2501,6 +2501,7 @@ dependencies = [
 name = "nv-stx-object-io"
 version = "0.1.0"
 dependencies = [
+ "aws-lc-rs",
  "nv-stx-alloc-count",
  "nv-stx-encoded-store",
  "nv-stx-errors",
