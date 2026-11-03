@@ -111,7 +111,7 @@ macro_rules! f {
 #[path = "families_table.rs"]
 mod table;
 
-/// Every registered family (132 at SEAM-03 v0.1).
+/// Every registered family (132 at SEAM-03 v0.1; 133 since 0.16).
 pub fn all() -> &'static [Family] {
     table::FAMILIES
 }
@@ -304,7 +304,7 @@ mod tests {
 
     #[test]
     fn registry_size_and_lookup() {
-        assert_eq!(all().len(), 132);
+        assert_eq!(all().len(), 133);
         assert_eq!(lookup(Domain::Namespace, 0x10).unwrap().name, "ObjectHead");
         assert_eq!(
             lookup(Domain::Infrastructure, 0x19).unwrap().name,

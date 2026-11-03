@@ -178,10 +178,24 @@ def guard_answer(k, state, gen):
 GOOD_ANSWERS = [(gk_ns(3), 1, 11), (gk_bucket(), 1, 12), (gk_cred(), 1, 3), (gk_tenant_mirror(), 1, 4)]
 
 
-def policy_state_answer(guards=None, bucket_ctx=None):
+POLICY_DOC = b'{"version":"nv-stx-bucket-policy/1","statements":[]}'
+AUTO = object()
+
+
+def bucket_policy_state(gen=12, doc=POLICY_DOC):
+    """BucketPolicyState (SEAM-03 0.16, D13): generation 1, optional document 2 (present even when empty)."""
+    return f_varint(1, gen) + (b"" if doc is None else f_present(2, doc))
+
+
+def policy_state_answer(guards=None, bucket_ctx=None, policy=AUTO):
+    """`policy` AUTO: a valid BucketPolicyState (generation 12, the BucketPolicy guard of GOOD_ANSWERS) exactly when
+    a bucket context is answered; None: no field 3; bytes: that message body."""
     guards = GOOD_ANSWERS if guards is None else guards
     b = b"" if bucket_ctx is None else f_present(2, bucket_ctx)
-    return f_repeated(1, [guard_answer(*g) for g in guards]) + b
+    if policy is AUTO:
+        policy = None if bucket_ctx is None else bucket_policy_state()
+    p = b"" if policy is None else f_present(3, policy)
+    return f_repeated(1, [guard_answer(*g) for g in guards]) + b + p
 
 
 CTX_GUARDS = [(gk_ns(3), 11), (gk_bucket(), 12), (gk_cred(), 3)]
@@ -240,7 +254,7 @@ def cases():
         ("read-policy-state", RP, "-", "four keys and a bucket name", read_policy_state()),
         ("read-policy-state-no-bucket", RP, "-", "no bucket named", read_policy_state(bucket=None)),
         ("policy-state-answer", PA, "read-policy-state", "every key present, plain bucket", policy_state_answer(bucket_ctx=bucket_context())),
-        ("policy-state-answer-encrypted", PA, "read-policy-state", "aes-256-gcm bucket", policy_state_answer(bucket_ctx=bucket_context(True))),
+        ("policy-state-answer-encrypted", PA, "read-policy-state", "aes-256-gcm bucket with no policy record", policy_state_answer(bucket_ctx=bucket_context(True), policy=bucket_policy_state(doc=None))),
         ("policy-state-answer-no-bucket", PA, "read-policy-state-no-bucket", "no bucket context", policy_state_answer()),
         ("resolve-read", RR, "-", "current version, whole object", resolve_read()),
         ("resolve-read-id-range", RR, "-", "a version id and a range, 16 pages", resolve_read(version=sel_id(), rng=byte_range(0, 100), window=16)),
@@ -275,6 +289,11 @@ def cases():
         ("pa-unrequested-key", PA, "read-policy-state", "an answered key not requested", policy_state_answer(guards=GOOD_ANSWERS + [(gk_ns(4), 1, 1)])),
         ("pa-bucket-not-asked", PA, "read-policy-state-no-bucket", "a bucket context nobody asked for", policy_state_answer(bucket_ctx=bucket_context())),
         ("pa-bucket-ctx-short", PA, "read-policy-state", "BucketContext one byte short", policy_state_answer(bucket_ctx=bucket_context()[:-1])),
+        ("pa-policy-without-bucket", PA, "read-policy-state", "bucket policy state with no bucket context (0.16)", policy_state_answer(policy=bucket_policy_state(doc=None))),
+        ("pa-bucket-without-policy", PA, "read-policy-state", "a bucket context with no policy state (0.16)", policy_state_answer(bucket_ctx=bucket_context(), policy=None)),
+        ("pa-policy-generation-0", PA, "read-policy-state", "bucket policy generation 0 (0.16)", policy_state_answer(bucket_ctx=bucket_context(), policy=bucket_policy_state(gen=0))),
+        ("pa-policy-doc-empty", PA, "read-policy-state", "an empty policy document is not 'no policy' (0.16)", policy_state_answer(bucket_ctx=bucket_context(), policy=bucket_policy_state(doc=b""))),
+        ("pa-policy-guard-mismatch", PA, "read-policy-state", "BucketPolicy guard 12 but policy generation 13 (0.16, D13)", policy_state_answer(bucket_ctx=bucket_context(), policy=bucket_policy_state(gen=13))),
         ("rr-no-ctx", RR, "-", "ctx absent", resolve_read(ctx=None)),
         ("rr-window-0", RR, "-", "window_pages 0", resolve_read(window=0)),
         ("rr-window-17", RR, "-", "window_pages 17", resolve_read(window=17)),

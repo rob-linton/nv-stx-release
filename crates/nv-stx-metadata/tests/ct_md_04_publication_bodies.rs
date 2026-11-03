@@ -412,7 +412,11 @@ fn schema_ids_match_the_generated_registry() {
     }
     let ns = |tag: u8, id: u16, m: &str| ("namespace".to_string(), tag, id, 1u16, m.to_string());
     let want = vec![
+        // 0.16: the ReadPolicyState read set (policy-state.v1.proto, R13-R16)
+        ns(0x02, 0x0308, "BucketNameEntry"),
+        ns(0x03, 0x0309, "BucketRecord"),
         ns(0x05, PolicyStripe::SCHEMA_ID, "PolicyStripe"),
+        ns(0x06, 0x030A, "PolicyDocument"),
         ns(0x10, ObjectHead::SCHEMA_ID, "ObjectHead"),
         ns(0x11, ObjectVersion::SCHEMA_ID, "ObjectVersion"),
         ns(0x16, PublicationMarker::SCHEMA_ID, "PublicationMarker"),
@@ -420,6 +424,7 @@ fn schema_ids_match_the_generated_registry() {
         // 0.13: the inline ManifestPage (SEAM-04's page body, verbatim) and RecordDirectory
         ns(0x20, 0x0401, "SEAM-04 page body"),
         ns(0x22, 0x0307, "RecordDirectoryEntry"),
+        ns(0x45, 0x030B, "S3CredentialById"),
         ns(0x81, VersionReleaseRow::SCHEMA_ID, "VersionReleaseRow"),
     ];
     assert_eq!(listed, want);

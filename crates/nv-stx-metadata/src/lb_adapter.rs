@@ -641,15 +641,38 @@ impl GuardRead {
     }
 }
 
+/// §3.16 / R15 (0.16): a bucket policy document is at most 20,480 bytes (SEAM-14 §3.13).
+pub const BUCKET_POLICY_DOCUMENT_MAX: usize = 20_480;
+
+/// The bucket policy content of an answered bucket (§3.16, SEAM-03 0.16; D13): the bucket's BucketPolicy guard at
+/// the read timestamp (nv-stx-lb's cache key) and the PolicyDocument `0x06` bytes, or `None` when that bucket has no
+/// policy record. `Debug` shows the document's length only: it is never logged or rendered (owner ruling C3).
+#[derive(Clone, Eq, PartialEq)]
+pub struct BucketPolicyState {
+    pub generation: NonZeroU64,
+    pub document: Option<Vec<u8>>,
+}
+
+impl core::fmt::Debug for BucketPolicyState {
+    fn fmt(&self, f: &mut core::fmt::Formatter<'_>) -> core::fmt::Result {
+        f.debug_struct("BucketPolicyState")
+            .field("generation", &self.generation)
+            .field("document_len", &self.document.as_ref().map(Vec::len))
+            .finish()
+    }
+}
+
 /// The answer to `ReadPolicyState` (§3.16, SEAM-03 0.7), all values at one read timestamp: every requested key
-/// exactly once with what the read found, and the named bucket's SEAM-02 §3.13 `BucketContext` (no provider settings,
-/// key authority or envelope ever reaches the LB).
+/// exactly once with what the read found, the named bucket's SEAM-02 §3.13 `BucketContext` (no provider settings,
+/// key authority or envelope ever reaches the LB), and since 0.16 (D13) that bucket's policy content.
 #[derive(Clone, Debug, Eq, PartialEq)]
 pub struct PolicyStateAnswer {
     pub guards: Vec<(PolicyGuardKey, GuardRead)>,
     /// `Some` only for a bucket the request named; `None` also when that name is not a bucket of the endpoint's
     /// namespace (the same answer whether it exists elsewhere or nowhere).
     pub bucket: Option<BucketContext>,
+    /// `Some` exactly when `bucket` is (0.16, D13): an owned bucket's policy state, never one of a concealed bucket.
+    pub bucket_policy: Option<BucketPolicyState>,
 }
 
 impl PolicyStateAnswer {
@@ -694,6 +717,52 @@ impl PolicyStateAnswer {
             return Err(ShapeReject::shape(
                 OP,
                 "an absent guard of a kind that exists by construction",
+            ));
+        }
+        self.check_bucket_policy()
+    }
+
+    /// The D13 rules (§3.16, 0.16; owner ruling C5): policy content travels exactly with an answered (owned) bucket,
+    /// its document is 1..=20,480 bytes when present, and a requested `BucketPolicy` guard for that bucket agrees with
+    /// its generation.
+    fn check_bucket_policy(&self) -> Result<(), ShapeReject> {
+        const OP: &str = "ReadPolicyState";
+        let (bucket, policy) = match (&self.bucket, &self.bucket_policy) {
+            (None, None) => return Ok(()),
+            (Some(b), Some(p)) => (b, p),
+            // SEAM-03 INV-MD-34: a concealed bucket never carries policy state, and an answered bucket always does
+            (None, Some(_)) => {
+                return Err(ShapeReject::shape(
+                    OP,
+                    "bucket policy state without a bucket",
+                ));
+            }
+            (Some(_), None) => {
+                return Err(ShapeReject::shape(OP, "a bucket without its policy state"));
+            }
+        };
+        if policy
+            .document
+            .as_ref()
+            .is_some_and(|doc| doc.is_empty() || doc.len() > BUCKET_POLICY_DOCUMENT_MAX)
+        {
+            return Err(ShapeReject::shape(
+                OP,
+                "bucket policy document is not 1..=20,480 bytes",
+            ));
+        }
+        // SEAM-14 INV-AUZ-29: the content and the guard read at the same timestamp name one policy generation; a
+        // mismatch is a stale or torn read and fails closed (D13)
+        let mismatch = self.guards.iter().any(|(k, r)| match (k, r) {
+            (PolicyGuardKey::BucketPolicy { bucket: b }, GuardRead::Present(g)) => {
+                *b == bucket.bucket && *g != policy.generation
+            }
+            _ => false,
+        });
+        if mismatch {
+            return Err(ShapeReject::shape(
+                OP,
+                "bucket policy generation differs from the BucketPolicy guard read",
             ));
         }
         Ok(())
