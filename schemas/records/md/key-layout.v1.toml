@@ -1,5 +1,5 @@
 # x-nv-stx-seam: SEAM-03
-# x-nv-stx-seam-version: 0.15
+# x-nv-stx-seam-version: 0.16
 #
 # SEAM-03 record family registry (§3.4.4-§3.4.7; §3.5 rules). GENERATED from the seam document by
 # tools/fixture-ref/md_registry.py --write; never edit by hand (the document changes first, then regenerate).
@@ -15,11 +15,11 @@ reserved = [
 
 family = [
   { domain = "namespace", tag = 0x01, name = "NamespaceDescriptor", tuple = [], shape = "plain", optional = false, schemas = [] },
-  { domain = "namespace", tag = 0x02, name = "BucketNameCatalog", tuple = ["bucket_name:esc"], shape = "plain", optional = false, schemas = [] },
-  { domain = "namespace", tag = 0x03, name = "BucketRecord", tuple = ["bucket_id:id128"], shape = "plain", optional = false, schemas = [] },
+  { domain = "namespace", tag = 0x02, name = "BucketNameCatalog", tuple = ["bucket_name:esc"], shape = "plain", optional = false, schemas = [{ id = 0x0308, version = 1, file = "policy-state.v1.proto", message = "BucketNameEntry" }] },
+  { domain = "namespace", tag = 0x03, name = "BucketRecord", tuple = ["bucket_id:id128"], shape = "plain", optional = false, schemas = [{ id = 0x0309, version = 1, file = "policy-state.v1.proto", message = "BucketRecord" }] },
   { domain = "namespace", tag = 0x04, name = "BucketIdTombstone", tuple = ["bucket_id:id128"], shape = "plain", optional = false, schemas = [] },
   { domain = "namespace", tag = 0x05, name = "PolicyStripe", tuple = ["scope_kind:u8", "scope_id:id128", "stripe:u16"], shape = "policy-stripe", optional = false, schemas = [{ id = 0x0305, version = 1, file = "publication.v1.proto", message = "PolicyStripe" }] },
-  { domain = "namespace", tag = 0x06, name = "PolicyDocument", tuple = ["scope_kind:u8", "scope_id:id128", "doc_kind:u8"], shape = "plain", optional = false, schemas = [] },
+  { domain = "namespace", tag = 0x06, name = "PolicyDocument", tuple = ["scope_kind:u8", "scope_id:id128", "doc_kind:u8"], shape = "plain", optional = false, schemas = [{ id = 0x030A, version = 1, file = "policy-state.v1.proto", message = "PolicyDocument" }] },
   { domain = "namespace", tag = 0x07, name = "IdentityMapping", tuple = ["subject_kind:u8", "subject_id:id128"], alt_tuple = ["sid:esc"], shape = "identity-mapping", optional = false, schemas = [] },
   { domain = "namespace", tag = 0x08, name = "S3Credential", tuple = ["access_key_id:esc"], shape = "plain", optional = false, schemas = [] },
   { domain = "namespace", tag = 0x09, name = "ProviderProfile", tuple = ["service_role:u16", "generation:inv_u64"], shape = "plain", optional = false, schemas = [] },
@@ -56,6 +56,7 @@ family = [
   { domain = "namespace", tag = 0x42, name = "NamespaceMembership", tuple = ["principal_id:id128"], shape = "plain", optional = false, schemas = [] },
   { domain = "namespace", tag = 0x43, name = "NamespaceRoleBinding", tuple = ["binding_id:id128"], shape = "plain", optional = false, schemas = [] },
   { domain = "namespace", tag = 0x44, name = "DestinationGrant", tuple = ["grant_id:id128"], shape = "plain", optional = false, schemas = [] },
+  { domain = "namespace", tag = 0x45, name = "S3CredentialById", tuple = ["credential_id:id128"], shape = "plain", optional = false, schemas = [{ id = 0x030B, version = 1, file = "policy-state.v1.proto", message = "S3CredentialById" }] },
   { domain = "namespace", tag = 0x50, name = "IndexEntry", tuple = ["bucket_id:id128", "field_id:u32", "typed_value:typed_value", "key:esc", "generation:id128"], shape = "plain", optional = false, schemas = [] },
   { domain = "namespace", tag = 0x51, name = "IndexDefinition", tuple = ["bucket_id:id128", "field_id:u32"], shape = "plain", optional = false, schemas = [] },
   { domain = "namespace", tag = 0x60, name = "QuotaReservation", tuple = ["scope_kind:u8", "scope_id:id128", "reservation_id:id128"], shape = "quota-scope", optional = false, schemas = [] },

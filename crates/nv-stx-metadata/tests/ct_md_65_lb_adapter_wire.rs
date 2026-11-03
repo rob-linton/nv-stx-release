@@ -23,9 +23,9 @@ use nv_stx_metadata::lb_adapter::wire::{
     encode_policy_state_answer, encode_read_policy_state, encode_resolve_read,
 };
 use nv_stx_metadata::lb_adapter::{
-    CandidateHolder, CredentialAnswer, GuardRead, LayoutTag, LbReadPlan, LbVerifiedContext,
-    LookupCredential, PageSummary, PolicyStateAnswer, ReadPlanToken, ReadPolicyState, ResolveRead,
-    SigningKey,
+    BucketPolicyState, CandidateHolder, CredentialAnswer, GuardRead, LayoutTag, LbReadPlan,
+    LbVerifiedContext, LookupCredential, PageSummary, PolicyStateAnswer, ReadPlanToken,
+    ReadPolicyState, ResolveRead, SigningKey,
 };
 use nv_stx_types::generation::{
     BucketGeneration, CredentialGeneration, EndpointGeneration, InstanceGeneration,
@@ -188,6 +188,11 @@ fn policy_answer(bucket_ctx: Option<BucketContext>) -> PolicyStateAnswer {
             .zip(gens)
             .map(|(k, g)| (k, GuardRead::present(g).unwrap()))
             .collect(),
+        // 0.16 (D13): an answered bucket carries its policy state; generation 12 = its BucketPolicy guard above
+        bucket_policy: bucket_ctx.as_ref().map(|_| BucketPolicyState {
+            generation: NonZeroU64::new(12).unwrap(),
+            document: None,
+        }),
         bucket: bucket_ctx,
     }
 }
@@ -328,7 +333,15 @@ fn run(c: &Case) -> Result<(), String> {
             let req = request_for(&c.ctx);
             let v = decode_policy_state_answer(&c.bytes, &req).map_err(e)?;
             let want = match c.name.as_str() {
-                "policy-state-answer" => policy_answer(Some(bucket_context(false))),
+                "policy-state-answer" => PolicyStateAnswer {
+                    bucket_policy: Some(BucketPolicyState {
+                        generation: NonZeroU64::new(12).unwrap(),
+                        document: Some(
+                            br#"{"version":"nv-stx-bucket-policy/1","statements":[]}"#.to_vec(),
+                        ),
+                    }),
+                    ..policy_answer(Some(bucket_context(false)))
+                },
                 "policy-state-answer-encrypted" => policy_answer(Some(bucket_context(true))),
                 "policy-state-answer-no-bucket" => policy_answer(None),
                 other => panic!("no expected value for {other}"),
@@ -376,7 +389,8 @@ fn run(c: &Case) -> Result<(), String> {
 fn ct_md_65_lb_adapter_wire_golden() {
     let all = cases();
     let (ok, bad): (Vec<_>, Vec<_>) = all.iter().partition(|c| c.ok);
-    assert_eq!((ok.len(), bad.len()), (12, 48), "case set changed");
+    // 0.16 adds five D13 rejects (pa-policy-*, pa-bucket-without-policy)
+    assert_eq!((ok.len(), bad.len()), (12, 53), "case set changed");
     for c in &ok {
         run(c).unwrap_or_else(|e| panic!("{}: refused: {e}", c.name));
     }

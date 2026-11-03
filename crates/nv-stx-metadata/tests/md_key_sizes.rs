@@ -335,7 +335,7 @@ fn report_path() -> PathBuf {
 #[test]
 fn every_family_builds_validates_and_counts_its_ids() {
     let rows = measure();
-    assert_eq!(rows.len(), 132, "registry size (SEAM-03 v0.1)");
+    assert_eq!(rows.len(), 133, "registry size (SEAM-03 v0.16)");
     for r in &rows {
         assert!(
             r.worst <= MAX_KEY_LEN,

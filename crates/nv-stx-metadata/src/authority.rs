@@ -17,8 +17,8 @@ use nv_stx_errors::{Deadline, NvStxError, md};
 use nv_stx_types::context::RequestContext;
 use nv_stx_types::generation::{NamespaceEpoch, PolicyGeneration};
 use nv_stx_types::id::{
-    BindingId, BucketId, CommitId, InternalGenerationId, ManifestId, NamespaceId, RecordId,
-    ReservationId, TenantId,
+    BindingId, BucketId, CommitId, CredentialId, InternalGenerationId, ManifestId, NamespaceId,
+    RecordId, ReservationId, TenantId,
 };
 use nv_stx_types::name::ObjectKey;
 use nv_stx_types::principal::PrincipalContext;
@@ -26,6 +26,7 @@ use nv_stx_types::{PolicyGuardSet, PublicVersionSelector, VersionKind};
 
 use crate::error::MdCodecError;
 use crate::key::{DomainClass, KeyBuf, esc_into};
+use crate::records::policy_state;
 use crate::records::publication::{
     self as bodies, Body, ManifestRootRef, ObjectHead, ObjectVersion, ObjectVersionOrder,
     PolicyStripe, PublicVersionKind, PublicationMarker, VersionReleaseRow,
@@ -641,6 +642,125 @@ publication_record!(
     VersionReleaseRow,
     VersionReleaseRowKey,
     FAMILY_PROCESSING_STATE
+);
+
+/// The `ReadPolicyState` read-set family tags (§3.4.4; 0.16).
+pub const FAMILY_BUCKET_NAME_CATALOG: u8 = 0x02;
+pub const FAMILY_BUCKET_RECORD: u8 = 0x03;
+pub const FAMILY_POLICY_DOCUMENT: u8 = 0x06;
+pub const FAMILY_S3_CREDENTIAL_BY_ID: u8 = 0x45;
+
+/// BucketNameCatalog `0x02` key (§3.4.4): `bucket_name:esc`. `Debug` shows the name's length only (a bucket name is
+/// customer data, SEAM-18 INV-TEL-10).
+#[derive(Clone, PartialEq, Eq)]
+pub struct BucketNameKey {
+    pub name: Vec<u8>,
+}
+
+impl core::fmt::Debug for BucketNameKey {
+    fn fmt(&self, f: &mut core::fmt::Formatter<'_>) -> core::fmt::Result {
+        f.debug_struct("BucketNameKey")
+            .field("name_len", &self.name.len())
+            .finish()
+    }
+}
+
+impl RecordKey for BucketNameKey {
+    fn encode(&self, scope: &MetadataScope) -> Result<Vec<u8>, MdError> {
+        // SEAM-03 INV-MD-09: R14's name bound holds for the key too; an empty or long name never forms a key
+        if self.name.is_empty() || self.name.len() > policy_state::MAX_BUCKET_NAME_LEN {
+            return Err(MdCodecError::KeyMalformed("bucket name is not 1..=63 bytes").into());
+        }
+        let mut k = scope.key(FAMILY_BUCKET_NAME_CATALOG)?;
+        k.esc(&self.name);
+        Ok(k.finish()?)
+    }
+}
+
+/// BucketRecord `0x03` key (§3.4.4): `bucket_id`.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct BucketRecordKey {
+    pub bucket: BucketId,
+}
+
+impl RecordKey for BucketRecordKey {
+    fn encode(&self, scope: &MetadataScope) -> Result<Vec<u8>, MdError> {
+        let mut k = scope.key(FAMILY_BUCKET_RECORD)?;
+        k.id(self.bucket.as_bytes())?;
+        Ok(k.finish()?)
+    }
+}
+
+/// PolicyDocument `0x06` key of a bucket's policy (§3.4.4; R15): `scope_kind` `0x02`, `scope_id` = `bucket_id`,
+/// `doc_kind` `0x01` (SEAM-14 `bucket-policy.v1`). The only PolicyDocument key v1 builds.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct BucketPolicyDocumentKey {
+    pub bucket: BucketId,
+}
+
+impl RecordKey for BucketPolicyDocumentKey {
+    fn encode(&self, scope: &MetadataScope) -> Result<Vec<u8>, MdError> {
+        let mut k = scope.key(FAMILY_POLICY_DOCUMENT)?;
+        k.u8(policy_state::POLICY_DOC_SCOPE_BUCKET)
+            .id(self.bucket.as_bytes())?
+            .u8(policy_state::POLICY_DOC_KIND_BUCKET_POLICY);
+        Ok(k.finish()?)
+    }
+}
+
+/// S3CredentialById `0x45` key (§3.4.4, 0.16): `credential_id`.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct S3CredentialByIdKey {
+    pub credential: CredentialId,
+}
+
+impl RecordKey for S3CredentialByIdKey {
+    fn encode(&self, scope: &MetadataScope) -> Result<Vec<u8>, MdError> {
+        let mut k = scope.key(FAMILY_S3_CREDENTIAL_BY_ID)?;
+        k.id(self.credential.as_bytes())?;
+        Ok(k.finish()?)
+    }
+}
+
+macro_rules! policy_state_record {
+    ($body:ty, $key:ty, $family:expr) => {
+        impl Record for $body {
+            const DOMAIN: DomainClass = DomainClass::Namespace;
+            const FAMILY: u8 = $family;
+            const SCHEMA_ID: u16 = <$body as Body>::SCHEMA_ID;
+            const SCHEMA_VERSION: u16 = policy_state::POLICY_STATE_SCHEMA_VERSION;
+            type Key = $key;
+            fn encode_body(&self, out: &mut Vec<u8>) -> Result<(), MdError> {
+                out.extend_from_slice(&bodies::encode_body(self)?);
+                Ok(())
+            }
+            fn decode_body(body: &[u8], schema_version: u16) -> Result<Self, MdError> {
+                check_schema_version(schema_version, policy_state::POLICY_STATE_SCHEMA_VERSION)?;
+                Ok(bodies::decode_body(body)?)
+            }
+        }
+    };
+}
+
+policy_state_record!(
+    policy_state::BucketNameEntry,
+    BucketNameKey,
+    FAMILY_BUCKET_NAME_CATALOG
+);
+policy_state_record!(
+    policy_state::BucketRecord,
+    BucketRecordKey,
+    FAMILY_BUCKET_RECORD
+);
+policy_state_record!(
+    policy_state::PolicyDocument,
+    BucketPolicyDocumentKey,
+    FAMILY_POLICY_DOCUMENT
+);
+policy_state_record!(
+    policy_state::S3CredentialById,
+    S3CredentialByIdKey,
+    FAMILY_S3_CREDENTIAL_BY_ID
 );
 
 /// §3.7a `HeadCondition`: MD's head-state check. The S3 `If-Match`/`If-None-Match` semantics are SEAM-07's and guard

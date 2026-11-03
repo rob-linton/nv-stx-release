@@ -424,3 +424,44 @@ fn r12_inline_pages_only_both_halves() {
         err::ERR_FEATURE_DISABLED
     );
 }
+
+/// SEAM-03 0.16 §3.6.1 (owner ruling C2): CT for the BucketContext coupling. A write set that changes a bucket's
+/// `0xC2` (or `0xC1`) record without its BucketRecord `0x03` is refused before anything is applied; with the `0x03`
+/// rewrite of the same bucket in the same namespace it passes.
+#[test]
+fn bucket_context_inputs_never_change_without_the_bucket_record() {
+    use nv_stx_metadata::key::KeyBuf;
+    let key = |ns: u8, family: u8, bucket: u8, tail: Option<u64>| {
+        let mut k = KeyBuf::namespace(&[0x11; 16], &[ns; 16], family).unwrap();
+        k.id(&[bucket; 16]).unwrap();
+        if let Some(g) = tail {
+            k.inv_u64(g);
+        }
+        k.finish().unwrap()
+    };
+    let transform = key(0x22, 0xC2, 0x42, Some(3));
+    let encryption = key(0x22, 0xC1, 0x42, None);
+    let record = key(0x22, 0x03, 0x42, None);
+    let check =
+        |keys: &[&Vec<u8>]| check_bucket_context_coupling(keys.iter().map(|k| k.as_slice()));
+    // DENY: 0xC2 changed, 0x03 not rewritten (the stale-context write the read could not see)
+    assert_eq!(
+        code(&check(&[&transform]).unwrap_err()),
+        md::MD_VALUE_MALFORMED
+    );
+    assert_eq!(
+        code(&check(&[&encryption]).unwrap_err()),
+        md::MD_VALUE_MALFORMED
+    );
+    // DENY: the 0x03 of another bucket, or of the same bucket ID in another namespace, does not count
+    assert!(check(&[&transform, &key(0x22, 0x03, 0x43, None)]).is_err());
+    assert!(check(&[&transform, &key(0x23, 0x03, 0x42, None)]).is_err());
+    // PRESERVE: with the record rewritten in the same write set (either order), and a record alone
+    check(&[&transform, &record]).unwrap();
+    check(&[&record, &encryption, &transform]).unwrap();
+    check(&[&record]).unwrap();
+    // PRESERVE: unrelated families, including a publication's, are untouched by the rule
+    let head = key(0x22, 0x10, 0x42, None);
+    check(&[&head]).unwrap();
+    check(&[]).unwrap();
+}

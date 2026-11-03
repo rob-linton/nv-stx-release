@@ -82,7 +82,8 @@ def rows():
                 tup, alt = (comps[:2], comps[2:]) if shape == "identity-mapping" else (comps, [])
                 out.append(dict(domain=dom, tag=int(c[1].strip("`"), 16), name=name, tuple=tup, alt=alt,
                                 shape=shape, optional="optional" in c[2]))
-    assert len(out) == 132, f"expected 132 families, the document has {len(out)}"
+    # 132 at SEAM-03 v0.1; 133 since 0.16 (namespace 0x45 S3CredentialById)
+    assert len(out) == 133, f"expected 133 families, the document has {len(out)}"
     return out
 
 

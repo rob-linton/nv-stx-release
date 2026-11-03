@@ -1,0 +1,45 @@
+// x-nv-stx-seam: SEAM-03
+// x-nv-stx-seam-version: 0.16
+//
+// SEAM-03 §3.6.1 / §3.6.11 (0.16): the value bodies v1 of the `ReadPolicyState` read set (§3.16):
+// BucketNameCatalog `0x02` (`schema_id` 0x0308), BucketRecord `0x03` (0x0309), PolicyDocument `0x06` (0x030A, bucket
+// policy only) and S3CredentialById `0x45` (0x030B), each `schema_version` 1. Decode rules R1, R2, R4 and R13-R16
+// (§3.6.11); every refusal is MD_VALUE_MALFORMED. Ownership is in the §3.5 value header, never in a body (INV-MD-05).
+// Field numbers are never reused.
+syntax = "proto3";
+
+package nvstx.md.v1;
+
+// BucketNameCatalog `0x02`, keyed by the bucket name (R13).
+message BucketNameEntry {
+  bytes bucket_id = 1;            // BucketId, 16 non-zero bytes
+  bytes owner_principal = 2;      // PrincipalId, 16 non-zero bytes
+  uint64 generation = 3;          // name binding generation (SEAM-02 BucketGeneration), >= 1
+  bytes encryption_profile = 4;   // BucketEncryptionProfileId, 16 non-zero bytes
+}
+
+// BucketRecord `0x03`, keyed by `bucket_id` (R14). Later schema versions add `object_lock` and
+// `lock_policy_generation` (SEAM-06), `protection_policy_ref` (SEAM-11) and `quota_scope_id` (SEAM-21).
+message BucketRecord {
+  bytes bucket_id = 1;                // BucketId, 16 non-zero bytes
+  bytes name = 2;                     // the current alias, 1..=63 bytes
+  bytes owner_principal = 3;          // PrincipalId, 16 non-zero bytes
+  int64 created_at_ns = 4;            // nanoseconds since the Unix epoch
+  uint32 versioning = 5;              // 1 Unversioned, 2 Enabled, 3 Suspended; 0 and others refused
+  bytes encryption_profile = 6;       // BucketEncryptionProfileId, equals the catalog entry's
+  uint64 pipeline_generation = 7;     // >= 1; names the current BucketTransformConfig 0xC2
+  uint64 bucket_policy_generation = 8;// >= 1; also written to every bucket PolicyStripe
+  uint32 state = 9;                   // 1 Active, 2 Deleting, 3 Tombstoned; 0 and others refused
+  bytes context = 10;                 // SEAM-02 §3.13 BucketContext, DM-CBE, consumed whole; its bucket and
+                                      // pipeline_generation equal the fields above
+}
+
+// PolicyDocument `0x06` with `scope_kind` 0x02 (Bucket) and `doc_kind` 0x01 (SEAM-14 `bucket-policy.v1`) (R15).
+message PolicyDocument {
+  bytes document = 1;             // 1..=20,480 bytes, verbatim; MD never parses, logs or renders it
+}
+
+// S3CredentialById `0x45`, keyed by `credential_id`: the key of the credential's S3Credential `0x08` record (R16).
+message S3CredentialById {
+  bytes access_key_id = 1;        // 1..=128 bytes of printable ASCII (0x21-0x7E); MD never renders it
+}

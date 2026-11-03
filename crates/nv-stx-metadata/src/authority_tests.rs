@@ -125,6 +125,62 @@ fn t1_scope_isolation_both_halves() {
 }
 
 #[test]
+fn t2b_policy_state_keys_follow_the_registry() {
+    // The ReadPolicyState read-set keys (SEAM-03 0.16), spelled out byte for byte from §3.4.4 and validated against
+    // the generated registry (an independent reading of the same table)
+    let s = scope(0x2A, ScopePurpose::ObjectIo).unwrap();
+    let (bucket, cred) = (id::<BucketId>(0x30), id::<CredentialId>(0x43));
+    let mut head = vec![0x01, 0x30];
+    head.extend_from_slice(&[1; 16]);
+    head.extend_from_slice(&[0x2A; 16]);
+    let with = |family: u8, tail: &[u8]| {
+        let mut k = head.clone();
+        k.push(family);
+        k.extend_from_slice(tail);
+        k
+    };
+    let name = BucketNameKey {
+        name: b"a\x00b".to_vec(),
+    }
+    .encode(&s)
+    .unwrap();
+    assert_eq!(name, with(0x02, b"a\x00\xffb\x00\x01"));
+    assert_eq!(validate_key(&name).unwrap().1.name, "BucketNameCatalog");
+    let record = BucketRecordKey { bucket }.encode(&s).unwrap();
+    assert_eq!(record, with(0x03, &[0x30; 16]));
+    assert_eq!(validate_key(&record).unwrap().1.name, "BucketRecord");
+    let doc = BucketPolicyDocumentKey { bucket }.encode(&s).unwrap();
+    let mut tail = vec![0x02];
+    tail.extend_from_slice(&[0x30; 16]);
+    tail.push(0x01);
+    assert_eq!(doc, with(0x06, &tail));
+    assert_eq!(validate_key(&doc).unwrap().1.name, "PolicyDocument");
+    let by_id = S3CredentialByIdKey { credential: cred }.encode(&s).unwrap();
+    assert_eq!(by_id, with(0x45, &[0x43; 16]));
+    assert_eq!(validate_key(&by_id).unwrap().1.name, "S3CredentialById");
+    // R14's name bound holds for the key: an empty or 64-byte name never forms a key
+    for bad in [Vec::new(), vec![b'n'; 64]] {
+        assert!(BucketNameKey { name: bad }.encode(&s).is_err());
+    }
+    assert!(
+        BucketNameKey {
+            name: vec![b'n'; 63]
+        }
+        .encode(&s)
+        .is_ok()
+    );
+    // the name is customer data: Debug shows its length only
+    let k = BucketNameKey {
+        name: b"secret-bucket".to_vec(),
+    };
+    let d = format!("{k:?}");
+    assert!(!d.contains("secret") && d.contains("name_len: 13"), "{d}");
+    // a scope of another namespace builds another key (INV-MD-02: the namespace comes from the scope only)
+    let other = scope(0x2B, ScopePurpose::ObjectIo).unwrap();
+    assert_ne!(BucketRecordKey { bucket }.encode(&other).unwrap(), record);
+}
+
+#[test]
 fn t2_typed_keys_equal_the_s1a_codec() {
     let s = scope(0x2A, ScopePurpose::ObjectIo).unwrap();
     let (bucket, gen_) = (id::<BucketId>(0x30), id::<InternalGenerationId>(0x31));

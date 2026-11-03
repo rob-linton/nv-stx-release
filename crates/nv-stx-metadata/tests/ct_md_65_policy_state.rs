@@ -23,7 +23,9 @@
 
 use std::num::NonZeroU64;
 
-use nv_stx_metadata::lb_adapter::{GuardRead, PolicyStateAnswer, ReadPolicyState};
+use nv_stx_metadata::lb_adapter::{
+    BUCKET_POLICY_DOCUMENT_MAX, BucketPolicyState, GuardRead, PolicyStateAnswer, ReadPolicyState,
+};
 use nv_stx_types::generation::{
     BucketGeneration, CredentialGeneration, EndpointGeneration, PipelineGeneration,
 };
@@ -152,6 +154,15 @@ fn answer(guards: Vec<(PolicyGuardKey, GuardRead)>) -> PolicyStateAnswer {
     PolicyStateAnswer {
         guards,
         bucket: None,
+        bucket_policy: None,
+    }
+}
+
+/// The D13 policy state of an answered bucket (SEAM-03 0.16).
+fn policy(generation: u64, document: Option<&[u8]>) -> BucketPolicyState {
+    BucketPolicyState {
+        generation: NonZeroU64::new(generation).unwrap(),
+        document: document.map(<[u8]>::to_vec),
     }
 }
 
@@ -186,8 +197,9 @@ fn ct_md_65_policy_state_answer_bucket_only_when_named() {
         .collect();
     let named = req(readable_kinds(), Some(b"photos".to_vec()));
     let unnamed = req(readable_kinds(), None);
-    let with = |bucket| PolicyStateAnswer {
+    let with = |bucket: Option<BucketContext>| PolicyStateAnswer {
         guards: guards.clone(),
+        bucket_policy: bucket.as_ref().map(|_| policy(3, None)),
         bucket,
     };
     // PRESERVE: a named bucket answered with its context, or with `None` when the name is not a bucket here
@@ -198,6 +210,107 @@ fn ct_md_65_policy_state_answer_bucket_only_when_named() {
     // DENY: a bucket context the request did not ask for
     let e = with(Some(ctx)).check_against(&unnamed).unwrap_err();
     assert!(!e.is_evidence_rejection());
+}
+
+/// SEAM-03 0.16 (D13; owner ruling C5): the bucket policy content travels exactly with an answered bucket, is bounded,
+/// and agrees with a requested `BucketPolicy` guard for that bucket.
+#[test]
+fn ct_md_65_policy_state_bucket_policy_d13() {
+    let ctx = bucket_context();
+    let named = req(readable_kinds(), Some(b"photos".to_vec()));
+    let guards = |bucket_gen: u64| -> Vec<(PolicyGuardKey, GuardRead)> {
+        readable_kinds()
+            .into_iter()
+            .map(|k| {
+                let g = if matches!(k, PolicyGuardKey::BucketPolicy { .. }) {
+                    bucket_gen
+                } else {
+                    3
+                };
+                (k, present(g))
+            })
+            .collect()
+    };
+    let answer = |bucket: Option<BucketContext>, p: Option<BucketPolicyState>, bucket_gen| {
+        PolicyStateAnswer {
+            guards: guards(bucket_gen),
+            bucket,
+            bucket_policy: p,
+        }
+    };
+    let doc: &[u8] = br#"{"version":"nv-stx-bucket-policy/1","statements":[]}"#;
+    // PRESERVE: an owned bucket with its policy document, and an owned bucket with no policy record
+    assert!(
+        answer(Some(ctx.clone()), Some(policy(9, Some(doc))), 9)
+            .check_against(&named)
+            .is_ok()
+    );
+    assert!(
+        answer(Some(ctx.clone()), Some(policy(9, None)), 9)
+            .check_against(&named)
+            .is_ok()
+    );
+    // PRESERVE: the bound is inclusive
+    let max = vec![b'a'; BUCKET_POLICY_DOCUMENT_MAX];
+    assert!(
+        answer(Some(ctx.clone()), Some(policy(9, Some(&max))), 9)
+            .check_against(&named)
+            .is_ok()
+    );
+    // PRESERVE: a concealed (foreign or absent) bucket carries no policy state
+    assert!(answer(None, None, 9).check_against(&named).is_ok());
+    // DENY: the requested BucketPolicy guard disagrees with the content's generation (a stale or torn read)
+    let e = answer(Some(ctx.clone()), Some(policy(8, Some(doc))), 9)
+        .check_against(&named)
+        .unwrap_err();
+    assert!(
+        format!("{e:?}").contains("differs from the BucketPolicy guard"),
+        "{e:?}"
+    );
+    // DENY: policy state without a bucket (a concealed bucket never gets `document: None`), and a bucket without it
+    assert!(
+        answer(None, Some(policy(9, None)), 9)
+            .check_against(&named)
+            .is_err()
+    );
+    assert!(
+        answer(Some(ctx.clone()), None, 9)
+            .check_against(&named)
+            .is_err()
+    );
+    // DENY: an empty document is not "no policy", and a document above the bound is refused
+    assert!(
+        answer(Some(ctx.clone()), Some(policy(9, Some(b""))), 9)
+            .check_against(&named)
+            .is_err()
+    );
+    let over = vec![b'a'; BUCKET_POLICY_DOCUMENT_MAX + 1];
+    assert!(
+        answer(Some(ctx.clone()), Some(policy(9, Some(&over))), 9)
+            .check_against(&named)
+            .is_err()
+    );
+    // a BucketPolicy guard of another bucket is not compared with this bucket's content
+    let other = req(
+        vec![PolicyGuardKey::BucketPolicy {
+            bucket: bucket_id(0x31),
+        }],
+        Some(b"photos".to_vec()),
+    );
+    let a = PolicyStateAnswer {
+        guards: vec![(
+            PolicyGuardKey::BucketPolicy {
+                bucket: bucket_id(0x31),
+            },
+            present(4),
+        )],
+        bucket: Some(ctx),
+        bucket_policy: Some(policy(9, None)),
+    };
+    assert!(a.check_against(&other).is_ok());
+    // the document is never rendered
+    let p = policy(9, Some(b"SECRET-POLICY"));
+    assert!(!format!("{p:?}").contains("SECRET"), "{p:?}");
 }
 
 #[test]

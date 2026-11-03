@@ -27,10 +27,13 @@ use nv_stx_types::{
 use prost::Message;
 use zeroize::{Zeroize, Zeroizing};
 
+use core::num::NonZeroU64;
+
 use super::{
-    CandidateHolder, CredentialAnswer, GuardRead, LayoutTag, LbReadPlan, LbVerifiedContext,
-    LookupCredential, PageSummary, PolicyStateAnswer, ReadPlanToken, ReadPolicyState, ResolveRead,
-    ShapeReject, SigningKey, release_state_code, release_state_from_code,
+    BucketPolicyState, CandidateHolder, CredentialAnswer, GuardRead, LayoutTag, LbReadPlan,
+    LbVerifiedContext, LookupCredential, PageSummary, PolicyStateAnswer, ReadPlanToken,
+    ReadPolicyState, ResolveRead, ShapeReject, SigningKey, release_state_code,
+    release_state_from_code,
 };
 
 /// `LbReadPlan.etag`: at most 64 bytes (§3.6.11 R3, the stored ETag bound).
@@ -126,6 +129,28 @@ pub mod pb {
         pub guards: Vec<GuardAnswer>,
         #[prost(bytes = "vec", optional, tag = "2")]
         pub bucket_context: Option<Vec<u8>>,
+        #[prost(message, optional, tag = "3")]
+        pub bucket_policy: Option<BucketPolicyState>,
+    }
+
+    /// `BucketPolicyState` (SEAM-03 0.16, D13). `Debug` shows the document's length only.
+    #[derive(Clone, PartialEq, ::prost::Message)]
+    #[prost(skip_debug)]
+    pub struct BucketPolicyState {
+        #[prost(uint64, tag = "1")]
+        pub generation: u64,
+        #[prost(bytes = "vec", optional, tag = "2")]
+        pub document: Option<Vec<u8>>,
+    }
+
+    impl core::fmt::Debug for BucketPolicyState {
+        fn fmt(&self, f: &mut core::fmt::Formatter<'_>) -> core::fmt::Result {
+            // SEAM-03 INV-MD-38: R15, a policy document is never rendered (owner ruling C3)
+            f.debug_struct("BucketPolicyState")
+                .field("generation", &self.generation)
+                .field("document_len", &self.document.as_ref().map(Vec::len))
+                .finish()
+        }
     }
 
     /// `LbVerifiedContext`.
@@ -510,6 +535,10 @@ pub fn encode_policy_state_answer(
     Ok(encode(&pb::PolicyStateAnswer {
         guards: a.guards.iter().map(guard_to_pb).collect(),
         bucket_context: a.bucket.as_ref().map(Cbe::to_cbe_vec),
+        bucket_policy: a.bucket_policy.as_ref().map(|p| pb::BucketPolicyState {
+            generation: p.generation.get(),
+            document: p.document.clone(),
+        }),
     }))
 }
 
@@ -535,6 +564,17 @@ pub fn decode_policy_state_answer(
             .bucket_context
             .as_deref()
             .map(|b| cbe::<BucketContext>(b, OP_POLICY, "bucket_context is not a BucketContext"))
+            .transpose()?,
+        bucket_policy: w
+            .bucket_policy
+            .map(|p| {
+                // SEAM-02 INV-DM-22: the policy generation is a generation, never 0
+                Ok::<_, ShapeReject>(BucketPolicyState {
+                    generation: NonZeroU64::new(p.generation)
+                        .ok_or_else(|| reject(OP_POLICY, "bucket policy generation 0"))?,
+                    document: p.document,
+                })
+            })
             .transpose()?,
     };
     a.check_against(request)?;

@@ -46,6 +46,7 @@ pub(crate) static FAMILIES: &[Family] = &[
     f!(Domain::Namespace, 0x42, "NamespaceMembership", Plain, false, [("principal_id", Id)]),
     f!(Domain::Namespace, 0x43, "NamespaceRoleBinding", Plain, false, [("binding_id", Id)]),
     f!(Domain::Namespace, 0x44, "DestinationGrant", Plain, false, [("grant_id", Id)]),
+    f!(Domain::Namespace, 0x45, "S3CredentialById", Plain, false, [("credential_id", Id)]),
     f!(Domain::Namespace, 0x50, "IndexEntry", Plain, false, [("bucket_id", Id), ("field_id", U32), ("typed_value", Typed), ("key", Esc), ("generation", Id)]),
     f!(Domain::Namespace, 0x51, "IndexDefinition", Plain, false, [("bucket_id", Id), ("field_id", U32)]),
     f!(Domain::Namespace, 0x60, "QuotaReservation", QuotaScope, false, [("scope_kind", U8), ("scope_id", Id), ("reservation_id", Id)]),

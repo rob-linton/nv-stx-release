@@ -42,7 +42,9 @@ use nv_stx_metadata::authority::{
     ObjectHeadKey, ObjectSelector, ObjectVersionKey, PublicationMarkerKey, Record, RecordKey,
     TxnOptions, VersionRecordView, Versioned, ambiguous_commit, conflict,
 };
+use nv_stx_metadata::error::MdCodecError;
 use nv_stx_metadata::families::validate_key;
+use nv_stx_metadata::key::{DomainClass, read_header};
 use nv_stx_metadata::records::publication::{
     EntryKind, ObjectHead, ObjectVersion, PublicVersionKind, PublicationMarker, decode_object_head,
 };
@@ -152,6 +154,46 @@ impl WriteBuffer {
         self.muts.push(m);
         Ok(())
     }
+}
+
+/// BucketEncryptionProfile, BucketTransformConfig and BucketRecord family tags (SEAM-03 §3.4.4).
+const FAMILY_BUCKET_ENCRYPTION_PROFILE: u8 = 0xC1;
+const FAMILY_BUCKET_TRANSFORM_CONFIG: u8 = 0xC2;
+const FAMILY_BUCKET_RECORD: u8 = 0x03;
+
+/// SEAM-03 0.16 §3.6.1 (owner ruling C2): a write set that mutates a bucket's `0xC1` or `0xC2` record must also
+/// mutate that bucket's BucketRecord `0x03`, whose denormalised `context` the `ReadPolicyState` read serves. CP-019
+/// enforces it on every commit, never its callers; a refused write set writes nothing.
+///
+/// # Errors
+/// `MD_VALUE_MALFORMED` (a writer never stores what a reader refuses) for an uncoupled change, or a key of those
+/// families that does not decode.
+pub fn check_bucket_context_coupling<'a>(
+    keys: impl IntoIterator<Item = &'a [u8]>,
+) -> Result<(), MdError> {
+    let mut inputs = Vec::new();
+    let mut records = Vec::new();
+    for key in keys {
+        let (h, mut r) = read_header(key)?;
+        if h.domain != DomainClass::Namespace {
+            continue;
+        }
+        let into = match h.family {
+            FAMILY_BUCKET_ENCRYPTION_PROFILE | FAMILY_BUCKET_TRANSFORM_CONFIG => &mut inputs,
+            FAMILY_BUCKET_RECORD => &mut records,
+            _ => continue,
+        };
+        // the namespace (tenant, namespace) and the bucket name one bucket; both families key by bucket_id first
+        into.push((h.tenant, h.namespace, r.id()?));
+    }
+    // SEAM-03 INV-MD-38: a BucketContext input never changes without its BucketRecord rewritten in the same commit
+    if inputs.iter().any(|b| !records.contains(b)) {
+        return Err(MdCodecError::ValueMalformed(
+            "a bucket encryption or transform record changed without its BucketRecord",
+        )
+        .into());
+    }
+    Ok(())
 }
 
 /// Whether `cond` holds for the head read under lock (`None`: no head record).
@@ -561,6 +603,12 @@ impl GuardedTxn for TikvTxn<'_> {
             ) {
                 return Err(self.abort(e).await);
             }
+        }
+        // SEAM-03 INV-MD-38: §3.6.1's coupling is checked over the whole write set before anything is applied
+        if let Err(e) =
+            check_bucket_context_coupling(self.buf.muts.iter().map(|m| m.key.as_slice()))
+        {
+            return Err(self.abort(e).await);
         }
         if let Err(e) = self.apply().await {
             return Err(self.abort(e).await);
