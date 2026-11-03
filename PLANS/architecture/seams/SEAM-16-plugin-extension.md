@@ -1909,7 +1909,7 @@ frames, §3.19.5). Known entries:
 
 | Provider | `link-mode` | Reason |
 |---|---|---|
-| CP-013, CP-014, CP-015, CP-016, CP-017, CP-018, CP-019, CP-021 | `static` | Mandatory DEV-0 foundation, matching-build Rust, direct typed calls [ARCH] (MVP §4 L304; PDE §7 L145). CP-015 is `static` but optional, and it is absent from every `generic-host` artifact, so "mandatory" applies to the other listed providers (MVP §24 L1775; SEAM-19 INV-DEP-58; §3.32). (0.18) CP-018 is `static` and swappable but optional too. With no authorization provider selected, the core's owner-only evaluator decides and fails closed (operator directive, 3 November 2026; SEAM-14 0.14 §3.11.1). Its absence never blocks startup or readiness |
+| CP-013, CP-014, CP-015, CP-016, CP-017, CP-018, CP-019, CP-021 | `static` | Mandatory DEV-0 foundation, matching-build Rust, direct typed calls [ARCH] (MVP §4 L304; PDE §7 L145). CP-015 is `static` but optional, and it is absent from every `generic-host` artifact, so "mandatory" applies to the other listed providers (MVP §24 L1775; SEAM-19 INV-DEP-58; §3.32). (0.18) CP-018 is `static` and swappable but optional too. With no authorization provider selected, the core's owner-only evaluator decides and fails closed (operator directive, 3 November 2026; SEAM-14 0.14 §3.11.1, pending in #539). Its absence never blocks startup or readiness |
 | CP-022 | `static` into nv-stx-kms only | KMS boundary (SEAM-22) |
 | CP-009, CP-010, CP-011 | `cdylib` behind the provider C ABI, loaded only when selected by an installation | "Unselected packages physically absent" for the eight-combination matrix [ARCH] (MVP §18 L1342); qualified C ABI adapters are an architecture-sanctioned form for trusted high-frequency providers [ARCH] (MVP §4 L302) [PROPOSED choice] |
 | CP-012 | `cdylib`, loaded only when an EC protection profile is selected | Not part of the eight-combination matrix; replica-only (M1) deployments then carry no EC code; EC is qualified in M2 [ARCH] (COV §2 L49; MVP §21 L1572) [PROPOSED choice] |
@@ -2141,11 +2141,17 @@ packaged, hosted and reached.
      - `ERR_LIMIT_EXCEEDED`: a selector over 256 bytes, or an answer that would exceed `max_body`;
      - `ID_UNSUPPORTED_EVIDENCE_FORMAT`: a format code this provider does not collect;
      - `ERR_DEPENDENCY_UNAVAILABLE`: the device is absent or failing;
-     - `ERR_DEADLINE_EXCEEDED`: the dispatch deadline expired.
+     - `ERR_DEADLINE_EXCEEDED`: the dispatch deadline expired at the provider. This is a completed read-only answer,
+       effect `none`. The host's own expiry is different: `ChannelError::DeadlineExceeded`, effect `unknown`
+       (§3.19.5).
    - An unknown method is answered `ERR_UNSUPPORTED`, as §3.19.5's implemented subset requires until
      `EXT_UNSUPPORTED` is registered. Methods 2 and up are reserved for node-key custody (OD-EXT-38) and answer the
      same until it is decided.
    - The collector makes no retries beyond the challenge's attempt budget (SEAM-13 §3.8 `EvidenceSource`).
+   - On the agent, a provider status is read with `DispatchReply::status_code()`, and an unregistered status fails
+     closed as `EXT_PROVIDER_UNAVAILABLE` (§3.19.5). A failure after the request was sent raises through
+     `ChannelError::to_error` with effect `unknown`. For `Collect` that is harmless: collection changes no nv-stx
+     state and consumes no challenge, so the agent asks again within the challenge's budget or reports the failure.
 4. **The collector is an untrusted requester** (INV-EXT-84), as SEAM-13 §3.8 rates `EvidenceSource`.
    - Its answer is opaque evidence. Only the verifier worker parses it, and verifies it against the challenge nonce,
      the pinned roots and the reference set.
@@ -3309,7 +3315,7 @@ carry the corresponding verification [ARCH] (CHECK §Follow-up L29).
 | CT-EXT-89 | `nvpv/1` framing and golden bytes (0.17; INV-EXT-81). The prost encodings of `Hello`, `HelloAck`, `Dispatch` and `DispatchResult` equal the fixtures in `schemas/rpc/fixtures/ext-provider/messages.v1/`, which come only from the independent encoder `tools/fixture-ref/nvpv_ref.py` (`--check`). The header fixtures in `frame-header.v1/` are accepted or refused as named: a good `DISPATCH` header; `NVWK` magic; a `HELLO` over 64 KiB; an undefined flag bit. A body length over the cap is refused after exactly 24 bytes have been read | unit | M0 |
 | CT-EXT-90 | Attestation providers fail closed (0.18, §3.19.6, INV-EXT-82, INV-EXT-83). **DENY:**<br>- a verifier with no attestation provider linked issues no `Tpm20QuoteV1` or `Bf3SpdmRedfishV1` challenge and refuses that evidence with `ID_UNSUPPORTED_EVIDENCE_FORMAT`;<br>- the agent with no collector answers `EXT_PROVIDER_MISSING`, and never falls back to another format or to `DevelopmentNone` in production;<br>- verifier start is refused for a provider registering an unknown code, code 4 under `bluefield`, or a code already held.<br>**PRESERVE:** with `nv-stx-attest-tpm` linked, the CT-ID-58 vectors verify byte-identically through the provider, and `DevelopmentNone` still works in the development trust domain. Written with the attestation move | unit | DEV-0 |
 | CT-EXT-91 | `Collect` over `nvpv/1` (0.18, §3.19.6 items 3-4, INV-EXT-84), against a fixture TPM. **PRESERVE:** a quote container that the verifier half accepts. **DENY:**<br>- an undecodable request is `ERR_MALFORMED_MESSAGE`;<br>- a 257-byte selector is `ERR_LIMIT_EXCEEDED`;<br>- a foreign format code is `ID_UNSUPPORTED_EVIDENCE_FORMAT`;<br>- an absent device is `ERR_DEPENDENCY_UNAVAILABLE`;<br>- method 2 is `ERR_UNSUPPORTED` (§3.19.5 implemented subset);<br>- a tampered answer is refused by the verifier, never admitted.<br>Then on the NitroTPM test instance (generic-host evidence, `virtualized-host`). Written with the collector | unit + generic-host | M0 |
-| CT-EXT-92 | No hardware attestation in core (0.18, INV-EXT-82). The SEAM-01 check fails on a planted vendor identifier, feature or dependency in a core crate, and on an edge to a verifier half from anything but nv-stx-verifier. It passes on the provider packages and on comments. The real workspace is green after the move. Its SEAM-01 CT-WS number is assigned by the SEAM-01 change | static | M0 |
+| CT-EXT-92 | No hardware attestation in core (0.18, INV-EXT-82). The dependency half is already SEAM-01 INV-WS-60 (R1, #520): no `tss-esapi*`, `tpm2-*` or `tss2-*` crate in a core crate or core-only artifact, transitively. The new SEAM-01 check covers the rest: it fails on a planted vendor identifier or feature in a core crate, and on an edge to a verifier half from anything but nv-stx-verifier. It passes on the provider packages and on comments. The real workspace is green after the move. Its SEAM-01 CT-WS number is assigned by the SEAM-01 change | static | M0 |
 
 ## 11 Related seams
 
