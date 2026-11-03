@@ -3,7 +3,7 @@
 | Field | Value |
 |---|---|
 | Seam ID / slug / code | SEAM-08 / lb-storage-rpc / RPC |
-| Version | 0.8 (draft for M0 freeze) |
+| Version | 0.9 (draft for M0 freeze) |
 | Status | Draft: [ARCH] items are architecture decisions; [PROPOSED] items need M0 review |
 | Date | 31 October 2026 |
 | Guarding skill | `.claude/skills/nv-stx-seam-lb-storage-rpc/SKILL.md` |
@@ -216,6 +216,7 @@ protobuf body (OD-RPC-01). All integers are big-endian. Over Unix-domain sockets
 |---|---|---|---|
 | `0x01` | `HELLO` | 0 | `Hello` |
 | `0x02` | `HELLO_ACK` | 0 | `HelloAck` |
+| `0x03` | `HELLO_FINISH` | 0 | `HelloFinish { channel_binding_proof: bytes(1..=72) }` (0.9; initiator only, §3.6 rule 15) |
 | `0x10` | `REQUEST` | new | `Envelope` (opens the stream) |
 | `0x11` | `RESPONSE` | existing | `ResponseEnvelope` (`END_STREAM` on the terminal response) |
 | `0x12` | `EVENT` | existing | `StreamEvent` (window grant/posted/released, stream end, progress, permit, load report, invalidation) |
@@ -381,9 +382,11 @@ message and is rejected with `PROTOCOL_VIOLATION`.
 ```mermaid
 stateDiagram-v2
   [*] --> Connected: transport up (UDS connect or TLS 1.3 handshake complete, no early data)
-  Connected --> HelloSent: initiator sends HELLO
-  HelloSent --> Ready: HELLO_ACK valid (identity, admission, version, required features)
+  Connected --> HelloSent: initiator sends HELLO (no proof)
+  HelloSent --> FinishSent: HELLO_ACK valid (identity, admission, acceptor proof, version, required features); initiator sends HELLO_FINISH (its proof)
+  FinishSent --> Ready: initiator side; the acceptor reaches Ready when HELLO_FINISH verifies (rule 15)
   HelloSent --> Closed: SESSION_ERROR / hello_timeout
+  FinishSent --> Closed: SESSION_ERROR (acceptor refused the proof) / hello_timeout
   Ready --> Draining: GOAWAY sent or received
   Ready --> Closed: ping misses, PROTOCOL_VIOLATION, identity or admission revoked
   Draining --> Closed: all streams ended or drain budget spent (remaining streams cancelled)
@@ -405,7 +408,7 @@ stateDiagram-v2
 | `authorized_namespaces_generation` | u64 | per-stream namespace checks use this snapshot; refresh on change | [PROPOSED] |
 | `max_frame_body`, `max_streams`, `initial_event_credits` | u32 | agreed value is the minimum of both | [PROPOSED] |
 | `payload_transports` | set of `TransportKind` (SEAM-09) | input to transport planning | [PROPOSED] |
-| `nonce`, `channel_binding_proof` | 32 B, signature | proof of possession of the service key over (both nonces, session transport binding) | [ARCH] proof of possession (MVP §3 L268); construction [PROPOSED], details SEAM-13 |
+| `nonce`, `channel_binding_proof` | 32 B, signature (DER, 1-72 B) | proof of possession of the service key over (both nonces, session transport binding). (0.9) Only the acceptor's proof travels here, in `HelloAck.hello`; the initiator's `Hello` carries none, because SEAM-13 §3.14 `transcript_v1` covers the acceptor's nonce and share, and the initiator sends its proof in `HELLO_FINISH` (rule 15) | [ARCH] proof of possession (MVP §3 L268); construction [PROPOSED], details SEAM-13 |
 | `trust_bundle_generation` | u64 | generation of the trust bundle the sender verifies peers against; input to the channel-binding proof (SEAM-13 §3.14) | [PROPOSED] |
 | `service_cert_chain` | `Option<Vec<DER>>`, ≤ 8 KiB | the sender's admitted service certificate chain; required on Unix-domain sessions (the receiver verifies `channel_binding_proof` with its key, SEAM-13 §3.14); absent on mTLS sessions, where the TLS handshake supplies it | [PROPOSED] |
 | `cap_key_id` | u32 | `HELLO_ACK` only: chosen by the acceptor, unique per acceptor instance generation; names this session's capability MAC key and is the value SEAM-14 `CapHeader.session_key_id` carries | [PROPOSED] (SEAM-14 §3.15, OD-AUZ-04 (a)) |
@@ -444,7 +447,8 @@ Rules:
      - `max_frame_body`, `max_streams` and `initial_event_credits` are never 0 (nv-stx7's review of #422, F2);
      - `payload_transports` holds no code 0. A SEAM-09 `TransportKind` code this release does not know is ignored
        (§5 staged rollout);
-     - `nonce` is 32 bytes and `channel_binding_proof` is non-empty;
+     - `nonce` is 32 bytes. (0.9) `channel_binding_proof` is empty in an initiator's `Hello`
+       (`UnexpectedProof`) and 1-72 bytes in a `HelloAck`'s `hello` (`MissingProof`, `ProofLength`);
      - on a Unix-domain session, `service_cert_chain` is non-empty, has no empty certificate and totals at most
        8 KiB, and `cap_key_share` is 1-256 bytes. On an mTLS session both are absent;
      - (0.6) the `HelloAck` permit-key fields follow rule 14: all three on a `Storage` acceptor's ack to an `Lb`
@@ -465,10 +469,13 @@ Rules:
    - A version mismatch is `VERSION_UNSUPPORTED` from either side in the same way.
    - (0.3; nv-stx7's review of #432) Role pairing: an lb session pairs `Lb` with `Storage` (C1-C3), a C4 peer session
      pairs `Storage` with `Storage`, and `Lb` with `Lb` is never a session (`PROTOCOL_VIOLATION`).
-8. [PROPOSED] (0.3) **The handshake gate.** Before `Ready` a side accepts exactly one frame, the peer's HELLO
-   (acceptor) or HELLO_ACK (initiator), or a `SESSION_ERROR`, which ends the session. Any other frame, or a second
-   HELLO, is `PROTOCOL_VIOLATION`. `Ready` is entered only after the receiver has validated, verified (SEAM-13/14) and
-   negotiated that body. A HELLO or HELLO_ACK after `Ready` is `PROTOCOL_VIOLATION`. `hello_timeout_ms` counts from
+8. [PROPOSED] (0.3; 0.9) **The handshake gate.** Before `Ready` a side accepts only the peer's handshake frames, each
+   once and in order, or a `SESSION_ERROR`, which ends the session. The acceptor takes the HELLO, then (after it has
+   validated, verified and negotiated it and sent HELLO_ACK) the HELLO_FINISH. The initiator takes the HELLO_ACK. Any
+   other frame, a second HELLO, HELLO_ACK or HELLO_FINISH, or a HELLO_FINISH at the initiator, is
+   `PROTOCOL_VIOLATION`. `Ready` is entered only after the receiver has validated, verified (SEAM-13/14) and
+   negotiated what it received (rule 15 for the two sides). A HELLO, HELLO_ACK or HELLO_FINISH after `Ready` is
+   `PROTOCOL_VIOLATION`. `hello_timeout_ms` counts from
    the start of the session. The frame decoder's limits follow the session: `PRE_HELLO` before `Ready`, then the
    agreed `max_frame_body`, with `INLINE_PAYLOAD` defined only when `inline.small-payload` is enabled.
 9. [PROPOSED] (0.3) **Streams and control-event credits.**
@@ -569,6 +576,33 @@ Rules:
       on the recorded verdict (SEAM-05 §3.7 crash-state table and §3.25 recovery; INV-IO-21, INV-IO-22). A candidate with no recorded
       verified verdict is abandoned, `NotCommitted` only after fencing, and never published. `Reconcile` answers from
       the recorded verdict, never by verifying again.
+15. [PROPOSED] (0.9) **HELLO_FINISH, the initiator's proof** (the SEAM-13 owner's ruling (a), 3 November 2026;
+    SEAM-13 §3.14 note in the SEAM-13 change that cites this one).
+    - **Why.** SEAM-13 §3.14 `transcript_v1` covers the acceptor's node id, nonce, instance generation and both
+      `cap_key_share`s, and each side verifies the other's proof. The initiator sends HELLO first, so it can sign only
+      once it has the HELLO_ACK.
+    - **Order, on both transports** (one proof construction for both, SEAM-13): HELLO (the initiator's, no proof) →
+      HELLO_ACK (the acceptor's proof, `signer_side` 2) → HELLO_FINISH (the initiator's proof, `signer_side` 1).
+      Both proofs cover the same `transcript_v1` fields, but not the same bytes. `signer_side` is the domain
+      separator, so each verifier rebuilds the transcript with the signer's side, and a proof made over the other
+      side's transcript never verifies (nv-stx7's review of #550, B1).
+    - **The acceptor** verifies HELLO_FINISH before it reads the next frame, and enters `Ready` only then. Until then it
+      accepts no capability and processes no REQUEST. A missing, empty, oversized or invalid proof closes the session
+      with `ID_KEY_POSSESSION_FAILED` (SEAM-13); a malformed body is `PROTOCOL_VIOLATION`.
+    - **The initiator** sends HELLO_FINISH only after it has verified the HELLO_ACK (the acceptor's proof included)
+      and is `Ready` once it has sent it. It may send REQUESTs right behind HELLO_FINISH, as a TLS 1.3 client may after
+      Finished: frames arrive in order, the acceptor verifies first, and a failed proof closes the session before any
+      REQUEST is processed. The initiator's machine reports those streams as it reports every stream open at a peer
+      `SESSION_ERROR`, as `Abandoned` (reconciled by their identity, SEAM-20 INV-ERR-13), never as done; no work was
+      done on them. Its first capability travels behind HELLO_FINISH; it is
+      bound to this channel and its key, so it is worthless unless the acceptor's verification succeeds. The initiator
+      receives no RESPONSE before the acceptor has verified, so it never acts on unverified acceptor state. A fourth
+      message adds no property (the SEAM-13 owner's reading, 3 November 2026).
+    - **Capability key** (SEAM-14 §3.15.1): it may be derived at HELLO_ACK; no capability is accepted before both
+      proofs have verified on the accepting side.
+    - **Machine** (`nv-stx-rpc::machine`): the initiator builds the frame with `Session::send_finish(proof)` and only
+      then may call `hello_verified`; the acceptor's `hello_verified` waits for HELLO_FINISH, and
+      `Session::finish_verified` is its only path to `Ready`. `hello_timeout_ms` covers the whole handshake.
 
 ### 3.7 Peer authentication per transport
 
@@ -2043,3 +2077,4 @@ A change to this seam updates, in the same change set:
 | 0.6 | 3 November 2026 | WP-D0-16 P5 permit MAC (lane nv-stx8; D36; plan `PLANS/implementation/notes/WP-D0-16-P5-seam-08-0.6-permit-mac.md`; HELD). **OD-RPC-08 is decided** (D14; the XO ruling on the key, 3 November 2026). **(1)** `PermitAuth.alg` 1 is HMAC-SHA256 through aws-lc-rs, and `PermitAuth` gains `key_generation = 4`. **(2)** §3.6 rule 14 defines the per-session permit key. A `Storage` acceptor sends a fresh random 16-byte key to an `Lb` initiator in `HELLO_ACK`, with `permit_key_ref = 3`, `permit_key = 4` and `permit_key_generation = 5` (the session epoch). The three are absent on every other pairing. Storage creates the key with `PermitKey::generate` (aws-lc-rs `SystemRandom`, no fallback). It retains the key past the session while a staged candidate citing it can be reconciled, bounded by the reconcile window. Rules agreed with nv-stx, the consumer: (a) the verified-permit verdict is durable in the staged candidate before publication, behind the records' `fdatasync`; (b) recovery never re-verifies, because the key is never persisted, so a candidate without a recorded verdict is abandoned (SEAM-05 §3.25). Rule 5 is scoped to capability keys. **(3)** §3.28 gives the fixed MAC input, which one shared `permit_mac_input` builds for the signer and the verifier, and the verification order with a constant-time compare. **(4)** §3.8 check 3 follows SEAM-14 0.12 (D4b, nv-stx7): the holder is an `InstanceRef` with a device context, and the execution comparison is the stream's `ExecutionRef` check. **(5)** §7 adds the permit-key secrecy row, and CT-RPC-12 gains its unit and golden half. No INV ID, CT ID, status number, method ID or feature bit changes. `SEAM_VERSION` 0.6 with the catalogue and the proto and `features.toml` headers |
 | 0.7 | 3 November 2026 | WP-D0-16 P5-3b (lane nv-stx8; D36, D11 of the gateway leg; plan `PLANS/implementation/notes/WP-D0-16-P5-3b-seam-08-0.7-meta-bodies.md`; HELD; stacked on 0.6's #507 via P5-2 #517). It gives the C2 META wire bodies for methods 1 `ResolveRead`, 4 `LookupCredential` and 8 `ReadPolicyState`. `envelope.proto` imports SEAM-03's `md-lb-adapter.v1.proto`. `Envelope.body` gains members 20-22 and `ResponseEnvelope.body` gains 19-21, typed by SEAM-03's messages; the rest stay reserved. There is no separate `meta.proto` (§3.20 and the header row amended). §3.28 states the META rules: the shared header checks, no `commit_id` or capability, the method-body match, bit 15 for method 8, the carriage bounds, and an authoritative `ErrorStatus` on a non-`OK` response. `nv-stx-rpc` carries each body as its encoded bytes (wire-identical; L1 cannot depend on L2 `nv-stx-metadata`), never prints them in `Debug`, and hands a response body over in a zeroizing buffer (`CredentialAnswer` holds the scoped signing key). CT-RPC-01 gains META cases embedding SEAM-03's own golden bodies. SEAM-03 is unchanged. No INV ID, CT ID, status number, method ID or feature bit changes. `SEAM_VERSION` 0.7 with the catalogue and the proto and `features.toml` headers |
 | 0.8 | 3 November 2026 | The #507 follow-up (lane nv-stx8; escalation tick-train44-stack-gate-bypass-507; plan `PLANS/implementation/notes/WP-D0-16-P5-seam-08-0.6-key-hygiene.md` §4; HELD; [PROPOSED]). **(1) The permit key is 32 bytes** (XO ruling on the retroactive gates' L1, 3 November 2026: RFC 2104 §3 strongly discourages HMAC keys shorter than the hash output, L = 32 for SHA-256; the cost is 16 bytes per `HELLO_ACK`, once per session). The §3.6 field table, HELLO_ACK validation and rule 14, §3.28 and OD-RPC-08 say 32; `permit_key_ref` stays 16 bytes (an identifier). No feature bit or field number changes: no 0.6 or 0.7 build is deployed (development only, D24), and a peer that sends a 16-byte key is refused with `PROTOCOL_VIOLATION` (`HelloError::PermitKey`), fail closed. **(2) Both sides check the length.** The acceptor writes `HelloAck` fields 3-5 only through `PermitKey::write_to_ack` (fixed-size key); the initiator refuses any other length (`PermitKey::from_slices`). **(3) Rule 14's "zeroized when dropped" and "never logged" now hold on every path** (the gates' A1/A2, code only): `proto::HelloAck` wipes `permit_key` on drop; `hello::decode_hello_ack` refuses a repeated field 3, 4 or 5 (`DuplicateField`) or a malformed field encoding (`Undecodable`) before prost could merge a repeated `bytes` field and leave a copy in freed heap; `PermitKey::from_slices` copies straight into the zeroizing struct. Golden fixtures from the independent writers: `hello.v1` gains `ack-permit-key-duplicated`, `ack-permit-key-16` and `ack-permit-key-31` (all refused); every `exec.v1` permit tag is recomputed by Python under the 32-byte key. No INV, CT, OD or error code is added or renumbered. `SEAM_VERSION` 0.8 |
+| 0.9 | 3 November 2026 | HELLO_FINISH (lane nv-stx8; plan `PLANS/implementation/notes/WP-D0-16-P5-3c0-seam-08-0.9-hello-finish.md`; HELD; stacked on 0.8 #547; [PROPOSED]), the prerequisite of P5-3c. SEAM-13 §3.14 `transcript_v1` covers the acceptor's nonce, identity and share, so the initiator could not sign its proof in HELLO; the SEAM-13 owner (lane nv-stx7) ruled a third frame, (a), over zero-filled acceptor fields, (b), which would lose the acceptor-nonce freshness and the share binding. **New frame `0x03 HELLO_FINISH`** (stream 0, `HelloFinish { channel_binding_proof }`, 1-72 bytes DER) carries the initiator's proof; the initiator's `Hello` carries none (`UnexpectedProof`), the acceptor's `HelloAck.hello` carries its own (1-72 bytes). §3.3 frame table; §3.6 diagram, field row, rule 6, rule 8 (the gate takes HELLO then HELLO_FINISH at the acceptor) and new rule 15: the acceptor is `Ready` only after HELLO_FINISH verifies (a failure is SEAM-13 `ID_KEY_POSSESSION_FAILED`), the initiator once it has sent it and may pipeline REQUESTs behind it (TLS 1.3 client-after-Finished; the SEAM-13 owner's reading). `nv-stx-rpc`: `FrameType::HelloFinish`, `proto::HelloFinish`, `hello::validate_hello(.., sender)` and `validate_hello_finish`, `machine::Session::send_finish` / `finish_verified`. No feature bit: nothing is deployed (D24), and a 0.8 peer fails closed (its HELLO proof is refused, or it never sends HELLO_FINISH and times out). Golden fixtures from the independent writers (`nvrpc_frame.py`, `nvrpc_hello.py`). No INV, CT, OD or status number is added or renumbered. `SEAM_VERSION` 0.9 |

@@ -4,8 +4,11 @@
 //! every received frame to [`Session::on_frame`] with a monotonic time in milliseconds, calls [`Session::poll`] on a
 //! timer, and executes the [`Action`]s it gets back. The machine decides what is allowed in which state, answers PING,
 //! tracks the stream table and the control-event credits, drives GOAWAY drain and liveness, and closes on the first
-//! violation. Ready is reachable only through [`Session::hello_verified`], which the service calls after the SEAM-13
-//! and SEAM-14 checks of the peer's HELLO (§3.6 rule 1: no application work before the authenticated handshake).
+//! violation. Ready is reachable only after the SEAM-13 and SEAM-14 checks of the handshake (§3.6 rule 1: no
+//! application work before the authenticated handshake). Since 0.9 (§3.6 rule 15) the handshake has three messages:
+//! the initiator reaches Ready through [`Session::send_finish`] then [`Session::hello_verified`], the acceptor through
+//! [`Session::hello_verified`] then, once the initiator's HELLO_FINISH has arrived and verified,
+//! [`Session::finish_verified`].
 //!
 //! Every peer-driven piece of state is bounded: at most `max_streams` stream entries, one outstanding PING, and `u32`
 //! credits. Nothing here reads a clock (INV-RPC-27).
@@ -183,6 +186,15 @@ pub enum LocalError {
     BadGrant,
     /// `hello_verified` without the peer's HELLO (or HELLO_ACK) received first.
     NoHello,
+    /// (0.9) The initiator called `hello_verified` before [`Session::send_finish`]: Ready never precedes HELLO_FINISH.
+    FinishNotSent,
+    /// (0.9) The acceptor called `finish_verified` without a HELLO_FINISH received after `hello_verified`.
+    NoFinish,
+    /// (0.9) A handshake call made on the wrong side, twice, or out of order (`send_finish` on the acceptor or a
+    /// second time, `finish_verified` on the initiator, a second `hello_verified`).
+    HandshakeOrder,
+    /// (0.9) A `send_finish` proof outside 1..=[`crate::hello::MAX_CHANNEL_BINDING_PROOF`] bytes.
+    ProofLength,
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -203,6 +215,8 @@ pub struct Session {
     phase: Phase,
     created_ms: u64,
     hello_received: bool,
+    /// (0.9) Initiator: HELLO_FINISH was built by `send_finish`. Acceptor: the peer's HELLO_FINISH has arrived.
+    finish_done: bool,
     negotiated: Option<Negotiated>,
     ids: StreamIds,
     last_local: u64,
@@ -227,6 +241,7 @@ impl Session {
             phase: Phase::Handshake,
             created_ms: now_ms,
             hello_received: false,
+            finish_done: false,
             negotiated: None,
             ids: StreamIds::new(side),
             last_local: 0,
@@ -256,6 +271,11 @@ impl Session {
     /// `DecodeLimits::PRE_HELLO`; after, the agreed `max_frame_body`, with `INLINE_PAYLOAD` defined only when
     /// `inline.small-payload` is in the enabled set.
     pub fn decode_limits(&self) -> DecodeLimits {
+        // §3.6 rule 8: PRE_HELLO until Ready (0.9: the acceptor is negotiated but not yet Ready while it waits for
+        // HELLO_FINISH)
+        if self.phase == Phase::Handshake {
+            return DecodeLimits::PRE_HELLO;
+        }
         match self.negotiated {
             None => DecodeLimits::PRE_HELLO,
             Some(n) => DecodeLimits {
@@ -346,10 +366,20 @@ impl Session {
                 self.hello_received = true;
                 return Vec::new();
             }
+            // SEAM-08 INV-RPC-18: the acceptor takes one HELLO_FINISH, and only after its own HELLO_ACK went out
+            // (`hello_verified`); the initiator never takes one (0.9, §3.6 rules 8 and 15)
+            if self.side == Side::Acceptor
+                && h.frame_type() == FrameType::HelloFinish
+                && self.negotiated.is_some()
+                && !self.finish_done
+            {
+                self.finish_done = true;
+                return Vec::new();
+            }
             return self.violation();
         }
         match h.frame_type() {
-            FrameType::Hello | FrameType::HelloAck => self.violation(),
+            FrameType::Hello | FrameType::HelloAck | FrameType::HelloFinish => self.violation(),
             FrameType::Ping => self.on_ping(body),
             FrameType::Pong => self.on_pong(body),
             FrameType::GoAway => self.on_goaway(body, now_ms),
@@ -532,9 +562,13 @@ impl Session {
         }
     }
 
-    /// Moves to Ready after the service has verified the peer's HELLO (or HELLO_ACK) and negotiated (SEAM-13/14 checks,
-    /// then [`crate::hello::negotiate_hello`]). The only path to Ready. The caller calls it before it feeds the next
-    /// frame: any frame other than SESSION_ERROR that arrives before Ready is a `PROTOCOL_VIOLATION`.
+    /// Records the negotiation after the service has verified the peer's HELLO (or HELLO_ACK) (SEAM-13/14 checks, then
+    /// [`crate::hello::negotiate_hello`]). The caller calls it before it feeds the next frame: any frame other than
+    /// SESSION_ERROR that arrives too early is a `PROTOCOL_VIOLATION`.
+    ///
+    /// 0.9 (§3.6 rule 15): on the **initiator** it moves to Ready, and only after [`Session::send_finish`] built the
+    /// HELLO_FINISH (else [`LocalError::FinishNotSent`]). On the **acceptor** it does not: the session then waits for
+    /// the initiator's HELLO_FINISH, and [`Session::finish_verified`] is the acceptor's only path to Ready.
     pub fn hello_verified(
         &mut self,
         negotiated: Negotiated,
@@ -546,7 +580,64 @@ impl Session {
         if !self.hello_received {
             return Err(LocalError::NoHello);
         }
-        self.negotiated = Some(negotiated);
+        if self.negotiated.is_some() {
+            return Err(LocalError::HandshakeOrder);
+        }
+        // SEAM-08 INV-RPC-18: neither side is Ready before the initiator's proof exists (0.9, §3.6 rule 15)
+        match self.side {
+            Side::Initiator => {
+                if !self.finish_done {
+                    return Err(LocalError::FinishNotSent);
+                }
+                self.negotiated = Some(negotiated);
+                self.phase = Phase::Ready;
+            }
+            Side::Acceptor => self.negotiated = Some(negotiated),
+        }
+        self.last_rx_ms = now_ms;
+        Ok(())
+    }
+
+    /// (0.9, §3.6 rule 15) The initiator's HELLO_FINISH: after the HELLO_ACK has been received and verified (the
+    /// acceptor's proof included), the caller passes its own SEAM-13 §3.14 proof (`signer_side` 1) and sends the
+    /// returned frame, then calls [`Session::hello_verified`]. Once per session, initiator only, 1..=72 bytes.
+    pub fn send_finish(&mut self, proof: Vec<u8>) -> Result<Action, LocalError> {
+        if self.side != Side::Initiator || self.finish_done {
+            return Err(LocalError::HandshakeOrder);
+        }
+        if self.phase != Phase::Handshake {
+            return Err(LocalError::NotReady);
+        }
+        if !self.hello_received {
+            return Err(LocalError::NoHello);
+        }
+        if proof.is_empty() || proof.len() > crate::hello::MAX_CHANNEL_BINDING_PROOF {
+            return Err(LocalError::ProofLength);
+        }
+        let body = proto::HelloFinish {
+            channel_binding_proof: proof,
+        }
+        .encode_to_vec();
+        let action = self
+            .send(FrameType::HelloFinish, 0, body)
+            .ok_or(LocalError::ProofLength)?;
+        self.finish_done = true;
+        Ok(action)
+    }
+
+    /// (0.9, §3.6 rule 15) The acceptor's only path to Ready: after `hello_verified`, a HELLO_FINISH was received, and
+    /// the service has checked it ([`crate::hello::validate_hello_finish`]) and verified its proof with SEAM-13. A
+    /// failed verification is not reported here: the service ends the session (`ID_KEY_POSSESSION_FAILED`).
+    pub fn finish_verified(&mut self, now_ms: u64) -> Result<(), LocalError> {
+        if self.side != Side::Acceptor {
+            return Err(LocalError::HandshakeOrder);
+        }
+        if self.phase != Phase::Handshake {
+            return Err(LocalError::NotReady);
+        }
+        if self.negotiated.is_none() || !self.finish_done {
+            return Err(LocalError::NoFinish);
+        }
         self.phase = Phase::Ready;
         self.last_rx_ms = now_ms;
         Ok(())

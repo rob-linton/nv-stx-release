@@ -34,6 +34,8 @@ pub enum FrameType {
     Hello = 0x01,
     /// `HELLO_ACK`, stream 0.
     HelloAck = 0x02,
+    /// `HELLO_FINISH`, stream 0: the initiator's channel-binding proof (0.9, §3.6 rule 15).
+    HelloFinish = 0x03,
     /// `REQUEST`, opens a stream.
     Request = 0x10,
     /// `RESPONSE`, existing stream.
@@ -78,9 +80,10 @@ impl StreamClass {
 
 impl FrameType {
     /// Every frame type.
-    pub const ALL: [FrameType; 11] = [
+    pub const ALL: [FrameType; 12] = [
         FrameType::Hello,
         FrameType::HelloAck,
+        FrameType::HelloFinish,
         FrameType::Request,
         FrameType::Response,
         FrameType::Event,
@@ -102,6 +105,7 @@ impl FrameType {
         match self {
             FrameType::Hello
             | FrameType::HelloAck
+            | FrameType::HelloFinish
             | FrameType::Ping
             | FrameType::Pong
             | FrameType::GoAway
@@ -627,7 +631,7 @@ mod tests {
             return Err("VersionUnsupported");
         }
         let t = h[5];
-        let session = [0x01, 0x02, 0x30, 0x31, 0x40, 0x41].contains(&t);
+        let session = [0x01, 0x02, 0x03, 0x30, 0x31, 0x40, 0x41].contains(&t);
         let stream = [0x10, 0x11, 0x12, 0x20].contains(&t);
         if !session && !stream && t != 0x21 {
             return Err("UnknownType");

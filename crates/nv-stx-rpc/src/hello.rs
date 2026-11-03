@@ -22,12 +22,15 @@ use crate::features::FeatureSet;
 use crate::permit::{PERMIT_KEY_REF_LEN, PermitKey};
 use crate::proto;
 use crate::session::{
-    Limits, NegotiationError, Offer, Versions, agree_limits, negotiate_features, negotiate_major,
+    Limits, NegotiationError, Offer, Side, Versions, agree_limits, negotiate_features,
+    negotiate_major,
 };
 use crate::status::RpcStatus;
 
 /// `admission_result` bound (§3.6; the same field and bound as the SEAM-15 KMS HELLO).
 pub const MAX_ADMISSION_RESULT: usize = 4096;
+/// `channel_binding_proof` bound: a DER ECDSA-P256-SHA256 signature (SEAM-13 §3.14; 0.9).
+pub const MAX_CHANNEL_BINDING_PROOF: usize = 72;
 /// `service_cert_chain` bound, all certificates together (§3.6).
 pub const MAX_CERT_CHAIN: usize = 8 * 1024;
 /// `cap_key_share` bound (§3.6).
@@ -97,8 +100,12 @@ pub enum HelloError {
     ZeroTransportKind,
     /// `nonce` is not 32 bytes.
     NonceLength,
-    /// `channel_binding_proof` is empty.
+    /// `channel_binding_proof` is empty in a `HelloAck`'s `hello` or in a `HelloFinish`.
     MissingProof,
+    /// `channel_binding_proof` is longer than [`MAX_CHANNEL_BINDING_PROOF`] (0.9).
+    ProofLength,
+    /// An initiator's `Hello` carries a `channel_binding_proof`; it belongs in `HelloFinish` (0.9, §3.6 rule 15).
+    UnexpectedProof,
     /// On a Unix-domain session the chain is absent, holds an empty certificate or exceeds 8 KiB.
     CertChain,
     /// On a mutual-TLS session a chain is present.
@@ -148,6 +155,8 @@ impl HelloError {
             HelloError::ZeroTransportKind => "ZeroTransportKind",
             HelloError::NonceLength => "NonceLength",
             HelloError::MissingProof => "MissingProof",
+            HelloError::ProofLength => "ProofLength",
+            HelloError::UnexpectedProof => "UnexpectedProof",
             HelloError::CertChain => "CertChain",
             HelloError::UnexpectedCertChain => "UnexpectedCertChain",
             HelloError::KeyShareLength => "KeyShareLength",
@@ -278,6 +287,36 @@ fn label(s: String, field: &'static str) -> Result<String, HelloError> {
     Ok(s)
 }
 
+/// A `channel_binding_proof` is 1..=[`MAX_CHANNEL_BINDING_PROOF`] bytes; its signature is SEAM-13's to verify.
+fn check_proof(p: &[u8]) -> Result<(), HelloError> {
+    if p.is_empty() {
+        return Err(HelloError::MissingProof);
+    }
+    if p.len() > MAX_CHANNEL_BINDING_PROOF {
+        return Err(HelloError::ProofLength);
+    }
+    Ok(())
+}
+
+/// A structurally valid, unverified HELLO_FINISH: the initiator's proof (0.9, §3.6 rule 15). The caller verifies it
+/// with SEAM-13 (`transcript_v1`, `signer_side` 1) and only then calls `machine::Session::finish_verified`.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct ValidHelloFinish {
+    /// The proof, 1..=[`MAX_CHANNEL_BINDING_PROOF`] bytes.
+    pub channel_binding_proof: Vec<u8>,
+}
+
+/// Decodes and checks a HELLO_FINISH body (0.9, §3.6 rule 15): a well-formed `HelloFinish` whose proof is
+/// 1..=[`MAX_CHANNEL_BINDING_PROOF`] bytes. A field this release does not know is skipped, as protobuf decoding does.
+pub fn validate_hello_finish(body: &[u8]) -> Result<ValidHelloFinish, HelloError> {
+    let f = <proto::HelloFinish as prost::Message>::decode(body)
+        .map_err(|_| HelloError::Undecodable)?;
+    check_proof(&f.channel_binding_proof)?;
+    Ok(ValidHelloFinish {
+        channel_binding_proof: f.channel_binding_proof,
+    })
+}
+
 fn nonzero_limit(v: u32, field: &'static str) -> Result<u32, HelloError> {
     if v == 0 {
         return Err(HelloError::ZeroLimit { field });
@@ -285,8 +324,14 @@ fn nonzero_limit(v: u32, field: &'static str) -> Result<u32, HelloError> {
     Ok(v)
 }
 
-/// Validates a received HELLO body (or the HELLO fields of a HELLO_ACK), in §3.6 field order.
-pub fn validate_hello(h: proto::Hello, transport: Transport) -> Result<ValidHello, HelloError> {
+/// Validates a received HELLO body (or the HELLO fields of a HELLO_ACK), in §3.6 field order. `sender` is the side that
+/// sent these fields: an `Initiator`'s HELLO carries no `channel_binding_proof` (it travels in HELLO_FINISH), and an
+/// `Acceptor`'s (inside HELLO_ACK) carries one of 1..=[`MAX_CHANNEL_BINDING_PROOF`] bytes (0.9, §3.6 rules 6 and 15).
+pub fn validate_hello(
+    h: proto::Hello,
+    transport: Transport,
+    sender: Side,
+) -> Result<ValidHello, HelloError> {
     let versions = Versions {
         major_min: u16_field(h.protocol_major_min)?,
         major_max: u16_field(h.protocol_major_max)?,
@@ -390,8 +435,14 @@ pub fn validate_hello(h: proto::Hello, transport: Transport) -> Result<ValidHell
         .collect();
     let nonce =
         <[u8; NONCE_LEN]>::try_from(h.nonce.as_slice()).map_err(|_| HelloError::NonceLength)?;
-    if h.channel_binding_proof.is_empty() {
-        return Err(HelloError::MissingProof);
+    // SEAM-08 INV-RPC-18: the initiator signs only once it has the acceptor's nonce and share (SEAM-13 §3.14), so its
+    // proof is never in HELLO; the acceptor's proof is in its HELLO_ACK (0.9, §3.6 rule 15)
+    match sender {
+        Side::Initiator if !h.channel_binding_proof.is_empty() => {
+            return Err(HelloError::UnexpectedProof);
+        }
+        Side::Initiator => {}
+        Side::Acceptor => check_proof(&h.channel_binding_proof)?,
     }
     let trust_bundle_generation = TrustBundleGeneration::new(h.trust_bundle_generation).ok_or(
         HelloError::ZeroGeneration {
@@ -517,6 +568,7 @@ fn validate_hello_ack_fields(
             .take()
             .ok_or(HelloError::Missing { field: "hello" })?,
         transport,
+        Side::Acceptor,
     )?;
     let cap_key_id = NonZeroU32::new(a.cap_key_id).ok_or(HelloError::ZeroCapKeyId)?;
     // SEAM-08 OD-RPC-08: the permit key travels only from a Storage acceptor to an Lb initiator
@@ -653,7 +705,8 @@ mod tests {
             initial_event_credits: 16,
             payload_transports: vec![1, 9],
             nonce: vec![0x5A; 32],
-            channel_binding_proof: vec![0x77; 96],
+            // the sample is a Storage acceptor's hello (the one a HELLO_ACK carries), so it holds a proof (0.9)
+            channel_binding_proof: vec![0x77; MAX_CHANNEL_BINDING_PROOF],
             trust_bundle_generation: 3,
             service_cert_chain: if uds {
                 vec![vec![0x30; 700], vec![0x30; 600]]
@@ -807,7 +860,7 @@ mod tests {
     fn every_hello_rule_has_both_halves() {
         for t in [Transport::Uds, Transport::Mtls] {
             // The permitted half.
-            let v = validate_hello(sample(t), t).expect("the sample is valid");
+            let v = validate_hello(sample(t), t, Side::Acceptor).expect("the sample is valid");
             assert_eq!(v.role, ServiceRole::Storage);
             assert_eq!(v.instance.generation.get(), 4);
             assert_eq!(v.payload_transports, vec![1, 9]);
@@ -815,7 +868,7 @@ mod tests {
             for (name, f, want) in breaks() {
                 let mut h = sample(t);
                 f(&mut h);
-                let e = validate_hello(h, t).expect_err(name);
+                let e = validate_hello(h, t, Side::Acceptor).expect_err(name);
                 assert_eq!(e.name(), want, "{name} over {t:?}");
                 assert_eq!(e.status(), RpcStatus::ProtocolViolation, "{name}");
             }
@@ -824,7 +877,7 @@ mod tests {
         let uds = |f: fn(&mut proto::Hello)| {
             let mut h = sample(Transport::Uds);
             f(&mut h);
-            validate_hello(h, Transport::Uds)
+            validate_hello(h, Transport::Uds, Side::Acceptor)
                 .map(|_| ())
                 .map_err(HelloError::name)
         };
@@ -849,7 +902,7 @@ mod tests {
         let mtls = |f: fn(&mut proto::Hello)| {
             let mut h = sample(Transport::Mtls);
             f(&mut h);
-            validate_hello(h, Transport::Mtls)
+            validate_hello(h, Transport::Mtls, Side::Acceptor)
                 .map(|_| ())
                 .map_err(HelloError::name)
         };
@@ -865,7 +918,7 @@ mod tests {
         let mut h = sample(Transport::Uds);
         h.payload_transports = vec![9, 0x42, 1];
         assert_eq!(
-            validate_hello(h, Transport::Uds)
+            validate_hello(h, Transport::Uds, Side::Acceptor)
                 .unwrap()
                 .payload_transports,
             vec![9, 1]
@@ -874,8 +927,82 @@ mod tests {
         let mut h = sample(Transport::Uds);
         h.features_supported = None;
         h.features_required = None;
-        let v = validate_hello(h, Transport::Uds).unwrap();
+        let v = validate_hello(h, Transport::Uds, Side::Acceptor).unwrap();
         assert!(v.features_supported.is_empty() && v.features_required.is_empty());
+    }
+
+    // SEAM-08 INV-RPC-18: the proof is placed by sender (0.9, §3.6 rule 15); both halves for each side and the bound
+    #[test]
+    fn the_proof_is_placed_by_sender() {
+        for t in [Transport::Uds, Transport::Mtls] {
+            let mut initiator = sample(t);
+            initiator.channel_binding_proof.clear();
+            // PRESERVE: an initiator's HELLO without a proof, an acceptor's with 1 and with 72 bytes.
+            assert!(validate_hello(initiator.clone(), t, Side::Initiator).is_ok());
+            let mut one = sample(t);
+            one.channel_binding_proof = vec![0x30];
+            assert!(validate_hello(one, t, Side::Acceptor).is_ok());
+            assert!(validate_hello(sample(t), t, Side::Acceptor).is_ok());
+            // DENY: an initiator's HELLO with a proof; an acceptor's without one or with 73 bytes.
+            assert_eq!(
+                validate_hello(sample(t), t, Side::Initiator),
+                Err(HelloError::UnexpectedProof)
+            );
+            assert_eq!(
+                validate_hello(initiator, t, Side::Acceptor),
+                Err(HelloError::MissingProof)
+            );
+            let mut long = sample(t);
+            long.channel_binding_proof = vec![0x30; MAX_CHANNEL_BINDING_PROOF + 1];
+            assert_eq!(
+                validate_hello(long, t, Side::Acceptor),
+                Err(HelloError::ProofLength)
+            );
+        }
+    }
+
+    // SEAM-08 INV-RPC-18: the initiator's proof arrives only in a well-formed HELLO_FINISH of 1..=72 bytes (0.9)
+    #[test]
+    fn hello_finish_bodies() {
+        use prost::Message;
+        let body = |proof: Vec<u8>| {
+            proto::HelloFinish {
+                channel_binding_proof: proof,
+            }
+            .encode_to_vec()
+        };
+        // PRESERVE: 1 and 72 bytes; an unknown field is skipped.
+        assert_eq!(
+            validate_hello_finish(&body(vec![0x30; 72])).map(|f| f.channel_binding_proof.len()),
+            Ok(72)
+        );
+        assert!(validate_hello_finish(&body(vec![0x30])).is_ok());
+        let unknown = [body(vec![0x30; 8]), vec![0x10, 1]].concat();
+        assert!(validate_hello_finish(&unknown).is_ok());
+        // DENY: empty, 73 bytes, a truncated body.
+        assert_eq!(
+            validate_hello_finish(&body(vec![])),
+            Err(HelloError::MissingProof)
+        );
+        assert_eq!(
+            validate_hello_finish(&body(vec![0x30; 73])),
+            Err(HelloError::ProofLength)
+        );
+        assert_eq!(
+            validate_hello_finish(&[0x0A, 5, 1]),
+            Err(HelloError::Undecodable)
+        );
+        // Debug shows the length only.
+        let shown = format!(
+            "{:?}",
+            proto::HelloFinish {
+                channel_binding_proof: vec![0xB9; 9]
+            }
+        );
+        assert!(
+            shown.contains("channel_binding_proof_len: 9") && !shown.contains("185"),
+            "{shown}"
+        );
     }
 
     #[test]
@@ -1101,7 +1228,8 @@ mod tests {
                 initial_event_credits: 32,
             },
         };
-        let theirs = validate_hello(sample(Transport::Uds), Transport::Uds).unwrap();
+        let theirs =
+            validate_hello(sample(Transport::Uds), Transport::Uds, Side::Acceptor).unwrap();
         let n = negotiate_hello(&ours, &theirs).unwrap();
         assert_eq!(n.major, 1);
         assert_eq!(
@@ -1121,18 +1249,30 @@ mod tests {
         // A newer peer: an unknown supported bit negotiates without it; an unknown required bit is status 7.
         let mut h = sample(Transport::Uds);
         h.features_supported = Some(FeatureSet::from_bits(1 | 1 << 17).into());
-        let n = negotiate_hello(&ours, &validate_hello(h, Transport::Uds).unwrap()).unwrap();
+        let n = negotiate_hello(
+            &ours,
+            &validate_hello(h, Transport::Uds, Side::Acceptor).unwrap(),
+        )
+        .unwrap();
         assert_eq!(n.features, FeatureSet::EMPTY.with(Feature::CORE_V1));
         let mut h = sample(Transport::Uds);
         h.features_supported = Some(FeatureSet::from_bits(1 | 1 << 17).into());
         h.features_required = Some(FeatureSet::from_bits(1 << 17).into());
-        let e = negotiate_hello(&ours, &validate_hello(h, Transport::Uds).unwrap()).unwrap_err();
+        let e = negotiate_hello(
+            &ours,
+            &validate_hello(h, Transport::Uds, Side::Acceptor).unwrap(),
+        )
+        .unwrap_err();
         assert_eq!(e.status(), RpcStatus::RequiredFeatureUnknown);
         // No common major: status 6.
         let mut h = sample(Transport::Uds);
         h.protocol_major_min = 3;
         h.protocol_major_max = 3;
-        let e = negotiate_hello(&ours, &validate_hello(h, Transport::Uds).unwrap()).unwrap_err();
+        let e = negotiate_hello(
+            &ours,
+            &validate_hello(h, Transport::Uds, Side::Acceptor).unwrap(),
+        )
+        .unwrap_err();
         assert_eq!(e.status(), RpcStatus::VersionUnsupported);
         // §3.6 rule 6 role pairing (0.3): an lb never pairs with an lb; storage pairs with either.
         let mut h = sample(Transport::Uds);
@@ -1144,7 +1284,9 @@ mod tests {
             .as_mut()
             .unwrap()
             .role = 2;
-        let lb_peer = validate_hello(h, Transport::Uds).unwrap();
+        // an lb is an initiator: its HELLO carries no proof (0.9)
+        h.channel_binding_proof.clear();
+        let lb_peer = validate_hello(h, Transport::Uds, Side::Initiator).unwrap();
         let e = negotiate_hello(&ours, &lb_peer).unwrap_err();
         assert_eq!(e, HelloError::RolePairing);
         assert_eq!(e.status(), RpcStatus::ProtocolViolation);
@@ -1181,7 +1323,7 @@ mod tests {
         let mut h = sample(Transport::Uds);
         h.cap_key_share = vec![0xC7; 40];
         h.channel_binding_proof = vec![0xB9; 20];
-        let v = validate_hello(h, Transport::Uds).unwrap();
+        let v = validate_hello(h, Transport::Uds, Side::Acceptor).unwrap();
         let s = format!("{v:?}");
         assert!(s.contains("cap_key_share_len: 40"), "{s}");
         assert!(s.contains("channel_binding_proof_len: 20"), "{s}");

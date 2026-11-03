@@ -1,12 +1,15 @@
-//! CT-RPC-01 (SEAM-08 §10, golden-fixture), HELLO-body half: the `HELLO` and `HELLO_ACK` protobuf bodies
+//! CT-RPC-01 (SEAM-08 §10, golden-fixture), HELLO-body half: the `HELLO`, `HELLO_ACK` and (0.9) `HELLO_FINISH` bodies
 //! (`schemas/rpc/v1/envelope.proto`, SEAM-08 0.2) against `schemas/rpc/v1/fixtures/hello.v1/cases.tsv`. The fixture
 //! is written by the independent encoder `tools/fixture-ref/nvrpc_hello.py` (protobuf wire rules, not prost; M0 rule
 //! F24). Every case decodes with prost, validates to the reference's outcome, and every `ok` case re-encodes byte for
 //! byte.
 #![allow(clippy::expect_used, clippy::panic)] // an integration-test file; SEAM-01 §3.11 allows these in tests
 
-use nv_stx_rpc::hello::{Transport, decode_hello_ack, validate_hello, validate_hello_ack};
-use nv_stx_rpc::proto::Hello;
+use nv_stx_rpc::hello::{
+    Transport, decode_hello_ack, validate_hello, validate_hello_ack, validate_hello_finish,
+};
+use nv_stx_rpc::proto::{Hello, HelloFinish};
+use nv_stx_rpc::session::Side;
 use nv_stx_types::topology::ServiceRole;
 use prost::Message;
 
@@ -40,7 +43,15 @@ fn ct_rpc_01_hello_bodies_golden_fixtures() {
             "hello" => {
                 let h = Hello::decode(bytes.as_slice()).unwrap_or_else(|e| panic!("{name}: {e}"));
                 let re = h.encode_to_vec();
-                (validate_hello(h, t).map(|_| ()), re)
+                // a `hello` case is an initiator's HELLO (0.9: no proof in it)
+                (validate_hello(h, t, Side::Initiator).map(|_| ()), re)
+            }
+            // SEAM-08 INV-RPC-18: the initiator's proof, in HELLO_FINISH (0.9, §3.6 rule 15)
+            "hello_finish" => {
+                let re = HelloFinish::decode(bytes.as_slice())
+                    .map(|f| f.encode_to_vec())
+                    .unwrap_or_default();
+                (validate_hello_finish(bytes.as_slice()).map(|_| ()), re)
             }
             // SEAM-08 OD-RPC-08: the receiver of `hello_ack` is an Lb initiator, of `hello_ack_peer` a Storage
             // initiator (the permit-key pairing rule)
@@ -64,7 +75,15 @@ fn ct_rpc_01_hello_bodies_golden_fixtures() {
         match (outcome, expect.strip_prefix("err ")) {
             (Ok(()), None) => {
                 assert_eq!(expect, "ok", "{name}");
-                assert_eq!(reencoded, bytes, "{name} re-encodes byte-exact");
+                if name.ends_with("-unknown-field") {
+                    // a decoder skips a field it does not know, so the re-encoding is strictly shorter
+                    assert!(
+                        reencoded.len() < bytes.len(),
+                        "{name} drops the unknown field"
+                    );
+                } else {
+                    assert_eq!(reencoded, bytes, "{name} re-encodes byte-exact");
+                }
                 ok += 1;
             }
             (Err(e), Some(want)) => {

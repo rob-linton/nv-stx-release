@@ -16,7 +16,10 @@ The expectation follows the §3.6 structural rules as amended in SEAM-08 0.2, ch
 Output: one case per line, tab-separated: name, message (hello | hello_ack | hello_ack_peer), transport (uds | mtls),
 body hex, expectation. SEAM-08 0.6: `hello_ack` is received by an `Lb` initiator and `hello_ack_peer` by a `Storage`
 initiator; the permit-key fields (§3.6 rule 14) are required on the first and refused on the second, since the sample
-acceptor is `Storage`. The permit key in these cases is a fixed test vector, never a real key.
+acceptor is `Storage`. The permit key in these cases is a fixed test vector, never a real key. SEAM-08 0.9: a `hello`
+case is an initiator's HELLO, which carries no `channel_binding_proof` (refused `UnexpectedProof` otherwise); the
+hello inside a `hello_ack` is the acceptor's and carries 1-72 bytes; message `hello_finish` is a HELLO_FINISH body
+(the initiator's proof, 1-72 bytes; transport column unused).
 Regenerate: python3 -I tools/fixture-ref/nvrpc_hello.py schemas/rpc/v1/fixtures/hello.v1/cases.tsv
 Check:      python3 -I tools/fixture-ref/nvrpc_hello.py --check schemas/rpc/v1/fixtures/hello.v1/cases.tsv
 """
@@ -145,7 +148,11 @@ def sample(transport):
     }
 
 
-def reference_validate(h, transport):
+MAX_PROOF = 72  # SEAM-08 0.9: the channel_binding_proof bound (DER ECDSA-P256-SHA256)
+
+
+def reference_validate(h, transport, sender):
+    """`sender` is "initiator" (a HELLO) or "acceptor" (the hello inside a HELLO_ACK)."""
     """The SEAM-08 0.2 §3.6 structural rules, in field order (independent of the Rust code)."""
     if any(h[k] > 0xFFFF for k in ("major_min", "major_max", "minor")):
         return "err VersionOutOfRange"
@@ -191,8 +198,16 @@ def reference_validate(h, transport):
         return "err ZeroTransportKind"
     if len(h["nonce"]) != 32:
         return "err NonceLength"
-    if not h["proof"]:
-        return "err MissingProof"
+    # SEAM-08 0.9 §3.6 rule 15: the initiator's HELLO carries no proof (it is in HELLO_FINISH); the acceptor's hello,
+    # inside HELLO_ACK, carries one of 1..=72 bytes (a DER ECDSA-P256-SHA256 signature, SEAM-13 §3.14)
+    if sender == "initiator":
+        if h["proof"]:
+            return "err UnexpectedProof"
+    else:
+        if not h["proof"]:
+            return "err MissingProof"
+        if len(h["proof"]) > MAX_PROOF:
+            return "err ProofLength"
     if h["trust_gen"] == 0:
         return "err ZeroGeneration"
     if transport == "uds":
@@ -217,13 +232,16 @@ def changed(transport, **kw):
 def cases():
     c = []
 
-    def add(name, transport, h, msg="hello", cap_key_id=7, permit_key=PERMIT_KEY):
+    def add(name, transport, h, msg="hello", cap_key_id=7, permit_key=PERMIT_KEY, keep_proof=False):
         if msg == "hello":
-            body, expect = hello(h), reference_validate(h, transport)
+            # an initiator's HELLO: the sample's proof is dropped unless the case is about a proof in HELLO (0.9)
+            if not keep_proof:
+                h = dict(h, proof=b"")
+            body, expect = hello(h), reference_validate(h, transport, "initiator")
         else:
             # hello_ack: received by an Lb initiator; hello_ack_peer: received by a Storage initiator (C4)
             body = hello_ack(h, cap_key_id, permit_key)
-            expect = "err Missing" if h is None else reference_validate(h, transport)
+            expect = "err Missing" if h is None else reference_validate(h, transport, "acceptor")
             if expect == "ok" and cap_key_id == 0:
                 expect = "err ZeroCapKeyId"
             if expect == "ok":
@@ -270,6 +288,21 @@ def cases():
     # a protobuf decoder merges a repeated bytes field into one buffer (and could leave a copy of the key behind).
     dup = hello_ack(sample("uds"), 7) + f_bytes(4, bytes([0x4C] * PERMIT_KEY_LEN))
     c.append(("ack-permit-key-duplicated", "hello_ack", "uds", dup, "err DuplicateField"))
+    # SEAM-08 0.9 §3.6 rule 15: the proof by sender, and the HELLO_FINISH body
+    add("hello-with-proof", "uds", sample("uds"), keep_proof=True)
+    add("ack-without-proof", "uds", changed("uds", proof=b""), msg="hello_ack")
+    add("ack-proof-72", "uds", changed("uds", proof=bytes([0x77]) * 72), msg="hello_ack")
+    add("ack-proof-73", "uds", changed("uds", proof=bytes([0x77]) * 73), msg="hello_ack")
+
+    def finish(name, body, expect):
+        c.append((name, "hello_finish", "uds", body, expect))
+
+    finish("finish-valid", f_bytes(1, bytes([0x30]) * 72), "ok")
+    finish("finish-one-byte", f_bytes(1, b"\x30"), "ok")
+    finish("finish-unknown-field", f_bytes(1, bytes([0x30]) * 8) + f_varint(2, 1), "ok")
+    finish("finish-empty", b"", "err MissingProof")
+    finish("finish-73", f_bytes(1, bytes([0x30]) * 73), "err ProofLength")
+    finish("finish-truncated", bytes([0x0A, 5, 1]), "err Undecodable")
     return c
 
 
