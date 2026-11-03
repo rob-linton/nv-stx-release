@@ -153,6 +153,8 @@ class H(http.server.BaseHTTPRequestHandler):
         body = self.rfile.read(n)
         if mode == "503":
             return self.reply(503, b"<Error><Code>ServiceUnavailable</Code></Error>")
+        if mode == "403":
+            return self.reply(403, b"<Error><Code>SignatureDoesNotMatch</Code></Error>")
         parts = self.path.strip("/").split("/", 1)
         if len(parts) == 1:
             return self.reply(200)
@@ -238,10 +240,32 @@ fn object_row(d: &Path, extra: Value, env: &[(&str, &str)]) -> (bool, String) {
     std::fs::write(&st, STORAGE).unwrap();
     chmod(&lb, "755");
     chmod(&st, "755");
+    // the bed build records of exactly these stubs (host triple, bed-file-identity): A3.1 and A3.1-storage green, the
+    // object row's provenance half
+    let host = if std::env::consts::ARCH == "aarch64" {
+        "aarch64-unknown-linux-gnu"
+    } else {
+        "x86_64-unknown-linux-gnu"
+    };
+    let rec = |name: &str, package: &str, bin: &Path| {
+        let p = d.join(name);
+        let out = Command::new("sha256sum").arg(bin).output().unwrap();
+        let sha = String::from_utf8(out.stdout).unwrap()[..64].to_owned();
+        std::fs::write(
+            &p,
+            json!({"package": package, "profile": "release", "artifact_kind": "bin", "target": host,
+                   "features": ["generic", "bed-file-identity"], "binary": {"sha256": sha}})
+            .to_string(),
+        )
+        .unwrap();
+        p.display().to_string()
+    };
     let mut c = json!({
         "hosts": {"storage": {"alias": "s"}, "client": {"alias": "c"}}, "outbox": d.display().to_string(),
         "nvstx_launcher": bed().join("../nvstx/nvstx-launcher.sh").display().to_string(),
         "nvstx_binary": lb.display().to_string(), "nvstx_storage_binary": st.display().to_string(),
+        "nvstx_build_record": rec("lb-record.json", "nv-stx-lb", &lb),
+        "nvstx_storage_build_record": rec("st-record.json", "nv-stx-storage", &st),
         "nvstx_local_start_timeout_s": 15,
         "nvstx_local_object": {"meta": "none", "meta_cache_dir": d.display().to_string(),
                                "scratch_parent": d.display().to_string()}});
@@ -309,6 +333,18 @@ fn the_object_row_is_green_only_for_a_real_write_and_read_back() {
     let d = scratch("ok");
     let (ok, what) = object_row(&d, json!({}), &test);
     assert!(ok, "{what}");
+    // green carries its evidence: the digest, the lb's /proc io deltas over the PUT (recorded, not judged: the stub
+    // forwards with send(2), which wchar does not count) and the row's wall time
+    let field = |name: &str| -> u64 {
+        what.split(&format!("{name} "))
+            .nth(1)
+            .and_then(|s| s.split(' ').next())
+            .and_then(|n| n.parse().ok())
+            .unwrap_or_else(|| panic!("no {name} evidence: {what}"))
+    };
+    let (_, _) = (field("wchar"), field("write_bytes"));
+    assert!(what.contains("sha256 "), "no digest: {what}");
+    assert!(what.contains(" s]"), "no wall time: {what}");
     std::fs::remove_dir_all(&d).unwrap();
     // DENY: each way an object is not really on disk, or not really read back, is red with its reason
     for (env, want) in [
@@ -319,6 +355,8 @@ fn the_object_row_is_green_only_for_a_real_write_and_read_back() {
             "after the restart answered HTTP 404",
         ),
         (("STUB_LB", "503"), "not serving (503)"),
+        // an lb refusing the client's signature (SigV4 SignatureDoesNotMatch): red with the 403
+        (("STUB_LB", "403"), "answered HTTP 403"),
         (("STUB_LB", "flip"), "returned other bytes"),
         (("STUB_LB", "cut"), "did not reach the lb: IncompleteRead"),
         (("STUB_LB", "lb-writes"), "the lb holds a pool file open"),
@@ -337,6 +375,17 @@ fn the_object_row_is_green_only_for_a_real_write_and_read_back() {
     );
     let (ok, what) = object_row(&d, json!({"nvstx_local_object": Value::Null}), &test);
     assert!(!ok && what.contains("not configured"), "{what}");
+    // DENY (provenance half of (a)): the same arm with a red record row (no storage build record) is red, though it
+    // would come up
+    let (ok, what) = object_row(
+        &d,
+        json!({"nvstx_storage_build_record": Value::Null}),
+        &test,
+    );
+    assert!(
+        !ok && what.contains("needs A3.1 and A3.1-storage green"),
+        "{what}"
+    );
     let (ok, what) = object_row(&d, json!({}), &[]);
     assert!(!ok && what.contains("test-only"), "{what}");
     std::fs::remove_dir_all(&d).unwrap();
@@ -449,6 +498,185 @@ print(json.dumps(res))
     assert_eq!(r["old"], false, "the oracle accepts the pre-fix shape");
     std::fs::remove_dir_all(&d).unwrap();
 }
+
+/// local_meta's own refusals and life, with fakes (no network, no real PD/TiKV on the builder):
+/// - `ensure_binaries` (a `fetch=` fake): a tarball that is not the pin, and a binary inside a pinned-looking tarball
+///   that is not the binary pin, are refused and removed (the cache is left empty); the pinned bytes are accepted,
+///   0755; a tampered cached binary is removed and refetched;
+/// - the rendered PD/TiKV configs listen on loopback only, with the TiKV status listener off and the allowed CNs, and
+///   a wildcard rendering is refused by `loopback_only`;
+/// - a PD that answers before anything started is NO DATA and nothing is spawned;
+/// - fake servers end on their own at a 2 s life; after the block no process group and no scratch is left;
+/// - SIGTERM inside the block raises (code 143), the servers are stopped and the default handler is restored;
+/// - preflight refuses a hard open-file limit below TiKV's 13288, and passes when the need is below the limit.
+#[test]
+fn local_meta_refusals_render_and_life() {
+    need("openssl");
+    let d = scratch("lm");
+    let out = py(&format!("D = {:?}\n{LM_CHECKS}", d.display().to_string()));
+    let r: Value = serde_json::from_str(&out).unwrap();
+    let b = &r["binaries"];
+    assert_eq!(b["wrong-tar"][0], "refused", "{r}");
+    assert!(
+        b["wrong-tar"][1]
+            .as_str()
+            .unwrap()
+            .contains("not the pinned tarball"),
+        "{r}"
+    );
+    assert_eq!(
+        b["wrong-tar"][2],
+        json!([]),
+        "a refused tarball is removed: {r}"
+    );
+    assert_eq!(b["wrong-binary"][0], "refused", "{r}");
+    assert!(
+        b["wrong-binary"][1]
+            .as_str()
+            .unwrap()
+            .contains("not the pinned binary"),
+        "{r}"
+    );
+    assert_eq!(b["wrong-binary"][2], json!([]), "{r}");
+    assert_eq!(b["good"], json!(["ok", "0o755"]), "{r}");
+    assert_eq!(b["tampered-cache"], "the pinned pd", "{r}");
+    assert_eq!(
+        r["render"],
+        json!({"loopback": true, "status_off": true, "allowed_cn": true, "wildcard_refused": true})
+    );
+    assert_eq!(
+        r["foreign"],
+        json!([
+            "PD answers before anything was started: a foreign PD, NO DATA",
+            0,
+            []
+        ])
+    );
+    assert_eq!(
+        r["life"],
+        json!({"ended_by_life": [true, true], "groups_gone": [true, true], "scratch_left": []})
+    );
+    assert_eq!(
+        r["sigterm"],
+        json!({"code": 143, "alive": [], "handler_restored": true, "scratch_left": []})
+    );
+    assert!(
+        r["nofile_deny"]
+            .as_str()
+            .unwrap()
+            .contains("hard open-file limit 2048 < 13288"),
+        "{r}"
+    );
+    assert_eq!(r["nofile_ok"], "passed", "{r}");
+    std::fs::remove_dir_all(&d).unwrap();
+}
+
+const LM_CHECKS: &str = r##"
+import hashlib, io, json, os, resource, signal, socket, subprocess, tarfile, time
+import local_meta as lm
+
+out = {}
+def free_port():
+    with socket.socket() as s:
+        s.bind(("127.0.0.1", 0))
+        return s.getsockname()[1]
+
+def tgz(name, body):
+    b = io.BytesIO()
+    with tarfile.open(fileobj=b, mode="w:gz") as t:
+        i = tarfile.TarInfo(name); i.size = len(body); t.addfile(i, io.BytesIO(body))
+    return b.getvalue()
+good = tgz("pd-server", b"the pinned pd")
+pin = {"binary": "pd-server", "tar_len": len(good), "tar_sha256": hashlib.sha256(good).hexdigest(),
+       "binary_sha256": hashlib.sha256(b"the pinned pd").hexdigest()}
+cache = os.path.join(D, "cache")
+def fetch_with(data):
+    def f(url, dst):
+        with open(dst, "wb") as o:
+            o.write(data)
+    return f
+res = {}
+for case, data, p in (("wrong-tar", b"not the tarball", pin), ("wrong-binary", good, dict(pin, binary_sha256="0" * 64)),
+                      ("good", good, pin)):
+    try:
+        got = lm.ensure_binaries(cache, pins={"pd": p}, fetch=fetch_with(data))
+        res[case] = ["ok", oct(os.stat(got["pd"]).st_mode & 0o777)]
+    except lm.Refused as e:
+        res[case] = ["refused", str(e), sorted(os.listdir(cache))]
+with open(os.path.join(cache, "pd-server"), "wb") as f:
+    f.write(b"tampered")
+got = lm.ensure_binaries(cache, pins={"pd": pin}, fetch=fetch_with(good))
+res["tampered-cache"] = open(got["pd"], "rb").read().decode()
+out["binaries"] = res
+
+tls = {"ca": "/c/ca.crt", "cert": "/c/s.crt", "key": "/c/s.key", "allowed_cn": ["tikv-pd.r", "storage/q/cp-019.r"]}
+pd, tikv = lm.render_pd(D, tls), lm.render_tikv(D, tls)
+out["render"] = {"loopback": lm.loopback_only(pd, tikv), "status_off": 'status-addr = ""' in tikv,
+                 "allowed_cn": 'cert-allowed-cn = ["tikv-pd.r", "storage/q/cp-019.r"]' in pd,
+                 "wildcard_refused": not lm.loopback_only(pd, tikv.replace("127.0.0.1:20260", "0.0.0.0:20260"))}
+
+fake = os.path.join(D, "fake-server")
+with open(fake, "w") as f:
+    f.write("#!/bin/sh\nexec sleep 300\n")
+os.chmod(fake, 0o755)
+mem = os.path.join(D, "meminfo")
+with open(mem, "w") as f:
+    f.write("MemTotal: 64000000 kB\nMemAvailable: 32000000 kB\n")
+ports = {"pd_client": free_port(), "pd_peer": free_port(), "tikv": free_port(), "reserved": free_port()}
+scratch = os.path.join(D, "scratch"); os.makedirs(scratch)
+real_preflight, real_pd_get, real_eval = lm.preflight, lm.pd_get, lm.evaluate
+lm.preflight = lambda *a, **k: None
+def meta(**kw):
+    return lm.LocalMeta(cache, scratch, ports=ports, binaries={"pd": fake, "tikv": fake}, meminfo=mem, **kw)
+lm.pd_get = lambda *a, **k: '{"health": true}'
+m = meta()
+try:
+    m.__enter__(); out["foreign"] = "entered"
+except lm.Refused as e:
+    out["foreign"] = [str(e), len(m.pids), os.listdir(scratch)]
+lm.pd_get, lm.evaluate = (lambda *a, **k: None), (lambda h, s: None)
+with meta(life_s=2) as m:
+    pids = [p.pid for p in m.pids]
+    time.sleep(5)
+    life = [p.poll() is not None for p in m.pids]
+gone = []
+for p in pids:
+    try:
+        os.killpg(p, 0); gone.append(False)
+    except ProcessLookupError:
+        gone.append(True)
+out["life"] = {"ended_by_life": life, "groups_gone": gone, "scratch_left": os.listdir(scratch)}
+try:
+    with meta() as m:
+        pids = [p.pid for p in m.pids]
+        os.kill(os.getpid(), signal.SIGTERM)
+        time.sleep(5)
+    out["sigterm"] = "not raised"
+except SystemExit as e:
+    alive = []
+    for p in pids:
+        try:
+            os.killpg(p, 0); alive.append(p)
+        except ProcessLookupError:
+            pass
+    out["sigterm"] = {"code": e.code, "alive": alive,
+                      "handler_restored": signal.getsignal(signal.SIGTERM) == signal.SIG_DFL,
+                      "scratch_left": os.listdir(scratch)}
+lm.preflight, lm.pd_get, lm.evaluate = real_preflight, real_pd_get, real_eval
+
+soft, hard = resource.getrlimit(resource.RLIMIT_NOFILE)
+resource.setrlimit(resource.RLIMIT_NOFILE, (min(soft, 2048), 2048))
+lm.MIN_DISK_FREE = 0
+try:
+    lm.preflight(D, ports=ports, meminfo=mem); out["nofile_deny"] = "passed"
+except lm.Refused as e:
+    out["nofile_deny"] = str(e)
+try:
+    lm.preflight(D, ports=ports, meminfo=mem, nofile_needed=1024); out["nofile_ok"] = "passed"
+except lm.Refused as e:
+    out["nofile_ok"] = str(e)
+print(json.dumps(out))
+"##;
 
 /// local_meta's pins are tikv-pd-METHOD.md's amd64 rows (the cp-019 `binary_pins_are_the_method_values` pattern), and
 /// its preflight refuses low memory and a bound port, while a free port passes.

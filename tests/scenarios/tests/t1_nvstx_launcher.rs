@@ -615,14 +615,16 @@ fn precheck_accepts_this_launcher_with_a_matching_release_record() {
             "the launcher is present: {err}"
         );
     }
-    // PRESERVE A3.1, A3.1-storage and D9: the bed build records of exactly the launched binaries, with this launcher
+    // PRESERVE A3.1, A3.1-storage and D9: the bed build records of exactly the launched binaries, with this launcher.
+    // The object row is still missing (no nvstx_local_object block: red "not configured", nothing started)
     write_rec(&rec, "nv-stx-lb", bed, &lb_sha);
     let err = precheck();
     assert!(
         !err.contains("A3.1 ")
             && !err.contains("nvstx-launcher ")
             && !err.contains("A3.1-storage ")
-            && !err.contains("D9-storage-cli "),
+            && !err.contains("D9-storage-cli ")
+            && err.contains("nvstx-local-object "),
         "{err}"
     );
     // DENY A3.1-storage: a storage record of other bytes; storage's bytes without the bed feature (a production
@@ -725,6 +727,23 @@ fn precheck_local_start_is_green_only_when_both_binaries_report_ready() {
             .find(|c| c["id"] == "nvstx-local-start")
             .expect("the nvstx-local-start row")
             .clone();
+        // the object row follows it and is red here, starting nothing (no nvstx_local_object block, no records, or a
+        // red local-start); its green paired positive is t1_precheck_object.rs's disk case
+        let obj = doc["checks"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .find(|c| c["id"] == "nvstx-local-object")
+            .expect("the nvstx-local-object row")
+            .clone();
+        let why = obj["what"].as_str().unwrap();
+        assert!(
+            obj["ok"] == false
+                && (why.contains("needs nvstx-local-start green")
+                    || why.contains("needs A3.1 and A3.1-storage green")
+                    || why.contains("not configured")),
+            "{obj}"
+        );
         let left: Vec<_> = std::fs::read_dir(&tmp).unwrap().collect();
         assert!(left.is_empty(), "precheck left scratch behind: {left:?}");
         (

@@ -184,20 +184,35 @@ fn bed_preconditions_fail_closed_and_name_what_is_missing() {
     std::fs::write(&old_m, "case $1 in\n  start) ;;\n  stop) ;;\nesac\n").unwrap();
     std::fs::write(&old_k, "# t1_profile.py start --arm nv-stx|minio\n").unwrap();
     let c = cfg(&old_m, &old_k);
-    let (rc, _, err) = cli(&["precheck", "--mode", "bed", "--config", c.to_str().unwrap()]);
+    let (rc, out, err) = cli(&["precheck", "--mode", "bed", "--config", c.to_str().unwrap()]);
     assert_eq!(rc, 3, "{err}");
-    for id in [
-        "D1 ",
-        "D11 ",
-        "D12 ",
-        "warp ",
-        "nvstx-launcher ",
-        "A3.1 ",
-        "ssh-key ",
-        "A2.2 ",
-    ] {
-        assert!(err.contains(id), "{id} not named: {err}");
+    let all = [
+        "D1",
+        "D11",
+        "D12",
+        "warp",
+        "nvstx-launcher",
+        "A3.1",
+        "A3.1-storage",
+        "D9-storage-cli",
+        "ssh-key",
+        "A2.2",
+        "nvstx-local-start",
+        "nvstx-local-object",
+    ];
+    for id in all {
+        assert!(err.contains(&format!("{id} (")), "{id} not named: {err}");
     }
+    // the exact set: every bed row is red in this empty config, and no row is missing or extra
+    let doc: Value = serde_json::from_str(&out).unwrap();
+    let red: Vec<&str> = doc["checks"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .filter(|c| c["ok"] == false)
+        .map(|c| c["id"].as_str().unwrap())
+        .collect();
+    assert_eq!(red, all, "{out}");
     // rehearsal mode reports the same gaps but proceeds (glue, recorded)
     let (rc, out, _) = cli(&[
         "precheck",
