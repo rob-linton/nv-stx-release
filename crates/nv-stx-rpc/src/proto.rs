@@ -171,7 +171,8 @@ pub struct HelloAck {
     /// 0.6: names the session's permit key (16 bytes; Storage acceptor to Lb initiator only).
     #[prost(bytes = "vec", tag = "3")]
     pub permit_key_ref: Vec<u8>,
-    /// 0.6: the session's 16-byte permit key. Secret.
+    /// 0.6: the session's permit key, 32 bytes since 0.8. Secret. An acceptor writes it with
+    /// `PermitKey::write_to_ack`.
     #[prost(bytes = "vec", tag = "4")]
     pub permit_key: Vec<u8>,
     /// 0.6: the session epoch, never 0 on the Storage-to-Lb pairing.

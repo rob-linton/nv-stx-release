@@ -700,7 +700,7 @@ fn only_the_registered_auth_algorithm_is_accepted() {
     let key = PermitKey::new(
         [0x6B; 16],
         core::num::NonZeroU64::new(3).expect("3"),
-        [0x4B; 16],
+        [0x4B; 32],
     );
     assert_eq!(PERMIT_AUTH_ALGS, [1]);
     // PRESERVE: a permit signed under the session key passes the full check.

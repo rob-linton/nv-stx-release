@@ -23,7 +23,7 @@ fn key() -> PermitKey {
     PermitKey::new(
         [0x6B; 16],
         NonZeroU64::new((1 << 33) + 3).expect("non-zero"),
-        [0x4B; 16],
+        [0x4B; 32],
     )
 }
 
@@ -152,11 +152,11 @@ fn every_covered_field_changes_the_tag() {
     }
     // The key name and generation are covered too: a key that differs only in them gives another tag.
     for k in [
-        PermitKey::new([0x6C; 16], key().generation(), [0x4B; 16]),
+        PermitKey::new([0x6C; 16], key().generation(), [0x4B; 32]),
         PermitKey::new(
             [0x6B; 16],
             NonZeroU64::new((1 << 33) + 4).expect("nz"),
-            [0x4B; 16],
+            [0x4B; 32],
         ),
     ] {
         let mut p = unsigned();
@@ -197,7 +197,7 @@ fn every_auth_defect_is_refused() {
         );
     }
     // A tag made under another session's key, with the same name and generation, does not verify.
-    let other = PermitKey::new([0x6B; 16], k.generation(), [0x4C; 16]);
+    let other = PermitKey::new([0x6B; 16], k.generation(), [0x4C; 32]);
     let mut p = unsigned();
     sign_permit(&mut p, &other).expect("sign");
     assert_eq!(check(&p, &k), Err(ExecError::PermitTagInvalid));
@@ -265,15 +265,17 @@ fn generated_keys_are_fresh_and_sign() {
 }
 
 #[test]
-fn from_slices_takes_exactly_sixteen_bytes() {
+fn from_slices_takes_exactly_thirty_two_bytes() {
     let g = NonZeroU64::new(3).expect("nz");
-    // PRESERVE: 16 bytes make the same key as new().
+    // PRESERVE: 32 bytes make the same key as new().
+    assert_eq!(PERMIT_KEY_LEN, 32);
     assert_eq!(
-        PermitKey::from_slices(&[0x6B; 16], g, &[0x4B; 16]),
-        Some(PermitKey::new([0x6B; 16], g, [0x4B; 16]))
+        PermitKey::from_slices(&[0x6B; 16], g, &[0x4B; 32]),
+        Some(PermitKey::new([0x6B; 16], g, [0x4B; 32]))
     );
-    // DENY: any other length.
-    for len in [0, 15, 17, 32] {
+    // DENY: a 0.6-length (16-byte) key, as the XO asked, and every other length.
+    assert!(PermitKey::from_slices(&[0x6B; 16], g, &[0x4B; 16]).is_none());
+    for len in [0, 1, 16, 31, 33, 64] {
         assert!(
             PermitKey::from_slices(&[0x6B; 16], g, &vec![0x4B; len]).is_none(),
             "{len}"
@@ -293,5 +295,5 @@ fn the_key_is_never_shown_and_lookup_needs_both_name_and_generation() {
     assert!(k.permit_key(&[0x6B; 15], (1 << 33) + 3).is_none());
     // Equality looks at the key bytes as well as the name.
     assert_eq!(k, key());
-    assert_ne!(k, PermitKey::new([0x6B; 16], k.generation(), [0x4C; 16]));
+    assert_ne!(k, PermitKey::new([0x6B; 16], k.generation(), [0x4C; 32]));
 }

@@ -93,7 +93,7 @@ fn grant() -> CreditGrant {
 }
 
 fn key() -> PermitKey {
-    PermitKey::new([0x6B; 16], NonZeroU64::new(3).expect("nz"), [0x4B; 16])
+    PermitKey::new([0x6B; 16], NonZeroU64::new(3).expect("nz"), [0x4B; 32])
 }
 
 fn permit(actual_len: u64) -> FinalValidationPermit {

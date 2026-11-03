@@ -36,7 +36,7 @@ fn exec_ref() -> ExecutionRef {
 }
 
 fn key() -> PermitKey {
-    PermitKey::new([0x6B; 16], NonZeroU64::new(3).expect("nz"), [0x4B; 16])
+    PermitKey::new([0x6B; 16], NonZeroU64::new(3).expect("nz"), [0x4B; 32])
 }
 
 fn permit(actual_len: u64, digest: [u8; 32], k: &PermitKey) -> FinalValidationPermit {
@@ -179,7 +179,7 @@ fn both_arrival_orders_reach_ready_to_publish_only_with_a_durable_verdict() {
 #[test]
 fn every_permit_failure_abandons_and_never_publishes() {
     // §3.14 rule 1 (own length and digest), rule 3 (an invalid stream abandons), INV-RPC-06.
-    let other_key = PermitKey::new([0x6B; 16], NonZeroU64::new(3).expect("nz"), [0x4C; 16]);
+    let other_key = PermitKey::new([0x6B; 16], NonZeroU64::new(3).expect("nz"), [0x4C; 32]);
     let cases: Vec<(&str, FinalValidationPermit, [u8; 32])> = vec![
         // The permit claims another digest than the worker computed.
         ("digest", permit(10, [0xEF; 32], &key()), DIGEST),
@@ -208,7 +208,7 @@ fn every_permit_failure_abandons_and_never_publishes() {
     }
     // An unknown key (another key_ref) is refused by verify_permit.
     let mut w = body_received();
-    let unknown = PermitKey::new([0x6C; 16], NonZeroU64::new(3).expect("nz"), [0x4B; 16]);
+    let unknown = PermitKey::new([0x6C; 16], NonZeroU64::new(3).expect("nz"), [0x4B; 32]);
     let step = w.on_permit(&permit(10, DIGEST, &unknown), &DIGEST, &key(), 4);
     assert_eq!(
         step,

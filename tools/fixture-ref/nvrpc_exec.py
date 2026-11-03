@@ -19,7 +19,7 @@ shorter, never byte-equal (§5).
 Context (both sides): negotiated features {0 core.v1, 1 transport.local-owned, 5 permit.sha256}; scope tenant 11*16,
 namespace 22*16; Accepted.exec = worker 99*16, instance generation 3, execution generation 2^40 + 41; commit C0*16;
 StreamEnd.total_len 5; window size 1 MiB. SEAM-08 0.6: the session permit key (a fixed test vector, never a real key)
-is 4B*16, named 6B*16 at generation 2^33 + 3; a `permit` case is checked by validate_permit under that key, and its tag
+is 4B*32 (0.8; 4B*16 before), named 6B*16 at generation 2^33 + 3; a `permit` case is checked by validate_permit under that key, and its tag
 is computed here with Python's hmac/hashlib over the §3.28 input written from the seam text, never by the Rust side.
 
 Output: one case per line, tab-separated: name, message, body hex, verdict.
@@ -231,7 +231,7 @@ def event(tag, body):
 
 # SEAM-08 0.6 §3.6 rule 14 / §3.28: the session's permit key (a fixed TEST VECTOR, never a real key), its name and its
 # session epoch (above 2^32, to expose a width mistake).
-PERMIT_KEY = bytes([0x4B] * 16)
+PERMIT_KEY = bytes([0x4B] * 32)  # 0.8: 32 bytes, the SHA-256 output length (RFC 2104 §3)
 PERMIT_KEY_REF = bytes([0x6B] * 16)
 PERMIT_KEY_GEN = (1 << 33) + 3
 MAC_LABEL = b"nv-stx/permit/v1\x00"

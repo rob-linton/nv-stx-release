@@ -108,7 +108,7 @@ fn ct_rpc_01_exec_bodies_golden_fixtures() {
     let key = PermitKey::new(
         [0x6B; 16],
         NonZeroU64::new((1 << 33) + 3).expect("non-zero"),
-        [0x4B; 16],
+        [0x4B; 32],
     );
     let (mut signed_ok, mut mac_input) = (None, None);
     let mut seen = std::collections::BTreeMap::<String, usize>::new();

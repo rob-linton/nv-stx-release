@@ -884,7 +884,7 @@ mod tests {
             hello,
             cap_key_id,
             permit_key_ref: vec![0x6B; 16],
-            permit_key: vec![0x4B; 16],
+            permit_key: vec![0x4B; 32],
             permit_key_generation: 1,
         };
         let lb = ServiceRole::Lb;
@@ -920,21 +920,23 @@ mod tests {
         let (lb, storage) = (ServiceRole::Lb, ServiceRole::Storage);
         // PRESERVE: the Lb initiator gets the key, named by its ref and generation.
         let v =
-            validate_hello_ack(ack(vec![0x6B; 16], vec![0x4B; 16], 3), Transport::Uds, lb).unwrap();
+            validate_hello_ack(ack(vec![0x6B; 16], vec![0x4B; 32], 3), Transport::Uds, lb).unwrap();
         let k = v.permit_key.expect("the Storage -> Lb ack carries the key");
         assert_eq!(k.key_ref(), &[0x6B; 16]);
         assert_eq!(k.generation().get(), 3);
         // PRESERVE: a Storage initiator (peer session) gets no key and needs none.
         let v = validate_hello_ack(ack(vec![], vec![], 0), Transport::Uds, storage).unwrap();
         assert!(v.permit_key.is_none());
-        // DENY on the Storage -> Lb pairing: absent, short, long, generation 0.
+        // DENY on the Storage -> Lb pairing: absent, a 0.6-length (16-byte) key, short, long, generation 0.
         for (r, k, g) in [
             (vec![], vec![], 0),
             (vec![0x6B; 16], vec![], 3),
-            (vec![], vec![0x4B; 16], 3),
-            (vec![0x6B; 15], vec![0x4B; 16], 3),
-            (vec![0x6B; 16], vec![0x4B; 17], 3),
-            (vec![0x6B; 16], vec![0x4B; 16], 0),
+            (vec![], vec![0x4B; 32], 3),
+            (vec![0x6B; 15], vec![0x4B; 32], 3),
+            (vec![0x6B; 16], vec![0x4B; 16], 3),
+            (vec![0x6B; 16], vec![0x4B; 31], 3),
+            (vec![0x6B; 16], vec![0x4B; 33], 3),
+            (vec![0x6B; 16], vec![0x4B; 32], 0),
         ] {
             assert_eq!(
                 validate_hello_ack(ack(r, k, g), Transport::Uds, lb),
@@ -943,9 +945,9 @@ mod tests {
         }
         // DENY on a Storage -> Storage ack: any permit-key field present.
         for (r, k, g) in [
-            (vec![0x6B; 16], vec![0x4B; 16], 3),
+            (vec![0x6B; 16], vec![0x4B; 32], 3),
             (vec![0x6B; 16], vec![], 0),
-            (vec![], vec![0x4B; 16], 0),
+            (vec![], vec![0x4B; 32], 0),
             (vec![], vec![], 3),
         ] {
             assert_eq!(
@@ -954,7 +956,7 @@ mod tests {
             );
         }
         // The key never appears in Debug output, of the wire body or of the validated ack.
-        let wire = ack(vec![0x6B; 16], vec![0x4B; 16], 3);
+        let wire = ack(vec![0x6B; 16], vec![0x4B; 32], 3);
         let shown = format!("{wire:?}");
         assert!(
             !shown.contains("75, 75"),
@@ -977,7 +979,7 @@ mod tests {
             hello: Some(sample(Transport::Uds)),
             cap_key_id: 7,
             permit_key_ref: vec![0x6B; 16],
-            permit_key: vec![0x4B; 16],
+            permit_key: vec![0x4B; 32],
             permit_key_generation: 3,
         };
         let body = ack.encode_to_vec();
@@ -986,7 +988,7 @@ mod tests {
         // DENY: each permit-key field written a second time.
         for (tag, extra) in [
             (3u8, [vec![0x1A, 16], vec![0x6C; 16]].concat()),
-            (4, [vec![0x22, 16], vec![0x4C; 16]].concat()),
+            (4, [vec![0x22, 32], vec![0x4C; 32]].concat()),
             (5, vec![0x28, 9]),
         ] {
             let dup = [body.clone(), extra].concat();
@@ -1021,6 +1023,35 @@ mod tests {
         );
     }
 
+    // SEAM-08 OD-RPC-08: both sides of the key length (0.8): the acceptor writes through write_to_ack, the initiator
+    // decodes and validates, and the same 32-byte key comes out
+    #[test]
+    fn write_to_ack_round_trips_through_decode_and_validate() {
+        use prost::Message;
+        let key = crate::permit::PermitKey::new(
+            [0x6B; 16],
+            core::num::NonZeroU64::new((1 << 33) + 3).expect("nz"),
+            [0x4B; 32],
+        );
+        // A stale key already in the ack is replaced, not appended to.
+        let mut ack = proto::HelloAck {
+            hello: Some(sample(Transport::Uds)),
+            cap_key_id: 7,
+            permit_key_ref: vec![],
+            permit_key: vec![0x4C; 16],
+            permit_key_generation: 0,
+        };
+        key.write_to_ack(&mut ack);
+        assert_eq!(ack.permit_key.len(), crate::permit::PERMIT_KEY_LEN);
+        assert_eq!(ack.permit_key, vec![0x4B; 32]);
+        assert_eq!(ack.permit_key_ref, vec![0x6B; 16]);
+        assert_eq!(ack.permit_key_generation, (1 << 33) + 3);
+        // PRESERVE: the Lb side gets back an equal key.
+        let decoded = decode_hello_ack(&ack.encode_to_vec()).expect("decodes");
+        let v = validate_hello_ack(decoded, Transport::Uds, ServiceRole::Lb).expect("validates");
+        assert_eq!(v.permit_key, Some(key));
+    }
+
     #[test]
     fn hello_ack_wipe_secrets_empties_only_the_key() {
         // Drop calls wipe_secrets; Drop itself is not observable without unsafe code, which this crate forbids.
@@ -1028,7 +1059,7 @@ mod tests {
             hello: None,
             cap_key_id: 7,
             permit_key_ref: vec![0x6B; 16],
-            permit_key: vec![0x4B; 16],
+            permit_key: vec![0x4B; 32],
             permit_key_generation: 3,
         };
         let mut copy = a.clone();

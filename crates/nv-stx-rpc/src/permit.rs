@@ -1,7 +1,7 @@
 //! The final-validation permit MAC (SEAM-08 0.6, §3.6 rule 14 and §3.28; OD-RPC-08 decided, D14).
 //!
-//! `auth.alg` 1 is HMAC-SHA256 (aws-lc-rs) under the session's 16-byte permit key, which a `Storage` acceptor sends
-//! to an `Lb` initiator in `HELLO_ACK`. [`permit_mac_input`] is the one encoder of the MAC input: the signer
+//! `auth.alg` 1 is HMAC-SHA256 (aws-lc-rs) under the session's 32-byte permit key (0.8), which a `Storage` acceptor
+//! sends to an `Lb` initiator in `HELLO_ACK`. [`permit_mac_input`] is the one encoder of the MAC input: the signer
 //! ([`sign_permit`], the lb) and the verifier ([`verify_permit`], storage) both call it, so the two cannot drift.
 
 use aws_lc_rs::hmac;
@@ -18,8 +18,9 @@ use crate::proto::exec as px;
 pub const PERMIT_ALG_HMAC_SHA256: u32 = 1;
 /// The MAC input's domain label, NUL included (§3.28).
 pub const PERMIT_MAC_LABEL: &[u8; 17] = b"nv-stx/permit/v1\0";
-/// Permit key length (§3.6 rule 14).
-pub const PERMIT_KEY_LEN: usize = 16;
+/// Permit key length (§3.6 rule 14). 0.8: the SHA-256 output length, L = 32 (RFC 2104 §3 strongly discourages a
+/// shorter HMAC key); 0.6 and 0.7 had 16.
+pub const PERMIT_KEY_LEN: usize = 32;
 /// Permit key reference length (§3.6 rule 14).
 pub const PERMIT_KEY_REF_LEN: usize = 16;
 /// HMAC-SHA256 tag length.
@@ -55,7 +56,8 @@ impl PermitKey {
     }
 
     /// A key from its name, generation and key bytes, copied straight into the zeroizing struct, so the caller keeps
-    /// no `[u8; 16]` copy on the stack (SEAM-08 0.6 §3.6 rule 14). `None` unless `key` is exactly 16 bytes.
+    /// no key copy on the stack (SEAM-08 §3.6 rule 14). `None` unless `key` is exactly [`PERMIT_KEY_LEN`] bytes: this
+    /// is the receiving (Lb) side's length check, and a 0.6-length (16-byte) key is refused.
     pub fn from_slices(
         key_ref: &[u8; PERMIT_KEY_REF_LEN],
         generation: core::num::NonZeroU64,
@@ -86,6 +88,17 @@ impl PermitKey {
         rng.fill(&mut key.key_ref).map_err(|_| RandomUnavailable)?;
         rng.fill(&mut key.key).map_err(|_| RandomUnavailable)?;
         Ok(key)
+    }
+
+    /// Writes this key into `ack`'s permit-key fields 3-5 (SEAM-08 0.8 §3.6 rule 14). This is the one way a `Storage`
+    /// acceptor fills them, so the key on the wire is always [`PERMIT_KEY_LEN`] bytes (the sending side's length
+    /// check is the array type). Key bytes already in `ack` are wiped first, so no stale copy survives.
+    pub fn write_to_ack(&self, ack: &mut crate::proto::HelloAck) {
+        ack.wipe_secrets();
+        ack.permit_key.reserve_exact(PERMIT_KEY_LEN);
+        ack.permit_key.extend_from_slice(&self.key);
+        ack.permit_key_ref = self.key_ref.to_vec();
+        ack.permit_key_generation = self.generation.get();
     }
 
     /// The key's name (`HELLO_ACK.permit_key_ref`, `PermitAuth.key_ref`).
