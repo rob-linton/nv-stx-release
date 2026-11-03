@@ -35,6 +35,7 @@
 use core::marker::PhantomData;
 use std::time::Instant;
 
+use crate::lb_adapter::{PolicySnapshot, PolicyStateStore};
 use nv_stx_errors::{NvStxError, err, md};
 use nv_stx_metadata::authority::FAMILY_OBJECT_HEAD;
 use nv_stx_metadata::authority::{
@@ -298,6 +299,15 @@ fn decode<R: Record>(
     key: &[u8],
     bytes: &[u8],
 ) -> Result<Versioned<R>, MdError> {
+    let v = decode_record::<R>(key, bytes)?;
+    check_self_key(scope, &v.record, key)?;
+    Ok(v)
+}
+
+/// Decodes the stored `bytes` of `key` as an `R` with every §3.5 check (the owner stamp against the key, family,
+/// schema, external flag, header rules, body). The scope-free part of [`decode`], shared with the LB adapter's
+/// `ReadPolicyState` reads (SEAM-03 0.17, OD-MD-30), whose bodies name no key of their own.
+pub(crate) fn decode_record<R: Record>(key: &[u8], bytes: &[u8]) -> Result<Versioned<R>, MdError> {
     // SEAM-03 INV-MD-05: decode_value refuses a value whose owner stamp differs from the key it was read
     // under (MD_OWNERSHIP_MISMATCH), before any field is used
     let (kh, _) = validate_key(key)?;
@@ -312,11 +322,40 @@ fn decode<R: Record>(
     }
     check_header_rules(v.header.family, v.header.record_revision, &v.body)?;
     let record = R::decode_body(&v.body, v.header.schema_version)?;
-    check_self_key(scope, &record, key)?;
     Ok(Versioned {
         record,
         revision: v.header.record_revision,
     })
+}
+
+/// A read-only TiKV snapshot for the LB adapter (SEAM-03 §3.16 skeleton item (d)): reads only, at one timestamp.
+pub struct TikvPolicySnapshot {
+    snap: tikv_client::Snapshot,
+}
+
+impl PolicySnapshot for TikvPolicySnapshot {
+    async fn get(&mut self, key: Vec<u8>) -> Result<Option<Vec<u8>>, MdError> {
+        // SEAM-03 INV-MD-19: a store failure is its class, never an empty answer
+        self.snap
+            .get(key)
+            .await
+            .map_err(|e| map_client_error(&e, None))
+    }
+}
+
+impl PolicyStateStore for TikvAuthority {
+    type Snapshot = TikvPolicySnapshot;
+    async fn snapshot(&self) -> Result<TikvPolicySnapshot, MdError> {
+        // SEAM-03 INV-MD-34 OD-MD-30: one snapshot at one timestamp; a Snapshot has no write, lock or commit API
+        let ts = self
+            .client
+            .current_timestamp()
+            .await
+            .map_err(|e| map_client_error(&e, None))?;
+        Ok(TikvPolicySnapshot {
+            snap: self.client.snapshot(ts, Self::txn_options()),
+        })
+    }
 }
 
 /// The stored revision of `key` (any record type), validating the value it reads.

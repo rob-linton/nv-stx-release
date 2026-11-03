@@ -181,6 +181,72 @@ fn t2b_policy_state_keys_follow_the_registry() {
 }
 
 #[test]
+fn t2c_encode_in_equals_encode_under_a_scope_of_that_namespace() {
+    // The LB adapter's keys (`encode_in`; SEAM-03 0.17, OD-MD-30) are byte-identical to the scoped ones, and another
+    // namespace gives other bytes
+    let s = scope(0x2A, ScopePurpose::ObjectIo).unwrap();
+    let ns = NamespaceScope {
+        tenant: id(1),
+        namespace: id(0x2A),
+    };
+    let other = NamespaceScope {
+        tenant: id(1),
+        namespace: id(0x2B),
+    };
+    let (bucket, cred) = (id::<BucketId>(0x30), id::<CredentialId>(0x43));
+    fn both<K: NamespaceKey>(
+        k: &K,
+        s: &MetadataScope,
+        ns: &NamespaceScope,
+        other: &NamespaceScope,
+    ) {
+        let a = k.encode(s).unwrap();
+        assert_eq!(k.encode_in(ns).unwrap(), a);
+        assert_ne!(k.encode_in(other).unwrap(), a);
+        validate_key(&a).unwrap();
+    }
+    both(
+        &PolicyStripeKey {
+            scope: StripeScope::Namespace,
+            stripe: 15,
+        },
+        &s,
+        &ns,
+        &other,
+    );
+    both(
+        &PolicyStripeKey {
+            scope: StripeScope::Bucket(bucket),
+            stripe: 0,
+        },
+        &s,
+        &ns,
+        &other,
+    );
+    both(
+        &BucketNameKey {
+            name: b"photos".to_vec(),
+        },
+        &s,
+        &ns,
+        &other,
+    );
+    both(&BucketRecordKey { bucket }, &s, &ns, &other);
+    both(&BucketPolicyDocumentKey { bucket }, &s, &ns, &other);
+    both(&S3CredentialByIdKey { credential: cred }, &s, &ns, &other);
+    // the same refusals on both paths
+    let bad = PolicyStripeKey {
+        scope: StripeScope::Namespace,
+        stripe: STRIPES,
+    };
+    assert!(bad.encode(&s).is_err() && bad.encode_in(&ns).is_err());
+    let long = BucketNameKey {
+        name: vec![b'n'; 64],
+    };
+    assert!(long.encode(&s).is_err() && long.encode_in(&ns).is_err());
+}
+
+#[test]
 fn t2_typed_keys_equal_the_s1a_codec() {
     let s = scope(0x2A, ScopePurpose::ObjectIo).unwrap();
     let (bucket, gen_) = (id::<BucketId>(0x30), id::<InternalGenerationId>(0x31));

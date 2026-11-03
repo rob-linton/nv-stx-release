@@ -4,7 +4,9 @@
 //! - the endpoint directory (SEAM-12 EndpointRecord);
 //! - the service assignments (SEAM-11 ServiceAssignment);
 //! - the S3 credential records (SEAM-14 S3Credential);
-//! - the `s3-credential-seal` ring key (SEAM-13 §3.19).
+//! - the `s3-credential-seal` ring key (SEAM-13 §3.19);
+//! - since SEAM-03 0.17, the `ReadPolicyState` guard generations with no record yet (`GuardStandIns`): the `0x08`
+//!   credential generation (from the credential records above) and the OD-MD-24 principal and tenant mirrors.
 //!
 //! It also supplies a fixed clock for the credential authority. It exists only under `cfg(test)` or the
 //! `test-doubles` feature, which SEAM-01 `[mint.dev-only]` seals to nv-stx-storage's `[dev-dependencies]`.
@@ -12,8 +14,9 @@
 //! `xtask dist` refuses the feature in any artifact (SEAM-01 INV-WS-15, INV-WS-40).
 // SEAM-03 INV-MD-61 OD-MD-29: every stand-in here leaves when its owner's record or API lands
 
-use crate::lb_adapter::{EndpointDirectory, ServiceAssignments};
+use crate::lb_adapter::{EndpointDirectory, GuardStandIns, ServiceAssignments};
 use aws_lc_rs::rand::SystemRandom;
+use core::num::NonZeroU64;
 use nv_stx_auth::AuthError;
 use nv_stx_auth::s3cred::seal::{RingSecretOpener, seal_secret};
 use nv_stx_auth::s3cred::{
@@ -53,13 +56,20 @@ pub struct FixtureParts {
     pub now_ms: u64,
     /// The fixture `s3-credential-seal` ring key.
     pub ring_key: Zeroizing<[u8; 32]>,
+    /// `(namespace, principal, generation)`: the principal mirror generations (SEAM-03 0.17, OD-MD-29; 0 refused).
+    pub principal_mirrors: Vec<(NamespaceScope, PrincipalId, u64)>,
+    /// `(namespace, generation)`: the tenant mirror generations (SEAM-03 0.17, OD-MD-29; 0 refused).
+    pub tenant_mirrors: Vec<(NamespaceScope, u64)>,
 }
 
-/// The skeleton's endpoint directory, assignments, credential records, ring key and clock (see the module note).
+/// The skeleton's endpoint directory, assignments, credential records, mirror generations, ring key and clock (see the
+/// module note).
 pub struct LbAdapterFixture {
     endpoints: Vec<(EndpointId, EndpointGeneration, NamespaceScope)>,
     assignments: Vec<(NodeId, NamespaceScope)>,
     records: Vec<S3CredentialRecord>,
+    principal_mirrors: Vec<(NamespaceScope, PrincipalId, NonZeroU64)>,
+    tenant_mirrors: Vec<(NamespaceScope, NonZeroU64)>,
     opener: RingSecretOpener,
     now_ms: u64,
 }
@@ -97,10 +107,24 @@ impl LbAdapterFixture {
                 })
             })
             .collect::<Result<_, AuthError>>()?;
+        // SEAM-02 INV-DM-22: a mirror generation is a generation, never 0
+        let nz = |g: u64| NonZeroU64::new(g).ok_or(AuthError::InvalidInput);
+        let principal_mirrors = parts
+            .principal_mirrors
+            .iter()
+            .map(|(s, p, g)| Ok((*s, *p, nz(*g)?)))
+            .collect::<Result<_, AuthError>>()?;
+        let tenant_mirrors = parts
+            .tenant_mirrors
+            .iter()
+            .map(|(s, g)| Ok((*s, nz(*g)?)))
+            .collect::<Result<_, AuthError>>()?;
         Ok(Self {
             endpoints: parts.endpoints,
             assignments: parts.assignments,
             records,
+            principal_mirrors,
+            tenant_mirrors,
             opener: RingSecretOpener::new([(RING_KEY_ID, parts.ring_key)])?,
             now_ms: parts.now_ms,
         })
@@ -146,6 +170,36 @@ impl SecretOpener for &LbAdapterFixture {
         sealed: &SealedSecret,
     ) -> Result<Zeroizing<[u8; SECRET_LEN]>, AuthError> {
         self.opener.open(scope, credential_id, sealed)
+    }
+}
+
+impl GuardStandIns for &LbAdapterFixture {
+    fn credential_generation(
+        &self,
+        scope: &NamespaceScope,
+        access_key_id: &[u8],
+    ) -> Option<NonZeroU64> {
+        // the same records LookupCredential serves: one source for the credential's generation
+        self.records
+            .iter()
+            .find(|r| r.scope == *scope && r.access_key_id.as_bytes() == access_key_id)
+            .and_then(|r| NonZeroU64::new(r.credential_generation.get()))
+    }
+    fn principal_mirror(
+        &self,
+        scope: &NamespaceScope,
+        principal: &PrincipalId,
+    ) -> Option<NonZeroU64> {
+        self.principal_mirrors
+            .iter()
+            .find(|(s, p, _)| s == scope && p == principal)
+            .map(|(_, _, g)| *g)
+    }
+    fn tenant_mirror(&self, scope: &NamespaceScope) -> Option<NonZeroU64> {
+        self.tenant_mirrors
+            .iter()
+            .find(|(s, _)| s == scope)
+            .map(|(_, g)| *g)
     }
 }
 
