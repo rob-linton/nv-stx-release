@@ -93,7 +93,8 @@ message Representation {
   uint32 record_format_version = 4; // 1..=65535
 }
 
-// 0x0302, family 0x11. Fields 1-19 are the immutable section; 64 is the protection section.
+// 0x0302, family 0x11. Fields 1-19 are the immutable core section; 20 is reserved for the core `published_under`;
+// 64 is the optional provider attachment (R5, 0.20).
 message ObjectVersion {
   bytes generation = 1;           // InternalGenerationId
   uint64 version_seq = 2;         // >= 1
