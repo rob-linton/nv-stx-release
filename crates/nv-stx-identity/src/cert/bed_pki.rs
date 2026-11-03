@@ -1,0 +1,197 @@
+//! The bed's scratch PKI (SEAM-13 §3.15a, 0.23): test tooling only, behind feature `bed-test-pki`, which only
+//! `[dev-dependencies]` enable (nv-stx-storage's binary-level acceptor tests). Never in a product build: a release or
+//! bed binary never issues certificates.
+//!
+//! A [`BedCa`] is a self-signed P-256 CA (pathLen 0, keyCertSign) whose key lives only in memory; it issues P-256
+//! leaves with the extended key usages a test asks for. Validity is given in Unix seconds by the caller (nothing here
+//! reads a clock), so a test can issue an expired leaf. The PEM writer is the minimal RFC 7468 form (64-column base64).
+
+use rcgen::{
+    BasicConstraints, CertificateParams, DistinguishedName, DnType, ExtendedKeyUsagePurpose, IsCa,
+    Issuer, KeyIdMethod, KeyPair, KeyUsagePurpose, PKCS_ECDSA_P256_SHA256,
+};
+use zeroize::Zeroizing;
+
+use super::{CertError, serial, set_validity};
+
+/// Which extended key usages a leaf carries.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum LeafUsage {
+    /// serverAuth only (an acceptor's leaf).
+    Server,
+    /// clientAuth only (an initiator's leaf).
+    Client,
+    /// Both.
+    Both,
+}
+
+/// A leaf certificate and its private key.
+pub struct BedLeaf {
+    /// The leaf, DER.
+    pub cert_der: Vec<u8>,
+    /// Its P-256 private key, PKCS#8 DER (zeroized on drop).
+    pub key_pkcs8_der: Zeroizing<Vec<u8>>,
+}
+
+impl core::fmt::Debug for BedLeaf {
+    fn fmt(&self, f: &mut core::fmt::Formatter<'_>) -> core::fmt::Result {
+        // SEAM-13 INV-ID-14: never key bytes, even in test tooling
+        f.debug_struct("BedLeaf")
+            .field("cert_der_len", &self.cert_der.len())
+            .finish_non_exhaustive()
+    }
+}
+
+/// A scratch CA.
+pub struct BedCa {
+    key: KeyPair,
+    params: CertificateParams,
+    der: Vec<u8>,
+}
+
+impl core::fmt::Debug for BedCa {
+    fn fmt(&self, f: &mut core::fmt::Formatter<'_>) -> core::fmt::Result {
+        f.debug_struct("BedCa")
+            .field("cert_der_len", &self.der.len())
+            .finish_non_exhaustive()
+    }
+}
+
+fn encode(e: rcgen::Error) -> CertError {
+    CertError::Encode(e.to_string())
+}
+
+impl BedCa {
+    /// A fresh CA named `common_name`, valid `[not_before_s, not_after_s]` (Unix seconds).
+    ///
+    /// # Errors
+    /// [`CertError`] when the key cannot be generated or the certificate encoded.
+    pub fn new(common_name: &str, not_before_s: u64, not_after_s: u64) -> Result<Self, CertError> {
+        let key = KeyPair::generate_for(&PKCS_ECDSA_P256_SHA256).map_err(encode)?;
+        let mut params = CertificateParams::default();
+        set_validity(&mut params, not_before_s, not_after_s)?;
+        params.serial_number = Some(serial()?);
+        let mut dn = DistinguishedName::new();
+        dn.push(DnType::CommonName, common_name);
+        params.distinguished_name = dn;
+        params.is_ca = IsCa::Ca(BasicConstraints::Constrained(0));
+        params.key_usages = vec![KeyUsagePurpose::KeyCertSign];
+        params.key_identifier_method = KeyIdMethod::Sha256;
+        let der = params.self_signed(&key).map_err(encode)?.der().to_vec();
+        Ok(Self { key, params, der })
+    }
+
+    /// The CA certificate, DER.
+    pub fn cert_der(&self) -> &[u8] {
+        &self.der
+    }
+
+    /// The CA certificate, PEM (a trust-bundle file).
+    pub fn cert_pem(&self) -> String {
+        pem("CERTIFICATE", &self.der)
+    }
+
+    /// A fresh P-256 leaf named `common_name` with `usage`, valid `[not_before_s, not_after_s]`, signed by this CA.
+    ///
+    /// # Errors
+    /// [`CertError`] when the key cannot be generated or the certificate encoded.
+    pub fn issue_leaf(
+        &self,
+        common_name: &str,
+        usage: LeafUsage,
+        not_before_s: u64,
+        not_after_s: u64,
+    ) -> Result<BedLeaf, CertError> {
+        let key = KeyPair::generate_for(&PKCS_ECDSA_P256_SHA256).map_err(encode)?;
+        let mut p = CertificateParams::default();
+        set_validity(&mut p, not_before_s, not_after_s)?;
+        p.serial_number = Some(serial()?);
+        let mut dn = DistinguishedName::new();
+        dn.push(DnType::CommonName, common_name);
+        p.distinguished_name = dn;
+        p.is_ca = IsCa::ExplicitNoCa;
+        p.key_usages = vec![KeyUsagePurpose::DigitalSignature];
+        p.extended_key_usages = match usage {
+            LeafUsage::Server => vec![ExtendedKeyUsagePurpose::ServerAuth],
+            LeafUsage::Client => vec![ExtendedKeyUsagePurpose::ClientAuth],
+            LeafUsage::Both => vec![
+                ExtendedKeyUsagePurpose::ServerAuth,
+                ExtendedKeyUsagePurpose::ClientAuth,
+            ],
+        };
+        p.use_authority_key_identifier_extension = true;
+        p.key_identifier_method = KeyIdMethod::Sha256;
+        let issuer = Issuer::from_params(&self.params, &self.key);
+        let cert = p.signed_by(&key, &issuer).map_err(encode)?;
+        Ok(BedLeaf {
+            cert_der: cert.der().to_vec(),
+            key_pkcs8_der: Zeroizing::new(key.serialize_der()),
+        })
+    }
+}
+
+const B64: &[u8; 64] = b"ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789+/";
+
+/// RFC 4648 base64 with padding.
+fn base64(data: &[u8]) -> String {
+    let mut out = String::with_capacity(data.len().div_ceil(3) * 4);
+    for chunk in data.chunks(3) {
+        let b = [
+            chunk.first().copied().unwrap_or(0),
+            chunk.get(1).copied().unwrap_or(0),
+            chunk.get(2).copied().unwrap_or(0),
+        ];
+        let n = (u32::from(b[0]) << 16) | (u32::from(b[1]) << 8) | u32::from(b[2]);
+        let sextet = |shift: u32| char::from(B64[((n >> shift) & 0x3f) as usize]);
+        out.push(sextet(18));
+        out.push(sextet(12));
+        out.push(if chunk.len() > 1 { sextet(6) } else { '=' });
+        out.push(if chunk.len() > 2 { sextet(0) } else { '=' });
+    }
+    out
+}
+
+/// `der` as an RFC 7468 PEM section with `label` (`CERTIFICATE`, `PRIVATE KEY`).
+pub fn pem(label: &str, der: &[u8]) -> String {
+    let b = base64(der);
+    let mut out = format!("-----BEGIN {label}-----\n");
+    let mut rest = b.as_str();
+    while !rest.is_empty() {
+        let (line, tail) = rest.split_at(rest.len().min(64));
+        out.push_str(line);
+        out.push('\n');
+        rest = tail;
+    }
+    out.push_str(&format!("-----END {label}-----\n"));
+    out
+}
+
+#[cfg(test)]
+mod tests {
+    #![allow(clippy::unwrap_used, clippy::expect_used)]
+    use super::*;
+
+    #[test]
+    fn base64_matches_rfc_4648_vectors() {
+        // RFC 4648 §10
+        for (i, o) in [
+            ("", ""),
+            ("f", "Zg=="),
+            ("fo", "Zm8="),
+            ("foo", "Zm9v"),
+            ("foob", "Zm9vYg=="),
+            ("fooba", "Zm9vYmE="),
+            ("foobar", "Zm9vYmFy"),
+        ] {
+            assert_eq!(base64(i.as_bytes()), o);
+        }
+    }
+
+    #[test]
+    fn the_pem_round_trips_through_the_pki_types_parser() {
+        let ca = BedCa::new("bed-ca", 1_000, 2_000_000_000).unwrap();
+        let back = crate::cert::pem_certificates(ca.cert_pem().as_bytes()).unwrap();
+        assert_eq!(back.len(), 1);
+        assert_eq!(back[0].as_ref(), ca.cert_der());
+    }
+}
