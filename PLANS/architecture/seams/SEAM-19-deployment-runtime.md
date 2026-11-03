@@ -3,7 +3,7 @@
 | Field | Value |
 |---|---|
 | Seam ID / slug / code | SEAM-19 / deployment-runtime / DEP |
-| Version | 0.26 (draft for M0 freeze) |
+| Version | 0.27 (draft for M0 freeze) |
 | Status | Draft: [ARCH] items are architecture decisions; [PROPOSED] items need M0 review |
 | Date | 3 November 2026 |
 | Guarding skill | `.claude/skills/nv-stx-seam-deployment-runtime/SKILL.md` |
@@ -898,9 +898,12 @@ ADMIN §1.1 L36; CPD §1 L45). Paths are configuration references, not identitie
     log/                                       bounded operational log ring (format SEAM-18)
     identity/                                  node identity and management key material (format SEAM-13), 0700
     recovery/                                  independently provisioned recovery identity/policy (SEAM-17/13)
-  core/                                        root 0700: verified core artifacts kept until commit, updater step journal;
+  core/                                        root 0700: verified core artifacts kept until commit (the updater step
+                                               journal moved to core-updater/ in 0.27);
                                                <artifact-digest>/manifest.json and release.dsse.json of each verified
                                                core release (the release manifest and its signature, §3.16; 0.24)
+  core-updater/                                root:nvstx-agent 0750 (0.27): updater.journal, root:nvstx-agent 0640, the
+                                               core updater's step journal (§3.18.3), written only by the root updater
   packages/                                    nvstx-agent 0750
     uploads/<upload-id>/                       resumable upload staging (separate bounded budget)
     staged/<artifact-digest>/                  verified, inert, unpacked trees awaiting installation
@@ -1846,6 +1849,83 @@ the record, and bumps `core_generation` on `completed`.
 - **No automatic revert.** No row reverts (OD-DEP-03). `activation_uncertain` and `failed_after_boundary` leave only
   through an explicit operator request (`OperatorRevert`).
 
+#### 3.18.3 The updater step journal
+
+[PROPOSED] (0.27; nv-stx owner rulings U1-U5, 3 November 2026.)
+
+The core updater (`nv-stx-helper core-update`, root) records each step of an install in its own journal. The agent
+reads that journal to learn §3.18.2's `reached_installed`, which only the updater can know.
+
+**Where, and who may read it (U1).**
+- **Location:** `/var/lib/nv-stx/core-updater/updater.journal`. The directory is root:`nvstx-agent` 0750, the file
+  root:`nvstx-agent` 0640.
+- **Who writes it:** only the root updater. It creates the file and `fsync`s the directory; `prepare` creates the
+  directory (core `tmpfiles.d`, §3.9).
+- **Framing:** the §3.20 NVJ1 framing.
+- **How the agent reads it:** read-only, with `O_NOFOLLOW`. It trusts the file only when `fstat` shows root
+  ownership, a regular file, and no group or other write bit. It checks the directory the same way. Otherwise the
+  journal is corrupt.
+- **Never the host installation journal,** which is the agent's.
+
+**The record (U2): `0x8042 UpdaterStep`, payload version 1.** It is an `nvstx-dcbor-v1` uint-key map decoded under
+INV-DEP-62's rules:
+- an unknown key, a non-shortest head or a duplicate is refused, never skipped;
+- an unknown payload version (carried in the frame, as for `0x8041`) is a typed refusal;
+- `encode` refuses whatever `decode` refuses.
+
+The codec is `nv_stx_config::updater_journal`.
+
+| Key | Field | Rule |
+|---|---|---|
+| 1 | `upgrade_id` | bstr 16, the core upgrade's `OperationId`, never all zero |
+| 2 | `request_id` | bstr 16, the §3.6 helper request ID, never all zero |
+| 3 | `step` | uint, a code of the table below |
+| 4 | `to_digest` | bstr 32 |
+| 5 | `dep_code` | tstr `DEP_[A-Z0-9_]+`, present if and only if `step` is `failed` |
+
+**The steps (U3).** Append-only codes, never 0:
+
+<!-- updater-steps:begin -->
+| Code | Step | Written |
+|---|---|---|
+| 1 | `accepted` | the request was read; digest and epoch re-verified |
+| 2 | `installing` | before the package manager starts: the unsafe boundary, durable (frame and `fdatasync`) first |
+| 3 | `installed` | the package manager returned success |
+| 4 | `restart_requested` | before `systemctl restart nv-stx-agent` |
+| 5 | `failed` | the updater stopped; `dep_code` says why |
+<!-- updater-steps:end -->
+
+**The fold (U4).** `updater_progress(frames, upgrade_id)` returns:
+- `last_step`;
+- `boundary_passed`: `installing` was seen;
+- `reached_installed`: `installed` or `restart_requested` was seen;
+- `failed_code`.
+
+The rules:
+- Records of another upgrade are ignored, never corrupt.
+- A replayed `(request_id, step)` is ignored.
+- Steps strictly increase. `failed` may follow any step, and nothing but a replay may follow `failed`.
+- A torn last frame is truncated (§3.20).
+
+Each of these is **corrupt**:
+- a bad CRC before the end;
+- a frame of another record type;
+- an undecodable record;
+- a `to_digest` that changes within the upgrade;
+- any other order.
+
+A corrupt journal means the updater's outcome is unknown, and §3.18.2 can never complete on it.
+
+**Failpoints (U5).** These are names only, under OD-MGT-21 (a); the arming API is SEAM-17's:
+- `dep.updater.before_installing`;
+- `dep.updater.after_installing`;
+- `dep.updater.after_install` (after the package manager, before `installed`);
+- `dep.updater.after_installed`;
+- `dep.updater.before_restart`.
+
+**Compaction.** Only the updater (root) compacts, and never while an upgrade is unsettled. It keeps the last settled
+upgrade's records.
+
 ### 3.19 Role, provider and third-party upgrades
 
 [ARCH] Appliance updates drain one node at a time, check spare capacity/quorum, install a signed release,
@@ -1964,6 +2044,7 @@ Record types (append-only registry; a seam needing a new type requests it throug
 | `0x8033` | `LocalConfigGeneration` (node-local installation configuration) | DEP / MGT | yes | SEAM-17 `InstallationConfig` |
 | `0x0040` | `OperationRecord` | MGT | no | SEAM-17 `Operation` |
 | `0x8041` | `CoreUpgrade` (§3.18; payload v1 §3.18.1, codec `nv_stx_config::upgrade_record`) | DEP | yes | SEAM-17 `CoreUpgrade` |
+| `0x8042` | `UpdaterStep` (0.27; §3.18.3, codec `nv_stx_config::updater_journal`). Written only to the updater step journal `core-updater/updater.journal`, never to this journal; the code is unique so a misplaced frame is detectable | DEP | yes | |
 | `0x0042` | `IdempotencyRecord` (fields of SEAM-20 §3.16) | MGT / ERR | no | SEAM-17 §3.6, §3.13.1 |
 | `0x0043` | `ExternalEvidence` (SSH/OS evidence reconciled after a core outage, with original source and timestamps) | MGT / TEL | no | SEAM-17 §3.13.1 [ARCH] (ADMIN §3 L106) |
 | `0x8050` | `DevelopmentModeTransition` (§3.21) | DEP | yes | SEAM-17 `DevelopmentMode` |
@@ -2555,6 +2636,7 @@ The `host` profile:
 | INV-DEP-62 | The `0x8041` payload is read and written only by `nv_stx_config::upgrade_record` (§3.18.1). It decodes only an `nvstx-dcbor-v1` map of `payload_version` 1 that meets every §3.18.1 rule. An unknown key, a broken rule or an unknown `payload_version` is a typed refusal, never a panic, a default or a skipped field. `encode` refuses every record that `decode` would refuse | [PROPOSED] (0.23; nv-stx rulings D2, D4) |
 | INV-DEP-63 | An interrupted core upgrade is reconciled only by §3.18.2's table (`nv_stx_mgmt_api::upgrade::reconcile`). It reaches `completed` only when L equals `to_digest` and the core became ready within `health_gate_s`. It resolves nothing while the updater runs. It never reverts and never resumes a pre-boundary operation. Every result is a legal §3.15 transition path, and its DEP code and loaded digest meet §3.18.1's presence rules | [PROPOSED] (0.25; nv-stx ruling of 3 November 2026) |
 | INV-DEP-64 | The `committing` gate is held by the agent process that moved the record into `committing`, and only by it. It is `ready` only when that process saw readiness within `health_gate_s` of its own monotonic start, and `pending` only before the deadline. With no start (a restart found `committing`), with a clock that ran backwards, or after the deadline, it is `expired`. It is never persisted and never restarted, so no crash loop completes an upgrade or holds it pending | [PROPOSED] (0.26; nv-stx's #492 review, choice (b)) |
+| INV-DEP-65 | The updater step journal (§3.18.3) is written only by the root updater, and `installing` is durable before the package manager starts. Its `0x8042` records decode under INV-DEP-62's rules. The agent trusts the file only when it is root-owned, a regular file and not group- or other-writable. The fold ignores other upgrades and replays. It returns corrupt, meaning the outcome is unknown and never a completion, for a bad CRC before the end, a misplaced record type, an undecodable record, a changing `to_digest` or any step that does not move forward (only a replay may follow `failed`) | [PROPOSED] (0.27; nv-stx rulings U1-U5) |
 
 ## 5 Versioning and compatibility
 
@@ -2628,7 +2710,7 @@ SEAM-12's `NET_BIND_ADDRESS_ABSENT` (§3.12 step 6), and a host-journal persiste
 
 Crash recovery summary [PROPOSED]: the agent reconciles from the journal at start (§3.12 step 10); the helper
 and updater are idempotent by `request_id`; activation links are atomic (§3.17); the core updater keeps its own
-step journal under `/var/lib/nv-stx/core/` and either completes or reports `ActivationUncertain` /
+step journal under `/var/lib/nv-stx/core-updater/` (§3.18.3, 0.27) and either completes or reports `ActivationUncertain` /
 `FailedAfterBoundary` for explicit recovery; it never reverts on its own (INV-DEP-48, OD-DEP-03); a role killed
 during stop restarts into `FencePending`.
 
@@ -2802,6 +2884,7 @@ not change. The `generic-host` profile adds its own rows; it never replaces one:
 | CT-DEP-76 | The `0x8041` payload codec (§3.18.1, INV-DEP-62), against the golden vectors of the independent reference `core_upgrade_ref.py` (`--check` keeps the file equal to it). **PRESERVE:** every `accept` vector decodes to its state and re-encodes byte for byte: each of the 12 states; a required drain and the largest `deadline_s`; a failed check with a `detail` of exactly 1024 bytes; `expected_core_generation` 0; `loaded_digest_after_restart` present in `committing` and `completed`, and both present and absent in each of `failed_after_boundary`, `activation_uncertain` and `reverted_uncommitted`. **DENY:** every `refuse` vector is refused with its class. `UnknownKey`: keys 12 and 0. `Rule`: `dep_code` on `planned` and on `activation_uncertain`, missing on either failed state, lowercase or without `DEP_`; a loaded digest in `planned` or `restarting`, missing in `completed` or `committing`, or 31 bytes long; state 0, 13 or text; 5 or 7 checks, checks out of order, `result` 0 or 3, a `detail` of 1025 bytes or empty, a 4-element check; each malformed drain; a 15-byte or all-zero `upgrade_id` and a 33-byte digest; configuration generation or epoch 0; a missing required key; a non-map. `Malformed`: keys out of order, a non-shortest head, an indefinite-length map, a trailing byte, a duplicate key. `refuse-version`: `payload_version` 0 and 2 are `UnknownPayloadVersion`. `encode` refuses each record whose rule `decode` refuses, and refuses a record whose payload would pass `MAX_CAP` (65 536 bytes; a 60 000-byte `dep_code` still round-trips). **Oracles:** the state table between the `core-upgrade-state-codes` markers of this document equals the codec's code, name and boundary, and the check name codes equal the order of SEAM-17's `plan-check-partition` table. **Falsification:** skipping the `dep_code` rule, skipping the loaded-digest presence rule, accepting an unknown key, or giving one state a wrong code each turns a test red | unit + golden |
 | CT-DEP-77 | Reconciliation by the loaded digest (§3.18.2, INV-DEP-63), run as SEAM-17's CT-MGT-74 (`crates/nv-stx-mgmt-api/tests/ct_mgt_74_upgrade_reconcile.rs`). **Oracle:** the table between this document's `reconcile-table` markers, applied by the test's own first-match matcher to every combination of the 12 states, L (`to`, `from`, `other`, `unknown`), updater active, reached installed and gate (576 cases), equals `reconcile`. **Consistency:** every resolved result's events replay through §3.15's `next` and end in its state; the DEP code is present exactly in the two failed states; the loaded digest meets §3.18.1 rule (f). **DENY:** at least one per row; for example, L == `to` with the gate expired never reaches `completed`, and an active updater never resolves. **PRESERVE:** R3 reaches `committing`, and R6 with a ready gate reaches `completed`, both with the loaded digest `to`. **Falsification:** R2 placed after R3, R6's expired gate completing, R1 as a no-op, or one DEP code regardless of the updater journal each turns the test red | unit |
 | CT-DEP-78 | The `committing` gate across agent restarts (§3.18.2 "Inputs", INV-DEP-64), run as SEAM-17's CT-MGT-75 (`crates/nv-stx-mgmt-api/tests/ct_mgt_75_upgrade_gate.rs`). **Crash loop:** process 1 resolves R3 to `committing` and crashes before readiness. Processes 2 to N each find `committing` with no start, and each, ready or not, reaches `activation_uncertain` with the loaded digest `to`: never `pending` and never `completed`. **Boundaries:** ready at elapsed 0 and at exactly the gate is `ready`; ready one millisecond later is `expired`; not ready at the gate is `pending` and one millisecond later `expired`; a clock that ran backwards is `expired`. A grid of starts, times, gates and readiness equals a second formulation in the test. **PRESERVE:** process 1 ready within the gate completes. **Falsification:** no start giving `pending`, or no start with readiness giving `ready`, turns the crash-loop test red | unit |
+| CT-DEP-79 | The updater step journal (§3.18.3, INV-DEP-65), against the golden vectors of the independent reference `tools/fixture-ref/updater_step_ref.py`, plus `crates/nv-stx-config/tests/ct_dep_79_updater_step_journal.rs`. **PRESERVE:** each step decodes and re-encodes byte for byte. The happy path gives `reached_installed`. Each crash prefix (after `accepted`, `installing`, `installed`) gives its progress. Replays and other upgrades are ignored. **DENY:** each refusal vector is refused with its class: unknown keys, steps 0 and 6, `dep_code` presence and form, short or all-zero IDs, missing keys, non-canonical CBOR, payload versions 0 and 2. A backward step, the same step repeated under another `request_id`, a step after `failed`, a bad CRC mid-file, a torn frame before the end, a misplaced record type and a changing `to_digest` are each corrupt. A non-root, wrong-type or group-writable file fails the trust check. **Oracle:** the step table between this document's `updater-steps` markers equals `Step`. **Composition:** an `installing`-only journal gives `reached_installed` false, and an `installed` one gives true. These are the values §3.18.2's R4 takes to choose `DEP_INSTALL_INCOMPLETE` or `DEP_LOADED_DIGEST_MISMATCH` (CT-MGT-74 covers that mapping; no crate edge is added for it). **Falsification:** accepting a backward step, counting `installing` as installed, accepting `dep_code` on `installed`, or a wrong step code each turns a test red | unit + golden |
 
 Tests whose hardware, peers or storage are missing on the test bed (for example remote RDMA, BF4 or DPU-owned
 storage on fsp01) report `unavailable`/`NO DATA`, never a pass with a substitute, and a run whose harness or
@@ -3688,4 +3771,23 @@ When this seam changes, the following change together in one commit or pull requ
   - **Added:** INV-DEP-64 and CT-DEP-78 (run as SEAM-17's CT-MGT-75).
   - **Code:** `nv_stx_mgmt_api::upgrade::committing_gate` (SEAM-17 0.14, same PR).
   - **Moving together:** the 0.26 stamps and the guarding skill. No golden changes its verdict, and no error code
+    changes.
+- 0.27, 3 November 2026 (lane nv-stx4, WP-D1-03 task 3a; nv-stx owner rulings U1-U5 of 3 November 2026; renumbered at
+  merge in merge order):
+  - **Why:** the updater step journal was named in four places (§3.9, the §3.18 sequence, §3.18.2's
+    `reached_installed`, §6), but it had no format, and `core/` is root 0700, so the agent could not read it.
+  - **§3.18.3 (new):** the updater step journal.
+    - U1: `core-updater/updater.journal`, root:`nvstx-agent` 0750/0640, read-only with `O_NOFOLLOW` and an `fstat`
+      trust check.
+    - U2: record `0x8042 UpdaterStep` payload v1, under INV-DEP-62's strict rules.
+    - U3: the step table, between `updater-steps` markers, with `installing` durable before the package manager starts.
+    - U4: the fold.
+    - U5: the failpoint names.
+    - Compaction: only by the updater, and never while an upgrade is unsettled.
+  - **Other sections:** §3.9's layout gains `core-updater/`. §3.20's registry gains `0x8042`. §6's crash-recovery
+    summary points to the new directory.
+  - **Added:** INV-DEP-65 and CT-DEP-79.
+  - **Code:** `nv_stx_config::updater_journal`, with no new crate edge. The core `tmpfiles.d` gains the directory.
+  - **Fixtures:** `tools/fixture-ref/updater_step_ref.py` and its vectors.
+  - **Moving together:** the 0.27 stamps and the guarding skill. No golden changes its verdict, and no error code
     changes.

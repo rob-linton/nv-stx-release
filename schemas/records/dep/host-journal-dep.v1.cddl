@@ -1,5 +1,5 @@
 ; x-nv-stx-seam: SEAM-19
-; x-nv-stx-seam-version: 0.26
+; x-nv-stx-seam-version: 0.27
 ;
 ; DEP's own host-journal payloads (SEAM-19 §3.20). Each payload is one nvstx-dcbor-v1 item (SEAM-02 §3.16b),
 ; framed by the journal with its record_type and payload_version. Codec: nv_stx_config::upgrade_record (0x8041).
@@ -39,3 +39,18 @@ plan-check = [
   result: 1 / 2,
   ? detail: tstr .size (1..1024),
 ]
+
+; record_type 0x8042 UpdaterStep, payload_version 1 (SEAM-19 §3.18.3, 0.27): written only to the updater step journal
+; /var/lib/nv-stx/core-updater/updater.journal by the root updater. Codec: nv_stx_config::updater_journal. Golden
+; vectors: crates/nv-stx-config/tests/vectors/updater-step-v1.txt, from tools/fixture-ref/updater_step_ref.py.
+updater-step-v1 = {
+  1 => bstr .size 16,             ; upgrade_id: the core upgrade's OperationId, never all-zero
+  2 => bstr .size 16,             ; request_id: the §3.6 helper request ID, never all-zero
+  3 => updater-step,              ; step
+  4 => digest,                    ; to_digest
+  ? 5 => dep-code,                ; dep_code: present iff step is 5 (failed)
+}
+
+; SEAM-19 §3.18.3 step table (append-only, never 0): 1 accepted, 2 installing (the unsafe boundary, durable before the
+; package manager starts), 3 installed, 4 restart_requested, 5 failed
+updater-step = 1..5
