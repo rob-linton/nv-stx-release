@@ -30,8 +30,8 @@ BOB_PRIV = bytes.fromhex("5dab087e624a8a4b79e17f8b83800ee66f3bb1292618b6fd1c2f8b
 BOB_PUB = bytes.fromhex("de9edb7d7b7dc1b4d35b61c2ece435373f8343c85b78674dadfc7e146f882b4f")
 SHARED = bytes.fromhex("4a5d9d5ba4ce2de1728e3bf480350f25e07e21c947d19e3376f09b3c1e161742")
 
-INITIATOR_NONCE = bytes(range(0, 16))
-ACCEPTOR_NONCE = bytes(range(16, 32))
+INITIATOR_NONCE = bytes(range(0, 32))      # SEAM-08 HELLO nonces are exactly 32 bytes (hello.rs NONCE_LEN)
+ACCEPTOR_NONCE = bytes(range(32, 64))
 CAP_KEY_ID = 77
 
 

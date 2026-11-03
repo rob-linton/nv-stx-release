@@ -175,18 +175,37 @@ pub const TLS_EXPORTER_LABEL: &[u8] = b"EXPORTER-nv-stx-capability-v1";
 pub const UDS_HKDF_INFO: &[u8] = b"nv-stx/cap-mac/v1";
 /// Length of an X25519 `cap_key_share`.
 pub const CAP_KEY_SHARE_LEN: usize = 32;
+/// Length of a SEAM-08 HELLO nonce (`nv-stx-rpc` `hello::NONCE_LEN`). Both nonces are this long, so
+/// `initiator_nonce ‖ acceptor_nonce` splits only one way: the salt and the exporter context are unambiguous.
+pub const SESSION_NONCE_LEN: usize = 32;
 
-/// The exporter context of the capability key: `initiator_nonce ‖ acceptor_nonce` (SEAM-14 §3.15.1).
-pub fn tls_exporter_context(initiator_nonce: &[u8], acceptor_nonce: &[u8]) -> Vec<u8> {
-    let mut c = Vec::with_capacity(initiator_nonce.len() + acceptor_nonce.len());
-    c.extend_from_slice(initiator_nonce);
-    c.extend_from_slice(acceptor_nonce);
+/// The exporter context of the capability key: `initiator_nonce ‖ acceptor_nonce` (SEAM-14 §3.15.1), 64 bytes.
+pub fn tls_exporter_context(
+    initiator_nonce: &[u8; SESSION_NONCE_LEN],
+    acceptor_nonce: &[u8; SESSION_NONCE_LEN],
+) -> [u8; 2 * SESSION_NONCE_LEN] {
+    let mut c = [0u8; 2 * SESSION_NONCE_LEN];
+    let (a, b) = c.split_at_mut(SESSION_NONCE_LEN);
+    a.copy_from_slice(initiator_nonce);
+    b.copy_from_slice(acceptor_nonce);
     c
 }
 
 /// One side's ephemeral X25519 key for a Unix-domain session (SEAM-14 §3.15.1, 0.13): its public half is the HELLO
 /// `cap_key_share`. Consumed by [`SessionCapKey::derive_uds`], so the private key is destroyed after one agreement.
 /// No `Clone`; `Debug` shows no key.
+///
+/// Outside this crate's own tests a share can only be generated fresh, never built from fixed bytes:
+///
+/// ```
+/// let share = nv_stx_auth::capability::CapKeyShare::generate().unwrap();
+/// assert_eq!(share.public_share().len(), 32);
+/// ```
+///
+/// ```compile_fail
+/// // a pinned private key would lose the per-session freshness of §3.15.1 (nv-stx8's review of #524)
+/// let _ = nv_stx_auth::capability::CapKeyShare::from_private_bytes(&[7u8; 32]);
+/// ```
 pub struct CapKeyShare {
     private: aws_lc_rs::agreement::PrivateKey,
     public: [u8; CAP_KEY_SHARE_LEN],
@@ -203,11 +222,14 @@ impl CapKeyShare {
         Self::from_private(private)
     }
 
-    /// A share from fixed private-key bytes: test vectors only (RFC 7748 §6.1). Production uses [`Self::generate`].
+    /// A share from fixed private-key bytes: test vectors only (RFC 7748 §6.1), so it exists only in this crate's test
+    /// build. A pinned key would lose the per-session freshness §3.15.1 relies on; production uses [`Self::generate`].
     ///
     /// # Errors
     /// `CapabilityInvalid` for bytes X25519 refuses.
-    pub fn from_private_bytes(private: &[u8]) -> Result<Self, AuthError> {
+    // SEAM-14 INV-AUZ-42: no production path can pin the ephemeral key (nv-stx8's review of #524)
+    #[cfg(test)]
+    pub(crate) fn from_private_bytes(private: &[u8]) -> Result<Self, AuthError> {
         let private = aws_lc_rs::agreement::PrivateKey::from_private_key(
             &aws_lc_rs::agreement::X25519,
             private,
@@ -250,19 +272,16 @@ impl SessionCapKey {
     /// `cap_key_id` and get the same key. `share` is consumed: its private key is destroyed after this agreement.
     ///
     /// # Errors
-    /// `CapabilityInvalid` (the session is not established) for a peer share that is not 32 bytes, a small-order peer
-    /// point (an all-zero shared secret, which X25519 refuses), or an empty nonce.
+    /// `CapabilityInvalid` (the session is not established) for a peer share that is not 32 bytes or a small-order
+    /// peer point (an all-zero shared secret, which X25519 refuses). The nonces are SEAM-08's fixed 32 bytes by type.
     pub fn derive_uds(
         share: CapKeyShare,
         peer_share: &[u8],
-        initiator_nonce: &[u8],
-        acceptor_nonce: &[u8],
+        initiator_nonce: &[u8; SESSION_NONCE_LEN],
+        acceptor_nonce: &[u8; SESSION_NONCE_LEN],
         cap_key_id: u32,
     ) -> Result<Self, AuthError> {
-        if peer_share.len() != CAP_KEY_SHARE_LEN
-            || initiator_nonce.is_empty()
-            || acceptor_nonce.is_empty()
-        {
+        if peer_share.len() != CAP_KEY_SHARE_LEN {
             return Err(invalid());
         }
         let salt = aws_lc_rs::hkdf::Salt::new(
@@ -828,7 +847,17 @@ mod ct_auz_63 {
         CapKeyShare::from_private_bytes(&v("bob-private")).unwrap()
     }
 
-    fn derive(share: CapKeyShare, peer: &[u8], a: &[u8], b: &[u8], id: u32) -> SessionCapKey {
+    fn nonce(name: &str) -> [u8; SESSION_NONCE_LEN] {
+        v(name).try_into().unwrap()
+    }
+
+    fn derive(
+        share: CapKeyShare,
+        peer: &[u8],
+        a: &[u8; SESSION_NONCE_LEN],
+        b: &[u8; SESSION_NONCE_LEN],
+        id: u32,
+    ) -> SessionCapKey {
         SessionCapKey::derive_uds(share, peer, a, b, id).unwrap()
     }
 
@@ -837,7 +866,7 @@ mod ct_auz_63 {
     fn both_ends_derive_the_reference_key() {
         assert_eq!(alice().public_share().to_vec(), v("alice-public"));
         assert_eq!(bob().public_share().to_vec(), v("bob-public"));
-        let (n1, n2) = (v("initiator-nonce"), v("acceptor-nonce"));
+        let (n1, n2) = (nonce("initiator-nonce"), nonce("acceptor-nonce"));
         let initiator = derive(alice(), &v("bob-public"), &n1, &n2, 77);
         let acceptor = derive(bob(), &v("alice-public"), &n1, &n2, 77);
         assert_eq!(initiator.key.to_vec(), v("session-key-77"));
@@ -845,11 +874,11 @@ mod ct_auz_63 {
         assert_eq!((initiator.key_id(), acceptor.key_id()), (77, 77));
     }
 
-    /// DENY: another `cap_key_id`, swapped nonces or another session's share give a different key; a wrong-length
-    /// share, a small-order (all-zero) share and an empty nonce are refused.
+    /// DENY: another `cap_key_id`, swapped nonces or another session's share give a different key; a wrong-length or
+    /// small-order (all-zero) share is refused. A nonce of another length cannot be passed at all (`[u8; 32]`).
     #[test]
     fn every_input_changes_or_refuses_the_key() {
-        let (n1, n2) = (v("initiator-nonce"), v("acceptor-nonce"));
+        let (n1, n2) = (nonce("initiator-nonce"), nonce("acceptor-nonce"));
         let base = derive(alice(), &v("bob-public"), &n1, &n2, 77);
         let other_id = derive(alice(), &v("bob-public"), &n1, &n2, 78);
         assert_eq!(other_id.key.to_vec(), v("session-key-78"));
@@ -859,33 +888,21 @@ mod ct_auz_63 {
         assert_ne!(*swapped.key, *base.key);
         let stranger = CapKeyShare::generate().unwrap().public_share();
         assert_ne!(*derive(alice(), &stranger, &n1, &n2, 77).key, *base.key);
-        let refuse = |peer: &[u8], a: &[u8], b: &[u8]| {
-            SessionCapKey::derive_uds(alice(), peer, a, b, 77).unwrap_err()
-        };
+        let refuse =
+            |peer: &[u8]| SessionCapKey::derive_uds(alice(), peer, &n1, &n2, 77).unwrap_err();
+        assert_eq!(refuse(&v("bob-public")[..31]), AuthError::CapabilityInvalid);
+        assert_eq!(refuse(&[0u8; 33]), AuthError::CapabilityInvalid);
         assert_eq!(
-            refuse(&v("bob-public")[..31], &n1, &n2),
-            AuthError::CapabilityInvalid
-        );
-        assert_eq!(refuse(&[0u8; 33], &n1, &n2), AuthError::CapabilityInvalid);
-        assert_eq!(
-            refuse(&[0u8; 32], &n1, &n2),
+            refuse(&[0u8; 32]),
             AuthError::CapabilityInvalid,
             "small-order point"
-        );
-        assert_eq!(
-            refuse(&v("bob-public"), &[], &n2),
-            AuthError::CapabilityInvalid
-        );
-        assert_eq!(
-            refuse(&v("bob-public"), &n1, &[]),
-            AuthError::CapabilityInvalid
         );
     }
 
     /// PRESERVE: two fresh shares agree; DENY: two different sessions never share a key.
     #[test]
     fn fresh_shares_agree_and_sessions_differ() {
-        let (n1, n2) = (b"in".as_slice(), b"ac".as_slice());
+        let (n1, n2) = (&[1u8; SESSION_NONCE_LEN], &[2u8; SESSION_NONCE_LEN]);
         let (a, b) = (
             CapKeyShare::generate().unwrap(),
             CapKeyShare::generate().unwrap(),
@@ -908,7 +925,8 @@ mod ct_auz_63 {
         let k = SessionCapKey::from_tls_exporter([9u8; 32], 5);
         assert_eq!((*k.key, k.key_id()), ([9u8; 32], 5));
         assert_eq!(TLS_EXPORTER_LABEL, b"EXPORTER-nv-stx-capability-v1");
-        assert_eq!(tls_exporter_context(b"ab", b"cd"), b"abcd");
+        let ctx = tls_exporter_context(&[1u8; SESSION_NONCE_LEN], &[2u8; SESSION_NONCE_LEN]);
+        assert_eq!((&ctx[..32], &ctx[32..]), (&[1u8; 32][..], &[2u8; 32][..]));
     }
 
     /// SEAM-14 INV-AUZ-42: diagnostics show no key material.
