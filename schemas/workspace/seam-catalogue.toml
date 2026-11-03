@@ -98,7 +98,7 @@ skill   = ".claude/skills/nv-stx-seam-cluster-topology/SKILL.md"
 id      = "SEAM-12"
 slug    = "network-topology"
 code    = "NET"
-version = "0.4"
+version = "0.5"
 doc     = "PLANS/architecture/seams/SEAM-12-network-topology.md"
 skill   = ".claude/skills/nv-stx-seam-network-topology/SKILL.md"
 

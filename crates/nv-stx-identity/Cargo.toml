@@ -37,6 +37,9 @@ rcgen = { workspace = true }
 nv-stx-errors = { workspace = true }
 # tests/ct_id_63_mgmt_tls.rs only: the independent parser of the `mgmt` certificate fields (dependency-policy `[tool]`)
 x509-parser = { workspace = true }
+# tests/ct_id_63_mgmt_tls.rs only: SEAM-12 CT-NET-47, the production tls.mgmt server_config with this seam's pinned
+# client (the same-layer edge nv-stx-identity -> nv-stx-net is listed in layers.toml; a dev edge, no feature)
+nv-stx-net = { workspace = true }
 # examples/crypto-bench.rs only (WP-M0-10 task 4): Argon2id (OD-AUZ-03), MD5 (OD-S3-20) and two CRC32C candidates
 # (OD-PF-02 / OD-TR-03), which aws-lc-rs 1.18.2 lacks; no normal dependency of this crate changes
 argon2 = { workspace = true }

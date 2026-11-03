@@ -2341,6 +2341,7 @@ dependencies = [
  "md-5",
  "nv-stx-dcbor",
  "nv-stx-errors",
+ "nv-stx-net",
  "nv-stx-types",
  "rcgen",
  "rustls",
@@ -2479,6 +2480,7 @@ dependencies = [
  "nv-stx-errors",
  "nv-stx-types",
  "rustls",
+ "zeroize",
 ]
 
 [[package]]
@@ -2637,6 +2639,7 @@ dependencies = [
  "nv-stx-cp-011-crypto-at-rest",
  "nv-stx-cp-012-ec",
  "nv-stx-extension",
+ "nv-stx-net",
  "nv-stx-provider-abi",
  "nv-stx-testkit",
  "rcgen",

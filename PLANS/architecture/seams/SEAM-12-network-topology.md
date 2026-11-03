@@ -3,7 +3,7 @@
 | Field | Value |
 |---|---|
 | Seam ID / slug / code | SEAM-12 / network-topology / NET |
-| Version | 0.4 (draft for M0 freeze) |
+| Version | 0.5 (draft for M0 freeze) |
 | Status | Draft: [ARCH] items are architecture decisions; [PROPOSED] items need M0 review |
 | Date | 3 November 2026 |
 | Guarding skill | `.claude/skills/nv-stx-seam-network-topology/SKILL.md` |
@@ -529,8 +529,8 @@ TLS policy table (`schemas/config/net-tls-policy.v1.toml`) [PROPOSED unless tagg
 
 | Policy ID | SEAM-13 identity profile | Listeners | Versions | Key exchange groups | Early data (0-RTT) | Resumption | Client authentication |
 |---|---|---|---|---|---|---|---|
-| `tls.s3` | `endpoint-tls-v1` | `lb.s3`, `lb.s3.proxied` | TLS 1.3; TLS 1.2 AEAD per endpoint floor (OD-S3-05) | Server preference order `X25519MLKEM768` (only if the M0-pinned TLS provider supports it), `X25519`, `secp256r1`; hybrid is a preference, never required of S3 clients, because the KMS PQ profile does not upgrade ordinary S3 clients (MVP §10 L730) | Rejected [ARCH] (MVP §12 L868) | Allowed within the same endpoint/namespace only [ARCH] (MVP §12 L866, L868) | None at TLS; SigV4 in HTTP |
-| `tls.mgmt` | `mgmt-tls-v1` with the SEAM-13 §3.13.1 service-client sub-profile; server certificate: the node's `MTK` under its `MK` pin on `agent.mgmt`, the SEAM-13 OD-ID-23 certificate on `agent.mgmt.cluster` | `agent.mgmt`, `agent.mgmt.cluster` | TLS 1.3 (OD-NET-18) | Same preference order as `tls.s3` | Rejected [ARCH] (MVP §12 L868; §15 L1023) | Allowed | Human callers: sessions, no client certificate. Service callers (SEAM-13 §3.13.1): `svc` leaf `plugin-worker/q/cp-023` on `agent.mgmt` for the E-21/E-23 routes only; `svc` leaf `agent` on `agent.mgmt.cluster` for its own `node_id` only (E-20); the bound console's certificate on `agent.mgmt` for E-24 only. Any other role or qualifier is `ID_ROLE_MISMATCH`; a client certificate never replaces a session on a human route |
+| `tls.s3` | `endpoint-tls-v1` | `lb.s3`, `lb.s3.proxied` | TLS 1.3; TLS 1.2 AEAD per endpoint floor (OD-S3-05). Since 0.5 the code builds TLS 1.3 only: the workspace compiles rustls without `tls12`, and the per-endpoint floor waits for OD-S3-05 (still open, default (b)) [PROPOSED] | Server preference order `X25519MLKEM768` (only if the M0-pinned TLS provider supports it), `X25519`, `secp256r1`; hybrid is a preference, never required of S3 clients, because the KMS PQ profile does not upgrade ordinary S3 clients (MVP §10 L730) | Rejected [ARCH] (MVP §12 L868) | Allowed within the same endpoint/namespace only [ARCH] (MVP §12 L866, L868) | None at TLS; SigV4 in HTTP |
+| `tls.mgmt` | `mgmt-tls-v1` with the SEAM-13 §3.13.1 service-client sub-profile; server certificate: the node's `MTK` under its `MK` pin on `agent.mgmt`, the SEAM-13 OD-ID-23 certificate on `agent.mgmt.cluster` | `agent.mgmt`, `agent.mgmt.cluster` | TLS 1.3 (OD-NET-18) | Same preference order as `tls.s3` | Rejected [ARCH] (MVP §12 L868; §15 L1023) | None since 0.5: no tickets and no session cache (SEAM-12 owner ruling, 3 November 2026: management traffic gains nothing from resumption, and a ticket would outlive a revocation; INV-NET-38) [PROPOSED] | Human callers: sessions, no client certificate. Service callers (SEAM-13 §3.13.1): `svc` leaf `plugin-worker/q/cp-023` on `agent.mgmt` for the E-21/E-23 routes only; `svc` leaf `agent` on `agent.mgmt.cluster` for its own `node_id` only (E-20); the bound console's certificate on `agent.mgmt` for E-24 only. Any other role or qualifier is `ID_ROLE_MISMATCH`; a client certificate never replaces a session on a human route |
 | `tls.console` | `console-tls-v1` (SEAM-13 §3.13.1): the logical console TLS server identity, one across HA replicas [ARCH] (ADMIN §1.3 L68) | `console.api` | TLS 1.3 (OD-NET-18) | Same preference order as `tls.s3` | Rejected [ARCH] (MVP §12 L868; §15 L1023) | Allowed; a card channel never resumes across credential generations (SEAM-23 §3.8) | Console administrators: sessions (SEAM-14, SEAM-23), no client certificate. Card channel route `/v1/system/registered-devices/{device_id}/channel` (E-01): client certificate required, equal to the card's management credential (key `MK`) chained to the console's device-management CA, with SAN node = `{device_id}` and current binding and credential generations (SEAM-13 §3.6 rule 11; SEAM-23 §3.8). Client trust anchors: the device-management CA only, never the cluster `svc` CAs. Mutual authentication of the channel [ARCH] (DIST L115); conformance SEAM-13 CT-ID-51 |
 | `tls.service` | `svc-mtls-v1` | `storage.rpc`, `storage.xfer.compat`, `lb.readiness`, `lb.telemetry.ingest`, `cp020.telemetry.checkpoint`, `tel.baseline.view`, `verifier.api`, `ext.worker.remote` | TLS 1.3 only | `X25519MLKEM768` then `X25519` (both ends are nv-stx builds with the M0-pinned provider) | Rejected [ARCH] (MVP §12 L868; MKT L432) | Allowed, same peer identity | Mutual, SEAM-13 identities |
 | `tls.kms` | `kms-mtls-v1` | `kms.client`, `kms.peer` | TLS 1.3 only | `X25519MLKEM768` only; verify the negotiated group [ARCH] (MVP §10 L714, L722) | Rejected [ARCH] (MVP §10 L730) | Only with a fresh hybrid exchange (TLS 1.3 `psk_dhe_ke`); tickets invalidated on policy/identity change [ARCH] (MVP §10 L730) | Mutual, SEAM-13 identities [PROPOSED]; the architecture prefers mutual TLS where supported and reports PQ key establishment separately from classical authentication (MVP §10 L726) |
@@ -550,6 +550,43 @@ OD-EXT-16), `nvid/1` (SEAM-13 verifier RPC).
 supported ALPN with `no_application_protocol`, except `tls.s3`, which tolerates a missing ALPN as `http/1.1` for
 SDK compatibility.
 
+[PROPOSED] Since 0.5 the `nv-stx-net` builders (§3.19) implement `tls.mgmt` and `tls.s3`; every other policy is refused
+at build time, never weakened:
+- **`tls.s3` ALPN** is `http/1.1` only (SEAM-07 OD-S3-04 default (a)). A ClientHello with no ALPN extension is served
+  as `http/1.1`; one that offers ALPN without `http/1.1` (for example `h2` alone) is refused by rustls with
+  `no_application_protocol`.
+- **`tls.mgmt` ALPN** (`h2`, `http/1.1`) is required, as the owner ruled (3 November 2026). The pinned rustls 0.23.46
+  cannot refuse a ClientHello without ALPN by configuration, so the server withholds its certificate and the handshake
+  fails (INV-NET-38).
+- **The alert for a withheld certificate** (no or unknown SNI on `tls.s3`, §3.6 SNI rule below; no ALPN on `tls.mgmt`)
+  is `access_denied` with the pinned rustls 0.23.46, whose certificate-resolver interface cannot choose the alert. The
+  target stays `unrecognized_name` (SNI) and `no_application_protocol` (ALPN); what binds is that the handshake fails
+  with no certificate and no namespace. Recorded as the M0 qualification of the pinned release and asserted by the
+  CT-NET-30 and CT-NET-47 unit tests; a later release or an `Acceptor`-based pre-check that can pick the target alert
+  replaces it.
+- **Server identity** has two shapes. `ServerIdentity::Endpoints(CertResolver)` serves an endpoint-bearing listener
+  (`tls.s3`): the certificate is chosen by SNI, and the SNI rule below applies (INV-NET-25). `ServerIdentity::Node`
+  serves a listener with exactly one node identity (`tls.mgmt` on `agent.mgmt`): it serves that identity with or without
+  SNI, because pinned clients connect by IP address, and it fails the handshake when the source has no certificate
+  (INV-NET-38). Each policy takes only its own shape.
+- **`tls.s3` tickets.** Each `tls.s3` `rustls::ServerConfig` serves one endpoint certificate generation and owns its
+  own ticket rotator (SEAM-13 §3.18 rule 1): keys rotate every 1 h, a ticket is accepted for at most two rotation
+  periods (2 h, inside SEAM-13 §3.25's 4 h `ticket_lifetime_s`), and the advertised lifetime is 7200 s. There is no
+  stateful session cache. A ticket of one configuration never resumes under another, and rustls refuses to resume a
+  ticket under a different SNI (RFC 6066), so a ticket presented under another alias forces a full handshake
+  (INV-NET-17). A listener with several endpoints builds one configuration per endpoint certificate generation and
+  selects it after reading the ClientHello (`rustls::server::Acceptor`, SEAM-13 §3.18 rule 1); that selector is
+  nv-stx-lb's.
+- **The bed-file resolver** (INV-NET-37). For the bed and development profile only, the `nv-stx-net` feature
+  `bed-file-identity` adds `tls::bed_file::BedFileResolver`, a `CertResolver` that serves one endpoint chain and key,
+  loaded once from PEM files (nv-stx-lb's `identity.files.s3_cert_chain` and `s3_key`), for a fixed set of lowercase
+  SNI names looked up whole (no wildcard). The key file must be a regular file of the loading uid, mode 0600 or
+  tighter, and the same file when opened; the key must provably be the leaf's. The key lives only in the provider's
+  signing key and the PEM buffer is zeroized; `Debug` shows the names only, and no error carries file contents. The
+  feature is in no `default` or `generic` feature set; nv-stx-lb's own `bed-file-identity` forwards it, so a
+  production lb has neither the `identity.files` table nor the resolver. The production resolver is SEAM-13's
+  `EndpointIdentity` (SEAM-13 §3.18).
+
 Session tickets and resumption on shared listeners:
 
 | Rule | Tag |
@@ -558,7 +595,7 @@ Session tickets and resumption on shared listeners:
 | Cross-namespace TLS resumption and connection coalescing are not enabled in the baseline | [ARCH] (MVP §12 L866) |
 | TLS tickets may be instance-local; a client may need a fresh handshake on another member; any coordinated resumption-key optimization stays within one namespace and never implies migration or affinity | [ARCH] (MVP §12 L854) |
 | Ticket keys are instance-local and per endpoint certificate generation; rotation and lifetime follow SEAM-13 §3.18 rule 2 and §3.25 (`ticket_key_rotation` 1 h, `ticket_lifetime` 4 h); a ticket presented with an SNI that resolves to another endpoint forces a full handshake | [ARCH] instance-local tickets (MVP §12 L854); values and scoping [PROPOSED] (SEAM-13) |
-| A ClientHello without SNI, or with an SNI that matches no endpoint alias loaded on this listener, fails the handshake (`unrecognized_name`); there is no default certificate and no default namespace. Every `Active` and `Suspended` endpoint assigned to the member is loaded; the HTTP answer for a loaded endpoint that is not `Active` (`403` or `421`) is SEAM-07's | [PROPOSED] consistent with MVP §12 L866 and SEAM-07 §3.5, OD-S3-17 |
+| On an endpoint-bearing listener (`ServerIdentity::Endpoints`, `tls.s3`), a ClientHello without SNI, or with an SNI that matches no endpoint alias loaded on this listener, fails the handshake (target alert `unrecognized_name`; `access_denied` with the pinned rustls 0.23.46, qualified at M0, see above); there is no default certificate and no default namespace. A node-identity listener (`tls.mgmt`) selects no namespace and serves its one identity with or without SNI (INV-NET-38). Every `Active` and `Suspended` endpoint assigned to the member is loaded; the HTTP answer for a loaded endpoint that is not `Active` (`403` or `421`) is SEAM-07's | [PROPOSED] consistent with MVP §12 L866 and SEAM-07 §3.5, OD-S3-17 |
 | A certificate may cover several approved aliases; coverage is never authorization to another namespace; HTTP-level `:authority` mismatch is answered with `421` by SEAM-07 | [ARCH] (MVP §12 L866) |
 | kTLS/NIC encryption offload is qualified on the chosen kernel/firmware and any software fallback is recorded | [ARCH] (MVP §18 L1235) |
 | Application work is accepted only after the authenticated handshake completes, including for GET, HEAD and LIST, because hooks and audit have side effects and TLS 1.3 0-RTT can be replayed across distributed ingress members; ordinary resumption stays supported within the namespace | [ARCH] (MVP §12 L868; CHECK L86, L251) |
@@ -1402,7 +1439,9 @@ crates/nv-stx-net/
   src/plane.rs      NetworkPlane, NodeNetworkConfig, PlaneBinding, PlaneCollapse, validation (pure)
   src/registry.rs   ListenerId, ListenerRef, ListenerSpec, ServiceKind, ProviderUnit, EnableCondition; re-exports the generated LISTENERS (pure)
   src/bind.rs       Binder, BoundListener (netlink address check; the only listen() path)
-  src/tls.rs        TlsPolicyId, policy table, ALPN registry, ticket-key scoping helpers (rustls config builders)
+  src/tls.rs        TlsPolicyId, ServerIdentity, CertResolver, NodeCertSource, server_config (rustls config builders;
+                    tls.mgmt and tls.s3 since 0.5), per-configuration ticket rotator, TlsConfigError
+  src/tls/bed_file.rs  BedFileResolver, BedFileError (feature `bed-file-identity` only, unix; INV-NET-37)
   src/preauth.rs    PreAuthGate, PreAuthLimits, ListenerAcceptPolicy, SourceKey (plain gate-side types; no nv-stx-admission edge, SEAM-01 OD-WS-19 (a))
   src/egress.rs     EgressGrant, EgressPolicy, connect()
   src/endpoint.rs   EndpointRecord, AliasName, EndpointAliasBinding (field list SEAM-07 §3.5), coverage check, generation rules, project() -> Vec<EndpointAliasBinding>, DNS plan (pure)
@@ -1424,13 +1463,22 @@ comes from `nv-stx-types` (SEAM-01 OD-WS-20 (b)), so there is no `nv-stx-net` �
 `tls.rs` consumes. Enforcement points carry `// SEAM-12 INV-NET-NN: <reason>` comments.
 
 ```rust
-// crates/nv-stx-net/src/tls.rs
-pub trait CertResolver: Send + Sync {
-    /// Implemented by SEAM-13. Returns None for unknown SNI: the handshake then fails (no default certificate).
-    fn resolve(&self, listener: ListenerId, sni: &AliasName) -> Option<(EndpointId, rustls::sign::CertifiedKey)>;
+// crates/nv-stx-net/src/tls.rs (0.5)
+pub trait CertResolver: Send + Sync + Debug {
+    /// Implemented by SEAM-13 (the bed: tls::bed_file::BedFileResolver). Returns None for an unknown SNI: the
+    /// handshake then fails (no default certificate). Interim key: the SNI text, which rustls has lowercased; the
+    /// target key is (ListenerId, AliasName) -> (EndpointId, CertifiedKey), with registry.rs and endpoint.rs.
+    fn resolve(&self, sni: &str) -> Option<Arc<rustls::sign::CertifiedKey>>;
 }
-pub fn server_config(policy: TlsPolicyId, resolver: Arc<dyn CertResolver>, tickets: TicketScope)
-    -> Result<rustls::ServerConfig, NetError>;   // max_early_data_size = 0 always (INV-NET-06)
+pub trait NodeCertSource: Send + Sync + Debug {    // a node-identity listener's one certificate (tls.mgmt)
+    fn current(&self) -> Option<Arc<rustls::sign::CertifiedKey>>;
+}
+pub enum ServerIdentity { Endpoints(Arc<dyn CertResolver>), Node(Arc<dyn NodeCertSource>) }
+pub fn server_config(policy: TlsPolicyId, identity: ServerIdentity)
+    -> Result<rustls::ServerConfig, TlsConfigError>;   // max_early_data_size = 0 always (INV-NET-06)
+// TlsConfigError: PolicyNotImplemented(policy) | IdentityMismatch(policy) | Tls(rustls::Error); build-time refusals,
+// no NET_* code. Tickets are scoped by configuration (one tls.s3 config per endpoint certificate generation), so the
+// former `TicketScope` argument is gone.
 ```
 
 ### 3.20 Deployment profiles (D35)
@@ -1513,6 +1561,8 @@ profile. Every statement not listed applies to both profiles unchanged, and noth
 | INV-NET-34 | The ingress member that terminated TLS delegates directly to the chosen execution worker; no mandatory second load-balancer hop exists, and no member issues a redirect to a member or worker address | [ARCH] (MVP §12 L844, L930) | CT-NET-38 |
 | INV-NET-35 | The 30 Hz path is producer → rack-local publisher → console over complete, disjoint producer assignments, with no cluster-wide fast relay; fast-channel loss leaves the reliable 1 Hz channel and S3 available | [ARCH] (MVP §16 L1141, L1143, L1193; §18 L1314-L1315) | CT-NET-26, CT-NET-41 |
 | INV-NET-36 | Only uid 0 on the card reaches the `RouteClass::LocalOnly` routes, and only over the two local sockets as SEAM-17 §3.10.4 places them: `POST /local/v1/development/enable` and `/disable` only on `agent.admin.local`; node claim, claim-info, development status, audit external evidence and recovery policy only on `agent.mgmt.local` for a uid-0 peer mapped to `node-root`; no TCP listener, console channel, `/dev/v1` call or MCP tool reaches them; nv-stx-lb, nv-stx-storage and nv-stx-kms bind no management or administration listener of their own | [ARCH] local-only development mode change (ADMIN §9.5 L332); route placement (SEAM-17 §3.1, §3.10.4, OD-MGT-13; SEAM-19 OD-DEP-13) and listener rule [PROPOSED] (SEAM-17 OD-MGT-14, SEAM-22) | CT-NET-32, CT-NET-45 |
+| INV-NET-37 | A file-backed endpoint certificate resolver (`tls::bed_file`) exists only in a build with the `bed-file-identity` feature, which no package's `default` or `generic` feature set reaches and no normal or build dependency enables; it loads only a private regular key file of its own uid whose key is provably the leaf's, keeps the key only in memory, and never prints it (`Debug` shows the names only) | [PROPOSED] (XO ruling of 3 November 2026: a file-backed `CertResolver` for the bed and development profile only; SEAM-19 §3.10, no development posture as a configuration key) | CT-NET-46 |
+| INV-NET-38 | The `tls.mgmt` server serves its node identity with or without SNI, requires ALPN `h2` or `http/1.1` (a ClientHello without either gets no certificate), fails the handshake when the identity source has no certificate, and never resumes (no tickets, no session cache) | [PROPOSED] (SEAM-12 owner rulings, 3 November 2026) | CT-NET-47 |
 
 ## 5 Versioning and compatibility
 
@@ -1551,7 +1601,7 @@ tenant (SEAM-20 INV-ERR-05); the operator-visible details named under "Surface" 
 | `NET_BIND_INTERFACE_UNOWNED` | SF/VF not delegated in the SEAM-26 registry | `permission_denied` | `no` | Configuration rejected; the operator records the delegation first (the same kind and retry as SEAM-26 `NVP_NOT_DELEGATED`) |
 | `NET_PREAUTH_EXHAUSTED` | **Retired before first use** (31 Oct 2026; row kept in place, name and ordinal never reused; ordinal 7 is a `[[reserved]]` ordinal in `schemas/errors/net.v1.toml`, never a registered code): budget exhaustion at `PreAuthGate` (§3.7) is SEAM-21 `ADM_PREAUTH_BUDGET` (SEAM-21 §6.1; SEAM-20 §3.6 kind `overloaded`, retry `backoff`) | - | - | The connection is closed or the TLS handshake failed, with no rendering; never queued without bound |
 | `NET_TLS_HANDSHAKE_TIMEOUT` | First byte or handshake deadline | `deadline_exceeded` | `client_restart` | Close; the connecting client may reconnect, the server never replays |
-| `NET_TLS_SNI_UNKNOWN` | Missing or unknown SNI | `misdirected` | `no` | `unrecognized_name` alert; never a default certificate or namespace (INV-NET-25); not retryable with the same name |
+| `NET_TLS_SNI_UNKNOWN` | Missing or unknown SNI | `misdirected` | `no` | `unrecognized_name` alert (with the pinned rustls 0.23.46 the alert is `access_denied`, qualified at M0, §3.6); never a default certificate or namespace (INV-NET-25); not retryable with the same name |
 | `NET_TLS_ALPN_UNSUPPORTED` | No supported ALPN | `unsupported_feature` | `no` | `no_application_protocol`; not retryable |
 | `NET_TLS_PROFILE_UNSUPPORTED` | KMS group/cipher not admitted | `unsupported_feature` | `no` | Handshake failure; never a downgrade (MVP §10 L730); not retryable |
 | `NET_TLS_CLOCK_UNTRUSTED` | Clock outside trusted bounds | `freshness_unavailable` | `backoff` | Readiness `ClockUntrusted` until trusted time returns; never a skipped validity check (INV-NET-32). Same class as SEAM-13's `ID_TIME_UNTRUSTED`: trusted time usually returns without an operator change, when the time source synchronises, so a bounded backoff retry is right. NET never sets the clock (XO direction, 3 November 2026) |
@@ -1682,8 +1732,8 @@ link as the development S3 front end.
 | CT-NET-10 | Drain: readiness 404, HAProxy stops new connections, HTTP/1.1 keep-alive closed after the completed response, drain bound honoured, DMA fenced before identity release | real-card (functional), multi-card (qualification) |
 | CT-NET-11 | Authority invalid ⇒ immediate 503; transient failures need 2 evaluations; saturation (`SlowDown` load) leaves readiness 200; no pool flap | unit, real-card |
 | CT-NET-12 | PROXY listener: header from an approved frontend accepted; from any other source closed; forged PROXY source never changes namespace; PROXY header on `lb.s3` rejected | real-card |
-| CT-NET-13 | 0-RTT offered and replayed through different members on `lb.s3`, `agent.mgmt`, `lb.readiness`, `storage.rpc`, `kms.client` for read, write and management requests: no early data accepted, no side effect; full and resumed handshakes and reusable presigned URLs still succeed (MVP §18 L1305) | real-card, multi-card |
-| CT-NET-14 | Session ticket from endpoint A presented with endpoint B's SNI forces a full handshake; HTTP/2 coalescing across namespaces gets `421` | real-card |
+| CT-NET-13 | 0-RTT offered and replayed through different members on `lb.s3`, `agent.mgmt`, `lb.readiness`, `storage.rpc`, `kms.client` for read, write and management requests: no early data accepted, no side effect; full and resumed handshakes and reusable presigned URLs still succeed (MVP §18 L1305) | unit (in-process `tls.s3` handshake: no early-data allowance on a resumed ticket, resumption works; 0.5), real-card, multi-card |
+| CT-NET-14 | Session ticket from endpoint A presented with endpoint B's SNI forces a full handshake; HTTP/2 coalescing across namespaces gets `421` | unit (in-process `tls.s3`: a ticket under another alias, and a ticket of another configuration, each force a full handshake that completes; same name and configuration resumes; 0.5), real-card |
 | CT-NET-15 | Alias validation and certificate coverage, including `*.alias` for virtual-hosted and dotted bucket names forced to path style | unit |
 | CT-NET-16 | Endpoint lifecycle: publication preconditions; generation bump table; tombstones never deleted; retired alias not rebound without release | unit, golden-fixture |
 | CT-NET-17 | Pre-auth floods (connection storm, slow handshake, slow first byte, repeated enrollment claim attempts) per listener class and across ingress members: bounded memory/CPU/queues; concurrent valid workload, quorum/audit/key operations and the management recovery reserve succeed; supported large-object streams are not cut by idle/progress limits (MVP §18 L1340) | real-card (`card-guard` heartbeat, throttle-signal pull-back, D25), multi-card |
@@ -1699,7 +1749,7 @@ link as the development S3 front end.
 | CT-NET-27 | Renderer never emits a UDP/QUIC frontend | unit |
 | CT-NET-28 | `kms.client` negotiates only `X25519MLKEM768` with `TLS_AES_256_GCM_SHA384`; classical-only client rejected; resumption without (EC)DHE rejected | real-card (loopback), multi-card |
 | CT-NET-29 | KMS card has no Fabric/ClientRdma binding; KMS listeners unreachable from the fabric plane | multi-card |
-| CT-NET-30 | No SNI or unknown SNI ⇒ handshake failure; raw IP access cannot select a namespace | real-card |
+| CT-NET-30 | No SNI or unknown SNI ⇒ handshake failure; raw IP access cannot select a namespace | unit (in-process `tls.s3` with the bed-file resolver: the right SNI and ALPN complete TLS 1.3 and show the endpoint leaf; no SNI, an IP-only client, an unknown or sub-name SNI get `access_denied`; ALPN `h2` alone gets `no_application_protocol`, no ALPN is served; 0.5), real-card |
 | CT-NET-31 | Frontend with a stale rendered `IngressRevision` produces `NET_FRONTEND_DRIFT` within 2 × interval × fall | real-card |
 | CT-NET-32 | For each deployment state, the observed listening sockets equal the registry-derived set (no undeclared listener in any nv-stx service), each owned by the process the registry names; in particular no CP-020 or CP-023 listener is owned by the nv-stx-agent process | real-card |
 | CT-NET-33 | Joining member enters rotation only after control and RDMA reachability validation; slow-start weight ramp observed | multi-card |
@@ -1715,6 +1765,8 @@ link as the development S3 front end.
 | CT-NET-43 | Every advertised combination of ingress node/rack/site loss: surviving nv-stx-lb capacity and endpoint reachability verified separately from data/metadata survival (MVP §18 L1307) | multi-card (multi-rack) |
 | CT-NET-44 | NVIDIA adapter coexistence on a physical BF3/BF4: ownership collisions with OVS/DPF/DMS, restart/drain, stale observations, TLS/SigV4 behaviour and actual RDMA coverage reported truthfully; installing an adapter changes no network state (CPD L173, L183; MVP §23 L1740) | real-card |
 | CT-NET-45 | `agent.admin.local` accepts only uid 0 and only `POST /local/v1/development/enable` and `/disable`; `agent.mgmt.local` serves node claim, claim-info, development status, audit external evidence and recovery policy only to a uid-0 peer (`node-root`) and rejects them from any other uid, and has no development enable/disable; every `LocalOnly` path on any TCP listener, a console frame, a `/dev/v1` call or an MCP tool is rejected (`MGT_LOCAL_ONLY_OPERATION`, kind `permission_denied`, SEAM-17 §3.10.4); `svc.supervisor` rejects a wrong uid or instance token; nv-stx-kms binds no administration listener (ADMIN §9.5 L332) | real-card |
+| CT-NET-46 | Bed-file resolver (INV-NET-37): loads an issued chain and key and serves only its configured names (case-folded, whole); refuses an empty or wildcard or invalid name set, a missing, oversized or certificate-less chain, a key file that is a symlink or grants group/other access, a file without a PEM private key, an unusable key and a key that is not the leaf's; `Debug` equals the names only; every Cargo manifest of the repository shows the feature in no `default`/`generic` closure and no normal or build dependency, forwarded only by nv-stx-lb's `bed-file-identity` | unit (0.5) |
+| CT-NET-47 | `tls.mgmt` server (INV-NET-38): the configuration has no tickets, no session cache, early data 0, ALPN `h2`/`http/1.1` and the row's groups; with SEAM-13's pinned client and no SNI the production `server_config` completes TLS 1.3 with `h2`, a second connection is a full handshake that succeeds under the pin, and no ALPN or an empty identity source gets `access_denied` | unit (0.5; the handshake half in `nv-stx-identity`'s `ct_id_63_mgmt_tls.rs`) |
 
 ## 11 Related seams
 
@@ -1981,6 +2033,11 @@ Any change to this seam updates, in the same change set (router skill `nv-stx-se
 | KMS sends peer evidence and bootstrap checks to the verifier; signed scoped admission result back | MVP §3 L144-L145 |
 | After enrollment the agent keeps mutually authenticated management connectivity and receives signed desired state covering networking | MVP §15 L1027 |
 | Administrative scope never follows an unverified route or header | MVP §15 L1045; ADMIN §2 L85 |
+| 0-RTT disabled on every endpoint configuration; tickets per endpoint certificate generation (0.5 `tls.s3` builder) | MVP §12 L854, L866, L868; SEAM-13 §3.18 rules 1-3 |
+| Hybrid key exchange is a preference for ordinary S3 clients, never required (0.5 `tls.s3` groups) | MVP §10 L730 |
+| `tls.s3` TLS 1.3 only in 0.5, ALPN `http/1.1` | SEAM-07 OD-S3-05 (open), OD-S3-04 (a); [PROPOSED] |
+| `tls.mgmt`: node identity with or without SNI, ALPN required, no resumption (INV-NET-38) | SEAM-12 owner rulings, 3 November 2026 (recorded in PR #479); [PROPOSED] |
+| Bed-file resolver only in a `bed-file-identity` build (INV-NET-37) | XO ruling, 3 November 2026; SEAM-19 §3.10; [PROPOSED] |
 
 ## Changelog
 
@@ -2000,3 +2057,4 @@ Any change to this seam updates, in the same change set (router skill `nv-stx-se
 | 0.2 | 1 November 2026 | WP-M0-07 Gate A pass (lane nv-stx; M0 stage plan Gate A table, D20): OD-NET-05 (a) (same answer as SEAM-17 OD-MGT-07, SEAM-17 0.4), OD-NET-14 (the rule; the DEV-0 probe selects `oob_net0` or the declared collapse) and OD-NET-18 (TLS 1.3 only for non-S3 listeners) closed, each row keeping its default text. OD-NET-06 stays open: its input, WP-M0-04 task 5's port and listener conflict table, is NO_DATA until the post-upgrade fsp01 listener inventory is committed (`WP-M0-04-baseline-ownership-design.md` Task 5). No listener, port, invariant or test changed |
 | 0.3 | 2 November 2026 | D35 contract PR (a), by lane nv-stx. Operator directive D35 and the XO decisions D35.1, D35.3, D35.4 and D35.5 (MVP §24) add the `generic-host` deployment profile beside `bluefield`, defined once in SEAM-19 §3.28; D35.2 is pending, so `generic-host` is for development and test only, with the development KMS only. New §3.20 lists this seam's BlueField-only statements and how each reads in `generic-host`: TCP control is unchanged; there are no `Fabric` or `ClientRdma` planes, and their listeners are absent and never rebound elsewhere (INV-NET-01, the absent-plane rule); the OOB `Management` plane becomes a management subnet or VPC subnet; the network owner becomes the host firewall or the cloud security groups, which nv-stx still never changes itself; the `Platform` plane is empty; an "lb BlueField" reads "an lb node"; and the dedicated KMS card rules and their debug, RShim and BMC admission checks stay `bluefield`. The §2 network-owner row, the `Management`, `Fabric`, `ClientRdma` and `Platform` plane rows, the two §3.2 network-owner rows, the §3.12 lb publisher row and the two §3.14 KMS card rows carry a profile marker. No listener, port, ID, invariant or test is added or renumbered. No BlueField rule is relaxed. The rules tagged "D35 item 2" (refusing a fabric plane on a generic node, the generic transport profile on `storage.xfer.compat`, the firewall expectations for a generic host) are not implemented yet |
 | 0.4 | 3 November 2026 | The NET error fragment, by lane nv-stx2 on the XO's order, with SEAM-20 0.15 (0.13 went to SEAM-17's `mgt.v1.toml`, #469, and 0.14 to the `ErrorStatus` wire form, #462): the WP-D0-03 DEV-0 runner (#455) refuses a negative whose expected guard is not an Active SEAM-20 code, and no `NET_*` code was registrable because §6 gave free-text retry and no kind (SEAM-20 §3.6; Milestone A). §6 gains a `Kind` column (a SEAM-20 §3.3 public code) and a `Retry` column (a §3.10 `RetryClass` name) for every live row; the owner's free-text retry notes move into "Surface". `schemas/errors/net.v1.toml` (domain `0x0C`) registers the 25 live codes, ordinals 1-26 in table order with ordinal 7 a `[[reserved]]` ordinal for the retired `NET_PREAUTH_EXHAUSTED` (the retired row now says so, replacing "listed with `status = "retired"`": the name is never registered, as for SEAM-07's ordinal 31), effect `none`, messages naming no address, interface, host, endpoint or tenant. Four picks of the reviewed plan were changed after checking them against SEAM-20 §3.3: `NET_BIND_PLANE_UNCONFIGURED` is `dependency_unavailable`, not `feature_not_installed`, because ADMIN §1.1 L42 reserves `feature_not_installed` for known functions whose provider package is not installed and gives `dependency_unavailable` to configured functions with a missing dependency (here the plane binding); `NET_BIND_PORT_IN_USE` is `state_conflict`, not `resource_exhausted`, because §3.3 `resource_exhausted` is an exhausted nv-stx reserve (state, audit, journal, spool), while a port held by another process is host state that forbids the bind; `NET_TLS_SNI_UNKNOWN` is `misdirected` (retry `no`), not `protocol_violation`, because a well-formed ClientHello naming an endpoint this member does not serve is §3.3's "reached a member or endpoint that does not serve it", not a malformed message; `NET_ENDPOINT_CERT_COVERAGE` is `state_conflict`, `after_change`, not `precondition_required`, `no`, because §3.3 `precondition_required` is a missing `If-Match`, revision or lock token (management 428), while SAN coverage is endpoint state that forbids the `Pending` → `Active` transition until a covering certificate is installed. `NET_TLS_CLOCK_UNTRUSTED` is `freshness_unavailable`, `backoff`, the class of SEAM-13's `ID_TIME_UNTRUSTED` (#460): trusted time usually returns without an operator change, when the time source synchronises (XO direction, 3 November 2026: match ID unless there is a reason to differ; none was found). `NET_MISDIRECTED` keeps SEAM-20's classification (`misdirected`, `client_restart`). Five rows' free-text retry did not name a class, and the class chosen changes what a caller may do: `NET_ENDPOINT_NOT_ACTIVE` was "not retryable" and is now `misdirected`, `client_restart`, because its surface is SEAM-07's `421`, which tells the client to start again on a new connection, the same as `NET_MISDIRECTED`; the server still never retries it. `NET_TLS_HANDSHAKE_TIMEOUT` was "retryable" and is now `client_restart`: the client may reconnect, and the server never replays. `NET_FRONTEND_DRIFT` was "alert" and is now `stale_generation`, `refresh`: the reconciler re-renders from desired state. `NET_TELEMETRY_UDP_UNAVAILABLE` was "degraded" and is now `dependency_unavailable`, `backoff`: 1 Hz telemetry continues while the fast channel is retried. `NET_TLS_CLOCK_UNTRUSTED` (above). "Operator" became `after_change` where an operator change to host or endpoint state clears the condition (plane, address, port, MTU, certificate coverage), and `no` where the request itself must change. No listener, port, ID, invariant, test or open decision changed; `crates/nv-stx-net` `SEAM_VERSION` 0.4 |
+| 0.5 | 3 November 2026 | Listener TLS builders for `tls.mgmt` and `tls.s3`, by lane nv-stx8 taking over #479 on the XO's order ("add the tls.s3 row with the bed-file cert resolver, finish the SEAM-12 doc items"), under the SEAM-12 owner's rulings of 3 November 2026. §3.6: `ServerIdentity::{Endpoints, Node}`; `tls.mgmt` Resumption "None" and ALPN required (new INV-NET-38, CT-NET-47); `tls.s3` built TLS 1.3 only (rustls without `tls12`; OD-S3-05 stays open), ALPN `http/1.1` (OD-S3-04 (a)), hybrid-first groups, early data 0, one ticket rotator per configuration (1 h keys, 2 h acceptance, 7200 s advertised, inside SEAM-13 §3.25's 4 h); the SNI rule scoped to endpoint listeners; the withheld-certificate alert is `access_denied` with the pinned rustls 0.23.46 (M0 qualification; target alerts unchanged; §6 `NET_TLS_SNI_UNKNOWN` note); the bed-file `CertResolver` behind the `nv-stx-net` feature `bed-file-identity`, forwarded only by nv-stx-lb's feature of the same name (new INV-NET-37, CT-NET-46). §3.19: the real `tls.rs` API (`CertResolver::resolve(&str)` interim key, `NodeCertSource`, `server_config(policy, identity)`, `TlsConfigError`), `TicketScope` removed, `src/tls/bed_file.rs`. §10: CT-NET-13, -14 and -30 gain unit levels. §14 rows. No listener, port, egress row, error code or open decision changed; `schemas/errors/net.v1.toml` changes only its version header; `crates/nv-stx-net` `SEAM_VERSION` 0.5 |

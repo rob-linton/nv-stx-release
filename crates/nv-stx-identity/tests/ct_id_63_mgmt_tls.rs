@@ -277,8 +277,10 @@ fn ct_id_63_webpki_verifies_the_chain_both_halves() {
     assert!(webpki_verify(c.leaf(), other.mk_cert(), c.now, true).is_err());
 }
 
-/// A server fixture with SEAM-12's `tls.mgmt` row values (TLS 1.3, its groups, ALPN; resumption allowed). Early data
-/// is offered (`max_early_data_size` > 0) only so the client-side refusal is observable.
+/// A server fixture with SEAM-12's `tls.mgmt` versions, groups and ALPN, which issues tickets so that the client's
+/// resumption capability is observable; the production `tls.mgmt` server declines resumption since SEAM-12 0.5
+/// (CT-NET-47, `ct_net_47_tls_mgmt_server_*` below). Early data is offered (`max_early_data_size` > 0) only so the
+/// client-side refusal is observable.
 #[derive(Debug)]
 struct Fixed(Arc<CertifiedKey>);
 
@@ -578,4 +580,124 @@ fn ct_id_63_key_custody() {
         ),
         Err(CertError::TimeOutOfRange)
     ));
+}
+
+// ---- SEAM-12 CT-NET-47: the production tls.mgmt server (nv_stx_net::tls::server_config) with this seam's client ----
+
+/// The card's `mgmt` chain as a SEAM-12 `NodeCertSource`; `None` models a listener without a usable identity.
+#[derive(Debug)]
+struct MgmtSource(Option<Arc<CertifiedKey>>);
+
+impl nv_stx_net::tls::NodeCertSource for MgmtSource {
+    fn current(&self) -> Option<Arc<CertifiedKey>> {
+        self.0.clone()
+    }
+}
+
+fn net_server(source: MgmtSource) -> Arc<ServerConfig> {
+    Arc::new(
+        nv_stx_net::tls::server_config(
+            nv_stx_net::tls::TlsPolicyId::Mgmt,
+            nv_stx_net::tls::ServerIdentity::Node(Arc::new(source)),
+        )
+        .unwrap(),
+    )
+}
+
+/// Connects by IP address (no SNI, as pinned clients do) and returns what the client saw: on a server refusal, the
+/// server's alert.
+fn connect_by_ip(
+    client: &Arc<ClientConfig>,
+    server: &Arc<ServerConfig>,
+) -> (ClientConnection, Result<(), Error>) {
+    let name = ServerName::IpAddress(IpAddr::V4(Ipv4Addr::new(192, 0, 2, 7)).into());
+    let mut c =
+        rustls::Connection::Client(ClientConnection::new(Arc::clone(client), name).unwrap());
+    let mut s = rustls::Connection::Server(ServerConnection::new(Arc::clone(server)).unwrap());
+    let mut r = Err(Error::General("handshake made no progress".into()));
+    for _ in 0..16 {
+        transfer(&mut c, &mut s);
+        if let Err(e) = s.process_new_packets() {
+            transfer(&mut s, &mut c);
+            r = Err(c.process_new_packets().err().unwrap_or(e));
+            break;
+        }
+        transfer(&mut s, &mut c);
+        if let Err(e) = c.process_new_packets() {
+            r = Err(e);
+            break;
+        }
+        if !c.is_handshaking() && !s.is_handshaking() {
+            transfer(&mut s, &mut c);
+            r = c.process_new_packets().map(|_| ());
+            break;
+        }
+    }
+    match c {
+        rustls::Connection::Client(c) => (c, r),
+        rustls::Connection::Server(_) => unreachable!(),
+    }
+}
+
+/// CT-NET-47 (SEAM-12 0.5, INV-NET-38) PRESERVE: the pinned client with no SNI completes TLS 1.3 with ALPN `h2`
+/// against the production `tls.mgmt` server, and a second connection from the same client config is a full handshake
+/// that still succeeds under the pin (no resumption on `tls.mgmt`).
+#[test]
+fn ct_net_47_tls_mgmt_server_serves_the_pin_without_sni_or_resumption() {
+    let c = card("net-preserve");
+    let srv = net_server(MgmtSource(Some(Arc::new(c.certified()))));
+    let client = Arc::new(mgmt_client_config(c.pin()).unwrap());
+
+    let (cc, r) = connect_by_ip(&client, &srv);
+    r.unwrap();
+    assert_eq!(cc.protocol_version(), Some(ProtocolVersion::TLSv1_3));
+    assert_eq!(cc.alpn_protocol(), Some(&b"h2"[..]));
+    assert_eq!(
+        cc.negotiated_key_exchange_group().map(|g| g.name()),
+        Some(NamedGroup::X25519MLKEM768)
+    );
+    assert_eq!(
+        cc.peer_certificates().map(<[CertificateDer<'_>]>::len),
+        Some(2),
+        "[MTK leaf, MK certificate]"
+    );
+    assert_eq!(cc.handshake_kind(), Some(HandshakeKind::Full));
+
+    // The same client config resumes against a ticket-issuing server (ct_id_63_pinned_client_connects_and_resumes);
+    // against tls.mgmt its second connection is full and still verified by the pin.
+    let (cc2, r2) = connect_by_ip(&client, &srv);
+    r2.unwrap();
+    assert_eq!(cc2.handshake_kind(), Some(HandshakeKind::Full));
+}
+
+/// CT-NET-47 DENY: a client offering no ALPN, and a server whose source has no certificate, each fail the handshake;
+/// with the pinned rustls 0.23.46 the client receives `access_denied` (SEAM-12 §3.6 M0 qualification).
+#[test]
+fn ct_net_47_tls_mgmt_server_refuses_no_alpn_and_an_empty_source() {
+    let c = card("net-deny");
+    let srv = net_server(MgmtSource(Some(Arc::new(c.certified()))));
+    // PRESERVE pair on the same server.
+    let client = Arc::new(mgmt_client_config(c.pin()).unwrap());
+    connect_by_ip(&client, &srv).1.unwrap();
+
+    let mut no_alpn = mgmt_client_config(c.pin()).unwrap();
+    no_alpn.alpn_protocols.clear();
+    let r = connect_by_ip(&Arc::new(no_alpn), &srv).1;
+    assert!(
+        matches!(
+            r,
+            Err(Error::AlertReceived(rustls::AlertDescription::AccessDenied))
+        ),
+        "{r:?}"
+    );
+
+    let empty = net_server(MgmtSource(None));
+    let r = connect_by_ip(&client, &empty).1;
+    assert!(
+        matches!(
+            r,
+            Err(Error::AlertReceived(rustls::AlertDescription::AccessDenied))
+        ),
+        "{r:?}"
+    );
 }
