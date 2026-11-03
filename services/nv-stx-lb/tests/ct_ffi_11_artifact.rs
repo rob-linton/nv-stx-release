@@ -80,7 +80,25 @@ fn ct_ffi_11_lb_artifact_loads_no_native_code() {
         "harness: NO DATA, LD_DEBUG reported no C library: {:?}",
         run.objects
     );
-    assert!(run.success, "nv-stx-lb did not exit 0");
+    // A valid config exits 0. The one exception is a bed build in a user namespace that does not map this uid (the
+    // aarch64 ci leg): it refuses its own keys, since their owner cannot be told apart from any other (exit 78,
+    // fail closed). The oracle is /proc/self/uid_map, which the product does not read. The native-absence assertion
+    // below holds in both cases.
+    let unmapped = std::fs::read_to_string("/proc/self/uid_map")
+        .expect("harness: /proc/self/uid_map")
+        .lines()
+        .next()
+        .is_none();
+    let want = if cfg!(feature = "bed-file-identity") && unmapped {
+        78
+    } else {
+        0
+    };
+    assert_eq!(
+        run.code,
+        Some(want),
+        "nv-stx-lb exit (unmapped user namespace: {unmapped})"
+    );
     assert!(
         run.native_loads().is_empty(),
         "native loads: {:?}",

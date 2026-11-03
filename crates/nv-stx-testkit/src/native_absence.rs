@@ -132,6 +132,8 @@ pub fn native_loads(objects: &[LoadedObject]) -> Vec<LoadedObject> {
 pub struct TracedRun {
     /// Whether the process exited with status 0.
     pub success: bool,
+    /// Its exit code; `None` when a signal ended it.
+    pub code: Option<i32>,
     /// Every object the loader reported.
     pub objects: Vec<LoadedObject>,
 }
@@ -171,6 +173,7 @@ pub fn run_traced(
     let out = cmd.output()?;
     Ok(TracedRun {
         success: out.status.success(),
+        code: out.status.code(),
         objects: loaded_objects(&String::from_utf8_lossy(&out.stderr)),
     })
 }

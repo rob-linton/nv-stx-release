@@ -9,6 +9,35 @@ use serde_json::{Map, Value, json};
 
 use super::*;
 
+/// The uid view of a mapped process: this process's own uid, and an overflow uid that can never equal it (`u32::MAX`,
+/// the invalid uid `(uid_t)-1`). Every test except the real-path one parses with it, so each rule is proven in every
+/// environment, the aarch64 ci leg's unmapped user namespace included.
+fn mapped_uids(key: &'static str) -> Result<(u32, u32), LbConfigError> {
+    let (me, _) = process_uids(key)?;
+    Ok((me, u32::MAX))
+}
+
+fn parse_mapped(bytes: &[u8]) -> Result<LbConfig, LbConfigError> {
+    parse_with(bytes, mapped_uids)
+}
+
+/// Whether this process runs in a user namespace that does not map its uid. The oracle is `/proc/self/uid_map`, which
+/// has no lines in that case, a source the product does not read; the test asserts it agrees with the product's
+/// `me == overflowuid` view.
+#[cfg(feature = "bed-file-identity")]
+fn unmapped() -> bool {
+    let map = std::fs::read_to_string("/proc/self/uid_map").expect("harness: /proc/self/uid_map");
+    let unmapped = map.lines().next().is_none();
+    let (me, overflow) = process_uids("oracle").expect("harness: the process uid view");
+    assert_eq!(
+        unmapped,
+        me == overflow,
+        "uid_map ({} lines) disagrees with me={me} overflowuid={overflow}",
+        map.lines().count()
+    );
+    unmapped
+}
+
 fn file(values: Value, role: &str) -> Vec<u8> {
     let mut env = Map::new();
     env.insert("schema".into(), json!(nv_stx_config::effective::SCHEMA));
@@ -71,13 +100,14 @@ fn with_identity(v: Value, _tag: &str, _key_mode: u32) -> Value {
 }
 
 fn refused(v: Value) -> LbConfigError {
-    parse(&file(v, ROLE)).expect_err("refused")
+    // the mapped view, so a DENY case is refused by the rule it breaks, never by the unmapped-uid rule first
+    parse_mapped(&file(v, ROLE)).expect_err("refused")
 }
 
 #[test]
 fn a_valid_config_gives_the_listener_and_socket_inputs() {
     // PRESERVE: the address, interface and port reach the SEAM-12 inputs; the sockets are the §3.3 paths.
-    let c = parse(&file(values("ok"), ROLE)).expect("valid");
+    let c = parse_mapped(&file(values("ok"), ROLE)).expect("valid");
     assert_eq!(c.frontend.plane, NetworkPlane::Frontend);
     assert_eq!(c.frontend.interface.as_str(), "ens5");
     assert_eq!(
@@ -101,7 +131,7 @@ fn a_valid_config_gives_the_listener_and_socket_inputs() {
     let mut v = values("defaults");
     v["net"].as_object_mut().expect("net").remove("listeners");
     v.as_object_mut().expect("values").remove("runtime_dir");
-    let c = parse(&file(v, ROLE)).expect("defaults");
+    let c = parse_mapped(&file(v, ROLE)).expect("defaults");
     assert_eq!(c.lb_s3.port, Some(443));
     assert_eq!(c.runtime_dir, PathBuf::from("/run/nv-stx"));
 }
@@ -157,7 +187,7 @@ fn unknown_keys_are_refused_at_every_level() {
     }
     // The envelope is for this role only.
     assert!(matches!(
-        parse(&file(values("role"), "storage")),
+        parse_mapped(&file(values("role"), "storage")),
         Err(LbConfigError::Effective(
             nv_stx_config::effective::ConfigError::Role
         ))
@@ -177,8 +207,9 @@ fn a_production_build_refuses_the_file_identity() {
 #[cfg(feature = "bed-file-identity")]
 #[test]
 fn the_bed_build_takes_paths_and_checks_the_key_files() {
-    // PRESERVE: the bed build accepts the table, with 0600 keys owned by this uid.
-    let c = parse(&file(values("bed"), ROLE)).expect("bed");
+    // PRESERVE: the bed build accepts the table, with 0600 keys owned by this uid (the mapped view; the real view in an
+    // unmapped namespace is the_process_view_of_ownership_is_fail_closed).
+    let c = parse_mapped(&file(values("bed"), ROLE)).expect("bed");
     assert!(c.identity.service_key.ends_with("service.key"));
     // DENY: a key readable by group or others, a missing key file, a relative path, an unknown identity key.
     let v = with_identity(
@@ -214,31 +245,28 @@ fn the_bed_build_takes_paths_and_checks_the_key_files() {
     let mut v = values("unknown-id");
     v["identity"]["files"]["key_bytes"] = json!("x");
     assert_eq!(refused(v).rule(), "DEP_CONFIG_UNKNOWN_KEY");
-    // A 0600 key owned by another uid is refused. The oracle file is the host's root-owned 0600 SSH host key; the
-    // harness must be a non-root user on a host that has it, or the run is NO DATA (never a silent pass).
+    // A 0600 key owned by another uid is refused. The rule is proven in every environment by
+    // key_file_rules_hold_in_every_environment; this real-file probe adds the filesystem path where the host allows it:
+    // the root-owned 0600 SSH host key, read by a mapped non-root process. Where that precondition does not hold (the
+    // aarch64 leg's unmapped namespace reads root's file as our own overflow uid), the probe is not run, and it says so.
     let foreign = "/etc/ssh/ssh_host_ed25519_key";
-    let me = {
+    let (me, _) = process_uids("probe").expect("harness: the process uid view");
+    let probe_ok = {
         use std::os::unix::fs::MetadataExt;
-        std::fs::metadata("/proc/self").expect("proc").uid()
+        std::fs::symlink_metadata(foreign)
+            .is_ok_and(|md| !unmapped() && me != 0 && md.uid() != me && md.mode() & 0o077 == 0)
     };
-    {
-        use std::os::unix::fs::MetadataExt;
-        let md = std::fs::symlink_metadata(foreign)
-            .unwrap_or_else(|_| panic!("harness: NO DATA, {foreign} is absent"));
-        assert!(
-            me != 0 && md.uid() != me && md.mode() & 0o077 == 0,
-            "harness: NO DATA, needs a non-root test user and a foreign 0600 {foreign}"
+    if probe_ok {
+        let mut v = values("foreign");
+        v["identity"]["files"]["service_key"] = json!(foreign);
+        assert_eq!(
+            refused(v),
+            LbConfigError::Field {
+                key: "identity.files.service_key",
+                rule: "must be owned by the lb's uid"
+            }
         );
     }
-    let mut v = values("foreign");
-    v["identity"]["files"]["service_key"] = json!(foreign);
-    assert_eq!(
-        refused(v),
-        LbConfigError::Field {
-            key: "identity.files.service_key",
-            rule: "must be owned by the lb's uid"
-        }
-    );
     // A symlink to a 0600 key is refused (no indirection to a file another user controls).
     let d = scratch("symlink");
     let target = key_file(&d, "real.key", 0o600);
@@ -254,6 +282,91 @@ fn the_bed_build_takes_paths_and_checks_the_key_files() {
             rule: "must be a regular file (no symlink)"
         }
     ));
+}
+
+// SEAM-08 INV-RPC-19: the private-key rule, pure, both halves, in every environment (the aarch64 ci leg's red of
+// 3 November 2026: its unmapped namespace read root's key as owned by us)
+#[cfg(feature = "bed-file-identity")]
+#[test]
+fn key_file_rules_hold_in_every_environment() {
+    const K: &str = "identity.files.service_key";
+    let own = |mode| KeyFileFacts {
+        regular: true,
+        mode,
+        owner: 1000,
+    };
+    let rule = |f, me, overflow| {
+        check_key_facts(f, me, overflow, K).map_err(|e| match e {
+            LbConfigError::Field { key, rule } => {
+                assert_eq!(key, K);
+                rule
+            }
+            other => panic!("not a field refusal: {other:?}"),
+        })
+    };
+    // PRESERVE: our own regular file at 0600 and at 0400.
+    assert_eq!(rule(own(0o100600), 1000, 65534), Ok(()));
+    assert_eq!(rule(own(0o100400), 1000, 65534), Ok(()));
+    // DENY: another owner, root included; group or other bits; not a regular file.
+    let foreign = |owner| KeyFileFacts {
+        regular: true,
+        mode: 0o100600,
+        owner,
+    };
+    assert_eq!(
+        rule(foreign(1001), 1000, 65534),
+        Err("must be owned by the lb's uid")
+    );
+    assert_eq!(
+        rule(foreign(0), 1000, 65534),
+        Err("must be owned by the lb's uid")
+    );
+    assert_eq!(
+        rule(own(0o100640), 1000, 65534),
+        Err("must be mode 0600 or tighter")
+    );
+    assert_eq!(
+        rule(own(0o100604), 1000, 65534),
+        Err("must be mode 0600 or tighter")
+    );
+    let link = KeyFileFacts {
+        regular: false,
+        ..own(0o120777)
+    };
+    assert_eq!(
+        rule(link, 1000, 65534),
+        Err("must be a regular file (no symlink)")
+    );
+    // DENY, the observed case (ci.log of build 20261103T074640Z-e22833fef685-ci): me = owner = overflow = 65534. The
+    // key's owner reads as ours only because neither is mapped, so ownership cannot be established and it is refused.
+    let unmapped_view = KeyFileFacts {
+        regular: true,
+        mode: 0o100600,
+        owner: 65534,
+    };
+    assert_eq!(
+        rule(unmapped_view, 65534, 65534),
+        Err("cannot establish file ownership (this process's uid is unmapped)")
+    );
+}
+
+// SEAM-08 INV-RPC-19: the real uid view on a valid bed table: accepted where this process's uid is mapped, refused
+// (fail closed) where it is not; the oracle is /proc/self/uid_map, not the product's view
+#[cfg(feature = "bed-file-identity")]
+#[test]
+fn the_process_view_of_ownership_is_fail_closed() {
+    let got = parse(&file(values("real-view"), ROLE));
+    if unmapped() {
+        assert_eq!(
+            got.map(|_| ()),
+            Err(LbConfigError::Field {
+                key: "identity.files.service_key",
+                rule: "cannot establish file ownership (this process's uid is unmapped)"
+            })
+        );
+    } else {
+        assert!(got.is_ok(), "a mapped process takes its own keys: {got:?}");
+    }
 }
 
 #[test]
@@ -281,11 +394,20 @@ fn the_cli_takes_exactly_one_config() {
         crate::run(args(&["--config", bad.to_str().expect("utf-8")])),
         crate::EXIT_CONFIG
     );
-    // A valid file: 0 after validation (P5-3a binds nothing).
+    // A valid file: 0 after validation (P5-3a binds nothing). `run` reads the file through the real uid view, so a bed
+    // build in an unmapped user namespace refuses its own keys there (78, fail closed); every other case is 0.
     let good = d.join("lb.json");
     std::fs::write(&good, file(values("cli-ok"), ROLE)).expect("write");
+    #[cfg(feature = "bed-file-identity")]
+    let want = if unmapped() {
+        crate::EXIT_CONFIG
+    } else {
+        crate::EXIT_OK
+    };
+    #[cfg(not(feature = "bed-file-identity"))]
+    let want = crate::EXIT_OK;
     assert_eq!(
         crate::run(args(&["--config", good.to_str().expect("utf-8")])),
-        crate::EXIT_OK
+        want
     );
 }
