@@ -574,9 +574,9 @@ at build time, never weakened:
   periods (2 h, inside SEAM-13 §3.25's 4 h `ticket_lifetime_s`), and the advertised lifetime is 7200 s. The rustls
   rotator rolls only on use and keeps the replaced key until the next roll, so on a configuration idle for hours it
   alone would accept older tickets; each key therefore refuses to decrypt once it is older than 2 h on the monotonic
-  clock, and the client gets a full handshake. There is no stateful session cache. A ticket of one configuration never resumes under another, and rustls refuses to resume a
-  ticket under a different SNI (RFC 6066), so a ticket presented under another alias forces a full handshake
-  (INV-NET-17). A listener with several endpoints builds one configuration per endpoint certificate generation and
+  clock, and the client gets a full handshake. There is no stateful session cache. A ticket of one configuration
+  never resumes under another, and rustls refuses to resume a ticket under a different SNI (RFC 6066), so a ticket
+  presented under another alias forces a full handshake (INV-NET-17). A listener with several endpoints builds one configuration per endpoint certificate generation and
   selects it after reading the ClientHello (`rustls::server::Acceptor`, SEAM-13 §3.18 rule 1); that selector is
   nv-stx-lb's.
 - **The bed-file resolver** (INV-NET-37). For the bed and development profile only, the `nv-stx-net` feature
