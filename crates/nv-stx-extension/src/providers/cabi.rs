@@ -252,8 +252,8 @@ impl CAbiModule {
     /// staged outputs are copied into `outputs` after the completion arrives. Waits at most `timeout`, then cancels and
     /// waits [`CANCEL_GRACE`] more for the owed completion; without one, the module fail-stops and the staging leaks.
     /// Returns the provider's `out_len`, which is never above the outputs' total length (a larger one is refused as
-    /// `Provider(NVSTX_E_INTERNAL)` and the outputs are left untouched). Takes `&mut self`: one batch is in flight per module at a time, so no other
-    /// caller can collect this operation's completion.
+    /// `Provider(NVSTX_E_INTERNAL)` and the outputs are left untouched). Takes `&mut self`: one batch is in flight per
+    /// module at a time, so no other caller can collect this operation's completion.
     pub fn run_batch(
         &mut self,
         inputs: &[&[u8]],
@@ -507,6 +507,28 @@ mod tests {
         t.cancel = Some(c as abi::CancelFn);
         t.fini = Some(f as abi::FiniFn);
         t
+    }
+
+    /// CT-EXT-93 (backing-inode check): code mapped from one file is refused against another file (DENY), and accepted
+    /// against the file it is mapped from (PRESERVE), so the check can neither pass everything nor refuse everything.
+    #[test]
+    fn ct_ext_93_mapped_from_refuses_another_file_and_accepts_its_own() {
+        let addr = ct_ext_93_mapped_from_refuses_another_file_and_accepts_its_own as fn() as usize;
+        let exe = std::env::current_exe().expect("current_exe");
+        let own = File::open(&exe).expect("open the test binary");
+        assert_eq!(
+            mapped_from(addr, &own),
+            Ok(true),
+            "PRESERVE: the test binary maps this function"
+        );
+        let other = File::open("/proc/self/maps").expect("open another file");
+        assert_eq!(
+            mapped_from(addr, &other),
+            Ok(false),
+            "DENY: another file is not the backing file"
+        );
+        // an address no mapping holds is refused too
+        assert_eq!(mapped_from(0, &own), Ok(false), "DENY: an unmapped address");
     }
 
     /// CT-EXT-93 (table rules): every §3.19.4 refusal, each beside the valid table it differs from.

@@ -27,7 +27,8 @@ typedef struct nvstx_provider_ctx {
   uint64_t lo;
 } nvstx_provider_ctx_t;
 
-/* A borrowed buffer: valid only between submit_batch and that operation's completion. */
+/* A borrowed buffer: valid only between submit_batch and that operation's completion. Within one batch no output
+ * overlaps an input or another output (SEAM-16 0.19 §3.19.4). */
 typedef struct nvstx_provider_buf {
   uint64_t ptr;
   uint64_t len;
