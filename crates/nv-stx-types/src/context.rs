@@ -1018,6 +1018,16 @@ impl Cbe for ObjectTargetClaim {
 /// converts a claim into a context (INV-DM-32). It holds no secret, key material, plaintext, ACL grant or RDMA
 /// descriptor (INV-DM-37).
 ///
+/// It is a DM-CBE value: decoded only as a claim, and re-encoded byte for byte (CT-DM-13):
+/// ```
+/// use nv_stx_types::Cbe;
+/// use nv_stx_types::context::ContextClaim;
+/// fn round_trip(bytes: &[u8]) -> Option<Vec<u8>> {
+///     ContextClaim::from_cbe_slice(bytes).ok().map(|c| c.to_cbe_vec())
+/// }
+/// assert!(round_trip(&[]).is_none()); // empty bytes are no claim
+/// ```
+///
 /// No conversion exists (CT-DM-13, INV-DM-32):
 /// ```compile_fail
 /// use nv_stx_types::context::{ContextClaim, RequestContext};
