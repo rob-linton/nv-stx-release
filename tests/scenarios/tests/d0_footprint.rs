@@ -205,7 +205,7 @@ fn installed_bytes_count_the_package_and_needed_libraries_outside_the_base() {
     assert_eq!(doc["verdict"], "met", "{doc}");
     assert_eq!(doc["files"][0]["needed"][0], "libc.so.6");
     let true_len = std::fs::metadata(d.join("true")).unwrap().len();
-    assert_eq!(doc["total_bytes"], true_len);
+    assert_eq!(doc["total_bytes"], true_len, "{doc}");
     // a NEEDED library outside the base manifest is counted at its size
     let doc = run("files", "empty-base", None);
     assert_eq!(doc["extra_needed"][0]["soname"], "libc.so.6", "{doc}");
