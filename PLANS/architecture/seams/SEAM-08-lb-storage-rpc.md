@@ -1462,7 +1462,7 @@ The first three C2 methods have wire bodies:
 | Method | Request member (`Envelope.body`) | Response member (`ResponseEnvelope.body`) | Carriage bound (request / response, bytes) |
 |---|---|---|---|
 | 1 `ResolveRead` | 20 `nvstx.md.lb.v1.ResolveReadRequest` | 19 `nvstx.md.lb.v1.LbReadPlan` | 4,096 / 16,384 |
-| 4 `LookupCredential` | 21 `nvstx.md.lb.v1.LookupCredentialRequest` | 20 `nvstx.md.lb.v1.CredentialAnswer` | 512 / 2,048 |
+| 4 `LookupCredential` | 21 `nvstx.md.lb.v1.LookupCredentialRequest` | 20 `nvstx.md.lb.v1.CredentialAnswer` | 512 / 16,384 (a valid restricted answer, 64 bucket and 64 action IDs, is 9,646 bytes) |
 | 8 `ReadPolicyState` | 22 `nvstx.md.lb.v1.ReadPolicyStateRequest` | 21 `nvstx.md.lb.v1.PolicyStateAnswer` | 2,048 / 32,768 |
 
 Members 23-63 of the request and 22-63 of the response stay reserved. Methods 2, 3, 6, 7 and 9 follow in a later

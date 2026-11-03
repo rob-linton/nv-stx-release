@@ -456,7 +456,7 @@ def meta_cases():
          "Unexpected"),
         ("meta-response-error", "meta-response-4", response(4, error=err), "Inconsistent"),
         ("meta-response-empty-body", "meta-response-4", response(0, body_tag=20, body=b""), "Length"),
-        ("meta-response-credential-2049", "meta-response-4", response(0, body_tag=20, body=bytes([1]) * 2049),
+        ("meta-response-credential-16385", "meta-response-4", response(0, body_tag=20, body=bytes([1]) * 16385),
          "Length"),
     ]
 

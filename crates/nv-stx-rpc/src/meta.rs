@@ -31,7 +31,7 @@ pub const MAX_READ_POLICY_STATE: usize = 2_048;
 /// `LbReadPlan` carriage bound.
 pub const MAX_LB_READ_PLAN: usize = 16_384;
 /// `CredentialAnswer` carriage bound.
-pub const MAX_CREDENTIAL_ANSWER: usize = 2_048;
+pub const MAX_CREDENTIAL_ANSWER: usize = 16_384; // a valid restricted answer reaches 9,646 bytes (64 + 64 IDs)
 /// `PolicyStateAnswer` carriage bound (it carries SEAM-03 0.16's bucket-policy document, at most 20,480 bytes).
 pub const MAX_POLICY_STATE_ANSWER: usize = 32_768;
 

@@ -182,7 +182,7 @@ message ResponseEnvelope {
     ReconcileResult reconcile_result = 18;    // EXEC 4
     // 0.7: META results, SEAM-03's messages, carried as encoded bytes; only on an OK response
     nvstx.md.lb.v1.LbReadPlan lb_read_plan = 19;                  // META 1, <= 16384 bytes
-    nvstx.md.lb.v1.CredentialAnswer credential_answer = 20;       // META 4, <= 2048 bytes; holds the scoped signing key
+    nvstx.md.lb.v1.CredentialAnswer credential_answer = 20;       // META 4, <= 16384 bytes; holds the scoped signing key
     nvstx.md.lb.v1.PolicyStateAnswer policy_state_answer = 21;    // META 8, <= 32768 bytes
   }
   reserved 22 to 63;                          // further meta, load and peer results (later slices)
