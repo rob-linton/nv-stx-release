@@ -62,6 +62,9 @@ fn ready(max_streams: u32, credits: u32) -> Session {
     assert!(frame(&mut s, FrameType::Hello, 0, 0, b"", 1).is_empty());
     s.hello_verified(negotiated(max_streams, credits, FeatureSet::EMPTY), 2)
         .unwrap();
+    // 0.9: the acceptor is Ready only once the initiator's HELLO_FINISH has arrived and verified
+    assert!(frame(&mut s, FrameType::HelloFinish, 0, 0, b"", 2).is_empty());
+    s.finish_verified(2).unwrap();
     assert_eq!(s.phase(), Phase::Ready);
     s
 }
@@ -84,7 +87,8 @@ fn sent(actions: &[Action]) -> Vec<(FrameType, u64, Vec<u8>)> {
 
 #[test]
 fn handshake_gate() {
-    // Permitted: the acceptor takes one HELLO, then Ready only through hello_verified.
+    // Permitted: the acceptor takes one HELLO, then (0.9) one HELLO_FINISH, and is Ready only through
+    // hello_verified then finish_verified.
     let mut s = Session::new(Side::Acceptor, CFG, 0);
     assert_eq!(
         s.hello_verified(negotiated(8, 4, FeatureSet::EMPTY), 0),
@@ -94,6 +98,14 @@ fn handshake_gate() {
     assert_eq!(s.open_stream(), Err(LocalError::NotReady), "not Ready yet");
     s.hello_verified(negotiated(8, 4, FeatureSet::EMPTY), 2)
         .unwrap();
+    assert_eq!(
+        s.phase(),
+        Phase::Handshake,
+        "0.9: not Ready before HELLO_FINISH"
+    );
+    assert_eq!(s.open_stream(), Err(LocalError::NotReady));
+    assert!(frame(&mut s, FrameType::HelloFinish, 0, 0, b"", 2).is_empty());
+    s.finish_verified(3).unwrap();
     assert_eq!(s.phase(), Phase::Ready);
     // Refused: a REQUEST before Ready, on both sides.
     for side in [Side::Acceptor, Side::Initiator] {
@@ -444,6 +456,10 @@ fn decode_limits_follow_the_negotiated_session() {
     frame(&mut s, FrameType::Hello, 0, 0, b"", 1);
     s.hello_verified(negotiated(8, 4, FeatureSet::EMPTY), 2)
         .unwrap();
+    // §3.6 rule 8: PRE_HELLO until Ready, so also while the acceptor waits for HELLO_FINISH (0.9)
+    assert_eq!(s.decode_limits(), DecodeLimits::PRE_HELLO);
+    frame(&mut s, FrameType::HelloFinish, 0, 0, b"", 2);
+    s.finish_verified(2).unwrap();
     let l = s.decode_limits();
     assert_eq!((l.max_body, l.inline_payload), (65_536, false));
     // INLINE_PAYLOAD is defined only when inline.small-payload was enabled (nv-stx7's #432 advisory (c)).
@@ -460,6 +476,8 @@ fn decode_limits_follow_the_negotiated_session() {
     frame(&mut s, FrameType::Hello, 0, 0, b"", 1);
     let with = FeatureSet::EMPTY.with(Feature::INLINE_SMALL_PAYLOAD);
     s.hello_verified(negotiated(8, 4, with), 2).unwrap();
+    frame(&mut s, FrameType::HelloFinish, 0, 0, b"", 2);
+    s.finish_verified(2).unwrap();
     assert!(s.decode_limits().inline_payload);
     assert!(raw(s.decode_limits()).is_ok());
 }
@@ -491,9 +509,107 @@ fn ready_as(side: Side, max_streams: u32) -> Session {
         Side::Initiator => FrameType::HelloAck,
     };
     assert!(frame(&mut s, hello, 0, 0, b"", 1).is_empty());
+    // 0.9 (§3.6 rule 15): the initiator builds HELLO_FINISH before it may be Ready; the acceptor waits for it
+    if side == Side::Initiator {
+        s.send_finish(vec![0x30; 72]).unwrap();
+    }
     s.hello_verified(negotiated(max_streams, 4, FeatureSet::EMPTY), 2)
         .unwrap();
+    if side == Side::Acceptor {
+        assert!(frame(&mut s, FrameType::HelloFinish, 0, 0, b"", 2).is_empty());
+        s.finish_verified(2).unwrap();
+    }
+    assert_eq!(s.phase(), Phase::Ready);
     s
+}
+
+// SEAM-08 INV-RPC-18: HELLO_FINISH, both sides and both halves (0.9, §3.6 rules 8 and 15)
+#[test]
+fn hello_finish_gate() {
+    let fin = |s: &mut Session, now| frame(s, FrameType::HelloFinish, 0, 0, b"", now);
+    // DENY (acceptor): a REQUEST after hello_verified and before finish_verified; the 0.8 shortcut (Ready at
+    // hello_verified) is gone.
+    let mut s = Session::new(Side::Acceptor, CFG, 0);
+    frame(&mut s, FrameType::Hello, 0, 0, b"", 1);
+    s.hello_verified(negotiated(8, 4, FeatureSet::EMPTY), 2)
+        .unwrap();
+    assert_eq!(s.phase(), Phase::Handshake);
+    assert!(closed_with(
+        &frame(&mut s, FrameType::Request, 0, 1, b"", 3),
+        RpcStatus::ProtocolViolation
+    ));
+    // DENY (acceptor): HELLO_FINISH before its HELLO_ACK went out (no hello_verified yet).
+    let mut s = Session::new(Side::Acceptor, CFG, 0);
+    frame(&mut s, FrameType::Hello, 0, 0, b"", 1);
+    assert!(closed_with(&fin(&mut s, 2), RpcStatus::ProtocolViolation));
+    // DENY (acceptor): a second HELLO_FINISH; finish_verified without one; finish_verified twice.
+    let mut s = Session::new(Side::Acceptor, CFG, 0);
+    frame(&mut s, FrameType::Hello, 0, 0, b"", 1);
+    s.hello_verified(negotiated(8, 4, FeatureSet::EMPTY), 2)
+        .unwrap();
+    assert_eq!(s.finish_verified(2), Err(LocalError::NoFinish));
+    assert!(fin(&mut s, 3).is_empty());
+    assert!(closed_with(&fin(&mut s, 4), RpcStatus::ProtocolViolation));
+    let mut s = ready_as(Side::Acceptor, 8);
+    assert_eq!(s.finish_verified(5), Err(LocalError::NotReady));
+    // DENY: HELLO_FINISH after Ready, on the acceptor.
+    assert!(closed_with(&fin(&mut s, 6), RpcStatus::ProtocolViolation));
+    // DENY (initiator): it never receives a HELLO_FINISH, before or after HELLO_ACK.
+    let mut s = Session::new(Side::Initiator, CFG, 0);
+    assert!(closed_with(&fin(&mut s, 1), RpcStatus::ProtocolViolation));
+    let mut s = Session::new(Side::Initiator, CFG, 0);
+    frame(&mut s, FrameType::HelloAck, 0, 0, b"", 1);
+    assert!(closed_with(&fin(&mut s, 2), RpcStatus::ProtocolViolation));
+    // DENY (initiator): Ready without send_finish; send_finish before HELLO_ACK, empty, 73 bytes, twice; the acceptor
+    // never sends one; finish_verified on the initiator.
+    let mut s = Session::new(Side::Initiator, CFG, 0);
+    assert_eq!(s.send_finish(vec![0x30; 72]), Err(LocalError::NoHello));
+    frame(&mut s, FrameType::HelloAck, 0, 0, b"", 1);
+    assert_eq!(
+        s.hello_verified(negotiated(8, 4, FeatureSet::EMPTY), 2),
+        Err(LocalError::FinishNotSent)
+    );
+    assert_eq!(s.send_finish(vec![]), Err(LocalError::ProofLength));
+    assert_eq!(s.send_finish(vec![0x30; 73]), Err(LocalError::ProofLength));
+    assert_eq!(s.finish_verified(2), Err(LocalError::HandshakeOrder));
+    // PRESERVE (initiator): the frame is built on stream 0 with the proof, then Ready, then a stream opens.
+    let Ok(Action::Send { header, body }) = s.send_finish(vec![0x30; 72]) else {
+        panic!("send_finish builds the frame");
+    };
+    assert_eq!(
+        (header.frame_type(), header.stream_id()),
+        (FrameType::HelloFinish, 0)
+    );
+    assert_eq!(
+        proto::HelloFinish::decode(body.as_slice())
+            .unwrap()
+            .channel_binding_proof,
+        vec![0x30; 72]
+    );
+    assert_eq!(
+        s.send_finish(vec![0x30; 72]),
+        Err(LocalError::HandshakeOrder)
+    );
+    s.hello_verified(negotiated(8, 4, FeatureSet::EMPTY), 2)
+        .unwrap();
+    assert_eq!(s.phase(), Phase::Ready);
+    assert!(s.open_stream().is_ok());
+    let mut a = Session::new(Side::Acceptor, CFG, 0);
+    assert_eq!(
+        a.send_finish(vec![0x30; 72]),
+        Err(LocalError::HandshakeOrder)
+    );
+    // PRESERVE (acceptor): Ready after HELLO_FINISH and finish_verified, and a REQUEST is then taken.
+    let mut s = ready_as(Side::Acceptor, 8);
+    assert!(frame(&mut s, FrameType::Request, 0, 1, b"", 7).is_empty());
+    assert_eq!(s.open_streams(), vec![1]);
+    // The hello timeout covers the wait for HELLO_FINISH.
+    let mut s = Session::new(Side::Acceptor, CFG, 0);
+    frame(&mut s, FrameType::Hello, 0, 0, b"", 1);
+    s.hello_verified(negotiated(8, 4, FeatureSet::EMPTY), 2)
+        .unwrap();
+    assert!(s.poll(4_999).is_empty());
+    assert!(closed_with(&s.poll(5_000), RpcStatus::DeadlineExceeded));
 }
 
 fn violated(a: &[Action]) -> bool {

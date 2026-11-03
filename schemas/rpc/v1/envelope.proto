@@ -1,5 +1,5 @@
 // x-nv-stx-seam: SEAM-08
-// x-nv-stx-seam-version: 0.8
+// x-nv-stx-seam-version: 0.9
 //
 // nvrpc/1 session messages (SEAM-08 §3.6): the bodies of the HELLO (0x01) and HELLO_ACK (0x02) frames. Field numbers
 // are append-only and never reused; a retired number goes into `reserved` (§5). The SEAM-02, SEAM-09, SEAM-11 and
@@ -70,7 +70,8 @@ message Hello {
   uint32 initial_event_credits = 15;          // never 0
   repeated uint32 payload_transports = 16;    // SEAM-09 TransportKind codes; unknown codes are ignored (§5)
   bytes nonce = 17;                           // 32 bytes
-  bytes channel_binding_proof = 18;           // SEAM-13 §3.14 proof of possession; non-empty
+  bytes channel_binding_proof = 18;           // SEAM-13 §3.14 proof of possession, DER 1-72 bytes, in HelloAck.hello
+                                              // only; empty in the initiator's HELLO (0.9: it travels in HelloFinish)
   uint64 trust_bundle_generation = 19;        // SEAM-02 TrustBundleGeneration, never 0
   repeated bytes service_cert_chain = 20;     // DER certificates; Unix-domain sessions only, at most 8 KiB in all
   bytes cap_key_share = 21;                   // Unix-domain sessions only, 1-256 bytes (SEAM-14 §3.15.1)
@@ -85,6 +86,13 @@ message HelloAck {
   bytes permit_key_ref = 3;                   // 16 random bytes; names the key (PermitAuth.key_ref)
   bytes permit_key = 4;                       // 32 bytes (0.8); the HMAC-SHA256 key
   uint64 permit_key_generation = 5;           // session epoch, never 0 (PermitAuth.key_generation)
+}
+
+// HELLO_FINISH (0x03, stream 0; 0.9, §3.6 rule 15), sent by the initiator after it has verified the HELLO_ACK: its
+// SEAM-13 §3.14 proof (signer_side 1) over the same transcript_v1 the acceptor signed. The acceptor is Ready only after
+// it verifies this.
+message HelloFinish {
+  bytes channel_binding_proof = 1;            // DER ECDSA-P256-SHA256, 1-72 bytes
 }
 
 // GOAWAY (0x40, stream 0; §3.6 rule 11, §3.22).

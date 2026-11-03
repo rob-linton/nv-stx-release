@@ -208,6 +208,27 @@ impl Drop for HelloAck {
     }
 }
 
+/// `HELLO_FINISH` (0x03; 0.9, §3.6 rule 15): the initiator's SEAM-13 §3.14 channel-binding proof, sent after it has
+/// verified the HELLO_ACK. `Debug` shows only the proof's length, like `Hello`.
+#[derive(Clone, PartialEq, Eq, ::prost::Message)]
+#[prost(skip_debug)]
+pub struct HelloFinish {
+    /// DER ECDSA-P256-SHA256 over `transcript_v1` (`signer_side` 1), 1-72 bytes.
+    #[prost(bytes = "vec", tag = "1")]
+    pub channel_binding_proof: Vec<u8>,
+}
+
+impl core::fmt::Debug for HelloFinish {
+    fn fmt(&self, f: &mut core::fmt::Formatter<'_>) -> core::fmt::Result {
+        f.debug_struct("HelloFinish")
+            .field(
+                "channel_binding_proof_len",
+                &self.channel_binding_proof.len(),
+            )
+            .finish()
+    }
+}
+
 /// `GOAWAY` (0x40).
 #[derive(Clone, Copy, PartialEq, Eq, ::prost::Message)]
 pub struct GoAway {

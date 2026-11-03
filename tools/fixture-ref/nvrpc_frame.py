@@ -20,7 +20,7 @@ import sys
 
 HARD = 1 << 20
 DEFAULT = 64 * 1024
-SESSION = {0x01, 0x02, 0x30, 0x31, 0x40, 0x41}
+SESSION = {0x01, 0x02, 0x03, 0x30, 0x31, 0x40, 0x41}  # 0x03 HELLO_FINISH since SEAM-08 0.9
 STREAM = {0x10, 0x11, 0x12, 0x20}
 EITHER = {0x21}
 TYPES = SESSION | STREAM | EITHER
@@ -106,6 +106,10 @@ def cases():
     add("inline-on-cancel", header(0x20, flags=0x0002, sid=5, blen=4), inline=1)
     # stream class
     add("hello-on-stream", header(0x01, sid=1, blen=10))
+    # SEAM-08 0.9: HELLO_FINISH is a session frame (stream 0 only, no flags)
+    add("hello-finish-on-stream-0", header(0x03, sid=0, blen=72))
+    add("hello-finish-on-stream", header(0x03, sid=1, blen=72))
+    add("end-stream-on-hello-finish", header(0x03, flags=0x0001, sid=0, blen=72))
     add("ping-on-stream", header(0x30, sid=2, blen=8))
     add("request-on-stream-0", header(0x10, sid=0, blen=10))
     add("cancel-on-stream-0", header(0x20, sid=0, blen=10))
