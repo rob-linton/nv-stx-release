@@ -2059,8 +2059,10 @@ dependencies = [
 name = "nv-stx-config"
 version = "0.1.0"
 dependencies = [
+ "aws-lc-rs",
  "nv-stx-dcbor",
  "nv-stx-types",
+ "serde",
  "serde_json",
  "toml",
 ]
@@ -2427,6 +2429,9 @@ dependencies = [
  "nv-stx-topology",
  "nv-stx-transport",
  "nv-stx-types",
+ "serde",
+ "serde_json",
+ "tracing",
  "zeroize",
 ]
 

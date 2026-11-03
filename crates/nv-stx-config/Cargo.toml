@@ -14,6 +14,11 @@ nv-stx-types = { workspace = true }
 # SEAM-19 §3.10: the node bootstrap file `node.toml` (OD-DEP-11 TOML); parse only (SEAM-01 §3.14 `toml` row: `std`,
 # `parse`, `serde`, never `display`), the workspace pin's feature set
 toml = { workspace = true }
+# SEAM-19 §3.10 (WP-D0-16 P5-3a): the effective-config file is canonical JSON with a SHA-256 digest; serde, serde_json
+# and aws-lc-rs are all [library] (schemas/workspace/dependency-policy.toml)
+aws-lc-rs = { workspace = true }
+serde = { workspace = true }
+serde_json = { workspace = true }
 
 [dev-dependencies]
 # tests/ct_dep_33_node_bootstrap.rs reads schemas/config/node-bootstrap.v1.schema.json
