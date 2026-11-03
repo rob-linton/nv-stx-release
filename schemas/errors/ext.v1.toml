@@ -42,7 +42,8 @@ source         = "(MVP §4 L292; MVP §20 L1420); SEAM-16 §6.1 (0.7, interim), 
 
 # Since SEAM-16 0.17: raised by the nvpv/1 host session (nv-stx-extension-api::provider_channel::host) when a selected
 # provider's socket is absent (MISSING) or the provider is unreachable, refuses or breaks the session (UNAVAILABLE).
-# Effect `none`: both are raised before any dispatch reaches the provider.
+# Default effect `none`: a refusal before any request reaches the provider. A raise site after the request was sent
+# (the session broke or the deadline passed; `ChannelError::effect_unknown`) sets effect `unknown` (SEAM-20 INV-ERR-13).
 [[code]]
 name           = "EXT_PROVIDER_MISSING"
 ordinal        = 3

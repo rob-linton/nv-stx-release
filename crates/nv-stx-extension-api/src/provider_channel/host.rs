@@ -5,10 +5,10 @@
 //! `SESSION_ERROR` or a broken stream is `EXT_PROVIDER_UNAVAILABLE` (SEAM-16 §6.1, INV-EXT-39). Nothing falls back to
 //! another provider or to "no provider". Blocking I/O with timeouts: an async host runs a session on a blocking task.
 
-use std::io;
+use std::io::{self, Read};
 use std::os::unix::net::UnixStream;
 use std::path::Path;
-use std::time::Duration;
+use std::time::{Duration, Instant};
 
 use prost::Message;
 
@@ -67,9 +67,12 @@ impl Default for Timeouts {
 pub enum ChannelError {
     /// The provider's socket does not exist: it is not installed, or its unit is not active.
     Missing(String),
-    /// The provider could not be reached, refused, broke the protocol or ended the session.
+    /// The provider could not be reached, refused the session, or the session was already closed. Nothing was sent.
     Unavailable(String),
-    /// The dispatch deadline passed with no result; the session is closed.
+    /// The session failed after the `DISPATCH` was written: the provider closed, sent `SESSION_ERROR`, broke the
+    /// protocol, or the write failed part-way. The provider may have acted, so the effect is unknown.
+    Interrupted(String),
+    /// The dispatch deadline passed with no result; the session is closed. The provider may have acted.
     DeadlineExceeded,
     /// The dispatch named a family the session did not accept; nothing was sent.
     UnknownFamily(String),
@@ -82,11 +85,23 @@ impl ChannelError {
     pub fn code_name(&self) -> &'static str {
         match self {
             ChannelError::Missing(_) => ExtError::ProviderMissing.code_name(),
-            ChannelError::Unavailable(_) => ExtError::ProviderUnavailable.code_name(),
+            ChannelError::Unavailable(_) | ChannelError::Interrupted(_) => {
+                ExtError::ProviderUnavailable.code_name()
+            }
             ChannelError::DeadlineExceeded => "ERR_DEADLINE_EXCEEDED",
             ChannelError::UnknownFamily(_) => "ERR_UNSUPPORTED",
             ChannelError::TooLarge(_) => "ERR_LIMIT_EXCEEDED",
         }
+    }
+
+    /// Whether the provider may already have acted on the request. If so, the caller raises the error with effect
+    /// `unknown` and the request's identity (SEAM-20 INV-ERR-13), never `none`. Every other variant was refused
+    /// before anything reached the provider (effect `none`).
+    pub fn effect_unknown(&self) -> bool {
+        matches!(
+            self,
+            ChannelError::Interrupted(_) | ChannelError::DeadlineExceeded
+        )
     }
 }
 
@@ -109,6 +124,38 @@ pub struct HostSession {
     next_stream: u64,
     next_request: u64,
     closed: bool,
+}
+
+/// Reads from the stream against one absolute deadline. A socket read timeout applies to each `read` call, and a
+/// frame takes several, so a provider sending a byte at a time could otherwise hold the host for many deadlines.
+/// Before each `read` the timeout is set to the time left; none left is `TimedOut`.
+struct DeadlineReader<'a> {
+    stream: &'a UnixStream,
+    until: Instant,
+}
+
+impl Read for DeadlineReader<'_> {
+    fn read(&mut self, buf: &mut [u8]) -> io::Result<usize> {
+        let left = self.until.saturating_duration_since(Instant::now());
+        if left.is_zero() {
+            return Err(io::ErrorKind::TimedOut.into());
+        }
+        self.stream.set_read_timeout(Some(left))?;
+        (&*self.stream).read(buf)
+    }
+}
+
+/// `read_frame` bounded by `within` from now, for the whole frame.
+fn read_frame_within(
+    stream: &UnixStream,
+    max_body: u32,
+    within: Duration,
+) -> Result<(frame::FrameHeader, Vec<u8>), ReadError> {
+    let mut r = DeadlineReader {
+        stream,
+        until: Instant::now() + within.max(Duration::from_millis(1)),
+    };
+    read_frame(&mut r, max_body)
 }
 
 fn unavailable(detail: impl Into<String>) -> ChannelError {
@@ -164,14 +211,12 @@ impl HostSession {
                 )));
             }
         }
-        stream
-            .set_read_timeout(Some(timeouts.hello))
-            .map_err(|e| unavailable(format!("socket: {e}")))?;
-        let (h, body) = read_frame(&mut stream, frame::HELLO_MAX).map_err(|e| match e {
-            ReadError::Eof => unavailable("the provider closed before HELLO"),
-            ReadError::Io(e) => unavailable(format!("no HELLO: {e}")),
-            ReadError::Frame(f) => unavailable(format!("bad HELLO frame: {f:?}")),
-        })?;
+        let (h, body) =
+            read_frame_within(&stream, frame::HELLO_MAX, timeouts.hello).map_err(|e| match e {
+                ReadError::Eof => unavailable("the provider closed before HELLO"),
+                ReadError::Io(e) => unavailable(format!("no HELLO: {e}")),
+                ReadError::Frame(f) => unavailable(format!("bad HELLO frame: {f:?}")),
+            })?;
         if h.frame_type != FrameType::Hello || h.stream_id != 0 || h.flags != 0 {
             send_session_error(
                 &mut stream,
@@ -308,18 +353,13 @@ impl HostSession {
         let stream_id = self.next_stream;
         self.next_stream += 2; // host-opened streams are odd
         self.next_request += 1;
+        // from here on the provider may have the request: every failure is Interrupted (effect unknown)
+        let interrupted = ChannelError::Interrupted;
         if let Err(e) = write_frame(&mut self.stream, FrameType::Dispatch, 0, stream_id, &header) {
             self.closed = true;
-            return Err(unavailable(format!("DISPATCH: {e}")));
+            return Err(interrupted(format!("DISPATCH: {e}")));
         }
-        if let Err(e) = self
-            .stream
-            .set_read_timeout(Some(deadline.max(Duration::from_millis(1))))
-        {
-            self.closed = true;
-            return Err(unavailable(format!("socket: {e}")));
-        }
-        let (h, frame_body) = match read_frame(&mut self.stream, self.max_body) {
+        let (h, frame_body) = match read_frame_within(&self.stream, self.max_body, deadline) {
             Ok(x) => x,
             Err(ReadError::Io(e))
                 if matches!(
@@ -334,7 +374,7 @@ impl HostSession {
             }
             Err(e) => {
                 self.closed = true;
-                return Err(unavailable(format!("no DISPATCH_RESULT: {e:?}")));
+                return Err(interrupted(format!("no DISPATCH_RESULT: {e:?}")));
             }
         };
         match h.frame_type {
@@ -342,7 +382,7 @@ impl HostSession {
             FrameType::SessionError => {
                 self.closed = true;
                 let e = SessionError::decode(frame_body.as_slice()).unwrap_or_default();
-                return Err(unavailable(format!(
+                return Err(interrupted(format!(
                     "provider ended the session: {} {}",
                     e.status, e.detail
                 )));
@@ -350,7 +390,7 @@ impl HostSession {
             other => {
                 self.closed = true;
                 send_session_error(&mut self.stream, "protocol_violation", "unexpected frame");
-                return Err(unavailable(format!(
+                return Err(interrupted(format!(
                     "unexpected {other:?} on stream {} (flags {:#x})",
                     h.stream_id, h.flags
                 )));
@@ -358,7 +398,7 @@ impl HostSession {
         }
         let r = DispatchResult::decode(frame_body.as_slice()).map_err(|e| {
             self.closed = true;
-            unavailable(format!("DISPATCH_RESULT body: {e}"))
+            interrupted(format!("DISPATCH_RESULT body: {e}"))
         })?;
         if r.body_total != r.body.len() as u64 || proto::has_critical(&r.extensions) {
             self.closed = true;
@@ -367,8 +407,8 @@ impl HostSession {
                 "protocol_violation",
                 "bad DISPATCH_RESULT",
             );
-            return Err(unavailable(
-                "DISPATCH_RESULT body_total or extensions invalid",
+            return Err(interrupted(
+                "DISPATCH_RESULT body_total or extensions invalid".into(),
             ));
         }
         Ok(DispatchReply {
@@ -386,10 +426,7 @@ impl HostSession {
         .encode_to_vec();
         write_frame(&mut self.stream, FrameType::Shutdown, 0, 0, &body)
             .map_err(|e| unavailable(format!("SHUTDOWN: {e}")))?;
-        self.stream
-            .set_read_timeout(Some(grace.max(Duration::from_millis(1))))
-            .map_err(|e| unavailable(format!("socket: {e}")))?;
-        match read_frame(&mut self.stream, frame::HELLO_MAX) {
+        match read_frame_within(&self.stream, frame::HELLO_MAX, grace) {
             Err(ReadError::Eof) => Ok(()),
             Err(ReadError::Io(e)) => Err(unavailable(format!(
                 "provider did not close after SHUTDOWN: {e}"

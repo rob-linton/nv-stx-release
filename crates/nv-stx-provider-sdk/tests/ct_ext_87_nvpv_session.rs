@@ -20,7 +20,7 @@ use nv_stx_extension_api::provider_channel::host::{
     ChannelError, FamilyRef, HostSession, ProviderExpectation, Timeouts,
 };
 use nv_stx_extension_api::provider_channel::proto::{FamilyOffer, Hello};
-use nv_stx_extension_api::provider_channel::write_frame;
+use nv_stx_extension_api::provider_channel::{read_frame, write_frame};
 use nv_stx_provider_sdk::nvpv::{ProviderHello, ServeEnd, serve};
 use prost::Message;
 
@@ -302,6 +302,81 @@ fn ct_ext_87_protocol_violations_are_refused() {
     p.join().unwrap();
 }
 
+/// A session that breaks after the `DISPATCH` was written is `Interrupted`: the provider may have acted, so the
+/// effect is unknown. A refusal before anything is sent stays effect `none`.
+#[test]
+fn ct_ext_87_a_session_broken_after_dispatch_is_effect_unknown() {
+    let path = socket_path();
+    let p = raw_provider(path.clone(), |s| {
+        write_frame(s, FrameType::Hello, 0, 0, &hello_bytes(0)).unwrap();
+        let (ack, _) = read_frame(s, frame::HELLO_MAX).unwrap();
+        assert_eq!(ack.frame_type, FrameType::HelloAck);
+        let (d, _) = read_frame(s, frame::DEFAULT_MAX_BODY).unwrap();
+        assert_eq!(
+            d.frame_type,
+            FrameType::Dispatch,
+            "harness: the request arrived"
+        );
+        let _ = s.shutdown(std::net::Shutdown::Both);
+    });
+    let mut sess =
+        HostSession::connect(&path, &expectation(&[ECHO]), Timeouts::default()).expect("handshake");
+    let e = sess
+        .dispatch(0, METHOD_ECHO, b"x", Duration::from_secs(2))
+        .unwrap_err();
+    assert!(matches!(e, ChannelError::Interrupted(_)), "{e:?}");
+    assert!(e.effect_unknown());
+    assert_eq!(e.code_name(), "EXT_PROVIDER_UNAVAILABLE");
+    // paired: the next call is refused before anything is sent, so its effect is none
+    let e = sess
+        .dispatch(0, METHOD_ECHO, b"y", Duration::from_secs(1))
+        .unwrap_err();
+    assert!(matches!(e, ChannelError::Unavailable(_)), "{e:?}");
+    assert!(!e.effect_unknown());
+    p.join().unwrap();
+}
+
+/// The HELLO timeout bounds the whole frame, not each read: a provider that sends a valid HELLO one byte every
+/// 50 ms (about 4 s in all) never lets one read wait 400 ms, and must still fail at about 400 ms.
+#[test]
+fn ct_ext_87_a_trickling_provider_is_held_to_one_deadline() {
+    let mut frame_bytes = frame::encode_header(&frame::FrameHeader {
+        frame_type: FrameType::Hello,
+        flags: 0,
+        stream_id: 0,
+        body_len: u32::try_from(hello_bytes(0).len()).unwrap(),
+    })
+    .to_vec();
+    frame_bytes.extend_from_slice(&hello_bytes(0));
+    assert!(
+        frame_bytes.len() > 40,
+        "harness: the trickle outlasts the deadline"
+    );
+    let path = socket_path();
+    let p = raw_provider(path.clone(), move |s| {
+        use std::io::Write;
+        for b in &frame_bytes {
+            if s.write_all(&[*b]).is_err() {
+                return;
+            }
+            thread::sleep(Duration::from_millis(50));
+        }
+    });
+    let timeouts = Timeouts {
+        hello: Duration::from_millis(400),
+        shutdown: Duration::from_secs(1),
+    };
+    let start = Instant::now();
+    let e = HostSession::connect(&path, &expectation(&[ECHO]), timeouts).unwrap_err();
+    let took = start.elapsed();
+    assert!(matches!(e, ChannelError::Unavailable(_)), "{e:?}");
+    assert!(
+        took < Duration::from_millis(1500),
+        "the HELLO deadline held for {took:?}"
+    );
+    p.join().unwrap();
+}
+
 #[test]
 fn ct_ext_87_a_wrong_peer_account_and_a_missed_deadline() {
     // the host expects the provider to run as another account
@@ -326,6 +401,7 @@ fn ct_ext_87_a_wrong_peer_account_and_a_missed_deadline() {
         .dispatch(0, METHOD_SLEEP, b"slow", Duration::from_millis(200))
         .unwrap_err();
     assert_eq!(e, ChannelError::DeadlineExceeded);
+    assert!(e.effect_unknown(), "the provider may have acted");
     assert!(matches!(
         s.dispatch(0, METHOD_ECHO, b"after", Duration::from_secs(1)),
         Err(ChannelError::Unavailable(_))
