@@ -119,9 +119,19 @@ fn ct_id_66_construction_rules() {
         "dev-A",
         "development",
         "dev-a b",
+        "dev",
+        "dev-a-b",
+        "dev-abcdefghijklmnopq",
     ] {
         assert!(
             AdmissionSigners::new(td, [1; 16], vec![pt(1)]).is_err(),
+            "trust domain {td:?}"
+        );
+    }
+    // PRESERVE: the §3.12 ABNF's development domains, 1 and 16 characters
+    for td in ["dev-a", "dev-t1", "dev-abcdefghijklmnop"] {
+        assert!(
+            AdmissionSigners::new(td, [1; 16], vec![pt(1)]).is_ok(),
             "trust domain {td:?}"
         );
     }

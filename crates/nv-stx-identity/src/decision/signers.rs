@@ -25,8 +25,8 @@ use super::codec::{MAX_MEMBER_KEYS, MemberKey};
 pub const SIGNERS_FILE_CAP: usize = 4096;
 /// The only `version` value.
 pub const SIGNERS_FILE_VERSION: u64 = 1;
-/// Largest `trust_domain` text, in bytes.
-pub const MAX_TRUST_DOMAIN_LEN: usize = 64;
+/// Largest `<id>` of a `dev-<id>` trust domain (SEAM-13 §3.12 URI ABNF: `"dev-" 1*16( %x61-7A / DIGIT )`).
+pub const MAX_DEV_ID_LEN: usize = 16;
 
 /// The decoded file. Built only by [`decode_admission_signers`] or [`AdmissionSigners::new`], so every value has passed
 /// the rules above.
@@ -140,18 +140,17 @@ impl AdmissionSigners {
     }
 }
 
-/// `dev-<id>`: the decision codec's rule (`dev-` prefix, codec.rs), with a non-empty `<id>` of lowercase letters,
-/// digits and `-`, and the whole name at most [`MAX_TRUST_DOMAIN_LEN`] bytes.
+/// `dev-<id>` exactly as the §3.12 URI ABNF writes a development domain: `"dev-" 1*16( %x61-7A / DIGIT )`, so `<id>`
+/// is 1 to [`MAX_DEV_ID_LEN`] lowercase letters or digits (no `-`), and the name can appear in a SAN URI unchanged.
 fn check_trust_domain(td: &str) -> Result<(), SignersError> {
     // SEAM-13 INV-ID-56: the unsigned signers file is a development trust root only
     let Some(id) = td.strip_prefix("dev-") else {
         return Err(SignersError::ProductionTrustDomain);
     };
-    let ok = !id.is_empty()
-        && td.len() <= MAX_TRUST_DOMAIN_LEN
+    let ok = (1..=MAX_DEV_ID_LEN).contains(&id.len())
         && id
             .bytes()
-            .all(|b| b.is_ascii_lowercase() || b.is_ascii_digit() || b == b'-');
+            .all(|b| b.is_ascii_lowercase() || b.is_ascii_digit());
     if ok {
         Ok(())
     } else {

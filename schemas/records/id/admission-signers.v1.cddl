@@ -16,8 +16,9 @@ admission-signers = {
   4 => [ 1*16 signer ],                ; member_ids and keys distinct
 }
 
-; "dev-<id>": <id> non-empty, lowercase letters, digits and "-", the whole name at most 64 bytes; never "prod" (INV-ID-56)
-trust-domain = tstr .regexp "dev-[a-z0-9-]+"
+; "dev-<id>" exactly as the §3.12 URI ABNF writes a development domain: "dev-" 1*16( %x61-7A / DIGIT ), so <id> is 1 to
+; 16 lowercase letters or digits with no "-"; never "prod" (INV-ID-56)
+trust-domain = tstr .regexp "dev-[a-z0-9]{1,16}"
 
 signer = {
   1 => bstr .size 16,                  ; member_id (VerifierMemberId), not all zero
