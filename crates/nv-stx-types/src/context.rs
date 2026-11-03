@@ -1,6 +1,6 @@
 //! Request-context parts (SEAM-02 §3.13). This slice (0.10) has `BucketContext` and its `BucketEncryptionSummary`,
-//! the bucket view SEAM-03 §3.16 returns in `PolicyStateAnswer.bucket`; `RequestContext` and `ContextClaim` arrive
-//! later.
+//! the bucket view SEAM-03 §3.16 returns in `PolicyStateAnswer.bucket`; 0.16 adds `RequestContext`, 0.22
+//! `CapabilityBinding`, and 0.24 `ContextClaim`, the context's DM-CBE wire form (struct code `0x0202`).
 
 use crate::canon::{Cbe, Reader, Writer};
 use crate::error::DomainError;
@@ -137,8 +137,8 @@ impl Cbe for BucketContext {
 }
 
 // ---------------------------------------------------------------------------------------------------------------
-// The trusted RequestContext (SEAM-02 §3.13, 0.16). In-memory only in this slice: `ContextClaim` and the DM-CBE context
-// encoding arrive with the cross-process path (SEAM-08/16).
+// The trusted RequestContext (SEAM-02 §3.13, 0.16). It has no decoder: what crosses a process is its `ContextClaim`
+// (0.24, at the end of this file), which the receiving kernel re-validates and never converts.
 // ---------------------------------------------------------------------------------------------------------------
 
 use crate::canon::StructCode;
@@ -779,5 +779,350 @@ impl RequestContext {
         }
         self.object = Some(ObjectTarget::Resolved(r));
         Ok(self)
+    }
+
+    /// The context's wire form (SEAM-02 §3.13, 0.24): every field as a plain value except `deadline`, which is
+    /// process-local and never crosses the wire (the receiver uses the SEAM-08 envelope budget). Total.
+    pub fn to_claim(&self) -> ContextClaim {
+        ContextClaim {
+            request_id: self.request_id,
+            issuer: self.issuer,
+            scope: self.scope,
+            endpoint: self.endpoint,
+            profile: self.profile,
+            policy_generation: self.policy_generation,
+            storage_format: self.storage_format,
+            principal: self.principal,
+            operation: self.operation,
+            access: self.access,
+            bucket: self.bucket.clone(),
+            object: self.object.as_ref().map(ObjectTargetClaim::of),
+            authorized_range: self.authorized_range,
+            fencing: self.fencing,
+            admission: self.admission,
+            extensions: self.extensions.clone(),
+        }
+    }
+}
+
+// ---------------------------------------------------------------------------------------------------------------
+// ContextClaim (SEAM-02 §3.13, 0.24; D36 X6): the RequestContext as bytes, re-validated by the receiving kernel.
+// ---------------------------------------------------------------------------------------------------------------
+
+/// DM-CBE struct code of `ContextClaim v1` (SEAM-02 §3.16a).
+pub const CONTEXT_CLAIM_CODE: u16 = 0x0202;
+/// `claim_version`: the schema version in the struct header (SEAM-02 §3.13). Any other version is `UnsupportedSchema`.
+pub const CONTEXT_CLAIM_VERSION: u16 = 1;
+
+fn context_claim_code() -> StructCode {
+    // 0x0202 is a valid SEAM-02 struct code (high byte spells seam 2, low byte non-zero); the fallback is unreachable
+    StructCode::new(CONTEXT_CLAIM_CODE).unwrap_or_else(|_| unreachable_claim_code())
+}
+
+#[allow(
+    clippy::panic,
+    reason = "const-validated code: StructCode::new(0x0202) cannot fail"
+)]
+fn unreachable_claim_code() -> StructCode {
+    panic!("CONTEXT_CLAIM_CODE is a valid struct code")
+}
+
+impl Cbe for EndpointBinding {
+    /// `endpoint` (16) then `generation` u64; no struct header (§3.16, 0.24).
+    fn encode(&self, w: &mut Writer) {
+        self.endpoint.encode(w);
+        self.generation.encode(w);
+    }
+    fn decode(r: &mut Reader<'_>) -> Result<Self, DomainError> {
+        Ok(Self {
+            endpoint: EndpointId::decode(r)?,
+            generation: EndpointGeneration::decode(r)?,
+        })
+    }
+}
+
+// SEAM-02 INV-DM-42: one code per class, `0x0000` and unlisted codes refused (§3.16, 0.24)
+impl Cbe for AccessClass {
+    fn encode(&self, w: &mut Writer) {
+        w.u16(match self {
+            Self::Read => 0x0001,
+            Self::Write => 0x0002,
+            Self::Delete => 0x0003,
+            Self::List => 0x0004,
+            Self::Admin => 0x0005,
+            Self::LockControl => 0x0006,
+        });
+    }
+    fn decode(r: &mut Reader<'_>) -> Result<Self, DomainError> {
+        match r.u16()? {
+            0x0001 => Ok(Self::Read),
+            0x0002 => Ok(Self::Write),
+            0x0003 => Ok(Self::Delete),
+            0x0004 => Ok(Self::List),
+            0x0005 => Ok(Self::Admin),
+            0x0006 => Ok(Self::LockControl),
+            _ => Err(DomainError::MalformedEncoding),
+        }
+    }
+}
+
+impl Cbe for FencingRef {
+    /// `namespace_epoch` u64, `writer` as `Option<WriterFenceRef>`, `placement` as `Option<PlacementGeneration>`; no
+    /// struct header (§3.16, 0.24).
+    fn encode(&self, w: &mut Writer) {
+        self.namespace_epoch.encode(w);
+        w.option(self.writer.as_ref());
+        w.option(self.placement.as_ref());
+    }
+    fn decode(r: &mut Reader<'_>) -> Result<Self, DomainError> {
+        Ok(Self {
+            namespace_epoch: NamespaceEpoch::decode(r)?,
+            writer: r.option()?,
+            placement: r.option()?,
+        })
+    }
+}
+
+/// A [`ResolvedVersion`] as decoded from bytes (SEAM-02 §3.13, 0.24): the same values, plain. It names a version; it
+/// is not one. The receiving kernel resolves again and never converts this into a `ResolvedVersion` (INV-DM-32).
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct ResolvedVersionClaim {
+    /// The exact object.
+    pub object: ObjectIdentity,
+    /// The internal generation.
+    pub generation: InternalGenerationId,
+    /// The version sequence.
+    pub seq: crate::version::VersionSeq,
+    /// The public version ID.
+    pub public: crate::version::PublicVersionId,
+    /// Object or delete marker.
+    pub kind: crate::version::VersionKind,
+    /// The manifest (an object version only).
+    pub manifest: Option<crate::id::ManifestId>,
+    /// The logical length (an object version only).
+    pub logical_length: Option<crate::handle::LogicalLength>,
+}
+
+impl ResolvedVersionClaim {
+    /// The plain values of a resolved version.
+    pub fn of(r: &ResolvedVersion) -> Self {
+        Self {
+            object: r.identity().object().clone(),
+            generation: r.identity().generation(),
+            seq: r.seq(),
+            public: *r.public(),
+            kind: r.kind(),
+            manifest: r.manifest(),
+            logical_length: r.logical_length(),
+        }
+    }
+}
+
+impl Cbe for ResolvedVersionClaim {
+    /// `object`, `generation` (16), `seq`, `public`, `kind`, `manifest` and `logical_length` as options; no struct
+    /// header (§3.16, 0.24).
+    fn encode(&self, w: &mut Writer) {
+        self.object.encode(w);
+        self.generation.encode(w);
+        self.seq.encode(w);
+        self.public.encode(w);
+        self.kind.encode(w);
+        w.option(self.manifest.as_ref());
+        w.option(self.logical_length.as_ref());
+    }
+    fn decode(r: &mut Reader<'_>) -> Result<Self, DomainError> {
+        let c = Self {
+            object: ObjectIdentity::decode(r)?,
+            generation: InternalGenerationId::decode(r)?,
+            seq: crate::version::VersionSeq::decode(r)?,
+            public: crate::version::PublicVersionId::decode(r)?,
+            kind: crate::version::VersionKind::decode(r)?,
+            manifest: r.option()?,
+            logical_length: r.option()?,
+        };
+        // SEAM-02 INV-DM-42: the rule ResolvedVersion::new enforces holds for its bytes too (a delete marker has
+        // neither manifest nor length, an object version both)
+        let consistent = match c.kind {
+            crate::version::VersionKind::DeleteMarker => {
+                c.manifest.is_none() && c.logical_length.is_none()
+            }
+            crate::version::VersionKind::Object => {
+                c.manifest.is_some() && c.logical_length.is_some()
+            }
+        };
+        if consistent {
+            Ok(c)
+        } else {
+            Err(DomainError::MalformedEncoding)
+        }
+    }
+}
+
+/// An [`ObjectTarget`] as decoded from bytes (SEAM-02 §3.13, 0.24).
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub enum ObjectTargetClaim {
+    /// The exact key and the version selector from the request (variant code `0x0001`).
+    Unresolved {
+        /// The exact key.
+        key: ObjectKey,
+        /// The version selector.
+        selector: PublicVersionSelector,
+    },
+    /// One resolved version, as plain values (variant code `0x0002`).
+    Resolved(ResolvedVersionClaim),
+}
+
+impl ObjectTargetClaim {
+    /// The plain values of a context's object target.
+    pub fn of(t: &ObjectTarget) -> Self {
+        match t {
+            ObjectTarget::Unresolved { key, selector } => Self::Unresolved {
+                key: key.clone(),
+                selector: *selector,
+            },
+            ObjectTarget::Resolved(r) => Self::Resolved(ResolvedVersionClaim::of(r)),
+        }
+    }
+}
+
+// SEAM-02 INV-DM-42: one encoding per value; unlisted variant codes are refused (§3.16, 0.24)
+impl Cbe for ObjectTargetClaim {
+    fn encode(&self, w: &mut Writer) {
+        match self {
+            Self::Unresolved { key, selector } => {
+                w.u16(0x0001);
+                key.encode(w);
+                selector.encode(w);
+            }
+            Self::Resolved(r) => {
+                w.u16(0x0002);
+                r.encode(w);
+            }
+        }
+    }
+    fn decode(r: &mut Reader<'_>) -> Result<Self, DomainError> {
+        match r.u16()? {
+            0x0001 => Ok(Self::Unresolved {
+                key: ObjectKey::decode(r)?,
+                selector: PublicVersionSelector::decode(r)?,
+            }),
+            0x0002 => Ok(Self::Resolved(ResolvedVersionClaim::decode(r)?)),
+            _ => Err(DomainError::MalformedEncoding),
+        }
+    }
+}
+
+/// The wire form of a [`RequestContext`] (SEAM-02 §3.13, 0.24): its fields as public plain values, without `deadline`.
+/// A claim authorizes nothing by itself. The receiving kernel re-validates it (`revalidate`: the peer is the issuer
+/// and admitted, every generation and the epoch are current) and only then mints a fresh local context; nothing
+/// converts a claim into a context (INV-DM-32). It holds no secret, key material, plaintext, ACL grant or RDMA
+/// descriptor (INV-DM-37).
+///
+/// It is a DM-CBE value: decoded only as a claim, and re-encoded byte for byte (CT-DM-13):
+/// ```
+/// use nv_stx_types::Cbe;
+/// use nv_stx_types::context::ContextClaim;
+/// fn round_trip(bytes: &[u8]) -> Option<Vec<u8>> {
+///     ContextClaim::from_cbe_slice(bytes).ok().map(|c| c.to_cbe_vec())
+/// }
+/// assert!(round_trip(&[]).is_none()); // empty bytes are no claim
+/// ```
+///
+/// No conversion exists (CT-DM-13, INV-DM-32):
+/// ```compile_fail
+/// use nv_stx_types::context::{ContextClaim, RequestContext};
+/// fn convert(c: ContextClaim) -> RequestContext { RequestContext::try_from(c).unwrap() }
+/// ```
+/// ```compile_fail
+/// use nv_stx_types::context::{ContextClaim, RequestContext};
+/// fn convert(c: ContextClaim) -> RequestContext { c.into() }
+/// ```
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct ContextClaim {
+    /// The request.
+    pub request_id: RequestId,
+    /// Who minted the context (node and role); `revalidate` checks it equals the authenticated peer.
+    pub issuer: ServiceInstanceRef,
+    /// Tenant and namespace.
+    pub scope: NamespaceScope,
+    /// The endpoint the request arrived on.
+    pub endpoint: Option<EndpointBinding>,
+    /// The namespace profile.
+    pub profile: NamespaceProfileRef,
+    /// The policy generation.
+    pub policy_generation: PolicyGeneration,
+    /// The storage format version (SEAM-04's value, carried unchanged).
+    pub storage_format: StorageFormatVersion,
+    /// The authenticated principal.
+    pub principal: PrincipalContext,
+    /// The operation.
+    pub operation: OperationCode,
+    /// The access class.
+    pub access: AccessClass,
+    /// The bucket, for bucket-scoped operations.
+    pub bucket: Option<BucketContext>,
+    /// The object, for object-scoped operations.
+    pub object: Option<ObjectTargetClaim>,
+    /// The authorized range, when ranged.
+    pub authorized_range: Option<ByteRange>,
+    /// Fencing references.
+    pub fencing: FencingRef,
+    /// The issuing service's admission.
+    pub admission: AdmissionRef,
+    /// The extension context (no entries in this version).
+    pub extensions: ExtensionContext,
+}
+
+impl Cbe for ContextClaim {
+    /// Struct code `0x0202`, version 1 (`claim_version`), then the 16 fields in `RequestContext` order (§3.16, 0.24).
+    /// Decode exactly one claim with [`Cbe::from_cbe_slice`], which refuses a trailing byte. Refusals:
+    /// `UnsupportedSchema` for a `claim_version` other than 1, `ScopeMismatch` for an object without a bucket, and
+    /// otherwise each field decoder's own (an unlisted code, an extension entry or truncation is `MalformedEncoding`).
+    fn encode(&self, w: &mut Writer) {
+        w.struct_header(context_claim_code(), CONTEXT_CLAIM_VERSION);
+        self.request_id.encode(w);
+        self.issuer.encode(w);
+        self.scope.encode(w);
+        w.option(self.endpoint.as_ref());
+        self.profile.encode(w);
+        self.policy_generation.encode(w);
+        w.u16(self.storage_format.0);
+        self.principal.encode(w);
+        self.operation.encode(w);
+        self.access.encode(w);
+        w.option(self.bucket.as_ref());
+        w.option(self.object.as_ref());
+        w.option(self.authorized_range.as_ref());
+        self.fencing.encode(w);
+        self.admission.encode(w);
+        self.extensions.encode(w);
+    }
+    fn decode(r: &mut Reader<'_>) -> Result<Self, DomainError> {
+        if r.struct_header(context_claim_code())? != CONTEXT_CLAIM_VERSION {
+            return Err(DomainError::UnsupportedSchema);
+        }
+        let c = Self {
+            request_id: RequestId::decode(r)?,
+            issuer: ServiceInstanceRef::decode(r)?,
+            scope: NamespaceScope::decode(r)?,
+            endpoint: r.option()?,
+            profile: NamespaceProfileRef::decode(r)?,
+            policy_generation: PolicyGeneration::decode(r)?,
+            storage_format: StorageFormatVersion(r.u16()?),
+            principal: PrincipalContext::decode(r)?,
+            operation: OperationCode::decode(r)?,
+            access: AccessClass::decode(r)?,
+            bucket: r.option()?,
+            object: r.option()?,
+            authorized_range: r.option()?,
+            fencing: FencingRef::decode(r)?,
+            admission: AdmissionRef::decode(r)?,
+            extensions: ExtensionContext::decode(r)?,
+        };
+        // SEAM-02 INV-DM-18: the rule RequestContext::mint applies, an object needs a bucket
+        if c.object.is_some() && c.bucket.is_none() {
+            return Err(DomainError::ScopeMismatch);
+        }
+        Ok(c)
     }
 }

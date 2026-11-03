@@ -80,6 +80,89 @@ pub struct CredentialRef {
     pub generation: CredentialGeneration,
 }
 
+// SEAM-02 INV-DM-42: one encoding per value; `0x0000` and every unlisted code are refused, never mapped (§3.16, 0.24)
+impl Cbe for PrincipalKind {
+    fn encode(&self, w: &mut Writer) {
+        w.u16(match self {
+            Self::LocalUser => 0x0001,
+            Self::ServiceAccount => 0x0002,
+            Self::MappedExternal => 0x0003,
+            Self::ServiceIdentity => 0x0004,
+            Self::NodeMaintenance => 0x0005,
+        });
+    }
+    fn decode(r: &mut Reader<'_>) -> Result<Self, DomainError> {
+        match r.u16()? {
+            0x0001 => Ok(Self::LocalUser),
+            0x0002 => Ok(Self::ServiceAccount),
+            0x0003 => Ok(Self::MappedExternal),
+            0x0004 => Ok(Self::ServiceIdentity),
+            0x0005 => Ok(Self::NodeMaintenance),
+            _ => Err(DomainError::MalformedEncoding),
+        }
+    }
+}
+
+// SEAM-02 INV-DM-30: a home is the system or one tenant; there is no code for a namespace (§3.16, 0.24)
+impl Cbe for PrincipalHome {
+    fn encode(&self, w: &mut Writer) {
+        match self {
+            Self::System => w.u16(0x0001),
+            Self::Tenant(t) => {
+                w.u16(0x0002);
+                t.encode(w);
+            }
+        }
+    }
+    fn decode(r: &mut Reader<'_>) -> Result<Self, DomainError> {
+        match r.u16()? {
+            0x0001 => Ok(Self::System),
+            0x0002 => Ok(Self::Tenant(TenantId::decode(r)?)),
+            _ => Err(DomainError::MalformedEncoding),
+        }
+    }
+}
+
+// SEAM-02 INV-DM-42: the §3.6 wire value, then that scope's ID (§3.16, 0.24)
+impl Cbe for AuthorityScope {
+    fn encode(&self, w: &mut Writer) {
+        w.u16(self.wire_value());
+        match self {
+            Self::Node(id) => id.encode(w),
+            Self::Cluster(id) => id.encode(w),
+            Self::Console(id) => id.encode(w),
+        }
+    }
+    fn decode(r: &mut Reader<'_>) -> Result<Self, DomainError> {
+        match r.u16()? {
+            1 => Ok(Self::Node(NodeId::decode(r)?)),
+            2 => Ok(Self::Cluster(ClusterId::decode(r)?)),
+            3 => Ok(Self::Console(ConsoleId::decode(r)?)),
+            _ => Err(DomainError::MalformedEncoding),
+        }
+    }
+}
+
+impl Cbe for PrincipalContext {
+    /// `principal` (16), `kind`, `home`, `credential` (24), `authority`; no struct header (§3.16, 0.24).
+    fn encode(&self, w: &mut Writer) {
+        self.principal.encode(w);
+        self.kind.encode(w);
+        self.home.encode(w);
+        self.credential.encode(w);
+        self.authority.encode(w);
+    }
+    fn decode(r: &mut Reader<'_>) -> Result<Self, DomainError> {
+        Ok(Self {
+            principal: PrincipalId::decode(r)?,
+            kind: PrincipalKind::decode(r)?,
+            home: PrincipalHome::decode(r)?,
+            credential: CredentialRef::decode(r)?,
+            authority: AuthorityScope::decode(r)?,
+        })
+    }
+}
+
 impl Cbe for CredentialRef {
     fn encode(&self, w: &mut Writer) {
         self.id.encode(w);
