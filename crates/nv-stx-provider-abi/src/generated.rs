@@ -570,7 +570,7 @@ extern "C" fn tr_submit<P: CAbiProvider>(
         let (Some(ins), Some(outs)) = (descriptors(input, n_in), descriptors(output, n_out)) else {
             return NVSTX_E_INVALID_ARGUMENT;
         };
-        // SEAM-16 0.20 §3.19.4: the dispatch path allocates nothing per batch. The slice tables live on this call's
+        // Rule (SEAM-16 0.20 §3.19.4): the dispatch path allocates nothing per batch. The slice tables live on this call's
         // stack, bounded by MAX_BUFS (checked above), and only the first n slots are written: initializing all 2 x 1024
         // slots (32 KiB) cost about 1 µs per batch in the CT-EXT-46 harness, more than the two Vecs it replaced
         let mut in_tab = [const { MaybeUninit::<&[u8]>::uninit() }; MAX_BUFS as usize];
