@@ -285,7 +285,7 @@ fn the_bed_build_takes_paths_and_checks_the_key_files() {
     ));
 }
 
-// SEAM-08 INV-RPC-19: the private-key rule, pure, both halves, in every environment (the aarch64 ci leg's red of
+// SEAM-13 INV-ID-14: the private-key rule, pure, both halves, in every environment (the aarch64 ci leg's red of
 // 3 November 2026: its unmapped namespace read root's key as owned by us)
 #[cfg(feature = "bed-file-identity")]
 #[test]
@@ -351,7 +351,7 @@ fn key_file_rules_hold_in_every_environment() {
     );
 }
 
-// SEAM-08 INV-RPC-19: the real uid view on a valid bed table: accepted where this process's uid is mapped, refused
+// SEAM-13 INV-ID-14: the real uid view on a valid bed table: accepted where this process's uid is mapped, refused
 // (fail closed) where it is not; the oracle is /proc/self/uid_map, not the product's view
 #[cfg(feature = "bed-file-identity")]
 #[test]

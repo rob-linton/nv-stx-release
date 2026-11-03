@@ -188,7 +188,7 @@ pub(crate) fn check_key_facts(
     if f.mode & 0o077 != 0 {
         return Err(field(key, "must be mode 0600 or tighter"));
     }
-    // SEAM-08 INV-RPC-19: a key another user controls is never accepted, and one whose owner cannot be told apart from
+    // SEAM-13 INV-ID-14: a key another user controls is never accepted, and one whose owner cannot be told apart from
     // ours is not either
     if me == overflow {
         return Err(field(
