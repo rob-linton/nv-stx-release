@@ -736,8 +736,14 @@ mod policy_state {
     }
 
     impl GuardStandIns for Stand {
-        fn credential_generation(&self, s: &NamespaceScope, akid: &[u8]) -> Option<NonZeroU64> {
-            (*s == ns(NS_A) && akid == AKID.as_bytes()).then(|| NonZeroU64::new(3).unwrap())
+        fn credential_generation(
+            &self,
+            s: &NamespaceScope,
+            c: &CredentialId,
+            akid: &[u8],
+        ) -> Option<NonZeroU64> {
+            (*s == ns(NS_A) && c.as_bytes() == &[0x43; 16] && akid == AKID.as_bytes())
+                .then(|| NonZeroU64::new(3).unwrap())
         }
         fn principal_mirror(&self, s: &NamespaceScope, p: &PrincipalId) -> Option<NonZeroU64> {
             (*s == ns(NS_A) && p.as_bytes() == &[0x0F; 16]).then(|| NonZeroU64::new(9).unwrap())
@@ -902,7 +908,7 @@ mod policy_state {
             vec![(PolicyGuardKey::NsPolicy { stripe: 1 }, present(6))],
             "B's own stripe"
         );
-        // A's guard for A's bucket, asked through B's endpoint, is absent there and fails closed
+        // A's guard for A's bucket, asked through B's endpoint, has no record there: the uniform concealed refusal (i)
         let r = req(
             0x46,
             1,
@@ -913,7 +919,7 @@ mod policy_state {
         );
         assert_eq!(
             call(&adapter_both(), &m, &st, &lb(), &r),
-            Err(nv_stx_errors::md::MD_VALUE_MALFORMED)
+            Err(nv_stx_errors::md::MD_GUARD_KEY_UNKNOWN)
         );
         // PRESERVE pair: A's own endpoint gets it
         let r = req(
@@ -1041,15 +1047,8 @@ mod policy_state {
             call(&a, &m, &st, &lb(), &r),
             Err(nv_stx_errors::md::MD_OWNERSHIP_MISMATCH)
         );
-        // an unknown credential (no 0x45 row) and a missing mirror: kinds that exist by construction, absent
+        // (ii) a structural key with no record (the tenant mirror is created with the namespace) stays malformed state
         let m = seeded();
-        let unknown = PolicyGuardKey::Credential {
-            credential: CredentialId::from_bytes([0x44; 16]).unwrap(),
-        };
-        assert_eq!(
-            call(&a, &m, &st, &lb(), &req(0x45, 7, vec![unknown], None)),
-            Err(md)
-        );
         let r = req(0x45, 7, vec![PolicyGuardKey::TenantMirror], None);
         assert_eq!(call(&a, &m, &Stand { tenant: false }, &lb(), &r), Err(md));
         // PRESERVE pair: with the stand-in present the same request answers
@@ -1057,6 +1056,118 @@ mod policy_state {
             call(&a, &m, &st, &lb(), &r).unwrap().guards,
             vec![(PolicyGuardKey::TenantMirror, present(2))]
         );
+    }
+
+    /// nv-stx's owner ruling on #535 (F1): a caller-named ID with no record is (i), the one concealed refusal
+    /// `MD_GUARD_KEY_UNKNOWN` (`stale_generation`, refresh once), identical for an invented, a deleted and a foreign ID,
+    /// and never an error-level log; a present record that fails decode or the owner check stays (ii).
+    #[test]
+    fn a_caller_named_id_with_no_record_is_one_concealed_refusal() {
+        let _g = callsite_lock();
+        let st = Stand { tenant: true };
+        let a = adapter_both();
+        let unknown = nv_stx_errors::md::MD_GUARD_KEY_UNKNOWN;
+        let cred = |b: u8| PolicyGuardKey::Credential {
+            credential: CredentialId::from_bytes([b; 16]).unwrap(),
+        };
+        let log = Arc::new(ErrorLog::default());
+        let (invented, deleted, foreign, mirror, b_bucket, stale_index) =
+            tracing::subscriber::with_default(log.clone(), || {
+                tracing::callsite::rebuild_interest_cache();
+                let m = seeded();
+                // invented: no 0x45 row has ever existed for this ID
+                let invented = call(&a, &m, &st, &lb(), &req(0x45, 7, vec![cred(0x44)], None));
+                // deleted: credential 0x43's index row removed (a delete between LookupCredential and this read)
+                let mut gone = seeded();
+                gone.map.remove(
+                    &S3CredentialByIdKey {
+                        credential: CredentialId::from_bytes([0x43; 16]).unwrap(),
+                    }
+                    .encode_in(&ns(NS_A))
+                    .unwrap(),
+                );
+                let deleted = call(&a, &gone, &st, &lb(), &req(0x45, 7, vec![cred(0x43)], None));
+                // foreign: A's credential asked through B's endpoint
+                let foreign = call(&a, &m, &st, &lb(), &req(0x46, 1, vec![cred(0x43)], None));
+                // a principal whose mirror is absent (not a member of this namespace)
+                let other = PolicyGuardKey::PrincipalMirror {
+                    principal: PrincipalId::from_bytes([0x0E; 16]).unwrap(),
+                };
+                let mirror = call(&a, &m, &st, &lb(), &req(0x45, 7, vec![other], None));
+                // a bucket ID of another namespace asked through A's endpoint
+                let b_bucket = call(
+                    &a,
+                    &m,
+                    &st,
+                    &lb(),
+                    &req(
+                        0x45,
+                        7,
+                        vec![PolicyGuardKey::BucketPolicy {
+                            bucket: bucket(0x77),
+                        }],
+                        None,
+                    ),
+                );
+                // advisory 2: a stale 0x45 row for credential 0x44 that names 0x43's access key never answers with
+                // 0x43's generation
+                let mut stale = seeded();
+                stale.put(
+                    ns(NS_A),
+                    S3CredentialByIdKey {
+                        credential: CredentialId::from_bytes([0x44; 16]).unwrap(),
+                    }
+                    .encode_in(&ns(NS_A))
+                    .unwrap(),
+                    &S3CredentialById {
+                        access_key_id: AKID.as_bytes().to_vec(),
+                    },
+                );
+                let stale_index = call(
+                    &a,
+                    &stale,
+                    &st,
+                    &lb(),
+                    &req(0x45, 7, vec![cred(0x44)], None),
+                );
+                (invented, deleted, foreign, mirror, b_bucket, stale_index)
+            });
+        for (what, got) in [
+            ("invented", invented),
+            ("deleted", deleted),
+            ("foreign", foreign),
+            ("mirror", mirror),
+            ("other namespace's bucket", b_bucket),
+            ("stale index row", stale_index),
+        ] {
+            assert_eq!(got, Err(unknown), "{what}");
+        }
+        assert!(
+            log.0.lock().unwrap().is_empty(),
+            "(i) is never an error-level record: {:?}",
+            log.0.lock().unwrap()
+        );
+        // PRESERVE pair: the real credential and bucket answer
+        let m = seeded();
+        let ok = call(
+            &a,
+            &m,
+            &st,
+            &lb(),
+            &req(
+                0x45,
+                7,
+                vec![
+                    cred(0x43),
+                    PolicyGuardKey::BucketPolicy {
+                        bucket: bucket(PHOTOS),
+                    },
+                ],
+                None,
+            ),
+        )
+        .unwrap();
+        assert_eq!(ok.guards.len(), 2);
     }
 
     #[test]

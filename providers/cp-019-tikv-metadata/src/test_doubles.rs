@@ -177,12 +177,18 @@ impl GuardStandIns for &LbAdapterFixture {
     fn credential_generation(
         &self,
         scope: &NamespaceScope,
+        credential: &CredentialId,
         access_key_id: &[u8],
     ) -> Option<NonZeroU64> {
-        // the same records LookupCredential serves: one source for the credential's generation
+        // the same records LookupCredential serves: one source for the credential's generation, matched on both the
+        // credential ID and the access key ID (nv-stx review of #535, advisory 2)
         self.records
             .iter()
-            .find(|r| r.scope == *scope && r.access_key_id.as_bytes() == access_key_id)
+            .find(|r| {
+                r.scope == *scope
+                    && r.credential_id == *credential
+                    && r.access_key_id.as_bytes() == access_key_id
+            })
             .and_then(|r| NonZeroU64::new(r.credential_generation.get()))
     }
     fn principal_mirror(

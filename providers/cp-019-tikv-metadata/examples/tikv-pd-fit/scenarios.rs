@@ -19,7 +19,8 @@
 //!   (PRESERVE); namespace B finds neither key (DENY); the same entry under another record's key is refused (R9).
 //! - S9 (SEAM-03 0.17, D12 part 3b): the LB adapter's `ReadPolicyState` over a real TiKV snapshot. A's endpoint gets
 //!   every guard kind and its bucket with the policy document (PRESERVE); B's endpoint asking for the same name gets the
-//!   concealed answer while its own stripe answers, and B asking for A's bucket guard fails closed (DENY).
+//!   concealed answer while its own stripe answers, and B asking for A's bucket guard gets the concealed refusal
+//!   `MD_GUARD_KEY_UNKNOWN` (DENY).
 
 use core::num::NonZeroU64;
 use std::time::{Duration, Instant};
@@ -747,12 +748,19 @@ impl ServiceAssignments for S9Assigned {
 /// tenant mirror at 2, all in namespace A only.
 struct S9StandIns {
     a: NamespaceScope,
+    credential: CredentialId,
     akid: Vec<u8>,
 }
 
 impl GuardStandIns for S9StandIns {
-    fn credential_generation(&self, s: &NamespaceScope, akid: &[u8]) -> Option<NonZeroU64> {
-        (*s == self.a && akid == self.akid.as_slice()).then_some(NonZeroU64::MIN.saturating_add(2))
+    fn credential_generation(
+        &self,
+        s: &NamespaceScope,
+        c: &CredentialId,
+        akid: &[u8],
+    ) -> Option<NonZeroU64> {
+        (*s == self.a && *c == self.credential && akid == self.akid.as_slice())
+            .then_some(NonZeroU64::MIN.saturating_add(2))
     }
     fn principal_mirror(&self, s: &NamespaceScope, p: &PrincipalId) -> Option<NonZeroU64> {
         (*s == self.a && p.as_bytes() == &[0x0F; 16]).then_some(NonZeroU64::MIN.saturating_add(8))
@@ -766,7 +774,7 @@ impl GuardStandIns for S9StandIns {
 /// record, all S bucket stripes at 7, the document, the credential's `0x45` row, namespace stripe 0 at 4). Then:
 /// - PRESERVE: A's endpoint gets every guard and the bucket with its policy document, exactly;
 /// - DENY: B's endpoint asking for the same name gets the concealed `(None, None)`, and B asking for A's bucket guard
-///   fails closed (`MD_VALUE_MALFORMED`), so nothing of A crosses to B.
+///   gets the concealed refusal `MD_GUARD_KEY_UNKNOWN`, so nothing of A crosses to B.
 async fn s9_read_policy_state(auth: &TikvAuthority, raw: &TransactionClient) -> Result<(), String> {
     let (a, b) = (ns_scope(1, 2)?, ns_scope(1, 3)?);
     let bucket = ids(BucketId::from_bytes(run_bytes(0xB9)?), "bucket")?;
@@ -877,7 +885,11 @@ async fn s9_read_policy_state(auth: &TikvAuthority, raw: &TransactionClient) -> 
     .await?;
 
     let adapter = LbAdapter::new(S9Endpoints { a, b }, S9Assigned, ());
-    let stand = S9StandIns { a, akid };
+    let stand = S9StandIns {
+        a,
+        credential: cred,
+        akid,
+    };
     let peer = ServiceInstanceRef {
         node: ids(NodeId::from_bytes([0x4C; 16]), "node")?,
         role: ServiceRole::Lb,
@@ -977,7 +989,8 @@ async fn s9_read_policy_state(auth: &TikvAuthority, raw: &TransactionClient) -> 
     )?)
     .await?
     {
-        Err(c) if c == md::MD_VALUE_MALFORMED => Ok(()),
+        // (i) of nv-stx's ruling on #535: a caller-named ID with no record in B is the one concealed refusal
+        Err(c) if c == md::MD_GUARD_KEY_UNKNOWN => Ok(()),
         other => Err(format!("B read A's bucket guard: {other:?}")),
     }
 }

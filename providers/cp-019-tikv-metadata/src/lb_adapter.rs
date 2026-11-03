@@ -34,7 +34,7 @@ use nv_stx_metadata::records::policy_state::{
 };
 use nv_stx_metadata::records::publication::PolicyStripe;
 use nv_stx_types::generation::EndpointGeneration;
-use nv_stx_types::id::{BucketId, EndpointId, PrincipalId};
+use nv_stx_types::id::{BucketId, CredentialId, EndpointId, PrincipalId};
 use nv_stx_types::{
     BucketContext, NamespaceScope, PolicyGuardKey, ServiceInstanceRef, ServiceRole,
 };
@@ -89,10 +89,13 @@ pub trait PolicyStateStore: Send + Sync {
 // SEAM-03 INV-MD-61 OD-MD-29: a skeleton port; its only implementation is the sealed test-doubles fixture until the
 // owners' records land (SEAM-14 S3Credential 0x08, the OD-MD-24 principal and tenant mirrors)
 pub trait GuardStandIns: Send + Sync {
-    /// The `credential_generation` of the namespace's credential with this access key ID.
+    /// The `credential_generation` of the namespace's credential `credential` whose access key ID is
+    /// `access_key_id`; `None` unless both match one credential (a stale `0x45` row never answers with another
+    /// credential's generation).
     fn credential_generation(
         &self,
         scope: &NamespaceScope,
+        credential: &CredentialId,
         access_key_id: &[u8],
     ) -> Option<NonZeroU64>;
     /// The namespace mirror of a principal's state generation.
@@ -302,7 +305,12 @@ impl<E: EndpointDirectory, S: ServiceAssignments, C> LbAdapter<E, S, C> {
         let answer = match read {
             Ok(a) => a,
             Err(e) => {
-                if e.code() == md::MD_VALUE_MALFORMED || e.code() == md::MD_OWNERSHIP_MISMATCH {
+                if e.code() == md::MD_GUARD_KEY_UNKNOWN {
+                    // (i): an ordinary race or a caller's stale view, never an alarm
+                    tracing::debug!(endpoint = ?req.endpoint, "md.lb_adapter: requested guard has no record");
+                } else if e.code() == md::MD_VALUE_MALFORMED
+                    || e.code() == md::MD_OWNERSHIP_MISMATCH
+                {
                     // an integrity failure names the endpoint and the code only: never a name, key or document
                     tracing::error!(
                         endpoint = ?req.endpoint,
@@ -349,28 +357,35 @@ async fn read_guard<P: PolicySnapshot, G: GuardStandIns>(
         scope: scope_kind,
         stripe,
     };
+    // SEAM-03 INV-MD-34: (0.17, nv-stx owner ruling of 3 November 2026) a key that names a caller-chosen ID and has no
+    // record in this namespace is a uniform concealed refusal (the same for a foreign, deleted or invented ID), never
+    // corruption and never an answer; a structural key with no record stays malformed state (check_against)
+    let named =
+        |found: Option<NonZeroU64>| found.map(GuardRead::Present).ok_or_else(guard_key_unknown);
     Ok(match key {
         PolicyGuardKey::NsPolicy { stripe: s } => {
             stripe_read(snap, scope, stripe(StripeScope::Namespace, *s)).await?
         }
         // SEAM-03 OD-MD-30: a bucket's one logical generation, read at stripe 0 (all S stripes carry it, §3.8)
         PolicyGuardKey::BucketPolicy { bucket } => {
-            stripe_read(snap, scope, stripe(StripeScope::Bucket(*bucket), 0)).await?
+            named(stripe_generation(snap, scope, stripe(StripeScope::Bucket(*bucket), 0)).await?)?
         }
         PolicyGuardKey::Credential { credential } => {
             let index = S3CredentialByIdKey {
                 credential: *credential,
             }
             .encode_in(scope)?;
-            match read_record::<S3CredentialById, _>(snap, index).await? {
-                // SEAM-03 OD-MD-29: the 0x08 generation comes from the stand-in until SEAM-14's body lands
-                Some(i) => present(stand_ins.credential_generation(scope, &i.access_key_id)),
-                None => GuardRead::Absent,
-            }
+            let generation = match read_record::<S3CredentialById, _>(snap, index).await? {
+                // SEAM-03 OD-MD-29: the 0x08 generation comes from the stand-in until SEAM-14's body lands; it must be
+                // this credential's, so a stale index row never answers with another credential's generation
+                Some(i) => stand_ins.credential_generation(scope, credential, &i.access_key_id),
+                None => None,
+            };
+            named(generation)?
         }
         // SEAM-03 OD-MD-29: the OD-MD-24 mirrors have no record yet (XO ruling, 3 November 2026: served by the fixture)
         PolicyGuardKey::PrincipalMirror { principal } => {
-            present(stand_ins.principal_mirror(scope, principal))
+            named(stand_ins.principal_mirror(scope, principal))?
         }
         PolicyGuardKey::TenantMirror => present(stand_ins.tenant_mirror(scope)),
         // refused by the shape check before any read; never answered
@@ -378,17 +393,29 @@ async fn read_guard<P: PolicySnapshot, G: GuardStandIns>(
     })
 }
 
+async fn stripe_generation<P: PolicySnapshot>(
+    snap: &mut P,
+    scope: &NamespaceScope,
+    key: PolicyStripeKey,
+) -> Result<Option<NonZeroU64>, MdError> {
+    let k = key.encode_in(scope)?;
+    Ok(read_record::<PolicyStripe, _>(snap, k)
+        .await?
+        .and_then(|s| NonZeroU64::new(s.policy_generation)))
+}
+
 async fn stripe_read<P: PolicySnapshot>(
     snap: &mut P,
     scope: &NamespaceScope,
     key: PolicyStripeKey,
 ) -> Result<GuardRead, MdError> {
-    let k = key.encode_in(scope)?;
-    Ok(present(
-        read_record::<PolicyStripe, _>(snap, k)
-            .await?
-            .and_then(|s| NonZeroU64::new(s.policy_generation)),
-    ))
+    Ok(present(stripe_generation(snap, scope, key).await?))
+}
+
+/// (i) of the owner ruling: the one concealed refusal for a caller-named ID with no record (a refresh-class kind; the
+/// lb refreshes and retries once).
+fn guard_key_unknown() -> NvStxError {
+    error(md::MD_GUARD_KEY_UNKNOWN)
 }
 
 /// The named bucket's context and policy state, or the concealed `(None, None)` when the name is not a bucket of the
