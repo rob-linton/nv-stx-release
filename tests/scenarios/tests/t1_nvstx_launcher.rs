@@ -566,7 +566,8 @@ fn precheck_accepts_this_launcher_with_a_matching_release_record() {
 ///   - an lb that never sends READY;
 ///   - no storage binary;
 ///   - a foreign-target build with no host build;
-///   - a host build of another revision.
+///   - a host build of another revision;
+///   - bed and host records that name no source (an absent source never matches).
 /// - **No residue:** the scratch directory (under the TMPDIR the test gives precheck) is removed after every case.
 #[test]
 fn precheck_local_start_is_green_only_when_both_binaries_report_ready() {
@@ -692,6 +693,27 @@ fn precheck_local_start_is_green_only_when_both_binaries_report_ready() {
     assert!(
         !ok && what.contains("not the bed build's source"),
         "another revision: {what}"
+    );
+    // DENY: records that name no source revision never match each other (an absent source is not "the same source")
+    let unsourced = |p: &serde_json::Value| {
+        let p = p.as_str().unwrap();
+        let mut v: serde_json::Value = serde_json::from_slice(&std::fs::read(p).unwrap()).unwrap();
+        v.as_object_mut().unwrap().remove("source");
+        let q = format!("{p}.unsourced.json");
+        std::fs::write(&q, v.to_string()).unwrap();
+        serde_json::Value::String(q)
+    };
+    let mut c = with_host("r1");
+    for k in ["nvstx_build_record", "nvstx_storage_build_record"] {
+        c[k] = unsourced(&c[k]);
+    }
+    for k in ["lb_record", "storage_record"] {
+        c["nvstx_local_start"][k] = unsourced(&c["nvstx_local_start"][k]);
+    }
+    let (ok, what) = row(c, &[]);
+    assert!(
+        !ok && what.contains("not the bed build's source"),
+        "records with no source: {what}"
     );
     // PRESERVE (cross-arch): the same revision's host build comes up
     let (ok, what) = row(with_host("r1"), &[]);
