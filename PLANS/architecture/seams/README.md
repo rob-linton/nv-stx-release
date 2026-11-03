@@ -1049,7 +1049,8 @@ Source: [SEAM-16 §12](SEAM-16-plugin-extension.md#12-open-decisions). Skill: `n
 | OD-EXT-34 | Where does the verifier get V11's ceilings at staging? | (a) SEAM-19 `VerificationPolicy` gains agent-supplied ceilings against a SEAM-16 capability registry; absent ceilings refuse | M0 | open |
 | OD-EXT-35 | Can the zero-plugin path skip the plan lookup? | (a′) SEAM-02 `BucketContext` carries `binding_set: BindingSetPin { generation, empty }` (no sentinel, INV-DM-22); `empty` takes `PlanRef::Empty` without a lookup, and G5 re-checks the generation as today (nv-stx's ruling; SEAM-02/05 text pending) | M0 | open |
 | OD-EXT-36 | How does a provider process adopt its socket unit's listening socket without first-party `unsafe`? | (a) a vetted third-party crate in `nv-stx-provider-sdk`, with the `LISTEN_PID`, count and socket-type checks in safe code | DEV-0 | open |
-
+| OD-EXT-37 | Do attestation providers get CP numbers? | (a) none: `nv-stx-attest-<vendor>` under `providers/attest-<vendor>`, like `fabric-transport` | M0 freeze | open |
+| OD-EXT-38 | Where do TPM-resident node-key (`MK`) operations run? | (a) in the TPM attestation provider, `nv-stx.attest.v1` methods 2-3; never in nv-stx-agent (INV-EXT-82); with SEAM-13 OD-ID-27 | M0 | open |
 ### SEAM-17 MGT: Management API, CLI and console channel
 
 Source: [SEAM-17 §12](SEAM-17-management-api.md#12-open-decisions). Skill: `nv-stx-seam-management-api`.
