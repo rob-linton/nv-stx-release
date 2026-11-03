@@ -11,6 +11,9 @@ use crate::proto;
 use crate::proto::exec as px;
 use crate::status::RpcStatus;
 
+pub mod client;
+pub mod server;
+
 /// SEAM-02 identifier length.
 pub const ID_LEN: usize = 16;
 /// `Dispatch.op` (S3OperationWire) carriage bound.
@@ -116,6 +119,16 @@ pub const PAYLOAD_CLASSES: core::ops::RangeInclusive<u32> = 0x0401..=0x0404;
 pub const DIGEST_SHA256: u32 = 1;
 /// SEAM-05 `ValidatedChecks` bits 0-4.
 pub const VALIDATED_KNOWN: u32 = 0x1F;
+/// `CancelReason::CLIENT_ABORT`: client disconnect or abort.
+pub const CANCEL_CLIENT_ABORT: u32 = 1;
+/// `CancelReason::DEADLINE`: the lb's deadline expired.
+pub const CANCEL_DEADLINE: u32 = 2;
+/// `CancelReason::PAYLOAD_INVALID`: signature, trailer, checksum or length invalid; the worker abandons.
+pub const CANCEL_PAYLOAD_INVALID: u32 = 3;
+/// `CancelReason::DRAIN`: worker drain.
+pub const CANCEL_DRAIN: u32 = 4;
+/// `CancelReason::REVOKED`: capability, admission or session revoked.
+pub const CANCEL_REVOKED: u32 = 5;
 /// `CancelReason::TRANSPORT`.
 pub const CANCEL_TRANSPORT: u32 = 6;
 

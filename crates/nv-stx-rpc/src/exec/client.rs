@@ -1,0 +1,639 @@
+//! The lb's sans-I/O operation machine for one relayed GET or PUT (SEAM-08 0.6 §3.13, §3.14 "LB-side operation state
+//! machine", §3.17, §3.19).
+//!
+//! The service selects the worker, owns the sockets and the window buffers, and feeds this machine each step and
+//! each received exec message; the machine decides whether the step is allowed now and what follows. Window credits
+//! (grant, post, release, stall) stay in `nv-stx-transport`'s `GrantLedger`/`SenderWindows` (SEAM-09 §3.9): this
+//! machine owns the phase order, the stream's byte count, the single alternate, the permit and the Reconcile of an
+//! uncertain outcome. Nothing here reads a clock or does I/O.
+
+use crate::exec::{
+    self, CANCEL_CLIENT_ABORT, CANCEL_DEADLINE, CANCEL_PAYLOAD_INVALID, ExecError, TargetKind,
+};
+use crate::permit::{self, PermitKey};
+use crate::proto;
+use crate::proto::exec as px;
+use crate::status::RpcStatus;
+
+/// The head the lb resolved through C2 `ResolveRead` (§3.13): the version a GET is pinned to.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct ResolvedHead {
+    /// The internal generation (16 bytes).
+    pub internal_generation: Vec<u8>,
+    /// The object's length.
+    pub length: u64,
+    /// The object's ETag.
+    pub etag: Vec<u8>,
+}
+
+/// Where the operation is (§3.14 diagram, plus `StreamEnded` for a GET and `Terminated` for a GET cut after the first
+/// client byte).
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum State {
+    /// Choosing a worker.
+    Selecting,
+    /// `ReserveCredits` sent.
+    Reserving,
+    /// `Dispatch` sent, no `Accepted` yet.
+    Dispatched,
+    /// `Accepted` received; payload windows flow.
+    Streaming,
+    /// GET: the worker's `StreamEnd` arrived; `Completed` is next.
+    StreamEnded,
+    /// PUT: `StreamEnd` and the permit sent; `Completed` is next.
+    PermitSent,
+    /// PUT: the session was lost or the deadline passed after the permit; a `Reconcile` decides.
+    Uncertain,
+    /// Terminal: the worker reported the outcome.
+    Completed,
+    /// Terminal: the operation failed.
+    Failed,
+    /// Terminal: declined twice; a retryable overload for the client (SEAM-07 `SlowDown`).
+    Overloaded,
+    /// Terminal: a GET whose response bytes had started was cut (no other version is spliced, §3.13).
+    Terminated,
+}
+
+impl State {
+    fn terminal(self) -> bool {
+        matches!(
+            self,
+            State::Completed | State::Failed | State::Overloaded | State::Terminated
+        )
+    }
+}
+
+/// Why an operation failed.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Failure {
+    /// The worker refused with this status before `Accepted`, or `Completed` never came for it.
+    Status(RpcStatus),
+    /// The client disconnected or aborted.
+    ClientAbort,
+    /// The upload body was invalid (signature, trailer, checksum or length).
+    PayloadInvalid,
+    /// GET: the worker's `HeadConfirm` is not the resolved head.
+    HeadMismatch,
+    /// PUT: the session was lost before the permit; the client retries as a new request (§3.19).
+    SessionLostBeforePermit,
+    /// The lb's deadline passed before the permit.
+    Deadline,
+    /// PUT: `Reconcile` fenced the commit; nothing was published.
+    Fenced,
+}
+
+/// A refused input: wrong order, or a message that fails its check.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum OrderError {
+    /// The input is not allowed in this state.
+    NotNow {
+        /// The input.
+        input: &'static str,
+        /// The state it arrived in.
+        state: State,
+    },
+    /// The input is allowed, but its body fails its check.
+    Invalid(ExecError),
+    /// A byte count rule failed (offsets not contiguous, past the expected length, or a total that differs).
+    Bytes {
+        /// The rule.
+        rule: &'static str,
+    },
+}
+
+/// What the service does next.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub enum Step {
+    /// Nothing to send; carry on.
+    Continue,
+    /// Select a worker and reserve again, with a new `route_attempt` (the single alternate is now used).
+    Reselect,
+    /// Send this `Dispatch` next (after a grant): the service builds it with the grant.
+    Dispatch,
+    /// GET: the `HeadConfirm` matched; the HTTP response headers may now be sent (§3.13).
+    HeadersMayBeSent,
+    /// Send these stream events, in order.
+    Send(Vec<px::StreamEvent>),
+    /// Send this `Cancel` on the stream, then report the failure.
+    Cancel(px::Cancel, Failure),
+    /// Send this `Reconcile` (EXEC method 4) to any storage worker of the namespace; never replay the body.
+    Reconcile(px::Reconcile),
+    /// Terminal: the worker's outcome.
+    Done(px::outcome::Kind),
+    /// Terminal: the operation failed.
+    Fail(Failure),
+    /// Terminal: declined twice; answer the client with a retryable overload.
+    Overloaded,
+    /// Terminal: cut the GET response (its bytes had started).
+    Terminate,
+}
+
+#[derive(Clone, Debug)]
+enum Kind {
+    Read {
+        head: ResolvedHead,
+        expected: u64,
+        client_bytes_sent: bool,
+    },
+    Put {
+        stream_end_sent: bool,
+    },
+}
+
+/// One relayed operation on the lb (§3.14).
+#[derive(Clone, Debug)]
+pub struct Operation {
+    kind: Kind,
+    state: State,
+    scope: proto::EnvelopeScope,
+    alternate_used: bool,
+    bytes: u64,
+    accepted: Option<(px::ExecutionRef, Vec<u8>)>,
+}
+
+impl Operation {
+    /// A GET pinned to `head`. `expected_bytes` is the range length for a ranged GET, else `head.length`.
+    pub fn read(scope: proto::EnvelopeScope, head: ResolvedHead, expected_bytes: u64) -> Self {
+        Self::new(
+            scope,
+            Kind::Read {
+                head,
+                expected: expected_bytes,
+                client_bytes_sent: false,
+            },
+        )
+    }
+
+    /// A single-shot PUT.
+    pub fn put(scope: proto::EnvelopeScope) -> Self {
+        Self::new(
+            scope,
+            Kind::Put {
+                stream_end_sent: false,
+            },
+        )
+    }
+
+    fn new(scope: proto::EnvelopeScope, kind: Kind) -> Self {
+        Self {
+            kind,
+            state: State::Selecting,
+            scope,
+            alternate_used: false,
+            bytes: 0,
+            accepted: None,
+        }
+    }
+
+    /// The current state.
+    pub fn state(&self) -> State {
+        self.state
+    }
+
+    /// Payload bytes posted (PUT) or received (GET) so far.
+    pub fn bytes(&self) -> u64 {
+        self.bytes
+    }
+
+    /// The commit ID `Accepted` allocated (PUT), once known.
+    pub fn commit_id(&self) -> Option<&[u8]> {
+        self.accepted.as_ref().map(|(_, c)| c.as_slice())
+    }
+
+    fn target(&self) -> TargetKind {
+        match self.kind {
+            Kind::Read { .. } => TargetKind::Read,
+            Kind::Put { .. } => TargetKind::Put,
+        }
+    }
+
+    fn expect(&self, input: &'static str, ok: &[State]) -> Result<(), OrderError> {
+        if ok.contains(&self.state) {
+            Ok(())
+        } else {
+            Err(OrderError::NotNow {
+                input,
+                state: self.state,
+            })
+        }
+    }
+
+    fn finish(&mut self, state: State, step: Step) -> Step {
+        self.state = state;
+        step
+    }
+
+    // §3.19 rows 2-4: the single alternate. The first decline or pre-execution rejection reselects; the next one is a
+    // retryable overload (bounded local admission belongs to the service).
+    // SEAM-08 INV-RPC-08: after a decline at most one alternate is tried
+    fn alternate(&mut self) -> Step {
+        if self.alternate_used {
+            self.finish(State::Overloaded, Step::Overloaded)
+        } else {
+            self.alternate_used = true;
+            self.accepted = None;
+            self.finish(State::Selecting, Step::Reselect)
+        }
+    }
+
+    /// The service chose a worker and sends `ReserveCredits`.
+    pub fn reserve(&mut self) -> Result<Step, OrderError> {
+        self.expect("reserve", &[State::Selecting])?;
+        Ok(self.finish(State::Reserving, Step::Continue))
+    }
+
+    /// The worker granted credits: the service sends `Dispatch` with this grant.
+    pub fn credit_granted(&mut self, g: &px::CreditGrant) -> Result<Step, OrderError> {
+        self.expect("credit_granted", &[State::Reserving])?;
+        exec::validate_credit_grant(g).map_err(OrderError::Invalid)?;
+        Ok(self.finish(State::Dispatched, Step::Dispatch))
+    }
+
+    /// The worker declined the reservation (§3.19 row 2).
+    pub fn reserve_declined(&mut self, status: RpcStatus) -> Result<Step, OrderError> {
+        self.expect("reserve_declined", &[State::Reserving])?;
+        match status {
+            RpcStatus::DeclinedOverload | RpcStatus::DeclinedIneligible => Ok(self.alternate()),
+            other => Ok(self.finish(State::Failed, Step::Fail(Failure::Status(other)))),
+        }
+    }
+
+    /// The worker answered the `Dispatch` with a non-OK status before `Accepted` (§3.19 row 3; §3.14 `Dispatched →
+    /// Selecting | Failed`).
+    pub fn rejected_before_accepted(&mut self, status: RpcStatus) -> Result<Step, OrderError> {
+        self.expect("rejected_before_accepted", &[State::Dispatched])?;
+        match status {
+            RpcStatus::Ok => Err(OrderError::NotNow {
+                input: "rejected_before_accepted(OK)",
+                state: self.state,
+            }),
+            // Rejected before execution: reselect with a new route_attempt, using the single alternate.
+            RpcStatus::StaleGeneration | RpcStatus::Draining | RpcStatus::DeclinedIneligible => {
+                Ok(self.alternate())
+            }
+            other => Ok(self.finish(State::Failed, Step::Fail(Failure::Status(other)))),
+        }
+    }
+
+    /// No `Accepted` within the dispatch budget (§3.19 row 4): the service sends the returned `Cancel` on the stream,
+    /// then follows the step (reselect with the alternate, or overload). The first worker's candidate, if any, is
+    /// abandoned at its staging-lease expiry.
+    pub fn dispatch_timeout(&mut self) -> Result<(px::Cancel, Step), OrderError> {
+        self.expect("dispatch_timeout", &[State::Dispatched])?;
+        Ok((cancel(CANCEL_DEADLINE), self.alternate()))
+    }
+
+    /// `Accepted` arrived (§3.9). For a GET the `HeadConfirm` must be the resolved head (§3.13); a mismatch cancels.
+    pub fn on_accepted(&mut self, a: &px::Accepted) -> Result<Step, OrderError> {
+        self.expect("on_accepted", &[State::Dispatched])?;
+        exec::validate_accepted(a, self.target(), &self.scope).map_err(OrderError::Invalid)?;
+        let exec_ref = a
+            .exec
+            .clone()
+            .ok_or(OrderError::Invalid(ExecError::Missing { field: "exec" }))?;
+        self.accepted = Some((exec_ref, a.commit_id.clone()));
+        match &self.kind {
+            Kind::Read { head, .. } => {
+                let h = a
+                    .head
+                    .as_ref()
+                    .ok_or(OrderError::Invalid(ExecError::Missing { field: "head" }))?;
+                // SEAM-08 INV-RPC-14: the GET stays on the resolved version; headers only after a matching HeadConfirm
+                if h.internal_generation != head.internal_generation
+                    || h.length != head.length
+                    || h.etag != head.etag
+                {
+                    let step = Step::Cancel(cancel(CANCEL_CLIENT_ABORT), Failure::HeadMismatch);
+                    return Ok(self.finish(State::Failed, step));
+                }
+                Ok(self.finish(State::Streaming, Step::HeadersMayBeSent))
+            }
+            Kind::Put { .. } => Ok(self.finish(State::Streaming, Step::Continue)),
+        }
+    }
+
+    /// A `WindowGrant` or `WindowReleased` arrived. Their credit accounting is the transport's; their order is the
+    /// stream's: only while streaming (a grant only before `StreamEnd`).
+    pub fn on_window_event(&mut self, e: &px::stream_event::Event) -> Result<Step, OrderError> {
+        use px::stream_event::Event;
+        match e {
+            Event::WindowGrant(_) => {
+                self.expect("WindowGrant", &[State::Streaming])?;
+                if matches!(
+                    self.kind,
+                    Kind::Put {
+                        stream_end_sent: true
+                    }
+                ) {
+                    return Err(OrderError::NotNow {
+                        input: "WindowGrant after StreamEnd",
+                        state: self.state,
+                    });
+                }
+            }
+            Event::WindowReleased(_) => {
+                self.expect(
+                    "WindowReleased",
+                    &[State::Streaming, State::StreamEnded, State::PermitSent],
+                )?;
+            }
+            _ => {
+                return Err(OrderError::NotNow {
+                    input: "on_window_event(other event)",
+                    state: self.state,
+                });
+            }
+        }
+        Ok(Step::Continue)
+    }
+
+    fn advance(&mut self, offset: u64, len: u32, limit: Option<u64>) -> Result<(), OrderError> {
+        if offset != self.bytes {
+            return Err(OrderError::Bytes {
+                rule: "logical_offset continues the stream",
+            });
+        }
+        let end = self
+            .bytes
+            .checked_add(u64::from(len))
+            .ok_or(OrderError::Bytes {
+                rule: "offset + len fits u64",
+            })?;
+        if limit.is_some_and(|l| end > l) {
+            return Err(OrderError::Bytes {
+                rule: "never past the expected length",
+            });
+        }
+        self.bytes = end;
+        Ok(())
+    }
+
+    /// PUT: the lb posted a window of `len` bytes at `offset` (its own `WindowPosted`, before `StreamEnd`).
+    pub fn window_posted(&mut self, offset: u64, len: u32) -> Result<Step, OrderError> {
+        self.expect("window_posted", &[State::Streaming])?;
+        if !matches!(
+            self.kind,
+            Kind::Put {
+                stream_end_sent: false
+            }
+        ) {
+            return Err(OrderError::NotNow {
+                input: "window_posted (GET, or after StreamEnd)",
+                state: self.state,
+            });
+        }
+        if len == 0 {
+            return Err(OrderError::Bytes {
+                rule: "a window is never empty",
+            });
+        }
+        self.advance(offset, len, None)?;
+        Ok(Step::Continue)
+    }
+
+    /// PUT: the body is fully validated. Sends `StreamEnd(total)` and the permit, signed under the session's permit
+    /// key; `permit.actual_len` must be the bytes posted, and its `exec` and `commit_id` the `Accepted` ones (§3.14).
+    pub fn finish_body(
+        &mut self,
+        mut permit: px::FinalValidationPermit,
+        key: &PermitKey,
+    ) -> Result<Step, OrderError> {
+        self.expect("finish_body", &[State::Streaming])?;
+        if !matches!(self.kind, Kind::Put { .. }) {
+            return Err(OrderError::NotNow {
+                input: "finish_body (GET)",
+                state: self.state,
+            });
+        }
+        let (exec_ref, commit_id) = self.accepted.clone().ok_or(OrderError::NotNow {
+            input: "finish_body before Accepted",
+            state: self.state,
+        })?;
+        let total = self.bytes;
+        let cx = exec::PermitContext {
+            scope: &self.scope,
+            exec: &exec_ref,
+            commit_id: &commit_id,
+            total_len: total,
+        };
+        // SEAM-08 INV-RPC-06: the permit binds the stream's namespace, commit, ExecutionRef and actual length
+        permit::sign_permit(&mut permit, key).map_err(OrderError::Invalid)?;
+        exec::validate_permit_binding(&permit, &cx).map_err(OrderError::Invalid)?;
+        self.kind = Kind::Put {
+            stream_end_sent: true,
+        };
+        let events = vec![
+            event(px::stream_event::Event::StreamEnd(px::StreamEnd {
+                total_len: total,
+            })),
+            event(px::stream_event::Event::FinalValidationPermit(permit)),
+        ];
+        Ok(self.finish(State::PermitSent, Step::Send(events)))
+    }
+
+    /// GET: the worker posted a window (contiguous, never past the expected bytes).
+    pub fn on_window_posted(&mut self, w: &px::WindowPosted) -> Result<Step, OrderError> {
+        self.expect("on_window_posted", &[State::Streaming])?;
+        let Kind::Read { expected, .. } = self.kind else {
+            return Err(OrderError::NotNow {
+                input: "on_window_posted (PUT)",
+                state: self.state,
+            });
+        };
+        if w.len == 0 {
+            return Err(OrderError::Bytes {
+                rule: "a window is never empty",
+            });
+        }
+        self.advance(w.logical_offset, w.len, Some(expected))?;
+        Ok(Step::Continue)
+    }
+
+    /// GET: the first response byte reached the client; from now a lost session cuts the response (§3.19 row 6).
+    pub fn client_bytes_sent(&mut self) -> Result<Step, OrderError> {
+        self.expect("client_bytes_sent", &[State::Streaming, State::StreamEnded])?;
+        if let Kind::Read {
+            client_bytes_sent, ..
+        } = &mut self.kind
+        {
+            *client_bytes_sent = true;
+            Ok(Step::Continue)
+        } else {
+            Err(OrderError::NotNow {
+                input: "client_bytes_sent (PUT)",
+                state: self.state,
+            })
+        }
+    }
+
+    /// GET: the worker's `StreamEnd`. Its total must equal the bytes received and the expected bytes.
+    pub fn on_stream_end(&mut self, e: &px::StreamEnd) -> Result<Step, OrderError> {
+        self.expect("on_stream_end", &[State::Streaming])?;
+        let Kind::Read { expected, .. } = self.kind else {
+            return Err(OrderError::NotNow {
+                input: "on_stream_end (PUT)",
+                state: self.state,
+            });
+        };
+        if e.total_len != self.bytes || e.total_len != expected {
+            return Err(OrderError::Bytes {
+                rule: "StreamEnd.total_len equals the bytes received and expected",
+            });
+        }
+        Ok(self.finish(State::StreamEnded, Step::Continue))
+    }
+
+    /// The worker's terminal `Completed` (§3.9): a PUT only after the permit, a GET only after `StreamEnd`.
+    pub fn on_completed(&mut self, c: &px::Completed) -> Result<Step, OrderError> {
+        let ready = match self.kind {
+            Kind::Read { .. } => State::StreamEnded,
+            Kind::Put { .. } => State::PermitSent,
+        };
+        self.expect("on_completed", &[ready])?;
+        let commit_id = self.commit_id().unwrap_or_default().to_vec();
+        exec::validate_completed(c, self.target(), &commit_id).map_err(OrderError::Invalid)?;
+        if let (
+            Kind::Read { .. },
+            Some(px::Outcome {
+                kind: Some(px::outcome::Kind::ReadDone(d)),
+            }),
+        ) = (&self.kind, &c.outcome)
+            && d.bytes_sent != self.bytes
+        {
+            return Err(OrderError::Bytes {
+                rule: "ReadDone.bytes_sent equals the bytes received",
+            });
+        }
+        let kind = c
+            .outcome
+            .as_ref()
+            .and_then(|o| o.kind.clone())
+            .ok_or(OrderError::Invalid(ExecError::Missing { field: "outcome" }))?;
+        Ok(self.finish(State::Completed, Step::Done(kind)))
+    }
+
+    /// The client disconnected or aborted (§3.17 row 1). After the permit it changes nothing: the outcome is the
+    /// worker's (a committed write stays committed).
+    pub fn client_abort(&mut self) -> Result<Step, OrderError> {
+        self.abort(CANCEL_CLIENT_ABORT, Failure::ClientAbort)
+    }
+
+    /// The upload body failed validation (§3.17 row 2): the worker abandons and never publishes.
+    pub fn payload_invalid(&mut self) -> Result<Step, OrderError> {
+        if matches!(self.kind, Kind::Read { .. }) {
+            return Err(OrderError::NotNow {
+                input: "payload_invalid (GET)",
+                state: self.state,
+            });
+        }
+        self.abort(CANCEL_PAYLOAD_INVALID, Failure::PayloadInvalid)
+    }
+
+    fn abort(&mut self, reason: u32, why: Failure) -> Result<Step, OrderError> {
+        match self.state {
+            State::Selecting | State::Reserving => Ok(self.finish(State::Failed, Step::Fail(why))),
+            State::Dispatched | State::Streaming | State::StreamEnded => {
+                Ok(self.finish(State::Failed, Step::Cancel(cancel(reason), why)))
+            }
+            // §3.17 row 4: after the permit the outcome is the worker's; the service still waits for it or
+            // reconciles.
+            State::PermitSent | State::Uncertain => Ok(Step::Continue),
+            s => Err(OrderError::NotNow {
+                input: "abort",
+                state: s,
+            }),
+        }
+    }
+
+    /// The session to the worker was lost (§3.19).
+    pub fn session_lost(&mut self) -> Result<Step, OrderError> {
+        if self.state.terminal() {
+            return Err(OrderError::NotNow {
+                input: "session_lost",
+                state: self.state,
+            });
+        }
+        match (&self.kind, self.state) {
+            // SEAM-08 INV-RPC-07: the permit was delivered, so the outcome is uncertain: reconcile, never replay
+            // (§3.19 row 7)
+            (Kind::Put { .. }, State::PermitSent | State::Uncertain) => Ok(self.uncertain()),
+            // Nothing was sent yet: selection simply continues.
+            (_, State::Selecting) => Ok(Step::Continue),
+            // Before execution: reselect, using the alternate (rows 1, 4).
+            (_, State::Reserving | State::Dispatched) => Ok(self.alternate()),
+            // Row 6: payload windows sent and no permit: the lb never buffers the body to replay it.
+            (Kind::Put { .. }, _) => {
+                Ok(self.finish(State::Failed, Step::Fail(Failure::SessionLostBeforePermit)))
+            }
+            // Row 5: a GET whose response bytes have not started may reselect on the same pinned generation.
+            (
+                Kind::Read {
+                    client_bytes_sent: false,
+                    ..
+                },
+                _,
+            ) => {
+                self.bytes = 0;
+                Ok(self.alternate())
+            }
+            // Row 6 (GET): bytes were sent, so the response is cut; no other version is spliced.
+            (Kind::Read { .. }, _) => Ok(self.finish(State::Terminated, Step::Terminate)),
+        }
+    }
+
+    /// The lb's deadline passed. After the permit it is uncertain (reconcile); before it the stream is cancelled.
+    pub fn deadline(&mut self) -> Result<Step, OrderError> {
+        match self.state {
+            State::PermitSent => Ok(self.uncertain()),
+            _ => self.abort(CANCEL_DEADLINE, Failure::Deadline),
+        }
+    }
+
+    fn uncertain(&mut self) -> Step {
+        let commit_id = self.commit_id().unwrap_or_default().to_vec();
+        self.finish(
+            State::Uncertain,
+            Step::Reconcile(px::Reconcile {
+                commit_id,
+                fence_if_unpublished: true,
+            }),
+        )
+    }
+
+    /// The `ReconcileResult` of the uncertain PUT's `Reconcile(commit_id, fence_if_unpublished = true)`.
+    pub fn on_reconcile_result(&mut self, r: &px::ReconcileResult) -> Result<Step, OrderError> {
+        use px::reconcile_result::Outcome;
+        self.expect("on_reconcile_result", &[State::Uncertain])?;
+        exec::validate_reconcile_result(r, true).map_err(OrderError::Invalid)?;
+        match &r.outcome {
+            Some(Outcome::Committed(o)) => {
+                if Some(o.commit_id.as_slice()) != self.commit_id() {
+                    return Err(OrderError::Invalid(ExecError::Inconsistent {
+                        rule: "Reconcile answers the stream's commit_id",
+                    }));
+                }
+                let kind = px::outcome::Kind::Committed(o.clone());
+                Ok(self.finish(State::Completed, Step::Done(kind)))
+            }
+            Some(Outcome::Fenced(_)) => Ok(self.finish(State::Failed, Step::Fail(Failure::Fenced))),
+            // validate_reconcile_result refuses Pending after a fence; nothing else remains
+            _ => Err(OrderError::Invalid(ExecError::Missing { field: "outcome" })),
+        }
+    }
+}
+
+fn cancel(reason: u32) -> px::Cancel {
+    px::Cancel {
+        reason,
+        transport_reason: None,
+        fence_seq: 0,
+        detail: String::new(),
+    }
+}
+
+fn event(e: px::stream_event::Event) -> px::StreamEvent {
+    px::StreamEvent { event: Some(e) }
+}
+
+#[cfg(test)]
+mod tests;

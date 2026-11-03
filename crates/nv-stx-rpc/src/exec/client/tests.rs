@@ -1,0 +1,533 @@
+//! Both halves of the lb operation machine (SEAM-08 0.6 §3.13, §3.14 "LB-side operation state machine", §3.17,
+//! §3.19). Each expected transition is quoted from the seam, not derived from the code.
+#![allow(
+    clippy::expect_used,
+    clippy::panic,
+    clippy::indexing_slicing,
+    clippy::arithmetic_side_effects
+)]
+
+use core::num::NonZeroU64;
+
+use super::*;
+use crate::permit::PermitKey;
+use crate::proto::exec::*;
+use crate::proto::{EnvelopeScope, InstanceRef};
+
+const TENANT: [u8; 16] = [0x11; 16];
+const NS: [u8; 16] = [0x22; 16];
+const COMMIT: [u8; 16] = [0xC0; 16];
+const GEN: [u8; 16] = [0x77; 16];
+
+fn scope() -> EnvelopeScope {
+    EnvelopeScope {
+        tenant: TENANT.to_vec(),
+        namespace: NS.to_vec(),
+        profile_id: vec![0x33; 16],
+        profile_version: 1,
+        policy_generation: 4,
+        namespace_epoch: 2,
+        storage_format_version: 1,
+    }
+}
+
+fn exec_ref() -> ExecutionRef {
+    ExecutionRef {
+        worker: vec![0x99; 16],
+        instance_generation: 3,
+        execution_generation: 41,
+    }
+}
+
+fn head() -> ResolvedHead {
+    ResolvedHead {
+        internal_generation: GEN.to_vec(),
+        length: 10,
+        etag: b"\"e\"".to_vec(),
+    }
+}
+
+fn token() -> Option<PayloadChannelToken> {
+    Some(PayloadChannelToken {
+        namespace: NS.to_vec(),
+        token: vec![0xAB; 32],
+        ttl_ms: 10_000,
+    })
+}
+
+fn accepted_put() -> Accepted {
+    Accepted {
+        exec: Some(exec_ref()),
+        commit_id: COMMIT.to_vec(),
+        windows: vec![WindowGrantEntry {
+            window_seq: 0,
+            remote_window: vec![],
+        }],
+        head: None,
+        payload_bind: token(),
+    }
+}
+
+fn accepted_read(h: &ResolvedHead) -> Accepted {
+    Accepted {
+        exec: Some(exec_ref()),
+        commit_id: vec![],
+        windows: vec![],
+        head: Some(HeadConfirm {
+            internal_generation: h.internal_generation.clone(),
+            length: h.length,
+            representation: vec![],
+            etag: h.etag.clone(),
+        }),
+        payload_bind: token(),
+    }
+}
+
+fn grant() -> CreditGrant {
+    CreditGrant {
+        grant_id: 9,
+        credits: 1,
+        staging_bytes: 1 << 20,
+        ttl_ms: 2_000,
+    }
+}
+
+fn key() -> PermitKey {
+    PermitKey::new([0x6B; 16], NonZeroU64::new(3).expect("nz"), [0x4B; 16])
+}
+
+fn permit(actual_len: u64) -> FinalValidationPermit {
+    FinalValidationPermit {
+        permit_id: vec![0xDD; 16],
+        tenant: TENANT.to_vec(),
+        namespace: NS.to_vec(),
+        target: Some(PermitTarget {
+            kind: Some(permit_target::Kind::Put(PermitPut {
+                commit_id: COMMIT.to_vec(),
+            })),
+        }),
+        exec: Some(exec_ref()),
+        actual_len,
+        digest: Some(Digest {
+            alg: 1,
+            value: vec![0xEE; 32],
+        }),
+        content_md5: vec![0x5D; 16],
+        checksums: vec![],
+        validated: 0b11,
+        issuer: Some(InstanceRef {
+            instance_id: vec![0x12; 16],
+            generation: 1,
+        }),
+        auth: None,
+    }
+}
+
+fn committed(commit: &[u8]) -> CommittedOutcome {
+    CommittedOutcome {
+        internal_generation: GEN.to_vec(),
+        public_version_id: b"null".to_vec(),
+        etag: b"\"e\"".to_vec(),
+        commit_id: commit.to_vec(),
+    }
+}
+
+fn completed(kind: outcome::Kind) -> Completed {
+    Completed {
+        outcome: Some(Outcome { kind: Some(kind) }),
+        audit: Some(AuditEvidence {
+            required: false,
+            persisted: vec![],
+        }),
+    }
+}
+
+fn dispatched_put() -> Operation {
+    let mut op = Operation::put(scope());
+    op.reserve().expect("reserve");
+    assert_eq!(op.credit_granted(&grant()), Ok(Step::Dispatch));
+    op
+}
+
+fn streaming_put() -> Operation {
+    let mut op = dispatched_put();
+    assert_eq!(op.on_accepted(&accepted_put()), Ok(Step::Continue));
+    op
+}
+
+fn permit_sent_put() -> Operation {
+    let mut op = streaming_put();
+    op.window_posted(0, 4).expect("w0");
+    op.window_posted(4, 6).expect("w1");
+    assert!(matches!(
+        op.finish_body(permit(10), &key()),
+        Ok(Step::Send(_))
+    ));
+    op
+}
+
+fn streaming_read() -> Operation {
+    let mut op = Operation::read(scope(), head(), 10);
+    op.reserve().expect("reserve");
+    op.credit_granted(&grant()).expect("grant");
+    assert_eq!(
+        op.on_accepted(&accepted_read(&head())),
+        Ok(Step::HeadersMayBeSent)
+    );
+    op
+}
+
+fn posted(offset: u64, len: u32) -> WindowPosted {
+    WindowPosted {
+        seq: 0,
+        logical_offset: offset,
+        len,
+        window: vec![],
+        crc32c: 0,
+    }
+}
+
+#[test]
+fn put_happy_path_reaches_committed() {
+    // §3.14: Dispatched → Streaming (Accepted) → PermitSent (body validated) → Completed.
+    let mut op = streaming_put();
+    op.window_posted(0, 4).expect("w0");
+    op.window_posted(4, 6).expect("w1");
+    let Ok(Step::Send(events)) = op.finish_body(permit(10), &key()) else {
+        panic!("StreamEnd and permit");
+    };
+    // StreamEnd(total) before the permit, the permit signed under the session key (§3.14, §3.28).
+    assert_eq!(
+        events[0].event,
+        Some(stream_event::Event::StreamEnd(StreamEnd { total_len: 10 }))
+    );
+    let Some(stream_event::Event::FinalValidationPermit(p)) = &events[1].event else {
+        panic!("permit second");
+    };
+    assert_eq!(p.auth.as_ref().expect("auth").alg, 1);
+    assert_eq!(op.state(), State::PermitSent);
+    let done = op.on_completed(&completed(outcome::Kind::Committed(committed(&COMMIT))));
+    assert_eq!(
+        done,
+        Ok(Step::Done(outcome::Kind::Committed(committed(&COMMIT))))
+    );
+    assert_eq!(op.state(), State::Completed);
+}
+
+#[test]
+fn the_single_alternate() {
+    // §3.19 row 2 and §3.14 "Reserving → Selecting: declined (once; the single alternate)" (PRESERVE) and
+    // "Reserving → Overloaded: declined twice" (DENY).
+    let mut op = Operation::put(scope());
+    op.reserve().expect("reserve");
+    assert_eq!(
+        op.reserve_declined(RpcStatus::DeclinedOverload),
+        Ok(Step::Reselect)
+    );
+    assert_eq!(op.state(), State::Selecting);
+    op.reserve().expect("reserve again");
+    assert_eq!(
+        op.reserve_declined(RpcStatus::DeclinedIneligible),
+        Ok(Step::Overloaded)
+    );
+    assert_eq!(op.state(), State::Overloaded);
+    // §3.19 row 3: a rejection before execution also uses the alternate; after a decline it is an overload.
+    for status in [
+        RpcStatus::StaleGeneration,
+        RpcStatus::Draining,
+        RpcStatus::DeclinedIneligible,
+    ] {
+        let mut op = dispatched_put();
+        assert_eq!(op.rejected_before_accepted(status), Ok(Step::Reselect));
+        op.reserve().expect("reserve");
+        op.credit_granted(&grant()).expect("grant");
+        assert_eq!(op.rejected_before_accepted(status), Ok(Step::Overloaded));
+    }
+    // §3.14 "Dispatched → Failed: FAILED before Accepted (W1 reject)": no alternate for a refusal.
+    let mut op = dispatched_put();
+    assert_eq!(
+        op.rejected_before_accepted(RpcStatus::Failed),
+        Ok(Step::Fail(Failure::Status(RpcStatus::Failed)))
+    );
+    // A decline with an unrelated status fails rather than reselecting.
+    let mut op = Operation::put(scope());
+    op.reserve().expect("reserve");
+    assert_eq!(
+        op.reserve_declined(RpcStatus::NamespaceMismatch),
+        Ok(Step::Fail(Failure::Status(RpcStatus::NamespaceMismatch)))
+    );
+    // OK is never a rejection.
+    let mut op = dispatched_put();
+    assert!(op.rejected_before_accepted(RpcStatus::Ok).is_err());
+}
+
+#[test]
+fn dispatch_timeout_cancels_then_reselects_once() {
+    // §3.19 row 4: no answer within budget → CANCEL; writes without Accepted may reselect; consumes the alternate.
+    let mut op = dispatched_put();
+    let (c, step) = op.dispatch_timeout().expect("timeout");
+    assert_eq!(c.reason, CANCEL_DEADLINE);
+    assert_eq!(step, Step::Reselect);
+    op.reserve().expect("reserve");
+    op.credit_granted(&grant()).expect("grant");
+    let (_, step) = op.dispatch_timeout().expect("timeout");
+    assert_eq!(step, Step::Overloaded);
+}
+
+#[test]
+fn get_headers_only_after_a_matching_head() {
+    // §3.13: "The LB sends HTTP response headers only after Accepted with a HeadConfirm that matches the resolved
+    // head" (PRESERVE), and INV-RPC-14 (DENY: another generation, length or ETag cancels).
+    let _ = streaming_read();
+    type M = fn(&mut ResolvedHead);
+    #[rustfmt::skip]
+    let other: &[(&str, M)] = &[
+        ("generation", |h| h.internal_generation = vec![0x78; 16]),
+        ("length", |h| h.length = 11),
+        ("etag", |h| h.etag = b"\"f\"".to_vec()),
+    ];
+    for (what, m) in other {
+        let mut h = head();
+        m(&mut h);
+        let mut op = Operation::read(scope(), head(), 10);
+        op.reserve().expect("reserve");
+        op.credit_granted(&grant()).expect("grant");
+        let step = op.on_accepted(&accepted_read(&h)).expect(what);
+        assert!(
+            matches!(step, Step::Cancel(_, Failure::HeadMismatch)),
+            "{what}: {step:?}"
+        );
+        assert_eq!(op.state(), State::Failed, "{what}");
+    }
+}
+
+#[test]
+fn get_happy_path_and_byte_rules() {
+    // §3.13: windows, StreamEnd(total_len), Completed(ReadDone).
+    let mut op = streaming_read();
+    op.on_window_posted(&posted(0, 4)).expect("w0");
+    op.client_bytes_sent().expect("first byte");
+    op.on_window_posted(&posted(4, 6)).expect("w1");
+    op.on_stream_end(&StreamEnd { total_len: 10 }).expect("end");
+    let done = op.on_completed(&completed(outcome::Kind::ReadDone(ReadDone {
+        bytes_sent: 10,
+        checksum_verified: true,
+    })));
+    assert!(matches!(done, Ok(Step::Done(outcome::Kind::ReadDone(_)))));
+    // DENY: a gap, an overlap, past the expected bytes, a short StreamEnd, a ReadDone count that differs.
+    let mut op = streaming_read();
+    assert!(matches!(
+        op.on_window_posted(&posted(1, 4)),
+        Err(OrderError::Bytes { .. })
+    ));
+    let mut op = streaming_read();
+    op.on_window_posted(&posted(0, 4)).expect("w0");
+    assert!(op.on_window_posted(&posted(2, 4)).is_err(), "overlap");
+    assert!(op.on_window_posted(&posted(4, 7)).is_err(), "past 10");
+    assert!(
+        op.on_stream_end(&StreamEnd { total_len: 4 }).is_err(),
+        "short"
+    );
+    let mut op = streaming_read();
+    op.on_window_posted(&posted(0, 10)).expect("all");
+    op.on_stream_end(&StreamEnd { total_len: 10 }).expect("end");
+    assert!(
+        op.on_completed(&completed(outcome::Kind::ReadDone(ReadDone {
+            bytes_sent: 9,
+            checksum_verified: true,
+        })))
+        .is_err()
+    );
+    // A ranged GET counts against the range length, not the object length.
+    let mut op = Operation::read(scope(), head(), 3);
+    op.reserve().expect("reserve");
+    op.credit_granted(&grant()).expect("grant");
+    op.on_accepted(&accepted_read(&head())).expect("accepted");
+    assert!(
+        op.on_window_posted(&posted(0, 4)).is_err(),
+        "past the range"
+    );
+    op.on_window_posted(&posted(0, 3)).expect("range");
+    op.on_stream_end(&StreamEnd { total_len: 3 })
+        .expect("range end");
+}
+
+#[test]
+fn put_order_rules() {
+    // Completed before PermitSent is refused (§3.14: "PermitSent → Completed").
+    let mut op = streaming_put();
+    assert!(matches!(
+        op.on_completed(&completed(outcome::Kind::Committed(committed(&COMMIT)))),
+        Err(OrderError::NotNow { .. })
+    ));
+    // The permit's actual_len must be the bytes posted (§3.14 permit table).
+    let mut op = streaming_put();
+    op.window_posted(0, 4).expect("w0");
+    assert!(matches!(
+        op.finish_body(permit(5), &key()),
+        Err(OrderError::Invalid(ExecError::PermitBinding {
+            field: "actual_len"
+        }))
+    ));
+    assert_eq!(op.state(), State::Streaming, "nothing sent on a refusal");
+    // Windows continue the stream and are never empty.
+    let mut op = streaming_put();
+    assert!(op.window_posted(1, 4).is_err());
+    assert!(op.window_posted(0, 0).is_err());
+    // finish_body before Accepted, or windows before Accepted, are refused.
+    let mut op = dispatched_put();
+    assert!(op.window_posted(0, 4).is_err());
+    assert!(op.finish_body(permit(0), &key()).is_err());
+    // A Completed for another commit is refused.
+    let mut op = permit_sent_put();
+    assert!(
+        op.on_completed(&completed(outcome::Kind::Committed(committed(&[0xC1; 16]))))
+            .is_err()
+    );
+    // Window events: only while streaming; a grant never after StreamEnd.
+    let grant_ev = stream_event::Event::WindowGrant(WindowGrant { grants: vec![] });
+    let release_ev = stream_event::Event::WindowReleased(WindowReleased { seq: 0 });
+    let mut op = dispatched_put();
+    assert!(
+        op.on_window_event(&grant_ev).is_err(),
+        "grant before Accepted"
+    );
+    let mut op = streaming_put();
+    assert_eq!(op.on_window_event(&grant_ev), Ok(Step::Continue));
+    assert_eq!(op.on_window_event(&release_ev), Ok(Step::Continue));
+    let mut op = permit_sent_put();
+    assert!(
+        op.on_window_event(&grant_ev).is_err(),
+        "grant after StreamEnd"
+    );
+    assert_eq!(op.on_window_event(&release_ev), Ok(Step::Continue));
+    op.on_completed(&completed(outcome::Kind::Committed(committed(&COMMIT))))
+        .expect("done");
+    assert!(op.on_window_event(&release_ev).is_err(), "after Completed");
+}
+
+#[test]
+fn uncertain_put_reconciles_and_never_replays() {
+    // §3.19 row 7 / INV-RPC-07: permit delivered, session lost → Reconcile(commit_id, fence = true).
+    let mut op = permit_sent_put();
+    assert_eq!(
+        op.session_lost(),
+        Ok(Step::Reconcile(Reconcile {
+            commit_id: COMMIT.to_vec(),
+            fence_if_unpublished: true,
+        }))
+    );
+    assert_eq!(op.state(), State::Uncertain);
+    // A body or a window can never be sent again.
+    assert!(op.window_posted(10, 1).is_err());
+    assert!(op.finish_body(permit(10), &key()).is_err());
+    // Committed → Completed.
+    let r = ReconcileResult {
+        outcome: Some(reconcile_result::Outcome::Committed(committed(&COMMIT))),
+    };
+    assert!(matches!(op.on_reconcile_result(&r), Ok(Step::Done(_))));
+    // Fenced → Failed, nothing published.
+    let mut op = permit_sent_put();
+    op.deadline()
+        .expect("deadline after the permit is uncertain");
+    let r = ReconcileResult {
+        outcome: Some(reconcile_result::Outcome::Fenced(Fenced {})),
+    };
+    assert_eq!(op.on_reconcile_result(&r), Ok(Step::Fail(Failure::Fenced)));
+    // DENY: another commit, or Pending after a fence, is refused.
+    let mut op = permit_sent_put();
+    op.session_lost().expect("uncertain");
+    let r = ReconcileResult {
+        outcome: Some(reconcile_result::Outcome::Committed(committed(&[0xC1; 16]))),
+    };
+    assert!(op.on_reconcile_result(&r).is_err());
+    let r = ReconcileResult {
+        outcome: Some(reconcile_result::Outcome::Pending(Pending {})),
+    };
+    assert!(op.on_reconcile_result(&r).is_err());
+    // A Reconcile result outside Uncertain is refused.
+    let mut op = permit_sent_put();
+    let r = ReconcileResult {
+        outcome: Some(reconcile_result::Outcome::Fenced(Fenced {})),
+    };
+    assert!(op.on_reconcile_result(&r).is_err());
+}
+
+#[test]
+fn put_lost_before_the_permit_fails_without_reconcile() {
+    // §3.19 row 6: windows sent, no permit → no reselect; the request fails; the lb never buffers to replay.
+    let mut op = streaming_put();
+    op.window_posted(0, 4).expect("w0");
+    assert_eq!(
+        op.session_lost(),
+        Ok(Step::Fail(Failure::SessionLostBeforePermit))
+    );
+    // Before Accepted the dispatch may reselect (row 4).
+    let mut op = dispatched_put();
+    assert_eq!(op.session_lost(), Ok(Step::Reselect));
+    // Nothing sent yet: selection continues without using the alternate.
+    let mut op = Operation::put(scope());
+    assert_eq!(op.session_lost(), Ok(Step::Continue));
+    op.reserve().expect("reserve");
+    assert_eq!(
+        op.reserve_declined(RpcStatus::DeclinedOverload),
+        Ok(Step::Reselect)
+    );
+}
+
+#[test]
+fn get_retry_only_before_the_first_client_byte() {
+    // §3.19 row 5: response bytes not yet sent → reselect on the same pinned generation.
+    let mut op = streaming_read();
+    op.on_window_posted(&posted(0, 4)).expect("w0");
+    assert_eq!(op.session_lost(), Ok(Step::Reselect));
+    assert_eq!(op.bytes(), 0, "the retry starts the stream again");
+    // §3.19 row 6 / INV-RPC-14: bytes sent → terminate, never another worker or version.
+    let mut op = streaming_read();
+    op.on_window_posted(&posted(0, 4)).expect("w0");
+    op.client_bytes_sent().expect("first byte");
+    assert_eq!(op.session_lost(), Ok(Step::Terminate));
+    assert_eq!(op.state(), State::Terminated);
+}
+
+#[test]
+fn aborts_cancel_before_the_permit_and_change_nothing_after() {
+    // §3.17 rows 1-2.
+    let mut op = streaming_put();
+    let Ok(Step::Cancel(c, Failure::ClientAbort)) = op.client_abort() else {
+        panic!("client abort cancels");
+    };
+    assert_eq!(c.reason, CANCEL_CLIENT_ABORT);
+    let mut op = streaming_put();
+    let Ok(Step::Cancel(c, Failure::PayloadInvalid)) = op.payload_invalid() else {
+        panic!("payload invalid cancels");
+    };
+    assert_eq!(c.reason, CANCEL_PAYLOAD_INVALID);
+    // Before dispatch nothing is cancelled on the wire.
+    let mut op = Operation::put(scope());
+    assert_eq!(op.client_abort(), Ok(Step::Fail(Failure::ClientAbort)));
+    // §3.17 row 4: after the permit the outcome is the worker's.
+    let mut op = permit_sent_put();
+    assert_eq!(op.client_abort(), Ok(Step::Continue));
+    assert_eq!(op.state(), State::PermitSent);
+    // A GET has no payload_invalid.
+    let mut op = streaming_read();
+    assert!(op.payload_invalid().is_err());
+    // A deadline before the permit cancels with DEADLINE.
+    let mut op = streaming_put();
+    let Ok(Step::Cancel(c, Failure::Deadline)) = op.deadline() else {
+        panic!("deadline cancels");
+    };
+    assert_eq!(c.reason, CANCEL_DEADLINE);
+}
+
+#[test]
+fn terminal_states_refuse_everything() {
+    let mut op = permit_sent_put();
+    op.on_completed(&completed(outcome::Kind::Committed(committed(&COMMIT))))
+        .expect("done");
+    assert!(op.session_lost().is_err());
+    assert!(op.reserve().is_err());
+    assert!(op.client_abort().is_err());
+    assert!(op.on_accepted(&accepted_put()).is_err());
+}
