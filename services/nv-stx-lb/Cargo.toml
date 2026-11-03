@@ -21,7 +21,10 @@ provider-fabric = ["dep:nv-stx-fabric-transport"]
 # the `identity.files` table of its config only in a build with this feature. SEAM-19 §3.10: a development posture is
 # never a configuration key, so a production build refuses the table as an unknown key (exit 78). In no other feature
 # set; never in `default` or `generic`.
-bed-file-identity = []
+# WP-D0-16 P5-3c-1 (SEAM-13 §3.15a, 0.22): it also enables nv-stx-identity's `bed-files` (the unsigned admission-signers
+# decoder and the one-key `Pkcs8KeyStore`, INV-ID-56), rustls for the PEM files (`rustls::pki_types::pem`) and rustix
+# `fs` for the O_NOFOLLOW open and fstat of the admission and key files. A production build links none of them here.
+bed-file-identity = ["nv-stx-identity/bed-files", "dep:rustls", "dep:rustix"]
 
 [dependencies]
 nv-stx-runtime = { workspace = true }
@@ -56,12 +59,22 @@ zeroize = { workspace = true }
 # provider crate (the operator's standing order of 3 November 2026)
 serde = { workspace = true }
 tracing = { workspace = true }
+# WP-D0-16 P5-3c-1, `bed-file-identity` only: the PEM decoding of the bed's service certificate chain and PKCS#8 key
+# (rustls's re-export of rustls-pki-types; [library]), and the O_NOFOLLOW open and fstat of the private files (rustix
+# `fs`, as nv-stx-agent's updater-journal reader; never `libc`, and this crate stays forbid(unsafe_code))
+rustls = { workspace = true, optional = true }
+rustix = { workspace = true, optional = true, features = ["fs"] }
 
 # D35 CT-FFI-11 (generic host): the native-absence oracle for the bin unit test and tests/ct_ffi_11_artifact.rs.
 [dev-dependencies]
 nv-stx-testkit = { workspace = true }
 # P5-3a config tests build effective-config files
 serde_json = { workspace = true }
+# P5-3c-1 tests (bed build): the bed's admission fixtures are written in-test by an independent writer, nv-stx-identity's
+# `sign_decision`/`encode_admission_signers` and `cert::issue_mgmt_chain`, over P-256 keys from aws-lc-rs; the negative
+# signers files the encoder refuses to write (a `prod` domain, duplicates, 17 members) are built with nv-stx-dcbor
+aws-lc-rs = { workspace = true }
+nv-stx-dcbor = { workspace = true }
 
 [lints]
 workspace = true
