@@ -15,6 +15,8 @@ sha2 = { workspace = true }
 nv-stx-build = { workspace = true }
 # WP-D0-03 task 3: a negative assertion's expected guard must be a registered, active SEAM-20 code (T -> L0)
 nv-stx-errors = { workspace = true }
+# D36 D9-1a: `native_absence::run_traced_until_ready` stops a serving binary with SIGTERM (a syscall, no exec)
+rustix = { workspace = true, features = ["process"] }
 
 # Dev-dependencies only: the card-guard example (WP-M0-03 task 3, test tooling). `process` for the process-group
 # kill (a syscall, no exec, M0 V09), `mm` for mlockall, `fs` (workspace default) for statvfs.

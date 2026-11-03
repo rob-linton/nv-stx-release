@@ -2,18 +2,18 @@
 //!
 //! Skeleton created by WP-M0-02 (SEAM-01 §3.1-§3.2). Contract: SEAM-01 (crate boundary rules only; the code implements the seams in `seams-consumed`).
 //! Bodies arrive with the work packages that own this crate. The first startup step is already fixed: the process-wide
-//! rustls provider (SEAM-01 INV-WS-52). D36 D9-1a adds the CLI (SEAM-19 §3.2: `nv-stx-storage --config <path>`) and the
-//! `nv-stx.storage-config.v1` validation in [`config`]; the exec server and `READY=1` follow in D9-4.
+//! rustls provider (SEAM-01 INV-WS-52). D36 D9-1a adds the CLI (SEAM-19 §3.2: `nv-stx-storage --config <path>`), the
+//! `nv-stx.storage-config.v1` validation in [`config`], and the local start in [`serve`]: pool subtrees, the two local
+//! listeners, `READY=1`, and the stop on `SIGTERM`. The nvrpc/1 acceptor is D9-1b; the exec server D9-4.
 #![forbid(unsafe_code)]
 
 mod config;
+mod serve;
 
 use std::process::ExitCode;
 
 use nv_stx_errors::NvStxError;
 
-/// SEAM-19 L553 exit code `0`: the configuration is valid and the process stopped cleanly.
-const EXIT_OK: u8 = 0;
 /// SEAM-19 L553 exit code `64`, usage: no `--config`, or an extra argument. Never restarted.
 const EXIT_USAGE: u8 = 64;
 /// SEAM-19 §3.5 exit code `70`, internal error: a startup invariant failed and a restart would not fix it.
@@ -40,10 +40,9 @@ fn main() -> ExitCode {
 
 /// Storage's start, from its arguments (SEAM-19 §3.2 L386: `nv-stx-storage --config <path>`, nothing else).
 ///
-/// D9-1a validates the configuration and stops. The `storage.rpc.local` and `storage.payload.local` sockets, the exec
-/// server and the sd_notify `READY=1` follow in D9-4. A refusal is a `tracing::error!` event naming the rule and the key
-/// path (SEAM-18 owns the subscriber; until it is installed the event is not written anywhere, and the exit status
-/// alone carries the outcome).
+/// A valid configuration goes on to [`serve::run`], which binds, reports `READY=1` and serves until `SIGTERM` (exit 0).
+/// A refusal is a `tracing::error!` event naming the rule and the key path, plus one stderr line for the launcher
+/// (SEAM-18 owns the subscriber; until it is installed the event is not written anywhere).
 fn run(args: impl IntoIterator<Item = std::ffi::OsString>) -> u8 {
     let mut args = args.into_iter();
     let path = match (args.next(), args.next(), args.next()) {
@@ -70,14 +69,24 @@ fn run(args: impl IntoIterator<Item = std::ffi::OsString>) -> u8 {
             );
             #[cfg(feature = "bed-file-identity")]
             tracing::info!(identity = ?cfg.identity, "bed file identity (paths only)");
-            EXIT_OK
+            serve::run(&cfg)
         }
         Err(e) => {
             // SEAM-19 INV-DEP-30: exit 78 is never restarted and never looks ready
             tracing::error!(rule = e.rule(), error = %e, "configuration refused");
+            config_refused(&e);
             EXIT_CONFIG
         }
     }
+}
+
+/// The one stderr line the T1 launcher prints on a refused start (no tracing subscriber is installed yet).
+#[allow(
+    clippy::print_stderr,
+    reason = "the launcher's refusal line; no subscriber yet"
+)]
+fn config_refused(e: &config::StorageConfigError) {
+    eprintln!("nv-stx-storage: configuration refused ({}): {e}", e.rule());
 }
 
 /// The argv contract: exactly `--config <path>`; everything else is a usage error before any file is read.

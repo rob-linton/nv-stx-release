@@ -1,0 +1,413 @@
+//! Storage's start, local listeners and stop (D36 D9-1a §9; the operator's directive of 3 November 2026 22:1x, "make
+//! the storage binary and lb READY top priority", and the XO's rulings D1-D3).
+//!
+//! `READY=1` means local startup only (SEAM-19 §3.5 L547; INV-DEP-31 keeps management and data readiness apart): the
+//! configuration is valid, every `<pool>/nvstx/` exists (0700), and both local listeners are bound and listening. No
+//! metadata connection is made yet. Until the nvrpc/1 acceptor (D9-1b), an accepted connection is closed at once with
+//! no bytes: fail closed, never a fake `HELLO_ACK` (XO D2).
+
+use std::io;
+use std::os::fd::{AsFd, OwnedFd};
+use std::os::unix::fs::{DirBuilderExt, FileTypeExt, MetadataExt, PermissionsExt};
+use std::path::{Path, PathBuf};
+use std::sync::Arc;
+use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
+use std::time::Duration;
+
+use nv_stx_runtime::notify::{Notifier, spawn_watchdog, watchdog_interval};
+use nv_stx_runtime::service::{ShutdownSignals, SignalEvent};
+use rustix::fs::{FlockOperation, Mode, OFlags};
+use rustix::io::Errno;
+use rustix::net::{AddressFamily, SocketAddrUnix, SocketFlags, SocketType};
+
+use crate::config::{
+    LocalKind, POOL_SUBTREE, STORAGE_PAYLOAD_KIND, STORAGE_RPC_KIND, StorageConfig,
+};
+
+/// Why the start fails, and the SEAM-19 L553 exit code it maps to.
+#[derive(Debug)]
+pub(crate) enum StartError {
+    /// The environment the configuration names is wrong (a pool root missing or a symlink): exit 78, never restarted.
+    Config(String),
+    /// A start step failed and a restart would not fix it (a live socket at the path, a bind failure): exit 70.
+    Internal(String),
+}
+
+impl StartError {
+    pub(crate) fn exit_code(&self) -> u8 {
+        match self {
+            StartError::Config(_) => 78,
+            StartError::Internal(_) => 70,
+        }
+    }
+}
+
+impl core::fmt::Display for StartError {
+    fn fmt(&self, f: &mut core::fmt::Formatter<'_>) -> core::fmt::Result {
+        match self {
+            StartError::Config(s) | StartError::Internal(s) => f.write_str(s),
+        }
+    }
+}
+
+fn internal(what: &str, e: impl core::fmt::Display) -> StartError {
+    StartError::Internal(format!("{what}: {e}"))
+}
+
+/// Step 5: every pool root exists as a real directory, and `<pool>/nvstx/` is created 0700 (or already is a real
+/// directory). Nothing else is written.
+pub(crate) fn prepare_pools(cfg: &StorageConfig) -> Result<(), StartError> {
+    for pool in &cfg.pools {
+        // SEAM-04 INV-PF-10: writes resolve beneath a verified pool root; a missing or symlinked root refuses the start
+        let md = std::fs::symlink_metadata(pool).map_err(|e| {
+            StartError::Config(format!("pool {} cannot be read: {e}", pool.display()))
+        })?;
+        if !md.file_type().is_dir() {
+            return Err(StartError::Config(format!(
+                "pool {} is not a directory (a symlink is refused)",
+                pool.display()
+            )));
+        }
+        let sub = pool.join(POOL_SUBTREE);
+        match std::fs::symlink_metadata(&sub) {
+            Ok(m) if m.file_type().is_dir() => {}
+            Ok(_) => {
+                return Err(StartError::Config(format!(
+                    "{} is not a directory (a symlink is refused)",
+                    sub.display()
+                )));
+            }
+            Err(e) if e.kind() == io::ErrorKind::NotFound => {
+                std::fs::DirBuilder::new()
+                    .mode(0o700)
+                    .create(&sub)
+                    .map_err(|e| {
+                        StartError::Config(format!("{} cannot be created: {e}", sub.display()))
+                    })?;
+            }
+            Err(e) => {
+                return Err(StartError::Config(format!(
+                    "{} cannot be read: {e}",
+                    sub.display()
+                )));
+            }
+        }
+    }
+    Ok(())
+}
+
+/// A bound local listener, and the identity of the socket file it bound (so the stop unlinks only its own file).
+pub(crate) struct LocalListener {
+    fd: Arc<OwnedFd>,
+    path: PathBuf,
+    dev: u64,
+    ino: u64,
+}
+
+/// One accept thread per listener. tokio's `AsyncFd::new` is deprecated as unsound and its replacement is `unsafe`,
+/// which this crate forbids; a thread that polls with a 200 ms timeout and checks `stop` is safe and bounded.
+struct Acceptor {
+    stop: Arc<AtomicBool>,
+    thread: Option<std::thread::JoinHandle<()>>,
+}
+
+impl Acceptor {
+    fn spawn(which: &'static str, fd: Arc<OwnedFd>) -> Result<Self, StartError> {
+        let stop = Arc::new(AtomicBool::new(false));
+        let flag = Arc::clone(&stop);
+        let thread = std::thread::Builder::new()
+            .name(format!("storage-{which}-accept"))
+            .spawn(move || accept_loop(which, &fd, &flag))
+            .map_err(|e| internal("accept thread", e))?;
+        Ok(Acceptor {
+            stop,
+            thread: Some(thread),
+        })
+    }
+}
+
+impl Drop for Acceptor {
+    fn drop(&mut self) {
+        self.stop.store(true, Ordering::Relaxed);
+        if let Some(t) = self.thread.take() {
+            let _ = t.join();
+        }
+    }
+}
+
+/// Accepts each connection and closes it at once with no bytes (XO D2: never a fake `HELLO_ACK`, never a frame read).
+fn accept_loop(which: &str, fd: &OwnedFd, stop: &AtomicBool) {
+    use rustix::event::{PollFd, PollFlags, Timespec};
+    let timeout = Timespec {
+        tv_sec: 0,
+        tv_nsec: 200_000_000,
+    };
+    while !stop.load(Ordering::Relaxed) {
+        let mut fds = [PollFd::new(fd, PollFlags::IN)];
+        match rustix::event::poll(&mut fds, Some(&timeout)) {
+            Ok(0) | Err(Errno::INTR) => continue,
+            Ok(_) => {}
+            Err(e) => {
+                tracing::warn!(socket = which, error = %e, "poll failed");
+                std::thread::sleep(Duration::from_millis(100));
+                continue;
+            }
+        }
+        match rustix::net::accept_with(fd, SocketFlags::CLOEXEC | SocketFlags::NONBLOCK) {
+            Ok(conn) => {
+                drop(conn);
+                tracing::debug!(
+                    socket = which,
+                    "connection closed: no nvrpc/1 acceptor yet (D9-1a)"
+                );
+            }
+            Err(Errno::AGAIN | Errno::INTR | Errno::CONNABORTED) => {}
+            Err(e) => {
+                // back off rather than spin on a persistent accept error (EMFILE)
+                tracing::warn!(socket = which, error = %e, "accept failed");
+                std::thread::sleep(Duration::from_millis(100));
+            }
+        }
+    }
+}
+
+impl LocalListener {
+    /// Removes the socket file, but only if it is still the one this listener bound.
+    fn unlink(&self) {
+        if let Ok(md) = std::fs::symlink_metadata(&self.path)
+            && md.dev() == self.dev
+            && md.ino() == self.ino
+            && let Err(e) = std::fs::remove_file(&self.path)
+        {
+            tracing::warn!(path = %self.path.display(), error = %e, "socket file not removed at stop");
+        }
+    }
+}
+
+fn socket_type(kind: LocalKind) -> SocketType {
+    match kind {
+        LocalKind::Seqpacket => SocketType::SEQPACKET,
+        LocalKind::Stream => SocketType::STREAM,
+    }
+}
+
+/// Whether something accepts on `path` with this socket type: `Ok(false)` only for `ECONNREFUSED` (a stale file).
+fn live(path: &Path, kind: LocalKind) -> Result<bool, StartError> {
+    let probe = rustix::net::socket_with(
+        AddressFamily::UNIX,
+        socket_type(kind),
+        SocketFlags::CLOEXEC,
+        None,
+    )
+    .map_err(|e| internal("probe socket", e))?;
+    let addr = SocketAddrUnix::new(path).map_err(|e| internal("probe path", e))?;
+    match rustix::net::connect(&probe, &addr) {
+        Ok(()) => Ok(true),
+        Err(Errno::CONNREFUSED) => Ok(false),
+        Err(e) => Err(internal(
+            &format!("{} is in use or unreachable", path.display()),
+            e,
+        )),
+    }
+}
+
+/// Step 6, one listener: `AF_UNIX` of `kind` at `path`, mode 0660, `CLOEXEC`, listening.
+///
+/// SEAM-12 INV-NET-05: a listening socket is a §3.3 registry row (0x0021/0x0022, held to the seam document by the
+/// config tests). Interim per the XO's ruling D3 (3 November 2026): it is created here because the P4b `Binder` does
+/// not exist yet; it moves into the `Binder` when P4b lands.
+pub(crate) fn bind_local(path: &Path, kind: LocalKind) -> Result<LocalListener, StartError> {
+    // SEAM-12 INV-NET-05: the 0x0021/0x0022 rows only; interim service-local bind until P4b's Binder (XO D3)
+    match std::fs::symlink_metadata(path) {
+        Err(e) if e.kind() == io::ErrorKind::NotFound => {}
+        Ok(md) if md.file_type().is_socket() => {
+            // a stale socket is removed only when nothing accepts on it; a live one is never stolen
+            if live(path, kind)? {
+                return Err(StartError::Internal(format!(
+                    "{} is bound by another live process",
+                    path.display()
+                )));
+            }
+            std::fs::remove_file(path).map_err(|e| internal("stale socket", e))?;
+        }
+        Ok(_) => {
+            return Err(StartError::Internal(format!(
+                "{} exists and is not a socket",
+                path.display()
+            )));
+        }
+        Err(e) => return Err(internal(&format!("{}", path.display()), e)),
+    }
+    let fd = rustix::net::socket_with(
+        AddressFamily::UNIX,
+        socket_type(kind),
+        SocketFlags::CLOEXEC | SocketFlags::NONBLOCK,
+        None,
+    )
+    .map_err(|e| internal("socket", e))?;
+    let addr = SocketAddrUnix::new(path).map_err(|e| internal("socket path", e))?;
+    rustix::net::bind(&fd, &addr).map_err(|e| internal(&format!("bind {}", path.display()), e))?;
+    std::fs::set_permissions(path, std::fs::Permissions::from_mode(0o660))
+        .map_err(|e| internal("socket mode", e))?;
+    rustix::net::listen(&fd, 128).map_err(|e| internal("listen", e))?;
+    let md = std::fs::symlink_metadata(path).map_err(|e| internal("socket file", e))?;
+    Ok(LocalListener {
+        fd: Arc::new(fd),
+        path: path.to_path_buf(),
+        dev: md.dev(),
+        ino: md.ino(),
+    })
+}
+
+/// `<runtime_dir>/storage/`: created 0750 only when absent (the bed); an existing one is never chmodded or chowned,
+/// and a symlink is refused. Then an exclusive `flock` on `.lock` inside it, held for the life of the process, so two
+/// starts cannot race between the liveness probe, the unlink and the bind.
+fn storage_runtime_dir(cfg: &StorageConfig) -> Result<OwnedFd, StartError> {
+    let dir = cfg
+        .rpc_socket()
+        .parent()
+        .map(Path::to_path_buf)
+        .ok_or_else(|| StartError::Internal("socket path has no directory".into()))?;
+    match std::fs::symlink_metadata(&dir) {
+        Ok(m) if m.file_type().is_dir() => {}
+        Ok(_) => {
+            return Err(StartError::Internal(format!(
+                "{} is not a directory (a symlink is refused)",
+                dir.display()
+            )));
+        }
+        Err(e) if e.kind() == io::ErrorKind::NotFound => {
+            std::fs::DirBuilder::new()
+                .recursive(true)
+                .mode(0o750)
+                .create(&dir)
+                .map_err(|e| internal(&format!("create {}", dir.display()), e))?;
+        }
+        Err(e) => return Err(internal(&format!("{}", dir.display()), e)),
+    }
+    let lock = rustix::fs::open(
+        dir.join(".lock"),
+        OFlags::CREATE | OFlags::RDWR | OFlags::CLOEXEC | OFlags::NOFOLLOW,
+        Mode::from_raw_mode(0o600),
+    )
+    .map_err(|e| internal("runtime lock", e))?;
+    rustix::fs::flock(lock.as_fd(), FlockOperation::NonBlockingLockExclusive).map_err(|_| {
+        StartError::Internal(format!(
+            "another nv-stx-storage holds {}",
+            dir.join(".lock").display()
+        ))
+    })?;
+    Ok(lock)
+}
+
+/// Runs storage after its configuration is valid: steps 4-9 of plan §9 D1. Returns the exit code.
+pub(crate) fn run(cfg: &StorageConfig) -> u8 {
+    let rt = match nv_stx_runtime::service::build_runtime(
+        &nv_stx_runtime::service::RuntimeSpec::new("storage"),
+    ) {
+        Ok(rt) => rt,
+        Err(e) => {
+            tracing::error!(error = %e, "runtime");
+            return 70;
+        }
+    };
+    rt.block_on(async {
+        match start_and_serve(cfg).await {
+            Ok(()) => 0,
+            Err(e) => {
+                // SEAM-19 INV-DEP-30: 78 and 70 are never restarted into a loop, and the process never looked ready
+                tracing::error!(error = %e, "start refused");
+                eprintln_reason(&e);
+                e.exit_code()
+            }
+        }
+    })
+}
+
+/// The launcher prints the stderr tail on a refused start (nv-stx2's T1 contract); with no tracing subscriber installed
+/// yet (SEAM-18), the reason is written there as one line.
+#[allow(
+    clippy::print_stderr,
+    reason = "the one start-refusal line the launcher reads; no subscriber yet"
+)]
+fn eprintln_reason(e: &StartError) {
+    eprintln!("nv-stx-storage: start refused: {e}");
+}
+
+async fn start_and_serve(cfg: &StorageConfig) -> Result<(), StartError> {
+    // step 4: the stop path exists before any long step
+    let mut signals = ShutdownSignals::install().map_err(|e| internal("signals", e))?;
+    // step 5
+    prepare_pools(cfg)?;
+    // step 6
+    let _lock = storage_runtime_dir(cfg)?;
+    let rpc = bind_local(&cfg.rpc_socket(), STORAGE_RPC_KIND)?;
+    let payload = match bind_local(&cfg.payload_socket(), STORAGE_PAYLOAD_KIND) {
+        Ok(l) => l,
+        Err(e) => {
+            rpc.unlink();
+            return Err(e);
+        }
+    };
+    // the accept threads run before READY, so a peer that connects at READY is served (closed, XO D2)
+    let acceptors = match (
+        Acceptor::spawn("rpc", Arc::clone(&rpc.fd)),
+        Acceptor::spawn("payload", Arc::clone(&payload.fd)),
+    ) {
+        (Ok(a), Ok(b)) => [a, b],
+        (Err(e), _) | (_, Err(e)) => {
+            rpc.unlink();
+            payload.unlink();
+            return Err(e);
+        }
+    };
+    // step 7: READY only now, with both listeners bound (SEAM-19 §3.5 L547)
+    let notifier = Notifier::from_env().map_err(|e| internal("NOTIFY_SOCKET", e))?;
+    let heartbeat = Arc::new(AtomicU64::new(0));
+    let _watchdog = match watchdog_interval(|k| std::env::var(k).ok()) {
+        Some(interval) => {
+            let seen = Arc::clone(&heartbeat);
+            let last = AtomicU64::new(u64::MAX);
+            // alive only while the serve loop's tick advances between two pings
+            Some(
+                spawn_watchdog(notifier.clone(), interval, move || {
+                    let now = seen.load(Ordering::Relaxed);
+                    now != last.swap(now, Ordering::Relaxed)
+                })
+                .map_err(|e| internal("watchdog", e))?,
+            )
+        }
+        None => None,
+    };
+    if let Err(e) = notifier.ready() {
+        rpc.unlink();
+        payload.unlink();
+        return Err(internal("READY=1", e));
+    }
+    // a READY storage that serves nothing must say so (plan §9.1 M9)
+    let _ = notifier.status("local startup only: no nvrpc/1 acceptor yet (D9-1a)");
+    tracing::info!(rpc = %rpc.path.display(), payload = %payload.path.display(), "ready (local startup)");
+    // step 8
+    let mut tick = tokio::time::interval(Duration::from_secs(1));
+    loop {
+        tokio::select! {
+            ev = signals.next() => match ev {
+                Some(SignalEvent::Stop(sig)) => {
+                    tracing::info!(?sig, "stop requested");
+                    break;
+                }
+                Some(SignalEvent::Reload) => tracing::info!("SIGHUP ignored: storage has no reload"),
+                None => break,
+            },
+            _ = tick.tick() => {
+                heartbeat.fetch_add(1, Ordering::Relaxed);
+            }
+        }
+    }
+    // step 9: STOPPING=1, stop accepting, then remove only our own socket files
+    let _ = notifier.stopping();
+    drop(acceptors);
+    rpc.unlink();
+    payload.unlink();
+    Ok(())
+}

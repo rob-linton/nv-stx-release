@@ -18,6 +18,20 @@ pub(crate) const DEFAULT_RUNTIME_DIR: &str = "/run/nv-stx";
 pub(crate) const STORAGE_RPC_SOCKET: &str = "storage/rpc.sock";
 /// SEAM-12 §3.3 listener 0x0022 `storage.payload.local`, relative to the runtime directory.
 pub(crate) const STORAGE_PAYLOAD_SOCKET: &str = "storage/payload.sock";
+/// The socket type of each local listener (SEAM-12 §3.3 transport column).
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) enum LocalKind {
+    /// `AF_UNIX` seqpacket (0x0021, SEAM-08 §3.7).
+    Seqpacket,
+    /// `AF_UNIX` stream (0x0022, SEAM-09 §3.13).
+    Stream,
+}
+/// 0x0021's socket type.
+pub(crate) const STORAGE_RPC_KIND: LocalKind = LocalKind::Seqpacket;
+/// 0x0022's socket type.
+pub(crate) const STORAGE_PAYLOAD_KIND: LocalKind = LocalKind::Stream;
+/// The longest Unix socket path `bind` takes: `sun_path` is 108 bytes on Linux, one of them the NUL.
+pub(crate) const MAX_SOCKET_PATH: usize = 107;
 /// The subtree of each pool that storage owns; the T1 launcher's `empty` (A3.7) removes exactly this.
 pub(crate) const POOL_SUBTREE: &str = "nvstx";
 /// The SEAM-02 `ServiceRole` name the effective config must carry.
@@ -242,6 +256,15 @@ pub(crate) fn parse(bytes: &[u8]) -> Result<StorageConfig, StorageConfigError> {
         v.runtime_dir.as_deref().unwrap_or(DEFAULT_RUNTIME_DIR),
         "runtime_dir",
     )?;
+    // a socket path `bind` cannot take is a configuration error now, never a confusing start failure later
+    for rel in [STORAGE_RPC_SOCKET, STORAGE_PAYLOAD_SOCKET] {
+        if runtime_dir.join(rel).as_os_str().len() > MAX_SOCKET_PATH {
+            return Err(field(
+                "runtime_dir",
+                "too long: a socket path must fit in 107 bytes",
+            ));
+        }
+    }
     #[cfg(feature = "bed-file-identity")]
     let identity = {
         let f = v.identity.files;

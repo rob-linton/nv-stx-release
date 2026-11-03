@@ -7,7 +7,7 @@
 
 use std::path::{Path, PathBuf};
 
-use nv_stx_testkit::native_absence::run_traced;
+use nv_stx_testkit::native_absence::run_traced_until_ready;
 use serde_json::{Map, Value, json};
 
 /// The golden storage config, written by the independent `tools/fixture-ref/effective_config_ref.py` (D9-1a).
@@ -22,6 +22,8 @@ const GOLDEN: &str = concat!(
 fn valid_config() -> PathBuf {
     let dir = std::env::temp_dir().join(format!("nvstx-ct-ffi-11-storage-{}", std::process::id()));
     std::fs::create_dir_all(&dir).expect("scratch");
+    // D9-1a §9: the start refuses a missing pool root (78), so the pool exists before the run
+    std::fs::create_dir_all(dir.join("pool")).expect("pool root");
     let mut values = json!({
         "pools": [dir.join("pool").to_str().expect("utf-8")],
         "metadata": { "pd_endpoints": ["127.0.0.1:2379"] },
@@ -70,17 +72,19 @@ fn exit_code(args: &[&str]) -> Option<i32> {
         .code()
 }
 
-/// D9-1a, the release CLI end to end: the independent writer's golden config starts and stops the real binary (exit 0)
-/// in a production build, and the bed build, which requires `identity.files`, refuses the same file (exit 78). The
-/// placeholder argv the T1 launcher carried before D9-1a is a usage error (64).
+/// D9-1a, the release CLI end to end. The golden config's decode verdict is checked at the config layer
+/// (`config::tests::the_independent_writers_golden_config_decodes`). Run through the binary it is a DENY: in a
+/// production build its pool root `/srv/nv-stx/pools/p0` is absent, so the start refuses (78) before any socket; a bed
+/// build refuses the file itself (78). Its PRESERVE pair is `tests/storage_start.rs` (a pool that exists: READY, then
+/// exit 0 on SIGTERM). The placeholder argv the T1 launcher carried before D9-1a is a usage error (64).
 #[test]
 fn ct_dep_storage_cli_takes_the_golden_config() {
-    let want = if cfg!(feature = "bed-file-identity") {
-        78
-    } else {
-        0
-    };
-    assert_eq!(exit_code(&["--config", GOLDEN]), Some(want));
+    // the verdict depends on the host: never run a server against a real pool path
+    assert!(
+        std::fs::symlink_metadata("/srv/nv-stx/pools/p0").is_err(),
+        "harness: /srv/nv-stx/pools/p0 exists on this host; the golden DENY would start a server (NO DATA)"
+    );
+    assert_eq!(exit_code(&["--config", GOLDEN]), Some(78));
     assert_eq!(
         exit_code(&["--run-dir", "/r", "--data-dir", "/d"]),
         Some(64)
@@ -114,12 +118,14 @@ fn ct_ffi_11_storage_artifact_loads_no_native_code() {
         lib_path = format!("{}:{lib_path}", dir.display());
     }
     let config = valid_config();
-    let run = run_traced(
+    // D9-1a §9: storage now serves until SIGTERM, so the run waits for READY=1, stops it and then reads the trace
+    let run = run_traced_until_ready(
         Path::new(env!("CARGO_BIN_EXE_nv-stx-storage")),
         &["--config", config.to_str().expect("utf-8")],
         &[("LD_LIBRARY_PATH", &lib_path)],
+        std::time::Duration::from_secs(30),
     )
-    .expect("spawn nv-stx-storage");
+    .expect("run nv-stx-storage to READY and stop it");
     assert!(
         run.harness_healthy(),
         "harness: NO DATA, LD_DEBUG reported no C library: {:?}",

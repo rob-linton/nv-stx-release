@@ -2674,8 +2674,10 @@ dependencies = [
  "nv-stx-topology",
  "nv-stx-transport",
  "nv-stx-types",
+ "rustix",
  "serde",
  "serde_json",
+ "tokio",
  "tracing",
 ]
 

@@ -224,6 +224,12 @@ fn every_field_rule_refuses() {
             |v| v["runtime_dir"] = json!("run/nv-stx"),
             "absolute",
         ),
+        (
+            "runtime_dir",
+            // 87 + "/storage/payload.sock" (21) = 108 bytes: one over the sun_path limit
+            |v| v["runtime_dir"] = json!(format!("/{}", "r".repeat(86))),
+            "107 bytes",
+        ),
     ];
     for (i, (key, edit, rule)) in cases.into_iter().enumerate() {
         let mut v = values(&format!("field-{i}"));
@@ -358,6 +364,85 @@ fn the_bed_build_takes_paths_and_checks_the_key_files() {
     let mut v = values("bed-symlink-ok");
     v["identity"]["files"]["service_key"] = json!(target);
     assert!(parse(&file(v, ROLE)).is_ok());
+}
+
+/// The socket paths and types come from SEAM-12 §3.3, an independent source: the 0x0021 and 0x0022 registry rows of
+/// the seam document must name exactly the constants storage binds. A seam edit turns this red.
+#[test]
+fn the_local_sockets_are_the_seam_12_rows() {
+    let doc = std::fs::read_to_string(
+        PathBuf::from(env!("CARGO_MANIFEST_DIR"))
+            .join("../../PLANS/architecture/seams/SEAM-12-network-topology.md"),
+    )
+    .expect("harness: the SEAM-12 document is readable");
+    let row = |id: &str| -> Vec<String> {
+        let line = doc
+            .lines()
+            .find(|l| l.starts_with(&format!("| {id} |")))
+            .unwrap_or_else(|| panic!("SEAM-12 §3.3 has no row {id}"));
+        line.split('|').map(|c| c.trim().to_owned()).collect()
+    };
+    for (id, name, path, kind) in [
+        (
+            "0x0021",
+            "storage.rpc.local",
+            STORAGE_RPC_SOCKET,
+            STORAGE_RPC_KIND,
+        ),
+        (
+            "0x0022",
+            "storage.payload.local",
+            STORAGE_PAYLOAD_SOCKET,
+            STORAGE_PAYLOAD_KIND,
+        ),
+    ] {
+        let cells = row(id);
+        // | id | name | binder | plane | transport | path ... |
+        assert_eq!(cells[2], format!("`{name}`"), "{id} name");
+        assert_eq!(cells[3], "nv-stx-storage", "{id} binder");
+        assert_eq!(cells[4], "Local", "{id} plane");
+        let want = match kind {
+            LocalKind::Seqpacket => "`AF_UNIX` seqpacket",
+            LocalKind::Stream => "`AF_UNIX` stream",
+        };
+        assert!(cells[5].starts_with(want), "{id} transport: {}", cells[5]);
+        assert!(
+            cells[6].starts_with(&format!("`{path}`")),
+            "{id} path: {}",
+            cells[6]
+        );
+    }
+}
+
+#[test]
+fn the_longest_socket_path_that_fits_is_accepted() {
+    // PRESERVE pair of the length case: 86 + "/storage/payload.sock" (21) = 107 bytes
+    let mut v = values("len-ok");
+    v["runtime_dir"] = json!(format!("/{}", "r".repeat(85)));
+    let c = parse(&file(v, ROLE)).expect("valid");
+    assert_eq!(c.payload_socket().as_os_str().len(), MAX_SOCKET_PATH);
+}
+
+/// The golden storage config, written by the independent `tools/fixture-ref/effective_config_ref.py` (D9-1a). Its
+/// decode verdict is checked here, at the layer that owns it; the binary's start needs a pool that exists.
+#[test]
+fn the_independent_writers_golden_config_decodes() {
+    let golden =
+        PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("tests/fixtures/storage-config.v1.json");
+    let got = load(&golden);
+    if cfg!(feature = "bed-file-identity") {
+        // DENY: a bed build requires `identity.files`, which the golden production file lacks
+        assert!(
+            matches!(got, Err(StorageConfigError::Effective(_))),
+            "{got:?}"
+        );
+    } else {
+        // PRESERVE: the production build takes the independent writer's bytes, digest and canonical form
+        let c = got.expect("golden decodes");
+        assert_eq!(c.pools, vec![PathBuf::from("/srv/nv-stx/pools/p0")]);
+        assert_eq!(c.runtime_dir, PathBuf::from("/run/nvstx-golden"));
+        assert_eq!(c.generation, 1);
+    }
 }
 
 #[test]

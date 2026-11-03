@@ -63,6 +63,11 @@ nv-stx-fabric-transport = { workspace = true, optional = true }
 # provider crate, as in nv-stx-lb
 serde = { workspace = true }
 tracing = { workspace = true }
+# D9-1a §9 (start, bind, READY): the runtime's select loop on the stop signals and the watchdog tick; rustix's safe
+# socket, poll and flock API for the two local listeners and the runtime-dir lock (`process` for the tests' SIGTERM).
+# Both [library], already in the graph (nv-stx-runtime, nv-stx-transport, nv-stx-extension).
+tokio = { workspace = true, features = ["rt", "macros", "time"] }
+rustix = { workspace = true, features = ["net", "fs", "event", "process"] }
 
 # D35 CT-FFI-11 (generic host): the native-absence oracle for the bin unit test and tests/ct_ffi_11_artifact.rs.
 [dev-dependencies]
