@@ -142,7 +142,7 @@ pub fn run(root: &Path, o: &Opts) -> Result<bool> {
         "test (feature packages, all features)",
         feature_pkgs.is_empty() || run_status(&mut cargo(root, &test_args, j))?,
     );
-    // CT-WS-60 R4 (SEAM-01 0.43): every data service builds with no provider, one invocation each so no other
+    // CT-WS-60 R4 (SEAM-01 0.44): every data service builds with no provider, one invocation each so no other
     // package's features unify in; the core-only artifacts link none at all (INV-WS-09)
     let mut zero = true;
     for pkg in ZERO_PROVIDER_SERVICES {
@@ -308,7 +308,7 @@ mod tests {
         assert_eq!(DEFAULT_TEST_ARGS, ["test", "--workspace", "--locked"]);
     }
 
-    /// CT-WS-60 R4 (SEAM-01 0.43): the zero-provider build covers exactly the `[artifacts]` packages that may link a
+    /// CT-WS-60 R4 (SEAM-01 0.44): the zero-provider build covers exactly the `[artifacts]` packages that may link a
     /// provider, so a new data service cannot be left out, and each invocation builds one package with no default
     /// features and every target.
     #[test]
