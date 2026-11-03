@@ -82,6 +82,33 @@ fn xor(b: &[u8]) -> Vec<u8> {
 /// The family the xor fixture declares and its admission names.
 const XOR: &str = "nv-stx.test.xor.v1";
 
+/// CT-EXT-93 DENY: a timeout so large that its deadline overflows is refused before anything is submitted
+/// (`NVSTX_E_INVALID_ARGUMENT`, -1): no completion is owed, the module is not fail-stopped, and the caller's output is
+/// untouched. A HANG op is used, so a batch that was submitted anyway would never complete and the module would
+/// fail-stop. PRESERVE: the same module's next batch, with an ordinary timeout, round-trips.
+#[test]
+fn ct_ext_93_an_overflowing_deadline_is_refused_before_submit() {
+    let (path, digest) = copy_of("cabi_fixture");
+    let mut m = CAbiModule::load(&File::open(&path).unwrap(), &digest, XOR, b"").expect("load");
+    let mut out = vec![0xEEu8; 8];
+    let hang: &[u8] = b"HANG....";
+    assert_eq!(
+        m.run_batch(&[hang], &mut [&mut out], Duration::MAX),
+        Err(CAbiError::Provider(-1))
+    );
+    assert!(!m.is_fail_stopped(), "nothing was submitted");
+    assert_eq!(out, vec![0xEEu8; 8]);
+    let ok: &[u8] = b"fine";
+    let mut out = vec![0u8; ok.len()];
+    assert_eq!(
+        m.run_batch(&[ok], &mut [&mut out], Duration::from_secs(2)),
+        Ok(4)
+    );
+    assert_eq!(out, xor(ok));
+    drop(m);
+    let _ = std::fs::remove_file(&path);
+}
+
 /// CT-EXT-93 DENY (nv-stx3's R1 on #564): the loader binds the admitted family before `init`. (a) The xor library
 /// admitted as another family is refused. (b) A library whose family is the admitted one but uses a completion record
 /// this loader cannot receive (`cabi_fixture_other`, family `nv-stx.test.other.v1`, not in `BASIC_RECORD_FAMILIES`)

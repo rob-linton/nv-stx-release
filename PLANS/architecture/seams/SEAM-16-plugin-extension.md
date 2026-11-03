@@ -138,6 +138,9 @@ crates/nv-stx-package/         L2, forbid; SEAM_VERSIONS = [("SEAM-16","0.3"),("
                        AdmissionMode, VerificationRecord (19)   src/signature.rs  envelope, signer policy (19)
 crates/nv-stx-provider-sdk/    L2, forbid: facade re-exporting provider traits (including the SEAM-11 topology traits
                                re-exported by extension-api) for L5 providers; `doubles` feature (dev-only)
+crates/nv-stx-provider-abi/    L2, native(`generated`), provisional (0.19; SEAM-01 0.46): the provider C ABI export
+                               shim (`CAbiProvider`, `export_provider!`) of the CT-EXT-46 prototype; removed if
+                               OD-EXT-03 selects static
 crates/nv-stx-extension/       L4, restricted(`sandbox::spawn`; `providers::cabi` only under `cabi-prototype`, 0.19), card
   Cargo.toml   [package.metadata.nv-stx] seams-owned = ["SEAM-16"]
                seams-consumed includes "SEAM-25" (depends on nv-stx-billing for MeterCounterSet, §3.25)
@@ -145,9 +148,11 @@ crates/nv-stx-extension/       L4, restricted(`sandbox::spawn`; `providers::cabi
   src/resolver.rs      BindingResolver (plan cache keyed by bucket + BindingSetGeneration + PipelineGeneration)
   src/broker/          ProcessingBroker, session handle tables, output validation, egress broker
   src/jobs/            JobCoordinator, outbox consumers, scheduler, replay
-  src/sandbox/         spawn.rs (only unsafe module), policy.rs, supervisor.rs, warm.rs
+  src/sandbox/         spawn.rs (the only unsafe module by default; `providers::cabi` also, under `cabi-prototype`),
+                       policy.rs, supervisor.rs, warm.rs
   src/rpc/             nvwk/1 server, version negotiation, method allowlists
-  src/providers/       admission.rs, cabi.rs (libloading, only if OD-EXT-03 selects cdylib), process.rs (nvpv/1
+  src/providers/       admission.rs, cabi.rs (the provisional `CAbiModule` loader over `libc::dlopen`, compiled only
+                       under the non-default `cabi-prototype`, 0.19 §3.19.4; kept or removed by OD-EXT-03), process.rs (nvpv/1
                        host side for data-service-hosted provider processes; codec from extension-api)
   src/release.rs       evidence and release transitions (calls kernel::publication::release)
   features: gate (lb), full (storage) — OD-EXT-04
@@ -1926,7 +1931,8 @@ LZ4 plus compatible DOCA decompression (MVP §2 L70; MVP §10 L635; NVI §2 NVI-
 inconsistent between the library matrix and guide (NVI §2 NVI-13 L99), so [PROPOSED] the M0 CP-011 baseline is
 software AES-GCM on the Arm cores (`aws-lc-rs`, SEAM-01 §3.14) and any DOCA AES-GCM path is "qualify in M0" on
 the fsp01 DOCA 3.5.0098 stack (D26) and separately on BF4 (OD-EXT-25). Capability discovery reports per-direction and
-per-algorithm support [ARCH] (NVI §2 NVI-13 L101).
+per-algorithm support [ARCH] (NVI §2 NVI-13 L101). The cdylib side of that measurement is the provisional prototype of
+§3.19.4 (0.19), which settles nothing about OD-EXT-03 by existing.
 
 #### 3.19.4 Provider C ABI v1 (CAbiModule)
 
