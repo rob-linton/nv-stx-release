@@ -60,6 +60,9 @@ pub struct FixtureParts {
     pub principal_mirrors: Vec<(NamespaceScope, PrincipalId, u64)>,
     /// `(namespace, generation)`: the tenant mirror generations (SEAM-03 0.17, OD-MD-29; 0 refused).
     pub tenant_mirrors: Vec<(NamespaceScope, u64)>,
+    /// `(namespace, tenant root principal)`: the `namespace_owner` stand-ins (SEAM-03 0.18, OD-MD-29; a `PrincipalId`
+    /// is never zero by construction; a namespace listed twice is refused).
+    pub namespace_owners: Vec<(NamespaceScope, PrincipalId)>,
 }
 
 /// The skeleton's endpoint directory, assignments, credential records, mirror generations, ring key and clock (see the
@@ -70,6 +73,7 @@ pub struct LbAdapterFixture {
     records: Vec<S3CredentialRecord>,
     principal_mirrors: Vec<(NamespaceScope, PrincipalId, NonZeroU64)>,
     tenant_mirrors: Vec<(NamespaceScope, NonZeroU64)>,
+    namespace_owners: Vec<(NamespaceScope, PrincipalId)>,
     opener: RingSecretOpener,
     now_ms: u64,
 }
@@ -119,12 +123,22 @@ impl LbAdapterFixture {
             .iter()
             .map(|(s, g)| Ok((*s, nz(*g)?)))
             .collect::<Result<_, AuthError>>()?;
+        // a namespace has one tenant root principal: two values would make the answer depend on list order
+        let owners = &parts.namespace_owners;
+        if owners
+            .iter()
+            .enumerate()
+            .any(|(i, (s, _))| owners.iter().take(i).any(|(e, _)| e == s))
+        {
+            return Err(AuthError::InvalidInput);
+        }
         Ok(Self {
             endpoints: parts.endpoints,
             assignments: parts.assignments,
             records,
             principal_mirrors,
             tenant_mirrors,
+            namespace_owners: parts.namespace_owners,
             opener: RingSecretOpener::new([(RING_KEY_ID, parts.ring_key)])?,
             now_ms: parts.now_ms,
         })
@@ -206,6 +220,13 @@ impl GuardStandIns for &LbAdapterFixture {
             .iter()
             .find(|(s, _)| s == scope)
             .map(|(_, g)| *g)
+    }
+    fn namespace_owner(&self, scope: &NamespaceScope) -> Option<PrincipalId> {
+        // SEAM-03 INV-MD-02: keyed by the whole (tenant, namespace) scope, never by the namespace ID alone
+        self.namespace_owners
+            .iter()
+            .find(|(s, _)| s == scope)
+            .map(|(_, p)| *p)
     }
 }
 

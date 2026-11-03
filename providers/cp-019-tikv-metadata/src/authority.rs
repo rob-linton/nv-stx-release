@@ -46,6 +46,7 @@ use nv_stx_metadata::authority::{
 use nv_stx_metadata::error::MdCodecError;
 use nv_stx_metadata::families::validate_key;
 use nv_stx_metadata::key::{DomainClass, read_header};
+use nv_stx_metadata::records::policy_state::{BucketNameEntry, BucketRecord, BucketState};
 use nv_stx_metadata::records::publication::{
     EntryKind, ObjectHead, ObjectVersion, PublicVersionKind, PublicationMarker, decode_object_head,
 };
@@ -157,40 +158,104 @@ impl WriteBuffer {
     }
 }
 
-/// BucketEncryptionProfile, BucketTransformConfig and BucketRecord family tags (SEAM-03 §3.4.4).
+/// BucketEncryptionProfile, BucketTransformConfig, BucketNameCatalog and BucketRecord family tags (SEAM-03 §3.4.4).
 const FAMILY_BUCKET_ENCRYPTION_PROFILE: u8 = 0xC1;
 const FAMILY_BUCKET_TRANSFORM_CONFIG: u8 = 0xC2;
+const FAMILY_BUCKET_NAME_CATALOG: u8 = 0x02;
 const FAMILY_BUCKET_RECORD: u8 = 0x03;
 
-/// SEAM-03 0.16 §3.6.1 (owner ruling C2): a write set that mutates a bucket's `0xC1` or `0xC2` record must also
-/// mutate that bucket's BucketRecord `0x03`, whose denormalised `context` the `ReadPolicyState` read serves. CP-019
-/// enforces it on every commit, never its callers; a refused write set writes nothing.
+/// One buffered mutation as [`check_bucket_context_coupling`] sees it: its key and, for a put, the body's
+/// `schema_version` and bytes (a delete has none).
+#[derive(Clone, Copy, Debug)]
+pub struct CoupledWrite<'a> {
+    pub key: &'a [u8],
+    pub put: Option<(u16, &'a [u8])>,
+}
+
+/// SEAM-03 §3.6.1 (0.16, owner ruling C2; 0.18, lane nv-stx's #522 advisories 1 and 4): the BucketContext inputs
+/// change only with the bucket's BucketRecord `0x03`, whose denormalised `context` the `ReadPolicyState` read serves.
+/// CP-019 enforces it on every commit, never its callers, over the whole write set; a refused write set writes nothing.
+/// - A `0xC1` or `0xC2` mutation needs a `0x03` mutation of that bucket.
+/// - (0.18) A catalog entry `0x02` put needs a `0x03` put of the bucket it names, and that record `Active` (SEAM-02
+///   §3.15 releases the name at the `Deleting` commit).
+/// - (0.18) A `0x02` delete needs a `0x03` put in the same namespace (its key holds the name only, and the check reads
+///   no stored state, so it cannot name the bucket).
 ///
 /// # Errors
-/// `MD_VALUE_MALFORMED` (a writer never stores what a reader refuses) for an uncoupled change, or a key of those
-/// families that does not decode.
+/// `MD_VALUE_MALFORMED` (a writer never stores what a reader refuses) for an uncoupled change, or a key or body of
+/// those families that does not decode.
 pub fn check_bucket_context_coupling<'a>(
-    keys: impl IntoIterator<Item = &'a [u8]>,
+    writes: impl IntoIterator<Item = CoupledWrite<'a>>,
 ) -> Result<(), MdError> {
     let mut inputs = Vec::new();
     let mut records = Vec::new();
-    for key in keys {
-        let (h, mut r) = read_header(key)?;
+    // (tenant, namespace, bucket) of each 0x03 put, with whether it leaves the record Active
+    let mut record_puts = Vec::new();
+    // the bucket each 0x02 put names, and the (tenant, namespace) of each 0x02 delete
+    let mut catalog_puts = Vec::new();
+    let mut catalog_deletes = Vec::new();
+    for w in writes {
+        let (h, mut r) = read_header(w.key)?;
         if h.domain != DomainClass::Namespace {
             continue;
         }
-        let into = match h.family {
-            FAMILY_BUCKET_ENCRYPTION_PROFILE | FAMILY_BUCKET_TRANSFORM_CONFIG => &mut inputs,
-            FAMILY_BUCKET_RECORD => &mut records,
-            _ => continue,
-        };
-        // the namespace (tenant, namespace) and the bucket name one bucket; both families key by bucket_id first
-        into.push((h.tenant, h.namespace, r.id()?));
+        let ns = (h.tenant, h.namespace);
+        match (h.family, w.put) {
+            (FAMILY_BUCKET_ENCRYPTION_PROFILE | FAMILY_BUCKET_TRANSFORM_CONFIG, _) => {
+                // the namespace (tenant, namespace) and the bucket name one bucket; these families key by bucket_id
+                inputs.push((ns, r.id()?));
+            }
+            (FAMILY_BUCKET_RECORD, put) => {
+                let bucket = r.id()?;
+                records.push((ns, bucket));
+                if let Some((version, body)) = put {
+                    let rec = BucketRecord::decode_body(body, version)?;
+                    record_puts.push((ns, bucket, rec.state == BucketState::Active as i32));
+                }
+            }
+            (FAMILY_BUCKET_NAME_CATALOG, Some((version, body))) => {
+                let entry = BucketNameEntry::decode_body(body, version)?;
+                let bucket: [u8; 16] = entry.bucket_id.as_slice().try_into().map_err(|_| {
+                    MdCodecError::ValueMalformed("catalog bucket_id is not 16 bytes")
+                })?;
+                catalog_puts.push((ns, bucket));
+            }
+            (FAMILY_BUCKET_NAME_CATALOG, None) => catalog_deletes.push(ns),
+            _ => {}
+        }
     }
     // SEAM-03 INV-MD-38: a BucketContext input never changes without its BucketRecord rewritten in the same commit
     if inputs.iter().any(|b| !records.contains(b)) {
         return Err(MdCodecError::ValueMalformed(
             "a bucket encryption or transform record changed without its BucketRecord",
+        )
+        .into());
+    }
+    // SEAM-03 INV-MD-38: (0.18) the catalog entry carries the context's bucket_generation and the owner, so it is an
+    // input too; and it names only an Active bucket, so the read side's refusal of one that is not is corruption
+    for (ns, bucket) in &catalog_puts {
+        match record_puts.iter().find(|(n, b, _)| n == ns && b == bucket) {
+            None => {
+                return Err(MdCodecError::ValueMalformed(
+                    "a bucket catalog entry written without its BucketRecord",
+                )
+                .into());
+            }
+            Some((_, _, false)) => {
+                return Err(MdCodecError::ValueMalformed(
+                    "a bucket catalog entry names a bucket that is not Active",
+                )
+                .into());
+            }
+            Some(_) => {}
+        }
+    }
+    if catalog_deletes
+        .iter()
+        .any(|ns| !record_puts.iter().any(|(n, _, _)| n == ns))
+    {
+        return Err(MdCodecError::ValueMalformed(
+            "a bucket catalog entry deleted without a BucketRecord write",
         )
         .into());
     }
@@ -644,9 +709,13 @@ impl GuardedTxn for TikvTxn<'_> {
             }
         }
         // SEAM-03 INV-MD-38: §3.6.1's coupling is checked over the whole write set before anything is applied
-        if let Err(e) =
-            check_bucket_context_coupling(self.buf.muts.iter().map(|m| m.key.as_slice()))
-        {
+        if let Err(e) = check_bucket_context_coupling(self.buf.muts.iter().map(|m| CoupledWrite {
+            key: m.key.as_slice(),
+            put: match &m.op {
+                Op::Put { header, body } => Some((header.schema_version, body.as_slice())),
+                Op::Delete => None,
+            },
+        })) {
             return Err(self.abort(e).await);
         }
         if let Err(e) = self.apply().await {

@@ -26,7 +26,7 @@ skill   = ".claude/skills/nv-stx-seam-domain-model/SKILL.md"
 id      = "SEAM-03"
 slug    = "metadata-store"
 code    = "MD"
-version = "0.17"
+version = "0.18"
 doc     = "PLANS/architecture/seams/SEAM-03-metadata-store.md"
 skill   = ".claude/skills/nv-stx-seam-metadata-store/SKILL.md"
 

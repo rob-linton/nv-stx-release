@@ -442,8 +442,13 @@ fn bucket_context_inputs_never_change_without_the_bucket_record() {
     let transform = key(0x22, 0xC2, 0x42, Some(3));
     let encryption = key(0x22, 0xC1, 0x42, None);
     let record = key(0x22, 0x03, 0x42, None);
-    let check =
-        |keys: &[&Vec<u8>]| check_bucket_context_coupling(keys.iter().map(|k| k.as_slice()));
+    // key-only writes (deletes): the 0xC1/0xC2 rule counts any 0x03 mutation
+    let check = |keys: &[&Vec<u8>]| {
+        check_bucket_context_coupling(keys.iter().map(|k| CoupledWrite {
+            key: k.as_slice(),
+            put: None,
+        }))
+    };
     // DENY: 0xC2 changed, 0x03 not rewritten (the stale-context write the read could not see)
     assert_eq!(
         code(&check(&[&transform]).unwrap_err()),
@@ -464,4 +469,104 @@ fn bucket_context_inputs_never_change_without_the_bucket_record() {
     let head = key(0x22, 0x10, 0x42, None);
     check(&[&head]).unwrap();
     check(&[]).unwrap();
+}
+
+/// SEAM-03 0.18 §3.6.1 (lane nv-stx's #522 advisories 1 and 4): the catalog entry `0x02` is coupled to its
+/// BucketRecord `0x03` (a put needs the named bucket's `0x03` put, Active; a delete needs a `0x03` put in the namespace).
+#[test]
+fn a_bucket_catalog_entry_never_changes_without_its_record() {
+    use nv_stx_metadata::key::KeyBuf;
+    use nv_stx_metadata::records::policy_state::{
+        BucketNameEntry, BucketRecord, BucketState, POLICY_STATE_SCHEMA_VERSION, Versioning,
+    };
+    use nv_stx_metadata::records::publication::encode_body;
+    let rec_key = |ns: u8, bucket: u8| {
+        let mut k = KeyBuf::namespace(&[0x11; 16], &[ns; 16], 0x03).unwrap();
+        k.id(&[bucket; 16]).unwrap();
+        k.finish().unwrap()
+    };
+    let name_key = |ns: u8, name: &[u8]| {
+        let mut k = KeyBuf::namespace(&[0x11; 16], &[ns; 16], 0x02).unwrap();
+        k.esc(name);
+        k.finish().unwrap()
+    };
+    let entry = |bucket: u8| {
+        encode_body(&BucketNameEntry {
+            bucket_id: vec![bucket; 16],
+            owner_principal: vec![0x50; 16],
+            generation: 5,
+            encryption_profile: vec![0x0E; 16],
+        })
+        .unwrap()
+    };
+    let record = |bucket: u8, state: BucketState| {
+        let ctx = nv_stx_types::BucketContext {
+            bucket: nv_stx_types::id::BucketId::from_bytes([bucket; 16]).unwrap(),
+            bucket_generation: nv_stx_types::generation::BucketGeneration::new(5).unwrap(),
+            pipeline_generation: nv_stx_types::generation::PipelineGeneration::new(2).unwrap(),
+            deduplication: nv_stx_types::profile::Selection::None,
+            compression: nv_stx_types::profile::Selection::None,
+            encryption: nv_stx_types::BucketEncryptionSummary {
+                id: nv_stx_types::id::BucketEncryptionProfileId::from_bytes([0x0E; 16]).unwrap(),
+                mode: nv_stx_types::EncryptionSummary::None,
+                security_domain: nv_stx_types::id::SecurityDomainId::from_bytes([0x0C; 16])
+                    .unwrap(),
+            },
+        };
+        encode_body(&BucketRecord {
+            bucket_id: vec![bucket; 16],
+            name: b"photos".to_vec(),
+            owner_principal: vec![0x50; 16],
+            created_at_ns: 1,
+            versioning: Versioning::Enabled as i32,
+            encryption_profile: vec![0x0E; 16],
+            pipeline_generation: 2,
+            bucket_policy_generation: 1,
+            state: state as i32,
+            context: nv_stx_types::canon::Cbe::to_cbe_vec(&ctx),
+        })
+        .unwrap()
+    };
+    let v = POLICY_STATE_SCHEMA_VERSION;
+    let (nk, nk_other_ns) = (name_key(0x22, b"photos"), name_key(0x23, b"photos"));
+    let (rk, rk_other) = (rec_key(0x22, 0x42), rec_key(0x22, 0x43));
+    let (e42, e43) = (entry(0x42), entry(0x43));
+    let (active, deleting) = (
+        record(0x42, BucketState::Active),
+        record(0x42, BucketState::Deleting),
+    );
+    let active43 = record(0x43, BucketState::Active);
+    let put = |k: &[u8], b: &[u8]| (k.to_vec(), Some(b.to_vec()));
+    let del = |k: &[u8]| (k.to_vec(), None::<Vec<u8>>);
+    let check = |ws: &[(Vec<u8>, Option<Vec<u8>>)]| {
+        check_bucket_context_coupling(ws.iter().map(|(k, b)| CoupledWrite {
+            key: k,
+            put: b.as_deref().map(|b| (v, b)),
+        }))
+    };
+    // PRESERVE: CreateBucket writes the entry and the Active record (either order)
+    check(&[put(&nk, &e42), put(&rk, &active)]).unwrap();
+    check(&[put(&rk, &active), put(&nk, &e42)]).unwrap();
+    // PRESERVE: the Active -> Deleting commit releases the name and rewrites the record
+    check(&[del(&nk), put(&rk, &deleting)]).unwrap();
+    // PRESERVE: a record rewrite alone (a later Deleting progress write) is untouched
+    check(&[put(&rk, &deleting)]).unwrap();
+    // DENY: an entry alone (advisory 1: a generation or owner change the record never followed)
+    let e = check(&[put(&nk, &e42)]).unwrap_err();
+    assert_eq!(code(&e), md::MD_VALUE_MALFORMED);
+    // DENY: an entry with the record of another bucket, or of the same bucket ID in another namespace
+    assert!(check(&[put(&nk, &e42), put(&rk_other, &active43)]).is_err());
+    assert!(check(&[put(&nk_other_ns, &e42), put(&rk, &active)]).is_err());
+    // DENY: a record delete is not a record write for the entry
+    assert!(check(&[put(&nk, &e42), del(&rk)]).is_err());
+    // DENY: an entry naming a bucket whose record leaves Active (advisory 4)
+    let e = check(&[put(&nk, &e42), put(&rk, &deleting)]).unwrap_err();
+    assert_eq!(code(&e), md::MD_VALUE_MALFORMED);
+    // DENY: a name released with no record write in its namespace
+    assert!(check(&[del(&nk)]).is_err());
+    assert!(check(&[del(&nk_other_ns), put(&rk, &deleting)]).is_err());
+    // PRESERVE pair of the other-bucket DENY: the entry naming 0x43 with 0x43's record
+    check(&[put(&nk, &e43), put(&rk_other, &active43)]).unwrap();
+    // DENY: a body that does not decode
+    assert!(check(&[put(&nk, b"\xff\xff"), put(&rk, &active)]).is_err());
 }

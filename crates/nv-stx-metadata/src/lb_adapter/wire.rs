@@ -131,6 +131,10 @@ pub mod pb {
         pub bucket_context: Option<Vec<u8>>,
         #[prost(message, optional, tag = "3")]
         pub bucket_policy: Option<BucketPolicyState>,
+        #[prost(bytes = "vec", optional, tag = "4")]
+        pub bucket_owner: Option<Vec<u8>>,
+        #[prost(bytes = "vec", optional, tag = "5")]
+        pub namespace_owner: Option<Vec<u8>>,
     }
 
     /// `BucketPolicyState` (SEAM-03 0.16, D13). `Debug` shows the document's length only.
@@ -539,6 +543,8 @@ pub fn encode_policy_state_answer(
             generation: p.generation.get(),
             document: p.document.clone(),
         }),
+        bucket_owner: a.bucket_owner.map(|p| p.as_bytes().to_vec()),
+        namespace_owner: a.namespace_owner.map(|p| p.as_bytes().to_vec()),
     }))
 }
 
@@ -574,6 +580,32 @@ pub fn decode_policy_state_answer(
                         .ok_or_else(|| reject(OP_POLICY, "bucket policy generation 0"))?,
                     document: p.document,
                 })
+            })
+            .transpose()?,
+        // SEAM-03 INV-MD-38: (0.18) an owner is a 16-byte non-zero PrincipalId; anything else is refused, never read
+        // as "no owner"
+        bucket_owner: w
+            .bucket_owner
+            .as_deref()
+            .map(|b| {
+                id(
+                    b,
+                    PrincipalId::from_bytes,
+                    OP_POLICY,
+                    "bucket_owner is not a 16-byte non-zero id",
+                )
+            })
+            .transpose()?,
+        namespace_owner: w
+            .namespace_owner
+            .as_deref()
+            .map(|b| {
+                id(
+                    b,
+                    PrincipalId::from_bytes,
+                    OP_POLICY,
+                    "namespace_owner is not a 16-byte non-zero id",
+                )
             })
             .transpose()?,
     };

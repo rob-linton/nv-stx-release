@@ -351,6 +351,10 @@ fn fixture() -> crate::test_doubles::LbAdapterFixture {
             9,
         )],
         tenant_mirrors: vec![(scope(0x11, 0x22), 2)],
+        namespace_owners: vec![(
+            scope(0x11, 0x22),
+            PrincipalId::from_bytes([0x5B; 16]).unwrap(),
+        )],
     })
     .unwrap()
 }
@@ -751,6 +755,10 @@ mod policy_state {
         fn tenant_mirror(&self, s: &NamespaceScope) -> Option<NonZeroU64> {
             (self.tenant && *s == ns(NS_A)).then(|| NonZeroU64::new(2).unwrap())
         }
+        // 0.18: A's tenant root is 0x5B; B holds none (an absent value, never a guessed one)
+        fn namespace_owner(&self, s: &NamespaceScope) -> Option<PrincipalId> {
+            (*s == ns(NS_A)).then(|| PrincipalId::from_bytes([0x5B; 16]).unwrap())
+        }
     }
 
     /// LB node 0x4C is assigned to both namespaces (B needs an assigned member to reach its own reads).
@@ -833,6 +841,15 @@ mod policy_state {
                 document: Some(POLICY.to_vec())
             })
         );
+        // 0.18: the owner both bucket records name, and A's tenant root principal
+        assert_eq!(
+            a.bucket_owner,
+            Some(PrincipalId::from_bytes([0x50; 16]).unwrap())
+        );
+        assert_eq!(
+            a.namespace_owner,
+            Some(PrincipalId::from_bytes([0x5B; 16]).unwrap())
+        );
         assert_eq!(
             m.snapshots.load(Ordering::SeqCst),
             1,
@@ -870,9 +887,21 @@ mod policy_state {
                 document: None
             })
         );
+        assert_eq!(
+            a.bucket_owner,
+            Some(PrincipalId::from_bytes([0x50; 16]).unwrap())
+        );
         let r = req(0x45, 7, vec![PolicyGuardKey::NsPolicy { stripe: 0 }], None);
         let a = call(&adapter_both(), &m, &st, &lb(), &r).unwrap();
-        assert_eq!((a.bucket, a.bucket_policy), (None, None));
+        assert_eq!(
+            (a.bucket, a.bucket_policy, a.bucket_owner),
+            (None, None, None)
+        );
+        // 0.18: the namespace owner is in every answer, with or without a bucket
+        assert_eq!(
+            a.namespace_owner,
+            Some(PrincipalId::from_bytes([0x5B; 16]).unwrap())
+        );
     }
 
     #[test]
@@ -903,6 +932,13 @@ mod policy_state {
             (None, None)
         );
         assert_eq!(foreign.bucket_policy, nowhere.bucket_policy);
+        // 0.18 DENY: no owner of A's bucket reaches B, and B never sees A's tenant root (B holds none, so the field
+        // is absent, never A's value); the foreign and the absent name answer alike
+        assert_eq!((foreign.bucket_owner, nowhere.bucket_owner), (None, None));
+        assert_eq!(
+            (foreign.namespace_owner, nowhere.namespace_owner),
+            (None, None)
+        );
         assert_eq!(
             foreign.guards,
             vec![(PolicyGuardKey::NsPolicy { stripe: 1 }, present(6))],
@@ -1030,6 +1066,29 @@ mod policy_state {
             .unwrap(),
             &PolicyStripe {
                 policy_generation: 8,
+            },
+        );
+        assert_eq!(call(&a, &m, &st, &lb(), &photos()), Err(md));
+        // 0.18: the record names another owner than the catalog entry (an owner change that rewrote only 0x03)
+        let mut m = seeded();
+        m.put(
+            ns(NS_A),
+            BucketRecordKey {
+                bucket: bucket(PHOTOS),
+            }
+            .encode_in(&ns(NS_A))
+            .unwrap(),
+            &BucketRecord {
+                bucket_id: vec![PHOTOS; 16],
+                name: b"photos".to_vec(),
+                owner_principal: vec![0x51; 16],
+                created_at_ns: 1,
+                versioning: Versioning::Enabled as i32,
+                encryption_profile: vec![0x0E; 16],
+                pipeline_generation: 2,
+                bucket_policy_generation: 7,
+                state: BucketState::Active as i32,
+                context: ctx(PHOTOS, 5).to_cbe_vec(),
             },
         );
         assert_eq!(call(&a, &m, &st, &lb(), &photos()), Err(md));
@@ -1251,5 +1310,42 @@ mod policy_state {
             .map(|(k, g)| (k, present(g)))
             .collect();
         assert_eq!(ans.guards, want);
+        // 0.18: the sealed fixture serves the namespace owner, and both owners cross the wire
+        assert_eq!(
+            (ans.bucket_owner, ans.namespace_owner),
+            (
+                Some(PrincipalId::from_bytes([0x50; 16]).unwrap()),
+                Some(PrincipalId::from_bytes([0x5B; 16]).unwrap())
+            )
+        );
+    }
+
+    /// 0.18: the fixture refuses two tenant root principals for one namespace (the answer would depend on list order).
+    #[test]
+    fn the_fixture_refuses_two_namespace_owners_for_one_namespace() {
+        use crate::test_doubles::{FixtureParts, LbAdapterFixture};
+        let parts = |owners: Vec<(NamespaceScope, PrincipalId)>| FixtureParts {
+            endpoints: vec![],
+            assignments: vec![],
+            credentials: vec![],
+            now_ms: 1,
+            ring_key: zeroize::Zeroizing::new(RING_KEY),
+            principal_mirrors: vec![],
+            tenant_mirrors: vec![],
+            namespace_owners: owners,
+        };
+        let p = |b| PrincipalId::from_bytes([b; 16]).unwrap();
+        assert!(
+            LbAdapterFixture::for_test(parts(vec![(ns(NS_A), p(0x5B)), (ns(NS_A), p(0x5C))]))
+                .is_err()
+        );
+        // PRESERVE: one owner per namespace, for two namespaces, each served only for its own scope
+        let fx = LbAdapterFixture::for_test(parts(vec![(ns(NS_A), p(0x5B)), (ns(NS_B), p(0x5C))]))
+            .unwrap();
+        let stand = &&fx;
+        assert_eq!(stand.namespace_owner(&ns(NS_A)), Some(p(0x5B)));
+        assert_eq!(stand.namespace_owner(&ns(NS_B)), Some(p(0x5C)));
+        // DENY: a namespace with no value gets none, never another namespace's owner
+        assert_eq!(stand.namespace_owner(&ns((0x11, 0x24))), None);
     }
 }

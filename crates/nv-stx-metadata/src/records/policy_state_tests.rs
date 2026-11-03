@@ -61,7 +61,9 @@ fn record() -> BucketRecord {
 #[test]
 fn assemble_bucket_returns_the_stored_context_for_a_consistent_pair() {
     let got = assemble_bucket(b"photos", &catalog(), &record()).unwrap();
-    assert_eq!(got, ctx(BUCKET, 5, 2, PROFILE));
+    assert_eq!(got.context, ctx(BUCKET, 5, 2, PROFILE));
+    // 0.18: and the owner both records name
+    assert_eq!(got.owner, PrincipalId::from_bytes(OWNER).unwrap());
 }
 
 // DENY: each disagreement between the catalog entry and the record fails closed (owner ruling C2)
@@ -72,6 +74,9 @@ fn assemble_bucket_refuses_every_disagreement() {
         f(&mut c, &mut r);
         assemble_bucket(b"photos", &c, &r).unwrap_err()
     };
+    // 0.18: another owner in the record than in the catalog entry (an owner change that rewrote only one)
+    let e = other(&|_, r| r.owner_principal = vec![0x51; 16]);
+    assert!(format!("{e:?}").contains("owner_principal"), "{e:?}");
     // a record of another bucket (with its own consistent context)
     other(&|_, r| {
         r.bucket_id = vec![0x43; 16];

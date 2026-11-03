@@ -193,7 +193,12 @@ fn policy_answer(bucket_ctx: Option<BucketContext>) -> PolicyStateAnswer {
             generation: NonZeroU64::new(12).unwrap(),
             document: None,
         }),
+        // 0.18: an answered bucket carries its owner (the reference's BUCKET_OWNER, 0x5A)
+        bucket_owner: bucket_ctx
+            .as_ref()
+            .map(|_| PrincipalId::from_bytes(b16(0x5A)).unwrap()),
         bucket: bucket_ctx,
+        namespace_owner: None,
     }
 }
 
@@ -344,6 +349,21 @@ fn run(c: &Case) -> Result<(), String> {
                 },
                 "policy-state-answer-encrypted" => policy_answer(Some(bucket_context(true))),
                 "policy-state-answer-no-bucket" => policy_answer(None),
+                // 0.18: both owners; the namespace owner is the reference's NAMESPACE_OWNER (0x5B)
+                "policy-state-answer-owners" => PolicyStateAnswer {
+                    bucket_policy: Some(BucketPolicyState {
+                        generation: NonZeroU64::new(12).unwrap(),
+                        document: Some(
+                            br#"{"version":"nv-stx-bucket-policy/1","statements":[]}"#.to_vec(),
+                        ),
+                    }),
+                    namespace_owner: Some(PrincipalId::from_bytes(b16(0x5B)).unwrap()),
+                    ..policy_answer(Some(bucket_context(false)))
+                },
+                "policy-state-answer-namespace-owner" => PolicyStateAnswer {
+                    namespace_owner: Some(PrincipalId::from_bytes(b16(0x5B)).unwrap()),
+                    ..policy_answer(None)
+                },
                 other => panic!("no expected value for {other}"),
             };
             assert_eq!(v, want, "{}", c.name);
@@ -390,7 +410,7 @@ fn ct_md_65_lb_adapter_wire_golden() {
     let all = cases();
     let (ok, bad): (Vec<_>, Vec<_>) = all.iter().partition(|c| c.ok);
     // 0.16 adds five D13 rejects (pa-policy-*, pa-bucket-without-policy)
-    assert_eq!((ok.len(), bad.len()), (12, 53), "case set changed");
+    assert_eq!((ok.len(), bad.len()), (14, 59), "case set changed");
     for c in &ok {
         run(c).unwrap_or_else(|e| panic!("{}: refused: {e}", c.name));
     }

@@ -187,15 +187,24 @@ def bucket_policy_state(gen=12, doc=POLICY_DOC):
     return f_varint(1, gen) + (b"" if doc is None else f_present(2, doc))
 
 
-def policy_state_answer(guards=None, bucket_ctx=None, policy=AUTO):
+BUCKET_OWNER, NAMESPACE_OWNER = ident(0x5A), ident(0x5B)
+
+
+def policy_state_answer(guards=None, bucket_ctx=None, policy=AUTO, owner=AUTO, ns_owner=None):
     """`policy` AUTO: a valid BucketPolicyState (generation 12, the BucketPolicy guard of GOOD_ANSWERS) exactly when
-    a bucket context is answered; None: no field 3; bytes: that message body."""
+    a bucket context is answered; None: no field 3; bytes: that message body.
+    `owner` (SEAM-03 0.18, field 4) AUTO: BUCKET_OWNER exactly when a bucket context is answered; None: no field 4;
+    bytes: those bytes. `ns_owner` (0.18, field 5): None: no field 5; bytes: those bytes."""
     guards = GOOD_ANSWERS if guards is None else guards
     b = b"" if bucket_ctx is None else f_present(2, bucket_ctx)
     if policy is AUTO:
         policy = None if bucket_ctx is None else bucket_policy_state()
     p = b"" if policy is None else f_present(3, policy)
-    return f_repeated(1, [guard_answer(*g) for g in guards]) + b + p
+    if owner is AUTO:
+        owner = None if bucket_ctx is None else BUCKET_OWNER
+    o = b"" if owner is None else f_present(4, owner)
+    n = b"" if ns_owner is None else f_present(5, ns_owner)
+    return f_repeated(1, [guard_answer(*g) for g in guards]) + b + p + o + n
 
 
 CTX_GUARDS = [(gk_ns(3), 11), (gk_bucket(), 12), (gk_cred(), 3)]
@@ -256,6 +265,8 @@ def cases():
         ("policy-state-answer", PA, "read-policy-state", "every key present, plain bucket", policy_state_answer(bucket_ctx=bucket_context())),
         ("policy-state-answer-encrypted", PA, "read-policy-state", "aes-256-gcm bucket with no policy record", policy_state_answer(bucket_ctx=bucket_context(True), policy=bucket_policy_state(doc=None))),
         ("policy-state-answer-no-bucket", PA, "read-policy-state-no-bucket", "no bucket context", policy_state_answer()),
+        ("policy-state-answer-owners", PA, "read-policy-state", "bucket owner and namespace owner (0.18)", policy_state_answer(bucket_ctx=bucket_context(), ns_owner=NAMESPACE_OWNER)),
+        ("policy-state-answer-namespace-owner", PA, "read-policy-state", "a concealed bucket: namespace owner only (0.18)", policy_state_answer(ns_owner=NAMESPACE_OWNER)),
         ("resolve-read", RR, "-", "current version, whole object", resolve_read()),
         ("resolve-read-id-range", RR, "-", "a version id and a range, 16 pages", resolve_read(version=sel_id(), rng=byte_range(0, 100), window=16)),
         ("lb-read-plan", PL, "4", "one inline page, one holder", lb_read_plan()),
@@ -294,6 +305,12 @@ def cases():
         ("pa-policy-generation-0", PA, "read-policy-state", "bucket policy generation 0 (0.16)", policy_state_answer(bucket_ctx=bucket_context(), policy=bucket_policy_state(gen=0))),
         ("pa-policy-doc-empty", PA, "read-policy-state", "an empty policy document is not 'no policy' (0.16)", policy_state_answer(bucket_ctx=bucket_context(), policy=bucket_policy_state(doc=b""))),
         ("pa-policy-guard-mismatch", PA, "read-policy-state", "BucketPolicy guard 12 but policy generation 13 (0.16, D13)", policy_state_answer(bucket_ctx=bucket_context(), policy=bucket_policy_state(gen=13))),
+        ("pa-owner-without-bucket", PA, "read-policy-state", "a bucket owner with no bucket context (0.18)", policy_state_answer(owner=BUCKET_OWNER)),
+        ("pa-bucket-without-owner", PA, "read-policy-state", "a bucket context with no bucket owner (0.18)", policy_state_answer(bucket_ctx=bucket_context(), owner=None)),
+        ("pa-owner-zero", PA, "read-policy-state", "bucket owner all zero (0.18)", policy_state_answer(bucket_ctx=bucket_context(), owner=bytes(16))),
+        ("pa-owner-15", PA, "read-policy-state", "bucket owner of 15 bytes (0.18)", policy_state_answer(bucket_ctx=bucket_context(), owner=BUCKET_OWNER[:15])),
+        ("pa-ns-owner-zero", PA, "read-policy-state", "namespace owner all zero (0.18)", policy_state_answer(ns_owner=bytes(16))),
+        ("pa-ns-owner-17", PA, "read-policy-state", "namespace owner of 17 bytes (0.18)", policy_state_answer(ns_owner=NAMESPACE_OWNER + b"\x5b")),
         ("rr-no-ctx", RR, "-", "ctx absent", resolve_read(ctx=None)),
         ("rr-window-0", RR, "-", "window_pages 0", resolve_read(window=0)),
         ("rr-window-17", RR, "-", "window_pages 17", resolve_read(window=17)),

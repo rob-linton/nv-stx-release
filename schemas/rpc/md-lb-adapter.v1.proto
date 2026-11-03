@@ -1,5 +1,5 @@
 // x-nv-stx-seam: SEAM-03
-// x-nv-stx-seam-version: 0.17
+// x-nv-stx-seam-version: 0.18
 //
 // SEAM-03 §3.16 "Wire form v1" (0.14): the logical messages of the CP-019 nv-stx-lb metadata adapter. SEAM-08's
 // `schemas/rpc/v1/meta.proto` wraps them in the C2 envelope, assigns the method IDs (ResolveRead 1,
@@ -72,6 +72,8 @@ message PolicyStateAnswer {
   repeated GuardAnswer guards = 1;      // every requested key exactly once
   optional bytes bucket_context = 2;    // BucketContext, DM-CBE; absent: no bucket context
   BucketPolicyState bucket_policy = 3;  // 0.16 (D13): present exactly when bucket_context is
+  optional bytes bucket_owner = 4;      // 0.18: PrincipalId, the answered bucket's owner; present exactly when bucket_context is
+  optional bytes namespace_owner = 5;   // 0.18: PrincipalId, the namespace's tenant root principal; absent: not held (deny)
 }
 
 // 0.16 (D13): the bucket policy content of an answered (owned) bucket. The document is never logged or rendered.
