@@ -308,6 +308,7 @@ pub fn run_traced_until_ready(
     let _ = std::fs::remove_dir_all(&dir);
     Ok(TracedRun {
         success: status.success(),
+        code: status.code(),
         objects: loaded_objects(&log),
     })
 }
