@@ -476,6 +476,10 @@ fn decode_limits_follow_the_negotiated_session() {
     frame(&mut s, FrameType::Hello, 0, 0, b"", 1);
     let with = FeatureSet::EMPTY.with(Feature::INLINE_SMALL_PAYLOAD);
     s.hello_verified(negotiated(8, 4, with), 2).unwrap();
+    // While the acceptor waits for HELLO_FINISH the limits stay PRE_HELLO even though inline was negotiated (§3.6 rule
+    // 8, 0.9): INLINE_PAYLOAD is not yet defined.
+    assert_eq!(s.decode_limits(), DecodeLimits::PRE_HELLO);
+    assert!(raw(s.decode_limits()).is_err());
     frame(&mut s, FrameType::HelloFinish, 0, 0, b"", 2);
     s.finish_verified(2).unwrap();
     assert!(s.decode_limits().inline_payload);
