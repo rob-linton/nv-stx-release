@@ -12,6 +12,10 @@ use std::process::ExitCode;
 #[cfg_attr(not(test), allow(dead_code))]
 mod journal;
 
+// WP-D1-03 task 3b-1: reading the core updater's step journal; the service wires it in with the upgrade path.
+#[cfg_attr(not(test), allow(dead_code))]
+mod upgrade;
+
 mod build_info {
     //! Build information embedded by `cargo xtask dist` through `option_env!` (SEAM-01 §3.16).
 
