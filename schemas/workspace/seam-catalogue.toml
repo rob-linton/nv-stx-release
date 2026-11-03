@@ -130,7 +130,7 @@ skill   = ".claude/skills/nv-stx-seam-key-provider/SKILL.md"
 id      = "SEAM-16"
 slug    = "plugin-extension"
 code    = "EXT"
-version = "0.16"
+version = "0.17"
 doc     = "PLANS/architecture/seams/SEAM-16-plugin-extension.md"
 skill   = ".claude/skills/nv-stx-seam-plugin-extension/SKILL.md"
 

@@ -1,5 +1,5 @@
 x-nv-stx-seam = "SEAM-16"
-x-nv-stx-seam-version = "0.16"
+x-nv-stx-seam-version = "0.17"
 
 # SEAM-16 plugin-extension codes, domain 0x10 (SEAM-20 §3.4 fragment format; OD-ERR-02 (a)).
 # Meanings: SEAM-16 §6.1. Kind, retry and effect: SEAM-20 §3.6 EXT rows. Only the codes code raises today are
@@ -39,3 +39,35 @@ message        = "This verifier cannot admit plugin or provider artifacts yet: s
 status         = "active"
 since          = "0.7"
 source         = "(MVP §4 L292; MVP §20 L1420); SEAM-16 §6.1 (0.7, interim), INV-EXT-08; SEAM-19 §3.15 step 8; SEAM-20 §3.6"
+
+# Since SEAM-16 0.17: raised by the nvpv/1 host session (nv-stx-extension-api::provider_channel::host) when a selected
+# provider's socket is absent (MISSING) or the provider is unreachable, refuses or breaks the session (UNAVAILABLE).
+# Default effect `none`: a refusal before any request reaches the provider. A raise site after the request was sent
+# (the session broke; `ChannelError::to_error`) sets effect `unknown` with the caller's ReconcileRef (SEAM-20
+# INV-ERR-13), so EXT_PROVIDER_UNAVAILABLE allows `unknown`; without it the builder would clamp it back to `none`.
+[[code]]
+name           = "EXT_PROVIDER_MISSING"
+ordinal        = 3
+kind           = "plugin_missing"
+retry          = "after_change"
+retry_allowed  = ["after_change", "no"]
+effect         = "none"
+message_id     = "ext.provider_missing"
+message        = "A selected provider is not installed or not active."
+status         = "active"
+since          = "0.17"
+source         = "(MKT §1 L48; MKT §17 L759; ADMIN §3 L102); SEAM-16 §6.1, INV-EXT-39, §3.19.5; SEAM-20 §3.6"
+
+[[code]]
+name           = "EXT_PROVIDER_UNAVAILABLE"
+ordinal        = 4
+kind           = "provider_unavailable"
+retry          = "backoff"
+retry_allowed  = ["backoff", "after_change", "no"]
+effect         = "none"
+effect_allowed = ["unknown"]
+message_id     = "ext.provider_unavailable"
+message        = "A selected provider could not be reached or ended the session."
+status         = "active"
+since          = "0.17"
+source         = "(ADMIN §1.1 L42; MVP §20 L1448); SEAM-16 §6.1, INV-EXT-39, §3.19.5; SEAM-20 §3.6"

@@ -1,0 +1,585 @@
+//! The host side of an `nvpv/1` session (SEAM-16 §3.19.5): connect to a provider's socket, take its `HELLO`, accept
+//! the negotiated families, dispatch one request at a time, and shut the provider down.
+//!
+//! It fails closed. A missing socket is `EXT_PROVIDER_MISSING`; a refused connection, a refused or late `HELLO`, a
+//! `SESSION_ERROR` or a broken stream is `EXT_PROVIDER_UNAVAILABLE` (SEAM-16 §6.1, INV-EXT-39). Nothing falls back to
+//! another provider or to "no provider". Blocking I/O with timeouts: an async host runs a session on a blocking task.
+
+use std::io::{self, Read};
+use std::os::unix::net::UnixStream;
+use std::path::Path;
+use std::time::{Duration, Instant};
+
+use nv_stx_errors::{Effect, ErrorCode, NvStxError, ReconcileRef, RetryClass, err, ext, registry};
+use prost::Message;
+
+use super::frame::{self, FrameType};
+use super::proto::{self, Dispatch, DispatchResult, Hello, HelloAck, SessionError, Shutdown};
+use super::{ReadError, read_frame, write_frame};
+use crate::errors::ExtError;
+
+/// The `nvpv` ABI this host speaks.
+pub const ABI: u32 = 1;
+/// Feature bits this host knows (none in 0.17): any required bit outside this set is refused.
+pub const KNOWN_FEATURES: u64 = 0;
+/// At most this many family offers in a `HELLO`.
+pub const MAX_FAMILIES: usize = 64;
+
+/// A contract family the host expects, matched by id and major version.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct FamilyRef {
+    /// `nv-stx.<family>.v<major>`.
+    pub id: String,
+    /// Major version.
+    pub major: u32,
+}
+
+/// What the host requires of the provider it connects to.
+#[derive(Clone, Debug)]
+pub struct ProviderExpectation {
+    /// The admitted release digest (SEAM-19 `artifact_digest`); the `HELLO` must carry it (INV-EXT-42).
+    pub admitted_digest: [u8; 32],
+    /// The families the host will use; the session accepts the intersection with the provider's offer.
+    pub families: Vec<FamilyRef>,
+    /// The provider process's uid, checked on the connected socket when set (`SO_PEERCRED`).
+    pub peer_uid: Option<u32>,
+}
+
+/// Session timeouts.
+#[derive(Clone, Copy, Debug)]
+pub struct Timeouts {
+    /// For the provider's `HELLO` after connect.
+    pub hello: Duration,
+    /// For the provider to close after `SHUTDOWN`.
+    pub shutdown: Duration,
+}
+
+impl Default for Timeouts {
+    fn default() -> Self {
+        Timeouts {
+            hello: Duration::from_secs(5),
+            shutdown: Duration::from_secs(5),
+        }
+    }
+}
+
+/// Why a session failed. Every variant is fail-closed.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub enum ChannelError {
+    /// The provider's socket does not exist: it is not installed, or its unit is not active.
+    Missing(String),
+    /// The provider could not be reached, refused the session, or the session was already closed. Nothing was sent.
+    Unavailable(String),
+    /// The session failed after the `DISPATCH` was written: the provider closed, sent `SESSION_ERROR`, broke the
+    /// protocol, or the write failed part-way. The provider may have acted, so the effect is unknown.
+    Interrupted(String),
+    /// The dispatch deadline passed with no result; the session is closed. The provider may have acted.
+    DeadlineExceeded,
+    /// The dispatch named a family the session did not accept; nothing was sent.
+    UnknownFamily(String),
+    /// The dispatch does not fit the negotiated `max_body`; nothing was sent.
+    TooLarge(String),
+}
+
+impl ChannelError {
+    /// The registered SEAM-20 code name a caller reports (SEAM-16 §6.1; SEAM-20 `err.v1.toml`).
+    pub fn code_name(&self) -> &'static str {
+        match self {
+            ChannelError::Missing(_) => ExtError::ProviderMissing.code_name(),
+            ChannelError::Unavailable(_) | ChannelError::Interrupted(_) => {
+                ExtError::ProviderUnavailable.code_name()
+            }
+            ChannelError::DeadlineExceeded => "ERR_DEADLINE_EXCEEDED",
+            ChannelError::UnknownFamily(_) => "ERR_UNSUPPORTED",
+            ChannelError::TooLarge(_) => "ERR_LIMIT_EXCEEDED",
+        }
+    }
+
+    /// Whether the provider may already have acted on the request. If so, the caller raises the error with effect
+    /// `unknown` and the request's identity (SEAM-20 INV-ERR-13), never `none`. Every other variant was refused
+    /// before anything reached the provider (effect `none`).
+    pub fn effect_unknown(&self) -> bool {
+        matches!(
+            self,
+            ChannelError::Interrupted(_) | ChannelError::DeadlineExceeded
+        )
+    }
+
+    /// The registered error a caller raises, with the effect this failure had (SEAM-20 §3.7, INV-ERR-13).
+    /// - Refused before anything was sent: the code's default, effect `none`; `reconcile` is not attached.
+    /// - After the `DISPATCH` was written (`Interrupted`, `DeadlineExceeded`): effect `unknown`, with `reconcile`, the
+    ///   caller's identity for the request. The retry class never invites a blind replay: `reconcile` for
+    ///   `ERR_DEADLINE_EXCEEDED`, `no` for `EXT_PROVIDER_UNAVAILABLE` (whose `retry_allowed` has no `reconcile`).
+    pub fn to_error(&self, reconcile: ReconcileRef) -> NvStxError {
+        match self {
+            ChannelError::Missing(_) => NvStxError::builder(ext::EXT_PROVIDER_MISSING).build(),
+            ChannelError::Unavailable(_) => {
+                NvStxError::builder(ext::EXT_PROVIDER_UNAVAILABLE).build()
+            }
+            ChannelError::UnknownFamily(_) => NvStxError::builder(err::ERR_UNSUPPORTED).build(),
+            ChannelError::TooLarge(_) => NvStxError::builder(err::ERR_LIMIT_EXCEEDED).build(),
+            // SEAM-16 INV-EXT-80: a failure after a DISPATCH was written is reported with effect unknown, never none
+            ChannelError::Interrupted(_) => NvStxError::builder(ext::EXT_PROVIDER_UNAVAILABLE)
+                .effect(Effect::Unknown)
+                .retry(RetryClass::No)
+                .reconcile(reconcile)
+                .build(),
+            ChannelError::DeadlineExceeded => NvStxError::builder(err::ERR_DEADLINE_EXCEEDED)
+                .effect(Effect::Unknown)
+                .retry(RetryClass::Reconcile)
+                .reconcile(reconcile)
+                .build(),
+        }
+    }
+}
+
+/// A provider's answer: `status` empty for success, else the registered code name it reported.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct DispatchReply {
+    /// `""` = success. Otherwise the provider's code name, as sent: read it through [`DispatchReply::status_code`],
+    /// never as text, because a provider is not trusted to name a registered code.
+    pub status: String,
+    /// The family body.
+    pub body: Vec<u8>,
+}
+
+impl DispatchReply {
+    /// `None` for success. A status naming a registered code is that code. A status that names no registered code
+    /// fails closed as `EXT_PROVIDER_UNAVAILABLE`: the provider broke its family contract, and the caller must not
+    /// guess what it meant (SEAM-20 INV-ERR-02).
+    pub fn status_code(&self) -> Option<ErrorCode> {
+        if self.status.is_empty() {
+            return None;
+        }
+        Some(
+            registry::lookup_name(&self.status).map_or(ext::EXT_PROVIDER_UNAVAILABLE, |e| e.code()),
+        )
+    }
+}
+
+/// Provider-sent text (a `SESSION_ERROR` status or detail) made safe for an error message or log line: control
+/// characters and Unicode format characters become `?`, and the result has at most `max` characters.
+fn sanitize(text: &str, max: usize) -> String {
+    text.chars()
+        .take(max)
+        .map(|c| {
+            if c.is_control() || matches!(c, '\u{200B}'..='\u{200F}' | '\u{202A}'..='\u{202E}' | '\u{2066}'..='\u{2069}' | '\u{FEFF}')
+            {
+                '?'
+            } else {
+                c
+            }
+        })
+        .collect()
+}
+
+/// An open, negotiated session.
+#[derive(Debug)]
+pub struct HostSession {
+    stream: UnixStream,
+    /// For each offered family index: whether the host accepted it.
+    accepted: Vec<bool>,
+    max_body: u32,
+    next_stream: u64,
+    next_request: u64,
+    closed: bool,
+}
+
+/// Reads from the stream against one absolute deadline. A socket read timeout applies to each `read` call, and a
+/// frame takes several, so a provider sending a byte at a time could otherwise hold the host for many deadlines.
+/// Before each `read` the timeout is set to the time left; none left is `TimedOut`.
+struct DeadlineReader<'a> {
+    stream: &'a UnixStream,
+    until: Instant,
+}
+
+impl Read for DeadlineReader<'_> {
+    fn read(&mut self, buf: &mut [u8]) -> io::Result<usize> {
+        let left = self.until.saturating_duration_since(Instant::now());
+        if left.is_zero() {
+            return Err(io::ErrorKind::TimedOut.into());
+        }
+        self.stream.set_read_timeout(Some(left))?;
+        (&*self.stream).read(buf)
+    }
+}
+
+/// `read_frame` bounded by `within` from now, for the whole frame.
+fn read_frame_within(
+    stream: &UnixStream,
+    max_body: u32,
+    within: Duration,
+) -> Result<(frame::FrameHeader, Vec<u8>), ReadError> {
+    let mut r = DeadlineReader {
+        stream,
+        until: Instant::now() + within.max(Duration::from_millis(1)),
+    };
+    read_frame(&mut r, max_body)
+}
+
+fn unavailable(detail: impl Into<String>) -> ChannelError {
+    ChannelError::Unavailable(detail.into())
+}
+
+/// Best effort: tell the peer why the session ends (the reason is ours; a failed send changes nothing).
+fn send_session_error(stream: &mut UnixStream, status: &str, detail: &str) {
+    let body = SessionError {
+        status: status.to_owned(),
+        detail: detail.chars().take(256).collect(),
+        extensions: Default::default(),
+    }
+    .encode_to_vec();
+    let _ = write_frame(stream, FrameType::SessionError, 0, 0, &body);
+}
+
+impl HostSession {
+    /// Connects to the provider's socket and runs the handshake.
+    pub fn connect(
+        path: &Path,
+        expect: &ProviderExpectation,
+        timeouts: Timeouts,
+    ) -> Result<HostSession, ChannelError> {
+        // SEAM-16 INV-EXT-39: a selected provider that is absent or failed is an explicit error, never a fallback
+        let stream = UnixStream::connect(path).map_err(|e| match e.kind() {
+            io::ErrorKind::NotFound => {
+                ChannelError::Missing(format!("{}: no provider socket", path.display()))
+            }
+            _ => unavailable(format!("{}: connect failed: {e}", path.display())),
+        })?;
+        Self::handshake(stream, expect, timeouts)
+    }
+
+    /// Runs the handshake on an already connected stream (a test socket pair, or an inherited descriptor).
+    pub fn handshake(
+        mut stream: UnixStream,
+        expect: &ProviderExpectation,
+        timeouts: Timeouts,
+    ) -> Result<HostSession, ChannelError> {
+        if let Some(uid) = expect.peer_uid {
+            let cred = rustix::net::sockopt::socket_peercred(&stream)
+                .map_err(|e| unavailable(format!("peer credentials: {e}")))?;
+            if cred.uid.as_raw() != uid {
+                send_session_error(
+                    &mut stream,
+                    "permission_denied",
+                    "unexpected provider account",
+                );
+                return Err(unavailable(format!(
+                    "provider runs as uid {}, expected {uid}",
+                    cred.uid.as_raw()
+                )));
+            }
+        }
+        let (h, body) =
+            read_frame_within(&stream, frame::HELLO_MAX, timeouts.hello).map_err(|e| match e {
+                ReadError::Eof => unavailable("the provider closed before HELLO"),
+                ReadError::Io(e) => unavailable(format!("no HELLO: {e}")),
+                ReadError::Frame(f) => unavailable(format!("bad HELLO frame: {f:?}")),
+            })?;
+        if h.frame_type != FrameType::Hello || h.stream_id != 0 || h.flags != 0 {
+            send_session_error(
+                &mut stream,
+                "protocol_violation",
+                "the first frame must be HELLO",
+            );
+            return Err(unavailable(format!(
+                "first frame {:?}, not HELLO",
+                h.frame_type
+            )));
+        }
+        let hello =
+            Hello::decode(body.as_slice()).map_err(|e| unavailable(format!("HELLO body: {e}")))?;
+        // SEAM-16 INV-EXT-80: no DISPATCH until every HELLO check passes; a failure closes the session
+        let accepted = match Self::check_hello(&hello, expect) {
+            Ok(a) => a,
+            Err(why) => {
+                send_session_error(&mut stream, ExtError::ProviderUnavailable.code_name(), &why);
+                return Err(unavailable(why));
+            }
+        };
+        let ack = HelloAck {
+            accepted_families: accepted
+                .iter()
+                .enumerate()
+                .filter(|(_, a)| **a)
+                .filter_map(|(i, _)| u32::try_from(i).ok())
+                .collect(),
+            max_body: frame::DEFAULT_MAX_BODY,
+            credit_window: 4,
+            abi: ABI,
+            extensions: Default::default(),
+        };
+        write_frame(&mut stream, FrameType::HelloAck, 0, 0, &ack.encode_to_vec())
+            .map_err(|e| unavailable(format!("HELLO_ACK: {e}")))?;
+        Ok(HostSession {
+            stream,
+            accepted,
+            max_body: frame::DEFAULT_MAX_BODY,
+            next_stream: 1,
+            next_request: 1,
+            closed: false,
+        })
+    }
+
+    /// Checks a `HELLO` against the expectation; returns, per offered family, whether it is accepted.
+    fn check_hello(hello: &Hello, expect: &ProviderExpectation) -> Result<Vec<bool>, String> {
+        // SEAM-16 INV-EXT-42: the session belongs to the admitted release, and to no other
+        if hello.release_digest.as_slice() != expect.admitted_digest.as_slice() {
+            return Err("HELLO release digest is not the admitted release".into());
+        }
+        if !(hello.abi_min <= ABI && ABI <= hello.abi_max) {
+            return Err(format!(
+                "nvpv ABI {}..={} does not include {ABI}",
+                hello.abi_min, hello.abi_max
+            ));
+        }
+        // SEAM-16 INV-EXT-05: an unknown required feature, or an unknown critical extension, is refused, never stripped
+        if hello.features_required & !KNOWN_FEATURES != 0 {
+            return Err(format!(
+                "unknown required feature bits {:#x}",
+                hello.features_required & !KNOWN_FEATURES
+            ));
+        }
+        if proto::has_critical(&hello.extensions) {
+            return Err("unknown critical extension".into());
+        }
+        if hello.families.len() > MAX_FAMILIES {
+            return Err(format!("more than {MAX_FAMILIES} families"));
+        }
+        let accepted: Vec<bool> = hello
+            .families
+            .iter()
+            .map(|f| {
+                expect
+                    .families
+                    .iter()
+                    .any(|e| e.id == f.id && e.major == f.major)
+            })
+            .collect();
+        if !accepted.iter().any(|a| *a) {
+            return Err("no family in common".into());
+        }
+        Ok(accepted)
+    }
+
+    /// Whether the family at this `HELLO` index was accepted.
+    pub fn accepts(&self, family: u16) -> bool {
+        self.accepted
+            .get(usize::from(family))
+            .copied()
+            .unwrap_or(false)
+    }
+
+    /// Sends one `DISPATCH` and waits for its `DISPATCH_RESULT` within `deadline`.
+    pub fn dispatch(
+        &mut self,
+        family: u16,
+        method: u16,
+        body: &[u8],
+        deadline: Duration,
+    ) -> Result<DispatchReply, ChannelError> {
+        // SEAM-16 INV-EXT-80: a session that timed out or failed is never reused; the caller connects again
+        if self.closed {
+            return Err(unavailable("session closed"));
+        }
+        if !self.accepts(family) {
+            return Err(ChannelError::UnknownFamily(format!(
+                "family {family} was not negotiated"
+            )));
+        }
+        let deadline_ms = u32::try_from(deadline.as_millis())
+            .unwrap_or(u32::MAX)
+            .max(1);
+        let header = Dispatch {
+            family: u32::from(family),
+            method: u32::from(method),
+            request_id: self.next_request,
+            deadline_ms,
+            correlation: vec![0; 16],
+            trace: vec![0; 32],
+            body_total: body.len() as u64,
+            body: body.to_vec(),
+            extensions: Default::default(),
+        }
+        .encode_to_vec();
+        if header.len() > self.max_body as usize {
+            return Err(ChannelError::TooLarge(format!(
+                "dispatch of {} bytes is over max_body {}",
+                header.len(),
+                self.max_body
+            )));
+        }
+        let stream_id = self.next_stream;
+        self.next_stream += 2; // host-opened streams are odd
+        self.next_request += 1;
+        // from here on the provider may have the request: every failure is Interrupted (effect unknown)
+        let interrupted = ChannelError::Interrupted;
+        if let Err(e) = write_frame(&mut self.stream, FrameType::Dispatch, 0, stream_id, &header) {
+            self.closed = true;
+            return Err(interrupted(format!("DISPATCH: {e}")));
+        }
+        let (h, frame_body) = match read_frame_within(&self.stream, self.max_body, deadline) {
+            Ok(x) => x,
+            Err(ReadError::Io(e))
+                if matches!(
+                    e.kind(),
+                    io::ErrorKind::WouldBlock | io::ErrorKind::TimedOut
+                ) =>
+            {
+                // the answer may still arrive; a late answer must never be read as the next request's, so close
+                self.closed = true;
+                send_session_error(&mut self.stream, "deadline_exceeded", "dispatch deadline");
+                return Err(ChannelError::DeadlineExceeded);
+            }
+            Err(e) => {
+                self.closed = true;
+                return Err(interrupted(format!("no DISPATCH_RESULT: {e:?}")));
+            }
+        };
+        match h.frame_type {
+            FrameType::DispatchResult if h.stream_id == stream_id && h.flags == 0 => {}
+            FrameType::SessionError => {
+                self.closed = true;
+                let e = SessionError::decode(frame_body.as_slice()).unwrap_or_default();
+                // provider text is bounded and sanitized before it enters a message (status ≤ 64, detail ≤ 256)
+                return Err(interrupted(format!(
+                    "provider ended the session: {} {}",
+                    sanitize(&e.status, 64),
+                    sanitize(&e.detail, 256)
+                )));
+            }
+            other => {
+                self.closed = true;
+                send_session_error(&mut self.stream, "protocol_violation", "unexpected frame");
+                return Err(interrupted(format!(
+                    "unexpected {other:?} on stream {} (flags {:#x})",
+                    h.stream_id, h.flags
+                )));
+            }
+        }
+        let r = DispatchResult::decode(frame_body.as_slice()).map_err(|e| {
+            self.closed = true;
+            interrupted(format!("DISPATCH_RESULT body: {e}"))
+        })?;
+        if r.body_total != r.body.len() as u64 || proto::has_critical(&r.extensions) {
+            self.closed = true;
+            send_session_error(
+                &mut self.stream,
+                "protocol_violation",
+                "bad DISPATCH_RESULT",
+            );
+            return Err(interrupted(
+                "DISPATCH_RESULT body_total or extensions invalid".into(),
+            ));
+        }
+        Ok(DispatchReply {
+            status: r.status,
+            body: r.body,
+        })
+    }
+
+    /// Sends `SHUTDOWN` and waits for the provider to close its end within `grace`.
+    pub fn shutdown(mut self, grace: Duration) -> Result<(), ChannelError> {
+        let body = Shutdown {
+            grace_ms: u32::try_from(grace.as_millis()).unwrap_or(u32::MAX),
+            extensions: Default::default(),
+        }
+        .encode_to_vec();
+        write_frame(&mut self.stream, FrameType::Shutdown, 0, 0, &body)
+            .map_err(|e| unavailable(format!("SHUTDOWN: {e}")))?;
+        match read_frame_within(&self.stream, frame::HELLO_MAX, grace) {
+            Err(ReadError::Eof) => Ok(()),
+            Err(ReadError::Io(e)) => Err(unavailable(format!(
+                "provider did not close after SHUTDOWN: {e}"
+            ))),
+            Err(ReadError::Frame(f)) => {
+                Err(unavailable(format!("bad frame after SHUTDOWN: {f:?}")))
+            }
+            Ok((h, _)) => Err(unavailable(format!("{:?} after SHUTDOWN", h.frame_type))),
+        }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    const R: ReconcileRef = ReconcileRef::Operation { operation_id: 7 };
+
+    /// INV-EXT-80 with SEAM-20 INV-ERR-13: a failure after the DISPATCH was written builds an error with effect
+    /// `unknown` and the caller's reconcile identity, and is not clamped back to `none` (the registry allows it). A
+    /// refusal before sending builds the code's default, effect `none`, with no reconcile identity.
+    #[test]
+    fn ct_ext_87_post_send_errors_carry_effect_unknown_and_pre_send_none() {
+        let e = ChannelError::Interrupted("closed".into()).to_error(R);
+        assert_eq!(e.code(), ext::EXT_PROVIDER_UNAVAILABLE);
+        assert_eq!(e.effect(), Effect::Unknown);
+        assert_eq!(e.retry(), RetryClass::No);
+        assert_eq!(e.reconcile(), Some(&R));
+        let e = ChannelError::DeadlineExceeded.to_error(R);
+        assert_eq!(e.code(), err::ERR_DEADLINE_EXCEEDED);
+        assert_eq!(e.effect(), Effect::Unknown);
+        assert_eq!(e.retry(), RetryClass::Reconcile);
+        assert_eq!(e.reconcile(), Some(&R));
+        for (c, code) in [
+            (
+                ChannelError::Missing(String::new()),
+                ext::EXT_PROVIDER_MISSING,
+            ),
+            (
+                ChannelError::Unavailable(String::new()),
+                ext::EXT_PROVIDER_UNAVAILABLE,
+            ),
+            (
+                ChannelError::UnknownFamily(String::new()),
+                err::ERR_UNSUPPORTED,
+            ),
+            (
+                ChannelError::TooLarge(String::new()),
+                err::ERR_LIMIT_EXCEEDED,
+            ),
+        ] {
+            let e = c.to_error(R);
+            assert_eq!(e.code(), code, "{c:?}");
+            assert_eq!(e.effect(), Effect::None, "{c:?}");
+            assert_eq!(e.reconcile(), None, "{c:?}");
+            assert!(!c.effect_unknown(), "{c:?}");
+        }
+    }
+
+    /// A provider status is decoded through the registry: a registered code is itself, anything else fails closed as
+    /// EXT_PROVIDER_UNAVAILABLE, and an empty status is success.
+    #[test]
+    fn ct_ext_87_provider_status_is_decoded_through_the_registry() {
+        let r = |s: &str| DispatchReply {
+            status: s.into(),
+            body: Vec::new(),
+        };
+        assert_eq!(r("").status_code(), None);
+        assert_eq!(
+            r("ERR_UNSUPPORTED").status_code(),
+            Some(err::ERR_UNSUPPORTED)
+        );
+        for bad in [
+            "NOT_A_CODE",
+            "err_unsupported",
+            "ERR_UNSUPPORTED ",
+            "\u{1b}[31m",
+        ] {
+            assert_eq!(
+                r(bad).status_code(),
+                Some(ext::EXT_PROVIDER_UNAVAILABLE),
+                "{bad:?}"
+            );
+        }
+    }
+
+    /// Provider text in a message is bounded and has no control or bidirectional-format characters.
+    #[test]
+    fn provider_text_is_bounded_and_sanitized() {
+        let s = sanitize("ok\u{1b}[31m\nred\u{202E}txt", 64);
+        assert_eq!(s, "ok?[31m?red?txt");
+        assert_eq!(sanitize(&"x".repeat(1000), 256).chars().count(), 256);
+        assert_eq!(sanitize("plain text", 256), "plain text");
+    }
+}

@@ -1048,6 +1048,7 @@ Source: [SEAM-16 §12](SEAM-16-plugin-extension.md#12-open-decisions). Skill: `n
 | OD-EXT-33 | How does V8 match a `DT_NEEDED` name to a declared native dependency? | (a) a required `soname` in `native_dependency`, matched exactly | M0 | open |
 | OD-EXT-34 | Where does the verifier get V11's ceilings at staging? | (a) SEAM-19 `VerificationPolicy` gains agent-supplied ceilings against a SEAM-16 capability registry; absent ceilings refuse | M0 | open |
 | OD-EXT-35 | Can the zero-plugin path skip the plan lookup? | (a′) SEAM-02 `BucketContext` carries `binding_set: BindingSetPin { generation, empty }` (no sentinel, INV-DM-22); `empty` takes `PlanRef::Empty` without a lookup, and G5 re-checks the generation as today (nv-stx's ruling; SEAM-02/05 text pending) | M0 | open |
+| OD-EXT-36 | How does a provider process adopt its socket unit's listening socket without first-party `unsafe`? | (a) a vetted third-party crate in `nv-stx-provider-sdk`, with the `LISTEN_PID`, count and socket-type checks in safe code | DEV-0 | open |
 
 ### SEAM-17 MGT: Management API, CLI and console channel
 

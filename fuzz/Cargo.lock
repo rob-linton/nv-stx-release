@@ -304,7 +304,10 @@ dependencies = [
 name = "nv-stx-extension-api"
 version = "0.1.0"
 dependencies = [
+ "nv-stx-errors",
  "nv-stx-types",
+ "prost",
+ "rustix",
 ]
 
 [[package]]

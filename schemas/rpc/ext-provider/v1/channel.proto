@@ -1,0 +1,84 @@
+// x-nv-stx-seam: SEAM-16
+// x-nv-stx-seam-version: 0.17
+//
+// nvpv/1, the provider channel (SEAM-16 §3.19.5): the control messages and the dispatch header. The frame is the
+// nvwk/1 24-byte header with magic "NVPV" (4E 56 50 56), sent over the provider's systemd socket unit
+// (SOCK_STREAM, /run/nv-stx/providers/<instance>/nvpv.sock). This file holds the 0.17 increment:
+//   HELLO 0x01, HELLO_ACK 0x02, DISPATCH 0x10, DISPATCH_RESULT 0x11, SESSION_ERROR 0x41, SHUTDOWN 0x42.
+// The other §3.19.5 frame types (CONFIG_APPLY, DISPATCH_ITEM, DATA, REQUEST, RESPONSE, CANCEL, CREDIT, HEALTH,
+// HEALTH_RESULT, DRAIN) are known, and refused as protocol_violation until their messages are added here.
+// Field numbers are append-only; every message reserves the critical-flagged `extensions` map (INV-EXT-75).
+syntax = "proto3";
+
+package nvstx.ext.provider.v1;
+
+// One `extensions` entry: an unknown critical entry is a protocol violation (INV-EXT-75).
+message Extension {
+  bool critical = 1;
+  bytes value = 2;
+}
+
+// One contract family the provider offers. Its index in `Hello.families` is the `family` number every dispatch
+// header carries.
+message FamilyOffer {
+  string id = 1;     // "nv-stx.<family>.v<major>"
+  uint32 major = 2;
+  uint32 minor = 3;
+}
+
+// 0x01 HELLO, provider -> host, the first frame on a session. At most 64 KiB (HELLO_MAX), checked from the header.
+message Hello {
+  bytes release_digest = 1;               // 32 bytes; must equal the admitted release digest
+  repeated FamilyOffer families = 2;      // ordered; at most 64 entries
+  string service_identity_ref = 3;        // the provider's admitted service identity reference (SEAM-13)
+  uint32 abi_min = 4;                     // nvpv ABI range the provider speaks (1 in this version)
+  uint32 abi_max = 5;
+  uint64 features_required = 6;           // any bit the host does not know: refused, never stripped (INV-EXT-05)
+  uint64 features_optional = 7;
+  map<string, Extension> extensions = 15;
+}
+
+// 0x02 HELLO_ACK, host -> provider.
+message HelloAck {
+  repeated uint32 accepted_families = 1;  // indices into Hello.families
+  uint32 max_body = 2;                    // default 262144, at most 1048576
+  uint32 credit_window = 3;               // default 4 (no credited streams in this increment)
+  uint32 abi = 4;                         // the agreed ABI
+  map<string, Extension> extensions = 15;
+  // field 5 is reserved for `session_secret` (§3.19.5); no family of this increment declares it
+  reserved 5;
+}
+
+// The dispatch header, carried by DISPATCH (0x10) on a new host-opened stream (odd stream IDs).
+message Dispatch {
+  uint32 family = 1;                      // u16 range; an index into the negotiated families
+  uint32 method = 2;                      // u16 range; from the family registry
+  uint64 request_id = 3;                  // unique per connection
+  uint32 deadline_ms = 4;                 // relative budget (SEAM-20 deadline propagation)
+  bytes correlation = 5;                  // 16 bytes
+  bytes trace = 6;                        // SEAM-18 TraceContext v1, 32 bytes
+  uint64 body_total = 7;                  // equals the length of `body` (no BODY_FOLLOWS in this increment)
+  bytes body = 8;                         // the family body, at most max_body
+  map<string, Extension> extensions = 15;
+}
+
+// 0x11 DISPATCH_RESULT, provider -> host, terminal on its stream.
+message DispatchResult {
+  string status = 1;                      // "" = success, else a registered SEAM-20 code name
+  uint64 body_total = 2;
+  bytes body = 3;
+  map<string, Extension> extensions = 15;
+}
+
+// 0x41 SESSION_ERROR, either direction; the sender closes the session.
+message SessionError {
+  string status = 1;                      // a SEAM-20 code name or kind
+  string detail = 2;                      // at most 256 bytes; never a secret
+  map<string, Extension> extensions = 15;
+}
+
+// 0x42 SHUTDOWN, host -> provider: finish, then exit.
+message Shutdown {
+  uint32 grace_ms = 1;
+  map<string, Extension> extensions = 15;
+}
