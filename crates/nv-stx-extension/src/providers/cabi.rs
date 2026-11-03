@@ -383,8 +383,10 @@ impl CAbiModule {
     fn poll_for(&self, poll: abi::PollFn, op_id: u64) -> Result<Option<BasicCompletion>, ()> {
         let mut records = [BasicCompletion::default(); 16];
         let mut n: u32 = 0;
-        // SAFETY: ownership: `records` and `n` are locals the provider writes. bounds: `max` is the array's length.
-        // aliasing: no other reference to them during the call. lifetime: both outlive the call.
+        // SAFETY: ownership: `records` and `n` are locals the provider writes. bounds: `max` is the array's length in
+        // records, and each record the provider writes is a 16-byte BasicCompletion, because `load` admitted only a
+        // family in BASIC_RECORD_FAMILIES (checked before init); a count above `max` fail-stops below. aliasing: no
+        // other reference to them during the call. lifetime: both outlive the call.
         let status = unsafe {
             poll(
                 self.ctx,
