@@ -139,7 +139,10 @@ impl fmt::Debug for BedFileResolver {
 
 /// Reads at most [`MAX_PEM_BYTES`] of an open file into a buffer that is zeroized on drop.
 fn read_bounded(f: File, which: BedFile) -> Result<Zeroizing<Vec<u8>>, BedFileError> {
-    let mut buf = Zeroizing::new(Vec::new());
+    // Sized once for the largest accepted file plus the overflow byte, so `read_to_end` never reallocates and leaves
+    // an unzeroized copy of the contents behind.
+    let cap = usize::try_from(MAX_PEM_BYTES.saturating_add(1)).unwrap_or(usize::MAX);
+    let mut buf = Zeroizing::new(Vec::with_capacity(cap));
     f.take(MAX_PEM_BYTES.saturating_add(1))
         .read_to_end(&mut buf)
         .map_err(|_| BedFileError::Unreadable(which))?;
@@ -172,28 +175,67 @@ fn process_euid() -> Result<u32, BedFileError> {
     euid_from(&status, &overflow).ok_or(BedFileError::KeyOwnerUnknown)
 }
 
-/// Opens the key file after the same checks as the lb's P5-3a validation (regular file, no symlink, 0600 or tighter,
-/// owned by this process's uid), and refuses an open handle that is not the checked file.
-fn open_key(path: &Path) -> Result<File, BedFileError> {
-    let md = std::fs::symlink_metadata(path).map_err(|_| BedFileError::Unreadable(BedFile::Key))?;
-    if !md.file_type().is_file() {
+/// The facts of a key file the checks read: from `lstat` before the open, or `fstat` on the open handle.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+struct KeyMeta {
+    regular: bool,
+    mode: u32,
+    uid: u32,
+    dev: u64,
+    ino: u64,
+}
+
+impl KeyMeta {
+    fn of(md: &std::fs::Metadata) -> Self {
+        KeyMeta {
+            regular: md.file_type().is_file(),
+            mode: md.mode(),
+            uid: md.uid(),
+            dev: md.dev(),
+            ino: md.ino(),
+        }
+    }
+}
+
+/// The checks before the open, the same as the lb's P5-3a validation: a regular file (no symlink), 0600 or tighter,
+/// owned by `euid`.
+fn check_key_meta(checked: KeyMeta, euid: u32) -> Result<(), BedFileError> {
+    if !checked.regular {
         return Err(BedFileError::KeyNotRegularFile);
     }
     // SEAM-12 INV-NET-37: an endpoint key readable by anyone else is refused, never loaded.
-    if md.mode() & 0o077 != 0 {
+    if checked.mode & 0o077 != 0 {
         return Err(BedFileError::KeyPermissions);
     }
-    let me = process_euid()?;
-    if md.uid() != me {
+    if checked.uid != euid {
         return Err(BedFileError::KeyOwner);
     }
+    Ok(())
+}
+
+/// The check after the open: the handle is the file that was checked, still a regular file.
+fn check_held(checked: KeyMeta, held: KeyMeta) -> Result<(), BedFileError> {
+    // SEAM-12 INV-NET-37: a key swapped between the check and the open is refused.
+    if !held.regular || held.dev != checked.dev || held.ino != checked.ino {
+        return Err(BedFileError::KeyChanged);
+    }
+    Ok(())
+}
+
+/// Opens the key file after [`check_key_meta`] on its `lstat`, and refuses an open handle that is not the checked file
+/// ([`check_held`]).
+fn open_key(path: &Path) -> Result<File, BedFileError> {
+    let md = std::fs::symlink_metadata(path).map_err(|_| BedFileError::Unreadable(BedFile::Key))?;
+    let checked = KeyMeta::of(&md);
+    if !checked.regular {
+        return Err(BedFileError::KeyNotRegularFile);
+    }
+    check_key_meta(checked, process_euid()?)?;
     let f = File::open(path).map_err(|_| BedFileError::Unreadable(BedFile::Key))?;
     let held = f
         .metadata()
         .map_err(|_| BedFileError::Unreadable(BedFile::Key))?;
-    if held.dev() != md.dev() || held.ino() != md.ino() || !held.file_type().is_file() {
-        return Err(BedFileError::KeyChanged);
-    }
+    check_held(checked, KeyMeta::of(&held))?;
     Ok(f)
 }
 
@@ -350,6 +392,69 @@ mod tests {
         assert_eq!(euid_from("Uid:\t1000\n", "65534\n"), None);
         assert_eq!(euid_from("Uid:\t1000\tx\n", "65534\n"), None);
         assert_eq!(euid_from(status, ""), None);
+    }
+
+    /// CT-NET-46, INV-NET-37: the key-file decisions on their own (a non-root test cannot make a file of another uid or
+    /// swap one at the right moment). PRESERVE: a private regular file of this uid, opened as the same inode, passes.
+    /// DENY: another owner, any group/other bit, a non-regular file, and a handle of another inode, device or type.
+    #[test]
+    fn ct_net_46_key_meta_decisions_both_halves() {
+        let ok = KeyMeta {
+            regular: true,
+            mode: 0o100_600,
+            uid: 1001,
+            dev: 7,
+            ino: 42,
+        };
+        assert_eq!(check_key_meta(ok, 1001), Ok(()));
+        assert_eq!(
+            check_key_meta(
+                KeyMeta {
+                    mode: 0o100_400,
+                    ..ok
+                },
+                1001
+            ),
+            Ok(())
+        );
+        assert_eq!(check_key_meta(ok, 1000), Err(BedFileError::KeyOwner));
+        assert_eq!(check_key_meta(ok, 0), Err(BedFileError::KeyOwner));
+        for mode in [0o100_640, 0o100_604, 0o100_610, 0o100_601] {
+            assert_eq!(
+                check_key_meta(KeyMeta { mode, ..ok }, 1001),
+                Err(BedFileError::KeyPermissions),
+                "{mode:o}"
+            );
+        }
+        assert_eq!(
+            check_key_meta(
+                KeyMeta {
+                    regular: false,
+                    ..ok
+                },
+                1001
+            ),
+            Err(BedFileError::KeyNotRegularFile)
+        );
+        assert_eq!(check_held(ok, ok), Ok(()));
+        assert_eq!(
+            check_held(ok, KeyMeta { ino: 43, ..ok }),
+            Err(BedFileError::KeyChanged)
+        );
+        assert_eq!(
+            check_held(ok, KeyMeta { dev: 8, ..ok }),
+            Err(BedFileError::KeyChanged)
+        );
+        assert_eq!(
+            check_held(
+                ok,
+                KeyMeta {
+                    regular: false,
+                    ..ok
+                }
+            ),
+            Err(BedFileError::KeyChanged)
+        );
     }
 
     /// CT-NET-46 DENY (no valid key needed): the chain and key files.
