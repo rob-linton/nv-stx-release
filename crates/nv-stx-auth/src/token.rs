@@ -143,6 +143,34 @@ pub fn parse(kind: TokenKind, presented: &str) -> Result<TokenHash, AuthError> {
     Ok(TokenHash::of(presented))
 }
 
+/// Issues a claim secret (SEAM-17 §3.10.3, the `node_activation` claim; WP-D0-05 slice S3d): 32 bytes of the system
+/// CSPRNG as 43 canonical unpadded base64url characters, with no prefix. No seam fixes the claim secret's text form
+/// yet; this is the library's choice, raised with the SEAM-17 and SEAM-14 owners (S3d finding F1). Its hash is the
+/// SHA-256 of the 43 characters, the only form stored.
+///
+/// # Errors
+/// [`AuthError::DependencyUnavailable`] if the random source fails.
+pub fn issue_claim_secret() -> Result<IssuedToken, AuthError> {
+    let mut raw = Zeroizing::new([0u8; TOKEN_BYTES]);
+    SystemRandom::new()
+        .fill(&mut raw[..])
+        .map_err(|_| AuthError::DependencyUnavailable)?;
+    let mut text = Zeroizing::new(String::with_capacity(TOKEN_CHARS));
+    encode_into(&raw[..], &mut text);
+    let hash = TokenHash::of(&text);
+    Ok(IssuedToken { text, hash })
+}
+
+/// Parses a presented claim secret and returns its hash, or `None` for anything but exactly 43 canonical characters
+/// (a token prefix, padding, a non-alphabet character or set unused bits included). The caller answers every `None`
+/// as it answers a wrong secret, so the parser is no oracle.
+pub fn parse_claim_secret(presented: &str) -> Option<TokenHash> {
+    if presented.len() != TOKEN_CHARS || decode(presented).is_none() {
+        return None;
+    }
+    Some(TokenHash::of(presented))
+}
+
 const ALPHABET: &[u8; 64] = b"ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789-_";
 
 fn value(c: u8) -> Option<u32> {
@@ -322,5 +350,42 @@ mod tests {
             }
         }
         assert_eq!((good, bad), (8, 8), "NO DATA: the vector file changed");
+    }
+
+    /// Claim secrets (S3d) over the same reference vectors: each `tok` body without its prefix parses to the SHA-256
+    /// of the body; a prefixed text never parses; each `bad` line's defect is refused (its body for a body defect, its
+    /// whole text for a prefix defect); issued secrets parse back and never print.
+    #[test]
+    fn claim_secrets_are_canonical_unprefixed_bodies() {
+        const V: &str = include_str!("../tests/vectors/auz-token-v1.txt");
+        let (mut good, mut bad) = (0, 0);
+        for line in V.lines().filter(|l| !l.starts_with('#')) {
+            if let Some(rest) = line.strip_prefix("tok ") {
+                let f: Vec<&str> = rest.split(' ').collect();
+                let (prefix, text) = (f[0], f[2]);
+                let body = &text[prefix.len()..];
+                // PRESERVE: the canonical body parses, to the hash of the body itself
+                assert!(
+                    parse_claim_secret(body)
+                        .unwrap()
+                        .ct_eq(&TokenHash::of(body))
+                );
+                // DENY: a prefixed token is not a claim secret
+                assert_eq!(parse_claim_secret(text), None, "{text}");
+                good += 1;
+            } else if let Some(rest) = line.strip_prefix("bad ") {
+                let (text, reason) = rest.rsplit_once(' ').unwrap();
+                assert_eq!(parse_claim_secret(text), None, "{reason}");
+                if !reason.contains("prefix") {
+                    assert_eq!(parse_claim_secret(&text[6..]), None, "{reason} body");
+                }
+                bad += 1;
+            }
+        }
+        assert_eq!((good, bad), (8, 8), "NO DATA: the vector file changed");
+        let s = issue_claim_secret().unwrap();
+        assert_eq!(s.text().len(), TOKEN_CHARS);
+        assert!(parse_claim_secret(s.text()).unwrap().ct_eq(&s.hash()));
+        assert!(!format!("{s:?}").contains(s.text()));
     }
 }

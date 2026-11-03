@@ -7,7 +7,7 @@
 //! `local` (§3.4, the Argon2id password policy and `LocalAccountAuthenticator::verify`; WP-D0-05 slice S3a) and
 //! `decision` (§3.11, the authorization-provider trait and the zero-provider `OwnerOnlyEvaluator`; 0.14), and
 //! `token`, `realm` and `session` (§3.7, opaque tokens, the session `Audience` and node-scope sessions; WP-D0-05
-//! slice S3c).
+//! slice S3c), and `node::bootstrap` (§3.19, the node activation claim consumed once; WP-D0-05 slice S3d).
 #![forbid(unsafe_code)]
 
 pub mod action;
@@ -16,6 +16,7 @@ pub mod decision;
 pub mod error;
 pub mod guard;
 pub mod local;
+pub mod node;
 pub mod realm;
 pub mod s3cred;
 pub mod session;
