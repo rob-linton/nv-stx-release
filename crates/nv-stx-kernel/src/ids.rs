@@ -17,8 +17,8 @@ use nv_stx_types::id::{
     AllocationKind, BucketEncryptionProfileKind, BucketKind, CommitKind, IdEntropy, IdKind,
     InternalGenerationKind, LockSessionKind, ManifestKind, MetadataDeploymentKind, MvccLeaseKind,
     NamespaceProfileKind, OutboxEventKind, PinKind, ProposalKind, ProtectionReceiptKind,
-    RecordKind, RequestKind, SecurityDomainKind, SegmentKind, StagingLeaseKind, TypedId,
-    UploadKind,
+    RecordKind, RequestKind, ScopedCapabilityKind, SecurityDomainKind, SegmentKind,
+    StagingLeaseKind, TypedId, UploadKind,
 };
 
 mod sealed {
@@ -61,6 +61,7 @@ kernel_issued!(
     PinKind,                     // 0x0025 storage kernel
     ProposalKind,                // 0x0026 storage kernel
     MetadataDeploymentKind,      // 0x002C kernel at metadata-deployment bootstrap
+    ScopedCapabilityKind,        // 0x00D6 lb kernel at authorization, storage kernel per PEER hop (SEAM-02 0.23)
 );
 
 /// A fresh ID of the kernel-issued kind `K`, drawn from `entropy`.
@@ -146,6 +147,20 @@ mod tests {
             !code.contains(&0x0010),
             "NodeId's issuer is the agent, never the kernel minter"
         );
+        // since SEAM-02 0.23, the lb kernel draws a ScopedCapabilityId when it authorizes before a Dispatch (SEAM-14 §3.15)
+        assert!(
+            code.contains(&0x00D6) && doc.contains(&0x00D6),
+            "ScopedCapabilityId is kernel-issued in both the minter and SEAM-02 §3.2"
+        );
+    }
+
+    /// PRESERVE (SEAM-02 0.23): a scoped-capability ID mints, non-zero, with the `sk` text prefix.
+    #[test]
+    fn a_scoped_capability_id_mints() {
+        let mut e = Counter(0);
+        let id = mint::<ScopedCapabilityKind>(&mut e).unwrap();
+        assert_ne!(id.as_bytes(), &[0u8; 16]);
+        assert!(id.to_text().starts_with("sk_"), "{}", id.to_text());
     }
 
     /// PRESERVE: a kernel-issued kind mints a non-zero ID, and two draws differ.
