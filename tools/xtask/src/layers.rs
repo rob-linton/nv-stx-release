@@ -334,6 +334,8 @@ pub fn check(ws: &Workspace, layers: &Layers) -> Findings {
     f.extend(check_forbidden(ws, layers));
     // 4b. the fabric provider stays out of every default and generic feature set (CT-WS-54)
     f.extend(check_fabric_feature_sets(ws, layers));
+    // 4c. the core/plugin boundary: provider edges from artifacts stay optional, and nothing links a plugin (CT-WS-60)
+    f.extend(check_core_plugin_boundary(ws, layers));
     // 5. mint features, dev-only sealed features and kernel features
     f.extend(check_feature_grants(ws, layers));
     f.extend(check_dev_only_features(ws, layers));
@@ -780,6 +782,54 @@ fn enables_fabric(closure: &BTreeSet<String>) -> bool {
             || e.split_once('/')
                 .is_some_and(|(d, _)| d.trim_end_matches('?') == FABRIC_PROVIDER)
     })
+}
+
+/// The providers' layer (SEAM-01 §3.2): trusted providers a data service may host in process (MVP §20 L1416).
+const PROVIDER_LAYER: &str = "L5";
+/// The bucket plugins' layer (SEAM-01 §3.2): tenant-facing plugins, which run only as sandboxed workers.
+const PLUGIN_LAYER: &str = "L6";
+
+/// CT-WS-60, the core/plugin boundary (the operator's standing order of 3 November 2026: no plugin code drifts into
+/// the core).
+/// - R2: every normal dependency of an `[artifacts]` package on a provider (layer L5) is `optional = true`. The
+///   selected profile decides what is linked, an unselected provider is physically absent (MVP L1342), and a
+///   zero-provider build exists (the `ci` step "zero-provider build"). A dev or build edge links nothing into the
+///   artifact, so R2 does not apply to it.
+/// - R3: no first-party package depends on a plugin (layer L6), in any edge kind. Plugins run only as sandboxed
+///   workers (SEAM-16 INV-EXT-01) and are never linked into another package.
+///
+/// R1 (no hardware or vendor library in the core) is two `[[forbidden]]` rows in `layers.toml`: the core
+/// (transitive), and the data services lb, storage and kms (direct edges only, since their optional provider edges
+/// reach vendor code through the provider).
+fn check_core_plugin_boundary(ws: &Workspace, layers: &Layers) -> Findings {
+    let mut f = Findings::default();
+    for p in ws.pkgs.values() {
+        for d in p.deps.iter().filter(|d| d.first_party) {
+            let to_layer = layers.layer_of(&d.name);
+            // SEAM-01 INV-WS-60: a plugin is never linked into another package
+            if to_layer == Some(PLUGIN_LAYER) {
+                f.err(format!(
+                    "INV-WS-60: {} depends on plugin {}; plugins run only as sandboxed workers and are never linked \
+                     (SEAM-16 INV-EXT-01, CT-WS-60)",
+                    p.name, d.name
+                ));
+            }
+            // SEAM-01 INV-WS-60: an artifact's provider edges are optional, so a zero-provider build exists
+            if layers.artifacts.contains_key(&p.name)
+                && to_layer == Some(PROVIDER_LAYER)
+                && d.kind == DepKind::Normal
+                && !d.optional
+            {
+                f.err(format!(
+                    "INV-WS-60: {} depends on provider {} unconditionally; a provider is linked only through an \
+                     optional dependency behind a feature, so an unselected provider is physically absent (MVP L1342, \
+                     CT-WS-60)",
+                    p.name, d.name
+                ));
+            }
+        }
+    }
+    f
 }
 
 /// SEAM-01 §3.22 and CT-WS-54: an `[artifacts]` package links the fabric provider only through an optional dependency
@@ -2551,5 +2601,216 @@ mod tests {
         assert!(!scan_with_includes(&d, "tests/t.rs", true).is_empty());
         let _ = std::fs::remove_file(&shared);
         let _ = std::fs::remove_dir_all(&d);
+    }
+
+    /// CT-WS-60 R1: no hardware or vendor library in the core (L0-L4, the plugin SDK and the core-only artifacts),
+    /// directly or through a first-party dependency; the native adapters and the providers keep theirs.
+    #[test]
+    fn ct_ws_60_r1_no_hardware_or_vendor_library_in_the_core() {
+        let l = layers();
+        // DENY: a contract crate names a TPM device library.
+        let tpm = ws(vec![test_pkg(
+            "nv-stx-identity",
+            meta(None),
+            &["tss-esapi"],
+        )]);
+        let f = check_forbidden(&tpm, &l);
+        assert!(
+            f.has("INV-WS-60: nv-stx-identity must never depend on tss-esapi"),
+            "{f:?}"
+        );
+        // DENY: transitively, an engine crate through a contract crate that names an RDMA library.
+        let via = ws(vec![
+            test_pkg("nv-stx-object-io", meta(None), &["nv-stx-transport"]),
+            test_pkg("nv-stx-transport", meta(None), &["ibverbs"]),
+        ]);
+        let f = check_forbidden(&via, &l);
+        assert!(
+            f.has(
+                "INV-WS-60: nv-stx-object-io must never depend on ibverbs (via nv-stx-transport)"
+            ),
+            "{f:?}"
+        );
+        // DENY: the core-only agent and the plugin SDK reaching NVIDIA code.
+        for (from, to) in [
+            ("nv-stx-agent", "nv-stx-nvidia"),
+            ("nv-stx-plugin-sdk", "nvml-wrapper"),
+        ] {
+            let w = ws(vec![test_pkg(from, meta(None), &[to])]);
+            assert!(
+                check_forbidden(&w, &l)
+                    .has(&format!("INV-WS-60: {from} must never depend on {to}")),
+                "{from} -> {to}"
+            );
+        }
+        // PRESERVE: a provider and a native adapter keep their vendor edges (R1 is not a blanket ban), and a core
+        // crate naming an ordinary third-party crate (one sharing a prefix with a CUDA crate) passes.
+        let fine = ws(vec![
+            test_pkg(
+                "nv-stx-cp-015-nvidia-transport",
+                meta(Some("static")),
+                &["nv-stx-nvidia"],
+            ),
+            test_pkg("nv-stx-nvidia", meta(None), &["nv-stx-nvidia-sys"]),
+            test_pkg("nv-stx-transport", meta(None), &["custom_derive"]),
+        ]);
+        let f = check_forbidden(&fine, &l);
+        assert!(!f.has("INV-WS-60"), "{f:?}");
+        // DENY (the data services' row): lb, storage and kms naming a vendor family or an L2n adapter themselves.
+        for (from, to) in [
+            ("nv-stx-storage", "ibverbs"),
+            ("nv-stx-kms", "tss-esapi"),
+            ("nv-stx-lb", "nv-stx-nvidia"),
+        ] {
+            let w = ws(vec![test_pkg(from, meta(None), &[to])]);
+            assert!(
+                check_forbidden(&w, &l)
+                    .has(&format!("INV-WS-60: {from} must never depend on {to}")),
+                "{from} -> {to}"
+            );
+        }
+        // PRESERVE (the data services' row is direct only): storage's optional CP-015 edge, whose closure reaches
+        // nv-stx-nvidia, passes, and so does the same edge from lb.
+        for from in ["nv-stx-storage", "nv-stx-lb"] {
+            let mut w = ws(vec![
+                test_pkg(from, meta(None), &["nv-stx-cp-015-nvidia-transport"]),
+                test_pkg(
+                    "nv-stx-cp-015-nvidia-transport",
+                    meta(Some("static")),
+                    &["nv-stx-nvidia"],
+                ),
+                test_pkg("nv-stx-nvidia", meta(None), &["nv-stx-nvidia-sys"]),
+            ]);
+            if let Some(p) = w.pkgs.get_mut(from) {
+                p.deps[0].optional = true;
+            }
+            let f = check_forbidden(&w, &l);
+            assert!(!f.has("INV-WS-60"), "{from}: {f:?}");
+            assert!(check_core_plugin_boundary(&w, &l).ok(), "{from}");
+        }
+    }
+
+    /// CT-WS-60 R1, erasure coding (operator, 3 November 2026: "erasure coding is a plugin"): no EC or Galois-field
+    /// library in the core or named by a data service; CP-012 keeps its own, and storage reaches it only through CP-012.
+    #[test]
+    fn ct_ws_60_r1_erasure_coding_stays_in_its_provider() {
+        let l = layers();
+        // DENY: the core directly (the object engine, the agent), transitively (via the format crate), and a data
+        // service directly.
+        for (pkgs, msg) in [
+            (
+                vec![test_pkg(
+                    "nv-stx-object-io",
+                    meta(None),
+                    &["reed-solomon-erasure"],
+                )],
+                "INV-WS-60: nv-stx-object-io must never depend on reed-solomon-erasure",
+            ),
+            (
+                vec![test_pkg("nv-stx-agent", meta(None), &["isa-l"])],
+                "INV-WS-60: nv-stx-agent must never depend on isa-l",
+            ),
+            (
+                vec![
+                    test_pkg("nv-stx-object-io", meta(None), &["nv-stx-format"]),
+                    test_pkg("nv-stx-format", meta(None), &["galois_2p8"]),
+                ],
+                "INV-WS-60: nv-stx-object-io must never depend on galois_2p8 (via nv-stx-format)",
+            ),
+            (
+                vec![test_pkg(
+                    "nv-stx-storage",
+                    meta(None),
+                    &["reed-solomon-simd"],
+                )],
+                "INV-WS-60: nv-stx-storage must never depend on reed-solomon-simd",
+            ),
+            (
+                vec![test_pkg("nv-stx-kms", meta(None), &["gf256"])],
+                "INV-WS-60: nv-stx-kms must never depend on gf256",
+            ),
+        ] {
+            let f = check_forbidden(&ws(pkgs), &l);
+            assert!(f.has(msg), "{msg}: {f:?}");
+        }
+        // PRESERVE: CP-012 names an EC library, and storage's optional CP-012 edge reaches it through the provider.
+        let mut w = ws(vec![
+            test_pkg("nv-stx-storage", meta(None), &["nv-stx-cp-012-ec"]),
+            test_pkg(
+                "nv-stx-cp-012-ec",
+                meta(Some("static")),
+                &["reed-solomon-erasure"],
+            ),
+        ]);
+        if let Some(p) = w.pkgs.get_mut("nv-stx-storage") {
+            p.deps[0].optional = true;
+        }
+        let f = check_forbidden(&w, &l);
+        assert!(!f.has("INV-WS-60"), "{f:?}");
+        assert!(check_core_plugin_boundary(&w, &l).ok());
+    }
+
+    /// CT-WS-60 R2 and R3: an artifact's provider edges are optional, and no package links a plugin.
+    #[test]
+    fn ct_ws_60_r2_r3_optional_provider_edges_and_no_plugin_links() {
+        let l = layers();
+        // DENY (R2): a service depends on a provider unconditionally.
+        let required = ws(vec![test_pkg(
+            "nv-stx-lb",
+            meta(None),
+            &["nv-stx-cp-021-s3"],
+        )]);
+        let f = check_core_plugin_boundary(&required, &l);
+        assert!(
+            f.has("INV-WS-60: nv-stx-lb depends on provider nv-stx-cp-021-s3 unconditionally"),
+            "{f:?}"
+        );
+        // PRESERVE (R2): the same edge as an optional dependency passes.
+        let mut optional = required.clone();
+        if let Some(p) = optional.pkgs.get_mut("nv-stx-lb") {
+            p.deps[0].optional = true;
+        }
+        let f = check_core_plugin_boundary(&optional, &l);
+        assert!(f.ok(), "{f:?}");
+        // DENY (R3): a service, and a test crate, link a plugin.
+        for from in ["nv-stx-storage", "nv-stx-scenarios"] {
+            let w = ws(vec![test_pkg(
+                from,
+                meta(None),
+                &["nv-stx-cp-007-validator"],
+            )]);
+            assert!(
+                check_core_plugin_boundary(&w, &l).has(&format!(
+                    "INV-WS-60: {from} depends on plugin nv-stx-cp-007-validator"
+                )),
+                "{from}"
+            );
+        }
+        // PRESERVE: the real lb, storage and kms manifests pass R2 (every provider edge optional), and each names at
+        // least one provider, so the pass is not vacuous.
+        for (name, manifest) in [
+            (
+                "nv-stx-lb",
+                include_str!("../../../services/nv-stx-lb/Cargo.toml"),
+            ),
+            (
+                "nv-stx-storage",
+                include_str!("../../../services/nv-stx-storage/Cargo.toml"),
+            ),
+            (
+                "nv-stx-kms",
+                include_str!("../../../services/nv-stx-kms/Cargo.toml"),
+            ),
+        ] {
+            let real = service_from_manifest(name, manifest);
+            assert!(
+                real.deps
+                    .iter()
+                    .any(|d| l.layer_of(&d.name) == Some(PROVIDER_LAYER)),
+                "{name} names no provider"
+            );
+            let f = check_core_plugin_boundary(&ws(vec![real]), &l);
+            assert!(f.ok(), "{name}: {f:?}");
+        }
     }
 }
