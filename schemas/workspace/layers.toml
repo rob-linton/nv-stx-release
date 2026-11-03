@@ -1,5 +1,5 @@
 # x-nv-stx-seam: SEAM-01
-# x-nv-stx-seam-version: 0.45
+# x-nv-stx-seam-version: 0.46
 #
 # Layering DAG of the nv-stx workspace (SEAM-01 §3.3, §3.5, §3.6; INV-WS-07, -08, -09, -17, -18, -19, -40).
 # Unversioned append-only registry (SEAM-01 §3.18 case (c)). Enforced by `cargo xtask check-layers`.
@@ -13,7 +13,7 @@ L1  = ["nv-stx-format", "nv-stx-rpc", "nv-stx-kms-proto", "nv-stx-console-proto"
 L2  = ["nv-stx-metadata", "nv-stx-encoded-store", "nv-stx-locks", "nv-stx-s3", "nv-stx-transport",
        "nv-stx-topology", "nv-stx-net", "nv-stx-identity", "nv-stx-auth", "nv-stx-kms-client", "nv-stx-admission",
        "nv-stx-extension-api", "nv-stx-package", "nv-stx-backup", "nv-stx-platform", "nv-stx-provider-sdk",
-       "nv-stx-provider-abi"]   # provisional (0.45): the CT-EXT-46 prototype; removed if OD-EXT-03 selects static
+       "nv-stx-provider-abi"]   # provisional (0.46): the CT-EXT-46 prototype; removed if OD-EXT-03 selects static
 L2n = ["nv-stx-nvidia-sys", "nv-stx-nvidia", "nv-stx-fabric-sys", "nv-stx-fabric"]
 L3  = ["nv-stx-kernel"]
 L4  = ["nv-stx-object-io", "nv-stx-extension", "nv-stx-runtime", "nv-stx-kms-core"]
@@ -31,7 +31,7 @@ T   = ["nv-stx-testkit", "nv-stx-alloc-count", "xtask", "nv-stx-scenarios"]
 
 [conditional]             # catalogued crates that exist only when their open decision selects them (SEAM-01 §3.1)
 "nv-stx-secret-mem"   = { layer = "L1", decision = "SEAM-15 OD-KEY-07 (b)" }
-# (0.45) nv-stx-provider-abi moved to [layers] L2 as a provisional crate (SEAM-01 OD-WS-04 / SEAM-16 OD-EXT-03 open)
+# (0.46) nv-stx-provider-abi moved to [layers] L2 as a provisional crate (SEAM-01 OD-WS-04 / SEAM-16 OD-EXT-03 open)
 
 [same-layer]              # complete allowlist [from, to]; check-layers rejects any other edge and any cycle
 L0 = [["nv-stx-types", "nv-stx-errors"]]

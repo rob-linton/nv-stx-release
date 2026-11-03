@@ -11,7 +11,7 @@ members = [            # explicit list (SEAM-01 §3.7); plugins/ and fuzz/ are n
   "crates/nv-stx-mgmt-api", "crates/nv-stx-telemetry", "crates/nv-stx-config", "crates/nv-stx-billing",
   "crates/nv-stx-dcbor",
   # L2 contracts (nv-stx-secret-mem is conditional and not created: SEAM-15 OD-KEY-07; nv-stx-provider-abi is
-  # provisional since SEAM-01 0.45, the CT-EXT-46 prototype, while SEAM-01 OD-WS-04 / SEAM-16 OD-EXT-03 are open)
+  # provisional since SEAM-01 0.46, the CT-EXT-46 prototype, while SEAM-01 OD-WS-04 / SEAM-16 OD-EXT-03 are open)
   "crates/nv-stx-metadata", "crates/nv-stx-encoded-store", "crates/nv-stx-locks", "crates/nv-stx-s3",
   "crates/nv-stx-transport", "crates/nv-stx-topology", "crates/nv-stx-net", "crates/nv-stx-identity",
   "crates/nv-stx-auth", "crates/nv-stx-kms-client", "crates/nv-stx-admission", "crates/nv-stx-extension-api",
