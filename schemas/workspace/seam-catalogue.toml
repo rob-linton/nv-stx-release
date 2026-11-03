@@ -50,7 +50,7 @@ skill   = ".claude/skills/nv-stx-seam-object-io-protocol/SKILL.md"
 id      = "SEAM-06"
 slug    = "locking-fencing"
 code    = "LK"
-version = "0.4"
+version = "0.5"
 doc     = "PLANS/architecture/seams/SEAM-06-locking-fencing.md"
 skill   = ".claude/skills/nv-stx-seam-locking-fencing/SKILL.md"
 
