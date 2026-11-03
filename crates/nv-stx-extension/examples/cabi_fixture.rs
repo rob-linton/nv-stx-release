@@ -3,7 +3,10 @@
 //! exist for the failure tests: an input starting `PANIC` panics inside `submit_batch` (the shim must catch it and
 //! fail-stop, CT-EXT-94), and one starting `HANG` is accepted with its completion never produced (the host must cancel,
 //! wait, then fail-stop without freeing what the provider may hold).
-#![allow(clippy::panic)] // the PANIC op panics on purpose, to prove the shim's catch_unwind
+// the PANIC op panics on purpose, to prove the shim's catch_unwind
+#![allow(clippy::panic)]
+// the export_provider! expansion (#[unsafe(no_mangle)] and one unsafe block); test tooling, outside every artifact
+#![allow(unsafe_code)]
 
 use nv_stx_provider_abi::{CAbiProvider, Submitted, abi};
 

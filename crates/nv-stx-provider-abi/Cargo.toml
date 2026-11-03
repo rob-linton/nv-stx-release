@@ -7,8 +7,8 @@ rust-version.workspace = true
 publish.workspace = true
 
 # Provisional (SEAM-01 0.45; WP-M0-15 F46; D20): the crate exists for the CT-EXT-46 cdylib-vs-static prototype while
-# SEAM-01 OD-WS-04 / SEAM-16 OD-EXT-03 stay open. WP-M0-18 removes it if OD-EXT-03 selects static. It depends on no
-# crate: std only.
+# the decisions OD-WS-04 (SEAM-01) and OD-EXT-03 (SEAM-16) stay open. WP-M0-18 removes it if OD-EXT-03 selects
+# static. It depends on no crate: std only.
 
 [lints]
 workspace = true

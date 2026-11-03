@@ -660,6 +660,11 @@ extern "C" fn tr_fini<P: CAbiProvider>(ctx: ProviderCtx) -> Status {
 }
 
 /// Exports `nvstx_provider_query_v1` for one [`CAbiProvider`] type. Call it once, in the provider's `cdylib` crate.
+///
+/// The expansion holds `#[unsafe(no_mangle)]` and one `unsafe` block, so the calling crate must allow `unsafe_code`
+/// where it invokes the macro; the macro never grants it. Today that is only the CT-EXT-93/94 test fixtures. How a
+/// production provider crate, which SEAM-01 keeps `#![forbid(unsafe_code)]`, carries the export is part of OD-EXT-03 /
+/// OD-WS-04 (an allowlisted export module per provider, or a generated provider crate).
 #[macro_export]
 macro_rules! export_provider {
     ($provider:ty) => {
@@ -668,7 +673,6 @@ macro_rules! export_provider {
         /// # Safety
         ///
         /// `out` is null or points to at least `out_size` writable bytes (the host's contract).
-        #[allow(unsafe_code)]
         #[unsafe(no_mangle)]
         pub unsafe extern "C" fn nvstx_provider_query_v1(
             major: u32,

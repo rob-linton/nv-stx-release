@@ -1,6 +1,8 @@
 //! A CT-EXT-93 fixture provider whose table cannot be built (SEAM-16 0.19; test tooling, never packaged): its family
 //! name is 71 bytes, and `family[64]` holds at most 63 plus the NUL. The shim's query refuses it with
 //! `NVSTX_E_INTERNAL`, and the host must refuse the library without calling anything else.
+// the export_provider! expansion (#[unsafe(no_mangle)] and one unsafe block); test tooling, outside every artifact
+#![allow(unsafe_code)]
 
 use nv_stx_provider_abi::{CAbiProvider, Submitted, abi};
 

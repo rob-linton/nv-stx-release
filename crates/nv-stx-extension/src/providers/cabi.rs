@@ -505,7 +505,8 @@ mod tests {
     #[test]
     fn ct_ext_93_table_validation_refuses_each_broken_rule() {
         assert_eq!(validate_table(&good()), Ok("nv-stx.test.xor.v1".into()));
-        let cases: [(&str, fn(&mut ProviderApiV1)); 9] = [
+        type Break = fn(&mut ProviderApiV1);
+        let cases: [(&str, Break); 9] = [
             ("struct_size", |t| t.hdr.struct_size = 160),
             ("struct_version", |t| t.hdr.struct_version = 2),
             ("required flag", |t| t.hdr.required_flags = 1 << 63),
