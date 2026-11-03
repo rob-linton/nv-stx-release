@@ -13,6 +13,8 @@ nv-stx-types = { workspace = true }
 # SEAM-09 0.10 §3.18: `local_ipc::channel::Crc32c`, the product per-window CRC-32C, is SEAM-04 OD-PF-02's
 # `nv_stx_format::crc32c` (crc-fast, D36 WP-D0-15). L2 -> L1, a lower-layer edge.
 nv-stx-format = { workspace = true }
+# WP-D0-16 P5-3c: `local_ipc::seqpacket`, the SOCK_SEQPACKET control-session socket (safe wrappers only; no `unsafe`).
+rustix = { workspace = true, features = ["net"] }
 
 # SEAM-09 0.7 §3.4: `mint` exposes the broker's sealed `TypedBuf` constructor (`mint::mint`). Only nv-stx-kernel may
 # enable it (schemas/workspace/layers.toml [mint] "*/mint"; SEAM-01 INV-WS-40, checked by `cargo xtask check-layers`).
@@ -21,7 +23,8 @@ mint = []
 
 # WP-M0-13 (design note D3, D5): test-only. crc32c is the independent reference CRC-32C the tests check the product
 # `Crc32c` (nv-stx-format, SEAM-04 OD-PF-02) against (crc32c stays test-only in dependency-policy.toml), and rustix `net` for
-# the probe's SOCK_SEQPACKET/SOCK_STREAM sockets and SO_PEERCRED (safe wrappers; the library itself has no socket code).
+# the probe's SOCK_SEQPACKET/SOCK_STREAM sockets and SO_PEERCRED (safe wrappers; the library's one socket module is
+# `local_ipc::seqpacket`, over the normal `net` dependency above; `param` is the probes' only addition).
 [dev-dependencies]
 crc32c = { workspace = true }
 rustix = { workspace = true, features = ["net", "param"] }

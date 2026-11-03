@@ -54,8 +54,9 @@ crates = [
   # pinned in [workspace.dependencies], not yet in Cargo.lock: nv-stx-kms-core consensus/state (OD-KMS-02) and the
   # async runtime (OD-WS-11); their transitive crates are classified by the PR that adds them to the graph
   "openraft", "redb", "tokio",
-  # safe Linux syscall wrappers (fallocate, pwritev2/RWF_DSYNC, O_DIRECT, statvfs): WP-M0-11/-12 test tooling today
-  # (dev-dependencies of CP-014 and CP-019), CP-014 itself later; linux_raw backend on Linux, so `libc` and `errno`
+  # safe Linux syscall wrappers (fallocate, pwritev2/RWF_DSYNC, O_DIRECT, statvfs): WP-M0-11/-12 test tooling
+  # (dev-dependencies of CP-014 and CP-019), CP-014 itself later, and nv-stx-transport's normal `net` dependency
+  # (`local_ipc::seqpacket`, the SOCK_SEQPACKET control socket, P5-3c-0); linux_raw backend on Linux, so `libc` and `errno`
   # are not linked there; the windows crates are lockfile-only on our targets
   "rustix", "bitflags", "linux-raw-sys", "errno", "windows-sys", "windows-link",
   # TLS stack of nv-stx-identity (WP-M0-10 task 1; rustls on the aws-lc-rs provider, SEAM-13 §3.13, SEAM-15 §3.12.2)
