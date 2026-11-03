@@ -1,0 +1,31 @@
+{
+  "x-nv-stx-seam": "SEAM-16",
+  "x-nv-stx-seam-version": "0.16",
+  "schema": "nv-stx.ffi.layout.v1",
+  "header": "schemas/ffi/ext-provider-abi.v1.h",
+  "target": "LP64 little-endian (aarch64-unknown-linux-gnu, x86_64-unknown-linux-gnu)",
+  "description": "Golden sizes and field offsets of the provider C ABI v1 (SEAM-16 §3.19.4), written by hand from the header text. CT-EXT-86 compares them, key by key, with the sizeof/offsetof values a C11 and a C++17 compiler report (crates/nv-stx-nvidia-sys/tests/ct_ext_86_provider_abi_layout.rs). Keys are `<struct>.sizeof` and `<struct>.<field>`; every key must appear on both sides.",
+  "layout": {
+    "nvstx_provider_ctx_t.sizeof": 16,
+    "nvstx_provider_ctx_t.hi": 0,
+    "nvstx_provider_ctx_t.lo": 8,
+    "nvstx_provider_buf_t.sizeof": 24,
+    "nvstx_provider_buf_t.ptr": 0,
+    "nvstx_provider_buf_t.len": 8,
+    "nvstx_provider_buf_t.class_tag": 16,
+    "nvstx_provider_buf_t.flags": 20,
+    "nvstx_provider_api_v1_t.sizeof": 168,
+    "nvstx_provider_api_v1_t.hdr": 0,
+    "nvstx_provider_api_v1_t.family": 16,
+    "nvstx_provider_api_v1_t.family_major": 80,
+    "nvstx_provider_api_v1_t.family_minor": 82,
+    "nvstx_provider_api_v1_t.reserved0": 84,
+    "nvstx_provider_api_v1_t.reserved1": 88,
+    "nvstx_provider_api_v1_t.describe": 120,
+    "nvstx_provider_api_v1_t.init": 128,
+    "nvstx_provider_api_v1_t.submit_batch": 136,
+    "nvstx_provider_api_v1_t.poll": 144,
+    "nvstx_provider_api_v1_t.cancel": 152,
+    "nvstx_provider_api_v1_t.fini": 160
+  }
+}

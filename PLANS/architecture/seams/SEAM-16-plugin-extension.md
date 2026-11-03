@@ -3,7 +3,7 @@
 | Field | Value |
 |---|---|
 | Seam ID / slug / code | SEAM-16 / plugin-extension / EXT |
-| Version | 0.15 (draft for M0 freeze) |
+| Version | 0.16 (draft for M0 freeze) |
 | Status | Draft: [ARCH] items are architecture decisions; [PROPOSED] items need M0 review |
 | Date | 3 November 2026 |
 | Guarding skill | `.claude/skills/nv-stx-seam-plugin-extension/SKILL.md` |
@@ -1930,34 +1930,46 @@ per-algorithm support [ARCH] (NVI §2 NVI-13 L101).
 objects never cross unmatched builds (MVP §4 L304; DIST §1 L23). [PROPOSED] The provider ABI adopts SEAM-10's
 conventions (§3.3 of SEAM-10: `nvstx_hdr_t {struct_size, struct_version, required_flags}`, fixed-width fields,
 status 0 only success, unknown `required_flags` ⇒ reject, no native-to-Rust callbacks, completion by poll),
-answering OD-FFI-11 "yes".
+answering OD-FFI-11 "yes" (OD-EXT-07 closed in draft, 0.16).
 
-```c
-/* schemas/ffi/ext-provider-abi.v1.h  (normative header for CAbiModule providers) [PROPOSED] */
-#define NVSTX_PROVIDER_ABI_MAJOR 1u
-#define NVSTX_PROVIDER_ABI_MINOR 0u
-typedef struct { uint64_t hi, lo; } nvstx_handle_t;            /* opaque, owned by the host */
-typedef struct { uint64_t ptr; uint64_t len; uint32_t class_tag; uint32_t flags; } nvstx_buf_t; /* borrowed */
-typedef struct {
-  nvstx_hdr_t hdr;
-  char        family[64];          /* "nv-stx.transform.codec.v1" */
-  uint16_t    family_major, family_minor;
-  uint8_t     release_digest[32];
-  uint32_t    (*describe)(void *out, size_t out_size);                         /* capabilities blob */
-  uint32_t    (*init)(const void *cfg, size_t cfg_len, nvstx_handle_t *ctx);  /* validated typed config */
-  uint32_t    (*submit_batch)(nvstx_handle_t ctx, const nvstx_buf_t *in, size_t n_in,
-                              const nvstx_buf_t *out, size_t n_out, uint64_t op_id);
-  uint32_t    (*poll)(nvstx_handle_t ctx, void *completions, size_t max, size_t *n);
-  uint32_t    (*cancel)(nvstx_handle_t ctx, uint64_t op_id);
-  uint32_t    (*fini)(nvstx_handle_t ctx);                                     /* only when no op in flight */
-} nvstx_provider_api_v1_t;
-/* single exported symbol */
-uint32_t nvstx_provider_query_v1(uint32_t major, uint32_t minor, nvstx_provider_api_v1_t *out, size_t out_size);
-```
+The normative text is the header `schemas/ffi/ext-provider-abi.v1.h` (0.16), not a sketch in this document. It
+includes SEAM-10's `native/include/nvstx_common.h` and declares the following [PROPOSED]:
+
+- `NVSTX_PROVIDER_ABI_MAJOR 1` and `NVSTX_PROVIDER_ABI_MINOR 0`.
+- `nvstx_provider_ctx_t {uint64_t hi, lo}` (16 bytes): an opaque context, owned by the host.
+- `nvstx_provider_buf_t {uint64_t ptr, len; uint32_t class_tag, flags}` (24 bytes): a borrowed buffer.
+- The table `nvstx_provider_api_v1_t` (168 bytes):
+
+  | Offset | Fields |
+  |---|---|
+  | 0 | `nvstx_hdr_t hdr` |
+  | 16 | `char family[64]` |
+  | 80 | `uint16_t family_major`, `family_minor` |
+  | 84 | `uint32_t reserved0` |
+  | 88 | `uint8_t reserved1[32]` (zero) |
+  | 120-160 | the function pointers `describe`, `init`, `submit_batch`, `poll`, `cancel`, `fini` |
+
+- One exported symbol: `nvstx_provider_query_v1(uint32_t major, uint32_t minor, nvstx_provider_api_v1_t *out,
+  uint64_t out_size)`.
+
+Every function returns `nvstx_status_t`, and every length and count is fixed-width. 0.16 corrects the earlier sketch
+in four places:
+
+| Defect in the sketch | Why it was wrong | 0.16 |
+|---|---|---|
+| `uint32_t` returns | Cannot carry the negative SEAM-10 codes, -63 among them | `nvstx_status_t` |
+| `nvstx_handle_t` | Collided with the shim's type of that name in a shared translation unit | `nvstx_provider_` names throughout |
+| `size_t` parameters | SEAM-10 §3.3 requires fixed-width integers | `uint64_t` lengths and `uint32_t` counts |
+| Refusals left unstated | — | Stated in the rules below |
+
+Static asserts in the header pin the sizes and offsets. The T5-08 C11 and C++17 units compile it together with the
+shim header (SEAM-10 §3.3).
 
 | Rule | Tag |
 |---|---|
-| The host owns every buffer; the provider borrows `nvstx_buf_t` only between `submit_batch` and its completion and never retains pointers after completion | [ARCH] broker-owned lifetimes (MVP §20 L1446) |
+| `nvstx_provider_query_v1` with a wrong major, or a minor newer than the provider's, returns `NVSTX_E_ABI_MISMATCH` and zeroes `*out`. An `out_size` smaller than the v1 table returns `NVSTX_E_INVALID_ARGUMENT`. An unknown bit in `hdr.required_flags` makes the host refuse the table | [PROPOSED] (SEAM-10 §3.3, adopted) |
+| The table carries no release identity. `reserved0` and `reserved1` are zero in v1.0, and the host refuses any other value. The release is identified only by what the host verified (INV-EXT-42): the library's bytes, re-hashed on the opened file descriptor, match the `files[]` digest of an admitted release's manifest (SEAM-19 §3.15). The sketch's provider-written `release_digest` was dropped: a provider cannot know the digest of the release that contains it, because that digest covers the manifest, which lists the library's own file hash. A self-reported value would be unverifiable | [PROPOSED] |
+| The host owns every buffer; the provider borrows `nvstx_provider_buf_t` only between `submit_batch` and its completion and never retains pointers after completion | [ARCH] broker-owned lifetimes (MVP §20 L1446) |
 | Loading: verify digest on the opened file descriptor, `dlopen("/proc/self/fd/<n>", RTLD_NOW\|RTLD_LOCAL)`, resolve only `nvstx_provider_query_v1`, never `dlclose` while the process lives (as SEAM-10 §3.2) | [PROPOSED] |
 | A Rust provider exports this ABI through a generated shim crate (`nv-stx-provider-abi`, native, OD-EXT-03); every export wraps `catch_unwind`; a panic returns `NVSTX_E_PANIC` and marks the provider fail-stopped | [ARCH] no unwind across the ABI (MVP §4 L292); shim crate [PROPOSED] |
 | A fail-stopped provider makes dependent operations unavailable; its outstanding buffers stay pinned until completion or qualified fencing | [ARCH] (MVP §20 L1448; MKT §5 L188) |
@@ -3145,6 +3157,7 @@ carry the corresponding verification [ARCH] (CHECK §Follow-up L29).
 | CT-EXT-83 | V8 byte rules (0.11, §3.6.1), each a refusal paired with an acceptance through the real verifier: (a) an entrypoint without a build record ⇒ `foreign_language_worker`, with a bound record ⇒ passes V8; (b) `libstdc++.so.6` needed and not declared ⇒ `foreign_language_worker`, declared with that `soname` ⇒ passes; (c) `libfoo.so.1` needed and not declared ⇒ `undeclared_native_dependency`, declared ⇒ passes, a name-prefix near miss (`libfoo.so.1` vs a declared `libfoo.so.2`) ⇒ refused, the other triple's loader ⇒ refused; (d) a `data/` file starting `#!` or with the ELF magic ⇒ `foreign_language_worker`, a `data/` file of other bytes ⇒ passes. Both verifiers (SEAM-19 F24 goldens) | golden-fixture, unit | M0 |
 | CT-EXT-84 | Worker-message `extensions` cap and allocation bound (0.13, §3.12.2, INV-EXT-76). (a) DENY: a `HELLO`, `INVOKE_RESULT` or `PING` with 17 entries, duplicate keys included, is refused as a protocol violation and closes the session, and the reader allocates nothing for it. (b) PRESERVE: the same messages with 16 entries are read (the session opens, the decision comes back, the `PING` is answered), and a critical entry among 16 is still refused (INV-EXT-75). (c) For every worst-case body at `max_control_body` (a flood, 16 entries beside a body-filling string or reason, a body-filling `bytes` field, growing duplicate strings), receiving the frame allocates at most `24 + max_control_body` bytes beyond the receive buffer. (d) The reader agrees with prost field by field: on the golden fixtures, including `hello-16-extensions.hex` and `hello-17-extensions.hex`, on a table of decoding-rule cases, and in the `ext-worker-session` fuzz target (oracle O5) | golden-fixture, unit, fuzz | M0 |
 | CT-EXT-85 | Zero-plugin host and the staged G5 (0.15, §3.15.1, INV-EXT-78, INV-EXT-79). (a) PRESERVE: `plan()` returns the empty plan for every `PlanOperation`, and G5 passes it. (b) DENY: G5 refuses a non-empty plan, with a required gate or without one, with `EXT_UNSUPPORTED`. (c) The W1 plan plus G5 allocate nothing over 10 000 writes, with the counting-allocator controls of CT-EXT-43. (d) The host is usable as `Arc<dyn HookDispatcher>` and `Arc<dyn ProcessingAuthority>`. The trait-level call with a minted `RequestContext` is the kernel's engine test | unit | DEV-0 |
+| CT-EXT-86 | Provider C ABI layout (0.16, §3.19.4; OD-EXT-07). The normative header `schemas/ffi/ext-provider-abi.v1.h` compiles with SEAM-10's `nvstx_common.h` and the shim header in one strict C11 and one C++17 unit (the T5-08 units; no name collides). Every `<struct>.sizeof` and `<struct>.<field>` value both compilers report equals the hand-written golden `schemas/ffi/ext-provider-abi.v1.layout.json`, with the same key set on all three sides. The C++17 unit checks that every function returns `nvstx_status_t`. An empty table is NO DATA. Falsified by a changed golden offset, a field reorder at equal size, and a redeclared `nvstx_handle_t` | unit | M0 |
 
 
 ## 11 Related seams
@@ -3187,7 +3200,7 @@ carry the corresponding verification [ARCH] (CHECK §Follow-up L29).
 | OD-EXT-04 | How nv-stx-lb runs metadata gates (SEAM-01 linkage omits the extension runtime from lb) | (a) link `nv-stx-extension` feature `gate` into lb; (b) lb calls the storage-side broker over local IPC; (c) all gates only at storage | (a): ingress-only LB cards have no storage service, and `put.admit` must run before expensive content [ARCH] (MVP §9 L592); storage still verifies (OD-EXT-11). Consequence to settle in the same change: SEAM-19 currently delegates a worker cgroup subtree and UID range only to `nv-stx-storage` (SEAM-19 process catalogue), so (a) also needs a bounded worker subtree for `nv-stx-lb`; if SEAM-19 refuses, fall back to (b) on combined cards and (c) on ingress-only cards, accepting that `put.admit` then runs after the body starts streaming to storage | M0 with SEAM-01/SEAM-08/SEAM-19 |
 | OD-EXT-05 | Worker spawn and confinement mechanism | (a) in-service `clone3` + seccomp + Landlock under a systemd-delegated cgroup subtree; (b) systemd transient units requested from the agent; (c) external helper (bubblewrap-like) | (a), qualified on kernel 6.8 (the D26 pin), for plugin and preview workers alike (paired with SEAM-19 OD-DEP-06 (a)); the agent requests no worker (OD-EXT-19 = SEAM-19 OD-DEP-17). Proposed replacement, still open pending card evidence: the systemd worker-template route of §12.2 (W.3 showed that a `CAP_SETUID`/`CAP_SETGID`-only spawner cannot switch to the slot uid) | M0 with SEAM-19 |
 | OD-EXT-06 | Worker RPC encoding | (a) protobuf in `NVWK` frames; (b) postcard/bincode; (c) FlatBuffers | (a), same toolchain as OD-RPC-01; raw `DATA` frames avoid payload re-encoding | M0 |
-| OD-EXT-07 | Provider C ABI conventions | adopt SEAM-10 `nvstx_hdr_t`/`required_flags`/status; define separately | Adopt (answers OD-FFI-11 yes) | M0 with SEAM-10 |
+| OD-EXT-07 | Provider C ABI conventions | adopt SEAM-10 `nvstx_hdr_t`/`required_flags`/status; define separately | Closed in draft (0.16): adopt. `schemas/ffi/ext-provider-abi.v1.h` includes SEAM-10's `native/include/nvstx_common.h`, so one status set (including `NVSTX_E_PANIC`, -63), one struct header and one error-detail record serve both boundaries. Paired with SEAM-10 OD-FFI-11 (closed in draft, 0.7) | M0 with SEAM-10 |
 | OD-EXT-08 | Package container, signature and provenance envelope: DIST fixes the bound fields and one immutable format for unsigned development and signed production, but chooses no container, manifest schema or envelope (DIST §2 L27-L35; DIST §6 L153 says M0 freezes them). Tracked by its owner SEAM-19 OD-DEP-07 (container) and OD-DEP-08 (signature envelope); this row only mirrors their default | (a) `.nvx` v1 tar with embedded DSSE signatures (`signatures/*.dsse.json`) and an OCI projection as a transport form; (b) OCI image layout directory as the native form; (c) Cosign bundle only | Closed in draft, following its owner: SEAM-19 0.4 closed OD-DEP-07 and OD-DEP-08 in draft (WP-M0-08 task 2, for nv-stx review), so this mirror row closes with them. If the owner reopens either, this row reopens too. (a), SEAM-19's default: `.nvx` v1 with embedded DSSE and an OCI projection; release digest = `artifact_digest` = SHA-256 of RFC 8785 canonical `manifest.json`; the OCI digest is only a transport handle. Mapping an OCI reference (`name@sha256:<d>` names the OCI manifest digest; MKT §9 L352 writes `@sha256:<release-digest>`) to the release digest is SEAM-23 OD-CON-26 | M0 with SEAM-19 (owner, OD-DEP-07/OD-DEP-08) and SEAM-23 |
 | OD-EXT-09 | Evidence state wire name `malicious` for non-scanner rejects | keep MKT names; rename to `rejected` | Keep MKT names; add closed enum `reject_kind` = `content-policy` \| `malware` \| `schema` \| `format-unsupported` \| `other`, extended only by a new descriptor version | M0 |
 | OD-EXT-10 | Ownership of the secret-reference store and whether scoped tokens may reach workers | (a) EXT owns resolution/binding and broker enforcement, MGT routes, MD records, value protection per metadata encryption profile (KEY/MD); (b) a new seam | (a); `Injected` default, `ScopedTokenToWorker` only for destination-scoped short-lived tokens | M1 with SEAM-03/15/17 |
@@ -3375,6 +3388,7 @@ ID kind codes are never renumbered or reused; retired entries are marked "Retire
 | Kernel plus versioned extension contracts from the first implementation; kernel functions | MVP §1 L12; MVP §20 L1432-L1438 |
 | The worker-message `extensions` cap and the in-place reader (§3.12.1, §3.12.2, INV-EXT-76, CT-EXT-84) | WP-M0-15 design note OP-4 (T1-03, #434); XO GO, 3 November 2026; allocation measured with `nv-stx-alloc-count` (SEAM-01 CT-WS-56) |
 | The zero-plugin dispatch and authority surface, staged traits and fail-closed G5 (§3.1, §3.10.1, §3.15.1, §3.20.2, §3.30, INV-EXT-78, INV-EXT-79, CT-EXT-85) | `PLANS/implementation/notes/D36-WP-D0-13-engine-plan.md` §1 (consumer); lane nv-stx's answers, 3 November 2026 (G6 staged; refuse a non-empty plan at G5 until it exists); MVP §9 L596 (G5, G6); nv-stx7's #456 review (p99 definition, cache scope) |
+| The normative provider C ABI header, OD-EXT-07 closed in draft (§3.19.4, CT-EXT-86) | MVP §4 L304 (versioned C ABI; no trait objects across unmatched builds); MVP §4 L292 (no unwind across the ABI); MASTER_PLAN §9.2.20 task 5 F47 (the shared header and the two-header unit); SEAM-10 0.7 §3.3 and OD-FFI-11 (the shared conventions, `NVSTX_E_PANIC`) |
 | `PlanRef`, the per-thread plan cache and the concurrency criterion (§3.10.1, §3.20.2, §8, INV-EXT-77, CT-EXT-43, OD-EXT-35) | WP-M0-15 design note OP-5 (M3c, #452); XO GO, 3 November 2026 ("D36 hot-path work"); `hook_overhead m3c` builder runs `evidence/runs/wp-m0-15-m3c-builder-20261103/` and `evidence/runs/seam16-0.14-m3c-builder-20261103/` (builder evidence, not card evidence) |
 | Five subsystem contracts are part of M0/M1 | MVP §4 L300 |
 | Contracts are proposed greenfield | CHECK L140-L144, L153 |
@@ -3470,3 +3484,4 @@ ID kind codes are never renumbered or reused; retired entries are marked "Retire
 | 0.13 | 3 November 2026 | A worker message's `extensions` cap and an allocation bound for worker frames, lane nv-stx6, on the XO's GO for the WP-M0-15 design note's OP-4 (HELD). T1-03 (#434) measured that a 64 KiB worker body made of `extensions` entries made the broker allocate 19.81 × `24 + max_control_body` under prost decoding. The probes for this change showed that no entry cap alone fixes that: one entry beside a body-filling string already allocates 1.009 ×, and a body-filling `bytes` field 1.999 ×. §3.12.2 gains the rule "at most 16 `extensions` entries per worker message, refused at the 17th, as a protocol violation". §3.12.1's code-generation row now says the broker reads worker bodies with an allocation-free reader (`rpc::recv`), held to prost by the golden fixtures and a differential fuzz oracle. New INV-EXT-76 (receiving one worker frame allocates at most `24 + max_control_body` beyond the receive buffer) and CT-EXT-84; new golden fixtures `hello-16-extensions.hex` and `hello-17-extensions.hex` (meta key `cap: over`). Measured after the change: at most 140 bytes more than a golden HELLO, and 337 bytes for an `INVOKE_RESULT` at the cap. No OD, error code or route added; no ID renumbered or retired. The skill checklist's CT-EXT-72 row also reads "a limitation recorded with the result" instead of "beside the label" (nv-stx's LOW on #408) |
 | 0.14 | 3 November 2026 | A concurrent empty-plan path, lane nv-stx6, on the XO's GO for the WP-M0-15 design note's OP-5 ("D36 hot-path work", HELD). M3c (#452) measured that on a zero-plugin cluster every request resolves to one shared empty plan. A shared map behind a lock was over the §8 1 µs p99 from 4 concurrent threads, and 0.13's `plan() -> Arc<PipelinePlan>` was over from 16 (the shared refcount), on a 64-thread x86_64 builder. Changes: §3.10.1 gives `PlanRef` (`Empty` as a value, `Bound(Arc<PipelinePlan>)`) and a per-request-thread LRU whose hit path takes no exclusive lock and writes nothing shared (invalidation by a shared epoch, coarse); §3.20.2 `plan()` returns `PlanRef`; §8 and CT-EXT-43 gain the concurrency criterion at 16 threads; new INV-EXT-77; new OD-EXT-35 (a lookup-free zero-plugin path; lane nv-stx, SEAM-02/05 owner, ruled (a′): a `BindingSetPin { generation, empty }` in SEAM-02 `BucketContext`, with no sentinel because of INV-DM-22; its SEAM-02/05 text follows; not blocking). Measured after the change (`hook_overhead m3c`, two release runs, builder evidence): the `plan_cache` arm's p99 is 23-40 ns at every thread count from 1 to 64. `rpc::recv` gains the comment nv-stx4 asked for on #444. No error code or route added; no ID renumbered or retired |
 | 0.15 | 3 November 2026 | The D36 zero-plugin dispatch and authority surface, lane nv-stx6 (XO: "D36 request-path items first"; consumer lane nv-stx's WP-D0-13 write engine, whose plan §1 listed `ProcessingAuthority` as missing from `nv-stx-extension-api`). (1) §3.1 and §3.10.1: `PlanOperation`, `PlanStep`, `PipelinePlan` and `PlanRef` move to their §3.1 home `nv-stx-extension-api::plan`, so the kernel and object-io can name them; `PipelinePlan`/`PlanStep` are staged to the resolver prototype's fields until WP-D1-07. (2) §3.20.2: `HookDispatcher` with `plan()` only; the other methods arrive with WP-D1-07 as boxed futures, so the trait stays dyn-compatible. (3) §3.15.1: `ProcessingAuthority::check_pipeline` (G5) takes `&PlanRef` (the empty plan is a value); the other methods are staged (nv-stx's ruling: G6 and its types arrive with the receipts). New INV-EXT-78 (G5 refuses every non-empty plan until G6 exists; fail closed) and INV-EXT-79 (the zero-plugin host only while no binding can exist), CT-EXT-85. (4) nv-stx7's #456 advisories: CT-EXT-43 and §8 define the p99 over per-call means of batches of K calls; §3.10.1 and §3.30 name one cache per extension host and its ceiling (`plan()` never on a blocking pool); the §3.30 row no longer says "per service instance". No error code, route or OD added; no ID renumbered or retired |
+| 0.16 | 3 November 2026 | The provider C ABI header, lane nv-stx6 (WP-M0-15 C-ABI arm, F47 part 2; HELD; stacked on SEAM-10 0.7 #487, which adds `native/include/nvstx_common.h`, and admitted by SEAM-01 0.40 INV-WS-02's `schemas/ffi/*.h`). Draft #472 also holds 0.16, so whichever lands second takes main's next free number. (1) §3.19.4: the normative text is now `schemas/ffi/ext-provider-abi.v1.h`, which includes SEAM-10's shared header. It fixes four defects in the old sketch: `nvstx_status_t` returns (the sketch's `uint32_t` could not carry -63), `nvstx_provider_` names (the sketch's `nvstx_handle_t` collided with the shim's), fixed-width lengths and counts (the sketch used `size_t`), and stated `query_v1` refusals. New rules: the query refusals. The sketch's `release_digest` becomes `reserved1` (zero in v1.0, refused otherwise), because a provider cannot know the digest of the release that contains it; the release is identified only by the fd the host verified against the admitted manifest (INV-EXT-42). (2) OD-EXT-07 closed in draft, adopt, paired with SEAM-10 OD-FFI-11 (0.7). Version lockstep 0.16: the five crates, `nv-stx-plugin-sdk-macros`, `nv-stx-package` `SEAM_VERSIONS`, the catalogue and the five SEAM-16 schema headers. (3) New CT-EXT-86 and the layout golden `schemas/ffi/ext-provider-abi.v1.layout.json`. The SEAM-10 T5-08 units (`native/nvidia-shim/tests/common_header_{c11.c,cxx17.cpp}`, nv-stx8 reviews) now compile the provider header beside the shim header and export their layout tables. `nv-stx-nvidia-sys`'s test compares those tables with the golden, using a `serde_json` dev-dependency and consuming SEAM-16. §14 row. No INV added, no ID renumbered or retired |
