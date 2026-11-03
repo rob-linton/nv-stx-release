@@ -42,7 +42,7 @@ skill   = ".claude/skills/nv-stx-seam-persistence-format/SKILL.md"
 id      = "SEAM-05"
 slug    = "object-io-protocol"
 code    = "IO"
-version = "0.2"
+version = "0.3"
 doc     = "PLANS/architecture/seams/SEAM-05-object-io-protocol.md"
 skill   = ".claude/skills/nv-stx-seam-object-io-protocol/SKILL.md"
 
