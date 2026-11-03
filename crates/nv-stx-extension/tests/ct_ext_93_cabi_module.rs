@@ -103,6 +103,33 @@ fn ct_ext_93_an_admitted_library_loads_and_round_trips() {
     let _ = std::fs::remove_file(&path);
 }
 
+/// CT-EXT-93 DENY: a completion whose `out_len` is above what the batch's outputs hold is refused as a provider defect
+/// (`NVSTX_E_INTERNAL`), the caller's outputs are untouched, and the module is not fail-stopped (the completion
+/// arrived); the paired positive is the same module's next batch, which round-trips.
+#[test]
+fn ct_ext_93_an_out_len_above_the_outputs_is_refused() {
+    let (path, digest) = copy_of("cabi_fixture");
+    let mut m = CAbiModule::load(&File::open(&path).unwrap(), &digest, b"").expect("load");
+    let mut out = vec![0xEEu8; 8];
+    let over: &[u8] = b"OVERLEN.";
+    assert_eq!(
+        m.run_batch(&[over], &mut [&mut out], Duration::from_secs(2)),
+        Err(CAbiError::Provider(-61)),
+        "NVSTX_E_INTERNAL"
+    );
+    assert_eq!(out, vec![0xEEu8; 8], "the caller's output is untouched");
+    assert!(!m.is_fail_stopped());
+    let ok: &[u8] = b"fine";
+    let mut out = vec![0u8; ok.len()];
+    assert_eq!(
+        m.run_batch(&[ok], &mut [&mut out], Duration::from_secs(2)),
+        Ok(4)
+    );
+    assert_eq!(out, xor(ok));
+    drop(m);
+    let _ = std::fs::remove_file(&path);
+}
+
 /// CT-EXT-93 DENY: a library whose bytes do not match the admitted digest is refused before `dlopen` (it is never
 /// mapped); the paired positive is the same file with its true digest, which loads and is mapped.
 #[test]

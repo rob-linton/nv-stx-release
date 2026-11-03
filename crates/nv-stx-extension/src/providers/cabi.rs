@@ -251,7 +251,8 @@ impl CAbiModule {
     /// Runs one batch to its completion. The provider sees only module-owned copies: `inputs` are copied in, and the
     /// staged outputs are copied into `outputs` after the completion arrives. Waits at most `timeout`, then cancels and
     /// waits [`CANCEL_GRACE`] more for the owed completion; without one, the module fail-stops and the staging leaks.
-    /// Returns the provider's `out_len`. Takes `&mut self`: one batch is in flight per module at a time, so no other
+    /// Returns the provider's `out_len`, which is never above the outputs' total length (a larger one is refused as
+    /// `Provider(NVSTX_E_INTERNAL)` and the outputs are left untouched). Takes `&mut self`: one batch is in flight per module at a time, so no other
     /// caller can collect this operation's completion.
     pub fn run_batch(
         &mut self,
@@ -313,6 +314,13 @@ impl CAbiModule {
                 Ok(Some(done)) => {
                     if done.status != NVSTX_OK {
                         return Err(CAbiError::Provider(done.status));
+                    }
+                    // out_len is the provider's word; a caller slices its outputs with it, so a count above what the
+                    // batch could hold is a provider defect, refused here and never handed on (the completion arrived,
+                    // so nothing is outstanding)
+                    let capacity: u64 = staged_out.iter().map(|b| b.len() as u64).sum();
+                    if u64::from(done.out_len) > capacity {
+                        return Err(CAbiError::Provider(abi::NVSTX_E_INTERNAL));
                     }
                     for (dst, src) in outputs.iter_mut().zip(&staged_out) {
                         dst.copy_from_slice(src);

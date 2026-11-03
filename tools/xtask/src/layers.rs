@@ -839,13 +839,27 @@ const CABI_PROTOTYPE: &str = "cabi-prototype";
 
 /// SEAM-16 CT-EXT-95: while SEAM-01 OD-WS-04 / SEAM-16 OD-EXT-03 are open, the provisional C ABI loader is test
 /// tooling. No `[artifacts]` package enables `nv-stx-extension/cabi-prototype`, neither on its dependency edge nor
-/// through any of its own features (`nv-stx-extension/cabi-prototype` or `nv-stx-extension?/cabi-prototype`).
+/// through any of its own features (`<dep>/cabi-prototype` or `<dep>?/cabi-prototype`, whatever the dependency key, so
+/// a renamed edge is caught too). And no other feature of `nv-stx-extension` itself chains to `cabi-prototype`: the
+/// services enable `gate` and `full`, so `full = ["gate", "cabi-prototype"]` would put the loader into storage with no
+/// artifact naming it. Every chain has a last link that names `cabi-prototype` directly, so the direct check suffices.
 fn check_cabi_prototype_absent(ws: &Workspace, layers: &Layers) -> Findings {
     let mut f = Findings::default();
-    let forwards = [
-        format!("nv-stx-extension/{CABI_PROTOTYPE}"),
-        format!("nv-stx-extension?/{CABI_PROTOTYPE}"),
-    ];
+    let forwards = |v: &str| {
+        v.strip_suffix(CABI_PROTOTYPE)
+            .is_some_and(|head| head.ends_with('/'))
+    };
+    if let Some(ext) = ws.pkgs.get("nv-stx-extension") {
+        for (feat, vals) in ext.features.iter().filter(|(k, _)| *k != CABI_PROTOTYPE) {
+            if vals.iter().any(|v| v == CABI_PROTOTYPE) {
+                f.err(format!(
+                    "SEAM-16 CT-EXT-95: nv-stx-extension feature `{feat}` enables {CABI_PROTOTYPE}; the provisional \
+                     C ABI loader stays a feature of its own, which no other feature enables, while OD-WS-04 / \
+                     OD-EXT-03 are open"
+                ));
+            }
+        }
+    }
     for p in ws
         .pkgs
         .values()
@@ -864,7 +878,7 @@ fn check_cabi_prototype_absent(ws: &Workspace, layers: &Layers) -> Findings {
             ));
         }
         for (feat, vals) in &p.features {
-            if vals.iter().any(|v| forwards.contains(v)) {
+            if vals.iter().any(|v| forwards(v)) {
                 f.err(format!(
                     "SEAM-16 CT-EXT-95: {} feature `{feat}` enables nv-stx-extension/{CABI_PROTOTYPE}; the \
                      provisional C ABI loader is test tooling while OD-WS-04 / OD-EXT-03 are open",
@@ -2763,6 +2777,39 @@ mod tests {
                 "{fwd}: {f:?}"
             );
         }
+        // DENY: through a renamed dependency key (`ext = { package = "nv-stx-extension" }`)
+        let mut p = test_pkg("nv-stx-lb", meta(None), &["nv-stx-extension/gate"]);
+        p.features
+            .insert("default".into(), vec!["ext?/cabi-prototype".into()]);
+        let f = check_cabi_prototype_absent(&ws(vec![p]), &l);
+        assert!(
+            f.has("SEAM-16 CT-EXT-95: nv-stx-lb feature `default` enables"),
+            "renamed: {f:?}"
+        );
+        // DENY: nv-stx-extension's own `full` (which storage enables) chaining to the loader, with storage's edge clean
+        let mut ext = service_from_manifest(
+            "nv-stx-extension",
+            include_str!("../../../crates/nv-stx-extension/Cargo.toml"),
+        );
+        ext.features
+            .insert("full".into(), vec!["gate".into(), "cabi-prototype".into()]);
+        let storage = test_pkg("nv-stx-storage", meta(None), &["nv-stx-extension/full"]);
+        let f = check_cabi_prototype_absent(&ws(vec![ext, storage]), &l);
+        assert!(
+            f.has("SEAM-16 CT-EXT-95: nv-stx-extension feature `full` enables cabi-prototype"),
+            "{f:?}"
+        );
+        // PRESERVE: the real nv-stx-extension manifest (its `cabi-prototype` feature only names its own dependencies)
+        let real_ext = service_from_manifest(
+            "nv-stx-extension",
+            include_str!("../../../crates/nv-stx-extension/Cargo.toml"),
+        );
+        assert!(
+            real_ext.features.contains_key("cabi-prototype"),
+            "harness: the real feature is parsed"
+        );
+        let f = check_cabi_prototype_absent(&ws(vec![real_ext]), &l);
+        assert!(f.ok(), "real nv-stx-extension: {f:?}");
         // PRESERVE: the same edges with the services' real features, and a non-artifact (a test crate) may enable it
         let fine = ws(vec![
             test_pkg("nv-stx-storage", meta(None), &["nv-stx-extension/full"]),

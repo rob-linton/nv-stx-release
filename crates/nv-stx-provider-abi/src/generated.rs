@@ -7,8 +7,10 @@
 //! The model is synchronous: a provider processes an accepted batch inside `submit_batch` and the shim queues its
 //! completion record, which the host collects with `poll`. The host's buffers are therefore borrowed only for the
 //! duration of the `submit_batch` call and never retained, which is stricter than the ABI's rule (borrowed until the
-//! operation's completion). A provider may also leave a batch `Pending` (no completion until it produces one); the host
-//! then keeps the buffers pinned until a completion or a fail-stop (§3.19.4).
+//! operation's completion). A provider may also answer `Pending`. This prototype has no way to deliver a later
+//! completion, so a `Pending` batch never completes: the host cancels it, waits, fail-stops the module and keeps the
+//! buffers pinned (§3.19.4). Only the CT-EXT-94 hang fixture uses it. An asynchronous completion path is out of scope
+//! until a family needs one.
 
 use std::any::Any;
 use std::collections::VecDeque;
@@ -293,7 +295,9 @@ pub enum Submitted {
         /// Bytes written to the outputs.
         out_len: u32,
     },
-    /// Accepted, with its completion still owed: the host keeps the batch's buffers pinned until it arrives.
+    /// Accepted with no completion produced. This prototype cannot deliver one later, so the host treats the batch as
+    /// never completing: it cancels, waits, fail-stops the module and keeps the buffers pinned (CT-EXT-94's hang
+    /// case). A real provider completes inside `submit` until an asynchronous path exists.
     Pending,
 }
 
@@ -686,4 +690,70 @@ macro_rules! export_provider {
             unsafe { $crate::generated::query::<$provider>(major, minor, out, out_size) }
         }
     };
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    struct Probe;
+
+    impl CAbiProvider for Probe {
+        const FAMILY: &'static str = "nv-stx.test.probe.v1";
+        const FAMILY_MAJOR: u16 = 1;
+        const FAMILY_MINOR: u16 = 0;
+        fn describe() -> &'static [u8] {
+            b"probe"
+        }
+        fn init(_cfg: &[u8]) -> Result<Self, Status> {
+            Ok(Probe)
+        }
+        fn submit(
+            &self,
+            _op_id: u64,
+            _inputs: &[&[u8]],
+            _outputs: &mut [&mut [u8]],
+        ) -> Result<Submitted, Status> {
+            Err(abi::NVSTX_E_UNSUPPORTED)
+        }
+    }
+
+    fn ask(major: u32, minor: u32, out_size: u64) -> (Status, ProviderApiV1) {
+        let mut t = ProviderApiV1::zeroed();
+        t.reserved0 = 0xFFFF_FFFF;
+        // SAFETY: ownership: `t` is a local the query writes. bounds: at least TABLE_SIZE bytes, whatever `out_size`
+        // claims, since `t` is a whole table. aliasing: no other reference to `t` during the call. lifetime: `t`
+        // outlives the call.
+        let s = unsafe { query::<Probe>(major, minor, &mut t, out_size) };
+        (s, t)
+    }
+
+    /// SEAM-16 §3.19.4 (CT-EXT-93, the shim's half): a wrong major or a newer minor is NVSTX_E_ABI_MISMATCH with a
+    /// zeroed table; an `out_size` below the v1 table or a null `out` is NVSTX_E_INVALID_ARGUMENT, leaving the table
+    /// untouched; the paired positive fills the table.
+    #[test]
+    fn ct_ext_93_query_refuses_a_foreign_abi_and_a_short_table() {
+        let full = u64::from(abi::TABLE_SIZE);
+        let (s, t) = ask(1, 0, full);
+        assert_eq!(s, NVSTX_OK);
+        assert_eq!(&t.family[..20], b"nv-stx.test.probe.v1");
+        assert_eq!(t.reserved0, 0);
+        assert!(t.submit_batch.is_some());
+        for (major, minor) in [(2, 0), (0, 0), (1, 1)] {
+            let (s, t) = ask(major, minor, full);
+            assert_eq!(s, NVSTX_E_ABI_MISMATCH, "{major}.{minor}");
+            assert_eq!(t.reserved0, 0, "{major}.{minor}: the table is zeroed");
+            assert!(t.submit_batch.is_none() && t.family[0] == 0);
+        }
+        let (s, t) = ask(1, 0, full - 1);
+        assert_eq!(s, NVSTX_E_INVALID_ARGUMENT);
+        assert_eq!(
+            t.reserved0, 0xFFFF_FFFF,
+            "a refused size leaves the table untouched"
+        );
+        // SAFETY: ownership: no table is passed. bounds: `out` is null, which query refuses before any write.
+        // aliasing: none. lifetime: nothing outlives the call.
+        let s = unsafe { query::<Probe>(1, 0, std::ptr::null_mut(), full) };
+        assert_eq!(s, NVSTX_E_INVALID_ARGUMENT);
+    }
 }

@@ -28,7 +28,8 @@ nv-stx-provider-abi = { workspace = true, optional = true }
 nv-stx-package = { workspace = true, optional = true }
 
 # The CT-EXT-93/94 fixture providers, built as cdylib examples only with `cabi-prototype` (test tooling, never
-# packaged): an XOR transform with a panic and a hang op, and one whose table sets an unknown required flag.
+# packaged): an XOR transform with a panic, a hang and an over-long out_len op, and one whose family name does not fit
+# the table (its query refuses).
 [[example]]
 name = "cabi_fixture"
 crate-type = ["cdylib"]

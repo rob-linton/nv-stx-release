@@ -2,7 +2,8 @@
 //! `cabi-prototype` feature. Family `nv-stx.test.xor.v1`: the first output becomes the first input XOR 0x5A. Two ops
 //! exist for the failure tests: an input starting `PANIC` panics inside `submit_batch` (the shim must catch it and
 //! fail-stop, CT-EXT-94), and one starting `HANG` is accepted with its completion never produced (the host must cancel,
-//! wait, then fail-stop without freeing what the provider may hold).
+//! wait, then fail-stop without freeing what the provider may hold). One starting `OVERLEN` completes claiming one byte
+//! more than its outputs hold (the host must refuse the count and leave the caller's outputs untouched, CT-EXT-93).
 // the PANIC op panics on purpose, to prove the shim's catch_unwind
 #![allow(clippy::panic)]
 // the export_provider! expansion (#[unsafe(no_mangle)] and one unsafe block); test tooling, outside every artifact
@@ -39,6 +40,14 @@ impl CAbiProvider for Xor {
         }
         if input.starts_with(b"HANG") {
             return Ok(Submitted::Pending);
+        }
+        if input.starts_with(b"OVERLEN") {
+            // a completion that claims one byte more than the outputs hold
+            let held: usize = outputs.iter().map(|o| o.len()).sum();
+            return Ok(Submitted::Completed {
+                status: abi::NVSTX_OK,
+                out_len: u32::try_from(held + 1).unwrap_or(u32::MAX),
+            });
         }
         if output.len() < input.len() {
             return Err(abi::NVSTX_E_LIMIT_EXCEEDED);
