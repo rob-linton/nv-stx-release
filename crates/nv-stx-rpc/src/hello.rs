@@ -1010,7 +1010,10 @@ mod tests {
         // DENY: a well-formed group (start 0x4B, end 0x4C) on an unknown field 9, which a protobuf decoder would skip,
         // is refused by the scan itself: groups do not exist in proto3, so no group can hide a permit-key field.
         let grouped = [body.clone(), vec![0x4B, 0x4C]].concat();
-        assert!(proto::HelloAck::decode(grouped.as_slice()).is_ok(), "prost skips it");
+        assert!(
+            proto::HelloAck::decode(grouped.as_slice()).is_ok(),
+            "prost skips it"
+        );
         assert_eq!(decode_hello_ack(&grouped), Err(HelloError::Undecodable));
         assert_eq!(
             HelloError::DuplicateField.status(),
