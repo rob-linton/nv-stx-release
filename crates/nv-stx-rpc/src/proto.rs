@@ -192,6 +192,21 @@ impl core::fmt::Debug for HelloAck {
     }
 }
 
+impl HelloAck {
+    /// Wipes the permit key this ack may carry (`permit_key`); every other field is left as is.
+    pub fn wipe_secrets(&mut self) {
+        zeroize::Zeroize::zeroize(&mut self.permit_key);
+    }
+}
+
+// SEAM-08 OD-RPC-08: the permit key is zeroized when dropped (§3.6 rule 14), on every path: a decoded ack dropped
+// before validation, a clone, and every error return.
+impl Drop for HelloAck {
+    fn drop(&mut self) {
+        self.wipe_secrets();
+    }
+}
+
 /// `GOAWAY` (0x40).
 #[derive(Clone, Copy, PartialEq, Eq, ::prost::Message)]
 pub struct GoAway {

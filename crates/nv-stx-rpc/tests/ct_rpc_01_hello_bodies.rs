@@ -5,8 +5,8 @@
 //! byte.
 #![allow(clippy::expect_used, clippy::panic)] // an integration-test file; SEAM-01 §3.11 allows these in tests
 
-use nv_stx_rpc::hello::{Transport, validate_hello, validate_hello_ack};
-use nv_stx_rpc::proto::{Hello, HelloAck};
+use nv_stx_rpc::hello::{Transport, decode_hello_ack, validate_hello, validate_hello_ack};
+use nv_stx_rpc::proto::Hello;
 use nv_stx_types::topology::ServiceRole;
 use prost::Message;
 
@@ -45,15 +45,19 @@ fn ct_rpc_01_hello_bodies_golden_fixtures() {
             // SEAM-08 OD-RPC-08: the receiver of `hello_ack` is an Lb initiator, of `hello_ack_peer` a Storage
             // initiator (the permit-key pairing rule)
             "hello_ack" | "hello_ack_peer" => {
-                let a =
-                    HelloAck::decode(bytes.as_slice()).unwrap_or_else(|e| panic!("{name}: {e}"));
-                let re = a.encode_to_vec();
                 let initiator = if message == "hello_ack" {
                     ServiceRole::Lb
                 } else {
                     ServiceRole::Storage
                 };
-                (validate_hello_ack(a, t, initiator).map(|_| ()), re)
+                // The decode entry point refuses a repeated permit-key field before prost sees it.
+                match decode_hello_ack(bytes.as_slice()) {
+                    Ok(a) => {
+                        let re = a.encode_to_vec();
+                        (validate_hello_ack(a, t, initiator).map(|_| ()), re)
+                    }
+                    Err(e) => (Err(e), Vec::new()),
+                }
             }
             other => panic!("{name}: message {other}"),
         };

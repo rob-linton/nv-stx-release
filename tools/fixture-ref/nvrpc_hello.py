@@ -260,6 +260,10 @@ def cases():
         permit_key=(PERMIT_KEY[0], PERMIT_KEY[1], 0))
     add("ack-peer-without-key", "uds", sample("uds"), msg="hello_ack_peer", permit_key=no_key)
     add("ack-peer-with-key", "uds", sample("uds"), msg="hello_ack_peer")
+    # 0.6 key hygiene (#507 retroactive gates): a permit-key field written twice is refused before any decode, because
+    # a protobuf decoder merges a repeated bytes field into one buffer (and could leave a copy of the key behind).
+    dup = hello_ack(sample("uds"), 7) + f_bytes(4, bytes([0x4C] * 16))
+    c.append(("ack-permit-key-duplicated", "hello_ack", "uds", dup, "err DuplicateField"))
     return c
 
 

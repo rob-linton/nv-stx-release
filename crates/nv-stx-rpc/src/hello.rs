@@ -19,7 +19,7 @@ use nv_stx_types::topology::{InstanceRef, ServiceInstanceRef, ServiceRole};
 use zeroize::Zeroize;
 
 use crate::features::FeatureSet;
-use crate::permit::{PERMIT_KEY_LEN, PERMIT_KEY_REF_LEN, PermitKey};
+use crate::permit::{PERMIT_KEY_REF_LEN, PermitKey};
 use crate::proto;
 use crate::session::{
     Limits, NegotiationError, Offer, Versions, agree_limits, negotiate_features, negotiate_major,
@@ -114,6 +114,10 @@ pub enum HelloError {
     PermitKey,
     /// A permit-key field is present on any other pairing (0.6, §3.6 rule 14).
     UnexpectedPermitKey,
+    /// A HELLO_ACK permit-key field (3, 4 or 5) appears more than once ([`decode_hello_ack`]).
+    DuplicateField,
+    /// The HELLO_ACK body is not a well-formed protobuf message.
+    Undecodable,
     /// Version or feature negotiation failed.
     Negotiation(NegotiationError),
 }
@@ -151,6 +155,8 @@ impl HelloError {
             HelloError::ZeroCapKeyId => "ZeroCapKeyId",
             HelloError::PermitKey => "PermitKey",
             HelloError::UnexpectedPermitKey => "UnexpectedPermitKey",
+            HelloError::DuplicateField => "DuplicateField",
+            HelloError::Undecodable => "Undecodable",
             HelloError::Negotiation(_) => "Negotiation",
         }
     }
@@ -451,6 +457,56 @@ pub fn validate_hello_ack(
     result
 }
 
+/// The HELLO_ACK decode entry point (SEAM-08 0.6 §3.6 rule 14). Before the prost decode it scans the body's
+/// top-level fields and refuses one in which a permit-key field (3, 4 or 5) appears more than once. prost would
+/// merge a repeated `bytes` field into the same `Vec` (clear, then extend), which can reallocate and leave the first
+/// copy of the key in freed heap. A malformed field encoding is `Undecodable`.
+pub fn decode_hello_ack(body: &[u8]) -> Result<proto::HelloAck, HelloError> {
+    let mut seen = [false; 3];
+    let mut rest = body;
+    while !rest.is_empty() {
+        let key = read_varint(&mut rest).ok_or(HelloError::Undecodable)?;
+        let field = key.checked_shr(3).unwrap_or(0);
+        if (3..=5).contains(&field) {
+            let slot = field
+                .checked_sub(3)
+                .and_then(|s| usize::try_from(s).ok())
+                .ok_or(HelloError::Undecodable)?;
+            let seen_slot = seen.get_mut(slot).ok_or(HelloError::Undecodable)?;
+            if core::mem::replace(seen_slot, true) {
+                return Err(HelloError::DuplicateField);
+            }
+        }
+        let skip = match key & 7 {
+            0 => {
+                read_varint(&mut rest).ok_or(HelloError::Undecodable)?;
+                0
+            }
+            1 => 8,
+            2 => usize::try_from(read_varint(&mut rest).ok_or(HelloError::Undecodable)?)
+                .map_err(|_| HelloError::Undecodable)?,
+            5 => 4,
+            _ => return Err(HelloError::Undecodable), // groups (3, 4) and reserved wire types
+        };
+        rest = rest.get(skip..).ok_or(HelloError::Undecodable)?;
+    }
+    <proto::HelloAck as prost::Message>::decode(body).map_err(|_| HelloError::Undecodable)
+}
+
+// A protobuf base-128 varint, at most 10 bytes; None when truncated or over-long.
+fn read_varint(b: &mut &[u8]) -> Option<u64> {
+    let mut v = 0u64;
+    for i in 0..10u32 {
+        let (&byte, rest) = b.split_first()?;
+        *b = rest;
+        v |= u64::from(byte & 0x7F).checked_shl(i.checked_mul(7)?)?;
+        if byte & 0x80 == 0 {
+            return Some(v);
+        }
+    }
+    None
+}
+
 fn validate_hello_ack_fields(
     a: &mut proto::HelloAck,
     transport: Transport,
@@ -467,10 +523,12 @@ fn validate_hello_ack_fields(
     let permit_key = if hello.role == ServiceRole::Storage && initiator == ServiceRole::Lb {
         let key_ref = <[u8; PERMIT_KEY_REF_LEN]>::try_from(a.permit_key_ref.as_slice())
             .map_err(|_| HelloError::PermitKey)?;
-        let key = <[u8; PERMIT_KEY_LEN]>::try_from(a.permit_key.as_slice())
-            .map_err(|_| HelloError::PermitKey)?;
         let generation = NonZeroU64::new(a.permit_key_generation).ok_or(HelloError::PermitKey)?;
-        Some(PermitKey::new(key_ref, generation, key))
+        // The key bytes go straight into the zeroizing PermitKey: no [u8; 16] copy on the stack.
+        Some(
+            PermitKey::from_slices(&key_ref, generation, &a.permit_key)
+                .ok_or(HelloError::PermitKey)?,
+        )
     } else if !a.permit_key_ref.is_empty()
         || !a.permit_key.is_empty()
         || a.permit_key_generation != 0
@@ -909,6 +967,75 @@ mod tests {
             "validated Debug leaks the key: {shown}"
         );
         assert!(shown.contains("<redacted>"));
+    }
+
+    // SEAM-08 OD-RPC-08: no repeated permit-key field reaches prost's merge (the #507 retroactive gate finding)
+    #[test]
+    fn decode_hello_ack_refuses_repeated_permit_key_fields() {
+        use prost::Message;
+        let ack = proto::HelloAck {
+            hello: Some(sample(Transport::Uds)),
+            cap_key_id: 7,
+            permit_key_ref: vec![0x6B; 16],
+            permit_key: vec![0x4B; 16],
+            permit_key_generation: 3,
+        };
+        let body = ack.encode_to_vec();
+        // PRESERVE: a well-formed ack decodes unchanged.
+        assert_eq!(decode_hello_ack(&body), Ok(ack.clone()));
+        // DENY: each permit-key field written a second time.
+        for (tag, extra) in [
+            (3u8, [vec![0x1A, 16], vec![0x6C; 16]].concat()),
+            (4, [vec![0x22, 16], vec![0x4C; 16]].concat()),
+            (5, vec![0x28, 9]),
+        ] {
+            let dup = [body.clone(), extra].concat();
+            assert_eq!(
+                decode_hello_ack(&dup),
+                Err(HelloError::DuplicateField),
+                "field {tag}"
+            );
+        }
+        // PRESERVE: a repeated field outside the permit-key set (2, cap_key_id) still decodes, last value wins.
+        let dup2 = [body.clone(), vec![0x10, 9]].concat();
+        assert_eq!(decode_hello_ack(&dup2).map(|a| a.cap_key_id), Ok(9));
+        // DENY: a truncated varint, a length past the end, and a group wire type.
+        for bad in [vec![0x80], vec![0x22, 20, 1, 2], vec![0x23]] {
+            assert_eq!(
+                decode_hello_ack(&bad),
+                Err(HelloError::Undecodable),
+                "{bad:?}"
+            );
+        }
+        assert_eq!(
+            HelloError::DuplicateField.status(),
+            RpcStatus::ProtocolViolation
+        );
+    }
+
+    #[test]
+    fn hello_ack_wipe_secrets_empties_only_the_key() {
+        // Drop calls wipe_secrets; Drop itself is not observable without unsafe code, which this crate forbids.
+        let mut a = proto::HelloAck {
+            hello: None,
+            cap_key_id: 7,
+            permit_key_ref: vec![0x6B; 16],
+            permit_key: vec![0x4B; 16],
+            permit_key_generation: 3,
+        };
+        let mut copy = a.clone();
+        copy.wipe_secrets();
+        assert!(copy.permit_key.is_empty());
+        a.wipe_secrets();
+        assert!(a.permit_key.is_empty());
+        assert_eq!(
+            (
+                a.cap_key_id,
+                a.permit_key_ref.len(),
+                a.permit_key_generation
+            ),
+            (7, 16, 3)
+        );
     }
 
     #[test]

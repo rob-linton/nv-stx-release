@@ -265,6 +265,23 @@ fn generated_keys_are_fresh_and_sign() {
 }
 
 #[test]
+fn from_slices_takes_exactly_sixteen_bytes() {
+    let g = NonZeroU64::new(3).expect("nz");
+    // PRESERVE: 16 bytes make the same key as new().
+    assert_eq!(
+        PermitKey::from_slices(&[0x6B; 16], g, &[0x4B; 16]),
+        Some(PermitKey::new([0x6B; 16], g, [0x4B; 16]))
+    );
+    // DENY: any other length.
+    for len in [0, 15, 17, 32] {
+        assert!(
+            PermitKey::from_slices(&[0x6B; 16], g, &vec![0x4B; len]).is_none(),
+            "{len}"
+        );
+    }
+}
+
+#[test]
 fn the_key_is_never_shown_and_lookup_needs_both_name_and_generation() {
     let k = key();
     let shown = format!("{k:?}");

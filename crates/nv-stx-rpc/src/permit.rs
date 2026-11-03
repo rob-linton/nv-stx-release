@@ -54,6 +54,25 @@ impl PermitKey {
         }
     }
 
+    /// A key from its name, generation and key bytes, copied straight into the zeroizing struct, so the caller keeps
+    /// no `[u8; 16]` copy on the stack (SEAM-08 0.6 §3.6 rule 14). `None` unless `key` is exactly 16 bytes.
+    pub fn from_slices(
+        key_ref: &[u8; PERMIT_KEY_REF_LEN],
+        generation: core::num::NonZeroU64,
+        key: &[u8],
+    ) -> Option<Self> {
+        if key.len() != PERMIT_KEY_LEN {
+            return None;
+        }
+        let mut k = Self {
+            key_ref: *key_ref,
+            generation,
+            key: [0; PERMIT_KEY_LEN],
+        };
+        k.key.copy_from_slice(key);
+        Some(k)
+    }
+
     /// A fresh key for a new session (storage, the acceptor): a random name and a random key from the system RNG
     /// (aws-lc-rs `SystemRandom`), at the given session epoch. An RNG failure is an error, never a fallback: the
     /// session then has no permit key and storage must not accept the session (§3.6 rule 14).
