@@ -18,13 +18,16 @@ fix and merges it — a BLOCK is relayed to a human for review, never silently p
 completed lane runs (31 Oct-3 Nov 2026) cost a median 5.9M tokens, 99% of it the lane's own ~550K context
 re-read on each of ~12 turns. Unless you are already the subagent running this gate (your prompt says so),
 resolve `ROOT="$(git rev-parse --show-toplevel)"` in the tree you changed, then make exactly ONE `Agent`
-call (`subagent_type: general-purpose`) with this prompt:
+call (`subagent_type: general-purpose`, in the foreground: never set `run_in_background`, and wait for its
+result in this turn) with this prompt:
 ```
 You are the subagent running /check-security. Read <ROOT>/.claude/commands/check-security.md and follow
 its Procedure from Step 0 through Step 4, skipping this paragraph. Run every command from <ROOT> (cd there
 first). Lane, for remote-cargo --lane: <LANE>.
 Rules: detect and report only, never edit code; absolute paths only; Read takes integer offset/limit and
-only files; cargo only through tools/build-train/remote-cargo; never git stash/checkout/switch/reset/
+only files; compiling cargo (build/test/clippy/check/run/xtask) only through tools/build-train/remote-cargo,
+while cargo deny, cargo tree, cargo metadata and cargo fmt run locally exactly as the Procedure says (never
+skip one: a Cargo.lock or Cargo.toml change is not checked without cargo deny); never git stash/checkout/switch/reset/
 restore/clean or sudo in any form. Return the full report, ending with the SECURITY VERDICT line as the
 last line.
 ```
