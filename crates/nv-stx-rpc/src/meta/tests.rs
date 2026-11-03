@@ -81,7 +81,7 @@ fn request_bounds_at_their_edges() {
 
 #[test]
 fn the_header_checks_are_shared_with_exec() {
-    // SEAM-08 0.7 §3.28: a META envelope passes the same header checks; each defect is refused as for EXEC.
+    // A META envelope passes the same header checks as EXEC (§3.28); each defect is refused as there.
     type M = fn(&mut proto::Envelope);
     #[rustfmt::skip]
     let deny: &[(&str, M, &str)] = &[
@@ -105,7 +105,7 @@ fn the_header_checks_are_shared_with_exec() {
 
 #[test]
 fn a_credential_answer_is_never_printed_and_is_handed_over_wiped() {
-    // SEAM-08 INV-RPC-19 (0.7): the scoped signing key in a CredentialAnswer never reaches a log line.
+    // SEAM-08 INV-RPC-19: the scoped signing key in a CredentialAnswer never reaches a log line
     let key_bytes = vec![0x5Au8; 64];
     let mut r = ResponseEnvelope {
         status: 0,

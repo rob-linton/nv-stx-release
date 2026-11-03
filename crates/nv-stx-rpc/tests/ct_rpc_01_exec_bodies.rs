@@ -168,7 +168,7 @@ fn ct_rpc_01_exec_bodies_golden_fixtures() {
             }
             "credit-grant" => verdict(ex::validate_credit_grant(&round(name, &bytes))),
             "cancel" => verdict(ex::validate_cancel(&round(name, &bytes))),
-            // SEAM-08 0.7 META bodies: an `ok:<name>` case's carried bytes must equal SEAM-03's golden body <name>
+            // META bodies (0.7): an `ok:<name>` case's carried bytes must equal SEAM-03's golden body <name>
             "meta-envelope" | "meta-envelope-base" => {
                 let e: Envelope = round(name, &bytes);
                 let negotiated = if message == "meta-envelope" {
