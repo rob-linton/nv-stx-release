@@ -463,6 +463,76 @@ fn d9_1b_storage_inputs_are_all_or_none_private_and_bounded() {
     }
 }
 
+/// The P5-3c-1 lb (nv-stx8) requires `identity.files.admission_result` and `admission_signers`; a P5-3a lb refuses
+/// them. The launcher passes them only when arm.env carries both lb keys, independently of storage's D9-1b three.
+/// - **PRESERVE:** with the two lb keys, the lb's config is exactly the P5-3a tree plus the two paths, and storage's
+///   config is unchanged (no D9-1b keys).
+/// - **DENY** (NO DATA, nothing runs): one lb key alone; a 0644 lb admission file.
+#[test]
+fn p5_3c_1_lb_admission_inputs_are_both_or_none_and_private() {
+    let with = |b: &Bed, keys: &[(&str, String)]| {
+        use std::io::Write;
+        let mut f = std::fs::OpenOptions::new()
+            .append(true)
+            .open(b.rem.join("nvstx/arm.env"))
+            .unwrap();
+        for (k, v) in keys {
+            writeln!(f, "{k}={v}").unwrap();
+        }
+    };
+    let files = |b: &Bed| {
+        for n in ["pki/lb-admission.cose", "pki/signers.cbor"] {
+            std::fs::write(b.root.join(n), "fixture").unwrap();
+            chmod(&b.root.join(n), "600");
+        }
+        let p = |f: &str| b.root.join(f).display().to_string();
+        vec![
+            ("NVSTX_LB_ADMISSION_RESULT", p("pki/lb-admission.cose")),
+            ("NVSTX_LB_ADMISSION_SIGNERS", p("pki/signers.cbor")),
+        ]
+    };
+    let b = Bed::new("lbadm", "127.0.0.1:19450");
+    with(&b, &files(&b));
+    let o = b.run("start", &[]);
+    assert_eq!(code(&o), 0, "{o:?}");
+    let r = &b.root;
+    let p = |f: &str| r.join(f).display().to_string();
+    assert_eq!(
+        effective_values(&b, &b.rem.join("nvstx/lb-config.json"), "lb"),
+        serde_json::json!({
+            "net": {"frontend": {"interface": "lo", "address": "127.0.0.1"},
+                    "listeners": {"lb_s3": {"port": 19450}}},
+            "runtime_dir": b.rem.join("nvstx/run").display().to_string(),
+            "identity": {"files": {"service_cert_chain": p("pki/svc-cert.pem"), "service_key": p("pki/svc-key.pem"),
+                                   "trust_bundle": p("pki/ca.pem"), "s3_cert_chain": p("pki/cert.pem"),
+                                   "s3_key": p("pki/key.pem"), "admission_result": p("pki/lb-admission.cose"),
+                                   "admission_signers": p("pki/signers.cbor")}}
+        })
+    );
+    check_storage_config(&b, &b.rem.join("nvstx/storage-config.json"));
+    drop(b);
+    for (what, reason) in [
+        ("one key", "the lb's admission inputs are all or none"),
+        ("0644 file", "admission-file-not-0600"),
+    ] {
+        let b = Bed::new("lbadm-deny", "127.0.0.1:19450");
+        let mut keys = files(&b);
+        if what == "one key" {
+            keys.truncate(1);
+        } else {
+            chmod(&b.root.join("pki/lb-admission.cose"), "644");
+        }
+        with(&b, &keys);
+        let o = b.run("start", &[]);
+        assert_eq!(code(&o), 3, "{what}: {o:?}");
+        assert!(
+            String::from_utf8_lossy(&o.stderr).contains(reason),
+            "{what}: {o:?}"
+        );
+        assert!(b.order().is_empty(), "{what}: a binary ran");
+    }
+}
+
 #[test]
 fn the_launcher_refuses_a_wildcard_or_public_listen_and_starts_nothing() {
     for listen in ["0.0.0.0:9443", "8.8.8.8:9443", "*:9443", "[::]:9443"] {

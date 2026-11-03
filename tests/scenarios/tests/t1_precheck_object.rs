@@ -522,8 +522,9 @@ if os.environ.get("FAKE_FAIL"):
     sys.stderr.write("bed-admission-fixtures: the member key is unreadable\\n"); sys.exit(1)
 for flag in ("--signers-out",):
     open(a[a.index(flag) + 1], "w").write("signers")
-dec = a[a.index("--decision") + 1].split(":")
-open(dec[2], "w").write("decision")
+for i, x in enumerate(a):
+    if x == "--decision":
+        open(a[i + 1].split(":")[2], "w").write("decision")
 ''')
 os.chmod(tool, 0o755)
 for b in ("lb", "st"):
@@ -532,6 +533,8 @@ launcher = os.path.join(t1_bed.T1, "nvstx", "nvstx-launcher.sh")
 os.environ["FAKE_ARGV"] = os.path.join(D, "argv.json")
 res = {{}}
 for case, cfg in (("with", {{"nvstx_launcher": launcher, "nvstx_admission_tool": tool}}),
+                  ("both", {{"nvstx_launcher": launcher, "nvstx_admission_tool": tool,
+                             "nvstx_admission_roles": ["storage", "lb"]}}),
                   ("without", {{"nvstx_launcher": launcher}})):
     if os.path.exists(os.environ["FAKE_ARGV"]):
         os.remove(os.environ["FAKE_ARGV"])
@@ -554,6 +557,13 @@ try:
 except t1_bed.LocalRowError as e:
     res["fail"] = str(e)
 res["fail_left"] = [n for n in set(os.listdir(os.environ.get("TMPDIR", "/tmp"))) - before if n.startswith("t1-adm-fail-")]
+del os.environ["FAKE_FAIL"]
+try:
+    t1_bed.ScratchArm({{"nvstx_launcher": launcher, "nvstx_admission_tool": tool, "nvstx_admission_roles": ["kms"]}},
+                      os.path.join(D, "lb"), os.path.join(D, "st"), 10, "t1-adm-fail-").__enter__()
+    res["bad_roles"] = "entered"
+except t1_bed.LocalRowError as e:
+    res["bad_roles"] = str(e)
 print(json.dumps(res))
 "##
     ));
@@ -583,6 +593,38 @@ print(json.dumps(res))
         json!({"NVSTX_STORAGE_ADMISSION_RESULT": format!("{pki}/storage-admission.cose"),
                "NVSTX_STORAGE_ADMISSION_SIGNERS": format!("{pki}/signers.cbor"),
                "NVSTX_STORAGE_TOPOLOGY": "bed,bed,storage-0"})
+    );
+    // both roles (a D9-1b storage and a P5-3c-1 lb): one signers file, a decision per role bound to its own leaf
+    let both = &r["both"];
+    let decisions: Vec<&str> = both["argv"]
+        .as_array()
+        .unwrap()
+        .windows(2)
+        .filter(|w| w[0] == "--decision")
+        .map(|w| w[1].as_str().unwrap())
+        .collect();
+    let bp = both["pki"].as_str().unwrap();
+    assert_eq!(
+        decisions,
+        [
+            format!("storage:{bp}/st-svc.crt:{bp}/storage-admission.cose"),
+            format!("lb:{bp}/svc.crt:{bp}/lb-admission.cose")
+        ]
+    );
+    assert_eq!(
+        both["env"],
+        json!({"NVSTX_STORAGE_ADMISSION_RESULT": format!("{bp}/storage-admission.cose"),
+               "NVSTX_STORAGE_ADMISSION_SIGNERS": format!("{bp}/signers.cbor"),
+               "NVSTX_STORAGE_TOPOLOGY": "bed,bed,storage-0",
+               "NVSTX_LB_ADMISSION_RESULT": format!("{bp}/lb-admission.cose"),
+               "NVSTX_LB_ADMISSION_SIGNERS": format!("{bp}/signers.cbor")})
+    );
+    assert!(
+        r["bad_roles"]
+            .as_str()
+            .unwrap()
+            .contains("nvstx_admission_roles ['kms'] is not a non-empty list of storage and lb"),
+        "{r}"
     );
     assert_eq!(r["without"]["ran"], false, "{r}");
     assert_eq!(r["without"]["env"], json!({}), "{r}");

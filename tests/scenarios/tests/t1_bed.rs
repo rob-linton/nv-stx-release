@@ -616,6 +616,7 @@ base = {{'hosts': {{'storage': {{'alias': 'l'}}, 'client': {{'alias': 'l'}}}}, '
 'nvstx_launcher': '/opt/nvstx-launcher.sh', 'nvstx_binary': os.path.join(d, 'lb'), 'nvstx_storage_binary': os.path.join(d, 'st'), 'nvstx_meta': meta}}\n\
 out = {{}}\n\
 for key, extra, fail in (('with', {{'nvstx_admission_tool': tool}}, False), ('without', {{}}, False), \
+('both', {{'nvstx_admission_tool': tool, 'nvstx_admission_roles': ['storage', 'lb']}}, False), \
 ('static', {{'nvstx_meta': dict(meta, admission={{'result': 'x', 'signers': 'y'}})}}, False), ('fail', {{'nvstx_admission_tool': tool}}, True)):\n\
 \x20   if os.path.exists(os.environ['FAKE_ARGV']): os.remove(os.environ['FAKE_ARGV'])\n\
 \x20   if fail: os.environ['FAKE_FAIL'] = '1'\n\
@@ -677,6 +678,40 @@ print(json.dumps(out))"
         chmod.contains("pki/storage-admission.cose") && chmod.contains("pki/signers.cbor"),
         "{chmod}"
     );
+    // both roles: a decision per role for this session's own leaves, one signers file put once
+    let both = &r["both"];
+    assert_eq!(both["ok"], true, "{r}");
+    let decisions: Vec<&str> = both["argv"]
+        .as_array()
+        .unwrap()
+        .windows(2)
+        .filter(|w| w[0] == "--decision")
+        .map(|w| w[1].as_str().unwrap())
+        .collect();
+    assert_eq!(
+        decisions,
+        [
+            format!("storage:{pki}/storage-service.crt:{pki}/storage-admission.cose"),
+            format!("lb:{pki}/lb-service.crt:{pki}/lb-admission.cose")
+        ]
+    );
+    assert_eq!(
+        both["env"],
+        json!([
+            format!("NVSTX_STORAGE_ADMISSION_RESULT={rem}/storage-admission.cose"),
+            format!("NVSTX_STORAGE_ADMISSION_SIGNERS={rem}/signers.cbor"),
+            "NVSTX_STORAGE_TOPOLOGY=bed,bed,storage-0",
+            format!("NVSTX_LB_ADMISSION_RESULT={rem}/lb-admission.cose"),
+            format!("NVSTX_LB_ADMISSION_SIGNERS={rem}/signers.cbor")
+        ])
+    );
+    let signers_puts = both["puts"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .filter(|p| p.as_str().unwrap().ends_with("pki/signers.cbor"))
+        .count();
+    assert_eq!(signers_puts, 1, "the shared signers file is put once: {r}");
     let wo = &r["without"];
     assert_eq!(wo["ok"], true, "{r}");
     assert_eq!(wo["argv"], json!([]), "no tool without the key: {r}");
