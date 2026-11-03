@@ -75,7 +75,8 @@ fn run(args: impl IntoIterator<Item = std::ffi::OsString>) -> u8 {
 fn loaded(cfg: &config::LbConfig) -> Result<(), config::LbConfigError> {
     let now_ms = admission::system_now_ms()?;
     let id = admission::load(&cfg.identity, config::process_uids, now_ms)?;
-    // SEAM-18: the verdict with the decision's id and generation and the clock it was judged on; never the bytes
+    // The verdict, with the decision's id and generation and the clock it was judged on (SEAM-18 fields); never the
+    // bytes (SEAM-13 INV-ID-14 for the key, and the decision is not logged either)
     tracing::info!(
         admission_id = %id.admission_ref.admission,
         admission_generation = id.admission_ref.generation.get(),
