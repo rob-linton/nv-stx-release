@@ -18,7 +18,7 @@ fix and merges it — a BLOCK is relayed to a human for review, never silently p
 completed lane runs (31 Oct-3 Nov 2026) cost a median 5.9M tokens, 99% of it the lane's own ~550K context
 re-read on each of ~12 turns. Unless you are already the subagent running this gate (your prompt says so),
 resolve `ROOT="$(git rev-parse --show-toplevel)"` in the tree you changed, then make exactly ONE `Agent`
-call (`subagent_type: general-purpose`, in the foreground: never set `run_in_background`, and wait for its
+call (`subagent_type: general-purpose`, in the foreground: pass `run_in_background: false`, and wait for its
 result in this turn) with this prompt:
 ```
 You are the subagent running /check-security. Read <ROOT>/.claude/commands/check-security.md and follow
