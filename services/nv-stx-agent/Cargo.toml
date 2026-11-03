@@ -37,6 +37,10 @@ nv-stx-net = { workspace = true }
 nv-stx-admission = { workspace = true }
 nv-stx-types = { workspace = true }
 nv-stx-errors = { workspace = true }
+# WP-D1-03 task 3b-2: reading the core updater's step journal (SEAM-19 §3.18.3, U1): openat with NOFOLLOW from the
+# directory's descriptor, then fstat of the opened descriptors; `fs` only, never `process` or `libc`, and the agent
+# stays forbid(unsafe_code) (nv-stx ruling, 3 November 2026)
+rustix = { workspace = true, features = ["fs"] }
 
 [lints]
 workspace = true

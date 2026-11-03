@@ -12,7 +12,7 @@ use std::process::ExitCode;
 #[cfg_attr(not(test), allow(dead_code))]
 mod journal;
 
-// WP-D1-03 task 3b-1: reading the core updater's step journal; the service wires it in with the upgrade path.
+// WP-D1-03 task 3b: reading the core updater's step journal; the service wires it in with the upgrade path.
 #[cfg_attr(not(test), allow(dead_code))]
 mod upgrade;
 
