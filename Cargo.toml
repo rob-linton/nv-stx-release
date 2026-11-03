@@ -219,7 +219,9 @@ aws-smithy-runtime-api = { version = "=1.19.2", default-features = false, featur
 anyhow      = "1.0.104"
 regex       = { version = "1.13.1", default-features = false, features = ["std", "perf", "unicode-perl", "unicode-case"] }
 sha2        = "0.11.1"
-toml        = "1.1.8"
+# product crates parse only (SEAM-01 §3.14 `toml` row, 0.41): no `display` writer here; a tool that serialises
+# TOML adds `features = ["display"]` in its own manifest
+toml        = { version = "1.1.8", default-features = false, features = ["std", "parse", "serde"] }
 object      = { version = "0.40.0", default-features = false, features = ["read_core", "elf", "std"] }
 
 [workspace.lints.rust]

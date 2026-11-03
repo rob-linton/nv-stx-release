@@ -1618,6 +1618,92 @@ mod tests {
         );
     }
 
+    /// CT-WS-28 (SEAM-01 §3.14 `toml` row; nv-stx's review note on #495): product crates parse TOML only. The root
+    /// pin turns toml's default features off and enables exactly `std`, `parse`, `serde`; only packages under `tools/`
+    /// may add `display` (or turn the defaults back on). Read from the manifests themselves.
+    #[test]
+    fn ct_ws_28_toml_feature_set_is_parse_only_outside_tools() {
+        const PRODUCT: [&str; 3] = ["parse", "serde", "std"];
+        let root = crate::root();
+        let read =
+            |p: &Path| -> toml::Table { std::fs::read_to_string(p).unwrap().parse().unwrap() };
+        let features = |v: &toml::Value| -> BTreeSet<String> {
+            v.get("features")
+                .and_then(toml::Value::as_array)
+                .map(|a| {
+                    a.iter()
+                        .filter_map(|f| f.as_str().map(str::to_owned))
+                        .collect()
+                })
+                .unwrap_or_default()
+        };
+        // the root pin
+        let ws = read(&root.join("Cargo.toml"));
+        let pin = &ws["workspace"]["dependencies"]["toml"];
+        assert_eq!(
+            pin.get("default-features").and_then(toml::Value::as_bool),
+            Some(false),
+            "the root toml pin keeps toml's defaults off"
+        );
+        assert_eq!(
+            features(pin),
+            PRODUCT.iter().map(|s| (*s).to_owned()).collect(),
+            "the root toml pin enables exactly std, parse, serde"
+        );
+        // every member's toml entries, in every dependency table (target-specific ones included)
+        let members: Vec<String> = ws["workspace"]["members"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .map(|m| m.as_str().unwrap().to_owned())
+            .collect();
+        let mut product_users = 0;
+        for m in &members {
+            let manifest = read(&root.join(m).join("Cargo.toml"));
+            let mut tables: Vec<&toml::Value> =
+                ["dependencies", "dev-dependencies", "build-dependencies"]
+                    .iter()
+                    .filter_map(|t| manifest.get(*t))
+                    .collect();
+            if let Some(targets) = manifest.get("target").and_then(toml::Value::as_table) {
+                for t in targets.values() {
+                    for k in ["dependencies", "dev-dependencies", "build-dependencies"] {
+                        tables.extend(t.get(k));
+                    }
+                }
+            }
+            for t in tables {
+                let Some(t) = t.as_table() else { continue };
+                for (name, dep) in t {
+                    let is_toml = name == "toml"
+                        || dep.get("package").and_then(toml::Value::as_str) == Some("toml");
+                    if !is_toml || m.starts_with("tools/") {
+                        continue;
+                    }
+                    product_users += 1;
+                    assert!(
+                        !features(dep).contains("display"),
+                        "{m}: a product crate never enables toml's `display`"
+                    );
+                    assert_ne!(
+                        dep.get("default-features").and_then(toml::Value::as_bool),
+                        Some(true),
+                        "{m}: a product crate never turns toml's defaults back on"
+                    );
+                    assert!(
+                        dep.get("workspace").and_then(toml::Value::as_bool) == Some(true),
+                        "{m}: toml comes from the workspace pin"
+                    );
+                }
+            }
+        }
+        // non-vacuity: nv-stx-config (node.toml) and the test users are read
+        assert!(
+            product_users >= 2,
+            "only {product_users} product toml entries were read"
+        );
+    }
+
     /// CT-WS-58 (SEAM-01 0.29 INV-WS-57, nv-stx ruling of 3 November 2026): the argon2 and rcgen chains are
     /// `[library]` but confined. A normal dependency only in the named product crate; a dev-dependency also in the
     /// existing test users. The committed policy carries the five entries, and the real tree passes check-deps.

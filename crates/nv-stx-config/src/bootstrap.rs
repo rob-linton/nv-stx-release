@@ -1,0 +1,506 @@
+//! The node bootstrap file `/etc/nv-stx/node.toml`, schema `nv-stx.node-bootstrap.v1` (SEAM-19 §3.10, layer L3).
+//!
+//! [`NodeBootstrap::parse`] turns the file's text into typed values or a [`BootstrapError`]. It reads no file, no
+//! environment variable and no clock: the agent reads the file, records its digest (§3.10 L3 row) and exits 78
+//! without a restart loop on any error (§3.12 startup step 2). Every table has a closed key set, so an unknown key is
+//! refused with its exact dotted path, and mode, development epoch, `[enrollment]` and console settings can never be
+//! set here (they are simply not keys of this schema).
+
+use std::collections::BTreeSet;
+use std::fmt;
+use std::net::SocketAddr;
+use std::num::{NonZeroU32, NonZeroU64};
+
+use toml::{Table, Value};
+
+/// The schema tag every bootstrap file names first.
+pub const SCHEMA: &str = "nv-stx.node-bootstrap.v1";
+
+/// Upper bound on `instance_id` and the topology tags (bytes).
+pub const MAX_TAG_BYTES: usize = 128;
+
+/// Upper bound on a Linux interface name (`IFNAMSIZ` 16 including the NUL).
+pub const MAX_INTERFACE_BYTES: usize = 15;
+
+/// The L0 default of `resources.state_budget_bytes`: 16 MiB of core-owned mutable state (MVP §3 L197).
+pub const DEFAULT_STATE_BUDGET_BYTES: u64 = 16 << 20;
+
+/// The L0 default of `resources.staging_budget_bytes`: 2 GiB of separately bounded package staging (DIST §4 L119).
+pub const DEFAULT_STAGING_BUDGET_BYTES: u64 = 2 << 30;
+
+/// The closed key set of each table of v1 (table path, keys); the empty path is the top level.
+// SEAM-19 INV-DEP-41: unknown configuration keys are rejected; mode and epoch are not keys (INV-DEP-14).
+pub const DECLARED_KEYS: &[(&str, &[&str])] = &[
+    (
+        "",
+        &[
+            "schema",
+            "instance_id",
+            "topology",
+            "management",
+            "resources",
+            "development",
+            "time",
+        ],
+    ),
+    // `power-domain` is the MVP §11 example key kept verbatim, the one exception to snake_case (SEAM-19 §3.10)
+    ("topology", &["site", "rack", "server", "power-domain"]),
+    ("management", &["bind", "interface", "local_socket"]),
+    (
+        "resources",
+        &["preset", "state_budget_bytes", "staging_budget_bytes"],
+    ),
+    ("development", &["dedicated_card"]),
+    ("time", &["servo_owner"]),
+];
+
+/// A parsed, validated `node.toml`.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct NodeBootstrap {
+    /// The card's instance identifier.
+    pub instance_id: String,
+    /// Placement tags; SEAM-11 owns their meaning. Absent tags stay `None`.
+    pub topology: Topology,
+    /// The management listener (SEAM-12 owns planes and ports).
+    pub management: Management,
+    /// The resource preset choice and the core's budgets.
+    pub resources: Resources,
+    /// The operator's development declarations.
+    pub development: Development,
+    /// Who owns the clock servo (§3.25).
+    pub time: TimeOwnership,
+}
+
+/// `[topology]`.
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+pub struct Topology {
+    /// `site`.
+    pub site: Option<String>,
+    /// `rack`.
+    pub rack: Option<String>,
+    /// `server`.
+    pub server: Option<String>,
+    /// `power-domain`.
+    pub power_domain: Option<String>,
+}
+
+/// `[management]`.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct Management {
+    /// Explicit `address:port` binds: never a wildcard, never port 0, at least one.
+    pub bind: Vec<SocketAddr>,
+    /// The interface to wait for; the agent never falls back to another.
+    pub interface: String,
+    /// Whether the local management socket is offered (default `true`).
+    pub local_socket: bool,
+}
+
+/// `[resources]`.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct Resources {
+    /// The admitted resource preset (default `empty-core@1`).
+    pub preset: PresetRef,
+    /// Core-owned mutable state budget in bytes.
+    pub state_budget_bytes: NonZeroU64,
+    /// Package staging budget in bytes.
+    pub staging_budget_bytes: NonZeroU64,
+}
+
+/// A preset reference `<name>@<revision>`; revisions are immutable.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct PresetRef {
+    /// Lowercase `[a-z0-9-]` name.
+    pub name: String,
+    /// Revision, from 1.
+    pub revision: NonZeroU32,
+}
+
+impl fmt::Display for PresetRef {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        write!(f, "{}@{}", self.name, self.revision)
+    }
+}
+
+/// `[development]`.
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+pub struct Development {
+    /// The operator declares the card dedicated to development (required before `development enable`, §3.21).
+    pub dedicated_card: bool,
+}
+
+/// `[time]`.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct TimeOwnership {
+    /// The one admitted clock-servo owner; never an nv-stx component (default `platform`).
+    pub servo_owner: String,
+}
+
+/// Why a bootstrap file was refused. Every variant is a configuration error: the agent exits 78 (§3.12 step 2).
+/// No variant carries the file's text.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum BootstrapError {
+    /// Not valid TOML, at this 1-based position.
+    Syntax {
+        /// Line.
+        line: usize,
+        /// Column (characters).
+        column: usize,
+    },
+    /// `schema` is absent or names another schema; the file is not read as v1.
+    UnsupportedSchema {
+        /// The value found, if it was a string.
+        found: Option<String>,
+    },
+    /// A key this schema does not declare (SEAM-19 §3.10 `DEP_CONFIG_UNKNOWN_KEY`).
+    UnknownKey {
+        /// Its dotted path.
+        path: String,
+    },
+    /// A required key is absent.
+    Missing {
+        /// Its dotted path.
+        path: String,
+    },
+    /// A key has the wrong type or a refused value.
+    Invalid {
+        /// Its dotted path.
+        path: String,
+        /// What is wrong.
+        reason: &'static str,
+    },
+}
+
+impl fmt::Display for BootstrapError {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        match self {
+            Self::Syntax { line, column } => write!(
+                f,
+                "node.toml is not valid TOML at line {line}, column {column}"
+            ),
+            Self::UnsupportedSchema { found: Some(s) } => {
+                write!(f, "node.toml schema {s:?} is not {SCHEMA:?}")
+            }
+            Self::UnsupportedSchema { found: None } => {
+                write!(f, "node.toml must name schema = {SCHEMA:?}")
+            }
+            Self::UnknownKey { path } => write!(f, "node.toml: unknown key `{path}`"),
+            Self::Missing { path } => write!(f, "node.toml: required key `{path}` is missing"),
+            Self::Invalid { path, reason } => write!(f, "node.toml: `{path}` {reason}"),
+        }
+    }
+}
+
+impl std::error::Error for BootstrapError {}
+
+impl NodeBootstrap {
+    /// Parses and validates the text of a `node.toml`.
+    ///
+    /// # Errors
+    /// [`BootstrapError`]: invalid TOML, a missing or other `schema`, an unknown key, a missing required key, or a
+    /// wrong type or refused value.
+    pub fn parse(text: &str) -> Result<Self, BootstrapError> {
+        let root: Table = text.parse().map_err(|e: toml::de::Error| {
+            let (line, column) = position(text, e.span().map_or(0, |s| s.start));
+            BootstrapError::Syntax { line, column }
+        })?;
+        // The schema tag first: another version is never read with v1's rules (SEAM-19 §5).
+        match root.get("schema") {
+            Some(Value::String(s)) if s == SCHEMA => {}
+            Some(Value::String(s)) => {
+                return Err(BootstrapError::UnsupportedSchema {
+                    found: Some(s.clone()),
+                });
+            }
+            _ => return Err(BootstrapError::UnsupportedSchema { found: None }),
+        }
+        check_keys(&root)?;
+
+        let instance_id = tag(req(&root, "", "instance_id")?)?;
+
+        let topology = match table(&root, "", "topology")? {
+            None => Topology::default(),
+            Some(t) => Topology {
+                site: opt(t, "topology", "site")?.map(tag).transpose()?,
+                rack: opt(t, "topology", "rack")?.map(tag).transpose()?,
+                server: opt(t, "topology", "server")?.map(tag).transpose()?,
+                power_domain: opt(t, "topology", "power-domain")?.map(tag).transpose()?,
+            },
+        };
+
+        let m = table(&root, "", "management")?.ok_or_else(|| missing("management"))?;
+        let management = Management {
+            bind: binds(req(m, "management", "bind")?)?,
+            interface: interface(req(m, "management", "interface")?)?,
+            local_socket: match opt(m, "management", "local_socket")? {
+                None => true,
+                Some(v) => boolean(v)?,
+            },
+        };
+
+        let r = table(&root, "", "resources")?;
+        let resources = Resources {
+            preset: match r
+                .map(|t| opt(t, "resources", "preset"))
+                .transpose()?
+                .flatten()
+            {
+                None => PresetRef {
+                    name: "empty-core".into(),
+                    revision: NonZeroU32::MIN,
+                },
+                Some(v) => preset(v)?,
+            },
+            state_budget_bytes: budget(r, "state_budget_bytes", DEFAULT_STATE_BUDGET_BYTES)?,
+            staging_budget_bytes: budget(r, "staging_budget_bytes", DEFAULT_STAGING_BUDGET_BYTES)?,
+        };
+
+        let development = match table(&root, "", "development")? {
+            None => Development::default(),
+            Some(t) => Development {
+                dedicated_card: match opt(t, "development", "dedicated_card")? {
+                    None => false,
+                    Some(v) => boolean(v)?,
+                },
+            },
+        };
+
+        let time = TimeOwnership {
+            servo_owner: match table(&root, "", "time")?
+                .map(|t| opt(t, "time", "servo_owner"))
+                .transpose()?
+                .flatten()
+            {
+                None => "platform".into(),
+                Some(v) => servo_owner(v)?,
+            },
+        };
+
+        Ok(Self {
+            instance_id,
+            topology,
+            management,
+            resources,
+            development,
+            time,
+        })
+    }
+}
+
+/// 1-based (line, column) of a byte offset; an offset past the text or inside a character clamps to the end.
+fn position(text: &str, offset: usize) -> (usize, usize) {
+    let before = text.get(..offset).unwrap_or(text);
+    let line = before.matches('\n').count().saturating_add(1);
+    let column = before
+        .rsplit('\n')
+        .next()
+        .map_or(0, |l| l.chars().count())
+        .saturating_add(1);
+    (line, column)
+}
+
+fn join(parent: &str, key: &str) -> String {
+    if parent.is_empty() {
+        key.to_owned()
+    } else {
+        format!("{parent}.{key}")
+    }
+}
+
+fn missing(path: &str) -> BootstrapError {
+    BootstrapError::Missing {
+        path: path.to_owned(),
+    }
+}
+
+fn invalid(path: &str, reason: &'static str) -> BootstrapError {
+    BootstrapError::Invalid {
+        path: path.to_owned(),
+        reason,
+    }
+}
+
+/// Every key of every known table is declared; the first unknown one (in key order) is named.
+fn check_keys(root: &Table) -> Result<(), BootstrapError> {
+    for (path, keys) in DECLARED_KEYS {
+        let t = if path.is_empty() {
+            root
+        } else {
+            match root.get(*path) {
+                Some(Value::Table(t)) => t,
+                // absent here; a non-table value is reported by the typed pass
+                _ => continue,
+            }
+        };
+        let declared: BTreeSet<&str> = keys.iter().copied().collect();
+        if let Some(k) = t.keys().find(|k| !declared.contains(k.as_str())) {
+            return Err(BootstrapError::UnknownKey {
+                path: join(path, k),
+            });
+        }
+    }
+    Ok(())
+}
+
+fn table<'a>(t: &'a Table, parent: &str, key: &str) -> Result<Option<&'a Table>, BootstrapError> {
+    match t.get(key) {
+        None => Ok(None),
+        Some(Value::Table(inner)) => Ok(Some(inner)),
+        Some(_) => Err(invalid(&join(parent, key), "must be a table")),
+    }
+}
+
+fn opt<'a>(
+    t: &'a Table,
+    parent: &str,
+    key: &str,
+) -> Result<Option<(&'a Value, String)>, BootstrapError> {
+    Ok(t.get(key).map(|v| (v, join(parent, key))))
+}
+
+fn req<'a>(t: &'a Table, parent: &str, key: &str) -> Result<(&'a Value, String), BootstrapError> {
+    opt(t, parent, key)?.ok_or_else(|| missing(&join(parent, key)))
+}
+
+fn string((v, path): (&Value, String)) -> Result<(&str, String), BootstrapError> {
+    match v {
+        Value::String(s) => Ok((s.as_str(), path)),
+        _ => Err(invalid(&path, "must be a string")),
+    }
+}
+
+fn boolean((v, path): (&Value, String)) -> Result<bool, BootstrapError> {
+    match v {
+        Value::Boolean(b) => Ok(*b),
+        _ => Err(invalid(&path, "must be true or false")),
+    }
+}
+
+/// A non-empty identifier or tag of at most [`MAX_TAG_BYTES`] bytes with no control characters.
+fn tag(v: (&Value, String)) -> Result<String, BootstrapError> {
+    let (s, path) = string(v)?;
+    if s.is_empty() {
+        return Err(invalid(&path, "must not be empty"));
+    }
+    if s.len() > MAX_TAG_BYTES {
+        return Err(invalid(&path, "is longer than 128 bytes"));
+    }
+    if s.chars().any(char::is_control) {
+        return Err(invalid(&path, "must not contain control characters"));
+    }
+    Ok(s.to_owned())
+}
+
+/// `management.bind`: explicit socket-address literals, never unspecified, never port 0, no duplicates, at least one.
+fn binds((v, path): (&Value, String)) -> Result<Vec<SocketAddr>, BootstrapError> {
+    let Value::Array(items) = v else {
+        return Err(invalid(
+            &path,
+            "must be an array of \"address:port\" strings",
+        ));
+    };
+    if items.is_empty() {
+        return Err(invalid(&path, "must name at least one address:port"));
+    }
+    let mut out: Vec<SocketAddr> = Vec::with_capacity(items.len());
+    for item in items {
+        let Value::String(s) = item else {
+            return Err(invalid(
+                &path,
+                "must be an array of \"address:port\" strings",
+            ));
+        };
+        // a literal only: a host name is never resolved, so the bind is exactly what the operator wrote
+        let a: SocketAddr = s
+            .parse()
+            .map_err(|_| invalid(&path, "entries must be address:port literals"))?;
+        // SEAM-12 INV-NET-01: no wildcard or unspecified bind; every bind names an explicit configured address
+        if a.ip().is_unspecified() {
+            return Err(invalid(&path, "must not bind a wildcard address"));
+        }
+        if a.port() == 0 {
+            return Err(invalid(&path, "must name a port other than 0"));
+        }
+        if out.contains(&a) {
+            return Err(invalid(&path, "must not repeat an address:port"));
+        }
+        out.push(a);
+    }
+    Ok(out)
+}
+
+/// `management.interface`: a Linux interface name.
+fn interface(v: (&Value, String)) -> Result<String, BootstrapError> {
+    let (s, path) = string(v)?;
+    if s.is_empty() || s.len() > MAX_INTERFACE_BYTES {
+        return Err(invalid(&path, "must be 1 to 15 bytes"));
+    }
+    if s == "."
+        || s == ".."
+        || s.chars()
+            .any(|c| c == '/' || c.is_whitespace() || c.is_control())
+    {
+        return Err(invalid(&path, "is not a valid interface name"));
+    }
+    Ok(s.to_owned())
+}
+
+/// `resources.preset`: `<name>@<revision>`, name `[a-z0-9-]+`, revision from 1.
+fn preset(v: (&Value, String)) -> Result<PresetRef, BootstrapError> {
+    let (s, path) = string(v)?;
+    let bad = || {
+        invalid(
+            &path,
+            "must be <name>@<revision> (lowercase name, revision from 1)",
+        )
+    };
+    let (name, rev) = s.split_once('@').ok_or_else(bad)?;
+    if name.is_empty()
+        || !name
+            .bytes()
+            .all(|b| b.is_ascii_lowercase() || b.is_ascii_digit() || b == b'-')
+    {
+        return Err(bad());
+    }
+    if rev.is_empty() || !rev.bytes().all(|b| b.is_ascii_digit()) {
+        return Err(bad());
+    }
+    let revision = rev
+        .parse::<u32>()
+        .ok()
+        .and_then(NonZeroU32::new)
+        .ok_or_else(bad)?;
+    Ok(PresetRef {
+        name: name.to_owned(),
+        revision,
+    })
+}
+
+/// A `resources` budget: a positive TOML integer (never a float or a string), else the L0 default.
+fn budget(r: Option<&Table>, key: &str, default: u64) -> Result<NonZeroU64, BootstrapError> {
+    let Some((v, path)) = r.map(|t| opt(t, "resources", key)).transpose()?.flatten() else {
+        return NonZeroU64::new(default).ok_or_else(|| invalid(key, "has no default"));
+    };
+    match v {
+        Value::Integer(i) => u64::try_from(*i)
+            .ok()
+            .and_then(NonZeroU64::new)
+            .ok_or_else(|| invalid(&path, "must be a positive integer")),
+        _ => Err(invalid(
+            &path,
+            "must be an integer (bytes), never a float or a string",
+        )),
+    }
+}
+
+/// `time.servo_owner`: the admitted clock-servo owner, never an nv-stx component.
+fn servo_owner(v: (&Value, String)) -> Result<String, BootstrapError> {
+    let s = tag(v.clone())?;
+    // SEAM-19 INV-DEP-34: nv-stx runs no clock servo and never sets the system clock
+    if s.to_ascii_lowercase().starts_with("nv-stx") {
+        return Err(invalid(
+            &v.1,
+            "must name the platform's clock owner, never an nv-stx component",
+        ));
+    }
+    Ok(s)
+}

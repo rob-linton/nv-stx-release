@@ -1,0 +1,68 @@
+{
+  "$schema": "https://json-schema.org/draft/2020-12/schema",
+  "$id": "https://nv-stx.invalid/schemas/config/node-bootstrap.v1.schema.json",
+  "x-nv-stx-seam": "SEAM-19",
+  "x-nv-stx-seam-version": "0.27",
+  "title": "nv-stx node bootstrap file /etc/nv-stx/node.toml (SEAM-19 §3.10, layer L3), after TOML decoding",
+  "description": "Every table is closed: an unknown key is rejected (DEP_CONFIG_UNKNOWN_KEY, INV-DEP-41). Mode and development epoch are never keys (INV-DEP-14), and there is no [enrollment] table: the console URL and trust live only in the ConsoleBinding record 0x8021. Absent optional keys take the L0 defaults of the §3.10 example (local_socket true, preset empty-core@1, 16 MiB state, 2 GiB staging, dedicated_card false, servo_owner platform). Rules a schema cannot express are enforced by nv_stx_config::bootstrap::NodeBootstrap::parse: binds are address:port literals, never unspecified, port not 0, unique; servo_owner never names an nv-stx component (INV-DEP-34). A failed parse is exit 78 at the agent (§3.12 step 2).",
+  "type": "object",
+  "additionalProperties": false,
+  "required": ["schema", "instance_id", "management"],
+  "properties": {
+    "schema": { "const": "nv-stx.node-bootstrap.v1" },
+    "instance_id": { "$ref": "#/$defs/tag" },
+    "topology": {
+      "description": "Placement tags; SEAM-11 owns their meaning. power-domain is the MVP §11 example key kept verbatim.",
+      "type": "object",
+      "additionalProperties": false,
+      "properties": {
+        "site": { "$ref": "#/$defs/tag" },
+        "rack": { "$ref": "#/$defs/tag" },
+        "server": { "$ref": "#/$defs/tag" },
+        "power-domain": { "$ref": "#/$defs/tag" }
+      }
+    },
+    "management": {
+      "type": "object",
+      "additionalProperties": false,
+      "required": ["bind", "interface"],
+      "properties": {
+        "bind": {
+          "description": "Explicit address:port literals (SEAM-12 agent.mgmt); never a wildcard.",
+          "type": "array",
+          "minItems": 1,
+          "uniqueItems": true,
+          "items": { "type": "string", "minLength": 1 }
+        },
+        "interface": { "type": "string", "minLength": 1, "maxLength": 15, "pattern": "^[^/\\s]+$" },
+        "local_socket": { "type": "boolean", "default": true }
+      }
+    },
+    "resources": {
+      "type": "object",
+      "additionalProperties": false,
+      "properties": {
+        "preset": { "type": "string", "pattern": "^[a-z0-9-]+@[1-9][0-9]*$", "default": "empty-core@1" },
+        "state_budget_bytes": { "type": "integer", "minimum": 1, "default": 16777216 },
+        "staging_budget_bytes": { "type": "integer", "minimum": 1, "default": 2147483648 }
+      }
+    },
+    "development": {
+      "type": "object",
+      "additionalProperties": false,
+      "properties": {
+        "dedicated_card": { "type": "boolean", "default": false }
+      }
+    },
+    "time": {
+      "type": "object",
+      "additionalProperties": false,
+      "properties": {
+        "servo_owner": { "$ref": "#/$defs/tag", "default": "platform" }
+      }
+    }
+  },
+  "$defs": {
+    "tag": { "type": "string", "minLength": 1, "maxLength": 128, "pattern": "^[^\\u0000-\\u001f\\u007f]+$" }
+  }
+}

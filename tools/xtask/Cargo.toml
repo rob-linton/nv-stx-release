@@ -16,7 +16,8 @@ regex = { workspace = true }
 serde = { workspace = true }
 serde_json = { workspace = true }
 sha2 = { workspace = true }
-toml = { workspace = true }
+# a tool: also formats TOML values in its messages (SEAM-01 §3.14 `toml` row: only tools add `display`)
+toml = { workspace = true, features = ["display"] }
 
 [lints]
 workspace = true

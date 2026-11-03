@@ -1,0 +1,344 @@
+//! CT-DEP-33 (the bootstrap half; layering, floors and provenance come with the layering engine): `node.toml`,
+//! schema `nv-stx.node-bootstrap.v1` (SEAM-19 §3.10, INV-DEP-41, INV-DEP-14).
+//! - PRESERVE: the §3.10 example, read from the seam document itself, parses with every value as written; a file with
+//!   only the required keys parses to the documented defaults.
+//! - DENY: unknown keys at every level (with their exact path), mode and epoch keys, `[enrollment]`, another schema,
+//!   wildcard and port-0 binds, bad interfaces, presets, budgets and servo owners are all refused.
+//! - The JSON schema in `schemas/config/` declares exactly the parser's keys, and both cover the document's example.
+#![allow(clippy::unwrap_used, clippy::expect_used, clippy::panic)] // an integration-test file; SEAM-01 §3.11
+
+use std::collections::BTreeSet;
+use std::net::SocketAddr;
+
+use nv_stx_config::bootstrap::{BootstrapError, DECLARED_KEYS, NodeBootstrap};
+
+fn root() -> String {
+    format!("{}/../..", env!("CARGO_MANIFEST_DIR"))
+}
+
+/// The `node.toml` example of SEAM-19 §3.10, taken from the document (the independent source of the format).
+fn document_example() -> String {
+    let doc = std::fs::read_to_string(format!(
+        "{}/PLANS/architecture/seams/SEAM-19-deployment-runtime.md",
+        root()
+    ))
+    .unwrap();
+    let start = doc
+        .find("```toml\n# /etc/nv-stx/node.toml\n")
+        .unwrap_or_else(|| {
+            panic!("harness: the §3.10 node.toml example block is not in SEAM-19 (NO DATA)")
+        });
+    let body = &doc[start + "```toml\n".len()..];
+    body[..body
+        .find("\n```")
+        .expect("harness: unterminated example block")]
+        .to_owned()
+}
+
+const MINIMAL: &str = r#"
+schema = "nv-stx.node-bootstrap.v1"
+instance_id = "bf-1"
+[management]
+bind = ["10.9.1.2:7443"]
+interface = "oob_net0"
+"#;
+
+/// MINIMAL with one more line appended to the named table (or the top level for "").
+fn with(table: &str, line: &str) -> String {
+    match table {
+        "" => format!("{line}\n{MINIMAL}"),
+        "management" => format!("{MINIMAL}{line}\n"),
+        t => format!("{MINIMAL}[{t}]\n{line}\n"),
+    }
+}
+
+fn err(text: &str) -> BootstrapError {
+    NodeBootstrap::parse(text).expect_err("must be refused")
+}
+
+fn unknown(text: &str) -> String {
+    match err(text) {
+        BootstrapError::UnknownKey { path } => path,
+        e => panic!("expected UnknownKey, got {e:?}"),
+    }
+}
+
+fn invalid(text: &str) -> String {
+    match err(text) {
+        BootstrapError::Invalid { path, .. } => path,
+        e => panic!("expected Invalid, got {e:?}"),
+    }
+}
+
+#[test]
+fn ct_dep_33_document_example_parses_as_written() {
+    let b = NodeBootstrap::parse(&document_example()).unwrap();
+    assert_eq!(b.instance_id, "bf-instance-017");
+    assert_eq!(b.topology.site.as_deref(), Some("melbourne-dc1"));
+    assert_eq!(b.topology.rack.as_deref(), Some("rack-07"));
+    assert_eq!(b.topology.server.as_deref(), Some("storage-server-012"));
+    assert_eq!(b.topology.power_domain.as_deref(), Some("feed-a-b"));
+    assert_eq!(
+        b.management.bind,
+        vec!["10.9.1.2:7443".parse::<SocketAddr>().unwrap()]
+    );
+    assert_eq!(b.management.interface, "oob_net0");
+    assert!(b.management.local_socket);
+    assert_eq!(b.resources.preset.to_string(), "empty-core@1");
+    assert_eq!(b.resources.state_budget_bytes.get(), 16_777_216);
+    assert_eq!(b.resources.staging_budget_bytes.get(), 2_147_483_648);
+    assert!(!b.development.dedicated_card);
+    assert_eq!(b.time.servo_owner, "platform");
+}
+
+#[test]
+fn ct_dep_33_required_keys_only_take_the_documented_defaults() {
+    let b = NodeBootstrap::parse(MINIMAL).unwrap();
+    // the defaults equal the §3.10 example's values
+    let doc = NodeBootstrap::parse(&document_example()).unwrap();
+    assert_eq!(b.resources, doc.resources);
+    assert_eq!(b.development, doc.development);
+    assert_eq!(b.time, doc.time);
+    assert!(b.management.local_socket);
+    assert_eq!(b.topology, Default::default());
+    // DENY: each required key is required
+    for (drop, path) in [
+        ("instance_id = \"bf-1\"\n", "instance_id"),
+        ("bind = [\"10.9.1.2:7443\"]\n", "management.bind"),
+        ("interface = \"oob_net0\"\n", "management.interface"),
+    ] {
+        match err(&MINIMAL.replace(drop, "")) {
+            BootstrapError::Missing { path: p } => assert_eq!(p, path),
+            e => panic!("{path}: expected Missing, got {e:?}"),
+        }
+    }
+    let no_mgmt = "schema = \"nv-stx.node-bootstrap.v1\"\ninstance_id = \"bf-1\"\n";
+    assert!(matches!(err(no_mgmt), BootstrapError::Missing { path } if path == "management"));
+}
+
+#[test]
+fn ct_dep_33_unknown_keys_are_refused_with_their_path() {
+    assert_eq!(unknown(&with("", "colour = \"blue\"")), "colour");
+    assert_eq!(
+        unknown(&with("management", "bnd = [\"10.9.1.3:7443\"]")),
+        "management.bnd"
+    );
+    assert_eq!(
+        unknown(&with("topology", "power_domain = \"x\"")),
+        "topology.power_domain"
+    );
+    assert_eq!(
+        unknown(&with("resources", "state_budget = 1")),
+        "resources.state_budget"
+    );
+    assert_eq!(
+        unknown(&with("time", "ntp_server = \"x\"")),
+        "time.ntp_server"
+    );
+    // no [enrollment] table: console URL and trust live only in ConsoleBinding 0x8021 (§3.10)
+    assert_eq!(
+        unknown(&with("enrollment", "console_url = \"https://c\"")),
+        "enrollment"
+    );
+}
+
+#[test]
+fn ct_dep_33_mode_and_epoch_are_never_keys() {
+    // SEAM-19 INV-DEP-14: no configuration key can set the mode or the epoch
+    assert_eq!(unknown(&with("", "mode = \"development\"")), "mode");
+    assert_eq!(
+        unknown(&with("", "development_epoch = 2")),
+        "development_epoch"
+    );
+    assert_eq!(
+        unknown(&with("development", "mode = \"development\"")),
+        "development.mode"
+    );
+    assert_eq!(
+        unknown(&with("development", "allow_unsigned = true")),
+        "development.allow_unsigned"
+    );
+}
+
+#[test]
+fn ct_dep_33_schema_tag_is_checked_first() {
+    let other = MINIMAL.replace("nv-stx.node-bootstrap.v1", "nv-stx.node-bootstrap.v2");
+    assert!(
+        matches!(err(&other), BootstrapError::UnsupportedSchema { found: Some(s) } if s == "nv-stx.node-bootstrap.v2")
+    );
+    // an unknown key under another schema is not reported as unknown: the file is not read as v1 at all
+    assert!(matches!(
+        err(&format!("{other}\ncolour = 1\n")),
+        BootstrapError::UnsupportedSchema { .. }
+    ));
+    let none = MINIMAL.replace("schema = \"nv-stx.node-bootstrap.v1\"\n", "");
+    assert!(matches!(
+        err(&none),
+        BootstrapError::UnsupportedSchema { found: None }
+    ));
+    let not_string = MINIMAL.replace("\"nv-stx.node-bootstrap.v1\"", "1");
+    assert!(matches!(
+        err(&not_string),
+        BootstrapError::UnsupportedSchema { found: None }
+    ));
+}
+
+#[test]
+fn ct_dep_33_binds_are_explicit_literals() {
+    for bad in [
+        "[\"0.0.0.0:7443\"]",
+        "[\"[::]:7443\"]",
+        "[\"10.9.1.2:0\"]",
+        "[\"mgmt.local:7443\"]",
+        "[\"10.9.1.2\"]",
+        "[]",
+        "[\"10.9.1.2:7443\", \"10.9.1.2:7443\"]",
+        "\"10.9.1.2:7443\"",
+        "[7443]",
+    ] {
+        let t = MINIMAL.replace("[\"10.9.1.2:7443\"]", bad);
+        assert_eq!(invalid(&t), "management.bind", "{bad}");
+    }
+    // PRESERVE: several explicit binds, IPv6 included
+    let ok = MINIMAL.replace(
+        "[\"10.9.1.2:7443\"]",
+        "[\"10.9.1.2:7443\", \"[fd00::2]:7443\"]",
+    );
+    assert_eq!(NodeBootstrap::parse(&ok).unwrap().management.bind.len(), 2);
+}
+
+#[test]
+fn ct_dep_33_interface_preset_budget_and_owner_rules() {
+    for bad in [
+        "\"\"",
+        "\"sixteen-bytes-xx\"",
+        "\"eth/0\"",
+        "\"eth 0\"",
+        "\"..\"",
+        "1",
+    ] {
+        let t = MINIMAL.replace("\"oob_net0\"", bad);
+        assert_eq!(invalid(&t), "management.interface", "{bad}");
+    }
+    assert!(NodeBootstrap::parse(&MINIMAL.replace("\"oob_net0\"", "\"fifteen-bytes-x\"")).is_ok());
+    for bad in [
+        "\"empty-core\"",
+        "\"empty-core@0\"",
+        "\"Empty@1\"",
+        "\"@1\"",
+        "\"empty-core@x\"",
+        "\"a@1@2\"",
+    ] {
+        assert_eq!(
+            invalid(&with("resources", &format!("preset = {bad}"))),
+            "resources.preset",
+            "{bad}"
+        );
+    }
+    assert_eq!(
+        NodeBootstrap::parse(&with("resources", "preset = \"dev-combined@3\""))
+            .unwrap()
+            .resources
+            .preset
+            .to_string(),
+        "dev-combined@3"
+    );
+    for bad in ["16777216.0", "\"16777216\"", "0", "-1"] {
+        assert_eq!(
+            invalid(&with("resources", &format!("state_budget_bytes = {bad}"))),
+            "resources.state_budget_bytes",
+            "{bad}"
+        );
+    }
+    assert_eq!(
+        invalid(&with("development", "dedicated_card = \"yes\"")),
+        "development.dedicated_card"
+    );
+    assert_eq!(
+        invalid(&with("management", "local_socket = 1")),
+        "management.local_socket"
+    );
+    // SEAM-19 INV-DEP-34: nv-stx never owns the clock servo
+    for bad in ["\"nv-stx-agent\"", "\"NV-STX\"", "\"\""] {
+        assert_eq!(
+            invalid(&with("time", &format!("servo_owner = {bad}"))),
+            "time.servo_owner",
+            "{bad}"
+        );
+    }
+    assert_eq!(
+        NodeBootstrap::parse(&with("time", "servo_owner = \"linuxptp\""))
+            .unwrap()
+            .time
+            .servo_owner,
+        "linuxptp"
+    );
+    assert_eq!(invalid(&with("", "topology = \"x\"")), "topology");
+    assert_eq!(
+        invalid(&with("", "instance_id = \"a\\u0007b\"").replace("instance_id = \"bf-1\"\n", "")),
+        "instance_id"
+    );
+    let long = "x".repeat(129);
+    assert_eq!(
+        invalid(&with("topology", &format!("site = \"{long}\""))),
+        "topology.site"
+    );
+}
+
+#[test]
+fn ct_dep_33_syntax_errors_name_a_position_and_no_content() {
+    let text = "schema = \"nv-stx.node-bootstrap.v1\"\ninstance_id = \"secret-ish\n";
+    match err(text) {
+        BootstrapError::Syntax { line, column } => {
+            assert_eq!(line, 2, "column {column}");
+            assert!(
+                !BootstrapError::Syntax { line, column }
+                    .to_string()
+                    .contains("secret-ish")
+            );
+        }
+        e => panic!("expected Syntax, got {e:?}"),
+    }
+}
+
+/// The JSON schema's properties per table.
+fn schema_keys() -> BTreeSet<(String, String)> {
+    let text = std::fs::read_to_string(format!(
+        "{}/schemas/config/node-bootstrap.v1.schema.json",
+        root()
+    ))
+    .unwrap();
+    let v: serde_json::Value = serde_json::from_str(&text).unwrap();
+    assert_eq!(v["x-nv-stx-seam"], "SEAM-19");
+    assert_eq!(v["additionalProperties"], false);
+    let mut out = BTreeSet::new();
+    for (k, sub) in v["properties"].as_object().unwrap() {
+        out.insert((String::new(), k.clone()));
+        if let Some(props) = sub.get("properties").and_then(|p| p.as_object()) {
+            assert_eq!(sub["additionalProperties"], false, "{k} must be closed");
+            for kk in props.keys() {
+                out.insert((k.clone(), kk.clone()));
+            }
+        }
+    }
+    out
+}
+
+#[test]
+fn ct_dep_33_json_schema_matches_the_parser_and_the_document() {
+    let parser: BTreeSet<(String, String)> = DECLARED_KEYS
+        .iter()
+        .flat_map(|(t, ks)| ks.iter().map(move |k| ((*t).to_owned(), (*k).to_owned())))
+        .collect();
+    assert_eq!(schema_keys(), parser);
+    // every key of the document's example is declared (the document is the independent source of both)
+    let example: toml::Table = document_example().parse().unwrap();
+    for (k, v) in &example {
+        assert!(parser.contains(&(String::new(), k.clone())), "{k}");
+        if let toml::Value::Table(t) = v {
+            for kk in t.keys() {
+                assert!(parser.contains(&(k.clone(), kk.clone())), "{k}.{kk}");
+            }
+        }
+    }
+}

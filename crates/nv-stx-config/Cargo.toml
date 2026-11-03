@@ -11,6 +11,13 @@ publish.workspace = true
 nv-stx-dcbor = { workspace = true }
 # L0: upgrade_id decodes through SEAM-02 `OperationId::from_bytes`, so an all-zero ID is refused (INV-DM-24)
 nv-stx-types = { workspace = true }
+# SEAM-19 §3.10: the node bootstrap file `node.toml` (OD-DEP-11 TOML); parse only (SEAM-01 §3.14 `toml` row: `std`,
+# `parse`, `serde`, never `display`), the workspace pin's feature set
+toml = { workspace = true }
+
+[dev-dependencies]
+# tests/ct_dep_33_node_bootstrap.rs reads schemas/config/node-bootstrap.v1.schema.json
+serde_json = { workspace = true }
 
 [lints]
 workspace = true
