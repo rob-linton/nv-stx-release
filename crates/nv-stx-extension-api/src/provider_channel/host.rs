@@ -10,6 +10,7 @@ use std::os::unix::net::UnixStream;
 use std::path::Path;
 use std::time::{Duration, Instant};
 
+use nv_stx_errors::{Effect, ErrorCode, NvStxError, ReconcileRef, RetryClass, err, ext, registry};
 use prost::Message;
 
 use super::frame::{self, FrameType};
@@ -103,15 +104,73 @@ impl ChannelError {
             ChannelError::Interrupted(_) | ChannelError::DeadlineExceeded
         )
     }
+
+    /// The registered error a caller raises, with the effect this failure had (SEAM-20 §3.7, INV-ERR-13).
+    /// - Refused before anything was sent: the code's default, effect `none`; `reconcile` is not attached.
+    /// - After the `DISPATCH` was written (`Interrupted`, `DeadlineExceeded`): effect `unknown`, with `reconcile`, the
+    ///   caller's identity for the request. The retry class never invites a blind replay: `reconcile` for
+    ///   `ERR_DEADLINE_EXCEEDED`, `no` for `EXT_PROVIDER_UNAVAILABLE` (whose `retry_allowed` has no `reconcile`).
+    pub fn to_error(&self, reconcile: ReconcileRef) -> NvStxError {
+        match self {
+            ChannelError::Missing(_) => NvStxError::builder(ext::EXT_PROVIDER_MISSING).build(),
+            ChannelError::Unavailable(_) => {
+                NvStxError::builder(ext::EXT_PROVIDER_UNAVAILABLE).build()
+            }
+            ChannelError::UnknownFamily(_) => NvStxError::builder(err::ERR_UNSUPPORTED).build(),
+            ChannelError::TooLarge(_) => NvStxError::builder(err::ERR_LIMIT_EXCEEDED).build(),
+            // SEAM-16 INV-EXT-80: a failure after a DISPATCH was written is reported with effect unknown, never none
+            ChannelError::Interrupted(_) => NvStxError::builder(ext::EXT_PROVIDER_UNAVAILABLE)
+                .effect(Effect::Unknown)
+                .retry(RetryClass::No)
+                .reconcile(reconcile)
+                .build(),
+            ChannelError::DeadlineExceeded => NvStxError::builder(err::ERR_DEADLINE_EXCEEDED)
+                .effect(Effect::Unknown)
+                .retry(RetryClass::Reconcile)
+                .reconcile(reconcile)
+                .build(),
+        }
+    }
 }
 
 /// A provider's answer: `status` empty for success, else the registered code name it reported.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct DispatchReply {
-    /// `""` = success.
+    /// `""` = success. Otherwise the provider's code name, as sent: read it through [`DispatchReply::status_code`],
+    /// never as text, because a provider is not trusted to name a registered code.
     pub status: String,
     /// The family body.
     pub body: Vec<u8>,
+}
+
+impl DispatchReply {
+    /// `None` for success. A status naming a registered code is that code. A status that names no registered code
+    /// fails closed as `EXT_PROVIDER_UNAVAILABLE`: the provider broke its family contract, and the caller must not
+    /// guess what it meant (SEAM-20 INV-ERR-02).
+    pub fn status_code(&self) -> Option<ErrorCode> {
+        if self.status.is_empty() {
+            return None;
+        }
+        Some(
+            registry::lookup_name(&self.status).map_or(ext::EXT_PROVIDER_UNAVAILABLE, |e| e.code()),
+        )
+    }
+}
+
+/// Provider-sent text (a `SESSION_ERROR` status or detail) made safe for an error message or log line: control
+/// characters and Unicode format characters become `?`, and the result has at most `max` characters.
+fn sanitize(text: &str, max: usize) -> String {
+    text.chars()
+        .take(max)
+        .map(|c| {
+            if c.is_control() || matches!(c, '\u{200B}'..='\u{200F}' | '\u{202A}'..='\u{202E}' | '\u{2066}'..='\u{2069}' | '\u{FEFF}')
+            {
+                '?'
+            } else {
+                c
+            }
+        })
+        .collect()
 }
 
 /// An open, negotiated session.
@@ -382,9 +441,11 @@ impl HostSession {
             FrameType::SessionError => {
                 self.closed = true;
                 let e = SessionError::decode(frame_body.as_slice()).unwrap_or_default();
+                // provider text is bounded and sanitized before it enters a message (status ≤ 64, detail ≤ 256)
                 return Err(interrupted(format!(
                     "provider ended the session: {} {}",
-                    e.status, e.detail
+                    sanitize(&e.status, 64),
+                    sanitize(&e.detail, 256)
                 )));
             }
             other => {
@@ -436,5 +497,89 @@ impl HostSession {
             }
             Ok((h, _)) => Err(unavailable(format!("{:?} after SHUTDOWN", h.frame_type))),
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    const R: ReconcileRef = ReconcileRef::Operation { operation_id: 7 };
+
+    /// INV-EXT-80 with SEAM-20 INV-ERR-13: a failure after the DISPATCH was written builds an error with effect
+    /// `unknown` and the caller's reconcile identity, and is not clamped back to `none` (the registry allows it). A
+    /// refusal before sending builds the code's default, effect `none`, with no reconcile identity.
+    #[test]
+    fn ct_ext_87_post_send_errors_carry_effect_unknown_and_pre_send_none() {
+        let e = ChannelError::Interrupted("closed".into()).to_error(R);
+        assert_eq!(e.code(), ext::EXT_PROVIDER_UNAVAILABLE);
+        assert_eq!(e.effect(), Effect::Unknown);
+        assert_eq!(e.retry(), RetryClass::No);
+        assert_eq!(e.reconcile(), Some(&R));
+        let e = ChannelError::DeadlineExceeded.to_error(R);
+        assert_eq!(e.code(), err::ERR_DEADLINE_EXCEEDED);
+        assert_eq!(e.effect(), Effect::Unknown);
+        assert_eq!(e.retry(), RetryClass::Reconcile);
+        assert_eq!(e.reconcile(), Some(&R));
+        for (c, code) in [
+            (
+                ChannelError::Missing(String::new()),
+                ext::EXT_PROVIDER_MISSING,
+            ),
+            (
+                ChannelError::Unavailable(String::new()),
+                ext::EXT_PROVIDER_UNAVAILABLE,
+            ),
+            (
+                ChannelError::UnknownFamily(String::new()),
+                err::ERR_UNSUPPORTED,
+            ),
+            (
+                ChannelError::TooLarge(String::new()),
+                err::ERR_LIMIT_EXCEEDED,
+            ),
+        ] {
+            let e = c.to_error(R);
+            assert_eq!(e.code(), code, "{c:?}");
+            assert_eq!(e.effect(), Effect::None, "{c:?}");
+            assert_eq!(e.reconcile(), None, "{c:?}");
+            assert!(!c.effect_unknown(), "{c:?}");
+        }
+    }
+
+    /// A provider status is decoded through the registry: a registered code is itself, anything else fails closed as
+    /// EXT_PROVIDER_UNAVAILABLE, and an empty status is success.
+    #[test]
+    fn ct_ext_87_provider_status_is_decoded_through_the_registry() {
+        let r = |s: &str| DispatchReply {
+            status: s.into(),
+            body: Vec::new(),
+        };
+        assert_eq!(r("").status_code(), None);
+        assert_eq!(
+            r("ERR_UNSUPPORTED").status_code(),
+            Some(err::ERR_UNSUPPORTED)
+        );
+        for bad in [
+            "NOT_A_CODE",
+            "err_unsupported",
+            "ERR_UNSUPPORTED ",
+            "\u{1b}[31m",
+        ] {
+            assert_eq!(
+                r(bad).status_code(),
+                Some(ext::EXT_PROVIDER_UNAVAILABLE),
+                "{bad:?}"
+            );
+        }
+    }
+
+    /// Provider text in a message is bounded and has no control or bidirectional-format characters.
+    #[test]
+    fn provider_text_is_bounded_and_sanitized() {
+        let s = sanitize("ok\u{1b}[31m\nred\u{202E}txt", 64);
+        assert_eq!(s, "ok?[31m?red?txt");
+        assert_eq!(sanitize(&"x".repeat(1000), 256).chars().count(), 256);
+        assert_eq!(sanitize("plain text", 256), "plain text");
     }
 }

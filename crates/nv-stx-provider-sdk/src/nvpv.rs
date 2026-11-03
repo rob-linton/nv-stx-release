@@ -52,6 +52,16 @@ pub enum ServeError {
 /// A handler's answer: the family body, or a registered SEAM-20 code name.
 pub type HandlerResult = Result<Vec<u8>, &'static str>;
 
+/// The host's `SESSION_ERROR` status, bounded to 64 characters with control characters replaced, before the SDK hands
+/// it to provider code that may log it.
+fn bounded(status: &str) -> String {
+    status
+        .chars()
+        .take(64)
+        .map(|c| if c.is_control() { '?' } else { c })
+        .collect()
+}
+
 fn protocol(stream: &mut UnixStream, why: &str) -> ServeError {
     let body = SessionError {
         status: "protocol_violation".into(),
@@ -112,7 +122,7 @@ pub fn serve(
     };
     if hdr.frame_type == FrameType::SessionError {
         let e = SessionError::decode(body.as_slice()).unwrap_or_default();
-        return Ok(ServeEnd::HostError(e.status));
+        return Ok(ServeEnd::HostError(bounded(&e.status)));
     }
     if hdr.frame_type != FrameType::HelloAck || hdr.stream_id != 0 || hdr.flags != 0 {
         return Err(protocol(stream, "expected HELLO_ACK"));
@@ -142,7 +152,7 @@ pub fn serve(
             FrameType::Shutdown => return Ok(ServeEnd::Shutdown),
             FrameType::SessionError => {
                 let e = SessionError::decode(body.as_slice()).unwrap_or_default();
-                return Ok(ServeEnd::HostError(e.status));
+                return Ok(ServeEnd::HostError(bounded(&e.status)));
             }
             // host-opened streams are odd; BODY_FOLLOWS and the other flags are not in the 0.17 increment
             FrameType::Dispatch if hdr.stream_id % 2 == 1 && hdr.flags == 0 => {}

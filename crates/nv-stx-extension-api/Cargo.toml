@@ -15,6 +15,8 @@ nv-stx-types = { workspace = true }
 # `provider_channel` (`nvpv/1`, SEAM-16 §3.19.5): the protobuf control messages, and SO_PEERCRED on the provider socket
 prost = { workspace = true }
 rustix = { workspace = true, features = ["net"] }
+# `ChannelError::to_error` builds the registered `NvStxError` with the effect the failure had (SEAM-20 §3.7)
+nv-stx-errors = { workspace = true }
 
 [package.metadata.nv-stx]
 seams-owned    = ["SEAM-16"]
