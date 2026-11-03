@@ -51,6 +51,8 @@ typedef struct nvstx_provider_api_v1 {
   nvstx_status_t (*init)(const void *cfg, uint64_t cfg_len, nvstx_provider_ctx_t *ctx);      /* 128 */
   nvstx_status_t (*submit_batch)(nvstx_provider_ctx_t ctx, const nvstx_provider_buf_t *in, uint32_t n_in,
                                  const nvstx_provider_buf_t *out, uint32_t n_out, uint64_t op_id); /* 136 */
+  /* completions holds max records of the family's completion record (family-defined, SEAM-16 0.19 §3.19.4; the host
+   * admits only a family whose record it knows), and *n is never above max. */
   nvstx_status_t (*poll)(nvstx_provider_ctx_t ctx, void *completions, uint32_t max, uint32_t *n); /* 144 */
   nvstx_status_t (*cancel)(nvstx_provider_ctx_t ctx, uint64_t op_id);                          /* 152 */
   nvstx_status_t (*fini)(nvstx_provider_ctx_t ctx);  /* 160 only when no operation is in flight */

@@ -44,7 +44,7 @@ pub const CANCEL_GRACE: Duration = Duration::from_millis(500);
 /// The families whose completion record is the 16-byte [`BasicCompletion`], the only record this loader's `poll`
 /// buffer holds. The record is family-defined (§3.19.4 0.19), so a family outside this list could write a larger record
 /// past the host's array; such a library is refused before `init`. Every entry is a test family of this prototype
-/// (the CT-EXT-93/94 fixture and the CT-EXT-46 measurement providers of `tests/scenarios`).
+/// (the CT-EXT-93/94 fixture, and the CT-EXT-46 measurement providers that S0.15 PR-3 adds in `tests/scenarios`).
 pub const BASIC_RECORD_FAMILIES: &[&str] = &[
     "nv-stx.test.xor.v1",
     "nv-stx.test.null.v1",
@@ -235,7 +235,8 @@ impl CAbiModule {
         let declared = validate_table(&table)?;
         // SEAM-16 INV-EXT-42: activation binds the admitted family's ABI. The completion record is family-defined, and
         // `poll` hands the provider an array of 16-byte BasicCompletion records, so only a family known to use that
-        // record may run; checked before init, so a refused provider never executed
+        // record may run; checked before init, so a refused provider's init, submit_batch and poll never run (its ELF
+        // constructors and query already have, as for any admitted library)
         if declared != family {
             return Err(CAbiError::Family(format!(
                 "the library declares `{declared}`, the admission names `{family}`"
@@ -315,6 +316,10 @@ impl CAbiModule {
         else {
             return Err(CAbiError::Provider(abi::NVSTX_E_LIMIT_EXCEEDED));
         };
+        // a timeout so large the deadline overflows is refused before anything is submitted (no completion owed)
+        let Some(deadline) = Instant::now().checked_add(timeout) else {
+            return Err(CAbiError::Provider(abi::NVSTX_E_INVALID_ARGUMENT));
+        };
         let op_id = self.next_op.fetch_add(1, Ordering::Relaxed);
         // SAFETY: ownership: the descriptors and the staged buffers they point to are owned by this call and lent to
         // the provider until the operation's completion; they are leaked, never freed, if no completion arrives.
@@ -339,7 +344,6 @@ impl CAbiModule {
             // refused, not accepted: no completion is owed and nothing is outstanding
             return Err(CAbiError::Provider(status));
         }
-        let deadline = Instant::now() + timeout;
         let mut cancelled_at: Option<Instant> = None;
         loop {
             match self.poll_for(poll, op_id) {
