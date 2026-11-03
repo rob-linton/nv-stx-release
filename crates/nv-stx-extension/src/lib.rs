@@ -11,6 +11,7 @@ pub const SEAM_VERSION: &str = "0.18";
 
 pub mod broker;
 pub mod gate;
+pub mod providers;
 pub mod resolver;
 pub mod rpc;
 pub mod sandbox;

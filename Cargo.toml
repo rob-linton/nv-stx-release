@@ -10,12 +10,13 @@ members = [            # explicit list (SEAM-01 §3.7); plugins/ and fuzz/ are n
   "crates/nv-stx-format", "crates/nv-stx-rpc", "crates/nv-stx-kms-proto", "crates/nv-stx-console-proto",
   "crates/nv-stx-mgmt-api", "crates/nv-stx-telemetry", "crates/nv-stx-config", "crates/nv-stx-billing",
   "crates/nv-stx-dcbor",
-  # L2 contracts (nv-stx-secret-mem and nv-stx-provider-abi are conditional and not created: SEAM-15 OD-KEY-07,
-  # SEAM-01 OD-WS-04 / SEAM-16 OD-EXT-03)
+  # L2 contracts (nv-stx-secret-mem is conditional and not created: SEAM-15 OD-KEY-07; nv-stx-provider-abi is
+  # provisional since SEAM-01 0.45, the CT-EXT-46 prototype, while SEAM-01 OD-WS-04 / SEAM-16 OD-EXT-03 are open)
   "crates/nv-stx-metadata", "crates/nv-stx-encoded-store", "crates/nv-stx-locks", "crates/nv-stx-s3",
   "crates/nv-stx-transport", "crates/nv-stx-topology", "crates/nv-stx-net", "crates/nv-stx-identity",
   "crates/nv-stx-auth", "crates/nv-stx-kms-client", "crates/nv-stx-admission", "crates/nv-stx-extension-api",
   "crates/nv-stx-package", "crates/nv-stx-backup", "crates/nv-stx-platform", "crates/nv-stx-provider-sdk",
+  "crates/nv-stx-provider-abi",
   # L2n native
   "crates/nv-stx-nvidia-sys", "crates/nv-stx-nvidia",
   "crates/nv-stx-fabric-sys", "crates/nv-stx-fabric",   # fabric shim pair (SEAM-10 §3.24, SEAM-01 §3.2)
@@ -79,6 +80,7 @@ nv-stx-transport               = { path = "crates/nv-stx-transport", version = "
 nv-stx-identity                = { path = "crates/nv-stx-identity", version = "=0.1.0" }
 nv-stx-package                 = { path = "crates/nv-stx-package", version = "=0.1.0" }
 nv-stx-provider-sdk            = { path = "crates/nv-stx-provider-sdk", version = "=0.1.0" }
+nv-stx-provider-abi            = { path = "crates/nv-stx-provider-abi", version = "=0.1.0" }
 nv-stx-nvidia-sys              = { path = "crates/nv-stx-nvidia-sys", version = "=0.1.0" }
 nv-stx-nvidia                  = { path = "crates/nv-stx-nvidia", version = "=0.1.0" }
 nv-stx-fabric-sys              = { path = "crates/nv-stx-fabric-sys", version = "=0.1.0" }

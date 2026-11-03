@@ -12,7 +12,8 @@ L1  = ["nv-stx-format", "nv-stx-rpc", "nv-stx-kms-proto", "nv-stx-console-proto"
        "nv-stx-dcbor"]   # nv-stx-dcbor: SEAM-02 §3.16b nvstx-dcbor-v1 + COSE_Sign1 (0.17); consumers add [same-layer] edges
 L2  = ["nv-stx-metadata", "nv-stx-encoded-store", "nv-stx-locks", "nv-stx-s3", "nv-stx-transport",
        "nv-stx-topology", "nv-stx-net", "nv-stx-identity", "nv-stx-auth", "nv-stx-kms-client", "nv-stx-admission",
-       "nv-stx-extension-api", "nv-stx-package", "nv-stx-backup", "nv-stx-platform", "nv-stx-provider-sdk"]
+       "nv-stx-extension-api", "nv-stx-package", "nv-stx-backup", "nv-stx-platform", "nv-stx-provider-sdk",
+       "nv-stx-provider-abi"]   # provisional (0.45): the CT-EXT-46 prototype; removed if OD-EXT-03 selects static
 L2n = ["nv-stx-nvidia-sys", "nv-stx-nvidia", "nv-stx-fabric-sys", "nv-stx-fabric"]
 L3  = ["nv-stx-kernel"]
 L4  = ["nv-stx-object-io", "nv-stx-extension", "nv-stx-runtime", "nv-stx-kms-core"]
@@ -30,7 +31,7 @@ T   = ["nv-stx-testkit", "nv-stx-alloc-count", "xtask", "nv-stx-scenarios"]
 
 [conditional]             # catalogued crates that exist only when their open decision selects them (SEAM-01 §3.1)
 "nv-stx-secret-mem"   = { layer = "L1", decision = "SEAM-15 OD-KEY-07 (b)" }
-"nv-stx-provider-abi" = { layer = "L2", decision = "SEAM-01 OD-WS-04 / SEAM-16 OD-EXT-03 (cdylib)" }
+# (0.45) nv-stx-provider-abi moved to [layers] L2 as a provisional crate (SEAM-01 OD-WS-04 / SEAM-16 OD-EXT-03 open)
 
 [same-layer]              # complete allowlist [from, to]; check-layers rejects any other edge and any cycle
 L0 = [["nv-stx-types", "nv-stx-errors"]]

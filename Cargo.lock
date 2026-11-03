@@ -2275,8 +2275,10 @@ dependencies = [
  "libc",
  "nv-stx-alloc-count",
  "nv-stx-extension-api",
+ "nv-stx-package",
  "nv-stx-plugin-sdk",
  "nv-stx-plugin-sdk-rt",
+ "nv-stx-provider-abi",
  "nv-stx-types",
  "prost 0.14.4",
  "rustix",
@@ -2577,6 +2579,10 @@ version = "0.1.0"
 dependencies = [
  "prost 0.14.4",
 ]
+
+[[package]]
+name = "nv-stx-provider-abi"
+version = "0.1.0"
 
 [[package]]
 name = "nv-stx-provider-sdk"

@@ -9,6 +9,10 @@ publish.workspace = true
 [features]
 gate = []
 full = ["gate"]
+# Provisional (SEAM-16 0.19, SEAM-01 0.45; WP-M0-15 F46): the `providers::cabi` loader of the provider C ABI v1 for
+# the CT-EXT-46 cdylib-vs-static prototype. No service enables it, and check-layers refuses an artifact that does
+# (CT-EXT-95), because OD-WS-04 / OD-EXT-03 are not decided.
+cabi-prototype = ["dep:nv-stx-provider-abi", "dep:nv-stx-package"]
 
 [dependencies]
 nv-stx-extension-api = { workspace = true }
@@ -19,6 +23,25 @@ prost = { workspace = true }
 # for SO_PASSCRED/SCM_CREDENTIALS, pidfd, waitid, rlimits and prctl (rustix; no new crate).
 libc = { workspace = true }
 rustix = { workspace = true, features = ["net", "process", "thread", "event", "stdio"] }
+# `cabi-prototype` only: the provider C ABI mirrors, and the SHA-256 of a provider library checked before dlopen
+nv-stx-provider-abi = { workspace = true, optional = true }
+nv-stx-package = { workspace = true, optional = true }
+
+# The CT-EXT-93/94 fixture providers, built as cdylib examples only with `cabi-prototype` (test tooling, never
+# packaged): an XOR transform with a panic and a hang op, and one whose table sets an unknown required flag.
+[[example]]
+name = "cabi_fixture"
+crate-type = ["cdylib"]
+required-features = ["cabi-prototype"]
+
+[[example]]
+name = "cabi_fixture_bad"
+crate-type = ["cdylib"]
+required-features = ["cabi-prototype"]
+
+[[test]]
+name = "ct_ext_93_cabi_module"
+required-features = ["cabi-prototype"]
 
 # Tests only: the real SDK worker loop on the other end of a real SOCK_SEQPACKET pair (rustix `net` builds the pair
 # safely). Dev edges are outside the layering rules, and nothing here reaches a release graph.
@@ -39,6 +62,6 @@ seams-consumed = ["SEAM-02", "SEAM-05", "SEAM-09", "SEAM-14", "SEAM-18", "SEAM-1
 layer          = "engine"
 role           = "library"
 unsafe-policy  = "restricted"
-unsafe-modules = ["sandbox::spawn"]
+unsafe-modules = ["sandbox::spawn", "providers::cabi"]
 targets        = ["card"]
 owner          = "framework"
