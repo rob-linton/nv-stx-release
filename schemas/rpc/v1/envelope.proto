@@ -89,8 +89,8 @@ message HelloAck {
 }
 
 // HELLO_FINISH (0x03, stream 0; 0.9, §3.6 rule 15), sent by the initiator after it has verified the HELLO_ACK: its
-// SEAM-13 §3.14 proof (signer_side 1) over the same transcript_v1 the acceptor signed. The acceptor is Ready only after
-// it verifies this.
+// SEAM-13 §3.14 proof over transcript_v1 with signer_side 1: the fields the acceptor signed, with its own side as the
+// domain separator, so never the acceptor's bytes. The acceptor is Ready only after it verifies this.
 message HelloFinish {
   bytes channel_binding_proof = 1;            // DER ECDSA-P256-SHA256, 1-72 bytes
 }

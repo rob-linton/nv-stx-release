@@ -582,8 +582,10 @@ Rules:
       `cap_key_share`s, and each side verifies the other's proof. The initiator sends HELLO first, so it can sign only
       once it has the HELLO_ACK.
     - **Order, on both transports** (one proof construction for both, SEAM-13): HELLO (the initiator's, no proof) →
-      HELLO_ACK (the acceptor's proof, `signer_side` 2) → HELLO_FINISH (the initiator's proof, `signer_side` 1, over
-      the identical `transcript_v1` bytes).
+      HELLO_ACK (the acceptor's proof, `signer_side` 2) → HELLO_FINISH (the initiator's proof, `signer_side` 1).
+      Both proofs cover the same `transcript_v1` fields, but not the same bytes. `signer_side` is the domain
+      separator, so each verifier rebuilds the transcript with the signer's side, and a proof made over the other
+      side's transcript never verifies (nv-stx7's review of #550, B1).
     - **The acceptor** verifies HELLO_FINISH before it reads the next frame, and enters `Ready` only then. Until then it
       accepts no capability and processes no REQUEST. A missing, empty, oversized or invalid proof closes the session
       with `ID_KEY_POSSESSION_FAILED` (SEAM-13); a malformed body is `PROTOCOL_VIOLATION`.
