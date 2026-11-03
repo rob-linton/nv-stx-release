@@ -590,6 +590,112 @@ print(json.dumps(out))"
     std::fs::remove_dir_all(d).unwrap();
 }
 
+/// The bed procedure's D9-1b inputs (#576): the decision is minted per session for that session's
+/// `storage-service.crt`. A recording transport, and a fake `bed-admission-fixtures` that records its argv.
+/// - **PRESERVE:** with `nvstx_admission_tool`, the tool's `--decision` names this session's
+///   `<run_dir>/pki/storage-service.crt`, its trust domain is `dev-<16 of [a-z0-9]>` and its cluster 32 hex; arm.env
+///   carries the two admission files as storage-host paths and the topology; both files are put and chmod 600.
+///   Without the key no tool runs and arm.env carries none of them.
+/// - **DENY:** a static `nvstx_meta.admission` block is refused (NoData, no launcher run); a failing tool makes the
+///   arm NoData naming its stderr, and no launcher runs.
+#[test]
+fn the_bed_mints_the_d9_1b_decision_per_session() {
+    let d = scratch("d91b");
+    let r = py(&format!(
+        "import os\nimport t1_bed, t1_bed_run\nd = {d:?}\n\
+class T:\n    def __init__(self): self.calls = []; self.puts = []\n    def run(self, h, argv, timeout=0, env=None):\n        self.calls.append(argv); return 0, '', ''\n    def put(self, h, src, dst): self.puts.append(dst)\n    def get(self, *a): pass\n\
+os.makedirs(os.path.join(d, 'pki'))\n\
+for n, body in (('pki/ca.crt', 'CA\\n'), ('pki/storage-service.crt', 'C'), ('meta-ca.crt', 'M\\n'), ('meta.crt', 'm'), ('meta.key', 'k'), ('lb', 'x'), ('st', 'y')):\n    open(os.path.join(d, n), 'w').write(body)\n\
+tool = os.path.join(d, 'fake-tool')\n\
+open(tool, 'w').write('#!/bin/sh\\nprintf \"%s\\\\n\" \"$@\" > \"$FAKE_ARGV\"\\n[ -n \"$FAKE_FAIL\" ] && {{ echo \"bed-admission-fixtures: refused\" >&2; exit 1; }}\\nexit 0\\n')\n\
+os.chmod(tool, 0o755)\n\
+os.environ['FAKE_ARGV'] = os.path.join(d, 'argv')\n\
+meta = {{'pd_endpoints': ['127.0.0.1:2379'], 'ca': os.path.join(d, 'meta-ca.crt'), 'cert': os.path.join(d, 'meta.crt'), 'key': os.path.join(d, 'meta.key')}}\n\
+base = {{'hosts': {{'storage': {{'alias': 'l'}}, 'client': {{'alias': 'l'}}}}, 'outbox': os.path.join(d, 'ob'), 'run_dir': d, \
+'remote_dir': os.path.join(d, 'rem'), 'bindir': d, 'profile': 'rehearsal', 'arms': ['nvstx'], 'drives': ['/x/d1'], \
+'nvstx_launcher': '/opt/nvstx-launcher.sh', 'nvstx_binary': os.path.join(d, 'lb'), 'nvstx_storage_binary': os.path.join(d, 'st'), 'nvstx_meta': meta}}\n\
+out = {{}}\n\
+for key, extra, fail in (('with', {{'nvstx_admission_tool': tool}}, False), ('without', {{}}, False), \
+('static', {{'nvstx_meta': dict(meta, admission={{'result': 'x', 'signers': 'y'}})}}, False), ('fail', {{'nvstx_admission_tool': tool}}, True)):\n\
+\x20   if os.path.exists(os.environ['FAKE_ARGV']): os.remove(os.environ['FAKE_ARGV'])\n\
+\x20   if fail: os.environ['FAKE_FAIL'] = '1'\n\
+\x20   else: os.environ.pop('FAKE_FAIL', None)\n\
+\x20   t = T(); s = t1_bed.Session('rehearsal', dict(base, **extra), transport=t); r = t1_bed_run.Run(s)\n\
+\x20   r.d9_1b_inputs(os.path.join(d, 'pki'))\n\
+\x20   ok, why = r.arm_start('nvstx')\n\
+\x20   env = open(os.path.join(d, 'nvstx-arm.env')).read() if ok else ''\n\
+\x20   argv = open(os.environ['FAKE_ARGV']).read().split() if os.path.exists(os.environ['FAKE_ARGV']) else []\n\
+\x20   out[key] = {{'ok': ok, 'why': why, 'argv': argv, 'launcher': any('/opt/nvstx-launcher.sh' in a for a in t.calls), \
+'env': [l for l in env.splitlines() if 'ADMISSION' in l or 'TOPOLOGY' in l], 'puts': t.puts, \
+'chmod': [c for c in t.calls if c[:2] == ['chmod', '600']]}}\n\
+print(json.dumps(out))"
+    ));
+    let w = &r["with"];
+    assert_eq!(w["ok"], true, "{r}");
+    let a: Vec<&str> = w["argv"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .map(|x| x.as_str().unwrap())
+        .collect();
+    let arg = |f: &str| a[a.iter().position(|x| *x == f).unwrap() + 1];
+    let pki = d.join("pki").display().to_string();
+    assert_eq!(
+        arg("--decision"),
+        format!("storage:{pki}/storage-service.crt:{pki}/storage-admission.cose")
+    );
+    let td = arg("--trust-domain");
+    assert!(
+        td.len() == 20
+            && td.starts_with("dev-")
+            && td[4..]
+                .bytes()
+                .all(|c| c.is_ascii_digit() || c.is_ascii_lowercase()),
+        "{td}"
+    );
+    let cl = arg("--cluster-id");
+    assert!(
+        cl.len() == 32 && cl.bytes().all(|c| c.is_ascii_hexdigit()),
+        "{cl}"
+    );
+    let rem = d.join("rem/pki").display().to_string();
+    assert_eq!(
+        w["env"],
+        json!([
+            format!("NVSTX_STORAGE_ADMISSION_RESULT={rem}/storage-admission.cose"),
+            format!("NVSTX_STORAGE_ADMISSION_SIGNERS={rem}/signers.cbor"),
+            "NVSTX_STORAGE_TOPOLOGY=bed,bed,storage-0"
+        ])
+    );
+    let puts = w["puts"].to_string();
+    assert!(
+        puts.contains("pki/storage-admission.cose") && puts.contains("pki/signers.cbor"),
+        "{puts}"
+    );
+    let chmod = w["chmod"].to_string();
+    assert!(
+        chmod.contains("pki/storage-admission.cose") && chmod.contains("pki/signers.cbor"),
+        "{chmod}"
+    );
+    let wo = &r["without"];
+    assert_eq!(wo["ok"], true, "{r}");
+    assert_eq!(wo["argv"], json!([]), "no tool without the key: {r}");
+    assert_eq!(wo["env"], json!([]), "{r}");
+    for (case, want) in [
+        ("static", "nvstx_meta.admission is refused"),
+        (
+            "fail",
+            "the admission tool exited 1: bed-admission-fixtures: refused",
+        ),
+    ] {
+        let c = &r[case];
+        assert_eq!(c["ok"], false, "{case}: {r}");
+        assert!(c["why"].as_str().unwrap().contains(want), "{case}: {r}");
+        assert_eq!(c["launcher"], false, "{case}: the launcher ran: {r}");
+    }
+    std::fs::remove_dir_all(d).unwrap();
+}
+
 /// The procedure's writer (`Run.write_outbox`, the code the session calls) produces an outbox the real
 /// `t1_analyse.py` accepts: the consumer test. A MinIO-only Tier 1 with ten windows per configuration, a background
 /// row for each, and warp figures equal to the driver's means; the analysis must score the rows (no NoData from a

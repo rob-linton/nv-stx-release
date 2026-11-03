@@ -369,6 +369,100 @@ fn storage_starts_before_the_lb_and_stops_after_it() {
     assert_ne!(code(&b.run("health", &[])), 0, "health after stop");
 }
 
+/// D9-1b storage (#576) requires `identity.files.admission_result`, `identity.files.admission_signers` and
+/// `topology`; a D9-1a storage refuses them (deny-unknown, 78). The launcher passes them only when arm.env carries all
+/// three optional keys.
+/// - **PRESERVE:** with the three keys, storage's config is exactly the D9-1a tree plus the two admission paths and the
+///   topology labels (and the D9-1a tree alone without them: `storage_starts_before_the_lb_and_stops_after_it`).
+/// - **DENY** (NO DATA, nothing runs): one or two of the three keys; an admission file 0644; an admission file that is
+///   a symlink; a 64-byte topology label; a topology of two labels.
+#[test]
+fn d9_1b_storage_inputs_are_all_or_none_private_and_bounded() {
+    let with = |b: &Bed, keys: &[(&str, String)]| {
+        use std::io::Write;
+        let mut f = std::fs::OpenOptions::new()
+            .append(true)
+            .open(b.rem.join("nvstx/arm.env"))
+            .unwrap();
+        for (k, v) in keys {
+            writeln!(f, "{k}={v}").unwrap();
+        }
+    };
+    let files = |b: &Bed| {
+        for n in ["pki/storage-admission.cose", "pki/signers.cbor"] {
+            std::fs::write(b.root.join(n), "fixture").unwrap();
+            chmod(&b.root.join(n), "600");
+        }
+        let p = |f: &str| b.root.join(f).display().to_string();
+        vec![
+            (
+                "NVSTX_STORAGE_ADMISSION_RESULT",
+                p("pki/storage-admission.cose"),
+            ),
+            ("NVSTX_STORAGE_ADMISSION_SIGNERS", p("pki/signers.cbor")),
+            ("NVSTX_STORAGE_TOPOLOGY", "bed,rack-1,storage-0".to_owned()),
+        ]
+    };
+    // PRESERVE: all three
+    let b = Bed::new("d91b", "127.0.0.1:19449");
+    let keys = files(&b);
+    with(&b, &keys);
+    let o = b.run("start", &[]);
+    assert_eq!(code(&o), 0, "{o:?}");
+    let r = &b.root;
+    let p = |f: &str| r.join(f).display().to_string();
+    assert_eq!(
+        effective_values(&b, &b.rem.join("nvstx/storage-config.json"), "storage"),
+        serde_json::json!({
+            "pools": [p("d1"), p("d2")],
+            "metadata": {"pd_endpoints": [PD]},
+            "runtime_dir": b.rem.join("nvstx/run").display().to_string(),
+            "identity": {"files": {"service_cert_chain": p("pki/st-svc-cert.pem"),
+                                   "service_key": p("pki/st-svc-key.pem"), "trust_bundle": p("pki/st-trust.pem"),
+                                   "metadata_cert_chain": p("pki/meta-cert.pem"),
+                                   "metadata_key": p("pki/meta-key.pem"),
+                                   "admission_result": p("pki/storage-admission.cose"),
+                                   "admission_signers": p("pki/signers.cbor")}},
+            "topology": {"site": "bed", "rack": "rack-1", "server": "storage-0"}
+        })
+    );
+    drop(b);
+    // DENY: each malformed input is NO DATA and nothing runs
+    let long = "x".repeat(64);
+    for (what, reason) in [
+        ("one key", "all or none"),
+        ("two keys", "all or none"),
+        ("0644 file", "admission-file-not-0600"),
+        ("symlink", "admission-file-not-0600"),
+        ("64-byte label", "topology label"),
+        ("two labels", "site,rack,server"),
+    ] {
+        let b = Bed::new("d91b-deny", "127.0.0.1:19449");
+        let mut keys = files(&b);
+        match what {
+            "one key" => keys.truncate(1),
+            "two keys" => keys.truncate(2),
+            "0644 file" => chmod(&b.root.join("pki/signers.cbor"), "644"),
+            "symlink" => {
+                let link = b.root.join("pki/link.cose");
+                std::os::unix::fs::symlink(b.root.join("pki/storage-admission.cose"), &link)
+                    .unwrap();
+                keys[0].1 = link.display().to_string();
+            }
+            "64-byte label" => keys[2].1 = format!("bed,{long},storage-0"),
+            _ => keys[2].1 = "bed,storage-0".to_owned(),
+        }
+        with(&b, &keys);
+        let o = b.run("start", &[]);
+        assert_eq!(code(&o), 3, "{what}: {o:?}");
+        assert!(
+            String::from_utf8_lossy(&o.stderr).contains(reason),
+            "{what}: {o:?}"
+        );
+        assert!(b.order().is_empty(), "{what}: a binary ran");
+    }
+}
+
 #[test]
 fn the_launcher_refuses_a_wildcard_or_public_listen_and_starts_nothing() {
     for listen in ["0.0.0.0:9443", "8.8.8.8:9443", "*:9443", "[::]:9443"] {

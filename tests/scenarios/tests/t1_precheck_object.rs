@@ -499,6 +499,107 @@ print(json.dumps(res))
     std::fs::remove_dir_all(&d).unwrap();
 }
 
+/// D9-1b (#576): with `nvstx_admission_tool`, ScratchArm runs nv-stx7's `bed-admission-fixtures` (here a fake that
+/// records its argv and writes its outputs) and passes the three D9-1b inputs in arm.env.
+/// - **PRESERVE:** the tool gets this run's trust domain, the cluster hex whose SEAM-02 text is the storage leaf's SAN
+///   `cl_`, the storage service leaf for the decision and a numeric `--now-ms`; arm.env carries the admission files and
+///   the topology `bed,bed,storage-0`. Without the key, arm.env carries none of them and no tool runs.
+/// - **DENY:** a tool that fails is a red reason naming its exit code and stderr, and the scratch is removed.
+#[test]
+fn scratch_arm_passes_the_d9_1b_inputs_from_the_admission_tool() {
+    need("openssl");
+    let d = scratch("adm");
+    let out = py(&format!(
+        r##"
+import json, os, re, subprocess, t1_bed, local_meta
+D = {d:?}
+tool = os.path.join(D, "fake-tool")
+open(tool, "w").write('''#!/usr/bin/env python3
+import json, os, sys
+a = sys.argv[1:]
+open(os.environ["FAKE_ARGV"], "w").write(json.dumps(a))
+if os.environ.get("FAKE_FAIL"):
+    sys.stderr.write("bed-admission-fixtures: the member key is unreadable\\n"); sys.exit(1)
+for flag in ("--signers-out",):
+    open(a[a.index(flag) + 1], "w").write("signers")
+dec = a[a.index("--decision") + 1].split(":")
+open(dec[2], "w").write("decision")
+''')
+os.chmod(tool, 0o755)
+for b in ("lb", "st"):
+    open(os.path.join(D, b), "w").write(b)
+launcher = os.path.join(t1_bed.T1, "nvstx", "nvstx-launcher.sh")
+os.environ["FAKE_ARGV"] = os.path.join(D, "argv.json")
+res = {{}}
+for case, cfg in (("with", {{"nvstx_launcher": launcher, "nvstx_admission_tool": tool}}),
+                  ("without", {{"nvstx_launcher": launcher}})):
+    if os.path.exists(os.environ["FAKE_ARGV"]):
+        os.remove(os.environ["FAKE_ARGV"])
+    with t1_bed.ScratchArm(cfg, os.path.join(D, "lb"), os.path.join(D, "st"), 10, "t1-adm-") as arm:
+        env = dict(l.split("=", 1) for l in open(os.path.join(arm.rem, "nvstx", "arm.env")).read().splitlines())
+        san = subprocess.run(["openssl", "x509", "-in", os.path.join(arm.pki, "st-svc.crt"), "-noout", "-ext",
+                              "subjectAltName"], capture_output=True, text=True).stdout
+        ran = os.path.exists(os.environ["FAKE_ARGV"])
+        a = json.load(open(os.environ["FAKE_ARGV"])) if ran else []
+        res[case] = {{"ran": ran, "argv": a, "env": {{k: v for k, v in env.items() if "ADMISSION" in k or "TOPOLOGY" in k}},
+                      "san_cluster": re.search(r"/(cl_[0-9a-z]{{26}})/", san).group(1),
+                      "td": arm.ident["trust_domain"], "pki": arm.pki,
+                      "cluster_text": local_meta.typed_id("cl", bytes.fromhex(a[a.index("--cluster-id") + 1])) if ran else None}}
+os.environ["FAKE_FAIL"] = "1"
+before = set(os.listdir(os.environ.get("TMPDIR", "/tmp")))
+try:
+    t1_bed.ScratchArm({{"nvstx_launcher": launcher, "nvstx_admission_tool": tool}}, os.path.join(D, "lb"),
+                      os.path.join(D, "st"), 10, "t1-adm-fail-").__enter__()
+    res["fail"] = "entered"
+except t1_bed.LocalRowError as e:
+    res["fail"] = str(e)
+res["fail_left"] = [n for n in set(os.listdir(os.environ.get("TMPDIR", "/tmp"))) - before if n.startswith("t1-adm-fail-")]
+print(json.dumps(res))
+"##
+    ));
+    let r: Value = serde_json::from_str(&out).unwrap();
+    let w = &r["with"];
+    assert_eq!(w["ran"], true, "{r}");
+    let a: Vec<&str> = w["argv"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .map(|x| x.as_str().unwrap())
+        .collect();
+    let arg = |f: &str| a[a.iter().position(|x| *x == f).unwrap() + 1];
+    assert_eq!(arg("--trust-domain"), w["td"].as_str().unwrap());
+    assert_eq!(
+        w["cluster_text"], w["san_cluster"],
+        "the decision's cluster is the SAN's: {r}"
+    );
+    let pki = w["pki"].as_str().unwrap();
+    assert_eq!(
+        arg("--decision"),
+        format!("storage:{pki}/st-svc.crt:{pki}/storage-admission.cose")
+    );
+    assert!(arg("--now-ms").parse::<u64>().is_ok(), "{r}");
+    assert_eq!(
+        w["env"],
+        json!({"NVSTX_STORAGE_ADMISSION_RESULT": format!("{pki}/storage-admission.cose"),
+               "NVSTX_STORAGE_ADMISSION_SIGNERS": format!("{pki}/signers.cbor"),
+               "NVSTX_STORAGE_TOPOLOGY": "bed,bed,storage-0"})
+    );
+    assert_eq!(r["without"]["ran"], false, "{r}");
+    assert_eq!(r["without"]["env"], json!({}), "{r}");
+    assert!(
+        r["fail"].as_str().unwrap().contains(
+            "the admission tool exited 1: bed-admission-fixtures: the member key is unreadable"
+        ),
+        "{r}"
+    );
+    assert_eq!(
+        r["fail_left"],
+        json!([]),
+        "a failed build left its scratch: {r}"
+    );
+    std::fs::remove_dir_all(&d).unwrap();
+}
+
 /// local_meta's own refusals and life, with fakes (no network, no real PD/TiKV on the builder):
 /// - `ensure_binaries` (a `fetch=` fake): a tarball that is not the pin, and a binary inside a pinned-looking tarball
 ///   that is not the binary pin, are refused and removed (the cache is left empty); the pinned bytes are accepted,
