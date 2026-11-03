@@ -273,6 +273,19 @@ fn kill_list_only_lets_the_forbidden_worker_run() {
 }
 
 #[test]
+fn ct_ext_54_control_kill_list_only_lets_the_listen_worker_serve() {
+    // control for CT-EXT-54's DENY half: the `listen` worker's `TcpListener::bind` (socket, bind, listen) is not on
+    // the kill list, so without the allowlist's default KILL the worker goes on to serve the whole exercise
+    assert_eq!(
+        run_worker(worker_plan(None, "listen"), exercise),
+        Run {
+            outcomes: Some(exercise_ok()),
+            exit: WorkerExit::Exited(0)
+        }
+    );
+}
+
+#[test]
 fn kill_list_only_panic_aborts() {
     // control for the panic test: a panicking hook ends the worker through the SDK's abort hook
     let run = run_worker(worker_plan(None, "panic"), one_put);
@@ -305,6 +318,21 @@ mod derived {
         // before its HELLO; `kill_list_only_lets_the_forbidden_worker_run` is the control
         assert_eq!(
             run_worker(worker_plan(Some(WORKER_ALLOW), "forbidden"), exercise),
+            Run {
+                outcomes: None,
+                exit: WorkerExit::Signaled(libc::SIGSYS)
+            }
+        );
+    }
+
+    #[test]
+    fn ct_ext_54_a_plugin_cannot_open_a_listener() {
+        // CT-EXT-54, EXT half (INV-EXT-50: no plugin opens a listener). DENY: under the production program a worker
+        // that tries to open a TCP listener is killed at `socket`, before its HELLO, and serves nothing. PRESERVE is
+        // `allowlist_runs_the_real_sdk_worker`, and `ct_ext_54_control_kill_list_only_lets_the_listen_worker_serve` is
+        // the control (the kill is the allowlist's doing)
+        assert_eq!(
+            run_worker(worker_plan(Some(WORKER_ALLOW), "listen"), exercise),
             Run {
                 outcomes: None,
                 exit: WorkerExit::Signaled(libc::SIGSYS)
