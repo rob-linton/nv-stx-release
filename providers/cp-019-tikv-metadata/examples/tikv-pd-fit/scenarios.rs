@@ -156,7 +156,7 @@ fn version(g: &InternalGenerationId, seq: u64, commit: &[u8; 16]) -> ObjectVersi
         }),
         policy_generation: 4,
         owner_principal: vec![6; 16],
-        protection: vec![0xA5; 4], // test filler for SEAM-06's bytes, never decoded by MD
+        provider_attachment: vec![], // R5 (SEAM-03 0.20): absent, no versioning/lock provider bound
         ..Default::default()
     }
 }

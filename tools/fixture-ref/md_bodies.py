@@ -1,5 +1,5 @@
 #!/usr/bin/env python3
-"""Independent reference for SEAM-03 §3.6.11 (0.9): the six publication body schemas v1.
+"""Independent reference for SEAM-03 §3.6.11 (0.9; R5 rewritten in 0.20): the six publication body schemas v1.
 
 Lays the protobuf wire bytes by hand (varint, zig-zag-free int64 as two's-complement varint, length-delimited fields,
 proto3 defaults omitted, fields in tag order). It imports no protobuf library and never calls the Rust codec, so a
@@ -9,10 +9,17 @@ defect in either side shows up as a golden mismatch.
     python3 -I tools/fixture-ref/md_bodies.py --check   fail if a committed fixture differs
 
 Positive fixtures (`expect: ok`) must decode in the Rust mirror to the values listed here and re-encode byte for byte.
-Negatives (`expect: MD_VALUE_MALFORMED`) break one §3.6.11 rule each (the `why` line names it). The protection bytes
-are test filler: MD carries SEAM-06's encoding verbatim and never decodes it (R5), so any non-empty bytes stand in.
+Negatives (`expect: MD_VALUE_MALFORMED`) break one §3.6.11 rule each (the `why` line names it).
+
+R5 (SEAM-03 0.20): ObjectVersion field 64, `provider_attachment`, is either absent (empty bytes, omitted per proto3:
+the zero-plugin state) or exactly the DM-CBE of one SEAM-02 §3.13d `ProviderAttachment`. This script writes that
+DM-CBE itself from the SEAM-02 §3.16 text (struct code 0x0203 and version 1 as big-endian u16s, `ProviderRef` as
+package 16 + release 16 + release_digest 32, `schema` u16 non-zero, `bytes` as a 2-byte big-endian length then
+1..=1,024 bytes; at most 1,096 bytes in all). MD decodes only that structure and never interprets `bytes`, so the
+payloads here are test filler; anything that is not exactly one well-formed attachment is MD_VALUE_MALFORMED.
 """
 import os
+import struct
 import sys
 
 ROOT = os.path.dirname(os.path.dirname(os.path.dirname(os.path.abspath(__file__))))
@@ -92,7 +99,33 @@ def version(v):
             + f_rep_msg(12, meta(v.get("user", []))) + f_msg(13, manifest_root(v.get("manifest")))
             + f_msg(14, rep) + f_varint(15, v.get("policy", 0)) + f_varint(16, v.get("pipeline", 0))
             + f_varint(17, v.get("placement", 0)) + f_varint(18, v.get("bindings", 0))
-            + f_bytes(19, v.get("owner", b"")) + f_bytes(64, v.get("protection", b"")))
+            + f_bytes(19, v.get("owner", b"")) + f_bytes(64, v.get("attachment", b"")))
+
+
+# ---- SEAM-02 §3.13d ProviderAttachment, DM-CBE/1 (§3.16), written out ----
+
+ATTACHMENT_STRUCT_CODE, ATTACHMENT_VERSION = 0x0203, 1  # §3.16a registry row, version 1
+ATTACHMENT_BYTES_MAX, ATTACHMENT_CBE_MAX = 1024, 1096  # PROVIDER_ATTACHMENT_BYTES_MAX / _CBE_MAX
+
+
+def provider_ref(package, release, release_digest):
+    """`ProviderRef`: package 16, release 16, release_digest 32; embedded, no struct header."""
+    assert (len(package), len(release), len(release_digest)) == (16, 16, 32)
+    return package + release + release_digest
+
+
+def provider_attachment(provider, schema, payload, code=ATTACHMENT_STRUCT_CODE, ver=ATTACHMENT_VERSION):
+    """Struct header (code u16, version u16), `provider` (64), `schema` u16, `bytes` (u16 length + bytes), all BE.
+
+    `code`, `ver`, `schema` and the payload length are not checked, so the negatives can be laid with this writer."""
+    assert len(provider) == 64
+    return struct.pack(">HH", code, ver) + provider + struct.pack(">HH", schema, len(payload)) + payload
+
+
+PROVIDER = provider_ref(bytes(15) + b"\x01", bytes(15) + b"\x02", bytes([0x5A] * 32))
+ATT_SMALL = provider_attachment(PROVIDER, 7, bytes([0xA5] * 16))
+ATT_MAX = provider_attachment(PROVIDER, 0xFFFF, bytes(i % 251 for i in range(ATTACHMENT_BYTES_MAX)))
+assert len(ATT_SMALL) == 4 + 64 + 2 + 2 + 16 and len(ATT_MAX) == ATTACHMENT_CBE_MAX
 
 
 def order(o):
@@ -130,13 +163,13 @@ HEAD_NONE = {"last_seq": 8, "rev": 11, "commit": COMMIT}
 VER_OBJECT = {"gen": G1, "seq": 7, "public": 2, "kind": 1, "commit": COMMIT, "at": T0, "len": 1048576,
               "etag": b'"abc"', "checksums": [(1, 1, bytes([0x6A] * 4))], "ctype": b"image/jpeg",
               "user": [(b"color", b"blue")], "manifest": MAN, "repr": REPR, "policy": 3, "pipeline": 1,
-              "placement": 2, "owner": OWNER, "protection": bytes([0xA5] * 4)}
+              "placement": 2, "owner": OWNER}  # no "attachment": field 64 absent, the zero-plugin case (R5)
 VER_DM = {"gen": G1, "seq": 8, "public": 2, "kind": 2, "commit": COMMIT, "at": T0, "repr": REPR, "policy": 3,
-          "owner": OWNER, "protection": bytes([0xA6] * 2)}
+          "owner": OWNER}  # field 64 absent (R5)
 VER_BOUNDS = dict(VER_OBJECT, etag=bytes([0x45] * 64), ctype=bytes([0x74] * 1024),
                   checksums=[(i + 1, 2, bytes([0x40 + i] * 64)) for i in range(8)],
                   user=[(bytes([0x6B] * 16), bytes([0x76] * 2032))], sys=[(b"x-sys", bytes([0x73] * 2043))],
-                  protection=bytes([0xA7] * 1024))
+                  attachment=ATT_MAX)  # 1,096 B, the R5 maximum
 ORDER = {"gen": G1, "kind": 1}
 MARKER = {"commit": COMMIT, "outcome": 1, "bucket": BUCKET, "key": b"photos/a\x00b.jpg", "gen": G1,
           "expires": T0 + 7 * 86400 * 10**9}
@@ -154,6 +187,11 @@ def drop(base, k):
     return x
 
 
+def with_att(attachment):
+    """VER_OBJECT with field 64 set to `attachment` (DM-CBE bytes, or filler for a negative)."""
+    return version(d(VER_OBJECT, attachment=attachment))
+
+
 OK = {
     "object-head-object": ("ObjectHead", head(HEAD_OBJECT)),
     "object-head-delete-marker": ("ObjectHead", head(HEAD_DM)),
@@ -161,6 +199,10 @@ OK = {
     "object-version-object": ("ObjectVersion", version(VER_OBJECT)),
     "object-version-delete-marker": ("ObjectVersion", version(VER_DM)),
     "object-version-at-bounds": ("ObjectVersion", version(VER_BOUNDS)),
+    "object-version-with-attachment": ("ObjectVersion", with_att(ATT_SMALL)),
+    # The pre-0.20 name is kept; since 0.20 an absent field 64 is accepted (R5), and this body equals
+    # object-version-object, whose field 64 is absent too.
+    "version-protection-absent": ("ObjectVersion", version(VER_OBJECT)),
     "object-version-order": ("ObjectVersionOrder", order(ORDER)),
     "publication-marker-committed": ("PublicationMarker", marker(MARKER)),
     "publication-marker-abandoned": ("PublicationMarker", marker(d(MARKER, outcome=2))),
@@ -179,9 +221,26 @@ BAD = {
     "head-etag-65": ("ObjectHead", head(d(HEAD_OBJECT, summary=d(HEAD_OBJECT["summary"], etag=bytes(65)))),
                      "R3 etag above 64 B"),
     "head-truncated": ("ObjectHead", head(HEAD_OBJECT)[:-1], "wire: truncated"),
-    "version-protection-absent": ("ObjectVersion", version(drop(VER_OBJECT, "protection")), "R5 absent"),
-    "version-protection-1025": ("ObjectVersion", version(d(VER_OBJECT, protection=bytes([0xA5] * 1025))),
-                                "R5 above 1 KiB"),
+    "version-protection-1025": ("ObjectVersion", with_att(bytes([0xA5] * 1025)),
+                                "R5 1,025 bytes of filler are not a ProviderAttachment"),
+    "version-attachment-bad-header": ("ObjectVersion", with_att(bytes([0xA5] * 4)),
+                                      "R5 4 bytes of filler are not a ProviderAttachment (struct code 0xA5A5)"),
+    "version-attachment-schema-0": ("ObjectVersion", with_att(provider_attachment(PROVIDER, 0, bytes([0xA5] * 16))),
+                                    "R5 ProviderAttachment schema 0"),
+    "version-attachment-1097": ("ObjectVersion", with_att(provider_attachment(PROVIDER, 7, bytes([0xA5] * 1025))),
+                                "R5 ProviderAttachment bytes of 1,025 (1,097 B, above 1,096)"),
+    "version-attachment-trailing": ("ObjectVersion", with_att(ATT_SMALL + b"\x00"),
+                                    "R5 trailing byte after the ProviderAttachment"),
+    "version-attachment-empty-payload": ("ObjectVersion",
+                                         with_att(provider_attachment(PROVIDER, 7, b"")),
+                                         "R5 ProviderAttachment with 0 payload bytes (1..=1,024)"),
+    # field 20 is reserved for the core `published_under` and refused until defined (§3.6, 0.20); written in tag
+    # order after field 19 so that the unknown field, not the field order, is what the reader refuses
+    "version-field-20-present": ("ObjectVersion", version(VER_OBJECT) + f_bytes(20, bytes([0x57] * 64)),
+                                 "R5/§3.6 field 20 (published_under) is reserved and refused until defined"),
+    "version-attachment-wrong-code": ("ObjectVersion",
+                                      with_att(provider_attachment(PROVIDER, 7, bytes([0xA5] * 16), code=0x0202)),
+                                      "R5 struct code 0x0202, not ProviderAttachment 0x0203"),
     "version-etag-65": ("ObjectVersion", version(d(VER_OBJECT, etag=bytes([0x45] * 65))), "R3 etag"),
     "version-user-metadata-2049": ("ObjectVersion",
                                    version(d(VER_OBJECT, user=[(bytes([0x6B] * 16), bytes([0x76] * 2033))])),

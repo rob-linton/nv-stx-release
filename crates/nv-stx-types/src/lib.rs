@@ -11,6 +11,7 @@
 
 pub mod action;
 pub mod artifact;
+pub mod attachment;
 pub mod canon;
 pub mod claims;
 pub mod context;
@@ -31,6 +32,7 @@ pub mod version;
 
 pub use action::ActionId;
 pub use artifact::{ArtifactDigest, ArtifactKind};
+pub use attachment::ProviderAttachment;
 pub use canon::{Cbe, StructCode};
 pub use claims::ClaimClass;
 pub use context::{
@@ -53,4 +55,4 @@ pub use topology::{DeploymentRole, HostClass, InstanceRef, ServiceInstanceRef, S
 pub use version::{PublicVersionId, PublicVersionSelector, VersionKind, VersionSeq, VersionToken};
 
 /// Version of the seam document this crate implements (`PLANS/architecture/seams/SEAM-02-domain-model.md`).
-pub const SEAM_VERSION: &str = "0.24";
+pub const SEAM_VERSION: &str = "0.26";

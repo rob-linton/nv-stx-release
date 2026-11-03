@@ -1,4 +1,4 @@
-//! CT-MD-04 body half (SEAM-03 0.9 §3.6.11): the six publication body schemas v1.
+//! CT-MD-04 body half (SEAM-03 0.9 §3.6.11; R5 as of 0.20): the six publication body schemas v1.
 //!
 //! - Golden: `schemas/records/md/fixtures/publication-bodies/v1/` is laid by `tools/fixture-ref/md_bodies.py`, which
 //!   writes the protobuf wire format itself. Every `ok` fixture decodes to the values built here (independently of the
@@ -19,7 +19,9 @@ use nv_stx_metadata::records::publication::{
     ObjectVersionOrder, PolicyStripe, PublicationMarker, Representation, VersionReleaseRow,
     decode_body, decode_object_head, encode_body,
 };
+use nv_stx_types::id::{PackageId, ReleaseId};
 use nv_stx_types::processing::ReleaseState;
+use nv_stx_types::{ArtifactDigest, Cbe, ProviderAttachment, ProviderRef};
 use std::path::PathBuf;
 
 struct Fixture {
@@ -134,8 +136,31 @@ fn version_object() -> ObjectVersion {
         placement_generation: 2,
         binding_set_generation: 0,
         owner_principal: b(0x66, 16),
-        protection: b(0xA5, 4),
+        // R5 (0.20): absent, the zero-plugin state
+        provider_attachment: vec![],
     }
+}
+
+/// The oracle's provider: package `00..01`, release `00..02`, digest 32 x 0x5A.
+fn attachment(schema: u16, payload: Vec<u8>) -> Vec<u8> {
+    let mut package = [0u8; 16];
+    package[15] = 1;
+    let mut release = [0u8; 16];
+    release[15] = 2;
+    let provider = ProviderRef {
+        package: PackageId::from_bytes(package).unwrap(),
+        release: ReleaseId::from_bytes(release).unwrap(),
+        release_digest: ArtifactDigest::from_cbe([0x5A; 32]),
+    };
+    ProviderAttachment::new(provider, schema, payload)
+        .unwrap()
+        .to_cbe_vec()
+}
+
+/// The largest attachment: schema 0xFFFF and 1,024 payload bytes `i % 251`, 1,096 bytes encoded.
+fn attachment_max() -> Vec<u8> {
+    let payload = (0..1024usize).map(|i| (i % 251) as u8).collect();
+    attachment(0xFFFF, payload)
 }
 
 fn marker() -> PublicationMarker {
@@ -208,7 +233,6 @@ fn positive(f: &Fixture) {
                 manifest_root: None,
                 pipeline_generation: 0,
                 placement_generation: 0,
-                protection: b(0xA6, 2),
                 ..version_object()
             },
         ),
@@ -232,10 +256,19 @@ fn positive(f: &Fixture) {
                     name: b"x-sys".to_vec(),
                     value: b(0x73, 2043),
                 }],
-                protection: b(0xA7, 1024),
+                provider_attachment: attachment_max(),
                 ..version_object()
             },
         ),
+        "object-version-with-attachment" => expect_ok(
+            f,
+            &ObjectVersion {
+                provider_attachment: attachment(7, b(0xA5, 16)),
+                ..version_object()
+            },
+        ),
+        // R5 (0.20): an absent field 64 was refused before 0.20 and is the zero-plugin state now
+        "version-protection-absent" => expect_ok(f, &version_object()),
         "object-version-order" => expect_ok(
             f,
             &ObjectVersionOrder {
@@ -295,7 +328,7 @@ fn ct_md_04_publication_bodies_golden() {
     let (ok, bad): (Vec<_>, Vec<_>) = fx.iter().partition(|f| f.ok);
     assert_eq!(
         (ok.len(), bad.len()),
-        (12, 37),
+        (14, 43),
         "fixture set changed: update both sides"
     );
     ok.iter().for_each(|f| positive(f));
@@ -315,12 +348,34 @@ fn ct_md_04_publication_bodies_golden() {
 
 #[test]
 fn writers_are_held_to_the_reader_rules() {
-    // PRESERVE: a valid body encodes.
+    // PRESERVE: a valid body encodes, with field 64 absent and with one attachment of each extreme size.
     assert!(encode_body(&version_object()).is_ok());
+    for att in [attachment(1, vec![0x42]), attachment_max()] {
+        assert!(
+            encode_body(&ObjectVersion {
+                provider_attachment: att,
+                ..version_object()
+            })
+            .is_ok()
+        );
+    }
     // DENY: each body a reader refuses, a writer refuses too.
+    let mut trailing = attachment(7, b(0xA5, 16));
+    trailing.push(0);
+    let mut schema_0 = attachment(7, b(0xA5, 16));
+    schema_0[68..70].copy_from_slice(&[0, 0]);
     let cases: Vec<ObjectVersion> = vec![
+        // R5 (0.20): filler is not an attachment ("no provider" is absence)
         ObjectVersion {
-            protection: vec![],
+            provider_attachment: b(0xA5, 4),
+            ..version_object()
+        },
+        ObjectVersion {
+            provider_attachment: trailing,
+            ..version_object()
+        },
+        ObjectVersion {
+            provider_attachment: schema_0,
             ..version_object()
         },
         ObjectVersion {
