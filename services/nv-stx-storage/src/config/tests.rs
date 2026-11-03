@@ -131,7 +131,7 @@ fn defaults_apply_when_optional_keys_are_absent() {
 fn the_wrong_role_is_refused() {
     // DENY: an lb config is not a storage config (SEAM-19 §3.10 role check)
     let e = parse(&file(values("role"), "lb")).expect_err("refused");
-    assert!(matches!(e, StorageConfigError::Effective(_)), "{e:?}");
+    assert_eq!(e, StorageConfigError::Effective(ConfigError::Role));
     // PRESERVE pair: the same values under the storage role
     assert!(parse(&file(values("role-ok"), ROLE)).is_ok());
 }
@@ -250,10 +250,7 @@ fn unknown_keys_are_refused_at_every_level() {
     for (i, edit) in edits.into_iter().enumerate() {
         let mut v = values(&format!("unknown-{i}"));
         edit(&mut v);
-        assert!(
-            matches!(refused(v), StorageConfigError::Effective(_)),
-            "case {i}"
-        );
+        assert_eq!(refused(v).rule(), "DEP_CONFIG_UNKNOWN_KEY", "case {i}");
     }
     // missing required keys are refused too
     let mut v = values("missing-pools");
@@ -271,7 +268,7 @@ fn a_production_build_refuses_the_file_identity() {
     // an unknown key
     let mut v = values("prod");
     v["identity"] = json!({ "files": { "service_key": "/k" } });
-    assert!(matches!(refused(v), StorageConfigError::Effective(_)));
+    assert_eq!(refused(v).rule(), "DEP_CONFIG_UNKNOWN_KEY");
 }
 
 #[cfg(feature = "bed-file-identity")]
@@ -318,7 +315,49 @@ fn the_bed_build_takes_paths_and_checks_the_key_files() {
     // DENY: the bed build has no S3 credential source (D9-1a plan Q1)
     let mut v = values("bed-cred");
     v["identity"]["files"]["credential_fixture"] = json!("/etc/nvstx-bed/cred");
-    assert!(matches!(refused(v), StorageConfigError::Effective(_)));
+    assert_eq!(refused(v).rule(), "DEP_CONFIG_UNKNOWN_KEY");
+    // DENY: a 0600 key owned by another uid. The oracle file is the host's root-owned 0600 SSH host key (the lb's
+    // twin uses the same one); the harness must be a non-root user on a host that has it, or the run is NO DATA
+    // (never a silent pass).
+    let foreign = "/etc/ssh/ssh_host_ed25519_key";
+    {
+        use std::os::unix::fs::MetadataExt;
+        let me = std::fs::metadata("/proc/self").expect("proc").uid();
+        let md = std::fs::symlink_metadata(foreign)
+            .unwrap_or_else(|_| panic!("harness: NO DATA, {foreign} is absent"));
+        assert!(
+            me != 0 && md.uid() != me && md.mode() & 0o077 == 0,
+            "harness: NO DATA, needs a non-root test user and a foreign 0600 {foreign}"
+        );
+    }
+    let mut v = values("bed-foreign");
+    v["identity"]["files"]["metadata_key"] = json!(foreign);
+    assert_eq!(
+        refused(v),
+        StorageConfigError::Field {
+            key: "identity.files.metadata_key",
+            rule: "must be owned by storage's uid"
+        }
+    );
+    // DENY: a symlink to a 0600 key of this uid (no indirection to a file another user controls)
+    let d = scratch("bed-symlink");
+    let target = key_file(&d, "real.key", 0o600);
+    let link = d.join("link.key");
+    let _ = std::fs::remove_file(&link);
+    std::os::unix::fs::symlink(&target, &link).expect("symlink");
+    let mut v = values("bed-symlink-v");
+    v["identity"]["files"]["service_key"] = json!(link.to_str().expect("utf-8"));
+    assert_eq!(
+        refused(v),
+        StorageConfigError::Field {
+            key: "identity.files.service_key",
+            rule: "must be a regular file (no symlink)"
+        }
+    );
+    // PRESERVE pair of the symlink case: the link's own target is accepted
+    let mut v = values("bed-symlink-ok");
+    v["identity"]["files"]["service_key"] = json!(target);
+    assert!(parse(&file(v, ROLE)).is_ok());
 }
 
 #[test]
