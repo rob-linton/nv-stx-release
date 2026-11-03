@@ -198,7 +198,7 @@ fn fixture(name: &str) -> Result<PathBuf, String> {
 
 /// Loads a fixture the way a host admits one: the digest is the file's own sha256. Returns the module and that
 /// digest in hex.
-fn load(name: &str) -> Result<(CAbiModule, String), String> {
+fn load(name: &str, family: &str) -> Result<(CAbiModule, String), String> {
     let so = fixture(name)?;
     let bytes = std::fs::read(&so).map_err(|e| format!("{}: {e}", so.display()))?;
     let d = digest(&SHA256, &bytes);
@@ -206,7 +206,7 @@ fn load(name: &str) -> Result<(CAbiModule, String), String> {
     admitted.copy_from_slice(d.as_ref());
     let file = File::open(&so).map_err(|e| format!("{}: {e}", so.display()))?;
     let module =
-        CAbiModule::load(&file, &admitted, &[]).map_err(|e| format!("load {name}: {e}"))?;
+        CAbiModule::load(&file, &admitted, family, &[]).map_err(|e| format!("load {name}: {e}"))?;
     let hex = admitted.iter().fold(String::new(), |mut s, b| {
         let _ = write!(s, "{b:02x}");
         s
@@ -413,7 +413,8 @@ fn cell<P: CAbiProvider>(
         spin: None,
     };
     let fixture_name = format!("cabi_fixture_{prov}");
-    let (mut module, sha) = match load(&fixture_name) {
+    // the admitted family is the provider's own: the loader refuses a table that declares another (SEAM-16 §3.19.4)
+    let (mut module, sha) = match load(&fixture_name, P::FAMILY) {
         Ok(v) => v,
         Err(e) => return fail(vec![e]),
     };
@@ -460,7 +461,8 @@ fn cell<P: CAbiProvider>(
         if keep {
             ts.push(t);
         }
-        // copy: what run_batch does around the call
+        // copy: what run_batch does around the call, in its order: inputs copied into fresh staging, zeroed staged
+        // outputs allocated, outputs copied back, and both staging sets freed before it returns (inside the timing)
         let t0 = Instant::now();
         let staged_in: Vec<Vec<u8>> = inputs.iter().map(|s| s.to_vec()).collect();
         let staged_out: Vec<Vec<u8>> = outs_c.iter().map(|s| vec![0u8; s.len()]).collect();
@@ -468,8 +470,9 @@ fn cell<P: CAbiProvider>(
         for (d, s) in outs_c.iter_mut().zip(&staged_out) {
             d.copy_from_slice(s);
         }
-        let t = per(t0);
         drop(staged_in);
+        drop(staged_out);
+        let t = per(t0);
         if keep {
             tc.push(t);
         }
@@ -568,6 +571,7 @@ fn cell<P: CAbiProvider>(
         let _ = write!(
             j,
             ",\"ratio_cdylib_vs_static\":{{\"p50\":{:.5},\"ci\":[{:.5},{:.5}]{}}},\
+             \"ratio_call_only\":{{\"p50\":{:.5},\"ci\":[{:.5},{:.5}],\"note\":\"(cdylib - copy - static) / static: the prototype's staging copies removed\"}},\
              \"mb_per_s\":{{\"static\":{:.1},\"cdylib\":{:.1}}}",
             der.ratio,
             der.ratio_ci.0,
@@ -579,6 +583,9 @@ fn cell<P: CAbiProvider>(
             } else {
                 String::new()
             },
+            der.call_ratio,
+            der.call_ratio_ci.0,
+            der.call_ratio_ci.1,
             mbps(s.p50),
             mbps(d.p50),
         );

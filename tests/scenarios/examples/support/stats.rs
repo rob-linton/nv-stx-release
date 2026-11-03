@@ -129,12 +129,16 @@ fn resampled_p50(v: &[f64], rng: &mut XorShift, buf: &mut Vec<f64>) -> f64 {
 /// The derived statistics of one configuration, each with a 95 % bootstrap CI of the statistic itself (each arm
 /// resampled, the statistic recomputed per resample), never by adding or subtracting the arms' CIs:
 /// - `call = p50(cdylib) − p50(static) − p50(copy)`, a difference of percentiles, not a percentile of the overhead;
-/// - `ratio = (p50(cdylib) − p50(static)) / p50(static)`, the M7 / SEAM-16 §3.19.3 overhead.
+/// - `ratio = (p50(cdylib) − p50(static)) / p50(static)`, the M7 / SEAM-16 §3.19.3 overhead;
+/// - `call_ratio = call / p50(static)`, the same overhead without the prototype loader's staging copies (a loader that
+///   lends the caller's buffers would not make them).
 pub(crate) struct Derived {
     pub(crate) call: f64,
     pub(crate) call_ci: (f64, f64),
     pub(crate) ratio: f64,
     pub(crate) ratio_ci: (f64, f64),
+    pub(crate) call_ratio: f64,
+    pub(crate) call_ratio_ci: (f64, f64),
 }
 
 pub(crate) fn derived(
@@ -156,26 +160,37 @@ pub(crate) fn derived(
             call_ci: (f64::NAN, f64::NAN),
             ratio: f64::NAN,
             ratio_ci: (f64::NAN, f64::NAN),
+            call_ratio: f64::NAN,
+            call_ratio_ci: (f64::NAN, f64::NAN),
         };
     }
+    let over = |num: f64, den: f64| if den > 0.0 { num / den } else { f64::NAN };
     let mut rng = XorShift::new(seed);
     let mut buf = Vec::new();
     let mut calls = Vec::with_capacity(resamples);
     let mut ratios = Vec::with_capacity(resamples);
+    let mut call_ratios = Vec::with_capacity(resamples);
     for _ in 0..resamples {
         let rs = resampled_p50(stat, &mut rng, &mut buf);
         let rc = resampled_p50(copy, &mut rng, &mut buf);
         let rd = resampled_p50(cdylib, &mut rng, &mut buf);
         calls.push(rd - rs - rc);
-        ratios.push(if rs > 0.0 { (rd - rs) / rs } else { f64::NAN });
+        ratios.push(over(rd - rs, rs));
+        call_ratios.push(over(rd - rs - rc, rs));
     }
     sort(&mut calls);
     sort(&mut ratios);
+    sort(&mut call_ratios);
     Derived {
         call: d - s - c,
         call_ci: (percentile(&calls, 0.025), percentile(&calls, 0.975)),
-        ratio: if s > 0.0 { (d - s) / s } else { f64::NAN },
+        ratio: over(d - s, s),
         ratio_ci: (percentile(&ratios, 0.025), percentile(&ratios, 0.975)),
+        call_ratio: over(d - s - c, s),
+        call_ratio_ci: (
+            percentile(&call_ratios, 0.025),
+            percentile(&call_ratios, 0.975),
+        ),
     }
 }
 
@@ -247,9 +262,15 @@ pub(crate) fn selftest() -> ExitCode {
     let constant = vec![5.0; 100];
     let ((c50a, c50b), (c99a, c99b)) = bootstrap(&constant, 200, 9);
     let ((e50, _), _) = bootstrap(&[], 10, 9);
-    // derived(): constant arms 10, 2, 13 give call = 13 - 10 - 2 = 1 and ratio = 0.3, as points
+    // derived(): constant arms 10, 2, 13 give call = 13 - 10 - 2 = 1, ratio = 0.3 and call_ratio = 0.1, as points
     let d = derived(&[10.0; 50], &[2.0; 50], &[13.0; 50], 200, 9);
-    let checks: [(&str, bool); 13] = [
+    let checks: [(&str, bool); 14] = [
+        (
+            "derived call-only ratio of constant arms is a point at 0.1",
+            (d.call_ratio - 0.1).abs() < 1e-12
+                && (d.call_ratio_ci.0 - 0.1).abs() < 1e-12
+                && (d.call_ratio_ci.1 - 0.1).abs() < 1e-12,
+        ),
         (
             "bootstrap of an empty sample is NaN, not a panic",
             e50.is_nan(),
