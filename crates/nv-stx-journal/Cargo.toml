@@ -1,0 +1,31 @@
+[package]
+name = "nv-stx-journal"
+description = "the NVJ1 framing codec, recovery scan and the core updater's step journal (SEAM-19 §3.18.3, §3.20); linked only by nv-stx-agent and nv-stx-helper (SEAM-01 INV-WS-61)"
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+publish.workspace = true
+
+[dependencies]
+# L1 (a lower layer): the 0x8042 UpdaterStep codec, the fold `updater_progress` and the U1 check `check_journal_meta`
+# (SEAM-19 §3.18.3); the bytes' framing is this crate's, the payload and the fold are nv-stx-config's
+nv-stx-config = { workspace = true }
+# L0: `OperationId`, the upgrade the fold reads
+nv-stx-types = { workspace = true }
+# SEAM-01 0.48 §3.14 (nv-stx ruling, 3 November 2026): `fs` only, for openat2 with RESOLVE_NO_SYMLINKS|NO_MAGICLINKS,
+# openat, fstat, fchown, fchmod, flock, ftruncate, fdatasync and fsync; never `libc`, `process` or `net`, and the
+# crate stays forbid(unsafe_code)
+rustix = { workspace = true, features = ["fs"] }
+
+[lints]
+workspace = true
+
+[package.metadata.nv-stx]
+seams-owned    = []          # implements bytes SEAM-19 §3.20 defines; owns no seam, so no SEAM_VERSION
+seams-consumed = ["SEAM-02", "SEAM-19"]
+layer          = "contract"
+role           = "library"
+unsafe-policy  = "forbid"
+unsafe-modules = []
+targets        = ["card"]
+owner          = "framework"

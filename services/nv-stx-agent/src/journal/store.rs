@@ -14,15 +14,17 @@ use std::fs::{self, File, OpenOptions, TryLockError};
 use std::io::{self, Write};
 use std::path::{Path, PathBuf};
 
-use super::frame::{FLAG_BATCH_END, FLAG_BATCH_START, Frame, HEADER_LEN, Invalid, JOURNAL_HEADER};
-use super::recover::{self, State};
+// The one NVJ1 codec (SEAM-01 0.48, INV-WS-61): frames, the recovery scan and the `JournalHeader` payload
+use nv_stx_journal::frame::{
+    FLAG_BATCH_END, FLAG_BATCH_START, Frame, HEADER_LEN, Invalid, JOURNAL_HEADER,
+};
+use nv_stx_journal::header::header_payload;
+use nv_stx_journal::recover::{self, State};
 
 /// Segments roll at 1 MiB, between batches (SEAM-19 §3.20).
 pub(crate) const SEGMENT_MAX: u64 = 1 << 20;
 /// The journal share of the 16 MiB state budget (SEAM-19 §3.20 budgets).
 pub(crate) const JOURNAL_BUDGET: u64 = 4 << 20;
-/// `JournalHeader` payload format version.
-const HEADER_FORMAT: u64 = 1;
 
 /// Why an append was refused. Every variant is rendered as `MGT_LOCAL_PERSIST_FAILED`.
 #[derive(Debug)]
@@ -98,42 +100,6 @@ fn segment_seq(name: &str) -> Option<u64> {
         return None;
     }
     u64::from_str_radix(hex, 16).ok()
-}
-
-/// CBOR (RFC 8949 §3.1) head of major type `major` with argument `v`, shortest form (deterministic, §4.2.1).
-fn cbor_head(out: &mut Vec<u8>, major: u8, v: u64) {
-    let m = major << 5;
-    if let Ok(b) = u8::try_from(v)
-        && b < 24
-    {
-        out.push(m | b);
-    } else if let Ok(b) = u8::try_from(v) {
-        out.extend_from_slice(&[m | 24, b]);
-    } else if let Ok(s) = u16::try_from(v) {
-        out.push(m | 25);
-        out.extend_from_slice(&s.to_be_bytes());
-    } else if let Ok(w) = u32::try_from(v) {
-        out.push(m | 26);
-        out.extend_from_slice(&w.to_be_bytes());
-    } else {
-        out.push(m | 27);
-        out.extend_from_slice(&v.to_be_bytes());
-    }
-}
-
-/// `JournalHeader` payload: `{1: format_version, 2: node_id (16-byte bstr), 3: created_seq}`, integer keys ascending.
-// SEAM-19 OD-DEP-10: deterministic CBOR is the only body encoding of a state record.
-fn header_payload(node_id: &[u8; 16], seq: u64) -> Vec<u8> {
-    let mut out = Vec::with_capacity(32);
-    cbor_head(&mut out, 5, 3); // map(3)
-    cbor_head(&mut out, 0, 1);
-    cbor_head(&mut out, 0, HEADER_FORMAT);
-    cbor_head(&mut out, 0, 2);
-    cbor_head(&mut out, 2, 16);
-    out.extend_from_slice(node_id);
-    cbor_head(&mut out, 0, 3);
-    cbor_head(&mut out, 0, seq);
-    out
 }
 
 fn len_u64(n: usize) -> u64 {

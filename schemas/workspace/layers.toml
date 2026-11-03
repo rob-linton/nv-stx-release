@@ -1,5 +1,5 @@
 # x-nv-stx-seam: SEAM-01
-# x-nv-stx-seam-version: 0.47
+# x-nv-stx-seam-version: 0.48
 #
 # Layering DAG of the nv-stx workspace (SEAM-01 §3.3, §3.5, §3.6; INV-WS-07, -08, -09, -17, -18, -19, -40).
 # Unversioned append-only registry (SEAM-01 §3.18 case (c)). Enforced by `cargo xtask check-layers`.
@@ -13,7 +13,8 @@ L1  = ["nv-stx-format", "nv-stx-rpc", "nv-stx-kms-proto", "nv-stx-console-proto"
 L2  = ["nv-stx-metadata", "nv-stx-encoded-store", "nv-stx-locks", "nv-stx-s3", "nv-stx-transport",
        "nv-stx-topology", "nv-stx-net", "nv-stx-identity", "nv-stx-auth", "nv-stx-kms-client", "nv-stx-admission",
        "nv-stx-extension-api", "nv-stx-package", "nv-stx-backup", "nv-stx-platform", "nv-stx-provider-sdk",
-       "nv-stx-provider-abi"]   # provisional (0.47): the CT-EXT-46 prototype; removed if OD-EXT-03 selects static
+       "nv-stx-provider-abi",   # provisional (0.47): the CT-EXT-46 prototype; removed if OD-EXT-03 selects static
+       "nv-stx-journal"]   # 0.48: NVJ1 codec and the updater step journal; agent and helper only (INV-WS-61)
 L2n = ["nv-stx-nvidia-sys", "nv-stx-nvidia", "nv-stx-fabric-sys", "nv-stx-fabric"]
 L3  = ["nv-stx-kernel"]
 L4  = ["nv-stx-object-io", "nv-stx-extension", "nv-stx-runtime", "nv-stx-kms-core"]
@@ -133,8 +134,10 @@ EnrollmentGrantId = "0x00E8"
                    "nv-stx-mgmt-api", "nv-stx-console-proto", "nv-stx-extension-api",  # provider_channel only
                    "nv-stx-kms-proto",                  # module admin only: SCC KmsAdmin relay (SEAM-22 OD-KMS-01)
                    "nv-stx-metadata", "nv-stx-platform", "nv-stx-config", "nv-stx-telemetry",
-                   "nv-stx-topology", "nv-stx-net", "nv-stx-admission", "nv-stx-types", "nv-stx-errors"]
-"nv-stx-helper" = ["nv-stx-runtime", "nv-stx-config", "nv-stx-package", "nv-stx-types", "nv-stx-errors"]
+                   "nv-stx-topology", "nv-stx-net", "nv-stx-admission", "nv-stx-types", "nv-stx-errors",
+                   "nv-stx-journal"]                    # 0.48: NVJ1 codec, host and updater journals (INV-WS-61)
+"nv-stx-helper" = ["nv-stx-runtime", "nv-stx-config", "nv-stx-package", "nv-stx-types", "nv-stx-errors",
+                   "nv-stx-journal"]                    # 0.48: the core updater's step-journal writer (INV-WS-61)
                   # a bin target of the nv-stx-agent package: checked by xtask dist on the linked artifact
 "nv-stx-lb"     = ["nv-stx-runtime", "nv-stx-kernel", "nv-stx-extension", "nv-stx-extension-api", "nv-stx-rpc",
                    "nv-stx-mgmt-api", "nv-stx-s3", "nv-stx-auth", "nv-stx-identity", "nv-stx-net", "nv-stx-transport",
@@ -188,6 +191,15 @@ rule = "INV-WS-09"
 from = ["nv-stx-agent", "nv-stxctl"]
 to = ["nv-stx-cp-*", "nv-stx-authn-reference", "nv-stx-nvidia", "nv-stx-nvidia-sys", "nv-stx-fabric", "nv-stx-fabric-sys",
       "nv-stx-fabric-transport", "nv-stx-kms-core", "tikv-client", "nv-stx-object-io", "nv-stx-extension"]
+transitive = true
+
+[[forbidden]]
+rule = "INV-WS-61"         # 0.48 (nv-stx ruling, 3 November 2026): the NVJ1 codec and the updater step journal stay in
+                           # the two artifacts that write NVJ1 files, nv-stx-agent and nv-stx-helper ([artifacts]). A
+                           # provider is not an [artifacts] row, so the allowlists alone do not hold it; `@L5` names
+                           # every provider, the CP ones and nv-stx-authn-reference and nv-stx-fabric-transport alike
+from = ["nv-stx-lb", "nv-stx-storage", "nv-stx-kms", "nv-stx-console", "nv-stx-verifier", "@L5"]
+to = ["nv-stx-journal"]
 transitive = true
 
 [[forbidden]]

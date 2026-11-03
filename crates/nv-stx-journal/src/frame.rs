@@ -15,65 +15,88 @@
 //!
 //! The codec never panics on any input: on-disk bytes are untrusted at recovery.
 
-use super::crc32c::crc32c;
+use crate::crc32c::crc32c;
 
 /// "NVJ1" read as a little-endian u32.
-pub(crate) const MAGIC: u32 = 0x314A_564E;
+pub const MAGIC: u32 = 0x314A_564E;
 /// Fixed header length.
-pub(crate) const HEADER_LEN: usize = 32;
+pub const HEADER_LEN: usize = 32;
 /// Largest payload a frame may carry.
-pub(crate) const MAX_PAYLOAD: usize = 65_536;
+pub const MAX_PAYLOAD: usize = 65_536;
 
 /// Flag bits (SEAM-19 §3.20); every other bit must be 0.
-pub(crate) const FLAG_SNAPSHOT: u16 = 1 << 0;
-pub(crate) const FLAG_AUDIT: u16 = 1 << 1;
-pub(crate) const FLAG_TOMBSTONE: u16 = 1 << 2;
-pub(crate) const FLAG_BATCH_START: u16 = 1 << 3;
-pub(crate) const FLAG_BATCH_END: u16 = 1 << 4;
+pub const FLAG_SNAPSHOT: u16 = 1 << 0;
+/// The frame carries an audit record.
+pub const FLAG_AUDIT: u16 = 1 << 1;
+/// A compaction tombstone.
+pub const FLAG_TOMBSTONE: u16 = 1 << 2;
+/// The first frame of a batch.
+pub const FLAG_BATCH_START: u16 = 1 << 3;
+/// The last frame of a batch.
+pub const FLAG_BATCH_END: u16 = 1 << 4;
 const FLAGS_KNOWN: u16 =
     FLAG_SNAPSHOT | FLAG_AUDIT | FLAG_TOMBSTONE | FLAG_BATCH_START | FLAG_BATCH_END;
 
 /// Record-type bit 15: an unknown critical type makes the journal read-only for this version.
-pub(crate) const CRITICAL: u16 = 0x8000;
+pub const CRITICAL: u16 = 0x8000;
 /// `JournalHeader`, the first record of every segment.
-pub(crate) const JOURNAL_HEADER: u16 = 0x8001;
+pub const JOURNAL_HEADER: u16 = 0x8001;
 
 /// One journal record.
 #[derive(Debug, Clone, PartialEq, Eq)]
-pub(crate) struct Frame {
-    pub(crate) flags: u16,
-    pub(crate) seq: u64,
-    pub(crate) record_type: u16,
-    pub(crate) payload_version: u16,
-    pub(crate) payload: Vec<u8>,
+pub struct Frame {
+    /// Flag bits.
+    pub flags: u16,
+    /// Sequence number, +1 per frame across the journal.
+    pub seq: u64,
+    /// Record type (bit 15 = critical).
+    pub record_type: u16,
+    /// Payload version of the record type.
+    pub payload_version: u16,
+    /// Payload bytes.
+    pub payload: Vec<u8>,
 }
 
 /// Why a frame was refused.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub(crate) enum Invalid {
+pub enum Invalid {
+    /// Not "NVJ1".
     Magic,
+    /// `header_len` is not 32.
     HeaderLen,
+    /// The header CRC does not match.
     HeaderCrc,
+    /// A reserved flag bit is set.
     ReservedFlags,
+    /// The payload is longer than [`MAX_PAYLOAD`].
     PayloadTooLong,
+    /// The payload CRC does not match.
     PayloadCrc,
 }
 
 /// The outcome of decoding at the start of a buffer.
 #[derive(Debug, Clone, PartialEq, Eq)]
-pub(crate) enum Decoded {
+pub enum Decoded {
     /// A valid frame and its encoded length.
     Ok(Frame, usize),
     /// The buffer ends before the frame does (a short read).
     Short,
     /// The bytes are not a valid frame. `extent` is the frame length the header declares when the header itself is
     /// intact (so recovery can tell a damaged final frame from damage followed by more data), else `None`.
-    Invalid { why: Invalid, extent: Option<usize> },
+    Invalid {
+        /// Why the frame was refused.
+        why: Invalid,
+        /// The frame length the intact header declares.
+        extent: Option<usize>,
+    },
 }
 
 impl Frame {
     /// Encodes the frame; refuses reserved flag bits and an oversized payload.
-    pub(crate) fn encode(&self) -> Result<Vec<u8>, Invalid> {
+    ///
+    /// # Errors
+    /// [`Invalid::ReservedFlags`] or [`Invalid::PayloadTooLong`].
+    pub fn encode(&self) -> Result<Vec<u8>, Invalid> {
         if self.flags & !FLAGS_KNOWN != 0 {
             return Err(Invalid::ReservedFlags);
         }
@@ -113,7 +136,7 @@ fn u64_at(b: &[u8], at: usize) -> Option<u64> {
 }
 
 /// Decodes the frame at the start of `buf`.
-pub(crate) fn decode(buf: &[u8]) -> Decoded {
+pub fn decode(buf: &[u8]) -> Decoded {
     let Some(header) = buf.get(..HEADER_LEN) else {
         return Decoded::Short;
     };
@@ -181,7 +204,11 @@ pub(crate) fn decode(buf: &[u8]) -> Decoded {
 }
 
 #[cfg(test)]
-#[allow(clippy::indexing_slicing, clippy::arithmetic_side_effects)]
+#[allow(
+    clippy::indexing_slicing,
+    clippy::arithmetic_side_effects,
+    clippy::unwrap_used
+)]
 mod tests {
     use super::*;
 

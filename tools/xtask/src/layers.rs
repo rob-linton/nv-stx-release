@@ -2964,4 +2964,103 @@ mod tests {
             assert!(f.ok(), "{name}: {f:?}");
         }
     }
+
+    /// CT-WS-61 (INV-WS-61, 0.48; nv-stx ruling, 3 November 2026): `nv-stx-journal`, the NVJ1 codec and the updater
+    /// step journal, is linked only by the agent and the helper; lb, storage, kms, console, verifier and every L5
+    /// provider (the row's `@L5`) never reach it, directly or through a first-party dependency.
+    #[test]
+    fn ct_ws_61_journal_only_in_agent_and_helper() {
+        let l = layers();
+        let journal = || {
+            test_pkg(
+                "nv-stx-journal",
+                meta(None),
+                &["nv-stx-config", "nv-stx-types"],
+            )
+        };
+        // DENY: lb, storage and providers name the crate directly, including the two providers without a CP number
+        // that an `nv-stx-cp-*` row would miss (nv-stx ruling on #568, 3 November 2026).
+        for (from, m) in [
+            ("nv-stx-lb", meta(None)),
+            ("nv-stx-storage", meta(None)),
+            ("nv-stx-cp-014-xfs-store", meta(Some("static"))),
+            ("nv-stx-authn-reference", meta(Some("static"))),
+            ("nv-stx-fabric-transport", meta(Some("static"))),
+        ] {
+            let w = ws(vec![test_pkg(from, m, &["nv-stx-journal"]), journal()]);
+            let f = check_forbidden(&w, &l);
+            assert!(
+                f.has(&format!(
+                    "INV-WS-61: {from} must never depend on nv-stx-journal"
+                )),
+                "{from}: {f:?}"
+            );
+        }
+        // DENY: transitively, storage through an L2 crate that names it.
+        let via = ws(vec![
+            test_pkg("nv-stx-storage", meta(None), &["nv-stx-encoded-store"]),
+            test_pkg("nv-stx-encoded-store", meta(None), &["nv-stx-journal"]),
+            journal(),
+        ]);
+        let f = check_forbidden(&via, &l);
+        assert!(
+            f.has(
+                "INV-WS-61: nv-stx-storage must never depend on nv-stx-journal (via nv-stx-encoded-store)"
+            ),
+            "{f:?}"
+        );
+        // The provider half rests on the row's `@L5`: the real layer table puts both non-CP providers in it.
+        let row = l
+            .forbidden
+            .iter()
+            .find(|r| r.rule == "INV-WS-61")
+            .expect("the INV-WS-61 row");
+        assert!(row.from.iter().any(|s| s == "@L5"), "{:?}", row.from);
+        let l5 = l.members("@L5");
+        for p in [
+            "nv-stx-cp-014-xfs-store",
+            "nv-stx-authn-reference",
+            "nv-stx-fabric-transport",
+        ] {
+            assert!(l5.iter().any(|x| x == p), "{p} not in @L5: {l5:?}");
+        }
+        // PRESERVE: the agent's edge passes the layer table, its [artifacts] row and every [[forbidden]] row, and the
+        // crate's own edges (down to L1 config and L0 types) pass the layer table.
+        let agent = ws(vec![
+            test_pkg("nv-stx-agent", meta(None), &["nv-stx-journal"]),
+            journal(),
+        ]);
+        let f = only_edges(&agent, &l);
+        assert!(f.ok(), "{f:?}");
+        assert!(
+            l.artifacts
+                .get("nv-stx-agent")
+                .is_some_and(|a| a.iter().any(|x| x == "nv-stx-journal"))
+        );
+        // PRESERVE: the helper's linked artifact may contain the crate's code (xtask dist's INV-WS-09 check), while
+        // a crate outside its [artifacts] list is still refused (the check is not vacuous).
+        let linked = |names: &[&str]| -> BTreeSet<String> {
+            names.iter().map(|s| (*s).to_owned()).collect()
+        };
+        let mut f = Findings::default();
+        crate::dist::check_linked(
+            "nv-stx-helper",
+            &linked(&["nv_stx_helper", "nv_stx_journal", "nv_stx_config"]),
+            &l,
+            &mut f,
+        );
+        assert!(f.ok(), "{f:?}");
+        let mut f = Findings::default();
+        crate::dist::check_linked(
+            "nv-stx-helper",
+            &linked(&["nv_stx_journal", "nv_stx_topology"]),
+            &l,
+            &mut f,
+        );
+        assert!(
+            f.has("nv-stx-helper contains code of nv-stx-topology"),
+            "{f:?}"
+        );
+        assert!(!f.has("nv-stx-journal"), "{f:?}");
+    }
 }

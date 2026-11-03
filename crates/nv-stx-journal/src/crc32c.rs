@@ -1,7 +1,7 @@
 //! CRC-32C (Castagnoli), the checksum of the NVJ1 frame header and payload (SEAM-19 §3.20).
 //!
 //! Table-driven, reflected polynomial `0x82F63B78`, initial value and final XOR `0xFFFF_FFFF`. A local
-//! implementation keeps the core-only agent free of a new third-party crate (SEAM-01 §3.14: `crc32c` is classified
+//! implementation keeps the core-only artifacts free of a new third-party crate (SEAM-01 §3.14: `crc32c` is classified
 //! only as a bench dev-dependency); the known-answer vectors of RFC 3720 Appendix B.4 below are its oracle.
 
 const POLY: u32 = 0x82F6_3B78;
@@ -30,7 +30,7 @@ const fn table() -> [u32; 256] {
 static TABLE: [u32; 256] = table();
 
 /// CRC-32C of `data`.
-pub(crate) fn crc32c(data: &[u8]) -> u32 {
+pub fn crc32c(data: &[u8]) -> u32 {
     let mut c = 0xFFFF_FFFFu32;
     for &b in data {
         // the index is masked to 0..=255, so the table lookup never misses

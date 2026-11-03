@@ -1999,6 +1999,7 @@ dependencies = [
  "nv-stx-errors",
  "nv-stx-extension-api",
  "nv-stx-identity",
+ "nv-stx-journal",
  "nv-stx-kernel",
  "nv-stx-kms-proto",
  "nv-stx-metadata",
@@ -2010,7 +2011,6 @@ dependencies = [
  "nv-stx-telemetry",
  "nv-stx-topology",
  "nv-stx-types",
- "rustix",
 ]
 
 [[package]]
@@ -2349,6 +2349,15 @@ dependencies = [
  "rustls-webpki",
  "x509-parser",
  "zeroize",
+]
+
+[[package]]
+name = "nv-stx-journal"
+version = "0.1.0"
+dependencies = [
+ "nv-stx-config",
+ "nv-stx-types",
+ "rustix",
 ]
 
 [[package]]

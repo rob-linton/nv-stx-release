@@ -8,12 +8,14 @@
 
 use std::process::ExitCode;
 
-// WP-D0-04 slice 1: the journal codec and recovery scan; the store slice wires it into the service.
+// WP-D0-04 slice 2: the host journal's durable store over the nv-stx-journal codec (SEAM-01 0.48); the service wires
+// it in later.
 #[cfg_attr(not(test), allow(dead_code))]
 mod journal;
 
-// WP-D1-03 task 3b: reading the core updater's step journal; the service wires it in with the upgrade path.
-#[cfg_attr(not(test), allow(dead_code))]
+// WP-D1-03 task 3b: reading the core updater's step journal through nv-stx-journal; the service wires it in with the
+// upgrade path. Its reader's tests live in nv-stx-journal, so nothing here calls it in a test build either.
+#[allow(dead_code)]
 mod upgrade;
 
 mod build_info {

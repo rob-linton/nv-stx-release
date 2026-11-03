@@ -1,9 +1,11 @@
 //! `nv-stx-helper`: path-activated privileged oneshot helper (SEAM-19 §3.2), a second bin target of the
 //! `nv-stx-agent` package. Skeleton created by WP-M0-02.
 //!
-//! The linked artifact may use only runtime, config, package, types and errors (SEAM-01 §3.6, INV-WS-09); this
-//! skeleton uses nothing. It takes no free-form argument: `--version` only; every other invocation exits 69
-//! (unavailable) until the typed `HelperAction` verbs land (SEAM-19, WP-D0 agent work).
+//! The linked artifact may use only runtime, config, package, types, errors and, since SEAM-01 0.48, journal (the
+//! core updater's step-journal writer `nv_stx_journal::updater::append_step`, for the typed `core-update` verb)
+//! (SEAM-01 §3.6, INV-WS-09, INV-WS-61); this skeleton uses nothing. It takes no free-form argument: `--version`
+//! only; every other invocation exits 69 (unavailable) until the typed `HelperAction` verbs land (SEAM-19, WP-D0
+//! agent work).
 #![forbid(unsafe_code)]
 
 use std::process::ExitCode;
