@@ -355,7 +355,7 @@ fn deny_a_resolve_read_scope_other_than_its_verified_contexts() {
 
 #[test]
 fn a_signature_failure_refetch_goes_over_c2_and_carries_the_peers_code() {
-    // SEAM-14 §3.8 "No recency oracle": after a signature failure on a cached grant, refetch_with makes a fresh C2 read
+    // "No recency oracle" (SEAM-14 §3.8): after a signature failure on a cached grant, refetch_with makes a fresh C2 read
     // through the META client (DENY: storage now answers AUZ_CREDENTIAL_REVOKED, which reaches the signing path
     // unchanged and evicts the cached grant); PRESERVE: the first read through grant_for filled the cache.
     struct Clock;
