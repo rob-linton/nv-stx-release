@@ -13,6 +13,11 @@ use std::process::ExitCode;
 #[cfg_attr(not(test), allow(dead_code))]
 mod journal;
 
+// WP-D0-05 slice S4b: the node activation claim and the node realm's accounts over the host journal (records 0x8023
+// and 0x8060); the service wires it in with the routes (S4c).
+#[cfg_attr(not(test), allow(dead_code))]
+mod bootstrap_store;
+
 // WP-D1-03 task 3b: reading the core updater's step journal through nv-stx-journal; the service wires it in with the
 // upgrade path. Its reader's tests live in nv-stx-journal, so nothing here calls it in a test build either.
 #[allow(dead_code)]
