@@ -274,7 +274,9 @@ fn start_worker<E, W, Fut>(
 
 /// Runs a stage of `workers` workers made by `spawn_worker` (each owns its clones of the stage's input, output and
 /// function), replacing panicked ones per `respawn`. Returns a handle that resolves once every worker has ended and no
-/// replacement is owed: `Ok`, the first error, or the re-raised first panic no replacement answered.
+/// replacement is owed: `Ok`, the first error, or the re-raised first panic that got no replacement because the cap
+/// was reached or the stage was already ending. A replacement still owed when the stage starts ending is dropped and
+/// logged; the panic it was for was contained when it happened and is not re-raised.
 ///
 /// The initial workers are spawned before this returns, so the board reads their count at once. The supervisor waits
 /// for a backoff with `timeout_at` on the next worker end, never with a plain sleep, so a worker that ends during the
@@ -799,6 +801,34 @@ mod tests {
             in_tx.send(job(false, 0)).await.is_err(),
             "the dead stage refuses new items"
         );
+    }
+
+    /// The backoff doubles from `initial`, stops at `ceiling`, and never exceeds `MAX_BACKOFF` whatever the ceiling (a
+    /// deadline `now + wait` must not overflow), even for the largest replacement number.
+    #[test]
+    fn the_backoff_doubles_and_is_capped() {
+        let r = respawn(8, 10);
+        assert_eq!(
+            (0..4).map(|n| r.backoff(n)).collect::<Vec<_>>(),
+            [10, 20, 40, 80].map(Duration::from_millis).to_vec()
+        );
+        let low = Respawn {
+            max: 8,
+            initial: Duration::from_millis(10),
+            ceiling: Duration::from_millis(25),
+        };
+        assert_eq!(low.backoff(5), Duration::from_millis(25), "the ceiling");
+        let huge = Respawn {
+            max: u32::MAX,
+            initial: Duration::from_secs(1),
+            ceiling: Duration::MAX,
+        };
+        assert_eq!(
+            huge.backoff(u32::MAX),
+            MAX_BACKOFF,
+            "MAX_BACKOFF caps any ceiling"
+        );
+        assert_eq!(NO_RESPAWN.backoff(0), Duration::ZERO);
     }
 
     /// PRESERVE (gate advisory): a shutdown during a backoff ends the stage at once. The input closes while a
