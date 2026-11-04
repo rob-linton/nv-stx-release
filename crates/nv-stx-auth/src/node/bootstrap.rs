@@ -16,9 +16,16 @@
 //! - **No default password.** No account exists before the consume, and the first administrator's password is the
 //!   operator's, checked against the new-password rule [ARCH] (ADMIN §1.1 L25).
 //!
-//! What is left to S4: the routes, the journal store (records `0x8023` and `0x8060`), the identity floors' consumed-claim
-//! entry, the pre-auth budget (5 attempts per claim, 30 per source per hour, SEAM-17 §3.17.1), the
-//! `restricted_host_maintenance` session issued after the consume, and emitting the returned [`BootstrapEvent`]s.
+//! A store write whose outcome is unknown (a failed `write()` or `fdatasync()`, [`StoreError::OutcomeUnknown`]) is
+//! answered [`AuthError::OutcomeUnknown`], never `AUZ_DEPENDENCY_UNAVAILABLE` (SEAM-20 INV-ERR-13; SEAM-14 §6, 0.15).
+//!
+//! What is left to S4: the journal store (records `0x8023` and `0x8060`, slice S4b; their payload codec is
+//! [`super::journal`]), the routes, the SEAM-17 §3.13.5 host check at the activation path (refuse a new claim when the
+//! management key exists without `NodeIdentity`, slice S4c), the pre-auth budget (5 attempts per claim, 30 per source
+//! per hour, SEAM-17 §3.17.1), the `restricted_host_maintenance` session issued after the consume, and emitting the
+//! returned [`BootstrapEvent`]s. SEAM-13's consumed-claim floors cover console claims in `0x8020` only; a consumed
+//! `node_activation` claim stays in `0x8023` with no floor, so a wholly lost journal, or a deleted tail segment (the
+//! remaining prefix is consistent), is caught by that host check, not by this module.
 
 use core::fmt;
 use std::sync::{Mutex, MutexGuard};
@@ -45,7 +52,8 @@ pub enum ClaimState {
     },
 }
 
-/// The node activation claim as stored (SEAM-19 record `0x8023`, kind `node_activation`; the payload is S4's).
+/// The node activation claim as stored (SEAM-19 record `0x8023`, kind `node_activation`; its payload, with the node
+/// realm, is SEAM-17 §3.13.1's, encoded by [`super::journal`]).
 #[derive(Clone, PartialEq, Eq)]
 pub struct ActivationClaim {
     /// The claim's ID (SEAM-02 `EnrollmentClaimId`, `nc_`), minted by the caller.
@@ -180,15 +188,19 @@ pub enum CommitOutcome {
     LoginTaken,
 }
 
-/// Where the claim and the node realm's accounts live: the SEAM-19 §3.20 host journal (S4; the tests use an in-memory
-/// double of their own, never one a running agent could wire). Every `Err` is answered `AUZ_DEPENDENCY_UNAVAILABLE`.
+/// Where the claim and the node realm's accounts live: the SEAM-19 §3.20 host journal (the journal store is slice S4b;
+/// the tests use an in-memory double of their own, never one a running agent could wire). A
+/// [`StoreError::Unavailable`] is answered `AUZ_DEPENDENCY_UNAVAILABLE` (nothing was written); a
+/// [`StoreError::OutcomeUnknown`] is answered [`AuthError::OutcomeUnknown`] (the write may be durable; the restart
+/// refold decides), never `AUZ_DEPENDENCY_UNAVAILABLE` (SEAM-20 INV-ERR-13).
 pub trait BootstrapStore: Send {
     /// The activation claim.
     ///
     /// `Ok(None)` only when the store positively holds no claim record and never has (a fresh journal). A claim record
     /// that is missing after a consume, unreadable, truncated or fails its checksum is `Err`, never `Ok(None)`, so lost
-    /// state can never reset the node to unclaimed [ARCH] (ADMIN §1.1 L36). The journal store also cross-checks the
-    /// identity floors' consumed-claim entry before answering `None`.
+    /// state can never reset the node to unclaimed [ARCH] (ADMIN §1.1 L36). A wholly lost journal, or a deleted tail
+    /// segment, cannot be seen from inside it; the host's SEAM-17 §3.13.5 check at the activation path (refuse a new claim when the management key
+    /// exists without `NodeIdentity`, slice S4c) covers that case, not this method.
     ///
     /// # Errors
     /// [`StoreError::Unavailable`].
@@ -204,7 +216,8 @@ pub trait BootstrapStore: Send {
     /// was written.
     ///
     /// # Errors
-    /// [`StoreError::Unavailable`].
+    /// [`StoreError::Unavailable`]: nothing was written; [`StoreError::OutcomeUnknown`]: the write or `fdatasync`
+    /// failed after the batch may have reached the file, so the claim may or may not be durable.
     fn put_claim(
         &mut self,
         claim: ActivationClaim,
@@ -216,7 +229,8 @@ pub trait BootstrapStore: Send {
     /// account has that login.
     ///
     /// # Errors
-    /// [`StoreError::Unavailable`]; nothing was written.
+    /// [`StoreError::Unavailable`]: nothing was written; [`StoreError::OutcomeUnknown`]: the batch's write or
+    /// `fdatasync` failed after it may have reached the file, so both records or neither are durable.
     fn commit_consume(
         &mut self,
         consumed: ActivationClaim,
@@ -225,9 +239,14 @@ pub trait BootstrapStore: Send {
     ) -> Result<CommitOutcome, StoreError>;
 }
 
-/// Every store failure is a dependency failure, never a refusal that would look like a closed bootstrap.
-const fn unavailable(_: StoreError) -> AuthError {
-    AuthError::DependencyUnavailable
+/// A store failure as this library answers it: never a refusal that would look like a closed bootstrap.
+const fn store_error(e: StoreError) -> AuthError {
+    match e {
+        // SEAM-20 INV-ERR-13: a write whose outcome is unknown is passed through, never answered as the dependency
+        // failure that promises nothing happened; the restart refold decides
+        StoreError::OutcomeUnknown => AuthError::OutcomeUnknown,
+        StoreError::Unavailable => AuthError::DependencyUnavailable,
+    }
 }
 
 /// The node activation claim and the first node administrator over a [`BootstrapStore`]. Each operation's checks and
@@ -266,14 +285,16 @@ impl<S: BootstrapStore> Bootstrap<S> {
     ///
     /// # Errors
     /// [`AuthError::InvalidInput`] if a claim exists (open or consumed) or the realm already has an administrator:
-    /// never a second claim, never a reset; [`AuthError::DependencyUnavailable`] for a store or random-source failure.
+    /// never a second claim, never a reset; [`AuthError::DependencyUnavailable`] for a store or random-source failure
+    /// that wrote nothing; [`AuthError::OutcomeUnknown`] when the claim write's outcome is unknown (its secret is then
+    /// never shown: a claim that did land is renewed locally).
     pub fn create(&self, claim_id: EnrollmentClaimId) -> Result<IssuedClaimSecret, AuthError> {
         let secret = token::issue_claim_secret()?;
         let mut store = self.lock()?;
         // Never reset (SEAM-17 §3.10.3; ADMIN §1.1 L36): a claim (open or consumed) or an administrator already in the
         // realm means this node was activated; a lost claim record is the store's Err, never "no claim"
-        if store.claim().map_err(unavailable)?.is_some()
-            || store.has_node_admin().map_err(unavailable)?
+        if store.claim().map_err(store_error)?.is_some()
+            || store.has_node_admin().map_err(store_error)?
         {
             return Err(AuthError::InvalidInput);
         }
@@ -285,7 +306,7 @@ impl<S: BootstrapStore> Bootstrap<S> {
             state: ClaimState::Open,
             rev: 1,
         };
-        if !store.put_claim(claim, None).map_err(unavailable)? {
+        if !store.put_claim(claim, None).map_err(store_error)? {
             return Err(AuthError::InvalidInput);
         }
         Ok(IssuedClaimSecret { claim_id, secret })
@@ -301,7 +322,7 @@ impl<S: BootstrapStore> Bootstrap<S> {
         // the one AUZ_BOOTSTRAP_CLOSED, so a refused consume reveals nothing about the claim or the realm
         let claim = store
             .claim()
-            .map_err(unavailable)?
+            .map_err(store_error)?
             .filter(|c| c.claim_id == claim_id && c.state == ClaimState::Open)
             .ok_or(AuthError::BootstrapClosed)?;
         if let Some(h) = presented
@@ -310,7 +331,7 @@ impl<S: BootstrapStore> Bootstrap<S> {
             return Err(AuthError::BootstrapClosed);
         }
         // The first administrator exists only while the node realm has none (§3.19 "First node administrator")
-        if store.has_node_admin().map_err(unavailable)? {
+        if store.has_node_admin().map_err(store_error)? {
             return Err(AuthError::BootstrapClosed);
         }
         Ok(claim)
@@ -327,6 +348,8 @@ impl<S: BootstrapStore> Bootstrap<S> {
     ///   the realm has an administrator, or a renew replaced the secret this consume proved. One answer for all.
     /// - [`AuthError::DependencyUnavailable`]: a store, lock or hash failure, or a claim at its last revision; nothing
     ///   was written.
+    /// - [`AuthError::OutcomeUnknown`]: the consume batch's write or `fdatasync` failed after it may have reached the
+    ///   file; the consumed claim and the administrator are both durable or neither is, and the restart refold decides.
     #[allow(clippy::too_many_arguments)] // the operator's three inputs, the caller's two IDs, the proof and the policy
     pub fn consume(
         &self,
@@ -385,7 +408,7 @@ impl<S: BootstrapStore> Bootstrap<S> {
             let mut store = self.lock()?;
             match store
                 .commit_consume(consumed, claim.rev, first.clone())
-                .map_err(unavailable)?
+                .map_err(store_error)?
             {
                 CommitOutcome::Committed => {
                     let event = BootstrapEvent::ClaimConsumed {
@@ -400,7 +423,7 @@ impl<S: BootstrapStore> Bootstrap<S> {
                 CommitOutcome::ClaimMoved => {
                     let still_open = store
                         .claim()
-                        .map_err(unavailable)?
+                        .map_err(store_error)?
                         .is_some_and(|c| c.claim_id == claim_id && c.state == ClaimState::Open);
                     if !(still_open && presented.is_none() && attempt == 0) {
                         return Err(AuthError::BootstrapClosed);
@@ -416,8 +439,9 @@ impl<S: BootstrapStore> Bootstrap<S> {
     /// # Errors
     /// [`AuthError::InvalidInput`] for a [`ClaimProof::Secret`] (renew is `node-root`'s, SEAM-17 §3.10.3);
     /// [`AuthError::BootstrapClosed`] if there is no open claim (a consumed claim is never renewed);
-    /// [`AuthError::DependencyUnavailable`] for a store, lock or random-source failure, or a claim at its last revision
-    /// or secret generation.
+    /// [`AuthError::DependencyUnavailable`] for a store, lock or random-source failure that wrote nothing, or a claim at
+    /// its last revision or secret generation; [`AuthError::OutcomeUnknown`] when the renewed claim's write outcome is
+    /// unknown (the new secret is never shown, so either secret may be current: renew again after the restart).
     pub fn renew(
         &self,
         proof: ClaimProof<'_>,
@@ -429,7 +453,7 @@ impl<S: BootstrapStore> Bootstrap<S> {
         let mut store = self.lock()?;
         let claim = store
             .claim()
-            .map_err(unavailable)?
+            .map_err(store_error)?
             .filter(|c| c.state == ClaimState::Open)
             .ok_or(AuthError::BootstrapClosed)?;
         // a claim at the last revision or secret generation can never be written again: a saturated value would let the
@@ -450,12 +474,12 @@ impl<S: BootstrapStore> Bootstrap<S> {
         let generation = renewed.secret_generation;
         if !store
             .put_claim(renewed, Some(claim.rev))
-            .map_err(unavailable)?
+            .map_err(store_error)?
         {
             // another writer of a shared store changed it: consumed means closed, anything else is retryable
             let consumed = store
                 .claim()
-                .map_err(unavailable)?
+                .map_err(store_error)?
                 .is_some_and(|c| c.state != ClaimState::Open);
             return Err(if consumed {
                 AuthError::BootstrapClosed

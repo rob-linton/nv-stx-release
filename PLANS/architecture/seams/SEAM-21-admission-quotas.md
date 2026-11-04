@@ -1875,6 +1875,7 @@ A change to this seam updates, in the same change set:
 
 ## Changelog
 
+<!-- nv-stx:seam-changelog begin (generated: add a fragment under PLANS/architecture/seams/changelog/SEAM-21/, then the train's stamp PR runs `cargo xtask seam-stamp`; never edit this block) -->
 | Version | Date | Change |
 |---|---|---|
 | 0.1 | 31 October 2026 | Initial draft |
@@ -1887,3 +1888,4 @@ A change to this seam updates, in the same change set:
 | 0.1 | 1 November 2026 | D25-D29 sweep (lane nv-stx, doc owner): DOCA queue and pool qualification name the D26 pin (DOCA 3.5.0098); the §8 load-test row and §10 real-card note follow D25 (`card-guard` heartbeat, throttle-signal pull-back, no run cap); version unchanged (editorial, no contract change) |
 | 0.2 | 1 November 2026 | WP-M0-07 Gate A pass (lane nv-stx; M0 stage plan Gate A table, D20): OD-ADM-18 (a) closed (DEP owns the static render-time fit, ADM the runtime namespace and context admission; consistent with SEAM-26 §3.10), its row keeping its default text. No dimension, code, invariant or test changed |
 | 0.3 | 2 November 2026 | D35 contract PR (a), the `generic-host` deployment profile (operator directive D35; XO decisions D35.1, D35.3, D35.4 and D35.5 of 2 November 2026; D35.2 pending with the operator). New §3.25 "Deployment profiles (D35)" cites MVP §24 and SEAM-19 §3.28. The physical BF3/BF4 co-resident measurements stay the BlueField acceptance. Generic-host acceptance is re-measured per host class, and generic numbers are never compared with BlueField gates. The accelerator/DOCA queue budget is an empty pool on a generic host. "Never move mandatory metadata off-DPU" reads "off the node's execution domain" there. Same-line `bluefield` markers are on the two §3.24 rows (profile acceptance and metadata placement). No dimension, code, ID, invariant or test added. No BlueField rule is relaxed. The generic preset and its host match (SEAM-19 OD-DEP-32), on which the generic pools depend, are not implemented yet |
+<!-- nv-stx:seam-changelog end -->

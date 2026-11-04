@@ -1,4 +1,5 @@
-//! SEAM-04 §3.21a (0.10): the write/read subset of `EncodedStore` (D36 WP-D0-15 S4b-1).
+//! SEAM-04 §3.21a (0.10): the write/read subset of `EncodedStore` (D36 WP-D0-15 S4b-1). 0.12 (D36 X5-c4): a range
+//! read returns its covering block window and the window's table CRCs ([`VerifiedBlocks`], §3.17 step 4).
 //!
 //! Each name §3.16/§3.21 used but no seam defined is mapped onto its owner's type:
 //! - `PfError` is SEAM-20 `NvStxError` with `PF_*` codes.
@@ -160,6 +161,114 @@ impl StoredRange {
             _ => Err(NvStxError::builder(pf::PF_LENGTH_OVERFLOW).build()),
         }
     }
+
+    /// §3.17 step 4 (0.12): the covering block window of this range in a `stored_length`-byte record with
+    /// `check_block_size` blocks, `[⌊start / cbs⌋ × cbs, min(⌈end / cbs⌉ × cbs, stored_length))`. An empty range has
+    /// an empty window at its block's start. The one definition the store, its doubles and the GET's window check use.
+    ///
+    /// # Errors
+    /// `PF_LENGTH_OVERFLOW` for a range past `stored_length`, an overflow, or a zero block size.
+    pub fn covering_window(
+        self,
+        check_block_size: u32,
+        stored_length: u64,
+    ) -> Result<StoredRange, PfError> {
+        let overflow = || NvStxError::builder(pf::PF_LENGTH_OVERFLOW).build();
+        let end = self.end_within(stored_length)?;
+        let cbs = u64::from(check_block_size);
+        let start = self
+            .start
+            .checked_div(cbs)
+            .and_then(|b| b.checked_mul(cbs))
+            .ok_or_else(overflow)?;
+        if self.len == 0 {
+            return Ok(StoredRange { start, len: 0 });
+        }
+        let win_end = end
+            .div_ceil(cbs)
+            .checked_mul(cbs)
+            .ok_or_else(overflow)?
+            .min(stored_length);
+        Ok(StoredRange {
+            start,
+            len: win_end.checked_sub(start).ok_or_else(overflow)?,
+        })
+    }
+}
+
+/// §3.22 (0.12): the longest covering window one range read returns. It equals the largest `check_block_size`, so
+/// every record admits a one-block window; it is not coupled to any reader's slot.
+pub const MAX_READ_WINDOW: u64 = 1 << 20;
+
+/// §3.22 (0.12): `MAX_READ_WINDOW` / the smallest `check_block_size` (4 KiB).
+pub const MAX_VERIFIED_BLOCKS: usize = 256;
+
+/// §3.21a `VerifiedBlocks` (0.12): the CRC-32Cs of the blocks a range read's `verified` window covers, copied from the
+/// record's decoded block table, which the prefix CRC protects (INV-PF-50). Fixed-size and `Copy` (1 KiB inline), so a
+/// reader carries it with its lease without allocating. Fields are private: [`VerifiedBlocks::from_table`] is the one
+/// constructor, and [`VerifiedBlocks::crcs`] returns exactly `count` entries.
+#[derive(Clone, Copy, PartialEq, Eq)]
+pub struct VerifiedBlocks {
+    check_block_size: u32,
+    first_block: u64,
+    count: u32,
+    crcs: [u32; MAX_VERIFIED_BLOCKS],
+}
+
+impl VerifiedBlocks {
+    /// Copies `table_slice`, the block-table entries `first_block .. first_block + table_slice.len()` of a record with
+    /// `check_block_size` blocks.
+    ///
+    /// # Errors
+    /// `PF_LENGTH_OVERFLOW` for more than [`MAX_VERIFIED_BLOCKS`] entries: refused, never truncated.
+    pub fn from_table(
+        check_block_size: u32,
+        first_block: u64,
+        table_slice: &[u32],
+    ) -> Result<Self, PfError> {
+        let overflow = || NvStxError::builder(pf::PF_LENGTH_OVERFLOW).build();
+        let mut crcs = [0u32; MAX_VERIFIED_BLOCKS];
+        // SEAM-04 INV-PF-50: at most MAX_VERIFIED_BLOCKS CRCs, copied from the table, never computed here
+        let dst = crcs.get_mut(..table_slice.len()).ok_or_else(overflow)?;
+        dst.copy_from_slice(table_slice);
+        Ok(Self {
+            check_block_size,
+            first_block,
+            count: u32::try_from(table_slice.len()).map_err(|_| overflow())?,
+            crcs,
+        })
+    }
+
+    /// The record's `check_block_size`.
+    pub fn check_block_size(&self) -> u32 {
+        self.check_block_size
+    }
+
+    /// The window's first block.
+    pub fn first_block(&self) -> u64 {
+        self.first_block
+    }
+
+    /// The number of blocks in the window.
+    pub fn count(&self) -> u32 {
+        self.count
+    }
+
+    /// Exactly `count` CRCs, in block order.
+    pub fn crcs(&self) -> &[u32] {
+        let n = usize::try_from(self.count).unwrap_or(0);
+        self.crcs.get(..n).unwrap_or(&[])
+    }
+}
+
+impl core::fmt::Debug for VerifiedBlocks {
+    fn fmt(&self, f: &mut core::fmt::Formatter<'_>) -> core::fmt::Result {
+        f.debug_struct("VerifiedBlocks")
+            .field("check_block_size", &self.check_block_size)
+            .field("first_block", &self.first_block)
+            .field("count", &self.count)
+            .finish_non_exhaustive()
+    }
 }
 
 /// §3.21a `ReadRequest`: §3.21's form plus the record's security domain, which CP-014 checks on every open
@@ -177,9 +286,13 @@ pub struct ReadRequest {
 #[derive(Debug)]
 pub struct EncodedRecord<B> {
     pub header: RecordHeaderV1,
+    /// The bytes read: the whole payload, or (a range read, 0.12) exactly the covering window `verified` names.
     pub payload: B,
-    /// §3.21a `VerifiedExtent`: the range of the stored payload that was read and verified.
+    /// §3.21a `VerifiedExtent`: the range of the stored payload that was read and verified: `[0, stored_length)` for a
+    /// whole read, the covering block window of the requested range for a range read (§3.17 step 4, INV-PF-50).
     pub verified: StoredRange,
+    /// 0.12: `Some` exactly for a range read: the CRCs of the blocks `verified` covers, from the record's table.
+    pub blocks: Option<VerifiedBlocks>,
 }
 
 /// §3.21 `EncodedStore`, the §3.21a subset. Static dispatch on the hot path (MVP §4 L343). Until the OD-PF-05 worker
@@ -193,7 +306,11 @@ pub trait EncodedStore: Send + Sync + 'static {
         batch: WriteBatch<'_>,
     ) -> impl Future<Output = Result<Vec<DurabilityReceipt>, PfError>> + Send;
 
-    /// Reads `req`'s range into `buf` (exactly the range's length), verifying every check block it touches.
+    /// Reads `req` into `buf[0 ..]`, verifying every check block it touches. A whole read (`range: None`) needs `buf`
+    /// at least `stored_length` long and returns `blocks: None`. A range read (0.12, §3.17 step 4) reads the range's
+    /// covering block window, needs `buf` at least that long and returns the window as `payload` and `verified` and its
+    /// table CRCs as `blocks`; a window longer than [`MAX_READ_WINDOW`] or `buf` is `PF_LENGTH_OVERFLOW` before any
+    /// payload byte is read.
     fn read_record<'b>(
         &self,
         scope: &StoreScope,
