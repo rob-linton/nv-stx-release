@@ -489,8 +489,11 @@ fn deny_end_to_end_failed_commit_yields_no_outcome() {
 /// directory entry X5-b2 published.
 #[derive(Default)]
 struct RoundTripStore {
-    recs: Mutex<std::collections::HashMap<[u8; 16], (RecordHeaderV1, Vec<u8>)>>,
+    recs: Mutex<StoredRecords>,
 }
+
+/// Record ID → (the header the write stated, the stored payload).
+type StoredRecords = std::collections::HashMap<[u8; 16], (RecordHeaderV1, Vec<u8>)>;
 
 impl EncodedStore for RoundTripStore {
     async fn write_records(
