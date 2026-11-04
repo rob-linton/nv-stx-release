@@ -228,7 +228,7 @@ pub struct DecisionCommon {
     pub extensions: Vec<(DValue, DValue)>,
     /// Key 22 (0.17): `dpu` or `host` (§3.27.1 item 6).
     pub separation: Separation,
-    /// Key 23 (0.17): the root a generic-host TPM quote chained to (§3.27.1 item 8); never with `Dpu`.
+    /// Key 23 (0.17): the root a generic-host device's evidence chained to (§3.27.1 item 8); never with `Dpu`.
     pub trust_root: Option<TrustRoot>,
 }
 
@@ -436,15 +436,16 @@ fn separation_code(s: Separation) -> u64 {
 
 fn trust_root_code(t: TrustRoot) -> u64 {
     match t {
-        TrustRoot::TpmVendor => 1,
-        TrustRoot::Aws => 2,
+        // §3.10 key 23 codes 1 (`tpm-vendor`) and 2 (`aws`), unchanged by the 0.25 neutral Rust names
+        TrustRoot::HardwareVendor => 1,
+        TrustRoot::CloudProvider => 2,
     }
 }
 
 /// The rules an encoder and a decoder both hold, so this crate never signs a decision its own verifier refuses.
 fn check_rules(d: &AdmissionDecision) -> Result<(), DecisionError> {
     let c = &d.common;
-    // §3.27.1 item 8: a trust root exists only for generic-host (TPM) evidence, never with a DPU boundary.
+    // §3.27.1 item 8: a trust root exists only for generic-host evidence, never with a DPU boundary.
     if c.separation == Separation::Dpu && c.trust_root.is_some() {
         return Err(DecisionError::Malformed("trust_root with separation dpu"));
     }
@@ -795,8 +796,8 @@ pub fn decode_payload(payload: &DValue) -> Result<AdmissionDecision, DecisionErr
     let trust_root = match f.get(K_TRUST_ROOT) {
         None => None,
         Some(v) => Some(match as_uint(v)? {
-            1 => TrustRoot::TpmVendor,
-            2 => TrustRoot::Aws,
+            1 => TrustRoot::HardwareVendor,
+            2 => TrustRoot::CloudProvider,
             _ => return Err(DecisionError::Malformed("trust_root code")),
         }),
     };

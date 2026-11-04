@@ -223,7 +223,7 @@ fn manifest() -> BundleManifest {
         evidence_id: [0xE1; 16],
         challenge_id: [0xC3; 16],
         node_id: [0x4E; 16],
-        format: EvidenceFormat::Tpm20QuoteV1,
+        format: EvidenceFormat::from_code(4).unwrap(),
         format_version: 1,
         key_epoch: 3,
         collection: Collection {

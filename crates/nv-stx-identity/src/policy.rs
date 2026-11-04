@@ -58,8 +58,8 @@ impl ReferenceSet {
         })
     }
 
-    /// The approved measurements, ascending by index (SEAM-13 0.16: a TPM challenge's PCR selection is built from
-    /// them, `evidence::PcrSelection::from_reference_set`).
+    /// The approved measurements, ascending by index (SEAM-13 0.16; since 0.25 a provider builds its challenge
+    /// selector from them, `attest::FormatProvider::selector_for`).
     pub fn measurements(&self) -> impl Iterator<Item = &Measurement> {
         self.measurements.values()
     }

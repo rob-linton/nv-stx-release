@@ -4,7 +4,7 @@
 //!
 //! * every `NXK1` context of SEAM-22 §3.6: [`EscrowContext`] (0x0101, 76 B), [`SealContext`] (0x0201, 104 B),
 //!   [`KekWrapContext`] (0x0301, 104 B), [`WorkingKeyWrapContext`] (0x0302, 120 B), [`StoreValueContext`] (0x0401,
-//!   60 B), [`BackupSectionContext`] (0x0501, 80 B) and [`TpmBundleContext`] (0x0601, 66 B) (sizes per SEAM-22
+//!   60 B), [`BackupSectionContext`] (0x0501, 80 B) and [`SealedBundleContext`] (0x0601, 66 B) (sizes per SEAM-22
 //!   OD-KMS-25, closed (a));
 //! * `kms-kwp-ctx-v1`: `k' = HKDF-SHA-384(salt = "NVSTX-KMS-WRAP-v1", ikm = wrapping key, info = context, L = 32)`,
 //!   then `AES-256-KWP(k', key)` (NIST SP 800-38F with padding), on `aws-lc-rs`;
@@ -67,8 +67,8 @@ pub enum NxkKind {
     StoreValue = 0x0401,
     /// 0x0501 BackupSectionContext.
     BackupSection = 0x0501,
-    /// 0x0601 TpmBundleContext.
-    TpmBundle = 0x0601,
+    /// 0x0601 SealedBundleContext.
+    SealedBundle = 0x0601,
 }
 
 /// A typed `NXK1` context: its canonical bytes are the HKDF `info` of `kms-kwp-ctx-v1`.
@@ -385,10 +385,11 @@ impl NxkContext for BackupSectionContext {
     }
 }
 
-/// 0x0601 TpmBundleContext (66 B): `"NXK1"` ‖ kind ‖ authority_id ‖ member_id ‖ node_id ‖ recovery_generation u64 ‖
-/// sek_generation u32.
+/// 0x0601 SealedBundleContext (66 B): `"NXK1"` ‖ kind ‖ authority_id ‖ member_id ‖ node_id ‖ recovery_generation u64 ‖
+/// sek_generation u32. The AAD of the hardware-sealed bootstrap bundle (SEAM-22 §3.6; neutral Rust name since SEAM-22
+/// 0.14, kind code and bytes unchanged).
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub struct TpmBundleContext {
+pub struct SealedBundleContext {
     /// The authority.
     pub authority_id: Id16,
     /// The KMS member.
@@ -401,8 +402,8 @@ pub struct TpmBundleContext {
     pub sek_generation: u32,
 }
 
-impl NxkContext for TpmBundleContext {
-    const KIND: NxkKind = NxkKind::TpmBundle;
+impl NxkContext for SealedBundleContext {
+    const KIND: NxkKind = NxkKind::SealedBundle;
     const LEN: usize = 66;
 
     fn encode(&self) -> Vec<u8> {
@@ -833,7 +834,7 @@ mod tests {
             ),
             (
                 "tpm-bundle",
-                TpmBundleContext {
+                SealedBundleContext {
                     authority_id: a,
                     member_id: Id16([0x4A; 16]),
                     node_id: Id16([0x5B; 16]),

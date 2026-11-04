@@ -1,0 +1,43 @@
+x-nv-stx-seam: SEAM-13
+x-nv-stx-seam-version: 0.25
+; The two lines above are the schema header that `cargo xtask check-schemas` reads; they are not CDDL rules.
+;
+; SEAM-13 §3.8 challenge wire form, v2 (0.25; the attestation move, SEAM-16 §3.19.6): the bytes `OpenChallenge`
+; returns (§3.17), a SEAM-02 §3.16b `nvstx-dcbor-v1` map of at most 512 bytes. A breaking change from v1
+; (challenge.v1.cddl, historic): key 7 is provider-typed and opaque, and a v1 map is refused (`UnsupportedVersion`).
+; Unsigned: it travels on the MK-authenticated or svc mTLS session OpenChallenge requires (INV-ID-44), and row 6 reads
+; the verifier's stored challenge, so a changed request cannot weaken anything. Codec:
+; crates/nv-stx-identity/src/evidence/wire.rs. Independent reference and vectors: tools/fixture-ref/challenge_ref.py,
+; crates/nv-stx-identity/tests/vectors/challenge-v2.txt (CT-ID-62).
+
+challenge = {
+  1 => 2,                        ; version
+  2 => bstr .size 16,            ; challenge_id (SEAM-02 kind 0x00E0); keys 2, 4 and 10 are never all zero (INV-DM-24)
+  3 => bstr .size 32,            ; nonce (CSPRNG, single use; INV-ID-06)
+  4 => bstr .size 16,            ; node_id: the collector checks it is its own
+  5 => purpose,
+  6 => format,
+  ? 7 => provider-request,       ; present exactly when the format's table row takes a selector (today only 4)
+  8 => uint,                     ; issued_at_ms, the verifier's clock
+  9 => uint,                     ; expires_at_ms, the verifier's clock, > issued_at_ms; never compared with the
+                                 ; collector's own clock
+  10 => bstr .size 16,           ; verifier member ID
+  11 => uint,                    ; policy_generation
+  ? 21 => extensions,            ; omitted when empty
+}
+
+; ChallengePurpose: 1 Enrollment, 2 Boot, 3 Refresh, 4 FirmwareChange, 5 Replacement, 6 PostUpdate, 7 Bootstrap
+purpose = 1..7
+
+; The SEAM-13 §3.8 format table (code -> owning provider package -> deployment profile -> takes selector):
+; 1 nv-stx-attest-bf3 / bluefield / no; 2 unowned (always refused) / bluefield / no; 3 core DevelopmentNone / both /
+; no; 4 nv-stx-attest-tpm / generic-host / yes.
+format = 1..4
+
+; [provider, selector]: `provider` is the evidence-format code (the provider id; it must equal key 6, and `Collect`
+; carries it as `format_code`); `selector` is opaque bytes the core never parses, built and decoded by the format's
+; provider (for code 4 the TPMS_PCR_SELECTION, SEAM-13 §3.27.1 item 1).
+provider-request = [provider: uint, selector: bstr .size (1..256)]
+
+; A negative-integer key is critical; v2 defines none, so any critical entry is refused (SEAM-13 §5 item 2).
+extensions = { * (uint / tstr) => any }

@@ -1,6 +1,6 @@
 #!/usr/bin/env python3
 """Independent reference for SEAM-13 `Tpm20QuoteV1` (§3.27.1 item 1, 0.13): golden vectors for CT-ID-58
-(crates/nv-stx-identity, feature verify-tpm).
+(providers/attest-tpm, feature `verify`; moved from crates/nv-stx-identity in SEAM-13 0.25, vectors byte-identical).
 
 Written from the TPM 2.0 Library Specification Part 2 structure layouts and the SEAM-13 §3.27.1 container text, not
 from the Rust code:
@@ -32,7 +32,7 @@ from cryptography.hazmat.primitives.asymmetric.utils import decode_dss_signature
 from cryptography.hazmat.primitives.serialization import Encoding, PublicFormat
 
 ROOT = os.path.dirname(os.path.dirname(os.path.dirname(os.path.abspath(__file__))))
-OUT = os.path.join(ROOT, "crates", "nv-stx-identity", "tests", "vectors", "tpm2-quote-v1.txt")
+OUT = os.path.join(ROOT, "providers", "attest-tpm", "tests", "vectors", "tpm2-quote-v1.txt")
 
 GENERATED, ST_QUOTE, ST_CERTIFY = 0xFF544347, 0x8018, 0x8017
 ALG_SHA256, ALG_SHA1, ALG_SHA384, ALG_ECDSA, ALG_RSASSA = 0x000B, 0x0004, 0x000C, 0x0018, 0x0014
@@ -221,7 +221,7 @@ def committed_signatures(text: str):
 # TPMT_PUBLIC (Part 2): type u16 | nameAlg u16 | objectAttributes u32 | authPolicy TPM2B_DIGEST |
 # TPMS_ECC_PARMS (symmetric u16 [NULL] | scheme u16 + hashAlg u16 | curveID u16 | kdf u16 [NULL]) |
 # unique TPMS_ECC_POINT (x TPM2B, y TPM2B). Name = nameAlg (u16) || H_nameAlg(TPMT_PUBLIC bytes).
-AK_OUT = os.path.join(ROOT, "crates", "nv-stx-identity", "tests", "vectors", "tpm2-ak-public-v1.txt")
+AK_OUT = os.path.join(ROOT, "providers", "attest-tpm", "tests", "vectors", "tpm2-ak-public-v1.txt")
 ALG_ECC, ALG_RSA, ALG_NULL, ALG_AES, ALG_ECDAA, ALG_KDF1_SP800_56A = 0x0023, 0x0001, 0x0010, 0x0006, 0x001A, 0x0020
 ECC_NIST_P256, ECC_NIST_P384 = 0x0003, 0x0004
 FIXED_TPM, FIXED_PARENT, SENSITIVE_DATA_ORIGIN, USER_WITH_AUTH = 1 << 1, 1 << 4, 1 << 5, 1 << 6
