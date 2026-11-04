@@ -1777,7 +1777,7 @@ pub fn version_literal_sites(
 
 fn usage(msg: &str) -> anyhow::Error {
     anyhow::anyhow!(
-        "{msg}\nusage: cargo xtask seam-stamp [--seam SEAM-NN]... [--check [--porcelain]] [--patch PATH] [--derived-edits BASE-REV]\n       cargo xtask seam-changelog [--seam SEAM-NN]... [--check] [--migrate [--patch PATH] [--verify SHA]]"
+        "{msg}\nusage: cargo xtask seam-stamp [--seam SEAM-NN]... [--check [--porcelain]] [--patch PATH] [--derived-edits BASE-REV]\n       cargo xtask seam-changelog [--seam SEAM-NN]... [--check] [--migrate [--patch PATH] [--verify SHA [--allow-extra FRAGMENT]...]]"
     )
 }
 
@@ -1791,6 +1791,7 @@ struct Flags {
     patch: Option<String>,
     verify: Option<String>,
     derived_edits: Option<String>,
+    allow_extra: Vec<String>,
 }
 
 fn parse_flags(args: &[String], allowed: &[&str]) -> Result<Flags> {
@@ -1813,6 +1814,7 @@ fn parse_flags(args: &[String], allowed: &[&str]) -> Result<Flags> {
             "--patch" => f.patch = Some(val()?),
             "--verify" => f.verify = Some(val()?),
             "--derived-edits" => f.derived_edits = Some(val()?),
+            "--allow-extra" => f.allow_extra.push(val()?),
             _ => return Err(usage(&format!("unknown argument {a:?}"))),
         }
     }
@@ -1972,13 +1974,24 @@ pub fn plan_blocks(root: &Path, select: &[String]) -> Result<Plan> {
     Ok(p)
 }
 
-/// `cargo xtask seam-changelog [--seam SEAM-NN]... [--check] [--migrate [--patch <path>] [--verify <sha>]]`.
+/// `cargo xtask seam-changelog [--seam SEAM-NN]... [--check] [--migrate [--patch <path>] [--verify <sha>
+/// [--allow-extra <fragment-path>]...]]`.
 #[allow(clippy::print_stdout)] // CLI report
 pub fn run_changelog(root: &Path, args: &[String]) -> Result<bool> {
     let fl = parse_flags(
         args,
-        &["--seam", "--check", "--migrate", "--patch", "--verify"],
+        &[
+            "--seam",
+            "--check",
+            "--migrate",
+            "--patch",
+            "--verify",
+            "--allow-extra",
+        ],
     )?;
+    if !fl.allow_extra.is_empty() && !(fl.migrate && fl.verify.is_some()) {
+        return Err(usage("--allow-extra needs --migrate --verify"));
+    }
     if fl.migrate {
         if fl.check {
             return Err(usage("--migrate and --check are exclusive"));
@@ -1987,7 +2000,7 @@ pub fn run_changelog(root: &Path, args: &[String]) -> Result<bool> {
             if fl.patch.is_some() || !fl.seams.is_empty() {
                 return Err(usage("--verify covers every seam and writes nothing"));
             }
-            let f = crate::seam_migrate::verify(root, sha)?;
+            let f = crate::seam_migrate::verify_with(root, sha, &fl.allow_extra)?;
             return Ok(f.report("seam-changelog --migrate --verify"));
         }
         let m = crate::seam_migrate::migrate(root, &fl.seams)?;

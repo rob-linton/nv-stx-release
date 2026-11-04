@@ -481,12 +481,26 @@ pub fn tokens(s: &str) -> Vec<String> {
 /// Text preservation for one seam: each old entry equals exactly one fragment row (or, for a row the oracle sees
 /// joined, consecutive rows), and every row is used exactly once.
 pub fn verify_seam(seam: &str, old_body: &str, rows: &[String], f: &mut Findings) {
+    verify_seam_allowing(seam, old_body, rows, &vec![None; rows.len()], f);
+}
+
+/// [`verify_seam`] where `allowed[i]` names row `i`'s fragment when `--allow-extra` lets it exist without an old
+/// entry (a post-migration fragment). Such a row that matches no old entry is reported as an allowed extra (a
+/// warning); every other unmatched row is still an error. Returns the names of the allowed rows that were extras.
+pub fn verify_seam_allowing(
+    seam: &str,
+    old_body: &str,
+    rows: &[String],
+    allowed: &[Option<String>],
+    f: &mut Findings,
+) -> Vec<String> {
+    let mut extras = Vec::new();
     let (Ok(ver), Ok(joined)) = (
         Regex::new(r"^\d+\.\d+$"),
         Regex::new(&format!(r" \| \d+\.\d+ \| {DATE} \| ")),
     ) else {
         f.err("verify: regex");
-        return;
+        return extras;
     };
     let old = oracle_entries(old_body);
     let frs: Vec<Vec<String>> = rows.iter().map(|r| tokens(r)).collect();
@@ -534,12 +548,21 @@ pub fn verify_seam(seam: &str, old_body: &str, rows: &[String], f: &mut Findings
         ));
     }
     for (i, u) in used.iter().enumerate() {
-        if !u {
-            f.err(format!(
-                "{seam}: fragment row {} matches no old entry (duplicated or invented): {}",
+        if *u {
+            continue;
+        }
+        match allowed.get(i).cloned().flatten() {
+            Some(p) => {
+                f.warn(format!(
+                    "verify: {seam}: allowed extra {p} (a post-migration fragment named by --allow-extra; it matches no old entry)"
+                ));
+                extras.push(p);
+            }
+            None => f.err(format!(
+                "{seam}: fragment row {} matches no old entry (duplicated or invented; a post-migration fragment needs --allow-extra <path>): {}",
                 i + 1,
                 rows[i].chars().take(100).collect::<String>()
-            ));
+            )),
         }
     }
     f.warn(format!(
@@ -547,10 +570,17 @@ pub fn verify_seam(seam: &str, old_body: &str, rows: &[String], f: &mut Findings
         old.len(),
         rows.len()
     ));
+    extras
 }
 
 /// `--verify <sha>` on a tree (migrated, or migrated in memory first).
 pub fn verify(root: &Path, sha: &str) -> Result<Findings> {
+    verify_with(root, sha, &[])
+}
+
+/// [`verify`], letting each fragment named in `allow_extra` (a repository path, `--allow-extra`, repeatable) exist
+/// without an old entry. A name that is no fragment of the tree is an error, so a typo never widens the check.
+pub fn verify_with(root: &Path, sha: &str, allow_extra: &[String]) -> Result<Findings> {
     let git = |args: &[&str]| {
         std::process::Command::new("git")
             .current_dir(root)
@@ -596,6 +626,8 @@ pub fn verify(root: &Path, sha: &str) -> Result<Findings> {
         ));
     }
     let (mut olds, mut frags_n) = (0, 0);
+    let mut seen_allowed: Vec<String> = Vec::new();
+    let mut extras: Vec<String> = Vec::new();
     for s in &cat.seam {
         let out = git(&["show", &format!("{sha}:{}", s.doc)])?;
         if !out.status.success() {
@@ -643,13 +675,41 @@ pub fn verify(root: &Path, sha: &str) -> Result<Findings> {
                 rows.len()
             ));
         }
+        let allowed: Vec<Option<String>> = frags
+            .iter()
+            .map(|x| allow_extra.iter().find(|p| **p == x.path).cloned())
+            .collect();
+        seen_allowed.extend(allowed.iter().flatten().cloned());
         olds += oracle_entries(&old_doc[a..z]).len();
         frags_n += rows.len();
-        verify_seam(&s.id, &old_doc[a..z], &rows, &mut f);
+        extras.extend(verify_seam_allowing(
+            &s.id,
+            &old_doc[a..z],
+            &rows,
+            &allowed,
+            &mut f,
+        ));
+    }
+    for p in allow_extra {
+        if !seen_allowed.contains(p) {
+            f.err(format!(
+                "verify: --allow-extra {p}: no such fragment in the tree"
+            ));
+        } else if !extras.contains(p) {
+            f.warn(format!(
+                "verify: --allow-extra {p} matched an old entry, so it was not needed"
+            ));
+        }
     }
     f.warn(format!(
-        "verify: {} seam(s) against {sha}: {olds} old entr(y/ies), {frags_n} fragment(s)",
-        cat.seam.len()
+        "verify: {} seam(s) against {sha}: {olds} old entr(y/ies), {frags_n} fragment(s), {} allowed extra(s){}",
+        cat.seam.len(),
+        extras.len(),
+        if extras.is_empty() {
+            String::new()
+        } else {
+            format!(": {}", extras.join(", "))
+        }
     ));
     Ok(f)
 }
@@ -988,9 +1048,70 @@ mod tests {
                 .any(|w| w.contains("8 old entr(y/ies), 8 fragment(s)")),
             "{f:?}"
         );
+        // a post-migration fragment (the migration PR's own 0.57 fragment, here SEAM-07 0.49), stamped into the block
+        let post = fragment_path("SEAM-07", "0.49", "01-post-migration");
+        u.w(
+            &post,
+            "| 0.49 | 4 November 2026 | Post-migration change |\n",
+        );
+        let p = crate::seam_stamp::plan(&u.0, &[]).unwrap();
+        crate::seam_stamp::apply(&u.0, &p).unwrap();
+        let f = verify(&u.0, sha).unwrap();
+        assert!(
+            !f.ok() && f.has("--allow-extra"),
+            "DENY: an unnamed extra fragment: {f:?}"
+        );
+        let f = verify_with(&u.0, sha, std::slice::from_ref(&post)).unwrap();
+        assert!(f.ok(), "PRESERVE: the named extra: {f:?}");
+        assert!(
+            f.warnings
+                .iter()
+                .any(|w| w.contains(&format!("allowed extra {post}"))),
+            "listed as an allowed extra: {f:?}"
+        );
+        let typo = fragment_path("SEAM-07", "0.49", "01-post-migratoin");
+        let f = verify_with(&u.0, sha, std::slice::from_ref(&typo)).unwrap();
+        assert!(
+            !f.ok() && f.has("no such fragment"),
+            "falsification: a misnamed --allow-extra widens nothing: {f:?}"
+        );
+        let second = fragment_path("SEAM-01", "0.49", "01-another");
+        u.w(&second, "| 0.49 | 4 November 2026 | Another one |\n");
+        let p = crate::seam_stamp::plan(&u.0, &[]).unwrap();
+        crate::seam_stamp::apply(&u.0, &p).unwrap();
+        let f = verify_with(&u.0, sha, std::slice::from_ref(&post)).unwrap();
+        assert!(
+            !f.ok(),
+            "DENY: a second, unnamed extra beside a named one: {f:?}"
+        );
+        let f = verify_with(&u.0, sha, &[post.clone(), second.clone()]).unwrap();
+        assert!(f.ok(), "PRESERVE: both named: {f:?}");
+        let a = |v: &[&str]| v.iter().map(|x| (*x).to_owned()).collect::<Vec<_>>();
+        let e = crate::seam_stamp::run_changelog(&u.0, &a(&["--allow-extra", &post])).unwrap_err();
+        assert_eq!(
+            crate::seam_stamp::exit_code(&e),
+            2,
+            "--allow-extra needs --migrate --verify"
+        );
+        assert!(
+            crate::seam_stamp::run_changelog(
+                &u.0,
+                &a(&[
+                    "--migrate",
+                    "--verify",
+                    sha,
+                    "--allow-extra",
+                    &post,
+                    "--allow-extra",
+                    &second
+                ])
+            )
+            .unwrap(),
+            "the CLI passes with both named"
+        );
         let frag = fragment_path("SEAM-07", "0.48", "01-later");
         u.w(&frag, "| 0.48 | 4 November 2026 | Lat |\n");
-        let f = verify(&u.0, sha).unwrap();
+        let f = verify_with(&u.0, sha, &[post, second]).unwrap();
         assert!(!f.ok(), "DENY: a changed word: {f:?}");
     }
 

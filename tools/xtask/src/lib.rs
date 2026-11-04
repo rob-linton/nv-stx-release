@@ -45,10 +45,11 @@ const USAGE: &str = "usage: cargo xtask <command>
                                     --patch writes a `git apply -p1` patch of the stamped view, --derived-edits
                                     lists hand edits of derived regions since BASE-REV (exit 1 when any);
                                     exit 3 = bad input (§3.21, 0.57)
-  seam-changelog [--seam SEAM-NN]... [--check] [--migrate [--patch PATH] [--verify SHA]]
+  seam-changelog [--seam SEAM-NN]... [--check] [--migrate [--patch PATH] [--verify SHA [--allow-extra FRAGMENT]...]]
                                     the generated Changelog blocks only; --migrate turns the hand-written
                                     Changelog sections into fragments (once), --verify checks the text against
-                                    the pinned pre-migration commit (exit 4 = cannot verify, NO DATA)
+                                    the pinned pre-migration commit (exit 4 = cannot verify, NO DATA);
+                                    --allow-extra names a post-migration fragment that has no old entry
   check-unsafe                      forbid/allowlist and // SAFETY: clauses (§3.10)
   check-deps [--base REF]           classes, lockfile-without-manifest, no C/C++ outside the shim trees and header-only interface files, no direct ring,
                                     fuzz-deny scope (§3.14; no publication-age rule since SEAM-01 0.4)
