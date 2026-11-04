@@ -1,5 +1,5 @@
 x-nv-stx-seam = "SEAM-14"
-x-nv-stx-seam-version = "0.17"
+x-nv-stx-seam-version = "0.16"
 
 # SEAM-14 authn-authz codes, domain 0x0E (SEAM-20 §3.4 fragment format; OD-ERR-02 (a)).
 # Meanings: SEAM-14 §6. Kind and retry: the SEAM-14 0.9 §6 kind-and-retry table. It agrees with each SEAM-20 §3.6 AUZ

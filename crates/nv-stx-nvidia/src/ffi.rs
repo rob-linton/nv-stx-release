@@ -463,7 +463,7 @@ pub(crate) mod mock {
         o.build_flags = FLAGS.load(Ordering::SeqCst);
         o.vendor_pins_digest = [PINS_BYTE.load(Ordering::SeqCst) as u8; 32];
         // The mock stands for a shim built at the current seam version (SEAM-10 0.2: taken from the constant, so a
-        // version bump never leaves the mock behind; the test that reads it keeps its own literal).
+        // version bump never leaves the mock behind; the test that reads it holds the constant to the catalogue).
         for (i, b) in crate::SEAM_VERSION
             .bytes()
             .take(o.seam_version.len() - 1)
