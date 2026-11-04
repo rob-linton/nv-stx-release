@@ -2940,6 +2940,31 @@ mod tests {
         }
     }
 
+    /// SEAM-20 0.21 (the IO fragment, `schemas/errors/io.v1.toml`), both halves. PRESERVE: a negative may expect a
+    /// registered SEAM-05 code such as `IO_PRECONDITION_FAILED`. DENY: an invented IO name, the retired
+    /// `IO_PERMIT_MISMATCH` and the held `IO_FENCED` (classified in SEAM-05 §6, not registered) are refused before any
+    /// card command.
+    #[test]
+    fn wp_d0_03_a_negative_may_expect_a_registered_io_code() {
+        assert!(
+            validate_plan(
+                &refused_plan("IO_PRECONDITION_FAILED"),
+                Target::OffCardDryRun
+            )
+            .is_ok(),
+            "a registered IO code is a valid expected guard"
+        );
+        for name in ["IO_NOT_A_CODE", "IO_PERMIT_MISMATCH", "IO_FENCED"] {
+            let refused = validate_plan(&refused_plan(name), Target::OffCardDryRun)
+                .err()
+                .is_some_and(|e| {
+                    e.iter()
+                        .any(|m| m.contains("not a registered SEAM-20 code"))
+                });
+            assert!(refused, "{name} must be refused");
+        }
+    }
+
     #[test]
     fn wp_d0_03_observed_guard_reads_only_well_formed_reports_for_its_id() {
         let s =

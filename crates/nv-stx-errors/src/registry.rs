@@ -285,13 +285,144 @@ mod tests {
         }
     }
 
-    /// MD, PF, DEP, EXT, S3, ID, MGT, NET, ADM and CON: the generated constants, kinds, default retry classes and
+    /// SEAM-20 0.21, the IO fragment. PRESERVE: every code in the `codes` object of the hand-written fixture
+    /// schemas/errors/fixtures/io/codes.v1.json (copied from the SEAM-05 0.4 §6 Kind and Retry columns, not from the
+    /// fragment) resolves to an Active entry in domain 0x05 with the fixture's value, kind, default retry and default
+    /// effect, and the fixture names every registered IO code. DENY: the retired `IO_PERMIT_MISMATCH` (ordinal 7, the
+    /// one reserved ordinal), the held `IO_FENCED` (ordinal 10), an ordinal past the table (31) and an invented name
+    /// resolve to nothing, so a raise site or a negative assertion can never name an unregistered IO code.
+    #[test]
+    fn ct_err_02_io_codes_resolve() {
+        let fixture = include_str!("../../../schemas/errors/fixtures/io/codes.v1.json");
+        let mut seen = 0;
+        for line in fixture.lines() {
+            let l = line.trim().trim_end_matches(',');
+            let Some((k, v)) = l.split_once(": ") else {
+                continue;
+            };
+            let name = k.trim_matches('"');
+            if !name.starts_with("IO_") {
+                continue; // `positions` keys start with 0x: ct_err_02_io_no_ordinal_reused reads them
+            }
+            let f: Vec<&str> = v.trim_matches('"').split(' ').collect();
+            let [hex, kind, retry, effect] = f[..] else {
+                panic!("{name}: want \"<hex> <kind> <retry> <effect>\"");
+            };
+            let want = u32::from_str_radix(hex.trim_start_matches("0x"), 16).expect("hex");
+            let e = lookup_name(name).unwrap_or_else(|| panic!("{name} is not registered"));
+            assert_eq!(e.status(), CodeStatus::Active, "{name}");
+            assert_eq!(e.code().domain(), 0x05, "{name}");
+            assert_eq!(e.code().get(), want, "{name} value");
+            assert_eq!(e.kind().public_code(), kind, "{name} kind");
+            assert_eq!(e.retry().name(), retry, "{name} retry");
+            assert_eq!(e.retry_allowed(), &[e.retry()], "{name} retry_allowed");
+            assert_eq!(e.effect().name(), effect, "{name} effect");
+            seen += 1;
+        }
+        assert_eq!(seen, 9, "the nine registered SEAM-05 §6 rows");
+        assert_eq!(
+            entries().filter(|e| e.code().domain() == 0x05).count(),
+            seen,
+            "no registered IO code missing from the fixture"
+        );
+        assert_eq!(crate::io::RESERVED, &[7]);
+        for wire in [0x0500_0007, 0x0500_000A, 0x0500_001F] {
+            let c = ErrorCode::from_wire(wire).expect("valid layout");
+            assert!(lookup(c).is_none(), "{wire:#010x} must not resolve");
+        }
+        for name in ["IO_PERMIT_MISMATCH", "IO_FENCED", "IO_NOT_A_CODE"] {
+            assert!(lookup_name(name).is_none(), "{name} must not resolve");
+        }
+    }
+
+    /// SEAM-20 0.21, the IO retry and effect classes. `decide()` does not exist yet (retry.rs: it arrives with the
+    /// backoff slice), so the classification is proven through `CodeEntry`, `Builder` and `map::rpc`.
+    /// PRESERVE: `IO_COMMIT_AMBIGUOUS` with `ReconcileRef::Commit` keeps its code, effect `unknown` and retry `reconcile`
+    /// through `to_status`/`decode_status`; the problem status is 412 for `IO_PRECONDITION_FAILED` (never for a
+    /// conflict, INV-IO-52) and 503 for `IO_PUBLISH_CONFLICT`. DENY: `IO_GENERATION_EXISTS` refuses `client_restart`,
+    /// and a peer status claiming it decodes as `no` with a `RetryNotAllowed` defect.
+    #[test]
+    fn ct_err_02_io_retry_and_effect() {
+        use crate::ReconcileRef;
+        use crate::io;
+        use crate::map::problem::http_status_for;
+        use crate::map::rpc::{Call, PeerDefect, decode_status};
+
+        let commit = ReconcileRef::Commit { commit_id: 0x5EED };
+        let e = crate::NvStxError::builder(io::IO_COMMIT_AMBIGUOUS)
+            .reconcile(commit)
+            .build();
+        assert_eq!(
+            e.code(),
+            io::IO_COMMIT_AMBIGUOUS,
+            "INV-ERR-13 kept the code"
+        );
+        assert_eq!(e.effect(), Effect::Unknown);
+        assert_eq!(e.retry(), RetryClass::Reconcile);
+        assert_eq!(e.reconcile(), Some(&commit));
+        let d = decode_status(&e.to_status(), 64, Call::Mutation(None));
+        assert_eq!(d.code, io::IO_COMMIT_AMBIGUOUS);
+        assert_eq!(d.kind, crate::ErrorKind::OutcomeUnknown);
+        assert_eq!(
+            (d.retry, d.effect),
+            (RetryClass::Reconcile, Effect::Unknown)
+        );
+        assert_eq!(d.reconcile, Some(commit));
+        assert!(d.defects.is_empty(), "{:?}", d.defects);
+
+        let status = |c: ErrorCode| http_status_for(lookup(c).expect("registered"));
+        assert_eq!(status(io::IO_PRECONDITION_FAILED), 412);
+        assert_eq!(status(io::IO_PUBLISH_CONFLICT), 503);
+        assert_eq!(status(io::IO_GENERATION_EXISTS), 500);
+
+        let g = lookup(io::IO_GENERATION_EXISTS).expect("registered");
+        assert!(g.allows_retry(RetryClass::No), "paired positive");
+        assert!(!g.allows_retry(RetryClass::ClientRestart), "not retryable");
+        let mut s = crate::NvStxError::builder(io::IO_GENERATION_EXISTS)
+            .build()
+            .to_status();
+        let d = decode_status(&s, 64, Call::Mutation(None));
+        assert_eq!(d.retry, RetryClass::No);
+        assert!(d.defects.is_empty(), "paired positive: {:?}", d.defects);
+        let wire = u32::from(RetryClass::ClientRestart.to_wire());
+        s.retry = wire;
+        let d = decode_status(&s, 64, Call::Mutation(None));
+        assert_eq!(d.code, io::IO_GENERATION_EXISTS);
+        assert_eq!(d.retry, RetryClass::No, "the peer's retry class is refused");
+        assert!(
+            d.defects.contains(&PeerDefect::RetryNotAllowed { wire }),
+            "{:?}",
+            d.defects
+        );
+    }
+
+    /// SEAM-20 INV-ERR-13 on the IO ambiguous commit, DENY half: an `IO_COMMIT_AMBIGUOUS` without its `ReconcileRef`
+    /// is a defect (debug assertion). The PRESERVE half is `ct_err_02_io_retry_and_effect`.
+    #[cfg(debug_assertions)]
+    #[test]
+    #[should_panic(expected = "INV-ERR-13")]
+    fn ct_err_02_io_commit_ambiguous_without_reconcile_is_a_defect() {
+        let _ = crate::NvStxError::builder(crate::io::IO_COMMIT_AMBIGUOUS).build();
+    }
+
+    /// The release half of the same rule: without a `ReconcileRef` the error becomes `ERR_INTERNAL`, keeps the
+    /// unknown effect and never suggests a replay.
+    #[cfg(not(debug_assertions))]
+    #[test]
+    fn ct_err_02_io_commit_ambiguous_without_reconcile_is_a_defect() {
+        let e = crate::NvStxError::builder(crate::io::IO_COMMIT_AMBIGUOUS).build();
+        assert_eq!(e.code(), err::ERR_INTERNAL);
+        assert_eq!(e.effect(), Effect::Unknown);
+        assert_eq!(e.retry(), RetryClass::No);
+    }
+
+    /// MD, PF, DEP, EXT, S3, ID, MGT, NET, ADM, CON and IO: the generated constants, kinds, default retry classes and
     /// default effects equal the values hand-copied into
-    /// schemas/errors/fixtures/{md,pf,dep,ext,s3,id,mgt,net,adm,con}/codes.v1.json (from the SEAM-20 §3.6 tables; for S3
-    /// from the SEAM-07 §3.23 kinds and each kind's default; for ID from the SEAM-13 §6.1 table; for MGT from the
+    /// schemas/errors/fixtures/{md,pf,dep,ext,s3,id,mgt,net,adm,con,io}/codes.v1.json (from the SEAM-20 §3.6 tables;
+    /// for S3 from the SEAM-07 §3.23 kinds and each kind's default; for ID from the SEAM-13 §6.1 table; for MGT from the
     /// SEAM-17 §3.8 table and the SEAM-20 §3.6 MGT registration; for NET from the SEAM-12 §6 table; for CON from the
-    /// SEAM-23 §6.1 table and the SEAM-20 §3.6 CON registration), and every registered code of the domain is in the
-    /// fixture (CT-ERR-02). The name predates the later domains and is kept because committed verification manifests
+    /// SEAM-23 §6.1 table and the SEAM-20 §3.6 CON registration; for IO from the SEAM-05 §6 table), and every
+    /// registered code of the domain is in the fixture (CT-ERR-02). The name predates the later domains and is kept because committed verification manifests
     /// cite it.
     #[test]
     fn ct_err_02_md_pf_constants_match_golden_fixtures() {
@@ -356,6 +487,13 @@ mod tests {
                 "CON_",
                 0x17,
                 32,
+            ),
+            (
+                include_str!("../../../schemas/errors/fixtures/io/codes.v1.json"),
+                "IO_",
+                0x05,
+                // the nine registered SEAM-05 §6 rows (SEAM-20 0.21); `positions` keys start with 0x and are skipped
+                9,
             ),
         ] {
             let mut seen = 0;
