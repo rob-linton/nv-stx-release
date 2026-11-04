@@ -1203,11 +1203,7 @@ pub fn render_patch_opts(
     changes: &BTreeMap<String, String>,
     empty_prefixes: bool,
 ) -> Result<String> {
-    static N: std::sync::atomic::AtomicUsize = std::sync::atomic::AtomicUsize::new(0);
-    let n = N.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
-    let tmp =
-        std::env::temp_dir().join(format!("nvstx-seam-stamp-patch-{}-{n}", std::process::id()));
-    let _ = std::fs::remove_dir_all(&tmp);
+    let tmp = unique_tmp_dir("nvstx-seam-stamp-patch")?;
     let guard = TmpDir(tmp.clone());
     for side in ["a", "b"] {
         std::fs::create_dir_all(tmp.join(side))?;
@@ -1227,6 +1223,10 @@ pub fn render_patch_opts(
         std::fs::write(to, text)?;
     }
     let mut cmd = git(&tmp);
+    // never let git discover a repository above the scratch directory
+    if let Some(parent) = tmp.parent() {
+        cmd.env("GIT_CEILING_DIRECTORIES", parent);
+    }
     cmd.args([
         "diff",
         "--no-index",
@@ -1277,6 +1277,30 @@ pub fn render_patch_opts(
     }
     chunks.sort_by(|a, b| a.lines().next().cmp(&b.lines().next()));
     Ok(chunks.concat())
+}
+
+/// Creates a new scratch directory under the system temporary directory, exclusively (mode 0700; a name that exists
+/// already is never reused, the next random suffix is tried instead).
+fn unique_tmp_dir(prefix: &str) -> Result<PathBuf> {
+    use std::hash::BuildHasher;
+    use std::os::unix::fs::DirBuilderExt;
+    static N: std::sync::atomic::AtomicUsize = std::sync::atomic::AtomicUsize::new(0);
+    let base = std::env::temp_dir();
+    for _ in 0..32 {
+        let n = N.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+        // RandomState carries per-process random keys: a suffix nobody can predict, without reading the clock
+        let r = std::collections::hash_map::RandomState::new().hash_one((std::process::id(), n));
+        let p = base.join(format!("{prefix}-{}-{n}-{r:016x}", std::process::id()));
+        match std::fs::DirBuilder::new().mode(0o700).create(&p) {
+            Ok(()) => return Ok(p),
+            Err(e) if e.kind() == std::io::ErrorKind::AlreadyExists => continue,
+            Err(e) => return Err(e).with_context(|| format!("creating {}", p.display())),
+        }
+    }
+    anyhow::bail!(
+        "no unique scratch directory under {} after 32 tries",
+        base.display()
+    )
 }
 
 /// Removes a scratch directory on drop.
@@ -1385,24 +1409,63 @@ pub fn derived_edits(spec: &Spec, base: &Tree, head: &Tree) -> Vec<DerivedEdit> 
     out
 }
 
-/// True when every changed line between the two trees lies inside a derived region (and no file appears or goes):
-/// the pure-stamp change of plan-check A4, and the derived-spec coverage oracle.
+/// True when the two trees differ only as a stamp does (the pure-stamp change of plan-check A4, and the derived-spec
+/// coverage oracle). Token level: no file appears or goes; outside the Changelog block the same lines stay in the same
+/// order, and a line that changes differs from its base line only in the values the spec captures (its shape, the
+/// line with every captured value blanked, is unchanged), so no line is inserted, deleted or extended; inside the
+/// block the markers, table head and rule stay and every line is a table row (rule C4 then ties each row to a
+/// fragment).
 pub fn only_derived_changes(spec: &Spec, base: &Tree, head: &Tree) -> bool {
     let keys: BTreeSet<&String> = base.keys().chain(head.keys()).collect();
     keys.into_iter().all(|k| match (base.get(k), head.get(k)) {
-        (Some(b), Some(h)) => {
-            let mask = |t: &str| -> Vec<String> {
-                let d = spec.derived_lines(k, t);
-                t.split('\n')
-                    .enumerate()
-                    .filter(|(i, _)| !d.contains(i))
-                    .map(|(_, l)| l.to_owned())
-                    .collect()
-            };
-            b == h || mask(b) == mask(h)
-        }
+        (Some(b), Some(h)) => b == h || stamp_only_file(spec, k, b, h),
         _ => false,
     })
+}
+
+/// One file of [`only_derived_changes`].
+fn stamp_only_file(spec: &Spec, path: &str, b: &str, h: &str) -> bool {
+    let bl: Vec<&str> = b.split('\n').collect();
+    let hl: Vec<&str> = h.split('\n').collect();
+    let shapes = |text: &str, lines: &[&str]| -> BTreeMap<usize, (String, Vec<String>)> {
+        let mut by_line: BTreeMap<usize, Vec<Hit>> = BTreeMap::new();
+        for x in spec.hits(path, text) {
+            by_line.entry(x.line).or_default().push(x);
+        }
+        by_line
+            .into_iter()
+            .map(|(i, mut hs)| {
+                let mut shape = lines.get(i).copied().unwrap_or_default().to_owned();
+                hs.sort_by_key(|x| std::cmp::Reverse(x.start));
+                for x in &hs {
+                    shape.replace_range(x.start..x.end, "\u{0}");
+                }
+                let kinds = hs.iter().map(|x| x.kind.clone()).collect();
+                (i, (shape, kinds))
+            })
+            .collect()
+    };
+    let (bs, hs) = (shapes(b, &bl), shapes(h, &hl));
+    let same = |bi: std::ops::Range<usize>, hi: std::ops::Range<usize>| -> bool {
+        bi.len() == hi.len()
+            && bi.zip(hi).all(|(i, j)| {
+                bl[i] == hl[j] || matches!((bs.get(&i), hs.get(&j)), (Some(x), Some(y)) if x == y)
+            })
+    };
+    match (spec.block_range(path, b), spec.block_range(path, h)) {
+        (None, None) => same(0..bl.len(), 0..hl.len()),
+        (Some((b0, b1)), Some((h0, h1))) => {
+            let head_ok = b1 >= b0 + 3
+                && h1 >= h0 + 3
+                && bl[b0..b0 + 3] == hl[h0..h0 + 3]
+                && bl[b1] == hl[h1]
+                && hl[h0 + 3..h1]
+                    .iter()
+                    .all(|r| r.starts_with("| ") && r.ends_with(" |"));
+            head_ok && same(0..b0, 0..h0) && same(b1 + 1..bl.len(), h1 + 1..hl.len())
+        }
+        _ => false,
+    }
 }
 
 /// Reads `paths` at a git revision; a path absent there is absent from the tree. `None` when git fails.
@@ -1436,8 +1499,9 @@ pub fn disk_tree(root: &Path, paths: &[String]) -> Tree {
         .collect()
 }
 
-/// Plan-check A4 on a real change: the changed files at the merge base and in the working tree differ only inside
-/// derived regions.
+/// Plan-check A4 on a real change: every changed path is present at the merge base and in the working tree (a path
+/// missing from either, such as a new file, a deletion or a name git quoted, is not a pure stamp), and they differ only
+/// as a stamp does ([`only_derived_changes`]). `changed` must hold raw paths (`git … -z`).
 pub fn pure_stamp_change(root: &Path, base_rev: &str, changed: &[String]) -> bool {
     let Ok(spec) = Spec::load(root) else {
         return false;
@@ -1445,7 +1509,32 @@ pub fn pure_stamp_change(root: &Path, base_rev: &str, changed: &[String]) -> boo
     let Some(base) = git_tree(root, base_rev, changed) else {
         return false;
     };
-    !changed.is_empty() && only_derived_changes(&spec, &base, &disk_tree(root, changed))
+    let head = disk_tree(root, changed);
+    !changed.is_empty()
+        && changed
+            .iter()
+            .all(|p| base.contains_key(p) && head.contains_key(p))
+        && only_derived_changes(&spec, &base, &head)
+}
+
+/// The paths a `git` command lists with `-z` (raw names, never quoted).
+pub fn git_paths_z(root: &Path, args: &[&str]) -> Result<Vec<String>> {
+    let o = git(root)
+        .args(args)
+        .arg("-z")
+        .output()
+        .context("running git")?;
+    if !o.status.success() {
+        anyhow::bail!(
+            "git {args:?} failed: {}",
+            String::from_utf8_lossy(&o.stderr).trim()
+        );
+    }
+    Ok(String::from_utf8_lossy(&o.stdout)
+        .split('\0')
+        .filter(|p| !p.is_empty())
+        .map(str::to_owned)
+        .collect())
 }
 
 fn git(dir: &Path) -> std::process::Command {
@@ -1492,13 +1581,14 @@ pub fn stamp_state(root: &Path) -> StampState {
     }
 }
 
-/// Plan-check A5 as approved: dist always refuses drift; pending fragments are refused only when `strict` (package-core
-/// and release-profile builds that are not examples), else noted as `dist: stamps pending: <n>`.
+/// Plan-check A5, option (a): drift is always refused; pending fragments are refused only when `strict`
+/// (`package-core`), and `xtask dist` (never strict, whatever its profile) only notes them as
+/// `dist: stamps pending: <n>`.
 pub fn dist_decision(state: &StampState, strict: bool) -> Result<Option<String>, String> {
     match state {
         StampState::Clean => Ok(None),
         StampState::Pending(n) if strict => Err(format!(
-            "stamps pending: {n} changelog fragment(s) not stamped; a release build needs a stamped tree (`cargo xtask seam-stamp --check`, SEAM-01 §3.21 R3)"
+            "stamps pending: {n} changelog fragment(s) not stamped; the core package needs a stamped tree (`cargo xtask seam-stamp --check`, SEAM-01 §3.21 R3)"
         )),
         StampState::Pending(n) => Ok(Some(format!("dist: stamps pending: {n}"))),
         StampState::Drift(v) => Err(format!(
@@ -1508,9 +1598,14 @@ pub fn dist_decision(state: &StampState, strict: bool) -> Result<Option<String>,
     }
 }
 
-/// Owner ruling R3: refuses pending fragments and drift.
+/// Owner ruling R3 for `package-core`: refuses pending fragments and drift.
 pub fn strict_check(root: &Path) -> Result<(), String> {
     dist_decision(&stamp_state(root), true).map(|_| ())
+}
+
+/// `xtask dist`'s gate: refuses drift, notes pending fragments (`Ok(Some(note))`), at every profile.
+pub fn dist_gate(root: &Path) -> Result<Option<String>, String> {
+    dist_decision(&stamp_state(root), false)
 }
 
 /// Files that carry a seam's document version as a literal on purpose until their owner decouples them (owner ruling on
@@ -1782,21 +1877,12 @@ fn run_derived_edits(root: &Path, base: &str) -> Result<bool> {
     if !ok.status.success() {
         anyhow::bail!("seam-stamp: --derived-edits {base}: not a commit");
     }
-    let lines = |args: &[&str]| -> Result<Vec<String>> {
-        let o = git(root).args(args).output().context("running git")?;
-        if !o.status.success() {
-            anyhow::bail!(
-                "git {args:?} failed: {}",
-                String::from_utf8_lossy(&o.stderr)
-            );
-        }
-        Ok(String::from_utf8_lossy(&o.stdout)
-            .lines()
-            .map(str::to_owned)
-            .collect())
-    };
-    let mut changed = lines(&["diff", "--name-only", base])?;
-    changed.extend(lines(&["ls-files", "--others", "--exclude-standard"])?);
+    // raw names (-z): a quoted non-ASCII name would read as a path absent from both trees
+    let mut changed = git_paths_z(root, &["diff", "--name-only", base])?;
+    changed.extend(git_paths_z(
+        root,
+        &["ls-files", "--others", "--exclude-standard"],
+    )?);
     changed.sort();
     changed.dedup();
     let spec = Spec::load(root)?;
@@ -3275,7 +3361,8 @@ mod tests {
         );
     }
 
-    /// CT-WS-64 (A5): dist always refuses drift; pending fragments only in strict builds, else a note.
+    /// CT-WS-64 (A5, option (a)): dist refuses drift and only notes pending fragments, at every profile; package-core
+    /// (strict) refuses both.
     #[test]
     fn ct_ws_64_dist_gate() {
         assert_eq!(dist_decision(&StampState::Clean, true), Ok(None));
@@ -3297,12 +3384,25 @@ mod tests {
         let s = synth("ct-ws-64-a5");
         assert_eq!(stamp_state(&s.0), StampState::Clean);
         assert!(strict_check(&s.0).is_ok());
+        assert_eq!(
+            dist_gate(&s.0),
+            Ok(None),
+            "PRESERVE: dist on a stamped tree"
+        );
         s.w(
             &fragment_path("SEAM-07", "0.11", "01-next"),
             &format!("{}\n", row("0.11", "Next")),
         );
         assert_eq!(stamp_state(&s.0), StampState::Pending(1));
-        assert!(strict_check(&s.0).is_err());
+        assert!(
+            strict_check(&s.0).is_err(),
+            "DENY: package-core with a pending fragment"
+        );
+        assert_eq!(
+            dist_gate(&s.0),
+            Ok(Some("dist: stamps pending: 1".into())),
+            "PRESERVE: dist only notes a pending fragment (any profile)"
+        );
         s.w(
             "crates/nv-stx-s3/src/lib.rs",
             &s.r("crates/nv-stx-s3/src/lib.rs")
@@ -3312,6 +3412,145 @@ mod tests {
             matches!(stamp_state(&s.0), StampState::Drift(_)),
             "drift beside a pending fragment"
         );
+        assert!(dist_gate(&s.0).is_err(), "DENY: dist on a drifting tree");
+        assert!(strict_check(&s.0).is_err());
+    }
+
+    /// CT-WS-64 (CT-WS-16 exemption, token level): a stamp-only change is pure; a derived line extended with code, a
+    /// derived-shaped line inserted or deleted, and trailing text after a schema-header comment are not.
+    #[test]
+    fn ct_ws_64_pure_stamp_is_token_level() {
+        let s = synth("ct-ws-64-token");
+        s.w(
+            &fragment_path("SEAM-07", "0.11", "01-next"),
+            &format!("{}\n", row("0.11", "Next")),
+        );
+        let p = plan(&s.0, &[]).unwrap();
+        let base: Tree = p.changes.keys().map(|k| (k.clone(), s.r(k))).collect();
+        let spec = spec();
+        assert!(
+            only_derived_changes(&spec, &base, &p.changes),
+            "PRESERVE: the stamp"
+        );
+        let lib = "crates/nv-stx-s3/src/lib.rs";
+        let admin = "crates/nv-stx-s3/src/admin.rs";
+        let yaml = "schemas/s3/c.v1.yaml";
+        let decl = "pub const SEAM_VERSION: &str = \"0.11\";";
+        assert!(p.changes[lib].contains(decl), "harness");
+        let mutants: Vec<(&str, String, &str)> = vec![
+            (
+                lib,
+                p.changes[lib].replace(
+                    decl,
+                    &format!("{decl} pub fn backdoor() -> bool {{ true }}"),
+                ),
+                "code after a derived line",
+            ),
+            (
+                lib,
+                p.changes[lib].replace(decl, &format!("{decl}\n{decl}")),
+                "a derived-shaped line inserted",
+            ),
+            (
+                admin,
+                p.changes[admin]
+                    .lines()
+                    .filter(|l| !l.contains("ADMIN_SEAM_VERSION"))
+                    .map(|l| format!("{l}\n"))
+                    .collect(),
+                "a derived line deleted",
+            ),
+            (
+                yaml,
+                p.changes[yaml].replace(
+                    "# x-nv-stx-seam-version: 0.11",
+                    "# x-nv-stx-seam-version: 0.11 trailing",
+                ),
+                "trailing text after a schema-header comment",
+            ),
+        ];
+        for (path, text, why) in mutants {
+            assert_ne!(
+                &text, &p.changes[path],
+                "harness: the mutant changes {path}"
+            );
+            let mut head = p.changes.clone();
+            head.insert(path.into(), text);
+            assert!(!only_derived_changes(&spec, &base, &head), "DENY: {why}");
+        }
+        let doc = "PLANS/architecture/seams/SEAM-07-s3-api.md";
+        let mut head = p.changes.clone();
+        head.insert(doc.into(), p.changes[doc].replace(TABLE_RULE, "|--|--|--|"));
+        assert!(
+            !only_derived_changes(&spec, &base, &head),
+            "DENY: the block's table rule edited"
+        );
+        let mut head = p.changes.clone();
+        head.insert(
+            doc.into(),
+            p.changes[doc].replace(END_MARKER, &format!("not a row\n{END_MARKER}")),
+        );
+        assert!(
+            !only_derived_changes(&spec, &base, &head),
+            "DENY: a non-row line in the block"
+        );
+    }
+
+    /// CT-WS-16 with a non-ASCII path: ci's changed-file list names it raw (git quotes it otherwise), the pure-stamp
+    /// check reads it in both trees, and a path missing from both (a quoted name) is never pure.
+    #[test]
+    fn ct_ws_64_pure_stamp_non_ascii_and_missing_paths() {
+        let s = synth("ct-ws-64-quoted");
+        let odd = "schemas/s3/\u{e9}t\u{e9}.v1.yaml";
+        s.w(
+            odd,
+            "# x-nv-stx-seam: SEAM-07\n# x-nv-stx-seam-version: 0.10\nopenapi: 3.1.0\n",
+        );
+        s.w(
+            &fragment_path("SEAM-07", "0.11", "01-next"),
+            &format!("{}\n", row("0.11", "Next")),
+        );
+        assert!(sh(&s.0, &["init", "-q", "-b", "main"]).status.success());
+        assert!(sh(&s.0, &["add", "-A"]).status.success());
+        assert!(sh(&s.0, &["commit", "-q", "-m", "base"]).status.success());
+        apply_plan(&s);
+        let changed = crate::ci::changed_files(&s.0, "HEAD");
+        assert!(
+            changed.iter().any(|p| p == odd),
+            "raw name listed: {changed:?}"
+        );
+        assert!(
+            changed.iter().all(|p| !p.starts_with('"')),
+            "no quoted name: {changed:?}"
+        );
+        assert!(pure_stamp_change(&s.0, "HEAD", &changed), "PRESERVE");
+        let mut quoted = changed.clone();
+        quoted.push("\"schemas/s3/\\303\\251t\\303\\251.v1.yaml\"".into());
+        assert!(
+            !pure_stamp_change(&s.0, "HEAD", &quoted),
+            "DENY: a path in neither tree"
+        );
+        s.w(odd, &format!("{}extra: 1\n", s.r(odd)));
+        assert!(
+            !pure_stamp_change(&s.0, "HEAD", &changed),
+            "DENY: a non-derived line in it"
+        );
+        let z = git_paths_z(&s.0, &["diff", "--name-only", "HEAD"]).unwrap();
+        assert!(z.iter().any(|p| p == odd), "{z:?}");
+    }
+
+    /// render_patch's scratch directories are new, distinct and private.
+    #[test]
+    fn unique_tmp_dirs() {
+        use std::os::unix::fs::PermissionsExt;
+        let a = unique_tmp_dir("nvstx-unique-tmp-test").unwrap();
+        let b = unique_tmp_dir("nvstx-unique-tmp-test").unwrap();
+        assert_ne!(a, b);
+        for d in [&a, &b] {
+            let m = std::fs::metadata(d).unwrap().permissions().mode() & 0o777;
+            assert_eq!(m, 0o700, "{}", d.display());
+            std::fs::remove_dir(d).unwrap();
+        }
     }
 
     /// R2: check-seams runs the version checks on the stamped view, so a fragment whose stamp would leave a broken tree

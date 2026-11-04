@@ -50,20 +50,20 @@ line  = '^version\s*=\s*"(?P<version>\d+\.\d+)"\s*$'
 [[derived]]
 kind  = "version-const"
 paths = ["crates/*/src/**.rs", "services/*/src/**.rs", "providers/*/src/**.rs", "tools/*/src/**.rs"]
-line  = '''^\s*pub\s+const\s+(?P<name>[A-Z][A-Z0-9_]*_SEAM_VERSION)\s*:\s*&(?:'static\s+)?str\s*=\s*"(?P<version>\d+\.\d+)"\s*;'''
+line  = '''^\s*pub\s+const\s+(?P<name>[A-Z][A-Z0-9_]*_SEAM_VERSION)\s*:\s*&(?:'static\s+)?str\s*=\s*"(?P<version>\d+\.\d+)"\s*;\s*$'''
 
 # An owning crate's SEAM_VERSION (public or, in a proc-macro crate, private); the seam is the crate's first
 # `seams-owned` entry.
 [[derived]]
 kind  = "seam-version-const"
 paths = ["crates/*/src/**.rs", "services/*/src/**.rs", "providers/*/src/**.rs", "tools/*/src/**.rs", "tests/*/src/**.rs", "plugins/*/src/**.rs"]
-line  = '''^\s*(?:pub(?:\([a-z]+\))?\s+)?const\s+SEAM_VERSION\s*:\s*&(?:'static\s+)?str\s*=\s*"(?P<version>\d+\.\d+)"\s*;'''
+line  = '''^\s*(?:pub(?:\([a-z]+\))?\s+)?const\s+SEAM_VERSION\s*:\s*&(?:'static\s+)?str\s*=\s*"(?P<version>\d+\.\d+)"\s*;\s*$'''
 
 # A multi-seam crate's SEAM_VERSIONS pairs, on the declaring line; the seam is each pair's first element.
 [[derived]]
 kind    = "seam-version-const"
 paths   = ["crates/*/src/**.rs", "services/*/src/**.rs", "providers/*/src/**.rs", "tools/*/src/**.rs", "tests/*/src/**.rs", "plugins/*/src/**.rs"]
-require = '^\s*pub\s+const\s+SEAM_VERSIONS\s*:'
+require = '^\s*pub\s+const\s+SEAM_VERSIONS\s*:\s*&\[\(&str,\s*&str\)\]\s*=\s*&\[\s*(?:\(\s*"SEAM-\d{2}"\s*,\s*"\d+\.\d+"\s*\)\s*,?\s*)+\]\s*;\s*$'
 line    = '\(\s*"(?P<seam>SEAM-\d{2})"\s*,\s*"(?P<version>\d+\.\d+)"\s*\)'
 
 # Schema headers (SEAM-01 §3.18; the forms `schemas::header` reads, in its 15-line window); the seam is the file's
@@ -88,7 +88,7 @@ max-line = 15
 kind     = "schema-header"
 paths    = ["schemas/**"]
 exclude  = ["schemas/**/fixtures/**"]
-line     = '^\s*(?:#|//|<!--|\*|--|;)?\s*x-nv-stx-seam-version:\s*(?P<version>\d+\.\d+)\b'
+line     = '^\s*(?:#|//|<!--|\*|--|;)?\s*x-nv-stx-seam-version:\s*(?P<version>\d+\.\d+)(?:\s*-->)?\s*$'
 max-line = 15
 
 # Line 1 of every generated file: both digests change when a schema header above changes (SEAM-01 §3.17).
@@ -102,5 +102,5 @@ max-line = 1
 [[derived]]
 kind     = "codegen-hash"
 paths    = ["crates/nv-stx-types/src/generated/id_kinds.rs"]
-line     = '^// The ID-kind registry of SEAM-02 §3\.2, generated from \S+ \(SEAM-02 (?P<version>\d+\.\d+)\)\.'
+line     = '^// The ID-kind registry of SEAM-02 §3\.2, generated from \S+ \(SEAM-02 (?P<version>\d+\.\d+)\)\. Included by `id\.rs`$'
 max-line = 2
