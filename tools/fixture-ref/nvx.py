@@ -715,7 +715,7 @@ def read_tar(blob):
 # anything else is None and step 5 refuses it (DEP_TARGET_MISMATCH), never a number (the Rust verifier read an unparsable
 # part as u64::MAX, which passed every target, and this reference raised ValueError: both are replaced by this rule)
 def release_version(s, max_parts):
-    p = s.split(".")
+    p = s.split(".", max_parts)  # at most max_parts + 1 pieces, as the Rust splitn: a longer value fails the count
     if not 2 <= len(p) <= max_parts or not all(1 <= len(x) <= 9 and x.isascii() and x.isdigit() for x in p):
         return None
     return tuple(int(x) for x in p)

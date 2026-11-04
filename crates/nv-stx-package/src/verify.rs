@@ -91,7 +91,9 @@ fn platform_consistent(pf: &PlatformFacts) -> bool {
 /// SEAM-19 0.32 §3.15 "Version facts": a release version is 2 to `max_parts` dot-separated parts of 1-9 ASCII digits.
 /// Anything else is `None`; step 5 refuses it and never reads it as a number.
 fn release_version(s: &str, max_parts: usize) -> Option<Vec<u64>> {
-    let parts: Vec<&str> = s.split('.').collect();
+    // At most `max_parts + 1` pieces: a longer value is refused by the count without being split further, so the cost
+    // is bounded whatever the input length (the last piece then holds a '.', which no part may contain anyway).
+    let parts: Vec<&str> = s.splitn(max_parts + 1, '.').collect();
     if !(2..=max_parts).contains(&parts.len()) {
         return None;
     }

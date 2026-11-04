@@ -1532,6 +1532,8 @@ part as the largest number, so an empty or non-numeric node fact passed every ta
 - **The target's** `kernel_min` (`n` = 4) and `glibc_max` (`n` = 3) are read the same way, after step 3's grammar
   (`N.N` and `2.N`).
 - **Comparison** is numeric part by part, and a missing trailing part reads as 0 (`6.8` = `6.8.0`).
+- **Order and message:** the facts and targets are read after step 5's profile and consistency checks and before the
+  field comparison, and the refusal message names the fact, never a node or manifest value.
 - **OS, BSP, card and DOCA** stay exact matches against the node's fact as reported. `PlatformFacts.bsp` is the BOM's
   `os.bsp` form (`4.16.0.14075` on fsp01 r2), so a target label such as `BF-BSP-4.16.0` never matches it by prefix, by
   number or after normalisation (OD-DEP-35).
