@@ -1,0 +1,767 @@
+//! The lb's C2 META client (WP-D0-16 P5-3d-1), both halves, on a real storage session against the in-process acceptor
+//! (`session/acceptor.rs`). Independent oracles: the acceptor decodes the lb's requests with nv-stx-rpc's prost mirror
+//! and checks them with `validate_meta_envelope` from the receiver's side; it answers with SEAM-08's golden `exec.v1`
+//! META responses, or with an `ErrorStatus` encoded by nv-stx-errors; and the expected values are SEAM-03's golden
+//! `md-lb-adapter` bodies (both laid by `tools/fixture-ref/`), never the lb's own encoder.
+#![allow(
+    clippy::expect_used,
+    clippy::unwrap_used,
+    clippy::panic,
+    clippy::indexing_slicing,
+    reason = "tests"
+)]
+
+use std::path::Path;
+use std::sync::Arc;
+use std::sync::atomic::{AtomicUsize, Ordering};
+
+use nv_stx_locks::time::MonotonicClock;
+use nv_stx_metadata::lb_adapter::wire;
+use nv_stx_rpc::features::Feature;
+use nv_stx_s3::sigv4::{
+    AccessKeyId, EndpointBindingRef, SigV4Date, SigningKeyProvider as _, SigningRegion,
+};
+use nv_stx_types::NamespaceScope;
+use nv_stx_types::context::EndpointBinding;
+use nv_stx_types::generation::EndpointGeneration;
+use nv_stx_types::id::TypedId;
+
+use super::*;
+use crate::session::Held;
+use crate::session::tests::acceptor::{Answer, Report, Script, code_for, golden_exec};
+use crate::session::tests::{case, with_streams};
+use crate::signing::{CredentialLookup, LbSigningKeyProvider};
+
+/// One SEAM-03 golden `md-lb-adapter` case's bytes (`schemas/rpc/fixtures/md-lb-adapter/v1/cases.hex`).
+pub(crate) fn md_golden(name: &str) -> Vec<u8> {
+    let p = Path::new(env!("CARGO_MANIFEST_DIR"))
+        .join("../../schemas/rpc/fixtures/md-lb-adapter/v1/cases.hex");
+    let t = std::fs::read_to_string(&p).expect("harness: the golden md-lb-adapter cases");
+    let mut current: Option<&str> = None;
+    let mut hex = String::new();
+    for line in t.lines() {
+        if let Some(n) = line.strip_prefix("# name: ") {
+            if current == Some(name) {
+                break;
+            }
+            current = Some(n.trim());
+            hex.clear();
+        } else if current == Some(name) && !line.starts_with('#') {
+            hex.push_str(line.trim());
+        }
+    }
+    assert!(
+        current == Some(name) && !hex.is_empty(),
+        "harness: no golden md-lb-adapter case {name}"
+    );
+    (0..hex.len())
+        .step_by(2)
+        .map(|i| u8::from_str_radix(&hex[i..i + 2], 16).expect("hex"))
+        .collect()
+}
+
+/// An envelope scope on namespace `ns` (the other values are the caller's: plan §6 Q1; any non-zero value passes the
+/// structural rules).
+pub(crate) fn scope(ns: [u8; 16]) -> proto::EnvelopeScope {
+    proto::EnvelopeScope {
+        tenant: vec![0x11; 16],
+        namespace: ns.to_vec(),
+        profile_id: vec![0x33; 16],
+        profile_version: 1,
+        policy_generation: 4,
+        namespace_epoch: 2,
+        storage_format_version: 1,
+    }
+}
+
+fn header(ns: [u8; 16], request_last: u8) -> MetaHeader {
+    let mut id = [0x44; 16];
+    id[15] = request_last;
+    MetaHeader {
+        request_id: TypedId::from_bytes(id).expect("id"),
+        scope: scope(ns),
+        budget_ms: NonZeroU32::new(5_000).expect("budget"),
+        trace: [0xAA; 32],
+        config_generation: NonZeroU64::new(7).expect("generation"),
+    }
+}
+
+/// The namespace of the golden credential answer (its `ctx: 22`).
+const NS: [u8; 16] = [0x22; 16];
+
+fn ns() -> NamespaceId {
+    NamespaceId::from_bytes(NS).expect("ns")
+}
+
+fn same_answer(a: &CredentialAnswer, b: &CredentialAnswer) -> bool {
+    a.k_signing.expose() == b.k_signing.expose()
+        && a.credential == b.credential
+        && a.principal == b.principal
+        && a.namespace_id == b.namespace_id
+        && a.restriction == b.restriction
+        && a.not_after_ms == b.not_after_ms
+}
+
+fn golden_lookup() -> LookupCredential {
+    wire::decode_lookup_credential(&md_golden("lookup-credential")).expect("golden request")
+}
+
+/// Runs `body` with a META client on a session served by `script`.
+fn with_meta<T>(
+    tag: &str,
+    script: impl FnOnce(&crate::session::tests::acceptor::StorageId) -> Script,
+    body: impl AsyncFnOnce(MetaClient) -> T,
+) -> (T, Held, Report) {
+    let (c, storage) = case(tag);
+    let s = script(&storage);
+    with_streams(&c, storage, s, async |client| {
+        body(MetaClient::new(client)).await
+    })
+}
+
+#[test]
+fn preserve_lookup_credential_round_trip_yields_the_grant() {
+    let (got, held, r) = with_meta(
+        "m-lookup",
+        |s| Script::meta(s, vec![Answer::Golden("meta-response-credential-answer")]),
+        async |m| {
+            m.lookup_credential(&header(NS, 1), &golden_lookup(), &ns())
+                .await
+        },
+    );
+    let answer = got.expect("the grant");
+    let want = wire::decode_credential_answer(&md_golden("credential-answer-restricted"), &ns())
+        .expect("golden answer");
+    assert!(
+        same_answer(&answer, &want),
+        "the answer is the golden answer, field for field"
+    );
+    assert_eq!(held, Held::Stopped);
+    // the request as storage saw it: method 4, one REQUEST with END_STREAM, valid on the receiver's side, the SEAM-03
+    // golden body byte for byte, and the caller's header values
+    assert_eq!(r.meta.len(), 1);
+    let m = &r.meta[0];
+    assert_eq!((m.method, m.end_stream, m.refused), (4, true, None));
+    assert_eq!(m.body, md_golden("lookup-credential"));
+    let h = header(NS, 1);
+    assert_eq!(m.request_id, h.request_id.as_bytes().to_vec());
+    assert_eq!(m.namespace, NS.to_vec());
+    assert_eq!(
+        (m.budget_ms, m.trace.clone(), m.config_generation),
+        (5_000, vec![0xAA; 32], 7)
+    );
+    assert_eq!(
+        m.required,
+        Some(FeatureSet::EMPTY.with(Feature::CORE_V1)),
+        "a LookupCredential relies on core.v1 only"
+    );
+}
+
+#[test]
+fn deny_a_scope_namespace_other_than_the_endpoints() {
+    // DENY: the envelope would bind another namespace than the endpoint's: refused, nothing sent. PRESERVE: the same
+    // session then serves the call with the endpoint's namespace (the round trip above is the full PRESERVE).
+    let (got, _, r) = with_meta(
+        "m-scope",
+        |s| Script::meta(s, vec![Answer::Golden("meta-response-credential-answer")]),
+        async |m| {
+            let deny = m
+                .lookup_credential(&header([0x23; 16], 1), &golden_lookup(), &ns())
+                .await;
+            let ok = m
+                .lookup_credential(&header(NS, 2), &golden_lookup(), &ns())
+                .await;
+            (deny.err(), ok.is_ok())
+        },
+    );
+    assert!(
+        matches!(
+            got.0,
+            Some(MetaError::Refused {
+                status: RpcStatus::NamespaceMismatch,
+                ..
+            })
+        ),
+        "{:?}",
+        got.0
+    );
+    assert!(got.1);
+    assert_eq!(r.meta.len(), 1, "only the endpoint-scoped request was sent");
+}
+
+#[test]
+fn the_async_front_fills_the_cache_and_the_sync_provider_answers_from_it() {
+    // signing.rs's CredentialFetch through the META client: grant_for performs the one C2 read, and CP-021's synchronous
+    // signing_key is then answered from the cache with zero synchronous lookups.
+    struct NoLookup(AtomicUsize);
+    impl CredentialLookup for NoLookup {
+        fn lookup(&self, _: &LookupCredential) -> Result<CredentialAnswer, NvStxError> {
+            self.0.fetch_add(1, Ordering::SeqCst);
+            Err(NvStxError::builder(auz::AUZ_DEPENDENCY_UNAVAILABLE).build())
+        }
+    }
+    struct Clock;
+    impl MonotonicClock for Clock {
+        fn boottime_ns(&self) -> u64 {
+            1
+        }
+    }
+    let g = golden_lookup();
+    let endpoint = EndpointBindingRef {
+        binding: EndpointBinding {
+            endpoint: g.endpoint,
+            generation: EndpointGeneration::new(g.endpoint_generation.get()).expect("gen"),
+        },
+        scope: NamespaceScope {
+            tenant: TypedId::from_bytes([0x11; 16]).expect("tenant"),
+            namespace: ns(),
+        },
+    };
+    let akid = AccessKeyId::new(&g.access_key_id).expect("akid");
+    let date = SigV4Date::new(g.date).expect("date");
+    let region = SigningRegion::new(g.region.as_bytes()).expect("region");
+    let sync = Arc::new(NoLookup(AtomicUsize::new(0)));
+    let provider = Arc::new(LbSigningKeyProvider::new(Arc::clone(&sync), Clock));
+    let p2 = Arc::clone(&provider);
+    let (got, _, r) = with_meta(
+        "m-front",
+        |s| Script::meta(s, vec![Answer::Golden("meta-response-credential-answer")]),
+        async move |m| {
+            let h = header(NS, 3);
+            let f = MetaCredentialFetch {
+                client: &m,
+                header: &h,
+            };
+            let front = p2.grant_for(&f, &endpoint, &akid, date, &region).await;
+            let sync_answer = p2.signing_key(&endpoint, &akid, date, &region);
+            (
+                front.map(|g| *g.k_signing),
+                sync_answer.map(|g| *g.k_signing),
+            )
+        },
+    );
+    let want = wire::decode_credential_answer(&md_golden("credential-answer-restricted"), &ns())
+        .expect("golden answer");
+    assert_eq!(got.0.as_ref().ok(), Some(want.k_signing.expose()));
+    assert_eq!(
+        got.1.as_ref().ok(),
+        Some(want.k_signing.expose()),
+        "the sync path hit the cache"
+    );
+    assert_eq!(
+        sync.0.load(Ordering::SeqCst),
+        0,
+        "no synchronous lookup ran"
+    );
+    assert_eq!(r.meta.len(), 1, "one C2 read");
+    assert_eq!(r.meta[0].body, md_golden("lookup-credential"));
+}
+
+impl<T: CredentialLookup> CredentialLookup for Arc<T> {
+    fn lookup(&self, req: &LookupCredential) -> Result<CredentialAnswer, NvStxError> {
+        (**self).lookup(req)
+    }
+}
+
+#[test]
+fn preserve_read_policy_state_and_resolve_read_answers_decode() {
+    let rps = wire::decode_read_policy_state(&md_golden("read-policy-state")).expect("golden rps");
+    let rr = wire::decode_resolve_read(&md_golden("resolve-read")).expect("golden rr");
+    let mut rr_header = header(NS, 2);
+    rr_header.scope.tenant = rr.ctx.scope.tenant.as_bytes().to_vec();
+    rr_header.scope.namespace = rr.ctx.scope.namespace.as_bytes().to_vec();
+    let (rps2, rr2, h2) = (rps.clone(), rr.clone(), rr_header.clone());
+    let (got, held, r) = with_meta(
+        "m-policy",
+        |s| {
+            let mut sc = Script::meta(
+                s,
+                vec![
+                    Answer::Golden("meta-response-policy-state-answer"),
+                    Answer::Golden("meta-response-lb-read-plan"),
+                ],
+            );
+            sc.policy_state = true;
+            sc
+        },
+        async move |m| {
+            let a = m.read_policy_state(&header(NS, 1), &rps2).await;
+            let b = m.resolve_read(&h2, &rr2).await;
+            (a, b)
+        },
+    );
+    let want_policy = wire::decode_policy_state_answer(&md_golden("policy-state-answer"), &rps)
+        .expect("golden policy answer");
+    let want_plan = wire::decode_lb_read_plan(&md_golden("lb-read-plan"), rr.window_pages)
+        .expect("golden plan");
+    assert_eq!(got.0, Ok(want_policy));
+    assert_eq!(got.1, Ok(want_plan));
+    assert_eq!(held, Held::Stopped);
+    assert_eq!(r.meta.len(), 2);
+    assert_eq!((r.meta[0].method, r.meta[0].refused), (8, None));
+    assert_eq!(r.meta[0].body, md_golden("read-policy-state"));
+    assert!(
+        r.meta[0]
+            .required
+            .is_some_and(|f| f.contains(Feature::META_POLICY_STATE)),
+        "method 8 declares bit 15"
+    );
+    assert_eq!((r.meta[1].method, r.meta[1].refused), (1, None));
+    assert_eq!(r.meta[1].body, md_golden("resolve-read"));
+}
+
+#[test]
+fn deny_read_policy_state_without_bit_15_is_never_sent() {
+    // DENY: storage did not offer bit 15, so the call is refused here (REQUIRED_FEATURE_UNKNOWN, SEAM-08 §3.28) and
+    // no REQUEST reaches storage. PRESERVE: with bit 15 the same call is sent and answered (the test above), and here
+    // the session still serves a LookupCredential.
+    let rps = wire::decode_read_policy_state(&md_golden("read-policy-state")).expect("golden rps");
+    let (got, _, r) = with_meta(
+        "m-nobit15",
+        |s| Script::meta(s, vec![Answer::Golden("meta-response-credential-answer")]),
+        async move |m| {
+            assert!(
+                !m.session.features().contains(Feature::META_POLICY_STATE),
+                "harness: bit 15 offered"
+            );
+            let deny = m.read_policy_state(&header(NS, 1), &rps).await;
+            let ok = m
+                .lookup_credential(&header(NS, 2), &golden_lookup(), &ns())
+                .await;
+            (deny.err(), ok.is_ok())
+        },
+    );
+    assert_eq!(
+        got.0,
+        Some(MetaError::Refused {
+            status: RpcStatus::RequiredFeatureUnknown,
+            rule: "RequiredFeatureUnknown"
+        })
+    );
+    assert!(got.1);
+    assert_eq!(r.meta.len(), 1);
+    assert_eq!(
+        r.meta[0].method, 4,
+        "the ReadPolicyState never reached storage"
+    );
+}
+
+/// One lookup answered with `answer`; its error.
+fn lookup_answered(tag: &str, answer: Answer) -> (Option<MetaError>, Held) {
+    let (got, held, _) = with_meta(
+        tag,
+        move |s| Script::meta(s, vec![answer]),
+        async |m| {
+            m.lookup_credential(&header(NS, 1), &golden_lookup(), &ns())
+                .await
+                .err()
+        },
+    );
+    (got, held)
+}
+
+#[test]
+fn deny_answers_outside_the_carriage_rules() {
+    // Each alone, from SEAM-08's golden META responses; the PRESERVE is the golden OK answer above.
+    let cases: &[(&str, Answer, &str)] = &[
+        // another method's body member (method 1's LbReadPlan answering method 4)
+        (
+            "m-other",
+            Answer::Golden("meta-response-lb-read-plan"),
+            "BodyMismatch",
+        ),
+        // a body one byte over its carriage bound
+        (
+            "m-bound",
+            Answer::Golden("meta-response-credential-16385"),
+            "Length",
+        ),
+        // an empty body
+        (
+            "m-empty",
+            Answer::Golden("meta-response-empty-body"),
+            "Length",
+        ),
+        // a non-OK answer that also carries a body
+        (
+            "m-errbody",
+            Answer::Golden("meta-response-error-with-body"),
+            "Unexpected",
+        ),
+        // a unary call's RESPONSE without END_STREAM
+        (
+            "m-noend",
+            Answer::NoEnd("meta-response-credential-answer"),
+            "a META RESPONSE without END_STREAM",
+        ),
+    ];
+    for (tag, answer, rule) in cases {
+        let (got, held) = lookup_answered(tag, *answer);
+        assert_eq!(got, Some(MetaError::Malformed { rule }), "{tag}");
+        assert_eq!(
+            held,
+            Held::Stopped,
+            "{tag}: a refused answer is the call's, not the session's"
+        );
+    }
+}
+
+#[test]
+fn deny_a_non_ok_answer_surfaces_its_code_unchanged() {
+    // nv-stx-errors' encoding of AUZ_CREDENTIAL_UNKNOWN, and SEAM-08's golden error answer (its code read here with
+    // prost, not through the lb's client)
+    let (got, _) = lookup_answered("m-unknown", Answer::Code(auz::AUZ_CREDENTIAL_UNKNOWN));
+    match got {
+        Some(MetaError::Peer { status, error }) => {
+            assert_eq!(error.code, auz::AUZ_CREDENTIAL_UNKNOWN);
+            assert_eq!(status, Some(RpcStatus::Failed));
+        }
+        other => panic!("{other:?}"),
+    }
+    let golden = proto::ResponseEnvelope::decode(golden_exec("meta-response-error").as_slice())
+        .expect("golden error");
+    let want = ErrorCode::from_wire(golden.error.as_ref().expect("status").code).expect("code");
+    let (got, _) = lookup_answered("m-golden-err", Answer::Golden("meta-response-error"));
+    match got {
+        Some(MetaError::Peer { status, error }) => {
+            assert_eq!(error.code, want);
+            assert_eq!(status, RpcStatus::from_wire(golden.status));
+        }
+        other => panic!("{other:?}"),
+    }
+    // the signing path's code is the peer's, unchanged
+    let e = MetaError::Peer {
+        status: Some(RpcStatus::Failed),
+        error: Box::new(nv_stx_errors::map::rpc::decode_status(
+            &NvStxError::builder(auz::AUZ_CREDENTIAL_REVOKED)
+                .build()
+                .to_status(),
+            0,
+            Call::Read,
+        )),
+    };
+    assert_eq!(e.credential_code(), auz::AUZ_CREDENTIAL_REVOKED);
+}
+
+#[test]
+fn deny_an_answer_on_a_stream_the_lb_did_not_open() {
+    // storage answers on a stream id above any the lb used: the lb's machine refuses it (PROTOCOL_VIOLATION, SEAM-08
+    // §3.6 rule 9), the session ends with the lb's SESSION_ERROR, and the open call fails
+    let (got, held, r) = with_meta(
+        "m-foreign",
+        |s| {
+            Script::meta(
+                s,
+                vec![Answer::ForeignStream("meta-response-credential-answer")],
+            )
+        },
+        async |m| {
+            m.lookup_credential(&header(NS, 1), &golden_lookup(), &ns())
+                .await
+                .err()
+        },
+    );
+    assert_eq!(got, Some(MetaError::Lost(Ending::Lost)));
+    assert!(
+        matches!(
+            held,
+            Held::Lost(crate::session::SessionError::Protocol {
+                status: RpcStatus::ProtocolViolation,
+                ..
+            })
+        ),
+        "{held:?}"
+    );
+    assert_eq!(
+        r.lb_session_error.map(|(s, _)| s),
+        Some(RpcStatus::ProtocolViolation.to_wire())
+    );
+}
+
+#[test]
+fn sixteen_concurrent_streams_each_get_their_own_answer() {
+    // storage holds all 16 requests, then answers them latest first, each with the code its own request id selects:
+    // every call must get the answer of its own stream
+    let (got, held, r) = with_meta(
+        "m-sixteen",
+        |s| {
+            let mut sc = Script::meta(s, vec![Answer::CodeOfRequest]);
+            sc.batch = 16;
+            sc
+        },
+        async |m| {
+            let mut set = tokio::task::JoinSet::new();
+            for i in 0..16u8 {
+                let m = m.clone();
+                set.spawn(async move {
+                    let e = m
+                        .lookup_credential(&header(NS, i), &golden_lookup(), &ns())
+                        .await
+                        .err();
+                    (i, e)
+                });
+            }
+            let mut out = Vec::new();
+            while let Some(x) = set.join_next().await {
+                out.push(x.expect("task"));
+            }
+            out
+        },
+    );
+    assert_eq!(got.len(), 16);
+    for (i, e) in got {
+        let mut id = [0x44; 16];
+        id[15] = i;
+        match e {
+            Some(MetaError::Peer { error, .. }) => {
+                assert_eq!(error.code, code_for(&id), "stream of request {i}")
+            }
+            other => panic!("request {i}: {other:?}"),
+        }
+    }
+    let mut streams: Vec<u64> = r.meta.iter().map(|m| m.stream).collect();
+    streams.sort_unstable();
+    streams.dedup();
+    assert_eq!(streams.len(), 16, "16 streams on one session");
+    assert_eq!(held, Held::Stopped);
+}
+
+#[test]
+fn a_full_stream_table_refuses_the_next_call_and_the_open_ones_complete() {
+    // max_streams 4 (storage's offer; the agreed value is the smaller). DENY: with 4 calls open, a fifth is refused
+    // RESOURCE_EXHAUSTED and never sent (SEAM-08 INV-RPC-16: no eviction). PRESERVE: the 4 then complete with their own
+    // answers, and once they have, a sixth call is served.
+    let (release_tx, release_rx) = std::sync::mpsc::channel();
+    let (got, held, r) = with_meta(
+        "m-full",
+        move |s| {
+            let mut sc = Script::meta(s, vec![Answer::CodeOfRequest]);
+            sc.max_streams = 4;
+            sc.batch = 4;
+            sc.release = Some(release_rx);
+            sc
+        },
+        async move |m| {
+            let mut set = tokio::task::JoinSet::new();
+            for i in 0..4u8 {
+                let m = m.clone();
+                set.spawn(async move {
+                    (
+                        i,
+                        m.lookup_credential(&header(NS, i), &golden_lookup(), &ns())
+                            .await
+                            .err(),
+                    )
+                });
+            }
+            // let the four REQUESTs go out (storage holds them until released)
+            tokio::time::sleep(std::time::Duration::from_millis(500)).await;
+            let fifth = m
+                .lookup_credential(&header(NS, 4), &golden_lookup(), &ns())
+                .await
+                .err();
+            release_tx.send(()).expect("release");
+            let mut four = Vec::new();
+            while let Some(x) = set.join_next().await {
+                four.push(x.expect("task"));
+            }
+            let sixth = m
+                .lookup_credential(&header(NS, 5), &golden_lookup(), &ns())
+                .await
+                .err();
+            (fifth, four, sixth)
+        },
+    );
+    let (fifth, four, sixth) = got;
+    assert!(
+        matches!(
+            fifth,
+            Some(MetaError::Refused {
+                status: RpcStatus::ResourceExhausted,
+                ..
+            })
+        ),
+        "{fifth:?}"
+    );
+    assert_eq!(
+        r.at_release,
+        Some(4),
+        "harness: storage held exactly the four open calls"
+    );
+    assert_eq!(four.len(), 4);
+    for (i, e) in four {
+        let mut id = [0x44; 16];
+        id[15] = i;
+        assert!(
+            matches!(&e, Some(MetaError::Peer { error, .. }) if error.code == code_for(&id)),
+            "open call {i} completed with its own answer: {e:?}"
+        );
+    }
+    let mut id = [0x44; 16];
+    id[15] = 5;
+    assert!(
+        matches!(&sixth, Some(MetaError::Peer { error, .. }) if error.code == code_for(&id)),
+        "{sixth:?}"
+    );
+    let sent: Vec<u8> = r.meta.iter().map(|m| m.request_id[15]).collect();
+    assert!(
+        !sent.contains(&4),
+        "the refused fifth call never reached storage: {sent:?}"
+    );
+    assert_eq!(sent.len(), 5);
+    assert_eq!(held, Held::Stopped);
+}
+
+#[test]
+fn storages_goaway_fails_the_unprocessed_call_and_refuses_new_ones() {
+    // Storage holds the first call (accepted, never answered), then answers the second with a GOAWAY whose mark is the
+    // first stream. DENY: the second call fails as unprocessed (SEAM-08 §3.6 rule 11: safe to reselect, never reported
+    // as an answer), and a third is refused locally (no new stream after a GOAWAY). PRESERVE: the accepted first call
+    // is not failed by the GOAWAY; it is still waiting when the lb stops.
+    let (got, held, r) = with_meta(
+        "m-goaway",
+        |s| Script::meta(s, vec![Answer::Never, Answer::GoAway]),
+        async |m| {
+            let m1 = m.clone();
+            let first = tokio::spawn(async move {
+                m1.lookup_credential(&header(NS, 1), &golden_lookup(), &ns())
+                    .await
+                    .err()
+            });
+            // the first REQUEST goes out before the second
+            tokio::time::sleep(std::time::Duration::from_millis(300)).await;
+            let second = m
+                .lookup_credential(&header(NS, 2), &golden_lookup(), &ns())
+                .await
+                .err();
+            let third = m
+                .lookup_credential(&header(NS, 3), &golden_lookup(), &ns())
+                .await
+                .err();
+            let first_waiting = !first.is_finished();
+            (first_waiting, second, third)
+        },
+    );
+    assert!(got.0, "the accepted call is not failed by the GOAWAY");
+    assert_eq!(got.1, Some(MetaError::Lost(Ending::Unprocessed)));
+    assert!(
+        matches!(
+            got.2,
+            Some(MetaError::Refused {
+                status: RpcStatus::Draining,
+                ..
+            })
+        ),
+        "{:?}",
+        got.2
+    );
+    assert_eq!(r.meta.len(), 2, "the third call never reached storage");
+    assert_eq!(held, Held::Stopped);
+}
+
+#[test]
+fn session_loss_fails_every_open_call() {
+    // storage holds three calls, then closes: each fails as lost, and the session task ends Lost (exit 75)
+    let (got, held, r) = with_meta(
+        "m-loss",
+        |s| {
+            let mut sc = Script::meta(s, vec![Answer::Close]);
+            sc.batch = 3;
+            sc
+        },
+        async |m| {
+            let mut set = tokio::task::JoinSet::new();
+            for i in 0..3u8 {
+                let m = m.clone();
+                set.spawn(async move {
+                    m.lookup_credential(&header(NS, i), &golden_lookup(), &ns())
+                        .await
+                        .err()
+                });
+            }
+            let mut out = Vec::new();
+            while let Some(x) = set.join_next().await {
+                out.push(x.expect("task"));
+            }
+            out
+        },
+    );
+    assert_eq!(r.meta.len(), 3);
+    assert_eq!(got, vec![Some(MetaError::Lost(Ending::Lost)); 3]);
+    match held {
+        Held::Lost(e) => assert_eq!(e.exit_code(), 75, "{e:?}"),
+        Held::Stopped => panic!("the session was lost"),
+    }
+}
+
+#[test]
+fn the_credential_answer_never_renders_its_key() {
+    // SEAM-08 INV-RPC-19: neither the decoded answer, the stream frame nor an error shows key bytes
+    let a = wire::decode_credential_answer(&md_golden("credential-answer-restricted"), &ns())
+        .expect("golden answer");
+    let key_hex: String = a
+        .k_signing
+        .expose()
+        .iter()
+        .map(|b| format!("{b:02x}"))
+        .collect();
+    let rendered = format!(
+        "{a:?} {:?}",
+        crate::session::streams::Inbound::Response {
+            body: Zeroizing::new(golden_exec("meta-response-credential-answer")),
+            end: true
+        }
+    );
+    // the key as hex, and as the decimal list a `{:?}` of its bytes (or of a buffer holding them) would print
+    let key_list = format!("{:?}", a.k_signing.expose());
+    let key_list = key_list.trim_start_matches('[').trim_end_matches(']');
+    assert!(
+        golden_exec("meta-response-credential-answer")
+            .windows(32)
+            .any(|w| w == a.k_signing.expose().as_slice()),
+        "harness: the golden response does not hold the key, so this test proves nothing"
+    );
+    assert!(!rendered.contains(&key_hex), "{rendered}");
+    assert!(!rendered.contains(key_list), "{rendered}");
+}
+
+#[test]
+fn deny_no_answer_within_the_budget_is_a_timeout() {
+    // DENY: storage never answers: the call ends at its own budget_ms (300 ms), on the lb's clock, as a timeout.
+    // PRESERVE: the session is unaffected and the next call (budget 5 s) is answered.
+    let (got, held, _) = with_meta(
+        "m-budget",
+        |s| {
+            Script::meta(
+                s,
+                vec![
+                    Answer::Never,
+                    Answer::Golden("meta-response-credential-answer"),
+                ],
+            )
+        },
+        async |m| {
+            let mut short = header(NS, 1);
+            short.budget_ms = NonZeroU32::new(300).expect("budget");
+            let t = std::time::Instant::now();
+            let deny = m
+                .lookup_credential(&short, &golden_lookup(), &ns())
+                .await
+                .err();
+            let took = t.elapsed();
+            let ok = m
+                .lookup_credential(&header(NS, 2), &golden_lookup(), &ns())
+                .await
+                .is_ok();
+            (deny, took, ok)
+        },
+    );
+    assert_eq!(got.0, Some(MetaError::Timeout));
+    assert!(
+        got.1 >= std::time::Duration::from_millis(280) && got.1 < std::time::Duration::from_secs(3),
+        "{:?}",
+        got.1
+    );
+    assert!(got.2);
+    assert_eq!(held, Held::Stopped);
+}

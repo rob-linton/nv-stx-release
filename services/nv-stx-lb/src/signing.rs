@@ -20,6 +20,10 @@
 //!   successful refetch replaces the cached grant (generation-checked); an unknown or revoked answer evicts it. Waiters
 //!   past the request's head budget get `AUZ_DEPENDENCY_UNAVAILABLE`, the same 503 as the uncached path in an outage.
 //!   The seam's two named residuals (first-probe timing, the 1 s reuse window) are not claimed closed.
+//! - **Asynchronous front (WP-D0-16 P5-3d-1).** The lb's META client is asynchronous, CP-021's provider call is not:
+//!   [`LbSigningKeyProvider::grant_for`] awaits one C2 read through a [`CredentialFetch`] on a miss and admits the
+//!   answer through the same checks and cache update as the synchronous path, so `signing_key` then answers from the
+//!   cache.
 //! - **Lock scope.** The cache and flight locks are held only to read or update, never across the C2 lookup, so one
 //!   slow lookup delays no other key. Two concurrent misses for one key on the signing path may both look up; both
 //!   grants are valid.
@@ -29,6 +33,7 @@
 //!   request time against it under SEAM-06 `TrustedTime`.
 
 use std::collections::{BTreeMap, HashMap};
+use std::future::Future;
 use std::sync::{Condvar, Mutex};
 use std::time::{Duration, Instant};
 
@@ -66,6 +71,22 @@ impl<T: CredentialLookup + ?Sized> CredentialLookup for &T {
     fn lookup(&self, req: &LookupCredential) -> Result<CredentialAnswer, NvStxError> {
         (**self).lookup(req)
     }
+}
+
+/// The asynchronous C2 `LookupCredential` (WP-D0-16 P5-3d-1): the lb's META client over the storage session
+/// (`crate::meta`). [`LbSigningKeyProvider::grant_for`] awaits it on a miss and fills the cache, so CP-021's
+/// synchronous [`SigningKeyProvider::signing_key`] then answers from the cache (the lb fetches the grant before
+/// `verify`, plan C2).
+pub(crate) trait CredentialFetch {
+    /// As [`CredentialLookup::lookup`], awaited; `namespace` is the endpoint's, the one the answer must carry.
+    ///
+    /// # Errors
+    /// The error the C2 answer carried, unchanged, or the lb's own code for a call that got no answer.
+    fn fetch(
+        &self,
+        req: &LookupCredential,
+        namespace: &NamespaceId,
+    ) -> impl Future<Output = Result<CredentialAnswer, NvStxError>> + Send;
 }
 
 #[derive(Clone, PartialEq, Eq, Hash)]
@@ -306,14 +327,47 @@ impl<L: CredentialLookup, C: MonotonicClock> LbSigningKeyProvider<L, C> {
         key: &Key,
         asked_at_ns: u64,
     ) -> Result<Entry, NvStxError> {
-        let req = LookupCredential {
-            endpoint: endpoint.binding.endpoint,
-            endpoint_generation: endpoint.binding.generation,
-            access_key_id: key.akid.as_bytes().to_vec(),
-            date: key.date,
-            region: key.region.to_string(),
-        };
-        let answer = match self.lookup.lookup(&req) {
+        let answer = self.lookup.lookup(&request_of(endpoint, key));
+        self.admit(endpoint, key, asked_at_ns, answer)
+    }
+
+    /// The asynchronous front (WP-D0-16 P5-3d-1): a fresh cached grant, else one awaited C2 read through `f`, checked
+    /// and cached exactly as the synchronous path does ([`Self::admit`]). Called before CP-021's `verify`, so the
+    /// synchronous `signing_key` answers from the cache. No lock is held across the await.
+    ///
+    /// # Errors
+    /// As [`SigningKeyProvider::signing_key`]: the C2 answer's error unchanged, or the shape and namespace refusals.
+    pub(crate) async fn grant_for<F: CredentialFetch>(
+        &self,
+        f: &F,
+        endpoint: &EndpointBindingRef,
+        akid: &AccessKeyId,
+        date: SigV4Date,
+        region: &SigningRegion,
+    ) -> Result<SigningKeyGrant, SigningKeyError> {
+        let key = key_of(endpoint, akid, date, region);
+        // SEAM-14 INV-AUZ-30: the age runs from before the C2 read, as on the synchronous path
+        let asked_at_ns = self.clock.boottime_ns();
+        if let Some(grant) = self.cached(&key, asked_at_ns) {
+            return Ok(grant);
+        }
+        let answer = f
+            .fetch(&request_of(endpoint, &key), &endpoint.scope.namespace)
+            .await;
+        self.admit(endpoint, &key, asked_at_ns, answer)
+            .map(|entry| entry.grant())
+            .map_err(SigningKeyError)
+    }
+
+    /// The checks of one C2 answer, then the cache update (both fronts).
+    fn admit(
+        &self,
+        endpoint: &EndpointBindingRef,
+        key: &Key,
+        asked_at_ns: u64,
+        answer: Result<CredentialAnswer, NvStxError>,
+    ) -> Result<Entry, NvStxError> {
+        let answer = match answer {
             Ok(a) => a,
             Err(e) => {
                 if evicts(e.code()) {
@@ -450,6 +504,17 @@ impl<L: CredentialLookup, C: MonotonicClock> LbSigningKeyProvider<L, C> {
             Ok(entry) => Ok(entry.grant()),
             Err(e) => Err(SigningKeyError(e)),
         }
+    }
+}
+
+/// The C2 request for one grant-cache key (SEAM-03 §3.16: all five fields, always present).
+fn request_of(endpoint: &EndpointBindingRef, key: &Key) -> LookupCredential {
+    LookupCredential {
+        endpoint: endpoint.binding.endpoint,
+        endpoint_generation: endpoint.binding.generation,
+        access_key_id: key.akid.as_bytes().to_vec(),
+        date: key.date,
+        region: key.region.to_string(),
     }
 }
 

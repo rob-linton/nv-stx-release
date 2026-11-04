@@ -21,13 +21,15 @@ use crate::admission::fixtures::{self, Bed, TTL_MS, write};
 use crate::config::IdentityFiles;
 
 #[path = "acceptor.rs"]
-mod acceptor;
+pub(crate) mod acceptor;
 
-use acceptor::{After, Fault, ROLE_LB, ROLE_STORAGE, Report, Script, StorageId, storage_decision};
+use acceptor::{
+    After, Answer, Fault, ROLE_LB, ROLE_STORAGE, Report, Script, StorageId, storage_decision,
+};
 
 /// The uid view of a mapped process (as `config/tests.rs`): this process's own uid and an overflow uid that can never
 /// equal it, so every rule here is proven in every environment, the aarch64 ci leg's unmapped namespace included.
-fn mapped(key: &'static str) -> Result<(u32, u32), LbConfigError> {
+pub(crate) fn mapped(key: &'static str) -> Result<(u32, u32), LbConfigError> {
     let (me, _) = process_uids(key)?;
     Ok((me, u32::MAX))
 }
@@ -38,7 +40,7 @@ fn another_uid(key: &'static str) -> Result<(u32, u32), LbConfigError> {
     Ok((me.wrapping_add(1), u32::MAX))
 }
 
-fn params(budget_ms: u64) -> StartParams {
+pub(crate) fn params(budget_ms: u64) -> StartParams {
     StartParams {
         budget: Duration::from_millis(budget_ms),
         session: SessionConfig::default(),
@@ -46,7 +48,7 @@ fn params(budget_ms: u64) -> StartParams {
     }
 }
 
-fn rt() -> tokio::runtime::Runtime {
+pub(crate) fn rt() -> tokio::runtime::Runtime {
     tokio::runtime::Builder::new_current_thread()
         .enable_all()
         .build()
@@ -77,14 +79,14 @@ fn golden(name: &str) -> (Vec<u8>, Vec<u64>) {
 
 /// A bed for one test: the lb's identity files (the shared fixtures), storage's identity signed by the same member,
 /// the lb's trust bundle holding storage's issuer, and the session inputs on a scratch socket path.
-struct Case {
-    bed: Bed,
-    me: BedIdentity,
-    inputs: Inputs,
-    now_ms: u64,
+pub(crate) struct Case {
+    pub(crate) bed: Bed,
+    pub(crate) me: BedIdentity,
+    pub(crate) inputs: Inputs,
+    pub(crate) now_ms: u64,
 }
 
-fn case(tag: &str) -> (Case, StorageId) {
+pub(crate) fn case(tag: &str) -> (Case, StorageId) {
     let dir = std::env::temp_dir().join(format!("nvlb-s-{}-{tag}", std::process::id()));
     let _ = std::fs::remove_dir_all(&dir);
     // the system clock: the lb judges storage's decision and chain on it (SEAM-13 §3.15a bed exception)
@@ -791,4 +793,209 @@ fn the_lb_offers_the_agreed_features() {
     );
     assert_eq!(o.role, ServiceRole::Lb);
     let _ = fixtures::NOW_MS;
+}
+
+// --- P5-3d-1: the session as a stream multiplexer ---------------------------------------------------------------------
+
+/// Runs `body` with a [`streams::Client`] on a Ready session that `script`'s acceptor serves, then stops the session
+/// (a no-op when it was lost first). Returns `body`'s value, how the session task ended, and the acceptor's report.
+pub(crate) fn with_streams<T>(
+    c: &Case,
+    storage: StorageId,
+    script: Script,
+    body: impl AsyncFnOnce(streams::Client) -> T,
+) -> (T, Held, Report) {
+    let h = acceptor::spawn(&c.inputs.path, storage, script);
+    let (out, held) = rt().block_on(async {
+        let ready = establish(&c.me, &c.inputs, &params(10_000))
+            .await
+            .expect("harness: a Ready session");
+        let (stop_tx, stop_rx) = tokio::sync::oneshot::channel::<()>();
+        let (client, task) = serve(ready, async move {
+            let _ = stop_rx.await;
+        });
+        let task = tokio::spawn(task);
+        let out = body(client).await;
+        let _ = stop_tx.send(());
+        (out, task.await.expect("harness: the session task"))
+    });
+    (out, held, h.join().expect("harness: the acceptor thread"))
+}
+
+/// A structurally valid META `LookupCredential` envelope (SEAM-08 §3.28) around the SEAM-03 golden request body, built
+/// here with nv-stx-rpc's prost mirror (not the lb's META client), for the stream-level tests.
+fn lookup_envelope(request_last: u8) -> Zeroizing<Vec<u8>> {
+    let body = crate::meta::tests::md_golden("lookup-credential");
+    let mut request_id = [0x44; 16];
+    request_id[15] = request_last;
+    Zeroizing::new(
+        proto::Envelope {
+            service: nv_stx_rpc::exec::service::META,
+            method: nv_stx_rpc::meta::method::LOOKUP_CREDENTIAL,
+            required: Some(FeatureSet::EMPTY.with(Feature::CORE_V1).into()),
+            ids: Some(proto::RequestIds {
+                request_id: request_id.to_vec(),
+                route_attempt: 1,
+                delegation_depth: 1,
+                commit_id: Vec::new(),
+            }),
+            scope: Some(crate::meta::tests::scope([0x22; 16])),
+            budget_ms: 2_000,
+            trace: vec![0xAA; 32],
+            config_generation: 7,
+            ext: Vec::new(),
+            body: Some(proto::envelope::Body::LookupCredential(body)),
+        }
+        .encode_to_vec(),
+    )
+}
+
+#[test]
+fn the_ready_session_keeps_storages_verified_facts() {
+    // nv-stx7's K-CAP holder inputs (lane lead, 4 November 2026): storage's InstanceRef and AdmissionRef as its verified
+    // HELLO_ACK carried them, and keys 7, 30 and 33 of its verified decision. Oracle: the acceptor's own values (what
+    // it sent, and the decision it signed, rebuilt here by the shared fixture writer), not the lb's reading of them.
+    let (c, storage) = case("facts");
+    let spki = storage.spki_sha256;
+    let decision = storage_decision(spki, &c.bed.member, c.now_ms, ROLE_STORAGE);
+    let svc = decision.service.as_ref().expect("service terms");
+    let script = Script::conformant(&storage);
+    let h = acceptor::spawn(&c.inputs.path, storage, script);
+    let facts = rt().block_on(async {
+        let r = establish(&c.me, &c.inputs, &params(10_000))
+            .await
+            .expect("a Ready session");
+        (
+            r.storage_instance(),
+            r.storage_admission_ref(),
+            r.storage_node_id(),
+            r.storage_device_admission(),
+            r.storage_service_key_spki_sha256(),
+        )
+    });
+    let rep = h.join().expect("harness: the acceptor thread");
+    let (instance, aref, node, device, key) = facts;
+    let (sent_instance, sent_gen) = rep
+        .instance
+        .clone()
+        .expect("harness: the acceptor sent HELLO_ACK");
+    assert_eq!(instance.id.as_bytes().as_slice(), sent_instance.as_slice());
+    assert_eq!(instance.generation.get(), sent_gen);
+    let (sent_admission, sent_generation, sent_node) = rep.admission_ref.expect("admission_ref");
+    assert_eq!(aref.admission.as_bytes(), &sent_admission);
+    assert_eq!(aref.generation.get(), sent_generation);
+    assert_eq!(aref.service.node.as_bytes(), &sent_node);
+    assert_eq!(aref.service.role, ServiceRole::Storage);
+    // the decision's keys 7, 30 and 33
+    assert_eq!(node.as_bytes(), &decision.common.node_id);
+    assert_eq!(device.as_bytes(), &svc.device_decision.0);
+    assert_eq!(key, svc.service_key_spki_sha256);
+    assert_eq!(key, spki, "key 33 binds storage's presented leaf");
+}
+
+#[test]
+fn events_beyond_the_initial_credit_flow_as_the_lb_consumes_them() {
+    // PRESERVE: 40 EVENTs on one stream, 16 credits to start; storage's machine sends each only with a credit, so the
+    // last 24 arrive only because the lb returned credit as its caller consumed the first ones. All 40 in order, then
+    // the terminal RESPONSE.
+    let (c, storage) = case("credit");
+    let script = Script::meta(&storage, vec![Answer::Events(40)]);
+    let (got, held, r) = with_streams(&c, storage, script, async |client: streams::Client| {
+        let mut s = client.open(lookup_envelope(1), true).await.expect("open");
+        let mut events = Vec::new();
+        loop {
+            match s.recv().await.expect("a frame") {
+                streams::Inbound::Event { body, .. } => events.push(body.to_vec()),
+                streams::Inbound::Response { end, .. } => return (events, end),
+                other => panic!("unexpected {other:?}"),
+            }
+        }
+    });
+    let (events, end) = got;
+    assert_eq!(events.len(), 40);
+    for (i, e) in events.iter().enumerate() {
+        assert_eq!(e.as_slice(), &[0xE0, i as u8], "event {i} in order");
+    }
+    assert!(end, "the terminal RESPONSE carries END_STREAM");
+    assert_eq!(r.events_sent, 40);
+    assert!(
+        (24..=40).contains(&r.credits),
+        "the lb returned credit for what it consumed: {}",
+        r.credits
+    );
+    assert_eq!(held, Held::Stopped);
+}
+
+#[test]
+fn an_event_beyond_the_credit_ends_the_session_and_fails_the_stream() {
+    // DENY: 17 EVENTs against 16 credits, none returned yet: the lb's machine refuses the 17th (a PROTOCOL_VIOLATION
+    // under SEAM-08 §3.6 rule 9), the session ends and the open stream fails. PRESERVE (same script, 16 events): no
+    // violation, every event arrives and the session is still the lb's to stop.
+    for (n, violation) in [(17u32, true), (16, false)] {
+        let (c, storage) = case(&format!("unmetered{n}"));
+        let script = Script::meta(&storage, vec![Answer::EventsUnmetered(n)]);
+        let (got, held, r) = with_streams(&c, storage, script, async |client: streams::Client| {
+            let mut s = client.open(lookup_envelope(1), true).await.expect("open");
+            let mut seen = 0u32;
+            // never consumed past the 16th, so no credit goes back
+            while seen < 16 {
+                match s.recv().await {
+                    Ok(streams::Inbound::Event { .. }) => seen += 1,
+                    Ok(other) => panic!("unexpected {other:?}"),
+                    Err(e) => return (seen, Some(e)),
+                }
+            }
+            if violation {
+                // the session is gone: the stream ends, never with a 17th frame
+                (seen, s.recv().await.err())
+            } else {
+                (seen, None)
+            }
+        });
+        assert_eq!(r.events_sent, n);
+        if violation {
+            assert_eq!(got.1, Some(streams::Ending::Lost), "the open stream fails");
+            assert!(
+                matches!(
+                    held,
+                    Held::Lost(SessionError::Protocol {
+                        status: RpcStatus::ProtocolViolation,
+                        ..
+                    })
+                ),
+                "{held:?}"
+            );
+            assert_eq!(
+                r.lb_session_error.map(|(s, _)| s),
+                Some(RpcStatus::ProtocolViolation.to_wire())
+            );
+        } else {
+            assert_eq!(got, (16, None));
+            assert_eq!(held, Held::Stopped);
+            assert_eq!(r.lb_session_error, None);
+        }
+    }
+}
+
+#[test]
+fn a_request_over_max_frame_body_is_refused_before_a_stream_opens() {
+    // DENY: an envelope one byte over the agreed max_frame_body is refused locally and nothing is sent. PRESERVE: the
+    // same session then opens a stream and gets its answer.
+    let (c, storage) = case("toolarge");
+    let script = Script::meta(
+        &storage,
+        vec![Answer::Golden("meta-response-credential-answer")],
+    );
+    let (got, _, r) = with_streams(&c, storage, script, async |client: streams::Client| {
+        let big = Zeroizing::new(vec![0u8; DEFAULT_MAX_FRAME_BODY as usize + 1]);
+        let refused = client.open(big, true).await.err();
+        let mut s = client.open(lookup_envelope(1), true).await.expect("open");
+        let answered = matches!(
+            s.recv().await,
+            Ok(streams::Inbound::Response { end: true, .. })
+        );
+        (refused, answered)
+    });
+    assert_eq!(got, (Some(streams::OpenError::TooLarge), true));
+    assert_eq!(r.meta.len(), 1, "only the second request reached storage");
 }

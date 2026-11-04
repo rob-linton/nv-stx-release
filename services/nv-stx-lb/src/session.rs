@@ -12,8 +12,10 @@
 //!    `admission_ref`), its proof (`transcript_v1`, `signer_side` 2, storage's `SO_PEERCRED`), then `negotiate_hello`;
 //! 5. the session capability key (`SessionCapKey::derive_uds`), then HELLO_FINISH with the lb's proof (`signer_side` 1,
 //!    its own credentials), then `hello_verified`: Ready;
-//! 6. [`hold`]: PING, PONG and liveness through the machine until the session is lost (exit 75) or the lb stops (GOAWAY,
-//!    exit 0).
+//! 6. [`serve`] (P5-3d-1, [`streams`]): the session task multiplexes the lb's streams (open, REQUEST, each stream's
+//!    frames routed to its own bounded queue, credits back as they are consumed) and runs PING, PONG and liveness
+//!    through the machine, until the session is lost (every open stream fails; exit 75) or the lb stops (GOAWAY, exit
+//!    0). [`hold`] is that task with no caller.
 //!
 //! A refusal of storage's identity or of its frames sends one SESSION_ERROR and ends the session. A connection reset is
 //! classified only after every frame still buffered has been fed to the machine, so a SESSION_ERROR storage sent before
@@ -41,14 +43,16 @@ use nv_stx_rpc::frame::{
     self, DEFAULT_MAX_FRAME_BODY, DecodeLimits, Disposition, FrameHeader, FrameType, HEADER_LEN,
 };
 use nv_stx_rpc::hello::{self, LocalHello, Negotiated, Transport, ValidHelloAck};
-use nv_stx_rpc::machine::{Action, GoAwayReason, Phase, Session, SessionConfig, session_error_for};
+use nv_stx_rpc::machine::{Action, Session, SessionConfig, session_error_for};
 use nv_stx_rpc::permit::PermitKey;
 use nv_stx_rpc::proto;
 use nv_stx_rpc::session::{Limits, Offer, Side, Versions};
 use nv_stx_rpc::status::RpcStatus;
 use nv_stx_transport::local_ipc::peer::PeerCred;
 use nv_stx_transport::local_ipc::seqpacket::{self, SeqpacketError, SeqpacketSocket};
-use nv_stx_types::topology::ServiceRole;
+use nv_stx_types::context::AdmissionRef;
+use nv_stx_types::id::{AdmissionId, NodeId};
+use nv_stx_types::topology::{InstanceRef, ServiceRole};
 use prost::Message as _;
 use rustls::pki_types::pem::PemObject as _;
 use rustls::pki_types::{CertificateDer, UnixTime};
@@ -491,6 +495,27 @@ struct VerifiedStorage {
     admission_id: [u8; 16],
     admission_generation: u64,
     not_after_ms: u64,
+    /// What the lb's capability issuer needs of its holder (P5-3d-3), all verified here.
+    facts: StorageFacts,
+}
+
+/// Storage as the session verified it at HELLO_ACK, kept on [`Ready`] for P5-3d-3's capability holder (SEAM-14 §3.15:
+/// the holder's `InstanceRef`, `AdmissionRef` and the inputs of `device_context_digest`). The decision's values come
+/// from the verified decision (§3.10 keys 7, 30 and 33), never from the HELLO_ACK message; the `AdmissionRef` is the
+/// HELLO_ACK's only after it was checked to name that decision, and the `InstanceRef` is the one storage's proof
+/// covers (its generation is in the transcript's acceptor endpoint).
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) struct StorageFacts {
+    /// Storage's instance, from its validated HELLO_ACK.
+    pub(crate) instance: InstanceRef,
+    /// Storage's `admission_ref`, equal to its verified decision (id, generation, node) and role `Storage`.
+    pub(crate) admission_ref: AdmissionRef,
+    /// Key 7 of storage's verified decision.
+    pub(crate) node_id: NodeId,
+    /// Key 30 of storage's verified decision: the device decision's `AdmissionId`.
+    pub(crate) device_admission: AdmissionId,
+    /// Key 33 of storage's verified decision.
+    pub(crate) service_key_spki_sha256: [u8; 32],
 }
 
 /// A refusal of storage's identity: the rule and the SEAM-13 code.
@@ -581,7 +606,29 @@ fn verify_storage(
             registered(IdCode::AdmissionMissing),
         ));
     }
+    // SEAM-13 INV-ID-55: the capability holder's facts come from the verified decision (keys 7, 30, 33), never from
+    // the message; a decision whose node or device admission is not a SEAM-02 id names no holder
+    let node_id = NodeId::from_bytes(c.node_id).map_err(|_| {
+        (
+            "storage's decision names no node",
+            registered(IdCode::AdmissionMissing),
+        )
+    })?;
+    let device_admission = AdmissionId::from_bytes(svc.device_decision.0).map_err(|_| {
+        (
+            "storage's decision names no device admission",
+            registered(IdCode::AdmissionMissing),
+        )
+    })?;
+    let facts = StorageFacts {
+        instance: h.instance,
+        admission_ref: *r,
+        node_id,
+        device_admission,
+        service_key_spki_sha256: svc.service_key_spki_sha256,
+    };
     Ok(VerifiedStorage {
+        facts,
         spki,
         // SEAM-13 INV-ID-55: the acceptor endpoint comes from the verified decision, never from the unverified HELLO
         endpoint: Endpoint {
@@ -619,6 +666,9 @@ struct Conn {
     started: Instant,
     /// The frame being processed (wiped after use, and when replaced or dropped).
     buf: Zeroizing<Vec<u8>>,
+    /// Streams the machine handed back since the stream task last looked (SEAM-08 §3.22: after a received GOAWAY, or
+    /// when the drain budget or a SESSION_ERROR ended them); the stream task fails each one's caller.
+    ended: Vec<(u64, streams::Ending)>,
 }
 
 /// One byte over a full frame at `limits` (the helper refuses a larger packet as truncated).
@@ -635,6 +685,7 @@ impl Conn {
             session,
             started: Instant::now(),
             buf: Zeroizing::new(Vec::new()),
+            ended: Vec::new(),
         }
     }
 
@@ -762,8 +813,14 @@ impl Conn {
                         wire_code: error.wire_code,
                     });
                 }
-                // no stream of the lb's exists before P5-3d, so nothing is reselected or reconciled
-                Action::Unprocessed(_) | Action::Abandoned(_) => {}
+                // The machine hands these streams back (SEAM-08 §3.22); the stream task fails each one's caller (a META
+                // call fails; P5-3d-3/-4 reselect or reconcile)
+                Action::Unprocessed(ids) => self
+                    .ended
+                    .extend(ids.into_iter().map(|id| (id, streams::Ending::Unprocessed))),
+                Action::Abandoned(ids) => self
+                    .ended
+                    .extend(ids.into_iter().map(|id| (id, streams::Ending::Abandoned))),
             }
         }
         Ok(())
@@ -777,50 +834,57 @@ impl Conn {
                 r = self.sock.recv() => Some(r),
                 () = tokio::time::sleep(TICK) => None,
             };
-            let n = match got {
-                None => {
-                    let actions = self.session.poll(self.now());
-                    self.run_actions(actions).await?;
-                    continue;
-                }
-                Some(Rx::Packet(p)) => {
-                    // the previous frame's copy is wiped as it is replaced
-                    self.buf = p;
-                    self.buf.len()
-                }
-                Some(Rx::Truncated(len)) => {
-                    // SEAM-08 INV-RPC-28: a frame over the bound; the kernel consumed it, so the session is over
-                    self.send_session_error(
-                        RpcStatus::ProtocolViolation,
-                        &session_error_for(RpcStatus::ProtocolViolation),
-                    )
-                    .await;
-                    return Err(SessionError::Truncated { len });
-                }
-                Some(Rx::Closed) => return Err(SessionError::Closed),
-                Some(Rx::Reset) => return Err(self.drain_after_reset().await),
-                Some(Rx::Failed) => return Err(SessionError::Transport("recv")),
+            let Some(got) = got else {
+                let actions = self.session.poll(self.now());
+                self.run_actions(actions).await?;
+                continue;
             };
-            let limits = self.session.decode_limits();
-            let decoded = frame::decode_datagram(self.buf.get(..n).unwrap_or_default(), limits)
-                .map(|(h, _)| h);
-            return match decoded {
-                Ok(h) => Ok((h, n)),
-                Err(e) => {
-                    self.wipe(n);
-                    let status = match e.disposition() {
-                        Disposition::SessionError(st) => {
-                            self.send_session_error(st, &session_error_for(st)).await;
-                            st
-                        }
-                        Disposition::CloseSilently => RpcStatus::ProtocolViolation,
-                    };
-                    Err(SessionError::Protocol {
-                        status,
-                        rule: "a frame that does not decode",
-                    })
-                }
-            };
+            return self.take(got).await;
+        }
+    }
+
+    /// One received event, after the wait: a packet becomes the current frame (its header decoded at the session's
+    /// limits); a truncated packet, EOF, a reset or a failed reader ends the session. Split from the wait so the stream
+    /// task can select on [`Sock::recv`] (cancel-safe) and run this step to completion.
+    async fn take(&mut self, got: Rx) -> Result<(FrameHeader, usize), SessionError> {
+        let n = match got {
+            Rx::Packet(p) => {
+                // the previous frame's copy is wiped as it is replaced
+                self.buf = p;
+                self.buf.len()
+            }
+            Rx::Truncated(len) => {
+                // SEAM-08 INV-RPC-28: a frame over the bound; the kernel consumed it, so the session is over
+                self.send_session_error(
+                    RpcStatus::ProtocolViolation,
+                    &session_error_for(RpcStatus::ProtocolViolation),
+                )
+                .await;
+                return Err(SessionError::Truncated { len });
+            }
+            Rx::Closed => return Err(SessionError::Closed),
+            Rx::Reset => return Err(self.drain_after_reset().await),
+            Rx::Failed => return Err(SessionError::Transport("recv")),
+        };
+        let limits = self.session.decode_limits();
+        let decoded =
+            frame::decode_datagram(self.buf.get(..n).unwrap_or_default(), limits).map(|(h, _)| h);
+        match decoded {
+            Ok(h) => Ok((h, n)),
+            Err(e) => {
+                self.wipe(n);
+                let status = match e.disposition() {
+                    Disposition::SessionError(st) => {
+                        self.send_session_error(st, &session_error_for(st)).await;
+                        st
+                    }
+                    Disposition::CloseSilently => RpcStatus::ProtocolViolation,
+                };
+                Err(SessionError::Protocol {
+                    status,
+                    rule: "a frame that does not decode",
+                })
+            }
         }
     }
 
@@ -894,6 +958,49 @@ pub(crate) struct Ready {
     cap_key: SessionCapKey,
     /// SEAM-08 §3.6 rule 14: this session's permit key from storage (zeroized on drop), for P5-3d's permits.
     permit_key: Option<PermitKey>,
+    /// Storage as verified at HELLO_ACK, for P5-3d-3's capability holder.
+    storage: StorageFacts,
+}
+
+/// What a completed handshake yields.
+struct Handshake {
+    negotiated: Negotiated,
+    cap_key: SessionCapKey,
+    permit_key: Option<PermitKey>,
+    storage: StorageFacts,
+}
+
+// P5-3d-3 builds the capability holder (nv-stx7's K-CAP `HolderFacts`, `from_verified`) from these; until then only the
+// session tests read them.
+#[allow(
+    dead_code,
+    reason = "read by WP-D0-16 P5-3d-3's capability holder; asserted by the session tests"
+)]
+impl Ready {
+    /// Storage's `InstanceRef`, from its validated HELLO_ACK (the instance its proof covers).
+    pub(crate) fn storage_instance(&self) -> InstanceRef {
+        self.storage.instance
+    }
+
+    /// Storage's `AdmissionRef`, checked at HELLO_ACK to name its verified decision.
+    pub(crate) fn storage_admission_ref(&self) -> AdmissionRef {
+        self.storage.admission_ref
+    }
+
+    /// Key 7 of storage's verified decision.
+    pub(crate) fn storage_node_id(&self) -> NodeId {
+        self.storage.node_id
+    }
+
+    /// Key 30 of storage's verified decision: the device decision's `AdmissionId`.
+    pub(crate) fn storage_device_admission(&self) -> AdmissionId {
+        self.storage.device_admission
+    }
+
+    /// Key 33 of storage's verified decision.
+    pub(crate) fn storage_service_key_spki_sha256(&self) -> [u8; 32] {
+        self.storage.service_key_spki_sha256
+    }
 }
 
 impl Ready {
@@ -982,13 +1089,14 @@ pub(crate) async fn establish(
     {
         Err(_) => Err(SessionError::Timeout),
         Ok(Err(e)) => Err(e),
-        Ok(Ok((negotiated, cap_key, permit_key))) => {
+        Ok(Ok(hs)) => {
             conn.size_buffer();
             Ok(Ready {
                 conn,
-                negotiated,
-                cap_key,
-                permit_key,
+                negotiated: hs.negotiated,
+                cap_key: hs.cap_key,
+                permit_key: hs.permit_key,
+                storage: hs.storage,
             })
         }
     }
@@ -1062,7 +1170,7 @@ async fn handshake(
     inputs: &Inputs,
     cred: PeerCred,
     peer_pid: u32,
-) -> Result<(Negotiated, SessionCapKey, Option<PermitKey>), SessionError> {
+) -> Result<Handshake, SessionError> {
     let ours = local_hello().ok_or(SessionError::Local("the lb's feature offer"))?;
     let rng = SystemRandom::new();
     let mut nonce = [0u8; hello::NONCE_LEN];
@@ -1211,7 +1319,12 @@ async fn handshake(
     conn.session
         .hello_verified(negotiated, now)
         .map_err(|_| SessionError::Local("hello order"))?;
-    Ok((negotiated, cap_key, ack.permit_key))
+    Ok(Handshake {
+        negotiated,
+        cap_key,
+        permit_key: ack.permit_key,
+        storage: storage.facts,
+    })
 }
 
 /// Lower-case hex of an identifier, for a log field.
@@ -1233,33 +1346,25 @@ pub(crate) enum Held {
     Lost(SessionError),
 }
 
-/// Keeps a Ready session (module documentation, step 6) until it is lost or `stop` resolves.
-pub(crate) async fn hold(mut r: Ready, stop: impl Future<Output = ()>) -> Held {
-    let mut stop = std::pin::pin!(stop);
-    loop {
-        tokio::select! {
-            () = &mut stop => {
-                let now = r.conn.now();
-                if r.conn.session.phase() == Phase::Ready || r.conn.session.phase() == Phase::Draining {
-                    let goaway = r.conn.session.start_drain(GoAwayReason::Drain, now);
-                    let _ = r.conn.run_actions(goaway).await;
-                }
-                return Held::Stopped;
-            }
-            got = r.conn.recv_frame() => {
-                let (h, n) = match got {
-                    Ok(f) => f,
-                    Err(e) => return Held::Lost(e),
-                };
-                let fed = r.conn.feed(h, n).await;
-                r.conn.wipe(n);
-                if let Err(e) = fed {
-                    return Held::Lost(e);
-                }
-            }
-        }
-    }
+/// Keeps a Ready session (module documentation, step 6) until it is lost or `stop` resolves: the stream task of
+/// [`serve`] with no caller (until P5-3d-2 hands the [`streams::Client`] to the `lb.s3` pipeline).
+pub(crate) async fn hold(r: Ready, stop: impl Future<Output = ()>) -> Held {
+    let (client, task) = serve(r, stop);
+    drop(client);
+    task.await
 }
 
+/// The Ready session as a stream multiplexer (WP-D0-16 P5-3d-1): the [`streams::Client`] opens streams on it, and the
+/// returned task owns the machine and the socket until the session is lost or `stop` resolves ([`streams`]).
+pub(crate) fn serve(
+    r: Ready,
+    stop: impl Future<Output = ()>,
+) -> (streams::Client, impl Future<Output = Held>) {
+    streams::serve(r, stop)
+}
+
+pub(crate) mod streams;
+
+// The META client's tests (`meta/tests.rs`) run on this module's harness and acceptor.
 #[cfg(test)]
-mod tests;
+pub(crate) mod tests;
