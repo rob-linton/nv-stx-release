@@ -12,11 +12,13 @@
 //!   key, family, schema, R8, R12) and the R9 self-key check before the caller sees a field (INV-MD-05). A missing key
 //!   is `Ok(None)`; a store failure keeps its class (INV-MD-19).
 //!
-//! The scope and `at` checks run before the store is asked (`check_snapshot_open`): a non-`ObjectIo` scope is
-//! `MD_SCOPE_VIOLATION`, `at = Some(0)` `MD_SNAPSHOT_TOO_OLD`, an expired deadline `MD_DEADLINE`. A `Some(at)` must be a
-//! timestamp the request already holds and never one derived from client data; that is the caller's obligation, not a
-//! check here (§3.7b), and the store's answer for an `at` below the GC safe point or above the current TSO is qualify
-//! in M0 (`tikv-pd-fit`).
+//! The scope and `at` checks run before the store is asked (`snapshot_scope`): a non-`ObjectIo` scope is
+//! `MD_SCOPE_VIOLATION`, an expired deadline `MD_DEADLINE`, an `at` past its hold bound `MD_SNAPSHOT_TOO_OLD`. `at` is
+//! an opaque `ReadTs` that only another snapshot's `read_ts()` mints, so it is never a number from client data. The
+//! snapshot keeps the scope `snapshot_scope` returns, whose deadline is the hold bound (at most `MAX_SNAPSHOT_HOLD`,
+//! below the GC `min_mvcc_history`), and `snapshot_key` rechecks it on every `get`: past it, `MD_DEADLINE` with no
+//! store read. The SafePoint check itself lands with the GC coordinator (OD-MD-35); what TiKV answers for a timestamp
+//! below its GC safe point is qualify in M0 (`tikv-pd-fit`).
 //!
 //! The raw-key port (`SnapshotSource`) and `open` are crate-private: no crate outside CP-019 gets a raw-key read at
 //! a timestamp of its choosing. The only public way in is `MetadataAuthority::read_snapshot`, and the only public
@@ -40,10 +42,12 @@
 use core::future::Future;
 use std::time::Instant;
 
+use core::num::NonZeroU64;
 use nv_stx_errors::{NvStxError, md};
+
 use nv_stx_metadata::authority::{
-    MdError, MetadataScope, ReadSnapshot, RecordKey, SnapshotRecord, Versioned,
-    check_snapshot_open, snapshot_key,
+    MdError, MetadataScope, ReadSnapshot, ReadTs, RecordKey, SnapshotRecord, Versioned,
+    snapshot_key, snapshot_scope,
 };
 
 use crate::authority::decode_record;
@@ -66,25 +70,30 @@ pub(crate) trait SnapshotSource: Send + Sync {
 /// A §3.7b `ReadSnapshot` over one raw snapshot, under one scope.
 pub struct ScopedSnapshot<S> {
     raw: S,
+    /// The scope `snapshot_scope` returned: the caller's, with the hold bound as its deadline.
     scope: MetadataScope,
-    ts: u64,
+    ts: NonZeroU64,
 }
 
 /// Opens a [`ScopedSnapshot`] under `scope` from `src`: the checks first, then exactly one raw snapshot.
 ///
 /// # Errors
-/// `MD_SCOPE_VIOLATION` for a non-`ObjectIo` scope, `MD_SNAPSHOT_TOO_OLD` for `at = Some(0)` and `MD_DEADLINE` past
-/// the scope's deadline, all before `src` is asked; otherwise `src`'s failure class.
+/// `MD_SCOPE_VIOLATION` for a non-`ObjectIo` scope, `MD_DEADLINE` past the scope's deadline and `MD_SNAPSHOT_TOO_OLD`
+/// for an `at` past its hold bound, all before `src` is asked; `MD_AUTHORITY_UNAVAILABLE` if the store answers a
+/// timestamp of 0 (never a TSO); otherwise `src`'s failure class.
 pub(crate) async fn open<Src: SnapshotSource>(
     src: &Src,
     scope: &MetadataScope,
-    at: Option<u64>,
+    at: Option<ReadTs>,
 ) -> Result<ScopedSnapshot<Src::Raw>, MdError> {
-    check_snapshot_open(scope, at, Instant::now())?;
-    let (ts, raw) = src.raw_snapshot(at).await?;
+    // SEAM-03 INV-MD-62: purpose, deadline and the pinned timestamp's hold bound before the store is asked
+    let kept = snapshot_scope(scope, at, Instant::now())?;
+    let (ts, raw) = src.raw_snapshot(at.map(|t| t.store_version())).await?;
+    let ts = NonZeroU64::new(ts)
+        .ok_or_else(|| NvStxError::builder(md::MD_AUTHORITY_UNAVAILABLE).build())?;
     Ok(ScopedSnapshot {
         raw,
-        scope: scope.clone(),
+        scope: kept,
         ts,
     })
 }
@@ -94,7 +103,7 @@ impl<S: PolicySnapshot> ReadSnapshot for ScopedSnapshot<S> {
         &self.scope
     }
 
-    fn read_ts(&self) -> u64 {
+    fn snapshot_version(&self) -> NonZeroU64 {
         self.ts
     }
 
@@ -102,8 +111,9 @@ impl<S: PolicySnapshot> ReadSnapshot for ScopedSnapshot<S> {
         &mut self,
         k: &R::Key,
     ) -> Result<Option<Versioned<R>>, MdError> {
-        // SEAM-03 INV-MD-62: the key is the typed key under this snapshot's scope, refused before a read otherwise
-        let key = snapshot_key::<R>(&self.scope, k)?;
+        // SEAM-03 INV-MD-62: the deadline is rechecked and the key is the typed key under this snapshot's scope, both
+        // before a read
+        let key = snapshot_key::<R>(&self.scope, k, Instant::now())?;
         let Some(bytes) = self.raw.get(key.clone()).await? else {
             return Ok(None);
         };

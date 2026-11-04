@@ -590,9 +590,17 @@ impl TikvAuthority {
         Ok((
             version,
             TikvPolicySnapshot {
-                snap: self.client.snapshot(ts, Self::txn_options()),
+                snap: self.client.snapshot(ts, Self::snapshot_options()),
             },
         ))
+    }
+
+    fn snapshot_options() -> TransactionOptions {
+        // SEAM-03 INV-MD-62: a read snapshot is optimistic and read-only (no lock is ever taken); a dropped one is
+        // logged, never a panic in the storage process
+        TransactionOptions::new_optimistic()
+            .read_only()
+            .drop_check(CheckLevel::Warn)
     }
 }
 
@@ -634,7 +642,7 @@ impl MetadataAuthority for TikvAuthority {
     async fn read_snapshot(
         &self,
         scope: &MetadataScope,
-        at: Option<u64>,
+        at: Option<nv_stx_metadata::authority::ReadTs>,
     ) -> Result<crate::read_snapshot::ScopedSnapshot<TikvPolicySnapshot>, MdError> {
         // SEAM-03 INV-MD-62: §3.7b, one read-only snapshot at one timestamp under the caller's scope
         crate::read_snapshot::open(self, scope, at).await

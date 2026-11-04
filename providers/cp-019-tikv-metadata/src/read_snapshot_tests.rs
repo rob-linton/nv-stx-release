@@ -8,7 +8,9 @@
 //!   snapshot opens exactly one raw snapshot and takes one TSO; a commit after it opened is invisible; `at` pins.
 //! - DENY: another namespace's record is invisible (concealed); a value stamped for another namespace at this
 //!   namespace's key is `MD_OWNERSHIP_MISMATCH`; a directory entry under another record's key is R9's
-//!   `MD_VALUE_MALFORMED`; `at = Some(0)` and an expired deadline open nothing; a store failure is never `Ok(None)`.
+//!   `MD_VALUE_MALFORMED`; an expired deadline opens nothing; a snapshot held past its deadline reads nothing
+//!   (`MD_DEADLINE`, no store read) and its `ReadTs` can no longer be pinned (`MD_SNAPSHOT_TOO_OLD`, no raw snapshot);
+//!   a store failure is never `Ok(None)`.
 #![allow(
     clippy::unwrap_used,
     clippy::expect_used,
@@ -418,7 +420,8 @@ fn ct_md_66_a_get_read_set_opens_one_snapshot_at_one_timestamp() {
 
     // PRESERVE: one snapshot, one TSO, one timestamp for the whole GET read set
     let mut snap = block_on(open(&src, &s, None)).unwrap();
-    assert_eq!(snap.read_ts(), t1);
+    assert_eq!(snap.read_ts().store_version(), t1);
+    let ts1 = snap.read_ts();
     let (g, d, released, page, entries) = get_read_set(&mut snap);
     assert_eq!(g, *generation(0x41).as_bytes());
     assert_eq!(d, Some(digest));
@@ -440,15 +443,15 @@ fn ct_md_66_a_get_read_set_opens_one_snapshot_at_one_timestamp() {
     assert_eq!(page, b"root page g1");
     // PRESERVE: a new snapshot sees g2, with an absent digest read as None
     let mut fresh = block_on(open(&src, &s, None)).unwrap();
-    assert_eq!(fresh.read_ts(), t2);
+    assert_eq!(fresh.read_ts().store_version(), t2);
     let (g, d, _, page, _) = get_read_set(&mut fresh);
     assert_eq!(g, *generation(0x42).as_bytes());
     assert_eq!(d, None);
     assert_eq!(page, b"root page g2");
-    // PRESERVE: `at = Some(t1)` reopens t1 and takes no TSO
+    // PRESERVE: `at = Some(first snapshot's read_ts)` reopens t1 and takes no TSO
     let tso = src.0.tso.load(Ordering::SeqCst);
-    let mut pinned = block_on(open(&src, &s, Some(t1))).unwrap();
-    assert_eq!(pinned.read_ts(), t1);
+    let mut pinned = block_on(open(&src, &s, Some(ts1))).unwrap();
+    assert_eq!(pinned.read_ts().store_version(), t1);
     assert_eq!(get_read_set(&mut pinned).0, *generation(0x41).as_bytes());
     assert_eq!(src.0.tso.load(Ordering::SeqCst), tso);
 }
@@ -520,11 +523,7 @@ fn ct_md_66_refusals_before_the_store_and_store_failures() {
     let s = scope(1, 2);
     src.0
         .commit(publication(&s, generation(0x41), 1, b"p", None));
-    // DENY: at = Some(0) and an expired deadline open no raw snapshot and take no TSO
-    assert_eq!(
-        code(&block_on(open(&src, &s, Some(0))).err().unwrap()),
-        md::MD_SNAPSHOT_TOO_OLD
-    );
+    // DENY: an expired deadline opens no raw snapshot and takes no TSO
     let late = scope_until(1, 2, Duration::ZERO);
     assert_eq!(
         code(&block_on(open(&src, &late, None)).err().unwrap()),
@@ -550,4 +549,56 @@ fn ct_md_66_refusals_before_the_store_and_store_failures() {
         code(&block_on(snap.resolve(&current())).unwrap_err()),
         md::MD_QUORUM_UNAVAILABLE
     );
+}
+
+#[test]
+fn ct_md_66_a_snapshot_held_past_its_deadline_reads_nothing_and_cannot_be_pinned() {
+    let src = Source::default();
+    let s = scope(1, 2);
+    src.0
+        .commit(publication(&s, generation(0x41), 1, b"p", None));
+    let hk = ObjectHeadKey {
+        bucket: bucket(),
+        key: okey(),
+    };
+    let reads = || src.0.reads.load(Ordering::SeqCst);
+    let mut snap = block_on(open(
+        &src,
+        &scope_until(1, 2, Duration::from_millis(500)),
+        None,
+    ))
+    .unwrap();
+    // PRESERVE (paired control): within the deadline, get and resolve read through the store
+    let before = reads();
+    assert!(block_on(snap.get::<ObjectHead>(&hk)).unwrap().is_some());
+    assert!(block_on(snap.resolve(&current())).is_ok());
+    assert_eq!(reads(), before + 3);
+    let held_ts = snap.read_ts();
+    // PRESERVE: while it is live, a fresh scope pins it, with no TSO
+    let tso = src.0.tso.load(Ordering::SeqCst);
+    assert!(block_on(open(&src, &s, Some(held_ts))).is_ok());
+    assert_eq!(src.0.tso.load(Ordering::SeqCst), tso);
+    std::thread::sleep(Duration::from_millis(600));
+    // DENY: past the deadline every get and resolve is MD_DEADLINE, and the store is never asked
+    let before = reads();
+    assert_eq!(
+        code(&block_on(snap.get::<ObjectHead>(&hk)).unwrap_err()),
+        md::MD_DEADLINE
+    );
+    assert_eq!(
+        code(&block_on(snap.resolve(&current())).unwrap_err()),
+        md::MD_DEADLINE
+    );
+    assert_eq!(
+        reads(),
+        before,
+        "a read past the deadline reached the store"
+    );
+    // DENY: its timestamp is past its hold bound, so even a live scope cannot pin it; no raw snapshot opens
+    let opened = src.0.snapshots.load(Ordering::SeqCst);
+    assert_eq!(
+        code(&block_on(open(&src, &s, Some(held_ts))).err().unwrap()),
+        md::MD_SNAPSHOT_TOO_OLD
+    );
+    assert_eq!(src.0.snapshots.load(Ordering::SeqCst), opened);
 }

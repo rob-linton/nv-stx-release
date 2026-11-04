@@ -463,8 +463,9 @@ impl ReadSnapshot for MemSnap<'_> {
     fn scope(&self) -> &MetadataScope {
         &self.scope
     }
-    fn read_ts(&self) -> u64 {
-        self.ts
+    fn snapshot_version(&self) -> core::num::NonZeroU64 {
+        // the double's commit counter starts at 0 (nothing committed); its store version is that counter + 1
+        core::num::NonZeroU64::MIN.saturating_add(self.ts)
     }
     fn get<R: SnapshotRecord>(
         &mut self,
@@ -472,7 +473,7 @@ impl ReadSnapshot for MemSnap<'_> {
     ) -> impl Future<Output = Result<Option<Versioned<R>>, MdError>> + Send {
         let r = (|| {
             // the key comes only from snapshot_key, as every implementor's must (§3.7b)
-            let key = snapshot_key::<R>(&self.scope, k)?;
+            let key = snapshot_key::<R>(&self.scope, k, Instant::now())?;
             self.mem.snap_reads.fetch_add(1, Ordering::SeqCst);
             if self.mem.fail_reads.load(Ordering::SeqCst) {
                 return Err(NvStxError::builder(md::MD_QUORUM_UNAVAILABLE).build());
@@ -505,12 +506,15 @@ impl MetadataAuthority for Mem {
     fn read_snapshot(
         &self,
         scope: &MetadataScope,
-        at: Option<u64>,
+        at: Option<ReadTs>,
     ) -> impl Future<Output = Result<MemSnap<'_>, MdError>> + Send {
-        let r = check_snapshot_open(scope, at, Instant::now()).map(|()| {
+        let r = snapshot_scope(scope, at, Instant::now()).map(|kept| {
             self.snapshots.fetch_add(1, Ordering::SeqCst);
-            // one timestamp per snapshot: the given one, or the current one taken once here
-            let ts = at.unwrap_or_else(|| *self.ts.lock().unwrap());
+            // one timestamp per snapshot: the given one (store version - 1), or the current one taken once here
+            let ts = at.map_or_else(
+                || *self.ts.lock().unwrap(),
+                |t| t.store_version().saturating_sub(1),
+            );
             let rows = self
                 .history
                 .lock()
@@ -521,7 +525,7 @@ impl MetadataAuthority for Mem {
                 .unwrap_or_default();
             MemSnap {
                 mem: self,
-                scope: scope.clone(),
+                scope: kept,
                 ts,
                 rows,
             }
@@ -1077,7 +1081,7 @@ fn ct_md_66_one_snapshot_serves_the_get_read_set_at_one_timestamp() {
     assert_eq!(set.page.as_deref(), Some(&b"root page of g1"[..]));
     assert_eq!(set.entries, 2);
     // the head + version (resolve) and four more point reads, every one through that one snapshot
-    assert_eq!(snap.read_ts(), ts1);
+    assert_eq!(snap.read_ts().store_version(), ts1.store_version());
 
     // a write committed after the snapshot opened: a new current version (no digest) and a new root page
     publish(&mem, &s, g2, 0x52).unwrap();
@@ -1086,17 +1090,20 @@ fn ct_md_66_one_snapshot_serves_the_get_read_set_at_one_timestamp() {
     let again = read_get_set(&mut snap, &current(0x30, b"k"));
     assert_eq!(again.view.generation, *g1.as_bytes());
     assert_eq!(again.page.as_deref(), Some(&b"root page of g1"[..]));
-    assert_eq!(snap.read_ts(), ts1);
+    assert_eq!(snap.read_ts().store_version(), ts1.store_version());
     // PRESERVE: a new snapshot sees the new state, with absence of the digest read as None (R19)
     let mut fresh = block_on(mem.read_snapshot(&s, None)).unwrap();
-    assert!(fresh.read_ts() > ts1);
+    assert!(fresh.read_ts().store_version() > ts1.store_version());
     let new = read_get_set(&mut fresh, &current(0x30, b"k"));
     assert_eq!(new.view.generation, *g2.as_bytes());
     assert_eq!(new.view.payload_sha256, None);
     assert_eq!(new.page.as_deref(), Some(&b"root page of g2"[..]));
     // PRESERVE: `at = Some(ts1)` pins the earlier timestamp and takes no new one
     let mut pinned = block_on(mem.read_snapshot(&s, Some(ts1))).unwrap();
-    assert_eq!(pinned.read_ts(), ts1);
+    assert_eq!(pinned.read_ts().store_version(), ts1.store_version());
+    // the pinned snapshot inherits the first one's hold bound, never a fresh one
+    assert!(pinned.scope().deadline() <= ts1.hold_until);
+    assert!(ts1.hold_until <= Deadline::after(Instant::now(), MAX_SNAPSHOT_HOLD));
     let old = read_get_set(&mut pinned, &current(0x30, b"k"));
     assert_eq!(old.view.generation, *g1.as_bytes());
     // the older version stays readable by generation through the fresh snapshot, and Null has none here
@@ -1175,7 +1182,7 @@ fn ct_md_66_a_key_outside_the_snapshot_scope_is_refused_without_a_read() {
         assert_eq!(code(&e), md::MD_SCOPE_VIOLATION, "{rogue:?}");
         assert_eq!(reads(), before, "{rogue:?} reached the store");
         assert_eq!(
-            code(&snapshot_key::<RogueHead>(&a, &rogue).unwrap_err()),
+            code(&snapshot_key::<RogueHead>(&a, &rogue, Instant::now()).unwrap_err()),
             md::MD_SCOPE_VIOLATION
         );
     }
@@ -1197,7 +1204,7 @@ fn ct_md_66_a_key_outside_the_snapshot_scope_is_refused_without_a_read() {
         key: okey(b"k"),
     };
     assert_eq!(
-        snapshot_key::<ObjectHead>(&a, &hk).unwrap(),
+        snapshot_key::<ObjectHead>(&a, &hk, Instant::now()).unwrap(),
         hk.encode(&a).unwrap()
     );
 
@@ -1281,12 +1288,20 @@ fn ct_md_66_open_refusals_and_store_failures_are_never_an_empty_answer() {
     let mem = Mem::default();
     let s = scope(0x2A, ScopePurpose::ObjectIo).unwrap();
     publish(&mem, &s, id(0x41), 0x51).unwrap();
+    // a real ReadTs, then the same one past its hold bound (the bound forged in-crate; outside it cannot be built)
+    let live = block_on(mem.read_snapshot(&s, None)).unwrap().read_ts();
+    let mut stale = live;
+    stale.hold_until = Deadline::after(Instant::now(), Duration::ZERO);
     let opened = mem.snapshots.load(Ordering::SeqCst);
-    // DENY: `at = Some(0)` is no timestamp the store issued; refused before a snapshot opens
+    // DENY: a pinned timestamp held past its bound (it could be below the SafePoint) is refused before a snapshot opens
     assert_eq!(
-        code(&block_on(mem.read_snapshot(&s, Some(0))).err().unwrap()),
+        code(&block_on(mem.read_snapshot(&s, Some(stale))).err().unwrap()),
         md::MD_SNAPSHOT_TOO_OLD
     );
+    assert_eq!(mem.snapshots.load(Ordering::SeqCst), opened);
+    // PRESERVE (paired control): the same timestamp within its bound pins
+    assert!(block_on(mem.read_snapshot(&s, Some(live))).is_ok());
+    let opened = mem.snapshots.load(Ordering::SeqCst);
     // DENY: a scope past its deadline opens nothing
     let mut late = s.clone();
     late.deadline = Deadline::after(Instant::now(), Duration::ZERO);
@@ -1344,4 +1359,57 @@ fn ct_md_66_open_refusals_and_store_failures_are_never_an_empty_answer() {
         code(&block_on(snap.resolve(&current(0x30, b"k"))).unwrap_err()),
         md::MD_QUORUM_UNAVAILABLE
     );
+}
+
+#[test]
+fn ct_md_66_a_snapshot_held_past_its_deadline_reads_nothing() {
+    let mem = Mem::default();
+    let s = scope(0x2A, ScopePurpose::ObjectIo).unwrap();
+    publish(&mem, &s, id(0x41), 0x51).unwrap();
+    let hk = ObjectHeadKey {
+        bucket: id(0x30),
+        key: okey(b"k"),
+    };
+    let reads = || mem.snap_reads.load(Ordering::SeqCst);
+    // a scope whose deadline passes while the snapshot is held
+    let mut short = s.clone();
+    short.deadline = Deadline::after(Instant::now(), Duration::from_millis(500));
+    let mut snap = block_on(mem.read_snapshot(&short, None)).unwrap();
+    // PRESERVE (paired control): within the deadline the same snapshot reads, through get and resolve
+    let before = reads();
+    assert!(block_on(snap.get::<ObjectHead>(&hk)).unwrap().is_some());
+    assert!(block_on(snap.resolve(&current(0x30, b"k"))).is_ok());
+    assert_eq!(reads(), before + 3);
+    let pinned_ts = snap.read_ts();
+    std::thread::sleep(Duration::from_millis(600));
+    // DENY: past it, every get and every resolve is MD_DEADLINE with no store read
+    let before = reads();
+    assert_eq!(
+        code(&block_on(snap.get::<ObjectHead>(&hk)).unwrap_err()),
+        md::MD_DEADLINE
+    );
+    assert_eq!(
+        code(&block_on(snap.resolve(&current(0x30, b"k"))).unwrap_err()),
+        md::MD_DEADLINE
+    );
+    assert_eq!(
+        reads(),
+        before,
+        "a read past the deadline reached the store"
+    );
+    // DENY: its timestamp is past its hold bound too, so even a fresh scope cannot pin it
+    assert_eq!(
+        code(
+            &block_on(mem.read_snapshot(&s, Some(pinned_ts)))
+                .err()
+                .unwrap()
+        ),
+        md::MD_SNAPSHOT_TOO_OLD
+    );
+    // PRESERVE: a long request deadline is clamped to MAX_SNAPSHOT_HOLD, never held longer
+    let mut long = s.clone();
+    long.deadline = Deadline::after(Instant::now(), Duration::from_secs(3_600));
+    let held = block_on(mem.read_snapshot(&long, None)).unwrap();
+    assert!(held.scope().deadline() <= Deadline::after(Instant::now(), MAX_SNAPSHOT_HOLD));
+    assert!(held.read_ts().hold_until <= Deadline::after(Instant::now(), MAX_SNAPSHOT_HOLD));
 }

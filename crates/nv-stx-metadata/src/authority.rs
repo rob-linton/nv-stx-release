@@ -1017,23 +1017,21 @@ pub trait MetadataAuthority: Send + Sync + 'static {
         Self: 'a;
 
     /// Opens a read-only snapshot under `scope` at one timestamp (§3.7b): a fresh one for `at = None` (one TSO), or
-    /// `at = Some(ts)` with no TSO taken. Every implementor runs [`check_snapshot_open`] first, builds keys with
-    /// [`snapshot_key`] and decodes every value with the §3.5 checks before use.
+    /// the timestamp of `at = Some(ReadTs)` with no TSO taken. Every implementor builds the snapshot's scope with
+    /// [`snapshot_scope`] first (and keeps that scope), builds every key with [`snapshot_key`] and decodes every value
+    /// with the §3.5 checks before use.
     ///
-    /// **`at` is the caller's obligation** (§3.7b): it must be a timestamp this request already holds (another
-    /// snapshot's `read_ts` or a transaction's `start_ts`, issued within the request's life, or one a §3.14 snapshot
-    /// lease protects), and it is never derived from client-supplied data (a token, a header, a request field). Only
-    /// `0` is refused here; nothing checks `at` against the GC safe point or the current TSO, and the store's answer
-    /// for such an `at` is not established (qualify in M0, `tikv-pd-fit`). A caller that cannot meet the obligation
-    /// passes `None`.
+    /// `at` is a [`ReadTs`], which only [`ReadSnapshot::read_ts`] mints: a pinned timestamp is always one an earlier
+    /// snapshot read at, never a number from client data. It carries that snapshot's hold bound, so a pinned snapshot
+    /// is held no longer than the first one could be ([`MAX_SNAPSHOT_HOLD`], below the GC `min_mvcc_history`).
     ///
     /// # Errors
-    /// `MD_SNAPSHOT_TOO_OLD` for `Some(0)`, `MD_DEADLINE` past the scope's deadline, `MD_SCOPE_VIOLATION` for a
-    /// non-`ObjectIo` scope (all before the store is asked), or the store's failure class.
+    /// `MD_SCOPE_VIOLATION` for a non-`ObjectIo` scope, `MD_DEADLINE` past the scope's deadline, `MD_SNAPSHOT_TOO_OLD`
+    /// for an `at` past its hold bound (all before the store is asked), or the store's failure class.
     fn read_snapshot(
         &self,
         scope: &MetadataScope,
-        at: Option<u64>,
+        at: Option<ReadTs>,
     ) -> impl Future<Output = Result<Self::Snapshot<'_>, MdError>> + Send;
 
     /// Begins a transaction under `scope` (one scope per transaction, INV-MD-04).
@@ -1164,13 +1162,22 @@ snapshot_record!(
 /// §3.7b: the key bytes of `k` under `scope`, for a read snapshot. Every implementor of [`ReadSnapshot::get`] builds its
 /// key here, so the store is never asked for a key outside the snapshot's own scope.
 ///
+/// It also rechecks the snapshot's deadline at `now`, so every read (and so every `resolve`) of a snapshot held past
+/// its bound fails closed with no store read.
+///
 /// # Errors
-/// The key codec's errors, or `MD_SCOPE_VIOLATION` (before any read) for a key whose header is not the scope's domain,
-/// tenant and namespace, or whose family is not `R`'s.
+/// `MD_DEADLINE` (before any read) when `scope`'s deadline has passed at `now`; the key codec's errors; or
+/// `MD_SCOPE_VIOLATION` (before any read) for a key whose header is not the scope's domain, tenant and namespace, or
+/// whose family is not `R`'s.
 pub fn snapshot_key<R: SnapshotRecord>(
     scope: &MetadataScope,
     k: &R::Key,
+    now: std::time::Instant,
 ) -> Result<Vec<u8>, MdError> {
+    // SEAM-03 INV-MD-62: a snapshot is read only within its hold bound; past it, no store read
+    if scope.deadline.expired(now) {
+        return Err(NvStxError::builder(md::MD_DEADLINE).build());
+    }
     let key = k.encode(scope)?;
     let (h, _) = crate::key::read_header(&key)?;
     // SEAM-03 INV-MD-62: a snapshot reads only keys of its own scope and of the record's family, refused before a read
@@ -1185,30 +1192,129 @@ pub fn snapshot_key<R: SnapshotRecord>(
     Ok(key)
 }
 
-/// §3.7b: the checks every [`MetadataAuthority::read_snapshot`] makes before it asks the store for anything.
+/// §3.7b: the longest a read snapshot (and every snapshot pinned to its timestamp) is held, from the moment the first
+/// one opens. Below the GC coordinator's default `min_mvcc_history` (10 min, §3.23), so a holder bounded by it never
+/// reads at a timestamp the SafePoint can pass (`SafePoint <= ts(now - min_mvcc_history)`, §3.14). A longer reader
+/// needs a §3.14 snapshot lease.
+// SEAM-03 INV-MD-62 OD-MD-35: the deadline bound stands in for the SafePoint check until the GC coordinator exists
+pub const MAX_SNAPSHOT_HOLD: core::time::Duration = core::time::Duration::from_secs(300);
+
+/// §3.7b: the timestamp a read snapshot reads at, as a value another snapshot can be pinned to.
 ///
-/// It does not, and cannot, check that a `Some(at)` is a timestamp the request holds: that is the caller's obligation
-/// (see [`MetadataAuthority::read_snapshot`]).
+/// Opaque: it has no public constructor, no `From<u64>`, no `Default` and no serde, so a pinned timestamp is never a
+/// number from client data. Only [`ReadSnapshot::read_ts`] mints it (later, a transaction's `start_ts` or a §3.14
+/// lease may as well, each a seam change). It carries the hold bound of the snapshot that minted it, so a snapshot
+/// pinned to it is held no longer than that one ([`MAX_SNAPSHOT_HOLD`]).
+///
+/// Who mints (§3.7b): exactly the `ReadSnapshot` implementors, which must report the store timestamp they opened
+/// at: the store (CP-019, from the TSO) and test doubles, in this crate or another (object-io's). They implement the
+/// hidden `ReadSnapshot::snapshot_version`, and the provided `read_ts` builds the `ReadTs` from it. Request code that
+/// does not implement the trait has no way from a `u64` to a `ReadTs`. A `ReadSnapshot` impl in request code written
+/// only to mint one is a review finding until SEAM-01 confines `impl ReadSnapshot` to providers and test code (a
+/// sealed-call-site row, SEAM-01's to add).
+///
+/// Request code cannot build one from a number:
+///
+/// ```compile_fail,E0451
+/// use core::num::NonZeroU64;
+/// use std::time::{Duration, Instant};
+/// use nv_stx_errors::Deadline;
+/// use nv_stx_metadata::authority::ReadTs;
+/// let _ = ReadTs {
+///     version: NonZeroU64::new(5).unwrap(),
+///     hold_until: Deadline::after(Instant::now(), Duration::from_secs(1)),
+/// };
+/// ```
+///
+/// ```compile_fail,E0277
+/// use nv_stx_metadata::authority::ReadTs;
+/// let _: ReadTs = 5u64.into();
+/// ```
+///
+/// Pinning another snapshot's timestamp compiles (the paired positive):
+///
+/// ```
+/// use nv_stx_metadata::authority::{MdError, MetadataAuthority, MetadataScope, ReadSnapshot};
+/// async fn pin<A: MetadataAuthority>(a: &A, scope: &MetadataScope) -> Result<(), MdError> {
+///     let first = a.read_snapshot(scope, None).await?;
+///     let _second = a.read_snapshot(scope, Some(first.read_ts())).await?;
+///     Ok(())
+/// }
+/// ```
+///
+/// An implementor in another crate (a store, or a test double such as object-io's) mints its `ReadTs` from the
+/// store timestamp it opened at, by implementing `snapshot_version` (the implementor's compiling twin):
+///
+/// ```
+/// use core::num::NonZeroU64;
+/// use nv_stx_metadata::authority::{
+///     MdError, MetadataScope, ReadSnapshot, ReadTs, SnapshotRecord, Versioned,
+/// };
+/// struct Double {
+///     scope: MetadataScope,
+///     version: NonZeroU64,
+/// }
+/// impl ReadSnapshot for Double {
+///     fn scope(&self) -> &MetadataScope {
+///         &self.scope
+///     }
+///     fn snapshot_version(&self) -> NonZeroU64 {
+///         self.version
+///     }
+///     async fn get<R: SnapshotRecord>(&mut self, _k: &R::Key) -> Result<Option<Versioned<R>>, MdError> {
+///         Ok(None)
+///     }
+/// }
+/// fn mint(d: &Double) -> ReadTs {
+///     d.read_ts()
+/// }
+/// ```
+#[derive(Clone, Copy, Debug)]
+pub struct ReadTs {
+    version: core::num::NonZeroU64,
+    hold_until: Deadline,
+}
+
+impl ReadTs {
+    /// The store timestamp, for the implementor that opens a snapshot at it (CP-019's `client.snapshot(ts, ..)`).
+    /// Reading it confers nothing; there is no way back from the number to a `ReadTs`.
+    #[doc(hidden)]
+    pub fn store_version(&self) -> u64 {
+        self.version.get()
+    }
+}
+
+/// §3.7b: the checks every [`MetadataAuthority::read_snapshot`] makes before it asks the store for anything, and the
+/// scope the snapshot keeps: `scope` with its deadline narrowed to the hold bound (now + [`MAX_SNAPSHOT_HOLD`], or the
+/// bound `at` carries). [`snapshot_key`] rechecks that deadline on every read, and [`ReadSnapshot::read_ts`] passes it
+/// on to a pinned snapshot.
 ///
 /// # Errors
-/// `MD_SCOPE_VIOLATION` for a scope whose purpose is not `ObjectIo`, `MD_SNAPSHOT_TOO_OLD` for `at = Some(0)` (never a
-/// timestamp the store issued), `MD_DEADLINE` past the scope's deadline.
-pub fn check_snapshot_open(
+/// `MD_SCOPE_VIOLATION` for a scope whose purpose is not `ObjectIo`, `MD_DEADLINE` past the scope's deadline,
+/// `MD_SNAPSHOT_TOO_OLD` for an `at` past its hold bound.
+pub fn snapshot_scope(
     scope: &MetadataScope,
-    at: Option<u64>,
+    at: Option<ReadTs>,
     now: std::time::Instant,
-) -> Result<(), MdError> {
+) -> Result<MetadataScope, MdError> {
     // SEAM-03 INV-MD-62: a read snapshot serves object reads only; the deferred purposes get their own read paths
     if scope.purpose != ScopePurpose::ObjectIo {
         return Err(NvStxError::builder(md::MD_SCOPE_VIOLATION).build());
     }
-    if at == Some(0) {
-        return Err(NvStxError::builder(md::MD_SNAPSHOT_TOO_OLD).build());
-    }
     if scope.deadline.expired(now) {
         return Err(NvStxError::builder(md::MD_DEADLINE).build());
     }
-    Ok(())
+    // SEAM-03 INV-MD-62 OD-MD-35: a pinned timestamp is held no longer than the snapshot that read at it could be
+    let hold = match at {
+        Some(t) if t.hold_until.expired(now) => {
+            return Err(NvStxError::builder(md::MD_SNAPSHOT_TOO_OLD).build());
+        }
+        Some(t) => t.hold_until,
+        None => Deadline::after(now, MAX_SNAPSHOT_HOLD),
+    };
+    let mut kept = scope.clone();
+    kept.deadline = scope.deadline.earliest(hold);
+    Ok(kept)
 }
 
 fn concealed_not_found() -> MdError {
@@ -1323,16 +1429,29 @@ fn version_view(
 /// }
 /// ```
 pub trait ReadSnapshot: Send {
-    /// The scope every key is encoded under.
+    /// The scope every key is encoded under: the one [`snapshot_scope`] returned, with the snapshot's hold bound as
+    /// its deadline.
     fn scope(&self) -> &MetadataScope;
 
-    /// The one timestamp every read of this snapshot sees (a store-issued TSO; pass it as `at` to reopen it).
-    fn read_ts(&self) -> u64;
+    /// For implementors only: the store timestamp this snapshot reads at, from which [`ReadSnapshot::read_ts`] mints
+    /// the opaque [`ReadTs`]. Never a caller's way to a `ReadTs` from a number.
+    #[doc(hidden)]
+    fn snapshot_version(&self) -> core::num::NonZeroU64;
+
+    /// The one timestamp every read of this snapshot sees, as the opaque [`ReadTs`] another snapshot can be pinned to
+    /// (`read_snapshot(scope, Some(read_ts))`); it carries this snapshot's hold bound (its scope's deadline).
+    fn read_ts(&self) -> ReadTs {
+        ReadTs {
+            version: self.snapshot_version(),
+            hold_until: self.scope().deadline,
+        }
+    }
 
     /// The record at `k` as of [`ReadSnapshot::read_ts`]; `Ok(None)` when it has no record.
     ///
     /// # Errors
-    /// `MD_SCOPE_VIOLATION` from [`snapshot_key`] (no read); a §3.5 refusal of the stored value
+    /// `MD_DEADLINE` from [`snapshot_key`] once the snapshot's hold bound has passed (no read); `MD_SCOPE_VIOLATION`
+    /// from [`snapshot_key`] (no read); a §3.5 refusal of the stored value
     /// (`MD_OWNERSHIP_MISMATCH`, `MD_VALUE_MALFORMED`, `MD_SCHEMA_TOO_NEW`, …); or the store's failure class
     /// (`MD_QUORUM_UNAVAILABLE`, …), never `Ok(None)` in place of a failure (INV-MD-19).
     fn get<R: SnapshotRecord>(
