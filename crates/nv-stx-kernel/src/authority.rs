@@ -29,7 +29,7 @@ use nv_stx_types::generation::{
     EndpointGeneration, NamespaceEpoch, PlacementGeneration, PolicyGeneration, WriterFenceRef,
 };
 use nv_stx_types::handle::ByteRange;
-use nv_stx_types::id::{BucketId, EndpointId, RequestId};
+use nv_stx_types::id::{BucketId, EndpointId, NamespaceId, RequestId};
 use nv_stx_types::principal::{AuthorityScope, PrincipalContext, PrincipalHome};
 use nv_stx_types::profile::NamespaceProfileRef;
 use nv_stx_types::scope::{BucketScope, NamespaceScope};
@@ -204,11 +204,17 @@ pub fn mint_request_context(
 
 /// The authenticated peer of an `nvrpc/1` session (SEAM-08 §3.8 row 1): its instance and the namespaces it is
 /// authorized to act in. It has no public constructor: the session-verification path (HELLO over mTLS or a checked
-/// local socket, SEAM-13) builds it, and until that exists only tests can, through the sealed `test-doubles` feature.
+/// local socket, SEAM-13) builds it, and until that exists only tests can, through the sealed `test-doubles` feature
+/// (SEAM-01 0.49 `DEV_ONLY_CONSTRUCTORS` row).
+///
+/// The namespaces are namespace IDs, as the peer's SEAM-13 service decision carries them (key 36
+/// `ServiceScope.namespaces`): the decision names no tenant. The tenant is proven by the receiver's live authority,
+/// which answers a namespace only under the scope that owns it ([`LiveAuthority::namespace`]), so an authorized
+/// namespace ID named under another tenant is refused in [`revalidate`] (D36 D9-1 plan §2.2).
 #[derive(Clone, Debug)]
 pub struct AuthenticatedPeer {
     instance: ServiceInstanceRef,
-    namespaces: BTreeSet<NamespaceScope>,
+    namespaces: BTreeSet<NamespaceId>,
 }
 
 impl AuthenticatedPeer {
@@ -217,14 +223,22 @@ impl AuthenticatedPeer {
         self.instance
     }
 
+    /// Whether the peer is authorized to act in `namespace` (SEAM-08 §3.8 row 1). Read before anything about the
+    /// namespace is: the receiver answers a namespace outside this set with the concealed refusal, never its state.
+    // SEAM-08 INV-RPC-01: the envelope namespace must be one the session peer is authorized for
+    pub fn authorizes(&self, namespace: &NamespaceId) -> bool {
+        self.namespaces.contains(namespace)
+    }
+
     /// A test peer no session verified. Only tests can reach it (the same seal as
-    /// [`AuthenticatedNamespaceAuthority::for_test`]); every check of [`revalidate`] still applies to it.
+    /// [`AuthenticatedNamespaceAuthority::for_test`]); every check of [`revalidate`] still applies to it. It keeps the
+    /// namespace ID of each scope, as a verified session would (the decision carries IDs only).
     // SEAM-01 INV-WS-40: sealed to listed dev edges; INV-WS-15: never in an artifact
     #[cfg(any(test, feature = "test-doubles"))]
     pub fn for_test(instance: ServiceInstanceRef, namespaces: BTreeSet<NamespaceScope>) -> Self {
         Self {
             instance,
-            namespaces,
+            namespaces: namespaces.into_iter().map(|s| s.namespace).collect(),
         }
     }
 }
@@ -291,8 +305,10 @@ pub fn revalidate(
         Some(a) if a != claim.admission => return Err(DomainError::StaleGeneration),
         Some(_) => {}
     }
-    // SEAM-08 INV-RPC-01: the scope is one the peer is authorized for, checked before anything about the scope is read
-    if !peer.namespaces.contains(&claim.scope) {
+    // SEAM-08 INV-RPC-01: the scope is one the peer is authorized for, checked before anything about the scope is read.
+    // The peer holds namespace IDs (its decision names no tenant); the tenant is proven below, because `live`
+    // answers a namespace only under the scope that owns it (SEAM-02 INV-DM-18)
+    if !peer.authorizes(&claim.scope.namespace) {
         return Err(DomainError::ScopeMismatch);
     }
     // SEAM-14 INV-AUZ-13: a node-authority principal never acts at namespace scope
@@ -955,6 +971,40 @@ mod tests {
                 check(&claim(), &p3, &stale).unwrap_err(),
                 DomainError::ScopeMismatch
             );
+        }
+
+        /// D36 D9-1 plan §2.2. PRESERVE: `authorizes` answers the namespace IDs the peer holds. DENY: another ID, and the
+        /// empty set (the kernel's form of a `Pool` decision until D9-4's pool source: it authorizes nothing).
+        #[test]
+        fn ct_dm_13_the_peer_authorizes_its_namespace_ids_only() {
+            let p = AuthenticatedPeer::for_test(lb().issuer, BTreeSet::from([ns(2), ns(3)]));
+            assert!(p.authorizes(&ns(2).namespace));
+            assert!(p.authorizes(&ns(3).namespace));
+            assert!(!p.authorizes(&ns(4).namespace));
+            let none = AuthenticatedPeer::for_test(lb().issuer, BTreeSet::new());
+            assert!(!none.authorizes(&ns(2).namespace));
+            assert_eq!(
+                check(&claim(), &none, &live()).unwrap_err(),
+                DomainError::ScopeMismatch
+            );
+        }
+
+        /// D36 D9-1 plan §2.2, the new kernel DENY: the peer holds namespace IDs only, so an authorized ID named under
+        /// another tenant passes the peer check; the receiver's authority, which answers a namespace only under the
+        /// scope that owns it, refuses it with the concealed `ScopeMismatch`, even with the principal's home moved to
+        /// that tenant. PRESERVE: the same claim under its owning tenant is re-validated.
+        #[test]
+        fn ct_dm_13_an_authorized_namespace_id_under_another_tenant_is_refused() {
+            let other = TenantId::from_bytes([2; 16]).unwrap();
+            let mut c = claim();
+            c.scope.tenant = other;
+            c.principal.home = PrincipalHome::Tenant(other);
+            assert!(peer().authorizes(&c.scope.namespace));
+            assert_eq!(
+                check(&c, &peer(), &live()).unwrap_err(),
+                DomainError::ScopeMismatch
+            );
+            assert!(check(&claim(), &peer(), &live()).is_ok());
         }
 
         /// DENY, current values (b): each re-checked value one step off current authority is `StaleGeneration`; an
