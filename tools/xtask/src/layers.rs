@@ -3973,9 +3973,11 @@ fn delimited(code: &str, open: usize) -> Option<&str> {
 /// elsewhere, given `mint`, can build the path). A body that never closes is refused too. Since Revision 7 a standard
 /// name counts only unqualified or `std::`/`core::`-qualified ([`macro_qualifier`]), and the re-export rules refuse an
 /// import that takes one of those names from elsewhere. Since Revision 8 (gate round 6) only the standard macros
-/// ([`EXEMPT_PLACE_ARG_MACROS`], [`STD_ITEMLESS_MACROS`]) and a `macro_rules!` defined earlier in the same file may be
-/// called at all (a macro of another crate expands text no scan reads); a local macro's body names no sealed entry
-/// point, and no local macro takes a standard macro's name.
+/// ([`EXEMPT_PLACE_ARG_MACROS`], [`STD_ITEMLESS_MACROS`]) and a local macro may be called (a macro of another crate
+/// expands text no scan reads); a local macro's body names no sealed entry point, and no local macro takes a standard
+/// macro's name. Since Revision 9 a local macro is a `macro_rules!` defined earlier in the same file at bracket depth 0
+/// with no attribute ([`macro_def_scope`]); any other `macro_rules!` is refused outright, and so is a call named by a
+/// metavariable (`$i!`).
 fn exempt_macro_violations(code: &str) -> Vec<String> {
     let mut v = Vec::new();
     let (Ok(def), Ok(call), Ok(item)) = (
@@ -3993,11 +3995,28 @@ fn exempt_macro_violations(code: &str) -> Vec<String> {
     let mut local: BTreeMap<&str, usize> = BTreeMap::new();
     for c in def.captures_iter(code) {
         let name = c.get(1).map_or("", |m| m.as_str());
-        local
-            .entry(name)
-            .or_insert(c.get(0).map_or(usize::MAX, |m| m.start()));
+        let start = c.get(0).map_or(0, |m| m.start());
+        let (depth, attributed) = macro_def_scope(code, start);
+        if depth == 0 && !attributed {
+            local.entry(name).or_insert(start);
+        }
         let open = c.get(0).map_or(0, |m| m.end().saturating_sub(1));
         match delimited(code, open) {
+            // Revision 9 (gate round 7 HIGH-1): a local macro is a `macro_rules!` at depth 0 of the file with no
+            // attribute. One in a block (`mod x { .. }`, a fn body) or under an attribute (`#[cfg(any())]`) has a
+            // scope other than the rest of the file, so a later call or import of its name is another macro.
+            _ if depth != 0 => v.push(format!(
+                "defines macro {name}! inside a block, where its scope is not the rest of the file, so a call or \
+                 import of that name elsewhere is another macro"
+            )),
+            _ if attributed => {
+                // an attribute the attribute rule already refuses (`#[macro_export]`) is one finding, not two
+                if attribute_before(code, start).and_then(attribute_violation).is_none() {
+                    v.push(format!(
+                        "defines macro {name}! under an attribute, which can end or move its scope"
+                    ));
+                }
+            }
             // Revision 8: a local macro named like a standard one would be called as that standard macro, whose
             // arguments may hold a sealed name
             _ if EXEMPT_PLACE_ARG_MACROS.contains(&name) || STD_ITEMLESS_MACROS.contains(&name) => {
@@ -4022,6 +4041,17 @@ fn exempt_macro_violations(code: &str) -> Vec<String> {
     }
     for c in call.captures_iter(code) {
         let name = c.get(1).map_or("", |m| m.as_str());
+        // Revision 9 (gate round 7 HIGH-2): `$i!(..)` in a macro body calls whatever macro its caller names, so it is
+        // never a local or standard macro, whatever `i` is
+        if code
+            .get(..c.get(1).map_or(0, |m| m.start()))
+            .is_some_and(|t| t.ends_with('$'))
+        {
+            v.push(format!(
+                "invokes ${name}!, a macro named by a metavariable, which can be any macro its caller passes"
+            ));
+            continue;
+        }
         // #664 owner review MED-1: a standard macro's name counts only unqualified or as `std::`/`core::` (a leading
         // `::` allowed), so `dep::assert!(mint)` is read like any other macro
         let q = macro_qualifier(code, c.get(1).map_or(0, |m| m.start()));
@@ -4058,6 +4088,54 @@ fn exempt_macro_violations(code: &str) -> Vec<String> {
         }
     }
     v
+}
+
+/// Revision 9: where the `macro_rules!` that starts at byte `start` of `code` stands, as (bracket depth, attributed).
+/// Depth counts `(`, `[` and `{` together over [`scan_code`] text, so 0 is the file's top level. It is attributed
+/// when the last non-space text before it closes a bracket (an attribute; anything else there fails closed).
+fn macro_def_scope(code: &str, start: usize) -> (usize, bool) {
+    let before = code.get(..start).unwrap_or("");
+    let depth = before.chars().fold(0usize, |d, ch| match ch {
+        '(' | '[' | '{' => d + 1,
+        ')' | ']' | '}' => d.saturating_sub(1),
+        _ => d,
+    });
+    (depth, before.trim_end().ends_with(']'))
+}
+
+/// The names of the local macros in `code` ([`scan_code`] text): each `macro_rules!` at depth 0 with no attribute
+/// ([`macro_def_scope`]), the only definitions [`exempt_macro_violations`] counts as local.
+fn local_macros(code: &str) -> BTreeSet<String> {
+    let Ok(def) = Regex::new(r"\bmacro_rules\s*!\s*([A-Za-z_][A-Za-z0-9_]*)\s*[(\[{]") else {
+        return BTreeSet::new();
+    };
+    def.captures_iter(code)
+        .filter(|c| macro_def_scope(code, c.get(0).map_or(0, |m| m.start())) == (0, false))
+        .filter_map(|c| c.get(1).map(|m| m.as_str().to_owned()))
+        .collect()
+}
+
+/// The text inside the attribute whose `]` is the last non-space text before byte `at` of `code`, or `None`.
+fn attribute_before(code: &str, at: usize) -> Option<&str> {
+    let before = code.get(..at)?.trim_end();
+    let close = before.len().checked_sub(1)?;
+    if !before.ends_with(']') {
+        return None;
+    }
+    let mut depth = 0usize;
+    for (i, ch) in before.char_indices().rev() {
+        match ch {
+            ')' | ']' | '}' => depth += 1,
+            '(' | '[' | '{' => {
+                depth = depth.checked_sub(1)?;
+                if depth == 0 {
+                    return before.get(i + 1..close);
+                }
+            }
+            _ => {}
+        }
+    }
+    None
 }
 
 /// The path segments written before the macro name that starts at byte `start` of `code`, in source order:
@@ -4147,6 +4225,8 @@ fn buffer_reexport_violations(
     // of the fn through `use super::*`). Each attribute is read whole, bracket-balanced, so a bracket before `path =`
     // hides nothing (#664 owner review HIGH-1: `#[cfg_attr(all(), cfg_attr(any(), x[0]), path = "mint.rs")]`); one
     // that never closes is refused. Read on `scan_code` text, so the target string does not matter.
+    // Revision 9: the local macros (depth 0, no attribute), whose names no import or extern crate may take
+    let locals = local_macros(&code);
     let place = if pkg == "nv-stx-transport" {
         "nv-stx-transport"
     } else {
@@ -4182,19 +4262,23 @@ fn buffer_reexport_violations(
         }
         // Revision 8 (gate round 6, B): `extern crate x as std;` (or `as core`) rebinds the path the standard-macro
         // rule trusts
+        // Revision 9: nor does it take a local macro's name (`extern crate m;` beside `macro_rules! m`)
         match Regex::new(
-            r"\bextern\s+crate\s+([A-Za-z_][A-Za-z0-9_]*)\s+as\s+([A-Za-z_][A-Za-z0-9_]*)",
+            r"\bextern\s+crate\s+([A-Za-z_][A-Za-z0-9_]*)(?:\s+as\s+([A-Za-z_][A-Za-z0-9_]*))?",
         ) {
             Ok(ext) => {
                 for c in ext.captures_iter(&code) {
-                    let (n, a) = (
-                        c.get(1).map_or("", |m| m.as_str()),
-                        c.get(2).map_or("", |m| m.as_str()),
-                    );
+                    let n = c.get(1).map_or("", |m| m.as_str());
+                    let a = c.get(2).map_or(n, |m| m.as_str());
                     if matches!(a, "std" | "core") && n != a {
                         v.insert(format!(
                             "{pkg} {rel} rebinds `{a}` to the crate `{n}`, so a `{a}::` macro path would not be the \
                              standard one: {why}"
+                        ));
+                    } else if locals.contains(a) {
+                        v.insert(format!(
+                            "{pkg} {rel} brings in the crate `{n}` as `{a}`, the name of a macro defined in this \
+                             file, so the two would shadow each other: {why}"
                         ));
                     }
                 }
@@ -4315,6 +4399,12 @@ fn buffer_reexport_violations(
                      would not be the standard one"
                     ))
                 }
+                // Revision 9 (gate round 7): no import, of any visibility, takes a local macro's name (`use dep::m;`
+                // beside `macro_rules! m`), so the call `m!` is the local macro and nothing else
+                _ if locals.contains(named) => Some(format!(
+                    "{verb} `{shown}` as `{named}`, the name of a macro defined in this file, so the two would \
+                     shadow each other"
+                )),
                 // Any visibility: a private alias of the module hides it from the next escaping hop
                 // (`use …::mint as m; pub(crate) use m::mint;`), and a private glob through it brings the fn in.
                 Some(r) if r != "mint" && last == "mint" && !(n >= 2 && path[n - 2] == "mint") => {
