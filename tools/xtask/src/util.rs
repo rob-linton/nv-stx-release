@@ -193,6 +193,35 @@ pub fn registry_names(lock: &[LockEntry]) -> BTreeSet<String> {
         .collect()
 }
 
+/// Whether rustc lexes `c` as whitespace (Unicode `Pattern_White_Space`, the set `rustc_lexer::is_whitespace`
+/// accepts) although neither `u8::is_ascii_whitespace` nor, for U+200E/U+200F, the regex `\s` does: U+000B, U+0085,
+/// U+200E, U+200F, U+2028, U+2029 (SEAM-01 0.53, /check-security MED-1 P4).
+pub fn is_unlisted_rust_whitespace(c: char) -> bool {
+    matches!(
+        c,
+        '\u{000B}' | '\u{0085}' | '\u{200E}' | '\u{200F}' | '\u{2028}' | '\u{2029}'
+    )
+}
+
+/// `src` with each [`is_unlisted_rust_whitespace`] character replaced by as many ASCII spaces as it has UTF-8 bytes,
+/// so byte offsets are kept: `ids::\u{200E}mint` compiles as `ids::mint` and must read as it (SEAM-01 0.53,
+/// /check-security MED-1 P4). A pre-pass, run before [`strip_rust_noncode`] by the seal scans (`layers::scan_code`);
+/// inside a literal or a comment the change is invisible, since those are blanked anyway.
+pub fn map_rust_whitespace(src: &str) -> String {
+    if !src.chars().any(is_unlisted_rust_whitespace) {
+        return src.to_owned();
+    }
+    let mut out = String::with_capacity(src.len());
+    for c in src.chars() {
+        if is_unlisted_rust_whitespace(c) {
+            out.extend(std::iter::repeat_n(' ', c.len_utf8()));
+        } else {
+            out.push(c);
+        }
+    }
+    out
+}
+
 /// Strips `//` and `/* */` comments, string and char literals from Rust source, keeping line structure, so that
 /// keyword scans (`unsafe`, crate paths) do not match text in comments or strings.
 pub fn strip_rust_noncode(src: &str) -> String {
@@ -349,6 +378,36 @@ mod tests {
         // the paired positive: an identifier ending in `r` before a quoted string is not a raw-string prefix
         let s2 = "let bar = 1; f(bar\"x\"); let w = seal_record;";
         assert_eq!(strip_rust_noncode(s2).matches("seal_record").count(), 1);
+    }
+
+    /// SEAM-01 0.53, /check-security MED-1 P4: every Pattern_White_Space character rustc accepts that the scans' `\s`
+    /// or `is_ascii_whitespace` miss reads as ASCII spaces, byte for byte. PRESERVE: other non-ASCII text (an
+    /// identifier, U+00A0, which rustc refuses as whitespace) is kept, a string with the characters is still blanked
+    /// by the strip after it, offsets are kept, and text without them is returned unchanged.
+    #[test]
+    fn ct_ws_65_pattern_white_space_reads_as_ascii_space() {
+        for ws in [
+            '\u{000B}', '\u{0085}', '\u{200E}', '\u{200F}', '\u{2028}', '\u{2029}',
+        ] {
+            let s = format!("ids::{ws}mint::<Lb,{ws}K>(e); CommitId::{ws}generate(e);");
+            let t = map_rust_whitespace(&s);
+            assert_eq!(t.len(), s.len(), "{ws:?}");
+            assert!(t.is_ascii(), "{ws:?}: {t:?}");
+            assert!(
+                t.split_ascii_whitespace().any(|w| w == "mint::<Lb,"),
+                "{ws:?}: {t:?}"
+            );
+            assert!(t.contains("CommitId::"), "{ws:?}: {t:?}");
+        }
+        let kept = "let \u{00E9}t\u{00E9} = a\u{00A0}b; let s = \"a\u{200E}b\"; // c\u{2028}d\n";
+        let t = strip_rust_noncode(&map_rust_whitespace(kept));
+        assert_eq!(t.len(), kept.len());
+        assert!(
+            t.starts_with("let \u{00E9}t\u{00E9} = a\u{00A0}b;"),
+            "{t:?}"
+        );
+        assert!(!t.contains('\u{200E}') && !t.contains('\u{2028}'), "{t:?}");
+        assert_eq!(map_rust_whitespace("let x = 1;"), "let x = 1;");
     }
 
     #[test]
