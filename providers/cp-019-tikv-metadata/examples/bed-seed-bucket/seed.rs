@@ -91,7 +91,7 @@ pub(crate) struct Args {
     pub(crate) trust_domain: Option<String>,
 }
 
-/// SEAM-02 §3.3 `BucketName`, the library's rule (`bed_source::is_bucket_name`), so a bad name is a usage error here
+/// The bucket-name rule (SEAM-02 §3.3 `BucketName`), the library's (`bed_source::is_bucket_name`), so a bad name is a usage error here
 /// and the library refuses it again.
 pub(crate) fn is_bucket_name(s: &str) -> bool {
     bed_source::is_bucket_name(s.as_bytes())

@@ -866,7 +866,7 @@ pub async fn seed_credential(
 /// beyond the owner-only evaluator's owner rule. Never a permissive default.
 pub const OWNER_ONLY_POLICY: &[u8] = br#"{"version":"nv-stx-bucket-policy/1","statements":[]}"#;
 
-/// SEAM-02 §3.3 `BucketName`: 3-63 bytes of `[a-z0-9.-]`, alphanumeric at both ends, no `..`, `.-` or `-.`, and not
+/// The bucket-name rule (SEAM-02 §3.3 `BucketName`): 3-63 bytes of `[a-z0-9.-]`, alphanumeric at both ends, no `..`, `.-` or `-.`, and not
 /// formatted as an IPv4 address. A pure function with no locale or Unicode tables, so the seed tool and the library
 /// give the same verdict.
 #[must_use]
