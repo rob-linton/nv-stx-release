@@ -19,6 +19,10 @@ aws-lc-rs    = { workspace = true }
 zeroize      = { workspace = true }
 # SEAM-14 §3.4 local: Argon2id password verifiers (OD-AUZ-03 (a)); SEAM-01 0.29 [library], confined to this crate
 argon2       = { workspace = true }
+# SEAM-02 §3.16b: node::journal, the host-journal payload codec of records 0x8023 (SEAM-17 §3.13.1) and 0x8060
+# (SEAM-14 §3.19), is nvstx-dcbor-v1; L2 -> L1, a plain downward edge (nv-stx-identity precedent), and this crate
+# names neither ciborium nor coset (INV-WS-57)
+nv-stx-dcbor = { workspace = true }
 
 [dev-dependencies]
 # the AUZ registry oracle test: SEAM-14 §6 codes registered in schemas/errors/auz.v1.toml (L0, SEAM-20)
@@ -29,7 +33,7 @@ workspace = true
 
 [package.metadata.nv-stx]
 seams-owned    = ["SEAM-14"]
-seams-consumed = ["SEAM-02", "SEAM-03", "SEAM-06", "SEAM-13", "SEAM-18", "SEAM-20"]
+seams-consumed = ["SEAM-02", "SEAM-03", "SEAM-06", "SEAM-13", "SEAM-17", "SEAM-18", "SEAM-19", "SEAM-20"]
 layer          = "contract"
 role           = "library"
 unsafe-policy  = "forbid"

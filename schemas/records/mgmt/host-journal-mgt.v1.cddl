@@ -1,0 +1,37 @@
+; x-nv-stx-seam: SEAM-17
+; x-nv-stx-seam-version: 0.15
+;
+; MGT's host-journal payloads (SEAM-17 §3.13.1, SEAM-19 §3.20). Each payload is one nvstx-dcbor-v1 item (SEAM-02
+; §3.16b), framed by the journal with its record_type and payload_version. Codec: nv_stx_auth::node::journal (0x8023).
+; Golden vectors: crates/nv-stx-auth/tests/vectors/host-journal-auz-v1.txt, from tools/fixture-ref/auz_host_journal_ref.py.
+
+; record_type 0x8023 EnrollmentClaim, payload_version 1 (SEAM-17 §3.13.1, 0.15). Unknown keys are refused; a new
+; field is payload_version 2. Cross-field rules that CDDL cannot state are listed after the rule.
+enrollment-claim-v1 = {
+  1 => claim-kind,                ; kind: the SEAM-17 §3.17.1 code; any other value is refused
+  2 => any,                       ; body: node-activation-claim-v1 when kind is 4; for kinds 1, 2, 3 and 5 a
+                                  ; well-formed nvstx-dcbor-v1 item the node-activation reader does not interpret
+                                  ; (their CDDL comes with their slices: SEAM-23's host-journal-con.v1.cddl)
+}
+
+; SEAM-17 §3.17.1 kind table (append-only, never 0): 1 console_pairing, 2 transfer, 3 reauthorization,
+; 4 node_activation, 5 cluster_join
+claim-kind = 1..5
+
+; The kind-4 body. Rules beyond the CDDL:
+; - consumed_by (key 5) is present exactly when state is 2 (consumed);
+; - claim_id, consumed_by and realm are SEAM-02 IDs and never all-zero (INV-DM-24);
+; - a reader folding these records refuses a second claim_id, a changed realm, a rev that does not increase, and a
+;   consumed claim followed by an open one (corruption, never "latest wins"; ADMIN §1.1 L36).
+; There is no expiry field: the claim lifetime is open (S4 gate S4-4) and arrives as payload_version 2.
+node-activation-claim-v1 = {
+  1 => bstr .size 16,             ; claim_id: SEAM-02 EnrollmentClaimId raw bytes
+  2 => bstr .size 32,             ; secret_hash: SHA-256 of the claim secret's text; never the secret
+  3 => uint .ge 1,                ; secret_generation: 1 at creation, + 1 per renew
+  4 => claim-state,               ; state
+  ? 5 => bstr .size 16,           ; consumed_by: SEAM-02 PrincipalId raw bytes of the first node administrator
+  6 => uint .ge 1,                ; rev: the record revision, for compare-and-set
+  7 => bstr .size 16,             ; realm: SEAM-02 RealmId raw bytes of the node realm, written once with the claim
+}
+
+claim-state = 1 / 2               ; 1 open, 2 consumed
