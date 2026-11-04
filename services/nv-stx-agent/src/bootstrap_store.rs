@@ -231,8 +231,11 @@ impl JournalBootstrapStore {
             let j = journal.lock().map_err(|_| StoreError::Unavailable)?;
             match Fold::from_frames(j.frames()) {
                 Some(fold) => {
-                    // SEAM-14 INV-AUZ-04: the node realm is the one written with the claim; another one is refused
-                    let realm_ok = fold.claim.as_ref().is_none_or(|c| c.realm == node_realm);
+                    // SEAM-14 INV-AUZ-04: the node realm is the one written with the claim; another one is refused, and
+                    // this store holds the node realm's accounts only, so an account of any other realm is corruption
+                    // (no write here makes one; S4 gate S4-7)
+                    let realm_ok = fold.claim.as_ref().is_none_or(|c| c.realm == node_realm)
+                        && fold.accounts.iter().all(|a| a.record.realm == node_realm);
                     let damaged = j.read_only() || !realm_ok;
                     (fold, damaged)
                 }
@@ -1356,6 +1359,105 @@ mod tests {
         let h = handle(&j);
         assert_eq!(h.node_realm(), Ok(realm()));
         assert_eq!(h.claim(), Ok(Some(open_claim(1))));
+    }
+
+    #[test]
+    fn an_account_of_another_realm_latches_every_method_and_a_node_realm_account_folds() {
+        let c = open_claim(1);
+        let foreign = account(
+            "user1",
+            record(2, 2, other_realm(), 1, CredentialState::Active),
+            &[],
+        );
+        // DENY: this store holds the node realm's accounts only
+        let (_d, j) = journal_of(
+            "realm-acct",
+            &[
+                vec![claim_rec(c.clone(), realm())],
+                vec![account_rec(&foreign)],
+            ],
+        );
+        assert_latched(&handle(&j), "an account of another realm");
+        // PRESERVE: the same account in the node realm folds clean
+        let local = account(
+            "user1",
+            record(2, 2, realm(), 1, CredentialState::Active),
+            &[],
+        );
+        let (_d2, j2) = journal_of(
+            "realm-acct-ok",
+            &[
+                vec![claim_rec(c.clone(), realm())],
+                vec![account_rec(&local)],
+            ],
+        );
+        let h = handle(&j2);
+        assert_eq!(h.claim(), Ok(Some(c)));
+        assert_eq!(
+            h.lookup(realm(), &name("user1"))
+                .unwrap()
+                .unwrap()
+                .credential_id,
+            credential(2)
+        );
+    }
+
+    // ---- commit_consume refusals over the real journal (/check-security MED) ----
+
+    #[test]
+    fn commit_consume_answers_admin_exists_and_login_taken_and_writes_nothing() {
+        let c = open_claim(1);
+        // DENY: an open claim beside a revoked node.admin (has_node_admin is Active-only, so this guard alone holds)
+        let revoked_admin = account(
+            "old",
+            record(2, 2, realm(), 1, CredentialState::Revoked),
+            &["node.admin"],
+        );
+        let (_d, j) = journal_of(
+            "admin-exists",
+            &[
+                vec![claim_rec(c.clone(), realm())],
+                vec![account_rec(&revoked_admin)],
+            ],
+        );
+        let mut h = handle(&j);
+        assert_eq!(h.has_node_admin(), Ok(false));
+        let n = frame_count(&j);
+        assert_eq!(
+            h.commit_consume(consumed(&c, principal(1)), 1, admin(realm())),
+            Ok(CommitOutcome::AdminExists)
+        );
+        assert_eq!(frame_count(&j), n, "AdminExists writes nothing");
+        assert_eq!(h.claim(), Ok(Some(c.clone())));
+        // DENY: an open claim beside a non-admin account holding the chosen login
+        let taken = account(
+            "admin1",
+            record(3, 3, realm(), 1, CredentialState::Active),
+            &[],
+        );
+        let (_d2, j2) = journal_of(
+            "login-taken",
+            &[
+                vec![claim_rec(c.clone(), realm())],
+                vec![account_rec(&taken)],
+            ],
+        );
+        let mut h2 = handle(&j2);
+        let n2 = frame_count(&j2);
+        assert_eq!(
+            h2.commit_consume(consumed(&c, principal(1)), 1, admin(realm())),
+            Ok(CommitOutcome::LoginTaken)
+        );
+        assert_eq!(frame_count(&j2), n2, "LoginTaken writes nothing");
+        assert_eq!(h2.claim(), Ok(Some(c.clone())));
+        // PRESERVE: the same open claim with no other account commits the administrator
+        let (_d3, j3) = journal_of("consume-ok", &[vec![claim_rec(c.clone(), realm())]]);
+        let mut h3 = handle(&j3);
+        assert_eq!(
+            h3.commit_consume(consumed(&c, principal(1)), 1, admin(realm())),
+            Ok(CommitOutcome::Committed)
+        );
+        assert_eq!(h3.has_node_admin(), Ok(true));
     }
 
     // ---- record_verified ----
