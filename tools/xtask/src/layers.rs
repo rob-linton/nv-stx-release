@@ -356,7 +356,7 @@ pub fn check(ws: &Workspace, layers: &Layers) -> Findings {
                     .strip_prefix(&p.dir)
                     .map(|r| r.to_string_lossy().into_owned())
                     .unwrap_or_else(|_| path.clone());
-                // SEAM-09 INV-TR-45 (CT-WS-66): the buffer broker's sealed entry points, every target
+                // SEAM-01 INV-WS-40: the buffer broker's sealed entry points, every target (CT-WS-66; SEAM-09 INV-TR-45)
                 for e in buffer_seal_violations(&p.name, &rel, &text) {
                     f.err(format!("INV-WS-40: {path}: {e}"));
                 }

@@ -395,6 +395,11 @@ impl VerifiedLease {
     ///
     /// # Errors
     /// [`NarrowError`] for a range outside the buffer, with the lease returned unchanged.
+    #[allow(
+        clippy::result_large_err,
+        reason = "a refusal hands the lease back by value, so its holder keeps the slot; boxing it would allocate on \
+                  the no-allocation data path"
+    )]
     pub fn narrow(self, start: u64, len: u64) -> Result<Self, (Self, NarrowError)> {
         let Self { core, buf } = self;
         match buf.narrow(start, len) {
@@ -467,6 +472,11 @@ impl HostLease {
     /// # Errors
     /// The verifier's refusal, with this lease returned unchanged: the caller drops it, which zeroes and clears the
     /// slot, and never hands its bytes out (rule (d)).
+    #[allow(
+        clippy::result_large_err,
+        reason = "a refusal hands the lease back by value, so its slot is cleared on drop (rule (d)); boxing it would \
+                  allocate on the no-allocation data path"
+    )]
     pub fn into_verified(
         self,
         header: &RecordFacts,

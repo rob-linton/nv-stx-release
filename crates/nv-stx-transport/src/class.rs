@@ -265,6 +265,11 @@ impl<C: BufferClass> TypedBuf<C, Verified> {
     ///
     /// # Errors
     /// [`NarrowError::OutOfRange`], with the buffer unchanged.
+    #[allow(
+        clippy::result_large_err,
+        reason = "a refusal hands the buffer back by value, so its holder keeps the slot; boxing it would allocate on \
+                  the no-allocation data path (SEAM-09 0.12)"
+    )]
     pub fn narrow(self, start: u64, len: u64) -> Result<Self, (Self, NarrowError)> {
         // SEAM-09 INV-TR-46: shrink only, checked u64; class, scope and verification state are the type's and stay
         let fits = start.checked_add(len).is_some_and(|end| end <= self.len);

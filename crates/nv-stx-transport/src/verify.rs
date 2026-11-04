@@ -127,6 +127,11 @@ pub enum VerifyError {
 ///
 /// # Errors
 /// [`VerifyError`], with the buffer returned `Unverified` and unchanged.
+#[allow(
+    clippy::result_large_err,
+    reason = "a refusal hands the buffer back by value, so the kernel lease keeps its slot for the clear (rule (d)); \
+              boxing it would allocate on the no-allocation data path"
+)]
 pub fn seal_record(
     buf: TypedBuf<Raw, Unverified>,
     slot_mem: &[u8],
