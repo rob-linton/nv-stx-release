@@ -355,7 +355,7 @@ fn probes_do_not_allocate_after_clone() {
             "panic!",
             "assert",
             "unreachable!",
-            "todo!",
+            "todo",
             "print!",
             "println!",
             "eprint",
