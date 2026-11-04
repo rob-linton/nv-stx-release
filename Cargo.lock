@@ -2457,9 +2457,11 @@ dependencies = [
  "prost 0.14.4",
  "rustix",
  "rustls",
+ "rustls-webpki",
  "serde",
  "serde_json",
  "tokio",
+ "tokio-rustls",
  "tracing",
  "zeroize",
 ]

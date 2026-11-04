@@ -22,6 +22,11 @@ mod admission;
 #[cfg(feature = "bed-file-identity")]
 mod session;
 
+// WP-D0-16 P5-3d-0: the `lb.s3` listener and its not-ready 503 (SEAM-12 §3.4, §3.6, §3.7; SEAM-07 §3.22, §3.23); bed
+// builds only, like the session
+#[cfg(feature = "bed-file-identity")]
+mod serve;
+
 /// SEAM-19 L553 exit codes. A clean stop (bed builds only: a production build never reaches one, XO D-R3).
 #[cfg(feature = "bed-file-identity")]
 const EXIT_OK: u8 = 0;
@@ -44,6 +49,9 @@ fn main() -> std::process::ExitCode {
 struct Start {
     #[cfg(feature = "bed-file-identity")]
     session: session::StartParams,
+    /// The `lb.s3` bounds (SEAM-07 §3.3's values by default).
+    #[cfg(feature = "bed-file-identity")]
+    serve: serve::Limits,
 }
 
 /// The lb's start, from its arguments (SEAM-19 §3.2: `nv-stx-lb --config <path>`, nothing else).
@@ -53,8 +61,8 @@ fn run(args: impl IntoIterator<Item = std::ffi::OsString>) -> u8 {
 
 /// [`run`] with `start`.
 ///
-/// The configuration is validated (exit 64 or 78), then the storage session starts ([`start_client`]). The `lb.s3`
-/// listener and sd_notify `READY=1` follow in P5-3d-0. A refusal is a `tracing::error!` event naming the rule (SEAM-18
+/// The configuration is validated (exit 64 or 78), then the storage session starts ([`start_client`]), then the
+/// `lb.s3` listener and sd_notify `READY=1` (P5-3d-0). A refusal is a `tracing::error!` event naming the rule (SEAM-18
 /// owns the subscriber; until it is installed the event is not written anywhere, and the exit status alone carries
 /// the outcome). The configuration holds paths and addresses only, never a secret (SEAM-08 INV-RPC-19).
 fn run_with(args: impl IntoIterator<Item = std::ffi::OsString>, start: &Start) -> u8 {
@@ -101,9 +109,11 @@ fn start_client(_cfg: &config::LbConfig, _start: &Start) -> u8 {
     EXIT_CONFIG
 }
 
-/// The bed build: the admission files (SEAM-13 §3.15a, exit 78), the session's inputs (exit 78), then the session
-/// itself on the service runtime (plan §0: exit 75 for no or lost session, 70 for any other start failure, 0 on a stop
-/// signal).
+/// The bed build (plan §0 and P5-3d-0 "Order and exits"): every load-time input first (the admission files, the
+/// session's inputs, the `lb.s3` inputs and `NOTIFY_SOCKET`; a refusal is 78, before any HELLO or bind), then on the
+/// service runtime: the storage session (75 for no session, 70 for a local failure), the `lb.s3` bind (78 or 70), and
+/// only then `READY=1`. After READY: a stop signal is `STOPPING=1`, GOAWAY on the session, the listener closed, exit 0;
+/// a lost session is exit 75.
 #[cfg(feature = "bed-file-identity")]
 fn start_client(cfg: &config::LbConfig, start: &Start) -> u8 {
     let id = match loaded(cfg, start.session.uids) {
@@ -113,6 +123,22 @@ fn start_client(cfg: &config::LbConfig, start: &Start) -> u8 {
     let inputs = match session::Inputs::load(cfg) {
         Ok(i) => i,
         Err(e) => return config_refused(&e),
+    };
+    let listener = match serve::Inputs::load(cfg, id.admission_ref.service.node) {
+        Ok(l) => l,
+        Err(serve::LoadError::Config(e)) => return config_refused(&e),
+        Err(serve::LoadError::Internal(what)) => {
+            tracing::error!(what, "the lb.s3 TLS configuration cannot be built");
+            return EXIT_SOFTWARE;
+        }
+    };
+    let notifier = match nv_stx_runtime::notify::Notifier::from_env() {
+        Ok(n) => n,
+        Err(e) => {
+            // SEAM-19 INV-DEP-30: a supervision setting the lb cannot use never loops
+            tracing::error!(rule = "NOTIFY_SOCKET", error = %e, "the notification socket is unusable");
+            return EXIT_CONFIG;
+        }
     };
     let rt = match nv_stx_runtime::service::build_runtime(
         &nv_stx_runtime::service::RuntimeSpec::new("nv-stx-lb"),
@@ -135,10 +161,12 @@ fn start_client(cfg: &config::LbConfig, start: &Start) -> u8 {
         let established = tokio::select! {
             r = session::establish(&id, &inputs, &start.session) => r,
             () = stopped(&mut signals) => {
+                notify_stopping(&notifier);
                 tracing::info!("stop signal before the storage session formed");
                 return EXIT_OK;
             }
         };
+        // §0 (b): no READY without a Ready storage session
         let ready = match established {
             Ok(r) => r,
             Err(e) => {
@@ -155,17 +183,63 @@ fn start_client(cfg: &config::LbConfig, start: &Start) -> u8 {
             permit_key_generation = ?ready.permit_key_generation(),
             "storage session ready (HELLO, HELLO_ACK, HELLO_FINISH)"
         );
-        match session::hold(ready, stopped(&mut signals)).await {
+        // §0 (c): no READY without lb.s3 bound; the session is dropped (closed) with a refusal
+        let bound = match serve::bind(listener.addr) {
+            Ok(b) => b,
+            Err(e) => {
+                e.log(listener.addr);
+                return e.exit_code();
+            }
+        };
+        tracing::info!(
+            listener = serve::LB_S3_NAME,
+            addr = %listener.addr,
+            interface = listener.interface.as_str(),
+            tls_policy = "tls.s3",
+            sni_names = listener.names,
+            "lb.s3 bound and accepting TLS (not-ready 503 until P5-3d)"
+        );
+        // SEAM-19 INV-DEP-30: READY=1 only after (a) the admission files, (b) the Ready session and (c) lb.s3; a READY
+        // that cannot be sent is never assumed sent
+        match notifier.ready() {
+            Ok(sent) => tracing::info!(?sent, "READY=1"),
+            Err(e) => {
+                tracing::error!(error = %e, "READY=1 cannot be sent");
+                return EXIT_SOFTWARE;
+            }
+        }
+        // The accept loop never ends by itself: when the session ends (a stop or a loss), the select drops it, which
+        // closes lb.s3 and every connection
+        let serving = serve::run(bound, listener.acceptor.clone(), start.serve);
+        let stop = async {
+            stopped(&mut signals).await;
+            // plan §0: STOPPING=1 first, then GOAWAY (hold's stop path), then the listener
+            notify_stopping(&notifier);
+        };
+        let held = tokio::select! {
+            h = session::hold(ready, stop) => h,
+            never = serving => match never {},
+        };
+        match held {
             session::Held::Stopped => {
-                tracing::info!("stop signal: GOAWAY sent, storage session closed");
+                tracing::info!("stop signal: STOPPING=1, GOAWAY sent, lb.s3 closed");
                 EXIT_OK
             }
             session::Held::Lost(e) => {
+                // §0: never READY without a session: exit 75, systemd restarts the lb and READY is earned again
                 e.log("ready");
                 e.exit_code()
             }
         }
     })
+}
+
+/// `STOPPING=1` (SEAM-19 §3.12): an orderly stop has begun.
+#[cfg(feature = "bed-file-identity")]
+fn notify_stopping(n: &nv_stx_runtime::notify::Notifier) {
+    if let Err(e) = n.stopping() {
+        tracing::warn!(error = %e, "STOPPING=1 cannot be sent");
+    }
 }
 
 /// Resolves on the first stop signal (a reload is not a stop, and this service has none).

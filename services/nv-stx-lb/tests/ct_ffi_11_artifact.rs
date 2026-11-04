@@ -36,9 +36,19 @@ fn valid_config() -> (PathBuf, Storage) {
     let dir = std::env::temp_dir().join(format!("nvstx-ct-ffi-11-{}", std::process::id()));
     let _ = std::fs::remove_dir_all(&dir);
     std::fs::create_dir_all(&dir).expect("scratch");
+    // P5-3d-0: after the session a bed build binds lb.s3, so the test gives it a free loopback port (a harness input:
+    // the default 443 needs a privilege the builder does not grant); the binary then sends READY, the acceptor closes
+    // and the session is lost after READY: still 75
+    let port = std::net::TcpListener::bind((std::net::Ipv4Addr::LOCALHOST, 0))
+        .and_then(|l| l.local_addr())
+        .expect("harness: a free port")
+        .port();
     #[cfg_attr(not(feature = "bed-file-identity"), allow(unused_mut))]
     let mut values = json!({
-        "net": { "frontend": { "interface": "lo", "address": "127.0.0.1" } },
+        "net": {
+            "frontend": { "interface": "lo", "address": "127.0.0.1" },
+            "listeners": { "lb_s3": { "port": port } }
+        },
         "runtime_dir": dir.to_str().expect("utf-8")
     });
     // P5-3c-1: a bed build verifies its admission files at load (SEAM-13 §3.15a), on the system clock, so it is given
@@ -111,8 +121,9 @@ fn ct_ffi_11_lb_artifact_loads_no_native_code() {
         "harness: NO DATA, LD_DEBUG reported no C library: {:?}",
         run.objects
     );
-    // The expected exit is plan §0's (P5-3c-2 changed only this, from 0): a bed build completes the nvrpc/1 handshake
-    // with the in-process storage, which then closes, so the session is lost: 75. A production build refuses to start
+    // The expected exit is plan §0's (P5-3c-2 changed only this, from 0; P5-3d-0 leaves it): a bed build completes the
+    // nvrpc/1 handshake with the in-process storage, binds lb.s3 and sends READY (unsupervised here), then storage
+    // closes, so the session is lost: 75. A production build refuses to start
     // the client: 78 (XO D-R3, plan §5 M8). A bed build in a user namespace that does not map this uid (the aarch64 ci
     // leg) refuses its own keys, since their owner cannot be told apart from any other: 78, fail closed, before it
     // dials. The oracle is /proc/self/uid_map, which the product does not read. The native-absence assertion below
