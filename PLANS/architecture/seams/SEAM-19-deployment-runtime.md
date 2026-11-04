@@ -2124,6 +2124,11 @@ divergent semantics).
 service crate (SEAM-01 §3.3); this seam keeps ownership of its values, wire tags and transitions, and the agent keeps
 the state machine, `DevelopmentModeRecord` and journal record `0x8050` [PROPOSED] (answers SEAM-13 §3.3).
 
+The enum between the `node-mode` markers is the oracle of CT-DEP-82 (0.31): the variants, their
+`u8` tags and, by snake_case of the names, the SEAM-17 wire text. CT-DEP-82 also checks that SEAM-17 §3.18.3 and
+SEAM-23 channel status field 12 still list those values.
+
+<!-- node-mode:begin -->
 ```rust
 // crates/nv-stx-config/src/devmode.rs (sketch; values and transitions owned here)
 #[derive(Clone, Copy, Serialize, Deserialize)]
@@ -2137,6 +2142,32 @@ pub enum NodeMode {
     ProductionIneligible = 4,    // requalification pending; management/recovery only, data readiness false
 }
 ```
+<!-- node-mode:end -->
+
+**`NodeMode` in code (0.31, WP-D0-05 S1b).** [PROPOSED]
+- `nv_stx_config::devmode::NodeMode` holds the five states, with `code()`, `from_code(u64) -> Option` and
+  `as_str()`. It holds no transitions. `from_code` takes the decoded integer unnarrowed, so 256 can never read as 0.
+- The tag is never written to SEAM-13 admission-decision key 20 `mode`, which has its own codes.
+- Mode is never a configuration key (INV-DEP-14), so no configuration struct carries a `NodeMode`.
+- `DevelopmentModeRecord` and the `0x8050` payload stay this seam's own work package. No `0x8050` codec exists yet.
+
+**Floor reading of `0x8050` (0.31).** [PROPOSED] A journal with no `0x8050` frame (snapshot frames count) reads as
+`(Production, DevelopmentEpoch 1)` (`devmode::NEVER_ENTERED`), but only together with the SEAM-13 §3.3 cross-check:
+- Every `0x8050` batch carries the `0x8013` floor advance of `mode` and `development_epoch` in the same batch.
+- So an `0x8013` above `(Production, 1)` with `0x8050` absent is `ID_FLOOR_ROLLBACK`.
+
+This is tamper evidence, not a boundary against root (MVP §3 L260). A rollback of the whole journal to an earlier
+consistent state is caught remotely, by three things:
+- the verifier's epoch record;
+- the `prod` decisions revoked at entry;
+- the role keys destroyed at entry.
+
+**Interim (0.31, until the DEP `0x8050` codec).** [PROPOSED]
+- A floor reader that cannot decode a `0x8050` frame's `payload_version` latches management-only *damaged*. Today that
+  is any version, since no codec exists.
+- That state is never `Production`, never a reset, and carries no ID code.
+- The journal itself stays writable for the other stores.
+- The PR that adds the DEP codec replaces this rule.
 
 ```rust
 // services/nv-stx-agent/src/devmode.rs (sketch; journal record 0x8050; schemas/records/dep/devmode.v1.schema.json)
@@ -2930,6 +2961,7 @@ not change. The `generic-host` profile adds its own rows; it never replaces one:
 | CT-DEP-77 | Reconciliation by the loaded digest (§3.18.2, INV-DEP-63), run as SEAM-17's CT-MGT-74 (`crates/nv-stx-mgmt-api/tests/ct_mgt_74_upgrade_reconcile.rs`). **Oracle:** the table between this document's `reconcile-table` markers, applied by the test's own first-match matcher to every combination of the 12 states, L (`to`, `from`, `other`, `unknown`), updater active, reached installed and gate (576 cases), equals `reconcile`. **Consistency:** every resolved result's events replay through §3.15's `next` and end in its state; the DEP code is present exactly in the two failed states; the loaded digest meets §3.18.1 rule (f). **DENY:** at least one per row; for example, L == `to` with the gate expired never reaches `completed`, and an active updater never resolves. **PRESERVE:** R3 reaches `committing`, and R6 with a ready gate reaches `completed`, both with the loaded digest `to`. **Falsification:** R2 placed after R3, R6's expired gate completing, R1 as a no-op, or one DEP code regardless of the updater journal each turns the test red | unit |
 | CT-DEP-78 | The `committing` gate across agent restarts (§3.18.2 "Inputs", INV-DEP-64), run as SEAM-17's CT-MGT-75 (`crates/nv-stx-mgmt-api/tests/ct_mgt_75_upgrade_gate.rs`). **Crash loop:** process 1 resolves R3 to `committing` and crashes before readiness. Processes 2 to N each find `committing` with no start, and each, ready or not, reaches `activation_uncertain` with the loaded digest `to`: never `pending` and never `completed`. **Boundaries:** ready at elapsed 0 and at exactly the gate is `ready`; ready one millisecond later is `expired`; not ready at the gate is `pending` and one millisecond later `expired`; a clock that ran backwards is `expired`. A grid of starts, times, gates and readiness equals a second formulation in the test. **PRESERVE:** process 1 ready within the gate completes. **Falsification:** no start giving `pending`, or no start with readiness giving `ready`, turns the crash-loop test red | unit |
 | CT-DEP-79 | The updater step journal (§3.18.3, INV-DEP-65), against the golden vectors of the independent reference `tools/fixture-ref/updater_step_ref.py`, plus `crates/nv-stx-config/tests/ct_dep_79_updater_step_journal.rs`. **PRESERVE:** each step decodes and re-encodes byte for byte. The happy path gives `reached_installed`. Each crash prefix (after `accepted`, `installing`, `installed`) gives its progress. Replays and other upgrades are ignored. **DENY:** each refusal vector is refused with its class: unknown keys, steps 0 and 6, `dep_code` presence and form, short or all-zero IDs, missing keys, non-canonical CBOR, payload versions 0 and 2. A backward step, the same step repeated under another `request_id`, a step after `failed`, a bad CRC mid-file, a torn frame before the end, a misplaced record type and a changing `to_digest` are each corrupt. A non-root, wrong-type or group-writable file fails the trust check. **Oracle:** the step table between this document's `updater-steps` markers equals `Step`. **Composition:** an `installing`-only journal gives `reached_installed` false, and an `installed` one gives true. These are the values §3.18.2's R4 takes to choose `DEP_INSTALL_INCOMPLETE` or `DEP_LOADED_DIGEST_MISMATCH` (CT-MGT-74 covers that mapping; no crate edge is added for it). **Falsification:** accepting a backward step, counting `installing` as installed, accepting `dep_code` on `installed`, or a wrong step code each turns a test red | unit + golden |
+| CT-DEP-82 | `nv_stx_config::devmode::NodeMode` (§3.21, 0.31), `crates/nv-stx-config/tests/ct_dep_82_node_mode.rs`. **Oracle:** the enum between this document's `node-mode` markers equals `NodeMode` in names, order and `u8` tags, in both directions. The serde text is the snake_case of each name and round-trips. Two independent sources must agree: SEAM-17 §3.18.3's mode text list, and SEAM-23 channel status field 12's tag and text pairs. **DENY:** `from_code` refuses 5, 255, 256, 2^32 and `u64::MAX`, so a narrowed 256 can never read as `Production`. Non-wire texts are refused. **Never entered:** `NEVER_ENTERED` is `(Production, 1)`. Its floor use (the SEAM-13 cross-check, the interim latch) is run as SEAM-13's CT-ID-70 and the agent's `identity_floors` tests | unit |
 
 Tests whose hardware, peers or storage are missing on the test bed (for example remote RDMA, BF4 or DPU-owned
 storage on fsp01) report `unavailable`/`NO DATA`, never a pass with a substitute, and a run whose harness or

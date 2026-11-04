@@ -16,6 +16,7 @@ pub mod cert;
 pub mod claims;
 pub mod decision;
 pub mod evidence;
+pub mod floors;
 pub mod keystore;
 pub mod names;
 pub mod node;

@@ -2361,6 +2361,7 @@ dependencies = [
  "crc-fast",
  "crc32c",
  "md-5",
+ "nv-stx-config",
  "nv-stx-dcbor",
  "nv-stx-errors",
  "nv-stx-net",
