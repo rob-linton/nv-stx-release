@@ -3690,7 +3690,7 @@ pub const BUFFER_SEALED_SITES: &[(&str, &str)] = &[
 /// broker's sealed entry points: the record verifier `verify::seal_record`, the constructor `mint::mint` and the write
 /// count `TypedBuf::set_written`. Every target counts (tests and examples too: a feature-unified build compiles them),
 /// and the rest of the kernel is refused like any other package. `rel` is the file's path relative to the package
-/// directory. Since 0.59 the two exempt places are read too, for re-exports only ([`buffer_reexport_violations`]).
+/// directory. Since 0.69 the two exempt places are read too, for re-exports only ([`buffer_reexport_violations`]).
 pub fn buffer_seal_violations(pkg: &str, rel: &str, src: &str) -> Vec<String> {
     if pkg == "nv-stx-transport" {
         return buffer_reexport_violations(pkg, rel, src, false);
@@ -3711,7 +3711,7 @@ pub fn buffer_seal_violations(pkg: &str, rel: &str, src: &str) -> Vec<String> {
     v.into_iter().collect()
 }
 
-/// Every symlink (file or directory) under `dir`, without following any (CT-WS-66, SEAM-01 0.59): the source walk
+/// Every symlink (file or directory) under `dir`, without following any (CT-WS-66, SEAM-01 0.69): the source walk
 /// skips them, so check-layers refuses them instead of reading past them.
 fn package_symlinks(dir: &Path) -> Vec<PathBuf> {
     let mut out = Vec::new();
@@ -3732,11 +3732,11 @@ fn package_symlinks(dir: &Path) -> Vec<PathBuf> {
     out
 }
 
-/// The sealed names a re-export from an exempt place must not rename (CT-WS-66, SEAM-01 0.59).
+/// The sealed names a re-export from an exempt place must not rename (CT-WS-66, SEAM-01 0.69).
 const BUFFER_SEALED_NAMES: [&str; 3] = ["mint", "seal_record", "set_written"];
 
 /// Standard-library macros (and the keywords before a `!(..)` negation) that may take a sealed entry point as an
-/// argument in an exempt place: they expand to expressions, never to items (CT-WS-66, SEAM-01 0.59).
+/// argument in an exempt place: they expand to expressions, never to items (CT-WS-66, SEAM-01 0.69).
 const EXEMPT_PLACE_ARG_MACROS: &[&str] = &[
     "assert",
     "assert_eq",
@@ -3789,7 +3789,7 @@ fn delimited(code: &str, open: usize) -> Option<&str> {
     None
 }
 
-/// SEAM-01 INV-WS-40 (CT-WS-66, since 0.59): macros in the exempt places, over [`scan_code`] text. A macro expands
+/// SEAM-01 INV-WS-40 (CT-WS-66, since 0.69): macros in the exempt places, over [`scan_code`] text. A macro expands
 /// where it is invoked, so its text can sit outside the place the re-export rules read (a `macro_rules!` in
 /// transport's `lib.rs` invoked in `mint.rs` that declares `pub mod alias { pub use super::mint; }`). Refused: a
 /// `macro_rules!` whose body declares a module or an import (`mod`, `use`), and a call of any macro but the
@@ -3835,7 +3835,7 @@ fn exempt_macro_violations(code: &str) -> Vec<String> {
     v
 }
 
-/// SEAM-01 INV-WS-40 (CT-WS-66, since 0.59; SEAM-09 INV-TR-45): the places [`buffer_seal_violations`] exempts may name
+/// SEAM-01 INV-WS-40 (CT-WS-66, since 0.69; SEAM-09 INV-TR-45): the places [`buffer_seal_violations`] exempts may name
 /// the sealed entry points, but must not hand them on under a name the scan does not know. The fn `mint::mint` needs
 /// the most care: its callers write `mint::<K>`, which the scan allows for the kernel's ID minter, so any path that
 /// reaches it without the segment pair `mint::mint` hides it. A re-export that escapes the place is refused, one
@@ -7507,7 +7507,7 @@ mod tests {
         }
     }
 
-    /// CT-WS-66 (SEAM-01 0.59, the #599 review advisories; SEAM-09 INV-TR-45). The two exempt places, nv-stx-transport
+    /// CT-WS-66 (SEAM-01 0.69, the #599 review advisories; SEAM-09 INV-TR-45). The two exempt places, nv-stx-transport
     /// and the kernel's `src/resources/buffers/`, could hand a sealed entry point to every other package under a name
     /// the scan does not know. DENY, exactly one finding each: a re-export that renames `mint`, `seal_record` or
     /// `set_written`, at `pub` from the transport crate (its root included) or at any `pub(..)` from the kernel's buffers
