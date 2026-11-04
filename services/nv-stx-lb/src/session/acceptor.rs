@@ -139,6 +139,8 @@ pub(crate) struct Script {
     pub(crate) decision: Vec<u8>,
     /// The chain HELLO_ACK carries.
     pub(crate) chain: Vec<Vec<u8>>,
+    /// The admission id HELLO_ACK's `admission_ref` names (normally the decision's, [`STORAGE_ADMISSION`]).
+    pub(crate) admission_id: [u8; 16],
     /// For [`Fault::SessionErrorThenClose`]: the SESSION_ERROR body.
     pub(crate) session_error_body: Vec<u8>,
     /// For [`After::Ping`]: the PING body.
@@ -153,6 +155,7 @@ impl Script {
             after: After::Close,
             decision: id.decision.clone(),
             chain: id.chain.clone(),
+            admission_id: STORAGE_ADMISSION,
             session_error_body: Vec::new(),
             ping_body: Vec::new(),
         }
@@ -391,7 +394,7 @@ fn serve(sock: &SeqpacketSocket, path: &Path, id: &StorageId, s: &Script) -> Rep
             }),
             admission_result: s.decision.clone(),
             admission_ref: Some(proto::AdmissionRef {
-                admission_id: STORAGE_ADMISSION.to_vec(),
+                admission_id: s.admission_id.to_vec(),
                 generation: STORAGE_GENERATION,
                 service: Some(proto::ServiceInstanceRef {
                     node_id: STORAGE_NODE.to_vec(),

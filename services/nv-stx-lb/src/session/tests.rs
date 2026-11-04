@@ -196,6 +196,41 @@ fn deny_a_storage_peer_running_as_another_uid() {
     // PRESERVE: preserve_a_conformant_storage_gives_a_ready_session_that_answers_ping (the mapped view, same peer)
 }
 
+#[test]
+fn the_peer_uid_rule_fails_closed_on_an_unmapped_own_uid() {
+    // XO D-R3 on SO_PEERCRED values (no socket): PRESERVE, the peer runs as this mapped uid; DENY, another uid; DENY,
+    // this process's own uid is the overflow uid (unmapped), so no peer can be told apart; DENY, an unreadable view
+    const ME: u32 = 4_242;
+    let me = ME;
+    let cred = PeerCred {
+        pid: 77,
+        uid: me,
+        gid: 5,
+    };
+    let mapped_view: UidView = |_| Ok((ME, 65_534));
+    let unmapped_view: UidView = |_| Ok((ME, ME));
+    let unreadable: UidView = |k| Err(field(k, "unreadable"));
+    assert_eq!(check_peer(cred, mapped_view), Ok(77));
+    assert_eq!(
+        check_peer(
+            PeerCred {
+                uid: me + 1,
+                ..cred
+            },
+            mapped_view
+        ),
+        Err(SessionError::PeerUid { peer: me + 1 })
+    );
+    assert!(matches!(
+        check_peer(cred, unmapped_view),
+        Err(SessionError::PeerCred(_))
+    ));
+    assert!(matches!(
+        check_peer(cred, unreadable),
+        Err(SessionError::PeerCred(_))
+    ));
+}
+
 /// Runs a script that storage's identity check must refuse with `code`, and checks both ends: the lb's error, and the
 /// SESSION_ERROR `FAILED` (23) with that code the acceptor received in place of HELLO_FINISH.
 fn deny_identity(
@@ -306,6 +341,18 @@ fn deny_a_decision_for_another_key() {
         },
         idc::ID_KEY_POSSESSION_FAILED,
         "binds another key",
+    );
+}
+
+#[test]
+fn deny_an_admission_ref_that_does_not_name_the_decision() {
+    // SEAM-13 §3.15 check 5: a valid decision, bound to the presented leaf, but HELLO_ACK's admission_ref names
+    // another admission id; the PRESERVE half is the conformant run, whose admission_ref names the decision
+    deny_identity(
+        "aref",
+        |s, _, _| s.admission_id = [0xAF; 16],
+        idc::ID_ADMISSION_MISSING,
+        "admission_ref",
     );
 }
 

@@ -22,7 +22,8 @@ mod admission;
 #[cfg(feature = "bed-file-identity")]
 mod session;
 
-/// SEAM-19 L553 exit codes.
+/// SEAM-19 L553 exit codes. A clean stop (bed builds only: a production build never reaches one, XO D-R3).
+#[cfg(feature = "bed-file-identity")]
 const EXIT_OK: u8 = 0;
 /// Usage error (no `--config`, an extra argument): never restarted.
 const EXIT_USAGE: u8 = 64;
