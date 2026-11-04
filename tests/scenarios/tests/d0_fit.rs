@@ -379,6 +379,9 @@ fn each_fits_condition_can_fail() {
     let (_, doc, _) = score(&run, &s);
     assert_eq!(status(&doc, "memory_max:agent"), "unavailable");
     assert_eq!(doc["verdict"], "Partial");
+    // an OOM kill observed under an unlimited memory.max is still a failure, never "unavailable"
+    s[9]["units"]["agent"]["events_oom_kill"] = json!(1);
+    unfit(s, "memory_max:agent");
     // an unreadable charge in every sample is NoData, never a peak of 0 that passes
     let mut s = samples();
     for line in s.iter_mut().filter(|l| l["kind"] == "sample") {
@@ -388,6 +391,26 @@ fn each_fits_condition_can_fail() {
     let (_, doc, _) = score(&run, &s);
     assert_eq!(status(&doc, "memory_max:lb"), "NoData");
     assert_eq!(doc["verdict"], "NoData");
+    // an unreadable unit figure makes its group total null, never a sum that counts it as 0; the paired group with
+    // every figure readable keeps its sum
+    let mut s = samples();
+    for line in s.iter_mut().filter(|l| l["kind"] == "sample") {
+        line["units"]["storage"]["rss_bytes"] = Value::Null;
+    }
+    let (rc, doc, err) = score(&run, &s);
+    assert_eq!(rc, 0, "{err}");
+    assert!(doc["units"]["storage"]["peak_rss_bytes"].is_null());
+    assert!(
+        doc["groups"]["role"]["peak_rss_bytes"].is_null(),
+        "{}",
+        doc["groups"]
+    );
+    assert_eq!(
+        doc["groups"]["role"]["unreadable_units"],
+        json!(["storage:peak_rss_bytes"])
+    );
+    assert_eq!(doc["groups"]["role"]["peak_charge_bytes"], 200 * MIB);
+    assert_eq!(doc["groups"]["core"]["peak_rss_bytes"], 90 * MIB);
     std::fs::remove_dir_all(&d).unwrap();
 }
 
