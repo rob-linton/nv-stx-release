@@ -7464,6 +7464,12 @@ mod tests {
                 "src/resources/buffers/mod.rs",
                 "pub use nv_stx_transport::mint;",
             ),
+            // a `self` leaf is its group's path: the module itself, not something under it
+            (
+                K,
+                "src/resources/buffers/mod.rs",
+                "pub use nv_stx_transport::mint::{self};",
+            ),
             (
                 K,
                 "src/resources/buffers/mod.rs",
