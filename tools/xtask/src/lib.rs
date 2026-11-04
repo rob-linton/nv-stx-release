@@ -23,6 +23,8 @@ pub mod identifiers;
 pub mod layers;
 pub mod package_core;
 pub mod schemas;
+pub mod seam_migrate;
+pub mod seam_stamp;
 pub mod seams;
 pub mod secrets;
 pub mod unsafe_check;
@@ -37,6 +39,16 @@ const USAGE: &str = "usage: cargo xtask <command>
   check-layers                      layering DAG, forbidden edges, mint grants (SEAM-01 §3.3, §3.5)
   check-seams [--od-report]         metadata, SEAM_VERSION, tags, toolchain pins, registry files (§3.8)
   seam-status                       per-seam versions and open-decision counts, generated (INV-WS-47)
+  seam-stamp [--seam SEAM-NN]... [--check [--porcelain]] [--patch PATH] [--derived-edits BASE-REV]
+                                    apply pending changelog fragments to the derived regions
+                                    (schemas/workspace/seam-derived.toml); --check exits 1 on pending or drift,
+                                    --patch writes a `git apply -p1` patch of the stamped view, --derived-edits
+                                    lists hand edits of derived regions since BASE-REV (exit 1 when any);
+                                    exit 3 = bad input (§3.21, 0.57)
+  seam-changelog [--seam SEAM-NN]... [--check] [--migrate [--patch PATH] [--verify SHA]]
+                                    the generated Changelog blocks only; --migrate turns the hand-written
+                                    Changelog sections into fragments (once), --verify checks the text against
+                                    the pinned pre-migration commit (exit 4 = cannot verify, NO DATA)
   check-unsafe                      forbid/allowlist and // SAFETY: clauses (§3.10)
   check-deps [--base REF]           classes, lockfile-without-manifest, no C/C++ outside the shim trees and header-only interface files, no direct ring,
                                     fuzz-deny scope (§3.14; no publication-age rule since SEAM-01 0.4)
@@ -113,6 +125,10 @@ pub fn run(args: &[String]) -> Result<bool> {
         Some("check-layers") => layers::run(&root),
         Some("check-seams") => seams::run(&root, has("--od-report")),
         Some("seam-status") => seams::run_status(&root),
+        Some("seam-stamp") => seam_stamp::run_stamp(&root, args.get(1..).unwrap_or_default()),
+        Some("seam-changelog") => {
+            seam_stamp::run_changelog(&root, args.get(1..).unwrap_or_default())
+        }
         Some("check-unsafe") => unsafe_check::run(&root),
         Some("check-deps") => {
             let unknown = deps::unknown_args(args.get(1..).unwrap_or_default());

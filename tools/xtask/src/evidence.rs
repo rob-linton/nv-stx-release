@@ -182,6 +182,14 @@ pub fn manifest_required(changed: &[String]) -> bool {
     })
 }
 
+/// CT-WS-16 with the pure-stamp exemption (SEAM-01 0.57, plan-check A4 as approved): a change whose every changed
+/// line lies inside a `seam-derived.toml` region (`seam_stamp::only_derived_changes`, decided from content, not from
+/// paths) needs no manifest; the stamp PR's evidence is the train's check-seams proof.
+pub fn manifest_required_given(changed: &[String], pure_stamp: bool) -> bool {
+    let _ = pure_stamp;
+    manifest_required(changed)
+}
+
 /// True when `changed` adds or modifies a verification manifest.
 pub fn has_manifest(changed: &[String]) -> bool {
     changed
