@@ -10,8 +10,12 @@ use std::os::unix::net::UnixStream;
 use std::path::Path;
 use std::time::{Duration, Instant};
 
-use nv_stx_errors::{Effect, ErrorCode, NvStxError, ReconcileRef, RetryClass, err, ext, registry};
+use nv_stx_errors::{Effect, ErrorCode, NvStxError, RetryClass, err, ext, registry};
 use prost::Message;
+
+/// SEAM-20's reconcile identity, re-exported so a caller can build [`DispatchIds`] without its own `nv-stx-errors`
+/// edge (the provider SDK's tests and the `nvpv-frame` fuzz target).
+pub use nv_stx_errors::ReconcileRef;
 
 use super::frame::{self, FrameType};
 use super::proto::{self, Dispatch, DispatchResult, Hello, HelloAck, SessionError, Shutdown};
@@ -79,19 +83,49 @@ pub enum ChannelError {
     UnknownFamily(String),
     /// The dispatch does not fit the negotiated `max_body`; nothing was sent.
     TooLarge(String),
-    /// The caller's request is malformed (an all-zero `correlation`): a caller bug, refused before anything was
-    /// sent. The session stays open and no stream or request ID was used (SEAM-16 0.22 §3.19.5).
+    /// The caller's request is malformed: [`DispatchIds::new`] refused its `ReconcileRef` (a variant with no
+    /// correlation rule, or an all-zero ID). A caller bug, refused before anything was sent (SEAM-16 0.23 §3.19.5).
     InvalidRequest(String),
 }
 
-/// The identity a caller gives each dispatch, sent unchanged in the `Dispatch` header (SEAM-16 0.22 §3.19.5).
+/// The identity a caller gives each dispatch (SEAM-16 0.23 §3.19.5). It is built only from the call's
+/// [`ReconcileRef`], so the `correlation` the host sends and the identity an error carries can never disagree.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub struct DispatchIds {
-    /// The ID the caller's [`ReconcileRef`] names for this call (for example `ReconcileRef::Operation`), so an
-    /// effect-`unknown` failure can be reconciled against the provider's record of the same ID. Never all zeros.
-    pub correlation: [u8; 16],
-    /// SEAM-18 `TraceContext` v1; all zeros means no trace context, which is allowed.
-    pub trace: [u8; 32],
+    correlation: [u8; 16],
+    trace: [u8; 32],
+    reconcile: ReconcileRef,
+}
+
+/// STUB (red stage): a fixed identity, replaced by the derivation in the next commit.
+const STUB_RECONCILE: ReconcileRef = ReconcileRef::Commit { commit_id: 1 };
+
+impl DispatchIds {
+    /// The identity of a dispatch whose effect-`unknown` failure is reconciled by `reconcile`; `trace` is SEAM-18
+    /// `TraceContext` v1 (all zeros = no trace context, allowed).
+    pub fn new(reconcile: ReconcileRef, trace: [u8; 32]) -> Result<DispatchIds, ChannelError> {
+        let _ = reconcile;
+        Ok(DispatchIds {
+            correlation: [0; 16],
+            trace,
+            reconcile: STUB_RECONCILE,
+        })
+    }
+
+    /// The 16 bytes sent as the `Dispatch` header's `correlation`.
+    pub fn correlation(&self) -> [u8; 16] {
+        self.correlation
+    }
+
+    /// The SEAM-18 trace context sent as the `Dispatch` header's `trace`.
+    pub fn trace(&self) -> [u8; 32] {
+        self.trace
+    }
+
+    /// The reconcile identity this dispatch was built from; [`ChannelError::to_error`] attaches it.
+    pub fn reconcile(&self) -> ReconcileRef {
+        self.reconcile
+    }
 }
 
 impl ChannelError {
@@ -120,11 +154,16 @@ impl ChannelError {
     }
 
     /// The registered error a caller raises, with the effect this failure had (SEAM-20 §3.7, INV-ERR-13).
-    /// - Refused before anything was sent: the code's default, effect `none`; `reconcile` is not attached.
-    /// - After the `DISPATCH` was written (`Interrupted`, `DeadlineExceeded`): effect `unknown`, with `reconcile`, the
-    ///   caller's identity for the request. The retry class never invites a blind replay: `reconcile` for
-    ///   `ERR_DEADLINE_EXCEEDED`, `no` for `EXT_PROVIDER_UNAVAILABLE` (whose `retry_allowed` has no `reconcile`).
-    pub fn to_error(&self, reconcile: ReconcileRef) -> NvStxError {
+    /// - Refused before anything was sent: the code's default, effect `none`; no reconcile identity is attached, and
+    ///   `ids` may be `None` (no `DispatchIds` exists for a refused constructor, `connect` or `handshake`).
+    /// - After the `DISPATCH` was written (`Interrupted`, `DeadlineExceeded`): effect `unknown`, with the reconcile
+    ///   identity of `ids`, the same `DispatchIds` the dispatch sent. The retry class never invites a blind replay:
+    ///   `reconcile` for `ERR_DEADLINE_EXCEEDED`, `no` for `EXT_PROVIDER_UNAVAILABLE` (whose `retry_allowed` has no
+    ///   `reconcile`).
+    /// - After the `DISPATCH` was written but with `ids` `None`: a caller bug, `ERR_INTERNAL` with retry `no`.
+    pub fn to_error(&self, ids: Option<&DispatchIds>) -> NvStxError {
+        let _ = ids;
+        let reconcile = STUB_RECONCILE;
         match self {
             ChannelError::Missing(_) => NvStxError::builder(ext::EXT_PROVIDER_MISSING).build(),
             ChannelError::Unavailable(_) => {
@@ -395,12 +434,6 @@ impl HostSession {
         deadline: Duration,
         ids: &DispatchIds,
     ) -> Result<DispatchReply, ChannelError> {
-        // SEAM-16 INV-EXT-80: a caller bug is refused before anything is sent, and the session stays usable
-        if ids.correlation == [0; 16] {
-            return Err(ChannelError::InvalidRequest(
-                "correlation is all zeros; pass the ID the call's ReconcileRef names".into(),
-            ));
-        }
         // SEAM-16 INV-EXT-80: a session that timed out or failed is never reused; the caller connects again
         if self.closed {
             return Err(unavailable("session closed"));
@@ -418,8 +451,8 @@ impl HostSession {
             method: u32::from(method),
             request_id: self.next_request,
             deadline_ms,
-            correlation: ids.correlation.to_vec(),
-            trace: ids.trace.to_vec(),
+            correlation: ids.correlation().to_vec(),
+            trace: ids.trace().to_vec(),
             body_total: body.len() as u64,
             body: body.to_vec(),
             extensions: Default::default(),
@@ -529,21 +562,152 @@ mod tests {
 
     const R: ReconcileRef = ReconcileRef::Operation { operation_id: 7 };
 
+    fn ids(r: ReconcileRef) -> DispatchIds {
+        DispatchIds::new(r, [0x3C; 32]).unwrap()
+    }
+
+    fn refusal(r: ReconcileRef) -> String {
+        match DispatchIds::new(r, [0; 32]) {
+            Err(ChannelError::InvalidRequest(d)) => d,
+            other => panic!("{r:?} gave {other:?}"),
+        }
+    }
+
+    /// SEAM-16 0.23 §3.19.5: the correlation is derived from the call's `ReconcileRef` by the variant table, and the
+    /// `DispatchIds` keeps that `ReconcileRef` for `to_error`. An upload's parts share one correlation; the part
+    /// stays in the `ReconcileRef` only.
+    #[test]
+    fn ct_ext_87_correlation_is_derived_from_the_reconcile_ref() {
+        let i = ids(R);
+        assert_eq!(i.correlation(), 7u128.to_be_bytes());
+        assert_eq!(i.reconcile(), R);
+        assert_eq!(i.trace(), [0x3C; 32]);
+        let c = ReconcileRef::Commit {
+            commit_id: 0x0102_0304,
+        };
+        assert_eq!(ids(c).correlation(), 0x0102_0304u128.to_be_bytes());
+        assert_eq!(ids(c).reconcile(), c);
+        let part = |p| ReconcileRef::Upload {
+            upload_id: u128::MAX - 5,
+            part: p,
+        };
+        assert_eq!(
+            ids(part(Some(1))).correlation(),
+            (u128::MAX - 5).to_be_bytes()
+        );
+        assert_eq!(
+            ids(part(Some(1))).correlation(),
+            ids(part(Some(2))).correlation()
+        );
+        assert_eq!(
+            ids(part(None)).correlation(),
+            ids(part(Some(2))).correlation()
+        );
+        assert_eq!(ids(part(Some(2))).reconcile(), part(Some(2)));
+        // two different operations never share a correlation
+        assert_ne!(
+            ids(R).correlation(),
+            ids(ReconcileRef::Operation { operation_id: 8 }).correlation()
+        );
+    }
+
+    /// SEAM-16 0.23 §3.19.5, fail closed: every variant with no 16-byte identity or no correlation rule, and an
+    /// all-zero ID of an accepted variant, is `InvalidRequest`. The two kinds of refusal carry different details,
+    /// each naming its own case, so a relay bug reads as that bug.
+    #[test]
+    fn ct_ext_87_unrepresentable_and_zero_reconcile_refs_are_refused_with_distinct_details() {
+        let idem = refusal(ReconcileRef::Idempotency {
+            key_fingerprint: [9; 8],
+        });
+        let zero = refusal(ReconcileRef::Operation { operation_id: 0 });
+        assert_ne!(idem, zero);
+        assert!(idem.contains("Idempotency"), "{idem}");
+        assert!(!idem.contains("all zeros"), "{idem}");
+        assert!(zero.contains("all zeros"), "{zero}");
+        assert!(!zero.contains("Idempotency"), "{zero}");
+        for (r, name) in [
+            (
+                ReconcileRef::ChannelOperation {
+                    key_fingerprint: [9; 8],
+                    artifact_digest: None,
+                },
+                "ChannelOperation",
+            ),
+            (
+                ReconcileRef::Job {
+                    job_id: 5,
+                    attempt: 1,
+                },
+                "Job",
+            ),
+            (ReconcileRef::KeyLease { lease_id: 5 }, "KeyLease"),
+            (ReconcileRef::Checkpoint { checkpoint_id: 5 }, "Checkpoint"),
+            (
+                ReconcileRef::VendorTask {
+                    owner: 1,
+                    task: [5; 16],
+                },
+                "VendorTask",
+            ),
+        ] {
+            let d = refusal(r);
+            assert!(d.contains(name), "{d}");
+            assert_ne!(d, zero);
+        }
+        for r in [
+            ReconcileRef::Commit { commit_id: 0 },
+            ReconcileRef::Upload {
+                upload_id: 0,
+                part: Some(3),
+            },
+        ] {
+            assert_eq!(refusal(r), zero);
+        }
+        // the refusal is a caller bug: ERR_INTERNAL, effect none, no reconcile identity, never retried
+        let e = ChannelError::InvalidRequest(zero).to_error(None);
+        assert_eq!(e.code(), err::ERR_INTERNAL);
+        assert_eq!(e.effect(), Effect::None);
+        assert_eq!(e.retry(), RetryClass::No);
+        assert_eq!(e.reconcile(), None);
+    }
+
+    /// SEAM-20 INV-ERR-13: a post-send failure mapped with no `DispatchIds` is a caller bug. It is never effect
+    /// `unknown` without a reconcile identity, and never a retry that could replay: `ERR_INTERNAL`, retry `no`.
+    #[test]
+    fn ct_ext_87_post_send_errors_without_ids_are_internal_and_not_retried() {
+        for c in [
+            ChannelError::Interrupted("closed".into()),
+            ChannelError::DeadlineExceeded,
+        ] {
+            let e = c.to_error(None);
+            assert_eq!(e.code(), err::ERR_INTERNAL, "{c:?}");
+            assert_eq!(e.retry(), RetryClass::No, "{c:?}");
+            assert_ne!(e.effect(), Effect::Unknown, "{c:?}");
+            assert_eq!(e.reconcile(), None, "{c:?}");
+        }
+    }
+
     /// INV-EXT-80 with SEAM-20 INV-ERR-13: a failure after the DISPATCH was written builds an error with effect
-    /// `unknown` and the caller's reconcile identity, and is not clamped back to `none` (the registry allows it). A
-    /// refusal before sending builds the code's default, effect `none`, with no reconcile identity.
+    /// `unknown` and the reconcile identity of the dispatch's own `DispatchIds`, and is not clamped back to `none`
+    /// (the registry allows it). A refusal before sending builds the code's default, effect `none`, with no
+    /// reconcile identity, whether or not `DispatchIds` are given.
     #[test]
     fn ct_ext_87_post_send_errors_carry_effect_unknown_and_pre_send_none() {
-        let e = ChannelError::Interrupted("closed".into()).to_error(R);
+        let i = ids(R);
+        let e = ChannelError::Interrupted("closed".into()).to_error(Some(&i));
         assert_eq!(e.code(), ext::EXT_PROVIDER_UNAVAILABLE);
         assert_eq!(e.effect(), Effect::Unknown);
         assert_eq!(e.retry(), RetryClass::No);
         assert_eq!(e.reconcile(), Some(&R));
-        let e = ChannelError::DeadlineExceeded.to_error(R);
+        let e = ChannelError::DeadlineExceeded.to_error(Some(&i));
         assert_eq!(e.code(), err::ERR_DEADLINE_EXCEEDED);
         assert_eq!(e.effect(), Effect::Unknown);
         assert_eq!(e.retry(), RetryClass::Reconcile);
         assert_eq!(e.reconcile(), Some(&R));
+        // another dispatch's ids give that dispatch's identity: the error follows the ids, never a fixed value
+        let other = ReconcileRef::Commit { commit_id: 99 };
+        let e = ChannelError::DeadlineExceeded.to_error(Some(&ids(other)));
+        assert_eq!(e.reconcile(), Some(&other));
         for (c, code) in [
             (
                 ChannelError::Missing(String::new()),
@@ -566,14 +730,16 @@ mod tests {
                 err::ERR_INTERNAL,
             ),
         ] {
-            let e = c.to_error(R);
-            assert_eq!(e.code(), code, "{c:?}");
-            assert_eq!(e.effect(), Effect::None, "{c:?}");
-            assert_eq!(e.reconcile(), None, "{c:?}");
+            for given in [None, Some(&i)] {
+                let e = c.to_error(given);
+                assert_eq!(e.code(), code, "{c:?} {given:?}");
+                assert_eq!(e.effect(), Effect::None, "{c:?} {given:?}");
+                assert_eq!(e.reconcile(), None, "{c:?} {given:?}");
+            }
             assert!(!c.effect_unknown(), "{c:?}");
         }
         // the caller bug is not retryable and is never blamed on the provider
-        let e = ChannelError::InvalidRequest(String::new()).to_error(R);
+        let e = ChannelError::InvalidRequest(String::new()).to_error(None);
         assert_eq!(e.retry(), RetryClass::No);
         assert_eq!(
             ChannelError::InvalidRequest(String::new()).code_name(),
