@@ -24,6 +24,13 @@ mod pki;
 #[allow(dead_code)]
 #[path = "../examples/bed-seed-credential/seed.rs"]
 mod seed;
+mod support;
+
+use nv_stx_cp_019_tikv_metadata::bed_source;
+use nv_stx_metadata::authority::{NamespaceKey, PolicyStripeKey, StripeScope};
+use nv_stx_metadata::records::publication::PolicyStripe;
+use nv_stx_types::NamespaceScope;
+use nv_stx_types::id::{NamespaceId, PrincipalId, TenantId};
 
 use std::ffi::OsString;
 use std::net::TcpListener;
@@ -499,9 +506,13 @@ fn preserve_a_dev_leaf_with_good_files_passes_every_gate_and_only_then_connects(
     assert!(!err.contains(SECRET_TEXT), "{err}");
 }
 
-/// Records what the tool would write to TiKV (the real write is scenario S10's), so the success path runs end to end.
+/// Records what the tool would write to TiKV (the real write is scenario S10's), so the success path runs end to end:
+/// the library's own transaction (`seed_credential_in`) runs over an in-memory store, committed on success.
 #[derive(Default)]
-struct Recording(std::sync::Mutex<Vec<nv_stx_auth::s3cred::S3CredentialRecord>>);
+struct Recording(
+    std::sync::Mutex<Vec<nv_stx_auth::s3cred::S3CredentialRecord>>,
+    std::sync::Mutex<support::Stored>,
+);
 
 impl seed::CredentialWriter for Recording {
     fn write(
@@ -512,9 +523,146 @@ impl seed::CredentialWriter for Recording {
         // the rows the real write would insert must encode (codecs and the R18 pair) before anything is reported
         nv_stx_cp_019_tikv_metadata::record_value::credential_rows(rec)
             .map_err(|e| format!("rows: {:?}", e.code()))?;
+        let mut store = self.1.lock().unwrap();
+        let mut t = support::MemTxn::new(&mut store);
+        support::block_on(bed_source::seed_credential_in(&mut t, rec))
+            .map_err(|e| format!("the store refused: {:?}", e.code()))?;
+        t.commit();
         self.0.lock().unwrap().push(rec.clone());
         Ok(())
     }
+}
+
+/// The 16 NsPolicy stripe keys of `scope`, from nv-stx-metadata's typed builder.
+fn ns_stripe_keys(scope: &NamespaceScope) -> Vec<Vec<u8>> {
+    (0..16)
+        .map(|stripe| {
+            PolicyStripeKey {
+                scope: StripeScope::Namespace,
+                stripe,
+            }
+            .encode_in(scope)
+            .unwrap()
+        })
+        .collect()
+}
+
+fn test_scope(n: u8) -> NamespaceScope {
+    NamespaceScope {
+        tenant: TenantId::from_bytes([0x61; 16]).unwrap(),
+        namespace: NamespaceId::from_bytes([n; 16]).unwrap(),
+    }
+}
+
+#[test]
+fn preserve_a_new_namespace_gets_every_nspolicy_stripe_at_generation_1_with_its_credential() {
+    // SEAM-03 §3.8 (b1): the S NsPolicy stripes are written with the namespace, at generation 1 (never 0, INV-DM-22)
+    let scope = test_scope(0x62);
+    let p = PrincipalId::from_bytes([0x63; 16]).unwrap();
+    let rec = support::credential(scope, p, [0x64; 16], 'C');
+    let mut store = support::Stored::new();
+    let mut t = support::MemTxn::new(&mut store);
+    let got = support::block_on(bed_source::seed_credential_in(&mut t, &rec)).unwrap();
+    assert_eq!(got, bed_source::NamespaceStripes::Written);
+    t.commit();
+    let [(k08, _), (k45, _)] =
+        nv_stx_cp_019_tikv_metadata::record_value::credential_rows(&rec).unwrap();
+    let stripes = ns_stripe_keys(&scope);
+    let mut want: Vec<&Vec<u8>> = stripes.iter().chain([&k08, &k45]).collect();
+    want.sort();
+    let got: Vec<&Vec<u8>> = store.keys().collect();
+    assert_eq!(got, want, "exactly the credential pair and the 16 stripes");
+    for k in &stripes {
+        let s: PolicyStripe = support::decode(k, &store[k]);
+        assert_eq!(
+            s.policy_generation, 1,
+            "an empty namespace policy at generation 1"
+        );
+    }
+    // no namespace policy document: an empty, no-statement namespace policy is the stripe alone
+    assert!(
+        store.keys().all(|k| support::key_header(k).family != 0x06),
+        "a policy document was written"
+    );
+}
+
+#[test]
+fn preserve_a_rerun_in_a_seeded_namespace_leaves_every_stripe_unchanged() {
+    let scope = test_scope(0x65);
+    let p = PrincipalId::from_bytes([0x66; 16]).unwrap();
+    // the namespace already holds its stripes at generation 5 (a later policy change), written by the store's encoder
+    let mut store = support::Stored::new();
+    for k in ns_stripe_keys(&scope) {
+        let v = nv_stx_cp_019_tikv_metadata::record_value::encode_owned(
+            &scope,
+            &k,
+            &PolicyStripe {
+                policy_generation: 5,
+            },
+        )
+        .unwrap();
+        store.insert(k, v);
+    }
+    let before = store.clone();
+    let rec = support::credential(scope, p, [0x67; 16], 'D');
+    let mut t = support::MemTxn::new(&mut store);
+    let got = support::block_on(bed_source::seed_credential_in(&mut t, &rec)).unwrap();
+    assert_eq!(got, bed_source::NamespaceStripes::Kept);
+    // no stripe insert was even attempted
+    assert!(
+        t.inserts.iter().all(|k| !before.contains_key(k)),
+        "an insert over an existing stripe was attempted"
+    );
+    t.commit();
+    for (k, v) in &before {
+        assert_eq!(store.get(k), Some(v), "a stripe's bytes changed");
+    }
+    assert_eq!(
+        store.len(),
+        before.len() + 2,
+        "only the credential pair is new"
+    );
+    // only stripe 0 present (the namespace exists) is kept too: the seed never fills in or rewrites a stripe
+    let mut only0 = support::Stored::new();
+    let k0 = ns_stripe_keys(&scope).swap_remove(0);
+    only0.insert(k0.clone(), before[&k0].clone());
+    let rec2 = support::credential(scope, p, [0x68; 16], 'E');
+    let mut t = support::MemTxn::new(&mut only0);
+    let got = support::block_on(bed_source::seed_credential_in(&mut t, &rec2)).unwrap();
+    assert_eq!(got, bed_source::NamespaceStripes::Kept);
+    t.commit();
+    assert_eq!(only0.len(), 3, "stripe 0 and the credential pair only");
+    assert_eq!(only0[&k0], before[&k0]);
+}
+
+#[test]
+fn deny_a_namespace_with_stripe_0_absent_but_another_stripe_present_writes_nothing() {
+    // a partial namespace is malformed state: the seed fails closed and its transaction is discarded
+    let scope = test_scope(0x69);
+    let k3 = ns_stripe_keys(&scope).swap_remove(3);
+    let mut store = support::Stored::new();
+    store.insert(
+        k3.clone(),
+        nv_stx_cp_019_tikv_metadata::record_value::encode_owned(
+            &scope,
+            &k3,
+            &PolicyStripe {
+                policy_generation: 1,
+            },
+        )
+        .unwrap(),
+    );
+    let before = store.clone();
+    let rec = support::credential(
+        scope,
+        PrincipalId::from_bytes([0x6A; 16]).unwrap(),
+        [0x6B; 16],
+        'F',
+    );
+    let mut t = support::MemTxn::new(&mut store);
+    assert!(support::block_on(bed_source::seed_credential_in(&mut t, &rec)).is_err());
+    drop(t);
+    assert_eq!(store, before, "the refused seed wrote");
 }
 
 #[test]
@@ -599,7 +747,17 @@ fn preserve_the_success_path_reports_ids_only_and_emits_a_loadable_fragment() {
     ] {
         assert!(!out.contains(leak), "stdout leaks key material");
     }
+    // (Q9 PR-1, SEAM-03 §3.8 (b1)) the same transaction created the reported namespace's 16 NsPolicy stripes at 1
+    let ns_scope = r.scope;
     drop(written);
+    assert_eq!(ns_scope.namespace.to_text(), report["namespace"]);
+    let stored = rec.1.lock().unwrap();
+    for k in ns_stripe_keys(&ns_scope) {
+        let s: PolicyStripe =
+            support::decode(&k, stored.get(&k).expect("a namespace stripe is missing"));
+        assert_eq!(s.policy_generation, 1);
+    }
+    drop(stored);
     // the fragment: a new 0600 file naming the record's scope, the owner, explicit none, the lb node and key paths only
     let md = std::fs::metadata(&i.emit).unwrap();
     assert_eq!(md.permissions().mode() & 0o777, 0o600);

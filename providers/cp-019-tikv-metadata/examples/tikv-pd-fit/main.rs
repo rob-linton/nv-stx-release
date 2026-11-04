@@ -960,6 +960,7 @@ mod tests {
             let mut want = vec!["s9_read_policy_state", "s11_resolve_read"];
             if cfg!(feature = "bed-config-source") {
                 want.insert(1, "s10_bed_seed_lookup_credential");
+                want.push("s12_bed_seed_bucket_policy_state");
             }
             assert_eq!(nb, want.as_slice());
         }
