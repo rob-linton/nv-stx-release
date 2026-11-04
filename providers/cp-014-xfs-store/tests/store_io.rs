@@ -8,8 +8,9 @@
 //!     usable:
 //!     - writes: the wrong tenant, namespace, allocation or allocation generation against `ALLOC.desc`; a
 //!       non-active allocation; READ-only ops; a missing `writer_epoch`; a reserved op bit;
-//!     - reads: a READ under another namespace's scope, or naming the wrong security domain.
-//!   - PRESERVE: the matching scope writes and reads the real bytes.
+//!     - reads, whole and as a range (SEAM-04 0.12): a READ under another namespace's scope, naming the wrong
+//!       security domain, or a scope without READ.
+//!   - PRESERVE: the matching scope writes and reads the real bytes, whole and as a range.
 //! - T3: records of two security domains in one batch land in two segments (INV-PF-07).
 //! - CT-PF-51 (SEAM-04 0.12, INV-PF-50): a range read returns its covering block window and the window's table CRCs,
 //!   against the test's own `crc32c_table` oracle over the bytes it wrote; flipped bytes inside and outside the window;
@@ -407,30 +408,43 @@ fn t2_the_scope_both_halves() {
         .remove(0);
     assert_eq!(read_all(&st, &sc, &r), p);
 
-    // DENY reads: another namespace's scope; the wrong security domain; a scope without READ
+    // DENY reads, whole and (SEAM-04 0.12) as a range, whose read_window path returns a covering window: another
+    // namespace's scope; the wrong security domain; a scope without READ
     let mut buf = vec![0u8; p.len()];
-    let req = |domain: [u8; 16]| ReadRequest {
+    let req = |domain: [u8; 16], range: Option<StoredRange>| ReadRequest {
         record_id: r.record_id,
         security_domain: SecurityDomainId::from_bytes(domain).unwrap(),
         locator: r.locator,
-        range: None,
+        range,
     };
-    for (what, s, d) in [
-        (
-            "namespace",
-            scope(&other(|o| o.namespace_id = [0xD2; 16]), rw()),
-            OWNER.security_domain_id,
-        ),
-        ("domain", scope(&OWNER, rw()), [0xD5; 16]),
-        (
-            "write-only ops",
-            scope(&OWNER, StoreOps::WRITE),
-            OWNER.security_domain_id,
-        ),
-    ] {
-        let e = block_on(st.read_record(&s, req(d), &mut buf)).unwrap_err();
-        assert_eq!(code(&e), pf::PF_OWNERSHIP_MISMATCH, "read {what}");
+    let sub = StoredRange {
+        start: 100,
+        len: 10,
+    };
+    for range in [None, Some(sub)] {
+        for (what, s, d) in [
+            (
+                "namespace",
+                scope(&other(|o| o.namespace_id = [0xD2; 16]), rw()),
+                OWNER.security_domain_id,
+            ),
+            ("domain", scope(&OWNER, rw()), [0xD5; 16]),
+            (
+                "write-only ops",
+                scope(&OWNER, StoreOps::WRITE),
+                OWNER.security_domain_id,
+            ),
+        ] {
+            let e = block_on(st.read_record(&s, req(d, range), &mut buf)).unwrap_err();
+            assert_eq!(code(&e), pf::PF_OWNERSHIP_MISMATCH, "read {what} {range:?}");
+        }
     }
+    // PRESERVE: the matching scope reads the same range: its covering window holds exactly the requested bytes
+    let rec =
+        block_on(st.read_record(&sc, req(OWNER.security_domain_id, Some(sub)), &mut buf)).unwrap();
+    assert!(rec.blocks.is_some(), "a range read carries its blocks");
+    let at = (sub.start - rec.verified.start) as usize;
+    assert_eq!(&rec.payload[at..at + 10], &p[100..110]);
 
     // DENY: a draining allocation takes no writes
     let draining = pool_with(AllocationState::Draining);
