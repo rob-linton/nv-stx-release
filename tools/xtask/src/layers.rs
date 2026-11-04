@@ -458,6 +458,44 @@ pub fn check(ws: &Workspace, layers: &Layers) -> Findings {
                 files.push((rel, text));
             }
         }
+        // SEAM-01 §3.5 "every target" (0.53, /check-security LOW-1 on #614): a target whose root `cargo metadata`
+        // places outside those four directories (`[[example]] path = "probe/t1.rs"`, a build script, an example
+        // borrowed from another tree) is read too, with the files its `mod x;` declarations reach; `extra_dev` holds
+        // whether each such file belongs to a test, bench or example target
+        let mut extra_dev: BTreeMap<String, bool> = BTreeMap::new();
+        let walked: BTreeSet<std::path::PathBuf> = files
+            .iter()
+            .filter_map(|(rel, _)| std::fs::canonicalize(p.dir.join(rel)).ok())
+            .collect();
+        for t in &p.targets {
+            let dev = t
+                .kind
+                .iter()
+                .any(|k| matches!(k.as_str(), "test" | "bench" | "example"));
+            for (path, text) in target_module_files(&t.src_path) {
+                if walked.contains(&path) {
+                    continue;
+                }
+                let shown = path.to_string_lossy().into_owned();
+                let rel = path
+                    .strip_prefix(std::fs::canonicalize(&p.dir).unwrap_or_else(|_| p.dir.clone()))
+                    .map(|r| r.to_string_lossy().into_owned())
+                    .unwrap_or_else(|_| shown.clone());
+                if extra_dev.contains_key(&rel) {
+                    // reached from two targets: product wins (fail closed)
+                    extra_dev.insert(rel, false);
+                    continue;
+                }
+                for e in kernel_only_constructor_violations(&p.name, &text) {
+                    f.err(format!("INV-WS-40: {shown}: {e}"));
+                }
+                for e in buffer_seal_violations(&p.name, &rel, &text) {
+                    f.err(format!("INV-WS-40: {shown}: {e}"));
+                }
+                extra_dev.insert(rel.clone(), dev);
+                files.push((rel, text));
+            }
+        }
         // SEAM-02 INV-DM-32: the source half of the MintToken seal (SEAM-01 0.46, CT-WS-62)
         for (rel, text) in &files {
             for e in mint_seal_violations(&p.name, rel, text) {
@@ -467,9 +505,8 @@ pub fn check(ws: &Workspace, layers: &Layers) -> Findings {
         // SEAM-01 INV-WS-40: [mint.dev-only] constructors only in the owner and in its grantees' dev-only code (0.39)
         let test_only = test_only_src_files(&files);
         for (rel, text) in &files {
-            for e in
-                dev_only_constructor_violations(&p.name, rel, text, test_only.contains(rel), layers)
-            {
+            let test_file = test_only.contains(rel) || extra_dev.get(rel) == Some(&true);
+            for e in dev_only_constructor_violations(&p.name, rel, text, test_file, layers) {
                 f.err(format!("INV-WS-40: {}: {rel}: {e}", p.name));
             }
         }
@@ -482,14 +519,22 @@ pub fn check(ws: &Workspace, layers: &Layers) -> Findings {
         let scanned: BTreeMap<std::path::PathBuf, bool> = files
             .iter()
             .filter_map(|(rel, _)| {
-                let dev = !rel.starts_with("src/");
+                let dev = extra_dev
+                    .get(rel)
+                    .copied()
+                    .unwrap_or_else(|| !rel.starts_with("src/"));
                 std::fs::canonicalize(p.dir.join(rel))
                     .ok()
                     .map(|c| (c, dev))
             })
             .collect();
+        let pkg_root = std::fs::canonicalize(&p.dir).unwrap_or_else(|_| p.dir.clone());
         for (rel, text) in &files {
-            let test = !rel.starts_with("src/") || test_only.contains(rel);
+            let test = extra_dev
+                .get(rel)
+                .copied()
+                .unwrap_or_else(|| !rel.starts_with("src/"))
+                || test_only.contains(rel);
             // SEAM-01 INV-WS-40: mint-ids is unified into every crate of a graph holding the kernel, so the
             // TypedId::generate routes and the nv-stx-kernel::ids::mint sites are read in every package and target
             // (0.53, G7)
@@ -526,6 +571,24 @@ pub fn check(ws: &Workspace, layers: &Layers) -> Findings {
                             "INV-WS-40: {}: {shown} (included from {rel}): {e}",
                             scanned_as(&p.name, rel)
                         ));
+                    }
+                } else {
+                    // a walked file read on its own under another identity or kind (nv-stx7 L3 on #614): `#[path]` from
+                    // the helper's `src/bin/` into an agent `src/` file compiles it as nv-stx-helper, and from product
+                    // code into a `tests/` file compiles it as product; read it again under the includer's
+                    let target_rel = target
+                        .strip_prefix(&pkg_root)
+                        .map(|r| r.to_string_lossy().into_owned())
+                        .unwrap_or_default();
+                    let other_identity =
+                        scanned_as(&p.name, rel) != scanned_as(&p.name, &target_rel);
+                    if other_identity || (own == Some(&true) && !test) {
+                        for e in mint_scan(&p.name, rel, ttext, test, layers) {
+                            f.err(format!(
+                                "INV-WS-40: {}: {shown} (included from {rel}): {e}",
+                                scanned_as(&p.name, rel)
+                            ));
+                        }
                     }
                 }
                 // a dev-only file pulled into product code is compiled as product, so it is read again under the
@@ -749,6 +812,56 @@ pub fn follow_includes(
         }
     }
     (reached, errs)
+}
+
+/// The files of the target rooted at `root`, as (canonical path, text): the root and every file its out-of-line
+/// `mod x;` declarations reach (`x.rs` or `x/mod.rs` beside a root or `mod.rs`, under `stem/` beside any other file),
+/// recursively (SEAM-01 0.53, /check-security LOW-1 on #614). A `#[path]` declaration is [`follow_includes`]'s; a
+/// declared module with no file fails rustc, so it is not a route.
+pub fn target_module_files(root: &Path) -> Vec<(std::path::PathBuf, String)> {
+    let Ok(re) = Regex::new(
+        r"((?:#\s*\[[^\]]*\]\s*)*)(?:pub(?:\s*\([^)]*\))?\s+)?\bmod\s+([A-Za-z_][A-Za-z0-9_]*)\s*;",
+    ) else {
+        return Vec::new();
+    };
+    let mut out = Vec::new();
+    let mut seen = BTreeSet::new();
+    // (file, whether its children sit beside it: a target root or a `mod.rs`)
+    let mut stack = vec![(root.to_path_buf(), true)];
+    while let Some((file, owns_dir)) = stack.pop() {
+        let Ok(canon) = std::fs::canonicalize(&file) else {
+            continue;
+        };
+        if !seen.insert(canon.clone()) {
+            continue;
+        }
+        let Ok(text) = read(&canon) else {
+            continue;
+        };
+        let parent = canon.parent().unwrap_or(Path::new("")).to_path_buf();
+        let dir = if owns_dir {
+            parent
+        } else {
+            parent.join(canon.file_stem().unwrap_or_default())
+        };
+        let code = scan_code(&text);
+        for c in re.captures_iter(&code) {
+            if c.get(1).is_some_and(|a| a.as_str().contains("path")) {
+                continue;
+            }
+            let Some(name) = c.get(2).map(|m| m.as_str()) else {
+                continue;
+            };
+            let flat = dir.join(format!("{name}.rs"));
+            if flat.is_file() {
+                stack.push((flat, false));
+            } else {
+                stack.push((dir.join(name).join("mod.rs"), true));
+            }
+        }
+        out.push((canon, text));
+    }
+    out
 }
 
 /// Reads every `.rs` file under `dir` as (path, text).
@@ -1827,6 +1940,65 @@ fn token_paste_sites(code: &str, kinds: &KindNames) -> Vec<(usize, String)> {
             }
         }
     }
+    out.extend(dollar_escape_sites(code));
+    out
+}
+
+/// The spans (start of `macro_rules`, closing delimiter) of every `macro_rules!` definition of `code` (already
+/// [`scan_code`] text). An unbalanced body runs to the end of the text (fail closed).
+fn macro_rules_spans(code: &str) -> Vec<(usize, usize)> {
+    let Ok(re) = Regex::new(r"\bmacro_rules\s*!\s*(?:\$\s*)?[A-Za-z_][A-Za-z0-9_]*\s*[\(\[\{]")
+    else {
+        return Vec::new();
+    };
+    re.find_iter(code)
+        .map(|m| (m.start(), delimited_end(code.as_bytes(), m.end() - 1)))
+        .collect()
+}
+
+/// SEAM-01 0.53 (/check-security MED-1 on #614, the nested-macro dollar escape): a `$` the scans cannot read as a
+/// metavariable. `macro_rules! outer { ($d:tt) => { macro_rules! inner { ($d a:ident; $d e:expr) => { $d a ::
+/// generate($d e) } } } } outer!($);` defines `inner` with `$a::generate($e)`, but the text holds `$d a`, so
+/// [`is_metavar_start`] never sees `a` as one and `a::generate` reads as a literal path. Refused:
+/// - a `macro_rules!` defined inside another's body (a transcriber that emits a macro);
+/// - a `$` outside every `macro_rules!` body: there it starts no metavariable and can only be a token passed to a
+///   macro (`outer!($)`);
+/// - inside a body, a `$` followed by neither an identifier nor `(` (`$$`, `$ ;`): no metavariable or repetition.
+fn dollar_escape_sites(code: &str) -> Vec<(usize, String)> {
+    let b = code.as_bytes();
+    let spans = macro_rules_spans(code);
+    let mut out = Vec::new();
+    for &(s, _) in &spans {
+        if spans.iter().any(|&(o, e)| o < s && s < e) {
+            out.push((
+                s,
+                "defines a macro_rules! inside a macro transcriber: the outer macro can pass `$` as a token (`$d`), so \
+                 the inner macro's metavariables read as literal names (nested-macro dollar escape)"
+                    .to_owned(),
+            ));
+        }
+    }
+    for (at, _) in code.match_indices('$') {
+        if !spans.iter().any(|&(o, e)| o < at && at < e) {
+            out.push((
+                at,
+                "has a `$` token outside every macro_rules! definition, which can only be passed into a macro \
+                 (`outer!($)`) to spell a metavariable the scans cannot read"
+                    .to_owned(),
+            ));
+            continue;
+        }
+        let n = skip_ws(b, at + 1);
+        if !b
+            .get(n)
+            .is_some_and(|&c| c == b'(' || c == b'_' || c.is_ascii_alphabetic())
+        {
+            out.push((
+                at,
+                "has a `$` that starts no metavariable or repetition".to_owned(),
+            ));
+        }
+    }
     out
 }
 
@@ -1925,6 +2097,10 @@ fn generate_routes(code: &str, kinds: &KindNames) -> Vec<(usize, GenRoute)> {
                             match args.as_slice() {
                                 [a] if a.contains('$') => refuse(
                                     "TypedId::<$k>::generate (a macro metavariable as the kind)",
+                                ),
+                                // `TypedId::<T::NodeKind>`: an associated type's value is not its name (MED-1)
+                                [a] if projection_path(a) => refuse(
+                                    "TypedId::<T::Kind>::generate (an associated type as the kind)",
                                 ),
                                 [a] => match last_segment(a) {
                                     Some("_") => {
@@ -2201,12 +2377,7 @@ fn ids_mint_sites(
     layers: &Layers,
 ) -> Vec<(usize, String)> {
     let mut v = Vec::new();
-    let mut markers: BTreeSet<String> = layers
-        .kernel_kinds()
-        .iter()
-        .map(|(p, row)| kernel_marker(p, row))
-        .collect();
-    markers.insert("Storage".to_owned());
+    let markers = issuer_markers(layers);
     // `use` statements: no import of `mint`, no glob of `ids`, no rename of `ids`
     let mut use_spans = Vec::new();
     // `ids::{*}`, `ids::{self, *}`, `ids::{Lb::{self}, *}`: a glob inside the group opened after `ids::`
@@ -2342,6 +2513,14 @@ fn ids_mint_sites(
             ));
             continue;
         }
+        // `ids::mint::<T::Lb, …>`: an associated type's value is not its name (nv-stx7 MED-1 on #614)
+        if projection_path(i) || (kinds.is_some() && projection_path(k)) {
+            v.push((
+                at,
+                format!("{who} calls ids::mint::<{i}, {k}> with an associated type as the issuer or kind"),
+            ));
+            continue;
+        }
         match last_segment(i) {
             Some(m) if m == own => {}
             Some("_") => {
@@ -2409,6 +2588,190 @@ fn ids_mint_sites(
     v
 }
 
+/// The issuer markers of `nv-stx-kernel::ids` the scans read by name: one per `[mint.kernel-kinds]` row
+/// ([`kernel_marker`]) and the `object`-only `Storage`.
+fn issuer_markers(layers: &Layers) -> BTreeSet<String> {
+    let mut m: BTreeSet<String> = layers
+        .kernel_kinds()
+        .iter()
+        .map(|(p, row)| kernel_marker(p, row))
+        .collect();
+    m.insert("Storage".to_owned());
+    m
+}
+
+/// Whether the plain path `t` reaches its last segment through a type (`T::NodeKind`, `Self::RequestKind`,
+/// `W::Lb`): a projection, whose value the scans cannot read at the use (nv-stx7 MED-1 on #614). A module segment is
+/// snake_case, so `nv_stx_types::id::CommitKind` is not one.
+fn projection_path(t: &str) -> bool {
+    let segs: Vec<&str> = t.split("::").map(str::trim).collect();
+    segs.len() > 1
+        && segs[..segs.len() - 1]
+            .iter()
+            .any(|s| s.starts_with(|c: char| c.is_ascii_uppercase()))
+}
+
+/// Whether the innermost `{ … }` block around `at` is the body of an `impl` or a `trait`, so a `type` declared at `at`
+/// is an associated type rather than a free alias (a `fn` body inside an impl is not).
+fn in_impl_or_trait_body(code: &str, at: usize) -> bool {
+    let b = code.as_bytes();
+    let mut stack: Vec<usize> = Vec::new();
+    for (k, &c) in b.iter().enumerate().take(at) {
+        match c {
+            b'{' => stack.push(k),
+            b'}' => {
+                stack.pop();
+            }
+            _ => {}
+        }
+    }
+    let Some(&open) = stack.last() else {
+        return false;
+    };
+    // the item header: back from the brace to the previous `;`, `{` or `}`
+    let head_start = b[..open]
+        .iter()
+        .rposition(|&c| matches!(c, b';' | b'{' | b'}'))
+        .map_or(0, |p| p + 1);
+    Regex::new(r"\b(?:impl|trait)\b")
+        .is_ok_and(|re| code.get(head_start..open).is_some_and(|h| re.is_match(h)))
+}
+
+/// SEAM-01 0.53 (nv-stx7 MED-1 on #614): the declarations of `code` (already [`scan_code`] text) that bind a name the
+/// mint scans read as a fixed type, so a use of that name would pass while meaning anything. The scans compare path
+/// segments' text with `TypedId`, the DM registry names and the issuer markers, so `fn draw<Agent: Issuer,
+/// RequestKind: IssuedBy<Agent>>(e) { ids::mint::<Agent, RequestKind>(e) }` read as the agent's own draw, and
+/// `fn g<NodeKind: IdKind>(e) { TypedId::<NodeKind>::generate(e) }` as its `NodeId`, whatever the caller passed.
+/// Refused, with what they are (`own` is the scanned package's issuer marker, `None` without a
+/// `[mint.kernel-kinds]` row):
+/// - a generic parameter of a `fn`, `struct`, `enum`, `union`, `trait`, `type` (also a generic associated type),
+///   `impl<…>` or `for<…>` named `TypedId`, a DM registry alias or kind marker, or an issuer marker, and one whose name
+///   a macro pastes (`fn f<$g: IdKind>`). A where-clause declares no name: its bounds read the parameters these
+///   declare;
+/// - a `type` (free alias, or associated type in a trait or impl) named `TypedId`, a kind marker or `own`, or whose
+///   name a macro pastes (`type $n = …;`); and a free alias named a registry alias. An associated type may take a
+///   registry alias's name (SEAM-13's `IdentityTypes::NodeId`): `T::NodeId::generate` is refused as an associated
+///   type ([`associated_type_segment`]), and a bare alias never names an associated type. Another service's marker
+///   as a type name opens nothing, since the `ids::mint` check accepts only `own`.
+///
+/// A local `struct`/`enum` named after a kind marker is not refused (SEAM-03 and SEAM-14 have such enums): with an
+/// `IdKind` impl it makes `TypedId<Local>`, a distinct type, never a registry ID (SEAM-01 §3.5 limit (e)).
+fn shadow_declaration_sites(
+    code: &str,
+    kinds: &KindNames,
+    markers: &BTreeSet<String>,
+    own: Option<&str>,
+) -> Vec<(usize, String)> {
+    let mut out = Vec::new();
+    let shadowed = |n: &str| {
+        if n == "TypedId" {
+            Some("TypedId".to_owned())
+        } else if kinds.alias(n).is_some() {
+            Some(format!("the DM registry alias {n}"))
+        } else if kinds.marker(n).is_some() {
+            Some(format!("the DM registry kind marker {n}"))
+        } else if markers.contains(n) {
+            Some(format!("the issuer marker {n}"))
+        } else {
+            None
+        }
+    };
+    // generic parameter lists
+    if let (Ok(re), Ok(name_re)) = (
+        Regex::new(
+            r"\b(?:fn|struct|enum|union|trait|type)\s+(?:\$\s*)?[A-Za-z_][A-Za-z0-9_]*\s*<|\b(?:impl|for)\s*<",
+        ),
+        Regex::new(r"^(?:const\s+)?(\$\s*)?([A-Za-z_][A-Za-z0-9_]*)"),
+    ) {
+        for m in re.find_iter(code) {
+            let Some((params, _)) = angle_args(code, m.end() - 1) else {
+                continue;
+            };
+            for p in params {
+                let Some(c) = name_re.captures(&p) else {
+                    continue; // a lifetime (`'a`) or an empty list
+                };
+                let name = c.get(2).map_or("", |x| x.as_str());
+                if c.get(1).is_some() {
+                    out.push((
+                        m.start(),
+                        format!(
+                            "declares a generic parameter ${name} whose name a macro pastes: it can be TypedId, a DM \
+                             registry name or an issuer marker"
+                        ),
+                    ));
+                } else if let Some(what) = shadowed(name) {
+                    out.push((
+                        m.start(),
+                        format!("declares a generic parameter named {name}, which shadows {what}"),
+                    ));
+                }
+            }
+        }
+    }
+    // `type` declarations
+    if let Ok(re) = Regex::new(r"\btype\s+(\$\s*)?([A-Za-z_][A-Za-z0-9_]*)") {
+        for c in re.captures_iter(code) {
+            let (Some(all), Some(n)) = (c.get(0), c.get(2)) else {
+                continue;
+            };
+            let name = n.as_str();
+            let associated = in_impl_or_trait_body(code, all.start());
+            let what = if c.get(1).is_some() {
+                Some(format!("a name a macro pastes (`type ${name}`)"))
+            } else if name == "TypedId" || kinds.marker(name).is_some() || Some(name) == own {
+                shadowed(name)
+            } else if !associated && kinds.alias(name).is_some() {
+                shadowed(name)
+            } else {
+                None
+            };
+            if let Some(w) = what {
+                let form = if associated {
+                    "an associated type"
+                } else {
+                    "a type alias"
+                };
+                out.push((
+                    all.start(),
+                    format!("declares {form} {name}, which shadows {w}"),
+                ));
+            }
+        }
+    }
+    out
+}
+
+/// SEAM-01 INV-WS-40 (0.53, nv-stx7 MED-1 on #614; CT-WS-65): [`shadow_declaration_sites`] of one file of `pkg` as
+/// findings, `pkg` read with its own issuer marker. Not `nv-stx-types`, which declares these names.
+pub fn shadow_declaration_violations(pkg: &str, src: &str, layers: &Layers) -> Vec<String> {
+    if pkg == TYPES {
+        return Vec::new();
+    }
+    let own = if pkg == KERNEL {
+        Some("Storage".to_owned())
+    } else {
+        layers
+            .kernel_kinds()
+            .get(pkg)
+            .map(|r| kernel_marker(pkg, r))
+    };
+    shadow_declaration_sites(
+        &scan_code(src),
+        &layers.kinds,
+        &issuer_markers(layers),
+        own.as_deref(),
+    )
+    .into_iter()
+    .map(|(_, w)| {
+        format!(
+            "{pkg} {w}; the TypedId::generate and ids::mint scans read these names as the fixed types (SEAM-01 0.53, \
+             nv-stx7 MED-1)"
+        )
+    })
+    .collect()
+}
+
 /// SEAM-01 INV-WS-40 (0.53, §3.5; CT-WS-65): the `nv-stx-kernel::ids::mint` call sites of `pkg`, any package but the
 /// kernel and `nv-stx-types`. Each must be `ids::mint::<OwnMarker, Kind>`, with the package's own marker
 /// ([`kernel_marker`] of its `[mint.kernel-kinds]` row) and, under a restricted row, a DM registry kind marker in the
@@ -2446,8 +2809,13 @@ pub fn kernel_funnel_violations(
     test_only_file: bool,
     layers: &Layers,
 ) -> Vec<String> {
+    // a generic parameter or type named after a marker or a kind passes the funnel's name checks (nv-stx7 MED-1 on
+    // #614), in every kernel file, `src/ids.rs` included
+    let shadows = shadow_declaration_violations(KERNEL, src, layers);
     if rel == KERNEL_IDS {
-        return Vec::new();
+        let mut v = shadows;
+        v.extend(kernel_ids_shape_violations(src, layers));
+        return v;
     }
     let code = scan_code(src);
     // a token-pasted path could reach a sealed constructor unseen in any kernel target (the kernel's tests are bound
@@ -2456,7 +2824,9 @@ pub fn kernel_funnel_violations(
         .into_iter()
         .map(|(_, w)| format!("nv-stx-kernel {w} (SEAM-01 0.53, MED-1)"))
         .collect();
-    if test_only_file || !rel.starts_with("src/") {
+    v.extend(shadows);
+    // a product target outside `src/` (a `[[bin]]` or `[lib]` path elsewhere) is product code too (LOW-1 on #614)
+    if test_only_file || is_dev_target(rel) {
         return v;
     }
     let spans = cfg_test_spans(&code);
@@ -2495,9 +2865,66 @@ fn mint_scan(pkg: &str, rel: &str, text: &str, test: bool, layers: &Layers) -> V
             let mut v = mint_call_violations(who, text, layers);
             v.extend(kernel_mint_violations(who, text, layers));
             v.extend(token_paste_violations(who, text, layers));
+            v.extend(shadow_declaration_violations(who, text, layers));
             v
         }
     }
+}
+
+/// SEAM-01 INV-WS-40 (0.53, nv-stx7 L1 on #614): the funnel file `src/ids.rs` is not read by the funnel's own scans,
+/// so its product code (outside `#[cfg(test)]` items) is held to its shape: one function, `pub fn mint`, and one route
+/// to `TypedId::generate`, inside `mint`'s body. A second public function there, or a second draw, would pass every
+/// other scan.
+pub fn kernel_ids_shape_violations(src: &str, layers: &Layers) -> Vec<String> {
+    let code = scan_code(src);
+    let b = code.as_bytes();
+    let spans = cfg_test_spans(&code);
+    let product = |at: usize| !spans.iter().any(|&(s, e)| s <= at && at <= e);
+    let mut v = Vec::new();
+    let mut mint_body = None;
+    if let Ok(re) = Regex::new(r"\bfn\b") {
+        let fns: Vec<usize> = re
+            .find_iter(&code)
+            .map(|m| m.start())
+            .filter(|&at| product(at))
+            .collect();
+        let named_mint = |at: usize| {
+            Regex::new(r"^fn\s+mint\b").is_ok_and(|r| code.get(at..).is_some_and(|t| r.is_match(t)))
+        };
+        let public = |at: usize| {
+            Regex::new(r"\bpub\s*$").is_ok_and(|r| {
+                code.get(at.saturating_sub(16)..at)
+                    .is_some_and(|t| r.is_match(t))
+            })
+        };
+        match fns.as_slice() {
+            [at] if named_mint(*at) && public(*at) => {
+                mint_body = code
+                    .get(*at..)
+                    .and_then(|t| t.find('{'))
+                    .map(|o| brace_span(b, at + o));
+            }
+            _ => v.push(format!(
+                "nv-stx-kernel {KERNEL_IDS} declares {} function(s) in product code; the funnel file holds exactly \
+                 one, `pub fn mint` (SEAM-01 0.53, nv-stx7 L1)",
+                fns.len()
+            )),
+        }
+    }
+    let routes: Vec<usize> = generate_routes(&code, &layers.kinds)
+        .into_iter()
+        .map(|(at, _)| at)
+        .filter(|&at| product(at))
+        .collect();
+    let in_mint = |at: usize| mint_body.is_some_and(|(s, e)| s < at && at < e);
+    if routes.len() != 1 || !routes.iter().all(|&at| in_mint(at)) {
+        v.push(format!(
+            "nv-stx-kernel {KERNEL_IDS} reaches TypedId::generate {} time(s) in product code, not once inside `mint` \
+             (SEAM-01 0.53, nv-stx7 L1)",
+            routes.len()
+        ));
+    }
+    v
 }
 
 /// SEAM-01 0.53: `[mint.kernel-kinds]` names only kernel-linked artifact packages (their `[artifacts]` row lists
@@ -5348,7 +5775,13 @@ mod tests {
             )
             .is_empty()
         );
-        assert!(kernel_funnel_violations("src/ids.rs", p2_def, false, &l).is_empty());
+        // src/ids.rs is not read by the paste rule; since nv-stx7 L1 its product code is held to its shape instead
+        // (one `pub fn mint`, one draw), which a lone macro definition does not have
+        let ids = kernel_funnel_violations("src/ids.rs", p2_def, false, &l);
+        assert!(
+            !ids.is_empty() && ids.iter().all(|x| x.contains("nv-stx7 L1")),
+            "{ids:#?}"
+        );
     }
 
     /// CT-WS-65 and CT-DM-12, MED-1 for the constructor seals (SEAM-01 0.53): the general `$a::$b` and `$(…)::*`
@@ -6338,5 +6771,347 @@ mod tests {
                 "{pkg} {rel}"
             );
         }
+    }
+
+    /// CT-WS-65, nv-stx7 MED-1 on #614 (SEAM-01 0.53): a generic parameter or a type named after `TypedId`, a DM
+    /// registry name or an issuer marker passed all three scans, since they compare names. DENY: nv-stx7's probes as
+    /// written (the agent drawing `sk_…` and `cm_…` through `Agent`/`RequestKind` and `NodeKind` parameters; the kernel's
+    /// `probe614_draw<Storage, K>`), each declaration form (fn, struct, enum, union, trait, type, GAT, impl, const,
+    /// where-clause list, pasted), associated types (`type NodeKind = K;` and `TypedId::<T::NodeKind>`), free aliases,
+    /// and projections into `ids::mint`. PRESERVE: ordinary generics (`K: IssuedBy<Lb>`, `T`, lifetimes, `for<'a>`),
+    /// SEAM-13's associated `type NodeId`, lb's test alias `type Storage`, and the planned lb draw.
+    #[test]
+    fn ct_ws_65_generic_and_type_names_cannot_shadow_markers_or_kinds() {
+        let l = layers();
+        let agent = |src: &str| mint_scan("nv-stx-agent", "tests/p.rs", src, true, &l);
+        for (src, needles) in [
+            (
+                "fn draw<Agent: Issuer, RequestKind: IssuedBy<Agent>>(e: &mut E) -> R { ids::mint::<Agent, RequestKind>(e) }",
+                &[
+                    "generic parameter named Agent",
+                    "generic parameter named RequestKind",
+                ][..],
+            ),
+            (
+                "fn gen_any<NodeKind: IdKind>(e: &mut E) -> R { TypedId::<NodeKind>::generate(e) }",
+                &["generic parameter named NodeKind"],
+            ),
+            (
+                "fn g<TypedId: Gen>(e: &mut E) -> R { TypedId::generate(e) }",
+                &["generic parameter named TypedId"],
+            ),
+            (
+                "fn g<CommitId: Gen>(e: &mut E) -> R { CommitId::generate(e) }",
+                &["generic parameter named CommitId, which shadows the DM registry alias"],
+            ),
+            (
+                "struct W<Lb>(PhantomData<Lb>);",
+                &["generic parameter named Lb"],
+            ),
+            ("enum En<Kms> { A(Kms) }", &["generic parameter named Kms"]),
+            (
+                "union U<Storage: Copy> { a: Storage }",
+                &["generic parameter named Storage"],
+            ),
+            (
+                "trait Tr<NodeKind> {}",
+                &["generic parameter named NodeKind"],
+            ),
+            (
+                "impl<RequestKind: IdKind> Tr for W<RequestKind> {}",
+                &["generic parameter named RequestKind"],
+            ),
+            (
+                "type A<CommitKind> = Vec<CommitKind>;",
+                &["generic parameter named CommitKind"],
+            ),
+            (
+                "trait D { type K<Agent>; }",
+                &["generic parameter named Agent"],
+            ),
+            (
+                "fn f<const Lb: usize>() {}",
+                &["generic parameter named Lb"],
+            ),
+            (
+                "fn f<'a, T, Agent: Issuer>() where Agent: Clone {}",
+                &["generic parameter named Agent"],
+            ),
+            (
+                "macro_rules! m { ($g:ident) => { fn gen<$g: IdKind>(e: &mut E) -> R { TypedId::<NodeKind>::generate(e) } } }",
+                &["generic parameter $g whose name a macro pastes"],
+            ),
+            (
+                "trait D { type NodeKind: IdKind; }",
+                &["associated type NodeKind"],
+            ),
+            (
+                "impl<K: IdKind> D for W<K> { type NodeKind = K; }",
+                &["associated type NodeKind"],
+            ),
+            (
+                "fn f<T: D>(e: &mut E) -> R { TypedId::<T::NodeKind>::generate(e) }",
+                &["an associated type as the kind"],
+            ),
+            ("type TypedId = u8;", &["a type alias TypedId"]),
+            (
+                "type NodeId = <CommitKind as Tr>::Id;",
+                &["a type alias NodeId, which shadows the DM registry alias"],
+            ),
+            (
+                "impl W { fn f() { type NodeId = <CommitKind as Tr>::Id; } }",
+                &["a type alias NodeId"],
+            ),
+            ("trait I { type Agent; }", &["associated type Agent"]),
+            (
+                "macro_rules! t { ($n:ident) => { type $n = u8; } }",
+                &["a name a macro pastes"],
+            ),
+            (
+                "fn f<T: I>(e: &mut E) -> R { ids::mint::<Agent, T::RequestKind>(e) }",
+                &["with an associated type as the issuer or kind"],
+            ),
+        ] {
+            let e = agent(src);
+            for n in needles {
+                assert!(
+                    e.iter().any(|x| x.contains(n)),
+                    "no `{n}` for {src}: {e:#?}"
+                );
+            }
+        }
+        // the kernel funnel: nv-stx7's product-code probe, and the funnel file itself
+        let k = kernel_funnel_violations(
+            "src/lib.rs",
+            "pub fn probe614_draw<Storage: ids::Issuer, K: ids::IssuedBy<Storage>>(e: &mut E) -> R { ids::mint::<Storage, K>(e) }",
+            false,
+            &l,
+        );
+        assert!(
+            k.iter()
+                .any(|x| x.contains("generic parameter named Storage")),
+            "{k:#?}"
+        );
+        let real_ids = include_str!("../../../crates/nv-stx-kernel/src/ids.rs");
+        let k = kernel_funnel_violations(
+            KERNEL_IDS,
+            &format!("{real_ids}\nfn helper<Lb: Issuer>() {{}}\n"),
+            false,
+            &l,
+        );
+        assert!(
+            k.iter().any(|x| x.contains("generic parameter named Lb")),
+            "{k:#?}"
+        );
+        // PRESERVE
+        for (pkg, rel, src) in [
+            ("nv-stx-lb", "src/lib.rs", "fn bound<K: IssuedBy<Lb>>() {}"),
+            ("nv-stx-lb", "src/lib.rs", "fn f<T>(x: T) -> T { x }"),
+            ("nv-stx-lb", "src/lib.rs", "impl<K: IdKind> Tr for W<K> {}"),
+            ("nv-stx-lb", "src/lib.rs", "struct S<'a, T: 'a>(&'a T);"),
+            (
+                "nv-stx-lb",
+                "src/lib.rs",
+                "fn f<A>() where A: IssuedBy<Lb> {}",
+            ),
+            (
+                "nv-stx-lb",
+                "src/lib.rs",
+                "fn f<F>(g: F) where F: for<'a> Fn(&'a u8) {}",
+            ),
+            (
+                "nv-stx-lb",
+                "src/lib.rs",
+                "fn draw(e: &mut E) -> R { ids::mint::<Lb, ScopedCapabilityKind>(e) }",
+            ),
+            (
+                "nv-stx-lb",
+                "src/lib.rs",
+                "fn t(x: TypedId<RequestKind>) -> Option<CommitId> { None }",
+            ),
+            (
+                "nv-stx-identity",
+                "src/evidence.rs",
+                "pub trait IdentityTypes { type NodeId: Clone; type ChallengeId: Clone; }\nimpl IdentityTypes for T { type NodeId = u32; type ChallengeId = u64; }",
+            ),
+            (
+                "nv-stx-lb",
+                "tests/ct_ffi_11_artifact.rs",
+                "type Storage = std::thread::JoinHandle<acceptor::Report>;",
+            ),
+        ] {
+            let test = !rel.starts_with("src/");
+            let e = mint_scan(pkg, rel, src, test, &l);
+            assert!(e.is_empty(), "{pkg} {src}: {e:#?}");
+        }
+    }
+
+    /// CT-WS-65, /check-security MED-1 on #614 (SEAM-01 0.53): the nested-macro dollar escape. `outer!($)` hands `$` to
+    /// a transcriber that defines `inner`, whose `$d a :: generate($d e)` the scans read as a literal `a::generate`.
+    /// DENY: the probe (refused twice: the nested definition and the lone `$`), a lone `$` passed alone, and a `$`
+    /// that starts nothing, in a package and in the kernel. PRESERVE: metavariables, repetitions, `$crate` and
+    /// nv-stx-metadata's `type Key = $key;` impl macro.
+    #[test]
+    fn ct_ws_65_nested_macro_dollar_escape_is_refused() {
+        let l = layers();
+        let probe = "macro_rules! outer { ($d:tt) => { macro_rules! inner { ($d a:ident; $d e:expr) => { $d a :: generate($d e) } } } }\nouter!($);\nfn f(e: &mut E) -> R { inner!(CommitId; e) }";
+        for (src, needle) in [
+            (probe, "inside a macro transcriber"),
+            (probe, "outside every macro_rules!"),
+            ("fn f() { outer!($); }", "outside every macro_rules!"),
+            ("macro_rules! m { () => { $$ } }", "starts no metavariable"),
+        ] {
+            let e = token_paste_violations("nv-stx-agent", src, &l);
+            assert!(
+                e.iter().any(|x| x.contains(needle)),
+                "no `{needle}` for {src}: {e:#?}"
+            );
+        }
+        let k = kernel_funnel_violations("src/lib.rs", probe, false, &l);
+        assert!(
+            k.iter().any(|x| x.contains("inside a macro transcriber")),
+            "{k:#?}"
+        );
+        for src in [
+            "macro_rules! d { ($t:ident) => { $t::default() } }",
+            "macro_rules! r { ($($x:expr),* $(,)?) => { vec![$($x),*] } }",
+            "macro_rules! c { () => { $crate::x::y() } }",
+            "macro_rules! k { ($key:ty) => { impl Tr for W { type Key = $key; } } }",
+        ] {
+            let e = token_paste_violations("nv-stx-agent", src, &l);
+            assert!(e.is_empty(), "{src}: {e:#?}");
+        }
+    }
+
+    /// CT-WS-65, nv-stx7 L1 on #614 (SEAM-01 0.53): `src/ids.rs` is exempt from the funnel's own scans, so its product
+    /// code holds one function, `pub fn mint`, and one route to `TypedId::generate`, inside it. PRESERVE: the committed
+    /// file. DENY: a second public function drawing any kind, a draw outside `mint`, and a private `mint`.
+    #[test]
+    fn ct_ws_65_the_funnel_file_holds_only_mint() {
+        let l = layers();
+        let real = include_str!("../../../crates/nv-stx-kernel/src/ids.rs");
+        assert_eq!(kernel_ids_shape_violations(real, &l), Vec::<String>::new());
+        assert_eq!(
+            kernel_funnel_violations(KERNEL_IDS, real, false, &l),
+            Vec::<String>::new()
+        );
+        let extra = format!(
+            "{real}\npub fn draw_any<K: KernelIssued>(e: &mut impl IdEntropy) -> Result<TypedId<K>, DomainError> {{ TypedId::generate(e) }}\n"
+        );
+        let e = kernel_ids_shape_violations(&extra, &l);
+        assert!(
+            e.iter().any(|x| x.contains("declares 2 function(s)")),
+            "{e:#?}"
+        );
+        assert!(
+            e.iter()
+                .any(|x| x.contains("reaches TypedId::generate 2 time(s)")),
+            "{e:#?}"
+        );
+        let outside =
+            format!("{real}\nconst _: () = {{ let _ = TypedId::<CommitKind>::generate; }};\n");
+        let e = kernel_ids_shape_violations(&outside, &l);
+        assert!(
+            e.iter()
+                .any(|x| x.contains("reaches TypedId::generate 2 time(s)")),
+            "{e:#?}"
+        );
+        assert!(
+            real.contains("pub fn mint<"),
+            "the minter moved; update this test"
+        );
+        let private = real.replace("pub fn mint<", "fn mint<");
+        let e = kernel_ids_shape_violations(&private, &l);
+        assert!(
+            e.iter().any(|x| x.contains("exactly one, `pub fn mint`")),
+            "{e:#?}"
+        );
+    }
+
+    /// CT-WS-65, /check-security LOW-1 on #614 (SEAM-01 0.53): `check()` reads every target `cargo metadata` lists,
+    /// not only `src/`, `examples/`, `tests/` and `benches/`. DENY: an `[[example]] path = "probe/t1.rs"` of the agent
+    /// whose `mod helper;` calls `CommitId::generate`. PRESERVE: the same tree without the example target (the
+    /// directory walk alone never reads `probe/`), and a `#[path]` module declaration left to the include follow.
+    #[test]
+    fn ct_ws_65_every_target_root_is_scanned() {
+        let l = layers();
+        let call = |s: &str| format!("fn f() {{ let mut e = E; {s} }}\n");
+        let root = pkg_dir(
+            "ws65-targets",
+            &[
+                ("agent/src/lib.rs", "pub fn ok() {}\n"),
+                (
+                    "agent/probe/t1.rs",
+                    "mod helper;\n#[path = \"other.rs\"]\nmod other;\nfn main() {}\n",
+                ),
+                (
+                    "agent/probe/helper.rs",
+                    &call("let _ = CommitId::generate(&mut e);"),
+                ),
+                ("agent/probe/other.rs", "fn clean() {}\n"),
+            ],
+        );
+        let mut p = tree_pkg(&root, "nv-stx-agent", "agent");
+        let target = |kind: &str, path: &str| crate::workspace::Target {
+            kind: vec![kind.to_owned()],
+            name: kind.to_owned(),
+            src_path: root.join("agent").join(path),
+        };
+        p.targets = vec![
+            target("lib", "src/lib.rs"),
+            target("example", "probe/t1.rs"),
+        ];
+        let files: Vec<String> = target_module_files(&root.join("agent/probe/t1.rs"))
+            .into_iter()
+            .map(|(f, _)| f.to_string_lossy().into_owned())
+            .collect();
+        assert_eq!(files.len(), 2, "{files:?}");
+        assert!(
+            files.iter().any(|f| f.ends_with("probe/helper.rs")),
+            "{files:?}"
+        );
+        let f = mint_findings(&check(&ws(vec![p.clone()]), &l));
+        assert!(
+            f.iter()
+                .any(|x| x.contains("probe/helper.rs") && x.contains("generates CommitId")),
+            "{f:#?}"
+        );
+        p.targets.truncate(1);
+        let f = mint_findings(&check(&ws(vec![p]), &l));
+        assert!(!f.iter().any(|x| x.contains("probe/")), "{f:#?}");
+        let _ = std::fs::remove_dir_all(&root);
+    }
+
+    /// CT-WS-65, nv-stx7 L3 on #614 (SEAM-01 0.53): a walked file pulled in by `#[path]` is read again under its
+    /// includer's identity. DENY: the helper binary's `#[path = "../node.rs"] mod node;` compiles the agent's
+    /// `NodeId::generate` as nv-stx-helper, which holds no grant. PRESERVE: the agent's own `src/node.rs` alone.
+    #[test]
+    fn ct_ws_65_path_into_another_identity_is_read_as_the_includer() {
+        let l = layers();
+        let node = "fn activate() { let mut e = E; let _ = NodeId::generate(&mut e); }\n";
+        let root = pkg_dir(
+            "ws65-helper-path",
+            &[
+                ("agent/src/main.rs", "mod node;\nfn main() {}\n"),
+                ("agent/src/node.rs", node),
+                (
+                    "agent/src/bin/nv-stx-helper.rs",
+                    "#[path = \"../node.rs\"]\nmod node;\nfn main() {}\n",
+                ),
+            ],
+        );
+        let p = tree_pkg(&root, "nv-stx-agent", "agent");
+        let f = mint_findings(&check(&ws(vec![p]), &l));
+        assert!(
+            f.iter().any(|x| x.contains("nv-stx-helper")
+                && x.contains("included from src/bin/nv-stx-helper.rs")
+                && x.contains("NodeId")),
+            "{f:#?}"
+        );
+        let _ = std::fs::remove_file(root.join("agent/src/bin/nv-stx-helper.rs"));
+        let p = tree_pkg(&root, "nv-stx-agent", "agent");
+        let f = mint_findings(&check(&ws(vec![p]), &l));
+        assert_eq!(f, Vec::<String>::new());
+        let _ = std::fs::remove_dir_all(&root);
     }
 }
