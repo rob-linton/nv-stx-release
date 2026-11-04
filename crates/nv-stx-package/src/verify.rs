@@ -93,7 +93,7 @@ fn platform_consistent(pf: &PlatformFacts) -> bool {
 fn release_version(s: &str, max_parts: usize) -> Option<Vec<u64>> {
     // At most `max_parts + 1` pieces: a longer value is refused by the count without being split further, so the cost
     // is bounded whatever the input length (the last piece then holds a '.', which no part may contain anyway).
-    let parts: Vec<&str> = s.splitn(max_parts + 1, '.').collect();
+    let parts: Vec<&str> = s.splitn(max_parts.saturating_add(1), '.').collect();
     if !(2..=max_parts).contains(&parts.len()) {
         return None;
     }
