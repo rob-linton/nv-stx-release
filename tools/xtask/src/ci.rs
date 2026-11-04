@@ -5,7 +5,7 @@
 //! pre-flight set, no compile step). No selection runs every step of [`STEPS`] in order, as before.
 
 use crate::deps::FUZZ_DENY;
-use crate::evidence::{has_manifest, manifest_required};
+use crate::evidence::has_manifest;
 use crate::util::{run_capture, run_status, walk};
 use anyhow::{Result, bail};
 use std::path::Path;
@@ -231,9 +231,11 @@ pub fn changed_files(root: &Path, base: &str) -> Vec<String> {
     // diff against the merge-base, so files changed only upstream are not counted as this change's
     let mb = git(&["merge-base", base, "HEAD"]).trim().to_owned();
     let from = if mb.is_empty() { base.to_owned() } else { mb };
-    let mut v: Vec<String> = git(&["diff", "--name-only", &from])
-        .lines()
-        .chain(git(&["ls-files", "--others", "--exclude-standard"]).lines())
+    // -z: raw names; git quotes a non-ASCII name otherwise ("crates/\303\251.rs"), which then matches no file
+    let mut v: Vec<String> = git(&["diff", "--name-only", "-z", &from])
+        .split('\0')
+        .chain(git(&["ls-files", "--others", "--exclude-standard", "-z"]).split('\0'))
+        .filter(|p| !p.is_empty())
         .map(str::to_owned)
         .collect();
     v.sort();
@@ -344,7 +346,23 @@ pub fn run(root: &Path, o: &Opts) -> Result<bool> {
     r.step("check-secrets", || crate::secrets::run(root, None))?;
     r.step("verification manifest", || {
         let changed = changed_files(root, &base);
-        let need = manifest_required(&changed);
+        // CT-WS-16 since SEAM-01 0.57 (plan-check A4): a pure seam-stamp change, every changed line inside a seam-derived.toml region
+        // against the merge base, needs no manifest; decided from content, not from paths
+        let mb = run_capture(
+            Command::new("git")
+                .current_dir(root)
+                .args(["merge-base", &base, "HEAD"]),
+        )
+        .map(|s| s.trim().to_owned())
+        .unwrap_or_else(|_| base.clone());
+        let pure = crate::seam_stamp::pure_stamp_change(root, &mb, &changed);
+        if pure {
+            println!(
+                "  note: CT-WS-16: a pure seam-stamp change ({} file(s)); no verification manifest needed",
+                changed.len()
+            );
+        }
+        let need = crate::evidence::manifest_required_given(&changed, pure);
         let manifest_ok = !need || has_manifest(&changed);
         if !manifest_ok {
             println!(

@@ -3,9 +3,9 @@
 | Field | Value |
 |---|---|
 | Seam ID / slug / code | SEAM-17 / management-api / MGT |
-| Version | 0.14 (draft for M0 freeze) |
+| Version | 0.15 (draft for M0 freeze) |
 | Status | Draft: [ARCH] items are architecture decisions; [PROPOSED] items need M0 review |
-| Date | 2 November 2026 |
+| Date | 4 November 2026 |
 | Guarding skill | `.claude/skills/nv-stx-seam-management-api/SKILL.md` |
 | nv-stx services and tools involved | **nv-stx-agent** with its built-in management host (one resident process, OD-MGT-30 closed: operator decision, 31 October 2026 (D16); path `services/nv-stx-agent/` proposed; owner and server: the management router on every enabled card, node authentication, discovery, host installation journal, package/upload/install/upgrade lifecycle, configuration broker, enrollment/console-binding endpoints, local sockets `agent.mgmt.local`, `agent.admin.local` and `agent.recovery.local` for `nv-stxctl`, `/v1/recovery`, dispatch to product handlers over `nvpv/1` (provider processes) and over the SCC (CP-018 and CP-019 statically linked in nv-stx-storage, CP-021 in nv-stx-lb, §3.2.1), the supervisor-channel (SCC) message set to local nv-stx services, on the socket SEAM-19 §3.7 provides); **nv-stx-helper** and **nv-stx-updater** (root oneshots of the core package, SEAM-19 §3.6: execute the root-requiring effects of this seam's routes from typed requests the agent queues after journaling them); **nv-stx-lb** (managed service: reports readiness, configuration generations, footprint and diagnostics over the SEAM-19 supervisor channel; answers `ProductDispatch(S3Adapter)` for its statically linked CP-021 over the SCC (§3.2.1); serves the restricted HAProxy readiness endpoint `lb.readiness`; receives drain/config; opens no management HTTP listener of its own); **nv-stx-storage** (managed service, same channel; supplies storage discoveries, pool state and capability reports projected by MGT routes; answers `ProductDispatch(Authorization)` and `ProductDispatch(Metadata)` for its statically linked CP-018 and CP-019 over the SCC, §3.2.1); **nv-stx-kms** (managed service on dedicated cards; KMS administration is reached through MGT route shapes and conventions, semantics in SEAM-22); **nv-stx-console** (name: [PROPOSED] decision, named by product owner 31 Oct 2026; client of every card's node API through the console channel; serves its own console-authority routes (SEAM-23) and, in its PDK role, the `/dev/v1` API whose schemas this seam owns); **nv-stx-verifier** (name: [PROPOSED] decision, named by product owner 31 Oct 2026; client and server of admission routes `S/admission/*`; never approves a requester through a management call); **extension host and plugin workers** (configuration callbacks executed for the broker; descriptors read from admitted artifacts; product handlers run outside the host: CP-023 and the other provider processes (CP-005, CP-006, CP-020, authentication providers) are reached over `nvpv/1`; CP-018, CP-019 and CP-021, statically linked into nv-stx-storage and nv-stx-lb (SEAM-01 §3.6), are reached through the SCC dispatch pair of the data service that links them (§3.2.1)); **nv-stxctl** (local login console over `agent.mgmt.local`, `development enable/disable` over `agent.admin.local`, recovery over `agent.recovery.local`, and remote CLI over HTTPS, generated from OpenAPI); **nv-stx-plugin** and the **PDK MCP adapter** (`tools/pdk-mcp`, package `nv-stx-pdk-mcp`; clients of `/dev/v1` and of the ordinary node/cluster API through the PDK console); Claude Code `/nv-dev-*` commands and `nv-stx-dev-*` skills (consumers of discovery, `/dev/v1` and `NOT_AVAILABLE` reporting). Third parties: HAProxy (reads the nv-stx-lb readiness endpoint only), TiKV/PD (indirect: cluster-authority records through CP-019; never reachable through a management route), external identity providers (through admitted `AuthenticationProvider` packages behind `/v1/auth`), browsers (the later graphical console, a client of the same API), NVIDIA platform software (projected through node `/capabilities` and `/services`; no vendor-command proxy), BMC/out-of-band tools (outside this API) |
 | Owning crates | `crates/nv-stx-mgmt-api/` (route registry, operation IDs, resource envelope, error codes, warnings, pagination and idempotency types, discovery/readiness/footprint schemas, package/upload/upgrade/enrollment/recovery types, PCFG descriptor profile and pure validation engine, product-dispatch bodies of contract family `nv-stx.mgmt-handler.v1`, the complete supervisor-channel (SCC) message set of `schemas/rpc/mgmt/v1/service-control.proto` (§3.21.1; `nv-stx-runtime::supervisor` implements both ends, SEAM-19 §3.7), host-journal payload types, coverage-manifest types, OpenAPI generation; feature `client` = generated HTTP client; feature `dev` = `/dev/v1` types); `services/nv-stx-agent/src/mgmt/` (proposed path; router, listeners, built-in handlers, MGT host-journal payloads, local sockets, dispatcher, agent side of the SCC, read-only development-mode projection, recovery); `tools/nv-stxctl/`. `crates/nv-stx-mgmt-api/` declares `[package.metadata.nv-stx] seams-owned = ["SEAM-17"]` and exposes `pub const SEAM_VERSION: &str = "0.1";` (brief §4). `services/nv-stx-agent` and `tools/nv-stxctl` declare `seams-owned = []` and list "SEAM-17" in `seams-consumed`. Their SEAM-17 enforcement points carry `// SEAM-17 INV-MGT-NN:` comments (SEAM-01 §3.2) |
@@ -611,8 +611,16 @@ sequenceDiagram
   end
 ```
 
-If the journal append fails, nothing is acknowledged and the response is 503 kind `resource_exhausted`
-(`MGT_LOCAL_PERSIST_FAILED`); read-only diagnosis stays available [ARCH] (ADMIN §1.1 L36; MVP §3 L206). An administrator is never told a
+If the journal append fails, nothing is acknowledged; read-only diagnosis stays available [ARCH] (ADMIN §1.1 L36;
+MVP §3 L206). (0.15) Which error depends on whether the batch can have reached the file [PROPOSED] (SEAM-20
+INV-ERR-13; nv-stx ruling, 4 November 2026):
+- refused before the batch's first `write()` (state budget refused, journal `ReadOnly` or damaged, journal not
+  openable): 503 kind `resource_exhausted` (`MGT_LOCAL_PERSIST_FAILED`, effect `none`);
+- the `write()` or `fdatasync()` itself failed: the batch may or may not be durable, so the response is SEAM-20
+  `ERR_OUTCOME_UNKNOWN` (kind `outcome_unknown`, effect `unknown`, retry `reconcile`) with a
+  `ReconcileRef::Operation`, and the restart replay decides the outcome. The store stays refused until that replay.
+
+An administrator is never told a
 committed action was rolled back because the client cancelled [ARCH] (ADMIN §3 L101).
 
 ### 3.7 Long-running operations
@@ -740,7 +748,7 @@ proposes names and meanings, SEAM-20 approves kind, retry and effect; ordinals a
 
 | Ordinal | Code | Kind | HTTP | Retry | Meaning | Source |
 |---|---|---|---|---|---|---|
-| 1 | `MGT_LOCAL_PERSIST_FAILED` | `resource_exhausted` | 503 | `after_change` | The host journal cannot durably record the mutation or its audit record (I/O error, journal `ReadOnly`, state budget full); nothing acknowledged | [ARCH] (ADMIN §1.1 L36; MVP §3 L206) |
+| 1 | `MGT_LOCAL_PERSIST_FAILED` | `resource_exhausted` | 503 | `after_change` | The host journal refused the batch holding the mutation or its audit record before writing it (journal `ReadOnly` or damaged, state budget full, journal not openable); nothing written, nothing acknowledged. (0.15) A failed `write()` or `fdatasync()` is SEAM-20 `ERR_OUTCOME_UNKNOWN` instead (§3.6) | [ARCH] (ADMIN §1.1 L36; MVP §3 L206) |
 | 2 | `MGT_MODE_ENTRY_REJECTED` | `state_conflict` | 409 | `after_change` | Development entry preconditions unmet; `params.reasons[]` names each failed check (§3.18.2); nothing discarded or migrated | [ARCH] (PDE §3 L58; MVP §3 L252) |
 | 3 | `MGT_FIELD_INVALID` | `validation_failed` | 422 | `no` | One or more fields failed schema or semantic validation; details in `field_errors[]` | [ARCH] (PCFG §4 L93) |
 | 4 | `MGT_FIELD_NOT_INTEGER` | `validation_failed` | 422 | `no` | Field-error code: a fraction or non-integer token for an `integer` field | [ARCH] (PCFG §2 L29) |
@@ -1136,7 +1144,7 @@ column are copied here unchanged; a disagreement about an owner goes through SEA
 | `TrustAnchor` | `0x8011` `TrustPolicy` | yes | DEP | Package-trust roots, console expected-trust, revocation lists with generation | yes |
 | `LocalAccount` | `0x8060` `LocalAccountVerifier` | yes | AUZ (SEAM-14) | Username, password verifier (qualified KDF output), roles at node authority, state, credential generation | verifier: replaced, never logged |
 | `Session` | `0x0061` `SessionRevocation` | no | AUZ (SEAM-14) | Token hashes, principal, issuer, audience, expiries, generation; revocations | no (expired ones compacted) |
-| `EnrollmentClaim` (pending, all kinds) | `0x8023` `EnrollmentClaim` | yes | MGT / CON | Kind (code per §3.17.1: 1 `console_pairing`, 2 `transfer`, 3 `reauthorization`, 4 `node_activation`, 5 `cluster_join`), secret hash, expiry, state, consumer identity; for console claims the sealed `device_code`, `request_nonce` and request ID (SEAM-23 §3.4.2), carried as a sub-map whose CDDL SEAM-23 contributes in `host-journal-con.v1.cddl` and which `host-journal-mgt.v1.cddl` references; a consumed `node_activation` or `cluster_join` claim stays here with `state = consumed`, a consumed console claim moves to `0x8020` | consumed claims: yes [ARCH] (DIST §2.1 L51) |
+| `EnrollmentClaim` (pending, all kinds) | `0x8023` `EnrollmentClaim` | yes | MGT / CON | Kind (code per §3.17.1: 1 `console_pairing`, 2 `transfer`, 3 `reauthorization`, 4 `node_activation`, 5 `cluster_join`), secret hash, expiry, state, consumer identity ((0.15) payload v1 below: the `node_activation` body holds claim ID, secret hash and generation, state, consumer, revision and the node realm, and no expiry until payload version 2); for console claims the sealed `device_code`, `request_nonce` and request ID (SEAM-23 §3.4.2), carried as a sub-map whose CDDL SEAM-23 contributes in `host-journal-con.v1.cddl` and which `host-journal-mgt.v1.cddl` references; a consumed `node_activation` or `cluster_join` claim stays here with `state = consumed`, a consumed console claim moves to `0x8020` | consumed claims: yes [ARCH] (DIST §2.1 L51) |
 | Consumed `console_pairing`/`transfer`/`reauthorization` claim | `0x8020` `ConsumedClaim` | yes | CON (SEAM-23 §3.5.1) | Claim ID, kind, consumption binding | yes |
 | `ConsoleBinding` | `0x8021` `ConsoleBinding` | yes | CON (SEAM-23 §3.5.1) | Console identity, binding and credential generations, delegated groups, card ceiling, channel flag, state | revocation history: yes |
 | `ClusterAssociation` | `0x0022` `ClusterAssociation` | no | TOP / CON | `cluster_id`, association generation, cluster authority endpoints | yes |
@@ -1160,6 +1168,39 @@ The batch rule (SEAM-19 adopts it) [PROPOSED; ARCH ordering (ADMIN §3 L100)]: a
 SEAM-19 batch (`batch_start` … `batch_end`) containing the changed records, its `Operation`, its
 `IdempotencyRecord` and its `AuditRecord`, acknowledged after one `fdatasync`; a batch without `batch_end` at
 replay time is discarded as a whole. Group commit may combine batches arriving within 5 ms [PROPOSED].
+
+(0.15) [PROPOSED] **The `0x8023` `EnrollmentClaim` payload, version 1** (`host-journal-mgt.v1.cddl`; WP-D0-05 S4b).
+This seam defines every byte of it: the envelope and the kind-4 `node_activation` body.
+- **Envelope** `enrollment-claim-v1 = {1: kind, 2: body}`. `kind` is the §3.17.1 code, 1..5; any other kind is
+  refused. A kind-4 body must decode as `node-activation-claim-v1`. Bodies of kinds 1, 2, 3 and 5 are well-formed
+  nvstx-dcbor-v1 items that the node-activation reader does not interpret. Their CDDL comes with their slices (the
+  console sub-map from SEAM-23's `host-journal-con.v1.cddl`).
+- **Kind-4 body** `node-activation-claim-v1`:
+
+  | Key | Field | Rule |
+  |---|---|---|
+  | 1 | `claim_id` | 16-byte `EnrollmentClaimId` |
+  | 2 | `secret_hash` | SHA-256 (32 bytes) of the secret's text; never the secret |
+  | 3 | `secret_generation` | uint ≥ 1 |
+  | 4 | `state` | 1 open, 2 consumed |
+  | 5 | `consumed_by` | 16-byte `PrincipalId`, present exactly when the state is consumed |
+  | 6 | `rev` | uint ≥ 1 |
+  | 7 | `realm` | the node realm's 16-byte `RealmId` |
+
+  The node realm is written once, with the claim, and reused at every start, never minted again (SEAM-14 §3.19).
+  There is no expiry field yet: the claim lifetime is open (S4 gate S4-4) and arrives as payload version 2.
+- **Common rules.** Integer keys and `payload_version = 1`; an unknown key or an unknown version is refused.
+- **Codec.** `nv_stx_auth::node::journal`. The crate that owns SEAM-14's `ActivationClaim` implements this seam's
+  bytes, so it consumes SEAM-17 here. Golden vectors come from the independent reference
+  `tools/fixture-ref/auz_host_journal_ref.py`.
+- **Fold.** A reader folds `0x8023` kind-4 records in journal order, and the latest is the claim. These are
+  corruption, never "latest wins", and leave the store refused (`MGT_LOCAL_PERSIST_FAILED` for mutations, never an
+  unclaimed node) [ARCH] (ADMIN §1.1 L36):
+  - a second `claim_id` or a changed `realm`;
+  - a `rev` that does not increase;
+  - `consumed` followed by `open`.
+
+  A consume writes the consumed claim and the first administrator's `0x8060` in one batch.
 
 [PROPOSED] Forbidden content, enforced by a schema lint on `host-journal-mgt.v1.cddl` and on the decoded journal:
 tenant, namespace or bucket records, object names, product local-user records, billing records, secret values or
@@ -3148,7 +3189,8 @@ Management errors are SEAM-20 problem documents (§3.8): clients classify by the
 [ARCH] If the host cannot safely persist a mutation or its audit record it rejects the mutation and keeps
 read-only diagnosis; exhausted state/reserves make affected mutations fail explicitly; reserve capacity for
 diagnosis and recovery (ADMIN §1.1 L36; MVP §3 L204-L206). [PROPOSED] Failures map to kind `resource_exhausted`
-with `detail_code` `MGT_LOCAL_PERSIST_FAILED` (I/O error, SEAM-19 journal state `ReadOnly`, state budget full) or
+with `detail_code` `MGT_LOCAL_PERSIST_FAILED` (refused before the first write: SEAM-19 journal state `ReadOnly`,
+state budget full; (0.15) a failed `write()` or `fdatasync()` is SEAM-20 `ERR_OUTCOME_UNKNOWN`, §3.6) or
 `TEL_AUDIT_RESERVE_FULL` (audit reserve tier reached, SEAM-18 §3.9); recovery, local-only and teardown batches
 use the reserve (SEAM-19 §3.20) so an operator can always remove a broken provider or reduce state.
 
@@ -3524,252 +3566,36 @@ skill `.claude/skills/nv-stx-seam-management-api/SKILL.md` and the router skill 
 
 ## Changelog
 
-- 0.1 (31 October 2026): initial draft for the M0 freeze.
-- 0.1 (31 October 2026, verification pass): corrected citation and tag errors (auth route paths, console
-  authority value, KMS key authority via CP-022, OD-MGT-08 citation, development-entry fencing order, descriptor
-  keyword error code); added node-generation checks, dispatch body framing, cookie/browser-session decision,
-  PCFG field-rule table, provider-display rules, §3.28 coverage of further architecture rules, INV-MGT-47..55,
-  CT-MGT-54..62 and OD-MGT-28..34; made the stage table explicit about what the single fsp01 BF3 (host-exported
-  NVMe-oF data disk, one card, no BF4, no verifier) can and cannot prove. IDs were appended, none renumbered.
-- 0.1 31 October 2026: cross-seam audit fixes (version unchanged, still draft; no ID renumbered). Endpoints use
-  SEAM-12 listener names and IDs (`agent.mgmt`, `agent.mgmt.cluster` requested as 0x0007, `agent.mgmt.local`,
-  `agent.admin.local`, `agent.recovery.local`, `lb.readiness`) with SEAM-19 socket modes; development
-  enable/disable only on `agent.admin.local`; host journal reduced to MGT payloads mapped onto SEAM-19 §3.20 record
-  types (`host-journal-mgt.v1.cddl`; new types `0x8023`, `0x0042`, `0x0043`, `0x8081` requested; revocation floors
-  folded into SEAM-13 `IdentityFloors` 0x8013); the service control channel replaced by management messages on the
-  SEAM-19 supervisor channel (role binds, agent connects; OD-MGT-14 resolved); product dispatch moved to `nvpv/1`
-  family `nv-stx.mgmt-handler.v1` (OD-MGT-02, OD-MGT-29 resolved; `TelemetryExport` role added); development mode
-  is a read-only projection of SEAM-19 `NodeMode` with `development_epoch` everywhere (OD-MGT-10 closed); core
-  upgrade states are SEAM-19 `CoreUpgradeState` keyed by `OperationId`; `artifact_kind` is SEAM-19's enumeration
-  with a per-kind permission table; installation states project SEAM-16 §3.7.2; problem documents, idempotency
-  keys, replay header and exit codes follow SEAM-20 (§3.21, §3.16, §3.26; `MGT_*` codes in `schemas/errors/mgt.v1.toml`;
-  OD-ERR-19 resolved); audit values mapped onto the SEAM-18 envelope; claim kinds `transfer`/`reauthorization`,
-  binding channel and ceiling routes, `credential_expired`, `channel_group`/`x-nv-stx-channel-group` and
-  `--authority` added for SEAM-23; `Warning` gains `change`/`subject`; failpoint naming follows SEAM-05 §3.29;
-  billing, backup, NVIDIA-ownership and inventory-report routes and CLI groups added; ID kinds aligned with SEAM-02
-  (`pu`, `cb`, `nc`, `ds`, `db`); `nv-stx-helper`/`nv-stx-updater` party row added; seam tags follow SEAM-01 §3.2;
-  CT-MGT-63..67 appended.
-- 0.1 | 31 October 2026 | Cross-seam reconciliation: SCC message set, versioning and `service-control.proto` owned
-  here with `instance_token` in `HelloAck`, one `StatusQuery`/`FootprintReport` pair and no `nvrpc/1` (SEAM-19 keeps
-  socket path, direction, peer check, packetization); KMS administration path per SEAM-22 OD-KMS-01 (CP-023 →
-  KMS-card `agent.mgmt` `/v1/system/kms/admin-requests` → SCC, assertion verified by nv-stx-kms, `KMS_NOT_LEADER`
-  retry) with the SEAM-22 §3.19 route set; dispatch bodies use `nvpv/1` `max_body` (256 KiB) and OD-MGT-29 corrected;
-  detail codes `AUZ_LOGIN_FAILED`/`AUZ_TOKEN_INVALID`/`AUZ_TOKEN_EXPIRED`, `ADM_INSUFFICIENT_SHARED_CAPACITY`,
-  `EXT_PROVIDER_MISSING`, `EXT_ABI_INCOMPATIBLE`; `MGT_SESSION_EXPIRED` retired, `MGT_OPERATION_NOT_APPROVABLE`
-  added; feature states per SEAM-20 OD-ERR-11/-17 and quorum `code` exception OD-ERR-18; idempotency retention per
-  OD-ERR-06; namespace versus admin idempotency families and two-step namespace operations (OD-MGT-35);
-  `DevelopmentEpoch` first value 1 as a JSON string; lowercase ID examples; `DevBinding.ttl_ms`; session lifetimes
-  per SEAM-14 OD-AUZ-14; console audience/issuer and OD-MGT-12 closed; `RouteSpec.action` as `ActionSelector` with
-  `mgmt:` + operation names and per-`artifact_kind` groups, config export in `observe`, `page_bounds`; journal rows
-  named and owned as SEAM-19 §3.20; claim-kind codes; `challenge_id` = `LoginTransactionId`; external evidence
-  imported as `dev.os_action.reconciled` audit; `claim_class`; routes added: node `/v1/system/trust`,
-  `/v1/system/service-upgrades`, `POST /v1/system/console-bindings`, operation `/approve` `/reject`,
-  `/network-config/firewall-expectations`, storage inspections, `N/retention-status`,
-  `N/observability/racks/sessions`, expanded `/s3-credentials`, `GET /v1/system/recovery` (OD-MGT-36), OD-BIL-21
-  noted; CLI `core`, `time`, `network`, `storage`, `keys officer receive-share`, local/offline class; upload limits
-  2 GiB and 64 KiB-8 MiB chunks; stale "requested" markers removed (0x0007, `recovery.sock`), OD-MGT-01/-17/-19/-20
-  updated; citation and tag fixes (TiKV/PD row, staging default, INV-MGT-37); service names marked as [PROPOSED]
-  decisions named by the product owner; CT-MGT-68..69 appended.
-- 0.1 | 31 October 2026 | SEAM-16 mirror: §3.2.1 adopts the SEAM-16 §3.19.5 large-body mechanism (`BODY_FOLLOWS` +
-  `nvpv/1` `0x13 DATA` under `CREDIT`, `body_total`, family `body_bound` 1 MiB/4 MiB) and drops the 'no `DATA` frame'
-  text and the interim refusal above `max_body`; OD-MGT-29 Closed (d); §3.8 `incompatible_runtime_abi` drops the
-  target/ABI split-code clause and `artifact_verification_failed` adds `EXT_PACKAGE_REJECTED`; §3.27 and the §11
-  SEAM-16 row updated.
-- 0.1 (31 October 2026, cross-seam adjudication with SEAM-14 OD-AUZ-09 and SEAM-24): §3.2 states the operation-name
-  spelling (underscores for hyphenated path segments, no path parameters, verb last, never a hyphen); §3.20 Backup and
-  restore row lists its operation names (`namespaces.backup_policies.*`, `namespaces.backups.*`,
-  `namespaces.restores.*` including `reconcile_protection` and `fence_evidence`, `namespaces.imports.*`).
-- 0.1 | 31 October 2026 | SCC drain and platform messages: `Drain` gains `kind` (`Upgrade`, `Maintenance`, `ScaleIn`,
-  `ModeChange`, `Enforcement`) and `stage` (`StopAdmissions`, `Full`); `DrainProgress` gains `state` (`Draining`,
-  `Drained`), `dma_fenced` and `unresolved` under the `StopReady` never-empty-claimed rule, serving SEAM-26 §3.17
-  phases 2 and 4; the SEAM-26 §3.6 platform additions (`OwnershipView`, `OwnershipRelease`, `AdviceSetUpdate`,
-  `ClockQualityBatch`, `ProposalRevalidate`, `ProposalExecute`, `ProposalOutcome`) are listed in §3.21.1; CT-MGT-64
-  extended; no ID renumbered.
-- 0.1 (31 October 2026, ArtifactDigest text form): inventory `artifact_digest` is written `sha256:<64 lowercase hex>`,
-  as in SEAM-19 §3.14.
-- 0.1 | 31 October 2026 | Round-1 adjudication (no ID renumbered): product dispatch to the statically linked
-  CP-018/CP-019 (nv-stx-storage) and CP-021 (nv-stx-lb) is carried by the new SCC management additions
-  `ProductDispatch`/`ProductDispatchResult`. These carry fragmented `dispatch.proto` bytes, advertised as
-  `HelloAck.capabilities` `mgmt-handler.v1:<role>` (§3.2.1, §3.21.1, §5). SEAM-14 cluster evaluation uses the
-  host-internal operation `internal.auz.evaluate`. Provider processes keep `nvpv/1`. OD-MGT-19 is extended to
-  cross-card reach (default: relay over the data card's `agent.mgmt` and SCC; card-local until decided). CT-MGT-64 is
-  extended.
-- 0.1 | 31 October 2026 | Console registration reconciled with SEAM-23. `console_pairing` claims are created only by
-  `POST /v1/system/console-bindings` (SEAM-23 §3.4.1 and §3.23 now cite §3.17.2). `expected_trust` is glossed as the
-  SEAM-23 `console-pin` (trust reference plus optional SPKI pin), and `channel_enabled` defaults to true. The §3.17.3
-  sequence carries `channel_enabled`, `Idempotency-Key`, the full flag set and the record numbers.
-  `ConsoleBindingView` fields unknown while `pending` are `Option`.
-- 0.1 | 31 October 2026 | Cross-seam convergence round 1: SEAM-16 large-body mirror (OD-MGT-29 closed (d)) and §3.8
-  package-verification codes; operation-name spelling and backup/restore operation names (SEAM-14 OD-AUZ-09, SEAM-24);
-  `provider-mgmt/<cp>/mgmt.sock` (SEAM-12 0x0063) for handlers hosted by a data service (§3.2.1, §3.20, §11); SCC
-  `Drain`/`DrainProgress` fields and SEAM-26 platform additions; SCC `ProductDispatch` pair for CP-018/CP-019/CP-021
-  and OD-MGT-19 cross-card reach; console registration per SEAM-23; `artifact_digest` text form; `ADM_PREAUTH_BUDGET`
-  for pre-authentication budget exhaustion (§3.8); CP-023 `svc` leaf `plugin-worker/q/cp-023` and SEAM-12 E-23 for the
-  KMS hop (§3.21.3, §11, OD-MGT-08). No ID renumbered.
-- 0.1 | 31 October 2026 | Cross-seam convergence round 2 (`console_pairing` consume effect): the §3.17.1 claim-kind
-  row for code 1 now says that redeem moves the pending `ConsoleBinding` `0x8021` (journaled with its
-  `console_pairing` `EnrollmentClaim` `0x8023` by `POST /v1/system/console-bindings`, §3.17.2) to `active`, in one
-  batch with `ConsumedClaim` `0x8020`, the `IdentityFloors` `0x8013` update and audit. This matches §3.17.2, §3.17.3
-  and SEAM-23 §3.4.1, §3.5.1 and §3.5.2. The row no longer says that redeem creates the binding. No OD added, changed
-  or closed; no ID renumbered.
-- 31 October 2026: operator decisions D1-D23 recorded; OD-MGT-30 closed at (a), one process for `nv-stx-agent` and
-  its built-in management host, interpretation, MVP text unchanged (operator decision, 31 October 2026 (D16); same
-  decision as SEAM-19 OD-DEP-18), with the header services row and the §11 SEAM-19 row citing the closure; §9 M0 row
-  amended to the M0 plan's reading: the zero-plugin host is built by DEV-0 and proven by M0 on the DEV-0 increment
-  (WP-D0-12; WP-M0-20 task 1) (operator decision, 31 October 2026 (D17)). Version stays 0.1 (pre-freeze draft); no
-  M0 §11 recommendation is routed to this seam; no ID added, renumbered or removed.
-- 0.2 (1 November 2026): ripple of SEAM-19 0.2 (the on-card debugger is GDB via the channel; operator answer,
-  1 November 2026, DEV-1 OQ-D1-05). §3.18.4: `dev.processes.attach` queues SEAM-19 `LaunchDebugger`; it opens a
-  SEAM-23 §3.9.2 `REQUEST` stream on which `gdbserver` stdio travels as `DATA` frames under `WINDOW_UPDATE` (no new
-  frame kind; OD-MGT-32 (a)); `detach`, grant expiry, a mode/epoch change or channel loss ends the stream and issues
-  `StopDebugger`; the grant, not the `DevBinding` TTL, bounds the stream; the stdio relay is stream-scoped, binds no
-  socket and holds no credential, so it is not a resident debug relay (INV-CON-38); audit before acknowledgement with
-  the existing `dev.debug.attached`/`detached` kinds; `attach` needs the `Attach` capability; the live-core-stepping
-  paragraph names GDB `gdbserver` from the same `debug-tool` artifact. SEAM-17 owner review (nv-stx3, #22) R1-R3
-  applied. No ID added, renumbered or retired; no route changed.
-- 0.3 (1 November 2026, lane nv-stx3, from the WP-M0-14 Gate A/B default record R-1; rebased onto the 0.2 above):
-  OD-MGT-27's recommended default changes from (a) to (b). `/v1/health` now needs a session (§3.11 table row and a new §3.11 rule for the window
-  before any local account exists), because MVP §3 L185 keeps TLS and authentication on a private management
-  interface and MVP §18 L1282 needs only an answering health endpoint. CT-MGT-70 is appended (both halves); a §14
-  trace row is added. OD-MGT-27 stays open (WP-M0-07 records it). No ID renumbered or removed. `seam-catalogue.toml`
-  and the `nv-stx-mgmt-api` `SEAM_VERSION` constant move to 0.3 with this version; no schema file of SEAM-17 exists yet.
-- 0.3 (1 November 2026, D25-D29 sweep, lane nv-stx as doc owner): the DMS qualification row names the D26 pin (DOCA
-  3.5.0098); session lifetimes and the 30-minute measurement windows are unchanged; version unchanged (editorial, no
-  contract change).
-- 0.4 (1 November 2026, WP-M0-07 Gate A pass, lane nv-stx; M0 stage plan Gate A table, D20): OD-MGT-01, -03, -04,
-  -05, -06, -07, -09, -13, -16, -17, -18, -20, -21, -25, -27 ((b), as since 0.2), -31, -32 and -33 closed at their
-  recorded defaults, each row keeping its default text as the record. The conditions in lane nv-stx3's note are met
-  or carried: SEAM-02 has retired `ug` 0x001C (OD-MGT-18); `DevBinding` already uses SEAM-23's relative `ttl_ms`
-  (OD-MGT-32); `num-bigint` adoption passes SEAM-01's dependency policy in the PR that adds it (OD-MGT-25); SEAM-01
-  registers `dev-failpoints` when it is first implemented (OD-MGT-21). Partner rows carrying the same answers close in
-  their own passes: SEAM-23 OD-CON-05, -06, -18 and -21 and SEAM-13 OD-ID-11 (WP-M0-08), SEAM-12 OD-NET-05 and
-  SEAM-14 OD-AUZ-14 (WP-M0-07), and the SEAM-19 pointers OD-DEP-24 and -25. OD-MGT-10 and -12 (closed in draft) are
-  confirmed and OD-MGT-30 (closed, D16) is recorded, with their rows unchanged. No route, type, code, invariant or
-  test changed.
-- 0.5 (1 November 2026, lane nv-stx2, WP-M0-03 Gate A inputs; nv-stx owner review): §3.18.5's mapping of COV's
-  `valid / failed / NO DATA` (COV §2 L62) counted `HarnessFailure` as *failed*, which is SEAM-01 OD-WS-17's rejected
-  option (c) and contradicts MVP §18 L1289. It now maps `HarnessFailure` with `NoData` to NO DATA, never *failed*;
-  `D/runs` still reports the two separately (PDE §6 L133), as SEAM-01 0.12 closes OD-WS-17 in draft at (a), the
-  decision this seam co-decides (`D/runs`). `RunOutcome` and every route, code, invariant and test are unchanged.
-- 0.5 (1 November 2026, SEAM-20 0.5 sync, lane nv-stx4 for the doc owner lane nv-stx): the §3.24.3 reference copy of
-  the exit table follows SEAM-20 0.5. Row 12 now reads "`outcome_unknown`; any kind with `effect = unknown`", and row 13
-  names its three kinds. SEAM-20 is normative and this seam adds no codes, so the version is unchanged (editorial, no
-  contract change).
-- 0.6 (2 November 2026, D35 contract PR (a), lane nv-stx as doc owner): the `generic-host` deployment profile
-  (operator directive D35; XO decisions D35.1, D35.3, D35.4 and D35.5 of 2 November 2026; D35.2 pending with the
-  operator). New §3.29 "Deployment profiles (D35)" cites MVP §24 and SEAM-19 §3.28. The signed core-only package
-  becomes one per (profile, architecture), and SEAM-19 §3.28.2 refuses an install of the other profile. Card PDK
-  evidence is unchanged, and PDK use on a generic host is generic-host evidence only. Routes stay keyed by `node_id`,
-  the agent/console split is unchanged, and `/accelerators` reports none on a generic host. Same-line `bluefield`
-  markers are on four §3.28 rows (the core-only package, replacement enrollment, the PDK target and `nv-stx-plugin
-  dev`). No ID added. No BlueField rule is relaxed. The rules tagged "D35 item 2" (per-profile packages and the
-  install refusal, the `generic` transport-profile gate behind OD-TR-19, the repro-bundle fields) are not
-  implemented yet.
-- 0.7 (2 November 2026, lane nv-stx as owner; the XO's queue item (2); MASTER_PLAN S0.7 and the §2 D35 track):
-  - **The OD-TR-19 configuration-time refusal** (SEAM-09 OD-TR-19 (a); XO ruling R-J, which makes it a hard
-    precondition of SEAM-09's `generic` profile). It is a new paragraph after the §3.20 table, "Transport profiles".
-    - Both edges call SEAM-09 0.4's `check_profile_config`: setting a profile on `S/transport-profiles`, and
-      admitting or enabling a `RemoteBulkTransport` provider through `/v1/system/plugin-installations`.
-    - The facts come from authority state: the node's one deployment profile (SEAM-19 INV-DEP-58) and its
-      installation state. Unavailable facts fail closed with `MGT_VALIDATION_UNAVAILABLE`.
-    - Each edge is one atomic read, check and commit against the node configuration revision, so a concurrent
-      change gets `revision_conflict`. A multi-node change is all or nothing.
-    - SEAM-09's per-request `ProfileBypassesRdma` stays as defence in depth.
-  - **The §6.1 MGT codes** append ordinals 16-18: `MGT_TRANSPORT_PROFILE_NOT_FOR_NODE` and
-    `MGT_TRANSPORT_PROFILE_BYPASSES_RDMA` (field-error codes, `validation_failed`, 422) and
-    `MGT_TRANSPORT_PROFILE_CONFLICT` (`state_conflict`, 409). SEAM-20 0.8 classifies them in its §3.6 MGT table.
-  - **§3.29.** The `S/transport-profiles` row points at the new paragraph. `generic` stays unconfigurable until the
-    M1 route code implements the call site.
-  - **§3.16.2: the packed form of the release descriptor** (owner ruling of 2 November 2026 on nv-stx4's
-    WP-D1-06 task 4 Q5). The descriptor packed in an artifact omits `release_id` and `artifact_digest`, which are
-    circular with the artifact digest, and its `package_id` must equal the manifest's. The registered form takes all
-    three from the verified release.
-  - **§3.20 NVIDIA-integrations row.** It records OD-NVP-03 as closed in draft at (a) by SEAM-26 0.4 (#265,
-    merged), which I confirmed as owner on #265. The routes were already registered here.
-  - **Out of scope.**
-    - The OD-TR-19 row state in SEAM-09 §12 and the schedule is SEAM-09's owner's.
-    - The route code and `schemas/errors/mgt.v1.toml` come with the first code that raises MGT codes.
-  - No INV, CT or OD is added, renumbered or retired. Existing ordinals are unchanged. `nv-stx-mgmt-api`
-    `SEAM_VERSION` moves to 0.7.
-- 0.8 (2 November 2026, lane nv-stx3, WP-D0-06 slice 1, MASTER_PLAN §5 S1.6; reviewer nv-stx as seam owner): the §3.4
-  `ResourceMeta` member types are defined. nv-stx4's WP-D1-03 `UpgradeView` (§3.15) embeds `ResourceMeta` and
-  `Problem` and was blocked on the four gaps.
-  - **Defined:** `ResourceKind` (a validated `String` newtype that replaces the sketch's `&'static str`, which could
-    not deserialize), `ParentRef`, `AuthorityScopeWire`, `Rfc3339Millis` (exactly `YYYY-MM-DDTHH:MM:SS.sssZ`), `Link`
-    (`rel` grammar and a same-authority absolute-path `href`) and `Revision`.
-  - **`revision` on the wire is a decimal string**, not a JSON number, following SEAM-02's generation text form
-    (§3.16, INV-DM-22). The Rust value is still a `u64` of at least 1, and the ETag is unchanged (`"r<revision>"`).
-    There is no code or fixture yet that used the number form.
-  - **Tolerant read** for response types restates the §5 "Response schemas" row at the type level: unknown members
-    are ignored on read and never emitted.
-  - `Problem` in `Convergence` is the SEAM-20 §3.21 model, which SEAM-20 §3.1 places in `nv-stx-errors`
-    (`map/problem.rs`). `nv-stx-mgmt-api` re-exports it, so there is no second definition and no SEAM-20 change.
-    `nv-stx-mgmt-api` gains its edge to `nv-stx-errors` (L1 to L0) and lists SEAM-20 in `seams-consumed`.
-  - **Not in this slice:** `Convergence`, `ExecutorStatus`, the `problem.v1.schema.json` file and the management
-    OpenAPI components. They come with the first route code.
-  - No INV, CT or OD is added, renumbered or retired. `nv-stx-mgmt-api` `SEAM_VERSION` moves to 0.8.
-- 0.9 (2 November 2026, lane nv-stx4, WP-D1-03 task 2 slice 3a; nv-stx owner rulings D-A and D-B of 2 November 2026;
-  drafted as 0.8 and renumbered after #355 took 0.8):
-  - **§3.15 request and check JSON.** The `UpgradePlanRequest` sketch's `drain` and `PlanCheck` comments become
-    normative JSON.
-    - `drain` is internally tagged, `required` with `deadline_s ≥ 1` or `not_required`.
-    - A `PlanCheck` has an append-only `name` (clients tolerate unknown names), a closed `result` and an optional
-      `detail` of at most 1024 bytes with no secret.
-    - Unknown fields are refused.
-  - **Types.** `artifact_kind` is SEAM-02 §3.7c's `ArtifactKind` (new in SEAM-02 0.15, the §3.7b precedent).
-    `staged_artifact_digest` is SEAM-02 §3.7b's `ArtifactDigest`, in place of the sketch's `Sha256Digest`: the staged
-    artifact's identity is SEAM-19's `artifact_digest`. `expected_config_generation` is `ConfigGeneration`.
-  - **Generation JSON form.** The three expected values travel as decimal strings (INV-DM-22). SEAM-19's
-    `core_generation` counter is carried the same way, as canonical decimal. This is nv-stx4's reading of INV-DM-22 and
-    the D-B rulings did not cover it, so it is flagged for the owner's review in the PR.
-  - **Added:** CT-MGT-71. No INV or OD is added, renumbered or retired.
-  - **Code.** `nv-stx-mgmt-api` gains an L0 edge to `nv-stx-types` (feature `serde`), and its `upgrade` module gains
-    `UpgradePlanRequest`, `DrainPolicy` and `PlanCheck`. `SEAM_VERSION` moves to 0.9. `UpgradeView` follows in
-    slice 3b, now that WP-D0-06's `ResourceMeta`/`Problem` are on main.
-- 0.10 (2 November 2026, lane nv-stx4, WP-D1-03 task 2 slice 3b; nv-stx owner rulings Q1-Q4 of 2 November 2026):
-  - **§3.4.** A new rule: `ResourceMeta` is flattened into every resource object. A resource schema never declares a
-    member named like a `ResourceMeta` member; a collision is a schema error.
-  - **§3.15 view rules.**
-    - `meta.kind = "core_upgrade"`, `meta.id` = `upgrade_id`, and `lifecycle_state` = `state`.
-    - `unsafe_boundary_passed` follows `state`, and the request is `core`.
-    - `failure` appears in exactly the two failed states and `activation_uncertain`. In `activation_uncertain` it is
-      `outcome_unknown`, `effect: unknown`, reconciled by the operation.
-    - The three digests are `ArtifactDigest`.
-  - **Added:** CT-MGT-72. No INV or OD is added, renumbered or retired.
-  - **Code.** `nv-stx-mgmt-api::upgrade` gains `UpgradeView` (with `ResourceMeta` flattened), `CORE_UPGRADE_KIND`,
-    `ViewInconsistent` and `UpgradeView::check()`. `SEAM_VERSION` moves to 0.10.
-- 0.11 (2 November 2026, lane nv-stx4, WP-D1-03 task 2 slice 4a; nv-stx's follow-up from the #428 review):
-  - **§3.15:** an `activation_uncertain` failure must have the `code` `outcome_unknown`. Another kind with
-    `effect: "unknown"`, such as `internal`, is not this outcome. The bullet already named the kind; 0.10's
-    `check()` did not enforce it.
-  - **CT-MGT-72:** the DENY list adds an `activation_uncertain` whose problem has `effect: unknown` and a code other
-    than `outcome_unknown`. No INV, CT or OD is added, renumbered or retired.
-  - **Code:** `UpgradeView::check()` compares the code with SEAM-20's generated
-    `ErrorKind::OutcomeUnknown.public_code()`. `SEAM_VERSION` moves to 0.11.
-- 0.12 (2 November 2026, lane nv-stx4, WP-D1-03 task 2 slice 4b; nv-stx owner rulings Q1-Q8 of 2 November 2026):
-  - **§3.15, plan-check evaluation.** The six checks partition SEAM-19 §3.15 steps 1-14 exactly; the table is
-    marked `plan-check-partition`. Each check carries an extra rule:
-    - `artifact_kind` for `target_identity`;
-    - the three expected values for `generations`;
-    - the epoch for a development acceptance under `signature_policy`;
-    - running data roles against `not_required` for `drain`.
-  - **Evaluation:** per-step outcomes (pass, fail with its code, not run), with a not-run step failing closed. The
-    persisted mode only.
-  - **What a fail does:** a failing check refuses POST, and a newly failing one at `/start` means
-    `failed_before_boundary`. The problem member carrying the checks at POST is left to the route.
-  - **Added:** CT-MGT-73. No INV or OD is added, renumbered or retired. SEAM-19 §3.15 is cited, unchanged.
-  - **Code:** `nv-stx-mgmt-api::upgrade` gains `StepOutcome`, `PlanFacts`, `PLAN_CHECK_STEPS`, `plan_checks()` and
-    `plan_passes()`. `SEAM_VERSION` moves to 0.12.
-- 0.13, 3 November 2026 (lane nv-stx4, WP-D1-03 task 4; with SEAM-19 0.25 in the same PR; renumbered at merge in
-  merge order):
-  - **Why:** §3.15 said "reconciled by stable ID and loaded digest", and nothing defined the rule.
-  - **§3.15:** a "Reconciliation after a restart" paragraph names `upgrade::reconcile` and SEAM-19 §3.18.2's table.
-  - **Added:** CT-MGT-74. No INV or OD is added, renumbered or retired.
-  - **Code:** `nv-stx-mgmt-api::upgrade` gains `Loaded`, `Gate`, `ReconcileInputs`, `Reconciliation`, `reconcile()`
-    and the three DEP code constants. `SEAM_VERSION` moves to 0.13.
-- 0.14, 3 November 2026 (lane nv-stx4, WP-D1-03 task 5; with SEAM-19 0.26 in the same PR; stacked on 0.13,
-  renumbered at merge in merge order):
-  - **Why:** nv-stx's #492 review required that the `committing` gate survive an agent restart.
-  - **§3.15:** the reconciliation paragraph names `upgrade::committing_gate` and SEAM-19 §3.18.2's gate rule.
-  - **Added:** CT-MGT-75. No INV or OD is added, renumbered or retired.
-  - **Code:** `nv-stx-mgmt-api::upgrade` gains `committing_gate()`. `SEAM_VERSION` moves to 0.14.
+<!-- nv-stx:seam-changelog begin (generated: add a fragment under PLANS/architecture/seams/changelog/SEAM-17/, then the train's stamp PR runs `cargo xtask seam-stamp`; never edit this block) -->
+| Version | Date | Change |
+|---|---|---|
+| 0.1 | 31 October 2026 | initial draft for the M0 freeze. |
+| 0.1 | 31 October 2026 | (verification pass): corrected citation and tag errors (auth route paths, console authority value, KMS key authority via CP-022, OD-MGT-08 citation, development-entry fencing order, descriptor keyword error code); added node-generation checks, dispatch body framing, cookie/browser-session decision, PCFG field-rule table, provider-display rules, §3.28 coverage of further architecture rules, INV-MGT-47..55, CT-MGT-54..62 and OD-MGT-28..34; made the stage table explicit about what the single fsp01 BF3 (host-exported NVMe-oF data disk, one card, no BF4, no verifier) can and cannot prove. IDs were appended, none renumbered. |
+| 0.1 | 31 October 2026 | cross-seam audit fixes (version unchanged, still draft; no ID renumbered). Endpoints use SEAM-12 listener names and IDs (`agent.mgmt`, `agent.mgmt.cluster` requested as 0x0007, `agent.mgmt.local`, `agent.admin.local`, `agent.recovery.local`, `lb.readiness`) with SEAM-19 socket modes; development enable/disable only on `agent.admin.local`; host journal reduced to MGT payloads mapped onto SEAM-19 §3.20 record types (`host-journal-mgt.v1.cddl`; new types `0x8023`, `0x0042`, `0x0043`, `0x8081` requested; revocation floors folded into SEAM-13 `IdentityFloors` 0x8013); the service control channel replaced by management messages on the SEAM-19 supervisor channel (role binds, agent connects; OD-MGT-14 resolved); product dispatch moved to `nvpv/1` family `nv-stx.mgmt-handler.v1` (OD-MGT-02, OD-MGT-29 resolved; `TelemetryExport` role added); development mode is a read-only projection of SEAM-19 `NodeMode` with `development_epoch` everywhere (OD-MGT-10 closed); core upgrade states are SEAM-19 `CoreUpgradeState` keyed by `OperationId`; `artifact_kind` is SEAM-19's enumeration with a per-kind permission table; installation states project SEAM-16 §3.7.2; problem documents, idempotency keys, replay header and exit codes follow SEAM-20 (§3.21, §3.16, §3.26; `MGT_*` codes in `schemas/errors/mgt.v1.toml`; OD-ERR-19 resolved); audit values mapped onto the SEAM-18 envelope; claim kinds `transfer`/`reauthorization`, binding channel and ceiling routes, `credential_expired`, `channel_group`/`x-nv-stx-channel-group` and `--authority` added for SEAM-23; `Warning` gains `change`/`subject`; failpoint naming follows SEAM-05 §3.29; billing, backup, NVIDIA-ownership and inventory-report routes and CLI groups added; ID kinds aligned with SEAM-02 (`pu`, `cb`, `nc`, `ds`, `db`); `nv-stx-helper`/`nv-stx-updater` party row added; seam tags follow SEAM-01 §3.2; CT-MGT-63..67 appended. |
+| 0.1 | 31 October 2026 | Cross-seam reconciliation: SCC message set, versioning and `service-control.proto` owned here with `instance_token` in `HelloAck`, one `StatusQuery`/`FootprintReport` pair and no `nvrpc/1` (SEAM-19 keeps socket path, direction, peer check, packetization); KMS administration path per SEAM-22 OD-KMS-01 (CP-023 → KMS-card `agent.mgmt` `/v1/system/kms/admin-requests` → SCC, assertion verified by nv-stx-kms, `KMS_NOT_LEADER` retry) with the SEAM-22 §3.19 route set; dispatch bodies use `nvpv/1` `max_body` (256 KiB) and OD-MGT-29 corrected; detail codes `AUZ_LOGIN_FAILED`/`AUZ_TOKEN_INVALID`/`AUZ_TOKEN_EXPIRED`, `ADM_INSUFFICIENT_SHARED_CAPACITY`, `EXT_PROVIDER_MISSING`, `EXT_ABI_INCOMPATIBLE`; `MGT_SESSION_EXPIRED` retired, `MGT_OPERATION_NOT_APPROVABLE` added; feature states per SEAM-20 OD-ERR-11/-17 and quorum `code` exception OD-ERR-18; idempotency retention per OD-ERR-06; namespace versus admin idempotency families and two-step namespace operations (OD-MGT-35); `DevelopmentEpoch` first value 1 as a JSON string; lowercase ID examples; `DevBinding.ttl_ms`; session lifetimes per SEAM-14 OD-AUZ-14; console audience/issuer and OD-MGT-12 closed; `RouteSpec.action` as `ActionSelector` with `mgmt:` + operation names and per-`artifact_kind` groups, config export in `observe`, `page_bounds`; journal rows named and owned as SEAM-19 §3.20; claim-kind codes; `challenge_id` = `LoginTransactionId`; external evidence imported as `dev.os_action.reconciled` audit; `claim_class`; routes added: node `/v1/system/trust`, `/v1/system/service-upgrades`, `POST /v1/system/console-bindings`, operation `/approve` `/reject`, `/network-config/firewall-expectations`, storage inspections, `N/retention-status`, `N/observability/racks/sessions`, expanded `/s3-credentials`, `GET /v1/system/recovery` (OD-MGT-36), OD-BIL-21 noted; CLI `core`, `time`, `network`, `storage`, `keys officer receive-share`, local/offline class; upload limits 2 GiB and 64 KiB-8 MiB chunks; stale "requested" markers removed (0x0007, `recovery.sock`), OD-MGT-01/-17/-19/-20 updated; citation and tag fixes (TiKV/PD row, staging default, INV-MGT-37); service names marked as [PROPOSED] decisions named by the product owner; CT-MGT-68..69 appended. |
+| 0.1 | 31 October 2026 | SEAM-16 mirror: §3.2.1 adopts the SEAM-16 §3.19.5 large-body mechanism (`BODY_FOLLOWS` + `nvpv/1` `0x13 DATA` under `CREDIT`, `body_total`, family `body_bound` 1 MiB/4 MiB) and drops the 'no `DATA` frame' text and the interim refusal above `max_body`; OD-MGT-29 Closed (d); §3.8 `incompatible_runtime_abi` drops the target/ABI split-code clause and `artifact_verification_failed` adds `EXT_PACKAGE_REJECTED`; §3.27 and the §11 SEAM-16 row updated. |
+| 0.1 | 31 October 2026 | (cross-seam adjudication with SEAM-14 OD-AUZ-09 and SEAM-24): §3.2 states the operation-name spelling (underscores for hyphenated path segments, no path parameters, verb last, never a hyphen); §3.20 Backup and restore row lists its operation names (`namespaces.backup_policies.*`, `namespaces.backups.*`, `namespaces.restores.*` including `reconcile_protection` and `fence_evidence`, `namespaces.imports.*`). |
+| 0.1 | 31 October 2026 | SCC drain and platform messages: `Drain` gains `kind` (`Upgrade`, `Maintenance`, `ScaleIn`, `ModeChange`, `Enforcement`) and `stage` (`StopAdmissions`, `Full`); `DrainProgress` gains `state` (`Draining`, `Drained`), `dma_fenced` and `unresolved` under the `StopReady` never-empty-claimed rule, serving SEAM-26 §3.17 phases 2 and 4; the SEAM-26 §3.6 platform additions (`OwnershipView`, `OwnershipRelease`, `AdviceSetUpdate`, `ClockQualityBatch`, `ProposalRevalidate`, `ProposalExecute`, `ProposalOutcome`) are listed in §3.21.1; CT-MGT-64 extended; no ID renumbered. |
+| 0.1 | 31 October 2026 | (ArtifactDigest text form): inventory `artifact_digest` is written `sha256:<64 lowercase hex>`, as in SEAM-19 §3.14. |
+| 0.1 | 31 October 2026 | Round-1 adjudication (no ID renumbered): product dispatch to the statically linked CP-018/CP-019 (nv-stx-storage) and CP-021 (nv-stx-lb) is carried by the new SCC management additions `ProductDispatch`/`ProductDispatchResult`. These carry fragmented `dispatch.proto` bytes, advertised as `HelloAck.capabilities` `mgmt-handler.v1:<role>` (§3.2.1, §3.21.1, §5). SEAM-14 cluster evaluation uses the host-internal operation `internal.auz.evaluate`. Provider processes keep `nvpv/1`. OD-MGT-19 is extended to cross-card reach (default: relay over the data card's `agent.mgmt` and SCC; card-local until decided). CT-MGT-64 is extended. |
+| 0.1 | 31 October 2026 | Console registration reconciled with SEAM-23. `console_pairing` claims are created only by `POST /v1/system/console-bindings` (SEAM-23 §3.4.1 and §3.23 now cite §3.17.2). `expected_trust` is glossed as the SEAM-23 `console-pin` (trust reference plus optional SPKI pin), and `channel_enabled` defaults to true. The §3.17.3 sequence carries `channel_enabled`, `Idempotency-Key`, the full flag set and the record numbers. `ConsoleBindingView` fields unknown while `pending` are `Option`. |
+| 0.1 | 31 October 2026 | Cross-seam convergence round 1: SEAM-16 large-body mirror (OD-MGT-29 closed (d)) and §3.8 package-verification codes; operation-name spelling and backup/restore operation names (SEAM-14 OD-AUZ-09, SEAM-24); `provider-mgmt/<cp>/mgmt.sock` (SEAM-12 0x0063) for handlers hosted by a data service (§3.2.1, §3.20, §11); SCC `Drain`/`DrainProgress` fields and SEAM-26 platform additions; SCC `ProductDispatch` pair for CP-018/CP-019/CP-021 and OD-MGT-19 cross-card reach; console registration per SEAM-23; `artifact_digest` text form; `ADM_PREAUTH_BUDGET` for pre-authentication budget exhaustion (§3.8); CP-023 `svc` leaf `plugin-worker/q/cp-023` and SEAM-12 E-23 for the KMS hop (§3.21.3, §11, OD-MGT-08). No ID renumbered. |
+| 0.1 | 31 October 2026 | Cross-seam convergence round 2 (`console_pairing` consume effect): the §3.17.1 claim-kind row for code 1 now says that redeem moves the pending `ConsoleBinding` `0x8021` (journaled with its `console_pairing` `EnrollmentClaim` `0x8023` by `POST /v1/system/console-bindings`, §3.17.2) to `active`, in one batch with `ConsumedClaim` `0x8020`, the `IdentityFloors` `0x8013` update and audit. This matches §3.17.2, §3.17.3 and SEAM-23 §3.4.1, §3.5.1 and §3.5.2. The row no longer says that redeem creates the binding. No OD added, changed or closed; no ID renumbered. |
+| 0.1 | 31 October 2026 | operator decisions D1-D23 recorded; OD-MGT-30 closed at (a), one process for `nv-stx-agent` and its built-in management host, interpretation, MVP text unchanged (operator decision, 31 October 2026 (D16); same decision as SEAM-19 OD-DEP-18), with the header services row and the §11 SEAM-19 row citing the closure; §9 M0 row amended to the M0 plan's reading: the zero-plugin host is built by DEV-0 and proven by M0 on the DEV-0 increment (WP-D0-12; WP-M0-20 task 1) (operator decision, 31 October 2026 (D17)). Version stays 0.1 (pre-freeze draft); no M0 §11 recommendation is routed to this seam; no ID added, renumbered or removed. |
+| 0.2 | 1 November 2026 | ripple of SEAM-19 0.2 (the on-card debugger is GDB via the channel; operator answer, 1 November 2026, DEV-1 OQ-D1-05). §3.18.4: `dev.processes.attach` queues SEAM-19 `LaunchDebugger`; it opens a SEAM-23 §3.9.2 `REQUEST` stream on which `gdbserver` stdio travels as `DATA` frames under `WINDOW_UPDATE` (no new frame kind; OD-MGT-32 (a)); `detach`, grant expiry, a mode/epoch change or channel loss ends the stream and issues `StopDebugger`; the grant, not the `DevBinding` TTL, bounds the stream; the stdio relay is stream-scoped, binds no socket and holds no credential, so it is not a resident debug relay (INV-CON-38); audit before acknowledgement with the existing `dev.debug.attached`/`detached` kinds; `attach` needs the `Attach` capability; the live-core-stepping paragraph names GDB `gdbserver` from the same `debug-tool` artifact. SEAM-17 owner review (nv-stx3, #22) R1-R3 applied. No ID added, renumbered or retired; no route changed. |
+| 0.3 | 1 November 2026 | (lane nv-stx3, from the WP-M0-14 Gate A/B default record R-1; rebased onto the 0.2 above): OD-MGT-27's recommended default changes from (a) to (b). `/v1/health` now needs a session (§3.11 table row and a new §3.11 rule for the window before any local account exists), because MVP §3 L185 keeps TLS and authentication on a private management interface and MVP §18 L1282 needs only an answering health endpoint. CT-MGT-70 is appended (both halves); a §14 trace row is added. OD-MGT-27 stays open (WP-M0-07 records it). No ID renumbered or removed. `seam-catalogue.toml` and the `nv-stx-mgmt-api` `SEAM_VERSION` constant move to 0.3 with this version; no schema file of SEAM-17 exists yet. |
+| 0.3 | 1 November 2026 | (D25-D29 sweep, lane nv-stx as doc owner): the DMS qualification row names the D26 pin (DOCA 3.5.0098); session lifetimes and the 30-minute measurement windows are unchanged; version unchanged (editorial, no contract change). |
+| 0.4 | 1 November 2026 | (WP-M0-07 Gate A pass, lane nv-stx; M0 stage plan Gate A table, D20): OD-MGT-01, -03, -04, -05, -06, -07, -09, -13, -16, -17, -18, -20, -21, -25, -27 ((b), as since 0.2), -31, -32 and -33 closed at their recorded defaults, each row keeping its default text as the record. The conditions in lane nv-stx3's note are met or carried: SEAM-02 has retired `ug` 0x001C (OD-MGT-18); `DevBinding` already uses SEAM-23's relative `ttl_ms` (OD-MGT-32); `num-bigint` adoption passes SEAM-01's dependency policy in the PR that adds it (OD-MGT-25); SEAM-01 registers `dev-failpoints` when it is first implemented (OD-MGT-21). Partner rows carrying the same answers close in their own passes: SEAM-23 OD-CON-05, -06, -18 and -21 and SEAM-13 OD-ID-11 (WP-M0-08), SEAM-12 OD-NET-05 and SEAM-14 OD-AUZ-14 (WP-M0-07), and the SEAM-19 pointers OD-DEP-24 and -25. OD-MGT-10 and -12 (closed in draft) are confirmed and OD-MGT-30 (closed, D16) is recorded, with their rows unchanged. No route, type, code, invariant or test changed. |
+| 0.5 | 1 November 2026 | (lane nv-stx2, WP-M0-03 Gate A inputs; nv-stx owner review): §3.18.5's mapping of COV's `valid / failed / NO DATA` (COV §2 L62) counted `HarnessFailure` as *failed*, which is SEAM-01 OD-WS-17's rejected option (c) and contradicts MVP §18 L1289. It now maps `HarnessFailure` with `NoData` to NO DATA, never *failed*; `D/runs` still reports the two separately (PDE §6 L133), as SEAM-01 0.12 closes OD-WS-17 in draft at (a), the decision this seam co-decides (`D/runs`). `RunOutcome` and every route, code, invariant and test are unchanged. |
+| 0.5 | 1 November 2026 | (SEAM-20 0.5 sync, lane nv-stx4 for the doc owner lane nv-stx): the §3.24.3 reference copy of the exit table follows SEAM-20 0.5. Row 12 now reads "`outcome_unknown`; any kind with `effect = unknown`", and row 13 names its three kinds. SEAM-20 is normative and this seam adds no codes, so the version is unchanged (editorial, no contract change). |
+| 0.6 | 2 November 2026 | (D35 contract PR (a), lane nv-stx as doc owner): the `generic-host` deployment profile (operator directive D35; XO decisions D35.1, D35.3, D35.4 and D35.5 of 2 November 2026; D35.2 pending with the operator). New §3.29 "Deployment profiles (D35)" cites MVP §24 and SEAM-19 §3.28. The signed core-only package becomes one per (profile, architecture), and SEAM-19 §3.28.2 refuses an install of the other profile. Card PDK evidence is unchanged, and PDK use on a generic host is generic-host evidence only. Routes stay keyed by `node_id`, the agent/console split is unchanged, and `/accelerators` reports none on a generic host. Same-line `bluefield` markers are on four §3.28 rows (the core-only package, replacement enrollment, the PDK target and `nv-stx-plugin dev`). No ID added. No BlueField rule is relaxed. The rules tagged "D35 item 2" (per-profile packages and the install refusal, the `generic` transport-profile gate behind OD-TR-19, the repro-bundle fields) are not implemented yet. |
+| 0.7 | 2 November 2026 | (lane nv-stx as owner; the XO's queue item (2); MASTER_PLAN S0.7 and the §2 D35 track):<br>- **The OD-TR-19 configuration-time refusal** (SEAM-09 OD-TR-19 (a); XO ruling R-J, which makes it a hard precondition of SEAM-09's `generic` profile). It is a new paragraph after the §3.20 table, "Transport profiles".<br>- Both edges call SEAM-09 0.4's `check_profile_config`: setting a profile on `S/transport-profiles`, and admitting or enabling a `RemoteBulkTransport` provider through `/v1/system/plugin-installations`.<br>- The facts come from authority state: the node's one deployment profile (SEAM-19 INV-DEP-58) and its installation state. Unavailable facts fail closed with `MGT_VALIDATION_UNAVAILABLE`.<br>- Each edge is one atomic read, check and commit against the node configuration revision, so a concurrent change gets `revision_conflict`. A multi-node change is all or nothing.<br>- SEAM-09's per-request `ProfileBypassesRdma` stays as defence in depth.<br>- **The §6.1 MGT codes** append ordinals 16-18: `MGT_TRANSPORT_PROFILE_NOT_FOR_NODE` and `MGT_TRANSPORT_PROFILE_BYPASSES_RDMA` (field-error codes, `validation_failed`, 422) and `MGT_TRANSPORT_PROFILE_CONFLICT` (`state_conflict`, 409). SEAM-20 0.8 classifies them in its §3.6 MGT table.<br>- **§3.29.** The `S/transport-profiles` row points at the new paragraph. `generic` stays unconfigurable until the M1 route code implements the call site.<br>- **§3.16.2: the packed form of the release descriptor** (owner ruling of 2 November 2026 on nv-stx4's WP-D1-06 task 4 Q5). The descriptor packed in an artifact omits `release_id` and `artifact_digest`, which are circular with the artifact digest, and its `package_id` must equal the manifest's. The registered form takes all three from the verified release.<br>- **§3.20 NVIDIA-integrations row.** It records OD-NVP-03 as closed in draft at (a) by SEAM-26 0.4 (#265, merged), which I confirmed as owner on #265. The routes were already registered here.<br>- **Out of scope.**<br>- The OD-TR-19 row state in SEAM-09 §12 and the schedule is SEAM-09's owner's.<br>- The route code and `schemas/errors/mgt.v1.toml` come with the first code that raises MGT codes.<br>- No INV, CT or OD is added, renumbered or retired. Existing ordinals are unchanged. `nv-stx-mgmt-api` `SEAM_VERSION` moves to 0.7. |
+| 0.8 | 2 November 2026 | (lane nv-stx3, WP-D0-06 slice 1, MASTER_PLAN §5 S1.6; reviewer nv-stx as seam owner): the §3.4 `ResourceMeta` member types are defined. nv-stx4's WP-D1-03 `UpgradeView` (§3.15) embeds `ResourceMeta` and `Problem` and was blocked on the four gaps.<br>- **Defined:** `ResourceKind` (a validated `String` newtype that replaces the sketch's `&'static str`, which could not deserialize), `ParentRef`, `AuthorityScopeWire`, `Rfc3339Millis` (exactly `YYYY-MM-DDTHH:MM:SS.sssZ`), `Link` (`rel` grammar and a same-authority absolute-path `href`) and `Revision`.<br>- **`revision` on the wire is a decimal string**, not a JSON number, following SEAM-02's generation text form (§3.16, INV-DM-22). The Rust value is still a `u64` of at least 1, and the ETag is unchanged (`"r<revision>"`). There is no code or fixture yet that used the number form.<br>- **Tolerant read** for response types restates the §5 "Response schemas" row at the type level: unknown members are ignored on read and never emitted.<br>- `Problem` in `Convergence` is the SEAM-20 §3.21 model, which SEAM-20 §3.1 places in `nv-stx-errors` (`map/problem.rs`). `nv-stx-mgmt-api` re-exports it, so there is no second definition and no SEAM-20 change. `nv-stx-mgmt-api` gains its edge to `nv-stx-errors` (L1 to L0) and lists SEAM-20 in `seams-consumed`.<br>- **Not in this slice:** `Convergence`, `ExecutorStatus`, the `problem.v1.schema.json` file and the management OpenAPI components. They come with the first route code.<br>- No INV, CT or OD is added, renumbered or retired. `nv-stx-mgmt-api` `SEAM_VERSION` moves to 0.8. |
+| 0.9 | 2 November 2026 | (lane nv-stx4, WP-D1-03 task 2 slice 3a; nv-stx owner rulings D-A and D-B of 2 November 2026; drafted as 0.8 and renumbered after #355 took 0.8):<br>- **§3.15 request and check JSON.** The `UpgradePlanRequest` sketch's `drain` and `PlanCheck` comments become normative JSON.<br>- `drain` is internally tagged, `required` with `deadline_s ≥ 1` or `not_required`.<br>- A `PlanCheck` has an append-only `name` (clients tolerate unknown names), a closed `result` and an optional `detail` of at most 1024 bytes with no secret.<br>- Unknown fields are refused.<br>- **Types.** `artifact_kind` is SEAM-02 §3.7c's `ArtifactKind` (new in SEAM-02 0.15, the §3.7b precedent). `staged_artifact_digest` is SEAM-02 §3.7b's `ArtifactDigest`, in place of the sketch's `Sha256Digest`: the staged artifact's identity is SEAM-19's `artifact_digest`. `expected_config_generation` is `ConfigGeneration`.<br>- **Generation JSON form.** The three expected values travel as decimal strings (INV-DM-22). SEAM-19's `core_generation` counter is carried the same way, as canonical decimal. This is nv-stx4's reading of INV-DM-22 and the D-B rulings did not cover it, so it is flagged for the owner's review in the PR.<br>- **Added:** CT-MGT-71. No INV or OD is added, renumbered or retired.<br>- **Code.** `nv-stx-mgmt-api` gains an L0 edge to `nv-stx-types` (feature `serde`), and its `upgrade` module gains `UpgradePlanRequest`, `DrainPolicy` and `PlanCheck`. `SEAM_VERSION` moves to 0.9. `UpgradeView` follows in slice 3b, now that WP-D0-06's `ResourceMeta`/`Problem` are on main. |
+| 0.10 | 2 November 2026 | (lane nv-stx4, WP-D1-03 task 2 slice 3b; nv-stx owner rulings Q1-Q4 of 2 November 2026):<br>- **§3.4.** A new rule: `ResourceMeta` is flattened into every resource object. A resource schema never declares a member named like a `ResourceMeta` member; a collision is a schema error.<br>- **§3.15 view rules.**<br>- `meta.kind = "core_upgrade"`, `meta.id` = `upgrade_id`, and `lifecycle_state` = `state`.<br>- `unsafe_boundary_passed` follows `state`, and the request is `core`.<br>- `failure` appears in exactly the two failed states and `activation_uncertain`. In `activation_uncertain` it is `outcome_unknown`, `effect: unknown`, reconciled by the operation.<br>- The three digests are `ArtifactDigest`.<br>- **Added:** CT-MGT-72. No INV or OD is added, renumbered or retired.<br>- **Code.** `nv-stx-mgmt-api::upgrade` gains `UpgradeView` (with `ResourceMeta` flattened), `CORE_UPGRADE_KIND`, `ViewInconsistent` and `UpgradeView::check()`. `SEAM_VERSION` moves to 0.10. |
+| 0.11 | 2 November 2026 | (lane nv-stx4, WP-D1-03 task 2 slice 4a; nv-stx's follow-up from the #428 review):<br>- **§3.15:** an `activation_uncertain` failure must have the `code` `outcome_unknown`. Another kind with `effect: "unknown"`, such as `internal`, is not this outcome. The bullet already named the kind; 0.10's `check()` did not enforce it.<br>- **CT-MGT-72:** the DENY list adds an `activation_uncertain` whose problem has `effect: unknown` and a code other than `outcome_unknown`. No INV, CT or OD is added, renumbered or retired.<br>- **Code:** `UpgradeView::check()` compares the code with SEAM-20's generated `ErrorKind::OutcomeUnknown.public_code()`. `SEAM_VERSION` moves to 0.11. |
+| 0.12 | 2 November 2026 | (lane nv-stx4, WP-D1-03 task 2 slice 4b; nv-stx owner rulings Q1-Q8 of 2 November 2026):<br>- **§3.15, plan-check evaluation.** The six checks partition SEAM-19 §3.15 steps 1-14 exactly; the table is marked `plan-check-partition`. Each check carries an extra rule:<br>- `artifact_kind` for `target_identity`;<br>- the three expected values for `generations`;<br>- the epoch for a development acceptance under `signature_policy`;<br>- running data roles against `not_required` for `drain`.<br>- **Evaluation:** per-step outcomes (pass, fail with its code, not run), with a not-run step failing closed. The persisted mode only.<br>- **What a fail does:** a failing check refuses POST, and a newly failing one at `/start` means `failed_before_boundary`. The problem member carrying the checks at POST is left to the route.<br>- **Added:** CT-MGT-73. No INV or OD is added, renumbered or retired. SEAM-19 §3.15 is cited, unchanged.<br>- **Code:** `nv-stx-mgmt-api::upgrade` gains `StepOutcome`, `PlanFacts`, `PLAN_CHECK_STEPS`, `plan_checks()` and `plan_passes()`. `SEAM_VERSION` moves to 0.12. |
+| 0.13 | 3 November 2026 | (lane nv-stx4, WP-D1-03 task 4; with SEAM-19 0.25 in the same PR; renumbered at merge in merge order):<br>- **Why:** §3.15 said "reconciled by stable ID and loaded digest", and nothing defined the rule.<br>- **§3.15:** a "Reconciliation after a restart" paragraph names `upgrade::reconcile` and SEAM-19 §3.18.2's table.<br>- **Added:** CT-MGT-74. No INV or OD is added, renumbered or retired.<br>- **Code:** `nv-stx-mgmt-api::upgrade` gains `Loaded`, `Gate`, `ReconcileInputs`, `Reconciliation`, `reconcile()` and the three DEP code constants. `SEAM_VERSION` moves to 0.13. |
+| 0.14 | 3 November 2026 | (lane nv-stx4, WP-D1-03 task 5; with SEAM-19 0.26 in the same PR; stacked on 0.13, renumbered at merge in merge order):<br>- **Why:** nv-stx's #492 review required that the `committing` gate survive an agent restart.<br>- **§3.15:** the reconciliation paragraph names `upgrade::committing_gate` and SEAM-19 §3.18.2's gate rule.<br>- **Added:** CT-MGT-75. No INV or OD is added, renumbered or retired.<br>- **Code:** `nv-stx-mgmt-api::upgrade` gains `committing_gate()`. `SEAM_VERSION` moves to 0.14. |
+| 0.15 | 4 November 2026 | (lane nv-stx3, WP-D0-05 S4b; with SEAM-14 0.15 (nv-stx7), on whose PR it stacks; provisional, renumbered at merge in merge order):<br>- **Why:** S4b persists the node activation claim in the host journal, and nothing defined `0x8023`'s bytes. nv-stx ruled on 4 November 2026 that a failed `write()` or `fdatasync()` is an unknown outcome, not "nothing applied".<br>- **§3.13.1:** a new paragraph gives the `0x8023` payload, version 1. It has the envelope `{1: kind, 2: body}` and the kind-4 `node_activation` body (`claim_id`, `secret_hash`, `secret_generation`, `state`, `consumed_by`, `rev`, `realm`). It also names the fold rules that count as corruption, and the codec home, `nv_stx_auth::node::journal`. The owner column is unchanged and still copies SEAM-19.<br>- **New schema:** `schemas/records/mgmt/host-journal-mgt.v1.cddl`.<br>- **Persist failures (§3.6, the §3.8 `MGT_LOCAL_PERSIST_FAILED` row, §3.28):** the code now covers only a batch refused before its first write. A failed `write()` or `fdatasync()` is SEAM-20 `ERR_OUTCOME_UNKNOWN` with a `ReconcileRef::Operation` (SEAM-20 INV-ERR-13). The registered message ("nothing was applied") already says this.<br>- **IDs:** no INV, CT or OD is added, renumbered or retired.<br>- **Code:** `SEAM_VERSION` moves to 0.15. The codec lands in nv-stx-auth, whose `seams-consumed` gains SEAM-17. |
+<!-- nv-stx:seam-changelog end -->

@@ -472,6 +472,25 @@ mod tests {
         assert_eq!(c_string(&raw), "A\u{e9}");
     }
 
+    /// The `version` of one seam in `schemas/workspace/seam-catalogue.toml`, read independently of the crate.
+    fn catalogue_version(seam: &str) -> String {
+        let path = concat!(
+            env!("CARGO_MANIFEST_DIR"),
+            "/../../schemas/workspace/seam-catalogue.toml"
+        );
+        let text = std::fs::read_to_string(path).expect("the seam catalogue");
+        let mut this = false;
+        for l in text.lines().map(str::trim) {
+            if l.starts_with("id ") || l.starts_with("id=") {
+                this = l.ends_with(&format!("\"{seam}\""));
+            }
+            if this && (l.starts_with("version ") || l.starts_with("version=")) {
+                return l.split('"').nth(1).expect("a quoted version").to_owned();
+            }
+        }
+        panic!("{seam} is not in the seam catalogue");
+    }
+
     fn lib(mode: NodeMode, pins: u8) -> Result<Arc<ShimLibrary>, NativeError> {
         ShimLibrary::from_handle(
             ShimHandle::from_table(mock::table()),
@@ -491,7 +510,11 @@ mod tests {
             ))
         );
         let dev_lib = lib(NodeMode::Development, 7).unwrap();
-        assert_eq!(dev_lib.build_info().seam_version, "0.7");
+        // the shim's reported version passes through unchanged; the mock reports the constant, so the constant
+        // itself is held to SEAM-10's catalogue version (a wrong constant fails here and in check-seams), never to
+        // a literal, which every SEAM-01 0.57 stamp would break
+        assert_eq!(dev_lib.build_info().seam_version, crate::SEAM_VERSION);
+        assert_eq!(crate::SEAM_VERSION, catalogue_version("SEAM-10"));
         // Vendor pins must match the admitted manifest.
         assert_eq!(
             lib(NodeMode::Development, 8).err(),

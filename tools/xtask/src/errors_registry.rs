@@ -22,7 +22,7 @@ pub const VERSION: &str = "1";
 pub const OUT_DIR: &str = "crates/nv-stx-errors/src/generated";
 /// Hand-written module file that declares the generated modules and the domain table.
 pub const WIRING: &str = "crates/nv-stx-errors/src/generated.rs";
-const KINDS: &str = "schemas/errors/kinds.v1.toml";
+pub const KINDS: &str = "schemas/errors/kinds.v1.toml";
 
 /// SEAM-20 §3.10 `RetryClass` names, in wire order (1-7).
 pub const RETRY: [&str; 7] = [
@@ -1016,21 +1016,34 @@ pub fn classify(name: &str, text: &str, seam_codes: &[String]) -> Result<bool, S
 
 /// Reads the inputs from the workspace and renders every output (paths relative to `root`).
 pub fn generate(root: &Path) -> Result<Vec<(String, String)>> {
-    let cat = Catalogue::load(root)?;
-    let kinds_text = read(&root.join(KINDS))?;
-    let mut fragments = vec![];
     let dir = root.join("schemas/errors");
-    let mut names: Vec<String> = std::fs::read_dir(&dir)?
+    let names: Vec<String> = std::fs::read_dir(&dir)?
         .filter_map(|e| e.ok())
         .filter(|e| e.path().is_file())
         .filter_map(|e| e.file_name().to_str().map(str::to_owned))
-        .filter(|n| n.ends_with(".v1.toml") && n != "kinds.v1.toml")
+        .collect();
+    generate_with(&|p: &str| read(&root.join(p)), &names)
+}
+
+/// [`generate`] over any view of the tree: `read` maps a repository path to its text and `names` lists
+/// `schemas/errors/` (SEAM-01 0.57: seam-stamp regenerates on its in-memory stamped view, plan-check M2).
+pub fn generate_with(
+    read: &dyn Fn(&str) -> Result<String>,
+    names: &[String],
+) -> Result<Vec<(String, String)>> {
+    let cat = Catalogue::parse(&read(crate::seam_stamp::CATALOGUE)?)?;
+    let kinds_text = read(KINDS)?;
+    let mut fragments = vec![];
+    let mut names: Vec<String> = names
+        .iter()
+        .filter(|n| n.ends_with(".v1.toml") && *n != "kinds.v1.toml")
+        .cloned()
         .collect();
     names.sort();
     let codes: Vec<String> = cat.seam.iter().map(|s| s.code.clone()).collect();
     for n in names {
         let rel = format!("schemas/errors/{n}");
-        let text = read(&root.join(&rel))?;
+        let text = read(&rel)?;
         // Only registry fragments carry `domain`; side files (status mappings) are skipped.
         match classify(&n, &text, &codes) {
             Ok(true) => fragments.push((rel, text)),
@@ -1038,9 +1051,9 @@ pub fn generate(root: &Path) -> Result<Vec<(String, String)>> {
             Err(e) => bail!(e),
         }
     }
-    let wiring = read(&root.join(WIRING)).unwrap_or_default();
-    let approved = parse_approved_http(&read(&root.join(SEAM20_DOC))?)
-        .map_err(|e| anyhow::anyhow!("CT-ERR-01: {e}"))?;
+    let wiring = read(WIRING).unwrap_or_default();
+    let approved =
+        parse_approved_http(&read(SEAM20_DOC)?).map_err(|e| anyhow::anyhow!("CT-ERR-01: {e}"))?;
     generate_from(
         &kinds_text,
         &fragments,
