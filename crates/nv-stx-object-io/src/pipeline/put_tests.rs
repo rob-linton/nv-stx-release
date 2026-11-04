@@ -12,10 +12,11 @@ use super::*;
 
 use std::sync::{Arc, Mutex};
 
-use nv_stx_encoded_store::store::{EncodedRecord, ReadRequest};
+use nv_stx_encoded_store::store::{EncodedRecord, ReadRequest, StoredRange};
 use nv_stx_errors::io;
 use nv_stx_format::desc::{FlushProfile, Qualification};
 use nv_stx_format::locator::RecordLocatorV1;
+use nv_stx_format::record::RecordHeaderV1;
 use nv_stx_metadata::authority::ObjectVersionKey;
 use nv_stx_metadata::records::publication::{ObjectHead, ObjectVersion};
 use nv_stx_types::ArtifactDigest;
@@ -478,4 +479,218 @@ fn deny_end_to_end_failed_commit_yields_no_outcome() {
     assert_eq!(e.code(), io::IO_COMMIT_AMBIGUOUS);
     assert!(md.0.lock().unwrap().markers.is_empty());
     assert!(read::<ObjectHead>(&md, &ctx, &head_key()).is_none());
+}
+
+// ---------------------------------------------------------------- PUT then GET (X5-b2 publish, X5-c3 get)
+
+/// A store double that keeps what it wrote and reads it back as CP-014 does: the receipt carries the real CRC-32C of
+/// the stored payload (SEAM-04 `nv_stx_format::crc32c`), and `read_record` returns the header the write stated and
+/// checks the scope's owner and allocation (INV-PF-09). The GET's sealed verifier then checks those against the
+/// directory entry X5-b2 published.
+#[derive(Default)]
+struct RoundTripStore {
+    recs: Mutex<std::collections::HashMap<[u8; 16], (RecordHeaderV1, Vec<u8>)>>,
+}
+
+impl EncodedStore for RoundTripStore {
+    async fn write_records(
+        &self,
+        scope: &StoreScope,
+        batch: WriteBatch<'_>,
+    ) -> Result<Vec<DurabilityReceipt>, NvStxError> {
+        scope.ops.check(StoreOps::WRITE)?;
+        let mut recs = self.recs.lock().unwrap();
+        let mut out = Vec::new();
+        for r in batch.records {
+            let seq = recs.len() as u64;
+            let header = RecordHeaderV1 {
+                required_features: 0,
+                optional_features: 0,
+                kind: r.kind,
+                representation_version: r.representation.representation_version,
+                chunking_code: r.representation.chunking.code,
+                chunking_version: r.representation.chunking.version,
+                checksum_code: r.representation.checksum_code,
+                compression_code: r.representation.compression.code,
+                compression_version: r.representation.compression.version,
+                encryption_code: r.representation.encryption.code,
+                encryption_version: r.representation.encryption.version,
+                tenant: *scope.tenant.as_bytes(),
+                namespace: *scope.namespace.as_bytes(),
+                security_domain: *r.security_domain.as_bytes(),
+                record_id: *r.record_id.as_bytes(),
+                allocation_id: *scope.allocation.as_bytes(),
+                allocation_generation: scope.allocation_generation,
+                segment_generation: 1,
+                logical_length: r.logical_length,
+                stored_length: r.payload.len() as u64,
+                check_block_size: 4096,
+                record_sequence: seq,
+                staging_lease_id: *r.staging_lease.as_bytes(),
+                tlvs: Vec::new(),
+            };
+            recs.insert(*r.record_id.as_bytes(), (header, r.payload.to_vec()));
+            out.push(DurabilityReceipt {
+                receipt_version: 1,
+                record_id: r.record_id,
+                tenant: scope.tenant,
+                namespace: scope.namespace,
+                security_domain: r.security_domain,
+                node: NodeId::from_bytes([8; 16]).unwrap(),
+                locator: RecordLocatorV1 {
+                    span_len: 8192,
+                    offset: (seq + 1) * 8192,
+                    segment_generation: 1,
+                    pool_id: [0x31; 16],
+                    allocation_id: *scope.allocation.as_bytes(),
+                    segment_id: [0x33; 16],
+                    prefix_crc: 7,
+                },
+                allocation_generation: scope.allocation_generation,
+                logical_length: r.logical_length,
+                stored_length: r.payload.len() as u64,
+                prefix_crc32c: 1,
+                payload_crc32c: nv_stx_format::crc32c::crc32c(r.payload),
+                representation: r.representation,
+                flush_profile: FlushProfile::XfsBufferedFdatasync,
+                qualification: Qualification::DevelopmentOnly,
+                sync_seq: seq + 1,
+                writer_epoch: scope.writer_epoch.unwrap(),
+                staging_lease_id: r.staging_lease,
+                provider_digest: ArtifactDigest::from_cbe([0x42; 32]),
+                scope_capability: scope.capability,
+            });
+        }
+        Ok(out)
+    }
+    async fn read_record<'b>(
+        &self,
+        scope: &StoreScope,
+        req: ReadRequest,
+        buf: &'b mut [u8],
+    ) -> Result<EncodedRecord<&'b mut [u8]>, NvStxError> {
+        scope.ops.check(StoreOps::READ)?;
+        let recs = self.recs.lock().unwrap();
+        let mismatch = || NvStxError::builder(nv_stx_errors::pf::PF_OWNERSHIP_MISMATCH).build();
+        let (header, payload) = recs.get(req.record_id.as_bytes()).ok_or_else(mismatch)?;
+        if header.tenant != *scope.tenant.as_bytes()
+            || header.namespace != *scope.namespace.as_bytes()
+            || header.allocation_id != *scope.allocation.as_bytes()
+            || req.locator.allocation_id != *scope.allocation.as_bytes()
+            || header.security_domain != *req.security_domain.as_bytes()
+        {
+            return Err(mismatch());
+        }
+        let range = req.range.unwrap_or(StoredRange {
+            start: 0,
+            len: payload.len() as u64,
+        });
+        let end = range.end_within(payload.len() as u64)?;
+        let (out, _) = buf
+            .split_at_mut_checked(range.len as usize)
+            .ok_or_else(|| NvStxError::builder(nv_stx_errors::pf::PF_LENGTH_OVERFLOW).build())?;
+        out.copy_from_slice(&payload[range.start as usize..end as usize]);
+        Ok(EncodedRecord {
+            header: header.clone(),
+            payload: out,
+            verified: range,
+        })
+    }
+}
+
+/// PRESERVE end to end, PUT then GET (X5-b2 then X5-c3; coordinator, 4 November 2026): a two-record body is written by
+/// the PUT session, published, and read back through `pipeline::get` from the same stores. The GET returns exactly the
+/// body, the version it resolved is the PUT's generation, and its whole-object check ends `DigestVerified`: the GET's
+/// own SHA-256 of the bytes it served equals field 21, which equals the Python `hashlib` literal. The empty body reads
+/// back as an empty stream whose field 21 is the FIPS 180-2 empty-input answer.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn preserve_put_then_get_round_trip() {
+    use crate::pipeline::engine::{GetRequest, VersionSelector};
+    use crate::pipeline::get::{GetEngine, PayloadCheck};
+    use crate::pipeline::read::ReadConfig;
+    use nv_stx_kernel::resources::buffers::{HostPool, PoolConfig};
+    use nv_stx_types::generation::ExecutionGeneration;
+
+    for (b, want) in [(body(5000), SHA256_BODY_5000), (Vec::new(), SHA256_EMPTY)] {
+        let ctx = context();
+        let md = Mem::default();
+        let store = Arc::new(RoundTripStore::default());
+        let put = put_req(b.len() as u64);
+        let mut s =
+            PutSession::begin(&ctx, store.as_ref(), scope(2), &put, &LIMITS, lease()).unwrap();
+        let mut ids = Counter(0);
+        for w in b.chunks(1000) {
+            s.write(w, &mut ids).await.unwrap();
+        }
+        let ready = s.finish().unwrap();
+        let v = ready
+            .verdict(commit(), [0x5A; 16], b.len() as u64, &unhex(want))
+            .unwrap();
+        publish(&md, &publish_req(&ctx, &put, &ready, &v))
+            .await
+            .unwrap();
+        let ver = read::<ObjectVersion>(
+            &md,
+            &ctx,
+            &ObjectVersionKey {
+                bucket: put.bucket,
+                key: put.key.clone(),
+                generation: put.generation,
+            },
+        )
+        .unwrap()
+        .record;
+        assert_eq!(hex(&ver.payload_sha256), want);
+
+        let pool = HostPool::new(PoolConfig {
+            slots: 8,
+            slot_bytes: 8192,
+            align: 64,
+        })
+        .unwrap();
+        let engine = GetEngine::start(
+            md.clone(),
+            Arc::clone(&store),
+            pool,
+            ReadConfig {
+                read_workers: 1,
+                verify_workers: 1,
+                decode_workers: 1,
+                depth: 4,
+                max_streams: 2,
+                readahead: 2,
+            },
+        );
+        let mut read_scope = scope(2);
+        read_scope.ops = StoreOps::READ;
+        read_scope.writer_epoch = None;
+        let req = GetRequest {
+            bucket: put.bucket,
+            key: put.key.clone(),
+            version: VersionSelector::Current,
+            range: None,
+        };
+        let mut g = engine
+            .get(
+                Arc::clone(&ctx),
+                &req,
+                read_scope,
+                ExecutionGeneration::new(1).unwrap(),
+            )
+            .await
+            .unwrap();
+        assert_eq!(g.meta().generation, put.generation);
+        assert_eq!(g.meta().logical_length, b.len() as u64);
+        let mut got = Vec::new();
+        while let Some(item) = g.next().await {
+            got.extend_from_slice(item.unwrap().view());
+        }
+        assert_eq!(got, b, "the GET returns exactly the PUT's bytes");
+        assert_eq!(
+            g.payload_check(),
+            PayloadCheck::DigestVerified,
+            "the GET's own digest equals field 21 ({} bytes)",
+            b.len()
+        );
+    }
 }
