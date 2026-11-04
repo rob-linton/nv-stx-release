@@ -17,6 +17,7 @@ members = [            # explicit list (SEAM-01 §3.7); plugins/ and fuzz/ are n
   "crates/nv-stx-auth", "crates/nv-stx-kms-client", "crates/nv-stx-admission", "crates/nv-stx-extension-api",
   "crates/nv-stx-package", "crates/nv-stx-backup", "crates/nv-stx-platform", "crates/nv-stx-provider-sdk",
   "crates/nv-stx-provider-abi",
+  "crates/nv-stx-journal",                               # agent and helper only (SEAM-01 0.48, INV-WS-61)
   # L2n native
   "crates/nv-stx-nvidia-sys", "crates/nv-stx-nvidia",
   "crates/nv-stx-fabric-sys", "crates/nv-stx-fabric",   # fabric shim pair (SEAM-10 §3.24, SEAM-01 §3.2)
@@ -79,6 +80,7 @@ nv-stx-platform                = { path = "crates/nv-stx-platform", version = "=
 nv-stx-transport               = { path = "crates/nv-stx-transport", version = "=0.1.0" }
 nv-stx-identity                = { path = "crates/nv-stx-identity", version = "=0.1.0" }
 nv-stx-package                 = { path = "crates/nv-stx-package", version = "=0.1.0" }
+nv-stx-journal                 = { path = "crates/nv-stx-journal", version = "=0.1.0" }   # SEAM-01 0.48
 nv-stx-provider-sdk            = { path = "crates/nv-stx-provider-sdk", version = "=0.1.0" }
 nv-stx-provider-abi            = { path = "crates/nv-stx-provider-abi", version = "=0.1.0" }
 nv-stx-nvidia-sys              = { path = "crates/nv-stx-nvidia-sys", version = "=0.1.0" }

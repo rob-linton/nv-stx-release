@@ -12,7 +12,7 @@
 //! - An open batch at the end of a segment other than the last is a batch spanning segments, which the append rule
 //!   forbids.
 
-use super::frame::{
+use crate::frame::{
     CRITICAL, Decoded, FLAG_BATCH_END, FLAG_BATCH_START, Frame, JOURNAL_HEADER, decode,
 };
 
@@ -25,45 +25,71 @@ const KNOWN_TYPES: &[u16] = &[
 
 /// Why the journal is read-only.
 #[derive(Debug, Clone, PartialEq, Eq)]
-pub(crate) enum ReadOnly {
+pub enum ReadOnly {
     /// A damaged frame with more data after it, or in a segment that is not the last.
-    Corruption { segment: usize, offset: usize },
+    Corruption {
+        /// Segment index, oldest first.
+        segment: usize,
+        /// Byte offset of the damaged frame in the segment.
+        offset: usize,
+    },
     /// A segment whose first record is not `JournalHeader`.
-    SegmentWithoutHeader { segment: usize },
+    SegmentWithoutHeader {
+        /// Segment index, oldest first.
+        segment: usize,
+    },
     /// `seq` is not the previous `seq` + 1.
     SeqGap {
+        /// Segment index, oldest first.
         segment: usize,
+        /// Byte offset of the frame in the segment.
         offset: usize,
+        /// The `seq` the frame should carry.
         expected: u64,
+        /// The `seq` it carries.
         found: u64,
     },
     /// `batch_start` inside an open batch, or `batch_end` with none open.
-    BatchNesting { segment: usize, offset: usize },
+    BatchNesting {
+        /// Segment index, oldest first.
+        segment: usize,
+        /// Byte offset of the frame in the segment.
+        offset: usize,
+    },
     /// An open batch at the end of a segment that is not the last.
-    BatchSpansSegments { segment: usize },
+    BatchSpansSegments {
+        /// Segment index, oldest first.
+        segment: usize,
+    },
     /// A critical record type this version does not know.
-    UnknownCritical { record_type: u16 },
+    UnknownCritical {
+        /// The unknown record type.
+        record_type: u16,
+    },
 }
 
 /// The journal's state after the scan.
 #[derive(Debug, Clone, PartialEq, Eq)]
-pub(crate) enum State {
+pub enum State {
+    /// Appends are allowed.
     Writable,
+    /// Mutations are refused; the committed frames stay readable for diagnosis.
     ReadOnly(ReadOnly),
 }
 
 /// The result of a recovery scan.
 #[derive(Debug, Clone, PartialEq, Eq)]
-pub(crate) struct Recovery {
+pub struct Recovery {
     /// Committed frames in order (never a frame of a discarded batch).
-    pub(crate) frames: Vec<Frame>,
-    pub(crate) state: State,
+    pub frames: Vec<Frame>,
+    /// Writable or read-only.
+    pub state: State,
     /// `(segment, offset)` to truncate the last segment at, when it ended in a torn frame or an open batch.
-    pub(crate) truncate: Option<(usize, usize)>,
+    pub truncate: Option<(usize, usize)>,
 }
 
 /// Scans the segments, oldest first.
-pub(crate) fn scan(segments: &[&[u8]]) -> Recovery {
+pub fn scan(segments: &[&[u8]]) -> Recovery {
     let mut frames = Vec::new();
     let mut last_seq: Option<u64> = None;
     let last = segments.len().saturating_sub(1);
@@ -205,8 +231,8 @@ pub(crate) fn scan(segments: &[&[u8]]) -> Recovery {
     clippy::cast_possible_truncation
 )]
 mod tests {
-    use super::super::frame::FLAG_SNAPSHOT;
     use super::*;
+    use crate::frame::FLAG_SNAPSHOT;
 
     const NONE: u16 = 0;
     const START: u16 = FLAG_BATCH_START;
