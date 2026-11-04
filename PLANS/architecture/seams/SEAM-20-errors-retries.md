@@ -1435,11 +1435,32 @@ states, [PROPOSED] mapping:
 
 The S3 codes and statuses are SEAM-07's catalogue (§3.23 there); this seam owns which code an nv-stx error
 becomes [PROPOSED throughout unless cited; the client-behaviour check is in the SEAM-07 M0 client matrix].
-Per-code overrides in a fragment (`s3 = "..."`) win over the kind default. `map::s3::to_s3(&err, op)` takes the
-S3 operation because some kinds depend on it (for example `not_found` → `NoSuchKey` vs `NoSuchUpload`). The
-architecture names no S3 error code or HTTP status: an [ARCH] tag in the Tag column covers the behaviour
+Per-code overrides in a fragment (`s3 = "..."`) win over the kind default. `map::s3::to_s3(&err, resource)` takes
+the resource the request names (`S3Resource`: `Object`, `Bucket`, `Upload`, `Version`, `ObjectLockConfiguration`,
+`ObjectLockSetting`, `Service`) because `not_found` depends on it (for example `NoSuchKey` vs `NoSuchUpload`).
+`nv-stx-errors` is L0 and cannot name `nv-stx-s3`'s operation type, so the protocol adapter maps its operation to the
+resource (0.24). A `not_found` with `Service` (a request that names no S3 resource) is a defect and renders
+`InternalError` 500, never a success; the renderer sends nothing beyond the request ID and logs the code at `error!`
+(0.24). The architecture names no S3 error code or HTTP status: an [ARCH] tag in the Tag column covers the behaviour
 (explicit, precise, fail closed, never success); every S3 code and status choice in this table is [PROPOSED]
 and must exist in the SEAM-07 catalogue.
+
+Registration [PROPOSED] (0.24). `schemas/errors/s3-mapping.v1.toml` is this table's machine form: one row per kind
+(the default code, its status and the `Retry-After` rule: `never`, `always`, or `when_hint_known` for "optional" and
+"when hint known"), and a `[not_found]` table with one row per `S3Resource`. It machine-reads the free-text cells as
+follows: `cancelled` and `transport_failure` render `ServiceUnavailable` 503 when a response can still be sent,
+`gate_indeterminate` renders `AccessDenied` 403, and `idempotency_conflict` renders `InternalError` 500 as a defensive
+default. It holds no copy of the catalogue. The `errors-registry` generator reads SEAM-07 §3.23 from its document, as
+it reads §3.21. It refuses a mapping row whose code is not a catalogue code or whose status differs from it, and it
+accepts a fragment's `s3` only if all of these hold:
+- it is a catalogue code with status 400-599;
+- the §3.23 "SEAM-20 kind" column lists the code's kind;
+- it differs from the kind default (an override is written only where it differs);
+- the code is not `ERR_CONCEALED_NOT_FOUND` or `ERR_CONCEALED_DENIED` (§3.9).
+
+`CodeEntry::s3_override` carries the override and its status (CT-ERR-01). `ct_err_04_s3_overrides` compares the
+effective rendering of every code that SEAM-07 §3.23 or SEAM-14 §6 documents with that owner's column, and compares
+`s3-mapping.v1.toml` with this table, each read from its document (CT-ERR-04).
 
 | Kind | Default S3 code / HTTP | Common per-code overrides | Retry header | Tag |
 |---|---|---|---|---|
@@ -1625,8 +1646,8 @@ and status; it refuses an approved code whose fragment omits `http`, and allows 
 yet (CT-ERR-01). `CodeEntry::http_override` carries the status, `map::problem::http_status_for` renders it (otherwise
 the kind's status), and `Problem::check` refuses a document whose `status` is not the registered `detail_code`'s
 override when it has one, or else the status of its `code` kind (413 allowed for `limit_exceeded`; `StatusMismatch`).
-The override is the problem document's `status` only: S3 (§3.20), RPC `ErrorStatus` (§3.22) and CLI exits (§3.26)
-stay kind-based. Registered: `AUZ_RATE_LIMITED` (AUZ 30), `ADM_RATE_LIMITED`, `ADM_PREAUTH_BUDGET` (0.16) and the
+The override is the problem document's `status` only. It never affects S3, which follows §3.20 (the kind default or
+the code's `s3`), nor RPC `ErrorStatus` (§3.22) or CLI exits (§3.26), which stay kind-based. Registered: `AUZ_RATE_LIMITED` (AUZ 30), `ADM_RATE_LIMITED`, `ADM_PREAUTH_BUDGET` (0.16) and the
 four `CON_*` rows in SEAM-23's `con.v1.toml` (CON ordinals 6, 7, 9, 12; 0.17) (CT-ERR-01, CT-ERR-05):
 
 | Code | Kind | HTTP | Reason |
@@ -2133,10 +2154,10 @@ All numbers are [PROPOSED] engineering targets, not measurements: the architectu
 
 | ID | What | Level |
 |---|---|---|
-| CT-ERR-01 | Registry lint: unique names/ordinals, prefix matches domain byte, every entry declares a valid `kind` and a `RetryClass` `retry` (§3.6), `http` overrides only from the §3.21 approved list (read from this document; the row's kind and status; an approved code must declare it), default retry ∈ `retry_allowed`, `effect=unknown` codes declare a reconcile kind, params registered, no retired ordinal reused | unit |
+| CT-ERR-01 | Registry lint: unique names/ordinals, prefix matches domain byte, every entry declares a valid `kind` and a `RetryClass` `retry` (§3.6), `http` overrides only from the §3.21 approved list (read from this document; the row's kind and status; an approved code must declare it), default retry ∈ `retry_allowed`, `effect=unknown` codes declare a reconcile kind, params registered, no retired ordinal reused; 0.24: `s3` overrides only as a SEAM-07 §3.23 catalogue code (read from that document) of status 400-599 whose kind column lists the code's kind, never the kind default, never on a concealed code, and `s3-mapping.v1.toml` rows only as catalogue codes with their catalogue status (`ct_err_01_s3_override_only_from_the_catalogue`, `ct_err_01_s3_mapping_rules`, `ct_err_01_reads_the_s3_catalogue`) | unit |
 | CT-ERR-02 | `cargo xtask codegen --check`: generated tables and constants equal the fragments | unit |
 | CT-ERR-03 | `ErrorStatus` golden encodings; decoding rules of §3.22 (unknown code with known kind, unknown kind, oversize, missing reconcile, `FAILED` without `ErrorStatus`); every `FAILED` kind round-trips and none decodes as `INTERNAL`. 0.14: fixtures `schemas/errors/fixtures/error-status.v1/` from the independent `tools/fixture-ref/error_status.py`; tests `ct_err_03_error_status_golden` (re-encode byte-exact, classification equals the reference) and the `map::rpc` unit tests (each rule with both halves) | golden-fixture + unit |
-| CT-ERR-04 | Every kind and every per-code override renders the expected S3 code/status/XML; HEAD has no body; no `2xx` from any error; protocol-limit errors are precise | golden-fixture |
+| CT-ERR-04 | Every kind and every per-code override renders the expected S3 code/status/XML; HEAD has no body; no `2xx` from any error; protocol-limit errors are precise. 0.24, the mapping half: `ct_err_04_s3_overrides` (every code SEAM-07 §3.23 or SEAM-14 §6 documents renders that owner's code, and `s3-mapping.v1.toml` equals §3.20, each read from its document) and the `map::s3` unit tests (`not_found` by resource, `Service` → `InternalError` 500, concealed codes render as their own-scope kind, no status below 400). The XML and HEAD halves are the renderer's (SEAM-07, C2) | golden-fixture + unit |
 | CT-ERR-05 | Problem documents validate against `problem.v1.schema.json`; operator-only members absent for tenant audiences; request ID present; `status` is the §3.21 approved per-code override of a registered `detail_code`, otherwise the `code` kind's status (`StatusMismatch`) | golden-fixture |
 | CT-ERR-06 | Redaction property test: `OwnScope` params dropped for foreign scopes, `Operator` params never rendered to S3/tenant audiences, unregistered params impossible | unit |
 | CT-ERR-07 | Two namespaces with identical bucket names: foreign upload IDs, version IDs, continuation tokens, lock tokens, operation IDs and capabilities produce responses byte-identical (except request IDs) to own-scope unknown identifiers; pre-auth errors reveal no user existence; each paired with a permitted control | real-card |
