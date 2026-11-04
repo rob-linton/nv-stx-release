@@ -563,8 +563,12 @@ fn handshakes_in_flight_and_their_queue_are_bounded() {
         for _ in 0..10 {
             tokio::task::yield_now().await;
         }
+        // bounded: a gate that let this one wait instead would block here, so a hang is a failure, never a pass
+        let third = tokio::time::timeout(Duration::from_secs(2), g.handshake())
+            .await
+            .expect("DENY at once, never a wait");
         assert_eq!(
-            g.handshake().await.err(),
+            third.err(),
             Some(Refusal::HandshakeQueue),
             "DENY: the queue is full"
         );
