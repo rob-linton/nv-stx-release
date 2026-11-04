@@ -1,7 +1,7 @@
 //! `AuthError` (SEAM-14 §3.1 `src/error.rs`, §6). Each variant maps to one §6 `AUZ_*` code; the SEAM-20 fragment
 //! `schemas/errors/auz.v1.toml` that registers them does not exist yet, so `code()` is checked against the §6 table.
 //! Variants arrive with the module that raises them: `s3cred` (§3.8), `local` (§3.4) and its login-attempt throttle
-//! `local::limiter` (§3.5.1, `RateLimited`).
+//! `local::limiter` (§3.5.1, `RateLimited`), and `token`/`session` (§3.7, the token and session codes).
 
 /// Why an authentication or authorization operation was refused.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -39,6 +39,17 @@ pub enum AuthError {
         /// Whole seconds until the later active backoff ends (at least 1).
         retry_after_s: u32,
     },
+    /// `AUZ_TOKEN_INVALID`: a management token is malformed, unknown, of another kind, or bound to another audience
+    /// (§3.7). The same answer for each, so a token presented at the wrong endpoint learns nothing.
+    TokenInvalid,
+    /// `AUZ_TOKEN_EXPIRED`: the access token, or the session's idle or absolute lifetime, has expired, or the session
+    /// belongs to another host boot (§3.7 time rules).
+    TokenExpired,
+    /// `AUZ_SESSION_REVOKED`: the session was revoked, a rotated refresh token was reused, or the principal's
+    /// credential or policy generation changed since issue (§3.7).
+    SessionRevoked,
+    /// `AUZ_PRINCIPAL_INACTIVE`: the session's principal is absent or not active.
+    PrincipalInactive,
 }
 
 impl AuthError {
@@ -55,11 +66,15 @@ impl AuthError {
             Self::CapabilityInvalid => Some("AUZ_CAPABILITY_INVALID"),
             Self::StaleGeneration => Some("AUZ_STALE_GENERATION"),
             Self::RateLimited { .. } => Some("AUZ_RATE_LIMITED"),
+            Self::TokenInvalid => Some("AUZ_TOKEN_INVALID"),
+            Self::TokenExpired => Some("AUZ_TOKEN_EXPIRED"),
+            Self::SessionRevoked => Some("AUZ_SESSION_REVOKED"),
+            Self::PrincipalInactive => Some("AUZ_PRINCIPAL_INACTIVE"),
         }
     }
 
     /// Every variant, for the §6 table test.
-    pub const ALL: [AuthError; 10] = [
+    pub const ALL: [AuthError; 14] = [
         Self::CredentialUnknown,
         Self::CredentialRevoked,
         Self::ServiceNotAssigned,
@@ -70,6 +85,10 @@ impl AuthError {
         Self::CapabilityInvalid,
         Self::StaleGeneration,
         Self::RateLimited { retry_after_s: 1 },
+        Self::TokenInvalid,
+        Self::TokenExpired,
+        Self::SessionRevoked,
+        Self::PrincipalInactive,
     ];
 }
 
