@@ -3706,16 +3706,26 @@ pub fn buffer_seal_violations(pkg: &str, rel: &str, src: &str) -> Vec<String> {
 const BUFFER_SEALED_NAMES: [&str; 3] = ["mint", "seal_record", "set_written"];
 
 /// SEAM-01 INV-WS-40 (CT-WS-66, since 0.59; SEAM-09 INV-TR-45): the places [`buffer_seal_violations`] exempts may name
-/// the sealed entry points, but must not hand them on under a name the scan does not know. A re-export that escapes
-/// the place is refused when it renames `mint` (the module or the fn), `seal_record` or `set_written` (`… as x`,
-/// `mint::{self as x}`), or when it puts the fn `mint::mint` outside the module `mint` without a rename (`…mint::mint`,
-/// `mint::{mint}`, `mint::*`): its callers would write `mint::<K>`, which the scan allows for the kernel's ID minter.
+/// the sealed entry points, but must not hand them on under a name the scan does not know. The fn `mint::mint` needs
+/// the most care: its callers write `mint::<K>`, which the scan allows for the kernel's ID minter, so any path that
+/// reaches it without the segment pair `mint::mint` hides it. A re-export that escapes the place is refused, one
+/// finding per leaf, in this order:
+/// - it renames `mint` (the module or the fn), `seal_record` or `set_written` (`… as x`, `mint::{self as x}`);
+/// - its visibility or a path segment is a macro metavariable (`$v use`, `…::mint::$f`): a metavariable counts
+///   against every seal (§3.5);
+/// - it is written inside the module `mint` (transport `src/mint.rs` or `src/mint/`), where `self::`, `super::`, a
+///   bare name or a glob can each reach the fn;
+/// - its path goes through the module `mint` (`…mint::mint`, `mint::{mint}`, `mint::*`, `mint::alias`, even
+///   `mint::MintError`): nothing under the module leaves an exempt place except the module itself.
+///
 /// What escapes: from nv-stx-transport, an unrestricted `pub use` (a `pub(crate)` one stays in the owner); from the
 /// kernel's buffers module (`restricted_escapes`), any `pub` or `pub(..)` other than `pub(self)`, since a restricted
 /// re-export reaches the rest of the kernel. That also refuses `pub(super)` or `pub(in crate::resources::buffers)` in
 /// a child module of `buffers/`, which stays inside it: a safe over-refusal. A private import needs no check: rustc
-/// refuses to re-export an import more widely than its own visibility (E0364). Every leaf of a grouped or
-/// nested `use` tree counts, across lines; a tree that does not parse and names a sealed entry point is refused.
+/// refuses to re-export an import more widely than its own visibility (E0364), so every hop that makes the fn public
+/// is itself an escaping re-export read here. Every leaf of a grouped or nested `use` tree counts, across lines; a
+/// tree that does not parse and names a sealed entry point is refused. In nv-stx-transport a `#[path]` whose target
+/// is the module `mint` (`mint.rs`, `mint/…`) is refused too: it compiles a second copy under another name.
 fn buffer_reexport_violations(
     pkg: &str,
     rel: &str,
@@ -3724,22 +3734,44 @@ fn buffer_reexport_violations(
 ) -> Vec<String> {
     let code = scan_code(src);
     let mut v = BTreeSet::new();
-    let Ok(re) = Regex::new(r"\bpub\s*(?:\(\s*([^)]*?)\s*\))?\s*use\b([^;]*);") else {
+    let why = "other packages would reach it under a name the CT-WS-66 scan does not refuse (SEAM-09 INV-TR-45)";
+    let in_mint =
+        pkg == "nv-stx-transport" && (rel == "src/mint.rs" || rel.starts_with("src/mint/"));
+    let (Ok(re), Ok(path_attr)) = (
+        Regex::new(
+            r"(?:\bpub\s*(?:\(\s*([^)]*?)\s*\))?|(\$)\s*[A-Za-z_][A-Za-z0-9_]*)\s*use\b([^;]*);",
+        ),
+        Regex::new(r#"#\s*\[\s*path\s*=\s*"([^"]*)""#),
+    ) else {
         return vec![format!(
             "{pkg} {rel}: the CT-WS-66 re-export pattern did not compile"
         )];
     };
+    if pkg == "nv-stx-transport" {
+        // Read on the source with comments kept as text: the target is a string, which `scan_code` blanks.
+        for c in path_attr.captures_iter(&map_rust_whitespace(src)) {
+            let target = c.get(1).map_or("", |m| m.as_str());
+            let segs: Vec<&str> = target.split('/').collect();
+            let dirs = segs.get(..segs.len().saturating_sub(1)).unwrap_or_default();
+            if segs.last() == Some(&"mint.rs") || dirs.contains(&"mint") {
+                v.insert(format!(
+                    "{pkg} {rel} re-exports the module mint as a second copy under another name, through \
+                     #[path = \"{target}\"]: {why}"
+                ));
+            }
+        }
+    }
     for c in re.captures_iter(&code) {
-        let escapes = match c.get(1).map(|m| m.as_str()) {
-            None => true,
-            Some("self") => false,
-            Some(_) => restricted_escapes,
-        };
+        let escapes = c.get(2).is_some()
+            || match c.get(1).map(|m| m.as_str()) {
+                None => true,
+                Some("self") => false,
+                Some(_) => restricted_escapes,
+            };
         if !escapes {
             continue;
         }
-        let body = c.get(2).map_or("", |m| m.as_str());
-        let why = "other packages would reach it under a name the CT-WS-66 scan does not refuse (SEAM-09 INV-TR-45)";
+        let body = c.get(3).map_or("", |m| m.as_str());
         let Some(leaves) = use_tree_leaves(body) else {
             if body
                 .split(|ch: char| !(ch == '_' || ch.is_ascii_alphanumeric()))
@@ -3754,19 +3786,26 @@ fn buffer_reexport_violations(
         for (path, rename) in leaves {
             let n = path.len();
             let last = path.last().map_or("", String::as_str);
-            let under_mint = n >= 2 && path[n - 2] == "mint";
+            let through_mint = path.iter().take(n.saturating_sub(1)).any(|s| s == "mint");
             let shown = path.join("::");
-            match rename {
+            let finding = match rename {
                 Some(r) if r != last && BUFFER_SEALED_NAMES.contains(&last) => {
-                    v.insert(format!("{pkg} {rel} re-exports `{shown}` as `{r}`: {why}"));
+                    Some(format!("re-exports `{shown}` as `{r}`"))
                 }
-                _ if under_mint && (last == "mint" || last == "*") => {
-                    v.insert(format!(
-                        "{pkg} {rel} re-exports the fn mint::mint outside the module mint (`{shown}`), so its \
-                         callers write `mint::<K>`: {why}"
-                    ));
+                _ if c.get(2).is_some() || path.iter().any(|s| s.starts_with('$')) => {
+                    Some(format!("re-exports `{shown}` through a macro metavariable"))
                 }
-                _ => {}
+                _ if in_mint => Some(format!(
+                    "re-exports `{shown}` from inside the module mint, where it can reach the fn mint::mint"
+                )),
+                _ if through_mint => Some(format!(
+                    "re-exports `{shown}` from under the module mint, which can put the fn mint::mint where its \
+                     callers write `mint::<K>`"
+                )),
+                _ => None,
+            };
+            if let Some(f) = finding {
+                v.insert(format!("{pkg} {rel} {f}: {why}"));
             }
         }
     }
@@ -7301,11 +7340,13 @@ mod tests {
     /// and the kernel's `src/resources/buffers/`, could hand a sealed entry point to every other package under a name
     /// the scan does not know. DENY, exactly one finding each: a re-export that renames `mint`, `seal_record` or
     /// `set_written`, at `pub` from the transport crate (its root included) or at any `pub(..)` from the kernel's buffers
-    /// module, plain, grouped, nested or across lines; and a re-export that puts the fn `mint::mint` outside the module
-    /// `mint` without a rename (`…mint::mint`, `mint::{mint}`, `mint::*`), whose callers write `mint::<K>`, which the
-    /// scan allows. PRESERVE: unrenamed re-exports of `seal_record`, `set_written` and the module `mint`, the owner's
-    /// `pub(crate)` rename, the buffers module's private imports (rustc refuses to re-export a private or crate import
-    /// more widely, E0364), the real buffers re-export of the `RecordCheck` types, comments and strings. Also the
+    /// module, plain, grouped, nested or across lines; a re-export through the module `mint` (`…mint::mint`,
+    /// `mint::{mint}`, `mint::*`, `mint::alias`, `mint::MintError`) or written inside it (`super::mint`, `super::*`),
+    /// since the fn's callers write `mint::<K>`, which the scan allows; a macro metavariable in the path or the
+    /// visibility; and in transport a `#[path]` to the module `mint`. PRESERVE: unrenamed re-exports of `seal_record`,
+    /// `set_written` and the module `mint`, the owner's `pub(crate)` re-exports (also inside `mint.rs`), the buffers
+    /// module's private imports (rustc refuses to re-export a private or crate import more widely, E0364), the real
+    /// buffers re-export of the `RecordCheck` types, another `#[path]` module, comments and strings. Also the
     /// stripper pins for `br##"…"##` and `cr#"…"#` literals holding `"#` (the 0.56 advisory).
     #[test]
     fn ct_ws_66_renamed_reexports_leave_no_exempt_place() {
@@ -7352,10 +7393,46 @@ mod tests {
             (
                 K,
                 "src/resources/buffers/mod.rs",
-                "pub(crate) use nv_stx_transport::mint::{MintError, mint};",
+                "pub(crate) use nv_stx_transport::mint::{mint};",
+            ),
+            // nothing under the module mint leaves, the error type included (a deliberate over-refusal)
+            (
+                K,
+                "src/resources/buffers/mod.rs",
+                "pub use nv_stx_transport::mint::MintError;",
             ),
             (T, "src/lib.rs", "pub use mint::mint;"),
             (T, "src/lib.rs", "pub use self::mint::{self as m};"),
+            // #ws66 gate HIGH: the fn reached from inside the module mint, then a child module re-exported
+            (
+                T,
+                "src/mint.rs",
+                "pub mod alias {\n    pub use super::mint;\n}",
+            ),
+            (T, "src/mint.rs", "pub mod alias { pub use super::*; }"),
+            (T, "src/mint/inner.rs", "pub use super::mint as _;"),
+            (
+                T,
+                "src/lib.rs",
+                "#[cfg(feature = \"mint\")]\npub use mint::alias;",
+            ),
+            // #ws66 gate MED: macro metavariables in the path and in the visibility
+            (
+                K,
+                "src/resources/buffers/mod.rs",
+                "macro_rules! re { ($f:ident) => { pub(crate) use nv_stx_transport::mint::$f as forge; }; }\nre!(mint);",
+            ),
+            (
+                T,
+                "src/lib.rs",
+                "macro_rules! re { ($v:vis) => { $v use crate::verify::seal_record; }; }\nre!(pub);",
+            ),
+            // #ws66 gate advisory: a second copy of the module under another name
+            (
+                T,
+                "src/lib.rs",
+                "#[cfg(feature = \"mint\")]\n#[path = \"mint.rs\"]\npub mod forge;",
+            ),
             // fail closed: a tree the reader cannot parse that names a sealed entry point
             (T, "src/lib.rs", "pub use crate::verify::{seal_record as};"),
             (
@@ -7405,7 +7482,16 @@ mod tests {
             (T, "src/lib.rs", "pub use verify::seal_record;"),
             (T, "src/lib.rs", "pub use buffer::TypedBuf;\npub mod mint;"),
             (T, "src/lib.rs", "pub(crate) use mint::mint as m;"),
-            (T, "src/mint.rs", "pub use self::mint;"),
+            (
+                T,
+                "src/mint.rs",
+                "pub(crate) use super::error::E;\npub fn mint<C>() {}",
+            ),
+            (
+                T,
+                "src/lib.rs",
+                "#[path = \"window_impl.rs\"]\nmod window;\npub use crate::window::Window;",
+            ),
             (T, "src/lib.rs", "pub use crate::buffer::{TypedBuf as};"),
             (
                 T,
