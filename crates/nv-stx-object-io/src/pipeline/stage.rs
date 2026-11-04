@@ -70,11 +70,18 @@ pub const DEFAULT_RESPAWN: Respawn = Respawn {
     ceiling: Duration::from_secs(1),
 };
 
+/// The longest wait before a replacement, whatever `Respawn::ceiling` says: a deadline `now + wait` must never overflow,
+/// or the supervisor would panic before it closed and drained its input.
+pub const MAX_BACKOFF: Duration = Duration::from_secs(3600);
+
 impl Respawn {
-    /// The wait before replacement `n` (from 0): `initial × 2^n`, at most `ceiling`.
+    /// The wait before replacement `n` (from 0): `initial × 2^n`, at most `ceiling` and at most [`MAX_BACKOFF`].
     pub fn backoff(&self, n: u32) -> Duration {
         let factor = 1u32.checked_shl(n).unwrap_or(u32::MAX);
-        self.initial.saturating_mul(factor).min(self.ceiling)
+        self.initial
+            .saturating_mul(factor)
+            .min(self.ceiling)
+            .min(MAX_BACKOFF)
     }
 
     /// A replacement waits on tokio's timer. Constructing a timer here fails at the path's start on a runtime without
@@ -298,8 +305,23 @@ where
         let mut respawned = 0u32;
         let mut owed = 0u32;
         let mut due: Option<tokio::time::Instant> = None;
+        // the first panic whose replacement is still owed: answered once the replacement starts, unanswered (and so
+        // re-raised) if the stage starts ending first and the replacement is never started
+        let mut awaiting = None;
         loop {
             if ending {
+                if owed > 0 {
+                    tracing::error!(
+                        err.code = "ERR_PANIC_CONTAINED",
+                        err.kind = "internal",
+                        stage = ?stage,
+                        replacements_dropped = owed,
+                        "io.pipeline: the stage is ending; the replacements owed for panicked workers are not started"
+                    );
+                }
+                if unanswered.is_none() {
+                    unanswered = awaiting.take();
+                }
                 owed = 0;
                 due = None;
             }
@@ -317,6 +339,8 @@ where
                 for _ in 0..std::mem::take(&mut owed) {
                     start_worker(&mut set, &spawn_worker, slot.as_ref());
                 }
+                // the replacements started: those panics are answered
+                awaiting = None;
                 continue;
             };
             let Some(ended) = next else { break };
@@ -333,8 +357,12 @@ where
                         let wait = respawn.backoff(respawned);
                         respawned += 1;
                         owed += 1;
+                        // `backoff` is at most `MAX_BACKOFF`, so this cannot overflow
                         let at = tokio::time::Instant::now() + wait;
                         due = Some(due.map_or(at, |d| d.max(at)));
+                        if awaiting.is_none() {
+                            awaiting = Some(join);
+                        }
                         // SEAM-05 INV-IO-39: the item the worker held was dropped with it and answered as lost
                         tracing::error!(
                             err.code = "ERR_PANIC_CONTAINED",
@@ -343,7 +371,7 @@ where
                             respawn = respawned,
                             respawn_max = respawn.max,
                             backoff_ms = u64::try_from(wait.as_millis()).unwrap_or(u64::MAX),
-                            "io.pipeline: a stage worker panicked; it is replaced after a backoff"
+                            "io.pipeline: a stage worker panicked; a replacement is scheduled after a backoff"
                         );
                     } else {
                         if !ending && let Some(s) = &slot {
@@ -780,6 +808,24 @@ mod tests {
         assert!(
             in_tx.send(job(false, 0)).await.is_err(),
             "the dead stage refuses new items"
+        );
+    }
+
+    /// DENY (gate advisory): a panic whose replacement was never started, because the stage began ending during the
+    /// backoff (its input closed), is not counted as answered: the stage's handle re-raises it.
+    #[tokio::test(start_paused = true)]
+    async fn deny_a_replacement_dropped_at_shutdown_re_raises_its_panic() {
+        let (in_tx, _out, h, _board) = supervised(2, respawn(4, 1000));
+        in_tx.send(job(true, 0)).await.unwrap();
+        tokio::time::sleep(Duration::from_millis(10)).await;
+        // the other worker ends normally while the replacement is still owed
+        drop(in_tx);
+        let joined = tokio::time::timeout(Duration::from_secs(5), h)
+            .await
+            .expect("the stage ended without waiting out the backoff");
+        assert!(
+            joined.unwrap_err().is_panic(),
+            "the unanswered panic is re-raised"
         );
     }
 

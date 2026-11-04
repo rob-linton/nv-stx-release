@@ -7,9 +7,11 @@
 //!
 //! - `Ready`: every stage has at least one live worker.
 //! - `NotReady { stage, reason }`: the first stage in pipeline order with none. The reason is
-//!   [`NotReadyReason::RespawnCapReached`] once that stage's supervisor has stopped replacing dead workers (it stays so
-//!   until the engine is restarted), else [`NotReadyReason::NoLiveWorker`] (a replacement may be on its way, or the
-//!   path has shut down after its input closed).
+//!   [`NotReadyReason::RespawnCapReached`] once that stage's supervisor has refused a replacement at its cap, else
+//!   [`NotReadyReason::NoLiveWorker`] (a replacement may be on its way, or the path has shut down after its input
+//!   closed). A capped stage gets no more replacements: once it has no live worker it reads `RespawnCapReached` until
+//!   the engine is restarted. (With several workers, a replacement scheduled before the cap was reached may still
+//!   start, and the stage then reads `Ready` while that worker lives.)
 //!
 //! The SEAM-19 readiness bridge (a `ReasonCode` and the `nv-stx-config` readiness types) is owed to the D9 engine
 //! wiring, where storage hosts the engines.
@@ -29,8 +31,8 @@ use nv_stx_telemetry::stage::Stage;
 pub enum NotReadyReason {
     /// The stage has no live worker. Its supervisor may still replace one after a backoff.
     NoLiveWorker,
-    /// The stage's supervisor reached its respawn cap: dead workers are no longer replaced. Only a restart of the
-    /// engine clears this.
+    /// The stage has no live worker and its supervisor reached its respawn cap: no more workers are replaced. Only a
+    /// restart of the engine clears this.
     RespawnCapReached,
 }
 
