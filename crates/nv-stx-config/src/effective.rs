@@ -153,8 +153,17 @@ pub fn canonical(v: &Value) -> Result<Vec<u8>, ConfigError> {
 
 /// The digest of an envelope: SHA-256, lowercase hex, of its canonical JSON without the `digest` member.
 pub fn digest_of(envelope: &serde_json::Map<String, Value>) -> Result<String, ConfigError> {
-    let mut without = envelope.clone();
-    without.remove("digest");
+    digest_without(envelope, "digest")
+}
+
+/// SHA-256, lowercase hex, of the canonical JSON of `map` without its `member`. The one code path of
+/// [`digest_of`] (`digest`) and `bom::digest_of` (`bom_digest`, SEAM-19 §3.27), so the two cannot drift.
+pub(crate) fn digest_without(
+    map: &serde_json::Map<String, Value>,
+    member: &str,
+) -> Result<String, ConfigError> {
+    let mut without = map.clone();
+    without.remove(member);
     let bytes = canonical(&Value::Object(without))?;
     Ok(hex(digest::digest(&digest::SHA256, &bytes).as_ref()))
 }

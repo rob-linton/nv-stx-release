@@ -1,0 +1,150 @@
+//! The preset → BOM binding the agent's preflight reads (SEAM-19 §3.27, §3.8; 0.29).
+//!
+//! `node.toml` `resources.preset` selects `<name>@<revision>`; the agent reads
+//! `/usr/lib/nv-stx/core/share/presets/<name>@<revision>.json` (§3.9). This version reads and checks exactly three
+//! members of that `ResourcePreset` file: `schema`, `id` and `bom`. Every other member (slices, reserves, budgets) and
+//! `check_fit` belong to the §3.8 slice, which validates the full schema; they are not read here.
+
+use std::fmt;
+
+use serde_json::Value;
+
+use crate::bom::is_lower_hex_64;
+
+/// The preset record's schema tag.
+pub const SCHEMA: &str = "nv-stx.resource-preset.v1";
+
+/// What the preflight needs of a preset file: its id and the digest of the BOM it was measured on.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct PresetBinding {
+    /// `<name>@<revision>`, as the file states it (the caller compares it with the selection and the file name).
+    pub id: String,
+    /// The bound BOM's `bom_digest`, 64 lowercase hex digits.
+    pub bom: String,
+}
+
+/// Why a preset file was refused (exit 78 at the agent).
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum PresetFileError {
+    /// Not JSON, a duplicate key, or not an object.
+    Syntax(String),
+    /// `schema` is absent or names another schema.
+    Schema {
+        /// The value found, if it was a string.
+        found: Option<String>,
+    },
+    /// `id` is absent or not a string.
+    Id,
+    /// `bom` is absent or not 64 lowercase hex digits.
+    Bom,
+}
+
+impl fmt::Display for PresetFileError {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        match self {
+            Self::Syntax(m) => write!(f, "not a preset record: {m}"),
+            Self::Schema { found: Some(s) } => write!(f, "schema {s:?} is not {SCHEMA:?}"),
+            Self::Schema { found: None } => write!(f, "schema must be {SCHEMA:?}"),
+            Self::Id => f.write_str("`id` must be a string"),
+            Self::Bom => f.write_str("`bom` must be 64 lowercase hex digits"),
+        }
+    }
+}
+
+impl std::error::Error for PresetFileError {}
+
+impl PresetBinding {
+    /// Reads `schema`, `id` and `bom` of a preset file (strict JSON: a duplicate key is refused).
+    ///
+    /// # Errors
+    /// [`PresetFileError`] for each member that is absent or of the wrong form.
+    pub fn from_json(text: &str) -> Result<Self, PresetFileError> {
+        let v =
+            crate::strict_json::parse(text).map_err(|e| PresetFileError::Syntax(e.to_string()))?;
+        let Value::Object(o) = &v else {
+            return Err(PresetFileError::Syntax("not an object".into()));
+        };
+        match o.get("schema") {
+            Some(Value::String(s)) if s == SCHEMA => {}
+            Some(Value::String(s)) => {
+                return Err(PresetFileError::Schema {
+                    found: Some(s.clone()),
+                });
+            }
+            _ => return Err(PresetFileError::Schema { found: None }),
+        }
+        let id = match o.get("id") {
+            Some(Value::String(s)) => s.clone(),
+            _ => return Err(PresetFileError::Id),
+        };
+        let bom = match o.get("bom") {
+            Some(Value::String(s)) if is_lower_hex_64(s) => s.clone(),
+            _ => return Err(PresetFileError::Bom),
+        };
+        Ok(Self { id, bom })
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    #![allow(clippy::unwrap_used, clippy::expect_used, clippy::panic)] // test module; SEAM-01 §3.11
+
+    use super::*;
+
+    const BOM: &str = "040bc8c16077fba497b278b9c6861685365afda3f217f312e74bbd981979cfe0";
+
+    /// SEAM-19 §3.27 (0.29). PRESERVE: the three members read, other members ignored (the §3.8 slice's). DENY: each
+    /// member wrong, a duplicate key, and an uppercase digest.
+    #[test]
+    fn ct_dep_43_preset_binding_reads_three_members_and_fails_closed() {
+        let ok = format!(
+            r#"{{"schema":"{SCHEMA}","id":"empty-core@1","bom":"{BOM}","slices":{{"agent":1}}}}"#
+        );
+        assert_eq!(
+            PresetBinding::from_json(&ok).unwrap(),
+            PresetBinding {
+                id: "empty-core@1".into(),
+                bom: BOM.into()
+            }
+        );
+        let cases = [
+            (
+                format!(r#"{{"id":"empty-core@1","bom":"{BOM}"}}"#),
+                PresetFileError::Schema { found: None },
+            ),
+            (
+                format!(r#"{{"schema":"nv-stx.resource-preset.v2","id":"e@1","bom":"{BOM}"}}"#),
+                PresetFileError::Schema {
+                    found: Some("nv-stx.resource-preset.v2".into()),
+                },
+            ),
+            (
+                format!(r#"{{"schema":"{SCHEMA}","id":1,"bom":"{BOM}"}}"#),
+                PresetFileError::Id,
+            ),
+            (
+                format!(
+                    r#"{{"schema":"{SCHEMA}","id":"e@1","bom":"{}"}}"#,
+                    BOM.to_uppercase()
+                ),
+                PresetFileError::Bom,
+            ),
+            (
+                format!(r#"{{"schema":"{SCHEMA}","id":"e@1"}}"#),
+                PresetFileError::Bom,
+            ),
+        ];
+        for (text, want) in cases {
+            assert_eq!(PresetBinding::from_json(&text), Err(want), "{text}");
+        }
+        let dup = format!(r#"{{"schema":"{SCHEMA}","id":"a@1","id":"b@1","bom":"{BOM}"}}"#);
+        assert!(matches!(
+            PresetBinding::from_json(&dup),
+            Err(PresetFileError::Syntax(_))
+        ));
+        assert!(matches!(
+            PresetBinding::from_json("[]"),
+            Err(PresetFileError::Syntax(_))
+        ));
+    }
+}

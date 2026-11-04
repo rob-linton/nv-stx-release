@@ -17,5 +17,7 @@ pub mod bom;
 pub mod bootstrap;
 pub mod effective;
 pub mod layering;
+pub mod preset;
+pub(crate) mod strict_json;
 pub mod updater_journal;
 pub mod upgrade_record;

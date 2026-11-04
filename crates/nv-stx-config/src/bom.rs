@@ -193,6 +193,11 @@ impl BomExpectation {
     /// [`BomError`]: not JSON, another schema, or a dimension or `card.slug` missing or not a non-empty string.
     pub fn from_json(text: &str) -> Result<Self, BomError> {
         let v: Value = serde_json::from_str(text).map_err(|_| BomError::Syntax)?;
+        Self::from_value(&v)
+    }
+
+    /// [`Self::from_json`] over an already parsed record (the bound path, [`load_bound`], parses strictly first).
+    fn from_value(v: &Value) -> Result<Self, BomError> {
         match v.get("schema") {
             Some(Value::String(s)) if s == SCHEMA => {}
             Some(Value::String(s)) => {
@@ -203,7 +208,7 @@ impl BomExpectation {
             _ => return Err(BomError::UnsupportedSchema { found: None }),
         }
         let at = |path: &'static str| -> Option<&Value> {
-            path.split('.').try_fold(&v, |cur, seg| cur.get(seg))
+            path.split('.').try_fold(v, |cur, seg| cur.get(seg))
         };
         let req = |d: Dimension| -> Result<String, BomError> {
             let path = d.bom_path();
@@ -263,6 +268,145 @@ impl BomExpectation {
         };
         Ok(Self { facts, card_slug })
     }
+}
+
+/// The BOM record member that holds its own digest (§3.27).
+pub const BOM_DIGEST: &str = "bom_digest";
+
+/// The largest integer magnitude RFC 8785 writes exactly (ECMAScript numbers); `bom-digest.py` refuses beyond it.
+const MAX_JCS_INTEGER: u64 = 1 << 53;
+
+/// Why a BOM could not be accepted as the one a preset binds (SEAM-19 §3.27, 0.29). Every variant is exit 78.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum BoundBomError {
+    /// Not JSON, or a duplicate key (refused, never "last one wins").
+    Syntax(String),
+    /// Not an object, or a value outside the canonical subset (a float, an integer beyond 2^53, a string outside
+    /// printable ASCII): refused, never normalised.
+    NotCanonicalSubset(String),
+    /// The record has no `bom_digest` of 64 lowercase hex digits.
+    NoRecordedDigest,
+    /// The recomputed digest is not the record's own `bom_digest`.
+    DigestMismatch {
+        /// Over the canonical JSON without `bom_digest`.
+        recomputed: String,
+        /// The record's value.
+        recorded: String,
+    },
+    /// The record's digest is not the one the preset names.
+    ReferenceMismatch {
+        /// The preset's `bom`.
+        reference: String,
+        /// The record's (recomputed and recorded, equal) digest.
+        digest: String,
+    },
+    /// The record is not a readable `nv-stx.platform-bom.v1` for preflight.
+    Record(BomError),
+}
+
+impl fmt::Display for BoundBomError {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        match self {
+            Self::Syntax(m) => write!(f, "the platform BOM is not strict JSON: {m}"),
+            Self::NotCanonicalSubset(m) => {
+                write!(
+                    f,
+                    "the platform BOM is outside the canonical JSON subset: {m}"
+                )
+            }
+            Self::NoRecordedDigest => {
+                write!(
+                    f,
+                    "the platform BOM has no `{BOM_DIGEST}` of 64 lowercase hex digits"
+                )
+            }
+            Self::DigestMismatch {
+                recomputed,
+                recorded,
+            } => write!(
+                f,
+                "the platform BOM's `{BOM_DIGEST}` {recorded} is not its digest {recomputed}"
+            ),
+            Self::ReferenceMismatch { reference, digest } => write!(
+                f,
+                "the platform BOM's digest {digest} is not the preset's reference {reference}"
+            ),
+            Self::Record(e) => e.fmt(f),
+        }
+    }
+}
+
+impl std::error::Error for BoundBomError {}
+
+/// Every integer of `v` within ±2^53 (the canonical form's exact range).
+fn integers_in_jcs_range(v: &Value) -> bool {
+    match v {
+        Value::Number(n) => n
+            .as_u64()
+            .or_else(|| n.as_i64().map(i64::unsigned_abs))
+            .is_none_or(|m| m <= MAX_JCS_INTEGER),
+        Value::Array(a) => a.iter().all(integers_in_jcs_range),
+        Value::Object(o) => o.values().all(integers_in_jcs_range),
+        Value::Null | Value::Bool(_) | Value::String(_) => true,
+    }
+}
+
+/// The `bom_digest` of a platform BOM record (SEAM-19 §3.27): SHA-256, lowercase hex, over the RFC 8785 canonical
+/// JSON of the record without its `bom_digest` member. Never the SHA-256 of the file's bytes. The record must be an
+/// object inside the canonical subset (integers within ±2^53, printable-ASCII strings, no floats); anything else is
+/// refused, never normalised. The independent oracle is `tests/benchmarks/m0/bom/bom-digest.py`.
+///
+/// # Errors
+/// [`BoundBomError::NotCanonicalSubset`].
+pub fn digest_of(record: &Value) -> Result<String, BoundBomError> {
+    let Value::Object(map) = record else {
+        return Err(BoundBomError::NotCanonicalSubset(
+            "the record is not an object".into(),
+        ));
+    };
+    if !integers_in_jcs_range(record) {
+        return Err(BoundBomError::NotCanonicalSubset(
+            "an integer beyond 2^53".into(),
+        ));
+    }
+    crate::effective::digest_without(map, BOM_DIGEST)
+        .map_err(|e| BoundBomError::NotCanonicalSubset(e.to_string()))
+}
+
+/// Reads the BOM a preset binds by `reference` (its `bom`, 64 lowercase hex): strict JSON, then the digest
+/// recomputed over the record ([`digest_of`]) must equal the record's own `bom_digest` and `reference`; only then are
+/// the preflight dimensions read. The caller found the file as `bom/<reference>.json`, so the file-name stem is the
+/// fourth equal value by construction (SEAM-19 §3.27, 0.29).
+///
+/// # Errors
+/// [`BoundBomError`] for every gap.
+pub fn load_bound(text: &str, reference: &str) -> Result<BomExpectation, BoundBomError> {
+    let v = crate::strict_json::parse(text).map_err(|e| BoundBomError::Syntax(e.to_string()))?;
+    let recomputed = digest_of(&v)?;
+    let recorded = match v.get(BOM_DIGEST) {
+        Some(Value::String(s)) if is_lower_hex_64(s) => s.clone(),
+        _ => return Err(BoundBomError::NoRecordedDigest),
+    };
+    if recomputed != recorded {
+        return Err(BoundBomError::DigestMismatch {
+            recomputed,
+            recorded,
+        });
+    }
+    if recomputed != reference {
+        return Err(BoundBomError::ReferenceMismatch {
+            reference: reference.to_owned(),
+            digest: recomputed,
+        });
+    }
+    BomExpectation::from_value(&v).map_err(BoundBomError::Record)
+}
+
+/// 64 lowercase hex digits.
+pub(crate) fn is_lower_hex_64(s: &str) -> bool {
+    s.len() == 64
+        && s.bytes()
+            .all(|b| b.is_ascii_digit() || (b'a'..=b'f').contains(&b))
 }
 
 /// One dimension the node does not match.

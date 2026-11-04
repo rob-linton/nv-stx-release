@@ -448,6 +448,14 @@ fn cpu_feature_ok(s: &str) -> bool {
     (1..=32).contains(&s.len()) && ascii_set(s, b"_+.-")
 }
 
+/// Whether `s` is a valid manifest `target.os` value (`^[a-z0-9][a-z0-9.+-]{0,63}$`, e.g. `ubuntu-24.04`). The one
+/// validator of that form: the agent's probe builds `PlatformFacts.os` and checks it here (SEAM-19 §3.27, 0.29), so
+/// a probed value and a manifest value obey the same grammar.
+#[must_use]
+pub fn valid_target_os(s: &str) -> bool {
+    os_ok(s)
+}
+
 /// `^[a-z0-9][a-z0-9.+-]{0,63}$`
 fn os_ok(s: &str) -> bool {
     (1..=64).contains(&s.len())
