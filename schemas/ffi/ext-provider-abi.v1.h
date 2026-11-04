@@ -7,7 +7,7 @@
  * functions, no macro with a brace. Every name carries the nvstx_provider_ prefix so this header and the NVIDIA
  * shim header can share one translation unit.
  * x-nv-stx-seam: SEAM-16
- * x-nv-stx-seam-version: 0.20
+ * x-nv-stx-seam-version: 0.21
  */
 #ifndef NVSTX_EXT_PROVIDER_ABI_V1_H
 #define NVSTX_EXT_PROVIDER_ABI_V1_H

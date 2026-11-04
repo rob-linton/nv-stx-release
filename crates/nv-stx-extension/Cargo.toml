@@ -12,7 +12,7 @@ full = ["gate"]
 # Provisional (SEAM-16 0.19, SEAM-01 0.47; WP-M0-15 F46): the `providers::cabi` loader of the provider C ABI v1 for
 # the CT-EXT-46 cdylib-vs-static prototype. No service enables it, and check-layers refuses an artifact that does
 # (CT-EXT-95), because OD-WS-04 / OD-EXT-03 are not decided.
-cabi-prototype = ["dep:nv-stx-provider-abi", "dep:nv-stx-package", "dep:tracing"]
+cabi-prototype = ["dep:nv-stx-provider-abi", "dep:nv-stx-package", "dep:tracing", "dep:nv-stx-errors"]
 
 [dependencies]
 nv-stx-extension-api = { workspace = true }
@@ -28,6 +28,8 @@ nv-stx-provider-abi = { workspace = true, optional = true }
 nv-stx-package = { workspace = true, optional = true }
 # `cabi-prototype` only: the event logged for every lent batch a fail-stopped provider leaks (SEAM-16 0.20 §3.19.4)
 tracing = { workspace = true, optional = true }
+# `cabi-prototype` only: the registered kind and allowed retry classes of the leak event's SEAM-18 `err` object
+nv-stx-errors = { workspace = true, optional = true }
 
 # The CT-EXT-93/94 fixture providers, built as cdylib examples only with `cabi-prototype` (test tooling, never
 # packaged): an XOR transform with a panic, a hang and an over-long out_len op, and one whose family name does not fit
@@ -48,6 +50,13 @@ name = "cabi_fixture_other"
 crate-type = ["cdylib"]
 required-features = ["cabi-prototype"]
 
+# a second runnable family (nv-stx.test.null.v1), so the leak cap's per-family scoping is shown on the batch path
+# (CT-EXT-96); named apart from tests/scenarios' cabi_fixture_null, which shares the target's examples directory
+[[example]]
+name = "cabi_fixture_second"
+crate-type = ["cdylib"]
+required-features = ["cabi-prototype"]
+
 [[test]]
 name = "ct_ext_93_cabi_module"
 required-features = ["cabi-prototype"]
@@ -60,6 +69,11 @@ required-features = ["cabi-prototype"]
 # CT-EXT-96, the leak cap: its own binary, so the process-wide leak tally holds only its own fail-stops
 [[test]]
 name = "ct_ext_96_leak_cap"
+required-features = ["cabi-prototype"]
+
+# CT-EXT-96, the byte tally, the byte half of the cap and the leak event's fields: its own binary for the same reason
+[[test]]
+name = "ct_ext_96_leak_bytes"
 required-features = ["cabi-prototype"]
 
 # Tests only: the real SDK worker loop on the other end of a real SOCK_SEQPACKET pair (rustix `net` builds the pair

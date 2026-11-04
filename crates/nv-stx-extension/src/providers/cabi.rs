@@ -21,8 +21,9 @@
 //! batch comes back with the completion, with no copy and no allocation once the descriptor arrays have grown. If the
 //! provider fail-stops or never completes, the lent buffers are leaked rather than freed, so a provider that still
 //! holds a pointer can never write into freed memory (§3.19.4: outstanding buffers stay pinned until completion or
-//! qualified fencing). [`CAbiModule::run_batch`] wraps that path for callers that hold only borrowed slices, by
-//! copying; it is never the data path.
+//! qualified fencing). [`CAbiModule::run_batch`] wraps that path by copying, only for callers that cannot move their
+//! buffers in (borrowed or non-owned buffers, off the data path) and for the measurement prototype; the data path
+//! (compression, encryption, EC) never calls it, which CT-EXT-97 checks over the workspace's product sources.
 
 use std::collections::BTreeMap;
 use std::ffi::{CStr, CString, c_void};
@@ -82,7 +83,8 @@ pub enum CAbiError {
     /// The provider panicked or never completed: the module is fail-stopped and its lent buffers stay leaked.
     FailStopped,
     /// The family's fail-stops in this process have leaked [`LEAK_CAP_BATCHES`] batches or [`LEAK_CAP_BYTES`] bytes,
-    /// so the loader refuses the family until the process restarts (SEAM-16 0.20 §3.19.4). Nothing was loaded.
+    /// so the loader refuses the family until the process restarts (§3.19.4): [`CAbiModule::load`] loads nothing,
+    /// and [`CAbiModule::run_batch_lent`] on a module of the family returns its batch unsubmitted.
     LeakCap {
         /// Lent batches the family's fail-stops have leaked.
         batches: u64,
@@ -112,6 +114,35 @@ fn capped(family: &str) -> Option<(u64, u64)> {
     }
     let (batches, bytes) = leaked(family);
     (batches >= LEAK_CAP_BATCHES || bytes >= LEAK_CAP_BYTES).then_some((batches, bytes))
+}
+
+/// The SEAM-18 `err` fields of the leak event: `(code, kind, retry, effect)` as SEAM-20 names. The code is the one every
+/// [`CAbiError`] reports, and its kind comes from the registry. The retry class is chosen here, at the raise site, from
+/// the code's allowed classes: `backoff` while the family is below the cap, `after_change` once this fail-stop capped
+/// it (only a process restart clears the cap). The effect is `none`: no part of the batch is returned or committed,
+/// and whatever the provider wrote stays in leaked memory no reader sees. A registry without the code, or a class it
+/// does not allow, gives `unregistered` fields rather than a panic on the fail-stop path.
+fn leak_err_fields(capped: bool) -> (&'static str, &'static str, &'static str, &'static str) {
+    use nv_stx_errors::{Effect, RetryClass};
+    let retry = if capped {
+        RetryClass::AfterChange
+    } else {
+        RetryClass::Backoff
+    };
+    match nv_stx_errors::registry::lookup(nv_stx_errors::ext::EXT_PROVIDER_UNAVAILABLE) {
+        Some(e) if e.allows_retry(retry) && e.allows_effect(Effect::None) => (
+            e.name(),
+            e.kind().public_code(),
+            retry.name(),
+            Effect::None.name(),
+        ),
+        _ => (
+            CAbiError::FailStopped.code_name(),
+            "unregistered",
+            "unregistered",
+            "unregistered",
+        ),
+    }
 }
 
 fn leaks() -> MutexGuard<'static, BTreeMap<String, (u64, u64)>> {
@@ -192,13 +223,29 @@ pub struct CAbiModule {
 
 /// Buffers a data-path caller owns and lends to the provider for one batch with
 /// [`CAbiModule::run_batch_lent`] (SEAM-16 0.20 §3.19.4). Each buffer is its own allocation, so no output overlaps an
-/// input or another output by construction.
-#[derive(Debug, Default)]
+/// input or another output by construction. Its `Debug` shows buffer counts and byte totals, never a payload byte.
+#[derive(Default)]
 pub struct LentBatch {
     /// The batch's input buffers, read by the provider.
     pub inputs: Vec<Box<[u8]>>,
     /// The batch's output buffers, written by the provider.
     pub outputs: Vec<Box<[u8]>>,
+}
+
+// SEAM-18 INV-TEL-07: payload bytes have no log form; a batch (or a `LentError` carrying one) formats as counts and
+// lengths, so an error formatted with `{:?}` stays a few dozen bytes whatever the batch holds
+impl fmt::Debug for LentBatch {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        let total = |bufs: &[Box<[u8]>]| bufs.iter().map(|b| b.len() as u64).sum::<u64>();
+        write!(
+            f,
+            "LentBatch {{ inputs: {} buffers / {} bytes, outputs: {} buffers / {} bytes }}",
+            self.inputs.len(),
+            total(&self.inputs),
+            self.outputs.len(),
+            total(&self.outputs)
+        )
+    }
 }
 
 /// Why a lent batch did not complete, and whether its buffers came back. `returned` is `None` only after a fail-stop
@@ -362,9 +409,12 @@ impl CAbiModule {
 
     /// Runs one batch to its completion over borrowed slices, by copying: `inputs` are copied into owned buffers, the
     /// batch runs through [`CAbiModule::run_batch_lent`], and the outputs are copied back only after a successful
-    /// completion. **Never the data path** (SEAM-16 0.20 §3.19.4, D36): the copy exists for a caller that holds only
-    /// borrowed slices, whose lifetime ends when this call returns, so they can never be lent to a provider that may
-    /// keep a pointer past a fail-stop. A data-path caller owns its buffers and lends them with `run_batch_lent`.
+    /// completion. **Never the data path** (§3.19.4; the XO's ruling of 4 November 2026): the module-owned staging
+    /// copy exists only for a caller that cannot move its buffers in (borrowed or non-owned buffers, off the data path)
+    /// and for the measurement prototype. A borrowed slice's lifetime ends when this call returns, so it can never be
+    /// lent to a provider that may keep a pointer past a fail-stop. The data path (compression, encryption, EC) owns its
+    /// buffers and lends them with `run_batch_lent`; CT-EXT-97 refuses any product caller of this method that its
+    /// allowlist does not name.
     /// Returns the provider's `out_len`, never above the outputs' total length (a larger one is refused as
     /// `Provider(NVSTX_E_INTERNAL)` and the outputs are left untouched).
     pub fn run_batch(
@@ -465,6 +515,8 @@ impl CAbiModule {
                 op_id,
             )
         };
+        // SEAM-16 INV-EXT-30: a panic, a broken poll or a completion missing after cancel and grace fail-stop the module
+        // and hand the batch to `fail_stop`, which leaks it; no fail-stop path returns or drops a lent buffer
         if status == NVSTX_E_PANIC {
             return Err(self.fail_stop(batch));
         }
@@ -551,8 +603,8 @@ impl CAbiModule {
             .map(|d| d.len)
             .fold(0u64, u64::saturating_add);
         let leaked_bytes = buf_bytes.saturating_add(desc_bytes);
-        // leaked before anything else runs (the tally, the event): an unwind out of a log subscriber then has nothing
-        // the provider may still hold to drop, here or in the module's own drop
+        // SEAM-16 INV-EXT-30: leaked before anything else runs (the tally, the event), so an unwind out of a log
+        // subscriber has nothing the provider may still hold to drop, here or in the module's own drop
         let LentBatch { inputs, outputs } = batch;
         let _: &mut [Box<[u8]>] = inputs.leak();
         let _: &mut [Box<[u8]>] = outputs.leak();
@@ -565,10 +617,17 @@ impl CAbiModule {
             e.1 = e.1.saturating_add(leaked_bytes);
             *e
         };
-        if family_batches >= LEAK_CAP_BATCHES || family_bytes >= LEAK_CAP_BYTES {
+        let capped_now = family_batches >= LEAK_CAP_BATCHES || family_bytes >= LEAK_CAP_BYTES;
+        if capped_now {
             ANY_CAPPED.store(true, Ordering::Release);
         }
+        let (code, kind, retry, effect) = leak_err_fields(capped_now);
+        // SEAM-20 INV-ERR-37: the event carries SEAM-18's `err` object with the registered code and kind
         tracing::error!(
+            err.code = code,
+            err.kind = kind,
+            err.retry = retry,
+            err.effect = effect,
             family = %self.family,
             leaked_bytes,
             family_leaked_batches = family_batches,
