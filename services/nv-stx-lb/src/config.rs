@@ -34,6 +34,25 @@ pub(crate) struct Values {
     runtime_dir: Option<String>,
     #[cfg(feature = "bed-file-identity")]
     identity: Identity,
+    /// P5-3c-2: the SEAM-19 bootstrap `[topology]` keys `site`, `rack` and `server` (node.toml, SEAM-19 §3.10; SEAM-11
+    /// owns their meaning), carried into the effective config for the lb's HELLO `topology` (SEAM-08 §3.6). No new key
+    /// is defined here. Required in a bed build, whose HELLO needs them; absent elsewhere (a production build starts no
+    /// client, XO D-R3), where the table is an unknown key.
+    #[cfg(feature = "bed-file-identity")]
+    topology: Topology,
+}
+
+/// The SEAM-19 bootstrap `topology.site`, `topology.rack` and `topology.server` keys, as the HELLO carries them.
+#[cfg(feature = "bed-file-identity")]
+#[derive(Clone, Debug, Deserialize, PartialEq, Eq)]
+#[serde(deny_unknown_fields)]
+pub(crate) struct Topology {
+    /// SEAM-02 `SiteName`.
+    pub(crate) site: String,
+    /// SEAM-02 `RackName`.
+    pub(crate) rack: String,
+    /// SEAM-02 `ServerName`.
+    pub(crate) server: String,
 }
 
 #[derive(Debug, Deserialize)]
@@ -102,6 +121,9 @@ pub(crate) struct LbConfig {
     /// The bed's identity files.
     #[cfg(feature = "bed-file-identity")]
     pub(crate) identity: IdentityFiles,
+    /// The topology labels of the lb's HELLO (each 1-63 bytes, SEAM-08 §3.6).
+    #[cfg(feature = "bed-file-identity")]
+    pub(crate) topology: Topology,
     /// The effective-config generation.
     pub(crate) generation: u64,
 }
@@ -319,6 +341,22 @@ pub(crate) fn parse_with(bytes: &[u8], uids: UidView) -> Result<LbConfig, LbConf
         private_key_file(&f.s3_key, "identity.files.s3_key", uids)?;
         f
     };
+    #[cfg(feature = "bed-file-identity")]
+    let topology = {
+        let t = v.topology;
+        for (s, key) in [
+            (&t.site, "topology.site"),
+            (&t.rack, "topology.rack"),
+            (&t.server, "topology.server"),
+        ] {
+            // SEAM-08 §3.6: a HELLO topology label is 1-63 bytes; a label storage would refuse is a configuration
+            // error now, never a session that cannot form
+            if s.is_empty() || s.len() > nv_stx_rpc::hello::MAX_LABEL {
+                return Err(field(key, "must be 1-63 bytes"));
+            }
+        }
+        t
+    };
     Ok(LbConfig {
         frontend: PlaneBinding {
             plane: NetworkPlane::Frontend,
@@ -337,6 +375,8 @@ pub(crate) fn parse_with(bytes: &[u8], uids: UidView) -> Result<LbConfig, LbConf
         runtime_dir,
         #[cfg(feature = "bed-file-identity")]
         identity,
+        #[cfg(feature = "bed-file-identity")]
+        topology,
         generation: eff.generation,
     })
 }
