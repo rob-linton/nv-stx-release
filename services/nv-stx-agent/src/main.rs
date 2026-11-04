@@ -27,6 +27,11 @@ mod journal;
 #[cfg_attr(not(test), allow(dead_code))]
 mod bootstrap_store;
 
+// WP-D0-05 slice S1b: the card's identity floors over the host journal (record 0x8013, SEAM-13 §3.3); the service
+// wires it in with activation (S4c).
+#[cfg_attr(not(test), allow(dead_code))]
+mod identity_floors;
+
 // WP-D1-03 task 3b: reading the core updater's step journal through nv-stx-journal; the service wires it in with the
 // upgrade path. Its reader's tests live in nv-stx-journal, so nothing here calls it in a test build either.
 #[allow(dead_code)]

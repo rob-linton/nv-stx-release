@@ -21,9 +21,9 @@
 #   begin, end  changelog-block only: the marker lines; every line from begin to end is derived
 #
 # Never derived: wire and format versions (rpc-v1 minors, record and format schema versions, feature bits, ABI
-# versions, the SEAM-10 shim's NVSTX_*_SEAM_VERSION defines and their bindgen copies, the SEAM-19 .nvx fixtures'
-# seam_version). xtask's ct_ws_69 tests assert that no entry matches any version-bearing line of the tree under
-# schemas/ outside the headers, nor schemas/rpc/features.toml.
+# versions, the SEAM-10 shim's NVSTX_*_SEAM_VERSION defines and their bindgen copies). xtask's ct_ws_69 tests assert
+# that no entry matches any version-bearing line of the tree under schemas/ outside the headers and the `seam_version`
+# value of the .nvx expect files (the fixture form below, checked at token level), nor schemas/rpc/features.toml.
 
 # The seam document's header row `| Version | 0.48 (draft for M0 freeze) |`: only the first token is derived.
 [[derived]]
@@ -67,7 +67,7 @@ require = '^\s*pub\s+const\s+SEAM_VERSIONS\s*:\s*&\[\(&str,\s*&str\)\]\s*=\s*&\[
 line    = '\(\s*"(?P<seam>SEAM-\d{2})"\s*,\s*"(?P<version>\d+\.\d+)"\s*\)'
 
 # Schema headers (SEAM-01 §3.18; the forms `schemas::header` reads, in its 15-line window); the seam is the file's
-# own `x-nv-stx-seam`. JSON key form:
+# own `x-nv-stx-seam`, or the entry's `seam` group when it has one (the fixture form). JSON key form:
 [[derived]]
 kind     = "schema-header"
 paths    = ["schemas/**.json"]
@@ -90,6 +90,16 @@ paths    = ["schemas/**"]
 exclude  = ["schemas/**/fixtures/**"]
 line     = '^\s*(?:#|//|<!--|\*|--|;)?\s*x-nv-stx-seam-version:\s*(?P<version>\d+\.\d+)(?:\s*-->)?\s*$'
 max-line = 15
+
+# Fixture form: the SEAM-19 .nvx expect files (one JCS line each, keys sorted) carry their seam and its version as the
+# key pair `"seam":"SEAM-NN","seam_version":"X.Y"`; the `seam` group names the seam (SEAM-01 0.61). The value is
+# metadata beside the fixture, never in the `.nvx` bytes or their digest; tools/fixture-ref/nvx.py writes the
+# catalogue's value. Only the value is derived: every other token of the line stays a format value.
+[[derived]]
+kind     = "schema-header"
+paths    = ["schemas/formats/fixtures/artifact/*.expect.json"]
+line     = '"seam":"(?P<seam>SEAM-\d{2})","seam_version":"(?P<version>\d+\.\d+)"[,}]'
+max-line = 1
 
 # Line 1 of every generated file: both digests change when a schema header above changes (SEAM-01 §3.17).
 [[derived]]

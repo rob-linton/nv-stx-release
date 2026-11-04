@@ -39,6 +39,11 @@ use nv_stx_types::topology::{ServiceInstanceRef, ServiceRole};
 // SEAM-02 INV-DM-32: the token is the seal of the kernel-only constructors
 pub(crate) const SEAL: nv_stx_types::MintToken = nv_stx_mint_seal::token();
 
+/// The lb kernel's scoped-capability issuer (SEAM-14 §3.15 "Issuer", INV-AUZ-68), behind the kernel feature
+/// `capabilities` (SEAM-01 `[kernel-features]`: nv-stx-lb).
+#[cfg(feature = "capabilities")]
+pub mod capability;
+
 /// What authentication and the credential binding established for one request: the namespace the credential and the
 /// endpoint both belong to, the principal, and the namespace's current profile, policy generation and epoch.
 #[derive(Clone, Debug)]

@@ -195,12 +195,12 @@ fn ct_dep_11_rust_verifier_agrees_with_the_reference() {
     for name in &names {
         let blob = std::fs::read(d.join(format!("{name}.nvx"))).unwrap();
         let meta = json(&d.join(format!("{name}.expect.json")));
-        // F24 (the SEAM-19 §3.14 fixtures): every expect file carries the document version it was generated under.
-        // This crate's SEAM_VERSION equals the catalogue (cargo xtask check-seams), so a stale stamp means the set
-        // was not regenerated with the seam
+        // The SEAM-19 §3.14 fixtures: every expect file carries the SEAM-19 version of the tree, a derived region the
+        // stamp PR moves with the catalogue (SEAM-01 INV-WS-63). This crate's SEAM_VERSION is derived the same way,
+        // so a difference is a hand edit or a missed stamp, never a missed regeneration
         if meta["seam"] != "SEAM-19" || meta["seam_version"] != nv_stx_package::SEAM_VERSION {
             failures.push(format!(
-                "{name}: seam {} version {}, want SEAM-19 {:?}; regenerate with tools/fixture-ref/nvx.py",
+                "{name}: seam {} version {}, want SEAM-19 {:?}; a hand edit or a missed stamp (cargo xtask seam-stamp)",
                 meta["seam"],
                 meta["seam_version"],
                 nv_stx_package::SEAM_VERSION

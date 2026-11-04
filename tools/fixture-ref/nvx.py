@@ -5,15 +5,18 @@
 #   python3 -I tools/fixture-ref/nvx.py selftest
 #   python3 -I tools/fixture-ref/nvx.py generate schemas/formats/fixtures/artifact
 #   python3 -I tools/fixture-ref/nvx.py check schemas/formats/fixtures/artifact
-# A fixture rewritten together with its codec is rejected unless the SEAM-19 document version changes too (F24).
+# A fixture rewritten together with its codec is rejected unless the SEAM-19 document version changes too (F24): the
+# change carries a SEAM-19 changelog fragment. Each expect file's `seam_version` is the SEAM-19 version of the tree, a
+# SEAM-01 derived region (schemas/workspace/seam-derived.toml): the stamp PR moves it, and this reference writes the
+# catalogue's value, never a literal of its own.
 # The fixture keys are derived from public seed strings: they are test data, never trusted outside a `fixture` policy.
 import base64, hashlib, json, os, re, struct, sys, unicodedata
 from compression import zstd
 
 REFERENCE_VERSION = "10"
 # SEAM-19 0.18: steps 3 and 8 check the SEAM-16 0.9 `extension` (schema, V10 cross-field, V12 text); 0.19: step 8 runs
-# SEAM-16 0.11 §3.6.1's V8 byte rules first; 0.32 (reference v10): step 5 reads the node's version facts strictly
-SEAM_VERSION = "0.28"
+# SEAM-16 0.11 §3.6.1's V8 byte rules first; 0.32 (reference v10): step 5 reads the node's version facts strictly.
+# The SEAM-19 version itself is read from the catalogue (seam_version()).
 ROOT = os.path.dirname(os.path.dirname(os.path.dirname(os.path.abspath(__file__))))
 REL_TYPE = "application/vnd.nv-stx.release-statement.v1+json"
 INTOTO_TYPE = "application/vnd.in-toto+json"
@@ -1735,6 +1738,7 @@ def run_case(blob, run, d):
 
 
 def generate(d):
+    version = seam_version()  # first: a missing catalogue version writes nothing
     os.makedirs(d, exist_ok=True)
     for name, (p, _) in policies().items():
         with open(os.path.join(d, name), "wb") as f: f.write(jcs(p) + b"\n")
@@ -1748,7 +1752,7 @@ def generate(d):
     for name, desc, blob, runs in cases():
         with open(os.path.join(d, name + ".nvx"), "wb") as f: f.write(blob)
         meta = {"schema": "nv-stx.fixture.nvx-expect.v1", "reference": f"tools/fixture-ref/nvx.py v{REFERENCE_VERSION}",
-                "seam": "SEAM-19", "seam_version": SEAM_VERSION, "description": desc,
+                "seam": "SEAM-19", "seam_version": version, "description": desc,
                 "runs": [{k: v for k, v in r.items() if v is not None} for r in runs]}
         if name.startswith("plugin-"):  # V12's Cf rule reads Python's Unicode tables: pin the version they came from
             meta["unidata_version"] = unicodedata.unidata_version
@@ -1764,13 +1768,19 @@ def catalogue_version(seam):
         return next((s.get("version") for s in tomllib.load(f).get("seam", []) if s.get("id") == seam), None)
 
 
+def seam_version():
+    """The SEAM-19 version every expect file carries: the catalogue's, fail closed when it is missing (never null)."""
+    v = catalogue_version("SEAM-19")
+    if not isinstance(v, str) or not re.fullmatch(r"\d+\.\d+", v):
+        raise SystemExit(f"nvx.py: SEAM-19 has no MAJOR.MINOR version in seam-catalogue.toml (got {v!r})")
+    return v
+
+
 def check(d):
     fails, runs = [], 0
-    # every expect file carries the SEAM-19 document version it was generated under; a stamp the catalogue no longer
-    # has means the set was not regenerated with the seam (F24), and a reference at another version would write one
-    want_version = catalogue_version("SEAM-19")
-    if SEAM_VERSION != want_version:
-        fails.append(f"nvx.py SEAM_VERSION {SEAM_VERSION!r} is not the SEAM-19 catalogue version {want_version!r}")
+    # every expect file carries the SEAM-19 version of the tree (a SEAM-01 derived region the stamp PR moves with the
+    # catalogue); one that differs from the catalogue is a hand edit or a missed stamp
+    want_version = seam_version()
     with open(os.path.join(d, "policies.expect.json"), "rb") as f:
         pexp = ijson_loads(f.read())["policies"]
     for name, want in pexp.items():
@@ -1788,7 +1798,7 @@ def check(d):
         with open(os.path.join(d, name + ".expect.json"), "rb") as f: meta = ijson_loads(f.read())
         if meta.get("seam") != "SEAM-19" or meta.get("seam_version") != want_version:
             fails.append(f"{name}: seam {meta.get('seam')!r} version {meta.get('seam_version')!r}, want SEAM-19 "
-                         f"{want_version!r} (the catalogue); regenerate the set with the seam version")
+                         f"{want_version!r} (the catalogue); a hand edit or a missed stamp (cargo xtask seam-stamp)")
         if meta.get("unidata_version", unicodedata.unidata_version) != unicodedata.unidata_version:
             fails.append(f"{name}: generated with Unicode {meta['unidata_version']}, this Python has "
                          f"{unicodedata.unidata_version}; the V12 Cf answer may differ (regenerate deliberately)")

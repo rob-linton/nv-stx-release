@@ -2361,6 +2361,7 @@ dependencies = [
  "crc-fast",
  "crc32c",
  "md-5",
+ "nv-stx-config",
  "nv-stx-dcbor",
  "nv-stx-errors",
  "nv-stx-net",
@@ -2390,8 +2391,10 @@ dependencies = [
  "nv-stx-errors",
  "nv-stx-metadata",
  "nv-stx-mint-seal",
+ "nv-stx-s3",
  "nv-stx-transport",
  "nv-stx-types",
+ "tracing",
 ]
 
 [[package]]

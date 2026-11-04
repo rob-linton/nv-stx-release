@@ -2,10 +2,13 @@
 //! discovery qualification, the root/OS-state exclusion and the XFS superblock UUID read, off card.
 //!
 //! The fsp01 facts below come from `evidence/runs/m0-fsp01-probe-20261101-s1/probe-record.v0.json`:
-//! - `nvme0n1`: KIOXIA BG4, serial 62T2001GNSJ4; p1 `/boot/efi`, p2 `/` ext4;
-//! - `nvme1n1`: model "Linux" (NVMe-oF target), serial 9a42e09bde702f6de890; XFS at `/mnt/kingston1tb`, reached over
+//! - `nvme0n1`: KIOXIA BG4, a 12-character upper-case serial; p1 `/boot/efi`, p2 `/` ext4;
+//! - `nvme1n1`: model "Linux" (NVMe-oF target), a 20-hex-digit serial; XFS at `/mnt/kingston1tb`, reached over
 //!   NVMe-oF/RDMA;
 //! - `mmcblk0`: unused.
+//!
+//! The serials are synthetic stand-ins of the same length and character classes since 5 November 2026 (XO order:
+//! hardware serials are kept out of the tree; the record's own values are now redacted).
 //!
 //! The mountinfo lines and device numbers are constructed from those facts, not captured verbatim, and the
 //! `transport` value `rdma` is the expected sysfs value. Reading fsp01's `/sys/class/nvme/nvme*/transport` is the
@@ -80,9 +83,9 @@ fn probe(mount_id: u64) -> CandidateProbe {
 
 fn fsp01() -> HostFacts {
     let mut nvme0 = disk("nvme0n1", (259, 0), &[(259, 1), (259, 2)], Some("pcie\n"));
-    nvme0.identity = ident("62T2001GNSJ4");
+    nvme0.identity = ident("FAKE0BOOT001");
     let mut nvme1 = disk("nvme1n1", (259, 3), &[], Some("rdma\n"));
-    nvme1.identity = ident("9a42e09bde702f6de890");
+    nvme1.identity = ident("da7ad15c000000000001");
     HostFacts {
         mounts: parse_mountinfo(FSP01_MOUNTINFO).unwrap(),
         disks: vec![nvme0, nvme1, disk("mmcblk0", (179, 0), &[], None)],
@@ -108,7 +111,7 @@ fn ct_pf_32_unit_fsp01_host_exported_is_development_only() {
     assert_eq!(rs.len(), 1, "{rs:?}");
     let r = &rs[0];
     assert_eq!(r.mount_ref, "/mnt/kingston1tb");
-    assert_eq!(r.device.serial, "9a42e09bde702f6de890");
+    assert_eq!(r.device.serial, "da7ad15c000000000001");
     assert_eq!(
         r.attachment,
         Attachment::HostExported {

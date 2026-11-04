@@ -10,7 +10,7 @@
 | nv-stx services and tools involved | **nv-stx-verifier** (owner: device-evidence verification, `AdmissionPolicy` evaluation, signed scoped admission decisions, service-identity certificate issuance, revocation feed; never approves its own requester; holds no key-custody credentials). **nv-stx-agent** with its built-in management host (card activation identity: `NodeId` and the card management key; evidence collection and relay; service CSR relay; identity floors in the host journal; per-role readiness gating; the local side of console enrollment; cannot approve its own attestation). **nv-stx-lb** (service identity `lb`; holds namespace endpoint TLS identities through `EndpointIdentity`; mTLS client to nv-stx-storage, the CP-019 adapter and nv-stx-kms; checks admission of every routing candidate and RDMA peer). **nv-stx-storage** (service identity `storage`; mTLS server for LB and peer storage; holds the CP-019 metadata-plane client identity; hosts the TiKV/PD processes whose identities this seam issues). **nv-stx-kms** (member identity `kms`, plus an `svc` leaf with role `kms` used only as a `verifier.api` client and (0.8) the K1 `audit-seal` signer; admitted by already trusted peers plus an independent security-administrator bootstrap; verifies recipient identity and admission at every lease acquisition and renewal; supplies peer evidence to the verifier). **nv-stx-console** (one logical console TLS identity shared by HA replicas; issues card management credentials bound to the card key; never issues service identities, production admission or data keys). **Extension host** (`crates/nv-stx-extension`, inside nv-stx-storage and, with feature `gate`, nv-stx-lb per SEAM-16 OD-EXT-04; never inside nv-stx-agent, SEAM-01 INV-WS-33) and **plugin workers** (local bucket workers never receive service keys; remote workers use admitted service identities). **Provider processes** `nv-stx-provider@<cp>` (CP-005, CP-006, CP-020, CP-023, the reference `AuthenticationProvider` and the SEAM-26 `nv-stx-provider@nvi-*` adapters; each runs with its own explicit `svc` identity `plugin-worker/q/<package>`; CP-023's identity is the peer identity from which CP-019 derives administrative scope). **nv-stx-frontend** (the optional BlueField-hosted HAProxy unit, SEAM-19: holds only a readiness-probe client certificate accepted on `lb.readiness`). **nv-stxctl** (`attestation` and `identity` command groups, `console register`, local `development enable/disable`; shows fingerprints, never private keys). **nv-stx-plugin** and **pdk-mcp** (development trust domain only; `/nv-dev-core` approves exactly one matching enrollment request; never export the card private key). Third parties: TiKV/PD (metadata-plane mTLS identities, not independently attested), HAProxy (readiness-probe client certificate only, no customer TLS keys, not attested), NVIDIA BMC and device firmware (evidence transport and source, never self-authorizing), NVIDIA attestation collateral (certificate chains and reference values), external HSM/KMS, S3 clients and console browsers (declared non-NVIDIA trust policies) |
 | Owning crates | `crates/nv-stx-identity` (identity names and codecs, trust bundle, claims model, `AttestationProvider`, `EvidenceSource`, `AdmissionPolicy`, `EndpointIdentity`, `ServiceKeyStore`, decision codec and verification, certificate profiles and CSR handling, rustls configuration builders and peer verifiers, local peer proof, revocation-feed client, identity floors); `services/nv-stx-verifier` (implementing service with `seams-owned = []`, since services own no seam, SEAM-01 §3.2: verifier worker, admission signer, issuing CAs, revocation feed, replicated verifier journal, bootstrap ceremony). (0.25) The hardware evidence formats are implemented by the attestation providers `providers/attest-tpm` (`nv-stx-attest-tpm`, format 4) and `providers/attest-bf3` (`nv-stx-attest-bf3`, format 1), which own no seam (SEAM-16 §3.19.6) |
 | Consuming crates/services | `services/nv-stx-agent` (activation, enrollment identity, evidence collection, CSR relay, readiness gating), `services/nv-stx-lb`, `services/nv-stx-storage`, `services/nv-stx-kms`, `services/nv-stx-console`, `crates/nv-stx-kernel` (admission references in capabilities and RequestContext), `crates/nv-stx-rpc` (HELLO identity and channel-binding fields), `crates/nv-stx-transport` (mTLS and Unix-domain sessions, RDMA peer admission), `crates/nv-stx-kms-client` and `crates/nv-stx-kms-proto` (recipient identity), `crates/nv-stx-kms-core` (peer admission before replication/unseal), `crates/nv-stx-console-proto` (enrollment identity fields), `crates/nv-stx-mgmt-api` (admission, trust, certificate and endpoint routes), `crates/nv-stx-auth` (service principals, node-maintenance audience), `crates/nv-stx-extension` (product-service identities, worker identity rule), `crates/nv-stx-telemetry` (audit events, admission metrics), `crates/nv-stx-topology` (inventory association of node and device), `crates/nv-stx-net` (listener bindings), `crates/nv-stx-config` (identity tunables), `providers/cp-019-tikv-metadata` (metadata-plane client identity), `providers/cp-020-rack-telemetry` (publisher identity), `providers/cp-021-s3` (endpoint binding consumer), `providers/cp-023-admin` and `providers/authn-reference` (provider-process `svc` identities), `tools/nv-stxctl`, `tools/nv-stx-plugin`, `tools/pdk-mcp`, `crates/nv-stx-testkit` |
-| Machine-readable schemas | `schemas/records/id/claim-keys.v1.toml`, `schemas/records/id/challenge.v1.cddl` (historic since 0.25), `schemas/records/id/challenge.v2.cddl` (0.25), `schemas/rpc/id/attest-collect.v1.cddl` (0.25, SEAM-16 §3.19.6 `Collect`), `schemas/records/id/evidence-bundle.v1.cddl`, `schemas/records/id/admission-decision.v1.cddl`, `schemas/records/id/admission-signers.v1.cddl` (0.22, §3.15a), `schemas/records/id/revocation-feed.v1.cddl`, `schemas/records/id/trust-bundle.v1.cddl`, `schemas/records/id/enrollment-grant.v1.cddl`, `schemas/records/id/admission-policy.v1.schema.json`, `schemas/records/id/reference-set.v1.schema.json`, `schemas/records/id/identity-floors.v1.schema.json`, `schemas/records/id/cert-profiles.v1.toml`, `schemas/records/id/local-peer-proof.v1.md` (byte layout), `schemas/rpc/id/v1/verifier.proto`, `schemas/rpc/id/v1/verifier-peer.proto`, `schemas/errors/id.v1.toml` (shared with ERR), `schemas/config/identity.v1.schema.json` (shared with DEP), `schemas/records/id/fixtures/` (golden decisions, feeds, bundles; sanitized BF3 evidence fixtures) (all to be created) |
+| Machine-readable schemas | `schemas/records/id/claim-keys.v1.toml`, `schemas/records/id/challenge.v1.cddl` (historic since 0.25), `schemas/records/id/challenge.v2.cddl` (0.25), `schemas/rpc/id/attest-collect.v1.cddl` (0.25, SEAM-16 §3.19.6 `Collect`), `schemas/records/id/evidence-bundle.v1.cddl`, `schemas/records/id/admission-decision.v1.cddl`, `schemas/records/id/admission-signers.v1.cddl` (0.22, §3.15a), `schemas/records/id/revocation-feed.v1.cddl`, `schemas/records/id/trust-bundle.v1.cddl`, `schemas/records/id/enrollment-grant.v1.cddl`, `schemas/records/id/admission-policy.v1.schema.json`, `schemas/records/id/reference-set.v1.schema.json`, `schemas/records/id/identity-floors.v1.cddl` (0.26; record `0x8013`, replacing the never-created `identity-floors.v1.schema.json`), `schemas/records/id/cert-profiles.v1.toml`, `schemas/records/id/local-peer-proof.v1.md` (byte layout), `schemas/rpc/id/v1/verifier.proto`, `schemas/rpc/id/v1/verifier-peer.proto`, `schemas/errors/id.v1.toml` (shared with ERR), `schemas/config/identity.v1.schema.json` (shared with DEP), `schemas/records/id/fixtures/` (golden decisions, feeds, bundles; sanitized BF3 evidence fixtures) (all to be created) |
 | Architecture sources | MVP §1 (L12, L26, L30, L40); §3 (L124-L146, L155-L190, L206, L212, L218, L234, L242, L248-L256, L258-L283); §4 (L290, L310, L327-L328, L333, L345, L349); §6 (L385, L397, L428, L448); §9 (L611, L613); §10 (L631, L647, L663-L667, L680, L692-L698, L708, L726-L730); §11 (L778); §12 (L828, L846, L854-L880, L900, L934, L950, L956); §14 (L1011); §15 (L1017-L1033, L1073-L1077); §16 (L1095, L1145, L1189, L1193); §17 (L1201-L1208); §18 (L1260, L1295, L1299, L1305, L1323, L1339-L1342, L1350, L1362, L1364); §19 (L1378, L1394); §20 (L1420, L1434, L1445, L1522-L1540); §21 (L1554-L1585); §22 (L1609, L1630, L1645, L1646, L1672); §23 (L1682-L1690, L1744-L1756); ADMIN §1.1 (L21-L46), §1.2 (L54), §1.3 (L58-L74), §2 (L80, L87), §3 (L97), §3.1 (L114-L128), §4 (L140), §5 (L172), §5.2 (L198-L202), §8 (L259), §9.2 (L282), §9.3 (L295, L301), §9.4 (L314-L320), §9.5 (L328-L344), §9.7 (L366); DIST §2 (L27-L37), §2.1 (L51-L65), §2.2 (L69-L71), §3 (L83-L96), §4 (L115-L121), §6 (L148-L155); PDE §1 (L17), §2 (L27-L43), §3 (L56-L68), §4 (L74-L99), §5 (L105), §6 (L135), §7 (L139-L155), §8 (L160-L168); PCFG (L13, L56-L58, L81, L93-L95, L195-L201); MKT (L17, L23-L29, L66, L86, L125-L129, L152, L182-L184, L247, L263, L336, L390, L432-L436, L456, L517-L553, L616, L628, L661-L685, L712, L735-L774); CPD (L17-L29, L37, L49, L55, L159, L178, L183, L198, L250-L265); COV (L23, L35-L36, L48, L54, L60, L79-L87, L136-L148, L163, L215-L241); CONF §1 (L15-L23), §1.1 (L34, L42), §1.2 (L48), §1.3 (L68-L69), §1.4 (L80), §3 (L110-L120), §4 (L142), §5 (L163, L223-L282), §7 (L314-L322), §9.1 (L351-L353), §10 (L357), §12 (L421-L465), §13.2 (L497), §14 (L529-L579), §15 (L613-L625); NVI §2 (L23, L29, L35, L85, L91), §3 (L128), §4 (L146-L148), §5 (L152, L160), §6 (L166, L179); CHECK (L29, L66, L86, L100, L149-L151, L244-L251); FUTURE-FEATURES FF-001 (L60); FUTURE-AI-DATA-CENTER-PLAN §8 (L117); added in review: MVP §3 (L164, L204, L236, L254), §10 (L730), §12 (L956), §18 (L1315-L1316), §21 (L1573, L1576, L1580), §23 (L1686); ADMIN §1.1 (L32), §1.3 (L64); CONF §3.1 (L112-L114), §4 (L142); NVI §2 (L21) |
 
 ## 1 Purpose and boundary
@@ -329,13 +329,100 @@ pub trait FloorStore: Send + Sync {
 ```
 
 [PROPOSED] `floor_mac` detects accidental corruption and casual edits; it is not a security boundary against a
-root user on the card, which the baseline trusts [ARCH] (MVP §3 L260). The verifier and console keep their own
-copies of the floors they issue (key epoch, admission and credential generations), so a rolled-back card is
-detected remotely at the next exchange.
+root user on the card, which the baseline trusts [ARCH] (MVP §3 L260).
+- **Remote copies.** The verifier and console keep their own copies of the floors they issue or observe: key epoch,
+  admission and credential generations, and (0.26) `development_epoch` and `mode`. So a rolled-back card is detected
+  remotely at the next exchange.
+- **fsp01 has no remote copy.** The single development card has no production verifier, so it has none of the
+  verifier's copies. That is acceptable only because the bed produces development evidence only (operator decision,
+  31 October 2026 (D24)).
 
-[PROPOSED] SEAM-19 sketches `NodeMode` in `services/nv-stx-agent/src/devmode.rs`. An L2 crate cannot depend on a
-service crate (SEAM-01 §3.3), so this seam asks SEAM-19 to host the enum in its L1 crate `nv-stx-config` (module
-`devmode`), with SEAM-19 remaining the owner of its values and transitions (§13 item 5).
+[PROPOSED] SEAM-19 hosts `NodeMode` in its L1 crate `nv-stx-config` (module `devmode`; SEAM-19 0.31 §3.21), because
+an L2 crate cannot depend on a service crate (SEAM-01 §3.3). SEAM-19 remains the owner of its values and transitions.
+The request of §13 item 5 is answered.
+
+**`IdentityFloors` in code (0.26, WP-D0-05 S1b).** [PROPOSED]
+
+1. **The type.** `nv_stx_identity::floors::IdentityFloors` has the fields of the sketch, with three deviations:
+   - `schema_version` is the frame's `payload_version` (1). It is not repeated inside the payload, as for every host
+     payload (SEAM-19 §3.20).
+   - `role_admission` is keyed by `ServiceRole::code()` (u16; `ServiceRole` has no order), and read through
+     `role()`/`set_role()`/`roles()`.
+   - `floor_mac` is a property of the encoded bytes, computed by `encode` and checked by `decode`. It is not a field.
+
+   The edge `nv-stx-identity` → `nv-stx-config` (L2 → L1) carries `NodeMode`. `FloorStore` is as sketched, with
+   `IdError` written as `floors::FloorError`, and it is not dyn-compatible (`advance` is generic).
+2. **Payload `identity-floors-v1`.** Record type `0x8013`, `payload_version` 1, `schemas/records/id/identity-floors.v1.cddl`.
+   It is one `nvstx-dcbor-v1` map with uint keys (SEAM-02 §3.16b), decoded strictly: an unknown key, a missing
+   required key, a non-canonical encoding or another `payload_version` is refused. `encode` refuses what `decode`
+   refuses.
+
+   | Key | Field | Rule |
+   |---|---|---|
+   | 1 | `node_id` | bstr 16, not all zero |
+   | 2 | `cluster_id` | bstr 16, not all zero; optional (absent = not joined) |
+   | 3 | `key_epoch` | uint ≥ 1 |
+   | 4 | `mk_fingerprint` | bstr 32, the §3.5 `NodeFingerprint` |
+   | 5 | `development_epoch` | uint ≥ 1 |
+   | 6 | `mode` | uint, a SEAM-19 §3.21 `NodeMode` tag, read unnarrowed (`from_code(u64)`) |
+   | 7 | `trust_bundle_generation` | uint ≥ 1; optional |
+   | 8 | `revocation_feed_generation` | uint ≥ 1; optional |
+   | 9 | `role_admission` | map of `ServiceRole` code ⇒ uint ≥ 1; canonical, so ascending; may be empty |
+   | 10 | `floor_mac` | bstr 32 |
+
+3. **The MAC.** `floor_mac = HMAC-SHA-256(K, "nv-stx/identity-floors/v1" || 0x00 || dcbor(the map of keys 1..9))`,
+   where `K = ServiceKeyStore::derive_secret("mk", "nv-stx/identity-floors-mac/v1")` (§3.5 baseline item 3). It is
+   verified in constant time. A mismatch means the floors are damaged.
+4. **The no-decrease rules** (`floors::check_step(prev, next)`, run on every load and before every write):
+   - `node_id` never changes (INV-ID-13);
+   - `cluster_id` is set once;
+   - `key_epoch`, `development_epoch` and each generation never decrease, and a set generation is never removed;
+   - every role with a floor keeps one, never lower;
+   - `mk_fingerprint` changes exactly when `key_epoch` increases;
+   - `mode` may change: its transitions are SEAM-19's.
+
+   A decrease or removal is `FloorError::Rollback`, a changed immutable field is `FloorError::Immutable`, and both are
+   `ID_FLOOR_ROLLBACK`. `floors::check_mode(floors, mode, epoch)` applies the 0x8050 rule above: a
+   `development_epoch` above the record's, or another `mode`, is `ID_FLOOR_ROLLBACK`.
+   - **The same-batch rule.** Every `0x8050` batch carries the `0x8013` advance of `mode` and `development_epoch`
+     (SEAM-19 0.31 §3.21). So a journal with no `0x8050` frame reads as `(Production, 1)`, and floors above that are a
+     rollback.
+   - **Damaged, not a rollback.** Floors that do not decode or do not verify are `FloorError::Damaged`, which has no
+     ID code. The node is management-only and is never reset (ADMIN §1.1 L36).
+   - `floors::encode_next(prev, f, key)` is the one rule set for every writer, including a later multi-record batch.
+5. **The agent's store** (`services/nv-stx-agent/src/identity_floors.rs`). It is one handle over the shared host
+   journal. At open it folds every `0x8013` record in seq order, and each record must:
+   - verify its MAC under the current `MK`;
+   - name the current `MK` (`NodeFingerprint(node_id, MK) == mk_fingerprint`);
+   - pass `check_step` against the record before it.
+
+   The last record then passes `check_mode`.
+   - **The key-store matrix.** No `MK` and no floors is a card never activated, and only `create_initial` (§3.5 step
+     3) works on it. An `MK` without floors (the step-3 crash window, for §3.22 recovery) and floors without an `MK`
+     are damaged.
+   - **The latch.** A rollback, damage, a read-only journal or a `0x8050` frame (no codec yet; SEAM-19 0.31 interim
+     rule) latches the handle: every call answers that error.
+   - **Writes.** A write is one batch, acknowledged after `fdatasync`. A failed write or sync is
+     `FloorError::OutcomeUnknown` and latches the handle (SEAM-20 INV-ERR-13).
+   - **Rotation.** MK rotation is not in this slice: `advance` refuses a `key_epoch` change (`Unsupported`).
+   - **Mode.** `advance` refuses a `mode` or `development_epoch` change (`Unsupported`), because the same-batch rule
+     puts it in the batch of its `0x8050` record, which has no codec yet. Written alone, it would fail `check_mode` at
+     the next open and latch the node.
+6. **The local and remote boundary.** Detected locally:
+   - an older record replayed or appended;
+   - an edited record, at any position (the MAC);
+   - a swapped `MK`;
+   - floors lost while the `MK` exists;
+   - floors that disagree with the mode record.
+
+   A restore of the whole journal to an older, self-consistent copy under the same `MK` is detected only remotely,
+   by the copies above.
+7. **Not yet.**
+   - The `NodeId` cross-check against `0x8010 NodeIdentityRef` comes with its own slice.
+   - The `0x8020`/`0x8021` floors come with the CON payload codecs.
+   - The `id.*` audit record and log line at a latch, and the wiring into the service, are WP-D0-05 S4c.
+   - CT-ID-70 is the unit and golden half of CT-ID-15. Its real-card half (core upgrade, package removal, development
+     toggling on fsp01) stays open.
 
 ### 3.4 Trust anchors and the trust bundle
 
@@ -436,8 +523,9 @@ replaces it.
    - If an `mk` key already exists, it is `ActivationError::AlreadyActivated`: a second activation never creates a new
      `NodeId` or `MK` (INV-ID-13). That includes a key left without floors by a crash between step 3's two writes,
      which recovery (§3.22) must resolve.
-5. The floors half of step 3 (record 0x8013) is the next slice, which needs SEAM-19 `NodeMode` in `nv-stx-config`
-   (§13 item 5).
+5. The floors half of step 3 (record 0x8013) is the agent's `JournalFloorStore::create_initial` (0.26, §3.3
+   "`IdentityFloors` in code"). It writes key epoch 1 and `Production` at development epoch 1, only for the `MK` now
+   in the key store, and only on a journal with no floors. Before 0.26 this was a later slice.
 6. Typing the bytes as SEAM-02 `NodeId` happens in nv-stx-agent. SEAM-02 §3.2 names nv-stx-agent as the issuer of
    kind 0x0010, but SEAM-01's `[mint]` table grants `mint-ids` only to the kernel, the verifier and the console. The
    grant is requested from SEAM-01 (§13 item 5).
@@ -2590,7 +2678,7 @@ actions.
 | CT-ID-12 | Revocation entry closes live lb⇄storage sessions within budget; RDMA fenced before reuse | real-card (UDS/TCP) / multi-card (RDMA) |
 | CT-ID-13 | Verifier down: roles run to `not_after`, then drain/fence; data, replicas and quorum untouched (MVP §3 L278) | real-card / multi-card (quorum) |
 | CT-ID-14 | Feed older than `identity.feed.max_staleness_s` blocks new KMS leases and admissions; existing leases not extended | real-card |
-| CT-ID-15 | Floors: rollback of the host journal detected; `NodeId` and floors preserved across core upgrade, package removal and development toggling (ADMIN §1.1 L36-L38) | real-card |
+| CT-ID-15 | Floors: rollback of the host journal detected; `NodeId` and floors preserved across core upgrade, package removal and development toggling (ADMIN §1.1 L36-L38). Its unit and golden half is CT-ID-70 (0.26); the real-card half stays open until the agent wires the store in (S4c) | real-card |
 | CT-ID-16 | Enrollment identity negatives: console pin mismatch, code replay, expired request, identity substitution, wrong-console approval; polling credential absent from logs (ADMIN §8 L259; MVP §18 L1340) | real-card |
 | CT-ID-17 | `/nv-dev-core` approves only the matching request; stops on fingerprint mismatch or another owner; never exports MK | real-card |
 | CT-ID-18 | Rebinding: claim reset or reused code never rebinds; owner transfer works; unbind keeps floors and local recovery | real-card |
@@ -2644,6 +2732,7 @@ actions.
 | CT-ID-66 | (0.22) The bed admission-signers file (§3.15a; INV-ID-56). Oracle: `tests/vectors/admission-signers-v1.txt`, written by the independent `tools/fixture-ref/id_admission_signers_ref.py` (its own deterministic-CBOR encoder, P-256 points computed in pure Python; `--check` reproduces it). `tests/ct_id_66_admission_signers.rs` (feature `bed-files`). **PRESERVE:** the two- and one-signer files decode and re-encode byte for byte; sixteen signers fit under the cap; a decision signed by a listed member verifies through `verify_decision` with the file's `member_keys()`, trust domain and cluster; the one-key `Pkcs8KeyStore` signs a proof that verifies. **DENY:** a `prod` trust domain (`ProductionTrustDomain`), `dev`, `dev-`, an upper-case, spaced, hyphenated or 17-character `<id>` (PRESERVE: 1- and 16-character ids), version 2, an extra key, no signers and seventeen, a duplicate member and a duplicate key, an all-zero cluster, an invalid and a 64-byte key, a trailing byte, unsorted keys, a duplicate map key, a non-canonical head, an over-cap input; the same decision against a file without its member; `Pkcs8KeyStore` for another key name, `generate`, and a non-key document. **Falsification:** dropping the `dev-` check accepts the `prod` case; dropping the duplicate check accepts both duplicate cases | unit / golden-vector |
 | CT-ID-67 | (0.23) The bed chain check (§3.15a "Symmetric bed checks" item 1; INV-ID-57). `tests/ct_id_67_chain_to_bundle.rs`: certificates issued by rcgen directly in the test (not the crate's `bed_pki` tooling) and PEM written by the test's own base64. **PRESERVE:** a clientAuth leaf and a serverAuth leaf under the bundle CA verify with their usage and the leaf is returned; `[leaf, intermediate]` reaches the root; a two-certificate bundle gives two anchors and a chain PEM keeps its order. **DENY:** each leaf under the other usage, a leaf alone without its intermediate, a leaf from another CA, `now` after `notAfter` and before `notBefore`, one flipped signature bit, a non-certificate leaf, an empty chain, no anchors, an empty bundle, a bundle with only a key section, a broken base64 body and a non-certificate body: all `ID_CERT_CHAIN_INVALID`. The binary-level half (storage refuses an lb chain from another CA; an lb that skips the check is caught) is nv-stx-storage's `tests/storage_acceptor.rs` | unit; binary (bed) |
 | CT-ID-69 | (0.25) The static format table and the provider boundary (§3.8 "Evidence formats", "Attestation providers in the verifier"; INV-ID-59, INV-ID-52, INV-ID-53; with SEAM-16 CT-EXT-90, verifier half; tests tagged with both IDs). Core (`crates/nv-stx-identity`, unit): **table** `ct_id_69_format_table_columns`: the four rows' owner, profile and three columns, codes 0 and 5 absent, code 3 never a `FormatCode`, each profile admits its own rows only. **Registration** `ct_id_69_registration_follows_the_table`, `ct_id_69_linked_providers_dispatch_by_code`: DENY an unknown code, code 4 under `bluefield`, code 1 under `generic-host`, codes 2 and 3, a duplicate (refusals register nothing); PRESERVE 4 under `generic-host` and 1 under `bluefield`, the request built through the provider. **Request** `ct_id_69_request_bounds_and_provider`: DENY a selector of 0 and 257 bytes, a selector where the row takes none and none where it takes one, a provider other than the format; PRESERVE 1 and 256 bytes. **Zero providers** `ct_ext_90_zero_providers_refuse_every_hardware_format`: no challenge for codes 1 and 4 (`NoProvider`), their evidence refused at row 1 (`ID_UNSUPPORTED_EVIDENCE_FORMAT`) without consuming a challenge; PRESERVE `DevelopmentNone` in the development domain. **INV-ID-53 in core** `ct_id_69_inv_id_53_checks_read_the_table`, on a synthetic test-only row that sets every column: DENY a chain naming no root (row 4) and evidence with neither signer name nor public area (row 5); PRESERVE the honest synthetic flow and code 1 without them. **Row 6 in core** `ct_id_69_row_6_compares_the_decoded_selector_in_core`: DENY a selector decoding to another target and a caller value beside the selector. Provider (`providers/attest-tpm`, feature `verify`): PRESERVE the CT-ID-58 quote verifies end to end through core `verify_evidence` with the provider linked and the challenge carried as wire v2. Verifier (`services/nv-stx-verifier`): start registers exactly the selected providers; `--no-default-features` serves only `DevelopmentNone`. **Falsification:** `fits` ignoring the table, registration accepting a profile mismatch, row 6 skipping `selector_task`, v1 accepted, and the two columns ignored each turn a named DENY red | unit |
+| CT-ID-70 | (0.26) `IdentityFloors` payload v1 and the no-decrease rules (§3.3 "`IdentityFloors` in code"; INV-ID-12, INV-ID-13): `crates/nv-stx-identity/tests/ct_id_70_identity_floors.rs` on `tests/vectors/identity-floors-v1.txt`, written by the independent reference `tools/fixture-ref/identity_floors_ref.py` (`--print` / `--check`). **PRESERVE:** six valid records decode to their listed fields and re-encode byte for byte, MAC included. **DENY:** 39 invalid ones (roles out of order among them) are each refused in their class: version, CBOR, key, field or MAC. **Rules, both halves:** each decrease (key epoch, development epoch, both generations, a role) and each removal or immutable change is refused, paired with the legitimate increase or first set; a mode or epoch disagreement with the mode record is refused. The agent's journal-backed store is tested in `identity_floors` (unit): a replayed older record is a rollback; an edited middle record, a swapped `MK`, `MK` without floors, floors without `MK`, a `0x8050` frame and a damaged journal latch damaged; a decrease writes nothing; a failed write is outcome-unknown. It is the unit half of CT-ID-15 | unit + golden |
 
 ## 11 Related seams
 
@@ -2729,7 +2818,8 @@ A change to this seam updates, in the same change set:
    example a new ID kind updates SEAM-02's registry (SEAM-02 OD-DM-20 records the ID range `0x00E0-0x00EF`), a
    new route updates SEAM-17, a new audit event updates SEAM-18. Open cross-seam requests from this document:
    SEAM-02 declares `ClaimClass` in `nv-stx-types` and adds `ServiceRole::Frontend`; SEAM-19 adds host-journal
-   record `0x8013 IdentityFloors` and hosts `NodeMode` in `nv-stx-config`; SEAM-01 grants nv-stx-agent `mint-ids`
+   record `0x8013 IdentityFloors` and hosts `NodeMode` in `nv-stx-config` (both answered: the registry row, and
+   SEAM-19 0.31 `devmode::NodeMode`); SEAM-01 grants nv-stx-agent `mint-ids`
    for kind 0x0010 `NodeId` only, matching SEAM-02 §3.2's issuer column (§3.5, 0.14); SEAM-12 renders the frontend readiness
    certificate and pins it by `frontends[].identity_ref`; SEAM-18 registers the `id.*` kinds and metrics marked "requested"
    in §3.24; SEAM-14 registers `mgmt:system.admission.evidence.read`; SEAM-16 carries `admission_result` in the

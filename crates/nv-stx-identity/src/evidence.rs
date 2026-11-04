@@ -284,6 +284,9 @@ pub enum IdCode {
     AdmissionRevoked,
     /// A certificate of a service chain is outside its validity (§6.1; §3.15 check 2; raised by `names`).
     CertExpired,
+    /// A stored or presented identity floor below the floor, removed, or immutable but changed (§6.1; §3.3; raised by
+    /// `floors`, INV-ID-12).
+    FloorRollback,
 }
 
 impl IdCode {
@@ -312,6 +315,7 @@ impl IdCode {
             IdCode::AdmissionExpired => "ID_ADMISSION_EXPIRED",
             IdCode::AdmissionRevoked => "ID_ADMISSION_REVOKED",
             IdCode::CertExpired => "ID_CERT_EXPIRED",
+            IdCode::FloorRollback => "ID_FLOOR_ROLLBACK",
         }
     }
 }
