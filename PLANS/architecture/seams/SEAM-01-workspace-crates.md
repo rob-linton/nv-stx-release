@@ -706,6 +706,42 @@ into every crate of a kernel graph and a macro defined anywhere can be invoked f
   refuses that 0.62 allows, except one over-refusal of the base that MED-1 fixed. Adding shapes cannot close them as a
   class; a structural seal on `TypedId::generate` (a `&MintToken` parameter, as the kernel-only constructors carry,
   CT-WS-62) would, and it is the SEAM-01 follow-up (0.66, not yet merged).
+- **Rename bindings the scans cannot read (0.62; nv-stx5's CHANGES REQUESTED on #644 at 0a82c5c0)** [PROPOSED].
+  - **The regression it fixes.** The 0.62 alias reader gave an alias that never closes (a macro body,
+    `item! { type X = nv_stx_metadata::MetadataScope }`) no target, and the three rename checks counted only a
+    target ending in the sealed name. So the `[mint.dev-only]` scan, the kernel-only constructor scan and the
+    issuer-marker scan each lost their rename finding for that shape. `check-layers` still refused it through the
+    macro-argument rule.
+  - **The fix fails closed on the class: an alias whose target the scan cannot read is a rename.**
+    - An alias counts as a rename of a sealed name or issuer marker when that name occurs as a word anywhere in
+      its item after its own name. That covers its generics, bounds and right-hand side, read up to where the
+      reader stopped: the `;`, the closer of the enclosing macro body, or the end of the text.
+      - Covered shapes: an unclosed alias, a non-path right-hand side (`[Ty; 1]`), a generic default
+        (`type X<T = Ty> = T;`), an associated type's qualified value
+        (`type O = <Option<Ty> as IntoIterator>::Item;`) and an identity alias's argument (`type Y = V<Ty>;`).
+    - A token-pasted piece (`[<…>]`) anywhere in the item renames every name.
+    - A metavariable or pasted alias name (`type $n`, `type [<X>]`) is read like any other.
+    - A chain (`type A = …Ty; type B = A;`) is refused at its first link, in the file that names the type.
+  - **A name a macro supplies is judged where it is written.**
+    - The macro-argument rule above already refuses it among an invocation's arguments (`m!(MetadataScope)` with
+      `type X = nv_stx_metadata::$t;`, from any file).
+    - Inside the body of a `macro_rules!` definition, a sealed type name (a kernel-only or `[mint.dev-only]` type) is
+      refused in every scanned package except that type's `[mint.dev-only]` owner (nv-stx-metadata names
+      `MetadataScope` in `authority.rs`). That covers a type macro (`macro_rules! m { () => { path::Ty } }` with
+      `type X = m!();` or `<m!()>::for_test`) and a pasted keyword (`$kw X = path::Ty;` with `k!(type)`).
+    - Issuer markers need no body rule:
+      - `ids::mint` accepts only the package's own marker, written literally;
+      - a `type` named after the own marker, or with a pasted name, is refused ("Names that shadow").
+  - **What the scans still cannot read: no source text names the type.**
+    - The output of a procedural macro or a build script.
+    - An identifier assembled from pieces by the `paste` crate when the pieces never meet in an alias. `paste` is not in
+      `Cargo.lock`, and adding it is a dependency-policy change.
+    - The registry kinds of `TypedId::generate` are not in the body rule. The type-macro limit above stays for them,
+      and the `&MintToken` seal (0.66) closes it structurally.
+  - **Evidence.** The `check-layers` probe matrix (base 7a887ea1, head 6403e16c, fixed) is in the 0.62 manifest.
+    - Every shape tested now has at least one finding.
+    - The generic default, the type macro, the pasted keyword, the qualified associated value and the pasted name
+      escaped at both base and head.
 - **Names that shadow** (nv-stx7's MED-1 on #614: `fn draw<Agent: Issuer, RequestKind: IssuedBy<Agent>>(e) {
   ids::mint::<Agent, RequestKind>(e) }` called as `draw::<Lb, ScopedCapabilityKind>`, `fn gen_any<NodeKind:
   IdKind>` called with `CommitKind`, and a kernel `pub fn probe<Storage: Issuer, K: IssuedBy<Storage>>` all compiled
