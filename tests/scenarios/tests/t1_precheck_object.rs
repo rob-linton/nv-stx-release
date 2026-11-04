@@ -57,6 +57,14 @@ WRITER = ("import os, sys\nwhile True:\n    l = sys.stdin.buffer.readline()\n   
 def note(line):
     if os.environ.get("STUB_ORDER_LOG"):
         open(os.environ["STUB_ORDER_LOG"], "a").write(line + "\n")
+def early_stop(*_):  # until the full handler below is installed, a SIGTERM is still a recorded stop
+    note("stop nv-stx-storage")
+    os._exit(0)
+signal.signal(signal.SIGTERM, early_stop)
+def crashed(t, v, tb):  # a stub that dies on its own records why: the order log settles the cause
+    note(f"crash nv-stx-storage: {v!r}")
+    sys.__excepthook__(t, v, tb)
+sys.excepthook = crashed
 note("start nv-stx-storage")
 locks, open_segs, mem, kids = [], [], {}, []
 for m in mounts:
@@ -94,8 +102,10 @@ def stop(*_):
     for k in kids:
         k.kill()
         k.wait()
-    s = socket.socket(socket.AF_UNIX, socket.SOCK_DGRAM)
-    s.sendto(b"STOPPING=1", os.environ["NOTIFY_SOCKET"])
+    try:  # best effort: a stop is recorded whether or not the launcher's notify socket still listens
+        socket.socket(socket.AF_UNIX, socket.SOCK_DGRAM).sendto(b"STOPPING=1", os.environ["NOTIFY_SOCKET"])
+    except OSError as err:
+        note(f"stopping-notify-failed nv-stx-storage: {err!r}")
     note("stop nv-stx-storage")
     os._exit(0)
 signal.signal(signal.SIGTERM, stop)
@@ -160,6 +170,7 @@ def serve(c):
     c.close()
 s = socket.socket(socket.AF_UNIX, socket.SOCK_DGRAM)
 s.sendto(b"READY=1", os.environ["NOTIFY_SOCKET"])
+note("ready nv-stx-storage")
 while True:
     c, _ = srv.accept()
     threading.Thread(target=serve, args=(c,), daemon=True).start()
@@ -179,6 +190,14 @@ if os.environ.get("STUB_EXIT", "").startswith("nv-stx-lb:"):  # an lb that stops
 def note(line):
     if os.environ.get("STUB_ORDER_LOG"):
         open(os.environ["STUB_ORDER_LOG"], "a").write(line + "\n")
+def early_stop(*_):  # until the full handler below is installed, a SIGTERM is still a recorded stop
+    note("stop nv-stx-lb")
+    os._exit(0)
+signal.signal(signal.SIGTERM, early_stop)
+def crashed(t, v, tb):  # a stub that dies on its own (a bind failure, say) records why
+    note(f"crash nv-stx-lb: {v!r}")
+    sys.__excepthook__(t, v, tb)
+sys.excepthook = crashed
 note("start nv-stx-lb")
 held = []
 def rpc(msg, body=b""):
@@ -247,13 +266,16 @@ ctx = ssl.SSLContext(ssl.PROTOCOL_TLS_SERVER)
 ctx.load_cert_chain(files["s3_cert_chain"], files["s3_key"])
 srv.socket = ctx.wrap_socket(srv.socket, server_side=True)
 def stop(*_):
-    s = socket.socket(socket.AF_UNIX, socket.SOCK_DGRAM)
-    s.sendto(b"STOPPING=1", os.environ["NOTIFY_SOCKET"])
+    try:  # best effort: a stop is recorded whether or not the launcher's notify socket still listens
+        socket.socket(socket.AF_UNIX, socket.SOCK_DGRAM).sendto(b"STOPPING=1", os.environ["NOTIFY_SOCKET"])
+    except OSError as err:
+        note(f"stopping-notify-failed nv-stx-lb: {err!r}")
     note("stop nv-stx-lb")
     os._exit(0)
 signal.signal(signal.SIGTERM, stop)
 s = socket.socket(socket.AF_UNIX, socket.SOCK_DGRAM)
 s.sendto(b"READY=1", os.environ["NOTIFY_SOCKET"])
+note("ready nv-stx-lb")
 srv.serve_forever()
 "#;
 
@@ -392,14 +414,27 @@ fn object_row(d: &Path, extra: Value, env: &[(&str, &str)]) -> (bool, String) {
         )
     });
     let log = std::fs::read_to_string(&order).unwrap_or_default();
+    // the local rows' own reasons, so a residue failure names its cause (the stubs also log `ready` and `crash`)
+    let rows: Vec<String> = doc["checks"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .filter(|c| c["id"].as_str().unwrap_or("").starts_with("nvstx-local"))
+        .map(|c| c["what"].to_string())
+        .collect();
     for name in log.lines().filter_map(|l| l.strip_prefix("start ")) {
+        // no stub outlives a case: every start ends in a stop, or in a recorded crash (a stub that died on its own)
+        let ended = log
+            .lines()
+            .filter(|l| *l == format!("stop {name}") || l.starts_with(&format!("crash {name}:")))
+            .count();
+        let started = log
+            .lines()
+            .filter(|l| *l == format!("start {name}"))
+            .count();
         assert!(
-            log.lines().filter(|l| *l == format!("stop {name}")).count()
-                >= log
-                    .lines()
-                    .filter(|l| *l == format!("start {name}"))
-                    .count(),
-            "{name} started and was not stopped every time: {log}"
+            ended >= started,
+            "{name} started and neither stopped nor crashed every time: {log}\nrows: {rows:?}"
         );
     }
     let left: Vec<_> = std::fs::read_dir(&tmp).unwrap().collect();
