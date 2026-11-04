@@ -29,7 +29,7 @@ use nv_stx_types::profile::{CodecSelection, DedupSelection, ProviderRef};
 
 use crate::pipeline::engine::{PutCondition, PutRequest};
 use crate::pipeline::publication::tests::{
-    Mem, block_on, bucket_ctx, context, context_with, head_key, hex, read,
+    Mem, block_on, bucket_ctx, context, context_with, head_key, hex, read, resolve_current,
 };
 use crate::pipeline::publication::{PublishRequest, publish};
 
@@ -235,7 +235,8 @@ fn preserve_matching_permit_yields_the_engines_verdict() {
 }
 
 /// D11a DENY (INV-IO-19, INV-IO-20): a permit whose digest is not the SHA-256 of the received bytes (a client value
-/// relayed through the permit), or whose length differs, yields no verdict, so nothing can be published.
+/// relayed through the permit), or whose length differs, yields no verdict, so nothing can be published: no version,
+/// and so no field 21 (`PublishRequest` takes a verdict and no other digest, D11b).
 #[test]
 fn deny_permit_mismatch_yields_no_verdict() {
     let st = MemStore::default();
@@ -366,6 +367,60 @@ fn publish_req<'a>(
         etag: b"\"e\"".to_vec(),
         committed_at_ns: 1,
         placement_generation: 1,
+    }
+}
+
+/// P7 PRESERVE (SEAM-03 0.24 R19; INV-IO-19): end to end, ObjectVersion field 21 is the engine's own SHA-256 of the
+/// bytes it received, read back through the record and through the GET's `ReadSnapshot::resolve`. The oracles are
+/// literals: the FIPS 180-2 known answers for "abc" (one record, one-byte windows) and the empty body (no record, one
+/// empty ROOT leaf), and Python `hashlib` for a two-record body.
+#[test]
+fn preserve_payload_sha256_is_the_engines_own_digest() {
+    let cases: [(Vec<u8>, usize, &str); 3] = [
+        (b"abc".to_vec(), 1, SHA256_ABC),
+        (Vec::new(), 1, SHA256_EMPTY),
+        (body(5000), 777, SHA256_BODY_5000),
+    ];
+    for (b, window, want) in cases {
+        let ctx = context();
+        let st = MemStore::default();
+        let md = Mem::default();
+        let put = put_req(b.len() as u64);
+        let mut s = PutSession::begin(&ctx, &st, scope(2), &put, &LIMITS, lease()).unwrap();
+        let mut ids = Counter(0);
+        for w in b.chunks(window) {
+            block_on(s.write(w, &mut ids)).unwrap();
+        }
+        let ready = s.finish().unwrap();
+        let v = ready
+            .verdict(commit(), [0x5A; 16], b.len() as u64, &unhex(want))
+            .unwrap();
+        block_on(publish(&md, &publish_req(&ctx, &put, &ready, &v))).unwrap();
+        let ver = read::<ObjectVersion>(
+            &md,
+            &ctx,
+            &ObjectVersionKey {
+                bucket: put.bucket,
+                key: put.key.clone(),
+                generation: put.generation,
+            },
+        )
+        .unwrap()
+        .record;
+        assert_eq!(
+            hex(&ver.payload_sha256),
+            want,
+            "field 21, {} bytes",
+            b.len()
+        );
+        let view = resolve_current(&md, &ctx);
+        assert_eq!(
+            view.payload_sha256,
+            Some(unhex(want)),
+            "resolve, {} bytes",
+            b.len()
+        );
+        assert_eq!(view.logical_length, Some(b.len() as u64));
     }
 }
 

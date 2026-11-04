@@ -2,8 +2,9 @@
 //! publication writes, and the one guarded transaction that writes it.
 //!
 //! [`build`] is pure: from the request, its permit verdict, the records' durability receipts and the current head it
-//! builds the version (with the SEAM-05 pipeline digest; field 64 `provider_attachment` absent, field 20 never
-//! written), the head (revision rule R8), the order row, the release row, the inline manifest page, one
+//! builds the version (with the SEAM-05 pipeline digest; field 21 `payload_sha256` (SEAM-03 0.24 R19) the verdict's
+//! digest, which is the engine's own SHA-256 of the bytes it received and never a client checksum; field 64
+//! `provider_attachment` absent; field 20 never written), the head (revision rule R8), the order row, the release row, the inline manifest page, one
 //! RecordDirectory entry per record and the PublicationMarker. [`publish`] runs the SEAM-05 §3.14 loop: each attempt
 //! reads the head, then the version key, for update inside one CP-019 transaction, refuses an existing version at the
 //! PUT's generation (E2 expected absent), evaluates G3 on the locked head, writes the set with every new row expected
@@ -400,6 +401,10 @@ pub fn build(
         // SEAM-16 OD-EXT-35: no binding-set generation reaches the zero-plugin path yet; 0 until OD-EXT-35 decides
         binding_set_generation: 0,
         owner_principal: req.ctx.principal().principal.as_bytes().to_vec(),
+        // SEAM-05 INV-IO-19: R19 field 21 is the engine's own SHA-256, from the only PermitVerdict constructor
+        // (PutReady::verdict, which copies PutReady::sha256 after the permit matched); never the permit's or a client's
+        // checksum, which PublishRequest cannot carry
+        payload_sha256: req.verdict.digest().to_vec(),
         // SEAM-03 INV-MD-38: R5, field 64 absent (no versioning or lock provider bound); never filler
         provider_attachment: Vec::new(),
         ..Default::default()
