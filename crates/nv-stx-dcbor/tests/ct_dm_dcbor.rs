@@ -489,9 +489,31 @@ fn ct_dm_33_builder_refuses_der_and_failed_signers() {
     );
 }
 
-/// The crate states the seam version it implements (SEAM-01 CT-WS-02 checks it against the document).
+/// The crate states the seam version it implements: SEAM-02's current version in the seam catalogue, read here
+/// independently of the crate (SEAM-01 CT-WS-02 checks the catalogue against the document). No literal: since SEAM-01
+/// 0.57 the version is stamped from changelog fragments, and a pinned literal would break every stamp. A wrong
+/// constant still fails, here and in check-seams.
 #[test]
 fn seam_version_and_profile() {
-    assert_eq!(nv_stx_dcbor::SEAM_VERSION, "0.28");
+    assert_eq!(nv_stx_dcbor::SEAM_VERSION, catalogue_version("SEAM-02"));
     assert_eq!(nv_stx_dcbor::PROFILE, "nvstx-dcbor-v1");
+}
+
+/// The `version` of one seam in `schemas/workspace/seam-catalogue.toml`.
+fn catalogue_version(seam: &str) -> String {
+    let path = concat!(
+        env!("CARGO_MANIFEST_DIR"),
+        "/../../schemas/workspace/seam-catalogue.toml"
+    );
+    let text = std::fs::read_to_string(path).expect("the seam catalogue");
+    let mut this = false;
+    for l in text.lines().map(str::trim) {
+        if l.starts_with("id ") || l.starts_with("id=") {
+            this = l.ends_with(&format!("\"{seam}\""));
+        }
+        if this && (l.starts_with("version ") || l.starts_with("version=")) {
+            return l.split('"').nth(1).expect("a quoted version").to_owned();
+        }
+    }
+    panic!("{seam} is not in the seam catalogue");
 }
