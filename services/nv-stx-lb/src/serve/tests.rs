@@ -731,6 +731,50 @@ fn a_refused_connection_is_reset_and_a_dropped_one_is_closed() {
     });
 }
 
+/// The handshake permit on the real connection path (SEAM-12 INV-NET-18 interim, SEAM-07 §3.3): DENY, with no
+/// handshake slot and no queue, `connection` refuses before TLS with a reset and `Refused(HandshakeQueue)`; PRESERVE,
+/// with one slot and still no queue, the same path completes TLS and answers the 503.
+#[test]
+fn connection_takes_a_handshake_permit_or_is_refused() {
+    for slots in [0usize, 1] {
+        rt().block_on(async {
+            let limits = Limits {
+                handshakes: slots,
+                handshake_queue: 0,
+                ..Limits::s3()
+            };
+            let (acc, issuer) = acceptor();
+            let (addr, server) = serve_one(limits, acc).await;
+            let tcp = TcpStream::connect(addr).await.expect("connect");
+            if slots == 0 {
+                let mut tcp = tcp;
+                let mut b = [0u8; 1];
+                assert_eq!(
+                    tcp.read(&mut b).await.expect_err("a reset").kind(),
+                    std::io::ErrorKind::ConnectionReset
+                );
+                assert_eq!(
+                    server.await.expect("server").0,
+                    Outcome::Refused(Refusal::HandshakeQueue)
+                );
+            } else {
+                let mut c = connector(&issuer).connect(name(), tcp).await.expect("tls");
+                c.write_all(b"GET /bucket/key HTTP/1.1\r\nHost: lb.bed.invalid\r\n\r\n")
+                    .await
+                    .expect("request");
+                let mut got = Vec::new();
+                c.read_to_end(&mut got).await.expect("clean close");
+                let id = assert_minted(&got);
+                assert_eq!(got, render(false, &id));
+                assert!(matches!(
+                    server.await.expect("server").0,
+                    Outcome::Answered { .. }
+                ));
+            }
+        });
+    }
+}
+
 // ---- inputs, plan and bind ----------------------------------------------------------------------------------------
 
 fn write(dir: &Path, name: &str, s: &str) -> PathBuf {
