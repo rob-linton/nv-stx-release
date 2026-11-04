@@ -1,4 +1,4 @@
-//! CT-MD-04 body half (SEAM-03 0.9 §3.6.11; R5 as of 0.20): the six publication body schemas v1.
+//! CT-MD-04 body half (SEAM-03 0.9 §3.6.11; R5 as of 0.20; R19 since 0.24): the six publication body schemas v1.
 //!
 //! - Golden: `schemas/records/md/fixtures/publication-bodies/v1/` is laid by `tools/fixture-ref/md_bodies.py`, which
 //!   writes the protobuf wire format itself. Every `ok` fixture decodes to the values built here (independently of the
@@ -136,9 +136,16 @@ fn version_object() -> ObjectVersion {
         placement_generation: 2,
         binding_set_generation: 0,
         owner_principal: b(0x66, 16),
+        // R19 (0.24): absent, no whole-object digest recorded
+        payload_sha256: vec![],
         // R5 (0.20): absent, the zero-plugin state
         provider_attachment: vec![],
     }
+}
+
+/// R19's filler digest, as the oracle lays it: the 32 distinct bytes 0x80..=0x9F.
+fn payload_sha() -> Vec<u8> {
+    (0x80..0xA0u8).collect()
 }
 
 /// The oracle's provider: package `00..01`, release `00..02`, digest 32 x 0x5A.
@@ -267,6 +274,15 @@ fn positive(f: &Fixture) {
                 ..version_object()
             },
         ),
+        // R19 (0.24): field 21 present (32 bytes) between fields 19 and 64
+        "object-version-payload-sha256" => expect_ok(
+            f,
+            &ObjectVersion {
+                payload_sha256: payload_sha(),
+                provider_attachment: attachment(7, b(0xA5, 16)),
+                ..version_object()
+            },
+        ),
         // R5 (0.20): an absent field 64 was refused before 0.20 and is the zero-plugin state now
         "version-protection-absent" => expect_ok(f, &version_object()),
         "object-version-order" => expect_ok(
@@ -328,7 +344,7 @@ fn ct_md_04_publication_bodies_golden() {
     let (ok, bad): (Vec<_>, Vec<_>) = fx.iter().partition(|f| f.ok);
     assert_eq!(
         (ok.len(), bad.len()),
-        (14, 43),
+        (15, 47),
         "fixture set changed: update both sides"
     );
     ok.iter().for_each(|f| positive(f));
@@ -404,6 +420,76 @@ fn writers_are_held_to_the_reader_rules() {
             ..release()
         })
         .is_err()
+    );
+}
+
+/// R19 (SEAM-03 0.24): `payload_sha256` is absent (`None`, never zeros) or exactly 32 bytes, on an object only.
+#[test]
+fn ct_md_04_payload_sha256_absent_is_none_and_other_lengths_are_refused() {
+    let fx = load();
+    let body = |name: &str| fx.iter().find(|f| f.name == name).unwrap().bytes.clone();
+    // PRESERVE: absent decodes as None, not as 32 zero bytes; present decodes to exactly the stored digest
+    let absent: ObjectVersion = decode_body(&body("object-version-object")).unwrap();
+    assert!(absent.payload_sha256.is_empty());
+    assert_eq!(absent.payload_digest(), None);
+    let present: ObjectVersion = decode_body(&body("object-version-payload-sha256")).unwrap();
+    let want: [u8; 32] = payload_sha().try_into().unwrap();
+    assert_eq!(present.payload_digest(), Some(want));
+    // DENY (reader): 31 and 33 bytes, an explicit empty field and a delete marker carrying it
+    for name in [
+        "version-payload-sha256-31",
+        "version-payload-sha256-33",
+        "version-payload-sha256-empty",
+        "version-payload-sha256-on-delete-marker",
+    ] {
+        assert!(
+            matches!(
+                decode_body::<ObjectVersion>(&body(name)),
+                Err(MdCodecError::ValueMalformed(_))
+            ),
+            "{name}"
+        );
+    }
+    // DENY (writer): a writer never stores what the reader refuses
+    let dm = ObjectVersion {
+        kind: 2,
+        manifest_root: None,
+        payload_sha256: payload_sha(),
+        ..version_object()
+    };
+    for v in [
+        ObjectVersion {
+            payload_sha256: b(0x80, 31),
+            ..version_object()
+        },
+        ObjectVersion {
+            payload_sha256: b(0x80, 33),
+            ..version_object()
+        },
+        ObjectVersion {
+            payload_sha256: b(0x80, 1),
+            ..version_object()
+        },
+        dm,
+    ] {
+        assert!(matches!(
+            encode_body(&v),
+            Err(MdCodecError::ValueMalformed(_))
+        ));
+    }
+    // a body built in memory with a wrong length is never read as a truncated or padded digest
+    let unchecked = ObjectVersion {
+        payload_sha256: b(0x80, 31),
+        ..version_object()
+    };
+    assert_eq!(unchecked.payload_digest(), None);
+    // PRESERVE (writer): 32 bytes on an object encode
+    assert!(
+        encode_body(&ObjectVersion {
+            payload_sha256: payload_sha(),
+            ..version_object()
+        })
+        .is_ok()
     );
 }
 

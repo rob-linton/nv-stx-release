@@ -10,6 +10,11 @@
 //! - T4 the trait is usable for the publication sequence: a TEST-ONLY in-memory transaction (never integration
 //!   evidence, INV-MD-46; CP-019 is the implementation, slice S2-min) runs begin, guard, get_for_update, put ×4,
 //!   commit with the marker, then resolve; a concurrent second publisher conflicts (`MD_CONFLICT`).
+//! - CT-MD-66 unit half (SEAM-03 0.24 §3.7b): the read snapshot through the same TEST-ONLY double, now with MVCC
+//!   history: one snapshot serves a GET's read set at one timestamp and the store opens it once; a later commit is
+//!   invisible to it; `at` pins a timestamp; a key outside the scope or family is refused with no store read (a
+//!   crate-internal rogue `SnapshotRecord`, with its paired control); another namespace's record is concealed; `at = 0`,
+//!   an expired deadline and `Id` selectors are refused before any read; a store failure is never `Ok(None)`.
 #![allow(
     clippy::unwrap_used,
     clippy::expect_used,
@@ -28,6 +33,7 @@ use nv_stx_types::id::{ClusterId, CredentialId, PrincipalId};
 use nv_stx_types::principal::{AuthorityScope, CredentialRef, PrincipalHome, PrincipalKind};
 use std::collections::BTreeMap;
 use std::sync::Mutex;
+use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
 use std::time::{Duration, Instant};
 
 /// Test IDs from one repeated byte (every generated ID type has its own `from_bytes`).
@@ -435,6 +441,54 @@ type Rows = BTreeMap<Vec<u8>, (u64, Vec<u8>)>;
 struct Mem {
     rows: Mutex<Rows>,
     ts: Mutex<u64>,
+    /// §3.7b (0.24): the committed state after each commit, by commit timestamp, so a read snapshot sees exactly the
+    /// commits at or below its `read_ts` (the MVCC a TiKV snapshot gives).
+    history: Mutex<BTreeMap<u64, Rows>>,
+    /// Read snapshots opened, and store reads made through them (the "one snapshot per GET" and "no read" oracles).
+    snapshots: AtomicUsize,
+    snap_reads: AtomicUsize,
+    /// When set, a snapshot read fails as the store would (`MD_QUORUM_UNAVAILABLE`).
+    fail_reads: AtomicBool,
+}
+
+/// §3.7b: a TEST-ONLY read snapshot over [`Mem`]: a copy of the committed state at `ts`.
+struct MemSnap<'a> {
+    mem: &'a Mem,
+    scope: MetadataScope,
+    ts: u64,
+    rows: Rows,
+}
+
+impl ReadSnapshot for MemSnap<'_> {
+    fn scope(&self) -> &MetadataScope {
+        &self.scope
+    }
+    fn read_ts(&self) -> u64 {
+        self.ts
+    }
+    fn get<R: SnapshotRecord>(
+        &mut self,
+        k: &R::Key,
+    ) -> impl Future<Output = Result<Option<Versioned<R>>, MdError>> + Send {
+        let r = (|| {
+            // the key comes only from snapshot_key, as every implementor's must (§3.7b)
+            let key = snapshot_key::<R>(&self.scope, k)?;
+            self.mem.snap_reads.fetch_add(1, Ordering::SeqCst);
+            if self.mem.fail_reads.load(Ordering::SeqCst) {
+                return Err(NvStxError::builder(md::MD_QUORUM_UNAVAILABLE).build());
+            }
+            self.rows
+                .get(&key)
+                .map(|(revision, body)| {
+                    Ok(Versioned {
+                        record: R::decode_body(body, R::SCHEMA_VERSION)?,
+                        revision: *revision,
+                    })
+                })
+                .transpose()
+        })();
+        async move { r }
+    }
 }
 
 struct MemTxn<'a> {
@@ -447,6 +501,33 @@ struct MemTxn<'a> {
 
 impl MetadataAuthority for Mem {
     type Txn<'a> = MemTxn<'a>;
+    type Snapshot<'a> = MemSnap<'a>;
+    fn read_snapshot(
+        &self,
+        scope: &MetadataScope,
+        at: Option<u64>,
+    ) -> impl Future<Output = Result<MemSnap<'_>, MdError>> + Send {
+        let r = check_snapshot_open(scope, at, Instant::now()).map(|()| {
+            self.snapshots.fetch_add(1, Ordering::SeqCst);
+            // one timestamp per snapshot: the given one, or the current one taken once here
+            let ts = at.unwrap_or_else(|| *self.ts.lock().unwrap());
+            let rows = self
+                .history
+                .lock()
+                .unwrap()
+                .range(..=ts)
+                .next_back()
+                .map(|(_, r)| r.clone())
+                .unwrap_or_default();
+            MemSnap {
+                mem: self,
+                scope: scope.clone(),
+                ts,
+                rows,
+            }
+        });
+        async move { r }
+    }
     fn begin(
         &self,
         scope: &MetadataScope,
@@ -500,6 +581,7 @@ impl MetadataAuthority for Mem {
                 version_seq: v.version_seq,
                 public_version: PublicVersionKind::try_from(v.public_version).unwrap(),
                 kind: VersionKind::Object,
+                payload_sha256: v.payload_digest(),
                 manifest_root: v.manifest_root,
                 logical_length: Some(v.logical_length),
                 owner_tenant: scope.tenant_id().unwrap(),
@@ -612,6 +694,7 @@ impl GuardedTxn for MemTxn<'_> {
                     }
                 }
             }
+            self.mem.history.lock().unwrap().insert(*ts, rows.clone());
             Ok(CommitOutcome::Committed { commit_ts: *ts })
         })();
         async move { r }
@@ -652,6 +735,7 @@ fn version(gen_: &InternalGenerationId, seq: u64) -> ObjectVersion {
         placement_generation: 0,
         binding_set_generation: 0,
         owner_principal: vec![6; 16],
+        payload_sha256: vec![], // R19 (0.24): absent, no whole-object digest recorded
         provider_attachment: vec![], // R5 (0.20): absent, no versioning/lock provider bound
     }
 }
@@ -661,6 +745,17 @@ fn publish(
     s: &MetadataScope,
     gen_: InternalGenerationId,
     commit: u8,
+) -> Result<CommitOutcome, MdError> {
+    publish_with(mem, s, gen_, commit, None)
+}
+
+/// [`publish`], with the version's R19 `payload_sha256` set to `digest`.
+fn publish_with(
+    mem: &Mem,
+    s: &MetadataScope,
+    gen_: InternalGenerationId,
+    commit: u8,
+    digest: Option<[u8; 32]>,
 ) -> Result<CommitOutcome, MdError> {
     block_on(async {
         let mut t = mem.begin(s, TxnOptions::publication(s.deadline())).await?;
@@ -681,7 +776,10 @@ fn publish(
                 key: key.clone(),
                 generation: gen_,
             },
-            &version(&gen_, seq),
+            &ObjectVersion {
+                payload_sha256: digest.map(|d| d.to_vec()).unwrap_or_default(),
+                ..version(&gen_, seq)
+            },
         )?;
         t.put(
             &ObjectVersionOrderKey {
@@ -830,5 +928,400 @@ fn t4_publication_sequence_and_conflict_through_the_traits() {
     assert_eq!(
         code(&block_on(mem.begin(&s, big)).err().unwrap()),
         md::MD_BOUND_EXCEEDED
+    );
+}
+
+// ---- CT-MD-66 unit half: the §3.7b read snapshot (SEAM-03 0.24), through the TEST-ONLY double above ----
+
+use crate::records::record_directory::{Placement, ProtectionState, RecordRepresentation, ReprTag};
+
+/// The manifest every `version()` names (`0x34..`), and the two records its root page references in these tests.
+const MANIFEST: u8 = 0x34;
+const RECORDS: [u8; 2] = [0x61, 0x62];
+
+fn directory_entry(record: u8) -> RecordDirectoryEntry {
+    let tag = |code| Some(ReprTag { code, version: 1 });
+    RecordDirectoryEntry {
+        record_id: vec![record; 16],
+        security_domain: vec![0x53; 16],
+        representation: Some(RecordRepresentation {
+            compression: tag(0x0101),
+            encryption: tag(0x0201),
+            chunking: tag(0x0301),
+            representation_version: 1,
+            checksum_code: 1,
+        }),
+        logical_length: 5,
+        stored_length: 4096,
+        placements: vec![Placement {
+            node_id: vec![0x4E; 16],
+            pool_id: vec![0x50; 16],
+            locator: vec![0xAA; 80],
+            placement_generation: 1,
+            allocation_generation: 1,
+            flush_profile: 1,
+            qualification: 2,
+            writer_epoch: 1,
+        }],
+        protection_state: ProtectionState::Protected as i32,
+        live_generation: 1,
+        ..Default::default()
+    }
+}
+
+fn page_key(page: u32) -> ManifestPageKey {
+    ManifestPageKey {
+        manifest: ManifestId::from_bytes([MANIFEST; 16]).unwrap(),
+        page,
+    }
+}
+
+fn dir_key(record: u8) -> RecordDirectoryKey {
+    RecordDirectoryKey {
+        record: RecordId::from_bytes([record; 16]).unwrap(),
+    }
+}
+
+/// Writes the root page (`bytes`) and both directory entries in one committed transaction.
+fn put_layout(mem: &Mem, s: &MetadataScope, bytes: &[u8]) {
+    block_on(async {
+        let mut t = mem
+            .begin(s, TxnOptions::publication(s.deadline()))
+            .await
+            .unwrap();
+        t.put(
+            &page_key(0),
+            &ManifestPageBody::new(bytes.to_vec()).unwrap(),
+        )
+        .unwrap();
+        for r in RECORDS {
+            t.put(&dir_key(r), &directory_entry(r)).unwrap();
+        }
+        t.commit(None).await.unwrap();
+    });
+}
+
+fn current(bucket: u8, key: &[u8]) -> ObjectSelector {
+    ObjectSelector {
+        bucket: id(bucket),
+        key: okey(key),
+        version: PublicVersionSelector::Current,
+    }
+}
+
+/// What one GET reads, all through `snap`: the version, its release row, the root page and both directory entries.
+struct GetReadSet {
+    view: VersionRecordView,
+    release: Option<VersionReleaseRow>,
+    page: Option<Vec<u8>>,
+    entries: usize,
+}
+
+fn read_get_set<S: ReadSnapshot>(snap: &mut S, sel: &ObjectSelector) -> GetReadSet {
+    block_on(async {
+        let view = snap.resolve(sel).await.unwrap();
+        let generation = InternalGenerationId::from_bytes(view.generation).unwrap();
+        let release = snap
+            .get::<VersionReleaseRow>(&VersionReleaseRowKey {
+                bucket: sel.bucket,
+                key: sel.key.clone(),
+                generation,
+            })
+            .await
+            .unwrap()
+            .map(|v| v.record);
+        let page = snap
+            .get::<ManifestPageBody>(&page_key(0))
+            .await
+            .unwrap()
+            .map(|v| v.record.as_bytes().to_vec());
+        let mut entries = 0;
+        for r in RECORDS {
+            if let Some(e) = snap.get::<RecordDirectoryEntry>(&dir_key(r)).await.unwrap() {
+                assert_eq!(e.record, directory_entry(r));
+                entries += 1;
+            }
+        }
+        GetReadSet {
+            view,
+            release,
+            page,
+            entries,
+        }
+    })
+}
+
+#[test]
+fn ct_md_66_one_snapshot_serves_the_get_read_set_at_one_timestamp() {
+    let mem = Mem::default();
+    let s = scope(0x2A, ScopePurpose::ObjectIo).unwrap();
+    let (g1, g2) = (
+        id::<InternalGenerationId>(0x41),
+        id::<InternalGenerationId>(0x42),
+    );
+    let digest = [0x5D; 32];
+    publish_with(&mem, &s, g1, 0x51, Some(digest)).unwrap();
+    put_layout(&mem, &s, b"root page of g1");
+
+    // PRESERVE: the whole read set through one snapshot, which the store opened exactly once
+    let opened = mem.snapshots.load(Ordering::SeqCst);
+    let mut snap = block_on(mem.read_snapshot(&s, None)).unwrap();
+    let ts1 = snap.read_ts();
+    let set = read_get_set(&mut snap, &current(0x30, b"k"));
+    assert_eq!(mem.snapshots.load(Ordering::SeqCst), opened + 1);
+    assert_eq!(set.view.generation, *g1.as_bytes());
+    assert_eq!(set.view.kind, VersionKind::Object);
+    assert_eq!(set.view.payload_sha256, Some(digest));
+    assert_eq!(set.view.owner_namespace, s.namespace_id().unwrap());
+    assert_eq!(set.release, Some(release_row()));
+    assert_eq!(set.page.as_deref(), Some(&b"root page of g1"[..]));
+    assert_eq!(set.entries, 2);
+    // the head + version (resolve) and four more point reads, every one through that one snapshot
+    assert_eq!(snap.read_ts(), ts1);
+
+    // a write committed after the snapshot opened: a new current version (no digest) and a new root page
+    publish(&mem, &s, g2, 0x52).unwrap();
+    put_layout(&mem, &s, b"root page of g2");
+    // DENY (isolation in time): the open snapshot still answers with g1's state, all of it
+    let again = read_get_set(&mut snap, &current(0x30, b"k"));
+    assert_eq!(again.view.generation, *g1.as_bytes());
+    assert_eq!(again.page.as_deref(), Some(&b"root page of g1"[..]));
+    assert_eq!(snap.read_ts(), ts1);
+    // PRESERVE: a new snapshot sees the new state, with absence of the digest read as None (R19)
+    let mut fresh = block_on(mem.read_snapshot(&s, None)).unwrap();
+    assert!(fresh.read_ts() > ts1);
+    let new = read_get_set(&mut fresh, &current(0x30, b"k"));
+    assert_eq!(new.view.generation, *g2.as_bytes());
+    assert_eq!(new.view.payload_sha256, None);
+    assert_eq!(new.page.as_deref(), Some(&b"root page of g2"[..]));
+    // PRESERVE: `at = Some(ts1)` pins the earlier timestamp and takes no new one
+    let mut pinned = block_on(mem.read_snapshot(&s, Some(ts1))).unwrap();
+    assert_eq!(pinned.read_ts(), ts1);
+    let old = read_get_set(&mut pinned, &current(0x30, b"k"));
+    assert_eq!(old.view.generation, *g1.as_bytes());
+    // the older version stays readable by generation through the fresh snapshot, and Null has none here
+    let by_gen = block_on(fresh.resolve_generation(id(0x30), &okey(b"k"), g1)).unwrap();
+    assert_eq!(by_gen.payload_sha256, Some(digest));
+    let null = ObjectSelector {
+        version: PublicVersionSelector::Null,
+        ..current(0x30, b"k")
+    };
+    assert_eq!(
+        code(&block_on(fresh.resolve(&null)).unwrap_err()),
+        nv_stx_errors::err::ERR_CONCEALED_NOT_FOUND
+    );
+}
+
+/// A test-only snapshot record whose key ignores the scope it is given: the raw-bytes route §3.7b closes. It is
+/// sealed in only here, inside the crate; outside the crate it cannot exist (the `SnapshotRecord` compile-fail test).
+struct RogueHead(ObjectHead);
+
+#[derive(Clone, Debug)]
+struct RogueKey {
+    namespace: u8,
+    family: u8,
+}
+
+impl RecordKey for RogueKey {
+    fn encode(&self, scope: &MetadataScope) -> Result<Vec<u8>, MdError> {
+        let mut k = KeyBuf::namespace(scope.tenant.as_bytes(), &[self.namespace; 16], self.family)?;
+        k.id(&[0x30; 16])?.esc(b"k");
+        Ok(k.finish()?)
+    }
+}
+
+impl Record for RogueHead {
+    const DOMAIN: DomainClass = DomainClass::Namespace;
+    const FAMILY: u8 = FAMILY_OBJECT_HEAD;
+    const SCHEMA_ID: u16 = <ObjectHead as Record>::SCHEMA_ID;
+    const SCHEMA_VERSION: u16 = <ObjectHead as Record>::SCHEMA_VERSION;
+    type Key = RogueKey;
+    fn encode_body(&self, out: &mut Vec<u8>) -> Result<(), MdError> {
+        self.0.encode_body(out)
+    }
+    fn decode_body(body: &[u8], schema_version: u16) -> Result<Self, MdError> {
+        ObjectHead::decode_body(body, schema_version).map(RogueHead)
+    }
+}
+
+impl sealed::Sealed for RogueHead {}
+impl SnapshotRecord for RogueHead {}
+
+#[test]
+fn ct_md_66_a_key_outside_the_snapshot_scope_is_refused_without_a_read() {
+    let mem = Mem::default();
+    let (a, b) = (
+        scope(0x2A, ScopePurpose::ObjectIo).unwrap(),
+        scope(0x2B, ScopePurpose::ObjectIo).unwrap(),
+    );
+    publish(&mem, &a, id(0x41), 0x51).unwrap();
+    publish(&mem, &b, id(0x42), 0x52).unwrap();
+    let mut snap = block_on(mem.read_snapshot(&a, None)).unwrap();
+    let reads = || mem.snap_reads.load(Ordering::SeqCst);
+
+    // DENY: a key built under namespace B, and a key of the wrong family, are refused before the store is asked
+    for rogue in [
+        RogueKey {
+            namespace: 0x2B,
+            family: FAMILY_OBJECT_HEAD,
+        },
+        RogueKey {
+            namespace: 0x2A,
+            family: FAMILY_OBJECT_VERSION,
+        },
+    ] {
+        let before = reads();
+        let e = block_on(snap.get::<RogueHead>(&rogue)).err().unwrap();
+        assert_eq!(code(&e), md::MD_SCOPE_VIOLATION, "{rogue:?}");
+        assert_eq!(reads(), before, "{rogue:?} reached the store");
+        assert_eq!(
+            code(&snapshot_key::<RogueHead>(&a, &rogue).unwrap_err()),
+            md::MD_SCOPE_VIOLATION
+        );
+    }
+    // PRESERVE (paired control): the same rogue type with A's namespace and the right family reads A's head
+    let before = reads();
+    let own = RogueKey {
+        namespace: 0x2A,
+        family: FAMILY_OBJECT_HEAD,
+    };
+    let got = block_on(snap.get::<RogueHead>(&own)).unwrap().unwrap();
+    assert_eq!(
+        got.record.0.current,
+        id::<InternalGenerationId>(0x41).as_bytes()
+    );
+    assert_eq!(reads(), before + 1);
+    // PRESERVE: snapshot_key gives exactly the typed key's bytes under the scope
+    let hk = ObjectHeadKey {
+        bucket: id(0x30),
+        key: okey(b"k"),
+    };
+    assert_eq!(
+        snapshot_key::<ObjectHead>(&a, &hk).unwrap(),
+        hk.encode(&a).unwrap()
+    );
+
+    // DENY: B's record at the same typed key is invisible to A's snapshot (concealed), B's own snapshot sees it
+    let same = current(0x30, b"k");
+    let view_a = block_on(snap.resolve(&same)).unwrap();
+    assert_eq!(
+        view_a.generation,
+        *id::<InternalGenerationId>(0x41).as_bytes()
+    );
+    let mut snap_b = block_on(mem.read_snapshot(&b, None)).unwrap();
+    let view_b = block_on(snap_b.resolve(&same)).unwrap();
+    assert_eq!(
+        view_b.generation,
+        *id::<InternalGenerationId>(0x42).as_bytes()
+    );
+    assert_eq!(view_b.owner_namespace, b.namespace_id().unwrap());
+    // a version of B, asked for by generation under A, is not found (never B's record)
+    assert_eq!(
+        code(&block_on(snap.resolve_generation(id(0x30), &okey(b"k"), id(0x42))).unwrap_err()),
+        nv_stx_errors::err::ERR_CONCEALED_NOT_FOUND
+    );
+    // and an object only B has is concealed from A (a fresh snapshot of each, after the write)
+    publish_other_key(&mem, &b);
+    let only_b = current(0x30, b"only-b");
+    let mut snap_a = block_on(mem.read_snapshot(&a, None)).unwrap();
+    assert_eq!(
+        code(&block_on(snap_a.resolve(&only_b)).unwrap_err()),
+        nv_stx_errors::err::ERR_CONCEALED_NOT_FOUND
+    );
+    let mut snap_b = block_on(mem.read_snapshot(&b, None)).unwrap();
+    assert!(block_on(snap_b.resolve(&only_b)).is_ok());
+}
+
+/// Publishes `(0x30, "only-b")` in `s` only (head + version), for the concealment check.
+fn publish_other_key(mem: &Mem, s: &MetadataScope) {
+    block_on(async {
+        let mut t = mem
+            .begin(s, TxnOptions::publication(s.deadline()))
+            .await
+            .unwrap();
+        let g = id::<InternalGenerationId>(0x49);
+        let key = okey(b"only-b");
+        t.put(
+            &ObjectVersionKey {
+                bucket: id(0x30),
+                key: key.clone(),
+                generation: g,
+            },
+            &version(&g, 1),
+        )
+        .unwrap();
+        t.put(
+            &ObjectHeadKey {
+                bucket: id(0x30),
+                key,
+            },
+            &ObjectHead {
+                current: g.as_bytes().to_vec(),
+                current_kind: 1,
+                last_version_seq: 1,
+                null_version: vec![],
+                manifest_root: version(&g, 1).manifest_root,
+                summary: Some(bodies::HeadSummary {
+                    logical_length: 5,
+                    etag: vec![],
+                    last_modified_ns: 1,
+                    storage_class: 0,
+                }),
+                head_revision: 1,
+                last_commit_id: vec![0x59; 16],
+            },
+        )
+        .unwrap();
+        t.commit(None).await.unwrap();
+    });
+}
+
+#[test]
+fn ct_md_66_open_refusals_and_store_failures_are_never_an_empty_answer() {
+    let mem = Mem::default();
+    let s = scope(0x2A, ScopePurpose::ObjectIo).unwrap();
+    publish(&mem, &s, id(0x41), 0x51).unwrap();
+    let opened = mem.snapshots.load(Ordering::SeqCst);
+    // DENY: `at = Some(0)` is no timestamp the store issued; refused before a snapshot opens
+    assert_eq!(
+        code(&block_on(mem.read_snapshot(&s, Some(0))).err().unwrap()),
+        md::MD_SNAPSHOT_TOO_OLD
+    );
+    // DENY: a scope past its deadline opens nothing
+    let mut late = s.clone();
+    late.deadline = Deadline::after(Instant::now(), Duration::ZERO);
+    assert_eq!(
+        code(&block_on(mem.read_snapshot(&late, None)).err().unwrap()),
+        md::MD_DEADLINE
+    );
+    assert_eq!(mem.snapshots.load(Ordering::SeqCst), opened);
+    // DENY: `Id(VersionToken)` is refused before any read (§3.7a)
+    let mut snap = block_on(mem.read_snapshot(&s, None)).unwrap();
+    let before = mem.snap_reads.load(Ordering::SeqCst);
+    let token = nv_stx_types::version::VersionToken::of(id(0x41));
+    let by_id = ObjectSelector {
+        version: PublicVersionSelector::Id(token),
+        ..current(0x30, b"k")
+    };
+    assert_eq!(
+        code(&block_on(snap.resolve(&by_id)).unwrap_err()),
+        nv_stx_errors::err::ERR_FEATURE_DISABLED
+    );
+    assert_eq!(mem.snap_reads.load(Ordering::SeqCst), before);
+    // PRESERVE (paired control): the same snapshot reads the head
+    let hk = ObjectHeadKey {
+        bucket: id(0x30),
+        key: okey(b"k"),
+    };
+    assert!(block_on(snap.get::<ObjectHead>(&hk)).unwrap().is_some());
+    // DENY: a store failure keeps its class; it is never Ok(None) (INV-MD-19)
+    mem.fail_reads.store(true, Ordering::SeqCst);
+    assert_eq!(
+        code(&block_on(snap.get::<ObjectHead>(&hk)).unwrap_err()),
+        md::MD_QUORUM_UNAVAILABLE
+    );
+    assert_eq!(
+        code(&block_on(snap.resolve(&current(0x30, b"k"))).unwrap_err()),
+        md::MD_QUORUM_UNAVAILABLE
     );
 }
