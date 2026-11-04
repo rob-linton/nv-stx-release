@@ -360,6 +360,11 @@ struct MemStore {
     /// A broken store: a range read's window moves by this many whole blocks, with that window's own correct table
     /// CRCs, so the record verifier alone would accept it (`deny_a_shifted_window_that_verifies_is_refused`).
     shift_blocks: Mutex<i64>,
+    /// A store that lies about its window: it reports the correct covering window as `verified`, but returns the bytes,
+    /// `first_block` and table CRCs of the window this many whole blocks away. That passes the record verifier (CRCs
+    /// match bytes, length matches `first_block`) and the narrow (which uses `verified`), so only the GET's
+    /// covering-window check stops it (`deny_a_window_whose_blocks_disagree_with_its_verified_extent_is_refused`).
+    lie_blocks: Mutex<i64>,
 }
 
 fn owner_mismatch() -> PfError {
@@ -378,6 +383,9 @@ impl MemStore {
     }
     fn shift(&self, blocks: i64) {
         *self.shift_blocks.lock().unwrap() = blocks;
+    }
+    fn lie(&self, blocks: i64) {
+        *self.lie_blocks.lock().unwrap() = blocks;
     }
     fn read_into<'b>(
         &self,
@@ -404,14 +412,15 @@ impl MemStore {
         let overflow = || NvStxError::builder(pf::PF_LENGTH_OVERFLOW).build();
         // Rule (SEAM-04 §3.17 step 4, 0.12), as CP-014 does: a whole read is the payload with no blocks; a range
         // read is its covering block window, bounded by MAX_READ_WINDOW and the buffer, with the window's table CRCs
-        let (window, blocks) = match req.range {
-            None => (
-                StoredRange {
+        // `source` is where the returned bytes and blocks come from; it differs from `window` only for `lie_blocks`
+        let (window, source, blocks) = match req.range {
+            None => {
+                let whole = StoredRange {
                     start: 0,
                     len: stored,
-                },
-                None,
-            ),
+                };
+                (whole, whole, None)
+            }
             Some(r) => {
                 let cbs = rec.header.check_block_size;
                 let mut w = r.covering_window(cbs, stored)?;
@@ -428,23 +437,35 @@ impl MemStore {
                         len: end.checked_sub(start).ok_or_else(overflow)?,
                     };
                 }
-                let first = w.start / u64::from(cbs);
-                let count = w.len.div_ceil(u64::from(cbs)) as usize;
+                let lie = *self.lie_blocks.lock().unwrap();
+                let src = if lie != 0 {
+                    let start = w.start as i64 + lie * i64::from(cbs);
+                    let start = u64::try_from(start).map_err(|_| overflow())?;
+                    // the same length, so the lie is invisible to every length check
+                    let src = StoredRange { start, len: w.len };
+                    src.end_within(stored)?;
+                    src
+                } else {
+                    w
+                };
+                let first = src.start / u64::from(cbs);
+                let count = src.len.div_ceil(u64::from(cbs)) as usize;
                 let crcs = rec
                     .table
                     .get(first as usize..first as usize + count)
                     .ok_or_else(overflow)?;
-                (w, Some(VerifiedBlocks::from_table(cbs, first, crcs)?))
+                (w, src, Some(VerifiedBlocks::from_table(cbs, first, crcs)?))
             }
         };
-        let end = window.end_within(stored)?;
-        let n = window.len as usize;
+        window.end_within(stored)?;
+        let end = source.end_within(stored)?;
+        let n = source.len as usize;
         if buf.len() < n {
             return Err(overflow());
         }
         let (out, _) = buf.split_at_mut(n);
-        out.copy_from_slice(&rec.payload[window.start as usize..end as usize]);
-        self.copied.fetch_add(window.len, Ordering::Relaxed);
+        out.copy_from_slice(&rec.payload[source.start as usize..end as usize]);
+        self.copied.fetch_add(source.len, Ordering::Relaxed);
         Ok(EncodedRecord {
             header: rec.header.clone(),
             payload: out,
@@ -1164,20 +1185,26 @@ async fn deny_a_foreign_bucket_even_when_it_holds_the_key() {
     );
     let own = data(100, 7);
     put(&w, &ctx, BUCKET, b"k", &own, &Opts::default());
-    let e = w
-        .engine
-        .get_admitted(
-            Arc::clone(&ctx),
-            &get_req(OTHER_BUCKET, b"k", VersionSelector::Current, None),
-            store_scope(&ctx),
-            exec(),
-        )
-        .await
-        .unwrap_err();
-    assert!(matches!(e, GetError::NotFound), "{e:?}");
+    // the whole object and a sub-record range (X5-c4's block-window path) are refused alike (security L1 on #620)
+    for r in [None, range(10, 20)] {
+        let e = w
+            .engine
+            .get_admitted(
+                Arc::clone(&ctx),
+                &get_req(OTHER_BUCKET, b"k", VersionSelector::Current, r),
+                store_scope(&ctx),
+                exec(),
+            )
+            .await
+            .unwrap_err();
+        assert!(matches!(e, GetError::NotFound), "{r:?}: {e:?}");
+    }
     assert!(w.store.reads().is_empty());
     let d = drain(&mut open(&w, &ctx, &whole(b"k")).await.unwrap()).await;
     assert_eq!(d.bytes, own);
+    let d = get_range(&w, &ctx, b"k", 10, 20).await;
+    assert!(d.failure.is_none(), "{:?}", d.failure);
+    assert_eq!(d.bytes, own[10..20]);
 }
 
 /// The precondition: in a debug build, `get` asserts the caller admitted the context for the request's bucket.
@@ -1786,6 +1813,67 @@ async fn deny_a_shifted_window_that_verifies_is_refused() {
     assert_eq!(w.pool.stats().in_use, 0);
 }
 
+/// DENY (nv-stx8's advisory on #620): a store that reports the correct covering window as `verified` but returns the
+/// bytes, `first_block` and table CRCs of the window one block away. The record verifier accepts it (its CRCs match its
+/// bytes and its length matches `first_block`), and so would the narrow (it uses `verified`), so only the GET's
+/// covering-window check (`first_block × cbs == verified.start`) stops it: the failure is `WindowMismatch`, nothing is
+/// emitted. Unlike `deny_a_shifted_window_that_verifies_is_refused` (where `verified` moves too, so the narrow also
+/// fails), skipping the window check here serves the wrong bytes, so the mutant that skips it is caught by this test
+/// alone. PRESERVE: the honest store serves the exact bytes.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn deny_a_window_whose_blocks_disagree_with_its_verified_extent_is_refused() {
+    let w = world();
+    let ctx = context(NS_A, BUCKET);
+    let distinct = data(SLOT as usize, 24);
+    let same: Vec<u8> = data(4096, 25).repeat(SLOT as usize / 4096);
+    let opts = Opts {
+        record: SLOT as usize,
+        ..Opts::default()
+    };
+    put(&w, &ctx, BUCKET, b"distinct", &distinct, &opts);
+    put(&w, &ctx, BUCKET, b"same", &same, &opts);
+    for (key, bytes) in [(&b"distinct"[..], &distinct), (&b"same"[..], &same)] {
+        // the windows [0, 4096), [4096, 8192) and [0, 8192) taken from one block later or earlier, inside the record
+        for (lie, a, b) in [
+            (1i64, 100u64, 200u64),
+            (-1, 4_196, 4_296),
+            (1, 4_095, 4_097),
+        ] {
+            w.store.lie(lie);
+            let mut s = open(
+                &w,
+                &ctx,
+                &get_req(BUCKET, key, VersionSelector::Current, range(a, b)),
+            )
+            .await
+            .unwrap();
+            let d = drain(&mut s).await;
+            let what = format!("{} lie {lie} [{a}, {b})", String::from_utf8_lossy(key));
+            assert!(
+                matches!(
+                    d.failure,
+                    Some(GetError::Integrity(Integrity::WindowMismatch))
+                ),
+                "{what}: {:?}",
+                d.failure
+            );
+            assert!(d.bytes.is_empty(), "{what}");
+            assert_eq!(s.emitted(), 0, "{what}");
+            assert_eq!(
+                d.failure.unwrap().into_error().code(),
+                io::IO_INTEGRITY_FAILURE,
+                "{what}"
+            );
+            // PRESERVE: the same request against the honest store
+            w.store.lie(0);
+            let d = get_range(&w, &ctx, key, a, b).await;
+            assert!(d.failure.is_none(), "{what}: {:?}", d.failure);
+            assert_eq!(d.bytes, bytes[a as usize..b as usize], "{what}");
+        }
+    }
+    assert_eq!(w.pool.stats().in_use, 0);
+}
+
 /// DENY (SEAM-04 0.12 §3.17, the odd-block-size note): a CRC-valid record whose `check_block_size` is not a power of
 /// two (700 KiB here) can have a covering window longer than the GET's 1 MiB read window; the store refuses it
 /// (`PF_LENGTH_OVERFLOW`) and the GET fails closed with the typed `BlockWindow` (`ERR_UNSUPPORTED`), never a raw PF
@@ -2272,38 +2360,45 @@ async fn deny_a_store_scope_not_bound_to_the_request() {
     let other = context(NS_B, BUCKET);
     let bytes = data(25_000, 32);
     put(&w, &ctx, BUCKET, b"obj", &bytes, &Opts::default());
-    let foreign = w
-        .engine
-        .get(
-            Arc::clone(&ctx),
-            &whole(b"obj"),
-            store_scope(&other),
-            exec(),
-        )
-        .await
-        .unwrap_err();
-    assert!(
-        matches!(&foreign, GetError::Scope(e) if e.code() == err::ERR_INTERNAL),
-        "{foreign:?}"
+    // the whole object and a sub-record range (X5-c4's block-window path) are refused alike (security L1 on #620)
+    let ranged = get_req(
+        BUCKET,
+        b"obj",
+        VersionSelector::Current,
+        range(5_000, 5_010),
     );
-    let mut write_only = store_scope(&ctx);
-    write_only.ops = StoreOps::WRITE;
-    write_only.writer_epoch = Some(1);
-    let e = w
-        .engine
-        .get(Arc::clone(&ctx), &whole(b"obj"), write_only, exec())
-        .await
-        .unwrap_err();
-    assert!(
-        matches!(&e, GetError::Scope(e) if e.code() == pf::PF_OWNERSHIP_MISMATCH),
-        "{e:?}"
-    );
-    assert_eq!(foreign.into_error().code(), err::ERR_INTERNAL);
+    for req in [whole(b"obj"), ranged.clone()] {
+        let foreign = w
+            .engine
+            .get(Arc::clone(&ctx), &req, store_scope(&other), exec())
+            .await
+            .unwrap_err();
+        assert!(
+            matches!(&foreign, GetError::Scope(e) if e.code() == err::ERR_INTERNAL),
+            "{foreign:?}"
+        );
+        let mut write_only = store_scope(&ctx);
+        write_only.ops = StoreOps::WRITE;
+        write_only.writer_epoch = Some(1);
+        let e = w
+            .engine
+            .get(Arc::clone(&ctx), &req, write_only, exec())
+            .await
+            .unwrap_err();
+        assert!(
+            matches!(&e, GetError::Scope(e) if e.code() == pf::PF_OWNERSHIP_MISMATCH),
+            "{e:?}"
+        );
+        assert_eq!(foreign.into_error().code(), err::ERR_INTERNAL);
+    }
     assert!(w.store.reads().is_empty());
     assert_eq!(w.pool.stats().grants, 0);
     let d = drain(&mut open(&w, &ctx, &whole(b"obj")).await.unwrap()).await;
     assert!(d.failure.is_none(), "{:?}", d.failure);
     assert_eq!(d.bytes, bytes);
+    let d = drain(&mut open(&w, &ctx, &ranged).await.unwrap()).await;
+    assert!(d.failure.is_none(), "{:?}", d.failure);
+    assert_eq!(d.bytes, bytes[5_000..5_010]);
 }
 
 // ---- exhaustion fails at once, never waits (plan M2, the owner's ruling)
