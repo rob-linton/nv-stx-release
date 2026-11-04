@@ -1094,6 +1094,7 @@ async fn deny_a_version_that_is_not_released_releases_nothing() {
     );
     let e = open(&w, &ctx, &whole(b"obj")).await.unwrap_err();
     assert!(matches!(e, GetError::NotReleased(None)), "{e:?}");
+    assert_eq!(e.into_error().code(), io::IO_NOT_RELEASED);
     for code in [
         ReleaseStateCode::Pending,
         ReleaseStateCode::Denied,
@@ -1107,7 +1108,7 @@ async fn deny_a_version_that_is_not_released_releases_nothing() {
             matches!(e, GetError::NotReleased(Some(s)) if s != ReleaseState::Released),
             "{code:?}: {e:?}"
         );
-        assert_eq!(e.into_error().code(), err::ERR_CONCEALED_DENIED);
+        assert_eq!(e.into_error().code(), io::IO_NOT_RELEASED);
     }
     assert!(
         w.store.reads().is_empty(),
@@ -2546,7 +2547,7 @@ async fn deny_a_snapshot_past_its_deadline_reads_nothing() {
     assert_eq!(w.pool.stats().grants, grants, "no lease past the deadline");
 }
 
-// ---- the boundary mapping (one function; SEAM-05 §6 codes as IO-REG #601 registered them)
+// ---- the boundary mapping (one function; SEAM-05 §6 codes as IO-REG #601 and SEAM-05 0.5 registered them)
 
 #[test]
 fn every_typed_failure_maps_to_a_registered_code() {
@@ -2562,8 +2563,9 @@ fn every_typed_failure_maps_to_a_registered_code() {
         (GetError::NotFound, io::IO_NOT_FOUND),
         (
             GetError::NotReleased(Some(ReleaseState::Pending)),
-            err::ERR_CONCEALED_DENIED,
+            io::IO_NOT_RELEASED,
         ),
+        (GetError::NotReleased(None), io::IO_NOT_RELEASED),
         (GetError::InvalidRange, dm::DM_RANGE_INVALID),
         (
             GetError::Unsupported(Unsupported::SubRecordRange),
@@ -2629,7 +2631,7 @@ fn every_typed_failure_maps_to_a_registered_code() {
     }
     for code in [
         io::IO_NOT_FOUND,
-        err::ERR_CONCEALED_DENIED,
+        io::IO_NOT_RELEASED,
         dm::DM_RANGE_INVALID,
         err::ERR_UNSUPPORTED,
         io::IO_INTEGRITY_FAILURE,

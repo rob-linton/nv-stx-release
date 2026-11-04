@@ -1,0 +1,708 @@
+//! X5-b2 PUT session tests (`PLANS/implementation/notes/D36-X5-b2-publication-plan.md` §6). The store double records
+//! every write and returns a receipt per record. Digest oracles are literals from outside the product: the FIPS 180-2
+//! known answers and Python `hashlib` digests of the generated bodies, never a value aws-lc-rs computes in the test.
+//! PRESERVE: windows of any size become the planned records, the bytes stored equal the body, the engine's SHA-256
+//! equals the known answers, a matching permit yields a verdict carrying the engine's own values, and end to end the
+//! session's receipts publish under the `PutRequest`'s generation. DENY: a foreign store scope, a selected transform or
+//! a confidential profile write nothing; an over-length or short body and a store error end the session; a permit
+//! whose length or digest differs yields no verdict and so no version (D11a); a failed commit gives no outcome.
+#![allow(clippy::unwrap_used, clippy::expect_used, clippy::panic)]
+
+use super::*;
+
+use std::sync::{Arc, Mutex};
+
+use nv_stx_encoded_store::store::{EncodedRecord, ReadRequest, StoredRange};
+use nv_stx_errors::io;
+use nv_stx_format::desc::{FlushProfile, Qualification};
+use nv_stx_format::locator::RecordLocatorV1;
+use nv_stx_format::record::RecordHeaderV1;
+use nv_stx_metadata::authority::ObjectVersionKey;
+use nv_stx_metadata::records::publication::{ObjectHead, ObjectVersion};
+use nv_stx_types::ArtifactDigest;
+use nv_stx_types::context::{BucketContext, PayloadSuite};
+use nv_stx_types::id::{
+    AllocationId, BucketId, InternalGenerationId, ManifestId, NamespaceId, NodeId, PackageId,
+    ReleaseId, ScopedCapabilityId, TenantId,
+};
+use nv_stx_types::name::ObjectKey;
+use nv_stx_types::profile::{CodecSelection, DedupSelection, ProviderRef};
+
+use crate::pipeline::engine::{PutCondition, PutRequest};
+use crate::pipeline::publication::tests::{
+    Mem, block_on, bucket_ctx, context, context_with, head_key, hex, read, resolve_current,
+};
+use crate::pipeline::publication::{PublishRequest, publish};
+
+#[derive(Default)]
+struct Written {
+    payloads: Vec<Vec<u8>>,
+    fail: bool,
+}
+
+#[derive(Clone, Default)]
+struct MemStore(Arc<Mutex<Written>>);
+
+impl EncodedStore for MemStore {
+    async fn write_records(
+        &self,
+        scope: &StoreScope,
+        batch: WriteBatch<'_>,
+    ) -> Result<Vec<DurabilityReceipt>, NvStxError> {
+        let mut w = self.0.lock().unwrap();
+        if w.fail {
+            return Err(refuse(err::ERR_DEPENDENCY_UNAVAILABLE));
+        }
+        let mut out = Vec::new();
+        for r in batch.records {
+            let n = w.payloads.len() as u64;
+            w.payloads.push(r.payload.to_vec());
+            out.push(DurabilityReceipt {
+                receipt_version: 1,
+                record_id: r.record_id,
+                tenant: scope.tenant,
+                namespace: scope.namespace,
+                security_domain: r.security_domain,
+                node: NodeId::from_bytes([8; 16]).unwrap(),
+                locator: RecordLocatorV1 {
+                    span_len: 8192,
+                    // past the segment header block (SEAM-04 FIRST_RECORD_OFFSET), as a real store places it
+                    offset: (n + 1) * 8192,
+                    segment_generation: 1,
+                    pool_id: [0x31; 16],
+                    allocation_id: *scope.allocation.as_bytes(),
+                    segment_id: [0x33; 16],
+                    prefix_crc: 7,
+                },
+                allocation_generation: scope.allocation_generation,
+                logical_length: r.logical_length,
+                // raw framing: the stored payload is the logical payload (CP-014 lane)
+                stored_length: r.logical_length,
+                prefix_crc32c: 1,
+                payload_crc32c: 2,
+                representation: r.representation,
+                flush_profile: FlushProfile::XfsBufferedFdatasync,
+                qualification: Qualification::DevelopmentOnly,
+                sync_seq: n + 1,
+                writer_epoch: scope.writer_epoch.unwrap(),
+                staging_lease_id: r.staging_lease,
+                provider_digest: ArtifactDigest::from_cbe([0x42; 32]),
+                scope_capability: scope.capability,
+            });
+        }
+        Ok(out)
+    }
+    async fn read_record<'b>(
+        &self,
+        _scope: &StoreScope,
+        _req: ReadRequest,
+        _buf: &'b mut [u8],
+    ) -> Result<EncodedRecord<&'b mut [u8]>, NvStxError> {
+        Err(refuse(err::ERR_UNSUPPORTED))
+    }
+}
+
+struct Counter(u8);
+impl RecordIds for Counter {
+    fn record_id(&mut self) -> Result<RecordId, NvStxError> {
+        self.0 += 1;
+        Ok(RecordId::from_bytes([self.0; 16]).unwrap())
+    }
+}
+
+fn scope(namespace: u8) -> StoreScope {
+    StoreScope {
+        capability: ScopedCapabilityId::from_bytes([20; 16]).unwrap(),
+        tenant: TenantId::from_bytes([1; 16]).unwrap(),
+        namespace: NamespaceId::from_bytes([namespace; 16]).unwrap(),
+        allocation: AllocationId::from_bytes([21; 16]).unwrap(),
+        allocation_generation: 1,
+        ops: StoreOps::WRITE,
+        writer_epoch: Some(1),
+    }
+}
+
+const LIMITS: EngineLimits = EngineLimits {
+    record_size: 4096,
+    max_inline_records: 16,
+};
+
+/// The FIPS 180-2 known answers.
+const SHA256_ABC: &str = "ba7816bf8f01cfea414140de5dae2223b00361a396177a9cb410ff61f20015ad";
+const SHA256_EMPTY: &str = "e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855";
+/// Python `hashlib.sha256(bytes(i % 251 for i in range(n))).hexdigest()` for n = 3 * 4096 + 7 and n = 5000.
+const SHA256_BODY_12295: &str = "64395b229351004e018bc68a702565105d3b23187d0229c8683711b52c14bb3f";
+const SHA256_BODY_5000: &str = "69dbee893909fa17d1be397e0c07691336fe42049c29d403467d3d4a1fc3b5a1";
+
+fn put_req(len: u64) -> PutRequest {
+    PutRequest {
+        bucket: BucketId::from_bytes([3; 16]).unwrap(),
+        key: ObjectKey::from_wire_bytes(b"photos/a.jpg").unwrap(),
+        len,
+        conditional: PutCondition::None,
+        generation: InternalGenerationId::from_bytes([0x11; 16]).unwrap(),
+    }
+}
+
+fn body(n: usize) -> Vec<u8> {
+    (0..n).map(|i| (i % 251) as u8).collect()
+}
+
+fn lease() -> StagingLeaseId {
+    StagingLeaseId::from_bytes([0x41; 16]).unwrap()
+}
+
+fn commit() -> CommitId {
+    CommitId::from_bytes([0x61; 16]).unwrap()
+}
+
+fn unhex(s: &str) -> [u8; 32] {
+    let mut out = [0u8; 32];
+    for (i, o) in out.iter_mut().enumerate() {
+        *o = u8::from_str_radix(&s[2 * i..2 * i + 2], 16).unwrap();
+    }
+    out
+}
+
+fn session_over(st: &MemStore, b: &[u8], window: usize) -> PutReady {
+    let ctx = context();
+    let mut s = PutSession::begin(
+        &ctx,
+        st,
+        scope(2),
+        &put_req(b.len() as u64),
+        &LIMITS,
+        lease(),
+    )
+    .unwrap();
+    let mut ids = Counter(0);
+    for w in b.chunks(window.max(1)) {
+        block_on(s.write(w, &mut ids)).unwrap();
+    }
+    s.finish().unwrap()
+}
+
+/// PRESERVE: the engine's digest equals the FIPS 180-2 "abc" known answer, through windows of one byte.
+#[test]
+fn preserve_digest_known_answer() {
+    let st = MemStore::default();
+    let r = session_over(&st, b"abc", 1);
+    assert_eq!(hex(r.sha256()), SHA256_ABC);
+    assert_eq!(r.logical_length(), 3);
+    assert_eq!(r.receipts().len(), 1);
+}
+
+/// PRESERVE: an empty body is no record and the SHA-256 of the empty input.
+#[test]
+fn preserve_empty_body_known_answer() {
+    let st = MemStore::default();
+    let r = session_over(&st, b"", 1);
+    assert_eq!(hex(r.sha256()), SHA256_EMPTY);
+    assert_eq!((r.logical_length(), r.receipts().len()), (0, 0));
+    assert!(st.0.lock().unwrap().payloads.is_empty());
+}
+
+/// PRESERVE: windows that do not align with records still store exactly the body, record by record, and the digest
+/// equals the Python `hashlib` literal of the whole body.
+#[test]
+fn preserve_windows_become_the_planned_records() {
+    let st = MemStore::default();
+    let b = body(3 * 4096 + 7);
+    let r = session_over(&st, &b, 5000);
+    let stored: Vec<u8> = st.0.lock().unwrap().payloads.concat();
+    assert_eq!(stored, b);
+    assert_eq!(r.receipts().len(), 4);
+    assert_eq!(
+        r.receipts().iter().map(|x| x.logical_length).sum::<u64>(),
+        b.len() as u64
+    );
+    assert_eq!(hex(r.sha256()), SHA256_BODY_12295);
+}
+
+/// PRESERVE (G12): a permit whose length and digest equal the engine's yields a verdict carrying the engine's own
+/// values and the permit's identity.
+#[test]
+fn preserve_matching_permit_yields_the_engines_verdict() {
+    let st = MemStore::default();
+    let r = session_over(&st, b"abc", 2);
+    let v = r
+        .verdict(commit(), [0x5A; 16], 3, &unhex(SHA256_ABC))
+        .unwrap();
+    assert_eq!(hex(v.digest()), SHA256_ABC);
+    assert_eq!(
+        (v.actual_len(), v.commit_id(), v.permit_id()),
+        (3, commit(), [0x5A; 16])
+    );
+}
+
+/// D11a DENY (INV-IO-19, INV-IO-20): a permit whose digest is not the SHA-256 of the received bytes (a client value
+/// relayed through the permit), or whose length differs, yields no verdict, so nothing can be published: no version,
+/// and so no field 21 (`PublishRequest` takes a verdict and no other digest, D11b).
+#[test]
+fn deny_permit_mismatch_yields_no_verdict() {
+    let st = MemStore::default();
+    let r = session_over(&st, b"abc", 3);
+    let mut other = unhex(SHA256_ABC);
+    other[31] ^= 1;
+    assert!(r.verdict(commit(), [0x5A; 16], 3, &other).is_none());
+    assert!(
+        r.verdict(commit(), [0x5A; 16], 3, &unhex(SHA256_EMPTY))
+            .is_none()
+    );
+    assert!(
+        r.verdict(commit(), [0x5A; 16], 4, &unhex(SHA256_ABC))
+            .is_none()
+    );
+    assert!(
+        r.verdict(commit(), [0x5A; 16], 2, &unhex(SHA256_ABC))
+            .is_none()
+    );
+}
+
+/// DENY: a store scope of another namespace is refused before any write.
+#[test]
+fn deny_foreign_store_scope_writes_nothing() {
+    let ctx = context();
+    let st = MemStore::default();
+    let e = PutSession::begin(&ctx, &st, scope(9), &put_req(10), &LIMITS, lease()).unwrap_err();
+    assert_eq!(e.code(), err::ERR_INTERNAL);
+    assert!(st.0.lock().unwrap().payloads.is_empty());
+}
+
+fn provider() -> ProviderRef {
+    ProviderRef {
+        package: PackageId::from_bytes([0x21; 16]).unwrap(),
+        release: ReleaseId::from_bytes([0x22; 16]).unwrap(),
+        release_digest: ArtifactDigest::from_cbe([0x23; 32]),
+    }
+}
+
+fn tag(code: u16) -> ReprTag {
+    ReprTag { code, version: 1 }
+}
+
+/// DENY (INV-IO-09): a selected dedup, compression or encryption, or a confidential profile, is refused with
+/// `ERR_UNSUPPORTED` before any write; never written raw.
+#[test]
+fn deny_selected_transform_writes_nothing() {
+    let mut cases: Vec<(&str, BucketContext, TrustClass)> = Vec::new();
+    let mut b = bucket_ctx();
+    b.deduplication = Selection::Selected(DedupSelection::new(provider(), tag(0x0302)).unwrap());
+    cases.push(("dedup", b, TrustClass::TrustedInfrastructure));
+    let mut b = bucket_ctx();
+    b.compression = Selection::Selected(CodecSelection::new(provider(), tag(0x0102)).unwrap());
+    cases.push(("compression", b, TrustClass::TrustedInfrastructure));
+    let mut b = bucket_ctx();
+    b.encryption.mode = EncryptionSummary::Encrypted {
+        suite: PayloadSuite::new(tag(0x0202)).unwrap(),
+    };
+    cases.push(("encryption", b, TrustClass::TrustedInfrastructure));
+    cases.push((
+        "confidential",
+        bucket_ctx(),
+        TrustClass::ConfidentialNamespace,
+    ));
+    for (name, b, trust) in cases {
+        let ctx = context_with(b, trust);
+        let st = MemStore::default();
+        let e = PutSession::begin(&ctx, &st, scope(2), &put_req(10), &LIMITS, lease()).unwrap_err();
+        assert_eq!(e.code(), err::ERR_UNSUPPORTED, "{name}");
+        assert!(st.0.lock().unwrap().payloads.is_empty(), "{name}");
+    }
+}
+
+/// DENY: a body longer than declared ends the session; nothing after it is accepted, and it cannot finish.
+#[test]
+fn deny_over_length_body_ends_the_session() {
+    let ctx = context();
+    let st = MemStore::default();
+    let mut s = PutSession::begin(&ctx, &st, scope(2), &put_req(4), &LIMITS, lease()).unwrap();
+    let mut ids = Counter(0);
+    let e = block_on(s.write(b"12345", &mut ids)).unwrap_err();
+    assert_eq!(e.code(), err::ERR_MALFORMED_MESSAGE);
+    assert_eq!(
+        block_on(s.write(b"", &mut ids)).unwrap_err().code(),
+        err::ERR_INTERNAL
+    );
+    assert_eq!(s.finish().unwrap_err().code(), err::ERR_INTERNAL);
+    assert!(st.0.lock().unwrap().payloads.is_empty());
+}
+
+/// DENY: a body shorter than declared cannot finish, so it has no digest and no verdict.
+#[test]
+fn deny_short_body_cannot_finish() {
+    let ctx = context();
+    let st = MemStore::default();
+    let mut s = PutSession::begin(&ctx, &st, scope(2), &put_req(10), &LIMITS, lease()).unwrap();
+    let mut ids = Counter(0);
+    block_on(s.write(b"123456789", &mut ids)).unwrap();
+    assert_eq!(s.finish().unwrap_err().code(), err::ERR_MALFORMED_MESSAGE);
+}
+
+/// DENY: a store error is returned unchanged and ends the session.
+#[test]
+fn deny_store_error_ends_the_session() {
+    let ctx = context();
+    let st = MemStore::default();
+    st.0.lock().unwrap().fail = true;
+    let mut s = PutSession::begin(&ctx, &st, scope(2), &put_req(4096), &LIMITS, lease()).unwrap();
+    let mut ids = Counter(0);
+    let e = block_on(s.write(&body(4096), &mut ids)).unwrap_err();
+    assert_eq!(e.code(), err::ERR_DEPENDENCY_UNAVAILABLE);
+    assert_eq!(s.finish().unwrap_err().code(), err::ERR_INTERNAL);
+}
+
+fn publish_req<'a>(
+    ctx: &'a RequestContext,
+    put: &'a PutRequest,
+    r: &'a PutReady,
+    v: &'a PermitVerdict,
+) -> PublishRequest<'a> {
+    PublishRequest {
+        ctx,
+        put,
+        verdict: v,
+        commit_id: commit(),
+        manifest_id: ManifestId::from_bytes([0x71; 16]).unwrap(),
+        receipts: r.receipts(),
+        etag: b"\"e\"".to_vec(),
+        committed_at_ns: 1,
+        placement_generation: 1,
+    }
+}
+
+/// P7 PRESERVE (SEAM-03 0.24 R19; INV-IO-19): end to end, ObjectVersion field 21 is the engine's own SHA-256 of the
+/// bytes it received, read back through the record and through the GET's `ReadSnapshot::resolve`. The oracles are
+/// literals: the FIPS 180-2 known answers for "abc" (one record, one-byte windows) and the empty body (no record, one
+/// empty ROOT leaf), and Python `hashlib` for a two-record body.
+#[test]
+fn preserve_payload_sha256_is_the_engines_own_digest() {
+    let cases: [(Vec<u8>, usize, &str); 3] = [
+        (b"abc".to_vec(), 1, SHA256_ABC),
+        (Vec::new(), 1, SHA256_EMPTY),
+        (body(5000), 777, SHA256_BODY_5000),
+    ];
+    for (b, window, want) in cases {
+        let ctx = context();
+        let st = MemStore::default();
+        let md = Mem::default();
+        let put = put_req(b.len() as u64);
+        let mut s = PutSession::begin(&ctx, &st, scope(2), &put, &LIMITS, lease()).unwrap();
+        let mut ids = Counter(0);
+        for w in b.chunks(window) {
+            block_on(s.write(w, &mut ids)).unwrap();
+        }
+        let ready = s.finish().unwrap();
+        let v = ready
+            .verdict(commit(), [0x5A; 16], b.len() as u64, &unhex(want))
+            .unwrap();
+        block_on(publish(&md, &publish_req(&ctx, &put, &ready, &v))).unwrap();
+        let ver = read::<ObjectVersion>(
+            &md,
+            &ctx,
+            &ObjectVersionKey {
+                bucket: put.bucket,
+                key: put.key.clone(),
+                generation: put.generation,
+            },
+        )
+        .unwrap()
+        .record;
+        assert_eq!(
+            hex(&ver.payload_sha256),
+            want,
+            "field 21, {} bytes",
+            b.len()
+        );
+        let view = resolve_current(&md, &ctx);
+        assert_eq!(
+            view.payload_sha256,
+            Some(unhex(want)),
+            "resolve, {} bytes",
+            b.len()
+        );
+        assert_eq!(view.logical_length, Some(b.len() as u64));
+    }
+}
+
+/// PRESERVE end to end: session, permit verdict, publish. The head names the `PutRequest`'s generation (never the
+/// commit, manifest or record bytes) and the length.
+#[test]
+fn preserve_end_to_end_put_publishes() {
+    let ctx = context();
+    let st = MemStore::default();
+    let md = Mem::default();
+    let put = put_req(5000);
+    let mut s = PutSession::begin(&ctx, &st, scope(2), &put, &LIMITS, lease()).unwrap();
+    let mut ids = Counter(0);
+    block_on(s.write(&body(5000), &mut ids)).unwrap();
+    let ready = s.finish().unwrap();
+    assert_eq!(hex(ready.sha256()), SHA256_BODY_5000);
+    let v = ready
+        .verdict(commit(), [0x5A; 16], 5000, &unhex(SHA256_BODY_5000))
+        .unwrap();
+    let out = block_on(publish(&md, &publish_req(&ctx, &put, &ready, &v))).unwrap();
+    assert_eq!((out.version_seq, out.generation), (1, put.generation));
+    let h = read::<ObjectHead>(&md, &ctx, &head_key()).unwrap();
+    assert_eq!(h.record.current, vec![0x11; 16]);
+    assert_eq!(h.record.summary.as_ref().unwrap().logical_length, 5000);
+    let ver = read::<ObjectVersion>(
+        &md,
+        &ctx,
+        &ObjectVersionKey {
+            bucket: put.bucket,
+            key: put.key.clone(),
+            generation: put.generation,
+        },
+    )
+    .unwrap();
+    assert_eq!(ver.record.generation, vec![0x11; 16]);
+    assert_eq!(ver.record.commit_id, vec![0x61; 16]);
+}
+
+/// DENY end to end (M-ack): the records are durable, but an undetermined commit yields no outcome and no head.
+#[test]
+fn deny_end_to_end_failed_commit_yields_no_outcome() {
+    let ctx = context();
+    let st = MemStore::default();
+    let md = Mem::default();
+    md.0.lock().unwrap().ambiguous_on.insert(1);
+    let put = put_req(3);
+    let mut s = PutSession::begin(&ctx, &st, scope(2), &put, &LIMITS, lease()).unwrap();
+    let mut ids = Counter(0);
+    block_on(s.write(b"abc", &mut ids)).unwrap();
+    let ready = s.finish().unwrap();
+    let v = ready
+        .verdict(commit(), [0x5A; 16], 3, &unhex(SHA256_ABC))
+        .unwrap();
+    let e = block_on(publish(&md, &publish_req(&ctx, &put, &ready, &v))).unwrap_err();
+    assert_eq!(e.code(), io::IO_COMMIT_AMBIGUOUS);
+    assert!(md.0.lock().unwrap().markers.is_empty());
+    assert!(read::<ObjectHead>(&md, &ctx, &head_key()).is_none());
+}
+
+// ---------------------------------------------------------------- PUT then GET (X5-b2 publish, X5-c3 get)
+
+/// A store double that keeps what it wrote and reads it back as CP-014 does: the receipt carries the real CRC-32C of
+/// the stored payload (SEAM-04 `nv_stx_format::crc32c`), and `read_record` returns the header the write stated and
+/// checks the scope's owner and allocation (INV-PF-09). The GET's sealed verifier then checks those against the
+/// directory entry X5-b2 published.
+#[derive(Default)]
+struct RoundTripStore {
+    recs: Mutex<StoredRecords>,
+}
+
+/// Record ID → (the header the write stated, the stored payload).
+type StoredRecords = std::collections::HashMap<[u8; 16], (RecordHeaderV1, Vec<u8>)>;
+
+impl EncodedStore for RoundTripStore {
+    async fn write_records(
+        &self,
+        scope: &StoreScope,
+        batch: WriteBatch<'_>,
+    ) -> Result<Vec<DurabilityReceipt>, NvStxError> {
+        scope.ops.check(StoreOps::WRITE)?;
+        let mut recs = self.recs.lock().unwrap();
+        let mut out = Vec::new();
+        for r in batch.records {
+            let seq = recs.len() as u64;
+            let header = RecordHeaderV1 {
+                required_features: 0,
+                optional_features: 0,
+                kind: r.kind,
+                representation_version: r.representation.representation_version,
+                chunking_code: r.representation.chunking.code,
+                chunking_version: r.representation.chunking.version,
+                checksum_code: r.representation.checksum_code,
+                compression_code: r.representation.compression.code,
+                compression_version: r.representation.compression.version,
+                encryption_code: r.representation.encryption.code,
+                encryption_version: r.representation.encryption.version,
+                tenant: *scope.tenant.as_bytes(),
+                namespace: *scope.namespace.as_bytes(),
+                security_domain: *r.security_domain.as_bytes(),
+                record_id: *r.record_id.as_bytes(),
+                allocation_id: *scope.allocation.as_bytes(),
+                allocation_generation: scope.allocation_generation,
+                segment_generation: 1,
+                logical_length: r.logical_length,
+                stored_length: r.payload.len() as u64,
+                check_block_size: 4096,
+                record_sequence: seq,
+                staging_lease_id: *r.staging_lease.as_bytes(),
+                tlvs: Vec::new(),
+            };
+            recs.insert(*r.record_id.as_bytes(), (header, r.payload.to_vec()));
+            out.push(DurabilityReceipt {
+                receipt_version: 1,
+                record_id: r.record_id,
+                tenant: scope.tenant,
+                namespace: scope.namespace,
+                security_domain: r.security_domain,
+                node: NodeId::from_bytes([8; 16]).unwrap(),
+                locator: RecordLocatorV1 {
+                    span_len: 8192,
+                    offset: (seq + 1) * 8192,
+                    segment_generation: 1,
+                    pool_id: [0x31; 16],
+                    allocation_id: *scope.allocation.as_bytes(),
+                    segment_id: [0x33; 16],
+                    prefix_crc: 7,
+                },
+                allocation_generation: scope.allocation_generation,
+                logical_length: r.logical_length,
+                stored_length: r.payload.len() as u64,
+                prefix_crc32c: 1,
+                payload_crc32c: nv_stx_format::crc32c::crc32c(r.payload),
+                representation: r.representation,
+                flush_profile: FlushProfile::XfsBufferedFdatasync,
+                qualification: Qualification::DevelopmentOnly,
+                sync_seq: seq + 1,
+                writer_epoch: scope.writer_epoch.unwrap(),
+                staging_lease_id: r.staging_lease,
+                provider_digest: ArtifactDigest::from_cbe([0x42; 32]),
+                scope_capability: scope.capability,
+            });
+        }
+        Ok(out)
+    }
+    async fn read_record<'b>(
+        &self,
+        scope: &StoreScope,
+        req: ReadRequest,
+        buf: &'b mut [u8],
+    ) -> Result<EncodedRecord<&'b mut [u8]>, NvStxError> {
+        scope.ops.check(StoreOps::READ)?;
+        let recs = self.recs.lock().unwrap();
+        let mismatch = || NvStxError::builder(nv_stx_errors::pf::PF_OWNERSHIP_MISMATCH).build();
+        let (header, payload) = recs.get(req.record_id.as_bytes()).ok_or_else(mismatch)?;
+        if header.tenant != *scope.tenant.as_bytes()
+            || header.namespace != *scope.namespace.as_bytes()
+            || header.allocation_id != *scope.allocation.as_bytes()
+            || req.locator.allocation_id != *scope.allocation.as_bytes()
+            || header.security_domain != *req.security_domain.as_bytes()
+        {
+            return Err(mismatch());
+        }
+        // Rule (SEAM-04 §3.17 step 4, 0.12): a whole read is the payload with no blocks. The round trip reads whole
+        // records only (every leaf covers its record); this double keeps no block table, so a range read is refused
+        // with an error rather than answered without its covering window's CRCs. An error, never a panic: a panic in
+        // a read-stage worker leaves the GET stream open (the #624 gate's M-whole-range mutant hung), an error ends
+        // the GET at once
+        if req.range.is_some() {
+            return Err(NvStxError::builder(nv_stx_errors::err::ERR_UNSUPPORTED).build());
+        }
+        let range = StoredRange {
+            start: 0,
+            len: payload.len() as u64,
+        };
+        let end = range.end_within(payload.len() as u64)?;
+        let (out, _) = buf
+            .split_at_mut_checked(range.len as usize)
+            .ok_or_else(|| NvStxError::builder(nv_stx_errors::pf::PF_LENGTH_OVERFLOW).build())?;
+        out.copy_from_slice(&payload[range.start as usize..end as usize]);
+        Ok(EncodedRecord {
+            header: header.clone(),
+            payload: out,
+            verified: range,
+            blocks: None,
+        })
+    }
+}
+
+/// PRESERVE end to end, PUT then GET (X5-b2 then X5-c3; coordinator, 4 November 2026): a two-record body is written by
+/// the PUT session, published, and read back through `pipeline::get` from the same stores. The GET returns exactly the
+/// body, the version it resolved is the PUT's generation, and its whole-object check ends `DigestVerified`: the GET's
+/// own SHA-256 of the bytes it served equals field 21, which equals the Python `hashlib` literal. The empty body reads
+/// back as an empty stream whose field 21 is the FIPS 180-2 empty-input answer.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn preserve_put_then_get_round_trip() {
+    use crate::pipeline::engine::{GetRequest, VersionSelector};
+    use crate::pipeline::get::{GetEngine, PayloadCheck};
+    use crate::pipeline::read::ReadConfig;
+    use nv_stx_kernel::resources::buffers::{HostPool, PoolConfig};
+    use nv_stx_types::generation::ExecutionGeneration;
+
+    for (b, want) in [(body(5000), SHA256_BODY_5000), (Vec::new(), SHA256_EMPTY)] {
+        let ctx = context();
+        let md = Mem::default();
+        let store = Arc::new(RoundTripStore::default());
+        let put = put_req(b.len() as u64);
+        let mut s =
+            PutSession::begin(&ctx, store.as_ref(), scope(2), &put, &LIMITS, lease()).unwrap();
+        let mut ids = Counter(0);
+        for w in b.chunks(1000) {
+            s.write(w, &mut ids).await.unwrap();
+        }
+        let ready = s.finish().unwrap();
+        let v = ready
+            .verdict(commit(), [0x5A; 16], b.len() as u64, &unhex(want))
+            .unwrap();
+        publish(&md, &publish_req(&ctx, &put, &ready, &v))
+            .await
+            .unwrap();
+        let ver = read::<ObjectVersion>(
+            &md,
+            &ctx,
+            &ObjectVersionKey {
+                bucket: put.bucket,
+                key: put.key.clone(),
+                generation: put.generation,
+            },
+        )
+        .unwrap()
+        .record;
+        assert_eq!(hex(&ver.payload_sha256), want);
+
+        let pool = HostPool::new(PoolConfig {
+            slots: 8,
+            slot_bytes: 8192,
+            align: 64,
+        })
+        .unwrap();
+        let engine = GetEngine::start(
+            md.clone(),
+            Arc::clone(&store),
+            pool,
+            ReadConfig {
+                read_workers: 1,
+                verify_workers: 1,
+                decode_workers: 1,
+                depth: 4,
+                max_streams: 2,
+                readahead: 2,
+            },
+        );
+        let mut read_scope = scope(2);
+        read_scope.ops = StoreOps::READ;
+        read_scope.writer_epoch = None;
+        let req = GetRequest {
+            bucket: put.bucket,
+            key: put.key.clone(),
+            version: VersionSelector::Current,
+            range: None,
+        };
+        let mut g = engine
+            .get(
+                Arc::clone(&ctx),
+                &req,
+                read_scope,
+                ExecutionGeneration::new(1).unwrap(),
+            )
+            .await
+            .unwrap();
+        assert_eq!(g.meta().generation, put.generation);
+        assert_eq!(g.meta().logical_length, b.len() as u64);
+        let mut got = Vec::new();
+        while let Some(item) = g.next().await {
+            got.extend_from_slice(item.unwrap().view());
+        }
+        assert_eq!(got, b, "the GET returns exactly the PUT's bytes");
+        assert_eq!(
+            g.payload_check(),
+            PayloadCheck::DigestVerified,
+            "the GET's own digest equals field 21 ({} bytes)",
+            b.len()
+        );
+    }
+}

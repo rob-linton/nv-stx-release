@@ -14,6 +14,7 @@ fn put(b: u8, len: u64) -> PutRequest {
         key: ObjectKey::from_wire_bytes(b"photos/a.jpg").unwrap(),
         len,
         conditional: PutCondition::None,
+        generation: InternalGenerationId::from_bytes([0x11; 16]).unwrap(),
     }
 }
 

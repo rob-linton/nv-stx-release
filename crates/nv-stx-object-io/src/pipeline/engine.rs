@@ -33,7 +33,10 @@ impl EngineLimits {
     };
 }
 
-/// A PUT's precondition (S3 `If-None-Match: *` / `If-Match`), evaluated as the SEAM-03 HeadCondition guard at publish.
+/// A PUT's precondition (S3 `If-None-Match: *` / `If-Match`): SEAM-05 guard G3, evaluated by
+/// [`super::publication::publish`] on the head it reads for update inside the publication transaction, never through
+/// SEAM-03 `Guard::HeadCondition` (whose failure is a retryable `MD_CONFLICT`). `IfMatch` compares exact bytes: ETag
+/// quoting and weak or strong comparison are SEAM-07's to normalise before this value is built.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub enum PutCondition {
     /// Unconditional.
@@ -55,6 +58,10 @@ pub struct PutRequest {
     pub len: u64,
     /// The precondition.
     pub conditional: PutCondition,
+    /// The publication's internal generation: the SEAM-08 `PutTarget.generation` the PUT token binds (lb-minted, X7),
+    /// which the exec server copies here and object-io adopts unchanged; object-io mints no ID (SEAM-02 INV-DM-32).
+    // SEAM-05 INV-IO-54: one generation source per PUT, the token-bound PutTarget.generation, never a storage-minted one
+    pub generation: InternalGenerationId,
 }
 
 /// Which version a GET reads.

@@ -201,14 +201,14 @@ impl GetError {
 }
 
 /// The one place a typed GET failure becomes a registered code (SEAM-20 INV-ERR-02; plan M6), with SEAM-05 §6's codes
-/// as IO-REG (#601) registered them.
+/// as IO-REG (#601) and SEAM-05 0.5 (X7, #619: `IO_NOT_RELEASED`) registered them.
 fn boundary_code(e: &GetError) -> ErrorCode {
     match e {
         // SEAM-20 INV-ERR-06: absent, foreign and delete marker are one concealed answer
         GetError::NotFound => io::IO_NOT_FOUND,
-        // a stated interim: SEAM-05 §6 names IO_NOT_RELEASED (403 InvalidObjectState), which #601 holds; the switch
-        // waits for nv-stx to un-hold it, and until then this fails closed with a denial (403)
-        GetError::NotReleased(_) => err::ERR_CONCEALED_DENIED,
+        // SEAM-05 INV-IO-49: an unreleased version (pending, denied or with no release row) releases nothing; the
+        // registered code (SEAM-05 0.5 §6, ordinal 23, kind not_released, S3 403 InvalidObjectState)
+        GetError::NotReleased(_) => io::IO_NOT_RELEASED,
         GetError::InvalidRange => dm::DM_RANGE_INVALID,
         // stated, fail-closed limits: staged and assembly manifests, transformed records, a record longer than the
         // slot (SEAM-04 0.12 §3.17), a covering window the read window cannot hold
