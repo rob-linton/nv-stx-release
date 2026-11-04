@@ -151,8 +151,29 @@ impl PlatformProber {
         Some(out)
     }
 
+    /// `abs` under the root, ready to open. Under any root other than `/` (the bed's probe root, and the DENY tests'
+    /// fixture root), the path is resolved through its symlinks and must stay inside the resolved root, so a fixture
+    /// symlink never reads outside it (B2 "only below the probe root"; /check-security L1). Production's root is `/`,
+    /// where every path is inside it and the system's own symlinks (`/lib`, `/proc/self`) are followed as they are.
+    fn resolve(&self, abs: &str) -> Result<PathBuf, ProbeError> {
+        let p = self.at(abs).ok_or(ProbeError::Unreadable)?;
+        if self.root == Path::new("/") {
+            return Ok(p);
+        }
+        let real = std::fs::canonicalize(&p).map_err(|e| match e.kind() {
+            io::ErrorKind::NotFound => ProbeError::Absent,
+            _ => ProbeError::Unreadable,
+        })?;
+        let root = std::fs::canonicalize(&self.root).map_err(|_| ProbeError::Unreadable)?;
+        if real.starts_with(&root) {
+            Ok(real)
+        } else {
+            Err(ProbeError::Unreadable)
+        }
+    }
+
     fn read(&self, abs: &str, max: u64) -> Result<Vec<u8>, ProbeError> {
-        read_bounded(&self.at(abs).ok_or(ProbeError::Unreadable)?, max)
+        read_bounded(&self.resolve(abs)?, max)
     }
 
     fn read_text(&self, abs: &str, max: u64) -> Result<String, ProbeError> {
@@ -233,12 +254,10 @@ impl PlatformProber {
     /// The installed systemd version from `libsystemd-shared-N.so` under `/usr/lib/<multiarch>/systemd/` (the
     /// installed package's version, as the BOM's `systemctl --version` oracle reports it, not PID 1's).
     pub(crate) fn systemd(&self) -> Result<String, ProbeError> {
-        let dir = self
-            .at(&format!(
-                "/usr/lib/{}-linux-gnu/systemd",
-                std::env::consts::ARCH
-            ))
-            .ok_or(ProbeError::Unreadable)?;
+        let dir = self.resolve(&format!(
+            "/usr/lib/{}-linux-gnu/systemd",
+            std::env::consts::ARCH
+        ))?;
         let entries = std::fs::read_dir(&dir).map_err(|e| match e.kind() {
             io::ErrorKind::NotFound => ProbeError::Absent,
             _ => ProbeError::Unreadable,
@@ -429,9 +448,10 @@ fn read_bounded(path: &Path, max: u64) -> Result<Vec<u8>, ProbeError> {
     Ok(bytes)
 }
 
-/// The one element of `set`: none is [`ProbeError::Absent`], more than one [`ProbeError::Ambiguous`].
-fn single<T>(set: BTreeSet<T>) -> Result<T, ProbeError> {
-    let mut it = set.into_iter();
+/// The one item of `items` (a set counts distinct values, a list every occurrence): none is [`ProbeError::Absent`],
+/// more than one [`ProbeError::Ambiguous`].
+fn single<T>(items: impl IntoIterator<Item = T>) -> Result<T, ProbeError> {
+    let mut it = items.into_iter();
     match (it.next(), it.next()) {
         (Some(v), None) => Ok(v),
         (None, _) => Err(ProbeError::Absent),
@@ -499,10 +519,11 @@ fn os_release_value(text: &str, key: &str) -> Result<String, ProbeError> {
     }
 }
 
-/// Every distinct `X.Y[.Z]` that follows `release version ` in `bytes` (glibc's version banner).
-fn release_versions(bytes: &[u8]) -> BTreeSet<String> {
+/// Every `X.Y[.Z]` that follows `release version ` in `bytes` (glibc's version banner), one entry per occurrence:
+/// the banner must appear exactly once (A4), so a repeated banner, even of one version, is ambiguous.
+fn release_versions(bytes: &[u8]) -> Vec<String> {
     const NEEDLE: &[u8] = b"release version ";
-    let mut out = BTreeSet::new();
+    let mut out = Vec::new();
     let mut i = 0;
     while let Some(off) = bytes
         .get(i..)
@@ -519,7 +540,7 @@ fn release_versions(bytes: &[u8]) -> BTreeSet<String> {
         // X.Y at least: digits, one or more dots, no empty part (never an empty value)
         let parts: Vec<&str> = v.split('.').collect();
         if parts.len() >= 2 && parts.iter().all(|p| !p.is_empty()) {
-            out.insert(v.to_owned());
+            out.push(v.to_owned());
         }
         i = start;
     }

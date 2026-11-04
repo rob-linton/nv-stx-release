@@ -572,6 +572,27 @@ fn a_bom_not_bound_to_the_preset_exits_78() {
     assert!(err.contains(&format!("BOM `{other}`")), "{err}");
 }
 
+/// DENY (check-gaps gap 3): a valid preset whose bound BOM file is absent exits 78 naming the digest and the preset,
+/// never READY; the PRESERVE twin with the file present is `ready_then_watchdog_then_sigterm_stops_cleanly`.
+#[cfg(feature = "bed-probe-root")]
+#[test]
+fn an_absent_bom_exits_78_naming_it() {
+    healthy();
+    let b = bed::new("bom-absent");
+    let digest = bed::field("bom_digest");
+    let args = b.args();
+    let argv: Vec<&str> = args.iter().map(String::as_str).collect();
+    let bom = b.share.join(format!("bom/{digest}.json"));
+    assert!(bom.exists(), "harness: the bed has no BOM file to remove");
+    std::fs::remove_file(&bom).unwrap();
+    let (code, err) = run(&argv, &[]);
+    assert_eq!(code, 78, "{err}");
+    assert!(
+        err.contains(&format!("BOM `{digest}`")) && err.contains("not found"),
+        "{err}"
+    );
+}
+
 /// Adopted item 9: a stop that arrives during startup is honoured before READY. `node.toml` is a FIFO, so the agent
 /// blocks in startup step 5 with its signal handlers installed; SIGTERM then, and the FIFO filled after it: the agent
 /// passes the preflight, never sends READY=1, sends STOPPING=1 and exits 0.

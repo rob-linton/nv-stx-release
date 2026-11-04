@@ -33,9 +33,7 @@ mod bootstrap_store;
 mod upgrade;
 
 // WP-D0-04 T2d and tasks 1-2: startup step 2 (node.toml, exit 78), the BOM preflight over one probe snapshot (exit
-// 69) and the service main. The admitted fact sets and the bootstrap digest feed steps 3-10, which are later slices,
-// so some of their fields are not read yet.
-#[cfg_attr(not(test), allow(dead_code))]
+// 69) and the service main. The items steps 3-10 will read (later slices) carry their own `dead_code` allows.
 mod lifecycle;
 
 mod build_info {

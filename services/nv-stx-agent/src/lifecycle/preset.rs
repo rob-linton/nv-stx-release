@@ -145,7 +145,8 @@ pub(crate) fn resolve(share: &Path, preset: &PresetRef) -> Result<BomExpectation
     if binding.id != id {
         return Err(PresetError::PresetInvalid {
             preset: id,
-            why: format!("its `id` is `{}`", binding.id),
+            // `{:?}`: the value comes from the file and may hold control characters (/check-security L2)
+            why: format!("its `id` is {:?}", binding.id),
         });
     }
     // `binding.bom` is 64 lowercase hex (checked by PresetBinding), so the file name cannot leave `bom/`

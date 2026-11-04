@@ -240,6 +240,13 @@ fn glibc_needs_exactly_one_executable_libc_and_one_release_banner() {
         b"release version 2.39.\0release version 2.40.\0",
     );
     assert_eq!(injected(&r).glibc(), Err(ProbeError::Ambiguous));
+    // the same banner twice: still ambiguous, the banner appears exactly once (A4; check-your-work A3)
+    put(
+        &r,
+        "usr/lib/aarch64-linux-gnu/libc.so.6",
+        b"release version 2.39.\0release version 2.39.\0",
+    );
+    assert_eq!(injected(&r).glibc(), Err(ProbeError::Ambiguous));
     // a path with `..` in the maps is refused, never followed
     put(
         &r,
@@ -382,6 +389,29 @@ fn an_oversized_source_is_refused_unread() {
     put(&r, "proc/sys/kernel/osrelease", &vec![b'6'; 8 << 10]);
     assert_eq!(injected(&r).kernel(), Err(ProbeError::Unreadable));
     let _ = std::fs::remove_dir_all(r);
+}
+
+/// /check-security L1 (B2 "only below the probe root"): DENY, a fixture symlink that leaves the probe root is refused
+/// (`Unreadable`), the file it names is never read; PRESERVE, a symlink to a file inside the root is followed.
+#[test]
+fn a_symlink_out_of_the_probe_root_is_refused() {
+    let r = root("link");
+    let outside = root("link-outside");
+    put(&outside, "osrelease", b"6.6.6-elsewhere\n");
+    let k = r.join("proc/sys/kernel/osrelease");
+    std::fs::create_dir_all(k.parent().unwrap()).unwrap();
+    std::os::unix::fs::symlink(outside.join("osrelease"), &k).unwrap();
+    assert_eq!(injected(&r).kernel(), Err(ProbeError::Unreadable));
+    std::fs::remove_file(&k).unwrap();
+    put(
+        &r,
+        "proc/sys/kernel/osrelease-target",
+        b"6.8.0-1030-bluefield\n",
+    );
+    std::os::unix::fs::symlink(r.join("proc/sys/kernel/osrelease-target"), &k).unwrap();
+    assert_eq!(injected(&r).kernel().unwrap(), "6.8.0-1030-bluefield");
+    let _ = std::fs::remove_dir_all(r);
+    let _ = std::fs::remove_dir_all(outside);
 }
 
 /// The XO's fail-closed rule: the card facts have no ruled production source, so on a host with every OS fact readable

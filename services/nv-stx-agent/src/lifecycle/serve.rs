@@ -208,7 +208,7 @@ async fn service(a: ServeArgs, spawn: impl Fn(Box<dyn FnOnce() + Send>) + Send +
     if let Err(e) = notifier.status(STATUS_STARTED) {
         return terminal(Some(&notifier), exit::INTERNAL, None, &e);
     }
-    tracing::info!(status = STATUS_STARTED, "ready (local startup)");
+    tracing::info!(f.status = STATUS_STARTED, "ready (local startup)");
     loop {
         match signals.next().await {
             Some(SignalEvent::Reload) => note_reload(),
@@ -318,11 +318,25 @@ fn terminal(
         Some(c) => format!("exit {status} ({c}): {what}"),
         None => format!("exit {status}: {what}"),
     };
-    if status == exit::OK {
-        tracing::info!(exit_status = status, outcome = %what, "stopped");
-    } else {
-        let code = code.map(|c| c.to_string()).unwrap_or_default();
-        tracing::error!(exit_status = status, code = %code, error = %what, "startup or service refused");
+    // the field names of SEAM-18 §3.4 (A6): `out`, `err.code` (only when a registered code exists; the subscriber, owed,
+    // adds the registry's `kind`, `retry` and `effect`), and the rest under `f`
+    match (status == exit::OK, code) {
+        (true, _) => {
+            tracing::info!(out = "ok", f.exit_status = status, f.detail = %what, "stopped")
+        }
+        (false, Some(c)) => tracing::error!(
+            out = "failed",
+            err.code = %c,
+            f.exit_status = status,
+            f.detail = %what,
+            "startup or service refused"
+        ),
+        (false, None) => tracing::error!(
+            out = "failed",
+            f.exit_status = status,
+            f.detail = %what,
+            "startup or service refused"
+        ),
     }
     if let Some(n) = notifier {
         // best effort: the exit status is the outcome; the status text only explains it in `systemctl status`
@@ -351,7 +365,19 @@ fn one_line(text: &str) -> String {
     reason = "the launcher's outcome line; no SEAM-18 subscriber is installed yet (owed)"
 )]
 fn note(line: &str) {
-    eprintln!("nv-stx-agent: {line}");
+    // a refusal can quote a value read from a file; control characters are escaped, so one note is one journal line
+    // and never forges another (/check-security L2)
+    let safe: String = line
+        .chars()
+        .map(|c| {
+            if c.is_control() {
+                c.escape_default().to_string()
+            } else {
+                c.to_string()
+            }
+        })
+        .collect();
+    eprintln!("nv-stx-agent: {safe}");
 }
 
 #[allow(
