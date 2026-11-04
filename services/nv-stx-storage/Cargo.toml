@@ -91,6 +91,9 @@ nv-stx-identity = { workspace = true, features = ["bed-files", "bed-test-pki"] }
 # session peer (`AuthenticatedPeer::for_test`); SEAM-01 layers.toml [mint.dev-only] "nv-stx-kernel/test-doubles" grants
 # this crate's dev edge only (INV-WS-40), and `xtask dist` refuses the feature in every artifact (INV-WS-15)
 nv-stx-kernel = { workspace = true, features = ["test-doubles"] }
+# D36 D9-2a: the test-only counting allocator (SEAM-01 0.18, CT-WS-56) as the unit-test binary's global allocator, for
+# the windows-to-leases zero-allocation and backpressure proofs (src/windows/tests.rs); dev edge only
+nv-stx-alloc-count = { workspace = true }
 
 [lints]
 workspace = true

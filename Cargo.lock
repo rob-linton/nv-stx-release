@@ -2680,6 +2680,7 @@ version = "0.1.0"
 dependencies = [
  "aws-lc-rs",
  "nv-stx-admission",
+ "nv-stx-alloc-count",
  "nv-stx-auth",
  "nv-stx-backup",
  "nv-stx-billing",

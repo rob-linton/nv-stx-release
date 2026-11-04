@@ -174,16 +174,28 @@ enum Grant {
 
 /// The receiver's side of the credit loop (§3.9): it owns the destination windows, grants them in increasing
 /// `window_seq` order, reads a window only after it is posted, and frees the credit when it releases it.
+///
+/// The outstanding windows live in a ring of `credits` entries, allocated once in [`GrantLedger::new`]: window `seq`
+/// sits at `seq % credits`. Nothing on the per-window path (`grant`, `posted`, `released`) allocates, for any credit
+/// count (D36 zero-allocation data path; #591 review B1). A credit is reused in grant order: when windows are released
+/// out of order, the next grant waits for the oldest outstanding window's slot, so at most `credits` windows are ever
+/// outstanding and no slot is overwritten.
 #[derive(Debug)]
 pub struct GrantLedger {
     window: u32,
     credits: u16,
     next_seq: u32,
     next_offset: u64,
-    outstanding: std::collections::BTreeMap<u32, Grant>,
+    /// `(seq, state)` of each outstanding window, at `seq % credits`.
+    slots: Box<[Option<(u32, Grant)>]>,
+    /// Outstanding windows (granted or posted, not released).
+    live: u16,
 }
 
 impl GrantLedger {
+    /// A ledger for `credits` windows of `window` bytes. Its ring of `credits` entries (8 bytes each) is allocated here,
+    /// once, so a caller that takes `credits` from a peer or from configuration caps it first (storage caps it at the
+    /// pool depth, `ConfigError::CreditsOverDepth`).
     pub fn new(window: u32, credits: u16) -> Result<Self, CreditError> {
         if window == 0 || window > MAX_WINDOW || credits == 0 {
             return Err(CreditError::BadConfig);
@@ -193,27 +205,63 @@ impl GrantLedger {
             credits,
             next_seq: 0,
             next_offset: 0,
-            outstanding: std::collections::BTreeMap::new(),
+            slots: vec![None; usize::from(credits)].into_boxed_slice(),
+            live: 0,
         })
     }
 
-    /// Grants the next window while a credit is free.
-    pub fn grant(&mut self) -> Result<u32, CreditError> {
-        if self.outstanding.len() >= usize::from(self.credits) {
+    /// The ring position of `seq`.
+    fn place(&self, seq: u32) -> usize {
+        // `credits` is non-zero (checked in `new`); a u32 remainder below a u16 always fits a usize
+        usize::try_from(seq % u32::from(self.credits.max(1))).unwrap_or(0)
+    }
+
+    /// What [`GrantLedger::grant`] would answer now, without granting: `Ok` when a credit is free, the next window's
+    /// ring slot is free and the sequence space is not exhausted; otherwise the same refusal `grant` gives. Pure; lets a
+    /// caller check before it takes a buffer for the window.
+    ///
+    /// # Errors
+    /// [`CreditError::NoCredit`] or [`CreditError::Exhausted`].
+    pub fn check_grant(&self) -> Result<(), CreditError> {
+        // SEAM-09 INV-TR-15: at most `credits` windows outstanding; an occupied slot (out-of-order release) waits
+        if self.live >= self.credits
+            || !matches!(self.slots.get(self.place(self.next_seq)), Some(None))
+        {
             return Err(CreditError::NoCredit);
         }
+        self.next_seq
+            .checked_add(1)
+            .map(|_| ())
+            .ok_or(CreditError::Exhausted)
+    }
+
+    /// Grants the next window while a credit is free and its ring slot is free (credits are reused in grant order).
+    pub fn grant(&mut self) -> Result<u32, CreditError> {
+        self.check_grant()?;
         let seq = self.next_seq;
-        self.next_seq = seq.checked_add(1).ok_or(CreditError::Exhausted)?;
-        self.outstanding.insert(seq, Grant::Granted);
+        let place = self.place(seq);
+        let Some(slot) = self.slots.get_mut(place) else {
+            return Err(CreditError::NoCredit);
+        };
+        *slot = Some((seq, Grant::Granted));
+        self.next_seq = seq.saturating_add(1);
+        self.live = self.live.saturating_add(1);
         Ok(seq)
+    }
+
+    /// The state of outstanding window `seq`, if it is outstanding.
+    fn state(&self, seq: u32) -> Option<Grant> {
+        match self.slots.get(self.place(seq)) {
+            Some(Some((s, g))) if *s == seq => Some(*g),
+            _ => None,
+        }
     }
 
     /// `WindowPosted`: only a granted, not yet posted window, no longer than the window, at the next offset.
     // SEAM-09 INV-TR-15: the reader reads only after WindowPosted; duplicate or overlapping windows abort.
     pub fn posted(&mut self, seq: u32, offset: u64, len: u32) -> Result<(), CreditError> {
-        match self.outstanding.get(&seq) {
-            Some(Grant::Granted) => {}
-            _ => return Err(CreditError::NotGranted { seq }),
+        if self.state(seq) != Some(Grant::Granted) {
+            return Err(CreditError::NotGranted { seq });
         }
         if len > self.window {
             return Err(CreditError::OverWindow {
@@ -227,27 +275,34 @@ impl GrantLedger {
                 got: offset,
             });
         }
-        self.next_offset = offset
+        let next_offset = offset
             .checked_add(u64::from(len))
             .ok_or(CreditError::Exhausted)?;
-        self.outstanding.insert(seq, Grant::Posted);
+        let place = self.place(seq);
+        let Some(slot) = self.slots.get_mut(place) else {
+            return Err(CreditError::NotGranted { seq });
+        };
+        *slot = Some((seq, Grant::Posted));
+        self.next_offset = next_offset;
         Ok(())
     }
 
     /// `WindowReleased`: the receiver finished reading the window; its credit is free again.
     pub fn released(&mut self, seq: u32) -> Result<(), CreditError> {
-        match self.outstanding.get(&seq) {
-            Some(Grant::Posted) => {
-                self.outstanding.remove(&seq);
-                Ok(())
-            }
-            _ => Err(CreditError::NotPosted { seq }),
+        if self.state(seq) != Some(Grant::Posted) {
+            return Err(CreditError::NotPosted { seq });
         }
+        let place = self.place(seq);
+        if let Some(slot) = self.slots.get_mut(place) {
+            *slot = None;
+            self.live = self.live.saturating_sub(1);
+        }
+        Ok(())
     }
 
     /// Windows granted or posted and not released.
     pub fn outstanding(&self) -> usize {
-        self.outstanding.len()
+        usize::from(self.live)
     }
 
     /// The most bytes this stream can hold in flight: window x credits (never a whole object).
@@ -419,5 +474,94 @@ mod tests {
                 window: 4095
             })
         );
+    }
+
+    // #591 B1: the ring is reused for a long in-order stream; every window goes through grant, post, release, and the
+    // outstanding count and offsets stay right.
+    #[test]
+    fn ring_reuse_over_a_long_in_order_stream() {
+        let mut l = GrantLedger::new(1000, 3).unwrap();
+        let mut off = 0u64;
+        for want in 0..100u32 {
+            assert_eq!(l.check_grant(), Ok(()));
+            let seq = l.grant().unwrap();
+            assert_eq!(seq, want);
+            l.posted(seq, off, 1000).unwrap();
+            off += 1000;
+            l.released(seq).unwrap();
+            assert_eq!(l.outstanding(), 0);
+        }
+        // with all three credits outstanding, the fourth grant waits
+        for _ in 0..3 {
+            l.grant().unwrap();
+        }
+        assert_eq!(l.check_grant(), Err(CreditError::NoCredit));
+        assert_eq!(l.grant(), Err(CreditError::NoCredit));
+        assert_eq!(l.outstanding(), 3);
+    }
+
+    // #591 B1: a credit is reused in grant order. With window 1 released before window 0, the next grant (seq 2, slot
+    // 0) waits for window 0's slot; no slot is overwritten and the grant does not burn a sequence number.
+    #[test]
+    fn an_out_of_order_release_waits_for_the_oldest_slot() {
+        let mut l = GrantLedger::new(4096, 2).unwrap();
+        assert_eq!(l.grant(), Ok(0));
+        assert_eq!(l.grant(), Ok(1));
+        l.posted(0, 0, 4096).unwrap();
+        l.posted(1, 4096, 4096).unwrap();
+        l.released(1).unwrap();
+        assert_eq!(l.outstanding(), 1);
+        // slot 0 is still held by window 0
+        assert_eq!(l.check_grant(), Err(CreditError::NoCredit));
+        assert_eq!(l.grant(), Err(CreditError::NoCredit));
+        assert_eq!(l.outstanding(), 1);
+        // the paired positive: once window 0 is released, the grant is seq 2 (no number burned)
+        l.released(0).unwrap();
+        assert_eq!(l.check_grant(), Ok(()));
+        assert_eq!(l.grant(), Ok(2));
+        assert_eq!(l.outstanding(), 1);
+    }
+
+    // #591 B1: a seq that shares a ring slot with the outstanding window is refused in both directions: a newer seq that
+    // was never granted, and an older seq whose slot now holds a newer window. The outstanding window still works.
+    #[test]
+    fn a_seq_sharing_a_slot_is_refused_both_ways() {
+        let mut l = GrantLedger::new(4096, 2).unwrap();
+        let a = l.grant().unwrap(); // 0, slot 0
+        assert_eq!(
+            l.posted(a + 2, 0, 10),
+            Err(CreditError::NotGranted { seq: 2 })
+        );
+        l.posted(a, 0, 4096).unwrap();
+        assert_eq!(l.released(a + 2), Err(CreditError::NotPosted { seq: 2 }));
+        l.released(a).unwrap();
+        let b = l.grant().unwrap(); // 1, slot 1
+        let c = l.grant().unwrap(); // 2, slot 0 again
+        assert_eq!((b, c), (1, 2));
+        // the old window 0 is gone: its slot holds window 2
+        assert_eq!(
+            l.posted(a, 4096, 10),
+            Err(CreditError::NotGranted { seq: 0 })
+        );
+        assert_eq!(l.released(a), Err(CreditError::NotPosted { seq: 0 }));
+        // the paired positive: windows 1 and 2 post and release
+        l.posted(b, 4096, 10).unwrap();
+        l.posted(c, 4106, 10).unwrap();
+        l.released(b).unwrap();
+        l.released(c).unwrap();
+        assert_eq!(l.outstanding(), 0);
+    }
+
+    // #591 review M3: at the end of the sequence space `check_grant` agrees with `grant` (Exhausted), so a caller that
+    // checked first is never surprised after taking a buffer.
+    #[test]
+    fn check_grant_agrees_with_grant_at_the_end_of_the_sequence_space() {
+        let mut l = GrantLedger::new(4096, 4).unwrap();
+        l.next_seq = u32::MAX - 1;
+        assert_eq!(l.check_grant(), Ok(()));
+        assert_eq!(l.grant(), Ok(u32::MAX - 1));
+        assert_eq!(l.check_grant(), Err(CreditError::Exhausted));
+        assert_eq!(l.grant(), Err(CreditError::Exhausted));
+        assert_eq!(l.outstanding(), 1);
     }
 }
