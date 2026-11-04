@@ -17,7 +17,7 @@ use nv_stx_auth::AuthError;
 use nv_stx_auth::local::{
     AccountKey, Attempt, AttemptLimiter, LocalAccountAuthenticator, LocalCredentialRecord,
     LocalCredentialStore, LoginChannel, LoginName, MECHANISM_LOCAL, PasswordPolicy, PhcString,
-    SecretBytes, StoreError,
+    Recorded, SecretBytes, StoreError,
 };
 use nv_stx_auth::node::bootstrap::{
     ActivationClaim, Bootstrap, BootstrapEvent, BootstrapStore, ClaimProof, ClaimState,
@@ -240,8 +240,8 @@ impl LocalCredentialStore for Accounts {
         _: CredentialId,
         _: CredentialGeneration,
         _: Option<PhcString>,
-    ) -> Result<(), StoreError> {
-        Ok(())
+    ) -> Result<Recorded, StoreError> {
+        Ok(Recorded::Current)
     }
 }
 

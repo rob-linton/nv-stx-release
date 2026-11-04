@@ -175,20 +175,31 @@ pub trait LocalCredentialStore: Send + Sync {
     /// Records a successful verification of `credential` at `generation` (the generation of the record the
     /// authenticator verified), with a new verifier when the stored one was below the current policy.
     ///
-    /// A rehash carries the verified generation, and a stale one is refused (SEAM-14 §3.4, 0.15): the store writes
-    /// `rehash` only if the stored credential is still at `generation` and `Active`. Otherwise (a password set, reset,
-    /// disable or revoke landed since the lookup) it writes nothing and returns `Ok(())`, so a stale rehash never
-    /// overwrites a newer verifier. The login result is unaffected either way.
+    /// The verification is checked against the stored credential, with or without a rehash (SEAM-14 §3.4, 0.15). If
+    /// the stored credential is still `Active` at `generation`, the store writes `rehash`, if given, and answers
+    /// [`Recorded::Current`]. Otherwise it writes nothing and answers [`Recorded::Stale`]: a password set, reset,
+    /// disable or revoke landed since the lookup. The login then answers `AUZ_LOGIN_FAILED`, so an old-password login
+    /// that races a reset or disable never gets a session, and a stale rehash never overwrites a newer verifier.
     ///
     /// # Errors
     /// [`StoreError::Unavailable`]: nothing was written; [`StoreError::OutcomeUnknown`]: the write may or may not be
-    /// durable.
+    /// durable. On the login path both answer `AUZ_LOGIN_FAILED` (INV-AUZ-41).
     fn record_verified(
         &self,
         credential: CredentialId,
         generation: CredentialGeneration,
         rehash: Option<PhcString>,
-    ) -> Result<(), StoreError>;
+    ) -> Result<Recorded, StoreError>;
+}
+
+/// What [`LocalCredentialStore::record_verified`] found.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum Recorded {
+    /// The credential is still `Active` at the verified generation; the rehash, if any, was written.
+    Current,
+    /// The credential moved on since the lookup (another generation, not `Active`, or gone); nothing was written and
+    /// the login is refused.
+    Stale,
 }
 
 /// A successful local verification: the inputs the broker needs to finish a login (§3.5 checks 5-7).
@@ -490,9 +501,15 @@ impl<S: LocalCredentialStore> LocalAccountAuthenticator<S> {
         // OutcomeUnknown through would be a distinct answer that only a matching password can reach, and the login
         // acknowledges nothing: the only write is a rehash of the same password, at the verified generation, which
         // verifies whether or not it became durable, so the restart refold has nothing to reconcile for the caller.
-        self.store
+        let recorded = self
+            .store
             .record_verified(rec.credential_id, rec.generation, rehash)
             .map_err(|_| AuthError::LoginFailed)?;
+        // SEAM-14 §3.4 (0.15) and INV-AUZ-41: a credential reset, disabled or revoked while the hash ran refuses the
+        // login with the same answer as a disabled credential at lookup, so an old password never outlives its reset
+        if recorded == Recorded::Stale {
+            return Err(AuthError::LoginFailed);
+        }
         Ok(LocalVerified {
             principal_id: rec.principal_id,
             credential_id: rec.credential_id,

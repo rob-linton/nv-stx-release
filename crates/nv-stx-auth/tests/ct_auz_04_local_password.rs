@@ -11,7 +11,7 @@ use argon2::{Algorithm, Argon2, AssociatedData, Params, ParamsBuilder, PasswordH
 use nv_stx_auth::AuthError;
 use nv_stx_auth::local::{
     CredentialState, LocalAccountAuthenticator, LocalCredentialRecord, LocalCredentialStore,
-    LoginName, PasswordPolicy, PhcString, PolicyError, SecretBytes, StoreError, Verified,
+    LoginName, PasswordPolicy, PhcString, PolicyError, Recorded, SecretBytes, StoreError, Verified,
 };
 use nv_stx_types::generation::CredentialGeneration;
 use nv_stx_types::id::{ClusterId, CredentialId, PrincipalId, RealmId};
@@ -286,6 +286,9 @@ struct MemStore {
     verified: Mutex<Vec<(CredentialId, CredentialGeneration, Option<PhcString>)>>,
     /// When set, `record_verified` fails (a read-only journal or an unreachable CP-019).
     fail_record: AtomicBool,
+    /// When set, the credential moved on while the hash ran (a reset, disable or revoke): `record_verified` writes
+    /// nothing and answers `Stale`.
+    reset_during_hash: AtomicBool,
 }
 
 impl LocalCredentialStore for MemStore {
@@ -310,15 +313,18 @@ impl LocalCredentialStore for MemStore {
         credential: CredentialId,
         generation: CredentialGeneration,
         rehash: Option<PhcString>,
-    ) -> Result<(), StoreError> {
+    ) -> Result<Recorded, StoreError> {
         if self.fail_record.load(Ordering::Relaxed) {
             return Err(StoreError::Unavailable);
+        }
+        if self.reset_during_hash.load(Ordering::Relaxed) {
+            return Ok(Recorded::Stale);
         }
         self.verified
             .lock()
             .unwrap()
             .push((credential, generation, rehash));
-        Ok(())
+        Ok(Recorded::Current)
     }
 }
 
@@ -377,6 +383,7 @@ fn fixture() -> (LocalAccountAuthenticator<MemStore>, RealmId, SecretBytes) {
         records,
         verified: Mutex::new(Vec::new()),
         fail_record: AtomicBool::new(false),
+        reset_during_hash: AtomicBool::new(false),
     };
     // the authenticator's policy is one step above the floor in t, so erin's floor verifier is stale
     let auth =
@@ -476,6 +483,39 @@ fn ct_auz_04_record_verified_receives_the_verified_generation() {
         auth.verify(realm, &name("erin"), &wrong),
         Err(AuthError::LoginFailed)
     );
+    assert_eq!(auth.store().verified.lock().unwrap().len(), 2);
+}
+
+/// SEAM-14 §3.4 (0.15, nv-stx7's /check-security HIGH on the stale-rehash rule): a password reset, disable or revoke
+/// that lands while the hash runs makes `record_verified` answer `Stale`, and the login is refused with
+/// `AUZ_LOGIN_FAILED` (the answer a disabled credential gets at lookup, so no oracle), returning no `LocalVerified`,
+/// so no session can be issued from the old password.
+#[test]
+fn ct_auz_04_a_reset_during_the_hash_refuses_the_login() {
+    let (auth, realm, pw) = fixture();
+    let name = |s: &str| LoginName::new(s).unwrap();
+    // DENY: the credential moved on during the hash, with no rehash (alice) and with one (erin)
+    auth.store()
+        .reset_during_hash
+        .store(true, Ordering::Relaxed);
+    for who in ["alice", "erin"] {
+        assert_eq!(
+            auth.verify(realm, &name(who), &pw),
+            Err(AuthError::LoginFailed),
+            "{who}: a stale verification never yields a session"
+        );
+    }
+    assert!(
+        auth.store().verified.lock().unwrap().is_empty(),
+        "nothing recorded"
+    );
+    // PRESERVE: the same logins succeed once the credential is current
+    auth.store()
+        .reset_during_hash
+        .store(false, Ordering::Relaxed);
+    for who in ["alice", "erin"] {
+        assert!(auth.verify(realm, &name(who), &pw).is_ok(), "{who}");
+    }
     assert_eq!(auth.store().verified.lock().unwrap().len(), 2);
 }
 
