@@ -609,6 +609,46 @@ async fn a_cancelled_submit_leaves_no_hole_and_no_stuck_pin() {
     );
 }
 
+/// PRESERVE (nv-stx's #642 review point): a `submit` cancelled while it holds its credit and waits for pipeline room
+/// returns that credit. At readahead 1, A's only credit is taken by a submit that then waits for room (B's and C's slow
+/// windows fill the one read worker and the depth-1 input) and is cancelled. A's next submit still gets a credit, and
+/// its window arrives. Before the fix the credit was forgotten before the wait, so A could never submit again.
+#[tokio::test(start_paused = true)]
+async fn preserve_a_cancelled_submit_returns_its_credit() {
+    let log: Log = Arc::default();
+    let c = ReadConfig {
+        read_workers: 1,
+        verify_workers: 1,
+        decode_workers: 1,
+        depth: 1,
+        max_streams: 4,
+        readahead: 1,
+    };
+    let p = path(c, &log);
+    let mut a = p.open(Pin(log.clone(), 1)).unwrap();
+    let mut b = p.open(Pin(log.clone(), 2)).unwrap();
+    let mut cc = p.open(Pin(log.clone(), 3)).unwrap();
+    // B's window occupies the read worker, C's fills the depth-1 input
+    b.submit(tw(2, 0, 1000), true).await.unwrap();
+    cc.submit(tw(3, 0, 1000), true).await.unwrap();
+    let blocked =
+        tokio::time::timeout(Duration::from_millis(10), a.submit(tw(1, 0, 1), true)).await;
+    assert!(
+        blocked.is_err(),
+        "A's submit should have taken its credit and waited for room, then been cancelled"
+    );
+    let served = tokio::time::timeout(Duration::from_secs(5), async {
+        let (gb, gc) = (b.recv().await, cc.recv().await);
+        a.submit(tw(1, 0, 1), true)
+            .await
+            .expect("A's next submit was accepted");
+        (gb, gc, a.recv().await)
+    })
+    .await
+    .expect("A's credit was lost to the cancelled submit: its next submit waited forever");
+    assert_eq!(served, (Some(Ok(2000)), Some(Ok(3000)), Some(Ok(1000))));
+}
+
 // ---- a stage function or the emitter panicking (the X5-c read-stage panic hang; SEAM-05 INV-IO-39: worker death is
 // not completion). A hang shows as a `timeout` on the paused clock, never as a wait.
 

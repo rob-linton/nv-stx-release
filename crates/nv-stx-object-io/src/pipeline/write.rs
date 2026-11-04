@@ -42,6 +42,20 @@ pub struct Ack<K, A, E> {
     pub result: Result<A, E>,
 }
 
+/// Where the write path lost an object: a stage worker panicked while it held the object (tokio dropped the worker's
+/// future and the object with it), or a stage ended with the object still queued. The object is then answered with
+/// `start_write_path`'s `lost` failure for this place.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum LostAt {
+    /// Before its records reached the durability stage: nothing of it was flushed or published.
+    Staging,
+    /// In the durability stage, before its publication was called: it was not published.
+    Durability,
+    /// During its publication: the publication may have committed, so the outcome is unknown (the caller's `CommitId`
+    /// reconciliation resolves it, SEAM-05 OD-IO-19 (a)).
+    Publish,
+}
+
 /// Concurrency and queue depth of each stage.
 #[derive(Clone, Copy, Debug)]
 pub struct WriteConfig {
@@ -147,6 +161,7 @@ pub fn start_write_path<I, S, K, A, E, St, StFut, Fl, FlFut, Pu, PuFut>(
     stage: St,
     flush: Fl,
     publish: Pu,
+    _lost: fn(LostAt) -> E,
 ) -> WritePath<I, K, A, E>
 where
     I: Send + 'static,
@@ -331,6 +346,7 @@ mod tests {
                     }
                 }
             },
+            lost,
         );
         let input = path.input.clone();
         let feeder = tokio::spawn(async move {
@@ -400,6 +416,7 @@ mod tests {
                 }
             },
             |s: Stamped| async move { s.1.map(|n| (s.0, n)).ok_or("unstamped") },
+            lost,
         );
         let n = 40u32;
         let input = path.input.clone();
@@ -517,6 +534,7 @@ mod tests {
                 p2.fetch_add(1, Ordering::SeqCst);
                 async move { Ok::<u32, &'static str>(s) }
             },
+            lost,
         );
         for i in 0..3 {
             path.input.send(i).await.unwrap();
@@ -567,6 +585,7 @@ mod tests {
                 p2.fetch_add(1, Ordering::SeqCst);
                 async move { Ok::<u32, ()>(s) }
             },
+            |_| (),
         );
         drop(path.acks);
         for i in 0..20 {
@@ -601,6 +620,7 @@ mod tests {
                 }
             },
             |s: u32| async move { Ok::<u32, ()>(s) },
+            |_| (),
         );
         let sent = Arc::new(AtomicUsize::new(0));
         let (input, s2) = (path.input.clone(), sent.clone());
@@ -637,5 +657,150 @@ mod tests {
             "the stage never saw backpressure: {s:?}"
         );
         assert_eq!(s.ops, 1_000);
+    }
+
+    // ---- a stage function panicking (the X5-c follow-up; SEAM-05 INV-IO-39: worker death is not completion). A hang
+    // shows as a `timeout` on the paused clock, never as a wait.
+
+    /// The failure a test path answers a lost object with (`start_write_path`'s `lost`).
+    const LOST: &str = "LOST";
+
+    fn lost(_: LostAt) -> &'static str {
+        LOST
+    }
+
+    /// The stage function that panics in a [`boom_run`].
+    #[derive(Clone, Copy, Debug, PartialEq, Eq)]
+    enum WBoom {
+        Stage,
+        Flush,
+        Publish,
+    }
+
+    /// Sends objects `0..n` on a path whose `at` function panics on object `boom`, with `input` kept open the whole
+    /// time (a caller still sending). Asserts, within the bound (5 s, paused clock):
+    /// - every object is answered exactly once: `boom` with the lost failure and 0 bytes, every other object with its
+    ///   publication's value and its bytes;
+    /// - once `input` is dropped, the acks close with nothing more and the path ends.
+    ///
+    /// A path that stopped early refuses the rest of the sends; the assertion then shows which objects went
+    /// unanswered. Returns each publication call, in order.
+    async fn boom_run(c: WriteConfig, n: u32, at: WBoom, boom: u32) -> Vec<u32> {
+        let published: Arc<Mutex<Vec<u32>>> = Arc::default();
+        let p2 = published.clone();
+        let mut path = start_write_path(
+            c,
+            ten,
+            key,
+            move |i: u32| async move {
+                if at == WBoom::Stage && i == boom {
+                    panic!("the stage function panicked (test)");
+                }
+                Ok::<u32, (u32, &'static str)>(i)
+            },
+            move |b: Batch<u32>| async move {
+                if at == WBoom::Flush && b.items().contains(&boom) {
+                    panic!("the flush panicked (test)");
+                }
+                (b, Ok(()))
+            },
+            move |s: u32| {
+                let p = p2.clone();
+                async move {
+                    p.lock().unwrap().push(s);
+                    if at == WBoom::Publish && s == boom {
+                        panic!("the publication panicked (test)");
+                    }
+                    Ok::<u32, &'static str>(s * 100)
+                }
+            },
+            lost,
+        );
+        let input = path.input.clone();
+        let feeder = tokio::spawn(async move {
+            for i in 0..n {
+                if input.send(i).await.is_err() {
+                    break;
+                }
+            }
+        });
+        let mut acks = Vec::new();
+        let expired = tokio::time::timeout(Duration::from_secs(5), async {
+            while acks.len() < n as usize {
+                match path.acks.recv().await {
+                    Some(a) => acks.push(a),
+                    None => break,
+                }
+            }
+        })
+        .await
+        .is_err();
+        acks.sort_by_key(|a| a.key);
+        assert!(
+            !expired,
+            "{at:?}: an object lost to the panic was never answered (the hang); answered: {:?}",
+            acks.iter().map(|a| a.key).collect::<Vec<_>>()
+        );
+        let want: Vec<Ack<u32, u32, &'static str>> = (0..n)
+            .map(|k| {
+                if k == boom {
+                    Ack {
+                        key: k,
+                        bytes: 0,
+                        result: Err(LOST),
+                    }
+                } else {
+                    Ack {
+                        key: k,
+                        bytes: 10,
+                        result: Ok(k * 100),
+                    }
+                }
+            })
+            .collect();
+        assert_eq!(acks, want, "{at:?}: every object answered exactly once");
+        feeder.await.unwrap();
+        drop(path.input);
+        let rest = tokio::time::timeout(Duration::from_secs(5), path.acks.recv())
+            .await
+            .expect("the acks closed once the input was dropped");
+        assert!(rest.is_none(), "{at:?}: a second answer: {rest:?}");
+        tokio::time::timeout(Duration::from_secs(5), path.tasks.join())
+            .await
+            .expect("the path ended");
+        published.lock().unwrap().clone()
+    }
+
+    /// DENY (the XO's red test): a stage worker that panics on object 3, with two stage workers and the input still
+    /// open, loses only that object. Object 3 is answered with the lost failure within the bound, never left
+    /// unanswered (the hang), and every other object succeeds.
+    #[tokio::test(start_paused = true)]
+    async fn deny_a_write_stage_panic_answers_every_object() {
+        let published = boom_run(cfg(2, 2), 6, WBoom::Stage, 3).await;
+        assert!(
+            !published.contains(&3),
+            "the lost object was never published"
+        );
+    }
+
+    /// DENY: a flush that panics (the one group-commit task dies with the batch) answers that batch's object with the
+    /// lost failure, and the objects after it succeed on the durability stage that replaced it. PRESERVE: nothing of
+    /// the lost batch is published.
+    #[tokio::test(start_paused = true)]
+    async fn deny_a_durability_panic_answers_its_batch_and_recovers() {
+        let published = boom_run(cfg(1, 1), 6, WBoom::Flush, 2).await;
+        assert!(
+            !published.contains(&2),
+            "the lost batch was never published"
+        );
+    }
+
+    /// DENY: a publication that panics answers its object with the lost failure (an unknown outcome: `LostAt::Publish`).
+    /// PRESERVE: every other object succeeds, and no object is published twice (the engine never retries a publication).
+    #[tokio::test(start_paused = true)]
+    async fn deny_a_publish_panic_answers_its_object() {
+        let mut published = boom_run(cfg(2, 2), 6, WBoom::Publish, 4).await;
+        published.sort_unstable();
+        assert_eq!(published, (0..6).collect::<Vec<_>>(), "one call per object");
     }
 }
