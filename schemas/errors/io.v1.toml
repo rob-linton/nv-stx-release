@@ -7,7 +7,7 @@ x-nv-stx-seam-version = "0.4"
 # SEAM-20 §3.3 kind and a §3.10 RetryClass name for every live row; SEAM-20 §3.6 accepts it as written, with no
 # override row.
 # Ordinals are SEAM-05 §6 table positions (row N is ordinal N, the combined rows split in written order). Only the nine
-# codes the engine raises now or in D9-3/D9-4 are registered here. Every other live row is held: its table position
+# codes raised from X5-b2 and D9-3/D9-4 are registered here. Every other live row is held: its table position
 # is its ordinal, which no other code may take, and it is registered only at that ordinal (SEAM-20 §3.6 "held rule";
 # CT-ERR-02 `ct_err_02_io_no_ordinal_reused`). So the IO domain never takes "the next free ordinal".
 # Ordinal 7 is the row SEAM-05 retired before first use, IO_PERMIT_MISMATCH: a permit that does not match is SEAM-09's
