@@ -3721,11 +3721,14 @@ const BUFFER_SEALED_NAMES: [&str; 3] = ["mint", "seal_record", "set_written"];
 /// What escapes: from nv-stx-transport, an unrestricted `pub use` (a `pub(crate)` one stays in the owner); from the
 /// kernel's buffers module (`restricted_escapes`), any `pub` or `pub(..)` other than `pub(self)`, since a restricted
 /// re-export reaches the rest of the kernel. That also refuses `pub(super)` or `pub(in crate::resources::buffers)` in
-/// a child module of `buffers/`, which stays inside it: a safe over-refusal. A private import needs no check: rustc
-/// refuses to re-export an import more widely than its own visibility (E0364), so every hop that makes the fn public
-/// is itself an escaping re-export read here. Every leaf of a grouped or nested `use` tree counts, across lines; a
-/// tree that does not parse and names a sealed entry point is refused. In nv-stx-transport a `#[path]` whose target
-/// is the module `mint` (`mint.rs`, `mint/…`) is refused too: it compiles a second copy under another name.
+/// a child module of `buffers/`, which stays inside it: a safe over-refusal. rustc refuses to re-export an import
+/// more widely than its own visibility (E0364), so every hop that makes the fn public is an escaping re-export read
+/// here. Such a hop can still hide the module behind an alias, so `use` statements of every visibility are read for
+/// three more refusals: a rename of the module `mint` (`mint as m`, `mint::{self as m}`; a private rename of the fn
+/// `mint::mint` stays allowed), a glob through it (`mint::*`), and any macro metavariable. Every leaf of a grouped or
+/// nested `use` tree counts, across lines; a tree that does not parse and names a sealed entry point is refused. In
+/// nv-stx-transport a `#[path]` or `include!` whose target is the module `mint` (`mint.rs`, `mint/…`) is refused
+/// too: it compiles a second copy under another name.
 fn buffer_reexport_violations(
     pkg: &str,
     rel: &str,
@@ -3737,11 +3740,12 @@ fn buffer_reexport_violations(
     let why = "other packages would reach it under a name the CT-WS-66 scan does not refuse (SEAM-09 INV-TR-45)";
     let in_mint =
         pkg == "nv-stx-transport" && (rel == "src/mint.rs" || rel.starts_with("src/mint/"));
-    let (Ok(re), Ok(path_attr)) = (
+    let (Ok(re), Ok(path_attr), Ok(include)) = (
         Regex::new(
-            r"(?:\bpub\s*(?:\(\s*([^)]*?)\s*\))?|(\$)\s*[A-Za-z_][A-Za-z0-9_]*)\s*use\b([^;]*);",
+            r"(?:(\bpub)\s*(?:\(\s*([^)]*?)\s*\))?\s*|(\$)\s*[A-Za-z_][A-Za-z0-9_]*\s*)?\buse\b([^;]*);",
         ),
         Regex::new(r#"#\s*\[\s*path\s*=\s*"([^"]*)""#),
+        Regex::new(r#"\binclude\s*!\s*[(\[{]\s*"([^"]*)""#),
     ) else {
         return vec![format!(
             "{pkg} {rel}: the CT-WS-66 re-export pattern did not compile"
@@ -3749,36 +3753,40 @@ fn buffer_reexport_violations(
     };
     if pkg == "nv-stx-transport" {
         // Read on the source with comments kept as text: the target is a string, which `scan_code` blanks.
-        for c in path_attr.captures_iter(&map_rust_whitespace(src)) {
-            let target = c.get(1).map_or("", |m| m.as_str());
-            let segs: Vec<&str> = target.split('/').collect();
-            let dirs = segs.get(..segs.len().saturating_sub(1)).unwrap_or_default();
-            if segs.last() == Some(&"mint.rs") || dirs.contains(&"mint") {
-                v.insert(format!(
-                    "{pkg} {rel} re-exports the module mint as a second copy under another name, through \
-                     #[path = \"{target}\"]: {why}"
-                ));
+        let text = map_rust_whitespace(src);
+        for (how, pat) in [("#[path]", &path_attr), ("include!", &include)] {
+            for c in pat.captures_iter(&text) {
+                let target = c.get(1).map_or("", |m| m.as_str());
+                let segs: Vec<&str> = target.split('/').collect();
+                let dirs = segs.get(..segs.len().saturating_sub(1)).unwrap_or_default();
+                if segs.last() == Some(&"mint.rs") || dirs.contains(&"mint") {
+                    v.insert(format!(
+                        "{pkg} {rel} re-exports the module mint as a second copy under another name, through \
+                         {how} \"{target}\": {why}"
+                    ));
+                }
             }
         }
     }
     for c in re.captures_iter(&code) {
-        // A `$v use` has no `pub(..)` group, so it counts as escaping.
-        let escapes = match c.get(1).map(|m| m.as_str()) {
-            None => true,
-            Some("self") => false,
-            Some(_) => restricted_escapes,
-        };
-        if !escapes {
-            continue;
-        }
-        let body = c.get(3).map_or("", |m| m.as_str());
+        let meta = c.get(3).is_some();
+        // A `$v use` has no `pub(..)` group, so it counts as escaping; a `use` without `pub` is private.
+        let escapes = meta
+            || (c.get(1).is_some()
+                && match c.get(2).map(|m| m.as_str()) {
+                    None => true,
+                    Some("self") => false,
+                    Some(_) => restricted_escapes,
+                });
+        let verb = if escapes { "re-exports" } else { "imports" };
+        let body = c.get(4).map_or("", |m| m.as_str());
         let Some(leaves) = use_tree_leaves(body) else {
             if body
                 .split(|ch: char| !(ch == '_' || ch.is_ascii_alphanumeric()))
                 .any(|w| BUFFER_SEALED_NAMES.contains(&w))
             {
                 v.insert(format!(
-                    "{pkg} {rel} re-exports an unreadable `use` tree naming a sealed entry point: {why}"
+                    "{pkg} {rel} {verb} an unreadable `use` tree naming a sealed entry point: {why}"
                 ));
             }
             continue;
@@ -3788,13 +3796,21 @@ fn buffer_reexport_violations(
             let last = path.last().map_or("", String::as_str);
             let through_mint = path.iter().take(n.saturating_sub(1)).any(|s| s == "mint");
             let shown = path.join("::");
-            let finding = match rename {
-                Some(r) if r != last && BUFFER_SEALED_NAMES.contains(&last) => {
+            let metavar = meta || path.iter().any(|s| s.starts_with('$'));
+            let finding = match rename.as_deref() {
+                Some(r) if escapes && r != last && BUFFER_SEALED_NAMES.contains(&last) => {
                     Some(format!("re-exports `{shown}` as `{r}`"))
                 }
-                _ if c.get(2).is_some() || path.iter().any(|s| s.starts_with('$')) => {
-                    Some(format!("re-exports `{shown}` through a macro metavariable"))
+                _ if metavar => Some(format!("{verb} `{shown}` through a macro metavariable")),
+                // Any visibility: a private alias of the module hides it from the next escaping hop
+                // (`use …::mint as m; pub(crate) use m::mint;`), and a private glob through it brings the fn in.
+                Some(r) if r != "mint" && last == "mint" && !(n >= 2 && path[n - 2] == "mint") => {
+                    Some(format!("{verb} the module `{shown}` as `{r}`"))
                 }
+                _ if last == "*" && through_mint => {
+                    Some(format!("{verb} `{shown}`, a glob through the module mint"))
+                }
+                _ if !escapes => None,
                 _ if in_mint => Some(format!(
                     "re-exports `{shown}` from inside the module mint, where it can reach the fn mint::mint"
                 )),
@@ -7433,6 +7449,25 @@ mod tests {
                 "src/lib.rs",
                 "#[cfg(feature = \"mint\")]\n#[path = \"mint.rs\"]\npub mod forge;",
             ),
+            (T, "src/lib.rs", "pub mod forge { include!(\"mint.rs\"); }"),
+            // #ws66 re-gate HIGH: a private alias of the module hides it from the next escaping hop; the alias is refused
+            (
+                K,
+                "src/resources/buffers/mod.rs",
+                "use nv_stx_transport::mint as m;\npub(crate) use m::mint;",
+            ),
+            (T, "src/lib.rs", "use crate::mint as m;\npub use m::*;"),
+            (T, "src/lib.rs", "pub(crate) use crate::mint::{self as m};"),
+            (
+                K,
+                "src/resources/buffers/mod.rs",
+                "use nv_stx_transport::mint::*;",
+            ),
+            (
+                K,
+                "src/resources/buffers/mod.rs",
+                "macro_rules! al { ($m:ident, $a:ident) => { use nv_stx_transport::$m as $a; }; }\nal!(mint, m);",
+            ),
             // fail closed: a tree the reader cannot parse that names a sealed entry point
             (T, "src/lib.rs", "pub use crate::verify::{seal_record as};"),
             (
@@ -7444,10 +7479,7 @@ mod tests {
         for (pkg, rel, src) in deny {
             let v = buffer_seal_violations(pkg, rel, src);
             assert_eq!(v.len(), 1, "{pkg} {rel}: {src}: {v:#?}");
-            assert!(
-                v[0].contains("re-exports") && v[0].contains("SEAM-09 INV-TR-45"),
-                "{v:#?}"
-            );
+            assert!(v[0].contains("SEAM-09 INV-TR-45"), "{v:#?}");
         }
         // The consumer of an unrenamed fn re-export is not refused by itself: the producer-side refusal is the seal.
         assert_eq!(
@@ -7499,6 +7531,13 @@ mod tests {
                 "#[path = \"window_impl.rs\"]\nmod window;\npub use crate::window::Window;",
             ),
             (T, "src/lib.rs", "pub use crate::buffer::{TypedBuf as};"),
+            (T, "src/verify.rs", "fn t() { use crate::mint::mint; }"),
+            (
+                K,
+                "src/resources/buffers/mod.rs",
+                "use nv_stx_transport::{mint, verify::seal_record};",
+            ),
+            (T, "src/lib.rs", "include!(\"gen/tables.rs\");"),
             (
                 T,
                 "src/lib.rs",
