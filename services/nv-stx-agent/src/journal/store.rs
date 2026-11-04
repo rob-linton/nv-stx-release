@@ -7,7 +7,11 @@
 //! damaged journal is `ReadOnly`, keeps its frames for diagnosis, and is never truncated, deleted or rewritten.
 //! One writer only: `open` holds an exclusive lock on `journal.lock`.
 //!
-//! The management host renders every [`PersistError`] as `MGT_LOCAL_PERSIST_FAILED` (SEAM-17 §3.8). Not yet in scope:
+//! SEAM-20 INV-ERR-13: the management host renders a refusal before the batch's first write (`ReadOnly`, `Budget`,
+//! `Locked`, `Invalid`) as `MGT_LOCAL_PERSIST_FAILED` (SEAM-17 §3.8, effect none) and [`PersistError::Io`] (a failed
+//! write or sync; the batch may be durable) as `ERR_OUTCOME_UNKNOWN` with a `ReconcileRef::Operation` (SEAM-17 0.15
+//! §3.6, SEAM-19 0.28 §3.20; nv-stx ruling, 4 November 2026). A failed segment roll is also `Io`: it happens before the
+//! batch's write, so it is conservatively unknown, never a false "not applied". Not yet in scope:
 //! snapshots and compaction, `audit-` segments and the audit reserve, group commit.
 
 use std::fs::{self, File, OpenOptions, TryLockError};
@@ -26,7 +30,8 @@ pub(crate) const SEGMENT_MAX: u64 = 1 << 20;
 /// The journal share of the 16 MiB state budget (SEAM-19 §3.20 budgets).
 pub(crate) const JOURNAL_BUDGET: u64 = 4 << 20;
 
-/// Why an append was refused. Every variant is rendered as `MGT_LOCAL_PERSIST_FAILED`.
+/// Why an append was refused. Every variant but [`PersistError::Io`] is a refusal before any write, rendered as
+/// `MGT_LOCAL_PERSIST_FAILED`; `Io` is `ERR_OUTCOME_UNKNOWN` (SEAM-20 INV-ERR-13).
 #[derive(Debug)]
 pub(crate) enum PersistError {
     /// The journal is read-only (damaged at open, or after an earlier I/O failure).
