@@ -83,6 +83,11 @@ pub(crate) struct IdentityFiles {
     pub(crate) trust_bundle: PathBuf,
     pub(crate) s3_cert_chain: PathBuf,
     pub(crate) s3_key: PathBuf,
+    /// SEAM-13 §3.15a (0.22): the raw COSE_Sign1 kind-2 `ServiceAdmissionDecision` of this lb, at most 4,096 bytes,
+    /// read and verified at load by [`crate::admission::load`]. Required: READY needs a verified decision.
+    pub(crate) admission_result: PathBuf,
+    /// SEAM-13 §3.15a (0.22): the bed's unsigned admission-signers file (`dev-*` only, INV-ID-56). Required.
+    pub(crate) admission_signers: PathBuf,
 }
 
 /// The validated configuration.
@@ -125,6 +130,15 @@ pub(crate) enum LbConfigError {
         /// The rule.
         rule: &'static str,
     },
+    /// The bed admission decision was refused by SEAM-13 §3.10 rule 2 at load (§3.15a): a field refusal of
+    /// `identity.files.admission_result` that also carries the SEAM-13 §6.1 code the refusal maps to.
+    #[cfg(feature = "bed-file-identity")]
+    Admission {
+        /// The rule the decision broke.
+        rule: &'static str,
+        /// The SEAM-13 `ID_*` code (`DecisionError::code`).
+        id_code: &'static str,
+    },
 }
 
 impl LbConfigError {
@@ -133,6 +147,8 @@ impl LbConfigError {
         match self {
             LbConfigError::Effective(e) => e.rule(),
             LbConfigError::Field { .. } => "DEP_CONFIG_INVALID",
+            #[cfg(feature = "bed-file-identity")]
+            LbConfigError::Admission { .. } => "DEP_CONFIG_INVALID",
         }
     }
 }
@@ -142,11 +158,15 @@ impl core::fmt::Display for LbConfigError {
         match self {
             LbConfigError::Effective(e) => write!(f, "{e}"),
             LbConfigError::Field { key, rule } => write!(f, "`{key}`: {rule}"),
+            #[cfg(feature = "bed-file-identity")]
+            LbConfigError::Admission { rule, id_code } => {
+                write!(f, "`identity.files.admission_result`: {rule} ({id_code})")
+            }
         }
     }
 }
 
-fn field(key: &'static str, rule: &'static str) -> LbConfigError {
+pub(crate) fn field(key: &'static str, rule: &'static str) -> LbConfigError {
     LbConfigError::Field { key, rule }
 }
 
@@ -287,6 +307,8 @@ pub(crate) fn parse_with(bytes: &[u8], uids: UidView) -> Result<LbConfig, LbConf
             (&f.trust_bundle, "identity.files.trust_bundle"),
             (&f.s3_cert_chain, "identity.files.s3_cert_chain"),
             (&f.s3_key, "identity.files.s3_key"),
+            (&f.admission_result, "identity.files.admission_result"),
+            (&f.admission_signers, "identity.files.admission_signers"),
         ] {
             if !p.is_absolute() {
                 return Err(field(key, "must be an absolute path"));

@@ -14,6 +14,10 @@ mod signing;
 // WP-D0-16 P5-3a: the lb's SEAM-19 §3.10 effective configuration (`nv-stx.lb-config.v1`)
 mod config;
 
+// WP-D0-16 P5-3c-1: the bed admission files, checked at load (SEAM-13 §3.15a); bed builds only (INV-ID-56)
+#[cfg(feature = "bed-file-identity")]
+mod admission;
+
 /// SEAM-19 L553 exit codes.
 const EXIT_OK: u8 = 0;
 /// Usage error (no `--config`, an extra argument): never restarted.
@@ -42,7 +46,7 @@ fn run(args: impl IntoIterator<Item = std::ffi::OsString>) -> u8 {
             return EXIT_USAGE;
         }
     };
-    match config::load(&path) {
+    match config::load(&path).and_then(|cfg| loaded(&cfg).map(|()| cfg)) {
         Ok(cfg) => {
             tracing::info!(
                 generation = cfg.generation,
@@ -63,6 +67,31 @@ fn run(args: impl IntoIterator<Item = std::ffi::OsString>) -> u8 {
             EXIT_CONFIG
         }
     }
+}
+
+/// The load-time checks after the configuration parses. A bed build verifies its admission files (SEAM-13 §3.15a)
+/// before anything binds or sends a HELLO; a production build has none.
+#[cfg(feature = "bed-file-identity")]
+fn loaded(cfg: &config::LbConfig) -> Result<(), config::LbConfigError> {
+    let now_ms = admission::system_now_ms()?;
+    let id = admission::load(&cfg.identity, config::process_uids, now_ms)?;
+    // The verdict, with the decision's id and generation and the clock it was judged on (SEAM-18 fields); never the
+    // bytes (SEAM-13 INV-ID-14 for the key, and the decision is not logged either)
+    tracing::info!(
+        admission_id = %id.admission_ref.admission,
+        admission_generation = id.admission_ref.generation.get(),
+        node_id = %id.admission_ref.service.node,
+        not_after_ms = id.not_after_ms,
+        now_ms,
+        clock = admission::CLOCK_SOURCE,
+        "admission decision verified at load (refusal-only precheck, SEAM-13 §3.15a)"
+    );
+    Ok(())
+}
+
+#[cfg(not(feature = "bed-file-identity"))]
+fn loaded(_cfg: &config::LbConfig) -> Result<(), config::LbConfigError> {
+    Ok(())
 }
 
 /// CT-FFI-11 (SEAM-10 §10, unit half, generic host): with or without CP-015 built in, this process maps no shim or

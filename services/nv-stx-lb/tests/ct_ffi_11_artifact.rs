@@ -10,31 +10,39 @@ use std::path::{Path, PathBuf};
 use nv_stx_testkit::native_absence::run_traced;
 use serde_json::{Map, Value, json};
 
+// The lb's bed fixtures (SEAM-13 §3.15a), written by nv-stx-identity's writers; self-contained, so shared by path.
+#[cfg(feature = "bed-file-identity")]
+#[path = "../src/admission/fixtures.rs"]
+mod fixtures;
+
 // WP-D0-16 P5-3a: the binary takes `--config <path>` and exits 0 only after a valid configuration, so the test gives
 // it one. It then runs further along the real start path (the configuration read and validation) than the empty
 // `main` it ran before, and the assertion that nothing native was loaded is unchanged.
 fn valid_config() -> PathBuf {
     let dir = std::env::temp_dir().join(format!("nvstx-ct-ffi-11-{}", std::process::id()));
     std::fs::create_dir_all(&dir).expect("scratch");
+    #[cfg_attr(not(feature = "bed-file-identity"), allow(unused_mut))]
     let mut values = json!({
         "net": { "frontend": { "interface": "lo", "address": "127.0.0.1" } },
         "runtime_dir": dir.to_str().expect("utf-8")
     });
-    if cfg!(feature = "bed-file-identity") {
-        use std::os::unix::fs::PermissionsExt;
-        let key = |name: &str| {
-            let p = dir.join(name);
-            std::fs::write(&p, b"test placeholder, not a key\n").expect("write");
-            std::fs::set_permissions(&p, std::fs::Permissions::from_mode(0o600)).expect("chmod");
-            p.to_str().expect("utf-8").to_owned()
-        };
-        values["identity"] = json!({ "files": {
-            "service_cert_chain": "/etc/nvstx-test/service.pem",
-            "service_key": key("service.key"),
-            "trust_bundle": "/etc/nvstx-test/ca.pem",
-            "s3_cert_chain": "/etc/nvstx-test/s3.pem",
-            "s3_key": key("s3.key")
-        }});
+    // P5-3c-1: a bed build verifies its admission files at load (SEAM-13 §3.15a), on the system clock, so it is given
+    // a complete bed issued now by the independent writers of the lb's test fixtures
+    #[cfg(feature = "bed-file-identity")]
+    {
+        #[allow(
+            clippy::disallowed_methods,
+            reason = "the harness issues the bed now, on the clock the binary's load check reads (SEAM-13 §3.15a)"
+        )]
+        let now = std::time::SystemTime::now();
+        let now_ms = u64::try_from(
+            now.duration_since(std::time::UNIX_EPOCH)
+                .expect("harness: clock after the epoch")
+                .as_millis(),
+        )
+        .expect("ms");
+        let bed = fixtures::Bed::new(&dir.join("bed"), now_ms);
+        values["identity"] = bed.identity_json();
     }
     let mut env = Map::new();
     env.insert("schema".into(), json!(nv_stx_config::effective::SCHEMA));

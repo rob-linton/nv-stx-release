@@ -89,7 +89,10 @@ fn with_identity(mut v: Value, tag: &str, key_mode: u32) -> Value {
         "service_key": k,
         "trust_bundle": "/etc/nvstx-bed/ca.pem",
         "s3_cert_chain": "/etc/nvstx-bed/s3.pem",
-        "s3_key": s3k
+        "s3_key": s3k,
+        // P5-3c-1: paths only at parse; the files are read and verified at load (admission/tests.rs)
+        "admission_result": "/etc/nvstx-bed/admission.cose",
+        "admission_signers": "/etc/nvstx-bed/signers.cbor"
     }});
     v
 }
@@ -245,6 +248,22 @@ fn the_bed_build_takes_paths_and_checks_the_key_files() {
     let mut v = values("unknown-id");
     v["identity"]["files"]["key_bytes"] = json!("x");
     assert_eq!(refused(v).rule(), "DEP_CONFIG_UNKNOWN_KEY");
+    // P5-3c-1: both admission files are required and absolute (SEAM-13 §3.15a)
+    for key in ["admission_result", "admission_signers"] {
+        let mut v = values(&format!("relative-{key}"));
+        v["identity"]["files"][key] = json!("admission.bin");
+        let e = refused(v);
+        assert!(
+            matches!(e, LbConfigError::Field { key: k, rule: "must be an absolute path" } if k.ends_with(key)),
+            "{key}: {e:?}"
+        );
+        let mut v = values(&format!("absent-{key}"));
+        v["identity"]["files"]
+            .as_object_mut()
+            .expect("files")
+            .remove(key);
+        assert_eq!(refused(v).rule(), "DEP_CONFIG_INVALID", "{key} is required");
+    }
     // A 0600 key owned by another uid is refused. The rule is proven in every environment by
     // key_file_rules_hold_in_every_environment; this real-file probe adds the filesystem path where the host allows it:
     // the root-owned 0600 SSH host key, read by a mapped non-root process. Where that precondition does not hold (the
@@ -398,7 +417,22 @@ fn the_cli_takes_exactly_one_config() {
     // A valid file: 0 after validation (P5-3a binds nothing). `run` reads the file through the real uid view, so a bed
     // build in an unmapped user namespace refuses its own keys there (78, fail closed); every other case is 0.
     let good = d.join("lb.json");
-    std::fs::write(&good, file(values("cli-ok"), ROLE)).expect("write");
+    // P5-3c-1: `run` also verifies the bed's admission files at load, on the system clock, so the bed build is given a
+    // complete bed issued now (fixtures.rs, the independent writer)
+    #[cfg(feature = "bed-file-identity")]
+    let bed = {
+        let now = crate::admission::system_now_ms().expect("clock");
+        crate::admission::fixtures::Bed::new(&d.join("bed"), now)
+    };
+    #[cfg(feature = "bed-file-identity")]
+    let good_values = {
+        let mut v = values("cli-ok");
+        v["identity"] = bed.identity_json();
+        v
+    };
+    #[cfg(not(feature = "bed-file-identity"))]
+    let good_values = values("cli-ok");
+    std::fs::write(&good, file(good_values, ROLE)).expect("write");
     #[cfg(feature = "bed-file-identity")]
     let want = if unmapped() {
         crate::EXIT_CONFIG
@@ -411,4 +445,16 @@ fn the_cli_takes_exactly_one_config() {
         crate::run(args(&["--config", good.to_str().expect("utf-8")])),
         want
     );
+    // DENY (bed build): the same config with a decision that expired before now is 78, never 0
+    #[cfg(feature = "bed-file-identity")]
+    {
+        use crate::admission::fixtures::{TTL_MS, lb_decision, write};
+        let now = crate::admission::system_now_ms().expect("clock");
+        let old = lb_decision(bed.service.spki_sha256, &bed.member, now - 2 * TTL_MS);
+        write(&bed.dir, "admission.cose", &bed.member.sign(&old), 0o600);
+        assert_eq!(
+            crate::run(args(&["--config", good.to_str().expect("utf-8")])),
+            crate::EXIT_CONFIG
+        );
+    }
 }
