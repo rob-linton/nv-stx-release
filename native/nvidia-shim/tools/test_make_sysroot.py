@@ -99,7 +99,7 @@ class MakeSysrootChecks(unittest.TestCase):
         r = self.bash(SCRIPT.read_text(), f'REPO="{repo}"; UPSTREAM="{repo}/u"; check_index_row a/b/v1.tar.gz; echo no')
         self.assertEqual(r.returncode, 1)
         self.assertIn("no INDEX.md row for upstream/github.com/a/b/v1.tar.gz", r.stderr)
-        self.assertNotIn("no", r.stdout)
+        self.assertEqual(r.stdout, "")  # it died before the echo
 
     # --- S8: check_index ---
     def packages(self, f: str, sha: str, repeat: bool) -> Path:
