@@ -305,22 +305,17 @@ where
         let mut respawned = 0u32;
         let mut owed = 0u32;
         let mut due: Option<tokio::time::Instant> = None;
-        // the first panic whose replacement is still owed: answered once the replacement starts, unanswered (and so
-        // re-raised) if the stage starts ending first and the replacement is never started
-        let mut awaiting = None;
         loop {
             if ending {
+                // A replacement still owed is not needed any more: the panic it was for was contained when it happened
+                // (the item was dropped and answered as lost), and the stage is shutting down normally. It is logged,
+                // never re-raised, so an orderly shutdown soon after a contained panic does not crash.
                 if owed > 0 {
-                    tracing::error!(
-                        err.code = "ERR_PANIC_CONTAINED",
-                        err.kind = "internal",
+                    tracing::warn!(
                         stage = ?stage,
                         replacements_dropped = owed,
-                        "io.pipeline: the stage is ending; the replacements owed for panicked workers are not started"
+                        "io.pipeline: the stage is ending; replacements owed for panicked workers are not started"
                     );
-                }
-                if unanswered.is_none() {
-                    unanswered = awaiting.take();
                 }
                 owed = 0;
                 due = None;
@@ -339,8 +334,6 @@ where
                 for _ in 0..std::mem::take(&mut owed) {
                     start_worker(&mut set, &spawn_worker, slot.as_ref());
                 }
-                // the replacements started: those panics are answered
-                awaiting = None;
                 continue;
             };
             let Some(ended) = next else { break };
@@ -360,9 +353,6 @@ where
                         // `backoff` is at most `MAX_BACKOFF`, so this cannot overflow
                         let at = tokio::time::Instant::now() + wait;
                         due = Some(due.map_or(at, |d| d.max(at)));
-                        if awaiting.is_none() {
-                            awaiting = Some(join);
-                        }
                         // SEAM-05 INV-IO-39: the item the worker held was dropped with it and answered as lost
                         tracing::error!(
                             err.code = "ERR_PANIC_CONTAINED",
@@ -811,21 +801,24 @@ mod tests {
         );
     }
 
-    /// DENY (gate advisory): a panic whose replacement was never started, because the stage began ending during the
-    /// backoff (its input closed), is not counted as answered: the stage's handle re-raises it.
+    /// PRESERVE (gate advisory): a shutdown during a backoff ends the stage at once. The input closes while a
+    /// replacement for a contained panic is still owed (1 s backoff): the stage ends `Ok` within 100 ms, without
+    /// waiting out the backoff, without starting the replacement, and without re-raising the contained panic.
     #[tokio::test(start_paused = true)]
-    async fn deny_a_replacement_dropped_at_shutdown_re_raises_its_panic() {
-        let (in_tx, _out, h, _board) = supervised(2, respawn(4, 1000));
+    async fn preserve_a_shutdown_during_a_backoff_ends_the_stage_at_once() {
+        let (in_tx, _out, h, board) = supervised(2, respawn(4, 1000));
         in_tx.send(job(true, 0)).await.unwrap();
         tokio::time::sleep(Duration::from_millis(10)).await;
         // the other worker ends normally while the replacement is still owed
         drop(in_tx);
-        let joined = tokio::time::timeout(Duration::from_secs(5), h)
+        let joined = tokio::time::timeout(Duration::from_millis(100), h)
             .await
             .expect("the stage ended without waiting out the backoff");
-        assert!(
-            joined.unwrap_err().is_panic(),
-            "the unanswered panic is re-raised"
+        assert_eq!(joined.unwrap(), Ok(()));
+        assert_eq!(
+            board.current(),
+            not_ready(NotReadyReason::NoLiveWorker),
+            "no replacement was started"
         );
     }
 
