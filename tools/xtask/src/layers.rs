@@ -1,6 +1,6 @@
 //! `cargo xtask check-layers` (SEAM-01 §3.3, §3.5, §3.6, §3.21; INV-WS-07, -08, -09, -17, -18, -19, -33, -40, -41).
 
-use crate::util::{Findings, read, strip_rust_noncode, walk};
+use crate::util::{Findings, map_rust_whitespace, read, strip_rust_noncode, walk};
 use crate::workspace::{DepKind, Pkg, Workspace};
 use anyhow::{Context, Result, bail};
 use regex::Regex;
@@ -1273,8 +1273,43 @@ fn ident_before(code: &str, end: usize) -> Option<(&str, usize)> {
     }
 }
 
+/// The span (opening brace, closing brace) of the `{ … }` block opening at `open`. An unbalanced block runs to the end
+/// of the text (fail closed).
+fn brace_span(b: &[u8], open: usize) -> (usize, usize) {
+    let mut depth = 0usize;
+    for (k, &ch) in b.iter().enumerate().skip(open) {
+        match ch {
+            b'{' => depth += 1,
+            b'}' => {
+                depth = depth.saturating_sub(1);
+                if depth == 0 {
+                    return (open, k);
+                }
+            }
+            _ => {}
+        }
+    }
+    (open, b.len())
+}
+
+/// The spans of every `impl … for $t { … }` (also `for path::$t`): a trait implemented for a type a macro
+/// invocation chooses, so `Self::` inside names a type the scans cannot see (`impl Tr for $t { … Self::generate(e) … }`
+/// with `$t` = `CommitId`; SEAM-01 0.53, /check-security MED-1). An inherent `impl $t { … }` is not one: rustc accepts
+/// an inherent impl only for a type of the defining crate, never for a DM registry type.
+fn pasted_impl_spans(code: &str) -> Vec<(usize, usize)> {
+    let Ok(re) = Regex::new(
+        r"\bimpl\b[^{;]*\bfor\s+(?:::\s*)?(?:[A-Za-z_][A-Za-z0-9_]*\s*::\s*)*\$[^{;]*\{",
+    ) else {
+        return Vec::new();
+    };
+    re.find_iter(code)
+        .map(|m| brace_span(code.as_bytes(), m.end() - 1))
+        .collect()
+}
+
 /// The byte spans (opening brace, closing brace) of every `impl … for T { … }` whose `T` reaches `TypedId::generate`
-/// (`TypedId` or a registry name): inside, `Self::generate` names that function without naming the type.
+/// (`TypedId` or a registry name), or is a macro metavariable ([`pasted_impl_spans`]): inside, `Self::generate` names
+/// that function without naming the type.
 fn generate_impl_spans(code: &str, kinds: &KindNames) -> Vec<(usize, usize)> {
     let Ok(re) = Regex::new(
         r"\bimpl\b[^{;]*\bfor\s+(?:::\s*)?(?:[A-Za-z_][A-Za-z0-9_]*\s*::\s*)*([A-Za-z_][A-Za-z0-9_]*)\b[^{;]*\{",
@@ -1290,40 +1325,461 @@ fn generate_impl_spans(code: &str, kinds: &KindNames) -> Vec<(usize, usize)> {
         if !kinds.reaches_generate(ty.as_str()) {
             continue;
         }
-        let open = all.end() - 1;
+        out.push(brace_span(b, all.end() - 1));
+    }
+    out.extend(pasted_impl_spans(code));
+    out
+}
+
+/// One macro repetition `$( … ) sep? op` in scanned code (SEAM-01 0.53, MED-1).
+struct Repetition {
+    /// The offset of its `$`.
+    start: usize,
+    /// The offset just after its operator (`*`, `+` or `?`).
+    end: usize,
+    /// Its separator is `::`, so its expansion is a path of segments the invocation supplies (`$($p)::*`).
+    path_sep: bool,
+    /// It holds a fragment specifier (`$p:ident`), so it is a matcher: its expansion is never emitted.
+    matcher: bool,
+}
+
+/// Every macro repetition of `code`. An unbalanced `$(` runs to the end of the text and counts as joined by `::`
+/// (fail closed).
+fn repetitions(code: &str) -> Vec<Repetition> {
+    let b = code.as_bytes();
+    let frag = Regex::new(
+        r"\$\s*[A-Za-z_][A-Za-z0-9_]*\s*:\s*(?:block|expr_2021|expr|ident|item|lifetime|literal|meta|pat_param|pat|path|stmt|tt|ty|vis)\b",
+    )
+    .ok();
+    let is_op = |c: u8| matches!(c, b'*' | b'+' | b'?');
+    let mut out = Vec::new();
+    for (i, _) in code.match_indices('$') {
+        let open = skip_ws(b, i + 1);
+        if b.get(open) != Some(&b'(') {
+            continue;
+        }
         let mut depth = 0usize;
-        // an unbalanced block runs to the end of the text (fail closed)
-        let mut end = b.len();
-        for (k, &ch) in b.iter().enumerate().skip(open) {
-            match ch {
-                b'{' => depth += 1,
-                b'}' => {
+        let mut close = None;
+        for (k, &c) in b.iter().enumerate().skip(open) {
+            match c {
+                b'(' | b'[' | b'{' => depth += 1,
+                b')' | b']' | b'}' => {
                     depth = depth.saturating_sub(1);
                     if depth == 0 {
-                        end = k;
+                        close = Some(k);
                         break;
                     }
                 }
                 _ => {}
             }
         }
-        out.push((open, end));
+        let Some(close) = close else {
+            out.push(Repetition {
+                start: i,
+                end: b.len(),
+                path_sep: true,
+                matcher: false,
+            });
+            continue;
+        };
+        let matcher = frag
+            .as_ref()
+            .is_some_and(|re| re.is_match(code.get(open..close).unwrap_or_default()));
+        // the separator: `::`, a run of punctuation (`,`, `;`, `=>`) or an identifier; then the operator
+        let mut j = skip_ws(b, close + 1);
+        let mut path_sep = false;
+        if code.get(j..).is_some_and(|t| t.starts_with("::")) {
+            path_sep = true;
+            j = skip_ws(b, j + 2);
+        } else if b.get(j).is_some_and(|&c| !is_op(c)) {
+            let s = j;
+            while j < b.len()
+                && !is_op(b[j])
+                && (b[j].is_ascii_punctuation() || is_ident_byte(b[j]))
+                && !matches!(b[j], b'(' | b'[' | b'{' | b')' | b']' | b'}' | b'$')
+            {
+                j += 1;
+            }
+            if j == s {
+                continue;
+            }
+            j = skip_ws(b, j);
+        }
+        if b.get(j).is_some_and(|&c| is_op(c)) {
+            out.push(Repetition {
+                start: i,
+                end: j + 1,
+                path_sep,
+                matcher,
+            });
+        }
     }
     out
 }
 
-/// Every route to `TypedId::generate` in `code` (already [`scan_code`] text), with its offset (SEAM-01 0.53, G1-G8).
-/// It is an allowlist: only `Alias::generate(` and `TypedId::<Marker>::generate(` with a concrete registry name come
-/// back as allowed spellings, and every other way of reaching the function is a [`GenRoute::Refused`]:
+/// Whether the identifier starting at `s` is a macro metavariable (`$x`, also `$ x`).
+fn is_metavar_start(b: &[u8], s: usize) -> bool {
+    let sb = skip_ws_back(b, s);
+    sb > 0 && b[sb - 1] == b'$'
+}
+
+/// What a macro pasted just before offset `at` (after skipping whitespace back): a metavariable other than `$crate`,
+/// or a repetition ending there; `None` for a literal token.
+fn pasted_before(code: &str, at: usize, reps: &[Repetition]) -> Option<&'static str> {
+    let b = code.as_bytes();
+    let e = skip_ws_back(b, at);
+    if e > 0 && matches!(b[e - 1], b'*' | b'+' | b'?') && reps.iter().any(|r| r.end == e) {
+        return Some("a macro repetition");
+    }
+    match ident_before(code, at) {
+        Some((id, s)) if id != "crate" && is_metavar_start(b, s) => Some("a macro metavariable"),
+        _ => None,
+    }
+}
+
+/// The offset of the `<` matching the `>` at `gt`, scanning back; `None` when a `;`, `{` or `}` comes first.
+fn matching_lt(b: &[u8], gt: usize) -> Option<usize> {
+    let mut depth = 0usize;
+    for k in (0..=gt).rev() {
+        match b[k] {
+            b'>' if k > 0 && b[k - 1] == b'-' => {}
+            b'>' => depth += 1,
+            b'<' => {
+                depth = depth.saturating_sub(1);
+                if depth == 0 {
+                    return Some(k);
+                }
+            }
+            b';' | b'{' | b'}' => return None,
+            _ => {}
+        }
+    }
+    None
+}
+
+/// The standard-library macros whose arguments rustc parses as expressions, patterns or format arguments, so their
+/// tokens reach the compiler in the order the scans read them (SEAM-01 0.53, MED-1). Any other macro may rearrange
+/// its arguments (a `tt` matcher), so `generate` or `mint` among them is refused ([`token_paste_sites`]).
+const STD_EXPR_MACROS: &[&str] = &[
+    "assert",
+    "assert_eq",
+    "assert_ne",
+    "debug_assert",
+    "debug_assert_eq",
+    "debug_assert_ne",
+    "matches",
+    "vec",
+    "format",
+    "format_args",
+    "print",
+    "println",
+    "eprint",
+    "eprintln",
+    "write",
+    "writeln",
+    "panic",
+    "dbg",
+    "todo",
+    "unimplemented",
+    "unreachable",
+];
+
+/// The function names the seal scans guard (SEAM-01 0.53, MED-1): `TypedId::generate` and `ids::mint` (CT-WS-65) and
+/// the constructors of [`KERNEL_ONLY_CONSTRUCTORS`] (CT-DM-12) and [`DEV_ONLY_CONSTRUCTORS`] (`for_test`).
+const SEALED_FNS: &[&str] = &["generate", "mint", "with_resolved", "new", "for_test"];
+
+/// The sealed types of [`KERNEL_ONLY_CONSTRUCTORS`] and [`DEV_ONLY_CONSTRUCTORS`].
+fn sealed_type_names() -> Vec<&'static str> {
+    let mut v: Vec<&'static str> = KERNEL_ONLY_CONSTRUCTORS
+        .iter()
+        .map(|(t, _)| *t)
+        .chain(DEV_ONLY_CONSTRUCTORS.iter().map(|(_, t)| *t))
+        .collect();
+    v.sort_unstable();
+    v.dedup();
+    v
+}
+
+/// Rust keywords that can stand before `!(` without naming a macro (`if !(x)`, `return !(y)`).
+const KEYWORDS_BEFORE_BANG: &[&str] = &[
+    "as", "box", "break", "else", "if", "in", "let", "match", "move", "mut", "ref", "return",
+    "while", "yield",
+];
+
+/// SEAM-01 0.53 (/check-security MED-1): the token-pasted paths and macro arguments of `code` (already [`scan_code`]
+/// text) that could spell a sealed function out of the seal scans' sight, each with its offset and what it is. The
+/// seals are `TypedId::generate` and `nv-stx-kernel::ids::mint` (CT-WS-65), the kernel-only constructors (CT-DM-12)
+/// and the `[mint.dev-only]` constructors (INV-WS-40); one rule serves all of them, since they share [`scan_code`].
+/// A path segment a macro supplies is invisible to a name scan, so these are refused, whatever names they hold:
+/// - a repetition joined by `::` (`$($p)::*`, MED-1 P3), unless it is a matcher (it holds `$p:frag`);
+/// - a pasted last segment (`::$f`, `::$(…)*`) after a pasted qualifier (`$a::$b`, MED-1 P2);
+///
+/// and these, because of the names around them:
+/// - a pasted last segment after `Self` in a trait impl for `TypedId`, a registry type or a metavariable, after a
+///   turbofish on a metavariable (`$t::<K>::$f`), or after a qualified path holding a metavariable, `TypedId` or a
+///   registry name (`<CommitId>::$f`); an unbalanced `>::$f` too;
+/// - a metavariable or repetition right before a [`SEALED_FNS`] name (`$s generate`, `$s new`: `$s` can be `::`), or
+///   right after a sealed type, `TypedId`, a registry name or `ids` (`ResolvedVersion $s $f`);
+/// - a [`SEALED_FNS`] name other than `new`, or a sealed type name, among the arguments of a macro invocation other
+///   than a bare or `std::`/`core::`/`alloc::` [`STD_EXPR_MACROS`] one (`p2!(CommitId, generate, e)`,
+///   `p3!(nv_stx_kernel ids mint; e)`): a `tt` matcher can rearrange them into a path the scan never reads;
+/// - a `macro_rules!` or a `use … as` that takes a [`STD_EXPR_MACROS`] name, which would shadow the std macro.
+///
+/// Not refused, because the expansion names another item: `$x::` before a literal last segment (`$t::default()`; a
+/// literal sealed name there is judged by its own scan, `$t::generate`, `$m::mint`, `$t::new`), a literal qualifier
+/// other than `Self` before a pasted last segment (`EventClass::$v`), and `$crate::`. `new` is allowed among macro
+/// arguments (`json!`, `thread_local!` take `Foo::new()` in the real tree): a reordered `Ty :: new` needs the sealed
+/// type among the arguments or right before a pasted token, and both are refused. The qualifier of a literal
+/// `::generate` or `::mint` is judged by [`generate_routes`] and [`ids_mint_sites`]; `CommitId::$f`, `ids::$f` and
+/// `Ty::$c` there and in [`sealed_ctor_sites`].
+fn token_paste_sites(code: &str, kinds: &KindNames) -> Vec<(usize, String)> {
+    let b = code.as_bytes();
+    let reps = repetitions(code);
+    let impls = generate_impl_spans(code, kinds);
+    let mut out = Vec::new();
+    for r in reps.iter().filter(|r| r.path_sep && !r.matcher) {
+        out.push((
+            r.start,
+            "pastes a path from a macro repetition joined by `::` (`$(…)::*`): the invocation supplies every segment"
+                .to_owned(),
+        ));
+    }
+    // a pasted last segment and its qualifier
+    if let (Ok(re), Ok(word)) = (
+        Regex::new(r"::\s*\$"),
+        Regex::new(r"\b[A-Za-z_][A-Za-z0-9_]*\b"),
+    ) {
+        for m in re.find_iter(code) {
+            let dollar = m.end() - 1;
+            let seg_end = match reps.iter().find(|r| r.start == dollar) {
+                Some(r) => r.end,
+                None => {
+                    let mut k = skip_ws(b, dollar + 1);
+                    while k < b.len() && is_ident_byte(b[k]) {
+                        k += 1;
+                    }
+                    k
+                }
+            };
+            // a later `::segment` makes this a middle segment (its path's last segment is judged where it stands); a
+            // turbofish `::<…>` still belongs to this one
+            let mut k = skip_ws(b, seg_end);
+            if code.get(k..).is_some_and(|t| t.starts_with("::")) {
+                let j = skip_ws(b, k + 2);
+                if b.get(j) != Some(&b'<') {
+                    continue;
+                }
+                k = angle_args(code, j).map_or(j, |(_, after)| skip_ws(b, after));
+                if code.get(k..).is_some_and(|t| t.starts_with("::")) {
+                    continue;
+                }
+            }
+            let q = m.start();
+            let qe = skip_ws_back(b, q);
+            let what = if let Some(p) = pasted_before(code, q, &reps) {
+                Some(format!(
+                    "pastes a path's last segment after {p} (`$a::$b`): both halves come from the invocation"
+                ))
+            } else if ident_before(code, q).is_some_and(|(id, _)| id == "Self")
+                && impls.iter().any(|&(o, e)| o < q && q < e)
+            {
+                Some(
+                    "pastes the function name after `Self` (`Self::$f`) in an impl for TypedId, a DM registry type \
+                     or a macro metavariable"
+                        .to_owned(),
+                )
+            } else if qe > 0 && b[qe - 1] == b'>' {
+                match matching_lt(b, qe - 1) {
+                    None => Some("pastes the function name after an unbalanced `>::`".to_owned()),
+                    Some(lt) => {
+                        let before = skip_ws_back(b, lt);
+                        if before >= 2 && &b[before - 2..before] == b"::" {
+                            ident_before(code, before - 2)
+                                .filter(|&(id, s)| id != "crate" && is_metavar_start(b, s))
+                                .map(|_| {
+                                    "pastes the function name after a turbofish on a macro metavariable \
+                                     (`$t::<K>::$f`)"
+                                        .to_owned()
+                                })
+                        } else {
+                            let inner = code.get(lt + 1..qe - 1).unwrap_or_default();
+                            let reaches = inner.contains('$')
+                                || word
+                                    .find_iter(inner)
+                                    .any(|x| kinds.reaches_generate(x.as_str()));
+                            reaches.then(|| {
+                                "pastes the function name after a qualified path `<…>::$f` holding TypedId, a DM \
+                                 registry name or a macro metavariable"
+                                    .to_owned()
+                            })
+                        }
+                    }
+                }
+            } else {
+                None
+            };
+            if let Some(w) = what {
+                out.push((q, w));
+            }
+        }
+    }
+    // a metavariable or repetition right before a sealed function name (`$s generate`, `$s new`, with `$s` = `::`)
+    if let Ok(re) = Regex::new(&format!(r"\b(?:{})\b", SEALED_FNS.join("|"))) {
+        for m in re.find_iter(code) {
+            if let Some(p) = pasted_before(code, m.start(), &reps) {
+                out.push((
+                    m.start(),
+                    format!(
+                        "pastes {p} right before `{}`: it can supply the `::` and the qualifier",
+                        m.as_str()
+                    ),
+                ));
+            }
+        }
+    }
+    // a metavariable or repetition right after a sealed type, `TypedId`, a registry name or `ids`
+    // (`ResolvedVersion $s $f`, with `$s` = `::`): the rest of the path comes from the invocation
+    let sealed = sealed_type_names();
+    if let Ok(re) = Regex::new(r"\b([A-Za-z_][A-Za-z0-9_]*)\s*\$") {
+        for c in re.captures_iter(code) {
+            let Some(n) = c.get(1) else {
+                continue;
+            };
+            let id = n.as_str();
+            if is_metavar_start(b, n.start()) {
+                continue;
+            }
+            if id == "ids" || sealed.contains(&id) || kinds.reaches_generate(id) {
+                out.push((
+                    n.start(),
+                    format!("pastes a macro token right after `{id}`: it can supply the `::` and the function name"),
+                ));
+            }
+        }
+    }
+    // a sealed function or type name among a macro's arguments, and a shadowed std macro
+    let in_args = SEALED_FNS
+        .iter()
+        .filter(|f| **f != "new")
+        .copied()
+        .chain(sealed.iter().copied())
+        .collect::<Vec<_>>()
+        .join("|");
+    if let (Ok(inv), Ok(word)) = (
+        Regex::new(r"\b([A-Za-z_][A-Za-z0-9_]*)\s*!\s*[(\[{]"),
+        Regex::new(&format!(r"\b(?:{in_args})\b")),
+    ) {
+        for c in inv.captures_iter(code) {
+            let (Some(all), Some(n)) = (c.get(0), c.get(1)) else {
+                continue;
+            };
+            let name = n.as_str();
+            if KEYWORDS_BEFORE_BANG.contains(&name) || name == "macro_rules" {
+                continue;
+            }
+            // `std::assert!` keeps the std macro; any other path (or a metavariable, `$m!`) may name another one
+            let q = skip_ws_back(b, n.start());
+            let qualifier = if q >= 2 && &b[q - 2..q] == b"::" {
+                Some(ident_before(code, q - 2).map_or("", |(id, _)| id))
+            } else if q > 0 && b[q - 1] == b'$' {
+                Some("$")
+            } else {
+                None
+            };
+            let std = STD_EXPR_MACROS.contains(&name)
+                && qualifier.is_none_or(|q| matches!(q, "std" | "core" | "alloc"));
+            if std {
+                continue;
+            }
+            let open = all.end() - 1;
+            let close = delimited_end(b, open);
+            let args = code.get(open..close).unwrap_or_default();
+            for w in word.find_iter(args) {
+                out.push((
+                    open + w.start(),
+                    format!(
+                        "passes `{}` into the macro `{name}!`, whose matcher can rearrange it into a path the scan \
+                         never reads; write the call outside the macro",
+                        w.as_str()
+                    ),
+                ));
+            }
+        }
+    }
+    let names = STD_EXPR_MACROS.join("|");
+    if let (Ok(def), Ok(ren)) = (
+        Regex::new(&format!(r"\bmacro_rules\s*!\s*({names})\b")),
+        Regex::new(&format!(r"\bas\s+({names})\b")),
+    ) {
+        for m in def.find_iter(code).chain(ren.find_iter(code)) {
+            out.push((
+                m.start(),
+                format!(
+                    "takes a std macro's name (`{}`), so its arguments would no longer reach the compiler as written",
+                    m.as_str()
+                ),
+            ));
+        }
+    }
+    out
+}
+
+/// The offset of the delimiter closing the group opened at `open` (any of `(`, `[`, `{`); the end of the text when it
+/// is unbalanced (fail closed).
+fn delimited_end(b: &[u8], open: usize) -> usize {
+    let mut depth = 0usize;
+    for (k, &c) in b.iter().enumerate().skip(open) {
+        match c {
+            b'(' | b'[' | b'{' => depth += 1,
+            b')' | b']' | b'}' => {
+                depth = depth.saturating_sub(1);
+                if depth == 0 {
+                    return k;
+                }
+            }
+            _ => {}
+        }
+    }
+    b.len()
+}
+
+/// SEAM-01 INV-WS-40 (0.53, /check-security MED-1): [`token_paste_sites`] of one file of `pkg`, every package but the
+/// kernel (read by [`kernel_funnel_violations`], every file but `src/ids.rs`) and `nv-stx-types`, every target and
+/// every `include!`/`#[path]` target: the files the kernel-only and dev-only constructor scans read too. Every
+/// package, not only those whose graph reaches `mint-ids`, the kernel or a sealed type: Cargo unifies `mint-ids`
+/// into every crate of a kernel graph (G7), and a macro defined in any package can be invoked from one that does.
+pub fn token_paste_violations(pkg: &str, src: &str, layers: &Layers) -> Vec<String> {
+    if pkg == KERNEL || pkg == TYPES {
+        return Vec::new();
+    }
+    token_paste_sites(&scan_code(src), &layers.kinds)
+        .into_iter()
+        .map(|(_, w)| {
+            format!(
+                "{pkg} {w} (SEAM-01 0.53: a token-pasted path can spell TypedId::generate, ids::mint or a sealed \
+                 constructor out of the scans' sight)"
+            )
+        })
+        .collect()
+}
+
+/// Every route to `TypedId::generate` that `code` (already [`scan_code`] text) spells with a literal `::generate`
+/// after its qualifier, with its offset (SEAM-01 0.53, G1-G8). Among those it is an allowlist: only `Alias::generate(`
+/// and `TypedId::<Marker>::generate(` with a concrete registry name come back as allowed spellings, and these come
+/// back as a [`GenRoute::Refused`]:
 /// - an inferred `TypedId::generate` (G8), `TypedId::<_>` or a type parameter as the kind (G8), and a function value
 ///   (no call) of any spelling;
-/// - a qualified path `<CommitId>::generate`, `<TypedId<CommitKind>>::generate` (G2);
-/// - `Self::generate` inside an `impl … for` `TypedId` or a registry type (G8);
-/// - a macro metavariable `$t::generate`, `<$t>::generate` (G4), or the function name as a macro token
-///   (`CommitId::$f`);
+/// - a qualified path `<CommitId>::generate`, `<TypedId<CommitKind>>::generate` (G2), and an unbalanced `>::generate`;
+/// - `Self::generate` inside an `impl … for` `TypedId`, a registry type or a macro metavariable (G8);
+/// - a macro metavariable `$t::generate`, `$t::<K>::generate`, `<$t>::generate` (G4), a `::generate` after no
+///   identifier (a macro repetition, a token passed in), and the function name as a macro token (`CommitId::$f`);
 /// - a rename of `TypedId` or of a registry name (`use … as`, `type T = …`; G3, G8);
 /// - `generate::<CommitId>` (G1's old free-function form);
 /// - an unknown `…Id::generate`: not in the DM registry.
+///
+/// A path a macro assembles from pasted segments or from its arguments (`$a::$b` with `p2!(CommitId, generate)`) has no
+/// literal `::generate` here: [`token_paste_sites`] refuses those shapes (MED-1). What neither reads is the output of
+/// a procedural macro, which can build any token (SEAM-01 §3.5 states the limits).
 fn generate_routes(code: &str, kinds: &KindNames) -> Vec<(usize, GenRoute)> {
     let b = code.as_bytes();
     let mut out = Vec::new();
@@ -1345,24 +1801,12 @@ fn generate_routes(code: &str, kinds: &KindNames) -> Vec<(usize, GenRoute)> {
             let route = if q_end > 0 && b[q_end - 1] == b'>' {
                 // a turbofish `Base::<…>::generate` or a qualified path `<…>::generate`
                 let gt = q_end - 1;
-                let mut depth = 0usize;
-                let mut lt = None;
-                for k in (0..=gt).rev() {
-                    match b[k] {
-                        b'>' if k > 0 && b[k - 1] == b'-' => {}
-                        b'>' => depth += 1,
-                        b'<' => {
-                            depth = depth.saturating_sub(1);
-                            if depth == 0 {
-                                lt = Some(k);
-                                break;
-                            }
-                        }
-                        b';' | b'{' | b'}' => break,
-                        _ => {}
-                    }
-                }
-                let Some(lt) = lt else {
+                let Some(lt) = matching_lt(b, gt) else {
+                    // no `<` in the statement: the `>` came from a macro token (`$lt $t>::generate`; MED-1)
+                    out.push((
+                        m.start(),
+                        refuse("an unbalanced `>::generate` (no matching `<`)"),
+                    ));
                     continue;
                 };
                 let inner = code.get(lt + 1..gt).unwrap_or_default();
@@ -1397,6 +1841,10 @@ fn generate_routes(code: &str, kinds: &KindNames) -> Vec<(usize, GenRoute)> {
                                 _ => refuse("TypedId::<…>::generate without exactly one kind"),
                             }
                         }
+                        // a metavariable as the base hides `TypedId` or a registry name (MED-1)
+                        Some((id, s)) if id != "crate" && is_metavar_start(b, s) => {
+                            refuse("a macro metavariable $t::<…>::generate")
+                        }
                         // another type's turbofish naming a registry type is not a route to TypedId's function
                         _ => continue,
                     }
@@ -1414,6 +1862,12 @@ fn generate_routes(code: &str, kinds: &KindNames) -> Vec<(usize, GenRoute)> {
                 }
             } else {
                 let Some((last, s)) = ident_before(code, m.start()) else {
+                    // no crate is named `generate`, so a `::generate` after no identifier is a macro repetition
+                    // (`$($p)::*::generate`) or a token passed into a macro (`p!(CommitId, ::generate)`; MED-1)
+                    out.push((
+                        m.start(),
+                        refuse("a `::generate` after no literal qualifier (a macro repetition or token)"),
+                    ));
                     continue;
                 };
                 let s_back = skip_ws_back(b, s);
@@ -1596,7 +2050,11 @@ pub fn mint_call_violations(pkg: &str, src: &str, layers: &Layers) -> Vec<String
 /// - renaming `ids` (`ids as`, `self as` in a `use` of it) or an issuer marker (`Lb as`, `type X = Lb`);
 /// - `ids::mint` with no `::<Issuer, Kind>` (inferred, or a function value without a turbofish);
 /// - `_`, a type parameter or a macro metavariable as the issuer, or as the kind under a restricted row;
-/// - the minter's name as a macro token (`ids::$f`).
+/// - the minter's name as a macro token (`ids::$f`), and `::mint` after a macro metavariable or repetition
+///   (`$m::mint`, MED-1 P1).
+///
+/// A path a macro assembles without a literal `ids::mint` (`$($p)::*` with `p3!(nv_stx_kernel ids mint)`) is
+/// [`token_paste_sites`]'s.
 fn ids_mint_sites(
     who: &str,
     code: &str,
@@ -1671,6 +2129,22 @@ fn ids_mint_sites(
                 m.start(),
                 format!("{who} names an ids:: item through a macro token (`ids::$f`)"),
             ));
+        }
+    }
+    // the minter's name after a pasted qualifier: `$m::mint` with `$m` = `ids`, or `$($p)*::mint` (MED-1 P1); the
+    // `ids::mint` check below reads only a literal `ids`
+    if let Ok(re) = Regex::new(r"::\s*mint\b") {
+        let reps = repetitions(code);
+        for m in re.find_iter(code) {
+            if let Some(p) = pasted_before(code, m.start(), &reps) {
+                v.push((
+                    m.start(),
+                    format!(
+                        "{who} names `::mint` after {p}, which can expand to nv-stx-kernel::ids (SEAM-01 0.53, \
+                         MED-1)"
+                    ),
+                ));
+            }
         }
     }
     let Ok(re) = Regex::new(r"\bids\s*::\s*mint\b") else {
@@ -1813,19 +2287,29 @@ pub fn kernel_mint_violations(pkg: &str, src: &str, layers: &Layers) -> Vec<Stri
 /// the issuer `Storage`, so no public kernel function draws a fixed kind for an unnamed caller: a wrapper drawing a
 /// lb, agent or kms kind (or any kind for a generic issuer) would let every kernel-linked package draw it past the
 /// per-package scan. `rel` is the file's path relative to the kernel package (for an included file, its includer's).
+/// [`token_paste_sites`] (MED-1) is read in every kernel file but `src/ids.rs`, tests included: the kernel's tests are
+/// bound by the nv-stx-metadata `[mint.dev-only]` seal.
 pub fn kernel_funnel_violations(
     rel: &str,
     src: &str,
     test_only_file: bool,
     layers: &Layers,
 ) -> Vec<String> {
-    if test_only_file || !rel.starts_with("src/") || rel == KERNEL_IDS {
+    if rel == KERNEL_IDS {
         return Vec::new();
     }
     let code = scan_code(src);
+    // a token-pasted path could reach a sealed constructor unseen in any kernel target (the kernel's tests are bound
+    // by the nv-stx-metadata `[mint.dev-only]` seal), or draw outside the funnel in its product code (MED-1)
+    let mut v: Vec<String> = token_paste_sites(&code, &layers.kinds)
+        .into_iter()
+        .map(|(_, w)| format!("nv-stx-kernel {w} (SEAM-01 0.53, MED-1)"))
+        .collect();
+    if test_only_file || !rel.starts_with("src/") {
+        return v;
+    }
     let spans = cfg_test_spans(&code);
     let product = |at: usize| !spans.iter().any(|&(s, e)| s <= at && at <= e);
-    let mut v = Vec::new();
     for (at, route) in generate_routes(&code, &layers.kinds) {
         if product(at) {
             let what = match route {
@@ -1848,8 +2332,9 @@ pub fn kernel_funnel_violations(
 }
 
 /// The SEAM-01 0.53 mint scans of one file of `pkg` (`rel` relative to the package; `test` when only a test build
-/// compiles it): the kernel's funnel for the kernel, nothing for `nv-stx-types`, and the `TypedId::generate` routes
-/// and `ids::mint` sites for every other package, a `BIN_PACKAGES` file read as its own package.
+/// compiles it): the kernel's funnel for the kernel, nothing for `nv-stx-types`, and the `TypedId::generate` routes,
+/// the `ids::mint` sites and the token-pasted paths (MED-1) for every other package, a `BIN_PACKAGES` file read as
+/// its own package.
 fn mint_scan(pkg: &str, rel: &str, text: &str, test: bool, layers: &Layers) -> Vec<String> {
     match pkg {
         KERNEL => kernel_funnel_violations(rel, text, test, layers),
@@ -1858,6 +2343,7 @@ fn mint_scan(pkg: &str, rel: &str, text: &str, test: bool, layers: &Layers) -> V
             let who = scanned_as(pkg, rel);
             let mut v = mint_call_violations(who, text, layers);
             v.extend(kernel_mint_violations(who, text, layers));
+            v.extend(token_paste_violations(who, text, layers));
             v
         }
     }
@@ -2029,7 +2515,8 @@ pub fn test_only_src_files(files: &[(String, String)]) -> BTreeSet<String> {
     // (declaring file, under #[cfg(test)], target candidates)
     let mut decls: Vec<(String, bool, Vec<String>)> = Vec::new();
     for (rel, raw) in files.iter().filter(|(r, _)| r.starts_with("src/")) {
-        let code = strip_rust_noncode(raw);
+        // a `mod\u{200E}x;` product declaration must still count, or `x.rs` would read as test-only (MED-1 P4)
+        let code = strip_rust_noncode(&map_rust_whitespace(raw));
         let p = Path::new(rel);
         let dir = p.parent().unwrap_or(Path::new(""));
         let fname = p.file_name().and_then(|s| s.to_str()).unwrap_or_default();
@@ -2150,7 +2637,8 @@ pub fn dev_only_constructor_violations(
 /// The byte offsets in `code` (stripped of comments and literals) of every route to the associated function `ctor` of
 /// the sealed type `ty`, with the form found (SEAM-01 0.39, INV-WS-40; SEAM-02 INV-DM-32; #463 review F2/F3):
 /// `Ty::ctor` with or without a call (a function pointer reaches it too), a qualified path `<path::Ty as Tr>::ctor`,
-/// and `impl … for Ty`, whose `Self::ctor` names no type. A metavariable route is [`metavar_ctor_sites`].
+/// `impl … for Ty`, whose `Self::ctor` names no type, and (0.53, MED-1) `Self::ctor` inside `impl … for $t`, whose type
+/// the invocation chooses. A metavariable route is [`metavar_ctor_sites`].
 fn sealed_ctor_sites(code: &str, ty: &str, ctor: &str) -> Vec<(usize, &'static str)> {
     // the constructor's name, or a macro metavariable or repetition standing in for it (`Ty::$c`, #463 review F4)
     let name = format!(r"(?:{ctor}\b|\$\s*[A-Za-z_(])");
@@ -2171,6 +2659,16 @@ fn sealed_ctor_sites(code: &str, ty: &str, ctor: &str) -> Vec<(usize, &'static s
             out.extend(re.find_iter(code).map(|m| (m.start(), form)));
         }
     }
+    // `Self::ctor` (or `Self::$c`) inside `impl … for $t`, whose type the invocation chooses (SEAM-01 0.53, MED-1)
+    if let Ok(re) = Regex::new(&format!(r"\bSelf\s*::\s*{name}")) {
+        for (o, e) in pasted_impl_spans(code) {
+            let body = code.get(o..e).unwrap_or_default();
+            out.extend(
+                re.find_iter(body)
+                    .map(|m| (o + m.start(), "Self:: in an impl for a macro metavariable")),
+            );
+        }
+    }
     out
 }
 
@@ -2187,9 +2685,13 @@ fn metavar_ctor_sites(code: &str, ctor: &str) -> Vec<usize> {
 /// The text the constructor scans read: [`strip_rust_noncode`] (comments and literals blanked), then every raw
 /// identifier prefix `r#` blanked, so `RequestContext::r#mint` reads as `RequestContext::mint` (#463 review F5). Raw
 /// strings are already blanked, so a remaining `r#` before an identifier is a raw identifier. Byte offsets are kept
-/// (two spaces for two bytes), so `#[cfg(test)]` spans computed on this text line up.
+/// (two spaces for two bytes), so `#[cfg(test)]` spans computed on this text line up. Before the strip,
+/// [`map_rust_whitespace`] turns the whitespace rustc accepts but `\s` and `is_ascii_whitespace` miss (U+000B,
+/// U+0085, U+200E, U+200F, U+2028, U+2029) into ASCII spaces, so `CommitId::\u{200E}generate` reads as the call it
+/// compiles to (SEAM-01 0.53, /check-security MED-1 P4). Every seal scan reads this text: the INV-WS-40 and CT-DM-12
+/// constructor scans, the `[mint.dev-only]` scan, the CT-WS-65 scans and the include and test-only walks.
 fn scan_code(src: &str) -> String {
-    let code = strip_rust_noncode(src);
+    let code = strip_rust_noncode(&map_rust_whitespace(src));
     Regex::new(r"\br#([A-Za-z_])")
         .map(|re| re.replace_all(&code, "  $1").into_owned())
         .unwrap_or(code)
@@ -4291,6 +4793,335 @@ mod tests {
             ("src/authority.rs:", "its marker is Storage"),
             ("src/any.rs:", "outside src/ids.rs"),
             ("src/wrap.rs:", "its marker is Storage"),
+        ];
+        assert_eq!(got.len(), want.len(), "{got:#?}");
+        for (at, what) in want {
+            assert!(
+                got.iter().any(|e| e.contains(at) && e.contains(what)),
+                "no finding {at} … {what}: {got:#?}"
+            );
+        }
+    }
+
+    /// The macros of the real tree that paste path segments (nv-stx-metadata `outbox.rs`, nv-stx-format `desc.rs`,
+    /// nv-stx-transport `class.rs`, abridged) and ordinary macros that paste none: the PRESERVE half of MED-1.
+    const PASTE_PRESERVE: &[&str] = &[
+        "macro_rules! event_classes { ($($v:ident = $s:literal),+ $(,)?) => { pub enum EventClass { $($v),+ }\n\
+         impl EventClass { pub const ALL: &'static [EventClass] = &[$(EventClass::$v),+];\n\
+         pub fn parse(s: &str) -> Option<Self> { match s { $($s => Some(EventClass::$v),)+ _ => None } } } }; }",
+        "macro_rules! code_enum { ($name:ident { $($var:ident = $code:literal),+ $(,)? }) => { pub enum $name { $($var),+ }\n\
+         impl $name { pub fn code(self) -> u16 { match self { $(Self::$var => $code),+ } }\n\
+         pub fn from_code(c: u16) -> Option<Self> { match c { $($code => Some(Self::$var),)+ _ => None } } } }; }",
+        "macro_rules! class { ($t:ty, $tag:ident) => { impl sealed::Sealed for $t {}\n\
+         impl BufferClass for $t { const TAG: BufferClassTag = BufferClassTag::$tag; } }; }\nclass!(Raw, Raw);",
+        "macro_rules! d { ($t:ident) => { $t::default() } }\nlet x = d!(Config);",
+        "macro_rules! t { ($($f:ident),*) => { $crate::fields::Table::of(&[$(stringify!($f)),*]) } }",
+        "macro_rules! p { ($($seg:ident)::+) => { 0 } }",
+        "macro_rules! n { ($e:expr) => { NodeId::generate($e) } }\nlet n = n!(&mut e);",
+        "macro_rules! r { ($e:expr) => { ids::mint::<Agent, RequestKind>($e) } }\nlet r = r!(&mut e);",
+        "assert!(matches!(store.generate(\"svc\"), Err(KeyStoreError::Exists)));",
+        "std::assert!(store.generate(\"a\").is_ok()); debug_assert_eq!(k.mint(), 1);",
+        "let v = vec![CapKeyShare::generate().unwrap(), CapKeyShare::generate().unwrap()];",
+        "if !(a && b) { return !(c); } let y = x.mint_request_context(); let generate_all = 1;",
+    ];
+
+    /// CT-WS-65, /check-security MED-1 (SEAM-01 0.53): a macro that pastes path segments can spell `TypedId::generate`
+    /// or `nv-stx-kernel::ids::mint` out of the scans' sight. DENY, in nv-stx-agent (MED-1's probe package): P1
+    /// `$m::mint`, P2 `$a::$b` and its invocation `p2!(CommitId, generate, e)`, P3 `$($p)::*` and its invocation
+    /// `p3!(nv_stx_kernel ids mint; e)`, each side alone, and the variants (`$s generate`, a `tt` reorder, a turbofish
+    /// or `<…>` qualifier, `Self::$f`, an impl for `$t`, an unbalanced `>`, a shadowed std macro). PRESERVE: the real
+    /// tree's pasting macros and ordinary macros (`PASTE_PRESERVE`), each with no finding at all.
+    #[test]
+    fn ct_ws_65_token_pasted_paths_are_refused() {
+        let l = layers();
+        let all = |pkg: &str, src: &str| {
+            let mut v = mint_scan(pkg, "src/lib.rs", src, false, &l);
+            v.extend(kernel_only_constructor_violations(pkg, src));
+            v
+        };
+        let deny = |src: &str, needle: &str| {
+            let e = all("nv-stx-agent", src);
+            assert!(
+                e.iter().any(|x| x.contains(needle)),
+                "no `{needle}` for {src}: {e:#?}"
+            );
+        };
+        // P1, P2, P3 (definition and invocation together, as probed)
+        deny(
+            "macro_rules! p1 { ($m:ident, $e:expr) => { $m::mint::<nv_stx_kernel::ids::Lb, ScopedCapabilityKind>($e) } }\n\
+             let s = p1!(ids, &mut e);",
+            "names `::mint` after a macro metavariable",
+        );
+        let p2_def = "macro_rules! p2 { ($a:ident, $b:ident, $e:expr) => { $a::$b($e) } }";
+        let p2_inv = "let c = p2!(CommitId, generate, &mut E);";
+        let p3_def = "macro_rules! p3 { ($($p:ident)*; $e:expr) => { \
+                      $($p)::*::<nv_stx_kernel::ids::Lb, ScopedCapabilityKind>($e) } }";
+        let p3_inv = "let s = p3!(nv_stx_kernel ids mint; &mut e);";
+        for (src, needle) in [
+            (p2_def, "after a macro metavariable (`$a::$b`)"),
+            (p2_inv, "passes `generate` into the macro `p2!`"),
+            (p3_def, "a macro repetition joined by `::`"),
+            (p3_inv, "passes `mint` into the macro `p3!`"),
+        ] {
+            deny(src, needle);
+            deny(&format!("{p2_def}\n{p2_inv}\n{p3_def}\n{p3_inv}"), needle);
+        }
+        // the variants
+        for (src, needle) in [
+            (
+                "macro_rules! g { ($c:ident $s:tt) => { $c $s generate(e) } }",
+                "right before `generate`",
+            ),
+            (
+                "macro_rules! g { ($($p:ident)*) => { $($p)* mint::<Lb, CommitKind>(e) } }",
+                "a macro repetition right before `mint`",
+            ),
+            (
+                "let c = evil!(Foo :: generate ; CommitId);",
+                "passes `generate` into the macro `evil!`",
+            ),
+            (
+                "let c = my::assert!(CommitId, generate);",
+                "passes `generate` into the macro `assert!`",
+            ),
+            (
+                "macro_rules! g { ($t:ident) => { $t::<CommitKind>::generate(e) } }",
+                "a macro metavariable $t::<…>::generate",
+            ),
+            (
+                "macro_rules! g { ($($p:ident)*) => { $($p)::*::generate(e) } }",
+                "after no literal qualifier",
+            ),
+            (
+                "macro_rules! g { ($f:ident) => { <CommitId>::$f(e) } }",
+                "a qualified path `<…>::$f`",
+            ),
+            (
+                "macro_rules! g { ($t:ident, $f:ident) => { $t::<CommitKind>::$f(e) } }",
+                "a turbofish on a macro metavariable",
+            ),
+            (
+                "macro_rules! g { ($f:ident) => { impl Mine for CommitId { fn n(e: &mut E) -> Self { Self::$f(e).unwrap() } } } }",
+                "after `Self`",
+            ),
+            (
+                "macro_rules! g { ($t:ty) => { impl Mine for $t { fn n(e: &mut E) -> Self { Self::generate(e).unwrap() } } } }",
+                "Self::generate inside an impl",
+            ),
+            (
+                "macro_rules! g { ($a:tt $t:ident) => { $a $t>::generate(e) } }",
+                "an unbalanced `>::generate`",
+            ),
+            (
+                "macro_rules! assert { ($($t:tt)*) => { $($t)* } }",
+                "takes a std macro's name",
+            ),
+            ("use crate::evil as vec;", "takes a std macro's name"),
+            // the INV-DM-32 constructor scan: `Self::new` in an impl for `$t`
+            (
+                "macro_rules! g { ($t:ty) => { impl Mine for $t { fn n(x: X) -> Self { Self::new(x) } } } }",
+                "Self:: in an impl for a macro metavariable",
+            ),
+        ] {
+            deny(src, needle);
+        }
+        // PRESERVE: no finding at all, in the agent and (but for the agent's own two draws) in a package with no
+        // mint row
+        for src in PASTE_PRESERVE {
+            for pkg in ["nv-stx-agent", "nv-stx-transport"] {
+                if pkg == "nv-stx-transport"
+                    && (src.contains("NodeId::generate") || src.contains("ids::mint"))
+                {
+                    continue;
+                }
+                let e = all(pkg, src);
+                assert!(e.is_empty(), "{pkg}: {src}: {e:#?}");
+            }
+        }
+        assert!(
+            all(
+                "nv-stx-transport",
+                "assert!(mint::<Raw>(&mut t, 0, 1).is_ok());"
+            )
+            .is_empty()
+        );
+        // `nv-stx-types` is not read; every kernel file but src/ids.rs is, tests included (the nv-stx-metadata
+        // dev-only seal binds the kernel's tests)
+        assert!(token_paste_violations("nv-stx-types", p2_def, &l).is_empty());
+        assert!(!kernel_funnel_violations("src/authority.rs", p2_def, false, &l).is_empty());
+        assert!(!kernel_funnel_violations("src/authority.rs", p2_def, true, &l).is_empty());
+        assert!(!kernel_funnel_violations("tests/t.rs", p3_def, true, &l).is_empty());
+        assert!(
+            !kernel_funnel_violations(
+                "src/authority.rs",
+                &format!("#[cfg(test)]\nmod t {{ {p3_def} }}\n"),
+                false,
+                &l
+            )
+            .is_empty()
+        );
+        assert!(kernel_funnel_violations("src/ids.rs", p2_def, false, &l).is_empty());
+    }
+
+    /// CT-WS-65 and CT-DM-12, MED-1 for the constructor seals (SEAM-01 0.53): the general `$a::$b` and `$(…)::*`
+    /// forms and the macro-argument rule cover the kernel-only (`ResolvedVersion::new`, `RequestContext::mint`) and
+    /// the `[mint.dev-only]` (`MetadataScope::for_test`) constructors too, since every seal scan reads [`scan_code`].
+    /// DENY in nv-stx-lb (no grant of any seal): each shape, definition and invocation. PRESERVE: `Foo::new()` in
+    /// `json!` and `thread_local!` (the real tree's uses), and `$t::new()` with no sealed name in sight is left to the
+    /// CT-DM-12 metavariable rule, which refuses it on its own.
+    #[test]
+    fn ct_ws_65_token_pasted_paths_cover_the_constructor_seals() {
+        let l = layers();
+        let paste = |src: &str| token_paste_violations("nv-stx-lb", src, &l);
+        for (src, needle) in [
+            (
+                "macro_rules! p { ($a:ident, $b:ident, $e:expr) => { $a::$b($e) } }",
+                "(`$a::$b`)",
+            ),
+            (
+                "macro_rules! p { ($($p:ident)*; $e:expr) => { $($p)::*($e) } }",
+                "joined by `::`",
+            ),
+            (
+                "let v = p!(ResolvedVersion, new, x);",
+                "passes `ResolvedVersion` into the macro `p!`",
+            ),
+            (
+                "let c = p!(RequestContext, mint, a, b);",
+                "passes `RequestContext` into the macro `p!`",
+            ),
+            (
+                "let s = p!(nv_stx_metadata MetadataScope for_test; o);",
+                "passes `MetadataScope` into the macro `p!`",
+            ),
+            (
+                "let v = evil!(Foo :: new ; ResolvedVersion);",
+                "passes `ResolvedVersion` into the macro `evil!`",
+            ),
+            (
+                "macro_rules! g { ($s:tt $f:ident) => { ResolvedVersion $s $f(x) } }",
+                "right after `ResolvedVersion`",
+            ),
+            (
+                "macro_rules! g { ($t:ident $s:tt) => { $t $s new(x) } }",
+                "right before `new`",
+            ),
+            (
+                "macro_rules! g { ($t:ident $s:tt) => { $t $s for_test(o) } }",
+                "right before `for_test`",
+            ),
+        ] {
+            let e = paste(src);
+            assert!(
+                e.iter().any(|x| x.contains(needle)),
+                "no `{needle}` for {src}: {e:#?}"
+            );
+        }
+        for src in [
+            "let v = json!({ \"a\": Foo::new(), \"b\": Bar::new(1) });",
+            "thread_local!(static X: Cell<u8> = Cell::new(0));",
+            "macro_rules! d { ($t:ident) => { $t::new() } }",
+        ] {
+            let e = paste(src);
+            assert!(e.is_empty(), "{src}: {e:#?}");
+        }
+        // the CT-DM-12 metavariable rule still refuses `$t::new` by itself
+        assert!(
+            !kernel_only_constructor_violations(
+                "nv-stx-lb",
+                "macro_rules! d { ($t:ident) => { $t::new() } }"
+            )
+            .is_empty()
+        );
+    }
+
+    /// CT-WS-65, MED-1 P4 in the INV-WS-40 constructor scans (SEAM-01 0.53): they read the same [`scan_code`] text, so
+    /// a U+200E or U+200F between path segments (which the regex `\s` misses) no longer hides a kernel-only or a
+    /// dev-only constructor. DENY: `RequestContext::\u{200E}mint` and `ResolvedVersion\u{200F}::new` in the lb, and
+    /// `MetadataScope::\u{200E}for_test` in nv-stx-storage's product code. PRESERVE: the same characters in a string.
+    #[test]
+    fn ct_ws_65_pattern_white_space_in_the_constructor_scans() {
+        let l = layers();
+        for src in [
+            "let c = RequestContext::\u{200E}mint(a, b);",
+            "let r = ResolvedVersion\u{200F}::new(v);",
+        ] {
+            let e = kernel_only_constructor_violations("nv-stx-lb", src);
+            assert!(e.iter().any(|x| x.contains("kernel-only")), "{src}: {e:?}");
+        }
+        let e = dev_only_constructor_violations(
+            "nv-stx-storage",
+            "src/lib.rs",
+            "fn f() { let s = MetadataScope::\u{200E}for_test(o); }",
+            false,
+            &l,
+        );
+        assert!(
+            e.iter().any(|x| x.contains("outside dev-only code")),
+            "{e:?}"
+        );
+        assert!(
+            kernel_only_constructor_violations(
+                "nv-stx-lb",
+                "let s = \"RequestContext::\u{200E}mint(a)\";"
+            )
+            .is_empty()
+        );
+    }
+
+    /// CT-WS-65, MED-1 two-sided over `check()` (SEAM-01 0.53): the four probes of /check-security MED-1, as files of
+    /// nv-stx-agent. DENY: P1 `$m::mint` (the new `::mint` check and the older INV-DM-32 metavariable scan), P2 and P3
+    /// (definition and invocation each), and P4 (U+200E/U+200F between path segments, drawing an lb kind and
+    /// `CommitId`). PRESERVE in the same files: the agent's own `NodeId::\u{200E}generate` and
+    /// `ids::mint\u{2028}::<Agent, RequestKind>`, and the real tree's pasting macros. Exactly eight findings.
+    #[test]
+    fn ct_ws_65_med1_probes_refused_in_check() {
+        let preserve = PASTE_PRESERVE.join("\n");
+        let root = pkg_dir(
+            "ct65-med1",
+            &[
+                (
+                    "agent/src/main.rs",
+                    "mod p1;\nmod p2;\nmod p3;\nmod p4;\nmod ok;\nfn main() {}\n",
+                ),
+                (
+                    "agent/src/p1.rs",
+                    "macro_rules! p1 { ($m:ident, $e:expr) => { $m::mint::<nv_stx_kernel::ids::Lb, ScopedCapabilityKind>($e) } }\n\
+                     pub fn f(e: &mut E) { let _ = p1!(ids, e); }\n",
+                ),
+                (
+                    "agent/src/p2.rs",
+                    "macro_rules! p2 { ($a:ident, $b:ident, $e:expr) => { $a::$b($e) } }\n\
+                     pub fn f(e: &mut E) { let _ = p2!(CommitId, generate, e); }\n",
+                ),
+                (
+                    "agent/src/p3.rs",
+                    "macro_rules! p3 { ($($p:ident)*; $e:expr) => { $($p)::*::<nv_stx_kernel::ids::Lb, ScopedCapabilityKind>($e) } }\n\
+                     pub fn f(e: &mut E) { let _ = p3!(nv_stx_kernel ids mint; e); }\n",
+                ),
+                (
+                    "agent/src/p4.rs",
+                    "pub fn f(e: &mut E) {\n\
+                     let _ = nv_stx_kernel::ids::\u{200E}mint::<nv_stx_kernel::ids::Lb, ScopedCapabilityKind>(e);\n\
+                     let _ = CommitId::\u{200F}generate(e);\n\
+                     let _ = NodeId::\u{200E}generate(e);\n\
+                     let _ = ids::mint\u{2028}::<Agent, RequestKind>(e);\n}\n",
+                ),
+                ("agent/src/ok.rs", &format!("{preserve}\n")),
+            ],
+        );
+        let w = ws(vec![tree_pkg(&root, "nv-stx-agent", "agent")]);
+        let got = mint_findings(&check(&w, &layers()));
+        let _ = std::fs::remove_dir_all(&root);
+        let want = [
+            ("p1.rs", "names `::mint` after a macro metavariable"),
+            ("p1.rs", "calls ::mint on a macro metavariable"),
+            ("p2.rs", "after a macro metavariable (`$a::$b`)"),
+            ("p2.rs", "passes `generate` into the macro `p2!`"),
+            ("p3.rs", "a macro repetition joined by `::`"),
+            ("p3.rs", "passes `mint` into the macro `p3!`"),
+            ("p4.rs", "its marker is Agent"),
+            ("p4.rs", "generates CommitId"),
         ];
         assert_eq!(got.len(), want.len(), "{got:#?}");
         for (at, what) in want {
