@@ -634,7 +634,7 @@ mod tests {
         }
     }
 
-    /// SEAM-16 0.23 §3.19.5: the correlation is derived from the call's `ReconcileRef` by the variant table, and the
+    /// Rule (SEAM-16 0.23, §3.19.5): the correlation is derived from the call's `ReconcileRef` by the variant table, and the
     /// `DispatchIds` keeps that `ReconcileRef` for `to_error`. An upload's parts share one correlation; the part
     /// stays in the `ReconcileRef` only.
     #[test]
@@ -672,7 +672,7 @@ mod tests {
         );
     }
 
-    /// SEAM-16 0.23 §3.19.5, fail closed: every variant with no 16-byte identity or no correlation rule, and an
+    /// Rule (SEAM-16 0.23, §3.19.5), fail closed: every variant with no 16-byte identity or no correlation rule, and an
     /// all-zero ID of an accepted variant, is `InvalidRequest`. The two kinds of refusal carry different details,
     /// each naming its own case, so a relay bug reads as that bug.
     #[test]

@@ -344,7 +344,7 @@ fn ct_ext_87_a_session_broken_after_dispatch_is_effect_unknown() {
     assert!(matches!(e, ChannelError::Interrupted(_)), "{e:?}");
     assert!(e.effect_unknown());
     assert_eq!(e.code_name(), "EXT_PROVIDER_UNAVAILABLE");
-    // SEAM-16 0.23: the error is reconciled by the identity the dispatch was built from, operation 7
+    // since SEAM-16 0.23 the error is reconciled by the identity the dispatch was built from, operation 7
     let err = e.to_error(Some(&sent));
     assert_eq!(
         err.reconcile(),

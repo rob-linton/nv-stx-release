@@ -122,7 +122,7 @@ mod tests {
         }
     }
 
-    /// SEAM-16 0.23 §3.12.1: the in-process test peer (`this_process`, the process's own pid and uid) is test code
+    /// Rule (SEAM-16 0.23, §3.12.1): the in-process test peer (`this_process`, the process's own pid and uid) is test code
     /// only. No product source under this crate's `src/` defines it; the one definition allowed is this module's
     /// helper, after peer.rs's `#[cfg(test)] mod tests`. The compiler is the stronger oracle for callers (a product
     /// caller fails to build once the item is gone); this pins the definition itself.
