@@ -28,8 +28,8 @@ use nv_stx_types::id::{CredentialId, EnrollmentClaimId, PrincipalId, RealmId};
 
 use crate::AuthError;
 use crate::local::{
-    CredentialState, LocalCredentialRecord, LoginName, PASSWORD_LEN, PasswordPolicy, SecretBytes,
-    StoreError,
+    CredentialState, LocalCredentialRecord, LoginName, PasswordPolicy, SecretBytes, StoreError,
+    meets_new_password_rule,
 };
 use crate::token::{self, IssuedToken, TokenHash};
 
@@ -180,8 +180,8 @@ pub enum CommitOutcome {
     LoginTaken,
 }
 
-/// Where the claim and the node realm's accounts live: the SEAM-19 §3.20 host journal (S4), or
-/// [`MemBootstrapStore`]. Every `Err` is answered `AUZ_DEPENDENCY_UNAVAILABLE`.
+/// Where the claim and the node realm's accounts live: the SEAM-19 §3.20 host journal (S4; the tests use an in-memory
+/// double of their own, never one a running agent could wire). Every `Err` is answered `AUZ_DEPENDENCY_UNAVAILABLE`.
 pub trait BootstrapStore: Send {
     /// The activation claim.
     ///
@@ -223,72 +223,6 @@ pub trait BootstrapStore: Send {
         expected_rev: u64,
         admin: FirstAdmin,
     ) -> Result<CommitOutcome, StoreError>;
-}
-
-/// An in-memory [`BootstrapStore`], for tests only. Never wire it into a running agent: it keeps nothing across a
-/// restart, so a restarted node would answer `claim()` with `Ok(None)` and could be claimed again, which is the reset
-/// the trait forbids (ADMIN §1.1 L36). S4's host-journal store is the production implementation.
-#[derive(Debug, Default)]
-pub struct MemBootstrapStore {
-    claim: Option<ActivationClaim>,
-    admins: Vec<FirstAdmin>,
-}
-
-impl MemBootstrapStore {
-    /// An empty store: no claim, no account.
-    pub fn new() -> Self {
-        Self::default()
-    }
-
-    /// The node realm's accounts.
-    pub fn accounts(&self) -> &[FirstAdmin] {
-        &self.admins
-    }
-}
-
-impl BootstrapStore for MemBootstrapStore {
-    fn claim(&self) -> Result<Option<ActivationClaim>, StoreError> {
-        Ok(self.claim.clone())
-    }
-
-    fn has_node_admin(&self) -> Result<bool, StoreError> {
-        Ok(!self.admins.is_empty())
-    }
-
-    fn put_claim(
-        &mut self,
-        claim: ActivationClaim,
-        expected_rev: Option<u64>,
-    ) -> Result<bool, StoreError> {
-        if self.claim.as_ref().map(|c| c.rev) != expected_rev {
-            return Ok(false);
-        }
-        self.claim = Some(claim);
-        Ok(true)
-    }
-
-    fn commit_consume(
-        &mut self,
-        consumed: ActivationClaim,
-        expected_rev: u64,
-        admin: FirstAdmin,
-    ) -> Result<CommitOutcome, StoreError> {
-        let open_at_rev = self.claim.as_ref().is_some_and(|c| {
-            c.rev == expected_rev && c.state == ClaimState::Open && c.claim_id == consumed.claim_id
-        });
-        if !open_at_rev {
-            return Ok(CommitOutcome::ClaimMoved);
-        }
-        if !self.admins.is_empty() {
-            return Ok(CommitOutcome::AdminExists);
-        }
-        if self.admins.iter().any(|a| a.login == admin.login) {
-            return Ok(CommitOutcome::LoginTaken);
-        }
-        self.claim = Some(consumed);
-        self.admins.push(admin);
-        Ok(CommitOutcome::Committed)
-    }
 }
 
 /// Every store failure is a dependency failure, never a refusal that would look like a closed bootstrap.
@@ -363,6 +297,8 @@ impl<S: BootstrapStore> Bootstrap<S> {
         claim_id: EnrollmentClaimId,
         presented: Option<&TokenHash>,
     ) -> Result<ActivationClaim, AuthError> {
+        // SEAM-14 INV-AUZ-41: an unknown, other or consumed claim, a wrong secret and an existing administrator all get
+        // the one AUZ_BOOTSTRAP_CLOSED, so a refused consume reveals nothing about the claim or the realm
         let claim = store
             .claim()
             .map_err(unavailable)?
@@ -389,7 +325,8 @@ impl<S: BootstrapStore> Bootstrap<S> {
     ///   first, before anything is read; or the store reports the login taken.
     /// - [`AuthError::BootstrapClosed`]: the claim is consumed, unknown or another one, the secret is wrong or malformed,
     ///   the realm has an administrator, or a renew replaced the secret this consume proved. One answer for all.
-    /// - [`AuthError::DependencyUnavailable`]: a store, lock or hash failure; nothing was written.
+    /// - [`AuthError::DependencyUnavailable`]: a store, lock or hash failure, or a claim at its last revision; nothing
+    ///   was written.
     #[allow(clippy::too_many_arguments)] // the operator's three inputs, the caller's two IDs, the proof and the policy
     pub fn consume(
         &self,
@@ -403,13 +340,13 @@ impl<S: BootstrapStore> Bootstrap<S> {
     ) -> Result<(FirstAdmin, BootstrapEvent), AuthError> {
         // The new-password rule (§3.4) is checked here: SecretBytes does not record how it was made, and no default,
         // empty or short password may become the first administrator's (ADMIN §1.1 L25)
-        let pw = password.expose();
-        if !PASSWORD_LEN.contains(&pw.len()) || core::str::from_utf8(pw).is_err() {
+        if !meets_new_password_rule(password.expose()) {
             return Err(AuthError::InvalidInput);
         }
         let (presented, path) = match proof {
             ClaimProof::LocalRoot => (None, ConsumePath::Local),
             ClaimProof::Secret(text) => (
+                // SEAM-14 INV-AUZ-41: a malformed secret gets the wrong secret's answer, so the parser is no oracle
                 Some(token::parse_claim_secret(text).ok_or(AuthError::BootstrapClosed)?),
                 ConsumePath::Remote,
             ),
@@ -418,6 +355,12 @@ impl<S: BootstrapStore> Bootstrap<S> {
         // more on the new revision; the remote path's secret is no longer current
         for attempt in 0..2 {
             let claim = Self::open_claim(&*self.lock()?, claim_id, presented.as_ref())?;
+            // the next revision is checked before the hash: a claim at the last revision can never be written (a
+            // saturated revision would let a compare-and-set succeed without advancing), and refusing spends no hash
+            let next_rev = claim
+                .rev
+                .checked_add(1)
+                .ok_or(AuthError::DependencyUnavailable)?;
             // the hash runs outside the lock and only after every check passed, so a refused attempt spends none
             let verifier = policy
                 .hash(password)
@@ -436,7 +379,7 @@ impl<S: BootstrapStore> Bootstrap<S> {
             };
             let consumed = ActivationClaim {
                 state: ClaimState::Consumed { by: principal_id },
-                rev: claim.rev.saturating_add(1),
+                rev: next_rev,
                 ..claim.clone()
             };
             let mut store = self.lock()?;
@@ -473,7 +416,8 @@ impl<S: BootstrapStore> Bootstrap<S> {
     /// # Errors
     /// [`AuthError::InvalidInput`] for a [`ClaimProof::Secret`] (renew is `node-root`'s, SEAM-17 §3.10.3);
     /// [`AuthError::BootstrapClosed`] if there is no open claim (a consumed claim is never renewed);
-    /// [`AuthError::DependencyUnavailable`] for a store, lock or random-source failure.
+    /// [`AuthError::DependencyUnavailable`] for a store, lock or random-source failure, or a claim at its last revision
+    /// or secret generation.
     pub fn renew(
         &self,
         proof: ClaimProof<'_>,
@@ -488,11 +432,19 @@ impl<S: BootstrapStore> Bootstrap<S> {
             .map_err(unavailable)?
             .filter(|c| c.state == ClaimState::Open)
             .ok_or(AuthError::BootstrapClosed)?;
+        // a claim at the last revision or secret generation can never be written again: a saturated value would let the
+        // compare-and-set succeed without advancing, so it is refused and nothing is written
+        let (Some(secret_generation), Some(rev)) = (
+            claim.secret_generation.checked_add(1),
+            claim.rev.checked_add(1),
+        ) else {
+            return Err(AuthError::DependencyUnavailable);
+        };
         let renewed = ActivationClaim {
             // SEAM-14 INV-AUZ-42: only the SHA-256 of the new secret is stored
             secret_hash: secret.hash(),
-            secret_generation: claim.secret_generation.saturating_add(1),
-            rev: claim.rev.saturating_add(1),
+            secret_generation,
+            rev,
             ..claim.clone()
         };
         let generation = renewed.secret_generation;

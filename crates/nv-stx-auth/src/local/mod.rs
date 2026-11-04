@@ -41,6 +41,12 @@ pub const HASH_PERMITS: usize = 2;
 /// New-password length bounds in bytes, UTF-8 (SEAM-14 §3.4).
 pub const PASSWORD_LEN: core::ops::RangeInclusive<usize> = 15..=256;
 
+/// The new-password rule (SEAM-14 §3.4): [`PASSWORD_LEN`] bytes of valid UTF-8. The one definition, applied wherever a
+/// password is set: [`SecretBytes::new_password`] and the first node administrator's consume (`node::bootstrap`).
+pub(crate) fn meets_new_password_rule(bytes: &[u8]) -> bool {
+    PASSWORD_LEN.contains(&bytes.len()) && core::str::from_utf8(bytes).is_ok()
+}
+
 /// A login name (SEAM-14 §3.3): 1-64 bytes of `[a-z0-9._-]`, starting with a letter or digit. Unique within its realm
 /// only.
 #[derive(Clone, PartialEq, Eq, Hash, PartialOrd, Ord)]
@@ -90,7 +96,7 @@ impl SecretBytes {
     /// # Errors
     /// [`AuthError::InvalidInput`] outside the length bounds or for invalid UTF-8.
     pub fn new_password(bytes: &[u8]) -> Result<Self, AuthError> {
-        if !PASSWORD_LEN.contains(&bytes.len()) || core::str::from_utf8(bytes).is_err() {
+        if !meets_new_password_rule(bytes) {
             return Err(AuthError::InvalidInput);
         }
         Ok(Self::submitted(bytes))

@@ -165,6 +165,7 @@ pub fn issue_claim_secret() -> Result<IssuedToken, AuthError> {
 /// (a token prefix, padding, a non-alphabet character or set unused bits included). The caller answers every `None`
 /// as it answers a wrong secret, so the parser is no oracle.
 pub fn parse_claim_secret(presented: &str) -> Option<TokenHash> {
+    // SEAM-14 INV-AUZ-41: one None for every defect (length, prefix, padding, alphabet, unused bits), no reason given
     if presented.len() != TOKEN_CHARS || decode(presented).is_none() {
         return None;
     }

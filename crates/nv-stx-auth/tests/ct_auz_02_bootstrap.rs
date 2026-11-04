@@ -21,7 +21,7 @@ use nv_stx_auth::local::{
 };
 use nv_stx_auth::node::bootstrap::{
     ActivationClaim, Bootstrap, BootstrapEvent, BootstrapStore, ClaimProof, ClaimState,
-    CommitOutcome, ConsumePath, FirstAdmin, MemBootstrapStore,
+    CommitOutcome, ConsumePath, FirstAdmin,
 };
 use nv_stx_types::id::{CredentialId, EnrollmentClaimId, NodeId, PrincipalId, RealmId};
 use nv_stx_types::principal::AuthorityScope;
@@ -68,11 +68,65 @@ fn pw() -> SecretBytes {
     SecretBytes::new_password(PW).unwrap()
 }
 
-/// A [`MemBootstrapStore`] shared with the test, with failure switches per method and hooks that make another writer
-/// act between a consume's checks and its write.
+/// The test's in-memory `BootstrapStore` (the library ships none: a store that keeps nothing across a restart would
+/// let a restarted node be claimed again, the reset the trait forbids). It keeps the contract's compare-and-set rules;
+/// the `LoginTaken` outcome is driven by `Shared`'s hook, since with no administrator there is no login to collide with.
+#[derive(Debug, Default)]
+struct MemStore {
+    claim: Option<ActivationClaim>,
+    admins: Vec<FirstAdmin>,
+}
+
+impl MemStore {
+    fn accounts(&self) -> &[FirstAdmin] {
+        &self.admins
+    }
+}
+
+impl BootstrapStore for MemStore {
+    fn claim(&self) -> Result<Option<ActivationClaim>, StoreError> {
+        Ok(self.claim.clone())
+    }
+    fn has_node_admin(&self) -> Result<bool, StoreError> {
+        Ok(!self.admins.is_empty())
+    }
+    fn put_claim(
+        &mut self,
+        claim: ActivationClaim,
+        expected_rev: Option<u64>,
+    ) -> Result<bool, StoreError> {
+        if self.claim.as_ref().map(|c| c.rev) != expected_rev {
+            return Ok(false);
+        }
+        self.claim = Some(claim);
+        Ok(true)
+    }
+    fn commit_consume(
+        &mut self,
+        consumed: ActivationClaim,
+        expected_rev: u64,
+        admin: FirstAdmin,
+    ) -> Result<CommitOutcome, StoreError> {
+        let open_at_rev = self.claim.as_ref().is_some_and(|c| {
+            c.rev == expected_rev && c.state == ClaimState::Open && c.claim_id == consumed.claim_id
+        });
+        if !open_at_rev {
+            return Ok(CommitOutcome::ClaimMoved);
+        }
+        if !self.admins.is_empty() {
+            return Ok(CommitOutcome::AdminExists);
+        }
+        self.claim = Some(consumed);
+        self.admins.push(admin);
+        Ok(CommitOutcome::Committed)
+    }
+}
+
+/// A [`MemStore`] shared with the test, with failure switches per method and hooks that make another writer act
+/// between a consume's checks and its write.
 #[derive(Clone, Default)]
 struct Shared {
-    inner: Arc<Mutex<MemBootstrapStore>>,
+    inner: Arc<Mutex<MemStore>>,
     fail_claim: Arc<AtomicBool>,
     fail_admin: Arc<AtomicBool>,
     fail_put: Arc<AtomicBool>,
@@ -92,6 +146,10 @@ impl Shared {
     }
     fn accounts(&self) -> Vec<FirstAdmin> {
         self.inner.lock().unwrap().accounts().to_vec()
+    }
+    /// Replaces the stored claim outright, as a restored or long-lived journal might hold it.
+    fn seed(&self, claim: ActivationClaim) {
+        self.inner.lock().unwrap().claim = Some(claim);
     }
 }
 
@@ -408,6 +466,10 @@ fn ct_auz_02_create_happens_once_and_lost_state_never_resets() {
     st2.admin_exists.store(true, Ordering::SeqCst);
     assert_eq!(b2.create(claim_id(1)).unwrap_err(), AuthError::InvalidInput);
     assert!(st2.claim().is_none());
+    // PRESERVE, same store: without that administrator it creates, so the administrator check alone refused it
+    st2.admin_exists.store(false, Ordering::SeqCst);
+    b2.create(claim_id(1)).unwrap();
+    assert_eq!(st2.claim().unwrap().state, ClaimState::Open);
     // DENY: an unreadable claim record is a dependency failure, never "no claim"
     let (st3, b3) = fresh();
     st3.fail_claim.store(true, Ordering::SeqCst);
@@ -417,6 +479,9 @@ fn ct_auz_02_create_happens_once_and_lost_state_never_resets() {
     );
     st3.fail_claim.store(false, Ordering::SeqCst);
     assert!(st3.claim().is_none());
+    // PRESERVE, same store: once the claim record reads again, it creates
+    b3.create(claim_id(1)).unwrap();
+    assert_eq!(st3.claim().unwrap().state, ClaimState::Open);
 }
 
 #[test]
@@ -567,6 +632,72 @@ fn ct_auz_02_a_renew_between_check_and_write_is_never_overwritten() {
         st.claim().unwrap().state,
         ClaimState::Consumed { by: principal(1) }
     );
+}
+
+/// A claim at its last revision or secret generation is never written again (S3d R1, nv-stx7's review): the next
+/// value is checked, never saturated, because a saturated revision would let a compare-and-set succeed without
+/// advancing, so a concurrent writer could not see the change. DENY: at `rev = u64::MAX`, renew and consume (both
+/// proofs) answer `DEPENDENCY_UNAVAILABLE`, with the claim unchanged and no account; at `secret_generation = u64::MAX`,
+/// renew does too. PRESERVE, on the same store: one below the limit, renew and consume succeed and advance to it, and
+/// the administrator then logs in.
+#[test]
+fn ct_auz_02_a_claim_at_the_last_revision_is_never_overwritten() {
+    // the revision
+    let (st, b) = fresh();
+    b.create(claim_id(1)).unwrap();
+    st.seed(ActivationClaim {
+        rev: u64::MAX - 1,
+        ..st.claim().unwrap()
+    });
+    let (s, _) = b.renew(ClaimProof::LocalRoot).unwrap();
+    let at_max = st.claim().unwrap();
+    assert_eq!(
+        at_max.rev,
+        u64::MAX,
+        "PRESERVE: renew advances to the last revision"
+    );
+    assert_eq!(
+        b.renew(ClaimProof::LocalRoot).unwrap_err(),
+        AuthError::DependencyUnavailable
+    );
+    for proof in [ClaimProof::LocalRoot, ClaimProof::Secret(s.text())] {
+        assert_eq!(
+            consume(&b, proof, 1, &pw()).unwrap_err(),
+            AuthError::DependencyUnavailable,
+            "{proof:?}"
+        );
+    }
+    assert!(st.claim().unwrap() == at_max, "nothing was written");
+    assert!(st.accounts().is_empty());
+    // PRESERVE: one below the limit, the same secret consumes and the administrator logs in
+    st.seed(ActivationClaim {
+        rev: u64::MAX - 1,
+        ..at_max
+    });
+    consume(&b, ClaimProof::Secret(s.text()), 1, &pw()).unwrap();
+    let done = st.claim().unwrap();
+    assert_eq!(done.rev, u64::MAX);
+    assert_eq!(done.state, ClaimState::Consumed { by: principal(1) });
+    assert_eq!(login(&st, "admin1", PW), Ok(principal(1)));
+    // the secret generation
+    let (st, b) = fresh();
+    b.create(claim_id(1)).unwrap();
+    st.seed(ActivationClaim {
+        secret_generation: u64::MAX - 1,
+        ..st.claim().unwrap()
+    });
+    b.renew(ClaimProof::LocalRoot).unwrap();
+    let at_max = st.claim().unwrap();
+    assert_eq!(
+        at_max.secret_generation,
+        u64::MAX,
+        "PRESERVE: renew advances to the last secret generation"
+    );
+    assert_eq!(
+        b.renew(ClaimProof::LocalRoot).unwrap_err(),
+        AuthError::DependencyUnavailable
+    );
+    assert!(st.claim().unwrap() == at_max, "nothing was written");
 }
 
 #[test]

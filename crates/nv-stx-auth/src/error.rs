@@ -22,9 +22,11 @@ pub enum AuthError {
     /// `AUZ_DEPENDENCY_UNAVAILABLE`: a dependency failed, such as the `s3-credential-seal` ring that opens a sealed
     /// secret (§6: new derivations fail 503).
     DependencyUnavailable,
-    /// A caller-contract violation with no `AUZ_*` code: a SigV4 date or region outside its SEAM-07 §3.6.4 bound, or
-    /// a signing scope already past its validity. nv-stx-lb checks those bounds before it calls, so the host renders
-    /// this as a SEAM-20 invalid-argument fault.
+    /// A caller-contract violation with no `AUZ_*` code: an argument outside its documented grammar or bound, or a call
+    /// its contract forbids. The host renders it as a SEAM-20 invalid-argument fault, and each function's `# Errors`
+    /// names its own cases. Examples: a SigV4 date or region outside its SEAM-07 §3.6.4 bound (which nv-stx-lb checks
+    /// before it calls); a login name or a new password outside §3.3/§3.4's rules; and `node::bootstrap`'s refusals of
+    /// a second claim, of a renew presented with the claim secret, and of a login the store reports taken.
     InvalidInput,
     /// `AUZ_LOGIN_FAILED`: a login did not verify (§3.4). The same answer, after the same work, for a wrong password,
     /// an unknown login and a disabled, revoked or other-realm credential (INV-AUZ-41).
