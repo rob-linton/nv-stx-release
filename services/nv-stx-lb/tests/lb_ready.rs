@@ -188,9 +188,14 @@ impl Drop for Lb {
 
 impl Case {
     fn spawn(&self) -> Lb {
+        self.spawn_notifying(&self.notify_path)
+    }
+
+    /// The binary with `NOTIFY_SOCKET` set to `notify`.
+    fn spawn_notifying(&self, notify: &std::path::Path) -> Lb {
         Lb(Command::new(env!("CARGO_BIN_EXE_nv-stx-lb"))
             .args(["--config", self.config.to_str().expect("utf-8")])
-            .env("NOTIFY_SOCKET", &self.notify_path)
+            .env("NOTIFY_SOCKET", notify)
             .stdin(Stdio::null())
             .stdout(Stdio::null())
             .stderr(Stdio::null())
@@ -517,6 +522,27 @@ fn the_lb_s3_port_taken_is_78_and_never_ready() {
     let r = c.storage_report();
     assert_eq!(r.finish_verified, Some(true), "the session formed: {r:?}");
     drop(held);
+}
+
+/// L9 DENY: READY=1 that cannot be delivered (`NOTIFY_SOCKET` names no socket) is never assumed sent: exit 70 after the
+/// session and the bind, never a running lb that systemd would time out. The pair is L1, where the same start delivers.
+#[test]
+fn an_undeliverable_ready_is_70() {
+    let mut c = case(
+        "l9",
+        Storage::Acceptor(Fault::None, After::HoldUntilEof),
+        free_port(),
+    );
+    let mut lb = c.spawn_notifying(&c.dir.join("no-such.sock"));
+    if unmapped() {
+        return unmapped_branch(&c, &mut lb);
+    }
+    assert_eq!(exit(&mut lb, START_WAIT), 70);
+    assert_eq!(
+        c.storage_report().finish_verified,
+        Some(true),
+        "the session formed first"
+    );
 }
 
 /// L8 PRESERVE: SIGTERM before the session forms (storage silent) is STOPPING=1, then exit 0, never READY.
