@@ -72,12 +72,13 @@ fn ct_dm_13_vectors_cover_both_halves() {
     let ok = c.iter().filter(|c| c.expect == "ok").count();
     let err = c.iter().filter(|c| c.expect.starts_with("err")).count();
     assert_eq!(ok + err, c.len(), "every case is ok or err");
-    assert_eq!((ok, err), (4, 41), "the oracle's 45 cases");
+    assert_eq!((ok, err), (5, 42), "the oracle's 47 cases");
     for n in [
         "ok-minimal",
         "ok-full",
         "ok-unresolved-id",
         "ok-resolved-delete-marker",
+        "ok-resolved-current",
     ] {
         assert!(
             c.iter().any(|c| c.name == n && c.expect == "ok"),
@@ -99,6 +100,13 @@ fn ct_dm_13_vectors_cover_both_halves() {
             .count();
         assert_eq!(n, 2, "{e}: zero and unlisted codes");
     }
+    // the retired object-target code 0x0002 (0.24's resolved target, no selector) is a negative (SEAM-02 0.33)
+    assert!(
+        c.iter().any(
+            |c| c.name == "x-retired-object-target-0002" && c.expect == "err=MalformedEncoding"
+        ),
+        "the retired 0x0002 is refused"
+    );
 }
 
 /// PRESERVE: every reference claim decodes and re-encodes byte for byte.
@@ -362,7 +370,12 @@ mod kernel {
         let back = ContextClaim::from_cbe_slice(&claim.to_cbe_vec()).unwrap();
         assert_eq!(back, claim);
         match back.object {
-            Some(ObjectTargetClaim::Resolved(v)) => {
+            Some(ObjectTargetClaim::Resolved {
+                selector,
+                resolved: v,
+            }) => {
+                // the request's selector survives the claim (SEAM-02 0.33)
+                assert_eq!(selector, PublicVersionSelector::Current);
                 assert_eq!(v.object, o);
                 assert_eq!(v.generation, tid(30));
                 assert_eq!(v.manifest, Some(tid(31)));

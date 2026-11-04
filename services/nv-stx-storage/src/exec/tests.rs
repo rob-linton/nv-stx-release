@@ -1198,21 +1198,24 @@ fn deny_d_resolved_target() {
     let (mut fx, _) = ready();
     let g = fx.reserve(A, 2, fx.t0);
     let mut c = lb_claim(A);
-    c.object = Some(ObjectTargetClaim::Resolved(ResolvedVersionClaim {
-        object: ObjectIdentity {
-            bucket: BucketScope {
-                ns: ns(A),
-                bucket: tid(BUCKET),
+    c.object = Some(ObjectTargetClaim::Resolved {
+        selector: PublicVersionSelector::Current,
+        resolved: ResolvedVersionClaim {
+            object: ObjectIdentity {
+                bucket: BucketScope {
+                    ns: ns(A),
+                    bucket: tid(BUCKET),
+                },
+                key: ObjectKey::from_wire_bytes(KEY).unwrap(),
             },
-            key: ObjectKey::from_wire_bytes(KEY).unwrap(),
+            generation: tid(GEN),
+            seq: VersionSeq::FIRST,
+            public: PublicVersionId::Null,
+            kind: VersionKind::DeleteMarker,
+            manifest: None,
+            logical_length: None,
         },
-        generation: tid(GEN),
-        seq: VersionSeq::FIRST,
-        public: PublicVersionId::Null,
-        kind: VersionKind::DeleteMarker,
-        manifest: None,
-        logical_length: None,
-    }));
+    });
     let mut env = get_with(A, &c, v("token-get-a"), g);
     set_attempt(&mut env, 2);
     deny(

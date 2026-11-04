@@ -202,8 +202,15 @@ pub enum ObjectTarget {
         /// The version selector.
         selector: PublicVersionSelector,
     },
-    /// One resolved version, which the whole response binds to.
-    Resolved(ResolvedVersion),
+    /// One resolved version, which the whole response binds to, with the request's selector kept (0.33, SEAM-14
+    /// OD-AUZ-34 (a)): a DELETE without a `versionId` (`Current`) and a version DELETE that binds the same version are
+    /// told apart by it, never by the version.
+    Resolved {
+        /// The request's version selector, carried over from the unresolved target by `with_resolved`.
+        selector: PublicVersionSelector,
+        /// The resolved version.
+        version: ResolvedVersion,
+    },
 }
 
 /// The fencing references pinned for the request (SEAM-02 §3.13; meaning SEAM-06, SEAM-11).
@@ -703,8 +710,18 @@ impl RequestContext {
     /// Only after resolution: what capabilities, pins and hints bind to.
     pub fn object_version(&self) -> Option<&ObjectVersionIdentity> {
         match &self.object {
-            Some(ObjectTarget::Resolved(r)) => Some(r.identity()),
+            Some(ObjectTarget::Resolved { version, .. }) => Some(version.identity()),
             _ => None,
+        }
+    }
+    /// The request's version selector (`versionId` absent, `null` or a token), before and after resolution. It is
+    /// what the request named, never the resolved version's public id (SEAM-02 0.33).
+    pub fn selector(&self) -> Option<PublicVersionSelector> {
+        match &self.object {
+            Some(
+                ObjectTarget::Unresolved { selector, .. } | ObjectTarget::Resolved { selector, .. },
+            ) => Some(*selector),
+            None => None,
         }
     }
     /// The authorized range.
@@ -757,11 +774,17 @@ impl RequestContext {
         Ok(n)
     }
 
-    /// The context bound to one resolved version: same scope, bucket and key, else refused.
+    /// The context bound to one resolved version: same scope, bucket and key, and a version the request's selector
+    /// names, else refused. The selector is carried over unchanged (0.33).
+    ///
+    /// This is the one funnel that binds a version to a context while it has no production caller (SEAM-02 §3.13):
+    /// a second one is a seam change.
     ///
     /// # Errors
-    /// `ScopeMismatch` (concealed, INV-DM-18) when the version belongs to another namespace, bucket or key, or the
-    /// context names no unresolved object; `ContextWidening` when the context is already resolved.
+    /// `ScopeMismatch` (concealed, INV-DM-18) when the version belongs to another namespace, bucket or key, when the
+    /// selector does not name it (`Id(t)` needs `Versioned(t)`, `Null` needs `Null`; `Current` takes the kernel's
+    /// current resolution), or when the context names no unresolved object; `ContextWidening` when the context is
+    /// already resolved (checked first).
     // SEAM-02 INV-DM-18: a resolved version is checked against the context's own scope, bucket and exact key
     // SEAM-02 INV-DM-32: kernel-only; the token is the seal (0.27)
     #[cfg(feature = "mint-context")]
@@ -770,9 +793,10 @@ impl RequestContext {
         _seal: &crate::MintToken,
         r: ResolvedVersion,
     ) -> Result<Self, DomainError> {
-        let key = match &self.object {
-            Some(ObjectTarget::Unresolved { key, .. }) => key,
-            Some(ObjectTarget::Resolved(_)) => return Err(DomainError::ContextWidening),
+        // every check runs before `self.object` is replaced, so a refusal binds nothing
+        let (key, selector) = match &self.object {
+            Some(ObjectTarget::Unresolved { key, selector }) => (key, *selector),
+            Some(ObjectTarget::Resolved { .. }) => return Err(DomainError::ContextWidening),
             None => return Err(DomainError::ScopeMismatch),
         };
         let o = r.identity().object();
@@ -783,7 +807,21 @@ impl RequestContext {
         if o.bucket.ns != self.scope || !same_bucket || &o.key != key {
             return Err(DomainError::ScopeMismatch);
         }
-        self.object = Some(ObjectTarget::Resolved(r));
+        // SEAM-02 INV-DM-18: the selector must name the version it binds (concealed; no detail names the version)
+        let names_it = match selector {
+            PublicVersionSelector::Current => true,
+            PublicVersionSelector::Null => *r.public() == crate::version::PublicVersionId::Null,
+            PublicVersionSelector::Id(t) => {
+                *r.public() == crate::version::PublicVersionId::Versioned(t)
+            }
+        };
+        if !names_it {
+            return Err(DomainError::ScopeMismatch);
+        }
+        self.object = Some(ObjectTarget::Resolved {
+            selector,
+            version: r,
+        });
         Ok(self)
     }
 
@@ -974,8 +1012,14 @@ pub enum ObjectTargetClaim {
         /// The version selector.
         selector: PublicVersionSelector,
     },
-    /// One resolved version, as plain values (variant code `0x0002`).
-    Resolved(ResolvedVersionClaim),
+    /// One resolved version with the request's selector, as plain values (variant code `0x0003`, 0.33; the 0.24 code
+    /// `0x0002` without the selector is retired: never encoded, refused on decode, never reused).
+    Resolved {
+        /// The request's version selector.
+        selector: PublicVersionSelector,
+        /// The resolved version.
+        resolved: ResolvedVersionClaim,
+    },
 }
 
 impl ObjectTargetClaim {
@@ -986,12 +1030,17 @@ impl ObjectTargetClaim {
                 key: key.clone(),
                 selector: *selector,
             },
-            ObjectTarget::Resolved(r) => Self::Resolved(ResolvedVersionClaim::of(r)),
+            ObjectTarget::Resolved { selector, version } => Self::Resolved {
+                selector: *selector,
+                resolved: ResolvedVersionClaim::of(version),
+            },
         }
     }
 }
 
-// SEAM-02 INV-DM-42: one encoding per value; unlisted variant codes are refused (§3.16, 0.24)
+// SEAM-02 INV-DM-42: one encoding per value; unlisted and retired variant codes are refused (§3.16, 0.24; 0.33 retires
+// 0x0002). The decoder checks structure only: whether the selector names the version is `with_resolved`'s rule, and a
+// receiving kernel refuses every resolved claim anyway
 impl Cbe for ObjectTargetClaim {
     fn encode(&self, w: &mut Writer) {
         match self {
@@ -1000,9 +1049,10 @@ impl Cbe for ObjectTargetClaim {
                 key.encode(w);
                 selector.encode(w);
             }
-            Self::Resolved(r) => {
-                w.u16(0x0002);
-                r.encode(w);
+            Self::Resolved { selector, resolved } => {
+                w.u16(0x0003);
+                selector.encode(w);
+                resolved.encode(w);
             }
         }
     }
@@ -1012,7 +1062,11 @@ impl Cbe for ObjectTargetClaim {
                 key: ObjectKey::decode(r)?,
                 selector: PublicVersionSelector::decode(r)?,
             }),
-            0x0002 => Ok(Self::Resolved(ResolvedVersionClaim::decode(r)?)),
+            0x0003 => Ok(Self::Resolved {
+                selector: PublicVersionSelector::decode(r)?,
+                resolved: ResolvedVersionClaim::decode(r)?,
+            }),
+            // 0x0002 (retired, 0.33) and every unlisted code
             _ => Err(DomainError::MalformedEncoding),
         }
     }

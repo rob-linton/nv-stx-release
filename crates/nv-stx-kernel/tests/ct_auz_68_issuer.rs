@@ -50,7 +50,7 @@ use nv_stx_types::scope::{BucketScope, NamespaceScope};
 use nv_stx_types::topology::{InstanceRef, ServiceInstanceRef, ServiceRole};
 use nv_stx_types::version::{
     ObjectIdentity, ObjectVersionIdentity, PublicVersionId, PublicVersionSelector, ResolvedVersion,
-    VersionKind, VersionSeq,
+    VersionKind, VersionSeq, VersionToken,
 };
 
 // ---- fixtures: the same field values as tools/fixture-ref/capability_token_ref.py ----
@@ -158,6 +158,13 @@ struct Spec {
     fence: Option<u64>,
     minter: ServiceRole,
     object: bool,
+    /// The request's version selector (`Current` unless a test names a version).
+    selector: PublicVersionSelector,
+}
+
+/// The selector of a request that names this fixture's version: `versionId` = the token of `generation()`.
+fn version_selector() -> PublicVersionSelector {
+    PublicVersionSelector::Id(VersionToken::of(generation()))
 }
 
 impl Spec {
@@ -170,6 +177,7 @@ impl Spec {
             fence: None,
             minter: ServiceRole::Lb,
             object: true,
+            selector: PublicVersionSelector::Current,
         }
     }
     fn get() -> Self {
@@ -187,8 +195,22 @@ impl Spec {
     fn delete() -> Self {
         Self::new(op::DELETE_OBJECT, AccessClass::Delete)
     }
+    /// A DELETE that names this fixture's version (`versionId` = its token): a version delete (SEAM-05 §3.19).
+    fn delete_version() -> Self {
+        Self {
+            selector: version_selector(),
+            ..Self::delete()
+        }
+    }
+    /// A DELETE with `versionId=null`: a version delete of the null version, never a marker (SEAM-05 §3.19).
+    fn delete_null() -> Self {
+        Self {
+            selector: PublicVersionSelector::Null,
+            ..Self::delete()
+        }
+    }
 
-    /// The kernel-minted context with the object as the request named it: `{key, selector: Current}`.
+    /// The kernel-minted context with the object as the request named it: `{key, selector}`.
     fn unresolved(&self) -> RequestContext {
         let parts = RequestParts {
             request_id: tid(11),
@@ -204,7 +226,7 @@ impl Spec {
             }),
             object: self.object.then(|| ObjectTarget::Unresolved {
                 key: ObjectKey::from_wire_bytes(KEY).unwrap(),
-                selector: PublicVersionSelector::Current,
+                selector: self.selector,
             }),
             authorized_range: self.authorized,
             writer: self.fence.map(|c| WriterFenceRef {
@@ -219,15 +241,21 @@ impl Spec {
         (*mint_request_context(&authority(self.ns), &local(self.minter), parts).unwrap()).clone()
     }
 
-    /// The same context bound to generation 4 of its own key, as the lb kernel resolves it.
+    /// The same context bound to generation 4 of its own key, as the lb kernel resolves it. Its public id follows the
+    /// request's selector, as a correct resolver's does: `Id(t)` resolves to `Versioned(t)`; `Null` and `Current`
+    /// resolve to the null version (an unversioned bucket's current version).
     fn resolved(&self) -> RequestContext {
         // SEAM-02 INV-DM-32: this crate's own test takes the token (nv-stx-kernel is a confined dependent of the seal)
         let seal = nv_stx_mint_seal::token();
+        let public = match self.selector {
+            PublicVersionSelector::Id(t) => PublicVersionId::Versioned(t),
+            PublicVersionSelector::Null | PublicVersionSelector::Current => PublicVersionId::Null,
+        };
         let version = ResolvedVersion::new(
             &seal,
             ObjectVersionIdentity::new(&seal, object(self.ns), generation()),
             VersionSeq::new(1).unwrap(),
-            PublicVersionId::Null,
+            public,
             VersionKind::Object,
             Some(tid(17)),
             Some(LogicalLength::new(4096)),
@@ -745,9 +773,41 @@ fn ct_auz_68_a_context_without_an_object_is_refused() {
     );
 }
 
+/// OD-AUZ-34 (a), SEAM-14 0.20 DENY (the residual 0.18 named, live until 0.20): a DELETE with no `versionId`
+/// (selector `Current`) resolved to the current version is refused, nothing minted, whether or not the context holds a
+/// writer fence. On a versioning-enabled or suspended bucket that request creates a delete marker (SEAM-05 §3.19), and
+/// before 0.20 its token was identical to a version DELETE's. The kernel cannot see the bucket's versioning state, so
+/// v1 refuses every `Current` DELETE. PRESERVE (same fixture): `ct_auz_68_a_delete_marker_is_refused_and_a_version_delete_verifies`.
+#[test]
+fn ct_auz_68_a_delete_without_a_version_id_is_refused() {
+    let g = guards();
+    for spec in [
+        Spec::delete(),
+        Spec {
+            fence: Some(7),
+            ..Spec::delete()
+        },
+    ] {
+        let ctx = spec.resolved();
+        assert!(ctx.object_version().is_some(), "the context is resolved");
+        refused(
+            &request(
+                &ctx,
+                &g,
+                CapKind::ObjectDelete,
+                CapOps::DELETE,
+                range(0, 0),
+                None,
+            ),
+            "a resolved DELETE without a versionId",
+        );
+    }
+}
+
 /// OD-AUZ-34 DENY: an `ObjectDelete` from an unresolved context (selector `Current`, as the lb holds a DELETE before
-/// resolving it; on a versioned bucket that is the marker-creating DELETE) is refused, nothing minted. PRESERVE: the
-/// same context resolved to a named version issues a token that verifies at the holder and binds exactly that version.
+/// resolving it; on a versioned bucket that is the marker-creating DELETE) is refused, nothing minted. PRESERVE: a
+/// version DELETE (`versionId` = the version's token, and `versionId=null`) resolved to that version issues a token
+/// that verifies at the holder and binds exactly that version.
 #[test]
 fn ct_auz_68_a_delete_marker_is_refused_and_a_version_delete_verifies() {
     let g = guards();
@@ -772,32 +832,52 @@ fn ct_auz_68_a_delete_marker_is_refused_and_a_version_delete_verifies() {
             "an unresolved DELETE",
         );
     }
-    let resolved = Spec::delete().resolved();
-    let c = issued(&request(
-        &resolved,
-        &g,
-        CapKind::ObjectDelete,
-        CapOps::DELETE,
-        range(0, 0),
-        None,
-    ));
-    let v = at_holder(
-        c.token(),
-        &session_key(),
-        3,
-        &object(NS),
-        generation(),
-        range(0, 0),
-        op::DELETE_OBJECT,
-        CapOps::DELETE,
-    )
-    .unwrap();
-    assert_eq!(v.header().kind, CapKind::ObjectDelete);
-    assert_eq!(
-        &v.body().binding.object,
-        resolved.object_version().unwrap().object()
-    );
-    assert_eq!(v.body().binding.generation, generation());
+    for (spec, public) in [
+        (
+            Spec::delete_version(),
+            PublicVersionId::Versioned(VersionToken::of(generation())),
+        ),
+        (Spec::delete_null(), PublicVersionId::Null),
+    ] {
+        let resolved = spec.resolved();
+        assert_eq!(
+            resolved.object_version().map(|_| ()),
+            Some(()),
+            "the context is resolved"
+        );
+        let c = issued(&request(
+            &resolved,
+            &g,
+            CapKind::ObjectDelete,
+            CapOps::DELETE,
+            range(0, 0),
+            None,
+        ));
+        let v = at_holder(
+            c.token(),
+            &session_key(),
+            3,
+            &object(NS),
+            generation(),
+            range(0, 0),
+            op::DELETE_OBJECT,
+            CapOps::DELETE,
+        )
+        .unwrap();
+        assert_eq!(v.header().kind, CapKind::ObjectDelete);
+        assert_eq!(
+            &v.body().binding.object,
+            resolved.object_version().unwrap().object()
+        );
+        assert_eq!(v.body().binding.generation, generation());
+        // the fixture resolved the version the request named
+        let Some(ObjectTarget::Resolved { version, .. }) = resolved.object() else {
+            panic!("resolved")
+        };
+        assert_eq!(version.public(), &public);
+        // the request's selector is kept on the resolved target (SEAM-02 0.33)
+        assert_eq!(resolved.selector(), Some(spec.selector));
+    }
 }
 
 /// OD-AUZ-33 DENY: a LIST context (`ListObjectsV2`, access `List`, no object) asking for `MetadataRead` with `LIST`,
@@ -952,7 +1032,12 @@ fn ct_auz_68_ops_are_the_kinds_and_match_the_operation() {
         ),
         "a GET context asking for DELETE",
     );
-    let get_op_delete_access = Spec::new(op::GET_OBJECT, AccessClass::Delete).resolved();
+    // a version-naming selector, so only the operation mismatch can refuse it (never OD-AUZ-34's `Current` rule)
+    let get_op_delete_access = Spec {
+        selector: version_selector(),
+        ..Spec::new(op::GET_OBJECT, AccessClass::Delete)
+    }
+    .resolved();
     refused(
         &request(
             &get_op_delete_access,
@@ -964,7 +1049,7 @@ fn ct_auz_68_ops_are_the_kinds_and_match_the_operation() {
         ),
         "a GET operation on a DELETE token",
     );
-    let delete = Spec::new(op::DELETE_OBJECT, AccessClass::Delete).resolved();
+    let delete = Spec::delete_version().resolved();
     assert!(
         issue(
             &request(
