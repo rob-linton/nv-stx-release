@@ -112,6 +112,9 @@ pub(crate) enum Fault {
     ReflectedProof,
     /// Storage's proof is made with a key other than its leaf's.
     ForeignProofKey,
+    /// Storage's `cap_key_share` is 33 bytes: within the HELLO bound (`validate_hello_ack` takes 1-256), but not an
+    /// X25519 share, so `derive_uds` refuses it. Storage's proof covers that share, so only the share is wrong.
+    BadShare,
     /// Instead of HELLO_ACK: the script's SESSION_ERROR body, then close with the lb's HELLO unread.
     SessionErrorThenClose,
     /// Instead of HELLO_ACK: one packet one byte over the PRE_HELLO frame bound plus the receive slack.
@@ -315,7 +318,7 @@ fn serve(sock: &SeqpacketSocket, path: &Path, id: &StorageId, s: &Script) -> Rep
             drain(sock, &mut buf, &mut r);
             return r;
         }
-        Fault::None | Fault::ReflectedProof | Fault::ForeignProofKey => {}
+        Fault::None | Fault::ReflectedProof | Fault::ForeignProofKey | Fault::BadShare => {}
     }
     let cred = sock.peer_cred().expect("SO_PEERCRED");
     let mut machine = Session::new(Side::Acceptor, SessionConfig::default(), 0);
@@ -342,7 +345,10 @@ fn serve(sock: &SeqpacketSocket, path: &Path, id: &StorageId, s: &Script) -> Rep
     rng.fill(&mut nonce).expect("nonce");
     let cap_key_id = 0x0102_0304;
     let share = CapKeyShare::generate().expect("share");
-    let our_share = share.public_share();
+    let mut our_share = share.public_share().to_vec();
+    if s.fault == Fault::BadShare {
+        our_share.push(0);
+    }
     let fields = TranscriptFields {
         transport: BindingTransport::UnixSeqpacket,
         initiator: Endpoint {
@@ -414,7 +420,7 @@ fn serve(sock: &SeqpacketSocket, path: &Path, id: &StorageId, s: &Script) -> Rep
             channel_binding_proof: proof,
             trust_bundle_generation: s.trust_bundle_generation,
             service_cert_chain: s.chain.clone(),
-            cap_key_share: our_share.to_vec(),
+            cap_key_share: our_share,
         }),
         cap_key_id,
         permit_key_ref: Vec::new(),

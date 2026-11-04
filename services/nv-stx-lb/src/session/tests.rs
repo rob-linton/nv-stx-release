@@ -346,8 +346,8 @@ fn deny_a_decision_for_another_key() {
 
 #[test]
 fn deny_another_trust_bundle_generation() {
-    // SEAM-13 §3.15a: a bed session runs on trust-bundle generation 1; storage sending (and signing with) 2 is refused
-    // before its chain is judged, never verified at the generation the message names (INV-ID-55). PRESERVE: the
+    // SEAM-13 INV-ID-55: a bed session runs on trust-bundle generation 1 (§3.15a); storage sending (and signing with) 2
+    // is refused before its chain is judged, never verified at the generation the message names. PRESERVE: the
     // conformant run sends and signs 1
     deny_identity(
         "tbgen",
@@ -359,8 +359,8 @@ fn deny_another_trust_bundle_generation() {
 
 #[test]
 fn deny_an_expired_storage_chain() {
-    // SEAM-13 §3.15 check 2: a chain under a trusted issuer whose leaf (30 days of validity) was issued 31 days ago is
-    // ID_CERT_EXPIRED, not a chain error; the issuer is in the lb's trust bundle, so only the time is wrong
+    // DENY, check 2 of SEAM-13 §3.15: a chain under a trusted issuer whose leaf (30 days of validity) was issued 31 days
+    // ago is ID_CERT_EXPIRED, not a chain error; the issuer is in the lb's trust bundle, so only the time is wrong
     let (mut c, _) = case("certexp");
     let old = StorageId::new(&c.bed.member, c.now_ms - 31 * 24 * 3_600 * 1_000);
     let bundle = write(&c.bed.dir, "old-ca.pem", old.ca_pem.as_bytes(), 0o644);
@@ -389,6 +389,19 @@ fn deny_an_admission_ref_that_does_not_name_the_decision() {
         |s, _, _| s.admission_id = [0xAF; 16],
         idc::ID_ADMISSION_MISSING,
         "admission_ref",
+    );
+}
+
+#[test]
+fn deny_a_storage_cap_key_share_that_derive_uds_refuses() {
+    // DENY (SEAM-14 §3.15.1, OD-AUZ-04): storage's share passes the HELLO bound and its proof covers it, but it is no
+    // X25519 share, so no session key is derived and no session is Ready: one SESSION_ERROR FAILED with
+    // AUZ_CAPABILITY_INVALID, no HELLO_FINISH. PRESERVE: the conformant run derives the key (the cap_key_id storage sent)
+    deny_identity(
+        "share",
+        |s, _, _| s.fault = Fault::BadShare,
+        auz::AUZ_CAPABILITY_INVALID,
+        "cap_key_share",
     );
 }
 
@@ -586,6 +599,37 @@ fn a_stop_sends_goaway_and_ends_cleanly() {
     );
     assert_eq!(out.expect("Ready").3, Held::Stopped);
     assert!(r.goaway, "{r:?}");
+}
+
+#[test]
+fn the_hello_ack_copy_is_wiped_and_its_keys_are_kept() {
+    // Plan P5-3c-2 step 5 (the owed META-4 A2). DENY: once the session is Ready, no byte of storage's HELLO_ACK (it
+    // carries the permit key) is left in the session's frame buffer. PRESERVE: the session still holds what that ack
+    // delivered, the permit key (its generation) and the cap_key_id storage sent
+    let (c, storage) = case("wipe");
+    let script = Script::conformant(&storage);
+    let h = acceptor::spawn(&c.inputs.path, storage, script);
+    let (len, wiped, permit_gen, cap_key_id) = rt().block_on(async {
+        let ready = establish(&c.me, &c.inputs, &params(10_000))
+            .await
+            .expect("a Ready session");
+        let b = &ready.conn.buf;
+        (
+            b.len(),
+            b.iter().all(|&x| x == 0),
+            ready.permit_key_generation(),
+            ready.cap_key_id(),
+        )
+    });
+    let r = h.join().expect("harness: the acceptor thread");
+    assert!(
+        len > HEADER_LEN,
+        "harness: NO DATA, no HELLO_ACK went through the frame buffer ({len} bytes)"
+    );
+    assert!(wiped, "storage's HELLO_ACK is still in the frame buffer");
+    assert!(permit_gen.is_some(), "{r:?}");
+    assert_eq!(permit_gen, r.permit_key_generation);
+    assert_eq!(Some(cap_key_id), r.cap_key_id);
 }
 
 #[test]
