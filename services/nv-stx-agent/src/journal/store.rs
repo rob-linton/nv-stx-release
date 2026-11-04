@@ -113,10 +113,42 @@ fn len_u64(n: usize) -> u64 {
     u64::try_from(n).unwrap_or(u64::MAX)
 }
 
+#[cfg(test)]
+thread_local! {
+    /// Test harness only: how many times [`Store::open_settled`] retried a `Locked` open on this thread. libtest runs
+    /// each test on its own thread, so another test's retries never count here. The regression test reads it to show
+    /// the race it guards against really happened in its own run.
+    pub(crate) static SETTLE_RETRIES: std::cell::Cell<u64> = const { std::cell::Cell::new(0) };
+}
+
 impl Store {
     /// Opens (or creates) the journal in `dir`, holding it exclusively, and runs recovery.
     pub(crate) fn open(dir: &Path, node_id: [u8; 16]) -> Result<Store, PersistError> {
         Self::open_with_budget(dir, node_id, JOURNAL_BUDGET)
+    }
+
+    /// Test harness only: [`Store::open`] for a test that reopens a journal its own earlier `Store` held, retrying
+    /// `Locked` for a bounded time. `journal.lock`'s `flock` belongs to the open file description, and a child process
+    /// another test spawns in the same binary (`std::process::Command`) holds a copy of every descriptor from fork to
+    /// exec, `CLOEXEC` or not; for that window the dropped lock still reads as held (measured: 0 of 8000 reopens
+    /// `Locked` alone, about 5000 of 8000 beside a thread spawning `/usr/bin/true`). After the window the copy is gone,
+    /// so a retry settles. A second live writer stays `Locked` past the deadline: the one-writer rule is unchanged, and
+    /// a test of it uses `open` itself. The product is designed to open the journal once per process (no product caller
+    /// opens it yet) and never needs this. Each retry is counted in [`SETTLE_RETRIES`], on the calling thread.
+    #[cfg(test)]
+    pub(crate) fn open_settled(dir: &Path, node_id: [u8; 16]) -> Result<Store, PersistError> {
+        let start = std::time::Instant::now();
+        loop {
+            match Self::open(dir, node_id) {
+                Err(PersistError::Locked)
+                    if start.elapsed() < std::time::Duration::from_secs(5) =>
+                {
+                    SETTLE_RETRIES.with(|n| n.set(n.get().saturating_add(1)));
+                    std::thread::sleep(std::time::Duration::from_millis(1));
+                }
+                r => return r,
+            }
+        }
     }
 
     pub(crate) fn open_with_budget(
@@ -419,14 +451,14 @@ mod tests {
     #[test]
     fn appended_batches_survive_reopen_and_each_sync_precedes_the_ack() {
         let d = tmp("roundtrip");
-        let mut s = Store::open(&d.0, NODE).unwrap();
+        let mut s = Store::open_settled(&d.0, NODE).unwrap();
         for n in 0..3 {
             s.append_batch(&batch(n, 10)).unwrap();
         }
         assert_eq!(s.syncs(), 3, "one fdatasync per acknowledged batch");
         let want = s.frames().to_vec();
         drop(s);
-        let s = Store::open(&d.0, NODE).unwrap();
+        let s = Store::open_settled(&d.0, NODE).unwrap();
         assert_eq!(s.read_only(), None);
         assert_eq!(s.frames(), want.as_slice());
         assert_eq!(s.frames()[0].record_type, JOURNAL_HEADER);
@@ -437,7 +469,7 @@ mod tests {
     #[test]
     fn segments_roll_between_batches_and_each_starts_with_a_header() {
         let d = tmp("roll");
-        let mut s = Store::open(&d.0, NODE).unwrap();
+        let mut s = Store::open_settled(&d.0, NODE).unwrap();
         for n in 0..40 {
             s.append_batch(&batch(n, 60_000)).unwrap(); // ~60 KiB per batch: rolls past 1 MiB
         }
@@ -452,14 +484,17 @@ mod tests {
             assert_eq!(r.state, State::Writable, "{f:?}: no batch spans segments");
             assert_eq!(r.frames[0].record_type, JOURNAL_HEADER);
         }
-        assert_eq!(Store::open(&d.0, NODE).unwrap().frames(), all.as_slice());
+        assert_eq!(
+            Store::open_settled(&d.0, NODE).unwrap().frames(),
+            all.as_slice()
+        );
     }
 
     /// PRESERVE: a torn final batch is cut durably at open; the store stays writable and seq continues.
     #[test]
     fn a_torn_tail_is_truncated_at_open_and_appends_continue() {
         let d = tmp("torn");
-        let mut s = Store::open(&d.0, NODE).unwrap();
+        let mut s = Store::open_settled(&d.0, NODE).unwrap();
         s.append_batch(&batch(1, 10)).unwrap();
         let kept = s.frames().to_vec();
         s.append_batch(&batch(2, 10)).unwrap();
@@ -472,7 +507,7 @@ mod tests {
             .unwrap()
             .set_len(len - 4)
             .unwrap();
-        let mut s = Store::open(&d.0, NODE).unwrap();
+        let mut s = Store::open_settled(&d.0, NODE).unwrap();
         assert_eq!(s.read_only(), None);
         assert_eq!(s.frames(), kept.as_slice(), "the torn batch is gone whole");
         let cut = fs::metadata(&last).unwrap().len();
@@ -484,14 +519,14 @@ mod tests {
         );
         assert_eq!(s.append_batch(&batch(3, 10)).unwrap(), 7);
         drop(s);
-        assert_eq!(Store::open(&d.0, NODE).unwrap().frames().len(), 7);
+        assert_eq!(Store::open_settled(&d.0, NODE).unwrap().frames().len(), 7);
     }
 
     /// DENY: mid-file damage makes the store read-only, refuses appends and leaves the file byte-identical.
     #[test]
     fn a_damaged_journal_is_read_only_and_never_rewritten() {
         let d = tmp("damaged");
-        let mut s = Store::open(&d.0, NODE).unwrap();
+        let mut s = Store::open_settled(&d.0, NODE).unwrap();
         s.append_batch(&batch(1, 10)).unwrap();
         s.append_batch(&batch(2, 10)).unwrap();
         drop(s);
@@ -500,7 +535,7 @@ mod tests {
         let at = b.len() / 2; // inside a complete frame with data after it
         b[at] ^= 0x40;
         fs::write(&last, &b).unwrap();
-        let mut s = Store::open(&d.0, NODE).unwrap();
+        let mut s = Store::open_settled(&d.0, NODE).unwrap();
         assert!(
             matches!(s.read_only(), Some(ReadOnlyReason::Scan(_))),
             "{:?}",
@@ -521,7 +556,7 @@ mod tests {
     #[test]
     fn the_budget_refuses_a_batch_that_does_not_fit_and_writes_nothing() {
         let d = tmp("budget");
-        let mut s = Store::open_with_budget(&d.0, NODE, 400).unwrap();
+        let mut s = Store::open_with_budget(&d.0, NODE, 400).unwrap(); // a fresh directory: never contended
         s.append_batch(&batch(1, 10)).unwrap(); // PRESERVE: fits
         let before = s.frames().len();
         let bytes = fs::read(logs(&d.0).pop().unwrap()).unwrap();
@@ -541,7 +576,7 @@ mod tests {
     #[test]
     fn empty_batches_header_records_and_bad_segment_names_are_refused() {
         let d = tmp("refusals");
-        let mut s = Store::open(&d.0, NODE).unwrap();
+        let mut s = Store::open_settled(&d.0, NODE).unwrap();
         assert!(matches!(s.append_batch(&[]), Err(PersistError::Invalid)));
         assert!(matches!(
             s.append_batch(&[(JOURNAL_HEADER, 1, vec![])]),
@@ -549,7 +584,7 @@ mod tests {
         ));
         drop(s);
         fs::write(d.0.join("log-zz.nvj"), b"x").unwrap();
-        let s = Store::open(&d.0, NODE).unwrap();
+        let s = Store::open_settled(&d.0, NODE).unwrap();
         assert_eq!(
             s.read_only(),
             Some(&ReadOnlyReason::BadSegmentName("log-zz.nvj".into()))
@@ -560,10 +595,64 @@ mod tests {
     #[test]
     fn only_one_store_holds_the_journal() {
         let d = tmp("lock");
-        let s = Store::open(&d.0, NODE).unwrap();
+        let s = Store::open_settled(&d.0, NODE).unwrap();
+        // the plain open: a live second writer is Locked at once (open_settled would wait out its deadline)
         assert!(matches!(Store::open(&d.0, NODE), Err(PersistError::Locked)));
         drop(s);
-        assert!(Store::open(&d.0, NODE).is_ok());
+        assert!(Store::open_settled(&d.0, NODE).is_ok());
+    }
+
+    /// The harness reopen under a concurrent child-process spawner (the flake nv-stx4 saw in builder slice
+    /// 1105-075501-89e11b: `Err(Locked)` on a reopen in bootstrap_store's tests beside #666's `systemctl show` test).
+    /// Every reopen through `open_settled` succeeds while another thread forks and execs. Two harness checks show the
+    /// race was really present in the run: the spawner completed children, and `open_settled` retried at least once
+    /// on this test's own thread (the rate measured beside one spawner is about 60 %). The loop runs 2000 reopens, and
+    /// past them goes on (up to 20000) only until the first retry, so a slow host that rarely collides still meets
+    /// the race. The first refusal ends the loop, so a lock held for good fails in one deadline. Falsified by an
+    /// `open_settled` without the retry. This test is itself a spawner in the agent test binary: any test here that
+    /// reopens the journal after a drop must use `open_settled`.
+    #[test]
+    fn a_reopen_settles_beside_a_concurrent_spawner() {
+        use std::sync::Arc;
+        use std::sync::atomic::AtomicBool;
+        let stop = Arc::new(AtomicBool::new(false));
+        let spawned = Arc::new(AtomicU32::new(0));
+        let spawner = {
+            let (stop, spawned) = (stop.clone(), spawned.clone());
+            std::thread::spawn(move || {
+                while !stop.load(Ordering::Relaxed) {
+                    if std::process::Command::new("/bin/true").status().is_ok() {
+                        spawned.fetch_add(1, Ordering::Relaxed);
+                    }
+                }
+            })
+        };
+        let d = tmp("settle");
+        let retries_before = SETTLE_RETRIES.with(std::cell::Cell::get);
+        let mut refused = None;
+        for i in 0..20_000 {
+            if i >= 2000 && SETTLE_RETRIES.with(std::cell::Cell::get) > retries_before {
+                break;
+            }
+            match Store::open_settled(&d.0, NODE) {
+                Ok(s) => drop(s),
+                Err(e) => {
+                    refused = Some((i, e.to_string()));
+                    break;
+                }
+            }
+        }
+        stop.store(true, Ordering::Relaxed);
+        spawner.join().unwrap();
+        assert_eq!(refused, None, "a reopen was refused");
+        assert!(
+            spawned.load(Ordering::Relaxed) > 0,
+            "harness: no child completed"
+        );
+        assert!(
+            SETTLE_RETRIES.with(std::cell::Cell::get) > retries_before,
+            "harness: no reopen met the race, so the run proves nothing"
+        );
     }
 
     /// MED-1: an I/O failure is reported as an unknown outcome, never as "not applied".

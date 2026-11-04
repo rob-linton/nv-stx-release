@@ -641,7 +641,8 @@ mod tests {
 
     type SharedStore = Arc<Mutex<Store>>;
     fn open_store(d: &Path) -> SharedStore {
-        Arc::new(Mutex::new(Store::open(d, NODE_BYTES).unwrap()))
+        // reopens settle: a child another test spawns holds journal.lock's copy until its exec (Store::open_settled)
+        Arc::new(Mutex::new(Store::open_settled(d, NODE_BYTES).unwrap()))
     }
     fn handle(j: &SharedStore) -> JournalBootstrapStore {
         JournalBootstrapStore::open(j.clone(), node(), realm()).unwrap()
