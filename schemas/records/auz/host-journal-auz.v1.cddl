@@ -17,8 +17,9 @@ local-account-verifier-v1 = {
   3 => bstr .size 16,             ; realm: SEAM-02 RealmId raw bytes (always the node realm)
   4 => tstr .size (1..64),        ; login: LoginName; the SEAM-14 §3.3 grammar is checked on decode
   5 => tstr .size (1..128),       ; verifier: PhcString; decode applies the SEAM-14 §3.4 verify rules (Argon2id
-                                  ; v1.3, 32-byte output, parameters within floor and ceiling); the longest the
-                                  ; ceiling allows is 99 bytes ($argon2id$v=19$m=262144,t=10,p=4$<22>$<43>)
+                                  ; v1.3, 16-byte salt, 32-byte output, parameters exactly m, t and p (no keyid or
+                                  ; data) within floor and ceiling); the longest the ceiling allows is 99 bytes
+                                  ; ($argon2id$v=19$m=262144,t=10,p=4$<22>$<43>)
   6 => uint .ge 1,                ; generation: CredentialGeneration
   7 => bool,                      ; must_change
   8 => credential-state,
