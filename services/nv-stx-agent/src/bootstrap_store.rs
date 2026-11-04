@@ -454,9 +454,10 @@ impl LocalCredentialStore for JournalBootstrapStore {
         rehash: Option<PhcString>,
     ) -> Result<Recorded, StoreError> {
         self.with(|inner, j| {
-            // SEAM-14 §3.4 (0.15): the verification is checked against the current record, rehash or not. A credential
-            // gone, no longer Active or at another generation (a reset, disable or revoke landed during the hash) is
-            // Stale: nothing is written and the login is refused, and a stale rehash never overwrites a newer verifier
+            // per SEAM-14 §3.4 (0.15), the verification is checked against the current record, rehash or not. A
+            // credential gone, no longer Active or at another generation (a reset, disable or revoke landed during the
+            // hash) is Stale: nothing is written and the login is refused, and a stale rehash never overwrites a newer
+            // verifier
             let Some(current) = inner
                 .fold
                 .accounts
