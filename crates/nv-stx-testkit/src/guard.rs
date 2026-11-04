@@ -875,15 +875,20 @@ fn counter_delta(s: &IpCounters, e: &IpCounters) -> Option<IpCounters> {
 
 /// A window whose delta is not the one its readings give (a recorded window is re-derived, never trusted).
 pub fn ip_window_errors(unit: &str, w: &IpWindow) -> Vec<String> {
+    let mut errors = Vec::new();
+    for (side, sample) in [("start", &w.start), ("end", &w.end)] {
+        if matches!(sample, IpSample::Read { invocation_id, .. } if invocation_id.is_empty()) {
+            errors.push(format!("ip_accounting {unit}: {side} reading has an empty invocation_id"));
+        }
+    }
     let derived = ip_window(w.start.clone(), w.end.clone()).delta;
-    if derived == w.delta {
-        Vec::new()
-    } else {
-        vec![format!(
+    if derived != w.delta {
+        errors.push(format!(
             "ip_accounting {unit}: delta {:?} is not the one its readings give ({derived:?})",
             w.delta
-        )]
+        ));
     }
+    errors
 }
 
 /// The T2 thermal-management time of a run, recorded in every result (operator decision, 1 November 2026: the window
@@ -1628,6 +1633,20 @@ mod tests {
             },
         };
         assert_eq!(ip_window_errors("u", &forged).len(), 1);
+        // Two readings with an empty invocation_id would compare equal and give a delta; the validator refuses them
+        // (parse_ip_sample never yields one, so only an edited record can hold it).
+        let blank = |c: u64| IpSample::Read {
+            invocation_id: String::new(),
+            counters: IpCounters {
+                egress_packets: c,
+                ingress_packets: 0,
+                egress_bytes: 0,
+                ingress_bytes: 0,
+            },
+        };
+        let blanked = ip_window(blank(1), blank(2));
+        assert!(matches!(blanked.delta, IpDelta::Measured { .. }));
+        assert_eq!(ip_window_errors("u", &blanked).len(), 2);
     }
 
     /// The guard reads counters only of nv-stx units and slices, or units this run created (mutant M8 drops the check).

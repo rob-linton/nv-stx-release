@@ -1551,7 +1551,16 @@ pub struct RunRecord {
     pub card_clock: Option<CardClock>,         // recorded with its sync state; never trusted for ordering
     pub harness_failure: Option<String>,       // the driver or fixture failure behind a HarnessFailure outcome;
                                                // set only on HarnessFailure records [PROPOSED; SEAM-01 0.3]
+    pub ip_accounting: BTreeMap<String, IpWindow>, // per unit of the guard definition's `ip_accounting_units`: the
+                                               // card-guard's readings before the workload and after its process
+                                               // group (before the stop units), and the delta; optional, absent =
+                                               // nothing read (SEAM-19 §3.23, INV-DEP-67) [PROPOSED; SEAM-01 0.65]
 }
+
+// nv-stx-testkit::guard (SEAM-01 0.65). A reading is `Read { invocation_id, counters }` only for a loaded unit with
+// IPAccounting=yes, a non-empty InvocationID and four decimal counters below u64::MAX; otherwise `Unavailable { reason }`.
+// The delta is `Measured` only when both readings are `Read` with one invocation_id and no counter decreased.
+pub struct IpWindow { pub start: IpSample, pub end: IpSample, pub delta: IpDelta }
 
 pub struct FaultRecord { pub fault: String, pub positive_precheck: String }
 
@@ -1623,6 +1632,8 @@ Classification rules enforced by `cargo xtask evidence validate` [PROPOSED]:
 | A `dev_limitations` or `labels` string outside the registered vocabulary, `secrets_removed = false`, or a malformed ID, digest, revision or time | Record invalid (rejected) [PROPOSED; SEAM-01 0.3] |
 | `purpose = ct` with an empty `ct_ids` or a non-empty `qualifies`; `purpose = qualification` with a non-empty `ct_ids`, an empty `qualifies`, or a `qualifies` entry that is not a `WP-…`, `M0-F…`, `OD-…` or `EX-…` reference | Record invalid (rejected) (INV-WS-48) [PROPOSED; SEAM-01 0.6] |
 | A valid `purpose = qualification` record | Never satisfies any CT at any level and never enters a statistic; the outcome rules above apply to it unchanged (INV-WS-48) [PROPOSED; SEAM-01 0.6] |
+| An `ip_accounting` window whose `delta` is not the one its `start` and `end` readings give (`Measured` only for two `Read` readings of one `invocation_id` with no counter decreased; otherwise `Unavailable` with the reason `start:<r>`, `end:<r>`, `restarted` or `counter-decreased`), or a `Read` reading with an empty `invocation_id` | Record invalid (rejected): an unmeasured window is never 0 (SEAM-19 INV-DEP-67) [PROPOSED; SEAM-01 0.65] |
+| A card-guard result whose `ip_accounting` misses a unit the definition listed, names one it did not list, or holds an inconsistent window | The runner records `HarnessFailure` with the post probe `ip-accounting` and leaves the record's `ip_accounting` empty [PROPOSED; SEAM-01 0.65] |
 
 Run purpose [PROPOSED; SEAM-01 0.6]. A CT run produces evidence for the CTs it names. A qualification run qualifies
 the harness, a tool or a platform fact (for example `card-guard` itself, M0 F08, or a card's user-namespace policy)
@@ -1931,6 +1942,7 @@ SEAM-19 §3.28 defines the profiles and host classes. This subsection holds the 
 | `SEAM_VERSION` constants | Equal to the owning seam document's version. Since 0.57 they are derived regions (INV-WS-63): a seam change adds a changelog fragment and never edits them, and `cargo xtask seam-stamp` writes the Version row, the constant, the seam's `seam-catalogue.toml` entry, every schema header (`x-nv-stx-seam-version`) and the codegen hash lines together in the stamp PR (§3.17, §3.18, §3.21) | [PROPOSED] |
 | SEAM-01 records with an in-band schema ID (`nv-stx.workspace.build-record.v1`, `nv-stx.evidence.run.v1`, `nv-stx.evidence.verification-manifest.v1`, and every other `schemas/evidence/` record that carries a `schema` field) | The `schema` value names the major; a breaking change is a new major file (§3.18). `xtask evidence validate` and every other reader (SEAM-19 packaging, the PDK `D/builds` and `D/runs`) reject a record whose `schema` is missing or unknown and never read it as another major; each record type has a negative golden fixture with an unknown `schema` value (CT-WS-40) | [PROPOSED]; never read unknown format metadata as a known version [ARCH] (MVP §4 L339) |
 | Additive fields of 0.6 (`run.v1` `purpose`, `qualifies`; build-record `artifact_kind`; run-plan `purpose`, `qualifies`, `artifacts[].build_record`) | Optional with a default that keeps the pre-0.6 meaning (`ct`, empty, `bin`, none), so every record and plan written before 0.6 stays valid and means what it meant; the schema files keep their names (a compatible addition in a 0.x draft) | [PROPOSED; SEAM-01 0.6] |
+| Additive fields of 0.65 (`run.v1` `ip_accounting`; card-guard definition `ip_accounting_units`; card-guard result `ip_accounting`) | Optional, absent when empty in every serialized form, so every earlier record, definition and result stays valid and means what it meant, and an older card-guard or runner still reads a definition or result that lists no unit. One that lists units needs the guard and runner of one revision (both refuse unknown fields: fail closed). `evidence validate` re-derives each recorded window's delta from its two readings, and the runner refuses (HarnessFailure) a guard result whose windows are missing, unlisted or inconsistent | [PROPOSED; SEAM-01 0.65] |
 | Internal crates | Share `workspace.package.version`; they are never consumed outside a matching build | [PROPOSED]; matching-build linking (MVP §4 L304) |
 | SDK crates (`nv-stx-plugin-sdk`, `-rt`, `-macros`, `nv-stx-provider-sdk`, generated management client) | Independent semver under the SDK version policy; published to the PDK's registry, not crates.io; a breaking change is a major bump and is negotiated through the ABI/RPC versions owned by SEAM-16/SEAM-17 | [ARCH] SDK version policy exists (MKT §11 L592), [PROPOSED] mechanism |
 | Toolchain bump | Changes `rust-toolchain.toml`, `rust-version`, the `plugins/` pin and the templates together; every artifact is rebuilt; statically linked providers are rebuilt with their service; the PDK compatibility BOM records it | [ARCH] BOM includes toolchain and lockfile (PDE §2 L23), [PROPOSED] procedure |
