@@ -2518,6 +2518,24 @@ mod tests {
                 "{ip:?}"
             );
         }
+        // PRESERVE: a guard that aborted before the workload answers with `not-run` windows (card-guard's `finish`),
+        // and the run keeps the abort's NoData; the IP check never turns it into a harness failure.
+        let not_run = r#"{"status":"unavailable","reason":"not-run"}"#;
+        let aborted = r#"{"kind":"Aborted","trigger":"nvme0-missing","source":"sysfs"}"#;
+        let mut f = fake(aborted);
+        f.guard_lines = vec![
+            "card-guard: starting".into(),
+            guard_line(aborted, &[]).replace(
+                r#""last_samples":[]}"#,
+                &format!(
+                    r#""last_samples":[],"ip_accounting":{{"nvstx.slice":{{"start":{not_run},"end":{not_run},"delta":{{"status":"unavailable","reason":"start:not-run"}}}}}}}}"#
+                ),
+            ),
+        ];
+        let x = execute(&p, &mut f, &FixedClock, &|_| Ok(b"\x7fELF-binary".to_vec()));
+        let r = assemble(&p, &x);
+        assert_eq!(r.outcome, Outcome::NoData, "{r:?}");
+        assert!(!r.health_post.iter().any(|h| h.name == "ip-accounting"));
         // A recorded window is re-derived by the validator too: a forged one in a record is refused.
         let mut r = run_with(Some(format!(r#"{{"nvstx.slice":{}}}"#, window(good))));
         r.ip_accounting.get_mut("nvstx.slice").unwrap().delta =

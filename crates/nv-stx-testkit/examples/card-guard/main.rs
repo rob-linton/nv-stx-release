@@ -341,6 +341,18 @@ fn run(def: &RunDefinition, env: &Env, hb: Box<dyn BufRead + Send>) -> GuardResu
         ip_accounting: BTreeMap::new(),
     };
     let finish = |mut r: GuardResult, end: EndReason, d: f64| {
+        // SEAM-19 INV-DEP-67: a run that ends before the workload ran still answers for every listed unit, with a
+        // `not-run` window, so the runner can tell this NoData or harness end from a guard that lost a window.
+        if r.ip_accounting.is_empty() {
+            let not_run = || guard::IpSample::Unavailable {
+                reason: "not-run".into(),
+            };
+            r.ip_accounting = def
+                .ip_accounting_units
+                .iter()
+                .map(|u| (u.clone(), guard::ip_window(not_run(), not_run())))
+                .collect();
+        }
         r.labels = GuardResult::labels_for(&end, &r.throttle_signals);
         r.end = end;
         r.duration_s = d;
@@ -1346,6 +1358,40 @@ mod tests {
         let r = run(&fx.def(&["true"], 30), &fx.env(), hb());
         assert!(r.ip_accounting.is_empty());
         assert!(!serde_json::to_string(&r).unwrap().contains("ip_accounting"));
+    }
+
+    /// SEAM-19 INV-DEP-67: a guard that aborts before the workload still answers for every listed unit, with a
+    /// `not-run` window, so the runner keeps the abort's NoData instead of reporting a lost window as a harness failure.
+    #[test]
+    fn a_pre_workload_abort_reports_not_run_windows() {
+        let fx = Fx::new("ip-abort", 96_000);
+        let mut env = fx.env();
+        env.nvme_loop = fx.script("smart-fails", "exit 1");
+        let marker = fx.dir.join("ran");
+        let mut d = fx.def(&["touch", marker.to_str().unwrap()], 30);
+        d.ip_accounting_units = vec!["nvstx.slice".into()];
+        let r = run(&d, &env, hb());
+        assert_eq!(
+            r.end,
+            EndReason::Aborted {
+                trigger: "source-unreadable".into(),
+                source: "nvme-smart-log".into()
+            },
+            "{r:?}"
+        );
+        assert!(!marker.exists(), "the workload ran");
+        let w = &r.ip_accounting["nvstx.slice"];
+        let not_run = guard::IpSample::Unavailable {
+            reason: "not-run".into(),
+        };
+        assert_eq!((&w.start, &w.end), (&not_run, &not_run), "{w:?}");
+        assert_eq!(
+            w.delta,
+            guard::IpDelta::Unavailable {
+                reason: "start:not-run".into()
+            }
+        );
+        assert!(guard::ip_window_errors("nvstx.slice", w).is_empty());
     }
 
     #[test]
