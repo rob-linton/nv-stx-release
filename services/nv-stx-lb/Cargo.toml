@@ -88,8 +88,9 @@ rustix = { workspace = true, optional = true, features = ["fs", "process", "net"
 # WP-D0-16 P5-3c-2, `bed-file-identity` only: the storage session (SEAM-08 §3.6 over SEAM-09's SEQPACKET helper). tokio
 # is the only async runtime (SEAM-01 §3.13; already in the graph through nv-stx-runtime): `rt` for the blocking pool
 # (connect, send), `sync` for the reader thread's channel, `time` for the start budget and the liveness tick, `macros`
-# for `select!`. prost encodes the HELLO (OD-RPC-01 (a)); aws-lc-rs `SystemRandom` draws the nonce and the
-# `InstanceId`. All three [library], already in the graph (nv-stx-rpc, nv-stx-runtime, nv-stx-identity); no provider
+# for `select!`. prost encodes the HELLO (OD-RPC-01 (a)); aws-lc-rs `SystemRandom` draws the nonce, the `InstanceId`
+# and (P5-3d-0) the `IdEntropy` of each response's minted `RequestId` (`nv_stx_kernel::ids::mint::<Lb, RequestKind>`,
+# SEAM-01 0.53). All three [library], already in the graph (nv-stx-rpc, nv-stx-runtime, nv-stx-identity); no provider
 # crate.
 tokio = { workspace = true, optional = true, features = ["rt", "sync", "time", "macros", "net", "io-util"] }
 prost = { workspace = true, optional = true }
