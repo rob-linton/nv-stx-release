@@ -499,8 +499,9 @@ mod tests {
                 include_str!("../../../schemas/errors/fixtures/io/codes.v1.json"),
                 "IO_",
                 0x05,
-                // the nine registered SEAM-05 §6 rows (SEAM-20 0.21); `positions` keys start with 0x and are skipped
-                9,
+                // the ten registered SEAM-05 §6 rows (nine since SEAM-20 0.21, IO_NOT_RELEASED since SEAM-05 0.5);
+                // `positions` keys start with 0x and are skipped
+                10,
             ),
         ] {
             let mut seen = 0;
