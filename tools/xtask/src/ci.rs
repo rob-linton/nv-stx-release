@@ -17,6 +17,11 @@ pub struct Opts {
     pub base: Option<String>,
 }
 
+/// The arguments of ci's advisory-database fetch: cargo-deny's locked fetch of the databases deny.toml names.
+fn deny_fetch_args() -> [&'static str; 4] {
+    ["deny", "--locked", "fetch", "db"]
+}
+
 fn cargo(root: &Path, args: &[&str], jobs: &Option<String>) -> Command {
     let mut c = Command::new("cargo");
     c.current_dir(root).args(args);
@@ -154,6 +159,17 @@ pub fn run(root: &Path, o: &Opts) -> Result<bool> {
     step("check-layers", crate::layers::run(root)?);
     step("check-seams", crate::seams::run(root, false)?);
     step("check-unsafe", crate::unsafe_check::run(root)?);
+    // SEAM-01 INV-WS-28: the one locked fetch of the advisory database, before check-deps reads it (§3.14): on a fresh
+    // builder check-deps otherwise finds no database, and on a warm one a stale one. A failed fetch fails the run.
+    // The name keeps the `cargo deny` prefix, so the network-off aarch64 leg records it NO DATA (offcard_build.py).
+    step(
+        "cargo deny fetch (advisory database)",
+        run_status(
+            Command::new("cargo")
+                .current_dir(root)
+                .args(deny_fetch_args()),
+        )?,
+    );
     step(
         "check-deps",
         crate::deps::run(
@@ -300,6 +316,31 @@ mod tests {
         assert!(!test.iter().any(|x| x == "--all-targets"));
         // An empty list selects nothing (the step itself is skipped as passing, as the lint step is).
         assert!(selected(&feature_step_args(FeatureStep::Test, &[])).is_empty());
+    }
+
+    /// CT-WS-46 (SEAM-01 §3.14): ci fetches the advisory database before check-deps reads it, under a step name the
+    /// aarch64 runner records NO DATA when its network is off (`CI_NETWORK_STEP_PREFIX`). Reads this file's own source
+    /// above `#[cfg(test)]`, so the test's own literals never match.
+    #[test]
+    fn ct_ws_46_ci_fetches_the_advisory_db_before_check_deps() {
+        let src = include_str!("ci.rs");
+        let body = src.split("#[cfg(test)]").next().unwrap_or("");
+        let step_at = |name: &str| {
+            let call = format!("step(\n        \"{name}\",");
+            body.find(&call)
+                .unwrap_or_else(|| panic!("no step call {call:?} in ci.rs"))
+        };
+        let fetch = step_at("cargo deny fetch (advisory database)");
+        let deps = step_at("check-deps");
+        let deny = step_at("cargo deny");
+        assert!(fetch < deps, "the fetch must run before check-deps");
+        assert!(
+            deps < deny,
+            "check-deps still precedes the cargo deny check"
+        );
+        assert!("cargo deny fetch (advisory database)".starts_with("cargo deny"));
+        // PRESERVE: the fetch is cargo-deny's locked fetch of the databases, nothing wider
+        assert_eq!(deny_fetch_args(), ["deny", "--locked", "fetch", "db"]);
     }
 
     /// CT-WS-47 (SEAM-01 0.26), the preserved half: the default-feature workspace test step is unchanged.
