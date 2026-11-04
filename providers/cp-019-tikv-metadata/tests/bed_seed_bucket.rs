@@ -62,15 +62,10 @@ fn principal() -> PrincipalId {
 /// Writes `scope`'s credential through the credential seed's own transaction, as `bed-seed-credential` does on the
 /// bed, and commits it: the namespace then exists, with its NsPolicy stripes.
 fn seed_namespace(store: &mut Stored, scope: NamespaceScope, tag: char) {
-    seed_namespace_s(store, scope, tag, PolicyStripes::BED_DEFAULT);
-}
-
-/// [`seed_namespace`] with the namespace's `S`.
-fn seed_namespace_s(store: &mut Stored, scope: NamespaceScope, tag: char, s: PolicyStripes) {
     let rec = support::credential(scope, principal(), [0x74; 16], tag);
     let mut t = MemTxn::new(store);
     assert_eq!(
-        block_on(seed_credential_in(&mut t, &rec, s)).unwrap(),
+        block_on(seed_credential_in(&mut t, &rec, PolicyStripes::BED_DEFAULT)).unwrap(),
         NamespaceStripes::Written,
         "harness: the namespace seed"
     );
@@ -577,12 +572,21 @@ fn deny_a_namespace_with_a_mix_of_present_and_absent_stripes_gets_no_bucket() {
 }
 
 #[test]
-fn preserve_a_namespace_of_s_4_gets_buckets_of_4_stripes_and_never_16() {
+fn deny_a_namespace_of_4_stripes_gets_no_bucket_and_a_seeded_one_gets_16() {
+    // S is 16 at load (R-3): a namespace stored with stripes 0..4 is malformed state for the bucket seed
     let sc = scope();
     let mut store = Stored::new();
-    seed_namespace_s(&mut store, sc, 'C', PolicyStripes::new(4).unwrap());
+    plant_ns(&mut store, &sc, &[0, 1, 2, 3]);
     let before = store.clone();
-    let seed = bucket_seed(sc, principal(), 0xA2, 4);
+    let (got, inserts) = bucket_in(&mut store, &bucket_seed(sc, principal(), 0xA3, 16));
+    assert_eq!(got, Err(nv_stx_errors::md::MD_VALUE_MALFORMED));
+    assert!(inserts.is_empty());
+    assert_eq!(store, before);
+    // PRESERVE pair: a namespace the credential seed wrote gets a bucket of exactly 16 stripes
+    let mut store = Stored::new();
+    seed_namespace(&mut store, sc, 'C');
+    let before = store.clone();
+    let seed = bucket_seed(sc, principal(), 0xA2, 16);
     let (got, _) = bucket_in(&mut store, &seed);
     assert_eq!(got, Ok(BucketSeedOutcome::Written));
     let stripes: Vec<Vec<u8>> = store
@@ -590,17 +594,7 @@ fn preserve_a_namespace_of_s_4_gets_buckets_of_4_stripes_and_never_16() {
         .filter(|k| !before.contains_key(*k) && key_header(k).family == 0x05)
         .cloned()
         .collect();
-    assert_eq!(
-        stripes,
-        bucket_stripe_keys(&sc, seed.bucket, 4),
-        "the bucket's S is the namespace's 4"
-    );
-    // DENY: a bucket seed at the default 16 into this namespace of 4 refuses and writes nothing
-    let before = store.clone();
-    let (got, inserts) = bucket_in(&mut store, &bucket_seed(sc, principal(), 0xA3, 16));
-    assert_eq!(got, Err(nv_stx_errors::md::MD_VALUE_MALFORMED));
-    assert!(inserts.is_empty());
-    assert_eq!(store, before);
+    assert_eq!(stripes, bucket_stripe_keys(&sc, seed.bucket, 16));
 }
 
 #[test]

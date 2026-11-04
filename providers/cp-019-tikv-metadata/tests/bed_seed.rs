@@ -607,14 +607,29 @@ fn plant(store: &mut support::Stored, scope: &NamespaceScope, keys: &[Vec<u8>], 
 fn the_bed_default_s_is_16_and_s_is_bounded_by_the_stripe_key_space() {
     // the seam's default (SEAM-03 §3.6 NamespaceDescriptor `policy_stripes`: "default 16"), spelled as the literal
     assert_eq!(bed_source::PolicyStripes::BED_DEFAULT.get(), 16);
-    // 1..=16: the adapter refuses a stripe index at or above 16 (OD-MD-07), so a larger S could never be read
+    // the adapter refuses a stripe index at or above 16 (OD-MD-07), so a larger S could never be read
     assert!(bed_source::PolicyStripes::new(0).is_none());
     assert!(bed_source::PolicyStripes::new(17).is_none());
-    assert_eq!(bed_source::PolicyStripes::new(1).map(|x| x.get()), Some(1));
-    assert_eq!(
-        bed_source::PolicyStripes::new(16).map(|x| x.get()),
-        Some(16)
-    );
+}
+
+#[test]
+fn deny_s_8_and_s_32_are_refused_at_load() {
+    // the product's stripe selection (nv-stx-metadata `stripe_from_digest`) is `mod 16`, so until it takes S a
+    // namespace of any other S would guard publications on stripes it does not have (nv-stx's Q9 ruling R-3)
+    for n in [8u16, 32, 1, 4, 15] {
+        assert!(bed_source::PolicyStripes::new(n).is_none(), "S = {n}");
+    }
+}
+
+#[test]
+fn preserve_s_16_loads_and_is_the_product_stripe_count() {
+    let sixteen = bed_source::PolicyStripes::new(16).expect("S = 16 loads");
+    assert_eq!(sixteen, bed_source::PolicyStripes::BED_DEFAULT);
+    assert_eq!(sixteen.get(), 16);
+    // the product's modulus, observed through its own function: the largest digest prefix lands on stripe 15
+    let top = nv_stx_metadata::authority::stripe_from_digest(&[0xFF; 32]);
+    assert_eq!(top, 0xFFFF % 16);
+    assert_eq!(top + 1, sixteen.get());
 }
 
 #[test]
@@ -739,42 +754,17 @@ fn deny_a_namespace_whose_stripes_carry_two_generations_writes_nothing() {
 }
 
 #[test]
-fn preserve_a_namespace_of_s_4_gets_exactly_its_4_stripes_and_s_stays_fixed() {
+fn deny_a_namespace_holding_only_stripes_0_to_4_is_refused_at_s_16() {
+    // S cannot be anything but 16 at load (R-3), so a namespace stored with 4 stripes is malformed state for the seed
     let scope = test_scope(0x6F);
     let p = PrincipalId::from_bytes([0x70; 16]).unwrap();
     let mut store = support::Stored::new();
-    let rec = support::credential(scope, p, [0x71; 16], 'I');
-    let (got, _) = seed_in(&mut store, &rec, 4);
-    assert_eq!(got, Ok(bed_source::NamespaceStripes::Written));
-    let [(k08, _), (k45, _)] =
-        nv_stx_cp_019_tikv_metadata::record_value::credential_rows(&rec).unwrap();
-    let four = ns_stripe_keys_n(&scope, 4);
-    let mut want: Vec<&Vec<u8>> = four.iter().chain([&k08, &k45]).collect();
-    want.sort();
-    assert_eq!(
-        store.keys().collect::<Vec<_>>(),
-        want,
-        "exactly stripes 0..4 and the pair"
-    );
-    // PRESERVE: a rerun at the same S keeps the four
-    let rec2 = support::credential(scope, p, [0x72; 16], 'J');
-    let (got, _) = seed_in(&mut store, &rec2, 4);
-    assert_eq!(got, Ok(bed_source::NamespaceStripes::Kept));
-    // DENY: S is fixed at creation; a seed at the default 16 sees four of sixteen and refuses, writing nothing
+    plant(&mut store, &scope, &ns_stripe_keys_n(&scope, 4), 1);
     let before = store.clone();
-    let rec3 = support::credential(scope, p, [0x73; 16], 'K');
-    let (got, inserts) = seed_in(&mut store, &rec3, 16);
+    let rec = support::credential(scope, p, [0x73; 16], 'K');
+    let (got, inserts) = seed_in(&mut store, &rec, 16);
     assert_eq!(got, Err(nv_stx_errors::md::MD_VALUE_MALFORMED));
     assert!(inserts.is_empty());
-    assert_eq!(store, before);
-    // DENY: and a namespace of 16 seeded at S = 4 holds stripes beyond its S
-    let wide = test_scope(0x74);
-    let mut store = support::Stored::new();
-    plant(&mut store, &wide, &ns_stripe_keys(&wide), 1);
-    let before = store.clone();
-    let rec4 = support::credential(wide, p, [0x75; 16], 'L');
-    let (got, _) = seed_in(&mut store, &rec4, 4);
-    assert_eq!(got, Err(nv_stx_errors::md::MD_VALUE_MALFORMED));
     assert_eq!(store, before);
 }
 
