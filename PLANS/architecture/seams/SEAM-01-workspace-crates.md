@@ -736,9 +736,11 @@ into every crate of a kernel graph and a macro defined anywhere can be invoked f
     543cdfe1).**
     - The constructor patterns read a turbofish on the type (`Ty::<>::ctor`), and a qualified path with parentheses or a
       leading `::` (`<(path::Ty)>::ctor`, `<::path::Ty>::ctor`). Kernel-only types get this too.
-    - A distinctive `[mint.dev-only]` constructor name (every one but `new`, today `for_test`) is refused on any
-      receiver in product code, in a package that owns no row with that name. Product code means a file that is not a
-      dev target or a test-only file, and code outside `#[cfg(test)]`.
+    - A distinctive `[mint.dev-only]` constructor name (every one but `new`: today `for_test` and `bed_probe_root`) is
+      refused on any receiver in product code. An owner of a row with that name is exempt only for a receiver that
+      names one of its own types or `Self` (CP-019 may call `LbAdapterFixture::for_test`, never
+      `<<I as IntoIterator>::Item>::for_test`). Product code means a file that is not a dev target or a test-only file,
+      and code outside `#[cfg(test)]`. Generic arguments on the type (`<Ty<>>::ctor`) are read by the typed patterns.
       - No package may call such a constructor in product code, so the receiver need not be read. An associated-type
         route (`<<Option<Ty> as IntoIterator>::Item>::for_test`, `<T::Item>::for_test`) is refused with every other
         spelling.
@@ -747,6 +749,10 @@ into every crate of a kernel graph and a macro defined anywhere can be invoked f
         stated limit there, which the `&MintToken` parameter (CT-WS-62) closes structurally.
     - `use …::Ty::{self as X}` is a rename.
     - Alias, `macro_rules!` and macro-invocation names may be non-ASCII (`type Ä = …;`), as rustc accepts.
+  - **Recorded, and closed elsewhere.** The `TypedId::generate` routes' `use … as` rename check reads ASCII names
+    only, so `use …::CommitId as ÄStore;` followed by `ÄStore::generate(e)` passes it. That is on main before 0.62
+    (/check-security MED-1 on 251c0683). The `&MintToken` parameter of 0.66 closes it structurally, with no name
+    involved.
   - **What the scans still cannot read: no source text names the type.**
     - The output of a procedural macro or a build script.
     - An identifier assembled from pieces by the `paste` crate when the pieces never meet in an alias. `paste` is not in
