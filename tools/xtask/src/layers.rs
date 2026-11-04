@@ -1382,7 +1382,7 @@ fn in_ranges(code: u32, ranges: &[String]) -> bool {
 fn renames_by_use_or_type(code: &str, name: &str) -> bool {
     let in_use =
         Regex::new(&format!(r"\buse\b[^;]*\b{name}\s+as\b")).is_ok_and(|re| re.is_match(code));
-    // SEAM-01 INV-WS-40 (0.62, /check-security MED-2 on #614): the alias half reads every alias with its brackets
+    // SEAM-01 INV-WS-40: (0.62, /check-security MED-2 on #614) the alias half reads every alias with its brackets
     in_use || aliases_name(code, name)
 }
 
@@ -2666,7 +2666,7 @@ fn generate_routes(code: &str, kinds: &KindNames) -> Vec<(usize, GenRoute)> {
                         "{last}::generate, and {last} is not in the DM registry (schemas/records/dm/id-kinds.v1.json)"
                     ))
                 } else if aliases.iter().any(|a| a.name == last && a.path.is_none()) {
-                    // SEAM-01 INV-WS-40 (0.62, /check-security MED-2 on #614): a local alias whose right-hand side the
+                    // SEAM-01 INV-WS-40: (0.62, /check-security MED-2 on #614) a local alias whose right-hand side the
                     // scan cannot read as a path names a type it cannot see, so its `::generate` is refused, fail closed
                     GenRoute::Refused(format!(
                         "{last}::generate on a local type alias the scan cannot resolve to a path"
@@ -2751,7 +2751,7 @@ fn generate_routes(code: &str, kinds: &KindNames) -> Vec<(usize, GenRoute)> {
             }
         }
     }
-    // SEAM-01 INV-WS-40 (0.62, /check-security MED-2 on #614): every alias read with its brackets ([`type_aliases`]):
+    // SEAM-01 INV-WS-40: (0.62, /check-security MED-2 on #614) every alias read with its brackets ([`type_aliases`]):
     // generics with a nested `>`, a leading `where` clause and redundant parentheses no longer hide its target
     for a in &aliases {
         if let Some(h) = a.path.as_ref().and_then(|p| p.last())
@@ -3818,7 +3818,7 @@ fn scan_code(src: &str) -> String {
 
 /// Whether `code` renames `ty` (`Ty as X`, `type X = Ty`): a renamed path escapes a name scan.
 fn renames(code: &str, ty: &str) -> bool {
-    // SEAM-01 INV-WS-40 (0.62, /check-security MED-2 on #614): aliases are read with their brackets ([`type_aliases`])
+    // SEAM-01 INV-WS-40: (0.62, /check-security MED-2 on #614) aliases are read with their brackets ([`type_aliases`])
     Regex::new(&format!(r"\b{ty}\s+as\b")).is_ok_and(|re| re.is_match(code))
         || aliases_name(code, ty)
 }
