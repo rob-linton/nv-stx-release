@@ -371,8 +371,8 @@ Sub-message layouts (field numbers as in the `.proto`; every message keeps its u
 
 Field 2 `event_id` is an `AuditEventId` (SEAM-02 0x00A3). Its issuer for J1 events is nv-stx-agent, which needs a
 SEAM-01 `[mint.kinds]` row for 0x00A3 (requested, §13). Since SEAM-01 0.66 / SEAM-02 0.32 that row is issuer policy,
-not a grant (only the kernel holds `mint-ids`), and the agent draws 0x00A3 through the kernel funnel `issued_by!`
-(SEAM-01 D4). Field 10 `action` for `mgt.*` events is the MGT operation
+not a grant (only the kernel holds `mint-ids`), and the agent is to draw 0x00A3 through the kernel funnel
+`issued_by!` once SEAM-01 0.67 (D4) lands; no product code draws it today. Field 10 `action` for `mgt.*` events is the MGT operation
 code of the route registry (SEAM-17 §3.23), whose numbering SEAM-17 owns (requested, §13). [ARCH] Audit stores no keys or plaintext payloads (MVP §16 L1095). [ARCH] Outbox
 events use CloudEvents serialization with stable scoped identifiers (CPD §3 L97; COV §4 L101), and product
 ACL/delete/retention events keep the versioned nv-stx event schema where standard S3 notifications cannot

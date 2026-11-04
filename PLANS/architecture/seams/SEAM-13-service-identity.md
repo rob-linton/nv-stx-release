@@ -528,8 +528,10 @@ replaces it.
    in the key store, and only on a journal with no floors. Before 0.26 this was a later slice.
 6. Typing the bytes as SEAM-02 `NodeId` happens in nv-stx-agent. SEAM-02 §3.2 names nv-stx-agent as the issuer of
    kind 0x0010. Since SEAM-01 0.66 (SEAM-02 0.32) `TypedId::generate` takes the kernel's `&MintToken` and only the
-   kernel holds `mint-ids`, so the agent draws `NodeId` through the kernel funnel `issued_by!` (SEAM-01's D4 item,
-   next after 0.66), never through a grant of its own (§13 item 5).
+   kernel holds `mint-ids`; the agent is to draw `NodeId` through the kernel funnel `issued_by!` once SEAM-01 0.67
+   (D4, next after 0.66) lands, never through a grant of its own (§13 item 5). Until then `node::activate` draws the
+   16 bytes (step 5) and the agent wraps them with `TypedId::from_bytes`: a draw outside the seal, owed to D4 (SEAM-02
+   §3.13).
 
 [ARCH] The built-in supervisor provides HTTPS management, bootstrap/node-admin authentication and TLS with zero
 plugins (MKT L27; ADMIN §1.1 L21); restricted node administration is bootstrapped through the built-in
@@ -2821,7 +2823,8 @@ A change to this seam updates, in the same change set:
    SEAM-02 declares `ClaimClass` in `nv-stx-types` and adds `ServiceRole::Frontend`; SEAM-19 adds host-journal
    record `0x8013 IdentityFloors` and hosts `NodeMode` in `nv-stx-config` (both answered: the registry row, and
    SEAM-19 0.31 `devmode::NodeMode`); SEAM-01 lets nv-stx-agent draw kind 0x0010 `NodeId`, matching SEAM-02 §3.2's
-   issuer column (§3.5, 0.14), since SEAM-01 0.66 through the kernel funnel (D4) rather than a `mint-ids` grant;
+   issuer column (§3.5, 0.14), since SEAM-01 0.66 not through a `mint-ids` grant but, once SEAM-01 0.67 (D4) lands,
+   through the kernel funnel (until then by `TypedId::from_bytes` over `node::activate`'s bytes, owed to D4);
    SEAM-12 renders the frontend readiness
    certificate and pins it by `frontends[].identity_ref`; SEAM-18 registers the `id.*` kinds and metrics marked "requested"
    in §3.24; SEAM-14 registers `mgmt:system.admission.evidence.read`; SEAM-16 carries `admission_result` in the

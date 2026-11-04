@@ -93,7 +93,9 @@ impl<K: IdKind> TypedId<K> {
     /// A fresh identifier from the caller's CSPRNG. The caller must hold the mint seal: `_seal` is a
     /// [`MintToken`](crate::MintToken), which only `nv-stx-types` and the kernel can construct
     /// (`nv_stx_mint_seal::token()`, SEAM-01 `[first-party] confined`). Only the kernel enables `mint-ids`
-    /// (SEAM-01 `[mint]`, 0.66); every other crate gets IDs from `nv-stx-kernel::ids::mint` (OD-DM-17).
+    /// (SEAM-01 `[mint]`, 0.66); every other crate gets kernel-issued IDs from `nv-stx-kernel::ids::mint` (OD-DM-17).
+    /// The seal covers this function only: fresh `NodeId` and `InstanceId` draws that still go through
+    /// `TypedId::from_bytes` are owed to SEAM-01 0.67, the kernel funnel (SEAM-02 §3.13).
     ///
     /// # Errors
     /// The entropy source's error, or `InvalidId` if it returned only zeros [`MAX_DRAWS`] times.
