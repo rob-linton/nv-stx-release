@@ -18,6 +18,14 @@ use crate::layering::{ConfigValue, KeyPath};
 /// The schema tag every bootstrap file names first.
 pub const SCHEMA: &str = "nv-stx.node-bootstrap.v1";
 
+/// Where the bootstrap file lives (SEAM-19 §3.9, §3.10). The agent and `nv-stxctl core enable` read it here; this
+/// crate only names the path and reads no file.
+pub const NODE_TOML: &str = "/etc/nv-stx/node.toml";
+
+/// The largest bootstrap file a reader accepts: the §3.10 example is under 2 KiB, so 64 KiB is generous and keeps a
+/// mistaken or hostile file from being read into memory.
+pub const MAX_BOOTSTRAP_BYTES: u64 = 64 << 10;
+
 /// Upper bound on `instance_id` and the topology tags (bytes).
 pub const MAX_TAG_BYTES: usize = 128;
 

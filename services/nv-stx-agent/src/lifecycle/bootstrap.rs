@@ -13,12 +13,8 @@ use nv_stx_package::{Sha256Bytes, sha256};
 
 use super::StartupError;
 
-/// Where the bootstrap file lives (SEAM-19 §3.10).
-pub(crate) const NODE_TOML: &str = "/etc/nv-stx/node.toml";
-
-/// The largest bootstrap file accepted: the §3.10 example is under 2 KiB, so 64 KiB is generous and keeps a mistaken
-/// or hostile file from being read into memory.
-pub(crate) const MAX_BOOTSTRAP_BYTES: u64 = 64 << 10;
+/// Where the bootstrap file lives and its size bound (SEAM-19 §3.10), shared with `nv-stxctl core enable`.
+pub(crate) use nv_stx_config::bootstrap::{MAX_BOOTSTRAP_BYTES, NODE_TOML};
 
 /// A loaded bootstrap file and the digest of its exact bytes.
 #[derive(Debug, Clone, PartialEq, Eq)]
