@@ -13,6 +13,8 @@
 //! - [`engine`]: the object engine's request surface and admission (X5-a): a request is bound to the kernel-minted
 //!   context's bucket before any record is written or read.
 //! - [`read`]: the read path's wiring, read → verify → decode → in-order emit per stream (SEAM-05 R5-R7, INV-IO-12).
+//! - [`get`]: the GET path over [`read`] (X5-c3): one metadata snapshot, the inline manifest, `read_record` per record
+//!   into kernel leases, the sealed record verifier, and the whole-object digest with the last chunk withheld.
 //!
 //! The CP-014 store and SEAM-03 commit functions plug into [`write`] and [`read`] in WP-D0-13 S2b-2.
 
@@ -21,6 +23,7 @@ pub mod digest;
 pub mod durable;
 pub mod engine;
 pub mod export;
+pub mod get;
 pub mod read;
 pub mod stage;
 pub mod write;
