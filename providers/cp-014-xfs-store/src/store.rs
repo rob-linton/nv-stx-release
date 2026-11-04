@@ -342,8 +342,9 @@ impl XfsStore {
     ///
     /// # Errors
     /// `PF_OWNERSHIP_MISMATCH` for a scope without READ, a locator of another pool or allocation, or a segment or
-    /// record of another owner or domain; `PF_LENGTH_OVERFLOW` for a range past the payload or a short buffer;
-    /// `PF_CHECKSUM_MISMATCH` (no byte of a failing block is returned); `PF_IO`.
+    /// record of another owner or domain; `PF_LENGTH_OVERFLOW` for a range past the payload, a short buffer, or (a
+    /// range read, SEAM-04 0.12) a covering window longer than `MAX_READ_WINDOW` or `buf`; `PF_CHECKSUM_MISMATCH` (no
+    /// byte of a failing block is returned); `PF_IO`.
     pub fn read_blocking<'b>(
         &self,
         scope: &StoreScope,
@@ -362,7 +363,29 @@ impl XfsStore {
         let mut scratch = ReadScratch::default();
         let rid = *req.record_id.as_bytes();
         let range = match req.range {
-            Some(r) => r,
+            Some(r) => {
+                // SEAM-04 INV-PF-50: a range read returns its covering block window, read straight into `buf`, and the
+                // window's CRCs from the record's table (0.12 §3.17 step 4)
+                let info = reader.read_window(
+                    &req.locator,
+                    &rid,
+                    r.start,
+                    r.len,
+                    buf,
+                    self.reg.as_ref(),
+                    &mut scratch,
+                )?;
+                let header = scratch.header().ok_or_else(mismatch)?.clone();
+                let n = usize::try_from(info.window.len)
+                    .map_err(|_| NvStxError::builder(pf::PF_LENGTH_OVERFLOW).build())?;
+                let (payload, _) = buf.split_at_mut(n);
+                return Ok(EncodedRecord {
+                    header,
+                    payload,
+                    verified: info.window,
+                    blocks: Some(info.blocks),
+                });
+            }
             None => {
                 // learn the stored length from a verified empty read of the prefix
                 reader.read_range(
@@ -396,10 +419,12 @@ impl XfsStore {
         )?;
         let header = scratch.header().ok_or_else(mismatch)?.clone();
         range.end_within(header.stored_length)?;
+        // a whole read: checked by the trailer and payload_crc32c, with no block table (0.12)
         Ok(EncodedRecord {
             header,
             payload,
             verified: range,
+            blocks: None,
         })
     }
 }
