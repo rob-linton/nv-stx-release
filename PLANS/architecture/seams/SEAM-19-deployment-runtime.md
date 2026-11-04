@@ -1598,8 +1598,9 @@ core-only release is published as one `.nvx` artifact whose payload is a Debian 
 `nv-stx-core_<version>_arm64.deb` **with no maintainer scripts**; users and directories are declared in
 `sysusers.d`/`tmpfiles.d` fragments under `/usr/lib/nv-stx/core/share/` and materialized by `nv-stx-helper prepare`
 at first enable (`systemd-sysusers <file>`, then `systemd-tmpfiles --create <file>`), never by the boot units, so an
-installed but never-enabled package creates no account and no directory (INV-DEP-01; #437 review, 0.24). Until
-`prepare` implements this (the helper's WP), enabling the agent from this package is not supported. The bootstrap tool
+installed but never-enabled package creates no account and no directory (INV-DEP-01; #437 review, 0.24). Since
+0.30 `prepare` implements this (§3.6 "`prepare` rules"); enabling the agent from this package is supported once the
+fsp01 qualification of `core enable` (WP-D0-04 task 4, §9 of its plan) has run. The bootstrap tool
 verifies the `.nvx` (§3.15) and then installs the extracted `.deb` from a local file with the OS package
 manager and no network sources. Other OS images are qualified per OS in M0.
 
