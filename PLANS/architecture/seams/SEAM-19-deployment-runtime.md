@@ -1244,7 +1244,9 @@ proposes it (OD-DEP-07).
 
 **Container `.nvx` v1** [PROPOSED] (OD-DEP-07 (a), closed in draft 0.4); the byte-level rules are normative in
 `schemas/formats/artifact-container.v1.md`, with golden fixtures in `schemas/formats/fixtures/artifact/` written by
-the independent reference `tools/fixture-ref/nvx.py`:
+the independent reference `tools/fixture-ref/nvx.py` (each `*.expect.json` file's `seam_version` is the SEAM-19
+version of the tree, a SEAM-01 derived region since SEAM-01 0.61: the stamp PR moves it with the catalogue, `nvx.py`
+writes the catalogue's value, and it is metadata beside the fixture, never in the `.nvx` bytes or their digest):
 
 | Property | Value |
 |---|---|
