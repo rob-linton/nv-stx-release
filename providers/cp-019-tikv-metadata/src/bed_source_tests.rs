@@ -552,6 +552,35 @@ fn b1_the_owner_rule_holds_in_every_environment() {
 }
 
 #[test]
+fn b1_a_root_owned_private_file_is_refused_by_owner() {
+    // A real root-owned 0600 regular file (an sshd host key), judged by our own mapped uid: refused for its owner. The
+    // rule reads metadata only, before any open, so the file's contents are never read. Where no such file exists, or
+    // this process is root, the pure table of `b1_the_owner_rule_holds_in_every_environment` (owner 0) carries it.
+    use std::os::unix::fs::MetadataExt;
+    let (me, _) = mapped_uids().unwrap();
+    let root_file = [
+        "/etc/ssh/ssh_host_ed25519_key",
+        "/etc/ssh/ssh_host_ecdsa_key",
+        "/etc/ssh/ssh_host_rsa_key",
+    ]
+    .into_iter()
+    .map(Path::new)
+    .find(|p| {
+        std::fs::symlink_metadata(p)
+            .is_ok_and(|m| m.file_type().is_file() && m.uid() == 0 && m.mode() & 0o077 == 0)
+    });
+    match root_file {
+        Some(p) if me != 0 => match read_private_file_with(p, 4096, mapped_uids) {
+            Err(BedSourceError::KeyFile { rule, .. }) => {
+                assert_eq!(rule, "must be owned by this process's uid", "{}", p.display());
+            }
+            other => panic!("a root-owned key was not refused for its owner: {other:?}"),
+        },
+        _ => eprintln!("b1 root-owned case: no root-owned 0600 host key here, or running as root; the pure table holds it"),
+    }
+}
+
+#[test]
 fn b1_the_process_view_of_ownership_is_fail_closed() {
     // The product's own view (`process_uids`): in a user namespace that does not map this uid (the aarch64 leg), the
     // files are refused because ownership cannot be established; a mapped process takes its own files
