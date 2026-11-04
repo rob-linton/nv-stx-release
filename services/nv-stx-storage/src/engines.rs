@@ -172,8 +172,8 @@ pub(crate) fn spawn_readiness_bridge(
     mut sources: Sources,
 ) -> (watch::Receiver<DataReady>, JoinHandle<()>) {
     let mut closed = [false; 2];
-    let first = compute(role, &mut sources, closed);
-    log_change(&first);
+    let (first, labelled) = compute(role, &mut sources, closed);
+    log_change(&first, &labelled);
     let (tx, rx) = watch::channel(first);
     let task = tokio::spawn(async move {
         loop {
@@ -190,12 +190,12 @@ pub(crate) fn spawn_readiness_bridge(
                 }
                 () = tx.closed() => return,
             }
-            let now = compute(role, &mut sources, closed);
+            let (now, labelled) = compute(role, &mut sources, closed);
             tx.send_if_modified(|current| {
                 if *current == now {
                     return false;
                 }
-                log_change(&now);
+                log_change(&now, &labelled);
                 *current = now;
                 true
             });
@@ -211,24 +211,48 @@ async fn changed(rx: &mut Option<watch::Receiver<Health>>) -> Result<(), watch::
     }
 }
 
-fn compute(role: RoleFacts, sources: &mut Sources, closed: [bool; 2]) -> DataReady {
-    let mut paths = Vec::with_capacity(2);
-    for (rx, gone) in [
-        (&mut sources.read, closed[0]),
-        (&mut sources.write, closed[1]),
+/// Each hosted path's state, labelled by its engine (`read`, `write`), for the change log.
+type Labelled = Vec<(&'static str, PathState)>;
+
+fn compute(role: RoleFacts, sources: &mut Sources, closed: [bool; 2]) -> (DataReady, Labelled) {
+    let mut labelled = Vec::with_capacity(2);
+    for (label, rx, gone) in [
+        ("read", &mut sources.read, closed[0]),
+        ("write", &mut sources.write, closed[1]),
     ] {
         if let Some(rx) = rx {
-            paths.push(if gone {
-                PathState::Closed
-            } else {
-                PathState::Health(*rx.borrow_and_update())
-            });
+            labelled.push((
+                label,
+                if gone {
+                    PathState::Closed
+                } else {
+                    PathState::Health(*rx.borrow_and_update())
+                },
+            ));
         }
     }
-    data_ready(role, &paths)
+    let paths: Vec<PathState> = labelled.iter().map(|(_, s)| *s).collect();
+    (data_ready(role, &paths), labelled)
 }
 
-fn log_change(now: &DataReady) {
+/// The per-path detail of a change, `read=…; write=…`: each hosted path with its stage and reason when not ready
+/// (`Health`'s own `Debug`: stage names and counters only, no tenant data), or `none` when no engine is hosted.
+fn path_detail(labelled: &[(&'static str, PathState)]) -> String {
+    if labelled.is_empty() {
+        return "none".to_owned();
+    }
+    labelled
+        .iter()
+        .map(|(label, state)| match state {
+            PathState::Health(Health::Ready) => format!("{label}=ready"),
+            PathState::Health(h) => format!("{label}={h:?}"),
+            PathState::Closed => format!("{label}=closed"),
+        })
+        .collect::<Vec<_>>()
+        .join("; ")
+}
+
+fn log_change(now: &DataReady, labelled: &[(&'static str, PathState)]) {
     let reasons = match now {
         DataReady::NotReady { reasons } => reasons
             .iter()
@@ -241,6 +265,7 @@ fn log_change(now: &DataReady) {
     tracing::info!(
         data_ready = now.name(),
         reasons = %reasons,
+        paths = %path_detail(labelled),
         "storage: data readiness (SEAM-19 §3.11; held in this process until the supervisor channel)"
     );
 }
@@ -584,6 +609,27 @@ mod tests {
         assert_eq!(t, "base; data=not_ready (pools_not_open)");
         assert!(t.len() < nv_stx_runtime::notify::MAX_STATUS_BYTES);
         assert_eq!(status_text("base", &DataReady::Ready), "base; data=ready");
+    }
+
+    /// The change log names each path and, when it is not ready, its stage and reason (the aggregate `ReasonCode`
+    /// carries neither, SEAM-19 0.37); a ready path reads `ready`, and no hosted engine reads `none`.
+    #[test]
+    fn the_change_log_names_each_path_and_its_stage() {
+        let d = path_detail(&[
+            ("read", PathState::Health(CAPPED)),
+            ("write", PathState::Closed),
+        ]);
+        assert!(d.starts_with("read="), "{d}");
+        assert!(
+            d.contains("Verify") && d.contains("RespawnCapReached"),
+            "{d}"
+        );
+        assert!(d.ends_with("; write=closed"), "{d}");
+        assert_eq!(
+            path_detail(&[("read", PathState::Health(Health::Ready))]),
+            "read=ready"
+        );
+        assert_eq!(path_detail(&[]), "none");
     }
 
     fn stderr(o: &Output) -> String {
