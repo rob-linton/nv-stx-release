@@ -2194,6 +2194,7 @@ dependencies = [
  "aws-lc-rs",
  "nv-stx-auth",
  "nv-stx-errors",
+ "nv-stx-format",
  "nv-stx-identity",
  "nv-stx-metadata",
  "nv-stx-types",

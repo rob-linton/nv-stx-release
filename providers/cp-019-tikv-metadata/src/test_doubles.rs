@@ -20,8 +20,8 @@
 // SEAM-03 INV-MD-61 OD-MD-29: every stand-in here leaves when its owner's record or API lands
 
 use crate::lb_adapter::{
-    EndpointDirectory, GuardStandIns, NamespaceAuthorityStandIn, PolicySnapshot, PolicyStateStore,
-    ServiceAssignments,
+    EndpointDirectory, GuardStandIns, HolderDirectory, NamespaceAuthorityStandIn, PolicySnapshot,
+    PolicyStateStore, ServiceAssignments,
 };
 use crate::token_seal::{RingKey, RingKeyState, TokenRootRing};
 use aws_lc_rs::rand::SystemRandom;
@@ -36,6 +36,7 @@ use nv_stx_auth::s3cred::{
 use nv_stx_metadata::authority::MdError;
 use nv_stx_types::generation::{CredentialGeneration, EndpointGeneration};
 use nv_stx_types::id::{ClusterId, CredentialId, EndpointId, NodeId, PrincipalId};
+use nv_stx_types::topology::InstanceRef;
 use nv_stx_types::{NamespaceScope, ServiceInstanceRef};
 use std::collections::BTreeMap;
 use zeroize::Zeroizing;
@@ -86,6 +87,8 @@ pub struct FixtureParts {
     pub token_root_active: Option<u32>,
     /// The cluster's `authority_id` for the tokens CP-019 seals (SEAM-03 0.19, OD-MD-29).
     pub cluster: ClusterId,
+    /// `(node, instance)`: the `ResolveRead` holder stand-in (SEAM-03 0.22, OD-MD-29; a node listed twice is refused).
+    pub holders: Vec<(NodeId, InstanceRef)>,
 }
 
 /// The skeleton's endpoint directory, assignments, credential records, mirror generations, ring key and clock (see the
@@ -101,6 +104,7 @@ pub struct LbAdapterFixture {
     token_root: Vec<(u32, RingKeyState, u64, Zeroizing<[u8; 32]>)>,
     token_root_active: Option<u32>,
     cluster: ClusterId,
+    holders: Vec<(NodeId, InstanceRef)>,
     opener: RingSecretOpener,
     now_ms: u64,
 }
@@ -168,6 +172,15 @@ impl LbAdapterFixture {
         {
             return Err(AuthError::InvalidInput);
         }
+        // one instance per node: two would make the candidates depend on list order
+        let nodes = &parts.holders;
+        if nodes
+            .iter()
+            .enumerate()
+            .any(|(i, (n, _))| nodes.iter().take(i).any(|(e, _)| e == n))
+        {
+            return Err(AuthError::InvalidInput);
+        }
         // one member per key ID, and the active ID names a member: a ring the sealer could misread is refused here
         let ring = &parts.token_root;
         if ring
@@ -191,6 +204,7 @@ impl LbAdapterFixture {
             token_root: parts.token_root,
             token_root_active: parts.token_root_active,
             cluster: parts.cluster,
+            holders: parts.holders,
             opener: RingSecretOpener::new([(RING_KEY_ID, parts.ring_key)])?,
             now_ms: parts.now_ms,
         })
@@ -359,6 +373,16 @@ impl TokenRootRing for &LbAdapterFixture {
     }
     fn active(&self) -> Option<u32> {
         self.token_root_active
+    }
+}
+
+// SEAM-03 INV-MD-33 OD-MD-29: the ResolveRead holder stand-in of the skeleton (SEAM-11 records replace it)
+impl HolderDirectory for &LbAdapterFixture {
+    fn instance_of(&self, node: &NodeId) -> Option<InstanceRef> {
+        self.holders
+            .iter()
+            .find(|(n, _)| n == node)
+            .map(|(_, i)| *i)
     }
 }
 

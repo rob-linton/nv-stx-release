@@ -66,7 +66,8 @@ use std::os::unix::fs::MetadataExt;
 use std::path::{Path, PathBuf};
 
 use crate::lb_adapter::{
-    EndpointDirectory, GuardStandIns, NamespaceAuthorityStandIn, ServiceAssignments,
+    EndpointDirectory, GuardStandIns, HolderDirectory, NamespaceAuthorityStandIn,
+    ServiceAssignments,
 };
 use crate::token_seal::{RingKey, RingKeyState, TokenRootRing};
 use core::num::{NonZeroU16, NonZeroU64};
@@ -77,13 +78,15 @@ use nv_stx_identity::evidence::IdCode;
 use nv_stx_identity::names::{VerifiedLeaf, require_dev};
 use nv_stx_metadata::lb_adapter::ReadAudit;
 use nv_stx_types::generation::{
-    EndpointGeneration, NamespaceEpoch, ProfileVersion, ProviderProfileGeneration,
+    EndpointGeneration, InstanceGeneration, NamespaceEpoch, ProfileVersion,
+    ProviderProfileGeneration,
 };
 use nv_stx_types::id::{
-    ClusterId, CredentialId, EndpointId, NamespaceId, NamespaceProfileId, NodeId, PrincipalId,
-    TenantId,
+    ClusterId, CredentialId, EndpointId, InstanceId, NamespaceId, NamespaceProfileId, NodeId,
+    PrincipalId, TenantId,
 };
 use nv_stx_types::profile::TrustClass;
+use nv_stx_types::topology::InstanceRef;
 use nv_stx_types::{Cbe, NamespaceScope, ProviderRef, Selection, ServiceInstanceRef};
 use serde::Deserialize;
 use zeroize::Zeroizing;
@@ -204,6 +207,16 @@ struct File {
     token_root_active: Option<u32>,
     #[serde(default)]
     s3_credential_seal: Vec<SealRow>,
+    #[serde(default)]
+    holders: Vec<HolderRow>,
+}
+
+#[derive(Deserialize)]
+#[serde(deny_unknown_fields)]
+struct HolderRow {
+    node: String,
+    instance: String,
+    instance_generation: u64,
 }
 
 #[derive(Deserialize)]
@@ -312,6 +325,7 @@ pub struct BedConfigSource {
     token_root_active: Option<u32>,
     seal: RingSecretOpener,
     seal_key_ids: Vec<u32>,
+    holders: Vec<(NodeId, InstanceRef)>,
 }
 
 impl fmt::Debug for BedConfigSource {
@@ -838,6 +852,31 @@ impl BedConfigSource {
             .collect::<Result<Vec<_>, BedSourceError>>()?;
         let seal = RingSecretOpener::new(members)
             .map_err(|_| field("s3_credential_seal", "is not a usable ring"))?;
+        // (0.22) the ResolveRead holder map: node -> storage instance; optional (none gives zero candidates and the
+        // LB falls back), each node and each instance at most once
+        let holders = file
+            .holders
+            .iter()
+            .map(|r| {
+                Ok((
+                    parse_id::<NodeId>(&r.node, "holders[].node")?,
+                    InstanceRef {
+                        id: parse_id::<InstanceId>(&r.instance, "holders[].instance")?,
+                        generation: InstanceGeneration::new(
+                            generation(r.instance_generation, "holders[].instance_generation")?
+                                .get(),
+                        )
+                        .ok_or_else(|| field("holders[].instance_generation", "is 0"))?,
+                    },
+                ))
+            })
+            .collect::<Result<Vec<_>, BedSourceError>>()?;
+        let hn: Vec<_> = holders.iter().map(|(n, _)| *n).collect();
+        // an instance is its id (the generation is only its fence): the same instance at two generations is listed twice
+        let hi: Vec<_> = holders.iter().map(|(_, i)| i.id).collect();
+        if duplicate(&hn) || duplicate(&hi) {
+            return Err(field("holders[]", "lists a node or an instance twice"));
+        }
         Ok(Self {
             trust_domain: domain.clone(),
             cluster,
@@ -848,6 +887,7 @@ impl BedConfigSource {
             token_root_active: file.token_root_active,
             seal,
             seal_key_ids,
+            holders,
         })
     }
 
@@ -931,6 +971,16 @@ impl TokenRootRing for BedConfigSource {
     }
     fn active(&self) -> Option<u32> {
         self.token_root_active
+    }
+}
+
+// SEAM-03 INV-MD-33 OD-MD-29: (0.22) the ResolveRead holder map of the bed; a hint, never authority
+impl HolderDirectory for BedConfigSource {
+    fn instance_of(&self, node: &NodeId) -> Option<InstanceRef> {
+        self.holders
+            .iter()
+            .find(|(n, _)| n == node)
+            .map(|(_, i)| *i)
     }
 }
 

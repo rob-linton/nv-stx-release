@@ -1,0 +1,1370 @@
+//! `LbAdapter::resolve_read`, both halves (SEAM-03 0.22 §3.16 skeleton item (f); CT-MD-60/-65 unit half), over a
+//! store of real encoded records and the sealed fixture's ports.
+#![allow(
+    clippy::unwrap_used,
+    clippy::expect_used,
+    clippy::panic,
+    clippy::indexing_slicing
+)]
+
+use super::*;
+use crate::lb_adapter::{AdapterPorts, method};
+use crate::record_value::encode_owned;
+use crate::test_doubles::{FixtureParts, LbAdapterFixture, MemPolicyStore};
+use crate::token_seal::{Expect, RingKeyState};
+use core::task::{Context, Poll, Waker};
+use nv_stx_auth::s3cred::date_start_ms;
+use nv_stx_format::manifest::{LeafEntry, ManifestPageV1, PartEntry, encode_manifest_page};
+use nv_stx_metadata::authority::Record;
+use nv_stx_metadata::lb_adapter::{LbVerifiedContext, ResolveRead};
+use nv_stx_metadata::records::publication::{ManifestRootRef, MetadataEntry, Representation};
+use nv_stx_metadata::records::record_directory::{Placement, RecordRepresentation, ReprTag};
+use nv_stx_types::generation::{
+    CredentialGeneration, EndpointGeneration, InstanceGeneration, PolicyGeneration,
+};
+use nv_stx_types::id::{
+    BucketId, ClusterId, CredentialId, EndpointId, InstanceId, PrincipalId, TenantId,
+};
+use nv_stx_types::processing::ReleaseState;
+use nv_stx_types::topology::InstanceRef;
+use nv_stx_types::{CredentialRef, PolicyGuardSet};
+
+fn run<F: core::future::Future>(f: F) -> F::Output {
+    let mut f = core::pin::pin!(f);
+    match f.as_mut().poll(&mut Context::from_waker(Waker::noop())) {
+        Poll::Ready(v) => v,
+        Poll::Pending => panic!("an in-memory read waited"),
+    }
+}
+
+const DATE: [u8; 8] = *b"20261104";
+const KEY: &[u8] = b"photos/cat.jpg";
+
+fn scope(t: u8, n: u8) -> NamespaceScope {
+    NamespaceScope {
+        tenant: TenantId::from_bytes([t; 16]).unwrap(),
+        namespace: nv_stx_types::id::NamespaceId::from_bytes([n; 16]).unwrap(),
+    }
+}
+fn a() -> NamespaceScope {
+    scope(0x11, 0x22)
+}
+fn b() -> NamespaceScope {
+    scope(0x11, 0x23)
+}
+fn bucket() -> BucketId {
+    BucketId::from_bytes([0x42; 16]).unwrap()
+}
+fn gen_(b: u8) -> InternalGenerationId {
+    InternalGenerationId::from_bytes([b; 16]).unwrap()
+}
+fn node(b: u8) -> NodeId {
+    NodeId::from_bytes([b; 16]).unwrap()
+}
+fn instance(b: u8, g: u64) -> InstanceRef {
+    InstanceRef {
+        id: InstanceId::from_bytes([b; 16]).unwrap(),
+        generation: InstanceGeneration::new(g).unwrap(),
+    }
+}
+fn now() -> u64 {
+    date_start_ms(DATE).unwrap() + 3_600_000
+}
+
+/// Endpoint 0x45 at 7 is namespace A; 0x46 at 1 is namespace B; lb node 0x4C is assigned to A only; storage nodes
+/// 0x5A and 0x5B are served by instances 0x5A/3 and 0x5B/1.
+fn fixture() -> LbAdapterFixture {
+    fixture_with(vec![
+        (node(0x5A), instance(0x5A, 3)),
+        (node(0x5B), instance(0x5B, 1)),
+    ])
+}
+
+/// Namespace A's authority stand-in (OD-MD-36): a trusted-infrastructure namespace with no authorization provider.
+fn authority_stand_in() -> crate::lb_adapter::NamespaceAuthorityStandIn {
+    crate::lb_adapter::NamespaceAuthorityStandIn {
+        profile_id: nv_stx_types::id::NamespaceProfileId::from_bytes([0x60; 16]).unwrap(),
+        profile_version: nv_stx_types::generation::ProfileVersion::new(2).unwrap(),
+        trust_class: nv_stx_types::profile::TrustClass::TrustedInfrastructure,
+        namespace_epoch: nv_stx_types::generation::NamespaceEpoch::new(3).unwrap(),
+        storage_format_version: core::num::NonZeroU16::new(1).unwrap(),
+        authz_selection: nv_stx_types::Selection::None,
+        read_audit: nv_stx_metadata::lb_adapter::ReadAudit::NotRequired,
+        storage_provider_profile_generation:
+            nv_stx_types::generation::ProviderProfileGeneration::new(5).unwrap(),
+    }
+}
+
+/// [`fixture`] with another holder directory.
+fn fixture_with(holders: Vec<(NodeId, InstanceRef)>) -> LbAdapterFixture {
+    LbAdapterFixture::for_test(FixtureParts {
+        endpoints: vec![
+            (
+                EndpointId::from_bytes([0x45; 16]).unwrap(),
+                EndpointGeneration::new(7).unwrap(),
+                a(),
+            ),
+            (
+                EndpointId::from_bytes([0x46; 16]).unwrap(),
+                EndpointGeneration::new(1).unwrap(),
+                b(),
+            ),
+        ],
+        assignments: vec![(node(0x4C), a())],
+        credentials: vec![],
+        now_ms: now(),
+        ring_key: zeroize::Zeroizing::new([0x6B; 32]),
+        principal_mirrors: vec![],
+        tenant_mirrors: vec![],
+        namespace_owners: vec![],
+        // ReadPolicyState (which M9 compares against) refuses a namespace with no authority stand-in since SEAM-03
+        // 0.25; ResolveRead does not read it
+        namespace_authorities: vec![(a(), authority_stand_in())],
+        token_root: vec![(
+            1,
+            RingKeyState::Active,
+            u64::MAX,
+            zeroize::Zeroizing::new([0x7C; 32]),
+        )],
+        token_root_active: Some(1),
+        cluster: ClusterId::from_bytes([0xC1; 16]).unwrap(),
+        holders,
+    })
+    .unwrap()
+}
+
+fn sha(b: &[u8]) -> [u8; 32] {
+    let mut o = [0u8; 32];
+    o.copy_from_slice(aws_lc_rs::digest::digest(&aws_lc_rs::digest::SHA256, b).as_ref());
+    o
+}
+
+const MANIFEST: [u8; 16] = [0x34; 16];
+const RECORD_1: [u8; 16] = [0x61; 16];
+const RECORD_2: [u8; 16] = [0x62; 16];
+
+/// The object's one root leaf page (SEAM-04 §3.13): two records of `len` bytes split at the middle.
+fn page(owner: &NamespaceScope, len: u64) -> ManifestPageV1 {
+    let half = len / 2;
+    let leaf = |off, l, rec| LeafEntry {
+        logical_offset: off,
+        logical_length: l,
+        record_id: rec,
+        record_logical_offset: 0,
+        record_logical_length: l,
+        record_kind: 1,
+    };
+    ManifestPageV1 {
+        page_level: 0,
+        root: true,
+        assembly: false,
+        manifest_id: MANIFEST,
+        page_number: 0,
+        logical_start: 0,
+        logical_end: len,
+        object_logical_length: len,
+        tenant_id: *owner.tenant.as_bytes(),
+        namespace_id: *owner.namespace.as_bytes(),
+        entries: Entries::Leaf(vec![
+            leaf(0, half, RECORD_1),
+            leaf(half, len - half, RECORD_2),
+        ]),
+        auth_tag: None,
+    }
+}
+
+/// A record on `nodes`, `stored` bytes, `state`.
+fn directory(
+    rec: [u8; 16],
+    nodes: &[u8],
+    stored: u64,
+    state: ProtectionState,
+) -> RecordDirectoryEntry {
+    let tag = |code| Some(ReprTag { code, version: 1 });
+    RecordDirectoryEntry {
+        record_id: rec.to_vec(),
+        security_domain: vec![0x53; 16],
+        representation: Some(RecordRepresentation {
+            compression: tag(0x0101),
+            encryption: tag(0x0201),
+            chunking: tag(0x0301),
+            representation_version: 1,
+            checksum_code: 1,
+        }),
+        logical_length: 5,
+        stored_length: stored,
+        placements: nodes
+            .iter()
+            .map(|n| Placement {
+                node_id: vec![*n; 16],
+                pool_id: vec![0x50; 16],
+                locator: vec![0xAA; 80],
+                placement_generation: 1,
+                allocation_generation: 1,
+                flush_profile: 1,
+                qualification: 2,
+                writer_epoch: 1,
+            })
+            .collect(),
+        protection_state: state as i32,
+        live_generation: 1,
+        payload_crc32c: 0x1EDC_6F41,
+        ..Default::default()
+    }
+}
+
+/// What the store holds for one object.
+struct Obj {
+    owner: NamespaceScope,
+    bucket: BucketId,
+    kind: EntryKind,
+    public_kind: PublicVersionKind,
+    committed_at_ns: i64,
+    len: u64,
+    /// The root page; its digest goes in the version's `manifest_root` (a page carrying an `auth_tag` is encoded
+    /// under `AuthTagPolicy::Required`, every other under `Absent`).
+    page: Option<ManifestPageV1>,
+    /// `false`: the version names the page, but no ManifestPage `0x20` row is stored.
+    page_stored: bool,
+    page_count: u32,
+    digest_override: Option<[u8; 32]>,
+    /// The `0x81` release row's state code; `None`: no row.
+    release_state: Option<i32>,
+    records: Vec<RecordDirectoryEntry>,
+}
+
+fn object(owner: NamespaceScope) -> Obj {
+    Obj {
+        owner,
+        bucket: bucket(),
+        kind: EntryKind::Object,
+        public_kind: PublicVersionKind::Versioned,
+        committed_at_ns: 1_762_000_000_123_456_789,
+        len: 4_000,
+        page: Some(page(&owner, 4_000)),
+        page_stored: true,
+        page_count: 1,
+        digest_override: None,
+        release_state: Some(1),
+        records: vec![
+            // record 1 on nodes 0x5A and 0x5B, record 2 on 0x5A only: 0x5A holds 2*2048, 0x5B 2048
+            directory(RECORD_1, &[0x5A, 0x5B], 2_048, ProtectionState::Protected),
+            directory(RECORD_2, &[0x5A], 2_048, ProtectionState::Protected),
+        ],
+    }
+}
+
+fn put<R: Record>(m: &mut MemPolicyStore, owner: &NamespaceScope, key: Vec<u8>, body: &R) {
+    let v = encode_owned(owner, &key, body).unwrap();
+    m.insert(key, v);
+}
+
+/// Namespace A's policy stripes at generation 4, then `o`.
+fn store_with(objs: &[Obj]) -> MemPolicyStore {
+    let mut m = MemPolicyStore::default();
+    for s in [a(), b()] {
+        for stripe in 0..STRIPES {
+            put(
+                &mut m,
+                &s,
+                PolicyStripeKey {
+                    scope: StripeScope::Namespace,
+                    stripe,
+                }
+                .encode_in(&s)
+                .unwrap(),
+                &PolicyStripe {
+                    policy_generation: 4,
+                },
+            );
+        }
+    }
+    for o in objs {
+        let s = o.owner;
+        let g = gen_(0x77);
+        let key = ObjectKey::from_wire_bytes(KEY).unwrap();
+        let page_bytes = o.page.as_ref().map(|p| {
+            let policy = if p.auth_tag.is_some() {
+                AuthTagPolicy::Required
+            } else {
+                AuthTagPolicy::Absent
+            };
+            encode_manifest_page(p, policy).unwrap()
+        });
+        let root = page_bytes.as_ref().map(|b| ManifestRootRef {
+            manifest_id: MANIFEST.to_vec(),
+            page_count: o.page_count,
+            root_digest: o.digest_override.unwrap_or_else(|| sha(b)).to_vec(),
+            page_format_version: 1,
+        });
+        let object = o.kind == EntryKind::Object;
+        put(
+            &mut m,
+            &s,
+            ObjectHeadKey {
+                bucket: o.bucket,
+                key: key.clone(),
+            }
+            .encode_in(&s)
+            .unwrap(),
+            &ObjectHead {
+                current: g.as_bytes().to_vec(),
+                current_kind: o.kind as i32,
+                last_version_seq: 3,
+                manifest_root: root.clone().filter(|_| object),
+                summary: Some(nv_stx_metadata::records::publication::HeadSummary {
+                    logical_length: if object { o.len } else { 0 },
+                    etag: vec![],
+                    last_modified_ns: 1,
+                    storage_class: 0,
+                }),
+                head_revision: 1,
+                last_commit_id: vec![0x99; 16],
+                ..Default::default()
+            },
+        );
+        put(
+            &mut m,
+            &s,
+            ObjectVersionKey {
+                bucket: o.bucket,
+                key: key.clone(),
+                generation: g,
+            }
+            .encode_in(&s)
+            .unwrap(),
+            &ObjectVersion {
+                generation: g.as_bytes().to_vec(),
+                version_seq: 3,
+                public_version: o.public_kind as i32,
+                kind: o.kind as i32,
+                commit_id: vec![0x99; 16],
+                committed_at_ns: o.committed_at_ns,
+                logical_length: if object { o.len } else { 0 },
+                etag: if object { b"\"e1\"".to_vec() } else { vec![] },
+                content_type: if object {
+                    b"image/jpeg".to_vec()
+                } else {
+                    vec![]
+                },
+                user_metadata: if object {
+                    vec![
+                        MetadataEntry {
+                            name: b"color".to_vec(),
+                            value: b"blue".to_vec(),
+                        },
+                        MetadataEntry {
+                            name: b"camera".to_vec(),
+                            value: b"x".to_vec(),
+                        },
+                    ]
+                } else {
+                    vec![]
+                },
+                manifest_root: root.filter(|_| object),
+                representation: Some(Representation {
+                    encryption_profile: vec![0x36; 16],
+                    pipeline_digest_alg: 1,
+                    pipeline_digest: vec![0x37; 32],
+                    record_format_version: 1,
+                }),
+                policy_generation: 4,
+                placement_generation: 9,
+                owner_principal: vec![6; 16],
+                ..Default::default()
+            },
+        );
+        if let Some(release_state) = o.release_state {
+            put(
+                &mut m,
+                &s,
+                VersionReleaseRowKey {
+                    bucket: o.bucket,
+                    key: key.clone(),
+                    generation: g,
+                }
+                .encode_in(&s)
+                .unwrap(),
+                &VersionReleaseRow {
+                    release_state,
+                    required_receipts: vec![],
+                    binding_set_generation: 1,
+                    changed_at_ns: 1,
+                },
+            );
+        }
+        if let Some(b) = page_bytes.filter(|_| o.page_stored) {
+            put(
+                &mut m,
+                &s,
+                ManifestPageKey {
+                    manifest: ManifestId::from_bytes(MANIFEST).unwrap(),
+                    page: 0,
+                }
+                .encode_in(&s)
+                .unwrap(),
+                &ManifestPageBody::new(b).unwrap(),
+            );
+        }
+        for r in &o.records {
+            let id: [u8; 16] = r.record_id.as_slice().try_into().unwrap();
+            put(
+                &mut m,
+                &s,
+                RecordDirectoryKey {
+                    record: RecordId::from_bytes(id).unwrap(),
+                }
+                .encode_in(&s)
+                .unwrap(),
+                r,
+            );
+        }
+    }
+    m
+}
+
+type Fx<'a> = LbAdapter<
+    &'a LbAdapterFixture,
+    &'a LbAdapterFixture,
+    MemPolicyStore,
+    &'a LbAdapterFixture,
+    &'a LbAdapterFixture,
+    &'a LbAdapterFixture,
+    &'a LbAdapterFixture,
+    &'a LbAdapterFixture,
+>;
+
+fn adapter(fx: &LbAdapterFixture, store: MemPolicyStore) -> Fx<'_> {
+    LbAdapter::new(AdapterPorts {
+        endpoints: fx,
+        assignments: fx,
+        store,
+        guards: fx,
+        opener: fx,
+        clock: fx,
+        ring: fx,
+        holders: fx,
+        cluster: fx.cluster(),
+    })
+}
+
+fn ctx(guards: Vec<(PolicyGuardKey, u64)>) -> LbVerifiedContext {
+    LbVerifiedContext {
+        endpoint: EndpointId::from_bytes([0x45; 16]).unwrap(),
+        endpoint_generation: EndpointGeneration::new(7).unwrap(),
+        scope: a(),
+        principal: PrincipalId::from_bytes([0x0F; 16]).unwrap(),
+        credential: CredentialRef {
+            id: CredentialId::from_bytes([0x43; 16]).unwrap(),
+            generation: CredentialGeneration::new(3).unwrap(),
+        },
+        policy_generation: PolicyGeneration::new(4).unwrap(),
+        guards: PolicyGuardSet::new(
+            guards
+                .into_iter()
+                .map(|(k, g)| (k, NonZeroU64::new(g).unwrap()))
+                .collect(),
+        )
+        .unwrap(),
+    }
+}
+
+fn req_with(c: LbVerifiedContext, key: &[u8], version: PublicVersionSelector) -> ResolveRead {
+    ResolveRead {
+        ctx: c,
+        bucket: bucket(),
+        key: key.to_vec(),
+        version,
+        range: None,
+        window_pages: 1,
+    }
+}
+
+fn req() -> ResolveRead {
+    req_with(
+        ctx(vec![(PolicyGuardKey::NsPolicy { stripe: 3 }, 4)]),
+        KEY,
+        PublicVersionSelector::Current,
+    )
+}
+
+fn ask(
+    a: &Fx<'_>,
+    peer: &ServiceInstanceRef,
+    r: &ResolveRead,
+) -> Result<LbReadPlan, nv_stx_errors::ErrorCode> {
+    let bytes = wire::encode_resolve_read(r).unwrap();
+    run(a.resolve_read(peer, &bytes))
+        .map(|b| wire::decode_lb_read_plan(&b, r.window_pages).unwrap())
+        .map_err(|e| e.code())
+}
+
+fn lb() -> ServiceInstanceRef {
+    ServiceInstanceRef {
+        node: node(0x4C),
+        role: ServiceRole::Lb,
+    }
+}
+
+#[test]
+fn preserve_an_object_gets_its_full_plan_and_a_token_that_opens() {
+    let fx = fixture();
+    let ad = adapter(&fx, store_with(&[object(a())]));
+    let p = ask(&ad, &lb(), &req()).unwrap();
+    assert_eq!(ad.ports().store.snapshots(), 1, "one snapshot per answer");
+    assert_eq!(p.generation, gen_(0x77));
+    assert_eq!(p.version_seq.get(), 3);
+    assert_eq!(p.kind, VersionKind::Object);
+    assert_eq!(p.logical_length, 4_000);
+    assert_eq!(p.etag, b"\"e1\"".to_vec());
+    assert_eq!(p.placement_generation, 9);
+    assert_eq!(p.ttl_ms, PLAN_TTL_MS);
+    assert_eq!(
+        p.public_version,
+        Some(PublicVersionId::Versioned(VersionToken::of(gen_(0x77))))
+    );
+    assert_eq!(p.last_modified_ms.get(), 1_762_000_000_123);
+    assert_eq!(p.content_type, b"image/jpeg".to_vec());
+    assert_eq!(
+        p.user_metadata,
+        vec![
+            UserMetadataEntry {
+                name: b"color".to_vec(),
+                value: b"blue".to_vec()
+            },
+            UserMetadataEntry {
+                name: b"camera".to_vec(),
+                value: b"x".to_vec()
+            },
+        ]
+    );
+    // one page; candidates by stored bytes on the node, descending: 0x5A (4096) then 0x5B (2048)
+    assert_eq!(p.pages.len(), 1);
+    let pg = &p.pages[0];
+    assert_eq!((pg.page, pg.logical_start, pg.logical_len), (0, 0, 4_000));
+    assert_eq!(
+        pg.candidates,
+        vec![
+            CandidateHolder {
+                worker: instance(0x5A, 3),
+                local_encoded_bytes: 4_096
+            },
+            CandidateHolder {
+                worker: instance(0x5B, 1),
+                local_encoded_bytes: 2_048
+            },
+        ]
+    );
+    assert_eq!(pg.layout, LayoutTag::new(vec![LAYOUT_V1]).unwrap());
+    assert_eq!(p.confidence, 100);
+    // the token: sealed by this adapter, bound to namespace A, the bucket, endpoint generation 7, and the read plan of
+    // exactly this key and generation; it expires PLAN_TTL_MS after the trusted now
+    let e = Expect {
+        kind: nv_stx_types::token::TokenKind::ReadPlan,
+        authority: AuthorityScope::Cluster(fx.cluster()),
+        scope: a(),
+        bucket: Some(bucket()),
+        scope_generation: 7,
+        now_ms: now(),
+    };
+    let payload = ad.sealer().open(&&fx, &p.plan.0, &e).unwrap();
+    let rp = read_plan::decode(&payload).unwrap();
+    assert_eq!(rp.key(), KEY);
+    assert_eq!(*rp.generation(), gen_(0x77));
+    assert_eq!((rp.page_count(), rp.next_page()), (1, 1));
+    let split = nv_stx_types::token::split(&p.plan.0).unwrap();
+    assert_eq!(
+        split.header.expires_at_ms.get(),
+        now() + u64::from(PLAN_TTL_MS)
+    );
+    // DENY half of the token: never opens for another namespace or endpoint generation (a bucket-bound mismatch is
+    // token_seal_tests' a_read_plan_token_is_always_bucket_bound)
+    assert!(
+        ad.sealer()
+            .open(&&fx, &p.plan.0, &Expect { scope: b(), ..e })
+            .is_err()
+    );
+    assert!(
+        ad.sealer()
+            .open(
+                &&fx,
+                &p.plan.0,
+                &Expect {
+                    scope_generation: 8,
+                    ..e
+                }
+            )
+            .is_err()
+    );
+}
+
+#[test]
+fn preserve_a_delete_marker_has_no_token_and_no_pages() {
+    let fx = fixture();
+    let mut o = object(a());
+    o.kind = EntryKind::DeleteMarker;
+    o.page = None;
+    o.records = vec![];
+    let ad = adapter(&fx, store_with(&[o]));
+    let p = ask(&ad, &lb(), &req()).unwrap();
+    assert_eq!(p.kind, VersionKind::DeleteMarker);
+    assert!(p.plan.0.is_empty() && p.pages.is_empty());
+    assert_eq!((p.logical_length, p.etag.len(), p.confidence), (0, 0, 0));
+    assert!(
+        p.public_version.is_some(),
+        "x-amz-version-id stays answerable"
+    );
+    assert_eq!(
+        ad.sealer().counted_keys(),
+        0,
+        "nothing sealed for a delete marker"
+    );
+}
+
+#[test]
+fn deny_the_acceptance_rule_and_bad_requests_before_any_read() {
+    let fx = fixture();
+    let ad = adapter(&fx, store_with(&[object(a())]));
+    let nsa = nv_stx_errors::auz::AUZ_SERVICE_NOT_ASSIGNED;
+    let storage = ServiceInstanceRef {
+        node: node(0x4C),
+        role: ServiceRole::Storage,
+    };
+    let unassigned = ServiceInstanceRef {
+        node: node(0x4D),
+        role: ServiceRole::Lb,
+    };
+    let mut wrong_scope = req();
+    wrong_scope.ctx.scope = b();
+    let mut stale = req();
+    stale.ctx.endpoint_generation = EndpointGeneration::new(6).unwrap();
+    let mut unknown = req();
+    unknown.ctx.endpoint = EndpointId::from_bytes([0x47; 16]).unwrap();
+    let mut b_endpoint = req();
+    b_endpoint.ctx.endpoint = EndpointId::from_bytes([0x46; 16]).unwrap();
+    b_endpoint.ctx.endpoint_generation = EndpointGeneration::new(1).unwrap();
+    b_endpoint.ctx.scope = b();
+    for (what, peer, r) in [
+        ("non-lb peer", &storage, req()),
+        ("unassigned lb", &unassigned, req()),
+        ("context scope is not the endpoint's", &lb(), wrong_scope),
+        ("stale endpoint generation", &lb(), stale),
+        ("unknown endpoint", &lb(), unknown),
+        ("namespace B, not assigned", &lb(), b_endpoint),
+    ] {
+        assert_eq!(ask(&ad, peer, &r), Err(nsa), "{what}");
+    }
+    // an Id selector, a Folder guard, an administrative kind and a stripe >= 16 are refused before any read
+    let id_sel = req_with(
+        ctx(vec![]),
+        KEY,
+        PublicVersionSelector::Id(VersionToken::of(gen_(0x77))),
+    );
+    assert_eq!(ask(&ad, &lb(), &id_sel), Err(err::ERR_FEATURE_DISABLED));
+    let folder = req_with(
+        ctx(vec![(
+            PolicyGuardKey::Folder {
+                bucket: bucket(),
+                prefix: nv_stx_types::FolderPrefix::new(b"photos/").unwrap(),
+            },
+            1,
+        )]),
+        KEY,
+        PublicVersionSelector::Current,
+    );
+    assert_eq!(ask(&ad, &lb(), &folder), Err(err::ERR_FEATURE_DISABLED));
+    let admin = req_with(
+        ctx(vec![(PolicyGuardKey::System, 1)]),
+        KEY,
+        PublicVersionSelector::Current,
+    );
+    assert_eq!(ask(&ad, &lb(), &admin), Err(err::ERR_MALFORMED_MESSAGE));
+    let stripe16 = req_with(
+        ctx(vec![(PolicyGuardKey::NsPolicy { stripe: 16 }, 4)]),
+        KEY,
+        PublicVersionSelector::Current,
+    );
+    assert_eq!(ask(&ad, &lb(), &stripe16), Err(err::ERR_MALFORMED_MESSAGE));
+    assert_eq!(
+        run(ad.resolve_read(&lb(), b"\x0a\x01")).unwrap_err().code(),
+        err::ERR_MALFORMED_MESSAGE
+    );
+    assert_eq!(
+        ad.ports().store.snapshots(),
+        0,
+        "no refusal above opened a snapshot"
+    );
+    // PRESERVE pair: the same adapter answers the well-formed request
+    assert!(ask(&ad, &lb(), &req()).is_ok());
+}
+
+#[test]
+fn deny_a_changed_context_is_policy_changed_and_structural_absence_is_malformed() {
+    let fx = fixture();
+    let ad = adapter(&fx, store_with(&[object(a())]));
+    let pc = nv_stx_errors::auz::AUZ_POLICY_CHANGED;
+    let mut stale_policy = req();
+    stale_policy.ctx.policy_generation = PolicyGeneration::new(3).unwrap();
+    assert_eq!(
+        ask(&ad, &lb(), &stale_policy),
+        Err(pc),
+        "stale policy generation"
+    );
+    let stale_guard = req_with(
+        ctx(vec![(PolicyGuardKey::NsPolicy { stripe: 3 }, 5)]),
+        KEY,
+        PublicVersionSelector::Current,
+    );
+    assert_eq!(ask(&ad, &lb(), &stale_guard), Err(pc), "stale guard");
+    // a caller-named guard with no record (a bucket with no stripes) changed under the decision
+    let unknown = req_with(
+        ctx(vec![(
+            PolicyGuardKey::BucketPolicy {
+                bucket: BucketId::from_bytes([0x99; 16]).unwrap(),
+            },
+            1,
+        )]),
+        KEY,
+        PublicVersionSelector::Current,
+    );
+    assert_eq!(
+        ask(&ad, &lb(), &unknown),
+        Err(pc),
+        "named guard with no record"
+    );
+    // a structural guard with no value (the fixture holds no tenant mirror) is malformed state, as ReadPolicyState
+    let mirror = req_with(
+        ctx(vec![(PolicyGuardKey::TenantMirror, 1)]),
+        KEY,
+        PublicVersionSelector::Current,
+    );
+    assert_eq!(
+        ask(&ad, &lb(), &mirror),
+        Err(md::MD_VALUE_MALFORMED),
+        "absent tenant mirror"
+    );
+}
+
+#[test]
+fn deny_another_namespaces_object_and_an_absent_key_answer_alike() {
+    let fx = fixture();
+    // the object exists only in namespace B
+    let ad = adapter(&fx, store_with(&[object(b())]));
+    let foreign = ask(&ad, &lb(), &req());
+    let absent = ask(
+        &ad,
+        &lb(),
+        &req_with(
+            ctx(vec![(PolicyGuardKey::NsPolicy { stripe: 3 }, 4)]),
+            b"no/such/key",
+            PublicVersionSelector::Current,
+        ),
+    );
+    assert_eq!(foreign, Err(err::ERR_CONCEALED_NOT_FOUND));
+    assert_eq!(foreign, absent);
+    // PRESERVE pair: the same request against A's own object answers
+    let ad = adapter(&fx, store_with(&[object(a())]));
+    assert!(ask(&ad, &lb(), &req()).is_ok());
+}
+
+#[test]
+fn deny_layouts_outside_the_skeleton_and_bad_pages() {
+    let fx = fixture();
+    let check = |o: Obj, want| {
+        let ad = adapter(&fx, store_with(&[o]));
+        assert_eq!(ask(&ad, &lb(), &req()), Err(want));
+    };
+    let mut multi = object(a());
+    multi.page_count = 2;
+    check(multi, err::ERR_FEATURE_DISABLED);
+    let mut digest = object(a());
+    digest.digest_override = Some([0x35; 32]);
+    check(digest, md::MD_VALUE_MALFORMED);
+    // a page whose header names namespace B, stored (and digested) under A's key
+    let mut foreign_page = object(a());
+    foreign_page.page = Some(page(&b(), 4_000));
+    check(foreign_page, md::MD_VALUE_MALFORMED);
+    // a page whose length disagrees with the version's
+    let mut short = object(a());
+    short.page = Some(page(&a(), 3_000));
+    check(short, md::MD_VALUE_MALFORMED);
+    // a record the page names with no directory row
+    let mut orphan = object(a());
+    orphan.records.pop();
+    check(orphan, md::MD_VALUE_MALFORMED);
+}
+
+#[test]
+fn candidates_skip_unprotected_records_and_nodes_without_an_instance() {
+    let fx = fixture();
+    let mut o = object(a());
+    o.records = vec![
+        // record 1 still staging; record 2 on an unknown node 0x5C and on 0x5B
+        directory(RECORD_1, &[0x5A], 2_048, ProtectionState::Staged),
+        directory(RECORD_2, &[0x5C, 0x5B], 2_048, ProtectionState::Protected),
+    ];
+    let ad = adapter(&fx, store_with(&[o]));
+    let p = ask(&ad, &lb(), &req()).unwrap();
+    assert_eq!(
+        p.pages[0].candidates,
+        vec![CandidateHolder {
+            worker: instance(0x5B, 1),
+            local_encoded_bytes: 2_048
+        }]
+    );
+    // no holder at all is a hint lost, never an error: zero candidates and confidence 0
+    let mut none = object(a());
+    none.records = vec![
+        directory(RECORD_1, &[0x5C], 2_048, ProtectionState::Protected),
+        directory(RECORD_2, &[0x5C], 2_048, ProtectionState::Protected),
+    ];
+    let ad = adapter(&fx, store_with(&[none]));
+    let p = ask(&ad, &lb(), &req()).unwrap();
+    assert!(p.pages[0].candidates.is_empty());
+    assert_eq!(p.confidence, 0);
+}
+
+struct NoTime;
+impl Clock for NoTime {
+    fn now_ms(&self) -> Option<u64> {
+        None
+    }
+}
+
+#[test]
+fn deny_no_trusted_time_before_any_read() {
+    let fx = fixture();
+    let ad = LbAdapter::new(AdapterPorts {
+        endpoints: &fx,
+        assignments: &fx,
+        store: store_with(&[object(a())]),
+        guards: &fx,
+        opener: &fx,
+        clock: NoTime,
+        ring: &fx,
+        holders: &fx,
+        cluster: fx.cluster(),
+    });
+    let bytes = wire::encode_resolve_read(&req()).unwrap();
+    assert_eq!(
+        run(ad.resolve_read(&lb(), &bytes)).unwrap_err().code(),
+        nv_stx_errors::auz::AUZ_TIME_UNTRUSTED
+    );
+    assert_eq!(ad.ports().store.snapshots(), 0);
+}
+
+#[test]
+fn serve_meta_method_1_is_resolve_read() {
+    let fx = fixture();
+    let ad = adapter(&fx, store_with(&[object(a())]));
+    let r = req();
+    let bytes = wire::encode_resolve_read(&r).unwrap();
+    let via = run(ad.serve_meta(&lb(), method::RESOLVE_READ, &bytes)).unwrap();
+    let direct = run(ad.resolve_read(&lb(), &bytes)).unwrap();
+    let (mut v, mut d) = (
+        wire::decode_lb_read_plan(&via, 1).unwrap(),
+        wire::decode_lb_read_plan(&direct, 1).unwrap(),
+    );
+    // two seals use two random nonces, so the token bytes differ: both tokens must open, to the same read-plan payload,
+    // and everything else in the two answers must be equal
+    let e = expect_a(&fx);
+    let via_payload = ad.sealer().open(&&fx, &v.plan.0, &e).unwrap();
+    let direct_payload = ad.sealer().open(&&fx, &d.plan.0, &e).unwrap();
+    assert_eq!(*via_payload, *direct_payload);
+    assert_eq!(
+        *read_plan::decode(&via_payload).unwrap().generation(),
+        gen_(0x77)
+    );
+    assert_eq!(v.plan.0.len(), d.plan.0.len());
+    v.plan = ReadPlanToken(Vec::new());
+    d.plan = ReadPlanToken(Vec::new());
+    assert_eq!(v, d);
+    assert_eq!(
+        ad.sealer().counted_keys(),
+        1,
+        "both seals counted under one derived key"
+    );
+}
+
+// Plan Amendment 4, gap closure: every DENY below is paired with the PRESERVE case it differs from, and asserts the
+// exact code.
+
+/// What a plan token answered to the context `ctx(..)` must match to open (namespace A, the bucket, generation 7).
+fn expect_a(fx: &LbAdapterFixture) -> Expect {
+    Expect {
+        kind: nv_stx_types::token::TokenKind::ReadPlan,
+        authority: AuthorityScope::Cluster(fx.cluster()),
+        scope: a(),
+        bucket: Some(bucket()),
+        scope_generation: 7,
+        now_ms: now(),
+    }
+}
+
+/// The key of one of `s`'s namespace policy stripes.
+fn ns_stripe(s: &NamespaceScope, stripe: u16) -> Vec<u8> {
+    PolicyStripeKey {
+        scope: StripeScope::Namespace,
+        stripe,
+    }
+    .encode_in(s)
+    .unwrap()
+}
+
+fn current(guards: Vec<(PolicyGuardKey, u64)>) -> ResolveRead {
+    req_with(ctx(guards), KEY, PublicVersionSelector::Current)
+}
+
+fn holder(i: u8, bytes: u64) -> CandidateHolder {
+    CandidateHolder {
+        worker: instance(i, 1),
+        local_encoded_bytes: bytes,
+    }
+}
+
+/// M1: the administrative kinds (`Principal` 0x0008, `Tenant` 0x0009) are outside the namespace and `SystemMirror`
+/// (0x0007) has no v1 emitter, so a context naming one is malformed and refused before the snapshot.
+#[test]
+fn deny_m1_system_mirror_principal_and_tenant_context_guards_before_any_read() {
+    let fx = fixture();
+    let ad = adapter(&fx, store_with(&[object(a())]));
+    let ns3 = (PolicyGuardKey::NsPolicy { stripe: 3 }, 4);
+    for (what, k) in [
+        ("SystemMirror", PolicyGuardKey::SystemMirror),
+        (
+            "Principal",
+            PolicyGuardKey::Principal {
+                principal: PrincipalId::from_bytes([0x0F; 16]).unwrap(),
+            },
+        ),
+        ("Tenant", PolicyGuardKey::Tenant { tenant: a().tenant }),
+    ] {
+        // alone, and beside a guard that would pass: the screen reads every pair, not only the first
+        for guards in [vec![(k.clone(), 1)], vec![ns3.clone(), (k.clone(), 1)]] {
+            assert_eq!(
+                ask(&ad, &lb(), &current(guards)),
+                Err(err::ERR_MALFORMED_MESSAGE),
+                "{what}"
+            );
+        }
+    }
+    assert_eq!(
+        ad.ports().store.snapshots(),
+        0,
+        "every refusal came before any snapshot"
+    );
+    // PRESERVE pair: the same adapter answers the context whose one guard is the namespace stripe
+    assert!(ask(&ad, &lb(), &current(vec![ns3])).is_ok());
+    assert_eq!(ad.ports().store.snapshots(), 1);
+}
+
+/// T3b: the namespace PolicyStripe 0 carries the policy generation every context is checked against (§3.8, all S
+/// stripes carry it); its absence is structural, so malformed state, never a stale context.
+#[test]
+fn deny_t3b_namespace_policy_stripe_0_absent_is_malformed() {
+    let fx = fixture();
+    // PRESERVE pair: with every stripe stored, the request answers
+    let ad = adapter(&fx, store_with(&[object(a())]));
+    assert!(ask(&ad, &lb(), &req()).is_ok());
+    // DENY: the same store without A's stripe 0 (req() names only stripe 3, so stripe 0 is read for the generation)
+    let mut m = store_with(&[object(a())]);
+    m.remove(&ns_stripe(&a(), 0));
+    let ad = adapter(&fx, m);
+    assert_eq!(ask(&ad, &lb(), &req()), Err(md::MD_VALUE_MALFORMED));
+}
+
+/// M9: a namespace stripe other than 0 named in the context with no record is a structural key with no record:
+/// `MD_VALUE_MALFORMED`, the code `ReadPolicyState` answers for the same key on the same store (the two C2 paths
+/// agree), never `AUZ_POLICY_CHANGED`.
+#[test]
+fn deny_m9_a_named_namespace_stripe_with_no_record_is_malformed_as_read_policy_state_answers() {
+    let fx = fixture();
+    let mut m = store_with(&[object(a())]);
+    m.remove(&ns_stripe(&a(), 3));
+    let ad = adapter(&fx, m);
+    let rps = |stripe: u16| {
+        let bytes = wire::encode_read_policy_state(&nv_stx_metadata::lb_adapter::ReadPolicyState {
+            endpoint: EndpointId::from_bytes([0x45; 16]).unwrap(),
+            endpoint_generation: EndpointGeneration::new(7).unwrap(),
+            credential: CredentialRef {
+                id: CredentialId::from_bytes([0x43; 16]).unwrap(),
+                generation: CredentialGeneration::new(3).unwrap(),
+            },
+            guard_keys: vec![PolicyGuardKey::NsPolicy { stripe }],
+            bucket: None,
+        })
+        .unwrap();
+        run(ad.read_policy_state(&lb(), &bytes))
+            .map(|_| ())
+            .map_err(|e| e.code())
+    };
+    let resolve = |stripe: u16| {
+        ask(
+            &ad,
+            &lb(),
+            &current(vec![(PolicyGuardKey::NsPolicy { stripe }, 4)]),
+        )
+        .map(|_| ())
+    };
+    // DENY: stripe 3 has no record
+    assert_eq!(resolve(3), Err(md::MD_VALUE_MALFORMED));
+    assert_eq!(
+        rps(3),
+        resolve(3),
+        "ReadPolicyState answers the same key alike"
+    );
+    // PRESERVE pair: on the same store, a context naming stripe 5 (stored) answers, and so does ReadPolicyState
+    assert_eq!(resolve(5), Ok(()));
+    assert_eq!(rps(5), Ok(()));
+}
+
+/// M3/L12 (INV-MD-34: `ResolveRead` reuses the GET's authoritative lookup): a head whose current version record is
+/// absent is the concealed `ERR_CONCEALED_NOT_FOUND`, the same as a key with no head.
+///
+/// The GET's lookup is `TikvAuthority::resolve` (`authority.rs`): its version read ends `.ok_or_else(not_found)`, and
+/// `not_found()` builds `ERR_CONCEALED_NOT_FOUND` (the "Keys are built under the scope" comment). `resolve` reads
+/// through a live `tikv_client::TransactionClient` and has no in-memory double, so its half of the agreement is cited
+/// here, not executed; it can only run against real TiKV (`tikv-pd-fit`).
+#[test]
+fn m3_l12_a_head_without_its_current_version_is_concealed_as_resolve_answers_it() {
+    let fx = fixture();
+    // PRESERVE pair: head and version both stored
+    let ad = adapter(&fx, store_with(&[object(a())]));
+    assert!(ask(&ad, &lb(), &req()).is_ok());
+    // DENY: the head still names generation 0x77, but its ObjectVersion row is gone
+    let mut m = store_with(&[object(a())]);
+    m.remove(
+        &ObjectVersionKey {
+            bucket: bucket(),
+            key: ObjectKey::from_wire_bytes(KEY).unwrap(),
+            generation: gen_(0x77),
+        }
+        .encode_in(&a())
+        .unwrap(),
+    );
+    let ad = adapter(&fx, m);
+    let no_version = ask(&ad, &lb(), &req());
+    assert_eq!(no_version, Err(err::ERR_CONCEALED_NOT_FOUND));
+    let no_head = ask(
+        &ad,
+        &lb(),
+        &req_with(
+            ctx(vec![(PolicyGuardKey::NsPolicy { stripe: 3 }, 4)]),
+            b"no/such/key",
+            PublicVersionSelector::Current,
+        ),
+    );
+    assert_eq!(no_version, no_head, "no version and no head answer alike");
+}
+
+/// M5: the version release row `0x81` is read at the version's snapshot (CT-MD-64). Absent is malformed state; a
+/// non-`Released` state is answered as read, with a token, and storage re-checks it.
+#[test]
+fn m5_release_row_absent_is_malformed_and_a_pending_state_is_answered_as_read() {
+    let fx = fixture();
+    let mut no_row = object(a());
+    no_row.release_state = None;
+    let ad = adapter(&fx, store_with(&[no_row]));
+    assert_eq!(ask(&ad, &lb(), &req()), Err(md::MD_VALUE_MALFORMED));
+    // PRESERVE pair: Pending (code 2) is answered as stored, never folded to Released, and its token opens
+    let mut pending = object(a());
+    pending.release_state = Some(2);
+    let ad = adapter(&fx, store_with(&[pending]));
+    let p = ask(&ad, &lb(), &req()).unwrap();
+    assert_eq!(p.release_state, ReleaseState::Pending);
+    let payload = ad.sealer().open(&&fx, &p.plan.0, &expect_a(&fx)).unwrap();
+    assert_eq!(
+        *read_plan::decode(&payload).unwrap().generation(),
+        gen_(0x77)
+    );
+    // and Released (code 1) is answered as Released
+    let ad = adapter(&fx, store_with(&[object(a())]));
+    assert_eq!(
+        ask(&ad, &lb(), &req()).unwrap().release_state,
+        ReleaseState::Released
+    );
+}
+
+/// M6: `public_version` comes from the stored kind (`Null` is the absent field, one spelling); `last_modified_ms` is
+/// `committed_at_ns / 1,000,000` and must be ≥ 1, else the adapter cannot build a valid answer (`ERR_INTERNAL`).
+#[test]
+fn m6_a_null_version_has_no_public_version_and_a_commit_time_below_1_ms_is_internal() {
+    let fx = fixture();
+    let mut null = object(a());
+    null.public_kind = PublicVersionKind::Null;
+    let ad = adapter(&fx, store_with(&[null]));
+    assert_eq!(
+        ask(&ad, &lb(), &req()).unwrap().public_version,
+        None,
+        "the null version is the absent field"
+    );
+    // its contrast: a Versioned version answers the ID derived from its generation
+    let ad = adapter(&fx, store_with(&[object(a())]));
+    assert_eq!(
+        ask(&ad, &lb(), &req()).unwrap().public_version,
+        Some(PublicVersionId::Versioned(VersionToken::of(gen_(0x77))))
+    );
+    // DENY: 999,999 ns is 0 ms
+    let mut early = object(a());
+    early.committed_at_ns = 999_999;
+    let ad = adapter(&fx, store_with(&[early]));
+    assert_eq!(ask(&ad, &lb(), &req()), Err(err::ERR_INTERNAL));
+    // PRESERVE pair at the boundary: 1,000,000 ns is 1 ms
+    let mut first_ms = object(a());
+    first_ms.committed_at_ns = 1_000_000;
+    let ad = adapter(&fx, store_with(&[first_ms]));
+    assert_eq!(ask(&ad, &lb(), &req()).unwrap().last_modified_ms.get(), 1);
+}
+
+/// M2 and L9: the version's root page must be this manifest's one inline root leaf page. Every page below is built
+/// with SEAM-04's encoder and digested as stored, so only the property under test is wrong.
+#[test]
+fn deny_m2_pages_other_than_this_manifests_one_inline_root_leaf() {
+    let fx = fixture();
+    let check = |o: Obj, want, what: &str| {
+        let ad = adapter(&fx, store_with(&[o]));
+        assert_eq!(ask(&ad, &lb(), &req()), Err(want), "{what}");
+    };
+    // a page naming another manifest_id, stored under the root's key
+    let mut other_manifest = object(a());
+    other_manifest.page.as_mut().unwrap().manifest_id = [0x35; 16];
+    check(
+        other_manifest,
+        md::MD_VALUE_MALFORMED,
+        "manifest_id is not the root's",
+    );
+    // page_number 1: SEAM-04 sets ROOT exactly on page 0 (§3.13), so `verify_root` refuses the non-root page before
+    // the adapter's own page_number check is reached
+    let mut page_1 = object(a());
+    {
+        let p = page_1.page.as_mut().unwrap();
+        p.page_number = 1;
+        p.root = false;
+    }
+    check(page_1, md::MD_VALUE_MALFORMED, "page_number 1");
+    // an assembly (multipart) root page is outside the skeleton subset (OD-MD-29)
+    let mut assembly = object(a());
+    {
+        let p = assembly.page.as_mut().unwrap();
+        p.assembly = true;
+        p.entries = Entries::Part(vec![PartEntry {
+            part_manifest_id: [0x36; 16],
+            logical_start: 0,
+            logical_end: 4_000,
+            part_root_sha256: [0x37; 32],
+        }]);
+    }
+    check(assembly, err::ERR_FEATURE_DISABLED, "assembly page");
+    // the version names its root page, but no ManifestPage 0x20 row is stored
+    let mut no_page = object(a());
+    no_page.page_stored = false;
+    check(no_page, md::MD_VALUE_MALFORMED, "page 0x20 absent");
+    // L9: no skeleton security domain requires authenticated manifests, so `AuthTagPolicy::Absent` is the only policy
+    // and a page carrying an auth_tag (written under `Required`, its digest matching) is malformed state, never
+    // accepted unverified
+    let mut tagged = object(a());
+    tagged.page.as_mut().unwrap().auth_tag = Some(vec![0xA7; 32]);
+    check(tagged, md::MD_VALUE_MALFORMED, "page with an auth_tag");
+    // PRESERVE pair: the untouched page answers
+    let ad = adapter(&fx, store_with(&[object(a())]));
+    assert!(ask(&ad, &lb(), &req()).is_ok());
+}
+
+/// M4: candidates are ordered by stored bytes descending, ties by node ID ascending, and capped at 4. Instance IDs run
+/// opposite to node IDs and records list nodes in descending order, so a tie broken by instance ID or by insertion
+/// order would show.
+#[test]
+fn m4_candidates_tie_break_by_node_id_ascending_and_cap_at_4() {
+    // node 0x51 -> instance 0x65, 0x52 -> 0x64, 0x53 -> 0x63, 0x54 -> 0x62, 0x55 -> 0x61
+    let holders = |nodes: core::ops::RangeInclusive<u8>| {
+        fixture_with(nodes.map(|n| (node(n), instance(0xB6 - n, 1))).collect())
+    };
+    let records = || {
+        vec![
+            directory(
+                RECORD_1,
+                &[0x55, 0x54, 0x53, 0x52, 0x51],
+                1_000,
+                ProtectionState::Protected,
+            ),
+            directory(RECORD_2, &[0x55, 0x53], 500, ProtectionState::Protected),
+        ]
+    };
+    // bytes: 0x53 and 0x55 hold 1,500; 0x51, 0x52 and 0x54 hold 1,000
+    let fx = holders(0x51..=0x55);
+    let mut o = object(a());
+    o.records = records();
+    let ad = adapter(&fx, store_with(&[o]));
+    let p = ask(&ad, &lb(), &req()).unwrap();
+    assert_eq!(
+        p.pages[0].candidates,
+        vec![
+            holder(0x63, 1_500),
+            holder(0x61, 1_500),
+            holder(0x65, 1_000),
+            holder(0x64, 1_000)
+        ],
+        "five holder nodes: node 0x54 is the fifth and drops out"
+    );
+    assert_eq!(p.confidence, 100);
+    // PRESERVE pair: with node 0x55 unmapped only four nodes have an instance, and node 0x54 is answered
+    let fx = holders(0x51..=0x54);
+    let mut o = object(a());
+    o.records = records();
+    let ad = adapter(&fx, store_with(&[o]));
+    assert_eq!(
+        ask(&ad, &lb(), &req()).unwrap().pages[0].candidates,
+        vec![
+            holder(0x63, 1_500),
+            holder(0x65, 1_000),
+            holder(0x64, 1_000),
+            holder(0x62, 1_000)
+        ]
+    );
+}
+
+/// L8: one instance serving two nodes is one candidate, holding both nodes' bytes.
+#[test]
+fn l8_two_nodes_on_one_instance_are_one_candidate_with_the_summed_bytes() {
+    // object(): node 0x5A holds 4,096 bytes of the page's records, node 0x5B 2,048
+    let shared = instance(0x5C, 2);
+    let fx = fixture_with(vec![(node(0x5A), shared), (node(0x5B), shared)]);
+    let ad = adapter(&fx, store_with(&[object(a())]));
+    assert_eq!(
+        ask(&ad, &lb(), &req()).unwrap().pages[0].candidates,
+        vec![CandidateHolder {
+            worker: shared,
+            local_encoded_bytes: 6_144
+        }]
+    );
+    // PRESERVE pair: two instances are two candidates
+    let fx = fixture();
+    let ad = adapter(&fx, store_with(&[object(a())]));
+    assert_eq!(
+        ask(&ad, &lb(), &req()).unwrap().pages[0].candidates.len(),
+        2
+    );
+}
+
+/// A test-only subscriber recording the field names of every ERROR event.
+#[derive(Default)]
+struct ErrorFields(std::sync::Mutex<Vec<Vec<&'static str>>>);
+
+struct Names(Vec<&'static str>);
+
+impl tracing::field::Visit for Names {
+    fn record_debug(&mut self, f: &tracing::field::Field, _: &dyn core::fmt::Debug) {
+        self.0.push(f.name());
+    }
+}
+
+impl tracing::Subscriber for ErrorFields {
+    fn enabled(&self, _: &tracing::Metadata<'_>) -> bool {
+        true
+    }
+    fn new_span(&self, _: &tracing::span::Attributes<'_>) -> tracing::span::Id {
+        tracing::span::Id::from_u64(1)
+    }
+    fn record(&self, _: &tracing::span::Id, _: &tracing::span::Record<'_>) {}
+    fn record_follows_from(&self, _: &tracing::span::Id, _: &tracing::span::Id) {}
+    fn event(&self, e: &tracing::Event<'_>) {
+        if *e.metadata().level() == tracing::Level::ERROR {
+            let mut n = Names(Vec::new());
+            e.record(&mut n);
+            self.0.lock().unwrap().push(n.0);
+        }
+    }
+    fn enter(&self, _: &tracing::span::Id) {}
+    fn exit(&self, _: &tracing::span::Id) {}
+}
+
+/// L8, the fence: an instance is its `InstanceId`, and the generation only its fence. A holder directory that answers
+/// one ID at two generations for two nodes broke its contract: `ERR_INTERNAL`, logged with the endpoint and the code
+/// only, never one generation picked silently and never two candidates for one instance. (Only this test reaches that
+/// `tracing::error!` callsite, so no parallel test can cache its interest without this subscriber.)
+#[test]
+fn deny_l8_one_instance_at_two_generations_is_internal_and_logs_the_endpoint_and_code_only() {
+    // object(): node 0x5A holds 4,096 bytes of the page's records, node 0x5B 2,048
+    let fx = fixture_with(vec![
+        (node(0x5A), instance(0x5C, 2)),
+        (node(0x5B), instance(0x5C, 3)),
+    ]);
+    let ad = adapter(&fx, store_with(&[object(a())]));
+    let log = std::sync::Arc::new(ErrorFields::default());
+    let r =
+        tracing::subscriber::with_default(std::sync::Arc::clone(&log), || ask(&ad, &lb(), &req()));
+    assert_eq!(r, Err(err::ERR_INTERNAL));
+    let events = log.0.lock().unwrap();
+    assert_eq!(events.len(), 1, "{events:?}");
+    let mut names = events[0].clone();
+    names.sort_unstable();
+    assert_eq!(
+        names,
+        vec!["code", "endpoint", "message"],
+        "the endpoint and the code only"
+    );
+    // PRESERVE pair: the same two nodes on that instance at one generation are one candidate with the summed bytes
+    let fx = fixture_with(vec![
+        (node(0x5A), instance(0x5C, 3)),
+        (node(0x5B), instance(0x5C, 3)),
+    ]);
+    let ad = adapter(&fx, store_with(&[object(a())]));
+    assert_eq!(
+        ask(&ad, &lb(), &req()).unwrap().pages[0].candidates,
+        vec![CandidateHolder {
+            worker: instance(0x5C, 3),
+            local_encoded_bytes: 6_144
+        }]
+    );
+}
+
+/// L5: from A's endpoint, B's bucket (holding the same key) and a bucket ID that exists nowhere answer identically
+/// for the same key and the same guards, so the answer never shows that the foreign bucket exists.
+#[test]
+fn deny_l5_a_foreign_bucket_and_a_bucket_that_exists_nowhere_answer_alike() {
+    let fx = fixture();
+    let b_bucket = BucketId::from_bytes([0x43; 16]).unwrap();
+    let nowhere = BucketId::from_bytes([0x44; 16]).unwrap();
+    let mut theirs = object(b());
+    theirs.bucket = b_bucket;
+    let mut m = store_with(&[object(a()), theirs]);
+    // each bucket's policy stripe 0 under its owner: B's bucket really exists, with its guard record
+    for (s, bk) in [(a(), bucket()), (b(), b_bucket)] {
+        put(
+            &mut m,
+            &s,
+            PolicyStripeKey {
+                scope: StripeScope::Bucket(bk),
+                stripe: 0,
+            }
+            .encode_in(&s)
+            .unwrap(),
+            &PolicyStripe {
+                policy_generation: 2,
+            },
+        );
+    }
+    let ad = adapter(&fx, m);
+    let read = |bk: BucketId, guards: Vec<(PolicyGuardKey, u64)>| {
+        let mut r = current(guards);
+        r.bucket = bk;
+        ask(&ad, &lb(), &r)
+    };
+    let ns3 = || vec![(PolicyGuardKey::NsPolicy { stripe: 3 }, 4)];
+    // the same key and the same guards
+    let foreign = read(b_bucket, ns3());
+    assert_eq!(foreign, Err(err::ERR_CONCEALED_NOT_FOUND));
+    assert_eq!(foreign, read(nowhere, ns3()));
+    // the shape an LB decision for that bucket has, naming the bucket's own guard: still one answer for both
+    let with_bucket_guard = |bk: BucketId| {
+        let mut g = ns3();
+        g.push((PolicyGuardKey::BucketPolicy { bucket: bk }, 2));
+        g
+    };
+    let foreign = read(b_bucket, with_bucket_guard(b_bucket));
+    assert_eq!(foreign, Err(nv_stx_errors::auz::AUZ_POLICY_CHANGED));
+    assert_eq!(foreign, read(nowhere, with_bucket_guard(nowhere)));
+    // PRESERVE pair: A's own bucket answers, in both shapes
+    assert!(read(bucket(), ns3()).is_ok());
+    assert!(read(bucket(), with_bucket_guard(bucket())).is_ok());
+}

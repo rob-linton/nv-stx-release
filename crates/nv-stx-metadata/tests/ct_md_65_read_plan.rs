@@ -431,6 +431,11 @@ fn ct_md_65_layout_tag_page_summary_and_plan_shapes() {
         placement_generation: 7,
         ttl_ms: 5_000,
         confidence: 100,
+        // 0.22 fields: the null version, no content type, no user metadata
+        public_version: None,
+        last_modified_ms: NonZeroU64::new(1).unwrap(),
+        content_type: vec![],
+        user_metadata: vec![],
     };
     assert!(lp.check_shape(2).is_ok());
     assert!(lp.check_shape(1).is_err(), "more pages than the window");

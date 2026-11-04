@@ -12,7 +12,7 @@
 // - An ID is exactly 16 bytes and never all zero. A generation is a u64 >= 1.
 // - A SEAM-02 type that has a DM-CBE form crosses as exactly those bytes, consumed whole (one owner encoding,
 //   SEAM-02 §3.16): CredentialRef, NamespaceScope, PolicyGuardKey, PolicyGuardSet, PublicVersionSelector,
-//   ByteRange, BucketContext, and (0.25) Selection<ProviderRef>.
+//   ByteRange, BucketContext, PublicVersionId (0.22) and (0.25) Selection<ProviderRef>.
 // - InstanceRef has no DM-CBE form. It is a message wire-identical to SEAM-08's `nvstx.rpc.v1.InstanceRef`
 //   (16-byte ID, generation), mirrored here rather than imported.
 // - A code field (VersionKind, ReleaseState, GuardAnswer.state, NamespaceAuthorityView.trust_class and read_audit)
@@ -149,16 +149,30 @@ message PageSummary {
   bytes layout = 5;               // LayoutTag: 1..=64 bytes, byte 0 the layout version 1..=255
 }
 
+// 0.22: one user-metadata entry, as stored in the ObjectVersion (§3.6.11 `MetadataEntry`). Never logged or rendered.
+message UserMetadataEntry {
+  bytes name = 1;                 // 1..=2,048 bytes (§3.6.11 R3, 0.22)
+  bytes value = 2;
+}
+
+// A delete marker (kind 2) carries no plan token, no pages, logical_length 0, no etag, no content_type and no
+// user_metadata; it keeps public_version and last_modified_ms (0.22). An object (kind 1) carries a plan token of
+// 1..=2,169 bytes (the sealed envelope bound). Fields 12-15 keep 1-byte tags (field numbers <= 15), which the
+// META-1 16,384-byte body bound (SEAM-08 §3.20) relies on.
 message LbReadPlan {
-  bytes plan = 1;                 // sealed ReadPlanToken (SEAM-02 token_kind 8), opaque to nv-stx-lb
+  bytes plan = 1;                 // sealed ReadPlanToken (SEAM-02 token_kind 8), opaque to nv-stx-lb; empty exactly for a delete marker
   bytes generation = 2;           // InternalGenerationId
   uint64 version_seq = 3;         // >= 1
   uint32 kind = 4;                // VersionKind: 1 Object, 2 DeleteMarker
   uint64 logical_length = 5;
-  bytes etag = 6;
+  bytes etag = 6;                 // <= 64 bytes (§3.6.11 R3)
   uint32 release_state = 7;       // ReleaseState, the §3.6.7 codes 1..=6
   repeated PageSummary pages = 8; // <= the request's window_pages
   uint64 placement_generation = 9;
   uint32 ttl_ms = 10;             // validity relative to the response, never an absolute time
   uint32 confidence = 11;         // 0..=100
+  optional bytes public_version = 12;          // 0.22: PublicVersionId, DM-CBE, consumed whole; absent: the null version; an explicit Null is refused
+  uint64 last_modified_ms = 13;                // 0.22: the version's commit time, ms since the Unix epoch, >= 1 (both kinds)
+  bytes content_type = 14;                     // 0.22: 0..=1,024 bytes as stored (R3); empty: absent
+  repeated UserMetadataEntry user_metadata = 15; // 0.22: as stored, in the stored order; names plus values <= 2,048 bytes (R3)
 }

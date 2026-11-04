@@ -11,7 +11,7 @@ workspace = true
 
 [package.metadata.nv-stx]
 seams-owned    = []
-seams-consumed = ["SEAM-03", "SEAM-13", "SEAM-14"]
+seams-consumed = ["SEAM-03", "SEAM-04", "SEAM-13", "SEAM-14"]
 layer          = "provider"
 role           = "provider"
 unsafe-policy  = "forbid"
@@ -32,6 +32,9 @@ link-mode      = "static"
 aws-lc-rs     = { workspace = true }
 nv-stx-auth   = { workspace = true }   # SEAM-14 CredentialAuthority behind C2 LookupCredential (SEAM-03 §3.16)
 nv-stx-errors = { workspace = true }
+# SEAM-03 0.22 §3.16 (f), R12 (D36 D12 part 4b): ResolveRead verifies the one inline manifest page with SEAM-04's
+# `manifest::verify_root` (L5 → L1, pure codec, no I/O)
+nv-stx-format = { workspace = true }
 # D36 WP-D0-14 S2-min-a: the SEAM-03 §3.7a traits, key and value codecs (L2) and SEAM-02 IDs (L1), lower layers
 nv-stx-metadata = { workspace = true }
 nv-stx-types    = { workspace = true }
