@@ -3,9 +3,9 @@
 | Field | Value |
 |---|---|
 | Seam ID / slug / code | SEAM-05 / object-io-protocol / IO |
-| Version | 0.3 (draft for M0 freeze) |
+| Version | 0.4 (draft for M0 freeze) |
 | Status | Draft: [ARCH] items are architecture decisions; [PROPOSED] items need M0 review |
-| Date | 31 October 2026 |
+| Date | 4 November 2026 |
 | Guarding skill | `.claude/skills/nv-stx-seam-object-io-protocol/SKILL.md` |
 | nv-stx services and tools involved | **nv-stx-storage** (owner and executor: the kernel publication guards and the `nv-stx-object-io` engine run here, with the hosted providers CP-009..CP-017 and CP-019 that write records, stage manifests and commit). **nv-stx-lb** (originates every object operation through CP-021/CP-018, relays upload windows, issues final-validation permits, relays GET output, runs cuObject control and completion; never publishes). **nv-stx-kms** (called only when CP-011 encryption or a keyed deduplication secret is selected: DEK lease, wrap and unwrap; never called on the raw path). **nv-stx-agent and its built-in management host** (serves the management views and actions over IO state: upload and commit status, processing dispositions, maintenance jobs, protection status; drains the storage role before removal; resumes data service only after durability checks; supervises the separate CP-023 provider process `nv-stx-provider@cp-023`, reached by bounded typed dispatch outside the host's failure boundary, which consumes `metering.evidence` outbox events). **nv-stx-console** (distributes the provider packages that implement this seam; has no role in, and must stay outside, the durability path). **nv-stx-verifier** (admits the devices and service identities whose workers may hold IO capabilities; not called per request). **Extension host and isolated plugin workers** (hook positions in the PUT/GET sequence, required receipts, derived-output proposals; CP-016/CP-017 planners as trusted providers). **nv-stxctl** (operator views and maintenance/disposition commands through the management API; has no publish or receipt verb). **nv-stx-plugin and the PDK MCP adapter** (named failpoints at publication phases, causal traces of the phases, real S3 scenarios). Third parties: TiKV/PD (commit transactions through CP-019), XFS and the Linux block layer (durable records through CP-014), NVIDIA DOCA/NIXL/cuObject (EC arithmetic, AES-GCM, LZ4 decompression, payload transport through CP-012/CP-015), HAProxy (TCP forwarding only, outside the durability path) |
 | Owning crates | `crates/nv-stx-object-io/` (protocol engine; owner). The guard and lifetime functions this seam specifies live in `crates/nv-stx-kernel/` modules `kernel::publication`, `kernel::protection::pins` and `kernel::authority::capability` (SEAM-01 §3.5), tagged `SEAM-05` (placement of those modules: OD-IO-01) |
@@ -1497,39 +1497,63 @@ development session owns [ARCH] (MVP §20 L1536; PDE §6 L131). Names are stable
 
 ## 6 Failure semantics
 
-IO error codes are registered in `schemas/errors/io.v1.toml` (SEAM-20 §3.4); SEAM-20 owns the taxonomy,
-retry classes and the final S3/HTTP mapping. Kind and `RetryClass` below are the SEAM-20 §3.6 IO
-classification, and the S3 column is the SEAM-20 §3.20 rendering of that kind (per-code overrides there win)
-[PROPOSED, final at the M0 freeze with SEAM-20 and SEAM-07].
+IO error codes are registered in `schemas/errors/io.v1.toml` (SEAM-20 §3.4). SEAM-20 owns the taxonomy, the
+retry classes and the final S3/HTTP mapping. This table is the single copy of the IO classification (0.4): SEAM-05
+names each code and proposes its Kind (a SEAM-20 §3.3 public code) and Retry (§3.10 `RetryClass` names, the default
+first, then any other allowed class), and SEAM-20 0.21 §3.6 accepts the table as written, with no override row.
+Every row's effect is its kind's §3.3 default: `outcome_unknown` gives `unknown`, and every other kind here gives
+`none`. The `IO_COMMIT_AMBIGUOUS` row's `ReconcileRef` is the SEAM-20 `Commit` variant, naming the candidate's
+`CommitId` (SEAM-20 INV-ERR-13); its first raise site (D9-3/D9-4) tests it. The S3 column is the SEAM-20 §3.20 rendering of the kind (per-code overrides there win) [PROPOSED, final at
+the M0 freeze with SEAM-20 and SEAM-07].
 
-| Code | Meaning | Kind / `RetryClass` (SEAM-20 §3.6) | S3 mapping (SEAM-20 §3.20) | Client-visible effect |
-|---|---|---|---|---|
-| `IO_ADMISSION_REJECTED` | Quota, staging, buffer or worker admission refused | `overloaded` / `backoff` | 503 `SlowDown` | nothing staged |
-| `IO_PROTECTION_UNSATISFIABLE` | Required domains/capacity unavailable | `insufficient_capacity` / `backoff` (`after_change`) | 503 `ServiceUnavailable` | nothing published |
-| `IO_PROTECTION_INVALID` | G8: a protection receipt is incomplete, has a member on a fenced node, or its placement generation is stale | `fenced` / `refresh` | internal refresh, then 503 `ServiceUnavailable` (server-instance fence) | nothing published |
-| `IO_PROVIDER_MISSING` / `IO_PROVIDER_FAILED` | Selected transform/protection provider absent or failed | `plugin_missing` / `after_change`; `provider_unavailable` / `after_change` (`backoff`) | 503 `ServiceUnavailable` (SEAM-20 OD-ERR-05) | explicit error, no fallback |
-| `IO_DECODER_UNAVAILABLE` | Recorded codec/suite has no provider | `plugin_missing` / `after_change` | 503 `ServiceUnavailable` per SEAM-20 (`plugin_missing`, OD-ERR-05) | explicit error |
-| `IO_PERMIT_MISMATCH` (Retired) | Not registered: a permit that does not match is raised by the SEAM-09 matcher as `TR_PERMIT_MISMATCH` (RPC `PERMIT_MISMATCH`); S3 mapping per SEAM-20 §3.6 and SEAM-07 | - | - | candidate abandoned |
-| `IO_PRECONDITION_FAILED` | Conditional head check failed | `revision_conflict` / `no` | 412 `PreconditionFailed` | nothing published |
-| `IO_PUBLISH_CONFLICT` | Commit conflict after bounded retries | `overloaded` / `backoff` | 503 `SlowDown` (nv-stx-lb does not retry, SEAM-20 §3.10) | nothing published |
-| `IO_FENCED` | Stale epoch, writer fence or lease | `fenced` / `refresh` | 409 `OperationAborted` (documented retryable conflict, SEAM-06); 503 `ServiceUnavailable` when the fenced party is a server instance | nothing published |
-| `IO_AUTHZ_CHANGED` | Authority revoked between admission and commit | `permission_denied` / `no` | 403 `AccessDenied` | nothing published |
-| `IO_VALIDATION_DENIED` / `IO_VALIDATION_INDETERMINATE` / `IO_VALIDATION_INCOMPLETE` | Required gate result | `gate_rejected` / `no` (DENIED); `gate_indeterminate` / `after_change` (INDETERMINATE, INCOMPLETE) | 403 `AccessDenied` + product extension per SEAM-07 | nothing published (validate-before-publication) |
-| `IO_PIPELINE_REVOKED` | Binding/provider generation revoked | `stale_generation` / `refresh` | 503 `ServiceUnavailable` | nothing published |
-| `IO_REUSE_LOST` | G9: a reuse pin no longer holds (record retiring or live generation moved) | `stale_generation` / `refresh` | none: internal re-encode into a fresh record; 503 `ServiceUnavailable` only if the refresh fails | nothing published until re-encoded |
-| `IO_QUOTA` | Reservation missing or insufficient at commit | `quota_exceeded` / `after_change` | 403 `QuotaExceeded` (SEAM-20; OD-S3-10) | nothing published |
-| `IO_RETENTION_PROTECTED` | Object Lock retention or legal hold blocks deletion | `retention_protected` / `no` | 403 `AccessDenied` | nothing deleted |
-| `IO_CANDIDATE_ABANDONED` | Candidate abandoned before commit | `internal` / `client_restart` | 500 `InternalError` | nothing published |
-| `IO_COMMIT_AMBIGUOUS` | Outcome unknown after reconcile deadline | `outcome_unknown` / `reconcile` (effect `unknown`) | 500 `InternalError` (never success) | maybe committed; retries reconcile |
-| `IO_NOT_FOUND` | No such key/version/upload | `not_found` / `no` | `NoSuchKey`/`NoSuchVersion`/`NoSuchUpload` | none |
-| `IO_NOT_RELEASED` | Version pending/denied release | `not_released` / `after_change` | 403 `InvalidObjectState` (SEAM-20 §3.20; extension per SEAM-07) | none |
-| `IO_INTEGRITY_FAILURE` | Checksum/AEAD failure on all usable sources | `integrity_failure` / `after_change` | 500 `InternalError`; scrub/repair proposal raised | no bad bytes released |
-| `IO_STALE_LOCATION` | Hint or location stale (internal) | `stale_generation` / `refresh` | none | refreshed transparently |
-| `IO_STREAM_TERMINATED` | Failure after response bytes started | `transport_failure` / `client_restart` | connection aborted | never a different version spliced |
-| `IO_CROSS_NAMESPACE` | Foreign identifier | `not_found` (concealment table) / `no` | no disclosure (`NoSuchBucket`/`AccessDenied` per SEAM-07) | none |
-| `IO_LIMIT_EXCEEDED` | Part number/size/object size limit | `limit_exceeded` / `no` | `EntityTooLarge`/`EntityTooSmall`/`InvalidPart`/`InvalidArgument` | none |
-| `IO_CAPABILITY_INVALID` | Expired, revoked or out-of-scope capability | `fenced` / `refresh` (re-issue via kernel) | internal refresh, then 503 `ServiceUnavailable` (SEAM-20 `fenced`, server-instance override) | none |
-| `IO_MAINTENANCE_REJECTED` | Proposal failed validation or apply guards | `state_conflict` / `refresh` (planner replans) | none (management status) | no data change |
+Ordinals (0.4) [PROPOSED]:
+
+- A row's position in this table is its ordinal in domain `0x05`: row 1 is ordinal 1.
+- 0.4 fixes the order. The `IO_GENERATION_EXISTS` insertion at position 20 is the last insertion, made before any IO
+  code was registered.
+- From 0.4 on, a new code is appended at the end. A row is never deleted, renamed or moved, and a withdrawn code
+  stays as a Retired row whose ordinal becomes a `[[reserved]]` ordinal of the fragment.
+- `Registered` names what the fragment does with the row:
+  - `0.4`: registered at its ordinal since SEAM-05 0.4.
+  - `held`: classified, not yet registered. The ordinal is kept for this code alone (SEAM-20 §3.6 "held rule"). The
+    code is registered only at that ordinal, in the change that adds its first raise site.
+  - `reserved`: retired. The ordinal is never registered.
+- A raise site can name only a registered code, because a held code has no generated constant.
+  `crates/nv-stx-errors/tests/ct_err_02_io_seam05_table.rs` reads this table and compares every row with the
+  registry (CT-ERR-02).
+
+| Code | Meaning | Kind | Retry | Registered | S3 mapping (SEAM-20 §3.20) | Client-visible effect |
+|---|---|---|---|---|---|---|
+| `IO_ADMISSION_REJECTED` | Quota, staging, buffer or worker admission refused | `overloaded` | `backoff` | 0.4 | 503 `SlowDown` | nothing staged |
+| `IO_PROTECTION_UNSATISFIABLE` | Required domains/capacity unavailable | `insufficient_capacity` | `backoff`, `after_change` | held | 503 `ServiceUnavailable` | nothing published |
+| `IO_PROTECTION_INVALID` | G8: a protection receipt is incomplete, has a member on a fenced node, or its placement generation is stale | `fenced` | `refresh` | held | internal refresh, then 503 `ServiceUnavailable` (server-instance fence) | nothing published |
+| `IO_PROVIDER_MISSING` | Selected transform/protection provider absent | `plugin_missing` | `after_change` | held | 503 `ServiceUnavailable` (SEAM-20 OD-ERR-05) | explicit error, no fallback |
+| `IO_PROVIDER_FAILED` | Selected transform/protection provider failed | `provider_unavailable` | `after_change`, `backoff` | held | 503 `ServiceUnavailable` (SEAM-20 OD-ERR-05) | explicit error, no fallback |
+| `IO_DECODER_UNAVAILABLE` | Recorded codec/suite has no provider | `plugin_missing` | `after_change` | held | 503 `ServiceUnavailable` per SEAM-20 (`plugin_missing`, OD-ERR-05) | explicit error |
+| `IO_PERMIT_MISMATCH` (Retired) | Not registered: a permit that does not match is raised by the SEAM-09 matcher as `TR_PERMIT_MISMATCH` (RPC `PERMIT_MISMATCH`); S3 mapping per SEAM-20 §3.6 and SEAM-07 | - | - | reserved | - | candidate abandoned |
+| `IO_PRECONDITION_FAILED` | Conditional head check failed | `revision_conflict` | `no` | 0.4 | 412 `PreconditionFailed` | nothing published |
+| `IO_PUBLISH_CONFLICT` | Commit conflict after bounded retries | `overloaded` | `backoff` | 0.4 | 503 `SlowDown` (nv-stx-lb does not retry, SEAM-20 §3.10) | nothing published |
+| `IO_FENCED` | Stale epoch, writer fence or lease | `fenced` | `refresh` | held | 409 `OperationAborted` (documented retryable conflict, SEAM-06); 503 `ServiceUnavailable` when the fenced party is a server instance | nothing published |
+| `IO_AUTHZ_CHANGED` | Authority revoked between admission and commit | `permission_denied` | `no` | held | 403 `AccessDenied` | nothing published |
+| `IO_VALIDATION_DENIED` | Required gate result: denied | `gate_rejected` | `no` | held | 403 `AccessDenied` + product extension per SEAM-07 | nothing published (validate-before-publication) |
+| `IO_VALIDATION_INDETERMINATE` | Required gate result: indeterminate | `gate_indeterminate` | `after_change` | held | 403 `AccessDenied` + product extension per SEAM-07 | nothing published (validate-before-publication) |
+| `IO_VALIDATION_INCOMPLETE` | Required gate result: incomplete | `gate_indeterminate` | `after_change` | held | 403 `AccessDenied` + product extension per SEAM-07 | nothing published (validate-before-publication) |
+| `IO_PIPELINE_REVOKED` | Binding/provider generation revoked | `stale_generation` | `refresh` | held | 503 `ServiceUnavailable` | nothing published |
+| `IO_REUSE_LOST` | G9: a reuse pin no longer holds (record retiring or live generation moved) | `stale_generation` | `refresh` | held | none: internal re-encode into a fresh record; 503 `ServiceUnavailable` only if the refresh fails | nothing published until re-encoded |
+| `IO_QUOTA` | Reservation missing or insufficient at commit | `quota_exceeded` | `after_change` | held | 403 `QuotaExceeded` (SEAM-20; OD-S3-10) | nothing published |
+| `IO_RETENTION_PROTECTED` | Object Lock retention or legal hold blocks deletion | `retention_protected` | `no` | held | 403 `AccessDenied` | nothing deleted |
+| `IO_CANDIDATE_ABANDONED` | Candidate abandoned before commit | `internal` | `client_restart` | 0.4 | 500 `InternalError` | nothing published |
+| `IO_GENERATION_EXISTS` | A PUT's generation already names a committed version at the key (the detection points are the PUT-generation contract's). "Exists" means committed; reuse of an abandoned attempt's generation is SEAM-03 OD-MD-34 | `internal` | `no` | 0.4 | 500 `InternalError` | nothing published; a security event; the generation is never re-issued |
+| `IO_COMMIT_AMBIGUOUS` | Outcome unknown after reconcile deadline | `outcome_unknown` | `reconcile` | 0.4 | 500 `InternalError` (never success) | maybe committed (effect `unknown`); retries reconcile |
+| `IO_NOT_FOUND` | No such key/version/upload | `not_found` | `no` | 0.4 | `NoSuchKey`/`NoSuchVersion`/`NoSuchUpload` | none |
+| `IO_NOT_RELEASED` | Version pending/denied release | `not_released` | `after_change` | held | 403 `InvalidObjectState` (SEAM-20 §3.20; extension per SEAM-07) | none |
+| `IO_INTEGRITY_FAILURE` | Checksum/AEAD failure on all usable sources | `integrity_failure` | `after_change` | 0.4 | 500 `InternalError`; scrub/repair proposal raised | no bad bytes released |
+| `IO_STALE_LOCATION` | Hint or location stale (internal) | `stale_generation` | `refresh` | held | none | refreshed transparently |
+| `IO_STREAM_TERMINATED` | Failure after response bytes started | `transport_failure` | `client_restart` | 0.4 | connection aborted | never a different version spliced |
+| `IO_CROSS_NAMESPACE` | Foreign identifier, rendered through the SEAM-20 concealment table | `not_found` | `no` | held | no disclosure (`NoSuchBucket`/`AccessDenied` per SEAM-07) | none |
+| `IO_LIMIT_EXCEEDED` | Part number/size/object size limit | `limit_exceeded` | `no` | held | `EntityTooLarge`/`EntityTooSmall`/`InvalidPart`/`InvalidArgument` | none |
+| `IO_CAPABILITY_INVALID` | Expired, revoked or out-of-scope capability; the kernel re-issues it on refresh | `fenced` | `refresh` | held | internal refresh, then 503 `ServiceUnavailable` (SEAM-20 `fenced`, server-instance override) | none |
+| `IO_MAINTENANCE_REJECTED` | Proposal failed validation or apply guards; the planner replans on refresh | `state_conflict` | `refresh` | held | none (management status) | no data change |
 
 Retry and timeout rules:
 
@@ -1724,7 +1748,7 @@ privileged API (MKT §16 L720; PDE §7 L153).
 | SEAM-17 management-api (MGT) | Routes over IO state | Upload/commit status, dispositions, maintenance jobs, protection status |
 | SEAM-18 telemetry-audit (TEL) | Spans per step, counters, audit capture | Span per step (`io.*` names in SEAM-18 §3.14) with attribute `phase` = `IoStep` (§3.8); E11 audit through `audit.required` (path T1); A2 read-audit begin/complete through `AuditAdmission` (path S1, §3.21 R3/R7, OD-TEL-05) |
 | SEAM-19 deployment-runtime (DEP) | Configuration for IO defaults; storage-role drain | §3.30 defaults as config keys |
-| SEAM-20 errors-retries (ERR) | Taxonomy and mapping | §6 codes in `schemas/errors/io.v1.toml` (§3.4); classification of `TR_PERMIT_MISMATCH` (§3.6) |
+| SEAM-20 errors-retries (ERR) | Taxonomy and mapping | §6 codes in `schemas/errors/io.v1.toml` (§3.4): since 0.4 (SEAM-20 0.21) the fragment registers nine codes at their table-position ordinals, ordinal 7 reserved, and every other live row is held under SEAM-20 §3.6's held rule; §6 is the only copy of the IO classification; classification of `TR_PERMIT_MISMATCH` (§3.6) |
 | SEAM-21 admission-quotas (ADM) | Reservations and backpressure | `ReservationId`, G10, E8, `metering.evidence` reconciliation (§3.9.3) |
 | SEAM-22 kms-service (KMS) | Server side of key operations | indirect only |
 | SEAM-23 console-distribution (CON) | Distributes provider packages | none on the data path |
@@ -1931,3 +1955,4 @@ A change to this seam updates, in the same change set (router skill `nv-stx-seam
 | 0.1 | 1 November 2026 | D25-D29 sweep (lane nv-stx, doc owner): §9 fsp01 facts follow D26 (DOCA 3.5.0098) and run control follows D25 (`card-guard` heartbeat, throttle-signal pull-back, no run cap); version unchanged (editorial, no contract change) |
 | 0.2 | 1 November 2026 | Gate A pass, WP-M0-18 task 8 (lane nv-stx5, with lane nv-stx as document owner, and SEAM-18 0.4). OD-IO-18 closed at its recommended default: the in-commit `audit.required` outbox event (E11, SEAM-18 path T1) is the publication's audit source; the separate `VersionSeq`-ordered spool is not adopted; export is SEAM-18's (R1 `audit-sealer`, R2 copies). §12 row and the E11 tag updated; `SEAM_VERSION` 0.2. No new INV, CT or OD; no behaviour change and no [ARCH] statement changed |
 | 0.3 | 3 November 2026 | Pipeline digest and permit verdict (lane nv-stx, owner; D36 WP-D0-13 X5-b2, the first real PUT). **Why:** SEAM-03 §3.6.2 requires `representation.pipeline_digest` (SHA-256, 32 bytes) on every ObjectVersion, but no seam defined its input, and the only writer (CP-019's `tikv-pd-fit` scenario) wrote a constant. SEAM-08 0.6 rule 14 (a) (#507) needs a home for the verified-permit verdict. **Change (§3.12):** the pipeline digest is defined (label, pipeline generation, both selections, the encryption summary and the record format version, in SEAM-02 DM-CBE), with a golden example. `PermitVerdict` gets its logical content and byte home: the StagingLease body, plus the skeleton's interim rule that a crash before commit abandons the candidate. New INV-IO-53 and CT-IO-58. Code: `nv_stx_object_io::pipeline::digest`; object-io gains the aws-lc-rs edge (SEAM-01 INV-WS-10, the one crypto API), which the engine's running SHA-256 for permit matching also uses. `SEAM_VERSION` 0.3. No OD changed and no [ARCH] statement changed |
+| 0.4 | 4 November 2026 | IO-REG, the IO error fragment (lane nv-stx, owner of SEAM-05, SEAM-20 and SEAM-03; XO ruling of 4 November 2026: IO-REG ships before X7 and X5-b2; with SEAM-20 0.21 and SEAM-03 0.23; [PROPOSED]). **Why:** no IO code was registered, so X5-b2 and D9-3/D9-4 could not raise one and a DEV-0 runner negative could not expect one. **§6:** the table gets separate `Kind` and `Retry` columns and a `Registered` column. Its rows are in ordinal order: the two combined rows are split in written order (`IO_PROVIDER_MISSING`, `IO_PROVIDER_FAILED`; the three `IO_VALIDATION_*`), and Retry lists the default first, then the other allowed class. The new row `IO_GENERATION_EXISTS` sits at position 20, with Kind `internal` and Retry `no`, because a reused generation is not retryable. "Exists" means committed, and reuse of an abandoned attempt's generation is SEAM-03 OD-MD-34. The preamble says the table is the single copy of the IO classification (SEAM-20 0.21 removes its duplicate) and that every row's effect is its kind's §3.3 default, with `IO_COMMIT_AMBIGUOUS` carrying the `ReconcileRef::Commit` variant (tested at its first raise site, D9-3/D9-4). It also fixes the ordinal rule: position = ordinal, 0.4 fixes the order, new codes are appended, and no row is deleted, renamed or moved. **Registration:** `schemas/errors/io.v1.toml` registers the nine codes raised from X5-b2 and D9-3/D9-4 (ordinals 1, 8, 9, 19, 20, 21, 22, 24, 26); ordinal 7 (`IO_PERMIT_MISMATCH`, retired) is reserved; the other live rows are held. The golden fixture `schemas/errors/fixtures/io/codes.v1.json` pins all 30 positions. §11 SEAM-20 row updated. `SEAM_VERSION` 0.4. No INV, CT or OD of this seam changed, and no [ARCH] statement changed |
