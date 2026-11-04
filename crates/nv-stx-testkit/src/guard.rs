@@ -1577,6 +1577,12 @@ mod tests {
             reason(&parse_ip_sample(&not_set)),
             "unreadable:IPEgressPackets"
         );
+        // The literal fsp01's systemd printed for an unset counter (dev0-ct-dep-84-02-measure, `pc-before`).
+        let no_data = show("ab12", "3", "4", "[no data]", "400");
+        assert_eq!(
+            reason(&parse_ip_sample(&no_data)),
+            "unreadable:IPEgressBytes"
+        );
         let empty = show("ab12", "3", "", "300", "400");
         assert_eq!(
             reason(&parse_ip_sample(&empty)),
