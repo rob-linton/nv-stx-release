@@ -821,10 +821,11 @@ fn preserve_empty_object_publishes() {
     assert!(matches!(p.entries, Entries::Leaf(ref l) if l.is_empty()));
 }
 
-/// P4 PRESERVE: the generation is the `PutRequest`'s, byte for byte, everywhere it is written, and never the commit,
-/// manifest or record bytes (the CT-IO-59 PRESERVE's W6 half; its versionId half waits for a versioning provider).
+/// P4 PRESERVE (CT-IO-59 PRESERVE, W6 half; INV-IO-54): the generation is the `PutRequest`'s (the token-bound
+/// `PutTarget.generation`), byte for byte, everywhere it is written, and never the commit, manifest or record bytes. The
+/// versionId half waits for a versioning provider (D37); `WriteContext.generation` is D9-3's.
 #[test]
-fn preserve_generation_is_adopted() {
+fn ct_io_59_preserve_generation_is_adopted() {
     let ctx = context();
     let md = Mem::default();
     let c = Case::new(0x11, 0x61, &[10]);
@@ -1057,22 +1058,19 @@ fn deny_ambiguous_commit_no_outcome() {
     assert_eq!(counts(&md), (1, 1, 0, 0));
 }
 
-/// D7 DENY (CT-IO-59 DENY, W6/E2 half; the W1 half is D9-3's): another commit's version at the PUT's generation gives
-/// `IO_GENERATION_EXISTS` after one begin and no commit; the same commit replayed gives `IO_COMMIT_AMBIGUOUS`, also
-/// under `If-None-Match: *` (R3 is evaluated before G3, plan §14 M-1).
+/// D7 DENY (CT-IO-59 DENY, W6/E2 half; the W1 half is D9-3's; INV-IO-54): another commit's version at the PUT's
+/// generation gives `IO_GENERATION_EXISTS` on the first evaluation (one begin, no commit, never a retried conflict or
+/// 412, also under `If-None-Match: *`), and the first version is untouched.
 #[test]
-fn deny_generation_exists() {
+fn ct_io_59_deny_generation_exists() {
     let ctx = context();
     let md = Mem::default();
     run(&md, &ctx, &Case::new(0x11, 0x61, &[10])).unwrap();
-    let before = counts(&md);
-    let e = run(&md, &ctx, &Case::new(0x11, 0x62, &[20])).unwrap_err();
-    assert_eq!(e.code(), io::IO_GENERATION_EXISTS);
-    assert_eq!(counts(&md), (before.0 + 1, before.1, before.2, before.3));
     for cond in [PutCondition::None, PutCondition::IfNoneMatchAny] {
-        let e = run(&md, &ctx, &Case::new(0x11, 0x61, &[10]).with(cond)).unwrap_err();
-        assert_eq!(e.code(), io::IO_COMMIT_AMBIGUOUS);
-        assert_eq!(e.effect(), Effect::Unknown);
+        let before = counts(&md);
+        let e = run(&md, &ctx, &Case::new(0x11, 0x62, &[20]).with(cond)).unwrap_err();
+        assert_eq!(e.code(), io::IO_GENERATION_EXISTS);
+        assert_eq!(counts(&md), (before.0 + 1, before.1, before.2, before.3));
     }
     let v = read::<ObjectVersion>(&md, &ctx, &version_key(0x11))
         .unwrap()
@@ -1082,7 +1080,32 @@ fn deny_generation_exists() {
         vec![0x61; 16],
         "the first version is untouched"
     );
-    assert_eq!(counts(&md).1, before.1);
+}
+
+/// D7 PRESERVE (CT-IO-59 PRESERVE, own `CommitId`; INV-IO-54, INV-IO-21): a version at the generation that carries the
+/// candidate's own `CommitId` is its own commit, sent to reconcile (`IO_COMMIT_AMBIGUOUS`, `Effect::Unknown`,
+/// `ReconcileRef::Commit` of that commit), never refused as `IO_GENERATION_EXISTS` and never committed twice, also under
+/// `If-None-Match: *` (R3 is evaluated before G3, plan §14 M-1).
+#[test]
+fn ct_io_59_preserve_own_commit_id_goes_to_reconcile() {
+    let ctx = context();
+    let md = Mem::default();
+    run(&md, &ctx, &Case::new(0x11, 0x61, &[10])).unwrap();
+    let before = counts(&md);
+    for cond in [PutCondition::None, PutCondition::IfNoneMatchAny] {
+        let e = run(&md, &ctx, &Case::new(0x11, 0x61, &[10]).with(cond)).unwrap_err();
+        assert_eq!(e.code(), io::IO_COMMIT_AMBIGUOUS);
+        assert_ne!(e.code(), io::IO_GENERATION_EXISTS);
+        assert_eq!(e.effect(), Effect::Unknown);
+        assert_eq!(
+            e.reconcile(),
+            Some(&ReconcileRef::Commit {
+                commit_id: u128::from_be_bytes([0x61; 16])
+            })
+        );
+    }
+    assert_eq!(counts(&md).1, before.1, "never committed twice");
+    assert_eq!(counts(&md).2, 1);
 }
 
 fn foreign_version(ctx: &RequestContext) -> (Vec<u8>, Vec<u8>) {
@@ -1090,11 +1113,11 @@ fn foreign_version(ctx: &RequestContext) -> (Vec<u8>, Vec<u8>) {
     row(ctx, &theirs.version_key, &theirs.version)
 }
 
-/// D8 DENY (CT-IO-59, concurrent insert): a version inserted at the generation between the read and the commit makes
-/// the commit conflict; the retry re-reads the version key and ends `IO_GENERATION_EXISTS`, never
+/// D8 DENY (CT-IO-59, concurrent insert; INV-IO-54): a version inserted at the generation between the read and the
+/// commit makes the commit conflict; the retry re-reads the version key and ends `IO_GENERATION_EXISTS` at E2, never
 /// `IO_PUBLISH_CONFLICT`.
 #[test]
-fn deny_generation_race() {
+fn ct_io_59_deny_generation_race() {
     let ctx = context();
     let md = Mem::default();
     let (k, b) = foreign_version(&ctx);
@@ -1111,7 +1134,7 @@ fn deny_generation_race() {
 /// D8b DENY (plan §15 M-9): the insert lands on the last attempt's commit; the read-only check after the last conflict
 /// still ends `IO_GENERATION_EXISTS`.
 #[test]
-fn deny_generation_race_on_last_attempt() {
+fn ct_io_59_deny_generation_race_on_last_attempt() {
     let ctx = context();
     let md = Mem::default();
     let (k, b) = foreign_version(&ctx);
