@@ -32,7 +32,8 @@
 use std::sync::{Arc, Mutex};
 
 use nv_stx_auth::local::{
-    CredentialState, LocalCredentialRecord, LocalCredentialStore, LoginName, PhcString, StoreError,
+    CredentialState, LocalCredentialRecord, LocalCredentialStore, LoginName, PhcString, Recorded,
+    StoreError,
 };
 use nv_stx_auth::node::bootstrap::{
     ActivationClaim, BootstrapStore, ClaimState, CommitOutcome, FirstAdmin,
@@ -451,26 +452,27 @@ impl LocalCredentialStore for JournalBootstrapStore {
         credential: CredentialId,
         generation: CredentialGeneration,
         rehash: Option<PhcString>,
-    ) -> Result<(), StoreError> {
+    ) -> Result<Recorded, StoreError> {
         self.with(|inner, j| {
-            let Some(verifier) = rehash else {
-                return Ok(());
-            };
+            // SEAM-14 §3.4 (0.15): the verification is checked against the current record, rehash or not. A credential
+            // gone, no longer Active or at another generation (a reset, disable or revoke landed during the hash) is
+            // Stale: nothing is written and the login is refused, and a stale rehash never overwrites a newer verifier
             let Some(current) = inner
                 .fold
                 .accounts
                 .iter()
                 .find(|a| a.record.credential_id == credential)
             else {
-                return Ok(());
+                return Ok(Recorded::Stale);
             };
-            // a stale rehash never overwrites a newer verifier: only an Active credential still at the verified
-            // generation is rewritten (SEAM-14 §3.4)
             if current.record.state != CredentialState::Active
                 || current.record.generation != generation
             {
-                return Ok(());
+                return Ok(Recorded::Stale);
             }
+            let Some(verifier) = rehash else {
+                return Ok(Recorded::Current);
+            };
             let next = AccountRecord {
                 record: LocalCredentialRecord {
                     verifier,
@@ -481,7 +483,7 @@ impl LocalCredentialStore for JournalBootstrapStore {
             let bytes = codec::encode_account(&next).map_err(|_| StoreError::Unavailable)?;
             append(inner, j, &[(ACCOUNT_RECORD_TYPE, PAYLOAD_VERSION, bytes)])?;
             inner.fold.put_account(next);
-            Ok(())
+            Ok(Recorded::Current)
         })
     }
 }
@@ -693,7 +695,7 @@ mod tests {
         );
         assert_eq!(
             h.record_verified(credential(1), CredentialGeneration::FIRST, None),
-            un,
+            un.map(|()| Recorded::Current),
             "{case}: record_verified"
         );
         assert_eq!(h.node_realm(), un.map(|()| realm()), "{case}: node_realm");
@@ -1558,10 +1560,10 @@ mod tests {
         let h = handle(&j);
         create_and_consume(&h);
         let n = frame_count(&j);
-        // without a rehash nothing is written
+        // without a rehash nothing is written, and the current credential answers Current
         assert_eq!(
             h.record_verified(credential(1), CredentialGeneration::FIRST, None),
-            Ok(())
+            Ok(Recorded::Current)
         );
         assert_eq!(frame_count(&j), n);
         let fresh = policy().hash(&pw()).unwrap();
@@ -1571,7 +1573,7 @@ mod tests {
                 CredentialGeneration::FIRST,
                 Some(fresh.clone())
             ),
-            Ok(())
+            Ok(Recorded::Current)
         );
         assert_eq!(frame_count(&j), n + 1);
         drop((h, j));
@@ -1616,15 +1618,22 @@ mod tests {
                 PHC.replace("lJEYvFCBMfcoXmiagrm8RQ", "aRTfBalBDNGfU42kDYrdzA"),
             ))
         };
-        // DENY: a stale generation, and a disabled credential
-        assert_eq!(
-            h.record_verified(credential(1), generation(2), new()),
-            Ok(())
-        );
-        assert_eq!(
-            h.record_verified(credential(2), CredentialGeneration::FIRST, new()),
-            Ok(())
-        );
+        // DENY: a stale generation, a disabled credential and an unknown one are Stale, with or without a rehash (the
+        // login is then refused), and nothing is written
+        for rehash in [new(), None] {
+            assert_eq!(
+                h.record_verified(credential(1), generation(2), rehash.clone()),
+                Ok(Recorded::Stale)
+            );
+            assert_eq!(
+                h.record_verified(credential(2), CredentialGeneration::FIRST, rehash.clone()),
+                Ok(Recorded::Stale)
+            );
+            assert_eq!(
+                h.record_verified(credential(9), CredentialGeneration::FIRST, rehash),
+                Ok(Recorded::Stale)
+            );
+        }
         assert_eq!(frame_count(&j), n, "nothing written");
         assert_eq!(
             h.lookup(realm(), &name("admin1"))
@@ -1637,7 +1646,7 @@ mod tests {
         // PRESERVE: the Active credential at its generation is rewritten
         assert_eq!(
             h.record_verified(credential(1), CredentialGeneration::FIRST, new()),
-            Ok(())
+            Ok(Recorded::Current)
         );
         assert_eq!(frame_count(&j), n + 1);
         assert_ne!(
