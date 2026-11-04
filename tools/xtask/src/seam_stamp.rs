@@ -4009,10 +4009,23 @@ mod tests {
             alone.set(src, view.read(src).unwrap());
             let mut alone_errs = Vec::new();
             let woke = generate_on(&alone, &mut alone_errs);
+            // The error half holds only while every generate_on error names the generator whose branch raised it, as
+            // "INV-WS-63: <name> on the stamped view: …" (nv-stx's and nv-stx3's #645 review notes); the assert below
+            // keeps that true, so an unnamed error can never stand in for this generator's branch.
+            let prefix = |name: &str| format!("INV-WS-63: {name} on the stamped view: ");
+            for e in &alone_errs {
+                assert!(
+                    crate::codegen::GENERATORS
+                        .iter()
+                        .any(|o| e.starts_with(&prefix(o.name))),
+                    "{}: a generate_on error names no generator: {e}",
+                    g.name
+                );
+            }
             assert!(
                 woke.iter()
                     .any(|(p, _)| p.starts_with(&format!("{}/", g.out_dir)))
-                    || alone_errs.iter().any(|e| e.contains(g.name)),
+                    || alone_errs.iter().any(|e| e.starts_with(&prefix(g.name))),
                 "{}: {src} alone does not run its generate_on branch (not the gating source)",
                 g.name
             );

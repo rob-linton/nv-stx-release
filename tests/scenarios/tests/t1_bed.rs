@@ -518,7 +518,8 @@ print(json.dumps(out))"
 /// bed's PD/TiKV is a follow-up. DENY: with no `nvstx_meta` block, `arm_start` is NoData ("no bed metadata plane yet")
 /// and the launcher is never run. PRESERVE (paired): with the block, the launcher's start is run and the arm.env
 /// written carries the PD endpoints and the storage-service, metadata and trust paths, and no credential fixture
-/// (XO Q1 (b)); the trust bundle is the session CA followed by the meta CA. A recording transport, no host touched.
+/// (XO Q1 (b)); Q8: the trust bundle is the session CA alone and the meta CA travels as its own file
+/// (`NVSTX_METADATA_TRUST`, `metadata-trust.pem`), so the two never cross. A recording transport, no host touched.
 #[test]
 fn the_nvstx_arm_needs_a_metadata_plane_and_carries_no_credential() {
     let d = scratch("nvstx-meta");
@@ -561,6 +562,10 @@ print(json.dumps(out))"
         format!("NVSTX_METADATA_KEY={}/metadata.key\n", rem.display()),
         format!("NVSTX_STORAGE_TRUST={}/storage-trust.pem\n", rem.display()),
         format!(
+            "NVSTX_METADATA_TRUST={}/metadata-trust.pem\n",
+            rem.display()
+        ),
+        format!(
             "NVSTX_STORAGE_SERVICE_CERT={}/storage-service.crt\n",
             rem.display()
         ),
@@ -575,7 +580,8 @@ print(json.dumps(out))"
         !env.contains("CRED") && !env.contains("creds"),
         "a credential in arm.env: {env}"
     );
-    assert_eq!(pre["trust"], "SESSION-CA\nMETA-CA\n", "{r}");
+    // DENY: the meta-plane CA is no longer in storage's service-plane bundle; PRESERVE: it is put as its own file
+    assert_eq!(pre["trust"], "SESSION-CA\n", "{r}");
     let puts: Vec<&str> = pre["puts"]
         .as_array()
         .unwrap()
@@ -584,6 +590,10 @@ print(json.dumps(out))"
         .collect();
     assert!(
         puts.iter().any(|p| p.ends_with("pki/metadata.key")),
+        "{puts:?}"
+    );
+    assert!(
+        puts.iter().any(|p| p.ends_with("pki/metadata-trust.pem")),
         "{puts:?}"
     );
     assert!(!puts.iter().any(|p| p.contains("creds")), "{puts:?}");

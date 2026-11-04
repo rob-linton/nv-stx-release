@@ -4,7 +4,8 @@
 //! `READY=1` means local startup only (SEAM-19 §3.5 L547; INV-DEP-31 keeps management and data readiness apart): the
 //! configuration is valid, every `<mount>/nv-stx/` pool root exists (0700, SEAM-04 §3.4), and both local listeners
 //! are bound and listening. Pool provisioning proper (`POOL.desc`, `LOCK`, segments) is CP-014's, with the data path. No
-//! metadata connection is made yet.
+//! metadata connection is made, except (Q8) in a `bed-config-source` build whose config names `[metadata] bed_source`:
+//! there [`crate::meta_host::build`] connects CP-019 to PD before READY, so storage can answer C2 META.
 //!
 //! `rpc.sock` (SEAM-12 0x0021) is opened through the shared SEQPACKET helper (`nv_stx_transport::local_ipc::seqpacket`,
 //! D9-1b). In a `bed-file-identity` build its connections go to the nvrpc/1 acceptor ([`crate::acceptor`]), after storage
@@ -384,6 +385,25 @@ async fn start_and_serve(cfg: &StorageConfig) -> Result<(), StartError> {
     #[cfg(feature = "bed-file-identity")]
     let ident = crate::acceptor::BedIdentity::load(&cfg.identity)
         .map_err(|e| StartError::Config(format!("bed identity refused: {e}")))?;
+    // Q8 (bed-config-source build): the C2 META host is built before any pool or socket file is written: its C2
+    // trust-domain gate and the bed source refuse with 78, an unreachable PD with 70, and neither reports READY
+    #[cfg(feature = "bed-config-source")]
+    let meta: Option<Arc<dyn crate::acceptor::MetaServe>> = crate::meta_host::build(cfg, &ident)
+        .await
+        .map_err(|e| match e {
+            crate::meta_host::HostRefused::Config(s) => {
+                StartError::Config(format!("META host refused: {s}"))
+            }
+            crate::meta_host::HostRefused::Internal(s) => {
+                StartError::Internal(format!("META host: {s}"))
+            }
+        })?
+        .map(|h| h as Arc<dyn crate::acceptor::MetaServe>);
+    // every other bed build has no META host: META is refused (8) and bit 15 is never offered
+    #[cfg(all(feature = "bed-file-identity", not(feature = "bed-config-source")))]
+    let meta: Option<Arc<dyn crate::acceptor::MetaServe>> = None;
+    #[cfg(feature = "bed-file-identity")]
+    let serves_meta = meta.is_some();
     // step 5
     prepare_pools(cfg)?;
     // step 6
@@ -399,7 +419,7 @@ async fn start_and_serve(cfg: &StorageConfig) -> Result<(), StartError> {
     // the accept threads run before READY, so a peer that connects at READY is served
     #[cfg(feature = "bed-file-identity")]
     let rpc_acceptor =
-        crate::acceptor::ProcessCtx::new(ident, &cfg.rpc_socket(), cfg.topology.clone())
+        crate::acceptor::ProcessCtx::new(ident, &cfg.rpc_socket(), cfg.topology.clone(), meta)
             .map_err(|e| internal("nvrpc/1 acceptor", e))
             .and_then(|ctx| {
                 crate::acceptor::Acceptor::spawn(rpc_listener, Arc::new(ctx))
@@ -444,7 +464,11 @@ async fn start_and_serve(cfg: &StorageConfig) -> Result<(), StartError> {
     }
     // a READY storage that serves nothing must say so (plan §9.1 M9)
     #[cfg(feature = "bed-file-identity")]
-    let _ = notifier.status("bed nvrpc/1 acceptor (no method served before D9-1)");
+    let _ = notifier.status(if serves_meta {
+        "bed nvrpc/1 acceptor; C2 META served from the bed metadata source (bed only)"
+    } else {
+        "bed nvrpc/1 acceptor (no method served before D9-1)"
+    });
     #[cfg(not(feature = "bed-file-identity"))]
     let _ = notifier.status("local startup only: no nvrpc/1 acceptor in this build (D9-1a)");
     tracing::info!(rpc = %rpc.path.display(), payload = %payload.file.path.display(), "ready (local startup)");

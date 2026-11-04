@@ -170,10 +170,10 @@ retry          = "no"
 retry_allowed  = ["no"]
 effect         = "none"
 message_id     = "auz.credential_revoked"
-message        = "The access key is not active."
+message        = "The access key is not valid for this endpoint."
 status         = "active"
 since          = "0.9"
-source         = "SEAM-14 §6, §3.8 binding check 3"
+source         = "SEAM-14 §6, §3.8 binding check 3; §6 (0.21): one S3 rendering and one message template with AUZ_CREDENTIAL_UNKNOWN, so a revoked key renders as an unknown one"
 
 [[code]]
 name           = "AUZ_NAMESPACE_MISMATCH"

@@ -364,6 +364,64 @@ fn ct_auz_61_inactive_credentials_are_revoked() {
     );
 }
 
+/// CT-AUZ-61 (SEAM-14 0.21 §6): a revoked, disabled or expired key renders byte-identically to an unknown one on S3.
+/// `<Message>` is the code's registry template (SEAM-20 §3.20), so the two codes the derive path raises must share
+/// the template and every other rendered registry field. Their names and `message_id`s stay distinct, so audit and
+/// telemetry still tell them apart.
+#[test]
+fn ct_auz_61_a_revoked_key_renders_as_an_unknown_one() {
+    let unknown_name = AuthError::CredentialUnknown
+        .code()
+        .expect("CredentialUnknown has an AUZ code");
+    let revoked_name = AuthError::CredentialRevoked
+        .code()
+        .expect("CredentialRevoked has an AUZ code");
+    let unknown = nv_stx_errors::registry::lookup_name(unknown_name)
+        .expect("AUZ_CREDENTIAL_UNKNOWN is registered");
+    let revoked = nv_stx_errors::registry::lookup_name(revoked_name)
+        .expect("AUZ_CREDENTIAL_REVOKED is registered");
+
+    // PRESERVE: two codes, so the DENY half below never compares a code with itself, and internal diagnosis keeps
+    // the distinction (the code name and the stable message_id are never rendered on S3)
+    assert_ne!(unknown.name(), revoked.name(), "two distinct codes");
+    assert_ne!(
+        unknown.message_id(),
+        revoked.message_id(),
+        "the message_ids stay distinct"
+    );
+
+    // DENY: the shared template names no credential state, so equalising onto a revealing text is refused too
+    let lowered = revoked.message().to_ascii_lowercase();
+    for word in ["active", "revok", "disabl", "expir", "inactive"] {
+        assert!(
+            !lowered.contains(word),
+            "the template {:?} names a credential state ({word})",
+            revoked.message()
+        );
+    }
+    // DENY: one rendering, field by field
+    assert_eq!(
+        revoked.message(),
+        unknown.message(),
+        "one message template (S3 <Message>)"
+    );
+    assert_eq!(revoked.kind(), unknown.kind(), "one kind");
+    assert_eq!(revoked.retry(), unknown.retry(), "one retry class");
+    assert_eq!(revoked.effect(), unknown.effect(), "one effect");
+    // the S3 status follows the kind (SEAM-20 §3.20), compared above; `http_override` is the §3.21 management one
+    assert_eq!(
+        revoked.http_override(),
+        unknown.http_override(),
+        "one management HTTP status override"
+    );
+    // PRESERVE: the shared template is the unknown key's existing answer, which the cross-namespace refusal already
+    // gives (ct_auz_61_cross_namespace_is_unknown_like_nowhere), so that answer does not change
+    assert_eq!(
+        unknown.message(),
+        "The access key is not valid for this endpoint."
+    );
+}
+
 #[test]
 fn ct_auz_61_time_seal_ring_and_scope_window() {
     let (secret, _, date, region, _) = key_vectors().remove(0);

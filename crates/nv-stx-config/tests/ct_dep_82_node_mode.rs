@@ -5,6 +5,7 @@
 #![allow(clippy::unwrap_used, clippy::expect_used, clippy::panic)] // test code; clippy.toml's allow-in-tests covers only #[test] bodies
 
 use nv_stx_config::devmode::{NEVER_ENTERED, NodeMode};
+use nv_stx_types::generation::DevelopmentEpoch;
 
 fn seam(name: &str) -> String {
     let path = format!(
@@ -123,5 +124,8 @@ fn ct_dep_82_unknown_tag_and_text_refused() {
 #[test]
 fn ct_dep_82_never_entered_is_production_epoch_1() {
     // §3.21 of SEAM-19: DevelopmentModeRecord.epoch "1 = never entered"; a journal without 0x8050 reads as this
-    assert_eq!(NEVER_ENTERED, (NodeMode::Production, 1));
+    assert_eq!(NEVER_ENTERED.0, NodeMode::Production);
+    // typed as the generation itself, so no reader re-checks a raw 1 (nv-stx3's review of #641)
+    assert_eq!(NEVER_ENTERED.1, DevelopmentEpoch::FIRST);
+    assert_eq!(NEVER_ENTERED.1.get(), 1);
 }

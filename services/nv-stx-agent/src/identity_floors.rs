@@ -43,7 +43,6 @@ use nv_stx_identity::floors::{
 use nv_stx_identity::keystore::{KeyStoreError, ServiceKeyStore};
 use nv_stx_identity::node::{ActivatedIdentity, MK_KEY_NAME, NodeFingerprint};
 use nv_stx_journal::frame::Frame;
-use nv_stx_types::generation::DevelopmentEpoch;
 use nv_stx_types::id::NodeId;
 
 use crate::bootstrap_store::Journal;
@@ -149,7 +148,6 @@ fn fold_inner(frames: &[Frame], read_only: bool, keys: &Keys) -> Result<State, F
     }
     let last = prev.ok_or(FloorError::Damaged("no floors record"))?;
     let (mode, epoch) = NEVER_ENTERED;
-    let epoch = DevelopmentEpoch::new(epoch).ok_or(FloorError::Damaged("epoch"))?;
     // SEAM-13 INV-ID-12: the floors agree with the mode record (none yet: never entered)
     floors::check_mode(&last, mode, epoch)?;
     Ok(State::Ready(last))

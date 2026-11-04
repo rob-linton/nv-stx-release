@@ -58,7 +58,10 @@ check_index() {
   local index=$1 dir=$2; shift 2
   local f want have
   for f in "$@"; do
-    want=$(awk -v f="$f" '/^Filename: /{fn=$2} /^SHA256: /{h=$2} /^$/{n=split(fn,a,"/"); if (a[n]==f) print h; fn=""; h=""} END{n=split(fn,a,"/"); if (a[n]==f && h!="") print h}' "$index" | head -1)
+    # #635: capture awk's whole output and keep its first line. `awk … | head -1` under pipefail fails when awk is
+    # still printing a later match after head exits (SIGPIPE, 141).
+    want=$(awk -v f="$f" '/^Filename: /{fn=$2} /^SHA256: /{h=$2} /^$/{n=split(fn,a,"/"); if (a[n]==f) print h; fn=""; h=""} END{n=split(fn,a,"/"); if (a[n]==f && h!="") print h}' "$index") || want=""
+    want=${want%%$'\n'*}
     [ -n "$want" ] || die "$f not found in index $index"
     have=$(sha256sum "$dir/$f" | cut -d' ' -f1)
     [ "$want" = "$have" ] || die "$f does not match its repository index entry"
@@ -109,9 +112,25 @@ done
 UPSTREAM="$REPO/vendor/nvidia/upstream/github.com"
 NIXL_TGZ=ai-dynamo/nixl/archive/refs/tags/v1.5.2.tar.gz
 UCX_TGZ=openucx/ucx/releases/download/v1.22.0/ucx-1.22.0.tar.gz
+# index_sha_for INDEX_MD REL_PATH_UNDER_UPSTREAM: print the first SHA-256 on REL's row of INDEX_MD (empty if none).
+# #635: no pipe ending in `head -1` or `grep -q`; each stage is captured and searched from a here-string.
+index_sha_for() {
+  local index=$1 rel=$2 rows want
+  rows=$(grep -F "| \`upstream/github.com/$rel\` |" "$index") || rows=""
+  want=$(grep -oE '`[0-9a-f]{64}`' <<<"$rows") || want=""
+  want=${want%%$'\n'*}
+  printf '%s' "${want//\`/}"
+}
+# ucx_has_transports CONFIGURE_LOG: fail closed unless the UCT modules line names the ib (verbs) and rdmacm transports.
+ucx_has_transports() {
+  local uct
+  uct=$(grep -E '^configure: +UCT modules:' "$1") || uct=""
+  grep -qE '[< ]ib[ >]' <<<"$uct" || die "UCX configure found no ib (verbs) transport"
+  grep -qE '[< ]rdmacm[ >]' <<<"$uct" || die "UCX configure found no rdmacm transport"
+}
 check_index_row() {  # check_index_row REL_PATH_UNDER_UPSTREAM
   local rel=$1 want have
-  want=$(grep -F "| \`upstream/github.com/$rel\` |" "$REPO/vendor/nvidia/INDEX.md" | grep -oE '`[0-9a-f]{64}`' | tr -d '`' | head -1)
+  want=$(index_sha_for "$REPO/vendor/nvidia/INDEX.md" "$rel")
   [ -n "$want" ] || die "no INDEX.md row for upstream/github.com/$rel"
   have=$(sha256sum "$UPSTREAM/$rel" | cut -d' ' -f1)
   [ "$want" = "$have" ] || die "upstream/github.com/$rel does not match its INDEX.md row"
@@ -136,10 +155,8 @@ if [ "$WITH_UCX" = 1 ]; then
   mkdir -p "$OUT/opt/ucx/share/nvstx"
   cp "$WORK/ucx-configure.log" "$OUT/opt/ucx/share/nvstx/configure.log"
   grep -E '^configure: +(UCT|IB|MLX5|UCM) modules:' "$WORK/ucx-configure.log" || true
-  uct=$(grep -E '^configure: +UCT modules:' "$WORK/ucx-configure.log" || true)
   # Fail closed: a UCX without the verbs (ib) and rdmacm transports is not the UCX this profile pins.
-  echo "$uct" | grep -qE '[< ]ib[ >]' || die "UCX configure found no ib (verbs) transport"
-  echo "$uct" | grep -qE '[< ]rdmacm[ >]' || die "UCX configure found no rdmacm transport"
+  ucx_has_transports "$WORK/ucx-configure.log"
   ( cd "$WORK/ucx-build" && make -j "$UCX_JOBS" >/dev/null && make install >/dev/null ) 2> "$WORK/ucx-make.err" \
     || { tail -30 "$WORK/ucx-make.err"; die "UCX build failed"; }
   echo "built UCX 1.22.0 into $OUT/opt/ucx"

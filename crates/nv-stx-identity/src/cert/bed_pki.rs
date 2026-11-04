@@ -6,9 +6,10 @@
 //! leaves with the extended key usages a test asks for. Validity is given in Unix seconds by the caller (nothing here
 //! reads a clock), so a test can issue an expired leaf. The PEM writer is the minimal RFC 7468 form (64-column base64).
 
+use rcgen::string::Ia5String;
 use rcgen::{
     BasicConstraints, CertificateParams, DistinguishedName, DnType, ExtendedKeyUsagePurpose, IsCa,
-    Issuer, KeyIdMethod, KeyPair, KeyUsagePurpose, PKCS_ECDSA_P256_SHA256,
+    Issuer, KeyIdMethod, KeyPair, KeyUsagePurpose, PKCS_ECDSA_P256_SHA256, SanType,
 };
 use zeroize::Zeroizing;
 
@@ -102,6 +103,35 @@ impl BedCa {
         not_before_s: u64,
         not_after_s: u64,
     ) -> Result<BedLeaf, CertError> {
+        self.issue(common_name, usage, None, not_before_s, not_after_s)
+    }
+
+    /// [`issue_leaf`](Self::issue_leaf), with `uri` as the leaf's one SAN URI (the SEAM-13 §3.12 identity URI,
+    /// `nvstx://<domain>/<cluster>/node/<node>/role/<role>`), so `names::VerifiedLeaf` reads its trust domain. For
+    /// nv-stx-storage's bed metadata host tests (Q8). The URI is written as given, never checked here: a test may issue
+    /// a leaf the reader refuses.
+    ///
+    /// # Errors
+    /// [`CertError`] when the key cannot be generated, the URI is not IA5 text, or the certificate cannot be encoded.
+    pub fn issue_leaf_with_uri(
+        &self,
+        common_name: &str,
+        usage: LeafUsage,
+        uri: &str,
+        not_before_s: u64,
+        not_after_s: u64,
+    ) -> Result<BedLeaf, CertError> {
+        self.issue(common_name, usage, Some(uri), not_before_s, not_after_s)
+    }
+
+    fn issue(
+        &self,
+        common_name: &str,
+        usage: LeafUsage,
+        uri: Option<&str>,
+        not_before_s: u64,
+        not_after_s: u64,
+    ) -> Result<BedLeaf, CertError> {
         let key = KeyPair::generate_for(&PKCS_ECDSA_P256_SHA256).map_err(encode)?;
         let mut p = CertificateParams::default();
         set_validity(&mut p, not_before_s, not_after_s)?;
@@ -121,6 +151,11 @@ impl BedCa {
         };
         p.use_authority_key_identifier_extension = true;
         p.key_identifier_method = KeyIdMethod::Sha256;
+        if let Some(u) = uri {
+            p.subject_alt_names = vec![SanType::URI(
+                Ia5String::try_from(u.to_owned()).map_err(encode)?,
+            )];
+        }
         let issuer = Issuer::from_params(&self.params, &self.key);
         let cert = p.signed_by(&key, &issuer).map_err(encode)?;
         Ok(BedLeaf {

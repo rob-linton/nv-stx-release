@@ -48,10 +48,12 @@ else
 fi
 if [ "$backend" = doca ]; then
   missing=""
-  for s in $doca_sonames; do echo "$needed" | grep -qxF "$s" || missing="$missing $s"; done
+  # #635: no `writer | grep -q` under pipefail. grep -q exits at its first match, a writer still writing takes
+  # SIGPIPE, and pipefail turns that 141 into a false result. Search a here-string instead (as #637 did for #633).
+  for s in $doca_sonames; do grep -qxF "$s" <<<"$needed" || missing="$missing $s"; done
   if [ -z "$missing" ]; then ok "NEEDED has the five DOCA sonames"; else bad "NEEDED lacks DOCA sonames:$missing"; fi
 else
-  if echo "$needed" | grep -q '^libdoca_'; then bad "null build links a DOCA library"; else ok "null build links no DOCA library"; fi
+  if grep -q '^libdoca_' <<<"$needed"; then bad "null build links a DOCA library"; else ok "null build links no DOCA library"; fi
 fi
 
 # 3. glibc ceiling
@@ -67,9 +69,14 @@ else
 fi
 
 # 4. build-id, RELRO, BIND_NOW
-if readelf -nW "$so" | grep -q 'Build ID'; then ok "GNU build-id present"; else bad "no GNU build-id"; fi
-if readelf -lW "$so" | grep -q 'GNU_RELRO'; then ok "PT_GNU_RELRO present"; else bad "no PT_GNU_RELRO"; fi
-if readelf -dW "$so" | grep -qE '\(FLAGS\).*BIND_NOW|\(FLAGS_1\).*NOW'; then ok "BIND_NOW"; else bad "no BIND_NOW"; fi
+# Each readelf output is captured whole, then searched (#635). A readelf failure leaves the variable empty, so the
+# check still prints its FAIL line instead of aborting under set -e.
+notes=$(readelf -nW "$so") || notes=""
+phdrs=$(readelf -lW "$so") || phdrs=""
+dynamic=$(readelf -dW "$so") || dynamic=""
+if grep -q 'Build ID' <<<"$notes"; then ok "GNU build-id present"; else bad "no GNU build-id"; fi
+if grep -q 'GNU_RELRO' <<<"$phdrs"; then ok "PT_GNU_RELRO present"; else bad "no PT_GNU_RELRO"; fi
+if grep -qE '\(FLAGS\).*BIND_NOW|\(FLAGS_1\).*NOW' <<<"$dynamic"; then ok "BIND_NOW"; else bad "no BIND_NOW"; fi
 
 echo "checks=$checks failed=$failed"
 [ "$checks" -gt 0 ] || { echo "NO DATA: zero checks ran"; exit 2; }
