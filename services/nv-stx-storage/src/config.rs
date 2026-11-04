@@ -73,8 +73,8 @@ pub(crate) struct TopologyValues {
     pub(crate) server: String,
 }
 
-/// The key path of the bed metadata source (Q8). Its placement is a pending SEAM-19 decision, so the name lives here and
-/// in the one `Metadata` field below (`bed_source`, serde's name for it); a rename touches exactly those two.
+/// The key path of the bed metadata source (Q8; SEAM-19 0.34 §3.10, placed by lane nv-stx, owner). The name lives here
+/// and in the one `Metadata` field below (`bed_source`, serde's name for it); a rename touches exactly those two.
 #[cfg(feature = "bed-config-source")]
 pub(crate) const BED_SOURCE_KEY: &str = "metadata.bed_source";
 
