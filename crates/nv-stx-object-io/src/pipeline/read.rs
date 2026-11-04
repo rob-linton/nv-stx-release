@@ -205,6 +205,7 @@ pub fn start_read_path<P, D, R, V, O, E, Rf, RFut, Vf, VFut, Df, DFut>(
     read: Rf,
     verify: Vf,
     decode: Df,
+    _lost: fn() -> E,
 ) -> ReadPath<P, D, O, E>
 where
     P: Send + 'static,

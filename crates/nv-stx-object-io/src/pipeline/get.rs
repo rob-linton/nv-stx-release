@@ -683,6 +683,9 @@ impl<M: SnapshotSource> GetEngine<M> {
             },
             verify,
             |v: VerifiedLease| async move { Ok(v) },
+            // a window lost to a dead stage worker is an internal failure (SEAM-01 §3.12 `Policy::Service`): its GET
+            // ends with `ERR_INTERNAL`, or `IO_STREAM_TERMINATED` once a byte left (SEAM-20 INV-ERR-15)
+            || GetError::Internal,
         );
         Self {
             meta,
