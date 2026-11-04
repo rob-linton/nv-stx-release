@@ -1411,7 +1411,7 @@ fn deny_a_named_ns_stripe_disagreeing_with_stripe_0_is_malformed_state() {
     assert!(ask(&ad, &lb(), &current(s3(4))).is_ok());
     // DENY: stripe 3 stored at 5 while stripe 0 holds 4
     let s = a();
-    let mut m = store_with(&[object(s.clone())]);
+    let mut m = store_with(&[object(s)]);
     put(
         &mut m,
         &s,
