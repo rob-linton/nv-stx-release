@@ -380,4 +380,13 @@ fn timed_windows_discard_the_warm_up_and_split_by_completion_time() {
         received,
         "every op is placed exactly once (warm-up, a window, or late): {r:?}"
     );
+    // the stall counter: an empty warm-up is exactly a first completion at or after the 150 ms warm-up, and the
+    // recorded figure (in every summary line and in each message above) says how long it took
+    let first = r.first_completion_ms.unwrap_or(f64::NAN);
+    assert_eq!(
+        r.warmup_ops == 0,
+        first >= 150.0,
+        "warm-up {} ops, first completion {first} ms",
+        r.warmup_ops
+    );
 }

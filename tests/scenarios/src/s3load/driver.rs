@@ -92,6 +92,9 @@ pub struct Report {
     pub warmup_ops: u64,
     /// Ops that completed after the last window (in flight at the deadline): counted, credited nowhere.
     pub late_ops: u64,
+    /// Milliseconds from the run's start to its first completed op (any outcome), or `None` with no op: the first
+    /// connect, TLS handshake and request together. It settles a stall like train-20261104T014043Z's from the record.
+    pub first_completion_ms: Option<f64>,
     pub readback_checked: u64,
     pub readback_failed: u64,
     /// A read-back mismatch or missing object: the run is a product failure, never a pass.
@@ -436,7 +439,14 @@ fn tally(
     withdrawn: &BTreeMap<u64, Refusal>,
 ) -> Report {
     let unix = |t: Instant| unix0 + (t - t0).as_secs_f64();
-    let mut rep = Report::default();
+    let mut rep = Report {
+        first_completion_ms: ops
+            .iter()
+            .map(|o| o.end)
+            .min()
+            .map(|e| (e - t0).as_secs_f64() * 1e3),
+        ..Report::default()
+    };
     let n_windows = if timed { cfg.windows.max(1) } else { 1 };
     let mut win: Vec<Window> = (0..n_windows)
         .map(|k| Window {
@@ -566,6 +576,10 @@ mod tests {
         let r = tally(&ops, &timed_cfg(), true, t0, 1000.0, &BTreeMap::new());
         assert_eq!(r.warmup_ops, 1);
         assert_eq!(r.late_ops, 2);
+        assert!(
+            (r.first_completion_ms.unwrap_or(-1.0) - 149.0).abs() < 1e-9,
+            "{r:?}"
+        );
         let credited: Vec<u64> = r.windows.iter().map(|w| w.tally.credited_objects).collect();
         assert_eq!(credited, [2, 2]);
         assert_eq!(r.total.credited_objects, 4);
@@ -634,6 +648,13 @@ mod tests {
         ];
         let r = tally(&ops, &cfg, false, t0, 0.0, &BTreeMap::new());
         assert_eq!((r.warmup_ops, r.late_ops), (0, 0));
+        assert!(
+            (r.first_completion_ms.unwrap_or(-1.0) - 10.0).abs() < 1e-9,
+            "{r:?}"
+        );
+        // no op at all: no first completion, never a 0 that reads as instant
+        let none = tally(&[], &cfg, false, t0, 0.0, &BTreeMap::new());
+        assert_eq!(none.first_completion_ms, None);
         assert_eq!(r.windows.len(), 1);
         assert_eq!(r.windows[0].tally.credited_objects, 3);
         // the window spans the run: the last completion, 900 ms after the origin
