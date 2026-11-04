@@ -368,6 +368,9 @@ fn dispatch(claim: &ContextClaim, token: Vec<u8>, grant: u64, put: bool) -> px::
             bucket: raw(BUCKET).to_vec(),
             key: KEY.to_vec(),
             declared_len: Some(5),
+            // SEAM-08 0.10: a valid lb-minted generation (16 bytes, not all zeros), so the PUT passes
+            // validate_target and reaches admission's METHOD_UNSUPPORTED rather than BadId
+            generation: vec![0x5A; 16],
         })
     } else {
         px::target_identity::Kind::Read(px::ReadTarget {
