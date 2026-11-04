@@ -1845,12 +1845,14 @@ fn impl_items(code: &str) -> Vec<ImplItem> {
                         match w {
                             // SEAM-01 INV-WS-40: (0.62, nv-stx7's B1 on 4ccbe9a8) a `where` clause follows the
                             // header-level `for`, and the keyword is never a path segment: a `where` before the `for`,
-                            // after `$` or a non-ASCII byte (`$where`, `äwhere`), or followed by `:` (`r#where::X`,
-                            // its `r#` stripped by [`scan_code`]) is an identifier, not the stop
+                            // after `$` or a non-ASCII byte (`$where`, `äwhere`), before a non-ASCII byte (`whereä`,
+                            // which [`word_at`] cuts at the `ä`; /check-your-work on 7fde162f), or followed by `:`
+                            // (`r#where::X`, its `r#` stripped by [`scan_code`]) is an identifier, not the stop
                             "where"
                                 if for_end.is_some()
                                     && type_end.is_none()
                                     && !(k > 0 && (b[k - 1] == b'$' || !b[k - 1].is_ascii()))
+                                    && b.get(e).is_none_or(u8::is_ascii)
                                     && b.get(e..).and_then(|r| {
                                         r.iter().find(|c| !c.is_ascii_whitespace())
                                     }) != Some(&b':') =>
@@ -8196,12 +8198,17 @@ mod tests {
             format!("macro_rules! g {{ ($where:ty) => {{ impl $where for CommitId {body} }} }}"),
             format!("impl Tr for r#where::CommitId {body}"),
             format!("impl Tr for ä::CommitId {body}"),
+            // (/check-your-work on 7fde162f) an identifier that starts with `where` and goes on with a non-ASCII
+            // character
+            format!("impl Tr for whereä::CommitId {body}"),
+            format!("impl Tr for whereé::CommitId {body}"),
         ] {
             gen_refused(&src, inside);
         }
         for src in [
             "impl r#where for RequestContext {}",
             "impl Tr for ä::RequestContext {}",
+            "impl Tr for whereä::RequestContext {}",
         ] {
             assert!(
                 !kernel_only_constructor_violations("nv-stx-lb", src).is_empty(),
