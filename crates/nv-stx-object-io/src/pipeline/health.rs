@@ -13,9 +13,11 @@
 //!   the engine is restarted. (With several workers, a replacement scheduled before the cap was reached may still
 //!   start, and the stage then reads `Ready` while that worker lives.)
 //!
-//! The SEAM-19 readiness bridge (a `ReasonCode` and the `nv-stx-config` readiness types) is owed to the D9 engine
-//! wiring's slice E2, where storage hosts the engines. A write path's ack reader already watches this board
-//! (`write::AckReader`, M2), so a dead path is reported to its caller rather than waited on.
+//! nv-stx-storage's readiness bridge (`src/engines.rs`, D9 EXEC E2a) maps this board onto SEAM-19's `DataReady`
+//! (`nv_stx_config::readiness`, §3.11): `NoLiveWorker` (or a source that is gone) is `EngineStageNoWorker`,
+//! `RespawnCapReached` is `EngineStageCapped`. Storage hosts the engines from slice E2b. A write path's ack reader
+//! already watches this board (`write::AckReader`, M2), so a dead path is reported to its caller rather than waited
+//! on.
 //!
 //! The board is allocated once, when the path starts; an update is a few atomics and one watch write, and allocates
 //! nothing.

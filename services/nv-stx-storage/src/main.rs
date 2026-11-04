@@ -13,6 +13,7 @@
 #[cfg(feature = "bed-file-identity")]
 mod acceptor;
 mod config;
+mod engines;
 // Q8: the C2 META host (CP-019's LbAdapter over the bed metadata source), in a bed-config-source build only
 #[cfg(feature = "bed-config-source")]
 mod meta_host;

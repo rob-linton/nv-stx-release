@@ -73,8 +73,9 @@ serde = { workspace = true }
 tracing = { workspace = true }
 # D9-1a §9 (start, bind, READY): the runtime's select loop on the stop signals and the watchdog tick; rustix's safe
 # socket, poll and flock API for the two local listeners and the runtime-dir lock (`process` for the tests' SIGTERM).
-# Both [library], already in the graph (nv-stx-runtime, nv-stx-transport, nv-stx-extension).
-tokio = { workspace = true, features = ["rt", "macros", "time"] }
+# Both [library], already in the graph (nv-stx-runtime, nv-stx-transport, nv-stx-extension). `sync` (D9 EXEC E2a): the
+# readiness bridge's `watch` (`src/engines.rs`), named here rather than relying on feature unification.
+tokio = { workspace = true, features = ["rt", "macros", "time", "sync"] }
 rustix = { workspace = true, features = ["net", "fs", "event", "process"] }
 # D9-1b (the bed nvrpc/1 acceptor, SEAM-08 §3.6): prost to decode `proto::Hello` and encode `HelloAck`/RESPONSE bodies
 # (OD-RPC-01 (a)); aws-lc-rs `SystemRandom` for the HELLO_ACK nonce, the per-process `InstanceId` and the per-session
