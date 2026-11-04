@@ -5030,7 +5030,7 @@ mod tests {
         // guard against a vacuous parse: the lb row holds the scoped capability and not the storage kernel's CommitId
         assert!(rows["nv-stx-lb"].iter().any(|c| c == "0x00D6"));
         assert!(!rows["nv-stx-lb"].iter().any(|c| c == "0x0006"));
-        // SEAM-02 0.28 (X7): a PUT's generation is the lb's, never the agent's or the kms's
+        // X7 (SEAM-02 0.28): a PUT's generation is the lb's, never the agent's or the kms's
         assert!(rows["nv-stx-lb"].iter().any(|c| c == "0x0004"));
         assert!(!rows["nv-stx-agent"].iter().any(|c| c == "0x0004"));
         assert!(!rows["nv-stx-kms"].iter().any(|c| c == "0x0004"));

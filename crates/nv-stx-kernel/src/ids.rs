@@ -396,7 +396,7 @@ mod tests {
         assert!(lb.contains(&0x00D6) && lb.contains(&0x0016), "{lb:?}");
         assert!(!code["nv-stx-agent"].contains(&0x00D6));
         assert!(!code["nv-stx-kms"].contains(&0x00D6));
-        // SEAM-02 0.28 (X7): a PUT's generation is the lb's when it authorizes; never the agent's or the kms's
+        // X7 (SEAM-02 0.28): a PUT's generation is the lb's when it authorizes; never the agent's or the kms's
         assert!(lb.contains(&0x0004), "{lb:?}");
         assert!(!code["nv-stx-agent"].contains(&0x0004));
         assert!(!code["nv-stx-kms"].contains(&0x0004));
@@ -416,7 +416,7 @@ mod tests {
         let r = mint::<Lb, RequestKind>(&mut e).unwrap();
         assert_ne!(r.as_bytes(), &[0u8; 16]);
         assert!(r.to_text().starts_with("rq_"), "{}", r.to_text());
-        // SEAM-02 0.28 (X7): a PUT's InternalGenerationId, drawn when the lb kernel authorizes the PUT
+        // X7 (SEAM-02 0.28): a PUT's InternalGenerationId, drawn when the lb kernel authorizes the PUT
         let g = mint::<Lb, InternalGenerationKind>(&mut e).unwrap();
         let g2 = mint::<Lb, InternalGenerationKind>(&mut e).unwrap();
         assert_ne!(g.as_bytes(), &[0u8; 16]);
