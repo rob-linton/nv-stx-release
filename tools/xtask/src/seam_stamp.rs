@@ -3715,22 +3715,29 @@ mod tests {
     /// CT-WS-69 on a copy of the real tree (migrated in memory when it is not yet): one synthetic fragment per seam, a
     /// stamp, then (1) every changed line is derived and differs only in version and digest tokens, (2) the stamped
     /// view passes check-schemas, the catalogue, SEAM_VERSION and codegen checks, (3) a second stamp writes nothing.
+    /// The real tree may already hold pending fragments (a seam PR adds one and the stamp PR applies it after the
+    /// merge), so the pending set must be exactly the tree's own plus one synthetic fragment per seam.
     #[test]
     fn ct_ws_69_real_tree_stamp_dry_run() {
         let root = crate::root();
         let s = Scratch::new("ct-ws-69-real");
         copy_real_tree(&root, &s);
         let cat = cat_of(&s);
+        let before: BTreeSet<String> = plan(&s.0, &[]).unwrap().pending.into_iter().collect();
+        let mut want = before.clone();
         for e in &cat.seam {
             let v = Version::parse(&e.version).unwrap();
             let next = format!("{}.{}", v.major, v.minor + 1);
-            s.w(
-                &fragment_path(&e.id, &next, "99-dry-run"),
-                &format!("{}\n", row(&next, "dry run")),
+            let path = fragment_path(&e.id, &next, "99-dry-run");
+            s.w(&path, &format!("{}\n", row(&next, "dry run")));
+            assert!(
+                want.insert(path),
+                "a synthetic fragment collides with a real one"
             );
         }
         let p = plan(&s.0, &[]).unwrap();
-        assert_eq!(p.pending.len(), cat.seam.len());
+        assert_eq!(p.pending.len(), before.len() + cat.seam.len());
+        assert_eq!(p.pending.iter().cloned().collect::<BTreeSet<_>>(), want);
         let base: Tree = p.changes.keys().map(|k| (k.clone(), s.r(k))).collect();
         assert!(only_derived_changes(&spec(), &base, &p.changes), "coverage");
         assert_tokens_only(&spec(), &base, &p.changes);
