@@ -716,6 +716,29 @@ fn deny_a_namespace_with_stripe_0_present_but_another_stripe_absent_writes_nothi
 }
 
 #[test]
+fn deny_a_namespace_whose_stripes_carry_two_generations_writes_nothing() {
+    // Rule (SEAM-03 §3.16 0.25): every NsPolicy stripe equals the namespace's one policy_generation, never "newer
+    // wins"; all S present but stripe 7 at 2 and the rest at 1 is malformed state, refused before any insert. The
+    // PRESERVE twin (all S at one generation is Kept) is the rerun test above.
+    let scope = test_scope(0x76);
+    let mut store = support::Stored::new();
+    let keys = ns_stripe_keys(&scope);
+    plant(&mut store, &scope, &keys, 1);
+    plant(&mut store, &scope, &keys[7..8], 2);
+    let before = store.clone();
+    let rec = support::credential(
+        scope,
+        PrincipalId::from_bytes([0x77; 16]).unwrap(),
+        [0x78; 16],
+        'M',
+    );
+    let (got, inserts) = seed_in(&mut store, &rec, 16);
+    assert_eq!(got, Err(nv_stx_errors::md::MD_VALUE_MALFORMED));
+    assert!(inserts.is_empty(), "an insert was attempted: {inserts:?}");
+    assert_eq!(store, before, "the refused seed wrote");
+}
+
+#[test]
 fn preserve_a_namespace_of_s_4_gets_exactly_its_4_stripes_and_s_stays_fixed() {
     let scope = test_scope(0x6F);
     let p = PrincipalId::from_bytes([0x70; 16]).unwrap();

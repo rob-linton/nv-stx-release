@@ -505,6 +505,11 @@ fn bucket_in(
 
 /// Stores NsPolicy stripes `stripes` of `scope` at generation 1, through the store's own encoder (never the seed's).
 fn plant_ns(store: &mut Stored, scope: &NamespaceScope, stripes: &[u16]) {
+    plant_ns_at(store, scope, stripes, 1);
+}
+
+/// [`plant_ns`] at `generation`, over any stripe already stored.
+fn plant_ns_at(store: &mut Stored, scope: &NamespaceScope, stripes: &[u16], generation: u64) {
     for &stripe in stripes {
         let k = PolicyStripeKey {
             scope: StripeScope::Namespace,
@@ -516,7 +521,7 @@ fn plant_ns(store: &mut Stored, scope: &NamespaceScope, stripes: &[u16]) {
             scope,
             &k,
             &PolicyStripe {
-                policy_generation: 1,
+                policy_generation: generation,
             },
         )
         .unwrap();
@@ -675,6 +680,177 @@ fn preserve_the_bucket_seed_writes_only_bucket_records_and_nothing_for_its_princ
     let rk = want_key(&want, 0x03);
     let record: BucketRecord = decode(&rk, &store[&rk]);
     assert_eq!(record.owner_principal, stranger.as_bytes().to_vec());
+}
+
+#[test]
+fn deny_a_namespace_whose_stripes_carry_two_generations_gets_no_bucket() {
+    // Rule (SEAM-03 §3.16 0.25): every NsPolicy stripe equals the namespace's one policy_generation, never "newer
+    // wins"; all 16 present with stripe 7 at 2 is malformed state, refused before any insert
+    let sc = scope();
+    let all: Vec<u16> = (0..16).collect();
+    let mut store = Stored::new();
+    plant_ns_at(&mut store, &sc, &all, 1);
+    plant_ns_at(&mut store, &sc, &[7], 2);
+    let before = store.clone();
+    let (got, inserts) = bucket_in(&mut store, &bucket_seed(sc, principal(), 0xA5, 16));
+    assert_eq!(got, Err(nv_stx_errors::md::MD_VALUE_MALFORMED));
+    assert!(inserts.is_empty(), "an insert was attempted: {inserts:?}");
+    assert_eq!(store, before, "the refused seed wrote");
+    // PRESERVE pair: all 16 at one later generation is a seeded namespace, and the bucket is written
+    let mut store = Stored::new();
+    plant_ns_at(&mut store, &sc, &all, 2);
+    let (got, _) = bucket_in(&mut store, &bucket_seed(sc, principal(), 0xA5, 16));
+    assert_eq!(got, Ok(BucketSeedOutcome::Written));
+}
+
+#[test]
+fn deny_a_bucket_name_outside_seam_02_in_the_library_before_any_read() {
+    // the library checks the SEAM-02 §3.3 BucketName rule itself, not only the tool's parser: a library caller with
+    // an invalid name is refused, nothing is read or written
+    let sc = scope();
+    let long = "a".repeat(64);
+    // the empty name last: the key encoder already refuses it (MD_KEY_MALFORMED), the rule's check comes first
+    for bad in [
+        "ab",
+        "Upper",
+        "a_bc",
+        "a..b",
+        "a.-b",
+        "a-.b",
+        "-abc",
+        "abc-",
+        ".abc",
+        "1.2.3.4",
+        long.as_str(),
+        "",
+    ] {
+        let mut store = Stored::new();
+        seed_namespace(&mut store, sc, 'E');
+        let before = store.clone();
+        let mut seed = bucket_seed(sc, principal(), 0xA6, 16);
+        seed.name = bad.as_bytes().to_vec();
+        let (got, inserts) = bucket_in(&mut store, &seed);
+        assert_eq!(got, Err(nv_stx_errors::md::MD_VALUE_MALFORMED), "{bad:?}");
+        assert!(inserts.is_empty(), "{bad:?}: an insert was attempted");
+        assert_eq!(store, before, "{bad:?}: the refused seed wrote");
+    }
+    // PRESERVE pair: the shortest and longest legal names, and a dotted one, are written
+    for (b, ok) in [
+        (0xA7u8, "abc".to_string()),
+        (0xA8, "z".repeat(63)),
+        (0xA9, "1st.b-c".into()),
+    ] {
+        let mut store = Stored::new();
+        seed_namespace(&mut store, sc, 'E');
+        let mut seed = bucket_seed(sc, principal(), b, 16);
+        seed.name = ok.as_bytes().to_vec();
+        let (got, _) = bucket_in(&mut store, &seed);
+        assert_eq!(got, Ok(BucketSeedOutcome::Written), "{ok}");
+    }
+}
+
+#[test]
+fn the_owner_only_evaluator_allows_the_seeded_owner_and_denies_a_second_member() {
+    // SEAM-14 §3.11.1 (INV-AUZ-62) over what the seed wrote, read back with nv-stx-metadata's decoders and
+    // `assemble_bucket` (the oracle ReadPolicyState uses), shaped as nv-stx-lb's PolicySnapshot: the bucket owner,
+    // the bucket policy and the namespace policy generation as stored. The evaluator never reads the document (rule
+    // 5), so the document is checked here on its own: no statement. The real-TiKV twin is S12.
+    use nv_stx_auth::decision::{
+        AuthorizationEvaluator, AuthzRequest, AuthzTarget, DecisionEffect, DenyReason,
+        OwnerOnlyEvaluator, PolicySnapshot,
+    };
+    use nv_stx_types::ActionId;
+    use nv_stx_types::generation::PolicyGeneration;
+    use nv_stx_types::name::ObjectKey;
+    let rec = Recording::seeded();
+    // a second principal of the same namespace, with its own credential there (the namespace exists: Kept)
+    let member = PrincipalId::from_bytes([0x75; 16]).unwrap();
+    {
+        let mut store = rec.store.lock().unwrap();
+        let cred = support::credential(scope(), member, [0x76; 16], 'F');
+        let mut t = MemTxn::new(&mut store);
+        assert_eq!(
+            block_on(seed_credential_in(
+                &mut t,
+                &cred,
+                PolicyStripes::BED_DEFAULT
+            ))
+            .unwrap(),
+            NamespaceStripes::Kept
+        );
+        t.commit();
+    }
+    let i = inputs("authz", "dev-t1", "127.0.0.1:1");
+    let (code, out, err) = run_with(argv(&i, &[]), &rec);
+    assert_eq!(code, seed::EXIT_WRITTEN, "{err}");
+    let bucket: BucketId = report(&out)["bucket"].as_str().unwrap().parse().unwrap();
+    let store = rec.snapshot();
+    let sc = scope();
+    let name_key = BucketNameKey {
+        name: seed::DEFAULT_BUCKET.as_bytes().to_vec(),
+    }
+    .encode_in(&sc)
+    .unwrap();
+    let record_key = BucketRecordKey { bucket }.encode_in(&sc).unwrap();
+    let doc_key = BucketPolicyDocumentKey { bucket }.encode_in(&sc).unwrap();
+    let ns0 = PolicyStripeKey {
+        scope: StripeScope::Namespace,
+        stripe: 0,
+    }
+    .encode_in(&sc)
+    .unwrap();
+    let catalog: BucketNameEntry = decode(&name_key, &store[&name_key]);
+    let record: BucketRecord = decode(&record_key, &store[&record_key]);
+    let doc: PolicyDocument = decode(&doc_key, &store[&doc_key]);
+    let ns_policy: PolicyStripe = decode(&ns0, &store[&ns0]);
+    let assembled = assemble_bucket(seed::DEFAULT_BUCKET.as_bytes(), &catalog, &record).unwrap();
+    // the document grants nothing: SEAM-14 bucket-policy.v1 with an empty statement list
+    let parsed: serde_json::Value = serde_json::from_slice(&doc.document).unwrap();
+    assert_eq!(parsed["version"], "nv-stx-bucket-policy/1");
+    assert_eq!(parsed["statements"], serde_json::json!([]), "a statement");
+    let snapshot = |p: PrincipalId| PolicySnapshot {
+        scope: sc,
+        bucket: Some(bucket),
+        policy_generation: PolicyGeneration::new(ns_policy.policy_generation).unwrap(),
+        bucket_owner: Some(assembled.owner),
+        // the seed serves no namespace owner (the bed file's stand-in does); no bucket action needs it
+        namespace_owner: None,
+        bucket_policy: Some((record.bucket_policy_generation, doc.document.clone())),
+        // the snapshot is read for the requesting principal, whose credential is in this namespace
+        namespace_member: Some(p),
+    };
+    let key = ObjectKey::from_wire_bytes(b"seeded/object").unwrap();
+    let asks = [
+        ("s3:GetObject", AuthzTarget::Object(bucket, key.clone())),
+        ("s3:PutObject", AuthzTarget::Object(bucket, key)),
+        ("s3:ListBucket", AuthzTarget::Bucket(bucket)),
+    ];
+    let decide = |p: PrincipalId, action: &str, target: &AuthzTarget| {
+        let req = AuthzRequest {
+            scope: sc,
+            principal: p,
+            action: action.parse::<ActionId>().unwrap(),
+            target: target.clone(),
+        };
+        OwnerOnlyEvaluator
+            .evaluate(&req, &snapshot(p))
+            .unwrap()
+            .effect
+    };
+    for (action, target) in &asks {
+        // PRESERVE: the seeded owner, the bucket's owner_principal
+        assert_eq!(
+            decide(principal(), action, target),
+            DecisionEffect::Allow,
+            "{action}"
+        );
+        // DENY: a second principal of the same namespace is not the owner
+        assert_eq!(
+            decide(member, action, target),
+            DecisionEffect::Deny(DenyReason::NotOwner),
+            "{action}"
+        );
+    }
 }
 
 /// The one key of `family` in the write set `want`.
