@@ -1368,3 +1368,69 @@ fn deny_l5_a_foreign_bucket_and_a_bucket_that_exists_nowhere_answer_alike() {
     assert!(read(bucket(), ns3()).is_ok());
     assert!(read(bucket(), with_bucket_guard(bucket())).is_ok());
 }
+
+/// An `NsPolicy{0}` context guard is answered from the stripe 0 the context check already read in this snapshot
+/// (0.25's `read_guard(.., stripe0)`): the current value answers, a stale value is `AUZ_POLICY_CHANGED`, and with
+/// stripe 0 absent the request is malformed state (structural), never a stale context.
+#[test]
+fn ns_policy_stripe_0_guard_is_answered_from_the_snapshot_stripe_0() {
+    let fx = fixture();
+    let s0 = |g| vec![(PolicyGuardKey::NsPolicy { stripe: 0 }, g)];
+    // PRESERVE: stripe 0 at the context's generation 4, alone and beside stripe 3, answers with the full plan
+    let ad = adapter(&fx, store_with(&[object(a())]));
+    let p = ask(&ad, &lb(), &current(s0(4))).unwrap();
+    assert_eq!(p.kind, VersionKind::Object);
+    assert!(!p.plan.0.is_empty() && p.pages.len() == 1);
+    let mut both = s0(4);
+    both.push((PolicyGuardKey::NsPolicy { stripe: 3 }, 4));
+    assert!(ask(&ad, &lb(), &current(both)).is_ok());
+    assert_eq!(ad.ports().store.snapshots(), 2, "one snapshot per answer");
+    // DENY: a stale stripe-0 guard (the store holds 4) changed under the decision
+    assert_eq!(
+        ask(&ad, &lb(), &current(s0(5))),
+        Err(nv_stx_errors::auz::AUZ_POLICY_CHANGED)
+    );
+    // DENY: stripe 0 absent is structural, so malformed state, also when the context names it
+    let mut m = store_with(&[object(a())]);
+    m.remove(&ns_stripe(&a(), 0));
+    let ad = adapter(&fx, m);
+    assert_eq!(
+        ask(&ad, &lb(), &current(s0(4))),
+        Err(md::MD_VALUE_MALFORMED)
+    );
+}
+
+/// A stored NsPolicy stripe that disagrees with stripe 0 is malformed state, never a policy change, as ReadPolicyState
+/// answers the same store (0.25): the context naming that stripe is refused whatever generation it carries.
+#[test]
+fn deny_a_named_ns_stripe_disagreeing_with_stripe_0_is_malformed_state() {
+    let fx = fixture();
+    let s3 = |g| vec![(PolicyGuardKey::NsPolicy { stripe: 3 }, g)];
+    // PRESERVE: every stripe at 4 (the shared store) answers a context naming stripe 3 at 4
+    let ad = adapter(&fx, store_with(&[object(a())]));
+    assert!(ask(&ad, &lb(), &current(s3(4))).is_ok());
+    // DENY: stripe 3 stored at 5 while stripe 0 holds 4
+    let s = a();
+    let mut m = store_with(&[object(s.clone())]);
+    put(
+        &mut m,
+        &s,
+        PolicyStripeKey {
+            scope: StripeScope::Namespace,
+            stripe: 3,
+        }
+        .encode_in(&s)
+        .unwrap(),
+        &PolicyStripe {
+            policy_generation: 5,
+        },
+    );
+    let ad = adapter(&fx, m);
+    for g in [4, 5] {
+        assert_eq!(
+            ask(&ad, &lb(), &current(s3(g))),
+            Err(md::MD_VALUE_MALFORMED),
+            "context stripe 3 at {g}"
+        );
+    }
+}
