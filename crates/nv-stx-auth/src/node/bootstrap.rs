@@ -24,8 +24,8 @@
 //! management key exists without `NodeIdentity`, slice S4c), the pre-auth budget (5 attempts per claim, 30 per source
 //! per hour, SEAM-17 §3.17.1), the `restricted_host_maintenance` session issued after the consume, and emitting the
 //! returned [`BootstrapEvent`]s. SEAM-13's consumed-claim floors cover console claims in `0x8020` only; a consumed
-//! `node_activation` claim stays in `0x8023` with no floor, so a wholly lost journal is caught by that host check, not
-//! by this module.
+//! `node_activation` claim stays in `0x8023` with no floor, so a wholly lost journal, or a deleted tail segment (the
+//! remaining prefix is consistent), is caught by that host check, not by this module.
 
 use core::fmt;
 use std::sync::{Mutex, MutexGuard};
@@ -198,8 +198,8 @@ pub trait BootstrapStore: Send {
     ///
     /// `Ok(None)` only when the store positively holds no claim record and never has (a fresh journal). A claim record
     /// that is missing after a consume, unreadable, truncated or fails its checksum is `Err`, never `Ok(None)`, so lost
-    /// state can never reset the node to unclaimed [ARCH] (ADMIN §1.1 L36). A wholly lost journal cannot be seen from
-    /// inside it; the host's SEAM-17 §3.13.5 check at the activation path (refuse a new claim when the management key
+    /// state can never reset the node to unclaimed [ARCH] (ADMIN §1.1 L36). A wholly lost journal, or a deleted tail
+    /// segment, cannot be seen from inside it; the host's SEAM-17 §3.13.5 check at the activation path (refuse a new claim when the management key
     /// exists without `NodeIdentity`, slice S4c) covers that case, not this method.
     ///
     /// # Errors
