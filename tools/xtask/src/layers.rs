@@ -7934,6 +7934,9 @@ mod tests {
         const STD: &str = "the name of a standard macro";
         const FOREIGN: &str =
             "a macro that is neither a standard expression macro nor defined in this file";
+        const NESTED: &str = "inside a block, where its scope is not the rest of the file";
+        const ATTRIBUTED: &str = "under an attribute, which can end or move its scope";
+        const LOCAL_NAME: &str = "the name of a macro defined in this file";
         let deny: &[(&str, &str, &str, &str)] = &[
             (
                 T,
@@ -8150,6 +8153,66 @@ mod tests {
                 "src/lib.rs",
                 "m!();\nmacro_rules! m { () => {}; }",
                 FOREIGN,
+            ),
+            // Revision 9 (gate round 7 HIGH-1): a local macro is only a `macro_rules!` at depth 0 of the file with no
+            // attribute; any other definition there is refused outright, since its scope is not the rest of the file
+            // (the gate's escape: `mod rv_scope { macro_rules! rv_hand {..} } use nv_stx_types::rv_hand; rv_hand!();`)
+            (
+                K,
+                "src/resources/buffers/mod.rs",
+                "mod rv_scope { macro_rules! rv_hand { () => {}; } }",
+                NESTED,
+            ),
+            (
+                T,
+                "src/buffer.rs",
+                "fn f() { macro_rules! m { () => {}; } }",
+                NESTED,
+            ),
+            (
+                K,
+                "src/resources/buffers/mod.rs",
+                "#[cfg(any())]\nmacro_rules! m { () => {}; }",
+                ATTRIBUTED,
+            ),
+            (
+                T,
+                "src/lib.rs",
+                "#[allow(unused_macros)]\nmacro_rules! m { () => {}; }",
+                ATTRIBUTED,
+            ),
+            // Revision 9 (gate round 7 HIGH-2): a macro named by a metavariable can be any macro its caller passes
+            (
+                T,
+                "src/lib.rs",
+                "macro_rules! i { ($x:expr) => {}; }\nmacro_rules! c { ($i:ident) => { $i!(\"x\") }; }\nuse tracing::warn;\nc!(warn);",
+                "a macro named by a metavariable",
+            ),
+            // Revision 9: no import takes a local macro's name, either way round
+            (
+                K,
+                "src/resources/buffers/mod.rs",
+                "macro_rules! m { () => {}; }\nuse dep::m;\nm!();",
+                LOCAL_NAME,
+            ),
+            (
+                T,
+                "src/lib.rs",
+                "macro_rules! m { () => {}; }\nextern crate m;",
+                LOCAL_NAME,
+            ),
+            // Revision 9: `#[macro_use]` brings another crate's macros into textual scope; refused (the tree uses none)
+            (
+                K,
+                "src/resources/buffers/mod.rs",
+                "#[macro_use]\nextern crate dep;",
+                "the attribute `macro_use`",
+            ),
+            (
+                T,
+                "src/lib.rs",
+                "#[macro_use]\nmod m;",
+                "the attribute `macro_use`",
             ),
             // #664 owner review MED-1: a standard macro's name counts only unqualified or under std:: or core::, and
             // no import may take one of those names in an exempt place
