@@ -262,7 +262,7 @@ pub(crate) async fn connection(
         }
         Ok(Err(_)) => return Outcome::NoRequest,
         Err(_) => {
-            // SEAM-07 §3.3: an expired head deadline closes the connection
+            // an expired head deadline closes the connection (SEAM-07 §3.3, "or close")
             let _ = tokio::time::timeout(limits.respond, tls.shutdown()).await;
             return Outcome::HeadTimeout;
         }
