@@ -1,12 +1,16 @@
 //! `cargo xtask ci` (SEAM-01 §3.21): fmt, clippy, unit tests, every check, cargo-deny, check-secrets, the
 //! verification-manifest rule (CT-WS-16) and the nested `plugins/` and `fuzz/` workspaces (build only).
+//!
+//! Since SEAM-01 0.54 (CT-WS-63) a run may select steps: `--only <step>` (repeatable) or `--preflight` (the static
+//! pre-flight set, no compile step). No selection runs every step of [`STEPS`] in order, as before.
 
 use crate::deps::FUZZ_DENY;
 use crate::evidence::{has_manifest, manifest_required};
 use crate::util::{run_capture, run_status, walk};
-use anyhow::Result;
+use anyhow::{Result, bail};
 use std::path::Path;
 use std::process::Command;
+use std::time::Instant;
 
 /// Options of `ci`.
 #[derive(Debug, Clone, Default)]
@@ -15,6 +19,130 @@ pub struct Opts {
     pub jobs: Option<String>,
     /// Base ref for check-deps and the verification-manifest rule (default `origin/main`).
     pub base: Option<String>,
+    /// The selected steps in run order (CT-WS-63), or `None` for every step. Built by [`selection`].
+    pub select: Option<Vec<&'static str>>,
+}
+
+/// CT-WS-63: every step of `ci`, by its `== ci:` name, in run order. A step `run` uses must be listed here.
+pub const STEPS: &[&str] = &[
+    "fmt",
+    "clippy",
+    "clippy (feature packages, all features)",
+    "test",
+    "test (feature packages, all features)",
+    "zero-provider build",
+    "check-layers",
+    "check-seams",
+    "check-unsafe",
+    "check-deps",
+    "check-schemas",
+    "codegen --check",
+    "coverage-check",
+    "evidence validate",
+    "evidence validate (benchmarks)",
+    "check-secrets",
+    "verification manifest",
+    "cargo deny",
+    "cargo deny (advisory canary)",
+    "cargo deny (plugins)",
+    "cargo deny (fuzz)",
+    "plugins (build)",
+    "fuzz (build)",
+];
+
+/// CT-WS-63: the static pre-flight set (`ci --preflight`; XO order, 4 November 2026): the cheap steps that compile
+/// nothing beyond xtask itself. The build train runs it per member before the union.
+pub const PREFLIGHT_STEPS: &[&str] = &[
+    "fmt",
+    "check-seams",
+    "check-schemas",
+    "evidence validate",
+    "check-secrets",
+    "verification manifest",
+    "cargo deny",
+    "cargo deny (plugins)",
+    "cargo deny (fuzz)",
+];
+
+/// CT-WS-63: the selection of `ci --only <step>... | --preflight`, in [`STEPS`] order; `None` is every step. The two
+/// flags are mutually exclusive, and an unknown step name is refused with the valid names.
+pub fn selection(only: &[String], preflight: bool) -> Result<Option<Vec<&'static str>>> {
+    if preflight && !only.is_empty() {
+        bail!("ci: --only and --preflight are mutually exclusive");
+    }
+    if preflight {
+        return Ok(Some(
+            STEPS
+                .iter()
+                .copied()
+                .filter(|s| PREFLIGHT_STEPS.contains(s))
+                .collect(),
+        ));
+    }
+    if only.is_empty() {
+        return Ok(None);
+    }
+    let unknown: Vec<&str> = only
+        .iter()
+        .map(String::as_str)
+        .filter(|n| !STEPS.contains(n))
+        .collect();
+    if !unknown.is_empty() {
+        bail!("ci: unknown step(s) {unknown:?}; the steps are {STEPS:?}");
+    }
+    Ok(Some(
+        STEPS
+            .iter()
+            .copied()
+            .filter(|s| only.iter().any(|o| o == s))
+            .collect(),
+    ))
+}
+
+/// The values of every `--only <step>` in `args` (one exact step name per flag: a name may hold a comma). A trailing
+/// `--only` with no value is an error.
+pub fn only_args(args: &[String]) -> Result<Vec<String>> {
+    let mut out = Vec::new();
+    let mut it = args.iter();
+    while let Some(a) = it.next() {
+        if a == "--only" {
+            match it.next() {
+                Some(v) => out.push(v.clone()),
+                None => bail!("ci: --only needs a step name; the steps are {STEPS:?}"),
+            }
+        }
+    }
+    Ok(out)
+}
+
+/// The steps one `ci` run executes and their results.
+struct Runner<'a> {
+    select: &'a Option<Vec<&'static str>>,
+    results: Vec<(&'static str, bool)>,
+}
+
+impl Runner<'_> {
+    fn selected(&self, name: &str) -> bool {
+        self.select.as_ref().is_none_or(|s| s.contains(&name))
+    }
+
+    /// Runs one step if it is selected: its `== ci:` line, then its `ci-time:` line (which never starts with
+    /// `== ci:`, so the train's step parsers ignore it). CT-WS-63: an unregistered name is an error.
+    #[allow(clippy::print_stdout)] // CLI report
+    fn step(&mut self, name: &'static str, f: impl FnOnce() -> Result<bool>) -> Result<()> {
+        if !STEPS.contains(&name) {
+            bail!("ci: step {name:?} is not registered in ci::STEPS");
+        }
+        if !self.selected(name) {
+            return Ok(());
+        }
+        let t = Instant::now();
+        let ok = f()?;
+        println!("== ci: {name}: {}", if ok { "pass" } else { "FAIL" });
+        println!("ci-time: {name}: {:.1} s", t.elapsed().as_secs_f64());
+        self.results.push((name, ok));
+        Ok(())
+    }
 }
 
 fn cargo(root: &Path, args: &[&str], jobs: &Option<String>) -> Command {
@@ -101,18 +229,22 @@ pub fn changed_files(root: &Path, base: &str) -> Vec<String> {
 #[allow(clippy::print_stdout)] // CLI report
 pub fn run(root: &Path, o: &Opts) -> Result<bool> {
     let base = o.base.clone().unwrap_or_else(|| "origin/main".into());
-    let mut results: Vec<(&str, bool)> = Vec::new();
     let j = &o.jobs;
-    let mut step = |name: &'static str, ok: bool| {
-        println!("== ci: {name}: {}", if ok { "pass" } else { "FAIL" });
-        results.push((name, ok));
+    if let Some(sel) = &o.select {
+        println!(
+            "ci-select: {} of {} step(s): {sel:?}",
+            sel.len(),
+            STEPS.len()
+        );
+    }
+    let mut r = Runner {
+        select: &o.select,
+        results: Vec::new(),
     };
-    step(
-        "fmt",
-        run_status(&mut cargo(root, &["fmt", "--all", "--", "--check"], j))?,
-    );
-    step(
-        "clippy",
+    r.step("fmt", || {
+        run_status(&mut cargo(root, &["fmt", "--all", "--", "--check"], j))
+    })?;
+    r.step("clippy", || {
         run_status(
             cargo(
                 root,
@@ -120,81 +252,91 @@ pub fn run(root: &Path, o: &Opts) -> Result<bool> {
                 j,
             )
             .args(["--", "-D", "warnings"]),
-        )?,
-    );
+        )
+    })?;
     // CT-WS-47: feature-gated code (CP-020 `quic`, the KMS `rustcrypto-pqc` feature, ...) is compiled and linted too;
-    // the workspace clippy above sees default features only
-    let feature_pkgs = crate::workspace::Workspace::load(root)?.feature_packages();
-    let clippy_args = feature_step_args(FeatureStep::Clippy, &feature_pkgs);
-    let clippy_args: Vec<&str> = clippy_args.iter().map(String::as_str).collect();
-    step(
+    // the workspace clippy above sees default features only. CT-WS-63: the list loads only for a selected feature step
+    const FEATURE_STEPS: [&str; 2] = [
         "clippy (feature packages, all features)",
-        feature_pkgs.is_empty()
-            || run_status(cargo(root, &clippy_args, j).args(["--", "-D", "warnings"]))?,
-    );
-    step("test", run_status(&mut cargo(root, DEFAULT_TEST_ARGS, j))?);
+        "test (feature packages, all features)",
+    ];
+    let feature_pkgs = if FEATURE_STEPS.iter().any(|s| r.selected(s)) {
+        crate::workspace::Workspace::load(root)?.feature_packages()
+    } else {
+        Vec::new()
+    };
+    r.step("clippy (feature packages, all features)", || {
+        let clippy_args = feature_step_args(FeatureStep::Clippy, &feature_pkgs);
+        let clippy_args: Vec<&str> = clippy_args.iter().map(String::as_str).collect();
+        Ok(feature_pkgs.is_empty()
+            || run_status(cargo(root, &clippy_args, j).args(["--", "-D", "warnings"]))?)
+    })?;
+    r.step("test", || {
+        run_status(&mut cargo(root, DEFAULT_TEST_ARGS, j))
+    })?;
     // CT-WS-47 (0.26): the tests of feature-gated code run too. The workspace test above unifies only the
     // features some member enables, so a test behind a feature nobody enables (`nv-stx-identity`'s `verify-tpm`) never
     // ran in ci; the same package list as the lint, from the same function, so the two cannot drift.
-    let test_args = feature_step_args(FeatureStep::Test, &feature_pkgs);
-    let test_args: Vec<&str> = test_args.iter().map(String::as_str).collect();
-    step(
-        "test (feature packages, all features)",
-        feature_pkgs.is_empty() || run_status(&mut cargo(root, &test_args, j))?,
-    );
+    r.step("test (feature packages, all features)", || {
+        let test_args = feature_step_args(FeatureStep::Test, &feature_pkgs);
+        let test_args: Vec<&str> = test_args.iter().map(String::as_str).collect();
+        Ok(feature_pkgs.is_empty() || run_status(&mut cargo(root, &test_args, j))?)
+    })?;
     // CT-WS-60 R4 (SEAM-01 0.44): every data service builds with no provider, one invocation each so no other
     // package's features unify in; the core-only artifacts link none at all (INV-WS-09)
-    let mut zero = true;
-    for pkg in ZERO_PROVIDER_SERVICES {
-        let args = zero_provider_args(pkg);
-        let args: Vec<&str> = args.iter().map(String::as_str).collect();
-        zero &= run_status(&mut cargo(root, &args, j))?;
-    }
-    step("zero-provider build", zero);
-    step("check-layers", crate::layers::run(root)?);
-    step("check-seams", crate::seams::run(root, false)?);
-    step("check-unsafe", crate::unsafe_check::run(root)?);
-    step(
-        "check-deps",
+    r.step("zero-provider build", || {
+        let mut zero = true;
+        for pkg in ZERO_PROVIDER_SERVICES {
+            let args = zero_provider_args(pkg);
+            let args: Vec<&str> = args.iter().map(String::as_str).collect();
+            zero &= run_status(&mut cargo(root, &args, j))?;
+        }
+        Ok(zero)
+    })?;
+    r.step("check-layers", || crate::layers::run(root))?;
+    r.step("check-seams", || crate::seams::run(root, false))?;
+    r.step("check-unsafe", || crate::unsafe_check::run(root))?;
+    r.step("check-deps", || {
         crate::deps::run(
             root,
             &crate::deps::Opts {
                 base: Some(base.clone()),
             },
-        )?,
-    );
-    step("check-schemas", crate::schemas::run(root, false)?);
-    step("codegen --check", crate::codegen::run(root, true)?);
-    step("coverage-check", crate::coverage::run(root)?);
-    step("evidence validate", crate::evidence::run(root, "evidence")?);
-    step(
-        "evidence validate (benchmarks)",
-        crate::benchmark::run(root, "tests/benchmarks")?,
-    );
-    step("check-secrets", crate::secrets::run(root, None)?);
-    let changed = changed_files(root, &base);
-    let need = manifest_required(&changed);
-    let manifest_ok = !need || has_manifest(&changed);
-    if !manifest_ok {
-        println!(
-            "  error: CT-WS-16: this change touches Rust, schemas, native code or seam documents but adds no evidence/verification/*.json"
-        );
-    }
-    step("verification manifest", manifest_ok);
-    step(
-        "cargo deny",
+        )
+    })?;
+    r.step("check-schemas", || crate::schemas::run(root, false))?;
+    r.step("codegen --check", || crate::codegen::run(root, true))?;
+    r.step("coverage-check", || crate::coverage::run(root))?;
+    r.step("evidence validate", || {
+        crate::evidence::run(root, "evidence")
+    })?;
+    r.step("evidence validate (benchmarks)", || {
+        crate::benchmark::run(root, "tests/benchmarks")
+    })?;
+    r.step("check-secrets", || crate::secrets::run(root, None))?;
+    r.step("verification manifest", || {
+        let changed = changed_files(root, &base);
+        let need = manifest_required(&changed);
+        let manifest_ok = !need || has_manifest(&changed);
+        if !manifest_ok {
+            println!(
+                "  error: CT-WS-16: this change touches Rust, schemas, native code or seam documents but adds no evidence/verification/*.json"
+            );
+        }
+        Ok(manifest_ok)
+    })?;
+    r.step("cargo deny", || {
         run_status(
             Command::new("cargo")
                 .current_dir(root)
                 .args(["deny", "--locked", "check"]),
-        )?,
-    );
+        )
+    })?;
     // CT-WS-05: the root policy still fails a RUSTSEC-flagged release (since the 0.4 removal of the publication-age
     // rule nothing else backs it up); the patched version must pass, or the run is a harness failure
-    step(
-        "cargo deny (advisory canary)",
-        crate::deps::run_canary(root)?,
-    );
+    r.step("cargo deny (advisory canary)", || {
+        crate::deps::run_canary(root)
+    })?;
     // the nested workspaces have their own lockfiles. plugins/ is checked against the root policy; the dev-only fuzz/
     // graph against fuzz/deny.toml, which check-deps holds equal to the root policy plus the single libfuzzer-sys
     // licence exception (SEAM-01 §3.14; CT ID assigned by SEAM-01 0.4)
@@ -210,46 +352,45 @@ pub fn run(root: &Path, o: &Opts) -> Result<bool> {
         ]))
     };
     if root.join("plugins/Cargo.toml").exists() {
-        step(
-            "cargo deny (plugins)",
-            deny_nested("plugins/Cargo.toml", "deny.toml")?,
-        );
+        r.step("cargo deny (plugins)", || {
+            deny_nested("plugins/Cargo.toml", "deny.toml")
+        })?;
     }
     let fuzz_targets = walk(&root.join("fuzz/fuzz_targets")).len();
     if fuzz_targets > 0 {
-        step(
-            "cargo deny (fuzz)",
-            deny_nested("fuzz/Cargo.toml", FUZZ_DENY)?,
-        );
-    } else {
+        r.step("cargo deny (fuzz)", || {
+            deny_nested("fuzz/Cargo.toml", FUZZ_DENY)
+        })?;
+    } else if r.selected("cargo deny (fuzz)") {
         println!("== ci: cargo deny (fuzz): no fuzz targets yet, so no fuzz dependency graph");
     }
     if root.join("plugins/Cargo.toml").exists() {
-        step(
-            "plugins (build)",
+        r.step("plugins (build)", || {
             run_status(&mut cargo(
                 root,
                 &["build", "--locked", "--manifest-path", "plugins/Cargo.toml"],
                 j,
-            ))?,
-        );
+            ))
+        })?;
     }
     if fuzz_targets == 0 {
-        println!("== ci: fuzz (build): no fuzz targets yet");
+        if r.selected("fuzz (build)") {
+            println!("== ci: fuzz (build): no fuzz targets yet");
+        }
     } else {
         // SEAM-01 INV-WS-12: `cargo xtask` runs under the root pin, and rustup passes it on as RUSTUP_TOOLCHAIN,
         // which would override fuzz/rust-toolchain.toml and build the sanitizer targets with stable rustc
         // ("the option `Z` is only accepted on the nightly compiler"); the fuzz build must use the pinned nightly.
-        step(
-            "fuzz (build)",
+        r.step("fuzz (build)", || {
             run_status(
                 Command::new("cargo")
                     .current_dir(root.join("fuzz"))
                     .env_remove("RUSTUP_TOOLCHAIN")
                     .args(["fuzz", "build"]),
-            )?,
-        );
+            )
+        })?;
     }
+    let results = r.results;
     let failed: Vec<&str> = results
         .iter()
         .filter(|(_, ok)| !ok)
@@ -306,6 +447,165 @@ mod tests {
     #[test]
     fn ct_ws_47_default_test_step_is_unchanged() {
         assert_eq!(DEFAULT_TEST_ARGS, ["test", "--workspace", "--locked"]);
+    }
+
+    /// The `== ci:` step names of a real train run, in order (train-20261104T002842Z's union `ci.out`, the train's
+    /// recorded output): an oracle independent of `STEPS`.
+    const REAL_RUN: &str =
+        include_str!("../../build-train/fixtures/train-speedup/ci-002842Z-steps.txt");
+
+    fn real_steps() -> Vec<&'static str> {
+        REAL_RUN
+            .lines()
+            .filter_map(|l| l.strip_prefix("== ci: "))
+            .filter_map(|l| l.rsplit_once(": ").map(|(name, _)| name))
+            .collect()
+    }
+
+    /// The compile steps, named here independently of `PREFLIGHT_STEPS`: none may join the static pre-flight.
+    const COMPILE_STEPS: &[&str] = &[
+        "clippy",
+        "clippy (feature packages, all features)",
+        "test",
+        "test (feature packages, all features)",
+        "zero-provider build",
+        "plugins (build)",
+        "fuzz (build)",
+    ];
+
+    fn s(v: &[&str]) -> Vec<String> {
+        v.iter().map(|x| (*x).to_owned()).collect()
+    }
+
+    /// CT-WS-63 PRESERVE: no selection is every step, and `STEPS` is the 23 steps in the order a real train run printed
+    /// them.
+    #[test]
+    fn ct_ws_63_no_selection_runs_every_step_in_order() {
+        assert_eq!(selection(&[], false).expect("no selection"), None);
+        assert_eq!(real_steps().len(), 23, "the fixture holds a whole run");
+        assert_eq!(STEPS, real_steps().as_slice());
+        let r = Runner {
+            select: &None,
+            results: Vec::new(),
+        };
+        assert!(STEPS.iter().all(|n| r.selected(n)));
+    }
+
+    /// CT-WS-63 DENY: `--preflight` selects exactly the static pre-flight set and no compile step; an unknown name and
+    /// the two flags together are refused.
+    #[test]
+    fn ct_ws_63_preflight_is_exactly_the_static_set_and_bad_selections_are_refused() {
+        let pf = selection(&[], true)
+            .expect("preflight")
+            .expect("a selection");
+        let mut want: Vec<&str> = PREFLIGHT_STEPS.to_vec();
+        want.sort_unstable();
+        let mut got = pf.clone();
+        got.sort_unstable();
+        assert_eq!(got, want);
+        assert_eq!(pf.len(), 9, "the XO's nine steps");
+        for c in COMPILE_STEPS {
+            assert!(!pf.contains(c), "{c} compiles and is not a static step");
+            assert!(STEPS.contains(c), "{c} is a ci step");
+        }
+        // in run order, a subsequence of STEPS
+        let order: Vec<usize> = pf
+            .iter()
+            .filter_map(|n| STEPS.iter().position(|s| s == n))
+            .collect();
+        assert!(order.windows(2).all(|w| w[0] < w[1]), "{pf:?}");
+        let e = selection(&s(&["tset"]), false).expect_err("unknown step");
+        assert!(e.to_string().contains("unknown step"), "{e}");
+        assert!(
+            e.to_string().contains("verification manifest"),
+            "names the valid steps: {e}"
+        );
+        let e = selection(&s(&["fmt"]), true).expect_err("both flags");
+        assert!(e.to_string().contains("mutually exclusive"), "{e}");
+    }
+
+    /// CT-WS-63: `--only` is repeatable, one exact name per flag (a name may hold a comma), and runs in `STEPS` order.
+    #[test]
+    fn ct_ws_63_only_takes_exact_names_in_run_order() {
+        let args = s(&[
+            "ci",
+            "--only",
+            "check-secrets",
+            "--only",
+            "clippy (feature packages, all features)",
+            "--base",
+            "x",
+        ]);
+        let only = only_args(&args).expect("parse");
+        assert_eq!(
+            only,
+            s(&["check-secrets", "clippy (feature packages, all features)"])
+        );
+        assert_eq!(
+            selection(&only, false).expect("known").expect("selected"),
+            vec!["clippy (feature packages, all features)", "check-secrets"]
+        );
+        assert!(only_args(&s(&["ci", "--only"])).is_err());
+        assert!(only_args(&s(&["ci", "-j", "4"])).expect("none").is_empty());
+    }
+
+    /// CT-WS-63: an unselected step's command never runs, and a name missing from `STEPS` is an error.
+    #[test]
+    fn ct_ws_63_unselected_steps_do_not_run_and_unregistered_names_fail() {
+        let sel = selection(&s(&["check-secrets"]), false).expect("known");
+        let mut r = Runner {
+            select: &sel,
+            results: Vec::new(),
+        };
+        let mut ran = Vec::new();
+        for name in STEPS {
+            r.step(name, || {
+                ran.push(*name);
+                Ok(true)
+            })
+            .expect("registered");
+        }
+        assert_eq!(ran, ["check-secrets"]);
+        assert_eq!(r.results, [("check-secrets", true)]);
+        let e = r
+            .step("lint everything", || Ok(true))
+            .expect_err("unregistered");
+        assert!(e.to_string().contains("not registered"), "{e}");
+    }
+
+    /// CT-WS-63: every step name `run` uses is registered, and every registered step is used exactly once (a source
+    /// scan of this file's `r.step("…"` calls).
+    #[test]
+    fn ct_ws_63_every_step_run_uses_is_registered() {
+        let src = include_str!("ci.rs");
+        let body = src
+            .split("pub fn run(")
+            .nth(1)
+            .and_then(|b| b.split("#[cfg(test)]").next())
+            .expect("run's body");
+        let used: Vec<&str> = body
+            .split("r.step(\"")
+            .skip(1)
+            .filter_map(|t| t.split('"').next())
+            .collect();
+        for n in &used {
+            assert!(STEPS.contains(n), "{n} is used by run but not in STEPS");
+        }
+        for n in STEPS {
+            assert_eq!(
+                used.iter().filter(|u| *u == n).count(),
+                1,
+                "{n} must be run exactly once"
+            );
+        }
+    }
+
+    /// CT-WS-63: the `ci-time:` line never starts with `== ci:`, so the train's step parsers ignore it.
+    #[test]
+    fn ct_ws_63_timing_lines_are_not_step_lines() {
+        let line = format!("ci-time: {}: {:.1} s", "fmt", 2.0_f64);
+        assert!(!line.starts_with("== ci:"));
+        assert_eq!(line, "ci-time: fmt: 2.0 s");
     }
 
     /// CT-WS-60 R4 (SEAM-01 0.44): the zero-provider build covers exactly the `[artifacts]` packages that may link a

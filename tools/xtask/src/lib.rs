@@ -55,7 +55,9 @@ const USAGE: &str = "usage: cargo xtask <command>
   dist-compare A.json B.json        same declared payload from two builders (CT-WS-29)
   package-core --agent DIR --helper DIR --ctl DIR --out DIR --source-date-epoch N [--version V]
                                     core-only .deb from three dist outputs, installed-bytes budget (SEAM-19 §3.16)
-  ci [--base REF] [-j N]            every gate";
+  ci [--base REF] [-j N] [--only STEP]... | [--preflight]
+                                    every gate; --only runs the named steps (repeatable, one exact name each),
+                                    --preflight the static pre-flight set (no compile step) (CT-WS-63)";
 
 /// Repository root (two levels above this crate's directory).
 ///
@@ -202,13 +204,19 @@ pub fn run(args: &[String]) -> Result<bool> {
             }
             _ => bail!("dist-compare needs two build records"),
         },
-        Some("ci") => ci::run(
-            &root,
-            &ci::Opts {
-                jobs: flag(args, "-j"),
-                base: flag(args, "--base"),
-            },
-        ),
+        Some("ci") => {
+            // CT-WS-63: a step selection; an unknown name or both flags exit 2 with the valid names
+            let only = ci::only_args(args)?;
+            let select = ci::selection(&only, has("--preflight"))?;
+            ci::run(
+                &root,
+                &ci::Opts {
+                    jobs: flag(args, "-j"),
+                    base: flag(args, "--base"),
+                    select,
+                },
+            )
+        }
         _ => {
             println!("{USAGE}");
             Ok(args.is_empty() || has("--help") || has("-h"))
