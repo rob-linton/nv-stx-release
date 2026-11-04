@@ -90,8 +90,10 @@ impl<K: IdKind> TypedId<K> {
         self.0.as_bytes()
     }
 
-    /// A fresh identifier from the caller's CSPRNG. Only the authorities SEAM-01 `layers.toml` `[mint]` and
-    /// `[mint.kinds]` name may enable `mint-ids` (OD-DM-17); everyone else gets IDs from the kernel.
+    /// A fresh identifier from the caller's CSPRNG. The caller must hold the mint seal: `_seal` is a
+    /// [`MintToken`](crate::MintToken), which only `nv-stx-types` and the kernel can construct
+    /// (`nv_stx_mint_seal::token()`, SEAM-01 `[first-party] confined`). Only the kernel enables `mint-ids`
+    /// (SEAM-01 `[mint]`, 0.66); every other crate gets IDs from `nv-stx-kernel::ids::mint` (OD-DM-17).
     ///
     /// # Errors
     /// The entropy source's error, or `InvalidId` if it returned only zeros [`MAX_DRAWS`] times.
@@ -211,7 +213,11 @@ impl<K: IdKind> TypedId<K> {
     /// fn main() { let id = CommitId::generate(&nv_stx_mint_seal::token(), &mut S(0)).unwrap(); assert_ne!(id.as_bytes(), &[0u8; 16]); }
     /// ```
     #[cfg(feature = "mint-ids")]
-    pub fn generate(entropy: &mut impl IdEntropy) -> Result<Self, DomainError> {
+    // SEAM-02 INV-DM-32: the `&MintToken` parameter seals minting to the holders of the token (types and kernel)
+    pub fn generate(
+        _seal: &crate::MintToken,
+        entropy: &mut impl IdEntropy,
+    ) -> Result<Self, DomainError> {
         draw(entropy).map(|id| Self(id, PhantomData))
     }
 

@@ -263,7 +263,8 @@ pub fn mint<I: Issuer, K: IssuedBy<I>>(
     entropy: &mut impl IdEntropy,
 ) -> Result<TypedId<K>, DomainError> {
     // SEAM-02 INV-DM-24: 16 bytes from the caller's CSPRNG, never derived and never all-zero
-    TypedId::generate(entropy)
+    // SEAM-02 INV-DM-32: the kernel's own seal is the only token that reaches `generate` (SEAM-01 0.66)
+    TypedId::generate(&crate::authority::SEAL, entropy)
 }
 
 #[cfg(test)]

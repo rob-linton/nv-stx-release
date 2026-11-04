@@ -20,7 +20,9 @@ nv-stx-identity = { workspace = true }
 nv-stx-net = { workspace = true }
 nv-stx-telemetry = { workspace = true }
 nv-stx-config = { workspace = true }
-nv-stx-types = { workspace = true, features = ["mint-ids"] }
+# SEAM-01 0.66: no `mint-ids` (kernel only). The console's kinds (0x0016, 0x0017, 0x001D, 0x00C0-0x00CF, 0x00E8) wait for its
+# own seal, OD-WS-23
+nv-stx-types = { workspace = true }
 nv-stx-errors = { workspace = true }
 
 [lints]

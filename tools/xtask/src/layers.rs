@@ -4324,14 +4324,21 @@ mod tests {
             &["nv-stx-types/mint-ids"],
         )]);
         assert!(check_feature_grants(&md, &l).has("INV-WS-40"));
+        // DENY (SEAM-01 0.66): `TypedId::generate` takes the kernel's `&MintToken`, so `mint-ids` is the kernel's
+        // alone; the verifier's, console's and agent's former grants are refused
+        for pkg in ["nv-stx-verifier", "nv-stx-console", "nv-stx-agent"] {
+            let former = ws(vec![test_pkg(pkg, json!({}), &["nv-stx-types/mint-ids"])]);
+            assert!(check_feature_grants(&former, &l).has("INV-WS-40"), "{pkg}");
+        }
+        // PRESERVE: the kernel keeps both mint features, and the verifier and console still link nv-stx-types
         let ok = ws(vec![
             test_pkg(
                 "nv-stx-kernel",
                 json!({}),
                 &["nv-stx-types/mint-context,mint-ids"],
             ),
-            test_pkg("nv-stx-verifier", json!({}), &["nv-stx-types/mint-ids"]),
-            test_pkg("nv-stx-console", json!({}), &["nv-stx-types/mint-ids"]),
+            test_pkg("nv-stx-verifier", json!({}), &["nv-stx-types"]),
+            test_pkg("nv-stx-console", json!({}), &["nv-stx-types"]),
         ]);
         assert!(check_feature_grants(&ok, &l).ok());
     }
@@ -5029,7 +5036,7 @@ mod tests {
     }
 
     /// SEAM-01 §3.5, XO ruling of 1 November 2026: nv-stx-kms mints through the nv-stx-kernel it links, never through
-    /// a mint grant of its own; the OD-DM-17 allowlist stays kernel, verifier, console and agent. Since 0.53 that
+    /// a mint grant of its own; since 0.66 the `mint-ids` grant is the kernel's alone (OD-DM-17). Since 0.53 that
     /// route is `ids::mint::<Kms, Kind>` within its `[mint.kernel-kinds]` row, today 0x0016 `RequestId`. Its own KEY
     /// (0x0060-0x0064) and KMS (0x0070-0x0076) kinds are **not yet** drawable: SEAM-02 lists them as range rows naming
     /// `nv-stx-kms` only, so they are not kernel-issued; a kms path needs single-kind SEAM-02 rows naming the kernel
@@ -5118,18 +5125,25 @@ mod tests {
     /// 0x0010, `CredentialId` 0x0018 (SEAM-02 0.30, node realm), `EnrollmentClaimId` 0x001B and `RealmId` 0x00D0. None
     /// is kernel-issued, so `nv-stx-kernel::ids::mint` cannot draw them for it (0.53: the agent's `[mint.kernel-kinds]`
     /// row is 0x0016 only). Its sibling binaries in the same package directory (`nv-stx-helper`) get no grant.
+    /// Since 0.66 (XO ruling (b), 5 November 2026) the agent holds no `mint-ids` grant: `generate` takes the kernel's
+    /// `&MintToken`. The `[mint.kinds]` row stays as the issuer policy the D4 kernel funnel will implement, and the
+    /// call-site scan still enforces it.
     #[test]
     fn ct_ws_23_agent_mints_its_issuer_kinds_only() {
         let l = layers();
-        // PRESERVE: the grant and a call site per granted kind, in both spellings SEAM-01 0.53 admits for a listed
-        // package: `Alias::generate(` and `TypedId::<KindMarker>::generate(` (the marker is the alias with `Id`
-        // replaced by `Kind`, as the DM registry generates it)
+        // DENY (0.66): the former mint-ids grant
         let agent = ws(vec![test_pkg(
             "nv-stx-agent",
             json!({}),
             &["nv-stx-types/mint-ids"],
         )]);
-        assert!(check_feature_grants(&agent, &l).ok());
+        assert!(check_feature_grants(&agent, &l).has("INV-WS-40"));
+        // PRESERVE: the agent still links nv-stx-types without the feature
+        let plain = ws(vec![test_pkg("nv-stx-agent", json!({}), &["nv-stx-types"])]);
+        assert!(check_feature_grants(&plain, &l).ok());
+        // The issuer policy: a call site per row kind passes the text scan, in both spellings SEAM-01 0.53 admits for
+        // a listed package: `Alias::generate(` and `TypedId::<KindMarker>::generate(` (the marker is the alias with
+        // `Id` replaced by `Kind`, as the DM registry generates it); since 0.66 the type seal refuses it at compile time
         let forms = |kind: &str| {
             let marker = format!("{}Kind", kind.trim_end_matches("Id"));
             [
