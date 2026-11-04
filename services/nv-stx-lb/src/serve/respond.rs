@@ -116,9 +116,9 @@ pub(crate) fn error_document(request_id: Option<&RequestId>) -> String {
 
 /// The whole not-ready response: the status line, headers and (except for HEAD) the error document.
 pub(crate) fn render(head_only: bool, request_id: Option<&RequestId>) -> Vec<u8> {
-    // SEAM-07 INV-S3-40: not met until nv-stx-lb may reach the kernel's RequestId minter (`nv-stx-kernel::ids`, behind
-    // the kernel feature `object`, which SEAM-01 §3.5 does not grant the lb; plan §3 SEAM-01): until then the not-ready
-    // 503 carries no `x-amz-request-id` and an empty `<RequestId/>`, never a fabricated id (SEAM-02 INV-DM-32)
+    // SEAM-07 INV-S3-40: not met until SEAM-01 0.53 grants nv-stx-lb the kernel's RequestId minter (`nv-stx-kernel::ids`,
+    // behind the kernel feature `object`; plan §3 SEAM-01; XO-accepted interim for READY's not-ready 503 only): until
+    // then this 503 carries no `x-amz-request-id` and an empty `<RequestId/>`, never a fabricated id (SEAM-02 INV-DM-32)
     let id_header = request_id.map_or_else(String::new, |r| format!("x-amz-request-id: {r}\r\n"));
     // SEAM-07 INV-S3-22: an explicit 503 ServiceUnavailable, never a silent success or an empty answer
     if head_only {

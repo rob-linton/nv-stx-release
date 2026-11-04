@@ -217,6 +217,44 @@ fn the_503_follows_the_seam_07_row_and_the_registry() {
     );
 }
 
+/// The XO-accepted interim (SEAM-07 INV-S3-40 not met until SEAM-01 0.53), pinned exactly: the not-ready 503 carries
+/// no `x-amz-request-id` header and exactly an empty `<RequestId/>`, for GET and HEAD alike, so no made-up id can slip
+/// in. Checked on the bytes the connection actually sends as well as on `render` (and on the real binary's 503 in
+/// `tests/lb_ready.rs`).
+fn assert_no_request_id(response: &[u8]) {
+    let text = String::from_utf8(response.to_vec()).expect("ascii");
+    let (head, body) = text.split_once("\r\n\r\n").expect("a head");
+    assert!(
+        !head.to_ascii_lowercase().contains("x-amz-request-id"),
+        "no x-amz-request-id header: {head}"
+    );
+    if !body.is_empty() {
+        assert_eq!(body.matches("<RequestId").count(), 1, "{body}");
+        assert!(body.contains("<RequestId/>"), "an empty RequestId: {body}");
+        assert!(!body.contains("rq_"), "no request id text: {body}");
+    }
+}
+
+#[test]
+fn the_not_ready_503_carries_no_request_id() {
+    assert_no_request_id(&render(false, None));
+    assert_no_request_id(&render(true, None));
+    rt().block_on(async {
+        let (acc, issuer) = acceptor();
+        let (addr, server) = serve_one(Limits::s3(), acc).await;
+        let tcp = TcpStream::connect(addr).await.expect("connect");
+        let mut c = connector(&issuer).connect(name(), tcp).await.expect("tls");
+        c.write_all(b"GET /bucket/key HTTP/1.1\r\nHost: lb.bed.invalid\r\n\r\n")
+            .await
+            .expect("request");
+        let mut got = Vec::new();
+        c.read_to_end(&mut got).await.expect("clean close");
+        assert!(got.starts_with(b"HTTP/1.1 503 "));
+        assert_no_request_id(&got);
+        let _ = server.await;
+    });
+}
+
 #[test]
 fn a_get_gets_one_503_with_the_document_then_close_notify() {
     rt().block_on(async {

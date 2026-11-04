@@ -372,10 +372,18 @@ fn ready_then_the_503_then_sigterm_stops_cleanly() {
     assert_eq!(get.version, Some(rustls::ProtocolVersion::TLSv1_3));
     assert_eq!(get.alpn.as_deref(), Some(&b"http/1.1"[..]));
     // a clean EOF is the server's close_notify; a bare TCP close is UnexpectedEof
-    assert_eq!(
-        get.response.expect("503 then close_notify"),
-        expected_503(false)
+    let get = get.response.expect("503 then close_notify");
+    // the XO-accepted interim (SEAM-07 INV-S3-40 not met until SEAM-01 0.53), pinned on the binary's own 503: no
+    // x-amz-request-id header and exactly an empty <RequestId/>, never a made-up id
+    let text = String::from_utf8(get.clone()).expect("ascii");
+    let (h, body) = text.split_once("\r\n\r\n").expect("a head");
+    assert!(!h.to_ascii_lowercase().contains("x-amz-request-id"), "{h}");
+    assert_eq!(body.matches("<RequestId").count(), 1, "{body}");
+    assert!(
+        body.contains("<RequestId/>") && !body.contains("rq_"),
+        "{body}"
     );
+    assert_eq!(get, expected_503(false));
     let head = exchange(
         &c,
         ServerName::try_from(NAME).expect("name"),
