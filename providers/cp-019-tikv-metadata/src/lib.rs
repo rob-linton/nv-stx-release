@@ -23,6 +23,8 @@ pub mod authority;
 pub mod bed_source;
 pub mod client;
 pub mod lb_adapter;
+/// The read-only snapshot of one read, `MetadataAuthority::read_snapshot` (SEAM-03 §3.7b, 0.24; D36 X5-c2).
+pub mod read_snapshot;
 /// A record's owner-stamped stored value, for writes outside `TikvTxn` (SEAM-03 0.21).
 pub mod record_value;
 /// The LB adapter's skeleton fixture: `cfg(test)` or the sealed `test-doubles` feature only (SEAM-01 INV-WS-40).

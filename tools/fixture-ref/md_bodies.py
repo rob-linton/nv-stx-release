@@ -17,6 +17,11 @@ DM-CBE itself from the SEAM-02 §3.16 text (struct code 0x0203 and version 1 as 
 package 16 + release 16 + release_digest 32, `schema` u16 non-zero, `bytes` as a 2-byte big-endian length then
 1..=1,024 bytes; at most 1,096 bytes in all). MD decodes only that structure and never interprets `bytes`, so the
 payloads here are test filler; anything that is not exactly one well-formed attachment is MD_VALUE_MALFORMED.
+
+R19 (SEAM-03 0.24): ObjectVersion field 21, `payload_sha256`, is either absent (empty bytes, omitted per proto3) or
+exactly 32 bytes, and only on kind OBJECT. MD never computes or compares the digest, so the 32 bytes here are filler
+(0x80..0x9F, distinct so that a reordering shows); 31 or 33 bytes, an explicitly encoded empty field 21 (R4) and a
+delete marker carrying it are MD_VALUE_MALFORMED.
 """
 import os
 import struct
@@ -99,7 +104,8 @@ def version(v):
             + f_rep_msg(12, meta(v.get("user", []))) + f_msg(13, manifest_root(v.get("manifest")))
             + f_msg(14, rep) + f_varint(15, v.get("policy", 0)) + f_varint(16, v.get("pipeline", 0))
             + f_varint(17, v.get("placement", 0)) + f_varint(18, v.get("bindings", 0))
-            + f_bytes(19, v.get("owner", b"")) + f_bytes(64, v.get("attachment", b"")))
+            + f_bytes(19, v.get("owner", b"")) + f_bytes(21, v.get("sha", b""))
+            + f_bytes(64, v.get("attachment", b"")))
 
 
 # ---- SEAM-02 §3.13d ProviderAttachment, DM-CBE/1 (§3.16), written out ----
@@ -151,6 +157,8 @@ def release(r):
 G1, G2, COMMIT, MANIFEST = bytes([0x61] * 16), bytes([0x62] * 16), bytes([0x63] * 16), bytes([0x64] * 16)
 BUCKET, OWNER, PROFILE = bytes([0x65] * 16), bytes([0x66] * 16), bytes([0x67] * 16)
 ROOT_DIGEST, PIPE_DIGEST = bytes([0x68] * 32), bytes([0x69] * 32)
+PAYLOAD_SHA = bytes(range(0x80, 0xA0))  # R19 filler: 32 distinct bytes
+assert len(PAYLOAD_SHA) == 32
 T0 = 1793664000000000000  # 2026-11-02T00:00:00Z in ns
 MAN = {"id": MANIFEST, "pages": 3, "digest": ROOT_DIGEST, "fmt": 1}
 REPR = {"profile": PROFILE, "alg": 1, "digest": PIPE_DIGEST, "fmt": 1}
@@ -200,6 +208,8 @@ OK = {
     "object-version-delete-marker": ("ObjectVersion", version(VER_DM)),
     "object-version-at-bounds": ("ObjectVersion", version(VER_BOUNDS)),
     "object-version-with-attachment": ("ObjectVersion", with_att(ATT_SMALL)),
+    # R19 (0.24): field 21 present, 32 bytes, laid between field 19 and field 64 (tag order)
+    "object-version-payload-sha256": ("ObjectVersion", version(d(VER_OBJECT, sha=PAYLOAD_SHA, attachment=ATT_SMALL))),
     # The pre-0.20 name is kept; since 0.20 an absent field 64 is accepted (R5), and this body equals
     # object-version-object, whose field 64 is absent too.
     "version-protection-absent": ("ObjectVersion", version(VER_OBJECT)),
@@ -241,6 +251,16 @@ BAD = {
     "version-attachment-wrong-code": ("ObjectVersion",
                                       with_att(provider_attachment(PROVIDER, 7, bytes([0xA5] * 16), code=0x0202)),
                                       "R5 struct code 0x0202, not ProviderAttachment 0x0203"),
+    "version-payload-sha256-31": ("ObjectVersion", version(d(VER_OBJECT, sha=PAYLOAD_SHA[:31])),
+                                  "R19 payload_sha256 of 31 bytes (present means exactly 32)"),
+    "version-payload-sha256-33": ("ObjectVersion", version(d(VER_OBJECT, sha=PAYLOAD_SHA + b"\x00")),
+                                  "R19 payload_sha256 of 33 bytes (present means exactly 32)"),
+    # field 21 written with length 0 after field 19 (VER_OBJECT has no field 64, so it is still in tag order): the
+    # reader drops the empty default on re-encode, so R4 refuses it; absence is the omitted field, never an empty one
+    "version-payload-sha256-empty": ("ObjectVersion", version(VER_OBJECT) + key(21, 2) + varint(0),
+                                     "R4/R19 payload_sha256 encoded explicitly empty"),
+    "version-payload-sha256-on-delete-marker": ("ObjectVersion", version(d(VER_DM, sha=PAYLOAD_SHA)),
+                                                "R19 payload_sha256 on a delete marker (no bytes to hash)"),
     "version-etag-65": ("ObjectVersion", version(d(VER_OBJECT, etag=bytes([0x45] * 65))), "R3 etag"),
     "version-user-metadata-2049": ("ObjectVersion",
                                    version(d(VER_OBJECT, user=[(bytes([0x6B] * 16), bytes([0x76] * 2033))])),

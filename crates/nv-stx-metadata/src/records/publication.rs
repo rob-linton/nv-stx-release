@@ -31,6 +31,8 @@ pub const MAX_CHECKSUM_LEN: usize = 64;
 pub const MAX_MARKER_KEY_LEN: usize = 4096;
 /// `pipeline_digest_alg` 0x01: SHA-256 (§3.4.2 `digest`).
 pub const DIGEST_ALG_SHA256: u32 = 0x01;
+/// R19 (0.24): ObjectVersion `payload_sha256` is absent or exactly this many bytes (one SHA-256).
+pub const PAYLOAD_SHA256_LEN: usize = 32;
 
 pub(crate) fn bad(why: &'static str) -> MdCodecError {
     MdCodecError::ValueMalformed(why)
@@ -210,7 +212,8 @@ pub struct Representation {
 }
 
 /// `0x0302`, family `0x11`. Fields 1-19 are the immutable core section; 20 is reserved for the core
-/// `published_under` and refused until defined; 64 is the optional provider attachment (R5, 0.20).
+/// `published_under` and refused until defined; 21 is the optional core `payload_sha256` (R19, 0.24); 64 is the
+/// optional provider attachment (R5, 0.20).
 #[derive(Clone, PartialEq, ::prost::Message)]
 pub struct ObjectVersion {
     #[prost(bytes = "vec", tag = "1")]
@@ -251,6 +254,11 @@ pub struct ObjectVersion {
     pub binding_set_generation: u64,
     #[prost(bytes = "vec", tag = "19")]
     pub owner_principal: Vec<u8>,
+    /// Empty = absent (no whole-object digest recorded); otherwise exactly 32 bytes, the SHA-256 of the logical object
+    /// bytes (R19). Read it through [`ObjectVersion::payload_digest`], which never turns absence into zeros. Internal:
+    /// never an S3 checksum (those are `checksums`).
+    #[prost(bytes = "vec", tag = "21")]
+    pub payload_sha256: Vec<u8>,
     /// Empty = absent (no versioning/lock provider bound); otherwise the DM-CBE of one `ProviderAttachment`, whose
     /// provider bytes MD never interprets (R5).
     #[prost(bytes = "vec", tag = "64")]
@@ -440,7 +448,25 @@ impl Body for ObjectVersion {
                 "provider_attachment is not one SEAM-02 ProviderAttachment",
             ));
         }
+        // SEAM-03 INV-MD-38: R19, payload_sha256 is absent or one whole SHA-256, and only an object has bytes to hash
+        if !self.payload_sha256.is_empty() {
+            if self.payload_sha256.len() != PAYLOAD_SHA256_LEN {
+                return Err(bad("payload_sha256 is not 32 bytes"));
+            }
+            if kind != EntryKind::Object {
+                return Err(bad("payload_sha256 on a delete marker"));
+            }
+        }
         Ok(())
+    }
+}
+
+impl ObjectVersion {
+    /// R19: the recorded whole-object SHA-256, or `None` when the version records none (never 32 zero bytes in place
+    /// of absence). A body that passed [`decode_body`] has an empty or a 32-byte field; any other length (a body built
+    /// in memory and never checked) is `None` too, never a truncated or padded digest.
+    pub fn payload_digest(&self) -> Option<[u8; PAYLOAD_SHA256_LEN]> {
+        <[u8; PAYLOAD_SHA256_LEN]>::try_from(self.payload_sha256.as_slice()).ok()
     }
 }
 
