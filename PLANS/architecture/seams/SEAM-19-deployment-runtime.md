@@ -882,6 +882,12 @@ ADMIN §1.1 L36; CPD §1 L45). Paths are configuration references, not identitie
   share/sbom/<bin>.cdx.json  share/build-records/<bin>.v1.json  (one per binary, from `cargo xtask dist`)
   share/supervision-profile.json  share/node.toml.example
                                                (no release manifest or DSSE here: they name the .deb's digest, §3.16)
+  share/presets/<name>@<revision>.json         root:root 0444: a `ResourcePreset` (§3.8) the agent's preflight reads
+                                               (`schema`, `id`, `bom` in this version; 0.29)
+  share/bom/<bom_digest>.json                  root:root 0444: the `nv-stx.platform-bom.v1` record a preset's `bom`
+                                               names, file name = its `bom_digest` (64 lowercase hex, §3.27; 0.29).
+                                               Both are dpkg-owned and under no `/etc` path; no config layer names or
+                                               overrides them (a layer key for them is an unknown key, INV-DEP-41)
 /usr/bin/nv-stxctl -> /usr/lib/nv-stx/core/bin/nv-stxctl
 /usr/lib/systemd/system/                       nv-stx-agent.service, nv-stx-helper.{path,service},
                                                nv-stx-updater.{path,service}, nvstx*.slice
@@ -1158,6 +1164,16 @@ stateDiagram-v2
 | 8 | Lazily: adopt running role units (read-only systemd query), connect to each role's supervisor socket, send `Hello` and wait for its `HelloAck` (§3.7) | restart running roles | per-role status |
 | 9 | If an active `ConsoleBinding` (`0x8021`) exists: open the outbound console channel with backoff (SEAM-23) | open any channel without a binding | channel status [ARCH] (ADMIN §1.3 L74) |
 | 10 | Reconcile uncertain operations from the journal (core upgrade, installs, mode transitions) | repeat ambiguous mutations blindly | operation status [ARCH] (PDE §5 L115) |
+
+**Agent argv and the preflight's place** [PROPOSED] (0.29, WP-D0-04 tasks 1-2). The agent's argv is exactly
+`--config <path>` or `--version`; anything else is exit 64. The §3.27 platform preflight runs after step 2 and before
+step 3 (before any role, and before `READY=1`): the selected preset's BOM absent, unreadable or invalid, or a required
+platform fact with no readable source, is exit 78 naming each one; a mismatch is exit 69 `DEP_PLATFORM_UNSUPPORTED`.
+Until steps 3-6 exist, `READY=1` means local startup only and is never management-readiness evidence (§3.5). A build
+with the test-only, sealed cargo feature `bed-probe-root` (SEAM-01 §3.5, §3.9, §3.14) also admits `--probe-root <dir>`
+(every probe path is read under it, and the §3.27 card-facts file below it) and `--preset-dir <dir>` (the `presets/`
+and `bom/` directories), each at most once; without the feature either flag is exit 64. No environment variable or
+`node.toml` key selects either (§3.10).
 
 **Role startup on a storage card** (the agent sequences roles; systemd ordering is advisory only):
 
@@ -1569,7 +1585,7 @@ compiler, SDK, VM image or browser console (MVP §3 L183; CPD §1 L37; MKT §1 L
 | `nv-stx-agent` (management host + node agent, built-in TLS/local authentication/signature verification) | `/usr/lib/nv-stx/core/bin/` | ≤ 36 MiB |
 | `nv-stxctl` | same | ≤ 14 MiB |
 | `nv-stx-helper` (prepare, typed actions, `core-update`) | same | ≤ 8 MiB |
-| Units, slices, `sysusers.d`, `tmpfiles.d`, one SBOM and one build record per binary, supervision profile, example config (the release manifest and its signature are outside the `.deb`; see "Container" below) | `/usr/lib/systemd/system/`, `/usr/lib/systemd/system-preset/`, `/usr/lib/nv-stx/core/share/` (with the `sysusers.d`/`tmpfiles.d` fragments; nothing in a boot-scanned directory, INV-DEP-01) (§3.9) | ≤ 2 MiB |
+| Units, slices, `sysusers.d`, `tmpfiles.d`, one SBOM and one build record per binary, supervision profile, example config, the shipped preset and BOM files (`share/presets/`, `share/bom/`, §3.9; 0.29) (the release manifest and its signature are outside the `.deb`; see "Container" below) | `/usr/lib/systemd/system/`, `/usr/lib/systemd/system-preset/`, `/usr/lib/nv-stx/core/share/` (with the `sysusers.d`/`tmpfiles.d` fragments; nothing in a boot-scanned directory, INV-DEP-01) (§3.9) | ≤ 2 MiB |
 | Newly required shared libraries beyond the pinned base OS | none targeted; any `NEEDED` entry outside the base-OS manifest counts against the budget | ≤ 4 MiB |
 | **Total uncompressed incremental installed bytes** | | **≤ 64 MiB** [ARCH] (MVP §3 L195) |
 
@@ -2458,6 +2474,10 @@ pub struct BomLimits {
 | Rule | Tag |
 |---|---|
 | The agent's preflight compares `PlatformFacts` with the BOM bound to the selected preset; a mismatch on card, mode, firmware, BSP/DOCA, kernel, glibc, systemd or cgroup mode fails with `DEP_PLATFORM_UNSUPPORTED` before any role starts | [ARCH] check before installation (PDE §2 L23); check point [PROPOSED] |
+| The BOM bound to the selected preset (0.29): `node.toml` `resources.preset` names `<name>@<revision>`, read from `share/presets/<name>@<revision>.json` (§3.9). This version reads and checks exactly three members, each failing closed with exit 78: `schema` = `nv-stx.resource-preset.v1`; `id` = the selected preset = the file-name stem; `bom` = 64 lowercase hex. The other `ResourcePreset` members and `check_fit` belong to the §3.8 slice and are not read here. The BOM is `share/bom/<bom>.json`. It is accepted only when four values are equal: the file-name stem, the `bom_digest` recomputed over the file (RFC 8785 canonical JSON without the `bom_digest` member, `nv_stx_config::bom::digest_of`; never the file's SHA-256), the file's own `bom_digest` and the preset's `bom`. A BOM outside the canonical subset (a float, an integer beyond 2^53, a string outside printable ASCII, a duplicate key) is refused (78), never normalised. Only then is it read for the preflight. With no preset or BOM shipped, every node exits 78 "preset … not found" | [PROPOSED] |
+| Probe sources (0.29): std-only reads of world-readable files, no exec, no root, no vendor tool (INV-DEP-43), one snapshot, all missing facts named in one exit 78. Kernel: `/proc/sys/kernel/osrelease`. glibc: the `release version <X.Y>` string, exactly once, in the `libc.so.6` that `/proc/self/maps` names as executable, read up to a hard cap. systemd: the installed version `N` of the one `libsystemd-shared-<N>.so` in `/usr/lib/<multiarch>/systemd/`, not PID 1's. Cgroup mode: the `/proc/mounts` entry mounted exactly at `/sys/fs/cgroup`, `cgroup2` mapped to `cgroup2fs` (`stat -fc %T`'s name, the BOM's source) and any other type passed through verbatim (so it mismatches, 69). More than one candidate is ambiguous (78). Card part number, PSID, generation, execution mode, firmware, BSP and DOCA have no ruled unprivileged source yet, so they are absent and a node exits 78 naming them. `cpu_features` is not probed in this version (an empty, documented snapshot, owed) | [PROPOSED] |
+| `PlatformFacts.os` (0.29) is `<ID>-<VERSION_ID>` from `/etc/os-release` (else `/usr/lib/os-release`), values unquoted per os-release(5), lowercased, and valid under the manifest `target.os` grammar (`nv_stx_package::manifest::valid_target_os`, the one validator). `ID` or `VERSION_ID` given twice is ambiguous (78). It is not a preflight dimension, and it is not the BOM's `os.distribution`. Step 5 compares it with manifest `target.os` exactly, so a wrong form fails closed | [PROPOSED] |
+| Test-only card facts (0.29, part of the sealed `bed-probe-root` scope, SEAM-01 §3.5/§3.14): in a build with that feature only, and only when `--probe-root` was given, the injected prober reads the seven card facts from `<probe-root>/nv-stx-test/card-facts`: `key=value` lines, exactly the keys `part_number`, `psid`, `generation`, `execution_mode`, `firmware`, `bsp`, `doca` (`doca=none` means no DOCA). An unknown key, a malformed line or a missing key is exit 78, and a key given twice is ambiguous (78). The production prober never reads it. READY reached on injected facts is process-test evidence only, never card or BOM-preflight evidence: `xtask dist` refuses the feature, and a card run binds to a dist record (SEAM-01 INV-WS-49) | [PROPOSED] |
 | Standalone and DPF-managed support are separate BOM dimensions; the ordinary BF4 DPU and the Vera BlueField-4 STX Storage Processor are separate BOMs | [ARCH] (NVI §1 L11; MVP §19 L1404) |
 | A storage attachment whose `owner` is not DPU-owned (`dpu-pcie` or `dpu-hba`, SEAM-04) has `qualification_eligible = false` | [ARCH] (MVP §1 L48; MVP §5 L355) |
 | The exact Rust SDK/ABI, OS dependency versions, BSP support, resource ceilings and performance thresholds are selected in M0 (P0) against maintained releases and actual hardware; until then every BOM is `status = proposed` | [ARCH] (MKT §17 L776; MVP §1 L50) |
