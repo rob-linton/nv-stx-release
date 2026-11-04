@@ -25,7 +25,8 @@ use std::sync::Mutex;
 use std::sync::atomic::{AtomicUsize, Ordering};
 
 use nv_stx_cp_019_tikv_metadata::bed_source::{
-    BucketSeed, BucketSeedOutcome, NamespaceStripes, seed_bucket_in, seed_credential_in,
+    BucketSeed, BucketSeedOutcome, NamespaceStripes, PolicyStripes, seed_bucket_in,
+    seed_credential_in,
 };
 use nv_stx_metadata::authority::{
     BucketNameKey, BucketPolicyDocumentKey, BucketRecordKey, NamespaceKey, PolicyStripeKey,
@@ -36,7 +37,9 @@ use nv_stx_metadata::records::policy_state::{
     BucketNameEntry, BucketRecord, BucketState, PolicyDocument, Versioning, assemble_bucket,
 };
 use nv_stx_metadata::records::publication::PolicyStripe;
-use nv_stx_types::id::{BucketId, NamespaceId, PrincipalId, TenantId};
+use nv_stx_types::id::{
+    BucketEncryptionProfileId, BucketId, NamespaceId, PrincipalId, SecurityDomainId, TenantId,
+};
 use nv_stx_types::profile::Selection;
 use nv_stx_types::{EncryptionSummary, NamespaceScope};
 use support::{Dir, MemTxn, Stored, block_on, decode, key_header, pd_stub, pki_files, settle};
@@ -59,10 +62,15 @@ fn principal() -> PrincipalId {
 /// Writes `scope`'s credential through the credential seed's own transaction, as `bed-seed-credential` does on the
 /// bed, and commits it: the namespace then exists, with its NsPolicy stripes.
 fn seed_namespace(store: &mut Stored, scope: NamespaceScope, tag: char) {
+    seed_namespace_s(store, scope, tag, PolicyStripes::BED_DEFAULT);
+}
+
+/// [`seed_namespace`] with the namespace's `S`.
+fn seed_namespace_s(store: &mut Stored, scope: NamespaceScope, tag: char, s: PolicyStripes) {
     let rec = support::credential(scope, principal(), [0x74; 16], tag);
     let mut t = MemTxn::new(store);
     assert_eq!(
-        block_on(seed_credential_in(&mut t, &rec)).unwrap(),
+        block_on(seed_credential_in(&mut t, &rec, s)).unwrap(),
         NamespaceStripes::Written,
         "harness: the namespace seed"
     );
@@ -461,4 +469,218 @@ fn preserve_a_seeded_namespace_gets_exactly_the_bucket_records() {
     // the principal the writer saw is the argument's, unchanged
     let p: PrincipalId = r["owner"].as_str().unwrap().parse().unwrap();
     assert_eq!(p, principal());
+}
+
+/// A bucket of `scope` with fixed IDs, owned by `owner`, for a namespace of `S` = `s`.
+fn bucket_seed(scope: NamespaceScope, owner: PrincipalId, b: u8, s: u16) -> BucketSeed {
+    BucketSeed {
+        scope,
+        bucket: BucketId::from_bytes([b; 16]).unwrap(),
+        name: format!("bucket-{b:02x}").into_bytes(),
+        owner,
+        encryption_profile: BucketEncryptionProfileId::from_bytes([b ^ 0x10; 16]).unwrap(),
+        security_domain: SecurityDomainId::from_bytes([b ^ 0x20; 16]).unwrap(),
+        created_at_ns: 1,
+        policy_stripes: PolicyStripes::new(s).unwrap(),
+    }
+}
+
+/// The bucket seed's transaction over `store`, committed only on `Written`: the outcome (or the refusal's code) and the
+/// keys an insert was attempted on.
+fn bucket_in(
+    store: &mut Stored,
+    seed: &BucketSeed,
+) -> (
+    Result<BucketSeedOutcome, nv_stx_errors::ErrorCode>,
+    Vec<Vec<u8>>,
+) {
+    let mut t = MemTxn::new(store);
+    let got = block_on(seed_bucket_in(&mut t, seed));
+    let inserts = t.inserts.clone();
+    if matches!(got, Ok(BucketSeedOutcome::Written)) {
+        t.commit();
+    }
+    (got.map_err(|e| e.code()), inserts)
+}
+
+/// Stores NsPolicy stripes `stripes` of `scope` at generation 1, through the store's own encoder (never the seed's).
+fn plant_ns(store: &mut Stored, scope: &NamespaceScope, stripes: &[u16]) {
+    for &stripe in stripes {
+        let k = PolicyStripeKey {
+            scope: StripeScope::Namespace,
+            stripe,
+        }
+        .encode_in(scope)
+        .unwrap();
+        let v = nv_stx_cp_019_tikv_metadata::record_value::encode_owned(
+            scope,
+            &k,
+            &PolicyStripe {
+                policy_generation: 1,
+            },
+        )
+        .unwrap();
+        store.insert(k, v);
+    }
+}
+
+/// The bucket stripe keys `0..n` of `bucket` in `scope`.
+fn bucket_stripe_keys(scope: &NamespaceScope, bucket: BucketId, n: u16) -> Vec<Vec<u8>> {
+    (0..n)
+        .map(|stripe| {
+            PolicyStripeKey {
+                scope: StripeScope::Bucket(bucket),
+                stripe,
+            }
+            .encode_in(scope)
+            .unwrap()
+        })
+        .collect()
+}
+
+#[test]
+fn deny_a_namespace_with_a_mix_of_present_and_absent_stripes_gets_no_bucket() {
+    // the symmetric rule (nv-stx's Q9 correction 2): stripe 0 alone, stripe 0 absent with another present, and all but
+    // one; each is malformed state, refused before any insert, and nothing is written
+    let sc = scope();
+    let all: Vec<u16> = (0..16).collect();
+    let mut fifteen = all.clone();
+    fifteen.remove(9);
+    for (n, present) in [vec![0u16], vec![3], fifteen].into_iter().enumerate() {
+        let mut store = Stored::new();
+        plant_ns(&mut store, &sc, &present);
+        let before = store.clone();
+        let (got, inserts) = bucket_in(&mut store, &bucket_seed(sc, principal(), 0xA1, 16));
+        assert_eq!(
+            got,
+            Err(nv_stx_errors::md::MD_VALUE_MALFORMED),
+            "mix {n}: {present:?}"
+        );
+        assert!(inserts.is_empty(), "mix {n}: an insert was attempted");
+        assert_eq!(store, before, "mix {n}: the refused seed wrote");
+    }
+    // PRESERVE pair: all sixteen present is a seeded namespace, and the bucket is written
+    let mut store = Stored::new();
+    plant_ns(&mut store, &sc, &all);
+    let (got, _) = bucket_in(&mut store, &bucket_seed(sc, principal(), 0xA1, 16));
+    assert_eq!(got, Ok(BucketSeedOutcome::Written));
+    // and none present stays the unseeded answer, with nothing written
+    let mut empty = Stored::new();
+    let (got, inserts) = bucket_in(&mut empty, &bucket_seed(sc, principal(), 0xA1, 16));
+    assert_eq!(got, Ok(BucketSeedOutcome::NamespaceUnseeded));
+    assert!(inserts.is_empty() && empty.is_empty());
+}
+
+#[test]
+fn preserve_a_namespace_of_s_4_gets_buckets_of_4_stripes_and_never_16() {
+    let sc = scope();
+    let mut store = Stored::new();
+    seed_namespace_s(&mut store, sc, 'C', PolicyStripes::new(4).unwrap());
+    let before = store.clone();
+    let seed = bucket_seed(sc, principal(), 0xA2, 4);
+    let (got, _) = bucket_in(&mut store, &seed);
+    assert_eq!(got, Ok(BucketSeedOutcome::Written));
+    let stripes: Vec<Vec<u8>> = store
+        .keys()
+        .filter(|k| !before.contains_key(*k) && key_header(k).family == 0x05)
+        .cloned()
+        .collect();
+    assert_eq!(
+        stripes,
+        bucket_stripe_keys(&sc, seed.bucket, 4),
+        "the bucket's S is the namespace's 4"
+    );
+    // DENY: a bucket seed at the default 16 into this namespace of 4 refuses and writes nothing
+    let before = store.clone();
+    let (got, inserts) = bucket_in(&mut store, &bucket_seed(sc, principal(), 0xA3, 16));
+    assert_eq!(got, Err(nv_stx_errors::md::MD_VALUE_MALFORMED));
+    assert!(inserts.is_empty());
+    assert_eq!(store, before);
+}
+
+#[test]
+fn preserve_the_bucket_seed_writes_only_bucket_records_and_nothing_for_its_principal() {
+    // the owner is a principal the namespace has never seen: no credential, mirror or membership of it exists, and the
+    // bucket seed creates none (nv-stx's Q9 correction 5)
+    let sc = scope();
+    let stranger = PrincipalId::from_bytes([0x7E; 16]).unwrap();
+    let mut store = Stored::new();
+    seed_namespace(&mut store, sc, 'D');
+    let before = store.clone();
+    let seed = bucket_seed(sc, stranger, 0xA4, 16);
+    let (got, inserts) = bucket_in(&mut store, &seed);
+    assert_eq!(got, Ok(BucketSeedOutcome::Written));
+    // the write set, from the typed builders: catalog, record, the S bucket stripes, the document; nothing else
+    let mut want = vec![
+        BucketNameKey {
+            name: seed.name.clone(),
+        }
+        .encode_in(&sc)
+        .unwrap(),
+        BucketRecordKey {
+            bucket: seed.bucket,
+        }
+        .encode_in(&sc)
+        .unwrap(),
+        BucketPolicyDocumentKey {
+            bucket: seed.bucket,
+        }
+        .encode_in(&sc)
+        .unwrap(),
+    ];
+    want.extend(bucket_stripe_keys(&sc, seed.bucket, 16));
+    want.sort();
+    let mut attempted = inserts.clone();
+    attempted.sort();
+    assert_eq!(attempted, want, "the attempted write set");
+    let new: Vec<&Vec<u8>> = store.keys().filter(|k| !before.contains_key(*k)).collect();
+    assert_eq!(
+        new,
+        want.iter().collect::<Vec<_>>(),
+        "the committed write set"
+    );
+    // where a principal's state could live: the PolicyStripe family's principal-mirror kind (SEAM-03 §3.4.4: 0x05
+    // kind 0x03), a membership row or any key naming the principal. The kind byte follows the 35-byte header and
+    // family; the typed builder confirms the offset on a bucket stripe (kind 0x02) and a namespace stripe (0x01)
+    let b0 = &bucket_stripe_keys(&sc, seed.bucket, 1)[0];
+    assert_eq!((b0[34], b0[35]), (0x05, 0x02));
+    let n0 = PolicyStripeKey {
+        scope: StripeScope::Namespace,
+        stripe: 0,
+    }
+    .encode_in(&sc)
+    .unwrap();
+    assert_eq!((n0[34], n0[35]), (0x05, 0x01));
+    for k in &new {
+        let family = key_header(k).family;
+        assert!(
+            [0x02, 0x03, 0x05, 0x06].contains(&family),
+            "family {family:#x}"
+        );
+        if family == 0x05 {
+            assert_eq!(
+                k[35], 0x02,
+                "a PolicyStripe of another kind than the bucket's"
+            );
+        }
+        assert!(
+            !k.windows(16).any(|w| w == stranger.as_bytes().as_slice()),
+            "a key names the principal"
+        );
+    }
+    // the principal appears only as the bucket's owner, in the catalog entry and the record
+    let ck = want_key(&want, 0x02);
+    let catalog: BucketNameEntry = decode(&ck, &store[&ck]);
+    assert_eq!(catalog.owner_principal, stranger.as_bytes().to_vec());
+    let rk = want_key(&want, 0x03);
+    let record: BucketRecord = decode(&rk, &store[&rk]);
+    assert_eq!(record.owner_principal, stranger.as_bytes().to_vec());
+}
+
+/// The one key of `family` in the write set `want`.
+fn want_key(want: &[Vec<u8>], family: u8) -> Vec<u8> {
+    let mut it = want.iter().filter(|k| key_header(k).family == family);
+    let k = it.next().unwrap().clone();
+    assert!(it.next().is_none());
+    k
 }

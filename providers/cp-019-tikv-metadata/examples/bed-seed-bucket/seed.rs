@@ -10,14 +10,16 @@
 //!    verified domain; it is a second check, never the gate.
 //! 3. **Private files.** `--key`, the meta-plane TLS key, must be 0600 or tighter, owned by this uid and not a symlink.
 //! 4. **Records.** The tool draws the bucket, encryption-profile and security-domain IDs from the OS random source.
-//! 5. **TiKV.** One transaction (`bed_source::seed_bucket`). A namespace with no NsPolicy stripe 0 is refused (seed it
-//!    with `bed-seed-credential` first: this tool never writes a namespace record), and so is a name the namespace
-//!    already has (naming the existing bucket ID); neither writes anything. Otherwise it writes, each insert-if-absent:
-//!    the catalog entry `0x02`, the record `0x03` (versioning `Unversioned`, `Active`, owner `--principal`, and a
-//!    `BucketContext` whose encryption is the explicit `none` profile with its security domain and whose compression
-//!    and deduplication are explicit `none`), the `S` bucket PolicyStripes and the owner-only policy document `0x06`,
-//!    all at generation 1. No BucketEncryptionProfile `0xC1` or BucketTransformConfig `0xC2` record is written: neither
-//!    family has a body schema (`schemas/records/md/key-layout.v1.toml`).
+//! 5. **TiKV.** One transaction (`bed_source::seed_bucket`), with the bed's `S` (`PolicyStripes::BED_DEFAULT`). A
+//!    namespace with none of its NsPolicy stripes is refused (seed it with `bed-seed-credential` first: this tool never
+//!    writes a namespace record), and so is one whose stored stripes are not exactly `0..S`, and a name the namespace
+//!    already has (naming the existing bucket ID); none of them writes anything. Otherwise it writes, each
+//!    insert-if-absent: the catalog entry `0x02`, the record `0x03` (versioning `Unversioned`, `Active`, owner
+//!    `--principal`, and a `BucketContext` whose encryption is the explicit `none` profile with its security domain and
+//!    whose compression and deduplication are explicit `none`), the `S` bucket PolicyStripes and the owner-only policy
+//!    document `0x06`, all at generation 1. No BucketEncryptionProfile `0xC1` or BucketTransformConfig `0xC2` record is
+//!    written: neither family has a body schema (`schemas/records/md/key-layout.v1.toml`). Nothing is written for
+//!    `--principal` itself: no principal mirror, membership or other record.
 //! 6. **Report.** It prints one JSON line of IDs.
 //!
 //! Exit codes: 0 written, 1 refused, 2 usage.
@@ -29,7 +31,7 @@ use std::time::Duration;
 
 use aws_lc_rs::rand::{SecureRandom, SystemRandom};
 use nv_stx_cp_019_tikv_metadata::bed_source::{
-    BucketSeed, BucketSeedOutcome, DevTrustDomain, read_private_file, seed_bucket,
+    BucketSeed, BucketSeedOutcome, DevTrustDomain, PolicyStripes, read_private_file, seed_bucket,
 };
 use nv_stx_cp_019_tikv_metadata::client::{
     MetaCaBundle, MetaTls, client_config, install_crypto_provider,
@@ -313,6 +315,7 @@ fn seed(a: &Args, writer: &dyn BucketWriter) -> Result<String, String> {
         security_domain: SecurityDomainId::from_bytes(id("security domain")?)
             .map_err(|_| "security domain ID")?,
         created_at_ns: now_ns()?,
+        policy_stripes: PolicyStripes::BED_DEFAULT,
     };
     // 5. TiKV
     match writer.write(a, &s)? {

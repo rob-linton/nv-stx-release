@@ -1250,8 +1250,8 @@ async fn s12_bed_seed_bucket_policy_state(
     use nv_stx_auth::s3cred::seal::seal_secret;
     use nv_stx_auth::s3cred::{CredentialKind, CredentialState, S3CredentialRecord, SECRET_LEN};
     use nv_stx_cp_019_tikv_metadata::bed_source::{
-        BucketSeed, BucketSeedOutcome, NamespaceStripes, OWNER_ONLY_POLICY, seed_bucket,
-        seed_credential,
+        BucketSeed, BucketSeedOutcome, NamespaceStripes, OWNER_ONLY_POLICY, PolicyStripes,
+        namespace_stripe_rows, seed_bucket, seed_credential,
     };
     use nv_stx_types::id::SecurityDomainId;
     use zeroize::Zeroizing;
@@ -1343,6 +1343,7 @@ async fn s12_bed_seed_bucket_policy_state(
             )?,
             security_domain: ids(SecurityDomainId::from_bytes(run_bytes(0xF2)?), "domain")?,
             created_at_ns: 1,
+            policy_stripes: PolicyStripes::BED_DEFAULT,
         })
     };
     // DENY: U was never seeded; the bucket seed refuses and writes nothing there
@@ -1360,6 +1361,42 @@ async fn s12_bed_seed_bucket_policy_state(
         .map_err(|e| format!("key: {:?}", e.code()))?;
     if raw_get(stripe0(&u)?).await?.is_some() || raw_get(u_name).await?.is_some() {
         return Err("the refused bucket seed wrote into U".into());
+    }
+    // DENY: M holds one of its S stripes (stripe 3, written raw): neither seed accepts the mix, and neither writes
+    let m = NamespaceScope {
+        tenant: e.tenant,
+        namespace: ids(NamespaceId::from_bytes(run_bytes(0x4E)?), "namespace M")?,
+    };
+    let (k3, v3) = namespace_stripe_rows(&m, PolicyStripes::BED_DEFAULT)
+        .map_err(|e| format!("rows: {:?}", e.code()))?
+        .swap_remove(3);
+    raw_write(raw, k3, Some(v3)).await?;
+    let rec_m = credential(0xC3, m)?;
+    match seed_credential(raw, &rec_m).await {
+        Err(err) if err.code() == md::MD_VALUE_MALFORMED => {}
+        other => {
+            return Err(format!(
+                "credential seed into M {:?}",
+                other.map_err(|e| e.code())
+            ));
+        }
+    }
+    match seed_bucket(raw, &seed(m, bucket)?).await {
+        Err(err) if err.code() == md::MD_VALUE_MALFORMED => {}
+        other => {
+            return Err(format!(
+                "bucket seed into M {:?}",
+                other.map_err(|e| e.code())
+            ));
+        }
+    }
+    let m_cred = S3CredentialKey {
+        access_key_id: rec_m.access_key_id.as_bytes().to_vec(),
+    }
+    .encode_in(&m)
+    .map_err(|e| format!("key: {:?}", e.code()))?;
+    if raw_get(stripe0(&m)?).await?.is_some() || raw_get(m_cred).await?.is_some() {
+        return Err("a refused seed wrote into M".into());
     }
     // the bucket in E
     let written = seed(e, bucket)?;

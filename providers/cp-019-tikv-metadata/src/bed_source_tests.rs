@@ -1260,3 +1260,117 @@ fn the_shared_arc_ports_answer_as_the_by_value_source() {
     assert!(arc.key(2).is_none());
     assert_eq!(arc.instance_of(&holder_node(0x5B)), None);
 }
+
+/// Q9 (nv-stx's correction 4): the bed GET path binds the OD-MD-24 mirrors only through this source's stand-ins,
+/// never through a stored row. Over a store holding exactly what the two seeds write (the namespace's stripes and one
+/// bucket, owned by a principal the file lists no mirror for), `ReadPolicyState`:
+/// - PRESERVE: answers the file's principal mirror (9) and tenant mirror (2), values no row holds (the seeds write no
+///   mirror row, and no 0x05 key of a mirror kind exists in the store);
+/// - DENY: refuses a mirror of the bucket owner, whom the file does not list, as the concealed
+///   `MD_GUARD_KEY_UNKNOWN`: an absent mirror is never read as a value (no generation 1 "by construction");
+/// - DENY: a namespace row without its tenant mirror refuses the file, so `TenantMirror` is never answered absent.
+#[test]
+fn a_mirror_guard_is_bound_only_from_the_file_and_an_unlisted_mirror_fails_closed() {
+    use crate::lb_adapter::{AdapterPorts, LbAdapter};
+    use crate::test_doubles::MemPolicyStore;
+    use nv_stx_metadata::lb_adapter::wire::{decode_policy_state_answer, encode_read_policy_state};
+    use nv_stx_metadata::lb_adapter::{GuardRead, ReadPolicyState};
+    use nv_stx_types::CredentialRef;
+    use nv_stx_types::generation::CredentialGeneration;
+    use nv_stx_types::guard::PolicyGuardKey;
+    use std::task::{Context, Poll, Waker};
+
+    fn run<F: core::future::Future>(f: F) -> F::Output {
+        let mut f = core::pin::pin!(f);
+        match f.as_mut().poll(&mut Context::from_waker(Waker::noop())) {
+            Poll::Ready(v) => v,
+            Poll::Pending => panic!("an in-memory read waited"),
+        }
+    }
+
+    let d = Dir::new("mirrors");
+    let (token, seal) = keys(&d);
+    let v = doc(&token, &seal);
+    let shared = SharedBedSource::new(load(&v).unwrap());
+    let s = scope();
+    let listed = PrincipalId::from_bytes([0x0F; 16]).unwrap();
+    let owner = PrincipalId::from_bytes([0x3C; 16]).unwrap();
+    let bucket = BucketSeed {
+        scope: s,
+        bucket: BucketId::from_bytes([0x3B; 16]).unwrap(),
+        name: b"mirrors".to_vec(),
+        owner,
+        encryption_profile: BucketEncryptionProfileId::from_bytes([0x3D; 16]).unwrap(),
+        security_domain: SecurityDomainId::from_bytes([0x3E; 16]).unwrap(),
+        created_at_ns: 1,
+        policy_stripes: PolicyStripes::BED_DEFAULT,
+    };
+    let mut store = MemPolicyStore::default();
+    let mut rows = namespace_stripe_rows(&s, PolicyStripes::BED_DEFAULT).unwrap();
+    rows.extend(bucket_rows(&bucket).unwrap());
+    for (k, val) in &rows {
+        // the seeds write no mirror row: every PolicyStripe they write is of the namespace or bucket kind
+        if k[34] == 0x05 {
+            assert!(matches!(k[35], 0x01 | 0x02), "a mirror-kind row");
+        }
+        store.insert(k.clone(), val.clone());
+    }
+    let adapter = LbAdapter::new(AdapterPorts {
+        endpoints: shared.clone(),
+        assignments: shared.clone(),
+        store,
+        guards: shared.clone(),
+        opener: shared.clone(),
+        clock: BedHostClock,
+        ring: shared.clone(),
+        holders: shared.clone(),
+        cluster: shared.source().cluster(),
+    });
+    let lb = ServiceInstanceRef {
+        node: NodeId::from_bytes([0x4C; 16]).unwrap(),
+        role: ServiceRole::Lb,
+    };
+    let request = |keys: Vec<PolicyGuardKey>| ReadPolicyState {
+        endpoint: EndpointId::from_bytes([0x45; 16]).unwrap(),
+        endpoint_generation: EndpointGeneration::new(7).unwrap(),
+        credential: CredentialRef {
+            id: CredentialId::from_bytes([0x43; 16]).unwrap(),
+            generation: CredentialGeneration::new(1).unwrap(),
+        },
+        guard_keys: keys,
+        bucket: Some(b"mirrors".to_vec()),
+    };
+    let ask = |r: &ReadPolicyState| {
+        run(adapter.read_policy_state(&lb, &encode_read_policy_state(r).unwrap()))
+            .map(|b| decode_policy_state_answer(&b, r).unwrap())
+            .map_err(|e| e.code())
+    };
+    // PRESERVE: the listed mirror and the tenant mirror, at the file's values, beside the seeded stripe and bucket
+    let keys = vec![
+        PolicyGuardKey::NsPolicy { stripe: 0 },
+        PolicyGuardKey::PrincipalMirror { principal: listed },
+        PolicyGuardKey::TenantMirror,
+    ];
+    let a = ask(&request(keys.clone())).unwrap();
+    let present = |g: u64| GuardRead::Present(NonZeroU64::new(g).unwrap());
+    assert_eq!(
+        a.guards,
+        keys.into_iter()
+            .zip([present(1), present(9), present(2)])
+            .collect::<Vec<_>>()
+    );
+    assert_eq!(a.bucket_owner, Some(owner));
+    // DENY: the bucket owner has no mirror in the file; the seeded namespace and bucket do not make one up
+    let r = request(vec![PolicyGuardKey::PrincipalMirror { principal: owner }]);
+    assert_eq!(
+        ask(&r).unwrap_err(),
+        nv_stx_errors::md::MD_GUARD_KEY_UNKNOWN
+    );
+    // DENY: a namespace row without a tenant mirror is refused at load, never answered absent
+    let mut no_tenant = v.clone();
+    no_tenant["namespaces"][0]
+        .as_object_mut()
+        .unwrap()
+        .remove("tenant_mirror");
+    assert!(load(&no_tenant).is_err());
+}

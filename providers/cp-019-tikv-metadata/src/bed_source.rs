@@ -651,12 +651,36 @@ impl SeedTxn for tikv_client::Transaction {
     }
 }
 
+/// A namespace's policy-stripe count `S`: the NamespaceDescriptor's `policy_stripes` (SEAM-03 §3.6, fixed at creation,
+/// default 16), which every bucket of the namespace shares. No record carries it yet (the descriptor is OD-MD-36's
+/// exit), so the seeds take it as this value and check the stored stripes against it. `1..=STRIPES`: the adapter
+/// refuses a stripe index at or above `STRIPES` (OD-MD-07).
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct PolicyStripes(u16);
+
+impl PolicyStripes {
+    /// The bed's `S`: the seam's default, OD-MD-07's `STRIPES`.
+    pub const BED_DEFAULT: Self = Self(STRIPES);
+
+    /// `S`, or `None` outside `1..=STRIPES`.
+    #[must_use]
+    pub fn new(s: u16) -> Option<Self> {
+        (1..=STRIPES).contains(&s).then_some(Self(s))
+    }
+
+    /// The count.
+    #[must_use]
+    pub fn get(self) -> u16 {
+        self.0
+    }
+}
+
 /// What the credential seed did with the namespace's `S` NsPolicy stripes.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum NamespaceStripes {
-    /// The namespace had no stripe 0: all `S` stripes were written at generation 1.
+    /// The namespace had none of its stripes: all `S` were written at generation 1.
     Written,
-    /// The namespace already had its stripe 0: every stripe was left as stored.
+    /// The namespace had exactly its `S` stripes: every stripe was left as stored.
     Kept,
 }
 
@@ -664,13 +688,20 @@ pub enum NamespaceStripes {
 ///
 /// # Errors
 /// The codecs' refusals.
-pub fn namespace_stripe_rows(scope: &NamespaceScope) -> Result<Vec<Row>, MdError> {
-    stripe_rows(scope, StripeScope::Namespace)
+pub fn namespace_stripe_rows(
+    scope: &NamespaceScope,
+    s: PolicyStripes,
+) -> Result<Vec<Row>, MdError> {
+    stripe_rows(scope, StripeScope::Namespace, s)
 }
 
 /// The `S` PolicyStripes of `stripes` in `scope`, each at generation 1 (SEAM-03 §3.8 (b1): a guard record that exists by
 /// construction is written with the scope that makes it readable, at generation 1).
-fn stripe_rows(scope: &NamespaceScope, stripes: StripeScope) -> Result<Vec<Row>, MdError> {
+fn stripe_rows(
+    scope: &NamespaceScope,
+    stripes: StripeScope,
+    _s: PolicyStripes,
+) -> Result<Vec<Row>, MdError> {
     (0..STRIPES)
         .map(|stripe| {
             let k = PolicyStripeKey {
@@ -718,6 +749,7 @@ async fn namespace_stripe0<T: SeedTxn>(
 pub async fn seed_credential_in<T: SeedTxn>(
     txn: &mut T,
     rec: &nv_stx_auth::s3cred::S3CredentialRecord,
+    s: PolicyStripes,
 ) -> Result<NamespaceStripes, MdError> {
     use crate::authority::{CoupledWrite, check_bucket_context_coupling};
     use nv_stx_metadata::authority::Record;
@@ -746,7 +778,7 @@ pub async fn seed_credential_in<T: SeedTxn>(
     // insert, so the whole transaction writes nothing
     let stripes = match namespace_stripe0(txn, &rec.scope).await? {
         Some(_) => None,
-        None => Some(namespace_stripe_rows(&rec.scope)?),
+        None => Some(namespace_stripe_rows(&rec.scope, s)?),
     };
     txn.insert(k08, v08).await?;
     txn.insert(k45, v45).await?;
@@ -777,7 +809,7 @@ pub async fn seed_credential(
         .begin_optimistic()
         .await
         .map_err(|e| map_client_error(&e, None))?;
-    match seed_credential_in(&mut txn, rec).await {
+    match seed_credential_in(&mut txn, rec, PolicyStripes::BED_DEFAULT).await {
         Ok(stripes) => match txn.commit().await {
             Ok(_) => Ok(stripes),
             Err(e) => {
@@ -811,6 +843,9 @@ pub struct BucketSeed {
     /// The `none` profile's security domain.
     pub security_domain: SecurityDomainId,
     pub created_at_ns: i64,
+    /// The namespace's `S`, which the bucket's own stripes share; the namespace's stored stripes must be exactly
+    /// `0..S`.
+    pub policy_stripes: PolicyStripes,
 }
 
 /// What the bucket seed did. Only `Written` wrote anything.
@@ -892,7 +927,11 @@ pub fn bucket_rows(seed: &BucketSeed) -> Result<Vec<Row>, MdError> {
     let v02 = crate::record_value::encode_owned(s, &k02, &catalog)?;
     let v03 = crate::record_value::encode_owned(s, &k03, &record)?;
     let mut rows = vec![(k02, v02), (k03, v03)];
-    rows.extend(stripe_rows(s, StripeScope::Bucket(seed.bucket))?);
+    rows.extend(stripe_rows(
+        s,
+        StripeScope::Bucket(seed.bucket),
+        seed.policy_stripes,
+    )?);
     let k06 = BucketPolicyDocumentKey {
         bucket: seed.bucket,
     }
