@@ -1623,6 +1623,9 @@ fn type_path(t: &str) -> Option<Vec<String>> {
             break;
         }
     }
+    if s.starts_with('<') {
+        return qualified_type_path(s);
+    }
     let b = s.as_bytes();
     let mut i = 0;
     let mut segs = Vec::new();
@@ -1650,6 +1653,72 @@ fn type_path(t: &str) -> Option<Vec<String>> {
         None | Some("fn" | "unsafe" | "extern" | "impl") => None,
         _ => Some(segs),
     }
+}
+
+/// Whether the `for` ending at `e` opens a higher-ranked binder: `for<'a, …>` or `for<>`, the `<` followed by a
+/// lifetime or the closing `>`. Any other `<` starts a qualified-path type (`for <X as Tr>::It`).
+fn hrtb_after(b: &[u8], e: usize) -> bool {
+    let k = skip_ws(b, e);
+    b.get(k) == Some(&b'<') && matches!(b.get(skip_ws(b, k + 1)), Some(b'\'' | b'>'))
+}
+
+/// The segments of a qualified path `<T as Tr>::Rest` or `<T>::Rest`: those of `T`, then of `Tr`, then of `Rest`, so
+/// that any-segment matching ([`ImplItem::names`], [`aliases_name`]) sees the type the path names through its
+/// qualifier (SEAM-01 0.62, /check-security MED-C on 50c46ee5: `impl Tr for <super::CommitId as Id>::It`). `None` when
+/// the qualifier does not close, `T` is not a path, or no `::` segment follows (fail closed: no path).
+fn qualified_type_path(s: &str) -> Option<Vec<String>> {
+    let b = s.as_bytes();
+    let (mut depth, mut close) = (0usize, None);
+    for (k, &c) in b.iter().enumerate() {
+        match c {
+            b'<' => depth += 1,
+            b'>' if k > 0 && b[k - 1] == b'-' => {}
+            b'>' => {
+                depth = depth.saturating_sub(1);
+                if depth == 0 {
+                    close = Some(k);
+                    break;
+                }
+            }
+            _ => {}
+        }
+    }
+    let close = close?;
+    let inner = s.get(1..close)?;
+    // the top-level ` as ` splits the self type from the trait
+    let ib = inner.as_bytes();
+    let (mut d, mut split) = (0usize, None);
+    let mut k = 0;
+    while k < ib.len() {
+        match ib[k] {
+            b'<' | b'(' | b'[' => d += 1,
+            b'>' if k > 0 && ib[k - 1] == b'-' => {}
+            b'>' | b')' | b']' => d = d.saturating_sub(1),
+            _ if d == 0 => {
+                if let Some((w, e)) = word_at(inner, k) {
+                    if w == "as" {
+                        split = Some((k, e));
+                        break;
+                    }
+                    k = e;
+                    continue;
+                }
+            }
+            _ => {}
+        }
+        k += 1;
+    }
+    let mut segs = match split {
+        Some((a, e)) => {
+            let mut v = type_path(inner.get(..a)?)?;
+            v.extend(type_path(inner.get(e..)?).unwrap_or_default());
+            v
+        }
+        None => type_path(inner)?,
+    };
+    let rest = s.get(close + 1..)?.trim_start().strip_prefix("::")?;
+    segs.extend(type_path(rest)?);
+    Some(segs)
 }
 
 /// Whether `s` has a `,` outside every bracket it opens.
@@ -1748,9 +1817,9 @@ fn impl_items(code: &str) -> Vec<ImplItem> {
                     if let Some((w, e)) = word_at(code, k) {
                         match w {
                             "where" if type_end.is_none() => type_end = Some(k),
-                            "for" if type_end.is_none() && b.get(skip_ws(b, e)) != Some(&b'<') => {
-                                for_end = Some(e)
-                            }
+                            // an HRTB `for<'a>` (or `for<>`) is no header-level `for`; `for <X as Tr>::It` is
+                            // (/check-security MED-C on 50c46ee5: a qualified-path implementing type)
+                            "for" if type_end.is_none() && !hrtb_after(b, e) => for_end = Some(e),
                             _ => {}
                         }
                         k = e;
@@ -8023,6 +8092,28 @@ mod tests {
         ] {
             let e = token_paste_violations("nv-stx-agent", src, &l);
             assert!(!e.iter().any(|x| x.contains(free_pasted)), "{src}: {e:#?}");
+        }
+        // DENY 13 (/check-security MED-C on 50c46ee5): a qualified-path implementing type is no HRTB; its qualifier's
+        // segments name the type (`<super::CommitId as Id>::It` is `CommitId`, which compiles with `type It = Self;`).
+        // PRESERVE: the same shape over a non-registry type, and an HRTB `for<'a>` / `for<>` in a header
+        for src in [
+            format!("impl Tr for <super::CommitId as Id>::It {body}"),
+            format!("impl Tr for <CommitId>::It {body}"),
+        ] {
+            gen_refused(&src, inside);
+        }
+        assert_eq!(
+            impl_items("impl Tr for <super::CommitId as Id>::It {}")
+                .first()
+                .and_then(|i| i.for_type.clone()),
+            Some(["super", "CommitId", "Id", "It"].map(String::from).to_vec())
+        );
+        for src in [
+            format!("impl Tr for <super::FileKeyStore as Id>::It {body}"),
+            format!("impl<T> Tr for FileKeyStore where for<'a> T: Fn(&'a u8) {body}"),
+            format!("impl Tr for FileKeyStore where for<> u8: Copy {body}"),
+        ] {
+            gen_clean(&src);
         }
         // PRESERVE (P1, P2, P4, P5, P5b, P8)
         for src in [
