@@ -2508,8 +2508,8 @@ mod tests {
             }
         }
         // DENY: every other kind, refused as outside the grant (never for a missing kind code, which would pass
-        // vacuously). OperationId and ConsoleBindingId are agent-issued in SEAM-02 §3.2 too, but deferred until a
-        // slice needs them, so each stays refused until its own grant.
+        // vacuously). OperationId, ConsoleBindingId and DebugGrantId are agent-issued in SEAM-02 §3.2 too, but
+        // deferred until a slice needs them, so each stays refused until its own grant.
         for k in [
             "TenantId",
             "BucketId",
@@ -2517,6 +2517,7 @@ mod tests {
             "RequestId",
             "OperationId",
             "ConsoleBindingId",
+            "DebugGrantId",
         ] {
             for src in forms(k) {
                 let v = mint_call_violations("nv-stx-agent", &src, &l);
