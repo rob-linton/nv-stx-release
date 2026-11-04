@@ -42,8 +42,26 @@ struct Env {
     nvme_loop: Vec<String>,
     devlink: Vec<String>,
     systemctl_show: Vec<String>,
+    /// `systemctl show -p` [`guard::IP_ACCOUNTING_PROPERTIES`]; one unit is appended per call.
+    systemctl_ip: Vec<String>,
     systemctl_stop: Vec<String>,
     lock_memory: bool,
+}
+
+/// One IP accounting reading per unit (one `systemctl show` call each, so no block is attributed to another unit). A
+/// failed call is `unreadable:systemctl`, never a guard abort: the counters are a measurement, not a guard source.
+fn ip_readings(env: &Env, units: &[String]) -> Vec<guard::IpSample> {
+    units
+        .iter()
+        .map(
+            |u| match capture(&env.systemctl_ip, std::slice::from_ref(u)) {
+                Some(out) => guard::parse_ip_sample(&out),
+                None => guard::IpSample::Unavailable {
+                    reason: "unreadable:systemctl".into(),
+                },
+            },
+        )
+        .collect()
 }
 
 /// The privileged smart-log loop on `dev`: `card-guard` cannot signal a root process, so the loop ends itself when
@@ -118,6 +136,7 @@ impl Env {
             ],
             devlink: strs(&["devlink", "-j", "health", "show"]),
             systemctl_show: strs(&["systemctl", "show", "-p", "NRestarts,ActiveEnterTimestamp"]),
+            systemctl_ip: strs(&["systemctl", "show", "-p", guard::IP_ACCOUNTING_PROPERTIES]),
             systemctl_stop: strs(&["sudo", "-n", "systemctl", "stop"]),
             lock_memory: true,
         }
@@ -319,6 +338,7 @@ fn run(def: &RunDefinition, env: &Env, hb: Box<dyn BufRead + Send>) -> GuardResu
         nvme_critical_warning: None,
         fixture_root: def.fixture_root.clone(),
         last_samples: Vec::new(),
+        ip_accounting: BTreeMap::new(),
     };
     let finish = |mut r: GuardResult, end: EndReason, d: f64| {
         r.labels = GuardResult::labels_for(&end, &r.throttle_signals);
@@ -577,6 +597,8 @@ fn run(def: &RunDefinition, env: &Env, hb: Box<dyn BufRead + Send>) -> GuardResu
         }
     }
 
+    // SEAM-19 INV-DEP-67: the window's first IP accounting reading, taken before the workload exists.
+    let ip_start = ip_readings(env, &def.ip_accounting_units);
     // The workload, in its own process group.
     let spawned = def.workload.split_first().and_then(|(p, a)| {
         let so = std::fs::File::create(out_dir.join("workload.stdout")).ok()?;
@@ -871,6 +893,15 @@ fn run(def: &RunDefinition, env: &Env, hb: Box<dyn BufRead + Send>) -> GuardResu
     };
     let duration = w0.elapsed().as_secs_f64();
     result.survivors = stop_group(&mut child, pgid, Duration::from_secs(def.grace_s));
+    // The last reading: after the workload's group, before any stop unit ends an invocation.
+    let ip_end = ip_readings(env, &def.ip_accounting_units);
+    result.ip_accounting = def
+        .ip_accounting_units
+        .iter()
+        .cloned()
+        .zip(ip_start.into_iter().zip(ip_end))
+        .map(|(u, (s, e))| (u, guard::ip_window(s, e)))
+        .collect();
     for u in &def.stop_units {
         let ok = env
             .systemctl_stop
@@ -1175,6 +1206,25 @@ mod tests {
             fs::write(&p, format!("#!/bin/sh\n{body}\n")).unwrap();
             vec!["/bin/sh".into(), p.to_string_lossy().into_owned()]
         }
+        /// A fake `systemctl show -p <IP properties> <unit>`: the n-th call for a unit reports n × (10, 20, 1000, 2000).
+        /// The invocation is `late` if a first reading sees the workload's `ran` file, `after-stop` once a stop unit
+        /// ran (`stopped`), and `nv-stx-gone.service` is not loaded, so a wrong order cannot pass as `Measured`.
+        fn ip_script(&self) -> Vec<String> {
+            let d = self.dir.to_string_lossy();
+            self.script(
+                "sysip",
+                &format!(
+                    "f='{d}/ip-'\"$1\"; n=$(cat \"$f\" 2>/dev/null || echo 0); n=$((n+1)); echo $n > \"$f\"\n\
+                     if [ \"$1\" = nv-stx-gone.service ]; then echo LoadState=not-found; echo InvocationID=; \
+                     echo IPAccounting=no; exit 0; fi\n\
+                     inv=inv-\"$1\"; if [ $n = 1 ] && [ -e '{d}/ran' ]; then inv=late; fi\n\
+                     if [ -e '{d}/stopped' ]; then inv=after-stop; fi\n\
+                     echo LoadState=loaded; echo InvocationID=$inv; echo IPAccounting=yes\n\
+                     echo IPEgressPackets=$((n*10)); echo IPIngressPackets=$((n*20))\n\
+                     echo IPEgressBytes=$((n*1000)); echo IPIngressBytes=$((n*2000))"
+                ),
+            )
+        }
         fn def(&self, workload: &[&str], max: u64) -> RunDefinition {
             serde_json::from_value(serde_json::json!({
                 "schema": guard::RUN_DEFINITION, "run_id": "fx", "workload": workload,
@@ -1201,6 +1251,7 @@ mod tests {
                 ),
                 systemctl_show: self
                     .script("sysshow", "echo NRestarts=0; echo ActiveEnterTimestamp=t0"),
+                systemctl_ip: self.ip_script(),
                 systemctl_stop: self.script("sysstop", "exit 0"),
                 lock_memory: false,
             }
@@ -1244,6 +1295,57 @@ mod tests {
             "PRESERVE: {r:?}"
         );
         assert!(r.labels.is_empty());
+    }
+
+    /// SEAM-19 INV-DEP-67 (WP-D0-04 task 11): the guard reads each listed unit's IP counters before the workload and
+    /// after its process group, before the stop units, and records the delta within one invocation. The fake reports
+    /// another invocation if either reading moves past those points, so a wrong order is not `Measured`.
+    #[test]
+    fn ip_accounting_is_read_before_the_workload_and_before_the_stop_units() {
+        let fx = Fx::new("ip", 80_000);
+        let mut env = fx.env();
+        env.systemctl_stop = fx.script(
+            "sysstop-mark",
+            &format!("touch '{}/stopped'", fx.dir.display()),
+        );
+        let ran = format!("touch '{}/ran'; sleep 1", fx.dir.display());
+        let mut d = fx.def(&["/bin/sh", "-c", &ran], 30);
+        d.ip_accounting_units = vec!["nvstx.slice".into(), "nv-stx-gone.service".into()];
+        d.stop_units = vec!["nv-stx-agent.service".into()];
+        let r = run(&d, &env, hb());
+        assert_eq!(r.end, EndReason::Completed { exit_code: Some(0) }, "{r:?}");
+        assert_eq!(
+            r.units_stopped
+                .get("nv-stx-agent.service")
+                .map(String::as_str),
+            Some("stopped")
+        );
+        let slice = &r.ip_accounting["nvstx.slice"];
+        assert_eq!(
+            slice.delta,
+            guard::IpDelta::Measured {
+                counters: guard::IpCounters {
+                    egress_packets: 10,
+                    ingress_packets: 20,
+                    egress_bytes: 1000,
+                    ingress_bytes: 2000
+                }
+            },
+            "{slice:?}"
+        );
+        // A unit that is not loaded is Unavailable, never 0.
+        assert_eq!(
+            r.ip_accounting["nv-stx-gone.service"].delta,
+            guard::IpDelta::Unavailable {
+                reason: "start:not-loaded".into()
+            }
+        );
+        // The result carries the window, and a definition without units writes no field (older runners parse it).
+        let text = serde_json::to_string(&r).unwrap();
+        assert!(text.contains("\"ip_accounting\""), "{text}");
+        let r = run(&fx.def(&["true"], 30), &fx.env(), hb());
+        assert!(r.ip_accounting.is_empty());
+        assert!(!serde_json::to_string(&r).unwrap().contains("ip_accounting"));
     }
 
     #[test]
