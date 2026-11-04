@@ -8166,6 +8166,14 @@ mod tests {
                 STD,
             ),
             (K, "src/resources/buffers/mod.rs", "use dep::assert;", STD),
+            // Revision 8: the std derives and the itemless std macros may not be shadowed by an import either
+            (
+                K,
+                "src/resources/buffers/mod.rs",
+                "use dep::m as Debug;",
+                STD,
+            ),
+            (T, "src/buffer.rs", "use dep::stringify;", STD),
             // Revision 8 (gate round 6, A): a macro defined in another crate expands text no scan reads, so in the
             // exempt places only the standard macros and a `macro_rules!` of the same file may be called, derives
             // only the std ones, and attributes only the builtin and tool ones (`#[macro_export]` excluded)
