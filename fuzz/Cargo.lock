@@ -355,6 +355,10 @@ dependencies = [
 ]
 
 [[package]]
+name = "nv-stx-mint-seal"
+version = "0.1.0"
+
+[[package]]
 name = "nv-stx-nvidia"
 version = "0.1.0"
 dependencies = [
@@ -390,6 +394,7 @@ name = "nv-stx-types"
 version = "0.1.0"
 dependencies = [
  "nv-stx-errors",
+ "nv-stx-mint-seal",
  "serde",
 ]
 
