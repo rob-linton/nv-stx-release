@@ -36,7 +36,7 @@ use std::sync::Arc;
 
 use aws_lc_rs::digest::{Context, SHA256};
 use nv_stx_encoded_store::store::{EncodedStore, ReadRequest, StoreOps, StoreScope};
-use nv_stx_errors::{ErrorCode, NvStxError, dm, err, pf};
+use nv_stx_errors::{ErrorCode, NvStxError, dm, err, io, pf};
 use nv_stx_format::FormatError;
 use nv_stx_format::locator::decode_locator;
 use nv_stx_format::manifest::{AuthTagPolicy, Entries, LeafEntry, verify_root};
@@ -175,23 +175,25 @@ impl GetError {
     }
 }
 
-/// The one place a typed GET failure becomes a registered code (SEAM-20 INV-ERR-02; plan M6). The SEAM-05 codes are
-/// registered by IO-REG (#601) and replace these interim ones there: `IO_NOT_FOUND` for `NotFound`, `IO_NOT_RELEASED`
-/// for `NotReleased`, `IO_INTEGRITY_FAILURE` for `Integrity` and `IO_STREAM_TERMINATED` for `Terminated`.
+/// The one place a typed GET failure becomes a registered code (SEAM-20 INV-ERR-02; plan M6), with SEAM-05 §6's codes
+/// as IO-REG (#601) registered them.
 fn boundary_code(e: &GetError) -> ErrorCode {
     match e {
         // SEAM-20 INV-ERR-06: absent, foreign and delete marker are one concealed answer
-        GetError::NotFound => err::ERR_CONCEALED_NOT_FOUND,
-        // fails closed with a denial (403) until IO_NOT_RELEASED (403 InvalidObjectState) is registered
+        GetError::NotFound => io::IO_NOT_FOUND,
+        // a stated interim: SEAM-05 §6 names IO_NOT_RELEASED (403 InvalidObjectState), which #601 holds; the switch
+        // waits for nv-stx to un-hold it, and until then this fails closed with a denial (403)
         GetError::NotReleased(_) => err::ERR_CONCEALED_DENIED,
         GetError::InvalidRange => dm::DM_RANGE_INVALID,
+        // a stated, temporary, fail-closed limit (partial-record ranges wait for X5-c4)
         GetError::Unsupported(_) => err::ERR_UNSUPPORTED,
-        GetError::Integrity(_) => pf::PF_CHECKSUM_MISMATCH,
+        // before the first byte; after it the failure is `Terminated` with this as its cause
+        GetError::Integrity(_) => io::IO_INTEGRITY_FAILURE,
         GetError::Backpressure => err::ERR_RESERVE_EXHAUSTED,
         GetError::Scope(e) | GetError::Metadata(e) | GetError::Store(e) => e.code(),
         GetError::Internal => err::ERR_INTERNAL,
         // SEAM-20 INV-ERR-15: after the first byte the response is aborted, whatever the cause
-        GetError::Terminated { .. } => err::ERR_RESPONSE_TERMINATED,
+        GetError::Terminated { .. } => io::IO_STREAM_TERMINATED,
     }
 }
 

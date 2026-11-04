@@ -992,7 +992,7 @@ async fn deny_absent_and_delete_marker_are_one_concealed_answer() {
     ] {
         let e = open(&w, &ctx, &req).await.unwrap_err();
         assert!(matches!(e, GetError::NotFound), "{e:?}");
-        assert_eq!(e.into_error().code(), err::ERR_CONCEALED_NOT_FOUND);
+        assert_eq!(e.into_error().code(), io::IO_NOT_FOUND);
     }
     let d = drain(&mut open(&w, &ctx, &whole(b"live")).await.unwrap()).await;
     assert_eq!(d.bytes, bytes);
@@ -1138,7 +1138,7 @@ async fn deny_a_flipped_stored_byte_refuses_with_the_integrity_error() {
     assert_eq!(s.emitted(), 10_000);
     assert_eq!(
         d.failure.unwrap().into_error().code(),
-        err::ERR_RESPONSE_TERMINATED
+        io::IO_STREAM_TERMINATED
     );
     // the same flip in the first record is found before any byte: the integrity error itself
     w.store.flip(&wr.records[1], 4_321);
@@ -1158,7 +1158,7 @@ async fn deny_a_flipped_stored_byte_refuses_with_the_integrity_error() {
     assert_eq!(s.emitted(), 0);
     assert_eq!(
         d.failure.unwrap().into_error().code(),
-        pf::PF_CHECKSUM_MISMATCH
+        io::IO_INTEGRITY_FAILURE
     );
 }
 
@@ -1192,7 +1192,7 @@ async fn deny_a_directory_crc_changed_under_the_get() {
     assert_eq!(s.emitted(), 0);
     assert_eq!(
         d.failure.unwrap().into_error().code(),
-        pf::PF_CHECKSUM_MISMATCH
+        io::IO_INTEGRITY_FAILURE
     );
     entry.payload_crc32c ^= 1;
     w.meta.put(&wr.scope, &key, &entry);
@@ -1259,7 +1259,7 @@ async fn deny_a_manifest_or_directory_the_version_does_not_name() {
         matches!(e, GetError::Integrity(Integrity::ManifestDigest)),
         "{e:?}"
     );
-    assert_eq!(e.into_error().code(), pf::PF_CHECKSUM_MISMATCH);
+    assert_eq!(e.into_error().code(), io::IO_INTEGRITY_FAILURE);
     w.meta.put(
         &wr.scope,
         &vkey,
@@ -1454,7 +1454,7 @@ async fn deny_a_payload_digest_mismatch_withholds_the_last_chunk() {
         assert_ne!(s.payload_check(), PayloadCheck::DigestVerified);
         assert_eq!(
             d.failure.unwrap().into_error().code(),
-            err::ERR_RESPONSE_TERMINATED
+            io::IO_STREAM_TERMINATED
         );
     }
     // a one-record object: the withheld chunk is the first, so the mismatch is the integrity error itself
@@ -1485,7 +1485,7 @@ async fn deny_a_payload_digest_mismatch_withholds_the_last_chunk() {
     assert_eq!(d.chunks, 0);
     assert_eq!(
         d.failure.unwrap().into_error().code(),
-        pf::PF_CHECKSUM_MISMATCH
+        io::IO_INTEGRITY_FAILURE
     );
     let mut s = open(
         &w,
@@ -1658,7 +1658,7 @@ async fn namespace_isolation_on_a_shared_read_path_and_pool() {
     assert_eq!(foreign_key, own_miss);
     assert_eq!(foreign_version, own_version_miss);
     assert_eq!(foreign_key, foreign_version);
-    assert_eq!(foreign_key.0, err::ERR_CONCEALED_NOT_FOUND);
+    assert_eq!(foreign_key.0, io::IO_NOT_FOUND);
     // B's manifest names A's record 0: B's directory has no such entry, and the store is never asked for it
     let scope_b = md_scope(&b);
     let s = b.scope();
@@ -1750,12 +1750,20 @@ async fn namespace_isolation_on_a_shared_read_path_and_pool() {
     );
 }
 
-// ---- the boundary mapping (one function; the IO_* codes follow with IO-REG #601)
+// ---- the boundary mapping (one function; SEAM-05 §6 codes as IO-REG #601 registered them)
 
 #[test]
 fn every_typed_failure_maps_to_a_registered_code() {
+    // a terminated stream keeps what failed as its cause
+    let t = GetError::Terminated {
+        cause: Box::new(GetError::Integrity(Integrity::ManifestDigest)),
+    };
+    assert!(matches!(
+        t.cause(),
+        GetError::Integrity(Integrity::ManifestDigest)
+    ));
     let cases = [
-        (GetError::NotFound, err::ERR_CONCEALED_NOT_FOUND),
+        (GetError::NotFound, io::IO_NOT_FOUND),
         (
             GetError::NotReleased(Some(ReleaseState::Pending)),
             err::ERR_CONCEALED_DENIED,
@@ -1767,7 +1775,7 @@ fn every_typed_failure_maps_to_a_registered_code() {
         ),
         (
             GetError::Integrity(Integrity::PayloadDigest),
-            pf::PF_CHECKSUM_MISMATCH,
+            io::IO_INTEGRITY_FAILURE,
         ),
         (GetError::Backpressure, err::ERR_RESERVE_EXHAUSTED),
         (
@@ -1779,21 +1787,21 @@ fn every_typed_failure_maps_to_a_registered_code() {
             GetError::Terminated {
                 cause: Box::new(GetError::Integrity(Integrity::PayloadDigest)),
             },
-            err::ERR_RESPONSE_TERMINATED,
+            io::IO_STREAM_TERMINATED,
         ),
     ];
     for (e, code) in cases {
         assert_eq!(e.into_error().code(), code);
     }
     for code in [
-        err::ERR_CONCEALED_NOT_FOUND,
+        io::IO_NOT_FOUND,
         err::ERR_CONCEALED_DENIED,
         dm::DM_RANGE_INVALID,
         err::ERR_UNSUPPORTED,
-        pf::PF_CHECKSUM_MISMATCH,
+        io::IO_INTEGRITY_FAILURE,
         err::ERR_RESERVE_EXHAUSTED,
         err::ERR_INTERNAL,
-        err::ERR_RESPONSE_TERMINATED,
+        io::IO_STREAM_TERMINATED,
     ] {
         assert!(
             nv_stx_errors::registry::lookup(code).is_some(),
