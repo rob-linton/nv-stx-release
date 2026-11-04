@@ -1041,13 +1041,8 @@ pub fn run(root: &Path, opts: &Opts) -> Result<bool> {
     );
     check_classes(&ws, &layers, &policy, &lock_names, &mut f);
     let vendored = crate::vendored::Registry::load(root)?;
-    crate::vendored::check(
-        root,
-        &ws,
-        &vendored,
-        crate::vendored::advisory_db().as_deref(),
-        &mut f,
-    );
+    let db = crate::vendored::advisory_db_finding(&ws, crate::vendored::advisory_db(), &mut f);
+    crate::vendored::check(root, &ws, &vendored, db.as_deref(), &mut f);
     let mut manifests = Vec::new();
     let mut sources = Vec::new();
     let mut owned_manifests = Vec::new();

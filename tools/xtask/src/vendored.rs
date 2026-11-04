@@ -13,6 +13,7 @@ use crate::workspace::{VENDOR_RUST, Workspace};
 use anyhow::{Context, Result};
 use serde::Deserialize;
 use std::cmp::Ordering;
+use std::ffi::OsString;
 use std::path::{Path, PathBuf};
 
 /// Registry file.
@@ -366,23 +367,105 @@ pub fn affected(a: &Advisory, v: &Version) -> Option<bool> {
     Some(true)
 }
 
-/// The advisory database directory: `$NV_STX_ADVISORY_DB`, else the one cargo-deny fetched under
-/// `$CARGO_HOME/advisory-dbs/` (or `~/.cargo/advisory-dbs/`).
-pub fn advisory_db() -> Option<PathBuf> {
-    if let Some(p) = std::env::var_os("NV_STX_ADVISORY_DB") {
-        return Some(PathBuf::from(p));
+/// The advisory database directory: a validated `$NV_STX_ADVISORY_DB`, else the one cargo-deny fetched under
+/// `$CARGO_HOME/advisory-dbs/` (or `~/.cargo/advisory-dbs/`). `Ok(None)`: no override and nothing fetched. `Err`: the
+/// override is set but is no advisory database.
+pub fn advisory_db() -> std::result::Result<Option<PathBuf>, String> {
+    advisory_db_from(
+        std::env::var_os("NV_STX_ADVISORY_DB"),
+        std::env::var_os("CARGO_HOME"),
+        std::env::var_os("HOME"),
+    )
+}
+
+/// [`advisory_db`] over explicit environment values (no `std::env::set_var` in tests: it is `unsafe` in edition
+/// 2024, and xtask forbids `unsafe`).
+pub fn advisory_db_from(
+    env_db: Option<OsString>,
+    cargo_home: Option<OsString>,
+    home: Option<OsString>,
+) -> std::result::Result<Option<PathBuf>, String> {
+    if let Some(p) = env_db {
+        // SEAM-01 INV-WS-28: a set override is used only if it is an advisory database; anything else fails closed
+        // instead of reading as "no advisories" (an empty value would read the workspace's own crates/ directory)
+        let p = PathBuf::from(p);
+        let shown = p.display();
+        if p.as_os_str().is_empty() {
+            return Err("NV_STX_ADVISORY_DB is set but empty".into());
+        }
+        if !p.is_absolute() {
+            return Err(format!(
+                "NV_STX_ADVISORY_DB={shown} is not an absolute path"
+            ));
+        }
+        if !p.join("crates").is_dir() {
+            return Err(format!(
+                "NV_STX_ADVISORY_DB={shown} is not an advisory database (no crates/ directory)"
+            ));
+        }
+        if !has_an_advisory(&p) {
+            return Err(format!(
+                "NV_STX_ADVISORY_DB={shown} is not an advisory database (no advisories under crates/)"
+            ));
+        }
+        return Ok(Some(p));
     }
-    let home = std::env::var_os("CARGO_HOME")
+    let Some(home) = cargo_home
         .map(PathBuf::from)
-        .or_else(|| std::env::var_os("HOME").map(|h| PathBuf::from(h).join(".cargo")))?;
-    let mut dbs: Vec<PathBuf> = std::fs::read_dir(home.join("advisory-dbs"))
-        .ok()?
+        .or_else(|| home.map(|h| PathBuf::from(h).join(".cargo")))
+    else {
+        return Ok(None);
+    };
+    let Ok(entries) = std::fs::read_dir(home.join("advisory-dbs")) else {
+        return Ok(None);
+    };
+    // SEAM-01 INV-WS-28: a fetched directory without an advisory (an interrupted fetch) is no database either
+    let mut dbs: Vec<PathBuf> = entries
         .flatten()
         .map(|e| e.path())
-        .filter(|p| p.join("crates").is_dir())
+        .filter(|p| has_an_advisory(p))
         .collect();
     dbs.sort();
-    dbs.pop()
+    Ok(dbs.pop())
+}
+
+/// Turns [`advisory_db`]'s result into the database `check` uses, recording a bad override: an error when the graph
+/// has a vendored crate (the check needs a database then, §3.14), else a warning.
+pub fn advisory_db_finding(
+    ws: &Workspace,
+    r: std::result::Result<Option<PathBuf>, String>,
+    f: &mut Findings,
+) -> Option<PathBuf> {
+    match r {
+        Ok(db) => db,
+        // SEAM-01 INV-WS-28: with a vendored crate a bad override fails the gate; without one no database is needed
+        Err(e) if ws.third_party.values().any(|tp| tp.vendored) => {
+            f.err(format!("INV-WS-28: {e}"));
+            None
+        }
+        Err(e) => {
+            f.warn(format!("INV-WS-28: {e}"));
+            None
+        }
+    }
+}
+
+/// Whether `db` holds at least one RustSec advisory (`crates/<name>/RUSTSEC-*.md`, the layout cargo-deny fetches);
+/// stops at the first. The file-name prefix keeps a tree whose `crates/<x>/` holds some other `.md` (a README) from
+/// passing as a database.
+fn has_an_advisory(db: &Path) -> bool {
+    let Ok(names) = std::fs::read_dir(db.join("crates")) else {
+        return false;
+    };
+    names.flatten().any(|n| {
+        std::fs::read_dir(n.path()).is_ok_and(|files| {
+            files.flatten().any(|e| {
+                let name = e.file_name();
+                let name = name.to_string_lossy();
+                name.starts_with("RUSTSEC-") && name.ends_with(".md")
+            })
+        })
+    })
 }
 
 /// Advisories of `name` in the database at `db`.
@@ -515,6 +598,14 @@ pub fn check(root: &Path, ws: &Workspace, reg: &Registry, db: Option<&Path>, f: 
         f.err("INV-WS-28: vendored crates exist but no advisory database was found (run `cargo deny fetch`, or set NV_STX_ADVISORY_DB)");
         return;
     };
+    // SEAM-01 INV-WS-28: a path that is no database fails closed here too, never as "no advisories"
+    if !db.is_absolute() || !db.join("crates").is_dir() {
+        f.err(format!(
+            "INV-WS-28: {} is not an advisory database (not an absolute path with a crates/ directory)",
+            db.display()
+        ));
+        return;
+    }
     for tp in vendored {
         let Some(v) = Version::parse(&tp.version) else {
             f.err(format!(
@@ -631,7 +722,10 @@ mod tests {
     /// in-memory test above covers the logic).
     #[test]
     fn real_db_rustls_webpki() {
-        let Some(db) = advisory_db() else {
+        // A set-but-bad NV_STX_ADVISORY_DB must not skip this test silently.
+        let Some(db) =
+            advisory_db().expect("NV_STX_ADVISORY_DB is set but is no advisory database")
+        else {
             eprintln!("no local advisory DB; covered by advisory_front_matter_and_affected");
             return;
         };
@@ -904,5 +998,158 @@ mod tests {
         let mut f = Findings::default();
         check(&s.0, &ws, &Registry::default(), None, &mut f);
         assert!(f.ok(), "{f:?}");
+    }
+
+    /// A database with one advisory, in the layout cargo-deny fetches (`crates/<name>/RUSTSEC-*.md`).
+    fn db_with_advisory(root: &Path) -> PathBuf {
+        let db = empty_db(root);
+        std::fs::create_dir_all(db.join("crates/toy")).expect("mkdir");
+        std::fs::write(
+            db.join("crates/toy/RUSTSEC-2026-0382.md"),
+            ADVISORY.replace("rustls-webpki", "toy"),
+        )
+        .expect("write");
+        db
+    }
+
+    fn os(p: impl AsRef<std::ffi::OsStr>) -> Option<OsString> {
+        Some(p.as_ref().to_os_string())
+    }
+
+    #[test]
+    fn ct_ws_46_bad_advisory_db_override_fails_closed() {
+        let s = scratch("override");
+        let none = || -> Option<OsString> { None };
+        // DENY: each of these is set but is no advisory database, so it is refused, never read as "no advisories".
+        let bare = s.0.join("bare");
+        std::fs::create_dir_all(&bare).expect("mkdir");
+        let empty_crates = s.0.join("empty-crates");
+        std::fs::create_dir_all(empty_crates.join("crates/toy")).expect("mkdir");
+        let readme_only = s.0.join("readme-only");
+        std::fs::create_dir_all(readme_only.join("crates/toy")).expect("mkdir");
+        std::fs::write(readme_only.join("crates/toy/README.md"), "# toy\n").expect("write");
+        for (what, v) in [
+            ("empty", os("")),
+            ("relative", os("relative/db")),
+            ("missing", os(s.0.join("nope"))),
+            ("no crates/", os(&bare)),
+            ("no advisories under crates/", os(&empty_crates)),
+            (
+                "a crates/<x>/README.md but no RUSTSEC-*.md",
+                os(&readme_only),
+            ),
+            ("the workspace root", os(crate::root())),
+        ] {
+            let r = advisory_db_from(v, none(), none());
+            assert!(r.is_err(), "{what} must be refused: {r:?}");
+        }
+        // PRESERVE: a database with an advisory is used as given.
+        let db = db_with_advisory(&s.0);
+        assert_eq!(
+            advisory_db_from(os(&db), none(), none()),
+            Ok(Some(db.clone()))
+        );
+        // Discovery without an override: the fetched database, else none; a fetched directory without an advisory (an
+        // interrupted fetch) is none too, so a vendored crate then fails closed in check().
+        let home = s.0.join("cargo");
+        assert_eq!(advisory_db_from(none(), os(&home), none()), Ok(None));
+        let fetched = home.join("advisory-dbs/advisory-db-0000000000000000");
+        std::fs::create_dir_all(fetched.join("crates/toy")).expect("mkdir");
+        assert_eq!(advisory_db_from(none(), os(&home), none()), Ok(None));
+        std::fs::write(
+            fetched.join("crates/toy/RUSTSEC-2026-0382.md"),
+            ADVISORY.replace("rustls-webpki", "toy"),
+        )
+        .expect("write");
+        assert_eq!(
+            advisory_db_from(none(), os(&home), none()),
+            Ok(Some(fetched))
+        );
+    }
+
+    #[test]
+    fn ct_ws_46_check_refuses_a_db_without_crates() {
+        let s = scratch("guard");
+        let reg = reg_for(&s.0, &["c"], "2026-10-13");
+        let ws = ws_with(&s.0, "c", "0.103.16");
+        // DENY: with a vendored crate, a path that is no database fails closed at the point of use.
+        let bare = s.0.join("bare");
+        std::fs::create_dir_all(&bare).expect("mkdir");
+        for db in [bare.as_path(), Path::new("")] {
+            let mut f = Findings::default();
+            check(&s.0, &ws, &reg, Some(db), &mut f);
+            assert!(
+                f.has("INV-WS-28") && f.has("is not an advisory database"),
+                "{db:?}: {f:?}"
+            );
+        }
+        // PRESERVE: a database in cargo-deny's layout is used, and its advisory still matches.
+        let db = db_with_advisory(&s.0);
+        let mut f = Findings::default();
+        check(&s.0, &ws, &reg, Some(&db), &mut f);
+        assert!(f.ok(), "{f:?}");
+        let mut f = Findings::default();
+        check(
+            &s.0,
+            &ws_with(&s.0, "c", "0.101.7"),
+            &reg,
+            Some(&db),
+            &mut f,
+        );
+        assert!(f.has("is affected by RUSTSEC-2026-0382"), "{f:?}");
+    }
+
+    #[test]
+    fn ct_ws_46_bad_override_fails_only_with_a_vendored_crate() {
+        let s = scratch("finding");
+        let bad = || {
+            Err::<Option<PathBuf>, String>(
+                "NV_STX_ADVISORY_DB=/nope is not an advisory database".into(),
+            )
+        };
+        // DENY: the graph has a vendored crate, so a bad override fails the gate and no database is used.
+        let mut f = Findings::default();
+        assert_eq!(
+            advisory_db_finding(&ws_with(&s.0, "c", "0.103.16"), bad(), &mut f),
+            None
+        );
+        assert!(f.has("INV-WS-28"), "{f:?}");
+        // PRESERVE: no vendored crate needs no database (§3.14), so it is reported but does not fail the gate.
+        let mut f = Findings::default();
+        assert_eq!(
+            advisory_db_finding(&Workspace::default(), bad(), &mut f),
+            None
+        );
+        assert!(f.ok(), "{f:?}");
+        assert!(f.warnings.iter().any(|w| w.contains("INV-WS-28")), "{f:?}");
+        // A good database passes through untouched.
+        let db = db_with_advisory(&s.0);
+        let mut f = Findings::default();
+        assert_eq!(
+            advisory_db_finding(
+                &ws_with(&s.0, "c", "0.103.16"),
+                Ok(Some(db.clone())),
+                &mut f
+            ),
+            Some(db)
+        );
+        assert!(f.ok() && f.warnings.is_empty(), "{f:?}");
+    }
+
+    /// The real database cargo-deny fetched (present on the x86 builders) passes when given as the override.
+    #[test]
+    fn real_db_override_passes() {
+        let found = advisory_db_from(
+            None,
+            std::env::var_os("CARGO_HOME"),
+            std::env::var_os("HOME"),
+        );
+        let Ok(Some(db)) = found else {
+            eprintln!(
+                "no fetched advisory DB on this host ({found:?}); covered by the toy-database tests"
+            );
+            return;
+        };
+        assert_eq!(advisory_db_from(os(&db), None, None), Ok(Some(db)));
     }
 }
