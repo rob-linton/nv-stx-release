@@ -737,17 +737,29 @@ into every crate of a kernel graph and a macro defined anywhere can be invoked f
     - The constructor patterns read a turbofish on the type (`Ty::<>::ctor`), and a qualified path with parentheses or a
       leading `::` (`<(path::Ty)>::ctor`, `<::path::Ty>::ctor`). Kernel-only types get this too.
     - A distinctive `[mint.dev-only]` constructor name (every one but `new`: today `for_test` and `bed_probe_root`) is
-      refused on any receiver in product code. An owner of a row with that name is exempt only for a receiver that
-      names one of its own types or `Self` (CP-019 may call `LbAdapterFixture::for_test`, never
-      `<<I as IntoIterator>::Item>::for_test`). Product code means a file that is not a dev target or a test-only file,
-      and code outside `#[cfg(test)]`. Generic arguments on the type (`<Ty<>>::ctor`) are read by the typed patterns.
-      - No package may call such a constructor in product code, so the receiver need not be read. An associated-type
-        route (`<<Option<Ty> as IntoIterator>::Item>::for_test`, `<T::Item>::for_test`) is refused with every other
-        spelling.
-      - In test code the type-named routes still decide.
+      refused on any receiver in product code. Product code means a file that is not a dev target or a test-only file,
+      and code outside `#[cfg(test)]`. Generic arguments on the type, with or without `::` (`<Ty<>>::ctor`,
+      `<Ty::<>>::ctor`), are read by the typed patterns.
+      - The only receiver read is a row owner's own. A plain path ending in one of its row types passes
+        (`LbAdapterFixture::for_test`, `crate::test_doubles::LbAdapterFixture::for_test`), as does `Self` in the body
+        of an `impl` whose implementing type is exactly one of them, with no other `impl` in between.
+      - Every other receiver is refused, the owner's included:
+        - an associated-type route (`<<Option<Ty> as IntoIterator>::Item>::for_test`, `<T::Item>::for_test`);
+        - a path that starts after a `>` closing a qualified path (`<W<Ty> as Pick>::LbAdapterFixture::for_test`), a
+          `$` or a non-ASCII byte;
+        - a method call;
+        - `Self` in an impl for another type (`impl Mk for Id<MetadataScope>`).
+      - In test code the type-named routes still decide. So a package's test code can still reach a dev-only
+        constructor through an associated-type route, whether or not the package holds a grant. That is a stated
+        limit: test code never enters a release build, because the feature seal keeps the constructor out of every
+        artifact.
       - Kernel-only constructors (`mint`, `with_resolved`, `new`) have no such rule. Their associated-type routes are a
         stated limit there, which the `&MintToken` parameter (CT-WS-62) closes structurally.
-    - `use …::Ty::{self as X}` is a rename.
+      - The test-PKI constructor `BedCa::new` is named `new`, so the name rule skips it. Its associated-type routes in
+        a grantee's product code (lb, storage) are a stated limit that predates 0.62 (/check-your-plan MED-2 on
+        6002f7fc). What closes them is the feature seal: `bed-test-pki` only on the grantees' dev edges, and
+        `xtask dist` refusing it in every artifact (INV-WS-15), so no release build compiles such a call.
+    - `use …::Ty::{self as X}` is a rename, also after an inner group (`{{}, self as X}`).
     - Alias, `macro_rules!` and macro-invocation names may be non-ASCII (`type Ä = …;`), as rustc accepts.
   - **Recorded, and closed elsewhere.** The `TypedId::generate` routes' `use … as` rename check reads ASCII names
     only, so `use …::CommitId as ÄStore;` followed by `ÄStore::generate(e)` passes it. That is on main before 0.62
