@@ -1038,6 +1038,8 @@ class T:\n\
 \x20   def __init__(self): self.ops = []\n\
 \x20   def run(self, h, argv, timeout=0, env=None):\n\
 \x20       a = [str(x) for x in argv]; j = ' '.join(a)\n\
+\x20       if 'objcheck.py' in j and 'get' in a:\n\
+\x20           self.ops.append('objcheck get'); return 0, json.dumps({{'verdict': 'green', 'reason': None}}), ''\n\
 \x20       if 'objcheck.py' in j:\n\
 \x20           self.ops.append('objcheck ' + ' '.join(a[a.index('--arm'):a.index('--arm') + 2] + a[a.index('--pid'):a.index('--pid') + 2]))\n\
 \x20           v = 'green' if CASE == 'onerole' else 'red'\n\
@@ -1070,7 +1072,9 @@ for case, extra in (('absent', {{}}), ('loose', {{'nvstx_s3_creds': creds[0o644]
 \x20   t = T(); s = t1_bed.Session('rehearsal', dict(cfg, **extra), transport=t); r = t1_bed_run.Run(s)\n\
 \x20   r.arm_start = lambda arm: (True, None); r.arm_health = lambda arm: True  # the restart itself reports success\n\
 \x20   ok, why = r.object_check('nvstx')\n\
-\x20   out[case] = {{'ok': ok, 'why': why, 'ops': t.ops, 'pf': s.product_failure, 'verdict': s.session['object_check']['nvstx']['verdict']}}\n\
+\x20   step = [e for e in s.ledger if e['step'] == 'object check nvstx'][0]\n\
+\x20   out[case] = {{'ok': ok, 'why': why, 'ops': t.ops, 'pf': s.product_failure, 'verdict': s.session['object_check']['nvstx']['verdict'], \
+'step_closed': 'end_s' in step, 'step_verdict': step.get('verdict')}}\n\
 print(json.dumps(out))"
     ));
     // DENY also: the launcher names no lb PID (nv-stx3's review of #581, LOW 6): NO DATA before anything is copied
@@ -1114,6 +1118,13 @@ print(json.dumps(out))"
                 "{case}: finish() cleaned up: {r}"
             );
         }
+        // every NO DATA case closes its ledger step with the verdict (a raising copy included), and none runs a get
+        assert_eq!(
+            c["step_closed"], true,
+            "{case}: the object-check step was left open: {r}"
+        );
+        assert_eq!(c["step_verdict"], "nodata", "{case}: {r}");
+        assert!(!ops.contains("objcheck get"), "{case}: a get ran: {r}");
         assert_eq!(c["pf"], false, "{case}: {r}");
     }
     let p = &r["private"];
@@ -1139,6 +1150,431 @@ print(json.dumps(out))"
     assert_eq!(
         p["pf"], true,
         "a red nv-stx object check is a product failure: {r}"
+    );
+    std::fs::remove_dir_all(d).unwrap();
+}
+
+/// The bed session's S3 endpoint name (nv-stx8, 4 November 2026: the lb serves exactly its leaf's DNS SANs, refuses a
+/// leaf without one or with a wildcard, and answers a client without that SNI with access_denied). A rehearsal
+/// preflight with a recording transport; openssl and Python's `ssl` are the independent readers.
+/// - **PRESERVE:** `server.crt`'s SAN is `DNS:<name>, IP Address:<addr>` (the default `t1-s3.nvstx.internal` and a
+///   configured one); a strict TLS client trusting only the session CA completes a handshake for that name; `s3-load`
+///   connects to the address and sends the name (`--connect <addr>:<port> --host <name>`), and so does objcheck
+///   (`--endpoint`, `--name`); precheck's `s3-name` row is green; the session records the name.
+/// - **DENY:** the same client refuses another name (hostname mismatch); a wildcard, an underscore, uppercase, a
+///   single label, an IP literal, a 64-byte label, a leading hyphen, a trailing dot and a 254-byte name each fail
+///   preflight before any certificate is issued (no `ca.crt`, no `server.crt`) and turn the `s3-name` row red, naming
+///   the rule; the nv-stx warp oracle is NoData (warp cannot send the name), never a run that reads as measured.
+/// - **warp and the client's resolver (XO option (a)):** `getent hosts <name>` on the client must print the storage
+///   address and nothing else. PRESERVE: then warp runs by name, and a parsed report closes the step rc 0 with both
+///   figures; in bed mode the storage address passes preflight's name gate. DENY: another address, a stale extra line,
+///   no answer and an unreachable client each make the rehearsal's nv-stx warp step NoData naming why (no warp run, no
+///   foreign address recorded), and stop a bed preflight at rc 3 before any certificate; a warp run that prints no
+///   figure closes rc 3 naming it.
+#[test]
+fn the_bed_certificate_names_the_s3_endpoint_and_clients_send_it() {
+    for t in ["openssl", "python3"] {
+        let ok = Command::new("sh")
+            .arg("-c")
+            .arg(format!("command -v {t}"))
+            .output()
+            .is_ok_and(|o| o.status.success());
+        assert!(ok, "NO DATA: {t} is not installed in this test environment");
+    }
+    let d = scratch("s3name");
+    let r = py(&format!(
+        r##"
+import os, socket, ssl, subprocess, threading
+import t1_bed, t1_bed_run
+D = {d:?}
+WARPOUT = False  # True only in the 'figures' case: the stub prints warp's report
+class T:
+    def __init__(self): self.calls = []
+    def run(self, h, argv, timeout=0, env=None):
+        a = [str(x) for x in argv]; self.calls.append(a)
+        if a[:2] == ['sh', '-c'] and 'MemTotal' in a[2]: return 0, 'MemTotal: 1048576 kB', ''
+        if a[:1] == ['cat'] and a[1].endswith('minio.pid'): return 0, '4242\n', ''
+        if a[:2] == ['getent', 'hosts']:  # the client's view of the name: GETENT is this case's answer(s), or none
+            if GETENT == 'RC255':  # the client was not reached (ssh)
+                return 255, '', ''
+            addrs = [GETENT] if isinstance(GETENT, str) else (GETENT or [])
+            return (0, ''.join(f'{{x}}       {{a[2]}}\n' for x in addrs), '') if addrs else (2, '', '')
+        if any(x.endswith('warp_glue.py') for x in a): self.warp.append(a)
+        if WARPOUT and a[:1] == ['cat'] and '/warp-nvstx-' in a[1]:  # warp 1.3.1's report for this op (the M6 positive)
+            op = 'PUT' if a[1].endswith('-put.stdout') else 'GET'
+            return 0, f'Report: {{op}}. Concurrency: 32\n * Average: 931.58 MiB/s, 14.56 obj/s\n', ''
+        return 0, '', ''
+    warp = []
+    puts = None
+    def put(self, h, src, dst):
+        if self.puts is not None: self.puts.append([h, os.path.basename(src)])
+    def get(self, *a): pass
+def cfg(case, **kw):
+    rd = os.path.join(D, case)
+    os.makedirs(rd)
+    return dict({{'hosts': {{'storage': {{'alias': 'l', 'addr': '192.0.2.10'}}, 'client': {{'alias': 'l'}}}},
+                 'outbox': os.path.join(rd, 'ob'), 'run_dir': rd, 'remote_dir': os.path.join(rd, 'rem'), 'bindir': rd,
+                 'profile': 'rehearsal', 'arms': ['minio', 'nvstx'], 'drives': ['/x/d1']}}, **kw)
+def handshake(pki, name, leaf='server'):
+    srv = ssl.SSLContext(ssl.PROTOCOL_TLS_SERVER)
+    srv.load_cert_chain(os.path.join(pki, leaf + '.crt'), os.path.join(pki, leaf + '.key'))
+    ls = socket.socket(); ls.bind(('127.0.0.1', 0)); ls.listen(1)
+    def serve():
+        c, _ = ls.accept()
+        try:
+            srv.wrap_socket(c, server_side=True).close()
+        except (ssl.SSLError, OSError):
+            c.close()
+    th = threading.Thread(target=serve); th.start()
+    cli = ssl.create_default_context(cafile=os.path.join(pki, 'ca.crt'))
+    try:
+        with socket.create_connection(ls.getsockname()) as raw, cli.wrap_socket(raw, server_hostname=name):
+            res = 'ok'
+    except ssl.SSLCertVerificationError as e:
+        res = f'refused {{e.verify_code}}'
+    th.join(); ls.close()
+    return res
+out = {{}}
+for case, kw, GETENT in (('default', {{}}, None), ('custom', {{'s3_name': 'objects.t1.internal'}}, '192.0.2.10'),
+                         ('other', {{}}, '198.51.100.7'), ('stale', {{}}, ['192.0.2.10', '198.51.100.7']),
+                         ('noask', {{}}, 'RC255'), ('figures', {{}}, '192.0.2.10')):
+    WARPOUT = case == 'figures'
+    c = cfg(case, **kw)
+    t = T(); t.warp = []; s = t1_bed.Session('rehearsal', c, transport=t); r = t1_bed_run.Run(s)
+    ok = r.preflight()
+    pki = os.path.join(c['run_dir'], 'pki')
+    san = subprocess.run(['openssl', 'x509', '-in', os.path.join(pki, 'server.crt'), '-noout', '-ext', 'subjectAltName'],
+                         capture_output=True, text=True).stdout
+    r.s3load('f.jsonl', 'put', 1 << 20, 1, 1)
+    load = next(a for a in t.calls if a and a[0].endswith('s3-load'))
+    seen = []
+    r.objcheck = lambda argv: (seen.append(argv), ('red', {{'verdict': 'red', 'reason': 'stub'}}))[1]
+    r.s.session['minio'] = {{'parity': 0}}
+    r.object_check('minio')
+    oc = seen[0] if seen else []
+    r.missing = {{}}
+    r.object_ok = {{'nvstx': (True, 'green')}}
+    r.arm_start = lambda arm: (True, None); r.arm_health = lambda arm: True  # the arm itself is not under test
+    rows = r.oracle()
+    warp = [[e['step'], e['decision'], e.get('note')] for e in s.ledger if e['step'] == 'oracle warp nvstx']
+    warp_hosts = [w[w.index('--host') + 1] for w in t.warp]
+    name = r.s3_name
+    out[case] = {{'ok': ok, 'san': san.split('\n', 1)[1].strip() if '\n' in san else san,
+                  'hs_ok': handshake(pki, name), 'hs_other': handshake(pki, 'other.t1.internal'),
+                  'host': load[load.index('--host') + 1], 'connect': load[load.index('--connect') + 1],
+                  'oc_name': oc[oc.index('--name') + 1] if '--name' in oc else None,
+                  'oc_endpoint': oc[oc.index('--endpoint') + 1] if '--endpoint' in oc else None,
+                  'recorded': s.session.get('s3_name'), 'warp': warp, 'warp_hosts': warp_hosts,
+                  'resolution': s.session.get('s3_name_resolution'),
+                  # session.json's whole content (what the outbox carries), not only the record
+                  'session_leak': '198.51.100.7' in json.dumps(s.session, default=str),
+                  'warp_rc': [[e.get('rc'), e.get('note')] for e in s.ledger if e['step'] == 'oracle warp nvstx'],
+                  'warp_rows': [[w['mix'], round(w['warp_gb_per_s'], 3)] for w in rows if w['arm'] == 'nvstx'],
+                  'row': [x for x in t1_bed.precheck('rehearsal', c) if x[0] == 's3-name'][0][1]}}
+WARPOUT = False
+# bed mode (the plan check's HIGH-2): a client that cannot resolve the name to the storage host stops preflight at rc 3
+# before any certificate or credential; the storage address passes this gate (the certificate is then issued)
+stub = os.path.join(D, 'ssm_refuses.py')  # never the real SSM: a stub that refuses, so a bed preflight past the name
+with open(stub, 'w') as f:                # gate stops at the credential step (cert issued, then rc 3 on SSM)
+    f.write('raise SystemExit(1)\n')
+for case, GETENT in (('bed_ok', '192.0.2.10'), ('bed_other', '198.51.100.7'), ('bed_none', None),
+                     ('bed_stale', ['192.0.2.10', '198.51.100.7'])):
+    c = cfg(case, ssm_tool=stub, minio_creds_ssm_name='t1-test-not-used')
+    s = t1_bed.Session('bed', c, transport=T()); r = t1_bed_run.Run(s)
+    ok = r.preflight()
+    pre = [e for e in s.ledger if e['step'] == 'preflight'][0]
+    out[case] = {{'ok': ok, 'rc': pre.get('rc'), 'note': pre.get('note'),
+                  'cert': os.path.exists(os.path.join(c['run_dir'], 'pki', 'server.crt')),
+                  'resolution': s.session.get('s3_name_resolution')}}
+# the client's loopback sink (stage C, the step-3a falsification; /check-your-work HIGH): a two-host bed preflight
+# (SSM stubbed to accept) puts a sink leaf on the client only; stage C starts the sink with it and s3-load verifies
+# 127.0.0.1 against it; server.crt (the S3 endpoint and the storage address) would be refused for 127.0.0.1
+ok_stub = os.path.join(D, 'ssm_accepts.py')
+with open(ok_stub, 'w') as f:
+    f.write('raise SystemExit(0)\n')
+GETENT = '192.0.2.10'
+c = cfg('sink', ssm_tool=ok_stub, minio_creds_ssm_name='t1-test-not-used')
+c['hosts'] = {{'storage': {{'alias': 's', 'addr': '192.0.2.10'}}, 'client': {{'alias': 'c'}}}}
+t = T(); t.puts = []; s = t1_bed.Session('bed', c, transport=t); r = t1_bed_run.Run(s)
+ok = r.preflight()
+pki = os.path.join(c['run_dir'], 'pki')
+t.calls = []
+r.stage_c()
+start = [a[2] for a in t.calls if a[:2] == ['sh', '-c'] and 's3-sink' in a[2]]
+load = [a for a in t.calls if a and a[0].endswith('s3-load')]
+out['sink'] = {{'ok': ok, 'puts': sorted({{tuple(p) for p in t.puts if p[1].split('.')[0] in ('sink', 'server')}}),
+                'start': start[0] if start else None,
+                'host': load[0][load[0].index('--host') + 1] if load else None,
+                'connect': load[0][load[0].index('--connect') + 1] if load else None,
+                'san': subprocess.run(['openssl', 'x509', '-in', os.path.join(pki, 'sink.crt'), '-noout', '-ext',
+                                       'subjectAltName'], capture_output=True, text=True).stdout.split('\n')[1].strip(),
+                'hs_sink': handshake(pki, '127.0.0.1', 'sink'), 'hs_server': handshake(pki, '127.0.0.1')}}
+GETENT = None
+bad = {{}}
+for i, (n, rule) in enumerate((('*.t1.internal', 'wildcard'), ('t1_s3.internal', "label 't1_s3'"),
+                               ('T1.internal', "label 'T1'"), ('localhost', 'two labels'), ('10.0.0.1', 'all-digit'),
+                               ('a' * 64 + '.internal', "label '" + 'a' * 64), ('-t1.internal', "label '-t1'"),
+                               ('t1-.internal', "label 't1-'"), ('t1.internal.', "label ''"),
+                               ('t1-s3.internal\n', "label 'internal\\n'"), (('a' * 62 + '.') * 4 + 'internal', '253'))):
+    c = cfg(f'bad{{i}}', s3_name=n)
+    s = t1_bed.Session('rehearsal', c, transport=T()); r = t1_bed_run.Run(s)
+    ok = r.preflight()
+    pki = os.path.join(c['run_dir'], 'pki')
+    row = [x for x in t1_bed.precheck('rehearsal', c) if x[0] == 's3-name'][0]
+    bad[f'{{i}}:{{n[:16]}}'] = {{'ok': ok, 'certs': [f for f in ('ca.crt', 'server.crt') if os.path.exists(os.path.join(pki, f))],
+                    'note': s.ledger[-1].get('note'), 'row': row[1], 'what': row[2], 'rule': rule}}
+out['bad'] = bad
+print(json.dumps(out))
+"##
+    ));
+    for (case, name) in [
+        ("default", "t1-s3.nvstx.internal"),
+        ("custom", "objects.t1.internal"),
+        ("other", "t1-s3.nvstx.internal"),
+    ] {
+        // a name this rule accepts is one the lb's own parser (rustls, webpki's reference-name rules) accepts too
+        assert!(
+            rustls::pki_types::DnsName::try_from(name.to_owned()).is_ok(),
+            "{name}: rustls refuses a name the rule accepts"
+        );
+        let c = &r[case];
+        assert_eq!(c["ok"], true, "{case}: {r}");
+        assert_eq!(
+            c["san"],
+            format!("DNS:{name}, IP Address:192.0.2.10"),
+            "{case}: {r}"
+        );
+        assert_eq!(c["hs_ok"], "ok", "{case}: {r}");
+        assert_eq!(
+            c["hs_other"], "refused 62",
+            "{case}: hostname mismatch: {r}"
+        );
+        assert_eq!(c["host"], name, "{case}: s3-load's SNI and Host: {r}");
+        assert_eq!(c["connect"], "192.0.2.10:19000", "{case}: {r}");
+        assert_eq!(c["oc_name"], name, "{case}: objcheck's SNI and Host: {r}");
+        assert_eq!(c["oc_endpoint"], "192.0.2.10:19000", "{case}: {r}");
+        assert_eq!(c["recorded"], name, "{case}: {r}");
+        assert_eq!(c["row"], true, "{case}: {r}");
+    }
+    // warp on the nv-stx arm (XO decision of 4 November 2026): it runs, by name, only when the client resolves the
+    // name to the storage host; otherwise NoData naming why, with no warp run. The mapping is recorded, never an
+    // address other than the bed's own
+    let custom = &r["custom"];
+    assert_eq!(
+        custom["resolution"],
+        json!({"name": "objects.t1.internal", "resolves": true, "maps_to_storage": true, "ok": true}),
+        "{r}"
+    );
+    assert_eq!(
+        custom["warp_hosts"],
+        json!(["objects.t1.internal:19000", "objects.t1.internal:19000"]),
+        "warp's PUT and GET send the name: {r}"
+    );
+    // a warp run that prints no figure closes rc 3 naming it (plan check M6), never a quiet rc 0; the same run with
+    // warp's report parsed closes rc 0 with both figures (the paired positive)
+    assert_eq!(
+        custom["warp_rc"],
+        json!([[3, "no warp PUT/GET figure parsed"]]),
+        "{r}"
+    );
+    assert_eq!(custom["warp_rows"], json!([]), "{r}");
+    let fig = &r["figures"];
+    assert_eq!(fig["warp_rc"], json!([[0, null]]), "{r}");
+    assert_eq!(
+        fig["warp_rows"],
+        json!([["put", 0.977], ["get", 0.977]]),
+        "{r}"
+    );
+    for (case, why, resolves) in [
+        (
+            "default",
+            "t1-s3.nvstx.internal does not resolve on the client (the bed's /etc/hosts line is missing)",
+            false,
+        ),
+        (
+            "other",
+            "the client resolves t1-s3.nvstx.internal to another address, not (only) the storage host",
+            true,
+        ),
+        (
+            "stale",
+            "the client resolves t1-s3.nvstx.internal to another address, not (only) the storage host",
+            true,
+        ),
+        (
+            "noask",
+            "could not ask the client how it resolves t1-s3.nvstx.internal (rc 255)",
+            false,
+        ),
+    ] {
+        let c = &r[case];
+        assert_eq!(
+            c["warp"],
+            json!([["oracle warp nvstx", "NoData", why]]),
+            "{case}: {r}"
+        );
+        assert_eq!(c["warp_hosts"], json!([]), "{case}: warp ran: {r}");
+        assert_eq!(c["resolution"]["ok"], false, "{case}: {r}");
+        assert_eq!(c["resolution"]["resolves"], resolves, "{case}: {r}");
+        assert!(
+            !c["resolution"].to_string().contains("198.51.100.7"),
+            "{case}: an address leaked: {r}"
+        );
+        assert_eq!(
+            c["session_leak"], false,
+            "{case}: an address leaked into session.json: {r}"
+        );
+    }
+    let bad = r["bad"].as_object().unwrap();
+    assert_eq!(bad.len(), 11, "{r}");
+    for (n, b) in bad {
+        assert_eq!(b["ok"], false, "{n}: {r}");
+        assert_eq!(b["certs"], json!([]), "{n}: a certificate was issued: {r}");
+        assert!(
+            b["note"]
+                .as_str()
+                .unwrap()
+                .starts_with("the S3 endpoint name: s3_name"),
+            "{n}: {r}"
+        );
+        assert_eq!(b["row"], false, "{n}: {r}");
+        assert!(
+            b["what"].as_str().unwrap().contains(": s3_name"),
+            "{n}: {r}"
+        );
+        // the rule that refused it is the one this case is for (a mutant dropping one rule cannot hide behind another)
+        let rule = b["rule"].as_str().unwrap();
+        assert!(
+            b["note"].as_str().unwrap().contains(rule)
+                && b["what"].as_str().unwrap().contains(rule),
+            "{n}: refused, but not by '{rule}': {r}"
+        );
+    }
+    // the client's loopback sink (/check-your-work HIGH; #430 started it with server.crt, absent from a two-host
+    // client and refused by s3-load for --host 127.0.0.1): its own leaf, on the client only, verifies for 127.0.0.1
+    let sink = &r["sink"];
+    assert_eq!(sink["ok"], true, "{r}");
+    assert_eq!(
+        sink["puts"],
+        json!([
+            ["c", "sink.crt"],
+            ["c", "sink.p8"],
+            ["s", "server.crt"],
+            ["s", "server.key"],
+            ["s", "server.p8"]
+        ]),
+        "the sink leaf goes to the client only, the server leaf to storage only: {r}"
+    );
+    let start = sink["start"].as_str().unwrap();
+    assert!(
+        start.contains("/pki/sink.crt --key ") && start.contains("/pki/sink.p8 "),
+        "{r}"
+    );
+    assert_eq!(sink["host"], "127.0.0.1", "{r}");
+    assert_eq!(sink["connect"], "127.0.0.1:19101", "{r}");
+    assert_eq!(sink["san"], "IP Address:127.0.0.1", "{r}");
+    assert_eq!(sink["hs_sink"], "ok", "{r}");
+    assert_eq!(
+        sink["hs_server"], "refused 64",
+        "server.crt for 127.0.0.1 (the old pairing) must be refused: {r}"
+    );
+    // bed mode (plan check HIGH-2, A3.12): a client that does not resolve the name to the storage host alone stops
+    // preflight at rc 3 before any certificate (the nv-stx verdicts would all be NoData); the storage address passes
+    // the gate (the certificate is issued, and the run stops later only at the stubbed SSM step)
+    let ok = &r["bed_ok"];
+    assert_eq!(
+        ok["cert"], true,
+        "the name gate refused the storage address: {r}"
+    );
+    assert_eq!(ok["resolution"]["ok"], true, "{r}");
+    assert!(
+        !ok["note"]
+            .as_str()
+            .unwrap_or("")
+            .starts_with("the S3 endpoint name"),
+        "{r}"
+    );
+    for (case, why) in [
+        (
+            "bed_other",
+            "to another address, not (only) the storage host",
+        ),
+        ("bed_none", "does not resolve on the client"),
+        (
+            "bed_stale",
+            "to another address, not (only) the storage host",
+        ),
+    ] {
+        let c = &r[case];
+        assert_eq!(c["ok"], false, "{case}: {r}");
+        assert_eq!(c["rc"], 3, "{case}: {r}");
+        assert_eq!(c["cert"], false, "{case}: a certificate was issued: {r}");
+        let note = c["note"].as_str().unwrap();
+        assert!(
+            note.starts_with("the S3 endpoint name: ")
+                && note.contains(why)
+                && note.contains("A3.12"),
+            "{case}: {r}"
+        );
+        assert!(
+            !c.to_string().contains("198.51.100.7"),
+            "{case}: an address leaked: {r}"
+        );
+    }
+    std::fs::remove_dir_all(d).unwrap();
+}
+
+/// warp trusts the session CA alone (/check-security LOW on the S3-name change: Go's crypto/x509 reads SSL_CERT_FILE
+/// instead of the system bundle but still scans the system certificate directories unless SSL_CERT_DIR names
+/// others). A stand-in warp prints the environment it was given.
+/// - **PRESERVE:** SSL_CERT_FILE is the `--ca` file; the credential reaches warp only through its environment.
+/// - **DENY:** SSL_CERT_DIR names an empty private directory (0700), never a system one, so no system root is read.
+#[test]
+fn warp_glue_gives_warp_the_session_ca_and_no_system_roots() {
+    let d = scratch("warpenv");
+    let r = py(&format!(
+        r##"
+import os, stat, subprocess, sys
+D = {d:?}
+fake = os.path.join(D, 'warp')
+with open(fake, 'w') as f:
+    f.write('#!/bin/sh\necho "FILE=$SSL_CERT_FILE"\necho "DIR=$SSL_CERT_DIR"\necho "KEY=$WARP_ACCESS_KEY"\n')
+os.chmod(fake, 0o755)
+ca = os.path.join(D, 'ca.crt'); open(ca, 'w').write('not a real CA\n')
+creds = os.path.join(D, 'creds')
+fd = os.open(creds, os.O_WRONLY | os.O_CREAT, 0o600); os.write(fd, b'access_key_id=AK1\nsecret_access_key=SK1\n'); os.close(fd)
+out = os.path.join(D, 'out', 'w')
+os.makedirs(os.path.dirname(out))
+rc = subprocess.run([sys.executable, '-I', os.path.join(sys.path[0], 'warp_glue.py'), '--warp', fake, '--creds', creds,
+                     '--ca', ca, '--out', out, '--', 'put', '--host', 'x:1', '--tls'], capture_output=True).returncode
+txt = open(out + '.stdout').read()
+kv = dict(l.split('=', 1) for l in txt.splitlines() if '=' in l)
+dr = kv.get('DIR', '')
+print(json.dumps({{'rc': rc, 'file': kv.get('FILE'), 'dir': dr, 'key': kv.get('KEY'), 'ca': ca,
+                  'dir_exists': os.path.isdir(dr), 'dir_entries': os.listdir(dr) if os.path.isdir(dr) else None,
+                  'dir_mode': oct(stat.S_IMODE(os.stat(dr).st_mode)) if os.path.isdir(dr) else None,
+                  'under_out': dr.startswith(os.path.dirname(out) + os.sep)}}))
+"##
+    ));
+    assert_eq!(r["rc"], 0, "{r}");
+    assert_eq!(
+        r["file"], r["ca"],
+        "warp's root bundle is the session CA: {r}"
+    );
+    assert_eq!(
+        r["key"], "<user>",
+        "the credential reached warp (redacted in the report): {r}"
+    );
+    assert_eq!(r["dir_exists"], true, "{r}");
+    assert_eq!(
+        r["dir_entries"],
+        json!([]),
+        "SSL_CERT_DIR must hold no certificate: {r}"
+    );
+    assert_eq!(r["dir_mode"], "0o700", "{r}");
+    assert_eq!(
+        r["under_out"], true,
+        "SSL_CERT_DIR is the run's own directory, never a system one: {r}"
     );
     std::fs::remove_dir_all(d).unwrap();
 }
