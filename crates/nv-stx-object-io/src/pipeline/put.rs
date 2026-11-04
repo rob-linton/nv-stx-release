@@ -11,8 +11,21 @@
 //! caller's [`RecordIds`], and the generation is the [`PutRequest`]'s (SEAM-02 INV-DM-32).
 //!
 //! `PutReady` and `PermitVerdict` have private fields, so no caller can build one with a digest of its choosing (a
-//! client checksum relayed through the permit never stands in for the engine's own digest). These must not compile
-//! outside this module:
+//! client checksum relayed through the permit never stands in for the engine's own digest). ObjectVersion field 21
+//! (`payload_sha256`, SEAM-03 0.24 R19) is written only from `PublishRequest::verdict`, so its only source is
+//! `PutReady::sha256`. The read surface compiles (the paired positive of the refusals below):
+//!
+//! ```
+//! use nv_stx_object_io::pipeline::publication::PublishRequest;
+//! use nv_stx_object_io::pipeline::put::{PermitVerdict, PutReady};
+//! fn reads(r: &PutReady, v: &PermitVerdict, p: &PublishRequest<'_>) {
+//!     let _: &[u8; 32] = r.sha256();
+//!     let _: &[u8; 32] = v.digest();
+//!     let _: &[u8; 32] = p.verdict.digest();
+//! }
+//! ```
+//!
+//! These must not compile outside this module:
 //!
 //! ```compile_fail
 //! // D11b: a PutReady is built only by PutSession::finish
@@ -65,6 +78,13 @@
 //! // D11b: a publication takes no digest input beside its verdict
 //! fn f(r: &nv_stx_object_io::pipeline::publication::PublishRequest<'_>) {
 //!     let _ = &r.payload_sha256;
+//! }
+//! ```
+//!
+//! ```compile_fail
+//! // D11b: a publication takes no client checksum set (S3 x-amz-checksum-* values never reach field 21)
+//! fn f(r: &nv_stx_object_io::pipeline::publication::PublishRequest<'_>) {
+//!     let _ = &r.checksums;
 //! }
 //! ```
 

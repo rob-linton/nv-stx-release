@@ -25,8 +25,8 @@ use nv_stx_kernel::authority::{
     AuthenticatedNamespaceAuthority, LocalService, OwnedBucket, RequestParts, mint_request_context,
 };
 use nv_stx_metadata::authority::{
-    Guard, HeadCondition, ObjectSelector, PublicationMarkerKey, Record, RecordKey,
-    VersionRecordView,
+    Guard, HeadCondition, ObjectSelector, PublicationMarkerKey, ReadSnapshot, ReadTs, Record,
+    RecordKey, SnapshotRecord, VersionRecordView, snapshot_key, snapshot_scope,
 };
 use nv_stx_metadata::records::publication::decode_object_head;
 use nv_stx_types::ArtifactDigest;
@@ -97,8 +97,55 @@ pub(crate) struct MemTxn {
     ops: Vec<Op>,
 }
 
+/// A §3.7b read snapshot of the double: the rows as committed when it opened, read through `snapshot_key` (as every
+/// implementor's are), decoded through the metadata crate's own decoder. It serves the X5-c3 GET's read path
+/// (`ReadSnapshot::resolve`, whose default body is SEAM-03's own) in the PUT tests' read-backs.
+pub(crate) struct MemSnap {
+    scope: MetadataScope,
+    rows: Rows,
+}
+
+impl ReadSnapshot for MemSnap {
+    fn scope(&self) -> &MetadataScope {
+        &self.scope
+    }
+    fn snapshot_version(&self) -> core::num::NonZeroU64 {
+        core::num::NonZeroU64::MIN
+    }
+    fn get<R: SnapshotRecord>(
+        &mut self,
+        k: &R::Key,
+    ) -> impl Future<Output = Result<Option<Versioned<R>>, NvStxError>> + Send {
+        let r = (|| {
+            let key = snapshot_key::<R>(&self.scope, k, Instant::now())?;
+            self.rows
+                .get(&key)
+                .map(|(body, revision)| {
+                    Ok(Versioned {
+                        record: R::decode_body(body, R::SCHEMA_VERSION)?,
+                        revision: *revision,
+                    })
+                })
+                .transpose()
+        })();
+        std::future::ready(r)
+    }
+}
+
 impl MetadataAuthority for Mem {
     type Txn<'a> = MemTxn;
+    type Snapshot<'a> = MemSnap;
+    async fn read_snapshot(
+        &self,
+        scope: &MetadataScope,
+        at: Option<ReadTs>,
+    ) -> Result<MemSnap, NvStxError> {
+        let kept = snapshot_scope(scope, at, Instant::now())?;
+        Ok(MemSnap {
+            scope: kept,
+            rows: self.0.lock().unwrap().rows.clone(),
+        })
+    }
     async fn begin(&self, scope: &MetadataScope, o: TxnOptions) -> Result<MemTxn, NvStxError> {
         o.check()?;
         self.0.lock().unwrap().begins += 1;
@@ -557,6 +604,20 @@ pub(crate) fn read<R: Record>(md: &Mem, ctx: &RequestContext, k: &R::Key) -> Opt
     .unwrap()
 }
 
+/// Resolves the current version of [`KEY`] as the X5-c3 GET does: one read snapshot, `ReadSnapshot::resolve`.
+pub(crate) fn resolve_current(md: &Mem, ctx: &RequestContext) -> VersionRecordView {
+    block_on(async {
+        let mut snap = md.read_snapshot(&scope(ctx), None).await.unwrap();
+        snap.resolve(&ObjectSelector {
+            bucket: BucketId::from_bytes([3; 16]).unwrap(),
+            key: ObjectKey::from_wire_bytes(KEY).unwrap(),
+            version: nv_stx_types::PublicVersionSelector::Current,
+        })
+        .await
+        .unwrap()
+    })
+}
+
 pub(crate) fn head_key() -> ObjectHeadKey {
     ObjectHeadKey {
         bucket: BucketId::from_bytes([3; 16]).unwrap(),
@@ -620,6 +681,9 @@ fn preserve_first_put_writes_the_record_set() {
     assert_eq!(v.binding_set_generation, 0);
     let r = v.representation.as_ref().unwrap();
     assert_eq!(hex(&r.pipeline_digest), PIPELINE_DIGEST_HEX);
+    // R19: field 21 is the verdict's digest (here the test verdict's [0xAB; 32]), and the GET's resolve reports it
+    assert_eq!(v.payload_digest(), Some(*c.verdict.digest()));
+    assert_eq!(resolve_current(&md, &ctx).payload_sha256, Some([0xAB; 32]));
     let order = read::<ObjectVersionOrder>(
         &md,
         &ctx,
