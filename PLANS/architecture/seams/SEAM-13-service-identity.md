@@ -269,7 +269,7 @@ lineages (§3.10 key 3), never by `ServiceInstanceRef` alone.
 | 0x00E5 | `vm` | `VerifierMemberId` | Verifier member |
 | 0x00E6 | `rx` | `RevocationId` | Revocation entry (`rv` is SEAM-16's `RepresentationId`, 0x004D) |
 | 0x00E7 | `tb` | `TrustBundleId` | Trust bundle lineage |
-| 0x00E8 | `eg` | `EnrollmentGrantId` | Bounded unattended enrollment grant. Issued and minted by `nv-stx-console`, not the verifier (§3.6 rule 7; SEAM-23 §3.4.5; SEAM-02 §3.2, OD-DM-17). SEAM-23 cites this kind; NET's `EgressGrantId` is EXT 0x0049 `xg` |
+| 0x00E8 | `eg` | `EnrollmentGrantId` | Bounded unattended enrollment grant. Issued by `nv-stx-console` (minting through `generate` waits for SEAM-01 OD-WS-23), not the verifier (§3.6 rule 7; SEAM-23 §3.4.5; SEAM-02 §3.2, OD-DM-17). SEAM-23 cites this kind; NET's `EgressGrantId` is EXT 0x0049 `xg` |
 | 0x00E9-0x00EF | - | - | Reserved for ID |
 
 Generations (all SEAM-02 `Generation<K>` newtypes; `NonZeroU64`, checked increment):
