@@ -97,7 +97,12 @@ impl LocalCredentialStore for Store {
             .find(|(l, _)| l == login)
             .map(|(_, r)| r.clone()))
     }
-    fn record_verified(&self, _: CredentialId, _: Option<PhcString>) -> Result<(), StoreError> {
+    fn record_verified(
+        &self,
+        _: CredentialId,
+        _: CredentialGeneration,
+        _: Option<PhcString>,
+    ) -> Result<(), StoreError> {
         Ok(())
     }
 }

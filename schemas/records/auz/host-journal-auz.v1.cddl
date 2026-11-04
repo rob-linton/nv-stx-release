@@ -1,0 +1,23 @@
+; x-nv-stx-seam: SEAM-14
+; x-nv-stx-seam-version: 0.15
+;
+; AUZ's host-journal payloads (SEAM-14 §3.19, SEAM-19 §3.20). Each payload is one nvstx-dcbor-v1 item (SEAM-02
+; §3.16b), framed by the journal with its record_type and payload_version. Codec: nv_stx_auth::node::journal.
+; Golden vectors: crates/nv-stx-auth/tests/vectors/host-journal-auz-v1.txt, from tools/fixture-ref/auz_host_journal_ref.py.
+; 0x0061 SessionRevocation and the AUZ fields of 0x8012 RecoveryPolicy are not defined yet.
+
+; record_type 0x8060 LocalAccountVerifier, payload_version 1. Unknown keys are refused; a new field is
+; payload_version 2.
+local-account-verifier-v1 = {
+  1 => bstr .size 16,             ; credential_id: SEAM-02 CredentialId raw bytes
+  2 => bstr .size 16,             ; principal_id: SEAM-02 PrincipalId raw bytes
+  3 => bstr .size 16,             ; realm: SEAM-02 RealmId raw bytes (the node realm)
+  4 => tstr,                      ; login: LoginName (SEAM-14 §3.4 rules; validated on decode)
+  5 => tstr,                      ; verifier: PhcString (§3.4; validated on decode)
+  6 => uint .ge 1,                ; generation: CredentialGeneration
+  7 => bool,                      ; must_change
+  8 => credential-state,
+  9 => [* role-name],             ; node roles; sorted ascending, no duplicates
+}
+credential-state = 1 / 2 / 3      ; 1 active, 2 disabled, 3 revoked
+role-name = tstr                  ; a SEAM-14 role name, e.g. "node.admin"

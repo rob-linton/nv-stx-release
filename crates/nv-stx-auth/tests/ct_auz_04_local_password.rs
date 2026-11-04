@@ -283,7 +283,7 @@ fn ct_auz_04_stored_costs_outside_floor_and_ceiling_never_authenticate() {
 /// An in-memory store: a list of login → record, and a log of `record_verified` calls.
 struct MemStore {
     records: Vec<(LoginName, LocalCredentialRecord)>,
-    verified: Mutex<Vec<(CredentialId, Option<PhcString>)>>,
+    verified: Mutex<Vec<(CredentialId, CredentialGeneration, Option<PhcString>)>>,
     /// When set, `record_verified` fails (a read-only journal or an unreachable CP-019).
     fail_record: AtomicBool,
 }
@@ -308,12 +308,16 @@ impl LocalCredentialStore for MemStore {
     fn record_verified(
         &self,
         credential: CredentialId,
+        generation: CredentialGeneration,
         rehash: Option<PhcString>,
     ) -> Result<(), StoreError> {
         if self.fail_record.load(Ordering::Relaxed) {
             return Err(StoreError::Unavailable);
         }
-        self.verified.lock().unwrap().push((credential, rehash));
+        self.verified
+            .lock()
+            .unwrap()
+            .push((credential, generation, rehash));
         Ok(())
     }
 }
@@ -329,7 +333,8 @@ fn record(
         principal_id: PrincipalId::from_bytes(id16(100 + n)).unwrap(),
         realm,
         verifier,
-        generation: CredentialGeneration::new(1).unwrap(),
+        // a distinct generation per credential (alice 11, erin 15), so a test can tell which one reached the store
+        generation: CredentialGeneration::new(u64::from(n) + 10).unwrap(),
         must_change: false,
         state,
     }
@@ -416,11 +421,11 @@ fn ct_auz_04_every_failure_is_login_failed_after_one_computation() {
     }
     let log = auth.store().verified.lock().unwrap().clone();
     assert_eq!(log.len(), 1, "record_verified only on success: {log:?}");
-    assert!(log[0].1.is_none(), "alice's verifier is at the policy");
+    assert!(log[0].2.is_none(), "alice's verifier is at the policy");
     // PRESERVE: erin's stale verifier verifies, and the store receives a rehash at the current policy
     auth.verify(realm, &name("erin"), &pw).unwrap();
     let log = auth.store().verified.lock().unwrap().clone();
-    let rehash = log[1].1.clone().expect("a rehash for the stale verifier");
+    let rehash = log[1].2.clone().expect("a rehash for the stale verifier");
     assert!(
         rehash
             .as_str()
@@ -435,6 +440,43 @@ fn ct_auz_04_every_failure_is_login_failed_after_one_computation() {
             needs_rehash: false
         }
     );
+}
+
+/// SEAM-14 §3.4 (0.15, nv-stx7's rule "a rehash carries the verified generation, and a stale one is refused"): the
+/// authenticator hands `record_verified` the generation of the record it verified, so the store can refuse a rehash
+/// that a password change overtook. Each credential has its own generation, so a constant (such as
+/// `CredentialGeneration::FIRST`) or another record's generation would fail here.
+#[test]
+fn ct_auz_04_record_verified_receives_the_verified_generation() {
+    let (auth, realm, pw) = fixture();
+    let name = |s: &str| LoginName::new(s).unwrap();
+    let gen_of = |n: u64| CredentialGeneration::new(n).unwrap();
+    // PRESERVE: alice (generation 11, no rehash) and erin (generation 15, rehash) verify
+    let alice = auth.verify(realm, &name("alice"), &pw).unwrap();
+    let erin = auth.verify(realm, &name("erin"), &pw).unwrap();
+    assert_eq!(
+        (alice.generation, erin.generation),
+        (gen_of(11), gen_of(15))
+    );
+    let log = auth.store().verified.lock().unwrap().clone();
+    assert_eq!(log.len(), 2, "{log:?}");
+    assert_eq!(
+        (log[0].0, log[0].1, log[0].2.is_some()),
+        (alice.credential_id, gen_of(11), false),
+        "alice"
+    );
+    assert_eq!(
+        (log[1].0, log[1].1, log[1].2.is_some()),
+        (erin.credential_id, gen_of(15), true),
+        "erin's rehash carries erin's generation"
+    );
+    // DENY: a failed login records nothing, so no generation reaches the store
+    let wrong = SecretBytes::submitted(b"not the password at all");
+    assert_eq!(
+        auth.verify(realm, &name("erin"), &wrong),
+        Err(AuthError::LoginFailed)
+    );
+    assert_eq!(auth.store().verified.lock().unwrap().len(), 2);
 }
 
 #[test]
