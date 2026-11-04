@@ -989,6 +989,9 @@ Source: [SEAM-14 §12](SEAM-14-authn-authz.md#12-open-decisions). Skill: `nv-stx
 | OD-AUZ-30 | Namespace-scope rights with no authorization provider | Closed: XO ruling D38.1 under operator directive D38. Only the namespace owner (tenant root) may `CreateBucket`; `ListBuckets` filtered to owned buckets; all else denied | M0 (operator) | closed |
 | OD-AUZ-31 | Activation-claim secret text form (today 43 bare base64url characters) | (a) a scanner-matchable kind prefix in the `nvx1` family, spelled by SEAM-17 §3.10.2/§3.10.3; code unchanged until then | DEV-0, before the WP-D0-05 S4 remote consume route ships (with SEAM-17) | open |
 | OD-AUZ-32 | `node_activation` claim lifetime (SEAM-17 owns the `0x8023` expiry) | Recommended to SEAM-17: (b) a boot-bound lifetime (no expiry would fail MVP §18 L1340's expired-code check); SEAM-14 sets none; an expired claim is refused `AUZ_BOOTSTRAP_CLOSED` | DEV-0, before the WP-D0-05 S4 remote consume route ships (with SEAM-17) | open |
+| OD-AUZ-33 | A capability for a LIST or search page (`CapabilityBinding` has no prefix target) | (a) none: LIST pages stay on C2 `PageWindow`; the lb issuer refuses LIST in v1, fail closed | M1, or earlier if a LIST page is dispatched under an EXEC capability (with SEAM-02, SEAM-08) | open |
+| OD-AUZ-34 | Telling a marker-creating DELETE from a version DELETE at the issuer (`with_resolved` drops the selector) | (a) SEAM-02 keeps the selector (or a marker bit) in the resolved target; until then every unresolved `ObjectDelete` is refused and storage has no DELETE path | DEV-0, before the P5-3d-4 DELETE wiring or SEAM-05's DELETE conditions land (with SEAM-02) | open |
+| OD-AUZ-35 | The `HostMaintenance` claim session's action set | (a) self-service, the `node.read-only` set and the ADMIN §1.1 L46 enrollment packages; everything else denied | DEV-0, before the WP-D0-05 S4 restricted session is wired (with SEAM-17) | open |
 
 ### SEAM-15 KEY: KeyProvider and nv-stx-kms client
 

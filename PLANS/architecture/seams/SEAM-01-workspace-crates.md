@@ -504,7 +504,7 @@ are [PROPOSED]:
 
 | Module | Kernel function (MVP §20 and restatements) | Contract owners | Cargo feature |
 |---|---|---|---|
-| `kernel::authority` | Namespace/service identity binding, scoped capability minting, admission of configured trusted providers, capability ceilings, generation checks (MVP §20 L1434; ADMIN §1 L17); exclusive logical namespace ownership and scoped allocation capabilities (MVP §5 L353); durable administrative transitions (ADMIN §1 L17); authority-issued IDs (`kernel::ids`, 0.53: one minter `ids::mint::<Issuer, Kind>` per kernel-linked service, below) | SEAM-13, SEAM-14, SEAM-16, SEAM-02 | always on (`ids` too since 0.53; its all-kinds issuer `Storage` only under `object`) |
+| `kernel::authority` | Namespace/service identity binding, scoped capability minting, admission of configured trusted providers, capability ceilings, generation checks (MVP §20 L1434; ADMIN §1 L17); exclusive logical namespace ownership and scoped allocation capabilities (MVP §5 L353); durable administrative transitions (ADMIN §1 L17); authority-issued IDs (`kernel::ids`, 0.53: one minter `ids::mint::<Issuer, Kind>` per kernel-linked service, below) | SEAM-13, SEAM-14, SEAM-16, SEAM-02 | always on (`ids` too since 0.53; its all-kinds issuer `Storage` only under `object`); the capability issuer `authority::capability` under `capabilities` (0.64) |
 | `kernel::publication` | Canonical operation/publication coordination, policy-generation guards, conditional writes, writer fencing, validation/release decisions (MVP §20 L1435); validates provider results and enforces the final state transition (MKT §1 L35) | SEAM-05, SEAM-06, SEAM-16 | `object` |
 | `kernel::protection` | Retention/protection/reachability guards, source/read/upload/backup pins, accepted recovery checkpoints and epochs (MVP §20 L1436); final retention/deletion rules and destructive-operation guards (MKT §1 L35; MKT §3 L129); core backup barriers and protection protocol consumed by CP-005 (CPD §5 L218) | SEAM-06, SEAM-24, SEAM-05 | `object` |
 | `kernel::keys` | Key-release authority through the KMS when selected; security/transport profile enforcement (MVP §20 L1437) | SEAM-15, SEAM-02 | `keys` |
@@ -520,7 +520,16 @@ adds a product algorithm to `nv-stx-kernel` fails review under INV-WS-08 [PROPOS
 The kernel crate owns no seam of its own: each function's contract belongs to the listed seams, while
 SEAM-01 owns the crate's boundary rules (what may not enter it, §3.3) [PROPOSED] (OD-WS-03). Feature use
 per binary [PROPOSED]: `nv-stx-agent` and `nv-stx-kms` use the default (authority, audit, admission);
-`nv-stx-lb` adds `keys`, `buffers`; `nv-stx-storage` enables all (`layers.toml` `[kernel-features]`, INV-WS-09).
+`nv-stx-lb` adds `keys`, `buffers` and (0.64) `capabilities`; `nv-stx-storage` enables all but `capabilities`
+(`layers.toml` `[kernel-features]`, INV-WS-09).
+(0.64; K-CAP, SEAM-14 0.18 §3.15 "Issuer") [PROPOSED] The feature `capabilities` compiles `kernel::authority::capability`,
+the lb kernel's token issuer. It carries the kernel's only normal edge to `nv-stx-auth` (L3 → L2, optional), and that
+edge enables `nv-stx-auth/mint`, which `[mint]` `"*/mint"` grants to the kernel alone (INV-WS-40). It also carries an
+optional `tracing` edge (`[library]`) for the one warning per refused issuance. A build without the feature (the kms,
+agent and verifier graphs, and storage until it issues attenuated per-hop tokens) links no minting code of
+nv-stx-auth. The `nv-stx-auth` dev-dependency with `mint` stays for CT-AUZ-62, and a dev-dependency on `nv-stx-s3` (L2)
+is CT-AUZ-68's oracle of the SEAM-07 operation codes; the kernel itself never names `nv-stx-s3`. nv-stx-lb's manifest
+enables the feature when it wires the issuer (WP-D0-16 P5-3d-3); `[kernel-features]` grants it first.
 The sealed kernel feature `test-doubles` (0.39) is not a product feature and is not listed there: `[mint.dev-only]`
 governs it instead, and its rule is stricter. `nv-stx-object-io` is the object
 engine that sequences staging, protection and commit and calls `kernel::publication` for every

@@ -2391,8 +2391,10 @@ dependencies = [
  "nv-stx-errors",
  "nv-stx-metadata",
  "nv-stx-mint-seal",
+ "nv-stx-s3",
  "nv-stx-transport",
  "nv-stx-types",
+ "tracing",
 ]
 
 [[package]]

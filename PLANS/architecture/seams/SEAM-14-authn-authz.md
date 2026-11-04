@@ -367,7 +367,9 @@ impl<S: LocalCredentialStore> LocalAccountAuthenticator<S> {
    (m = 262,144 KiB, t = 10, p = 4). Both are construction errors, not wire codes, because no request carries a
    policy. Tests use the floor itself, never less.
 2. **Verifier.** `PasswordPolicy::verify` accepts only an Argon2id v1.3 PHC string with a 16-byte salt, a 32-byte
-   output, and a parameter list of exactly `m`, `t` and `p` whose values lie within the floor and the ceiling.
+   output, and a parameter list of exactly `m`, `t` and `p`, in that order, each once, whose values lie within the
+   floor and the ceiling. (0.18, owed from the #613 review) A missing, repeated, reordered or extra name is `Malformed`;
+   `m`, `t`, `p` is the PHC order of the Argon2 reference encoding and the only form `PasswordPolicy::hash` writes.
    - Any other algorithm, version, salt or output length, or a parameter list with any other parameter (`keyid`,
      `data`), is `Malformed`, which never matches: it fails closed and is not treated as a stale form to rehash. The
      host-journal decoder refuses the same forms as a damaged record (§3.19, `0x8060`).
@@ -420,6 +422,12 @@ impl<S: LocalCredentialStore> LocalAccountAuthenticator<S> {
        `generation`, each of those changes advances the principal's credential generation (§3.7 `session_generation`;
        the disable bump is 0.15, code: WP-D0-05 S4), and §3.7 compares standing by equality at every use and refresh,
        so the session is refused (`AUZ_SESSION_REVOKED`) at its first use.
+     - (0.18, owed from the #613 review) **The node store latches.** On the node realm's host-journal store, a rehash
+       write that fails with `OutcomeUnknown` (a failed `write()` or `fdatasync()`, or a failed segment roll, §6)
+       latches the store as damaged until the restart refold, because its in-memory fold may lack a batch that is
+       durable. This login still stands. Every later node-local login then fails its credential lookup
+       (`StoreError::Unavailable`) and answers `AUZ_DEPENDENCY_UNAVAILABLE` until the restart refolds the journal;
+       after `Unavailable` nothing was written and no latch is set.
 7. **Secrets.** `SecretBytes` is zeroized and never printed. A new password must be 15–256 bytes of UTF-8; a
    submitted one has no length rule, because it simply never matches. `PhcString` prints only its parameter fields.
    The bundled-blocklist check of the "Password length" row belongs to `set_password`, which arrives with the
@@ -672,7 +680,7 @@ TLS and identity stay available without data-KMS (ADMIN §3 L97).
 | `idle_expires_at_ms`, `absolute_expires_at_ms` | u64 | |
 | `boot_id` | `[u8; 16]` | node-scope only: host boot identity (see time rules) |
 | `state` | `Active` \| `Revoked { reason }` \| `Expired` | |
-| `restriction` | `None` \| `HostMaintenance` | (0.15) A restriction on a `NodeMgmt` session, never a new `Audience` variant: a new variant would break SEAM-17 §3.1 rule 2's one-to-one audience mapping. `HostMaintenance` is the `restricted_host_maintenance` session of the claim consume (SEAM-17 §3.10.2, §3.10.3): the `NodeAdminEvaluator` allows it only the enrollment and host-maintenance actions of §3.19 [ARCH] (ADMIN §1.1 L46). It is fixed at issue and survives refresh (code: WP-D0-05 S4) |
+| `restriction` | `None` \| `HostMaintenance` | (0.15) A restriction on a `NodeMgmt` session, never a new `Audience` variant: a new variant would break SEAM-17 §3.1 rule 2's one-to-one audience mapping. `HostMaintenance` is the `restricted_host_maintenance` session of the claim consume (SEAM-17 §3.10.2, §3.10.3): the `NodeAdminEvaluator` allows it only the enrollment and host-maintenance actions of §3.19 [ARCH] (ADMIN §1.1 L46). It is fixed at issue and survives refresh (code: WP-D0-05 S4). (0.18) Its action set is OD-AUZ-35, default (a): self-service, the `node.read-only` set and the ADMIN §1.1 L46 enrollment packages, everything else denied |
 
 Token text forms and wire shape are owned by SEAM-17 §3.10.2: opaque `nvx1a_` (access), `nvx1r_` (refresh),
 `nvx1s_` (service account) and `nvx1v_` (recovery) prefixes followed by base64url of 32 random bytes, stored
@@ -1611,6 +1619,113 @@ token, after worker selection and before the `Dispatch`. The rules:
   exactly those. The agent and kms markers do not admit 0x0004 (a compile error, SEAM-01 CT-WS-65). nv-stx8's call
   site and CT-AUZ-66 build on it.
 
+[PROPOSED] (0.18, K-CAP; XO rulings of 4 and 5 November 2026; INV-AUZ-68, CT-AUZ-68) **Issuer (kernel
+`authority::capability::issue`).** The lb kernel issues every lb → storage token through one function,
+`nv-stx-kernel::authority::capability::issue(req, capability_id, key)`. It sits behind the kernel feature
+`capabilities`, the only product edge that enables `nv-stx-auth/mint`. SEAM-01 `[kernel-features]` grants that feature
+to nv-stx-lb only. The gate is SEAM-01 INV-WS-40 and INV-WS-09; the reason is least privilege (INV-AUZ-34): the kms,
+agent and verifier builds never link the minting half of nv-stx-auth. `issue` turns one kernel-minted `RequestContext`
+that the decision path allowed into one token for the chosen storage worker, over `nv_stx_auth::capability::mint`.
+- **No binding leaves the kernel.** The SEAM-02 `CapabilityBinding` is built and dropped inside `issue`. The result,
+  `IssuedCapability`, holds only the id and the token bytes. Its `Debug` prints the id and the token length only
+  (INV-AUZ-42).
+- **Refusals.** Each rule below is checked before anything is minted. A refusal is `AUZ_CAPABILITY_INVALID` with
+  nothing minted, and one `tracing::warn!` that names the rule and the request ID, never token, key or guard bytes.
+  A refusal is an lb bug, because the decision path has already allowed the request.
+
+The rules:
+- **K1. The object and version come only from the context.** The context must name an object.
+  - **A resolved kind** (`ObjectRead`, `MetadataRead`, `ObjectDelete`) needs a context bound by
+    `RequestContext::with_resolved`, which checks the version's namespace, bucket and exact key (SEAM-02 INV-DM-18).
+    The token names that version, and `write_generation` must be `None`. So the caller cannot pick the version a read
+    or delete token names; a noncurrent version needs its own authorization.
+  - **A write kind** (`ObjectStage`) needs an unresolved `{key, selector}` context and the caller's `write_generation`.
+    The kernel builds the `ObjectVersionIdentity` from the context's tenant, namespace, bucket and key and that
+    generation.
+- **K2. The kind, ops and operation are exactly one row of the table below.** Any other kind or ops are refused,
+  `ObjectPublish` included. The operation codes are SEAM-07 §3.9's. The kernel has no nv-stx-s3 edge, so CT-AUZ-68
+  compares the four constants with `S3OperationId::code()` through a dev-dependency (an independent oracle).
+- **K3. The holder is one admitted storage worker.** `HolderFacts` come from the lb's verified `nvrpc/1` session to the
+  chosen worker: the HELLO_ACK instance and `admission_ref`, and the `device_context_digest` over the worker's verified
+  SEAM-13 decision (keys 7, 30 and 33). `issue` requires `service == admission.service`, `service.role == Storage` and
+  a digest that is not all zero. The holder's step 3 checks the instance. SEAM-11 OD-TOP-24 (c), closed in draft on
+  1 November 2026, gives each `(NodeId, ServiceRole)` one `InstanceId`. But neither SEAM-02 type, `InstanceRef` or
+  `ServiceInstanceRef`, carries the other's fields, and the issuer cannot look the SEAM-11 `Instance` record up, so
+  `issue` cannot join them.
+- **K4. Lifetime.** `ttl_ms` is 1..=300,000, and the default is 30,000. `issued_at_ms` is the caller's SEAM-06 trusted
+  time, else 0 (OD-AUZ-05). It is passed through unchanged, and `issue` reads no clock. A bed or system clock is never
+  passed as trusted time. A wrong value can move only the holder's optional trusted-time bound; the first-sight bound of
+  step 4 still caps the token at `ttl_ms`.
+- **K5. Identifier.** The caller draws the `ScopedCapabilityId` with `ids::mint::<Lb, ScopedCapabilityKind>` and
+  passes it. The kernel funnel (SEAM-01 CT-WS-65) admits no draw inside `issue`. Residual: the caller chooses the id's
+  bytes. A reused id only shortens a token's life (the holder's `SeenTable` keeps the first sight) and widens a
+  revocation, so it grants nothing.
+- **K6. Policy, principal and operation come from the context.** The token takes `ctx.policy_generation()`,
+  `ctx.principal().principal` and `ctx.operation()`, the digest of the decision's guard set, the holder's service as the
+  worker, and `renewable = false` (renewal and attenuation are not in this version).
+- **K7. Hygiene.** The token never goes to a log. The issuer keeps no state: revocation is the holder's (above), and
+  drain revokes through session end (SEAM-08 §3.6).
+- **K8. Range, fence, access class and issuer come from the context.**
+  - The range lies within `ctx.authorized_range()` when that is set: the `narrowed` rule (SEAM-02 INV-DM-09).
+  - The fence is the fencing counter of `ctx.fencing().writer`. There is no caller fence field, so a writer-locked
+    context always yields a fenced token.
+  - `ctx.access()` is the row's access class.
+  - `ctx.issuer().role` is `Lb`: this is how `issue` checks that an lb kernel minted the context. SEAM-11 OD-TOP-24 (c)
+    already relates the two instance types in meaning, but the issuer cannot reach the `Instance` record that links
+    them (K3). So the role check stays until SEAM-02 gives `RequestContext` the issuing lb's `InstanceRef`. That
+    follow-up is owed, homed in SEAM-14, and gets an XO-allocated decision number when it is drafted.
+  - Residual (nv-stx3's SEAM-11 review of #648, A1): `IssueRequest.issuer`, the `InstanceRef` written into the token
+    header with its `InstanceGeneration`, comes from the caller. Nothing binds it to `ctx.issuer()` or to the lb's
+    `LocalService`, so the header's issuer generation is not a fencing input (SEAM-11 §3.10, INV-TOP-41). The same
+    follow-up closes it: the kernel then takes the issuer from the context.
+
+| Kind | Operation (SEAM-07 §3.9 code) | Ops, exactly | Access class | Context |
+|---|---|---|---|---|
+| `ObjectRead` 1 | `GetObject` 21 | `READ` | `Read` | resolved |
+| `MetadataRead` 4 | `HeadObject` 22 (an object, never a LIST page) | `HEAD` | `Read` | resolved |
+| `ObjectStage` 2 | `PutObject` 20, single shot | `STAGE \| PUBLISH` | `Write` | unresolved, with `write_generation` |
+| `ObjectDelete` 5 | `DeleteObject` 23, a version delete | `DELETE` | `Delete` | resolved |
+| `ObjectPublish` 3 | none in v1: a single-shot PUT is `ObjectStage`, and multipart comes later (R9) | - | - | refused |
+| `MetadataRead` with `LIST`, or a `List` context | none in v1 (OD-AUZ-33) | - | - | refused |
+
+The caller's inputs, and where each comes from:
+- **`provider_profile`.** SEAM-03 0.25 `PolicyStateAnswer.namespace_authority` (field 6), field 9
+  `storage_provider_profile_generation`: the namespace's ProviderProfile generation for `ServiceRole::Storage`, the role
+  that executes every kind of this table.
+  - It is read in the same snapshot as the guard set, so `provider_profile` and the guard digest describe one moment.
+  - It is at least 1 by type (`ProviderProfileGeneration` is a `NonZeroU64` generation), and the lb's decoder refuses a
+    zero or missing field 9.
+  - Until family 0x09 has a body, the value is the sealed stand-in of SEAM-03 OD-MD-36, and product builds fail
+    closed.
+  - The holder's step 6 checks its currency.
+- **`plugin_binding`.** `None` in the zero-plugin core (DEV-0). The token binds no plugin, and a holder whose bucket has
+  a binding refuses it at step 6.
+- **`guards`.** The one `ReadPolicyState` answer the decision was made on, never re-read.
+- **`write_generation`** (R10). INV-AUZ-64's freshness ("one per minted token, never client-supplied") is the caller's.
+  `issue` binds the generation unchanged and cannot tell whether it is fresh, as for the id (K5). CT-AUZ-66 proves it
+  at nv-stx8's call site.
+
+Residuals, stated:
+- **Delete markers (OD-AUZ-34).** `with_resolved` keeps no selector, and `BucketContext` carries no versioning state. So
+  on a versioned bucket a context resolved to the current version for "delete it, creating a marker" and one for a
+  version DELETE bind the same version and give identical tokens: `issue` cannot tell them apart.
+  - v1 refuses every unresolved `ObjectDelete` (CT-AUZ-68).
+  - Until OD-AUZ-34 is decided, the v1 refusal of a marker-creating DELETE rests outside the kernel, and fails closed
+    there. First, the lb does not resolve a DELETE with selector `Current` on a versioning-enabled or suspended bucket,
+    so the request reaches `issue` unresolved and is refused. Second, nv-stx-storage has no DELETE dispatch or marker
+    path, so no `ObjectDelete` token is usable until SEAM-05's DELETE lands.
+  - That DELETE lands with the X7/SEAM-05 owner's three conditions (nv-stx, 4 November 2026): at commit the current
+    version still equals the bound one; a key with no current version is bound as "no current version" and compared
+    the same way; and a marker generation is never reused (SEAM-05 INV-IO-03, SEAM-02 INV-DM-06). Storage mints the
+    marker's generation at candidate creation (SEAM-02 §3.2 0x0004). A follow-up then admits a resolved current-version
+    `ObjectDelete` on a versioned bucket, and its test is a PRESERVE: the marker token binds the current version and
+    verifies at the holder.
+- **The guard set's namespace** (R8). `PolicyGuardKey` carries no namespace (SEAM-02 §3.13b), so `issue` cannot check
+  that the guard set belongs to the context's namespace. The holder's step-6 guard-digest currency is the backstop; a
+  kernel-side check is owed until the key type can name its namespace.
+- **Reconcile.** SEAM-08 method 4 carries no capability. Whether `fence_if_unpublished = true` should need one is a
+  question for the SEAM-05 owner. It is recorded here and does not block the issuer.
+
 [PROPOSED] (0.12) **`CapOps` bits** (u32; append-only; an unknown bit is refused at step 1; attenuation only clears
 bits): 0 `READ`, 1 `STAGE`, 2 `PUBLISH`, 3 `RECONSTRUCT`, 4 `DECODE`, 5 `DELETE`, 6 `LIST`, 7 `HEAD`. A token's ops
 must be non-empty and allowed for its kind (table below).
@@ -1896,7 +2011,7 @@ layout, frame and record-type registry and AUZ is the payload owner of these rec
 
 | SEAM-19 record | Critical | AUZ payload (deterministic CBOR, integer keys, `payload_version = 1`) |
 |---|---|---|
-| `0x8060` `LocalAccountVerifier` | yes | (0.15) node-local account, payload `local-account-verifier` in `host-journal-auz.v1.cddl`: `credential_id`, `principal_id`, `realm` (always the node realm), username (`LoginName`), qualified KDF verifier (`PhcString`, §3.4), `CredentialGeneration`, `must_change`, state (`active`/`disabled`/`revoked`), node roles as text names from a closed set, the rows of the §3.19 node-role table (the table after "Node roles evaluated by the built-in `NodeAdminEvaluator`") whose "Obtained by" cell begins with `node-local account`: `node.admin`, `node.kms-officer`, `node.operator`, `node.read-only` (0 to 4, sorted strictly ascending bytewise, so unique; that table stays the registry, and the S4b codec test checks that the CDDL list equals its node-local-account rows); login 1..=64 bytes (§3.3 grammar checked on decode); verifier 1..=128 bytes with the §3.4 verify rules applied on decode (the ceiling's longest is 99 bytes). Any other role text, or a field outside these rules, is a damaged record: refused on decode, fail closed, never skipped. A credential's latest record wins. `principal_id`, `realm` and the login never change for one `credential_id`, the generation never decreases, `revoked` is final, and one login maps to one credential. A journal that breaks any of these is damaged, never "latest wins" (INV-ID-12; ADMIN §1.1 L36). The verifier is replaced, never logged |
+| `0x8060` `LocalAccountVerifier` | yes | (0.15) node-local account, payload `local-account-verifier` in `host-journal-auz.v1.cddl`: `credential_id`, `principal_id`, `realm` (always the node realm), username (`LoginName`), qualified KDF verifier (`PhcString`, §3.4), `CredentialGeneration`, `must_change`, state (`active`/`disabled`/`revoked`), node roles as text names from a closed set, the rows of the §3.19 node-role table (the table after "Node roles evaluated by the built-in `NodeAdminEvaluator`") whose "Obtained by" cell begins with `node-local account`: `node.admin`, `node.kms-officer`, `node.operator`, `node.read-only` (0 to 4, sorted strictly ascending bytewise, so unique; that table stays the registry, and the S4b codec test checks that the CDDL list equals its node-local-account rows); login 1..=64 bytes (§3.3 grammar checked on decode); verifier 1..=128 bytes with the §3.4 verify rules applied on decode (the ceiling's longest is 99 bytes). Any other role text, or a field outside these rules, is a damaged record: refused on decode, fail closed, never skipped. A credential's latest record wins. `principal_id`, `realm` and the login never change for one `credential_id`, the generation never decreases, `revoked` is final, and one login maps to one credential. (0.18, owed from the #613 review) **The fold rule:** a record that changes anything but the verifier (the state, `must_change` or the roles) advances the generation; only a record that differs from its predecessor in the verifier alone (a rehash, §3.4 step 6) may keep it. The S4b fold checks only that the generation never decreases; the stricter check is owed with WP-D0-05 S4c (nv-stx3). A journal that breaks any of these is damaged, never "latest wins" (INV-ID-12; ADMIN §1.1 L36). The verifier is replaced, never logged |
 | `0x0061` `SessionRevocation` | no | node-scope sessions and their revocations: token hashes, `principal_id`, issuer, audience (`NodeMgmt` or `Recovery`), idle and absolute expiries, `boot_id`, session generation, revocation reason; expired entries are compacted |
 | `0x8012` `RecoveryPolicy` | yes | co-owned with SEAM-17 §3.19: AUZ owns the recovery public keys (Ed25519 or qualified PQ, OD-AUZ-23) and their generation; SEAM-17 owns the allowed operation set and policy generation |
 
@@ -2042,7 +2157,7 @@ in `schemas/telemetry/auz-audit-details.v1.json`. The first draft's `auth.*`, `a
 | Management login succeeded (including the restricted claim session and recovery login, told apart by `details.origin` per SEAM-17 §3.23) / failed (reason class, never the secret or whether the account exists) | `mgt.session.created`, `mgt.session.login_failed` | `mgt.session.*`, SEAM-18 §3.6 `0x0007xxxx`; names requested |
 | Login-attempt throttle triggered: a key entered backoff, at most once per backoff period per key (§3.5.1; key digest only, never the login name in clear, the secret or whether the account exists) | `mgt.session.login_throttled` | `mgt.session.*`; name requested |
 | Step-up, refresh, revoke, refresh-token reuse | `mgt.session.stepped_up`, `mgt.session.refreshed`, `mgt.session.revoked`, `mgt.session.refresh_reuse_detected` | `mgt.session.*`; names requested |
-| Activation claim consumed (first node administrator) | `mgt.session.bootstrap_consumed` | `mgt.session.*`; name requested |
+| Activation claim consumed (first node administrator) | `mgt.session.bootstrap_consumed` | `mgt.session.*`; name requested. (0.18) Owed: SEAM-18 has not numbered it in `schemas/telemetry/audit-kinds.v1.yaml` yet; its code is cited here once it has one |
 | (0.15) Activation claim renewed (`ClaimRenewed`: a new secret issued, the old one invalidated; never the secret or its hash) | `mgt.session.bootstrap_renewed` | `mgt.session.*`; name requested (SEAM-18 owns the name) |
 | Credential issued, rotated, revoked | `mgt.credential.issued`, `mgt.credential.rotated`, `mgt.credential.revoked` | SEAM-18 §3.6 `0x0007xxxx` |
 | Credential disabled, administrative reset | `mgt.credential.disabled`, `mgt.credential.reset` | new rows requested |
@@ -2184,6 +2299,7 @@ policy, nv-stx-storage workers, transports):
 | INV-AUZ-63 | (0.14) Changing which authorization provider a namespace selects, or selecting none, advances its `PolicyGeneration` in the same transaction. No decision, cache entry or capability from before the swap is accepted after it (§3.11.2) | [PROPOSED] (operator directive, 3 November 2026: providers are swappable) | CT-AUZ-65 |
 | INV-AUZ-64 | (0.16) A PUT's `InternalGenerationId` is minted by the nv-stx-lb kernel when it mints the PUT token. It comes from a CSPRNG, has at least 128 bits, is drawn once per minted token and is never client-supplied. The PUT token binds it, and the holder checks a PUT against `PutTarget.generation` at step 5, never against the token's own value (§3.15 "The PUT generation") | [PROPOSED] (0.16; XO ruling X7 (a), 4 November 2026); fresh generation per publication [ARCH] (MVP §6 L494) | CT-AUZ-62, CT-AUZ-66 |
 | INV-AUZ-65 | (0.15) The node activation claim is single use: one consume creates the first node administrator and closes the claim for good. A consumed claim is never reopened, renewed or re-created, whether by provider removal, a restart, or a corrupt or missing record; a store that lost the claim record fails closed and never answers "no claim". Renew replaces the secret of a claim not yet consumed, including one past its expiry, and never reopens a consumed claim (SEAM-17 §3.10.3 renews a lost claim locally with `--renew`; renewing an expired one is this seam's §3.19 gate S4-4, asked of SEAM-17, pending with nv-stx3) | [ARCH] (ADMIN §1.1 L25, L36; SEAM-17 §3.10.3); the fail-closed store rule [PROPOSED] | CT-AUZ-02 |
+| INV-AUZ-68 | (0.18) A capability is issued only by the kernel (`authority::capability::issue`), from a kernel-minted `RequestContext`. Its object, scope, operation, principal, policy generation and writer fence are taken from that context, never from a caller field. A read or delete token names only the version the context was resolved to, and a PUT token names the context's key at the caller's write generation. The range lies within the context's authorized range, the holder is one admitted storage worker, and no `CapabilityBinding` leaves the kernel. LIST and `ObjectPublish` are refused in v1 (§3.15 "Issuer") | [PROPOSED] (0.18; XO rulings of 4 and 5 November 2026); the bound scope [ARCH] (MVP §9 L613) | CT-AUZ-68 |
 
 ## 5 Versioning and compatibility
 
@@ -2304,8 +2420,16 @@ ruling, 4 November 2026). This refines the [ARCH] row above and does not contrad
   a poisoned lock, a revision overflow or a codec self-check. So the host renders `MGT_LOCAL_PERSIST_FAILED` only where
   it can attribute the refusal to the journal, and `AUZ_DEPENDENCY_UNAVAILABLE` otherwise; the effect is `none` either
   way.
+  - (0.18, owed from the #613 review) **The realm-pin refusal cannot be attributed yet.** The store's refusal to commit
+    a first administrator of another realm (§3.19 gate S4-7) is `StoreError::Unavailable` today, so the host cannot
+    tell that caller error from a journal refusal. A distinct `StoreError` variant for it, with its mapping, is owed.
+    It is a trait change, asked of nv-stx3 for WP-D0-05 S4c; this version changes no trait. Until it lands, the refusal
+    writes nothing and fails closed with effect `none`.
 - A write that may already be durable is never acknowledged ("do not acknowledge an undurable install", ADMIN §1.1
   L36). It answers `outcome_unknown`, and the restart refold decides it.
+  - (0.18, owed from the #613 review) **A failed segment roll is outcome unknown.** The journal rolls to a new segment
+    inside the append, before the batch's write; a failed roll is an I/O error and is answered `OutcomeUnknown`
+    conservatively, never a false "not applied" (SEAM-19 0.28 §3.20).
 - SEAM-17 is asked to align. Its §3.6 journal-append rule and its `MGT_LOCAL_PERSIST_FAILED` row ("I/O error") still
   map every failed append to `MGT_LOCAL_PERSIST_FAILED`. For an AUZ mutation, that code covers only a failure before
   the first write; a failed `write()` or `fdatasync()` is `ERR_OUTCOME_UNKNOWN` (nv-stx3's SEAM-17 change, pending).
@@ -2320,7 +2444,7 @@ after a password match would confirm the password (§3.4 step 5, A2; step 6).
   the rehash is retried at the next login; after `OutcomeUnknown` the restart refold decides whether it landed.
 
 Neither `StoreError::OutcomeUnknown` nor `AuthError::OutcomeUnknown` exists in the 0.14 code (`StoreError` has only
-`Unavailable`); both arrive with S4b.
+`Unavailable`); both arrive with S4b. (0.18) S4b (#613) added both, and the agent's host-journal store answers them.
 
 ## 7 Security and isolation
 
@@ -2442,7 +2566,7 @@ valid credential or lease [ARCH] (MVP §18 L1291; PDE §6 L133; MKT §17 L761).
 | ID | What | Level |
 |---|---|---|
 | CT-AUZ-01 | Physically empty plugin directory, no TiKV/disks/KMS/RDMA: bootstrap first node admin locally, log in over TLS, `/v1/me`, revoke session, restart, log in again; no hidden provider loaded (MVP §18 L1354; MKT §16 L727) | real-card |
-| CT-AUZ-02 | Bootstrap closes after first use; a second `sudo nv-stxctl node claim` (SEAM-17 §3.10.3) fails `AUZ_BOOTSTRAP_CLOSED`, rendered `not_found`; no default password exists in the artifact. (0.15) Proves INV-AUZ-65; the unit part is `crates/nv-stx-auth/tests/ct_auz_02_bootstrap.rs` (S3d). (0.15; code and test: WP-D0-05 S4 and S4b) An expired, never-consumed claim refuses consume (`AUZ_BOOTSTRAP_CLOSED`, no session) and is renewed by `LocalRoot`, after which the new secret consumes once; a consumed claim is never renewed. The node realm is pinned (§3.19 gate S4-7): a first administrator in another realm is refused and a lookup for another realm answers no account, paired with the node realm's first administrator, who is created and logs in | real-card + unit |
+| CT-AUZ-02 | Bootstrap closes after first use; a second `sudo nv-stxctl node claim` (SEAM-17 §3.10.3) fails `AUZ_BOOTSTRAP_CLOSED`, rendered `not_found`; no default password exists in the artifact. (0.15) Proves INV-AUZ-65; the unit part is `crates/nv-stx-auth/tests/ct_auz_02_bootstrap.rs` (S3d). (0.15; code and test: WP-D0-05 S4 and S4b) An expired, never-consumed claim refuses consume (`AUZ_BOOTSTRAP_CLOSED`, no session) and is renewed by `LocalRoot`, after which the new secret consumes once; a consumed claim is never renewed. The node realm is pinned (§3.19 gate S4-7): a first administrator in another realm is refused and a lookup for another realm answers no account, paired with the node realm's first administrator, who is created and logs in. (0.18, owed from the #613 review) The S4-7 store tests live in `services/nv-stx-agent/src/bootstrap_store.rs` `bootstrap_store::tests`: `commit_consume_refuses_an_admin_of_another_realm_and_the_node_realm_commits` (at the commit), `opening_with_another_node_realm_than_the_claims_latches_every_method` (at open) and `an_account_of_another_realm_latches_every_method_and_a_node_realm_account_folds` (on the folded accounts) | real-card + unit |
 | CT-AUZ-03 | Product realm configured, then CP-019 stopped: tenant login fails `dependency_unavailable`, journal unchanged (no user import), node-local login works; restore CP-019 and login works (CPD §6 L263) | real-card |
 | CT-AUZ-04 | Argon2id PHC round trip, rehash on stale parameters, floor enforced, dummy-verifier timing for unknown users within noise bound. Unit part (0.11, `crates/nv-stx-auth/tests/ct_auz_04_local_password.rs`): the pinned argon2 reproduces the RFC 9106 §5.3 Argon2id vector; PHC round trip; a floor-parameter verifier verifies and is rehashed to the policy; a policy below the floor is refused; an unknown login, a wrong password and a disabled or other-realm credential each give `AUZ_LOGIN_FAILED` after exactly one Argon2id computation (counted), with `record_verified` called only on success; (0.15; code and test: WP-D0-05 S4b) a reset (a new generation) or a disable (no longer `Active`) while the hash runs makes `record_verified` answer `Stale`, and the login fails `AUZ_LOGIN_FAILED` with no session issued and nothing written, paired with a login at the unchanged generation that succeeds and rehashes; the computations are counted (`ct_auz_04_a_refused_match_costs_what_a_wrong_password_costs`): one each for a wrong password, a `Stale` standing check and a failing standing check, all `AUZ_LOGIN_FAILED`; two for a reset between the check and the rehash write, refused; two for a failed rehash write, where the login stands; (0.15; code and test: WP-D0-05 S4) a disable that lands during the rehash, followed by a failed rehash write, yields a session that is refused `AUZ_SESSION_REVOKED` at its first use, paired with the same failed write and no disable, where the session stands; stored verifiers with an 8-, 15-, 17- or 32-byte salt, or a floor verifier with `keyid=` or `data=` added, are `Malformed` and never computed (the login costs the one dummy computation), paired with the 16-byte-salt, `m`/`t`/`p`-only forms of the same verifiers, which match; at most 2 computations in flight; unknown-vs-wrong timing within a ratio of 2. The A78AE timing stays real-card (OD-AUZ-03) | unit + real-card |
 | CT-AUZ-05 | Malicious provider returns role/grant/namespace fields or forged assurance: decode rejects; session gets no role; access denied with paired allowed control (MVP §18 L1356) | unit + real-card |
@@ -2508,6 +2632,7 @@ valid credential or lease [ARCH] (MVP §18 L1291; PDE §6 L133; MKT §17 L761).
 | CT-AUZ-65 | (0.14) A provider swap fences old decisions (§3.11.2, INV-AUZ-63). A profile change that selects another provider, or none, advances `PolicyGeneration` in the same transaction. A capability and an lb cache entry minted before it are refused (`AUZ_STALE_GENERATION`), and ones minted after it are accepted. DENY half of rule 8 end to end: a namespace whose profile selects a provider that is then made unavailable gets 503 `AUZ_EVALUATOR_UNAVAILABLE` with no Dispatch, never an owner-only allow; the PRESERVE half is an explicit `none` profile getting owner-only. Needs the product-provider profile writer (SEAM-03/16) | integration | DEV-1 |
 | CT-AUZ-66 | (0.16) The lb's PUT generation mint (§3.15 "The PUT generation", INV-AUZ-64), at nv-stx8's call site through `ids::mint::<Lb, InternalGenerationKind>` (0.17; the minter's own two-sided test is SEAM-01 CT-WS-65). **PRESERVE:** two identical PUTs get distinct non-zero generations; the token's binding and `PutTarget.generation` carry the same bytes. **DENY:** an alternate worker or the re-issue after `AUZ_CAPABILITY_INVALID` draws a new generation, never the old one; a zero or failing entropy source dispatches nothing; a client header naming a generation has no effect. **Falsification (M8):** a counter or all-zero source, reuse across tokens, or an honoured client header each turn a case red | unit |
 | CT-AUZ-67 | (0.15; code and test owed with WP-D0-05 S4) The claim-consume session's `restriction = HostMaintenance` (§3.7, §3.19; INV-AUZ-13). **DENY:** the restricted `NodeMgmt` session is refused a node-scope action outside the enrollment and host-maintenance set (for example binding a role to another node user), and is refused the same action after a refresh, which keeps the restriction. **PRESERVE:** on the same fixture the same session is allowed an enrollment or host-maintenance action, and an unrestricted `node.admin` session is allowed the action the restricted one was refused | unit + real-card |
+| CT-AUZ-68 | (0.18) The lb kernel's issuer (§3.15 "Issuer", INV-AUZ-68), in `crates/nv-stx-kernel/tests/ct_auz_68_issuer.rs` (features `capabilities` and `test-doubles`). Every context is minted by the kernel's `mint_request_context`, and a resolved one is bound by `with_resolved`, as the lb does. Every DENY is `AUZ_CAPABILITY_INVALID` with nothing minted, and every PRESERVE token is verified at its holder through `verify` steps 1-7.<br>**DENY:**<br>- a context without an object;<br>- (K1) a read kind from an unresolved context, with or without a write generation; a read kind with a write generation on a resolved context; a write kind from a resolved context, and one with no write generation;<br>- (OD-AUZ-34) an unresolved `ObjectDelete` (selector `Current`, the marker-creating form);<br>- (OD-AUZ-33) a LIST context with `MetadataRead` and `LIST`, and `LIST` asked on a HEAD context;<br>- `ObjectPublish`;<br>- (K2) ops outside the kind, ops the kind allows but its row does not, and an operation that is not the kind's;<br>- (K8) a range outside the authorized range, an access class that is not the kind's, and a context minted by a storage kernel;<br>- (K3) an admission of another service, a holder that is not a storage worker, an all-zero device digest;<br>- (K4) ttl 0 and 300,001; `io` over 1,024 bytes.<br>**PRESERVE:**<br>- a resolved GET's token binds exactly the context's tenant, namespace, bucket, key and resolved generation, the range, operation, principal, policy generation, the holder and the guard digest; another session's key fails step 2 and the holder's next instance generation fails step 3b;<br>- a single-shot PUT's `ObjectStage` token (`STAGE \| PUBLISH`) binds the caller's write generation byte for byte and verifies for `STAGE` and `PUBLISH`, and is refused for another generation (step 5);<br>- a version DELETE (resolved) verifies at the holder and binds exactly that version; a HEAD `MetadataRead` and a single-object `ObjectRead` issue;<br>- a range inside the authorized range is bound exactly; a writer-fenced context binds its fencing counter, and one without a fence binds none; ttl 1, 300,000 and the 30,000 default; `io` of 1,024 bytes.<br>**Isolation, both halves:** two namespaces holding the same bucket ID and key each issue GET and PUT tokens naming their own namespace, and a token of one presented with the other's request facts is refused at step 5.<br>**K2 oracle:** the issuer's four operation codes equal SEAM-07's `S3OperationId::code()` (a kernel dev-dependency on nv-stx-s3), and its table has no `ObjectPublish` or LIST row.<br>**Byte oracle:** a fenced PUT and a ranged GET issued from kernel-minted contexts equal the vectors `token-kcap-put-stage-fenced` and `token-kcap-get-read-ranged` of the independent `tools/fixture-ref/capability_token_ref.py`.<br>**Falsification:** taking the namespace from a cached value instead of the context, dropping the operation check, the admission-service check or the range check, binding no fence, or accepting a write generation on an unresolved read each turn one case red | unit |
 
 ## 11 Related seams
 
@@ -2574,6 +2699,9 @@ valid credential or lease [ARCH] (MVP §18 L1291; PDE §6 L133; MKT §17 L761).
 | OD-AUZ-30 | (0.14) What may a principal do at namespace scope when no authorization provider is selected (§3.11.1)? | (a) `s3:CreateBucket` for any namespace member, who becomes the owner; `s3:ListBuckets` filtered to owned buckets; everything else denied; (b) no bucket creation without a provider (S3 creation goes only through the management API); (c) also let namespace data roles act on every bucket | **Closed (0.14): XO ruling D38.1 (2026-11-03 14:2x), under operator directive D38 (13:1x), `PLANS/implementation/OPERATOR-DECISIONS.md`.** It is the XO's ruling, not the operator's words. With an explicit none, only the namespace owner (tenant root) may act at namespace level: `s3:CreateBucket`, becoming the bucket's owner. `s3:ListBuckets` is filtered per bucket to the caller's own buckets, and everything else is denied. This is a narrower (a): an ordinary member may not create buckets. (c) is refused, because it would make the core evaluate role bindings | M0 (operator) |
 | OD-AUZ-31 | (0.15) The activation-claim secret's text form (§3.19; S3d review F1). Today `token::issue_claim_secret` gives 43 base64url characters with no prefix, so a leaked claim secret is invisible to secret scanners, while every SEAM-17 §3.10.2 token has an `nvx1*_` kind prefix | (a) a kind prefix in the `nvx1` family, spelled by SEAM-17 §3.10.2 or §3.10.3 (owner nv-stx), with the parser, the vectors and the DENY test for an unprefixed form changed in the code PR after SEAM-17's; (b) keep the bare form | (a): SEAM-14 records only the requirement, a kind prefix that secret scanners can match; SEAM-17 assigns the spelling before the S4 remote consume route ships. The code is unchanged until then | DEV-0, before the WP-D0-05 S4 remote consume route ships (with SEAM-17) |
 | OD-AUZ-32 | (0.15) The `node_activation` claim's lifetime (§3.19 gate S4-4). SEAM-17 owns it (the `0x8023` field "expiry", §3.17.1 there [ARCH], MVP §18 L1340) but has not set one for kind 4, and any wall-clock expiry stored in the journal meets the untrusted card clock (OD-AUZ-05) | (a) no expiry for `node_activation`, with local renew as the recovery from a leaked or lost secret; (b) a lifetime bound to the boot, measured on the monotonic clock; (c) a wall-clock expiry checked only under trusted time | Recommended to SEAM-17: (b), a boot-bound lifetime on the monotonic clock: it keeps the expiry off the untrusted wall clock and satisfies MVP §18 L1340's expired-code check. (a) is not recommended: with no expiry a leaked secret stays valid until a local renew, against that check. SEAM-17 decides the value (owner nv-stx), and SEAM-14 sets no lifetime. AUZ's effect is fixed either way: an expired claim is refused like a consumed one (`AUZ_BOOTSTRAP_CLOSED`), no session is issued from it, and the remote consume route waits for SEAM-17's answer | DEV-0, before the WP-D0-05 S4 remote consume route ships (with SEAM-17) |
+| OD-AUZ-33 | (0.18) How does a LIST or search page get a capability, given that `CapabilityBinding` binds one object version and has no prefix target (§3.15 "Issuer")? | (a) no capability for LIST: pages stay on SEAM-08 C2 META `PageWindow` (§3.17 there; SEAM-03 §3.16), whose adapter derives the scope from verified authority (SEAM-03 INV-MD-02), and the issuer refuses LIST; (b) a prefix-bound binding (a new SEAM-02 target form and binding version) for `MetadataRead` with `LIST`; (c) one token per listed object | (a): v1 refuses LIST, fail closed (`AUZ_CAPABILITY_INVALID`, nothing minted; CT-AUZ-68; XO ruling, 4 November 2026). nv-stx8 confirmed that ListObjectsV2 pages use C2 `PageWindow` with no EXEC capability; (b) only if a LIST or search page is ever dispatched under an EXEC capability | M1, or earlier if a LIST page is dispatched under an EXEC capability (with SEAM-02, SEAM-08) |
+| OD-AUZ-34 | (0.18) How does the issuer tell a marker-creating DELETE (a versioned bucket, no `versionId`) from a version DELETE, given that `with_resolved` drops the selector and `BucketContext` has no versioning state (§3.15 "Issuer", residuals)? Owner SEAM-14, co-owner SEAM-02 | (a) SEAM-02 keeps the selector in `ObjectTarget::Resolved` (or adds a `marker_intent` bit), so `issue` refuses or admits a marker DELETE by rule; (b) `BucketContext` gains the bucket's versioning state; (c) the lb alone decides, with no kernel check | (a). Until it is decided, v1 refuses every unresolved `ObjectDelete` (CT-AUZ-68), the lb does not resolve a DELETE with selector `Current` on a versioning-enabled or suspended bucket, and nv-stx-storage has no DELETE path, so the marker case fails closed (XO ruling, 5 November 2026) | DEV-0, before the P5-3d-4 DELETE wiring or SEAM-05's DELETE conditions 1-3 land (with SEAM-02) |
+| OD-AUZ-35 | (0.18; owed from the #607 review) Which actions may the claim-consume session (`NodeMgmt` with `restriction = HostMaintenance`, §3.7, §3.19) perform? ADMIN §1.1 L46 grants "a restricted host-maintenance session" that may stage and start the providers enrollment needs, and names no other set | (a) self-service (`/v1/me*`), the `node.read-only` action set and the ADMIN §1.1 L46 enrollment packages (staging and starting the signed, approved bootstrap, verifier and metadata providers); everything else denied; (b) (a) plus node-local account administration; (c) the full `node.admin` set for a bounded time | (a): the narrowest set the [ARCH] text needs; production credentials, namespace grants and data keys stay unavailable (ADMIN §1.1 L46). CT-AUZ-67 tests it | DEV-0, before the WP-D0-05 S4 restricted session is wired (with SEAM-17) |
 
 ## 13 Change protocol
 
@@ -2742,6 +2870,8 @@ follow the same append-only rule.
 | (0.15) Node-session rules: token versus route authority, standing by equality, eviction order, table size, revoke retry; `FactorSet` registry; claim-secret prefix (§3.6, §3.7, §6, OD-AUZ-31) | ADMIN §3.1 L116, L118; SEAM-17 §3.1 rules 1-2, §3.10.2; nv-stx7's reviews of #573 (S3c) and #580 (S3d) |
 | (0.15) `0x8060` payload and fold rules, node realm persisted with the claim and pinned, `record_verified` generation rule, outcome unknown (§3.4 step 6, §3.19, §6) | ADMIN §1.1 L36 ("do not acknowledge an undurable install"); SEAM-13 INV-ID-12; SEAM-19 §3.20; SEAM-20 INV-ERR-13, INV-ERR-25; nv-stx3's S4b text and the nv-stx ruling of 4 November 2026 |
 | The PUT generation: minted by the nv-stx-lb kernel with the PUT token, CSPRNG, ≥ 128 bits, one per token, never client-supplied; step 5 compares `PutTarget.generation`; residual risk for abandoned attempts (§3.15 "The PUT generation", INV-AUZ-64, CT-AUZ-62 (0.16 clause), CT-AUZ-66) | XO ruling X7 (a), 4 November 2026, and the XO ruling of 4 November 2026 on "exists"; MVP §6 L494; MVP §9 L613 |
+| (0.18) The lb kernel's issuer: every bound field from the kernel-minted context, the K1-K8 rules, the kind table, the caller inputs and their sources, LIST and delete-marker refusals (§3.15 "Issuer", INV-AUZ-68, CT-AUZ-68, OD-AUZ-33, OD-AUZ-34) | MVP §9 L613 (the bound scope; public aliases resolved first); MVP §4 L333; MVP §18 L1323; XO rulings of 4 and 5 November 2026 (K-CAP plan, LIST, delete markers); nv-stx's confirmation (b) of 4 November 2026 as X7/SEAM-05 owner; SEAM-03 0.25 `PolicyStateAnswer` field 9 (agreed with nv-stx5) |
+| (0.18) The owed #607 and #613 review items: PHC parameter order, the node store's damage latch after an unknown rehash write, a failed segment roll as outcome unknown, the realm-pin refusal's attribution, the S4-7 test home, the `0x8060` fold rule, the HostMaintenance action set (§3.4, §3.19, §6, §10, OD-AUZ-35) | ADMIN §1.1 L36, L46; SEAM-19 0.28 §3.20; SEAM-20 INV-ERR-13; XO ruling of 4 November 2026 (the owed items ride in this version) |
 
 ## Changelog
 
