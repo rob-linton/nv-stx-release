@@ -1738,6 +1738,7 @@ def run_case(blob, run, d):
 
 
 def generate(d):
+    version = seam_version()  # first: a missing catalogue version writes nothing
     os.makedirs(d, exist_ok=True)
     for name, (p, _) in policies().items():
         with open(os.path.join(d, name), "wb") as f: f.write(jcs(p) + b"\n")
@@ -1748,7 +1749,6 @@ def generate(d):
         with open(os.path.join(d, name), "wb") as f: f.write(jcs(version_fact_platform(name)) + b"\n")
     with open(os.path.join(d, "policies.expect.json"), "wb") as f:
         f.write(jcs({"schema": "nv-stx.fixture.policy-expect.v1", "policies": {n: e for n, (_, e) in policies().items()}}) + b"\n")
-    version = seam_version()
     for name, desc, blob, runs in cases():
         with open(os.path.join(d, name + ".nvx"), "wb") as f: f.write(blob)
         meta = {"schema": "nv-stx.fixture.nvx-expect.v1", "reference": f"tools/fixture-ref/nvx.py v{REFERENCE_VERSION}",
