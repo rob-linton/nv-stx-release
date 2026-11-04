@@ -3681,12 +3681,13 @@ pub const BUFFER_SEALED_SITES: &[(&str, &str)] = &[
 /// broker's sealed entry points: the record verifier `verify::seal_record`, the constructor `mint::mint` and the write
 /// count `TypedBuf::set_written`. Every target counts (tests and examples too: a feature-unified build compiles them),
 /// and the rest of the kernel is refused like any other package. `rel` is the file's path relative to the package
-/// directory.
+/// directory. Since 0.59 the two exempt places are read too, for re-exports only ([`buffer_reexport_violations`]).
 pub fn buffer_seal_violations(pkg: &str, rel: &str, src: &str) -> Vec<String> {
-    if pkg == "nv-stx-transport"
-        || (pkg == "nv-stx-kernel" && rel.starts_with("src/resources/buffers/"))
-    {
-        return Vec::new();
+    if pkg == "nv-stx-transport" {
+        return buffer_reexport_violations(pkg, rel, src, false);
+    }
+    if pkg == "nv-stx-kernel" && rel.starts_with("src/resources/buffers/") {
+        return buffer_reexport_violations(pkg, rel, src, true);
     }
     let code = scan_code(src);
     let mut v = BTreeSet::new();
@@ -3699,6 +3700,172 @@ pub fn buffer_seal_violations(pkg: &str, rel: &str, src: &str) -> Vec<String> {
         }
     }
     v.into_iter().collect()
+}
+
+/// The sealed names a re-export from an exempt place must not rename (CT-WS-66, SEAM-01 0.59).
+const BUFFER_SEALED_NAMES: [&str; 3] = ["mint", "seal_record", "set_written"];
+
+/// SEAM-01 INV-WS-40 (CT-WS-66, since 0.59; SEAM-09 INV-TR-45): the places [`buffer_seal_violations`] exempts may name
+/// the sealed entry points, but must not hand them on under a name the scan does not know. A re-export that escapes
+/// the place is refused when it renames `mint` (the module or the fn), `seal_record` or `set_written` (`… as x`,
+/// `mint::{self as x}`), or when it puts the fn `mint::mint` outside the module `mint` without a rename (`…mint::mint`,
+/// `mint::{mint}`, `mint::*`): its callers would write `mint::<K>`, which the scan allows for the kernel's ID minter.
+/// What escapes: from nv-stx-transport, an unrestricted `pub use` (a `pub(crate)` one stays in the owner); from the
+/// kernel's buffers module (`restricted_escapes`), any `pub` or `pub(..)` other than `pub(self)`, since a restricted
+/// re-export reaches the rest of the kernel. That also refuses `pub(super)` or `pub(in crate::resources::buffers)` in
+/// a child module of `buffers/`, which stays inside it: a safe over-refusal. A private import needs no check: rustc
+/// refuses to re-export an import more widely than its own visibility (E0364, E0365). Every leaf of a grouped or
+/// nested `use` tree counts, across lines; a tree that does not parse and names a sealed entry point is refused.
+fn buffer_reexport_violations(
+    pkg: &str,
+    rel: &str,
+    src: &str,
+    restricted_escapes: bool,
+) -> Vec<String> {
+    let code = scan_code(src);
+    let mut v = BTreeSet::new();
+    let Ok(re) = Regex::new(r"\bpub\s*(?:\(\s*([^)]*?)\s*\))?\s*use\b([^;]*);") else {
+        return vec![format!(
+            "{pkg} {rel}: the CT-WS-66 re-export pattern did not compile"
+        )];
+    };
+    for c in re.captures_iter(&code) {
+        let escapes = match c.get(1).map(|m| m.as_str()) {
+            None => true,
+            Some("self") => false,
+            Some(_) => restricted_escapes,
+        };
+        if !escapes {
+            continue;
+        }
+        let body = c.get(2).map_or("", |m| m.as_str());
+        let why = "other packages would reach it under a name the CT-WS-66 scan does not refuse (SEAM-09 INV-TR-45)";
+        let Some(leaves) = use_tree_leaves(body) else {
+            if body
+                .split(|ch: char| !(ch == '_' || ch.is_ascii_alphanumeric()))
+                .any(|w| BUFFER_SEALED_NAMES.contains(&w))
+            {
+                v.insert(format!(
+                    "{pkg} {rel} re-exports an unreadable `use` tree naming a sealed entry point: {why}"
+                ));
+            }
+            continue;
+        };
+        for (path, rename) in leaves {
+            let n = path.len();
+            let last = path.last().map_or("", String::as_str);
+            let under_mint = n >= 2 && path[n - 2] == "mint";
+            let shown = path.join("::");
+            match rename {
+                Some(r) if r != last && BUFFER_SEALED_NAMES.contains(&last) => {
+                    v.insert(format!("{pkg} {rel} re-exports `{shown}` as `{r}`: {why}"));
+                }
+                _ if under_mint && (last == "mint" || last == "*") => {
+                    v.insert(format!(
+                        "{pkg} {rel} re-exports the fn mint::mint outside the module mint (`{shown}`), so its \
+                         callers write `mint::<K>`: {why}"
+                    ));
+                }
+                _ => {}
+            }
+        }
+    }
+    v.into_iter().collect()
+}
+
+/// The leaves of a `use` tree in [`scan_code`] text (the part after `use`, before `;`): each leaf's full path and its
+/// rename. A glob leaf ends in `*`; a `self` leaf in a group is its group's path. `None` when the text is not a `use`
+/// tree (macro metavariables `$x` count as segments).
+fn use_tree_leaves(body: &str) -> Option<Vec<(Vec<String>, Option<String>)>> {
+    let mut toks: Vec<String> = Vec::new();
+    let b = body.as_bytes();
+    let mut i = 0;
+    while i < b.len() {
+        let ch = b[i];
+        if ch.is_ascii_whitespace() {
+            i += 1;
+        } else if ch == b':' && b.get(i + 1) == Some(&b':') {
+            toks.push("::".to_owned());
+            i += 2;
+        } else if matches!(ch, b'{' | b'}' | b',' | b'*') {
+            toks.push(char::from(ch).to_string());
+            i += 1;
+        } else if ch == b'$' || ch == b'_' || ch.is_ascii_alphabetic() {
+            let s = i;
+            i += 1;
+            while i < b.len() && (b[i] == b'_' || b[i].is_ascii_alphanumeric()) {
+                i += 1;
+            }
+            toks.push(body.get(s..i)?.to_owned());
+        } else {
+            return None;
+        }
+    }
+    let mut out = Vec::new();
+    let mut at = 0;
+    if toks.first().is_some_and(|t| t == "::") {
+        at = 1;
+    }
+    use_subtree(&toks, &mut at, Vec::new(), &mut out)?;
+    (at == toks.len()).then_some(out)
+}
+
+fn use_subtree(
+    toks: &[String],
+    at: &mut usize,
+    mut prefix: Vec<String>,
+    out: &mut Vec<(Vec<String>, Option<String>)>,
+) -> Option<()> {
+    let is_ident = |t: &str| t != "::" && t != "{" && t != "}" && t != "," && t != "*" && t != "as";
+    loop {
+        let t = toks.get(*at)?.as_str();
+        match t {
+            "{" => {
+                *at += 1;
+                while toks.get(*at)?.as_str() != "}" {
+                    use_subtree(toks, at, prefix.clone(), out)?;
+                    match toks.get(*at)?.as_str() {
+                        "," => *at += 1,
+                        "}" => {}
+                        _ => return None,
+                    }
+                }
+                *at += 1;
+                return Some(());
+            }
+            "*" => {
+                *at += 1;
+                prefix.push("*".to_owned());
+                out.push((prefix, None));
+                return Some(());
+            }
+            seg if is_ident(seg) => {
+                *at += 1;
+                let next = toks.get(*at).map(String::as_str);
+                if next == Some("::") {
+                    *at += 1;
+                    prefix.push(seg.to_owned());
+                    continue;
+                }
+                if !(seg == "self" && !prefix.is_empty()) {
+                    prefix.push(seg.to_owned());
+                }
+                let rename = if next == Some("as") {
+                    let r = toks.get(*at + 1)?.clone();
+                    if !is_ident(&r) {
+                        return None;
+                    }
+                    *at += 2;
+                    Some(r)
+                } else {
+                    None
+                };
+                out.push((prefix, rename));
+                return Some(());
+            }
+            _ => return None,
+        }
+    }
 }
 
 /// A `[kms-providers]` package may name only its listed `nv_stx_kms_core` modules (CT-WS-37).
@@ -7189,6 +7356,8 @@ mod tests {
             ),
             (T, "src/lib.rs", "pub use mint::mint;"),
             (T, "src/lib.rs", "pub use self::mint::{self as m};"),
+            // fail closed: a tree the reader cannot parse that names a sealed entry point
+            (T, "src/lib.rs", "pub use crate::verify::{seal_record as};"),
             (
                 T,
                 "src/lib.rs",
@@ -7237,6 +7406,7 @@ mod tests {
             (T, "src/lib.rs", "pub use buffer::TypedBuf;\npub mod mint;"),
             (T, "src/lib.rs", "pub(crate) use mint::mint as m;"),
             (T, "src/mint.rs", "pub use self::mint;"),
+            (T, "src/lib.rs", "pub use crate::buffer::{TypedBuf as};"),
             (
                 T,
                 "src/lib.rs",
