@@ -1,0 +1,145 @@
+x-nv-stx-seam = "SEAM-05"
+x-nv-stx-seam-version = "0.4"
+
+# SEAM-05 object I/O codes, domain 0x05 (SEAM-20 §3.4 fragment format; OD-ERR-02 (a); registered by SEAM-20 0.21;
+# `since` is the SEAM-05 version whose §6 table classifies them, 0.4).
+# Meanings, kinds and retry classes: the SEAM-05 §6 table, the single copy of the IO classification, which gives a
+# SEAM-20 §3.3 kind and a §3.10 RetryClass name for every live row; SEAM-20 §3.6 accepts it as written, with no
+# override row.
+# Ordinals are SEAM-05 §6 table positions (row N is ordinal N, the combined rows split in written order). Only the nine
+# codes the engine raises now or in D9-3/D9-4 are registered here. Every other live row is held: its table position
+# is its ordinal, which no other code may take, and it is registered only at that ordinal (SEAM-20 §3.6 "held rule";
+# CT-ERR-02 `ct_err_02_io_no_ordinal_reused`). So the IO domain never takes "the next free ordinal".
+# Ordinal 7 is the row SEAM-05 retired before first use, IO_PERMIT_MISMATCH: a permit that does not match is SEAM-09's
+# TR_PERMIT_MISMATCH, so the name is never registered and the ordinal is never reused.
+# `retry_allowed` is the §6 class alone. Effect is each kind's §3.3 default (SEAM-05 §6 preamble): `unknown` for
+# IO_COMMIT_AMBIGUOUS (outcome_unknown, raised with ReconcileRef::Commit, INV-ERR-13), `none` for the rest.
+# Messages never name a tenant, bucket, key, version, generation, node or address (SEAM-20 INV-ERR-05, §3.9).
+# No per-code s3 or http override: every IO mapping is its kind's default (§3.20, §3.21).
+# Names, ordinals and kinds are append-only (INV-ERR-03). `cargo xtask codegen` (generator `errors-registry`)
+# validates this file (CT-ERR-01) and emits crates/nv-stx-errors/src/generated/io.rs; never edit the generated file
+# by hand.
+
+domain = 0x05
+prefix = "IO"
+
+[[code]]
+name           = "IO_ADMISSION_REJECTED"
+ordinal        = 1
+kind           = "overloaded"
+retry          = "backoff"
+retry_allowed  = ["backoff"]
+effect         = "none"
+message_id     = "io.admission_rejected"
+message        = "The request was not admitted; nothing was staged."
+status         = "active"
+since          = "0.4"
+source         = "SEAM-05 §6 (quota, staging, buffer or worker admission refused; S3 503 SlowDown) [PROPOSED]"
+
+[[reserved]]
+ordinal = 7
+note    = "IO_PERMIT_MISMATCH, retired before first use: a permit that does not match is raised by the SEAM-09 matcher as TR_PERMIT_MISMATCH (SEAM-05 §3.9, §6; SEAM-20 §3.6)"
+
+[[code]]
+name           = "IO_PRECONDITION_FAILED"
+ordinal        = 8
+kind           = "revision_conflict"
+retry          = "no"
+retry_allowed  = ["no"]
+effect         = "none"
+message_id     = "io.precondition_failed"
+message        = "A precondition of the request did not hold; nothing was published."
+status         = "active"
+since          = "0.4"
+source         = "SEAM-05 §6, G3 (conditional head check failed; S3 412 PreconditionFailed; MVP §9 L596, L601) [PROPOSED]"
+
+[[code]]
+name           = "IO_PUBLISH_CONFLICT"
+ordinal        = 9
+kind           = "overloaded"
+retry          = "backoff"
+retry_allowed  = ["backoff"]
+effect         = "none"
+message_id     = "io.publish_conflict"
+message        = "The commit conflicted after bounded retries; nothing was published."
+status         = "active"
+since          = "0.4"
+source         = "SEAM-05 §6, §3.14 (commit conflict after PUBLISH_CONFLICT_RETRIES, never 412, INV-IO-52; S3 503 SlowDown) [PROPOSED]"
+
+[[code]]
+name           = "IO_CANDIDATE_ABANDONED"
+ordinal        = 19
+kind           = "internal"
+retry          = "client_restart"
+retry_allowed  = ["client_restart"]
+effect         = "none"
+message_id     = "io.candidate_abandoned"
+message        = "The write was abandoned before it committed; nothing was published."
+status         = "active"
+since          = "0.4"
+source         = "SEAM-05 §6 (candidate abandoned before commit; S3 500 InternalError) [PROPOSED]"
+
+[[code]]
+name           = "IO_GENERATION_EXISTS"
+ordinal        = 20
+kind           = "internal"
+retry          = "no"
+retry_allowed  = ["no"]
+effect         = "none"
+message_id     = "io.generation_exists"
+message        = "The write was refused; nothing was published."
+status         = "active"
+since          = "0.4"
+source         = "SEAM-05 §6 (a PUT's generation already names a committed version at the key; not retryable; security event; abandoned-attempt reuse is SEAM-03 OD-MD-34; S3 500 InternalError) [PROPOSED]"
+
+[[code]]
+name           = "IO_COMMIT_AMBIGUOUS"
+ordinal        = 21
+kind           = "outcome_unknown"
+retry          = "reconcile"
+retry_allowed  = ["reconcile"]
+effect         = "unknown"
+message_id     = "io.commit_ambiguous"
+message        = "The commit outcome is unknown."
+status         = "active"
+since          = "0.4"
+source         = "SEAM-05 §6, §3.25 (outcome unknown after the reconcile deadline; carries the CommitId, ReconcileRef::Commit; S3 500 InternalError, never success) [PROPOSED]"
+
+[[code]]
+name           = "IO_NOT_FOUND"
+ordinal        = 22
+kind           = "not_found"
+retry          = "no"
+retry_allowed  = ["no"]
+effect         = "none"
+message_id     = "io.not_found"
+message        = "The object, version or upload was not found."
+status         = "active"
+since          = "0.4"
+source         = "SEAM-05 §6 (no such key, version or upload; S3 NoSuchKey/NoSuchVersion/NoSuchUpload by operation) [PROPOSED]"
+
+[[code]]
+name           = "IO_INTEGRITY_FAILURE"
+ordinal        = 24
+kind           = "integrity_failure"
+retry          = "after_change"
+retry_allowed  = ["after_change"]
+effect         = "none"
+message_id     = "io.integrity_failure"
+message        = "Stored data failed its integrity check on every usable source; no bytes were released."
+status         = "active"
+since          = "0.4"
+source         = "SEAM-05 §6 (checksum or AEAD failure on all usable sources, INV-IO-12; S3 500 InternalError) [PROPOSED]"
+
+[[code]]
+name           = "IO_STREAM_TERMINATED"
+ordinal        = 26
+kind           = "transport_failure"
+retry          = "client_restart"
+retry_allowed  = ["client_restart"]
+effect         = "none"
+message_id     = "io.stream_terminated"
+message        = "The response failed after it started; the connection is closed."
+status         = "active"
+since          = "0.4"
+source         = "SEAM-05 §6 (failure after response bytes started; connection aborted, never another version spliced, INV-ERR-15) [PROPOSED]"
