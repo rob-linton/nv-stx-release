@@ -408,6 +408,11 @@ impl<K, A, E> AckReader<K, A, E> {
     ///   after `PathDown`; a later stage may even publish one. So answer a request only from its own ack, and use
     ///   `PathDown` to stop sending and report not ready, never to answer an outstanding request with a failure.
     ///
+    /// - The board reports the first stage, in pipeline order, without a live worker. So while an earlier stage
+    ///   waits out a replacement's backoff (`NoLiveWorker`), a later stage that reached its cap is hidden behind it, and
+    ///   `PathDown` can come up to one backoff late. It is never missed: once the earlier stage has a worker again, or
+    ///   reaches its own cap, the board reads the capped stage.
+    ///
     /// Cancellation safe: an ack is taken only when it is returned. Allocates nothing.
     pub async fn next(&mut self) -> Option<Result<Ack<K, A, E>, PathDown>> {
         loop {

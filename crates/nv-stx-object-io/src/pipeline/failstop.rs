@@ -16,8 +16,10 @@
 //! The wrapped future stays `Send`. The scope covers only the thread polling the wrapped future: a task that future
 //! spawns itself (inside a metadata client, say) is not fail-stop.
 //!
-//! Cost: a token boxes its guard, so a real opener allocates once per poll of the wrapped work (per object, never per
-//! byte; lane nv-stx's ruling accepts it). A zero-sized guard, the tests' recording opener, allocates nothing.
+//! Cost: a token boxes its guard, so a real opener allocates once for the call and once per poll of the wrapped work.
+//! One object's publication may be polled several times, but never once per byte (lane nv-stx's ruling accepts this).
+//! A zero-sized guard, as in the tests' openers, allocates nothing. If the work is dropped unfinished (cancelled), its
+//! `Drop` runs outside the scope.
 
 use std::any::Any;
 use std::future::Future;
