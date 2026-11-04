@@ -1504,7 +1504,9 @@ const STD_EXPR_MACROS: &[&str] = &[
 ];
 
 /// The function names the seal scans guard (SEAM-01 0.53, MED-1): `TypedId::generate` and `ids::mint` (CT-WS-65) and
-/// the constructors of [`KERNEL_ONLY_CONSTRUCTORS`] (CT-DM-12) and [`DEV_ONLY_CONSTRUCTORS`] (`for_test`).
+/// the constructors of [`KERNEL_ONLY_CONSTRUCTORS`] (CT-DM-12) and [`DEV_ONLY_CONSTRUCTORS`] (each row's third
+/// column since 0.49: `for_test`, `BedCa`'s `new`); `ct_ws_65_token_pasted_paths_cover_the_constructor_seals` fails
+/// when a row names a constructor missing here.
 const SEALED_FNS: &[&str] = &[
     "generate",
     "mint",
@@ -1524,7 +1526,7 @@ fn sealed_type_names() -> Vec<&'static str> {
     let mut v: Vec<&'static str> = KERNEL_ONLY_CONSTRUCTORS
         .iter()
         .map(|(t, _)| *t)
-        .chain(DEV_ONLY_CONSTRUCTORS.iter().map(|(_, t)| *t))
+        .chain(DEV_ONLY_CONSTRUCTORS.iter().map(|(_, t, _)| *t))
         .collect();
     v.sort_unstable();
     v.dedup();
@@ -5396,12 +5398,32 @@ mod tests {
                 "macro_rules! g { ($t:ident $s:tt) => { $t $s for_test(o) } }",
                 "right before `for_test`",
             ),
+            // #583's triple-shaped `DEV_ONLY_CONSTRUCTORS` (SEAM-01 0.49): `BedCa`'s constructor is `new`
+            (
+                "let c = p!(nv_stx_identity BedCa new; d);",
+                "passes `BedCa` into the macro `p!`",
+            ),
+            (
+                "macro_rules! g { ($s:tt $f:ident) => { BedCa $s $f(d) } }",
+                "right after `BedCa`",
+            ),
         ] {
             let e = paste(src);
             assert!(
                 e.iter().any(|x| x.contains(needle)),
                 "no `{needle}` for {src}: {e:#?}"
             );
+        }
+        // every sealed constructor of both tables is a guarded name, and every sealed type a guarded qualifier, so a new
+        // `DEV_ONLY_CONSTRUCTORS` row cannot escape the paste rule by its constructor's name
+        let types = sealed_type_names();
+        for (_, ty, ctor) in DEV_ONLY_CONSTRUCTORS {
+            assert!(SEALED_FNS.contains(ctor), "{ty}::{ctor} not in SEALED_FNS");
+            assert!(types.contains(ty), "{ty} not a sealed type name");
+        }
+        for (ty, ctor) in KERNEL_ONLY_CONSTRUCTORS {
+            assert!(types.contains(ty), "{ty} not a sealed type name");
+            assert!(SEALED_FNS.contains(ctor), "{ty}::{ctor} not in SEALED_FNS");
         }
         for src in [
             "let v = json!({ \"a\": Foo::new(), \"b\": Bar::new(1) });",
