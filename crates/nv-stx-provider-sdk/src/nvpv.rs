@@ -7,6 +7,7 @@
 //! time with bodies of at most the negotiated `max_body`.
 
 use std::io;
+use std::os::unix::fs::MetadataExt;
 use std::os::unix::net::UnixStream;
 
 use nv_stx_extension_api::provider_channel::frame::{self, FrameType};
@@ -47,6 +48,21 @@ pub enum ServeError {
     Protocol(String),
     /// The stream failed.
     Io(io::Error),
+    /// The host's account cannot be checked safely: this process is not in the initial pid namespace, or that cannot
+    /// be established. `SO_PEERCRED` is never called then (SEAM-16 0.23 §3.19.5, INV-EXT-85); nothing was sent, so
+    /// the host sees end of file.
+    PidNamespace(String),
+}
+
+/// The nsfs inode of the initial pid namespace: the kernel's `PROC_PID_INIT_INO`, UAPI `linux/nsfs.h`
+/// `PID_NS_INIT_INO` (`0xEFFFFFFC`, 4026531836).
+pub const PID_NS_INIT_INO: u64 = 0xEFFF_FFFC;
+
+/// Whether `ns_inode`, the inode of `/proc/self/ns/pid`, is the initial pid namespace's.
+pub fn pid_ns_is_initial(ns_inode: u64) -> bool {
+    // STUB (red stage): accepts every inode; the next commit compares with PID_NS_INIT_INO
+    let _ = ns_inode;
+    true
 }
 
 /// A handler's answer: the family body, or a registered SEAM-20 code name.
@@ -75,16 +91,33 @@ fn protocol(stream: &mut UnixStream, why: &str) -> ServeError {
 
 /// Serves one host session on `stream`.
 ///
-/// `host_uid` is the account the host must run as (`None` skips the check; production always sets it).
+/// `host_uid` is the account the host must run as (`None` skips the check; production always sets it). The check
+/// reads `SO_PEERCRED`, which is safe only in the initial pid namespace, so with `host_uid` set `serve` first reads
+/// the inode of `/proc/self/ns/pid` and refuses with [`ServeError::PidNamespace`] unless it is [`PID_NS_INIT_INO`].
 /// `handler(family, method, body)` answers each dispatch with a body or a registered code name; it is called only
 /// for a family the host accepted.
 pub fn serve(
     stream: &mut UnixStream,
     hello: &ProviderHello,
     host_uid: Option<u32>,
+    handler: impl FnMut(u16, u16, &[u8]) -> HandlerResult,
+) -> Result<ServeEnd, ServeError> {
+    serve_with_ns(stream, hello, host_uid, handler, || {
+        std::fs::metadata("/proc/self/ns/pid").map(|m| m.ino())
+    })
+}
+
+/// [`serve`] with the pid-namespace probe injected (the real one reads the inode of `/proc/self/ns/pid`).
+fn serve_with_ns(
+    stream: &mut UnixStream,
+    hello: &ProviderHello,
+    host_uid: Option<u32>,
     mut handler: impl FnMut(u16, u16, &[u8]) -> HandlerResult,
+    ns_probe: impl FnOnce() -> io::Result<u64>,
 ) -> Result<ServeEnd, ServeError> {
     if let Some(uid) = host_uid {
+        // STUB (red stage): the probe is not consulted; the next commit adds the guard
+        let _ = ns_probe;
         let cred = rustix::net::sockopt::socket_peercred(&*stream)
             .map_err(|e| ServeError::Io(e.into()))?;
         if cred.uid.as_raw() != uid {
@@ -203,5 +236,147 @@ pub fn serve(
         }
         write_frame(stream, FrameType::DispatchResult, 0, hdr.stream_id, &result)
             .map_err(ServeError::Io)?;
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    //! CT-EXT-98 (SEAM-16 0.23 §3.19.5, INV-EXT-85): `serve` reads `SO_PEERCRED` only in the initial pid namespace.
+    use std::io::Read;
+    use std::thread;
+    use std::time::Duration;
+
+    use nv_stx_extension_api::provider_channel::host::{
+        FamilyRef, HostSession, ProviderExpectation, Timeouts,
+    };
+
+    use super::*;
+
+    const DIGEST: [u8; 32] = [7; 32];
+    const FAMILY: &str = "nv-stx.test.echo.v1";
+    /// A child pid namespace's nsfs inode, of the kind `lsns -t pid` lists for a container.
+    const CHILD_NS: u64 = 4_026_532_500;
+
+    fn hello() -> ProviderHello {
+        ProviderHello {
+            release_digest: DIGEST,
+            families: vec![(FAMILY.into(), 1, 0)],
+            service_identity_ref: "svc:test".into(),
+        }
+    }
+
+    fn echo(_f: u16, _m: u16, body: &[u8]) -> HandlerResult {
+        Ok(body.to_vec())
+    }
+
+    fn euid() -> u32 {
+        rustix::process::geteuid().as_raw()
+    }
+
+    /// The host half on `stream`: the handshake, then `SHUTDOWN`; returns whether the handshake completed.
+    fn host(stream: UnixStream) -> thread::JoinHandle<bool> {
+        thread::spawn(move || {
+            let expect = ProviderExpectation {
+                admitted_digest: DIGEST,
+                families: vec![FamilyRef {
+                    id: FAMILY.into(),
+                    major: 1,
+                }],
+                peer_uid: None,
+            };
+            match HostSession::handshake(stream, &expect, Timeouts::default()) {
+                Ok(s) => {
+                    let _ = s.shutdown(Duration::from_secs(5));
+                    true
+                }
+                Err(_) => false,
+            }
+        })
+    }
+
+    /// Serves `a` with the injected probe; returns the result and every byte `serve` wrote to the peer.
+    fn serve_probe(
+        host_uid: Option<u32>,
+        probe: impl FnOnce() -> io::Result<u64>,
+    ) -> (Result<ServeEnd, ServeError>, Vec<u8>) {
+        let (mut a, mut b) = UnixStream::pair().unwrap();
+        let r = serve_with_ns(&mut a, &hello(), host_uid, echo, probe);
+        drop(a);
+        let mut written = Vec::new();
+        b.read_to_end(&mut written).unwrap();
+        (r, written)
+    }
+
+    #[test]
+    fn ct_ext_98_only_the_initial_pid_namespace_inode_passes() {
+        // the constant is the documented decimal value (`stat -L -c %i /proc/self/ns/pid` on a host)
+        assert_eq!(PID_NS_INIT_INO, 4_026_531_836);
+        assert!(pid_ns_is_initial(0xEFFF_FFFC));
+        for deny in [0xEFFF_FFFB, 0xEFFF_FFFD, 0, CHILD_NS, u64::MAX] {
+            assert!(!pid_ns_is_initial(deny), "{deny:#x}");
+        }
+    }
+
+    /// DENY: outside the initial namespace, and when the probe fails, `serve` refuses with `PidNamespace` before
+    /// `SO_PEERCRED`. The expected uid is wrong on purpose: had the credentials been read first, the result would be
+    /// `WrongHost`. Nothing is written. Paired positive: the same call in the initial namespace reaches the uid check.
+    #[test]
+    fn ct_ext_98_serve_refuses_before_peercred_outside_the_initial_namespace() {
+        let wrong = Some(euid().wrapping_add(1));
+        let (r, written) = serve_probe(wrong, || Ok(CHILD_NS));
+        assert!(matches!(r, Err(ServeError::PidNamespace(_))), "{r:?}");
+        assert!(written.is_empty(), "serve wrote {} bytes", written.len());
+        let (r, written) = serve_probe(wrong, || Err(io::ErrorKind::PermissionDenied.into()));
+        assert!(matches!(r, Err(ServeError::PidNamespace(_))), "{r:?}");
+        assert!(written.is_empty(), "serve wrote {} bytes", written.len());
+        // paired: the initial namespace reads the credentials, and the wrong uid is then refused as WrongHost
+        let (r, written) = serve_probe(wrong, || Ok(PID_NS_INIT_INO));
+        assert!(matches!(r, Err(ServeError::WrongHost(_))), "{r:?}");
+        assert!(written.is_empty());
+    }
+
+    /// PRESERVE (injected): in the initial namespace, the right uid completes the handshake and the session ends on
+    /// `SHUTDOWN`. `host_uid: None` never consults the probe.
+    #[test]
+    fn ct_ext_98_serve_in_the_initial_namespace_completes_the_handshake() {
+        let (mut a, b) = UnixStream::pair().unwrap();
+        let h = host(b);
+        let r = serve_with_ns(&mut a, &hello(), Some(euid()), echo, || Ok(PID_NS_INIT_INO));
+        drop(a);
+        assert!(matches!(r, Ok(ServeEnd::Shutdown)), "{r:?}");
+        assert!(h.join().unwrap());
+        let (mut a, b) = UnixStream::pair().unwrap();
+        let h = host(b);
+        let r = serve_with_ns(&mut a, &hello(), None, echo, || -> io::Result<u64> {
+            panic!("the probe ran without a host uid")
+        });
+        drop(a);
+        assert!(matches!(r, Ok(ServeEnd::Shutdown)), "{r:?}");
+        assert!(h.join().unwrap());
+    }
+
+    /// PRESERVE (real probe): `serve` itself, in the namespace this test runs in. In the initial namespace the
+    /// right uid completes the handshake. On a builder in a child namespace that half is NO DATA, never a pass, and
+    /// the test checks the DENY side instead: the real probe refuses.
+    #[test]
+    #[allow(clippy::print_stderr)] // reports the namespace and the NO DATA case in the run log
+    fn ct_ext_98_real_probe() {
+        let ino = std::fs::metadata("/proc/self/ns/pid").unwrap().ino();
+        let initial = ino == PID_NS_INIT_INO;
+        eprintln!("CT-EXT-98 real probe: /proc/self/ns/pid inode {ino} initial={initial}");
+        let (mut a, b) = UnixStream::pair().unwrap();
+        let h = host(b);
+        let r = serve(&mut a, &hello(), Some(euid()), echo);
+        drop(a);
+        let completed = h.join().unwrap();
+        if initial {
+            assert!(matches!(r, Ok(ServeEnd::Shutdown)), "{r:?}");
+            assert!(completed);
+            eprintln!("CT-EXT-98 real-probe PRESERVE: PASS");
+        } else {
+            assert!(matches!(r, Err(ServeError::PidNamespace(_))), "{r:?}");
+            assert!(!completed);
+            eprintln!("CT-EXT-98 real-probe PRESERVE: NO DATA (not the initial pid namespace)");
+        }
     }
 }
