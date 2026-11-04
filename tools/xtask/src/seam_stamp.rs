@@ -4061,7 +4061,10 @@ mod tests {
     }
 
     /// Every fragment file of the scratch tree whose row (its one line) is not a row of its seam's Changelog block, as
-    /// a repository path. Reads the directory and the documents directly, never `plan`.
+    /// a repository path. Reads the directory and the documents directly, never `plan`, so it is independent of
+    /// `plan`'s pending selection. It is not independent of block parsing: it shares `find_block`, `CHANGELOG_DIR` and
+    /// the catalogue with `plan`, so a `find_block` defect that dropped a row would be reported the same by both; the
+    /// test's later idempotence and stamped-view asserts partly cover that.
     fn unapplied_fragments(s: &Scratch, cat: &Catalogue) -> BTreeSet<String> {
         let mut out = BTreeSet::new();
         for e in &cat.seam {
