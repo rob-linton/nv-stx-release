@@ -878,7 +878,9 @@ pub fn ip_window_errors(unit: &str, w: &IpWindow) -> Vec<String> {
     let mut errors = Vec::new();
     for (side, sample) in [("start", &w.start), ("end", &w.end)] {
         if matches!(sample, IpSample::Read { invocation_id, .. } if invocation_id.is_empty()) {
-            errors.push(format!("ip_accounting {unit}: {side} reading has an empty invocation_id"));
+            errors.push(format!(
+                "ip_accounting {unit}: {side} reading has an empty invocation_id"
+            ));
         }
     }
     let derived = ip_window(w.start.clone(), w.end.clone()).delta;
