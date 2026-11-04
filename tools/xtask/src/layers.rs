@@ -1380,8 +1380,11 @@ fn in_ranges(code: u32, ranges: &[String]) -> bool {
 /// ways a name scan loses a type. Unlike [`renames`], `as` outside a `use` (a qualified path `<Name as Tr>`, a cast)
 /// is not a rename (SEAM-01 0.53).
 fn renames_by_use_or_type(code: &str, name: &str) -> bool {
-    let in_use =
-        Regex::new(&format!(r"\buse\b[^;]*\b{name}\s+as\b")).is_ok_and(|re| re.is_match(code));
+    // SEAM-01 INV-WS-40: (0.62, plan §8.2) also `use …::Name::{self as X}`
+    let in_use = Regex::new(&format!(
+        r"\buse\b[^;]*\b{name}(?:\s+as\b|\s*::\s*\{{[^}}]*\bself\s+as\b)"
+    ))
+    .is_ok_and(|re| re.is_match(code));
     // SEAM-01 INV-WS-40: (0.62, /check-security MED-2 on #614) the alias half reads every alias with its brackets
     in_use || aliases_name(code, name)
 }
@@ -1962,13 +1965,17 @@ struct TypeAlias {
     rhs_read: (usize, usize),
 }
 
+/// An identifier as rustc lexes it, for the readers that must not lose a binding (SEAM-01 0.62, /check-security MED-1
+/// on 543cdfe1): ASCII letters, digits and `_`, and any non-ASCII character (wider than XID, fail closed).
+const IDENT: &str = r"[A-Za-z_\x{80}-\x{10FFFF}][A-Za-z0-9_\x{80}-\x{10FFFF}]*";
+
 /// Every [`TypeAlias`] of `code`. SEAM-01 0.62 (plan §8, U2): the name may be a macro metavariable (`type $n`) or a
-/// token-pasted name (`type [<X>]`); such an alias is read like any other, so its right-hand side is checked.
+/// token-pasted name (`type [<X>]`); such an alias is read like any other, so its right-hand side is checked. A name may
+/// start with or hold a non-ASCII character (`type Ä = …;`, /check-security MED-1 on 543cdfe1): rustc accepts such
+/// identifiers and the workspace does not lint them.
 fn type_aliases(code: &str) -> Vec<TypeAlias> {
     let b = code.as_bytes();
-    let Ok(kw) =
-        Regex::new(r"\btype\s+(\$\s*[A-Za-z_][A-Za-z0-9_]*|\[<[^\]]*>\]|[A-Za-z_][A-Za-z0-9_]*)")
-    else {
+    let Ok(kw) = Regex::new(&format!(r"\btype\s+(\$\s*{IDENT}|\[<[^\]]*>\]|{IDENT})")) else {
         return Vec::new();
     };
     let mut out = Vec::new();
@@ -2060,7 +2067,10 @@ fn type_aliases(code: &str) -> Vec<TypeAlias> {
 fn aliases_name(code: &str, name: &str) -> bool {
     let word = Regex::new(&format!(r"\b{}\b", regex::escape(name))).ok();
     type_aliases(code).iter().any(|a| {
-        let item = code.get(a.after_name..a.rhs_read.1).unwrap_or_default();
+        // fail closed (/check-security LOW-1 on 543cdfe1): a span the reader cannot cut is a rename
+        let Some(item) = code.get(a.after_name..a.rhs_read.1) else {
+            return true;
+        };
         item.contains("[<")
             || a.path.as_ref().is_some_and(|p| p.iter().any(|s| s == name))
             // fail closed: a name the regex cannot take counts as mentioned
@@ -2444,8 +2454,9 @@ fn token_paste_sites(code: &str, kinds: &KindNames) -> Vec<(usize, String)> {
         .chain(sealed.iter().copied())
         .collect::<Vec<_>>()
         .join("|");
+    // SEAM-01 INV-WS-40: (0.62, /check-security MED-1 on 543cdfe1) a macro named with a non-ASCII identifier is read too
     if let (Ok(inv), Ok(word)) = (
-        Regex::new(r"\b([A-Za-z_][A-Za-z0-9_]*)\s*!\s*[(\[{]"),
+        Regex::new(&format!(r"\b({IDENT})\s*!\s*[(\[{{]")),
         Regex::new(&format!(r"\b(?:{in_args})\b")),
     ) {
         for c in inv.captures_iter(code) {
@@ -2703,7 +2714,7 @@ fn macro_body_sealed_names(code: &str, pkg: &str) -> Vec<(usize, String)> {
         return out;
     }
     let (Ok(def), Ok(word)) = (
-        Regex::new(r"\bmacro_rules\s*!\s*[A-Za-z_][A-Za-z0-9_]*\s*[(\[{]"),
+        Regex::new(&format!(r"\bmacro_rules\s*!\s*{IDENT}\s*[(\[{{]")),
         Regex::new(&format!(r"\b(?:{})\b", names.join("|"))),
     ) else {
         // fail closed: no reader, no pass
@@ -3974,7 +3985,57 @@ pub fn dev_only_constructor_violations(
             }
         }
     }
+    // SEAM-01 INV-WS-40: (0.62, plan §8.2, /check-your-plan HIGH-1 and MED-1 on 543cdfe1) a distinctive dev-only
+    // constructor name (every one but `new`) is refused on any receiver in product code: the type of `<(Ty)>::ctor`,
+    // `<<I as IntoIterator>::Item>::ctor` or `T::Item::ctor` is not text the scan reads, the name is
+    v.extend(dev_only_name_sites(pkg, rel, &code, &spans, test_only_file));
     v
+}
+
+/// SEAM-01 0.62 (plan §8.2): every `::ctor` or `.ctor` of `code` (already [`scan_code`] text) in product code, for each
+/// distinctive constructor name of [`DEV_ONLY_CONSTRUCTORS`] (every one but `new`), whatever the receiver, in a package
+/// that owns no row with that name. Product code is any file that is not a dev target, not a test-only file and not
+/// inside a `#[cfg(test)]` span; there no package may call a dev-only constructor, so no receiver needs reading. In
+/// test code the type-named routes of [`dev_only_constructor_violations`] still apply.
+fn dev_only_name_sites(
+    pkg: &str,
+    rel: &str,
+    code: &str,
+    spans: &[(usize, usize)],
+    test_only_file: bool,
+) -> Vec<String> {
+    if is_dev_target(rel) || test_only_file {
+        return Vec::new();
+    }
+    let owner_of = |s: &str| s.split_once('/').map_or(s, |(o, _)| o).to_owned();
+    let names: BTreeSet<&str> = DEV_ONLY_CONSTRUCTORS
+        .iter()
+        .map(|(_, _, c)| *c)
+        .filter(|c| *c != "new")
+        .collect();
+    let mut out = Vec::new();
+    for ctor in names {
+        if DEV_ONLY_CONSTRUCTORS
+            .iter()
+            .any(|(s, _, c)| *c == ctor && owner_of(s) == pkg)
+        {
+            continue;
+        }
+        let Ok(re) = Regex::new(&format!(r"(?:::|\.)\s*{ctor}\b")) else {
+            out.push(format!("{pkg} has a `{ctor}` route the scan cannot read"));
+            continue;
+        };
+        if re
+            .find_iter(code)
+            .any(|m| !spans.iter().any(|&(s, e)| s <= m.start() && m.start() <= e))
+        {
+            out.push(format!(
+                "{pkg} calls `{ctor}` in product code: a [mint.dev-only] constructor name, refused on any receiver, since \
+                 the scan cannot always read the type (`<(Ty)>::{ctor}`, `<<I as IntoIterator>::Item>::{ctor}`)"
+            ));
+        }
+    }
+    out
 }
 
 /// The byte offsets in `code` (stripped of comments and literals) of every route to the associated function `ctor` of
@@ -3985,11 +4046,17 @@ pub fn dev_only_constructor_violations(
 fn sealed_ctor_sites(code: &str, ty: &str, ctor: &str) -> Vec<(usize, &'static str)> {
     // the constructor's name, or a macro metavariable or repetition standing in for it (`Ty::$c`, #463 review F4)
     let name = format!(r"(?:{ctor}\b|\$\s*[A-Za-z_(])");
+    // SEAM-01 INV-WS-40: (0.62, plan §8.2, /check-your-plan HIGH-1 on 543cdfe1) a turbofish on the type
+    // (`Ty::<>::ctor`), and a qualified path with parentheses or a leading `::` (`<(path::Ty)>::ctor`,
+    // `<::path::Ty>::ctor`)
     let forms = [
-        ("a path", format!(r"\b{ty}\s*::\s*{name}")),
+        (
+            "a path",
+            format!(r"\b{ty}\s*(?:::\s*<[^<>]*>\s*)?::\s*{name}"),
+        ),
         (
             "a qualified path",
-            format!(r"<\s*(?:[A-Za-z0-9_]+\s*::\s*)*{ty}\b[^<>]*>\s*::\s*{name}"),
+            format!(r"<[\s(]*(?:::\s*)?(?:{IDENT}\s*::\s*)*{ty}\b[^<>]*>\s*::\s*{name}"),
         ),
     ];
     let mut out = Vec::new();
@@ -4050,7 +4117,11 @@ fn scan_code(src: &str) -> String {
 /// Whether `code` renames `ty` (`Ty as X`, `type X = Ty`): a renamed path escapes a name scan.
 fn renames(code: &str, ty: &str) -> bool {
     // SEAM-01 INV-WS-40: (0.62, /check-security MED-2 on #614) aliases are read with their brackets ([`type_aliases`])
-    Regex::new(&format!(r"\b{ty}\s+as\b")).is_ok_and(|re| re.is_match(code))
+    // SEAM-01 INV-WS-40: (0.62, plan §8.2) also `use …::Ty::{self as X}`
+    Regex::new(&format!(
+        r"\b{ty}(?:\s+as\b|\s*::\s*\{{[^}}]*\bself\s+as\b)"
+    ))
+    .is_ok_and(|re| re.is_match(code))
         || aliases_name(code, ty)
 }
 
@@ -8730,6 +8801,104 @@ mod tests {
         // PRESERVE (/check-your-plan LOW-2): a word, never a substring, on a right-hand side that is no path
         assert!(!renames_by_use_or_type("type X = (LbFixture, u8);", "Lb"));
         assert!(renames_by_use_or_type("type X = (Lb, u8);", "Lb"));
+        // DENY (/check-security MED-1 on 543cdfe1): non-ASCII names, which rustc accepts: an alias, a macro_rules!
+        // definition and a macro invocation named `Ä`
+        let e = dev(
+            "nv-stx-storage",
+            "type Ä = nv_stx_metadata::MetadataScope;\nfn f() { let _ = Ä::for_test(p); }\n",
+        );
+        assert!(
+            e.iter().any(|x| x.contains("renames MetadataScope")),
+            "{e:#?}"
+        );
+        assert!(renames("type Ä = RequestContext;", "RequestContext"));
+        for (src, needle) in [
+            (
+                "macro_rules! Ä { () => { nv_stx_metadata::MetadataScope } }\ntype X = Ä!();\n",
+                "names `MetadataScope` inside a macro_rules! body",
+            ),
+            (
+                "macro_rules! Ä { ($t:ty) => { type X = $t; } }\nÄ!(nv_stx_metadata::MetadataScope);\n",
+                "passes `MetadataScope` into the macro `Ä!`",
+            ),
+        ] {
+            let e = paste("nv-stx-storage", src);
+            assert!(e.iter().any(|x| x.contains(needle)), "{src}: {e:#?}");
+        }
+        // PRESERVE: a non-ASCII alias of a local type
+        assert!(!renames("type Ä = Local;", "RequestContext"));
+        // DENY (plan §8.2, /check-your-plan HIGH-1 and MED-1 on 543cdfe1): call spellings that name the type the
+        // patterns did not match (a leading `::` or parentheses in a qualified path, a turbofish on the type), and
+        // associated-type routes, through the typed patterns and the dev-only name rule
+        for src in [
+            "fn f() { let _ = <::nv_stx_metadata::MetadataScope>::for_test(p); }\n",
+            "fn f() { let _ = <(nv_stx_metadata::MetadataScope)>::for_test(p); }\n",
+            "fn f() { let _ = nv_stx_metadata::MetadataScope::<>::for_test(p); }\n",
+            "fn f() { let _ = <<Option<nv_stx_metadata::MetadataScope> as IntoIterator>::Item>::for_test(p); }\n",
+            "fn f<T: IntoIterator<Item = nv_stx_metadata::MetadataScope>>() { let _ = <T::Item>::for_test(p); }\n",
+            "fn f(s: S) { let _ = s.for_test(); }\n",
+        ] {
+            let e = dev("nv-stx-storage", src);
+            assert!(!e.is_empty(), "{src}");
+        }
+        for src in [
+            "fn f() { let _ = <::nv_stx_metadata::MetadataScope>::for_test(p); }\n",
+            "fn f() { let _ = <(nv_stx_metadata::MetadataScope)>::for_test(p); }\n",
+            "fn f() { let _ = nv_stx_metadata::MetadataScope::<>::for_test(p); }\n",
+        ] {
+            assert!(
+                sealed_ctor_sites(&scan_code(src), "MetadataScope", "for_test").len() == 1,
+                "{src}"
+            );
+        }
+        for src in [
+            "fn f(p: P) { let _ = <::nv_stx_types::context::RequestContext>::mint(p); }\n",
+            "fn f(p: P) { let _ = <(RequestContext)>::mint(p); }\n",
+            "fn f(p: P) { let _ = RequestContext::<>::mint(p); }\n",
+        ] {
+            let e = kernel_only_constructor_violations("nv-stx-lb", src);
+            assert!(
+                e.iter().any(|x| x.contains("calls RequestContext::mint")),
+                "{src}: {e:#?}"
+            );
+        }
+        // DENY (plan §8.2, /check-your-plan LOW-3 on 543cdfe1): `use …::Ty::{self as X}`
+        assert!(renames(
+            "use nv_stx_metadata::MetadataScope::{self as M};",
+            "MetadataScope"
+        ));
+        assert!(renames_by_use_or_type(
+            "use nv_stx_kernel::ids::Lb::{self as M};",
+            "Lb"
+        ));
+        // PRESERVE: the name rule does not reach test code, a grantee's test keeps its typed allowance, and an owner's
+        // product code is not refused by name; a `fn for_test` definition is no call; `Lbas` is not `Lb as`
+        assert!(
+            dev(
+                "nv-stx-storage",
+                "#[cfg(test)]\nmod t { fn f() { let _ = <(nv_stx_cp_019_tikv_metadata::LbAdapterFixture)>::for_test(p); } }\n"
+            )
+            .is_empty()
+        );
+        assert!(
+            dev_only_constructor_violations(
+                "nv-stx-storage",
+                "tests/t.rs",
+                "fn f(s: S) { let _ = s.for_test(); }\n",
+                false,
+                &l
+            )
+            .is_empty()
+        );
+        assert!(
+            dev(
+                "nv-stx-metadata",
+                "fn g() { let _ = MetadataScope::for_test(p); }\n"
+            )
+            .is_empty()
+        );
+        assert!(dev("nv-stx-storage", "fn for_test() {}\n").is_empty());
+        assert!(!renames_by_use_or_type("use x::{Lbas};", "Lb"));
     }
 
     /// CT-WS-65, /check-security MED-2 x6p on #614 (SEAM-01 0.53, plan §17.2 T4): the `mod x;` children of a file
