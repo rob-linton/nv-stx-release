@@ -192,7 +192,8 @@ pub enum SessionEvent {
 /// The principal's current standing, read at every use and refresh (ADMIN §3.1 L118).
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub struct PrincipalStanding {
-    /// The principal's credential generation (bumped on reset and revocation).
+    /// The principal's credential generation, bumped on reset, revocation and (SEAM-14 0.15 §3.7, from WP-D0-05 S4) a
+    /// credential disable, so that a session minted before any of them is refused at its next use.
     pub credential_generation: CredentialGeneration,
     /// The principal's role/policy generation (bumped on a privilege change).
     pub policy_generation: u64,
