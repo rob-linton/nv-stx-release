@@ -57,7 +57,9 @@ else
 fi
 
 # 3. glibc ceiling
-top=$(objdump -T "$so" | grep -oE 'GLIBC_[0-9]+(\.[0-9]+)+' | sed 's/GLIBC_//' | sort -V | tail -1)
+# With no GLIBC_ symbol, grep exits 1 and pipefail would abort the script here under set -e, before the FAIL line
+# below and the summary (#660 review). An empty capture reaches the `-z` check instead.
+top=$(objdump -T "$so" | grep -oE 'GLIBC_[0-9]+(\.[0-9]+)+' | sed 's/GLIBC_//' | sort -V | tail -1) || top=""
 if [ "$max_glibc" = "none" ]; then
   echo "SKIP glibc ceiling (not the aarch64 builder; highest required here: GLIBC_${top:-none})"
 elif [ -z "$top" ]; then

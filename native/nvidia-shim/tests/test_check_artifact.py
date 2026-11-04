@@ -1,4 +1,5 @@
-"""check_artifact.sh and the capability_probe_null ctest command: no `writer | grep -q` race under pipefail (#635).
+"""check_artifact.sh and the capability_probe_null ctest command: no `writer | grep -q` race under pipefail (#635),
+and no silent abort at the glibc capture when a library has no GLIBC_ symbol (#660 review).
 
 Hermetic: the tools the script runs (nm, readelf, objdump, the capability probe) are stubs on an explicit PATH, each
 printing its matching line followed by more than 1 MiB of filler, so that a reader exiting at the first match leaves
@@ -31,6 +32,10 @@ OLD_CHECK_ARTIFACT = [
     ("if grep -qE '\\(FLAGS\\).*BIND_NOW|\\(FLAGS_1\\).*NOW' <<<\"$dynamic\"; then",
      "if readelf -dW \"$so\" | grep -qE '\\(FLAGS\\).*BIND_NOW|\\(FLAGS_1\\).*NOW'; then"),
 ]
+
+
+# (fixed text, pre-fix text) for L60's glibc capture (#660 review); kept apart so the old_script above is unchanged.
+OLD_GLIBC_TOP = [('| sort -V | tail -1) || top=""', '| sort -V | tail -1)')]
 
 
 def reverse(text: str, pairs) -> str:
@@ -66,7 +71,7 @@ class Bed:
     """A temporary directory with tool stubs and a dummy library file."""
 
     def __init__(self, td: Path, needed, *, build_id=True, relro=True, bind_now=True, big_needed=False,
-                 filler=True):
+                 filler=True, objdump_out="printf '0000 DF *UND* 0 GLIBC_2.17 memcpy\\n'", extra_export=False):
         self.td = td
         self.bindir = td / "bin"
         self.bindir.mkdir()
@@ -87,12 +92,15 @@ class Bed:
             "-lW": (f"printf '  GNU_RELRO      0x000000 0x0 0x0 0x0 0x0 R   0x1\\n'{tail}" if relro
                     else f"printf '  LOAD 0x0\\n'{tail}"),
         })
-        write_stub(self.bindir, "nm", {"-D": "printf 'nvstx_shim_query_api T 0000000000001000 0000000000000010\\n'"})
-        write_stub(self.bindir, "objdump", {"-T": "printf '0000 DF *UND* 0 GLIBC_2.17 memcpy\\n'"})
+        exports = "nvstx_shim_query_api T 0000000000001000 0000000000000010\\n"
+        if extra_export:  # qualify.sh F3's libtwo.so: a second export
+            exports += "nvstx_extra_export T 0000000000002000 0000000000000010\\n"
+        write_stub(self.bindir, "nm", {"-D": f"printf '{exports}'"})
+        write_stub(self.bindir, "objdump", {"-T": objdump_out})
 
-    def run(self, script: Path, *args) -> subprocess.CompletedProcess:
+    def run(self, script: Path, *args, max_glibc="none") -> subprocess.CompletedProcess:
         env = {"PATH": f"{self.bindir}:{SYS_PATH}", "STUB_MARKER": str(self.marker), "LC_ALL": "C"}
-        return subprocess.run(["bash", str(script), str(self.so), "none", *args], capture_output=True, text=True,
+        return subprocess.run(["bash", str(script), str(self.so), max_glibc, *args], capture_output=True, text=True,
                               env=env, timeout=120)
 
 
@@ -187,9 +195,75 @@ class CheckArtifactTests(unittest.TestCase):
         self.assertEqual(r.returncode, 1)
         self.assertIn("FAIL NEEDED lacks DOCA sonames: libdoca_dma.so.2", r.stdout)
 
+    def assert_objdump_ran(self, bed: Bed, r):
+        # Harness health: the objdump stub (not the real objdump, which errors on the fake ELF) answered -T.
+        self.assert_ran(bed, r)
+        self.assertIn("objdump -T", bed.marker.read_text(), r.stdout + r.stderr)
+
+    def test_no_glibc_symbol_reports_and_fails_closed(self):
+        # #660 review (nv-stx8): with no GLIBC_ symbol, grep exits 1 inside L60's pipeline, and under pipefail the
+        # assignment aborted the script before its FAIL line and summary. The stub exits 0, so the case is grep
+        # finding nothing, never a failing objdump.
+        no_glibc = "printf '0000 w D *UND* 0 __gmon_start__\\n'"
+        b = self.bed("noglibc", ["libc.so.6"], objdump_out=no_glibc)
+        r = b.run(SCRIPT, max_glibc="2.35")
+        self.assert_objdump_ran(b, r)
+        self.assertEqual(r.returncode, 1, r.stdout + r.stderr)
+        self.assertIn("FAIL glibc: no GLIBC_ version read", r.stdout)
+        self.assertIn("checks=", r.stdout)  # the script reached its end
+
+        b = self.bed("noglibc-none", ["libc.so.6"], objdump_out=no_glibc)
+        r = b.run(SCRIPT)
+        self.assert_objdump_ran(b, r)
+        self.assertEqual(r.returncode, 0, r.stdout + r.stderr)
+        self.assertIn("SKIP glibc ceiling (not the aarch64 builder; highest required here: GLIBC_none)", r.stdout)
+        self.assertIn("PASS GNU build-id present", r.stdout)
+        self.assertIn("checks=6 failed=0", r.stdout)
+
+        # Paired positive and deny halves of the ceiling itself.
+        b = self.bed("glibc-ok", ["libc.so.6"])
+        r = b.run(SCRIPT, max_glibc="2.35")
+        self.assert_objdump_ran(b, r)
+        self.assertEqual(r.returncode, 0, r.stdout + r.stderr)
+        self.assertIn("PASS glibc: highest GLIBC_2.17 <= GLIBC_2.35", r.stdout)
+
+        b = self.bed("glibc-high", ["libc.so.6"], objdump_out="printf '0000 DF *UND* 0 GLIBC_2.38 memcpy\\n'")
+        r = b.run(SCRIPT, max_glibc="2.35")
+        self.assert_objdump_ran(b, r)
+        self.assertEqual(r.returncode, 1, r.stdout + r.stderr)
+        self.assertIn("FAIL glibc: GLIBC_2.38 > GLIBC_2.35", r.stdout)
+
+    def test_qualify_f3_fails_for_its_own_reasons(self):
+        # qualify.sh F3 (L207), hermetic: a second export and no GLIBC_ symbol, checked with `none`. It must fail on
+        # the exports check and still report every check, not "fail" by aborting at the glibc capture.
+        b = self.bed("f3", ["libc.so.6"], objdump_out="printf '0000 w D *UND* 0 __cxa_finalize\\n'", extra_export=True)
+        r = b.run(SCRIPT)
+        self.assert_objdump_ran(b, r)
+        self.assertEqual(r.returncode, 1, r.stdout + r.stderr)
+        self.assertIn("FAIL exports: expected only nvstx_shim_query_api", r.stdout)
+        self.assertIn("SKIP glibc ceiling", r.stdout)
+        self.assertIn("checks=", r.stdout)
+
+    def test_old_glibc_top_aborts_silently(self):
+        # The pre-fix L60, rebuilt by reverse substitution: on the no-symbol bed it exits 1 under `none` with no SKIP
+        # line and no summary (a false FAIL), and with a ceiling it never prints its FAIL line.
+        old = self.td / "check_artifact.old-top.sh"
+        old.write_text(reverse(SCRIPT.read_text(), OLD_GLIBC_TOP))
+        no_glibc = "printf '0000 w D *UND* 0 __gmon_start__\\n'"
+        b = self.bed("old-none", ["libc.so.6"], objdump_out=no_glibc)
+        r = b.run(old)
+        self.assert_objdump_ran(b, r)
+        self.assertEqual(r.returncode, 1, r.stdout + r.stderr)
+        self.assertNotIn("SKIP glibc ceiling", r.stdout)
+        self.assertNotIn("checks=", r.stdout)
+        b = self.bed("old-ceiling", ["libc.so.6"], objdump_out=no_glibc)
+        r = b.run(old, max_glibc="2.35")
+        self.assertNotEqual(r.returncode, 0, r.stdout + r.stderr)  # it fails closed, but says nothing
+        self.assertNotIn("FAIL glibc", r.stdout)
+
     def test_readelf_failure_still_reports(self):
         # A readelf that fails leaves the capture empty: the check prints FAIL instead of aborting under set -e.
-        # (readelf -dW must still work: L38's `needed=$(readelf -dW …)` aborts on a failure, as it did before #635.)
+        # (readelf -dW must still work: L42's `needed=$(readelf -dW …)` aborts on a failure, as it did before #635.)
         b = self.bed("broken", ["libc.so.6"])
         real = b.bindir / "readelf.real"
         (b.bindir / "readelf").rename(real)
