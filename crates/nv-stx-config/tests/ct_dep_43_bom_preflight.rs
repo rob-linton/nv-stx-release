@@ -1,6 +1,8 @@
 //! CT-DEP-43 (the preflight decision; the agent's call before any role starts comes with the agent wiring) and the
-//! CT-DEP-64 preflight half (SEAM-19 §3.27, INV-DEP-54). The oracle is the committed fsp01 BOM record
-//! `evidence/bom/bf3-b3220-fsp01-dev/bom.json.raw`, written from real card probes by another lane.
+//! CT-DEP-64 preflight half (SEAM-19 §3.27, INV-DEP-54). The oracle is the committed fsp01 BOM, revision 2
+//! (`evidence/bom/bf3-b3220-fsp01-dev-r2/bom.json.raw`): r1's record, written from real card probes by another lane,
+//! plus the `card.slug` binding (nv-stx's SEAM-19 ruling). r1 stays frozen for its benchmark pins, and a DENY test
+//! proves the slug rule on it.
 //! - PRESERVE: the record parses, and facts equal to its values pass.
 //! - DENY: each dimension changed alone is refused with exactly that dimension; several changed are all reported;
 //!   DOCA present vs absent mismatches both ways.
@@ -12,12 +14,19 @@ use nv_stx_config::bom::{
 };
 use serde_json::{Value, json};
 
-fn bom_text() -> String {
+fn bom_at(dir: &str) -> String {
     std::fs::read_to_string(format!(
-        "{}/../../evidence/bom/bf3-b3220-fsp01-dev/bom.json.raw",
+        "{}/../../evidence/bom/{dir}/bom.json.raw",
         env!("CARGO_MANIFEST_DIR")
     ))
-    .unwrap_or_else(|e| panic!("harness: the committed fsp01 BOM is unreadable (NO DATA): {e}"))
+    .unwrap_or_else(|e| {
+        panic!("harness: the committed fsp01 BOM {dir} is unreadable (NO DATA): {e}")
+    })
+}
+
+/// Revision 2, the one the preflight uses.
+fn bom_text() -> String {
+    bom_at("bf3-b3220-fsp01-dev-r2")
 }
 
 fn bom_value() -> Value {
@@ -80,10 +89,12 @@ fn changed(mut f: NodeFacts, d: Dimension) -> NodeFacts {
 fn ct_dep_43_the_fsp01_bom_parses_and_its_own_facts_pass() {
     let bom = BomExpectation::from_json(&bom_text()).unwrap();
     // the parser reads the same values the record holds (spot-checked against the D26 OS row: kernel, glibc, DOCA)
-    assert_eq!(bom.0, fsp01_facts());
-    assert_eq!(bom.0.kernel, "6.8.0-1030-bluefield");
-    assert_eq!(bom.0.glibc, "2.39");
-    assert_eq!(bom.0.doca.as_deref(), Some("3.5.0098"));
+    assert_eq!(bom.facts, fsp01_facts());
+    assert_eq!(bom.facts.kernel, "6.8.0-1030-bluefield");
+    assert_eq!(bom.facts.glibc, "2.39");
+    assert_eq!(bom.facts.doca.as_deref(), Some("3.5.0098"));
+    // r2's card slug binding, as the record states it
+    assert_eq!(bom.card_slug, "bf3-b3220");
     assert_eq!(preflight(&bom, &fsp01_facts()), Ok(()));
 }
 
@@ -136,7 +147,7 @@ fn ct_dep_43_doca_present_vs_absent_mismatch_both_ways() {
     let mut v = bom_value();
     v["doca"] = Value::Null;
     let bom_none = BomExpectation::from_json(&v.to_string()).unwrap();
-    assert_eq!(bom_none.0.doca, None);
+    assert_eq!(bom_none.facts.doca, None);
     assert!(preflight(&bom_none, &fsp01_facts()).is_err());
     assert_eq!(preflight(&bom_none, &no_doca), Ok(()));
 }
@@ -186,12 +197,55 @@ fn ct_dep_43_a_doca_object_without_release_is_refused_never_none() {
     release_null["doca"]["release"] = Value::Null;
     for v in [absent, null, release_null] {
         assert_eq!(
-            BomExpectation::from_json(&v.to_string()).unwrap().0.doca,
+            BomExpectation::from_json(&v.to_string())
+                .unwrap()
+                .facts
+                .doca,
             None,
             "{}",
             v["doca"]
         );
     }
+}
+
+/// nv-stx's SEAM-19 slug ruling: a BOM must bind the manifest card slug (`card.slug`), and a BOM without it is
+/// refused, never read as "no slug". DENY on the real record: r1, the frozen original, has no `card.slug`. DENY on
+/// shapes: null, empty, non-string. PRESERVE: r2 binds `bf3-b3220`.
+#[test]
+fn ct_dep_43_a_bom_without_the_card_slug_is_refused() {
+    // the real r1 record, unmodified
+    assert_eq!(
+        BomExpectation::from_json(&bom_at("bf3-b3220-fsp01-dev")),
+        Err(BomError::Missing { path: "card.slug" })
+    );
+    for (slug, err) in [
+        (Value::Null, BomError::Missing { path: "card.slug" }),
+        (json!(""), BomError::Invalid { path: "card.slug" }),
+        (json!(5), BomError::Invalid { path: "card.slug" }),
+        (
+            json!(["bf3-b3220"]),
+            BomError::Invalid { path: "card.slug" },
+        ),
+    ] {
+        let mut v = bom_value();
+        v["card"]["slug"] = slug.clone();
+        assert_eq!(
+            BomExpectation::from_json(&v.to_string()),
+            Err(err),
+            "card.slug = {slug}"
+        );
+    }
+    let mut v = bom_value();
+    v["card"].as_object_mut().unwrap().remove("slug");
+    assert_eq!(
+        BomExpectation::from_json(&v.to_string()),
+        Err(BomError::Missing { path: "card.slug" })
+    );
+    // PRESERVE
+    assert_eq!(
+        BomExpectation::from_json(&bom_text()).unwrap().card_slug,
+        "bf3-b3220"
+    );
 }
 
 #[test]
