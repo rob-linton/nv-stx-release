@@ -445,11 +445,20 @@ pub fn check(ws: &Workspace, layers: &Layers) -> Findings {
         for sub in ["src", "examples", "tests", "benches"] {
             // SEAM-01 INV-WS-40: the walk does not follow a symlink, so a symlinked file or directory would compile
             // unread by every scan here (a second copy of `mint.rs`, CT-WS-66): refuse it.
-            for s in package_symlinks(&p.dir.join(sub)) {
+            let (links, unreadable) = package_symlinks(&p.dir.join(sub));
+            for s in links {
                 f.err(format!(
-                    "INV-WS-40: {}: a symlink inside a package is not read by the source scans; replace it with \
-                     the file it points to (CT-WS-66)",
+                    "INV-WS-40: {}: a symlink under a package's src/, examples/, tests/ or benches/ is not read by \
+                     the source scans; replace it with the file it points to (CT-WS-66)",
                     s.display()
+                ));
+            }
+            // fail closed: a directory the walk cannot list could hold a file no scan reads (#664 owner review L3)
+            for d in unreadable {
+                f.err(format!(
+                    "INV-WS-40: {}: could not be read under a package's src/, examples/, tests/ or benches/, so the \
+                     source scans cannot check it; make it readable (CT-WS-66)",
+                    d.display()
                 ));
             }
             for (path, text) in rust_sources(&p.dir.join(sub)) {
@@ -3711,25 +3720,38 @@ pub fn buffer_seal_violations(pkg: &str, rel: &str, src: &str) -> Vec<String> {
     v.into_iter().collect()
 }
 
-/// Every symlink (file or directory) under `dir`, without following any (CT-WS-66, SEAM-01 0.69): the source walk
-/// skips them, so check-layers refuses them instead of reading past them.
-fn package_symlinks(dir: &Path) -> Vec<PathBuf> {
-    let mut out = Vec::new();
+/// Every symlink (file or directory) under `dir`, without following any, and every directory or entry under it that
+/// could not be read (CT-WS-66, SEAM-01 0.69), as (symlinks, unreadable). The source walk skips both, so check-layers
+/// refuses them instead of reading past them: a directory the walk cannot list could hold a file no scan reads (fail
+/// closed, #664 owner review L3). An absent `dir` (a package without `benches/`) is neither.
+fn package_symlinks(dir: &Path) -> (Vec<PathBuf>, Vec<PathBuf>) {
+    let (mut links, mut unreadable) = (Vec::new(), Vec::new());
+    if std::fs::symlink_metadata(dir).is_err_and(|e| e.kind() == std::io::ErrorKind::NotFound) {
+        return (links, unreadable);
+    }
     let mut stack = vec![dir.to_path_buf()];
     while let Some(d) = stack.pop() {
         let Ok(rd) = std::fs::read_dir(&d) else {
+            unreadable.push(d);
             continue;
         };
-        for e in rd.flatten() {
+        for e in rd {
+            let Ok(e) = e else {
+                unreadable.push(d.clone());
+                continue;
+            };
             match e.file_type() {
-                Ok(t) if t.is_symlink() => out.push(e.path()),
+                Ok(t) if t.is_symlink() => links.push(e.path()),
                 Ok(t) if t.is_dir() => stack.push(e.path()),
-                _ => {}
+                Ok(_) => {}
+                Err(_) => unreadable.push(e.path()),
             }
         }
     }
-    out.sort();
-    out
+    links.sort();
+    unreadable.sort();
+    unreadable.dedup();
+    (links, unreadable)
 }
 
 /// The sealed names a re-export from an exempt place must not rename (CT-WS-66, SEAM-01 0.69).
@@ -3794,7 +3816,9 @@ fn delimited(code: &str, open: usize) -> Option<&str> {
 /// transport's `lib.rs` invoked in `mint.rs` that declares `pub mod alias { pub use super::mint; }`). Refused: a
 /// `macro_rules!` whose body declares a module or an import (`mod`, `use`), and a call of any macro but the
 /// expression-only standard ones ([`EXEMPT_PLACE_ARG_MACROS`]) with a sealed name among its arguments (a macro defined
-/// elsewhere, given `mint`, can build the path). A body that never closes is refused too.
+/// elsewhere, given `mint`, can build the path). A body that never closes is refused too. Since Revision 7 a standard
+/// name counts only unqualified or `std::`/`core::`-qualified ([`macro_qualifier`]), and the re-export rules refuse an
+/// import that takes one of those names from elsewhere.
 fn exempt_macro_violations(code: &str) -> Vec<String> {
     let mut v = Vec::new();
     let (Ok(def), Ok(call), Ok(item)) = (
@@ -3822,17 +3846,52 @@ fn exempt_macro_violations(code: &str) -> Vec<String> {
     }
     for c in call.captures_iter(code) {
         let name = c.get(1).map_or("", |m| m.as_str());
-        if name == "macro_rules" || EXEMPT_PLACE_ARG_MACROS.contains(&name) {
+        // #664 owner review MED-1: a standard macro's name counts only unqualified or as `std::`/`core::` (a leading
+        // `::` allowed), so `dep::assert!(mint)` is read like any other macro
+        let q = macro_qualifier(code, c.get(1).map_or(0, |m| m.start()));
+        let std_path = matches!(q.as_slice(), [] | ["std"] | ["core"]);
+        if (name == "macro_rules" && q.is_empty())
+            || (std_path && EXEMPT_PLACE_ARG_MACROS.contains(&name))
+        {
             continue;
         }
+        let shown = if q.is_empty() {
+            name.to_owned()
+        } else {
+            format!("{}::{name}", q.join("::"))
+        };
         let open = c.get(0).map_or(0, |m| m.end().saturating_sub(1));
         if delimited(code, open).is_none_or(sealed) {
             v.push(format!(
-                "invokes {name}! with a sealed entry point among its arguments, from which the macro can build a path"
+                "invokes {shown}! with a sealed entry point among its arguments, from which the macro can build a path"
             ));
         }
     }
     v
+}
+
+/// The path segments written before the macro name that starts at byte `start` of `code`, in source order:
+/// `dep::assert!` gives `["dep"]`, `::std::assert!` gives `["std"]` (a leading `::` is dropped), `assert!` none.
+fn macro_qualifier(code: &str, start: usize) -> Vec<&str> {
+    let ident = |ch: char| ch == '_' || ch == '$' || ch.is_ascii_alphanumeric();
+    let mut segs = Vec::new();
+    let mut rest = code.get(..start).unwrap_or("");
+    while let Some(t) = rest.trim_end().strip_suffix("::") {
+        let t = t.trim_end();
+        let at = t
+            .char_indices()
+            .rev()
+            .find(|&(_, ch)| !ident(ch))
+            .map_or(0, |(i, ch)| i + ch.len_utf8());
+        let seg = t.get(at..).unwrap_or("");
+        if seg.is_empty() {
+            break;
+        }
+        segs.push(seg);
+        rest = t.get(..at).unwrap_or("");
+    }
+    segs.reverse();
+    segs
 }
 
 /// SEAM-01 INV-WS-40 (CT-WS-66, since 0.69; SEAM-09 INV-TR-45): the places [`buffer_seal_violations`] exempts may name
@@ -3846,7 +3905,10 @@ fn exempt_macro_violations(code: &str) -> Vec<String> {
 /// - it is written inside the module `mint` (transport `src/mint.rs` or `src/mint/`), where `self::`, `super::`, a
 ///   bare name or a glob can each reach the fn;
 /// - its path goes through the module `mint` (`…mint::mint`, `mint::{mint}`, `mint::*`, `mint::alias`, even
-///   `mint::MintError`): nothing under the module leaves an exempt place except the module itself.
+///   `mint::MintError`): nothing under the module leaves an exempt place except the module itself;
+/// - since Revision 7 (#664 owner review MED-1), its leaf or rename is `mint` and its path is not exactly the module
+///   (`mint`, `self::mint` or `crate::mint` in transport, `nv_stx_transport::mint` in the kernel's buffers module), or
+///   it is a glob (`pub use a::*;`).
 ///
 /// What escapes: from nv-stx-transport, an unrestricted `pub use` (a `pub(crate)` one stays in the owner); from the
 /// kernel's buffers module (`restricted_escapes`), any `pub` or `pub(..)` other than `pub(self)`, since a restricted
@@ -3855,10 +3917,12 @@ fn exempt_macro_violations(code: &str) -> Vec<String> {
 /// more widely than its own visibility (E0364), so every hop that makes the fn public is an escaping re-export read
 /// here. Such a hop can still hide the module behind an alias, so `use` statements of every visibility are read for
 /// three more refusals: a rename of the module `mint` (`mint as m`, `mint::{self as m}`; a private rename of the fn
-/// `mint::mint` stays allowed), a glob through it (`mint::*`), and any macro metavariable. Every leaf of a grouped or
-/// nested `use` tree counts, across lines; a tree that does not parse and names a sealed entry point is refused.
-/// The owner's structure keeps "inside mint" a file location and "under mint" a path segment: nv-stx-transport takes
-/// no `#[path]` (any spelling) and no `include!`, `mint` declares no public submodule (a private alias of one would
+/// `mint::mint` stays allowed), a glob through it (`mint::*`), any macro metavariable, and (Revision 7) an import
+/// named like a standard macro of [`EXEMPT_PLACE_ARG_MACROS`] from outside std or core. Every leaf of a grouped or
+/// nested `use` tree counts, across lines; a tree that does not parse and names a sealed entry point is refused; a
+/// precise-capturing `use<..>` is skipped. The owner's structure keeps "inside mint" a file location and "under mint"
+/// a path segment: both exempt places take no `#[path]` (any spelling, each attribute read bracket-balanced) and no
+/// `include!`, `mint` declares no public submodule (a private alias of one would
 /// carry the fn out), and no file outside `mint` defines a `fn mint` (a second copy of `mint.rs`, however made; a
 /// symlinked copy is refused by check-layers' symlink rule, since the walk skips symlinks).
 fn buffer_reexport_violations(
@@ -3872,11 +3936,12 @@ fn buffer_reexport_violations(
     let why = "other packages would reach it under a name the CT-WS-66 scan does not refuse (SEAM-09 INV-TR-45)";
     let in_mint =
         pkg == "nv-stx-transport" && (rel == "src/mint.rs" || rel.starts_with("src/mint/"));
-    let (Ok(re), Ok(path_attr), Ok(include), Ok(fn_mint), Ok(pub_mod)) = (
+    let (Ok(re), Ok(attr_open), Ok(path_key), Ok(include), Ok(fn_mint), Ok(pub_mod)) = (
         Regex::new(
             r"(?:(\bpub)\s*(?:\(\s*([^)]*?)\s*\))?\s*|(\$)\s*[A-Za-z_][A-Za-z0-9_]*\s*)?\buse\b([^;]*);",
         ),
-        Regex::new(r"#\s*!?\s*\[[^\]]*\bpath\s*="),
+        Regex::new(r"#\s*!?\s*\["),
+        Regex::new(r"\bpath\s*="),
         Regex::new(r"\binclude\s*!"),
         Regex::new(r"\bfn\s+mint\b"),
         Regex::new(r"\bpub\s*(?:\(\s*([^)]*?)\s*\))?\s*mod\b"),
@@ -3885,23 +3950,44 @@ fn buffer_reexport_violations(
             "{pkg} {rel}: the CT-WS-66 re-export pattern did not compile"
         )];
     };
-    if pkg == "nv-stx-transport" {
-        // The owner's module structure is what makes "inside mint" a file location and "under mint" a path segment:
-        // no `#[path]` (any spelling, `cfg_attr` included; read on `scan_code` text, so the target string does not
-        // matter) and no `include!` anywhere in the crate, no public submodule of `mint`, and no second `fn mint`
-        // (a copy of `mint.rs` under another name, however it was made).
-        if path_attr.is_match(&code) {
-            v.insert(format!(
-                "{pkg} {rel} uses #[path]: nv-stx-transport takes none, so the module mint cannot be compiled again \
-                 under another name or gain a child outside src/mint/; {why}"
-            ));
+    // Both exempt places: no `#[path]` in any spelling and no `include!` (#664 owner review MED-2 adds the kernel's
+    // buffers module, whose child could otherwise sit outside `src/resources/buffers/` and pick up its private import
+    // of the fn through `use super::*`). Each attribute is read whole, bracket-balanced, so a bracket before `path =`
+    // hides nothing (#664 owner review HIGH-1: `#[cfg_attr(all(), cfg_attr(any(), x[0]), path = "mint.rs")]`); one
+    // that never closes is refused. Read on `scan_code` text, so the target string does not matter.
+    let place = if pkg == "nv-stx-transport" {
+        "nv-stx-transport"
+    } else {
+        "the kernel's src/resources/buffers/"
+    };
+    if pkg == "nv-stx-transport" || restricted_escapes {
+        for m in attr_open.find_iter(&code) {
+            match delimited(&code, m.end().saturating_sub(1)) {
+                Some(a) if path_key.is_match(a) => {
+                    v.insert(format!(
+                        "{pkg} {rel} uses #[path]: {place} takes none, so a module cannot be compiled again under \
+                         another name or gain a child outside its directory; {why}"
+                    ));
+                }
+                Some(_) => {}
+                None => {
+                    v.insert(format!(
+                        "{pkg} {rel} has an attribute that does not close, so the #[path] rule cannot read it: {why}"
+                    ));
+                }
+            }
         }
         if include.is_match(&code) {
             v.insert(format!(
-                "{pkg} {rel} uses include!: nv-stx-transport takes none, so the module mint cannot be compiled \
-                 again under another name; {why}"
+                "{pkg} {rel} uses include!: {place} takes none, so a module cannot be compiled again under another \
+                 name; {why}"
             ));
         }
+    }
+    if pkg == "nv-stx-transport" {
+        // The owner's module structure is what makes "inside mint" a file location and "under mint" a path segment:
+        // with the two rules above, no public submodule of `mint` and no second `fn mint` (a copy of `mint.rs` under
+        // another name, however it was made).
         if !in_mint && fn_mint.is_match(&code) {
             v.insert(format!(
                 "{pkg} {rel} defines a fn mint outside the module mint (a second copy under another name): {why}"
@@ -3923,7 +4009,32 @@ fn buffer_reexport_violations(
             .into_iter()
             .map(|e| format!("{pkg} {rel} {e}: {why}")),
     );
-    for c in re.captures_iter(&code) {
+    // The exact paths by which an escaping re-export may name a leaf `mint` (#664 owner review MED-1): the module
+    // itself, never an alias of it or of something under it. A macro defined outside the exempt places can expand a
+    // child of `mint` that re-exports the fn (`pub mod alias { pub use super::mint; }`); its text is read nowhere, but
+    // any hop that carries the fn out of the place under the name `mint` must be one of these paths.
+    let exact_mint: &[&[&str]] = if pkg == "nv-stx-transport" {
+        &[&["mint"], &["self", "mint"], &["crate", "mint"]]
+    } else {
+        &[&["nv_stx_transport", "mint"]]
+    };
+    let mut at = 0;
+    while let Some(c) = re.captures_at(&code, at) {
+        let (Some(whole), Some(body_m)) = (c.get(0), c.get(4)) else {
+            break;
+        };
+        // #664 owner review L2: precise capturing (`impl Trait + use<'a>`, `impl use<'a> + Trait`) is not a `use`
+        // statement. Skip it, and restart the read just after its `use`, so a real `use` inside the span the pattern
+        // took is still read.
+        let use_end = body_m.start();
+        let before = code.get(..use_end.saturating_sub(3)).unwrap_or("");
+        if before.trim_end().ends_with('+')
+            || code.get(use_end..).is_some_and(|t| t.starts_with('<'))
+        {
+            at = use_end;
+            continue;
+        }
+        at = whole.end();
         let meta = c.get(3).is_some();
         // A `$v use` has no `pub(..)` group, so it counts as escaping; a `use` without `pub` is private.
         let escapes = meta
@@ -3957,6 +4068,18 @@ fn buffer_reexport_violations(
                     Some(format!("re-exports `{shown}` as `{r}`"))
                 }
                 _ if metavar => Some(format!("{verb} `{shown}` through a macro metavariable")),
+                // Any visibility (#664 owner review MED-1): an import named like a standard macro of
+                // `EXEMPT_PLACE_ARG_MACROS` from outside std or core (`use dep::hand as assert;`, `use dep::assert;`)
+                // would shadow it, and the macro rule lets that name take a sealed one.
+                _ if EXEMPT_PLACE_ARG_MACROS.contains(&rename.as_deref().unwrap_or(last))
+                    && !matches!(path.first().map(String::as_str), Some("std" | "core")) =>
+                {
+                    Some(format!(
+                        "{verb} `{shown}` as `{}`, the name of a standard macro the CT-WS-66 macro rule lets take a \
+                         sealed name",
+                        rename.as_deref().unwrap_or(last)
+                    ))
+                }
                 // Any visibility: a private alias of the module hides it from the next escaping hop
                 // (`use …::mint as m; pub(crate) use m::mint;`), and a private glob through it brings the fn in.
                 Some(r) if r != "mint" && last == "mint" && !(n >= 2 && path[n - 2] == "mint") => {
@@ -3972,6 +4095,27 @@ fn buffer_reexport_violations(
                 _ if through_mint => Some(format!(
                     "re-exports `{shown}` from under the module mint, which can put the fn mint::mint where its \
                      callers write `mint::<K>`"
+                )),
+                _ if (last == "mint" || rename.as_deref() == Some("mint"))
+                    && !exact_mint.iter().any(|e| {
+                        e.len() == n && e.iter().zip(&path).all(|(a, b)| *a == b.as_str())
+                    }) =>
+                {
+                    Some(format!(
+                        "re-exports `{shown}` under the name mint by a path other than {}, so it can carry the fn \
+                         mint::mint out of the place",
+                        exact_mint
+                            .iter()
+                            .map(|e| format!("`{}`", e.join("::")))
+                            .collect::<Vec<_>>()
+                            .join(", ")
+                    ))
+                }
+                // #664 owner review MED-1: no escaping glob (no current site uses one); a glob can carry an entry
+                // point out of the place under a name no rule here reads
+                _ if last == "*" => Some(format!(
+                    "re-exports the glob `{shown}`, which can carry a sealed entry point out under a name the scan \
+                     does not read"
                 )),
                 _ => None,
             };
@@ -7518,7 +7662,12 @@ mod tests {
     /// `set_written` and the module `mint`, the owner's `pub(crate)` re-exports (also inside `mint.rs`), the buffers
     /// module's private imports (rustc refuses to re-export a private or crate import more widely, E0364), the real
     /// buffers re-export of the `RecordCheck` types, another `#[path]` module, comments and strings. Also the
-    /// stripper pins for `br##"…"##` and `cr#"…"#` literals holding `"#` (the 0.56 advisory).
+    /// stripper pins for `br##"…"##` and `cr#"…"#` literals holding `"#` (the 0.56 advisory). Revision 7 (#664 owner
+    /// review): every DENY case names the rule that must fire (L1); DENY adds bracketed and unclosed `#[path]`
+    /// attributes (HIGH-1), the kernel buffers' `#[path]` and `include!` (MED-2), an escaping leaf `mint` by any path
+    /// but the module's exact one, escaping globs, qualified standard macros and imports named like them (MED-1), and
+    /// a real `use` inside a precise-capturing span (L2); PRESERVE adds the exact paths, `std::`/`core::` macros and
+    /// `use<'a>` captures; the symlink walk lists an unreadable directory (L3).
     #[test]
     fn ct_ws_66_renamed_reexports_leave_no_exempt_place() {
         const T: &str = "nv-stx-transport";
@@ -7997,7 +8146,18 @@ mod tests {
         std::fs::write(d.join("src/plain/x.rs"), "").unwrap();
         std::os::unix::fs::symlink(d.join("src/mint.rs"), d.join("src/forge.rs")).unwrap();
         std::os::unix::fs::symlink(d.join("src/plain"), d.join("src/linked")).unwrap();
-        let got = package_symlinks(&d.join("src"));
+        let (got, unreadable) = package_symlinks(&d.join("src"));
+        // #664 owner review L3: a directory the walk cannot list is a finding (fail closed), not a silent skip; an
+        // absent directory (a package without `benches/`) is neither
+        std::fs::create_dir_all(d.join("src/sealed/inner")).unwrap();
+        std::fs::write(d.join("src/sealed/inner/forge.rs"), "pub fn mint() {}").unwrap();
+        use std::os::unix::fs::PermissionsExt;
+        std::fs::set_permissions(d.join("src/sealed"), std::fs::Permissions::from_mode(0o000))
+            .unwrap();
+        let (_, locked) = package_symlinks(&d.join("src"));
+        let (absent_links, absent) = package_symlinks(&d.join("benches"));
+        std::fs::set_permissions(d.join("src/sealed"), std::fs::Permissions::from_mode(0o755))
+            .unwrap();
         let _ = std::fs::remove_dir_all(&d);
         assert_eq!(
             got.iter()
@@ -8006,6 +8166,17 @@ mod tests {
                 .collect::<Vec<_>>(),
             vec!["forge.rs".to_owned(), "linked".to_owned()]
         );
+        assert_eq!(unreadable, Vec::<PathBuf>::new());
+        assert_eq!(
+            locked
+                .iter()
+                .filter_map(|p| p.file_name())
+                .map(|n| n.to_string_lossy().into_owned())
+                .collect::<Vec<_>>(),
+            vec!["sealed".to_owned()],
+            "an unreadable directory must be listed (a test run as root cannot lock it; this one must not be)"
+        );
+        assert_eq!((absent_links, absent), (Vec::new(), Vec::new()));
     }
 
     /// CT-WS-65, nv-stx7 MED-1 on #614 (SEAM-01 0.53): a generic parameter or a type named after `TypedId`, a DM
