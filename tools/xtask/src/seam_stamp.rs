@@ -75,8 +75,18 @@ impl std::error::Error for CannotVerify {}
 
 /// The process exit code of an error: 3 for [`BadInput`], 4 for [`CannotVerify`], 2 for usage and internal errors.
 pub fn exit_code(e: &anyhow::Error) -> u8 {
-    let _ = e;
-    2
+    if e.chain().any(|c| c.is::<BadInput>()) {
+        3
+    } else if e.chain().any(|c| c.is::<CannotVerify>()) {
+        4
+    } else {
+        2
+    }
+}
+
+/// An `anyhow` error carrying [`BadInput`].
+pub fn bad(msgs: Vec<String>) -> anyhow::Error {
+    anyhow::Error::new(BadInput(msgs))
 }
 
 /// A seam document version, compared numerically (0.10 after 0.9).
@@ -211,32 +221,197 @@ pub struct Hit {
 impl Spec {
     /// Parses and compiles the spec; an unknown kind, a missing field or a bad regex is bad input.
     pub fn parse(text: &str) -> Result<Spec> {
-        let _ = text;
-        Ok(Spec::default())
+        let raw: RawSpec =
+            toml::from_str(text).map_err(|e| bad(vec![format!("INV-WS-62: {SPEC}: {e}")]))?;
+        let mut entries = Vec::new();
+        let mut errs = Vec::new();
+        for (i, r) in raw.derived.into_iter().enumerate() {
+            let at = format!("INV-WS-62: {SPEC} [[derived]] #{} ({})", i + 1, r.kind);
+            if !KINDS.contains(&r.kind.as_str()) {
+                errs.push(format!(
+                    "{at}: kind `{}` is not one of the closed set {KINDS:?}",
+                    r.kind
+                ));
+                continue;
+            }
+            let re = |s: &Option<String>, what: &str, errs: &mut Vec<String>| -> Option<Regex> {
+                let s = s.as_ref()?;
+                match Regex::new(s) {
+                    Ok(r) => Some(r),
+                    Err(e) => {
+                        errs.push(format!("{at}: {what} regex does not compile: {e}"));
+                        None
+                    }
+                }
+            };
+            let globs = |g: &[String], errs: &mut Vec<String>| -> Vec<Regex> {
+                g.iter()
+                    .filter_map(|g| match glob_regex(g) {
+                        Ok(r) => Some(r),
+                        Err(e) => {
+                            errs.push(format!("{at}: {e:#}"));
+                            None
+                        }
+                    })
+                    .collect()
+            };
+            if r.paths.is_empty() {
+                errs.push(format!("{at}: no paths"));
+            }
+            let e = Entry {
+                kind: r.kind.clone(),
+                paths: globs(&r.paths, &mut errs),
+                exclude: globs(&r.exclude, &mut errs),
+                line: re(&r.line, "line", &mut errs),
+                require: re(&r.require, "require", &mut errs),
+                max_line: r.max_line,
+                first_only: r.first_only,
+                begin: re(&r.begin, "begin", &mut errs),
+                end: re(&r.end, "end", &mut errs),
+            };
+            if r.kind == "changelog-block" {
+                if r.begin.is_none() || r.end.is_none() || r.line.is_some() {
+                    errs.push(format!(
+                        "{at}: a changelog-block entry names begin and end, and no line"
+                    ));
+                }
+            } else {
+                match (&r.line, &e.line) {
+                    (None, _) => errs.push(format!("{at}: no line regex")),
+                    (Some(_), None) => {}
+                    (Some(_), Some(l)) => {
+                        let names: Vec<&str> = l.capture_names().flatten().collect();
+                        let ok = if r.kind == "codegen-hash" {
+                            names
+                                .iter()
+                                .any(|n| ["version", "source", "output"].contains(n))
+                        } else {
+                            names.contains(&"version")
+                        };
+                        if !ok {
+                            errs.push(format!(
+                                "{at}: the line regex names no (?P<version>…) group (codegen-hash: version, source or output)"
+                            ));
+                        }
+                    }
+                }
+                if r.begin.is_some() || r.end.is_some() {
+                    errs.push(format!("{at}: begin/end belong to changelog-block only"));
+                }
+            }
+            entries.push(e);
+        }
+        if !errs.is_empty() {
+            return Err(bad(errs));
+        }
+        Ok(Spec { entries })
     }
     /// Loads the committed spec.
     pub fn load(root: &Path) -> Result<Spec> {
         Spec::parse(&read(&root.join(SPEC))?)
     }
+    fn applies(e: &Entry, path: &str) -> bool {
+        e.paths.iter().any(|r| r.is_match(path)) && !e.exclude.iter().any(|r| r.is_match(path))
+    }
     /// Every derived value of a file, except the changelog block's lines.
     pub fn hits(&self, path: &str, text: &str) -> Vec<Hit> {
-        let _ = (path, text);
-        vec![]
+        let mut out = Vec::new();
+        for e in &self.entries {
+            if e.kind == "changelog-block" || !Spec::applies(e, path) {
+                continue;
+            }
+            let Some(re) = &e.line else { continue };
+            for (i, l) in text.lines().enumerate() {
+                if e.max_line.is_some_and(|m| i >= m) {
+                    break;
+                }
+                if e.require.as_ref().is_some_and(|r| !r.is_match(l)) {
+                    continue;
+                }
+                let mut found = false;
+                for c in re.captures_iter(l) {
+                    for g in ["version", "source", "output"] {
+                        if let Some(m) = c.name(g) {
+                            found = true;
+                            out.push(Hit {
+                                line: i,
+                                kind: e.kind.clone(),
+                                group: g.to_owned(),
+                                start: m.start(),
+                                end: m.end(),
+                                value: m.as_str().to_owned(),
+                                seam: c.name("seam").map(|x| x.as_str().to_owned()),
+                                name: c.name("name").map(|x| x.as_str().to_owned()),
+                            });
+                        }
+                    }
+                }
+                if found && e.first_only {
+                    break;
+                }
+            }
+        }
+        out.sort_by_key(|h| (h.line, h.start));
+        out.dedup_by(|a, b| a.line == b.line && a.start == b.start && a.end == b.end);
+        out
     }
     /// The changelog block's line range (inclusive), when an entry applies and both markers are present.
     pub fn block_range(&self, path: &str, text: &str) -> Option<(usize, usize)> {
-        let _ = (path, text);
+        for e in &self.entries {
+            if e.kind != "changelog-block" || !Spec::applies(e, path) {
+                continue;
+            }
+            let (Some(b), Some(en)) = (&e.begin, &e.end) else {
+                continue;
+            };
+            let lines: Vec<&str> = text.lines().collect();
+            let start = lines.iter().position(|l| b.is_match(l))?;
+            let end = lines
+                .iter()
+                .enumerate()
+                .skip(start + 1)
+                .find(|(_, l)| en.is_match(l))?
+                .0;
+            return Some((start, end));
+        }
         None
     }
     /// The derived line indices of a file: every hit's line and the block's lines.
     pub fn derived_lines(&self, path: &str, text: &str) -> BTreeSet<usize> {
-        let _ = (path, text);
-        BTreeSet::new()
+        let mut s: BTreeSet<usize> = self.hits(path, text).iter().map(|h| h.line).collect();
+        if let Some((a, b)) = self.block_range(path, text) {
+            s.extend(a..=b);
+        }
+        s
     }
     /// Whether any entry applies to the path.
     pub fn touches(&self, path: &str) -> bool {
-        let _ = path;
-        false
+        self.entries.iter().any(|e| Spec::applies(e, path))
+    }
+    /// The directories to walk for derived files: each glob's literal prefix.
+    pub fn roots(&self) -> BTreeSet<String> {
+        let mut out = BTreeSet::new();
+        for e in &self.entries {
+            for r in &e.paths {
+                let s = r.as_str().trim_start_matches('^');
+                let mut lit = String::new();
+                let mut chars = s.chars().peekable();
+                while let Some(c) = chars.next() {
+                    match c {
+                        '\\' => {
+                            if let Some(n) = chars.next() {
+                                lit.push(n);
+                            }
+                        }
+                        '[' | '(' | '.' | '*' | '?' | '$' => break,
+                        _ => lit.push(c),
+                    }
+                }
+                let dir = lit.rsplit_once('/').map_or("", |(d, _)| d).to_owned();
+                out.insert(dir);
+            }
+        }
+        out
     }
 }
 
@@ -263,26 +438,98 @@ pub fn fragment_path(seam: &str, version: &str, slug: &str) -> String {
 /// Parses one fragment (rule C1): the file name is `<version>-<slug>.md`, the content exactly one row
 /// `| <version> | <date> | <text> |` plus a newline, the row's version equals the file name's.
 pub fn parse_fragment(seam: &str, file_name: &str, content: &str) -> Result<Fragment, String> {
-    let _ = content;
+    let path = format!("{CHANGELOG_DIR}/{seam}/{file_name}");
+    let name = Regex::new(r"^((?:0|[1-9]\d*)\.(?:0|[1-9]\d*))-([a-z0-9][a-z0-9-]*)\.md$")
+        .map_err(|e| e.to_string())?;
+    let Some(n) = name.captures(file_name) else {
+        return Err(format!(
+            "{path}: the file name must be <version>-<slug>.md (version like 0.57, slug [a-z0-9][a-z0-9-]*)"
+        ));
+    };
+    let (version_text, slug) = (n[1].to_owned(), n[2].to_owned());
+    if content.contains('\r') || !content.ends_with('\n') {
+        return Err(format!(
+            "{path}: the content must be one row ending in a newline (LF)"
+        ));
+    }
+    let row = &content[..content.len() - 1];
+    if row.is_empty() || row.contains('\n') {
+        return Err(format!(
+            "{path}: the content must be exactly one line, `| <version> | <date> | <text> |`"
+        ));
+    }
+    let re = Regex::new(r"^\| (\S+) \| (\d{1,2} [A-Z][a-z]+ \d{4}) \| (.+) \|$")
+        .map_err(|e| e.to_string())?;
+    let Some(c) = re.captures(row) else {
+        return Err(format!(
+            "{path}: the row must be `| <version> | <d Month yyyy> | <text> |`"
+        ));
+    };
+    let text = &c[3];
+    if text.trim() != text || text.is_empty() {
+        return Err(format!(
+            "{path}: the row's text is empty or has surrounding spaces"
+        ));
+    }
+    if unescaped_pipe(text) {
+        return Err(format!(
+            "{path}: the row's text holds an unescaped `|` (write `\\|`)"
+        ));
+    }
+    if text.contains("nv-stx:seam-changelog") {
+        return Err(format!("{path}: the row's text holds a block marker"));
+    }
+    if c[1] != version_text {
+        return Err(format!(
+            "{path}: the row's version {} differs from the file name's {version_text}",
+            &c[1]
+        ));
+    }
+    let version = Version::parse(&version_text).ok_or(format!("{path}: bad version"))?;
     Ok(Fragment {
         seam: seam.to_owned(),
-        path: format!("{CHANGELOG_DIR}/{seam}/{file_name}"),
-        version: Version { major: 0, minor: 0 },
-        slug: String::new(),
-        row: String::new(),
+        path,
+        version,
+        slug,
+        row: row.to_owned(),
     })
+}
+
+/// Whether a text holds a `|` not escaped as `\|`.
+pub fn unescaped_pipe(text: &str) -> bool {
+    let mut prev = ' ';
+    for c in text.chars() {
+        if c == '|' && prev != '\\' {
+            return true;
+        }
+        prev = c;
+    }
+    false
 }
 
 /// The version cell of a block row.
 pub fn row_version(row: &str) -> Option<Version> {
-    let _ = row;
-    None
+    let rest = row.strip_prefix("| ")?;
+    Version::parse(rest.split_once(" |")?.0)
 }
 
 /// Rule C2: a duplicate `(seam, version, slug)` is an error; the same version with distinct slugs is normal history.
 pub fn duplicate_findings(frags: &[Fragment]) -> Vec<String> {
-    let _ = frags;
-    vec![]
+    let mut seen: BTreeMap<(String, Version, String), usize> = BTreeMap::new();
+    for f in frags {
+        *seen
+            .entry((f.seam.clone(), f.version, f.slug.clone()))
+            .or_default() += 1;
+    }
+    seen.into_iter()
+        .filter(|(_, n)| *n > 1)
+        .map(|((seam, v, slug), n)| {
+            format!(
+                "INV-WS-62: duplicate fragment {} ({n} times: version {v}, slug {slug})",
+                fragment_path(&seam, &v.to_string(), &slug)
+            )
+        })
+        .collect()
 }
 
 /// Sorts fragments canonically: numeric version, then slug.
@@ -303,8 +550,57 @@ pub struct Block {
 
 /// Finds a document's block: `Ok(None)` when it has no marker (not migrated), `Err` when it is malformed.
 pub fn find_block(seam: &str, doc: &str) -> Result<Option<Block>, String> {
-    let _ = (seam, doc);
-    Ok(None)
+    let lines: Vec<&str> = doc.lines().collect();
+    let begins: Vec<usize> = (0..lines.len())
+        .filter(|i| lines[*i].starts_with("<!-- nv-stx:seam-changelog begin"))
+        .collect();
+    let ends: Vec<usize> = (0..lines.len())
+        .filter(|i| lines[*i].starts_with("<!-- nv-stx:seam-changelog end"))
+        .collect();
+    if begins.is_empty() && ends.is_empty() {
+        return Ok(None);
+    }
+    let (&[begin], &[end]) = (begins.as_slice(), ends.as_slice()) else {
+        return Err(format!(
+            "block marker: one begin and one end marker expected, found {} and {} (lines {begins:?}, {ends:?})",
+            begins.len(),
+            ends.len()
+        ));
+    };
+    if end < begin + 3 {
+        return Err(format!(
+            "block marker: the end marker (line {}) is not after the begin marker and the table head (line {})",
+            end + 1,
+            begin + 1
+        ));
+    }
+    if lines[begin] != begin_marker(seam) || lines[end] != END_MARKER {
+        return Err(format!(
+            "block marker: line {} or {} differs from the generated marker",
+            begin + 1,
+            end + 1
+        ));
+    }
+    if lines[begin + 1] != TABLE_HEADER || lines[begin + 2] != TABLE_RULE {
+        return Err(format!(
+            "block table: lines {} and {} must be `{TABLE_HEADER}` and `{TABLE_RULE}`",
+            begin + 2,
+            begin + 3
+        ));
+    }
+    let rows: Vec<String> = lines[begin + 3..end]
+        .iter()
+        .map(|l| (*l).to_owned())
+        .collect();
+    for (i, r) in rows.iter().enumerate() {
+        if !r.starts_with("| ") || !r.ends_with(" |") {
+            return Err(format!(
+                "block table: line {} is not a table row",
+                begin + 4 + i
+            ));
+        }
+    }
+    Ok(Some(Block { begin, end, rows }))
 }
 
 /// The block's lines for a set of rows.
@@ -321,8 +617,27 @@ pub fn render_block(seam: &str, rows: &[String]) -> Vec<String> {
 
 /// A document with its block replaced by one holding `rows`.
 pub fn with_block(doc: &str, block: &Block, seam: &str, rows: &[String]) -> String {
-    let _ = (block, seam, rows);
-    doc.to_owned()
+    let lines: Vec<&str> = doc.split('\n').collect();
+    let mut out: Vec<String> = lines[..block.begin]
+        .iter()
+        .map(|l| (*l).to_owned())
+        .collect();
+    out.extend(render_block(seam, rows));
+    out.extend(lines[block.end + 1..].iter().map(|l| (*l).to_owned()));
+    out.join("\n")
+}
+
+/// Replaces the byte range of one hit on one line.
+fn replace_on_line(text: &str, line: usize, ranges: &[(usize, usize, String)]) -> String {
+    let mut lines: Vec<String> = text.split('\n').map(str::to_owned).collect();
+    if let Some(l) = lines.get_mut(line) {
+        let mut ranges = ranges.to_vec();
+        ranges.sort_by_key(|r| std::cmp::Reverse(r.0));
+        for (a, b, v) in ranges {
+            l.replace_range(a..b, &v);
+        }
+    }
+    lines.join("\n")
 }
 
 /// The repository as committed, plus an overlay of changed files (the stamped or migrated view).
@@ -414,8 +729,142 @@ pub struct Consistency {
 
 /// Rules C1-C6 on a view.
 pub fn consistency(view: &View, cat: &Catalogue, spec: &Spec) -> Consistency {
-    let _ = (view, cat, spec);
-    Consistency::default()
+    let mut c = Consistency::default();
+    let mut by_seam: BTreeMap<String, Vec<Fragment>> = BTreeMap::new();
+    for p in view.files_under(CHANGELOG_DIR) {
+        let rest = p
+            .strip_prefix(CHANGELOG_DIR)
+            .unwrap_or(&p)
+            .trim_start_matches('/');
+        match rest.split('/').collect::<Vec<_>>().as_slice() {
+            [dir, file] => {
+                if cat.get(dir).is_none() {
+                    c.bad.push(format!(
+                        "INV-WS-62: {p}: {dir} is not a catalogued seam directory"
+                    ));
+                    continue;
+                }
+                match view.read(&p) {
+                    Ok(t) => match parse_fragment(dir, file, &t) {
+                        Ok(f) => by_seam.entry((*dir).to_owned()).or_default().push(f),
+                        Err(e) => c.bad.push(format!("INV-WS-62: {e}")),
+                    },
+                    Err(e) => c.bad.push(format!("INV-WS-62: {p}: {e:#}")),
+                }
+            }
+            _ => c.bad.push(format!(
+                "INV-WS-62: {p}: only {CHANGELOG_DIR}/SEAM-NN/<version>-<slug>.md files live under {CHANGELOG_DIR}"
+            )),
+        }
+    }
+    let all: Vec<Fragment> = by_seam.values().flatten().cloned().collect();
+    c.bad.extend(duplicate_findings(&all));
+    for s in &cat.seam {
+        let mut frags = by_seam.remove(&s.id).unwrap_or_default();
+        sort_canonical(&mut frags);
+        let mut st = SeamState {
+            fragments: frags.clone(),
+            ..SeamState::default()
+        };
+        let Ok(doc) = view.read(&s.doc) else {
+            // check_catalogue reports the missing document
+            c.states.insert(s.id.clone(), st);
+            continue;
+        };
+        if has_conflict_markers(&doc) {
+            c.bad
+                .push(format!("INV-WS-62: {}: conflict markers", s.doc));
+        }
+        st.doc_version = spec
+            .hits(&s.doc, &doc)
+            .iter()
+            .find(|h| h.kind == "version-row")
+            .and_then(|h| Version::parse(&h.value));
+        if st.doc_version.is_none() {
+            c.bad.push(format!(
+                "INV-WS-62: {}: no Version row that seam-derived.toml reads",
+                s.doc
+            ));
+        }
+        match find_block(&s.id, &doc) {
+            Err(e) => c.bad.push(format!("INV-WS-62: {}: {e}", s.doc)),
+            Ok(None) => {
+                c.warnings.push(format!(
+                    "INV-WS-62: {}: not migrated (no generated Changelog block; `cargo xtask seam-changelog --migrate`)",
+                    s.id
+                ));
+                if !frags.is_empty() {
+                    c.bad.push(format!(
+                        "INV-WS-62: {}: {} fragment(s), but the document is not migrated, so they cannot be stamped",
+                        s.id,
+                        frags.len()
+                    ));
+                }
+                st.stamped = st.doc_version;
+            }
+            Ok(Some(b)) => {
+                st.migrated = true;
+                let mut seen = BTreeSet::new();
+                let mut matched: Vec<&Fragment> = Vec::new();
+                for (i, r) in b.rows.iter().enumerate() {
+                    let at = format!("{}:{}", s.doc, b.begin + 4 + i);
+                    match frags.iter().find(|f| &f.row == r) {
+                        None => c.bad.push(format!(
+                            "INV-WS-62: {at}: block row has no fragment (hand-edited or invented; edit the fragment instead): {}",
+                            r.chars().take(80).collect::<String>()
+                        )),
+                        Some(f) if !seen.insert(f.path.clone()) => c.drift.push(format!(
+                            "INV-WS-62: {at}: duplicate block row of {}",
+                            f.path
+                        )),
+                        Some(f) => matched.push(f),
+                    }
+                }
+                let mut sorted = matched.clone();
+                sorted.sort_by(|a, b| (a.version, &a.slug).cmp(&(b.version, &b.slug)));
+                if matched != sorted {
+                    c.drift.push(format!(
+                        "INV-WS-62: {}: block rows are not in canonical order (version, then slug)",
+                        s.doc
+                    ));
+                }
+                let max = b.rows.iter().filter_map(|r| row_version(r)).max();
+                if let (Some(m), Some(d)) = (max, st.doc_version)
+                    && m != d
+                {
+                    c.drift.push(format!(
+                        "INV-WS-62: {}: Version row {d} != the highest version in the block, {m}",
+                        s.doc
+                    ));
+                }
+                for f in &frags {
+                    if !seen.contains(&f.path) {
+                        c.warnings.push(format!(
+                            "INV-WS-62: {} fragment {} pending (the next stamp PR applies it)",
+                            s.id, f.path
+                        ));
+                        st.pending.push(f.clone());
+                    }
+                }
+                st.block_rows = b.rows;
+                st.stamped = frags.iter().map(|f| f.version).max().or(st.doc_version);
+            }
+        }
+        c.states.insert(s.id.clone(), st);
+    }
+    for (dir, fs) in by_seam {
+        c.bad.push(format!(
+            "INV-WS-62: {CHANGELOG_DIR}/{dir}: {} fragment(s) of a seam with no catalogue entry",
+            fs.len()
+        ));
+    }
+    c
+}
+
+/// Whether a text holds git conflict markers.
+pub fn has_conflict_markers(text: &str) -> bool {
+    text.lines().any(|l| l.starts_with("<<<<<<< "))
+        && text.lines().any(|l| l.starts_with(">>>>>>> "))
 }
 
 /// What a stamp run would write.
@@ -431,19 +880,301 @@ pub struct Plan {
     pub stamped: BTreeMap<String, String>,
     /// Consistency warnings.
     pub warnings: Vec<String>,
+    /// Consistency drift on the committed tree (C4 order and duplicates, C5).
+    pub inconsistent: Vec<String>,
 }
 
 /// Computes the stamped view of the selected seams (empty = all): every pending fragment applied, the block
 /// regenerated, every derived version set to the stamped version, and the codegen outputs regenerated.
 pub fn plan(root: &Path, select: &[String]) -> Result<Plan> {
-    let _ = (root, select);
-    Ok(Plan::default())
+    plan_with(root, select, true)
+}
+
+/// [`plan`]; with `apply_pending` false the stamped version is the committed Version row and the block is left alone,
+/// so any change it finds is drift of the committed prefix.
+pub fn plan_with(root: &Path, select: &[String], apply_pending: bool) -> Result<Plan> {
+    let view0 = View::new(root);
+    let cat_text = view0.read(CATALOGUE)?;
+    if has_conflict_markers(&cat_text) {
+        return Err(bad(vec![format!(
+            "INV-WS-62: {CATALOGUE}: conflict markers"
+        )]));
+    }
+    let cat = Catalogue::parse(&cat_text)
+        .map_err(|e| bad(vec![format!("INV-WS-62: {CATALOGUE}: {e:#}")]))?;
+    let spec = Spec::load(root)?;
+    for s in select {
+        if cat.get(s).is_none() {
+            anyhow::bail!("seam-stamp: --seam {s} is not in {CATALOGUE}");
+        }
+    }
+    let c = consistency(&view0, &cat, &spec);
+    if !c.bad.is_empty() {
+        return Err(bad(c.bad));
+    }
+    let selected = |id: &str| select.is_empty() || select.iter().any(|s| s == id);
+    let stamped: BTreeMap<String, Version> = c
+        .states
+        .iter()
+        .filter(|(id, _)| selected(id))
+        .filter_map(|(id, st)| {
+            let v = if apply_pending {
+                st.stamped
+            } else {
+                st.doc_version
+            };
+            Some((id.clone(), v?))
+        })
+        .collect();
+    let mut p = Plan {
+        warnings: c.warnings.clone(),
+        inconsistent: c.drift.clone(),
+        stamped: stamped
+            .iter()
+            .map(|(k, v)| (k.clone(), v.to_string()))
+            .collect(),
+        ..Plan::default()
+    };
+    let mut view = View::new(root);
+    let mut errs = Vec::new();
+    let docs: BTreeSet<String> = cat.seam.iter().map(|s| s.doc.clone()).collect();
+    for s in &cat.seam {
+        if !selected(&s.id) {
+            continue;
+        }
+        let Ok(doc) = view.read(&s.doc) else { continue };
+        let st = c.states.get(&s.id).cloned().unwrap_or_default();
+        let mut new = doc.clone();
+        if st.migrated && apply_pending {
+            let rows: Vec<String> = st.fragments.iter().map(|f| f.row.clone()).collect();
+            if let Ok(Some(b)) = find_block(&s.id, &doc)
+                && rows != b.rows
+            {
+                p.drift.push(format!(
+                    "seam-stamp: drift {}:{} want {} generated row(s) have {}",
+                    s.doc,
+                    b.begin + 1,
+                    rows.len(),
+                    b.rows.len()
+                ));
+                new = with_block(&new, &b, &s.id, &rows);
+            }
+            p.pending.extend(st.pending.iter().map(|f| f.path.clone()));
+        }
+        if let Some(v) = stamped.get(&s.id) {
+            for h in spec.hits(&s.doc, &new) {
+                if h.kind == "version-row" && h.value != v.to_string() {
+                    p.drift.push(format!(
+                        "seam-stamp: drift {}:{} want {v} have {}",
+                        s.doc,
+                        h.line + 1,
+                        h.value
+                    ));
+                    new = replace_on_line(&new, h.line, &[(h.start, h.end, v.to_string())]);
+                }
+            }
+        }
+        if new != doc {
+            view.set(&s.doc, new);
+        }
+    }
+    let mut owners = OwnerCache::default();
+    let mut files = BTreeSet::new();
+    for r in spec.roots() {
+        files.extend(view.files_under(&r));
+    }
+    for path in files {
+        if docs.contains(&path) || !spec.touches(&path) {
+            continue;
+        }
+        let Ok(text) = view.read(&path) else { continue };
+        if !(text.contains("ersion") || text.contains("ERSION")) {
+            continue;
+        }
+        let hits: Vec<Hit> = spec
+            .hits(&path, &text)
+            .into_iter()
+            .filter(|h| h.kind != "codegen-hash" && h.kind != "version-row")
+            .collect();
+        if hits.is_empty() {
+            continue;
+        }
+        if has_conflict_markers(&text) {
+            errs.push(format!(
+                "INV-WS-62: {path}: conflict markers in a derived file"
+            ));
+            continue;
+        }
+        let lines: Vec<&str> = text.split('\n').collect();
+        let mut by_line: BTreeMap<usize, Vec<(usize, usize, String)>> = BTreeMap::new();
+        for h in &hits {
+            let seam = match h.kind.as_str() {
+                "catalogue" => catalogue_seam(&lines, h.line),
+                "version-const" => cat
+                    .version_const
+                    .iter()
+                    .find(|vc| vc.file == path && Some(&vc.name) == h.name.as_ref())
+                    .map(|vc| vc.seam.clone()),
+                "seam-version-const" => h.seam.clone().or_else(|| owners.owner(&view, &path)),
+                "schema-header" => crate::schemas::header(&path, &text).map(|(s, _)| s),
+                _ => None,
+            };
+            let Some(seam) = seam else {
+                errs.push(format!(
+                    "INV-WS-62: {path}:{}: a {} line whose seam cannot be found (a [[version-const]] not in the catalogue, a SEAM_VERSION in a crate that owns no seam, or a header without x-nv-stx-seam)",
+                    h.line + 1,
+                    h.kind
+                ));
+                continue;
+            };
+            if let Some(v) = stamped.get(&seam)
+                && h.value != v.to_string()
+            {
+                p.drift.push(format!(
+                    "seam-stamp: drift {path}:{} want {v} have {}",
+                    h.line + 1,
+                    h.value
+                ));
+                by_line
+                    .entry(h.line)
+                    .or_default()
+                    .push((h.start, h.end, v.to_string()));
+            }
+        }
+        if !by_line.is_empty() {
+            let mut new = text.clone();
+            for (line, ranges) in by_line {
+                new = replace_on_line(&new, line, &ranges);
+            }
+            view.set(&path, new);
+        }
+    }
+    regen(&mut view, &spec, &mut errs, &mut p.drift);
+    if !errs.is_empty() {
+        return Err(bad(errs));
+    }
+    p.changes = view.changes();
+    Ok(p)
+}
+
+/// The `id` of the `[[seam]]` table holding a catalogue line.
+fn catalogue_seam(lines: &[&str], at: usize) -> Option<String> {
+    let id = Regex::new(r#"^id\s*=\s*"(SEAM-\d{2})"\s*$"#).ok()?;
+    for l in lines[..=at.min(lines.len().saturating_sub(1))].iter().rev() {
+        if let Some(c) = id.captures(l) {
+            return Some(c[1].to_owned());
+        }
+        if l.starts_with("[[") || l.starts_with('[') {
+            return None;
+        }
+    }
+    None
+}
+
+/// The first `seams-owned` entry of the crate a file belongs to (nearest `Cargo.toml` with `[package]`).
+#[derive(Debug, Default)]
+struct OwnerCache(BTreeMap<String, Option<String>>);
+
+impl OwnerCache {
+    fn owner(&mut self, view: &View, path: &str) -> Option<String> {
+        let mut dir = path.rsplit_once('/').map(|(d, _)| d.to_owned());
+        while let Some(d) = dir {
+            if let Some(hit) = self.0.get(&d) {
+                return hit.clone();
+            }
+            if let Some(t) = view.read_opt(&format!("{d}/Cargo.toml"))
+                && let Ok(v) = toml::from_str::<toml::Value>(&t)
+                && let Some(pkg) = v.get("package")
+            {
+                let o = pkg
+                    .get("metadata")
+                    .and_then(|m| m.get("nv-stx"))
+                    .and_then(|m| m.get("seams-owned"))
+                    .and_then(|s| s.as_array())
+                    .and_then(|a| a.first())
+                    .and_then(|s| s.as_str())
+                    .map(str::to_owned);
+                self.0.insert(d, o.clone());
+                return o;
+            }
+            dir = d.rsplit_once('/').map(|(p, _)| p.to_owned());
+        }
+        None
+    }
+}
+
+/// Regenerates the codegen outputs on the view; an output that differs beyond its derived lines is bad input (run
+/// `cargo xtask codegen`), one that differs only there is a stamp edit.
+fn regen(view: &mut View, spec: &Spec, errs: &mut Vec<String>, drift: &mut Vec<String>) {
+    let outputs = generate_on(view, errs);
+    for (p, text) in outputs {
+        match view.read_opt(&p) {
+            Some(cur) if cur == text => {}
+            Some(cur) => {
+                let base: Tree = [(p.clone(), cur.clone())].into_iter().collect();
+                let head: Tree = [(p.clone(), text.clone())].into_iter().collect();
+                if only_derived_changes(spec, &base, &head) {
+                    for h in spec.hits(&p, &cur) {
+                        let new = spec
+                            .hits(&p, &text)
+                            .into_iter()
+                            .find(|n| n.line == h.line && n.group == h.group);
+                        if let Some(n) = new
+                            && n.value != h.value
+                        {
+                            drift.push(format!(
+                                "seam-stamp: drift {p}:{} want {} have {}",
+                                h.line + 1,
+                                n.value,
+                                h.value
+                            ));
+                        }
+                    }
+                    view.set(&p, text);
+                } else {
+                    errs.push(format!(
+                        "INV-WS-62: {p}: the committed output differs from what its generator makes beyond the derived lines; run `cargo xtask codegen` (CT-WS-13)"
+                    ));
+                }
+            }
+            None => errs.push(format!(
+                "INV-WS-62: {p}: generated output missing; run `cargo xtask codegen`"
+            )),
+        }
+    }
+}
+
+/// Runs the registered generators whose source exists on a view (errors-registry, dm-registry).
+fn generate_on(view: &View, errs: &mut Vec<String>) -> Vec<(String, String)> {
+    let mut outputs = Vec::new();
+    if view.read_opt(crate::errors_registry::KINDS).is_some() {
+        let names: Vec<String> = view
+            .files_under("schemas/errors")
+            .iter()
+            .filter_map(|p| p.strip_prefix("schemas/errors/"))
+            .filter(|n| !n.contains('/'))
+            .map(str::to_owned)
+            .collect();
+        let v = view.clone();
+        match crate::errors_registry::generate_with(&|p: &str| v.read(p), &names) {
+            Ok(o) => outputs.extend(o),
+            Err(e) => errs.push(format!(
+                "INV-WS-62: errors-registry on the stamped view: {e:#}"
+            )),
+        }
+    }
+    if let Some(src) = view.read_opt(crate::dm_registry::SOURCE) {
+        match crate::dm_registry::generate_from(&src) {
+            Ok(o) => outputs.extend(o),
+            Err(e) => errs.push(format!("INV-WS-62: dm-registry on the stamped view: {e:#}")),
+        }
+    }
+    outputs
 }
 
 /// The `--porcelain` lines: the changed paths, sorted.
 pub fn porcelain(p: &Plan) -> Vec<String> {
-    let _ = p;
-    vec![]
+    p.changes.keys().cloned().collect()
 }
 
 /// Writes the plan's changes to the tree; returns the paths written.
@@ -472,8 +1203,76 @@ pub fn render_patch_opts(
     changes: &BTreeMap<String, String>,
     empty_prefixes: bool,
 ) -> Result<String> {
-    let _ = (root, changes, empty_prefixes);
-    Ok(String::new())
+    static N: std::sync::atomic::AtomicUsize = std::sync::atomic::AtomicUsize::new(0);
+    let n = N.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+    let tmp =
+        std::env::temp_dir().join(format!("nvstx-seam-stamp-patch-{}-{n}", std::process::id()));
+    let _ = std::fs::remove_dir_all(&tmp);
+    let guard = TmpDir(tmp.clone());
+    for side in ["a", "b"] {
+        std::fs::create_dir_all(tmp.join(side))?;
+    }
+    for (p, text) in changes {
+        if let Ok(old) = std::fs::read(root.join(p)) {
+            let to = tmp.join("a").join(p);
+            if let Some(d) = to.parent() {
+                std::fs::create_dir_all(d)?;
+            }
+            std::fs::write(to, old)?;
+        }
+        let to = tmp.join("b").join(p);
+        if let Some(d) = to.parent() {
+            std::fs::create_dir_all(d)?;
+        }
+        std::fs::write(to, text)?;
+    }
+    let mut cmd = git(&tmp);
+    cmd.args([
+        "diff",
+        "--no-index",
+        "--no-color",
+        "--no-ext-diff",
+        "--no-textconv",
+        "--no-renames",
+        "--diff-algorithm=myers",
+        "-U3",
+    ]);
+    if empty_prefixes {
+        // plan-check A1: without these, git writes `a/a/<path>` and `git apply -p1` looks for `a/<path>`
+        cmd.args(["--src-prefix=", "--dst-prefix="]);
+    }
+    cmd.args(["a", "b"]);
+    let out = cmd.output().context("running git diff --no-index")?;
+    drop(guard);
+    if !matches!(out.status.code(), Some(0 | 1)) {
+        anyhow::bail!(
+            "git diff --no-index failed ({}): {}",
+            out.status,
+            String::from_utf8_lossy(&out.stderr).trim()
+        );
+    }
+    let text = String::from_utf8(out.stdout).context("git diff output is not UTF-8")?;
+    // one chunk per file, sorted by its header line, so the bytes do not depend on git's directory walk
+    let mut chunks: Vec<String> = Vec::new();
+    for l in text.split_inclusive('\n') {
+        if l.starts_with("diff --git ") || chunks.is_empty() {
+            chunks.push(String::new());
+        }
+        if let Some(c) = chunks.last_mut() {
+            c.push_str(l);
+        }
+    }
+    chunks.sort_by(|a, b| a.lines().next().cmp(&b.lines().next()));
+    Ok(chunks.concat())
+}
+
+/// Removes a scratch directory on drop.
+struct TmpDir(PathBuf);
+
+impl Drop for TmpDir {
+    fn drop(&mut self) {
+        let _ = std::fs::remove_dir_all(&self.0);
+    }
 }
 
 /// Files as text, by repository path.
@@ -498,15 +1297,99 @@ pub struct DerivedEdit {
 /// that exists in both, or any change inside the Changelog block. New derived lines (a new schema file, a new owning
 /// crate) and the codegen-hash lines (governed by `codegen --check`) are not edits.
 pub fn derived_edits(spec: &Spec, base: &Tree, head: &Tree) -> Vec<DerivedEdit> {
-    let _ = (spec, base, head);
-    vec![]
+    let mut out = Vec::new();
+    for (path, h) in head {
+        let Some(b) = base.get(path) else { continue };
+        if b == h {
+            continue;
+        }
+        let block = |t: &str| -> Option<Vec<String>> {
+            let (a, z) = spec.block_range(path, t)?;
+            Some(
+                t.lines()
+                    .skip(a)
+                    .take(z - a + 1)
+                    .map(str::to_owned)
+                    .collect(),
+            )
+        };
+        let (bb, hb) = (block(b), block(h));
+        if bb != hb {
+            let line = spec.block_range(path, h).map_or(1, |(a, _)| a + 1);
+            let n = |x: &Option<Vec<String>>| x.as_ref().map_or(0, |v| v.len().saturating_sub(4));
+            out.push(DerivedEdit {
+                path: path.clone(),
+                line,
+                kind: "changelog-block".into(),
+                base: format!("{} row(s)", n(&bb)),
+                head: format!("{} row(s)", n(&hb)),
+            });
+        }
+        let keyed = |t: &str| -> Vec<((String, String, String), String, usize)> {
+            let lines: Vec<&str> = t.split('\n').collect();
+            let hits: Vec<Hit> = spec
+                .hits(path, t)
+                .into_iter()
+                .filter(|x| x.kind != "codegen-hash")
+                .collect();
+            hits.iter()
+                .map(|x| {
+                    let line = lines.get(x.line).copied().unwrap_or_default();
+                    let mut shape = line.to_owned();
+                    let mut on: Vec<&Hit> = hits.iter().filter(|y| y.line == x.line).collect();
+                    on.sort_by_key(|y| std::cmp::Reverse(y.start));
+                    for y in on {
+                        shape.replace_range(y.start..y.end, "\u{0}");
+                    }
+                    let seam = match x.kind.as_str() {
+                        "catalogue" => catalogue_seam(&lines, x.line).unwrap_or_default(),
+                        _ => x.seam.clone().unwrap_or_default(),
+                    };
+                    if x.kind == "version-row" {
+                        shape.clear();
+                    }
+                    ((x.kind.clone(), seam, shape), x.value.clone(), x.line)
+                })
+                .collect()
+        };
+        let mut pool: Vec<(_, String, usize)> = keyed(b);
+        for (key, value, line) in keyed(h) {
+            let Some(i) = pool.iter().position(|(k, _, _)| *k == key) else {
+                continue; // a new derived line: it must carry the base's stamped version (checked elsewhere)
+            };
+            let (_, old, _) = pool.remove(i);
+            if old != value {
+                out.push(DerivedEdit {
+                    path: path.clone(),
+                    line: line + 1,
+                    kind: key.0.clone(),
+                    base: old,
+                    head: value,
+                });
+            }
+        }
+    }
+    out
 }
 
 /// True when every changed line between the two trees lies inside a derived region (and no file appears or goes):
 /// the pure-stamp change of plan-check A4, and the derived-spec coverage oracle.
 pub fn only_derived_changes(spec: &Spec, base: &Tree, head: &Tree) -> bool {
-    let _ = (spec, base, head);
-    true
+    let keys: BTreeSet<&String> = base.keys().chain(head.keys()).collect();
+    keys.into_iter().all(|k| match (base.get(k), head.get(k)) {
+        (Some(b), Some(h)) => {
+            let mask = |t: &str| -> Vec<String> {
+                let d = spec.derived_lines(k, t);
+                t.split('\n')
+                    .enumerate()
+                    .filter(|(i, _)| !d.contains(i))
+                    .map(|(_, l)| l.to_owned())
+                    .collect()
+            };
+            b == h || mask(b) == mask(h)
+        }
+        _ => false,
+    })
 }
 
 /// Reads `paths` at a git revision; a path absent there is absent from the tree. `None` when git fails.
@@ -573,15 +1456,43 @@ pub enum StampState {
 
 /// The stamp state of a tree.
 pub fn stamp_state(root: &Path) -> StampState {
-    let _ = root;
-    StampState::Clean
+    let prefix = match plan_with(root, &[], false) {
+        Ok(p) => p,
+        Err(e) => return StampState::Drift(vec![format!("{e:#}")]),
+    };
+    if !prefix.inconsistent.is_empty() {
+        return StampState::Drift(prefix.inconsistent);
+    }
+    if !prefix.changes.is_empty() {
+        return StampState::Drift(
+            prefix
+                .changes
+                .keys()
+                .map(|k| format!("{k}: a derived version disagrees with its committed Version row"))
+                .collect(),
+        );
+    }
+    match plan(root, &[]) {
+        Ok(p) if p.pending.is_empty() => StampState::Clean,
+        Ok(p) => StampState::Pending(p.pending.len()),
+        Err(e) => StampState::Drift(vec![format!("{e:#}")]),
+    }
 }
 
 /// Plan-check A5 as approved: dist always refuses drift; pending fragments are refused only when `strict` (package-core
 /// and release-profile builds that are not examples), else noted as `dist: stamps pending: <n>`.
 pub fn dist_decision(state: &StampState, strict: bool) -> Result<Option<String>, String> {
-    let _ = (state, strict);
-    Ok(None)
+    match state {
+        StampState::Clean => Ok(None),
+        StampState::Pending(n) if strict => Err(format!(
+            "stamps pending: {n} changelog fragment(s) not stamped; a release build needs a stamped tree (`cargo xtask seam-stamp --check`, SEAM-01 §3.21 R3)"
+        )),
+        StampState::Pending(n) => Ok(Some(format!("dist: stamps pending: {n}"))),
+        StampState::Drift(v) => Err(format!(
+            "seam stamps drift (an inconsistent tree, SEAM-01 §3.21): {}",
+            v.join("; ")
+        )),
+    }
 }
 
 /// Owner ruling R3: refuses pending fragments and drift.
@@ -637,6 +1548,9 @@ pub const VERSION_LITERAL_NOT_SCANNED: &[(&str, &str)] = &[
 /// One literal site: `(1-based line, message)`.
 pub type LiteralSite = (usize, String);
 
+/// Maps a crate identifier (or `None`, the file's own crate) to `(seam, current version)`.
+pub type SeamOf<'a> = &'a dyn Fn(Option<&str>) -> Option<(String, String)>;
+
 /// The version-literal check (owner ruling on A2): a `SEAM_VERSION`, `*_SEAM_VERSION` or `seam_version` value set to or
 /// compared with a string literal equal to its seam's current document version, outside a derived line. `seam_of` maps
 /// a crate identifier (`nv_stx_dcbor`) or `None` (the file's own crate) to `(seam, current version)`.
@@ -644,25 +1558,367 @@ pub fn version_literal_sites(
     path: &str,
     text: &str,
     spec: &Spec,
-    seam_of: &dyn Fn(Option<&str>) -> Option<(String, String)>,
+    seam_of: SeamOf<'_>,
 ) -> Vec<LiteralSite> {
-    let _ = (path, text, spec, seam_of);
-    vec![]
+    let code = strip_rust_noncode(text);
+    if code.len() != text.len() {
+        return vec![(1, "the version-literal scan could not map this file".into())];
+    }
+    let (Ok(ident), Ok(lit)) = (
+        Regex::new(r"(?:\b([a-z_][a-z0-9_]*)::)?\b([A-Z0-9_]*SEAM_VERSION|seam_version)\b"),
+        Regex::new(r#"b?"(\d+\.\d+)(?:\\0)?""#),
+    ) else {
+        return vec![];
+    };
+    let derived: BTreeSet<usize> = spec.hits(path, text).iter().map(|h| h.line).collect();
+    let line_of = |pos: usize| text[..pos].matches('\n').count();
+    let cb = code.as_bytes();
+    let mut out: BTreeMap<usize, String> = BTreeMap::new();
+    for c in ident.captures_iter(&code) {
+        let Some(id) = c.get(2) else { continue };
+        let pos = id.start();
+        if derived.contains(&line_of(pos)) {
+            continue;
+        }
+        let krate = c
+            .get(1)
+            .map(|k| k.as_str())
+            .filter(|k| !["crate", "self", "super"].contains(k));
+        let Some((seam, ver)) = seam_of(krate) else {
+            continue;
+        };
+        let ls = text[..pos].rfind('\n').map_or(0, |i| i + 1);
+        let le = text[pos..].find('\n').map_or(text.len(), |i| pos + i);
+        // the statement around the identifier (a preprocessor line is its own statement), at most 4 lines each way
+        let (s, e) = if text[ls..le].trim_start().starts_with('#') {
+            (ls, le)
+        } else {
+            let (mut depth, mut s, mut nl) = (0i32, pos, 0);
+            while s > 0 {
+                let ch = cb[s - 1];
+                if ch == b'\n' {
+                    nl += 1;
+                    if nl > 4 {
+                        break;
+                    }
+                }
+                match ch {
+                    b')' | b']' => depth += 1,
+                    b'(' | b'[' if depth > 0 => depth -= 1,
+                    b';' | b'{' | b'}' if depth == 0 => break,
+                    _ => {}
+                }
+                s -= 1;
+            }
+            let (mut depth, mut e, mut nl) = (0i32, id.end(), 0);
+            while e < cb.len() {
+                let ch = cb[e];
+                if ch == b'\n' {
+                    nl += 1;
+                    if nl > 4 {
+                        break;
+                    }
+                }
+                match ch {
+                    b'(' | b'[' | b'{' => depth += 1,
+                    b')' | b']' | b'}' if depth == 0 => break,
+                    b')' | b']' | b'}' => depth -= 1,
+                    b';' if depth == 0 => break,
+                    _ => {}
+                }
+                e += 1;
+            }
+            (s, e)
+        };
+        let window = &text[s..e];
+        if lit.captures_iter(window).any(|l| l[1] == *ver) {
+            let first = s + (window.len() - window.trim_start().len());
+            out.entry(line_of(first) + 1).or_insert(format!(
+                "a {seam} seam-version value is set to or compared with the literal \"{ver}\" (its current document version)"
+            ));
+        }
+    }
+    out.into_iter().collect()
+}
+
+fn usage(msg: &str) -> anyhow::Error {
+    anyhow::anyhow!(
+        "{msg}\nusage: cargo xtask seam-stamp [--seam SEAM-NN]... [--check [--porcelain]] [--patch PATH] [--derived-edits BASE-REV]\n       cargo xtask seam-changelog [--seam SEAM-NN]... [--check] [--migrate [--patch PATH] [--verify SHA]]"
+    )
+}
+
+/// The parsed flags of both commands.
+#[derive(Debug, Default)]
+struct Flags {
+    seams: Vec<String>,
+    check: bool,
+    porcelain: bool,
+    migrate: bool,
+    patch: Option<String>,
+    verify: Option<String>,
+    derived_edits: Option<String>,
+}
+
+fn parse_flags(args: &[String], allowed: &[&str]) -> Result<Flags> {
+    let mut f = Flags::default();
+    let mut it = args.iter();
+    while let Some(a) = it.next() {
+        if !allowed.contains(&a.as_str()) {
+            return Err(usage(&format!("unknown argument {a:?}")));
+        }
+        let mut val = || {
+            it.next()
+                .cloned()
+                .ok_or_else(|| usage(&format!("{a} needs a value")))
+        };
+        match a.as_str() {
+            "--seam" => f.seams.push(val()?),
+            "--check" => f.check = true,
+            "--porcelain" => f.porcelain = true,
+            "--migrate" => f.migrate = true,
+            "--patch" => f.patch = Some(val()?),
+            "--verify" => f.verify = Some(val()?),
+            "--derived-edits" => f.derived_edits = Some(val()?),
+            _ => return Err(usage(&format!("unknown argument {a:?}"))),
+        }
+    }
+    Ok(f)
+}
+
+fn write_patch(root: &Path, path: &str, changes: &BTreeMap<String, String>) -> Result<usize> {
+    let text = render_patch(root, changes)?;
+    let to = PathBuf::from(path);
+    if let Some(d) = to.parent().filter(|d| !d.as_os_str().is_empty()) {
+        std::fs::create_dir_all(d)?;
+    }
+    std::fs::write(&to, &text).with_context(|| format!("writing {path}"))?;
+    Ok(text.len())
 }
 
 /// `cargo xtask seam-stamp [--seam SEAM-NN]... [--check [--porcelain]] [--patch <path>] [--derived-edits <base-rev>]`.
+#[allow(clippy::print_stdout)] // CLI report
 pub fn run_stamp(root: &Path, args: &[String]) -> Result<bool> {
-    let _ = (root, args);
+    let fl = parse_flags(
+        args,
+        &[
+            "--seam",
+            "--check",
+            "--porcelain",
+            "--patch",
+            "--derived-edits",
+        ],
+    )?;
+    if fl.porcelain && !fl.check {
+        return Err(usage("--porcelain needs --check"));
+    }
+    if fl.check && fl.patch.is_some() {
+        return Err(usage("--check and --patch are exclusive"));
+    }
+    if let Some(base) = &fl.derived_edits {
+        if fl.check || fl.patch.is_some() || !fl.seams.is_empty() {
+            return Err(usage("--derived-edits stands alone"));
+        }
+        return run_derived_edits(root, base);
+    }
+    let p = plan(root, &fl.seams)?;
+    if fl.check {
+        if fl.porcelain {
+            for x in porcelain(&p) {
+                println!("{x}");
+            }
+        } else {
+            for w in &p.warnings {
+                println!("  warning: {w}");
+            }
+            for d in &p.drift {
+                println!("{d}");
+            }
+            for x in &p.pending {
+                println!("seam-stamp: pending {x}");
+            }
+            println!(
+                "seam-stamp --check: {} file(s) would change, {} fragment(s) pending",
+                p.changes.len(),
+                p.pending.len()
+            );
+        }
+        return Ok(p.changes.is_empty());
+    }
+    if let Some(path) = &fl.patch {
+        let n = write_patch(root, path, &p.changes)?;
+        println!(
+            "seam-stamp: wrote {path} ({} file(s), {n} bytes; {} fragment(s) applied)",
+            p.changes.len(),
+            p.pending.len()
+        );
+        return Ok(true);
+    }
+    for w in apply(root, &p)? {
+        println!("seam-stamp: wrote {w}");
+    }
     Ok(true)
+}
+
+/// `--derived-edits <base-rev>`: the hand edits of derived regions between the revision and the working tree.
+#[allow(clippy::print_stdout)] // CLI report
+fn run_derived_edits(root: &Path, base: &str) -> Result<bool> {
+    let ok = git(root)
+        .args(["rev-parse", "--verify", "-q", &format!("{base}^{{commit}}")])
+        .output()
+        .context("running git")?;
+    if !ok.status.success() {
+        anyhow::bail!("seam-stamp: --derived-edits {base}: not a commit");
+    }
+    let lines = |args: &[&str]| -> Result<Vec<String>> {
+        let o = git(root).args(args).output().context("running git")?;
+        if !o.status.success() {
+            anyhow::bail!(
+                "git {args:?} failed: {}",
+                String::from_utf8_lossy(&o.stderr)
+            );
+        }
+        Ok(String::from_utf8_lossy(&o.stdout)
+            .lines()
+            .map(str::to_owned)
+            .collect())
+    };
+    let mut changed = lines(&["diff", "--name-only", base])?;
+    changed.extend(lines(&["ls-files", "--others", "--exclude-standard"])?);
+    changed.sort();
+    changed.dedup();
+    let spec = Spec::load(root)?;
+    let Some(b) = git_tree(root, base, &changed) else {
+        anyhow::bail!("seam-stamp: cannot read {base}");
+    };
+    let edits = derived_edits(&spec, &b, &disk_tree(root, &changed));
+    for e in &edits {
+        println!(
+            "seam-stamp: derived edit {}:{} {} {} -> {}",
+            e.path, e.line, e.kind, e.base, e.head
+        );
+    }
+    println!(
+        "seam-stamp --derived-edits: {} edit(s) of derived regions since {base} ({} changed file(s))",
+        edits.len(),
+        changed.len()
+    );
+    Ok(edits.is_empty())
+}
+
+/// The block part only: each migrated document's block regenerated from its fragments.
+pub fn plan_blocks(root: &Path, select: &[String]) -> Result<Plan> {
+    let view0 = View::new(root);
+    let cat = Catalogue::parse(&view0.read(CATALOGUE)?)
+        .map_err(|e| bad(vec![format!("INV-WS-62: {CATALOGUE}: {e:#}")]))?;
+    let spec = Spec::load(root)?;
+    let c = consistency(&view0, &cat, &spec);
+    if !c.bad.is_empty() {
+        return Err(bad(c.bad));
+    }
+    let mut view = View::new(root);
+    let mut p = Plan {
+        warnings: c.warnings.clone(),
+        ..Plan::default()
+    };
+    for s in &cat.seam {
+        if !(select.is_empty() || select.contains(&s.id)) {
+            continue;
+        }
+        let Some(st) = c.states.get(&s.id) else {
+            continue;
+        };
+        let Ok(doc) = view.read(&s.doc) else { continue };
+        let rows: Vec<String> = st.fragments.iter().map(|f| f.row.clone()).collect();
+        if let Ok(Some(b)) = find_block(&s.id, &doc)
+            && rows != b.rows
+        {
+            p.drift.push(format!(
+                "seam-changelog: drift {}:{} want {} generated row(s) have {}",
+                s.doc,
+                b.begin + 1,
+                rows.len(),
+                b.rows.len()
+            ));
+            p.pending.extend(st.pending.iter().map(|f| f.path.clone()));
+            view.set(&s.doc, with_block(&doc, &b, &s.id, &rows));
+        }
+    }
+    p.changes = view.changes();
+    Ok(p)
 }
 
 /// `cargo xtask seam-changelog [--seam SEAM-NN]... [--check] [--migrate [--patch <path>] [--verify <sha>]]`.
+#[allow(clippy::print_stdout)] // CLI report
 pub fn run_changelog(root: &Path, args: &[String]) -> Result<bool> {
-    let _ = (root, args);
+    let fl = parse_flags(
+        args,
+        &["--seam", "--check", "--migrate", "--patch", "--verify"],
+    )?;
+    if fl.migrate {
+        if fl.check {
+            return Err(usage("--migrate and --check are exclusive"));
+        }
+        if let Some(sha) = &fl.verify {
+            if fl.patch.is_some() || !fl.seams.is_empty() {
+                return Err(usage("--verify covers every seam and writes nothing"));
+            }
+            let f = crate::seam_migrate::verify(root, sha)?;
+            return Ok(f.report("seam-changelog --migrate --verify"));
+        }
+        let m = crate::seam_migrate::migrate(root, &fl.seams)?;
+        for n in &m.notes {
+            println!("  note: {n}");
+        }
+        for (seam, n) in &m.counts {
+            println!("seam-changelog: {seam}: {n} entr(y/ies)");
+        }
+        let fragments = m
+            .changes
+            .keys()
+            .filter(|k| k.starts_with(CHANGELOG_DIR))
+            .count();
+        println!(
+            "seam-changelog --migrate: {} document(s), {fragments} fragment(s), {} entr(y/ies)",
+            m.counts.len(),
+            m.counts.values().sum::<usize>()
+        );
+        let p = Plan {
+            changes: m.changes,
+            ..Plan::default()
+        };
+        if let Some(path) = &fl.patch {
+            let n = write_patch(root, path, &p.changes)?;
+            println!(
+                "seam-changelog: wrote {path} ({} file(s), {n} bytes)",
+                p.changes.len()
+            );
+            return Ok(true);
+        }
+        let n = apply(root, &p)?.len();
+        println!("seam-changelog: wrote {n} file(s)");
+        return Ok(true);
+    }
+    if fl.patch.is_some() || fl.verify.is_some() {
+        return Err(usage("--patch and --verify need --migrate"));
+    }
+    let p = plan_blocks(root, &fl.seams)?;
+    if fl.check {
+        for d in &p.drift {
+            println!("{d}");
+        }
+        println!(
+            "seam-changelog --check: {} document(s) would change",
+            p.changes.len()
+        );
+        return Ok(p.changes.is_empty());
+    }
+    for w in apply(root, &p)? {
+        println!("seam-changelog: wrote {w}");
+    }
     Ok(true)
 }
 
-/// The version-literal check over the tree's Rust and native sources.
+/// The version-literal check over the tree's Rust sources and the native (SEAM-10) C and C++ sources.
 pub fn literal_findings(
     root: &Path,
     pkgs: &[crate::workspace::Pkg],
@@ -670,17 +1926,222 @@ pub fn literal_findings(
     spec: &Spec,
     f: &mut Findings,
 ) {
-    let _ = (root, pkgs, cat, spec, f);
+    let by_ident: BTreeMap<String, &crate::workspace::Pkg> =
+        pkgs.iter().map(|p| (p.name.replace('-', "_"), p)).collect();
+    let owned = |p: &crate::workspace::Pkg| p.meta_list("seams-owned").first().cloned();
+    for d in [
+        "crates",
+        "services",
+        "providers",
+        "tools",
+        "tests",
+        "plugins",
+        "native",
+        "fuzz",
+    ] {
+        for p in walk(&root.join(d)) {
+            let r = rel(root, &p);
+            let ext = p
+                .extension()
+                .map(|e| e.to_string_lossy().into_owned())
+                .unwrap_or_default();
+            let native =
+                r.starts_with("native/") && ["h", "c", "cc", "cpp", "hpp"].contains(&ext.as_str());
+            if ext != "rs" && !native {
+                continue;
+            }
+            let Ok(text) = read(&p) else { continue };
+            if !(text.contains("SEAM_VERSION") || text.contains("seam_version")) {
+                continue;
+            }
+            // native/ is SEAM-10's (the skill-gate map); a Rust file belongs to the crate whose directory holds it
+            let file_seam: Option<String> = if native {
+                Some("SEAM-10".into())
+            } else {
+                pkgs.iter()
+                    .filter(|k| p.starts_with(&k.dir))
+                    .max_by_key(|k| k.dir.as_os_str().len())
+                    .and_then(owned)
+            };
+            let seam_of = |krate: Option<&str>| {
+                let s = match krate {
+                    None => file_seam.clone(),
+                    Some(k) => by_ident.get(k).and_then(|p| owned(p)),
+                }?;
+                Some((s.clone(), cat.get(&s)?.version.clone()))
+            };
+            for (line, msg) in version_literal_sites(&r, &text, spec, &seam_of) {
+                match VERSION_LITERAL_ALLOW.iter().find(|(a, _)| *a == r) {
+                    Some((_, why)) => f.warn(format!(
+                        "INV-WS-62: {r}:{line}: allowed seam-version literal ({why})"
+                    )),
+                    None => f.err(format!(
+                        "INV-WS-62: {r}:{line}: {msg}; compare with the crate's SEAM_VERSION or the catalogue, so a stamp never breaks it"
+                    )),
+                }
+            }
+        }
+    }
 }
 
 /// The version checks of check-seams, check-schemas and codegen on a tree (R2 runs them on the stamped view).
 pub fn stamped_view_findings(root: &Path, pkgs: &[crate::workspace::Pkg], f: &mut Findings) {
-    let _ = (root, pkgs, f);
+    view_findings(&View::new(root), pkgs, f);
+}
+
+/// [`stamped_view_findings`] on a view: the catalogue against each Version row, `SEAM_VERSION`/`SEAM_VERSIONS`,
+/// `[[version-const]]`s, every schema header (check-schemas' own reader) and the codegen outputs and hash lines.
+pub fn view_findings(view: &View, pkgs: &[crate::workspace::Pkg], f: &mut Findings) {
+    let cat = match view.read(CATALOGUE).and_then(|t| Catalogue::parse(&t)) {
+        Ok(c) => c,
+        Err(e) => {
+            f.err(format!("{CATALOGUE}: {e:#}"));
+            return;
+        }
+    };
+    let mut docs = BTreeMap::new();
+    for s in &cat.seam {
+        let Ok(t) = view.read(&s.doc) else {
+            f.err(format!("{}: document {} missing", s.id, s.doc));
+            continue;
+        };
+        let d = crate::seams::SeamDoc::parse(&t);
+        if d.version != s.version {
+            f.err(format!(
+                "INV-WS-30: {}: seam-catalogue.toml version {} != document Version {}",
+                s.id, s.version, d.version
+            ));
+        }
+        docs.insert(s.id.clone(), (d, t));
+    }
+    for p in pkgs {
+        let srcs: Vec<(String, String)> = crate::layers::rust_sources(&p.dir.join("src"))
+            .into_iter()
+            .map(|(abs, t)| {
+                let r = rel(&view.root, Path::new(&abs));
+                let t = view.overlay.get(&r).cloned().unwrap_or(t);
+                (abs, t)
+            })
+            .collect();
+        crate::seams::check_seam_version(p, &srcs, &cat, f);
+    }
+    for vc in &cat.version_const {
+        let srcs = vec![(vc.file.clone(), view.read(&vc.file).unwrap_or_default())];
+        let want = cat
+            .get(&vc.seam)
+            .map(|s| s.version.clone())
+            .unwrap_or_default();
+        if crate::seams::version_consts(&srcs, &vc.name) != vec![want.clone()] {
+            f.err(format!(
+                "INV-WS-30: {}: {} must equal {} version {want}",
+                vc.file, vc.name, vc.seam
+            ));
+        }
+    }
+    let files: Vec<(String, String)> = view
+        .files_under("schemas")
+        .into_iter()
+        .map(|p| {
+            let t = view.read(&p).unwrap_or_default();
+            (p, t)
+        })
+        .collect();
+    let sf = crate::schemas::check(&view.root, &files, &cat, &docs);
+    for e in sf.errors {
+        f.err(e);
+    }
+    let mut errs = Vec::new();
+    let outputs = generate_on(view, &mut errs);
+    for e in errs {
+        f.err(e);
+    }
+    let mut outs = Vec::new();
+    for (name, dir, src) in [
+        (
+            crate::errors_registry::NAME,
+            crate::errors_registry::OUT_DIR,
+            crate::errors_registry::KINDS,
+        ),
+        (
+            crate::dm_registry::NAME,
+            crate::dm_registry::OUT_DIR,
+            crate::dm_registry::SOURCE,
+        ),
+    ] {
+        if view.read_opt(src).is_none() {
+            continue;
+        }
+        let ours: Vec<(String, String)> = outputs
+            .iter()
+            .filter(|(p, _)| p.starts_with(&format!("{dir}/")))
+            .cloned()
+            .collect();
+        let on_disk: Vec<(String, String)> = view
+            .files_under(dir)
+            .into_iter()
+            .map(|p| {
+                let t = view.read(&p).unwrap_or_default();
+                (p, t)
+            })
+            .collect();
+        crate::codegen::compare_outputs(name, &ours, &on_disk, f);
+        outs.extend(on_disk.into_iter().map(|(p, _)| p));
+    }
+    for p in outs {
+        let text = view.read(&p).unwrap_or_default();
+        crate::codegen::check_file(
+            &p,
+            &text,
+            &|s| view.read(s).ok().map(|t| sha256_hex(t.as_bytes())),
+            f,
+        );
+    }
 }
 
 /// check-seams' INV-WS-62 part: the spec, rules C1-C6, the stamped view (R2) and the version-literal check.
 pub fn check_seams(root: &Path, pkgs: &[crate::workspace::Pkg], cat: &Catalogue, f: &mut Findings) {
-    let _ = (root, pkgs, cat, f, sha256_hex(b""), strip_rust_noncode(""));
+    let spec = match Spec::load(root) {
+        Ok(s) => s,
+        Err(e) => {
+            f.err(format!("{e:#}"));
+            return;
+        }
+    };
+    let c = consistency(&View::new(root), cat, &spec);
+    for e in c.bad.iter().chain(&c.drift) {
+        f.err(e.clone());
+    }
+    for w in &c.warnings {
+        f.warn(w.clone());
+    }
+    if c.bad.is_empty() {
+        match plan(root, &[]) {
+            Err(e) => f.err(format!(
+                "INV-WS-62: the stamped view cannot be built: {e:#}"
+            )),
+            Ok(p) => {
+                let mut v = View::new(root);
+                for (k, t) in &p.changes {
+                    let base: Tree = [(k.clone(), v.read(k).unwrap_or_default())]
+                        .into_iter()
+                        .collect();
+                    let head: Tree = [(k.clone(), t.clone())].into_iter().collect();
+                    if !only_derived_changes(&spec, &base, &head) {
+                        f.err(format!(
+                            "INV-WS-62: the stamp would edit {k} outside every seam-derived.toml region"
+                        ));
+                    }
+                    v.set(k, t.clone());
+                }
+                let mut fv = Findings::default();
+                view_findings(&v, pkgs, &mut fv);
+                for e in fv.errors {
+                    f.err(format!("INV-WS-62: stamped view: {e}"));
+                }
+            }
+        }
+    }
+    literal_findings(root, pkgs, cat, &spec, f);
 }
 
 #[cfg(test)]
@@ -738,7 +2199,12 @@ pub(crate) mod testutil {
     /// fixture header, a wire version equal to the seam version, a test-literal string).
     pub(crate) fn synth(ct: &str) -> Scratch {
         let s = Scratch::new(ct);
-        s.w(SPEC, REAL_SPEC);
+        // the real spec, its own SEAM-01 header at the fixture's SEAM-01 version
+        let header = Regex::new(r"(?m)^# x-nv-stx-seam-version: \d+\.\d+$").unwrap();
+        s.w(
+            SPEC,
+            &header.replace(REAL_SPEC, "# x-nv-stx-seam-version: 0.2"),
+        );
         s.w(
             CATALOGUE,
             "# x-nv-stx-seam: SEAM-01\n# x-nv-stx-seam-version: 0.2\n\n[[seam]]\nid      = \"SEAM-01\"\nslug    = \"workspace-crates\"\ncode    = \"WS\"\nversion = \"0.2\"\ndoc     = \"PLANS/architecture/seams/SEAM-01-workspace-crates.md\"\nskill   = \"s\"\n\n[[seam]]\nid      = \"SEAM-07\"\nslug    = \"s3-api\"\ncode    = \"S3\"\nversion = \"0.10\"\ndoc     = \"PLANS/architecture/seams/SEAM-07-s3-api.md\"\nskill   = \"s\"\n\n[[version-const]]\nseam = \"SEAM-07\"\nfile = \"crates/nv-stx-s3/src/admin.rs\"\nname = \"ADMIN_SEAM_VERSION\"\n",
@@ -1442,9 +2908,13 @@ mod tests {
         s.w(
             CATALOGUE,
             &cat.replace(
-                "version = \"0.10\"",
-                "<<<<<<< ours\nversion = \"0.10\"\n=======\nversion = \"0.12\"\n>>>>>>> theirs",
+                "version = \"0.11\"",
+                "<<<<<<< ours\nversion = \"0.11\"\n=======\nversion = \"0.12\"\n>>>>>>> theirs",
             ),
+        );
+        assert!(
+            s.r(CATALOGUE).contains("<<<<<<< ours"),
+            "harness: markers written"
         );
         let e = plan(&s.0, &[]).unwrap_err();
         assert_eq!(exit_code(&e), 3, "conflict markers: {e:#}");
@@ -1609,8 +3079,9 @@ mod tests {
             let hits = spec.hits(&path, &text);
             for (i, l) in text.lines().enumerate() {
                 let is_header = l.contains("x-nv-stx-seam-version");
-                let wire =
-                    path == "schemas/rpc/features.toml" || (ver.is_match(l) && num.is_match(l));
+                // the catalogue's own `version =` lines are the seam versions (kind catalogue), not wire versions
+                let wire = path == "schemas/rpc/features.toml"
+                    || (path != CATALOGUE && ver.is_match(l) && num.is_match(l));
                 if is_header {
                     headers += usize::from(hits.iter().any(|h| h.line == i));
                     continue;
@@ -1788,7 +3259,9 @@ mod tests {
     }
 
     /// R2: check-seams runs the version checks on the stamped view, so a fragment whose stamp would leave a broken tree
-    /// fails its own PR. Here a `[[version-const]]` the spec cannot see (`pub(crate)`) would stay behind.
+    /// fails its own PR. Here a one-line JSON schema, whose header check-schemas reads but no spec line matches (the
+    /// JSON header entry takes one key per line), would stay behind. A version-carrying constant the spec cannot see
+    /// (`pub(crate)`) is caught earlier, on the committed tree, by the version-literal check.
     #[test]
     fn ct_ws_64_stamped_view_checked() {
         let s = synth("ct-ws-64-r2");
@@ -1796,9 +3269,10 @@ mod tests {
         let mut f = Findings::default();
         check_seams(&s.0, &pkgs, &cat_of(&s), &mut f);
         assert!(f.ok(), "PRESERVE: {f:?}");
+        let min = "schemas/s3/min.v1.schema.json";
         s.w(
-            "crates/nv-stx-s3/src/admin.rs",
-            "pub(crate) const ADMIN_SEAM_VERSION: &str = \"0.10\";\n",
+            min,
+            "{\"x-nv-stx-seam\":\"SEAM-07\",\"x-nv-stx-seam-version\":\"0.10\",\"type\":\"object\"}\n",
         );
         let mut f = Findings::default();
         check_seams(&s.0, &pkgs, &cat_of(&s), &mut f);
@@ -1809,11 +3283,20 @@ mod tests {
         );
         let mut f = Findings::default();
         check_seams(&s.0, &pkgs, &cat_of(&s), &mut f);
-        assert!(
-            f.has("stamped view") && f.has("ADMIN_SEAM_VERSION"),
-            "DENY: {f:?}"
-        );
+        assert!(f.has("stamped view") && f.has(min), "DENY: {f:?}");
         assert!(f.warnings.iter().any(|w| w.contains("pending")), "{f:?}");
+        s.rm(min);
+        let admin = "crates/nv-stx-s3/src/admin.rs";
+        s.w(
+            admin,
+            "pub(crate) const ADMIN_SEAM_VERSION: &str = \"0.10\";\n",
+        );
+        let mut f = Findings::default();
+        check_seams(&s.0, &pkgs, &cat_of(&s), &mut f);
+        assert!(
+            f.has(&format!("{admin}:1")),
+            "DENY on the committed tree: {f:?}"
+        );
     }
 
     pub(crate) fn synth_pkgs(s: &Scratch) -> Vec<crate::workspace::Pkg> {
@@ -1901,7 +3384,9 @@ mod tests {
         ] {
             for p in walk(&root.join(top)) {
                 let r = rel(root, &p);
-                if r.contains("/fixtures/") || r.starts_with("PLANS/architecture/seams/README") {
+                if (r.contains("/fixtures/") && !r.starts_with("schemas/"))
+                    || r.starts_with("PLANS/architecture/seams/README")
+                {
                     continue;
                 }
                 let keep = r.starts_with("PLANS/architecture/seams/")
@@ -1914,9 +3399,9 @@ mod tests {
             }
         }
         for r in paths {
-            if let Ok(t) = read(&root.join(&r)) {
-                s.w(&r, &t);
-            }
+            let to = s.0.join(&r);
+            std::fs::create_dir_all(to.parent().unwrap()).unwrap();
+            std::fs::copy(root.join(&r), to).unwrap();
         }
         let m = crate::seam_migrate::migrate(&s.0, &[]);
         if let Ok(m) = m {

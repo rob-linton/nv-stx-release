@@ -186,8 +186,7 @@ pub fn manifest_required(changed: &[String]) -> bool {
 /// line lies inside a `seam-derived.toml` region (`seam_stamp::only_derived_changes`, decided from content, not from
 /// paths) needs no manifest; the stamp PR's evidence is the train's check-seams proof.
 pub fn manifest_required_given(changed: &[String], pure_stamp: bool) -> bool {
-    let _ = pure_stamp;
-    manifest_required(changed)
+    manifest_required(changed) && !pure_stamp
 }
 
 /// True when `changed` adds or modifies a verification manifest.

@@ -419,6 +419,12 @@ pub fn control(version: &str, architecture: &str) -> Control {
 
 /// Entry point.
 pub fn run(root: &Path, o: &Opts) -> Result<bool> {
+    // SEAM-01 0.57 (owner ruling R3, plan-check A5): the core package is a release, so its tree's seam stamps may
+    // neither lag (a pending changelog fragment) nor drift
+    if let Err(e) = crate::seam_stamp::strict_check(root) {
+        eprintln!("package-core: {e}");
+        return Ok(false);
+    }
     let d = [
         read_dist(&o.dists[0], CORE_BINARIES[0].0)?,
         read_dist(&o.dists[1], CORE_BINARIES[1].0)?,

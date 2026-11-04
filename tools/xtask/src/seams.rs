@@ -763,6 +763,9 @@ pub fn run(root: &Path, od_report: bool) -> Result<bool> {
         let ods = read(&root.join(OD_SCHEDULE)).ok();
         check_registry_files(&readme, ods.as_deref(), &mut f);
     }
+    // SEAM-01 0.57 (INV-WS-62 drafted): changelog fragments C1-C6, the stamped view (R2), the version-literal check
+    let pkgs: Vec<Pkg> = ws.pkgs.values().cloned().collect();
+    crate::seam_stamp::check_seams(root, &pkgs, &cat, &mut f);
     let mut sites = Vec::new();
     for p in tag_files(root) {
         let text = read(&p).unwrap_or_default();

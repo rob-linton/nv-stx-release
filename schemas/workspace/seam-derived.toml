@@ -88,7 +88,7 @@ max-line = 15
 kind     = "schema-header"
 paths    = ["schemas/**"]
 exclude  = ["schemas/**/fixtures/**"]
-line     = '^\s*(?:#|//|<!--|\*|--|;)?\s*x-nv-stx-seam-version:\s*(?P<version>\d+\.\d+)(?:\s*-->)?\s*$'
+line     = '^\s*(?:#|//|<!--|\*|--|;)?\s*x-nv-stx-seam-version:\s*(?P<version>\d+\.\d+)\b'
 max-line = 15
 
 # Line 1 of every generated file: both digests change when a schema header above changes (SEAM-01 §3.17).

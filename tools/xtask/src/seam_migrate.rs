@@ -10,13 +10,37 @@
 //!   byte from the fragments; no document is left unmigrated. A missing commit is NO DATA (exit 4), never a pass.
 
 use crate::seam_stamp::{
-    BadInput, CHANGELOG_DIR, CannotVerify, Fragment, View, find_block, fragment_path, render_block,
+    CHANGELOG_DIR, CannotVerify, Fragment, TABLE_HEADER, Version, View, bad, find_block,
+    fragment_path, parse_fragment, render_block, sort_canonical,
 };
 use crate::seams::Catalogue;
-use crate::util::Findings;
+use crate::util::{Findings, read};
 use anyhow::Result;
+use regex::Regex;
 use std::collections::BTreeMap;
 use std::path::Path;
+
+const DATE: &str = r"\d{1,2} [A-Z][a-z]+ \d{4}";
+
+/// `|` escaped as `\|` wherever it is not already.
+pub fn escape_pipes(s: &str) -> String {
+    let mut out = String::with_capacity(s.len());
+    let mut prev = ' ';
+    for c in s.chars() {
+        if c == '|' && prev != '\\' {
+            out.push('\\');
+        }
+        out.push(c);
+        prev = c;
+    }
+    out
+}
+
+/// Whether a line ends with a `|` that is not escaped.
+fn ends_with_cell_rule(l: &str) -> bool {
+    let t = l.trim_end();
+    t.ends_with('|') && !t.ends_with("\\|")
+}
 
 /// One entry of an old Changelog section.
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -35,20 +59,250 @@ pub struct OldEntry {
 
 /// The byte range of a document's Changelog section body (after the heading line, up to the next `## ` or the end).
 pub fn changelog_body(doc: &str) -> Option<(usize, usize)> {
-    let _ = doc;
-    None
+    let head = if doc.starts_with("## Changelog\n") {
+        0
+    } else {
+        doc.find("\n## Changelog\n")? + 1
+    };
+    let start = head + "## Changelog\n".len();
+    let end = doc[start..]
+        .find("\n## ")
+        .map_or(doc.len(), |i| start + i + 1);
+    Some((start, end))
+}
+
+/// One raw entry before normalization.
+struct Raw {
+    e: OldEntry,
+    row: bool,
 }
 
 /// Parses an old Changelog section body in any of the four dialects; notes name what was normalized.
 pub fn parse_changelog(body: &str) -> Result<(Vec<OldEntry>, Vec<String>), String> {
-    let _ = body;
-    Ok((vec![], vec![]))
+    let re = |s: &str| Regex::new(s).map_err(|e| e.to_string());
+    let row_re = re(&format!(r"^\| (\S+) \| ({DATE}) \| (.*)$"))?;
+    let bullet_re = re(&format!(r"^- (?:(\S+?)(, | \| | \(| ))?({DATE})(.*)$"))?;
+    let joined_re = re(&format!(r"(^|[^\\]) \| (\S+) \| ({DATE}) \| "))?;
+    let mut raw: Vec<Raw> = Vec::new();
+    let mut notes = Vec::new();
+    let mut open_row = false;
+    let mut cur: Option<usize> = None;
+    for (i, l) in body.split('\n').enumerate() {
+        let ln = i + 1;
+        if open_row {
+            let Some(r) = raw.last_mut() else {
+                return Err(format!("line {ln}: an open row with no entry"));
+            };
+            let closes = ends_with_cell_rule(l);
+            let piece = if closes {
+                l.trim_end().trim_end_matches('|').trim()
+            } else {
+                l.trim()
+            };
+            r.e.text.push_str("<br>");
+            r.e.text.push_str(piece);
+            if closes {
+                open_row = false;
+            }
+            continue;
+        }
+        if l.trim().is_empty() {
+            continue;
+        }
+        if l == TABLE_HEADER || l.starts_with("|---") {
+            continue;
+        }
+        if l.starts_with("| ") {
+            let c = row_re.captures(l).ok_or(format!(
+                "line {ln}: a table row that is not `| <version> | <d Month yyyy> | <text> |`: {l}"
+            ))?;
+            if Version::parse(&c[1]).is_none() {
+                return Err(format!(
+                    "line {ln}: version {:?} is not <major>.<minor>",
+                    &c[1]
+                ));
+            }
+            let rest = &c[3];
+            let text = if ends_with_cell_rule(rest) {
+                rest.trim_end().trim_end_matches('|').trim_end().to_owned()
+            } else {
+                open_row = true;
+                notes.push(format!(
+                    "line {ln}: a multi-line {} row joined with <br>",
+                    &c[1]
+                ));
+                rest.trim_end().to_owned()
+            };
+            raw.push(Raw {
+                e: OldEntry {
+                    version: c[1].to_owned(),
+                    date: c[2].to_owned(),
+                    text,
+                    line: ln,
+                    note: None,
+                },
+                row: true,
+            });
+            cur = None;
+            continue;
+        }
+        if l.starts_with("- ") {
+            let c = bullet_re.captures(l).ok_or(format!(
+                "line {ln}: a bullet that is not `- <version>[,| |(]<d Month yyyy>…`: {l}"
+            ))?;
+            let (version, note) = match c.get(1) {
+                Some(v) if Version::parse(v.as_str()).is_some() => (v.as_str().to_owned(), None),
+                Some(v) => {
+                    return Err(format!(
+                        "line {ln}: version {:?} is not <major>.<minor>",
+                        v.as_str()
+                    ));
+                }
+                None => {
+                    let Some(prev) = raw.last() else {
+                        return Err(format!(
+                            "line {ln}: an entry with no version and none before it"
+                        ));
+                    };
+                    let n = format!(
+                        "line {ln}: no version; inferred {} from the entry before",
+                        prev.e.version
+                    );
+                    notes.push(n.clone());
+                    (prev.e.version.clone(), Some(n))
+                }
+            };
+            let sep = c.get(2).map_or("", |m| m.as_str());
+            let rest = c.get(4).map_or("", |m| m.as_str());
+            let text = if sep == " (" {
+                if let Some(t) = rest.strip_prefix("): ") {
+                    t.to_owned()
+                } else if let Some(t) = rest.strip_prefix("):") {
+                    t.trim_start().to_owned()
+                } else if let Some(t) = rest.strip_prefix(", ") {
+                    format!("({t}")
+                } else {
+                    return Err(format!(
+                        "line {ln}: `(<date>` not closed as `): ` or `, …): `: {l}"
+                    ));
+                }
+            } else if let Some(t) = rest.strip_prefix(": ") {
+                t.to_owned()
+            } else if rest == ":" || rest.is_empty() {
+                String::new()
+            } else if let Some(t) = rest.strip_prefix(" | ") {
+                let t = t.trim_end();
+                t.strip_suffix(" |").unwrap_or(t).to_owned()
+            } else if rest.starts_with(" (") {
+                rest.trim().to_owned()
+            } else {
+                return Err(format!("line {ln}: unrecognised text after the date: {l}"));
+            };
+            raw.push(Raw {
+                e: OldEntry {
+                    version,
+                    date: c[3].to_owned(),
+                    text: text.trim_end().to_owned(),
+                    line: ln,
+                    note,
+                },
+                row: false,
+            });
+            cur = Some(raw.len() - 1);
+            continue;
+        }
+        if l.starts_with(' ') || l.starts_with('\t') {
+            let Some(ci) = cur else {
+                return Err(format!("line {ln}: an indented line outside a bullet: {l}"));
+            };
+            let t = l.trim();
+            let e = &mut raw[ci].e;
+            let sep = if t.starts_with("- ") { "<br>" } else { " " };
+            if !e.text.is_empty() {
+                e.text.push_str(sep);
+            }
+            e.text.push_str(t);
+            continue;
+        }
+        return Err(format!("line {ln}: unrecognised Changelog line: {l}"));
+    }
+    if open_row {
+        return Err("a multi-line table row is never closed with `|`".into());
+    }
+    let mut out = Vec::new();
+    for r in raw {
+        let mut pieces = vec![r.e.clone()];
+        if r.row {
+            let t = r.e.text.clone();
+            let mut cuts: Vec<(usize, usize, String, String)> = Vec::new();
+            for c in joined_re.captures_iter(&t) {
+                let (Some(all), Some(lead)) = (c.get(0), c.get(1)) else {
+                    continue;
+                };
+                if Version::parse(&c[2]).is_some() {
+                    cuts.push((
+                        all.start() + lead.len(),
+                        all.end(),
+                        c[2].to_owned(),
+                        c[3].to_owned(),
+                    ));
+                }
+            }
+            if !cuts.is_empty() {
+                notes.push(format!(
+                    "line {}: a row joined to {} more is split",
+                    r.e.line,
+                    cuts.len()
+                ));
+                pieces.clear();
+                let mut from = 0;
+                let (mut v, mut d) = (r.e.version.clone(), r.e.date.clone());
+                for (a, z, nv, nd) in cuts {
+                    pieces.push(OldEntry {
+                        version: v,
+                        date: d,
+                        text: t[from..a].trim().to_owned(),
+                        line: r.e.line,
+                        note: Some("split".into()),
+                    });
+                    from = z;
+                    (v, d) = (nv, nd);
+                }
+                pieces.push(OldEntry {
+                    version: v,
+                    date: d,
+                    text: t[from..].trim().to_owned(),
+                    line: r.e.line,
+                    note: Some("split".into()),
+                });
+            }
+        }
+        for mut p in pieces {
+            p.text = escape_pipes(p.text.trim());
+            if p.text.is_empty() {
+                return Err(format!("line {}: an entry with no text", p.line));
+            }
+            out.push(p);
+        }
+    }
+    Ok((out, notes))
 }
 
 /// `<NN>-<few words>`.
 pub fn slug(ordinal: usize, text: &str) -> String {
-    let _ = text;
-    format!("{ordinal:02}")
+    let t = text.replace("<br>", " ").to_ascii_lowercase();
+    let words: Vec<String> = t
+        .split(|c: char| !(c.is_ascii_lowercase() || c.is_ascii_digit()))
+        .filter(|w| !w.is_empty())
+        .take(4)
+        .map(|w| w.chars().take(24).collect())
+        .collect();
+    let words = if words.is_empty() {
+        "entry".to_owned()
+    } else {
+        words.join("-")
+    };
+    format!("{ordinal:02}-{words}")
 }
 
 /// One document's migration.
@@ -60,12 +314,87 @@ pub struct DocMigration {
     pub fragments: Vec<(String, String)>,
     /// Notes (normalizations, reordering).
     pub notes: Vec<String>,
+    /// Set when the Version row is not the highest entry version (rule C5 would fail; [`migrate`] refuses it).
+    pub c5: Option<String>,
 }
 
 /// Migrates one document; refuses a document that already has a block.
 pub fn migrate_doc(seam: &str, doc: &str) -> Result<DocMigration, String> {
-    let _ = (seam, doc);
-    Ok(DocMigration::default())
+    match find_block(seam, doc) {
+        Ok(None) => {}
+        Ok(Some(_)) => {
+            return Err(format!(
+                "{seam}: already migrated (it has a generated block)"
+            ));
+        }
+        Err(e) => return Err(format!("{seam}: {e}")),
+    }
+    let (s, e) = changelog_body(doc).ok_or(format!("{seam}: no `## Changelog` section"))?;
+    let (entries, notes) = parse_changelog(&doc[s..e]).map_err(|x| format!("{seam}: {x}"))?;
+    let mut m = DocMigration {
+        notes: notes.into_iter().map(|n| format!("{seam}: {n}")).collect(),
+        ..DocMigration::default()
+    };
+    let mut ordinal: BTreeMap<String, usize> = BTreeMap::new();
+    let mut frags: Vec<Fragment> = Vec::new();
+    for en in &entries {
+        let n = ordinal.entry(en.version.clone()).or_default();
+        *n += 1;
+        if *n > 99 {
+            return Err(format!(
+                "{seam}: more than 99 entries of version {}",
+                en.version
+            ));
+        }
+        let slug = slug(*n, &en.text);
+        let path = fragment_path(seam, &en.version, &slug);
+        let content = format!("| {} | {} | {} |\n", en.version, en.date, en.text);
+        let name = path.rsplit('/').next().unwrap_or_default();
+        let f = parse_fragment(seam, name, &content)
+            .map_err(|x| format!("{seam}: line {}: {x}", en.line))?;
+        if frags.iter().any(|g| g.path == f.path) {
+            return Err(format!("{seam}: two entries would both be {}", f.path));
+        }
+        m.fragments.push((path, content));
+        frags.push(f);
+    }
+    let doc_order: Vec<(Version, String)> =
+        frags.iter().map(|f| (f.version, f.slug.clone())).collect();
+    sort_canonical(&mut frags);
+    let canon: Vec<(Version, String)> = frags.iter().map(|f| (f.version, f.slug.clone())).collect();
+    if doc_order != canon {
+        let moved: Vec<String> = doc_order
+            .windows(2)
+            .filter(|w| w[1] < w[0])
+            .map(|w| format!("{} after {}", w[1].0, w[0].0))
+            .collect();
+        m.notes.push(format!(
+            "{seam}: the block puts the rows in canonical order (version, then slug); out of order before: {}",
+            moved.join(", ")
+        ));
+    }
+    let version_row = doc
+        .lines()
+        .find_map(|l| l.strip_prefix("| Version | "))
+        .and_then(|r| r.split_whitespace().next())
+        .and_then(Version::parse);
+    let max = frags.iter().map(|f| f.version).max();
+    if version_row != max {
+        m.c5 = Some(format!(
+            "{seam}: the Version row ({}) is not the highest changelog version ({}); C5 would fail after the migration",
+            version_row.map_or("none".into(), |v| v.to_string()),
+            max.map_or("none".into(), |v| v.to_string())
+        ));
+    }
+    let rows: Vec<String> = frags.iter().map(|f| f.row.clone()).collect();
+    let tail = if e < doc.len() { "\n" } else { "" };
+    m.doc = format!(
+        "{}\n{}\n{tail}{}",
+        &doc[..s],
+        render_block(seam, &rows).join("\n"),
+        &doc[e..]
+    );
+    Ok(m)
 }
 
 /// The whole migration, in memory.
@@ -81,49 +410,248 @@ pub struct Migration {
 
 /// Migrates the selected seams (empty = all); bad input when one is migrated already or cannot be parsed.
 pub fn migrate(root: &Path, select: &[String]) -> Result<Migration> {
-    let _ = (root, select);
-    Ok(Migration::default())
+    let cat = Catalogue::load(root)?;
+    let mut m = Migration::default();
+    let mut errs = Vec::new();
+    for s in &cat.seam {
+        if !(select.is_empty() || select.contains(&s.id)) {
+            continue;
+        }
+        let doc = read(&root.join(&s.doc))?;
+        match migrate_doc(&s.id, &doc) {
+            Ok(d) => {
+                if let Some(c5) = &d.c5 {
+                    errs.push(format!("INV-WS-62: {c5}"));
+                }
+                for (p, _) in &d.fragments {
+                    if root.join(p).exists() {
+                        errs.push(format!("{p}: exists already"));
+                    }
+                }
+                m.counts.insert(s.id.clone(), d.fragments.len());
+                m.notes.extend(d.notes);
+                m.changes.insert(s.doc.clone(), d.doc);
+                m.changes.extend(d.fragments);
+            }
+            Err(e) => errs.push(format!("INV-WS-62: {e}")),
+        }
+    }
+    if !errs.is_empty() {
+        return Err(bad(errs));
+    }
+    Ok(m)
 }
 
 /// The verifier's own entry splitter (independent of [`parse_changelog`]): an entry starts at a column-0 `| <digit>` or
 /// `- ` line, unless a table row is still open (no closing `|`); every other non-blank line continues it.
 pub fn oracle_entries(body: &str) -> Vec<String> {
-    let _ = body;
-    vec![]
+    let mut out: Vec<String> = Vec::new();
+    let mut open = false;
+    for l in body.split('\n') {
+        if l.trim().is_empty() || l == TABLE_HEADER || l.starts_with("|---") {
+            continue;
+        }
+        let row = l.starts_with("| ") && l[2..].starts_with(|c: char| c.is_ascii_digit());
+        if !open && (row || l.starts_with("- ")) || out.is_empty() {
+            out.push(l.to_owned());
+            open = row && !ends_with_cell_rule(l);
+        } else {
+            if let Some(last) = out.last_mut() {
+                last.push('\n');
+                last.push_str(l);
+            }
+            if open && ends_with_cell_rule(l) {
+                open = false;
+            }
+        }
+    }
+    out
 }
 
 /// Whitespace- and escape-normalized tokens: `<br>` is a space, `\|` a `|`, and `|`, `,`, `:`, `(`, `)`, `-` separate.
 pub fn tokens(s: &str) -> Vec<String> {
-    s.split_whitespace().map(str::to_owned).collect()
+    s.replace("<br>", " ")
+        .replace("\\|", "|")
+        .split(|c: char| c.is_whitespace() || "|,:()-".contains(c))
+        .filter(|t| !t.is_empty())
+        .map(str::to_owned)
+        .collect()
 }
 
 /// Text preservation for one seam: each old entry equals exactly one fragment row (or, for a row the oracle sees
 /// joined, consecutive rows), and every row is used exactly once.
 pub fn verify_seam(seam: &str, old_body: &str, rows: &[String], f: &mut Findings) {
-    let _ = (seam, old_body, rows, f);
+    let (Ok(ver), Ok(joined)) = (
+        Regex::new(r"^\d+\.\d+$"),
+        Regex::new(&format!(r" \| \d+\.\d+ \| {DATE} \| ")),
+    ) else {
+        f.err("verify: regex");
+        return;
+    };
+    let old = oracle_entries(old_body);
+    let frs: Vec<Vec<String>> = rows.iter().map(|r| tokens(r)).collect();
+    let mut used = vec![false; rows.len()];
+    let (mut inferred_n, mut split_n) = (0, 0);
+    for (k, e) in old.iter().enumerate() {
+        let t = tokens(e);
+        let inferred = t.first().is_some_and(|x| !ver.is_match(x));
+        let fits = |fr: &[String]| {
+            if inferred {
+                fr.get(1..) == Some(&t[..])
+            } else {
+                fr == &t[..]
+            }
+        };
+        if let Some(i) = (0..rows.len()).find(|&i| !used[i] && fits(&frs[i])) {
+            used[i] = true;
+            inferred_n += usize::from(inferred);
+            continue;
+        }
+        if e.starts_with("| ") && joined.is_match(e) {
+            let mut hit = None;
+            'outer: for i in 0..rows.len() {
+                for n in 2..=4 {
+                    if i + n > rows.len() || used[i..i + n].iter().any(|u| *u) {
+                        continue;
+                    }
+                    let cat: Vec<String> = frs[i..i + n].concat();
+                    if cat == t {
+                        hit = Some((i, n));
+                        break 'outer;
+                    }
+                }
+            }
+            if let Some((i, n)) = hit {
+                used[i..i + n].iter_mut().for_each(|u| *u = true);
+                split_n += 1;
+                continue;
+            }
+        }
+        f.err(format!(
+            "{seam}: old entry {} equals no unused fragment row (a word lost or changed, entries merged): {}",
+            k + 1,
+            e.chars().take(100).collect::<String>()
+        ));
+    }
+    for (i, u) in used.iter().enumerate() {
+        if !u {
+            f.err(format!(
+                "{seam}: fragment row {} matches no old entry (duplicated or invented): {}",
+                i + 1,
+                rows[i].chars().take(100).collect::<String>()
+            ));
+        }
+    }
+    f.warn(format!(
+        "verify: {seam}: {} old entr(y/ies), {} fragment row(s), {inferred_n} with an inferred version, {split_n} joined row(s) split",
+        old.len(),
+        rows.len()
+    ));
 }
 
 /// `--verify <sha>` on a tree (migrated, or migrated in memory first).
 pub fn verify(root: &Path, sha: &str) -> Result<Findings> {
-    let _ = (root, sha);
-    Ok(Findings::default())
-}
-
-/// Silences the stub phase's unused imports.
-pub fn _stub_uses(c: &Catalogue, v: &View, fr: &Fragment) -> String {
-    let _ = (
-        c,
-        v,
-        fr,
-        BadInput(vec![]),
-        CannotVerify(String::new()),
-        find_block("", ""),
-    );
-    format!(
-        "{CHANGELOG_DIR}{}{}",
-        fragment_path("", "", ""),
-        render_block("", &[]).len()
-    )
+    let git = |args: &[&str]| {
+        std::process::Command::new("git")
+            .current_dir(root)
+            .env("GIT_CONFIG_GLOBAL", "/dev/null")
+            .env("GIT_CONFIG_NOSYSTEM", "1")
+            .args(args)
+            .output()
+    };
+    let present = git(&["rev-parse", "--verify", "-q", &format!("{sha}^{{commit}}")])
+        .map(|o| o.status.success())
+        .unwrap_or(false);
+    if !present {
+        return Err(anyhow::Error::new(CannotVerify(format!(
+            "commit {sha} is not in this repository (fetch the pinned pre-migration commit)"
+        ))));
+    }
+    let cat = Catalogue::load(root)?;
+    let mut f = Findings::default();
+    let mut view = View::new(root);
+    let unmigrated: Vec<&str> = cat
+        .seam
+        .iter()
+        .filter(|s| {
+            read(&root.join(&s.doc))
+                .ok()
+                .is_some_and(|d| matches!(find_block(&s.id, &d), Ok(None)))
+        })
+        .map(|s| s.id.as_str())
+        .collect();
+    if unmigrated.len() == cat.seam.len() {
+        let m = migrate(root, &[])?;
+        f.warn(format!(
+            "verify: the tree is not migrated; verifying the in-memory migration ({} files)",
+            m.changes.len()
+        ));
+        for (k, t) in m.changes {
+            view.set(&k, t);
+        }
+    } else if !unmigrated.is_empty() {
+        f.err(format!(
+            "verify: partly migrated; not migrated: {}",
+            unmigrated.join(", ")
+        ));
+    }
+    let (mut olds, mut frags_n) = (0, 0);
+    for s in &cat.seam {
+        let out = git(&["show", &format!("{sha}:{}", s.doc)])?;
+        if !out.status.success() {
+            f.err(format!("verify: {} is not in {sha}", s.doc));
+            continue;
+        }
+        let old_doc = String::from_utf8_lossy(&out.stdout).into_owned();
+        let Some((a, z)) = changelog_body(&old_doc) else {
+            f.err(format!(
+                "verify: {} at {sha} has no Changelog section",
+                s.doc
+            ));
+            continue;
+        };
+        let new_doc = view.read(&s.doc)?;
+        let block = match find_block(&s.id, &new_doc) {
+            Ok(Some(b)) => b,
+            Ok(None) => {
+                f.err(format!("verify: {}: not migrated", s.id));
+                continue;
+            }
+            Err(e) => {
+                f.err(format!("verify: {}: {e}", s.id));
+                continue;
+            }
+        };
+        let mut frags: Vec<Fragment> = Vec::new();
+        for p in view.files_under(&format!("{CHANGELOG_DIR}/{}", s.id)) {
+            let name = p.rsplit('/').next().unwrap_or_default();
+            match view
+                .read(&p)
+                .map_err(|e| e.to_string())
+                .and_then(|t| parse_fragment(&s.id, name, &t))
+            {
+                Ok(fr) => frags.push(fr),
+                Err(e) => f.err(format!("verify: {e}")),
+            }
+        }
+        sort_canonical(&mut frags);
+        let rows: Vec<String> = frags.iter().map(|x| x.row.clone()).collect();
+        if block.rows != rows {
+            f.err(format!(
+                "verify: {}: the block does not regenerate byte for byte from its {} fragment(s)",
+                s.id,
+                rows.len()
+            ));
+        }
+        olds += oracle_entries(&old_doc[a..z]).len();
+        frags_n += rows.len();
+        verify_seam(&s.id, &old_doc[a..z], &rows, &mut f);
+    }
+    f.warn(format!(
+        "verify: {} seam(s) against {sha}: {olds} old entr(y/ies), {frags_n} fragment(s)",
+        cat.seam.len()
+    ));
+    Ok(f)
 }
 
 #[cfg(test)]
@@ -341,8 +869,8 @@ mod tests {
             let mut merged = rows.clone();
             let last = merged.pop().unwrap();
             let tail = last
-                .splitn(4, " | ")
-                .nth(3)
+                .splitn(3, " | ")
+                .nth(2)
                 .unwrap()
                 .trim_end_matches(" |")
                 .to_owned();

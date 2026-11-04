@@ -2,7 +2,7 @@
 //! verification-manifest rule (CT-WS-16) and the nested `plugins/` and `fuzz/` workspaces (build only).
 
 use crate::deps::FUZZ_DENY;
-use crate::evidence::{has_manifest, manifest_required};
+use crate::evidence::has_manifest;
 use crate::util::{run_capture, run_status, walk};
 use anyhow::Result;
 use std::path::Path;
@@ -198,7 +198,23 @@ pub fn run(root: &Path, o: &Opts) -> Result<bool> {
     );
     step("check-secrets", crate::secrets::run(root, None)?);
     let changed = changed_files(root, &base);
-    let need = manifest_required(&changed);
+    // SEAM-01 0.57 (plan-check A4): a pure seam-stamp change, every changed line inside a seam-derived.toml region
+    // against the merge base, needs no manifest; decided from content, not from paths
+    let mb = run_capture(
+        Command::new("git")
+            .current_dir(root)
+            .args(["merge-base", &base, "HEAD"]),
+    )
+    .map(|s| s.trim().to_owned())
+    .unwrap_or_else(|_| base.clone());
+    let pure = crate::seam_stamp::pure_stamp_change(root, &mb, &changed);
+    if pure {
+        println!(
+            "  note: CT-WS-16: a pure seam-stamp change ({} file(s)); no verification manifest needed",
+            changed.len()
+        );
+    }
+    let need = crate::evidence::manifest_required_given(&changed, pure);
     let manifest_ok = !need || has_manifest(&changed);
     if !manifest_ok {
         println!(
