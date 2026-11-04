@@ -2038,6 +2038,7 @@ version = "0.1.0"
 dependencies = [
  "argon2",
  "aws-lc-rs",
+ "nv-stx-dcbor",
  "nv-stx-errors",
  "nv-stx-types",
  "zeroize",

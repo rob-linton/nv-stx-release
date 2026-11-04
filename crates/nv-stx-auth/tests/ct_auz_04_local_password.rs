@@ -11,7 +11,8 @@ use argon2::{Algorithm, Argon2, AssociatedData, Params, ParamsBuilder, PasswordH
 use nv_stx_auth::AuthError;
 use nv_stx_auth::local::{
     CredentialState, LocalAccountAuthenticator, LocalCredentialRecord, LocalCredentialStore,
-    LoginName, PasswordPolicy, PhcString, PolicyError, SecretBytes, StoreError, Verified,
+    LoginName, PasswordPolicy, PhcString, PolicyError, Recorded, SecretBytes, StoreError, Verified,
+    argon2_computations_on_this_thread,
 };
 use nv_stx_types::generation::CredentialGeneration;
 use nv_stx_types::id::{ClusterId, CredentialId, PrincipalId, RealmId};
@@ -51,6 +52,69 @@ fn id16(n: u8) -> [u8; 16] {
 /// The floor policy: the cheapest policy the contract allows, so the tests stay fast without going below it.
 fn floor() -> PasswordPolicy {
     PasswordPolicy::new(19_456, 2, 1).unwrap()
+}
+
+/// Both computation counts: the authenticator's own `HashStats::computed`, and the count taken on this thread where
+/// Argon2id actually runs (`PasswordPolicy::hash` and `verify`). The second is the independent oracle: an uncounted
+/// computation added to the login path shows in it even when `HashStats` misses it (nv-stx7's review MED-2 of #613).
+fn counts<S: LocalCredentialStore>(auth: &LocalAccountAuthenticator<S>) -> (u64, u64) {
+    (
+        auth.hash_stats().computed,
+        argon2_computations_on_this_thread(),
+    )
+}
+
+/// The two counts' increase since `before` (from [`counts`]), as (`HashStats`, computation site).
+fn spent<S: LocalCredentialStore>(
+    auth: &LocalAccountAuthenticator<S>,
+    before: (u64, u64),
+) -> (u64, u64) {
+    let now = counts(auth);
+    (now.0 - before.0, now.1 - before.1)
+}
+
+/// The computation-site counter counts what it claims: one per `hash`, one per computed `verify` (match or mismatch),
+/// none for a `Malformed` verifier (never computed), and only the calling thread's work.
+#[test]
+fn ct_auz_04_the_computation_counter_counts_at_the_computation_site() {
+    let pol = floor();
+    let pw = SecretBytes::new_password(b"correct horse battery staple").unwrap();
+    let at = argon2_computations_on_this_thread;
+    let before = at();
+    let phc = pol.hash(&pw).unwrap();
+    assert_eq!(at() - before, 1, "hash");
+    let before = at();
+    assert_eq!(
+        pol.verify(&phc, &pw),
+        Verified::Match {
+            needs_rehash: false
+        }
+    );
+    assert_eq!(at() - before, 1, "verify, match");
+    let before = at();
+    assert_eq!(
+        pol.verify(&phc, &SecretBytes::submitted(b"wrong")),
+        Verified::Mismatch
+    );
+    assert_eq!(at() - before, 1, "verify, mismatch");
+    // DENY: a refused verifier is never computed, so it is never counted
+    let before = at();
+    let refused = phc.as_str().replacen("$argon2id$", "$argon2i$", 1);
+    assert_eq!(
+        pol.verify(&PhcString::from_stored(refused), &pw),
+        Verified::Malformed
+    );
+    assert_eq!(at() - before, 0, "verify, malformed");
+    // another thread's computation is counted on that thread, never on this one
+    let before = at();
+    let other = std::thread::spawn(move || {
+        let start = argon2_computations_on_this_thread();
+        let _ = floor().hash(&SecretBytes::submitted(b"elsewhere")).unwrap();
+        argon2_computations_on_this_thread() - start
+    })
+    .join()
+    .unwrap();
+    assert_eq!((other, at() - before), (1, 0));
 }
 
 #[test]
@@ -232,16 +296,90 @@ fn ct_auz_04_stored_costs_outside_floor_and_ceiling_never_authenticate() {
             needs_rehash: false
         }
     );
+    // DENY (§3.4 16-byte salt): a genuine floor-cost verifier of the right password with an 8- or 32-byte salt is
+    // Malformed; PRESERVE: the same with a 16-byte salt matches
+    let with_salt = |salt: &[u8]| {
+        let a = Argon2::new(
+            Algorithm::Argon2id,
+            Version::V0x13,
+            Params::new(19_456, 2, 1, Some(32)).unwrap(),
+        );
+        PhcString::from_stored(
+            a.hash_password_with_salt(pw_bytes(&pw), salt)
+                .unwrap()
+                .to_string(),
+        )
+    };
+    for len in [8, 15, 17, 32] {
+        assert_eq!(
+            floor().verify(&with_salt(&vec![7u8; len]), &pw),
+            Verified::Malformed,
+            "salt {len}"
+        );
+    }
+    assert_eq!(
+        floor().verify(&with_salt(&[7u8; 16]), &pw),
+        Verified::Match {
+            needs_rehash: false
+        }
+    );
+    // DENY (§3.4, 0.15: the parameter list is exactly m, t and p): a genuine floor verifier of the right password with
+    // a `keyid` or `data` parameter added is Malformed; PRESERVE: the same verifier with m, t and p only matches
+    let genuine = with_salt(&[7u8; 16]);
+    for extra in ["keyid=AAAAAA", "data=AAAAAA"] {
+        let tampered = genuine
+            .as_str()
+            .replacen("p=1$", &format!("p=1,{extra}$"), 1);
+        assert_ne!(
+            tampered,
+            genuine.as_str(),
+            "{extra}: the parameter was added"
+        );
+        assert_eq!(
+            floor().verify(&PhcString::from_stored(tampered), &pw),
+            Verified::Malformed,
+            "{extra}"
+        );
+    }
+    assert!(genuine.as_str().contains("$m=19456,t=2,p=1$"));
+    // DENY (nv-stx7's MED-1 of #613: exactly m, t and p, in that order): the same genuine floor verifier of the right
+    // password with a parameter missing, all of them missing, one repeated or the list reordered is Malformed and is
+    // never computed. argon2 0.6.0 would fill a missing one with its default (19456/2/1, the floor) and match.
+    for (what, list) in mtp_variants() {
+        let tampered = genuine.as_str().replacen("$m=19456,t=2,p=1$", list, 1);
+        assert_ne!(tampered, genuine.as_str(), "{what}: the list was changed");
+        let before = argon2_computations_on_this_thread();
+        assert_eq!(
+            floor().verify(&PhcString::from_stored(tampered), &pw),
+            Verified::Malformed,
+            "{what}"
+        );
+        assert_eq!(
+            argon2_computations_on_this_thread() - before,
+            0,
+            "{what}: never computed"
+        );
+    }
+    // PRESERVE: the genuine m, t, p form matches, after one computation
+    let before = argon2_computations_on_this_thread();
+    assert_eq!(
+        floor().verify(&genuine, &pw),
+        Verified::Match {
+            needs_rehash: false
+        }
+    );
+    assert_eq!(argon2_computations_on_this_thread() - before, 1);
 
     let (auth, realm, pw) = fixture();
     let name = |s: &str| LoginName::new(s).unwrap();
-    // DENY (F1 + A1): frank's sub-floor record with the right password fails after exactly one computation
-    let before = auth.hash_stats().computed;
+    // DENY (F1 + A1): frank's sub-floor record with the right password fails after exactly one computation, by both
+    // counts (the authenticator's and the computation site's)
+    let before = counts(&auth);
     assert_eq!(
         auth.verify(realm, &name("frank"), &pw),
         Err(AuthError::LoginFailed)
     );
-    assert_eq!(auth.hash_stats().computed - before, 1);
+    assert_eq!(spent(&auth, before), (1, 1));
     assert!(
         auth.store().verified.lock().unwrap().is_empty(),
         "nothing recorded for frank"
@@ -280,12 +418,36 @@ fn ct_auz_04_stored_costs_outside_floor_and_ceiling_never_authenticate() {
     assert!(auth.verify(realm, &name("alice"), &pw).is_ok());
 }
 
+/// Parameter lists that are not exactly `m`, `t`, `p` (SEAM-14 §3.4 step 2), each replacing the `$m=19456,t=2,p=1$`
+/// field of a genuine floor verifier: (login-safe label, replacement). Every one of them names only floor values, so
+/// argon2's own parsing would accept it and match.
+fn mtp_variants() -> [(&'static str, &'static str); 5] {
+    [
+        ("only-m", "$m=19456$"),
+        ("no-params", "$"),
+        ("m-t-only", "$m=19456,t=2$"),
+        ("m-repeated", "$m=19456,t=2,p=1,m=19456$"),
+        ("reordered", "$t=2,m=19456,p=1$"),
+    ]
+}
+
 /// An in-memory store: a list of login → record, and a log of `record_verified` calls.
 struct MemStore {
     records: Vec<(LoginName, LocalCredentialRecord)>,
-    verified: Mutex<Vec<(CredentialId, Option<PhcString>)>>,
+    verified: Mutex<Vec<(CredentialId, CredentialGeneration, Option<PhcString>)>>,
     /// When set, `record_verified` fails (a read-only journal or an unreachable CP-019).
     fail_record: AtomicBool,
+    /// When set, the credential moved on while the hash ran (a reset, disable or revoke): `record_verified` writes
+    /// nothing and answers `Stale`.
+    reset_during_hash: AtomicBool,
+    /// When set, only a call carrying a rehash fails (the check passes, the rehash write does not).
+    fail_rehash_write: AtomicBool,
+    /// When set, only a call carrying a rehash answers `Stale` (a reset landed between the check and the write).
+    reset_after_check: AtomicBool,
+    /// When set, only the check (a call without a rehash) fails with `OutcomeUnknown`.
+    check_outcome_unknown: AtomicBool,
+    /// When set, only a call carrying a rehash fails with `Unavailable`.
+    rehash_write_unavailable: AtomicBool,
 }
 
 impl LocalCredentialStore for MemStore {
@@ -308,13 +470,32 @@ impl LocalCredentialStore for MemStore {
     fn record_verified(
         &self,
         credential: CredentialId,
+        generation: CredentialGeneration,
         rehash: Option<PhcString>,
-    ) -> Result<(), StoreError> {
+    ) -> Result<Recorded, StoreError> {
         if self.fail_record.load(Ordering::Relaxed) {
             return Err(StoreError::Unavailable);
         }
-        self.verified.lock().unwrap().push((credential, rehash));
-        Ok(())
+        if self.reset_during_hash.load(Ordering::Relaxed) {
+            return Ok(Recorded::Stale);
+        }
+        if rehash.is_none() && self.check_outcome_unknown.load(Ordering::Relaxed) {
+            return Err(StoreError::OutcomeUnknown);
+        }
+        if rehash.is_some() && self.fail_rehash_write.load(Ordering::Relaxed) {
+            return Err(StoreError::OutcomeUnknown);
+        }
+        if rehash.is_some() && self.rehash_write_unavailable.load(Ordering::Relaxed) {
+            return Err(StoreError::Unavailable);
+        }
+        if rehash.is_some() && self.reset_after_check.load(Ordering::Relaxed) {
+            return Ok(Recorded::Stale);
+        }
+        self.verified
+            .lock()
+            .unwrap()
+            .push((credential, generation, rehash));
+        Ok(Recorded::Current)
     }
 }
 
@@ -329,7 +510,8 @@ fn record(
         principal_id: PrincipalId::from_bytes(id16(100 + n)).unwrap(),
         realm,
         verifier,
-        generation: CredentialGeneration::new(1).unwrap(),
+        // a distinct generation per credential (alice 11, erin 15), so a test can tell which one reached the store
+        generation: CredentialGeneration::new(u64::from(n) + 10).unwrap(),
         must_change: false,
         state,
     }
@@ -372,6 +554,11 @@ fn fixture() -> (LocalAccountAuthenticator<MemStore>, RealmId, SecretBytes) {
         records,
         verified: Mutex::new(Vec::new()),
         fail_record: AtomicBool::new(false),
+        reset_during_hash: AtomicBool::new(false),
+        fail_rehash_write: AtomicBool::new(false),
+        reset_after_check: AtomicBool::new(false),
+        check_outcome_unknown: AtomicBool::new(false),
+        rehash_write_unavailable: AtomicBool::new(false),
     };
     // the authenticator's policy is one step above the floor in t, so erin's floor verifier is stale
     let auth =
@@ -384,15 +571,14 @@ fn ct_auz_04_every_failure_is_login_failed_after_one_computation() {
     let (auth, realm, pw) = fixture();
     let wrong = SecretBytes::submitted(b"not the password at all");
     let name = |s: &str| LoginName::new(s).unwrap();
-    let mut computed = auth.hash_stats().computed;
+    let mut computed = counts(&auth);
     let mut once = |auth: &LocalAccountAuthenticator<MemStore>, what: &str| {
-        let now = auth.hash_stats().computed;
         assert_eq!(
-            now - computed,
-            1,
-            "{what}: exactly one Argon2id computation"
+            spent(auth, computed),
+            (1, 1),
+            "{what}: exactly one Argon2id computation, by HashStats and at the computation site"
         );
-        computed = now;
+        computed = counts(auth);
     };
     // PRESERVE: alice with the right password is verified, and the store records it without a rehash
     let ok = auth.verify(realm, &name("alice"), &pw).unwrap();
@@ -416,11 +602,16 @@ fn ct_auz_04_every_failure_is_login_failed_after_one_computation() {
     }
     let log = auth.store().verified.lock().unwrap().clone();
     assert_eq!(log.len(), 1, "record_verified only on success: {log:?}");
-    assert!(log[0].1.is_none(), "alice's verifier is at the policy");
-    // PRESERVE: erin's stale verifier verifies, and the store receives a rehash at the current policy
+    assert!(log[0].2.is_none(), "alice's verifier is at the policy");
+    // PRESERVE: erin's stale verifier verifies; the store is checked first (no rehash), then receives a rehash at the
+    // current policy
     auth.verify(realm, &name("erin"), &pw).unwrap();
     let log = auth.store().verified.lock().unwrap().clone();
-    let rehash = log[1].1.clone().expect("a rehash for the stale verifier");
+    assert!(
+        log[1].2.is_none(),
+        "the check comes first, without a rehash"
+    );
+    let rehash = log[2].2.clone().expect("a rehash for the stale verifier");
     assert!(
         rehash
             .as_str()
@@ -434,6 +625,249 @@ fn ct_auz_04_every_failure_is_login_failed_after_one_computation() {
         Verified::Match {
             needs_rehash: false
         }
+    );
+}
+
+/// SEAM-14 §3.4 (0.15, nv-stx7's rule "a rehash carries the verified generation, and a stale one is refused"): the
+/// authenticator hands `record_verified` the generation of the record it verified, so the store can refuse a rehash
+/// that a password change overtook. Each credential has its own generation, so a constant (such as
+/// `CredentialGeneration::FIRST`) or another record's generation would fail here.
+#[test]
+fn ct_auz_04_record_verified_receives_the_verified_generation() {
+    let (auth, realm, pw) = fixture();
+    let name = |s: &str| LoginName::new(s).unwrap();
+    let gen_of = |n: u64| CredentialGeneration::new(n).unwrap();
+    // PRESERVE: alice (generation 11, no rehash) and erin (generation 15, rehash) verify
+    let alice = auth.verify(realm, &name("alice"), &pw).unwrap();
+    let erin = auth.verify(realm, &name("erin"), &pw).unwrap();
+    assert_eq!(
+        (alice.generation, erin.generation),
+        (gen_of(11), gen_of(15))
+    );
+    let log = auth.store().verified.lock().unwrap().clone();
+    assert_eq!(log.len(), 3, "{log:?}");
+    assert_eq!(
+        (log[0].0, log[0].1, log[0].2.is_some()),
+        (alice.credential_id, gen_of(11), false),
+        "alice"
+    );
+    assert_eq!(
+        (log[1].0, log[1].1, log[1].2.is_some()),
+        (erin.credential_id, gen_of(15), false),
+        "erin's check carries erin's generation"
+    );
+    assert_eq!(
+        (log[2].0, log[2].1, log[2].2.is_some()),
+        (erin.credential_id, gen_of(15), true),
+        "erin's rehash carries erin's generation"
+    );
+    // DENY: a failed login records nothing, so no generation reaches the store
+    let wrong = SecretBytes::submitted(b"not the password at all");
+    assert_eq!(
+        auth.verify(realm, &name("erin"), &wrong),
+        Err(AuthError::LoginFailed)
+    );
+    assert_eq!(auth.store().verified.lock().unwrap().len(), 3);
+}
+
+/// SEAM-14 §3.4 (0.15, nv-stx7's /check-security HIGH on the stale-rehash rule): a password reset, disable or revoke
+/// that lands while the hash runs makes `record_verified` answer `Stale`, and the login is refused with
+/// `AUZ_LOGIN_FAILED` (the answer a disabled credential gets at lookup, so no oracle), returning no `LocalVerified`,
+/// so no session can be issued from the old password.
+#[test]
+fn ct_auz_04_a_reset_during_the_hash_refuses_the_login() {
+    let (auth, realm, pw) = fixture();
+    let name = |s: &str| LoginName::new(s).unwrap();
+    // DENY: the credential moved on during the hash, with no rehash (alice) and with one (erin)
+    auth.store()
+        .reset_during_hash
+        .store(true, Ordering::Relaxed);
+    for who in ["alice", "erin"] {
+        assert_eq!(
+            auth.verify(realm, &name(who), &pw),
+            Err(AuthError::LoginFailed),
+            "{who}: a stale verification never yields a session"
+        );
+    }
+    assert!(
+        auth.store().verified.lock().unwrap().is_empty(),
+        "nothing recorded"
+    );
+    // PRESERVE: the same logins succeed once the credential is current
+    auth.store()
+        .reset_during_hash
+        .store(false, Ordering::Relaxed);
+    for who in ["alice", "erin"] {
+        assert!(auth.verify(realm, &name(who), &pw).is_ok(), "{who}");
+    }
+    // alice's check, then erin's check and rehash
+    assert_eq!(auth.store().verified.lock().unwrap().len(), 3);
+}
+
+/// SEAM-14 0.15 §3.4 step 2 (nv-stx7's #607 owed clause, at login level): a stored verifier with a 15- or 17-byte
+/// salt, with a `keyid` or `data` parameter, or with a parameter list that is not exactly `m`, `t`, `p` (one missing,
+/// none, one repeated, reordered; nv-stx7's MED-1 of #613), is never computed. The login answers `AUZ_LOGIN_FAILED`
+/// after exactly the one dummy computation a wrong password costs, by both counts, and records nothing. The
+/// well-formed m/t/p verifier of the same password still logs in.
+#[test]
+fn ct_auz_04_a_malformed_stored_verifier_costs_one_dummy_computation() {
+    let pw = SecretBytes::new_password(b"correct horse battery staple").unwrap();
+    let realm = RealmId::from_bytes(id16(1)).unwrap();
+    let with_salt = |salt: &[u8]| {
+        let a = Argon2::new(
+            Algorithm::Argon2id,
+            Version::V0x13,
+            Params::new(19_456, 2, 1, Some(32)).unwrap(),
+        );
+        PhcString::from_stored(
+            a.hash_password_with_salt(pw_bytes(&pw), salt)
+                .unwrap()
+                .to_string(),
+        )
+    };
+    let genuine = with_salt(&[7u8; 16]);
+    let with_param = |extra: &str| {
+        PhcString::from_stored(
+            genuine
+                .as_str()
+                .replacen("p=1$", &format!("p=1,{extra}$"), 1),
+        )
+    };
+    let mut cases = vec![
+        ("salt15", with_salt(&[7u8; 15])),
+        ("salt17", with_salt(&[7u8; 17])),
+        ("keyid", with_param("keyid=AAAAAA")),
+        ("data", with_param("data=AAAAAA")),
+    ];
+    for (login, list) in mtp_variants() {
+        let tampered = genuine.as_str().replacen("$m=19456,t=2,p=1$", list, 1);
+        assert_ne!(tampered, genuine.as_str(), "{login}");
+        cases.push((login, PhcString::from_stored(tampered)));
+    }
+    let malformed: Vec<&str> = cases.iter().map(|(login, _)| *login).collect();
+    cases.push(("good", genuine.clone()));
+    let records = cases
+        .iter()
+        .enumerate()
+        .map(|(i, (login, v))| {
+            let n = u8::try_from(i + 1).unwrap();
+            (
+                LoginName::new(login).unwrap(),
+                record(n, realm, v.clone(), CredentialState::Active),
+            )
+        })
+        .collect();
+    let store = MemStore {
+        records,
+        verified: Mutex::new(Vec::new()),
+        fail_record: AtomicBool::new(false),
+        reset_during_hash: AtomicBool::new(false),
+        fail_rehash_write: AtomicBool::new(false),
+        reset_after_check: AtomicBool::new(false),
+        check_outcome_unknown: AtomicBool::new(false),
+        rehash_write_unavailable: AtomicBool::new(false),
+    };
+    let auth = LocalAccountAuthenticator::new(store, floor()).unwrap();
+    let cost = |login: &str| {
+        let before = counts(&auth);
+        let r = auth.verify(realm, &LoginName::new(login).unwrap(), &pw);
+        (r.is_ok(), spent(&auth, before))
+    };
+    // DENY: each malformed form fails after exactly one (dummy) computation, by both counts, and nothing is recorded
+    assert_eq!(malformed.len(), 9, "{malformed:?}");
+    for login in malformed {
+        assert_eq!(cost(login), (false, (1, 1)), "{login}");
+    }
+    assert!(auth.store().verified.lock().unwrap().is_empty());
+    // PRESERVE: the well-formed m/t/p verifier at the policy logs in after one computation and is recorded
+    assert_eq!(cost("good"), (true, (1, 1)));
+    assert_eq!(auth.store().verified.lock().unwrap().len(), 1);
+}
+
+/// SEAM-14 §3.4 (0.15) and INV-AUZ-41, nv-stx7's /check-security L4: when a rehash is due, a credential found Stale
+/// or a failing store at the check costs the one Argon2id computation a wrong password costs, because the rehash is
+/// computed only after the check answers Current. A failed rehash write leaves the stored verifier, which still
+/// verifies, so the login stands; a reset landing between the check and the write refuses it.
+#[test]
+fn ct_auz_04_a_refused_match_costs_what_a_wrong_password_costs() {
+    let (auth, realm, pw) = fixture();
+    let name = |s: &str| LoginName::new(s).unwrap();
+    let wrong = SecretBytes::submitted(b"not the password at all");
+    // (the result, and the computations by HashStats and at the computation site, which must agree)
+    let cost = |secret: &SecretBytes| {
+        let before = counts(&auth);
+        let r = auth.verify(realm, &name("erin"), secret);
+        (r.map(|v| v.credential_id), spent(&auth, before))
+    };
+    // the baseline: a wrong password for erin (whose verifier needs a rehash) is one computation
+    assert_eq!(cost(&wrong), (Err(AuthError::LoginFailed), (1, 1)));
+    // DENY: the right password, a Stale credential at the check: the same answer after the same work
+    auth.store()
+        .reset_during_hash
+        .store(true, Ordering::Relaxed);
+    assert_eq!(cost(&pw), (Err(AuthError::LoginFailed), (1, 1)), "stale");
+    auth.store()
+        .reset_during_hash
+        .store(false, Ordering::Relaxed);
+    // DENY: the right password, a failing store at the check: the same answer after the same work
+    auth.store().fail_record.store(true, Ordering::Relaxed);
+    assert_eq!(
+        cost(&pw),
+        (Err(AuthError::LoginFailed), (1, 1)),
+        "store failure"
+    );
+    auth.store().fail_record.store(false, Ordering::Relaxed);
+    // DENY: the same with an unknown outcome at the check (OutcomeUnknown is never shown after a match)
+    auth.store()
+        .check_outcome_unknown
+        .store(true, Ordering::Relaxed);
+    assert_eq!(
+        cost(&pw),
+        (Err(AuthError::LoginFailed), (1, 1)),
+        "unknown outcome at the check"
+    );
+    auth.store()
+        .check_outcome_unknown
+        .store(false, Ordering::Relaxed);
+    assert!(auth.store().verified.lock().unwrap().is_empty());
+    // DENY: a reset between the check and the rehash write still refuses (two computations: the window is the
+    // write's own, after a check that answered Current)
+    auth.store()
+        .reset_after_check
+        .store(true, Ordering::Relaxed);
+    assert_eq!(
+        cost(&pw),
+        (Err(AuthError::LoginFailed), (2, 2)),
+        "reset after check"
+    );
+    auth.store()
+        .reset_after_check
+        .store(false, Ordering::Relaxed);
+    // PRESERVE: a failed rehash write (OutcomeUnknown) leaves the old verifier, and the login stands
+    auth.store()
+        .fail_rehash_write
+        .store(true, Ordering::Relaxed);
+    let (r, n) = cost(&pw);
+    assert_eq!(n, (2, 2), "check, then the rehash");
+    let got = r.expect("the login stands when only the rehash write fails");
+    auth.store()
+        .fail_rehash_write
+        .store(false, Ordering::Relaxed);
+    // PRESERVE: the same with the rehash write refused before it was written (Unavailable)
+    auth.store()
+        .rehash_write_unavailable
+        .store(true, Ordering::Relaxed);
+    assert_eq!(cost(&pw), (Ok(got), (2, 2)), "rehash write Unavailable");
+    auth.store()
+        .rehash_write_unavailable
+        .store(false, Ordering::Relaxed);
+    // PRESERVE: the current credential verifies with the check and the rehash recorded
+    let (r2, n2) = cost(&pw);
+    assert_eq!((r2, n2), (Ok(got), (2, 2)));
+    let log = auth.store().verified.lock().unwrap().clone();
+    assert!(
+        log.iter().all(|e| e.0 == got),
+        "only erin was recorded: {log:?}"
     );
 }
 

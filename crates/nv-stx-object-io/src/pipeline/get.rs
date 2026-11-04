@@ -16,10 +16,17 @@
 //!   RecordDirectoryEntry read in this GET's snapshot. Nothing from the request or from the bytes read reaches it.
 //! - **Every lease from its own request** (SEAM-09 INV-TR-01). The read path is shared by every stream, so each window
 //!   carries its request's `Arc<RequestContext>` and `StoreScope`; the read stage grants and reads with those only.
-//! - **Ranges.** A range that covers whole records reads them whole and checks `payload_crc32c` (CheckRange::Whole). A
-//!   range that covers part of a record needs SEAM-05 OD-IO-21 (b)'s block-level check, whose CRCs are the record's
-//!   block table; SEAM-04 §3.21a's `read_record` does not return that table, so such a range is refused
-//!   (`Unsupported::SubRecordRange`) before any read, never served from a whole-record read (no interim deviation).
+//! - **Ranges** (X5-c4, SEAM-04 0.12 §3.17). A range that covers whole records reads them whole and checks
+//!   `payload_crc32c` (`CheckRange::Whole`). A range that covers part of a record is split at record offsets that are
+//!   multiples of the read window `W` (the largest power of two ≤ min(slot, `MAX_READ_WINDOW`)); each piece is one
+//!   `read_record` range read, which returns the piece's covering block window and that window's CRCs from the
+//!   record's block table (`EncodedRecord.blocks`). The GET first checks that the returned window IS the covering
+//!   window of the piece it asked for ([`Integrity::WindowMismatch`] otherwise: a window shifted by whole blocks with
+//!   its own correct CRCs would pass the verifier), then verifies through SEAM-09 `CheckRange::Blocks` built from those
+//!   CRCs (SEAM-05 OD-IO-21 (b): the store's word, never the request's or the bytes'), then narrows to the piece. A
+//!   record longer than the slot is refused for every GET kind (`RecordLargerThanSlot`, nv-stx's option (b)); a
+//!   covering window the read window cannot hold (an odd `check_block_size`, or a directory/header length
+//!   disagreement, logged at warn) fails closed as `BlockWindow`.
 //! - **Payload digest** (SEAM-03 R19 `payload_sha256`). Checked only on a whole-object GET, with the last chunk withheld
 //!   until it matches; absent means no digest check, and the session never reports [`PayloadCheck::DigestVerified`].
 //!
@@ -35,7 +42,9 @@ use std::future::Future;
 use std::sync::Arc;
 
 use aws_lc_rs::digest::{Context, SHA256};
-use nv_stx_encoded_store::store::{EncodedStore, ReadRequest, StoreOps, StoreScope};
+use nv_stx_encoded_store::store::{
+    EncodedStore, MAX_READ_WINDOW, ReadRequest, StoreOps, StoreScope, StoredRange, VerifiedBlocks,
+};
 use nv_stx_errors::{ErrorCode, NvStxError, dm, err, io, md as md_codes, pf};
 use nv_stx_format::FormatError;
 use nv_stx_format::locator::decode_locator;
@@ -103,10 +112,18 @@ pub enum Unsupported {
     AssemblyManifest,
     /// A record representation other than all-`none` (INV-IO-11; the verifier seals only that one).
     Representation,
-    /// A range covering part of a record: the OD-IO-21 (b) block table is not returned by SEAM-04 §3.21a `read_record`.
+    /// Retired by X5-c4 (SEAM-04 0.12 returns the block table, so partial-record ranges are served): never produced
+    /// any more, and kept so that the name is never reused for another meaning.
     SubRecordRange,
-    /// A record longer than the GET pool's slot (plan M1): refused, never truncated.
+    /// A record longer than the GET pool's slot (plan M1): refused, never truncated, for every GET kind (whole object,
+    /// record-aligned and sub-record ranges; nv-stx's option (b), SEAM-04 0.12 §3.17).
     RecordLargerThanSlot,
+    /// A sub-record range the store refused with `PF_LENGTH_OVERFLOW` (SEAM-04 0.12 §3.17). With a conforming record
+    /// that means a covering block window longer than the GET's read window, which only an odd (non-power-of-two)
+    /// `check_block_size` can cause. The same code also covers a range past the record's payload, which planning
+    /// rules out unless the record directory and the record header disagree on the length; `fetch` logs both
+    /// lengths at warn level so that case is not hidden.
+    BlockWindow,
 }
 
 /// Which integrity check failed. No byte of the failing record reaches the consumer (INV-IO-12).
@@ -124,6 +141,10 @@ pub enum Integrity {
     DirectoryMismatch,
     /// The sealed record verifier refused the bytes read (SEAM-09 §3.4 rule (d)).
     Record(VerifyError),
+    /// The store's read is not the one asked for: a range read whose `verified` window is not the covering window of
+    /// the requested piece, or whose blocks, block size or length disagree with it; or a whole read that carries
+    /// blocks or another extent (SEAM-04 0.12 §3.17). Found before the verifier runs.
+    WindowMismatch,
     /// The whole-object SHA-256 differs from the version's `payload_sha256`; the last chunk was withheld.
     PayloadDigest,
 }
@@ -189,7 +210,8 @@ fn boundary_code(e: &GetError) -> ErrorCode {
         // waits for nv-stx to un-hold it, and until then this fails closed with a denial (403)
         GetError::NotReleased(_) => err::ERR_CONCEALED_DENIED,
         GetError::InvalidRange => dm::DM_RANGE_INVALID,
-        // a stated, temporary, fail-closed limit (partial-record ranges wait for X5-c4)
+        // stated, fail-closed limits: staged and assembly manifests, transformed records, a record longer than the
+        // slot (SEAM-04 0.12 §3.17), a covering window the read window cannot hold
         GetError::Unsupported(_) => err::ERR_UNSUPPORTED,
         // before the first byte; after it the failure is `Terminated` with this as its cause
         GetError::Integrity(_) => io::IO_INTEGRITY_FAILURE,
@@ -300,13 +322,70 @@ fn header_facts(h: &RecordHeaderV1) -> RecordFacts {
     }
 }
 
-/// The verifier's check of one whole record: built only here, only from the directory's [`ExpectedRecord`].
-fn record_check(e: &ExpectedRecord) -> RecordCheck<'static> {
+/// The verifier's check of one record read: built only here. The record facts and the whole-payload CRC are the
+/// directory's [`ExpectedRecord`]. For a range read (`blocks` is `Some`, already window-checked by [`window_check`])
+/// the block CRCs, first block and block size are the store's `EncodedRecord.blocks`, copied from the record's
+/// CRC-protected block table (SEAM-05 OD-IO-21 (b): the store's word; SEAM-04 INV-PF-50). Nothing from the request or
+/// from the bytes read reaches it.
+fn record_check<'a>(e: &ExpectedRecord, blocks: Option<&'a VerifiedBlocks>) -> RecordCheck<'a> {
     RecordCheck {
         directory: e.facts,
         payload_crc32c: e.payload_crc32c,
-        range: CheckRange::Whole,
+        range: match blocks {
+            None => CheckRange::Whole,
+            Some(b) => CheckRange::Blocks {
+                check_block_size: b.check_block_size(),
+                first_block: b.first_block(),
+                block_crcs: b.crcs(),
+            },
+        },
     }
+}
+
+/// Rule (SEAM-04 §3.17, 0.12): the store returned exactly what was asked for, before the verifier runs. A range read's
+/// `verified` must be the covering window of the requested piece at the returned header's `check_block_size` and the
+/// directory's `stored_length`, its blocks must name that window's first block and block count at that block size, and
+/// the payload must be the window's length. A whole read carries no blocks and the whole payload. The verifier checks
+/// only CRC against bytes and length against `first_block`, so a window shifted by whole blocks with its own correct
+/// CRCs would otherwise pass it and serve the wrong bytes.
+fn window_check(
+    asked: Option<StoredRange>,
+    stored: u64,
+    check_block_size: u32,
+    verified: StoredRange,
+    blocks: Option<&VerifiedBlocks>,
+    got: u64,
+) -> Result<(), Integrity> {
+    let bad = Integrity::WindowMismatch;
+    match (asked, blocks) {
+        (None, None) => {
+            if verified
+                != (StoredRange {
+                    start: 0,
+                    len: stored,
+                })
+                || got != stored
+            {
+                return Err(bad);
+            }
+        }
+        (Some(r), Some(b)) => {
+            let cbs = u64::from(check_block_size);
+            let want = r
+                .covering_window(check_block_size, stored)
+                .map_err(|_| bad)?;
+            if b.check_block_size() != check_block_size
+                || verified != want
+                || b.first_block().checked_mul(cbs) != Some(want.start)
+                || u64::from(b.count()) != want.len.div_ceil(cbs)
+                || got != want.len
+            {
+                return Err(bad);
+            }
+        }
+        _ => return Err(bad),
+    }
+    Ok(())
 }
 
 /// One planned record read: the request it belongs to, what to read, what it must match, and the part to send.
@@ -319,7 +398,8 @@ struct Window {
     generation: InternalGenerationId,
     req: ReadRequest,
     expected: ExpectedRecord,
-    /// The part of the verified record that is sent: `[start, start + len)` of its stored bytes.
+    /// The part of the verified record that is sent: `[start, start + len)` of its stored bytes. For a whole read it is
+    /// the whole record; for a range read it is exactly `req.range`.
     start: u64,
     len: u64,
 }
@@ -328,6 +408,11 @@ struct Window {
 struct Fetched {
     lease: HostLease,
     header: RecordFacts,
+    /// The returned header's `check_block_size`.
+    check_block_size: u32,
+    /// What the store says it read and verified, and (a range read) the window's table CRCs, inline (`Copy`).
+    verified: StoredRange,
+    blocks: Option<VerifiedBlocks>,
     win: Window,
 }
 
@@ -350,39 +435,127 @@ async fn fetch<S: EncodedStore>(
     let mut lease = pool
         .grant(&win.ctx, win.exec)
         .map_err(|_| GetError::Backpressure)?;
-    let want = win.expected.facts.stored_length;
-    let (header, got) = {
+    let stored = win.expected.facts.stored_length;
+    // a whole read needs the record; a range read its covering window, which planning keeps within
+    // min(stored_length, MAX_READ_WINDOW) for every power-of-two check_block_size (SEAM-04 0.12 §3.17)
+    let want = match win.req.range {
+        None => stored,
+        Some(_) => stored.min(MAX_READ_WINDOW),
+    };
+    let (header, check_block_size, verified, blocks, got) = {
         let buf = lease
             .spare(want)
             .map_err(|_| GetError::Unsupported(Unsupported::RecordLargerThanSlot))?;
         let rec = store
             .read_record(&win.store_scope, win.req, buf)
             .await
-            .map_err(GetError::Store)?;
+            .map_err(|e| {
+                // SEAM-04 INV-PF-50: a covering window longer than the read window is refused by the store; the GET
+                // fails closed with a typed refusal, never a raw PF code
+                if win.req.range.is_some() && e.code() == pf::PF_LENGTH_OVERFLOW {
+                    // the same store code also means "range past the record's payload", which planning rules out
+                    // unless the directory and the record header disagree on the length: log both lengths so that
+                    // case stays visible as a possible integrity signal, never only as "unsupported"
+                    tracing::warn!(
+                        err.code = "ERR_UNSUPPORTED",
+                        store.code = ?e.code(),
+                        range = ?win.req.range,
+                        directory.stored_length = stored,
+                        record = ?win.req.record_id,
+                        "io.get: the store refused a range read's covering window; nothing of the part is released"
+                    );
+                    GetError::Unsupported(Unsupported::BlockWindow)
+                } else {
+                    GetError::Store(e)
+                }
+            })?;
         let got = u64::try_from(rec.payload.len()).map_err(|_| GetError::Internal)?;
-        (header_facts(&rec.header), got)
+        (
+            header_facts(&rec.header),
+            rec.header.check_block_size,
+            rec.verified,
+            rec.blocks,
+            got,
+        )
     };
     // the bytes the store wrote count as this owner's; the verifier compares their length with the directory's
     lease.commit(got).map_err(|_| GetError::Internal)?;
-    Ok(Fetched { lease, header, win })
+    Ok(Fetched {
+        lease,
+        header,
+        check_block_size,
+        verified,
+        blocks,
+        win,
+    })
 }
 
-/// The verify stage: the sealed record verifier over the lease's own bytes, then the narrowing to the part sent.
+/// The verify stage: the window check, the sealed record verifier over the lease's own bytes, then the narrowing to
+/// the part sent.
 async fn verify(f: Fetched) -> Result<VerifiedLease, GetError> {
-    let Fetched { lease, header, win } = f;
-    let check = record_check(&win.expected);
+    let Fetched {
+        lease,
+        header,
+        check_block_size,
+        verified: extent,
+        blocks,
+        win,
+    } = f;
+    let stored = win.expected.facts.stored_length;
+    let report = |k: Integrity| {
+        reported(
+            GetError::Integrity(k),
+            &win.generation,
+            Some(&win.expected.facts.record_id),
+        )
+    };
+    // SEAM-05 INV-IO-12: the store returned exactly the window asked for before its bytes are verified or sent; a
+    // shifted window that verifies is refused here (SEAM-04 0.12 §3.17)
+    window_check(
+        win.req.range,
+        stored,
+        check_block_size,
+        extent,
+        blocks.as_ref(),
+        lease.buf().len(),
+    )
+    .map_err(report)?;
+    match win.req.range {
+        // the whole-record narrow: planning reads a record whole only for exactly the whole record
+        None => debug_assert!(
+            win.start == 0
+                && win.len == stored
+                && extent
+                    == StoredRange {
+                        start: 0,
+                        len: stored
+                    },
+            "a whole read narrows to (0, stored_length)"
+        ),
+        // the plan's covering-window invariant: the piece is the request, inside the covering window returned
+        Some(r) => debug_assert!(
+            r == (StoredRange {
+                start: win.start,
+                len: win.len
+            }) && r
+                .covering_window(check_block_size, stored)
+                .is_ok_and(|w| w == extent
+                    && w.start <= win.start
+                    && win.start.saturating_add(win.len) <= w.start.saturating_add(w.len)),
+            "a range read narrows inside its covering window"
+        ),
+    }
+    let check = record_check(&win.expected, blocks.as_ref());
     // SEAM-05 INV-IO-12: a record's bytes go on only as the verifier's output; a refused lease is dropped (zeroed)
     let verified = lease
         .into_verified(&header, &check)
-        .map_err(|(_refused, e)| {
-            reported(
-                GetError::Integrity(Integrity::Record(e)),
-                &win.generation,
-                Some(&win.expected.facts.record_id),
-            )
-        })?;
+        .map_err(|(_refused, e)| report(Integrity::Record(e)))?;
+    let offset = win
+        .start
+        .checked_sub(extent.start)
+        .ok_or(GetError::Internal)?;
     verified
-        .narrow(win.start, win.len)
+        .narrow(offset, win.len)
         .map_err(|(_lease, _)| GetError::Internal)
 }
 
@@ -413,6 +586,9 @@ pub enum PayloadCheck {
 pub struct GetEngine<M> {
     meta: M,
     slot_bytes: u64,
+    /// The read window `W`: the largest power of two ≤ min(slot, `MAX_READ_WINDOW`). Sub-record ranges are split at
+    /// record offsets that are multiples of it (SEAM-04 0.12 §3.17).
+    window_bytes: u64,
     readahead: usize,
     path: ReadPath<InternalGenerationId, Window, VerifiedLease, GetError>,
 }
@@ -421,6 +597,7 @@ impl<M> std::fmt::Debug for GetEngine<M> {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
         f.debug_struct("GetEngine")
             .field("slot_bytes", &self.slot_bytes)
+            .field("window_bytes", &self.window_bytes)
             .field("readahead", &self.readahead)
             .finish_non_exhaustive()
     }
@@ -462,6 +639,18 @@ fn sha256(bytes: &[u8]) -> [u8; 32] {
     out
 }
 
+/// The read window `W` of a `slot_bytes` slot: the largest power of two ≤ min(`slot_bytes`, `MAX_READ_WINDOW`), or 0
+/// for a zero slot. For a power-of-two `check_block_size` (§3.8 admits 4 KiB-1 MiB), a piece inside one
+/// `[k × W, (k + 1) × W)` has its covering window inside the same span whenever `check_block_size ≤ W`. When
+/// `check_block_size > W`, `W` came from a slot below 1 MiB, and the window is at most the record, which fits the slot.
+/// Either way the window is at most min(`stored_length`, `MAX_READ_WINDOW`), the buffer `fetch` hands the store.
+fn read_window_bytes(slot_bytes: u64) -> u64 {
+    let m = slot_bytes.min(MAX_READ_WINDOW);
+    m.checked_ilog2()
+        .and_then(|log| 1u64.checked_shl(log))
+        .unwrap_or(0)
+}
+
 /// A planned record read, before it is bound to the request's context and store scope.
 struct PlannedRead {
     req: ReadRequest,
@@ -498,6 +687,7 @@ impl<M: SnapshotSource> GetEngine<M> {
         Self {
             meta,
             slot_bytes,
+            window_bytes: read_window_bytes(slot_bytes),
             readahead: cfg.readahead.max(1),
             path,
         }
@@ -701,11 +891,9 @@ impl<M: SnapshotSource> GetEngine<M> {
             let Some((a, b)) = overlap(leaf, &range).map_err(at_leaf)? else {
                 continue;
             };
-            let read = self
-                .plan_record(&mut snap, leaf, a, b)
+            self.plan_record(&mut snap, leaf, a, b, &mut reads)
                 .await
                 .map_err(at_leaf)?;
-            reads.push(read);
         }
         drop(snap);
         Ok(Plan {
@@ -720,15 +908,17 @@ impl<M: SnapshotSource> GetEngine<M> {
         })
     }
 
-    /// One leaf's record read: its directory entry (from the GET's snapshot), the checks against the leaf, and the part
-    /// of the record `[a, b)` (object offsets) covers.
+    /// One leaf's record reads, appended to `reads`: its directory entry (from the GET's snapshot), the checks against
+    /// the leaf, and the part of the record `[a, b)` (object offsets) covers. The whole record is one whole read; part
+    /// of it is one range read per read-window piece (SEAM-04 0.12 §3.17).
     async fn plan_record<Sn: ReadSnapshot>(
         &self,
         snap: &mut Sn,
         leaf: &LeafEntry,
         a: u64,
         b: u64,
-    ) -> Result<PlannedRead, GetError> {
+        reads: &mut Vec<PlannedRead>,
+    ) -> Result<(), GetError> {
         let dir = || GetError::Integrity(Integrity::DirectoryMismatch);
         let record = RecordId::from_bytes(leaf.record_id).map_err(|_| dir())?;
         // SEAM-05 INV-IO-14: the directory is read under the request's own scope; another namespace's record is absent
@@ -752,11 +942,8 @@ impl<M: SnapshotSource> GetEngine<M> {
             .checked_add(into)
             .ok_or_else(dir)?;
         let len = b.checked_sub(a).ok_or_else(dir)?;
-        if start != 0 || len != entry.stored_length {
-            // SEAM-05 OD-IO-21: a sub-record range needs the record's block CRCs, which read_record does not return;
-            // refused before any read rather than served from a whole-record read
-            return Err(GetError::Unsupported(Unsupported::SubRecordRange));
-        }
+        // nv-stx's option (b), SEAM-04 0.12 §3.17: a record longer than the slot is refused for every GET kind (whole
+        // object, record-aligned and sub-record ranges), with one code, before any read or lease
         if entry.stored_length > self.slot_bytes {
             return Err(GetError::Unsupported(Unsupported::RecordLargerThanSlot));
         }
@@ -764,17 +951,46 @@ impl<M: SnapshotSource> GetEngine<M> {
         let locator = decode_locator(&placement.locator).map_err(|_| dir())?;
         let security_domain =
             SecurityDomainId::from_bytes(expected.facts.security_domain).map_err(|_| dir())?;
-        Ok(PlannedRead {
-            req: ReadRequest {
-                record_id: record,
-                security_domain,
-                locator,
-                range: None,
-            },
-            expected,
-            start,
-            len,
-        })
+        let req = |range| ReadRequest {
+            record_id: record,
+            security_domain,
+            locator,
+            range,
+        };
+        if start == 0 && len == entry.stored_length {
+            reads.push(PlannedRead {
+                req: req(None),
+                expected,
+                start,
+                len,
+            });
+            return Ok(());
+        }
+        // SEAM-05 OD-IO-21: option (b), a sub-record range reads only its covering block windows, one per read-window
+        // piece, each checked against the record's block table
+        let w = self.window_bytes;
+        let end = start.checked_add(len).ok_or_else(dir)?;
+        let mut s = start;
+        while s < end {
+            let next = s
+                .checked_div(w)
+                .and_then(|k| k.checked_add(1))
+                .and_then(|k| k.checked_mul(w))
+                .ok_or(GetError::Internal)?
+                .min(end);
+            let piece = StoredRange {
+                start: s,
+                len: next.checked_sub(s).ok_or(GetError::Internal)?,
+            };
+            reads.push(PlannedRead {
+                req: req(Some(piece)),
+                expected,
+                start: piece.start,
+                len: piece.len,
+            });
+            s = next;
+        }
+        Ok(())
     }
 }
 
