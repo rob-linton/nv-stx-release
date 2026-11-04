@@ -11,4 +11,6 @@ CapabilityBoundingSet=CAP_CHOWN CAP_DAC_OVERRIDE CAP_FOWNER CAP_SYS_ADMIN CAP_KI
 NoNewPrivileges=yes
 # the helper never uses the network
 PrivateNetwork=yes
+# counted like every nv-stx unit (§3.5); with PrivateNetwork=yes it should read zero
+IPAccounting=yes
 TimeoutStartSec=300s
