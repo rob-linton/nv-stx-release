@@ -13,8 +13,8 @@
 
 use super::*;
 
+use std::cell::RefCell;
 use std::collections::HashMap;
-use std::sync::Mutex;
 use std::sync::atomic::{AtomicUsize, Ordering};
 use std::time::Duration;
 
@@ -574,7 +574,7 @@ fn ready() -> (Fx, proto::Envelope) {
 #[track_caller]
 fn admitted(r: Result<Admission, Refused>) -> Admitted {
     match r {
-        Ok(Admission::New(a)) => a,
+        Ok(Admission::New(a)) => *a,
         Ok(Admission::Duplicate(k)) => panic!("duplicate {k:?}"),
         Err(e) => panic!("refused: {e:?}"),
     }
@@ -912,8 +912,36 @@ fn deny_b_another_session_key() {
     deny_capability(fx.admit(&get(A, "token-get-a", g), fx.at(1)));
 }
 
-/// A tracing subscriber that keeps each event as text, to read the security record.
-struct Capture(Arc<Mutex<Vec<String>>>);
+thread_local! {
+    /// The events [`Capture`] saw on this thread, as text.
+    static EVENTS: RefCell<Vec<String>> = const { RefCell::new(Vec::new()) };
+}
+
+/// A tracing subscriber that keeps each event as text in the emitting thread's own buffer, to read the security
+/// record. It is the process-wide default ([`captured`]), not a scoped one. Harness: tracing caches each callsite's
+/// interest globally, computed under the default of whichever thread registers the callsite first. With only a scoped
+/// subscriber, a parallel test that first reaches `refused`'s `warn!` with no subscriber caches it as never, even after
+/// `rebuild_interest_cache` (captured on the builder: `LevelFilter::current()` was TRACE before and after `admit`, and
+/// no event arrived). With a global default, every thread registers against this subscriber.
+struct Capture;
+
+/// Runs `f` with [`Capture`] installed as the global default, and returns its result and the events this thread
+/// emitted meanwhile. Each libtest test runs on its own thread, so another test's events never appear here.
+fn captured<R>(f: impl FnOnce() -> R) -> (R, String) {
+    static INSTALLED: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    let installed =
+        *INSTALLED.get_or_init(|| tracing::subscriber::set_global_default(Capture).is_ok());
+    assert!(
+        installed,
+        "harness: another global tracing subscriber is set"
+    );
+    // a callsite a thread registered before the global default existed is recomputed under it
+    tracing::callsite::rebuild_interest_cache();
+    EVENTS.with(|e| e.borrow_mut().clear());
+    let r = f();
+    let events = EVENTS.with(|e| e.borrow_mut().drain(..).collect::<Vec<_>>());
+    (r, events.join("\n"))
+}
 
 impl tracing::Subscriber for Capture {
     fn enabled(&self, _: &tracing::Metadata<'_>) -> bool {
@@ -933,7 +961,7 @@ impl tracing::Subscriber for Capture {
         }
         let mut t = Text(format!("{} ", event.metadata().level()));
         event.record(&mut t);
-        self.0.lock().unwrap().push(t.0);
+        EVENTS.with(|e| e.borrow_mut().push(t.0));
     }
     fn enter(&self, _: &tracing::span::Id) {}
     fn exit(&self, _: &tracing::span::Id) {}
@@ -948,11 +976,9 @@ fn deny_b_another_device_is_a_security_event_and_is_logged() {
     let mut fx = Fx::from(Spec { local: l, ..spec() });
     let g = fx.reserve(A, 1, fx.t0);
     let env = get(A, "token-get-a", g);
-    let log = Arc::new(Mutex::new(Vec::new()));
-    let r = tracing::subscriber::with_default(Capture(log.clone()), || fx.admit(&env, fx.at(1)));
+    let (r, events) = captured(|| fx.admit(&env, fx.at(1)));
     let e = deny_capability(r);
     assert!(e.security_event);
-    let events = log.lock().unwrap().join("\n");
     assert!(
         events.contains("WARN")
             && events.contains("check=Capability")
@@ -1229,7 +1255,7 @@ fn deny_d2_key_is_not_the_claims() {
     deny_d2_claim(&lb_claim_for(A, BUCKET, b"j", REQUEST));
 }
 
-/// Check d2: the claim belongs to another request than the envelope's ids (plan §11: fail closed).
+/// Check d2: the claim belongs to another request than the envelope's ids (plan §3 row d2: fail closed).
 #[test]
 fn deny_d2_request_is_not_the_claims() {
     deny_d2_claim(&lb_claim_for(A, BUCKET, KEY, 0x0D));
@@ -1251,7 +1277,7 @@ fn deny_d2_envelope_generation_is_not_the_contexts() {
 
 /// Check d3: the token's binding must name the context: another worker, another principal and a wider range are
 /// refused at d3. Another operation and another policy are already refused at b (steps 5 and 6), so d3 is their belt
-/// (plan §11).
+/// (plan §3 row d3).
 #[test]
 fn deny_d3_the_token_names_the_context() {
     for token in [
@@ -1571,7 +1597,7 @@ fn concealment_pairs_render_identical_bytes() {
 }
 
 /// Two namespaces, same key (plan §6): envelope A with B's token is refused at step 5 (4); envelope A with B's claim
-/// gets the row 1 answer at d2; B's grant cannot be spent in A (in `deny_e_the_grant_is_this_requests`).
+/// gets the row 1 answer at d2; B's grant cannot be spent in A (in `deny_e_namespace_b_grant_in_a`).
 #[test]
 fn two_namespaces_never_cross() {
     let (mut fx, _) = ready();

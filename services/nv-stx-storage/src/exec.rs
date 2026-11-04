@@ -288,8 +288,8 @@ pub(crate) struct Admitted {
 /// The outcome of a `Dispatch` that passed every check.
 #[derive(Debug)]
 pub(crate) enum Admission {
-    /// A new execution.
-    New(Admitted),
+    /// A new execution (boxed: the verified token makes it some 400 bytes, the duplicate 20).
+    New(Box<Admitted>),
     /// SEAM-08 §3.9: a duplicate (`request_id`, `route_attempt`) for the same scope, token and target attaches to the
     /// existing execution (D9-4 attaches; no new context, no grant).
     Duplicate(DedupeKey),
@@ -681,10 +681,10 @@ pub(crate) fn admit(
         return Err(overload(AdmitCheck::Credit));
     }
     s.dedupe.insert(dedupe, DedupeEntry { terms, expires });
-    Ok(Admission::New(Admitted {
+    Ok(Admission::New(Box::new(Admitted {
         ctx,
         capability: cap,
         grant,
         dedupe,
-    }))
+    })))
 }
