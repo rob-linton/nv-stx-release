@@ -693,8 +693,18 @@ fn b1_the_product_view_refuses_in_an_unmapped_namespace() {
     };
     let stderr = String::from_utf8_lossy(&child.stderr);
     if !stderr.contains("nvstx-b1-child: start") {
-        // unshare itself refused (no unprivileged user namespaces here): the child never ran
-        eprintln!("NO DATA: b1 unmapped child: the child never ran: {stderr}");
+        // the child never reached this test. Only unshare's own refusal (no unprivileged user namespaces here: it exits
+        // non-zero, names itself and runs nothing) is a gap of this leg; a child that ran and found no test (a wrong
+        // --exact name) is this harness's bug, never NO DATA
+        let stdout = String::from_utf8_lossy(&child.stdout);
+        assert!(
+            !child.status.success()
+                && stderr.trim_start().starts_with("unshare:")
+                && !stdout.contains("running "),
+            "harness: the unmapped child ran no test (exit {:?}): {stdout} {stderr}",
+            child.status.code()
+        );
+        eprintln!("NO DATA: b1 unmapped child: unshare refused here: {stderr}");
         return;
     }
     if stderr.contains("nvstx-b1-child: mapped") {
