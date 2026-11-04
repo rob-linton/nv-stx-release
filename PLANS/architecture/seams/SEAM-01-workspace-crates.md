@@ -610,8 +610,8 @@ the kind, a function value, a qualified path
 also behind `&`, a lifetime or `mut`, so `impl Tr for &CommitId` counts) or a macro metavariable (a segment of the
 path, `$crate` included), the header read with its brackets since 0.62 (/check-security MED-1 on #614: a `;` or `{`
 inside `(…)`, `[…]`, `<…>` or a const block belongs to the bracket, so `impl Tr<[u8; 2]> for CommitId`,
-`impl Tr<{ 1 }> for CommitId` and a `where [(); 1]: Sized` clause are read; after `where`, only an HRTB `for<'a>` can
-appear, and it is skipped), a `use … as` rename whose source is `TypedId` or a registry alias or whose target is a registry name
+`impl Tr<{ 1 }> for CommitId` and a `where [(); 1]: Sized` clause are read; an HRTB `for<'a>` is skipped, and any other
+header-level `for` after the first makes the header ambiguous, "Names bound out of sight" below), a `use … as` rename whose source is `TypedId` or a registry alias or whose target is a registry name
 (a kind marker renamed to an unknown name opens nothing, since `TypedId::<Unknown>` is refused, so SEAM-03's
 `CredentialKind as StoredKind` passes), a type alias of `TypedId` or a registry name (read with its brackets since
 0.62, /check-security MED-2 on #614: generics with a nested `>`, a leading `where` clause and redundant parentheses
@@ -699,8 +699,8 @@ into every crate of a kernel graph and a macro defined anywhere can be invoked f
   V<CommitId> { … Self::generate … }`) is not seen (MED-4 on e69e8766). Outside the implementing type's path, the word
   readers take ASCII identifiers only and do not follow `r#` (nv-stx7's N2 on 4ccbe9a8), and [`scan_code`] erases
   `r#`, so a raw identifier reads as the keyword it spells (`r#where`, `r#for`); the readers guard the shapes found so
-  far and fail closed on an ambiguous header, but the class stays open. These are limits of the 0.62 readers, not
-  shapes 0.62 newly lets through: the 0.62 regression differential (every CT-WS-65 input and every escape found in
+  far and fail closed on an ambiguous header, but the class stays open. For every shape tested, these are limits
+  of the 0.62 readers, not shapes 0.62 newly lets through: the 0.62 regression differential (every CT-WS-65 input and every escape found in
   review, among them the `r#for`/`r#where` family, `check-layers` on de1639b6 and on the head) lists no shape the base
   refuses that 0.62 allows, except one over-refusal of the base that MED-1 fixed. Adding shapes cannot close them as a
   class; a structural seal on `TypedId::generate` (a `&MintToken` parameter, as the kernel-only constructors carry,
