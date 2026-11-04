@@ -1451,12 +1451,17 @@ Registration [PROPOSED] (0.24). `schemas/errors/s3-mapping.v1.toml` is this tabl
 follows: `cancelled` and `transport_failure` render `ServiceUnavailable` 503 when a response can still be sent,
 `gate_indeterminate` renders `AccessDenied` 403, and `idempotency_conflict` renders `InternalError` 500 as a defensive
 default. It holds no copy of the catalogue. The `errors-registry` generator reads SEAM-07 §3.23 from its document, as
-it reads §3.21. It refuses a mapping row whose code is not a catalogue code or whose status differs from it, and it
-accepts a fragment's `s3` only if all of these hold:
+it reads §3.21. It refuses a mapping row whose code is not a catalogue code or whose status differs from it. It does
+not check a mapping row against the §3.23 kind column. This table is the kind defaults' one source, and two of its
+rows are SEAM-20's defensive defaults that SEAM-07 does not list: `idempotency_conflict` → `InternalError` and
+`not_found` + `Service` → `InternalError`. A parenthetical in a §3.23 kind cell is an aside, not a listed kind. The
+`ServiceUnavailable` row's "(`overloaded` is `SlowDown`)" names the one kind that row excludes. The generator accepts
+a fragment's `s3` only if all of these hold:
 - it is a catalogue code with status 400-599;
 - the §3.23 "SEAM-20 kind" column lists the code's kind;
 - it differs from the kind default (an override is written only where it differs);
-- the code is not `ERR_CONCEALED_NOT_FOUND` or `ERR_CONCEALED_DENIED` (§3.9);
+- the code is not a concealed code (§3.9; every name starting `ERR_CONCEALED_`, today `ERR_CONCEALED_NOT_FOUND` and
+  `ERR_CONCEALED_DENIED`);
 - the code's kind is not `not_found`. A `not_found` code maps by resource, so it renders exactly as
   `ERR_CONCEALED_NOT_FOUND` for every resource (INV-ERR-06).
 

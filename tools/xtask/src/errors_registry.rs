@@ -180,6 +180,21 @@ fn md_ticks(cell: &str) -> Vec<String> {
         .collect()
 }
 
+/// A Markdown cell with every parenthesised aside removed (nesting counted; an unbalanced `)` is kept as text).
+fn without_parens(cell: &str) -> String {
+    let mut depth = 0usize;
+    let mut out = String::new();
+    for ch in cell.chars() {
+        match ch {
+            '(' => depth += 1,
+            ')' if depth > 0 => depth -= 1,
+            _ if depth == 0 => out.push(ch),
+            _ => {}
+        }
+    }
+    out
+}
+
 /// Reads SEAM-07 §3.23's catalogue table: per row, the one backticked S3 code of cell 1, the integer status of cell 2
 /// and the backticked tokens of cell 4. A missing section or header, an empty table, a row without exactly one code, a
 /// status that is not a number or a duplicated code is an error, never a shorter catalogue.
@@ -212,7 +227,9 @@ pub fn parse_s3_catalogue(doc: &str) -> Result<Vec<S3CatalogueRow>, String> {
         if out.iter().any(|(c, _, _)| *c == code) {
             return Err(format!("SEAM-07 §3.23: `{code}` is listed twice"));
         }
-        out.push((code, status, md_ticks(kinds)));
+        // a parenthetical in the kind cell is an aside, never a listed kind: the ServiceUnavailable row's
+        // "(`overloaded` is `SlowDown`)" names the one kind that row excludes
+        out.push((code, status, md_ticks(&without_parens(kinds))));
     }
     if out.is_empty() {
         return Err("SEAM-07 §3.23: the catalogue table has no rows".to_owned());
@@ -232,8 +249,9 @@ pub const S3_RESOURCES: [&str; 7] = [
 ];
 /// The `retry_after` values of `s3-mapping.v1.toml` (`map::s3::RetryAfterRule`).
 const S3_RETRY_AFTER: [&str; 3] = ["never", "always", "when_hint_known"];
-/// The concealed codes (SEAM-20 §3.9): they render exactly as their own-scope kind, so they take no `s3` override.
-const CONCEALED: [&str; 2] = ["ERR_CONCEALED_NOT_FOUND", "ERR_CONCEALED_DENIED"];
+/// The name prefix of the concealed codes (SEAM-20 §3.9: `ERR_CONCEALED_NOT_FOUND`, `ERR_CONCEALED_DENIED`). They render
+/// exactly as their own-scope kind, so no code with this prefix takes an `s3` override, including one added later.
+const CONCEALED_PREFIX: &str = "ERR_CONCEALED_";
 
 /// The validated SEAM-20 §3.20 machine form.
 #[derive(Debug, Clone, Default)]
@@ -394,7 +412,7 @@ fn check_s3_override(
                 .to_owned(),
         );
     }
-    if CONCEALED.contains(&name) {
+    if name.starts_with(CONCEALED_PREFIX) {
         return Err(
             "a concealed code renders exactly as its own-scope kind (SEAM-20 §3.9, INV-ERR-06), so it takes no s3 override"
                 .to_owned(),
@@ -1639,6 +1657,10 @@ Service = "InternalError"
             catalogue: &cat,
             map: &map,
         };
+        // a concealed code added later is covered by its prefix, not by a list
+        let e = check_s3_override("ERR_CONCEALED_LATER", "internal", "TestOverride", &inputs)
+            .unwrap_err();
+        assert!(e.contains("concealed code"), "{e}");
         let e = check_s3_override("ERR_X", "not_found", "NoSuchKey", &inputs).unwrap_err();
         assert!(e.contains("maps by resource"), "{e}");
         assert_eq!(
@@ -1709,6 +1731,20 @@ Service = "InternalError"
                 MAP_OK.replace("[not_found]", "[elsewhere]"),
                 "no [not_found] table",
             ),
+            (
+                MAP_OK.replace(
+                    "[not_found]",
+                    "[[kind]]\ncode = \"internal\"\ns3 = \"InternalError\"\nhttp = 500\nretry_after = \"never\"\n\n[not_found]",
+                ),
+                "kind `internal` has two rows",
+            ),
+            (
+                MAP_OK.replace(
+                    "[not_found]",
+                    "[[kind]]\ncode = \"not_found\"\ns3 = \"by_resource\"\nhttp = 500\nretry_after = \"never\"\n\n[not_found]",
+                ),
+                "not_found maps by resource: s3 = \"by_resource\", http = 404",
+            ),
         ] {
             let e = run_s3(KINDS_OK, FRAG_OK, WIRING_OK, &[], &map).expect_err(needle);
             assert!(e.to_string().contains(needle), "{needle} not in: {e}");
@@ -1740,6 +1776,15 @@ Service = "InternalError"
         assert!(parse_s3_catalogue(&doc.replace("| 403 |", "| n/a |")).is_err());
         assert!(parse_s3_catalogue(&doc.replace("`B` (HTTP 421)", "`A`")).is_err());
         assert!(parse_s3_catalogue(&doc.replace("`B` (HTTP 421)", "B")).is_err());
+        // a backticked kind inside a parenthetical is an aside, never a listed kind (SEAM-07's ServiceUnavailable row)
+        let aside = doc.replace(
+            "`misdirected` |",
+            "`misdirected` (`overloaded` is `SlowDown`) |",
+        );
+        assert_eq!(
+            parse_s3_catalogue(&aside).unwrap()[1].2,
+            vec!["misdirected".to_owned()]
+        );
     }
 
     /// The real SEAM-07 document: the catalogue reader finds the codes C2a's overrides rely on, with their statuses.
@@ -1757,6 +1802,22 @@ Service = "InternalError"
         assert_eq!(get("MisdirectedRequest").1, 421);
         assert_eq!(get("MissingContentLength").1, 411);
         assert_eq!(get("NotModified").1, 304);
+        // DENY (nv-stx L1): ServiceUnavailable lists the availability kinds, never `overloaded` (that is SlowDown),
+        // so the generator refuses s3 = "ServiceUnavailable" on an overloaded code
+        let (_, _, k) = get("ServiceUnavailable");
+        assert!(k.contains(&"not_ready".to_owned()), "{k:?}");
+        assert!(!k.contains(&"overloaded".to_owned()), "{k:?}");
+        let map = S3Map::default();
+        let inputs = S3Inputs {
+            catalogue: &rows,
+            map: &map,
+        };
+        let e =
+            check_s3_override("X_SLOW", "overloaded", "ServiceUnavailable", &inputs).unwrap_err();
+        assert!(
+            e.contains("does not list this code's kind `overloaded`"),
+            "{e}"
+        );
     }
 
     /// SEAM-20 §3.21 (CT-ERR-01), both halves. PRESERVE: an approved row's code with the row's kind and status is

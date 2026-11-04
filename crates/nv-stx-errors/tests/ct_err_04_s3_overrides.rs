@@ -6,10 +6,15 @@
 //! - SEAM-14 §6 documents the AUZ codes (its "S3 rendering" column).
 //!
 //! Every table is read from its seam document and every fragment is read as text. Neither the generated registry
-//! nor `map::s3` is this test's source, so the test is an independent oracle for both (SEAM-20 §3.20; C2a).
+//! nor `map::s3` is this test's source. The test compares that oracle with two things: the fragments' effective
+//! rendering, and what `map::s3::to_s3_entry` renders for the registered entry, code and status, the status taken
+//! from SEAM-07 §3.23's catalogue (SEAM-20 §3.20; C2a).
 #![allow(clippy::unwrap_used, clippy::expect_used, clippy::panic)] // an integration-test file; SEAM-01 §3.11
 
 use std::collections::BTreeMap;
+
+use nv_stx_errors::map::s3::{S3Resource, to_s3_entry};
+use nv_stx_errors::registry::lookup_name;
 
 fn repo(rel: &str) -> String {
     let path = format!("{}/../../{rel}", env!("CARGO_MANIFEST_DIR"));
@@ -169,9 +174,10 @@ fn seam14_overrides() -> BTreeMap<String, String> {
         };
         assert_eq!(parts.len(), codes.len(), "SEAM-14 §6 row {:?}", row[0]);
         for (code, cell) in codes.iter().zip(parts) {
+            // "internal retry" alone renders nothing to the client; "internal retry, then `403 X`" renders X
             if cell.starts_with("n/a")
                 || cell.contains("per SEAM-07")
-                || cell.contains("internal retry")
+                || (cell.contains("internal retry") && !cell.contains('`'))
             {
                 continue;
             }
@@ -187,6 +193,22 @@ fn seam14_overrides() -> BTreeMap<String, String> {
             out.insert(code.clone(), name);
         }
     }
+    out
+}
+
+/// SEAM-07 §3.23's catalogue table: S3 code -> HTTP status, read from the document (cell 1's first backticked token,
+/// cell 2's number).
+fn seam07_catalogue_status() -> BTreeMap<String, u16> {
+    let text = repo("PLANS/architecture/seams/SEAM-07-s3-api.md");
+    let section = &text[text
+        .find("### 3.23 S3 error catalogue")
+        .expect("SEAM-07 §3.23")..];
+    let mut out = BTreeMap::new();
+    for row in table_after(section, "| S3 code | HTTP | When | SEAM-20 kind |") {
+        let code = ticks(&row[0]).into_iter().next().unwrap();
+        out.insert(code, row[1].parse().unwrap());
+    }
+    assert!(out.len() >= 50, "the §3.23 catalogue parsed: {}", out.len());
     out
 }
 
@@ -236,8 +258,22 @@ fn ct_err_04_s3_overrides_follow_their_owners() {
         documented.len()
     );
 
+    let catalogue = seam07_catalogue_status();
     let mut wrong = Vec::new();
     for (code, want) in &documented {
+        // what map::s3 renders for the registered entry: code and catalogue status
+        let entry = lookup_name(code)
+            .unwrap_or_else(|| panic!("{code} is documented but not in the generated registry"));
+        let m = to_s3_entry(entry, S3Resource::Object);
+        let want_http = *catalogue
+            .get(want)
+            .unwrap_or_else(|| panic!("{want} ({code}) is not a SEAM-07 §3.23 catalogue code"));
+        if (m.code, m.http) != (want.as_str(), want_http) {
+            wrong.push(format!(
+                "{code}: to_s3 renders {} {}, owner documents {want} {want_http}",
+                m.code, m.http
+            ));
+        }
         let (kind, s3) = fragments.get(code).unwrap_or_else(|| {
             panic!("{code} is documented with an S3 rendering but not registered")
         });
