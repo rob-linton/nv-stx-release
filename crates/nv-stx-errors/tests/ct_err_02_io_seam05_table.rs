@@ -1,6 +1,7 @@
-//! CT-ERR-02, the IO domain against its owner's text (SEAM-20 0.21 §3.6 "(0.21) IO registration"). SEAM-05 0.4 §6 is
+//! CT-ERR-02, the IO domain against its owner's text (SEAM-20 0.21 §3.6 "(0.21) IO registration"). SEAM-05 §6 is
 //! the single copy of the IO classification: row N of its table is ordinal N of domain 0x05, and its `Registered`
-//! column says whether the row is registered (`0.4`), held (`held`) or retired (`reserved`).
+//! column says whether the row is registered (`0.4`, or `0.5` for `IO_NOT_RELEASED`), held (`held`) or retired
+//! (`reserved`).
 //!
 //! Two tests:
 //! - `ct_err_02_io_registry_equals_seam05_table` reads the table from the seam document, so neither the fragment
@@ -130,8 +131,8 @@ fn ct_err_02_io_registry_equals_seam05_table() {
                 );
                 continue;
             }
-            "held" | "0.4" => {}
-            other => panic!("{name}: Registered `{other}` is not 0.4, held or reserved"),
+            "held" | "0.4" | "0.5" => {}
+            other => panic!("{name}: Registered `{other}` is not 0.4, 0.5, held or reserved"),
         }
         assert!(!row.retired, "{name}: a Retired row must be reserved");
         // Every live row, held or not, names a real kind and real retry classes.
@@ -158,9 +159,13 @@ fn ct_err_02_io_registry_equals_seam05_table() {
             );
             continue;
         }
-        // PRESERVE: a `0.4` row is registered exactly as the owner's table says.
-        let e = lookup_name(name)
-            .unwrap_or_else(|| panic!("{name} is 0.4 in SEAM-05 §6 but not registered"));
+        // PRESERVE: a `0.4` or `0.5` row is registered exactly as the owner's table says.
+        let e = lookup_name(name).unwrap_or_else(|| {
+            panic!(
+                "{name} is {} in SEAM-05 §6 but not registered",
+                row.registered
+            )
+        });
         assert_eq!(e.status(), CodeStatus::Active, "{name}");
         assert_eq!(e.code().domain(), 0x05, "{name} domain");
         assert_eq!(e.code().ordinal(), ordinal, "{name} ordinal");
@@ -171,7 +176,10 @@ fn ct_err_02_io_registry_equals_seam05_table() {
         assert_eq!(e.effect(), e.kind().default_effect(), "{name} effect");
         registered += 1;
     }
-    assert_eq!(registered, 9, "SEAM-05 0.4 registers nine IO codes");
+    assert_eq!(
+        registered, 10,
+        "SEAM-05 registers ten IO codes (nine in 0.4, IO_NOT_RELEASED in 0.5)"
+    );
     assert_eq!(
         entries().filter(|e| e.code().domain() == 0x05).count(),
         registered,
@@ -215,7 +223,7 @@ fn ct_err_02_io_no_ordinal_reused() {
             "ordinal {ordinal}: document and fixture disagree"
         );
         let want = match row.registered.as_str() {
-            "0.4" => "registered",
+            "0.4" | "0.5" => "registered",
             other => other,
         };
         assert_eq!(state, want, "{name}: document and fixture states disagree");

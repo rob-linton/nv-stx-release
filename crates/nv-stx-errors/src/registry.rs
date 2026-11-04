@@ -286,7 +286,7 @@ mod tests {
     }
 
     /// SEAM-20 0.21, the IO fragment. PRESERVE: every code in the `codes` object of the hand-written fixture
-    /// schemas/errors/fixtures/io/codes.v1.json (copied from the SEAM-05 0.4 §6 Kind and Retry columns, not from the
+    /// schemas/errors/fixtures/io/codes.v1.json (copied from the SEAM-05 §6 Kind and Retry columns, 0.4 and 0.5, not from the
     /// fragment) resolves to an Active entry in domain 0x05 with the fixture's value, kind, default retry and default
     /// effect, and the fixture names every registered IO code. DENY: the retired `IO_PERMIT_MISMATCH` (ordinal 7, the
     /// one reserved ordinal), the held `IO_FENCED` (ordinal 10), an ordinal past the table (31) and an invented name
@@ -319,7 +319,10 @@ mod tests {
             assert_eq!(e.effect().name(), effect, "{name} effect");
             seen += 1;
         }
-        assert_eq!(seen, 9, "the nine registered SEAM-05 §6 rows");
+        assert_eq!(
+            seen, 10,
+            "the ten registered SEAM-05 §6 rows (IO_NOT_RELEASED since 0.5)"
+        );
         assert_eq!(
             entries().filter(|e| e.code().domain() == 0x05).count(),
             seen,
