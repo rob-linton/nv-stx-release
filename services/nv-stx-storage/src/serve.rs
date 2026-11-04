@@ -498,14 +498,21 @@ async fn start_and_serve(cfg: &StorageConfig) -> Result<(), StartError> {
     tracing::info!(rpc = %rpc.path.display(), payload = %payload.file.path.display(), "ready (local startup)");
     // step 8
     let mut tick = tokio::time::interval(Duration::from_secs(1));
+    // The bridge holds its sender while this receiver lives, so `changed` errs only if the bridge task died; the arm is
+    // then switched off (a dropped sender makes `changed` ready at once, which would spin this loop)
+    let mut readiness_live = true;
     loop {
         tokio::select! {
-            changed = data_ready.changed() => {
-                if changed.is_ok() {
+            changed = data_ready.changed(), if readiness_live => match changed {
+                Ok(()) => {
                     let text = engines::status_text(base, &data_ready.borrow_and_update());
                     let _ = notifier.status(&text);
                 }
-            }
+                Err(_) => {
+                    readiness_live = false;
+                    tracing::error!(err.code = "ERR_INTERNAL", "data readiness bridge ended; STATUS keeps its last text");
+                }
+            },
             ev = signals.next() => match ev {
                 Some(SignalEvent::Stop(sig)) => {
                     tracing::info!(?sig, "stop requested");
