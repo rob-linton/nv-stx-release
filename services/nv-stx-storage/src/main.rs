@@ -16,10 +16,6 @@ mod config;
 // Q8: the C2 META host (CP-019's LbAdapter over the bed metadata source), in a bed-config-source build only
 #[cfg(feature = "bed-config-source")]
 mod meta_host;
-// Q8: the META host's in-process session tests use the binary tests' bed fixtures and in-process lb unchanged
-#[cfg(all(test, feature = "bed-config-source"))]
-#[path = "../tests/support/mod.rs"]
-mod test_support;
 // D36 D9-1 (plan §4): not wired, because every build has no live authority source until X8, the production session
 // peer arrives with D9-4, and an admitted Dispatch has no engine yet; unit-tested here
 #[allow(dead_code, reason = "wired by D9-4")]

@@ -52,8 +52,13 @@ use nv_stx_types::{
 };
 use prost::Message;
 
-use crate::test_support::bed::{Bed, ROLE_LB, StorageFiles, TRUST_DOMAIN, now, unmapped};
-use crate::test_support::lb::{Initiator, Lb};
+// the binary tests' bed fixtures and in-process lb, unchanged; declared here (a test-only file) so check-layers reads
+// the included `BedCa::new` as test code (SEAM-01 INV-WS-40)
+#[path = "../../tests/support/mod.rs"]
+mod test_support;
+
+use test_support::bed::{Bed, ROLE_LB, StorageFiles, TRUST_DOMAIN, now, unmapped};
+use test_support::lb::{Initiator, Lb};
 
 const DATE: [u8; 8] = *b"20261103";
 const REGION: &str = "us-east-1";

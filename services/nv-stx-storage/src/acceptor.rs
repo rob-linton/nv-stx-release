@@ -1360,7 +1360,7 @@ pub(crate) fn meta_response(
                 envelope_error(RpcStatus::MethodUnsupported),
             )
         })?;
-        // SEAM-03 INV-MD-61: the peer is the lb node the verified admission decision names (SEAM-13 §3.15a check 4)
+        // SEAM-13 INV-ID-57: the peer is the lb node its verified admission decision names, never a HELLO field
         let peer = ServiceInstanceRef {
             node: lb_node,
             role: ServiceRole::Lb,
@@ -1395,7 +1395,7 @@ pub(crate) fn meta_response(
                 body: Some(body),
             }
         }
-        // SEAM-08 §3.28: a non-OK response carries no body; its ErrorStatus is authoritative (AUZ_* reaches the lb)
+        // a non-OK response carries no body (SEAM-08 §3.28); its ErrorStatus is authoritative (AUZ_* reaches the lb)
         Err((status, e)) => proto::ResponseEnvelope {
             status: status.to_wire(),
             error: Some(e.to_status().into()),
@@ -1786,7 +1786,7 @@ mod tests {
 
     #[test]
     fn a_c2_failure_takes_the_status_of_its_kind_and_keeps_its_own_code() {
-        // SEAM-08 §3.28 (nv-stx8's status rule): 12, 3, 13 (method 1 only) and 23, each with the failure's own
+        // nv-stx8's status rule (SEAM-08 §3.28): 12, 3, 13 (method 1 only) and 23, each with the failure's own
         // ErrorStatus and no body
         for (method, code, status) in [
             (
