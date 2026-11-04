@@ -27,6 +27,7 @@ use nv_stx_types::id::{CredentialId, EnrollmentClaimId, PrincipalId, RealmId};
 const VECTORS: &str = include_str!("vectors/host-journal-auz-v1.txt");
 const SEAM17: &str = include_str!("../../../PLANS/architecture/seams/SEAM-17-management-api.md");
 const SEAM14: &str = include_str!("../../../PLANS/architecture/seams/SEAM-14-authn-authz.md");
+const CDDL: &str = include_str!("../../../schemas/records/auz/host-journal-auz.v1.cddl");
 
 fn hex(s: &str) -> Vec<u8> {
     assert!(s.len().is_multiple_of(2), "odd hex length in {s}");
@@ -210,6 +211,38 @@ fn ct_auz_host_journal_node_local_roles_are_seam14_table_rows() {
     assert_eq!(from_doc, NODE_LOCAL_ROLES, "SEAM-14 §3.19 rows: {rows:?}");
 }
 
+/// The CDDL's `node-local-role` rule lists exactly [`NODE_LOCAL_ROLES`], in order (SEAM-14 §3.19 and the CDDL comment:
+/// "the S4b codec test checks that this list equals its node-local-account rows"; nv-stx7's L4 of #613). With the
+/// test above, CDDL = code = the seam table's rows.
+#[test]
+fn ct_auz_host_journal_cddl_node_local_role_rule_is_node_local_roles() {
+    let rules: Vec<&str> = CDDL
+        .lines()
+        .filter(|l| l.trim_start().starts_with("node-local-role ="))
+        .collect();
+    assert_eq!(
+        rules.len(),
+        1,
+        "exactly one node-local-role rule: {rules:?}"
+    );
+    let alternatives = rules[0]
+        .split_once('=')
+        .map(|(_, rhs)| rhs.split(';').next().unwrap_or(""))
+        .unwrap();
+    let names: Vec<&str> = alternatives
+        .split('/')
+        .map(|alt| {
+            let alt = alt.trim();
+            alt.strip_prefix('"')
+                .and_then(|a| a.strip_suffix('"'))
+                .unwrap_or_else(|| panic!("not one quoted text value: {alt:?}"))
+        })
+        .collect();
+    // the parse found the whole list, so the comparison below cannot pass vacuously
+    assert_eq!(names.len(), 4, "{names:?}");
+    assert_eq!(names, NODE_LOCAL_ROLES, "the CDDL node-local-role rule");
+}
+
 #[test]
 fn ct_auz_host_journal_preserve_claim_vectors_decode_and_round_trip() {
     let (mut kind4, mut other) = (0, 0);
@@ -295,7 +328,7 @@ fn ct_auz_host_journal_deny_refuse_vectors_by_class() {
         *n.entry(v.record).or_insert(0) += 1;
     }
     assert_eq!(n.get(&0x8023), Some(&37), "0x8023 refuse vectors read");
-    assert_eq!(n.get(&0x8060), Some(&54), "0x8060 refuse vectors read");
+    assert_eq!(n.get(&0x8060), Some(&60), "0x8060 refuse vectors read");
     // the cases the S4b plan names are each present, so a regenerated file cannot drop one silently
     let labels: Vec<(u16, &str)> = VECTORS
         .lines()
@@ -332,6 +365,12 @@ fn ct_auz_host_journal_deny_refuse_vectors_by_class() {
         (0x8060, "verifier-version-16"),
         (0x8060, "verifier-salt-15-bytes"),
         (0x8060, "verifier-hash-31-bytes"),
+        // nv-stx7's MED-1 of #613: the parameter list is exactly m, t, p
+        (0x8060, "verifier-only-m"),
+        (0x8060, "verifier-no-params"),
+        (0x8060, "verifier-m-t-only"),
+        (0x8060, "verifier-m-repeated"),
+        (0x8060, "verifier-params-reordered"),
         (0x8060, "keys-unsorted"),
         (0x8060, "generation-non-shortest"),
     ] {

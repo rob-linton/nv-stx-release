@@ -1498,7 +1498,7 @@ Verification steps, in order; each failure stops verification with the listed co
 | 12 | Revocation freshness: `issued_at_s ≤ now ≤ expires_at_s` and `now - issued_at_s ≤ freshness_max_age_s`; digest and keys not revoked | required | revocations still enforced when known | `DEP_REVOCATION_STALE`, `DEP_ARTIFACT_REVOKED` |
 | 13 | `security_version ≥ anti_rollback[name]` | required | required | `DEP_ROLLBACK_REFUSED` |
 | 14 | `development_only == false`; and, for `artifact_kind` `debug-tool`, `development_only == true` in every mode (0.11, INV-DEP-57): a property of the kind, checked in both modes and independent of the trust policy, which cannot relax it | required (both rules) | the `debug-tool` rule only | `DEP_DEV_ONLY_ARTIFACT` |
-| 15 | Persist `VerificationRecord` and the staged state in one journal append | ✔ | ✔ | `MGT_LOCAL_PERSIST_FAILED` (SEAM-17 §3.8; §6) |
+| 15 | Persist `VerificationRecord` and the staged state in one journal append | ✔ | ✔ | `MGT_LOCAL_PERSIST_FAILED` when the batch is refused before its first write (SEAM-17 §3.8; §6); (0.28) a failed `write()` or `fdatasync()` is SEAM-20 `ERR_OUTCOME_UNKNOWN` with a `ReconcileRef::Operation` (§3.20) |
 
 Step 2 needs only the shape of `files` (string `path`, integer `size`, `encoding`, and `stored_size` for `zstd`); a
 malformed `files` table is `DEP_ARTIFACT_LAYOUT_INVALID`, and the full manifest schema is step 3 [PROPOSED].
@@ -2066,7 +2066,7 @@ Record types (append-only registry; a seam needing a new type requests it throug
 | Rule | Tag |
 |---|---|
 | Append: write the batch's frames, `fdatasync` once, then acknowledge; a new segment is created as a temp file, `fsync`ed, renamed, then the directory is `fsync`ed; a batch never spans two segments | [PROPOSED]; never acknowledge undurable mutations [ARCH] (ADMIN §1.1 L36) |
-| A mutation is one batch (`batch_start` ... `batch_end`) holding its state records, its `OperationRecord`, its `IdempotencyRecord` and its `AuditRecord`; it is acknowledged only after `fdatasync`; a batch without `batch_end` at replay is discarded as a whole (SEAM-17 §3.13.1); if the batch is refused before its first `write()` (journal `ReadOnly`, state budget refused, journal not openable), the mutation is rejected with `MGT_LOCAL_PERSIST_FAILED` (SEAM-17 §3.8, the one management-host persistence code) and nothing is acknowledged; (0.28) if the `write()` or `fdatasync()` itself fails, the batch may or may not be durable, so nothing is acknowledged and the caller gets SEAM-20 `ERR_OUTCOME_UNKNOWN` with a `ReconcileRef::Operation`. The journal then turns `ReadOnly` (`AfterIoError`), and the restart replay decides the outcome (SEAM-20 INV-ERR-13; nv-stx ruling, 4 November 2026) | [ARCH] audit before acknowledgment (MVP §3 L206; ADMIN §3 L100); batch mechanism [PROPOSED] |
+| A mutation is one batch (`batch_start` ... `batch_end`) holding its state records, its `OperationRecord`, its `IdempotencyRecord` and its `AuditRecord`; it is acknowledged only after `fdatasync`; a batch without `batch_end` at replay is discarded as a whole (SEAM-17 §3.13.1); if the batch is refused before its first `write()` (journal `ReadOnly`, state budget refused, journal not openable), the mutation is rejected with `MGT_LOCAL_PERSIST_FAILED` (SEAM-17 §3.8, the one management-host persistence code) and nothing is acknowledged; (0.28) if the `write()` or `fdatasync()` itself fails, the batch may or may not be durable, so nothing is acknowledged and the caller gets SEAM-20 `ERR_OUTCOME_UNKNOWN` with a `ReconcileRef::Operation`. The journal then turns `ReadOnly` (`AfterIoError`), and the restart replay decides the outcome (SEAM-20 INV-ERR-13; nv-stx ruling, 4 November 2026). A failed segment roll (the new segment's temp file, `fsync`, rename or directory `fsync`) also reports the batch as unknown although none of its bytes were written: conservative, never a false "not applied" | [ARCH] audit before acknowledgment (MVP §3 L206; ADMIN §3 L100); batch mechanism [PROPOSED] |
 | Recovery: scan segments in order; a torn final frame (short read or CRC mismatch at the tail) is truncated together with the rest of its unfinished batch; a CRC mismatch before the tail, a missing seq, or a `batch_start` followed by another `batch_start` before `batch_end` makes the journal `ReadOnly` (mutations refused, diagnostics available) | [ARCH] read-only diagnosis preserved (ADMIN §1.1 L36); mechanism [PROPOSED] |
 | Compaction writes a snapshot of live state, moves audit records from covered `log-` segments into `audit-` segments, then deletes covered segments; security records (trust, claims, bindings, identity and revocation floors, mode transitions, revocations, recovery policy, NVP controller tasks) and their history floors are never dropped; an unexported audit record is never dropped | [ARCH] compaction cannot discard required security records (MVP §3 L206) |
 | Budgets inside 16 MiB: identity/config 1 MiB, journal 4 MiB, audit 6 MiB, logs 4 MiB, reserve 1 MiB. The audit share follows the SEAM-18 §3.9 tiers: at `mutation-floor` audited mutations fail with `TEL_AUDIT_RESERVE_FULL` (SEAM-18 OD-TEL-17: one code for a full audit reserve) while reads and recovery stay available; at `recovery-floor` only recovery, break-glass and reserve-relief batches are admitted. A full state budget outside the audit share rejects mutations with `MGT_LOCAL_PERSIST_FAILED` (SEAM-17 §3.8), reads and recovery staying available | [ARCH] 16 MiB, reserves (MVP §3 L197; MVP §16 L1195); split and tiers [PROPOSED] (SEAM-18 §3.9) |
@@ -2667,8 +2667,10 @@ the kinds of the §3.15 verification codes of steps 1-6 and 9-14; step 8's exten
 `EXT_PACKAGE_REJECTED` (`validation_failed`). Management
 responses keep the ADMIN-level classes: `feature_not_installed`, `provider_unavailable`,
 `dependency_unavailable` [ARCH] (ADMIN §1.1 L42). An absent configured management address is reported with
-SEAM-12's `NET_BIND_ADDRESS_ABSENT` (§3.12 step 6), and a host-journal persistence failure with SEAM-17's
-`MGT_LOCAL_PERSIST_FAILED` (one code, as `TEL_AUDIT_RESERVE_FULL` is the one audit-reserve code), not DEP codes. Fragment: `schemas/errors/dep.v1.toml`
+SEAM-12's `NET_BIND_ADDRESS_ABSENT` (§3.12 step 6), a host-journal batch refused before its first write with SEAM-17's
+`MGT_LOCAL_PERSIST_FAILED` (one code, as `TEL_AUDIT_RESERVE_FULL` is the one audit-reserve code), and (0.28) a failed
+`write()` or `fdatasync()` of a batch with SEAM-20 `ERR_OUTCOME_UNKNOWN` and a `ReconcileRef::Operation` (§3.20), not
+DEP codes. Fragment: `schemas/errors/dep.v1.toml`
 (SEAM-20 §3.4).
 
 | Proposed code | Raised when | Retry class (SEAM-20) | Behaviour |
@@ -2691,7 +2693,7 @@ SEAM-12's `NET_BIND_ADDRESS_ABSENT` (§3.12 step 6), and a host-journal persiste
 | `DEP_REMOTE_MODE_CHANGE_REFUSED` | Any non-local attempt to change mode | not retryable | Audit and reject [ARCH] (ADMIN §9.5 L332) |
 | `DEP_JOURNAL_UNAVAILABLE` | Retired before first use (31 Oct 2026): the cause is reported with `MGT_LOCAL_PERSIST_FAILED` (row below) | – | – |
 | `DEP_STATE_BUDGET_EXHAUSTED` | Retired before first use (31 Oct 2026): the cause is reported with `MGT_LOCAL_PERSIST_FAILED` (row below) | – | – |
-| `MGT_LOCAL_PERSIST_FAILED` (SEAM-17 code, listed for completeness) | Before the batch's first write: journal `ReadOnly`, or the state budget (outside the audit share) reached. (0.28) A failed `write()` or `fdatasync()` is SEAM-20 `ERR_OUTCOME_UNKNOWN` (effect `unknown`, `ReconcileRef::Operation`), never this code (§3.20) | `after_change` (SEAM-20) | Mutation rejected, nothing acknowledged; reads, diagnostics and recovery stay available (§3.20) [ARCH] (ADMIN §1.1 L36; MVP §16 L1195; MVP §3 L206) |
+| `MGT_LOCAL_PERSIST_FAILED` (SEAM-17 code, listed for completeness) | Before the batch's first write: journal `ReadOnly`, the state budget (outside the audit share) reached, or the journal not openable. (0.28) A failed `write()` or `fdatasync()` is SEAM-20 `ERR_OUTCOME_UNKNOWN` (effect `unknown`, `ReconcileRef::Operation`), never this code (§3.20) | `after_change` (SEAM-20) | Mutation rejected, nothing acknowledged; reads, diagnostics and recovery stay available (§3.20) [ARCH] (ADMIN §1.1 L36; MVP §16 L1195; MVP §3 L206) |
 | `TEL_AUDIT_RESERVE_FULL` (SEAM-18 code, listed for completeness) | Journal audit share at the SEAM-18 §3.9 `mutation-floor` or `recovery-floor` tier | `after_change` (SEAM-20) | Audited mutations rejected before any side effect; reads and recovery stay available (§3.20) [ARCH] (MVP §16 L1195; MVP §3 L206) |
 | `DEP_UNSAFE_BOUNDARY_PASSED` | Cancel after the core upgrade's unsafe boundary | not retryable | Continue to completion or explicit failure [ARCH] (ADMIN §1.1 L38) |
 | `DEP_ACTIVATION_UNCERTAIN` | Restart/timeout leaves activation state unknown | retry only after reconciliation | Reconcile by operation ID and loaded digest; never repeat blindly [ARCH] (PDE §5 L115) |
@@ -3795,7 +3797,9 @@ When this seam changes, the following change together in one commit or pull requ
   2026; provisional, renumbered at merge in merge order):
   - **Why:** a failed `write()` or `fdatasync()` may already have made a batch durable, so "nothing applied" is
     false for it.
-  - **§3.20 (mutation batch row) and §6 (`MGT_LOCAL_PERSIST_FAILED` row):** both narrowed. The code covers only a
+  - **§3.20 (mutation batch row), §3.15 step 15, the §6 intro and the §6 `MGT_LOCAL_PERSIST_FAILED` row:** all
+    narrowed (step 15 and the §6 intro after nv-stx's #613 review; the §6 row also names a journal that cannot be
+    opened, and §3.20 notes that a failed segment roll is conservatively unknown). The code covers only a
     batch refused before its first write. A failed `write()` or `fdatasync()` is SEAM-20 `ERR_OUTCOME_UNKNOWN` with
     a `ReconcileRef::Operation`; the journal turns `ReadOnly` (`AfterIoError`) and the restart replay decides.
   - **Unchanged:** no ID, record type, owner cell or frame rule. SEAM-17 0.15 defines the `0x8023` payload bytes,
