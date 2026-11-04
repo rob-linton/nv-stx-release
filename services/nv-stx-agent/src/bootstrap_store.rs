@@ -253,6 +253,33 @@ impl JournalBootstrapStore {
         })
     }
 
+    /// The node realm persisted in `journal`, read before any handle exists so the agent reuses it at every start and
+    /// never mints a second one (S4c; SEAM-17 0.15 §3.13.1 key 7): the claim's realm, or, with the claim record lost,
+    /// the realm of the node's accounts. `Ok(None)` only for a journal with neither and no damage (a fresh node, which
+    /// mints its realm once and passes it to [`Self::open`]).
+    ///
+    /// # Errors
+    /// [`StoreError::Unavailable`] for a damaged or read-only journal, or accounts of more than one realm: never `None`,
+    /// so lost or corrupt state never reads as a fresh node.
+    pub(crate) fn persisted_node_realm(
+        journal: &Arc<Mutex<dyn Journal>>,
+    ) -> Result<Option<RealmId>, StoreError> {
+        let j = journal.lock().map_err(|_| StoreError::Unavailable)?;
+        if j.read_only() {
+            return Err(StoreError::Unavailable);
+        }
+        let fold = Fold::from_frames(j.frames()).ok_or(StoreError::Unavailable)?;
+        if let Some(c) = fold.claim.as_ref() {
+            return Ok(Some(c.realm));
+        }
+        let mut realms = fold.accounts.iter().map(|a| a.record.realm);
+        match realms.next() {
+            None => Ok(None),
+            Some(first) if realms.all(|r| r == first) => Ok(Some(first)),
+            Some(_) => Err(StoreError::Unavailable),
+        }
+    }
+
     /// The node realm in force: the folded claim's when one exists, else the one named at open.
     ///
     /// # Errors
@@ -980,6 +1007,68 @@ mod tests {
         // PRESERVE: the same journal without the corrupt record folds
         let (_d, j) = journal_of("corrupt-ok", &[vec![claim_rec(open_claim(1), realm())]]);
         assert_eq!(handle(&j).claim(), Ok(Some(open_claim(1))));
+    }
+
+    // ---- the persisted node realm, read before a handle exists (/check-gaps item 36) ----
+
+    #[test]
+    fn the_persisted_node_realm_is_read_back_and_lost_or_corrupt_state_is_never_fresh() {
+        fn dynj(j: &SharedStore) -> Arc<Mutex<dyn Journal>> {
+            j.clone()
+        }
+        // a fresh journal has none: the agent mints the realm once
+        let d = tmp("realm-read");
+        let j = open_store(&d.0);
+        assert_eq!(
+            JournalBootstrapStore::persisted_node_realm(&dynj(&j)),
+            Ok(None)
+        );
+        // PRESERVE: after create, a restart reads key 7 back, and a handle opened with it serves the claim
+        let mut h = handle(&j);
+        assert_eq!(h.put_claim(open_claim(1), None), Ok(true));
+        drop(h);
+        drop(j);
+        let j = open_store(&d.0);
+        let persisted = JournalBootstrapStore::persisted_node_realm(&dynj(&j));
+        assert_eq!(persisted, Ok(Some(realm())));
+        let h = JournalBootstrapStore::open(dynj(&j), node(), realm()).unwrap();
+        assert_eq!(h.claim(), Ok(Some(open_claim(1))));
+        // PRESERVE: a lost claim record beside the node's accounts still names their realm
+        let acct = account(
+            "admin1",
+            record(1, 1, realm(), 1, CredentialState::Active),
+            &["node.admin"],
+        );
+        let (_d2, j2) = journal_of("realm-read-acct", &[vec![account_rec(&acct)]]);
+        assert_eq!(
+            JournalBootstrapStore::persisted_node_realm(&dynj(&j2)),
+            Ok(Some(realm()))
+        );
+        // DENY: corrupt bytes, or accounts of two realms, are Unavailable, never "no realm"
+        let (_d3, j3) = journal_of(
+            "realm-read-corrupt",
+            &[
+                vec![claim_rec(open_claim(1), realm())],
+                vec![(CLAIM_RECORD_TYPE, PAYLOAD_VERSION, vec![0xFF, 0x00])],
+            ],
+        );
+        assert_eq!(
+            JournalBootstrapStore::persisted_node_realm(&dynj(&j3)),
+            Err(StoreError::Unavailable)
+        );
+        let other = account(
+            "user2",
+            record(2, 2, other_realm(), 1, CredentialState::Active),
+            &[],
+        );
+        let (_d4, j4) = journal_of(
+            "realm-read-two",
+            &[vec![account_rec(&acct)], vec![account_rec(&other)]],
+        );
+        assert_eq!(
+            JournalBootstrapStore::persisted_node_realm(&dynj(&j4)),
+            Err(StoreError::Unavailable)
+        );
     }
 
     #[test]
