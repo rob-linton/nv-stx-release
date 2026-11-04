@@ -728,18 +728,20 @@ fn stripe_rows(
 
 /// Whether `scope`'s namespace exists, judged from its stored NsPolicy stripes against its `s` (the SEAM-03 owner's
 /// symmetric rule, nv-stx's Q9 correction 2): `false` when none of its stripes is stored, `true` when exactly stripes
-/// `0..S` are. Every index of the stripe key space (`0..STRIPES`, OD-MD-07) is read, so a stripe beyond `S` counts too.
+/// `0..S` are, all at one `policy_generation`. Every index of the stripe key space (`0..STRIPES`, OD-MD-07) is read,
+/// so a stripe beyond `S` counts too.
 ///
 /// # Errors
 /// `MD_VALUE_MALFORMED` for any other set (stripe 0 without another stripe, another stripe without stripe 0, or a
-/// stripe beyond `S`): malformed state, never filled in or kept; a stored stripe that fails the §3.5 owner check or
-/// its body rules; or the store's failure class.
+/// stripe beyond `S`) or for stripes at two generations: malformed state, never filled in or kept; a stored stripe
+/// that fails the §3.5 owner check or its body rules; or the store's failure class.
 async fn namespace_seeded<T: SeedTxn>(
     txn: &mut T,
     scope: &NamespaceScope,
     s: PolicyStripes,
 ) -> Result<bool, MdError> {
     let (mut any, mut mismatch) = (false, false);
+    let mut generation: Option<u64> = None;
     for stripe in 0..STRIPES {
         let k = PolicyStripeKey {
             scope: StripeScope::Namespace,
@@ -750,7 +752,11 @@ async fn namespace_seeded<T: SeedTxn>(
             None => false,
             // SEAM-03 INV-MD-05: a stored stripe is read through CP-019's reader, owner stamp included
             Some(v) => {
-                crate::authority::decode_record::<PolicyStripe>(&k, &v)?;
+                let g = crate::authority::decode_record::<PolicyStripe>(&k, &v)?
+                    .record
+                    .policy_generation;
+                // SEAM-03 INV-MD-16: one namespace policy generation on every stripe, never "newer wins"
+                mismatch |= *generation.get_or_insert(g) != g;
                 true
             }
         };
@@ -760,10 +766,10 @@ async fn namespace_seeded<T: SeedTxn>(
     match (any, mismatch) {
         (false, _) => Ok(false),
         (true, false) => Ok(true),
-        // SEAM-03 INV-MD-16: a namespace with some of its S stripes is malformed state; the seed refuses before any
-        // insert, so its transaction writes nothing
+        // SEAM-03 INV-MD-16: a namespace with some of its S stripes, or with stripes at two generations, is malformed
+        // state; the seed refuses before any insert, so its transaction writes nothing
         _ => Err(MdCodecError::ValueMalformed(
-            "the namespace's NsPolicy stripes are neither all of its S nor none",
+            "the namespace's NsPolicy stripes are neither all of its S at one generation nor none",
         )
         .into()),
     }
@@ -855,13 +861,39 @@ pub async fn seed_credential(
 /// beyond the owner-only evaluator's owner rule. Never a permissive default.
 pub const OWNER_ONLY_POLICY: &[u8] = br#"{"version":"nv-stx-bucket-policy/1","statements":[]}"#;
 
+/// SEAM-02 §3.3 `BucketName`: 3-63 bytes of `[a-z0-9.-]`, alphanumeric at both ends, no `..`, `.-` or `-.`, and not
+/// formatted as an IPv4 address. A pure function with no locale or Unicode tables, so the seed tool and the library
+/// give the same verdict.
+#[must_use]
+pub fn is_bucket_name(name: &[u8]) -> bool {
+    let inner = |c: &u8| c.is_ascii_lowercase() || c.is_ascii_digit() || *c == b'.' || *c == b'-';
+    let edge = |c: Option<&u8>| c.is_some_and(|c| c.is_ascii_lowercase() || c.is_ascii_digit());
+    let has = |pair: &[u8; 2]| name.windows(2).any(|w| w == pair);
+    let ipv4 = {
+        let mut parts = 0usize;
+        let all_digits = name.split(|c| *c == b'.').all(|p| {
+            parts += 1;
+            !p.is_empty() && p.iter().all(u8::is_ascii_digit)
+        });
+        all_digits && parts == 4
+    };
+    (3..=63).contains(&name.len())
+        && name.iter().all(inner)
+        && edge(name.first())
+        && edge(name.last())
+        && !has(b"..")
+        && !has(b".-")
+        && !has(b"-.")
+        && !ipv4
+}
+
 /// One bed bucket to write: every ID drawn by the caller from the OS random source, never derived.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct BucketSeed {
     /// The namespace, which the credential seed must already have written.
     pub scope: NamespaceScope,
     pub bucket: BucketId,
-    /// The bucket name, 1..=63 bytes (its SEAM-02 rules are the tool's to check).
+    /// The bucket name; [`bucket_rows`] refuses one that breaks the SEAM-02 rules ([`is_bucket_name`]).
     pub name: Vec<u8>,
     /// The owner: the bucket's `owner_principal` in both its catalog entry and its record.
     pub owner: PrincipalId,
@@ -889,10 +921,18 @@ pub enum BucketSeedOutcome {
 /// The rows of one new bucket, `(key, value)`, owned by its namespace.
 ///
 /// # Errors
-/// The codecs' refusals.
+/// `MD_VALUE_MALFORMED` for a name outside the SEAM-02 rules ([`is_bucket_name`]), before anything else; the codecs'
+/// refusals.
 pub fn bucket_rows(seed: &BucketSeed) -> Result<Vec<Row>, MdError> {
     use crate::authority::{CoupledWrite, check_bucket_context_coupling};
     use nv_stx_metadata::authority::Record;
+    // Rule (SEAM-02 §3.3 BucketName): the library refuses an invalid name itself, so no caller of the seed (the tool
+    // or any other) can write one
+    if !is_bucket_name(&seed.name) {
+        return Err(
+            MdCodecError::ValueMalformed("the bucket name breaks the SEAM-02 rules").into(),
+        );
+    }
     let s = &seed.scope;
     // SEAM-02 INV-DM-13: the encryption profile is the explicit `none` with its security domain, fixed at creation
     // SEAM-02 INV-DM-14: compression and deduplication are persisted explicitly as `none`, never left out

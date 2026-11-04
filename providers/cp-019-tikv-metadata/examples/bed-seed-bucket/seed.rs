@@ -9,6 +9,8 @@
 //!    (SEAM-13 `VerifiedLeaf`), and its SAN URI 1 must name a `dev-*` domain. `--trust-domain`, if given, must equal the
 //!    verified domain; it is a second check, never the gate.
 //! 3. **Private files.** `--key`, the meta-plane TLS key, must be 0600 or tighter, owned by this uid and not a symlink.
+//!    Known limit: the TiKV client takes key paths only (`Config::with_security`) and reopens the file by path, so the
+//!    file it reads is not the descriptor checked here; a same-uid swap between the two opens is not caught.
 //! 4. **Records.** The tool draws the bucket, encryption-profile and security-domain IDs from the OS random source.
 //! 5. **TiKV.** One transaction (`bed_source::seed_bucket`), with the bed's `S` (`PolicyStripes::BED_DEFAULT`). A
 //!    namespace with none of its NsPolicy stripes is refused (seed it with `bed-seed-credential` first: this tool never
@@ -31,7 +33,8 @@ use std::time::Duration;
 
 use aws_lc_rs::rand::{SecureRandom, SystemRandom};
 use nv_stx_cp_019_tikv_metadata::bed_source::{
-    BucketSeed, BucketSeedOutcome, DevTrustDomain, PolicyStripes, read_private_file, seed_bucket,
+    self, BucketSeed, BucketSeedOutcome, DevTrustDomain, PolicyStripes, read_private_file,
+    seed_bucket,
 };
 use nv_stx_cp_019_tikv_metadata::client::{
     MetaCaBundle, MetaTls, client_config, install_crypto_provider,
@@ -88,27 +91,10 @@ pub(crate) struct Args {
     pub(crate) trust_domain: Option<String>,
 }
 
-/// SEAM-02 §3.3 `BucketName`: 3-63 bytes of `[a-z0-9.-]`, alphanumeric at both ends, no `..`, `.-` or `-.`, and not
-/// formatted as an IPv4 address.
+/// SEAM-02 §3.3 `BucketName`, the library's rule (`bed_source::is_bucket_name`), so a bad name is a usage error here
+/// and the library refuses it again.
 pub(crate) fn is_bucket_name(s: &str) -> bool {
-    let b = s.as_bytes();
-    let inner = |c: &u8| c.is_ascii_lowercase() || c.is_ascii_digit() || *c == b'.' || *c == b'-';
-    let edge = |c: Option<&u8>| c.is_some_and(|c| c.is_ascii_lowercase() || c.is_ascii_digit());
-    let ipv4 = {
-        let parts: Vec<&str> = s.split('.').collect();
-        parts.len() == 4
-            && parts
-                .iter()
-                .all(|p| !p.is_empty() && p.bytes().all(|c| c.is_ascii_digit()))
-    };
-    (3..=63).contains(&b.len())
-        && b.iter().all(inner)
-        && edge(b.first())
-        && edge(b.last())
-        && !s.contains("..")
-        && !s.contains(".-")
-        && !s.contains("-.")
-        && !ipv4
+    bed_source::is_bucket_name(s.as_bytes())
 }
 
 /// Parses the command line (without the program name).

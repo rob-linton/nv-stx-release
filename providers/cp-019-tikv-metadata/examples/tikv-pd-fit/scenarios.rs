@@ -1237,8 +1237,11 @@ async fn s10_bed_seed_lookup_credential(
 /// SEAM-03 §3.8 (b1)), `bed_source::seed_bucket` writes the bucket, and the LB adapter's real `ReadPolicyState` reads
 /// them back through `TikvAuthority`:
 /// - PRESERVE: NsPolicy stripes 0 and 9 and the bucket guard answer Present at generation 1, the bucket's owner is the
-///   credential's principal, its context is explicit `none` and its document the owner-only one; a second credential
-///   seed in the namespace leaves stripe 0's bytes unchanged;
+///   credential's principal, its context is explicit `none` and its document the owner-only one (parsed: no
+///   statement); a second credential seed in the namespace, for a second principal, leaves stripe 0's bytes unchanged;
+///   the namespace's authorization selection chooses SEAM-14's owner-only evaluator, which over the answer's own
+///   fields allows the owner `s3:GetObject`, `s3:PutObject` and `s3:ListBucket`;
+/// - DENY: the same evaluation for the second principal, a member of the namespace, is `NotOwner`;
 /// - DENY: the bucket seed into a second fresh namespace the credential seed never wrote refuses and writes nothing (no
 ///   stripe, no name), and that namespace's endpoint is still refused `MD_VALUE_MALFORMED`; in a third namespace holding
 ///   one of its 16 stripes (written raw), both seeds refuse `MD_VALUE_MALFORMED` and write nothing; the same name again
@@ -1267,17 +1270,22 @@ async fn s12_bed_seed_bucket_policy_state(
         namespace: ids(NamespaceId::from_bytes(run_bytes(0x3E)?), "namespace U")?,
     };
     let principal = ids(PrincipalId::from_bytes(run_bytes(0x5E)?), "principal")?;
+    // a second principal of E, with its own credential there, never the bucket's owner
+    let member = ids(PrincipalId::from_bytes(run_bytes(0x6E)?), "member")?;
     let rng = aws_lc_rs::rand::SystemRandom::new();
     let ring_key = Zeroizing::new([0x6B; 32]);
     let secret = Zeroizing::new([0x5A; SECRET_LEN]);
-    let credential = |tag: u8, scope: NamespaceScope| -> Result<S3CredentialRecord, String> {
+    let credential_of = |tag: u8,
+                         scope: NamespaceScope,
+                         principal_id: PrincipalId|
+     -> Result<S3CredentialRecord, String> {
         let cred = ids(CredentialId::from_bytes(run_bytes(tag)?), "credential")?;
         Ok(S3CredentialRecord {
             credential_id: cred,
             access_key_id: String::from_utf8(record_akid(run_bytes(tag ^ 0x80)?))
                 .map_err(|_| "akid")?,
             scope,
-            principal_id: principal,
+            principal_id,
             kind: CredentialKind::Permanent,
             restriction: None,
             sealed_secret: seal_secret(&ring_key, 1, scope, cred, &secret, &rng)
@@ -1288,7 +1296,7 @@ async fn s12_bed_seed_bucket_policy_state(
             expires_at_ms: None,
         })
     };
-    let rec = credential(0xC1, e)?;
+    let rec = credential_of(0xC1, e, principal)?;
     match seed_credential(raw, &rec).await {
         Ok(NamespaceStripes::Written) => {}
         other => return Err(format!("credential seed {:?}", other.map_err(|e| e.code()))),
@@ -1313,8 +1321,8 @@ async fn s12_bed_seed_bucket_policy_state(
     let first = raw_get(stripe0(&e)?)
         .await?
         .ok_or("stripe 0 was not written")?;
-    // PRESERVE: a second credential seed in E keeps every stripe as stored
-    match seed_credential(raw, &credential(0xC2, e)?).await {
+    // PRESERVE: a second credential seed in E, the member's, keeps every stripe as stored
+    match seed_credential(raw, &credential_of(0xC2, e, member)?).await {
         Ok(NamespaceStripes::Kept) => {}
         other => {
             return Err(format!(
@@ -1372,7 +1380,7 @@ async fn s12_bed_seed_bucket_policy_state(
         .map_err(|e| format!("rows: {:?}", e.code()))?
         .swap_remove(3);
     raw_write(raw, k3, Some(v3)).await?;
-    let rec_m = credential(0xC3, m)?;
+    let rec_m = credential_of(0xC3, m, principal)?;
     match seed_credential(raw, &rec_m).await {
         Err(err) if err.code() == md::MD_VALUE_MALFORMED => {}
         other => {
@@ -1488,6 +1496,71 @@ async fn s12_bed_seed_bucket_policy_state(
     }
     if got.namespace_authority != s9_view(&e, 1)? {
         return Err(format!("view {:?}", got.namespace_authority));
+    }
+    // SEAM-14 INV-AUZ-62: the owner-only evaluation over this real answer, as nv-stx-lb runs it after ReadPolicyState:
+    // the namespace's authorization selection chooses the evaluator (only an explicit none is owner-only, rule 8), and
+    // the PolicySnapshot is the answer's own fields
+    {
+        use nv_stx_auth::decision::{
+            AuthzRequest, AuthzTarget, DecisionEffect, DenyReason, EvaluatorChoice, PolicySnapshot,
+            choose_evaluator, resolve_evaluator,
+        };
+        use nv_stx_types::ActionId;
+        use nv_stx_types::canon::Cbe;
+        let view = &got.namespace_authority;
+        let choice = choose_evaluator(Some(&view.authz_selection.to_cbe_vec()))
+            .map_err(|err| format!("evaluator choice {err:?}"))?;
+        if choice != EvaluatorChoice::OwnerOnly {
+            return Err(format!("evaluator choice {choice:?}"));
+        }
+        let evaluator =
+            resolve_evaluator(&choice, |_| None).map_err(|err| format!("evaluator {err:?}"))?;
+        // the evaluator never reads the document (rule 5), so the document is checked on its own: no statement
+        let document = policy.document.clone().ok_or("no bucket policy document")?;
+        let parsed: serde_json::Value =
+            serde_json::from_slice(&document).map_err(|_| "the bucket policy is not JSON")?;
+        if parsed["version"] != "nv-stx-bucket-policy/1"
+            || parsed["statements"] != serde_json::json!([])
+        {
+            return Err("the bucket policy document carries a statement".into());
+        }
+        let snapshot = |p: PrincipalId| PolicySnapshot {
+            scope: e,
+            bucket: Some(bucket),
+            policy_generation: view.policy_generation,
+            bucket_owner: got.bucket_owner,
+            namespace_owner: got.namespace_owner,
+            bucket_policy: Some((policy.generation.get(), document.clone())),
+            // the snapshot is read for the requesting principal, whose credential is in E
+            namespace_member: Some(p),
+        };
+        let key = ids(ObjectKey::from_wire_bytes(b"s12/object"), "object key")?;
+        for (action, target) in [
+            ("s3:GetObject", AuthzTarget::Object(bucket, key.clone())),
+            ("s3:PutObject", AuthzTarget::Object(bucket, key)),
+            ("s3:ListBucket", AuthzTarget::Bucket(bucket)),
+        ] {
+            let decide = |p: PrincipalId| -> Result<DecisionEffect, String> {
+                let req = AuthzRequest {
+                    scope: e,
+                    principal: p,
+                    action: ids(action.parse::<ActionId>(), "action")?,
+                    target: target.clone(),
+                };
+                Ok(evaluator
+                    .evaluate(&req, &snapshot(p))
+                    .map_err(|err| format!("evaluate {err:?}"))?
+                    .effect)
+            };
+            // PRESERVE: the credential's principal, the bucket's owner
+            if decide(principal)? != DecisionEffect::Allow {
+                return Err(format!("{action}: the owner was denied"));
+            }
+            // DENY: the second principal of E is not the owner
+            if decide(member)? != DecisionEffect::Deny(DenyReason::NotOwner) {
+                return Err(format!("{action}: the member was not denied as NotOwner"));
+            }
+        }
     }
     // DENY: U's endpoint, never seeded, is still refused for its absent stripe 0
     let rps_u = request(0x46, 1, vec![PolicyGuardKey::NsPolicy { stripe: 0 }], None)?;
