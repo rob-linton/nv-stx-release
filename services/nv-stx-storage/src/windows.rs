@@ -34,9 +34,10 @@ use nv_stx_types::generation::ExecutionGeneration;
 #[cfg(test)]
 mod tests;
 
-/// Proposed default window per direction (plan OQ-2): a typed value until SEAM-21/SEAM-19 give the budget a type.
+/// [PROPOSED] default window per direction, 1 MiB (plan OQ-2, agreed by the D9 owner): a constant here until SEAM-21
+/// (the budget type) and SEAM-19 (the preset value) own it; not a measured value.
 pub(crate) const DEFAULT_WINDOW: u32 = 1 << 20;
-/// Proposed default slots per direction (plan OQ-2).
+/// [PROPOSED] default slots per direction, 16 (plan OQ-2; same future owners). Ingress plus egress: 32 MiB.
 pub(crate) const DEFAULT_DEPTH: u32 = 16;
 /// Every slot starts on a page boundary.
 const SLOT_ALIGN: usize = 4096;
