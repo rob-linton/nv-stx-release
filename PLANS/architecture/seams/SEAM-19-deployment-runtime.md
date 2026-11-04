@@ -2307,7 +2307,9 @@ installed role units, their active artifact digests, current mode and epoch, and
 names the boot it was written in (`/proc/sys/kernel/random/boot_id`) and the writing agent's systemd `InvocationID`
 (0.38, owner ruling of 5 November 2026). [PROPOSED]:
 - **Who writes it, and how.** Only the agent writes the file, with a `.tmp` write, `fsync` and a rename, on every
-  change.
+  change. The writer arrives with the agent's supervisor (WP-D0-04 task 6), together with the agent unit's
+  `ReadWritePaths=` entry for the directory (`ProtectSystem=strict`, §3.5). Until then no state file exists, and every
+  reader takes the fallback below.
 - **Its directory.** The directory `/run/nv-stx/supervision/` is a core `tmpfiles.d` line, `d 0755 nvstx-agent
   nvstx-agent`. It is not the agent's `RuntimeDirectory=`: systemd removes `/run/nv-stx/agent/` on every stop
   (`RuntimeDirectoryPreserve=no`, §3.5), automatic restarts included. A file there would be absent exactly when
