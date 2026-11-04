@@ -1,5 +1,5 @@
 x-nv-stx-seam = "SEAM-12"
-x-nv-stx-seam-version = "0.4"
+x-nv-stx-seam-version = "0.5"
 
 # SEAM-12 network codes, domain 0x0C (SEAM-20 §3.4 fragment format; OD-ERR-02 (a); registered by SEAM-20 0.15;
 # `since` is the SEAM-12 version whose §6 table classifies them, 0.4).

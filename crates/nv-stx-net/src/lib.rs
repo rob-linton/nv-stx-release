@@ -4,6 +4,7 @@
 //! Bodies arrive with the work packages that own this crate. WP-D0-16 P4a adds the pure modules: the §3.1-§3.2 plane
 //! model ([`plane`]), the §3.3 registry row types ([`registry`]), the pure half of the §3.4 bind procedure ([`bind`])
 //! and the `NET_*` refusals ([`error`]). The generated `LISTENERS` table and the socket-creating `Binder` follow.
+//! SEAM-12 0.5 adds the listener `rustls::ServerConfig` builders for `tls.mgmt` and `tls.s3` ([`tls`]).
 #![forbid(unsafe_code)]
 // Pure modules that judge configuration must not panic on it (SEAM-01 §3.11).
 #![deny(clippy::indexing_slicing, clippy::arithmetic_side_effects)]
@@ -12,6 +13,7 @@ pub mod bind;
 pub mod error;
 pub mod plane;
 pub mod registry;
+pub mod tls;
 
 /// Version of the seam document this crate implements (`PLANS/architecture/seams/SEAM-12-network-topology.md`).
-pub const SEAM_VERSION: &str = "0.4";
+pub const SEAM_VERSION: &str = "0.5";

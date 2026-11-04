@@ -6,10 +6,19 @@ edition.workspace = true
 rust-version.workspace = true
 publish.workspace = true
 
+[features]
+# SEAM-12 0.5 INV-NET-37: the file-backed endpoint CertResolver (src/tls/bed_file.rs) of the bed and development
+# profile only. Never in a `default` or `generic` feature set; nv-stx-lb's own `bed-file-identity` forwards it.
+bed-file-identity = ["dep:zeroize"]
+
 # WP-D0-16 P4a: SEAM-02 identity, generation and role types and the SEAM-20 NET_* codes (L2 -> L0, SEAM-01 §3.3).
 [dependencies]
 nv-stx-errors = { workspace = true }
 nv-stx-types = { workspace = true }
+# src/tls.rs: listener rustls ServerConfig builders (SEAM-12 §3.19), aws-lc-rs provider only (SEAM-01 INV-WS-52)
+rustls = { workspace = true }
+# src/tls/bed_file.rs only: the PEM key buffer is zeroized on drop (feature `bed-file-identity`)
+zeroize = { workspace = true, optional = true }
 
 [lints]
 workspace = true
