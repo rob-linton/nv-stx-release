@@ -1191,7 +1191,8 @@ const VIEW_GENERATORS: [(&str, &str, &str); 3] = [
     ),
 ];
 
-/// Runs the registered generators whose source exists on a view (errors-registry, dm-registry, audit-kinds).
+/// Runs every `VIEW_GENERATORS` entry whose source exists on a view, one hand-written branch per generator
+/// (`the_stamp_reruns_every_codegen_generator` holds each branch's output equal to codegen's on the real tree).
 fn generate_on(view: &View, errs: &mut Vec<String>) -> Vec<(String, String)> {
     let mut outputs = Vec::new();
     if view.read_opt(crate::errors_registry::KINDS).is_some() {
@@ -3802,8 +3803,10 @@ mod tests {
             .map(|g| (g.name, g.out_dir))
             .collect();
         assert_eq!(stamp, codegen);
+        let root = crate::root();
+        let view = View::new(&root);
         let mut errs = Vec::new();
-        let outputs = generate_on(&View::new(&crate::root()), &mut errs);
+        let outputs = generate_on(&view, &mut errs);
         assert!(errs.is_empty(), "{errs:?}");
         for (name, dir, _) in VIEW_GENERATORS {
             assert!(
@@ -3811,6 +3814,48 @@ mod tests {
                     .iter()
                     .any(|(p, _)| p.starts_with(&format!("{dir}/"))),
                 "{name} yields no output on the view"
+            );
+        }
+        // The source column: view_findings skips a generator whose source is absent from the view, so a wrong path
+        // would silently drop that generator's stamped-view compare. The oracle is codegen's own run of each
+        // generator: line 1 of every output it renders names the source it was derived from.
+        for g in crate::codegen::GENERATORS {
+            let Some((_, _, src)) = VIEW_GENERATORS.iter().find(|(n, _, _)| *n == g.name) else {
+                panic!("{} is not in VIEW_GENERATORS", g.name);
+            };
+            assert!(
+                view.read_opt(src).is_some(),
+                "{}: source {src} is absent from the view",
+                g.name
+            );
+            let mut theirs = (g.generate)(&root).unwrap();
+            let sources: BTreeSet<String> = theirs
+                .iter()
+                .map(|(p, t)| {
+                    let line1 = t.lines().next().unwrap_or_default();
+                    let rest = line1.split_once("; source: ").map(|(_, r)| r);
+                    let src = rest.and_then(|r| r.split_once(" sha256:")).map(|(s, _)| s);
+                    src.unwrap_or_else(|| panic!("{p}: line 1 names no source: {line1}"))
+                        .to_owned()
+                })
+                .collect();
+            assert!(
+                sources.contains(*src),
+                "{}: VIEW_GENERATORS names source {src}, but codegen's outputs name {sources:?}",
+                g.name
+            );
+            // generate_on's hand-written branch renders exactly what codegen renders for this generator.
+            let mut ours: Vec<(String, String)> = outputs
+                .iter()
+                .filter(|(p, _)| p.starts_with(&format!("{}/", g.out_dir)))
+                .cloned()
+                .collect();
+            ours.sort();
+            theirs.sort();
+            assert_eq!(
+                ours, theirs,
+                "{}: generate_on and codegen disagree on the real tree",
+                g.name
             );
         }
     }
