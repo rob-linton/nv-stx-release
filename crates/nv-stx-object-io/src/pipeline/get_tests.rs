@@ -1348,8 +1348,9 @@ async fn deny_a_flipped_stored_byte_refuses_with_the_integrity_error() {
 }
 
 /// DENY (the X5-c read-stage panic hang, end to end; SEAM-05 INV-IO-39, SEAM-20 INV-ERR-15): a store read that panics
-/// kills a read-stage worker. The GET whose record it was ends with the internal error (`Terminated` with that cause
-/// once its first byte left), with a strict prefix of its bytes, never complete and never a hang. PRESERVE: a
+/// kills a read-stage worker. The GET whose record it was ends with the contained-panic error, `ERR_PANIC_CONTAINED`
+/// (SEAM-20 INV-ERR-32; `Terminated` with that cause once its first byte left), with a strict prefix of its bytes,
+/// never complete and never a hang. PRESERVE: a
 /// concurrent GET of another object on the same engine reads back byte-exact.
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn deny_a_store_read_that_panics_ends_its_get_and_spares_the_other() {
@@ -1370,7 +1371,7 @@ async fn deny_a_store_read_that_panics_ends_its_get_and_spares_the_other() {
     assert!(
         matches!(
             da.failure.as_ref().map(GetError::cause),
-            Some(GetError::Internal)
+            Some(GetError::PanicContained)
         ),
         "{:?}",
         da.failure
@@ -1381,7 +1382,7 @@ async fn deny_a_store_read_that_panics_ends_its_get_and_spares_the_other() {
     );
     let code = da.failure.unwrap().into_error().code();
     if da.bytes.is_empty() {
-        assert_eq!(code, err::ERR_INTERNAL);
+        assert_eq!(code, err::ERR_PANIC_CONTAINED);
     } else {
         assert_eq!(code, io::IO_STREAM_TERMINATED);
     }
@@ -2645,6 +2646,13 @@ fn every_typed_failure_maps_to_a_registered_code() {
             pf::PF_IO,
         ),
         (GetError::Internal, err::ERR_INTERNAL),
+        (GetError::PanicContained, err::ERR_PANIC_CONTAINED),
+        (
+            GetError::Terminated {
+                cause: Box::new(GetError::PanicContained),
+            },
+            io::IO_STREAM_TERMINATED,
+        ),
         (
             GetError::Terminated {
                 cause: Box::new(GetError::Integrity(Integrity::PayloadDigest)),

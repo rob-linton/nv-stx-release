@@ -20,7 +20,9 @@
 //! - A slot's output channel is reused across streams, which may belong to different namespaces. Every item carries the
 //!   slot generation; `open` drains what a previous stream left, and `recv` discards any item of another generation.
 //! - The pin is dropped on the emitter task, so a pin's `Drop` must not block (the kernel's read-pin release is an
-//!   in-memory registry update, SEAM-05 `kernel::protection::pins`).
+//!   in-memory registry update, SEAM-05 `kernel::protection::pins`). It must not panic either: after a lost window it
+//!   may run while its thread unwinds from a stage panic, where a second panic aborts the process. (The GET's pin,
+//!   `InternalGenerationId`, has no `Drop`.)
 //! - A window that never reaches the emitter is lost, never waited for (SEAM-05 INV-IO-39: worker death is not
 //!   completion). Every window carries a [`Ticket`] from `submit` to the emitter. A ticket dropped anywhere else (a
 //!   stage worker panicked and tokio dropped its task's future, or a stage ended with the window still queued) ends
@@ -130,6 +132,8 @@ struct Ticket<P, O, E> {
     shared: Option<Arc<Shared<P, O, E>>>,
     slot: u32,
     generation: u64,
+    /// The window's sequence number, for the log only.
+    seq: u64,
 }
 
 impl<P, O, E> Ticket<P, O, E> {
@@ -141,15 +145,18 @@ impl<P, O, E> Ticket<P, O, E> {
 impl<P, O, E> Drop for Ticket<P, O, E> {
     fn drop(&mut self) {
         if let Some(shared) = self.shared.take() {
-            lose(&shared, self.slot, self.generation);
+            lose(&shared, self.slot, self.generation, self.seq);
         }
     }
 }
 
-/// A window of stream (`index`, `generation`) was lost before the emitter: it is counted as drained, and a live stream
-/// that has not ended yet ends with the path's `lost` failure. The pin is released, outside the lock, once nothing of
-/// the stream is in flight. A stale ticket (another generation) changes nothing.
-fn lose<P, O, E>(shared: &Shared<P, O, E>, index: u32, generation: u64) {
+/// Window `seq` of stream (`index`, `generation`) was lost before the emitter: it is counted as drained, and a live
+/// stream that has not ended yet ends with the path's `lost` failure. The pin is released, outside the lock, once
+/// nothing of the stream is in flight. A stale ticket (another generation) changes nothing.
+///
+/// If an earlier window's own failure was still waiting in the stream's reorder ring, the stream ends with the lost
+/// failure instead; that failure was already reported where it was found (for example the GET's integrity log).
+fn lose<P, O, E>(shared: &Shared<P, O, E>, index: u32, generation: u64, seq: u64) {
     let (wake, released) = {
         let mut table = shared.lock();
         let Some(slot) = table.slots.get_mut(index as usize) else {
@@ -165,10 +172,11 @@ fn lose<P, O, E>(shared: &Shared<P, O, E>, index: u32, generation: u64) {
     if let Some(credits) = wake {
         credits.add_permits(shared.readahead);
         tracing::error!(
-            err.code = "ERR_INTERNAL",
+            err.code = "ERR_PANIC_CONTAINED",
             err.kind = "internal",
             slot = index,
-            generation,
+            slot_generation = generation,
+            seq,
             "io.read: a read window was lost (a stage worker panicked or its stage ended); its stream ends with an \
              error, never waits"
         );
@@ -201,6 +209,7 @@ fn end_lost<P, O, E>(slot: &mut Slot<P, O, E>, lost: fn() -> E) -> Option<Arc<Se
         tracing::error!(
             err.code = "ERR_INTERNAL",
             err.kind = "internal",
+            slot_generation = slot.generation,
             "io.read: a lost stream's terminal item did not fit its channel"
         );
     }
@@ -245,7 +254,7 @@ impl<P, O, E> Drop for EmitterGuard<P, O, E> {
         // tokio drops a panicked task's future during the unwind; a runtime shutdown drops it without one
         if std::thread::panicking() {
             tracing::error!(
-                err.code = "ERR_INTERNAL",
+                err.code = "ERR_PANIC_CONTAINED",
                 err.kind = "internal",
                 streams_ended = ended,
                 "io.read: the read path's emitter panicked; every open stream ends with an error"
@@ -778,6 +787,7 @@ impl<P, D, O, E> ReadStream<P, D, O, E> {
                 shared: Some(Arc::clone(&self.shared)),
                 slot: self.slot,
                 generation: self.generation,
+                seq,
             },
         });
         Ok(())
