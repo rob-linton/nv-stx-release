@@ -239,8 +239,10 @@ identified by `upgrade_id: OperationId` (`op`, SEAM-02 0x0017), the ID of the SE
 and in §3.19; SEAM-02's former `ug` row 0x001C is retired. Every artifact upload session, including `artifact_kind = core`, is a
 `PackageUploadId` (`pu`, SEAM-16 0x004E); there is no `ul` kind (ADMIN §1.1 L38 reuses the upload machinery).
 `EnrollmentGrantId` (`eg`, 0x00E8) is SEAM-13's kind, and this console issues it (§3.4.5). [PROPOSED] The console
-links no kernel (SEAM-01 §3.6), so it draws the bytes of every ID it issues itself, under the SEAM-02 OD-DM-17
-allowlist (SEAM-01 `[mint.kinds]`): the CON kinds below; `RequestId` for each console-authority `/v1` or `/dev/v1`
+links no kernel (SEAM-01 §3.6), so it is to draw the bytes of every ID it issues itself, as its SEAM-01 `[mint.kinds]`
+issuer policy (SEAM-02 OD-DM-17). Since SEAM-01 0.66 / SEAM-02 0.32 it holds no `mint-ids` and cannot call
+`TypedId::generate` (which takes the kernel's `&MintToken`) until its own seal exists (SEAM-01 OD-WS-23, default a
+per-issuer confined seal crate). The kinds are: the CON kinds below; `RequestId` for each console-authority `/v1` or `/dev/v1`
 request it receives and each `ChannelRequest` it originates (§3.11.1 key 1; [ARCH] request ID, ADMIN §1.3 L65,
 ADMIN §3 L102); `OperationId` for console-side operations (§3.22, §3.24; [ARCH] ADMIN §3 L101); `DevSessionId`
 (PDK role); and `EnrollmentGrantId`.

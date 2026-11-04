@@ -5127,7 +5127,8 @@ mod tests {
     /// row is 0x0016 only). Its sibling binaries in the same package directory (`nv-stx-helper`) get no grant.
     /// Since 0.66 (XO ruling (b), 5 November 2026) the agent holds no `mint-ids` grant: `generate` takes the kernel's
     /// `&MintToken`. The `[mint.kinds]` row stays as the issuer policy the D4 kernel funnel will implement, and the
-    /// call-site scan still enforces it.
+    /// call-site scan still enforces it. The test name predates 0.66: the agent now mints nothing, and the
+    /// `[mint.kinds]` rows are issuer policy.
     #[test]
     fn ct_ws_23_agent_mints_its_issuer_kinds_only() {
         let l = layers();
