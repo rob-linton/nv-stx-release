@@ -2180,7 +2180,7 @@ unavailable classes ARCH (ADMIN §3 L102; ADMIN §1.1 L42)]:
 | `AUZ_PROVIDER_UNAVAILABLE` | External provider failed or timed out | yes, same provider | n/a | 503 `provider_unavailable` |
 | `AUZ_TXN_EXPIRED`, `AUZ_TXN_FENCED`, `AUZ_REPLAY` | Login transaction expired, fenced by provider change, or replayed | restart login | n/a | 401 |
 | `AUZ_RATE_LIMITED` | Login-attempt throttle (§3.5.1): a per-account or per-(account, source) backoff is active; the same response for existing and unknown accounts; pre-authentication budgets raise SEAM-21 `ADM_PREAUTH_BUDGET` instead | after `Retry-After` (whole seconds until the backoff ends, §3.5.1) | n/a (S3 pre-authentication budgets are `ADM_PREAUTH_BUDGET`) | 429: kind `overloaded` with a per-code `http = 429` override, as SEAM-20 §3.6 registers for `ADM_PREAUTH_BUDGET` (registered: SEAM-20 0.16, AUZ ordinal 30, #488) |
-| `AUZ_TOKEN_INVALID`, `AUZ_TOKEN_EXPIRED`, `AUZ_SESSION_REVOKED` | Token malformed, unknown, rotated away or bound to another audience (tokens are opaque and carry no MAC, OD-AUZ-14; route authority is SEAM-17's 421, §3.7), expired, or session revoked | refresh or re-login | n/a | 401 |
+| `AUZ_TOKEN_INVALID`, `AUZ_TOKEN_EXPIRED`, `AUZ_SESSION_REVOKED` | Token malformed, unknown, rotated away (an access token a refresh replaced; a previously rotated refresh token presented again revokes the session and is `AUZ_SESSION_REVOKED`, §3.7) or bound to another audience (tokens are opaque and carry no MAC, OD-AUZ-14; route authority is SEAM-17's 421, §3.7), expired, or session revoked | refresh or re-login | n/a | 401 |
 | `AUZ_TIME_UNTRUSTED` | Trusted time unavailable for an expiry decision | yes | `503 ServiceUnavailable` | 503 |
 | `AUZ_CREDENTIAL_UNKNOWN`, `AUZ_CREDENTIAL_REVOKED` | AKID not found in this namespace, or not active | no | `403 InvalidAccessKeyId` | 401 |
 | `AUZ_NAMESPACE_MISMATCH`, `AUZ_SERVICE_NOT_ASSIGNED`, `AUZ_PRINCIPAL_INACTIVE`, `AUZ_DENIED` | Binding or authorization denial | no | `403 AccessDenied` (no foreign detail) | 403, or 404 when the caller cannot list the parent |
@@ -2270,6 +2270,11 @@ ruling, 4 November 2026). This refines the [ARCH] row above and does not contrad
   and the host renders `MGT_LOCAL_PERSIST_FAILED` (effect `none`).
 - A write that may already be durable is never acknowledged ("do not acknowledge an undurable install", ADMIN §1.1
   L36). It answers `outcome_unknown`, and the restart refold decides it.
+- SEAM-17 is asked to align. Its §3.6 journal-append rule and its `MGT_LOCAL_PERSIST_FAILED` row ("I/O error") still
+  map every failed append to `MGT_LOCAL_PERSIST_FAILED`. For an AUZ mutation, that code covers only a failure before
+  the first write; a failed `write()` or `fdatasync()` is `ERR_OUTCOME_UNKNOWN` (nv-stx3's SEAM-17 0.15, pending).
+  Answering `outcome_unknown` is this seam's reading of ADMIN §1.1 L36's "reject that mutation explicitly"; it is
+  flagged to the XO.
 
 `outcome_unknown` is rendered only for administrative mutations (claim consume and renew, account and credential
 administration, session revocation). On the login path, `outcome_unknown` never reaches the client: a distinct answer
