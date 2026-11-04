@@ -400,8 +400,9 @@ pub(crate) fn clock_preflight(csv: Option<&str>, max_s: f64) -> Value {
            "why": why})
 }
 
-/// ntpd reference IDs that name no real time source: still starting (`INIT`), stepping (`STEP`), or the local clock.
-const NTPD_NO_SOURCE_REF_IDS: [&str; 4] = ["INIT", "STEP", "LOCL", ".LOCL."];
+/// ntpd reference IDs that name no real time source: still starting (`INIT`), stepping (`STEP`), or the local clock,
+/// with or without the dots some ntpq builds print.
+const NTPD_NO_SOURCE_REF_IDS: [&str; 6] = ["INIT", ".INIT.", "STEP", ".STEP.", "LOCL", ".LOCL."];
 
 /// The clock gate on ntpsec's `ntpq -n -c rv` system variables (the fsp01 BF3 runs ntpsec 1.2.2 and no chrony; lane
 /// nv-stx2, DCR-13, 4 November 2026). Only `key=value` tokens are read: the output is split on whitespace and commas
@@ -752,7 +753,8 @@ mod tests {
         );
     }
 
-    /// `ntpq -n -c rv` on the fsp01 BF3 at 07:29:15Z, 4 November 2026 (window 20261104-dcr13), verbatim: ntpd
+    /// `ntpq -c rv` on the fsp01 BF3 at 07:29:15Z, 4 November 2026 (window 20261104-dcr13), verbatim (the gate runs
+    /// `ntpq -n -c rv`; `-n` only stops refid name lookups and changes no field the gate reads): ntpd
     /// unsynchronised (`minsane 3` with one reachable source). `timedatectl show -p NTPSynchronized` said
     /// `NTPSynchronized=yes` at 07:29:14Z on the same card.
     const NTPQ_RV_UNSYNCED: &str =
@@ -827,6 +829,16 @@ leapsec=\"2017-01-01T00:00Z\", expire=\"2027-06-28T00:00Z\", mintc=0
             (
                 "refid=192.168.98.1,",
                 "refid=INIT,",
+                "names no real time source",
+            ),
+            (
+                "refid=192.168.98.1,",
+                "refid=.INIT.,",
+                "names no real time source",
+            ),
+            (
+                "refid=192.168.98.1,",
+                "refid=.step.,",
                 "names no real time source",
             ),
             (
