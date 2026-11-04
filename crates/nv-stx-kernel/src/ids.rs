@@ -8,9 +8,14 @@
 //! `Sealed` lives in a private module, so no other crate can add an impl.
 //!
 //! The randomness is the caller's [`IdEntropy`]. In production it is the OS CSPRNG (`aws_lc_rs::rand::SystemRandom`),
-//! implemented once, in nv-stx-storage, so the kernel gains no crypto edge. A deterministic source exists only in
+//! implemented today in nv-stx-storage, so the kernel gains no crypto edge. A deterministic source exists only in
 //! tests. An entropy error is returned, never replaced, and a source that keeps returning zeros ends in `InvalidId`
 //! (SEAM-02 INV-DM-24, in `TypedId::generate`).
+//!
+//! The nv-stx-lb kernel also mints when it authorizes: the `ScopedCapabilityId` (SEAM-02 0.23) and, for a PUT, the
+//! `InternalGenerationId` (SEAM-02 0.28; SEAM-14 0.15 INV-AUZ-64). It cannot yet: this module compiles only under
+//! feature `object`, which nv-stx-lb does not enable, and the lb has no `IdEntropy`. The later SEAM-01 kernel-feature
+//! split adds both.
 
 use nv_stx_types::DomainError;
 use nv_stx_types::id::{
@@ -42,7 +47,7 @@ macro_rules! kernel_issued {
 
 kernel_issued!(
     BucketKind,                  // 0x0003 kernel in namespace domain (MD)
-    InternalGenerationKind,      // 0x0004 storage kernel at candidate creation
+    InternalGenerationKind,      // 0x0004 lb kernel for a PUT, else storage kernel (SEAM-02 0.28)
     UploadKind,                  // 0x0005 storage kernel
     CommitKind,                  // 0x0006 storage kernel
     ManifestKind,                // 0x0007 storage kernel
@@ -151,6 +156,12 @@ mod tests {
         assert!(
             code.contains(&0x00D6) && doc.contains(&0x00D6),
             "ScopedCapabilityId is kernel-issued in both the minter and SEAM-02 §3.2"
+        );
+        // since SEAM-02 0.28 the lb kernel draws a PUT's InternalGenerationId when it authorizes (SEAM-14 0.15 §3.15);
+        // every other publication's is the storage kernel's: either way the issuer is the kernel minter
+        assert!(
+            code.contains(&0x0004) && doc.contains(&0x0004),
+            "InternalGenerationId is kernel-issued in both the minter and SEAM-02 §3.2"
         );
     }
 
