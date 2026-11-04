@@ -419,10 +419,11 @@ pub fn advisory_db_from(
     let Ok(entries) = std::fs::read_dir(home.join("advisory-dbs")) else {
         return Ok(None);
     };
+    // SEAM-01 INV-WS-28: a fetched directory without an advisory (an interrupted fetch) is no database either
     let mut dbs: Vec<PathBuf> = entries
         .flatten()
         .map(|e| e.path())
-        .filter(|p| p.join("crates").is_dir())
+        .filter(|p| has_an_advisory(p))
         .collect();
     dbs.sort();
     Ok(dbs.pop())
@@ -449,16 +450,20 @@ pub fn advisory_db_finding(
     }
 }
 
-/// Whether `db` holds at least one advisory (`crates/<name>/*.md`, the layout cargo-deny fetches); stops at the first.
+/// Whether `db` holds at least one RustSec advisory (`crates/<name>/RUSTSEC-*.md`, the layout cargo-deny fetches);
+/// stops at the first. The file-name prefix keeps a tree whose `crates/<x>/` holds some other `.md` (a README) from
+/// passing as a database.
 fn has_an_advisory(db: &Path) -> bool {
     let Ok(names) = std::fs::read_dir(db.join("crates")) else {
         return false;
     };
     names.flatten().any(|n| {
         std::fs::read_dir(n.path()).is_ok_and(|files| {
-            files
-                .flatten()
-                .any(|e| e.path().extension().is_some_and(|x| x == "md"))
+            files.flatten().any(|e| {
+                let name = e.file_name();
+                let name = name.to_string_lossy();
+                name.starts_with("RUSTSEC-") && name.ends_with(".md")
+            })
         })
     })
 }
@@ -1020,12 +1025,19 @@ mod tests {
         std::fs::create_dir_all(&bare).expect("mkdir");
         let empty_crates = s.0.join("empty-crates");
         std::fs::create_dir_all(empty_crates.join("crates/toy")).expect("mkdir");
+        let readme_only = s.0.join("readme-only");
+        std::fs::create_dir_all(readme_only.join("crates/toy")).expect("mkdir");
+        std::fs::write(readme_only.join("crates/toy/README.md"), "# toy\n").expect("write");
         for (what, v) in [
             ("empty", os("")),
             ("relative", os("relative/db")),
             ("missing", os(s.0.join("nope"))),
             ("no crates/", os(&bare)),
             ("no advisories under crates/", os(&empty_crates)),
+            (
+                "a crates/<x>/README.md but no RUSTSEC-*.md",
+                os(&readme_only),
+            ),
             ("the workspace root", os(crate::root())),
         ] {
             let r = advisory_db_from(v, none(), none());
@@ -1037,11 +1049,18 @@ mod tests {
             advisory_db_from(os(&db), none(), none()),
             Ok(Some(db.clone()))
         );
-        // Discovery without an override is unchanged: the fetched database, else none.
+        // Discovery without an override: the fetched database, else none; a fetched directory without an advisory (an
+        // interrupted fetch) is none too, so a vendored crate then fails closed in check().
         let home = s.0.join("cargo");
         assert_eq!(advisory_db_from(none(), os(&home), none()), Ok(None));
         let fetched = home.join("advisory-dbs/advisory-db-0000000000000000");
-        std::fs::create_dir_all(fetched.join("crates")).expect("mkdir");
+        std::fs::create_dir_all(fetched.join("crates/toy")).expect("mkdir");
+        assert_eq!(advisory_db_from(none(), os(&home), none()), Ok(None));
+        std::fs::write(
+            fetched.join("crates/toy/RUSTSEC-2026-0382.md"),
+            ADVISORY.replace("rustls-webpki", "toy"),
+        )
+        .expect("write");
         assert_eq!(
             advisory_db_from(none(), os(&home), none()),
             Ok(Some(fetched))
