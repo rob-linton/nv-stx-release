@@ -1610,7 +1610,10 @@ fn type_path(t: &str) -> Option<Vec<String>> {
         if b.get(i) == Some(&b'$') {
             i += 1;
         }
-        while i < b.len() && is_ident_byte(b[i]) {
+        // SEAM-01 INV-WS-40: (0.62, nv-stx7's N1 on 4ccbe9a8) a non-ASCII identifier byte is part of the segment, so
+        // `ä::CommitId` reads as the path `ä`, `CommitId` (UTF-8 continuation bytes are all non-ASCII: the cut stays on
+        // a character boundary)
+        while i < b.len() && (is_ident_byte(b[i]) || !b[i].is_ascii()) {
             i += 1;
         }
         if i == seg_start {
@@ -1840,7 +1843,20 @@ fn impl_items(code: &str) -> Vec<ImplItem> {
                 _ if angle == 0 => {
                     if let Some((w, e)) = word_at(code, k) {
                         match w {
-                            "where" if type_end.is_none() => type_end = Some(k),
+                            // SEAM-01 INV-WS-40: (0.62, nv-stx7's B1 on 4ccbe9a8) a `where` clause follows the
+                            // header-level `for`, and the keyword is never a path segment: a `where` before the `for`,
+                            // after `$` or a non-ASCII byte (`$where`, `äwhere`), or followed by `:` (`r#where::X`,
+                            // its `r#` stripped by [`scan_code`]) is an identifier, not the stop
+                            "where"
+                                if for_end.is_some()
+                                    && type_end.is_none()
+                                    && !(k > 0 && (b[k - 1] == b'$' || !b[k - 1].is_ascii()))
+                                    && b.get(e..).and_then(|r| {
+                                        r.iter().find(|c| !c.is_ascii_whitespace())
+                                    }) != Some(&b':') =>
+                            {
+                                type_end = Some(k)
+                            }
                             // an HRTB `for<'a>` (or `for<>`) is no header-level `for`; `for <X as Tr>::It` is
                             // (/check-security MED-C on 50c46ee5: a qualified-path implementing type)
                             "for" if type_end.is_none() && !hrtb_after(b, e) => for_end = Some(e),
@@ -1862,7 +1878,10 @@ fn impl_items(code: &str) -> Vec<ImplItem> {
         out.push(ImplItem {
             start: m.start(),
             for_type: type_path(ty),
-            qualified: qualified_type(ty),
+            // SEAM-01 INV-WS-40: (0.62, nv-stx7's N1 on 4ccbe9a8) [`type_path`] reads a non-ASCII segment, but the
+            // other word readers are ASCII-only (N2), so a non-ASCII implementing type (`impl Tr for ä::CommitId`) is
+            // also read like a qualified one, unseen: `Self::generate` inside is refused, fail closed
+            qualified: qualified_type(ty) || !ty.is_ascii(),
             // a header with no literal body (`impl Tr for Ty $body` in a macro) still names its type, with an empty span
             body: if has_body {
                 brace_span(b, stop)
@@ -8168,6 +8187,32 @@ mod tests {
         ] {
             gen_refused(&src, inside);
         }
+        // DENY 18 (nv-stx7's B1 and N1 on 4ccbe9a8): a `where` that is an identifier (a raw `r#where`, `äwhere`, a
+        // `$where` metavariable, before the header `for` or as a path segment) is no where-clause stop, and a
+        // non-ASCII identifier in the implementing type is read as unseen
+        for src in [
+            format!("impl r#where for CommitId {body}"),
+            format!("impl äwhere for CommitId {body}"),
+            format!("macro_rules! g {{ ($where:ty) => {{ impl $where for CommitId {body} }} }}"),
+            format!("impl Tr for r#where::CommitId {body}"),
+            format!("impl Tr for ä::CommitId {body}"),
+        ] {
+            gen_refused(&src, inside);
+        }
+        for src in [
+            "impl r#where for RequestContext {}",
+            "impl Tr for ä::RequestContext {}",
+        ] {
+            assert!(
+                !kernel_only_constructor_violations("nv-stx-lb", src).is_empty(),
+                "{src}"
+            );
+        }
+        // PRESERVE: the same raw identifier over a non-registry type, and a real where-clause after it
+        gen_clean("impl r#where for FileKeyStore { fn g(&self) -> R { Self::generate(self) } }");
+        gen_clean(
+            "impl<T> r#where for FileKeyStore where T: Copy { fn g(&self) -> R { Self::generate(self) } }",
+        );
         // DENY 15 (/check-security MED-D on ac050f6f): a local alias whose right-hand side is a qualified path, inside an
         // impl's method (where the free-alias rule does not read), is an associated type's value: `Q::generate` on it is
         // refused, fail closed
