@@ -38,8 +38,10 @@ OLD = [
 
 def functions(text: str) -> str:
     out = []
-    for name in ("die", "check_index", "index_sha_for", "ucx_has_transports"):
-        m = re.search(r"^" + name + r"\(\) \{.*?^\}$|^" + name + r"\(\) \{[^\n]*\}$", text, re.S | re.M)
+    for name in ("die", "check_index", "index_sha_for", "ucx_has_transports", "check_index_row"):
+        # a one-line definition first (`die() { …; }`), else the body up to the first `}` at column 0
+        m = (re.search(r"^" + name + r"\(\) \{[^\n]*\}$", text, re.M)
+             or re.search(r"^" + name + r"\(\) \{.*?^\}$", text, re.S | re.M))
         assert m, f"function {name} not found in make-sysroot.sh"
         out.append(m.group())
     return "\n".join(out)
@@ -89,7 +91,15 @@ class MakeSysrootChecks(unittest.TestCase):
         idx = self.index_md("other.tar.gz", "ab" * 32, False)
         r = self.bash(SCRIPT.read_text(), f'w=$(index_sha_for "{idx}" "a/b/v1.tar.gz"); echo "got=[$w]"')
         self.assertEqual(r.returncode, 0, r.stderr)
-        self.assertIn("got=[]", r.stdout)  # check_index_row then dies "no INDEX.md row for …"
+        self.assertIn("got=[]", r.stdout)
+        # and check_index_row, its caller, dies with its message (REPO is the script's repository root)
+        repo = self.td / "repo"
+        (repo / "vendor/nvidia").mkdir(parents=True)
+        idx.rename(repo / "vendor/nvidia/INDEX.md")
+        r = self.bash(SCRIPT.read_text(), f'REPO="{repo}"; UPSTREAM="{repo}/u"; check_index_row a/b/v1.tar.gz; echo no')
+        self.assertEqual(r.returncode, 1)
+        self.assertIn("no INDEX.md row for upstream/github.com/a/b/v1.tar.gz", r.stderr)
+        self.assertNotIn("no", r.stdout)
 
     # --- S8: check_index ---
     def packages(self, f: str, sha: str, repeat: bool) -> Path:

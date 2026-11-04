@@ -71,9 +71,9 @@ fi
 # 4. build-id, RELRO, BIND_NOW
 # Each readelf output is captured whole, then searched (#635). A readelf failure leaves the variable empty, so the
 # check still prints its FAIL line instead of aborting under set -e.
-notes=$(readelf -nW "$so" 2>&1) || notes=""
-phdrs=$(readelf -lW "$so" 2>&1) || phdrs=""
-dynamic=$(readelf -dW "$so" 2>&1) || dynamic=""
+notes=$(readelf -nW "$so") || notes=""
+phdrs=$(readelf -lW "$so") || phdrs=""
+dynamic=$(readelf -dW "$so") || dynamic=""
 if grep -q 'Build ID' <<<"$notes"; then ok "GNU build-id present"; else bad "no GNU build-id"; fi
 if grep -q 'GNU_RELRO' <<<"$phdrs"; then ok "PT_GNU_RELRO present"; else bad "no PT_GNU_RELRO"; fi
 if grep -qE '\(FLAGS\).*BIND_NOW|\(FLAGS_1\).*NOW' <<<"$dynamic"; then ok "BIND_NOW"; else bad "no BIND_NOW"; fi
