@@ -3958,7 +3958,18 @@ pub fn dev_only_constructor_violations(
         let granted = grants
             .get(*sealed)
             .is_some_and(|g| g.iter().any(|x| x == pkg));
-        if renames(&code, ty) {
+        // SEAM-01 INV-WS-40: (0.62, after the rebase onto e448fe34) in a grantee's whole-test file, which may reach the
+        // constructor by any route, the type named only as a generic argument of a readable alias's right-hand side is
+        // no rename (`type FxHost = MetaHost<&'static LbAdapterFixture>;` in nv-stx-storage's
+        // `src/meta_host/tests.rs`, #656); a `use … as`, an alias whose path or own generics name it, and an unreadable
+        // alias are still renames there, and everywhere else the whole-item rule decides
+        let grantee_test_file = granted && (is_dev_target(rel) || test_only_file);
+        let renamed = if grantee_test_file {
+            renames_beyond_generic_args(&code, ty)
+        } else {
+            renames(&code, ty)
+        };
+        if renamed {
             v.push(format!(
                 "{pkg} renames {ty}; the {sealed} constructor is checked by name, so no alias is allowed"
             ));
@@ -4192,6 +4203,37 @@ fn renames(code: &str, ty: &str) -> bool {
     Regex::new(&format!(r"\b{ty}(?:\s+as\b|\s*::\s*\{{[^;]*\bself\s+as\b)"))
         .is_ok_and(|re| re.is_match(code))
         || aliases_name(code, ty)
+}
+
+/// [`renames`], except that an alias naming `ty` only inside the generic arguments of its readable right-hand side
+/// (`type FxHost = MetaHost<&'static Ty>;`) is no rename: a `use … as`, an alias whose path has `ty` as a segment, one
+/// that names `ty` in its own generics or `where` clause (`type X<T = Ty> = T;`), a qualified-path right-hand side
+/// naming it (`<Wrap<Ty> as Pick>::Out`), a `[<…>]` piece and an alias the reader cannot cut or read as a path still
+/// are (SEAM-01 0.62). Only a grantee's whole-test file uses it, where the
+/// constructor is allowed on every route.
+fn renames_beyond_generic_args(code: &str, ty: &str) -> bool {
+    let in_use = Regex::new(&format!(r"\b{ty}(?:\s+as\b|\s*::\s*\{{[^;]*\bself\s+as\b)"))
+        .is_ok_and(|re| re.is_match(code));
+    let word = Regex::new(&format!(r"\b{}\b", regex::escape(ty))).ok();
+    let mentions = |s: &str| word.as_ref().is_none_or(|re| re.is_match(s));
+    in_use
+        || type_aliases(code).iter().any(|a| {
+            let (Some(head), Some(item)) = (
+                code.get(a.after_name..a.rhs.0),
+                code.get(a.after_name..a.rhs_read.1),
+            ) else {
+                return true;
+            };
+            // a qualified-path right-hand side's value is an associated type the scan cannot read (fail closed)
+            let rhs = code.get(a.rhs.0..a.rhs_read.1).unwrap_or(item);
+            if item.contains("[<") || mentions(head) || (qualified_type(rhs) && mentions(rhs)) {
+                return true;
+            }
+            match &a.path {
+                Some(p) => p.iter().any(|s| s == ty),
+                None => mentions(item),
+            }
+        })
 }
 
 /// The kernel-only constructors of SEAM-02 (INV-DM-32, OD-DM-17; CT-DM-12), as (type, associated function).
@@ -9050,6 +9092,36 @@ mod tests {
             "impl Clone for LbAdapterFixture { fn clone(&self) -> Self { Self::for_test(p) } }\n",
         ] {
             assert!(cp019(src).is_empty(), "{src}: {:#?}", cp019(src));
+        }
+        // A dev-only type named only as a generic argument of an alias (the rebase onto e448fe34, #656's storage test
+        // file). PRESERVE: a grantee's dev-target or test-only file. DENY: the same alias in the grantee's product code
+        // and in a non-grantee's test file; in the grantee's test file, an alias whose path, own generics or unreadable
+        // right-hand side names the type, and a `use … as`
+        let fx = "type FxHost = MetaHost<&'static LbAdapterFixture, u8>;\n";
+        let renamed = |pkg: &str, rel: &str, src: &str, test_only: bool| {
+            dev_only_constructor_violations(pkg, rel, src, test_only, &l)
+                .iter()
+                .any(|x| x.contains("renames LbAdapterFixture"))
+        };
+        assert!(!renamed(
+            "nv-stx-storage",
+            "src/meta_host/tests.rs",
+            fx,
+            true
+        ));
+        assert!(!renamed("nv-stx-storage", "tests/t.rs", fx, false));
+        assert!(renamed("nv-stx-storage", "src/meta_host.rs", fx, false));
+        assert!(renamed("nv-stx-lb", "tests/t.rs", fx, false));
+        for src in [
+            "type S = nv_stx_cp_019_tikv_metadata::LbAdapterFixture;\n",
+            "type S = &'static LbAdapterFixture;\n",
+            "type X<T = LbAdapterFixture> = T;\n",
+            "type U = (LbAdapterFixture, u8);\n",
+            "type W = <Wrap<LbAdapterFixture> as Pick>::Out;\n",
+            "item! { type X = LbAdapterFixture }\n",
+            "use nv_stx_cp_019_tikv_metadata::LbAdapterFixture as F;\n",
+        ] {
+            assert!(renamed("nv-stx-storage", "tests/t.rs", src, false), "{src}");
         }
     }
 
