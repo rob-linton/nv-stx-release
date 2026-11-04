@@ -58,8 +58,9 @@ pub struct PutRequest {
     pub len: u64,
     /// The precondition.
     pub conditional: PutCondition,
-    /// The publication's internal generation, kernel-minted by the caller (the exec server's `PutTarget`) and adopted
-    /// here unchanged; object-io mints no ID (SEAM-02 INV-DM-32).
+    /// The publication's internal generation: the SEAM-08 `PutTarget.generation` the PUT token binds (lb-minted, X7),
+    /// which the exec server copies here and object-io adopts unchanged; object-io mints no ID (SEAM-02 INV-DM-32).
+    // SEAM-05 INV-IO-54: one generation source per PUT, the token-bound PutTarget.generation, never a storage-minted one
     pub generation: InternalGenerationId,
 }
 

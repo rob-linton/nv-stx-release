@@ -189,7 +189,7 @@ fn generation_exists(req: &PublishRequest<'_>) -> NvStxError {
     let e = NvStxError::builder(io::IO_GENERATION_EXISTS)
         .origin(ORIGIN)
         .build();
-    // SEAM-05 INV-IO-03: a generation names one publication's content; a second commit at it is a security event
+    // SEAM-05 INV-IO-54: a PUT whose generation names another commit's version is refused, logged as a security event
     tracing::error!(
         request_id = %req.ctx.request_id(),
         generation = %req.put.generation,
@@ -374,7 +374,8 @@ pub fn build(
         ),
         None => (1, None, 1),
     };
-    // SEAM-05 INV-IO-03: the generation is the PUT's, adopted unchanged; object-io mints none
+    // SEAM-05 INV-IO-54: the generation the PUT token binds is adopted unchanged; object-io never mints or substitutes
+    // one
     let generation = req.put.generation.as_bytes().to_vec();
     let commit_id = req.commit_id.as_bytes().to_vec();
 
@@ -501,9 +502,10 @@ fn g3_holds(cond: &PutCondition, head: Option<&Versioned<ObjectHead>>) -> bool {
     }
 }
 
-/// E2 expected absent (SEAM-03 OD-MD-34): no version may exist at the PUT's generation. The same `CommitId` there means
-/// this publication already committed; that is reachable only when publish runs again after a commit, which INV-IO-21
-/// forbids (reconcile first), so the branch is a defence that routes to reconciliation, never to a second commit.
+/// E2 expected absent (SEAM-05 0.5 INV-IO-54, CT-IO-59; SEAM-03 OD-MD-34): no version may exist at the PUT's
+/// generation. The same `CommitId` there means this publication already committed: INV-IO-54 sends it to the
+/// INV-IO-21/22 reconcile, never to `IO_GENERATION_EXISTS`. It is reachable only when publish runs again after a commit,
+/// which INV-IO-21 forbids (reconcile first), so the branch is a defence, never a second commit.
 fn check_version_absent(
     req: &PublishRequest<'_>,
     existing: Option<&Versioned<ObjectVersion>>,
@@ -536,7 +538,8 @@ async fn attempt<T: GuardedTxn>(
     }
     let set = build(req, current.as_ref())?;
     txn.put_if_revision(&set.head_key, &set.head, set.base_revision)?;
-    // SEAM-05 INV-IO-03: the version is written only where none exists (E2 expected absent), never overwritten
+    // SEAM-05 INV-IO-54: the version is written only where none exists (E2 expected absent), so a concurrent insert at
+    // the generation conflicts and is refused on the retry, never overwritten
     txn.put_if_revision(&set.version_key, &set.version, None)?;
     txn.put_if_revision(&set.order_key, &set.order, None)?;
     txn.put_if_revision(&set.release_key, &set.release, None)?;
