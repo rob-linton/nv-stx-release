@@ -1240,8 +1240,9 @@ async fn s10_bed_seed_lookup_credential(
 ///   credential's principal, its context is explicit `none` and its document the owner-only one; a second credential
 ///   seed in the namespace leaves stripe 0's bytes unchanged;
 /// - DENY: the bucket seed into a second fresh namespace the credential seed never wrote refuses and writes nothing (no
-///   stripe, no name), and that namespace's endpoint is still refused `MD_VALUE_MALFORMED`; the same name again in the
-///   seeded namespace is refused naming the first bucket.
+///   stripe, no name), and that namespace's endpoint is still refused `MD_VALUE_MALFORMED`; in a third namespace holding
+///   one of its 16 stripes (written raw), both seeds refuse `MD_VALUE_MALFORMED` and write nothing; the same name again
+///   in the seeded namespace is refused naming the first bucket.
 #[cfg(all(feature = "bed-config-source", feature = "test-doubles"))]
 async fn s12_bed_seed_bucket_policy_state(
     auth: &TikvAuthority,

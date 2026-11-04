@@ -2233,6 +2233,25 @@ these limits:
   - **Real where C3 requires.** The S3 credential is never in the file: it is the real `0x08` record, written by the
     bed seed tool (`examples/bed-seed-credential`: `0x08` + `0x45` in one TiKV transaction, each insert-if-absent,
     the coupling checked first) and read by item (b). Object publication stays real TiKV.
+  - (0.27, Q9, bed-only) **The seeds' write sets.** [PROPOSED] (the SEAM-03 owner's Q9 rulings, 5 November 2026)
+    - `bed-seed-credential` writes `0x08` + `0x45` **and, in the same transaction, the namespace's `S` NsPolicy
+      PolicyStripes `0x05`** (§3.8 (b1): written with the namespace, at generation 1). `bed-seed-bucket` writes
+      BucketNameCatalog `0x02`, BucketRecord `0x03` (the explicit `none` encryption profile with its
+      `security_domain`, explicit `none` compression and deduplication), the bucket's `S` PolicyStripes `0x05` and
+      the no-statement PolicyDocument `0x06`, all at generation 1, and nothing else: no `0xC1`/`0xC2` (neither has a
+      body schema) and no mirror, membership or other record for the bucket's owner.
+    - `S` is the namespace's `policy_stripes` (§3.6; the bed's is the default 16). No record carries it until the
+      NamespaceDescriptor lands (OD-MD-36), so both tools take `S` and check the stored stripes against it.
+    - One symmetric rule over the namespace's stripes, in both tools: all `S` stored is a no-op for the credential
+      seed and a seeded namespace for the bucket seed; none stored makes the credential seed write all `S` in its one
+      transaction and the bucket seed refuse; any other set (stripe 0 without another stripe, another stripe without
+      stripe 0, a stripe beyond `S`) is `MD_VALUE_MALFORMED`, refused before any write.
+    - The stripe value is the v1 `PolicyStripe` body through its own encoder. §3.8's "`{namespace_epoch,
+      policy_generation}`" has no `namespace_epoch` field in `publication.v1.proto` (only `policy_generation`); adding
+      it is a body change of its own, not part of this item.
+    - Neither tool writes an OD-MD-24 mirror: the bed's `PrincipalMirror` and `TenantMirror` answers come only from
+      this file (OD-MD-29). A principal it does not list answers `MD_GUARD_KEY_UNKNOWN`, and a namespace row without
+      `tenant_mirror` refuses the file, so neither is ever read as an absent row.
   - Evidence from a build with the feature is bed-only and never counts for T1-100 or a DoD row (C4).
   - (0.22) The file may also list `holders[] {node, instance, instance_generation}`, the holder directory of item
     (f); each node and each instance (its `InstanceId`, whatever the generation) at most once. An absent list gives

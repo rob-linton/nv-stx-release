@@ -328,7 +328,7 @@ fn seed(a: &Args, writer: &dyn BucketWriter) -> Result<String, String> {
             ));
         }
         BucketSeedOutcome::NamespaceUnseeded => {
-            return Err("the namespace has no NsPolicy stripe 0: seed it with bed-seed-credential first (this \
+            return Err("the namespace has no NsPolicy stripes: seed it with bed-seed-credential first (this \
                         tool never writes a namespace record); nothing written"
                 .into());
         }

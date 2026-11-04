@@ -27,7 +27,10 @@
 //! the same transaction, creates its namespace's `S` NsPolicy stripes at generation 1 (SEAM-03 §3.8 (b1); the SEAM-03
 //! owner's Q9 Q-E answer), insert-if-absent. [`seed_bucket`] writes one bucket (catalog `0x02`, record `0x03` with an
 //! explicit-`none` context, `S` bucket stripes, owner-only document `0x06`) only into a namespace that already has its
-//! stripe 0, and never writes a namespace record. Both run their reads and writes through [`SeedTxn`].
+//! stripes, and never writes a namespace record or anything for the bucket's owner. `S` is a [`PolicyStripes`] (the
+//! bed's is 16). Both judge the namespace by one symmetric rule: all `S` stripes stored is a namespace, none is no
+//! namespace, and any other set is malformed state, refused with nothing written. Both run their reads and writes
+//! through [`SeedTxn`]. Neither writes an OD-MD-24 mirror: the bed's mirrors are this source's file values.
 //!
 //! **Runtime gate (C2).** [`BedConfigSource::load`] takes a [`DevTrustDomain`], which only
 //! [`DevTrustDomain::from_verified`] makes: from SEAM-13 `VerifiedLeaf`s (chains verified to the node's trust bundle),
@@ -700,9 +703,10 @@ pub fn namespace_stripe_rows(
 fn stripe_rows(
     scope: &NamespaceScope,
     stripes: StripeScope,
-    _s: PolicyStripes,
+    s: PolicyStripes,
 ) -> Result<Vec<Row>, MdError> {
-    (0..STRIPES)
+    // SEAM-03 INV-MD-16: exactly the scope's S stripes, never a fixed count
+    (0..s.get())
         .map(|stripe| {
             let k = PolicyStripeKey {
                 scope: stripes,
@@ -722,23 +726,46 @@ fn stripe_rows(
         .collect()
 }
 
-/// The stored NsPolicy stripe 0 of `scope`, decoded with the §3.5 owner check, or `None`: the record whose presence
-/// means the namespace exists (every `ReadPolicyState` reads it, SEAM-03 0.25).
-async fn namespace_stripe0<T: SeedTxn>(
+/// Whether `scope`'s namespace exists, judged from its stored NsPolicy stripes against its `s` (the SEAM-03 owner's
+/// symmetric rule, nv-stx's Q9 correction 2): `false` when none of its stripes is stored, `true` when exactly stripes
+/// `0..S` are. Every index of the stripe key space (`0..STRIPES`, OD-MD-07) is read, so a stripe beyond `S` counts too.
+///
+/// # Errors
+/// `MD_VALUE_MALFORMED` for any other set (stripe 0 without another stripe, another stripe without stripe 0, or a
+/// stripe beyond `S`): malformed state, never filled in or kept; a stored stripe that fails the §3.5 owner check or
+/// its body rules; or the store's failure class.
+async fn namespace_seeded<T: SeedTxn>(
     txn: &mut T,
     scope: &NamespaceScope,
-) -> Result<Option<PolicyStripe>, MdError> {
-    let k = PolicyStripeKey {
-        scope: StripeScope::Namespace,
-        stripe: 0,
+    s: PolicyStripes,
+) -> Result<bool, MdError> {
+    let (mut any, mut mismatch) = (false, false);
+    for stripe in 0..STRIPES {
+        let k = PolicyStripeKey {
+            scope: StripeScope::Namespace,
+            stripe,
+        }
+        .encode_in(scope)?;
+        let here = match txn.get(&k).await? {
+            None => false,
+            // SEAM-03 INV-MD-05: a stored stripe is read through CP-019's reader, owner stamp included
+            Some(v) => {
+                crate::authority::decode_record::<PolicyStripe>(&k, &v)?;
+                true
+            }
+        };
+        any |= here;
+        mismatch |= here != (stripe < s.get());
     }
-    .encode_in(scope)?;
-    match txn.get(&k).await? {
-        None => Ok(None),
-        // SEAM-03 INV-MD-05: a stored stripe is read through CP-019's reader, owner stamp included
-        Some(v) => Ok(Some(
-            crate::authority::decode_record::<PolicyStripe>(&k, &v)?.record,
-        )),
+    match (any, mismatch) {
+        (false, _) => Ok(false),
+        (true, false) => Ok(true),
+        // SEAM-03 INV-MD-16: a namespace with some of its S stripes is malformed state; the seed refuses before any
+        // insert, so its transaction writes nothing
+        _ => Err(MdCodecError::ValueMalformed(
+            "the namespace's NsPolicy stripes are neither all of its S nor none",
+        )
+        .into()),
     }
 }
 
@@ -772,13 +799,13 @@ pub async fn seed_credential_in<T: SeedTxn>(
             put: Some((1, &b45)),
         },
     ])?;
-    // SEAM-03 INV-MD-16: (Q9, the SEAM-03 owner's Q-E answer; §3.8 (b1)) the namespace's S NsPolicy stripes exist by
-    // construction: written with the namespace, in this transaction, insert-if-absent. A namespace that already has
-    // its stripe 0 keeps every stripe as stored; one with stripe 0 absent but another stripe present fails the
-    // insert, so the whole transaction writes nothing
-    let stripes = match namespace_stripe0(txn, &rec.scope).await? {
-        Some(_) => None,
-        None => Some(namespace_stripe_rows(&rec.scope, s)?),
+    // SEAM-03 INV-MD-16: (Q9, the SEAM-03 owner's Q-E answer and correction 2; §3.8 (b1)) the namespace's S NsPolicy
+    // stripes exist by construction: written with the namespace, in this transaction, insert-if-absent. A namespace
+    // with all S keeps every stripe as stored; one with none gets all S; any other set is refused before any insert
+    let stripes = if namespace_seeded(txn, &rec.scope, s).await? {
+        None
+    } else {
+        Some(namespace_stripe_rows(&rec.scope, s)?)
     };
     txn.insert(k08, v08).await?;
     txn.insert(k45, v45).await?;
@@ -855,7 +882,7 @@ pub enum BucketSeedOutcome {
     Written,
     /// The name is already a bucket of the namespace, this one; nothing was written.
     NameTaken(BucketId),
-    /// The namespace has no NsPolicy stripe 0 (the credential seed never wrote it); nothing was written.
+    /// The namespace has none of its NsPolicy stripes (the credential seed never wrote it); nothing was written.
     NamespaceUnseeded,
 }
 
@@ -958,8 +985,9 @@ pub async fn seed_bucket_in<T: SeedTxn>(
     // every row is built and checked before the store is touched
     let rows = bucket_rows(seed)?;
     // SEAM-03 INV-MD-03: (Q9, nv-stx) only a namespace the credential seed created gets a bucket; this tool never
-    // writes a namespace record itself, so a namespace without its stripe 0 is refused with nothing written
-    if namespace_stripe0(txn, &seed.scope).await?.is_none() {
+    // writes a namespace record itself, so a namespace with none of its stripes is refused with nothing written, and
+    // one with some but not all of its S is malformed state, refused the same way
+    if !namespace_seeded(txn, &seed.scope, seed.policy_stripes).await? {
         return Ok(BucketSeedOutcome::NamespaceUnseeded);
     }
     let name_key = BucketNameKey {
