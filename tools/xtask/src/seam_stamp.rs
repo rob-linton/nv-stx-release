@@ -1170,7 +1170,28 @@ fn regen(view: &mut View, spec: &Spec, errs: &mut Vec<String>, drift: &mut Vec<S
     }
 }
 
-/// Runs the registered generators whose source exists on a view (errors-registry, dm-registry).
+/// The generators the stamp re-runs on its view, as `(name, output directory, source)`: every entry of
+/// `codegen::GENERATORS`, since each output's line 1 names its source's digest and a stamped schema header changes that
+/// digest (`the_stamp_reruns_every_codegen_generator` holds the two lists equal).
+const VIEW_GENERATORS: [(&str, &str, &str); 3] = [
+    (
+        crate::errors_registry::NAME,
+        crate::errors_registry::OUT_DIR,
+        crate::errors_registry::KINDS,
+    ),
+    (
+        crate::dm_registry::NAME,
+        crate::dm_registry::OUT_DIR,
+        crate::dm_registry::SOURCE,
+    ),
+    (
+        crate::audit_kinds::NAME,
+        crate::audit_kinds::OUT_DIR,
+        crate::audit_kinds::SOURCE,
+    ),
+];
+
+/// Runs the registered generators whose source exists on a view (errors-registry, dm-registry, audit-kinds).
 fn generate_on(view: &View, errs: &mut Vec<String>) -> Vec<(String, String)> {
     let mut outputs = Vec::new();
     if view.read_opt(crate::errors_registry::KINDS).is_some() {
@@ -1193,6 +1214,12 @@ fn generate_on(view: &View, errs: &mut Vec<String>) -> Vec<(String, String)> {
         match crate::dm_registry::generate_from(&src) {
             Ok(o) => outputs.extend(o),
             Err(e) => errs.push(format!("INV-WS-63: dm-registry on the stamped view: {e:#}")),
+        }
+    }
+    if let Some(src) = view.read_opt(crate::audit_kinds::SOURCE) {
+        match crate::audit_kinds::generate_from(&src) {
+            Ok(o) => outputs.extend(o),
+            Err(e) => errs.push(format!("INV-WS-63: audit-kinds on the stamped view: {e:#}")),
         }
     }
     outputs
@@ -2194,18 +2221,7 @@ pub fn view_findings(view: &View, pkgs: &[crate::workspace::Pkg], f: &mut Findin
         f.err(e);
     }
     let mut outs = Vec::new();
-    for (name, dir, src) in [
-        (
-            crate::errors_registry::NAME,
-            crate::errors_registry::OUT_DIR,
-            crate::errors_registry::KINDS,
-        ),
-        (
-            crate::dm_registry::NAME,
-            crate::dm_registry::OUT_DIR,
-            crate::dm_registry::SOURCE,
-        ),
-    ] {
+    for (name, dir, src) in VIEW_GENERATORS {
         if view.read_opt(src).is_none() {
             continue;
         }
@@ -3751,6 +3767,13 @@ mod tests {
             p.changes
                 .contains_key("crates/nv-stx-types/src/generated/id_kinds.rs")
         );
+        // Every generator's line 1 follows its stamped source header (audit-kinds was missed once).
+        for (name, dir, _) in VIEW_GENERATORS {
+            assert!(
+                p.changes.keys().any(|k| k.starts_with(&format!("{dir}/"))),
+                "codegen-hash of {name}"
+            );
+        }
         apply(&s.0, &p).unwrap();
         let ws = crate::workspace::Workspace::load(&root).unwrap();
         let pkgs: Vec<_> = ws
@@ -3766,6 +3789,30 @@ mod tests {
         stamped_view_findings(&s.0, &pkgs, &mut f);
         assert!(f.ok(), "{f:?}");
         assert!(plan(&s.0, &[]).unwrap().changes.is_empty(), "idempotent");
+    }
+
+    /// The stamp re-runs exactly codegen's generators, and each one yields its outputs on the real tree's view: a
+    /// generator codegen registers but the stamp skips leaves a stale line 1 after a stamp (CT-WS-13).
+    #[test]
+    fn the_stamp_reruns_every_codegen_generator() {
+        let stamp: BTreeSet<(&str, &str)> =
+            VIEW_GENERATORS.iter().map(|(n, d, _)| (*n, *d)).collect();
+        let codegen: BTreeSet<(&str, &str)> = crate::codegen::GENERATORS
+            .iter()
+            .map(|g| (g.name, g.out_dir))
+            .collect();
+        assert_eq!(stamp, codegen);
+        let mut errs = Vec::new();
+        let outputs = generate_on(&View::new(&crate::root()), &mut errs);
+        assert!(errs.is_empty(), "{errs:?}");
+        for (name, dir, _) in VIEW_GENERATORS {
+            assert!(
+                outputs
+                    .iter()
+                    .any(|(p, _)| p.starts_with(&format!("{dir}/"))),
+                "{name} yields no output on the view"
+            );
+        }
     }
 
     /// Copies the files a stamp reads from the real tree: catalogue, spec, documents (migrated in memory if needed),

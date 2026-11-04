@@ -13,6 +13,8 @@
 pub mod trace;
 pub use trace::{TraceContext, TraceFlags, TraceScope, W3cTraceparent};
 
+pub mod audit;
+mod generated;
 pub mod live;
 pub mod stage;
 
