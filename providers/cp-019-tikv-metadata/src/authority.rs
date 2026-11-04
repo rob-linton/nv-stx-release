@@ -621,6 +621,26 @@ impl TikvAuthority {
         Self { client }
     }
 
+    /// Connects an authority to the PD members `pd_endpoints` over the meta-plane mTLS `tls`, each request bounded by
+    /// `request_timeout` (`client::client_config`). For a caller that may not name the TiKV client (nv-stx-storage's
+    /// bed adapter host, Q8): CP-019 stays the only crate that links it (INV-MD-01). The connect itself is not bounded
+    /// here; the caller wraps it in its own timeout so a dead PD fails its start instead of hanging it.
+    ///
+    /// # Errors
+    /// The client's failure class through [`map_client_error`] (`MD_QUORUM_UNAVAILABLE` for an unreachable PD).
+    pub async fn connect(
+        pd_endpoints: Vec<String>,
+        tls: &crate::client::MetaTls,
+        request_timeout: std::time::Duration,
+    ) -> Result<Self, MdError> {
+        // SEAM-03 INV-MD-01 OD-MD-02: the client is built only here, from the mTLS-only configuration
+        let cfg = crate::client::client_config(tls, request_timeout);
+        TransactionClient::new_with_config(pd_endpoints, cfg)
+            .await
+            .map(Self::new)
+            .map_err(|e| map_client_error(&e, None))
+    }
+
     fn txn_options() -> TransactionOptions {
         // SEAM-05 OD-IO-05: pessimistic; a dropped transaction is logged, never a panic in the storage process
         TransactionOptions::new_pessimistic().drop_check(CheckLevel::Warn)

@@ -997,6 +997,95 @@ impl SecretOpener for BedConfigSource {
     }
 }
 
+/// One loaded [`BedConfigSource`], shared (Q8 Task 0). nv-stx-storage loads the bed source once and fills all six ports
+/// of one `LbAdapter` with clones of the same `SharedBedSource` (SEAM-03 OD-MD-36 rule (3): D9's dispatch validation
+/// later reads this same instance through [`SharedBedSource::source`], never a second load of the file).
+///
+/// A newtype over the `Arc`, not impls on `Arc<BedConfigSource>` itself: the orphan rule refuses a foreign trait
+/// (SEAM-14's `SecretOpener`) on the foreign `Arc`. Each port impl is concrete for this one type and delegates to the
+/// by-value impl; never a blanket `impl<T> … for Arc<T>`, which would widen the `GuardStandIns` seal to any type.
+#[derive(Clone)]
+pub struct SharedBedSource(std::sync::Arc<BedConfigSource>);
+
+impl SharedBedSource {
+    /// Shares `source`.
+    pub fn new(source: BedConfigSource) -> Self {
+        Self(std::sync::Arc::new(source))
+    }
+
+    /// The one loaded source, read-only (for D9's admission checks, which must read this same stand-in).
+    pub fn source(&self) -> &BedConfigSource {
+        &self.0
+    }
+}
+
+impl fmt::Debug for SharedBedSource {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        // the source's own Debug, which never renders key bytes
+        f.debug_tuple("SharedBedSource").field(&*self.0).finish()
+    }
+}
+
+impl EndpointDirectory for SharedBedSource {
+    fn namespace_of(&self, e: &EndpointId, g: EndpointGeneration) -> Option<NamespaceScope> {
+        self.0.namespace_of(e, g)
+    }
+}
+
+impl ServiceAssignments for SharedBedSource {
+    fn is_assigned(&self, peer: &ServiceInstanceRef, scope: &NamespaceScope) -> bool {
+        self.0.is_assigned(peer, scope)
+    }
+}
+
+// SEAM-03 INV-MD-61 OD-MD-29: the seal is implemented for this one concrete type, beside its GuardStandIns impl
+impl crate::lb_adapter::seal::Sealed for SharedBedSource {}
+
+impl GuardStandIns for SharedBedSource {
+    fn principal_mirror(
+        &self,
+        scope: &NamespaceScope,
+        principal: &PrincipalId,
+    ) -> Option<NonZeroU64> {
+        self.0.principal_mirror(scope, principal)
+    }
+    fn tenant_mirror(&self, scope: &NamespaceScope) -> Option<NonZeroU64> {
+        self.0.tenant_mirror(scope)
+    }
+    fn namespace_owner(&self, scope: &NamespaceScope) -> Option<PrincipalId> {
+        self.0.namespace_owner(scope)
+    }
+    fn namespace_authority(&self, scope: &NamespaceScope) -> Option<NamespaceAuthorityStandIn> {
+        self.0.namespace_authority(scope)
+    }
+}
+
+impl TokenRootRing for SharedBedSource {
+    fn key(&self, key_id: u32) -> Option<RingKey<'_>> {
+        self.0.key(key_id)
+    }
+    fn active(&self) -> Option<u32> {
+        self.0.active()
+    }
+}
+
+impl HolderDirectory for SharedBedSource {
+    fn instance_of(&self, node: &NodeId) -> Option<InstanceRef> {
+        self.0.instance_of(node)
+    }
+}
+
+impl SecretOpener for SharedBedSource {
+    fn open(
+        &self,
+        scope: NamespaceScope,
+        credential_id: CredentialId,
+        sealed: &SealedSecret,
+    ) -> Result<Zeroizing<[u8; SECRET_LEN]>, AuthError> {
+        self.0.open(scope, credential_id, sealed)
+    }
+}
+
 /// The host wall clock, in place of SEAM-06's trusted clock (OD-MD-29 stand-in, bed builds only). SEAM-14 OD-AUZ-05
 /// asks for trusted time; no `TrustedClock` implementation exists yet, so the bed reads the host clock and its
 /// evidence says so. A clock before 1970 answers "no trusted time", never a guess.

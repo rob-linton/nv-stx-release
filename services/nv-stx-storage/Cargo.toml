@@ -28,6 +28,12 @@ provider-fabric = ["dep:nv-stx-fabric-transport"]
 # decoder and `Pkcs8KeyStore`), which the bed's nvrpc/1 acceptor on rpc.sock uses; a production build has neither and
 # keeps D9-1a's accept-and-close.
 bed-file-identity = ["nv-stx-identity/bed-files"]
+# Q8 (SEAM-03 OD-MD-29; the XO's Q1 (b) ruling, C1-C5): storage hosts CP-019's LB adapter and answers the lb's C2 META
+# calls, offering SEAM-08 feature bit 15, from the bed-only metadata source named by `[metadata] bed_source`. A bed
+# build only: in neither `default` nor `generic`, and no other feature of this crate names it (checked by
+# `bed_config_source_feature_is_bed_only` in src/main.rs). Evidence from a build with it never counts for T1-100 or a
+# DoD row (C4)
+bed-config-source = ["bed-file-identity", "provider-cp-019", "nv-stx-cp-019-tikv-metadata?/bed-config-source"]
 
 [dependencies]
 nv-stx-runtime = { workspace = true }
@@ -94,6 +100,11 @@ nv-stx-kernel = { workspace = true, features = ["test-doubles"] }
 # D36 D9-2a: the test-only counting allocator (SEAM-01 0.18, CT-WS-56) as the unit-test binary's global allocator, for
 # the windows-to-leases zero-allocation and backpressure proofs (src/windows/tests.rs); dev edge only
 nv-stx-alloc-count = { workspace = true }
+# Q8: the META host's in-process tests run CP-019's real LbAdapter over the sealed skeleton fixture
+# (`test_doubles::LbAdapterFixture`, `MemPolicyStore`); SEAM-01 layers.toml [mint.dev-only]
+# "nv-stx-cp-019-tikv-metadata/test-doubles" grants this crate's dev edge only (INV-WS-40), and `xtask dist` refuses the
+# feature in every artifact (INV-WS-15)
+nv-stx-cp-019-tikv-metadata = { workspace = true, features = ["test-doubles"] }
 
 [lints]
 workspace = true

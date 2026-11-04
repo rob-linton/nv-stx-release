@@ -1168,3 +1168,95 @@ fn the_host_clock_answers_after_1970() {
     );
     assert_eq!(BedConfigSource::marker_len(), 24);
 }
+
+/// Q8 Task 0: one loaded source, shared through [`SharedBedSource`] (an `Arc`), answers every port exactly as the
+/// by-value source does (PRESERVE), and a namespace the file does not list answers `None` through it too (DENY), so the
+/// shared ports can fill one `LbAdapter` from a single load (SEAM-03 OD-MD-36 rule (3)).
+#[test]
+fn the_shared_arc_ports_answer_as_the_by_value_source() {
+    // the generic bounds the adapter puts on its ports: a shared source that did not implement them would not compile
+    fn ports<
+        T: EndpointDirectory
+            + ServiceAssignments
+            + GuardStandIns
+            + TokenRootRing
+            + HolderDirectory
+            + SecretOpener,
+    >(
+        t: &T,
+    ) -> &T {
+        t
+    }
+    let d = Dir::new("arc");
+    let (token, seal) = keys(&d);
+    let mut v = doc(&token, &seal);
+    v["holders"] = serde_json::json!([holder_row(0x5A, 0x5A, 3)]);
+    let by_value = load(&v).unwrap();
+    let shared = SharedBedSource::new(load(&v).unwrap());
+    let clone = shared.clone();
+    // the clones share one loaded source (never a second load), and the read-only view is that source
+    assert!(core::ptr::eq(clone.source(), shared.source()));
+    assert_eq!(shared.source().cluster(), by_value.cluster());
+    let arc = ports(&clone);
+    let s = scope();
+    let e = EndpointId::from_bytes([0x45; 16]).unwrap();
+    let g7 = EndpointGeneration::new(7).unwrap();
+    let lb = ServiceInstanceRef {
+        node: NodeId::from_bytes([0x4C; 16]).unwrap(),
+        role: ServiceRole::Lb,
+    };
+    let p = PrincipalId::from_bytes([0x0F; 16]).unwrap();
+    let n = holder_node(0x5A);
+    // PRESERVE: every port answers the same through the Arc as by value (and the answers are the file's)
+    assert_eq!(arc.namespace_of(&e, g7), by_value.namespace_of(&e, g7));
+    assert_eq!(arc.namespace_of(&e, g7), Some(s));
+    assert_eq!(arc.is_assigned(&lb, &s), by_value.is_assigned(&lb, &s));
+    assert!(arc.is_assigned(&lb, &s));
+    assert_eq!(
+        arc.principal_mirror(&s, &p),
+        by_value.principal_mirror(&s, &p)
+    );
+    assert_eq!(arc.principal_mirror(&s, &p), NonZeroU64::new(9));
+    assert_eq!(arc.tenant_mirror(&s), by_value.tenant_mirror(&s));
+    assert_eq!(arc.namespace_owner(&s), by_value.namespace_owner(&s));
+    assert_eq!(arc.namespace_authority(&s), Some(authority()));
+    assert_eq!(arc.active(), by_value.active());
+    assert_eq!(arc.active(), Some(1));
+    assert_eq!(
+        arc.key(1).map(|k| (**k.secret, k.state, k.not_after_ms)),
+        by_value
+            .key(1)
+            .map(|k| (**k.secret, k.state, k.not_after_ms))
+    );
+    assert_eq!(arc.instance_of(&n), by_value.instance_of(&n));
+    assert_eq!(arc.instance_of(&n), Some(holder_instance(0x5A, 3)));
+    let cid = CredentialId::from_bytes([0x43; 16]).unwrap();
+    let sealed = seal_secret(
+        &Zeroizing::new([0x6B; 32]),
+        1,
+        s,
+        cid,
+        &Zeroizing::new([0x5A; SECRET_LEN]),
+        &aws_lc_rs::rand::SystemRandom::new(),
+    )
+    .unwrap();
+    assert_eq!(*arc.open(s, cid, &sealed).unwrap(), [0x5A; SECRET_LEN]);
+    // DENY: a namespace the file does not list (same namespace ID, another tenant) answers nothing through the Arc
+    let other = NamespaceScope {
+        tenant: TenantId::from_bytes([0x12; 16]).unwrap(),
+        namespace: s.namespace,
+    };
+    assert!(!arc.is_assigned(&lb, &other));
+    assert_eq!(arc.principal_mirror(&other, &p), None);
+    assert_eq!(arc.tenant_mirror(&other), None);
+    assert_eq!(arc.namespace_owner(&other), None);
+    assert_eq!(arc.namespace_authority(&other), None);
+    assert!(arc.open(other, cid, &sealed).is_err());
+    // DENY: an unknown endpoint generation, ring key and node
+    assert_eq!(
+        arc.namespace_of(&e, EndpointGeneration::new(6).unwrap()),
+        None
+    );
+    assert!(arc.key(2).is_none());
+    assert_eq!(arc.instance_of(&holder_node(0x5B)), None);
+}

@@ -1548,9 +1548,15 @@ in a build with that service's `bed-file-identity` feature: a production build r
 (SEAM-19 §3.10, exit 78; INV-DEP-41). On both services the table holds the same five SEAM-13 keys,
 `admission_result`, `admission_signers`, `service_cert_chain` (PEM, leaf first), `service_key` (PKCS#8 PEM) and
 `trust_bundle` (PEM, the anchors each side verifies its peer's chain to). The lb's other keys (`s3_cert_chain`, `s3_key`)
-are the P5-3 gateway plan's (`PLANS/implementation/notes/WP-D0-16-P5-3-lb-gateway.md`), and storage's
-`metadata_cert_chain` and `metadata_key` are CP-019's meta-plane client (SEAM-03); this section owns the two below and the
-rules that make all five safe. They are paths, not §3.25 tunables.
+are the P5-3 gateway plan's (`PLANS/implementation/notes/WP-D0-16-P5-3-lb-gateway.md`). Storage's three meta-plane keys,
+`metadata_cert_chain`, `metadata_key` and (0.27) `metadata_trust_bundle` (PEM, the anchors for PD/TiKV server chains),
+belong to CP-019's meta-plane client, owned by SEAM-03; the trust rule is SEAM-03's (0.26, §3.1). The two bundles
+never cross: `metadata_trust_bundle` anchors only PD/TiKV server chains, never a service-plane peer, and the
+service-plane `trust_bundle` is never used for the meta plane (how CP-019 keeps them apart is SEAM-03 §3.1). On the
+bed the two files may hold the same PEM. Like the rest of this table, the meta-plane keys are reached only from
+storage's `bed-file-identity` feature, never from a default or generic build. The bed metadata source is not an
+identity file: it is `[metadata] bed_source` in SEAM-19 §3.10. This section owns the two keys below and the rules that
+make all five safe. They are paths, not §3.25 tunables.
 
 | Key | Content | Rules |
 |---|---|---|

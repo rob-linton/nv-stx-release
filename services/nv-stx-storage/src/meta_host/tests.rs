@@ -1,0 +1,610 @@
+//! Q8, both halves of the META host: CP-019's real `LbAdapter` over the sealed skeleton fixture (SEAM-01 INV-WS-40:
+//! `LbAdapterFixture::for_test` in this crate's `cfg(test)` code only) and an in-memory store of real encoded records,
+//! driven through [`MetaHost`] and [`crate::acceptor::meta_response`]; then the C2 trust-domain gate with real chains;
+//! then whole nvrpc/1 sessions against the real acceptor with the binary tests' in-process lb.
+//!
+//! The independent oracle for method 4 is SEAM-14's SigV4 derivation of the fixture secret; for method 8 it is the
+//! adapter's own `read_policy_state` called directly; status classes come from `meta_status_for`'s table in SEAM-08.
+#![allow(
+    clippy::unwrap_used,
+    clippy::expect_used,
+    clippy::panic,
+    clippy::indexing_slicing,
+    clippy::arithmetic_side_effects,
+    clippy::print_stderr
+)]
+
+use super::*;
+
+use core::num::{NonZeroU16, NonZeroU64};
+use std::time::Duration;
+
+use nv_stx_auth::s3cred::{SECRET_LEN, date_start_ms, sigv4_signing_key};
+use nv_stx_cp_019_tikv_metadata::lb_adapter::NamespaceAuthorityStandIn;
+use nv_stx_cp_019_tikv_metadata::record_value::encode_owned;
+use nv_stx_cp_019_tikv_metadata::test_doubles::{
+    FixtureCredential, FixtureParts, LbAdapterFixture, MemPolicyStore,
+};
+use nv_stx_cp_019_tikv_metadata::token_seal::RingKeyState;
+use nv_stx_errors::{auz, md};
+use nv_stx_identity::cert::bed_pki::{BedCa, LeafUsage as BedUsage};
+use nv_stx_metadata::authority::{NamespaceKey, PolicyStripeKey, STRIPES, StripeScope};
+use nv_stx_metadata::lb_adapter::{
+    LbVerifiedContext, LookupCredential, ReadAudit, ReadPolicyState, ResolveRead, wire,
+};
+use nv_stx_metadata::records::publication::PolicyStripe;
+use nv_stx_rpc::features::{Feature, FeatureSet};
+use nv_stx_rpc::meta;
+use nv_stx_rpc::proto;
+use nv_stx_rpc::status::RpcStatus;
+use nv_stx_types::generation::{
+    CredentialGeneration, EndpointGeneration, NamespaceEpoch, PolicyGeneration, ProfileVersion,
+    ProviderProfileGeneration,
+};
+use nv_stx_types::id::{
+    BucketId, ClusterId, CredentialId, EndpointId, NamespaceId, NamespaceProfileId, NodeId,
+    PrincipalId, TenantId,
+};
+use nv_stx_types::profile::TrustClass;
+use nv_stx_types::version::PublicVersionSelector;
+use nv_stx_types::{
+    CredentialRef, NamespaceScope, PolicyGuardKey, PolicyGuardSet, Selection, ServiceRole,
+};
+use prost::Message;
+
+// the binary tests' bed fixtures and in-process lb, unchanged; declared here (a test-only file) so check-layers reads
+// the included `BedCa::new` as test code (SEAM-01 INV-WS-40)
+#[path = "../../tests/support/mod.rs"]
+mod test_support;
+
+use test_support::bed::{Bed, ROLE_LB, StorageFiles, TRUST_DOMAIN, now, unmapped};
+use test_support::lb::{Initiator, Lb};
+
+const DATE: [u8; 8] = *b"20261103";
+const REGION: &str = "us-east-1";
+const AKID: &str = "NXAAAAAAAAAAAAAAAAAA";
+const RING_KEY: [u8; 32] = [0x6b; 32];
+const ASSIGNED: [u8; 16] = [0x4C; 16];
+
+fn scope() -> NamespaceScope {
+    NamespaceScope {
+        tenant: TenantId::from_bytes([0x11; 16]).unwrap(),
+        namespace: NamespaceId::from_bytes([0x22; 16]).unwrap(),
+    }
+}
+
+fn endpoint() -> EndpointId {
+    EndpointId::from_bytes([0x45; 16]).unwrap()
+}
+
+fn secret() -> [u8; SECRET_LEN] {
+    [0x5a; SECRET_LEN]
+}
+
+fn credential() -> CredentialRef {
+    CredentialRef {
+        id: CredentialId::from_bytes([0x43; 16]).unwrap(),
+        generation: CredentialGeneration::new(3).unwrap(),
+    }
+}
+
+/// CP-019's own skeleton fixture (lb_adapter_tests' `fixture()`), with the lb node `assigned` to namespace A.
+fn fixture(assigned: [u8; 16]) -> &'static LbAdapterFixture {
+    Box::leak(Box::new(
+        LbAdapterFixture::for_test(FixtureParts {
+            endpoints: vec![(endpoint(), EndpointGeneration::new(7).unwrap(), scope())],
+            assignments: vec![(NodeId::from_bytes(assigned).unwrap(), scope())],
+            credentials: vec![FixtureCredential {
+                scope: scope(),
+                access_key_id: AKID.to_string(),
+                credential_id: credential().id,
+                principal_id: PrincipalId::from_bytes([0x50; 16]).unwrap(),
+                generation: credential().generation,
+                secret: zeroize::Zeroizing::new(secret()),
+            }],
+            now_ms: date_start_ms(DATE).unwrap() + 3_600_000,
+            ring_key: zeroize::Zeroizing::new(RING_KEY),
+            principal_mirrors: vec![(scope(), PrincipalId::from_bytes([0x0F; 16]).unwrap(), 9)],
+            tenant_mirrors: vec![(scope(), 2)],
+            namespace_owners: vec![(scope(), PrincipalId::from_bytes([0x5B; 16]).unwrap())],
+            namespace_authorities: vec![(
+                scope(),
+                NamespaceAuthorityStandIn {
+                    profile_id: NamespaceProfileId::from_bytes([0x60; 16]).unwrap(),
+                    profile_version: ProfileVersion::new(2).unwrap(),
+                    trust_class: TrustClass::TrustedInfrastructure,
+                    namespace_epoch: NamespaceEpoch::new(3).unwrap(),
+                    storage_format_version: NonZeroU16::new(1).unwrap(),
+                    authz_selection: Selection::None,
+                    read_audit: ReadAudit::NotRequired,
+                    storage_provider_profile_generation: ProviderProfileGeneration::new(5).unwrap(),
+                },
+            )],
+            token_root: vec![(
+                1,
+                RingKeyState::Active,
+                u64::MAX,
+                zeroize::Zeroizing::new([0x7C; 32]),
+            )],
+            token_root_active: Some(1),
+            cluster: ClusterId::from_bytes([0xC1; 16]).unwrap(),
+            holders: vec![],
+        })
+        .unwrap(),
+    ))
+}
+
+/// The fixture's credential rows plus namespace A's 16 policy stripes at generation 4.
+fn store(fx: &LbAdapterFixture) -> MemPolicyStore {
+    let mut m = fx.store().unwrap();
+    for stripe in 0..STRIPES {
+        let key = PolicyStripeKey {
+            scope: StripeScope::Namespace,
+            stripe,
+        }
+        .encode_in(&scope())
+        .unwrap();
+        let value = encode_owned(
+            &scope(),
+            &key,
+            &PolicyStripe {
+                policy_generation: 4,
+            },
+        )
+        .unwrap();
+        m.insert(key, value);
+    }
+    m
+}
+
+type FxHost = MetaHost<
+    &'static LbAdapterFixture,
+    &'static LbAdapterFixture,
+    MemPolicyStore,
+    &'static LbAdapterFixture,
+    &'static LbAdapterFixture,
+    &'static LbAdapterFixture,
+    &'static LbAdapterFixture,
+    &'static LbAdapterFixture,
+>;
+
+fn host(fx: &'static LbAdapterFixture, m: MemPolicyStore, rt: &tokio::runtime::Runtime) -> FxHost {
+    MetaHost::new(
+        AdapterPorts {
+            endpoints: fx,
+            assignments: fx,
+            store: m,
+            guards: fx,
+            opener: fx,
+            clock: fx,
+            ring: fx,
+            holders: fx,
+            cluster: fx.cluster(),
+        },
+        rt.handle().clone(),
+    )
+}
+
+fn runtime() -> tokio::runtime::Runtime {
+    nv_stx_runtime::service::build_runtime(&nv_stx_runtime::service::RuntimeSpec::new(
+        "storage-meta-test",
+    ))
+    .expect("harness: runtime")
+}
+
+fn lookup(generation: u64) -> Vec<u8> {
+    wire::encode_lookup_credential(&LookupCredential {
+        endpoint: endpoint(),
+        endpoint_generation: EndpointGeneration::new(generation).unwrap(),
+        access_key_id: AKID.as_bytes().to_vec(),
+        date: DATE,
+        region: REGION.to_string(),
+    })
+    .unwrap()
+}
+
+fn policy_state(guard_keys: Vec<PolicyGuardKey>) -> Vec<u8> {
+    wire::encode_read_policy_state(&ReadPolicyState {
+        endpoint: endpoint(),
+        endpoint_generation: EndpointGeneration::new(7).unwrap(),
+        credential: credential(),
+        guard_keys,
+        bucket: None,
+    })
+    .unwrap()
+}
+
+fn resolve_absent() -> Vec<u8> {
+    wire::encode_resolve_read(&ResolveRead {
+        ctx: LbVerifiedContext {
+            endpoint: endpoint(),
+            endpoint_generation: EndpointGeneration::new(7).unwrap(),
+            scope: scope(),
+            principal: PrincipalId::from_bytes([0x0F; 16]).unwrap(),
+            credential: credential(),
+            policy_generation: PolicyGeneration::new(4).unwrap(),
+            guards: PolicyGuardSet::new(vec![(
+                PolicyGuardKey::NsPolicy { stripe: 3 },
+                NonZeroU64::new(4).unwrap(),
+            )])
+            .unwrap(),
+        },
+        bucket: BucketId::from_bytes([0x42; 16]).unwrap(),
+        key: b"no/such/key".to_vec(),
+        version: PublicVersionSelector::Current,
+        range: None,
+        window_pages: 1,
+    })
+    .unwrap()
+}
+
+/// A valid META envelope (nv-stx-rpc's meta tests' shape) for `method` carrying `body`.
+fn envelope(method: u32, body: Vec<u8>) -> proto::Envelope {
+    use proto::envelope::Body;
+    let core = FeatureSet::EMPTY.with(Feature::CORE_V1);
+    proto::Envelope {
+        service: nv_stx_rpc::exec::service::META,
+        method,
+        required: Some(if method == meta::method::READ_POLICY_STATE {
+            core.with(Feature::META_POLICY_STATE).into()
+        } else {
+            core.into()
+        }),
+        ids: Some(proto::RequestIds {
+            request_id: vec![0x44; 16],
+            route_attempt: 1,
+            delegation_depth: 1,
+            commit_id: vec![],
+        }),
+        scope: Some(proto::EnvelopeScope {
+            tenant: vec![0x11; 16],
+            namespace: vec![0x22; 16],
+            profile_id: vec![0x33; 16],
+            profile_version: 1,
+            policy_generation: 4,
+            namespace_epoch: 2,
+            storage_format_version: 1,
+        }),
+        budget_ms: 2_000,
+        trace: vec![0x77; 32],
+        config_generation: 7,
+        ext: vec![],
+        body: Some(match method {
+            meta::method::RESOLVE_READ => Body::ResolveRead(body),
+            meta::method::LOOKUP_CREDENTIAL => Body::LookupCredential(body),
+            _ => Body::ReadPolicyState(body),
+        }),
+    }
+}
+
+fn negotiated() -> FeatureSet {
+    FeatureSet::EMPTY
+        .with(Feature::CORE_V1)
+        .with(Feature::TRANSPORT_LOCAL_OWNED)
+        .with(Feature::PERMIT_SHA256)
+        .with(Feature::META_POLICY_STATE)
+}
+
+/// One META call through the acceptor's pure helper: the decoded response.
+fn call(
+    h: &dyn MetaServe,
+    env: proto::Envelope,
+    neg: FeatureSet,
+    lb: [u8; 16],
+) -> proto::ResponseEnvelope {
+    let bytes = crate::acceptor::meta_response(h, Ok(env), neg, NodeId::from_bytes(lb).unwrap());
+    proto::ResponseEnvelope::decode(bytes.as_slice()).unwrap()
+}
+
+fn code(r: &proto::ResponseEnvelope) -> Option<u32> {
+    r.error.as_ref().map(|e| e.code)
+}
+
+#[test]
+fn preserve_the_real_adapter_answers_methods_4_and_8_through_the_host() {
+    let rt = runtime();
+    let fx = fixture(ASSIGNED);
+    let h = host(fx, store(fx), &rt);
+    // method 4: the scoped signing key equals SEAM-14's SigV4 derivation of the fixture secret
+    let mut r = call(&h, envelope(4, lookup(7)), negotiated(), ASSIGNED);
+    assert_eq!(r.status, RpcStatus::Ok.to_wire(), "{:?}", r.error);
+    let bytes = meta::take_response_body(&mut r, 4).unwrap();
+    let ans = wire::decode_credential_answer(&bytes, &scope().namespace).unwrap();
+    assert_eq!(
+        ans.k_signing.expose(),
+        &*sigv4_signing_key(&secret(), DATE, REGION)
+    );
+    // method 8: byte-equal to the adapter's own read_policy_state for the same peer and body
+    let rps = policy_state(vec![PolicyGuardKey::TenantMirror]);
+    let lb = ServiceInstanceRef {
+        node: NodeId::from_bytes(ASSIGNED).unwrap(),
+        role: ServiceRole::Lb,
+    };
+    let direct = rt
+        .block_on(h.adapter().read_policy_state(&lb, &rps))
+        .unwrap();
+    let mut r = call(&h, envelope(8, rps), negotiated(), ASSIGNED);
+    assert_eq!(r.status, RpcStatus::Ok.to_wire(), "{:?}", r.error);
+    let via = meta::take_response_body(&mut r, 8).unwrap();
+    assert_eq!(via.as_slice(), direct.as_slice());
+}
+
+#[test]
+fn deny_each_refusal_class_reaches_the_lb_with_its_own_code_and_no_body() {
+    let rt = runtime();
+    let fx = fixture(ASSIGNED);
+    let h = host(fx, store(fx), &rt);
+    let check = |r: proto::ResponseEnvelope, status: RpcStatus, want: nv_stx_errors::ErrorCode| {
+        assert_eq!(r.status, status.to_wire(), "{r:?}");
+        assert_eq!(code(&r), Some(want.get()), "{r:?}");
+        assert!(r.body.is_none(), "a non-OK response carries no body");
+    };
+    // an unassigned lb node and a stale endpoint generation: 23 with AUZ_SERVICE_NOT_ASSIGNED (the lb sees AUZ_*)
+    check(
+        call(&h, envelope(4, lookup(7)), negotiated(), [0x4D; 16]),
+        RpcStatus::Failed,
+        auz::AUZ_SERVICE_NOT_ASSIGNED,
+    );
+    check(
+        call(&h, envelope(4, lookup(6)), negotiated(), ASSIGNED),
+        RpcStatus::Failed,
+        auz::AUZ_SERVICE_NOT_ASSIGNED,
+    );
+    // a guard key with no record: MD_GUARD_KEY_UNKNOWN, stale_generation, so 3 (the lb refreshes once)
+    check(
+        call(
+            &h,
+            envelope(
+                8,
+                policy_state(vec![PolicyGuardKey::BucketPolicy {
+                    bucket: BucketId::from_bytes([0x42; 16]).unwrap(),
+                }]),
+            ),
+            negotiated(),
+            ASSIGNED,
+        ),
+        RpcStatus::StaleGeneration,
+        md::MD_GUARD_KEY_UNKNOWN,
+    );
+    // an absent key on ResolveRead: authoritative absence, 13
+    check(
+        call(&h, envelope(1, resolve_absent()), negotiated(), ASSIGNED),
+        RpcStatus::NotFound,
+        nv_stx_errors::err::ERR_CONCEALED_NOT_FOUND,
+    );
+    // method 8 without bit 15 negotiated: 7, and the store was never read
+    let before = h.adapter().ports().store.snapshots();
+    let r = call(
+        &h,
+        envelope(8, policy_state(vec![PolicyGuardKey::TenantMirror])),
+        FeatureSet::EMPTY.with(Feature::CORE_V1),
+        ASSIGNED,
+    );
+    assert_eq!(r.status, RpcStatus::RequiredFeatureUnknown.to_wire());
+    assert_eq!(
+        h.adapter().ports().store.snapshots(),
+        before,
+        "no read before the feature check"
+    );
+    // a lost quorum: 12 with MD_QUORUM_UNAVAILABLE (fail closed, never a fallback)
+    let mut down = store(fx);
+    down.set_down(true);
+    let h = host(fx, down, &rt);
+    check(
+        call(&h, envelope(4, lookup(7)), negotiated(), ASSIGNED),
+        RpcStatus::AuthorityUnavailable,
+        md::MD_QUORUM_UNAVAILABLE,
+    );
+}
+
+/// `(svc chain, meta chain)` of node `node` under the bed's CA, the meta leaf in `meta_domain`.
+fn chains(
+    bed: &Bed,
+    svc_ca: &BedCa,
+    meta_ca: &BedCa,
+    meta_domain: &str,
+) -> (Vec<Vec<u8>>, Vec<Vec<u8>>) {
+    let node = [0x42; 16];
+    let svc = bed.leaf_with_uri(
+        svc_ca,
+        "storage",
+        BedUsage::Server,
+        &bed.identity_uri(TRUST_DOMAIN, node, "storage"),
+    );
+    let meta = bed.leaf_with_uri(
+        meta_ca,
+        "storage-meta",
+        BedUsage::Client,
+        &bed.identity_uri(meta_domain, node, "storage"),
+    );
+    (vec![svc.cert_der], vec![meta.cert_der])
+}
+
+#[test]
+fn c2_only_one_dev_domain_across_both_verified_leaves_starts_the_source() {
+    let bed = Bed::new();
+    let (s, _) = now();
+    let other = BedCa::new("meta-ca", s - 3600, s + 86_400).unwrap();
+    let svc_anchors = ServiceAnchors(vec![bed.ca.cert_der().to_vec()]);
+    let meta_anchors = MetaAnchors(vec![other.cert_der().to_vec()]);
+    let at = UnixTime::since_unix_epoch(Duration::from_secs(s));
+    let gate = |svc: &[Vec<u8>], meta: &[Vec<u8>]| {
+        verified_domain(svc, &svc_anchors, meta, &meta_anchors, at)
+    };
+    // PRESERVE: a dev service leaf and a dev meta-plane leaf of the same domain, each to its own plane's CA
+    let (svc, meta) = chains(&bed, &bed.ca, &other, TRUST_DOMAIN);
+    assert_eq!(gate(&svc, &meta).unwrap().as_str(), TRUST_DOMAIN);
+    // DENY: a prod meta-plane leaf, and a meta-plane leaf of another dev domain (both would pass with no meta leaf)
+    for domain in ["prod", "dev-other"] {
+        let (svc, meta) = chains(&bed, &bed.ca, &other, domain);
+        assert!(
+            matches!(gate(&svc, &meta), Err(HostRefused::Config(_))),
+            "{domain}"
+        );
+    }
+    // DENY: the bundles never cross: a meta leaf from the service CA, and a service leaf from the meta CA
+    let (svc, meta) = chains(&bed, &bed.ca, &bed.ca, TRUST_DOMAIN);
+    assert!(
+        matches!(gate(&svc, &meta), Err(HostRefused::Config(e)) if e.contains("metadata_cert_chain"))
+    );
+    let (svc, meta) = chains(&bed, &other, &other, TRUST_DOMAIN);
+    assert!(
+        matches!(gate(&svc, &meta), Err(HostRefused::Config(e)) if e.contains("service_cert_chain"))
+    );
+}
+
+/// A META-hosting acceptor on a scratch socket, from the bed storage identity, with the fixture host for an lb whose
+/// node `assigned` is in namespace A. `None` when this process's uid view refuses the private bed files (an unmapped
+/// user namespace), which the caller reports.
+struct Session {
+    dir: std::path::PathBuf,
+    rpc: std::path::PathBuf,
+    bed: Bed,
+    acceptor: Option<crate::acceptor::Acceptor>,
+    _rt: tokio::runtime::Runtime,
+}
+
+impl Drop for Session {
+    fn drop(&mut self) {
+        drop(self.acceptor.take());
+        let _ = std::fs::remove_dir_all(&self.dir);
+    }
+}
+
+fn session(tag: &str, assigned: [u8; 16]) -> Option<Session> {
+    let dir = std::path::PathBuf::from(format!("/tmp/nvs-mh-{}-{tag}", std::process::id()));
+    let _ = std::fs::remove_dir_all(&dir);
+    std::fs::create_dir_all(&dir).unwrap();
+    let bed = Bed::new();
+    let (identity, topology) = StorageFiles::valid(&bed).write(&dir);
+    let files: crate::config::IdentityFiles =
+        serde_json::from_value(identity["files"].clone()).unwrap();
+    let topology: crate::config::TopologyValues = serde_json::from_value(topology).unwrap();
+    let ident = match crate::acceptor::BedIdentity::load(&files) {
+        Ok(i) => i,
+        Err(e) => {
+            assert!(
+                unmapped(),
+                "the bed identity refuses in a mapped namespace: {e}"
+            );
+            eprintln!(
+                "{tag}: NO DATA: unmapped user namespace, the bed identity is refused by design"
+            );
+            let _ = std::fs::remove_dir_all(&dir);
+            return None;
+        }
+    };
+    let rt = runtime();
+    let fx = fixture(assigned);
+    let meta: Arc<dyn MetaServe> = Arc::new(host(fx, store(fx), &rt));
+    let rpc = dir.join("rpc.sock");
+    let ctx = crate::acceptor::ProcessCtx::new(ident, &rpc, topology, Some(meta)).unwrap();
+    let listener =
+        nv_stx_transport::local_ipc::seqpacket::SeqpacketListener::bind(&rpc, 0o660).unwrap();
+    let acceptor = crate::acceptor::Acceptor::spawn(Arc::new(listener), Arc::new(ctx)).unwrap();
+    Some(Session {
+        dir,
+        rpc,
+        bed,
+        acceptor: Some(acceptor),
+        _rt: rt,
+    })
+}
+
+/// The RESPONSE to one META REQUEST on stream 1 over a Ready session.
+fn ask(i: &Initiator, env: &proto::Envelope) -> proto::ResponseEnvelope {
+    i.request_with(1, env);
+    let f = i.conn.frame(Duration::from_secs(10));
+    assert_eq!(
+        f.header.frame_type(),
+        nv_stx_rpc::frame::FrameType::Response
+    );
+    proto::ResponseEnvelope::decode(f.body.as_slice()).unwrap()
+}
+
+#[test]
+fn a_meta_hosting_session_offers_bit_15_and_serves_the_decisions_lb_node() {
+    let lb_node = [0x4E; 16];
+    let Some(s) = session("serve", lb_node) else {
+        return;
+    };
+    // the lb's decision names node 0x4E; its HELLO instance id is another value, which storage must not use
+    let mut lb = Lb::with_leaf(&s.bed, s.bed.leaf("lb", BedUsage::Client), ROLE_LB);
+    let (decision, payload) = s
+        .bed
+        .decision(&lb.leaf.cert_der, ROLE_LB, |d| d.common.node_id = lb_node);
+    lb = Lb::from_parts(lb.leaf, decision, payload);
+    lb.storage_offers_bit15 = true;
+    lb.hello_instance = Some([0x77; 16]);
+    let i = Initiator::ready(&s.rpc, &lb, &s.bed);
+    // PRESERVE: method 4 answers the fixture key for the decision's node
+    let mut r = ask(&i, &envelope(4, lookup(7)));
+    assert_eq!(r.status, RpcStatus::Ok.to_wire(), "{:?}", r.error);
+    let bytes = meta::take_response_body(&mut r, 4).unwrap();
+    let ans = wire::decode_credential_answer(&bytes, &scope().namespace).unwrap();
+    assert_eq!(
+        ans.k_signing.expose(),
+        &*sigv4_signing_key(&secret(), DATE, REGION)
+    );
+    // PRESERVE: method 8, which needs bit 15 negotiated, is served on the same session
+    i.request_with(
+        3,
+        &envelope(8, policy_state(vec![PolicyGuardKey::TenantMirror])),
+    );
+    let f = i.conn.frame(Duration::from_secs(10));
+    let r = proto::ResponseEnvelope::decode(f.body.as_slice()).unwrap();
+    assert_eq!(r.status, RpcStatus::Ok.to_wire(), "{:?}", r.error);
+    // DENY: every other service is still METHOD_UNSUPPORTED
+    i.request(5);
+    let f = i.conn.frame(Duration::from_secs(10));
+    let r = proto::ResponseEnvelope::decode(f.body.as_slice()).unwrap();
+    assert_eq!(r.status, RpcStatus::MethodUnsupported.to_wire());
+}
+
+/// Q8 (plan "The spawned binary", bed half, in process: a spawned bed-config-source binary cannot build its host
+/// without a PD): an lb that REQUIRES bit 15 reaches Ready with a META-hosting storage and is served method 8. The
+/// DENY pair is `tests/storage_acceptor.rs` `a_required_feature_storage_lacks_is_status_7` (no host: status 7).
+#[test]
+fn preserve_an_lb_requiring_bit_15_reaches_ready_with_a_meta_host() {
+    let lb_node = [0x4E; 16];
+    let Some(s) = session("require15", lb_node) else {
+        return;
+    };
+    let mut lb = Lb::with_leaf(&s.bed, s.bed.leaf("lb", BedUsage::Client), ROLE_LB);
+    let (decision, payload) = s
+        .bed
+        .decision(&lb.leaf.cert_der, ROLE_LB, |d| d.common.node_id = lb_node);
+    lb = Lb::from_parts(lb.leaf, decision, payload);
+    lb.storage_offers_bit15 = true;
+    lb.features_required = FeatureSet::EMPTY
+        .with(Feature::CORE_V1)
+        .with(Feature::META_POLICY_STATE);
+    let i = Initiator::ready(&s.rpc, &lb, &s.bed);
+    let r = ask(
+        &i,
+        &envelope(8, policy_state(vec![PolicyGuardKey::TenantMirror])),
+    );
+    assert_eq!(r.status, RpcStatus::Ok.to_wire(), "{:?}", r.error);
+    assert!(r.body.is_some());
+}
+
+#[test]
+fn deny_a_hello_instance_naming_the_assigned_node_never_stands_in_for_the_decision() {
+    let assigned = [0x4E; 16];
+    let Some(s) = session("hello-node", assigned) else {
+        return;
+    };
+    // the decision names an unassigned node; the HELLO instance id carries the assigned node's bytes
+    let mut lb = Lb::with_leaf(&s.bed, s.bed.leaf("lb", BedUsage::Client), ROLE_LB);
+    let (decision, payload) = s.bed.decision(&lb.leaf.cert_der, ROLE_LB, |d| {
+        d.common.node_id = [0x4F; 16]
+    });
+    lb = Lb::from_parts(lb.leaf, decision, payload);
+    lb.storage_offers_bit15 = true;
+    lb.hello_instance = Some(assigned);
+    let i = Initiator::ready(&s.rpc, &lb, &s.bed);
+    let r = ask(&i, &envelope(4, lookup(7)));
+    assert_eq!(r.status, RpcStatus::Failed.to_wire());
+    assert_eq!(code(&r), Some(auz::AUZ_SERVICE_NOT_ASSIGNED.get()));
+    assert!(r.body.is_none());
+}
