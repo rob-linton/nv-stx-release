@@ -636,10 +636,11 @@ Two limits stay open. (1) The seal closes the class for safe code only: in an un
 produce a `&MintToken` without naming it (`&*NonNull::dangling().as_ptr()`, `mem::zeroed`), which only the unsafe
 allowlist (`check-unsafe`) and the INV-WS-40 call-site scan on `generate(` confine, the same limit as the 0.46
 constructor seal below. (2) It seals `generate`, not `TypedId::from_bytes`, which every decoder needs and which stays
-public: `nv-stx-identity::node::activate` draws the `NodeId` bytes (wrapped by nv-stx-agent), and nv-stx-lb's and
-nv-stx-storage's acceptors each draw an `InstanceId`, from their own CSPRNG through it. These draws are a recorded
-gap (SEAM-02 0.32 §3.13), not a grant: `NodeId` is in the D4 item's scope below, and `InstanceId` moves to the kernel
-funnel as a D4 follow-up.
+public. Three product draws make fresh IDs through it from their own CSPRNG: `NodeId` in
+`crates/nv-stx-identity/src/node.rs` (`activate`, wrapped by nv-stx-agent), and `InstanceId` in
+`services/nv-stx-lb/src/session.rs` and `services/nv-stx-storage/src/acceptor.rs`. These draws are a recorded gap
+(SEAM-02 0.32 §3.13), not a grant. Owed: SEAM-01 0.67 (D4) routes these draws through the kernel funnel; if D4's plan
+finds `InstanceId` should be exempt, that plan says why (XO, 5 November 2026).
 `mint-ids` is the kernel's alone: a non-kernel package cannot name the token, so a grant would buy nothing. A service
 that must issue its own kinds needs its own seal (OD-WS-23); host-issued kinds the kernel can draw for a linked service
 go through `ids::mint` with an `issued_by!` row (the D4 item: at least `NodeId` 0x0010, `OperationId` 0x0017 and
