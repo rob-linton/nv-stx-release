@@ -1,5 +1,5 @@
 x-nv-stx-seam: SEAM-07
-x-nv-stx-seam-version: 0.3
+x-nv-stx-seam-version: 0.4
 ; The two lines above are the schema header that `cargo xtask check-schemas` reads; they are not CDDL rules.
 ;
 ; SEAM-07 §3.9.1 NormalizedOperation wire form v1 (0.3; D36 D5): the bytes SEAM-08 `Dispatch.op` carries from nv-stx-lb

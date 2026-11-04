@@ -3,7 +3,7 @@
 | Field | Value |
 |---|---|
 | Seam ID / slug / code | SEAM-07 / s3-api / S3 |
-| Version | 0.3 (draft for M0 freeze) |
+| Version | 0.4 (draft for M0 freeze) |
 | Status | Draft: [ARCH] items are architecture decisions; [PROPOSED] items need M0 review |
 | Date | 31 October 2026 |
 | Guarding skill | `.claude/skills/nv-stx-seam-s3-api/SKILL.md` |
@@ -928,7 +928,8 @@ SEAM-18's `schemas/telemetry/metrics.v1.yaml` with `owner_seam = SEAM-07` (SEAM-
 | `Expect: 100-continue` | bodies | §3.4 |
 | `X-Forwarded-*`, `Forwarded` | any | Ignored for authority [ARCH] (MVP §6 L448) |
 
-Response headers emitted [PROPOSED]: `x-amz-request-id`, `x-amz-id-2`, `ETag`, `Last-Modified`,
+Response headers emitted [PROPOSED]: `x-amz-request-id`, `x-amz-id-2` (once the SEAM-13 member secret exists, §3.22),
+`ETag`, `Last-Modified`,
 `Content-Length`, `Content-Range`, `Accept-Ranges: bytes`, `x-amz-version-id`, `x-amz-delete-marker`,
 `x-amz-checksum-*` (when requested), `x-amz-object-lock-mode`, `x-amz-object-lock-retain-until-date`,
 `x-amz-object-lock-legal-hold` (when the caller may read them), `x-amz-mp-parts-count`,
@@ -1234,7 +1235,7 @@ This seam's rules [PROPOSED]:
 | Error document | `<?xml version="1.0" encoding="UTF-8"?><Error><Code/><Message/><Resource/><RequestId/><HostId/></Error>` plus operation-specific fields (e.g. `Key`, `VersionId`, `UploadId`) only for the caller's own namespace | [PROPOSED] |
 | HEAD errors | Status only, no body | [PROPOSED] |
 | `x-amz-request-id` | The canonical SEAM-02 text form of the request's `RequestId` (kind 0x0016: `rq_` + 26 lowercase Crockford base32 characters, 29 characters; SEAM-02 §3.2), whose 16 bytes are the TEL root trace ID (SEAM-18 §3.13); the same spelling as the log `req` field and the XML `<RequestId>`; present on every response including errors | [PROPOSED]; [ARCH] request IDs (MVP §7 L508) |
-| `x-amz-id-2` | base64 of HMAC-SHA256(member secret, request_id) truncated to 24 bytes; lets support correlate the member without revealing node names | [PROPOSED] |
+| `x-amz-id-2` | base64 of HMAC-SHA256(member secret, request_id) truncated to 24 bytes; lets support correlate the member without revealing node names. Emitted once the SEAM-13 member secret exists; until then absent (0.4). While it is absent, no response carries `x-amz-id-2` and the XML `<HostId/>` of a non-HEAD error body is empty, and `x-amz-request-id` and `<RequestId>` are still always present. Neither `x-amz-id-2` nor `HostId` is ever derived from a substitute for the member secret: not the request ID alone, not a node name, not a hard-coded key | [PROPOSED] |
 | `Message` | Fixed per code plus safe detail; never contains foreign names, internal IDs, node names, paths or secrets | [ARCH] no disclosure (MVP §18 test 2 L1298); [PROPOSED] text |
 | `Resource` | The request path as sent by this caller | [PROPOSED] |
 | nv-stx detail | `x-nv-stx-error-code` response header (shared name with SEAM-06 OD-LK-02) and, in XML error bodies, an optional `<NvStxDetail>` element, both carrying a registered `ErrorCode` name (SEAM-20 §3.4, for example `TR_PATH_UNAVAILABLE` or `S3_LIST_SCAN_BUDGET_EXHAUSTED`), never free-form text, only when the manifest lists that code | [PROPOSED] (OD-S3-02) |
@@ -1764,6 +1765,12 @@ offline unit work is supplementary [ARCH] (MVP §23 L1720; PDE §7 L141).
 | **M2** | Full Object Lock conformance against the Cloudian matrix; direct cuObject/NIXL qualification; multi-descriptor and cross-namespace RDMA tests; direct-worker completion and failure tests (MVP §21 L1572); multipart/COPY/direct-path parity, all-required-receipts, stale-policy and cancellation correctness (MKT §16 L730); CP-001..CP-004 complete; compatibility qualification (API-B08 M2) | Functional regression subsets | Multi-card RDMA fabric, qualified cuObject clients |
 | **M3** | Supported compatibility manifest and runbooks published; 8-64 nodes; rack ingress scale-out; rolling upgrades with mixed members (token and manifest compatibility); Rubin clients over S3/cuObject/NIXL (MVP §19 L1370); sustained performance | BF3 development results reported separately | 8-64 BF4 nodes, multiple racks, Rubin clients |
 
+Stage note (0.4) [PROPOSED]: `x-amz-id-2` and a non-empty `HostId` (§3.22) start at the stage in which SEAM-13 defines
+the member secret that keys them. Until then every response, from the first DEV-0 response on (the WP-D0-16 bed
+nv-stx-lb's not-ready `503` included), carries `x-amz-request-id` and `<RequestId>` with the same minted `RequestId`
+text, no `x-amz-id-2` and an empty `<HostId/>`. Clients and conformance tests must not require `x-amz-id-2` before
+that stage.
+
 ## 10 Conformance tests
 
 | ID | What | Level |
@@ -2094,3 +2101,4 @@ A change to this seam updates, in the same change set (see router skill `nv-stx-
 | 0.1 | 1 November 2026 | D25-D29 sweep (lane nv-stx, doc owner): `libcuobjserver` qualification and the §9 fsp01 description name the D26 pin (DOCA 3.5.0098, Ubuntu 24.04.4); the §9 DEV-1 flood note follows D25 (`card-guard` heartbeat, throttle-signal pull-back); version unchanged (editorial, no contract change) |
 | 0.2 | 2 November 2026 | WP-D0-16 P1b (lane nv-stx8, held for review; reviewer nv-stx, SEAM-20 owner). Three new S3-domain codes ruled by the SEAM-20 owner: §3.23 ordinal 33 `S3_PAYLOAD_MODE_NOT_IMPLEMENTED` and 34 `S3_PRESIGNED_NOT_IMPLEMENTED` (`unsupported_feature`, `501 NotImplemented`: the trailer modes and presigned authentication before DEV-1, refused before any lookup, §3.6.1), and 35 `S3_AUTHORITY_HEADER_UNSIGNED` (`invalid_argument`, `400 InvalidRequest`), all non-retryable. INV-S3-25 is widened from the writer-lock token ([ARCH] unchanged) to every `x-nv-stx-*` request header [PROPOSED]: an unsigned one refuses the request at Authorization parse time with code 35, before any credential lookup (the `x-nv-stx-processing-state` row of §3.10 says so too). New CT-S3-47 (both halves, plus the code and status pins read from this section and the fragment). `schemas/errors/s3.v1.toml` is created (domain `0x07`, ordinals 1-30 and 32-35, ordinal 31 `reserved`, kinds as §3.23, retry and effect each kind's default); it carries no per-code `s3` field yet because the SEAM-20 generator refuses one until §3.20's table is registered, so this section's `s3` column stays the source (note under the §3.23 table). `crates/nv-stx-s3` `SEAM_VERSION` 0.2; CP-021's `SigV4Error` renders 33, 34 and 35 |
 | 0.3 | 3 November 2026 | D36 D5 (lane nv-stx7, routed by the XO on 3 November 2026; consumer nv-stx8's `Dispatch.op`, SEAM-08 0.5 §3.28). **§3.9.1, the `NormalizedOperation` wire form v1:** a `nvstx-dcbor-v1` map keyed by the §3.9 tags, ≤ 16,384 bytes, tag 14 never encoded, covering the S2b-2 subset: PutObject single shot and GetObject with one range. The decoder fails closed and the encoder holds the same rules. The key is byte-exact. Evidence is not authority. An unknown key is refused, so new tags are sent only behind a SEAM-08 feature bit or a required capability (§5 "new optional fields use new tags" made precise). One encoding per operation: an empty optional array is absent, never present and empty (nv-stx8's consumer review). New code `nv_stx_s3::{op, wire}`, with the edge `nv-stx-s3` → `nv-stx-dcbor` (L2 → L1). **Added:** CT-S3-48 (oracle `tools/fixture-ref/s3_operation_ref.py`), `schemas/s3/normalized-operation.v1.cddl`. No INV, OD, error code, operation ID or [ARCH] statement changed |
+| 0.4 | 4 November 2026 | WP-D0-16 P5-3d-0 (lane nv-stx8; accepted by nv-stx as the SEAM-07 owner; XO's revised ruling of 4 November 2026 that the bed nv-stx-lb's not-ready `503` carries a real minted `RequestId`). **§3.22 `x-amz-id-2` row:** the header is emitted once the SEAM-13 member secret exists and is absent until then; while absent, the XML `<HostId/>` of a non-HEAD error body is empty, `x-amz-request-id` and `<RequestId>` stay present on every response (INV-S3-40 unchanged), and neither value is ever derived from a substitute (the request ID alone, a node name, a hard-coded key). §3.10's emitted-header list points at that condition, and §9 gains a stage note. Narrow and [PROPOSED]; no INV, CT, OD, error code, operation ID, schema shape or [ARCH] statement changed (SEAM-13 is named as the future owner of the member secret, with no change to it) |

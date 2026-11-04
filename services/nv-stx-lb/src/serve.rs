@@ -345,7 +345,10 @@ pub(crate) async fn run(
                         let acceptor = acceptor.clone();
                         let gate = Arc::clone(&gate);
                         tasks.spawn(async move {
-                            respond::connection(tcp, acceptor, gate, limits, permit).await.log();
+                            let entropy = respond::Entropy::new();
+                            respond::connection(tcp, acceptor, gate, limits, permit, entropy)
+                                .await
+                                .log();
                         });
                     }
                     Err(r) => {

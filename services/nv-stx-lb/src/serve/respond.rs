@@ -7,11 +7,17 @@
 //! (§3.22) for the §3.23 `ServiceUnavailable` row, availability kind `not_ready`, from SEAM-19's registered
 //! `DEP_NOT_READY`. After it: `close_notify`, the TCP FIN, then a bounded drain of what the client still sends, so an
 //! unread request body never turns the close into a reset that destroys the response (plan §4 L4).
+//!
+//! Each 503 carries a fresh `RequestId`, minted by the lb kernel (`nv_stx_kernel::ids::mint`, SEAM-01 0.53) from the
+//! lb's own CSPRNG ([`Entropy`]): the `x-amz-request-id` header and the body's `<RequestId>` hold the same canonical
+//! `rq_` text. No `x-amz-id-2` and an empty `<HostId/>` until the SEAM-13 member secret exists (SEAM-07 0.4 §3.22).
 
 use std::sync::Arc;
 
+use aws_lc_rs::rand::{SecureRandom as _, SystemRandom};
 use nv_stx_errors::{ErrorCode, adm, dep, net as net_codes, registry};
-use nv_stx_types::id::RequestId;
+use nv_stx_types::DomainError;
+use nv_stx_types::id::{IdEntropy, RequestId, RequestKind};
 use tokio::io::{AsyncRead, AsyncReadExt as _, AsyncWriteExt as _};
 use tokio::net::TcpStream;
 use tokio_rustls::TlsAcceptor;
@@ -99,27 +105,41 @@ fn xml_text(s: &str) -> String {
     out
 }
 
+/// The entropy the lb draws its `RequestId`s from: aws-lc-rs's CSPRNG, never zero and never deterministic (SEAM-02
+/// INV-DM-24). One per connection; `SystemRandom` holds no state of its own.
+pub(crate) struct Entropy(SystemRandom);
+
+impl Entropy {
+    pub(crate) fn new() -> Entropy {
+        Entropy(SystemRandom::new())
+    }
+}
+
+impl IdEntropy for Entropy {
+    fn fill(&mut self, out: &mut [u8; 16]) -> Result<(), DomainError> {
+        // an unavailable CSPRNG yields no id: `InvalidId` is the DM code for "no valid id could be drawn" (SEAM-20
+        // §3.6 `DM_INVALID_ID`), and the caller answers nothing rather than a substitute id
+        self.0.fill(out).map_err(|_| DomainError::InvalidId)
+    }
+}
+
 /// The SEAM-07 §3.22 error document of the not-ready 503 (L1234): code, the registered message, the request id. The
-/// not-ready path parses no request target and has no member secret, so `Resource` and `HostId` are empty (plan §3
-/// SEAM-07 (2)).
-pub(crate) fn error_document(request_id: Option<&RequestId>) -> String {
+/// not-ready path parses no request target, so `Resource` is empty (plan §3 SEAM-07 (2)); `HostId` is empty until the
+/// SEAM-13 member secret exists (§3.22, 0.4).
+pub(crate) fn error_document(request_id: &RequestId) -> String {
     let message = registry::lookup(NOT_READY).map_or("", |e| e.message());
-    let request_id = request_id.map_or_else(
-        || "<RequestId/>".to_owned(),
-        |r| format!("<RequestId>{r}</RequestId>"),
-    );
     format!(
-        "<?xml version=\"1.0\" encoding=\"UTF-8\"?><Error><Code>{S3_CODE}</Code><Message>{}</Message><Resource/>{request_id}<HostId/></Error>",
+        "<?xml version=\"1.0\" encoding=\"UTF-8\"?><Error><Code>{S3_CODE}</Code><Message>{}</Message><Resource/><RequestId>{request_id}</RequestId><HostId/></Error>",
         xml_text(message)
     )
 }
 
 /// The whole not-ready response: the status line, headers and (except for HEAD) the error document.
-pub(crate) fn render(head_only: bool, request_id: Option<&RequestId>) -> Vec<u8> {
-    // SEAM-07 INV-S3-40: not met until SEAM-01 0.53 grants nv-stx-lb the kernel's RequestId minter (`nv-stx-kernel::ids`,
-    // behind the kernel feature `object`; plan §3 SEAM-01; XO-accepted interim for READY's not-ready 503 only): until
-    // then this 503 carries no `x-amz-request-id` and an empty `<RequestId/>`, never a fabricated id (SEAM-02 INV-DM-32)
-    let id_header = request_id.map_or_else(String::new, |r| format!("x-amz-request-id: {r}\r\n"));
+pub(crate) fn render(head_only: bool, request_id: &RequestId) -> Vec<u8> {
+    // SEAM-07 INV-S3-40: every response carries `x-amz-request-id`, the minted RequestId's canonical `rq_` text, the
+    // same text as the body's <RequestId> (SEAM-20 INV-ERR-04); §3.22 (0.4): no `x-amz-id-2` and an empty <HostId/>
+    // until the SEAM-13 member secret exists, never a value derived from a substitute for it
+    let id_header = format!("x-amz-request-id: {request_id}\r\n");
     // SEAM-07 INV-S3-22: an explicit 503 ServiceUnavailable, never a silent success or an empty answer
     if head_only {
         return format!("{STATUS_LINE}\r\n{id_header}Connection: close\r\n\r\n").into_bytes();
@@ -145,6 +165,8 @@ pub(crate) enum Outcome {
     HeadTimeout,
     /// The client closed (or the transport failed) before a head.
     NoRequest,
+    /// No `RequestId` could be minted (the CSPRNG failed): closed with no response, never a fixed or substitute id.
+    RequestIdUnavailable(DomainError),
     /// The 503 could not be written within the response deadline.
     WriteFailed,
     /// The 503 was sent and the connection closed.
@@ -153,6 +175,8 @@ pub(crate) enum Outcome {
         head_only: bool,
         /// The head reached [`HEAD_MAX`] without its end.
         capped: bool,
+        /// The id the response carried.
+        request_id: RequestId,
     },
 }
 
@@ -167,6 +191,7 @@ impl Outcome {
             Outcome::HandshakeFailed => "handshake_failed",
             Outcome::HeadTimeout => "head_timeout",
             Outcome::NoRequest => "no_request",
+            Outcome::RequestIdUnavailable(_) => "request_id_unavailable",
             Outcome::WriteFailed => "write_failed",
             Outcome::Answered { .. } => "answered_not_ready",
         }
@@ -179,6 +204,7 @@ impl Outcome {
             Outcome::Refused(_) => Some(adm::ADM_PREAUTH_BUDGET),
             Outcome::HandshakeTimeout => Some(net_codes::NET_TLS_HANDSHAKE_TIMEOUT),
             Outcome::Answered { .. } => Some(NOT_READY),
+            Outcome::RequestIdUnavailable(e) => Some(e.code()),
             Outcome::HandshakeFailed
             | Outcome::HeadTimeout
             | Outcome::NoRequest
@@ -186,18 +212,38 @@ impl Outcome {
         }
     }
 
-    /// Logs the outcome at debug (SEAM-18 fields): never the peer address, the SNI or a request byte.
+    /// Logs the outcome (SEAM-18 fields): never the peer address, the SNI or a request byte. An answered connection
+    /// names its `req` (the `rq_` text its header carried); a failed mint is an error, every other outcome debug.
     pub(crate) fn log(self) {
         let code = self.code();
-        tracing::debug!(
-            listener = LB_S3_NAME,
-            outcome = self.name(),
-            err.code = code.and_then(ErrorCode::name),
-            err.kind = code
-                .and_then(registry::lookup)
-                .map(|e| e.kind().public_code()),
-            "lb.s3 connection"
-        );
+        let err_code = code.and_then(ErrorCode::name);
+        let err_kind = code
+            .and_then(registry::lookup)
+            .map(|e| e.kind().public_code());
+        match self {
+            Outcome::Answered { request_id, .. } => tracing::debug!(
+                listener = LB_S3_NAME,
+                outcome = self.name(),
+                req = %request_id,
+                err.code = err_code,
+                err.kind = err_kind,
+                "lb.s3 connection"
+            ),
+            Outcome::RequestIdUnavailable(_) => tracing::error!(
+                listener = LB_S3_NAME,
+                outcome = self.name(),
+                err.code = err_code,
+                err.kind = err_kind,
+                "lb.s3 connection closed without a response: no RequestId could be minted"
+            ),
+            _ => tracing::debug!(
+                listener = LB_S3_NAME,
+                outcome = self.name(),
+                err.code = err_code,
+                err.kind = err_kind,
+                "lb.s3 connection"
+            ),
+        }
     }
 }
 
@@ -216,14 +262,15 @@ async fn drain(mut tcp: TcpStream, limits: Limits) {
     .await;
 }
 
-/// One connection: the gate's handshake permit, TLS, the head, the 503, the close. `permit` holds the connection's
-/// place in the gate until the end.
-pub(crate) async fn connection(
+/// One connection: the gate's handshake permit, TLS, the head, the 503 with a freshly minted `RequestId` drawn from
+/// `entropy`, the close. `permit` holds the connection's place in the gate until the end.
+pub(crate) async fn connection<E: IdEntropy>(
     tcp: TcpStream,
     acceptor: TlsAcceptor,
     gate: Arc<Gate>,
     limits: Limits,
     permit: ConnPermit,
+    mut entropy: E,
 ) -> Outcome {
     let _permit = permit;
     // SEAM-12 INV-NET-18: interim lb-local deadlines (SEAM-07 §3.3): the handshake within 10 s of accept, the wait for
@@ -268,7 +315,17 @@ pub(crate) async fn connection(
             return Outcome::HeadTimeout;
         }
     };
-    let response = render(head_only, None);
+    // one RequestId per response, from the lb kernel's minter (SEAM-01 0.53 `[mint.kernel-kinds]` "nv-stx-lb" 0x0016)
+    let request_id =
+        match nv_stx_kernel::ids::mint::<nv_stx_kernel::ids::Lb, RequestKind>(&mut entropy) {
+            Ok(id) => id,
+            Err(e) => {
+                // SEAM-02 INV-DM-24: no fixed or derived id when the mint fails: the connection closes unanswered
+                let _ = tokio::time::timeout(limits.respond, tls.shutdown()).await;
+                return Outcome::RequestIdUnavailable(e);
+            }
+        };
+    let response = render(head_only, &request_id);
     let sent = tokio::time::timeout(limits.respond, async {
         tls.write_all(&response).await?;
         // close_notify, then the TCP FIN (tokio-rustls shuts the write side after flushing the alert)
@@ -280,5 +337,9 @@ pub(crate) async fn connection(
     }
     let (tcp, _) = tls.into_inner();
     drain(tcp, limits).await;
-    Outcome::Answered { head_only, capped }
+    Outcome::Answered {
+        head_only,
+        capped,
+        request_id,
+    }
 }

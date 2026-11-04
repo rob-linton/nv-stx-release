@@ -21,7 +21,8 @@ use nv_stx_errors::{ErrorKind, dep, registry};
 use nv_stx_net::plane::{IfName, ListenerOverride, NetworkPlane, PlaneBinding};
 use nv_stx_net::registry::{ListenerTransport, PreAuthClass};
 use nv_stx_net::tls::{CertResolver, ServerIdentity, TlsPolicyId, server_config};
-use nv_stx_types::id::NodeId;
+use nv_stx_types::DomainError;
+use nv_stx_types::id::{IdEntropy, NodeId, RequestId};
 use rustls::pki_types::{CertificateDer, PrivateKeyDer, ServerName};
 use rustls::sign::CertifiedKey;
 use tokio::io::{AsyncReadExt as _, AsyncWriteExt as _};
@@ -30,8 +31,8 @@ use tokio_rustls::{TlsAcceptor, TlsConnector};
 
 use super::gate::{Gate, Limits, Refusal, SourceKey};
 use super::respond::{
-    HEAD_MAX, HEADER_BLOCK_MAX, Outcome, REQUEST_LINE_MAX, S3_CODE, STATUS_LINE, connection,
-    error_document, render,
+    Entropy, HEAD_MAX, HEADER_BLOCK_MAX, Outcome, REQUEST_LINE_MAX, S3_CODE, STATUS_LINE,
+    connection, error_document, render,
 };
 use super::*;
 use crate::admission::fixtures::{self, MemStore};
@@ -120,10 +121,20 @@ fn connector(issuer: &CertificateDer<'static>) -> TlsConnector {
     TlsConnector::from(Arc::new(c))
 }
 
-/// Serves one connection with `connection` under `limits`; returns the address and the outcome's handle.
+/// Serves one connection with `connection` under `limits`, drawing ids from the lb's own [`Entropy`]; returns the
+/// address and the outcome's handle.
 async fn serve_one(
     limits: Limits,
     acceptor: TlsAcceptor,
+) -> (SocketAddr, tokio::task::JoinHandle<(Outcome, Duration)>) {
+    serve_one_with(limits, acceptor, Entropy::new()).await
+}
+
+/// [`serve_one`] with the given entropy source.
+async fn serve_one_with<E: IdEntropy + Send + 'static>(
+    limits: Limits,
+    acceptor: TlsAcceptor,
+    entropy: E,
 ) -> (SocketAddr, tokio::task::JoinHandle<(Outcome, Duration)>) {
     let l = TcpListener::bind((Ipv4Addr::LOCALHOST, 0))
         .await
@@ -134,10 +145,68 @@ async fn serve_one(
         let gate = Gate::new(limits);
         let permit = gate.admit(peer.ip()).expect("admitted");
         let t = Instant::now();
-        let o = connection(tcp, acceptor, gate, limits, permit).await;
+        let o = connection(tcp, acceptor, gate, limits, permit, entropy).await;
         (o, t.elapsed())
     });
     (addr, h)
+}
+
+/// A source that fails, as an unavailable CSPRNG would.
+struct Broken;
+impl IdEntropy for Broken {
+    fn fill(&mut self, _: &mut [u8; 16]) -> Result<(), DomainError> {
+        Err(DomainError::InvalidId)
+    }
+}
+
+/// A source that returns only zeros, which is never an id (SEAM-02 INV-DM-24).
+struct Zeros;
+impl IdEntropy for Zeros {
+    fn fill(&mut self, out: &mut [u8; 16]) -> Result<(), DomainError> {
+        *out = [0; 16];
+        Ok(())
+    }
+}
+
+/// A fresh id from the lb's own minter, as `connection` draws it.
+fn mint() -> RequestId {
+    nv_stx_kernel::ids::mint::<nv_stx_kernel::ids::Lb, nv_stx_types::id::RequestKind>(
+        &mut Entropy::new(),
+    )
+    .expect("harness: a RequestId")
+}
+
+/// The request id a 503 carries, checked against SEAM-07 INV-S3-40 and §3.22 (0.4) on its bytes alone: exactly one
+/// `x-amz-request-id` header whose text parses back as a SEAM-02 `RequestId` in its canonical `rq_` spelling; no
+/// `x-amz-id-2`; and, with a body, exactly one `<RequestId>` holding the same text and an empty `<HostId/>`.
+fn assert_minted(response: &[u8]) -> RequestId {
+    let text = String::from_utf8(response.to_vec()).expect("ascii");
+    let (head, body) = text.split_once("\r\n\r\n").expect("a head");
+    let values: Vec<&str> = head
+        .lines()
+        .filter_map(|l| l.split_once(": "))
+        .filter(|(n, _)| n.eq_ignore_ascii_case("x-amz-request-id"))
+        .map(|(_, v)| v)
+        .collect();
+    assert_eq!(values.len(), 1, "one x-amz-request-id header: {head}");
+    let header = values[0];
+    let id: RequestId = header.parse().expect("the header parses as a RequestId");
+    assert!(header.starts_with("rq_") && header.len() == 29, "{header}");
+    assert_eq!(id.to_string(), header, "the canonical spelling");
+    assert!(
+        !head.to_ascii_lowercase().contains("x-amz-id-2"),
+        "no x-amz-id-2 until the member secret exists: {head}"
+    );
+    if !body.is_empty() {
+        assert_eq!(body.matches("<RequestId").count(), 1, "{body}");
+        assert!(
+            body.contains(&format!("<RequestId>{header}</RequestId>")),
+            "<RequestId> equals the header: {body}"
+        );
+        assert_eq!(body.matches("<HostId").count(), 1, "{body}");
+        assert!(body.contains("<HostId/>"), "an empty HostId: {body}");
+    }
+    id
 }
 
 fn short(handshake_ms: u64, head_ms: u64) -> Limits {
@@ -193,66 +262,108 @@ fn the_503_follows_the_seam_07_row_and_the_registry() {
     // Oracle 2: SEAM-20's registry classifies the code the lb answers with as kind not_ready.
     let e = registry::lookup(dep::DEP_NOT_READY).expect("DEP_NOT_READY is registered");
     assert_eq!(e.kind(), ErrorKind::NotReady);
-    // The document is §3.22's template, with the registered message.
-    let doc = error_document(None);
+    // The document is §3.22's template, with the registered message and the response's own id.
+    let id = mint();
+    let doc = error_document(&id);
     assert_eq!(
         doc,
         format!(
-            "<?xml version=\"1.0\" encoding=\"UTF-8\"?><Error><Code>ServiceUnavailable</Code><Message>{}</Message><Resource/><RequestId/><HostId/></Error>",
+            "<?xml version=\"1.0\" encoding=\"UTF-8\"?><Error><Code>ServiceUnavailable</Code><Message>{}</Message><Resource/><RequestId>{id}</RequestId><HostId/></Error>",
             e.message()
         )
     );
-    let get = String::from_utf8(render(false, None)).expect("ascii");
+    let get = String::from_utf8(render(false, &id)).expect("ascii");
     assert_eq!(
         get,
         format!(
-            "HTTP/1.1 503 Service Unavailable\r\nContent-Type: application/xml\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{doc}",
+            "HTTP/1.1 503 Service Unavailable\r\nContent-Type: application/xml\r\nContent-Length: {}\r\nx-amz-request-id: {id}\r\nConnection: close\r\n\r\n{doc}",
             doc.len()
         )
     );
-    // HEAD: SEAM-07 §3.22, status only, no body.
+    // HEAD: SEAM-07 §3.22, status only, no body; the id still (INV-S3-40: every response).
     assert_eq!(
-        render(true, None),
-        b"HTTP/1.1 503 Service Unavailable\r\nConnection: close\r\n\r\n"
+        render(true, &id),
+        format!("HTTP/1.1 503 Service Unavailable\r\nx-amz-request-id: {id}\r\nConnection: close\r\n\r\n")
+            .into_bytes()
     );
 }
 
-/// The XO-accepted interim (SEAM-07 INV-S3-40 not met until SEAM-01 0.53), pinned exactly: the not-ready 503 carries
-/// no `x-amz-request-id` header and exactly an empty `<RequestId/>`, for GET and HEAD alike, so no made-up id can slip
-/// in. Checked on the bytes the connection actually sends as well as on `render` (and on the real binary's 503 in
-/// `tests/lb_ready.rs`).
-fn assert_no_request_id(response: &[u8]) {
-    let text = String::from_utf8(response.to_vec()).expect("ascii");
-    let (head, body) = text.split_once("\r\n\r\n").expect("a head");
-    assert!(
-        !head.to_ascii_lowercase().contains("x-amz-request-id"),
-        "no x-amz-request-id header: {head}"
-    );
-    if !body.is_empty() {
-        assert_eq!(body.matches("<RequestId").count(), 1, "{body}");
-        assert!(body.contains("<RequestId/>"), "an empty RequestId: {body}");
-        assert!(!body.contains("rq_"), "no request id text: {body}");
-    }
-}
-
+/// SEAM-07 INV-S3-40 and §3.22 (0.4), on `render` and on the bytes real connections send: one minted id per response,
+/// in the header and (GET) in `<RequestId>`, parsing back as a `RequestId`; two responses, two ids; no `x-amz-id-2`
+/// and an empty `<HostId/>`. The §3.22 row itself is the second oracle: it must say `x-amz-id-2` is absent until the
+/// member secret exists, or this test's "no x-amz-id-2" would be pinning a contract that is not written.
 #[test]
-fn the_not_ready_503_carries_no_request_id() {
-    assert_no_request_id(&render(false, None));
-    assert_no_request_id(&render(true, None));
+fn every_503_carries_its_own_minted_request_id() {
+    let r = row(&seam07(), "`x-amz-id-2`");
+    assert!(
+        r[1].contains("Emitted once the SEAM-13 member secret exists; until then absent"),
+        "{r:?}"
+    );
+    assert!(
+        r[1].contains("`<HostId/>`") && r[1].contains("is empty"),
+        "{r:?}"
+    );
+    let (a, b) = (mint(), mint());
+    assert_ne!(a, b, "two mints, two ids");
+    assert_eq!(assert_minted(&render(false, &a)), a);
+    assert_eq!(assert_minted(&render(true, &a)), a);
     rt().block_on(async {
-        let (acc, issuer) = acceptor();
-        let (addr, server) = serve_one(Limits::s3(), acc).await;
-        let tcp = TcpStream::connect(addr).await.expect("connect");
-        let mut c = connector(&issuer).connect(name(), tcp).await.expect("tls");
-        c.write_all(b"GET /bucket/key HTTP/1.1\r\nHost: lb.bed.invalid\r\n\r\n")
-            .await
-            .expect("request");
-        let mut got = Vec::new();
-        c.read_to_end(&mut got).await.expect("clean close");
-        assert!(got.starts_with(b"HTTP/1.1 503 "));
-        assert_no_request_id(&got);
-        let _ = server.await;
+        let mut seen = Vec::new();
+        for request in [
+            &b"GET /bucket/key HTTP/1.1\r\nHost: lb.bed.invalid\r\n\r\n"[..],
+            b"GET /bucket/key HTTP/1.1\r\nHost: lb.bed.invalid\r\n\r\n",
+            b"HEAD /bucket/key HTTP/1.1\r\nHost: lb.bed.invalid\r\n\r\n",
+        ] {
+            let (acc, issuer) = acceptor();
+            let (addr, server) = serve_one(Limits::s3(), acc).await;
+            let tcp = TcpStream::connect(addr).await.expect("connect");
+            let mut c = connector(&issuer).connect(name(), tcp).await.expect("tls");
+            c.write_all(request).await.expect("request");
+            let mut got = Vec::new();
+            c.read_to_end(&mut got).await.expect("clean close");
+            assert!(got.starts_with(b"HTTP/1.1 503 "));
+            let id = assert_minted(&got);
+            // the id the server logged is the one it sent
+            let Outcome::Answered { request_id, .. } = server.await.expect("server").0 else {
+                panic!("answered")
+            };
+            assert_eq!(request_id, id);
+            seen.push(id);
+        }
+        assert_ne!(seen[0], seen[1]);
+        assert_ne!(seen[1], seen[2]);
+        assert_ne!(seen[0], seen[2]);
     });
+}
+
+/// DENY: when no id can be minted (a failing CSPRNG, or one returning only zeros), the connection closes with no
+/// response at all: never a 503 with a fixed, empty or substitute id. PRESERVE: the same harness with the lb's own
+/// entropy answers (every other test here).
+#[test]
+fn no_minted_request_id_means_no_response() {
+    // both refusals are `InvalidId`: `Broken` reports it, and the minter returns it after a run of zero draws
+    for zeros in [false, true] {
+        let want = DomainError::InvalidId;
+        rt().block_on(async {
+            let (acc, issuer) = acceptor();
+            let (addr, server) = if zeros {
+                serve_one_with(Limits::s3(), acc, Zeros).await
+            } else {
+                serve_one_with(Limits::s3(), acc, Broken).await
+            };
+            let tcp = TcpStream::connect(addr).await.expect("connect");
+            let mut c = connector(&issuer).connect(name(), tcp).await.expect("tls");
+            c.write_all(b"GET /bucket/key HTTP/1.1\r\nHost: lb.bed.invalid\r\n\r\n")
+                .await
+                .expect("request");
+            let mut got = Vec::new();
+            let _ = c.read_to_end(&mut got).await;
+            assert!(got.is_empty(), "no response bytes: {got:?}");
+            let (o, _) = server.await.expect("server");
+            assert_eq!(o, Outcome::RequestIdUnavailable(want));
+            assert_eq!(o.name(), "request_id_unavailable");
+        });
+    }
 }
 
 #[test]
@@ -278,12 +389,14 @@ fn a_get_gets_one_503_with_the_document_then_close_notify() {
         c.read_to_end(&mut got)
             .await
             .expect("the response ends with close_notify");
-        assert_eq!(got, render(false, None));
+        let id = assert_minted(&got);
+        assert_eq!(got, render(false, &id));
         assert_eq!(
             server.await.expect("server").0,
             Outcome::Answered {
                 head_only: false,
-                capped: false
+                capped: false,
+                request_id: id
             }
         );
     });
@@ -301,15 +414,21 @@ fn a_head_request_gets_the_status_and_no_body() {
             .expect("request");
         let mut got = Vec::new();
         c.read_to_end(&mut got).await.expect("clean close");
+        // INV-S3-40: the HEAD answer carries its id once, too
+        let id = assert_minted(&got);
         assert_eq!(
             got,
-            b"HTTP/1.1 503 Service Unavailable\r\nConnection: close\r\n\r\n"
+            format!(
+                "HTTP/1.1 503 Service Unavailable\r\nx-amz-request-id: {id}\r\nConnection: close\r\n\r\n"
+            )
+            .into_bytes()
         );
         assert_eq!(
             server.await.expect("server").0,
             Outcome::Answered {
                 head_only: true,
-                capped: false
+                capped: false,
+                request_id: id
             }
         );
     });
@@ -384,16 +503,7 @@ fn the_head_is_bounded_by_its_deadline() {
 
 #[test]
 fn a_head_at_the_cap_is_answered_and_one_byte_short_waits() {
-    for (len, want) in [
-        (
-            HEAD_MAX,
-            Some(Outcome::Answered {
-                head_only: false,
-                capped: true,
-            }),
-        ),
-        (HEAD_MAX - 1, None),
-    ] {
+    for (len, answered) in [(HEAD_MAX, true), (HEAD_MAX - 1, false)] {
         rt().block_on(async {
             let (acc, issuer) = acceptor();
             let (addr, server) = serve_one(short(10_000, 1_000), acc).await;
@@ -405,14 +515,22 @@ fn a_head_at_the_cap_is_answered_and_one_byte_short_waits() {
             let mut got = Vec::new();
             let _ = c.read_to_end(&mut got).await;
             let (o, _) = server.await.expect("server");
-            match want {
+            match answered {
                 // PRESERVE: HEAD_MAX bytes without the marker are answered at once
-                Some(w) => {
-                    assert_eq!(o, w);
-                    assert_eq!(got, render(false, None));
+                true => {
+                    let id = assert_minted(&got);
+                    assert_eq!(got, render(false, &id));
+                    assert_eq!(
+                        o,
+                        Outcome::Answered {
+                            head_only: false,
+                            capped: true,
+                            request_id: id
+                        }
+                    );
                 }
                 // DENY: one byte short of the cap, the lb keeps reading until the head deadline
-                None => {
+                false => {
                     assert_eq!(o, Outcome::HeadTimeout);
                     assert!(got.is_empty());
                 }
@@ -456,7 +574,8 @@ fn an_unread_body_does_not_reset_the_response() {
         c.read_to_end(&mut got)
             .await
             .expect("PRESERVE: the whole 503 and a clean close_notify");
-        assert_eq!(got, render(false, None));
+        let id = assert_minted(&got);
+        assert_eq!(got, render(false, &id));
         // The drain: after the response the lb still reads (bounded) until the client's FIN, so the client's next
         // write is consumed and the close is a FIN; without it the lb would close over unread bytes and reset.
         tokio::time::sleep(Duration::from_millis(200)).await;

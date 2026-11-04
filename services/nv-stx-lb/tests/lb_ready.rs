@@ -315,20 +315,47 @@ fn rustls_error(e: &std::io::Error) -> Option<rustls::Error> {
         .cloned()
 }
 
-/// The expected not-ready 503: SEAM-07 §3.22's document for the §3.23 `ServiceUnavailable` row, with SEAM-20's
-/// registered message of `DEP_NOT_READY`; written here from the seam text, not by the lb's renderer.
-fn expected_503(head: bool) -> Vec<u8> {
+/// The `x-amz-request-id` a response carries (SEAM-07 INV-S3-40): exactly one such header, whose text parses back as
+/// a SEAM-02 `RequestId` in its canonical `rq_` spelling; and no `x-amz-id-2` (§3.22, 0.4: absent until the SEAM-13
+/// member secret exists).
+fn request_id(response: &[u8]) -> String {
+    let text = String::from_utf8(response.to_vec()).expect("ascii");
+    let (head, _) = text.split_once("\r\n\r\n").expect("a head");
+    let values: Vec<&str> = head
+        .lines()
+        .filter_map(|l| l.split_once(": "))
+        .filter(|(n, _)| n.eq_ignore_ascii_case("x-amz-request-id"))
+        .map(|(_, v)| v)
+        .collect();
+    assert_eq!(values.len(), 1, "one x-amz-request-id: {head}");
+    let id: nv_stx_types::id::RequestId = values[0].parse().expect("a RequestId");
+    assert!(values[0].starts_with("rq_"), "{head}");
+    assert_eq!(id.to_string(), values[0], "the canonical spelling");
+    assert!(
+        !head.to_ascii_lowercase().contains("x-amz-id-2"),
+        "no x-amz-id-2: {head}"
+    );
+    values[0].to_owned()
+}
+
+/// The expected not-ready 503 carrying `id`: SEAM-07 §3.22's document for the §3.23 `ServiceUnavailable` row, with
+/// SEAM-20's registered message of `DEP_NOT_READY`, the same id in the header and `<RequestId>`, and an empty
+/// `<HostId/>`; written here from the seam text, not by the lb's renderer.
+fn expected_503(head: bool, id: &str) -> Vec<u8> {
     let message = nv_stx_errors::registry::lookup(nv_stx_errors::dep::DEP_NOT_READY)
         .expect("registered")
         .message();
     if head {
-        return b"HTTP/1.1 503 Service Unavailable\r\nConnection: close\r\n\r\n".to_vec();
+        return format!(
+            "HTTP/1.1 503 Service Unavailable\r\nx-amz-request-id: {id}\r\nConnection: close\r\n\r\n"
+        )
+        .into_bytes();
     }
     let body = format!(
-        "<?xml version=\"1.0\" encoding=\"UTF-8\"?><Error><Code>ServiceUnavailable</Code><Message>{message}</Message><Resource/><RequestId/><HostId/></Error>"
+        "<?xml version=\"1.0\" encoding=\"UTF-8\"?><Error><Code>ServiceUnavailable</Code><Message>{message}</Message><Resource/><RequestId>{id}</RequestId><HostId/></Error>"
     );
     format!(
-        "HTTP/1.1 503 Service Unavailable\r\nContent-Type: application/xml\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{body}",
+        "HTTP/1.1 503 Service Unavailable\r\nContent-Type: application/xml\r\nContent-Length: {}\r\nx-amz-request-id: {id}\r\nConnection: close\r\n\r\n{body}",
         body.len()
     )
     .into_bytes()
@@ -344,8 +371,9 @@ fn unmapped_branch(c: &Case, lb: &mut Lb) {
 }
 
 /// L1 and L6-L7 PRESERVE/DENY: READY=1 after all three conditions; then a TLS client with the SAN name as SNI gets the
-/// not-ready 503 (TLS 1.3, ALPN http/1.1, the exact document, a clean close_notify); HEAD gets no body; an unread body
-/// still gets the whole 503; no SNI and an unknown SNI get access_denied; SIGTERM: STOPPING=1, GOAWAY, exit 0.
+/// not-ready 503 (TLS 1.3, ALPN http/1.1, the exact document, a clean close_notify), each with its own minted
+/// `x-amz-request-id`, equal to its `<RequestId>`, and no `x-amz-id-2`; HEAD gets no body; an unread body still gets
+/// the whole 503; no SNI and an unknown SNI get access_denied; SIGTERM: STOPPING=1, GOAWAY, exit 0.
 #[test]
 fn ready_then_the_503_then_sigterm_stops_cleanly() {
     let mut c = case(
@@ -373,35 +401,32 @@ fn ready_then_the_503_then_sigterm_stops_cleanly() {
     assert_eq!(get.alpn.as_deref(), Some(&b"http/1.1"[..]));
     // a clean EOF is the server's close_notify; a bare TCP close is UnexpectedEof
     let get = get.response.expect("503 then close_notify");
-    // the XO-accepted interim (SEAM-07 INV-S3-40 not met until SEAM-01 0.53), pinned on the binary's own 503: no
-    // x-amz-request-id header and exactly an empty <RequestId/>, never a made-up id
-    let text = String::from_utf8(get.clone()).expect("ascii");
-    let (h, body) = text.split_once("\r\n\r\n").expect("a head");
-    assert!(!h.to_ascii_lowercase().contains("x-amz-request-id"), "{h}");
-    assert_eq!(body.matches("<RequestId").count(), 1, "{body}");
-    assert!(
-        body.contains("<RequestId/>") && !body.contains("rq_"),
-        "{body}"
-    );
-    assert_eq!(get, expected_503(false));
+    // SEAM-07 INV-S3-40 on the binary's own 503: a minted id in the header and the same text in <RequestId>; §3.22
+    // (0.4): no x-amz-id-2, an empty <HostId/>
+    let get_id = request_id(&get);
+    assert_eq!(get, expected_503(false, &get_id));
     let head = exchange(
         &c,
         ServerName::try_from(NAME).expect("name"),
         b"HEAD /bucket/key HTTP/1.1\r\nHost: lb.bed.invalid\r\n\r\n",
     );
-    assert_eq!(
-        head.response.expect("503 then close_notify"),
-        expected_503(true)
-    );
+    let head = head.response.expect("503 then close_notify");
+    let head_id = request_id(&head);
+    assert_eq!(head, expected_503(true, &head_id));
     let mut put =
         b"PUT /bucket/key HTTP/1.1\r\nHost: lb.bed.invalid\r\nContent-Length: 1048576\r\n\r\n"
             .to_vec();
     put.extend(std::iter::repeat_n(0x5Au8, 64 * 1024));
     let put = exchange(&c, ServerName::try_from(NAME).expect("name"), &put);
-    assert_eq!(
-        put.response
-            .expect("an unread body: the whole 503, then close_notify"),
-        expected_503(false)
+    let put = put
+        .response
+        .expect("an unread body: the whole 503, then close_notify");
+    let put_id = request_id(&put);
+    assert_eq!(put, expected_503(false, &put_id));
+    // one id per response
+    assert!(
+        get_id != head_id && head_id != put_id && get_id != put_id,
+        "{get_id} {head_id} {put_id}"
     );
     // DENY (Q4: assert the alert actually sent): no SNI, and an SNI the leaf does not carry
     for name in [
