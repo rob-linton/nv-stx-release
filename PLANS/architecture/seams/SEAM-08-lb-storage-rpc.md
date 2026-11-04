@@ -286,10 +286,16 @@ colliding with SEAM-02 `NamespaceScope { tenant, namespace }`, which it embeds):
 |---|---|---|---|
 | `scope.tenant` | `TenantId` (SEAM-02 `NamespaceScope`) | authenticated endpoint/credential contract | [ARCH] (MVP §12 L866) |
 | `scope.namespace` | `NamespaceId` (SEAM-02 `NamespaceScope`) | same | [ARCH] (MVP §12 L866) |
-| `profile_id`, `profile_version` | `NamespaceSecurityProfile` ref (SEAM-02): `NamespaceProfileId` (16 B) and `ProfileVersion` (u64, a SEAM-02 §3.8 `NonZeroU64` generation; `uint64` on the wire, 0 rejected) | namespace authority; the profile's trust class is bound to the namespace identity and service grants, is immutable for the namespace lifetime, and a receiver rejects downgrade or profile substitution | [ARCH] (CONF §1.2 L46, L48; CONF §1.3 L71) |
-| `policy_generation` | u64 | namespace authority | [ARCH] (MVP §4 L333; CONF §1.2 L48) |
-| `namespace_epoch` | u64 (SEAM-06) | namespace authority | [ARCH] reject old epochs (MVP §12 L973) |
-| `storage_format_version` | u16, SEAM-02 `StorageFormatVersion` (values SEAM-04) | namespace descriptor | [ARCH] (CONF §1.2 L48) |
+| `profile_id`, `profile_version` | `NamespaceSecurityProfile` ref (SEAM-02): `NamespaceProfileId` (16 B) and `ProfileVersion` (u64, a SEAM-02 §3.8 `NonZeroU64` generation; `uint64` on the wire, 0 rejected) | namespace authority (0.11: nv-stx-lb copies both from `PolicyStateAnswer.namespace_authority` fields 1-2, SEAM-03 0.25); the profile's trust class is bound to the namespace identity and service grants, is immutable for the namespace lifetime, and a receiver rejects downgrade or profile substitution | [ARCH] (CONF §1.2 L46, L48; CONF §1.3 L71) |
+| `policy_generation` | u64 | namespace authority (0.11: copied from `namespace_authority` field 4, the NsPolicy stripe 0 generation at the answer's read timestamp) | [ARCH] (MVP §4 L333; CONF §1.2 L48) |
+| `namespace_epoch` | u64 (SEAM-06) | namespace authority (0.11: copied from `namespace_authority` field 5; its authority is SEAM-06 NamespaceFence `0x0F`) | [ARCH] reject old epochs (MVP §12 L973) |
+| `storage_format_version` | u16, SEAM-02 `StorageFormatVersion` (values SEAM-04) | namespace descriptor (0.11: copied from `namespace_authority` field 6 with `u16::try_from`; its record home is a NamespaceDescriptor field not yet drafted, and a stand-in serves it until then, SEAM-03 0.25 OD-MD-36 rule 5) | [ARCH] (CONF §1.2 L48) |
+
+(0.11) [PROPOSED] On EXEC and PEER, nv-stx-lb fills `profile_id`, `profile_version`, `policy_generation`,
+`namespace_epoch` and `storage_format_version` only from the `namespace_authority` view (SEAM-03 0.25 §3.16 "Namespace
+authority view", `PolicyStateAnswer` field 6) of the `ReadPolicyState` answer it evaluated the request against, never
+from the endpoint record or a default. The C2 envelopes that run before that answer exists
+carry advisory values (§3.20).
 
 ```proto
 // schemas/rpc/v1/envelope.proto (sketch)
@@ -310,7 +316,7 @@ message EnvelopeScope {
   bytes profile_id = 3;
   uint64 profile_version = 4;              // SEAM-02 ProfileVersion (NonZeroU64); 0 rejected
   uint64 policy_generation = 5; uint64 namespace_epoch = 6;
-  uint32 storage_format_version = 7;       // SEAM-02 StorageFormatVersion (u16); > 65 535 rejected
+  uint32 storage_format_version = 7;       // SEAM-02 StorageFormatVersion (u16); 0 and > 65 535 rejected
 }
 message Envelope {
   uint32 service = 1; uint32 method = 2; FeatureSet required = 3; RequestIds ids = 4;
@@ -399,7 +405,7 @@ stateDiagram-v2
 | Field | Type | Rule | Tag |
 |---|---|---|---|
 | `protocol_major_min`, `protocol_major_max`, `protocol_minor` | u16 | pick highest common major; minor informs optional fields only | [PROPOSED] |
-| `schema_bundle_digest` | 32 B SHA-256 of `schemas/rpc/v1/*` as built | logged; mismatch with equal minor is a build defect alarm, not a reject | [PROPOSED] |
+| `schema_bundle_digest` | 32 B SHA-256 of `schemas/rpc/v1/*` as built | logged; mismatch with equal minor is a build defect alarm, not a reject. (0.11) Until the shared digest exists, both bed peers send 32 zero bytes (OD-RPC-21) | [PROPOSED] |
 | `features_supported`, `features_required` | `FeatureSet` | session fails if either side's required set is not a subset of the other's supported set; enabled set = intersection | [ARCH] reject unknown required (MVP §4 L333; COV L63) |
 | `role` | enum `Lb`, `Storage` | acceptor checks against the peer's admitted role; any other value fails the session. The set is {`Lb`, `Storage`}: nv-stx-agent and `nv-stx-provider@cp-023` are not `nvrpc/1` peers (OD-RPC-18 default (b)); they reach the CP-019 broker over SEAM-12 `storage.broker.local` (E-22) | [ARCH] (MVP §3 L268); role set [PROPOSED] (OD-RPC-18) |
 | `instance` | `InstanceRef` (`InstanceId` + `instance_generation`, SEAM-11) | stale generation: reject | [ARCH] fence replaced instances (MVP §12 L973) |
@@ -1134,7 +1140,7 @@ deadlines) [PROPOSED]. (0.7) There is no separate `meta.proto`: the META bodies 
 | `LookupCredential` | 4 | `{ endpoint: EndpointId, endpoint_generation: EndpointGeneration, access_key_id (ASCII, ≤ 128 B), date (ASCII yyyymmdd, 8 B), region (ASCII, ≤ 32 B) }`, all always present (plain values with SEAM-07 §3.6.4 bounds; served by SEAM-14 `CredentialAuthority::derive`) | SEAM-03 `CredentialAnswer`: the date- and region-scoped signing key with `CredentialRef`, `principal`, `namespace_id`, `restriction` and `not_after_ms` (the SEAM-07 §3.6.4 `SigningKeyGrant` fields, which nv-stx-lb maps into the grant); never the client secret key | [ARCH] no raw client secret key is distributed (MVP §12 L874); shape decided by SEAM-03 OD-MD-12 with SEAM-14 OD-AUZ-01 [PROPOSED] |
 | `LookupLimits` | 6 | `{ ctx: LbVerifiedContext, scopes: Vec<QuotaScopeRef> }` (namespace, bucket or principal-in-namespace) | `LimitsAnswer { terms, limits_generation }` (SEAM-03 §3.16; semantics SEAM-21 §3.11); read-only, idempotent | [PROPOSED] (SEAM-03 §3.16; SEAM-21 §3.11) |
 | `AppendMeterCheckpoint` | 7 | `{ namespace, producer_id: ProducerId (SEAM-02 TypedId 0x00A0), producer_kind: u8 (SEAM-18 §3.18 ProducerKind code; must be 1 = LbRelay; plain value as in SEAM-03 §3.16), producer_index: u16, boot_epoch: u64, seq: u64, parts }`; `parts` are encoded SEAM-25 `MeteringEvidence`, ≤ 52 parts of ≤ 16 KiB each, opaque to this seam | `Committed { commit_order: u64 }` or `Duplicate { commit_order: u64 }` (SEAM-03 `AppendMeterCheckpointResult`); idempotent on (`producer_id`, `boot_epoch`, `seq`) | [PROPOSED] (SEAM-03 §3.16, OD-MD-22, INV-MD-61; SEAM-18 §3.18; SEAM-25 §3.10, OD-BIL-02); keeps [ARCH] no raw database/PD credential or arbitrary query interface (MVP §12 L880) |
-| `ReadPolicyState` | 8 | `{ endpoint: EndpointId, endpoint_generation, credential: CredentialRef, guard_keys: ≤ 32 PolicyGuardKey (SEAM-14), bucket: Option<name ≤ 63 B> }` | SEAM-03 `PolicyStateAnswer { guards: (key, generation) pairs, bucket: Option<BucketContext> }`, all at one read timestamp; read-only, idempotent | [ARCH] no arbitrary query interface (MVP §12 L880); [PROPOSED] (SEAM-03 §3.16, OD-MD-23; SEAM-14 §3.8) |
+| `ReadPolicyState` | 8 | `{ endpoint: EndpointId, endpoint_generation, credential: CredentialRef, guard_keys: ≤ 32 PolicyGuardKey (SEAM-14), bucket: Option<name ≤ 63 B> }` | SEAM-03 `PolicyStateAnswer` (wire fields, SEAM-03 §3.16): 1 `guards` ((key, generation) pairs), 2 `bucket_context` (`Option<BucketContext>`), 3 `bucket_policy` (present exactly with the bucket context, 0.16), 4 `bucket_owner` and 5 `namespace_owner` (`PrincipalId`s, 0.18), and 6 `namespace_authority` (`NamespaceAuthorityView`, **required in every answer**, SEAM-03 0.25), all at one read timestamp; read-only, idempotent | [ARCH] no arbitrary query interface (MVP §12 L880); [PROPOSED] (SEAM-03 §3.16, OD-MD-23; SEAM-14 §3.8) |
 | `ReadTimeState` | 9 | `{}`, no `EnvelopeScope`; accepted from any admitted lb identity, including ingress-only members | SEAM-03 `TimeStateAnswer`: the stored TimePolicy, TimeFrontier and RetentionExpiryBlock values with their SEAM-03 §3.5 headers; no tenant data; read-only, idempotent | [ARCH] persisted quorum-backed time policy (MVP §7 L552); [PROPOSED] (SEAM-03 §3.16; SEAM-06 §3.15.1, OD-LK-08) |
 
 ID 5 is reserved and never reused (it held a draft `Reconcile`, now EXEC method 4, §3.9). IDs 8 and 9 carry
@@ -1154,6 +1160,23 @@ INV-BIL-30). Pre-authentication budgets apply before any `LookupCredential` (§7
 frame: an `AppendMeterCheckpoint` must fit the session's negotiated `max_frame_body`; how a checkpoint larger than
 that (up to 52 × 16 KiB) crosses is OD-RPC-19, and until it is decided the LB bounds each checkpoint to the
 negotiated limit.
+
+[PROPOSED] (0.11) For methods 4 `LookupCredential` and 8 `ReadPolicyState`, the generation fields of the request's
+`EnvelopeScope` (`profile_version`, `policy_generation`, `namespace_epoch`, and the `storage_format_version`
+version) come from the endpoint record and are advisory: the adapter derives scope from verified authority (SEAM-03
+INV-MD-02), and the authoritative namespace values come from `ReadPolicyState`'s answer field 6
+`NamespaceAuthorityView` (SEAM-03 0.25).
+
+**The namespace authority view at nv-stx-lb (0.11)** (SEAM-03 0.25 §3.16 "Namespace authority view" records these as
+this seam's text; OD-MD-36):
+
+| Rule | Tag |
+|---|---|
+| nv-stx-lb answers a GET with 503 when the `ReadPolicyState` answer has no `namespace_authority` or its `read_audit` is 0 (`READ_AUDIT_UNSPECIFIED`). Both reach the lb only as an answer the strict SEAM-03 decode refuses, which it already fails closed; neither is read as "not required" | [PROPOSED] (SEAM-03 OD-MD-36 rule 6; SEAM-20 INV-ERR-01) |
+| A view whose `trust_class` is `ConfidentialNamespace` is refused with `ProfileNotImplemented` before `mint_request_context`, so no `RequestContext`, capability or `Dispatch` is built for it | [ARCH] a baseline build rejects a confidential profile (CONF §1.3 L74; MVP §4 L333); code [PROPOSED] (SEAM-02 INV-DM-11) |
+| `authz_selection` (field 7, the DM-CBE `Selection<ProviderRef>`) passes unchanged to SEAM-14 `choose_evaluator`; nv-stx-lb never re-encodes or defaults it | [PROPOSED] (SEAM-14 §3.11.1 rule 8) |
+| `storage_provider_profile_generation` (field 9) feeds the lb kernel's `CapabilityBinding` when it issues the capability for the `Dispatch` | [PROPOSED] (SEAM-14 §3.15) |
+| In the bed, nv-stx-storage's own check of a dispatch's `namespace_epoch`, profile and `storage_format_version` (INV-RPC-24, §3.8) reads the same CP-019 stand-in, through the same broker, that served the lb's view; never a second copy, otherwise every dispatch fails as stale | [PROPOSED] (SEAM-03 OD-MD-36 rule 3) |
 
 `PageSummary` (content semantics SEAM-03 §3.16; carried here):
 
@@ -1512,7 +1535,7 @@ The first three C2 methods have wire bodies:
 |---|---|---|---|
 | 1 `ResolveRead` | 20 `nvstx.md.lb.v1.ResolveReadRequest` | 19 `nvstx.md.lb.v1.LbReadPlan` | 4,096 / 16,384 |
 | 4 `LookupCredential` | 21 `nvstx.md.lb.v1.LookupCredentialRequest` | 20 `nvstx.md.lb.v1.CredentialAnswer` | 512 / 16,384 (a valid restricted answer, 64 bucket and 64 action IDs, is 9,646 bytes) |
-| 8 `ReadPolicyState` | 22 `nvstx.md.lb.v1.ReadPolicyStateRequest` | 21 `nvstx.md.lb.v1.PolicyStateAnswer` | 2,048 / 32,768 |
+| 8 `ReadPolicyState` | 22 `nvstx.md.lb.v1.ReadPolicyStateRequest` | 21 `nvstx.md.lb.v1.PolicyStateAnswer` | 2,048 / 32,768 (0.11: the required `namespace_authority` view of SEAM-03 0.25 adds about 145 bytes, well within the bound) |
 
 Members 23-63 of the request and 22-63 of the response stay reserved. Methods 2, 3, 6, 7 and 9 follow in a later
 minor.
@@ -1528,6 +1551,26 @@ minor.
 - **Method 8** requires feature bit 15 `meta.policy-state`: it must be in the negotiated set and in `required`.
 - **Responses.** An `OK` response carries its method's body, within its bound; a non-`OK` response carries none, and
   its `ErrorStatus` is authoritative (an `AUZ_*` code from `LookupCredential` reaches the lb unchanged).
+- **The status of a C2 failure (0.11)** [PROPOSED] (XO ruling, 4 November 2026). A C2 failure takes its `RpcStatus`
+  from the code's SEAM-20 `ErrorKind`:
+
+  | Kind of the failure's code | `RpcStatus` |
+  |---|---|
+  | `authority_unavailable` or `quorum_unavailable` | 12 `AUTHORITY_UNAVAILABLE` (fail closed, no routing fallback, INV-RPC-32) |
+  | `stale_generation` | 3 `STALE_GENERATION` (refresh once) |
+  | `not_found` from `ResolveRead` (method 1) | 13 `NOT_FOUND` (authoritative absence, §6.1 row 13, never from a hint; INV-RPC-12) |
+  | everything else, `AUZ_*` included (and `not_found` from any other method) | 23 `FAILED` |
+
+  Every status carries the code's `ErrorStatus`. The rule is by kind, so an `AUZ_*` code whose kind is listed takes
+  that row (`AUZ_STALE_GENERATION` and `AUZ_POLICY_CHANGED` are `stale_generation`, so 3; `AUZ_NOT_FOUND` from
+  `ResolveRead` is 13), and every other `AUZ_*` code is 23, never 4 `CAPABILITY_INVALID` or 5 `NAMESPACE_MISMATCH`
+  (this reading of "`AUZ_*` included" is lane nv-stx8's, pending the XO's confirmation). A `not_found` answers only a
+  request whose `LbVerifiedContext` the adapter has already accepted (SEAM-03 §3.16), so 13 is never a
+  pre-authorization existence oracle. The rule is C2's own and narrower than SEAM-20 §3.22's general sender table:
+  on C2, `key_unavailable`, `permission_denied` and `overloaded`, for example, are 23. Envelope refusals keep their
+  statuses (an unknown method stays 8 `METHOD_UNSUPPORTED`, a missing bit 15 7 `REQUIRED_FEATURE_UNKNOWN`, a malformed
+  envelope 21 `PROTOCOL_VIOLATION`). `nv_stx_rpc::meta::meta_status_for(method, kind)` is the one mapping; the
+  CP-019 adapter host in nv-stx-storage calls it.
 - **The secret.** `CredentialAnswer` holds the scoped signing key (SEAM-07 §3.6.4).
   - The envelopes' `Debug` prints META bodies as lengths only.
   - `nv-stx-rpc::meta::take_response_body` moves the body, in place, into a zeroizing buffer for the service.
@@ -1587,7 +1630,7 @@ minor.
 | RPC schemas carry format versions and authenticated namespace/security-domain context from the first release | [ARCH] (MVP §4 L339) |
 | Additive optional fields bump the minor version; field numbers are never reused (retired numbers go into `reserved`) | [PROPOSED] |
 | Any field whose absence would change meaning is introduced under a new feature bit and listed in `Envelope.required` when used | [ARCH] explicit required-capability handling (MVP §4 L339); mechanism [PROPOSED] |
-| (0.10) `PutTarget.generation` (field 4) ships under `core.v1` in an `rpc-v1` minor, with no feature bit. No release has served a PUT (main's nv-stx-storage has no `nvrpc/1` exec acceptor, and the bed acceptor answers every REQUEST `METHOD_UNSUPPORTED`), so its absence has no earlier meaning to preserve, and every version mix fails closed (`BadId`, §3.28) | [PROPOSED] (0.10) |
+| (0.10) `PutTarget.generation` (field 4) ships under `core.v1` in an `rpc-v1` minor, with no feature bit. No release has served a PUT (main's nv-stx-storage exec acceptor, `services/nv-stx-storage/src/exec.rs`, is GET-only under D9-1 and answers every PUT `Dispatch` `METHOD_UNSUPPORTED` before it reads any live authority), so its absence has no earlier meaning to preserve, and every version mix fails closed (`BadId`, §3.28). (0.11) The staged-rollout rule below ("each release accepts its own minor and the previous minor") does not save an old PUT either: no previous minor ever accepted a PUT, so there is no earlier PUT form for a release to keep accepting | [PROPOSED] (0.10; staged-rollout note 0.11) |
 | (0.10) The no-feature-bit rule above holds only while no released nv-stx-lb sends a PUT `Dispatch`. On main none does: P5-2's exec client is a state machine only, and #584 and P5-3d-0 open a session but send no `Dispatch`. So X7 (this version) merges before the lb's PUT path (P5-3d proper) ships, and the SEAM-08 owner holds that PR behind X7. A PUT `Dispatch` sent by an lb built before this version would carry no generation and be refused `BadId`, never executed | [PROPOSED] (nv-stx8's SEAM-08 owner confirmation, 4 November 2026) |
 | The chosen decoder (prost under OD-RPC-01) does not retain unknown fields on re-encode, so a receiver must never re-encode and forward a message it received; there is no forwarding in this protocol (confirm the pinned prost version's behaviour in M0) | [PROPOSED] |
 | Staged rollout: each release accepts its own minor and the previous minor of the same major; a new feature is enabled fleet-wide only after every member advertises it (configuration generation gate via nv-stx-agent) | [ARCH] staged rollout permitted (CONF §1.3 L74); window [PROPOSED] |
@@ -1822,7 +1865,7 @@ thermally guarded scenarios. Performance numbers from fsp01 are not representati
 | CT-RPC-48 | C2 methods 6 and 7 against `schemas/rpc/v1/fixtures/` and SEAM-03 `md-lb-adapter.v1`: `LookupLimits` returns terms only for scopes in an assigned namespace and the LB refreshes on `limits.changed`; `AppendMeterCheckpoint` returns `Duplicate` with the same `commit_order` on a resend of (`producer_id`, `boot_epoch`, `seq`), rejects a foreign namespace, a `producer_kind` other than 1 (`LbRelay`) or a `producer_id` other than the one SEAM-18 records for the peer's node and `producer_index`, exposes no read, and a checkpoint above the negotiated `max_frame_body` is never sent as one frame (OD-RPC-19); method ID 5 rejected with `METHOD_UNSUPPORTED` | golden-fixture + real-card |
 | CT-RPC-49 | Capability key per session: a capability MACed under another session's `cap_key_id` fails §3.8 check 2; capabilities die when their session ends; Unix-domain sessions without `cap_key_share` fail HELLO; check order and `RpcStatus`/`AUZ_*` mapping of §3.8 checks 2-5 (stale holder generation is `STALE_GENERATION`, wrong worker is `CAPABILITY_INVALID`, expiry is re-issued once) | unit + real-card |
 | CT-RPC-50 | HELLO admission fields: missing or oversize `admission_result`, an `admission_ref` naming a different lineage or generation, a revoked or wrong-audience decision, and a HELLO `role` other than `Lb`/`Storage` (OD-RPC-18 default (b)) each fail the session | golden-fixture + real-card |
-| CT-RPC-51 | C2 methods 3, 4, 8 and 9 against `schemas/rpc/v1/fixtures/` and SEAM-03 `md-lb-adapter.v1`. `LookupCredential` rejects a request missing `endpoint_generation`, `date` or `region` and returns a `CredentialAnswer` with no secret bytes. `ReadPolicyState` rejects more than 32 guard keys. `ReadTimeState` is accepted without `EnvelopeScope` from an ingress-only lb identity and returns the three records byte-exact. `SubscribeInvalidations` batches carry a per-event `(partition, commit_order)` and `from`/`reached` frontiers, and backlog overflow yields `ResetRequired { resume_from }`. Each case is paired with a permitted control. | golden-fixture + real-card |
+| CT-RPC-51 | C2 methods 3, 4, 8 and 9 against `schemas/rpc/v1/fixtures/` and SEAM-03 `md-lb-adapter.v1`. `LookupCredential` rejects a request missing `endpoint_generation`, `date` or `region` and returns a `CredentialAnswer` with no secret bytes. `ReadPolicyState` rejects more than 32 guard keys. `ReadTimeState` is accepted without `EnvelopeScope` from an ingress-only lb identity and returns the three records byte-exact. `SubscribeInvalidations` batches carry a per-event `(partition, commit_order)` and `from`/`reached` frontiers, and backlog overflow yields `ResetRequired { resume_from }`. Each case is paired with a permitted control. (0.11) The unit half of the §3.28 C2 status rule (`ct_rpc_51_meta_status_*`, against a literal table of every SEAM-20 kind): `authority_unavailable` and `quorum_unavailable` are 12 from every method, `stale_generation` is 3, `not_found` is 13 only from `ResolveRead` and 23 from `LookupCredential`, `ReadPolicyState` and an unassigned method, every other kind (the `AUZ_*` codes' kinds included) is 23, no kind is `OK` or `INTERNAL`, and a kind added to SEAM-20 fails the test until the table lists it. | unit + golden-fixture + real-card |
 | CT-RPC-52 | `payload_bind` presence and binding: `Some` on every `Accepted` of a same-DPU session, and on every C1 `Accepted`, C4 `StageProtected` `Accepted` and C4 `FetchSource` `Accepted` whose `transport` selects `CompatTlsTcp` on a session that negotiated feature bit 4; `None` on RDMA and direct cuObject streams (fixtures in `schemas/rpc/v1/fixtures/`). A compatibility connection for TL-01..TL-04 opened without a token, with an expired or reused token, or with a token issued on another session or for another namespace fails `PayloadChannelBind` (with SEAM-09 CT-TR-51) | golden-fixture + multi-card |
 | CT-RPC-53 | (0.10) The PUT generation (INV-RPC-37), in three parts. **(a) Structure** (this version, `nv-stx-rpc`): DENY a put target with no generation, an empty one, 15 or 17 bytes, or all zeros, each `BadId` → `PROTOCOL_VIOLATION` before §3.8 check 1 (unit `exec::tests` and the golden `exec.v1/` cases); PRESERVE a 16-byte non-zero generation passes. **(b) Admission** (D9-3, nv-stx-storage): DENY a token binding generation g dispatched with `PutTarget.generation` g' ≠ g is `CAPABILITY_INVALID` (`AUZ_CAPABILITY_INVALID`) at check 5; PRESERVE g' = g is admitted; falsified by taking `RequestFacts.generation` from the token instead of `PutTarget.generation` (M6). **(c) Publication** (X5-b2 and D9-3): DENY a generation that already names a committed version at the key ends in `INTERNAL` with SEAM-05 `IO_GENERATION_EXISTS` and nothing published; PRESERVE the published version's generation is the `PutTarget`'s, never one storage minted (falsified by M9) | unit + golden-fixture (a); unit + real-card (b), (c) |
 
@@ -1879,6 +1922,7 @@ thermally guarded scenarios. Performance numbers from fsp01 are not representati
 | OD-RPC-18 | Does `nvrpc/1` carry the CP-019 broker's `InfraCatalog`/`AdminDomain`/metadata-health operations for nv-stx-agent and `nv-stx-provider@cp-023`? SEAM-12 OD-NET-23 (a) and SEAM-19 §3.9 route these peers to the separate socket `storage.broker.local` (0x0026, `/run/nv-stx/mdbroker/broker.sock`, group `nvstx-mdadmin`) and never to `storage.rpc`/`storage.rpc.local` (E-22). SEAM-03 OD-MD-09 (a) says "authenticated RPC to the broker in nv-stx-storage" without naming a protocol, and SEAM-01 §3.6 gives nv-stx-agent no `nv-stx-rpc` edge (SEAM-17 OD-MGT-02, closed) | (a) a fifth channel C5, service `BROKER` = 5, with typed methods mirroring SEAM-03 §3.2, HELLO roles `Agent` and `Provider`, an `EnvelopeScope` rule for the infrastructure scope, a feature bit, party rows, the §3.7 local socket widened to the accounts SEAM-19 grants, a SEAM-01 edge nv-stx-agent → `nv-stx-rpc` (reopening SEAM-17 OD-MGT-02), and §1's "no administrative CRUD" restated as "no Administrative REST surface" (CPD L7 keeps RPC/native provider contracts distinct from it); (b) no: the broker protocol is SEAM-03's (OD-MD-09), carried on SEAM-12 `storage.broker.local` (0x0026, OD-NET-23) and on its later remote listener | (b), as SEAM-12 OD-NET-23 (a), SEAM-19 §3.9 and SEAM-01 §3.6 already have it. It keeps nv-stx-agent free of `nv-stx-rpc` (SEAM-17 OD-MGT-02 closed), keeps the data-path sockets closed to the agent and CP-023 (SEAM-19 §3.7), and keeps TiKV credentials in nv-stx-storage (SEAM-03 OD-MD-09 (a)). `nvrpc/1` HELLO roles stay {`Lb`, `Storage`}; service 5 `BROKER` stays reserved and unused, a receiver rejects it with `METHOD_UNSUPPORTED`, and 5 is never reassigned; nv-stx-agent and CP-023 open no `nvrpc/1` session | M0 with SEAM-03, SEAM-01, SEAM-12, SEAM-17 and SEAM-19 |
 | OD-RPC-19 | How a C2 `AppendMeterCheckpoint` larger than the session's `max_frame_body` crosses: SEAM-03/SEAM-25 allow up to 52 parts of 16 KiB (832 KiB), while the default `max_frame_body` is 64 KiB and a request is one frame | (a) the LB bounds each checkpoint to the negotiated `max_frame_body` and sends further parts as separate checkpoints with consecutive `seq`; (b) C2 sessions negotiate `max_frame_body` up to the 1 MiB hard cap; (c) add request continuation frames | (a): no protocol change and bounded allocation stay intact (INV-RPC-28); needs SEAM-25 to confirm that splitting a checkpoint keeps its evidence semantics | M0 with SEAM-25 and SEAM-03 |
 | OD-RPC-20 | (0.3) What a `STREAM_CREDIT` on stream 0 means: §3.3 admits stream 0 for it, but no session-scoped event consumes a credit (`EVENT` is a stream frame) | (a) refused as `PROTOCOL_VIOLATION` until a session-scoped credited event is defined; (b) a session-wide credit pool that every stream draws on; (c) a credit for streams not yet opened (raises `initial_event_credits` for later streams) | (a): fail closed and reversible, since a later minor can define (b) or (c) under a feature bit without breaking a peer that never sends it | M0 |
+| OD-RPC-21 | (0.11) What the bed peers send as HELLO `schema_bundle_digest` (§3.6) before a shared schema-bundle digest exists. Both bed peers send 32 zero bytes: nv-stx-lb's initiator HELLO (`services/nv-stx-lb/src/session.rs`, since P5-3c-2 #584) and nv-stx-storage's acceptor `HelloAck.hello` (`services/nv-stx-storage/src/acceptor.rs`), agreed between the two in #576. `hello::validate_hello` checks only the length, and §3.6 makes a mismatch a logged build-defect alarm, never a refusal, so the interim value refuses nothing, and it detects nothing either | (a) 32 zero bytes until `nv_stx_rpc::hello::schema_bundle_digest()` exists (the SHA-256 of `schemas/rpc/v1/*` as committed, generated by `cargo xtask codegen`, since `nv-stx-rpc` has no `build.rs`), then both peers send it in the same change; (b) compute and send a digest now in each service; (c) drop the field from HELLO | (a): the zero value is an explicit interim, not the digest of any bundle; no peer treats a zero digest as a match or as proof of schema equality, and nothing may depend on the digest until (a)'s exit lands; (c) would be a wire change for no gain | M0 freeze, with the `rpc-v1` schema-bundle generator |
 
 ## 13 Change protocol
 
