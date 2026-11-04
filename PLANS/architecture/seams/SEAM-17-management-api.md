@@ -3,9 +3,9 @@
 | Field | Value |
 |---|---|
 | Seam ID / slug / code | SEAM-17 / management-api / MGT |
-| Version | 0.14 (draft for M0 freeze) |
+| Version | 0.15 (draft for M0 freeze) |
 | Status | Draft: [ARCH] items are architecture decisions; [PROPOSED] items need M0 review |
-| Date | 2 November 2026 |
+| Date | 4 November 2026 |
 | Guarding skill | `.claude/skills/nv-stx-seam-management-api/SKILL.md` |
 | nv-stx services and tools involved | **nv-stx-agent** with its built-in management host (one resident process, OD-MGT-30 closed: operator decision, 31 October 2026 (D16); path `services/nv-stx-agent/` proposed; owner and server: the management router on every enabled card, node authentication, discovery, host installation journal, package/upload/install/upgrade lifecycle, configuration broker, enrollment/console-binding endpoints, local sockets `agent.mgmt.local`, `agent.admin.local` and `agent.recovery.local` for `nv-stxctl`, `/v1/recovery`, dispatch to product handlers over `nvpv/1` (provider processes) and over the SCC (CP-018 and CP-019 statically linked in nv-stx-storage, CP-021 in nv-stx-lb, §3.2.1), the supervisor-channel (SCC) message set to local nv-stx services, on the socket SEAM-19 §3.7 provides); **nv-stx-helper** and **nv-stx-updater** (root oneshots of the core package, SEAM-19 §3.6: execute the root-requiring effects of this seam's routes from typed requests the agent queues after journaling them); **nv-stx-lb** (managed service: reports readiness, configuration generations, footprint and diagnostics over the SEAM-19 supervisor channel; answers `ProductDispatch(S3Adapter)` for its statically linked CP-021 over the SCC (§3.2.1); serves the restricted HAProxy readiness endpoint `lb.readiness`; receives drain/config; opens no management HTTP listener of its own); **nv-stx-storage** (managed service, same channel; supplies storage discoveries, pool state and capability reports projected by MGT routes; answers `ProductDispatch(Authorization)` and `ProductDispatch(Metadata)` for its statically linked CP-018 and CP-019 over the SCC, §3.2.1); **nv-stx-kms** (managed service on dedicated cards; KMS administration is reached through MGT route shapes and conventions, semantics in SEAM-22); **nv-stx-console** (name: [PROPOSED] decision, named by product owner 31 Oct 2026; client of every card's node API through the console channel; serves its own console-authority routes (SEAM-23) and, in its PDK role, the `/dev/v1` API whose schemas this seam owns); **nv-stx-verifier** (name: [PROPOSED] decision, named by product owner 31 Oct 2026; client and server of admission routes `S/admission/*`; never approves a requester through a management call); **extension host and plugin workers** (configuration callbacks executed for the broker; descriptors read from admitted artifacts; product handlers run outside the host: CP-023 and the other provider processes (CP-005, CP-006, CP-020, authentication providers) are reached over `nvpv/1`; CP-018, CP-019 and CP-021, statically linked into nv-stx-storage and nv-stx-lb (SEAM-01 §3.6), are reached through the SCC dispatch pair of the data service that links them (§3.2.1)); **nv-stxctl** (local login console over `agent.mgmt.local`, `development enable/disable` over `agent.admin.local`, recovery over `agent.recovery.local`, and remote CLI over HTTPS, generated from OpenAPI); **nv-stx-plugin** and the **PDK MCP adapter** (`tools/pdk-mcp`, package `nv-stx-pdk-mcp`; clients of `/dev/v1` and of the ordinary node/cluster API through the PDK console); Claude Code `/nv-dev-*` commands and `nv-stx-dev-*` skills (consumers of discovery, `/dev/v1` and `NOT_AVAILABLE` reporting). Third parties: HAProxy (reads the nv-stx-lb readiness endpoint only), TiKV/PD (indirect: cluster-authority records through CP-019; never reachable through a management route), external identity providers (through admitted `AuthenticationProvider` packages behind `/v1/auth`), browsers (the later graphical console, a client of the same API), NVIDIA platform software (projected through node `/capabilities` and `/services`; no vendor-command proxy), BMC/out-of-band tools (outside this API) |
 | Owning crates | `crates/nv-stx-mgmt-api/` (route registry, operation IDs, resource envelope, error codes, warnings, pagination and idempotency types, discovery/readiness/footprint schemas, package/upload/upgrade/enrollment/recovery types, PCFG descriptor profile and pure validation engine, product-dispatch bodies of contract family `nv-stx.mgmt-handler.v1`, the complete supervisor-channel (SCC) message set of `schemas/rpc/mgmt/v1/service-control.proto` (§3.21.1; `nv-stx-runtime::supervisor` implements both ends, SEAM-19 §3.7), host-journal payload types, coverage-manifest types, OpenAPI generation; feature `client` = generated HTTP client; feature `dev` = `/dev/v1` types); `services/nv-stx-agent/src/mgmt/` (proposed path; router, listeners, built-in handlers, MGT host-journal payloads, local sockets, dispatcher, agent side of the SCC, read-only development-mode projection, recovery); `tools/nv-stxctl/`. `crates/nv-stx-mgmt-api/` declares `[package.metadata.nv-stx] seams-owned = ["SEAM-17"]` and exposes `pub const SEAM_VERSION: &str = "0.1";` (brief §4). `services/nv-stx-agent` and `tools/nv-stxctl` declare `seams-owned = []` and list "SEAM-17" in `seams-consumed`. Their SEAM-17 enforcement points carry `// SEAM-17 INV-MGT-NN:` comments (SEAM-01 §3.2) |
@@ -611,8 +611,16 @@ sequenceDiagram
   end
 ```
 
-If the journal append fails, nothing is acknowledged and the response is 503 kind `resource_exhausted`
-(`MGT_LOCAL_PERSIST_FAILED`); read-only diagnosis stays available [ARCH] (ADMIN §1.1 L36; MVP §3 L206). An administrator is never told a
+If the journal append fails, nothing is acknowledged; read-only diagnosis stays available [ARCH] (ADMIN §1.1 L36;
+MVP §3 L206). (0.15) Which error depends on whether the batch can have reached the file [PROPOSED] (SEAM-20
+INV-ERR-13; nv-stx ruling, 4 November 2026):
+- refused before the batch's first `write()` (state budget refused, journal `ReadOnly` or damaged, journal not
+  openable): 503 kind `resource_exhausted` (`MGT_LOCAL_PERSIST_FAILED`, effect `none`);
+- the `write()` or `fdatasync()` itself failed: the batch may or may not be durable, so the response is SEAM-20
+  `ERR_OUTCOME_UNKNOWN` (kind `outcome_unknown`, effect `unknown`, retry `reconcile`) with a
+  `ReconcileRef::Operation`, and the restart replay decides the outcome. The store stays refused until that replay.
+
+An administrator is never told a
 committed action was rolled back because the client cancelled [ARCH] (ADMIN §3 L101).
 
 ### 3.7 Long-running operations
@@ -740,7 +748,7 @@ proposes names and meanings, SEAM-20 approves kind, retry and effect; ordinals a
 
 | Ordinal | Code | Kind | HTTP | Retry | Meaning | Source |
 |---|---|---|---|---|---|---|
-| 1 | `MGT_LOCAL_PERSIST_FAILED` | `resource_exhausted` | 503 | `after_change` | The host journal cannot durably record the mutation or its audit record (I/O error, journal `ReadOnly`, state budget full); nothing acknowledged | [ARCH] (ADMIN §1.1 L36; MVP §3 L206) |
+| 1 | `MGT_LOCAL_PERSIST_FAILED` | `resource_exhausted` | 503 | `after_change` | The host journal refused the batch holding the mutation or its audit record before writing it (journal `ReadOnly` or damaged, state budget full, journal not openable); nothing written, nothing acknowledged. (0.15) A failed `write()` or `fdatasync()` is SEAM-20 `ERR_OUTCOME_UNKNOWN` instead (§3.6) | [ARCH] (ADMIN §1.1 L36; MVP §3 L206) |
 | 2 | `MGT_MODE_ENTRY_REJECTED` | `state_conflict` | 409 | `after_change` | Development entry preconditions unmet; `params.reasons[]` names each failed check (§3.18.2); nothing discarded or migrated | [ARCH] (PDE §3 L58; MVP §3 L252) |
 | 3 | `MGT_FIELD_INVALID` | `validation_failed` | 422 | `no` | One or more fields failed schema or semantic validation; details in `field_errors[]` | [ARCH] (PCFG §4 L93) |
 | 4 | `MGT_FIELD_NOT_INTEGER` | `validation_failed` | 422 | `no` | Field-error code: a fraction or non-integer token for an `integer` field | [ARCH] (PCFG §2 L29) |
@@ -1136,7 +1144,7 @@ column are copied here unchanged; a disagreement about an owner goes through SEA
 | `TrustAnchor` | `0x8011` `TrustPolicy` | yes | DEP | Package-trust roots, console expected-trust, revocation lists with generation | yes |
 | `LocalAccount` | `0x8060` `LocalAccountVerifier` | yes | AUZ (SEAM-14) | Username, password verifier (qualified KDF output), roles at node authority, state, credential generation | verifier: replaced, never logged |
 | `Session` | `0x0061` `SessionRevocation` | no | AUZ (SEAM-14) | Token hashes, principal, issuer, audience, expiries, generation; revocations | no (expired ones compacted) |
-| `EnrollmentClaim` (pending, all kinds) | `0x8023` `EnrollmentClaim` | yes | MGT / CON | Kind (code per §3.17.1: 1 `console_pairing`, 2 `transfer`, 3 `reauthorization`, 4 `node_activation`, 5 `cluster_join`), secret hash, expiry, state, consumer identity; for console claims the sealed `device_code`, `request_nonce` and request ID (SEAM-23 §3.4.2), carried as a sub-map whose CDDL SEAM-23 contributes in `host-journal-con.v1.cddl` and which `host-journal-mgt.v1.cddl` references; a consumed `node_activation` or `cluster_join` claim stays here with `state = consumed`, a consumed console claim moves to `0x8020` | consumed claims: yes [ARCH] (DIST §2.1 L51) |
+| `EnrollmentClaim` (pending, all kinds) | `0x8023` `EnrollmentClaim` | yes | MGT / CON | Kind (code per §3.17.1: 1 `console_pairing`, 2 `transfer`, 3 `reauthorization`, 4 `node_activation`, 5 `cluster_join`), secret hash, expiry, state, consumer identity ((0.15) payload v1 below: the `node_activation` body holds claim ID, secret hash and generation, state, consumer, revision and the node realm, and no expiry until payload version 2); for console claims the sealed `device_code`, `request_nonce` and request ID (SEAM-23 §3.4.2), carried as a sub-map whose CDDL SEAM-23 contributes in `host-journal-con.v1.cddl` and which `host-journal-mgt.v1.cddl` references; a consumed `node_activation` or `cluster_join` claim stays here with `state = consumed`, a consumed console claim moves to `0x8020` | consumed claims: yes [ARCH] (DIST §2.1 L51) |
 | Consumed `console_pairing`/`transfer`/`reauthorization` claim | `0x8020` `ConsumedClaim` | yes | CON (SEAM-23 §3.5.1) | Claim ID, kind, consumption binding | yes |
 | `ConsoleBinding` | `0x8021` `ConsoleBinding` | yes | CON (SEAM-23 §3.5.1) | Console identity, binding and credential generations, delegated groups, card ceiling, channel flag, state | revocation history: yes |
 | `ClusterAssociation` | `0x0022` `ClusterAssociation` | no | TOP / CON | `cluster_id`, association generation, cluster authority endpoints | yes |
@@ -1160,6 +1168,39 @@ The batch rule (SEAM-19 adopts it) [PROPOSED; ARCH ordering (ADMIN §3 L100)]: a
 SEAM-19 batch (`batch_start` … `batch_end`) containing the changed records, its `Operation`, its
 `IdempotencyRecord` and its `AuditRecord`, acknowledged after one `fdatasync`; a batch without `batch_end` at
 replay time is discarded as a whole. Group commit may combine batches arriving within 5 ms [PROPOSED].
+
+(0.15) [PROPOSED] **The `0x8023` `EnrollmentClaim` payload, version 1** (`host-journal-mgt.v1.cddl`; WP-D0-05 S4b).
+This seam defines every byte of it: the envelope and the kind-4 `node_activation` body.
+- **Envelope** `enrollment-claim-v1 = {1: kind, 2: body}`. `kind` is the §3.17.1 code, 1..5; any other kind is
+  refused. A kind-4 body must decode as `node-activation-claim-v1`. Bodies of kinds 1, 2, 3 and 5 are well-formed
+  nvstx-dcbor-v1 items that the node-activation reader does not interpret. Their CDDL comes with their slices (the
+  console sub-map from SEAM-23's `host-journal-con.v1.cddl`).
+- **Kind-4 body** `node-activation-claim-v1`:
+
+  | Key | Field | Rule |
+  |---|---|---|
+  | 1 | `claim_id` | 16-byte `EnrollmentClaimId` |
+  | 2 | `secret_hash` | SHA-256 (32 bytes) of the secret's text; never the secret |
+  | 3 | `secret_generation` | uint ≥ 1 |
+  | 4 | `state` | 1 open, 2 consumed |
+  | 5 | `consumed_by` | 16-byte `PrincipalId`, present exactly when the state is consumed |
+  | 6 | `rev` | uint ≥ 1 |
+  | 7 | `realm` | the node realm's 16-byte `RealmId` |
+
+  The node realm is written once, with the claim, and reused at every start, never minted again (SEAM-14 §3.19).
+  There is no expiry field yet: the claim lifetime is open (S4 gate S4-4) and arrives as payload version 2.
+- **Common rules.** Integer keys and `payload_version = 1`; an unknown key or an unknown version is refused.
+- **Codec.** `nv_stx_auth::node::journal`. The crate that owns SEAM-14's `ActivationClaim` implements this seam's
+  bytes, so it consumes SEAM-17 here. Golden vectors come from the independent reference
+  `tools/fixture-ref/auz_host_journal_ref.py`.
+- **Fold.** A reader folds `0x8023` kind-4 records in journal order, and the latest is the claim. These are
+  corruption, never "latest wins", and leave the store refused (`MGT_LOCAL_PERSIST_FAILED` for mutations, never an
+  unclaimed node) [ARCH] (ADMIN §1.1 L36):
+  - a second `claim_id` or a changed `realm`;
+  - a `rev` that does not increase;
+  - `consumed` followed by `open`.
+
+  A consume writes the consumed claim and the first administrator's `0x8060` in one batch.
 
 [PROPOSED] Forbidden content, enforced by a schema lint on `host-journal-mgt.v1.cddl` and on the decoded journal:
 tenant, namespace or bucket records, object names, product local-user records, billing records, secret values or
@@ -3148,7 +3189,8 @@ Management errors are SEAM-20 problem documents (§3.8): clients classify by the
 [ARCH] If the host cannot safely persist a mutation or its audit record it rejects the mutation and keeps
 read-only diagnosis; exhausted state/reserves make affected mutations fail explicitly; reserve capacity for
 diagnosis and recovery (ADMIN §1.1 L36; MVP §3 L204-L206). [PROPOSED] Failures map to kind `resource_exhausted`
-with `detail_code` `MGT_LOCAL_PERSIST_FAILED` (I/O error, SEAM-19 journal state `ReadOnly`, state budget full) or
+with `detail_code` `MGT_LOCAL_PERSIST_FAILED` (refused before the first write: SEAM-19 journal state `ReadOnly`,
+state budget full; (0.15) a failed `write()` or `fdatasync()` is SEAM-20 `ERR_OUTCOME_UNKNOWN`, §3.6) or
 `TEL_AUDIT_RESERVE_FULL` (audit reserve tier reached, SEAM-18 §3.9); recovery, local-only and teardown batches
 use the reserve (SEAM-19 §3.20) so an operator can always remove a broken provider or reduce state.
 
@@ -3773,3 +3815,18 @@ skill `.claude/skills/nv-stx-seam-management-api/SKILL.md` and the router skill 
   - **§3.15:** the reconciliation paragraph names `upgrade::committing_gate` and SEAM-19 §3.18.2's gate rule.
   - **Added:** CT-MGT-75. No INV or OD is added, renumbered or retired.
   - **Code:** `nv-stx-mgmt-api::upgrade` gains `committing_gate()`. `SEAM_VERSION` moves to 0.14.
+- 0.15, 4 November 2026 (lane nv-stx3, WP-D0-05 S4b; with SEAM-14 0.15 (nv-stx7), on whose PR it stacks;
+  provisional, renumbered at merge in merge order):
+  - **Why:** S4b persists the node activation claim in the host journal, and nothing defined `0x8023`'s bytes.
+    nv-stx ruled on 4 November 2026 that a failed `write()` or `fdatasync()` is an unknown outcome, not "nothing
+    applied".
+  - **§3.13.1:** a new paragraph gives the `0x8023` payload, version 1. It has the envelope `{1: kind, 2: body}` and
+    the kind-4 `node_activation` body (`claim_id`, `secret_hash`, `secret_generation`, `state`, `consumed_by`,
+    `rev`, `realm`). It also names the fold rules that count as corruption, and the codec home,
+    `nv_stx_auth::node::journal`. The owner column is unchanged and still copies SEAM-19.
+  - **New schema:** `schemas/records/mgmt/host-journal-mgt.v1.cddl`.
+  - **Persist failures (§3.6, the §3.8 `MGT_LOCAL_PERSIST_FAILED` row, §3.28):** the code now covers only a batch
+    refused before its first write. A failed `write()` or `fdatasync()` is SEAM-20 `ERR_OUTCOME_UNKNOWN` with a
+    `ReconcileRef::Operation` (SEAM-20 INV-ERR-13). The registered message ("nothing was applied") already says this.
+  - **IDs:** no INV, CT or OD is added, renumbered or retired.
+  - **Code:** `SEAM_VERSION` moves to 0.15. The codec lands in nv-stx-auth, whose `seams-consumed` gains SEAM-17.

@@ -17,12 +17,13 @@ use nv_stx_auth::AuthError;
 use nv_stx_auth::local::{
     AccountKey, Attempt, AttemptLimiter, LocalAccountAuthenticator, LocalCredentialRecord,
     LocalCredentialStore, LoginChannel, LoginName, MECHANISM_LOCAL, PasswordPolicy, PhcString,
-    SecretBytes, StoreError,
+    Recorded, SecretBytes, StoreError,
 };
 use nv_stx_auth::node::bootstrap::{
     ActivationClaim, Bootstrap, BootstrapEvent, BootstrapStore, ClaimProof, ClaimState,
     CommitOutcome, ConsumePath, FirstAdmin,
 };
+use nv_stx_types::generation::CredentialGeneration;
 use nv_stx_types::id::{CredentialId, EnrollmentClaimId, NodeId, PrincipalId, RealmId};
 use nv_stx_types::principal::AuthorityScope;
 
@@ -131,6 +132,9 @@ struct Shared {
     fail_admin: Arc<AtomicBool>,
     fail_put: Arc<AtomicBool>,
     fail_commit: Arc<AtomicBool>,
+    /// While set, a failing switch answers `StoreError::OutcomeUnknown` (a write or fdatasync that failed after the
+    /// batch may have reached the file) instead of `Unavailable` (nothing written).
+    outcome_unknown: Arc<AtomicBool>,
     /// The realm has an administrator the claim did not create (one the store reports, e.g. a restored account).
     admin_exists: Arc<AtomicBool>,
     /// Once: another writer renews the claim just before the next commit.
@@ -153,21 +157,25 @@ impl Shared {
     }
 }
 
-fn down(flag: &AtomicBool) -> Result<(), StoreError> {
-    if flag.load(Ordering::SeqCst) {
-        Err(StoreError::Unavailable)
-    } else {
-        Ok(())
+impl Shared {
+    fn down(&self, flag: &AtomicBool) -> Result<(), StoreError> {
+        if !flag.load(Ordering::SeqCst) {
+            Ok(())
+        } else if self.outcome_unknown.load(Ordering::SeqCst) {
+            Err(StoreError::OutcomeUnknown)
+        } else {
+            Err(StoreError::Unavailable)
+        }
     }
 }
 
 impl BootstrapStore for Shared {
     fn claim(&self) -> Result<Option<ActivationClaim>, StoreError> {
-        down(&self.fail_claim)?;
+        self.down(&self.fail_claim)?;
         self.inner.lock().unwrap().claim()
     }
     fn has_node_admin(&self) -> Result<bool, StoreError> {
-        down(&self.fail_admin)?;
+        self.down(&self.fail_admin)?;
         Ok(self.admin_exists.load(Ordering::SeqCst)
             || self.inner.lock().unwrap().has_node_admin()?)
     }
@@ -176,7 +184,7 @@ impl BootstrapStore for Shared {
         claim: ActivationClaim,
         expected_rev: Option<u64>,
     ) -> Result<bool, StoreError> {
-        down(&self.fail_put)?;
+        self.down(&self.fail_put)?;
         self.inner.lock().unwrap().put_claim(claim, expected_rev)
     }
     fn commit_consume(
@@ -185,7 +193,7 @@ impl BootstrapStore for Shared {
         expected_rev: u64,
         admin: FirstAdmin,
     ) -> Result<CommitOutcome, StoreError> {
-        down(&self.fail_commit)?;
+        self.down(&self.fail_commit)?;
         if self.commit_admin_exists.swap(false, Ordering::SeqCst) {
             return Ok(CommitOutcome::AdminExists);
         }
@@ -227,8 +235,13 @@ impl LocalCredentialStore for Accounts {
             .find(|a| &a.login == login && a.record.realm == r)
             .map(|a| a.record))
     }
-    fn record_verified(&self, _: CredentialId, _: Option<PhcString>) -> Result<(), StoreError> {
-        Ok(())
+    fn record_verified(
+        &self,
+        _: CredentialId,
+        _: CredentialGeneration,
+        _: Option<PhcString>,
+    ) -> Result<Recorded, StoreError> {
+        Ok(Recorded::Current)
     }
 }
 
@@ -556,6 +569,57 @@ fn ct_auz_02_a_failing_store_refuses_and_writes_nothing() {
     }
     // PRESERVE: once the store is back the same secret consumes
     consume(&b, ClaimProof::Secret(secret.text()), 1, &pw()).unwrap();
+}
+
+/// SEAM-20 INV-ERR-13 (nv-stx ruling, 4 November 2026; SEAM-14 §6, 0.15): a store write whose outcome is unknown is
+/// answered `AuthError::OutcomeUnknown` on each writing path (create's `put_claim`, renew's `put_claim`, consume's
+/// `commit_consume`), never `AUZ_DEPENDENCY_UNAVAILABLE`; the same failure as `Unavailable` (nothing written) still is
+/// `AUZ_DEPENDENCY_UNAVAILABLE`. Both halves run on the same fixture, and the store then serves again.
+#[test]
+fn ct_auz_02_an_unknown_write_outcome_is_never_a_dependency_failure() {
+    for (unknown, want) in [
+        (true, AuthError::OutcomeUnknown),
+        (false, AuthError::DependencyUnavailable),
+    ] {
+        let (st, b) = fresh();
+        st.outcome_unknown.store(unknown, Ordering::SeqCst);
+        // SEAM-20 INV-ERR-13: create (put_claim)
+        st.fail_put.store(true, Ordering::SeqCst);
+        let e = b.create(claim_id(1)).unwrap_err();
+        assert_eq!(e, want, "create, outcome_unknown={unknown}");
+        assert_eq!(
+            e.code().is_none(),
+            unknown,
+            "{e}: only OutcomeUnknown has no AUZ code here"
+        );
+        st.fail_put.store(false, Ordering::SeqCst);
+        assert!(st.claim().is_none(), "the double wrote nothing");
+        let secret = b.create(claim_id(1)).unwrap();
+        // SEAM-20 INV-ERR-13: renew (put_claim)
+        st.fail_put.store(true, Ordering::SeqCst);
+        assert_eq!(
+            b.renew(ClaimProof::LocalRoot).unwrap_err(),
+            want,
+            "renew, outcome_unknown={unknown}"
+        );
+        st.fail_put.store(false, Ordering::SeqCst);
+        assert_eq!(st.claim().unwrap().secret_generation, 1);
+        // SEAM-20 INV-ERR-13: consume (commit_consume)
+        st.fail_commit.store(true, Ordering::SeqCst);
+        for proof in [ClaimProof::LocalRoot, ClaimProof::Secret(secret.text())] {
+            assert_eq!(
+                consume(&b, proof, 1, &pw()).unwrap_err(),
+                want,
+                "consume {proof:?}, outcome_unknown={unknown}"
+            );
+        }
+        st.fail_commit.store(false, Ordering::SeqCst);
+        assert_eq!(st.claim().unwrap().state, ClaimState::Open);
+        assert!(st.accounts().is_empty());
+        // PRESERVE: the store back, the same claim consumes and the administrator logs in
+        consume(&b, ClaimProof::Secret(secret.text()), 1, &pw()).unwrap();
+        assert_eq!(login(&st, "admin1", PW), Ok(principal(1)));
+    }
 }
 
 #[test]
