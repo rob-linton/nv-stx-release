@@ -1110,6 +1110,7 @@ Source: [SEAM-17 §12](SEAM-17-management-api.md#12-open-decisions). Skill: `nv-
 | OD-MGT-34 | Final names of the writer-lock routes and header (`/v1/namespaces/{id}/writer-locks`, `x-nv-stx-lock-token` are stated as proposed nv-stx extensions … | (a) | M0 with SEAM-06, SEAM-07 | open |
 | OD-MGT-35 | Ordering of the admin-domain `Operation` record (family `0x0A`) with a namespace-scoped mutation answered 202 | (a) two-step, as §3.7 (no new record family); (b) if SEAM-03 prefers one transaction | M0 with SEAM-03 | open |
 | OD-MGT-36 | How ADMIN's `/v1/system/recovery` (ADMIN §4 L140) relates to `/v1/recovery` and `S/recovery-plans` | (c) as §3.20: a cluster read-only recovery-status route, not an alias (the drift check forbids aliases, COV §1 L27) | M0 with SEAM-24 | open |
+| OD-MGT-37 | The `node_activation` claim secret's lifetime (SEAM-14 OD-AUZ-32; binds only the remote consume) | (b) a boot-bound lifetime on the monotonic clock (24 h proposed); a reboot expires every open secret, which a local `claim-info` replaces | DEV-0, before WP-D0-05 S4e | open |
 
 ### SEAM-18 TEL: Logs, audit, metrics, traces and rack telemetry
 
