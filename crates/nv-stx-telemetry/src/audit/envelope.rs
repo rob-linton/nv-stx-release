@@ -856,7 +856,8 @@ mod tests {
             actor: Some(ActorForm::Anonymous(proto::AnonymousActor {})),
         });
         ev.action = 0;
-        ev.outcome = Some(denied("AUZ_CREDENTIAL_UNKNOWN"));
+        // a request-head refusal (SEAM-07 §3.2 step 3): the operation is not classified yet
+        ev.outcome = Some(denied("S3_HEADER_SECTION_TOO_LARGE"));
         assert!(encode(&ev).is_ok(), "pre-parse denial");
         ev.outcome = Some(denied("access denied"));
         assert_eq!(encode(&ev), Err(AuditCodecError::Invalid("outcome.reason")));
@@ -887,7 +888,7 @@ mod tests {
         ev.action = 0;
         ev.outcome = Some(proto::AuditOutcome {
             outcome: Some(Outcome::Denied(proto::Denied {
-                reason: "AUZ_CREDENTIAL_UNKNOWN".into(),
+                reason: "S3_HEADER_SECTION_TOO_LARGE".into(),
             })),
         });
         assert!(encode(&ev).is_ok(), "pre-parse s3.access.denied");

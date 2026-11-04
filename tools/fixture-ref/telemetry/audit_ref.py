@@ -626,12 +626,13 @@ def goldens():
                                                   "resource_id": BUCKET},
                   action=GET_OBJECT, outcome=outcome, trace_id=REQ)
         g[case] = ev
-    # a denial before the operation was known (bad signature, unknown key): action 0, anonymous, system scope
+    # a denial before the operation could be classified (a request-head refusal, SEAM-07 §3.2 step 3; a SigV4 or
+    # credential denial carries its operation code): action 0, anonymous, system scope, no target resource (R4)
     ev = base(17, K_S3_DENIED)
     ev.update(stream={"scope": {"kind": 1}, "stream_kind": 3},
               source={"live": {"node_id": NODE, "service": "lb", "boot_epoch": 1}},
               actor={"anonymous": {}}, target={"scope": {"kind": 1}}, action=0,
-              outcome={"denied": {"reason": "AUZ_CREDENTIAL_UNKNOWN"}}, trace_id=REQ)
+              outcome={"denied": {"reason": "S3_HEADER_SECTION_TOO_LARGE"}}, trace_id=REQ)
     g["s3-access-denied-pre-parse"] = ev
     # unknown kinds are kept and rendered unknown(<code>)
     ev = base(12, 0x000F0001)
