@@ -1787,8 +1787,8 @@ const STD_EXPR_MACROS: &[&str] = &[
 
 /// The function names the seal scans guard (SEAM-01 0.53, MED-1): `TypedId::generate` and `ids::mint` (CT-WS-65) and
 /// the constructors of [`KERNEL_ONLY_CONSTRUCTORS`] (CT-DM-12) and [`DEV_ONLY_CONSTRUCTORS`] (each row's third
-/// column since 0.49: `for_test`, `BedCa`'s `new`); `ct_ws_65_token_pasted_paths_cover_the_constructor_seals` fails
-/// when a row names a constructor missing here.
+/// column since 0.49: `for_test`, `BedCa`'s `new`; since 0.58 `PlatformProber::bed_probe_root`);
+/// `ct_ws_65_token_pasted_paths_cover_the_constructor_seals` fails when a row names a constructor missing here.
 const SEALED_FNS: &[&str] = &[
     "generate",
     "mint",
@@ -1797,6 +1797,7 @@ const SEALED_FNS: &[&str] = &[
     "for_test",
     "seal_record",
     "set_written",
+    "bed_probe_root",
 ];
 
 /// The modules and types whose path segment, followed by a pasted one, can reach a sealed entry point: the kernel's
@@ -3228,6 +3229,13 @@ pub const DEV_ONLY_CONSTRUCTORS: &[(&str, &str, &str)] = &[
     ),
     // since SEAM-01 0.49: the bed tests' scratch CA (SEAM-13 §3.15a), whose only constructor is `new`
     ("nv-stx-identity/bed-test-pki", "BedCa", "new"),
+    // since SEAM-01 0.58: the agent's prober under an injected root (SEAM-19 §3.27). No grantee, so only the owner
+    // (nv-stx-agent) may name it; the row bites on an `include!`/`#[path]` of probe.rs from another package
+    (
+        "nv-stx-agent/bed-probe-root",
+        "PlatformProber",
+        "bed_probe_root",
+    ),
 ];
 
 /// Whether `rel` (a path relative to its package directory) is a dev-only target: integration tests, benches and
@@ -4044,6 +4052,7 @@ mod tests {
         assert_eq!(sealed, ruled);
         assert!(sealed.contains("nv-stx-kernel/test-doubles"));
         assert!(sealed.contains("nv-stx-identity/bed-test-pki"));
+        assert!(sealed.contains("nv-stx-agent/bed-probe-root"));
         // the owners' sources, read independently of the table
         let sources: &[(&str, &str)] = &[
             (
@@ -4066,6 +4075,10 @@ mod tests {
                 "BedCa",
                 include_str!("../../../crates/nv-stx-identity/src/cert/bed_pki.rs"),
             ),
+            (
+                "PlatformProber",
+                include_str!("../../../services/nv-stx-agent/src/lifecycle/probe.rs"),
+            ),
         ];
         // the inherent impl block of `ty` (from `impl Ty {` to the first column-0 `}`)
         let inherent = |src: &'static str, ty: &str| -> Option<&'static str> {
@@ -4086,6 +4099,43 @@ mod tests {
         // DENY (falsification of the oracle): the vacuous row this table once risked is caught
         assert!(!has_ctor("BedCa", "for_test"));
         assert!(!has_ctor("AuthenticatedPeer", "new"));
+        assert!(!has_ctor("PlatformProber", "for_test"));
+    }
+
+    /// CT-WS-23 (SEAM-01 0.58): `nv-stx-agent/bed-probe-root` has no grantee, so its constructor
+    /// `PlatformProber::bed_probe_root` is the owner's alone. PRESERVE: the agent itself, in product code (the
+    /// feature-gated argv path) and in its tests. DENY: any other package, its tests included (nobody is granted), and
+    /// a rename.
+    #[test]
+    fn ct_ws_23_agent_bed_probe_root_is_owner_only() {
+        const CALL: &str = "let p = PlatformProber::bed_probe_root(root);\n";
+        let l = layers();
+        assert_eq!(
+            l.dev_only_grants().get("nv-stx-agent/bed-probe-root"),
+            Some(&Vec::<String>::new())
+        );
+        let check = |pkg: &str, rel: &str, src: &str| {
+            dev_only_constructor_violations(pkg, rel, src, false, &l)
+        };
+        assert!(check("nv-stx-agent", "src/lifecycle/serve.rs", CALL).is_empty());
+        assert!(check("nv-stx-agent", "tests/serve.rs", CALL).is_empty());
+        let v = check("nv-stx-storage", "tests/probe.rs", CALL);
+        assert!(
+            v.iter()
+                .any(|m| m.contains("PlatformProber::bed_probe_root")),
+            "{v:?}"
+        );
+        let v = check("nv-stx-lb", "src/main.rs", CALL);
+        assert!(!v.is_empty(), "{v:?}");
+        let v = check(
+            "nv-stx-storage",
+            "src/x.rs",
+            "use nv_stx_agent::PlatformProber as P;\n",
+        );
+        assert!(
+            v.iter().any(|m| m.contains("renames PlatformProber")),
+            "{v:?}"
+        );
     }
 
     /// CT-WS-23 (SEAM-01 0.49, D36 D9-1 plan §2.3): `AuthenticatedPeer::for_test` (D9-0) sits behind the sealed
@@ -5666,9 +5716,19 @@ mod tests {
     }
 
     /// One package of a [`pkg_dir`] tree: `name` with its directory under `root`.
+    /// A package rooted in a scratch tree. It declares each feature `[mint.dev-only]` seals on it, as its real manifest
+    /// does (since 0.58 the agent's `bed-probe-root`), so a scan fixture never trips the seal table's "does not declare"
+    /// check; that check's own DENY builds its package with `test_pkg`.
     fn tree_pkg(root: &Path, name: &str, sub: &str) -> Pkg {
         let mut p = test_pkg(name, json!({}), &[]);
         p.dir = root.join(sub);
+        for sealed in layers().dev_only_grants().keys() {
+            if let Some((owner, feat)) = sealed.split_once('/')
+                && owner == name
+            {
+                p.features.entry(feat.to_owned()).or_default();
+            }
+        }
         p
     }
 
