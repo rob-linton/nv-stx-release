@@ -2479,18 +2479,36 @@ fn token_paste_sites(code: &str, kinds: &KindNames) -> Vec<(usize, String)> {
             .map(|m| brace_span(b, m.end() - 1))
             .chain(impl_items(code).into_iter().map(|i| i.body))
             .collect();
+        // SEAM-01 INV-WS-40: (0.62, /check-security on e69e8766, MED-1 and MED-2) only an associated type (an item at
+        // the top level of an `impl` or `trait` body) is exempt: an alias in a function body inside one is a free alias
+        // (`fn f() { type Q = <W as Tr>::It; <Q>::generate(e) }`), and the right-hand side is read through redundant
+        // parentheses, `&` and lifetimes ([`qualified_type`]: `type Z = (<X as Tr>::Key);`)
+        let depth = |o: usize, at: usize| {
+            b.get(o..at)
+                .unwrap_or_default()
+                .iter()
+                .fold(0isize, |d, &c| match c {
+                    b'{' => d + 1,
+                    b'}' => d - 1,
+                    _ => d,
+                })
+        };
         for a in type_aliases(code) {
-            if blocks.iter().any(|&(o, e)| o < a.start && a.start < e) {
+            if blocks
+                .iter()
+                .any(|&(o, e)| o < a.start && a.start < e && depth(o, a.start) == 1)
+            {
                 continue;
             }
             let (rs, re) = a.rhs;
             let rhs = code.get(rs..re).unwrap_or_default();
             let pasted = rhs.match_indices('$').any(|(k, _)| not_crate(rs + k));
-            if pasted || rhs.trim_start().starts_with('<') {
+            if pasted || rhs.trim_start().starts_with('<') || qualified_type(rhs) {
                 out.push((
                     a.start,
                     "a free type alias of a pasted type or a qualified path (`type Q<K> = $t<K>;`, `type Z = <X as \
-                     Tr>::Key;`): a call through it names a type the scans cannot see"
+                     Tr>::Key;`; one in a function body counts as free): a call through it names a type the scans cannot \
+                     see"
                         .to_owned(),
                 ));
             }
@@ -8165,15 +8183,43 @@ mod tests {
         ] {
             gen_refused(src, "on a local type alias the scan cannot resolve");
         }
+        // DENY 16 (/check-security on e69e8766, MED-1 and MED-2): an alias of a qualified path in a function body, even
+        // inside an impl, is a free alias, refused where it is defined, so no spelling of the call (`<Q>::generate`,
+        // `Q::<>::generate`, `type R2 = Q;`, `use Q as Y;`, `impl Tr for Q`) reaches TypedId through it; and a free
+        // alias's right-hand side is read through redundant parentheses (`type Z = (<…>::It);`). Until 0.62 the second
+        // case below was a PRESERVE: an alias in a function body is now refused with no `generate` at all, fail closed
+        for src in [
+            "impl W { fn f(e: &mut E) -> R { type Q = <Wrap<CommitId> as Id>::It; <Q>::generate(e) } }",
+            "impl W { fn f() { type Q = <W as Id>::It; let _q: Option<Q> = None; } }",
+            "impl Tr for W { fn f(e: &mut E) -> R { type Q = <Wrap<CommitId> as Id>::It; Q::<>::generate(e) } }",
+            "impl W { fn f(e: &mut E) -> R { type Q = <Wrap<CommitId> as Id>::It; type R2 = Q; R2::generate(e) } }",
+            "impl W { fn f(e: &mut E) -> R { type Q = <Wrap<CommitId> as Id>::It; use Q as Y; Y::generate(e) } }",
+            "fn f(e: &mut E) -> R { type Z = <Wrap<CommitId> as Id>::It; struct L; impl Tr for Z { fn n(e: &mut E) -> \
+             Self { Self::generate(e).unwrap() } } }",
+            "type Z = (<Wrap<CommitId> as Id>::It);\nfn f(e: &mut E) -> R { <Z>::generate(e) }",
+            "type Z = ((<Wrap<CommitId> as Id>::It));\nuse self::Z as Y;\nfn f(e: &mut E) -> R { Y::generate(e) }",
+            "pub type Z = &'static (<Wrap<CommitId> as Id>::It);",
+        ] {
+            // the whole per-file scan check-layers runs ([`mint_scan`]: the free-alias rule is a token-paste rule)
+            let e = mint_scan("nv-stx-lb", "src/lib.rs", src, false, &l);
+            assert!(
+                e.iter()
+                    .any(|x| x.contains("a free type alias of a pasted type or a qualified path")),
+                "{src}: {e:#?}"
+            );
+        }
         // PRESERVE: the same shapes with no `generate` (the real tree's CP-019 `type Snapshot = <TikvAuthority as
-        // PolicyStateStore>::Snapshot;` among them), and an associated-type alias drawn through nothing
+        // PolicyStateStore>::Snapshot;` among them): an associated type at the top level of an impl or trait body, also
+        // one in an impl inside a function body; clean under the whole per-file scan
         for src in [
             "impl Tr for <super::FileKeyStore as Id>::It { fn f(&self) -> u8 { 0 } }",
             "impl PolicyStateStore for S9Store<'_> { type Snapshot = <TikvAuthority as PolicyStateStore>::Snapshot; \
              async fn snapshot(&self) -> R<Self::Snapshot> { self.0.snapshot().await } }",
-            "impl W { fn f() { type Q = <W as Id>::It; let _q: Option<Q> = None; } }",
+            "fn f() { struct L; impl Tr for L { type Snap = <W as Id>::It; fn g(&self) -> u8 { 0 } } }",
+            "trait Tr2 { type Snap; fn g(&self) { let _ = 0; } }\nimpl Tr2 for L { type Snap = (<W as Id>::It); }",
         ] {
-            gen_clean(src);
+            let e = mint_scan("nv-stx-lb", "src/lib.rs", src, false, &l);
+            assert!(e.is_empty(), "{src}: {e:#?}");
         }
         // PRESERVE (P1, P2, P4, P5, P5b, P8)
         for src in [
