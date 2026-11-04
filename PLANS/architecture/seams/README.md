@@ -792,6 +792,7 @@ Source: [SEAM-08 §12](SEAM-08-lb-storage-rpc.md#12-open-decisions). Skill: `nv-
 | OD-RPC-18 | Does `nvrpc/1` carry the CP-019 broker's `InfraCatalog`/`AdminDomain`/metadata-health operations for nv-stx-agent and `nv-stx-provider@cp-023` (SEAM-12 E-22, SEAM-03 OD-MD-09)? | (b): no; nv-stx-agent and CP-023 reach the broker over SEAM-12 `storage.broker.local` (0x0026, OD-NET-23 (a)) with SEAM-03's broker protocol (OD-MD-09); HELLO roles stay {`Lb`, `Storage`}; service 5 `BROKER` stays reserved and unused, is rejected with `METHOD_UNSUPPORTED` and is never reassigned; no nv-stx-agent → `nv-stx-rpc` edge | M0 with SEAM-03, SEAM-01, SEAM-12, SEAM-17, SEAM-19 | open |
 | OD-RPC-19 | How a C2 `AppendMeterCheckpoint` larger than `max_frame_body` crosses (up to 832 KiB against a 64 KiB default frame) | (a): the LB bounds each checkpoint to the negotiated limit and splits by consecutive `seq`; no protocol change (INV-RPC-28); SEAM-25 still to confirm that a split checkpoint keeps its evidence semantics | M0 with SEAM-25 and SEAM-03 | open |
 | OD-RPC-20 | What a `STREAM_CREDIT` on stream 0 means (no session-scoped event consumes a credit) | (a): refused as `PROTOCOL_VIOLATION` until a session-scoped credited event is defined; reversible under a later feature bit | M0 | open |
+| OD-RPC-21 | What the bed peers send as HELLO `schema_bundle_digest` before a shared schema-bundle digest exists (both send 32 zero bytes today) | (a): keep 32 zero bytes until `nv_stx_rpc::hello::schema_bundle_digest()` exists, then both peers send it; a zero digest is never a match or proof of schema equality | M0 | open |
 
 ### SEAM-09 TR: Payload transport and typed buffers
 
@@ -1173,6 +1174,7 @@ Source: [SEAM-19 §12](SEAM-19-deployment-runtime.md#12-open-decisions). Skill: 
 | OD-DEP-32 | Host match for `generic-host` presets and BOMs (D35): `ResourcePreset.card`/`PlatformBom.card` cannot name a generic host | (a) a `HostMatch { host_class, instance_type?, cpu_model? }` beside `CardMatch`, and `PlatformBom` host facts | DEV-0 on generic hosts (D35 item 2) | open |
 | OD-DEP-33 | The §3.23 statistic for idle core counters: G2a's A/A found a relative ±1 % of a near-zero idle baseline unresolvable (RULE 3) | (a) slice-attributed absolute [ARCH] budgets as a one-sample, one-sided 95 % upper bound (t(0.95; n − 1)), inconclusive above 50 % of the budget, `not demonstrated` apart from `not met`; relative ±1 % kept for workload throughput/latency only; pre-registered background `NO DATA` rule | M0 (WP-M0-20) | open |
 | OD-DEP-34 | How the core `.nvx` exposes the core executables to the §3.15 step 9 ELF checks while its payload is the `.deb` | (a) the three binaries as `.nvx` entrypoints plus the `.deb`, each `data.tar` executable checked byte-identical to its verified entrypoint before install | DEV-0 (WP-D0-02 slice B) | open |
+| OD-DEP-35 | The form of manifest `target.bsp` entries against the node's BOM `os.bsp` release (§3.15 "Version facts") | (a) exact match to the node's `os.bsp` release, as today | M0 freeze | open |
 
 ### SEAM-20 ERR: Error taxonomy, retries and idempotency
 

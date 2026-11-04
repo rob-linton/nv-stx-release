@@ -178,8 +178,9 @@ fn doc_safe(s: &str) -> bool {
     !s.chars().any(char::is_control) && !s.contains("*/")
 }
 
-/// The kind marker name of an ID type (`TenantId` → `TenantKind`).
-fn kind_marker(name: &str) -> String {
+/// The kind marker name of an ID type (`TenantId` → `TenantKind`); also how `check-layers` resolves a kind marker at
+/// a mint call site (SEAM-01 0.53).
+pub(crate) fn kind_marker(name: &str) -> String {
     format!("{}Kind", name.strip_suffix("Id").unwrap_or(name))
 }
 
