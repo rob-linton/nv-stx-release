@@ -356,6 +356,10 @@ pub fn check(ws: &Workspace, layers: &Layers) -> Findings {
                     .strip_prefix(&p.dir)
                     .map(|r| r.to_string_lossy().into_owned())
                     .unwrap_or_else(|_| path.clone());
+                // SEAM-09 INV-TR-45 (CT-WS-66): the buffer broker's sealed entry points, every target
+                for e in buffer_seal_violations(&p.name, &rel, &text) {
+                    f.err(format!("INV-WS-40: {path}: {e}"));
+                }
                 files.push((rel, text));
             }
         }
@@ -405,6 +409,11 @@ pub fn check(ws: &Workspace, layers: &Layers) -> Findings {
                     }
                     // an included file is compiled as the includer's: read it under the includer's kind
                     for e in mint_seal_violations(&p.name, rel, ttext) {
+                        f.err(format!("INV-WS-40: {shown} (included from {rel}): {e}"));
+                    }
+                    // an included file is read under the includer's location: only an include from the kernel's
+                    // buffers module may carry a sealed buffer entry point
+                    for e in buffer_seal_violations(&p.name, rel, ttext) {
                         f.err(format!("INV-WS-40: {shown} (included from {rel}): {e}"));
                     }
                 }
@@ -1508,6 +1517,45 @@ pub fn mint_seal_violations(pkg: &str, rel: &str, src: &str) -> Vec<String> {
         }
     }
     v
+}
+
+/// The buffer broker's sealed entry points (SEAM-09 0.12 §3.4; SEAM-01 INV-WS-40, CT-WS-66), as (what, pattern over
+/// [`scan_code`] text). `nv-stx-transport/mint` exposes them, and the kernel's `buffers` feature enables it, so feature
+/// unification compiles them into every crate whose graph links the kernel with `buffers` (lb, storage, object-io): the
+/// cfg gate is not a seal and this scan is. Each is matched by its name, so an imported or re-exported path is caught at
+/// the `use` and at the call alike; the module `mint` is matched on any path segment after it (`mint::mint`,
+/// `mint::{..}`, `mint::*`), but not on a turbofish (`mint::<K>`, the kernel's SEAM-02 ID minter `ids::mint`), and a
+/// rename (`mint as x`) is refused.
+pub const BUFFER_SEALED_SITES: &[(&str, &str)] = &[
+    ("verify::seal_record", r"\bseal_record\b"),
+    ("TypedBuf::set_written", r"\bset_written\b"),
+    ("the mint module", r"\bmint\s*::\s*[A-Za-z_{*]"),
+    ("a rename of mint", r"\bmint\s+as\b"),
+];
+
+/// SEAM-01 INV-WS-40 (CT-WS-66; SEAM-09 INV-TR-45): only `nv-stx-transport` (the owner) and the kernel's
+/// `resources::buffers` module (`src/resources/buffers/`, the broker and `HostLease::into_verified`) may reach the
+/// broker's sealed entry points: the record verifier `verify::seal_record`, the constructor `mint::mint` and the write
+/// count `TypedBuf::set_written`. Every target counts (tests and examples too: a feature-unified build compiles them),
+/// and the rest of the kernel is refused like any other package. `rel` is the file's path relative to the package
+/// directory.
+pub fn buffer_seal_violations(pkg: &str, rel: &str, src: &str) -> Vec<String> {
+    if pkg == "nv-stx-transport"
+        || (pkg == "nv-stx-kernel" && rel.starts_with("src/resources/buffers/"))
+    {
+        return Vec::new();
+    }
+    let code = scan_code(src);
+    let mut v = BTreeSet::new();
+    for (what, pat) in BUFFER_SEALED_SITES {
+        if Regex::new(pat).is_ok_and(|re| re.is_match(&code)) {
+            v.insert(format!(
+                "{pkg} reaches {what}: the buffer broker's sealed entry points are the kernel's resources::buffers \
+                 only (SEAM-09 INV-TR-45)"
+            ));
+        }
+    }
+    v.into_iter().collect()
 }
 
 /// A `[kms-providers]` package may name only its listed `nv_stx_kms_core` modules (CT-WS-37).
@@ -3261,5 +3309,104 @@ mod tests {
             )
             .is_empty()
         );
+    }
+
+    /// CT-WS-66 (INV-WS-40; SEAM-09 INV-TR-45). DENY: every route to the buffer broker's sealed entry points from
+    /// another package, or from the kernel outside `resources::buffers`, in any target. PRESERVE: the owner, the
+    /// kernel's buffers module, comments and strings, and the kernel's SEAM-02 ID minter `ids::mint::<K>`.
+    #[test]
+    fn ct_ws_66_buffer_seals_reach_only_the_kernel_buffers_module() {
+        let deny: &[(&str, &str, &str)] = &[
+            (
+                "nv-stx-object-io",
+                "src/pipeline/get.rs",
+                "fn f(b: B, m: &[u8], h: &H, c: &C) { let _ = nv_stx_transport::verify::seal_record(b, m, h, c); }",
+            ),
+            (
+                "nv-stx-object-io",
+                "src/a.rs",
+                "use nv_stx_transport::verify::seal_record;\nfn f() { let _ = seal_record; }",
+            ),
+            (
+                "nv-stx-storage",
+                "src/windows.rs",
+                "fn f(b: &mut B) { let _ = b.set_written(10); }",
+            ),
+            ("nv-stx-lb", "src/x.rs", "use nv_stx_transport::mint::mint;"),
+            (
+                "nv-stx-lb",
+                "src/x.rs",
+                "use nv_stx_transport as t;\nfn f() { let _ = t::mint::mint::<R>; }",
+            ),
+            (
+                "nv-stx-lb",
+                "src/x.rs",
+                "use nv_stx_transport::{mint as m};",
+            ),
+            ("nv-stx-lb", "src/x.rs", "use nv_stx_transport::mint::*;"),
+            (
+                "nv-stx-lb",
+                "src/x.rs",
+                "use nv_stx_transport::mint::{mint as g};",
+            ),
+            ("nv-stx-lb", "src/x.rs", "fn f() { let _ = r#seal_record; }"),
+            // the kernel outside its buffers module is refused like any package
+            (
+                "nv-stx-kernel",
+                "src/authority.rs",
+                "fn f() { let _ = nv_stx_transport::verify::seal_record; }",
+            ),
+            // tests and examples count: a feature-unified build compiles them
+            (
+                "nv-stx-object-io",
+                "tests/get.rs",
+                "#[test] fn t() { let _ = seal_record; }",
+            ),
+        ];
+        for (pkg, rel, src) in deny {
+            assert!(
+                !buffer_seal_violations(pkg, rel, src).is_empty(),
+                "{pkg} {rel}: {src}"
+            );
+        }
+        let preserve: &[(&str, &str, &str)] = &[
+            (
+                "nv-stx-transport",
+                "src/verify.rs",
+                "pub fn seal_record() {} fn g(b: &mut B) { b.set_written(1); crate::mint::mint(); }",
+            ),
+            (
+                "nv-stx-kernel",
+                "src/resources/buffers/mod.rs",
+                "use nv_stx_transport::mint::{MintError, mint};\nuse nv_stx_transport::verify::seal_record;\nfn f(b: &mut B) { b.set_written(1); }",
+            ),
+            (
+                "nv-stx-kernel",
+                "src/resources/buffers/tests.rs",
+                "fn t() { let _ = seal_record; }",
+            ),
+            (
+                "nv-stx-object-io",
+                "src/pipeline/get.rs",
+                "// the kernel lease calls seal_record and set_written; mint::mint is the broker's\nconst S: &str = \"seal_record mint::mint set_written\";",
+            ),
+            (
+                "nv-stx-kernel",
+                "src/ids.rs",
+                "fn t() { let id = mint::<ScopedCapabilityKind>(&mut e); }",
+            ),
+            (
+                "nv-stx-object-io",
+                "src/pipeline/get.rs",
+                "use nv_stx_kernel::resources::buffers::{HostLease, RecordCheck, VerifiedLease};\nfn f(l: HostLease, h: &H, c: &RecordCheck) { let _ = l.into_verified(h, c); }",
+            ),
+        ];
+        for (pkg, rel, src) in preserve {
+            assert_eq!(
+                buffer_seal_violations(pkg, rel, src),
+                Vec::<String>::new(),
+                "{pkg} {rel}"
+            );
+        }
     }
 }
