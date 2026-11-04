@@ -561,6 +561,33 @@ fn a_meta_hosting_session_offers_bit_15_and_serves_the_decisions_lb_node() {
     assert_eq!(r.status, RpcStatus::MethodUnsupported.to_wire());
 }
 
+/// Q8 (plan "The spawned binary", bed half, in process: a spawned bed-config-source binary cannot build its host
+/// without a PD): an lb that REQUIRES bit 15 reaches Ready with a META-hosting storage and is served method 8. The
+/// DENY pair is `tests/storage_acceptor.rs` `a_required_feature_storage_lacks_is_status_7` (no host: status 7).
+#[test]
+fn preserve_an_lb_requiring_bit_15_reaches_ready_with_a_meta_host() {
+    let lb_node = [0x4E; 16];
+    let Some(s) = session("require15", lb_node) else {
+        return;
+    };
+    let mut lb = Lb::with_leaf(&s.bed, s.bed.leaf("lb", BedUsage::Client), ROLE_LB);
+    let (decision, payload) = s
+        .bed
+        .decision(&lb.leaf.cert_der, ROLE_LB, |d| d.common.node_id = lb_node);
+    lb = Lb::from_parts(lb.leaf, decision, payload);
+    lb.storage_offers_bit15 = true;
+    lb.features_required = FeatureSet::EMPTY
+        .with(Feature::CORE_V1)
+        .with(Feature::META_POLICY_STATE);
+    let i = Initiator::ready(&s.rpc, &lb, &s.bed);
+    let r = ask(
+        &i,
+        &envelope(8, policy_state(vec![PolicyGuardKey::TenantMirror])),
+    );
+    assert_eq!(r.status, RpcStatus::Ok.to_wire(), "{:?}", r.error);
+    assert!(r.body.is_some());
+}
+
 #[test]
 fn deny_a_hello_instance_naming_the_assigned_node_never_stands_in_for_the_decision() {
     let assigned = [0x4E; 16];

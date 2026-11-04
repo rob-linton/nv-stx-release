@@ -1,5 +1,5 @@
 //! Q8: storage hosts CP-019's LB adapter and answers nv-stx-lb's C2 META calls (SEAM-03 OD-MD-29; the XO's Q1 (b)
-//! ruling, C1-C5; plan `/var/tmp/nvstx-nv-stx5/plan-q8-storage-meta-host.md`). Only in a `bed-config-source` build,
+//! ruling, C1-C5; SEAM-03 0.26 §3.16 skeleton item (e)). Only in a `bed-config-source` build,
 //! and only when the configuration names `[metadata] bed_source` ([`crate::config::BED_SOURCE_KEY`]).
 //!
 //! [`build`] runs before READY, in this order, and any refusal stops the start:

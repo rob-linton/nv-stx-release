@@ -2225,7 +2225,9 @@ these limits:
     feature is in neither `default` nor `generic`, and no other feature enables it: a manifest test and a cfg-switched
     `compile_fail` doctest prove both halves.
   - **Runtime gate (C2).** `BedConfigSource::load` takes a `DevTrustDomain`, which is made only from SEAM-13
-    `names::VerifiedLeaf`s (chains verified to the node's trust bundle), never from a configuration string. A `prod`
+    `names::VerifiedLeaf`s (chains verified to the node's trust bundle; (0.26) in nv-stx-storage's host the service
+    leaf to `identity.files.trust_bundle` and the meta-plane leaf to `metadata_trust_bundle`, never crossed), never
+    from a configuration string. A `prod`
     leaf, leaves of two domains, or a domain outside the §3.12 ABNF (`dev-` + 1..=16 `[a-z0-9]`) refuses, so a
     non-dev node never starts it.
   - **Real where C3 requires.** The S3 credential is never in the file: it is the real `0x08` record, written by the
