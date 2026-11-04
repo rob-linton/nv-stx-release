@@ -160,8 +160,11 @@ fn cargo(root: &Path, args: &[&str], jobs: &Option<String>) -> Command {
 }
 
 /// The arguments of ci's default-feature test step: every workspace member's tests, with the features the members
-/// enable on one another. Unchanged by SEAM-01 0.26, which adds the feature-package step beside it.
-pub(crate) const DEFAULT_TEST_ARGS: &[&str] = &["test", "--workspace", "--locked"];
+/// enable on one another. Unchanged by SEAM-01 0.26, which adds the feature-package step beside it. CT-WS-63 (0.54):
+/// `--no-fail-fast`, as the feature step has, so a red step has run every test binary and reports every failing one
+/// (the build train re-runs exactly the failed targets of a test-only red, OPS-train-speedup-2.md §2.2).
+pub(crate) const DEFAULT_TEST_ARGS: &[&str] =
+    &["test", "--workspace", "--locked", "--no-fail-fast"];
 
 /// CT-WS-60 R4: the `[artifacts]` packages that may link a provider (SEAM-01 §3.6), each built with none.
 pub(crate) const ZERO_PROVIDER_SERVICES: &[&str] = &["nv-stx-lb", "nv-stx-storage", "nv-stx-kms"];
@@ -443,10 +446,28 @@ mod tests {
         assert!(selected(&feature_step_args(FeatureStep::Test, &[])).is_empty());
     }
 
-    /// CT-WS-47 (SEAM-01 0.26), the preserved half: the default-feature workspace test step is unchanged.
+    /// CT-WS-47 (SEAM-01 0.26), the preserved half: the default-feature workspace test step keeps its selection
+    /// (every member, default features, the locked lockfile). Changed expectation in 0.54: it gains `--no-fail-fast`
+    /// (CT-WS-63), which selects no other package or feature.
     #[test]
     fn ct_ws_47_default_test_step_is_unchanged() {
-        assert_eq!(DEFAULT_TEST_ARGS, ["test", "--workspace", "--locked"]);
+        assert_eq!(
+            DEFAULT_TEST_ARGS,
+            ["test", "--workspace", "--locked", "--no-fail-fast"]
+        );
+        assert!(!DEFAULT_TEST_ARGS.contains(&"--all-features"));
+    }
+
+    /// CT-WS-63 (0.54): both test steps carry `--no-fail-fast`, so a red test step has run every test binary; the
+    /// train's flake re-run of the failed targets then covers every failure (OPS-train-speedup-2.md §2.2, H1 (a)).
+    #[test]
+    fn ct_ws_63_both_test_steps_run_every_binary() {
+        assert!(DEFAULT_TEST_ARGS.contains(&"--no-fail-fast"));
+        let feature = feature_step_args(FeatureStep::Test, &pkgs());
+        assert!(feature.iter().any(|a| a == "--no-fail-fast"), "{feature:?}");
+        // the lint steps never take it (clippy has no such flag)
+        let lint = feature_step_args(FeatureStep::Clippy, &pkgs());
+        assert!(!lint.iter().any(|a| a == "--no-fail-fast"), "{lint:?}");
     }
 
     /// The `== ci:` step names of a real train run, in order (train-20261104T002842Z's union `ci.out`, the train's
