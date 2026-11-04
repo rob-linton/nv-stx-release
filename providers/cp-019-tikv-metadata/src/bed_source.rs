@@ -745,7 +745,9 @@ async fn namespace_seeded<T: SeedTxn>(
     scope: &NamespaceScope,
     s: PolicyStripes,
 ) -> Result<bool, MdError> {
-    let (mut any, mut mismatch) = (false, false);
+    let (mut any, mut partial, mut mixed) = (false, false, false);
+    // which stripe indices are stored, bit i for stripe i (STRIPES is 16), for the refusal's log line
+    let mut present: u32 = 0;
     let mut generation: Option<u64> = None;
     for stripe in 0..STRIPES {
         let k = PolicyStripeKey {
@@ -761,23 +763,34 @@ async fn namespace_seeded<T: SeedTxn>(
                     .record
                     .policy_generation;
                 // SEAM-03 INV-MD-16: one namespace policy generation on every stripe, never "newer wins"
-                mismatch |= *generation.get_or_insert(g) != g;
+                mixed |= *generation.get_or_insert(g) != g;
                 true
             }
         };
         any |= here;
-        mismatch |= here != (stripe < s.get());
+        present |= u32::from(here) << stripe;
+        partial |= here != (stripe < s.get());
     }
-    match (any, mismatch) {
-        (false, _) => Ok(false),
-        (true, false) => Ok(true),
-        // SEAM-03 INV-MD-16: a namespace with some of its S stripes, or with stripes at two generations, is malformed
-        // state; the seed refuses before any insert, so its transaction writes nothing
-        _ => Err(MdCodecError::ValueMalformed(
-            "the namespace's NsPolicy stripes are neither all of its S at one generation nor none",
-        )
-        .into()),
-    }
+    // SEAM-03 INV-MD-16: a namespace with some of its S stripes, or with stripes at two generations, is malformed
+    // state; the seed refuses before any insert, so its transaction writes nothing. The two refusals carry their own
+    // detail, so a capture names the check that refused
+    let refusal = match (any, partial, mixed) {
+        (false, _, _) => return Ok(false),
+        (true, false, false) => return Ok(true),
+        (true, true, _) => {
+            "the namespace's NsPolicy stripes are neither all of its S nor none (partial)"
+        }
+        (true, false, true) => {
+            "the namespace's NsPolicy stripes carry two policy generations (mixed)"
+        }
+    };
+    tracing::warn!(
+        check = if partial { "partial" } else { "mixed" },
+        stripes_present = present,
+        s = s.get(),
+        "bed seed refused a malformed namespace"
+    );
+    Err(MdCodecError::ValueMalformed(refusal).into())
 }
 
 /// [`seed_credential`]'s writes in `txn`, which the caller commits or rolls back.

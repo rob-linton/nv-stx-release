@@ -1064,6 +1064,48 @@ async fn s11_resolve_read(
     }
 }
 
+/// The NsPolicy stripes `scope` holds, read raw at one snapshot and decoded by nv-stx-metadata's own codec, as
+/// `[stripe@generation, …]`: the evidence a seed refusal is judged against.
+#[cfg(all(feature = "bed-config-source", feature = "test-doubles"))]
+async fn ns_stripe_census(
+    raw: &TransactionClient,
+    scope: &NamespaceScope,
+) -> Result<String, String> {
+    let mut t = raw
+        .begin_optimistic()
+        .await
+        .map_err(|e| format!("census begin: {e}"))?;
+    let mut found = Vec::new();
+    for stripe in 0..nv_stx_metadata::authority::STRIPES {
+        let k = PolicyStripeKey {
+            scope: StripeScope::Namespace,
+            stripe,
+        }
+        .encode_in(scope)
+        .map_err(|e| format!("key: {:?}", e.code()))?;
+        if let Some(v) = t
+            .get(k.clone())
+            .await
+            .map_err(|e| format!("census get: {e}"))?
+        {
+            let (kh, _) = validate_key(&k).map_err(|e| format!("census key: {e:?}"))?;
+            let value = nv_stx_metadata::value::decode_value(&kh, &v, &[])
+                .map_err(|e| format!("census value: {e:?}"))?;
+            let body = PolicyStripe::decode_body(&value.body, value.header.schema_version)
+                .map_err(|e| format!("census body: {e:?}"))?;
+            found.push(format!("{stripe}@{}", body.policy_generation));
+        }
+    }
+    let _ = t.rollback().await;
+    Ok(format!("[{}]", found.join(", ")))
+}
+
+/// The refusal's own detail (the source's text, never a value), so a capture names the check that refused.
+#[cfg(all(feature = "bed-config-source", feature = "test-doubles"))]
+fn seed_refusal_detail(e: &MdError) -> String {
+    std::error::Error::source(e).map_or_else(|| "no detail".to_owned(), ToString::to_string)
+}
+
 /// S10 (SEAM-03 0.21, the XO's Q1 (b) ruling C3; bed builds only): the bed seed's write path end to end on real TiKV.
 /// `bed_source::seed_credential` writes the run's `0x08` record and `0x45` row, and the LB adapter's `LookupCredential`
 /// reads that record back through `TikvAuthority` and derives the date-scoped key:
@@ -1112,9 +1154,15 @@ async fn s10_bed_seed_lookup_credential(
         created_at_ms: 1,
         expires_at_ms: None,
     };
-    seed_credential(raw, &rec)
-        .await
-        .map_err(|e| format!("seed: {:?}", e.code()))?;
+    // the stored NsPolicy stripes of A before the seed, read raw, so a refusal's capture shows what the seed judged
+    let before = ns_stripe_census(raw, &a).await?;
+    seed_credential(raw, &rec).await.map_err(|e| {
+        format!(
+            "seed: {:?} ({}); A's stripes before the seed: {before}",
+            e.code(),
+            seed_refusal_detail(&e)
+        )
+    })?;
     // DENY: a second seed of the same access key (another credential ID) writes nothing
     let mut again = rec.clone();
     again.credential_id = ids(CredentialId::from_bytes(run_bytes(0xCB)?), "credential 2")?;
