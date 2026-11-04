@@ -26,7 +26,9 @@ use std::sync::Arc;
 use nv_stx_errors::NvStxError;
 use nv_stx_kernel::resources::buffers::{HostLease, HostPool, PoolConfig, PoolConfigError};
 use nv_stx_transport::error::TransportError;
-use nv_stx_transport::local_ipc::channel::{ChannelError, Reader, Received, StreamBinding};
+use nv_stx_transport::local_ipc::channel::{
+    ChannelError, Reader, Received, StreamBinding, WindowCrc,
+};
 use nv_stx_transport::window::{CreditError, GrantLedger, MAX_WINDOW, MIN_WINDOW};
 use nv_stx_types::context::RequestContext;
 use nv_stx_types::generation::ExecutionGeneration;
@@ -37,7 +39,10 @@ mod tests;
 /// [PROPOSED] default window per direction, 1 MiB (plan OQ-2, agreed by the D9 owner): a constant here until SEAM-21
 /// (the budget type) and SEAM-19 (the preset value) own it; not a measured value.
 pub(crate) const DEFAULT_WINDOW: u32 = 1 << 20;
-/// [PROPOSED] default slots per direction, 16 (plan OQ-2; same future owners). Ingress plus egress: 32 MiB.
+/// [PROPOSED] default slots per direction, 16 (plan OQ-2; same future owners). Ingress plus egress: 32 MiB. A stream's
+/// credits never exceed the pool's depth ([`ConfigError::CreditsOverDepth`]); at SEAM-09 §3.9's default of 8 credits
+/// per stream, depth 16 holds two full-rate PUT streams per worker, and D9-4's admission refuses a stream it cannot
+/// grant a first window (SEAM-09 §6).
 pub(crate) const DEFAULT_DEPTH: u32 = 16;
 /// Every slot starts on a page boundary.
 const SLOT_ALIGN: usize = 4096;
@@ -73,6 +78,11 @@ pub(crate) enum ConfigError {
     ExecutionMismatch { binding: u64, leases: u64 },
     /// The binding's window is larger than a slot.
     WindowOverSlot { window: u32, slot_bytes: u64 },
+    /// More credits than the pool has slots: they could never be backed by leases, and they would size the stream's
+    /// parked array beyond what the pool can hold.
+    CreditsOverDepth { credits: u16, depth: u32 },
+    /// A reader made for another stream or execution than this ingress's binding.
+    ReaderMismatch,
 }
 
 /// Why a window could not be granted or received. Each variant carries its source error unchanged (plan §4 item 4).
@@ -131,10 +141,20 @@ pub(crate) trait WindowSink {
     fn write(&mut self, window: &[u8]) -> Result<(), NvStxError>;
 }
 
+/// The channel reader of one ingress stream. Only [`Ingress::reader`] makes one, from the ingress's own binding, and
+/// [`Ingress::recv_window`] refuses a reader bound to another stream or execution, so the bytes that land in this
+/// stream's scoped leases are this stream's (SEAM-09 INV-TR-28).
+pub(crate) struct IngressReader<'c, R: Read> {
+    inner: Reader<'c, R>,
+    stream_id: u64,
+    execution_gen: u64,
+}
+
 /// The receiving end of one PUT stream: its credit ledger and the leases parked behind its granted windows.
 pub(crate) struct Ingress {
     ctx: Arc<RequestContext>,
     exec_gen: ExecutionGeneration,
+    binding: StreamBinding,
     pool: HostPool,
     window: u32,
     ledger: GrantLedger,
@@ -185,10 +205,18 @@ impl Ingress {
                 slot_bytes,
             }));
         }
+        let depth = pools.ingress.config().slots;
+        if u32::from(credits) > depth {
+            return Err(WindowError::Config(ConfigError::CreditsOverDepth {
+                credits,
+                depth,
+            }));
+        }
         let ledger = GrantLedger::new(binding.window, credits).map_err(WindowError::Credit)?;
         Ok(Self {
             ctx,
             exec_gen,
+            binding,
             pool: pools.ingress.clone(),
             window: binding.window,
             ledger,
@@ -201,6 +229,19 @@ impl Ingress {
     /// Windows granted and not yet released.
     pub(crate) fn outstanding(&self) -> usize {
         self.ledger.outstanding()
+    }
+
+    /// The reader for this stream's channel, bound to this ingress's own `StreamBinding` (never one the caller builds).
+    pub(crate) fn reader<'c, R: Read>(
+        &self,
+        r: R,
+        crc: Option<&'c dyn WindowCrc>,
+    ) -> IngressReader<'c, R> {
+        IngressReader {
+            inner: Reader::new(r, self.binding, crc),
+            stream_id: self.binding.stream_id,
+            execution_gen: self.binding.execution_gen,
+        }
     }
 
     /// Grants the next window, backed by a lease. Returns its `window_seq` (D9-4 sends it as `WindowGrant`).
@@ -242,24 +283,33 @@ impl Ingress {
     /// ledger's refusal or the sink's: each aborts the stream (every parked lease is dropped, zeroed by the kernel).
     pub(crate) fn recv_window<R: Read>(
         &mut self,
-        r: &mut Reader<'_, R>,
+        r: &mut IngressReader<'_, R>,
         sink: &mut impl WindowSink,
     ) -> Result<Received, WindowError> {
         if self.aborted {
             return Err(WindowError::Transport(TransportError::StreamTerminated));
         }
         let r = self.recv_inner(r, sink);
-        if r.is_err() {
-            self.abort();
+        match &r {
+            Err(_) => self.abort(),
+            // the last window: no more will come, so the leases parked behind unused grants go back now, not when the
+            // PUT finishes, and the stream refuses later calls
+            Ok(got) if got.end_of_stream => self.abort(),
+            Ok(_) => {}
         }
         r
     }
 
     fn recv_inner<R: Read>(
         &mut self,
-        r: &mut Reader<'_, R>,
+        r: &mut IngressReader<'_, R>,
         sink: &mut impl WindowSink,
     ) -> Result<Received, WindowError> {
+        // SEAM-09 INV-TR-28: only this stream's reader may fill this stream's scoped leases
+        if r.stream_id != self.binding.stream_id || r.execution_gen != self.binding.execution_gen {
+            return Err(WindowError::Config(ConfigError::ReaderMismatch));
+        }
+        let r = &mut r.inner;
         let seq = self.next_recv;
         let place = self.place(seq);
         // SEAM-09 INV-TR-15: a window is read only into a slot granted for it; without a grant nothing is read
@@ -325,6 +375,15 @@ impl Ingress {
     fn parked_scope(&self, seq: u32) -> Option<nv_stx_transport::class::OwnerScope> {
         match self.parked.get(self.place(seq)) {
             Some(Some((s, lease))) if *s == seq => Some(*lease.buf().scope()),
+            _ => None,
+        }
+    }
+
+    /// The pool slot of the lease parked for window `seq` (tests: which slot a namespace held).
+    #[cfg(test)]
+    fn parked_slot(&self, seq: u32) -> Option<u32> {
+        match self.parked.get(self.place(seq)) {
+            Some(Some((s, lease))) if *s == seq => Some(lease.index()),
             _ => None,
         }
     }

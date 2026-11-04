@@ -207,38 +207,43 @@ fn counter_live() -> bool {
     s.allocs >= 1 && s.bytes >= 4096
 }
 
-/// PRESERVE: a 5-window body (the last one short) lands in leases and reaches the sink byte for byte, with at most the
-/// granted credits in flight; every lease is back in the pool afterwards.
+/// PRESERVE: a 5-window body (the last one short) lands in leases and reaches the sink byte for byte, with every credit
+/// kept granted and at most the credits in flight. The last window releases the leases parked behind the grants it did
+/// not use at once, while the stream object still exists, and later grants are refused.
 #[test]
 fn d92_ingress_windows_land_in_leases_and_reach_the_sink() {
     let p = pools(4);
     let data = body(4 * W as usize + 1_000, 1);
     let wire = frames(1, &data);
     let mut src: &[u8] = &wire;
-    let mut reader = Reader::new(&mut src, binding(1), None);
     let mut ing = Ingress::new(&p, ctx(A), exec_gen(), binding(1), 4).unwrap();
+    let mut reader = ing.reader(&mut src, None);
     let mut sink = Collect(Vec::with_capacity(data.len()));
     let total = 5u32;
-    let mut granted = 0u32;
-    while granted < 4 {
-        assert_eq!(ing.grant_window().unwrap(), granted);
-        granted += 1;
+    for i in 0..4u32 {
+        assert_eq!(ing.grant_window().unwrap(), i);
     }
     for i in 0..total {
         let got = ing.recv_window(&mut reader, &mut sink).unwrap();
         assert_eq!(got.window_seq, i);
         assert_eq!(got.end_of_stream, i + 1 == total);
         assert!(ing.outstanding() <= 4);
-        if granted < total {
+        if !got.end_of_stream {
+            // keep every credit granted: after the last window, three grants are still parked
             ing.grant_window().unwrap();
-            granted += 1;
         }
     }
     assert_eq!(sink.0, data, "the sink saw exactly the body");
-    assert_eq!(ing.outstanding(), 0);
-    drop(ing);
-    assert_eq!(p.ingress.available(), 4, "every lease is back in the pool");
+    assert_eq!(
+        p.ingress.available(),
+        4,
+        "the end of the stream released the unused grants' leases"
+    );
     assert_eq!(p.ingress.stats().in_use, 0);
+    assert!(matches!(
+        ing.grant_window(),
+        Err(WindowError::Transport(TransportError::StreamTerminated))
+    ));
 }
 
 /// DENY: with every slot leased, a grant is refused with `TR_BACKPRESSURE`, allocates nothing, grants no credit and
@@ -281,7 +286,7 @@ fn d92_a_full_pool_refuses_with_backpressure_and_allocates_nothing() {
     // PRESERVE: a slot frees, the grant succeeds and the window arrives intact
     drop(hold1);
     assert_eq!(ing.grant_window().unwrap(), 0);
-    let mut reader = Reader::new(&mut src, binding(2), None);
+    let mut reader = ing.reader(&mut src, None);
     let mut sink = Collect(Vec::with_capacity(data.len()));
     let got = ing.recv_window(&mut reader, &mut sink).unwrap();
     assert!(got.end_of_stream);
@@ -300,7 +305,7 @@ fn d92_a_window_without_a_grant_aborts_unread() {
     let grants = p.ingress.stats().grants;
     let mut ing = Ingress::new(&p, ctx(A), exec_gen(), binding(3), 2).unwrap();
     {
-        let mut reader = Reader::new(&mut src, binding(3), None);
+        let mut reader = ing.reader(&mut src, None);
         let mut sink = Collect(Vec::new());
         let e = ing.recv_window(&mut reader, &mut sink).unwrap_err();
         assert!(
@@ -328,8 +333,8 @@ fn d92_steady_state_allocates_nothing_per_window() {
     let data = body(N as usize * W as usize, 4);
     let wire = frames(4, &data);
     let mut src: &[u8] = &wire;
-    let mut reader = Reader::new(&mut src, binding(4), None);
     let mut ing = Ingress::new(&p, ctx(A), exec_gen(), binding(4), DEPTH as u16).unwrap();
+    let mut reader = ing.reader(&mut src, None);
     let mut sink = Sum::default();
     for _ in 0..DEPTH {
         ing.grant_window().unwrap();
@@ -370,8 +375,9 @@ fn d92_steady_state_allocates_nothing_per_window() {
 }
 
 /// Isolation (SEAM-02 INV-DM-18): two namespaces PUT the same key at once from the same pool. Each parked lease carries
-/// its own admitted context's tenant, namespace and request, and each sink receives only its own stream's bytes; a slot
-/// reused across the namespaces is handed over zeroed (the kernel's clear duty, checked through a fresh lease).
+/// its own admitted context's tenant, namespace and request, and each sink receives only its own stream's bytes. The
+/// slot namespace A's window used is then leased under namespace B (the same slot index, asserted) and holds no byte of
+/// A's (the kernel's clear duty).
 #[test]
 fn d92_leases_carry_the_admitted_scope() {
     let p = pools(2);
@@ -393,20 +399,63 @@ fn d92_leases_carry_the_admitted_scope() {
         (cb.scope().tenant, cb.scope().namespace, cb.request_id())
     );
     assert_ne!(sa.namespace, sb.namespace);
+    let a_slot = ia.parked_slot(0).unwrap();
+    assert_ne!(Some(a_slot), ib.parked_slot(0));
 
     let (mut src_a, mut src_b): (&[u8], &[u8]) = (&wa, &wb);
-    let mut ra = Reader::new(&mut src_a, binding(5), None);
-    let mut rb = Reader::new(&mut src_b, binding(6), None);
+    let mut ra = ia.reader(&mut src_a, None);
+    let mut rb = ib.reader(&mut src_b, None);
     let (mut ka, mut kb) = (Collect(Vec::new()), Collect(Vec::new()));
     ia.recv_window(&mut ra, &mut ka).unwrap();
-    ib.recv_window(&mut rb, &mut kb).unwrap();
     assert_eq!(ka.0, da);
-    assert_eq!(kb.0, db);
 
-    // a slot A's window used, now leased under B, holds no byte of A's
+    // A's slot (released and zeroed when A's window was done) is the one now leased under B; it holds no byte of A's
     let mut fresh = p.ingress.grant(&cb, exec_gen()).unwrap();
+    assert_eq!(fresh.index(), a_slot, "B is handed the slot A used");
+    assert_eq!(fresh.buf().scope().namespace, cb.scope().namespace);
     let spare = fresh.spare(u64::from(W)).unwrap();
-    assert!(spare.iter().all(|b| *b == 0), "a reused slot is zeroed");
+    assert!(
+        spare.iter().all(|b| *b == 0),
+        "a slot reused across namespaces is zeroed"
+    );
+    drop(fresh);
+
+    ib.recv_window(&mut rb, &mut kb).unwrap();
+    assert_eq!(kb.0, db);
+}
+
+/// DENY (SEAM-09 INV-TR-28): a reader made by another stream's ingress cannot fill this stream's scoped leases; the
+/// refusal reads nothing and aborts the stream. PRESERVE: each ingress with its own reader receives its own window.
+#[test]
+fn d92_a_reader_for_another_stream_is_refused() {
+    let p = pools(2);
+    let wb = frames(11, &body(1_000, 11));
+    let mut ia = Ingress::new(&p, ctx(A), exec_gen(), binding(10), 1).unwrap();
+    let mut ib = Ingress::new(&p, ctx(B), exec_gen(), binding(11), 1).unwrap();
+    ia.grant_window().unwrap();
+    ib.grant_window().unwrap();
+    let mut src_b: &[u8] = &wb;
+    let unread = src_b.len();
+    {
+        let mut rb = ib.reader(&mut src_b, None);
+        let mut sink = Collect(Vec::new());
+        let e = ia.recv_window(&mut rb, &mut sink).unwrap_err();
+        assert!(
+            matches!(e, WindowError::Config(ConfigError::ReaderMismatch)),
+            "{e:?}"
+        );
+        assert!(sink.0.is_empty());
+    }
+    assert_eq!(src_b.len(), unread, "nothing was read");
+    assert!(matches!(
+        ia.grant_window(),
+        Err(WindowError::Transport(TransportError::StreamTerminated))
+    ));
+    // PRESERVE: B with its own reader
+    let mut rb = ib.reader(&mut src_b, None);
+    let mut kb = Collect(Vec::new());
+    assert!(ib.recv_window(&mut rb, &mut kb).unwrap().end_of_stream);
+    assert_eq!(kb.0, body(1_000, 11));
 }
 
 /// DENY: a window the channel refuses (here another stream's) aborts the stream, and every lease parked behind its
@@ -421,7 +470,7 @@ fn d92_an_abort_releases_every_parked_lease() {
     ing.grant_window().unwrap();
     ing.grant_window().unwrap();
     assert_eq!(p.ingress.available(), 1, "each grant holds a slot");
-    let mut reader = Reader::new(&mut src, binding(8), None);
+    let mut reader = ing.reader(&mut src, None);
     let mut sink = Collect(Vec::new());
     let e = ing.recv_window(&mut reader, &mut sink).unwrap_err();
     assert!(
@@ -501,4 +550,13 @@ fn d92_config_is_refused_out_of_range() {
         Ingress::new(&p, ctx(A), exec_gen(), binding(7), 0),
         Err(WindowError::Credit(CreditError::BadConfig))
     ));
+    // more credits than the pool has slots could never be backed by leases
+    assert!(matches!(
+        Ingress::new(&p, ctx(A), exec_gen(), binding(7), 2),
+        Err(WindowError::Config(ConfigError::CreditsOverDepth {
+            credits: 2,
+            depth: 1
+        }))
+    ));
+    assert!(Ingress::new(&p, ctx(A), exec_gen(), binding(7), 1).is_ok());
 }
