@@ -100,12 +100,13 @@ L8  = [["nv-stx-plugin", "nv-stx-build"]]   # `pack` builds through the one pipe
                           # non-kernel minters of mint-ids, TypedId::generate only for these SEAM-02 §3.2 kind codes
 "nv-stx-verifier" = ["0x0019", "0x00E0-0x00E7"]
 "nv-stx-console"  = ["0x0016", "0x0017", "0x001D", "0x00C0-0x00CF", "0x00E8"]
-# nv-stx-agent mints exactly the kinds whose SEAM-02 §3.2 issuer cell names its built-in management host (SEAM-01 0.29
-# principle; 0.52, XO ruling of 4 November 2026): PrincipalId 0x000F (L242, the first node administrator), NodeId 0x0010
-# at activation (L243; SEAM-13 §3.5), CredentialId 0x0018 (L251, node realm, SEAM-02 0.30 option (a)), EnrollmentClaimId
-# 0x001B (L254; SEAM-17 §3.10.3) and RealmId 0x00D0 (L282, the node realm). nv-stx-kernel::ids cannot mint them for it
-# (feature `object`, kernel-issued kinds only). Other agent-issued kinds (OperationId 0x0017, ConsoleBindingId 0x001A)
-# are deferred until a slice needs them, not denied on principle.
+# nv-stx-agent mints only kinds whose SEAM-02 §3.2 issuer cell names its built-in management host (SEAM-01 0.29
+# principle; 0.52, XO ruling of 4 November 2026; SEAM-02 0.30 lines): PrincipalId 0x000F (L244, the first node
+# administrator), NodeId 0x0010 at activation (L245; SEAM-13 §3.5), CredentialId 0x0018 (L253, node realm, SEAM-02 0.30
+# option (a)), EnrollmentClaimId 0x001B (L256; SEAM-17 §3.10.3) and RealmId 0x00D0 (L284, the node realm).
+# nv-stx-kernel::ids cannot mint them for it (feature `object`, kernel-issued kinds only). Its other §3.2 kinds (among
+# them OperationId 0x0017, ConsoleBindingId 0x001A and DebugGrantId 0x001E) are deferred until a slice needs them, not
+# denied on principle.
 "nv-stx-agent"    = ["0x000F", "0x0010", "0x0018", "0x001B", "0x00D0"]
 
 [mint.kind-codes]         # names used at TypedId::generate call sites -> SEAM-02 §3.2 kind code (registry excerpt)
