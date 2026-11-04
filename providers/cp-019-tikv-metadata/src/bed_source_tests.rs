@@ -868,6 +868,522 @@ fn holders_absent_or_empty_give_no_candidates() {
     }
 }
 
+// --- SEAM-03 0.28 (D9 E2b-0, OD-MD-29 item (11)): the bed pool rows, lane nv-stx's Q1 ruling of 5 November 2026 ---
+
+fn pool_id(b: u8) -> nv_stx_types::id::PoolId {
+    nv_stx_types::id::PoolId::from_bytes([b; 16]).unwrap()
+}
+
+/// The canonical text of the fs UUID `[b; 16]`: lowercase 8-4-4-4-12.
+fn uuid_text(b: u8) -> String {
+    let h = format!("{b:02x}");
+    format!(
+        "{}-{}-{}-{}-{}",
+        h.repeat(4),
+        h.repeat(2),
+        h.repeat(2),
+        h.repeat(2),
+        h.repeat(6)
+    )
+}
+
+/// One `pools[]` row in the file's text form.
+fn pool_row(node: u8, mount: &str, pool: u8, uuid: u8, attachment: &str) -> serde_json::Value {
+    serde_json::json!({
+        "node": holder_node(node).to_text(),
+        "mount": mount,
+        "pool": pool_id(pool).to_text(),
+        "fs_uuid": uuid_text(uuid),
+        "attachment": attachment,
+    })
+}
+
+/// The row `pool_row` describes, built from the seam's types, not from the parser.
+fn bed_row(
+    node: u8,
+    mount: &str,
+    pool: u8,
+    uuid: u8,
+    attachment: nv_stx_format::desc::AttachmentClass,
+) -> BedPoolRow {
+    BedPoolRow {
+        node: holder_node(node),
+        mount: PathBuf::from(mount),
+        pool: pool_id(pool),
+        fs_uuid: [uuid; 16],
+        attachment,
+    }
+}
+
+/// The base file with `holders` and `rows` as its `pools[]`.
+fn with_pools(
+    base: &serde_json::Value,
+    holders: Vec<serde_json::Value>,
+    rows: Vec<serde_json::Value>,
+) -> serde_json::Value {
+    let mut v = with_holders(base, holders);
+    v["pools"] = serde_json::Value::Array(rows);
+    v
+}
+
+/// The bed shape: one holder, node 0x61 (instance 0x71), and `rows` as its pools.
+fn on_bed(base: &serde_json::Value, rows: Vec<serde_json::Value>) -> serde_json::Value {
+    with_pools(base, vec![holder_row(0x61, 0x71, 1)], rows)
+}
+
+/// A pool-row refusal: exactly `Field { key, rule }`, a configuration refusal, and the refused value `bad` never in
+/// the message.
+fn assert_pools_field(
+    got: Result<BedConfigSource, BedSourceError>,
+    key: &'static str,
+    rule: &'static str,
+    bad: &str,
+    what: &str,
+) {
+    match got {
+        Err(e) => {
+            assert_eq!(e, BedSourceError::Field { key, rule }, "{what}");
+            assert_eq!(e.rule(), "DEP_CONFIG_INVALID", "{what}");
+            if bad.len() > 2 {
+                assert!(!e.to_string().contains(bad), "{what}: {e}");
+            }
+        }
+        Ok(_) => panic!("{what}: accepted"),
+    }
+}
+
+/// A shape refusal (unknown or missing key): the parser's position only.
+fn assert_pools_shape(got: Result<BedConfigSource, BedSourceError>, what: &str) {
+    match got {
+        Err(e @ BedSourceError::Shape { .. }) => assert_eq!(e.rule(), "DEP_CONFIG_UNKNOWN_KEY"),
+        Err(other) => panic!("{what}: {other:?}"),
+        Ok(_) => panic!("{what}: accepted"),
+    }
+}
+
+#[test]
+fn pools_absent_or_empty_are_zero_pools() {
+    // an absent or empty `pools` is zero pools, so every existing file still loads (no DENY half: nothing to refuse)
+    let d = Dir::new("pools-none");
+    let (token, seal) = keys(&d);
+    let base = doc(&token, &seal);
+    assert!(base.get("pools").is_none(), "the base file lists no pools");
+    let mut no_assignments = with_pools(&base, vec![holder_row(0x61, 0x71, 1)], vec![]);
+    no_assignments["assignments"] = serde_json::json!([]);
+    for (what, v) in [
+        ("absent", base.clone()),
+        ("empty", with_pools(&base, vec![], vec![])),
+        ("empty with a holder", on_bed(&base, vec![])),
+        ("empty with no assignment", no_assignments),
+    ] {
+        let src = load(&v).unwrap_or_else(|e| panic!("{what}: {e}"));
+        assert!(src.pools().is_empty(), "{what}");
+        assert_eq!(src.pool_node(), None, "{what}");
+    }
+}
+
+#[test]
+fn deny_pools_listing_a_pool_twice() {
+    let d = Dir::new("pools-pool-twice");
+    let (token, seal) = keys(&d);
+    let base = doc(&token, &seal);
+    // DENY: one pool ID on two rows (distinct mounts and fs UUIDs, so only the pool rule can refuse)
+    assert_pools_field(
+        load(&on_bed(
+            &base,
+            vec![
+                pool_row(0x61, "/mnt/a", 0x81, 0xa1, "host-exported"),
+                pool_row(0x61, "/mnt/b", 0x81, 0xa2, "host-exported"),
+            ],
+        )),
+        "pools[].pool",
+        "is listed twice",
+        &pool_id(0x81).to_text(),
+        "pool twice",
+    );
+    // PRESERVE: the same two rows with distinct pools load, in file order
+    let src = load(&on_bed(
+        &base,
+        vec![
+            pool_row(0x61, "/mnt/b", 0x82, 0xa2, "dpu-pcie"),
+            pool_row(0x61, "/mnt/a", 0x81, 0xa1, "host-exported"),
+        ],
+    ))
+    .unwrap();
+    use nv_stx_format::desc::AttachmentClass as A;
+    assert_eq!(
+        src.pools(),
+        [
+            bed_row(0x61, "/mnt/b", 0x82, 0xa2, A::DpuPcie),
+            bed_row(0x61, "/mnt/a", 0x81, 0xa1, A::HostExported),
+        ]
+    );
+}
+
+#[test]
+fn deny_pools_with_equal_or_nested_mounts() {
+    let d = Dir::new("pools-nested");
+    let (token, seal) = keys(&d);
+    let base = doc(&token, &seal);
+    let two = |a: &str, b: &str| {
+        load(&on_bed(
+            &base,
+            vec![
+                pool_row(0x61, a, 0x81, 0xa1, "host-exported"),
+                pool_row(0x61, b, 0x82, 0xa2, "host-exported"),
+            ],
+        ))
+    };
+    // DENY: an equal mount, and a nested one in either order (no pool root lies under another)
+    for (a, b) in [
+        ("/mnt/a", "/mnt/a"),
+        ("/mnt/a", "/mnt/a/b"),
+        ("/mnt/a/b", "/mnt/a"),
+    ] {
+        assert_pools_field(
+            two(a, b),
+            "pools[].mount",
+            "repeats or nests another row's mount",
+            "/mnt/a",
+            &format!("{a} + {b}"),
+        );
+    }
+    // PRESERVE: siblings whose text shares a prefix are not nested (component-wise, never a string prefix)
+    let src = two("/mnt/a", "/mnt/ab").unwrap();
+    assert_eq!(src.pools().len(), 2);
+}
+
+#[test]
+fn deny_pools_listing_an_fs_uuid_twice() {
+    let d = Dir::new("pools-uuid-twice");
+    let (token, seal) = keys(&d);
+    let base = doc(&token, &seal);
+    let two = |u: u8| {
+        load(&on_bed(
+            &base,
+            vec![
+                pool_row(0x61, "/mnt/a", 0x81, 0xa1, "host-exported"),
+                pool_row(0x61, "/mnt/b", 0x82, u, "host-exported"),
+            ],
+        ))
+    };
+    // DENY: one filesystem on two rows (distinct pools and mounts, so only the fs UUID rule can refuse)
+    assert_pools_field(
+        two(0xa1),
+        "pools[].fs_uuid",
+        "is listed twice",
+        &uuid_text(0xa1),
+        "fs_uuid twice",
+    );
+    // PRESERVE: distinct fs UUIDs
+    let src = two(0xa2).unwrap();
+    assert_eq!(
+        src.pools().iter().map(|p| p.fs_uuid).collect::<Vec<_>>(),
+        [[0xa1; 16], [0xa2; 16]]
+    );
+}
+
+#[test]
+fn deny_pools_fs_uuid_not_canonical() {
+    let d = Dir::new("pools-uuid-form");
+    let (token, seal) = keys(&d);
+    let base = doc(&token, &seal);
+    let with_uuid = |u: &str| {
+        let mut row = pool_row(0x61, "/mnt/a", 0x81, 0xaa, "host-exported");
+        row["fs_uuid"] = u.into();
+        load(&on_bed(&base, vec![row]))
+    };
+    let good = uuid_text(0xaa);
+    let no_dashes = good.replace('-', "");
+    let short = good.get(..35).unwrap().to_owned();
+    let long = format!("{good}a");
+    let plus = format!("+{}", good.get(1..).unwrap());
+    let moved = format!(
+        "{}-{}",
+        no_dashes.get(..9).unwrap(),
+        good.get(10..).unwrap()
+    );
+    // DENY: all zero, uppercase (whole or one digit), no dashes, a `+`-signed group, 35 and 37 characters, a moved dash
+    for bad in [
+        "00000000-0000-0000-0000-000000000000".to_owned(),
+        good.to_uppercase(),
+        format!("{}A", good.get(..35).unwrap()),
+        no_dashes,
+        plus,
+        short,
+        long,
+        moved,
+    ] {
+        assert_pools_field(
+            with_uuid(&bad),
+            "pools[].fs_uuid",
+            "is not a non-zero lowercase 8-4-4-4-12 UUID",
+            &bad,
+            &bad,
+        );
+    }
+    // PRESERVE: the canonical lowercase text
+    let src = with_uuid(&good).unwrap();
+    assert_eq!(src.pools()[0].fs_uuid, [0xaa; 16]);
+}
+
+#[test]
+fn deny_pools_mount_not_normalized() {
+    let d = Dir::new("pools-mount-form");
+    let (token, seal) = keys(&d);
+    let base = doc(&token, &seal);
+    let with_mount = |m: &str| {
+        load(&on_bed(
+            &base,
+            vec![pool_row(0x61, m, 0x81, 0xa1, "dpu-hba")],
+        ))
+    };
+    let too_long = format!("/{}", "a".repeat(4095));
+    assert_eq!(too_long.len(), 4096);
+    // DENY: relative, `.`, `..`, a trailing `/`, an empty segment, the root, empty, a NUL, 4,096 bytes
+    for bad in [
+        "mnt/a",
+        "/mnt/./a",
+        "/mnt/../a",
+        "/mnt/a/",
+        "/mnt//a",
+        "/",
+        "",
+        "/mnt/a\0b",
+        too_long.as_str(),
+    ] {
+        assert_pools_field(
+            with_mount(bad),
+            "pools[].mount",
+            "is not an absolute path in its one normalized spelling",
+            bad,
+            &format!("{:?}", bad.get(..bad.len().min(16))),
+        );
+    }
+    // PRESERVE: the bed's data mount, and a mount of exactly 4,095 bytes
+    let src = with_mount("/mnt/kingston1tb").unwrap();
+    assert_eq!(src.pools()[0].mount, PathBuf::from("/mnt/kingston1tb"));
+    let longest = format!("/{}", "a".repeat(4094));
+    assert_eq!(
+        with_mount(&longest).unwrap().pools()[0]
+            .mount
+            .as_os_str()
+            .len(),
+        4095
+    );
+}
+
+#[test]
+fn deny_pools_attachment_outside_the_closed_set() {
+    let d = Dir::new("pools-attachment");
+    let (token, seal) = keys(&d);
+    let base = doc(&token, &seal);
+    let with_attachment = |a: &str| {
+        load(&on_bed(
+            &base,
+            vec![pool_row(0x61, "/mnt/a", 0x81, 0xa1, a)],
+        ))
+    };
+    // DENY: `unknown` (a check needs a declared class), another case, a name no SEAM-04 code has yet, empty
+    for bad in ["unknown", "HOST-EXPORTED", "host-pcie", ""] {
+        assert_pools_field(
+            with_attachment(bad),
+            "pools[].attachment",
+            "is not one of dpu-pcie, dpu-hba, host-exported",
+            bad,
+            bad,
+        );
+    }
+    // PRESERVE: each name maps to its class. The oracle is SEAM-04 §3.10's attachment row (name -> code), read through
+    // the format crate's own `from_code`, never through the mapping under test
+    for (name, code) in [("dpu-pcie", 1), ("dpu-hba", 2), ("host-exported", 3)] {
+        let src = with_attachment(name).unwrap_or_else(|e| panic!("{name}: {e}"));
+        assert_eq!(
+            src.pools()[0].attachment,
+            nv_stx_format::desc::AttachmentClass::from_code(code).unwrap(),
+            "{name}"
+        );
+    }
+}
+
+#[test]
+fn deny_more_than_sixteen_pools() {
+    let d = Dir::new("pools-bound");
+    let (token, seal) = keys(&d);
+    let base = doc(&token, &seal);
+    let rows = |n: u8| {
+        (0..n)
+            .map(|i| {
+                pool_row(
+                    0x61,
+                    &format!("/mnt/p{i}"),
+                    0x80 + i,
+                    0x10 + i,
+                    "host-exported",
+                )
+            })
+            .collect::<Vec<_>>()
+    };
+    assert_eq!(MAX_POOLS, 16);
+    // DENY: 17 rows
+    assert_pools_field(
+        load(&on_bed(&base, rows(17))),
+        "pools",
+        "lists more than 16 rows",
+        "",
+        "17 rows",
+    );
+    // PRESERVE: 16 rows (`/mnt/p1` and `/mnt/p10` are siblings)
+    assert_eq!(load(&on_bed(&base, rows(16))).unwrap().pools().len(), 16);
+}
+
+#[test]
+fn deny_pools_row_with_an_unknown_or_missing_key() {
+    let d = Dir::new("pools-keys");
+    let (token, seal) = keys(&d);
+    let base = doc(&token, &seal);
+    let row = pool_row(0x61, "/mnt/a", 0x81, 0xa1, "host-exported");
+    // DENY: an unknown key (pools are node-scoped: no tenant or namespace)
+    for extra in ["tenant", "namespace"] {
+        let mut r = row.clone();
+        r[extra] = tn().into();
+        assert_pools_shape(load(&on_bed(&base, vec![r])), extra);
+    }
+    // DENY: each of the five keys missing is a load error, never a default
+    for missing in ["node", "mount", "pool", "fs_uuid", "attachment"] {
+        let mut r = row.clone();
+        r.as_object_mut().unwrap().remove(missing);
+        assert_pools_shape(load(&on_bed(&base, vec![r])), missing);
+    }
+    // PRESERVE: the same row, complete
+    assert_eq!(load(&on_bed(&base, vec![row])).unwrap().pools().len(), 1);
+}
+
+#[test]
+fn deny_pools_pool_id_zero_or_of_another_kind() {
+    let d = Dir::new("pools-pool-id");
+    let (token, seal) = keys(&d);
+    let base = doc(&token, &seal);
+    let with_pool = |p: &str| {
+        let mut row = pool_row(0x61, "/mnt/a", 0x81, 0xa1, "host-exported");
+        row["pool"] = p.into();
+        load(&on_bed(&base, vec![row]))
+    };
+    // DENY: the zero pool, and a node ID where a pool ID belongs
+    let zero = format!("pl_{}", "0".repeat(26));
+    let node = holder_node(0x81).to_text();
+    for bad in [zero.as_str(), node.as_str()] {
+        assert_pools_field(
+            with_pool(bad),
+            "pools[].pool",
+            "is not a canonical ID of its kind",
+            bad,
+            bad,
+        );
+    }
+    // PRESERVE: a canonical `pl_` ID
+    let src = with_pool(&pool_id(0x81).to_text()).unwrap();
+    assert_eq!(src.pools()[0].pool, pool_id(0x81));
+}
+
+#[test]
+fn deny_pools_on_a_node_that_is_not_the_one_holder() {
+    // lane nv-stx's Q1 ruling (c): each row names its node, which must be a holders[] node; on the bed one node only
+    let d = Dir::new("pools-node");
+    let (token, seal) = keys(&d);
+    let base = doc(&token, &seal);
+    let holders = vec![holder_row(0x61, 0x71, 1), holder_row(0x62, 0x72, 1)];
+    let not_holder = |what: &str, v: serde_json::Value| {
+        assert_pools_field(
+            load(&v),
+            "pools[].node",
+            "is not a node in holders[]",
+            &holder_node(0x63).to_text(),
+            what,
+        );
+    };
+    // DENY: a node holders[] does not list; the lb assignment's node (0x4C), which is not the storage node map; and
+    // any row when the file lists no holders
+    not_holder(
+        "not a holder",
+        with_pools(
+            &base,
+            holders.clone(),
+            vec![pool_row(0x63, "/mnt/a", 0x81, 0xa1, "host-exported")],
+        ),
+    );
+    not_holder(
+        "the lb assignment's node",
+        with_pools(
+            &base,
+            holders.clone(),
+            vec![pool_row(0x4C, "/mnt/a", 0x81, 0xa1, "host-exported")],
+        ),
+    );
+    not_holder(
+        "no holders",
+        with_pools(
+            &base,
+            vec![],
+            vec![pool_row(0x61, "/mnt/a", 0x81, 0xa1, "host-exported")],
+        ),
+    );
+    // DENY: rows naming two distinct nodes, both holders (the bed's single-node limit)
+    assert_pools_field(
+        load(&with_pools(
+            &base,
+            holders.clone(),
+            vec![
+                pool_row(0x61, "/mnt/a", 0x81, 0xa1, "host-exported"),
+                pool_row(0x62, "/mnt/b", 0x82, 0xa2, "host-exported"),
+            ],
+        )),
+        "pools[].node",
+        "names a second node; the bed's rows name one node",
+        &holder_node(0x62).to_text(),
+        "two nodes",
+    );
+    // PRESERVE: two rows on the bed's own holder; `pool_node()` is that node, not the lb assignment's 0x4C
+    let src = load(&with_pools(
+        &base,
+        holders,
+        vec![
+            pool_row(0x61, "/mnt/a", 0x81, 0xa1, "host-exported"),
+            pool_row(0x61, "/mnt/b", 0x82, 0xa2, "host-exported"),
+        ],
+    ))
+    .unwrap();
+    assert_eq!(src.pool_node(), Some(holder_node(0x61)));
+    assert!(src.pools().iter().all(|p| p.node == holder_node(0x61)));
+}
+
+#[test]
+fn the_shared_source_serves_the_same_pool_rows() {
+    // PRESERVE: a later reader (E2b) reaches the rows through the one shared instance, equal to the by-value load;
+    // Debug renders the count, never the mount
+    let d = Dir::new("pools-shared");
+    let (token, seal) = keys(&d);
+    let v = on_bed(
+        &doc(&token, &seal),
+        vec![pool_row(
+            0x61,
+            "/mnt/kingston1tb",
+            0x81,
+            0xa1,
+            "host-exported",
+        )],
+    );
+    let by_value = load(&v).unwrap();
+    let shared = SharedBedSource::new(load(&v).unwrap());
+    assert_eq!(shared.source().pools(), by_value.pools());
+    assert_eq!(shared.source().pool_node(), by_value.pool_node());
+    assert_eq!(by_value.pools().len(), 1);
+    for dbg in [format!("{by_value:?}"), format!("{shared:?}")] {
+        assert!(dbg.contains("pools: 1"), "{dbg}");
+        assert!(!dbg.contains("kingston1tb"), "{dbg}");
+    }
+}
+
 #[test]
 fn c5_key_files_are_private_regular_and_exact() {
     let d = Dir::new("keys");
