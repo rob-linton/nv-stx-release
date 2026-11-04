@@ -486,6 +486,13 @@ pub fn check(ws: &Workspace, layers: &Layers) -> Findings {
                     *d = false;
                     continue;
                 }
+                // SEAM-01 INV-WS-40: outside the walked directories a pasted `mod $n;` loads a file no walk reads
+                // (/check-your-work on #614)
+                if pasted_mod_decl(&text) {
+                    f.err(format!(
+                        "INV-WS-40: {shown}: a `mod` whose name a macro pastes (`mod $n;`) in a target tree outside src/, tests/, benches/ and examples/; check-layers cannot resolve the file it loads (fail closed)"
+                    ));
+                }
                 for e in kernel_only_constructor_violations(&p.name, &text) {
                     f.err(format!("INV-WS-40: {shown}: {e}"));
                 }
@@ -692,12 +699,22 @@ pub fn include_sites(raw: &str) -> Vec<IncludeSite> {
 /// The byte spans of `code` (already stripped) inside an inline module block, as (opening brace, closing brace). An
 /// unbalanced block runs to the end of the text (fail closed).
 fn inline_mod_spans(code: &str) -> Vec<(usize, usize)> {
-    let Ok(re) = Regex::new(r"\bmod\s+\w+\s*\{") else {
+    inline_mod_spans_named(code)
+        .into_iter()
+        .map(|(s, e, _)| (s, e))
+        .collect()
+}
+
+/// [`inline_mod_spans`] with each inline module's name, which a `mod x;` inside it joins into its directory
+/// (SEAM-01 0.53, /check-security MED-2 x7 on #614).
+fn inline_mod_spans_named(code: &str) -> Vec<(usize, usize, String)> {
+    let Ok(re) = Regex::new(r"\bmod\s+(\w+)\s*\{") else {
         return Vec::new();
     };
     let b = code.as_bytes();
-    re.find_iter(code)
-        .map(|m| {
+    re.captures_iter(code)
+        .filter_map(|c| Some((c.get(0)?, c.get(1)?.as_str().to_owned())))
+        .map(|(m, name)| {
             let open = m.end() - 1;
             let mut depth = 0usize;
             let mut end = b.len();
@@ -714,9 +731,69 @@ fn inline_mod_spans(code: &str) -> Vec<(usize, usize)> {
                     _ => {}
                 }
             }
-            (open, end)
+            (open, end, name)
         })
         .collect()
+}
+
+/// The out-of-line `mod x;` children of `file` (text `text`) as (path, whether the child owns its directory), the
+/// way rustc resolves them (SEAM-01 0.53, /check-security MED-2 x6p and x7 on #614). `owns_dir` is true for a
+/// target root, a `mod.rs`, a `#[path]` target and an `include!`d file (rustc treats the last two as mod-rs files:
+/// `rustc_expand` `mod_file_path`, `rustc_builtin_macros` `expand_include`): their children sit beside them;
+/// otherwise under `<stem>/`. Each enclosing inline module adds its name to the directory. The child is `x.rs`
+/// when that file exists, else `x/mod.rs` (which owns its directory); the caller skips a child with no file. A
+/// declaration carrying a plain `#[path = …]` attribute is [`include_sites`]'s; one under `cfg_attr(…, path = …)`
+/// is read both ways, since its predicate picks the file (/check-your-work on #614: a lint name holding `path`,
+/// `#[allow(clippy::path_buf_push_overwrite)] mod b;`, and a false `cfg_attr` pointing at a decoy hid `b.rs`).
+fn module_children(file: &Path, text: &str, owns_dir: bool) -> Vec<(std::path::PathBuf, bool)> {
+    let (Ok(re), Ok(path_attr)) = (
+        Regex::new(
+            r"((?:#\s*\[[^\]]*\]\s*)*)(?:pub(?:\s*\([^)]*\))?\s+)?\bmod\s+([A-Za-z_][A-Za-z0-9_]*)\s*;",
+        ),
+        Regex::new(r"#\s*\[\s*path\s*="),
+    ) else {
+        return Vec::new();
+    };
+    let parent = file.parent().unwrap_or(Path::new("")).to_path_buf();
+    let base = if owns_dir {
+        parent
+    } else {
+        parent.join(file.file_stem().unwrap_or_default())
+    };
+    let code = scan_code(text);
+    let inline = inline_mod_spans_named(&code);
+    let mut out = Vec::new();
+    for c in re.captures_iter(&code) {
+        if c.get(1).is_some_and(|a| path_attr.is_match(a.as_str())) {
+            continue;
+        }
+        let Some(m) = c.get(2) else {
+            continue;
+        };
+        let mut enclosing: Vec<&(usize, usize, String)> = inline
+            .iter()
+            .filter(|(s, e, _)| *s < m.start() && m.start() < *e)
+            .collect();
+        enclosing.sort_by_key(|(s, _, _)| *s);
+        let mut dir = base.clone();
+        for (_, _, n) in enclosing {
+            dir.push(n);
+        }
+        let flat = dir.join(format!("{}.rs", m.as_str()));
+        if flat.is_file() {
+            out.push((flat, false));
+        } else {
+            out.push((dir.join(m.as_str()).join("mod.rs"), true));
+        }
+    }
+    out
+}
+
+/// Whether `text` declares an out-of-line module whose name a macro pastes (`mod $n;`): rustc loads the file the
+/// expansion names, which [`module_children`] cannot resolve, so outside the walked directories it is refused (fail
+/// closed; /check-your-work on #614).
+fn pasted_mod_decl(text: &str) -> bool {
+    Regex::new(r"\bmod\s+\$").is_ok_and(|re| re.is_match(&scan_code(text)))
 }
 
 fn literal_at(raw: &str, at: usize, what: &'static str) -> IncludeSite {
@@ -736,8 +813,10 @@ fn literal_at(raw: &str, at: usize, what: &'static str) -> IncludeSite {
 }
 
 /// Follows the `include!`/`#[path]` targets of `file` (text `raw`) recursively and returns every reached file as
-/// (canonical path, text), with the refusals: a computed site, a missing or unreadable target, and, when `product`,
-/// a target outside `pkg_dir`. A reached file inherits `product` from the file that includes it (SEAM-01 0.43, INV-WS-40).
+/// (canonical path, text), with the refusals: a computed site, a renamed `include` macro, a `#[path]` in an inline
+/// module, a missing or unreadable target, and, when `product`, a target outside `pkg_dir`. A reached file inherits
+/// `product` from the file that includes it (SEAM-01 0.43, INV-WS-40). Every reached file's out-of-line `mod x;`
+/// children ([`module_children`]) are reached too, recursively, under the same checks (0.53).
 pub fn follow_includes(
     pkg_dir: &Path,
     file: &Path,
@@ -748,8 +827,53 @@ pub fn follow_includes(
     let mut errs = Vec::new();
     let root = std::fs::canonicalize(pkg_dir).unwrap_or_else(|_| pkg_dir.to_path_buf());
     let mut seen = BTreeSet::new();
-    let mut stack = vec![(file.to_path_buf(), raw.to_owned())];
-    while let Some((from, text)) = stack.pop() {
+    // (file, text, how its `mod x;` children resolve: None for the walked file itself, whose children the main
+    // walk and `target_module_files` read; Some((resolution path, owns its directory)) for a reached file)
+    type Entry = (
+        std::path::PathBuf,
+        String,
+        Option<(std::path::PathBuf, bool)>,
+    );
+    let mut stack: Vec<Entry> = vec![(file.to_path_buf(), raw.to_owned(), None)];
+    while let Some((from, text, children)) = stack.pop() {
+        // SEAM-01 INV-WS-40: a file reached through `#[path]`, `include!` or one of their `mod x;` children has its
+        // own `mod x;` children compiled too, recursively (0.53, /check-security MED-2 x6p on #614)
+        if let Some((at, owns_dir)) = &children {
+            if pasted_mod_decl(&text) {
+                errs.push(format!(
+                    "a `mod` whose name a macro pastes (`mod $n;`) in {}, reached through include!/#[path]; check-layers cannot resolve the file it loads (fail closed)",
+                    from.display()
+                ));
+            }
+            for (child, child_owns) in module_children(at, &text, *owns_dir) {
+                // a declared child with no file: cfg-stripped, or a rustc error; not a route
+                let Ok(canon) = std::fs::canonicalize(&child) else {
+                    continue;
+                };
+                if product && !canon.starts_with(&root) {
+                    errs.push(format!(
+                        "`mod` child {} of {} in product code reaches outside the package",
+                        child.display(),
+                        from.display()
+                    ));
+                    continue;
+                }
+                if !seen.insert(canon.clone()) {
+                    continue;
+                }
+                match read(&canon) {
+                    Ok(t) => {
+                        reached.push((canon.clone(), t.clone()));
+                        stack.push((canon, t, Some((child, child_owns))));
+                    }
+                    Err(_) => errs.push(format!(
+                        "`mod` child {} of {} is not readable (fail closed)",
+                        child.display(),
+                        from.display()
+                    )),
+                }
+            }
+        }
         let dir = from.parent().unwrap_or(Path::new(""));
         for site in include_sites(&text) {
             let (what, lit) = match site {
@@ -760,24 +884,21 @@ pub fn follow_includes(
                     ));
                     continue;
                 }
-                // SEAM-01 INV-WS-40: both forms escape the follow, so product code may not use them (0.43, #509 F1,
-                // F2); test code may, since no sealed-constructor rule reads it
+                // SEAM-01 INV-WS-40: both forms escape the follow (0.43, #509 F1, F2). Refused in every kind of code
+                // since 0.53: `mint_scan` and the kernel-only scan read dev code too (/check-security MED-2 x5a/x5b
+                // on #614)
                 IncludeSite::Aliased => {
-                    if product {
-                        errs.push(format!(
-                            "a renamed include macro (`use … include as …`) in product code {}; check-layers finds include sites by name, so it cannot follow the alias",
-                            from.display()
-                        ));
-                    }
+                    errs.push(format!(
+                        "a renamed include macro (`use … include as …`) in {}; check-layers finds include sites by name, so it cannot follow the alias",
+                        from.display()
+                    ));
                     continue;
                 }
                 IncludeSite::InlinePath => {
-                    if product {
-                        errs.push(format!(
-                            "a #[path] inside an inline module in product code {}; rustc resolves it below the inline module's directory, which check-layers does not model (fail closed)",
-                            from.display()
-                        ));
-                    }
+                    errs.push(format!(
+                        "a #[path] inside an inline module in {}; rustc resolves it below the inline module's directory, which check-layers does not model (fail closed)",
+                        from.display()
+                    ));
                     continue;
                 }
                 IncludeSite::Literal(w, l) => (w, l),
@@ -802,7 +923,9 @@ pub fn follow_includes(
             match read(&target) {
                 Ok(t) => {
                     reached.push((target.clone(), t.clone()));
-                    stack.push((target, t));
+                    // a `#[path]` target and an `include!`d file both resolve their children beside themselves
+                    let at = dir.join(&lit);
+                    stack.push((target, t, Some((at, true))));
                 }
                 Err(_) => errs.push(format!(
                     "{what} \"{lit}\" in {} names no readable file (fail closed)",
@@ -815,15 +938,11 @@ pub fn follow_includes(
 }
 
 /// The files of the target rooted at `root`, as (canonical path, text): the root and every file its out-of-line
-/// `mod x;` declarations reach (`x.rs` or `x/mod.rs` beside a root or `mod.rs`, under `stem/` beside any other file),
-/// recursively (SEAM-01 0.53, /check-security LOW-1 on #614). A `#[path]` declaration is [`follow_includes`]'s; a
+/// `mod x;` declarations reach (`x.rs` or `x/mod.rs` beside a root or `mod.rs`, under `stem/` beside any other file,
+/// below each enclosing inline module's name: [`module_children`]), recursively (SEAM-01 0.53, /check-security LOW-1
+/// and MED-2 x7 on #614). A `#[path]` declaration is [`follow_includes`]'s; a
 /// declared module with no file fails rustc, so it is not a route.
 pub fn target_module_files(root: &Path) -> Vec<(std::path::PathBuf, String)> {
-    let Ok(re) = Regex::new(
-        r"((?:#\s*\[[^\]]*\]\s*)*)(?:pub(?:\s*\([^)]*\))?\s+)?\bmod\s+([A-Za-z_][A-Za-z0-9_]*)\s*;",
-    ) else {
-        return Vec::new();
-    };
     let mut out = Vec::new();
     let mut seen = BTreeSet::new();
     // (file, whether its children sit beside it: a target root or a `mod.rs`)
@@ -838,27 +957,8 @@ pub fn target_module_files(root: &Path) -> Vec<(std::path::PathBuf, String)> {
         let Ok(text) = read(&canon) else {
             continue;
         };
-        let parent = canon.parent().unwrap_or(Path::new("")).to_path_buf();
-        let dir = if owns_dir {
-            parent
-        } else {
-            parent.join(canon.file_stem().unwrap_or_default())
-        };
-        let code = scan_code(&text);
-        for c in re.captures_iter(&code) {
-            if c.get(1).is_some_and(|a| a.as_str().contains("path")) {
-                continue;
-            }
-            let Some(name) = c.get(2).map(|m| m.as_str()) else {
-                continue;
-            };
-            let flat = dir.join(format!("{name}.rs"));
-            if flat.is_file() {
-                stack.push((flat, false));
-            } else {
-                stack.push((dir.join(name).join("mod.rs"), true));
-            }
-        }
+        // resolved from the declared path, as rustc does; inline-module nesting joins the directory (MED-2 x7)
+        stack.extend(module_children(&file, &text, owns_dir));
         out.push((canon, text));
     }
     out
@@ -1319,16 +1419,78 @@ fn is_ident_byte(c: u8) -> bool {
     c.is_ascii_alphanumeric() || c == b'_'
 }
 
+/// `s` after its leading outer attributes (`#[…]`, brackets balanced) and blanks; `None` when an attribute does not
+/// close (SEAM-01 0.53, /check-security MED-1b on #614: `#[cfg(all())] Agent` names `Agent`).
+fn strip_leading_attrs(s: &str) -> Option<&str> {
+    let mut rest = s.trim_start();
+    while let Some(after_hash) = rest.strip_prefix('#') {
+        let after_hash = after_hash.trim_start();
+        if !after_hash.starts_with('[') {
+            return None;
+        }
+        let mut depth = 0usize;
+        let mut end = None;
+        for (k, c) in after_hash.char_indices() {
+            match c {
+                '[' => depth += 1,
+                ']' => {
+                    depth = depth.checked_sub(1)?;
+                    if depth == 0 {
+                        end = Some(k + 1);
+                        break;
+                    }
+                }
+                _ => {}
+            }
+        }
+        rest = after_hash.get(end?..)?.trim_start();
+    }
+    Some(rest)
+}
+
 /// `code[open]` is `<`: the top-level comma-separated arguments up to the matching `>` (an `->` is not a closer), and
-/// the offset just after it. `None` when a `;`, `{` or `}` comes first (not a generic argument list). A trailing comma
-/// (`::<\n    Lb,\n    Kind,\n>`, which rustfmt writes when it breaks a long list) adds no empty argument.
+/// the offset just after it. A trailing comma (`::<\n    Lb,\n    Kind,\n>`, which rustfmt writes when it breaks a long
+/// list) adds no empty argument.
+///
+/// Brackets are tracked (SEAM-01 0.53, /check-security MED-1a on #614): inside `(…)`, `[…]` or a `{…}` const block,
+/// `<`, `>`, `,` and `;` belong to the bracket, so `X: Into<[u8; 1]>`, `C<{ 1 }>` and `F: Fn(A, B)` are one argument
+/// each and the arguments after them are still read. A `{` opens a const block only where an argument starts (after
+/// `<`, `,` or `=`) or inside another bracket; anywhere else it is a body, and so is a `;` or an unmatched closer at
+/// bracket depth 0: `None` (not a generic argument list).
 fn angle_args(code: &str, open: usize) -> Option<(Vec<String>, usize)> {
     let b = code.as_bytes();
     let mut depth = 0usize;
     let mut start = open + 1;
     let mut args = Vec::new();
+    let mut brackets: Vec<u8> = Vec::new();
     for (k, &c) in b.iter().enumerate().skip(open) {
+        if !brackets.is_empty() {
+            match c {
+                b'(' | b'[' | b'{' => brackets.push(c),
+                b')' | b']' | b'}' => {
+                    let want = match c {
+                        b')' => b'(',
+                        b']' => b'[',
+                        _ => b'{',
+                    };
+                    if brackets.pop() != Some(want) {
+                        return None;
+                    }
+                }
+                _ => {}
+            }
+            continue;
+        }
         match c {
+            b'(' | b'[' if depth > 0 => brackets.push(c),
+            b'{' if depth > 0
+                && matches!(
+                    b.get(skip_ws_back(b, k).wrapping_sub(1)),
+                    Some(b'<' | b',' | b'=')
+                ) =>
+            {
+                brackets.push(c)
+            }
             b'<' => depth += 1,
             b'>' if k > 0 && b[k - 1] == b'-' => {}
             b'>' => {
@@ -1346,6 +1508,8 @@ fn angle_args(code: &str, open: usize) -> Option<(Vec<String>, usize)> {
                 start = k + 1;
             }
             b';' | b'{' | b'}' => return None,
+            // an unmatched closer: not a generic argument list
+            b')' | b']' if depth > 0 => return None,
             _ => {}
         }
     }
@@ -1416,7 +1580,8 @@ fn brace_span(b: &[u8], open: usize) -> (usize, usize) {
 /// an inherent impl only for a type of the defining crate, never for a DM registry type.
 fn pasted_impl_spans(code: &str) -> Vec<(usize, usize)> {
     let Ok(re) = Regex::new(
-        r"\bimpl\b[^{;]*\bfor\s+(?:::\s*)?(?:[A-Za-z_][A-Za-z0-9_]*\s*::\s*)*\$[^{;]*\{",
+        // `for (T)` and `for(T)` name `T` too (0.53, /check-security LOW-1 on #614)
+        r"\bimpl\b[^{;]*\bfor\b\s*(?:\(\s*)*(?:::\s*)?(?:[A-Za-z_][A-Za-z0-9_]*\s*::\s*)*\$[^{;]*\{",
     ) else {
         return Vec::new();
     };
@@ -1430,7 +1595,7 @@ fn pasted_impl_spans(code: &str) -> Vec<(usize, usize)> {
 /// that function without naming the type.
 fn generate_impl_spans(code: &str, kinds: &KindNames) -> Vec<(usize, usize)> {
     let Ok(re) = Regex::new(
-        r"\bimpl\b[^{;]*\bfor\s+(?:::\s*)?(?:[A-Za-z_][A-Za-z0-9_]*\s*::\s*)*([A-Za-z_][A-Za-z0-9_]*)\b[^{;]*\{",
+        r"\bimpl\b[^{;]*\bfor\b\s*(?:\(\s*)*(?:::\s*)?(?:[A-Za-z_][A-Za-z0-9_]*\s*::\s*)*([A-Za-z_][A-Za-z0-9_]*)\b[^{;]*\{",
     ) else {
         return Vec::new();
     };
@@ -2688,12 +2853,39 @@ fn shadow_declaration_sites(
         Regex::new(r"^(?:const\s+)?(\$\s*)?([A-Za-z_][A-Za-z0-9_]*)"),
     ) {
         for m in re.find_iter(code) {
+            // SEAM-01 INV-WS-40: a list the scan cannot read hides its names, so it is refused (fail closed; 0.53,
+            // /check-security MED-1a on #614)
+            let unreadable = |why: &str| {
+                (
+                    m.start(),
+                    format!(
+                        "declares a generic parameter list check-layers cannot read ({why}); a parameter in it can \
+                         shadow TypedId, a DM registry name or an issuer marker"
+                    ),
+                )
+            };
             let Some((params, _)) = angle_args(code, m.end() - 1) else {
+                out.push(unreadable("no matching `>`"));
                 continue;
             };
+            if params.len() == 1 && params[0].is_empty() {
+                continue; // `fn f<>()`
+            }
             for p in params {
-                let Some(c) = name_re.captures(&p) else {
-                    continue; // a lifetime (`'a`) or an empty list
+                // an attribute on a parameter (`#[cfg(all())] Agent`) hides nothing (MED-1b)
+                let Some(p) = strip_leading_attrs(&p) else {
+                    out.push(unreadable("an unbalanced attribute"));
+                    continue;
+                };
+                if p.starts_with('\'') {
+                    continue; // a lifetime
+                }
+                let Some(c) = name_re.captures(p) else {
+                    out.push(unreadable(&format!(
+                        "`{}`",
+                        p.chars().take(40).collect::<String>()
+                    )));
+                    continue;
                 };
                 let name = c.get(2).map_or("", |x| x.as_str());
                 if c.get(1).is_some() {
@@ -3262,7 +3454,7 @@ fn sealed_ctor_sites(code: &str, ty: &str, ctor: &str) -> Vec<(usize, &'static s
         ),
         (
             "an impl for the type",
-            format!(r"\bimpl\b[^{{;]*\bfor\s+(?:[A-Za-z0-9_]+\s*::\s*)*{ty}\b"),
+            format!(r"\bimpl\b[^{{;]*\bfor\b\s*(?:\(\s*)*(?:[A-Za-z0-9_]+\s*::\s*)*{ty}\b"),
         ),
     ];
     let mut out = Vec::new();
@@ -4954,7 +5146,7 @@ mod tests {
                     "src/near.rs",
                     "mod inl {\n    fn x() {}\n}\n#[path = \"clean.txt\"]\nmod f;\nuse crate::include_helpers as h;\nfn g(include: u8) -> u32 {\n    include as u32\n}\n",
                 ),
-                // an inline-module #[path] in test code (no sealed rule reads it)
+                // an inline-module #[path] in test code: refused since 0.53 (mint_scan reads dev code, MED-2 x5b)
                 (
                     "tests/inl.rs",
                     "mod inl {\n    #[path = \"x.txt\"]\n    mod f;\n}\n",
@@ -4967,8 +5159,9 @@ mod tests {
         assert!(scan_with_includes(&d, "tests/t.rs", false).is_empty());
         let near = scan_with_includes(&d, "src/near.rs", true);
         assert!(near.is_empty(), "{near:?}");
-        assert!(scan_with_includes(&d, "tests/inl.rs", false).is_empty());
-        // the same inline-module #[path] is refused once the file is product code (the paired negative)
+        // since 0.53 (/check-security MED-2 x5b on #614) the inline-module #[path] is refused in test code as in
+        // product code, since mint_scan and the kernel-only scan read dev code too (was a PRESERVE case before 0.53)
+        assert!(!scan_with_includes(&d, "tests/inl.rs", false).is_empty());
         assert!(!scan_with_includes(&d, "tests/inl.rs", true).is_empty());
         // the same out-of-package #[path] from product code is refused (the paired negative)
         assert!(!scan_with_includes(&d, "tests/t.rs", true).is_empty());
@@ -7197,5 +7390,412 @@ mod tests {
         let f = mint_findings(&check(&ws(vec![p]), &l));
         assert_eq!(f, Vec::<String>::new());
         let _ = std::fs::remove_dir_all(&root);
+    }
+
+    /// CT-WS-65, /check-security MED-1a on #614 (SEAM-01 0.53, plan §17.2 T1): a bracket inside a generic list or a
+    /// turbofish (`[u8; 1]`, `{ 1 }`, `Fn(A, B)`) no longer ends the read, so the names after it are seen, and a list
+    /// the scan cannot read is refused. DENY: a shadowing parameter after each bracket form, a turbofish whose kind
+    /// follows `[u8; 1]`, and the macro-repetition list `impl<$($k: IdKind),*>` (/check-your-plan MED-3). PRESERVE:
+    /// `const N` with `Into<[u8; N]>`, a const block inside a bracket, and an empty list `<>`.
+    #[test]
+    fn ct_ws_65_bracketed_generic_arguments_are_read() {
+        let l = layers();
+        let lb = |src: &str| mint_scan("nv-stx-lb", "src/lib.rs", src, false, &l);
+        for src in [
+            "fn g<X: Into<[u8;1]>, NodeKind: IdKind>() {}",
+            "fn g<X: C<{1}>, NodeKind: IdKind>() {}",
+            "fn g<F: Fn(A, B), NodeKind: IdKind>() {}",
+            "struct S<X: Into<[u8; { 1 }]>, NodeKind>(X, NodeKind);",
+        ] {
+            let e = lb(src);
+            assert!(
+                e.iter()
+                    .any(|x| x.contains("generic parameter named NodeKind")),
+                "{src}: {e:#?}"
+            );
+        }
+        let e = lb("fn f(e: &mut E) { let x = generate::<[u8;1], CommitId>(&mut e); }");
+        assert!(
+            e.iter().any(|x| x.contains("a free-function route")),
+            "turbofish after [u8;1]: {e:#?}"
+        );
+        let e = lb(
+            "macro_rules! m { ($($k:ident),*) => { impl<$($k: IdKind),*> Tr for W<$($k),*> {} } }",
+        );
+        assert!(
+            e.iter()
+                .any(|x| x.contains("generic parameter list check-layers cannot read")),
+            "{e:#?}"
+        );
+        for src in [
+            "fn f<const N: usize, T: Into<[u8; N]>>() {}",
+            "fn f<const N: usize, T: Into<[u8; { N }]>>() {}",
+            "fn f<>() {}",
+            "fn f(e: &mut E) { let x = g::<[u8; 1], u8>(); }",
+        ] {
+            let e = lb(src);
+            assert!(e.is_empty(), "{src}: {e:#?}");
+        }
+    }
+
+    /// CT-WS-65, /check-security MED-1b on #614 (SEAM-01 0.53, plan §17.2 T2): an attribute before a generic parameter
+    /// hides nothing. DENY: `#[cfg(all())] Agent`. PRESERVE: `#[cfg(all())] T`.
+    #[test]
+    fn ct_ws_65_attributed_generic_parameters_are_read() {
+        let l = layers();
+        let e = mint_scan(
+            "nv-stx-agent",
+            "src/lib.rs",
+            "fn draw<#[cfg(all())] Agent: Issuer, T>() {}",
+            false,
+            &l,
+        );
+        assert!(
+            e.iter()
+                .any(|x| x.contains("generic parameter named Agent")),
+            "{e:#?}"
+        );
+        let e = mint_scan(
+            "nv-stx-agent",
+            "src/lib.rs",
+            "fn f<#[cfg(all())] T, #[cfg(any())] 'a>() {}",
+            false,
+            &l,
+        );
+        assert!(e.is_empty(), "{e:#?}");
+    }
+
+    /// CT-WS-65, /check-security LOW-1 on #614 (SEAM-01 0.53, plan §17.2 T3; /check-your-plan MED-2): parentheses
+    /// around the implementing type hide it from neither `Self::generate` scan nor the sealed-constructor scan. DENY:
+    /// `for (CommitId)`, `for ((CommitId))`, `for(CommitId)` and a pasted `for ($t)`. PRESERVE: `for (Local)`.
+    #[test]
+    fn ct_ws_65_parenthesized_impl_type_is_read() {
+        let l = layers();
+        let body = "{ fn n(e: &mut E) -> Self { Self::generate(e).unwrap() } }";
+        for ty in ["(CommitId)", "((CommitId))", "(CommitId )"] {
+            for sep in [" ", ""] {
+                let src = format!("impl Mine for{sep}{ty} {body}");
+                let e = mint_scan("nv-stx-lb", "src/lib.rs", &src, false, &l);
+                assert!(
+                    e.iter()
+                        .any(|x| x.contains("Self::generate inside an impl")),
+                    "{src}: {e:#?}"
+                );
+            }
+        }
+        let pasted = format!("macro_rules! g {{ ($t:ty) => {{ impl Mine for ($t) {body} }} }}");
+        let e = mint_scan("nv-stx-lb", "src/lib.rs", &pasted, false, &l);
+        assert!(
+            e.iter()
+                .any(|x| x.contains("Self::generate inside an impl")),
+            "{pasted}: {e:#?}"
+        );
+        let local = format!("impl Mine for (Local) {body}");
+        let e = mint_scan("nv-stx-lb", "src/lib.rs", &local, false, &l);
+        assert!(e.is_empty(), "{local}: {e:#?}");
+        // the sealed-constructor scan's "an impl for the type" form
+        for src in [
+            "impl Tr for (MetadataScope) { fn f() -> Self { Self::for_test(p) } }",
+            "impl Tr for(MetadataScope) { fn f() -> Self { Self::for_test(p) } }",
+        ] {
+            let s = sealed_ctor_sites(src, "MetadataScope", "for_test");
+            assert!(
+                s.iter().any(|(_, f)| *f == "an impl for the type"),
+                "{src}: {s:?}"
+            );
+        }
+        let s = sealed_ctor_sites(
+            "impl Tr for (Local) { fn f() -> Self { Self::for_test(p) } }",
+            "MetadataScope",
+            "for_test",
+        );
+        assert!(s.is_empty(), "{s:?}");
+    }
+
+    /// CT-WS-65, /check-security MED-2 x6p on #614 (SEAM-01 0.53, plan §17.2 T4): the `mod x;` children of a file
+    /// reached by `#[path]` or `include!` are read, recursively, as rustc resolves them. DENY through `check()`: the
+    /// agent's `src/main.rs` → `#[path = "../x6p/a.rs"] mod a;` → `mod b;` → `x6p/b.rs` drawing `CommitId`; the
+    /// depth-2 form (`x6p/b.rs` clean → `mod c;` → `x6p/b/c.rs`); an `include!`d file's `mod d;` (beside it, as rustc
+    /// resolves it: /check-your-plan MED-1); a symlinked child outside the package in product code. PRESERVE: the same
+    /// trees with clean leaves give no finding.
+    #[test]
+    fn ct_ws_65_path_module_children_are_followed() {
+        let l = layers();
+        let draw = "fn f() { let mut e = E; let _ = CommitId::generate(&mut e); }\n";
+        let clean = "fn clean() {}\n";
+        let run = |tag: &str, files: &[(&str, &str)]| {
+            let root = pkg_dir(tag, files);
+            let f = mint_findings(&check(
+                &ws(vec![tree_pkg(&root, "nv-stx-agent", "agent")]),
+                &l,
+            ));
+            let _ = std::fs::remove_dir_all(&root);
+            f
+        };
+        let main = (
+            "agent/src/main.rs",
+            "#[path = \"../x6p/a.rs\"]\nmod a;\nfn main() {}\n",
+        );
+        let a = ("agent/x6p/a.rs", "mod b;\n");
+        // depth 1
+        let f = run("ws65-x6p-1", &[main, a, ("agent/x6p/b.rs", draw)]);
+        assert!(
+            f.iter()
+                .any(|x| x.contains("x6p/b.rs") && x.contains("CommitId")),
+            "{f:#?}"
+        );
+        assert_eq!(
+            run("ws65-x6p-1p", &[main, a, ("agent/x6p/b.rs", clean)]),
+            Vec::<String>::new()
+        );
+        // depth 2: b.rs is not a mod-rs file, so its child is under x6p/b/; the decoy x6p/c.rs is never compiled
+        let b = ("agent/x6p/b.rs", "mod c;\n");
+        let f = run(
+            "ws65-x6p-2",
+            &[
+                main,
+                a,
+                b,
+                ("agent/x6p/b/c.rs", draw),
+                ("agent/x6p/c.rs", clean),
+            ],
+        );
+        assert!(
+            f.iter()
+                .any(|x| x.contains("x6p/b/c.rs") && x.contains("CommitId")),
+            "{f:#?}"
+        );
+        assert_eq!(
+            run(
+                "ws65-x6p-2p",
+                &[
+                    main,
+                    a,
+                    b,
+                    ("agent/x6p/b/c.rs", clean),
+                    ("agent/x6p/c.rs", draw)
+                ]
+            ),
+            Vec::<String>::new()
+        );
+        // include!: the included file's `mod d;` resolves beside it
+        let inc = (
+            "agent/src/main.rs",
+            "include!(\"../inc/i.rs\");\nfn main() {}\n",
+        );
+        let i = ("agent/inc/i.rs", "mod d;\n");
+        let f = run("ws65-inc", &[inc, i, ("agent/inc/d.rs", draw)]);
+        assert!(
+            f.iter()
+                .any(|x| x.contains("inc/d.rs") && x.contains("CommitId")),
+            "{f:#?}"
+        );
+        assert_eq!(
+            run("ws65-incp", &[inc, i, ("agent/inc/d.rs", clean)]),
+            Vec::<String>::new()
+        );
+        // a symlinked child that leaves the package, from product code: refused on its canonical path
+        let root = pkg_dir(
+            "ws65-x6p-link",
+            &[main, ("agent/x6p/a.rs", "mod s;\n"), ("outside.rs", clean)],
+        );
+        std::os::unix::fs::symlink(root.join("outside.rs"), root.join("agent/x6p/s.rs")).unwrap();
+        let dir = root.join("agent");
+        let e = scan_with_includes(&dir, "src/main.rs", true);
+        assert!(
+            e.iter().any(|x| x.contains("reaches outside the package")),
+            "{e:#?}"
+        );
+        // the same child from test code is followed, not refused
+        assert!(scan_with_includes(&dir, "src/main.rs", false).is_empty());
+        let _ = std::fs::remove_dir_all(&root);
+    }
+
+    /// CT-WS-65, /check-security MED-2 x7 on #614 (SEAM-01 0.53, plan §17.2 T5): `mod outer { mod inner; }` in a target
+    /// root resolves to `<dir>/outer/inner.rs`. DENY: an `[[example]]` root `probe/t1.rs` whose `probe/outer/inner.rs`
+    /// draws `CommitId` (the decoy `probe/inner.rs` is clean). PRESERVE: a clean `outer/inner.rs` and a drawing decoy
+    /// give no finding, and `target_module_files` lists `probe/outer/inner.rs`.
+    #[test]
+    fn ct_ws_65_inline_module_nesting_in_target_trees() {
+        let l = layers();
+        let draw = "fn f() { let mut e = E; let _ = CommitId::generate(&mut e); }\n";
+        let clean = "fn clean() {}\n";
+        for (tag, nested, decoy, deny) in [
+            ("ws65-x7", draw, clean, true),
+            ("ws65-x7p", clean, draw, false),
+        ] {
+            let root = pkg_dir(
+                tag,
+                &[
+                    ("agent/src/lib.rs", "pub fn ok() {}\n"),
+                    (
+                        "agent/probe/t1.rs",
+                        "mod outer {\n    mod inner;\n}\nfn main() {}\n",
+                    ),
+                    ("agent/probe/outer/inner.rs", nested),
+                    ("agent/probe/inner.rs", decoy),
+                ],
+            );
+            let files: Vec<String> = target_module_files(&root.join("agent/probe/t1.rs"))
+                .into_iter()
+                .map(|(f, _)| f.to_string_lossy().into_owned())
+                .collect();
+            assert!(
+                files.iter().any(|f| f.ends_with("probe/outer/inner.rs")),
+                "{files:?}"
+            );
+            assert!(
+                !files.iter().any(|f| f.ends_with("probe/inner.rs")),
+                "{files:?}"
+            );
+            let mut p = tree_pkg(&root, "nv-stx-agent", "agent");
+            p.targets = vec![crate::workspace::Target {
+                kind: vec!["example".to_owned()],
+                name: "t1".to_owned(),
+                src_path: root.join("agent/probe/t1.rs"),
+            }];
+            let f = mint_findings(&check(&ws(vec![p]), &l));
+            if deny {
+                assert!(
+                    f.iter()
+                        .any(|x| x.contains("probe/outer/inner.rs") && x.contains("CommitId")),
+                    "{f:#?}"
+                );
+            } else {
+                assert_eq!(f, Vec::<String>::new());
+            }
+            let _ = std::fs::remove_dir_all(&root);
+        }
+    }
+
+    /// CT-WS-65, /check-security MED-2 x5a/x5b on #614 (SEAM-01 0.53, plan §17.2 T6): `mint_scan` and the kernel-only
+    /// scan read dev code, so dev code may not hide a file either. DENY in `tests/`: a renamed include macro and a
+    /// `#[path]` in an inline module. PRESERVE: a plain `include!` of a clean file in `tests/`.
+    #[test]
+    fn ct_ws_65_dev_code_hides_no_include() {
+        let d = pkg_dir(
+            "ws65-x5",
+            &[
+                ("tests/a.rs", "use std::include as inc;\ninc!(\"h.txt\");\n"),
+                (
+                    "tests/b.rs",
+                    "mod m {\n    #[path = \"h.txt\"]\n    mod f;\n}\n",
+                ),
+                ("tests/c.rs", "include!(\"h.txt\");\n"),
+                ("tests/h.txt", "fn clean() {}\n"),
+            ],
+        );
+        for (entry, needle) in [
+            ("tests/a.rs", "a renamed include macro"),
+            ("tests/b.rs", "inside an inline module"),
+        ] {
+            let e = scan_with_includes(&d, entry, false);
+            assert!(e.iter().any(|x| x.contains(needle)), "{entry}: {e:?}");
+        }
+        assert_eq!(
+            scan_with_includes(&d, "tests/c.rs", false),
+            Vec::<String>::new()
+        );
+        let _ = std::fs::remove_dir_all(&d);
+    }
+
+    /// CT-WS-65, /check-your-work on #614 (SEAM-01 0.53): only a plain `#[path = …]` moves a `mod x;` child, and a
+    /// child whose name a macro pastes is refused outside the walked directories. DENY through `check()` (agent
+    /// `src/main.rs` → `#[path = "../x6p/a.rs"] mod a;`): `x6p/a.rs` declaring `mod b;` under a lint name holding
+    /// `path` or under a false `cfg_attr(any(), path = "decoy.rs")`, with `x6p/b.rs` drawing `CommitId`; `x6p/a.rs`
+    /// declaring `mod $n;` through a macro; an `[[example]]` root `probe/t1.rs` doing the same. PRESERVE: a plain
+    /// `#[path = "c.rs"] mod b;` reads `c.rs` (clean), never the drawing `b.rs`; the lint-name tree with a clean
+    /// `b.rs`; a `macro_rules!` that declares no module.
+    #[test]
+    fn ct_ws_65_mod_children_path_lookalikes_and_pasted_names() {
+        let l = layers();
+        let draw = "fn f() { let mut e = E; let _ = CommitId::generate(&mut e); }\n";
+        let clean = "fn clean() {}\n";
+        let main = (
+            "agent/src/main.rs",
+            "#[path = \"../x6p/a.rs\"]\nmod a;\nfn main() {}\n",
+        );
+        let run = |tag: &str, a: &str, b: &str| {
+            let root = pkg_dir(
+                tag,
+                &[
+                    main,
+                    ("agent/x6p/a.rs", a),
+                    ("agent/x6p/b.rs", b),
+                    ("agent/x6p/c.rs", clean),
+                    ("agent/x6p/decoy.rs", clean),
+                ],
+            );
+            let f = mint_findings(&check(
+                &ws(vec![tree_pkg(&root, "nv-stx-agent", "agent")]),
+                &l,
+            ));
+            let _ = std::fs::remove_dir_all(&root);
+            f
+        };
+        let lint = "#[allow(dead_code, clippy::path_buf_push_overwrite)]\nmod b;\n";
+        for (tag, a) in [
+            ("ws65-pl-lint", lint),
+            (
+                "ws65-pl-cfg",
+                "#[cfg_attr(any(), path = \"decoy.rs\")]\nmod b;\n",
+            ),
+        ] {
+            let f = run(tag, a, draw);
+            assert!(
+                f.iter()
+                    .any(|x| x.contains("x6p/b.rs") && x.contains("CommitId")),
+                "{a}: {f:#?}"
+            );
+        }
+        let pasted = "macro_rules! m { ($n:ident) => { mod $n; } }\nm!(b);\n";
+        let f = run("ws65-pl-paste", pasted, clean);
+        assert!(
+            f.iter().any(|x| x.contains("whose name a macro pastes")),
+            "{f:#?}"
+        );
+        assert_eq!(run("ws65-pl-lintp", lint, clean), Vec::<String>::new());
+        assert_eq!(
+            run("ws65-pl-path", "#[path = \"c.rs\"]\nmod b;\n", draw),
+            Vec::<String>::new()
+        );
+        assert_eq!(
+            run(
+                "ws65-pl-macro",
+                "macro_rules! m { () => {} }\nm!();\n",
+                draw
+            ),
+            Vec::<String>::new()
+        );
+        // an `[[example]]` root outside the walked directories
+        for (tag, t1, deny) in [
+            ("ws65-pl-t1", pasted, true),
+            ("ws65-pl-t1p", "mod b;\nfn main() {}\n", false),
+        ] {
+            let root = pkg_dir(
+                tag,
+                &[
+                    ("agent/src/lib.rs", "pub fn ok() {}\n"),
+                    ("agent/probe/t1.rs", t1),
+                    ("agent/probe/b.rs", clean),
+                ],
+            );
+            let mut p = tree_pkg(&root, "nv-stx-agent", "agent");
+            p.targets = vec![crate::workspace::Target {
+                kind: vec!["example".to_owned()],
+                name: "t1".to_owned(),
+                src_path: root.join("agent/probe/t1.rs"),
+            }];
+            let f = mint_findings(&check(&ws(vec![p]), &l));
+            let _ = std::fs::remove_dir_all(&root);
+            assert_eq!(
+                f.iter().any(|x| x.contains("whose name a macro pastes")),
+                deny,
+                "{t1}: {f:#?}"
+            );
+            if !deny {
+                assert_eq!(f, Vec::<String>::new());
+            }
+        }
     }
 }
