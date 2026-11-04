@@ -1,0 +1,2122 @@
+//! X5-c3 GET path tests (plan §3, with the /check-your-plan blocking items and nv-stx8's c1 conditions). Each DENY is
+//! paired with a PRESERVE. The doubles are fed only through public trait APIs: the metadata double implements
+//! SEAM-03's `ReadSnapshot` and stores bodies through `Record::encode_body` under `snapshot_key` (so a body a reader
+//! refuses cannot be stored); the store double implements SEAM-04's `EncodedStore` and checks the scope's owner and
+//! allocation like CP-014 (INV-PF-09). Manifest pages and locators are written with nv-stx-format's encoders, so the
+//! GET path decodes real SEAM-04 bytes; record headers are built as CP-014 returns them.
+#![allow(
+    clippy::unwrap_used,
+    clippy::expect_used,
+    clippy::panic,
+    clippy::indexing_slicing
+)]
+
+use super::*;
+use std::collections::{BTreeMap, HashMap};
+use std::sync::Mutex;
+use std::sync::atomic::{AtomicU64, AtomicUsize, Ordering};
+use std::time::{Duration, Instant};
+
+use nv_stx_encoded_store::receipt::DurabilityReceipt;
+use nv_stx_encoded_store::store::{EncodedRecord, PfError, StoredRange, WriteBatch};
+use nv_stx_errors::Deadline;
+use nv_stx_format::crc32c::crc32c;
+use nv_stx_format::locator::{RecordLocatorV1, encode_locator};
+use nv_stx_format::manifest::{LEAF_RECORD_KIND_DATA, ManifestPageV1, encode_manifest_page};
+use nv_stx_format::record::RecordKind;
+use nv_stx_format::segment::FIRST_RECORD_OFFSET;
+use nv_stx_kernel::authority::{
+    AuthenticatedNamespaceAuthority, LocalService, OwnedBucket, RequestParts, mint_request_context,
+};
+use nv_stx_kernel::resources::buffers::PoolConfig;
+use nv_stx_metadata::authority::{
+    MdError, ObjectHeadKey, ObjectVersionKey, SnapshotRecord, Versioned, snapshot_key,
+    snapshot_scope,
+};
+use nv_stx_metadata::records::publication::{
+    DIGEST_ALG_SHA256, EntryKind, HeadSummary, ManifestRootRef, ObjectHead, ObjectVersion,
+    PublicVersionKind, ReleaseStateCode, Representation,
+};
+use nv_stx_metadata::records::record_directory::{
+    Placement, ProtectionState, RecordRepresentation, ReprTag,
+};
+use nv_stx_types::context::{
+    AccessClass, AdmissionRef, BucketContext, BucketEncryptionSummary, EncryptionSummary,
+    EndpointBinding, OperationCode, StorageFormatVersion,
+};
+use nv_stx_types::generation::{
+    AdmissionGeneration, BucketGeneration, CredentialGeneration, EndpointGeneration,
+    NamespaceEpoch, PipelineGeneration, PolicyGeneration, ProfileVersion,
+};
+use nv_stx_types::id::{
+    AdmissionId, AllocationId, BucketEncryptionProfileId, BucketId, ClusterId, CredentialId,
+    EndpointId, NamespaceId, NamespaceProfileId, NodeId, PrincipalId, RequestId,
+    ScopedCapabilityId, TenantId,
+};
+use nv_stx_types::name::ObjectKey;
+use nv_stx_types::principal::{
+    AuthorityScope, CredentialRef, PrincipalContext, PrincipalHome, PrincipalKind,
+};
+use nv_stx_types::profile::{NamespaceProfileRef, Selection, TrustClass};
+use nv_stx_types::repr::{
+    CHUNKING_RAW_FRAMING, COMPRESSION_LZ4, COMPRESSION_NONE, ENCRYPTION_NONE,
+};
+use nv_stx_types::scope::{BucketScope, NamespaceScope};
+use nv_stx_types::topology::{ServiceInstanceRef, ServiceRole};
+
+// ---- kernel-minted contexts (the sealed nv-stx-kernel/test-doubles authority, SEAM-01 [mint.dev-only])
+
+const TENANT: u8 = 1;
+const NS_A: u8 = 2;
+const NS_B: u8 = 3;
+const BUCKET: u8 = 3;
+const OTHER_BUCKET: u8 = 4;
+const SECURITY_DOMAIN: [u8; 16] = [15; 16];
+
+fn ns(n: u8) -> NamespaceScope {
+    NamespaceScope {
+        tenant: TenantId::from_bytes([TENANT; 16]).unwrap(),
+        namespace: NamespaceId::from_bytes([n; 16]).unwrap(),
+    }
+}
+
+fn bucket_id(b: u8) -> BucketId {
+    BucketId::from_bytes([b; 16]).unwrap()
+}
+
+fn authority(n: u8) -> AuthenticatedNamespaceAuthority {
+    AuthenticatedNamespaceAuthority::for_test(
+        ns(n),
+        Some(EndpointBinding {
+            endpoint: EndpointId::from_bytes([5; 16]).unwrap(),
+            generation: EndpointGeneration::new(1).unwrap(),
+        }),
+        PrincipalContext {
+            principal: PrincipalId::from_bytes([6; 16]).unwrap(),
+            kind: PrincipalKind::LocalUser,
+            home: PrincipalHome::Tenant(TenantId::from_bytes([TENANT; 16]).unwrap()),
+            credential: CredentialRef {
+                id: CredentialId::from_bytes([7; 16]).unwrap(),
+                generation: CredentialGeneration::new(1).unwrap(),
+            },
+            authority: AuthorityScope::Cluster(ClusterId::from_bytes([18; 16]).unwrap()),
+        },
+        NamespaceProfileRef {
+            profile_id: NamespaceProfileId::from_bytes([9; 16]).unwrap(),
+            profile_version: ProfileVersion::new(3).unwrap(),
+            trust_class: TrustClass::TrustedInfrastructure,
+        },
+        PolicyGeneration::new(4).unwrap(),
+        StorageFormatVersion(1),
+        NamespaceEpoch::new(1).unwrap(),
+    )
+}
+
+fn local() -> LocalService {
+    let issuer = ServiceInstanceRef {
+        node: NodeId::from_bytes([8; 16]).unwrap(),
+        role: ServiceRole::Storage,
+    };
+    LocalService {
+        issuer,
+        admission: AdmissionRef {
+            admission: AdmissionId::from_bytes([10; 16]).unwrap(),
+            generation: AdmissionGeneration::new(1).unwrap(),
+            service: issuer,
+        },
+    }
+}
+
+fn owned(n: u8, b: u8) -> OwnedBucket {
+    OwnedBucket {
+        scope: BucketScope {
+            ns: ns(n),
+            bucket: bucket_id(b),
+        },
+        context: BucketContext {
+            bucket: bucket_id(b),
+            bucket_generation: BucketGeneration::new(1).unwrap(),
+            pipeline_generation: PipelineGeneration::new(1).unwrap(),
+            deduplication: Selection::None,
+            compression: Selection::None,
+            encryption: BucketEncryptionSummary {
+                id: BucketEncryptionProfileId::from_bytes([14; 16]).unwrap(),
+                mode: EncryptionSummary::None,
+                security_domain: SecurityDomainId::from_bytes(SECURITY_DOMAIN).unwrap(),
+            },
+        },
+    }
+}
+
+fn context_req(n: u8, bucket: Option<u8>, request: u8) -> Arc<RequestContext> {
+    context_within(n, bucket, request, Duration::from_secs(30))
+}
+
+/// A context whose deadline is `within` from now.
+fn context_within(n: u8, bucket: Option<u8>, request: u8, within: Duration) -> Arc<RequestContext> {
+    mint_request_context(
+        &authority(n),
+        &local(),
+        RequestParts {
+            request_id: RequestId::from_bytes([request; 16]).unwrap(),
+            target_scope: ns(n),
+            operation: OperationCode(1),
+            access: AccessClass::Read,
+            bucket: bucket.map(|b| owned(n, b)),
+            object: None,
+            authorized_range: None,
+            writer: None,
+            placement: None,
+            deadline: Deadline::after(Instant::now(), within),
+        },
+    )
+    .unwrap()
+}
+
+fn context(n: u8, bucket: u8) -> Arc<RequestContext> {
+    context_req(n, Some(bucket), 11)
+}
+
+fn md_scope(ctx: &RequestContext) -> MetadataScope {
+    MetadataScope::from_verified(ctx, ScopePurpose::ObjectIo).unwrap()
+}
+
+fn allocation(n: u8) -> [u8; 16] {
+    [0x50 ^ n; 16]
+}
+
+fn store_scope(ctx: &RequestContext) -> StoreScope {
+    let s = ctx.scope();
+    StoreScope {
+        capability: ScopedCapabilityId::from_bytes([20; 16]).unwrap(),
+        tenant: s.tenant,
+        namespace: s.namespace,
+        allocation: AllocationId::from_bytes(allocation(s.namespace.as_bytes()[0])).unwrap(),
+        allocation_generation: 1,
+        ops: StoreOps::READ,
+        writer_epoch: None,
+    }
+}
+
+fn exec() -> ExecutionGeneration {
+    ExecutionGeneration::new(1).unwrap()
+}
+
+static NEXT_ID: AtomicU64 = AtomicU64::new(1);
+
+/// A fresh non-zero 16-byte ID.
+fn fresh() -> [u8; 16] {
+    let n = NEXT_ID.fetch_add(1, Ordering::Relaxed);
+    let mut id = [0xA5; 16];
+    id[..8].copy_from_slice(&n.to_be_bytes());
+    id
+}
+
+// ---- the metadata double: SEAM-03 ReadSnapshot over a copy of the cells taken at open
+
+/// Encoded key → (`schema_version`, body bytes).
+type Cells = BTreeMap<Vec<u8>, (u16, Vec<u8>)>;
+
+#[derive(Default)]
+struct MetaInner {
+    cells: Mutex<Cells>,
+    opens: AtomicUsize,
+    /// `(after, pause)`: a snapshot stalls for `pause` after its `after`-th read.
+    stall: Mutex<Option<(usize, Duration)>>,
+}
+
+#[derive(Clone, Default)]
+struct MemMeta(Arc<MetaInner>);
+
+impl MemMeta {
+    fn put<R: SnapshotRecord>(&self, scope: &MetadataScope, k: &R::Key, v: &R) {
+        let key = snapshot_key::<R>(scope, k, Instant::now()).unwrap();
+        let mut body = Vec::new();
+        v.encode_body(&mut body).unwrap();
+        self.0
+            .cells
+            .lock()
+            .unwrap()
+            .insert(key, (R::SCHEMA_VERSION, body));
+    }
+    fn remove<R: SnapshotRecord>(&self, scope: &MetadataScope, k: &R::Key) {
+        let key = snapshot_key::<R>(scope, k, Instant::now()).unwrap();
+        self.0.cells.lock().unwrap().remove(&key);
+    }
+    fn opens(&self) -> usize {
+        self.0.opens.load(Ordering::Relaxed)
+    }
+    /// Every snapshot opened from now on stalls for `pause` after its `after`-th read (a slow store), so a later read
+    /// can find the snapshot past its deadline.
+    fn stall_after(&self, after: usize, pause: Duration) {
+        *self.0.stall.lock().unwrap() = Some((after, pause));
+    }
+}
+
+struct MemSnap {
+    scope: MetadataScope,
+    cells: Cells,
+    reads: usize,
+    stall: Option<(usize, Duration)>,
+}
+
+impl ReadSnapshot for MemSnap {
+    fn scope(&self) -> &MetadataScope {
+        &self.scope
+    }
+    fn snapshot_version(&self) -> core::num::NonZeroU64 {
+        core::num::NonZeroU64::MIN.saturating_add(6)
+    }
+    fn get<R: SnapshotRecord>(
+        &mut self,
+        k: &R::Key,
+    ) -> impl Future<Output = Result<Option<Versioned<R>>, MdError>> + Send {
+        if let Some((after, pause)) = self.stall
+            && self.reads == after
+        {
+            std::thread::sleep(pause);
+        }
+        self.reads += 1;
+        // the SEAM-03 §3.7b key builder, which also rechecks the snapshot's deadline on every read
+        let out = snapshot_key::<R>(&self.scope, k, Instant::now()).and_then(|key| {
+            match self.cells.get(&key) {
+                None => Ok(None),
+                Some((v, body)) => R::decode_body(body, *v).map(|record| {
+                    Some(Versioned {
+                        record,
+                        revision: 1,
+                    })
+                }),
+            }
+        });
+        async move { out }
+    }
+}
+
+impl SnapshotSource for MemMeta {
+    type Snap<'a> = MemSnap;
+    fn open_snapshot<'a>(
+        &'a self,
+        scope: &'a MetadataScope,
+    ) -> impl Future<Output = Result<MemSnap, NvStxError>> + Send + 'a {
+        self.0.opens.fetch_add(1, Ordering::Relaxed);
+        // the SEAM-03 §3.7b open checks and the hold bound, as CP-019's read_snapshot applies them
+        let snap = snapshot_scope(scope, None, Instant::now()).map(|scope| MemSnap {
+            scope,
+            cells: self.0.cells.lock().unwrap().clone(),
+            reads: 0,
+            stall: *self.0.stall.lock().unwrap(),
+        });
+        async move { snap }
+    }
+}
+
+// ---- the store double: SEAM-04 EncodedStore over in-memory records
+
+struct StoredRec {
+    tenant: [u8; 16],
+    namespace: [u8; 16],
+    allocation: [u8; 16],
+    header: RecordHeaderV1,
+    payload: Vec<u8>,
+}
+
+#[derive(Default)]
+struct MemStore {
+    recs: Mutex<HashMap<[u8; 16], StoredRec>>,
+    /// Every record ID `read_record` was asked for, in order.
+    reads: Mutex<Vec<[u8; 16]>>,
+}
+
+fn owner_mismatch() -> PfError {
+    NvStxError::builder(pf::PF_OWNERSHIP_MISMATCH).build()
+}
+
+impl MemStore {
+    fn reads(&self) -> Vec<[u8; 16]> {
+        self.reads.lock().unwrap().clone()
+    }
+    fn flip(&self, record: &[u8; 16], at: usize) {
+        self.recs.lock().unwrap().get_mut(record).unwrap().payload[at] ^= 0x01;
+    }
+    fn read_into<'b>(
+        &self,
+        scope: &StoreScope,
+        req: ReadRequest,
+        buf: &'b mut [u8],
+    ) -> Result<EncodedRecord<&'b mut [u8]>, PfError> {
+        scope.ops.check(StoreOps::READ)?;
+        self.reads.lock().unwrap().push(*req.record_id.as_bytes());
+        let recs = self.recs.lock().unwrap();
+        let rec = recs
+            .get(req.record_id.as_bytes())
+            .ok_or_else(owner_mismatch)?;
+        // SEAM-04 INV-PF-09: as CP-014, the record is the scope's tenant, namespace and allocation, and the locator's
+        if rec.tenant != *scope.tenant.as_bytes()
+            || rec.namespace != *scope.namespace.as_bytes()
+            || rec.allocation != *scope.allocation.as_bytes()
+            || req.locator.allocation_id != *scope.allocation.as_bytes()
+            || rec.header.security_domain != *req.security_domain.as_bytes()
+        {
+            return Err(owner_mismatch());
+        }
+        let range = req.range.unwrap_or(StoredRange {
+            start: 0,
+            len: rec.payload.len() as u64,
+        });
+        let end = range.end_within(rec.payload.len() as u64)?;
+        let n = range.len as usize;
+        if buf.len() < n {
+            return Err(NvStxError::builder(pf::PF_LENGTH_OVERFLOW).build());
+        }
+        let (out, _) = buf.split_at_mut(n);
+        out.copy_from_slice(&rec.payload[range.start as usize..end as usize]);
+        Ok(EncodedRecord {
+            header: rec.header.clone(),
+            payload: out,
+            verified: range,
+        })
+    }
+}
+
+impl EncodedStore for MemStore {
+    async fn write_records(
+        &self,
+        _scope: &StoreScope,
+        _batch: WriteBatch<'_>,
+    ) -> Result<Vec<DurabilityReceipt>, PfError> {
+        Err(NvStxError::builder(err::ERR_UNSUPPORTED).build())
+    }
+    fn read_record<'b>(
+        &self,
+        scope: &StoreScope,
+        req: ReadRequest,
+        buf: &'b mut [u8],
+    ) -> impl Future<Output = Result<EncodedRecord<&'b mut [u8]>, PfError>> + Send {
+        let out = self.read_into(scope, req, buf);
+        async move { out }
+    }
+}
+
+// ---- writing an object the way X5-b2 publishes one
+
+const RECORD: usize = 10_000;
+const SLOT: u64 = 16 * 1024;
+
+struct World {
+    meta: MemMeta,
+    store: Arc<MemStore>,
+    pool: HostPool,
+    engine: GetEngine<MemMeta>,
+}
+
+fn world() -> World {
+    world_with(8, 4)
+}
+
+/// A world whose GET pool has `slots` slots and whose read path serves `max_streams` streams.
+fn world_with(slots: u32, max_streams: usize) -> World {
+    let meta = MemMeta::default();
+    let store = Arc::new(MemStore::default());
+    let pool = HostPool::new(PoolConfig {
+        slots,
+        slot_bytes: SLOT,
+        align: 64,
+    })
+    .unwrap();
+    let engine = GetEngine::start(
+        meta.clone(),
+        Arc::clone(&store),
+        pool.clone(),
+        ReadConfig {
+            read_workers: 2,
+            verify_workers: 2,
+            decode_workers: 1,
+            depth: 4,
+            max_streams,
+            readahead: 2,
+        },
+    );
+    World {
+        meta,
+        store,
+        pool,
+        engine,
+    }
+}
+
+fn data(len: usize, seed: u8) -> Vec<u8> {
+    (0..len)
+        .map(|i| (i as u8).wrapping_mul(31).wrapping_add(seed))
+        .collect()
+}
+
+/// The tests' SHA-256: aws-lc-rs called directly, never the product's `sha256` wrapper, so a broken wrapper cannot
+/// agree with the digests the tests record. Checked against FIPS 180-2 known answers in
+/// `the_sha256_oracles_match_known_answers`.
+fn sha(bytes: &[u8]) -> [u8; 32] {
+    let d = aws_lc_rs::digest::digest(&aws_lc_rs::digest::SHA256, bytes);
+    <[u8; 32]>::try_from(d.as_ref()).unwrap()
+}
+
+/// SHA-256("") and SHA-256("abc") (FIPS 180-2, appendix B.1), parsed from hex here.
+const SHA256_EMPTY: &str = "e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855";
+const SHA256_ABC: &str = "ba7816bf8f01cfea414140de5dae2223b00361a396177a9cb410ff61f20015ad";
+
+fn hex32(s: &str) -> [u8; 32] {
+    let mut out = [0u8; 32];
+    for (i, b) in out.iter_mut().enumerate() {
+        *b = u8::from_str_radix(&s[2 * i..2 * i + 2], 16).unwrap();
+    }
+    out
+}
+
+/// How an object is published.
+#[derive(Clone)]
+struct Opts {
+    /// `payload_sha256`: `Some(None)` = absent, `None` = the true digest.
+    digest: Option<Option<[u8; 32]>>,
+    release: Option<ReleaseStateCode>,
+    page_count: u32,
+    compression: u16,
+    /// The logical length of every record but the last.
+    record: usize,
+}
+
+impl Default for Opts {
+    fn default() -> Self {
+        Self {
+            digest: None,
+            release: Some(ReleaseStateCode::Released),
+            page_count: 1,
+            compression: COMPRESSION_NONE,
+            record: RECORD,
+        }
+    }
+}
+
+struct Written {
+    generation: InternalGenerationId,
+    records: Vec<[u8; 16]>,
+    scope: MetadataScope,
+    root: ManifestRootRef,
+    key: Vec<u8>,
+    bucket: u8,
+}
+
+fn directory_entry(
+    record: [u8; 16],
+    bytes: &[u8],
+    n: u8,
+    compression: u16,
+) -> RecordDirectoryEntry {
+    let locator = encode_locator(&RecordLocatorV1 {
+        span_len: 65_536,
+        offset: FIRST_RECORD_OFFSET,
+        segment_generation: 1,
+        pool_id: [30; 16],
+        allocation_id: allocation(n),
+        segment_id: [31; 16],
+        prefix_crc: 0,
+    })
+    .unwrap();
+    RecordDirectoryEntry {
+        record_id: record.to_vec(),
+        security_domain: SECURITY_DOMAIN.to_vec(),
+        representation: Some(RecordRepresentation {
+            compression: Some(ReprTag {
+                code: u32::from(compression),
+                version: 0,
+            }),
+            encryption: Some(ReprTag {
+                code: u32::from(ENCRYPTION_NONE),
+                version: 0,
+            }),
+            chunking: Some(ReprTag {
+                code: u32::from(CHUNKING_RAW_FRAMING),
+                version: 0,
+            }),
+            representation_version: 1,
+            checksum_code: 1,
+        }),
+        logical_length: bytes.len() as u64,
+        stored_length: bytes.len() as u64,
+        placements: vec![Placement {
+            node_id: [8; 16].to_vec(),
+            pool_id: [30; 16].to_vec(),
+            locator: locator.to_vec(),
+            placement_generation: 1,
+            allocation_generation: 1,
+            flush_profile: 1,
+            qualification: 1,
+            writer_epoch: 1,
+        }],
+        protection_state: ProtectionState::Protected as i32,
+        live_generation: 1,
+        payload_crc32c: crc32c(bytes),
+        ..Default::default()
+    }
+}
+
+fn header(ctx: &RequestContext, record: [u8; 16], len: u64, seq: u64) -> RecordHeaderV1 {
+    let s = ctx.scope();
+    RecordHeaderV1 {
+        required_features: 0,
+        optional_features: 0,
+        kind: RecordKind::DataChunk,
+        representation_version: 1,
+        chunking_code: CHUNKING_RAW_FRAMING,
+        chunking_version: 0,
+        checksum_code: 1,
+        compression_code: COMPRESSION_NONE,
+        compression_version: 0,
+        encryption_code: ENCRYPTION_NONE,
+        encryption_version: 0,
+        tenant: *s.tenant.as_bytes(),
+        namespace: *s.namespace.as_bytes(),
+        security_domain: SECURITY_DOMAIN,
+        record_id: record,
+        allocation_id: allocation(s.namespace.as_bytes()[0]),
+        allocation_generation: 1,
+        segment_generation: 1,
+        logical_length: len,
+        stored_length: len,
+        check_block_size: 4096,
+        record_sequence: seq,
+        staging_lease_id: [40; 16],
+        tlvs: Vec::new(),
+    }
+}
+
+fn version_body(
+    generation: InternalGenerationId,
+    kind: EntryKind,
+    root: Option<ManifestRootRef>,
+    len: u64,
+    digest: Option<[u8; 32]>,
+) -> ObjectVersion {
+    ObjectVersion {
+        generation: generation.as_bytes().to_vec(),
+        version_seq: 1,
+        public_version: PublicVersionKind::Versioned as i32,
+        kind: kind as i32,
+        commit_id: fresh().to_vec(),
+        committed_at_ns: 1,
+        logical_length: if kind == EntryKind::Object { len } else { 0 },
+        manifest_root: root,
+        representation: Some(Representation {
+            encryption_profile: [14; 16].to_vec(),
+            pipeline_digest_alg: DIGEST_ALG_SHA256,
+            pipeline_digest: vec![7; 32],
+            record_format_version: 1,
+        }),
+        policy_generation: 4,
+        pipeline_generation: 1,
+        placement_generation: 1,
+        owner_principal: [6; 16].to_vec(),
+        payload_sha256: digest.map(|d| d.to_vec()).unwrap_or_default(),
+        ..Default::default()
+    }
+}
+
+fn head_body(
+    generation: InternalGenerationId,
+    kind: EntryKind,
+    root: Option<ManifestRootRef>,
+    len: u64,
+) -> ObjectHead {
+    ObjectHead {
+        current: generation.as_bytes().to_vec(),
+        current_kind: kind as i32,
+        last_version_seq: 1,
+        null_version: Vec::new(),
+        manifest_root: root,
+        summary: Some(HeadSummary {
+            logical_length: len,
+            etag: Vec::new(),
+            last_modified_ns: 1,
+            storage_class: 0,
+        }),
+        head_revision: 1,
+        last_commit_id: fresh().to_vec(),
+    }
+}
+
+fn release(w: &World, wr: &Written, code: ReleaseStateCode) {
+    w.meta.put(
+        &wr.scope,
+        &VersionReleaseRowKey {
+            bucket: bucket_id(wr.bucket),
+            key: ObjectKey::from_wire_bytes(&wr.key).unwrap(),
+            generation: wr.generation,
+        },
+        &VersionReleaseRow {
+            release_state: code as i32,
+            required_receipts: Vec::new(),
+            binding_set_generation: 0,
+            changed_at_ns: 1,
+        },
+    );
+}
+
+/// Publishes `bytes` at `(bucket, key)` under `ctx`'s namespace in records of `RECORD` bytes, as the current version.
+fn put(w: &World, ctx: &RequestContext, bucket: u8, key: &[u8], bytes: &[u8], o: &Opts) -> Written {
+    let scope = md_scope(ctx);
+    let s = ctx.scope();
+    let n = s.namespace.as_bytes()[0];
+    let generation = InternalGenerationId::from_bytes(fresh()).unwrap();
+    let mut records = Vec::new();
+    let mut leaves = Vec::new();
+    for (i, chunk) in bytes.chunks(o.record).enumerate() {
+        let record = fresh();
+        records.push(record);
+        w.store.recs.lock().unwrap().insert(
+            record,
+            StoredRec {
+                tenant: *s.tenant.as_bytes(),
+                namespace: *s.namespace.as_bytes(),
+                allocation: allocation(n),
+                header: header(ctx, record, chunk.len() as u64, i as u64),
+                payload: chunk.to_vec(),
+            },
+        );
+        w.meta.put(
+            &scope,
+            &RecordDirectoryKey {
+                record: RecordId::from_bytes(record).unwrap(),
+            },
+            &directory_entry(record, chunk, n, o.compression),
+        );
+        leaves.push(LeafEntry {
+            logical_offset: (i * o.record) as u64,
+            logical_length: chunk.len() as u64,
+            record_id: record,
+            record_logical_offset: 0,
+            record_logical_length: chunk.len() as u64,
+            record_kind: LEAF_RECORD_KIND_DATA,
+        });
+    }
+    let manifest = fresh();
+    let len = bytes.len() as u64;
+    let page = encode_manifest_page(
+        &ManifestPageV1 {
+            page_level: 0,
+            root: true,
+            assembly: false,
+            manifest_id: manifest,
+            page_number: 0,
+            logical_start: 0,
+            logical_end: len,
+            object_logical_length: len,
+            tenant_id: *s.tenant.as_bytes(),
+            namespace_id: *s.namespace.as_bytes(),
+            entries: Entries::Leaf(leaves),
+            auth_tag: None,
+        },
+        AuthTagPolicy::Absent,
+    )
+    .unwrap();
+    let root = ManifestRootRef {
+        manifest_id: manifest.to_vec(),
+        page_count: o.page_count,
+        root_digest: sha(&page).to_vec(),
+        page_format_version: 1,
+    };
+    w.meta.put(
+        &scope,
+        &ManifestPageKey {
+            manifest: ManifestId::from_bytes(manifest).unwrap(),
+            page: 0,
+        },
+        &ManifestPageBody::new(page).unwrap(),
+    );
+    let digest = o.digest.unwrap_or(Some(sha(bytes)));
+    let okey = ObjectKey::from_wire_bytes(key).unwrap();
+    w.meta.put(
+        &scope,
+        &ObjectVersionKey {
+            bucket: bucket_id(bucket),
+            key: okey.clone(),
+            generation,
+        },
+        &version_body(
+            generation,
+            EntryKind::Object,
+            Some(root.clone()),
+            len,
+            digest,
+        ),
+    );
+    w.meta.put(
+        &scope,
+        &ObjectHeadKey {
+            bucket: bucket_id(bucket),
+            key: okey,
+        },
+        &head_body(generation, EntryKind::Object, Some(root.clone()), len),
+    );
+    let wr = Written {
+        generation,
+        records,
+        scope,
+        root,
+        key: key.to_vec(),
+        bucket,
+    };
+    if let Some(code) = o.release {
+        release(w, &wr, code);
+    }
+    wr
+}
+
+fn get_req(
+    bucket: u8,
+    key: &[u8],
+    version: VersionSelector,
+    range: Option<ByteRange>,
+) -> GetRequest {
+    GetRequest {
+        bucket: bucket_id(bucket),
+        key: ObjectKey::from_wire_bytes(key).unwrap(),
+        version,
+        range,
+    }
+}
+
+fn whole(key: &[u8]) -> GetRequest {
+    get_req(BUCKET, key, VersionSelector::Current, None)
+}
+
+fn range(a: u64, b: u64) -> Option<ByteRange> {
+    Some(ByteRange::new(a, b).unwrap())
+}
+
+async fn open(
+    w: &World,
+    ctx: &Arc<RequestContext>,
+    req: &GetRequest,
+) -> Result<GetSession, GetError> {
+    w.engine
+        .get(Arc::clone(ctx), req, store_scope(ctx), exec())
+        .await
+}
+
+/// What a session delivered: the bytes, the namespace of every lease, and the failure that ended it.
+struct Drained {
+    bytes: Vec<u8>,
+    chunks: usize,
+    namespaces: Vec<NamespaceId>,
+    failure: Option<GetError>,
+}
+
+async fn drain(s: &mut GetSession) -> Drained {
+    let mut d = Drained {
+        bytes: Vec::new(),
+        chunks: 0,
+        namespaces: Vec::new(),
+        failure: None,
+    };
+    while let Some(item) = s.next().await {
+        match item {
+            Ok(v) => {
+                d.bytes.extend_from_slice(v.view());
+                d.chunks += 1;
+                d.namespaces.push(v.buf().scope().namespace);
+            }
+            Err(e) => {
+                assert!(d.failure.is_none(), "nothing follows a failure");
+                d.failure = Some(e);
+            }
+        }
+    }
+    d
+}
+
+/// The integrity failure that ended a stream, before or after its first byte.
+fn integrity(e: &Option<GetError>) -> Option<Integrity> {
+    match e.as_ref().map(GetError::cause) {
+        Some(GetError::Integrity(i)) => Some(*i),
+        _ => None,
+    }
+}
+
+fn terminated(e: &Option<GetError>) -> bool {
+    matches!(e, Some(GetError::Terminated { .. }))
+}
+
+// ---- PRESERVE: whole objects and record-aligned ranges
+
+/// PRESERVE: a 3-record object reads back whole and in order, from one snapshot; every lease is the request's own
+/// namespace, and the recorded digest is verified only once the last chunk was checked.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn preserve_a_whole_object_reads_back_in_order_from_one_snapshot() {
+    let w = world();
+    let ctx = context(NS_A, BUCKET);
+    let bytes = data(25_000, 1);
+    put(&w, &ctx, BUCKET, b"obj", &bytes, &Opts::default());
+    let before = w.meta.opens();
+    let mut s = open(&w, &ctx, &whole(b"obj")).await.unwrap();
+    assert_eq!(w.meta.opens(), before + 1, "one snapshot per GET");
+    assert_eq!(s.payload_check(), PayloadCheck::DigestPending);
+    assert_eq!(s.meta().range, ByteRange::new(0, 25_000).unwrap());
+    let d = drain(&mut s).await;
+    assert!(d.failure.is_none(), "{:?}", d.failure);
+    assert_eq!(d.bytes, bytes);
+    assert_eq!(d.chunks, 3);
+    assert!(d.namespaces.iter().all(|n| *n == ctx.scope().namespace));
+    assert_eq!(s.payload_check(), PayloadCheck::DigestVerified);
+    assert_eq!(s.emitted(), 25_000);
+    assert_eq!(
+        w.meta.opens(),
+        before + 1,
+        "no metadata read after the plan"
+    );
+    assert_eq!(
+        w.pool.stats().in_use,
+        0,
+        "every slot released after the consumer dropped it"
+    );
+}
+
+/// PRESERVE: ranges that cover whole records read exactly those records, by `Current` and by `Generation(g)`.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn preserve_record_aligned_ranges_read_exactly_their_records() {
+    let w = world();
+    let ctx = context(NS_A, BUCKET);
+    let bytes = data(25_000, 2);
+    let wr = put(&w, &ctx, BUCKET, b"obj", &bytes, &Opts::default());
+    for (a, b, chunks) in [(0, 10_000, 1), (10_000, 25_000, 2), (20_000, 25_000, 1)] {
+        let reads = w.store.reads().len();
+        for version in [
+            VersionSelector::Current,
+            VersionSelector::Generation(wr.generation),
+        ] {
+            let mut s = open(&w, &ctx, &get_req(BUCKET, b"obj", version, range(a, b)))
+                .await
+                .unwrap();
+            let d = drain(&mut s).await;
+            assert!(d.failure.is_none(), "{:?}", d.failure);
+            assert_eq!(d.bytes, bytes[a as usize..b as usize]);
+            assert_eq!(d.chunks, chunks);
+        }
+        assert_eq!(
+            w.store.reads().len(),
+            reads + 2 * chunks,
+            "only the covered records"
+        );
+    }
+}
+
+// ---- DENY: ranges
+
+/// DENY: a range covering part of a record (the OD-IO-21 (b) block table is not returned by `read_record`) is refused
+/// before any read or lease; a range past the end or empty is refused, never truncated. PRESERVE pair: above.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn deny_partial_record_and_invalid_ranges_before_any_read() {
+    let w = world();
+    let ctx = context(NS_A, BUCKET);
+    put(&w, &ctx, BUCKET, b"obj", &data(25_000, 3), &Opts::default());
+    let grants = w.pool.stats().grants;
+    for (a, b) in [(0, 1), (24_999, 25_000), (5_000, 15_000), (0, 24_999)] {
+        let e = open(
+            &w,
+            &ctx,
+            &get_req(BUCKET, b"obj", VersionSelector::Current, range(a, b)),
+        )
+        .await
+        .unwrap_err();
+        assert!(
+            matches!(e, GetError::Unsupported(Unsupported::SubRecordRange)),
+            "[{a}, {b}): {e:?}"
+        );
+        assert_eq!(e.into_error().code(), err::ERR_UNSUPPORTED);
+    }
+    for (a, b) in [
+        (0, 25_001),
+        (25_000, 25_000),
+        (0, 0),
+        (u64::MAX - 1, u64::MAX),
+    ] {
+        let e = open(
+            &w,
+            &ctx,
+            &get_req(BUCKET, b"obj", VersionSelector::Current, range(a, b)),
+        )
+        .await
+        .unwrap_err();
+        assert!(matches!(e, GetError::InvalidRange), "[{a}, {b}): {e:?}");
+        assert_eq!(e.into_error().code(), dm::DM_RANGE_INVALID);
+    }
+    assert!(w.store.reads().is_empty(), "no record was read");
+    assert_eq!(w.pool.stats().grants, grants, "no lease was granted");
+}
+
+// ---- DENY: release state (INV-IO-29, INV-IO-49)
+
+/// DENY: every release state other than Released, and a missing release row, release nothing: no read, no lease, no
+/// byte. PRESERVE: the same object, once Released, reads back.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn deny_a_version_that_is_not_released_releases_nothing() {
+    let w = world();
+    let ctx = context(NS_A, BUCKET);
+    let bytes = data(25_000, 4);
+    let wr = put(
+        &w,
+        &ctx,
+        BUCKET,
+        b"obj",
+        &bytes,
+        &Opts {
+            release: None,
+            ..Opts::default()
+        },
+    );
+    let e = open(&w, &ctx, &whole(b"obj")).await.unwrap_err();
+    assert!(matches!(e, GetError::NotReleased(None)), "{e:?}");
+    for code in [
+        ReleaseStateCode::Pending,
+        ReleaseStateCode::Denied,
+        ReleaseStateCode::Indeterminate,
+        ReleaseStateCode::Error,
+        ReleaseStateCode::Expired,
+    ] {
+        release(&w, &wr, code);
+        let e = open(&w, &ctx, &whole(b"obj")).await.unwrap_err();
+        assert!(
+            matches!(e, GetError::NotReleased(Some(s)) if s != ReleaseState::Released),
+            "{code:?}: {e:?}"
+        );
+        assert_eq!(e.into_error().code(), err::ERR_CONCEALED_DENIED);
+    }
+    assert!(
+        w.store.reads().is_empty(),
+        "no record read for an unreleased version"
+    );
+    assert_eq!(
+        w.pool.stats().grants,
+        0,
+        "no lease for an unreleased version"
+    );
+    release(&w, &wr, ReleaseStateCode::Released);
+    let d = drain(&mut open(&w, &ctx, &whole(b"obj")).await.unwrap()).await;
+    assert!(d.failure.is_none());
+    assert_eq!(d.bytes, bytes);
+}
+
+// ---- DENY: concealment (INV-ERR-06)
+
+/// DENY: an absent key, a current delete marker and a delete marker by generation are one concealed not-found.
+/// PRESERVE: an object beside them reads back.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn deny_absent_and_delete_marker_are_one_concealed_answer() {
+    let w = world();
+    let ctx = context(NS_A, BUCKET);
+    let bytes = data(10, 5);
+    put(&w, &ctx, BUCKET, b"live", &bytes, &Opts::default());
+    let scope = md_scope(&ctx);
+    let dm_gen = InternalGenerationId::from_bytes(fresh()).unwrap();
+    let key = ObjectKey::from_wire_bytes(b"gone").unwrap();
+    w.meta.put(
+        &scope,
+        &ObjectVersionKey {
+            bucket: bucket_id(BUCKET),
+            key: key.clone(),
+            generation: dm_gen,
+        },
+        &version_body(dm_gen, EntryKind::DeleteMarker, None, 0, None),
+    );
+    w.meta.put(
+        &scope,
+        &ObjectHeadKey {
+            bucket: bucket_id(BUCKET),
+            key,
+        },
+        &head_body(dm_gen, EntryKind::DeleteMarker, None, 0),
+    );
+    for req in [
+        whole(b"absent"),
+        whole(b"gone"),
+        get_req(BUCKET, b"gone", VersionSelector::Generation(dm_gen), None),
+    ] {
+        let e = open(&w, &ctx, &req).await.unwrap_err();
+        assert!(matches!(e, GetError::NotFound), "{e:?}");
+        assert_eq!(e.into_error().code(), io::IO_NOT_FOUND);
+    }
+    let d = drain(&mut open(&w, &ctx, &whole(b"live")).await.unwrap()).await;
+    assert_eq!(d.bytes, bytes);
+}
+
+/// DENY: a request naming another bucket of the same namespace (which holds an object at the key) is the concealed
+/// not-found, below the precondition's `debug_assert!`, with nothing read. PRESERVE: the context's own bucket reads.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn deny_a_foreign_bucket_even_when_it_holds_the_key() {
+    let w = world();
+    let ctx = context(NS_A, BUCKET);
+    let other = context(NS_A, OTHER_BUCKET);
+    put(
+        &w,
+        &other,
+        OTHER_BUCKET,
+        b"k",
+        &data(100, 6),
+        &Opts::default(),
+    );
+    let own = data(100, 7);
+    put(&w, &ctx, BUCKET, b"k", &own, &Opts::default());
+    let e = w
+        .engine
+        .get_admitted(
+            Arc::clone(&ctx),
+            &get_req(OTHER_BUCKET, b"k", VersionSelector::Current, None),
+            store_scope(&ctx),
+            exec(),
+        )
+        .await
+        .unwrap_err();
+    assert!(matches!(e, GetError::NotFound), "{e:?}");
+    assert!(w.store.reads().is_empty());
+    let d = drain(&mut open(&w, &ctx, &whole(b"k")).await.unwrap()).await;
+    assert_eq!(d.bytes, own);
+}
+
+/// The precondition: in a debug build, `get` asserts the caller admitted the context for the request's bucket.
+#[test]
+#[cfg(debug_assertions)]
+#[should_panic(expected = "GetEngine::get precondition")]
+fn the_get_precondition_is_debug_asserted() {
+    let rt = tokio::runtime::Builder::new_multi_thread()
+        .worker_threads(1)
+        .enable_all()
+        .build()
+        .unwrap();
+    rt.block_on(async {
+        let w = world();
+        let ctx = context(NS_A, BUCKET);
+        let _ = open(
+            &w,
+            &ctx,
+            &get_req(OTHER_BUCKET, b"k", VersionSelector::Current, None),
+        )
+        .await;
+    });
+}
+
+// ---- DENY: integrity; the expected values come only from the directory (SEAM-09 rule (b), nv-stx8's c1 conditions)
+
+/// PRESERVE half of nv-stx8 condition (i): the expected facts and CRC of a record are the directory entry's, whatever
+/// the request says: the same for a whole GET, a ranged GET by generation, and another request ID.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn preserve_the_expected_check_is_the_directory_entrys_whatever_the_request() {
+    let w = world();
+    let ctx = context(NS_A, BUCKET);
+    let bytes = data(25_000, 8);
+    let wr = put(&w, &ctx, BUCKET, b"obj", &bytes, &Opts::default());
+    let other_request = context_req(NS_A, Some(BUCKET), 99);
+    let s1 = open(&w, &ctx, &whole(b"obj")).await.unwrap();
+    let s2 = open(
+        &w,
+        &ctx,
+        &get_req(
+            BUCKET,
+            b"obj",
+            VersionSelector::Generation(wr.generation),
+            range(10_000, 20_000),
+        ),
+    )
+    .await
+    .unwrap();
+    let s3 = open(&w, &other_request, &whole(b"obj")).await.unwrap();
+    let want_crc = crc32c(&bytes[10_000..20_000]);
+    for e in [
+        &s1.windows[1].expected,
+        &s2.windows[0].expected,
+        &s3.windows[1].expected,
+    ] {
+        assert_eq!(e.facts().record_id, wr.records[1]);
+        assert_eq!(e.facts().security_domain, SECURITY_DOMAIN);
+        assert_eq!(e.facts().stored_length, 10_000);
+        assert_eq!(e.facts().repr, RecordRepr::NONE);
+        assert_eq!(e.payload_crc32c(), want_crc);
+    }
+    assert_eq!(s1.windows[1].expected, s2.windows[0].expected);
+    assert_eq!(s1.windows[1].expected, s3.windows[1].expected);
+}
+
+/// DENY half of nv-stx8 condition (i): a flipped stored byte (whose own CRC a bytes-derived check would match) is
+/// refused with the integrity error; the records before it arrive, nothing of it or after it does. Found after the
+/// first byte, it ends the stream as `Terminated` with the integrity failure as its cause (the IO-REG rule). PRESERVE:
+/// the unflipped object reads back.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn deny_a_flipped_stored_byte_refuses_with_the_integrity_error() {
+    let w = world();
+    let ctx = context(NS_A, BUCKET);
+    let bytes = data(25_000, 9);
+    let wr = put(
+        &w,
+        &ctx,
+        BUCKET,
+        b"obj",
+        &bytes,
+        &Opts {
+            digest: Some(None),
+            ..Opts::default()
+        },
+    );
+    let d = drain(&mut open(&w, &ctx, &whole(b"obj")).await.unwrap()).await;
+    assert!(d.failure.is_none());
+    assert_eq!(d.bytes, bytes);
+    w.store.flip(&wr.records[1], 4_321);
+    let mut s = open(&w, &ctx, &whole(b"obj")).await.unwrap();
+    let d = drain(&mut s).await;
+    assert!(
+        matches!(
+            integrity(&d.failure),
+            Some(Integrity::Record(VerifyError::Crc { block: None, .. }))
+        ),
+        "{:?}",
+        d.failure
+    );
+    assert_eq!(
+        d.bytes,
+        bytes[..10_000],
+        "only the record before the bad one"
+    );
+    assert_eq!(d.chunks, 1);
+    assert!(terminated(&d.failure), "{:?}", d.failure);
+    assert_eq!(s.emitted(), 10_000);
+    assert_eq!(
+        d.failure.unwrap().into_error().code(),
+        io::IO_STREAM_TERMINATED
+    );
+    // the same flip in the first record is found before any byte: the integrity error itself
+    w.store.flip(&wr.records[1], 4_321);
+    w.store.flip(&wr.records[0], 7);
+    let mut s = open(&w, &ctx, &whole(b"obj")).await.unwrap();
+    let d = drain(&mut s).await;
+    assert!(
+        matches!(
+            d.failure,
+            Some(GetError::Integrity(Integrity::Record(
+                VerifyError::Crc { .. }
+            )))
+        ),
+        "{:?}",
+        d.failure
+    );
+    assert_eq!(s.emitted(), 0);
+    assert_eq!(
+        d.failure.unwrap().into_error().code(),
+        io::IO_INTEGRITY_FAILURE
+    );
+}
+
+/// DENY (the c1 "c3 duty"): a directory CRC changed under the GET refuses with the integrity error before any byte.
+/// PRESERVE: the true CRC reads back.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn deny_a_directory_crc_changed_under_the_get() {
+    let w = world();
+    let ctx = context(NS_A, BUCKET);
+    let bytes = data(25_000, 10);
+    let wr = put(&w, &ctx, BUCKET, b"obj", &bytes, &Opts::default());
+    let key = RecordDirectoryKey {
+        record: RecordId::from_bytes(wr.records[0]).unwrap(),
+    };
+    let mut entry = directory_entry(wr.records[0], &bytes[..RECORD], NS_A, COMPRESSION_NONE);
+    entry.payload_crc32c ^= 1;
+    w.meta.put(&wr.scope, &key, &entry);
+    let mut s = open(&w, &ctx, &whole(b"obj")).await.unwrap();
+    let d = drain(&mut s).await;
+    assert!(
+        matches!(
+            d.failure,
+            Some(GetError::Integrity(Integrity::Record(
+                VerifyError::Crc { .. }
+            )))
+        ),
+        "{:?}",
+        d.failure
+    );
+    assert!(d.bytes.is_empty());
+    assert_eq!(s.emitted(), 0);
+    assert_eq!(
+        d.failure.unwrap().into_error().code(),
+        io::IO_INTEGRITY_FAILURE
+    );
+    entry.payload_crc32c ^= 1;
+    w.meta.put(&wr.scope, &key, &entry);
+    let d = drain(&mut open(&w, &ctx, &whole(b"obj")).await.unwrap()).await;
+    assert_eq!(d.bytes, bytes);
+}
+
+/// DENY: a store header naming another record than the directory entry is refused by the verifier's
+/// header-versus-directory check (the facts are the directory's, never the header's). PRESERVE: agreeing headers read.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn deny_a_store_header_that_disagrees_with_the_directory() {
+    let w = world();
+    let ctx = context(NS_A, BUCKET);
+    let bytes = data(25_000, 11);
+    let wr = put(&w, &ctx, BUCKET, b"obj", &bytes, &Opts::default());
+    let d = drain(&mut open(&w, &ctx, &whole(b"obj")).await.unwrap()).await;
+    assert_eq!(d.bytes, bytes);
+    w.store
+        .recs
+        .lock()
+        .unwrap()
+        .get_mut(&wr.records[0])
+        .unwrap()
+        .header
+        .record_id = fresh();
+    let d = drain(&mut open(&w, &ctx, &whole(b"obj")).await.unwrap()).await;
+    assert!(
+        matches!(
+            integrity(&d.failure),
+            Some(Integrity::Record(VerifyError::HeaderMismatch))
+        ),
+        "{:?}",
+        d.failure
+    );
+    assert!(d.bytes.is_empty());
+}
+
+/// DENY: a root page whose SHA-256 is not the version's `root_digest` is refused before any read; a missing root page
+/// and a missing directory entry too. PRESERVE: the intact object reads.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn deny_a_manifest_or_directory_the_version_does_not_name() {
+    let w = world();
+    let ctx = context(NS_A, BUCKET);
+    let bytes = data(25_000, 12);
+    let wr = put(&w, &ctx, BUCKET, b"obj", &bytes, &Opts::default());
+    let d = drain(&mut open(&w, &ctx, &whole(b"obj")).await.unwrap()).await;
+    assert_eq!(d.bytes, bytes);
+    let reads = w.store.reads().len();
+    let okey = ObjectKey::from_wire_bytes(b"obj").unwrap();
+    let mut bad = wr.root.clone();
+    bad.root_digest[0] ^= 1;
+    let vkey = ObjectVersionKey {
+        bucket: bucket_id(BUCKET),
+        key: okey,
+        generation: wr.generation,
+    };
+    w.meta.put(
+        &wr.scope,
+        &vkey,
+        &version_body(wr.generation, EntryKind::Object, Some(bad), 25_000, None),
+    );
+    let e = open(&w, &ctx, &whole(b"obj")).await.unwrap_err();
+    assert!(
+        matches!(e, GetError::Integrity(Integrity::ManifestDigest)),
+        "{e:?}"
+    );
+    assert_eq!(e.into_error().code(), io::IO_INTEGRITY_FAILURE);
+    w.meta.put(
+        &wr.scope,
+        &vkey,
+        &version_body(
+            wr.generation,
+            EntryKind::Object,
+            Some(wr.root.clone()),
+            25_000,
+            None,
+        ),
+    );
+    w.meta.remove::<RecordDirectoryEntry>(
+        &wr.scope,
+        &RecordDirectoryKey {
+            record: RecordId::from_bytes(wr.records[2]).unwrap(),
+        },
+    );
+    let e = open(&w, &ctx, &whole(b"obj")).await.unwrap_err();
+    assert!(
+        matches!(e, GetError::Integrity(Integrity::DirectoryMissing)),
+        "{e:?}"
+    );
+    w.meta.remove::<ManifestPageBody>(
+        &wr.scope,
+        &ManifestPageKey {
+            manifest: ManifestId::from_bytes(wr.root.manifest_id.clone().try_into().unwrap())
+                .unwrap(),
+            page: 0,
+        },
+    );
+    let e = open(&w, &ctx, &whole(b"obj")).await.unwrap_err();
+    assert!(
+        matches!(e, GetError::Integrity(Integrity::ManifestMissing)),
+        "{e:?}"
+    );
+    assert_eq!(
+        w.store.reads().len(),
+        reads,
+        "nothing read for a refused plan"
+    );
+}
+
+/// DENY: a staged (multi-page) manifest and a non-none representation are unsupported, before any read. PRESERVE: a
+/// one-page all-none object (above).
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn deny_a_staged_manifest_and_a_transformed_record() {
+    let w = world();
+    let ctx = context(NS_A, BUCKET);
+    put(
+        &w,
+        &ctx,
+        BUCKET,
+        b"staged",
+        &data(100, 13),
+        &Opts {
+            page_count: 2,
+            ..Opts::default()
+        },
+    );
+    put(
+        &w,
+        &ctx,
+        BUCKET,
+        b"lz4",
+        &data(100, 14),
+        &Opts {
+            compression: COMPRESSION_LZ4,
+            ..Opts::default()
+        },
+    );
+    let e = open(&w, &ctx, &whole(b"staged")).await.unwrap_err();
+    assert!(
+        matches!(e, GetError::Unsupported(Unsupported::StagedManifest)),
+        "{e:?}"
+    );
+    let e = open(&w, &ctx, &whole(b"lz4")).await.unwrap_err();
+    assert!(
+        matches!(e, GetError::Unsupported(Unsupported::Representation)),
+        "{e:?}"
+    );
+    assert!(w.store.reads().is_empty());
+}
+
+/// DENY (plan M1): a record longer than the pool's slot is refused before any read or lease, never truncated; a
+/// directory entry whose length disagrees with the leaf is refused by the cross-check. PRESERVE: a record of exactly
+/// one slot reads back.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn deny_a_record_longer_than_the_slot() {
+    let w = world();
+    let ctx = context(NS_A, BUCKET);
+    let fits = data(SLOT as usize, 15);
+    put(
+        &w,
+        &ctx,
+        BUCKET,
+        b"fits",
+        &fits,
+        &Opts {
+            record: SLOT as usize,
+            ..Opts::default()
+        },
+    );
+    let d = drain(&mut open(&w, &ctx, &whole(b"fits")).await.unwrap()).await;
+    assert!(d.failure.is_none(), "{:?}", d.failure);
+    assert_eq!(d.bytes, fits);
+    let reads = w.store.reads().len();
+    let grants = w.pool.stats().grants;
+    let big = data(SLOT as usize + 1, 15);
+    put(
+        &w,
+        &ctx,
+        BUCKET,
+        b"big",
+        &big,
+        &Opts {
+            record: SLOT as usize + 1,
+            ..Opts::default()
+        },
+    );
+    let e = open(&w, &ctx, &whole(b"big")).await.unwrap_err();
+    assert!(
+        matches!(e, GetError::Unsupported(Unsupported::RecordLargerThanSlot)),
+        "{e:?}"
+    );
+    // the leaf says 1,000 bytes and the directory more: the cross-check refuses
+    let small = data(1_000, 16);
+    let wr = put(&w, &ctx, BUCKET, b"lies", &small, &Opts::default());
+    let mut entry = directory_entry(wr.records[0], &small, NS_A, COMPRESSION_NONE);
+    entry.stored_length = 1_001;
+    entry.logical_length = 1_001;
+    w.meta.put(
+        &wr.scope,
+        &RecordDirectoryKey {
+            record: RecordId::from_bytes(wr.records[0]).unwrap(),
+        },
+        &entry,
+    );
+    let e = open(&w, &ctx, &whole(b"lies")).await.unwrap_err();
+    assert!(
+        matches!(e, GetError::Integrity(Integrity::DirectoryMismatch)),
+        "{e:?}"
+    );
+    assert_eq!(
+        w.store.reads().len(),
+        reads,
+        "nothing read for a refused plan"
+    );
+    assert_eq!(w.pool.stats().grants, grants, "no lease for a refused plan");
+}
+
+// ---- payload digest (SEAM-03 R19; withheld last chunk)
+
+/// DENY: a whole-object GET of a version whose `payload_sha256` differs withholds the last chunk and ends with the
+/// integrity error; a range equal to the whole object counts as whole. PRESERVE: a ranged GET of the same version is
+/// not digest-checked and reads back; the true digest verifies (first test).
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn deny_a_payload_digest_mismatch_withholds_the_last_chunk() {
+    let w = world();
+    let ctx = context(NS_A, BUCKET);
+    let bytes = data(25_000, 16);
+    let mut wrong = sha(&bytes);
+    wrong[31] ^= 1;
+    put(
+        &w,
+        &ctx,
+        BUCKET,
+        b"obj",
+        &bytes,
+        &Opts {
+            digest: Some(Some(wrong)),
+            ..Opts::default()
+        },
+    );
+    for r in [None, range(0, 25_000)] {
+        let mut s = open(
+            &w,
+            &ctx,
+            &get_req(BUCKET, b"obj", VersionSelector::Current, r),
+        )
+        .await
+        .unwrap();
+        let d = drain(&mut s).await;
+        assert!(
+            matches!(integrity(&d.failure), Some(Integrity::PayloadDigest)),
+            "{:?}",
+            d.failure
+        );
+        // found after the first byte: the stream is terminated, the digest mismatch is its cause
+        assert!(terminated(&d.failure), "{:?}", d.failure);
+        assert_eq!(d.chunks, 2, "the last chunk is withheld");
+        assert_eq!(d.bytes, bytes[..20_000]);
+        assert_ne!(s.payload_check(), PayloadCheck::DigestVerified);
+        assert_eq!(
+            d.failure.unwrap().into_error().code(),
+            io::IO_STREAM_TERMINATED
+        );
+    }
+    // a one-record object: the withheld chunk is the first, so the mismatch is the integrity error itself
+    let small = data(500, 18);
+    let mut wrong_small = sha(&small);
+    wrong_small[0] ^= 1;
+    put(
+        &w,
+        &ctx,
+        BUCKET,
+        b"one",
+        &small,
+        &Opts {
+            digest: Some(Some(wrong_small)),
+            ..Opts::default()
+        },
+    );
+    let mut s = open(&w, &ctx, &whole(b"one")).await.unwrap();
+    let d = drain(&mut s).await;
+    assert!(
+        matches!(
+            d.failure,
+            Some(GetError::Integrity(Integrity::PayloadDigest))
+        ),
+        "{:?}",
+        d.failure
+    );
+    assert_eq!(d.chunks, 0);
+    assert_eq!(
+        d.failure.unwrap().into_error().code(),
+        io::IO_INTEGRITY_FAILURE
+    );
+    let mut s = open(
+        &w,
+        &ctx,
+        &get_req(
+            BUCKET,
+            b"obj",
+            VersionSelector::Current,
+            range(10_000, 25_000),
+        ),
+    )
+    .await
+    .unwrap();
+    assert_eq!(s.payload_check(), PayloadCheck::RecordCrcs);
+    let d = drain(&mut s).await;
+    assert!(d.failure.is_none());
+    assert_eq!(d.bytes, bytes[10_000..]);
+    assert_eq!(
+        s.payload_check(),
+        PayloadCheck::RecordCrcs,
+        "a range never reports digest-verified"
+    );
+}
+
+/// An absent `payload_sha256` means no digest check, and the session never reports digest-verified.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn an_absent_digest_is_never_reported_verified() {
+    let w = world();
+    let ctx = context(NS_A, BUCKET);
+    let bytes = data(25_000, 17);
+    put(
+        &w,
+        &ctx,
+        BUCKET,
+        b"obj",
+        &bytes,
+        &Opts {
+            digest: Some(None),
+            ..Opts::default()
+        },
+    );
+    let mut s = open(&w, &ctx, &whole(b"obj")).await.unwrap();
+    assert_eq!(s.payload_check(), PayloadCheck::RecordCrcs);
+    let d = drain(&mut s).await;
+    assert_eq!(d.bytes, bytes);
+    assert_eq!(s.payload_check(), PayloadCheck::RecordCrcs);
+}
+
+/// Plan L2: a zero-length object is an empty stream with no lease and no read; its digest is the empty input's.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_zero_length_object_is_an_empty_stream() {
+    let w = world();
+    let ctx = context(NS_A, BUCKET);
+    put(&w, &ctx, BUCKET, b"empty", &[], &Opts::default());
+    let mut s = open(&w, &ctx, &whole(b"empty")).await.unwrap();
+    assert_eq!(s.payload_check(), PayloadCheck::DigestVerified);
+    assert!(s.next().await.is_none());
+    put(
+        &w,
+        &ctx,
+        BUCKET,
+        b"empty-bad",
+        &[],
+        &Opts {
+            digest: Some(Some([9; 32])),
+            ..Opts::default()
+        },
+    );
+    let e = open(&w, &ctx, &whole(b"empty-bad")).await.unwrap_err();
+    assert!(
+        matches!(e, GetError::Integrity(Integrity::PayloadDigest)),
+        "{e:?}"
+    );
+    let e = open(
+        &w,
+        &ctx,
+        &get_req(BUCKET, b"empty", VersionSelector::Current, range(0, 0)),
+    )
+    .await
+    .unwrap_err();
+    assert!(matches!(e, GetError::InvalidRange), "{e:?}");
+    assert!(w.store.reads().is_empty());
+    assert_eq!(w.pool.stats().grants, 0);
+}
+
+// ---- namespace isolation (both halves; shared ReadPath and HostPool)
+
+/// Two namespaces hold the same bucket ID and key with different bytes. Interleaved on one engine (one read path, one
+/// pool), each GET reads only its own bytes, and every lease's owner scope is its own request's namespace. A manifest
+/// in namespace B naming a record of namespace A finds no directory entry under B's scope, and that record ID never
+/// reaches `read_record`.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn namespace_isolation_on_a_shared_read_path_and_pool() {
+    let w = world();
+    let a = context(NS_A, BUCKET);
+    let b = context(NS_B, BUCKET);
+    let bytes_a = data(25_000, 20);
+    let bytes_b = data(25_000, 21);
+    let wa = put(&w, &a, BUCKET, b"same", &bytes_a, &Opts::default());
+    put(&w, &b, BUCKET, b"same", &bytes_b, &Opts::default());
+    for _ in 0..3 {
+        let mut sa = open(&w, &a, &whole(b"same")).await.unwrap();
+        let mut sb = open(&w, &b, &whole(b"same")).await.unwrap();
+        let (mut got_a, mut got_b) = (Vec::new(), Vec::new());
+        let (mut done_a, mut done_b) = (false, false);
+        while !(done_a && done_b) {
+            for (s, got, done, own) in [
+                (&mut sa, &mut got_a, &mut done_a, a.scope().namespace),
+                (&mut sb, &mut got_b, &mut done_b, b.scope().namespace),
+            ] {
+                if *done {
+                    continue;
+                }
+                match s.next().await {
+                    Some(Ok(v)) => {
+                        assert_eq!(
+                            v.buf().scope().namespace,
+                            own,
+                            "a lease of another namespace"
+                        );
+                        assert_eq!(v.buf().scope().tenant, a.scope().tenant);
+                        got.extend_from_slice(v.view());
+                    }
+                    Some(Err(e)) => panic!("{e:?}"),
+                    None => *done = true,
+                }
+            }
+        }
+        assert_eq!(got_a, bytes_a);
+        assert_eq!(got_b, bytes_b);
+    }
+    // concealment (the #601 review rule): a key and a version that exist only in A, asked for under B, are refused
+    // exactly as B's own misses are: the same variant, the same code and the same message
+    put(&w, &a, BUCKET, b"only-a", &data(100, 22), &Opts::default());
+    let refusal = |e: GetError| {
+        assert!(matches!(e, GetError::NotFound), "{e:?}");
+        let e = e.into_error();
+        (e.code(), e.kind(), e.message(), e.to_string())
+    };
+    let foreign_key = refusal(open(&w, &b, &whole(b"only-a")).await.unwrap_err());
+    let own_miss = refusal(open(&w, &b, &whole(b"never-written")).await.unwrap_err());
+    let foreign_version = refusal(
+        open(
+            &w,
+            &b,
+            &get_req(
+                BUCKET,
+                b"same",
+                VersionSelector::Generation(wa.generation),
+                None,
+            ),
+        )
+        .await
+        .unwrap_err(),
+    );
+    let own_version_miss = refusal(
+        open(
+            &w,
+            &b,
+            &get_req(
+                BUCKET,
+                b"same",
+                VersionSelector::Generation(InternalGenerationId::from_bytes(fresh()).unwrap()),
+                None,
+            ),
+        )
+        .await
+        .unwrap_err(),
+    );
+    assert_eq!(foreign_key, own_miss);
+    assert_eq!(foreign_version, own_version_miss);
+    assert_eq!(foreign_key, foreign_version);
+    assert_eq!(foreign_key.0, io::IO_NOT_FOUND);
+    // B's manifest names A's record 0: B's directory has no such entry, and the store is never asked for it
+    let scope_b = md_scope(&b);
+    let s = b.scope();
+    let foreign = LeafEntry {
+        logical_offset: 0,
+        logical_length: 10_000,
+        record_id: wa.records[0],
+        record_logical_offset: 0,
+        record_logical_length: 10_000,
+        record_kind: LEAF_RECORD_KIND_DATA,
+    };
+    let manifest = fresh();
+    let page = encode_manifest_page(
+        &ManifestPageV1 {
+            page_level: 0,
+            root: true,
+            assembly: false,
+            manifest_id: manifest,
+            page_number: 0,
+            logical_start: 0,
+            logical_end: 10_000,
+            object_logical_length: 10_000,
+            tenant_id: *s.tenant.as_bytes(),
+            namespace_id: *s.namespace.as_bytes(),
+            entries: Entries::Leaf(vec![foreign]),
+            auth_tag: None,
+        },
+        AuthTagPolicy::Absent,
+    )
+    .unwrap();
+    let root = ManifestRootRef {
+        manifest_id: manifest.to_vec(),
+        page_count: 1,
+        root_digest: sha(&page).to_vec(),
+        page_format_version: 1,
+    };
+    w.meta.put(
+        &scope_b,
+        &ManifestPageKey {
+            manifest: ManifestId::from_bytes(manifest).unwrap(),
+            page: 0,
+        },
+        &ManifestPageBody::new(page).unwrap(),
+    );
+    let generation = InternalGenerationId::from_bytes(fresh()).unwrap();
+    let okey = ObjectKey::from_wire_bytes(b"planted").unwrap();
+    w.meta.put(
+        &scope_b,
+        &ObjectVersionKey {
+            bucket: bucket_id(BUCKET),
+            key: okey.clone(),
+            generation,
+        },
+        &version_body(
+            generation,
+            EntryKind::Object,
+            Some(root.clone()),
+            10_000,
+            None,
+        ),
+    );
+    w.meta.put(
+        &scope_b,
+        &ObjectHeadKey {
+            bucket: bucket_id(BUCKET),
+            key: okey,
+        },
+        &head_body(generation, EntryKind::Object, Some(root), 10_000),
+    );
+    let planted = Written {
+        generation,
+        records: vec![],
+        scope: scope_b,
+        root: ManifestRootRef::default(),
+        key: b"planted".to_vec(),
+        bucket: BUCKET,
+    };
+    release(&w, &planted, ReleaseStateCode::Released);
+    let before = w.store.reads().len();
+    let e = open(&w, &b, &whole(b"planted")).await.unwrap_err();
+    assert!(
+        matches!(e, GetError::Integrity(Integrity::DirectoryMissing)),
+        "{e:?}"
+    );
+    assert_eq!(
+        w.store.reads().len(),
+        before,
+        "a foreign record ID never reaches read_record"
+    );
+}
+
+// ---- the independent SHA-256 oracle
+
+/// The tests' SHA-256 and the product's wrapper both match FIPS 180-2's known answers, so the digests the tests record
+/// (manifest `root_digest`, `payload_sha256`) come from a checked oracle, not from the code under test.
+#[test]
+fn the_sha256_oracles_match_known_answers() {
+    assert_eq!(sha(b""), hex32(SHA256_EMPTY));
+    assert_eq!(sha(b"abc"), hex32(SHA256_ABC));
+    assert_eq!(sha256(b""), hex32(SHA256_EMPTY));
+    assert_eq!(sha256(b"abc"), hex32(SHA256_ABC));
+}
+
+// ---- admission and binding at the GET level
+
+/// DENY: a context minted with no bucket is the concealed not-found, identical to an absent key (variant, code, kind,
+/// message), with nothing read and no lease. PRESERVE: the same request under the context with the bucket reads.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn deny_a_context_without_a_bucket_is_the_concealed_not_found() {
+    let w = world();
+    let ctx = context(NS_A, BUCKET);
+    let bytes = data(25_000, 31);
+    put(&w, &ctx, BUCKET, b"obj", &bytes, &Opts::default());
+    let refusal = |e: GetError| {
+        assert!(matches!(e, GetError::NotFound), "{e:?}");
+        let e = e.into_error();
+        (e.code(), e.kind(), e.message(), e.to_string())
+    };
+    let no_bucket = context_req(NS_A, None, 15);
+    // below `get`'s debug_assert (which a bucketless context trips in a debug build)
+    let e = w
+        .engine
+        .get_admitted(
+            Arc::clone(&no_bucket),
+            &whole(b"obj"),
+            store_scope(&no_bucket),
+            exec(),
+        )
+        .await
+        .unwrap_err();
+    let without_bucket = refusal(e);
+    let absent = refusal(open(&w, &ctx, &whole(b"absent")).await.unwrap_err());
+    assert_eq!(without_bucket, absent);
+    assert_eq!(without_bucket.0, io::IO_NOT_FOUND);
+    assert!(w.store.reads().is_empty());
+    assert_eq!(w.pool.stats().grants, 0);
+    let d = drain(&mut open(&w, &ctx, &whole(b"obj")).await.unwrap()).await;
+    assert!(d.failure.is_none(), "{:?}", d.failure);
+    assert_eq!(d.bytes, bytes);
+}
+
+/// DENY (security MED-1): a `StoreScope` of another namespace, and one that does not grant READ, are refused at the
+/// `bind_store_scope` call site with nothing read and no lease. PRESERVE: the request's own READ scope reads.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn deny_a_store_scope_not_bound_to_the_request() {
+    let w = world();
+    let ctx = context(NS_A, BUCKET);
+    let other = context(NS_B, BUCKET);
+    let bytes = data(25_000, 32);
+    put(&w, &ctx, BUCKET, b"obj", &bytes, &Opts::default());
+    let foreign = w
+        .engine
+        .get(
+            Arc::clone(&ctx),
+            &whole(b"obj"),
+            store_scope(&other),
+            exec(),
+        )
+        .await
+        .unwrap_err();
+    assert!(
+        matches!(&foreign, GetError::Scope(e) if e.code() == err::ERR_INTERNAL),
+        "{foreign:?}"
+    );
+    let mut write_only = store_scope(&ctx);
+    write_only.ops = StoreOps::WRITE;
+    write_only.writer_epoch = Some(1);
+    let e = w
+        .engine
+        .get(Arc::clone(&ctx), &whole(b"obj"), write_only, exec())
+        .await
+        .unwrap_err();
+    assert!(
+        matches!(&e, GetError::Scope(e) if e.code() == pf::PF_OWNERSHIP_MISMATCH),
+        "{e:?}"
+    );
+    assert_eq!(foreign.into_error().code(), err::ERR_INTERNAL);
+    assert!(w.store.reads().is_empty());
+    assert_eq!(w.pool.stats().grants, 0);
+    let d = drain(&mut open(&w, &ctx, &whole(b"obj")).await.unwrap()).await;
+    assert!(d.failure.is_none(), "{:?}", d.failure);
+    assert_eq!(d.bytes, bytes);
+}
+
+// ---- exhaustion fails at once, never waits (plan M2, the owner's ruling)
+
+/// Collects a session's items while holding every lease, so no slot comes back during the stream.
+async fn hold_all(s: &mut GetSession) -> (Vec<VerifiedLease>, Option<GetError>) {
+    let mut held = Vec::new();
+    while let Some(item) = s.next().await {
+        match item {
+            Ok(v) => held.push(v),
+            Err(e) => return (held, Some(e)),
+        }
+    }
+    (held, None)
+}
+
+/// DENY: a GET whose pool runs out of slots mid-stream ends at once with `Backpressure` (as `Terminated` after the
+/// first byte; `ERR_RESERVE_EXHAUSTED` before it), never waiting for a slot; bounded by a timeout. PRESERVE: once the
+/// held leases are released, the same GET reads back.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn deny_pool_exhaustion_fails_at_once_and_never_waits() {
+    let w = world_with(2, 4);
+    let ctx = context(NS_A, BUCKET);
+    let bytes = data(25_000, 33);
+    put(&w, &ctx, BUCKET, b"obj", &bytes, &Opts::default());
+    let bound = Duration::from_secs(10);
+    // mid-stream: two slots, three records, every lease held by the consumer
+    let mut s = open(&w, &ctx, &whole(b"obj")).await.unwrap();
+    let (held, failure) = tokio::time::timeout(bound, hold_all(&mut s))
+        .await
+        .expect("a pool refusal never waits");
+    assert!(
+        (1..=2).contains(&held.len()),
+        "the leases granted before the pool ran out: {}",
+        held.len()
+    );
+    let e = failure.expect("the stream ends with the refusal");
+    assert!(
+        matches!(&e, GetError::Terminated { cause } if matches!(**cause, GetError::Backpressure)),
+        "{e:?}"
+    );
+    assert_eq!(e.into_error().code(), io::IO_STREAM_TERMINATED);
+    // every slot comes back once the session and its leases are gone (bounded)
+    drop(s);
+    drop(held);
+    tokio::time::timeout(bound, async {
+        while w.pool.stats().in_use > 0 {
+            tokio::time::sleep(Duration::from_millis(1)).await;
+        }
+    })
+    .await
+    .expect("every slot is released");
+    // before the first byte: another GET holds both slots
+    let mut first = open(
+        &w,
+        &ctx,
+        &get_req(BUCKET, b"obj", VersionSelector::Current, range(0, 20_000)),
+    )
+    .await
+    .unwrap();
+    let (also_held, f) = tokio::time::timeout(bound, hold_all(&mut first))
+        .await
+        .unwrap();
+    assert!(f.is_none(), "{f:?}");
+    assert_eq!(also_held.len(), 2);
+    let mut second = open(&w, &ctx, &whole(b"obj")).await.unwrap();
+    let (none, f) = tokio::time::timeout(bound, hold_all(&mut second))
+        .await
+        .unwrap();
+    assert!(none.is_empty());
+    let e = f.expect("refused");
+    assert!(matches!(e, GetError::Backpressure), "{e:?}");
+    assert_eq!(e.into_error().code(), err::ERR_RESERVE_EXHAUSTED);
+    // PRESERVE: the slots come back, and the GET reads
+    drop(also_held);
+    let d = tokio::time::timeout(bound, async {
+        drain(&mut open(&w, &ctx, &whole(b"obj")).await.unwrap()).await
+    })
+    .await
+    .unwrap();
+    assert!(d.failure.is_none(), "{:?}", d.failure);
+    assert_eq!(d.bytes, bytes);
+}
+
+/// DENY: with every read-path stream slot in use, a new GET is refused at once with `Backpressure` before any read.
+/// PRESERVE: once the open session ends, the GET reads.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn deny_a_get_beyond_the_stream_slots() {
+    let w = world_with(8, 1);
+    let ctx = context(NS_A, BUCKET);
+    let bytes = data(25_000, 34);
+    put(&w, &ctx, BUCKET, b"obj", &bytes, &Opts::default());
+    let busy = open(&w, &ctx, &whole(b"obj")).await.unwrap();
+    let e = open(&w, &ctx, &whole(b"obj")).await.unwrap_err();
+    assert!(matches!(e, GetError::Backpressure), "{e:?}");
+    assert_eq!(e.into_error().code(), err::ERR_RESERVE_EXHAUSTED);
+    drop(busy);
+    let d = tokio::time::timeout(Duration::from_secs(10), async {
+        drain(&mut open(&w, &ctx, &whole(b"obj")).await.unwrap()).await
+    })
+    .await
+    .unwrap();
+    assert_eq!(d.bytes, bytes);
+}
+
+// ---- the snapshot's deadline (SEAM-03 0.24 §3.7b: the hold bound, rechecked on every read)
+
+/// DENY: a GET whose context is past its deadline is refused when the snapshot opens, and a GET whose snapshot passes
+/// its deadline between two reads is refused by the next read, each with `MD_DEADLINE` as is (before any byte), with
+/// nothing read from the store and no lease. PRESERVE: the same object within the deadline reads back.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn deny_a_snapshot_past_its_deadline_reads_nothing() {
+    let w = world();
+    let ctx = context(NS_A, BUCKET);
+    let bytes = data(25_000, 30);
+    put(&w, &ctx, BUCKET, b"obj", &bytes, &Opts::default());
+    let within = context_within(NS_A, Some(BUCKET), 12, Duration::from_secs(5));
+    let d = drain(&mut open(&w, &within, &whole(b"obj")).await.unwrap()).await;
+    assert!(d.failure.is_none(), "{:?}", d.failure);
+    assert_eq!(d.bytes, bytes);
+    let reads = w.store.reads().len();
+    let grants = w.pool.stats().grants;
+    // past the deadline before the snapshot opens
+    let expired = context_within(NS_A, Some(BUCKET), 13, Duration::from_millis(20));
+    tokio::time::sleep(Duration::from_millis(40)).await;
+    let e = open(&w, &expired, &whole(b"obj")).await.unwrap_err();
+    assert!(
+        matches!(&e, GetError::Snapshot(m) if m.code() == md_codes::MD_DEADLINE),
+        "{e:?}"
+    );
+    assert_eq!(e.into_error().code(), md_codes::MD_DEADLINE);
+    // past the deadline after the head and the version were read: the release-row read refuses
+    let mid = context_within(NS_A, Some(BUCKET), 14, Duration::from_millis(150));
+    w.meta.stall_after(2, Duration::from_millis(250));
+    let e = open(&w, &mid, &whole(b"obj")).await.unwrap_err();
+    assert!(
+        matches!(&e, GetError::Snapshot(m) if m.code() == md_codes::MD_DEADLINE),
+        "{e:?}"
+    );
+    assert_eq!(e.into_error().code(), md_codes::MD_DEADLINE);
+    assert_eq!(
+        w.store.reads().len(),
+        reads,
+        "nothing read past the deadline"
+    );
+    assert_eq!(w.pool.stats().grants, grants, "no lease past the deadline");
+}
+
+// ---- the boundary mapping (one function; SEAM-05 §6 codes as IO-REG #601 registered them)
+
+#[test]
+fn every_typed_failure_maps_to_a_registered_code() {
+    // a terminated stream keeps what failed as its cause
+    let t = GetError::Terminated {
+        cause: Box::new(GetError::Integrity(Integrity::ManifestDigest)),
+    };
+    assert!(matches!(
+        t.cause(),
+        GetError::Integrity(Integrity::ManifestDigest)
+    ));
+    let cases = [
+        (GetError::NotFound, io::IO_NOT_FOUND),
+        (
+            GetError::NotReleased(Some(ReleaseState::Pending)),
+            err::ERR_CONCEALED_DENIED,
+        ),
+        (GetError::InvalidRange, dm::DM_RANGE_INVALID),
+        (
+            GetError::Unsupported(Unsupported::SubRecordRange),
+            err::ERR_UNSUPPORTED,
+        ),
+        (
+            GetError::Integrity(Integrity::PayloadDigest),
+            io::IO_INTEGRITY_FAILURE,
+        ),
+        (GetError::Backpressure, err::ERR_RESERVE_EXHAUSTED),
+        (
+            GetError::Store(NvStxError::builder(pf::PF_IO).build()),
+            pf::PF_IO,
+        ),
+        (GetError::Internal, err::ERR_INTERNAL),
+        (
+            GetError::Terminated {
+                cause: Box::new(GetError::Integrity(Integrity::PayloadDigest)),
+            },
+            io::IO_STREAM_TERMINATED,
+        ),
+        // a snapshot bound before the first byte keeps its registered MD code; after it, the stream is terminated
+        (
+            md(NvStxError::builder(md_codes::MD_DEADLINE).build()),
+            md_codes::MD_DEADLINE,
+        ),
+        (
+            md(NvStxError::builder(md_codes::MD_SNAPSHOT_TOO_OLD).build()),
+            md_codes::MD_SNAPSHOT_TOO_OLD,
+        ),
+        (
+            GetError::Terminated {
+                cause: Box::new(md(NvStxError::builder(md_codes::MD_DEADLINE).build())),
+            },
+            io::IO_STREAM_TERMINATED,
+        ),
+    ];
+    for code in [md_codes::MD_DEADLINE, md_codes::MD_SNAPSHOT_TOO_OLD] {
+        let t = GetError::Terminated {
+            cause: Box::new(md(NvStxError::builder(code).build())),
+        };
+        assert!(
+            matches!(t.cause(), GetError::Snapshot(e) if e.code() == code),
+            "{t:?}"
+        );
+    }
+    for (e, code) in cases {
+        assert_eq!(e.into_error().code(), code);
+    }
+    for code in [
+        io::IO_NOT_FOUND,
+        err::ERR_CONCEALED_DENIED,
+        dm::DM_RANGE_INVALID,
+        err::ERR_UNSUPPORTED,
+        io::IO_INTEGRITY_FAILURE,
+        err::ERR_RESERVE_EXHAUSTED,
+        err::ERR_INTERNAL,
+        io::IO_STREAM_TERMINATED,
+    ] {
+        assert!(
+            nv_stx_errors::registry::lookup(code).is_some(),
+            "{code:?} is registered"
+        );
+    }
+}
