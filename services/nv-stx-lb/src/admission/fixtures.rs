@@ -1,5 +1,6 @@
 //! Test fixtures: a bed's identity files (SEAM-13 §3.15a), written by writers independent of the lb's reader:
-//! nv-stx-identity's `cert::issue_mgmt_chain` (the service certificate), `sign_decision` (the decision) and
+//! nv-stx-identity's `cert::bed_pki` (the service certificate, clientAuth and serverAuth), `cert::issue_mgmt_chain`
+//! (the `lb.s3` certificate), `sign_decision` (the decision) and
 //! `encode_admission_signers` (the signers file), over P-256 keys from aws-lc-rs; the negative signers files the encoder
 //! refuses to write are built with nv-stx-dcbor's `DValue` encoder. Shared by `admission/tests.rs`, `config/tests.rs`
 //! and `tests/ct_ffi_11_artifact.rs` (by path), so it names no item of the lb crate.
@@ -127,7 +128,31 @@ pub(crate) struct ServiceId {
     pub(crate) spki_sha256: [u8; 32],
 }
 
-/// A fresh service key and a `[leaf, issuer]` chain for it, issued at `now_s` by the identity crate.
+/// The lb's service identity (its HELLO chain and the key its decision binds): a `[leaf, issuer]` chain from SEAM-13
+/// 0.23's scratch CA (`cert::bed_pki`), the leaf carrying serverAuth and clientAuth, valid `now_s - 300` to
+/// `now_s + 30 d`. The lb is the initiator of its storage session, and storage requires clientAuth on its leaf
+/// (SEAM-13 §3.15a "Symmetric bed checks", INV-ID-57), so the fixture carries what a real storage demands.
+pub(crate) fn client_id(now_s: u64) -> ServiceId {
+    use nv_stx_identity::cert::bed_pki::{BedCa, LeafUsage};
+    const DAY_S: u64 = 86_400;
+    let (nb, na) = (now_s.saturating_sub(300), now_s + 30 * DAY_S);
+    let ca = BedCa::new("lb bed ca", nb, na).expect("bed ca");
+    let leaf = ca
+        .issue_leaf("lb", LeafUsage::Both, nb, na)
+        .expect("lb leaf");
+    ServiceId {
+        chain_pem: format!(
+            "{}{}",
+            pem("CERTIFICATE", &leaf.cert_der),
+            pem("CERTIFICATE", ca.cert_der())
+        ),
+        key_pem: pem("PRIVATE KEY", &leaf.key_pkcs8_der),
+        spki_sha256: leaf_spki_sha256(&leaf.cert_der).expect("spki"),
+    }
+}
+
+/// A fresh key and a `[leaf, issuer]` chain for it, issued at `now_s` by the identity crate's `mgmt` profile (a
+/// serverAuth leaf with the DNS SAN `lb.bed.invalid`): the bed's `lb.s3` chain.
 pub(crate) fn service_id(now_s: u64) -> ServiceId {
     let store = MemStore::default();
     store.generate("mk").expect("mk");
@@ -284,7 +309,10 @@ pub(crate) fn write(dir: &Path, name: &str, bytes: &[u8], mode: u32) -> PathBuf 
 /// A complete bed identity in `dir`: every file of the lb's `identity.files` table, valid at `now_ms`.
 pub(crate) struct Bed {
     pub(crate) dir: PathBuf,
+    /// The lb's service identity (clientAuth and serverAuth, [`client_id`]); the decision binds its key.
     pub(crate) service: ServiceId,
+    /// The `lb.s3` chain and key ([`service_id`], with a DNS SAN).
+    pub(crate) s3: ServiceId,
     pub(crate) member: Member,
     pub(crate) decision: AdmissionDecision,
     pub(crate) decision_bytes: Vec<u8>,
@@ -300,7 +328,8 @@ pub(crate) struct Bed {
 impl Bed {
     pub(crate) fn new(dir: &Path, now_ms: u64) -> Bed {
         std::fs::create_dir_all(dir).expect("scratch");
-        let service = service_id(now_ms / 1000);
+        let service = client_id(now_ms / 1000);
+        let s3 = service_id(now_ms / 1000);
         let member = Member::new(0x31);
         let decision = lb_decision(service.spki_sha256, &member, now_ms);
         let decision_bytes = member.sign(&decision);
@@ -308,12 +337,13 @@ impl Bed {
             service_cert_chain: write(dir, "service.pem", service.service_chain(), 0o644),
             service_key: write(dir, "service.key", service.key_pem.as_bytes(), 0o600),
             trust_bundle: write(dir, "ca.pem", service.service_chain(), 0o644),
-            s3_cert_chain: write(dir, "s3.pem", service.service_chain(), 0o644),
-            s3_key: write(dir, "s3.key", service.key_pem.as_bytes(), 0o600),
+            s3_cert_chain: write(dir, "s3.pem", s3.service_chain(), 0o644),
+            s3_key: write(dir, "s3.key", s3.key_pem.as_bytes(), 0o600),
             admission_result: write(dir, "admission.cose", &decision_bytes, 0o600),
             admission_signers: write(dir, "signers.cbor", &signers_file(&[&member]), 0o600),
             dir: dir.to_path_buf(),
             service,
+            s3,
             member,
             decision,
             decision_bytes,

@@ -1,0 +1,794 @@
+//! The lb's storage session (WP-D0-16 P5-3c-2), both halves, against an in-process storage acceptor built from the
+//! acceptor side of nv-stx-rpc, SEAM-13's `peer_binding` and SEAM-14's capability key (`acceptor.rs`, independent of
+//! the initiator code under test). SESSION_ERROR and PING bodies come from SEAM-08's golden `session.v1` cases
+//! (`schemas/rpc/v1/fixtures/session.v1/cases.tsv`), an oracle the lb's code did not write.
+#![allow(
+    clippy::expect_used,
+    clippy::unwrap_used,
+    clippy::panic,
+    clippy::indexing_slicing,
+    reason = "tests"
+)]
+
+use std::path::Path;
+
+use nv_stx_errors::id as idc;
+use nv_stx_rpc::status::RpcStatus;
+use nv_stx_transport::local_ipc::seqpacket::SeqpacketListener;
+
+use super::*;
+use crate::admission::fixtures::{self, Bed, TTL_MS, write};
+use crate::config::IdentityFiles;
+
+#[path = "acceptor.rs"]
+mod acceptor;
+
+use acceptor::{After, Fault, ROLE_LB, ROLE_STORAGE, Report, Script, StorageId, storage_decision};
+
+/// The uid view of a mapped process (as `config/tests.rs`): this process's own uid and an overflow uid that can never
+/// equal it, so every rule here is proven in every environment, the aarch64 ci leg's unmapped namespace included.
+fn mapped(key: &'static str) -> Result<(u32, u32), LbConfigError> {
+    let (me, _) = process_uids(key)?;
+    Ok((me, u32::MAX))
+}
+
+/// A view in which this process runs as another uid than the one the kernel reports for it.
+fn another_uid(key: &'static str) -> Result<(u32, u32), LbConfigError> {
+    let (me, _) = process_uids(key)?;
+    Ok((me.wrapping_add(1), u32::MAX))
+}
+
+fn params(budget_ms: u64) -> StartParams {
+    StartParams {
+        budget: Duration::from_millis(budget_ms),
+        session: SessionConfig::default(),
+        uids: mapped,
+    }
+}
+
+fn rt() -> tokio::runtime::Runtime {
+    tokio::runtime::Builder::new_current_thread()
+        .enable_all()
+        .build()
+        .expect("harness: a tokio runtime")
+}
+
+/// One SEAM-08 golden `session.v1` case: its body bytes and its `fields` column.
+fn golden(name: &str) -> (Vec<u8>, Vec<u64>) {
+    let p = Path::new(env!("CARGO_MANIFEST_DIR"))
+        .join("../../schemas/rpc/v1/fixtures/session.v1/cases.tsv");
+    let t = std::fs::read_to_string(&p).expect("harness: the golden session.v1 cases");
+    for line in t.lines().filter(|l| !l.starts_with('#')) {
+        let cols: Vec<&str> = line.split('\t').collect();
+        if cols[0] == name {
+            let body = (0..cols[2].len())
+                .step_by(2)
+                .map(|i| u8::from_str_radix(&cols[2][i..i + 2], 16).expect("hex"))
+                .collect();
+            let fields = cols[3]
+                .split(',')
+                .map(|f| f.parse().expect("field"))
+                .collect();
+            return (body, fields);
+        }
+    }
+    panic!("harness: no golden case {name}");
+}
+
+/// A bed for one test: the lb's identity files (the shared fixtures), storage's identity signed by the same member,
+/// the lb's trust bundle holding storage's issuer, and the session inputs on a scratch socket path.
+struct Case {
+    bed: Bed,
+    me: BedIdentity,
+    inputs: Inputs,
+    now_ms: u64,
+}
+
+fn case(tag: &str) -> (Case, StorageId) {
+    let dir = std::env::temp_dir().join(format!("nvlb-s-{}-{tag}", std::process::id()));
+    let _ = std::fs::remove_dir_all(&dir);
+    // the system clock: the lb judges storage's decision and chain on it (SEAM-13 §3.15a bed exception)
+    let now_ms = admission::system_now_ms().expect("harness: clock");
+    let bed = Bed::new(&dir.join("bed"), now_ms);
+    let storage = StorageId::new(&bed.member, now_ms);
+    let bundle = write(&bed.dir, "storage-ca.pem", storage.ca_pem.as_bytes(), 0o644);
+    let files = IdentityFiles {
+        service_cert_chain: bed.service_cert_chain.clone(),
+        service_key: bed.service_key.clone(),
+        trust_bundle: bundle.clone(),
+        s3_cert_chain: bed.s3_cert_chain.clone(),
+        s3_key: bed.s3_key.clone(),
+        admission_result: bed.admission_result.clone(),
+        admission_signers: bed.admission_signers.clone(),
+    };
+    let me = admission::load(&files, mapped, now_ms).expect("harness: the lb's own bed identity");
+    let topology = Topology {
+        site: "bed".into(),
+        rack: "bed".into(),
+        server: "lb".into(),
+    };
+    let inputs = Inputs::read(dir.join("run/storage/rpc.sock"), &bundle, topology)
+        .expect("harness: the session inputs");
+    (
+        Case {
+            bed,
+            me,
+            inputs,
+            now_ms,
+        },
+        storage,
+    )
+}
+
+/// What one run produced: the negotiated features, cap_key_id and permit-key generation of a Ready session and how
+/// `hold` ended, or the establishment error; and the acceptor's report.
+type Outcome = Result<(Negotiated, u32, Option<u64>, Held), SessionError>;
+
+fn run(
+    c: &Case,
+    storage: StorageId,
+    script: Script,
+    p: StartParams,
+    stop_after: Option<Duration>,
+) -> (Outcome, Report) {
+    let h = acceptor::spawn(&c.inputs.path, storage, script);
+    let out = rt().block_on(async {
+        let ready = establish(&c.me, &c.inputs, &p).await?;
+        let info = (
+            ready.negotiated(),
+            ready.cap_key_id(),
+            ready.permit_key_generation(),
+        );
+        let stop = async move {
+            match stop_after {
+                Some(d) => tokio::time::sleep(d).await,
+                None => std::future::pending::<()>().await,
+            }
+        };
+        Ok((info.0, info.1, info.2, hold(ready, stop).await))
+    });
+    (out, h.join().expect("harness: the acceptor thread"))
+}
+
+#[test]
+fn preserve_a_conformant_storage_gives_a_ready_session_that_answers_ping() {
+    let (c, storage) = case("ok");
+    let (ping, ping_fields) = golden("ping-pattern");
+    let mut script = Script::conformant(&storage);
+    script.after = After::Ping;
+    script.ping_body = ping.clone();
+    let (out, r) = run(&c, storage, script, params(10_000), None);
+    let (neg, cap_key_id, permit_gen, held) = out.expect("a Ready session");
+    // the agreed offer: CORE_V1 required only, so a storage without META_POLICY_STATE still forms a session
+    assert!(neg.features.contains(Feature::CORE_V1));
+    assert!(neg.features.contains(Feature::TRANSPORT_LOCAL_OWNED));
+    assert!(neg.features.contains(Feature::PERMIT_SHA256));
+    assert!(!neg.features.contains(Feature::META_POLICY_STATE));
+    // the acceptor's side: a structurally valid HELLO, HELLO_FINISH as the very next frame, and the lb's proof
+    // verifies under the lb's leaf with the initiator's side and the lb's SO_PEERCRED (SEAM-13 §3.14)
+    assert!(r.hello_seen && r.hello_invalid.is_none(), "{r:?}");
+    assert_eq!(r.after_ack, Some(FrameType::HelloFinish));
+    assert_eq!(r.finish_verified, Some(true));
+    // the lb's leaf carries clientAuth, which the real storage requires of its initiator (SEAM-13 INV-ID-57)
+    assert_eq!(r.lb_client_auth, Some(true), "{r:?}");
+    assert_eq!(Some(cap_key_id), r.cap_key_id);
+    assert_eq!(permit_gen, r.permit_key_generation);
+    // liveness through the machine: the golden PING's PONG carries the same nonce, byte for byte
+    assert_eq!(r.pong.as_deref(), Some(ping.as_slice()));
+    assert_eq!(ping_fields, vec![72_623_859_790_382_856]);
+    // the acceptor then closed: the session is lost, exit 75 (plan §0)
+    assert_eq!(held, Held::Lost(SessionError::Closed));
+    assert_eq!(SessionError::Closed.exit_code(), 75);
+}
+
+#[test]
+fn deny_a_storage_peer_running_as_another_uid() {
+    // XO D-R3 DENY: the view says this process is another uid than SO_PEERCRED reports for the peer; nothing is sent
+    let (c, storage) = case("uid");
+    let script = Script::conformant(&storage);
+    let mut p = params(10_000);
+    p.uids = another_uid;
+    let (out, r) = run(&c, storage, script, p, None);
+    let (me, _) = process_uids("oracle").expect("harness: uid");
+    assert_eq!(out.err(), Some(SessionError::PeerUid { peer: me }));
+    assert!(
+        r.accepted && !r.hello_seen,
+        "no byte before the uid check: {r:?}"
+    );
+    // PRESERVE: preserve_a_conformant_storage_gives_a_ready_session_that_answers_ping (the mapped view, same peer)
+}
+
+#[test]
+fn the_peer_uid_rule_fails_closed_on_an_unmapped_own_uid() {
+    // XO D-R3 on SO_PEERCRED values (no socket): PRESERVE, the peer runs as this mapped uid; DENY, another uid; DENY,
+    // this process's own uid is the overflow uid (unmapped), so no peer can be told apart; DENY, an unreadable view
+    const ME: u32 = 4_242;
+    let me = ME;
+    let cred = PeerCred {
+        pid: 77,
+        uid: me,
+        gid: 5,
+    };
+    let mapped_view: UidView = |_| Ok((ME, 65_534));
+    let unmapped_view: UidView = |_| Ok((ME, ME));
+    let unreadable: UidView = |k| Err(field(k, "unreadable"));
+    assert_eq!(check_peer(cred, mapped_view), Ok(77));
+    assert_eq!(
+        check_peer(
+            PeerCred {
+                uid: me + 1,
+                ..cred
+            },
+            mapped_view
+        ),
+        Err(SessionError::PeerUid { peer: me + 1 })
+    );
+    assert!(matches!(
+        check_peer(cred, unmapped_view),
+        Err(SessionError::PeerCred(_))
+    ));
+    assert!(matches!(
+        check_peer(cred, unreadable),
+        Err(SessionError::PeerCred(_))
+    ));
+}
+
+/// Runs a script that storage's identity check must refuse with `code`, and checks both ends: the lb's error, and the
+/// SESSION_ERROR `FAILED` (23) with that code the acceptor received in place of HELLO_FINISH.
+fn deny_identity(
+    tag: &str,
+    edit: impl FnOnce(&mut Script, &Case, &StorageId),
+    code: ErrorCode,
+    rule_has: &str,
+) {
+    let (c, storage) = case(tag);
+    let mut script = Script::conformant(&storage);
+    edit(&mut script, &c, &storage);
+    let (out, r) = run(&c, storage, script, params(10_000), None);
+    match out {
+        Err(SessionError::Identity { rule, code: got }) => {
+            assert_eq!(got, code, "{tag}: {rule}");
+            assert!(rule.contains(rule_has), "{tag}: {rule}");
+        }
+        other => panic!("{tag}: expected an identity refusal, got {other:?}"),
+    }
+    assert_eq!(r.after_ack, Some(FrameType::SessionError), "{tag}: {r:?}");
+    assert_eq!(
+        r.lb_session_error,
+        Some((RpcStatus::Failed.to_wire(), code.get())),
+        "{tag}"
+    );
+    assert_eq!(
+        r.finish_verified, None,
+        "{tag}: no HELLO_FINISH after a refusal"
+    );
+    assert_eq!(SessionError::Identity { rule: "", code }.exit_code(), 75);
+}
+
+#[test]
+fn deny_a_reflected_storage_proof() {
+    // B1: storage's proof over the initiator's transcript bytes never verifies as the acceptor's (INV-ID-55)
+    deny_identity(
+        "reflect",
+        |s, _, _| s.fault = Fault::ReflectedProof,
+        idc::ID_KEY_POSSESSION_FAILED,
+        "proof",
+    );
+}
+
+#[test]
+fn deny_a_storage_proof_by_another_key() {
+    deny_identity(
+        "badproof",
+        |s, _, _| s.fault = Fault::ForeignProofKey,
+        idc::ID_KEY_POSSESSION_FAILED,
+        "proof",
+    );
+}
+
+#[test]
+fn deny_an_expired_storage_decision() {
+    deny_identity(
+        "expired",
+        |s, c, st| {
+            let old = storage_decision(
+                st.spki_sha256,
+                &c.bed.member,
+                c.now_ms - 2 * TTL_MS,
+                ROLE_STORAGE,
+            );
+            s.decision = c.bed.member.sign(&old);
+        },
+        idc::ID_ADMISSION_EXPIRED,
+        "expired",
+    );
+}
+
+#[test]
+fn deny_a_decision_for_another_role() {
+    // the HELLO and admission_ref say Storage, the signed decision (key 31) admits the lb role
+    deny_identity(
+        "role",
+        |s, c, st| {
+            let d = storage_decision(st.spki_sha256, &c.bed.member, c.now_ms, ROLE_LB);
+            s.decision = c.bed.member.sign(&d);
+        },
+        idc::ID_ROLE_MISMATCH,
+        "role",
+    );
+}
+
+#[test]
+fn deny_a_chain_not_under_the_trust_bundle() {
+    // a whole other storage identity (its own issuer, a decision bound to its own leaf): only the issuer is unknown
+    deny_identity(
+        "chain",
+        |s, c, _| {
+            let other = StorageId::new(&c.bed.member, c.now_ms);
+            s.chain = other.chain.clone();
+            s.decision = other.decision.clone();
+        },
+        idc::ID_CERT_CHAIN_INVALID,
+        "trust bundle",
+    );
+}
+
+#[test]
+fn deny_a_decision_for_another_key() {
+    deny_identity(
+        "otherkey",
+        |s, c, _| {
+            let d = storage_decision([0x77; 32], &c.bed.member, c.now_ms, ROLE_STORAGE);
+            s.decision = c.bed.member.sign(&d);
+        },
+        idc::ID_KEY_POSSESSION_FAILED,
+        "binds another key",
+    );
+}
+
+#[test]
+fn deny_another_trust_bundle_generation() {
+    // SEAM-13 INV-ID-55: a bed session runs on trust-bundle generation 1 (§3.15a); storage sending (and signing with) 2
+    // is refused before its chain is judged, never verified at the generation the message names. PRESERVE: the
+    // conformant run sends and signs 1
+    deny_identity(
+        "tbgen",
+        |s, _, _| s.trust_bundle_generation = 2,
+        idc::ID_CERT_CHAIN_INVALID,
+        "trust_bundle_generation",
+    );
+}
+
+#[test]
+fn deny_an_expired_storage_chain() {
+    // DENY, checks 1-2 of SEAM-13 §3.15: a chain under a trusted issuer whose leaf (30 days of validity) was issued 31
+    // days ago; the issuer is in the lb's trust bundle, so only the time is wrong. SEAM-13 0.23 §3.15a "Symmetric bed
+    // checks" item 1 makes every failure of checks 1-2 ID_CERT_CHAIN_INVALID, the code storage sends for the lb's chain
+    let (mut c, _) = case("certexp");
+    let old = StorageId::new(&c.bed.member, c.now_ms - 31 * 24 * 3_600 * 1_000);
+    let bundle = write(&c.bed.dir, "old-ca.pem", old.ca_pem.as_bytes(), 0o644);
+    c.inputs = Inputs::read(c.inputs.path.clone(), &bundle, c.inputs.topology.clone())
+        .expect("harness: the session inputs");
+    let script = Script::conformant(&old);
+    let (out, r) = run(&c, old, script, params(10_000), None);
+    match out {
+        Err(SessionError::Identity { rule, code }) => {
+            assert_eq!(code, idc::ID_CERT_CHAIN_INVALID, "{rule}");
+        }
+        other => panic!("expected ID_CERT_CHAIN_INVALID, got {other:?}"),
+    }
+    assert_eq!(
+        r.lb_session_error,
+        Some((
+            RpcStatus::Failed.to_wire(),
+            idc::ID_CERT_CHAIN_INVALID.get()
+        ))
+    );
+}
+
+/// A storage chain `[leaf, ca]` from SEAM-13's scratch CA, with the given leaf usage, valid now; `ca` is the lb's only
+/// trust anchor. Storage's decision is bound to another key, so a chain that passes check 1 is refused next at the
+/// decision, which tells the two outcomes apart.
+fn scratch_storage_chain(
+    c: &mut Case,
+    tag: &str,
+    usage: nv_stx_identity::cert::bed_pki::LeafUsage,
+) -> Vec<Vec<u8>> {
+    use nv_stx_identity::cert::bed_pki::BedCa;
+    let now_s = c.now_ms / 1000;
+    let ca = BedCa::new("storage scratch ca", now_s - 300, now_s + 86_400).expect("ca");
+    let leaf = ca
+        .issue_leaf("storage", usage, now_s - 300, now_s + 86_400)
+        .expect("leaf");
+    let bundle = write(
+        &c.bed.dir,
+        &format!("scratch-{tag}.pem"),
+        ca.cert_pem().as_bytes(),
+        0o644,
+    );
+    c.inputs = Inputs::read(c.inputs.path.clone(), &bundle, c.inputs.topology.clone())
+        .expect("harness: the session inputs");
+    vec![leaf.cert_der.clone(), ca.cert_der().to_vec()]
+}
+
+#[test]
+fn deny_a_storage_leaf_without_server_auth() {
+    use nv_stx_identity::cert::bed_pki::LeafUsage;
+    // SEAM-13 INV-ID-57: storage is the acceptor, so its leaf must carry serverAuth (§3.15a item 1). DENY: a clientAuth-
+    // only leaf under a trusted CA is refused at the chain, ID_CERT_CHAIN_INVALID
+    let (mut c, storage) = case("eku-deny");
+    let chain = scratch_storage_chain(&mut c, "deny", LeafUsage::Client);
+    let mut script = Script::conformant(&storage);
+    script.chain = chain;
+    let (out, r) = run(&c, storage, script, params(10_000), None);
+    match out {
+        Err(SessionError::Identity { rule, code }) => {
+            assert_eq!(code, idc::ID_CERT_CHAIN_INVALID, "{rule}");
+            assert!(rule.contains("serverAuth"), "{rule}");
+        }
+        other => panic!("expected ID_CERT_CHAIN_INVALID at the chain, got {other:?}"),
+    }
+    assert_eq!(
+        r.lb_session_error,
+        Some((
+            RpcStatus::Failed.to_wire(),
+            idc::ID_CERT_CHAIN_INVALID.get()
+        ))
+    );
+    // PRESERVE half: the same CA's serverAuth leaf passes check 1, and the refusal moves on to the decision, which is
+    // bound to another key (ID_KEY_POSSESSION_FAILED), so the usage alone decided the DENY above
+    let (mut c, storage) = case("eku-preserve");
+    let chain = scratch_storage_chain(&mut c, "preserve", LeafUsage::Server);
+    let mut script = Script::conformant(&storage);
+    script.chain = chain;
+    let (out, _) = run(&c, storage, script, params(10_000), None);
+    match out {
+        Err(SessionError::Identity { code, rule }) => {
+            assert_eq!(code, idc::ID_KEY_POSSESSION_FAILED, "{rule}");
+        }
+        other => panic!("expected the decision's refusal after check 1 passed, got {other:?}"),
+    }
+}
+
+#[test]
+fn deny_an_admission_ref_that_does_not_name_the_decision() {
+    // DENY, SEAM-13 §3.15 check 5: a valid decision, bound to the presented leaf, but HELLO_ACK's admission_ref names
+    // another admission id; the PRESERVE half is the conformant run, whose admission_ref names the decision
+    deny_identity(
+        "aref",
+        |s, _, _| s.admission_id = [0xAF; 16],
+        idc::ID_ADMISSION_MISSING,
+        "admission_ref",
+    );
+}
+
+#[test]
+fn deny_a_storage_cap_key_share_that_derive_uds_refuses() {
+    // DENY (SEAM-14 §3.15.1, OD-AUZ-04): storage's share passes the HELLO bound and its proof covers it, but it is no
+    // X25519 share, so no session key is derived and no session is Ready: one SESSION_ERROR FAILED with
+    // AUZ_CAPABILITY_INVALID, no HELLO_FINISH. PRESERVE: the conformant run derives the key (the cap_key_id storage sent)
+    deny_identity(
+        "share",
+        |s, _, _| s.fault = Fault::BadShare,
+        auz::AUZ_CAPABILITY_INVALID,
+        "cap_key_share",
+    );
+}
+
+#[test]
+fn a_storage_session_error_then_close_reports_storages_code() {
+    // the golden SESSION_ERROR (status 21, code 335544348), and storage's identity refusal (FAILED + a SEAM-13 code)
+    let (golden_body, f) = golden("session-error-protocol-violation");
+    let failed = proto::SessionError {
+        status: RpcStatus::Failed.to_wire(),
+        error: Some(
+            NvStxError::builder(idc::ID_CERT_CHAIN_INVALID)
+                .build()
+                .to_status()
+                .into(),
+        ),
+    }
+    .encode_to_vec();
+    for (tag, body, status, wire) in [
+        ("golden", golden_body, f[0], f[1]),
+        (
+            "failed",
+            failed,
+            u64::from(RpcStatus::Failed.to_wire()),
+            u64::from(idc::ID_CERT_CHAIN_INVALID.get()),
+        ),
+    ] {
+        let (c, storage) = case(&format!("serr-{tag}"));
+        let mut script = Script::conformant(&storage);
+        script.fault = Fault::SessionErrorThenClose;
+        script.session_error_body = body;
+        let (out, _) = run(&c, storage, script, params(10_000), None);
+        match out {
+            Err(SessionError::Peer {
+                status: got_status,
+                wire_code,
+                ..
+            }) => {
+                assert_eq!(u64::from(wire_code), wire, "{tag}");
+                assert_eq!(
+                    got_status.map(|s| u64::from(s.to_wire())),
+                    Some(status),
+                    "{tag}"
+                );
+            }
+            other => panic!("{tag}: expected storage's SESSION_ERROR, got {other:?}"),
+        }
+    }
+}
+
+/// A connected pair on a scratch path: the lb's end and storage's accepted end.
+fn pair(tag: &str) -> (SeqpacketSocket, SeqpacketSocket) {
+    let dir = std::env::temp_dir().join(format!("nvlb-p-{}-{tag}", std::process::id()));
+    std::fs::create_dir_all(&dir).expect("scratch");
+    let path = dir.join("rpc.sock");
+    let _ = std::fs::remove_file(&path);
+    let l = SeqpacketListener::bind(&path, 0o600).expect("bind");
+    let lb = seqpacket::connect(&path).expect("connect");
+    let st = l.accept().expect("accept");
+    (lb, st)
+}
+
+/// Storage sends `body` as a SESSION_ERROR and closes with the lb's packet unread in its queue.
+fn reset_after_session_error(lb: &SeqpacketSocket, st: SeqpacketSocket, body: &[u8]) {
+    lb.send(b"an lb frame storage never reads")
+        .expect("lb send");
+    let h = FrameHeader::new(
+        FrameType::SessionError,
+        0,
+        0,
+        u32::try_from(body.len()).expect("len"),
+        DecodeLimits::PRE_HELLO,
+    )
+    .expect("header");
+    let mut p = h.encode().to_vec();
+    p.extend_from_slice(body);
+    st.send(&p).expect("storage send");
+    drop(st);
+}
+
+#[test]
+fn a_reset_is_classified_after_the_buffered_frames() {
+    let (body, f) = golden("session-error-protocol-violation");
+    // Oracle (the kernel, not the product): with its own frame unread by storage, the lb's first read is ECONNRESET,
+    // the SESSION_ERROR follows it, then EOF. If this does not hold the case below proves nothing: harness, NO DATA.
+    let (lb, st) = pair("oracle");
+    reset_after_session_error(&lb, st, &body);
+    let mut buf = vec![0u8; HEADER_LEN + DEFAULT_MAX_FRAME_BODY as usize + 1];
+    assert!(
+        matches!(lb.recv(&mut buf), Err(SeqpacketError::Io(e)) if e.kind() == std::io::ErrorKind::ConnectionReset),
+        "harness: the first read after storage's close is not ECONNRESET"
+    );
+    assert_eq!(
+        lb.recv(&mut buf).expect("the buffered frame"),
+        HEADER_LEN + body.len()
+    );
+    assert!(matches!(lb.recv(&mut buf), Err(SeqpacketError::Closed)));
+    // The product: the same sequence through the lb's connection yields storage's code, never a bare reset.
+    let (lb, st) = pair("product");
+    reset_after_session_error(&lb, st, &body);
+    let got = rt().block_on(async {
+        let sock = Sock::new(lb, buffer_len(DecodeLimits::PRE_HELLO)).expect("the reader");
+        let mut conn = Conn::new(
+            sock,
+            Session::new(Side::Initiator, SessionConfig::default(), 0),
+        );
+        conn.size_buffer();
+        conn.recv_frame().await
+    });
+    match got {
+        Err(SessionError::Peer {
+            wire_code, status, ..
+        }) => {
+            assert_eq!(u64::from(wire_code), f[1]);
+            assert_eq!(status.map(|s| u64::from(s.to_wire())), Some(f[0]));
+        }
+        other => panic!("expected storage's SESSION_ERROR after the reset, got {other:?}"),
+    }
+}
+
+#[test]
+fn a_packet_over_the_frame_bound_ends_the_session() {
+    let (c, storage) = case("trunc");
+    let mut script = Script::conformant(&storage);
+    script.fault = Fault::Oversized;
+    let (out, r) = run(&c, storage, script, params(10_000), None);
+    assert_eq!(
+        out.err(),
+        Some(SessionError::Truncated {
+            len: HEADER_LEN + DEFAULT_MAX_FRAME_BODY as usize + 2
+        })
+    );
+    // the lb told storage why (SEAM-08 INV-RPC-28)
+    assert_eq!(
+        r.lb_session_error.map(|(s, _)| s),
+        Some(RpcStatus::ProtocolViolation.to_wire())
+    );
+}
+
+#[test]
+fn the_hello_ack_wait_is_bounded_by_the_budget_and_the_hello_timeout() {
+    // (a) the start budget: 1.5 s, storage silent
+    let (c, storage) = case("budget");
+    let mut script = Script::conformant(&storage);
+    script.fault = Fault::Silent;
+    let t = Instant::now();
+    let (out, _) = run(&c, storage, script, params(1_500), None);
+    let took = t.elapsed();
+    assert_eq!(out.err(), Some(SessionError::Timeout));
+    assert!(
+        took >= Duration::from_millis(1_400) && took < Duration::from_millis(4_000),
+        "{took:?}"
+    );
+    assert_eq!(SessionError::Timeout.exit_code(), 75);
+    // (b) SEAM-08 rpc.hello_timeout_ms (500 ms here) inside a 10 s budget, through Session::poll
+    let (c, storage) = case("hello");
+    let mut script = Script::conformant(&storage);
+    script.fault = Fault::Silent;
+    let mut p = params(10_000);
+    p.session.hello_timeout_ms = 500;
+    let t = Instant::now();
+    let (out, r) = run(&c, storage, script, p, None);
+    assert_eq!(out.err(), Some(SessionError::Timeout));
+    assert!(
+        t.elapsed() < Duration::from_millis(4_000),
+        "{:?}",
+        t.elapsed()
+    );
+    assert_eq!(
+        r.lb_session_error.map(|(s, _)| s),
+        Some(RpcStatus::DeadlineExceeded.to_wire())
+    );
+}
+
+#[test]
+fn no_storage_within_the_budget_is_75() {
+    let (c, _) = case("nostorage");
+    let t = Instant::now();
+    let got = rt().block_on(establish(&c.me, &c.inputs, &params(600)));
+    assert_eq!(got.err(), Some(SessionError::Connect));
+    assert!(t.elapsed() < Duration::from_millis(3_000));
+    assert_eq!(SessionError::Connect.exit_code(), 75);
+}
+
+#[test]
+fn a_stop_sends_goaway_and_ends_cleanly() {
+    let (c, storage) = case("stop");
+    let mut script = Script::conformant(&storage);
+    script.after = After::HoldUntilEof;
+    let (out, r) = run(
+        &c,
+        storage,
+        script,
+        params(10_000),
+        Some(Duration::from_millis(300)),
+    );
+    assert_eq!(out.expect("Ready").3, Held::Stopped);
+    assert!(r.goaway, "{r:?}");
+}
+
+#[test]
+fn the_hello_ack_copy_is_wiped_and_its_keys_are_kept() {
+    // Plan P5-3c-2 step 5 (the owed META-4 A2). DENY: once the session is Ready, no byte of storage's HELLO_ACK (it
+    // carries the permit key) is left in the session's frame buffer. PRESERVE: the session still holds what that ack
+    // delivered, the permit key (its generation) and the cap_key_id storage sent
+    let (c, storage) = case("wipe");
+    let script = Script::conformant(&storage);
+    let h = acceptor::spawn(&c.inputs.path, storage, script);
+    let (len, wiped, permit_gen, cap_key_id) = rt().block_on(async {
+        let ready = establish(&c.me, &c.inputs, &params(10_000))
+            .await
+            .expect("a Ready session");
+        let b = &ready.conn.buf;
+        (
+            b.len(),
+            b.iter().all(|&x| x == 0),
+            ready.permit_key_generation(),
+            ready.cap_key_id(),
+        )
+    });
+    let r = h.join().expect("harness: the acceptor thread");
+    assert!(
+        len > HEADER_LEN,
+        "harness: NO DATA, no HELLO_ACK went through the frame buffer ({len} bytes)"
+    );
+    assert!(wiped, "storage's HELLO_ACK is still in the frame buffer");
+    assert!(permit_gen.is_some(), "{r:?}");
+    assert_eq!(permit_gen, r.permit_key_generation);
+    assert_eq!(Some(cap_key_id), r.cap_key_id);
+}
+
+#[test]
+fn exit_codes_follow_the_plan() {
+    // plan §0: 75 for every session that did not form or was lost, 70 for a local failure; never 69 or 0
+    let code = idc::ID_CERT_CHAIN_INVALID;
+    for e in [
+        SessionError::Connect,
+        SessionError::PeerCred("x"),
+        SessionError::PeerUid { peer: 1 },
+        SessionError::Timeout,
+        SessionError::Truncated { len: 1 },
+        SessionError::Transport("x"),
+        SessionError::Closed,
+        SessionError::Drained,
+        SessionError::Protocol {
+            status: RpcStatus::ProtocolViolation,
+            rule: "x",
+        },
+        SessionError::Identity { rule: "x", code },
+        SessionError::Peer {
+            status: None,
+            code,
+            wire_code: 0,
+        },
+    ] {
+        assert_eq!(e.exit_code(), 75, "{e:?}");
+    }
+    assert_eq!(SessionError::Local("x").exit_code(), 70);
+}
+
+#[test]
+fn the_trust_bundle_input_is_checked() {
+    let (c, storage) = case("bundle");
+    let dir = &c.bed.dir;
+    let topo = || c.inputs.topology.clone();
+    let path = || c.inputs.path.clone();
+    // PRESERVE: storage's issuer as PEM
+    let ok = write(dir, "b-ok.pem", storage.ca_pem.as_bytes(), 0o644);
+    assert_eq!(
+        Inputs::read(path(), &ok, topo())
+            .expect("valid")
+            .anchors
+            .len(),
+        1
+    );
+    // DENY: no certificate, not PEM, over 64 KiB, a symlink
+    let empty = write(dir, "b-empty.pem", b"", 0o644);
+    let junk = write(
+        dir,
+        "b-junk.pem",
+        b"-----BEGIN CERTIFICATE-----\n!!\n-----END CERTIFICATE-----\n",
+        0o644,
+    );
+    let big = write(dir, "b-big.pem", &vec![b'A'; TRUST_BUNDLE_CAP + 1], 0o644);
+    let link = dir.join("b-link.pem");
+    let _ = std::fs::remove_file(&link);
+    std::os::unix::fs::symlink(&ok, &link).expect("symlink");
+    for (p, rule) in [
+        (&empty, "holds no certificate"),
+        (&junk, "not a PEM certificate bundle"),
+        (&big, "larger than 65536 bytes"),
+        (&link, "must be a regular file (no symlink)"),
+    ] {
+        assert_eq!(
+            Inputs::read(path(), p, topo()).err(),
+            Some(LbConfigError::Field {
+                key: "identity.files.trust_bundle",
+                rule
+            }),
+            "{}",
+            p.display()
+        );
+    }
+}
+
+#[test]
+fn the_lb_offers_the_agreed_features() {
+    // agreed with storage (#576): CORE_V1 required, and only it
+    let o = local_hello().expect("offer");
+    assert_eq!(o.offer.required(), FeatureSet::EMPTY.with(Feature::CORE_V1));
+    assert_eq!(
+        o.offer.supported(),
+        FeatureSet::EMPTY
+            .with(Feature::CORE_V1)
+            .with(Feature::TRANSPORT_LOCAL_OWNED)
+            .with(Feature::PERMIT_SHA256)
+            .with(Feature::META_POLICY_STATE)
+    );
+    assert_eq!(o.role, ServiceRole::Lb);
+    let _ = fixtures::NOW_MS;
+}

@@ -15,11 +15,26 @@ use serde_json::{Map, Value, json};
 #[path = "../src/admission/fixtures.rs"]
 mod fixtures;
 
-// WP-D0-16 P5-3a: the binary takes `--config <path>` and exits 0 only after a valid configuration, so the test gives
-// it one. It then runs further along the real start path (the configuration read and validation) than the empty
-// `main` it ran before, and the assertion that nothing native was loaded is unchanged.
-fn valid_config() -> PathBuf {
+// P5-3c-2: the in-process storage acceptor of the lb's session tests (nv-stx-rpc's acceptor side and SEAM-13's
+// peer_binding, independent of the lb's initiator code); shared by path.
+#[cfg(feature = "bed-file-identity")]
+#[path = "../src/session/acceptor.rs"]
+mod acceptor;
+
+/// The storage side of a bed run: the acceptor thread on `<runtime_dir>/storage/rpc.sock`.
+#[cfg(feature = "bed-file-identity")]
+type Storage = std::thread::JoinHandle<acceptor::Report>;
+#[cfg(not(feature = "bed-file-identity"))]
+type Storage = ();
+
+// WP-D0-16 P5-3a: the binary takes `--config <path>`, so the test gives it a valid one. P5-3c-2: after the
+// configuration a bed build dials storage, so the test also serves storage's socket with an in-process acceptor that
+// completes the handshake and then closes (the documented session-lost exit, 75); a production build refuses to start
+// the client (78, XO D-R3). The run goes further along the real start path (configuration, admission files, the whole
+// nvrpc/1 handshake) than before, and the assertion that nothing native was loaded is unchanged.
+fn valid_config() -> (PathBuf, Storage) {
     let dir = std::env::temp_dir().join(format!("nvstx-ct-ffi-11-{}", std::process::id()));
+    let _ = std::fs::remove_dir_all(&dir);
     std::fs::create_dir_all(&dir).expect("scratch");
     #[cfg_attr(not(feature = "bed-file-identity"), allow(unused_mut))]
     let mut values = json!({
@@ -29,7 +44,7 @@ fn valid_config() -> PathBuf {
     // P5-3c-1: a bed build verifies its admission files at load (SEAM-13 §3.15a), on the system clock, so it is given
     // a complete bed issued now by the independent writers of the lb's test fixtures
     #[cfg(feature = "bed-file-identity")]
-    {
+    let storage = {
         #[allow(
             clippy::disallowed_methods,
             reason = "the harness issues the bed now, on the clock the binary's load check reads (SEAM-13 §3.15a)"
@@ -42,8 +57,16 @@ fn valid_config() -> PathBuf {
         )
         .expect("ms");
         let bed = fixtures::Bed::new(&dir.join("bed"), now_ms);
+        // P5-3c-2: storage's identity, its decision signed by the bed's member; the lb trusts storage's issuer
+        let storage = acceptor::StorageId::new(&bed.member, now_ms);
+        fixtures::write(&bed.dir, "ca.pem", storage.ca_pem.as_bytes(), 0o644);
         values["identity"] = bed.identity_json();
-    }
+        values["topology"] = json!({ "site": "bed", "rack": "bed", "server": "ct-ffi-11" });
+        let script = acceptor::Script::conformant(&storage);
+        acceptor::spawn(&dir.join("storage/rpc.sock"), storage, script)
+    };
+    #[cfg(not(feature = "bed-file-identity"))]
+    let storage = ();
     let mut env = Map::new();
     env.insert("schema".into(), json!(nv_stx_config::effective::SCHEMA));
     env.insert("role".into(), json!("lb"));
@@ -60,7 +83,7 @@ fn valid_config() -> PathBuf {
         nv_stx_config::effective::canonical(&Value::Object(env)).expect("canonical"),
     )
     .expect("write config");
-    path
+    (path, storage)
 }
 
 #[test]
@@ -76,7 +99,7 @@ fn ct_ffi_11_lb_artifact_loads_no_native_code() {
         );
         lib_path = format!("{}:{lib_path}", dir.display());
     }
-    let config = valid_config();
+    let (config, storage) = valid_config();
     let run = run_traced(
         Path::new(env!("CARGO_BIN_EXE_nv-stx-lb")),
         &["--config", config.to_str().expect("utf-8")],
@@ -88,25 +111,43 @@ fn ct_ffi_11_lb_artifact_loads_no_native_code() {
         "harness: NO DATA, LD_DEBUG reported no C library: {:?}",
         run.objects
     );
-    // A valid config exits 0. The one exception is a bed build in a user namespace that does not map this uid (the
-    // aarch64 ci leg): it refuses its own keys, since their owner cannot be told apart from any other (exit 78,
-    // fail closed). The oracle is /proc/self/uid_map, which the product does not read. The native-absence assertion
-    // below holds in both cases.
+    // The expected exit is plan §0's (P5-3c-2 changed only this, from 0): a bed build completes the nvrpc/1 handshake
+    // with the in-process storage, which then closes, so the session is lost: 75. A production build refuses to start
+    // the client: 78 (XO D-R3, plan §5 M8). A bed build in a user namespace that does not map this uid (the aarch64 ci
+    // leg) refuses its own keys, since their owner cannot be told apart from any other: 78, fail closed, before it
+    // dials. The oracle is /proc/self/uid_map, which the product does not read. The native-absence assertion below
+    // holds in every case.
     let unmapped = std::fs::read_to_string("/proc/self/uid_map")
         .expect("harness: /proc/self/uid_map")
         .lines()
         .next()
         .is_none();
-    let want = if cfg!(feature = "bed-file-identity") && unmapped {
-        78
+    let want = if cfg!(feature = "bed-file-identity") && !unmapped {
+        75
     } else {
-        0
+        78
     };
     assert_eq!(
         run.code,
         Some(want),
         "nv-stx-lb exit (unmapped user namespace: {unmapped})"
     );
+    // A bed run that dialled: storage's side saw a complete handshake, the binary's HELLO_FINISH proof verified, so
+    // the 75 is the session lost after Ready, not a session that never formed (harness: a run that never reached the
+    // acceptor would be NO DATA).
+    #[cfg(feature = "bed-file-identity")]
+    if !unmapped {
+        let r = storage.join().expect("harness: the acceptor thread");
+        assert!(
+            r.accepted,
+            "harness: NO DATA, the binary never reached storage's socket"
+        );
+        assert_eq!(r.finish_verified, Some(true), "{r:?}");
+        // the binary presented a clientAuth leaf, as the real storage requires (SEAM-13 INV-ID-57)
+        assert_eq!(r.lb_client_auth, Some(true), "{r:?}");
+    }
+    #[cfg(not(feature = "bed-file-identity"))]
+    let () = storage;
     assert!(
         run.native_loads().is_empty(),
         "native loads: {:?}",

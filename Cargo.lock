@@ -2454,10 +2454,12 @@ dependencies = [
  "nv-stx-topology",
  "nv-stx-transport",
  "nv-stx-types",
+ "prost 0.14.4",
  "rustix",
  "rustls",
  "serde",
  "serde_json",
+ "tokio",
  "tracing",
  "zeroize",
 ]
