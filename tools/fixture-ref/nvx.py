@@ -1798,7 +1798,7 @@ def check(d):
         with open(os.path.join(d, name + ".expect.json"), "rb") as f: meta = ijson_loads(f.read())
         if meta.get("seam") != "SEAM-19" or meta.get("seam_version") != want_version:
             fails.append(f"{name}: seam {meta.get('seam')!r} version {meta.get('seam_version')!r}, want SEAM-19 "
-                         f"{want_version!r} (the catalogue); regenerate the set with the seam version")
+                         f"{want_version!r} (the catalogue); a hand edit or a missed stamp (cargo xtask seam-stamp)")
         if meta.get("unidata_version", unicodedata.unidata_version) != unicodedata.unidata_version:
             fails.append(f"{name}: generated with Unicode {meta['unidata_version']}, this Python has "
                          f"{unicodedata.unidata_version}; the V12 Cf answer may differ (regenerate deliberately)")
