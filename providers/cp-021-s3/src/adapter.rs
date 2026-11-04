@@ -386,7 +386,12 @@ fn refused_on_any_op(name: &[u8]) -> bool {
 /// `x-amz-website-redirect-location` and `x-amz-mfa` (`fields.rejected[]`), all `S3_HEADER_UNSUPPORTED` (`501`); and
 /// `x-amz-storage-class` other than `STANDARD`, `S3_STORAGE_CLASS_INVALID` (`400 InvalidStorageClass`).
 fn put_header_refusal(name: &[u8], value: &[u8]) -> Option<ErrorCode> {
-    let unmodelled: [&[u8]; 6] = [
+    if cuobject(name) {
+        return Some(codes::S3_CUOBJECT_NOT_QUALIFIED);
+    }
+    let unmodelled: [&[u8]; 7] = [
+        // §3.17 L1315: the writer-lock token reaches the kernel through a field the 0.3 model does not have yet
+        b"x-nv-stx-lock-token",
         b"x-amz-object-lock-mode",
         b"x-amz-object-lock-retain-until-date",
         b"x-amz-object-lock-legal-hold",
@@ -404,6 +409,13 @@ fn put_header_refusal(name: &[u8], value: &[u8]) -> Option<ErrorCode> {
         return Some(codes::S3_STORAGE_CLASS_INVALID);
     }
     None
+}
+
+/// The cuObject control headers (§3.10, §3.20): until a release's manifest marks cuObject qualified, a request
+/// selecting it is `501 S3_CUOBJECT_NOT_QUALIFIED`, never a silent HTTPS body (OD-S3-29). Which of the two the client
+/// sends is not yet qualified (OD-S3-24), so both are refused.
+fn cuobject(name: &[u8]) -> bool {
+    name.eq_ignore_ascii_case(b"x-amz-rdma-token") || name.eq_ignore_ascii_case(b"x-amz-rdma-reply")
 }
 
 /// Conditional headers: `GetArgs`/`PutArgs` carry no condition yet (§3.9.1 tag 9 is reserved), so honouring them is
@@ -499,12 +511,17 @@ fn put_args(req: &ParsedRequest<'_>, ev: &VerifiedRequestEvidence) -> Result<Put
 
 fn get_args(req: &ParsedRequest<'_>) -> Result<GetArgs, S3Error> {
     let unsupported = || fail(codes::S3_HEADER_UNSUPPORTED);
-    // SEAM-07 INV-S3-22: SSE-C and the other any-operation refusals of §3.10 are explicit 501s on a GET too
-    if req
-        .headers()
-        .iter()
-        .any(|&(n, _)| conditional(n) || refused_on_any_op(n))
-    {
+    // SEAM-07 INV-S3-33: a cuObject-selecting GET is refused before qualification, never served as an HTTPS body
+    if req.headers().iter().any(|&(n, _)| cuobject(n)) {
+        return Err(fail(codes::S3_CUOBJECT_NOT_QUALIFIED));
+    }
+    // SEAM-07 INV-S3-22: SSE-C, the other any-operation refusals of §3.10 and the processing-state opt-in (§3.19, not
+    // carried by the 0.3 model) are explicit 501s on a GET
+    if req.headers().iter().any(|&(n, _)| {
+        conditional(n)
+            || refused_on_any_op(n)
+            || n.eq_ignore_ascii_case(b"x-nv-stx-processing-state")
+    }) {
         return Err(unsupported());
     }
     let range = match single(req.headers(), b"range") {
@@ -680,6 +697,14 @@ impl S3ProtocolAdapter for Cp021Adapter {
                 req.region(),
             )
             .map_err(|e| S3Error::new(e.0))?;
+        // SEAM-14 INV-AUZ-29: a grant past its not_after_ms (SEAM-14 §3.8: credential expiry or the scope window) is
+        // never used; measured on the protective side (QualifiedNow.upper), and answered like a revoked credential
+        // (§3.8 check 5), which renders as an unknown one
+        let expired = u64::try_from(now.upper().as_millis())
+            .map_or(true, |upper| grant.not_after_ms <= upper);
+        if expired {
+            return Err(fail(auz::AUZ_CREDENTIAL_REVOKED));
+        }
         let expect = Expect {
             region: conn.signing_region.as_str().as_bytes(),
             now,

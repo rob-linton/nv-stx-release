@@ -98,9 +98,25 @@ struct Keys {
     namespace: Option<NamespaceId>,
     /// A credential other than `credential(..)` (the access key now resolves to another credential).
     credential_id: Option<CredentialId>,
+    /// The grant's `not_after_ms` (default: never expires).
+    not_after_ms: u64,
+    /// A refusal instead of a grant (the provider's registered code).
+    refuse: Option<ErrorCode>,
 }
 
 impl Keys {
+    fn expiring_at(not_after_ms: u64) -> Self {
+        Self {
+            not_after_ms,
+            ..Self::new()
+        }
+    }
+    fn refusing(code: ErrorCode) -> Self {
+        Self {
+            refuse: Some(code),
+            ..Self::new()
+        }
+    }
     fn new() -> Self {
         Self::at(1)
     }
@@ -110,6 +126,8 @@ impl Keys {
             generation,
             namespace: None,
             credential_id: None,
+            not_after_ms: u64::MAX,
+            refuse: None,
         }
     }
     fn foreign_namespace() -> Self {
@@ -138,6 +156,9 @@ impl SigningKeyProvider for Keys {
         region: &SigningRegion,
     ) -> Result<SigningKeyGrant, SigningKeyError> {
         self.calls.fetch_add(1, Ordering::SeqCst);
+        if let Some(code) = self.refuse {
+            return Err(SigningKeyError(raise(code)));
+        }
         let date = std::str::from_utf8(date.as_bytes()).unwrap();
         let mut credential = credential(self.generation);
         if let Some(id) = self.credential_id {
@@ -149,7 +170,7 @@ impl SigningKeyProvider for Keys {
             principal: principal(),
             namespace_id: self.namespace.unwrap_or(endpoint.scope.namespace),
             restriction: None,
-            not_after_ms: u64::MAX,
+            not_after_ms: self.not_after_ms,
         })
     }
 }
@@ -588,6 +609,70 @@ fn ct_s3_49_namespace_binding_is_checked_after_the_signature() {
     assert_eq!(code(&e), "S3_SIGNATURE_MISMATCH");
     let ev = a.verify(&p, &conn.ctx(), &Keys::new(), &t).unwrap();
     assert_eq!(ev.namespace, endpoint_ref().scope.namespace);
+}
+
+/// SEAM-14 §3.8 (`not_after_ms`, a validity bound) and INV-AUZ-29. DENY: a grant whose `not_after_ms` is at or before
+/// the protective side of the qualified interval (`QualifiedNow.upper`) is never used; it is answered like a revoked
+/// credential (§3.8 check 5), which renders exactly as an unknown one. PRESERVE: a grant valid past `upper` verifies.
+#[test]
+fn ct_s3_49_an_expired_grant_is_refused_on_the_protective_side() {
+    let a = adapter();
+    let conn = Conn::example();
+    let head = wire(&s3_chunked_example());
+    let p = a.parse_head(&conn.ctx(), &head).unwrap();
+    let t0 = EXAMPLE_TIME_MS as u64;
+    let narrow = now(EXAMPLE_TIME_MS, EXAMPLE_TIME_MS);
+    // a wide interval: lower is before not_after, upper after it, so only the protective side refuses
+    let wide = now(EXAMPLE_TIME_MS - 1_000, EXAMPLE_TIME_MS + 1_000);
+    for (what, not_after, t) in [
+        ("at upper", t0, &narrow),
+        ("before upper", t0 - 1, &narrow),
+        ("between lower and upper", t0 + 500, &wide),
+    ] {
+        let keys = Keys::expiring_at(not_after);
+        let e = a.verify(&p, &conn.ctx(), &keys, t).unwrap_err();
+        assert_eq!(code(&e), "AUZ_CREDENTIAL_REVOKED", "{what}");
+        let unknown = S3Error::new(raise(auz::AUZ_CREDENTIAL_UNKNOWN));
+        assert_eq!(rendered(&e), rendered(&unknown), "{what}");
+        assert_eq!(rendered(&e), (403, "InvalidAccessKeyId".into()), "{what}");
+    }
+    let ok = Keys::expiring_at(t0 + 1);
+    assert!(a.verify(&p, &conn.ctx(), &ok, &narrow).is_ok());
+    let ok = Keys::expiring_at(t0 + 1_001);
+    assert!(a.verify(&p, &conn.ctx(), &ok, &wide).is_ok());
+}
+
+/// INV-ERR-07 through `verify`: a provider refusing with `AUZ_CREDENTIAL_UNKNOWN` and one refusing with
+/// `AUZ_CREDENTIAL_REVOKED` give byte-identical responses apart from `<RequestId>`, with one lookup each. PRESERVE: the
+/// same request with a granting provider verifies.
+#[test]
+fn ct_s3_49_unknown_and_revoked_refusals_through_verify_render_alike() {
+    let a = adapter();
+    let conn = Conn::example();
+    let t = now(EXAMPLE_TIME_MS, EXAMPLE_TIME_MS);
+    let head = wire(&s3_chunked_example());
+    let p = a.parse_head(&conn.ctx(), &head).unwrap();
+    let target = ErrorTarget::for_request(&p);
+    let mut docs = Vec::new();
+    for (code_name, last) in [
+        (auz::AUZ_CREDENTIAL_UNKNOWN, 10u8),
+        (auz::AUZ_CREDENTIAL_REVOKED, 11u8),
+    ] {
+        let keys = Keys::refusing(code_name);
+        let e = a.verify(&p, &conn.ctx(), &keys, &t).unwrap_err();
+        assert_eq!(keys.calls(), 1);
+        let r = a.render_error(&e, target, &RequestId::from_bytes(id16(last)).unwrap());
+        let rid = element(&r, "RequestId");
+        let headers: Vec<(&str, String)> = r
+            .headers
+            .iter()
+            .map(|(n, v)| (*n, v.replace(&rid, "")))
+            .collect();
+        docs.push((r.status, headers, body_text(&r).replace(&rid, "")));
+    }
+    assert_eq!(docs[0], docs[1]);
+    assert_eq!(docs[0].0, 403);
+    assert!(a.verify(&p, &conn.ctx(), &Keys::new(), &t).is_ok());
 }
 
 // ---------------------------------------------------------------- parse_head order (D4)
@@ -1065,6 +1150,62 @@ fn ct_s3_49_expected_bucket_owner_is_501_until_p5_3d_2() {
             "S3_HEADER_UNSUPPORTED",
             501,
             "NotImplemented",
+        );
+    }
+}
+
+/// SEAM-07 §3.20 "Before qualification" and INV-S3-33. DENY: `x-amz-rdma-token` or `x-amz-rdma-reply` on a PUT or a
+/// GET is `501 S3_CUOBJECT_NOT_QUALIFIED`, never a silent HTTPS body. PRESERVE: the same requests without them.
+#[test]
+fn ct_s3_49_cuobject_headers_are_501_before_qualification() {
+    for method in ["PUT", "GET"] {
+        refused_each(
+            method,
+            &[("x-amz-rdma-token", "dG9rZW4="), ("x-amz-rdma-reply", "1")],
+            "S3_CUOBJECT_NOT_QUALIFIED",
+            501,
+            "NotImplemented",
+        );
+    }
+}
+
+/// `normalize` of a `method` request on `/bk1/k` whose `extra` headers are all signed (an `x-nv-stx-*` header must be,
+/// INV-S3-25, or `parse_head` refuses it first).
+fn normalized_signed(
+    method: &'static str,
+    extra: &[(&str, &str)],
+) -> Result<nv_stx_s3::op::NormalizedOperation, S3Error> {
+    let a = adapter();
+    let conn = Conn::new("ep", "ep");
+    let mut headers = Vec::new();
+    if method == "PUT" {
+        headers.push(("content-length", "5"));
+    }
+    headers.extend_from_slice(extra);
+    let head = wire(&signed(method, "ep", "/bk1/k", &headers));
+    let p = a.parse_head(&conn.ctx(), &head).unwrap();
+    a.normalize(&p, &evidence(PayloadMode::Unsigned))
+}
+
+/// SEAM-07 §3.17 L1315 and §3.19: the 0.3 operation model has no field to carry a writer-lock token or the
+/// processing-state opt-in to the kernel. DENY: a signed `x-nv-stx-lock-token` on a PUT and a signed
+/// `x-nv-stx-processing-state` on a GET are `501`, never dropped. PRESERVE: the same signed requests without them.
+#[test]
+fn ct_s3_49_signed_lock_token_and_processing_state_are_501() {
+    for (method, name, value) in [
+        ("PUT", "x-nv-stx-lock-token", "opaque-token"),
+        ("GET", "x-nv-stx-processing-state", "include"),
+    ] {
+        let e = normalized_signed(method, &[(name, value)]).unwrap_err();
+        assert_eq!(code(&e), "S3_HEADER_UNSUPPORTED", "{method} {name}");
+        assert_eq!(
+            rendered(&e),
+            (501, "NotImplemented".into()),
+            "{method} {name}"
+        );
+        assert!(
+            normalized_signed(method, &[]).is_ok(),
+            "{method} without {name}"
         );
     }
 }
