@@ -2,11 +2,14 @@
 //!
 //! The trust-domain gate is exercised with real certificate chains (rcgen, verified by SEAM-13's `VerifiedLeaf`), never
 //! with a string; the key files are real 0600 files in a private temporary directory.
+// the B1 tests report on stderr which environment arm ran, and NO DATA when an arm cannot run here (the unshare -U
+// children speak to their parent through it too)
 #![allow(
     clippy::unwrap_used,
     clippy::expect_used,
     clippy::panic,
-    clippy::indexing_slicing
+    clippy::indexing_slicing,
+    clippy::print_stderr
 )]
 
 use super::*;

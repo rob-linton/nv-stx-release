@@ -8,11 +8,14 @@
 //! INV-ID-14, R1-T6 of the B1 review of #577), so these tests need a harness whose uid is mapped: in a user namespace
 //! that does not map it, every file is refused for ownership, by design. The unmapped refusal itself is proven by
 //! `b1_an_unmapped_seed_refuses_its_files_before_any_connection`, in a child `unshare -U` makes.
+// the B1 test reports on stderr which arm ran, and NO DATA when it cannot run here; its unshare -U child speaks to
+// the parent through stderr too
 #![allow(
     clippy::unwrap_used,
     clippy::expect_used,
     clippy::panic,
-    clippy::indexing_slicing
+    clippy::indexing_slicing,
+    clippy::print_stderr
 )]
 
 #[allow(dead_code)]
