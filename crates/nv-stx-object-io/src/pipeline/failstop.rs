@@ -72,7 +72,7 @@ pub(crate) async fn fail_stop<F: Future>(
 ) -> F::Output {
     let mut fut = pin!(fut);
     std::future::poll_fn(move |cx| {
-        // SEAM-01 §3.12 OD-WS-07: the poll runs inside the scope, which closes before the poll returns
+        // SEAM-01 OD-WS-07: (§3.12) the poll runs inside the scope, which closes before the poll returns
         let _scope = scope(open, reason);
         fut.as_mut().poll(cx)
     })

@@ -547,7 +547,7 @@ where
     let (dur_tx, dur_rx) = channel::<Staged<S, K, A, E>>(cfg.depth);
     let (pub_tx, pub_rx) = channel::<(Staged<S, K, A, E>, Result<(), E>)>(cfg.depth);
     let (ack_tx, acks) = channel::<Ack<K, A, E>>(cfg.ack_capacity());
-    // SEAM-01 §3.12 OD-WS-07: publication always runs fail-stop; stage and flush only when their items hold DMA memory
+    // SEAM-01 OD-WS-07: (§3.12) publication always runs fail-stop; stage and flush only when their items hold DMA memory
     let open_publish = Some(cfg.fail_stop);
     let open_stages = cfg.fail_stop_stages.then_some(cfg.fail_stop);
     let flush = move |batch| {
