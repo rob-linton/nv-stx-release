@@ -24,6 +24,12 @@ use crate::lb_adapter::{
     PolicyStateStore, ServiceAssignments,
 };
 use crate::token_seal::{RingKey, RingKeyState, TokenRootRing};
+
+/// The one door through [`GuardStandIns`]' seal, for CP-019's own out-of-crate test targets only (the `tikv-pd-fit`
+/// scenarios, compiled into the example and `tests/tikv_authority.rs`). It exists only where this module does
+/// (`cfg(test)` or the sealed `test-doubles` feature), so no product or bed build can name it (SEAM-01 INV-WS-40).
+// SEAM-03 INV-MD-61 OD-MD-29: stand-in guard values come only from CP-019 or a test-doubles build
+pub use crate::lb_adapter::seal::Sealed as GuardStandInsSeal;
 use aws_lc_rs::rand::SystemRandom;
 use core::num::NonZeroU64;
 use core::sync::atomic::{AtomicUsize, Ordering};
@@ -326,6 +332,8 @@ impl SecretOpener for &LbAdapterFixture {
         self.opener.open(scope, credential_id, sealed)
     }
 }
+
+impl crate::lb_adapter::seal::Sealed for &LbAdapterFixture {}
 
 impl GuardStandIns for &LbAdapterFixture {
     fn principal_mirror(

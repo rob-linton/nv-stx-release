@@ -113,11 +113,66 @@ pub trait PolicyStateStore: Send + Sync {
     fn snapshot(&self) -> impl Future<Output = Result<Self::Snapshot, MdError>> + Send;
 }
 
+/// The seal of [`GuardStandIns`] (lane nv-stx's #618 owner follow-up 1). The module is not `pub`, so no crate outside
+/// CP-019 can name `Sealed`, and so none can implement `GuardStandIns`. The one door is
+/// `test_doubles::GuardStandInsSeal`, which exists only in `cfg(test)` and `test-doubles` builds, for CP-019's own
+/// out-of-crate test targets (the `tikv-pd-fit` scenarios); `test-doubles` is sealed by SEAM-01 `[mint.dev-only]` and
+/// refused by `xtask dist`.
+// SEAM-03 INV-MD-61 OD-MD-29: only CP-019 (and test-doubles builds) may serve stand-in guard values
+pub(crate) mod seal {
+    /// Implemented only inside CP-019, beside each `GuardStandIns` implementation.
+    pub trait Sealed {}
+}
+
 /// Guard generations that have no MD record or body yet (SEAM-03 §3.16 skeleton item (d)). Since 0.21 the `0x08`
 /// credential generation is read from the record itself and is no longer a stand-in.
+///
+/// **Sealed.** Only CP-019 implements it: [`NoStandIns`] (every product build), `bed_source::BedConfigSource`
+/// (`bed-config-source`) and the `test_doubles` fixture. A crate outside CP-019 cannot, because the supertrait's module
+/// is private. In a `test-doubles` build, CP-019's own test targets go through `test_doubles::GuardStandInsSeal`. This
+/// door, compiled only with that feature:
+#[cfg_attr(not(feature = "test-doubles"), doc = "```compile_fail")]
+#[cfg_attr(feature = "test-doubles", doc = "```")]
+/// use core::num::NonZeroU64;
+/// use nv_stx_cp_019_tikv_metadata::lb_adapter::{GuardStandIns, NamespaceAuthorityStandIn};
+/// use nv_stx_cp_019_tikv_metadata::test_doubles::GuardStandInsSeal;
+/// use nv_stx_types::NamespaceScope;
+/// use nv_stx_types::id::PrincipalId;
+/// struct Outside;
+/// impl GuardStandInsSeal for Outside {}
+/// impl GuardStandIns for Outside {
+///     fn principal_mirror(&self, _: &NamespaceScope, _: &PrincipalId) -> Option<NonZeroU64> { None }
+///     fn tenant_mirror(&self, _: &NamespaceScope) -> Option<NonZeroU64> { None }
+///     fn namespace_owner(&self, _: &NamespaceScope) -> Option<PrincipalId> { None }
+///     fn namespace_authority(&self, _: &NamespaceScope) -> Option<NamespaceAuthorityStandIn> { None }
+/// }
+/// ```
+///
+/// In every build, an outside type without the seal is refused:
+///
+/// ```compile_fail
+/// use core::num::NonZeroU64;
+/// use nv_stx_cp_019_tikv_metadata::lb_adapter::{GuardStandIns, NamespaceAuthorityStandIn};
+/// use nv_stx_types::NamespaceScope;
+/// use nv_stx_types::id::PrincipalId;
+/// struct Outside;
+/// impl GuardStandIns for Outside {
+///     fn principal_mirror(&self, _: &NamespaceScope, _: &PrincipalId) -> Option<NonZeroU64> { None }
+///     fn tenant_mirror(&self, _: &NamespaceScope) -> Option<NonZeroU64> { None }
+///     fn namespace_owner(&self, _: &NamespaceScope) -> Option<PrincipalId> { None }
+///     fn namespace_authority(&self, _: &NamespaceScope) -> Option<NamespaceAuthorityStandIn> { None }
+/// }
+/// ```
+///
+/// and so is naming the seal's private path:
+///
+/// ```compile_fail
+/// struct Outside;
+/// impl nv_stx_cp_019_tikv_metadata::lb_adapter::seal::Sealed for Outside {}
+/// ```
 // SEAM-03 INV-MD-61 OD-MD-29: a skeleton port; implemented by the sealed test-doubles fixture and the bed-only source
 // until the owners' records land (the OD-MD-24 principal and tenant mirrors, SEAM-14 TenantRecord.root_principal)
-pub trait GuardStandIns: Send + Sync {
+pub trait GuardStandIns: seal::Sealed + Send + Sync {
     /// The namespace mirror of a principal's state generation.
     fn principal_mirror(
         &self,
@@ -179,6 +234,8 @@ impl NamespaceAuthorityStandIn {
 /// absent, which the answer check refuses.
 #[derive(Clone, Copy, Debug, Default)]
 pub struct NoStandIns;
+
+impl seal::Sealed for NoStandIns {}
 
 // SEAM-03 INV-MD-61 OD-MD-36: a release build never serves a stand-in; every value here is "not held"
 impl GuardStandIns for NoStandIns {

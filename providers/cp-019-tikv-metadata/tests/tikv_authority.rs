@@ -3,8 +3,9 @@
 //! builder, not a card and not the D35 bed; SEAM-01 §3.22).
 //!
 //! `tikv_authority_on_pinned_tikv_pd` is `#[ignore]`: it downloads about 490 MB and starts PD and TiKV, so it runs only
-//! on request (XO GO, 3 November 2026): `remote-cargo -- cargo test -p nv-stx-cp-019-tikv-metadata --test
-//! tikv_authority -- --ignored --nocapture`.
+//! on request (XO GO, 3 November 2026): `remote-cargo -- cargo test -p nv-stx-cp-019-tikv-metadata --all-features
+//! --test tikv_authority -- --ignored --nocapture`. The target requires the `test-doubles` feature (S9-S11 stand in
+//! guard values through the sealed `GuardStandIns` door, SEAM-03 OD-MD-29); `--all-features` also builds S10.
 //! - **Artifacts.** Both tarballs come from the TiUP mirror. Each is checked against its pinned length and sha256
 //!   (`verify::PINS`, `tikv-pd-METHOD.md` §1.1), and each extracted binary against its sha256 recorded in METHOD.md and
 //!   its ELF facts. Any mismatch fails before anything executes.
@@ -453,7 +454,7 @@ fn tikv_authority_on_pinned_tikv_pd() {
     let data_removed = run.remove();
     let healthy = post_start.is_ok() && pre_stop.is_ok();
     let (v, reason) = scenarios::verdict(&results, healthy);
-    let cases: serde_json::Map<String, serde_json::Value> = results
+    let mut cases: serde_json::Map<String, serde_json::Value> = results
         .iter()
         .map(|(n, r)| {
             let s = r
@@ -462,6 +463,13 @@ fn tikv_authority_on_pinned_tikv_pd() {
             ((*n).to_owned(), serde_json::Value::String(s))
         })
         .collect();
+    // empty here (this target requires test-doubles); kept so the writer never drops a scenario silently
+    for n in scenarios::not_built() {
+        cases.insert(
+            (*n).to_owned(),
+            serde_json::Value::String(scenarios::NOT_BUILT_REASON.to_owned()),
+        );
+    }
     let evidence = serde_json::json!({
         "tool": "tests/tikv_authority.rs", "verdict": v, "reason": reason,
         "harness": if healthy { "healthy" } else { "unhealthy" },
@@ -471,7 +479,7 @@ fn tikv_authority_on_pinned_tikv_pd() {
         "client": {"identity": "storage/q/cp-019 (run-scoped meta CA)", "tls": "mTLS, aws-lc-rs"},
         "probe": {"pre": "unhealthy", "post_start": post_start.err().unwrap_or_else(|| "healthy".into()),
                   "pre_stop": pre_stop.err().unwrap_or_else(|| "healthy".into())},
-        "scenarios": cases, "nofile_soft": nofile,
+        "scenarios": cases, "not_built": scenarios::not_built(), "nofile_soft": nofile,
         "pd_ready_s": pd_ready_s, "tikv_up_after_pd_s": tikv_up_s, "started_s": started_s,
         "scenarios_s": scenarios_s, "stopped": stopped, "data_removed": data_removed,
         "logs_on_failure": failed_logs,

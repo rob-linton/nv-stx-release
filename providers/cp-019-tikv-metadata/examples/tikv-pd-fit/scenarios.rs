@@ -28,37 +28,16 @@
 //!   plan and a kind-8 token that opens (PRESERVE); B's endpoint, with its own context, gets for A's key exactly the
 //!   answer it gets for a key that exists nowhere (DENY). S11 writes both namespaces' stripes itself.
 
-use core::num::{NonZeroU16, NonZeroU64};
 use std::time::{Duration, Instant};
 
 use nv_stx_cp_019_tikv_metadata::authority::TikvAuthority;
-use nv_stx_cp_019_tikv_metadata::lb_adapter::{
-    AdapterPorts, EndpointDirectory, GuardStandIns, LbAdapter, NamespaceAuthorityStandIn,
-    PolicyStateStore, ServiceAssignments,
-};
 use nv_stx_errors::{Deadline, ErrorCode, err, md};
-use nv_stx_metadata::authority::S3CredentialKey;
-use nv_stx_metadata::authority::{
-    BucketNameKey, BucketPolicyDocumentKey, BucketRecordKey, NamespaceKey, PolicyStripeKey,
-    S3CredentialByIdKey, StripeScope,
-};
 use nv_stx_metadata::authority::{
     CommitOutcome, GuardedTxn, ManifestPageKey, MdError, MetadataAuthority, MetadataScope,
     ObjectHeadKey, ObjectSelector, ObjectVersionKey, Record, RecordDirectoryKey, RecordKey,
     TestScopeParts, TxnOptions, Versioned,
 };
 use nv_stx_metadata::families::validate_key;
-use nv_stx_metadata::lb_adapter::wire::{decode_policy_state_answer, encode_read_policy_state};
-use nv_stx_metadata::lb_adapter::{BucketPolicyState, GuardRead, ReadPolicyState};
-use nv_stx_metadata::lb_adapter::{NamespaceAuthorityView, ReadAudit};
-use nv_stx_metadata::records::credential::{
-    CredentialKind as StoredKind, CredentialState as StoredState, S3CredentialBody,
-    SealedSecret as StoredSealed,
-};
-use nv_stx_metadata::records::policy_state::{
-    BucketNameEntry, BucketRecord, BucketState, PolicyDocument, S3CredentialById, Versioning,
-};
-use nv_stx_metadata::records::publication::PolicyStripe;
 use nv_stx_metadata::records::publication::{
     EntryKind, HeadSummary, ManifestRootRef, ObjectHead, ObjectVersion, PublicationMarker,
 };
@@ -68,11 +47,7 @@ use nv_stx_metadata::records::record_directory::{
 };
 use nv_stx_metadata::value::{ValueHeader, ValueProtection, encode_value};
 use nv_stx_types::PublicVersionSelector;
-use nv_stx_types::generation::{BucketGeneration, EndpointGeneration, PipelineGeneration};
 use nv_stx_types::generation::{CredentialGeneration, NamespaceEpoch, PolicyGeneration};
-use nv_stx_types::generation::{ProfileVersion, ProviderProfileGeneration};
-use nv_stx_types::id::NamespaceProfileId;
-use nv_stx_types::id::{BucketEncryptionProfileId, EndpointId, NodeId, SecurityDomainId};
 use nv_stx_types::id::{
     BucketId, ClusterId, CredentialId, InternalGenerationId, NamespaceId, PrincipalId, TenantId,
 };
@@ -81,13 +56,49 @@ use nv_stx_types::name::ObjectKey;
 use nv_stx_types::principal::{
     AuthorityScope, CredentialRef, PrincipalContext, PrincipalHome, PrincipalKind,
 };
-use nv_stx_types::profile::Selection;
-use nv_stx_types::profile::TrustClass;
-use nv_stx_types::{
-    BucketContext, BucketEncryptionSummary, Cbe, EncryptionSummary, NamespaceScope, PolicyGuardKey,
-    ServiceInstanceRef, ServiceRole,
-};
 use tikv_client::{CheckLevel, TransactionClient, TransactionOptions};
+
+// The LB adapter scenarios S9, S10 and S11 serve stand-in guard values through `GuardStandIns`, which is sealed to
+// CP-019; their stand-ins go through the `test_doubles::GuardStandInsSeal` door, so they exist only in a
+// `test-doubles` build (builder-only real-TiKV evidence; `not_built` names them otherwise).
+// SEAM-03 INV-MD-61 OD-MD-29: stand-in guard values come only from CP-019 or a test-doubles build
+#[cfg(feature = "test-doubles")]
+use {
+    core::num::{NonZeroU16, NonZeroU64},
+    nv_stx_cp_019_tikv_metadata::lb_adapter::{
+        AdapterPorts, EndpointDirectory, GuardStandIns, LbAdapter, NamespaceAuthorityStandIn,
+        PolicyStateStore, ServiceAssignments,
+    },
+    nv_stx_cp_019_tikv_metadata::test_doubles::GuardStandInsSeal,
+    nv_stx_metadata::authority::{
+        BucketNameKey, BucketPolicyDocumentKey, BucketRecordKey, NamespaceKey, PolicyStripeKey,
+        S3CredentialByIdKey, S3CredentialKey, StripeScope,
+    },
+    nv_stx_metadata::lb_adapter::wire::{decode_policy_state_answer, encode_read_policy_state},
+    nv_stx_metadata::lb_adapter::{
+        BucketPolicyState, GuardRead, NamespaceAuthorityView, ReadAudit, ReadPolicyState,
+    },
+    nv_stx_metadata::records::credential::{
+        CredentialKind as StoredKind, CredentialState as StoredState, S3CredentialBody,
+        SealedSecret as StoredSealed,
+    },
+    nv_stx_metadata::records::policy_state::{
+        BucketNameEntry, BucketRecord, BucketState, PolicyDocument, S3CredentialById, Versioning,
+    },
+    nv_stx_metadata::records::publication::PolicyStripe,
+    nv_stx_types::generation::{
+        BucketGeneration, EndpointGeneration, PipelineGeneration, ProfileVersion,
+        ProviderProfileGeneration,
+    },
+    nv_stx_types::id::{
+        BucketEncryptionProfileId, EndpointId, NamespaceProfileId, NodeId, SecurityDomainId,
+    },
+    nv_stx_types::profile::{Selection, TrustClass},
+    nv_stx_types::{
+        BucketContext, BucketEncryptionSummary, Cbe, EncryptionSummary, NamespaceScope,
+        PolicyGuardKey, ServiceInstanceRef, ServiceRole,
+    },
+};
 
 /// One scenario's result: `Ok` when every assertion held, else what differed.
 pub(crate) type Outcome = (&'static str, Result<(), String>);
@@ -687,20 +698,49 @@ pub(crate) async fn run(auth: &TikvAuthority, raw: &TransactionClient) -> Vec<Ou
     }
     .await;
     out.push(("s7_inline_page_and_directory", s7));
+    // S9-S11 exist only in a test-doubles build; otherwise `not_built` names them and nothing is pushed
+    #[cfg(feature = "test-doubles")]
     out.push((
         "s9_read_policy_state",
         s9_read_policy_state(auth, raw).await,
     ));
-    #[cfg(feature = "bed-config-source")]
+    #[cfg(all(feature = "bed-config-source", feature = "test-doubles"))]
     out.push((
         "s10_bed_seed_lookup_credential",
         s10_bed_seed_lookup_credential(auth, raw).await,
     ));
+    #[cfg(feature = "test-doubles")]
     out.push((
         "s11_resolve_read",
         s11_resolve_read(auth, raw, &a, bucket).await,
     ));
     out
+}
+
+/// Why a scenario of this build's run plan was not built (empty in a `test-doubles` build).
+pub(crate) const NOT_BUILT_REASON: &str =
+    "not-built: needs CP-019 test-doubles (the sealed GuardStandIns door)";
+
+/// The run plan's scenarios this build does not contain: the LB adapter scenarios need the `test-doubles` door through
+/// `GuardStandIns`' seal, which no bed or card binary carries (`xtask dist` refuses the feature). A writer lists them
+/// as `not-built`, never as `pass` or `fail`, and never drops them silently.
+pub(crate) fn not_built() -> &'static [&'static str] {
+    #[cfg(feature = "test-doubles")]
+    {
+        &[]
+    }
+    #[cfg(all(not(feature = "test-doubles"), feature = "bed-config-source"))]
+    {
+        &[
+            "s9_read_policy_state",
+            "s10_bed_seed_lookup_credential",
+            "s11_resolve_read",
+        ]
+    }
+    #[cfg(all(not(feature = "test-doubles"), not(feature = "bed-config-source")))]
+    {
+        &["s9_read_policy_state", "s11_resolve_read"]
+    }
 }
 
 /// S11 (SEAM-03 0.22, D12 part 4b): the LB adapter's `ResolveRead` over a real TiKV snapshot. One publication
@@ -712,6 +752,7 @@ pub(crate) async fn run(auth: &TikvAuthority, raw: &TransactionClient) -> Vec<Ou
 ///   asking for the same bucket and key gets the concealed `ERR_CONCEALED_NOT_FOUND`, the very answer B gets for a key
 ///   that exists nowhere; B's request at A's policy generation is `AUZ_POLICY_CHANGED`, so B's answer was read against
 ///   B's own stripes.
+#[cfg(feature = "test-doubles")]
 async fn s11_resolve_read(
     auth: &TikvAuthority,
     raw: &TransactionClient,
@@ -1024,7 +1065,7 @@ async fn s11_resolve_read(
 ///   `ReadPolicyState` answers the credential's stored generation;
 /// - DENY: a second seed of the same access key writes nothing (insert-if-absent); the same key at namespace B's
 ///   endpoint is unknown, with the answer of a key that exists nowhere.
-#[cfg(feature = "bed-config-source")]
+#[cfg(all(feature = "bed-config-source", feature = "test-doubles"))]
 async fn s10_bed_seed_lookup_credential(
     auth: &TikvAuthority,
     raw: &TransactionClient,
@@ -1187,6 +1228,7 @@ async fn s10_bed_seed_lookup_credential(
 
 // --- S9 (SEAM-03 0.17, D12 part 3b): the LB adapter's ReadPolicyState over a real TiKV snapshot ------------------------
 
+#[cfg(feature = "test-doubles")]
 fn ns_scope(tenant: u8, namespace: u8) -> Result<NamespaceScope, String> {
     Ok(NamespaceScope {
         tenant: ids(TenantId::from_bytes([tenant; 16]), "tenant")?,
@@ -1195,6 +1237,7 @@ fn ns_scope(tenant: u8, namespace: u8) -> Result<NamespaceScope, String> {
 }
 
 /// `body` encoded as a value owned by `owner` at `key`, exactly as CP-019 stores it.
+#[cfg(feature = "test-doubles")]
 fn owned_value<R: Record>(owner: &NamespaceScope, key: &[u8], body: &R) -> Result<Vec<u8>, String> {
     let header = ValueHeader {
         domain: R::DOMAIN,
@@ -1216,6 +1259,7 @@ fn owned_value<R: Record>(owner: &NamespaceScope, key: &[u8], body: &R) -> Resul
     encode_value(&kh, &header, &b).map_err(|e| format!("encode value: {e}"))
 }
 
+#[cfg(feature = "test-doubles")]
 async fn put_owned<R: Record>(
     raw: &TransactionClient,
     owner: &NamespaceScope,
@@ -1229,12 +1273,14 @@ async fn put_owned<R: Record>(
 /// Endpoint `0x45` (generation 7) is namespace A, endpoint `0x46` (generation 1) namespace B, and (SEAM-03 0.25)
 /// endpoint `0x47` (generation 1) the run's own namespace C, if any; LB node `0x4C` is assigned to all. Scenario-local
 /// implementations of the CP-019 ports: no fixture is involved.
+#[cfg(feature = "test-doubles")]
 struct S9Endpoints {
     a: NamespaceScope,
     b: NamespaceScope,
     c: Option<NamespaceScope>,
 }
 
+#[cfg(feature = "test-doubles")]
 impl EndpointDirectory for S9Endpoints {
     fn namespace_of(&self, e: &EndpointId, g: EndpointGeneration) -> Option<NamespaceScope> {
         match (e.as_bytes()[0], g.get()) {
@@ -1246,8 +1292,10 @@ impl EndpointDirectory for S9Endpoints {
     }
 }
 
+#[cfg(feature = "test-doubles")]
 struct S9Assigned;
 
+#[cfg(feature = "test-doubles")]
 impl ServiceAssignments for S9Assigned {
     fn is_assigned(&self, p: &ServiceInstanceRef, _: &NamespaceScope) -> bool {
         p.node.as_bytes()[0] == 0x4C
@@ -1256,13 +1304,16 @@ impl ServiceAssignments for S9Assigned {
 
 /// The guard generations with no MD record yet (OD-MD-29): the run's credential at 3, principal `0x0F` at 9, the
 /// tenant mirror at 2, all in namespace A only.
+#[cfg(feature = "test-doubles")]
 struct S9StandIns {
     a: NamespaceScope,
 }
 
 /// The run's `TikvAuthority` borrowed as the adapter's store port.
+#[cfg(feature = "test-doubles")]
 struct S9Store<'a>(&'a TikvAuthority);
 
+#[cfg(feature = "test-doubles")]
 impl PolicyStateStore for S9Store<'_> {
     type Snapshot = <TikvAuthority as PolicyStateStore>::Snapshot;
     async fn snapshot(&self) -> Result<Self::Snapshot, MdError> {
@@ -1271,6 +1322,7 @@ impl PolicyStateStore for S9Store<'_> {
 }
 
 /// A record-form access key ID (`NX` + 18 RFC 4648 base32, SEAM-03 §3.6.11 R17) unique to this run.
+#[cfg(feature = "test-doubles")]
 fn record_akid(b: [u8; 16]) -> Vec<u8> {
     const B32: &[u8; 32] = b"ABCDEFGHIJKLMNOPQRSTUVWXYZ234567";
     let mut out = b"NX".to_vec();
@@ -1278,6 +1330,11 @@ fn record_akid(b: [u8; 16]) -> Vec<u8> {
     out
 }
 
+// the one out-of-crate implementer, through the test-doubles door (SEAM-03 INV-MD-61 OD-MD-29)
+#[cfg(feature = "test-doubles")]
+impl GuardStandInsSeal for S9StandIns {}
+
+#[cfg(feature = "test-doubles")]
 impl GuardStandIns for S9StandIns {
     fn principal_mirror(&self, s: &NamespaceScope, p: &PrincipalId) -> Option<NonZeroU64> {
         (*s == self.a && p.as_bytes() == &[0x0F; 16]).then_some(NonZeroU64::MIN.saturating_add(8))
@@ -1300,6 +1357,7 @@ impl GuardStandIns for S9StandIns {
 
 /// S9's namespace-authority stand-in for `s`: profile ID = the namespace ID bytes, version 2, trusted infrastructure,
 /// epoch 3, storage format 1, the explicit none selection, read audit not required, storage profile generation 5.
+#[cfg(feature = "test-doubles")]
 fn s9_stand_in(s: &NamespaceScope) -> Option<NamespaceAuthorityStandIn> {
     Some(NamespaceAuthorityStandIn {
         profile_id: NamespaceProfileId::from_bytes(*s.namespace.as_bytes()).ok()?,
@@ -1314,6 +1372,7 @@ fn s9_stand_in(s: &NamespaceScope) -> Option<NamespaceAuthorityStandIn> {
 }
 
 /// The view S9 expects for `s` at policy generation `pg` (the stand-in plus stripe 0 as written).
+#[cfg(feature = "test-doubles")]
 fn s9_view(s: &NamespaceScope, pg: u64) -> Result<NamespaceAuthorityView, String> {
     Ok(s9_stand_in(s)
         .ok_or("stand-in")?
@@ -1325,6 +1384,7 @@ fn s9_view(s: &NamespaceScope, pg: u64) -> Result<NamespaceAuthorityView, String
 /// - PRESERVE: A's endpoint gets every guard and the bucket with its policy document, exactly;
 /// - DENY: B's endpoint asking for the same name gets the concealed `(None, None)`, and B asking for A's bucket guard
 ///   gets the concealed refusal `MD_GUARD_KEY_UNKNOWN`, so nothing of A crosses to B.
+#[cfg(feature = "test-doubles")]
 async fn s9_read_policy_state(auth: &TikvAuthority, raw: &TransactionClient) -> Result<(), String> {
     let (a, b) = (ns_scope(1, 2)?, ns_scope(1, 3)?);
     let bucket = ids(BucketId::from_bytes(run_bytes(0xB9)?), "bucket")?;

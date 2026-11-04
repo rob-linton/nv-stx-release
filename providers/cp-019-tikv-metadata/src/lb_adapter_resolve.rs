@@ -216,7 +216,7 @@ where
         let stripe0 = NonZeroU64::new(ns0.policy_generation).ok_or_else(malformed)?;
         for (k, g) in req.ctx.guards.pairs() {
             match read_guard(snap, scope, k, &self.ports.guards, stripe0).await {
-                // SEAM-03 INV-MD-16 OD-MD-30: a stored NsPolicy stripe that disagrees with stripe 0 is malformed
+                // SEAM-03 INV-MD-16 OD-MD-36: a stored NsPolicy stripe that disagrees with stripe 0 is malformed
                 // state, never a policy change; ReadPolicyState refuses the same store (0.25)
                 Ok(GuardRead::Present(now_g))
                     if matches!(k, PolicyGuardKey::NsPolicy { .. }) && now_g != stripe0 =>
