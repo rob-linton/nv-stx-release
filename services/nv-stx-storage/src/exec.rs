@@ -478,6 +478,7 @@ pub(crate) fn admit(
     received_at: Instant,
 ) -> Result<Admission, Refused> {
     // 0: no authority, no admission; refused before anything is decoded (SEAM-08 §6.1 status 12: fail closed)
+    // SEAM-14 INV-AUZ-48: nothing stands in for a missing authority; with none, every Dispatch is refused
     let Some(source) = s.authority.clone() else {
         return Err(refused(
             AdmitCheck::Authority,
@@ -508,7 +509,7 @@ pub(crate) fn admit(
     else {
         return Err(structure());
     };
-    // a: SEAM-08 INV-RPC-24, the route names this worker at its current generation
+    // SEAM-08 INV-RPC-24: (a) the route names this worker at its current generation
     let chosen = d
         .route
         .as_ref()
@@ -519,7 +520,7 @@ pub(crate) fn admit(
     {
         return Err(stale(AdmitCheck::Route));
     }
-    // c: SEAM-08 INV-RPC-24, the pinned namespace epoch is current (validate_dispatch tied pins to the envelope)
+    // SEAM-08 INV-RPC-24: (c) the pinned namespace epoch is current (validate_dispatch tied pins to the envelope)
     let pins = d.pins.as_ref().ok_or_else(structure)?;
     let Some(live) = source.namespace(&scope) else {
         return Err(concealed(AdmitCheck::Epoch));
@@ -582,7 +583,7 @@ pub(crate) fn admit(
     if cap.header().capability_id.as_bytes().as_slice() != d.capability_id.as_slice() {
         return Err(capability_invalid(AdmitCheck::Capability));
     }
-    // d: SEAM-02 INV-DM-09, a claim is re-validated and a fresh context minted, never converted
+    // SEAM-02 INV-DM-09: (d) a claim is re-validated and a fresh context minted, never converted
     let budget = RemainingBudget::from_millis(env.budget_ms).ok_or_else(structure)?;
     let live_authority: &dyn LiveAuthority = &*source;
     let ctx = authority::revalidate(
