@@ -70,7 +70,8 @@ CONTEXTS = [
     ("store-value", ctx(0x0401, A, bytes([0x15, 0]), SKH, u16(0x2205), u16(1)), 60),
     # BackupSectionContext: authority_id, backup_id, section_kind u16, tenant_id, namespace_id, recovery_generation u64.
     ("backup-section", ctx(0x0501, A, BKID, u16(2), T, N, u64(3)), 80),
-    # TpmBundleContext: authority_id, member_id, node_id, recovery_generation u64, sek_generation u32.
+    # SealedBundleContext (0x0601; Rust name neutral since SEAM-22 0.14, the case label and bytes unchanged):
+    # authority_id, member_id, node_id, recovery_generation u64, sek_generation u32.
     ("tpm-bundle", ctx(0x0601, A, MEMB, NODE, u64(3), u32(5)), 66),
 ]
 

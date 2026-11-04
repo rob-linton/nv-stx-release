@@ -23,6 +23,9 @@
 //!   not register yet. They are refused with `ERR_FEATURE_DISABLED` (SEAM-20 OD-ERR-11), never accepted silently.
 //! - `resolve` reads the head, then the version, for `Current` and `Null`. `Id(VersionToken)` needs SEAM-02's
 //!   token-to-generation rule and is refused with `ERR_FEATURE_DISABLED`.
+//! - `read_snapshot` (SEAM-03 0.24 §3.7b) opens one read-only TiKV snapshot at the caller's timestamp or one fresh
+//!   TSO, through the same `snapshot_at` the LB adapter's `PolicyStateStore` uses; `crate::read_snapshot` decodes and
+//!   owner-checks every value it reads.
 //!
 //! Runtime: tikv-client needs a tokio runtime context, so poll these futures inside one (nv-stx-storage runs tokio).
 //! The deadline is checked at `begin` only (not in `resolve`); per-operation deadlines and the 30 s lifetime come with
@@ -559,14 +562,45 @@ impl PolicyStateStore for TikvAuthority {
     type Snapshot = TikvPolicySnapshot;
     async fn snapshot(&self) -> Result<TikvPolicySnapshot, MdError> {
         // SEAM-03 INV-MD-34 OD-MD-30: one snapshot at one timestamp; a Snapshot has no write, lock or commit API
-        let ts = self
-            .client
-            .current_timestamp()
-            .await
-            .map_err(|e| map_client_error(&e, None))?;
-        Ok(TikvPolicySnapshot {
-            snap: self.client.snapshot(ts, Self::txn_options()),
-        })
+        Ok(self.snapshot_at(None).await?.1)
+    }
+}
+
+impl crate::read_snapshot::SnapshotSource for TikvAuthority {
+    type Raw = TikvPolicySnapshot;
+    async fn raw_snapshot(&self, at: Option<u64>) -> Result<(u64, TikvPolicySnapshot), MdError> {
+        self.snapshot_at(at).await
+    }
+}
+
+impl TikvAuthority {
+    /// One raw read-only snapshot, shared by the LB adapter's `PolicyStateStore` and §3.7b `read_snapshot` (SEAM-03
+    /// 0.24): at `at`, or at one fresh TSO for `None`; returns the timestamp it reads at.
+    async fn snapshot_at(&self, at: Option<u64>) -> Result<(u64, TikvPolicySnapshot), MdError> {
+        // SEAM-03 INV-MD-62: exactly one timestamp per snapshot: the caller's, or one TSO taken here
+        let ts = match at {
+            Some(v) => tikv_client::Timestamp::from_version(v),
+            None => self
+                .client
+                .current_timestamp()
+                .await
+                .map_err(|e| map_client_error(&e, None))?,
+        };
+        let version = ts.version();
+        Ok((
+            version,
+            TikvPolicySnapshot {
+                snap: self.client.snapshot(ts, Self::snapshot_options()),
+            },
+        ))
+    }
+
+    fn snapshot_options() -> TransactionOptions {
+        // SEAM-03 INV-MD-62: a read snapshot is optimistic and read-only (no lock is ever taken); a dropped one is
+        // logged, never a panic in the storage process
+        TransactionOptions::new_optimistic()
+            .read_only()
+            .drop_check(CheckLevel::Warn)
     }
 }
 
@@ -603,6 +637,16 @@ pub struct TikvTxn<'a> {
 
 impl MetadataAuthority for TikvAuthority {
     type Txn<'a> = TikvTxn<'a>;
+    type Snapshot<'a> = crate::read_snapshot::ScopedSnapshot<TikvPolicySnapshot>;
+
+    async fn read_snapshot(
+        &self,
+        scope: &MetadataScope,
+        at: Option<nv_stx_metadata::authority::ReadTs>,
+    ) -> Result<crate::read_snapshot::ScopedSnapshot<TikvPolicySnapshot>, MdError> {
+        // SEAM-03 INV-MD-62: §3.7b, one read-only snapshot at one timestamp under the caller's scope
+        crate::read_snapshot::open(self, scope, at).await
+    }
 
     async fn begin(&self, scope: &MetadataScope, opts: TxnOptions) -> Result<TikvTxn<'_>, MdError> {
         opts.check()?;
@@ -678,6 +722,7 @@ impl MetadataAuthority for TikvAuthority {
             version_seq: v.version_seq,
             public_version,
             kind,
+            payload_sha256: v.payload_digest(),
             manifest_root: v.manifest_root,
             logical_length: matches!(kind, VersionKind::Object).then_some(v.logical_length),
             owner_tenant: t,

@@ -1,5 +1,5 @@
 x-nv-stx-seam = "SEAM-03"
-x-nv-stx-seam-version = "0.23"
+x-nv-stx-seam-version = "0.25"
 
 # SEAM-03 metadata-store codes, domain 0x03 (SEAM-20 §3.4 fragment format; OD-ERR-02 (a)).
 # Meanings and table order: SEAM-03 §6 (ordinals 1-21 in that order; 21 since SEAM-03 0.17). Kind, retry and effect: SEAM-20 §3.6 MD table

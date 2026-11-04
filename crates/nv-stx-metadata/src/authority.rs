@@ -998,15 +998,41 @@ pub struct VersionRecordView {
     pub kind: VersionKind,
     pub manifest_root: Option<ManifestRootRef>,
     pub logical_length: Option<u64>,
+    /// ObjectVersion `payload_sha256` (§3.6.11 R19, 0.24): the recorded whole-object SHA-256, `None` when the version
+    /// records none. The reader checks it on whole-object GETs only (SEAM-05).
+    pub payload_sha256: Option<[u8; 32]>,
     pub owner_tenant: TenantId,
     pub owner_namespace: NamespaceId,
 }
 
-/// §3.7 `MetadataAuthority`, the §3.7a subset: begin a guarded transaction, resolve a version.
+/// §3.7 `MetadataAuthority`, the §3.7a subset: begin a guarded transaction, resolve a version; and (§3.7b, 0.24) open
+/// the read-only snapshot of one read.
 pub trait MetadataAuthority: Send + Sync + 'static {
     type Txn<'a>: GuardedTxn + Send + 'a
     where
         Self: 'a;
+    /// §3.7b: the read-only snapshot type.
+    type Snapshot<'a>: ReadSnapshot + Send + 'a
+    where
+        Self: 'a;
+
+    /// Opens a read-only snapshot under `scope` at one timestamp (§3.7b): a fresh one for `at = None` (one TSO), or
+    /// the timestamp of `at = Some(ReadTs)` with no TSO taken. Every implementor builds the snapshot's scope with
+    /// [`snapshot_scope`] first (and keeps that scope), builds every key with [`snapshot_key`] and decodes every value
+    /// with the §3.5 checks before use.
+    ///
+    /// `at` is a [`ReadTs`], which only [`ReadSnapshot::read_ts`] mints: a pinned timestamp is always one an earlier
+    /// snapshot read at, never a number from client data. It carries that snapshot's hold bound, so a pinned snapshot
+    /// is held no longer than the first one could be ([`MAX_SNAPSHOT_HOLD`], below the GC `min_mvcc_history`).
+    ///
+    /// # Errors
+    /// `MD_SCOPE_VIOLATION` for a non-`ObjectIo` scope, `MD_DEADLINE` past the scope's deadline, `MD_SNAPSHOT_TOO_OLD`
+    /// for an `at` past its hold bound (all before the store is asked), or the store's failure class.
+    fn read_snapshot(
+        &self,
+        scope: &MetadataScope,
+        at: Option<ReadTs>,
+    ) -> impl Future<Output = Result<Self::Snapshot<'_>, MdError>> + Send;
 
     /// Begins a transaction under `scope` (one scope per transaction, INV-MD-04).
     fn begin(
@@ -1066,6 +1092,454 @@ pub trait GuardedTxn {
     fn rollback(self) -> impl Future<Output = Result<(), MdError>> + Send
     where
         Self: Sized;
+}
+
+// ---------------------------------------------------------------------------------------------------------------------
+// §3.7b read-only snapshot of one read (SEAM-03 0.24)
+// ---------------------------------------------------------------------------------------------------------------------
+
+mod sealed {
+    /// Seals [`super::SnapshotRecord`]: only this crate decides which records a read snapshot serves (§3.7b).
+    pub trait Sealed {}
+}
+
+/// §3.7b: a record a [`ReadSnapshot`] may read, sealed to the five records of a GET's read set: ObjectHead,
+/// ObjectVersion, the version release row, the inline ManifestPage and RecordDirectory. Adding one is a seam change.
+///
+/// A type outside this crate cannot become one:
+///
+/// A foreign type that is a complete `Record` (this compiles, so the `Record` bound is met)...
+///
+/// ```
+/// use nv_stx_metadata::authority::{MdError, ObjectHeadKey, Record};
+/// use nv_stx_metadata::key::DomainClass;
+/// struct Foreign;
+/// impl Record for Foreign {
+///     const DOMAIN: DomainClass = DomainClass::Namespace;
+///     const FAMILY: u8 = 0x10;
+///     const SCHEMA_ID: u16 = 0x0301;
+///     const SCHEMA_VERSION: u16 = 1;
+///     type Key = ObjectHeadKey;
+///     fn encode_body(&self, _out: &mut Vec<u8>) -> Result<(), MdError> { Ok(()) }
+///     fn decode_body(_body: &[u8], _version: u16) -> Result<Self, MdError> { Ok(Foreign) }
+/// }
+/// ```
+///
+/// ...still cannot become a `SnapshotRecord`: the only unmet bound is the private `Sealed` supertrait.
+///
+/// ```compile_fail,E0277
+/// use nv_stx_metadata::authority::{MdError, ObjectHeadKey, Record, SnapshotRecord};
+/// use nv_stx_metadata::key::DomainClass;
+/// struct Foreign;
+/// impl Record for Foreign {
+///     const DOMAIN: DomainClass = DomainClass::Namespace;
+///     const FAMILY: u8 = 0x10;
+///     const SCHEMA_ID: u16 = 0x0301;
+///     const SCHEMA_VERSION: u16 = 1;
+///     type Key = ObjectHeadKey;
+///     fn encode_body(&self, _out: &mut Vec<u8>) -> Result<(), MdError> { Ok(()) }
+///     fn decode_body(_body: &[u8], _version: u16) -> Result<Self, MdError> { Ok(Foreign) }
+/// }
+/// impl SnapshotRecord for Foreign {}
+/// ```
+pub trait SnapshotRecord: Record + sealed::Sealed {}
+
+macro_rules! snapshot_record {
+    ($($r:ty),* $(,)?) => {$(
+        impl sealed::Sealed for $r {}
+        impl SnapshotRecord for $r {}
+    )*};
+}
+
+snapshot_record!(
+    ObjectHead,
+    ObjectVersion,
+    VersionReleaseRow,
+    ManifestPageBody,
+    RecordDirectoryEntry,
+);
+
+/// §3.7b: the key bytes of `k` under `scope`, for a read snapshot. Every implementor of [`ReadSnapshot::get`] builds its
+/// key here, so the store is never asked for a key outside the snapshot's own scope.
+///
+/// It also rechecks the snapshot's deadline at `now`, so every read (and so every `resolve`) of a snapshot held past
+/// its bound fails closed with no store read.
+///
+/// # Errors
+/// `MD_DEADLINE` (before any read) when `scope`'s deadline has passed at `now`; the key codec's errors; or
+/// `MD_SCOPE_VIOLATION` (before any read) for a key whose header is not the scope's domain, tenant and namespace, or
+/// whose family is not `R`'s.
+pub fn snapshot_key<R: SnapshotRecord>(
+    scope: &MetadataScope,
+    k: &R::Key,
+    now: std::time::Instant,
+) -> Result<Vec<u8>, MdError> {
+    // SEAM-03 INV-MD-62: a snapshot is read only within its hold bound; past it, no store read
+    if scope.deadline.expired(now) {
+        return Err(NvStxError::builder(md::MD_DEADLINE).build());
+    }
+    let key = k.encode(scope)?;
+    let (h, _) = crate::key::read_header(&key)?;
+    // SEAM-03 INV-MD-62: a snapshot reads only keys of its own scope and of the record's family, refused before a read
+    let in_scope = R::DOMAIN == scope.domain
+        && h.domain == scope.domain
+        && h.family == R::FAMILY
+        && h.tenant == Some(*scope.tenant.as_bytes())
+        && h.namespace == Some(*scope.namespace.as_bytes());
+    if !in_scope {
+        return Err(NvStxError::builder(md::MD_SCOPE_VIOLATION).build());
+    }
+    Ok(key)
+}
+
+/// §3.7b: the longest a read snapshot (and every snapshot pinned to its timestamp) is held, from the moment the first
+/// one opens. Below the GC coordinator's default `min_mvcc_history` (10 min, §3.23), so a holder bounded by it never
+/// reads at a timestamp the SafePoint can pass (`SafePoint <= ts(now - min_mvcc_history)`, §3.14). A longer reader
+/// needs a §3.14 snapshot lease.
+// SEAM-03 INV-MD-62 OD-MD-35: the deadline bound stands in for the SafePoint check until the GC coordinator exists
+pub const MAX_SNAPSHOT_HOLD: core::time::Duration = core::time::Duration::from_secs(300);
+
+/// §3.7b: the timestamp a read snapshot reads at, as a value another snapshot can be pinned to.
+///
+/// Opaque: it has no public constructor, no `From<u64>`, no `Default` and no serde, so a pinned timestamp is never a
+/// number from client data. Only [`ReadSnapshot::read_ts`] mints it (later, a transaction's `start_ts` or a §3.14
+/// lease may as well, each a seam change). It carries the hold bound of the snapshot that minted it, so a snapshot
+/// pinned to it is held no longer than that one ([`MAX_SNAPSHOT_HOLD`]).
+///
+/// Who mints (§3.7b): exactly the `ReadSnapshot` implementors, which must report the store timestamp they opened
+/// at: the store (CP-019, from the TSO) and test doubles, in this crate or another (object-io's). They implement the
+/// hidden `ReadSnapshot::snapshot_version`, and the provided `read_ts` builds the `ReadTs` from it. Request code that
+/// does not implement the trait has no way from a `u64` to a `ReadTs`.
+///
+/// Rule (§3.7b): implementors of `ReadSnapshot` are CP-019's `src`, nv-stx-metadata, and test code (`tests/`,
+/// `benches/`, `examples/` and `#[cfg(test)]`) only. A SEAM-01 check-layers call-site rule refusing
+/// `impl … ReadSnapshot for` and a `snapshot_version` definition or call elsewhere follows (a SEAM-01 follow-up); until
+/// then an impl elsewhere is a review finding. Even a forged `ReadTs` cannot extend a hold: [`snapshot_scope`] clamps a
+/// pinned one to [`MAX_SNAPSHOT_HOLD`] from the open.
+///
+/// Request code cannot build one from a number:
+///
+/// ```compile_fail,E0451
+/// use core::num::NonZeroU64;
+/// use std::time::{Duration, Instant};
+/// use nv_stx_errors::Deadline;
+/// use nv_stx_metadata::authority::ReadTs;
+/// let _ = ReadTs {
+///     version: NonZeroU64::new(5).unwrap(),
+///     hold_until: Deadline::after(Instant::now(), Duration::from_secs(1)),
+/// };
+/// ```
+///
+/// ```compile_fail,E0277
+/// use nv_stx_metadata::authority::ReadTs;
+/// let _: ReadTs = 5u64.into();
+/// ```
+///
+/// Pinning another snapshot's timestamp compiles (the paired positive):
+///
+/// ```
+/// use nv_stx_metadata::authority::{MdError, MetadataAuthority, MetadataScope, ReadSnapshot};
+/// async fn pin<A: MetadataAuthority>(a: &A, scope: &MetadataScope) -> Result<(), MdError> {
+///     let first = a.read_snapshot(scope, None).await?;
+///     let _second = a.read_snapshot(scope, Some(first.read_ts())).await?;
+///     Ok(())
+/// }
+/// ```
+///
+/// An implementor in another crate (a store, or a test double such as object-io's) mints its `ReadTs` from the
+/// store timestamp it opened at, by implementing `snapshot_version` (the implementor's compiling twin):
+///
+/// ```
+/// use core::num::NonZeroU64;
+/// use nv_stx_metadata::authority::{
+///     MdError, MetadataScope, ReadSnapshot, ReadTs, SnapshotRecord, Versioned,
+/// };
+/// struct Double {
+///     scope: MetadataScope,
+///     version: NonZeroU64,
+/// }
+/// impl ReadSnapshot for Double {
+///     fn scope(&self) -> &MetadataScope {
+///         &self.scope
+///     }
+///     fn snapshot_version(&self) -> NonZeroU64 {
+///         self.version
+///     }
+///     async fn get<R: SnapshotRecord>(&mut self, _k: &R::Key) -> Result<Option<Versioned<R>>, MdError> {
+///         Ok(None)
+///     }
+/// }
+/// fn mint(d: &Double) -> ReadTs {
+///     d.read_ts()
+/// }
+/// ```
+#[derive(Clone, Copy, Debug)]
+pub struct ReadTs {
+    version: core::num::NonZeroU64,
+    hold_until: Deadline,
+}
+
+impl ReadTs {
+    /// The store timestamp, for the implementor that opens a snapshot at it (CP-019's `client.snapshot(ts, ..)`).
+    /// Reading it confers nothing; there is no way back from the number to a `ReadTs`.
+    #[doc(hidden)]
+    pub fn store_version(&self) -> u64 {
+        self.version.get()
+    }
+}
+
+/// §3.7b: the checks every [`MetadataAuthority::read_snapshot`] makes before it asks the store for anything, and the
+/// scope the snapshot keeps: `scope` with its deadline narrowed to the hold bound, the earliest of the scope's deadline,
+/// now + [`MAX_SNAPSHOT_HOLD`] and (when pinned) the bound `at` carries. [`snapshot_key`] rechecks that deadline on
+/// every read, and [`ReadSnapshot::read_ts`] passes it on to a pinned snapshot.
+///
+/// # Errors
+/// `MD_SCOPE_VIOLATION` for a scope whose purpose is not `ObjectIo`, `MD_DEADLINE` past the scope's deadline,
+/// `MD_SNAPSHOT_TOO_OLD` for an `at` past its hold bound.
+pub fn snapshot_scope(
+    scope: &MetadataScope,
+    at: Option<ReadTs>,
+    now: std::time::Instant,
+) -> Result<MetadataScope, MdError> {
+    // SEAM-03 INV-MD-62: a read snapshot serves object reads only; the deferred purposes get their own read paths
+    if scope.purpose != ScopePurpose::ObjectIo {
+        return Err(NvStxError::builder(md::MD_SCOPE_VIOLATION).build());
+    }
+    if scope.deadline.expired(now) {
+        return Err(NvStxError::builder(md::MD_DEADLINE).build());
+    }
+    // SEAM-03 INV-MD-62 OD-MD-35: a pinned timestamp is held no longer than the snapshot that read at it could be
+    let open_bound = Deadline::after(now, MAX_SNAPSHOT_HOLD);
+    let hold = match at {
+        Some(t) if t.hold_until.expired(now) => {
+            return Err(NvStxError::builder(md::MD_SNAPSHOT_TOO_OLD).build());
+        }
+        // SEAM-03 INV-MD-62 OD-MD-35: also clamped to MAX_SNAPSHOT_HOLD from this open, so no ReadTs (one a rogue
+        // ReadSnapshot impl minted included) holds a snapshot longer
+        Some(t) => t.hold_until.earliest(open_bound),
+        None => open_bound,
+    };
+    let mut kept = scope.clone();
+    kept.deadline = scope.deadline.earliest(hold);
+    Ok(kept)
+}
+
+fn concealed_not_found() -> MdError {
+    // a missing head, an empty `current` or a missing version: keys are built under the scope, so another namespace's
+    // record and one that does not exist look the same (SEAM-20 §3.9); the kernel maps it to NoSuchKey/NoSuchVersion
+    NvStxError::builder(nv_stx_errors::err::ERR_CONCEALED_NOT_FOUND).build()
+}
+
+fn value_malformed() -> MdError {
+    NvStxError::builder(md::MD_VALUE_MALFORMED).build()
+}
+
+/// The unminted view of version `v`, read under `scope` at `(bucket, key, generation)`.
+fn version_view(
+    scope: &MetadataScope,
+    bucket: BucketId,
+    key: &ObjectKey,
+    generation: InternalGenerationId,
+    v: &ObjectVersion,
+) -> Result<VersionRecordView, MdError> {
+    // SEAM-03 INV-MD-38: the body names the generation it is stored under, never another version's
+    if v.generation.as_slice() != generation.as_bytes() {
+        return Err(value_malformed());
+    }
+    let kind = match bodies::EntryKind::try_from(v.kind) {
+        Ok(bodies::EntryKind::Object) => VersionKind::Object,
+        Ok(bodies::EntryKind::DeleteMarker) => VersionKind::DeleteMarker,
+        _ => return Err(value_malformed()),
+    };
+    let public_version =
+        PublicVersionKind::try_from(v.public_version).map_err(|_| value_malformed())?;
+    Ok(VersionRecordView {
+        bucket_id: bucket,
+        key: key.clone(),
+        generation: *generation.as_bytes(),
+        version_seq: v.version_seq,
+        public_version,
+        kind,
+        manifest_root: v.manifest_root.clone(),
+        logical_length: matches!(kind, VersionKind::Object).then_some(v.logical_length),
+        payload_sha256: v.payload_digest(),
+        owner_tenant: scope.tenant,
+        owner_namespace: scope.namespace,
+    })
+}
+
+/// §3.7b: a read-only snapshot of the metadata store under one scope, at one timestamp ([`ReadSnapshot::read_ts`]).
+///
+/// It reads typed [`SnapshotRecord`] keys only, encoded under its own scope by [`snapshot_key`] (never raw bytes from
+/// the caller), and every value passes the §3.5 checks before it is returned. It takes no lock and has no write set: a
+/// write committed after `read_ts` is never visible to it, and it has no write, guard, commit or rollback method.
+/// Dropping it ends it. It is not a §3.14 snapshot lease (no protected timestamp), so it serves one short read only.
+///
+/// The read surface compiles (the paired positive of the six refusals below):
+///
+/// ```
+/// use nv_stx_metadata::authority::{ObjectHeadKey, ObjectSelector, ReadSnapshot};
+/// use nv_stx_metadata::records::publication::ObjectHead;
+/// fn reads<S: ReadSnapshot>(s: &mut S, k: &ObjectHeadKey, sel: &ObjectSelector) {
+///     let _ = s.read_ts();
+///     let _ = s.scope();
+///     let _ = s.get::<ObjectHead>(k);
+///     let _ = s.resolve(sel);
+/// }
+/// ```
+///
+/// No write, delete, guard, commit, rollback or locking read exists, each called as `GuardedTxn` would take it:
+///
+/// ```compile_fail,E0599
+/// use nv_stx_metadata::authority::{ObjectHeadKey, ReadSnapshot};
+/// use nv_stx_metadata::records::publication::ObjectHead;
+/// fn put<S: ReadSnapshot>(s: &mut S, k: &ObjectHeadKey, v: &ObjectHead) {
+///     let _ = s.put(k, v);
+/// }
+/// ```
+///
+/// ```compile_fail,E0599
+/// use nv_stx_metadata::authority::{ObjectHeadKey, ReadSnapshot};
+/// use nv_stx_metadata::records::publication::ObjectHead;
+/// fn delete<S: ReadSnapshot>(s: &mut S, k: &ObjectHeadKey) {
+///     let _ = s.delete::<ObjectHead>(k);
+/// }
+/// ```
+///
+/// ```compile_fail,E0599
+/// use nv_stx_metadata::authority::{Guard, ReadSnapshot};
+/// fn guard<S: ReadSnapshot>(s: &mut S, g: Guard) {
+///     let _ = s.guard(g);
+/// }
+/// ```
+///
+/// ```compile_fail,E0599
+/// use nv_stx_metadata::authority::ReadSnapshot;
+/// use nv_stx_metadata::records::publication::PublicationMarker;
+/// fn commit<S: ReadSnapshot>(s: S, marker: Option<PublicationMarker>) {
+///     let _ = s.commit(marker);
+/// }
+/// ```
+///
+/// ```compile_fail,E0599
+/// use nv_stx_metadata::authority::ReadSnapshot;
+/// fn rollback<S: ReadSnapshot>(s: S) {
+///     let _ = s.rollback();
+/// }
+/// ```
+///
+/// ```compile_fail,E0599
+/// use nv_stx_metadata::authority::{ObjectHeadKey, ReadSnapshot};
+/// use nv_stx_metadata::records::publication::ObjectHead;
+/// fn get_for_update<S: ReadSnapshot>(s: &mut S, k: &ObjectHeadKey) {
+///     let _ = s.get_for_update::<ObjectHead>(k);
+/// }
+/// ```
+pub trait ReadSnapshot: Send {
+    /// The scope every key is encoded under: the one [`snapshot_scope`] returned, with the snapshot's hold bound as
+    /// its deadline.
+    fn scope(&self) -> &MetadataScope;
+
+    /// For implementors only: the store timestamp this snapshot reads at, from which [`ReadSnapshot::read_ts`] mints
+    /// the opaque [`ReadTs`]. Never a caller's way to a `ReadTs` from a number. Implementors are CP-019's `src`,
+    /// nv-stx-metadata and test code (`tests/`, `benches/`, `examples/`, `#[cfg(test)]`) only; a SEAM-01 follow-up
+    /// check-layers rule refuses an `impl … ReadSnapshot for` and a `snapshot_version` definition or call elsewhere.
+    #[doc(hidden)]
+    fn snapshot_version(&self) -> core::num::NonZeroU64;
+
+    /// The one timestamp every read of this snapshot sees, as the opaque [`ReadTs`] another snapshot can be pinned to
+    /// (`read_snapshot(scope, Some(read_ts))`); it carries this snapshot's hold bound (its scope's deadline).
+    fn read_ts(&self) -> ReadTs {
+        ReadTs {
+            version: self.snapshot_version(),
+            hold_until: self.scope().deadline,
+        }
+    }
+
+    /// The record at `k` as of [`ReadSnapshot::read_ts`]; `Ok(None)` when it has no record.
+    ///
+    /// # Errors
+    /// `MD_DEADLINE` from [`snapshot_key`] once the snapshot's hold bound has passed (no read); `MD_SCOPE_VIOLATION`
+    /// from [`snapshot_key`] (no read); a §3.5 refusal of the stored value
+    /// (`MD_OWNERSHIP_MISMATCH`, `MD_VALUE_MALFORMED`, `MD_SCHEMA_TOO_NEW`, …); or the store's failure class
+    /// (`MD_QUORUM_UNAVAILABLE`, …), never `Ok(None)` in place of a failure (INV-MD-19).
+    fn get<R: SnapshotRecord>(
+        &mut self,
+        k: &R::Key,
+    ) -> impl Future<Output = Result<Option<Versioned<R>>, MdError>> + Send;
+
+    /// Resolves `sel` at [`ReadSnapshot::read_ts`]: the head, then the version, so the release row, the manifest and
+    /// the directory entries the caller reads next come from the same timestamp (SEAM-05 R1). `Current` and `Null`
+    /// only; `Id(VersionToken)` is `ERR_FEATURE_DISABLED` (§3.7a) before any read.
+    ///
+    /// # Errors
+    /// `ERR_CONCEALED_NOT_FOUND` for a missing head, an empty selected version or a missing version; the errors of
+    /// [`ReadSnapshot::get`].
+    fn resolve(
+        &mut self,
+        sel: &ObjectSelector,
+    ) -> impl Future<Output = Result<VersionRecordView, MdError>> + Send {
+        async move {
+            let null = match sel.version {
+                PublicVersionSelector::Current => false,
+                PublicVersionSelector::Null => true,
+                PublicVersionSelector::Id(_) => {
+                    return Err(
+                        NvStxError::builder(nv_stx_errors::err::ERR_FEATURE_DISABLED).build(),
+                    );
+                }
+            };
+            let head_key = ObjectHeadKey {
+                bucket: sel.bucket,
+                key: sel.key.clone(),
+            };
+            let head = self
+                .get::<ObjectHead>(&head_key)
+                .await?
+                .ok_or_else(concealed_not_found)?
+                .record;
+            let selected = if null {
+                head.null_version
+            } else {
+                head.current
+            };
+            let generation: [u8; 16] = selected
+                .as_slice()
+                .try_into()
+                .map_err(|_| concealed_not_found())?;
+            let generation =
+                InternalGenerationId::from_bytes(generation).map_err(|_| value_malformed())?;
+            self.resolve_generation(sel.bucket, &sel.key, generation)
+                .await
+        }
+    }
+
+    /// Reads version `generation` of `(bucket, key)` at [`ReadSnapshot::read_ts`]: one point read of ObjectVersion, no
+    /// head. A delete marker is returned as a view of kind `DeleteMarker`, for the caller to conceal.
+    ///
+    /// # Errors
+    /// `ERR_CONCEALED_NOT_FOUND` for no such version; `MD_VALUE_MALFORMED` for a body naming another generation; the
+    /// errors of [`ReadSnapshot::get`].
+    fn resolve_generation(
+        &mut self,
+        bucket: BucketId,
+        key: &ObjectKey,
+        generation: InternalGenerationId,
+    ) -> impl Future<Output = Result<VersionRecordView, MdError>> + Send {
+        async move {
+            let version_key = ObjectVersionKey {
+                bucket,
+                key: key.clone(),
+                generation,
+            };
+            let v = self
+                .get::<ObjectVersion>(&version_key)
+                .await?
+                .ok_or_else(concealed_not_found)?
+                .record;
+            version_view(self.scope(), bucket, key, generation, &v)
+        }
+    }
 }
 
 #[cfg(test)]

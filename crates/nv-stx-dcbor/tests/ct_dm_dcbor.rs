@@ -492,6 +492,6 @@ fn ct_dm_33_builder_refuses_der_and_failed_signers() {
 /// The crate states the seam version it implements (SEAM-01 CT-WS-02 checks it against the document).
 #[test]
 fn seam_version_and_profile() {
-    assert_eq!(nv_stx_dcbor::SEAM_VERSION, "0.27");
+    assert_eq!(nv_stx_dcbor::SEAM_VERSION, "0.28");
     assert_eq!(nv_stx_dcbor::PROFILE, "nvstx-dcbor-v1");
 }

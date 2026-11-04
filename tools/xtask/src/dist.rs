@@ -70,11 +70,20 @@ pub fn check_elf(f: &ElfFacts, target: &str, findings: &mut Findings) {
 
 /// CT-WS-06, -07, -36: release feature audit and core-only closure over the resolved graph.
 pub fn audit_graph(pkg: &str, class: &str, nodes: &[Node], layers: &Layers, f: &mut Findings) {
+    // since SEAM-01 0.49 every `[mint.dev-only]` key is refused too, so a new seal needs no second hand-kept list
+    let sealed = layers.dev_only_grants();
     for n in nodes {
         for feat in &n.features {
             if forbidden_feature(feat) {
                 f.err(format!(
                     "INV-WS-15: {}/{feat} is resolved in the artifact graph",
+                    n.name
+                ));
+            }
+            // SEAM-01 INV-WS-15: a sealed dev-only feature never enters an artifact, whatever its name
+            else if sealed.contains_key(&format!("{}/{feat}", n.name)) {
+                f.err(format!(
+                    "INV-WS-15: {}/{feat} is resolved in the artifact graph (sealed by layers.toml [mint.dev-only])",
                     n.name
                 ));
             }
@@ -1317,6 +1326,45 @@ mod tests {
                 && forbidden_feature("dev-mode")
                 && !forbidden_feature("devmode-view")
         );
+        // since SEAM-01 0.49: the bed's scratch CA is test tooling (refused); the bed build's product features are not
+        assert!(forbidden_feature("bed-test-pki"));
+        assert!(!forbidden_feature("bed-files") && !forbidden_feature("bed-file-identity"));
+    }
+
+    /// CT-WS-06 (SEAM-01 0.49, D36 D9-1 plan §10b): `audit_graph` refuses every `[mint.dev-only]` key resolved in an
+    /// artifact graph, read from layers.toml, not from `forbidden_feature`'s name list. DENY: `bed-test-pki` on
+    /// nv-stx-identity, and a synthetic seal with a name no list carries; PRESERVE: the same names on another package,
+    /// and the bed build's product features.
+    #[test]
+    fn ct_ws_06_dev_only_seals_are_refused_in_artifacts() {
+        let l = layers();
+        let audit = |nodes: &[Node], l: &Layers| {
+            let mut f = Findings::default();
+            audit_graph("nv-stx-storage", "card", nodes, l, &mut f);
+            f
+        };
+        let f = audit(&[n("nv-stx-identity", &["bed-files", "bed-test-pki"])], &l);
+        assert!(f.has("nv-stx-identity/bed-test-pki"), "{f:?}");
+        let f = audit(
+            &[
+                n("nv-stx-identity", &["bed-files"]),
+                n("nv-stx-storage", &["bed-file-identity"]),
+            ],
+            &l,
+        );
+        assert!(f.ok(), "{f:?}");
+        // a seal whose name `forbidden_feature` does not know is still refused, because the audit reads the table
+        assert!(!forbidden_feature("scratch-fixture"));
+        let text = include_str!("../../../schemas/workspace/layers.toml").replace(
+            "[mint.dev-only]",
+            "[mint.dev-only]\n\"nv-stx-net/scratch-fixture\" = [\"nv-stx-storage\"]",
+        );
+        let with_seal = Layers::parse(&text).unwrap();
+        let f = audit(&[n("nv-stx-net", &["scratch-fixture"])], &with_seal);
+        assert!(f.has("sealed by layers.toml [mint.dev-only]"), "{f:?}");
+        // PRESERVE: the same feature name on a package the seal does not name
+        let f = audit(&[n("nv-stx-transport", &["scratch-fixture"])], &with_seal);
+        assert!(f.ok(), "{f:?}");
     }
 
     #[test]

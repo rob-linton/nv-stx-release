@@ -9,8 +9,8 @@ use core::num::NonZeroU32;
 use aws_lc_rs::rand::SystemRandom;
 use nv_stx_kms_core::hierarchy::{
     BackupSectionContext, EscrowContext, EscrowSecret, HierarchyError, Id16, KekWrapContext,
-    NxkContext, STORE_GCM_V1_OVERHEAD, SealContext, StoreGcmError, StoreValueContext,
-    TpmBundleContext, WorkingKeyWrapContext, commitment, kwp_ctx_v1_unwrap, kwp_ctx_v1_wrap,
+    NxkContext, STORE_GCM_V1_OVERHEAD, SealContext, SealedBundleContext, StoreGcmError,
+    StoreValueContext, WorkingKeyWrapContext, commitment, kwp_ctx_v1_unwrap, kwp_ctx_v1_wrap,
     store_open, store_seal, verify_commitment,
 };
 
@@ -547,7 +547,7 @@ fn ct_kms_05_new_context_sizes_and_reserved_byte() {
     .encode();
     assert_eq!((b.len(), BackupSectionContext::LEN), (80, 80));
     assert_eq!(&b[4..6], &[0x05, 0x01]);
-    let t = TpmBundleContext {
+    let t = SealedBundleContext {
         authority_id: id(1),
         member_id: id(2),
         node_id: id(3),
@@ -555,7 +555,7 @@ fn ct_kms_05_new_context_sizes_and_reserved_byte() {
         sek_generation: 5,
     }
     .encode();
-    assert_eq!((t.len(), TpmBundleContext::LEN), (66, 66));
+    assert_eq!((t.len(), SealedBundleContext::LEN), (66, 66));
     assert_eq!(&t[4..6], &[0x06, 0x01]);
 }
 
@@ -599,7 +599,7 @@ fn ct_kms_05_store_value_context_fields_bind_the_wrap() {
 }
 
 #[test]
-fn ct_kms_05_backup_and_tpm_context_fields_bind() {
+fn ct_kms_05_backup_and_sealed_bundle_context_fields_bind() {
     let b = BackupSectionContext {
         authority_id: id(1),
         backup_id: id(2),
@@ -655,7 +655,7 @@ fn ct_kms_05_backup_and_tpm_context_fields_bind() {
             ),
         ],
     );
-    let t = TpmBundleContext {
+    let t = SealedBundleContext {
         authority_id: id(1),
         member_id: id(2),
         node_id: id(3),
@@ -667,35 +667,35 @@ fn ct_kms_05_backup_and_tpm_context_fields_bind() {
         &[
             (
                 "authority_id",
-                TpmBundleContext {
+                SealedBundleContext {
                     authority_id: id(9),
                     ..t
                 },
             ),
             (
                 "member_id",
-                TpmBundleContext {
+                SealedBundleContext {
                     member_id: id(9),
                     ..t
                 },
             ),
             (
                 "node_id",
-                TpmBundleContext {
+                SealedBundleContext {
                     node_id: id(9),
                     ..t
                 },
             ),
             (
                 "recovery_generation",
-                TpmBundleContext {
+                SealedBundleContext {
                     recovery_generation: 5,
                     ..t
                 },
             ),
             (
                 "sek_generation",
-                TpmBundleContext {
+                SealedBundleContext {
                     sek_generation: 6,
                     ..t
                 },

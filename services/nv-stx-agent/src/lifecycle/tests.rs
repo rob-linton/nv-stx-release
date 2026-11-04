@@ -1,0 +1,185 @@
+//! WP-D0-04 T2d: loading `node.toml` (SEAM-19 §3.12 step 2, CT-DEP-28's exit-78 half), the one-snapshot facts
+//! (nv-stx's ruling on #527) and the preflight's exit status (§3.27, §6 `DEP_PLATFORM_UNSUPPORTED`).
+#![allow(clippy::unwrap_used, clippy::expect_used, clippy::panic)] // test module; SEAM-01 §3.11
+
+use std::path::PathBuf;
+
+use nv_stx_config::bom::{BomExpectation, Dimension};
+use nv_stx_package::sha256;
+
+use super::bootstrap::{MAX_BOOTSTRAP_BYTES, load};
+use super::facts::{ProbeSnapshot, admit};
+use super::{EX_CONFIG, EX_UNAVAILABLE, StartupError};
+
+fn root() -> PathBuf {
+    PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("../..")
+}
+
+/// A temp file with `bytes`, unique per test.
+fn temp(name: &str, bytes: &[u8]) -> PathBuf {
+    let p = std::env::temp_dir().join(format!("nvstx-t2d-{name}-{}", std::process::id()));
+    std::fs::write(&p, bytes).unwrap();
+    p
+}
+
+/// The SEAM-19 §3.10 `node.toml` example, from the document.
+fn document_example() -> String {
+    let doc = std::fs::read_to_string(
+        root().join("PLANS/architecture/seams/SEAM-19-deployment-runtime.md"),
+    )
+    .unwrap();
+    let start = doc
+        .find("```toml\n# /etc/nv-stx/node.toml\n")
+        .unwrap_or_else(|| {
+            panic!("harness: the §3.10 node.toml example is not in SEAM-19 (NO DATA)")
+        });
+    let body = &doc[start + "```toml\n".len()..];
+    body[..body.find("\n```").unwrap()].to_owned()
+}
+
+#[test]
+fn the_document_example_loads_and_its_digest_is_of_the_exact_bytes() {
+    let text = document_example();
+    let p = temp("ok", text.as_bytes());
+    let loaded = load(&p).unwrap();
+    assert_eq!(loaded.config.instance_id, "bf-instance-017");
+    assert_eq!(loaded.sha256, sha256(text.as_bytes()));
+    // one changed byte, another digest (the record is of these bytes, not of the parsed values)
+    let p2 = temp("ok2", format!("{text}\n").as_bytes());
+    assert_ne!(load(&p2).unwrap().sha256, loaded.sha256);
+    let _ = std::fs::remove_file(p);
+    let _ = std::fs::remove_file(p2);
+}
+
+#[test]
+fn every_bootstrap_failure_is_a_configuration_error_exit_78() {
+    // absent
+    let missing = std::env::temp_dir().join(format!("nvstx-t2d-missing-{}", std::process::id()));
+    let e = load(&missing).unwrap_err();
+    assert!(matches!(e, StartupError::Unreadable { .. }), "{e:?}");
+    assert_eq!(e.exit_code(), EX_CONFIG);
+    // one byte over the bound
+    let big = vec![b'#'; usize::try_from(MAX_BOOTSTRAP_BYTES).unwrap() + 1];
+    let p = temp("big", &big);
+    let e = load(&p).unwrap_err();
+    assert!(matches!(e, StartupError::TooLarge), "{e:?}");
+    assert_eq!(e.exit_code(), EX_CONFIG);
+    let _ = std::fs::remove_file(p);
+    // exactly at the bound is read (and refused only by the parser: a comment-only file has no schema)
+    let at = vec![b'#'; usize::try_from(MAX_BOOTSTRAP_BYTES).unwrap()];
+    let p = temp("at", &at);
+    assert!(matches!(load(&p).unwrap_err(), StartupError::Config(_)));
+    let _ = std::fs::remove_file(p);
+    // not UTF-8
+    let p = temp("bin", &[0xff, 0xfe, 0x00]);
+    let e = load(&p).unwrap_err();
+    assert!(matches!(e, StartupError::NotUtf8), "{e:?}");
+    assert_eq!(e.exit_code(), EX_CONFIG);
+    let _ = std::fs::remove_file(p);
+    // an unknown key: the message names the path, never the value
+    let text = format!(
+        "{}\nsecret_looking = \"hunter2-value\"\n",
+        document_example()
+    );
+    let p = temp("unknown", text.as_bytes());
+    let e = load(&p).unwrap_err();
+    assert!(matches!(e, StartupError::Config(_)), "{e:?}");
+    assert_eq!(e.exit_code(), EX_CONFIG);
+    let shown = e.to_string();
+    assert!(
+        shown.contains("secret_looking") && !shown.contains("hunter2"),
+        "{shown}"
+    );
+    let _ = std::fs::remove_file(p);
+}
+
+/// The fsp01 BOM, revision 2 (r1 plus the `card.slug` binding; r1 stays frozen for its benchmark pins).
+/// (The BOM parser's independence from the record is CT-DEP-43's, in nv-stx-config; here the values only seed a probe.)
+fn fsp01_bom() -> BomExpectation {
+    BomExpectation::from_json(
+        &std::fs::read_to_string(root().join("evidence/bom/bf3-b3220-fsp01-dev-r2/bom.json.raw"))
+            .unwrap(),
+    )
+    .unwrap()
+}
+
+/// A snapshot of the fsp01 card. It carries no card slug: probes never yield one.
+fn fsp01_snapshot() -> ProbeSnapshot {
+    let b = fsp01_bom().facts;
+    ProbeSnapshot {
+        triple: "aarch64-unknown-linux-gnu".into(),
+        os: "Ubuntu 24.04.4".into(),
+        kernel: b.kernel,
+        glibc: b.glibc,
+        bsp: b.bsp,
+        doca: b.doca,
+        card_part_number: b.part_number,
+        card_psid: b.psid,
+        card_generation: b.generation,
+        execution_mode: b.execution_mode,
+        firmware: b.firmware,
+        systemd: b.systemd,
+        cgroup_mode: b.cgroup_mode,
+        ..ProbeSnapshot::default()
+    }
+}
+
+#[test]
+fn one_snapshot_gives_both_fact_sets_and_their_shared_fields_agree() {
+    let bom = fsp01_bom();
+    let snap = fsp01_snapshot();
+    let (node, platform) = admit(&bom, &snap).unwrap();
+    // the obligation (nv-stx's ruling on #527): the fields both structs carry take the same value
+    assert_eq!(node.kernel, platform.kernel);
+    assert_eq!(node.glibc, platform.glibc);
+    assert_eq!(node.bsp, platform.bsp);
+    assert_eq!(node.doca, platform.doca);
+    // the card (nv-stx's slug ruling): PlatformFacts.card is the admitting BOM's slug, bound to the part, PSID and
+    // generation the preflight compared
+    assert_eq!(platform.card, bom.card_slug);
+    assert_eq!(platform.card, "bf3-b3220");
+    assert_eq!(
+        (&node.part_number, &node.psid, &node.generation),
+        (
+            &bom.facts.part_number,
+            &bom.facts.psid,
+            &bom.facts.generation
+        )
+    );
+    // the shared fields follow the snapshot together (a BOM qualifying the changed values admits it)
+    let mut other = snap.clone();
+    other.kernel = "6.8.0-9999-bluefield".into();
+    other.doca = None;
+    let mut other_bom = bom.clone();
+    other_bom.facts.kernel = other.kernel.clone();
+    other_bom.facts.doca = None;
+    other_bom.card_slug = "bf3-b3220-test".into();
+    let (node2, platform2) = admit(&other_bom, &other).unwrap();
+    assert_eq!(
+        (node2.kernel.as_str(), platform2.kernel.as_str()),
+        ("6.8.0-9999-bluefield", "6.8.0-9999-bluefield")
+    );
+    assert_eq!((node2.doca, platform2.doca), (None, None));
+    // and the card follows the admitting BOM, never the snapshot
+    assert_eq!(platform2.card, "bf3-b3220-test");
+}
+
+#[test]
+fn the_preflight_passes_the_bom_card_and_refuses_a_mismatch_with_exit_69() {
+    let bom = fsp01_bom();
+    let snap = fsp01_snapshot();
+    assert!(admit(&bom, &snap).is_ok());
+    let mut other = snap;
+    other.cgroup_mode = "tmpfs".into();
+    // no fact set is produced for a node the BOM does not admit
+    let e = admit(&bom, &other).unwrap_err();
+    assert_eq!(e.exit_code(), EX_UNAVAILABLE);
+    match &e {
+        StartupError::Platform(p) => {
+            assert_eq!(p.mismatches.len(), 1);
+            assert_eq!(p.mismatches[0].dimension, Dimension::CgroupMode);
+        }
+        other => panic!("expected Platform, got {other:?}"),
+    }
+    assert!(e.to_string().contains("os.cgroup_mode"), "{e}");
+}

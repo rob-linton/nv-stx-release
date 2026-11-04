@@ -34,6 +34,7 @@ pub const STEPS: &[&str] = &[
     "check-layers",
     "check-seams",
     "check-unsafe",
+    "cargo deny fetch (advisory database)",
     "check-deps",
     "check-schemas",
     "codegen --check",
@@ -145,6 +146,11 @@ impl Runner<'_> {
     }
 }
 
+/// The arguments of ci's advisory-database fetch: cargo-deny's locked fetch of the databases deny.toml names.
+fn deny_fetch_args() -> [&'static str; 4] {
+    ["deny", "--locked", "fetch", "db"]
+}
+
 fn cargo(root: &Path, args: &[&str], jobs: &Option<String>) -> Command {
     let mut c = Command::new("cargo");
     c.current_dir(root).args(args);
@@ -166,8 +172,15 @@ fn cargo(root: &Path, args: &[&str], jobs: &Option<String>) -> Command {
 pub(crate) const DEFAULT_TEST_ARGS: &[&str] =
     &["test", "--workspace", "--locked", "--no-fail-fast"];
 
-/// CT-WS-60 R4: the `[artifacts]` packages that may link a provider (SEAM-01 §3.6), each built with none.
-pub(crate) const ZERO_PROVIDER_SERVICES: &[&str] = &["nv-stx-lb", "nv-stx-storage", "nv-stx-kms"];
+/// CT-WS-60 R4: the `[artifacts]` packages that may link a provider (SEAM-01 §3.6), each built with none: the data
+/// services and (0.50) nv-stx-verifier, whose attestation providers are optional edges (SEAM-16 §3.19.6 item 5: the
+/// zero-provider verifier builds and refuses every hardware format).
+pub(crate) const ZERO_PROVIDER_SERVICES: &[&str] = &[
+    "nv-stx-lb",
+    "nv-stx-storage",
+    "nv-stx-kms",
+    "nv-stx-verifier",
+];
 
 /// The zero-provider build of one data service: no default features, every target, the locked lockfile.
 pub(crate) fn zero_provider_args(pkg: &str) -> Vec<String> {
@@ -278,15 +291,17 @@ pub fn run(root: &Path, o: &Opts) -> Result<bool> {
         run_status(&mut cargo(root, DEFAULT_TEST_ARGS, j))
     })?;
     // CT-WS-47 (0.26): the tests of feature-gated code run too. The workspace test above unifies only the
-    // features some member enables, so a test behind a feature nobody enables (`nv-stx-identity`'s `verify-tpm`) never
-    // ran in ci; the same package list as the lint, from the same function, so the two cannot drift.
+    // features some member enables, so a test behind a feature nobody enables in a default build (`nv-stx-attest-tpm`'s
+    // `verify`, which only the verifier's `generic` set enables; until SEAM-13 0.25 `nv-stx-identity`'s `verify-tpm`)
+    // never ran in ci; the same package list as the lint, from the same function, so the two cannot drift.
     r.step("test (feature packages, all features)", || {
         let test_args = feature_step_args(FeatureStep::Test, &feature_pkgs);
         let test_args: Vec<&str> = test_args.iter().map(String::as_str).collect();
         Ok(feature_pkgs.is_empty() || run_status(&mut cargo(root, &test_args, j))?)
     })?;
-    // CT-WS-60 R4 (SEAM-01 0.44): every data service builds with no provider, one invocation each so no other
-    // package's features unify in; the core-only artifacts link none at all (INV-WS-09)
+    // CT-WS-60 R4 (SEAM-01 0.44; the verifier since 0.50): every data service and the verifier build with no
+    // provider, one invocation each so no other package's features unify in; the core-only artifacts link none at all
+    // (INV-WS-09)
     r.step("zero-provider build", || {
         let mut zero = true;
         for pkg in ZERO_PROVIDER_SERVICES {
@@ -299,6 +314,16 @@ pub fn run(root: &Path, o: &Opts) -> Result<bool> {
     r.step("check-layers", || crate::layers::run(root))?;
     r.step("check-seams", || crate::seams::run(root, false))?;
     r.step("check-unsafe", || crate::unsafe_check::run(root))?;
+    // SEAM-01 INV-WS-28: the one locked fetch of the advisory database, before check-deps reads it (§3.14): on a fresh
+    // builder check-deps otherwise finds no database, and on a warm one a stale one. A failed fetch fails the run.
+    // The name keeps the `cargo deny` prefix, so the network-off aarch64 leg records it NO DATA (offcard_build.py).
+    r.step("cargo deny fetch (advisory database)", || {
+        run_status(
+            Command::new("cargo")
+                .current_dir(root)
+                .args(deny_fetch_args()),
+        )
+    })?;
     r.step("check-deps", || {
         crate::deps::run(
             root,
@@ -446,6 +471,37 @@ mod tests {
         assert!(selected(&feature_step_args(FeatureStep::Test, &[])).is_empty());
     }
 
+    /// CT-WS-46 (SEAM-01 §3.14): ci fetches the advisory database before check-deps reads it, under a step name the
+    /// aarch64 runner records NO DATA when its network is off (`CI_NETWORK_STEP_PREFIX`). Reads this file's own source
+    /// above `#[cfg(test)]`, so the test's own literals never match. Since 0.54 the call is `r.step("<name>", ||`.
+    #[test]
+    fn ct_ws_46_ci_fetches_the_advisory_db_before_check_deps() {
+        let src = include_str!("ci.rs");
+        let body = src.split("#[cfg(test)]").next().unwrap_or("");
+        let step_at = |name: &str| {
+            let call = format!("r.step(\"{name}\", ||");
+            body.find(&call)
+                .unwrap_or_else(|| panic!("no step call {call:?} in ci.rs"))
+        };
+        let fetch = step_at("cargo deny fetch (advisory database)");
+        let deps = step_at("check-deps");
+        let deny = step_at("cargo deny");
+        assert!(fetch < deps, "the fetch must run before check-deps");
+        assert!(
+            deps < deny,
+            "check-deps still precedes the cargo deny check"
+        );
+        assert!("cargo deny fetch (advisory database)".starts_with("cargo deny"));
+        // the fetch is a registered step, run in STEPS order just before check-deps
+        let at = |n: &str| STEPS.iter().position(|s| *s == n).expect("registered");
+        assert_eq!(
+            at("cargo deny fetch (advisory database)") + 1,
+            at("check-deps")
+        );
+        // PRESERVE: the fetch is cargo-deny's locked fetch of the databases, nothing wider
+        assert_eq!(deny_fetch_args(), ["deny", "--locked", "fetch", "db"]);
+    }
+
     /// CT-WS-47 (SEAM-01 0.26), the preserved half: the default-feature workspace test step keeps its selection
     /// (every member, default features, the locked lockfile). Changed expectation in 0.54: it gains `--no-fail-fast`
     /// (CT-WS-67), which selects no other package or feature.
@@ -499,12 +555,20 @@ mod tests {
     }
 
     /// CT-WS-67 PRESERVE: no selection is every step, and `STEPS` is the 23 steps in the order a real train run printed
-    /// them.
+    /// them, plus the advisory-database fetch main added later (CT-WS-46), which runs just before `check-deps`. The
+    /// fixture is a recorded run and stays as recorded.
     #[test]
     fn ct_ws_67_no_selection_runs_every_step_in_order() {
         assert_eq!(selection(&[], false).expect("no selection"), None);
         assert_eq!(real_steps().len(), 23, "the fixture holds a whole run");
-        assert_eq!(STEPS, real_steps().as_slice());
+        let mut want = real_steps();
+        let at = want
+            .iter()
+            .position(|n| *n == "check-deps")
+            .expect("check-deps in the recorded run");
+        want.insert(at, "cargo deny fetch (advisory database)");
+        assert_eq!(STEPS, want.as_slice());
+        assert_eq!(STEPS.len(), 24);
         let r = Runner {
             select: &None,
             results: Vec::new(),

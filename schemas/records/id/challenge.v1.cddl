@@ -1,6 +1,10 @@
 x-nv-stx-seam: SEAM-13
-x-nv-stx-seam-version: 0.23
+x-nv-stx-seam-version: 0.25
 ; The two lines above are the schema header that `cargo xtask check-schemas` reads; they are not CDDL rules.
+;
+; HISTORIC (SEAM-13 0.25): superseded by challenge.v2.cddl. A v1 map is refused by every 0.25 decoder
+; (`UnsupportedVersion`); nothing deployed produces it. Kept so the v1 vectors (now negative cases of CT-ID-62) stay
+; described. Its key 7 and format names below are the 0.18 text, unchanged.
 ;
 ; SEAM-13 §3.8 challenge wire form, v1 (0.18; D35.2 slice 3c): the bytes `OpenChallenge` returns (§3.17), a SEAM-02
 ; §3.16b `nvstx-dcbor-v1` map of at most 512 bytes. Unsigned: it travels on the MK-authenticated or svc mTLS session

@@ -6,10 +6,16 @@
 //! This module is generic over [`IdentityTypes`] so the SEAM-02 types plug in without a rewrite and
 //! no second copy is defined here.
 //!
+//! **Vendor-neutral (0.25).** Core names no hardware evidence format (SEAM-16 INV-EXT-82). A format is a code in the
+//! static [`FORMAT_TABLE`] (§3.8 format table): code → owning provider package → deployment profile → whether its
+//! challenge carries a selector → whether its signed bytes name their signer → whether its chain must name a trust
+//! root. An attestation provider (SEAM-16 §3.19.6) parses its format; it never decides which profile admits it
+//! (INV-ID-52, INV-ID-59). A provider's registration is checked against the table ([`ProviderRegistry`]).
+//!
 //! **What waits.** `EvidenceBundle.collection` (`CollectionReport`) and `observations` (`Vec<Claim>`)
 //! arrive with `claims.rs`, which re-exports `nv_stx_types::ClaimClass`; the canonical bundle
-//! encoding and its digest arrive with the CBOR codec. `EvidenceSource` (the agent collector,
-//! feature `collect-bf3`) needs the BMC collection path qualified on the card (WP-M0-17 tasks 1-2).
+//! encoding and its digest arrive with the CBOR codec. `EvidenceSource` (the node-side collector) is a provider
+//! process (SEAM-16 §3.19.6 item 1), written with its collector PR.
 
 use core::fmt;
 use core::hash::Hash;
@@ -50,22 +56,181 @@ pub trait IdentityTypes {
 /// reads it for evidence admission.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
 pub enum DeploymentProfile {
-    /// A BlueField card: NVIDIA device evidence (`Bf3SpdmRedfishV1`, `Bf4Pending`) or `DevelopmentNone`.
+    /// A BlueField card: the formats the table gives the `bluefield` profile, or `DevelopmentNone`.
     Bluefield,
-    /// A generic host: `Tpm20QuoteV1` or `DevelopmentNone`; never NVIDIA evidence.
+    /// A generic host: the formats the table gives the `generic-host` profile, or `DevelopmentNone`; never a
+    /// `bluefield` format.
     GenericHost,
 }
 
 impl DeploymentProfile {
-    /// Whether `format` may be admitted for a class of this profile (SEAM-13 §3.8 0.13; INV-ID-52).
+    /// Whether `format` may be admitted for a class of this profile (SEAM-13 §3.8; INV-ID-52, 0.25 INV-ID-59). Read
+    /// from the static [`FORMAT_TABLE`] only, never from a provider's declaration.
     pub const fn admits(self, format: EvidenceFormat) -> bool {
-        match format {
-            EvidenceFormat::DevelopmentNone => true,
-            EvidenceFormat::Bf3SpdmRedfishV1 | EvidenceFormat::Bf4Pending => {
-                matches!(self, DeploymentProfile::Bluefield)
-            }
-            EvidenceFormat::Tpm20QuoteV1 => matches!(self, DeploymentProfile::GenericHost),
+        // SEAM-13 INV-ID-52: the profile column of the static table decides; no provider can widen it
+        match format_row(format.code()) {
+            Some(row) => row.profile.includes(self),
+            None => false,
         }
+    }
+}
+
+/// Who implements an evidence format (the format table's owner column, SEAM-13 §3.8, 0.25).
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum FormatOwner {
+    /// Core itself: `DevelopmentNone`, which carries no device evidence and needs no provider.
+    Core,
+    /// The attestation provider package that implements the format (SEAM-16 §3.19.6 item 2).
+    Provider(&'static str),
+    /// Nobody: the code is reserved and always refused (`ID_UNSUPPORTED_EVIDENCE_FORMAT`, INV-ID-07, INV-ID-43).
+    Unowned,
+}
+
+/// The deployment profiles a format row admits (the format table's profile column).
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum RowProfile {
+    /// Exactly one profile.
+    Only(DeploymentProfile),
+    /// Both profiles (`DevelopmentNone` only).
+    Both,
+}
+
+impl RowProfile {
+    /// Whether `profile` is one this row admits.
+    pub const fn includes(self, profile: DeploymentProfile) -> bool {
+        match self {
+            RowProfile::Both => true,
+            RowProfile::Only(p) => matches!(
+                (p, profile),
+                (DeploymentProfile::Bluefield, DeploymentProfile::Bluefield)
+                    | (
+                        DeploymentProfile::GenericHost,
+                        DeploymentProfile::GenericHost
+                    )
+            ),
+        }
+    }
+}
+
+/// One row of the static evidence-format table (SEAM-13 §3.8 "Evidence formats", 0.25; INV-ID-59).
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct FormatRow {
+    /// The wire code (append-only, 0 never valid).
+    pub code: u64,
+    /// Who implements it.
+    pub owner: FormatOwner,
+    /// Which deployment profile admits it (INV-ID-52).
+    pub profile: RowProfile,
+    /// Whether its challenge carries a provider selector (challenge v2 key 7): present exactly when this is true.
+    pub takes_selector: bool,
+    /// Whether its signed bytes name their signer, which row 5 binds to the verifying key (INV-ID-53).
+    pub names_signer: bool,
+    /// Whether its chain step must name the root it reached, else row 4 fails (INV-ID-53).
+    pub needs_trust_root: bool,
+}
+
+/// The wire code of `DevelopmentNone`, the one core format.
+pub const DEVELOPMENT_NONE_CODE: u64 = 3;
+
+/// The longest provider selector a challenge carries (challenge v2 key 7; SEAM-16 §3.19.6 item 3 `Collect`).
+pub const MAX_SELECTOR_LEN: usize = 256;
+
+/// The static evidence-format table (SEAM-13 §3.8, 0.25). Core names only codes and these columns; the format names
+/// are the seam text's. A change here is a SEAM-13 change.
+pub const FORMAT_TABLE: [FormatRow; 4] = [
+    FormatRow {
+        code: 1,
+        owner: FormatOwner::Provider("nv-stx-attest-bf3"),
+        profile: RowProfile::Only(DeploymentProfile::Bluefield),
+        takes_selector: false,
+        names_signer: false,
+        needs_trust_root: false,
+    },
+    FormatRow {
+        code: 2,
+        owner: FormatOwner::Unowned,
+        profile: RowProfile::Only(DeploymentProfile::Bluefield),
+        takes_selector: false,
+        names_signer: false,
+        needs_trust_root: false,
+    },
+    FormatRow {
+        code: DEVELOPMENT_NONE_CODE,
+        owner: FormatOwner::Core,
+        profile: RowProfile::Both,
+        takes_selector: false,
+        names_signer: false,
+        needs_trust_root: false,
+    },
+    FormatRow {
+        code: 4,
+        owner: FormatOwner::Provider("nv-stx-attest-tpm"),
+        profile: RowProfile::Only(DeploymentProfile::GenericHost),
+        takes_selector: true,
+        names_signer: true,
+        needs_trust_root: true,
+    },
+];
+
+/// The code of the synthetic, test-only format row (unit tests of this crate only; never in any other build).
+#[cfg(test)]
+pub(crate) const SYNTHETIC_FORMAT_CODE: u64 = 0xFFFF_FF01;
+
+/// Extra rows that exist only in this crate's unit tests: a synthetic format that sets every column, so the core
+/// pipeline's table-driven checks (INV-ID-53, row 6) are tested in core without any vendor format.
+#[cfg(test)]
+const TEST_ROWS: [FormatRow; 1] = [FormatRow {
+    code: SYNTHETIC_FORMAT_CODE,
+    owner: FormatOwner::Provider("synthetic-test-format"),
+    profile: RowProfile::Only(DeploymentProfile::Bluefield),
+    takes_selector: true,
+    names_signer: true,
+    needs_trust_root: true,
+}];
+
+/// The table row of `code`, or `None` for a code the table does not list (0 included).
+pub const fn format_row(code: u64) -> Option<FormatRow> {
+    let mut i = 0;
+    while i < FORMAT_TABLE.len() {
+        if FORMAT_TABLE[i].code == code {
+            return Some(FORMAT_TABLE[i]);
+        }
+        i += 1;
+    }
+    #[cfg(test)]
+    {
+        let mut j = 0;
+        while j < TEST_ROWS.len() {
+            if TEST_ROWS[j].code == code {
+                return Some(TEST_ROWS[j]);
+            }
+            j += 1;
+        }
+    }
+    None
+}
+
+/// A hardware evidence-format code: a code the static table lists that core does not implement itself (never
+/// [`DEVELOPMENT_NONE_CODE`], never an unlisted code). Construction is checked against the table.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, PartialOrd, Ord)]
+pub struct FormatCode(u64);
+
+impl FormatCode {
+    /// The code, if the table lists it and core does not own it.
+    pub const fn new(code: u64) -> Option<Self> {
+        match format_row(code) {
+            Some(FormatRow {
+                owner: FormatOwner::Core,
+                ..
+            })
+            | None => None,
+            Some(_) => Some(Self(code)),
+        }
+    }
+
+    /// The wire code.
+    pub const fn get(self) -> u64 {
+        self.0
     }
 }
 
@@ -84,13 +249,13 @@ pub enum IdCode {
     /// Vendor evidence empty, oversized or unparseable, including an HTTP 2xx without a signed
     /// response (check 3; row 10; SEAM-13 0.2).
     EvidenceMalformed,
-    /// Device chain does not reach a pinned NVIDIA root (check 4).
+    /// Device chain does not reach a pinned root (check 4).
     CertChainInvalid,
     /// Revocation status or reference manifest older than allowed (check 4).
     CollateralStale,
-    /// SPDM signature does not verify with the device key (check 5).
+    /// Device signature does not verify with the device key (check 5).
     EvidenceSignatureInvalid,
-    /// Redfish task/target correlation differs (check 6).
+    /// Task/target correlation differs (check 6).
     EvidenceTaskMismatch,
     /// Measurements differ from the approved reference set (check 7).
     ReferenceMismatch,
@@ -159,218 +324,247 @@ impl fmt::Display for IdCode {
 
 impl std::error::Error for IdCode {}
 
-/// The evidence format a hardware class is admitted with (SEAM-13 §3.8).
+/// The evidence format a hardware class is admitted with (SEAM-13 §3.8). Vendor-neutral since 0.25: the one core
+/// format, or a provider format named only by its table code (the seam text's format table names them).
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
 #[non_exhaustive]
 pub enum EvidenceFormat {
-    /// BF3 SPDM via BMC Redfish `ComponentIntegrity`; vendor details qualify in M0 on the dev card
-    /// (firmware 32.50.1002, operator decision, 1 November 2026 (D26)).
-    Bf3SpdmRedfishV1,
-    /// No schema yet: always `ID_UNSUPPORTED_EVIDENCE_FORMAT` (MVP §3 L272; D8, D24).
-    Bf4Pending,
-    /// Development trust domain only; yields no `HardwareMeasured` claim (INV-ID-45).
+    /// Development trust domain only; yields no `HardwareMeasured` claim (INV-ID-45). Code 3.
     DevelopmentNone,
-    /// A TPM 2.0 (or AWS NitroTPM) `TPM2_Quote` on a generic host (SEAM-13 §3.27.1, 0.13; container v1 in
-    /// `crate::tpm2`, feature `verify-tpm`). Admitted only for a qualified generic-host class (INV-ID-52).
-    Tpm20QuoteV1,
+    /// A hardware format implemented by the attestation provider the table names for this code.
+    Provider(FormatCode),
 }
 
 impl EvidenceFormat {
-    /// The wire code (SEAM-13 §3.8, 0.18; append-only, 0 never valid): 1 `Bf3SpdmRedfishV1`, 2 `Bf4Pending`,
-    /// 3 `DevelopmentNone`, 4 `Tpm20QuoteV1`.
+    /// The wire code (SEAM-13 §3.8, 0.18; append-only, 0 never valid).
     pub const fn code(self) -> u64 {
         match self {
-            EvidenceFormat::Bf3SpdmRedfishV1 => 1,
-            EvidenceFormat::Bf4Pending => 2,
-            EvidenceFormat::DevelopmentNone => 3,
-            EvidenceFormat::Tpm20QuoteV1 => 4,
+            EvidenceFormat::DevelopmentNone => DEVELOPMENT_NONE_CODE,
+            EvidenceFormat::Provider(c) => c.get(),
         }
     }
 
-    /// The format of a wire code; 0 and every code this release does not know are `None` (a newer verifier's format
+    /// The format of a wire code; 0 and every code the table does not list are `None` (a newer verifier's format
     /// is never read as another).
     pub const fn from_code(code: u64) -> Option<Self> {
-        match code {
-            1 => Some(EvidenceFormat::Bf3SpdmRedfishV1),
-            2 => Some(EvidenceFormat::Bf4Pending),
-            3 => Some(EvidenceFormat::DevelopmentNone),
-            4 => Some(EvidenceFormat::Tpm20QuoteV1),
-            _ => None,
+        if code == DEVELOPMENT_NONE_CODE {
+            return Some(EvidenceFormat::DevelopmentNone);
         }
+        match FormatCode::new(code) {
+            Some(c) => Some(EvidenceFormat::Provider(c)),
+            None => None,
+        }
+    }
+
+    /// This format's table row. Always `Some` for a value built through this module (every code is checked against
+    /// the table); callers still treat `None` as a refusal.
+    pub const fn row(self) -> Option<FormatRow> {
+        format_row(self.code())
     }
 }
 
-/// The root a generic-host device's evidence chained to (SEAM-13 §3.27.1 item 8, 0.12; reported since 0.15). The
-/// admitting `HardwareClass` row already separates them; the decision records it so every consumer, custody reports
-/// included (SEAM-22 §3.25.1), can see whose word the evidence rests on. On EC2 that is AWS: NitroTPM evidence says
-/// "AWS says this instance booted this image", never independence from AWS.
+/// The root a device's evidence chained to (SEAM-13 §3.27.1 item 8, 0.12; reported since 0.15; neutral names 0.25).
+/// The admitting `HardwareClass` row already separates them; the decision records it so every consumer, custody
+/// reports included (SEAM-22 §3.25.1), can see whose word the evidence rests on. A cloud provider's root says "the
+/// provider says this instance booted this image", never independence from that provider.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
 #[non_exhaustive]
 pub enum TrustRoot {
-    /// `tpm-vendor`: a bare-metal TPM's endorsement-key chain to its vendor's root.
-    TpmVendor,
-    /// `aws`: an AWS NitroTPM, whose endorsement chain ends at AWS.
-    Aws,
-}
-
-/// The check-6 task identifier of a TPM quote (SEAM-13 §3.27.1 item 1, 0.13; moved here in 0.16 so the challenge and
-/// the parser name it alike).
-pub const TPM2_QUOTE_TASK_ID: &str = "tpm2-quote";
-
-/// `TPM_ALG_SHA256`, the one PCR bank `Tpm20QuoteV1` container v1 accepts (SEAM-13 §3.27.1 item 1).
-pub const TPM_ALG_SHA256: u16 = 0x000B;
-
-/// The PCRs a SHA-256 bank selection may name: 0-23 (`sizeofSelect` = 3).
-const PCR_COUNT: u8 = 24;
-
-/// The PCR selection the verifier asks a `Tpm20QuoteV1` to cover (SEAM-13 §3.27.1 item 1, 0.16): the SHA-256 bank,
-/// PCRs 0-23, never empty. Not feature-gated: the challenge carries it to the agent, whose collector builds its
-/// `TPM2_Quote` from [`PcrSelection::marshal`].
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
-pub struct PcrSelection {
-    /// Bit `i` set = PCR `i` selected (bits 0-23).
-    mask: u32,
-}
-
-/// Why a PCR selection could not be built.
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-#[non_exhaustive]
-pub enum PcrSelectionError {
-    /// No PCR selected: container v1 refuses an empty selection.
-    Empty,
-    /// A PCR index above 23.
-    IndexOutOfRange,
-    /// The same PCR named twice.
-    Duplicate,
-    /// A reference measurement outside the SHA-256 bank (`alg` ≠ `TPM_ALG_SHA256`).
-    WrongBank,
-    /// A reference measurement whose digest is not 32 bytes.
-    WrongDigestLength,
-    /// A `TPMS_PCR_SELECTION` that is not 6 bytes with `sizeofSelect` 3 (0.18, `PcrSelection::from_tpms`).
-    BadEncoding,
-}
-
-impl PcrSelection {
-    /// A selection of the given PCR indices (any order; each 0-23, no duplicate, not empty).
-    pub fn from_indices(indices: &[u8]) -> Result<Self, PcrSelectionError> {
-        let mut mask = 0u32;
-        for &i in indices {
-            if i >= PCR_COUNT {
-                return Err(PcrSelectionError::IndexOutOfRange);
-            }
-            let bit = 1u32 << i;
-            if mask & bit != 0 {
-                return Err(PcrSelectionError::Duplicate);
-            }
-            mask |= bit;
-        }
-        if mask == 0 {
-            return Err(PcrSelectionError::Empty);
-        }
-        Ok(Self { mask })
-    }
-
-    /// The selection a reference set approves (SEAM-13 §3.27.1 item 1, 0.16): exactly the set's PCR indices, since
-    /// check 7 compares the quoted values with the set exactly. Every approved measurement must be a SHA-256 bank
-    /// PCR (`alg` `TPM_ALG_SHA256`, index 0-23, a 32-byte digest); anything else is not a TPM reference set.
-    pub fn from_reference_set(
-        refs: &crate::policy::ReferenceSet,
-    ) -> Result<Self, PcrSelectionError> {
-        let mut indices = Vec::new();
-        for m in refs.measurements() {
-            if m.alg != TPM_ALG_SHA256 {
-                return Err(PcrSelectionError::WrongBank);
-            }
-            if m.digest.len() != 32 {
-                return Err(PcrSelectionError::WrongDigestLength);
-            }
-            let i = u8::try_from(m.index).map_err(|_| PcrSelectionError::IndexOutOfRange)?;
-            indices.push(i);
-        }
-        Self::from_indices(&indices)
-    }
-
-    /// The selected PCR indices, ascending.
-    pub fn indices(&self) -> Vec<u8> {
-        (0..PCR_COUNT)
-            .filter(|i| self.mask & (1u32 << i) != 0)
-            .collect()
-    }
-
-    /// The `TPMS_PCR_SELECTION` (TPM 2.0 Library Specification Part 2): `hash` `TPM_ALG_SHA256` (big-endian),
-    /// `sizeofSelect` 3, then `pcrSelect`, where bit `j` of byte `i` selects PCR `8i + j`. The collector sends it as
-    /// the single entry of the quote's `TPML_PCR_SELECTION`.
-    pub fn marshal(&self) -> [u8; 6] {
-        let [b0, b1, b2, _] = self.mask.to_le_bytes();
-        let [h0, h1] = TPM_ALG_SHA256.to_be_bytes();
-        [h0, h1, 3, b0, b1, b2]
-    }
-
-    /// The selection a `TPMS_PCR_SELECTION` names (the inverse of [`PcrSelection::marshal`], SEAM-13 0.18): exactly
-    /// 6 bytes, `hash` `TPM_ALG_SHA256`, `sizeofSelect` 3 and a non-empty bitmap. Anything else is refused, so a
-    /// challenge can never ask for another bank or for PCRs beyond 23.
-    pub fn from_tpms(bytes: &[u8]) -> Result<Self, PcrSelectionError> {
-        let [h0, h1, size, b0, b1, b2] = bytes else {
-            return Err(PcrSelectionError::BadEncoding);
-        };
-        if u16::from_be_bytes([*h0, *h1]) != TPM_ALG_SHA256 {
-            return Err(PcrSelectionError::WrongBank);
-        }
-        if *size != 3 {
-            return Err(PcrSelectionError::BadEncoding);
-        }
-        let mask = u32::from_le_bytes([*b0, *b1, *b2, 0]);
-        if mask == 0 {
-            return Err(PcrSelectionError::Empty);
-        }
-        Ok(Self { mask })
-    }
-
-    /// The check-6 target: `sha256:<comma-separated ascending indices>`, the one formatting both the challenge and
-    /// the quote parser use.
-    pub fn target(&self) -> String {
-        pcr_target(&self.indices())
-    }
-}
-
-/// `sha256:<comma-separated indices>`, in the order given (callers pass ascending indices).
-pub(crate) fn pcr_target(indices: &[u8]) -> String {
-    let list: Vec<String> = indices.iter().map(u8::to_string).collect();
-    format!("sha256:{}", list.join(","))
-}
-
-/// What the challenge asks the collector to produce, beyond the nonce (SEAM-13 §3.8, 0.16). The verifier chooses it;
-/// check 6 compares the evidence with it, so the request travels inside the single-use challenge rather than beside
-/// it.
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-#[non_exhaustive]
-pub enum EvidenceRequest {
-    /// Nothing beyond the nonce: `Bf3SpdmRedfishV1` (its Redfish task is created at collection), `Bf4Pending` and
-    /// `DevelopmentNone`.
-    None,
-    /// A `Tpm20QuoteV1` over exactly these PCRs (SEAM-13 §3.27.1 item 1).
-    Tpm2Quote {
-        /// The PCRs to quote.
-        pcrs: PcrSelection,
-    },
-}
-
-impl EvidenceRequest {
-    /// Whether this request fits `format`: a TPM quote needs a PCR selection, every other format needs none.
-    pub fn fits(&self, format: EvidenceFormat) -> bool {
-        match self {
-            EvidenceRequest::Tpm2Quote { .. } => format == EvidenceFormat::Tpm20QuoteV1,
-            EvidenceRequest::None => format != EvidenceFormat::Tpm20QuoteV1,
-        }
-    }
+    /// Decision key 23 code 1, text `tpm-vendor`: a bare-metal device's endorsement chain to its hardware vendor's
+    /// root.
+    HardwareVendor,
+    /// Decision key 23 code 2, text `aws`: a cloud provider's virtual device, whose endorsement chain ends at the
+    /// provider.
+    CloudProvider,
 }
 
 impl TrustRoot {
-    /// The SEAM-13 §3.27.1 item 8 text form.
+    /// The SEAM-13 §3.27.1 item 8 text form (registered wire strings, unchanged since 0.12).
     pub const fn as_str(self) -> &'static str {
         match self {
-            TrustRoot::TpmVendor => "tpm-vendor",
-            TrustRoot::Aws => "aws",
+            TrustRoot::HardwareVendor => "tpm-vendor",
+            TrustRoot::CloudProvider => "aws",
+        }
+    }
+}
+
+/// An opaque provider selector (challenge v2 key 7; SEAM-13 §3.8, 0.25): 1-256 bytes the core never parses. The
+/// format's provider builds it from the class's approved reference set and decodes it again at row 6
+/// (`attest::EvidenceParser::selector_task`).
+#[derive(Debug, Clone, PartialEq, Eq, Hash)]
+pub struct Selector(Vec<u8>);
+
+/// Why a selector could not be built.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+#[non_exhaustive]
+pub enum SelectorError {
+    /// No bytes: a format that takes a selector takes a non-empty one.
+    Empty,
+    /// More than [`MAX_SELECTOR_LEN`] bytes.
+    TooLong,
+}
+
+impl Selector {
+    /// A selector of 1-256 bytes.
+    pub fn new(bytes: Vec<u8>) -> Result<Self, SelectorError> {
+        // SEAM-13 INV-ID-59: a selector is 1..=256 bytes wherever it is built, never only at wire decode
+        if bytes.is_empty() {
+            return Err(SelectorError::Empty);
+        }
+        if bytes.len() > MAX_SELECTOR_LEN {
+            return Err(SelectorError::TooLong);
+        }
+        Ok(Self(bytes))
+    }
+
+    /// The bytes.
+    pub fn as_bytes(&self) -> &[u8] {
+        &self.0
+    }
+}
+
+/// What the challenge asks the collector to produce, beyond the nonce (SEAM-13 §3.8, 0.16; provider-typed since
+/// 0.25). The verifier chooses it; row 6 compares the evidence with it, so the request travels inside the single-use
+/// challenge rather than beside it.
+#[derive(Debug, Clone, PartialEq, Eq)]
+#[non_exhaustive]
+pub enum EvidenceRequest {
+    /// Nothing beyond the nonce: every format whose row takes no selector.
+    None,
+    /// A provider selector for the format whose code is `provider`.
+    Provider {
+        /// The evidence-format code: the provider id (the table maps it to the owning provider). Equals the
+        /// challenge's format.
+        provider: u64,
+        /// The opaque selector.
+        selector: Selector,
+    },
+}
+
+/// Why an evidence request could not be built for a format.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+#[non_exhaustive]
+pub enum RequestError {
+    /// The format takes a selector and none was given.
+    SelectorRequired,
+    /// The format takes no selector and one was given.
+    SelectorNotTaken,
+    /// The selector is 0 or more than 256 bytes.
+    Selector(SelectorError),
+    /// The format's code is not in the table.
+    UnknownFormat,
+}
+
+impl EvidenceRequest {
+    /// The checked constructor (SEAM-13 §3.8, 0.25): the request for `format` with the selector its provider built.
+    /// `provider` is always `format`'s code, the selector is 1-256 bytes, and it is present exactly when the format's
+    /// table row takes one.
+    pub fn for_format(
+        format: EvidenceFormat,
+        selector: Option<Vec<u8>>,
+    ) -> Result<Self, RequestError> {
+        let row = format.row().ok_or(RequestError::UnknownFormat)?;
+        match (row.takes_selector, selector) {
+            (false, None) => Ok(EvidenceRequest::None),
+            (false, Some(_)) => Err(RequestError::SelectorNotTaken),
+            (true, None) => Err(RequestError::SelectorRequired),
+            (true, Some(bytes)) => Ok(EvidenceRequest::Provider {
+                provider: format.code(),
+                selector: Selector::new(bytes).map_err(RequestError::Selector)?,
+            }),
+        }
+    }
+
+    /// Whether this request fits `format`, from the table: a selector exactly when the row takes one, naming that
+    /// format's code as its provider, of 1-256 bytes.
+    pub fn fits(&self, format: EvidenceFormat) -> bool {
+        // SEAM-13 INV-ID-59: the takes-selector column of the static table decides, with provider == format
+        let Some(row) = format.row() else {
+            return false;
+        };
+        match self {
+            EvidenceRequest::None => !row.takes_selector,
+            EvidenceRequest::Provider { provider, selector } => {
+                row.takes_selector
+                    && *provider == format.code()
+                    && (1..=MAX_SELECTOR_LEN).contains(&selector.as_bytes().len())
+            }
+        }
+    }
+}
+
+/// Why a provider's registration was refused (SEAM-16 INV-EXT-83; SEAM-13 INV-ID-59). Any refusal stops the verifier
+/// before it serves.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+#[non_exhaustive]
+pub enum RegistrationError {
+    /// The code is absent from the table.
+    UnknownCode,
+    /// The table gives the code to core or to nobody, so no provider may register it.
+    NotProviderOwned,
+    /// The provider registered the code under a deployment profile other than the table's.
+    ProfileMismatch,
+    /// Another linked provider already holds the code.
+    Duplicate,
+}
+
+impl fmt::Display for RegistrationError {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.write_str(match self {
+            RegistrationError::UnknownCode => "format code absent from the SEAM-13 format table",
+            RegistrationError::NotProviderOwned => "format code not owned by a provider",
+            RegistrationError::ProfileMismatch => {
+                "format registered under another deployment profile"
+            }
+            RegistrationError::Duplicate => "format code already held by another provider",
+        })
+    }
+}
+
+impl std::error::Error for RegistrationError {}
+
+/// The format codes the linked attestation providers registered (SEAM-16 §3.19.6 item 5; SEAM-13 §3.8). Built at
+/// verifier start; a format with no registered provider gets no challenge and its evidence is refused.
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+pub struct ProviderRegistry {
+    held: Vec<u64>,
+}
+
+impl ProviderRegistry {
+    /// No provider: every hardware format is refused (the zero-provider verifier).
+    pub fn new() -> Self {
+        Self::default()
+    }
+
+    /// Register `code` under `profile`. Refused when the code is not in the table, is not provider-owned, is
+    /// registered under another profile than the table's, or is already held.
+    pub fn register(
+        &mut self,
+        code: u64,
+        profile: DeploymentProfile,
+    ) -> Result<(), RegistrationError> {
+        // SEAM-16 INV-EXT-83: registration fails closed on an unknown code, another profile or a duplicate
+        // SEAM-13 INV-ID-59: the table decides the code's owner and profile; a provider never widens them
+        let row = format_row(code).ok_or(RegistrationError::UnknownCode)?;
+        if !matches!(row.owner, FormatOwner::Provider(_)) {
+            return Err(RegistrationError::NotProviderOwned);
+        }
+        if row.profile != RowProfile::Only(profile) {
+            return Err(RegistrationError::ProfileMismatch);
+        }
+        if self.held.contains(&code) {
+            return Err(RegistrationError::Duplicate);
+        }
+        self.held.push(code);
+        Ok(())
+    }
+
+    /// Whether this verifier serves `format`: `DevelopmentNone` always (core), a provider format only when its
+    /// provider registered.
+    pub fn serves(&self, format: EvidenceFormat) -> bool {
+        match format {
+            EvidenceFormat::DevelopmentNone => true,
+            EvidenceFormat::Provider(c) => self.held.contains(&c.get()),
         }
     }
 }
@@ -436,7 +630,7 @@ pub struct Challenge<T: IdentityTypes> {
     pub purpose: ChallengePurpose,
     /// What the verifier expects from this node's admitted hardware class.
     pub format: EvidenceFormat,
-    /// What the collector must produce beyond the nonce (0.16): a TPM quote's PCR selection. Check 6 compares the
+    /// What the collector must produce beyond the nonce (0.16; a provider selector since 0.25). Row 6 compares the
     /// evidence with it.
     pub request: EvidenceRequest,
     /// Verifier clock, milliseconds.
@@ -458,7 +652,7 @@ impl<T: IdentityTypes> Clone for Challenge<T> {
             node: self.node.clone(),
             purpose: self.purpose,
             format: self.format,
-            request: self.request,
+            request: self.request.clone(),
             issued_at_ms: self.issued_at_ms,
             expires_at_ms: self.expires_at_ms,
             verifier: self.verifier.clone(),
@@ -512,8 +706,9 @@ pub struct ChallengeRequest<T: IdentityTypes> {
     pub purpose: ChallengePurpose,
     /// Expected format (from the node's admitted hardware class).
     pub format: EvidenceFormat,
-    /// What the collector must produce (0.16); must fit `format` ([`EvidenceRequest::fits`]). For `Tpm20QuoteV1`
-    /// the verifier builds it from the class's approved reference set ([`PcrSelection::from_reference_set`]).
+    /// What the collector must produce (0.16); must fit `format` ([`EvidenceRequest::fits`]). For a format that
+    /// takes a selector, the verifier builds it through the format's provider from the class's approved reference set
+    /// (`attest::LinkedProviders::request_for`, 0.25).
     pub request: EvidenceRequest,
     /// Issuing member.
     pub verifier: T::VerifierMemberId,
@@ -566,9 +761,12 @@ pub enum IssueError {
     RandomUnavailable,
     /// `now_ms + ttl` overflows.
     ClockOverflow,
-    /// The request does not fit the format (0.16): a TPM quote without a PCR selection, or a selection for another
-    /// format. A caller defect, like `DuplicateId`; nothing is stored.
+    /// The request does not fit the format (0.16): a selector-taking format without a selector, or a selector for a
+    /// format that takes none or for another format. A caller defect, like `DuplicateId`; nothing is stored.
     RequestMismatch,
+    /// No linked provider registered the format (0.25; SEAM-16 INV-EXT-83): no challenge is issued for it
+    /// (`ID_UNSUPPORTED_EVIDENCE_FORMAT`).
+    NoProvider,
 }
 
 impl IssueError {
@@ -576,6 +774,7 @@ impl IssueError {
     pub const fn code(self) -> Option<IdCode> {
         match self {
             IssueError::Overloaded => Some(IdCode::VerifierOverloaded),
+            IssueError::NoProvider => Some(IdCode::UnsupportedEvidenceFormat),
             IssueError::DuplicateId
             | IssueError::RandomUnavailable
             | IssueError::ClockOverflow
@@ -592,6 +791,7 @@ impl fmt::Display for IssueError {
             IssueError::RandomUnavailable => "CSPRNG unavailable",
             IssueError::ClockOverflow => "challenge expiry overflows",
             IssueError::RequestMismatch => "evidence request does not fit the format",
+            IssueError::NoProvider => "no attestation provider registered the format",
         })
     }
 }
@@ -604,9 +804,15 @@ impl std::error::Error for IssueError {}
 /// `ID_TIME_UNTRUSTED` before calling. A production implementation is the replicated verifier
 /// journal (OD-ID-03), so single use holds across members.
 pub trait ChallengeStore<T: IdentityTypes> {
-    /// Issue a challenge with a fresh 32-byte nonce. A request that does not fit the format
-    /// ([`EvidenceRequest::fits`]) is refused with [`IssueError::RequestMismatch`] before anything is stored (0.16).
-    fn issue(&mut self, req: ChallengeRequest<T>, now_ms: u64) -> Result<Challenge<T>, IssueError>;
+    /// Issue a challenge with a fresh 32-byte nonce. A format no linked provider registered is refused with
+    /// [`IssueError::NoProvider`] (0.25), and a request that does not fit the format ([`EvidenceRequest::fits`])
+    /// with [`IssueError::RequestMismatch`] (0.16), both before anything is stored.
+    fn issue(
+        &mut self,
+        req: ChallengeRequest<T>,
+        providers: &ProviderRegistry,
+        now_ms: u64,
+    ) -> Result<Challenge<T>, IssueError>;
 
     /// Consume the challenge for `node`. Unknown, expired or other-node ⇒ `ID_EVIDENCE_STALE`;
     /// already consumed ⇒ `ID_EVIDENCE_REPLAY`. A successful take is final: the challenge can never
@@ -661,7 +867,16 @@ impl<T: IdentityTypes> MemChallengeStore<T> {
 }
 
 impl<T: IdentityTypes> ChallengeStore<T> for MemChallengeStore<T> {
-    fn issue(&mut self, req: ChallengeRequest<T>, now_ms: u64) -> Result<Challenge<T>, IssueError> {
+    fn issue(
+        &mut self,
+        req: ChallengeRequest<T>,
+        providers: &ProviderRegistry,
+        now_ms: u64,
+    ) -> Result<Challenge<T>, IssueError> {
+        // SEAM-16 INV-EXT-83: the verifier issues no challenge for a format with no linked provider (0.25)
+        if !providers.serves(req.format) {
+            return Err(IssueError::NoProvider);
+        }
         // SEAM-13 INV-ID-06: the request travels in the single-use challenge, and only a request that fits the format
         // is issued (0.16); refused before anything is stored.
         if !req.request.fits(req.format) {
@@ -779,7 +994,7 @@ impl<T: IdentityTypes> fmt::Debug for EvidenceBundle<T> {
 
 #[cfg(test)]
 pub(crate) mod test_types {
-    use super::{DeploymentProfile, IdentityTypes};
+    use super::{DeploymentProfile, EvidenceFormat, IdentityTypes};
 
     /// Test-only identity types: plain integers and strings stand in for the SEAM-02 types.
     #[derive(Debug, Clone, PartialEq, Eq)]
@@ -811,131 +1026,253 @@ pub(crate) mod test_types {
             }
         }
     }
+
+    /// The format of a table code (test helper; every code a test names is in the table).
+    #[allow(clippy::expect_used)]
+    pub(crate) fn format(code: u64) -> EvidenceFormat {
+        EvidenceFormat::from_code(code).expect("a table code")
+    }
 }
 
 #[cfg(test)]
 mod tests {
-    use super::test_types::T;
+    use super::test_types::{T, format};
     use super::*;
+
+    /// Code 1: a `bluefield` provider format whose row takes no selector.
+    const CARD_FORMAT: u64 = 1;
+    /// Code 4: a `generic-host` provider format whose row takes a selector.
+    const SELECTOR_FORMAT: u64 = 4;
+
+    fn all_providers() -> ProviderRegistry {
+        let mut r = ProviderRegistry::new();
+        r.register(CARD_FORMAT, DeploymentProfile::Bluefield)
+            .expect("code 1");
+        r.register(SELECTOR_FORMAT, DeploymentProfile::GenericHost)
+            .expect("code 4");
+        r
+    }
 
     fn req(id: u64, node: u32) -> ChallengeRequest<T> {
         ChallengeRequest {
             id,
             node,
             purpose: ChallengePurpose::Enrollment,
-            format: EvidenceFormat::Bf3SpdmRedfishV1,
+            format: format(CARD_FORMAT),
             request: EvidenceRequest::None,
             verifier: 1,
             policy_generation: 1,
         }
     }
 
-    fn tpm_request(indices: &[u8]) -> EvidenceRequest {
-        EvidenceRequest::Tpm2Quote {
-            pcrs: PcrSelection::from_indices(indices).expect("selection"),
-        }
+    fn selector_request(bytes: &[u8]) -> EvidenceRequest {
+        EvidenceRequest::for_format(format(SELECTOR_FORMAT), Some(bytes.to_vec())).expect("fits")
     }
 
-    /// CT-ID-61 (issue part). DENY: a TPM challenge without a selection, and a selection on a BF3 or development
-    /// challenge, are refused before anything is stored (the ID stays free). PRESERVE: each fitting pair is issued
-    /// and the challenge carries its request; two challenges differing only in the request are not equal (MED-1).
+    /// The static format table (SEAM-13 §3.8, 0.25; INV-ID-59): the four codes with their owner, profile and
+    /// selector, signer and trust-root columns; 0 and 5 are absent; `DevelopmentNone` is core's and never a
+    /// `FormatCode`.
+    #[test]
+    fn ct_id_69_format_table_columns() {
+        let r1 = format_row(1).expect("1");
+        assert_eq!(r1.owner, FormatOwner::Provider("nv-stx-attest-bf3"));
+        assert_eq!(r1.profile, RowProfile::Only(DeploymentProfile::Bluefield));
+        assert!(!r1.takes_selector && !r1.names_signer && !r1.needs_trust_root);
+        let r2 = format_row(2).expect("2");
+        assert_eq!(r2.owner, FormatOwner::Unowned);
+        assert_eq!(r2.profile, RowProfile::Only(DeploymentProfile::Bluefield));
+        let r3 = format_row(3).expect("3");
+        assert_eq!(r3.owner, FormatOwner::Core);
+        assert_eq!(r3.profile, RowProfile::Both);
+        assert!(!r3.takes_selector);
+        let r4 = format_row(4).expect("4");
+        assert_eq!(r4.owner, FormatOwner::Provider("nv-stx-attest-tpm"));
+        assert_eq!(r4.profile, RowProfile::Only(DeploymentProfile::GenericHost));
+        assert!(r4.takes_selector && r4.names_signer && r4.needs_trust_root);
+        for absent in [0u64, 5, u64::MAX] {
+            assert_eq!(format_row(absent), None);
+            assert_eq!(EvidenceFormat::from_code(absent), None);
+        }
+        assert_eq!(FormatCode::new(3), None, "DevelopmentNone is core's");
+        assert_eq!(
+            EvidenceFormat::from_code(3),
+            Some(EvidenceFormat::DevelopmentNone)
+        );
+        for c in [1u64, 2, 3, 4] {
+            assert_eq!(
+                EvidenceFormat::from_code(c).map(EvidenceFormat::code),
+                Some(c)
+            );
+        }
+        // INV-ID-52 from the table: each profile admits its own rows and DevelopmentNone, never the other's.
+        let b = DeploymentProfile::Bluefield;
+        let g = DeploymentProfile::GenericHost;
+        assert!(b.admits(format(1)) && b.admits(format(2)) && b.admits(format(3)));
+        assert!(!b.admits(format(4)));
+        assert!(g.admits(format(4)) && g.admits(format(3)));
+        assert!(!g.admits(format(1)) && !g.admits(format(2)));
+    }
+
+    /// Registration (SEAM-16 INV-EXT-83 / CT-EXT-90 verifier half; SEAM-13 INV-ID-59, CT-ID-69). DENY: an unknown
+    /// code, code 4 under `bluefield`, code 1 under `generic-host`, the core and unowned codes 3 and 2, and a
+    /// duplicate. PRESERVE: code 4 under `generic-host` and code 1 under `bluefield`; a refused registration leaves
+    /// the registry unchanged.
+    #[test]
+    fn ct_id_69_registration_follows_the_table() {
+        let mut r = ProviderRegistry::new();
+        assert_eq!(
+            r.register(5, DeploymentProfile::GenericHost),
+            Err(RegistrationError::UnknownCode)
+        );
+        assert_eq!(
+            r.register(0, DeploymentProfile::Bluefield),
+            Err(RegistrationError::UnknownCode)
+        );
+        assert_eq!(
+            r.register(4, DeploymentProfile::Bluefield),
+            Err(RegistrationError::ProfileMismatch)
+        );
+        assert_eq!(
+            r.register(1, DeploymentProfile::GenericHost),
+            Err(RegistrationError::ProfileMismatch)
+        );
+        assert_eq!(
+            r.register(3, DeploymentProfile::Bluefield),
+            Err(RegistrationError::NotProviderOwned)
+        );
+        assert_eq!(
+            r.register(2, DeploymentProfile::Bluefield),
+            Err(RegistrationError::NotProviderOwned)
+        );
+        assert_eq!(r, ProviderRegistry::new(), "refusals register nothing");
+        assert!(!r.serves(format(4)) && !r.serves(format(1)));
+        assert!(r.serves(EvidenceFormat::DevelopmentNone));
+        r.register(4, DeploymentProfile::GenericHost).expect("4");
+        r.register(1, DeploymentProfile::Bluefield).expect("1");
+        assert_eq!(
+            r.register(4, DeploymentProfile::GenericHost),
+            Err(RegistrationError::Duplicate)
+        );
+        assert!(r.serves(format(4)) && r.serves(format(1)));
+        assert!(!r.serves(format(2)));
+    }
+
+    /// The checked request constructor and `fits` (SEAM-13 §3.8, 0.25; INV-ID-59). DENY: a selector of 0 and 257
+    /// bytes, a selector for a format that takes none, none for a format that takes one, and a request naming another
+    /// provider than its format. PRESERVE: selectors of 1 and 256 bytes, the boundary pair of the 0/257 DENY.
+    #[test]
+    fn ct_id_69_request_bounds_and_provider() {
+        assert_eq!(Selector::new(Vec::new()), Err(SelectorError::Empty));
+        assert_eq!(
+            Selector::new(vec![0; MAX_SELECTOR_LEN + 1]),
+            Err(SelectorError::TooLong)
+        );
+        let f4 = format(SELECTOR_FORMAT);
+        let f1 = format(CARD_FORMAT);
+        assert_eq!(
+            EvidenceRequest::for_format(f4, Some(Vec::new())),
+            Err(RequestError::Selector(SelectorError::Empty))
+        );
+        assert_eq!(
+            EvidenceRequest::for_format(f4, Some(vec![1; 257])),
+            Err(RequestError::Selector(SelectorError::TooLong))
+        );
+        assert_eq!(
+            EvidenceRequest::for_format(f4, None),
+            Err(RequestError::SelectorRequired)
+        );
+        assert_eq!(
+            EvidenceRequest::for_format(f1, Some(vec![1])),
+            Err(RequestError::SelectorNotTaken)
+        );
+        assert_eq!(
+            EvidenceRequest::for_format(f1, None),
+            Ok(EvidenceRequest::None)
+        );
+        for len in [1usize, MAX_SELECTOR_LEN] {
+            let r = EvidenceRequest::for_format(f4, Some(vec![7; len])).expect("boundary");
+            assert!(r.fits(f4), "{len}");
+            assert!(!r.fits(f1), "{len}");
+            assert!(!r.fits(EvidenceFormat::DevelopmentNone), "{len}");
+        }
+        // provider != format: built by hand, refused by `fits`
+        let wrong = EvidenceRequest::Provider {
+            provider: CARD_FORMAT,
+            selector: Selector::new(vec![1]).expect("1 byte"),
+        };
+        assert!(!wrong.fits(f4));
+        assert!(!EvidenceRequest::None.fits(f4));
+        assert!(EvidenceRequest::None.fits(f1));
+        assert!(EvidenceRequest::None.fits(EvidenceFormat::DevelopmentNone));
+    }
+
+    /// CT-ID-61 (issue part, neutral since 0.25) and CT-EXT-90 (issue half). DENY: a selector-taking format without a
+    /// selector, a selector on a selector-less or development challenge, and any provider format with no registered
+    /// provider (`NoProvider`), each refused before anything is stored (the ID stays free). PRESERVE: each fitting
+    /// pair is issued and the challenge carries its request; two challenges differing only in the request are not
+    /// equal (MED-1); a development challenge needs no provider.
     #[test]
     fn ct_id_61_issue_needs_a_fitting_request() {
+        let providers = all_providers();
         let mut store = MemChallengeStore::<T>::new(8, ChallengeTtl::default());
         let now = 5_000;
-        let mut tpm_none = req(1, 10);
-        tpm_none.format = EvidenceFormat::Tpm20QuoteV1;
-        assert_eq!(store.issue(tpm_none, now), Err(IssueError::RequestMismatch));
-        let mut bf3_sel = req(1, 10);
-        bf3_sel.request = tpm_request(&[0]);
-        assert_eq!(store.issue(bf3_sel, now), Err(IssueError::RequestMismatch));
+        let mut sel_none = req(1, 10);
+        sel_none.format = format(SELECTOR_FORMAT);
+        assert_eq!(
+            store.issue(sel_none, &providers, now),
+            Err(IssueError::RequestMismatch)
+        );
+        let mut card_sel = req(1, 10);
+        card_sel.request = selector_request(&[0]);
+        assert_eq!(
+            store.issue(card_sel, &providers, now),
+            Err(IssueError::RequestMismatch)
+        );
         let mut dev_sel = req(1, 10);
         dev_sel.format = EvidenceFormat::DevelopmentNone;
-        dev_sel.request = tpm_request(&[0]);
-        assert_eq!(store.issue(dev_sel, now), Err(IssueError::RequestMismatch));
+        dev_sel.request = selector_request(&[0]);
+        assert_eq!(
+            store.issue(dev_sel, &providers, now),
+            Err(IssueError::RequestMismatch)
+        );
         assert_eq!(IssueError::RequestMismatch.code(), None);
+        // CT-EXT-90 (issue half): zero providers issue no challenge for either hardware format.
+        let none = ProviderRegistry::new();
+        let mut sel = req(1, 10);
+        sel.format = format(SELECTOR_FORMAT);
+        sel.request = selector_request(&[0, 7]);
+        assert_eq!(
+            store.issue(sel.clone(), &none, now),
+            Err(IssueError::NoProvider)
+        );
+        assert_eq!(
+            store.issue(req(1, 10), &none, now),
+            Err(IssueError::NoProvider)
+        );
+        assert_eq!(
+            IssueError::NoProvider.code(),
+            Some(IdCode::UnsupportedEvidenceFormat)
+        );
 
         // PRESERVE: the refused ID 1 is still free; each fitting pair issues and carries its request.
-        let mut tpm = req(1, 10);
-        tpm.format = EvidenceFormat::Tpm20QuoteV1;
-        tpm.request = tpm_request(&[0, 7]);
-        let c = store.issue(tpm, now).expect("tpm issue");
-        assert_eq!(c.request, tpm_request(&[7, 0]));
-        let b = store.issue(req(2, 10), now).expect("bf3 issue");
+        let c = store.issue(sel, &providers, now).expect("selector issue");
+        assert_eq!(c.request, selector_request(&[0, 7]));
+        let b = store
+            .issue(req(2, 10), &providers, now)
+            .expect("card issue");
         assert_eq!(b.request, EvidenceRequest::None);
         let mut dev = req(3, 10);
         dev.format = EvidenceFormat::DevelopmentNone;
-        assert!(store.issue(dev, now).is_ok());
+        assert!(
+            store.issue(dev, &none, now).is_ok(),
+            "core format, no provider"
+        );
 
         let mut other = c.clone();
         assert_eq!(other, c);
-        other.request = tpm_request(&[0]);
+        other.request = selector_request(&[0]);
         assert_ne!(other, c, "the request is part of the challenge's identity");
         assert_eq!(store.take(&1, &10, now), Ok(c));
-    }
-
-    /// CT-ID-61 (selection part). DENY: empty, an index above 23 and a duplicate. PRESERVE: PCRs 0-23, ascending
-    /// indices from any order, and the marshalled `TPMS_PCR_SELECTION` for a selection spanning all three bytes,
-    /// derived by hand from Part 2 (bit j of byte i = PCR 8i+j): {0, 7, 8, 23} = `00 0B 03 81 01 80`.
-    #[test]
-    fn ct_id_61_pcr_selection_bounds_and_marshal() {
-        assert_eq!(
-            PcrSelection::from_indices(&[]),
-            Err(PcrSelectionError::Empty)
-        );
-        assert_eq!(
-            PcrSelection::from_indices(&[0, 24]),
-            Err(PcrSelectionError::IndexOutOfRange)
-        );
-        assert_eq!(
-            PcrSelection::from_indices(&[3, 3]),
-            Err(PcrSelectionError::Duplicate)
-        );
-        let all: Vec<u8> = (0..24).collect();
-        let s = PcrSelection::from_indices(&all).expect("0-23");
-        assert_eq!(s.indices(), all);
-        assert_eq!(s.marshal(), [0x00, 0x0B, 0x03, 0xFF, 0xFF, 0xFF]);
-        let s = PcrSelection::from_indices(&[23, 8, 0, 7]).expect("span");
-        assert_eq!(s.indices(), [0, 7, 8, 23]);
-        assert_eq!(s.marshal(), [0x00, 0x0B, 0x03, 0x81, 0x01, 0x80]);
-        assert_eq!(s.target(), "sha256:0,7,8,23");
-    }
-
-    /// CT-ID-61 (reference-set part). DENY: a measurement outside the SHA-256 bank, an index above 23 (also one
-    /// beyond `u8`) and a 31-byte digest. PRESERVE: the selection is exactly the set's indices.
-    #[test]
-    fn ct_id_61_selection_follows_the_reference_set() {
-        use crate::policy::{Measurement, ReferenceSet};
-        let m = |index: u32, alg: u16, len: usize| Measurement {
-            index,
-            alg,
-            digest: vec![7; len],
-        };
-        let refs = |ms: Vec<Measurement>| ReferenceSet::new(ms, 0).expect("refs");
-        let ok = refs(vec![m(7, TPM_ALG_SHA256, 32), m(0, TPM_ALG_SHA256, 32)]);
-        assert_eq!(
-            PcrSelection::from_reference_set(&ok).expect("ok").indices(),
-            [0, 7]
-        );
-        let cases = [
-            (m(1, 0x0004, 32), PcrSelectionError::WrongBank),
-            (
-                m(24, TPM_ALG_SHA256, 32),
-                PcrSelectionError::IndexOutOfRange,
-            ),
-            (
-                m(300, TPM_ALG_SHA256, 32),
-                PcrSelectionError::IndexOutOfRange,
-            ),
-            (
-                m(1, TPM_ALG_SHA256, 31),
-                PcrSelectionError::WrongDigestLength,
-            ),
-        ];
-        for (bad, want) in cases {
-            let set = refs(vec![m(0, TPM_ALG_SHA256, 32), bad]);
-            assert_eq!(PcrSelection::from_reference_set(&set), Err(want));
-        }
     }
 
     /// INV-ID-06 / CT-ID-05 (challenge-state part, unit level). DENY: expired, unknown,
@@ -944,22 +1281,29 @@ mod tests {
     /// other-node attempt does not burn it.
     #[test]
     fn challenge_store_single_use() {
+        let p = all_providers();
         let ttl = ChallengeTtl::default();
         let mut store = MemChallengeStore::<T>::new(2, ttl);
         let now = 1_000_000;
-        let c1 = store.issue(req(1, 10), now).expect("issue 1");
-        let c2 = store.issue(req(2, 10), now).expect("issue 2");
+        let c1 = store.issue(req(1, 10), &p, now).expect("issue 1");
+        let c2 = store.issue(req(2, 10), &p, now).expect("issue 2");
         assert_eq!(c1.expires_at_ms, now + 120_000);
         assert_ne!(c1.nonce, c2.nonce, "fresh nonce per challenge");
         assert_ne!(c1.nonce, [0u8; 32]);
 
         // Full store: refuse, never evict a live challenge.
-        assert_eq!(store.issue(req(3, 10), now), Err(IssueError::Overloaded));
+        assert_eq!(
+            store.issue(req(3, 10), &p, now),
+            Err(IssueError::Overloaded)
+        );
         assert_eq!(
             IssueError::Overloaded.code(),
             Some(IdCode::VerifierOverloaded)
         );
-        assert_eq!(store.issue(req(1, 10), now), Err(IssueError::DuplicateId));
+        assert_eq!(
+            store.issue(req(1, 10), &p, now),
+            Err(IssueError::DuplicateId)
+        );
 
         // Other node: STALE and not consumed.
         assert_eq!(store.take(&1, &11, now + 1), Err(IdCode::EvidenceStale));
@@ -978,12 +1322,12 @@ mod tests {
         // Expired entries were pruned, so the store has room again.
         let t = c2.expires_at_ms;
         assert_eq!(store.len_at(t), 0);
-        store.issue(req(3, 10), t).expect("issue after prune");
+        store.issue(req(3, 10), &p, t).expect("issue after prune");
         // A clock before the issue time is treated as expiry (fail closed; the challenge is lost).
         assert_eq!(store.take(&3, &10, t - 1), Err(IdCode::EvidenceStale));
         assert_eq!(store.take(&3, &10, t + 1), Err(IdCode::EvidenceStale));
         // The last valid instant is accepted.
-        let c4 = store.issue(req(4, 10), t + 20).expect("issue 4");
+        let c4 = store.issue(req(4, 10), &p, t + 20).expect("issue 4");
         assert_eq!(
             store.take(&4, &10, c4.expires_at_ms - 1).map(|c| c.id),
             Ok(4)
@@ -1009,9 +1353,16 @@ mod tests {
     fn issue_refuses_expiry_overflow() {
         let mut store = MemChallengeStore::<T>::new(4, ChallengeTtl::default());
         assert_eq!(
-            store.issue(req(1, 1), u64::MAX - 1),
+            store.issue(req(1, 1), &all_providers(), u64::MAX - 1),
             Err(IssueError::ClockOverflow)
         );
+    }
+
+    /// The trust-root wire strings are unchanged by the neutral names (decision key 23 text forms, 0.12).
+    #[test]
+    fn trust_root_text_forms_are_unchanged() {
+        assert_eq!(TrustRoot::HardwareVendor.as_str(), "tpm-vendor");
+        assert_eq!(TrustRoot::CloudProvider.as_str(), "aws");
     }
 
     #[test]

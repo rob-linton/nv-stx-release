@@ -437,6 +437,12 @@ fn object_row(d: &Path, extra: Value, env: &[(&str, &str)]) -> (bool, String) {
             "{name} started and neither stopped nor crashed every time: {log}\nrows: {rows:?}"
         );
     }
+    // the stop-order oracle the best-effort STOPPING=1 must not hide (nv-stx3's review of #581): the launcher stops
+    // each process before its notify listener, so a stub's STOPPING=1 always has a listener to reach
+    assert!(
+        !log.contains("stopping-notify-failed"),
+        "a stub's STOPPING=1 found no listener (stop order broken): {log}"
+    );
     let left: Vec<_> = std::fs::read_dir(&tmp).unwrap().collect();
     assert!(left.is_empty(), "precheck left scratch behind: {left:?}");
     std::fs::remove_dir(&tmp).unwrap();

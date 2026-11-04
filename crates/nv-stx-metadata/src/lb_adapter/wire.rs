@@ -16,24 +16,30 @@
 //! The prost mirrors in [`pb`] are hand-written from the proto and held to it by the golden fixtures in
 //! `schemas/rpc/fixtures/md-lb-adapter/v1/` (`tools/fixture-ref/md_lb_adapter.py`).
 
-use nv_stx_types::generation::{EndpointGeneration, InstanceGeneration, PolicyGeneration};
-use nv_stx_types::id::{
-    BucketId, EndpointId, InstanceId, InternalGenerationId, NamespaceId, PrincipalId,
+use nv_stx_types::generation::{
+    EndpointGeneration, InstanceGeneration, NamespaceEpoch, PolicyGeneration, ProfileVersion,
+    ProviderProfileGeneration,
 };
+use nv_stx_types::id::{
+    BucketId, EndpointId, InstanceId, InternalGenerationId, NamespaceId, NamespaceProfileId,
+    PrincipalId,
+};
+use nv_stx_types::profile::TrustClass;
 use nv_stx_types::{
     BucketContext, ByteRange, Cbe, CredentialRef, DomainError, InstanceRef, NamespaceScope,
-    PolicyGuardKey, PolicyGuardSet, PublicVersionSelector, VersionKind, VersionSeq,
+    PolicyGuardKey, PolicyGuardSet, ProviderRef, PublicVersionSelector, Selection, VersionKind,
+    VersionSeq,
 };
 use prost::Message;
 use zeroize::{Zeroize, Zeroizing};
 
-use core::num::NonZeroU64;
+use core::num::{NonZeroU16, NonZeroU64};
 
 use super::{
     BucketPolicyState, CandidateHolder, CredentialAnswer, GuardRead, LayoutTag, LbReadPlan,
-    LbVerifiedContext, LookupCredential, PageSummary, PolicyStateAnswer, ReadPlanToken,
-    ReadPolicyState, ResolveRead, ShapeReject, SigningKey, release_state_code,
-    release_state_from_code,
+    LbVerifiedContext, LookupCredential, NamespaceAuthorityView, PageSummary, PolicyStateAnswer,
+    ReadAudit, ReadPlanToken, ReadPolicyState, ResolveRead, ShapeReject, SigningKey,
+    release_state_code, release_state_from_code,
 };
 
 /// `LbReadPlan.etag`: at most 64 bytes (§3.6.11 R3, the stored ETag bound).
@@ -135,6 +141,32 @@ pub mod pb {
         pub bucket_owner: Option<Vec<u8>>,
         #[prost(bytes = "vec", optional, tag = "5")]
         pub namespace_owner: Option<Vec<u8>>,
+        #[prost(message, optional, tag = "6")]
+        pub namespace_authority: Option<NamespaceAuthorityView>,
+    }
+
+    /// `NamespaceAuthorityView` (SEAM-03 0.25). `read_audit` is the proto3 enum `ReadAudit`, carried as its `int32`
+    /// wire value (identical bytes to a prost enumeration).
+    #[derive(Clone, PartialEq, ::prost::Message)]
+    pub struct NamespaceAuthorityView {
+        #[prost(bytes = "vec", tag = "1")]
+        pub profile_id: Vec<u8>,
+        #[prost(uint64, tag = "2")]
+        pub profile_version: u64,
+        #[prost(uint32, tag = "3")]
+        pub trust_class: u32,
+        #[prost(uint64, tag = "4")]
+        pub policy_generation: u64,
+        #[prost(uint64, tag = "5")]
+        pub namespace_epoch: u64,
+        #[prost(uint32, tag = "6")]
+        pub storage_format_version: u32,
+        #[prost(bytes = "vec", tag = "7")]
+        pub authz_selection: Vec<u8>,
+        #[prost(int32, tag = "8")]
+        pub read_audit: i32,
+        #[prost(uint64, tag = "9")]
+        pub storage_provider_profile_generation: u64,
     }
 
     /// `BucketPolicyState` (SEAM-03 0.16, D13). `Debug` shows the document's length only.
@@ -545,7 +577,84 @@ pub fn encode_policy_state_answer(
         }),
         bucket_owner: a.bucket_owner.map(|p| p.as_bytes().to_vec()),
         namespace_owner: a.namespace_owner.map(|p| p.as_bytes().to_vec()),
+        namespace_authority: Some(view_to_pb(&a.namespace_authority)),
     }))
+}
+
+fn trust_class_code(t: TrustClass) -> u32 {
+    match t {
+        TrustClass::TrustedInfrastructure => 1,
+        TrustClass::ConfidentialNamespace => 2,
+    }
+}
+
+fn view_to_pb(v: &NamespaceAuthorityView) -> pb::NamespaceAuthorityView {
+    pb::NamespaceAuthorityView {
+        profile_id: v.profile_id.as_bytes().to_vec(),
+        profile_version: v.profile_version.get(),
+        trust_class: trust_class_code(v.trust_class),
+        policy_generation: v.policy_generation.get(),
+        namespace_epoch: v.namespace_epoch.get(),
+        storage_format_version: u32::from(v.storage_format_version.get()),
+        authz_selection: v.authz_selection.to_cbe_vec(),
+        read_audit: v.read_audit.code(),
+        storage_provider_profile_generation: v.storage_provider_profile_generation.get(),
+    }
+}
+
+// SEAM-03 INV-MD-38 OD-MD-36: (0.25) every view field is explicit and checked; a zero, an unlisted code or a selection
+// that is not exactly one canonical DM-CBE value is refused, never read as a default
+fn view_from_pb(v: &pb::NamespaceAuthorityView) -> Result<NamespaceAuthorityView, ShapeReject> {
+    let view = NamespaceAuthorityView {
+        profile_id: id(
+            &v.profile_id,
+            NamespaceProfileId::from_bytes,
+            OP_POLICY,
+            "profile_id is not a 16-byte non-zero id",
+        )?,
+        profile_version: generation(
+            v.profile_version,
+            ProfileVersion::new,
+            OP_POLICY,
+            "profile_version is 0",
+        )?,
+        trust_class: match v.trust_class {
+            1 => TrustClass::TrustedInfrastructure,
+            // decoded as a class so that check_shape refuses it with its own reason (INV-DM-11)
+            2 => TrustClass::ConfidentialNamespace,
+            _ => return Err(reject(OP_POLICY, "trust_class unspecified or unknown")),
+        },
+        policy_generation: generation(
+            v.policy_generation,
+            PolicyGeneration::new,
+            OP_POLICY,
+            "view policy_generation is 0",
+        )?,
+        namespace_epoch: generation(
+            v.namespace_epoch,
+            NamespaceEpoch::new,
+            OP_POLICY,
+            "namespace_epoch is 0",
+        )?,
+        storage_format_version: u16::try_from(v.storage_format_version)
+            .ok()
+            .and_then(NonZeroU16::new)
+            .ok_or_else(|| reject(OP_POLICY, "storage_format_version is not 1..=65535"))?,
+        authz_selection: cbe::<Selection<ProviderRef>>(
+            &v.authz_selection,
+            OP_POLICY,
+            "authz_selection is not a Selection<ProviderRef>",
+        )?,
+        read_audit: ReadAudit::from_code(v.read_audit)?,
+        storage_provider_profile_generation: generation(
+            v.storage_provider_profile_generation,
+            ProviderProfileGeneration::new,
+            OP_POLICY,
+            "storage_provider_profile_generation is 0",
+        )?,
+    };
+    view.check_shape()?;
+    Ok(view)
 }
 
 /// Decodes a `PolicyStateAnswer` and checks it against the request it answers (§3.16).
@@ -608,6 +717,13 @@ pub fn decode_policy_state_answer(
                 )
             })
             .transpose()?,
+        // SEAM-03 INV-MD-38 OD-MD-36: (0.25) the view is required; an answer without it is refused, never read as
+        // "no view"
+        namespace_authority: view_from_pb(
+            w.namespace_authority
+                .as_ref()
+                .ok_or_else(|| reject(OP_POLICY, "namespace_authority absent"))?,
+        )?,
     };
     a.check_against(request)?;
     Ok(a)

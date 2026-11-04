@@ -179,8 +179,9 @@ fn ct_id_03_reference_decisions_verify_and_reencode() {
         assert_eq!(sep, field(&c.expect, "separation"), "[{}]", c.name);
         let root = match d.common.trust_root {
             None => "none",
-            Some(TrustRoot::TpmVendor) => "tpm-vendor",
-            Some(TrustRoot::Aws) => "aws",
+            // the 0.25 neutral Rust names keep key 23's codes and text forms (vector bytes unchanged)
+            Some(TrustRoot::HardwareVendor) => "tpm-vendor",
+            Some(TrustRoot::CloudProvider) => "aws",
             Some(_) => "other",
         };
         assert_eq!(root, field(&c.expect, "trust_root"), "[{}]", c.name);

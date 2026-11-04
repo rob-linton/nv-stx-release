@@ -271,8 +271,9 @@ fn ct_rpc_02_exec_bodies_truncated() {
         }
         n += 1;
     }
+    // 93 before SEAM-08 0.10 added the four PUT-generation cases
     assert_eq!(
-        n, 93,
+        n, 97,
         "every golden case but the two unknown-variant ones and the MAC input"
     );
 }
@@ -362,6 +363,7 @@ const FIELDS: &[(&str, &str, &str, u32)] = &[
     ("exec", "PutTarget", "bucket", 1),
     ("exec", "PutTarget", "key", 2),
     ("exec", "PutTarget", "declared_len", 3),
+    ("exec", "PutTarget", "generation", 4),
     ("exec", "ByteRange", "start", 1),
     ("exec", "ByteRange", "end_exclusive", 2),
     ("exec", "CreditRef", "grant_id", 1),

@@ -21,23 +21,30 @@
     clippy::indexing_slicing
 )]
 
-use std::num::NonZeroU64;
+use std::num::{NonZeroU16, NonZeroU64};
 
-use nv_stx_metadata::lb_adapter::{
-    BUCKET_POLICY_DOCUMENT_MAX, BucketPolicyState, GuardRead, PolicyStateAnswer, ReadPolicyState,
+use nv_stx_metadata::lb_adapter::wire::{
+    decode_policy_state_answer, encode_policy_state_answer, pb,
 };
+use nv_stx_metadata::lb_adapter::{
+    BUCKET_POLICY_DOCUMENT_MAX, BucketPolicyState, GuardRead, NamespaceAuthorityView,
+    PolicyStateAnswer, ReadAudit, ReadPolicyState,
+};
+use nv_stx_types::artifact::ArtifactDigest;
 use nv_stx_types::generation::{
-    BucketGeneration, CredentialGeneration, EndpointGeneration, PipelineGeneration,
+    BucketGeneration, CredentialGeneration, EndpointGeneration, NamespaceEpoch, PipelineGeneration,
+    PolicyGeneration, ProfileVersion, ProviderProfileGeneration,
 };
 use nv_stx_types::id::{
-    BucketEncryptionProfileId, BucketId, CredentialId, EndpointId, PrincipalId, SecurityDomainId,
-    TenantId,
+    BucketEncryptionProfileId, BucketId, CredentialId, EndpointId, NamespaceProfileId, PackageId,
+    PrincipalId, ReleaseId, SecurityDomainId, TenantId,
 };
-use nv_stx_types::profile::Selection;
+use nv_stx_types::profile::{Selection, TrustClass};
 use nv_stx_types::{
     BucketContext, BucketEncryptionSummary, Cbe, CredentialRef, EncryptionSummary, FolderPrefix,
-    PolicyGuardKey,
+    PolicyGuardKey, ProviderRef,
 };
+use prost::Message;
 
 fn bucket_id(b: u8) -> BucketId {
     BucketId::from_bytes([b; 16]).unwrap()
@@ -150,8 +157,37 @@ fn present(g: u64) -> GuardRead {
     GuardRead::Present(NonZeroU64::new(g).unwrap())
 }
 
+/// A valid SEAM-03 0.25 `NamespaceAuthorityView` at policy generation `pg`, written by hand from the §3.16 field table.
+fn view(pg: u64) -> NamespaceAuthorityView {
+    NamespaceAuthorityView {
+        profile_id: NamespaceProfileId::from_bytes([0x60; 16]).unwrap(),
+        profile_version: ProfileVersion::new(2).unwrap(),
+        trust_class: TrustClass::TrustedInfrastructure,
+        policy_generation: PolicyGeneration::new(pg).unwrap(),
+        namespace_epoch: NamespaceEpoch::new(3).unwrap(),
+        storage_format_version: NonZeroU16::new(1).unwrap(),
+        authz_selection: Selection::None,
+        read_audit: ReadAudit::NotRequired,
+        storage_provider_profile_generation: ProviderProfileGeneration::new(5).unwrap(),
+    }
+}
+
+/// The view for an answer whose subject is another rule: its generation is the answer's `NsPolicy` value (every
+/// `NsPolicy` key of these answers carries one value), or 1 when none is answered.
+fn view_for(guards: &[(PolicyGuardKey, GuardRead)]) -> NamespaceAuthorityView {
+    let pg = guards
+        .iter()
+        .find_map(|(k, r)| match (k, r) {
+            (PolicyGuardKey::NsPolicy { .. }, GuardRead::Present(g)) => Some(g.get()),
+            _ => None,
+        })
+        .unwrap_or(1);
+    view(pg)
+}
+
 fn answer(guards: Vec<(PolicyGuardKey, GuardRead)>) -> PolicyStateAnswer {
     PolicyStateAnswer {
+        namespace_authority: view_for(&guards),
         guards,
         bucket: None,
         bucket_policy: None,
@@ -210,6 +246,7 @@ fn ct_md_65_policy_state_answer_bucket_only_when_named() {
         bucket_owner: bucket.as_ref().map(|_| owner(0x51)),
         bucket,
         namespace_owner: Some(owner(0x52)),
+        namespace_authority: view(3),
     };
     // PRESERVE: a named bucket answered with its context, or with `None` when the name is not a bucket here
     assert!(with(Some(ctx.clone())).check_against(&named).is_ok());
@@ -247,6 +284,7 @@ fn ct_md_65_policy_state_bucket_policy_d13() {
             bucket,
             bucket_policy: p,
             namespace_owner: None,
+            namespace_authority: view(3),
         }
     };
     let doc: &[u8] = br#"{"version":"nv-stx-bucket-policy/1","statements":[]}"#;
@@ -319,6 +357,7 @@ fn ct_md_65_policy_state_bucket_policy_d13() {
         bucket_policy: Some(policy(9, None)),
         bucket_owner: Some(owner(0x51)),
         namespace_owner: None,
+        namespace_authority: view(1),
     };
     assert!(a.check_against(&other).is_ok());
     // the document is never rendered
@@ -430,6 +469,7 @@ fn ct_md_65_policy_state_owners() {
             bucket,
             bucket_owner: bo,
             namespace_owner: no,
+            namespace_authority: view(3),
         }
     };
     // PRESERVE: an owned bucket with its owner, with and without a namespace owner
@@ -454,4 +494,151 @@ fn ct_md_65_policy_state_owners() {
         .check_against(&named)
         .unwrap_err();
     assert!(format!("{e:?}").contains("bucket_owner"), "{e:?}");
+}
+
+/// SEAM-03 0.25 (OD-MD-36; owner ruling of lane nv-stx, 4 November 2026): the view's `policy_generation` equals every
+/// answered `NsPolicy` stripe, whichever stripe the request named; a mismatch fails closed (never "the newer wins"),
+/// and a request naming no `NsPolicy` accepts any valid generation.
+#[test]
+fn ct_md_65_view_generation_agrees_with_every_answered_ns_policy_stripe() {
+    let one = |stripe: u16, g: u64, pg: u64| {
+        let r = req(vec![PolicyGuardKey::NsPolicy { stripe }], None);
+        let a = PolicyStateAnswer {
+            guards: vec![(PolicyGuardKey::NsPolicy { stripe }, present(g))],
+            namespace_authority: view(pg),
+            ..answer(Vec::new())
+        };
+        a.check_against(&r)
+    };
+    for stripe in [0, 5] {
+        // PRESERVE: the matching generation
+        assert!(one(stripe, 9, 9).is_ok(), "stripe {stripe}");
+        // DENY: older and newer views both refuse, for the agreement's reason
+        for pg in [8, 10] {
+            let e = one(stripe, 9, pg).unwrap_err();
+            assert!(
+                e.why.contains("differs from the view's policy_generation"),
+                "stripe {stripe} view {pg}: {e:?}"
+            );
+            assert!(!e.is_evidence_rejection());
+        }
+    }
+    // DENY: two stripes, one of which disagrees (the agreement is per answered stripe, not stripe 0 alone)
+    let r = req(
+        vec![
+            PolicyGuardKey::NsPolicy { stripe: 0 },
+            PolicyGuardKey::NsPolicy { stripe: 7 },
+        ],
+        None,
+    );
+    let two = |g7: u64| PolicyStateAnswer {
+        guards: vec![
+            (PolicyGuardKey::NsPolicy { stripe: 0 }, present(9)),
+            (PolicyGuardKey::NsPolicy { stripe: 7 }, present(g7)),
+        ],
+        namespace_authority: view(9),
+        ..answer(Vec::new())
+    };
+    assert!(two(9).check_against(&r).is_ok());
+    assert!(two(10).check_against(&r).is_err());
+    // PRESERVE: no NsPolicy key named, so any valid view generation is accepted
+    let r = req(vec![PolicyGuardKey::TenantMirror], None);
+    for pg in [1, 4, u64::MAX] {
+        let a = PolicyStateAnswer {
+            guards: vec![(PolicyGuardKey::TenantMirror, present(4))],
+            namespace_authority: view(pg),
+            ..answer(Vec::new())
+        };
+        assert!(a.check_against(&r).is_ok(), "view {pg}");
+    }
+}
+
+/// SEAM-03 0.25: the trust class is the one view rule the types cannot hold. A baseline broker answers only
+/// `TrustedInfrastructure`; `ConfidentialNamespace` is refused by `check_shape` and so by every answer check
+/// (MVP §4 L333; SEAM-02 INV-DM-11).
+#[test]
+fn ct_md_65_view_refuses_confidential_namespace() {
+    let r = req(vec![PolicyGuardKey::NsPolicy { stripe: 3 }], None);
+    let a = answer(vec![(PolicyGuardKey::NsPolicy { stripe: 3 }, present(4))]);
+    // PRESERVE
+    assert!(a.namespace_authority.check_shape().is_ok());
+    assert!(a.check_against(&r).is_ok());
+    // DENY
+    let mut c = a.clone();
+    c.namespace_authority.trust_class = TrustClass::ConfidentialNamespace;
+    assert!(c.namespace_authority.check_shape().is_err());
+    let e = c.check_against(&r).unwrap_err();
+    assert!(e.why.contains("trust_class"), "{e:?}");
+}
+
+/// SEAM-03 0.25: each view field's invalid wire value is refused at decode, each with a valid control. The bytes are a
+/// valid encoded answer whose prost mirror has one field changed, so each case breaks exactly one rule.
+#[test]
+fn ct_md_65_view_each_field_refused_on_the_wire() {
+    let r = req(vec![PolicyGuardKey::NsPolicy { stripe: 3 }], None);
+    let good = answer(vec![(PolicyGuardKey::NsPolicy { stripe: 3 }, present(4))]);
+    let bytes = encode_policy_state_answer(&good, &r).unwrap();
+    let base = pb::PolicyStateAnswer::decode(bytes.as_slice()).unwrap();
+    let with = |f: &dyn Fn(&mut pb::NamespaceAuthorityView)| {
+        let mut m = base.clone();
+        f(m.namespace_authority.as_mut().unwrap());
+        decode_policy_state_answer(&m.encode_to_vec(), &r)
+    };
+    // PRESERVE: the untouched answer, the selected-provider form and both audit values decode
+    assert_eq!(decode_policy_state_answer(&bytes, &r).unwrap(), good);
+    let provider = Selection::Selected(ProviderRef {
+        package: PackageId::from_bytes([0x61; 16]).unwrap(),
+        release: ReleaseId::from_bytes([0x62; 16]).unwrap(),
+        release_digest: ArtifactDigest::from_cbe([0x63; 32]),
+    });
+    let sel = provider.to_cbe_vec();
+    assert_eq!(sel.len(), 66, "harness: a selected provider is 66 bytes");
+    assert!(with(&|v| v.authz_selection = sel.clone()).is_ok());
+    assert!(with(&|v| v.read_audit = 2).is_ok());
+    assert!(with(&|v| v.storage_format_version = 65_535).is_ok());
+    assert!(with(&|v| v.storage_provider_profile_generation = 1).is_ok());
+    // DENY: one field at a time
+    type Mutate<'a> = &'a dyn Fn(&mut pb::NamespaceAuthorityView);
+    let refused: [(&str, Mutate<'_>); 16] = [
+        ("profile_id zero", &|v| v.profile_id = vec![0; 16]),
+        ("profile_id 15 bytes", &|v| v.profile_id = vec![0x60; 15]),
+        ("profile_version 0", &|v| v.profile_version = 0),
+        ("trust_class 0", &|v| v.trust_class = 0),
+        ("trust_class 2", &|v| v.trust_class = 2),
+        ("trust_class 3", &|v| v.trust_class = 3),
+        ("policy_generation 0", &|v| v.policy_generation = 0),
+        ("namespace_epoch 0", &|v| v.namespace_epoch = 0),
+        ("storage_format_version 0", &|v| {
+            v.storage_format_version = 0
+        }),
+        ("storage_format_version 65536", &|v| {
+            v.storage_format_version = 65_536
+        }),
+        ("authz_selection 3 bytes", &|v| {
+            v.authz_selection = vec![0x00, 0x01, 0x00]
+        }),
+        ("authz_selection code 3", &|v| {
+            v.authz_selection = vec![0x00, 0x03]
+        }),
+        ("read_audit 0", &|v| v.read_audit = 0),
+        ("read_audit 3", &|v| v.read_audit = 3),
+        ("storage_provider_profile_generation 0", &|v| {
+            v.storage_provider_profile_generation = 0
+        }),
+        ("authz_selection empty", &|v| v.authz_selection = Vec::new()),
+    ];
+    for (what, f) in refused {
+        assert!(with(f).is_err(), "{what} accepted");
+    }
+    // DENY: an answer without the view at all (it is required)
+    let mut none = base.clone();
+    none.namespace_authority = None;
+    let e = decode_policy_state_answer(&none.encode_to_vec(), &r).unwrap_err();
+    assert!(e.why.contains("namespace_authority absent"), "{e:?}");
+    // ReadAudit has no "unspecified" value: only 1 and 2 are codes
+    assert_eq!(ReadAudit::from_code(1).unwrap(), ReadAudit::NotRequired);
+    assert_eq!(ReadAudit::from_code(2).unwrap(), ReadAudit::Required);
+    for c in [0, 3, -1, i32::MAX] {
+        assert!(ReadAudit::from_code(c).is_err(), "{c}");
+    }
 }

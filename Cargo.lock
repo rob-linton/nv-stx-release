@@ -2018,6 +2018,21 @@ name = "nv-stx-alloc-count"
 version = "0.1.0"
 
 [[package]]
+name = "nv-stx-attest-bf3"
+version = "0.1.0"
+dependencies = [
+ "nv-stx-identity",
+]
+
+[[package]]
+name = "nv-stx-attest-tpm"
+version = "0.1.0"
+dependencies = [
+ "aws-lc-rs",
+ "nv-stx-identity",
+]
+
+[[package]]
 name = "nv-stx-auth"
 version = "0.1.0"
 dependencies = [
@@ -2539,10 +2554,13 @@ dependencies = [
  "nv-stx-alloc-count",
  "nv-stx-encoded-store",
  "nv-stx-errors",
+ "nv-stx-format",
  "nv-stx-kernel",
+ "nv-stx-metadata",
  "nv-stx-telemetry",
  "nv-stx-types",
  "tokio",
+ "tracing",
 ]
 
 [[package]]
@@ -2680,6 +2698,7 @@ version = "0.1.0"
 dependencies = [
  "aws-lc-rs",
  "nv-stx-admission",
+ "nv-stx-alloc-count",
  "nv-stx-auth",
  "nv-stx-backup",
  "nv-stx-billing",
@@ -2774,6 +2793,8 @@ dependencies = [
 name = "nv-stx-verifier"
 version = "0.1.0"
 dependencies = [
+ "nv-stx-attest-bf3",
+ "nv-stx-attest-tpm",
  "nv-stx-config",
  "nv-stx-errors",
  "nv-stx-identity",

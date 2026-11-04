@@ -1,0 +1,34 @@
+; x-nv-stx-seam: SEAM-14
+; x-nv-stx-seam-version: 0.16
+;
+; AUZ's host-journal payloads (SEAM-14 §3.19, SEAM-19 §3.20). Each payload is one nvstx-dcbor-v1 item (SEAM-02
+; §3.16b), framed by the journal with its record_type and payload_version. The codec (nv_stx_auth::node::journal),
+; its golden vectors (crates/nv-stx-auth/tests/vectors/host-journal-auz-v1.txt) and their independent reference
+; generator (tools/fixture-ref/auz_host_journal_ref.py) arrive with WP-D0-05 S4b; none exists yet.
+; 0x0061 SessionRevocation and the AUZ fields of 0x8012 RecoveryPolicy are not defined yet.
+
+; record_type 0x8060 LocalAccountVerifier, payload_version 1. Unknown keys are refused; a new field is
+; payload_version 2. The fold rules (latest record per credential_id wins; principal_id, realm and login never change
+; for one credential_id; the generation never decreases; revoked is final; one login maps to one credential; a
+; journal that breaks any of them is damaged) are SEAM-14 §3.19's, since CDDL cannot state them.
+local-account-verifier-v1 = {
+  1 => bstr .size 16,             ; credential_id: SEAM-02 CredentialId raw bytes
+  2 => bstr .size 16,             ; principal_id: SEAM-02 PrincipalId raw bytes
+  3 => bstr .size 16,             ; realm: SEAM-02 RealmId raw bytes (always the node realm)
+  4 => tstr .size (1..64),        ; login: LoginName; the SEAM-14 §3.3 grammar is checked on decode
+  5 => tstr .size (1..128),       ; verifier: PhcString; decode applies the SEAM-14 §3.4 verify rules (Argon2id
+                                  ; v1.3, 16-byte salt, 32-byte output, parameters exactly m, t and p (no keyid or
+                                  ; data) within floor and ceiling); the longest the ceiling allows is 99 bytes
+                                  ; ($argon2id$v=19$m=262144,t=10,p=4$<22>$<43>)
+  6 => uint .ge 1,                ; generation: CredentialGeneration
+  7 => bool,                      ; must_change
+  8 => credential-state,
+  9 => [0*4 node-local-role],     ; node roles: sorted strictly ascending (bytewise), so unique
+}
+credential-state = 1 / 2 / 3      ; 1 active, 2 disabled, 3 revoked
+; The rows of the SEAM-14 §3.19 node-role table (the table after "Node roles evaluated by the built-in
+; `NodeAdminEvaluator`") whose "Obtained by" cell begins with `node-local account`. That table stays the registry;
+; the S4b codec test checks that this list equals its node-local-account rows.
+node-local-role = "node.admin" / "node.kms-officer" / "node.operator" / "node.read-only"
+; Anything outside these rules (a login, verifier or role CDDL admits but SEAM-14 does not, any other role text, an
+; unsorted or duplicated role list) is a damaged record: refused on decode, fail closed, never skipped.

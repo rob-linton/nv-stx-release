@@ -30,6 +30,7 @@ Output: one case per line, tab-separated: name, message, body hex, verdict.
   same with {0, 1, 5}), meta-response-<method> (meta::take_response_body for META method 1, 4 or 8). Their bodies are
   SEAM-03's own golden bodies from schemas/rpc/fixtures/md-lb-adapter/v1/cases.hex; a verdict `ok:<name>` names the
   SEAM-03 case the carried body must equal byte for byte.
+  SEAM-08 0.10 adds PutTarget field 4 `generation` (5A*16 in every valid put target) and four BadId cases for it.
 Regenerate: python3 -I tools/fixture-ref/nvrpc_exec.py schemas/rpc/v1/fixtures/exec.v1/cases.tsv
 Check:      python3 -I tools/fixture-ref/nvrpc_exec.py --check schemas/rpc/v1/fixtures/exec.v1/cases.tsv
 """
@@ -165,8 +166,13 @@ def read_target(generation=bytes([0x77] * 16), rng=None):
     return b(1, bytes([0x66] * 16)) + b(2, KEY) + b(3, generation) + msg(4, rng)
 
 
-def put_target(declared=None, k=KEY):
-    return b(1, bytes([0x66] * 16)) + b(2, k) + opt_u(3, declared)
+# SEAM-08 0.10 (INV-RPC-37): a put target carries field 4, the 16-byte InternalGenerationId the lb kernel minted with
+# the PUT token. `generation=b""` writes nothing (proto3 implicit presence), which is also the 0.9 wire form.
+PUT_GENERATION = bytes([0x5A] * 16)
+
+
+def put_target(declared=None, k=KEY, generation=PUT_GENERATION):
+    return b(1, bytes([0x66] * 16)) + b(2, k) + opt_u(3, declared) + b(4, generation)
 
 
 def target(kind_tag, body):
@@ -322,6 +328,16 @@ def cases():
          "Unexpected"),
         ("pins-epoch-differs", "envelope", envelope(18, dispatch(pn=pins(epoch=3))), "Inconsistent"),
         ("zero-capability-id", "envelope", envelope(18, dispatch(cap_id=bytes(16))), "BadId"),
+        # SEAM-08 0.10 (INV-RPC-37, CT-RPC-53 (a)): the PUT generation is exactly 16 bytes and not all zeros; absent is
+        # also the decodable 0.9 form of a put target (no field 4), refused the same way
+        ("dispatch-put-no-generation", "envelope",
+         envelope(18, dispatch(tgt=target(2, put_target(declared=0, generation=b"")))), "BadId"),
+        ("dispatch-put-generation-zero", "envelope",
+         envelope(18, dispatch(tgt=target(2, put_target(declared=0, generation=bytes(16))))), "BadId"),
+        ("dispatch-put-generation-15", "envelope",
+         envelope(18, dispatch(tgt=target(2, put_target(declared=0, generation=bytes([0x5A] * 15))))), "BadId"),
+        ("dispatch-put-generation-17", "envelope",
+         envelope(18, dispatch(tgt=target(2, put_target(declared=0, generation=bytes([0x5A] * 17))))), "BadId"),
         # --- responses: decode and re-encode only (no validator: the status rules are the session's)
         ("response-credit-grant", "response", response(0, body_tag=16, body=credit_grant()), "-"),
         ("response-completed-committed", "response",

@@ -20,6 +20,16 @@ nv-stx-encoded-store = { workspace = true }
 # SEAM-05 0.3 §3.12: the pipeline digest (SHA-256) and the engine's running payload digest for permit matching;
 # aws-lc-rs is the workspace's one crypto API (SEAM-01 INV-WS-10)
 aws-lc-rs = { workspace = true }
+# X5-c3 (pipeline::get): SEAM-03 §3.7b, the GET's one read-only snapshot (resolve, release row 0x81, manifest page
+# 0x20, RecordDirectory 0x22) through MetadataAuthority::read_snapshot (L2; no feature, never test-doubles)
+nv-stx-metadata = { workspace = true }
+# X5-c3: SEAM-04 §3.13 manifest verify_root/decode and §3.14 locator decode; the record header the store returns (L1)
+nv-stx-format = { workspace = true }
+# X5-c3: the kernel buffer broker (HostPool, HostLease::into_verified, VerifiedLease; SEAM-09 §3.4 0.12). Feature
+# `buffers` only: object-io never names transport's sealed `seal_record`, `mint` or `set_written` (SEAM-01 CT-WS-66)
+nv-stx-kernel = { workspace = true, features = ["buffers"] }
+# X5-c3: SEAM-18 warn record of a detected GET integrity failure (kind, generation, record ID; never bytes or keys)
+tracing = { workspace = true }
 
 [dev-dependencies]
 tokio = { workspace = true, features = ["sync", "rt", "rt-multi-thread", "macros", "time", "test-util"] }

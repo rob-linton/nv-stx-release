@@ -41,7 +41,9 @@ pub fn parse_tree(out: &str) -> Vec<Node> {
     seen.into_values().collect()
 }
 
-/// Feature names that may never be resolved in a release artifact (SEAM-01 §3.9; INV-WS-15, -16).
+/// Feature names that may never be resolved in a release artifact (SEAM-01 §3.9; INV-WS-15, -16). Since 0.49 this
+/// includes `bed-test-pki`, the bed tests' scratch CA (SEAM-13 §3.15a); `xtask dist` also refuses every
+/// `layers.toml` `[mint.dev-only]` key by itself, so this list is the belt, not the only copy.
 pub fn forbidden_feature(name: &str) -> bool {
     [
         "insecure",
@@ -53,7 +55,14 @@ pub fn forbidden_feature(name: &str) -> bool {
     ]
     .iter()
     .any(|p| name.starts_with(p))
-        || ["dev-mode", "test-doubles", "hazmat", "deterministic-rng"].contains(&name)
+        || [
+            "dev-mode",
+            "test-doubles",
+            "hazmat",
+            "deterministic-rng",
+            "bed-test-pki",
+        ]
+        .contains(&name)
 }
 
 /// Third-party crates of the test tier only (SEAM-01 0.33, INV-WS-59): the AWS SDK for Rust of the DEV-0 S3 test
@@ -118,6 +127,34 @@ mod tests {
             name: name.to_owned(),
             version: "1.0.0".to_owned(),
             features: features.iter().map(|s| (*s).to_owned()).collect(),
+        }
+    }
+
+    /// CT-WS-06 (SEAM-01 0.49), the predicate. DENY: the test-tooling names, `bed-test-pki` (the bed's scratch CA)
+    /// among them, and the prefixes. PRESERVE: the bed build's product features `bed-files` and `bed-file-identity`,
+    /// and names that only contain a forbidden word.
+    #[test]
+    fn ct_ws_06_forbidden_feature_names() {
+        for f in [
+            "test-doubles",
+            "hazmat",
+            "deterministic-rng",
+            "dev-mode",
+            "bed-test-pki",
+            "insecure-tls",
+            "skip-verify",
+            "fake-clock",
+        ] {
+            assert!(forbidden_feature(f), "{f}");
+        }
+        for f in [
+            "bed-files",
+            "bed-file-identity",
+            "devmode-view",
+            "my-test-doubles",
+            "bed-test-pki-extra",
+        ] {
+            assert!(!forbidden_feature(f), "{f}");
         }
     }
 

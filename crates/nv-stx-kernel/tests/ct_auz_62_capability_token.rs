@@ -24,7 +24,7 @@ use nv_stx_types::generation::{
 };
 use nv_stx_types::guard::{PolicyGuardKey, PolicyGuardSet};
 use nv_stx_types::handle::ByteRange;
-use nv_stx_types::id::{IdKind, ScopedCapabilityId, TypedId};
+use nv_stx_types::id::{IdKind, InternalGenerationId, ScopedCapabilityId, TypedId};
 use nv_stx_types::name::ObjectKey;
 use nv_stx_types::scope::{BucketScope, NamespaceScope};
 use nv_stx_types::topology::{InstanceRef, ServiceInstanceRef, ServiceRole};
@@ -189,6 +189,23 @@ fn check(
     auth: &Authority,
     seen: &mut SeenTable,
 ) -> Result<(), Refusal> {
+    // the fixture token binds generation 4 (`fixture_with_op`)
+    check_generation(t, h, obj, tid::<_>(4), range, op, ops, auth, seen)
+}
+
+/// `check` for a request naming `generation`: for a PUT, the SEAM-08 `PutTarget.generation` the `Dispatch` carries
+/// (SEAM-14 0.16 step 5, INV-AUZ-64), never the token's own value.
+fn check_generation(
+    t: &[u8],
+    h: &Holder,
+    obj: &ObjectIdentity,
+    generation: InternalGenerationId,
+    range: ByteRange,
+    op: u16,
+    ops: CapOps,
+    auth: &Authority,
+    seen: &mut SeenTable,
+) -> Result<(), Refusal> {
     verify(
         t,
         &HolderContext {
@@ -200,7 +217,7 @@ fn check(
         },
         &RequestFacts {
             object: obj,
-            generation: tid::<_>(4),
+            generation,
             range,
             operation: OperationCode(op),
             ops,
@@ -410,6 +427,50 @@ fn ct_auz_62_step_5_refuses_requests_outside_the_token() {
         r(&f.obj, (0, 512), 20, CapOps::READ),
         AuthError::CapabilityInvalid
     );
+}
+
+/// Step 5, the PUT generation (SEAM-14 0.16, INV-AUZ-64; SEAM-08 CT-RPC-53 (b)'s token half). The lb kernel mints a
+/// PUT's generation with its token, the binding holds it, and the holder checks the request's generation (SEAM-08
+/// `PutTarget.generation`) against it. DENY: the token for generation 4 under a request naming generation 8 (another
+/// generation in the same object, operation, range and ops) refuses; a request naming generation 4 with a single other
+/// byte refuses too. PRESERVE: the same token for generation 4 verifies, both with `STAGE` and with `PUBLISH` (the
+/// step-5 re-run at publication compares the same adopted value).
+#[test]
+fn ct_auz_62_step_5_refuses_another_generation() {
+    let f = fixture();
+    let t = put_token(&f);
+    let at = |generation: InternalGenerationId, ops: CapOps| {
+        check_generation(
+            &t,
+            &holder(),
+            &f.obj,
+            generation,
+            ByteRange::new(0, 512).unwrap(),
+            20,
+            ops,
+            &OK,
+            &mut SeenTable::new(16),
+        )
+    };
+    // DENY
+    assert_eq!(
+        code(at(tid::<_>(8), CapOps::STAGE)),
+        AuthError::CapabilityInvalid
+    );
+    assert_eq!(
+        code(at(tid::<_>(8), CapOps::PUBLISH)),
+        AuthError::CapabilityInvalid
+    );
+    let mut near = [0u8; 16];
+    near[0] = 1;
+    near[15] = 4;
+    assert_eq!(
+        code(at(TypedId::from_bytes(near).unwrap(), CapOps::STAGE)),
+        AuthError::CapabilityInvalid
+    );
+    // PRESERVE
+    assert!(at(tid::<_>(4), CapOps::STAGE).is_ok());
+    assert!(at(tid::<_>(4), CapOps::PUBLISH).is_ok());
 }
 
 /// Steps 6-7: stale authority and revocation refuse, and a failed read refuses (fail closed, never counts as current).

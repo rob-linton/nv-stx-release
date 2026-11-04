@@ -1,5 +1,5 @@
 // x-nv-stx-seam: SEAM-08
-// x-nv-stx-seam-version: 0.9
+// x-nv-stx-seam-version: 0.10
 //
 // nvrpc/1 session messages (SEAM-08 §3.6): the bodies of the HELLO (0x01) and HELLO_ACK (0x02) frames. Field numbers
 // are append-only and never reused; a retired number goes into `reserved` (§5). The SEAM-02, SEAM-09, SEAM-11 and

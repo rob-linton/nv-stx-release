@@ -1,5 +1,5 @@
 // x-nv-stx-seam: SEAM-03
-// x-nv-stx-seam-version: 0.23
+// x-nv-stx-seam-version: 0.25
 //
 // SEAM-03 §3.16 "Wire form v1" (0.14): the logical messages of the CP-019 nv-stx-lb metadata adapter. SEAM-08's
 // `schemas/rpc/v1/meta.proto` wraps them in the C2 envelope, assigns the method IDs (ResolveRead 1,
@@ -12,11 +12,11 @@
 // - An ID is exactly 16 bytes and never all zero. A generation is a u64 >= 1.
 // - A SEAM-02 type that has a DM-CBE form crosses as exactly those bytes, consumed whole (one owner encoding,
 //   SEAM-02 §3.16): CredentialRef, NamespaceScope, PolicyGuardKey, PolicyGuardSet, PublicVersionSelector,
-//   ByteRange, BucketContext.
+//   ByteRange, BucketContext, and (0.25) Selection<ProviderRef>.
 // - InstanceRef has no DM-CBE form. It is a message wire-identical to SEAM-08's `nvstx.rpc.v1.InstanceRef`
 //   (16-byte ID, generation), mirrored here rather than imported.
-// - A code field (VersionKind, ReleaseState, GuardAnswer.state) refuses 0 and every value it does not list. It is
-//   never read as a default.
+// - A code field (VersionKind, ReleaseState, GuardAnswer.state, NamespaceAuthorityView.trust_class and read_audit)
+//   refuses 0 and every value it does not list. It is never read as a default.
 // - "Absent" is explicit presence (an unset `optional` or message field), never a sentinel value.
 // - Unknown fields are ignored (proto3) and never echoed. They carry no meaning in v1.
 // - CredentialAnswer.k_signing is a secret: it travels only on the SEAM-08 C2 channel (mutually authenticated or
@@ -74,6 +74,31 @@ message PolicyStateAnswer {
   BucketPolicyState bucket_policy = 3;  // 0.16 (D13): present exactly when bucket_context is
   optional bytes bucket_owner = 4;      // 0.18: PrincipalId, the answered bucket's owner; present exactly when bucket_context is
   optional bytes namespace_owner = 5;   // 0.18: PrincipalId, the namespace's tenant root principal; absent: not held (deny)
+  NamespaceAuthorityView namespace_authority = 6; // 0.25: REQUIRED in every answer; absent: the answer is refused
+}
+
+// 0.25 (OD-MD-36): the endpoint namespace's authority facts, which nv-stx-lb copies into every SEAM-08 EnvelopeScope
+// and its RequestContext. It describes the endpoint's own namespace and is never selected by a request field. Every
+// answered NsPolicy stripe (any stripe) that is present must equal policy_generation; a mismatch refuses the answer.
+// Only policy_generation is read at the snapshot today; the other fields are OD-MD-36 stand-ins.
+message NamespaceAuthorityView {
+  bytes profile_id = 1;                 // NamespaceProfileId (SEAM-02 0x000D), 16 bytes, never all zero
+  uint64 profile_version = 2;           // ProfileVersion, >= 1
+  uint32 trust_class = 3;               // SEAM-02 TrustClass code: only 1 (trusted-infrastructure) is accepted; 2
+                                        // (confidential-namespace) is refused (INV-DM-11), 0 and others refused
+  uint64 policy_generation = 4;         // >= 1: NsPolicy stripe 0 at the read timestamp
+  uint64 namespace_epoch = 5;           // NamespaceEpoch (SEAM-06 NamespaceFence 0x0F), >= 1
+  uint32 storage_format_version = 6;    // 1..=65535
+  bytes authz_selection = 7;            // exactly the DM-CBE Selection<ProviderRef>: 2 bytes (none) or 66 (selected)
+  ReadAudit read_audit = 8;             // 1 or 2; 0 (unspecified) and others refused, never "not required"
+  uint64 storage_provider_profile_generation = 9; // >= 1: ProviderProfile 0x09 generation of ServiceRole::Storage
+}
+
+// 0.25: the namespace's read-access audit requirement (owner of the policy: SEAM-18 OD-TEL-05).
+enum ReadAudit {
+  READ_AUDIT_UNSPECIFIED = 0;           // refused: fail closed
+  READ_AUDIT_NOT_REQUIRED = 1;
+  READ_AUDIT_REQUIRED = 2;
 }
 
 // 0.16 (D13): the bucket policy content of an answered (owned) bucket. The document is never logged or rendered.

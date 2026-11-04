@@ -5,14 +5,22 @@
 //! rustls provider (SEAM-01 INV-WS-52). D36 D9-1a adds the CLI (SEAM-19 §3.2: `nv-stx-storage --config <path>`), the
 //! `nv-stx.storage-config.v1` validation in [`config`], and the local start in [`serve`]: pool subtrees, the two local
 //! listeners, `READY=1`, and the stop on `SIGTERM`. D9-1b adds the bed build's nvrpc/1 acceptor on `rpc.sock` in
-//! [`acceptor`] (HELLO, HELLO_ACK, HELLO_FINISH, then PING and liveness; no method served before D9-1); the exec server
-//! is D9-4.
+//! [`acceptor`] (HELLO, HELLO_ACK, HELLO_FINISH, then PING and liveness; no method served before D9-1). D9-1 adds
+//! [`exec`], the admission of one `Dispatch` (SEAM-08 §3.8 checks 1-5), compiled in every build and not yet wired:
+//! the acceptor keeps answering every REQUEST `METHOD_UNSUPPORTED` until D9-4 wires the exec server.
 #![forbid(unsafe_code)]
 
 #[cfg(feature = "bed-file-identity")]
 mod acceptor;
 mod config;
+// D36 D9-1 (plan §4): not wired, because every build has no live authority source until X8, the production session
+// peer arrives with D9-4, and an admitted Dispatch has no engine yet; unit-tested here
+#[allow(dead_code, reason = "wired by D9-4")]
+mod exec;
 mod serve;
+// D36 D9-2a (plan §4): the lease pools and the PUT ingress, wired by D9-4 like `exec`; unit-tested here
+#[allow(dead_code, reason = "wired by D9-4")]
+mod windows;
 
 use std::process::ExitCode;
 
