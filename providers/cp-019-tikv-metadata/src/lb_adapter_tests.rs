@@ -1050,6 +1050,8 @@ mod policy_state {
         tenant: bool,
     }
 
+    impl crate::lb_adapter::seal::Sealed for &Stand {}
+
     impl GuardStandIns for &Stand {
         fn principal_mirror(&self, s: &NamespaceScope, p: &PrincipalId) -> Option<NonZeroU64> {
             (*s == ns(NS_A) && p.as_bytes() == &[0x0F; 16]).then(|| NonZeroU64::new(9).unwrap())
@@ -1075,6 +1077,8 @@ mod policy_state {
 
     /// `Stand` with a replaced namespace-authority stand-in (0.25): `None` holds no view for any namespace.
     struct WithView<'a>(&'a Stand, Option<NamespaceAuthorityStandIn>);
+
+    impl crate::lb_adapter::seal::Sealed for &WithView<'_> {}
 
     impl GuardStandIns for &WithView<'_> {
         fn principal_mirror(&self, s: &NamespaceScope, p: &PrincipalId) -> Option<NonZeroU64> {

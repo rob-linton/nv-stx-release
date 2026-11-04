@@ -92,3 +92,10 @@ required-features = ["bed-config-source"]
 name = "bed_seed"
 path = "tests/bed_seed.rs"
 required-features = ["bed-config-source"]
+
+# SEAM-03 OD-MD-29: the real-TiKV scenarios include S9-S11, which stand in guard values through the sealed
+# `GuardStandIns` door (`test_doubles::GuardStandInsSeal`), so this target needs the test-doubles feature
+[[test]]
+name = "tikv_authority"
+path = "tests/tikv_authority.rs"
+required-features = ["test-doubles"]

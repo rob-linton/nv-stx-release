@@ -935,6 +935,8 @@ impl ServiceAssignments for BedConfigSource {
     }
 }
 
+impl crate::lb_adapter::seal::Sealed for BedConfigSource {}
+
 impl GuardStandIns for BedConfigSource {
     fn principal_mirror(
         &self,
