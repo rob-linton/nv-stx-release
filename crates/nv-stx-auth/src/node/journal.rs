@@ -18,10 +18,13 @@
 //! exactly when the state is consumed), 6 `rev` (uint ≥ 1), 7 `realm` (bstr 16, the node `RealmId`).
 //!
 //! `0x8060` `local-account-verifier-v1` (`schemas/records/auz/host-journal-auz.v1.cddl`): 1 `credential_id`, 2
-//! `principal_id`, 3 `realm` (bstr 16 each), 4 `login` (a [`LoginName`]), 5 `verifier` (a PHC string), 6 `generation`
-//! (uint ≥ 1), 7 `must_change` (bool), 8 `state` (1 active, 2 disabled, 3 revoked), 9 `roles` (at most
-//! [`MAX_ROLES`] role names, each 1..=[`ROLE_NAME_MAX`] bytes of `[a-z0-9.-]` starting with a letter, strictly
-//! ascending).
+//! `principal_id`, 3 `realm` (bstr 16 each), 4 `login` (tstr 1..=64 bytes, a SEAM-14 §3.3 [`LoginName`]), 5
+//! `verifier` (tstr 1..=[`VERIFIER_MAX`] bytes meeting every §3.4 verifier rule: Argon2id v1.3, a 16-byte salt, a
+//! 32-byte output, m, t and p within `PasswordPolicy::FLOOR..=CEILING`), 6 `generation` (uint ≥ 1), 7 `must_change`
+//! (bool), 8 `state` (1 active, 2 disabled, 3 revoked), 9 `roles` (0..=4 of the node-local-account roles
+//! [`NODE_LOCAL_ROLES`] of SEAM-14 §3.19, strictly ascending). A verifier outside those rules is a damaged record, never
+//! a stale form to rehash; any other role text (`node.recovery`, `node.console-delegate`, `dev.session`, `node-root`,
+//! an unknown `node.x`) is refused.
 //!
 //! Every ID is checked through its SEAM-02 constructor, so an all-zero one is refused (INV-DM-24). Each encoder
 //! refuses a value its decoder would refuse, and `decode(encode(x)) == x`. The golden vectors come from the independent
@@ -51,10 +54,17 @@ pub const ACCOUNT_RECORD_TYPE: u16 = 0x8060;
 pub const PAYLOAD_VERSION: u16 = 1;
 /// The role of the first node administrator (SEAM-14 §3.19 node roles).
 pub const NODE_ADMIN_ROLE: &str = "node.admin";
-/// The most roles one `0x8060` record carries.
-pub const MAX_ROLES: usize = 16;
-/// The longest role name, in bytes.
-pub const ROLE_NAME_MAX: usize = 64;
+/// The roles a `0x8060` node-local account may hold, in bytewise order: exactly the SEAM-14 §3.19 node roles obtained
+/// by a node-local account (the node-role table's "Obtained by" column). The others (`node.recovery`, `node.console-delegate`, `dev.session`) come from a recovery
+/// credential, a console binding or a development session, never from this record.
+pub const NODE_LOCAL_ROLES: [&str; 4] = [
+    NODE_ADMIN_ROLE,
+    "node.kms-officer",
+    "node.operator",
+    "node.read-only",
+];
+/// The longest `0x8060` verifier text, in bytes.
+pub const VERIFIER_MAX: usize = 128;
 
 /// The enrollment-claim kinds of SEAM-17 §3.17.1, with their codes. The table is append-only and no code is 0.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -138,7 +148,7 @@ pub struct AccountRecord {
     pub login: LoginName,
     /// Its local password credential.
     pub record: LocalCredentialRecord,
-    /// Its node roles, sorted ascending with no duplicates (for example [`NODE_ADMIN_ROLE`]).
+    /// Its node roles: [`NODE_LOCAL_ROLES`] members, sorted ascending with no duplicates.
     pub roles: Vec<String>,
 }
 
@@ -422,24 +432,16 @@ pub fn encode_node_activation(rec: &NodeActivationRecord) -> Res<Vec<u8>> {
     ])
 }
 
-/// Whether `role` is a role name this record may carry: 1..=[`ROLE_NAME_MAX`] bytes of `[a-z0-9.-]`, starting with a
-/// letter.
-fn role_name_ok(role: &str) -> bool {
-    let b = role.as_bytes();
-    (1..=ROLE_NAME_MAX).contains(&b.len())
-        && b.first().is_some_and(u8::is_ascii_lowercase)
-        && b.iter()
-            .all(|c| c.is_ascii_lowercase() || c.is_ascii_digit() || matches!(c, b'.' | b'-'))
-}
-
-/// The roles rule: at most [`MAX_ROLES`] valid names, strictly ascending (so no duplicates).
+/// The roles rule: 0..=4 of [`NODE_LOCAL_ROLES`], strictly ascending (so no duplicates).
 fn check_roles(roles: &[String]) -> Res<()> {
-    if roles.len() > MAX_ROLES {
-        return Err(JournalCodecError::Rule("more than 16 roles"));
+    if roles.len() > NODE_LOCAL_ROLES.len() {
+        return Err(JournalCodecError::Rule("more than 4 roles"));
     }
-    if !roles.iter().all(|r| role_name_ok(r)) {
+    // SEAM-14 INV-AUZ-13: a node-local account holds only the node roles a node-local account obtains (§3.19); a
+    // recovery, console-delegate or development role in the journal would hand a password login that authority
+    if !roles.iter().all(|r| NODE_LOCAL_ROLES.contains(&r.as_str())) {
         return Err(JournalCodecError::Rule(
-            "a role name is not [a-z][a-z0-9.-]{0,63}",
+            "a role is not a §3.19 node-local-account role",
         ));
     }
     if roles.windows(2).any(|w| matches!(w, [a, b] if a >= b)) {
@@ -450,10 +452,18 @@ fn check_roles(roles: &[String]) -> Res<()> {
     Ok(())
 }
 
-/// The rules an [`AccountRecord`]'s types cannot hold: the verifier is a PHC string and the roles rule.
+/// The rules an [`AccountRecord`]'s types cannot hold: the verifier bound and §3.4 rules, and the roles rule.
 fn check_account(rec: &AccountRecord) -> Res<()> {
-    if !rec.record.verifier.is_phc() {
-        return Err(JournalCodecError::Rule("verifier is not a PHC string"));
+    let verifier = &rec.record.verifier;
+    if !(1..=VERIFIER_MAX).contains(&verifier.as_str().len()) {
+        return Err(JournalCodecError::Rule("verifier is not 1..128 bytes"));
+    }
+    // SEAM-14 INV-AUZ-44: a verifier below the floor or above the ceiling is a damaged record, refused here rather
+    // than left for a login to find (and never treated as a stale, rehashable form)
+    if !verifier.is_policy_verifier() {
+        return Err(JournalCodecError::Rule(
+            "verifier breaks a §3.4 rule (Argon2id v=19, 16-byte salt, 32-byte output, m/t/p in bounds)",
+        ));
     }
     check_roles(&rec.roles)
 }
@@ -544,8 +554,8 @@ pub fn decode_account(bytes: &[u8], payload_version: u16) -> Res<AccountRecord> 
 /// Encodes an account as its `0x8060` `payload_version` 1 bytes.
 ///
 /// # Errors
-/// [`JournalCodecError::Rule`] when the verifier is not a PHC string or the roles break the rule, so the codec never
-/// writes a payload [`decode_account`] refuses.
+/// [`JournalCodecError::Rule`] when the verifier or the roles break their rule, so the codec never writes a payload
+/// [`decode_account`] refuses.
 pub fn encode_account(rec: &AccountRecord) -> Res<Vec<u8>> {
     check_account(rec)?;
     let r = &rec.record;

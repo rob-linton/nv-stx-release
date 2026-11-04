@@ -1352,6 +1352,51 @@ mod tests {
         }
     }
 
+    /// A `put_claim` the journal refuses before any byte lands (Budget) moves neither the journal nor the fold, and does
+    /// not latch the handle: the fold is updated only after the batch is acknowledged.
+    #[test]
+    fn a_budget_refused_put_claim_moves_neither_journal_nor_fold() {
+        // DENY: a first claim under Budget
+        let fake = FakeJournal::shared(Vec::new());
+        let mut h = fake_handle(&fake);
+        let n = fake.lock().unwrap().frames.len();
+        fake.lock().unwrap().fault = Fault::Budget;
+        assert_eq!(
+            h.put_claim(open_claim(1), None),
+            Err(StoreError::Unavailable)
+        );
+        assert_eq!(h.claim(), Ok(None), "the fold holds no claim");
+        assert_eq!(fake.lock().unwrap().frames.len(), n, "nothing written");
+        // PRESERVE: with room again, the same first claim writes and is visible
+        fake.lock().unwrap().fault = Fault::Off;
+        assert_eq!(h.put_claim(open_claim(1), None), Ok(true));
+        assert_eq!(h.claim(), Ok(Some(open_claim(1))));
+        assert_eq!(fake.lock().unwrap().frames.len(), n + 1);
+
+        // DENY: a renew at the current revision under Budget
+        let (fake, mut h) = fake_with_open_claim();
+        let c = open_claim(1);
+        let renewed = ActivationClaim {
+            secret_hash: TokenHash::of("the renewed claim secret"),
+            secret_generation: 2,
+            rev: 2,
+            ..c.clone()
+        };
+        let n = fake.lock().unwrap().frames.len();
+        fake.lock().unwrap().fault = Fault::Budget;
+        assert_eq!(
+            h.put_claim(renewed.clone(), Some(1)),
+            Err(StoreError::Unavailable)
+        );
+        assert_eq!(h.claim(), Ok(Some(c)), "the fold still holds rev 1");
+        assert_eq!(fake.lock().unwrap().frames.len(), n, "nothing written");
+        // PRESERVE: with room again, the same renew writes and is visible
+        fake.lock().unwrap().fault = Fault::Off;
+        assert_eq!(h.put_claim(renewed.clone(), Some(1)), Ok(true));
+        assert_eq!(h.claim(), Ok(Some(renewed)));
+        assert_eq!(fake.lock().unwrap().frames.len(), n + 1);
+    }
+
     // ---- atomicity ----
 
     #[test]

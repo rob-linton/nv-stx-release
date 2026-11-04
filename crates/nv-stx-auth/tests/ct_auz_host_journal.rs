@@ -17,8 +17,8 @@ use nv_stx_auth::local::{CredentialState, LocalCredentialRecord, LoginName, PhcS
 use nv_stx_auth::node::bootstrap::{ActivationClaim, ClaimState};
 use nv_stx_auth::node::journal::{
     ACCOUNT_RECORD_TYPE, AccountRecord, CLAIM_RECORD_TYPE, ClaimKind, ClaimRecord,
-    JournalCodecError, NODE_ADMIN_ROLE, NodeActivationRecord, PAYLOAD_VERSION, decode_account,
-    decode_claim_record, encode_account, encode_node_activation,
+    JournalCodecError, NODE_ADMIN_ROLE, NODE_LOCAL_ROLES, NodeActivationRecord, PAYLOAD_VERSION,
+    VERIFIER_MAX, decode_account, decode_claim_record, encode_account, encode_node_activation,
 };
 use nv_stx_auth::token::TokenHash;
 use nv_stx_types::generation::CredentialGeneration;
@@ -26,6 +26,7 @@ use nv_stx_types::id::{CredentialId, EnrollmentClaimId, PrincipalId, RealmId};
 
 const VECTORS: &str = include_str!("vectors/host-journal-auz-v1.txt");
 const SEAM17: &str = include_str!("../../../PLANS/architecture/seams/SEAM-17-management-api.md");
+const SEAM14: &str = include_str!("../../../PLANS/architecture/seams/SEAM-14-authn-authz.md");
 
 fn hex(s: &str) -> Vec<u8> {
     assert!(s.len().is_multiple_of(2), "odd hex length in {s}");
@@ -136,6 +137,77 @@ fn ct_auz_host_journal_record_types() {
     assert_eq!(ACCOUNT_RECORD_TYPE, 0x8060);
     assert_eq!(PAYLOAD_VERSION, 1);
     assert_eq!(NODE_ADMIN_ROLE, "node.admin");
+    assert_eq!(VERIFIER_MAX, 128);
+    // bytewise strictly ascending, as the record writes them
+    assert!(NODE_LOCAL_ROLES.windows(2).all(|w| w[0] < w[1]));
+}
+
+/// The node-role table of SEAM-14 §3.19: the table after "Node roles evaluated by the built-in `NodeAdminEvaluator`",
+/// as (role, "Obtained by" cell) rows. The columns are found by their header names, not by position.
+fn seam14_node_role_rows() -> Vec<(String, String)> {
+    let mut lines = SEAM14
+        .lines()
+        .skip_while(|l| !l.starts_with("### 3.19 "))
+        .skip_while(|l| !l.contains("Node roles evaluated by the built-in `NodeAdminEvaluator`"))
+        .skip(1)
+        .skip_while(|l| l.trim().is_empty());
+    let cells = |l: &str| -> Vec<String> {
+        let t = l.trim();
+        assert!(
+            t.starts_with('|') && t.ends_with('|'),
+            "not a table row: {l}"
+        );
+        t[1..t.len() - 1]
+            .split('|')
+            .map(|c| c.trim().to_owned())
+            .collect()
+    };
+    let header = cells(lines.next().expect("the §3.19 node-role table header"));
+    let col = |name: &str| {
+        header
+            .iter()
+            .position(|h| h == name)
+            .unwrap_or_else(|| panic!("no {name:?} column in {header:?}"))
+    };
+    let (role_col, obtained_col) = (col("Role"), col("Obtained by"));
+    let rule = lines.next().expect("the table's rule line");
+    assert!(rule.starts_with("|---"), "{rule}");
+    lines
+        .take_while(|l| l.starts_with('|'))
+        .map(|l| {
+            let c = cells(l);
+            assert_eq!(c.len(), header.len(), "row {l}");
+            let role = c[role_col]
+                .strip_prefix('`')
+                .and_then(|r| r.strip_suffix('`'))
+                .unwrap_or_else(|| panic!("role cell is not one backticked name: {l}"))
+                .to_owned();
+            (role, c[obtained_col].clone())
+        })
+        .collect()
+}
+
+/// `NODE_LOCAL_ROLES` is exactly the SEAM-14 §3.19 node roles whose "Obtained by" cell begins with "node-local
+/// account", read from the seam document itself (the independent oracle).
+#[test]
+fn ct_auz_host_journal_node_local_roles_are_seam14_table_rows() {
+    let rows = seam14_node_role_rows();
+    // the parse saw the whole table, so the comparison below cannot pass vacuously
+    assert!(rows.len() >= 4, "node-role rows parsed: {rows:?}");
+    for must in ["node.recovery", "node.console-delegate", "dev.session"] {
+        assert!(
+            rows.iter().any(|(r, _)| r == must),
+            "the table lists {must}: {rows:?}"
+        );
+    }
+    let mut from_doc: Vec<&str> = rows
+        .iter()
+        .filter(|(_, obtained)| obtained.starts_with("node-local account"))
+        .map(|(r, _)| r.as_str())
+        .collect();
+    from_doc.sort_unstable();
+    assert!(from_doc.len() >= 4, "node-local rows: {from_doc:?}");
+    assert_eq!(from_doc, NODE_LOCAL_ROLES, "SEAM-14 §3.19 rows: {rows:?}");
 }
 
 #[test]
@@ -189,8 +261,15 @@ fn ct_auz_host_journal_preserve_account_vectors_decode_and_round_trip() {
         );
         n += 1;
     }
-    // admin, disabled with two roles, revoked with none, 16 roles, the 64-byte bounds, the generation bound
-    assert_eq!(n, 6, "account accept vectors read");
+    // admin (verifier at the floor), disabled with two roles, revoked with none, all four node-local roles, the
+    // 64-byte login, a verifier at the ceiling, the generation bound
+    assert_eq!(n, 7, "account accept vectors read");
+    for label in ["all-four-node-local-roles", "verifier-at-ceiling"] {
+        assert!(
+            of("accept", 0x8060).iter().any(|v| v.label == label),
+            "{label}"
+        );
+    }
 }
 
 fn refused_class(record: u16, bytes: &[u8], version: u16) -> Result<(), JournalCodecError> {
@@ -216,7 +295,7 @@ fn ct_auz_host_journal_deny_refuse_vectors_by_class() {
         *n.entry(v.record).or_insert(0) += 1;
     }
     assert_eq!(n.get(&0x8023), Some(&37), "0x8023 refuse vectors read");
-    assert_eq!(n.get(&0x8060), Some(&36), "0x8060 refuse vectors read");
+    assert_eq!(n.get(&0x8060), Some(&54), "0x8060 refuse vectors read");
     // the cases the S4b plan names are each present, so a regenerated file cannot drop one silently
     let labels: Vec<(u16, &str)> = VECTORS
         .lines()
@@ -242,6 +321,17 @@ fn ct_auz_host_journal_deny_refuse_vectors_by_class() {
         (0x8060, "generation-0"),
         (0x8060, "credential-id-15-bytes"),
         (0x8060, "roles-unsorted"),
+        (0x8060, "roles-duplicated"),
+        (0x8060, "roles-5"),
+        (0x8060, "role-node-recovery"),
+        (0x8060, "role-node-x"),
+        (0x8060, "verifier-129-bytes"),
+        (0x8060, "verifier-m-below-floor"),
+        (0x8060, "verifier-m-above-ceiling"),
+        (0x8060, "verifier-argon2i"),
+        (0x8060, "verifier-version-16"),
+        (0x8060, "verifier-salt-15-bytes"),
+        (0x8060, "verifier-hash-31-bytes"),
         (0x8060, "keys-unsorted"),
         (0x8060, "generation-non-shortest"),
     ] {
@@ -366,19 +456,20 @@ fn ct_auz_host_journal_encode_refuses_what_decode_refuses() {
             "sgen {sgen} rev {rev}"
         );
     }
-    // DENY: roles out of order, duplicated, too many, malformed; a verifier that is not a PHC string
-    let seventeen: Vec<String> = (0..17).map(|i| format!("role-{i:02}")).collect();
-    let seventeen: Vec<&str> = seventeen.iter().map(String::as_str).collect();
-    let long = format!("r{}", "a".repeat(64));
+    // DENY: roles out of order, duplicated, too many, or not a node-local-account role
+    let mut five = NODE_LOCAL_ROLES.to_vec();
+    five.push("node.recovery");
     for roles in [
         vec!["node.kms-officer", NODE_ADMIN_ROLE],
         vec![NODE_ADMIN_ROLE, NODE_ADMIN_ROLE],
-        seventeen.clone(),
+        five,
+        vec!["node.recovery"],
+        vec![NODE_ADMIN_ROLE, "node.console-delegate"],
+        vec!["dev.session"],
+        vec!["node-root"],
+        vec!["node.x"],
         vec![""],
         vec!["Node.admin"],
-        vec!["1node"],
-        vec!["node_admin"],
-        vec![long.as_str()],
     ] {
         assert_eq!(
             encode_account(&sample_account(&roles)).map_err(|e| e.class()),
@@ -386,12 +477,72 @@ fn ct_auz_host_journal_encode_refuses_what_decode_refuses() {
             "{roles:?}"
         );
     }
-    // PRESERVE: the bounds themselves (16 roles, a 64-byte role) encode
-    assert!(encode_account(&sample_account(&seventeen[..16])).is_ok());
-    assert!(encode_account(&sample_account(&[&long[..64]])).is_ok());
-    let mut bad = sample_account(&[]);
-    bad.record.verifier = PhcString::from_stored("not a phc string".to_owned());
-    assert_eq!(encode_account(&bad).map_err(|e| e.class()), Err("Rule"));
+    // PRESERVE: every node-local role, alone and all four together, encodes and reads back
+    for role in NODE_LOCAL_ROLES {
+        let a = sample_account(&[role]);
+        assert_eq!(
+            decode_account(&encode_account(&a).unwrap(), PAYLOAD_VERSION),
+            Ok(a)
+        );
+    }
+    assert!(encode_account(&sample_account(&NODE_LOCAL_ROLES)).is_ok());
+    // DENY: a verifier that breaks a §3.4 rule or the 128-byte bound
+    const SALT: &str = "c2FsdHNhbHRzYWx0c2FsdA";
+    const HASH: &str = "aGFzaGhhc2hoYXNoaGFzaGhhc2hoYXNoaGFzaGhhc2g";
+    let phc = |alg: &str, v: u32, mtp: &str, salt: &str, hash: &str| {
+        format!("${alg}$v={v}${mtp}${salt}${hash}")
+    };
+    for verifier in [
+        "not a phc string".to_owned(),
+        String::new(),
+        phc("argon2id", 19, "m=19455,t=2,p=1", SALT, HASH),
+        phc("argon2id", 19, "m=262145,t=2,p=1", SALT, HASH),
+        phc("argon2id", 19, "m=19456,t=1,p=1", SALT, HASH),
+        phc("argon2id", 19, "m=19456,t=11,p=1", SALT, HASH),
+        phc("argon2id", 19, "m=19456,t=2,p=5", SALT, HASH),
+        phc("argon2i", 19, "m=19456,t=2,p=1", SALT, HASH),
+        phc("argon2id", 16, "m=19456,t=2,p=1", SALT, HASH),
+        // 15-byte salt, 31-byte hash
+        phc(
+            "argon2id",
+            19,
+            "m=19456,t=2,p=1",
+            "c2FsdHNhbHRzYWx0c2Fs",
+            HASH,
+        ),
+        phc(
+            "argon2id",
+            19,
+            "m=19456,t=2,p=1",
+            SALT,
+            "aGFzaGhhc2hoYXNoaGFzaGhhc2hoYXNoaGFzaGhhcw",
+        ),
+        phc("argon2id", 19, "m=19456,t=2,p=1,keyid=AAAAAA", SALT, HASH),
+        // 129 bytes: a 40-byte salt
+        phc(
+            "argon2id",
+            19,
+            "m=19456,t=2,p=1",
+            &"c2Fs".repeat(14)[..54],
+            HASH,
+        ),
+    ] {
+        let mut bad = sample_account(&[]);
+        bad.record.verifier = PhcString::from_stored(verifier.clone());
+        assert_eq!(
+            encode_account(&bad).map_err(|e| e.class()),
+            Err("Rule"),
+            "{verifier}"
+        );
+    }
+    // PRESERVE: a verifier at the floor (the sample) and at the ceiling encode
+    let mut ceiling = sample_account(&[]);
+    ceiling.record.verifier =
+        PhcString::from_stored(phc("argon2id", 19, "m=262144,t=10,p=4", SALT, HASH));
+    assert_eq!(
+        decode_account(&encode_account(&ceiling).unwrap(), PAYLOAD_VERSION),
+        Ok(ceiling)
+    );
 }
 
 /// Neither a decoded record's `Debug` nor any refusal's text prints the claim secret's hash.
