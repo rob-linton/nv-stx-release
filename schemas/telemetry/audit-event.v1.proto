@@ -12,8 +12,13 @@
 //   up in the registry and renders an unknown code as `unknown(<code>)` (§5). Field 25 is reserved for an optional
 //   name, a compatible addition.
 // - Presence: every required scalar and enum is invalid at 0 (schema_version, kind_code, occurred_unix_ns, action, and
-//   the enums below whose value 0 is UNSPECIFIED); a required message field must be present. origin_flags = 0 is
-//   legitimate (no flag). Required: fields 1-11, 21 and 24.
+//   the enums below whose value 0 is UNSPECIFIED); a required message field must be present. Required: fields 1-11
+//   and 21. Field 24 origin_flags has no required value: 0 is legitimate (no flag) and is omitted.
+// - Singular: no field is `repeated`, and a compatible addition is never `repeated`. A field number that occurs twice
+//   in one message level, defined or not, or a second member of one oneof, is refused at every level the reader
+//   defines (protobuf would merge or keep the last value; a reader keeping the first would read another event).
+// - Free text (route, reason, realm, issuer, sudo_user, operation_name, service, hook, resource_kind) may contain
+//   control characters; any renderer or export escapes them.
 // - Sizes: an encoded event is at most 12 KiB (12,288 bytes) and its `details` value at most 6 KiB (6,144 bytes).
 // - `details` (field 23) wraps a oneof whose member field number equals the event's kind code (field 3). A details
 //   value holds exactly one member, and a member numbered other than the kind is refused. Codes are 0xDDDDNNNN with
@@ -200,12 +205,14 @@ message AuditOutcome {
 message Succeeded {}
 
 message Denied {
-  string reason = 1;                            // 1-64 B, a registered SEAM-20 code name (AUZ_*, S3_*, NET_*, ...),
-                                                // never free text
+  string reason = 1;                            // a code name of SEAM-20 registry shape [A-Z][A-Z0-9_]{0,63}
+                                                // (AUZ_*, S3_*, NET_*, ...), never free text; whether it is
+                                                // registered is checked by the producer/renderer, not the codec
 }
 
 message Failed {
-  string error_code = 1;                        // 1-64 B, a SEAM-20 code name ([A-Z][A-Z0-9_]*)
+  string error_code = 1;                        // a code name of SEAM-20 registry shape [A-Z][A-Z0-9_]{0,63};
+                                                // registration is checked by the producer/renderer, not the codec
 }
 
 message Ambiguous {}
@@ -319,7 +326,10 @@ enum LocalOnlyTransport {
 
 message MgtLocalOnlyRefused {
   MgtCommon common = 1;                         // required
-  string route = 2;                             // 1-128 B, the attempted route path
+  string route = 2;                             // 1-128 B, the route registry's path template (e.g.
+                                                // /local/v1/node/claim), never the raw request path or query; a
+                                                // request that matched no route records the fixed token "unrouted"
+                                                // (the route side is SEAM-17's)
   LocalOnlyTransport transport = 3;             // required
   uint32 suppressed = 4;                        // refusals from the same uid folded into this record
 }

@@ -389,7 +389,41 @@ fn ct_tel_60_refusals_refused_with_paired_golden() {
         assert!(decode(&p.bytes).is_ok(), "{name}: pair {pair} refused");
         n += 1;
     }
-    assert!(n >= 30, "{n} refusals");
+    assert!(n >= 41, "{n} refusals");
+}
+
+/// DENY/PRESERVE (redacting Debug): a decoded golden's `Debug` names its kind and length and carries none of the
+/// event's bytes and no string value the reference decoded from it (routes, reasons, realms, operation names, ...).
+#[test]
+fn decoded_debug_carries_no_golden_value() {
+    let mut checked = 0;
+    for (name, c) in vectors().iter().filter(|(_, c)| !is_refusal(c)) {
+        let d = decode(&c.bytes).unwrap();
+        let text = format!("{d:?}");
+        assert!(text.contains(&d.kind().to_string()), "{name}: {text}");
+        assert!(
+            text.contains(&format!("len: {}", c.bytes.len())),
+            "{name}: {text}"
+        );
+        let prefix = format!("{:?}", &c.bytes[..4]);
+        assert!(
+            !text.contains(prefix.trim_end_matches(']')),
+            "{name}: bytes in {text}"
+        );
+        for line in &c.expect[2..] {
+            let (path, value) = line.split_once('=').unwrap();
+            let numeric = value.bytes().all(|b| b.is_ascii_digit() || b == b'-');
+            if value.len() < 3 || numeric || value == "{}" || value == "true" {
+                continue;
+            }
+            assert!(
+                !text.contains(value),
+                "{name}: {path} value in Debug: {text}"
+            );
+            checked += 1;
+        }
+    }
+    assert!(checked >= 100, "{checked} values checked");
 }
 
 /// CT-TEL-60: the goldens cover every registered kind, every outcome, both modes and every actor form.

@@ -6,7 +6,15 @@
 //! and no path re-encodes a decoded event (prost drops unknown fields, so a re-encoding could silently lose them).
 //!
 //! Checks run in a fixed order, so one defect always gives one reason: the 12 KiB event bound, the 6 KiB `details`
-//! bound, the protobuf wire form, then the fields in number order, then the `details` member.
+//! bound, the protobuf wire form (including the singular-field walk below), then the fields in number order, then the
+//! `details` member.
+//!
+//! Singular fields (§3.5 "Singular"): `nvstx.audit.v1` has no `repeated` field, and a compatible addition is never
+//! `repeated`, so a field number that occurs twice in one message level is refused, defined or not, at every level
+//! this build defines; so is a second member of one oneof. Protobuf would merge a repeated embedded message or keep
+//! the last scalar, a reader that kept the first would read another event, and the reference decoder (which replaces
+//! rather than merges) would disagree with prost: refusing the bytes is the only reading every decoder shares. The
+//! bytes inside a field this build does not define are opaque and not walked.
 
 use core::fmt;
 use core::ops::Range;
@@ -109,10 +117,29 @@ impl fmt::Display for AuditCodecError {
 impl std::error::Error for AuditCodecError {}
 
 /// A decoded event: the exact bytes and the fields read from them.
-#[derive(Clone, Debug, PartialEq)]
+///
+/// Its `Debug` is redacting (SEAM-18 §3.5): it shows the kind code and registry name and the lengths of the event and
+/// its `details`, never the bytes or any field value, since `details` and the free-text fields carry routes, reasons,
+/// realms and other operator or tenant text. ([`AuditEvent`]'s derived `Debug` prints every field: do not log it.)
+#[derive(Clone, PartialEq)]
 pub struct DecodedAuditEvent {
     bytes: Vec<u8>,
     event: AuditEvent,
+    /// Length of field 23's content in [`Self::bytes`], when present.
+    details_len: Option<usize>,
+}
+
+// SEAM-18 INV-TEL-09: an audit event's content (namespace-private where it concerns a namespace) never reaches a
+// diagnostic log through Debug: no bytes and no field value, only the kind and lengths.
+impl fmt::Debug for DecodedAuditEvent {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.debug_struct("DecodedAuditEvent")
+            .field("kind", &format_args!("{}", self.kind()))
+            .field("kind_code", &format_args!("{:#010x}", self.event.kind_code))
+            .field("len", &self.bytes.len())
+            .field("details_len", &self.details_len)
+            .finish_non_exhaustive()
+    }
 }
 
 impl DecodedAuditEvent {
@@ -193,6 +220,7 @@ pub fn decode(bytes: &[u8]) -> Result<DecodedAuditEvent, AuditCodecError> {
     {
         return Err(AuditCodecError::DetailsTooLarge { len: d.len() });
     }
+    singular(bytes, &EVENT)?;
     let event = AuditEvent::decode(bytes).map_err(|_| AuditCodecError::Malformed)?;
     validate(&event)?;
     // The member number is read from the bytes, so a member this build does not define is still checked (§3.5).
@@ -210,7 +238,104 @@ pub fn decode(bytes: &[u8]) -> Result<DecodedAuditEvent, AuditCodecError> {
     Ok(DecodedAuditEvent {
         bytes: bytes.to_vec(),
         event,
+        details_len: details_raw.map(<[u8]>::len),
     })
+}
+
+/// One message level of `audit-event.v1.proto`, for the singular-field walk: its message-typed fields (walked in turn)
+/// and whether those fields are the members of one oneof (at most one may occur).
+struct Shape {
+    oneof: bool,
+    subs: &'static [(u32, &'static Shape)],
+}
+
+/// A message whose fields are all scalars, enums or empty messages.
+const LEAF: Shape = Shape {
+    oneof: false,
+    subs: &[],
+};
+const SCOPE: Shape = LEAF;
+const LIVE: Shape = LEAF;
+/// `AuditStreamRef` and `AuditTarget`: field 1 is a `TelemetryScope`.
+const WITH_SCOPE: Shape = Shape {
+    oneof: false,
+    subs: &[(1, &SCOPE)],
+};
+const SOURCE: Shape = Shape {
+    oneof: true,
+    subs: &[(1, &LIVE), (2, &RECONCILED)],
+};
+const RECONCILED: Shape = Shape {
+    oneof: false,
+    subs: &[(3, &LIVE)],
+};
+/// `Actor` (5 members), `AuditOutcome` (5) and `ModeStamp` (2): oneofs of messages without message fields.
+const ONEOF_OF_LEAVES_5: Shape = Shape {
+    oneof: true,
+    subs: &[(1, &LEAF), (2, &LEAF), (3, &LEAF), (4, &LEAF), (5, &LEAF)],
+};
+const ONEOF_OF_LEAVES_2: Shape = Shape {
+    oneof: true,
+    subs: &[(1, &LEAF), (2, &LEAF)],
+};
+/// `MgtClaimRenewed` and `MgtLocalOnlyRefused`: field 1 is `MgtCommon`.
+const MGT_MEMBER: Shape = Shape {
+    oneof: false,
+    subs: &[(1, &LEAF)],
+};
+const DETAILS: Shape = Shape {
+    oneof: true,
+    subs: &[
+        (kinds::MGT_CLAIM_RENEWED, &MGT_MEMBER),
+        (kinds::MGT_LOCAL_ONLY_REFUSED, &MGT_MEMBER),
+        (kinds::TEL_AUDIT_RESERVE_TIER_CHANGED, &LEAF),
+    ],
+};
+/// `AuditEvent`: 4 stream, 6 clock, 7 source, 8 actor, 9 target, 11 outcome, 16-18 and 20 stubs, 21 mode, 23 details.
+const EVENT: Shape = Shape {
+    oneof: false,
+    subs: &[
+        (4, &WITH_SCOPE),
+        (6, &LEAF),
+        (7, &SOURCE),
+        (8, &ONEOF_OF_LEAVES_5),
+        (9, &WITH_SCOPE),
+        (11, &ONEOF_OF_LEAVES_5),
+        (16, &LEAF),
+        (17, &LEAF),
+        (18, &LEAF),
+        (20, &LEAF),
+        (21, &ONEOF_OF_LEAVES_2),
+        (23, &DETAILS),
+    ],
+};
+
+/// Refuses a field number that occurs twice in one level, or a second member of a oneof, at `b` and below.
+fn singular(b: &[u8], shape: &Shape) -> Result<(), AuditCodecError> {
+    let level = fields(b).ok_or(AuditCodecError::Malformed)?;
+    let mut numbers: Vec<u32> = level.iter().map(|(n, _, _)| *n).collect();
+    numbers.sort_unstable();
+    // SEAM-18 INV-TEL-54: one occurrence of every field per level, defined or not (§3.5 "Singular")
+    if numbers.windows(2).any(|w| w.first() == w.get(1)) {
+        return Err(AuditCodecError::Malformed);
+    }
+    let mut members = 0usize;
+    for (number, wire, range) in level {
+        let Some((_, sub)) = shape.subs.iter().find(|(n, _)| *n == number) else {
+            continue;
+        };
+        if shape.oneof {
+            members = members.saturating_add(1);
+            if members > 1 {
+                return Err(AuditCodecError::Malformed);
+            }
+        }
+        // a message field on another wire type is refused by the decoder that follows
+        if wire == 2 {
+            singular(b.get(range).ok_or(AuditCodecError::Malformed)?, sub)?;
+        }
+    }
+    Ok(())
 }
 
 /// The field number of a `details` member this build defines.
@@ -456,7 +581,9 @@ fn validate(ev: &AuditEvent) -> Result<(), AuditCodecError> {
     let outcome = ev.outcome.as_ref().ok_or(Missing("outcome"))?;
     match outcome.outcome.as_ref() {
         Some(Outcome::Succeeded(_) | Outcome::Ambiguous(_) | Outcome::Interrupted(_)) => {}
-        // a registered code name (AUZ_*, S3_*, NET_*, MGT_*, ...), never free text
+        // a code name of SEAM-20 registry shape (AUZ_*, S3_*, NET_*, MGT_*, ...), never free text; whether the code is
+        // registered is the producer's and the renderer's check, not the codec's
+        // (SEAM-18 §3.5 "Denial reason")
         Some(Outcome::Denied(d)) => ensure(error_code_ok(&d.reason), "outcome.reason")?,
         Some(Outcome::Failed(f)) => ensure(error_code_ok(&f.error_code), "outcome.error_code")?,
         // SEAM-18 INV-TEL-54: exactly the five §3.5 outcomes; `accepted_async` is not one (SEAM-17 §3.23)
@@ -509,7 +636,7 @@ fn validate(ev: &AuditEvent) -> Result<(), AuditCodecError> {
     Ok(())
 }
 
-/// A SEAM-20 code name: 1-64 bytes of `[A-Z][A-Z0-9_]*`.
+/// A code name of SEAM-20 registry shape: `[A-Z][A-Z0-9_]{0,63}`. Registration is not checked here.
 fn error_code_ok(s: &str) -> bool {
     let b = s.as_bytes();
     b.len() <= 64
@@ -738,6 +865,117 @@ mod tests {
             encode(&ev).is_ok(),
             "the same allowed event with its operation code"
         );
+    }
+
+    /// CT-TEL-60 DENY/PRESERVE (M8): action 0 with a `denied` outcome is refused on a registered kind whose row has no
+    /// `action_zero` (`s3.access.allowed`, `mgt.local_only.refused`); the same event on `s3.access.denied`, whose row
+    /// has it, is accepted. Only the row's flag tells them apart.
+    #[test]
+    fn ct_tel_60_encoder_action_zero_needs_the_row_flag() {
+        let mut ev = base();
+        ev.kind_code = kinds::S3_ACCESS_DENIED;
+        ev.details = None;
+        ev.actor = Some(proto::Actor {
+            actor: Some(ActorForm::Anonymous(proto::AnonymousActor {})),
+        });
+        ev.action = 0;
+        ev.outcome = Some(proto::AuditOutcome {
+            outcome: Some(Outcome::Denied(proto::Denied {
+                reason: "AUZ_CREDENTIAL_UNKNOWN".into(),
+            })),
+        });
+        assert!(encode(&ev).is_ok(), "pre-parse s3.access.denied");
+        assert!(kinds::lookup(kinds::S3_ACCESS_ALLOWED).is_some());
+        ev.kind_code = kinds::S3_ACCESS_ALLOWED;
+        assert_eq!(encode(&ev), Err(AuditCodecError::Missing("action")));
+        ev.kind_code = kinds::MGT_LOCAL_ONLY_REFUSED;
+        ev.details = Some(AuditDetails {
+            details: Some(Details::MgtLocalOnlyRefused(proto::MgtLocalOnlyRefused {
+                common: Some(proto::MgtCommon {
+                    origin: proto::MgtOrigin::LocalSocket as i32,
+                    operation_name: "node.claim".into(),
+                    route_registry_version: 1,
+                    accepted_async: false,
+                }),
+                route: "/local/v1/node/claim".into(),
+                transport: proto::LocalOnlyTransport::LocalSocket as i32,
+                suppressed: 0,
+            })),
+        });
+        assert_eq!(encode(&ev), Err(AuditCodecError::Missing("action")));
+        ev.action = 1;
+        assert!(encode(&ev).is_ok(), "the same refusal with its action");
+    }
+
+    /// DENY/PRESERVE: the singular walk refuses a field number twice in one level (top level, a sub-message, a field
+    /// this build does not define) and two members of one oneof; the same bytes without the repeat are accepted.
+    #[test]
+    fn ct_tel_60_singular_fields() {
+        let good = encode(&base()).unwrap();
+        assert!(singular(&good, &EVENT).is_ok());
+        let with = |extra: &[u8]| [good.as_slice(), extra].concat();
+        // field 3 again, and field 8 (actor = anonymous) again
+        let kind = with(&[0x18, 0x01]);
+        assert_eq!(decode(&kind), Err(AuditCodecError::Malformed));
+        let actor = with(&[0x42, 0x02, 0x2a, 0x00]);
+        assert_eq!(decode(&actor), Err(AuditCodecError::Malformed));
+        // an undefined field 30 twice; once is kept
+        assert_eq!(
+            decode(&with(&[0xf0, 0x01, 0x01, 0xf0, 0x01, 0x01])),
+            Err(AuditCodecError::Malformed)
+        );
+        assert!(decode(&with(&[0xf0, 0x01, 0x01])).is_ok());
+        // a sub-message level: actor carrying node_root then anonymous (two oneof members), or node_root twice
+        let mut ev = base();
+        let actor_bytes = ev.actor.take().unwrap().encode_to_vec();
+        let no_actor = ev.encode_to_vec();
+        let wrap = |inner: &[u8]| {
+            let mut v = no_actor.clone();
+            v.push(0x42);
+            v.push(u8::try_from(inner.len()).unwrap());
+            v.extend_from_slice(inner);
+            v
+        };
+        assert!(decode(&wrap(&actor_bytes)).is_ok());
+        assert_eq!(
+            decode(&wrap(&[actor_bytes.as_slice(), &[0x2a, 0x00]].concat())),
+            Err(AuditCodecError::Malformed)
+        );
+        assert_eq!(
+            decode(&wrap(
+                &[actor_bytes.as_slice(), actor_bytes.as_slice()].concat()
+            )),
+            Err(AuditCodecError::Malformed)
+        );
+    }
+
+    /// DENY/PRESERVE: `DecodedAuditEvent`'s Debug shows the kind and lengths, never the bytes or a field value.
+    #[test]
+    fn decoded_debug_redacts() {
+        let mut ev = base();
+        ev.kind_code = kinds::MGT_LOCAL_ONLY_REFUSED;
+        ev.reason = "operator-typed reason text".into();
+        ev.details = Some(AuditDetails {
+            details: Some(Details::MgtLocalOnlyRefused(proto::MgtLocalOnlyRefused {
+                common: Some(proto::MgtCommon {
+                    origin: proto::MgtOrigin::LocalSocket as i32,
+                    operation_name: "node.claim".into(),
+                    route_registry_version: 1,
+                    accepted_async: false,
+                }),
+                route: "/local/v1/secret-route".into(),
+                transport: proto::LocalOnlyTransport::LocalSocket as i32,
+                suppressed: 0,
+            })),
+        });
+        let bytes = encode(&ev).unwrap();
+        let d = decode(&bytes).unwrap();
+        let text = format!("{d:?}");
+        assert!(text.contains("mgt.local_only.refused"), "{text}");
+        assert!(text.contains(&format!("len: {}", bytes.len())), "{text}");
+        for leak in ["operator-typed", "secret-route", "node.claim", "agent", "["] {
+            assert!(!text.contains(leak), "{leak} in {text}");
+        }
     }
 
     /// The raw field walker refuses a truncated level and a group.

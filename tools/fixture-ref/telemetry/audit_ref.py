@@ -113,6 +113,11 @@ def key(num, wire):
     return varint((num << 3) | wire)
 
 
+def field_bytes(num, body):
+    """One length-delimited field (vectors only, for bytes `encode` would not write)."""
+    return key(num, 2) + varint(len(body)) + body
+
+
 def encode_scalar(ftype, v):
     if ftype == "bool":
         return 0, varint(1 if v else 0)
@@ -196,21 +201,29 @@ def level(b):
 
 
 def decode(msg, b):
+    """Singular rule (§3.5): the schema has no `repeated` field and a compatible addition is never `repeated`, so a
+    field number that occurs twice in one level (defined or not) and a second member of one oneof are refused, at
+    every level this reference defines; the bytes of an undefined field are not walked."""
     spec = {num: (name, ftype, label, oneof) for num, name, ftype, label, oneof in MESSAGES[msg]}
     v = {}
-    for num, wire, val in level(b):
+    fields = level(b)
+    nums = [num for num, _w, _v in fields]
+    if len(nums) != len(set(nums)):
+        raise Reject("Malformed")
+    oneofs_set = set()
+    for num, wire, val in fields:
         if num not in spec:
             v.setdefault("__unknown__", []).append(num)
             continue
         name, ftype, label, oneof = spec[num]
+        if oneof:
+            if oneof in oneofs_set:
+                raise Reject("Malformed")
+            oneofs_set.add(oneof)
         fk = field_kind(ftype)
         if fk == "message":
             if wire != 2:
                 raise Reject("Malformed")
-            if oneof:
-                for n2, (nm2, _t, _l, o2) in spec.items():
-                    if o2 == oneof:
-                        v.pop(nm2, None)
             v[name] = decode(ftype, val)
         elif ftype in ("string", "bytes"):
             if wire != 2:
@@ -648,6 +661,11 @@ def refusals(g):
     mutate("refuse-action-zero-s3-allowed", "s3-access-allowed", "Missing(action)", lambda e: e.update(action=0))
     mutate("refuse-action-zero-not-denied", "s3-access-denied-pre-parse", "Missing(action)",
            lambda e: e.update(outcome={"succeeded": {}}))
+    # action 0 with a denied outcome on a registered kind whose row has no action_zero: only the row's flag differs
+    mutate("refuse-action-zero-denied-s3-allowed", "s3-access-denied-pre-parse", "Missing(action)",
+           lambda e: e.update(kind_code=K_S3_ALLOWED))
+    mutate("refuse-action-zero-denied-local-only", "kind-local-only-refused", "Missing(action)",
+           lambda e: e.update(action=0))
     mutate("refuse-denied-reason-free-text", "s3-access-denied", "Invalid(outcome.reason)",
            lambda e: e["outcome"]["denied"].update(reason="access denied"))
     mutate("refuse-occurred-zero", "kind-claim-renewed", "Missing(occurred_unix_ns)",
@@ -686,6 +704,16 @@ def refusals(g):
            lambda e: e.update(reason="r" * (13 * 1024)))
     mutate("refuse-details-oversize", "kind-local-only-refused", "DetailsTooLarge",
            lambda e: e.update(details=refused(route="/" * 6200)))
+    # singular fields (§3.5): a second kind code (each alone valid), a second actor, a repeated sub-message field (prost
+    # would merge it, a replacing decoder would not), a second member of one oneof
+    mutate("refuse-duplicate-kind-code", "unknown-kind", "Malformed",
+           lambda e: e.update(__raw__=key(3, 0) + varint(0x000F0002)))
+    mutate("refuse-duplicate-actor", "kind-claim-renewed", "Malformed",
+           lambda e: e.update(__raw__=field_bytes(8, encode("Actor", {"anonymous": {}}))))
+    mutate("refuse-duplicate-stream-scope", "kind-claim-renewed", "Malformed",
+           lambda e: e["stream"].update(__raw__=field_bytes(1, encode("TelemetryScope", {"kind": 1}))))
+    mutate("refuse-oneof-two-members", "kind-claim-renewed", "Malformed",
+           lambda e: e["actor"].update(__raw__=field_bytes(5, b"")))
     good = encode("AuditEvent", g["kind-claim-renewed"])
     out.append(("refuse-malformed-truncated", "kind-claim-renewed", "Malformed", good[:-1]))
     return out

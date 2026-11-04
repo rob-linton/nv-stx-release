@@ -406,7 +406,8 @@ pub struct Succeeded {}
 /// `Denied`.
 #[derive(Clone, PartialEq, ::prost::Message)]
 pub struct Denied {
-    /// 1-64 bytes, a registered SEAM-20 code name, never free text.
+    /// A code name of SEAM-20 registry shape (`[A-Z][A-Z0-9_]{0,63}`), never free text. Whether it is registered is
+    /// checked by the producer and the renderer, not the codec.
     #[prost(string, tag = "1")]
     pub reason: String,
 }
@@ -414,7 +415,7 @@ pub struct Denied {
 /// `Failed`.
 #[derive(Clone, PartialEq, ::prost::Message)]
 pub struct Failed {
-    /// 1-64 bytes, a SEAM-20 code name.
+    /// A code name of SEAM-20 registry shape (`[A-Z][A-Z0-9_]{0,63}`); registration is not checked by the codec.
     #[prost(string, tag = "1")]
     pub error_code: String,
 }
@@ -641,7 +642,8 @@ pub struct MgtLocalOnlyRefused {
     /// Required.
     #[prost(message, optional, tag = "1")]
     pub common: Option<MgtCommon>,
-    /// 1-128 bytes.
+    /// 1-128 bytes: the route registry's path template (e.g. `/local/v1/node/claim`), never the raw request path or
+    /// query; a request that matched no route records the fixed token `unrouted` (the route side is SEAM-17's).
     #[prost(string, tag = "2")]
     pub route: String,
     /// [`LocalOnlyTransport`], required.
