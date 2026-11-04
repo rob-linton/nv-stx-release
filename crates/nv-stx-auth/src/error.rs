@@ -1,8 +1,11 @@
 //! `AuthError` (SEAM-14 §3.1 `src/error.rs`, §6). Each variant maps to one §6 `AUZ_*` code, checked against the §6
-//! table here and against the SEAM-20 fragment `schemas/errors/auz.v1.toml` by `tests/auz_error_registry.rs`.
+//! table here and against the SEAM-20 fragment `schemas/errors/auz.v1.toml` by `tests/auz_error_registry.rs`, except
+//! the two variants with no AUZ code: [`AuthError::InvalidInput`] (a caller-contract violation) and
+//! [`AuthError::OutcomeUnknown`] (a store write whose outcome is unknown; the host renders SEAM-20
+//! `ERR_OUTCOME_UNKNOWN`, §6 prose, 0.15).
 //! Variants arrive with the module that raises them: `s3cred` (§3.8), `local` (§3.4) and its login-attempt throttle
 //! `local::limiter` (§3.5.1, `RateLimited`), `token`/`session` (§3.7, the token and session codes) and
-//! `node::bootstrap` (§3.19, `BootstrapClosed`).
+//! `node::bootstrap` (§3.19, `BootstrapClosed`, and `OutcomeUnknown` passed through from its store).
 
 /// Why an authentication or authorization operation was refused.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -57,10 +60,17 @@ pub enum AuthError {
     /// wrong or malformed, or the node realm already has an administrator (§3.19; SEAM-17 §3.10.3). One answer for
     /// each, so a refused consume reveals nothing about the claim's state.
     BootstrapClosed,
+    /// No `AUZ_*` code: a store write or `fdatasync` failed after the batch may have reached the file
+    /// (`local::StoreError::OutcomeUnknown`), so the operation may or may not have taken effect. Never answered as
+    /// `AUZ_DEPENDENCY_UNAVAILABLE`, which promises nothing happened. The host renders it as SEAM-20
+    /// `ERR_OUTCOME_UNKNOWN` (kind `outcome_unknown`, effect `unknown`, retry `reconcile`) with a
+    /// `ReconcileRef::Operation`, and the restart refold decides the outcome (SEAM-20 INV-ERR-13; SEAM-14 §6, 0.15).
+    OutcomeUnknown,
 }
 
 impl AuthError {
-    /// The SEAM-14 §6 machine code, or `None` for [`AuthError::InvalidInput`].
+    /// The SEAM-14 §6 machine code, or `None` for the two variants with no AUZ code: [`AuthError::InvalidInput`]
+    /// and [`AuthError::OutcomeUnknown`].
     pub const fn code(self) -> Option<&'static str> {
         match self {
             Self::CredentialUnknown => Some("AUZ_CREDENTIAL_UNKNOWN"),
@@ -78,11 +88,12 @@ impl AuthError {
             Self::SessionRevoked => Some("AUZ_SESSION_REVOKED"),
             Self::PrincipalInactive => Some("AUZ_PRINCIPAL_INACTIVE"),
             Self::BootstrapClosed => Some("AUZ_BOOTSTRAP_CLOSED"),
+            Self::OutcomeUnknown => None,
         }
     }
 
     /// Every variant, for the §6 table test.
-    pub const ALL: [AuthError; 15] = [
+    pub const ALL: [AuthError; 16] = [
         Self::CredentialUnknown,
         Self::CredentialRevoked,
         Self::ServiceNotAssigned,
@@ -98,12 +109,17 @@ impl AuthError {
         Self::SessionRevoked,
         Self::PrincipalInactive,
         Self::BootstrapClosed,
+        Self::OutcomeUnknown,
     ];
 }
 
 impl core::fmt::Display for AuthError {
     fn fmt(&self, f: &mut core::fmt::Formatter<'_>) -> core::fmt::Result {
-        f.write_str(self.code().unwrap_or("invalid input"))
+        f.write_str(match (self, self.code()) {
+            (_, Some(code)) => code,
+            (Self::OutcomeUnknown, None) => "outcome unknown: reconcile",
+            (_, None) => "invalid input",
+        })
     }
 }
 
@@ -112,6 +128,29 @@ impl std::error::Error for AuthError {}
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// Exactly two variants have no AUZ code, and each prints its own text, never another variant's code.
+    #[test]
+    fn the_two_codeless_variants_are_distinct() {
+        let codeless: Vec<AuthError> = AuthError::ALL
+            .into_iter()
+            .filter(|e| e.code().is_none())
+            .collect();
+        assert_eq!(
+            codeless,
+            [AuthError::InvalidInput, AuthError::OutcomeUnknown]
+        );
+        assert_eq!(AuthError::InvalidInput.to_string(), "invalid input");
+        assert_eq!(
+            AuthError::OutcomeUnknown.to_string(),
+            "outcome unknown: reconcile"
+        );
+        // SEAM-20 INV-ERR-13: an unknown outcome never reads as the dependency failure that promises nothing happened
+        assert_ne!(
+            AuthError::OutcomeUnknown.code(),
+            AuthError::DependencyUnavailable.code()
+        );
+    }
 
     /// Every code is a row of SEAM-14 §6 (the document, an independent source, not this file).
     #[test]

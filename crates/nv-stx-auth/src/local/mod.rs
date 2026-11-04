@@ -125,7 +125,7 @@ pub enum CredentialState {
 }
 
 /// One local password credential (SEAM-14 §3.4). The policy in force is read from the verifier's own PHC parameters.
-#[derive(Debug, Clone)]
+#[derive(Debug, Clone, PartialEq, Eq)]
 pub struct LocalCredentialRecord {
     /// The credential (kind `LocalPassword`).
     pub credential_id: CredentialId,
@@ -143,12 +143,19 @@ pub struct LocalCredentialRecord {
     pub state: CredentialState,
 }
 
-/// Why a credential store failed. Never mapped to a login answer other than `AUZ_DEPENDENCY_UNAVAILABLE`.
+/// Why a store failed. A login answers every store failure as `AUZ_DEPENDENCY_UNAVAILABLE` (a failed lookup) or
+/// `AUZ_LOGIN_FAILED` (a failed `record_verified`, INV-AUZ-41), never as a distinct answer. Elsewhere,
+/// [`StoreError::OutcomeUnknown`] is passed through as [`AuthError::OutcomeUnknown`] (SEAM-20 INV-ERR-13), and
+/// [`StoreError::Unavailable`] is `AUZ_DEPENDENCY_UNAVAILABLE`.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 #[non_exhaustive]
 pub enum StoreError {
-    /// The store is unavailable (host journal read-only, CP-019 unreachable).
+    /// The store is unavailable and nothing was written: host journal read-only or damaged, a refused budget, a
+    /// failure before the first write, CP-019 unreachable.
     Unavailable,
+    /// A write or `fdatasync` failed after the batch may have reached the file: it may or may not be durable. The
+    /// outcome is decided by the restart refold, never assumed (SEAM-20 INV-ERR-13; SEAM-14 §6, 0.15).
+    OutcomeUnknown,
 }
 
 /// Where local credentials live (SEAM-14 §3.4): the node realm's host journal, or CP-019 through the scoped broker for
@@ -165,13 +172,21 @@ pub trait LocalCredentialStore: Send + Sync {
         realm: RealmId,
         login: &LoginName,
     ) -> Result<Option<LocalCredentialRecord>, StoreError>;
-    /// Records a successful verification, with a new verifier when the stored one was below the current policy.
+    /// Records a successful verification of `credential` at `generation` (the generation of the record the
+    /// authenticator verified), with a new verifier when the stored one was below the current policy.
+    ///
+    /// A rehash carries the verified generation, and a stale one is refused (SEAM-14 §3.4, 0.15): the store writes
+    /// `rehash` only if the stored credential is still at `generation` and `Active`. Otherwise (a password set, reset,
+    /// disable or revoke landed since the lookup) it writes nothing and returns `Ok(())`, so a stale rehash never
+    /// overwrites a newer verifier. The login result is unaffected either way.
     ///
     /// # Errors
-    /// [`StoreError::Unavailable`].
+    /// [`StoreError::Unavailable`]: nothing was written; [`StoreError::OutcomeUnknown`]: the write may or may not be
+    /// durable.
     fn record_verified(
         &self,
         credential: CredentialId,
+        generation: CredentialGeneration,
         rehash: Option<PhcString>,
     ) -> Result<(), StoreError>;
 }
@@ -441,6 +456,8 @@ impl<S: LocalCredentialStore> LocalAccountAuthenticator<S> {
         login: &LoginName,
         secret: &SecretBytes,
     ) -> Result<LocalVerified, AuthError> {
+        // A lookup writes nothing, so there is no outcome to reconcile: every lookup failure (OutcomeUnknown included)
+        // is a dependency failure, answered before any secret is checked, so it confirms nothing
         let record = self
             .store
             .lookup(realm, login)
@@ -469,8 +486,12 @@ impl<S: LocalCredentialStore> LocalAccountAuthenticator<S> {
         } else {
             None
         };
+        // SEAM-14 INV-AUZ-41: a failed record_verified, OutcomeUnknown included, is still AUZ_LOGIN_FAILED. Passing
+        // OutcomeUnknown through would be a distinct answer that only a matching password can reach, and the login
+        // acknowledges nothing: the only write is a rehash of the same password, at the verified generation, which
+        // verifies whether or not it became durable, so the restart refold has nothing to reconcile for the caller.
         self.store
-            .record_verified(rec.credential_id, rehash)
+            .record_verified(rec.credential_id, rec.generation, rehash)
             .map_err(|_| AuthError::LoginFailed)?;
         Ok(LocalVerified {
             principal_id: rec.principal_id,
