@@ -196,6 +196,10 @@ pub struct PutTarget {
     /// The declared decoded length, when known.
     #[prost(uint64, optional, tag = "3")]
     pub declared_len: Option<u64>,
+    /// 16-byte `InternalGenerationId` the nv-stx-lb kernel minted with the PUT token, the same bytes the token binds;
+    /// required (SEAM-08 0.10, INV-RPC-37).
+    #[prost(bytes = "vec", tag = "4")]
+    pub generation: Vec<u8>,
 }
 
 /// SEAM-02 `ByteRange`.

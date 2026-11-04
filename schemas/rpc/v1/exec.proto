@@ -1,5 +1,5 @@
 // x-nv-stx-seam: SEAM-08
-// x-nv-stx-seam-version: 0.9
+// x-nv-stx-seam-version: 0.10
 //
 // nvrpc/1 exec service (C1) bodies, SEAM-08 0.5 (§3.9-§3.14): the walking-skeleton subset of ReserveCredits,
 // ReleaseCredits, Dispatch (DelegatedOperation) and Reconcile, the exec stream events, CANCEL, and the
@@ -111,6 +111,8 @@ message PutTarget {
   bytes bucket = 1;                           // 16-byte BucketId
   bytes key = 2;                              // ObjectKey, 1..=1024 bytes
   optional uint64 declared_len = 3;           // the request's declared decoded length, when known
+  bytes generation = 4;                       // 16-byte InternalGenerationId, lb-kernel minted, bound by the PUT
+                                              // token; required (0.10, INV-RPC-37)
 }
 
 // SEAM-02 ByteRange [start, end_exclusive); start <= end_exclusive.

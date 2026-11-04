@@ -69,6 +69,7 @@ fn dispatch(read: bool) -> Dispatch {
             bucket: vec![0x66; 16],
             key: b"photos/a b.jpg".to_vec(),
             declared_len: Some(5),
+            generation: vec![0x5A; 16],
         })
     };
     Dispatch {
@@ -365,6 +366,52 @@ fn targets() {
         p.key.clear();
     }
     refuse(&e, "Length", RpcStatus::ProtocolViolation);
+}
+
+/// CT-RPC-53 (a), SEAM-08 0.10 INV-RPC-37: a PUT carries the lb-minted, token-bound generation. DENY: absent (proto3
+/// reads it as empty, the decodable 0.9 form), 15 or 17 bytes, all zeros, each `BadId` on `target.generation` →
+/// `PROTOCOL_VIOLATION`. PRESERVE: any 16-byte non-zero generation passes, including one with a single non-zero byte.
+#[test]
+fn put_target_generation() {
+    fn put_with(generation: Vec<u8>) -> Envelope {
+        let mut e = put();
+        match dmut(&mut e).target.as_mut().and_then(|t| t.kind.as_mut()) {
+            Some(target_identity::Kind::Put(p)) => p.generation = generation,
+            _ => panic!("the test dispatch carries a Put target"),
+        }
+        e
+    }
+    let mut last = vec![0u8; 16];
+    last[15] = 1;
+    for (what, g) in [
+        ("16 bytes", vec![0x5A; 16]),
+        ("one non-zero byte", last),
+        ("all ones", vec![0xFF; 16]),
+    ] {
+        assert!(
+            matches!(
+                validate_envelope(&put_with(g), negotiated()),
+                Ok(ExecRequest::Dispatch(_, TargetKind::Put))
+            ),
+            "{what}"
+        );
+    }
+    for (what, g) in [
+        ("absent (empty)", vec![]),
+        ("15 bytes", vec![0x5A; 15]),
+        ("17 bytes", vec![0x5A; 17]),
+        ("all zeros", vec![0; 16]),
+    ] {
+        let r = validate_envelope(&put_with(g), negotiated()).expect_err(what);
+        assert_eq!(
+            r,
+            ExecError::BadId {
+                field: "target.generation"
+            },
+            "{what}"
+        );
+        assert_eq!(r.status(), RpcStatus::ProtocolViolation, "{what}");
+    }
 }
 
 #[test]

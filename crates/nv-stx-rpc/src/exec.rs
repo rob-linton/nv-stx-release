@@ -598,6 +598,9 @@ fn validate_target(t: &px::TargetIdentity) -> Result<TargetKind> {
         Some(px::target_identity::Kind::Put(p)) => {
             id(&p.bucket, "target.bucket")?;
             key(&p.key, "target.key")?;
+            // SEAM-08 INV-RPC-37: a PUT carries the lb-minted, token-bound generation (16 bytes, not all zeros);
+            // absent reads as empty in proto3, so absence is the same refusal and no PUT executes without one
+            id(&p.generation, "target.generation")?;
             Ok(TargetKind::Put)
         }
         // SEAM-08 INV-RPC-05: an unknown target variant is refused, never ignored
