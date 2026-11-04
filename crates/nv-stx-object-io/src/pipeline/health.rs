@@ -20,7 +20,7 @@
 //! nothing.
 
 use std::sync::Arc;
-use std::sync::atomic::{AtomicBool, AtomicU32, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU32, AtomicU64, Ordering};
 
 use tokio::sync::watch;
 
@@ -53,12 +53,17 @@ struct Entry {
     stage: Stage,
     live: AtomicU32,
     capped: AtomicBool,
+    /// Worker panics contained in this stage (answered by a replacement or not).
+    panics: AtomicU64,
 }
 
-/// The live-worker board of one path's stages (see the module docs).
+/// The live-worker board of one path's stages (see the module docs). It also counts what was contained, so a
+/// contained panic is never silent: [`panics`](Self::panics) per stage, and [`lost`](Self::lost) for the items the path
+/// answered with its lost failure (a read stream ended, a write object answered).
 #[derive(Debug)]
 pub struct HealthBoard {
     entries: Box<[Entry]>,
+    lost: AtomicU64,
     tx: watch::Sender<Health>,
 }
 
@@ -71,6 +76,7 @@ impl HealthBoard {
                 stage,
                 live: AtomicU32::new(0),
                 capped: AtomicBool::new(false),
+                panics: AtomicU64::new(0),
             })
             .collect();
         let first = stages.first().copied().unwrap_or(Stage::Ingest);
@@ -78,7 +84,11 @@ impl HealthBoard {
             stage: first,
             reason: NotReadyReason::NoLiveWorker,
         });
-        let board = Arc::new(Self { entries, tx });
+        let board = Arc::new(Self {
+            entries,
+            lost: AtomicU64::new(0),
+            tx,
+        });
         board.recompute();
         board
     }
@@ -91,6 +101,31 @@ impl HealthBoard {
     /// The board's current value.
     pub fn current(&self) -> Health {
         *self.tx.borrow()
+    }
+
+    /// Worker panics contained in `stage` since the path started (0 for a stage not on this board).
+    pub fn panics(&self, stage: Stage) -> u64 {
+        self.entries
+            .iter()
+            .filter(|e| e.stage == stage)
+            .map(|e| e.panics.load(Ordering::SeqCst))
+            .sum()
+    }
+
+    /// Items the path answered with its lost failure since it started: a read stream ended because one of its windows
+    /// was lost, or a write object lost before it was answered.
+    pub fn lost(&self) -> u64 {
+        self.lost.load(Ordering::SeqCst)
+    }
+
+    pub(crate) fn count_panic(&self, index: usize) {
+        if let Some(e) = self.entries.get(index) {
+            e.panics.fetch_add(1, Ordering::SeqCst);
+        }
+    }
+
+    pub(crate) fn count_lost(&self) {
+        self.lost.fetch_add(1, Ordering::SeqCst);
     }
 
     fn compute(&self) -> Health {

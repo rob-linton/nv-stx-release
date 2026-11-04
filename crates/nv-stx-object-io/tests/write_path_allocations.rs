@@ -54,7 +54,7 @@ fn run(objects: u64) -> u64 {
                 |i: u64| async move { Ok::<u64, ()>(i) },
                 |b: Batch<Staged<u64, u64, u64, ()>>| async move { (b, Ok(())) },
                 |s: u64| async move { Ok::<u64, ()>(s) },
-                |_| (),
+                |_, _| (),
             );
             let input = path.input.clone();
             drop(path.input);

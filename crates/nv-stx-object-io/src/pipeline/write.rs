@@ -30,6 +30,7 @@ use std::future::Future;
 use std::num::NonZeroU32;
 use std::ops::{Deref, DerefMut};
 use std::sync::Arc;
+use std::sync::atomic::{AtomicU64, Ordering};
 
 use tokio::sync::mpsc;
 use tokio::sync::mpsc::error::SendError;
@@ -83,7 +84,9 @@ pub struct WriteConfig {
 impl WriteConfig {
     /// The ack channel's capacity: the most objects the path can hold at once (the three inter-stage channels and the
     /// ack channel itself, the stage and publish workers, and two batches: the one filling and the one flushing). A
-    /// send therefore waits for an ack slot only when the caller is not reading acks, which is the backpressure.
+    /// send therefore waits for an ack slot only when the caller is not reading acks, which is the backpressure. The
+    /// sum saturates, and `channel` clamps it to tokio's largest capacity, so a huge configuration never panics at the
+    /// start (it can only make a send wait for an ack slot sooner).
     fn ack_capacity(&self) -> usize {
         let depth = self.depth.max(1);
         depth
@@ -97,14 +100,27 @@ impl WriteConfig {
 /// An object's key and its reserved place on the ack channel.
 type Answer<K, A, E> = (K, mpsc::OwnedPermit<Ack<K, A, E>>);
 
+/// Builds the failure a lost object is answered with, from the place it was lost and its key (`start_write_path`'s
+/// `lost`). It runs in a ticket's `Drop`, possibly while a worker's thread unwinds, so it must never panic: above all
+/// it must never build an error that needs a reference it cannot supply. The key is the caller's own type (`key_of`),
+/// so a caller that answers [`LostAt::Publish`] with `IO_COMMIT_AMBIGUOUS` carries the attempt's `CommitId` in it,
+/// for the `ReconcileRef::Commit` that code requires (SEAM-20 INV-ERR-13).
+pub type LostFn<K, E> = fn(LostAt, &K) -> E;
+
 /// One object's claim on its acknowledgement: a reserved place on the ack channel and the object's key. It travels
 /// with the object from [`WriteInput::send`] to its end and answers it exactly once: [`ack`](Self::ack) with the
 /// object's outcome, or, dropped unanswered (the object was lost), with `lost` for the place it was lost. Answering
 /// never waits (the place was reserved) and takes no lock.
+///
+/// A loss is never silent: it is counted on the path's board ([`HealthBoard::lost`]) and logged with the place it was
+/// lost and the object's path-local sequence number (`object_seq`, its order of acceptance; the key, which is tenant
+/// data, is never logged). The stage that held it is in the supervisor's own log of the panic.
 pub struct WriteTicket<K, A, E> {
     answer: Option<Answer<K, A, E>>,
     at: LostAt,
-    lost: fn(LostAt) -> E,
+    lost: LostFn<K, E>,
+    seq: u64,
+    board: Arc<HealthBoard>,
 }
 
 impl<K, A, E> WriteTicket<K, A, E> {
@@ -120,11 +136,30 @@ impl<K, A, E> Drop for WriteTicket<K, A, E> {
         // SEAM-05 INV-IO-39: an object nobody holds any more is answered as lost, never left for its caller to wait on.
         // This may run while a stage worker's task is dropped after its panic; `lost` must not panic.
         if let Some((key, place)) = self.answer.take() {
+            let failure = (self.lost)(self.at, &key);
             place.send(Ack {
                 key,
                 bytes: 0,
-                result: Err((self.lost)(self.at)),
+                result: Err(failure),
             });
+            self.board.count_lost();
+            // a publication lost mid-way may have committed (its outcome is unknown); earlier, nothing was published
+            let effect = match self.at {
+                LostAt::Staging | LostAt::Durability => "none",
+                LostAt::Publish => "unknown",
+            };
+            tracing::error!(
+                err.code = "ERR_PANIC_CONTAINED",
+                err.kind = "internal",
+                err.retry = "no",
+                err.effect = effect,
+                lost_at = ?self.at,
+                object_seq = self.seq,
+                // false: the stage ended with the object queued (its workers had died, or the runtime shut down)
+                panicked = std::thread::panicking(),
+                "io.write: an object was lost (a stage worker panicked or its stage ended); it is answered with the \
+                 lost failure, never left waiting"
+            );
         }
     }
 }
@@ -185,7 +220,10 @@ pub struct WriteInput<I, K, A, E> {
     tx: mpsc::Sender<(I, WriteTicket<K, A, E>)>,
     acks: mpsc::Sender<Ack<K, A, E>>,
     key_of: fn(&I) -> K,
-    lost: fn(LostAt) -> E,
+    lost: LostFn<K, E>,
+    /// The next object's sequence number (shared by every clone), for the loss log only.
+    next_seq: Arc<AtomicU64>,
+    board: Arc<HealthBoard>,
 }
 
 impl<I, K, A, E> Clone for WriteInput<I, K, A, E> {
@@ -195,6 +233,8 @@ impl<I, K, A, E> Clone for WriteInput<I, K, A, E> {
             acks: self.acks.clone(),
             key_of: self.key_of,
             lost: self.lost,
+            next_seq: Arc::clone(&self.next_seq),
+            board: Arc::clone(&self.board),
         }
     }
 }
@@ -230,6 +270,8 @@ impl<I, K, A, E> WriteInput<I, K, A, E> {
                 answer: Some((key, place)),
                 at: LostAt::Staging,
                 lost: self.lost,
+                seq: self.next_seq.fetch_add(1, Ordering::Relaxed),
+                board: Arc::clone(&self.board),
             },
         ));
         Ok(())
@@ -329,12 +371,22 @@ impl WriteTasks {
 /// - `bytes_of` reads a staged record's logical bytes, and `key_of` an object's key. Logical bytes are the object's
 ///   payload as the client sent it, never the encoded record's size (framing, block CRCs, padding), so every stage
 ///   meter and `Ack.bytes` count what D36 T1 counts.
-/// - `lost` is the failure an object is answered with when the path lost it (a stage worker panicked while holding it,
-///   or a stage ended with it queued): an internal failure, never a success. For [`LostAt::Publish`] the publication
-///   may have committed, so the caller treats that outcome as unknown and reconciles by `CommitId`.
+/// - `lost` builds the failure an object is answered with when the path lost it (a stage worker panicked while holding
+///   it, or a stage ended with it queued), from the place and the object's key: an internal failure, never a success.
+///   For [`LostAt::Publish`] the publication may have committed, so the caller treats that outcome as unknown and
+///   reconciles by `CommitId`. `lost` must never panic and must never build an error that needs a reference it cannot
+///   supply ([`LostFn`]): put what the error needs (the `CommitId`) in the key.
 ///
 /// Call it inside a tokio runtime with the time driver enabled (the linger and the respawn backoff need it; with
 /// `cfg.respawn.max > 0` a runtime without it panics here, at the start).
+///
+/// Owed by the caller that wires the path into storage (the D9 engine wiring):
+/// - The ack channel does not close when the path dies: [`WriteInput`] holds an ack sender, so once a stage reads
+///   `RespawnCapReached` with the input still held, a reader waiting on `acks` waits for objects that were never
+///   accepted. It must watch [`WritePath::health`] alongside `acks`.
+/// - Containment is the engine's policy for a worker panic, not the process's: a `publish` or a stage function that
+///   holds publication state or DMA buffers runs inside `nv_stx_runtime::fail_stop_scope` where SEAM-01 §3.12 and MVP
+///   §4 L292 require it, so that panic aborts the process before any unwind.
 #[allow(clippy::too_many_arguments)]
 pub fn start_write_path<I, S, K, A, E, St, StFut, Fl, FlFut, Pu, PuFut>(
     cfg: WriteConfig,
@@ -343,7 +395,7 @@ pub fn start_write_path<I, S, K, A, E, St, StFut, Fl, FlFut, Pu, PuFut>(
     stage: St,
     flush: Fl,
     publish: Pu,
-    lost: fn(LostAt) -> E,
+    lost: LostFn<K, E>,
 ) -> WritePath<I, K, A, E>
 where
     I: Send + 'static,
@@ -374,7 +426,7 @@ where
     let (input, in_rx) = channel::<(I, WriteTicket<K, A, E>)>(cfg.depth);
     let (dur_tx, dur_rx) = channel::<Staged<S, K, A, E>>(cfg.depth);
     let (pub_tx, pub_rx) = channel::<(Staged<S, K, A, E>, Result<(), E>)>(cfg.depth);
-    let (ack_tx, acks) = mpsc::channel::<Ack<K, A, E>>(cfg.ack_capacity());
+    let (ack_tx, acks) = channel::<Ack<K, A, E>>(cfg.ack_capacity());
 
     let stage = spawn_supervised_stage(
         meters.stage.clone(),
@@ -456,6 +508,8 @@ where
             acks: ack_tx,
             key_of,
             lost,
+            next_seq: Arc::new(AtomicU64::new(0)),
+            board: Arc::clone(&health),
         },
         acks,
         meters,
@@ -794,7 +848,7 @@ mod tests {
                 p2.fetch_add(1, Ordering::SeqCst);
                 async move { Ok::<u32, ()>(s) }
             },
-            |_| (),
+            |_, _| (),
         );
         drop(path.acks);
         for i in 0..20 {
@@ -829,7 +883,7 @@ mod tests {
                 }
             },
             |s: u32| async move { Ok::<u32, ()>(s) },
-            |_| (),
+            |_, _| (),
         );
         let sent = Arc::new(AtomicUsize::new(0));
         let (input, s2) = (path.input.clone(), sent.clone());
@@ -874,7 +928,7 @@ mod tests {
     /// The failure a test path answers a lost object with (`start_write_path`'s `lost`).
     const LOST: &str = "LOST";
 
-    fn lost(_: LostAt) -> &'static str {
+    fn lost(_: LostAt, _: &u32) -> &'static str {
         LOST
     }
 
@@ -892,9 +946,15 @@ mod tests {
     ///   publication's value and its bytes;
     /// - once `input` is dropped, the acks close with nothing more and the path ends.
     ///
+    /// - the panic is never silent (the XO's check on #647): the board counts it on its stage, and only there, and
+    ///   counts one lost object; the supervisor logs `ERR_PANIC_CONTAINED` with the stage, and the ticket logs it with
+    ///   the place the object was lost, its `object_seq` (`boom`: one feeder sends in order) and `panicked = true`;
+    ///   nothing else is logged as contained.
+    ///
     /// A path that stopped early refuses the rest of the sends; the assertion then shows which objects went
     /// unanswered. Returns each publication call, in order.
     async fn boom_run(c: WriteConfig, n: u32, at: WBoom, boom: u32) -> Vec<u32> {
+        let (capture, _logs) = crate::pipeline::capture::Capture::install();
         let published: Arc<Mutex<Vec<u32>>> = Arc::default();
         let p2 = published.clone();
         let mut path = start_write_path(
@@ -977,6 +1037,48 @@ mod tests {
         tokio::time::timeout(Duration::from_secs(5), path.tasks.join())
             .await
             .expect("the path ended");
+
+        let (stage, lost_at, effect) = match at {
+            WBoom::Stage => (Stage::Stage, "Staging", "none"),
+            WBoom::Flush => (Stage::Durability, "Durability", "none"),
+            WBoom::Publish => (Stage::Publish, "Publish", "unknown"),
+        };
+        for s in [Stage::Stage, Stage::Durability, Stage::Publish] {
+            let want = u64::from(s == stage);
+            assert_eq!(
+                path.health.panics(s),
+                want,
+                "{at:?}: panics counted on {s:?}"
+            );
+        }
+        assert_eq!(path.health.lost(), 1, "{at:?}: the lost object is counted");
+        let contained = [("err.code", "ERR_PANIC_CONTAINED")];
+        let supervisor = capture.matching(&[
+            contained[0],
+            ("err.retry", "no"),
+            ("err.effect", "unknown"),
+            ("stage", &format!("{:?}", Some(stage))),
+        ]);
+        assert_eq!(
+            supervisor.len(),
+            1,
+            "{at:?}: the supervisor logs the panic with its stage"
+        );
+        let seq = boom.to_string();
+        let object = capture.matching(&[
+            contained[0],
+            ("err.retry", "no"),
+            ("err.effect", effect),
+            ("lost_at", lost_at),
+            ("object_seq", &seq),
+            ("panicked", "true"),
+        ]);
+        assert_eq!(object.len(), 1, "{at:?}: the ticket logs the lost object");
+        assert_eq!(
+            capture.matching(&contained).len(),
+            2,
+            "{at:?}: nothing else is logged as contained"
+        );
         published.lock().unwrap().clone()
     }
 
@@ -1011,6 +1113,124 @@ mod tests {
         let mut published = boom_run(cfg(2, 2), 6, WBoom::Publish, 4).await;
         published.sort_unstable();
         assert_eq!(published, (0..6).collect::<Vec<_>>(), "one call per object");
+    }
+
+    /// DENY (nv-stx's review, L1): a flush that panics on a batch of several objects answers every object of that batch
+    /// with the lost failure (`LostAt::Durability`), each once, counts and logs each, and publishes none of them.
+    /// PRESERVE: the objects of the other batches succeed on the replacement durability stage.
+    #[tokio::test(start_paused = true)]
+    async fn deny_a_durability_panic_answers_every_object_of_its_batch() {
+        let (capture, _logs) = crate::pipeline::capture::Capture::install();
+        let published: Arc<Mutex<Vec<u32>>> = Arc::default();
+        let p2 = published.clone();
+        let mut path = start_write_path(
+            cfg(4, 1),
+            ten,
+            key,
+            |i: u32| async move { Ok::<u32, &'static str>(i) },
+            |b: B<u32, u32, &'static str>| async move {
+                if b.items().iter().any(|s| **s == 2) {
+                    panic!("the flush panicked (test)");
+                }
+                (b, Ok(()))
+            },
+            move |s: u32| {
+                let p = p2.clone();
+                async move {
+                    p.lock().unwrap().push(s);
+                    Ok::<u32, &'static str>(s * 100)
+                }
+            },
+            lost,
+        );
+        let n = 8u32;
+        let input = path.input.clone();
+        let feeder = tokio::spawn(async move {
+            for i in 0..n {
+                input.send(i).await.unwrap();
+            }
+        });
+        let mut acks = Vec::new();
+        tokio::time::timeout(Duration::from_secs(5), async {
+            while acks.len() < n as usize {
+                acks.push(path.acks.recv().await.expect("an ack"));
+            }
+        })
+        .await
+        .expect("every object answered (no hang)");
+        feeder.await.unwrap();
+        acks.sort_by_key(|a| a.key);
+        assert_eq!(
+            acks.iter().map(|a| a.key).collect::<Vec<_>>(),
+            (0..n).collect::<Vec<_>>(),
+            "each object answered once"
+        );
+        let lost_keys: Vec<u32> = acks
+            .iter()
+            .filter(|a| a.result == Err(LOST))
+            .map(|a| a.key)
+            .collect();
+        assert!(
+            lost_keys.len() > 1 && lost_keys.contains(&2),
+            "the whole batch holding object 2 is lost: {lost_keys:?}"
+        );
+        for a in &acks {
+            if lost_keys.contains(&a.key) {
+                assert_eq!(a.bytes, 0, "a lost object acknowledges no bytes");
+            } else {
+                assert_eq!(
+                    (a.bytes, a.result),
+                    (10, Ok(a.key * 100)),
+                    "the rest succeed"
+                );
+            }
+        }
+        let published = published.lock().unwrap().clone();
+        assert!(
+            lost_keys.iter().all(|k| !published.contains(k)),
+            "no lost object is published: {published:?}"
+        );
+        assert_eq!(path.health.panics(Stage::Durability), 1);
+        assert_eq!(
+            path.health.lost(),
+            lost_keys.len() as u64,
+            "each lost object counted"
+        );
+        let logged = capture.matching(&[
+            ("err.code", "ERR_PANIC_CONTAINED"),
+            ("lost_at", "Durability"),
+            ("err.effect", "none"),
+            ("panicked", "true"),
+        ]);
+        let mut seqs: Vec<u32> = logged
+            .iter()
+            .filter_map(|e| e.get("object_seq")?.parse().ok())
+            .collect();
+        seqs.sort_unstable();
+        assert_eq!(
+            seqs, lost_keys,
+            "each lost object logged once, by its sequence number"
+        );
+    }
+
+    /// A huge configuration never panics at the start (nv-stx's review, L3): the ack capacity saturates and the
+    /// channel clamps it to tokio's largest.
+    #[test]
+    fn a_huge_config_gets_a_bounded_ack_channel() {
+        let c = WriteConfig {
+            stage_workers: usize::MAX,
+            publish_workers: usize::MAX,
+            depth: usize::MAX,
+            batch: BatchLimits {
+                max_items: usize::MAX,
+                max_bytes: u64::MAX,
+                linger: Duration::from_millis(1),
+            },
+            respawn: crate::pipeline::stage::NO_RESPAWN,
+        };
+        assert_eq!(c.ack_capacity(), usize::MAX, "the sum saturates");
+        let (tx, _rx) = channel::<u8>(c.ack_capacity());
+        assert_eq!(tx.max_capacity(), tokio::sync::Semaphore::MAX_PERMITS);
     }
 
     /// DENY (check-your-plan HIGH-2): a send cancelled while it waits for room in the path is never answered: the

@@ -720,6 +720,7 @@ async fn deny_a_read_worker_panic_ends_every_open_stream_with_an_error() {
 #[tokio::test(start_paused = true)]
 async fn preserve_a_stage_panic_ends_only_the_stream_it_hit() {
     for at in [Boom::Read, Boom::Verify, Boom::Decode] {
+        let (capture, _logs) = crate::pipeline::capture::Capture::install();
         let log: Log = Arc::default();
         let p = boom_path(cfg(4, 4), &log, Some((at, 1, 1)));
         let mut a = p.open(Pin(log.clone(), 1)).unwrap();
@@ -767,6 +768,49 @@ async fn preserve_a_stage_panic_ends_only_the_stream_it_hit() {
         .await
         .unwrap_or_else(|_| panic!("{at:?}: a stream after the panic hung"));
         assert_eq!(got_c, vec![Ok(3000), Ok(3001)], "{at:?}");
+
+        // never silent (the XO's check on #647): the panic is counted on its stage, the lost stream on the board, and
+        // the loss is logged with the stage that held the window and the window itself (A's window 1)
+        let stage = match at {
+            Boom::Read => Stage::Read,
+            Boom::Verify => Stage::Verify,
+            Boom::Decode => Stage::Decode,
+        };
+        let board = p.board();
+        for s in [Stage::Read, Stage::Verify, Stage::Decode, Stage::Emit] {
+            assert_eq!(
+                board.panics(s),
+                u64::from(s == stage),
+                "{at:?}: panics on {s:?}"
+            );
+        }
+        assert_eq!(board.lost(), 1, "{at:?}: one stream ended by the loss");
+        let held = format!("{stage:?}");
+        let logged = capture.matching(&[
+            ("err.code", "ERR_PANIC_CONTAINED"),
+            ("err.retry", "no"),
+            ("err.effect", "none"),
+            ("stage", &held),
+            ("seq", "1"),
+        ]);
+        assert_eq!(
+            logged.len(),
+            1,
+            "{at:?}: the lost window is logged: {logged:?}"
+        );
+        assert!(
+            logged[0].contains_key("slot") && logged[0].contains_key("slot_generation"),
+            "{at:?}: with its stream: {logged:?}"
+        );
+        let supervisor = capture.matching(&[
+            ("err.code", "ERR_PANIC_CONTAINED"),
+            ("stage", &format!("{:?}", Some(stage))),
+        ]);
+        assert_eq!(
+            supervisor.len(),
+            1,
+            "{at:?}: the supervisor logs the panic with its stage"
+        );
     }
 }
 
@@ -777,6 +821,7 @@ async fn preserve_a_stage_panic_ends_only_the_stream_it_hit() {
 #[tokio::test(start_paused = true)]
 async fn deny_the_emitter_dying_ends_every_stream_even_with_a_full_channel() {
     for readahead in [1usize, 2, 16] {
+        let (capture, _logs) = crate::pipeline::capture::Capture::install();
         let log: Log = Arc::default();
         let p = path(cfg(2, readahead), &log);
         let mut a = p.open(Pin(log.clone(), 1)).unwrap();
@@ -829,6 +874,34 @@ async fn deny_the_emitter_dying_ends_every_stream_even_with_a_full_channel() {
         assert!(
             pos(&log, "pin1").is_some(),
             "readahead {readahead}: A's pin released"
+        );
+
+        // never silent (the XO's check on #647): the emitter's panic is counted, A (the one stream it ended) is
+        // counted and logged with the emitter's stage and its slot, and the summary names how many streams ended
+        let board = p.board();
+        assert_eq!(board.panics(Stage::Emit), 1, "readahead {readahead}");
+        assert_eq!(board.lost(), 1, "readahead {readahead}: only A was ended");
+        let contained = ("err.code", "ERR_PANIC_CONTAINED");
+        let per_stream = capture.matching(&[contained, ("stage", "Emit"), ("err.effect", "none")]);
+        assert_eq!(
+            per_stream.iter().filter(|e| e.contains_key("slot")).count(),
+            1,
+            "readahead {readahead}: A's end is logged with its slot: {per_stream:?}"
+        );
+        assert_eq!(
+            capture
+                .matching(&[contained, ("stage", "Emit"), ("streams_ended", "1")])
+                .len(),
+            1,
+            "readahead {readahead}: the summary"
+        );
+        assert_eq!(
+            capture
+                .matching(&[contained, ("stage", "Some(Emit)")])
+                .len(),
+            1,
+            "readahead {readahead}: the supervisor logs the panic; captured: {:?}",
+            capture.matching(&[])
         );
     }
 }

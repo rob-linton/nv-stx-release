@@ -42,7 +42,12 @@ use nv_stx_telemetry::stage::StageMeter;
 
 /// A bounded channel between two stages; `depth` is its capacity, the backpressure point.
 pub fn channel<T>(depth: usize) -> (mpsc::Sender<T>, mpsc::Receiver<T>) {
-    mpsc::channel(depth.max(1))
+    mpsc::channel(bounded_capacity(depth))
+}
+
+/// `capacity` as an mpsc channel takes it: at least 1, at most tokio's largest (a larger one panics at the start).
+pub(crate) fn bounded_capacity(capacity: usize) -> usize {
+    capacity.clamp(1, tokio::sync::Semaphore::MAX_PERMITS)
 }
 
 /// How a stage's supervisor replaces a worker that panicked: at most `max` replacements over the stage's life, the
@@ -348,6 +353,11 @@ where
                     }
                 }
                 Err(join) if join.is_panic() => {
+                    // a contained panic is never silent: it is counted on the board and logged below (and the item the
+                    // worker held is logged and answered by its own ticket)
+                    if let Some(s) = &slot {
+                        s.board.count_panic(s.index);
+                    }
                     if !ending && respawned < respawn.max {
                         let wait = respawn.backoff(respawned);
                         respawned += 1;
@@ -355,10 +365,13 @@ where
                         // `backoff` is at most `MAX_BACKOFF`, so this cannot overflow
                         let at = tokio::time::Instant::now() + wait;
                         due = Some(due.map_or(at, |d| d.max(at)));
-                        // SEAM-05 INV-IO-39: the item the worker held was dropped with it and answered as lost
+                        // SEAM-05 INV-IO-01: the worker's item was dropped with it and answered as lost, never as done
                         tracing::error!(
                             err.code = "ERR_PANIC_CONTAINED",
                             err.kind = "internal",
+                            err.retry = "no",
+                            // what the worker's item had done is unknown here; its ticket logs and answers it
+                            err.effect = "unknown",
                             stage = ?stage,
                             respawn = respawned,
                             respawn_max = respawn.max,
@@ -372,6 +385,8 @@ where
                         tracing::error!(
                             err.code = "ERR_PANIC_CONTAINED",
                             err.kind = "internal",
+                            err.retry = "no",
+                            err.effect = "unknown",
                             stage = ?stage,
                             respawn = respawned,
                             respawn_max = respawn.max,
@@ -732,6 +747,7 @@ mod tests {
     /// replacement answered is contained: the stage then ends `Ok` when its input closes.
     #[tokio::test(start_paused = true)]
     async fn preserve_a_dead_worker_is_respawned_with_backoff() {
+        let (capture, _logs) = crate::pipeline::capture::Capture::install();
         let (in_tx, mut out_rx, h, board) = supervised(1, respawn(3, 100));
         in_tx.send(job(true, 0)).await.unwrap();
         let down = reaches(
@@ -753,13 +769,33 @@ mod tests {
             .await
             .expect("the stage ended");
         assert_eq!(joined.unwrap(), Ok(()));
+        // contained is not silent: the answered panic is counted and logged with its stage (the XO's check on #647)
+        assert_eq!(
+            board.panics(Stage::Verify),
+            1,
+            "the answered panic is counted"
+        );
+        let logged = capture.matching(&[
+            ("err.code", "ERR_PANIC_CONTAINED"),
+            ("stage", "Some(Verify)"),
+            ("backoff_ms", "100"),
+        ]);
+        assert_eq!(
+            logged.len(),
+            1,
+            "the answered panic is logged with its stage: {logged:?}"
+        );
     }
 
     /// DENY (XO ruling (1)(b), the cap): with `max: 2`, the third panic is not answered. The backoff doubles (at least
     /// 100 ms, then 200 ms), the board then reads `RespawnCapReached` and still does a minute later, the stage's handle
     /// re-raises the panic, and the stage refuses new items.
+    ///
+    /// Never silent (the XO's check on #647): each of the three panics, the two answered and the one past the cap, is
+    /// counted on the stage and logged as `ERR_PANIC_CONTAINED` with the stage.
     #[tokio::test(start_paused = true)]
     async fn deny_past_the_respawn_cap_the_stage_stays_not_ready() {
+        let (capture, _logs) = crate::pipeline::capture::Capture::install();
         let (in_tx, _out, h, board) = supervised(1, respawn(2, 100));
         let mut waits = Vec::new();
         for _ in 0..2 {
@@ -800,6 +836,29 @@ mod tests {
         assert!(
             in_tx.send(job(false, 0)).await.is_err(),
             "the dead stage refuses new items"
+        );
+        assert_eq!(board.panics(Stage::Verify), 3, "every panic is counted");
+        assert_eq!(board.panics(Stage::Read), 0, "on its own stage only");
+        let logged = capture.matching(&[
+            ("err.code", "ERR_PANIC_CONTAINED"),
+            ("err.kind", "internal"),
+            ("err.retry", "no"),
+            ("err.effect", "unknown"),
+            ("stage", "Some(Verify)"),
+            ("level", "ERROR"),
+        ]);
+        assert_eq!(
+            logged.len(),
+            3,
+            "every panic is logged with its stage: {logged:?}"
+        );
+        assert_eq!(
+            logged
+                .iter()
+                .filter(|e| e.contains_key("backoff_ms"))
+                .count(),
+            2,
+            "two were answered by a replacement, one was past the cap: {logged:?}"
         );
     }
 

@@ -141,18 +141,26 @@ struct Ticket<P, O, E> {
     generation: u64,
     /// The window's sequence number, for the log only.
     seq: u64,
+    /// The last stage that took the window (`Read` while it is still queued for the read stage), for the log only.
+    at: Stage,
 }
 
 impl<P, O, E> Ticket<P, O, E> {
     fn disarm(&mut self) {
         self.shared = None;
     }
+
+    /// Records that `stage` has taken the window.
+    fn taken_by(mut self, stage: Stage) -> Self {
+        self.at = stage;
+        self
+    }
 }
 
 impl<P, O, E> Drop for Ticket<P, O, E> {
     fn drop(&mut self) {
         if let Some(shared) = self.shared.take() {
-            lose(&shared, self.slot, self.generation, self.seq);
+            lose(&shared, self.slot, self.generation, self.seq, self.at);
         }
     }
 }
@@ -163,7 +171,7 @@ impl<P, O, E> Drop for Ticket<P, O, E> {
 ///
 /// If an earlier window's own failure was still waiting in the stream's reorder ring, the stream ends with the lost
 /// failure instead; that failure was already reported where it was found (for example the GET's integrity log).
-fn lose<P, O, E>(shared: &Shared<P, O, E>, index: u32, generation: u64, seq: u64) {
+fn lose<P, O, E>(shared: &Shared<P, O, E>, index: u32, generation: u64, seq: u64, at: Stage) {
     let (wake, released) = {
         let mut table = shared.lock();
         let Some(slot) = table.slots.get_mut(index as usize) else {
@@ -178,9 +186,15 @@ fn lose<P, O, E>(shared: &Shared<P, O, E>, index: u32, generation: u64, seq: u64
     };
     if let Some(credits) = wake {
         credits.add_permits(shared.readahead);
+        // a contained loss is never silent: counted on the board, and logged with the stage and the stream
+        shared.board.count_lost();
         tracing::error!(
             err.code = "ERR_PANIC_CONTAINED",
             err.kind = "internal",
+            err.retry = "no",
+            // a read changes nothing: the client sees the stream fail and may read again
+            err.effect = "none",
+            stage = ?at,
             slot = index,
             slot_generation = generation,
             seq,
@@ -240,6 +254,7 @@ impl<P, O, E> Drop for EmitterGuard<P, O, E> {
             return;
         }
         let shared = &self.shared;
+        let panicked = std::thread::panicking();
         let slots = shared.lock().slots.len();
         let mut ended = 0u32;
         for i in 0..slots {
@@ -255,14 +270,29 @@ impl<P, O, E> Drop for EmitterGuard<P, O, E> {
             if let Some(credits) = wake {
                 credits.add_permits(shared.readahead);
                 ended = ended.saturating_add(1);
+                shared.board.count_lost();
+                // tokio drops a panicked task's future during the unwind; a runtime shutdown drops it without one
+                if panicked {
+                    tracing::error!(
+                        err.code = "ERR_PANIC_CONTAINED",
+                        err.kind = "internal",
+                        err.retry = "no",
+                        err.effect = "none",
+                        stage = ?Stage::Emit,
+                        slot = index,
+                        "io.read: the read path's emitter panicked; this open stream ends with an error"
+                    );
+                }
             }
             drop(released);
         }
-        // tokio drops a panicked task's future during the unwind; a runtime shutdown drops it without one
-        if std::thread::panicking() {
+        if panicked {
             tracing::error!(
                 err.code = "ERR_PANIC_CONTAINED",
                 err.kind = "internal",
+                err.retry = "no",
+                err.effect = "none",
+                stage = ?Stage::Emit,
                 streams_ended = ended,
                 "io.read: the read path's emitter panicked; every open stream ends with an error"
             );
@@ -310,6 +340,8 @@ struct Shared<P, O, E> {
     emit_meter: Arc<StageMeter>,
     /// The failure a stream ends with when one of its windows was lost (`start_read_path`'s `lost`).
     lost: fn() -> E,
+    /// The path's health board, which counts the streams ended by a loss.
+    board: Arc<HealthBoard>,
 }
 
 impl<P, O, E> Shared<P, O, E> {
@@ -429,6 +461,7 @@ where
         readahead,
         emit_meter: Arc::clone(&meters.emit),
         lost,
+        board: Arc::clone(&health),
     });
 
     let (input, in_rx) = channel::<Flow<Result<D, E>, P, O, E>>(cfg.depth);
@@ -455,6 +488,7 @@ where
                 ticket,
                 ..
             } = w;
+            let ticket = ticket.taken_by(Stage::Read);
             let next = v.map(&read);
             async move {
                 let v = match next {
@@ -492,6 +526,7 @@ where
                 ticket,
                 ..
             } = w;
+            let ticket = ticket.taken_by(Stage::Verify);
             // SEAM-05 INV-IO-12: a window goes on only as verify's output; a failed verify is its final value
             let next = v.map(&verify);
             async move {
@@ -530,6 +565,7 @@ where
                 ticket,
                 ..
             } = w;
+            let ticket = ticket.taken_by(Stage::Decode);
             let next = v.map(&decode);
             async move {
                 let v = match next {
@@ -731,6 +767,11 @@ where
         self.health.subscribe()
     }
 
+    /// The path's health board: its current value and what it contained (worker panics per stage, streams lost).
+    pub fn board(&self) -> &HealthBoard {
+        &self.health
+    }
+
     /// Waits for every stage to end (after the path and all its streams are dropped). A stage re-raises a worker panic
     /// that no replacement answered (past the respawn cap, or while the stage was ending). The streams never wait for
     /// this: a window a panicking worker held has already ended its stream (`Ticket`).
@@ -834,6 +875,7 @@ impl<P, D, O, E> ReadStream<P, D, O, E> {
                 slot: self.slot,
                 generation: self.generation,
                 seq,
+                at: Stage::Read,
             },
         });
         Ok(())
