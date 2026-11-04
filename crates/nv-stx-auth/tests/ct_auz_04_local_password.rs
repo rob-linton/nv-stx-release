@@ -606,10 +606,6 @@ fn ct_auz_04_a_reset_during_the_hash_refuses_the_login() {
     assert_eq!(auth.store().verified.lock().unwrap().len(), 3);
 }
 
-/// SEAM-14 §3.4 (0.15) and INV-AUZ-41, nv-stx7's /check-security L4: when a rehash is due, a credential found Stale
-/// or a failing store at the check costs the one Argon2id computation a wrong password costs, because the rehash is
-/// computed only after the check answers Current. A failed rehash write leaves the stored verifier, which still
-/// verifies, so the login stands; a reset landing between the check and the write refuses it.
 /// SEAM-14 0.15 §3.4 step 2 (nv-stx7's #607 owed clause, at login level): a stored verifier with a 15- or 17-byte
 /// salt, or with a `keyid` or `data` parameter, is never computed. The login answers `AUZ_LOGIN_FAILED` after exactly
 /// the one dummy computation a wrong password costs, and records nothing. A well-formed m/t/p verifier still logs in.
@@ -681,6 +677,10 @@ fn ct_auz_04_a_malformed_stored_verifier_costs_one_dummy_computation() {
     assert_eq!(auth.store().verified.lock().unwrap().len(), 1);
 }
 
+/// SEAM-14 §3.4 (0.15) and INV-AUZ-41, nv-stx7's /check-security L4: when a rehash is due, a credential found Stale
+/// or a failing store at the check costs the one Argon2id computation a wrong password costs, because the rehash is
+/// computed only after the check answers Current. A failed rehash write leaves the stored verifier, which still
+/// verifies, so the login stands; a reset landing between the check and the write refuses it.
 #[test]
 fn ct_auz_04_a_refused_match_costs_what_a_wrong_password_costs() {
     let (auth, realm, pw) = fixture();
