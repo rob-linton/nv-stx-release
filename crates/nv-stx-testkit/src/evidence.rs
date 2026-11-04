@@ -1648,7 +1648,6 @@ mod tests {
         assert_eq!(target_enum("write_cache"), WRITE_CACHE);
     }
 
-    /// A generic-host record built from the valid card fixture: an x86_64 metal host, no card.
     /// SEAM-19 INV-DEP-67: a record carries IP windows only for nv-stx units and slices or the run's own units.
     #[test]
     fn ip_accounting_keys_are_nv_stx_units_or_the_runs_own() {
@@ -1681,6 +1680,7 @@ mod tests {
         );
     }
 
+    /// A generic-host record built from the valid card fixture: an x86_64 metal host, no card.
     fn generic(level: &str) -> Value {
         let mut v = valid();
         v["level"] = json!(level);
