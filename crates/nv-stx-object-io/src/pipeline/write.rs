@@ -29,17 +29,20 @@ use std::convert::Infallible;
 use std::future::Future;
 use std::num::NonZeroU32;
 use std::ops::{Deref, DerefMut};
+use std::pin::pin;
 use std::sync::Arc;
 use std::sync::atomic::{AtomicU64, Ordering};
+use std::task::Poll;
 
-use tokio::sync::mpsc;
 use tokio::sync::mpsc::error::SendError;
+use tokio::sync::{mpsc, watch};
 use tokio::task::JoinHandle;
 
 use super::batch::Batch;
 use super::durable::{BatchLimits, spawn_supervised_batch_stage};
 use super::export::StageSource;
-use super::health::{BoardSlot, HealthBoard};
+use super::failstop::{self, FailStopOpener, fail_stop};
+use super::health::{BoardSlot, Health, HealthBoard, NotReadyReason};
 use super::stage::{Respawn, channel, spawn_supervised_sink, spawn_supervised_stage};
 // SEAM-18 INV-TEL-31: the workspace's one stage meter (§3.12.1); relaxed atomics, no allocation or lock
 use nv_stx_telemetry::stage::{Stage, StageMeter};
@@ -79,6 +82,14 @@ pub struct WriteConfig {
     /// How each stage replaces a worker that panicked (`stage::DEFAULT_RESPAWN` in service). A `max` above 0 needs
     /// tokio's time driver, which the durability stage's linger needs anyway.
     pub respawn: Respawn,
+    /// M3: opens the fail-stop scope every `publish` runs in (`pipeline::failstop`; storage passes
+    /// `|r| FailStopToken::new(nv_stx_runtime::fail_stop_scope(r))`). Required, with no default, so no caller can run
+    /// a publication outside one: a panic mid-commit aborts the process, and its `CommitId` is reconciled.
+    pub fail_stop: FailStopOpener,
+    /// Whether `stage` and `flush` run in the fail-stop scope too: true exactly when the path's items hold registered
+    /// (DMA) memory (derived from the buffer type by the caller, never an operator setting). False: a panic there is
+    /// contained and the worker replaced per `respawn`.
+    pub fail_stop_stages: bool,
 }
 
 impl WriteConfig {
@@ -324,19 +335,124 @@ impl WriteMeters {
     }
 }
 
-/// A running write path: send objects on `input`, read outcomes from `acks`.
+/// A running write path: send objects on `input`, read outcomes through [`into_parts`](Self::into_parts)'s
+/// [`AckReader`].
 ///
-/// Read `acks` concurrently with sending on `input` (a separate task). Every channel is bounded, so a caller that
+/// Read acks concurrently with sending on `input` (a separate task). Every channel is bounded, so a caller that
 /// sends everything before reading stalls once the path holds its capacity: that is the backpressure, not a leak.
 #[derive(Debug)]
 pub struct WritePath<I, K, A, E> {
     pub input: WriteInput<I, K, A, E>,
-    pub acks: mpsc::Receiver<Ack<K, A, E>>,
+    /// Read only through an [`AckReader`] (M2): a bare receiver never learns that the path died.
+    pub(crate) acks: mpsc::Receiver<Ack<K, A, E>>,
     pub meters: WriteMeters,
     pub tasks: WriteTasks,
     /// The live workers of `Stage::{Stage, Durability, Publish}`; `subscribe()` for the path's
     /// [`Health`](super::health::Health), which changes only on a change.
     pub health: Arc<HealthBoard>,
+}
+
+/// A write path taken apart for its users: the input, the only reader of its acks, its meters, tasks and board.
+#[derive(Debug)]
+pub struct WriteParts<I, K, A, E> {
+    pub input: WriteInput<I, K, A, E>,
+    pub acks: AckReader<K, A, E>,
+    pub meters: WriteMeters,
+    pub tasks: WriteTasks,
+    pub health: Arc<HealthBoard>,
+}
+
+impl<I, K, A, E> WritePath<I, K, A, E> {
+    /// The path's parts, its acks behind an [`AckReader`] that also watches its health (M2).
+    pub fn into_parts(self) -> WriteParts<I, K, A, E> {
+        let watch = self.health.subscribe();
+        WriteParts {
+            input: self.input,
+            acks: AckReader {
+                acks: self.acks,
+                health: watch,
+                down: false,
+            },
+            meters: self.meters,
+            tasks: self.tasks,
+            health: self.health,
+        }
+    }
+}
+
+/// The path can no longer take objects: `stage` has no live worker and its supervisor reached its respawn cap, so it
+/// stays so until the path is restarted. It is a notice, never an answer (see [`AckReader::next`]).
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct PathDown {
+    pub stage: Stage,
+    pub reason: NotReadyReason,
+}
+
+/// The write path's acks, read together with its health (M2, the D9 engine wiring). A reader of bare acks would wait
+/// forever once a stage dies with the input still held; this one reports [`PathDown`] instead.
+#[derive(Debug)]
+pub struct AckReader<K, A, E> {
+    acks: mpsc::Receiver<Ack<K, A, E>>,
+    health: watch::Receiver<Health>,
+    /// `PathDown` was reported, or the board is gone: only acks are read from here on.
+    down: bool,
+}
+
+impl<K, A, E> AckReader<K, A, E> {
+    /// The next ack, or once [`PathDown`]; `None` once every ack has been read and the channel closed.
+    ///
+    /// - Acks already queued come first: `PathDown` is reported only when none is ready, so an answered object is
+    ///   never hidden behind it.
+    /// - `PathDown` is reported once and is not terminal. Objects still in flight in a later stage (up to the ack
+    ///   capacity) are still answered by their own tickets, with their outcome or their `lost` failure, possibly
+    ///   after `PathDown`; a later stage may even publish one. So answer a request only from its own ack, and use
+    ///   `PathDown` to stop sending and report not ready, never to answer an outstanding request with a failure.
+    ///
+    /// Cancellation safe: an ack is taken only when it is returned. Allocates nothing.
+    pub async fn next(&mut self) -> Option<Result<Ack<K, A, E>, PathDown>> {
+        loop {
+            if !self.down {
+                let now = *self.health.borrow_and_update();
+                if let Health::NotReady {
+                    stage,
+                    reason: reason @ NotReadyReason::RespawnCapReached,
+                } = now
+                {
+                    match self.acks.try_recv() {
+                        Ok(ack) => return Some(Ok(ack)),
+                        Err(mpsc::error::TryRecvError::Disconnected) => return None,
+                        Err(mpsc::error::TryRecvError::Empty) => {
+                            self.down = true;
+                            return Some(Err(PathDown { stage, reason }));
+                        }
+                    }
+                }
+            }
+            let Self { acks, health, down } = &mut *self;
+            let watch_health = !*down;
+            let event = {
+                let mut changed = pin!(health.changed());
+                std::future::poll_fn(|cx| {
+                    // acks first: a ready ack is never held back by a health change
+                    if let Poll::Ready(ack) = acks.poll_recv(cx) {
+                        return Poll::Ready(Some(ack));
+                    }
+                    if watch_health && let Poll::Ready(r) = changed.as_mut().poll(cx) {
+                        // the board is gone with the whole path: read acks only
+                        if r.is_err() {
+                            *down = true;
+                        }
+                        return Poll::Ready(None);
+                    }
+                    Poll::Pending
+                })
+                .await
+            };
+            if let Some(ack) = event {
+                return ack.map(Ok);
+            }
+        }
+    }
 }
 
 /// The path's tasks. They end once `input` is dropped and every object has been handed on.
@@ -382,13 +498,15 @@ impl WriteTasks {
 /// Call it inside a tokio runtime with the time driver enabled (the linger and the respawn backoff need it; with
 /// `cfg.respawn.max > 0` a runtime without it panics here, at the start).
 ///
-/// Owed by the caller that wires the path into storage (the D9 engine wiring):
+/// Panics and a dying path (the D9 engine wiring's M2 and M3):
 /// - The ack channel does not close when the path dies: [`WriteInput`] holds an ack sender, so once a stage reads
-///   `RespawnCapReached` with the input still held, a reader waiting on `acks` waits for objects that were never
-///   accepted. It must watch [`WritePath::health`] alongside `acks`.
-/// - Containment is the engine's policy for a worker panic, not the process's: a `publish` or a stage function that
-///   holds publication state or DMA buffers runs inside `nv_stx_runtime::fail_stop_scope` where SEAM-01 §3.12 and MVP
-///   §4 L292 require it, so that panic aborts the process before any unwind.
+///   `RespawnCapReached` with the input still held, a reader waiting on bare acks waits for objects that were never
+///   accepted. So acks are read only through [`AckReader`] ([`WritePath::into_parts`]), which also watches the path's
+///   health and reports [`PathDown`].
+/// - Containment is the engine's policy for a worker panic, not the process's. `publish` always runs inside the
+///   fail-stop scope `cfg.fail_stop` opens, and `stage` and `flush` do too when `cfg.fail_stop_stages` (their items
+///   hold DMA memory), as SEAM-01 §3.12 and MVP §4 L292 require: under the process's panic policy, such a panic aborts
+///   before any unwind (`pipeline::failstop`). The process half, installing that policy, is the host's (storage, E2).
 #[allow(clippy::too_many_arguments)]
 pub fn start_write_path<I, S, K, A, E, St, StFut, Fl, FlFut, Pu, PuFut>(
     cfg: WriteConfig,
@@ -429,6 +547,16 @@ where
     let (dur_tx, dur_rx) = channel::<Staged<S, K, A, E>>(cfg.depth);
     let (pub_tx, pub_rx) = channel::<(Staged<S, K, A, E>, Result<(), E>)>(cfg.depth);
     let (ack_tx, acks) = channel::<Ack<K, A, E>>(cfg.ack_capacity());
+    // SEAM-01 §3.12 OD-WS-07: publication always runs fail-stop; stage and flush only when their items hold DMA memory
+    let open_publish = Some(cfg.fail_stop);
+    let open_stages = cfg.fail_stop_stages.then_some(cfg.fail_stop);
+    let flush = move |batch| {
+        let fut = {
+            let _scope = failstop::scope(open_stages, failstop::FLUSH);
+            flush(batch)
+        };
+        fail_stop(open_stages, failstop::FLUSH, fut)
+    };
 
     let stage = spawn_supervised_stage(
         meters.stage.clone(),
@@ -439,7 +567,11 @@ where
         move |(object, mut ticket): (I, WriteTicket<K, A, E>)| {
             // the ticket moves into the future with the object: if `stage` panics, both are dropped and the ticket
             // answers the object as lost
-            let fut = stage(object);
+            let fut = {
+                let _scope = failstop::scope(open_stages, failstop::STAGE);
+                stage(object)
+            };
+            let fut = fail_stop(open_stages, failstop::STAGE, fut);
             async move {
                 match fut.await {
                     Ok(record) => {
@@ -487,7 +619,11 @@ where
             // SEAM-05 INV-IO-01: publish only what the covering flush made durable; a failed flush publishes nothing
             let published = flushed.map(|()| {
                 ticket.at = LostAt::Publish;
-                publish(record)
+                let fut = {
+                    let _scope = failstop::scope(open_publish, failstop::PUBLISH);
+                    publish(record)
+                };
+                fail_stop(open_publish, failstop::PUBLISH, fut)
             });
             async move {
                 let result = match published {
@@ -528,6 +664,9 @@ where
 mod tests {
     #![allow(clippy::unwrap_used, clippy::expect_used)]
     use super::*;
+    use crate::pipeline::failstop::FailStopToken;
+    use crate::pipeline::publication::{PutKey, put_lost};
+    use nv_stx_types::id::CommitId;
     use std::sync::Mutex;
     use std::sync::atomic::{AtomicUsize, Ordering};
     use std::time::Duration;
@@ -553,7 +692,38 @@ mod tests {
                 linger: Duration::from_millis(1),
             },
             respawn: crate::pipeline::stage::DEFAULT_RESPAWN,
+            fail_stop: no_fail_stop,
+            fail_stop_stages: false,
         }
+    }
+
+    /// A test opener that opens nothing (a zero-sized guard): these tests contain panics, they never abort.
+    fn no_fail_stop(_: &'static str) -> FailStopToken {
+        FailStopToken::new(())
+    }
+
+    thread_local! {
+        /// Scopes the recording opener has open on this thread, and every reason it opened, in order.
+        static OPEN: std::cell::Cell<u32> = const { std::cell::Cell::new(0) };
+        static OPENED: std::cell::RefCell<Vec<&'static str>> = const { std::cell::RefCell::new(Vec::new()) };
+    }
+
+    struct Recorded;
+    impl Drop for Recorded {
+        fn drop(&mut self) {
+            OPEN.with(|o| o.set(o.get() - 1));
+        }
+    }
+
+    /// A recording opener (lane nv-stx's Q5 ruling): counts the scopes open on this thread and logs each reason.
+    fn recording(reason: &'static str) -> FailStopToken {
+        OPEN.with(|o| o.set(o.get() + 1));
+        OPENED.with(|v| v.borrow_mut().push(reason));
+        FailStopToken::new(Recorded)
+    }
+
+    fn open_now() -> u32 {
+        OPEN.with(std::cell::Cell::get)
     }
 
     /// A batch of staged records of a test path (keys `u32`).
@@ -1229,6 +1399,8 @@ mod tests {
                 linger: Duration::from_millis(1),
             },
             respawn: crate::pipeline::stage::NO_RESPAWN,
+            fail_stop: no_fail_stop,
+            fail_stop_stages: false,
         };
         assert_eq!(c.ack_capacity(), usize::MAX, "the sum saturates");
         let (tx, _rx) = channel::<u8>(c.ack_capacity());
@@ -1253,6 +1425,8 @@ mod tests {
                 linger: Duration::from_millis(1),
             },
             respawn: crate::pipeline::stage::DEFAULT_RESPAWN,
+            fail_stop: no_fail_stop,
+            fail_stop_stages: false,
         };
         let mut path = start_write_path(
             c,
@@ -1302,5 +1476,387 @@ mod tests {
             "exactly one ack per accepted object, none for the cancelled send"
         );
         path.tasks.join().await;
+    }
+
+    // ---- E1, the D9 engine wiring: M3 (fail-stop scopes), M2 (the ack reader), LostAt::Publish ----
+
+    /// The fail-stop scopes open on the thread when each stage function was called and when it was polled.
+    #[derive(Debug, Default)]
+    struct Depths {
+        stage: Vec<u32>,
+        flush: Vec<u32>,
+        publish: Vec<u32>,
+    }
+
+    /// Runs three objects through a path whose opener records (single-threaded runtime, so the thread-local counts
+    /// are the stage functions' own); returns what each function saw and every scope opened, in order.
+    async fn scoped_run(fail_stop_stages: bool) -> (Depths, Vec<&'static str>) {
+        let depths: Arc<Mutex<Depths>> = Arc::default();
+        let (d1, d2, d3) = (depths.clone(), depths.clone(), depths.clone());
+        let mut c = cfg(1, 1);
+        c.fail_stop = recording;
+        c.fail_stop_stages = fail_stop_stages;
+        let path = start_write_path(
+            c,
+            ten,
+            key,
+            move |i: u32| {
+                let d = d1.clone();
+                d.lock().unwrap().stage.push(open_now());
+                async move {
+                    d.lock().unwrap().stage.push(open_now());
+                    Ok::<u32, &'static str>(i)
+                }
+            },
+            move |b: B<u32, u32, &'static str>| {
+                let d = d2.clone();
+                d.lock().unwrap().flush.push(open_now());
+                async move {
+                    d.lock().unwrap().flush.push(open_now());
+                    (b, Ok(()))
+                }
+            },
+            move |s: u32| {
+                let d = d3.clone();
+                d.lock().unwrap().publish.push(open_now());
+                async move {
+                    d.lock().unwrap().publish.push(open_now());
+                    tokio::task::yield_now().await;
+                    d.lock().unwrap().publish.push(open_now());
+                    Ok::<u32, &'static str>(s)
+                }
+            },
+            lost,
+        );
+        let mut p = path.into_parts();
+        for i in 0..3 {
+            p.input.send(i).await.unwrap();
+        }
+        drop(p.input);
+        let mut n = 0;
+        while let Some(a) = p.acks.next().await {
+            assert!(a.unwrap().result.is_ok());
+            n += 1;
+        }
+        assert_eq!(n, 3);
+        p.tasks.join().await;
+        assert_eq!(open_now(), 0, "every scope closed");
+        let d = std::mem::take(&mut *depths.lock().unwrap());
+        (d, OPENED.with(|v| v.take()))
+    }
+
+    /// DENY (M3, lane nv-stx's Q5 ruling): every publication runs fail-stop, when it is called and at every poll,
+    /// across an await too, with the default `fail_stop_stages = false`; stage and flush stay contained (no scope).
+    #[tokio::test(flavor = "current_thread")]
+    async fn deny_a_publication_never_runs_outside_the_fail_stop_scope() {
+        let (d, opened) = scoped_run(false).await;
+        assert_eq!(
+            d.publish.len(),
+            9,
+            "3 objects: called, polled, polled again after the await"
+        );
+        assert!(
+            d.publish.iter().all(|&n| n == 1),
+            "publish ran outside its scope: {:?}",
+            d.publish
+        );
+        assert!(d.stage.iter().all(|&n| n == 0), "stage: {:?}", d.stage);
+        assert!(d.flush.iter().all(|&n| n == 0), "flush: {:?}", d.flush);
+        assert!(!opened.is_empty());
+        assert!(
+            opened.iter().all(|r| *r == failstop::PUBLISH),
+            "only publication opens a scope: {opened:?}"
+        );
+    }
+
+    /// PRESERVE (M3, Q1): `fail_stop_stages` (items holding DMA memory) puts stage and flush in the scope too, and
+    /// only then.
+    #[tokio::test(flavor = "current_thread")]
+    async fn preserve_stage_and_flush_run_fail_stop_only_when_marked() {
+        let (d, opened) = scoped_run(true).await;
+        for (name, seen) in [
+            ("stage", &d.stage),
+            ("flush", &d.flush),
+            ("publish", &d.publish),
+        ] {
+            assert!(
+                !seen.is_empty() && seen.iter().all(|&n| n == 1),
+                "{name}: {seen:?}"
+            );
+        }
+        for r in [failstop::STAGE, failstop::FLUSH, failstop::PUBLISH] {
+            assert!(opened.contains(&r), "{r} opened: {opened:?}");
+        }
+    }
+
+    /// A path whose stage worker panics on object 1, with no replacement (the stage reaches its cap at once).
+    fn capped_path(
+        publish_gate: Option<(Arc<tokio::sync::Semaphore>, Arc<tokio::sync::Notify>)>,
+    ) -> WriteParts<u32, u32, u32, &'static str> {
+        let mut c = cfg(1, 1);
+        c.respawn = crate::pipeline::stage::NO_RESPAWN;
+        start_write_path(
+            c,
+            ten,
+            key,
+            |i: u32| async move {
+                if i == 1 {
+                    panic!("the stage function panicked (test)");
+                }
+                Ok::<u32, &'static str>(i)
+            },
+            |b: B<u32, u32, &'static str>| async move { (b, Ok(())) },
+            move |s: u32| {
+                let gate = publish_gate.clone();
+                async move {
+                    if let Some((gate, entered)) = gate {
+                        entered.notify_one();
+                        gate.acquire().await.unwrap().forget();
+                    }
+                    Ok::<u32, &'static str>(s * 100)
+                }
+            },
+            lost,
+        )
+        .into_parts()
+    }
+
+    async fn capped(p: &WriteParts<u32, u32, u32, &'static str>) {
+        let mut h = p.health.subscribe();
+        tokio::time::timeout(
+            Duration::from_secs(5),
+            h.wait_for(|x| {
+                *x == Health::NotReady {
+                    stage: Stage::Stage,
+                    reason: NotReadyReason::RespawnCapReached,
+                }
+            }),
+        )
+        .await
+        .expect("the stage reached its cap")
+        .unwrap();
+    }
+
+    /// The reader's next event within `secs` (paused clock); `Err` if it waited longer.
+    async fn next_within(
+        p: &mut WriteParts<u32, u32, u32, &'static str>,
+        secs: u64,
+    ) -> Result<Option<Result<Ack<u32, u32, &'static str>, PathDown>>, tokio::time::error::Elapsed>
+    {
+        tokio::time::timeout(Duration::from_secs(secs), p.acks.next()).await
+    }
+
+    /// The reader's next event; the test fails if it waits more than 5 s (paused clock) or the acks closed.
+    async fn event(
+        p: &mut WriteParts<u32, u32, u32, &'static str>,
+    ) -> Result<Ack<u32, u32, &'static str>, PathDown> {
+        next_within(p, 5).await.expect("no hang").expect("an event")
+    }
+
+    const DOWN: PathDown = PathDown {
+        stage: Stage::Stage,
+        reason: NotReadyReason::RespawnCapReached,
+    };
+
+    /// DENY (M2): with the input still held, a dead path's reader reports `PathDown` instead of waiting forever for
+    /// acks that can never come; the lost object's own ack comes first; nothing is invented after it.
+    #[tokio::test(start_paused = true)]
+    async fn deny_an_ack_reader_reports_a_dead_path_instead_of_waiting() {
+        let mut p = capped_path(None);
+        p.input.send(1).await.unwrap();
+        capped(&p).await;
+        let first = next_within(&mut p, 5)
+            .await
+            .expect("no hang")
+            .expect("an event");
+        assert_eq!(
+            first,
+            Ok(Ack {
+                key: 1,
+                bytes: 0,
+                result: Err(LOST)
+            })
+        );
+        let second = next_within(&mut p, 5)
+            .await
+            .expect("the reader never hangs on a dead path");
+        assert_eq!(second, Some(Err(DOWN)));
+        assert!(
+            next_within(&mut p, 5).await.is_err(),
+            "nothing outstanding: no further event, and no second PathDown"
+        );
+        drop(p.input);
+    }
+
+    /// PRESERVE (M2): acks queued before the path died are all read before `PathDown`, so an answered object is never
+    /// hidden behind it.
+    #[tokio::test(start_paused = true)]
+    async fn preserve_queued_acks_are_drained_before_path_down() {
+        let mut p = capped_path(None);
+        p.input.send(0).await.unwrap();
+        // object 0 is published and its ack queued, unread
+        tokio::time::sleep(Duration::from_millis(100)).await;
+        p.input.send(1).await.unwrap();
+        capped(&p).await;
+        let mut events = Vec::new();
+        for _ in 0..3 {
+            events.push(
+                tokio::time::timeout(Duration::from_secs(5), p.acks.next())
+                    .await
+                    .expect("no hang")
+                    .expect("an event"),
+            );
+        }
+        assert_eq!(
+            events,
+            [
+                Ok(Ack {
+                    key: 0,
+                    bytes: 10,
+                    result: Ok(0)
+                }),
+                Ok(Ack {
+                    key: 1,
+                    bytes: 0,
+                    result: Err(LOST)
+                }),
+                Err(DOWN),
+            ]
+        );
+    }
+
+    /// PRESERVE (M2, check-your-plan H5): `PathDown` is a notice, never the end. Object 0 is still in publication when
+    /// the stage dies; the reader reports `PathDown`, then still yields object 0's own ack once its publication ends.
+    #[tokio::test(start_paused = true)]
+    async fn preserve_an_in_flight_object_is_still_answered_after_path_down() {
+        let gate = Arc::new(tokio::sync::Semaphore::new(0));
+        let entered = Arc::new(tokio::sync::Notify::new());
+        let mut p = capped_path(Some((gate.clone(), entered.clone())));
+        p.input.send(0).await.unwrap();
+        entered.notified().await;
+        p.input.send(1).await.unwrap();
+        capped(&p).await;
+        assert_eq!(
+            event(&mut p).await,
+            Ok(Ack {
+                key: 1,
+                bytes: 0,
+                result: Err(LOST)
+            })
+        );
+        assert_eq!(event(&mut p).await, Err(DOWN));
+        gate.add_permits(1);
+        assert_eq!(
+            event(&mut p).await,
+            Ok(Ack {
+                key: 0,
+                bytes: 10,
+                result: Ok(0)
+            }),
+            "the in-flight object is answered after PathDown"
+        );
+    }
+
+    /// PRESERVE (M2): a healthy path's reader yields every ack and then `None`, never a `PathDown`.
+    #[tokio::test(start_paused = true)]
+    async fn preserve_a_healthy_reader_yields_every_ack_then_none() {
+        let mut p = capped_path(None);
+        for i in [0, 2, 3, 4] {
+            p.input.send(i).await.unwrap();
+        }
+        drop(p.input);
+        let mut keys = Vec::new();
+        while let Some(a) = tokio::time::timeout(Duration::from_secs(5), p.acks.next())
+            .await
+            .expect("no hang")
+        {
+            let a = a.expect("no PathDown on a healthy path");
+            assert_eq!(a.result, Ok(a.key * 100));
+            keys.push(a.key);
+        }
+        keys.sort_unstable();
+        assert_eq!(keys, [0, 2, 3, 4]);
+        p.tasks.join().await;
+    }
+
+    fn commit(b: u8) -> CommitId {
+        CommitId::from_bytes([b; 16]).unwrap()
+    }
+
+    /// LostAt::Publish (SEAM-20 INV-ERR-13, CT-ERR-19): a PUT lost in its publication may have committed, so it is
+    /// `IO_COMMIT_AMBIGUOUS` with effect `unknown` and the reference naming its own `CommitId`; lost earlier, nothing
+    /// was published, so it is the definite `ERR_PANIC_CONTAINED` with effect `none` and no reference.
+    #[test]
+    fn a_put_lost_in_publish_is_ambiguous_with_its_commit_id_and_earlier_is_definite() {
+        let k = PutKey {
+            commit_id: commit(0x5A),
+        };
+        let e = put_lost(LostAt::Publish, &k);
+        assert_eq!(e.code(), nv_stx_errors::io::IO_COMMIT_AMBIGUOUS);
+        assert_eq!(e.effect(), nv_stx_errors::Effect::Unknown);
+        assert_eq!(
+            e.reconcile(),
+            Some(&nv_stx_errors::ReconcileRef::Commit {
+                commit_id: u128::from_be_bytes([0x5A; 16])
+            })
+        );
+        for at in [LostAt::Staging, LostAt::Durability] {
+            let e = put_lost(at, &k);
+            assert_eq!(e.code(), nv_stx_errors::err::ERR_PANIC_CONTAINED, "{at:?}");
+            assert_eq!(e.effect(), nv_stx_errors::Effect::None, "{at:?}");
+            assert_eq!(e.reconcile(), None, "{at:?}");
+        }
+    }
+
+    /// The write path's `E` must be `Clone` (a failed flush fails its whole batch), so a PUT path wraps `put_lost`.
+    fn put_lost_shared(at: LostAt, k: &PutKey) -> Arc<nv_stx_errors::NvStxError> {
+        Arc::new(put_lost(at, k))
+    }
+
+    /// LostAt::Publish end to end: a publication worker panics while it holds object 7; its ticket answers it with
+    /// `IO_COMMIT_AMBIGUOUS` carrying object 7's own `CommitId`, and the other object is published.
+    #[tokio::test(start_paused = true)]
+    async fn a_put_lost_in_a_panicking_publication_is_answered_ambiguous_with_its_commit_id() {
+        type E = Arc<nv_stx_errors::NvStxError>;
+        let path = start_write_path(
+            cfg(1, 1),
+            |_: &u8| 10,
+            |i: &u8| PutKey {
+                commit_id: commit(*i),
+            },
+            |i: u8| async move { Ok::<u8, E>(i) },
+            |b: Batch<Staged<u8, PutKey, u8, E>>| async move { (b, Ok(())) },
+            |s: u8| async move {
+                if s == 7 {
+                    panic!("the publication panicked (test)");
+                }
+                Ok::<u8, E>(s)
+            },
+            put_lost_shared,
+        );
+        let mut p = path.into_parts();
+        p.input.send(7).await.unwrap();
+        p.input.send(8).await.unwrap();
+        drop(p.input);
+        let mut acks = Vec::new();
+        while let Some(a) = tokio::time::timeout(Duration::from_secs(5), p.acks.next())
+            .await
+            .expect("no hang")
+        {
+            acks.push(a.unwrap());
+        }
+        acks.sort_by_key(|a| a.key.commit_id.as_bytes()[0]);
+        assert_eq!(acks.len(), 2);
+        assert_eq!(acks[1].result.as_ref().ok(), Some(&8));
+        let e = acks[0].result.as_ref().expect_err("object 7 was lost");
+        assert_eq!(acks[0].bytes, 0);
+        assert_eq!(e.code(), nv_stx_errors::io::IO_COMMIT_AMBIGUOUS);
+        assert_eq!(e.effect(), nv_stx_errors::Effect::Unknown);
+        assert_eq!(
+            e.reconcile(),
+            Some(&nv_stx_errors::ReconcileRef::Commit {
+                commit_id: u128::from_be_bytes([7; 16])
+            })
+        );
     }
 }

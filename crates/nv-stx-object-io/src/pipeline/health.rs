@@ -14,7 +14,8 @@
 //!   start, and the stage then reads `Ready` while that worker lives.)
 //!
 //! The SEAM-19 readiness bridge (a `ReasonCode` and the `nv-stx-config` readiness types) is owed to the D9 engine
-//! wiring, where storage hosts the engines.
+//! wiring's slice E2, where storage hosts the engines. A write path's ack reader already watches this board
+//! (`write::AckReader`, M2), so a dead path is reported to its caller rather than waited on.
 //!
 //! The board is allocated once, when the path starts; an update is a few atomics and one watch write, and allocates
 //! nothing.
