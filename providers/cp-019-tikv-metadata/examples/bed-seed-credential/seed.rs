@@ -447,7 +447,7 @@ fn seed_and_emit(
             "principal_mirrors": [{ "principal": principal.to_text(), "generation": 1 }],
             "owner": principal.to_text(),
             "default_bucket_profile": "none",
-            // SEAM-03 0.25 (OD-MD-36): every field explicit; a fresh namespace's first values, the explicit none
+            // (SEAM-03 0.25, OD-MD-36) every field explicit; a fresh namespace's first values, the explicit none
             // selection (owner-only, no authorization provider in the bed) and the operator's --read-audit
             "namespace_authority": {
                 "profile_id": profile.to_text(),

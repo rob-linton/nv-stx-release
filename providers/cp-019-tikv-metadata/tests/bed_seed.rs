@@ -258,7 +258,7 @@ fn usage_errors_exit_2() {
         run(argv(&i, &[("--endpoint-generation", "0")])).0,
         seed::EXIT_USAGE
     );
-    // SEAM-03 0.25 (C3): the read-audit requirement is the operator's explicit value: missing or unknown is usage
+    // (SEAM-03 0.25, C3) the read-audit requirement is the operator's explicit value: missing or unknown is usage
     let a: Vec<OsString> = argv(&i, &[])
         .chunks(2)
         .filter(|kv| kv[0] != "--read-audit")
@@ -624,7 +624,7 @@ fn preserve_the_success_path_reports_ids_only_and_emits_a_loadable_fragment() {
     );
     assert_eq!(f["namespaces"][0]["owner"], report["principal"]);
     assert_eq!(f["namespaces"][0]["default_bucket_profile"], "none");
-    // SEAM-03 0.25: the namespace authority stand-in, every field explicit, read audit as the operator gave it
+    // (SEAM-03 0.25) the namespace authority stand-in, every field explicit, read audit as the operator gave it
     let view = &f["namespaces"][0]["namespace_authority"];
     let mut fields: Vec<&str> = view
         .as_object()

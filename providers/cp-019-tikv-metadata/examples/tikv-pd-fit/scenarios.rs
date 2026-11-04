@@ -753,7 +753,7 @@ async fn s10_bed_seed_lookup_credential(
     if seed_credential(raw, &again).await.is_ok() {
         return Err("a second seed of the same access key was written".into());
     }
-    // SEAM-03 0.25: every ReadPolicyState reads A's NsPolicy stripe 0; written here (at S9's value) so S10 stands alone
+    // (SEAM-03 0.25) every ReadPolicyState reads A's NsPolicy stripe 0; written here (at S9's value) so S10 stands alone
     put_owned(
         raw,
         &a,
@@ -828,7 +828,7 @@ async fn s10_bed_seed_lookup_credential(
     if got.guards != vec![(PolicyGuardKey::Credential { credential: cred }, want)] {
         return Err(format!("guards {:?}", got.guards));
     }
-    // SEAM-03 0.25: the answer carries A's view at A's stripe 0
+    // (SEAM-03 0.25) the answer carries A's view at A's stripe 0
     if got.namespace_authority != s9_view(&a, 4)? {
         return Err(format!("view {:?}", got.namespace_authority));
     }
@@ -1136,7 +1136,7 @@ async fn s9_read_policy_state(auth: &TikvAuthority, raw: &TransactionClient) -> 
     )
     .await?;
 
-    // SEAM-03 0.25: namespace C is this run's own, so its stripes start absent on every run
+    // (SEAM-03 0.25) namespace C is this run's own, so its stripes start absent on every run
     let c = NamespaceScope {
         tenant: a.tenant,
         namespace: ids(NamespaceId::from_bytes(run_bytes(0x9C)?), "namespace C")?,
@@ -1219,7 +1219,7 @@ async fn s9_read_policy_state(auth: &TikvAuthority, raw: &TransactionClient) -> 
             ans.bucket_owner, ans.namespace_owner
         ));
     }
-    // SEAM-03 0.25 PRESERVE: A's view in the same answer, its policy generation A's stripe 0 (4) at this snapshot; and
+    // PRESERVE (SEAM-03 0.25): A's view in the same answer, its policy generation A's stripe 0 (4) at this snapshot; and
     // a request naming no NsPolicy key still gets stripe 0's generation
     if ans.namespace_authority != s9_view(&a, 4)? {
         return Err(format!("A view {:?}", ans.namespace_authority));
