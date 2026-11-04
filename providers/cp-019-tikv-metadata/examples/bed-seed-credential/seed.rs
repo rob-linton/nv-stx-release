@@ -18,8 +18,11 @@
 //!    (`bed_source::seed_credential`, R17 + R18).
 //! 6. **Fragment.** It writes the bed-source fragment (`nv-stx.bed-metadata-source.v1`, 0600, a new file) that storage
 //!    loads in a `bed-config-source` build. The fragment holds the endpoint → namespace map, the lb assignment, the
-//!    mirrors at generation 1, the owner (the minted principal) and the default bucket profile `none`. It names the key
-//!    files by path, never their bytes, and is loaded back through `BedConfigSource` before the tool reports success.
+//!    mirrors at generation 1, the owner (the minted principal) and the default bucket profile `none`, and (SEAM-03
+//!    0.25) the namespace authority stand-in: a minted profile ID, version, epoch, storage format and storage provider
+//!    profile generation 1, `trusted-infrastructure`, the explicit none selection, and `--read-audit` as given. It
+//!    names the key files by path, never their bytes, and is loaded back through `BedConfigSource` before the tool
+//!    reports success.
 //! 7. **Report.** It prints one JSON line of IDs.
 //!
 //! The secret and the keys are never printed.
@@ -44,7 +47,9 @@ use nv_stx_cp_019_tikv_metadata::client::{MetaTls, client_config, install_crypto
 use nv_stx_identity::names::{LeafUsage, VerifiedLeaf};
 use nv_stx_types::NamespaceScope;
 use nv_stx_types::generation::{CredentialGeneration, EndpointGeneration};
-use nv_stx_types::id::{CredentialId, EndpointId, NamespaceId, NodeId, PrincipalId, TenantId};
+use nv_stx_types::id::{
+    CredentialId, EndpointId, NamespaceId, NamespaceProfileId, NodeId, PrincipalId, TenantId,
+};
 use rustls::pki_types::pem::PemObject;
 use rustls::pki_types::{CertificateDer, UnixTime};
 use zeroize::Zeroizing;
@@ -62,14 +67,15 @@ pub(crate) const FLAGS: &[&str] = &[
     "--seal-key-file",
     "--seal-key-id",
     "--token-root-key-file",
+    "--read-audit",
     "--emit-bed-source",
     "--trust-domain",
 ];
 
 pub(crate) const USAGE: &str = "usage: bed-seed-credential --pd <host:port> --ca <pem> --cert <pem> --key <pem> \
 --endpoint-id <ep_…> --endpoint-generation <n> --lb-node <nd_…> --secret-file <0600 file> \
---seal-key-file <0600 file> --seal-key-id <u32> --token-root-key-file <0600 file> --emit-bed-source <new path> \
-[--trust-domain <dev-…>]";
+--seal-key-file <0600 file> --seal-key-id <u32> --token-root-key-file <0600 file> \
+--read-audit <not-required|required> --emit-bed-source <new path> [--trust-domain <dev-…>]";
 
 pub(crate) const EXIT_WRITTEN: i32 = 0;
 pub(crate) const EXIT_REFUSED: i32 = 1;
@@ -93,6 +99,9 @@ pub(crate) struct Args {
     pub(crate) seal_key_file: PathBuf,
     pub(crate) seal_key_id: u32,
     pub(crate) token_root_key_file: PathBuf,
+    /// SEAM-03 0.25: the namespace's read-audit requirement, `not-required` or `required`. Required, so the bed value
+    /// is always the operator's explicit configuration, never a tool default (lane nv-stx8's C3).
+    pub(crate) read_audit: &'static str,
     pub(crate) emit: PathBuf,
     pub(crate) trust_domain: Option<String>,
 }
@@ -150,6 +159,11 @@ pub(crate) fn parse(args: impl IntoIterator<Item = OsString>) -> Result<Args, St
             .parse()
             .map_err(|_| "--seal-key-id is not a u32".to_string())?,
         token_root_key_file: path("--token-root-key-file")?,
+        read_audit: match get("--read-audit")?.as_str() {
+            "not-required" => "not-required",
+            "required" => "required",
+            _ => return Err("--read-audit is not not-required or required".into()),
+        },
         emit: path("--emit-bed-source")?,
         trust_domain: seen
             .iter()
@@ -392,6 +406,7 @@ fn seed_and_emit(
     };
     let principal = PrincipalId::from_bytes(id("principal")?).map_err(|_| "principal ID")?;
     let credential = CredentialId::from_bytes(id("credential")?).map_err(|_| "credential ID")?;
+    let profile = NamespaceProfileId::from_bytes(id("profile")?).map_err(|_| "profile ID")?;
     let access_key_id = mint_access_key_id(&rng)?;
     let created = now_ms()?;
     let rec = S3CredentialRecord {
@@ -432,6 +447,18 @@ fn seed_and_emit(
             "principal_mirrors": [{ "principal": principal.to_text(), "generation": 1 }],
             "owner": principal.to_text(),
             "default_bucket_profile": "none",
+            // SEAM-03 0.25 (OD-MD-36): every field explicit; a fresh namespace's first values, the explicit none
+            // selection (owner-only, no authorization provider in the bed) and the operator's --read-audit
+            "namespace_authority": {
+                "profile_id": profile.to_text(),
+                "profile_version": 1,
+                "trust_class": "trusted-infrastructure",
+                "namespace_epoch": 1,
+                "storage_format_version": 1,
+                "authz_selection": "0001",
+                "read_audit": a.read_audit,
+                "storage_provider_profile_generation": 1,
+            },
         }],
         "token_root": [{
             "key_id": 1,

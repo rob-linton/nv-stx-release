@@ -189,12 +189,34 @@ def bucket_policy_state(gen=12, doc=POLICY_DOC):
 
 BUCKET_OWNER, NAMESPACE_OWNER = ident(0x5A), ident(0x5B)
 
+# SEAM-03 0.25 NamespaceAuthorityView (PolicyStateAnswer field 6). The Selection<ProviderRef> bytes follow SEAM-02
+# §3.16 (0.10): u16 0x0001 None, or u16 0x0002 then ProviderRef = package 16, release 16, release_digest 32.
+PROFILE, PACKAGE, RELEASE, DIGEST = ident(0x60), ident(0x61), ident(0x62), bytes([0x63]) * 32
 
-def policy_state_answer(guards=None, bucket_ctx=None, policy=AUTO, owner=AUTO, ns_owner=None):
+
+def sel_none():
+    return u16(0x0001)
+
+
+def sel_provider(package=PACKAGE):
+    return u16(0x0002) + package + RELEASE + DIGEST
+
+
+def ns_authority(profile=PROFILE, pv=2, tc=1, pg=11, epoch=3, sfv=1, sel=AUTO, ra=1, sppg=5):
+    """NamespaceAuthorityView: profile_id 1, profile_version 2, trust_class 3, policy_generation 4 (11, the NsPolicy
+    stripe of GOOD_ANSWERS), namespace_epoch 5, storage_format_version 6, authz_selection 7 (AUTO: the explicit none),
+    read_audit 8 (an int32 enum: 1 not required, 2 required), storage_provider_profile_generation 9."""
+    sel = sel_none() if sel is AUTO else sel
+    return (f_bytes(1, profile) + f_varint(2, pv) + f_varint(3, tc) + f_varint(4, pg) + f_varint(5, epoch)
+            + f_varint(6, sfv) + f_bytes(7, sel) + f_varint(8, ra) + f_varint(9, sppg))
+
+
+def policy_state_answer(guards=None, bucket_ctx=None, policy=AUTO, owner=AUTO, ns_owner=None, view=AUTO):
     """`policy` AUTO: a valid BucketPolicyState (generation 12, the BucketPolicy guard of GOOD_ANSWERS) exactly when
     a bucket context is answered; None: no field 3; bytes: that message body.
     `owner` (SEAM-03 0.18, field 4) AUTO: BUCKET_OWNER exactly when a bucket context is answered; None: no field 4;
-    bytes: those bytes. `ns_owner` (0.18, field 5): None: no field 5; bytes: those bytes."""
+    bytes: those bytes. `ns_owner` (0.18, field 5): None: no field 5; bytes: those bytes.
+    `view` (0.25, field 6, required) AUTO: the valid default view; None: no field 6; bytes: that message body."""
     guards = GOOD_ANSWERS if guards is None else guards
     b = b"" if bucket_ctx is None else f_present(2, bucket_ctx)
     if policy is AUTO:
@@ -204,7 +226,10 @@ def policy_state_answer(guards=None, bucket_ctx=None, policy=AUTO, owner=AUTO, n
         owner = None if bucket_ctx is None else BUCKET_OWNER
     o = b"" if owner is None else f_present(4, owner)
     n = b"" if ns_owner is None else f_present(5, ns_owner)
-    return f_repeated(1, [guard_answer(*g) for g in guards]) + b + p + o + n
+    if view is AUTO:
+        view = ns_authority()
+    v = b"" if view is None else f_present(6, view)
+    return f_repeated(1, [guard_answer(*g) for g in guards]) + b + p + o + n + v
 
 
 CTX_GUARDS = [(gk_ns(3), 11), (gk_bucket(), 12), (gk_cred(), 3)]
@@ -271,6 +296,14 @@ def cases():
         ("resolve-read-id-range", RR, "-", "a version id and a range, 16 pages", resolve_read(version=sel_id(), rng=byte_range(0, 100), window=16)),
         ("lb-read-plan", PL, "4", "one inline page, one holder", lb_read_plan()),
         ("lb-read-plan-delete-marker", PL, "4", "a delete marker: no pages", lb_read_plan(pages=[], kind=2, length=0, etag=b"", conf=100)),
+        # SEAM-03 0.25: the namespace authority view (field 6) and its generation agreement with any NsPolicy stripe
+        ("read-policy-state-stripe-0", RP, "-", "NsPolicy stripe 0 only (0.25)", read_policy_state(keys=[gk_ns(0)], bucket=None)),
+        ("read-policy-state-stripe-5", RP, "-", "NsPolicy stripe 5 only (0.25)", read_policy_state(keys=[gk_ns(5)], bucket=None)),
+        ("read-policy-state-no-ns-policy", RP, "-", "no NsPolicy key, the tenant mirror only (0.25)", read_policy_state(keys=[gk_tenant_mirror()], bucket=None)),
+        ("policy-state-answer-stripe-0", PA, "read-policy-state-stripe-0", "stripe 0 equals the view's policy generation (0.25)", policy_state_answer(guards=[(gk_ns(0), 1, 11)])),
+        ("policy-state-answer-stripe-5", PA, "read-policy-state-stripe-5", "stripe 5 equals the view's policy generation (0.25)", policy_state_answer(guards=[(gk_ns(5), 1, 11)])),
+        ("policy-state-answer-no-ns-policy", PA, "read-policy-state-no-ns-policy", "no NsPolicy named: any valid view generation (0.25)", policy_state_answer(guards=[(gk_tenant_mirror(), 1, 4)], view=ns_authority(pg=99))),
+        ("policy-state-answer-provider-view", PA, "read-policy-state", "a selected provider, read audit required, storage format 65535 (0.25)", policy_state_answer(bucket_ctx=bucket_context(), view=ns_authority(sel=sel_provider(), ra=2, sfv=65535))),
     ]
     bad = [
         ("not-protobuf", LC, "-", "a truncated length-delimited field", b"\x0a\x10\x45"),
@@ -332,6 +365,32 @@ def cases():
         ("pl-layout-empty", PL, "4", "layout empty", lb_read_plan(pages=[page(layout=b"")])),
         ("pl-worker-absent", PL, "4", "a candidate without a worker", lb_read_plan(pages=[page(cands=[candidate(worker=None)])])),
         ("pl-worker-gen-0", PL, "4", "worker generation 0", lb_read_plan(pages=[page(cands=[candidate(worker=instance_ref(gen=0))])])),
+        # SEAM-03 0.25: the namespace authority view, one broken rule each
+        ("pa-view-absent", PA, "read-policy-state", "no namespace_authority: the view is required (0.25)", policy_state_answer(view=None)),
+        ("pa-view-empty", PA, "read-policy-state", "a present view with every field at its default (0.25)", policy_state_answer(view=b"")),
+        ("pa-view-profile-zero", PA, "read-policy-state", "profile_id all zero (0.25)", policy_state_answer(view=ns_authority(profile=bytes(16)))),
+        ("pa-view-profile-15", PA, "read-policy-state", "profile_id of 15 bytes (0.25)", policy_state_answer(view=ns_authority(profile=PROFILE[:15]))),
+        ("pa-view-profile-version-0", PA, "read-policy-state", "profile_version 0 (0.25)", policy_state_answer(view=ns_authority(pv=0))),
+        ("pa-view-trust-class-0", PA, "read-policy-state", "trust_class 0 (0.25)", policy_state_answer(view=ns_authority(tc=0))),
+        ("pa-view-trust-class-2", PA, "read-policy-state", "trust_class 2 confidential-namespace, refused by a baseline broker (0.25, INV-DM-11)", policy_state_answer(view=ns_authority(tc=2))),
+        ("pa-view-trust-class-3", PA, "read-policy-state", "trust_class 3, unknown (0.25)", policy_state_answer(view=ns_authority(tc=3))),
+        ("pa-view-policy-generation-0", PA, "read-policy-state-no-ns-policy", "view policy_generation 0 (0.25)", policy_state_answer(guards=[(gk_tenant_mirror(), 1, 4)], view=ns_authority(pg=0))),
+        ("pa-view-epoch-0", PA, "read-policy-state", "namespace_epoch 0 (0.25)", policy_state_answer(view=ns_authority(epoch=0))),
+        ("pa-view-format-0", PA, "read-policy-state", "storage_format_version 0 (0.25)", policy_state_answer(view=ns_authority(sfv=0))),
+        ("pa-view-format-65536", PA, "read-policy-state", "storage_format_version 65536 (0.25)", policy_state_answer(view=ns_authority(sfv=65536))),
+        ("pa-view-selection-absent", PA, "read-policy-state", "authz_selection empty (0.25)", policy_state_answer(view=ns_authority(sel=b""))),
+        ("pa-view-selection-3", PA, "read-policy-state", "authz_selection of 3 bytes: none plus a trailing byte (0.25)", policy_state_answer(view=ns_authority(sel=sel_none() + b"\x00"))),
+        ("pa-view-selection-code-0", PA, "read-policy-state", "authz_selection code 0x0000 (0.25)", policy_state_answer(view=ns_authority(sel=u16(0)))),
+        ("pa-view-selection-code-3", PA, "read-policy-state", "authz_selection code 0x0003, unknown (0.25)", policy_state_answer(view=ns_authority(sel=u16(3)))),
+        ("pa-view-selection-65", PA, "read-policy-state", "a selected provider one byte short (0.25)", policy_state_answer(view=ns_authority(sel=sel_provider()[:-1]))),
+        ("pa-view-selection-zero-package", PA, "read-policy-state", "a selected provider with an all-zero package id (0.25)", policy_state_answer(view=ns_authority(sel=sel_provider(package=bytes(16))))),
+        ("pa-view-read-audit-0", PA, "read-policy-state", "read_audit 0, unspecified: fail closed (0.25)", policy_state_answer(view=ns_authority(ra=0))),
+        ("pa-view-read-audit-3", PA, "read-policy-state", "read_audit 3, unknown (0.25)", policy_state_answer(view=ns_authority(ra=3))),
+        ("pa-view-read-audit-negative", PA, "read-policy-state", "read_audit -1 (a 10-byte int32 varint) (0.25)", policy_state_answer(view=ns_authority(ra=-1))),
+        ("pa-view-storage-profile-0", PA, "read-policy-state", "storage_provider_profile_generation 0 (0.25)", policy_state_answer(view=ns_authority(sppg=0))),
+        ("pa-view-stripe-0-mismatch", PA, "read-policy-state-stripe-0", "stripe 0 at 11, view policy generation 12 (0.25)", policy_state_answer(guards=[(gk_ns(0), 1, 11)], view=ns_authority(pg=12))),
+        ("pa-view-stripe-5-mismatch", PA, "read-policy-state-stripe-5", "stripe 5 at 11, view policy generation 12 (0.25)", policy_state_answer(guards=[(gk_ns(5), 1, 11)], view=ns_authority(pg=12))),
+        ("pa-view-stripe-newer", PA, "read-policy-state", "stripe 3 at 11 newer than the view's 10: never 'the newer wins' (0.25)", policy_state_answer(view=ns_authority(pg=10))),
     ]
     return [(n, op, ctx, "ok", why, b) for n, op, ctx, why, b in ok] + \
            [(n, op, ctx, "reject", why, b) for n, op, ctx, why, b in bad]

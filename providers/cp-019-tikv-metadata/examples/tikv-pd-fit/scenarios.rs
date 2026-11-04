@@ -20,14 +20,18 @@
 //! - S9 (SEAM-03 0.17, D12 part 3b): the LB adapter's `ReadPolicyState` over a real TiKV snapshot. A's endpoint gets
 //!   every guard kind and its bucket with the policy document (PRESERVE); B's endpoint asking for the same name gets the
 //!   concealed answer while its own stripe answers, and B asking for A's bucket guard gets the concealed refusal
-//!   `MD_GUARD_KEY_UNKNOWN` (DENY).
+//!   `MD_GUARD_KEY_UNKNOWN` (DENY). Since SEAM-03 0.25 every answer carries its own namespace's authority view at that
+//!   namespace's stripe 0, a request naming no NsPolicy included (PRESERVE); the run's own namespace C with no stripe 0,
+//!   and with a stripe 5 that disagrees with stripe 0, is refused `MD_VALUE_MALFORMED`, while its stripe 0 answers
+//!   (DENY with its pair).
 
-use core::num::NonZeroU64;
+use core::num::{NonZeroU16, NonZeroU64};
 use std::time::{Duration, Instant};
 
 use nv_stx_cp_019_tikv_metadata::authority::TikvAuthority;
 use nv_stx_cp_019_tikv_metadata::lb_adapter::{
-    AdapterPorts, EndpointDirectory, GuardStandIns, LbAdapter, PolicyStateStore, ServiceAssignments,
+    AdapterPorts, EndpointDirectory, GuardStandIns, LbAdapter, NamespaceAuthorityStandIn,
+    PolicyStateStore, ServiceAssignments,
 };
 use nv_stx_errors::{Deadline, ErrorCode, err, md};
 use nv_stx_metadata::authority::S3CredentialKey;
@@ -43,6 +47,7 @@ use nv_stx_metadata::authority::{
 use nv_stx_metadata::families::validate_key;
 use nv_stx_metadata::lb_adapter::wire::{decode_policy_state_answer, encode_read_policy_state};
 use nv_stx_metadata::lb_adapter::{BucketPolicyState, GuardRead, ReadPolicyState};
+use nv_stx_metadata::lb_adapter::{NamespaceAuthorityView, ReadAudit};
 use nv_stx_metadata::records::credential::{
     CredentialKind as StoredKind, CredentialState as StoredState, S3CredentialBody,
     SealedSecret as StoredSealed,
@@ -62,6 +67,8 @@ use nv_stx_metadata::value::{ValueHeader, ValueProtection, encode_value};
 use nv_stx_types::PublicVersionSelector;
 use nv_stx_types::generation::{BucketGeneration, EndpointGeneration, PipelineGeneration};
 use nv_stx_types::generation::{CredentialGeneration, NamespaceEpoch, PolicyGeneration};
+use nv_stx_types::generation::{ProfileVersion, ProviderProfileGeneration};
+use nv_stx_types::id::NamespaceProfileId;
 use nv_stx_types::id::{BucketEncryptionProfileId, EndpointId, NodeId, SecurityDomainId};
 use nv_stx_types::id::{
     BucketId, ClusterId, CredentialId, InternalGenerationId, NamespaceId, PrincipalId, TenantId,
@@ -72,6 +79,7 @@ use nv_stx_types::principal::{
     AuthorityScope, CredentialRef, PrincipalContext, PrincipalHome, PrincipalKind,
 };
 use nv_stx_types::profile::Selection;
+use nv_stx_types::profile::TrustClass;
 use nv_stx_types::{
     BucketContext, BucketEncryptionSummary, Cbe, EncryptionSummary, NamespaceScope, PolicyGuardKey,
     ServiceInstanceRef, ServiceRole,
@@ -745,9 +753,24 @@ async fn s10_bed_seed_lookup_credential(
     if seed_credential(raw, &again).await.is_ok() {
         return Err("a second seed of the same access key was written".into());
     }
+    // SEAM-03 0.25: every ReadPolicyState reads A's NsPolicy stripe 0; written here (at S9's value) so S10 stands alone
+    put_owned(
+        raw,
+        &a,
+        PolicyStripeKey {
+            scope: StripeScope::Namespace,
+            stripe: 0,
+        }
+        .encode_in(&a)
+        .map_err(|e| format!("key: {:?}", e.code()))?,
+        &PolicyStripe {
+            policy_generation: 4,
+        },
+    )
+    .await?;
     let date = *b"20261104";
     let adapter = LbAdapter::new(AdapterPorts {
-        endpoints: S9Endpoints { a, b },
+        endpoints: S9Endpoints { a, b, c: None },
         assignments: S9Assigned,
         store: S9Store(auth),
         guards: S9StandIns { a },
@@ -804,6 +827,10 @@ async fn s10_bed_seed_lookup_credential(
         .ok_or("generation")?;
     if got.guards != vec![(PolicyGuardKey::Credential { credential: cred }, want)] {
         return Err(format!("guards {:?}", got.guards));
+    }
+    // SEAM-03 0.25: the answer carries A's view at A's stripe 0
+    if got.namespace_authority != s9_view(&a, 4)? {
+        return Err(format!("view {:?}", got.namespace_authority));
     }
     // DENY: the same key at B's endpoint is unknown, exactly like a key that exists nowhere
     let foreign = adapter
@@ -872,11 +899,13 @@ async fn put_owned<R: Record>(
     raw_write(raw, key, Some(v)).await
 }
 
-/// Endpoint `0x45` (generation 7) is namespace A, endpoint `0x46` (generation 1) namespace B; LB node `0x4C` is
-/// assigned to both. Scenario-local implementations of the CP-019 ports: no fixture is involved.
+/// Endpoint `0x45` (generation 7) is namespace A, endpoint `0x46` (generation 1) namespace B, and (SEAM-03 0.25)
+/// endpoint `0x47` (generation 1) the run's own namespace C, if any; LB node `0x4C` is assigned to all. Scenario-local
+/// implementations of the CP-019 ports: no fixture is involved.
 struct S9Endpoints {
     a: NamespaceScope,
     b: NamespaceScope,
+    c: Option<NamespaceScope>,
 }
 
 impl EndpointDirectory for S9Endpoints {
@@ -884,6 +913,7 @@ impl EndpointDirectory for S9Endpoints {
         match (e.as_bytes()[0], g.get()) {
             (0x45, 7) => Some(self.a),
             (0x46, 1) => Some(self.b),
+            (0x47, 1) => self.c,
             _ => None,
         }
     }
@@ -934,6 +964,33 @@ impl GuardStandIns for S9StandIns {
             .then(|| PrincipalId::from_bytes([0x5B; 16]).ok())
             .flatten()
     }
+    // the namespace-authority stand-in (SEAM-03 0.25, OD-MD-36): every namespace's view names that namespace (its
+    // profile ID is the namespace's own ID bytes), so an answer carrying another namespace's view is visible
+    fn namespace_authority(&self, s: &NamespaceScope) -> Option<NamespaceAuthorityStandIn> {
+        s9_stand_in(s)
+    }
+}
+
+/// S9's namespace-authority stand-in for `s`: profile ID = the namespace ID bytes, version 2, trusted infrastructure,
+/// epoch 3, storage format 1, the explicit none selection, read audit not required, storage profile generation 5.
+fn s9_stand_in(s: &NamespaceScope) -> Option<NamespaceAuthorityStandIn> {
+    Some(NamespaceAuthorityStandIn {
+        profile_id: NamespaceProfileId::from_bytes(*s.namespace.as_bytes()).ok()?,
+        profile_version: ProfileVersion::new(2)?,
+        trust_class: TrustClass::TrustedInfrastructure,
+        namespace_epoch: NamespaceEpoch::new(3)?,
+        storage_format_version: NonZeroU16::new(1)?,
+        authz_selection: Selection::None,
+        read_audit: ReadAudit::NotRequired,
+        storage_provider_profile_generation: ProviderProfileGeneration::new(5)?,
+    })
+}
+
+/// The view S9 expects for `s` at policy generation `pg` (the stand-in plus stripe 0 as written).
+fn s9_view(s: &NamespaceScope, pg: u64) -> Result<NamespaceAuthorityView, String> {
+    Ok(s9_stand_in(s)
+        .ok_or("stand-in")?
+        .view(PolicyGeneration::new(pg).ok_or("generation")?))
 }
 
 /// S9: namespace A's policy-state records written raw (the run's bucket, catalog entry under a run-scoped name,
@@ -1079,9 +1136,14 @@ async fn s9_read_policy_state(auth: &TikvAuthority, raw: &TransactionClient) -> 
     )
     .await?;
 
+    // SEAM-03 0.25: namespace C is this run's own, so its stripes start absent on every run
+    let c = NamespaceScope {
+        tenant: a.tenant,
+        namespace: ids(NamespaceId::from_bytes(run_bytes(0x9C)?), "namespace C")?,
+    };
     let stand = S9StandIns { a };
     let adapter = LbAdapter::new(AdapterPorts {
-        endpoints: S9Endpoints { a, b },
+        endpoints: S9Endpoints { a, b, c: Some(c) },
         assignments: S9Assigned,
         store: S9Store(auth),
         guards: stand,
@@ -1157,6 +1219,20 @@ async fn s9_read_policy_state(auth: &TikvAuthority, raw: &TransactionClient) -> 
             ans.bucket_owner, ans.namespace_owner
         ));
     }
+    // SEAM-03 0.25 PRESERVE: A's view in the same answer, its policy generation A's stripe 0 (4) at this snapshot; and
+    // a request naming no NsPolicy key still gets stripe 0's generation
+    if ans.namespace_authority != s9_view(&a, 4)? {
+        return Err(format!("A view {:?}", ans.namespace_authority));
+    }
+    let no_ns = ask(request(0x45, 7, vec![PolicyGuardKey::TenantMirror], None)?)
+        .await?
+        .map_err(|c| format!("A without NsPolicy refused: {c:?}"))?;
+    if no_ns.namespace_authority != s9_view(&a, 4)? {
+        return Err(format!(
+            "A view without NsPolicy {:?}",
+            no_ns.namespace_authority
+        ));
+    }
     // DENY: B's endpoint, the same bucket name: concealed, while B's own stripe still answers (the paired positive)
     put_owned(
         raw,
@@ -1185,6 +1261,44 @@ async fn s9_read_policy_state(auth: &TikvAuthority, raw: &TransactionClient) -> 
     }
     if b_ans.guards != vec![(b_keys[0].clone(), gen_(6)?)] {
         return Err(format!("B guards {:?}", b_ans.guards));
+    }
+    // DENY (SEAM-03 0.25): B's endpoint gets B's own view at B's stripe 0, never A's
+    if b_ans.namespace_authority != s9_view(&b, 6)? {
+        return Err(format!("B view {:?}", b_ans.namespace_authority));
+    }
+    // DENY (0.25): C's NsPolicy stripe 0 is structural; with no record the answer is malformed state
+    let c_ask = |stripe: u16| request(0x47, 1, vec![PolicyGuardKey::NsPolicy { stripe }], None);
+    match ask(c_ask(0)?).await? {
+        Err(code) if code == md::MD_VALUE_MALFORMED => {}
+        other => return Err(format!("C without stripe 0: {other:?}")),
+    }
+    // DENY (0.25): a stripe that disagrees with stripe 0 (a torn write, here stripe 5) fails closed, never "newer wins"
+    for (stripe, g) in [(0u16, 3u64), (5, 8)] {
+        put_owned(
+            raw,
+            &c,
+            PolicyStripeKey {
+                scope: StripeScope::Namespace,
+                stripe,
+            }
+            .encode_in(&c)
+            .map_err(md)?,
+            &PolicyStripe {
+                policy_generation: g,
+            },
+        )
+        .await?;
+    }
+    match ask(c_ask(5)?).await? {
+        Err(code) if code == md::MD_VALUE_MALFORMED => {}
+        other => return Err(format!("C stripe 5 disagreeing with stripe 0: {other:?}")),
+    }
+    // PRESERVE pair: C's stripe 0 answers, with C's own view at 3
+    let c_ans = ask(c_ask(0)?)
+        .await?
+        .map_err(|code| format!("C refused its own stripe 0: {code:?}"))?;
+    if c_ans.namespace_authority != s9_view(&c, 3)? {
+        return Err(format!("C view {:?}", c_ans.namespace_authority));
     }
     // DENY: B's endpoint asking for A's bucket guard: absent in B, fails closed
     match ask(request(

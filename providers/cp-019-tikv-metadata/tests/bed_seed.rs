@@ -210,6 +210,7 @@ fn argv(i: &Inputs, extra: &[(&str, &str)]) -> Vec<OsString> {
         ("--seal-key-file", p(&i.seal)),
         ("--seal-key-id", "1".to_string()),
         ("--token-root-key-file", p(&i.token)),
+        ("--read-audit", "not-required".to_string()),
         ("--emit-bed-source", p(&i.emit)),
     ];
     for (k, val) in extra {
@@ -257,6 +258,21 @@ fn usage_errors_exit_2() {
         run(argv(&i, &[("--endpoint-generation", "0")])).0,
         seed::EXIT_USAGE
     );
+    // SEAM-03 0.25 (C3): the read-audit requirement is the operator's explicit value: missing or unknown is usage
+    let a: Vec<OsString> = argv(&i, &[])
+        .chunks(2)
+        .filter(|kv| kv[0] != "--read-audit")
+        .flatten()
+        .cloned()
+        .collect();
+    assert_eq!(run(a).0, seed::EXIT_USAGE, "missing --read-audit");
+    for bad in ["unspecified", "", "Not-Required"] {
+        assert_eq!(
+            run(argv(&i, &[("--read-audit", bad)])).0,
+            seed::EXIT_USAGE,
+            "--read-audit {bad:?}"
+        );
+    }
 }
 
 #[test]
@@ -608,6 +624,35 @@ fn preserve_the_success_path_reports_ids_only_and_emits_a_loadable_fragment() {
     );
     assert_eq!(f["namespaces"][0]["owner"], report["principal"]);
     assert_eq!(f["namespaces"][0]["default_bucket_profile"], "none");
+    // SEAM-03 0.25: the namespace authority stand-in, every field explicit, read audit as the operator gave it
+    let view = &f["namespaces"][0]["namespace_authority"];
+    let mut fields: Vec<&str> = view
+        .as_object()
+        .unwrap()
+        .keys()
+        .map(String::as_str)
+        .collect();
+    fields.sort_unstable();
+    assert_eq!(
+        fields,
+        [
+            "authz_selection",
+            "namespace_epoch",
+            "profile_id",
+            "profile_version",
+            "read_audit",
+            "storage_format_version",
+            "storage_provider_profile_generation",
+            "trust_class"
+        ]
+    );
+    assert_eq!(view["read_audit"], "not-required");
+    assert_eq!(view["trust_class"], "trusted-infrastructure");
+    assert_eq!(view["authz_selection"], "0001");
+    assert!(
+        view["profile_id"].as_str().unwrap().starts_with("np_"),
+        "{view}"
+    );
     assert_eq!(
         f["s3_credential_seal"][0]["key_file"],
         i.seal.display().to_string()

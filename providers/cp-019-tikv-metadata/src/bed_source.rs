@@ -8,6 +8,8 @@
 //! - the lb service assignments (SEAM-11 ServiceAssignment `0x0E`);
 //! - the principal and tenant mirror generations (SEAM-03 OD-MD-24) and the namespace owner (SEAM-14 §3.3
 //!   `TenantRecord.root_principal`);
+//! - since SEAM-03 0.25, each namespace's `namespace_authority` stand-in (OD-MD-36), every field explicit and checked
+//!   at load by the wire rules (`read_audit` must be written; `confidential-namespace` refuses the file);
 //! - the namespace default bucket profile, which v1 accepts only as the explicit `none` (SEAM-07 OD-S3-28 (a));
 //! - the `cp019-token-root` and `s3-credential-seal` ring members (SEAM-13 §3.19), each a key file holding the 32-byte
 //!   key as 64 lowercase hex characters, which the operator fills by SSM parameter name
@@ -63,19 +65,26 @@ use std::io::Read;
 use std::os::unix::fs::MetadataExt;
 use std::path::{Path, PathBuf};
 
-use crate::lb_adapter::{EndpointDirectory, GuardStandIns, ServiceAssignments};
+use crate::lb_adapter::{
+    EndpointDirectory, GuardStandIns, NamespaceAuthorityStandIn, ServiceAssignments,
+};
 use crate::token_seal::{RingKey, RingKeyState, TokenRootRing};
-use core::num::NonZeroU64;
+use core::num::{NonZeroU16, NonZeroU64};
 use nv_stx_auth::AuthError;
 use nv_stx_auth::s3cred::seal::RingSecretOpener;
 use nv_stx_auth::s3cred::{Clock, SECRET_LEN, SealedSecret, SecretOpener};
 use nv_stx_identity::evidence::IdCode;
 use nv_stx_identity::names::{VerifiedLeaf, require_dev};
-use nv_stx_types::generation::EndpointGeneration;
-use nv_stx_types::id::{
-    ClusterId, CredentialId, EndpointId, NamespaceId, NodeId, PrincipalId, TenantId,
+use nv_stx_metadata::lb_adapter::ReadAudit;
+use nv_stx_types::generation::{
+    EndpointGeneration, NamespaceEpoch, ProfileVersion, ProviderProfileGeneration,
 };
-use nv_stx_types::{NamespaceScope, ServiceInstanceRef};
+use nv_stx_types::id::{
+    ClusterId, CredentialId, EndpointId, NamespaceId, NamespaceProfileId, NodeId, PrincipalId,
+    TenantId,
+};
+use nv_stx_types::profile::TrustClass;
+use nv_stx_types::{Cbe, NamespaceScope, ProviderRef, Selection, ServiceInstanceRef};
 use serde::Deserialize;
 use zeroize::Zeroizing;
 
@@ -225,6 +234,28 @@ struct NamespaceRow {
     #[serde(default)]
     owner: Option<String>,
     default_bucket_profile: String,
+    /// SEAM-03 0.25 (OD-MD-36): required, with every field explicit; no serde default anywhere in it (C3).
+    namespace_authority: NamespaceAuthorityRow,
+}
+
+/// The namespace-authority stand-in of one namespace (SEAM-03 0.25 §3.16 item (e), OD-MD-36). Every field is required:
+/// a missing one is a load error, never a code default (lane nv-stx8's C3).
+#[derive(Deserialize)]
+#[serde(deny_unknown_fields)]
+struct NamespaceAuthorityRow {
+    /// `NamespaceProfileId` canonical text (`np_…`).
+    profile_id: String,
+    profile_version: u64,
+    /// `trusted-infrastructure`; `confidential-namespace` refuses the file (SEAM-02 INV-DM-11).
+    trust_class: String,
+    namespace_epoch: u64,
+    /// 1..=65535.
+    storage_format_version: u64,
+    /// The lowercase hex of the exact DM-CBE `Selection<ProviderRef>` bytes (`0001` for the explicit none).
+    authz_selection: String,
+    /// `not-required` or `required`.
+    read_audit: String,
+    storage_provider_profile_generation: u64,
 }
 
 #[derive(Deserialize)]
@@ -267,6 +298,7 @@ struct NamespaceFacts {
     principal_mirrors: Vec<(PrincipalId, NonZeroU64)>,
     owner: Option<PrincipalId>,
     default_bucket_profile: DefaultBucketProfile,
+    authority: NamespaceAuthorityStandIn,
 }
 
 /// The bed's stand-ins, loaded from one file under a verified development trust domain (see the module note).
@@ -322,6 +354,92 @@ fn scope_of(
 fn generation(g: u64, key: &'static str) -> Result<NonZeroU64, BedSourceError> {
     // SEAM-02 INV-DM-22: a generation is never 0
     NonZeroU64::new(g).ok_or_else(|| field(key, "is 0; a generation starts at 1"))
+}
+
+/// Lowercase hex, two characters per byte, nothing else.
+fn lower_hex(s: &str) -> Option<Vec<u8>> {
+    let nibble = |c: u8| match c {
+        b'0'..=b'9' => Some(c - b'0'),
+        b'a'..=b'f' => Some(c - b'a' + 10),
+        _ => None,
+    };
+    let (pairs, rest) = s.as_bytes().as_chunks::<2>();
+    if !rest.is_empty() {
+        return None;
+    }
+    pairs
+        .iter()
+        .map(|p| Some((nibble(p[0])? << 4) | nibble(p[1])?))
+        .collect()
+}
+
+/// One namespace's authority stand-in, checked by the SEAM-03 0.25 "Wire form v1" field rules at load, so the source
+/// never holds what the adapter's answer check would refuse.
+fn authority_of(r: &NamespaceAuthorityRow) -> Result<NamespaceAuthorityStandIn, BedSourceError> {
+    let gen0 = |key: &'static str| field(key, "is 0; a generation starts at 1");
+    // SEAM-03 INV-MD-34 OD-MD-36: a baseline broker answers only trusted-infrastructure (SEAM-02 INV-DM-11); the
+    // confidential class refuses the file rather than load a view the adapter would refuse on every read
+    let trust_class = match r.trust_class.as_str() {
+        t if t == TrustClass::TrustedInfrastructure.as_str() => TrustClass::TrustedInfrastructure,
+        t if t == TrustClass::ConfidentialNamespace.as_str() => {
+            return Err(field(
+                "namespaces[].namespace_authority.trust_class",
+                "is the confidential class, which a baseline broker refuses (SEAM-02 INV-DM-11)",
+            ));
+        }
+        _ => {
+            return Err(field(
+                "namespaces[].namespace_authority.trust_class",
+                "is not trusted-infrastructure",
+            ));
+        }
+    };
+    // SEAM-03 INV-MD-38 OD-MD-36: read audit is stated explicitly; there is no default and no "unspecified"
+    let read_audit = match r.read_audit.as_str() {
+        "not-required" => ReadAudit::NotRequired,
+        "required" => ReadAudit::Required,
+        _ => {
+            return Err(field(
+                "namespaces[].namespace_authority.read_audit",
+                "is not one of not-required, required",
+            ));
+        }
+    };
+    Ok(NamespaceAuthorityStandIn {
+        profile_id: parse_id::<NamespaceProfileId>(
+            &r.profile_id,
+            "namespaces[].namespace_authority.profile_id",
+        )?,
+        profile_version: ProfileVersion::new(r.profile_version)
+            .ok_or_else(|| gen0("namespaces[].namespace_authority.profile_version"))?,
+        trust_class,
+        namespace_epoch: NamespaceEpoch::new(r.namespace_epoch)
+            .ok_or_else(|| gen0("namespaces[].namespace_authority.namespace_epoch"))?,
+        storage_format_version: u16::try_from(r.storage_format_version)
+            .ok()
+            .and_then(NonZeroU16::new)
+            .ok_or_else(|| {
+                field(
+                    "namespaces[].namespace_authority.storage_format_version",
+                    "is not 1..=65535",
+                )
+            })?,
+        authz_selection: lower_hex(&r.authz_selection)
+            .and_then(|b| Selection::<ProviderRef>::from_cbe_slice(&b).ok())
+            .ok_or_else(|| {
+                field(
+                    "namespaces[].namespace_authority.authz_selection",
+                    "is not the lowercase hex of one DM-CBE Selection<ProviderRef>",
+                )
+            })?,
+        read_audit,
+        storage_provider_profile_generation: ProviderProfileGeneration::new(
+            r.storage_provider_profile_generation,
+        )
+        .ok_or_else(|| {
+            gen0("namespaces[].namespace_authority.storage_provider_profile_generation")
+        })?,
+    })
 }
 
 fn duplicate<T: PartialEq>(items: &[T]) -> bool {
@@ -679,6 +797,7 @@ impl BedConfigSource {
                         .map(|o| parse_id::<PrincipalId>(o, "namespaces[].owner"))
                         .transpose()?,
                     default_bucket_profile: DefaultBucketProfile::None,
+                    authority: authority_of(&r.namespace_authority)?,
                 })
             })
             .collect::<Result<Vec<_>, BedSourceError>>()?;
@@ -793,6 +912,9 @@ impl GuardStandIns for BedConfigSource {
     }
     fn namespace_owner(&self, scope: &NamespaceScope) -> Option<PrincipalId> {
         self.facts(scope)?.owner
+    }
+    fn namespace_authority(&self, scope: &NamespaceScope) -> Option<NamespaceAuthorityStandIn> {
+        self.facts(scope).map(|n| n.authority.clone())
     }
 }
 
