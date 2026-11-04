@@ -1,7 +1,8 @@
-//! CT-EXT-46 off card (S0.15 PR-3; WP-M0-15 F46 / task 5; SEAM-16 0.19 §3.19.3-§3.19.4): per-batch dispatch of a
-//! trusted provider called statically against the same provider loaded as a cdylib by the provisional `CAbiModule`.
-//! Test tooling, never packaged. Its numbers are **builder evidence, never card evidence**: CT-EXT-46 stays a
-//! real-card CT, and OD-EXT-03 (static or cdylib) stays open; this feeds it without settling it.
+//! CT-EXT-46 off card (S0.15 PR-3 and PR-4; WP-M0-15 F46 / task 5; SEAM-16 0.20 §3.19.3-§3.19.4): per-batch dispatch
+//! of a trusted provider called statically against the same provider loaded as a cdylib by the provisional
+//! `CAbiModule`, through the copying `run_batch` (phase A) and the lending `run_batch_lent` (phase B, D36). Test
+//! tooling, never packaged. Its numbers are **builder evidence, never card evidence**: CT-EXT-46 stays a real-card CT,
+//! and OD-EXT-03 (static or cdylib) stays open; this feeds it without settling it.
 //!
 //! - `provider_dispatch run [--max-batches N] [--providers null,aes,lz4] [--rev REV] [--out-dir DIR]`: prints a JSON
 //!   summary on stdout. With `--out-dir`, it also writes the raw per-batch nanoseconds to
@@ -13,23 +14,36 @@
 //! - The providers are `support/providers.rs`. null is the dispatch probe; aes is CP-011's AES-256-GCM seal; lz4 is
 //!   CP-010's LZ4 block encode.
 //! - A cell whose buffers the free memory cannot hold is "not run", with the reason, never 0.
-//! - Each cell's arms are interleaved batch by batch, so builder drift lands on every arm alike.
-//! - A 10 % warm-up is discarded.
+//! - A 10 % warm-up is discarded in each phase.
+//! - **Phase A** interleaves its arms batch by batch, so builder drift lands on every arm alike.
+//! - **Phase B** runs after it: `static_b` and `lent` strictly alternate on the lending arm's own buffers (the same bytes
+//!   at the same addresses, nothing in between), so each arm always follows the other and both see the same cache
+//!   state. Lent interleaved with phase A's arms on separate buffers, or phase A's static run on warm lent buffers,
+//!   biased 16 MiB batches by about 19 % and 32 % in opposite directions.
 //!
-//! **Arms.**
+//! **Arms, phase A** (#574's, unchanged).
 //! - `static`: `<P as CAbiProvider>::submit` on the caller's slices, the same provider code with no C ABI between.
-//! - `copy`: only the staging `CAbiModule::run_batch` does around the call (inputs copied in, zeroed outputs
-//!   allocated, outputs copied back), so the copy time is reported apart from the call time.
+//! - `copy`: the staging around the call (inputs copied into fresh buffers, zeroed outputs allocated and first-touched,
+//!   outputs copied back, both sets freed), so the copy time is reported apart from the call time. Since SEAM-16 0.20
+//!   the copying `run_batch` is a wrapper over the lending path that stages into `Box<[u8]>`s and reuses the module's
+//!   descriptor arrays; the arm models the same per-buffer allocations and copies.
 //! - `cdylib`: `CAbiModule::run_batch` on the fixture library (hash, dlopen, table, submit, poll).
 //! - `cdylib_spin`: the built-in falsification arm, only at null / 4 KiB / batch 1. It is the cdylib arm plus a 1 µs
 //!   busy-wait, which must show as +1 µs ± 20 % at p50.
 //!
-//! **Reported** per cell: each arm's percentiles with 95 % bootstrap CIs, and three derived statistics with bootstrap
-//! CIs of the statistic itself:
+//! **Arms, phase B** (the lending loader, D36).
+//! - `static_b`: the static call on the lending arm's buffers.
+//! - `lent`: `CAbiModule::run_batch_lent`, the batch moved in and back each call, with no staging.
+//! - `lent_spin`: the falsification arm on the lending path (null / 4 KiB / batch 1, +1 µs ± 20 % at p50).
+//!
+//! **Reported** per cell: each arm's percentiles with 95 % bootstrap CIs, and derived statistics with bootstrap CIs of
+//! the statistic itself:
 //! - `call_overhead = p50(cdylib) − p50(static) − p50(copy)`;
 //! - `ratio = (p50(cdylib) − p50(static)) / p50(static)`, the M7 / SEAM-16 §3.19.3 quantity, whose 2 % threshold is
 //!   at 1 MiB records;
-//! - `ratio_call_only = call_overhead / p50(static)`, the same without the prototype's staging copies.
+//! - `ratio_call_only = call_overhead / p50(static)`, the same without the prototype's staging copies;
+//! - `lent_overhead = p50(lent) − p50(static_b)`;
+//! - `ratio_lent_vs_static = lent_overhead / p50(static_b)`, beside the 2 % threshold.
 //!
 //! aes and lz4 also report MB/s.
 //!
@@ -37,14 +51,16 @@
 //! - aes: every output window is opened with aws-lc-rs directly, using a nonce this harness computes itself.
 //! - lz4: every window round-trips through CP-010's decoder.
 //! - null: `out_len` 0 and untouched outputs.
-//! - In every case the static and cdylib outputs must be byte-identical.
-//! - The cdylib `op_id` is the module's own counter, so the check batch is a fresh module's first call (op_id 1), and
-//!   the check after timing uses 1 + the number of calls it served.
+//! - In every case the static outputs and the module's outputs must be byte-identical.
+//! - Each check is two module calls: the copying `run_batch` at `op_id` and the lending `run_batch_lent` at
+//!   `op_id + 1`, each beside a static call at the same op_id.
+//! - The module's `op_id` is its own counter, so the check before timing is a fresh module's first two calls (op_id 1
+//!   and 2), and the check after timing starts at 1 + the number of calls it served.
 //!
 //! **Harness health.** `performance_outcome` is `NoData`, and no number is a measurement, on any of:
 //! - a debug build;
 //! - a failed statistics self-test before or after the run;
-//! - an undetected spin;
+//! - an undetected spin, on either path;
 //! - a missing fixture, or one older than a source in its dep-info;
 //! - a load failure, a fail-stop or a provider error;
 //! - a correctness mismatch.
@@ -68,7 +84,7 @@ use aws_lc_rs::aead::{AES_256_GCM, Aad, LessSafeKey, Nonce, UnboundKey};
 use aws_lc_rs::digest::{SHA256, digest};
 use nv_stx_cp_010_compression::{Lz4Form, SoftwareCodec};
 use nv_stx_cp_011_crypto_at_rest::TAG_LEN;
-use nv_stx_extension::providers::cabi::CAbiModule;
+use nv_stx_extension::providers::cabi::{CAbiModule, LentBatch};
 use nv_stx_provider_abi::{CAbiProvider, Submitted};
 use providers::{AAD, KEY, LZ4_PREFIX, out_window};
 use stats::{Arm, nanos};
@@ -238,15 +254,16 @@ fn compressible(len: usize, seed: u64) -> Vec<u8> {
 
 /// The oracle: whether `outs` (with `out_len`) is what the provider must produce for `inputs` at `op_id`, checked
 /// by code that is not the provider's: aws-lc-rs's own AEAD open with a nonce built here, CP-010's decoder, zeros.
-fn verify(
+fn verify<O: AsRef<[u8]>>(
     prov: &str,
     op_id: u64,
     inputs: &[Vec<u8>],
-    outs: &[Vec<u8>],
+    outs: &[O],
     out_len: u32,
 ) -> Result<(), String> {
     let mut expected_len = 0usize;
     for (i, (input, out)) in inputs.iter().zip(outs).enumerate() {
+        let out = out.as_ref();
         let n = input.len();
         match prov {
             "null" => {
@@ -341,8 +358,9 @@ fn cdylib_batch(
         .map_err(|e| format!("run_batch: {e}"))
 }
 
-/// The correctness gate: the static arm and the module's next call, both at `op_id`, each through the oracle, and
-/// byte-identical to each other.
+/// The correctness gate, two module calls: the copying cdylib path at `op_id` and the lending path at `op_id + 1`, each
+/// beside the static arm at the same op_id, each through the oracle, and byte-identical to the static outputs.
+#[allow(clippy::too_many_arguments)] // one gate over the cell's three output sets
 fn check<P: CAbiProvider>(
     prov: &str,
     p: &P,
@@ -351,6 +369,7 @@ fn check<P: CAbiProvider>(
     inputs: &[Vec<u8>],
     outs_s: &mut [Vec<u8>],
     outs_c: &mut [Vec<u8>],
+    lent: &mut Option<LentBatch>,
 ) -> Result<(), String> {
     zero(outs_s);
     zero(outs_c);
@@ -361,6 +380,21 @@ fn check<P: CAbiProvider>(
     if ls != lc || outs_s != outs_c {
         return Err(format!("{prov}: the static and cdylib outputs differ"));
     }
+    let mut b = lent.take().ok_or("lent batch lost")?;
+    for o in &mut b.outputs {
+        o.fill(0);
+    }
+    zero(outs_s);
+    let ls = static_batch(p, op_id + 1, inputs, outs_s)?;
+    let (b, ll) = m
+        .run_batch_lent(b, BATCH_TIMEOUT)
+        .map_err(|e| format!("run_batch_lent: {e:?}"))?;
+    verify(prov, op_id + 1, inputs, &b.outputs, ll).map_err(|e| format!("lent arm: {e}"))?;
+    let same = b.outputs.iter().zip(outs_s.iter()).all(|(l, s)| **l == **s);
+    if ls != ll || !same {
+        return Err(format!("{prov}: the static and lent outputs differ"));
+    }
+    *lent = Some(b);
     Ok(())
 }
 
@@ -380,7 +414,8 @@ fn mem_available() -> Option<usize> {
 struct Cell {
     json: String,
     issues: Vec<String>,
-    spin: Option<(f64, f64)>,
+    /// p50 of (cdylib + spin, cdylib, lent + spin, lent) at null / 4 KiB / 1.
+    spin: Option<(f64, f64, f64, f64)>,
 }
 
 #[allow(clippy::too_many_lines)] // one cell's whole protocol, kept in order so it reads top to bottom
@@ -428,12 +463,31 @@ fn cell<P: CAbiProvider>(
         .collect();
     let mut outs_s = vec![vec![0u8; out_w]; batch];
     let mut outs_c = vec![vec![0u8; out_w]; batch];
+    // the lending arm's own buffers, allocated once before timing and moved in and out of every batch (D36)
+    let mut lent = Some(LentBatch {
+        inputs: inputs
+            .iter()
+            .map(|i| i.clone().into_boxed_slice())
+            .collect(),
+        outputs: (0..batch)
+            .map(|_| vec![0u8; out_w].into_boxed_slice())
+            .collect(),
+    });
 
-    // before timing: a fresh module's first call has op_id 1
-    if let Err(e) = check(prov, &p, &mut module, 1, &inputs, &mut outs_s, &mut outs_c) {
+    // before timing: a fresh module's first calls have op_id 1 (copying) and 2 (lending)
+    if let Err(e) = check(
+        prov,
+        &p,
+        &mut module,
+        1,
+        &inputs,
+        &mut outs_s,
+        &mut outs_c,
+        &mut lent,
+    ) {
         return fail(vec![format!("correctness before timing: {e}")]);
     }
-    let mut calls: u64 = 1;
+    let mut calls: u64 = 2;
 
     let n = (BYTES_PER_ARM / bytes.max(1)).clamp(MIN_BATCHES, o.max_batches);
     let warm = n / 10;
@@ -444,6 +498,7 @@ fn cell<P: CAbiProvider>(
         Vec::with_capacity(n),
         Vec::new(),
     );
+    let (mut tl, mut tq) = (Vec::with_capacity(n), Vec::new());
     let per = |t0: Instant| (nanos(t0.elapsed()) - clock).max(0.0);
     let mut issues = Vec::new();
     for k in 0..warm + n {
@@ -515,6 +570,80 @@ fn cell<P: CAbiProvider>(
             }
         }
     }
+    // Phase B, the lending comparison (SEAM-16 0.20, D36): static and lent strictly alternate on the lending arm's own
+    // buffers, the same bytes at the same addresses, with nothing else in between, so each arm always follows the other
+    // and both see the same cache state. Interleaving lent with the copying arms of phase A gave the two arms different
+    // working sets or different predecessors, and a 16 MiB batch's cache residency then differed by tens of percent.
+    let mut tsb = Vec::with_capacity(n);
+    for k in 0..warm + n {
+        if !issues.is_empty() {
+            break;
+        }
+        let keep = k >= warm;
+        // static, on the lent buffers
+        let Some(lb) = lent.as_mut() else {
+            issues.push("lent batch lost".into());
+            break;
+        };
+        let ins: Vec<&[u8]> = lb.inputs.iter().map(|b| &b[..]).collect();
+        let mut os: Vec<&mut [u8]> = lb.outputs.iter_mut().map(|b| &mut b[..]).collect();
+        let t0 = Instant::now();
+        let r = p.submit(1_000_000 + k as u64, &ins, &mut os);
+        let t = per(t0);
+        if !matches!(r, Ok(Submitted::Completed { status: 0, .. })) {
+            issues.push(format!("static submit (phase B) during timing: {r:?}"));
+            break;
+        }
+        black_box(&os);
+        drop((ins, os));
+        if keep {
+            tsb.push(t);
+        }
+        // lent: the data-path dispatch, the caller's buffers lent in place, no staging
+        let Some(b) = lent.take() else {
+            issues.push("lent batch lost".into());
+            break;
+        };
+        let t0 = Instant::now();
+        let r = module.run_batch_lent(b, BATCH_TIMEOUT);
+        let t = per(t0);
+        calls += 1;
+        match r {
+            Ok((b, _)) => lent = Some(b),
+            Err(e) => {
+                issues.push(format!("run_batch_lent during timing: {:?}", e.error));
+                break;
+            }
+        }
+        if keep {
+            tl.push(t);
+        }
+        // the falsification arm on the lending path: the lent call plus a 1 µs spin
+        if with_spin {
+            let Some(b) = lent.take() else {
+                issues.push("lent batch lost".into());
+                break;
+            };
+            let t0 = Instant::now();
+            let r = module.run_batch_lent(b, BATCH_TIMEOUT);
+            stats::spin(SPIN);
+            let t = per(t0);
+            calls += 1;
+            match r {
+                Ok((b, _)) => lent = Some(b),
+                Err(e) => {
+                    issues.push(format!(
+                        "run_batch_lent (spin arm) during timing: {:?}",
+                        e.error
+                    ));
+                    break;
+                }
+            }
+            if keep {
+                tq.push(t);
+            }
+        }
+    }
     if module.is_fail_stopped() {
         issues.push("the module fail-stopped".into());
     }
@@ -527,6 +656,7 @@ fn cell<P: CAbiProvider>(
             &inputs,
             &mut outs_s,
             &mut outs_c,
+            &mut lent,
         )
     {
         issues.push(format!("correctness after timing: {e}"));
@@ -554,19 +684,42 @@ fn cell<P: CAbiProvider>(
     } else {
         "inconclusive"
     };
+    // the lending arm against phase B's static arm (same buffers, strict alternation), with no copy term: derived()
+    // with a zero copy arm gives lent − static and (lent − static) / static, each with a bootstrap CI of the statistic
+    let l = Arm::new(tl, seed ^ 5);
+    let sb = Arm::new(tsb, seed ^ 8);
+    let zeros = vec![0.0; l.samples.len()];
+    let derl = stats::derived(
+        &sb.samples,
+        &zeros,
+        &l.samples,
+        stats::BOOTSTRAP_RESAMPLES,
+        seed ^ 6,
+    );
+    let lent_verdict = if derl.call_ci.0 > 0.0 || derl.call_ci.1 < 0.0 {
+        "distinct"
+    } else {
+        "inconclusive"
+    };
     let mut j = String::new();
     let _ = write!(
         j,
         "{{{head},\"batches\":{n},\"warmup_batches\":{warm},\"out_window\":{out_w},\
-         \"arms\":{{\"static\":{},\"copy\":{},\"cdylib\":{}}},\
+         \"arms\":{{\"static\":{},\"copy\":{},\"cdylib\":{},\"static_b\":{},\"lent\":{}}},\
          \"call_overhead_ns\":{{\"p50_difference\":{:.1},\"ci\":[{:.1},{:.1}],\"verdict_vs_zero\":\"{call_verdict}\"}},\
+         \"lent_overhead_ns\":{{\"p50_difference\":{:.1},\"ci\":[{:.1},{:.1}],\"verdict_vs_zero\":\"{lent_verdict}\",\"against\":\"static_b\"}},\
          \"copy_p50_ns\":{:.1}",
         s.json(),
         c.json(),
         d.json(),
+        sb.json(),
+        l.json(),
         der.call,
         der.call_ci.0,
         der.call_ci.1,
+        derl.call,
+        derl.call_ci.0,
+        derl.call_ci.1,
         c.p50,
     );
     if prov != "null" {
@@ -581,7 +734,8 @@ fn cell<P: CAbiProvider>(
             j,
             ",\"ratio_cdylib_vs_static\":{{\"p50\":{:.5},\"ci\":[{:.5},{:.5}]{}}},\
              \"ratio_call_only\":{{\"p50\":{:.5},\"ci\":[{:.5},{:.5}],\"note\":\"(cdylib - copy - static) / static: the prototype's staging copies removed\"}},\
-             \"mb_per_s\":{{\"static\":{:.1},\"cdylib\":{:.1}}}",
+             \"ratio_lent_vs_static\":{{\"p50\":{:.5},\"ci\":[{:.5},{:.5}]{}}},\
+             \"mb_per_s\":{{\"static\":{:.1},\"cdylib\":{:.1},\"static_b\":{:.1},\"lent\":{:.1}}}",
             der.ratio,
             der.ratio_ci.0,
             der.ratio_ci.1,
@@ -595,14 +749,32 @@ fn cell<P: CAbiProvider>(
             der.call_ratio,
             der.call_ratio_ci.0,
             der.call_ratio_ci.1,
+            derl.ratio,
+            derl.ratio_ci.0,
+            derl.ratio_ci.1,
+            if window == 1 << 20 {
+                format!(
+                    ",\"threshold_pct\":{THRESHOLD_PCT},\"note\":\"the lending loader (D36); builder evidence, does not decide OD-EXT-03\""
+                )
+            } else {
+                String::new()
+            },
             mbps(s.p50),
             mbps(d.p50),
+            mbps(sb.p50),
+            mbps(l.p50),
         );
     }
     let spin = if with_spin {
         let sp = Arm::new(tp.clone(), seed ^ 4);
-        let _ = write!(j, ",\"cdylib_spin_1us\":{}", sp.json());
-        Some((sp.p50, d.p50))
+        let sq = Arm::new(tq.clone(), seed ^ 7);
+        let _ = write!(
+            j,
+            ",\"cdylib_spin_1us\":{},\"lent_spin_1us\":{}",
+            sp.json(),
+            sq.json()
+        );
+        Some((sp.p50, d.p50, sq.p50, l.p50))
     } else {
         None
     };
@@ -614,6 +786,9 @@ fn cell<P: CAbiProvider>(
             ("copy", &c.samples),
             ("cdylib", &d.samples),
             ("cdylib_spin", &tp),
+            ("static_b", &sb.samples),
+            ("lent", &l.samples),
+            ("lent_spin", &tq),
         ] {
             if v.is_empty() {
                 continue;
@@ -666,12 +841,18 @@ fn run(o: &Options) -> ExitCode {
     }
     let (post_ok, post_a, post_b) = stats::self_test();
     let spin_ns = nanos(SPIN);
-    let (detected, shift) = match spin {
-        Some((with, without)) => {
-            let shift = with - without;
-            ((shift - spin_ns).abs() <= 0.2 * spin_ns, shift)
+    // the 1 µs spin must show on both dispatch paths, or the run cannot resolve a 1 µs difference on either
+    let seen = |with: f64, without: f64| {
+        let shift = with - without;
+        ((shift - spin_ns).abs() <= 0.2 * spin_ns, shift)
+    };
+    let (detected, shift, lent_detected, lent_shift) = match spin {
+        Some((cw, c, lw, l)) => {
+            let (a, b) = seen(cw, c);
+            let (x, y) = seen(lw, l);
+            (a && x, b, x, y)
         }
-        None => (false, f64::NAN),
+        None => (false, f64::NAN, false, f64::NAN),
     };
     let outcome = if debug || !pre_ok || !post_ok || !detected || !issues.is_empty() {
         "NoData"
@@ -691,7 +872,8 @@ fn run(o: &Options) -> ExitCode {
          \"clock_pair_ns\":{clock:.1},\
          \"self_test\":{{\"pre\":{{\"ok\":{pre_ok},\"a_ns\":{pre_a:.0},\"b_ns\":{pre_b:.0}}},\
          \"post\":{{\"ok\":{post_ok},\"a_ns\":{post_a:.0},\"b_ns\":{post_b:.0}}}}},\
-         \"falsification\":{{\"arm\":\"null/4096/1 cdylib + 1 us spin\",\"spin_ns\":{spin_ns:.0},\"p50_shift_ns\":{shift:.1},\"detected\":{detected}}},\
+         \"falsification\":{{\"arm\":\"null/4096/1 cdylib + 1 us spin\",\"spin_ns\":{spin_ns:.0},\"p50_shift_ns\":{shift:.1},\"detected\":{detected},\
+         \"lent_arm\":\"null/4096/1 lent + 1 us spin\",\"lent_p50_shift_ns\":{lent_shift:.1},\"lent_detected\":{lent_detected}}},\
          \"issues\":{:?},\"cpu_pinning\":\"not set by the harness\",\"cells\":[{}],\"performance_outcome\":\"{outcome}\"}}",
         if debug { "debug" } else { "release" },
         o.rev,

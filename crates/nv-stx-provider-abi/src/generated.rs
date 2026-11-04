@@ -15,6 +15,7 @@
 use std::any::Any;
 use std::collections::VecDeque;
 use std::ffi::c_void;
+use std::mem::MaybeUninit;
 use std::panic::{AssertUnwindSafe, catch_unwind};
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::sync::{Arc, Mutex, MutexGuard, PoisonError};
@@ -569,21 +570,36 @@ extern "C" fn tr_submit<P: CAbiProvider>(
         let (Some(ins), Some(outs)) = (descriptors(input, n_in), descriptors(output, n_out)) else {
             return NVSTX_E_INVALID_ARGUMENT;
         };
-        let mut inputs: Vec<&[u8]> = Vec::with_capacity(ins.len());
-        for b in ins {
+        // Rule (SEAM-16 0.20 §3.19.4): the dispatch path allocates nothing per batch. The slice tables live on this call's
+        // stack, bounded by MAX_BUFS (checked above), and only the first n slots are written: initializing all 2 x 1024
+        // slots (32 KiB) cost about 1 µs per batch in the CT-EXT-46 harness, more than the two Vecs it replaced
+        let mut in_tab = [const { MaybeUninit::<&[u8]>::uninit() }; MAX_BUFS as usize];
+        for (slot, b) in in_tab.iter_mut().zip(ins) {
             let Some(s) = borrow_in(b) else {
                 return NVSTX_E_INVALID_ARGUMENT;
             };
-            inputs.push(s);
+            slot.write(s);
         }
-        let mut outputs: Vec<&mut [u8]> = Vec::with_capacity(outs.len());
-        for b in outs {
+        let mut out_tab = [const { MaybeUninit::<&mut [u8]>::uninit() }; MAX_BUFS as usize];
+        for (slot, b) in out_tab.iter_mut().zip(outs) {
             let Some(s) = borrow_out(b) else {
                 return NVSTX_E_INVALID_ARGUMENT;
             };
-            outputs.push(s);
+            slot.write(s);
         }
-        match inst.provider.submit(op_id, &inputs, &mut outputs) {
+        let in_ptr = in_tab.as_ptr().cast::<&[u8]>();
+        // SAFETY: ownership: the table is this call's stack array. bounds: its first `ins.len()` slots (at most
+        // MAX_BUFS, checked above) were each written by the loop above, which returned on any failure. aliasing: the
+        // table is not touched again while `inputs` lives. lifetime: `inputs` is used only inside this call.
+        let inputs: &[&[u8]] = unsafe { std::slice::from_raw_parts(in_ptr, ins.len()) };
+        // SAFETY: ownership: the table is this call's stack array. bounds: its first `outs.len()` slots (at most
+        // MAX_BUFS) were each written above. aliasing: `outputs` is the only reference to the table while it lives, and
+        // the slices it holds overlap no input or other output (the host's non-overlap rule). lifetime: used only
+        // inside this call.
+        let outputs: &mut [&mut [u8]] = unsafe {
+            std::slice::from_raw_parts_mut(out_tab.as_mut_ptr().cast::<&mut [u8]>(), outs.len())
+        };
+        match inst.provider.submit(op_id, inputs, outputs) {
             Err(s) => {
                 if s == NVSTX_OK {
                     NVSTX_E_INTERNAL

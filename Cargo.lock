@@ -2282,6 +2282,7 @@ dependencies = [
  "nv-stx-types",
  "prost 0.14.4",
  "rustix",
+ "tracing",
 ]
 
 [[package]]

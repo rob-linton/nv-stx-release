@@ -12,7 +12,7 @@ full = ["gate"]
 # Provisional (SEAM-16 0.19, SEAM-01 0.47; WP-M0-15 F46): the `providers::cabi` loader of the provider C ABI v1 for
 # the CT-EXT-46 cdylib-vs-static prototype. No service enables it, and check-layers refuses an artifact that does
 # (CT-EXT-95), because OD-WS-04 / OD-EXT-03 are not decided.
-cabi-prototype = ["dep:nv-stx-provider-abi", "dep:nv-stx-package"]
+cabi-prototype = ["dep:nv-stx-provider-abi", "dep:nv-stx-package", "dep:tracing"]
 
 [dependencies]
 nv-stx-extension-api = { workspace = true }
@@ -26,6 +26,8 @@ rustix = { workspace = true, features = ["net", "process", "thread", "event", "s
 # `cabi-prototype` only: the provider C ABI mirrors, and the SHA-256 of a provider library checked before dlopen
 nv-stx-provider-abi = { workspace = true, optional = true }
 nv-stx-package = { workspace = true, optional = true }
+# `cabi-prototype` only: the event logged for every lent batch a fail-stopped provider leaks (SEAM-16 0.20 §3.19.4)
+tracing = { workspace = true, optional = true }
 
 # The CT-EXT-93/94 fixture providers, built as cdylib examples only with `cabi-prototype` (test tooling, never
 # packaged): an XOR transform with a panic, a hang and an over-long out_len op, and one whose family name does not fit
@@ -48,6 +50,16 @@ required-features = ["cabi-prototype"]
 
 [[test]]
 name = "ct_ext_93_cabi_module"
+required-features = ["cabi-prototype"]
+
+# CT-EXT-96: the lending data-path dispatch (SEAM-16 0.20), with the counting allocator as its global allocator
+[[test]]
+name = "ct_ext_96_lent_batch"
+required-features = ["cabi-prototype"]
+
+# CT-EXT-96, the leak cap: its own binary, so the process-wide leak tally holds only its own fail-stops
+[[test]]
+name = "ct_ext_96_leak_cap"
 required-features = ["cabi-prototype"]
 
 # Tests only: the real SDK worker loop on the other end of a real SOCK_SEQPACKET pair (rustix `net` builds the pair
