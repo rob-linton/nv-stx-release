@@ -15,6 +15,8 @@ use nv_stx_extension::providers::cabi::{
 };
 
 const XOR: &str = "nv-stx.test.xor.v1";
+/// Another family the loader can receive, never fail-stopped in this binary.
+const AES: &str = "nv-stx.test.aes-gcm.v1";
 const T: Duration = Duration::from_secs(2);
 
 /// `<target>/<profile>/examples/lib<name>.so`, checked against cargo's dep-info beside it (the rule of
@@ -55,10 +57,14 @@ fn copy(i: u64) -> (PathBuf, [u8; 32]) {
 }
 
 /// DENY: after `LEAK_CAP_BATCHES` fail-stops of one family, the next load of that family is refused with `LeakCap`
-/// before anything is read or loaded, the tally reports the leaked batches and bytes, and a module of the family loaded
-/// before the cap is refused its next batch too (the batch returned untouched). PRESERVE: every load below the
-/// cap succeeds and its module answers a batch before it is made to fail-stop; the tally grows by exactly one batch per
-/// fail-stop, so the cap trips on the count it claims.
+/// before anything is read or loaded (a wrong admitted digest is still `LeakCap`, not `DigestMismatch`), the tally
+/// reports the leaked batches and bytes, and a module of the family loaded before the cap is refused its next batch too
+/// (the batch returned untouched). The cap is per family: a load naming another family is not refused by it. PRESERVE:
+/// every load below the cap succeeds and its module answers a batch before it is made to fail-stop; the tally grows by
+/// exactly one batch per fail-stop, so the cap trips on the count it claims.
+///
+/// Limit: the batch path's check reads the same per-family tally, but this crate has one runnable fixture family
+/// (xor), so no module of a second family runs a batch after the cap here.
 #[test]
 fn ct_ext_96_the_leak_cap_disables_a_family_that_keeps_fail_stopping() {
     assert_eq!(
@@ -115,6 +121,20 @@ fn ct_ext_96_the_leak_cap_disables_a_family_that_keeps_fail_stopping() {
     assert_eq!(e, CAbiError::LeakCap { batches, bytes });
     assert_eq!(batches, LEAK_CAP_BATCHES);
     assert_eq!(e.code_name(), "EXT_PROVIDER_UNAVAILABLE");
+    // DENY: the cap is checked before anything is read, so a copy admitted under a digest its bytes do not match is
+    // refused with LeakCap too, never DigestMismatch
+    let e = CAbiModule::load(&File::open(&path).unwrap(), &[0u8; 32], XOR, b"").unwrap_err();
+    assert_eq!(e, CAbiError::LeakCap { batches, bytes });
+    // the cap is per family: a load naming another family goes past the cap check to the later ones (here the
+    // family binding refuses the xor library admitted as aes-gcm, as in CT-EXT-93), and that family's tally is empty
+    let (op, od) = copy(2000);
+    let e = CAbiModule::load(&File::open(&op).unwrap(), &od, AES, b"").unwrap_err();
+    assert!(
+        matches!(e, CAbiError::Family(_)),
+        "another family is not capped: {e:?}"
+    );
+    assert_eq!(leaked(AES), (0, 0));
+    paths.push(op);
     // DENY: the cap disables the family's already-loaded modules too; the keeper's batch comes back untouched
     let b = small();
     let addr = b.outputs[0].as_ptr() as usize;

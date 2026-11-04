@@ -1,7 +1,8 @@
-//! CT-EXT-46 off card (S0.15 PR-3; WP-M0-15 F46 / task 5; SEAM-16 0.19 §3.19.3-§3.19.4): per-batch dispatch of a
-//! trusted provider called statically against the same provider loaded as a cdylib by the provisional `CAbiModule`.
-//! Test tooling, never packaged. Its numbers are **builder evidence, never card evidence**: CT-EXT-46 stays a
-//! real-card CT, and OD-EXT-03 (static or cdylib) stays open; this feeds it without settling it.
+//! CT-EXT-46 off card (S0.15 PR-3 and PR-4; WP-M0-15 F46 / task 5; SEAM-16 0.20 §3.19.3-§3.19.4): per-batch dispatch
+//! of a trusted provider called statically against the same provider loaded as a cdylib by the provisional
+//! `CAbiModule`, through the copying `run_batch` (phase A) and the lending `run_batch_lent` (phase B, D36). Test
+//! tooling, never packaged. Its numbers are **builder evidence, never card evidence**: CT-EXT-46 stays a real-card CT,
+//! and OD-EXT-03 (static or cdylib) stays open; this feeds it without settling it.
 //!
 //! - `provider_dispatch run [--max-batches N] [--providers null,aes,lz4] [--rev REV] [--out-dir DIR]`: prints a JSON
 //!   summary on stdout. With `--out-dir`, it also writes the raw per-batch nanoseconds to
@@ -13,23 +14,36 @@
 //! - The providers are `support/providers.rs`. null is the dispatch probe; aes is CP-011's AES-256-GCM seal; lz4 is
 //!   CP-010's LZ4 block encode.
 //! - A cell whose buffers the free memory cannot hold is "not run", with the reason, never 0.
-//! - Each cell's arms are interleaved batch by batch, so builder drift lands on every arm alike.
-//! - A 10 % warm-up is discarded.
+//! - A 10 % warm-up is discarded in each phase.
+//! - **Phase A** interleaves its arms batch by batch, so builder drift lands on every arm alike.
+//! - **Phase B** runs after it: `static_b` and `lent` strictly alternate on the lending arm's own buffers (the same bytes
+//!   at the same addresses, nothing in between), so each arm always follows the other and both see the same cache
+//!   state. Lent interleaved with phase A's arms on separate buffers, or phase A's static run on warm lent buffers,
+//!   biased 16 MiB batches by about 19 % and 32 % in opposite directions.
 //!
-//! **Arms.**
+//! **Arms, phase A** (#574's, unchanged).
 //! - `static`: `<P as CAbiProvider>::submit` on the caller's slices, the same provider code with no C ABI between.
-//! - `copy`: only the staging `CAbiModule::run_batch` does around the call (inputs copied in, zeroed outputs
-//!   allocated, outputs copied back), so the copy time is reported apart from the call time.
+//! - `copy`: the staging around the call (inputs copied into fresh buffers, zeroed outputs allocated and first-touched,
+//!   outputs copied back, both sets freed), so the copy time is reported apart from the call time. Since SEAM-16 0.20
+//!   the copying `run_batch` is a wrapper over the lending path that stages into `Box<[u8]>`s and reuses the module's
+//!   descriptor arrays; the arm models the same per-buffer allocations and copies.
 //! - `cdylib`: `CAbiModule::run_batch` on the fixture library (hash, dlopen, table, submit, poll).
 //! - `cdylib_spin`: the built-in falsification arm, only at null / 4 KiB / batch 1. It is the cdylib arm plus a 1 µs
 //!   busy-wait, which must show as +1 µs ± 20 % at p50.
 //!
-//! **Reported** per cell: each arm's percentiles with 95 % bootstrap CIs, and three derived statistics with bootstrap
-//! CIs of the statistic itself:
+//! **Arms, phase B** (the lending loader, D36).
+//! - `static_b`: the static call on the lending arm's buffers.
+//! - `lent`: `CAbiModule::run_batch_lent`, the batch moved in and back each call, with no staging.
+//! - `lent_spin`: the falsification arm on the lending path (null / 4 KiB / batch 1, +1 µs ± 20 % at p50).
+//!
+//! **Reported** per cell: each arm's percentiles with 95 % bootstrap CIs, and derived statistics with bootstrap CIs of
+//! the statistic itself:
 //! - `call_overhead = p50(cdylib) − p50(static) − p50(copy)`;
 //! - `ratio = (p50(cdylib) − p50(static)) / p50(static)`, the M7 / SEAM-16 §3.19.3 quantity, whose 2 % threshold is
 //!   at 1 MiB records;
-//! - `ratio_call_only = call_overhead / p50(static)`, the same without the prototype's staging copies.
+//! - `ratio_call_only = call_overhead / p50(static)`, the same without the prototype's staging copies;
+//! - `lent_overhead = p50(lent) − p50(static_b)`;
+//! - `ratio_lent_vs_static = lent_overhead / p50(static_b)`, beside the 2 % threshold.
 //!
 //! aes and lz4 also report MB/s.
 //!
@@ -37,14 +51,16 @@
 //! - aes: every output window is opened with aws-lc-rs directly, using a nonce this harness computes itself.
 //! - lz4: every window round-trips through CP-010's decoder.
 //! - null: `out_len` 0 and untouched outputs.
-//! - In every case the static and cdylib outputs must be byte-identical.
-//! - The cdylib `op_id` is the module's own counter, so the check batch is a fresh module's first call (op_id 1), and
-//!   the check after timing uses 1 + the number of calls it served.
+//! - In every case the static outputs and the module's outputs must be byte-identical.
+//! - Each check is two module calls: the copying `run_batch` at `op_id` and the lending `run_batch_lent` at
+//!   `op_id + 1`, each beside a static call at the same op_id.
+//! - The module's `op_id` is its own counter, so the check before timing is a fresh module's first two calls (op_id 1
+//!   and 2), and the check after timing starts at 1 + the number of calls it served.
 //!
 //! **Harness health.** `performance_outcome` is `NoData`, and no number is a measurement, on any of:
 //! - a debug build;
 //! - a failed statistics self-test before or after the run;
-//! - an undetected spin;
+//! - an undetected spin, on either path;
 //! - a missing fixture, or one older than a source in its dep-info;
 //! - a load failure, a fail-stop or a provider error;
 //! - a correctness mismatch.
