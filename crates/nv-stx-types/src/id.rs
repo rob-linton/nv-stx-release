@@ -95,6 +95,121 @@ impl<K: IdKind> TypedId<K> {
     ///
     /// # Errors
     /// The entropy source's error, or `InvalidId` if it returned only zeros [`MAX_DRAWS`] times.
+    ///
+    /// # The seal (SEAM-01 0.66, SEAM-02 0.32; CT-WS-65 R1-R7)
+    ///
+    /// Each shape below is a pair: the DENY (`compile_fail`) mints a `CommitId` outside the kernel with no token, and
+    /// its PRESERVE twin is the same text with `&nv_stx_mint_seal::token()` (which only `nv-stx-types` and the kernel
+    /// can name, SEAM-01 `[first-party] confined`). The twin proves the DENY fails for the missing token alone. R1-R6
+    /// are the INV-WS-40 text-scan escapes 0.62 records as known limits (MED-A, MED-B, MED-3, MED-4, N2, raw keywords).
+    ///
+    /// R1 (MED-A, a macro supplies the header `for`):
+    /// ```compile_fail
+    /// # use nv_stx_types::DomainError; use nv_stx_types::id::{CommitId, IdEntropy};
+    /// # struct S(u8); impl IdEntropy for S { fn fill(&mut self, out: &mut [u8; 16]) -> Result<(), DomainError> { self.0 = self.0.wrapping_add(1).max(1); *out = [self.0; 16]; Ok(()) } }
+    /// trait Mk { fn mk(e: &mut S) -> Self; }
+    /// macro_rules! e { ($f:tt) => { impl Mk $f CommitId { fn mk(e: &mut S) -> Self { Self::generate(e).unwrap() } } } }
+    /// e!(for);
+    /// fn main() { let id = CommitId::mk(&mut S(0)); assert_ne!(id.as_bytes(), &[0u8; 16]); }
+    /// ```
+    /// ```
+    /// # use nv_stx_types::DomainError; use nv_stx_types::id::{CommitId, IdEntropy};
+    /// # struct S(u8); impl IdEntropy for S { fn fill(&mut self, out: &mut [u8; 16]) -> Result<(), DomainError> { self.0 = self.0.wrapping_add(1).max(1); *out = [self.0; 16]; Ok(()) } }
+    /// trait Mk { fn mk(e: &mut S) -> Self; }
+    /// macro_rules! e { ($f:tt) => { impl Mk $f CommitId { fn mk(e: &mut S) -> Self { Self::generate(&nv_stx_mint_seal::token(), e).unwrap() } } } }
+    /// e!(for);
+    /// fn main() { let id = CommitId::mk(&mut S(0)); assert_ne!(id.as_bytes(), &[0u8; 16]); }
+    /// ```
+    ///
+    /// R2 (MED-B, a type macro in type position):
+    /// ```compile_fail
+    /// # use nv_stx_types::DomainError; use nv_stx_types::id::{CommitId, IdEntropy};
+    /// # struct S(u8); impl IdEntropy for S { fn fill(&mut self, out: &mut [u8; 16]) -> Result<(), DomainError> { self.0 = self.0.wrapping_add(1).max(1); *out = [self.0; 16]; Ok(()) } }
+    /// macro_rules! cid { () => { CommitId } }
+    /// fn main() { let id = <cid!()>::generate(&mut S(0)).unwrap(); assert_ne!(id.as_bytes(), &[0u8; 16]); }
+    /// ```
+    /// ```
+    /// # use nv_stx_types::DomainError; use nv_stx_types::id::{CommitId, IdEntropy};
+    /// # struct S(u8); impl IdEntropy for S { fn fill(&mut self, out: &mut [u8; 16]) -> Result<(), DomainError> { self.0 = self.0.wrapping_add(1).max(1); *out = [self.0; 16]; Ok(()) } }
+    /// macro_rules! cid { () => { CommitId } }
+    /// fn main() { let id = <cid!()>::generate(&nv_stx_mint_seal::token(), &mut S(0)).unwrap(); assert_ne!(id.as_bytes(), &[0u8; 16]); }
+    /// ```
+    ///
+    /// R3 (MED-3, a projection inside a qualified path):
+    /// ```compile_fail
+    /// # use nv_stx_types::DomainError; use nv_stx_types::id::{CommitId, IdEntropy};
+    /// # struct S(u8); impl IdEntropy for S { fn fill(&mut self, out: &mut [u8; 16]) -> Result<(), DomainError> { self.0 = self.0.wrapping_add(1).max(1); *out = [self.0; 16]; Ok(()) } }
+    /// struct W; struct Wrap<T>(core::marker::PhantomData<T>);
+    /// trait Id { type It; } impl<T> Id for Wrap<T> { type It = T; }
+    /// trait Me { type Z; } impl Me for W { type Z = <Wrap<CommitId> as Id>::It; }
+    /// fn main() { let id = <<W as Me>::Z>::generate(&mut S(0)).unwrap(); assert_ne!(id.as_bytes(), &[0u8; 16]); }
+    /// ```
+    /// ```
+    /// # use nv_stx_types::DomainError; use nv_stx_types::id::{CommitId, IdEntropy};
+    /// # struct S(u8); impl IdEntropy for S { fn fill(&mut self, out: &mut [u8; 16]) -> Result<(), DomainError> { self.0 = self.0.wrapping_add(1).max(1); *out = [self.0; 16]; Ok(()) } }
+    /// struct W; struct Wrap<T>(core::marker::PhantomData<T>);
+    /// trait Id { type It; } impl<T> Id for Wrap<T> { type It = T; }
+    /// trait Me { type Z; } impl Me for W { type Z = <Wrap<CommitId> as Id>::It; }
+    /// fn main() { let id = <<W as Me>::Z>::generate(&nv_stx_mint_seal::token(), &mut S(0)).unwrap(); assert_ne!(id.as_bytes(), &[0u8; 16]); }
+    /// ```
+    ///
+    /// R4 (MED-4, a registry name through an alias's generic argument):
+    /// ```compile_fail
+    /// # use nv_stx_types::DomainError; use nv_stx_types::id::{CommitId, IdEntropy};
+    /// # struct S(u8); impl IdEntropy for S { fn fill(&mut self, out: &mut [u8; 16]) -> Result<(), DomainError> { self.0 = self.0.wrapping_add(1).max(1); *out = [self.0; 16]; Ok(()) } }
+    /// type V<T> = T; type Y = V<CommitId>;
+    /// fn main() { let id = Y::generate(&mut S(0)).unwrap(); assert_ne!(id.as_bytes(), &[0u8; 16]); }
+    /// ```
+    /// ```
+    /// # use nv_stx_types::DomainError; use nv_stx_types::id::{CommitId, IdEntropy};
+    /// # struct S(u8); impl IdEntropy for S { fn fill(&mut self, out: &mut [u8; 16]) -> Result<(), DomainError> { self.0 = self.0.wrapping_add(1).max(1); *out = [self.0; 16]; Ok(()) } }
+    /// type V<T> = T; type Y = V<CommitId>;
+    /// fn main() { let id = Y::generate(&nv_stx_mint_seal::token(), &mut S(0)).unwrap(); assert_ne!(id.as_bytes(), &[0u8; 16]); }
+    /// ```
+    ///
+    /// R5 (N2, a non-ASCII module path):
+    /// ```compile_fail
+    /// # use nv_stx_types::DomainError; use nv_stx_types::id::{CommitId, IdEntropy};
+    /// # struct S(u8); impl IdEntropy for S { fn fill(&mut self, out: &mut [u8; 16]) -> Result<(), DomainError> { self.0 = self.0.wrapping_add(1).max(1); *out = [self.0; 16]; Ok(()) } }
+    /// mod ä { pub use nv_stx_types::id::CommitId as C; }
+    /// fn main() { let id = ä::C::generate(&mut S(0)).unwrap(); assert_ne!(id.as_bytes(), &[0u8; 16]); }
+    /// ```
+    /// ```
+    /// # use nv_stx_types::DomainError; use nv_stx_types::id::{CommitId, IdEntropy};
+    /// # struct S(u8); impl IdEntropy for S { fn fill(&mut self, out: &mut [u8; 16]) -> Result<(), DomainError> { self.0 = self.0.wrapping_add(1).max(1); *out = [self.0; 16]; Ok(()) } }
+    /// mod ä { pub use nv_stx_types::id::CommitId as C; }
+    /// fn main() { let id = ä::C::generate(&nv_stx_mint_seal::token(), &mut S(0)).unwrap(); assert_ne!(id.as_bytes(), &[0u8; 16]); }
+    /// ```
+    ///
+    /// R6 (raw keywords: `scan_code` erases `r#`):
+    /// ```compile_fail
+    /// # use nv_stx_types::DomainError; use nv_stx_types::id::{CommitId, IdEntropy};
+    /// # struct S(u8); impl IdEntropy for S { fn fill(&mut self, out: &mut [u8; 16]) -> Result<(), DomainError> { self.0 = self.0.wrapping_add(1).max(1); *out = [self.0; 16]; Ok(()) } }
+    /// trait Mk { fn mk(e: &mut S) -> Self; }
+    /// mod r#for { pub trait Tr {} impl Tr for u8 {} }
+    /// impl Mk for CommitId where u8: r#for::Tr { fn mk(e: &mut S) -> Self { Self::generate(e).unwrap() } }
+    /// fn main() { let id = CommitId::mk(&mut S(0)); assert_ne!(id.as_bytes(), &[0u8; 16]); }
+    /// ```
+    /// ```
+    /// # use nv_stx_types::DomainError; use nv_stx_types::id::{CommitId, IdEntropy};
+    /// # struct S(u8); impl IdEntropy for S { fn fill(&mut self, out: &mut [u8; 16]) -> Result<(), DomainError> { self.0 = self.0.wrapping_add(1).max(1); *out = [self.0; 16]; Ok(()) } }
+    /// trait Mk { fn mk(e: &mut S) -> Self; }
+    /// mod r#for { pub trait Tr {} impl Tr for u8 {} }
+    /// impl Mk for CommitId where u8: r#for::Tr { fn mk(e: &mut S) -> Self { Self::generate(&nv_stx_mint_seal::token(), e).unwrap() } }
+    /// fn main() { let id = CommitId::mk(&mut S(0)); assert_ne!(id.as_bytes(), &[0u8; 16]); }
+    /// ```
+    ///
+    /// R7 (the control, a plain call):
+    /// ```compile_fail
+    /// # use nv_stx_types::DomainError; use nv_stx_types::id::{CommitId, IdEntropy};
+    /// # struct S(u8); impl IdEntropy for S { fn fill(&mut self, out: &mut [u8; 16]) -> Result<(), DomainError> { self.0 = self.0.wrapping_add(1).max(1); *out = [self.0; 16]; Ok(()) } }
+    /// fn main() { let id = CommitId::generate(&mut S(0)).unwrap(); assert_ne!(id.as_bytes(), &[0u8; 16]); }
+    /// ```
+    /// ```
+    /// # use nv_stx_types::DomainError; use nv_stx_types::id::{CommitId, IdEntropy};
+    /// # struct S(u8); impl IdEntropy for S { fn fill(&mut self, out: &mut [u8; 16]) -> Result<(), DomainError> { self.0 = self.0.wrapping_add(1).max(1); *out = [self.0; 16]; Ok(()) } }
+    /// fn main() { let id = CommitId::generate(&nv_stx_mint_seal::token(), &mut S(0)).unwrap(); assert_ne!(id.as_bytes(), &[0u8; 16]); }
+    /// ```
     #[cfg(feature = "mint-ids")]
     pub fn generate(entropy: &mut impl IdEntropy) -> Result<Self, DomainError> {
         draw(entropy).map(|id| Self(id, PhantomData))
