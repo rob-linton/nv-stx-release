@@ -187,7 +187,7 @@ impl Gate {
         if let Ok(p) = Arc::clone(&self.handshakes).try_acquire_owned() {
             return Ok(p);
         }
-        // SEAM-12 INV-NET-18: handshakes in flight are bounded, and so is the queue waiting for them
+        // SEAM-12 INV-NET-18: interim lb-local gate: handshakes in flight are bounded, and so is their queue
         let queued = self.waiting.fetch_add(1, Ordering::AcqRel);
         let _counted = Waiting(&self.waiting);
         if queued >= self.limits.handshake_queue {

@@ -321,7 +321,7 @@ pub(crate) fn bind(addr: SocketAddr) -> Result<TcpListener, BindError> {
 
 /// Closes a refused connection with a TCP reset (SEAM-07 §3.3 "Refuse accept (TCP RST)"): nothing is rendered.
 pub(crate) fn refuse(tcp: tokio::net::TcpStream) {
-    // SEAM-12 INV-NET-18: a pre-authentication refusal renders nothing; SO_LINGER 0 makes the close a reset
+    // SEAM-12 INV-NET-18: interim lb-local gate: a pre-authentication refusal renders nothing; SO_LINGER 0 resets
     let _ = tcp.set_zero_linger();
     drop(tcp);
 }
