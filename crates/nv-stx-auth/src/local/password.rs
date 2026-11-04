@@ -211,6 +211,11 @@ impl PhcString {
     pub fn as_str(&self) -> &str {
         &self.0
     }
+    /// Whether the text is a PHC string by the parser [`PasswordPolicy::verify`] uses (grammar only: the algorithm and
+    /// cost checks stay `verify`'s). The host-journal codec refuses a stored verifier that fails it.
+    pub(crate) fn is_phc(&self) -> bool {
+        PasswordHash::new(&self.0).is_ok()
+    }
 }
 
 impl fmt::Debug for PhcString {
