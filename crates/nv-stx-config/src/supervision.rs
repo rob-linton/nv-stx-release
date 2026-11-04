@@ -196,10 +196,10 @@ impl SupervisionProfile {
     /// R2-R9 in order.
     pub fn parse(text: &str) -> Result<Self, ProfileError> {
         let value = strict_json::parse(text).map_err(|e| ProfileError::NotJson(e.to_string()))?;
-        if let Some(s) = value.get("schema").and_then(serde_json::Value::as_str) {
-            if s != SCHEMA {
-                return Err(ProfileError::Schema(s.to_owned()));
-            }
+        if let Some(s) = value.get("schema").and_then(serde_json::Value::as_str)
+            && s != SCHEMA
+        {
+            return Err(ProfileError::Schema(s.to_owned()));
         }
         let p: Self =
             serde_json::from_value(value).map_err(|e| ProfileError::Shape(e.to_string()))?;
