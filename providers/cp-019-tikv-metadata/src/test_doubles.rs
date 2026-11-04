@@ -8,7 +8,8 @@
 //!   from a store like any other record;
 //! - the `s3-credential-seal` ring key (SEAM-13 §3.19);
 //! - since SEAM-03 0.17, the `ReadPolicyState` guard generations with no record yet (`GuardStandIns`): the OD-MD-24
-//!   principal and tenant mirrors (since 0.21 the `0x08` credential generation is read from the record).
+//!   principal and tenant mirrors (since 0.21 the `0x08` credential generation is read from the record), and since
+//!   0.25 the eight stand-in fields of the namespace-authority view (OD-MD-36).
 //!
 //! [`MemPolicyStore`] is an in-memory store of real encoded values for the adapter's tests.
 //!
@@ -19,7 +20,8 @@
 // SEAM-03 INV-MD-61 OD-MD-29: every stand-in here leaves when its owner's record or API lands
 
 use crate::lb_adapter::{
-    EndpointDirectory, GuardStandIns, PolicySnapshot, PolicyStateStore, ServiceAssignments,
+    EndpointDirectory, GuardStandIns, NamespaceAuthorityStandIn, PolicySnapshot, PolicyStateStore,
+    ServiceAssignments,
 };
 use crate::token_seal::{RingKey, RingKeyState, TokenRootRing};
 use aws_lc_rs::rand::SystemRandom;
@@ -73,6 +75,10 @@ pub struct FixtureParts {
     /// `(namespace, tenant root principal)`: the `namespace_owner` stand-ins (SEAM-03 0.18, OD-MD-29; a `PrincipalId`
     /// is never zero by construction; a namespace listed twice is refused).
     pub namespace_owners: Vec<(NamespaceScope, PrincipalId)>,
+    /// `(namespace, stand-in)`: the `namespace_authority` stand-ins (SEAM-03 0.25, OD-MD-36; a namespace listed twice
+    /// is refused). The fixture holds what it is given, a confidential trust class included, so a test can show that
+    /// the adapter's answer check refuses it.
+    pub namespace_authorities: Vec<(NamespaceScope, NamespaceAuthorityStandIn)>,
     /// `(key_id, state, not_after_ms, key)`: the `cp019-token-root` ring (SEAM-03 0.19 §3.10, OD-MD-29 B2; a key ID
     /// listed twice is refused).
     pub token_root: Vec<(u32, RingKeyState, u64, Zeroizing<[u8; 32]>)>,
@@ -91,6 +97,7 @@ pub struct LbAdapterFixture {
     principal_mirrors: Vec<(NamespaceScope, PrincipalId, NonZeroU64)>,
     tenant_mirrors: Vec<(NamespaceScope, NonZeroU64)>,
     namespace_owners: Vec<(NamespaceScope, PrincipalId)>,
+    namespace_authorities: Vec<(NamespaceScope, NamespaceAuthorityStandIn)>,
     token_root: Vec<(u32, RingKeyState, u64, Zeroizing<[u8; 32]>)>,
     token_root_active: Option<u32>,
     cluster: ClusterId,
@@ -152,6 +159,15 @@ impl LbAdapterFixture {
         {
             return Err(AuthError::InvalidInput);
         }
+        // one authority view per namespace (0.25), for the same reason
+        let views = &parts.namespace_authorities;
+        if views
+            .iter()
+            .enumerate()
+            .any(|(i, (s, _))| views.iter().take(i).any(|(e, _)| e == s))
+        {
+            return Err(AuthError::InvalidInput);
+        }
         // one member per key ID, and the active ID names a member: a ring the sealer could misread is refused here
         let ring = &parts.token_root;
         if ring
@@ -171,6 +187,7 @@ impl LbAdapterFixture {
             principal_mirrors,
             tenant_mirrors,
             namespace_owners: parts.namespace_owners,
+            namespace_authorities: parts.namespace_authorities,
             token_root: parts.token_root,
             token_root_active: parts.token_root_active,
             cluster: parts.cluster,
@@ -319,6 +336,13 @@ impl GuardStandIns for &LbAdapterFixture {
             .iter()
             .find(|(s, _)| s == scope)
             .map(|(_, p)| *p)
+    }
+    fn namespace_authority(&self, scope: &NamespaceScope) -> Option<NamespaceAuthorityStandIn> {
+        // SEAM-03 INV-MD-02 OD-MD-36: keyed by the whole (tenant, namespace) scope, never by a caller-named ID
+        self.namespace_authorities
+            .iter()
+            .find(|(s, _)| s == scope)
+            .map(|(_, v)| v.clone())
     }
 }
 

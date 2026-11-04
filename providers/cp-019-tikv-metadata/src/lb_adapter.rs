@@ -10,6 +10,9 @@
 //! taken from [`GuardStandIns`] (skeleton item (d), OD-MD-29, OD-MD-30). `ResolveRead` waits on its prerequisites.
 //! Since SEAM-03 0.21 (the XO's Q1 (b) ruling) both read the real S3Credential `0x08` record (§3.6.11 R17), the ports
 //! are bound once at construction ([`AdapterPorts`]), and [`LbAdapter::serve_meta`] dispatches one C2 META request.
+//! Since SEAM-03 0.25 every `ReadPolicyState` answer carries the endpoint namespace's `NamespaceAuthorityView`: NsPolicy
+//! stripe 0 read in the same snapshot, plus [`GuardStandIns::namespace_authority`] (OD-MD-36), which the product path
+//! ([`NoStandIns`]) does not hold, so it refuses.
 //!
 //! The §3.16 acceptance rule needs two facts with no record codec yet: an endpoint's namespace at its current
 //! generation (EndpointRecord `0x19`, SEAM-12) and the LB member's ServiceAssignment (`0x0E`, SEAM-11). Here they are
@@ -18,7 +21,7 @@
 //! [`CredentialAuthority`], which alone opens the sealed secret.
 
 use core::future::Future;
-use core::num::NonZeroU64;
+use core::num::{NonZeroU16, NonZeroU64};
 
 use nv_stx_auth::AuthError;
 use nv_stx_auth::action::ActionId;
@@ -34,7 +37,8 @@ use nv_stx_metadata::authority::{
 };
 use nv_stx_metadata::lb_adapter::wire;
 use nv_stx_metadata::lb_adapter::{
-    BucketPolicyState, CredentialAnswer, GuardRead, PolicyStateAnswer, SigningKey,
+    BucketPolicyState, CredentialAnswer, GuardRead, NamespaceAuthorityView, PolicyStateAnswer,
+    ReadAudit, SigningKey,
 };
 use nv_stx_metadata::records::credential::{
     CredentialKind as StoredKind, CredentialState as StoredState, S3CredentialBody,
@@ -46,8 +50,14 @@ use nv_stx_metadata::records::policy_state::{
 use nv_stx_metadata::records::publication::PolicyStripe;
 use nv_stx_types::generation::CredentialGeneration;
 use nv_stx_types::generation::EndpointGeneration;
-use nv_stx_types::id::{BucketId, CredentialId, EndpointId, PrincipalId};
-use nv_stx_types::{NamespaceScope, PolicyGuardKey, ServiceInstanceRef, ServiceRole};
+use nv_stx_types::generation::{
+    NamespaceEpoch, PolicyGeneration, ProfileVersion, ProviderProfileGeneration,
+};
+use nv_stx_types::id::{BucketId, CredentialId, EndpointId, NamespaceProfileId, PrincipalId};
+use nv_stx_types::profile::TrustClass;
+use nv_stx_types::{
+    NamespaceScope, PolicyGuardKey, ProviderRef, Selection, ServiceInstanceRef, ServiceRole,
+};
 use zeroize::Zeroizing;
 
 /// An endpoint's namespace at its current generation (SEAM-12 §3.8 EndpointRecord; SEAM-03 §3.16 acceptance rule).
@@ -111,6 +121,71 @@ pub trait GuardStandIns: Send + Sync {
     /// The tenant root principal of `scope`'s namespace (SEAM-03 0.18; SEAM-14 §3.3 `TenantRecord.root_principal`,
     /// fenced by `TenantMirror(ns)`); `None` when no value is held.
     fn namespace_owner(&self, scope: &NamespaceScope) -> Option<PrincipalId>;
+    /// The eight namespace-authority facts with no record body yet (SEAM-03 0.25 §3.16, OD-MD-36), looked up by the
+    /// endpoint's own `scope`; `None` when no value is held, which `ReadPolicyState` refuses (never a default).
+    fn namespace_authority(&self, scope: &NamespaceScope) -> Option<NamespaceAuthorityStandIn>;
+}
+
+/// The stand-in part of a [`NamespaceAuthorityView`] (SEAM-03 0.25, OD-MD-36): every field but `policy_generation`,
+/// which `ReadPolicyState` always reads from NsPolicy stripe 0 at its snapshot. Static configuration, not a snapshot
+/// read; it leaves field by field with the records OD-MD-36 names.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct NamespaceAuthorityStandIn {
+    /// NamespaceDescriptor `0x30`/`0x01` once it has a body.
+    pub profile_id: NamespaceProfileId,
+    pub profile_version: ProfileVersion,
+    /// Only `TrustedInfrastructure` is ever answered (the answer check refuses the other class).
+    pub trust_class: TrustClass,
+    /// NamespaceFence `0x0F` (SEAM-06 §3.17).
+    pub namespace_epoch: NamespaceEpoch,
+    /// A NamespaceDescriptor field once that body is registered.
+    pub storage_format_version: NonZeroU16,
+    /// The ProviderProfile `0x09` body.
+    pub authz_selection: Selection<ProviderRef>,
+    /// SEAM-18 OD-TEL-05's namespace audit policy.
+    pub read_audit: ReadAudit,
+    /// The `ServiceRole::Storage` ProviderProfile `0x09` generation.
+    pub storage_provider_profile_generation: ProviderProfileGeneration,
+}
+
+impl NamespaceAuthorityStandIn {
+    /// The view, with `policy_generation` as read at the snapshot.
+    pub fn view(&self, policy_generation: PolicyGeneration) -> NamespaceAuthorityView {
+        NamespaceAuthorityView {
+            profile_id: self.profile_id,
+            profile_version: self.profile_version,
+            trust_class: self.trust_class,
+            policy_generation,
+            namespace_epoch: self.namespace_epoch,
+            storage_format_version: self.storage_format_version,
+            authz_selection: self.authz_selection.clone(),
+            read_audit: self.read_audit,
+            storage_provider_profile_generation: self.storage_provider_profile_generation,
+        }
+    }
+}
+
+/// The product path's stand-ins: none (SEAM-03 0.25 §3.16 skeleton item (d); lane nv-stx8's condition C1). A build with
+/// neither `test-doubles` nor `bed-config-source` has no other `GuardStandIns`, so its `ReadPolicyState` refuses with
+/// `MD_VALUE_MALFORMED` before any read and never answers a stand-in value; the principal and tenant mirrors are likewise
+/// absent, which the answer check refuses.
+#[derive(Clone, Copy, Debug, Default)]
+pub struct NoStandIns;
+
+// SEAM-03 INV-MD-61 OD-MD-36: a release build never serves a stand-in; every value here is "not held"
+impl GuardStandIns for NoStandIns {
+    fn principal_mirror(&self, _: &NamespaceScope, _: &PrincipalId) -> Option<NonZeroU64> {
+        None
+    }
+    fn tenant_mirror(&self, _: &NamespaceScope) -> Option<NonZeroU64> {
+        None
+    }
+    fn namespace_owner(&self, _: &NamespaceScope) -> Option<PrincipalId> {
+        None
+    }
+    fn namespace_authority(&self, _: &NamespaceScope) -> Option<NamespaceAuthorityStandIn> {
+        None
+    }
 }
 
 /// The adapter's ports, bound once at construction (SEAM-03 0.21 §3.16): the endpoint directory, the service
@@ -484,7 +559,10 @@ where
     /// - `AUZ_SERVICE_NOT_ASSIGNED`: not nv-stx-lb, an unknown or stale endpoint, or an unassigned member (uniform).
     /// - `ERR_FEATURE_DISABLED`: a `Folder` key (OD-MD-29; refused before any read).
     /// - the store's failure class (`MD_QUORUM_UNAVAILABLE`, …), never an answer.
-    /// - `MD_VALUE_MALFORMED` / `MD_OWNERSHIP_MISMATCH`: malformed or foreign-owned stored state (fail closed).
+    /// - `MD_VALUE_MALFORMED` / `MD_OWNERSHIP_MISMATCH`: malformed or foreign-owned stored state (fail closed),
+    ///   including (0.25) an absent NsPolicy stripe 0 or a view the answer check refuses.
+    /// - `MD_VALUE_MALFORMED` (0.25): no namespace-authority stand-in is held for the endpoint's namespace (the product
+    ///   path, [`NoStandIns`], always), refused before any read.
     /// - `ERR_INTERNAL`: an answer that cannot be encoded.
     pub async fn read_policy_state(
         &self,
@@ -532,13 +610,37 @@ where
             ),
             None => None,
         };
+        // SEAM-03 INV-MD-02 OD-MD-36: (0.25) the view's stand-in fields, looked up by the endpoint's own scope after the
+        // acceptance rule. None held (the product path, or a namespace the source does not list) refuses before any
+        // read, never with a default
+        let Some(authority) = stand_ins.namespace_authority(&scope) else {
+            tracing::error!(
+                endpoint = ?req.endpoint,
+                code = ?md::MD_VALUE_MALFORMED,
+                "md.lb_adapter: no namespace authority view is held for the endpoint's namespace"
+            );
+            return Err(malformed());
+        };
         let mut snap = store.snapshot().await?;
         let read = async {
+            // SEAM-03 INV-MD-16 OD-MD-36: (0.25) NsPolicy stripe 0 on every call, in this snapshot and read once; it
+            // fills the view's policy_generation and answers a requested NsPolicy{0}. A structural key: absent is
+            // malformed state
+            let stripe0 = stripe_generation(
+                &mut snap,
+                &scope,
+                PolicyStripeKey {
+                    scope: StripeScope::Namespace,
+                    stripe: 0,
+                },
+            )
+            .await?
+            .ok_or_else(malformed)?;
             let mut guards = Vec::with_capacity(keys.len());
             for k in keys {
                 guards.push((
                     k.clone(),
-                    read_guard(&mut snap, &scope, k, stand_ins).await?,
+                    read_guard(&mut snap, &scope, k, stand_ins, stripe0).await?,
                 ));
             }
             let (bucket, bucket_policy, bucket_owner) = match (&req.bucket, name_key) {
@@ -556,6 +658,9 @@ where
                 // SEAM-03 INV-MD-02 OD-MD-29: (0.18) looked up by the endpoint's own scope, never a caller-named ID;
                 // no value is an absent field, and nv-stx-lb then denies every namespace-scope action
                 namespace_owner: stand_ins.namespace_owner(&scope),
+                // the one view field read at the snapshot; the other eight are the stand-in's (OD-MD-36)
+                namespace_authority: authority
+                    .view(PolicyGeneration::new(stripe0.get()).ok_or_else(malformed)?),
             };
             // SEAM-03 INV-MD-34: the adapter checks its own answer; a refusal here is malformed stored state, for
             // example a guard record of a kind that exists by construction found absent
@@ -607,12 +712,14 @@ fn present(found: Option<NonZeroU64>) -> GuardRead {
     found.map_or(GuardRead::Absent, GuardRead::Present)
 }
 
-/// One guard's value as read (§3.16 skeleton item (d)).
+/// One guard's value as read (§3.16 skeleton item (d)). `stripe0` is NsPolicy stripe 0 as this snapshot already read it
+/// (0.25), which answers `NsPolicy{0}` without a second read.
 async fn read_guard<P: PolicySnapshot, G: GuardStandIns>(
     snap: &mut P,
     scope: &NamespaceScope,
     key: &PolicyGuardKey,
     stand_ins: &G,
+    stripe0: NonZeroU64,
 ) -> Result<GuardRead, MdError> {
     let stripe = |scope_kind, stripe| PolicyStripeKey {
         scope: scope_kind,
@@ -624,6 +731,7 @@ async fn read_guard<P: PolicySnapshot, G: GuardStandIns>(
     let named =
         |found: Option<NonZeroU64>| found.map(GuardRead::Present).ok_or_else(guard_key_unknown);
     Ok(match key {
+        PolicyGuardKey::NsPolicy { stripe: 0 } => GuardRead::Present(stripe0),
         PolicyGuardKey::NsPolicy { stripe: s } => {
             stripe_read(snap, scope, stripe(StripeScope::Namespace, *s)).await?
         }

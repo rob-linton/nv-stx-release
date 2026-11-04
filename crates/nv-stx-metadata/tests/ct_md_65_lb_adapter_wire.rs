@@ -24,25 +24,29 @@ use nv_stx_metadata::lb_adapter::wire::{
 };
 use nv_stx_metadata::lb_adapter::{
     BucketPolicyState, CandidateHolder, CredentialAnswer, GuardRead, LayoutTag, LbReadPlan,
-    LbVerifiedContext, LookupCredential, PageSummary, PolicyStateAnswer, ReadPlanToken,
-    ReadPolicyState, ResolveRead, SigningKey,
+    LbVerifiedContext, LookupCredential, NamespaceAuthorityView, PageSummary, PolicyStateAnswer,
+    ReadAudit, ReadPlanToken, ReadPolicyState, ResolveRead, SigningKey,
 };
+use nv_stx_types::artifact::ArtifactDigest;
 use nv_stx_types::generation::{
-    BucketGeneration, CredentialGeneration, EndpointGeneration, InstanceGeneration,
-    PipelineGeneration, PolicyGeneration,
+    BucketGeneration, CredentialGeneration, EndpointGeneration, InstanceGeneration, NamespaceEpoch,
+    PipelineGeneration, PolicyGeneration, ProfileVersion, ProviderProfileGeneration,
 };
 use nv_stx_types::id::{
     BucketEncryptionProfileId, BucketId, CredentialId, EndpointId, InstanceId,
-    InternalGenerationId, NamespaceId, PrincipalId, SecurityDomainId, TenantId,
+    InternalGenerationId, NamespaceId, NamespaceProfileId, PackageId, PrincipalId, ReleaseId,
+    SecurityDomainId, TenantId,
 };
 use nv_stx_types::processing::ReleaseState;
+use nv_stx_types::profile::TrustClass;
 use nv_stx_types::version::VersionToken;
 use nv_stx_types::{
     BucketContext, BucketEncryptionSummary, ByteRange, CredentialRef, EncryptionSummary,
-    InstanceRef, NamespaceScope, PolicyGuardKey, PolicyGuardSet, PublicVersionSelector, ReprTag,
-    Selection, VersionKind, VersionSeq,
+    InstanceRef, NamespaceScope, PolicyGuardKey, PolicyGuardSet, ProviderRef,
+    PublicVersionSelector, ReprTag, Selection, VersionKind, VersionSeq,
 };
 use std::collections::BTreeMap;
+use std::num::NonZeroU16;
 use std::path::PathBuf;
 
 struct Case {
@@ -180,6 +184,37 @@ fn bucket_context(encrypted: bool) -> BucketContext {
     }
 }
 
+/// The reference's default `NamespaceAuthorityView` (SEAM-03 0.25): profile 0x60, version 2, trusted
+/// infrastructure, policy generation `pg`, epoch 3, storage format 1, the explicit none selection, read audit not
+/// required, storage provider profile generation 5. Built here from the seam's field table, not from the reference.
+fn view(pg: u64) -> NamespaceAuthorityView {
+    NamespaceAuthorityView {
+        profile_id: NamespaceProfileId::from_bytes(b16(0x60)).unwrap(),
+        profile_version: ProfileVersion::new(2).unwrap(),
+        trust_class: TrustClass::TrustedInfrastructure,
+        policy_generation: PolicyGeneration::new(pg).unwrap(),
+        namespace_epoch: NamespaceEpoch::new(3).unwrap(),
+        storage_format_version: NonZeroU16::new(1).unwrap(),
+        authz_selection: Selection::None,
+        read_audit: ReadAudit::NotRequired,
+        storage_provider_profile_generation: ProviderProfileGeneration::new(5).unwrap(),
+    }
+}
+
+/// The reference's provider view: package 0x61, release 0x62, digest 0x63 x 32, read audit required, format 65535.
+fn provider_view() -> NamespaceAuthorityView {
+    NamespaceAuthorityView {
+        authz_selection: Selection::Selected(ProviderRef {
+            package: PackageId::from_bytes(b16(0x61)).unwrap(),
+            release: ReleaseId::from_bytes(b16(0x62)).unwrap(),
+            release_digest: ArtifactDigest::from_cbe([0x63; 32]),
+        }),
+        read_audit: ReadAudit::Required,
+        storage_format_version: NonZeroU16::new(65_535).unwrap(),
+        ..view(11)
+    }
+}
+
 fn policy_answer(bucket_ctx: Option<BucketContext>) -> PolicyStateAnswer {
     let gens = [11, 12, 3, 4];
     PolicyStateAnswer {
@@ -199,6 +234,20 @@ fn policy_answer(bucket_ctx: Option<BucketContext>) -> PolicyStateAnswer {
             .map(|_| PrincipalId::from_bytes(b16(0x5A)).unwrap()),
         bucket: bucket_ctx,
         namespace_owner: None,
+        // 0.25: the view's policy generation is the NsPolicy stripe 3 answer above (11)
+        namespace_authority: view(11),
+    }
+}
+
+/// A single-guard answer of the 0.25 view cases: no bucket, no owners.
+fn single_guard_answer(key: PolicyGuardKey, generation: u64, pg: u64) -> PolicyStateAnswer {
+    PolicyStateAnswer {
+        guards: vec![(key, GuardRead::present(generation).unwrap())],
+        bucket: None,
+        bucket_policy: None,
+        bucket_owner: None,
+        namespace_owner: None,
+        namespace_authority: view(pg),
     }
 }
 
@@ -289,9 +338,17 @@ fn lb_read_plan(delete_marker: bool) -> LbReadPlan {
 }
 
 fn request_for(name: &str) -> ReadPolicyState {
+    let only = |k: PolicyGuardKey| ReadPolicyState {
+        guard_keys: vec![k],
+        ..read_policy_state(false)
+    };
     match name {
         "read-policy-state" => read_policy_state(true),
         "read-policy-state-no-bucket" => read_policy_state(false),
+        // 0.25: one NsPolicy stripe (0 or 5), or no NsPolicy key at all
+        "read-policy-state-stripe-0" => only(PolicyGuardKey::NsPolicy { stripe: 0 }),
+        "read-policy-state-stripe-5" => only(PolicyGuardKey::NsPolicy { stripe: 5 }),
+        "read-policy-state-no-ns-policy" => only(PolicyGuardKey::TenantMirror),
         other => panic!("no request {other}"),
     }
 }
@@ -364,6 +421,26 @@ fn run(c: &Case) -> Result<(), String> {
                     namespace_owner: Some(PrincipalId::from_bytes(b16(0x5B)).unwrap()),
                     ..policy_answer(None)
                 },
+                // 0.25: the view and its agreement with stripe 0, stripe 5, or no NsPolicy key (any generation)
+                "policy-state-answer-stripe-0" => {
+                    single_guard_answer(PolicyGuardKey::NsPolicy { stripe: 0 }, 11, 11)
+                }
+                "policy-state-answer-stripe-5" => {
+                    single_guard_answer(PolicyGuardKey::NsPolicy { stripe: 5 }, 11, 11)
+                }
+                "policy-state-answer-no-ns-policy" => {
+                    single_guard_answer(PolicyGuardKey::TenantMirror, 4, 99)
+                }
+                "policy-state-answer-provider-view" => PolicyStateAnswer {
+                    bucket_policy: Some(BucketPolicyState {
+                        generation: NonZeroU64::new(12).unwrap(),
+                        document: Some(
+                            br#"{"version":"nv-stx-bucket-policy/1","statements":[]}"#.to_vec(),
+                        ),
+                    }),
+                    namespace_authority: provider_view(),
+                    ..policy_answer(Some(bucket_context(false)))
+                },
                 other => panic!("no expected value for {other}"),
             };
             assert_eq!(v, want, "{}", c.name);
@@ -409,13 +486,62 @@ fn run(c: &Case) -> Result<(), String> {
 fn ct_md_65_lb_adapter_wire_golden() {
     let all = cases();
     let (ok, bad): (Vec<_>, Vec<_>) = all.iter().partition(|c| c.ok);
-    // 0.16 adds five D13 rejects (pa-policy-*, pa-bucket-without-policy)
-    assert_eq!((ok.len(), bad.len()), (14, 59), "case set changed");
+    // 0.16 adds five D13 rejects (pa-policy-*, pa-bucket-without-policy); 0.25 adds seven ok cases (three requests,
+    // four answers) and 25 view rejects (pa-view-*)
+    assert_eq!((ok.len(), bad.len()), (21, 84), "case set changed");
+    // non-vacuity (0.25): every view reject is present by name, and the wire decoder refuses each
+    let view_rejects = bad
+        .iter()
+        .filter(|c| c.name.starts_with("pa-view-"))
+        .count();
+    assert_eq!(view_rejects, 25, "the 0.25 view rejects");
     for c in &ok {
         run(c).unwrap_or_else(|e| panic!("{}: refused: {e}", c.name));
     }
     for c in &bad {
         assert!(run(c).is_err(), "{}: accepted", c.name);
+    }
+    // 0.25: the view rejects that one rule alone decides are refused for that rule's reason, not another
+    for (name, why) in [
+        ("pa-view-absent", "namespace_authority absent"),
+        (
+            "pa-view-trust-class-2",
+            "trust_class is not trusted-infrastructure",
+        ),
+        (
+            "pa-view-trust-class-3",
+            "trust_class unspecified or unknown",
+        ),
+        ("pa-view-read-audit-0", "read_audit unspecified or unknown"),
+        ("pa-view-epoch-0", "namespace_epoch is 0"),
+        (
+            "pa-view-storage-profile-0",
+            "storage_provider_profile_generation is 0",
+        ),
+        (
+            "pa-view-selection-3",
+            "authz_selection is not a Selection<ProviderRef>",
+        ),
+        (
+            "pa-view-selection-code-3",
+            "authz_selection is not a Selection<ProviderRef>",
+        ),
+        (
+            "pa-view-stripe-0-mismatch",
+            "differs from the view's policy_generation",
+        ),
+        (
+            "pa-view-stripe-5-mismatch",
+            "differs from the view's policy_generation",
+        ),
+        (
+            "pa-view-stripe-newer",
+            "differs from the view's policy_generation",
+        ),
+    ] {
+        let c = bad.iter().find(|c| c.name == name).unwrap();
+        let e = run(c).unwrap_err();
+        assert!(e.contains(why), "{name}: refused for another reason: {e}");
     }
     // non-vacuity: every decoder has both an accepted and a refused case
     for op in [
@@ -455,6 +581,15 @@ fn writers_refuse_what_readers_refuse() {
     let mut ans = policy_answer(None);
     ans.guards.pop();
     assert!(encode_policy_state_answer(&ans, &read_policy_state(true)).is_err());
+    // 0.25: a confidential-namespace view, and a view whose generation differs from the answered stripe, are never
+    // encoded; PRESERVE: the valid view encodes
+    let mut ans = policy_answer(None);
+    ans.namespace_authority.trust_class = TrustClass::ConfidentialNamespace;
+    assert!(encode_policy_state_answer(&ans, &read_policy_state(true)).is_err());
+    let mut ans = policy_answer(None);
+    ans.namespace_authority = view(12);
+    assert!(encode_policy_state_answer(&ans, &read_policy_state(true)).is_err());
+    encode_policy_state_answer(&policy_answer(None), &read_policy_state(true)).unwrap();
     let mut ca = credential_answer(true);
     ca.restriction = Some((
         (0..65)

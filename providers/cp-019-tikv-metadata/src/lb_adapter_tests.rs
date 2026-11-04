@@ -394,6 +394,47 @@ fn deny_malformed_or_foreign_owned_credential_state_fails_closed() {
 
 // --- part 2b: the sealed fixture and the #493 review follow-ups -----------------------------------------------------
 
+/// A valid SEAM-03 0.25 namespace-authority stand-in with profile `[profile; 16]` (epoch 3, storage format 1, the
+/// explicit none selection, read audit not required, storage provider profile generation 5).
+fn stand_in(profile: u8) -> NamespaceAuthorityStandIn {
+    NamespaceAuthorityStandIn {
+        profile_id: NamespaceProfileId::from_bytes([profile; 16]).unwrap(),
+        profile_version: ProfileVersion::new(2).unwrap(),
+        trust_class: TrustClass::TrustedInfrastructure,
+        namespace_epoch: NamespaceEpoch::new(3).unwrap(),
+        storage_format_version: NonZeroU16::new(1).unwrap(),
+        authz_selection: Selection::None,
+        read_audit: ReadAudit::NotRequired,
+        storage_provider_profile_generation: ProviderProfileGeneration::new(5).unwrap(),
+    }
+}
+
+/// The fixture's store plus namespace A's NsPolicy stripe 0 at `generation` (SEAM-03 0.25: every `ReadPolicyState`
+/// reads it).
+fn fixture_store_with_stripe0(
+    fx: &crate::test_doubles::LbAdapterFixture,
+    generation: u64,
+) -> MemPolicyStore {
+    let mut m = fx.store().unwrap();
+    let a = scope(0x11, 0x22);
+    let key = PolicyStripeKey {
+        scope: StripeScope::Namespace,
+        stripe: 0,
+    }
+    .encode_in(&a)
+    .unwrap();
+    let value = crate::record_value::encode_owned(
+        &a,
+        &key,
+        &PolicyStripe {
+            policy_generation: generation,
+        },
+    )
+    .unwrap();
+    m.insert(key, value);
+    m
+}
+
 fn fixture() -> crate::test_doubles::LbAdapterFixture {
     use crate::test_doubles::{FixtureCredential, FixtureParts, LbAdapterFixture};
     LbAdapterFixture::for_test(FixtureParts {
@@ -423,6 +464,7 @@ fn fixture() -> crate::test_doubles::LbAdapterFixture {
             scope(0x11, 0x22),
             PrincipalId::from_bytes([0x5B; 16]).unwrap(),
         )],
+        namespace_authorities: vec![(scope(0x11, 0x22), stand_in(0x60))],
         token_root: vec![(
             1,
             crate::token_seal::RingKeyState::Active,
@@ -487,6 +529,7 @@ fn the_sealed_fixture_ring_seals_and_opens_a_read_plan_token() {
             principal_mirrors: vec![],
             tenant_mirrors: vec![],
             namespace_owners: vec![],
+            namespace_authorities: vec![],
             token_root: ring,
             token_root_active: active,
             cluster: fx.cluster(),
@@ -555,7 +598,7 @@ fn serve_meta_dispatches_the_served_methods_and_refuses_the_rest_before_any_read
     let a = LbAdapter::new(AdapterPorts {
         endpoints: &fx,
         assignments: &fx,
-        store: fx.store().unwrap(),
+        store: fixture_store_with_stripe0(&fx, 4),
         guards: &fx,
         opener: &fx,
         clock: &fx,
@@ -773,12 +816,18 @@ mod policy_state {
         map: BTreeMap<Vec<u8>, Vec<u8>>,
         snapshots: AtomicUsize,
         down: bool,
+        /// Every key any snapshot read, in order (0.25: proves NsPolicy stripe 0 is read once per call).
+        reads: Arc<std::sync::Mutex<Vec<Vec<u8>>>>,
     }
 
-    struct MemSnap(BTreeMap<Vec<u8>, Vec<u8>>);
+    struct MemSnap(
+        BTreeMap<Vec<u8>, Vec<u8>>,
+        Arc<std::sync::Mutex<Vec<Vec<u8>>>>,
+    );
 
     impl PolicySnapshot for MemSnap {
         async fn get(&mut self, key: Vec<u8>) -> Result<Option<Vec<u8>>, MdError> {
+            self.1.lock().unwrap().push(key.clone());
             Ok(self.0.get(&key).cloned())
         }
     }
@@ -790,7 +839,19 @@ mod policy_state {
             if self.down {
                 return Err(NvStxError::builder(nv_stx_errors::md::MD_QUORUM_UNAVAILABLE).build());
             }
-            Ok(MemSnap(self.map.clone()))
+            Ok(MemSnap(self.map.clone(), self.reads.clone()))
+        }
+    }
+
+    impl Mem {
+        /// How many times a snapshot read `key`.
+        fn reads_of(&self, key: &[u8]) -> usize {
+            self.reads
+                .lock()
+                .unwrap()
+                .iter()
+                .filter(|k| k.as_slice() == key)
+                .count()
         }
     }
 
@@ -978,6 +1039,34 @@ mod policy_state {
         fn namespace_owner(&self, s: &NamespaceScope) -> Option<PrincipalId> {
             (*s == ns(NS_A)).then(|| PrincipalId::from_bytes([0x5B; 16]).unwrap())
         }
+        // 0.25: A's view has profile 0x60, B's 0x61 (each namespace its own; any other none)
+        fn namespace_authority(&self, s: &NamespaceScope) -> Option<NamespaceAuthorityStandIn> {
+            if *s == ns(NS_A) {
+                Some(stand_in(0x60))
+            } else if *s == ns(NS_B) {
+                Some(stand_in(0x61))
+            } else {
+                None
+            }
+        }
+    }
+
+    /// `Stand` with a replaced namespace-authority stand-in (0.25): `None` holds no view for any namespace.
+    struct WithView<'a>(&'a Stand, Option<NamespaceAuthorityStandIn>);
+
+    impl GuardStandIns for &WithView<'_> {
+        fn principal_mirror(&self, s: &NamespaceScope, p: &PrincipalId) -> Option<NonZeroU64> {
+            self.0.principal_mirror(s, p)
+        }
+        fn tenant_mirror(&self, s: &NamespaceScope) -> Option<NonZeroU64> {
+            self.0.tenant_mirror(s)
+        }
+        fn namespace_owner(&self, s: &NamespaceScope) -> Option<PrincipalId> {
+            self.0.namespace_owner(s)
+        }
+        fn namespace_authority(&self, _: &NamespaceScope) -> Option<NamespaceAuthorityStandIn> {
+            self.1.clone()
+        }
     }
 
     /// LB node 0x4C is assigned to both namespaces (B needs an assigned member to reach its own reads).
@@ -996,10 +1085,10 @@ mod policy_state {
     }
 
     /// One `read_policy_state` over an adapter bound to `ports.0`, `ports.1`, `m` and `stand`.
-    fn raw<E: EndpointDirectory + Copy, S: ServiceAssignments + Copy>(
+    fn raw<E: EndpointDirectory + Copy, S: ServiceAssignments + Copy, G: GuardStandIns>(
         ports: &(E, S),
         m: &Mem,
-        stand: &Stand,
+        stand: G,
         p: &ServiceInstanceRef,
         bytes: &[u8],
     ) -> Result<Vec<u8>, NvStxError> {
@@ -1047,10 +1136,10 @@ mod policy_state {
         GuardRead::Present(NonZeroU64::new(g).unwrap())
     }
 
-    fn call<E: EndpointDirectory + Copy, S: ServiceAssignments + Copy>(
+    fn call<E: EndpointDirectory + Copy, S: ServiceAssignments + Copy, G: GuardStandIns>(
         a: &(E, S),
         m: &Mem,
-        stand: &Stand,
+        stand: G,
         p: &ServiceInstanceRef,
         r: &ReadPolicyState,
     ) -> Result<PolicyStateAnswer, nv_stx_errors::ErrorCode> {
@@ -1584,6 +1673,11 @@ mod policy_state {
                 Some(PrincipalId::from_bytes([0x5B; 16]).unwrap())
             )
         );
+        // 0.25: the sealed fixture serves the namespace-authority stand-in; the generation is stripe 0's (4)
+        assert_eq!(
+            ans.namespace_authority,
+            stand_in(0x60).view(PolicyGeneration::new(4).unwrap())
+        );
     }
 
     /// 0.18: the fixture refuses two tenant root principals for one namespace (the answer would depend on list order).
@@ -1599,6 +1693,7 @@ mod policy_state {
             principal_mirrors: vec![],
             tenant_mirrors: vec![],
             namespace_owners: owners,
+            namespace_authorities: vec![],
             token_root: vec![],
             token_root_active: None,
             cluster: nv_stx_types::id::ClusterId::from_bytes([0xC1; 16]).unwrap(),
@@ -1616,5 +1711,200 @@ mod policy_state {
         assert_eq!(stand.namespace_owner(&ns(NS_B)), Some(p(0x5C)));
         // DENY: a namespace with no value gets none, never another namespace's owner
         assert_eq!(stand.namespace_owner(&ns((0x11, 0x24))), None);
+    }
+
+    // --- SEAM-03 0.25: the namespace-authority view (OD-MD-36) ---------------------------------------------------
+
+    fn stripe0_key(s: (u8, u8)) -> Vec<u8> {
+        PolicyStripeKey {
+            scope: StripeScope::Namespace,
+            stripe: 0,
+        }
+        .encode_in(&ns(s))
+        .unwrap()
+    }
+
+    fn put_stripe(m: &mut Mem, s: (u8, u8), stripe: u16, g: u64) {
+        m.put(
+            ns(s),
+            PolicyStripeKey {
+                scope: StripeScope::Namespace,
+                stripe,
+            }
+            .encode_in(&ns(s))
+            .unwrap(),
+            &PolicyStripe {
+                policy_generation: g,
+            },
+        );
+    }
+
+    /// PRESERVE: every answer carries the endpoint namespace's view: the stand-in's fields plus NsPolicy stripe 0 as
+    /// this snapshot read it. A request naming no `NsPolicy` still gets stripe 0's generation, and stripe 0 is read
+    /// exactly once per call, inside the one snapshot, whether or not the request names it.
+    #[test]
+    fn every_answer_carries_the_view_with_stripe0_read_once_in_the_snapshot() {
+        let st = Stand { tenant: true };
+        let a = adapter_both();
+        let want =
+            |pg: u64, profile: u8| stand_in(profile).view(PolicyGeneration::new(pg).unwrap());
+        // no NsPolicy named: the tenant mirror only
+        let m = seeded();
+        let r = req(0x45, 7, vec![PolicyGuardKey::TenantMirror], None);
+        let ans = call(&a, &m, &st, &lb(), &r).unwrap();
+        assert_eq!(ans.namespace_authority, want(4, 0x60));
+        assert_eq!(ans.guards, vec![(PolicyGuardKey::TenantMirror, present(2))]);
+        assert_eq!(m.snapshots.load(Ordering::SeqCst), 1);
+        assert_eq!(m.reads_of(&stripe0_key(NS_A)), 1, "stripe 0 read once");
+        // NsPolicy{0} named (twice): answered from that one read
+        let m = seeded();
+        let r = req(
+            0x45,
+            7,
+            vec![
+                PolicyGuardKey::NsPolicy { stripe: 0 },
+                PolicyGuardKey::NsPolicy { stripe: 0 },
+            ],
+            None,
+        );
+        let ans = call(&a, &m, &st, &lb(), &r).unwrap();
+        assert_eq!(
+            ans.guards,
+            vec![(PolicyGuardKey::NsPolicy { stripe: 0 }, present(4))]
+        );
+        assert_eq!(ans.namespace_authority.policy_generation.get(), 4);
+        assert_eq!(m.reads_of(&stripe0_key(NS_A)), 1, "no second stripe-0 read");
+        assert_eq!(m.snapshots.load(Ordering::SeqCst), 1);
+        // B's endpoint: B's own view and B's own stripe, never A's
+        let m = seeded();
+        let r = req(0x46, 1, vec![PolicyGuardKey::NsPolicy { stripe: 9 }], None);
+        let ans = call(&a, &m, &st, &lb(), &r).unwrap();
+        assert_eq!(ans.namespace_authority, want(6, 0x61));
+        assert_eq!(
+            m.reads_of(&stripe0_key(NS_A)),
+            0,
+            "A's stripe is never read for B"
+        );
+        assert_eq!(m.reads_of(&stripe0_key(NS_B)), 1);
+    }
+
+    /// DENY: NsPolicy stripe 0 is structural; with no record the answer is malformed state, logged at error level with
+    /// the endpoint and code only. PRESERVE pair: the same request with stripe 0 present answers.
+    #[test]
+    fn an_absent_stripe0_is_malformed_state() {
+        let _g = callsite_lock();
+        let st = Stand { tenant: true };
+        let a = adapter_both();
+        let r = req(0x45, 7, vec![PolicyGuardKey::TenantMirror], None);
+        let mut m = seeded();
+        m.map.remove(&stripe0_key(NS_A));
+        assert_eq!(
+            call(&a, &m, &st, &lb(), &r),
+            Err(nv_stx_errors::md::MD_VALUE_MALFORMED)
+        );
+        assert!(call(&a, &seeded(), &st, &lb(), &r).is_ok());
+    }
+
+    /// DENY: an answered stripe that disagrees with stripe 0 (here stripe 5, a torn policy write) is malformed state,
+    /// never "the newer wins"; stripe 0 itself and a consistent stripe answer. The agreement holds for any stripe.
+    #[test]
+    fn a_stripe_that_disagrees_with_the_view_fails_closed() {
+        let _g = callsite_lock();
+        let st = Stand { tenant: true };
+        let a = adapter_both();
+        let mut m = seeded();
+        put_stripe(&mut m, NS_A, 5, 5);
+        for (stripe, ok) in [(5u16, false), (0, true), (4, true)] {
+            let r = req(0x45, 7, vec![PolicyGuardKey::NsPolicy { stripe }], None);
+            let got = call(&a, &m, &st, &lb(), &r);
+            if ok {
+                assert!(got.is_ok(), "stripe {stripe}: {got:?}");
+            } else {
+                assert_eq!(
+                    got,
+                    Err(nv_stx_errors::md::MD_VALUE_MALFORMED),
+                    "stripe {stripe}"
+                );
+            }
+        }
+    }
+
+    /// DENY (C1, M1): no stand-in held for the namespace refuses before any read with `MD_VALUE_MALFORMED`, never a
+    /// default; a confidential-namespace stand-in is never answered. PRESERVE: the trusted stand-in answers.
+    #[test]
+    fn a_missing_or_confidential_view_is_refused() {
+        let _g = callsite_lock();
+        let st = Stand { tenant: true };
+        let a = adapter_both();
+        let r = req(0x45, 7, vec![PolicyGuardKey::NsPolicy { stripe: 3 }], None);
+        let m = seeded();
+        let none = WithView(&st, None);
+        assert_eq!(
+            call(&a, &m, &none, &lb(), &r),
+            Err(nv_stx_errors::md::MD_VALUE_MALFORMED)
+        );
+        assert_eq!(
+            m.snapshots.load(Ordering::SeqCst),
+            0,
+            "refused before any read"
+        );
+        let mut confidential = stand_in(0x60);
+        confidential.trust_class = TrustClass::ConfidentialNamespace;
+        let conf = WithView(&st, Some(confidential));
+        assert_eq!(
+            call(&a, &m, &conf, &lb(), &r),
+            Err(nv_stx_errors::md::MD_VALUE_MALFORMED)
+        );
+        // PRESERVE pair
+        let trusted = WithView(&st, Some(stand_in(0x60)));
+        let ans = call(&a, &m, &trusted, &lb(), &r).unwrap();
+        assert_eq!(
+            ans.namespace_authority.trust_class,
+            TrustClass::TrustedInfrastructure
+        );
+    }
+
+    /// C1 both halves: the product path (`NoStandIns`: no test-doubles, no bed source) answers a registered `MD_*`
+    /// refusal before any read and never stand-in values; the sealed fixture path answers the view.
+    #[test]
+    fn c1_the_product_path_refuses_and_the_fixture_path_answers() {
+        let _g = callsite_lock();
+        let r = req(0x45, 7, vec![PolicyGuardKey::NsPolicy { stripe: 0 }], None);
+        let bytes = nv_stx_metadata::lb_adapter::wire::encode_read_policy_state(&r).unwrap();
+        let m = seeded();
+        let product = LbAdapter::new(AdapterPorts {
+            endpoints: Endpoints,
+            assignments: Both,
+            store: &m,
+            guards: NoStandIns,
+            opener: (),
+            clock: (),
+        });
+        let e = run(product.read_policy_state(&lb(), &bytes)).unwrap_err();
+        assert_eq!(e.code(), nv_stx_errors::md::MD_VALUE_MALFORMED);
+        assert!(
+            nv_stx_errors::registry::lookup(e.code()).is_some(),
+            "a registered code"
+        );
+        assert_eq!(m.snapshots.load(Ordering::SeqCst), 0, "no read");
+        // the fixture path over the same store and request answers
+        let fx = fixture();
+        let fixture_path = LbAdapter::new(AdapterPorts {
+            endpoints: &fx,
+            assignments: &fx,
+            store: &m,
+            guards: &fx,
+            opener: (),
+            clock: (),
+        });
+        let ans = nv_stx_metadata::lb_adapter::wire::decode_policy_state_answer(
+            &run(fixture_path.read_policy_state(&lb(), &bytes)).unwrap(),
+            &r,
+        )
+        .unwrap();
+        assert_eq!(
+            ans.namespace_authority,
+            stand_in(0x60).view(PolicyGeneration::new(4).unwrap())
+        );
     }
 }

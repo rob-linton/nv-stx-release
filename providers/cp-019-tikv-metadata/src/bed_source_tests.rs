@@ -141,6 +141,34 @@ fn scope() -> NamespaceScope {
     }
 }
 
+/// A valid SEAM-03 0.25 `namespace_authority` object, every field explicit.
+fn authority_json() -> serde_json::Value {
+    serde_json::json!({
+        "profile_id": NamespaceProfileId::from_bytes([0x60; 16]).unwrap().to_text(),
+        "profile_version": 2,
+        "trust_class": "trusted-infrastructure",
+        "namespace_epoch": 3,
+        "storage_format_version": 1,
+        "authz_selection": "0001",
+        "read_audit": "not-required",
+        "storage_provider_profile_generation": 5,
+    })
+}
+
+/// The stand-in `authority_json` describes, built from the seam's types, not from the parser.
+fn authority() -> NamespaceAuthorityStandIn {
+    NamespaceAuthorityStandIn {
+        profile_id: NamespaceProfileId::from_bytes([0x60; 16]).unwrap(),
+        profile_version: ProfileVersion::new(2).unwrap(),
+        trust_class: TrustClass::TrustedInfrastructure,
+        namespace_epoch: NamespaceEpoch::new(3).unwrap(),
+        storage_format_version: NonZeroU16::new(1).unwrap(),
+        authz_selection: Selection::None,
+        read_audit: ReadAudit::NotRequired,
+        storage_provider_profile_generation: ProviderProfileGeneration::new(5).unwrap(),
+    }
+}
+
 /// A complete, valid file over the ring key files `token` and `seal`.
 fn doc(token: &Path, seal: &Path) -> serde_json::Value {
     serde_json::json!({
@@ -168,6 +196,7 @@ fn doc(token: &Path, seal: &Path) -> serde_json::Value {
             }],
             "owner": PrincipalId::from_bytes([0x5B; 16]).unwrap().to_text(),
             "default_bucket_profile": "none",
+            "namespace_authority": authority_json(),
         }],
         "token_root": [{
             "key_id": 1,
@@ -429,6 +458,227 @@ fn deny_every_field_rule_names_its_key_and_never_a_value() {
     assert!(load(&v).is_err());
     // PRESERVE pair: the base document loads
     assert!(load(&base).is_ok());
+}
+
+/// SEAM-03 0.25 (OD-MD-36; lane nv-stx8's C3, plan-check M1): the namespace authority stand-in loads exactly as written
+/// and is served only for its own scope; every field is required, checked by the wire rules at load, and refused with
+/// its key named, never a value; `confidential-namespace` refuses the file.
+#[test]
+fn the_namespace_authority_stand_in_is_explicit_and_checked_at_load() {
+    let d = Dir::new("authority");
+    let (token, seal) = keys(&d);
+    let base = doc(&token, &seal);
+    // PRESERVE: served for its scope only (INV-MD-02), and the selected-provider and required-audit forms load
+    let src = load(&base).unwrap();
+    assert_eq!(src.namespace_authority(&scope()), Some(authority()));
+    let other = NamespaceScope {
+        tenant: TenantId::from_bytes([0x12; 16]).unwrap(),
+        namespace: scope().namespace,
+    };
+    assert_eq!(src.namespace_authority(&other), None);
+    let provider = format!(
+        "0002{}{}{}",
+        "61".repeat(16),
+        "62".repeat(16),
+        "63".repeat(32)
+    );
+    let mut v = base.clone();
+    v["namespaces"][0]["namespace_authority"]["authz_selection"] = provider.into();
+    v["namespaces"][0]["namespace_authority"]["read_audit"] = "required".into();
+    v["namespaces"][0]["namespace_authority"]["storage_format_version"] = 65_535.into();
+    let got = load(&v).unwrap().namespace_authority(&scope()).unwrap();
+    assert_eq!(got.read_audit, ReadAudit::Required);
+    assert_eq!(got.storage_format_version.get(), 65_535);
+    assert!(matches!(got.authz_selection, Selection::Selected(_)));
+    // DENY: a missing object or field is a load error, never a code default (C3); an unknown key is too
+    for missing in [
+        "profile_id",
+        "profile_version",
+        "trust_class",
+        "namespace_epoch",
+        "storage_format_version",
+        "authz_selection",
+        "read_audit",
+        "storage_provider_profile_generation",
+    ] {
+        let mut v = base.clone();
+        v["namespaces"][0]["namespace_authority"]
+            .as_object_mut()
+            .unwrap()
+            .remove(missing);
+        let e = load(&v).expect_err(missing);
+        assert_eq!(e.rule(), "DEP_CONFIG_UNKNOWN_KEY", "{missing}: {e}");
+    }
+    let mut v = base.clone();
+    v["namespaces"][0]
+        .as_object_mut()
+        .unwrap()
+        .remove("namespace_authority");
+    assert!(
+        load(&v).is_err(),
+        "a namespace without its authority object"
+    );
+    let mut v = base.clone();
+    v["namespaces"][0]["namespace_authority"]["default"] = true.into();
+    assert_eq!(load(&v).unwrap_err().rule(), "DEP_CONFIG_UNKNOWN_KEY");
+    // DENY: each field's rule, named by key, never by value
+    let cases: [(&str, serde_json::Value, &str); 16] = [
+        ("profile_id", 1.into(), "DEP_CONFIG_UNKNOWN_KEY"),
+        (
+            "profile_id",
+            "np_x".into(),
+            "namespace_authority.profile_id",
+        ),
+        (
+            "profile_version",
+            0.into(),
+            "namespace_authority.profile_version",
+        ),
+        (
+            "trust_class",
+            "confidential-namespace".into(),
+            "namespace_authority.trust_class",
+        ),
+        (
+            "trust_class",
+            "untrusted".into(),
+            "namespace_authority.trust_class",
+        ),
+        (
+            "namespace_epoch",
+            0.into(),
+            "namespace_authority.namespace_epoch",
+        ),
+        (
+            "storage_format_version",
+            0.into(),
+            "namespace_authority.storage_format_version",
+        ),
+        (
+            "storage_format_version",
+            65_536.into(),
+            "namespace_authority.storage_format_version",
+        ),
+        (
+            "authz_selection",
+            "".into(),
+            "namespace_authority.authz_selection",
+        ),
+        (
+            "authz_selection",
+            "000100".into(),
+            "namespace_authority.authz_selection",
+        ),
+        (
+            "authz_selection",
+            "0003".into(),
+            "namespace_authority.authz_selection",
+        ),
+        (
+            "authz_selection",
+            "0000".into(),
+            "namespace_authority.authz_selection",
+        ),
+        (
+            "authz_selection",
+            "00A1".into(),
+            "namespace_authority.authz_selection",
+        ),
+        (
+            "read_audit",
+            "unspecified".into(),
+            "namespace_authority.read_audit",
+        ),
+        ("read_audit", 0.into(), "DEP_CONFIG_UNKNOWN_KEY"),
+        (
+            "storage_provider_profile_generation",
+            0.into(),
+            "namespace_authority.storage_provider_profile_generation",
+        ),
+    ];
+    for (key, value, expect) in cases {
+        let mut v = base.clone();
+        v["namespaces"][0]["namespace_authority"][key] = value.clone();
+        let e = load(&v).expect_err(key);
+        if expect == "DEP_CONFIG_UNKNOWN_KEY" {
+            assert_eq!(e.rule(), expect, "{key}={value}: {e}");
+        } else {
+            assert_eq!(e.rule(), "DEP_CONFIG_INVALID", "{key}={value}: {e}");
+            assert!(e.to_string().contains(expect), "{key}={value}: {e}");
+        }
+        // the refused value never reaches the message
+        if let Some(s) = value.as_str().filter(|s| s.len() > 2) {
+            assert!(!e.to_string().contains(s), "{key}: {e}");
+        }
+    }
+    // PRESERVE pair: the base document still loads
+    assert!(load(&base).is_ok());
+}
+
+/// SEAM-03 0.25: the exact fragment shape `examples/bed-seed-credential/seed.rs` writes loads (copied here because the
+/// fragment is built inside the example; keep the two in step).
+#[test]
+fn the_seed_tool_fragment_shape_loads() {
+    let d = Dir::new("seed-shape");
+    let (token, seal) = keys(&d);
+    let principal = PrincipalId::from_bytes([0x5C; 16]).unwrap();
+    let profile = NamespaceProfileId::from_bytes([0x5D; 16]).unwrap();
+    let fragment = |read_audit: &str| {
+        serde_json::json!({
+            "schema": SCHEMA,
+            "trust_domain": "dev-t1",
+            "cluster": cl(),
+            "endpoints": [{
+                "endpoint": EndpointId::from_bytes([0x45; 16]).unwrap().to_text(),
+                "generation": 7,
+                "tenant": tn(),
+                "namespace": ns(),
+            }],
+            "assignments": [{
+                "node": NodeId::from_bytes([0x4C; 16]).unwrap().to_text(),
+                "tenant": tn(),
+                "namespace": ns(),
+            }],
+            "namespaces": [{
+                "tenant": tn(),
+                "namespace": ns(),
+                "tenant_mirror": 1,
+                "principal_mirrors": [{ "principal": principal.to_text(), "generation": 1 }],
+                "owner": principal.to_text(),
+                "default_bucket_profile": "none",
+                "namespace_authority": {
+                    "profile_id": profile.to_text(),
+                    "profile_version": 1,
+                    "trust_class": "trusted-infrastructure",
+                    "namespace_epoch": 1,
+                    "storage_format_version": 1,
+                    "authz_selection": "0001",
+                    "read_audit": read_audit,
+                    "storage_provider_profile_generation": 1,
+                },
+            }],
+            "token_root": [{
+                "key_id": 1,
+                "state": "active",
+                "not_after_ms": u64::MAX,
+                "key_file": token,
+            }],
+            "token_root_active": 1,
+            "s3_credential_seal": [{ "key_id": 1, "key_file": seal }],
+        })
+    };
+    for (text, want) in [
+        ("not-required", ReadAudit::NotRequired),
+        ("required", ReadAudit::Required),
+    ] {
+        let bytes = serde_json::to_vec_pretty(&fragment(text)).unwrap();
+        let src = BedConfigSource::from_json_with(&bytes, &dev_t1(), mapped_uids).unwrap();
+        let a = src.namespace_authority(&scope()).unwrap();
+        assert_eq!(
+            (a.profile_id, a.read_audit, a.authz_selection),
+            (profile, want, Selection::None)
+        );
+    }
 }
 
 #[test]

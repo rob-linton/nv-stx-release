@@ -7,20 +7,26 @@
 //! Since SEAM-03 0.5 also `CredentialAnswer`, `LbVerifiedContext`, `ResolveRead`, `PageWindow`, the `LookupLimits`
 //! request, `LbReadPlan`, `PageSummary`, `LayoutTag` and the `ReleaseState` codes of the `0x81` release row; the
 //! read-plan token payload is [`crate::read_plan`]. Also `ReadPolicyState` and its answer [`PolicyStateAnswer`]: the
-//! guards and the SEAM-02 §3.13 `BucketContext` (SEAM-03 0.7).
+//! guards and the SEAM-02 §3.13 `BucketContext` (SEAM-03 0.7), and since 0.25 the endpoint namespace's
+//! [`NamespaceAuthorityView`].
 
-use nv_stx_types::generation::{EndpointGeneration, LimitsGeneration, PolicyGeneration};
+use nv_stx_types::generation::{
+    EndpointGeneration, LimitsGeneration, NamespaceEpoch, PolicyGeneration, ProfileVersion,
+    ProviderProfileGeneration,
+};
 use nv_stx_types::id::{
-    BucketId, EndpointId, InternalGenerationId, NamespaceId, PrincipalId, ProducerId,
+    BucketId, EndpointId, InternalGenerationId, NamespaceId, NamespaceProfileId, PrincipalId,
+    ProducerId,
 };
 use nv_stx_types::processing::ReleaseState;
+use nv_stx_types::profile::TrustClass;
 use nv_stx_types::{
     BucketContext, ByteRange, CredentialRef, InstanceRef, NamespaceScope, PolicyGuardKey,
-    PolicyGuardSet, PublicVersionSelector, VersionKind, VersionSeq,
+    PolicyGuardSet, ProviderRef, PublicVersionSelector, Selection, VersionKind, VersionSeq,
 };
 use zeroize::{Zeroize, ZeroizeOnDrop};
 
-use core::num::NonZeroU64;
+use core::num::{NonZeroU16, NonZeroU64};
 
 use crate::error::MdCodecError;
 
@@ -662,6 +668,84 @@ impl core::fmt::Debug for BucketPolicyState {
     }
 }
 
+/// Whether the namespace requires read-access audit (SEAM-03 0.25 §3.16 field 8; SEAM-05 R3/R7). The policy's owner
+/// is SEAM-18 OD-TEL-05. There is deliberately no "unspecified" variant: wire 0 is refused, never "not required".
+#[derive(Clone, Copy, Debug, Eq, PartialEq, Hash)]
+pub enum ReadAudit {
+    /// Wire 1, `READ_AUDIT_NOT_REQUIRED`.
+    NotRequired,
+    /// Wire 2, `READ_AUDIT_REQUIRED`.
+    Required,
+}
+
+impl ReadAudit {
+    /// The wire code (`md-lb-adapter.v1.proto` enum `ReadAudit`).
+    pub const fn code(self) -> i32 {
+        match self {
+            Self::NotRequired => 1,
+            Self::Required => 2,
+        }
+    }
+
+    /// The value of a wire code.
+    ///
+    /// # Errors
+    /// A `ShapeReject` for 0 (`READ_AUDIT_UNSPECIFIED`) and every unlisted code.
+    pub fn from_code(c: i32) -> Result<Self, ShapeReject> {
+        // SEAM-03 INV-MD-38 OD-MD-36: 0 is unspecified and fails closed, never "not required"; unlisted codes are refused
+        match c {
+            1 => Ok(Self::NotRequired),
+            2 => Ok(Self::Required),
+            _ => Err(ShapeReject::shape(
+                "ReadPolicyState",
+                "read_audit unspecified or unknown",
+            )),
+        }
+    }
+}
+
+/// The endpoint namespace's authority facts (SEAM-03 0.25 §3.16 "Namespace authority view", OD-MD-36): what
+/// nv-stx-lb copies into every SEAM-08 `EnvelopeScope` and its `RequestContext`, plus the SEAM-14 evaluator selection
+/// and the read-audit requirement. Every field is non-optional and every generation non-zero by type; the one rule the
+/// types cannot hold is the trust class, which [`check_shape`](Self::check_shape) applies.
+#[derive(Clone, Debug, Eq, PartialEq)]
+pub struct NamespaceAuthorityView {
+    /// SEAM-02 `NamespaceProfileId` (0x000D).
+    pub profile_id: NamespaceProfileId,
+    pub profile_version: ProfileVersion,
+    /// Only `TrustedInfrastructure` is answered (SEAM-02 INV-DM-11).
+    pub trust_class: TrustClass,
+    /// NsPolicy stripe 0 at the read timestamp; equals every `NsPolicy` stripe answered `Present`.
+    pub policy_generation: PolicyGeneration,
+    /// SEAM-06 §3.17 NamespaceFence `0x0F`'s epoch.
+    pub namespace_epoch: NamespaceEpoch,
+    /// 1..=65535 (SEAM-08 `EnvelopeScope.storage_format_version`).
+    pub storage_format_version: NonZeroU16,
+    /// SEAM-14 §3.11.1 rule 8's input; on the wire exactly its DM-CBE bytes (2 or 66).
+    pub authz_selection: Selection<ProviderRef>,
+    pub read_audit: ReadAudit,
+    /// The namespace's ProviderProfile `0x09` generation for `ServiceRole::Storage` (role fixed by definition).
+    pub storage_provider_profile_generation: ProviderProfileGeneration,
+}
+
+impl NamespaceAuthorityView {
+    /// The rule the types do not hold: a baseline broker answers only `TrustedInfrastructure`.
+    ///
+    /// # Errors
+    /// A `ShapeReject` for `ConfidentialNamespace`.
+    pub fn check_shape(&self) -> Result<(), ShapeReject> {
+        // SEAM-03 INV-MD-34 OD-MD-36: a baseline broker rejects ConfidentialNamespace as an unsupported required
+        // profile (MVP §4 L333; SEAM-02 INV-DM-11), so no answer ever carries it
+        if self.trust_class != TrustClass::TrustedInfrastructure {
+            return Err(ShapeReject::shape(
+                "ReadPolicyState",
+                "trust_class is not trusted-infrastructure",
+            ));
+        }
+        Ok(())
+    }
+}
+
 /// The answer to `ReadPolicyState` (§3.16, SEAM-03 0.7), all values at one read timestamp: every requested key
 /// exactly once with what the read found, the named bucket's SEAM-02 §3.13 `BucketContext` (no provider settings,
 /// key authority or envelope ever reaches the LB), and since 0.16 (D13) that bucket's policy content.
@@ -679,6 +763,8 @@ pub struct PolicyStateAnswer {
     /// The tenant root principal of the endpoint's namespace at the read timestamp (0.18; XO OD-AUZ-30 ruling).
     /// `None`: no value is held, and nv-stx-lb denies every namespace-scope action. Fenced by `TenantMirror(ns)`.
     pub namespace_owner: Option<PrincipalId>,
+    /// The endpoint namespace's authority view (0.25), required in every answer (wire field 6).
+    pub namespace_authority: NamespaceAuthorityView,
 }
 
 impl PolicyStateAnswer {
@@ -725,7 +811,30 @@ impl PolicyStateAnswer {
                 "an absent guard of a kind that exists by construction",
             ));
         }
+        self.check_namespace_authority()?;
         self.check_bucket_policy()
+    }
+
+    /// The 0.25 view rules (§3.16 "Namespace authority view"): the view passes its own shape check, and every answered
+    /// `NsPolicy` stripe, whichever stripe it is, carries the view's `policy_generation`.
+    fn check_namespace_authority(&self) -> Result<(), ShapeReject> {
+        let view = &self.namespace_authority;
+        view.check_shape()?;
+        // SEAM-03 INV-MD-16 OD-MD-36: all S stripes of a scope take one generation in one transaction (§3.8), so one
+        // snapshot cannot disagree; a mismatch is malformed state and fails closed, never "the newer of the two"
+        let disagrees = self.guards.iter().any(|(k, r)| match (k, r) {
+            (PolicyGuardKey::NsPolicy { .. }, GuardRead::Present(g)) => {
+                g.get() != view.policy_generation.get()
+            }
+            _ => false,
+        });
+        if disagrees {
+            return Err(ShapeReject::shape(
+                "ReadPolicyState",
+                "an NsPolicy stripe differs from the view's policy_generation",
+            ));
+        }
+        Ok(())
     }
 
     /// The D13 rules (§3.16, 0.16; owner ruling C5): policy content travels exactly with an answered (owned) bucket,
