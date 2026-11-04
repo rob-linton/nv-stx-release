@@ -1413,3 +1413,32 @@ fn ct_md_66_a_snapshot_held_past_its_deadline_reads_nothing() {
     assert!(held.scope().deadline() <= Deadline::after(Instant::now(), MAX_SNAPSHOT_HOLD));
     assert!(held.read_ts().hold_until <= Deadline::after(Instant::now(), MAX_SNAPSHOT_HOLD));
 }
+
+#[test]
+fn ct_md_66_a_forged_read_ts_never_holds_past_max_snapshot_hold() {
+    let mem = Mem::default();
+    let s = scope(0x2A, ScopePurpose::ObjectIo).unwrap();
+    publish(&mem, &s, id(0x41), 0x51).unwrap();
+    // a request whose own deadline (1 h) would not bound the snapshot, so only the hold clamp can
+    let mut long = s.clone();
+    long.deadline = Deadline::after(Instant::now(), Duration::from_secs(3_600));
+    // PRESERVE (paired control): a live ReadTs from a real snapshot pins, held no longer than its own bound
+    let live = block_on(mem.read_snapshot(&long, None)).unwrap().read_ts();
+    let pinned = block_on(mem.read_snapshot(&long, Some(live))).unwrap();
+    assert_eq!(pinned.read_ts().store_version(), live.store_version());
+    assert!(pinned.scope().deadline() <= live.hold_until);
+    // DENY: a ReadTs carrying a far-future hold (as a rogue ReadSnapshot impl could mint; built here in-crate) is
+    // still clamped to MAX_SNAPSHOT_HOLD from this open, never held for its own 10 days
+    let mut forged = live;
+    forged.hold_until = Deadline::after(Instant::now(), Duration::from_secs(10 * 86_400));
+    let opened_before = Instant::now();
+    let snap = block_on(mem.read_snapshot(&long, Some(forged))).unwrap();
+    let bound = Deadline::after(Instant::now(), MAX_SNAPSHOT_HOLD);
+    assert!(
+        snap.scope().deadline() <= bound,
+        "a forged hold outlived MAX_SNAPSHOT_HOLD"
+    );
+    assert!(snap.scope().deadline() >= Deadline::after(opened_before, MAX_SNAPSHOT_HOLD));
+    // and the ReadTs it mints in turn carries the clamped bound, not the forged one
+    assert!(snap.read_ts().hold_until <= bound);
+}

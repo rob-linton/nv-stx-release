@@ -1209,9 +1209,13 @@ pub const MAX_SNAPSHOT_HOLD: core::time::Duration = core::time::Duration::from_s
 /// Who mints (§3.7b): exactly the `ReadSnapshot` implementors, which must report the store timestamp they opened
 /// at: the store (CP-019, from the TSO) and test doubles, in this crate or another (object-io's). They implement the
 /// hidden `ReadSnapshot::snapshot_version`, and the provided `read_ts` builds the `ReadTs` from it. Request code that
-/// does not implement the trait has no way from a `u64` to a `ReadTs`. A `ReadSnapshot` impl in request code written
-/// only to mint one is a review finding until SEAM-01 confines `impl ReadSnapshot` to providers and test code (a
-/// sealed-call-site row, SEAM-01's to add).
+/// does not implement the trait has no way from a `u64` to a `ReadTs`.
+///
+/// Rule (§3.7b): implementors of `ReadSnapshot` are CP-019's `src`, nv-stx-metadata, and test code (`tests/`,
+/// `benches/`, `examples/` and `#[cfg(test)]`) only. A SEAM-01 check-layers call-site rule refusing
+/// `impl … ReadSnapshot for` and a `snapshot_version` definition or call elsewhere follows (a SEAM-01 follow-up); until
+/// then an impl elsewhere is a review finding. Even a forged `ReadTs` cannot extend a hold: [`snapshot_scope`] clamps a
+/// pinned one to [`MAX_SNAPSHOT_HOLD`] from the open.
 ///
 /// Request code cannot build one from a number:
 ///
@@ -1285,9 +1289,9 @@ impl ReadTs {
 }
 
 /// §3.7b: the checks every [`MetadataAuthority::read_snapshot`] makes before it asks the store for anything, and the
-/// scope the snapshot keeps: `scope` with its deadline narrowed to the hold bound (now + [`MAX_SNAPSHOT_HOLD`], or the
-/// bound `at` carries). [`snapshot_key`] rechecks that deadline on every read, and [`ReadSnapshot::read_ts`] passes it
-/// on to a pinned snapshot.
+/// scope the snapshot keeps: `scope` with its deadline narrowed to the hold bound, the earliest of the scope's deadline,
+/// now + [`MAX_SNAPSHOT_HOLD`] and (when pinned) the bound `at` carries. [`snapshot_key`] rechecks that deadline on
+/// every read, and [`ReadSnapshot::read_ts`] passes it on to a pinned snapshot.
 ///
 /// # Errors
 /// `MD_SCOPE_VIOLATION` for a scope whose purpose is not `ObjectIo`, `MD_DEADLINE` past the scope's deadline,
@@ -1305,12 +1309,15 @@ pub fn snapshot_scope(
         return Err(NvStxError::builder(md::MD_DEADLINE).build());
     }
     // SEAM-03 INV-MD-62 OD-MD-35: a pinned timestamp is held no longer than the snapshot that read at it could be
+    let open_bound = Deadline::after(now, MAX_SNAPSHOT_HOLD);
     let hold = match at {
         Some(t) if t.hold_until.expired(now) => {
             return Err(NvStxError::builder(md::MD_SNAPSHOT_TOO_OLD).build());
         }
-        Some(t) => t.hold_until,
-        None => Deadline::after(now, MAX_SNAPSHOT_HOLD),
+        // SEAM-03 INV-MD-62 OD-MD-35: also clamped to MAX_SNAPSHOT_HOLD from this open, so no ReadTs (one a rogue
+        // ReadSnapshot impl minted included) holds a snapshot longer
+        Some(t) => t.hold_until.earliest(open_bound),
+        None => open_bound,
     };
     let mut kept = scope.clone();
     kept.deadline = scope.deadline.earliest(hold);
@@ -1434,7 +1441,9 @@ pub trait ReadSnapshot: Send {
     fn scope(&self) -> &MetadataScope;
 
     /// For implementors only: the store timestamp this snapshot reads at, from which [`ReadSnapshot::read_ts`] mints
-    /// the opaque [`ReadTs`]. Never a caller's way to a `ReadTs` from a number.
+    /// the opaque [`ReadTs`]. Never a caller's way to a `ReadTs` from a number. Implementors are CP-019's `src`,
+    /// nv-stx-metadata and test code (`tests/`, `benches/`, `examples/`, `#[cfg(test)]`) only; a SEAM-01 follow-up
+    /// check-layers rule refuses an `impl … ReadSnapshot for` and a `snapshot_version` definition or call elsewhere.
     #[doc(hidden)]
     fn snapshot_version(&self) -> core::num::NonZeroU64;
 
