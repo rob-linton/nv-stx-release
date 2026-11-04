@@ -1017,7 +1017,12 @@ pub fn plan_with(root: &Path, select: &[String], apply_pending: bool) -> Result<
                     .find(|vc| vc.file == path && Some(&vc.name) == h.name.as_ref())
                     .map(|vc| vc.seam.clone()),
                 "seam-version-const" => h.seam.clone().or_else(|| owners.owner(&view, &path)),
-                "schema-header" => crate::schemas::header(&path, &text).map(|(s, _)| s),
+                // the .nvx expect files' fixture form names its seam in the line (`seam` group); a schema's
+                // header names it in `x-nv-stx-seam`
+                "schema-header" => h
+                    .seam
+                    .clone()
+                    .or_else(|| crate::schemas::header(&path, &text).map(|(s, _)| s)),
                 _ => None,
             };
             let Some(seam) = seam else {
@@ -1696,16 +1701,10 @@ pub const VERSION_LITERAL_ALLOW: &[(&str, &str)] = &[
 ];
 
 /// Not scanned by the version-literal check, listed so the exclusion is visible: `(path glob, reason)`.
-pub const VERSION_LITERAL_NOT_SCANNED: &[(&str, &str)] = &[
-    (
-        "schemas/formats/fixtures/artifact/*.expect.json",
-        "SEAM-19 follow-up (A2 (ii)): .nvx fixture data compared in Rust with nv_stx_package::SEAM_VERSION (no literal in code); to carry the fixture-set version",
-    ),
-    (
-        "tools/fixture-ref/nvx.py",
-        "SEAM-19 follow-up (A2 (ii)): the generator of those fixtures (line 16), Python",
-    ),
-];
+pub const VERSION_LITERAL_NOT_SCANNED: &[(&str, &str)] = &[(
+    "schemas/formats/fixtures/artifact/*.expect.json",
+    "fixture data, not code: each file's seam_version is a derived region (seam-derived.toml fixture form, SEAM-01 0.61) and tools/fixture-ref/nvx.py writes the catalogue's value",
+)];
 
 /// One literal site: `(1-based line, message)`.
 pub type LiteralSite = (usize, String);
@@ -3293,11 +3292,46 @@ mod tests {
         let num = Regex::new(r"\d+\.\d+|\bv\d+\b|\b\d+\b").unwrap();
         let mut corpus = 0;
         let mut headers = 0;
+        let mut fixtures = 0;
         for p in walk(&root.join("schemas")) {
             let path = rel(&root, &p);
             let Ok(text) = read(&p) else { continue };
             let hits = spec.hits(&path, &text);
             for (i, l) in text.lines().enumerate() {
+                // the .nvx expect files' fixture form: only the seam_version value is derived (token level), located
+                // here with str::find, independently of the spec's regex; the rest of the line stays in the corpus.
+                // The same text anywhere else (a comment quoting the form) takes the wire checks below: no hit.
+                let blanked;
+                let in_dir = path.starts_with(&format!("{NVX_FIXTURES}/"));
+                let l = match nvx_seam_version_span(l).filter(|_| in_dir) {
+                    Some((a, b)) => {
+                        let on: Vec<&Hit> = hits.iter().filter(|h| h.line == i).collect();
+                        assert_eq!(on.len(), 1, "{path}:{}: one derived value: {on:?}", i + 1);
+                        assert_eq!(
+                            (on[0].start, on[0].end, on[0].group.as_str()),
+                            (a, b, "version"),
+                            "{path}:{}: the derived span is the seam_version value",
+                            i + 1
+                        );
+                        fixtures += 1;
+                        blanked = format!("{}X{}", &l[..a], &l[b..]);
+                        corpus += 1;
+                        for e in spec
+                            .entries
+                            .iter()
+                            .filter(|e| e.kind != "catalogue" && e.kind != "changelog-block")
+                        {
+                            assert!(
+                                !e.line.as_ref().is_some_and(|r| r.is_match(&blanked)),
+                                "{path}:{}: {} regex matches the fixture line beyond seam_version: {blanked}",
+                                i + 1,
+                                e.kind
+                            );
+                        }
+                        continue;
+                    }
+                    None => l,
+                };
                 let is_header = l.contains("x-nv-stx-seam-version");
                 // the catalogue's own `version =` lines are the seam versions (kind catalogue), not wire versions
                 let wire = path == "schemas/rpc/features.toml"
@@ -3336,6 +3370,114 @@ mod tests {
             headers >= 69,
             "positive control: the schema headers are derived ({headers})"
         );
+        // positive control for the fixture form: every SEAM-19 expect file, counted by listing the directory
+        let want = std::fs::read_dir(root.join(NVX_FIXTURES))
+            .unwrap()
+            .filter_map(|e| e.ok()?.file_name().into_string().ok())
+            .filter(|n| n.ends_with(".expect.json") && n != "policies.expect.json")
+            .count();
+        assert!(want > 100, "the .nvx fixture set is missing ({want})");
+        assert_eq!(
+            fixtures, want,
+            "every .nvx expect file's seam_version is derived"
+        );
+    }
+
+    /// The SEAM-19 `.nvx` expect files (seam-derived.toml's fixture form).
+    const NVX_FIXTURES: &str = "schemas/formats/fixtures/artifact";
+
+    /// The byte span of the `seam_version` value on a fixture-form line (`"seam":"SEAM-NN","seam_version":"X.Y"`),
+    /// found with `str::find` (an oracle independent of the spec's regex).
+    fn nvx_seam_version_span(l: &str) -> Option<(usize, usize)> {
+        const SEAM: &str = "\"seam\":\"SEAM-";
+        const KEY: &str = "\",\"seam_version\":\"";
+        let a = l.find(SEAM)? + SEAM.len();
+        let k = l[a..].find(KEY)?;
+        if k != 2 {
+            return None;
+        }
+        let start = a + k + KEY.len();
+        let len = l[start..].find('"')?;
+        Some((start, start + len))
+    }
+
+    /// CT-WS-69, the fixture form (SEAM-01 0.61): a hand bump of an expect file's seam_version is a derived edit and
+    /// drift; a new expect file at the stamped version and a regenerated one (other content, same version) are not;
+    /// only the seam_version value of a fixture-form line under the fixture directory is derived.
+    #[test]
+    fn ct_ws_69_nvx_fixture_form() {
+        let spec = spec();
+        let x = format!("{NVX_FIXTURES}/x.expect.json");
+        let line = |runs: &str, v: &str| {
+            format!(
+                "{{\"description\":\"d\",\"runs\":[{runs}],\"schema\":\"nv-stx.fixture.nvx-expect.v1\",\"seam\":\"SEAM-07\",\"seam_version\":\"{v}\",\"unidata_version\":\"15.1.0\"}}\n"
+            )
+        };
+        // hits: exactly the value, at the span str::find gives; the other version-looking tokens never
+        let l = line("{\"step\":5}", "0.10");
+        let h = spec.hits(&x, &l);
+        assert_eq!(h.len(), 1, "{h:?}");
+        assert_eq!(
+            (h[0].start, h[0].end, h[0].seam.as_deref()),
+            (
+                nvx_seam_version_span(&l).unwrap().0,
+                nvx_seam_version_span(&l).unwrap().1,
+                Some("SEAM-07")
+            )
+        );
+        for (p, t, why) in [
+            (
+                x.as_str(),
+                "{\"format_version\":\"1.2\",\"seam\":\"SEAM-07\",\"schema_version\":\"1.3\"}\n",
+                "another version key",
+            ),
+            (
+                "schemas/formats/fixtures/other/x.expect.json",
+                l.as_str(),
+                "outside the fixture directory",
+            ),
+            (
+                x.as_str(),
+                "{\"a\":1}\n{\"seam\":\"SEAM-07\",\"seam_version\":\"0.10\"}\n",
+                "beyond line 1",
+            ),
+        ] {
+            assert!(
+                spec.hits(p, t).is_empty(),
+                "DENY ({why}): {:?}",
+                spec.hits(p, t)
+            );
+        }
+        // derived_edits: DENY the hand bump, PRESERVE a new file at the base version and a regenerated file
+        let s = synth("ct-ws-69-nvx");
+        s.w(&x, &line("{\"step\":5}", "0.10"));
+        let base = snapshot(&s);
+        let mut head = base.clone();
+        head.insert(x.clone(), line("{\"step\":5}", "0.11"));
+        let e = derived_edits(&spec, &base, &head);
+        assert!(
+            e.iter().any(|e| e.path == x && e.kind == "schema-header"),
+            "DENY the hand bump: {e:?}"
+        );
+        let mut head = base.clone();
+        head.insert(x.clone(), line("{\"step\":6}", "0.10"));
+        head.insert(
+            format!("{NVX_FIXTURES}/y.expect.json"),
+            line("{\"step\":7}", "0.10"),
+        );
+        let e = derived_edits(&spec, &base, &head);
+        assert!(e.is_empty(), "PRESERVE: {e:?}");
+        // the stamp: a committed hand bump is drift (seam-stamp --check), the stamped version is written back
+        let p = plan_with(&s.0, &[], false).unwrap();
+        assert!(!p.drift.iter().any(|d| d.contains(&x)), "{:?}", p.drift);
+        s.w(&x, &line("{\"step\":5}", "0.11"));
+        let p = plan_with(&s.0, &[], false).unwrap();
+        assert!(
+            p.drift.iter().any(|d| d.contains(&x)),
+            "DENY: a hand-bumped seam_version is drift: {:?}",
+            p.drift
+        );
+        assert_eq!(p.changes[&x], line("{\"step\":5}", "0.10"));
     }
 
     /// CT-WS-69 (A3): DENY a Version-row bump, a schema-header bump, a SEAM_VERSION bump and a hand-edited block row;
@@ -3773,6 +3915,21 @@ mod tests {
             assert!(
                 p.changes.keys().any(|k| k.starts_with(&format!("{dir}/"))),
                 "codegen-hash of {name}"
+            );
+        }
+        // the fixture form: every SEAM-19 .nvx expect file carries the stamped SEAM-19 version after the stamp
+        let want = format!("\"seam_version\":\"{}\"", p.stamped["SEAM-19"]);
+        let expects: Vec<String> = std::fs::read_dir(root.join(NVX_FIXTURES))
+            .unwrap()
+            .filter_map(|e| e.ok()?.file_name().into_string().ok())
+            .filter(|n| n.ends_with(".expect.json") && n != "policies.expect.json")
+            .map(|n| format!("{NVX_FIXTURES}/{n}"))
+            .collect();
+        assert!(expects.len() > 100, "the .nvx fixture set is missing");
+        for k in &expects {
+            assert!(
+                p.changes.get(k).is_some_and(|t| t.contains(&want)),
+                "{k}: not stamped to {want}"
             );
         }
         apply(&s.0, &p).unwrap();
