@@ -108,14 +108,19 @@ fn ct_ext_86_the_provider_header_includes_by_name_only() {
     // provider author can copy schemas/ffi/ elsewhere. The paired positive is the layout test above: it compiles this
     // header with native/include on the include path, so a by-name include that the build cannot resolve fails there.
     let names = quoted_includes(HEADER);
+    // the scanner must see the shared header's include at all (by name or by path), or the path check is vacuous
     assert!(
-        names.contains(&"nvstx_common.h"),
+        names.iter().any(|n| n.ends_with("nvstx_common.h")),
         "NO DATA: no quoted include of nvstx_common.h found in the header (found {names:?})"
     );
     let with_path: Vec<&str> = names.iter().copied().filter(|n| n.contains('/')).collect();
     assert!(
         with_path.is_empty(),
         "the provider header includes {with_path:?} by path; include by name and let the build supply the directory"
+    );
+    assert!(
+        names.contains(&"nvstx_common.h"),
+        "the provider header does not include nvstx_common.h by its exact name (found {names:?})"
     );
     // the scanner itself: a relative include is seen, and spacing after '#' does not hide it
     assert_eq!(
