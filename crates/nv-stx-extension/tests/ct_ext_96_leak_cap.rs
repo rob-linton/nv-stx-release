@@ -17,6 +17,8 @@ use nv_stx_extension::providers::cabi::{
 const XOR: &str = "nv-stx.test.xor.v1";
 /// Another family the loader can receive, never fail-stopped in this binary.
 const AES: &str = "nv-stx.test.aes-gcm.v1";
+/// The second runnable fixture family (`cabi_fixture_second`), never fail-stopped in this binary.
+const SECOND: &str = "nv-stx.test.null.v1";
 const T: Duration = Duration::from_secs(2);
 
 /// `<target>/<profile>/examples/lib<name>.so`, checked against cargo's dep-info beside it (the rule of
@@ -50,8 +52,13 @@ fn fixture(name: &str) -> PathBuf {
 
 /// A fresh copy of the xor fixture and its digest.
 fn copy(i: u64) -> (PathBuf, [u8; 32]) {
+    copy_of("cabi_fixture", i)
+}
+
+/// A fresh copy of the fixture `name` and its digest.
+fn copy_of(name: &str, i: u64) -> (PathBuf, [u8; 32]) {
     let dst = std::env::temp_dir().join(format!("ct-ext-96-cap-{}-{i}.so", std::process::id()));
-    std::fs::copy(fixture("cabi_fixture"), &dst).unwrap();
+    std::fs::copy(fixture(name), &dst).unwrap();
     let digest = nv_stx_package::sha256(&std::fs::read(&dst).unwrap());
     (dst, digest)
 }
@@ -59,12 +66,11 @@ fn copy(i: u64) -> (PathBuf, [u8; 32]) {
 /// DENY: after `LEAK_CAP_BATCHES` fail-stops of one family, the next load of that family is refused with `LeakCap`
 /// before anything is read or loaded (a wrong admitted digest is still `LeakCap`, not `DigestMismatch`), the tally
 /// reports the leaked batches and bytes, and a module of the family loaded before the cap is refused its next batch too
-/// (the batch returned untouched). The cap is per family: a load naming another family is not refused by it. PRESERVE:
-/// every load below the cap succeeds and its module answers a batch before it is made to fail-stop; the tally grows by
-/// exactly one batch per fail-stop, so the cap trips on the count it claims.
-///
-/// Limit: the batch path's check reads the same per-family tally, but this crate has one runnable fixture family
-/// (xor), so no module of a second family runs a batch after the cap here.
+/// (the batch returned untouched). The cap is per family, on both paths (PRESERVE): a load naming another family is not
+/// refused by it, a module of the second runnable family loaded before the cap still runs a batch after it, and a fresh
+/// load of that family still succeeds and answers. PRESERVE: every load below the cap succeeds and its module answers a
+/// batch before it is made to fail-stop; the tally grows by exactly one batch per fail-stop, so the cap trips on the
+/// count it claims. The byte count and the byte half of the cap are `ct_ext_96_leak_bytes.rs`.
 #[test]
 fn ct_ext_96_the_leak_cap_disables_a_family_that_keeps_fail_stopping() {
     assert_eq!(
@@ -85,6 +91,12 @@ fn ct_ext_96_the_leak_cap_disables_a_family_that_keeps_fail_stopping() {
         "PRESERVE: the keeper answers below the cap"
     );
     paths.push(kp);
+    // a module of the second runnable family, loaded before the cap
+    let (sp, sd) = copy_of("cabi_fixture_second", 3000);
+    let mut second =
+        CAbiModule::load(&File::open(&sp).unwrap(), &sd, SECOND, b"").expect("second family");
+    assert_eq!(second.run_batch_lent(small(), T).map(|r| r.1).ok(), Some(0));
+    paths.push(sp);
     for i in 0..LEAK_CAP_BATCHES {
         let (path, digest) = copy(i);
         let mut m = CAbiModule::load(&File::open(&path).unwrap(), &digest, XOR, b"")
@@ -108,6 +120,8 @@ fn ct_ext_96_the_leak_cap_disables_a_family_that_keeps_fail_stopping() {
         assert!(e.returned.is_none());
         let (batches, bytes) = leaked(XOR);
         assert_eq!(batches, i + 1, "one leaked batch per fail-stop");
+        // a lower bound only (the descriptor arrays alone exceed it); the byte count is held exactly in
+        // ct_ext_96_leak_bytes.rs
         assert!(
             bytes >= 128 * (i + 1),
             "the tally counts the lent bytes: {bytes}"
@@ -135,6 +149,20 @@ fn ct_ext_96_the_leak_cap_disables_a_family_that_keeps_fail_stopping() {
     );
     assert_eq!(leaked(AES), (0, 0));
     paths.push(op);
+    // PRESERVE, the batch path: the second family's module loaded before the cap still runs, and a fresh load of that
+    // family succeeds and answers
+    assert_eq!(
+        second.run_batch_lent(small(), T).map(|r| r.1).ok(),
+        Some(0),
+        "the cap of one family stops no batch of another"
+    );
+    let (sp2, sd2) = copy_of("cabi_fixture_second", 3001);
+    let mut fresh = CAbiModule::load(&File::open(&sp2).unwrap(), &sd2, SECOND, b"")
+        .unwrap_or_else(|e| panic!("another family loads after the cap: {e:?}"));
+    assert_eq!(fresh.run_batch_lent(small(), T).map(|r| r.1).ok(), Some(0));
+    assert_eq!(leaked(SECOND), (0, 0));
+    drop((second, fresh));
+    paths.push(sp2);
     // DENY: the cap disables the family's already-loaded modules too; the keeper's batch comes back untouched
     let b = small();
     let addr = b.outputs[0].as_ptr() as usize;

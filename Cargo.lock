@@ -2274,6 +2274,7 @@ version = "0.1.0"
 dependencies = [
  "libc",
  "nv-stx-alloc-count",
+ "nv-stx-errors",
  "nv-stx-extension-api",
  "nv-stx-package",
  "nv-stx-plugin-sdk",

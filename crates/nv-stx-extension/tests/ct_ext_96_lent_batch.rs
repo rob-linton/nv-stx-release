@@ -240,3 +240,76 @@ fn ct_ext_96_a_fail_stop_leaks_the_lent_batch() {
     drop(m);
     let _ = std::fs::remove_file(&path);
 }
+
+/// The provider's own report of the buffers it was handed, from the fixture's `ADDR` op: (input, output) addresses.
+fn reported(out: &[u8]) -> (usize, usize) {
+    let word = |b: &[u8]| usize::try_from(u64::from_le_bytes(b.try_into().unwrap())).unwrap();
+    (word(&out[..8]), word(&out[8..16]))
+}
+
+/// CT-EXT-96, "in place" by an independent oracle: the provider itself reports the addresses of the input and output
+/// it was handed (the fixture's `ADDR` op), and for a lent batch they are exactly the caller's own buffers, on two
+/// successive batches, so no staging, not even module-owned staging reused across batches, sits between them. The
+/// caller getting its allocations back and the zero-allocation count cannot show that on their own. Positive control:
+/// through the copying `run_batch`, the provider reports addresses other than the caller's slices, so the oracle can
+/// tell a copy from a loan.
+#[test]
+fn ct_ext_96_the_provider_works_on_the_callers_own_buffers() {
+    let (mut m, path) = module();
+    for round in 0..2 {
+        let b = batch(b"ADDR", 16);
+        let before = ptrs(&b);
+        let (b, n) = m.run_batch_lent(b, T).expect("lent ADDR batch");
+        assert_eq!(n, 16);
+        assert_eq!(
+            reported(&b.outputs[0]),
+            before,
+            "round {round}: the provider was handed the caller's own buffers"
+        );
+    }
+    // control: a copy shows other addresses
+    let input: &[u8] = b"ADDR";
+    let mut out = vec![0u8; 16];
+    let caller = (input.as_ptr() as usize, out.as_ptr() as usize);
+    assert_eq!(m.run_batch(&[input], &mut [&mut out], T), Ok(16));
+    let (seen_in, seen_out) = reported(&out);
+    assert!(
+        seen_in != caller.0 && seen_out != caller.1,
+        "control: the copying path must hand the provider staged buffers, not the caller's slices"
+    );
+    drop(m);
+    let _ = std::fs::remove_file(&path);
+}
+
+/// CT-EXT-96, Debug never prints the payload (SEAM-18 INV-TEL-07): a batch of 2 × 1 MiB inputs and outputs, and a
+/// `LentError` carrying it, format in well under 256 bytes (DENY: no buffer contents), and the format still names the
+/// buffer counts and byte totals (PRESERVE). The CT-EXT-46 harness formats a `LentError` with `{:?}`; before this rule
+/// a 1 MiB × 256 batch printed about 512 MiB of decimal text.
+#[test]
+fn ct_ext_96_debug_never_prints_the_payload() {
+    let mib = 1024 * 1024;
+    let b = LentBatch {
+        inputs: vec![vec![0xA7u8; mib].into_boxed_slice(); 2],
+        outputs: vec![vec![0xA7u8; mib].into_boxed_slice(); 2],
+    };
+    let plain = format!("{b:?}");
+    let pretty = format!("{b:#?}");
+    let e = nv_stx_extension::providers::cabi::LentError {
+        error: CAbiError::FailStopped,
+        returned: Some(b),
+    };
+    let err = format!("{e:?}");
+    for (what, s) in [("plain", &plain), ("pretty", &pretty), ("error", &err)] {
+        assert!(s.len() < 256, "{what}: {} bytes: {s}", s.len());
+        assert!(
+            !s.contains("167"),
+            "{what}: a payload byte (0xA7) is printed: {s}"
+        );
+        assert!(
+            s.contains("inputs: 2 buffers / 2097152 bytes")
+                && s.contains("outputs: 2 buffers / 2097152 bytes"),
+            "{what}: the counts and byte totals are missing: {s}"
+        );
+    }
+    assert!(err.contains("FailStopped"), "{err}");
+}

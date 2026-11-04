@@ -4,6 +4,8 @@
 //! fail-stop, CT-EXT-94), and one starting `HANG` is accepted with its completion never produced (the host must cancel,
 //! wait, then fail-stop without freeing what the provider may hold). One starting `OVERLEN` completes claiming one byte
 //! more than its outputs hold (the host must refuse the count and leave the caller's outputs untouched, CT-EXT-93).
+//! One starting `ADDR` writes the addresses of the first input and output it was handed (u64 little-endian, 16 bytes)
+//! into that output, so CT-EXT-96 can check that the provider worked on the caller's own buffers, not on a copy.
 // the PANIC op panics on purpose, to prove the shim's catch_unwind
 #![allow(clippy::panic)]
 // the export_provider! expansion (#[unsafe(no_mangle)] and one unsafe block); test tooling, outside every artifact
@@ -47,6 +49,20 @@ impl CAbiProvider for Xor {
             return Ok(Submitted::Completed {
                 status: abi::NVSTX_OK,
                 out_len: u32::try_from(held + 1).unwrap_or(u32::MAX),
+            });
+        }
+        if input.starts_with(b"ADDR") {
+            // the addresses the provider was handed, so a test can compare them with the caller's own buffers
+            if output.len() < 16 {
+                return Err(abi::NVSTX_E_LIMIT_EXCEEDED);
+            }
+            let in_addr = input.as_ptr() as u64;
+            let out_addr = output.as_ptr() as u64;
+            output[..8].copy_from_slice(&in_addr.to_le_bytes());
+            output[8..16].copy_from_slice(&out_addr.to_le_bytes());
+            return Ok(Submitted::Completed {
+                status: abi::NVSTX_OK,
+                out_len: 16,
             });
         }
         if output.len() < input.len() {
