@@ -208,6 +208,13 @@ pub(crate) fn check(
     if !own.members.is_empty() {
         return Err(AccountError::new("account_extra_member", AGENT_ACCOUNT).gid(own.gid));
     }
+    // a second group entry with the agent group's gid would let its members hold that gid too
+    if group
+        .iter()
+        .any(|e| e.gid == own.gid && e.name != AGENT_ACCOUNT)
+    {
+        return Err(AccountError::new("account_gid_shared", AGENT_ACCOUNT).gid(own.gid));
+    }
     if let Some(other) = passwd
         .iter()
         .find(|e| e.gid == own.gid && e.name != AGENT_ACCOUNT)

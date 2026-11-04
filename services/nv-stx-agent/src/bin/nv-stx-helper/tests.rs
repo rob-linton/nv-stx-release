@@ -800,7 +800,25 @@ fn ct_dep_80_u10_each_account_check_refuses() {
     let uid1000 = AGENT_PW.replace(":990:990:", ":1000:990:");
     let bash = AGENT_PW.replace("/usr/sbin/nologin", "/bin/bash");
     let gid0 = AGENT_PW.replace(":990:990:", ":990:0:");
-    let cases: [(&str, [&str; 4], &str, &str); 9] = [
+    let cases: [(&str, [&str; 4], &str, &str); 11] = [
+        // a second group entry with the agent group's gid (an alias group, or one of the agent's own groups)
+        (
+            AGENT_PW,
+            [
+                g[0],
+                g[1],
+                g[2],
+                "nvstx-mdadmin:x:993:nvstx-agent\nops:x:990:alice",
+            ],
+            "",
+            "account_gid_shared",
+        ),
+        (
+            AGENT_PW,
+            [g[0], "nvstx-admin:x:990:nvstx-agent", g[2], g[3]],
+            "",
+            "account_gid_shared",
+        ),
         (uid0.as_str(), g, "", "account_uid_zero"),
         (uid1000.as_str(), g, "", "account_uid_range"),
         (
