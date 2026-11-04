@@ -194,7 +194,7 @@ fn check(
 }
 
 /// `check` for a request naming `generation`: for a PUT, the SEAM-08 `PutTarget.generation` the `Dispatch` carries
-/// (SEAM-14 0.15 step 5, INV-AUZ-64), never the token's own value.
+/// (SEAM-14 0.16 step 5, INV-AUZ-64), never the token's own value.
 fn check_generation(
     t: &[u8],
     h: &Holder,
@@ -429,7 +429,7 @@ fn ct_auz_62_step_5_refuses_requests_outside_the_token() {
     );
 }
 
-/// Step 5, the PUT generation (SEAM-14 0.15, INV-AUZ-64; SEAM-08 CT-RPC-53 (b)'s token half). The lb kernel mints a
+/// Step 5, the PUT generation (SEAM-14 0.16, INV-AUZ-64; SEAM-08 CT-RPC-53 (b)'s token half). The lb kernel mints a
 /// PUT's generation with its token, the binding holds it, and the holder checks the request's generation (SEAM-08
 /// `PutTarget.generation`) against it. DENY: the token for generation 4 under a request naming generation 8 (another
 /// generation in the same object, operation, range and ops) refuses; a request naming generation 4 with a single other

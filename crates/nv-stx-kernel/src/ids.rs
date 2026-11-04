@@ -13,7 +13,7 @@
 //! (SEAM-02 INV-DM-24, in `TypedId::generate`).
 //!
 //! The nv-stx-lb kernel also mints when it authorizes: the `ScopedCapabilityId` (SEAM-02 0.23) and, for a PUT, the
-//! `InternalGenerationId` (SEAM-02 0.28; SEAM-14 0.15 INV-AUZ-64). It cannot yet: this module compiles only under
+//! `InternalGenerationId` (SEAM-02 0.28; SEAM-14 0.16 INV-AUZ-64). It cannot yet: this module compiles only under
 //! feature `object`, which nv-stx-lb does not enable, and the lb has no `IdEntropy`. The later SEAM-01 kernel-feature
 //! split adds both.
 
@@ -157,7 +157,7 @@ mod tests {
             code.contains(&0x00D6) && doc.contains(&0x00D6),
             "ScopedCapabilityId is kernel-issued in both the minter and SEAM-02 §3.2"
         );
-        // since SEAM-02 0.28 the lb kernel draws a PUT's InternalGenerationId when it authorizes (SEAM-14 0.15 §3.15);
+        // since SEAM-02 0.28 the lb kernel draws a PUT's InternalGenerationId when it authorizes (SEAM-14 0.16 §3.15);
         // every other publication's is the storage kernel's: either way the issuer is the kernel minter
         assert!(
             code.contains(&0x0004) && doc.contains(&0x0004),
