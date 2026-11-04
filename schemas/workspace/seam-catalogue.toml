@@ -1,16 +1,17 @@
 # x-nv-stx-seam: SEAM-01
-# x-nv-stx-seam-version: 0.56
+# x-nv-stx-seam-version: 0.57
 #
 # Seam catalogue (SEAM-01 §3.8; INV-WS-30). `version` equals the seam document's Version row and every owning
-# crate's SEAM_VERSION; a seam version bump changes this entry, the owning crates' constants and every schema header
-# (`x-nv-stx-seam-version`) of that seam in the same commit (SEAM-01 §3.18, §5, §13). Append-only: a new seam is
-# SEAM-27 onwards, never a reused number. Checked by `cargo xtask check-seams` and `check-schemas`.
+# crate's SEAM_VERSION. Since SEAM-01 0.57 (INV-WS-63) each `version` line is a derived region
+# (schemas/workspace/seam-derived.toml): a seam change adds a changelog fragment, and `cargo xtask seam-stamp` in the
+# stamp PR writes this line, the owning crates' constants and every schema header of that seam. Append-only: a new seam
+# is SEAM-27 onwards, never a reused number. Checked by `cargo xtask check-seams` and `check-schemas`.
 
 [[seam]]
 id      = "SEAM-01"
 slug    = "workspace-crates"
 code    = "WS"
-version = "0.56"
+version = "0.57"
 doc     = "PLANS/architecture/seams/SEAM-01-workspace-crates.md"
 skill   = ".claude/skills/nv-stx-seam-workspace-crates/SKILL.md"
 
@@ -34,7 +35,7 @@ skill   = ".claude/skills/nv-stx-seam-metadata-store/SKILL.md"
 id      = "SEAM-04"
 slug    = "persistence-format"
 code    = "PF"
-version = "0.11"
+version = "0.12"
 doc     = "PLANS/architecture/seams/SEAM-04-persistence-format.md"
 skill   = ".claude/skills/nv-stx-seam-persistence-format/SKILL.md"
 
@@ -138,7 +139,7 @@ skill   = ".claude/skills/nv-stx-seam-plugin-extension/SKILL.md"
 id      = "SEAM-17"
 slug    = "management-api"
 code    = "MGT"
-version = "0.14"
+version = "0.15"
 doc     = "PLANS/architecture/seams/SEAM-17-management-api.md"
 skill   = ".claude/skills/nv-stx-seam-management-api/SKILL.md"
 
@@ -154,7 +155,7 @@ skill   = ".claude/skills/nv-stx-seam-telemetry-audit/SKILL.md"
 id      = "SEAM-19"
 slug    = "deployment-runtime"
 code    = "DEP"
-version = "0.27"
+version = "0.28"
 doc     = "PLANS/architecture/seams/SEAM-19-deployment-runtime.md"
 skill   = ".claude/skills/nv-stx-seam-deployment-runtime/SKILL.md"
 

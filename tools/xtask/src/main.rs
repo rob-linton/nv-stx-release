@@ -9,7 +9,8 @@ fn main() -> std::process::ExitCode {
         Ok(false) => std::process::ExitCode::FAILURE,
         Err(e) => {
             eprintln!("xtask: error: {e:#}");
-            std::process::ExitCode::from(2)
+            // 3: bad input (a typed BadInput, seam-stamp/seam-changelog); 4: cannot verify (NO DATA); else 2
+            std::process::ExitCode::from(xtask::seam_stamp::exit_code(&e))
         }
     }
 }

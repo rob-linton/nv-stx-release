@@ -1,5 +1,5 @@
 x-nv-stx-seam = "SEAM-17"
-x-nv-stx-seam-version = "0.14"
+x-nv-stx-seam-version = "0.15"
 
 # SEAM-17 management-api codes, domain 0x11 (SEAM-20 §3.4 fragment format; OD-ERR-02 (a)).
 # Names, meanings, kinds and retry classes: SEAM-17 §3.8 "`MGT_*` codes" table, which classifies every live row, so all

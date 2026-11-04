@@ -15,6 +15,10 @@
 //!   segment, the prefix CRC against the locator, and the record's identity. It reads only the check blocks covering
 //!   the range, verifies them, and copies the range out. A full read also checks the trailer and the payload CRC.
 //!   Bytes that fail are never returned (§3.17).
+//! - [`SegmentReader::read_window`] (SEAM-04 0.12 §3.17 step 4, D36 X5-c4) makes the same checks, reads the range's
+//!   covering block window straight into the caller's buffer, verifies it in place, and returns the window with its
+//!   CRCs copied from the decoded, prefix-CRC-protected block table (INV-PF-50). A window longer than
+//!   `MAX_READ_WINDOW` or the buffer is refused before the payload is read.
 //!
 //! In steady state neither path allocates: the prefix, block table, pending list, receipts and read buffers are
 //! reused scratch (D36: allocation-free body path; proven with the CT-WS-56 counting allocator in
@@ -29,6 +33,7 @@
 use std::io::IoSlice;
 use std::os::fd::{AsFd, BorrowedFd, OwnedFd};
 
+use nv_stx_encoded_store::store::{MAX_READ_WINDOW, StoredRange, VerifiedBlocks};
 use nv_stx_errors::{NvStxError, pf};
 use nv_stx_format::FormatError;
 use nv_stx_format::crc32c::crc32c;
@@ -568,6 +573,84 @@ impl SegmentReader {
         reg: &dyn ReprRegistry,
         scratch: &mut ReadScratch,
     ) -> Result<(), NvStxError> {
+        let len = u64::try_from(out.len()).map_err(|_| overflow())?;
+        let p = self.plan_window(loc, record_id, start, len, reg, scratch)?;
+        let win_len = usize::try_from(p.window.len).map_err(|_| overflow())?;
+        // the decoded prefix lives in `prefix`; `buf` is reused for the block window
+        let ReadScratch { buf, prefix } = scratch;
+        buf.clear();
+        buf.resize(win_len, 0);
+        read_exact_at(self.seg.as_fd(), buf, p.file_off)?;
+        let d = prefix.as_ref().ok_or_else(overflow)?;
+        self.check_window(d, &p, buf)?;
+        let from = usize::try_from(start.saturating_sub(p.window.start)).map_err(|_| overflow())?;
+        let src = buf
+            .get(from..from.saturating_add(out.len()))
+            .ok_or_else(overflow)?;
+        out.copy_from_slice(src);
+        Ok(())
+    }
+
+    /// Reads the covering block window of payload range `[start, start + len)` of the record at `loc` straight into
+    /// `out[.. window.len]`, verifying every block of it (and, for the whole payload, the trailer and the payload CRC),
+    /// and returns the window with its CRCs from the record's block table (SEAM-04 0.12 §3.17 step 4).
+    ///
+    /// # Errors
+    /// As [`SegmentReader::read_range`]; `PF_LENGTH_OVERFLOW` also for a window longer than `MAX_READ_WINDOW` or than
+    /// `out`, decided before any payload byte is read.
+    #[allow(
+        clippy::too_many_arguments,
+        reason = "the read_range arguments plus the range length"
+    )]
+    pub fn read_window(
+        &self,
+        loc: &RecordLocatorV1,
+        record_id: &[u8; 16],
+        start: u64,
+        len: u64,
+        out: &mut [u8],
+        reg: &dyn ReprRegistry,
+        scratch: &mut ReadScratch,
+    ) -> Result<WindowInfo, NvStxError> {
+        let p = self.plan_window(loc, record_id, start, len, reg, scratch)?;
+        let win_len = usize::try_from(p.window.len).map_err(|_| overflow())?;
+        // SEAM-04 INV-PF-50: a window longer than MAX_READ_WINDOW or the buffer is refused before the payload is read
+        if p.window.len > MAX_READ_WINDOW || win_len > out.len() {
+            return Err(
+                FormatError::LengthOverflow("covering window longer than the read bound").into(),
+            );
+        }
+        let window = out.get_mut(..win_len).ok_or_else(overflow)?;
+        read_exact_at(self.seg.as_fd(), window, p.file_off)?;
+        let d = scratch.prefix.as_ref().ok_or_else(overflow)?;
+        self.check_window(d, &p, window)?;
+        let cbs = d.header.check_block_size;
+        let first = usize::try_from(p.first).map_err(|_| overflow())?;
+        let count =
+            usize::try_from(p.window.len.div_ceil(u64::from(cbs))).map_err(|_| overflow())?;
+        // SEAM-04 INV-PF-50: the window's CRCs are copied from the decoded, prefix-CRC-protected block table that
+        // verified the bytes above, never computed from the bytes read
+        let crcs = d
+            .block_crcs
+            .get(first..first.saturating_add(count))
+            .ok_or_else(overflow)?;
+        Ok(WindowInfo {
+            window: p.window,
+            blocks: VerifiedBlocks::from_table(cbs, p.first, crcs)?,
+        })
+    }
+
+    /// §3.17 steps 3-4 before any payload byte: the locator against the segment, the prefix and its CRC, the record's
+    /// identity and span, and the covering window of `[start, start + len)`.
+    fn plan_window(
+        &self,
+        loc: &RecordLocatorV1,
+        record_id: &[u8; 16],
+        start: u64,
+        len: u64,
+        reg: &dyn ReprRegistry,
+        scratch: &mut ReadScratch,
+    ) -> Result<WindowPlan, NvStxError> {
         loc.check_segment(&self.header)?;
         let ReadScratch { buf, prefix } = scratch;
         let span = u64::from(loc.span_len);
@@ -594,55 +677,75 @@ impl SegmentReader {
             return Err(FormatError::Torn("locator span differs from the record").into());
         }
         let stored = h.stored_length;
-        let len = u64::try_from(out.len()).map_err(|_| overflow())?;
         let end = start.checked_add(len).ok_or_else(overflow)?;
         if end > stored {
             return Err(FormatError::LengthOverflow("range past the payload").into());
         }
-        let cbs = u64::from(h.check_block_size);
-        let first = start.checked_div(cbs).ok_or_else(overflow)?;
-        let win_start = first.checked_mul(cbs).ok_or_else(overflow)?;
-        let blocks_end = end
-            .div_ceil(cbs)
-            .checked_mul(cbs)
-            .ok_or_else(overflow)?
-            .min(stored);
-        let win_len =
-            usize::try_from(blocks_end.saturating_sub(win_start)).map_err(|_| overflow())?;
+        let window = StoredRange { start, len }.covering_window(h.check_block_size, stored)?;
+        let first = window
+            .start
+            .checked_div(u64::from(h.check_block_size))
+            .ok_or_else(overflow)?;
         let file_off = loc
             .offset
             .checked_add(prefix_len)
-            .and_then(|x| x.checked_add(win_start))
+            .and_then(|x| x.checked_add(window.start))
             .ok_or_else(overflow)?;
-        let full = start == 0 && end == stored;
         let trailer_off = loc
             .offset
             .checked_add(span)
             .and_then(|x| x.checked_sub(u64::try_from(TRAILER_LEN).ok()?))
             .ok_or_else(overflow)?;
-        let first_u32 = u32::try_from(first).map_err(|_| overflow())?;
-        // the decoded prefix lives in `prefix`; `buf` is reused for the block window
-        buf.clear();
-        buf.resize(win_len, 0);
-        read_exact_at(self.seg.as_fd(), buf, file_off)?;
-        let d = prefix.as_ref().ok_or_else(overflow)?;
+        Ok(WindowPlan {
+            window,
+            first,
+            file_off,
+            full: start == 0 && end == stored,
+            trailer_off,
+        })
+    }
+
+    /// Verifies a window read for plan `p` against the decoded prefix `d`: every block, and for a full read the trailer
+    /// and the payload CRC.
+    fn check_window(
+        &self,
+        d: &DecodedPrefix,
+        p: &WindowPlan,
+        window: &[u8],
+    ) -> Result<(), NvStxError> {
+        let first = u32::try_from(p.first).map_err(|_| overflow())?;
         // SEAM-04 INV-PF-13: every block the range touches verifies before any byte is returned (§3.17 steps 4, 6)
-        verify_blocks(d, first_u32, buf)?;
-        if full {
+        verify_blocks(d, first, window)?;
+        if p.full {
             let mut t = [0u8; TRAILER_LEN];
-            read_exact_at(self.seg.as_fd(), &mut t, trailer_off)?;
+            read_exact_at(self.seg.as_fd(), &mut t, p.trailer_off)?;
             let tr = verify_trailer(&d.header, d.prefix_crc, &t)?;
-            if crc32c(buf) != tr.payload_crc {
+            if crc32c(window) != tr.payload_crc {
                 return Err(FormatError::ChecksumMismatch("payload_crc32c").into());
             }
         }
-        let from = usize::try_from(start.saturating_sub(win_start)).map_err(|_| overflow())?;
-        let src = buf
-            .get(from..from.saturating_add(out.len()))
-            .ok_or_else(overflow)?;
-        out.copy_from_slice(src);
         Ok(())
     }
+}
+
+/// Where a range's covering window lies, decided from the verified prefix before any payload byte is read.
+struct WindowPlan {
+    /// The covering block window, in payload offsets.
+    window: StoredRange,
+    /// The window's first block.
+    first: u64,
+    /// The window's file offset.
+    file_off: u64,
+    /// The request is the whole payload: the trailer and the payload CRC are checked too.
+    full: bool,
+    trailer_off: u64,
+}
+
+/// What [`SegmentReader::read_window`] read: the covering window and its CRCs from the record's block table.
+#[derive(Clone, Copy, Debug)]
+pub struct WindowInfo {
+    pub window: StoredRange,
+    pub blocks: VerifiedBlocks,
 }
 
 #[cfg(test)]

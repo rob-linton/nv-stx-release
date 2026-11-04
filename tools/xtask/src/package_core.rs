@@ -419,6 +419,12 @@ pub fn control(version: &str, architecture: &str) -> Control {
 
 /// Entry point.
 pub fn run(root: &Path, o: &Opts) -> Result<bool> {
+    // Seam stamps (SEAM-01 0.57, owner ruling R3, plan-check A5): the core package is a release, so its stamps may
+    // neither lag (a pending changelog fragment) nor drift
+    if let Err(e) = crate::seam_stamp::strict_check(root) {
+        eprintln!("package-core: {e}");
+        return Ok(false);
+    }
     let d = [
         read_dist(&o.dists[0], CORE_BINARIES[0].0)?,
         read_dist(&o.dists[1], CORE_BINARIES[1].0)?,
@@ -506,6 +512,31 @@ mod tests {
 
     fn packaging() -> PathBuf {
         Path::new(env!("CARGO_MANIFEST_DIR")).join("../../packaging/core")
+    }
+
+    /// CT-WS-69 (A5, option (a)), through `package_core::run`: a tree with a pending changelog fragment is refused
+    /// (`Ok(false)`) before any dist output is read, which is where a release record built from a pending tree is
+    /// consumed; a stamped tree passes the gate (the run goes on and fails reading the missing dist outputs).
+    #[test]
+    fn ct_ws_69_package_core_refuses_a_pending_tree() {
+        use crate::seam_stamp::fragment_path;
+        use crate::seam_stamp::testutil::{row, synth};
+        let s = synth("ct-ws-69-package-core");
+        let none = s.0.join("no-dist");
+        let o = Opts {
+            dists: [none.clone(), none.clone(), none.clone()],
+            out: s.0.join("out"),
+            version: None,
+            source_date_epoch: 0,
+        };
+        let e = run(&s.0, &o)
+            .expect_err("PRESERVE: a stamped tree passes the gate and reads the dists");
+        assert!(format!("{e:#}").contains("no-dist"), "{e:#}");
+        s.w(
+            &fragment_path("SEAM-07", "0.11", "01-next"),
+            &format!("{}\n", row("0.11", "Next")),
+        );
+        assert!(!run(&s.0, &o).unwrap(), "DENY: a pending tree is refused");
     }
 
     /// A clean release record for `bin`, bound to `binary` and `sbom`, from the SEAM-01 golden fixture.

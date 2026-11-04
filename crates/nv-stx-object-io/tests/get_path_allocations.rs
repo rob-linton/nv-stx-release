@@ -14,7 +14,7 @@ use nv_stx_alloc_count::{CountingAlloc, count};
 use nv_stx_encoded_store::receipt::DurabilityReceipt;
 use nv_stx_encoded_store::store::{
     EncodedRecord, EncodedStore, PfError, ReadRequest, StoreOps, StoreScope, StoredRange,
-    WriteBatch,
+    VerifiedBlocks, WriteBatch,
 };
 use nv_stx_errors::{Deadline, NvStxError, err};
 use nv_stx_format::crc32c::crc32c;
@@ -44,6 +44,7 @@ use nv_stx_metadata::records::record_directory::{
 use nv_stx_object_io::pipeline::engine::{GetRequest, VersionSelector};
 use nv_stx_object_io::pipeline::get::{GetEngine, SnapshotSource};
 use nv_stx_object_io::pipeline::read::ReadConfig;
+use nv_stx_types::ByteRange;
 use nv_stx_types::context::{
     AccessClass, AdmissionRef, BucketContext, BucketEncryptionSummary, EncryptionSummary,
     EndpointBinding, OperationCode, RequestContext, StorageFormatVersion,
@@ -215,8 +216,8 @@ impl SnapshotSource for MemMeta {
 }
 
 /// An `EncodedStore` that allocates nothing per read (no log; an empty-TLV header clones without allocating).
-/// Record ID → (the header `read_record` returns, the stored payload).
-type Records = HashMap<[u8; 16], (RecordHeaderV1, Vec<u8>)>;
+/// Record ID → (the header `read_record` returns, the stored payload, its block table computed once at put time).
+type Records = HashMap<[u8; 16], (RecordHeaderV1, Vec<u8>, Vec<u32>)>;
 
 #[derive(Default)]
 struct MemStore(Mutex<Records>);
@@ -230,16 +231,34 @@ impl MemStore {
     ) -> Result<EncodedRecord<&'b mut [u8]>, PfError> {
         scope.ops.check(StoreOps::READ)?;
         let recs = self.0.lock().unwrap();
-        let (header, payload) = recs.get(req.record_id.as_bytes()).unwrap();
-        let (out, _) = buf.split_at_mut(payload.len());
-        out.copy_from_slice(payload);
+        let (header, payload, table) = recs.get(req.record_id.as_bytes()).unwrap();
+        let stored = payload.len() as u64;
+        // Rule (SEAM-04 §3.17 step 4, 0.12), as CP-014 does: a range read is its covering block window with the
+        // table's CRCs
+        let (window, blocks) = match req.range {
+            None => (
+                StoredRange {
+                    start: 0,
+                    len: stored,
+                },
+                None,
+            ),
+            Some(r) => {
+                let cbs = header.check_block_size;
+                let w = r.covering_window(cbs, stored)?;
+                let first = w.start / u64::from(cbs);
+                let count = w.len.div_ceil(u64::from(cbs)) as usize;
+                let crcs = &table[first as usize..first as usize + count];
+                (w, Some(VerifiedBlocks::from_table(cbs, first, crcs)?))
+            }
+        };
+        let (out, _) = buf.split_at_mut(window.len as usize);
+        out.copy_from_slice(&payload[window.start as usize..(window.start + window.len) as usize]);
         Ok(EncodedRecord {
             header: header.clone(),
             payload: out,
-            verified: StoredRange {
-                start: 0,
-                len: payload.len() as u64,
-            },
+            verified: window,
+            blocks,
         })
     }
 }
@@ -277,8 +296,15 @@ fn id(tag: u8, i: usize) -> [u8; 16] {
     b
 }
 
-/// Publishes an object of `records` records under key `key`.
-fn publish(meta: &MemMeta, store: &MemStore, ctx: &RequestContext, key: &[u8], records: usize) {
+/// Publishes an object of `records` records of `record_len` bytes under key `key`.
+fn publish(
+    meta: &MemMeta,
+    store: &MemStore,
+    ctx: &RequestContext,
+    key: &[u8],
+    records: usize,
+    record_len: usize,
+) {
     let scope = MetadataScope::from_verified(ctx, ScopePurpose::ObjectIo).unwrap();
     let s = ctx.scope();
     let tag = key[0];
@@ -296,7 +322,8 @@ fn publish(meta: &MemMeta, store: &MemStore, ctx: &RequestContext, key: &[u8], r
     let mut all = Vec::new();
     for i in 0..records {
         let record = id(tag, i);
-        let bytes: Vec<u8> = (0..RECORD).map(|j| (j + i) as u8).collect();
+        let bytes: Vec<u8> = (0..record_len).map(|j| (j + i) as u8).collect();
+        let table: Vec<u32> = bytes.chunks(4096).map(crc32c).collect();
         all.extend_from_slice(&bytes);
         let header = RecordHeaderV1 {
             required_features: 0,
@@ -317,8 +344,8 @@ fn publish(meta: &MemMeta, store: &MemStore, ctx: &RequestContext, key: &[u8], r
             allocation_id: ALLOCATION,
             allocation_generation: 1,
             segment_generation: 1,
-            logical_length: RECORD as u64,
-            stored_length: RECORD as u64,
+            logical_length: record_len as u64,
+            stored_length: record_len as u64,
             check_block_size: 4096,
             record_sequence: i as u64,
             staging_lease_id: [40; 16],
@@ -345,8 +372,8 @@ fn publish(meta: &MemMeta, store: &MemStore, ctx: &RequestContext, key: &[u8], r
                     representation_version: 1,
                     checksum_code: 1,
                 }),
-                logical_length: RECORD as u64,
-                stored_length: RECORD as u64,
+                logical_length: record_len as u64,
+                stored_length: record_len as u64,
                 placements: vec![Placement {
                     node_id: [8; 16].to_vec(),
                     pool_id: [30; 16].to_vec(),
@@ -363,13 +390,17 @@ fn publish(meta: &MemMeta, store: &MemStore, ctx: &RequestContext, key: &[u8], r
                 ..Default::default()
             },
         );
-        store.0.lock().unwrap().insert(record, (header, bytes));
+        store
+            .0
+            .lock()
+            .unwrap()
+            .insert(record, (header, bytes, table));
         leaves.push(LeafEntry {
-            logical_offset: (i * RECORD) as u64,
-            logical_length: RECORD as u64,
+            logical_offset: (i * record_len) as u64,
+            logical_length: record_len as u64,
             record_id: record,
             record_logical_offset: 0,
-            record_logical_length: RECORD as u64,
+            record_logical_length: record_len as u64,
             record_kind: LEAF_RECORD_KIND_DATA,
         });
     }
@@ -490,8 +521,8 @@ fn streaming_a_get_allocates_nothing_per_record() {
     let meta = MemMeta::default();
     let store = Arc::new(MemStore::default());
     let ctx = context();
-    publish(&meta, &store, &ctx, b"a2", 2);
-    publish(&meta, &store, &ctx, b"b16", 16);
+    publish(&meta, &store, &ctx, b"a2", 2, RECORD);
+    publish(&meta, &store, &ctx, b"b16", 16, RECORD);
     let pool = HostPool::new(PoolConfig {
         slots: 8,
         slot_bytes: RECORD as u64,
@@ -548,5 +579,82 @@ fn streaming_a_get_allocates_nothing_per_record() {
     assert!(
         large <= small,
         "allocations grew with the record count: {small} for 2 records, {large} for 16"
+    );
+}
+
+/// X5-c4 (SEAM-04 0.12): block-level sub-record ranges stream with no allocation per window either. One record per
+/// object; a range `[1, len − 1)` of a 2 MiB record reads 2 windows of at most 1 MiB (`MAX_READ_WINDOW`), of a 16 MiB
+/// record 16 windows. Each window carries its `VerifiedBlocks` inline (`Copy`) through the read and verify stages, is
+/// checked against its covering window, verified through `CheckRange::Blocks` and narrowed. The same number of GETs of
+/// each: anything per window would show as growth. The pool's slots are 16 MiB (records must fit a slot, nv-stx's
+/// option (b)); only the touched first MiB of each is ever written.
+#[test]
+fn streaming_a_sub_record_range_allocates_nothing_per_window() {
+    let (_, on) = count(|| Box::new(1u64));
+    assert!(on.allocs >= 1, "harness: allocator not installed");
+    let rt = tokio::runtime::Builder::new_current_thread()
+        .enable_time()
+        .build()
+        .expect("runtime (harness)");
+    let _guard = rt.enter();
+    let meta = MemMeta::default();
+    let store = Arc::new(MemStore::default());
+    let ctx = context();
+    const MIB: usize = 1 << 20;
+    // `publish` derives every ID from the key's first byte: the two keys must differ there
+    publish(&meta, &store, &ctx, b"w2", 1, 2 * MIB);
+    publish(&meta, &store, &ctx, b"x16", 1, 16 * MIB);
+    let pool = HostPool::new(PoolConfig {
+        slots: 8,
+        slot_bytes: 16 * MIB as u64,
+        align: 64,
+    })
+    .unwrap();
+    let engine = GetEngine::start(
+        meta,
+        store,
+        pool,
+        ReadConfig {
+            read_workers: 2,
+            verify_workers: 2,
+            decode_workers: 1,
+            depth: 4,
+            max_streams: 2,
+            readahead: 3,
+        },
+    );
+    let scope = StoreScope {
+        capability: ScopedCapabilityId::from_bytes([20; 16]).unwrap(),
+        tenant: ctx.scope().tenant,
+        namespace: ctx.scope().namespace,
+        allocation: AllocationId::from_bytes(ALLOCATION).unwrap(),
+        allocation_generation: 1,
+        ops: StoreOps::READ,
+        writer_epoch: None,
+    };
+    let exec = ExecutionGeneration::new(1).unwrap();
+    let stream = |key: &[u8], len: usize| {
+        let req = GetRequest {
+            bucket: BucketId::from_bytes([3; 16]).unwrap(),
+            key: ObjectKey::from_wire_bytes(key).unwrap(),
+            version: VersionSelector::Current,
+            range: ByteRange::new(1, len as u64 - 1),
+        };
+        let mut session = rt
+            .block_on(engine.get(Arc::clone(&ctx), &req, scope.clone(), exec))
+            .unwrap();
+        let (bytes, stats) = count(|| rt.block_on(drain(&mut session)));
+        assert_eq!(bytes, len as u64 - 2, "the exact range came back");
+        stats.allocs + stats.reallocs
+    };
+    for _ in 0..12 {
+        stream(b"x16", 16 * MIB);
+        stream(b"w2", 2 * MIB);
+    }
+    let small: u64 = (0..8).map(|_| stream(b"w2", 2 * MIB)).sum();
+    let large: u64 = (0..8).map(|_| stream(b"x16", 16 * MIB)).sum();
+    assert!(
+        large <= small,
+        "allocations grew with the window count: {small} for 2 windows, {large} for 16"
     );
 }
