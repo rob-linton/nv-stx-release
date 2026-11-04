@@ -782,7 +782,7 @@ fn the_object_check_runs_before_the_timed_tiers_and_gates_minio() {
         "import os\nimport t1_bed, t1_bed_run\nd = {d:?}\n\
 V = {{}}\n\
 class T:\n\
-\x20   def __init__(self): self.ops = []\n\
+\x20   def __init__(self): self.ops = []; self.pid = 4242\n\
 \x20   def run(self, h, argv, timeout=0, env=None):\n\
 \x20       a = [str(x) for x in argv]; j = ' '.join(a)\n\
 \x20       if 'objcheck.py' in j:\n\
@@ -790,9 +790,13 @@ class T:\n\
 \x20           self.ops.append('objcheck ' + ph)\n\
 \x20           return (0 if V[ph] == 'green' else 1), json.dumps({{'verdict': V[ph], 'reason': None if V[ph] == 'green' else 'stub ' + ph}}), ''\n\
 \x20       if 'minio-baseline.sh' in j:\n\
-\x20           self.ops.append('minio ' + a[[i for i, x in enumerate(a) if x.endswith('minio-baseline.sh')][0] + 1]); return 0, '', ''\n\
+\x20           sub = a[[i for i, x in enumerate(a) if x.endswith('minio-baseline.sh')][0] + 1]\n\
+\x20           self.ops.append('minio ' + sub)\n\
+\x20           if sub == 'start' and not V['same_pid']: self.pid += 1\n\
+\x20           if sub == 'stop' and V['stop_fails']: return 1, '', 'minio-baseline: stop failed'\n\
+\x20           return 0, '', ''\n\
 \x20       if 'minio-info' in j: return 0, json.dumps({{'parity_accepted': 0}}), ''\n\
-\x20       if a[:1] == ['cat'] and a[1].endswith('minio.pid'): return 0, '4242\\n', ''\n\
+\x20       if a[:1] == ['cat'] and a[1].endswith('minio.pid'): return 0, f'{{self.pid}}\\n', ''\n\
 \x20       if 's3-load' in j: self.ops.append('s3load'); return 0, '', ''\n\
 \x20       if 'warp_glue.py' in j: self.ops.append('warp'); return 0, '', ''\n\
 \x20       oc = [os.path.basename(x) for x in a if x.startswith(os.path.join(d, 'rem', 'objcheck'))]\n\
@@ -803,8 +807,8 @@ class T:\n\
 \x20   def get(self, *a): pass\n\
 cfg = {{'hosts': {{'storage': {{'alias': 'l'}}, 'client': {{'alias': 'l'}}}}, 'outbox': os.path.join(d, 'ob'), 'run_dir': d, \
 'remote_dir': os.path.join(d, 'rem'), 'bindir': d, 'profile': 'rehearsal', 'arms': ['minio'], 'drives': ['/x/d1', '/x/d2'], 'cap_min': 600}}\n\
-def session(row_ok, put, get):\n\
-\x20   V.update(put=put, get=get)\n\
+def session(row_ok, put, get, same_pid=False, stop_fails=False):\n\
+\x20   V.update(put=put, get=get, same_pid=same_pid, stop_fails=stop_fails)\n\
 \x20   t = T(); s = t1_bed.Session('rehearsal', cfg, transport=t); r = t1_bed_run.Run(s)\n\
 \x20   r.bg, r.cuts, r.iface, r.skew, r.ram = [], ['profile'], {{'l': 'lo'}}, 0.0, 1 << 30\n\
 \x20   r.object_row_ok = row_ok\n\
@@ -814,7 +818,8 @@ def session(row_ok, put, get):\n\
 \x20   return {{'ops': t.ops, 'ledger': [[e['step'], e['decision'], e.get('note')] for e in s.ledger], \
 'check': s.session.get('object_check'), 'configs': len(s.session['configs']), 'pf': s.product_failure}}\n\
 out = {{'both': session(True, 'green', 'green'), 'row_red': session(False, 'green', 'green'), \
-'put_red': session(True, 'red', 'green'), 'get_red': session(True, 'green', 'red')}}\n\
+'put_red': session(True, 'red', 'green'), 'get_red': session(True, 'green', 'red'), \
+'same_pid': session(True, 'green', 'green', same_pid=True), 'stop_fails': session(True, 'green', 'green', stop_fails=True)}}\n\
 cap = {{}}\n\
 def pf(self):\n\
 \x20   cap[self.s.cfg['tag']] = self.object_row_ok; return False\n\
@@ -982,6 +987,32 @@ print(json.dumps(out))"
             "a MinIO red is the comparator's, not a product failure: {r}"
         );
     }
+    // "served back by a new process" (nv-stx3's review of #581, MED-2): the green check recorded a new PID; a start that
+    // keeps the old PID (MinIO's "already running", exit 0) or a stop that fails is NO DATA, no get runs, nothing timed
+    let pids = &r["both"]["check"]["minio"]["pids"];
+    assert_ne!(pids["before"]["minio"], pids["after"]["minio"], "{r}");
+    for (case, want) in [
+        (
+            "same_pid",
+            "the arm did not restart: PIDs {'minio': '4242'} before, {'minio': '4242'} after",
+        ),
+        ("stop_fails", "the arm did not stop for the restart"),
+    ] {
+        let c = &r[case];
+        assert_eq!(c["check"]["minio"]["verdict"], "nodata", "{case}: {r}");
+        assert!(
+            c["check"]["minio"]["reason"]
+                .as_str()
+                .unwrap()
+                .contains(want),
+            "{case}: {r}"
+        );
+        let t = timed(c);
+        assert!(
+            !t.contains(&"objcheck get".to_owned()) && !t.contains(&"s3load".to_owned()),
+            "{case}: {r}"
+        );
+    }
     assert_eq!(
         r["row_input"],
         json!({"green": true, "red": false, "absent": false}),
@@ -1011,7 +1042,7 @@ class T:\n\
 \x20           self.ops.append('objcheck ' + ' '.join(a[a.index('--arm'):a.index('--arm') + 2] + a[a.index('--pid'):a.index('--pid') + 2]))\n\
 \x20           return 1, json.dumps({{'verdict': 'red', 'reason': 'stub put'}}), ''\n\
 \x20       if a[0] == '/opt/nvstx-launcher.sh' and a[1] == 'pid':\n\
-\x20           return 0, {{'storage': '111\\n', 'lb': '222\\n'}}[a[a.index('--role') + 1]], ''\n\
+\x20           return 0, PIDS[a[a.index('--role') + 1]], ''\n\
 \x20       oc = [os.path.basename(x) for x in a if x.startswith(os.path.join(d, 'rem', 'objcheck'))]\n\
 \x20       if a[:2] == ['chmod', '600'] and oc: self.ops.append('chmod creds')\n\
 \x20       if a[:1] == ['rm'] and oc: self.ops.append('rm ' + ' '.join(oc))\n\
@@ -1027,23 +1058,29 @@ cfg = {{'hosts': {{'storage': {{'alias': 'l'}}, 'client': {{'alias': 'l'}}}}, 'o
 'remote_dir': os.path.join(d, 'rem'), 'bindir': d, 'profile': 'rehearsal', 'arms': ['nvstx'], 'drives': ['/x/d1'], \
 'nvstx_launcher': '/opt/nvstx-launcher.sh'}}\n\
 out = {{}}\n\
-for case, extra in (('absent', {{}}), ('loose', {{'nvstx_s3_creds': creds[0o644]}}), ('private', {{'nvstx_s3_creds': creds[0o600]}})):\n\
+for case, extra in (('absent', {{}}), ('loose', {{'nvstx_s3_creds': creds[0o644]}}), ('private', {{'nvstx_s3_creds': creds[0o600]}}), ('nopid', {{'nvstx_s3_creds': creds[0o600]}})):\n\
+\x20   PIDS = {{'storage': '111\\n', 'lb': '' if case == 'nopid' else '222\\n'}}\n\
 \x20   t = T(); s = t1_bed.Session('rehearsal', dict(cfg, **extra), transport=t); r = t1_bed_run.Run(s)\n\
 \x20   ok, why = r.object_check('nvstx')\n\
 \x20   out[case] = {{'ok': ok, 'why': why, 'ops': t.ops, 'pf': s.product_failure, 'verdict': s.session['object_check']['nvstx']['verdict']}}\n\
 print(json.dumps(out))"
     ));
-    for case in ["absent", "loose"] {
+    // DENY also: the launcher names no lb PID (nv-stx3's review of #581, LOW 6): NO DATA before anything is copied
+    for (case, want) in [
+        (
+            "absent",
+            "no seeded nv-stx S3 credential (nvstx_s3_creds, a 0600 file; D-3)",
+        ),
+        (
+            "loose",
+            "no seeded nv-stx S3 credential (nvstx_s3_creds, a 0600 file; D-3)",
+        ),
+        ("nopid", "the nvstx arm's PIDs are not known"),
+    ] {
         let c = &r[case];
         assert_eq!(c["ok"], false, "{case}: {r}");
         assert_eq!(c["verdict"], "nodata", "{case}: {r}");
-        assert!(
-            c["why"]
-                .as_str()
-                .unwrap()
-                .contains("no seeded nv-stx S3 credential (nvstx_s3_creds, a 0600 file; D-3)"),
-            "{case}: {r}"
-        );
+        assert!(c["why"].as_str().unwrap().contains(want), "{case}: {r}");
         let ops = c["ops"].to_string();
         assert!(
             !ops.contains("put objcheck-nvstx.creds") && !ops.contains("objcheck --arm"),

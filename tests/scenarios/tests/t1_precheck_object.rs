@@ -208,6 +208,10 @@ class H(http.server.BaseHTTPRequestHandler):
         parts = self.path.strip("/").split("/", 1)
         if len(parts) == 1:
             return self.reply(200)
+        if os.environ.get("STUB_LB_LOG_BYTES"):  # the lb writes a log page during the PUT, outside every pool root
+            pools = json.load(open(os.path.join(os.path.dirname(a[1]), "storage-config.json")))["values"]["pools"]
+            with open(os.path.join(os.path.dirname(pools[0]), "lb.log"), "ab") as lf:
+                lf.write(b"x" * int(os.environ["STUB_LB_LOG_BYTES"]))
         if mode in ("lb-writes", "lb-writes-closed"):
             # the lb writes the pool itself; the pool mounts from storage's config beside this one (R/nvstx/)
             pools = json.load(open(os.path.join(os.path.dirname(a[1]), "storage-config.json")))["values"]["pools"]
@@ -549,6 +553,24 @@ fn the_object_row_reads_who_wrote_it_from_write_bytes() {
         assert!(!ok && what.contains(want), "{env:?}: {what}");
         std::fs::remove_dir_all(&d).unwrap();
     }
+    // storage's own bound alone (nv-stx3's review of #581, MED-1): another process does storage's writes while the lb
+    // writes one log page, so neither the both-zero NO DATA nor the lb's bound decides; only "storage wrote less than
+    // the object" can
+    let d = scratch("storage-short");
+    let (ok, what) = object_row(
+        &d,
+        json!({}),
+        &[
+            test,
+            ("STUB_STORAGE", "helper"),
+            ("STUB_LB_LOG_BYTES", "4096"),
+        ],
+    );
+    assert!(
+        !ok && what.contains("storage wrote 0 bytes to the storage layer during the PUT, less than the object (1048576)"),
+        "{what}"
+    );
+    std::fs::remove_dir_all(&d).unwrap();
     // a LOCK held by another process: red, naming that process's PID (a number, not storage's)
     let d = scratch("lock-other");
     let (ok, what) = object_row(&d, json!({}), &[test, ("STUB_STORAGE", "lock-other")]);
@@ -664,6 +686,12 @@ res["big"] = check(tree("big", k, [1, 0]), k, b=body + b"x")
 # the content scan's reader: a file gone since the listing is "not found"; one it cannot read is NO DATA, never "the
 # bytes are not there" (a directory stands in for an unreadable file: open() refuses it even as root)
 res["gone"] = oc.find_in_file(os.path.join(D, "no-such-file"), b"x")
+# a drive whose minio/ tree cannot be listed is NO DATA, never red (a file stands where the directory belongs: listing
+# it fails even as root)
+bad = os.path.join(D, "bad-drive")
+os.makedirs(bad)
+open(os.path.join(bad, "minio"), "w").write("x")
+res["unlistable"] = check([bad] * 4, k)
 try:
     res["unreadable"] = ["found", oc.find_in_file(D, b"x")]
 except oc.NoData as e:
@@ -673,6 +701,14 @@ print(json.dumps(res))
     ));
     let r: Value = serde_json::from_str(&out).unwrap();
     assert_eq!(r["gone"], -1, "{r}");
+    assert_eq!(r["unlistable"][0], "nodata", "{r}");
+    assert!(
+        r["unlistable"][1]
+            .as_str()
+            .unwrap()
+            .contains("cannot list minio (NotADirectoryError)"),
+        "{r}"
+    );
     assert_eq!(r["unreadable"][0], "nodata", "{r}");
     assert!(
         r["unreadable"][1]
