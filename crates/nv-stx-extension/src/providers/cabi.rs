@@ -551,6 +551,13 @@ impl CAbiModule {
             .map(|d| d.len)
             .fold(0u64, u64::saturating_add);
         let leaked_bytes = buf_bytes.saturating_add(desc_bytes);
+        // leaked before anything else runs (the tally, the event): an unwind out of a log subscriber then has nothing
+        // the provider may still hold to drop, here or in the module's own drop
+        let LentBatch { inputs, outputs } = batch;
+        let _: &mut [Box<[u8]>] = inputs.leak();
+        let _: &mut [Box<[u8]>] = outputs.leak();
+        let _: &mut [ProviderBuf] = std::mem::take(&mut self.in_desc).leak();
+        let _: &mut [ProviderBuf] = std::mem::take(&mut self.out_desc).leak();
         let (family_batches, family_bytes) = {
             let mut tally = leaks();
             let e = tally.entry(self.family.clone()).or_insert((0, 0));
@@ -570,11 +577,6 @@ impl CAbiModule {
             cap_bytes = LEAK_CAP_BYTES,
             "provider fail-stopped: its lent batch is leaked, never freed; the family is refused once the cap is reached"
         );
-        let LentBatch { inputs, outputs } = batch;
-        let _: &mut [Box<[u8]>] = inputs.leak();
-        let _: &mut [Box<[u8]>] = outputs.leak();
-        let _: &mut [ProviderBuf] = std::mem::take(&mut self.in_desc).leak();
-        let _: &mut [ProviderBuf] = std::mem::take(&mut self.out_desc).leak();
         LentError {
             error: CAbiError::FailStopped,
             returned: None,
