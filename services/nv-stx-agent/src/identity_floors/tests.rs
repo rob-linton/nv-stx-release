@@ -87,7 +87,8 @@ impl Card {
         f: impl FnOnce(&Arc<Mutex<FaultJournal>>, &JournalFloorStore) -> R,
     ) -> R {
         let j = Arc::new(Mutex::new(FaultJournal {
-            store: Store::open(&self.jdir(), NODE).unwrap(),
+            // each `with` is a restart boundary: the reopen settles (Store::open_settled)
+            store: Store::open_settled(&self.jdir(), NODE).unwrap(),
             fail_next: false,
         }));
         let dynj: Arc<Mutex<dyn Journal>> = j.clone();
@@ -109,7 +110,7 @@ impl Card {
     }
     /// Appends one raw record with the store's own framing (valid CRCs), outside the floor store.
     fn raw_append(&self, record_type: u16, payload: Vec<u8>) {
-        let mut st = Store::open(&self.jdir(), NODE).unwrap();
+        let mut st = Store::open_settled(&self.jdir(), NODE).unwrap();
         st.append_batch(&[(record_type, 1, payload)]).unwrap();
     }
     fn mac(&self) -> [u8; 32] {
