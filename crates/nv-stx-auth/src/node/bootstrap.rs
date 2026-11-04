@@ -28,8 +28,8 @@ use nv_stx_types::id::{CredentialId, EnrollmentClaimId, PrincipalId, RealmId};
 
 use crate::AuthError;
 use crate::local::{
-    CredentialState, LocalCredentialRecord, LoginName, PASSWORD_LEN, PasswordPolicy, SecretBytes,
-    StoreError,
+    CredentialState, LocalCredentialRecord, LoginName, PasswordPolicy, SecretBytes, StoreError,
+    meets_new_password_rule,
 };
 use crate::token::{self, IssuedToken, TokenHash};
 
@@ -363,6 +363,8 @@ impl<S: BootstrapStore> Bootstrap<S> {
         claim_id: EnrollmentClaimId,
         presented: Option<&TokenHash>,
     ) -> Result<ActivationClaim, AuthError> {
+        // SEAM-14 INV-AUZ-41: an unknown, other or consumed claim, a wrong secret and an existing administrator all get
+        // the one AUZ_BOOTSTRAP_CLOSED, so a refused consume reveals nothing about the claim or the realm
         let claim = store
             .claim()
             .map_err(unavailable)?
@@ -403,13 +405,13 @@ impl<S: BootstrapStore> Bootstrap<S> {
     ) -> Result<(FirstAdmin, BootstrapEvent), AuthError> {
         // The new-password rule (§3.4) is checked here: SecretBytes does not record how it was made, and no default,
         // empty or short password may become the first administrator's (ADMIN §1.1 L25)
-        let pw = password.expose();
-        if !PASSWORD_LEN.contains(&pw.len()) || core::str::from_utf8(pw).is_err() {
+        if !meets_new_password_rule(password.expose()) {
             return Err(AuthError::InvalidInput);
         }
         let (presented, path) = match proof {
             ClaimProof::LocalRoot => (None, ConsumePath::Local),
             ClaimProof::Secret(text) => (
+                // SEAM-14 INV-AUZ-41: a malformed secret gets the wrong secret's answer, so the parser is no oracle
                 Some(token::parse_claim_secret(text).ok_or(AuthError::BootstrapClosed)?),
                 ConsumePath::Remote,
             ),
@@ -418,6 +420,12 @@ impl<S: BootstrapStore> Bootstrap<S> {
         // more on the new revision; the remote path's secret is no longer current
         for attempt in 0..2 {
             let claim = Self::open_claim(&*self.lock()?, claim_id, presented.as_ref())?;
+            // the next revision is checked before the hash: a claim at the last revision can never be written (a
+            // saturated revision would let a compare-and-set succeed without advancing), and refusing spends no hash
+            let next_rev = claim
+                .rev
+                .checked_add(1)
+                .ok_or(AuthError::DependencyUnavailable)?;
             // the hash runs outside the lock and only after every check passed, so a refused attempt spends none
             let verifier = policy
                 .hash(password)
@@ -436,7 +444,7 @@ impl<S: BootstrapStore> Bootstrap<S> {
             };
             let consumed = ActivationClaim {
                 state: ClaimState::Consumed { by: principal_id },
-                rev: claim.rev.saturating_add(1),
+                rev: next_rev,
                 ..claim.clone()
             };
             let mut store = self.lock()?;
