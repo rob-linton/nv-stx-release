@@ -57,8 +57,11 @@ const CAPS: [u32; 7] = [
     u32::MAX,
 ];
 
-/// The operation every fuzzed dispatch reconciles by; its correlation on the wire is its 16 big-endian bytes.
-const OPERATION: [u8; 16] = [0x5A; 16];
+/// The operation every fuzzed dispatch reconciles by; its correlation on the wire is its 16 big-endian bytes. The bytes
+/// are not a palindrome, so a little-endian derivation fails O3.
+const OPERATION: [u8; 16] = [
+    0x5A, 0x01, 0x02, 0x03, 0x04, 0x05, 0x06, 0x07, 0x08, 0x09, 0x0A, 0x0B, 0x0C, 0x0D, 0x0E, 0x0F,
+];
 const TRACE: [u8; 32] = [0x3C; 32];
 
 fn ids() -> DispatchIds {

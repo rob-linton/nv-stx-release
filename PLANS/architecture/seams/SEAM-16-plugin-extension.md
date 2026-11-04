@@ -2161,8 +2161,10 @@ the independent encoder `tools/fixture-ref/nvpv_ref.py` (CT-EXT-89). Until a fam
       ID is all zeros"), so a relay bug reads as that bug.
     - `correlation` is a reconcile key, not unique per dispatch: the parts of one upload share it. A provider never
       uses it as a deduplication key.
-    - `ChannelError::to_error` takes the same `DispatchIds` the dispatch sent (`Some(&ids)`), so the error and the
-      dispatch cannot name different operations. `None` is only for a refusal before anything was sent (`Missing`,
+    - `ChannelError::to_error` takes a `DispatchIds` (`Some(&ids)`). Caller rule: pass it the `DispatchIds` the
+      dispatch sent; then the error and the dispatch name the same operation. The type does not enforce this (a
+      caller can dispatch one `DispatchIds` and map with another); a dispatch failure that carries its own ids is a
+      later change. `None` is only for a refusal before anything was sent (`Missing`,
       `Unavailable`, `UnknownFamily`, `TooLarge`, `InvalidRequest`). A post-send failure (`Interrupted`,
       `DeadlineExceeded`) mapped with `None` is a caller bug: `ERR_INTERNAL`, retry `no`, never effect `unknown`
       without a reconcile identity (SEAM-20 INV-ERR-13).
@@ -2184,6 +2186,8 @@ the independent encoder `tools/fixture-ref/nvpv_ref.py` (CT-EXT-89). Until a fam
     inode before `socket_peercred` whenever `host_uid` is set. Any other inode, or an inode it cannot read, is
     `ServeError::PidNamespace`, fail closed: nothing is sent, and the host sees end of file
     (`EXT_PROVIDER_UNAVAILABLE`). `host_uid: None` keeps the path without the credential read.
+  - Limit: the check compares the inode only, not the nsfs `st_dev`. A bind mount over `/proc/self/ns/pid` is out of
+    scope, since it needs privilege in the provider's mount namespace.
   - The other sites receive in the initial namespace, where a peer in a child namespace is still visible with a
     non-zero pid: the agent's `HostSession::handshake` (`nv-stx-extension-api` `provider_channel/host.rs`),
     `nv-stx-transport` `local_ipc/seqpacket.rs` (lb and storage, through `peer_cred()`), its `examples/ipc-probe.rs`

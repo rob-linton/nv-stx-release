@@ -89,7 +89,9 @@ pub enum ChannelError {
 }
 
 /// The identity a caller gives each dispatch (SEAM-16 0.23 §3.19.5). It is built only from the call's
-/// [`ReconcileRef`], so the `correlation` the host sends and the identity an error carries can never disagree.
+/// [`ReconcileRef`], so the `correlation` it sends and the identity [`ChannelError::to_error`] attaches come from one
+/// value. They agree when the caller passes `to_error` the same `DispatchIds` it dispatched; that is a caller rule,
+/// and the type does not enforce it (`dispatch(&x)` then `to_error(Some(&y))` compiles).
 ///
 /// `correlation` is a reconcile key, not unique per dispatch: the parts of one upload share it. A provider never
 /// uses it as a deduplication key.
