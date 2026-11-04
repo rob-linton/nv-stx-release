@@ -401,8 +401,8 @@ fn ready_then_the_503_then_sigterm_stops_cleanly() {
     assert_eq!(get.alpn.as_deref(), Some(&b"http/1.1"[..]));
     // a clean EOF is the server's close_notify; a bare TCP close is UnexpectedEof
     let get = get.response.expect("503 then close_notify");
-    // SEAM-07 INV-S3-40 on the binary's own 503: a minted id in the header and the same text in <RequestId>; §3.22
-    // (0.4): no x-amz-id-2, an empty <HostId/>
+    // the binary's own 503 against INV-S3-40 (SEAM-07): a minted id in the header and the same text in <RequestId>;
+    // and §3.22 (0.4): no x-amz-id-2, an empty <HostId/>
     let get_id = request_id(&get);
     assert_eq!(get, expected_503(false, &get_id));
     let head = exchange(
