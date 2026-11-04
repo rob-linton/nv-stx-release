@@ -11,7 +11,10 @@
 //!
 //! Shutdown and errors propagate. When the input closes, the workers finish and drop the output, so the next stage ends
 //! too. An `Err` from the stage function stops the stage and is returned from its join handle; no later item is
-//! processed and nothing is skipped silently.
+//! processed and nothing is skipped silently. A worker that panics ends; its panic is re-raised from the join handle
+//! once every worker has ended. When the stage has ended its input is closed and drained, so an item is never left
+//! stranded in it: every item is either passed on or dropped (the read path learns from a dropped window that it was
+//! lost, `read.rs`).
 //!
 //! Order: a one-worker stage keeps input order. A stage with more workers may reorder, so items whose order matters
 //! (a part's chunks) carry their own sequence number.
@@ -112,8 +115,11 @@ where
         }));
     }
     drop(tx);
+    // the join task keeps its own handle on the input, so the receiver outlives the workers (see below)
+    let input = rx;
     tokio::spawn(async move {
         let mut first_err = None;
+        let mut panicked = None;
         for h in handles {
             match h.await {
                 Ok(Ok(())) => {}
@@ -122,9 +128,27 @@ where
                         first_err = Some(e);
                     }
                 }
-                // a worker that panicked: the stage cannot claim completion
-                Err(join) => std::panic::resume_unwind(join.into_panic()),
+                // a worker that panicked: the stage cannot claim completion (re-raised below)
+                Err(join) => {
+                    if panicked.is_none() {
+                        panicked = Some(join);
+                    }
+                }
             }
+        }
+        // The stage has ended: close its input and drop everything still in it. Dropping the receiver alone is not
+        // enough: tokio drains the channel once when the receiver drops, so an item sent afterwards through a
+        // reservation taken before (a read window's `submit`, a worker's `send`) would stay in the channel for as long
+        // as any sender lives, and whatever waits for it would wait forever. After `close`, `recv` returns `None` only
+        // once every outstanding reservation has been used or released, so this drops those items too. A normal end
+        // (the input closed and drained) finds nothing.
+        {
+            let mut input = input.lock().await;
+            input.close();
+            while input.recv().await.is_some() {}
+        }
+        if let Some(join) = panicked {
+            std::panic::resume_unwind(join.into_panic());
         }
         first_err.map_or(Ok(()), Err)
     })
