@@ -1329,6 +1329,13 @@ fn generate_routes(code: &str, kinds: &KindNames) -> Vec<(usize, GenRoute)> {
     let b = code.as_bytes();
     let mut out = Vec::new();
     let impls = generate_impl_spans(code, kinds);
+    let (Ok(word_re), Ok(id_re), Ok(head_re)) = (
+        Regex::new(r"\b[A-Za-z_][A-Za-z0-9_]*\b"),
+        Regex::new(r"^[A-Z][A-Za-z0-9]*Id$"),
+        Regex::new(r"^(?:::\s*)?(?:[A-Za-z_][A-Za-z0-9_]*\s*::\s*)*([A-Za-z_][A-Za-z0-9_]*)"),
+    ) else {
+        return out;
+    };
     // (A) `<qualifier>::generate`
     if let Ok(re) = Regex::new(r"::\s*generate\b") {
         for m in re.find_iter(code) {
@@ -1398,10 +1405,10 @@ fn generate_routes(code: &str, kinds: &KindNames) -> Vec<(usize, GenRoute)> {
                     refuse("a generic path TypedId<…>::generate")
                 } else if inner.contains('$') {
                     refuse("a qualified path <$t>::generate (a macro metavariable)")
-                } else if Regex::new(r"\b[A-Za-z_][A-Za-z0-9_]*\b").is_ok_and(|w| {
-                    w.find_iter(inner)
-                        .any(|x| kinds.reaches_generate(x.as_str()))
-                }) {
+                } else if word_re
+                    .find_iter(inner)
+                    .any(|x| kinds.reaches_generate(x.as_str()))
+                {
                     refuse("a qualified path <…>::generate")
                 } else {
                     continue;
@@ -1430,7 +1437,7 @@ fn generate_routes(code: &str, kinds: &KindNames) -> Vec<(usize, GenRoute)> {
                 } else if kinds.marker(last).is_some() {
                     // `CommitKind::generate` names no function (IdKind has none); not a route
                     continue;
-                } else if Regex::new(r"^[A-Z][A-Za-z0-9]*Id$").is_ok_and(|r| r.is_match(last)) {
+                } else if id_re.is_match(last) {
                     GenRoute::Refused(format!(
                         "{last}::generate, and {last} is not in the DM registry (schemas/records/dm/id-kinds.v1.json)"
                     ))
@@ -1505,12 +1512,10 @@ fn generate_routes(code: &str, kinds: &KindNames) -> Vec<(usize, GenRoute)> {
             let (Some(all), Some(rhs)) = (c.get(0), c.get(1)) else {
                 continue;
             };
-            let head = Regex::new(
-                r"^(?:::\s*)?(?:[A-Za-z_][A-Za-z0-9_]*\s*::\s*)*([A-Za-z_][A-Za-z0-9_]*)",
-            )
-            .ok()
-            .and_then(|h| h.captures(rhs.as_str().trim()).and_then(|x| x.get(1)))
-            .map(|x| x.as_str().to_owned());
+            let head = head_re
+                .captures(rhs.as_str().trim())
+                .and_then(|x| x.get(1))
+                .map(|x| x.as_str().to_owned());
             if let Some(h) = head
                 && kinds.reaches_generate(&h)
             {
