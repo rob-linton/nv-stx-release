@@ -1382,7 +1382,7 @@ fn in_ranges(code: u32, ranges: &[String]) -> bool {
 fn renames_by_use_or_type(code: &str, name: &str) -> bool {
     // SEAM-01 INV-WS-40: (0.62, plan §8.2) also `use …::Name::{self as X}`
     let in_use = Regex::new(&format!(
-        r"\buse\b[^;]*\b{name}(?:\s+as\b|\s*::\s*\{{[^}}]*\bself\s+as\b)"
+        r"\buse\b[^;]*\b{name}(?:\s+as\b|\s*::\s*\{{[^;]*\bself\s+as\b)"
     ))
     .is_ok_and(|re| re.is_match(code));
     // SEAM-01 INV-WS-40: (0.62, /check-security MED-2 on #614) the alias half reads every alias with its brackets
@@ -4014,21 +4014,33 @@ fn dev_only_name_sites(
         .filter(|c| *c != "new")
         .collect();
     let mut out = Vec::new();
+    let b = code.as_bytes();
     for ctor in names {
-        if DEV_ONLY_CONSTRUCTORS
+        // SEAM-01 INV-WS-40: (0.62, re-verify of 251c0683) an owner is exempt for its own types only: a site whose
+        // receiver is one of them (`Own::ctor`, read as a whole identifier) or `Self` passes; any other receiver, a
+        // qualified path or a method call is refused like a non-owner's (CP-019 owns `LbAdapterFixture`, never
+        // `MetadataScope`)
+        let own: Vec<&str> = DEV_ONLY_CONSTRUCTORS
             .iter()
-            .any(|(s, _, c)| *c == ctor && owner_of(s) == pkg)
-        {
-            continue;
-        }
+            .filter(|(s, _, c)| *c == ctor && owner_of(s) == pkg)
+            .map(|(_, t, _)| *t)
+            .chain(core::iter::once("Self"))
+            .collect();
+        let owns = own.len() > 1;
         let Ok(re) = Regex::new(&format!(r"(?:::|\.)\s*{ctor}\b")) else {
             out.push(format!("{pkg} has a `{ctor}` route the scan cannot read"));
             continue;
         };
-        if re
-            .find_iter(code)
-            .any(|m| !spans.iter().any(|&(s, e)| s <= m.start() && m.start() <= e))
-        {
+        // the receiver right before `::ctor` is a whole identifier (no non-ASCII byte glued in front) naming an own type
+        let own_receiver = |at: usize| {
+            owns && code.get(at..).is_some_and(|r| r.starts_with("::"))
+                && ident_before(code, at)
+                    .is_some_and(|(id, s)| own.contains(&id) && (s == 0 || b[s - 1].is_ascii()))
+        };
+        if re.find_iter(code).any(|m| {
+            !spans.iter().any(|&(s, e)| s <= m.start() && m.start() <= e)
+                && !own_receiver(m.start())
+        }) {
             out.push(format!(
                 "{pkg} calls `{ctor}` in product code: a [mint.dev-only] constructor name, refused on any receiver, since \
                  the scan cannot always read the type (`<(Ty)>::{ctor}`, `<<I as IntoIterator>::Item>::{ctor}`)"
@@ -4048,15 +4060,19 @@ fn sealed_ctor_sites(code: &str, ty: &str, ctor: &str) -> Vec<(usize, &'static s
     let name = format!(r"(?:{ctor}\b|\$\s*[A-Za-z_(])");
     // SEAM-01 INV-WS-40: (0.62, plan §8.2, /check-your-plan HIGH-1 on 543cdfe1) a turbofish on the type
     // (`Ty::<>::ctor`), and a qualified path with parentheses or a leading `::` (`<(path::Ty)>::ctor`,
-    // `<::path::Ty>::ctor`)
+    // `<::path::Ty>::ctor`); generic arguments on the type, two levels deep (`<Ty<>>::ctor`, `<Ty<A<B>>>::ctor`; the
+    // re-verify of 251c0683)
+    let generics = r"(?:<[^<>]*(?:<[^<>]*>[^<>]*)*>\s*)?";
     let forms = [
         (
             "a path",
-            format!(r"\b{ty}\s*(?:::\s*<[^<>]*>\s*)?::\s*{name}"),
+            format!(r"\b{ty}\s*{generics}(?:::\s*<[^<>]*(?:<[^<>]*>[^<>]*)*>\s*)?::\s*{name}"),
         ),
         (
             "a qualified path",
-            format!(r"<[\s(]*(?:::\s*)?(?:{IDENT}\s*::\s*)*{ty}\b[^<>]*>\s*::\s*{name}"),
+            format!(
+                r"<[\s(]*(?:::\s*)?(?:{IDENT}\s*::\s*)*{ty}\b\s*{generics}[^<>]*>\s*::\s*{name}"
+            ),
         ),
     ];
     let mut out = Vec::new();
@@ -4118,10 +4134,8 @@ fn scan_code(src: &str) -> String {
 fn renames(code: &str, ty: &str) -> bool {
     // SEAM-01 INV-WS-40: (0.62, /check-security MED-2 on #614) aliases are read with their brackets ([`type_aliases`])
     // SEAM-01 INV-WS-40: (0.62, plan §8.2) also `use …::Ty::{self as X}`
-    Regex::new(&format!(
-        r"\b{ty}(?:\s+as\b|\s*::\s*\{{[^}}]*\bself\s+as\b)"
-    ))
-    .is_ok_and(|re| re.is_match(code))
+    Regex::new(&format!(r"\b{ty}(?:\s+as\b|\s*::\s*\{{[^;]*\bself\s+as\b)"))
+        .is_ok_and(|re| re.is_match(code))
         || aliases_name(code, ty)
 }
 
@@ -8899,6 +8913,39 @@ mod tests {
         );
         assert!(dev("nv-stx-storage", "fn for_test() {}\n").is_empty());
         assert!(!renames_by_use_or_type("use x::{Lbas};", "Lb"));
+        // DENY (re-verify and /check-security LOW-2 on 251c0683): an owner of one `for_test` row is exempt for its own
+        // types only, so CP-019 product code reaching MetadataScope by an associated type, or a non-owned receiver, is
+        // refused; generic arguments on the type (`<Ty<>>::ctor`) for dev-only and kernel-only types; a `{self as X}`
+        // after an empty group (/check-security LOW-1)
+        let cp019 = |src: &str| dev("nv-stx-cp-019-tikv-metadata", src);
+        for src in [
+            "fn f() { let _ = <<Option<nv_stx_metadata::MetadataScope> as IntoIterator>::Item>::for_test(p); }\n",
+            "fn f() { let _ = <nv_stx_metadata::MetadataScope<>>::for_test(p); }\n",
+            "fn f(s: S) { let _ = s.for_test(); }\n",
+            "fn f() { let _ = Other::for_test(p); }\n",
+        ] {
+            assert!(!cp019(src).is_empty(), "{src}");
+        }
+        assert!(
+            kernel_only_constructor_violations(
+                "nv-stx-lb",
+                "fn f(p: P) { let _ = <RequestContext<>>::mint(p); }\n"
+            )
+            .iter()
+            .any(|x| x.contains("calls RequestContext::mint"))
+        );
+        assert!(renames(
+            "use nv_stx_types::context::RequestContext::{{}, self as R};",
+            "RequestContext"
+        ));
+        // PRESERVE: the owner's own type and `Self`, plain or path-qualified, in its product code
+        for src in [
+            "fn f() { let _ = LbAdapterFixture::for_test(p); }\n",
+            "fn f() { let _ = crate::test_doubles::LbAdapterFixture::for_test(p); }\n",
+            "impl LbAdapterFixture { fn g() -> Self { Self::for_test(p) } }\n",
+        ] {
+            assert!(cp019(src).is_empty(), "{src}: {:#?}", cp019(src));
+        }
     }
 
     /// CT-WS-65, /check-security MED-2 x6p on #614 (SEAM-01 0.53, plan §17.2 T4): the `mod x;` children of a file
