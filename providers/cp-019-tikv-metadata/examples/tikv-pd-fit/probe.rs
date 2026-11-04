@@ -724,15 +724,19 @@ mod tests {
     const TLS13: &[&rustls::SupportedProtocolVersion] = &[&rustls::version::TLS13];
 
     /// A TLS 1.3 server on loopback presenting `leaf` (chained to the run's `meta` CA) that answers every accepted
-    /// connection with an HTTP/1.1 200. Serves `n` connections, then exits.
-    fn tls_server(leaf: &Leaf, auth: Auth<'_>, n: usize) -> SocketAddr {
-        tls_server_with(leaf, auth, n, TLS13, Reply::Http200)
+    /// connection with an HTTP/1.1 200. It serves until the test process exits, one thread per connection.
+    ///
+    /// Never a fixed number of connections: tests run in parallel, and a sibling's probe can reach this listener (a
+    /// freed port handed out again). A server that stopped after `n` accepts lost its own test's connections to such a
+    /// probe (main's aarch64 ci, 4 November 2026). Holding the listener for the process's lifetime also keeps its port
+    /// out of reuse, and a thread per connection keeps a silent stray connection from stalling the next one.
+    fn tls_server(leaf: &Leaf, auth: Auth<'_>) -> SocketAddr {
+        tls_server_with(leaf, auth, TLS13, Reply::Http200)
     }
 
     fn tls_server_with(
         leaf: &Leaf,
         auth: Auth<'_>,
-        n: usize,
         versions: &[&'static rustls::SupportedProtocolVersion],
         reply: Reply,
     ) -> SocketAddr {
@@ -759,83 +763,111 @@ mod tests {
         let l = TcpListener::bind("127.0.0.1:0").unwrap();
         let addr = l.local_addr().unwrap();
         std::thread::spawn(move || {
-            for s in l.incoming().take(n) {
+            for s in l.incoming() {
                 let Ok(mut s) = s else { continue };
-                let _ = s.set_read_timeout(Some(Duration::from_secs(5)));
-                let Ok(mut c) = rustls::ServerConnection::new(Arc::clone(&cfg)) else {
-                    continue;
-                };
-                match reply {
-                    Reply::Http200 => {
-                        let mut st = rustls::Stream::new(&mut c, &mut s);
-                        let mut buf = [0u8; 256];
-                        // a refused client certificate surfaces here; rustls writes the alert before returning
-                        if st.read(&mut buf).is_ok() {
-                            let _ = st.write_all(b"HTTP/1.1 200 OK\r\ncontent-length: 2\r\n\r\nok");
-                            let _ = st.flush();
+                let cfg = Arc::clone(&cfg);
+                std::thread::spawn(move || {
+                    let _ = s.set_read_timeout(Some(Duration::from_secs(5)));
+                    let Ok(mut c) = rustls::ServerConnection::new(cfg) else {
+                        return;
+                    };
+                    match reply {
+                        Reply::Http200 => {
+                            let mut st = rustls::Stream::new(&mut c, &mut s);
+                            let mut buf = [0u8; 256];
+                            // a refused client certificate surfaces here; rustls writes the alert before returning
+                            if st.read(&mut buf).is_ok() {
+                                let _ =
+                                    st.write_all(b"HTTP/1.1 200 OK\r\ncontent-length: 2\r\n\r\nok");
+                                let _ = st.flush();
+                            }
                         }
-                    }
-                    Reply::ByPath => {
-                        let mut st = rustls::Stream::new(&mut c, &mut s);
-                        let mut buf = [0u8; 256];
-                        if let Ok(k) = st.read(&mut buf) {
-                            let reply: &[u8] = if buf[..k].starts_with(b"GET /metrics ") {
-                                b"HTTP/1.1 200 OK\r\ncontent-length: 2\r\n\r\nok"
-                            } else {
-                                b"HTTP/1.1 404 Not Found\r\ncontent-length: 0\r\n\r\n"
-                            };
-                            let _ = st.write_all(reply);
-                            let _ = st.flush();
+                        Reply::ByPath => {
+                            let mut st = rustls::Stream::new(&mut c, &mut s);
+                            let mut buf = [0u8; 256];
+                            if let Ok(k) = st.read(&mut buf) {
+                                let reply: &[u8] = if buf[..k].starts_with(b"GET /metrics ") {
+                                    b"HTTP/1.1 200 OK\r\ncontent-length: 2\r\n\r\nok"
+                                } else {
+                                    b"HTTP/1.1 404 Not Found\r\ncontent-length: 0\r\n\r\n"
+                                };
+                                let _ = st.write_all(reply);
+                                let _ = st.flush();
+                            }
                         }
-                    }
-                    Reply::CloseNotify => {
-                        while c.is_handshaking() {
-                            if c.complete_io(&mut s).is_err() {
-                                break;
+                        Reply::CloseNotify => {
+                            while c.is_handshaking() {
+                                if c.complete_io(&mut s).is_err() {
+                                    break;
+                                }
                             }
                         }
                     }
-                }
-                c.send_close_notify();
-                let _ = c.complete_io(&mut s);
+                    c.send_close_notify();
+                    let _ = c.complete_io(&mut s);
+                });
             }
         });
         addr
     }
 
-    /// A plaintext listener that answers like an HTTP server (the falsification for "not TLS").
-    fn plain_server(n: usize) -> SocketAddr {
+    /// A plaintext listener that answers like an HTTP server (the falsification for "not TLS"). Like `tls_server`, it
+    /// serves until the process exits, one thread per connection.
+    fn plain_server() -> SocketAddr {
         let l = TcpListener::bind("127.0.0.1:0").unwrap();
         let addr = l.local_addr().unwrap();
         std::thread::spawn(move || {
-            for s in l.incoming().take(n) {
+            for s in l.incoming() {
                 let Ok(mut s) = s else { continue };
-                let mut buf = [0u8; 512];
-                let _ = s.read(&mut buf);
-                let _ = s.write_all(b"HTTP/1.1 400 Bad Request\r\ncontent-length: 0\r\n\r\n");
+                std::thread::spawn(move || {
+                    let _ = s.set_read_timeout(Some(Duration::from_secs(5)));
+                    let mut buf = [0u8; 512];
+                    let _ = s.read(&mut buf);
+                    let _ = s.write_all(b"HTTP/1.1 400 Bad Request\r\ncontent-length: 0\r\n\r\n");
+                });
             }
         });
         addr
     }
 
     /// A plaintext HTTP/2 server: answers the h2 preface with a SETTINGS frame and drops anything else (as a plaintext
-    /// gRPC server does with a TLS ClientHello).
-    fn h2c_server(n: usize) -> SocketAddr {
+    /// gRPC server does with a TLS ClientHello). Like `tls_server`, it serves until the process exits.
+    fn h2c_server() -> SocketAddr {
         let l = TcpListener::bind("127.0.0.1:0").unwrap();
         let addr = l.local_addr().unwrap();
         std::thread::spawn(move || {
-            for s in l.incoming().take(n) {
+            for s in l.incoming() {
                 let Ok(mut s) = s else { continue };
-                let _ = s.set_read_timeout(Some(Duration::from_secs(5)));
-                let mut buf = [0u8; 64];
-                if let Ok(k) = s.read(&mut buf)
-                    && buf[..k].starts_with(b"PRI * HTTP/2.0")
-                {
-                    let _ = s.write_all(&[0, 0, 0, 4, 0, 0, 0, 0, 0]);
-                }
+                std::thread::spawn(move || {
+                    let _ = s.set_read_timeout(Some(Duration::from_secs(5)));
+                    let mut buf = [0u8; 64];
+                    if let Ok(k) = s.read(&mut buf)
+                        && buf[..k].starts_with(b"PRI * HTTP/2.0")
+                    {
+                        let _ = s.write_all(&[0, 0, 0, 4, 0, 0, 0, 0, 0]);
+                    }
+                });
             }
         });
         addr
+    }
+
+    /// An address where nothing listens, deterministically: the returned listener holds `127.0.0.1:P` (the caller
+    /// keeps it alive while it probes), and the probe goes to `127.0.0.2:P`. Every server in these tests binds
+    /// `127.0.0.1` explicitly, and while our socket listens on `127.0.0.1:P` no wildcard `0.0.0.0:P` bind can succeed
+    /// (Linux refuses a wildcard bind that overlaps a listening socket, even with `SO_REUSEADDR`), so the connect is
+    /// refused. A freed port (bind, drop, probe) is not closed: a parallel test's server can be handed it.
+    fn closed_addr() -> (TcpListener, SocketAddr) {
+        let hold = TcpListener::bind("127.0.0.1:0").unwrap();
+        let port = hold.local_addr().unwrap().port();
+        (hold, SocketAddr::from(([127, 0, 0, 2], port)))
+    }
+
+    /// The "nothing listening" probes must have been refused (an unrouted `127.0.0.2` would be another transport error
+    /// and would let the tests pass while testing something else).
+    fn all_refused(m: &[(Case, Outcome)]) -> bool {
+        m.iter()
+            .all(|(_, o)| matches!(o, Outcome::Transport { detail } if detail.contains("refused")))
     }
 
     fn matrix(pki: &RunPki, addr: SocketAddr) -> Vec<(Case, Outcome)> {
@@ -849,7 +881,7 @@ mod tests {
     #[test]
     fn only_the_valid_meta_leaf_passes_a_verifying_listener() {
         let pki = RunPki::generate("t").unwrap();
-        let addr = tls_server(&pki.server, Auth::Require(&pki.meta_ca_der), 5);
+        let addr = tls_server(&pki.server, Auth::Require(&pki.meta_ca_der));
         let m = matrix(&pki, addr);
         for (c, o) in &m {
             match c {
@@ -881,7 +913,7 @@ mod tests {
     #[test]
     fn a_listener_that_serves_without_a_client_certificate_fails() {
         let pki = RunPki::generate("t").unwrap();
-        let addr = tls_server(&pki.server, Auth::None, 5);
+        let addr = tls_server(&pki.server, Auth::None);
         let m = matrix(&pki, addr);
         assert!(m[0].1.accepted(), "{m:?}");
         assert!(matches!(listener_verdict(&m), Verdict::Fail(r) if r.contains("a-no-client-cert")));
@@ -892,7 +924,7 @@ mod tests {
     #[test]
     fn a_clean_close_without_an_alert_counts_as_accepted() {
         let pki = RunPki::generate("t").unwrap();
-        let addr = tls_server_with(&pki.server, Auth::None, 5, TLS13, Reply::CloseNotify);
+        let addr = tls_server_with(&pki.server, Auth::None, TLS13, Reply::CloseNotify);
         let m = matrix(&pki, addr);
         assert!(
             matches!(m[0].1, Outcome::Accepted { bytes: 0, .. }),
@@ -904,7 +936,6 @@ mod tests {
         let addr = tls_server_with(
             &pki.server,
             Auth::Require(&pki.meta_ca_der),
-            5,
             TLS13,
             Reply::CloseNotify,
         );
@@ -917,7 +948,7 @@ mod tests {
     #[test]
     fn a_listener_serving_plaintext_h2_fails() {
         let pki = RunPki::generate("t").unwrap();
-        let addr = h2c_server(5);
+        let addr = h2c_server();
         let m = matrix(&pki, addr);
         assert!(m[..4].iter().all(|(_, o)| !o.accepted()), "{m:?}");
         assert!(m[4].1.accepted(), "{m:?}");
@@ -932,7 +963,6 @@ mod tests {
         let addr = tls_server_with(
             &pki.server,
             Auth::Require(&pki.meta_ca_der),
-            5,
             &[&rustls::version::TLS12],
             Reply::Http200,
         );
@@ -952,7 +982,7 @@ mod tests {
         let pki = RunPki::generate("t").unwrap();
         let c = Clients::new(&pki).unwrap();
         let n = STATUS_PATHS.len();
-        let addr = tls_server_with(&pki.server, Auth::None, n, TLS13, Reply::ByPath);
+        let addr = tls_server_with(&pki.server, Auth::None, TLS13, Reply::ByPath);
         let got = endpoint_census(addr, &c.anonymous_http1, STATUS_PATHS);
         assert_eq!(got.len(), n);
         for (p, o) in &got {
@@ -967,7 +997,7 @@ mod tests {
             );
         }
         // DENY half: a verifying listener answers no path to a client without a certificate
-        let addr = tls_server(&pki.server, Auth::Require(&pki.meta_ca_der), n);
+        let addr = tls_server(&pki.server, Auth::Require(&pki.meta_ca_der));
         let got = endpoint_census(addr, &c.anonymous_http1, STATUS_PATHS);
         assert!(got.iter().all(|(_, o)| !o.accepted()), "{got:?}");
     }
@@ -980,22 +1010,21 @@ mod tests {
         let pki = RunPki::generate("t").unwrap();
         let other = RunPki::generate("other").unwrap();
         // refuses every TLS case (trusts another CA) and the plaintext preface (rustls rejects it)
-        let addr = tls_server(&pki.server, Auth::Require(&other.meta_ca_der), 5);
+        let addr = tls_server(&pki.server, Auth::Require(&other.meta_ca_der));
         let m = matrix(&pki, addr);
         assert_eq!(serves_nothing_verdict(true, &m), Verdict::Pass, "{m:?}");
         assert!(matches!(
             serves_nothing_verdict(false, &m),
             Verdict::Fail(_)
         ));
-        let addr = h2c_server(5);
+        let addr = h2c_server();
         let m = matrix(&pki, addr);
         assert!(
             matches!(serves_nothing_verdict(true, &m), Verdict::Fail(r) if r.contains("e-plaintext-h2"))
         );
-        let l = TcpListener::bind("127.0.0.1:0").unwrap();
-        let addr = l.local_addr().unwrap();
-        drop(l);
+        let (_hold, addr) = closed_addr();
         let m = matrix(&pki, addr);
+        assert!(all_refused(&m), "{m:?}");
         assert!(
             matches!(serves_nothing_verdict(true, &m), Verdict::NoData(_)),
             "{m:?}"
@@ -1006,7 +1035,7 @@ mod tests {
     #[test]
     fn a_plaintext_listener_fails() {
         let pki = RunPki::generate("t").unwrap();
-        let addr = plain_server(5);
+        let addr = plain_server();
         let m = matrix(&pki, addr);
         assert!(matches!(m[0].1, Outcome::NotTls { .. }), "{m:?}");
         assert!(matches!(listener_verdict(&m), Verdict::Fail(r) if r.contains("not TLS")));
@@ -1018,7 +1047,7 @@ mod tests {
     fn a_refused_positive_control_is_no_data() {
         let pki = RunPki::generate("t").unwrap();
         let other = RunPki::generate("other").unwrap();
-        let addr = tls_server(&pki.server, Auth::Require(&other.meta_ca_der), 5);
+        let addr = tls_server(&pki.server, Auth::Require(&other.meta_ca_der));
         let m = matrix(&pki, addr);
         assert!(m.iter().all(|(_, o)| !o.accepted()), "{m:?}");
         assert!(
@@ -1029,11 +1058,10 @@ mod tests {
     /// Nothing listening is a transport outcome: NO DATA, never a refusal.
     #[test]
     fn nothing_listening_is_no_data() {
-        let l = TcpListener::bind("127.0.0.1:0").unwrap();
-        let addr = l.local_addr().unwrap();
-        drop(l);
+        let (_hold, addr) = closed_addr();
         let pki = RunPki::generate("t").unwrap();
         let m = matrix(&pki, addr);
+        assert!(all_refused(&m), "{m:?}");
         assert!(matches!(m[3].1, Outcome::Transport { .. }), "{m:?}");
         assert!(matches!(listener_verdict(&m), Verdict::NoData(_)));
     }
