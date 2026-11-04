@@ -1431,7 +1431,6 @@ fn ct_s3_49_internal_errors_render_nothing_but_the_request_id() {
 /// byte-identical documents apart from `<RequestId>` (INV-ERR-07: pre-authentication errors never reveal whether a
 /// credential exists).
 #[test]
-#[ignore = "red until #661 (SEAM-14 0.21, template parity) is on the base (plan-c2 Q-e)"]
 fn ct_s3_49_unknown_and_revoked_keys_render_alike() {
     let a = adapter();
     let t = ErrorTarget {
