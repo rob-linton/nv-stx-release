@@ -3,9 +3,9 @@
 | Field | Value |
 |---|---|
 | Seam ID / slug / code | SEAM-04 / persistence-format / PF |
-| Version | 0.11 (draft for M0 freeze) |
+| Version | 0.12 (draft for M0 freeze) |
 | Status | Draft: [ARCH] items are architecture decisions; [PROPOSED] items need M0 review |
-| Date | 3 November 2026 |
+| Date | 4 November 2026 |
 | Guarding skill | `.claude/skills/nv-stx-seam-persistence-format/SKILL.md` |
 | nv-stx services and tools involved | **nv-stx-storage** (hosts the kernel guards and the CP-014 XFS provider that produces, reads, verifies, relocates and reclaims every on-disk structure; also hosts CP-009/010/011 transforms, CP-012 EC, CP-013 placement, CP-016 repair, CP-017 GC/compaction and CP-005 backup as trusted in-process providers); **nv-stx-agent** with its built-in management host (serves node `/storage-discoveries` and pool lifecycle routes, reports pool/device inventory, runs the proposed privileged provisioning helper; its own host journal must never live on a CP-014 pool); **nv-stx-lb** (never touches pools; receives only decoded, authorised bytes and non-authoritative placement hints; in combined profiles it shares the card but not the pool root); **nv-stx-kms** (supplies the wrapped-DEK/key-context content of the envelope extension for encrypted records only; never stores its own state on CP-014 pools); **nv-stx-verifier** (service name: [PROPOSED] decision, named by product owner 31 Oct 2026; admits the storage node identity before the kernel issues store capabilities to it; replacement cards and media get fresh identities); **nv-stx-console** (service name: [PROPOSED] decision, named by product owner 31 Oct 2026; distributes the signed CP-014/CP-012 provider packages and shows pool health through the management API; never receives segment bytes); **extension host and isolated plugin workers** (provider traits live behind the extension host; tenant workers never receive pool paths, locators or devices); **nv-stxctl** (`pool` lifecycle commands and read-only integrity inspection, `storage inspect`, through the management API); **nv-stx-plugin** and **pdk-mcp** (developer scenarios on the physical card: disposable development pool, format round-trip and recovery scenarios, development-only labelling of evidence); third parties: Linux XFS/VFS (fsync, openat2, project quotas), device firmware (flush/FUA, power-loss protection), TiKV/PD (stores locators, segment inventory and manifest page values through CP-019), NVIDIA DOCA erasure-coding/compress/aes-gcm (buffer operations only) |
 | Owning crates | `crates/nv-stx-format/` (pure on-disk codecs, no I/O; `[package.metadata.nv-stx] seams-owned = ["SEAM-04"]`, `seams-consumed = ["SEAM-02", "SEAM-20"]`), `crates/nv-stx-encoded-store/` (`EncodedStore`/`ProtectionProvider`/`PoolLifecycle` traits, durability receipts, store scopes; `seams-owned = ["SEAM-04"]`; it also houses the type of SEAM-05's `ProtectionReceipt`, whose semantics SEAM-05 owns, per SEAM-01 §3.4). Primary implementation: `providers/cp-014-xfs-store/` (`seams-consumed` includes `"SEAM-04"`). Identity types (`RecordId`, `SegmentId`, `PoolId`, `AllocationId`, `EcGroupId`, `ManifestId`, tenant/namespace/security-domain/node/cluster IDs) and representation tags (`ReprTag`) are owned by `crates/nv-stx-types/` (SEAM-02); this seam owns only their on-disk placement and byte encoding |
@@ -1172,12 +1172,44 @@ checksums before use (MVP §12 L886). [ARCH] A checksum does not prove cryptogra
 3. Read the prefix (normally the first 4 KiB of the span); decode; reject unknown required features, critical TLVs,
    codes or versions; check `record_id`, tenant, namespace, security domain against the scope and the request.
 4. Raw record and partial range: read only the blocks covering the range; verify their CRCs. Otherwise read the whole
-   payload, verify block CRCs, `payload_crc32c` and the trailer.
+   payload, verify block CRCs, `payload_crc32c` and the trailer. Since 0.12 a range read (`req.range` is `Some`)
+   works as follows [PROPOSED] (INV-PF-50, CT-PF-51):
+   - The requested `[start, start + len)` may be unaligned. The store aligns it to its **covering window**
+     `[⌊start / cbs⌋ × cbs, min(⌈(start + len) / cbs⌉ × cbs, stored_length))`, where `cbs` is the record's
+     `check_block_size`. It reads only that window, verifies every block of it against the record's block table, and
+     writes it to `buf[0 .. window_len]`.
+   - A covering window longer than `MAX_READ_WINDOW` (§3.22) or than `buf` is `PF_LENGTH_OVERFLOW`. That is decided
+     after the prefix decode and before any payload byte is read: refused, never truncated (small ranges never read a
+     whole object [ARCH] (MVP §18 L1232)).
+   - `payload` and `verified` are exactly the covering window. `blocks` carries that window's CRCs, copied from the
+     record's decoded block table, which the prefix CRC protects and step 3 ties to the record's identity; they are
+     never computed from the bytes read. The store never returns bytes outside the covering window: a reader that
+     wants the requested sub-range narrows to it at `start − verified.start`.
+   - A whole read (`req.range` is `None`) returns `blocks: None`. Its check stays the trailer and `payload_crc32c`,
+     and it is never bounded by `MAX_READ_WINDOW`.
+   - §3.8 range-checks `check_block_size` (4 KiB-1 MiB) but does not require a power of two. A reader that splits a
+     range at power-of-two window boundaries can therefore receive `PF_LENGTH_OVERFLOW` for a CRC-valid record with an
+     odd block size; it fails closed and serves nothing.
 5. Return an `EncodedRecord` whose typed buffer kind follows the stored representation (`Raw`, `Compressed`,
    `Encrypted`; SEAM-09) plus the parsed header. PF never decompresses or decrypts; the namespace worker does, after
    integrity verification [ARCH] (MVP §12 L900).
 6. On CRC failure: return `PF_CHECKSUM_MISMATCH` with the locator, report to CP-016 for repair, and let SEAM-05 read
    another copy. Never return bytes that failed verification.
+
+What a reader of `read_record` does with the result (0.12) [PROPOSED]:
+- A reader mints `Verified` only through SEAM-09's record verifier (`HostLease::into_verified`, SEAM-09 §3.4, 0.12).
+  The store's verification is never the reader's only check (the deferral of D36 X5-c1).
+- For a range read the reader builds SEAM-09's `CheckRange::Blocks` from `EncodedRecord.blocks`: the store's word,
+  as SEAM-05 OD-IO-21 (b) accepts. First it checks that `verified` is the covering window of the range it asked for,
+  that `blocks` names that window's first block and block count at the header's `check_block_size`, and that the
+  payload is the window's length. Without that check, a window shifted by whole blocks with its own correct CRCs would
+  pass the verifier, which checks only CRC against bytes and length against `first_block`.
+- The GET slot limit (nv-stx ruling, option (b), 4 November 2026). The object engine's GET refuses a record whose
+  `stored_length` exceeds its read slot, for every GET kind (whole object, record-aligned range and sub-record
+  range), with one code and before any read or lease. This is a stated limit tied to the deployment rule "GET slot ≥
+  maximum record size" (`max_record_payload`, §3.22), which SEAM-21 and SEAM-19 slot sizing are to guarantee. Serving
+  such a record as block windows, with the whole-object digest, is later work. Within a record that fits, a
+  sub-record range reads only its covering block windows, each at most `min(slot, MAX_READ_WINDOW)` long.
 
 ### 3.18 Relocation, compaction and reclamation
 
@@ -1341,7 +1373,10 @@ pub struct WriteBatch<'a> { pub lane: LaneClass, pub media: MediaClass, pub reco
 
 pub struct ReadRequest { pub record_id: RecordId, pub locator: RecordLocatorV1, pub range: Option<StoredRange> }
 
-pub struct EncodedRecord<B> { pub header: RecordHeaderV1, pub payload: B, pub verified: VerifiedExtent }
+pub struct EncodedRecord<B> {
+    pub header: RecordHeaderV1, pub payload: B, pub verified: VerifiedExtent,
+    pub blocks: Option<VerifiedBlocks>,    // 0.12: Some exactly for a range read (§3.17 step 4, §3.21a)
+}
 
 /// Node-local persistence. Implemented by CP-014. Static dispatch in the hot path; a `dyn` adapter exists for
 /// conformance substitution tests (MVP §4 L343: no per-byte virtual dispatch).
@@ -1387,7 +1422,8 @@ pub trait ProtectionProvider: Send + Sync + 'static {
     fn protect(&self, scope: &ProtectScope, req: ProtectRequest<'_>)
         -> impl Future<Output = Result<ProtectionReceipt /* SEAM-05 §3.11 */, PfError>> + Send;
     fn read_protected<B: AlignedBufMut>(&self, scope: &ProtectScope, subject: ProtectedSubject, range: StoredRange, buf: B)
-        -> impl Future<Output = Result<EncodedRecord<B>, PfError>> + Send;   // healthy EC: data fragments only
+        -> impl Future<Output = Result<EncodedRecord<B>, PfError>> + Send;   // healthy EC: data fragments only;
+                                                                            // `blocks` for EC reads: deferred with this trait (M2)
     fn rebuild(&self, scope: &ProtectScope, plan: RebuildPlan)
         -> impl Future<Output = Result<ProtectionReceipt /* SEAM-05 §3.11 */, PfError>> + Send;
 }
@@ -1404,12 +1440,13 @@ owner. Everything the subset leaves out is **deferred, never stood in for**.
 |---|---|
 | `PfError` | SEAM-20 `NvStxError` carrying a registered `PF_*` code. There is no separate type |
 | `EncodedBuf<'a>` | `&'a [u8]`: the bytes of a SEAM-09 kernel `HostLease` (`view()`), or of any in-process buffer the caller borrows for the whole call. A shared borrow cannot be written by anyone while the call runs, so it meets §3.15 step 2 ("write only from a buffer the store owns"). The caller copies a buffer that a peer, a worker or another process can still write before passing it. No buffer trait is defined here (SEAM-09 owns buffer types) |
-| `AlignedBufMut` | `&mut [u8]` (for example a `HostLease::spare(n)`, committed by the caller afterwards). Buffered I/O (OD-PF-05 (a)) needs no alignment. An aligned buffer type arrives with `O_DIRECT`, which is deferred |
+| `AlignedBufMut` | `&mut [u8]` (for example a `HostLease::spare(n)`, committed by the caller afterwards). Buffered I/O (OD-PF-05 (a)) needs no alignment. An aligned buffer type arrives with `O_DIRECT`, which is deferred. Since 0.12 its length is at least the covering window's length for a range read (§3.17 step 4) and at least `stored_length` for a whole read; the store writes from `buf[0]` and the caller commits `payload.len()` bytes |
 | `Representation` | `{ representation_version: u16, chunking: ReprTag, checksum_code: u16, compression: ReprTag, encryption: ReprTag }`, using SEAM-02 `ReprTag`s and echoed from the written header (INV-PF-30) |
 | `PackageDigest` | SEAM-02 `ArtifactDigest` (§3.7b there; SEAM-19 owns its meaning): the digest of the artifact containing CP-014, given to the store at construction. SEAM-16 to confirm the alias |
 | `FlushProfileCode` | The §3.5 `flush_profile_code` enum (`nv-stx-format::desc::FlushProfile`), with `Qualification` from the same table |
 | `StoredRange` | `{ start: u64, len: u64 }` within the stored payload, with `start + len ≤ stored_length` (checked) |
-| `VerifiedExtent` | The `StoredRange` actually read and verified |
+| `VerifiedExtent` | The `StoredRange` actually read and verified: `[0, stored_length)` for a whole read; for a range read, since 0.12, exactly the covering window of §3.17 step 4 (INV-PF-50) |
+| `VerifiedBlocks` (0.12) | `{ check_block_size: u32, first_block: u64, count: u32, crcs: [u32; MAX_VERIFIED_BLOCKS] }` in `EncodedRecord.blocks`, `Some` exactly for a range read. Fields are private. The one constructor, `VerifiedBlocks::from_table`, copies a slice of the record's decoded block table and refuses more than `MAX_VERIFIED_BLOCKS` entries (`PF_LENGTH_OVERFLOW`). Accessors read it; `crcs()` is exactly `count` entries. It is fixed-size and `Copy` (1 KiB inline), so a reader carries it with its lease without allocating. The CRCs are the blocks `verified` covers, never computed from the bytes read (INV-PF-50) |
 | `ReadRequest` | `{ record_id, security_domain: SecurityDomainId, locator, range: Option<StoredRange> }`. §3.21's form lacks the domain. A segment holds one domain (INV-PF-07), and CP-014 checks a segment's owner, domain included, on every open (INV-PF-09). The record directory knows the domain, so the reader names it, and a mismatch is `PF_OWNERSHIP_MISMATCH`. The check is never dropped |
 
 **In the subset:**
@@ -1417,6 +1454,9 @@ owner. Everything the subset leaves out is **deferred, never stood in for**.
 - `StoreOps` with `WRITE` and `READ` only. Any other bit is refused (`PF_OWNERSHIP_MISMATCH`).
 - `RecordWrite`, `WriteBatch`, `ReadRequest`, `EncodedRecord` and `DurabilityReceipt` (§3.16's fields, with the
   mapping above).
+- Since 0.12: `EncodedRecord.blocks`, `VerifiedBlocks`, and the constants `MAX_READ_WINDOW` and `MAX_VERIFIED_BLOCKS`
+  (§3.22), with the range-read contract of §3.17 step 4. CP-014 reads the covering window straight into the caller's
+  buffer and copies the CRCs from its decoded prefix, with no allocation in the warm range path.
 - `EncodedStore { write_records, read_record }`. In CP-014, `write_records` checks the scope before any I/O, then:
   - a WRITE op is required, with `writer_epoch` present;
   - the allocation's `ALLOC.desc` (§3.6) must be `Active` and name this pool and the scope's tenant, namespace,
@@ -1449,6 +1489,8 @@ owner. Everything the subset leaves out is **deferred, never stood in for**.
 | `max_record_payload` | 4 MiB | ≤ 16 MiB | [PROPOSED] |
 | `record_alignment` | 4096 B | 512–65536, power of two | [PROPOSED] (OD-PF-03) |
 | `check_block_size` | 64 KiB | 4 KiB–1 MiB | [PROPOSED] |
+| `MAX_READ_WINDOW` (0.12) | 1 MiB | fixed: the longest covering window of one range read (§3.17 step 4); equal to the largest `check_block_size`, so every record admits a one-block window. Not coupled to any reader's slot | [PROPOSED]; small ranges never read a whole object [ARCH] (MVP §18 L1232) |
+| `MAX_VERIFIED_BLOCKS` (0.12) | 256 | fixed: `MAX_READ_WINDOW` / the smallest `check_block_size` (4 KiB) | [PROPOSED] |
 | Manifest page max | 32 KiB including header and CRC / ≤ 509 64-byte entries | fixed; fits SEAM-03's ≤ 64 KiB value bound, which stores the page verbatim | [PROPOSED] (OD-PF-07, closed) |
 | Group commit window | 2 ms or 8 MiB | measured in M0 | [PROPOSED] (OD-PF-15) |
 | Submission depth per device | 64 | bounded | [ARCH] bounded (MVP §5 L377); value [PROPOSED] |
@@ -1590,6 +1632,7 @@ The on-disk format is the same in both profiles (INV-PF-27).
 | INV-PF-47 | A segment is reclaimed only when both obligations hold: object/chunk pins and the TiKV MVCC retention that protects the covering inventory or recovery point. | [ARCH] | MVP §6 L405; CHECK §H1 L54 |
 | INV-PF-48 | A failed pool returns to `active` only after full verification, a recovery scan and kernel reconciliation of its storage generations. | [ARCH] reconciliation before a returning node rejoins; [PROPOSED] per-pool application | MVP §17 L1208 |
 | INV-PF-49 | Data-integrity and throughput qualification of the persistence path is re-run whenever any matrix component (BlueField SKU, DOCA/BSP/firmware, kernel, device, CP-014 build) changes; BF3 development evidence never implies BF3 production storage support or BF4-equivalent throughput. | [ARCH] | MVP §19 L1408 |
+| INV-PF-50 | A range read returns exactly the covering block window of the requested range (`payload` and `verified` are that window) and, in `EncodedRecord.blocks`, exactly the CRCs of the window's blocks copied from the record's decoded, prefix-CRC-protected block table, never computed from the bytes read. A whole read returns no blocks. A covering window longer than `MAX_READ_WINDOW` or than the caller's buffer is refused before any payload byte is read (0.12). | [ARCH] checksummed reads, no whole-object read for a small range; [PROPOSED] the window contract | MVP §9 L605; §18 L1232 |
 
 ## 5 Versioning and compatibility
 
@@ -1802,6 +1845,7 @@ Windows conformance, whose release gates are unchanged (MVP §21 L1566; PDE §7 
 | CT-PF-48 | Reclaim is refused while either an object/chunk pin or the TiKV MVCC retention covering the inventory point is still required (INV-PF-47) | real-card (with SEAM-03 fixtures) |
 | CT-PF-49 | Shared-profile namespace scope: two-namespace fixture on actual shared card services, XFS and TiKV/PD with separate owned records; foreign reads, scans, stale handles after cross-namespace capacity reuse and backup/restore requests fail without leaking names or content [ARCH] (MKT §11 L586; §17 L756-L757; CPD §6 L242) | real-card + multi-card |
 | CT-PF-50 | Integration evidence for every real-card/multi-card CT above uses CP-014 on actual on-card XFS; no VM, mock store, in-memory `EncodedStore` or host metadata fallback counts as integration evidence [ARCH] (MVP §18 L1335; MKT intro L11; CPD intro L11) (`bluefield` profile; `generic-host`: §3.24) | real-card (policy check on evidence bundles) |
+| CT-PF-51 | Range-read contract (INV-PF-50, 0.12), CP-014 on the build host's filesystem. An unaligned range returns exactly its covering window, its `verified` and the window's CRCs. The oracle is the test's own source payload: `crc32c_table` (the byte-table reference, independent of the `crc-fast` product path) over each block of the bytes the test wrote, never bytes re-read and never the store's table. A flipped byte in a covering block is `PF_CHECKSUM_MISMATCH` with no bytes; a flipped byte outside the window still reads. A covering window longer than `MAX_READ_WINDOW` or than `buf` is `PF_LENGTH_OVERFLOW`, paired with the same record read as a range of at most 1 MiB and whole (`blocks: None`). `VerifiedBlocks::from_table` refuses more than `MAX_VERIFIED_BLOCKS` CRCs. Range reads stay allocation-free once warm | unit |
 
 ## 11 Related seams
 
@@ -1814,7 +1858,7 @@ Windows conformance, whose release gates are unchanged (MVP §21 L1566; PDE §7 
 | SEAM-06 locking-fencing (LK) | its §3.3 registry lists the epochs PF stores; clock rules | `writer_epoch` = node placement epoch (SEAM-11 row of the §3.3 registry); PF defines no lane, segment or lease epoch |
 | SEAM-07 s3-api (S3) | S3 object, part and key limits must never be narrowed by record, segment or page bounds; S3 names never reach PF | MVP §8 L578-L582 limits |
 | SEAM-08 lb-storage-rpc (RPC) | storage⇄storage replication carries record batches and receipts; capability negotiation advertises format versions | `RecordWrite`, `DurabilityReceipt` wire forms |
-| SEAM-09 data-transport (TR) | typed, aligned, store-owned buffers; DMA fencing before reuse | `EncodedBuf`, `AlignedBufMut` |
+| SEAM-09 data-transport (TR) | typed, aligned, store-owned buffers; DMA fencing before reuse | `EncodedBuf`, `AlignedBufMut`; since 0.12 `EncodedRecord.blocks` feeds SEAM-09's `CheckRange::Blocks` (§3.17) |
 | SEAM-10 native-ffi (FFI) | DOCA EC/compress/AES-GCM used by CP-012/010/011 on buffers | none on disk |
 | SEAM-11 cluster-topology (TOP) | pool inventory, media class, failure domains, placement proposals (CP-013), topology generation, node placement epoch (stored as `writer_epoch`) | `PoolId`, `ProtectionPolicyRef`, topology generation, node placement epoch |
 | SEAM-12 network-topology (NET) | none directly; replication traffic plane | — |
@@ -2028,6 +2072,7 @@ Files that must change together when this seam changes (see router skill `nv-stx
 
 ## Changelog
 
+<!-- nv-stx:seam-changelog begin (generated: add a fragment under PLANS/architecture/seams/changelog/SEAM-04/, then the train's stamp PR runs `cargo xtask seam-stamp`; never edit this block) -->
 | Version | Date | Change |
 |---|---|---|
 | 0.1 | 31 October 2026 | Initial draft for the M0 freeze: pool/allocation/segment/record/manifest/stripe/locator layouts, code registry, `EncodedStore`/`ProtectionProvider`/`PoolLifecycle` traits, durability protocol, recovery, INV-PF-01..42, CT-PF-01..40, OD-PF-01..18 |
@@ -2047,3 +2092,5 @@ Files that must change together when this seam changes (see router skill `nv-stx
 | 0.9 | 2 November 2026 | Lane nv-stx5 (D36 WP-D0-15), HELD for review by the doc owner, lane nv-stx; all [PROPOSED]. §3.7 and §3.8 disagreed for a `record_alignment` above 4096. §3.8 says every record starts at a multiple of the alignment; §3.7 put the first record at 4096, right after the header block. §3.22 and OD-PF-03 allow 512..65536. §3.19 step 3 scanned from offset 4096, so a recovery of such a segment would have found no record there and truncated acknowledged data. The fixes: §3.7 defines `first_record_offset = max(4096, record_alignment)` and an unused gap `[4096, first_record_offset)` that is never written or read; §3.8, §3.14 and §3.19 step 3 use it. Code: `nv-stx-format::segment::first_record_offset`, which `verify_seal` (its walk's start) and `RecordLocatorV1`'s check against a header use. The CP-014 lane drops its refusal of alignments above 4096 (S4a, #371) and starts at `first_record_offset`. No byte layout or format version changes: for alignments up to 4096 the offset is the old 4096, and no segment with a larger alignment could exist (0.8 admitted none and the lane refused to write one). No code or ID is added or renumbered |
 | 0.10 | 3 November 2026 | D36 WP-D0-15 S4b-1, lane nv-stx5. HELD for review by lane nv-stx: SEAM-04 doc owner, SEAM-09 co-owner of the payload mapping, and WP-D0-13 consumer. All [PROPOSED]. New §3.21a, the write/read subset of §3.16/§3.21.<br>Names §3.16/§3.21 used but no seam defined are mapped onto existing owners' types: `PfError` = SEAM-20 `NvStxError`; `EncodedBuf<'a>` = `&'a [u8]` from a SEAM-09 kernel `HostLease` or another exclusively borrowed in-process buffer (the §3.15 step 2 ownership reading); `AlignedBufMut` = `&mut [u8]`; `Representation` = SEAM-02 `ReprTag`s; `PackageDigest` = SEAM-02 `ArtifactDigest` (SEAM-16 to confirm); `FlushProfileCode` = the §3.5 enum; `StoredRange` and `VerifiedExtent` = a checked range.<br>`ReadRequest` gains `security_domain`, because CP-014's owner check on every open includes the domain (INV-PF-07, INV-PF-09).<br>In the subset: `StoreScope` (WRITE/READ only), `RecordWrite`, `WriteBatch`, `ReadRequest`, `EncodedRecord`, `DurabilityReceipt`, and `EncodedStore { write_records, read_record }`.<br>The rest of §3.21 is deferred by name: the other methods and ops, `PoolLifecycle`, `ProtectionProvider`, the receipt's encoding, the OD-PF-05 worker pool (v1's futures do blocking I/O on the polling thread), the OD-PF-15 window, and the reserved `segment_generation` source. No byte layout, format version, code, INV, CT or OD is added or renumbered |
 | 0.11 | 3 November 2026 | D36 WP-D0-14 B4 for WP-D0-13 S2b-2 (lane nv-stx5; HELD; owner review lane nv-stx). §3.13 assigns the page format's identity as a SEAM-03 value body: `schema_id` `0x0401`, `schema_version` = `page_format_version` (1). SEAM-03 §3.5 requires the owning seam to assign the low byte of a verbatim body's `schema_id`; SEAM-03 0.13 registers ManifestPage `0x20` with it for the inline pages that the publication transaction writes (SEAM-05 E3). No byte layout, format version, code, INV, CT or OD is added or renumbered |
+| 0.12 | 4 November 2026 | D36 X5-c4, lane nv-stx6 (SEAM-04 owner); version assigned by the XO. Block-level sub-record ranges on the GET path; all [PROPOSED].<br>§3.17 step 4: a range read takes any `[start, start + len)` inside the payload. The store aligns it to the covering block window, reads and verifies only that window into `buf[0 .. window_len]`, and returns `payload` = `verified` = the window and `EncodedRecord.blocks` = the window's CRCs, copied from the record's decoded, prefix-CRC-protected block table. A whole read returns `blocks: None` and keeps the trailer and `payload_crc32c` check. A window longer than `MAX_READ_WINDOW` or `buf` is `PF_LENGTH_OVERFLOW` before any payload byte is read. An odd (non-power-of-two) `check_block_size` can make a power-of-two-windowed reader fail closed.<br>§3.17 also states what a reader does with the result: `Verified` only through SEAM-09's record verifier; `CheckRange::Blocks` from `blocks`, after checking that `verified` is the covering window of the range asked for (a shifted window with its own correct CRCs would otherwise verify); and the GET slot limit (nv-stx ruling, option (b), 4 November 2026): a record longer than the GET slot is refused for every GET kind with one code, tied to the deployment rule "slot ≥ maximum record size".<br>§3.21: `EncodedRecord` gains `blocks: Option<VerifiedBlocks>`; `ProtectionProvider::read_protected`'s `blocks` is deferred with the trait (M2). §3.21a: `VerifiedBlocks` (private fields, checked constructor, `Copy`, 1 KiB inline), the `VerifiedExtent` and `AlignedBufMut` rows for range reads. §3.22: `MAX_READ_WINDOW` = 1 MiB and `MAX_VERIFIED_BLOCKS` = 256. §11: the SEAM-09 row.<br>New INV-PF-50 and CT-PF-51. No byte layout, format version or code changes; `PF_LENGTH_OVERFLOW` is reused and `schemas/errors/pf.v1.toml` keeps ordinals 1-13 (header stamp only). SEAM-05 OD-IO-21 (b) already accepts the store's block word; a clarifying SEAM-09 §3.4 sentence (`Blocks` values come from `EncodedRecord.blocks`) is asked of SEAM-09's owner for its next version |
+<!-- nv-stx:seam-changelog end -->

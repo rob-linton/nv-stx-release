@@ -8,9 +8,13 @@
 //!     usable:
 //!     - writes: the wrong tenant, namespace, allocation or allocation generation against `ALLOC.desc`; a
 //!       non-active allocation; READ-only ops; a missing `writer_epoch`; a reserved op bit;
-//!     - reads: a READ under another namespace's scope, or naming the wrong security domain.
-//!   - PRESERVE: the matching scope writes and reads the real bytes.
+//!     - reads, whole and as a range (SEAM-04 0.12): a READ under another namespace's scope, naming the wrong
+//!       security domain, or a scope without READ.
+//!   - PRESERVE: the matching scope writes and reads the real bytes, whole and as a range.
 //! - T3: records of two security domains in one batch land in two segments (INV-PF-07).
+//! - CT-PF-51 (SEAM-04 0.12, INV-PF-50): a range read returns its covering block window and the window's table CRCs,
+//!   against the test's own `crc32c_table` oracle over the bytes it wrote; flipped bytes inside and outside the window;
+//!   windows longer than `MAX_READ_WINDOW` or the buffer refused before any block is verified.
 //!
 //! Development evidence on the build host's filesystem: no durability qualification is claimed (flush profile 99,
 //! `DevelopmentOnly`).
@@ -26,25 +30,28 @@
 mod common;
 
 use std::future::Future;
+use std::io::{Read, Seek, SeekFrom, Write};
 use std::pin::pin;
 use std::sync::Arc;
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::task::{Context, Poll, Waker};
 
 use common::*;
-use nv_stx_cp_014_xfs_store::lane::{SegmentOwner, allocation_dir};
+use nv_stx_cp_014_xfs_store::lane::{SegmentOwner, allocation_dir, segment_path};
 use nv_stx_cp_014_xfs_store::store::{SegmentIdSource, XfsStore, XfsStoreConfig};
 use nv_stx_encoded_store::store::{
-    EncodedStore, ReadRequest, RecordWrite, Representation, StoreOps, StoreScope, StoredRange,
-    WriteBatch,
+    EncodedStore, MAX_READ_WINDOW, MAX_VERIFIED_BLOCKS, ReadRequest, RecordWrite, Representation,
+    StoreOps, StoreScope, StoredRange, WriteBatch,
 };
 use nv_stx_errors::{ErrorCode, NvStxError, pf};
+use nv_stx_format::crc32c::crc32c_table;
 use nv_stx_format::desc::{
     AllocationDescriptorV1, AllocationState, FlushProfile, MediaClass, Qualification,
     encode_allocation_descriptor,
 };
 use nv_stx_format::record::{
-    CHECKSUM_CRC32C_BLOCKED, COMPRESSION_NONE, ENCRYPTION_NONE, RecordKind, Tlv,
+    CHECKSUM_CRC32C_BLOCKED, COMPRESSION_NONE, DecodeOptions, ENCRYPTION_NONE, RecordKind, Tlv,
+    decode_record_prefix,
 };
 use nv_stx_format::segment::LaneClass;
 use nv_stx_types::ArtifactDigest;
@@ -220,7 +227,67 @@ fn read_all(
     let rec = block_on(st.read_record(sc, req, &mut buf)).unwrap();
     assert_eq!(rec.header.record_id, *r.record_id.as_bytes());
     assert_eq!(rec.verified.len, r.stored_length);
+    // Rule (SEAM-04 §3.17 step 4, 0.12): a whole read carries no block table; its check is the trailer and
+    // payload_crc32c
+    assert!(rec.blocks.is_none(), "a whole read returns no blocks");
     rec.payload.to_vec()
+}
+
+/// The independent oracle of CT-PF-51: the byte-table reference CRC32C (`crc32c_table`, not the `crc-fast` product
+/// path) of each check block of the bytes the test wrote. Never bytes re-read from disk, never the store's table.
+fn table_crcs(payload: &[u8]) -> Vec<u32> {
+    payload
+        .chunks(CHECK_BLOCK as usize)
+        .map(|b| crc32c_table(0, b))
+        .collect()
+}
+
+/// The covering window of `[s, s + n)` in a `stored`-byte record, computed by the test from the §3.17 formula.
+fn window_of(s: u64, n: u64, stored: u64) -> (u64, u64) {
+    let cbs = u64::from(CHECK_BLOCK);
+    (s / cbs * cbs, ((s + n).div_ceil(cbs) * cbs).min(stored))
+}
+
+fn range_req(
+    r: &nv_stx_encoded_store::receipt::DurabilityReceipt,
+    start: u64,
+    len: u64,
+) -> ReadRequest {
+    ReadRequest {
+        record_id: r.record_id,
+        security_domain: r.security_domain,
+        locator: r.locator,
+        range: Some(StoredRange { start, len }),
+    }
+}
+
+/// The record's prefix length on disk, decoded by the format crate from the segment file.
+fn prefix_len_on_disk(pool: &Pool, r: &nv_stx_encoded_store::receipt::DurabilityReceipt) -> u64 {
+    let path = pool.file(&segment_path(&OWNER.allocation_id, &r.locator.segment_id));
+    let mut f = std::fs::File::open(path).unwrap();
+    let mut b = vec![0u8; 32 * 1024];
+    f.seek(SeekFrom::Start(r.locator.offset)).unwrap();
+    let n = f.read(&mut b).unwrap();
+    decode_record_prefix(&b[..n], &RawCodes, DecodeOptions::default())
+        .unwrap()
+        .prefix_len as u64
+}
+
+/// Flips one stored payload byte of `r` on disk, at payload offset `at`.
+fn flip_payload(pool: &Pool, r: &nv_stx_encoded_store::receipt::DurabilityReceipt, at: u64) {
+    let off = r.locator.offset + prefix_len_on_disk(pool, r) + at;
+    let path = pool.file(&segment_path(&OWNER.allocation_id, &r.locator.segment_id));
+    let mut f = std::fs::OpenOptions::new()
+        .read(true)
+        .write(true)
+        .open(path)
+        .unwrap();
+    let mut b = [0u8; 1];
+    f.seek(SeekFrom::Start(off)).unwrap();
+    f.read_exact(&mut b).unwrap();
+    b[0] ^= 0x40;
+    f.seek(SeekFrom::Start(off)).unwrap();
+    f.write_all(&b).unwrap();
 }
 
 #[test]
@@ -266,9 +333,10 @@ fn t1_write_and_read_through_the_encoded_store() {
     // a second batch syncs again: its receipt carries the next sync_seq
     let again = block_on(st.write_records(&sc, batch(&recs[..1]))).unwrap();
     assert_eq!(again[0].sync_seq, 2);
-    // a sub-range read returns exactly those bytes
+    // a sub-range read returns its covering block window (SEAM-04 0.12 §3.17 step 4, a stated contract change from
+    // 0.10's exact range): [100, 5100) at 4 KiB blocks is the window [0, 8192), and the requested bytes sit at 100
     let r = &receipts[1];
-    let mut buf = vec![0u8; 5000];
+    let mut buf = vec![0u8; 8192];
     let req = ReadRequest {
         record_id: r.record_id,
         security_domain: r.security_domain,
@@ -279,14 +347,18 @@ fn t1_write_and_read_through_the_encoded_store() {
         }),
     };
     let rec = block_on(st.read_record(&sc, req, &mut buf)).unwrap();
-    assert_eq!(rec.payload, &p1[100..5100]);
+    assert_eq!(rec.payload, &p1[..8192]);
     assert_eq!(
         rec.verified,
         StoredRange {
-            start: 100,
-            len: 5000
+            start: 0,
+            len: 8192
         }
     );
+    assert_eq!(&rec.payload[100..5100], &p1[100..5100]);
+    let blocks = rec.blocks.expect("a range read carries its blocks");
+    assert_eq!(blocks.first_block(), 0);
+    assert_eq!(blocks.crcs(), &table_crcs(&p1)[..2]);
     assert_eq!(segments(&pool), 1);
 }
 
@@ -336,30 +408,43 @@ fn t2_the_scope_both_halves() {
         .remove(0);
     assert_eq!(read_all(&st, &sc, &r), p);
 
-    // DENY reads: another namespace's scope; the wrong security domain; a scope without READ
+    // DENY reads, whole and (SEAM-04 0.12) as a range, whose read_window path returns a covering window: another
+    // namespace's scope; the wrong security domain; a scope without READ
     let mut buf = vec![0u8; p.len()];
-    let req = |domain: [u8; 16]| ReadRequest {
+    let req = |domain: [u8; 16], range: Option<StoredRange>| ReadRequest {
         record_id: r.record_id,
         security_domain: SecurityDomainId::from_bytes(domain).unwrap(),
         locator: r.locator,
-        range: None,
+        range,
     };
-    for (what, s, d) in [
-        (
-            "namespace",
-            scope(&other(|o| o.namespace_id = [0xD2; 16]), rw()),
-            OWNER.security_domain_id,
-        ),
-        ("domain", scope(&OWNER, rw()), [0xD5; 16]),
-        (
-            "write-only ops",
-            scope(&OWNER, StoreOps::WRITE),
-            OWNER.security_domain_id,
-        ),
-    ] {
-        let e = block_on(st.read_record(&s, req(d), &mut buf)).unwrap_err();
-        assert_eq!(code(&e), pf::PF_OWNERSHIP_MISMATCH, "read {what}");
+    let sub = StoredRange {
+        start: 100,
+        len: 10,
+    };
+    for range in [None, Some(sub)] {
+        for (what, s, d) in [
+            (
+                "namespace",
+                scope(&other(|o| o.namespace_id = [0xD2; 16]), rw()),
+                OWNER.security_domain_id,
+            ),
+            ("domain", scope(&OWNER, rw()), [0xD5; 16]),
+            (
+                "write-only ops",
+                scope(&OWNER, StoreOps::WRITE),
+                OWNER.security_domain_id,
+            ),
+        ] {
+            let e = block_on(st.read_record(&s, req(d, range), &mut buf)).unwrap_err();
+            assert_eq!(code(&e), pf::PF_OWNERSHIP_MISMATCH, "read {what} {range:?}");
+        }
     }
+    // PRESERVE: the matching scope reads the same range: its covering window holds exactly the requested bytes
+    let rec =
+        block_on(st.read_record(&sc, req(OWNER.security_domain_id, Some(sub)), &mut buf)).unwrap();
+    assert!(rec.blocks.is_some(), "a range read carries its blocks");
+    let at = (sub.start - rec.verified.start) as usize;
+    assert_eq!(&rec.payload[at..at + 10], &p[100..110]);
 
     // DENY: a draining allocation takes no writes
     let draining = pool_with(AllocationState::Draining);
@@ -390,4 +475,119 @@ fn t3_two_security_domains_two_segments() {
     );
     assert_eq!(read_all(&st, &sc, &rs[0]), p0);
     assert_eq!(read_all(&st, &sc, &rs[1]), p1);
+}
+
+/// CT-PF-51 (INV-PF-50): a range read returns exactly its covering block window, as payload and as `verified`, and the
+/// window's CRCs from the record's table; nothing past the window is written into the caller's buffer. A flipped byte
+/// in a covering block is `PF_CHECKSUM_MISMATCH` with no bytes; a flipped byte outside the window still reads.
+#[test]
+fn ct_pf_51_a_range_read_returns_its_covering_window_and_its_table_crcs() {
+    let pool = pool_with(AllocationState::Active);
+    let st = store(&pool);
+    let sc = scope(&OWNER, rw());
+    let tlvs = [profile_context()];
+    // 17 whole 4 KiB blocks and a short last block of 368 bytes
+    let p = pattern(6, 70_000);
+    let oracle = table_crcs(&p);
+    let r = block_on(st.write_records(
+        &sc,
+        batch(&[record(30, OWNER.security_domain_id, &p, &tlvs)]),
+    ))
+    .unwrap()
+    .remove(0);
+    let stored = p.len() as u64;
+    // aligned, unaligned, spanning a block edge, one byte, the short last block, and a whole-payload range
+    for (s, n) in [
+        (0u64, 1u64),
+        (100, 5000),
+        (4095, 2),
+        (8192, 4096),
+        (69_990, 10),
+        (65_000, 5000),
+        (0, 70_000),
+    ] {
+        let (ws, we) = window_of(s, n, stored);
+        let mut buf = vec![0xEEu8; p.len() + 4096];
+        let rec = block_on(st.read_record(&sc, range_req(&r, s, n), &mut buf)).unwrap();
+        let blocks = rec.blocks.expect("a range read carries its blocks");
+        assert_eq!(rec.payload, &p[ws as usize..we as usize], "[{s}, +{n})");
+        assert_eq!(
+            rec.verified,
+            StoredRange {
+                start: ws,
+                len: we - ws
+            },
+            "[{s}, +{n})"
+        );
+        let first = (ws / u64::from(CHECK_BLOCK)) as usize;
+        let count = (we - ws).div_ceil(u64::from(CHECK_BLOCK)) as usize;
+        assert_eq!(blocks.check_block_size(), CHECK_BLOCK);
+        assert_eq!(blocks.first_block(), first as u64);
+        assert_eq!(blocks.count() as usize, count);
+        assert_eq!(blocks.crcs(), &oracle[first..first + count], "[{s}, +{n})");
+        let n_window = (we - ws) as usize;
+        assert!(
+            buf[n_window..].iter().all(|b| *b == 0xEE),
+            "nothing past the window was written: [{s}, +{n})"
+        );
+    }
+    // DENY: a flipped byte in block 2 fails every range whose window covers block 2, with no bytes
+    flip_payload(&pool, &r, 2 * 4096 + 5);
+    for (s, n) in [(8192u64 + 10, 100u64), (4095, 4098), (8191, 2)] {
+        let mut buf = vec![0u8; 3 * 4096];
+        let e = block_on(st.read_record(&sc, range_req(&r, s, n), &mut buf)).unwrap_err();
+        assert_eq!(e.code(), pf::PF_CHECKSUM_MISMATCH, "[{s}, +{n})");
+    }
+    // PRESERVE: ranges whose windows miss block 2 still read their exact bytes
+    for (s, n) in [(0u64, 8192u64), (12_288, 4096), (69_990, 10)] {
+        let (ws, we) = window_of(s, n, stored);
+        let mut buf = vec![0u8; 8192];
+        let rec = block_on(st.read_record(&sc, range_req(&r, s, n), &mut buf)).unwrap();
+        assert_eq!(rec.payload, &p[ws as usize..we as usize], "[{s}, +{n})");
+    }
+}
+
+/// CT-PF-51 (INV-PF-50): a covering window longer than `MAX_READ_WINDOW`, or than the caller's buffer, is
+/// `PF_LENGTH_OVERFLOW`, decided before the window is read: with a flipped byte inside the refused window the answer is
+/// still the length refusal, never the checksum error a read would give. PRESERVE: the same record read as a window of
+/// exactly 1 MiB beside the flip, with an exact buffer, and whole (`blocks: None`; 513 blocks, above
+/// `MAX_VERIFIED_BLOCKS`, so whole reads are never bounded by it).
+#[test]
+fn ct_pf_51_a_window_longer_than_the_bound_or_the_buffer_is_refused() {
+    let pool = pool_with(AllocationState::Active);
+    let st = store(&pool);
+    let sc = scope(&OWNER, rw());
+    let tlvs = [profile_context()];
+    let mib = MAX_READ_WINDOW;
+    let p = pattern(7, (2 * mib + 100) as usize);
+    let r = block_on(st.write_records(
+        &sc,
+        batch(&[record(31, OWNER.security_domain_id, &p, &tlvs)]),
+    ))
+    .unwrap()
+    .remove(0);
+    let mut big = vec![0u8; p.len()];
+    // PRESERVE first, on intact bytes: the whole record, with no blocks
+    assert_eq!(read_all(&st, &sc, &r), p);
+    flip_payload(&pool, &r, 10);
+    // DENY: a request of mib + 1 bytes, and an unaligned request of exactly mib bytes whose window is mib + 4 KiB
+    for (s, n) in [(0u64, mib + 1), (1, mib)] {
+        let e = block_on(st.read_record(&sc, range_req(&r, s, n), &mut big)).unwrap_err();
+        assert_eq!(e.code(), pf::PF_LENGTH_OVERFLOW, "[{s}, +{n})");
+    }
+    // DENY: a buffer that holds the request but not its window ([100, 110) needs the 4 KiB block)
+    let mut short = vec![0u8; 10];
+    let e = block_on(st.read_record(&sc, range_req(&r, 4096 + 100, 10), &mut short)).unwrap_err();
+    assert_eq!(e.code(), pf::PF_LENGTH_OVERFLOW);
+    // PRESERVE: a 1 MiB window that misses the flipped block 0 reads, with 256 table CRCs
+    let mut exact = vec![0u8; mib as usize];
+    let rec = block_on(st.read_record(&sc, range_req(&r, 4096, mib), &mut exact)).unwrap();
+    assert_eq!(rec.payload, &p[4096..4096 + mib as usize]);
+    let blocks = rec.blocks.unwrap();
+    assert_eq!(blocks.count() as usize, MAX_VERIFIED_BLOCKS);
+    assert_eq!(blocks.crcs(), &table_crcs(&p)[1..257]);
+    // PRESERVE: the window-sized buffer for the short case
+    let mut block = vec![0u8; 4096];
+    let rec = block_on(st.read_record(&sc, range_req(&r, 4096 + 100, 10), &mut block)).unwrap();
+    assert_eq!(&rec.payload[100..110], &p[4196..4206]);
 }

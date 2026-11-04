@@ -275,7 +275,7 @@ pub enum ProbeName {
     ChannelState,
     /// TiKV and PD health.
     TikvPdHealth,
-    /// The generic host's chrony gate (`host-facts clock-preflight`, WP-D0-01).
+    /// The clock gate (`host-facts clock-preflight`, WP-D0-01): chrony where chronyc is installed, else ntpsec.
     ClockPreflight,
 }
 

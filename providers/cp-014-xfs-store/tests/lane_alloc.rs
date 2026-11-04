@@ -2,8 +2,8 @@
 //! path"; measured with the SEAM-01 0.18 counting allocator, CT-WS-56).
 //!
 //! After one warm-up batch and one warm-up read per range shape, 64 batches of 4 × 1 MiB appends (encode, CRC,
-//! `pwritev`, `fdatasync`, receipts) and 256 verified range reads allocate nothing. The counter is per thread, so the
-//! test harness's other threads do not count.
+//! `pwritev`, `fdatasync`, receipts), 96 covering-window reads (`read_window`, SEAM-04 0.12, D36 X5-c4) and 256
+//! verified range reads allocate nothing. The counter is per thread, so the test harness's other threads do not count.
 //!
 //! Falsification: the same framing through the allocating `encode_record_prefix` counts allocations, so a zero here
 //! means zero, not a counter that never runs.
@@ -72,6 +72,27 @@ fn t4_steady_state_appends_and_reads_allocate_nothing() {
             lane.append(&mut batch, &RawCodes, &mut receipts).unwrap();
         }
         let last = *receipts.last().unwrap();
+        // Rule (SEAM-04 §3.17 step 4, 0.12; X5-c4): range reads of the covering window straight into the caller's
+        // buffer, with the window's CRCs copied from the decoded prefix: aligned, unaligned, and the last block
+        for i in 0..96u64 {
+            let (s, n) = match i % 3 {
+                0 => (4096u64, 8192u64),
+                1 => (1, 5000),
+                _ => (MIB as u64 - 10, 10),
+            };
+            let w = reader
+                .read_window(
+                    &last.locator,
+                    &last.record_id,
+                    s,
+                    n,
+                    &mut out,
+                    &RawCodes,
+                    reader_scratch,
+                )
+                .unwrap();
+            assert!(w.window.start <= s && s + n <= w.window.start + w.window.len);
+        }
         for i in 0..256u64 {
             // full reads and partial, unaligned ranges
             let (s, n) = match i % 4 {

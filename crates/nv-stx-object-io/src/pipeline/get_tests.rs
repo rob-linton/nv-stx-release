@@ -18,7 +18,9 @@ use std::sync::atomic::{AtomicU64, AtomicUsize, Ordering};
 use std::time::{Duration, Instant};
 
 use nv_stx_encoded_store::receipt::DurabilityReceipt;
-use nv_stx_encoded_store::store::{EncodedRecord, PfError, StoredRange, WriteBatch};
+use nv_stx_encoded_store::store::{
+    EncodedRecord, MAX_READ_WINDOW, PfError, StoredRange, VerifiedBlocks, WriteBatch,
+};
 use nv_stx_errors::Deadline;
 use nv_stx_format::crc32c::crc32c;
 use nv_stx_format::locator::{RecordLocatorV1, encode_locator};
@@ -319,6 +321,33 @@ struct StoredRec {
     allocation: [u8; 16],
     header: RecordHeaderV1,
     payload: Vec<u8>,
+    /// The record's block table: CRC-32C of each `check_block_size` block, computed ONCE at put time from the written
+    /// bytes and stored beside them, as CP-014's prefix does (SEAM-04 INV-PF-50). `flip` changes payload bytes only,
+    /// never this table; a table recomputed from the current bytes would make every flipped-byte test pass vacuously.
+    table: Vec<u32>,
+}
+
+impl StoredRec {
+    fn new(
+        tenant: [u8; 16],
+        namespace: [u8; 16],
+        allocation: [u8; 16],
+        header: RecordHeaderV1,
+        payload: Vec<u8>,
+    ) -> Self {
+        let table = payload
+            .chunks(header.check_block_size as usize)
+            .map(crc32c)
+            .collect();
+        Self {
+            tenant,
+            namespace,
+            allocation,
+            header,
+            payload,
+            table,
+        }
+    }
 }
 
 #[derive(Default)]
@@ -326,6 +355,11 @@ struct MemStore {
     recs: Mutex<HashMap<[u8; 16], StoredRec>>,
     /// Every record ID `read_record` was asked for, in order.
     reads: Mutex<Vec<[u8; 16]>>,
+    /// Every payload byte copied out of the store, over all reads.
+    copied: AtomicU64,
+    /// A broken store: a range read's window moves by this many whole blocks, with that window's own correct table
+    /// CRCs, so the record verifier alone would accept it (`deny_a_shifted_window_that_verifies_is_refused`).
+    shift_blocks: Mutex<i64>,
 }
 
 fn owner_mismatch() -> PfError {
@@ -338,6 +372,12 @@ impl MemStore {
     }
     fn flip(&self, record: &[u8; 16], at: usize) {
         self.recs.lock().unwrap().get_mut(record).unwrap().payload[at] ^= 0x01;
+    }
+    fn copied(&self) -> u64 {
+        self.copied.load(Ordering::Relaxed)
+    }
+    fn shift(&self, blocks: i64) {
+        *self.shift_blocks.lock().unwrap() = blocks;
     }
     fn read_into<'b>(
         &self,
@@ -360,21 +400,56 @@ impl MemStore {
         {
             return Err(owner_mismatch());
         }
-        let range = req.range.unwrap_or(StoredRange {
-            start: 0,
-            len: rec.payload.len() as u64,
-        });
-        let end = range.end_within(rec.payload.len() as u64)?;
-        let n = range.len as usize;
+        let stored = rec.payload.len() as u64;
+        let overflow = || NvStxError::builder(pf::PF_LENGTH_OVERFLOW).build();
+        // Rule (SEAM-04 §3.17 step 4, 0.12), as CP-014 does: a whole read is the payload with no blocks; a range
+        // read is its covering block window, bounded by MAX_READ_WINDOW and the buffer, with the window's table CRCs
+        let (window, blocks) = match req.range {
+            None => (
+                StoredRange {
+                    start: 0,
+                    len: stored,
+                },
+                None,
+            ),
+            Some(r) => {
+                let cbs = rec.header.check_block_size;
+                let mut w = r.covering_window(cbs, stored)?;
+                if w.len > MAX_READ_WINDOW {
+                    return Err(overflow());
+                }
+                let shift = *self.shift_blocks.lock().unwrap();
+                if shift != 0 {
+                    let start = w.start as i64 + shift * i64::from(cbs);
+                    let start = u64::try_from(start).map_err(|_| overflow())?;
+                    let end = (start + w.len).min(stored);
+                    w = StoredRange {
+                        start,
+                        len: end.checked_sub(start).ok_or_else(overflow)?,
+                    };
+                }
+                let first = w.start / u64::from(cbs);
+                let count = w.len.div_ceil(u64::from(cbs)) as usize;
+                let crcs = rec
+                    .table
+                    .get(first as usize..first as usize + count)
+                    .ok_or_else(overflow)?;
+                (w, Some(VerifiedBlocks::from_table(cbs, first, crcs)?))
+            }
+        };
+        let end = window.end_within(stored)?;
+        let n = window.len as usize;
         if buf.len() < n {
-            return Err(NvStxError::builder(pf::PF_LENGTH_OVERFLOW).build());
+            return Err(overflow());
         }
         let (out, _) = buf.split_at_mut(n);
-        out.copy_from_slice(&rec.payload[range.start as usize..end as usize]);
+        out.copy_from_slice(&rec.payload[window.start as usize..end as usize]);
+        self.copied.fetch_add(window.len, Ordering::Relaxed);
         Ok(EncodedRecord {
             header: rec.header.clone(),
             payload: out,
-            verified: range,
+            verified: window,
+            blocks,
         })
     }
 }
@@ -416,11 +491,16 @@ fn world() -> World {
 
 /// A world whose GET pool has `slots` slots and whose read path serves `max_streams` streams.
 fn world_with(slots: u32, max_streams: usize) -> World {
+    world_sized(slots, SLOT, max_streams)
+}
+
+/// A world whose GET pool slots are `slot_bytes` long.
+fn world_sized(slots: u32, slot_bytes: u64, max_streams: usize) -> World {
     let meta = MemMeta::default();
     let store = Arc::new(MemStore::default());
     let pool = HostPool::new(PoolConfig {
         slots,
-        slot_bytes: SLOT,
+        slot_bytes,
         align: 64,
     })
     .unwrap();
@@ -481,6 +561,8 @@ struct Opts {
     compression: u16,
     /// The logical length of every record but the last.
     record: usize,
+    /// Every record header's `check_block_size`.
+    block: u32,
 }
 
 impl Default for Opts {
@@ -491,6 +573,7 @@ impl Default for Opts {
             page_count: 1,
             compression: COMPRESSION_NONE,
             record: RECORD,
+            block: 4096,
         }
     }
 }
@@ -670,15 +753,17 @@ fn put(w: &World, ctx: &RequestContext, bucket: u8, key: &[u8], bytes: &[u8], o:
     for (i, chunk) in bytes.chunks(o.record).enumerate() {
         let record = fresh();
         records.push(record);
+        let mut h = header(ctx, record, chunk.len() as u64, i as u64);
+        h.check_block_size = o.block;
         w.store.recs.lock().unwrap().insert(
             record,
-            StoredRec {
-                tenant: *s.tenant.as_bytes(),
-                namespace: *s.namespace.as_bytes(),
-                allocation: allocation(n),
-                header: header(ctx, record, chunk.len() as u64, i as u64),
-                payload: chunk.to_vec(),
-            },
+            StoredRec::new(
+                *s.tenant.as_bytes(),
+                *s.namespace.as_bytes(),
+                allocation(n),
+                h,
+                chunk.to_vec(),
+            ),
         );
         w.meta.put(
             &scope,
@@ -909,28 +994,43 @@ async fn preserve_record_aligned_ranges_read_exactly_their_records() {
 
 // ---- DENY: ranges
 
-/// DENY: a range covering part of a record (the OD-IO-21 (b) block table is not returned by `read_record`) is refused
-/// before any read or lease; a range past the end or empty is refused, never truncated. PRESERVE pair: above.
+/// PRESERVE (X5-c4, SEAM-04 0.12): a range covering part of a record, which X5-c3 refused (`SubRecordRange`), now reads
+/// exactly its bytes from the record's covering block windows, checked against the record's block table (SEAM-05
+/// OD-IO-21 (b)): aligned, unaligned, one byte, the short last block, and spanning a record boundary. DENY (unchanged):
+/// a range past the end or empty is refused before any read or lease, never truncated.
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
-async fn deny_partial_record_and_invalid_ranges_before_any_read() {
+async fn preserve_partial_record_ranges_and_deny_invalid_ranges_before_any_read() {
     let w = world();
     let ctx = context(NS_A, BUCKET);
-    put(&w, &ctx, BUCKET, b"obj", &data(25_000, 3), &Opts::default());
-    let grants = w.pool.stats().grants;
-    for (a, b) in [(0, 1), (24_999, 25_000), (5_000, 15_000), (0, 24_999)] {
-        let e = open(
+    let bytes = data(25_000, 3);
+    put(&w, &ctx, BUCKET, b"obj", &bytes, &Opts::default());
+    // records [0, 10000), [10000, 20000), [20000, 25000); 4 KiB blocks, so record 0's last block is 1,808 bytes
+    for (a, b, chunks) in [
+        (0u64, 1u64, 1usize),
+        (24_999, 25_000, 1),
+        (4_096, 8_192, 1),
+        (9_000, 10_000, 1),
+        (5_000, 15_000, 2),
+        (9_999, 10_001, 2),
+        (0, 24_999, 3),
+    ] {
+        let mut s = open(
             &w,
             &ctx,
             &get_req(BUCKET, b"obj", VersionSelector::Current, range(a, b)),
         )
         .await
-        .unwrap_err();
-        assert!(
-            matches!(e, GetError::Unsupported(Unsupported::SubRecordRange)),
-            "[{a}, {b}): {e:?}"
-        );
-        assert_eq!(e.into_error().code(), err::ERR_UNSUPPORTED);
+        .unwrap();
+        assert_eq!(s.payload_check(), PayloadCheck::RecordCrcs);
+        let d = drain(&mut s).await;
+        assert!(d.failure.is_none(), "[{a}, {b}): {:?}", d.failure);
+        assert_eq!(d.bytes, bytes[a as usize..b as usize], "[{a}, {b})");
+        assert_eq!(d.chunks, chunks, "[{a}, {b})");
     }
+    assert_eq!(w.pool.stats().in_use, 0);
+    let w = world();
+    put(&w, &ctx, BUCKET, b"obj", &bytes, &Opts::default());
+    let grants = w.pool.stats().grants;
     for (a, b) in [
         (0, 25_001),
         (25_000, 25_000),
@@ -1391,9 +1491,11 @@ async fn deny_a_staged_manifest_and_a_transformed_record() {
     assert!(w.store.reads().is_empty());
 }
 
-/// DENY (plan M1): a record longer than the pool's slot is refused before any read or lease, never truncated; a
-/// directory entry whose length disagrees with the leaf is refused by the cross-check. PRESERVE: a record of exactly
-/// one slot reads back.
+/// DENY (plan M1; nv-stx's option (b), SEAM-04 0.12 §3.17): a record longer than the pool's slot is refused before any
+/// read or lease, never truncated, for every GET kind with one code: the whole object, a record-aligned range covering
+/// exactly such a record, a one-byte range and a range spanning two such records. A directory entry whose length
+/// disagrees with the leaf is refused by the cross-check. PRESERVE: a record of exactly one slot reads back whole, and
+/// a one-byte range of it is served from its covering block window only.
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn deny_a_record_longer_than_the_slot() {
     let w = world();
@@ -1413,9 +1515,26 @@ async fn deny_a_record_longer_than_the_slot() {
     let d = drain(&mut open(&w, &ctx, &whole(b"fits")).await.unwrap()).await;
     assert!(d.failure.is_none(), "{:?}", d.failure);
     assert_eq!(d.bytes, fits);
+    // PRESERVE (X5-c4): a sub-record range of a record that fits is served from its covering block window only
+    let copied = w.store.copied();
+    let d = drain(
+        &mut open(
+            &w,
+            &ctx,
+            &get_req(BUCKET, b"fits", VersionSelector::Current, range(5, 6)),
+        )
+        .await
+        .unwrap(),
+    )
+    .await;
+    assert!(d.failure.is_none(), "{:?}", d.failure);
+    assert_eq!(d.bytes, fits[5..6]);
+    assert_eq!(w.store.copied() - copied, 4096, "one 4 KiB block window");
     let reads = w.store.reads().len();
     let grants = w.pool.stats().grants;
-    let big = data(SLOT as usize + 1, 15);
+    // two records of one byte more than a slot each
+    let rec = SLOT + 1;
+    let big = data(2 * rec as usize, 15);
     put(
         &w,
         &ctx,
@@ -1423,15 +1542,36 @@ async fn deny_a_record_longer_than_the_slot() {
         b"big",
         &big,
         &Opts {
-            record: SLOT as usize + 1,
+            record: rec as usize,
             ..Opts::default()
         },
     );
-    let e = open(&w, &ctx, &whole(b"big")).await.unwrap_err();
-    assert!(
-        matches!(e, GetError::Unsupported(Unsupported::RecordLargerThanSlot)),
-        "{e:?}"
-    );
+    // DENY, every GET kind with the one code (nv-stx ruling, option (b); SEAM-04 0.12 §3.17): the whole object, a
+    // record-aligned range covering exactly the second record, a one-byte range and a range spanning both records
+    for req in [
+        whole(b"big"),
+        get_req(
+            BUCKET,
+            b"big",
+            VersionSelector::Current,
+            range(rec, 2 * rec),
+        ),
+        get_req(BUCKET, b"big", VersionSelector::Current, range(5, 6)),
+        get_req(
+            BUCKET,
+            b"big",
+            VersionSelector::Current,
+            range(rec - 1, rec + 1),
+        ),
+    ] {
+        let e = open(&w, &ctx, &req).await.unwrap_err();
+        assert!(
+            matches!(e, GetError::Unsupported(Unsupported::RecordLargerThanSlot)),
+            "{:?}: {e:?}",
+            req.range
+        );
+        assert_eq!(e.into_error().code(), err::ERR_UNSUPPORTED);
+    }
     // the leaf says 1,000 bytes and the directory more: the cross-check refuses
     let small = data(1_000, 16);
     let wr = put(&w, &ctx, BUCKET, b"lies", &small, &Opts::default());
@@ -1456,6 +1596,280 @@ async fn deny_a_record_longer_than_the_slot() {
         "nothing read for a refused plan"
     );
     assert_eq!(w.pool.stats().grants, grants, "no lease for a refused plan");
+}
+
+// ---- X5-c4: block-level sub-record ranges (SEAM-04 0.12 §3.17 step 4; SEAM-05 OD-IO-21 (b))
+
+const MIB: u64 = 1 << 20;
+/// A record 1,000 bytes short of 4 MiB: 1,024 blocks of 4 KiB, the last one short (3,096 bytes).
+const BIG: usize = 4 * MIB as usize - 1_000;
+
+/// A world whose 4 MiB slots hold a `BIG` record, so the GET windows sub-record ranges at 1 MiB (`MAX_READ_WINDOW`).
+fn big_world() -> (World, Arc<RequestContext>, Vec<u8>, Written) {
+    let w = world_sized(4, 4 * MIB, 4);
+    let ctx = context(NS_A, BUCKET);
+    let bytes = data(BIG, 21);
+    let wr = put(
+        &w,
+        &ctx,
+        BUCKET,
+        b"big",
+        &bytes,
+        &Opts {
+            record: BIG,
+            ..Opts::default()
+        },
+    );
+    (w, ctx, bytes, wr)
+}
+
+async fn get_range(w: &World, ctx: &Arc<RequestContext>, key: &[u8], a: u64, b: u64) -> Drained {
+    let mut s = open(
+        w,
+        ctx,
+        &get_req(BUCKET, key, VersionSelector::Current, range(a, b)),
+    )
+    .await
+    .unwrap();
+    drain(&mut s).await
+}
+
+/// PRESERVE: a one-byte range inside a 4 MiB raw record reads only its covering 4 KiB block window: the store double
+/// copies one block out, not the record.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn preserve_a_one_byte_range_reads_only_its_covering_window() {
+    let (w, ctx, bytes, wr) = big_world();
+    let copied = w.store.copied();
+    let d = get_range(&w, &ctx, b"big", 2_500_000, 2_500_001).await;
+    assert!(d.failure.is_none(), "{:?}", d.failure);
+    assert_eq!(d.bytes, bytes[2_500_000..2_500_001]);
+    assert_eq!(d.chunks, 1);
+    assert_eq!(w.store.copied() - copied, 4096, "one block, not the record");
+    assert_eq!(w.store.reads(), vec![wr.records[0]]);
+    assert_eq!(w.pool.stats().in_use, 0);
+}
+
+/// PRESERVE: a range longer than the read window inside one record is read as several windows, each at most
+/// `MAX_READ_WINDOW`, and the exact requested bytes come back narrowed, for aligned, unaligned and last-short-block
+/// ranges.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn preserve_sub_record_ranges_come_back_exact_from_their_windows() {
+    let (w, ctx, bytes, _) = big_world();
+    let big = BIG as u64;
+    for (a, b, chunks, window_bytes) in [
+        // unaligned, across three read windows: [0, 1 MiB) + [1 MiB, 2 MiB) + [2 MiB, 3,002,368)
+        (100u64, 3_000_000u64, 3usize, 3_002_368u64),
+        // block-aligned
+        (8_192, 16_384, 1, 8_192),
+        // unaligned inside one block
+        (4_097, 4_100, 1, 4_096),
+        // the record's short last block
+        (big - 10, big, 1, 3_096),
+        // to the record's end from an unaligned start, across the last window boundary
+        (3 * MIB - 1, big, 2, big - (3 * MIB - 4_096)),
+    ] {
+        let copied = w.store.copied();
+        let d = get_range(&w, &ctx, b"big", a, b).await;
+        assert!(d.failure.is_none(), "[{a}, {b}): {:?}", d.failure);
+        assert_eq!(d.bytes, bytes[a as usize..b as usize], "[{a}, {b})");
+        assert_eq!(d.chunks, chunks, "[{a}, {b})");
+        assert_eq!(
+            w.store.copied() - copied,
+            window_bytes,
+            "only the covering windows: [{a}, {b})"
+        );
+    }
+    assert_eq!(w.pool.stats().in_use, 0);
+}
+
+/// DENY: a flipped byte in the covering block refuses the range with the integrity error, before any byte; the double's
+/// table is the put-time one, so the flipped bytes no longer match it. PRESERVE: a flipped byte in another block of the
+/// same record does not fail a range whose window misses it.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn deny_a_flipped_byte_in_the_covering_block_and_preserve_another_block() {
+    let (w, ctx, bytes, wr) = big_world();
+    w.store.flip(&wr.records[0], 2_500_000);
+    let mut s = open(
+        &w,
+        &ctx,
+        &get_req(
+            BUCKET,
+            b"big",
+            VersionSelector::Current,
+            range(2_499_999, 2_500_001),
+        ),
+    )
+    .await
+    .unwrap();
+    let d = drain(&mut s).await;
+    assert!(
+        matches!(
+            d.failure,
+            Some(GetError::Integrity(Integrity::Record(VerifyError::Crc {
+                block: Some(0),
+                ..
+            })))
+        ),
+        "{:?}",
+        d.failure
+    );
+    assert!(d.bytes.is_empty());
+    assert_eq!(s.emitted(), 0);
+    assert_eq!(
+        d.failure.unwrap().into_error().code(),
+        io::IO_INTEGRITY_FAILURE
+    );
+    for (a, b) in [(100u64, 200u64), (2_500_000 - 4_096 * 2, 2_500_000 - 4_096)] {
+        let d = get_range(&w, &ctx, b"big", a, b).await;
+        assert!(d.failure.is_none(), "[{a}, {b}): {:?}", d.failure);
+        assert_eq!(d.bytes, bytes[a as usize..b as usize]);
+    }
+    assert_eq!(w.pool.stats().in_use, 0);
+}
+
+/// DENY (asked for by nv-stx8, SEAM-09 owner, 4 November 2026): a store that returns a window shifted by one block,
+/// with that window's own correct table CRCs, would pass the record verifier alone (it checks CRC against bytes and
+/// length against `first_block`). The GET's covering-window check refuses it with the integrity error before
+/// `into_verified` runs (the failure is `WindowMismatch`, never a verifier `Record` error), whether the shifted block
+/// holds other bytes or the very same bytes. PRESERVE: the unshifted window serves the exact bytes.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn deny_a_shifted_window_that_verifies_is_refused() {
+    let w = world();
+    let ctx = context(NS_A, BUCKET);
+    let distinct = data(SLOT as usize, 22);
+    let same: Vec<u8> = data(4096, 23).repeat(SLOT as usize / 4096);
+    let opts = Opts {
+        record: SLOT as usize,
+        ..Opts::default()
+    };
+    put(&w, &ctx, BUCKET, b"distinct", &distinct, &opts);
+    put(&w, &ctx, BUCKET, b"same", &same, &opts);
+    for (key, bytes) in [(&b"distinct"[..], &distinct), (&b"same"[..], &same)] {
+        for (shift, a, b) in [
+            (1i64, 100u64, 200u64),
+            (-1, 4_196, 4_296),
+            (1, 4_095, 4_097),
+        ] {
+            w.store.shift(shift);
+            let mut s = open(
+                &w,
+                &ctx,
+                &get_req(BUCKET, key, VersionSelector::Current, range(a, b)),
+            )
+            .await
+            .unwrap();
+            let d = drain(&mut s).await;
+            let what = format!("{} shift {shift} [{a}, {b})", String::from_utf8_lossy(key));
+            assert!(
+                matches!(
+                    d.failure,
+                    Some(GetError::Integrity(Integrity::WindowMismatch))
+                ),
+                "{what}: {:?}",
+                d.failure
+            );
+            assert!(d.bytes.is_empty(), "{what}");
+            assert_eq!(s.emitted(), 0, "{what}");
+            assert_eq!(
+                d.failure.unwrap().into_error().code(),
+                io::IO_INTEGRITY_FAILURE,
+                "{what}"
+            );
+            // PRESERVE: the same request, unshifted
+            w.store.shift(0);
+            let d = get_range(&w, &ctx, key, a, b).await;
+            assert!(d.failure.is_none(), "{what}: {:?}", d.failure);
+            assert_eq!(d.bytes, bytes[a as usize..b as usize], "{what}");
+        }
+    }
+    assert_eq!(w.pool.stats().in_use, 0);
+}
+
+/// DENY (SEAM-04 0.12 §3.17, the odd-block-size note): a CRC-valid record whose `check_block_size` is not a power of
+/// two (700 KiB here) can have a covering window longer than the GET's 1 MiB read window; the store refuses it
+/// (`PF_LENGTH_OVERFLOW`) and the GET fails closed with the typed `BlockWindow` (`ERR_UNSUPPORTED`), never a raw PF
+/// code and never a truncated or substituted read. PRESERVE: a range of the same record whose window fits reads exactly.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn deny_an_odd_block_window_beyond_the_read_window_fails_closed() {
+    let w = world_sized(4, 4 * MIB, 4);
+    let ctx = context(NS_A, BUCKET);
+    let bytes = data(BIG, 25);
+    put(
+        &w,
+        &ctx,
+        BUCKET,
+        b"odd",
+        &bytes,
+        &Opts {
+            record: BIG,
+            block: 700 * 1024,
+            ..Opts::default()
+        },
+    );
+    // [1 MiB, 2 MiB) covers 700 KiB blocks 1 and 2: the window [700 KiB, 2,100 KiB) is longer than 1 MiB
+    let mut s = open(
+        &w,
+        &ctx,
+        &get_req(
+            BUCKET,
+            b"odd",
+            VersionSelector::Current,
+            range(MIB, 2 * MIB),
+        ),
+    )
+    .await
+    .unwrap();
+    let d = drain(&mut s).await;
+    assert!(
+        matches!(
+            d.failure,
+            Some(GetError::Unsupported(Unsupported::BlockWindow))
+        ),
+        "{:?}",
+        d.failure
+    );
+    assert!(d.bytes.is_empty());
+    assert_eq!(d.failure.unwrap().into_error().code(), err::ERR_UNSUPPORTED);
+    let d = get_range(&w, &ctx, b"odd", MIB - 1, MIB).await;
+    assert!(d.failure.is_none(), "{:?}", d.failure);
+    assert_eq!(d.bytes, bytes[MIB as usize - 1..MIB as usize]);
+    assert_eq!(w.pool.stats().in_use, 0);
+}
+
+/// DENY: a sub-record range of a transformed (non-raw) record is still refused before any read (OD-IO-21:
+/// compressed and encrypted records are verified whole, and only all-none is served here). PRESERVE: the same range of
+/// a raw record reads.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn deny_a_partial_range_of_a_transformed_record_before_any_read() {
+    let w = world();
+    let ctx = context(NS_A, BUCKET);
+    let bytes = data(5_000, 24);
+    put(
+        &w,
+        &ctx,
+        BUCKET,
+        b"lz4",
+        &bytes,
+        &Opts {
+            compression: COMPRESSION_LZ4,
+            ..Opts::default()
+        },
+    );
+    put(&w, &ctx, BUCKET, b"raw", &bytes, &Opts::default());
+    let e = open(
+        &w,
+        &ctx,
+        &get_req(BUCKET, b"lz4", VersionSelector::Current, range(5, 6)),
+    )
+    .await
+    .unwrap_err();
+    assert!(
+        matches!(e, GetError::Unsupported(Unsupported::Representation)),
+        "{e:?}"
+    );
+    assert!(w.store.reads().is_empty());
+    let d = get_range(&w, &ctx, b"raw", 5, 6).await;
+    assert_eq!(d.bytes, bytes[5..6]);
 }
 
 // ---- payload digest (SEAM-03 R19; withheld last chunk)
@@ -2059,6 +2473,20 @@ fn every_typed_failure_maps_to_a_registered_code() {
         (
             GetError::Unsupported(Unsupported::SubRecordRange),
             err::ERR_UNSUPPORTED,
+        ),
+        // X5-c4: a covering window the GET's read window cannot hold (an odd check_block_size) is unsupported, never a
+        // raw PF code to the client; a store window that is not the covering window is an integrity failure
+        (
+            GetError::Unsupported(Unsupported::BlockWindow),
+            err::ERR_UNSUPPORTED,
+        ),
+        (
+            GetError::Unsupported(Unsupported::RecordLargerThanSlot),
+            err::ERR_UNSUPPORTED,
+        ),
+        (
+            GetError::Integrity(Integrity::WindowMismatch),
+            io::IO_INTEGRITY_FAILURE,
         ),
         (
             GetError::Integrity(Integrity::PayloadDigest),

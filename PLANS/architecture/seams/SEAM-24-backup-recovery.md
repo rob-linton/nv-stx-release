@@ -1515,6 +1515,7 @@ Changing this seam requires, in the same change set (see router skill `nv-stx-se
 
 ## Changelog
 
+<!-- nv-stx:seam-changelog begin (generated: add a fragment under PLANS/architecture/seams/changelog/SEAM-24/, then the train's stamp PR runs `cargo xtask seam-stamp`; never edit this block) -->
 | Version | Date | Change |
 |---|---|---|
 | 0.1 | 31 October 2026 | Initial draft for the M0 freeze |
@@ -1530,3 +1531,4 @@ Changing this seam requires, in the same change set (see router skill `nv-stx-se
 | 0.1 | 1 November 2026 | D25-D29 sweep (lane nv-stx, doc owner): the §9 DEV-3 fsp01 cell follows D25 (`card-guard` heartbeat, throttle-signal pull-back, no run cap); version unchanged (editorial, no contract change) |
 | 0.2 | 3 November 2026 | SEAM-03 0.16 follow-up (lane nv-stx5, D36 D12 part 3a; SEAM-03 change protocol: a new namespace-domain family needs a §3.7.4 row): §3.7.4 names SEAM-03's new namespace family `0x45` S3CredentialById (backed up, metadata only; restored with its `0x08` row, which restores as revoked; never re-pointed). CT-BAK-46 unchanged (it diffs §3.7.4 against `key-layout.v1.toml`). No ID added or renumbered |
 | 0.3 | 4 November 2026 | SEAM-03 0.21 follow-up (lane nv-stx5, Q1 #577; SEAM-03 owner review B2, lane nv-stx): SEAM-03 R17 stores the sealed S3 secret in the `0x08` value, against this seam's "never secret material" and SEAM-03 CT-MD-62. The §3.7.4 `0x08` row now points to SEAM-03 OD-MD-31 (recommended (b): the sealed secret in its own family, not backed up) and says no reader backs up or exports `0x08` until it closes. After the owner's re-review (N1): the `0x45` row is held back with its `0x08` (R18 makes a `0x45` alone unpromotable); promotion batches keep `0x08` with `0x45` and `0x02` with `0x03`; under (b), promotion writes each restored `0x08` `REVOKED` and deletes the secret rows (the owner's amendment 1). After the SEAM-24 owner's review (lane nv-stx6): the batch rule names every SEAM-03 commit coupling (also `0xC1`/`0xC2` with their bucket's `0x03`, and deletes), with a pointer at §3.15.1 step 2; §3.15.1 step 5 carries the `REVOKED` rewrite and the secret-row deletion; the BAK checklist mirrors both. Text only; no backup code exists. No ID added or renumbered |
+<!-- nv-stx:seam-changelog end -->
