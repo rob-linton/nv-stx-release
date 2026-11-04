@@ -321,6 +321,23 @@ fn deny_a_decision_for_another_role() {
 }
 
 #[test]
+fn deny_a_decision_naming_no_device_admission() {
+    // SEAM-13 INV-ID-55: the capability holder's device admission is the decision's key 30. The decision codec takes
+    // any 16 bytes there, but all-zero bytes name no SEAM-02 AdmissionId, so the session is refused, never Ready with
+    // a holder it cannot name (PRESERVE: the_ready_session_keeps_storages_verified_facts, key 30 [0xDD; 16])
+    deny_identity(
+        "no-device",
+        |s, c, st| {
+            let mut d = storage_decision(st.spki_sha256, &c.bed.member, c.now_ms, ROLE_STORAGE);
+            d.service.as_mut().expect("service terms").device_decision.0 = [0; 16];
+            s.decision = c.bed.member.sign(&d);
+        },
+        idc::ID_ADMISSION_MISSING,
+        "device admission",
+    );
+}
+
+#[test]
 fn deny_a_chain_not_under_the_trust_bundle() {
     // a whole other storage identity (its own issuer, a decision bound to its own leaf): only the issuer is unknown
     deny_identity(
