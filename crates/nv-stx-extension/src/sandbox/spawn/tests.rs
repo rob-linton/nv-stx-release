@@ -254,56 +254,122 @@ fn pid_suffixed_names_without_allocating() {
 }
 
 /// The probes run in the clone3 child before exec, where an allocation can deadlock on a lock another thread held
-/// at the clone (a copy of one thread, with no fork handlers). This guard reads the source of all the code that runs
-/// there and refuses a heap-allocating construct; that code needs only precomputed `CString`s and stack buffers. The
-/// code is computed, never listed by hand: `child_main` in `spawn.rs` and every `p_` probe here, then every private
-/// `fn` or `macro_rules!` of either file that a reached item calls, until nothing new is reached. So a new helper is
-/// read as soon as the child calls it. The guard fails unless it reached `child_main`, all nine probes and one known
-/// edge of each kind (a macro, a helper here, a helper in `spawn.rs`), so a broken item scan cannot pass vacuously.
+/// at the clone (a copy of one thread, with no fork handlers). This guard refuses a heap-allocating construct in the
+/// source of the child-run code of this file and `spawn.rs`; that code needs only precomputed `CString`s and stack
+/// buffers. The code is computed, never listed by hand:
+/// - an item is a column-0 `fn` (after any of `pub`, `pub(crate)`, `pub(super)`, `unsafe`, `const`), `static`, `const`
+///   or `macro_rules!`, up to the next column-0 line that is not `}` or `)`;
+/// - the roots are `child_main`, every `p_` item, every `fn name() -> i32` (the probe type of `SpawnPlan::probe`) and
+///   every macro invoked at column 0 (it generates items: `killed_probe!` generates eight probes);
+/// - an item is reached when a reached item names it outside a `//` comment, called or as a value, but not as a
+///   method or a field, until nothing new is reached.
+///
+/// It does not read other files (`plan.rs`, the `tests/` modules) or code outside the crate (std, rustix, libc). It
+/// fails unless it reached `child_main`, all nine `p_` probes and one known edge of each kind (the generating macro,
+/// a helper here, a helper in `spawn.rs`), so a broken scan cannot pass vacuously.
 #[test]
 fn probes_do_not_allocate_after_clone() {
-    // each item: (kind, name, source from its start to the next `fn` at column 0)
+    fn ident(s: &str) -> &str {
+        s.split(|c: char| !(c.is_alphanumeric() || c == '_'))
+            .next()
+            .unwrap_or("")
+    }
+    // (kind, name, source of the item)
     let mut items: Vec<(&str, &str, &str)> = Vec::new();
+    let mut top_macros: Vec<&str> = Vec::new();
     for src in [include_str!("tests.rs"), include_str!("../spawn.rs")] {
-        for (kw, kind) in [("\nfn ", "fn"), ("\nmacro_rules! ", "macro_rules!")] {
-            for (at, _) in src.match_indices(kw) {
-                let rest = &src[at + kw.len()..];
-                let name = rest
-                    .split(|c: char| !(c.is_alphanumeric() || c == '_'))
-                    .next()
-                    .unwrap_or("");
-                let tail = &src[at + 1..];
-                let end = at + 1 + tail.find("\nfn ").unwrap_or(tail.len());
-                items.push((kind, name, &src[at..end]));
+        let mut lines: Vec<(usize, &str)> = Vec::new();
+        let mut offset = 0;
+        for line in src.split_inclusive('\n') {
+            lines.push((offset, line));
+            offset += line.len();
+        }
+        for (i, &(at, line)) in lines.iter().enumerate() {
+            let mut rest = line;
+            let found = loop {
+                if let Some(r) = rest.strip_prefix("fn ") {
+                    break Some(("fn", r));
+                }
+                if let Some(r) = rest.strip_prefix("macro_rules! ") {
+                    break Some(("macro_rules!", r));
+                }
+                if let Some(r) = rest.strip_prefix("static ") {
+                    break Some(("static", r.strip_prefix("mut ").unwrap_or(r)));
+                }
+                if let Some(r) = rest.strip_prefix("const ")
+                    && !r.starts_with("fn ")
+                    && !r.starts_with("unsafe ")
+                {
+                    break Some(("const", r));
+                }
+                match ["pub ", "pub(crate) ", "pub(super) ", "unsafe ", "const "]
+                    .iter()
+                    .find(|p| rest.starts_with(**p))
+                {
+                    Some(p) => rest = &rest[p.len()..],
+                    None => break None,
+                }
+            };
+            if let Some((kind, r)) = found {
+                let end = lines[i + 1..]
+                    .iter()
+                    .find(|(_, l)| {
+                        !l.trim_end().is_empty() && !l.starts_with([' ', '\t', '}', ')'])
+                    })
+                    .map_or(src.len(), |&(o, _)| o);
+                items.push((kind, ident(r), &src[at..end]));
+            }
+            let name = ident(line);
+            if !name.is_empty() && line[name.len()..].starts_with("!(") {
+                top_macros.push(name);
             }
         }
     }
-    // a call, a macro invocation or a turbofish of `name`, never a method or a longer identifier
-    let calls = |body: &str, name: &str| {
-        body.match_indices(name).any(|(i, _)| {
-            let before = body[..i].chars().next_back();
-            let after = &body[i + name.len()..];
-            !before.is_some_and(|c| c.is_alphanumeric() || c == '_' || c == '.')
-                && ["(", "!(", "!{", "::<"]
-                    .iter()
-                    .any(|s| after.starts_with(s))
-        })
+    assert!(
+        items.iter().all(|it| !it.1.is_empty()),
+        "harness: an item without a name"
+    );
+    // `name` as a whole identifier outside a `//` comment, never after a `.` (a method or a field)
+    let refs = |body: &str, name: &str| {
+        body.lines()
+            .map(|l| l.split("//").next().unwrap_or(""))
+            .any(|code| {
+                code.match_indices(name).any(|(i, _)| {
+                    let before = code[..i].chars().next_back();
+                    let after = code[i + name.len()..].chars().next();
+                    !before.is_some_and(|c| c.is_alphanumeric() || c == '_' || c == '.')
+                        && !after.is_some_and(|c| c.is_alphanumeric() || c == '_')
+                })
+            })
     };
     let mut reached: Vec<&str> = vec!["child_main"];
-    reached.extend(items.iter().map(|it| it.1).filter(|n| n.starts_with("p_")));
-    let probes = reached.len() - 1;
+    for &(kind, name, body) in &items {
+        let probe_type = kind == "fn"
+            && body
+                .lines()
+                .next()
+                .is_some_and(|l| l.contains(&format!("fn {name}() -> i32")));
+        let generator = kind == "macro_rules!" && top_macros.contains(&name);
+        if (name.starts_with("p_") || probe_type || generator) && !reached.contains(&name) {
+            reached.push(name);
+        }
+    }
     let mut next = 0;
     while next < reached.len() {
         let caller = reached[next];
         next += 1;
         for (_, _, body) in items.iter().filter(|it| it.1 == caller) {
             for &(_, callee, _) in &items {
-                if !reached.contains(&callee) && calls(body, callee) {
+                if !reached.contains(&callee) && refs(body, callee) {
                     reached.push(callee);
                 }
             }
         }
     }
+    let probes = items
+        .iter()
+        .filter(|it| it.0 == "fn" && it.1.starts_with("p_"))
+        .count();
     assert!(
         probes >= 9,
         "harness: found {probes} probes, expected the nine"
