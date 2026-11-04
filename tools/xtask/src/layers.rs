@@ -1797,10 +1797,10 @@ impl ImplItem {
 
 /// Every `impl … for T { … }` of `code`, read with the bracket discipline of [`angle_args`] (SEAM-01 0.62, MED-1a): a
 /// `;` or `{` inside `(…)`, `[…]`, `<…>` or a const block belongs to the bracket, so `impl Tr<[u8; 2]> for CommitId`,
-/// `impl Tr<{ 1 }> for CommitId` and `where [(); 1]: Sized` are read. At bracket and angle depth 0, before any `where`,
-/// a `for` that opens no binder (an HRTB `for<'a>` or `for<>` is skipped, [`hrtb_after`]; `for <X as Tr>::It` is a
-/// qualified-path type) starts the implementing type, which runs to the `where` or
-/// the body. A `;` or an unmatched closer at depth 0 means the `impl` was not an item (`x: impl Fn(u8) -> u8` in a
+/// `impl Tr<{ 1 }> for CommitId` and `where [(); 1]: Sized` are read. At bracket and angle depth 0, a `for` that opens
+/// no binder (an HRTB `for<'a>` or `for<>` is skipped, [`hrtb_after`]; `for <X as Tr>::It` is a qualified-path type)
+/// starts the implementing type, which runs to the body (a `where` clause included; there is no `where` stop since
+/// the XO's ruling (A) on d355c151, and more than one such `for` makes the header ambiguous). A `;` or an unmatched closer at depth 0 means the `impl` was not an item (`x: impl Fn(u8) -> u8` in a
 /// parameter list, `-> impl Iterator<Item = u8>;`), and an `impl` with no header-level `for` (an inherent impl, a
 /// return-position `impl Trait { … }`) is not one either.
 fn impl_items(code: &str) -> Vec<ImplItem> {
@@ -1813,7 +1813,6 @@ fn impl_items(code: &str) -> Vec<ImplItem> {
         let mut angle = 0usize;
         let mut brackets: Vec<u8> = Vec::new();
         let mut for_end: Option<usize> = None;
-        let mut type_end: Option<usize> = None;
         // every header-level `for` as (start, end) (nv-stx7's R1 on 7fde162f)
         let mut fors: Vec<(usize, usize)> = Vec::new();
         let mut k = m.end();
@@ -1850,30 +1849,15 @@ fn impl_items(code: &str) -> Vec<ImplItem> {
                 b';' | b')' | b']' | b'}' => break (k, false),
                 _ if angle == 0 => {
                     if let Some((w, e)) = word_at(code, k) {
-                        match w {
-                            // SEAM-01 INV-WS-40: (0.62, nv-stx7's B1 on 4ccbe9a8) a `where` clause follows the
-                            // header-level `for`, and the keyword is never a path segment: a `where` before the `for`,
-                            // after `$` or a non-ASCII byte (`$where`, `äwhere`), before a non-ASCII byte (`whereä`,
-                            // which [`word_at`] cuts at the `ä`; /check-your-work on 7fde162f), or followed by `:`
-                            // (`r#where::X`, its `r#` stripped by [`scan_code`]) is an identifier, not the stop
-                            "where"
-                                if for_end.is_some()
-                                    && type_end.is_none()
-                                    && !(k > 0 && (b[k - 1] == b'$' || !b[k - 1].is_ascii()))
-                                    && b.get(e).is_none_or(u8::is_ascii)
-                                    && b.get(e..).and_then(|r| {
-                                        r.iter().find(|c| !c.is_ascii_whitespace())
-                                    }) != Some(&b':') =>
-                            {
-                                type_end = Some(k)
-                            }
-                            // an HRTB `for<'a>` (or `for<>`) is no header-level `for`; `for <X as Tr>::It` is
-                            // (/check-security MED-C on 50c46ee5: a qualified-path implementing type)
-                            "for" if type_end.is_none() && !hrtb_after(b, e) => {
-                                fors.push((k, e));
-                                for_end = Some(e)
-                            }
-                            _ => {}
+                        // SEAM-01 INV-WS-40: (0.62, XO ruling (A) on d355c151) the header has no `where` stop. Every
+                        // depth-0 `for` up to the body is recorded, so a `where` clause that holds one, or a raw
+                        // `r#for`/`r#where` that [`scan_code`] reads as a keyword (`impl r#for::r#where for CommitId`),
+                        // makes the header ambiguous (below): fail closed. An HRTB `for<'a>` (or `for<>`) is no
+                        // header-level `for`; `for <X as Tr>::It` is (/check-security MED-C on 50c46ee5: a
+                        // qualified-path implementing type)
+                        if w == "for" && !hrtb_after(b, e) {
+                            fors.push((k, e));
+                            for_end = Some(e)
                         }
                         k = e;
                         continue;
@@ -1887,7 +1871,9 @@ fn impl_items(code: &str) -> Vec<ImplItem> {
         let Some(fe) = for_end else {
             continue;
         };
-        let ty = code.get(fe..type_end.unwrap_or(stop)).unwrap_or_default();
+        // the implementing type and any `where` clause, up to the body; [`type_path`] reads only the leading path, and a
+        // non-ASCII byte in the clause only makes `qualified` true (fail closed)
+        let ty = code.get(fe..stop).unwrap_or_default();
         // SEAM-01 INV-WS-40: (0.62, nv-stx7's R1 on 7fde162f) a header with more than one header-level `for`, or one after
         // `$` or a non-ASCII byte, is ambiguous: `impl Tr for CommitId where ::std::primitive::u8: r#for` (the `r#` blanked
         // by [`scan_code`]), `äfor`, `$for`. The word readers cannot tell an identifier `for` from the keyword (N2), so
@@ -8280,6 +8266,37 @@ mod tests {
                 &format!("impl Tr for Local {where_colon} Copy {{}}")
             )
             .is_empty()
+        );
+        // DENY 20 (/check-security and /check-your-work on d355c151; XO ruling (A)): a raw `r#for` before a raw
+        // `r#where` path segment. [`scan_code`] reads both as keywords, so the 0.62 `where` stop fired on `::r#where`
+        // and the real `for` after it was never recorded: the impl named no type. With no `where` stop every depth-0
+        // `for` is recorded and the header is ambiguous, read as unseen
+        for src in [
+            format!("impl r#for::r#where for CommitId {body}"),
+            format!("impl r#for :: r#where for CommitId {body}"),
+            format!("impl ::r#for::r#where for CommitId {body}"),
+            format!("impl<T> r#for::r#where<T> for CommitId {body}"),
+            format!("impl r#for::r#where for CommitId where u8: Copy {body}"),
+        ] {
+            gen_refused(&src, inside);
+        }
+        assert!(
+            !kernel_only_constructor_violations(
+                "nv-stx-lb",
+                "impl r#for::r#where for RequestContext {}"
+            )
+            .is_empty()
+        );
+        // PRESERVE: a real where clause, also one holding an HRTB `for<'a>`, is not ambiguous over a non-registry type
+        gen_clean(
+            "impl Tr for FileKeyStore where u8: Copy { fn g(&self) -> R { Self::generate(self) } }",
+        );
+        gen_clean(
+            "impl<F> Tr for FileKeyStore where F: for<'a> Fn(&'a u8) { fn g(&self) -> R { Self::generate(self) } }",
+        );
+        assert!(
+            kernel_only_constructor_violations("nv-stx-lb", "impl Tr for Local where u8: Copy {}")
+                .is_empty()
         );
         // DENY 15 (/check-security MED-D on ac050f6f): a local alias whose right-hand side is a qualified path, inside an
         // impl's method (where the free-alias rule does not read), is an associated type's value: `Q::generate` on it is
