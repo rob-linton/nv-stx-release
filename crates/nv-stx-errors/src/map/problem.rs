@@ -198,7 +198,8 @@ pub fn is_request_id(s: &str) -> bool {
 }
 
 /// The management HTTP status of a registered code (SEAM-20 §3.21): its approved per-code override, else its kind's
-/// status ([`http_status`]). This is the problem document's `status` only; S3, RPC and CLI renderings stay kind-based.
+/// status ([`http_status`]). This is the problem document's `status` only. It never affects S3, which follows SEAM-20
+/// §3.20 (the kind default or the code's `s3`, [`crate::map::s3::to_s3`]); RPC and CLI renderings stay kind-based.
 pub const fn http_status_for(entry: &CodeEntry) -> u16 {
     match entry.http_override() {
         Some(s) => s,
@@ -208,8 +209,6 @@ pub const fn http_status_for(entry: &CodeEntry) -> u16 {
 
 /// The management HTTP status of an error: [`http_status_for`] its registered code, or its kind's status when the code
 /// is not registered here (a peer's newer code decodes to its kind, SEAM-20 §3.22).
-///
-/// The `http` override never affects S3: S3 follows SEAM-20 §3.20 through [`crate::map::s3::to_s3`].
 pub fn http_status_of(err: &NvStxError) -> u16 {
     match lookup(err.code()) {
         Some(e) => http_status_for(e),
