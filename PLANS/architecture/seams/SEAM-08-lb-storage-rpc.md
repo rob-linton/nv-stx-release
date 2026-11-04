@@ -1570,7 +1570,7 @@ minor.
   on C2, `key_unavailable`, `permission_denied` and `overloaded`, for example, are 23. Envelope refusals keep their
   statuses (an unknown method stays 8 `METHOD_UNSUPPORTED`, a missing bit 15 7 `REQUIRED_FEATURE_UNKNOWN`, a malformed
   envelope 21 `PROTOCOL_VIOLATION`). `nv_stx_rpc::meta::meta_status_for(method, kind)` is the one mapping; the
-  CP-019 adapter host in nv-stx-storage calls it.
+  CP-019 adapter host in nv-stx-storage must call it (its call site is lane nv-stx5's, not yet on main).
 - **The secret.** `CredentialAnswer` holds the scoped signing key (SEAM-07 §3.6.4).
   - The envelopes' `Debug` prints META bodies as lengths only.
   - `nv-stx-rpc::meta::take_response_body` moves the body, in place, into a zeroizing buffer for the service.
