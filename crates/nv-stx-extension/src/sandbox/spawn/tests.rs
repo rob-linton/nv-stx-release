@@ -254,42 +254,77 @@ fn pid_suffixed_names_without_allocating() {
 }
 
 /// The probes run in the clone3 child before exec, where an allocation can deadlock on a lock another thread held
-/// at the clone (a copy of one thread, with no fork handlers). This guard reads every probe's source and refuses a
-/// heap-allocating construct; a probe needs only precomputed `CString`s and stack buffers. It reads the helpers the
-/// probes call in the child too (`probe_syscall`, `open_errno`, `pid_suffixed` and the `killed_probe!` body), and it
-/// fails unless it found every one of them and all nine probes, so a renamed probe or helper cannot drop out unseen.
+/// at the clone (a copy of one thread, with no fork handlers). This guard reads the source of all the code that runs
+/// there and refuses a heap-allocating construct; that code needs only precomputed `CString`s and stack buffers. The
+/// code is computed, never listed by hand: `child_main` in `spawn.rs` and every `p_` probe here, then every private
+/// `fn` or `macro_rules!` of either file that a reached item calls, until nothing new is reached. So a new helper is
+/// read as soon as the child calls it. The guard fails unless it reached `child_main`, all nine probes and one known
+/// edge of each kind (a macro, a helper here, a helper in `spawn.rs`), so a broken item scan cannot pass vacuously.
 #[test]
 fn probes_do_not_allocate_after_clone() {
-    let src = include_str!("tests.rs");
-    // each piece of code that runs in the child: from its start to the next item
-    let piece = |start: &str| -> Option<&str> {
-        let at = src.find(start)?;
-        let rest = &src[at + 1..];
-        Some(&src[at..at + 1 + rest.find("\nfn ").unwrap_or(rest.len())])
-    };
-    let helpers = [
-        "\nfn probe_syscall(",
-        "\nmacro_rules! killed_probe",
-        "\nfn open_errno(",
-        "\nfn pid_suffixed<",
-    ];
-    let mut code: Vec<(String, &str)> = Vec::new();
-    for h in helpers {
-        let body = piece(h).unwrap_or_else(|| panic!("harness: child helper {h:?} not found"));
-        code.push((h.trim().trim_end_matches(['(', '<']).to_owned(), body));
+    // each item: (kind, name, source from its start to the next `fn` at column 0)
+    let mut items: Vec<(&str, &str, &str)> = Vec::new();
+    for src in [include_str!("tests.rs"), include_str!("../spawn.rs")] {
+        for (kw, kind) in [("\nfn ", "fn"), ("\nmacro_rules! ", "macro_rules!")] {
+            for (at, _) in src.match_indices(kw) {
+                let rest = &src[at + kw.len()..];
+                let name = rest
+                    .split(|c: char| !(c.is_alphanumeric() || c == '_'))
+                    .next()
+                    .unwrap_or("");
+                let tail = &src[at + 1..];
+                let end = at + 1 + tail.find("\nfn ").unwrap_or(tail.len());
+                items.push((kind, name, &src[at..end]));
+            }
+        }
     }
-    let mut probes = 0;
-    for chunk in src.split("\nfn p_").skip(1) {
-        let body = chunk.split("\nfn ").next().unwrap_or(chunk);
-        let name = body.split('(').next().unwrap_or("?");
-        code.push((format!("probe p_{name}"), body));
-        probes += 1;
+    // a call, a macro invocation or a turbofish of `name`, never a method or a longer identifier
+    let calls = |body: &str, name: &str| {
+        body.match_indices(name).any(|(i, _)| {
+            let before = body[..i].chars().next_back();
+            let after = &body[i + name.len()..];
+            !before.is_some_and(|c| c.is_alphanumeric() || c == '_' || c == '.')
+                && ["(", "!(", "!{", "::<"]
+                    .iter()
+                    .any(|s| after.starts_with(s))
+        })
+    };
+    let mut reached: Vec<&str> = vec!["child_main"];
+    reached.extend(items.iter().map(|it| it.1).filter(|n| n.starts_with("p_")));
+    let probes = reached.len() - 1;
+    let mut next = 0;
+    while next < reached.len() {
+        let caller = reached[next];
+        next += 1;
+        for (_, _, body) in items.iter().filter(|it| it.1 == caller) {
+            for &(_, callee, _) in &items {
+                if !reached.contains(&callee) && calls(body, callee) {
+                    reached.push(callee);
+                }
+            }
+        }
     }
     assert!(
         probes >= 9,
         "harness: found {probes} probes, expected the nine"
     );
-    for (name, body) in code {
+    for anchor in [
+        "child_main",
+        "killed_probe",
+        "probe_syscall",
+        "sys_execveat",
+    ] {
+        assert!(
+            items.iter().any(|it| it.1 == anchor) && reached.contains(&anchor),
+            "harness: the child code scan did not reach {anchor}"
+        );
+    }
+    for (kind, name, body) in items.iter().filter(|it| reached.contains(&it.1)) {
+        let name = if name.starts_with("p_") {
+            format!("probe {name}")
+        } else {
+            format!("{kind} {name}")
+        };
         for banned in [
             "format!(",
             "CString::new",
@@ -313,6 +348,22 @@ fn probes_do_not_allocate_after_clone() {
             ".into()",
             "push(",
             "extend",
+            // a panic formats and boxes its payload, a print locks stdout and may grow its buffer, and the rest copy
+            // (check-your-work L1 on SEAM-16 0.22)
+            "unwrap(",
+            "expect(",
+            "panic!",
+            "assert",
+            "unreachable!",
+            "todo!",
+            "print!",
+            "println!",
+            "eprint",
+            "dbg!",
+            ".clone()",
+            "Box::from",
+            "CString::from",
+            "into_owned",
         ] {
             assert!(
                 !body.contains(banned),
