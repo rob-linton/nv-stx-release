@@ -203,6 +203,24 @@ fn boundary_code(e: &GetError) -> ErrorCode {
     }
 }
 
+/// Reports a detected integrity failure and returns it unchanged (anything else passes through unreported). The record
+/// carries the SEAM-20 `err.code`/`err.kind` fields, the kind of check that failed, the pinned generation and the
+/// record ID; never payload bytes, CRC inputs or key material.
+fn reported(e: GetError, generation: &InternalGenerationId, record: Option<&[u8; 16]>) -> GetError {
+    if let GetError::Integrity(kind) = &e {
+        let record = record.and_then(|r| RecordId::from_bytes(*r).ok());
+        tracing::warn!(
+            err.code = "IO_INTEGRITY_FAILURE",
+            err.kind = "integrity_failure",
+            integrity = ?kind,
+            generation = ?generation,
+            record = ?record,
+            "io.get: integrity failure; nothing of the failing part is released"
+        );
+    }
+    e
+}
+
 fn md(e: NvStxError) -> GetError {
     let code = e.code();
     if code == err::ERR_CONCEALED_NOT_FOUND {
@@ -297,6 +315,8 @@ struct Window {
     ctx: Arc<RequestContext>,
     store_scope: Arc<StoreScope>,
     exec: ExecutionGeneration,
+    /// The pinned generation (for the integrity report only).
+    generation: InternalGenerationId,
     req: ReadRequest,
     expected: ExpectedRecord,
     /// The part of the verified record that is sent: `[start, start + len)` of its stored bytes.
@@ -354,7 +374,13 @@ async fn verify(f: Fetched) -> Result<VerifiedLease, GetError> {
     // SEAM-05 INV-IO-12: a record's bytes go on only as the verifier's output; a refused lease is dropped (zeroed)
     let verified = lease
         .into_verified(&header, &check)
-        .map_err(|(_refused, e)| GetError::Integrity(Integrity::Record(e)))?;
+        .map_err(|(_refused, e)| {
+            reported(
+                GetError::Integrity(Integrity::Record(e)),
+                &win.generation,
+                Some(&win.expected.facts.record_id),
+            )
+        })?;
     verified
         .narrow(win.start, win.len)
         .map_err(|(_lease, _)| GetError::Internal)
@@ -534,7 +560,11 @@ impl<M: SnapshotSource> GetEngine<M> {
             // a zero-length object: no lease and no read; its recorded digest must be the empty input's
             if let Some(want) = plan.digest {
                 if sha256(&[]) != want {
-                    return Err(GetError::Integrity(Integrity::PayloadDigest));
+                    return Err(reported(
+                        GetError::Integrity(Integrity::PayloadDigest),
+                        &plan.meta.generation,
+                        None,
+                    ));
                 }
                 session.check = PayloadCheck::DigestVerified;
             }
@@ -549,6 +579,7 @@ impl<M: SnapshotSource> GetEngine<M> {
                 ctx: Arc::clone(&ctx),
                 store_scope: Arc::clone(&store_scope),
                 exec,
+                generation: plan.meta.generation,
                 req: p.req,
                 expected: p.expected,
                 start: p.start,
@@ -612,10 +643,12 @@ impl<M: SnapshotSource> GetEngine<M> {
         let length = view.logical_length.ok_or(GetError::Internal)?;
         let range = served_range(req.range, length)?;
         let whole = range.start() == 0 && range.end_exclusive() == length;
+        // every integrity failure below is reported once, with this generation (never bytes)
+        let bad = |k: Integrity| reported(GetError::Integrity(k), &generation, None);
         let root = view
             .manifest_root
             .as_ref()
-            .ok_or(GetError::Integrity(Integrity::ManifestMissing))?;
+            .ok_or_else(|| bad(Integrity::ManifestMissing))?;
         if root.page_count != 1 {
             return Err(GetError::Unsupported(Unsupported::StagedManifest));
         }
@@ -626,19 +659,19 @@ impl<M: SnapshotSource> GetEngine<M> {
             .manifest_id
             .as_slice()
             .try_into()
-            .map_err(|_| GetError::Integrity(Integrity::ManifestMismatch))?;
-        let manifest = ManifestId::from_bytes(manifest_bytes)
-            .map_err(|_| GetError::Integrity(Integrity::ManifestMismatch))?;
+            .map_err(|_| bad(Integrity::ManifestMismatch))?;
+        let manifest =
+            ManifestId::from_bytes(manifest_bytes).map_err(|_| bad(Integrity::ManifestMismatch))?;
         let root_digest: [u8; 32] = root
             .root_digest
             .as_slice()
             .try_into()
-            .map_err(|_| GetError::Integrity(Integrity::ManifestDigest))?;
+            .map_err(|_| bad(Integrity::ManifestDigest))?;
         let page = snap
             .get::<ManifestPageBody>(&ManifestPageKey { manifest, page: 0 })
             .await
             .map_err(md)?
-            .ok_or(GetError::Integrity(Integrity::ManifestMissing))?
+            .ok_or_else(|| bad(Integrity::ManifestMissing))?
             .record;
         // SEAM-04 INV-PF-33: the root page is checked against the version's digest before it is interpreted
         let page = verify_root(
@@ -647,14 +680,14 @@ impl<M: SnapshotSource> GetEngine<M> {
             AuthTagPolicy::Absent,
             &sha256,
         )
-        .map_err(|e| manifest_error(&e))?;
+        .map_err(|e| reported(manifest_error(&e), &generation, None))?;
         let own = ctx.scope();
         if page.manifest_id != manifest_bytes
             || page.tenant_id != *own.tenant.as_bytes()
             || page.namespace_id != *own.namespace.as_bytes()
             || page.object_logical_length != length
         {
-            return Err(GetError::Integrity(Integrity::ManifestMismatch));
+            return Err(bad(Integrity::ManifestMismatch));
         }
         if page.assembly {
             return Err(GetError::Unsupported(Unsupported::AssemblyManifest));
@@ -664,10 +697,15 @@ impl<M: SnapshotSource> GetEngine<M> {
         };
         let mut reads = Vec::with_capacity(leaves.len());
         for leaf in leaves {
-            let Some((a, b)) = overlap(leaf, &range)? else {
+            let at_leaf = |e| reported(e, &generation, Some(&leaf.record_id));
+            let Some((a, b)) = overlap(leaf, &range).map_err(at_leaf)? else {
                 continue;
             };
-            reads.push(self.plan_record(&mut snap, leaf, a, b).await?);
+            let read = self
+                .plan_record(&mut snap, leaf, a, b)
+                .await
+                .map_err(at_leaf)?;
+            reads.push(read);
         }
         drop(snap);
         Ok(Plan {
@@ -849,7 +887,11 @@ impl GetSession {
             if let Some((ctx, want)) = self.digest.take() {
                 // SEAM-05 INV-IO-12: the last chunk is withheld until the whole object matches its recorded digest
                 if ctx.finish().as_ref() != want.as_slice() {
-                    return Some(Err(GetError::Integrity(Integrity::PayloadDigest)));
+                    return Some(Err(reported(
+                        GetError::Integrity(Integrity::PayloadDigest),
+                        &self.meta.generation,
+                        None,
+                    )));
                 }
                 self.check = PayloadCheck::DigestVerified;
             }

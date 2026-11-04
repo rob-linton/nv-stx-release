@@ -2545,6 +2545,7 @@ dependencies = [
  "nv-stx-telemetry",
  "nv-stx-types",
  "tokio",
+ "tracing",
 ]
 
 [[package]]

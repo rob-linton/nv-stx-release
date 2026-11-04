@@ -28,6 +28,8 @@ nv-stx-format = { workspace = true }
 # X5-c3: the kernel buffer broker (HostPool, HostLease::into_verified, VerifiedLease; SEAM-09 §3.4 0.12). Feature
 # `buffers` only: object-io never names transport's sealed `seal_record`, `mint` or `set_written` (SEAM-01 CT-WS-66)
 nv-stx-kernel = { workspace = true, features = ["buffers"] }
+# X5-c3: SEAM-18 warn record of a detected GET integrity failure (kind, generation, record ID; never bytes or keys)
+tracing = { workspace = true }
 
 [dev-dependencies]
 tokio = { workspace = true, features = ["sync", "rt", "rt-multi-thread", "macros", "time", "test-util"] }

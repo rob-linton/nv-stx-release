@@ -411,10 +411,15 @@ struct World {
 }
 
 fn world() -> World {
+    world_with(8, 4)
+}
+
+/// A world whose GET pool has `slots` slots and whose read path serves `max_streams` streams.
+fn world_with(slots: u32, max_streams: usize) -> World {
     let meta = MemMeta::default();
     let store = Arc::new(MemStore::default());
     let pool = HostPool::new(PoolConfig {
-        slots: 8,
+        slots,
         slot_bytes: SLOT,
         align: 64,
     })
@@ -428,7 +433,7 @@ fn world() -> World {
             verify_workers: 2,
             decode_workers: 1,
             depth: 4,
-            max_streams: 4,
+            max_streams,
             readahead: 2,
         },
     );
@@ -446,8 +451,24 @@ fn data(len: usize, seed: u8) -> Vec<u8> {
         .collect()
 }
 
+/// The tests' SHA-256: aws-lc-rs called directly, never the product's `sha256` wrapper, so a broken wrapper cannot
+/// agree with the digests the tests record. Checked against FIPS 180-2 known answers in
+/// `the_sha256_oracles_match_known_answers`.
 fn sha(bytes: &[u8]) -> [u8; 32] {
-    sha256(bytes)
+    let d = aws_lc_rs::digest::digest(&aws_lc_rs::digest::SHA256, bytes);
+    <[u8; 32]>::try_from(d.as_ref()).unwrap()
+}
+
+/// SHA-256("") and SHA-256("abc") (FIPS 180-2, appendix B.1), parsed from hex here.
+const SHA256_EMPTY: &str = "e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855";
+const SHA256_ABC: &str = "ba7816bf8f01cfea414140de5dae2223b00361a396177a9cb410ff61f20015ad";
+
+fn hex32(s: &str) -> [u8; 32] {
+    let mut out = [0u8; 32];
+    for (i, b) in out.iter_mut().enumerate() {
+        *b = u8::from_str_radix(&s[2 * i..2 * i + 2], 16).unwrap();
+    }
+    out
 }
 
 /// How an object is published.
@@ -1775,6 +1796,202 @@ async fn namespace_isolation_on_a_shared_read_path_and_pool() {
         before,
         "a foreign record ID never reaches read_record"
     );
+}
+
+// ---- the independent SHA-256 oracle
+
+/// The tests' SHA-256 and the product's wrapper both match FIPS 180-2's known answers, so the digests the tests record
+/// (manifest `root_digest`, `payload_sha256`) come from a checked oracle, not from the code under test.
+#[test]
+fn the_sha256_oracles_match_known_answers() {
+    assert_eq!(sha(b""), hex32(SHA256_EMPTY));
+    assert_eq!(sha(b"abc"), hex32(SHA256_ABC));
+    assert_eq!(sha256(b""), hex32(SHA256_EMPTY));
+    assert_eq!(sha256(b"abc"), hex32(SHA256_ABC));
+}
+
+// ---- admission and binding at the GET level
+
+/// DENY: a context minted with no bucket is the concealed not-found, identical to an absent key (variant, code, kind,
+/// message), with nothing read and no lease. PRESERVE: the same request under the context with the bucket reads.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn deny_a_context_without_a_bucket_is_the_concealed_not_found() {
+    let w = world();
+    let ctx = context(NS_A, BUCKET);
+    let bytes = data(25_000, 31);
+    put(&w, &ctx, BUCKET, b"obj", &bytes, &Opts::default());
+    let refusal = |e: GetError| {
+        assert!(matches!(e, GetError::NotFound), "{e:?}");
+        let e = e.into_error();
+        (e.code(), e.kind(), e.message(), e.to_string())
+    };
+    let no_bucket = context_req(NS_A, None, 15);
+    // below `get`'s debug_assert (which a bucketless context trips in a debug build)
+    let e = w
+        .engine
+        .get_admitted(
+            Arc::clone(&no_bucket),
+            &whole(b"obj"),
+            store_scope(&no_bucket),
+            exec(),
+        )
+        .await
+        .unwrap_err();
+    let without_bucket = refusal(e);
+    let absent = refusal(open(&w, &ctx, &whole(b"absent")).await.unwrap_err());
+    assert_eq!(without_bucket, absent);
+    assert_eq!(without_bucket.0, io::IO_NOT_FOUND);
+    assert!(w.store.reads().is_empty());
+    assert_eq!(w.pool.stats().grants, 0);
+    let d = drain(&mut open(&w, &ctx, &whole(b"obj")).await.unwrap()).await;
+    assert!(d.failure.is_none(), "{:?}", d.failure);
+    assert_eq!(d.bytes, bytes);
+}
+
+/// DENY (security MED-1): a `StoreScope` of another namespace, and one that does not grant READ, are refused at the
+/// `bind_store_scope` call site with nothing read and no lease. PRESERVE: the request's own READ scope reads.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn deny_a_store_scope_not_bound_to_the_request() {
+    let w = world();
+    let ctx = context(NS_A, BUCKET);
+    let other = context(NS_B, BUCKET);
+    let bytes = data(25_000, 32);
+    put(&w, &ctx, BUCKET, b"obj", &bytes, &Opts::default());
+    let foreign = w
+        .engine
+        .get(
+            Arc::clone(&ctx),
+            &whole(b"obj"),
+            store_scope(&other),
+            exec(),
+        )
+        .await
+        .unwrap_err();
+    assert!(
+        matches!(&foreign, GetError::Scope(e) if e.code() == err::ERR_INTERNAL),
+        "{foreign:?}"
+    );
+    let mut write_only = store_scope(&ctx);
+    write_only.ops = StoreOps::WRITE;
+    write_only.writer_epoch = Some(1);
+    let e = w
+        .engine
+        .get(Arc::clone(&ctx), &whole(b"obj"), write_only, exec())
+        .await
+        .unwrap_err();
+    assert!(
+        matches!(&e, GetError::Scope(e) if e.code() == pf::PF_OWNERSHIP_MISMATCH),
+        "{e:?}"
+    );
+    assert_eq!(foreign.into_error().code(), err::ERR_INTERNAL);
+    assert!(w.store.reads().is_empty());
+    assert_eq!(w.pool.stats().grants, 0);
+    let d = drain(&mut open(&w, &ctx, &whole(b"obj")).await.unwrap()).await;
+    assert!(d.failure.is_none(), "{:?}", d.failure);
+    assert_eq!(d.bytes, bytes);
+}
+
+// ---- exhaustion fails at once, never waits (plan M2, the owner's ruling)
+
+/// Collects a session's items while holding every lease, so no slot comes back during the stream.
+async fn hold_all(s: &mut GetSession) -> (Vec<VerifiedLease>, Option<GetError>) {
+    let mut held = Vec::new();
+    while let Some(item) = s.next().await {
+        match item {
+            Ok(v) => held.push(v),
+            Err(e) => return (held, Some(e)),
+        }
+    }
+    (held, None)
+}
+
+/// DENY: a GET whose pool runs out of slots mid-stream ends at once with `Backpressure` (as `Terminated` after the
+/// first byte; `ERR_RESERVE_EXHAUSTED` before it), never waiting for a slot; bounded by a timeout. PRESERVE: once the
+/// held leases are released, the same GET reads back.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn deny_pool_exhaustion_fails_at_once_and_never_waits() {
+    let w = world_with(2, 4);
+    let ctx = context(NS_A, BUCKET);
+    let bytes = data(25_000, 33);
+    put(&w, &ctx, BUCKET, b"obj", &bytes, &Opts::default());
+    let bound = Duration::from_secs(10);
+    // mid-stream: two slots, three records, every lease held by the consumer
+    let mut s = open(&w, &ctx, &whole(b"obj")).await.unwrap();
+    let (held, failure) = tokio::time::timeout(bound, hold_all(&mut s))
+        .await
+        .expect("a pool refusal never waits");
+    assert!(
+        (1..=2).contains(&held.len()),
+        "the leases granted before the pool ran out: {}",
+        held.len()
+    );
+    let e = failure.expect("the stream ends with the refusal");
+    assert!(
+        matches!(&e, GetError::Terminated { cause } if matches!(**cause, GetError::Backpressure)),
+        "{e:?}"
+    );
+    assert_eq!(e.into_error().code(), io::IO_STREAM_TERMINATED);
+    // every slot comes back once the session and its leases are gone (bounded)
+    drop(s);
+    drop(held);
+    tokio::time::timeout(bound, async {
+        while w.pool.stats().in_use > 0 {
+            tokio::time::sleep(Duration::from_millis(1)).await;
+        }
+    })
+    .await
+    .expect("every slot is released");
+    // before the first byte: another GET holds both slots
+    let mut first = open(
+        &w,
+        &ctx,
+        &get_req(BUCKET, b"obj", VersionSelector::Current, range(0, 20_000)),
+    )
+    .await
+    .unwrap();
+    let (also_held, f) = tokio::time::timeout(bound, hold_all(&mut first))
+        .await
+        .unwrap();
+    assert!(f.is_none(), "{f:?}");
+    assert_eq!(also_held.len(), 2);
+    let mut second = open(&w, &ctx, &whole(b"obj")).await.unwrap();
+    let (none, f) = tokio::time::timeout(bound, hold_all(&mut second))
+        .await
+        .unwrap();
+    assert!(none.is_empty());
+    let e = f.expect("refused");
+    assert!(matches!(e, GetError::Backpressure), "{e:?}");
+    assert_eq!(e.into_error().code(), err::ERR_RESERVE_EXHAUSTED);
+    // PRESERVE: the slots come back, and the GET reads
+    drop(also_held);
+    let d = tokio::time::timeout(bound, async {
+        drain(&mut open(&w, &ctx, &whole(b"obj")).await.unwrap()).await
+    })
+    .await
+    .unwrap();
+    assert!(d.failure.is_none(), "{:?}", d.failure);
+    assert_eq!(d.bytes, bytes);
+}
+
+/// DENY: with every read-path stream slot in use, a new GET is refused at once with `Backpressure` before any read.
+/// PRESERVE: once the open session ends, the GET reads.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn deny_a_get_beyond_the_stream_slots() {
+    let w = world_with(8, 1);
+    let ctx = context(NS_A, BUCKET);
+    let bytes = data(25_000, 34);
+    put(&w, &ctx, BUCKET, b"obj", &bytes, &Opts::default());
+    let busy = open(&w, &ctx, &whole(b"obj")).await.unwrap();
+    let e = open(&w, &ctx, &whole(b"obj")).await.unwrap_err();
+    assert!(matches!(e, GetError::Backpressure), "{e:?}");
+    assert_eq!(e.into_error().code(), err::ERR_RESERVE_EXHAUSTED);
+    drop(busy);
+    let d = tokio::time::timeout(Duration::from_secs(10), async {
+        drain(&mut open(&w, &ctx, &whole(b"obj")).await.unwrap()).await
+    })
+    .await
+    .unwrap();
+    assert_eq!(d.bytes, bytes);
 }
 
 // ---- the snapshot's deadline (SEAM-03 0.24 §3.7b: the hold bound, rechecked on every read)
