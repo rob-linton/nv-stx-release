@@ -978,7 +978,7 @@ Source: [SEAM-14 §12](SEAM-14-authn-authz.md#12-open-decisions). Skill: `nv-stx
 | OD-AUZ-29 | Ring availability: storage restart while the ring holder is unreachable | (a) no local persistence, with (c) verifier HA; (b) a TPM-sealed local ring cache is the fallback; operator decides | M1 (operator) | open |
 | OD-AUZ-30 | Namespace-scope rights with no authorization provider | Closed: XO ruling D38.1 under operator directive D38. Only the namespace owner (tenant root) may `CreateBucket`; `ListBuckets` filtered to owned buckets; all else denied | M0 (operator) | closed |
 | OD-AUZ-31 | Activation-claim secret text form (today 43 bare base64url characters) | (a) a scanner-matchable kind prefix in the `nvx1` family, spelled by SEAM-17 §3.10.2/§3.10.3; code unchanged until then | DEV-0, before the WP-D0-05 S4 remote consume route ships (with SEAM-17) | open |
-| OD-AUZ-32 | `node_activation` claim lifetime (SEAM-17 owns the `0x8023` expiry) | Recommended to SEAM-17: no expiry with local renew, or a boot-bound lifetime; SEAM-14 sets none; an expired claim is refused `AUZ_BOOTSTRAP_CLOSED` | DEV-0, before the WP-D0-05 S4 remote consume route ships (with SEAM-17) | open |
+| OD-AUZ-32 | `node_activation` claim lifetime (SEAM-17 owns the `0x8023` expiry) | Recommended to SEAM-17: (b) a boot-bound lifetime (no expiry would fail MVP §18 L1340's expired-code check); SEAM-14 sets none; an expired claim is refused `AUZ_BOOTSTRAP_CLOSED` | DEV-0, before the WP-D0-05 S4 remote consume route ships (with SEAM-17) | open |
 
 ### SEAM-15 KEY: KeyProvider and nv-stx-kms client
 

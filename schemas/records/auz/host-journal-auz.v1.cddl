@@ -15,14 +15,19 @@ local-account-verifier-v1 = {
   1 => bstr .size 16,             ; credential_id: SEAM-02 CredentialId raw bytes
   2 => bstr .size 16,             ; principal_id: SEAM-02 PrincipalId raw bytes
   3 => bstr .size 16,             ; realm: SEAM-02 RealmId raw bytes (always the node realm)
-  4 => tstr,                      ; login: LoginName (SEAM-14 §3.3 grammar; validated on decode)
-  5 => tstr,                      ; verifier: PhcString (SEAM-14 §3.4; validated on decode)
+  4 => tstr .size (1..64),        ; login: LoginName; the SEAM-14 §3.3 grammar is checked on decode
+  5 => tstr .size (1..128),       ; verifier: PhcString; decode applies the SEAM-14 §3.4 verify rules (Argon2id
+                                  ; v1.3, 32-byte output, parameters within floor and ceiling); the longest the
+                                  ; ceiling allows is 99 bytes ($argon2id$v=19$m=262144,t=10,p=4$<22>$<43>)
   6 => uint .ge 1,                ; generation: CredentialGeneration
   7 => bool,                      ; must_change
   8 => credential-state,
-  9 => [0*16 role-name],          ; node roles: at most 16, sorted strictly ascending (bytewise), so unique
+  9 => [0*4 node-local-role],     ; node roles: sorted strictly ascending (bytewise), so unique
 }
 credential-state = 1 / 2 / 3      ; 1 active, 2 disabled, 3 revoked
-; a SEAM-14 role name as text, e.g. "node.admin": 1..=64 bytes of [a-z0-9.-], starting with a letter (an XSD regexp,
-; RFC 8610 §3.8.3, matches the whole string); no second registry of role names
-role-name = tstr .regexp "[a-z][a-z0-9.-]{0,63}"
+; The rows of the SEAM-14 §3.19 node-role table (the Node row of §3.9 points to it) whose "Obtained by" is a
+; node-local account. That table stays the registry;
+; the S4b codec test checks that this list equals its node-local-account rows.
+node-local-role = "node.admin" / "node.kms-officer" / "node.operator" / "node.read-only"
+; Anything outside these rules (a login, verifier or role CDDL admits but SEAM-14 does not, any other role text, an
+; unsorted or duplicated role list) is a damaged record: refused on decode, fail closed, never skipped.
