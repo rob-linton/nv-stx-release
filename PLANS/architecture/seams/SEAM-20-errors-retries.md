@@ -1456,7 +1456,9 @@ accepts a fragment's `s3` only if all of these hold:
 - it is a catalogue code with status 400-599;
 - the §3.23 "SEAM-20 kind" column lists the code's kind;
 - it differs from the kind default (an override is written only where it differs);
-- the code is not `ERR_CONCEALED_NOT_FOUND` or `ERR_CONCEALED_DENIED` (§3.9).
+- the code is not `ERR_CONCEALED_NOT_FOUND` or `ERR_CONCEALED_DENIED` (§3.9);
+- the code's kind is not `not_found`. A `not_found` code maps by resource, so it renders exactly as
+  `ERR_CONCEALED_NOT_FOUND` for every resource (INV-ERR-06).
 
 `CodeEntry::s3_override` carries the override and its status (CT-ERR-01). `ct_err_04_s3_overrides` compares the
 effective rendering of every code that SEAM-07 §3.23 or SEAM-14 §6 documents with that owner's column, and compares

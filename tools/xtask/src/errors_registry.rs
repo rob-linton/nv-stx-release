@@ -385,6 +385,15 @@ fn check_s3_override(
     s3: &str,
     inputs: &S3Inputs<'_>,
 ) -> Result<i64, String> {
+    // SEAM-20 INV-ERR-06: a not_found code maps by resource like ERR_CONCEALED_NOT_FOUND; a fixed override would
+    // render it differently from the concealed refusal for some resource.
+    if kind == "not_found" {
+        return Err(
+            "a not_found code maps by resource (SEAM-20 §3.20) and renders exactly as ERR_CONCEALED_NOT_FOUND \
+             (INV-ERR-06), so it takes no s3 override"
+                .to_owned(),
+        );
+    }
     if CONCEALED.contains(&name) {
         return Err(
             "a concealed code renders exactly as its own-scope kind (SEAM-20 §3.9, INV-ERR-06), so it takes no s3 override"
@@ -1622,6 +1631,19 @@ Service = "InternalError"
                 WIRING_OK
             )
             .is_ok()
+        );
+        // INV-ERR-06: a not_found code takes no override, even a catalogue code whose column lists not_found;
+        // PRESERVE: the same check accepts a listed override on another kind.
+        let (cat, map) = (s3_cat(), S3Map::default());
+        let inputs = S3Inputs {
+            catalogue: &cat,
+            map: &map,
+        };
+        let e = check_s3_override("ERR_X", "not_found", "NoSuchKey", &inputs).unwrap_err();
+        assert!(e.contains("maps by resource"), "{e}");
+        assert_eq!(
+            check_s3_override("ERR_X", "internal", "TestOverride", &inputs),
+            Ok(503)
         );
     }
 
