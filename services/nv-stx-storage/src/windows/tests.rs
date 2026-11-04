@@ -1,0 +1,467 @@
+//! D36 D9-2a plan §4 item 5: windows to leases, both halves. Contexts are minted by the real kernel over the sealed
+//! `AuthenticatedNamespaceAuthority::for_test` (the dev edge D9-1 already uses); windows are real v1 frames written by
+//! `nv_stx_transport::local_ipc::channel::Writer`. The counting allocator is this unit-test binary's global allocator
+//! (the CT-WS-56 pattern, as in the kernel's `buffers/tests.rs`); it counts only inside `count`, on this thread.
+#![allow(
+    clippy::unwrap_used,
+    clippy::expect_used,
+    clippy::panic,
+    clippy::indexing_slicing,
+    clippy::arithmetic_side_effects
+)]
+
+use super::*;
+
+use std::time::{Duration, Instant};
+
+use nv_stx_alloc_count::{CountingAlloc, count};
+use nv_stx_errors::Deadline;
+use nv_stx_kernel::authority::{
+    AuthenticatedNamespaceAuthority, LocalService, OwnedBucket, RequestParts, mint_request_context,
+};
+use nv_stx_transport::local_ipc::channel::Writer;
+use nv_stx_types::context::{
+    AccessClass, AdmissionRef, BucketContext, BucketEncryptionSummary, EncryptionSummary,
+    EndpointBinding, ObjectTarget, OperationCode, StorageFormatVersion,
+};
+use nv_stx_types::generation::{
+    AdmissionGeneration, BucketGeneration, CredentialGeneration, EndpointGeneration,
+    NamespaceEpoch, PipelineGeneration, PolicyGeneration, ProfileVersion,
+};
+use nv_stx_types::handle::ByteRange;
+use nv_stx_types::id::{IdKind, TypedId};
+use nv_stx_types::name::ObjectKey;
+use nv_stx_types::principal::{
+    AuthorityScope, CredentialRef, PrincipalContext, PrincipalHome, PrincipalKind,
+};
+use nv_stx_types::profile::{NamespaceProfileRef, Selection, TrustClass};
+use nv_stx_types::scope::{BucketScope, NamespaceScope};
+use nv_stx_types::topology::{ServiceInstanceRef, ServiceRole};
+use nv_stx_types::version::PublicVersionSelector;
+
+#[global_allocator]
+static ALLOC: CountingAlloc = CountingAlloc;
+
+const A: u8 = 0x02;
+const B: u8 = 0x03;
+const BUCKET: u8 = 0x14;
+const KEY: &[u8] = b"same-key";
+const EXEC_GEN: u64 = 7;
+/// SEAM-02 payload class Raw.
+const CLASS_RAW: u16 = 0x0401;
+const W: u32 = MIN_WINDOW;
+
+fn tid<K: IdKind>(n: u8) -> TypedId<K> {
+    let mut b = [0u8; 16];
+    b[15] = n;
+    TypedId::from_bytes(b).unwrap()
+}
+
+fn ns(n: u8) -> NamespaceScope {
+    NamespaceScope {
+        tenant: tid(0x01),
+        namespace: tid(n),
+    }
+}
+
+/// The kernel-minted context of a PUT of `KEY` in namespace `n`.
+fn ctx(n: u8) -> Arc<RequestContext> {
+    let issuer = ServiceInstanceRef {
+        node: tid(0x1E),
+        role: ServiceRole::Storage,
+    };
+    let service = LocalService {
+        issuer,
+        admission: AdmissionRef {
+            admission: tid(0x1F),
+            generation: AdmissionGeneration::new(2).unwrap(),
+            service: issuer,
+        },
+    };
+    let authority = AuthenticatedNamespaceAuthority::for_test(
+        ns(n),
+        Some(EndpointBinding {
+            endpoint: tid(0x0C),
+            generation: EndpointGeneration::new(1).unwrap(),
+        }),
+        PrincipalContext {
+            principal: tid(0x08),
+            kind: PrincipalKind::LocalUser,
+            home: PrincipalHome::Tenant(tid(0x01)),
+            credential: CredentialRef {
+                id: tid(0x07),
+                generation: CredentialGeneration::new(1).unwrap(),
+            },
+            authority: AuthorityScope::Cluster(tid(0x12)),
+        },
+        NamespaceProfileRef {
+            profile_id: tid(0x09),
+            profile_version: ProfileVersion::new(3).unwrap(),
+            trust_class: TrustClass::TrustedInfrastructure,
+        },
+        PolicyGeneration::new(4).unwrap(),
+        StorageFormatVersion(1),
+        NamespaceEpoch::new(1).unwrap(),
+    );
+    let parts = RequestParts {
+        request_id: tid(0x0B),
+        target_scope: ns(n),
+        // the D9-1 tests' proven operation and access; the lease scope takes only tenant, namespace and request
+        operation: OperationCode(21),
+        access: AccessClass::Read,
+        bucket: Some(OwnedBucket {
+            scope: BucketScope {
+                ns: ns(n),
+                bucket: tid(BUCKET),
+            },
+            context: BucketContext {
+                bucket: tid(BUCKET),
+                bucket_generation: BucketGeneration::new(1).unwrap(),
+                pipeline_generation: PipelineGeneration::new(1).unwrap(),
+                deduplication: Selection::None,
+                compression: Selection::None,
+                encryption: BucketEncryptionSummary {
+                    id: tid(0x0E),
+                    mode: EncryptionSummary::None,
+                    security_domain: tid(0x0F),
+                },
+            },
+        }),
+        object: Some(ObjectTarget::Unresolved {
+            key: ObjectKey::from_wire_bytes(KEY).unwrap(),
+            selector: PublicVersionSelector::Current,
+        }),
+        authorized_range: ByteRange::new(0, 1 << 30),
+        writer: None,
+        placement: None,
+        deadline: Deadline::after(Instant::now(), Duration::from_secs(5)),
+    };
+    mint_request_context(&authority, &service, parts).unwrap()
+}
+
+fn exec_gen() -> ExecutionGeneration {
+    ExecutionGeneration::new(EXEC_GEN).unwrap()
+}
+
+fn binding(stream_id: u64) -> StreamBinding {
+    StreamBinding {
+        stream_id,
+        execution_gen: EXEC_GEN,
+        class: CLASS_RAW,
+        window: W,
+    }
+}
+
+fn pools(depth: u32) -> LeasePools {
+    let b = WindowBudget { window: W, depth };
+    LeasePools::new(b, b).unwrap()
+}
+
+/// `body` framed as v1 windows of `W` bytes on stream `stream_id`, the last one flagged.
+fn frames(stream_id: u64, body: &[u8]) -> Vec<u8> {
+    let mut w = Writer::new(Vec::new(), binding(stream_id), None);
+    let chunks: Vec<&[u8]> = body.chunks(W as usize).collect();
+    for (i, c) in chunks.iter().enumerate() {
+        w.send(c, i + 1 == chunks.len()).unwrap();
+    }
+    w.into_inner()
+}
+
+fn body(len: usize, seed: u8) -> Vec<u8> {
+    (0..len)
+        .map(|i| (i as u8).wrapping_mul(31).wrapping_add(seed))
+        .collect()
+}
+
+/// A sink that keeps what it receives (its buffer is reserved up front).
+struct Collect(Vec<u8>);
+
+impl WindowSink for Collect {
+    fn write(&mut self, window: &[u8]) -> Result<(), NvStxError> {
+        self.0.extend_from_slice(window);
+        Ok(())
+    }
+}
+
+/// A sink that allocates nothing: a running length and checksum.
+#[derive(Default)]
+struct Sum {
+    len: u64,
+    acc: u64,
+}
+
+impl WindowSink for Sum {
+    fn write(&mut self, window: &[u8]) -> Result<(), NvStxError> {
+        self.len += window.len() as u64;
+        for b in window {
+            self.acc = self.acc.wrapping_mul(1_000_003).wrapping_add(u64::from(*b));
+        }
+        Ok(())
+    }
+}
+
+/// The counter's positive control: a 4096-byte `Vec` must count.
+fn counter_live() -> bool {
+    let (v, s) = count(|| vec![0u8; 4096]);
+    std::hint::black_box(&v);
+    s.allocs >= 1 && s.bytes >= 4096
+}
+
+/// PRESERVE: a 5-window body (the last one short) lands in leases and reaches the sink byte for byte, with at most the
+/// granted credits in flight; every lease is back in the pool afterwards.
+#[test]
+fn d92_ingress_windows_land_in_leases_and_reach_the_sink() {
+    let p = pools(4);
+    let data = body(4 * W as usize + 1_000, 1);
+    let wire = frames(1, &data);
+    let mut src: &[u8] = &wire;
+    let mut reader = Reader::new(&mut src, binding(1), None);
+    let mut ing = Ingress::new(&p, ctx(A), exec_gen(), binding(1), 4).unwrap();
+    let mut sink = Collect(Vec::with_capacity(data.len()));
+    let total = 5u32;
+    let mut granted = 0u32;
+    while granted < 4 {
+        assert_eq!(ing.grant_window().unwrap(), granted);
+        granted += 1;
+    }
+    for i in 0..total {
+        let got = ing.recv_window(&mut reader, &mut sink).unwrap();
+        assert_eq!(got.window_seq, i);
+        assert_eq!(got.end_of_stream, i + 1 == total);
+        assert!(ing.outstanding() <= 4);
+        if granted < total {
+            ing.grant_window().unwrap();
+            granted += 1;
+        }
+    }
+    assert_eq!(sink.0, data, "the sink saw exactly the body");
+    assert_eq!(ing.outstanding(), 0);
+    drop(ing);
+    assert_eq!(p.ingress.available(), 4, "every lease is back in the pool");
+    assert_eq!(p.ingress.stats().in_use, 0);
+}
+
+/// DENY: with every slot leased, a grant is refused with `TR_BACKPRESSURE`, allocates nothing, grants no credit and
+/// reads nothing from the channel. PRESERVE (paired): once one slot is free, the same grant succeeds and the waiting
+/// window is received intact.
+#[test]
+fn d92_a_full_pool_refuses_with_backpressure_and_allocates_nothing() {
+    let p = pools(2);
+    let data = body(W as usize, 2);
+    let wire = frames(2, &data);
+    let mut src: &[u8] = &wire;
+    let unread = src.len();
+    let c = ctx(A);
+    // another holder has every slot
+    let hold1 = p.ingress.grant(&c, exec_gen()).unwrap();
+    let hold2 = p.ingress.grant(&c, exec_gen()).unwrap();
+    let mut ing = Ingress::new(&p, Arc::clone(&c), exec_gen(), binding(2), 2).unwrap();
+    let refusals = p.ingress.stats().refusals;
+
+    assert!(counter_live(), "NO DATA: the counter is not live (before)");
+    let (r, stats) = count(|| ing.grant_window());
+    assert!(counter_live(), "NO DATA: the counter is not live (after)");
+    let e = r.unwrap_err();
+    assert!(
+        matches!(e, WindowError::Transport(TransportError::Backpressure)),
+        "{e:?}"
+    );
+    if let WindowError::Transport(t) = e {
+        assert_eq!(t.code(), "TR_BACKPRESSURE");
+    }
+    assert_eq!(
+        (stats.allocs, stats.reallocs, stats.bytes),
+        (0, 0, 0),
+        "a full pool allocates nothing to escape"
+    );
+    assert_eq!(p.ingress.stats().refusals, refusals + 1);
+    assert_eq!(ing.outstanding(), 0, "no credit was granted");
+    assert_eq!(src.len(), unread, "nothing was read from the channel");
+
+    // PRESERVE: a slot frees, the grant succeeds and the window arrives intact
+    drop(hold1);
+    assert_eq!(ing.grant_window().unwrap(), 0);
+    let mut reader = Reader::new(&mut src, binding(2), None);
+    let mut sink = Collect(Vec::with_capacity(data.len()));
+    let got = ing.recv_window(&mut reader, &mut sink).unwrap();
+    assert!(got.end_of_stream);
+    assert_eq!(sink.0, data);
+    drop(hold2);
+}
+
+/// DENY (SEAM-09 INV-TR-15): a posted window with no lease parked for it aborts the stream with `NotGranted`; no lease
+/// is taken and nothing is read. The paired PRESERVE is the 5-window test above.
+#[test]
+fn d92_a_window_without_a_grant_aborts_unread() {
+    let p = pools(2);
+    let wire = frames(3, &body(1_000, 3));
+    let mut src: &[u8] = &wire;
+    let unread = src.len();
+    let grants = p.ingress.stats().grants;
+    let mut ing = Ingress::new(&p, ctx(A), exec_gen(), binding(3), 2).unwrap();
+    {
+        let mut reader = Reader::new(&mut src, binding(3), None);
+        let mut sink = Collect(Vec::new());
+        let e = ing.recv_window(&mut reader, &mut sink).unwrap_err();
+        assert!(
+            matches!(e, WindowError::Credit(CreditError::NotGranted { seq: 0 })),
+            "{e:?}"
+        );
+        assert!(sink.0.is_empty());
+    }
+    assert_eq!(src.len(), unread, "nothing was read");
+    assert_eq!(p.ingress.stats().grants, grants, "no lease was taken");
+    // the stream is aborted: later calls refuse
+    assert!(matches!(
+        ing.grant_window(),
+        Err(WindowError::Transport(TransportError::StreamTerminated))
+    ));
+}
+
+/// The CT-WS-56 pattern: after a warm-up round, 256 windows with every credit outstanding allocate nothing on this
+/// thread, and the leased memory never exceeds depth × window. The counter's positive controls run before and after.
+#[test]
+fn d92_steady_state_allocates_nothing_per_window() {
+    const DEPTH: u32 = 16;
+    const N: u32 = 256 + DEPTH;
+    let p = pools(DEPTH);
+    let data = body(N as usize * W as usize, 4);
+    let wire = frames(4, &data);
+    let mut src: &[u8] = &wire;
+    let mut reader = Reader::new(&mut src, binding(4), None);
+    let mut ing = Ingress::new(&p, ctx(A), exec_gen(), binding(4), DEPTH as u16).unwrap();
+    let mut sink = Sum::default();
+    for _ in 0..DEPTH {
+        ing.grant_window().unwrap();
+    }
+    // warm-up: one round of DEPTH windows
+    for _ in 0..DEPTH {
+        ing.recv_window(&mut reader, &mut sink).unwrap();
+        ing.grant_window().unwrap();
+    }
+    let steps = N - 2 * DEPTH;
+    assert!(counter_live(), "NO DATA: the counter is not live (before)");
+    let (max_in_use, stats) = count(|| {
+        let mut max_in_use = 0u64;
+        for _ in 0..steps {
+            ing.recv_window(&mut reader, &mut sink).unwrap();
+            ing.grant_window().unwrap();
+            max_in_use = max_in_use.max(p.ingress.stats().in_use);
+        }
+        max_in_use
+    });
+    assert!(counter_live(), "NO DATA: the counter is not live (after)");
+    assert_eq!(
+        (stats.allocs, stats.reallocs, stats.bytes),
+        (0, 0, 0),
+        "a window allocated in the steady state"
+    );
+    assert!(
+        max_in_use <= u64::from(DEPTH),
+        "leased slots exceeded depth: {max_in_use}"
+    );
+    // drain the rest and check the bytes
+    for _ in 0..DEPTH {
+        ing.recv_window(&mut reader, &mut sink).unwrap();
+    }
+    let mut expect = Sum::default();
+    expect.write(&data).unwrap();
+    assert_eq!((sink.len, sink.acc), (expect.len, expect.acc));
+}
+
+/// Isolation (SEAM-02 INV-DM-18): two namespaces PUT the same key at once from the same pool. Each parked lease carries
+/// its own admitted context's tenant, namespace and request, and each sink receives only its own stream's bytes; a slot
+/// reused across the namespaces is handed over zeroed (the kernel's clear duty, checked through a fresh lease).
+#[test]
+fn d92_leases_carry_the_admitted_scope() {
+    let p = pools(2);
+    let (ca, cb) = (ctx(A), ctx(B));
+    let da = body(1_000, 5);
+    let db = body(1_000, 6);
+    let (wa, wb) = (frames(5, &da), frames(6, &db));
+    let mut ia = Ingress::new(&p, Arc::clone(&ca), exec_gen(), binding(5), 1).unwrap();
+    let mut ib = Ingress::new(&p, Arc::clone(&cb), exec_gen(), binding(6), 1).unwrap();
+    ia.grant_window().unwrap();
+    ib.grant_window().unwrap();
+    let (sa, sb) = (ia.parked_scope(0).unwrap(), ib.parked_scope(0).unwrap());
+    assert_eq!(
+        (sa.tenant, sa.namespace, sa.request),
+        (ca.scope().tenant, ca.scope().namespace, ca.request_id())
+    );
+    assert_eq!(
+        (sb.tenant, sb.namespace, sb.request),
+        (cb.scope().tenant, cb.scope().namespace, cb.request_id())
+    );
+    assert_ne!(sa.namespace, sb.namespace);
+
+    let (mut src_a, mut src_b): (&[u8], &[u8]) = (&wa, &wb);
+    let mut ra = Reader::new(&mut src_a, binding(5), None);
+    let mut rb = Reader::new(&mut src_b, binding(6), None);
+    let (mut ka, mut kb) = (Collect(Vec::new()), Collect(Vec::new()));
+    ia.recv_window(&mut ra, &mut ka).unwrap();
+    ib.recv_window(&mut rb, &mut kb).unwrap();
+    assert_eq!(ka.0, da);
+    assert_eq!(kb.0, db);
+
+    // a slot A's window used, now leased under B, holds no byte of A's
+    let mut fresh = p.ingress.grant(&cb, exec_gen()).unwrap();
+    let spare = fresh.spare(u64::from(W)).unwrap();
+    assert!(spare.iter().all(|b| *b == 0), "a reused slot is zeroed");
+}
+
+/// The binding must name the leases' execution and fit a slot; budgets outside the window range or with no slot are
+/// refused.
+#[test]
+fn d92_config_is_refused_out_of_range() {
+    let lo = WindowBudget {
+        window: MIN_WINDOW - 1,
+        depth: 1,
+    };
+    let hi = WindowBudget {
+        window: MAX_WINDOW + 1,
+        depth: 1,
+    };
+    let zero = WindowBudget {
+        window: MIN_WINDOW,
+        depth: 0,
+    };
+    let ok = WindowBudget {
+        window: MIN_WINDOW,
+        depth: 1,
+    };
+    assert_eq!(
+        LeasePools::new(lo, ok).unwrap_err(),
+        ConfigError::WindowOutOfRange {
+            window: MIN_WINDOW - 1
+        }
+    );
+    assert_eq!(
+        LeasePools::new(ok, hi).unwrap_err(),
+        ConfigError::WindowOutOfRange {
+            window: MAX_WINDOW + 1
+        }
+    );
+    assert_eq!(
+        LeasePools::new(zero, ok).unwrap_err(),
+        ConfigError::ZeroDepth
+    );
+    assert!(LeasePools::new(ok, ok).is_ok());
+
+    let p = pools(1);
+    let mut other = binding(7);
+    other.execution_gen = EXEC_GEN + 1;
+    assert!(matches!(
+        Ingress::new(&p, ctx(A), exec_gen(), other, 1),
+        Err(WindowError::Config(ConfigError::ExecutionMismatch { .. }))
+    ));
+    let mut wide = binding(7);
+    wide.window = W * 2;
+    assert!(matches!(
+        Ingress::new(&p, ctx(A), exec_gen(), wide, 1),
+        Err(WindowError::Config(ConfigError::WindowOverSlot { .. }))
+    ));
+    assert!(matches!(
+        Ingress::new(&p, ctx(A), exec_gen(), binding(7), 0),
+        Err(WindowError::Credit(CreditError::BadConfig))
+    ));
+}

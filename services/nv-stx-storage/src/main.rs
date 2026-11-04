@@ -18,6 +18,9 @@ mod config;
 #[allow(dead_code, reason = "wired by D9-4")]
 mod exec;
 mod serve;
+// D36 D9-2a (plan §4): the lease pools and the PUT ingress, wired by D9-4 like `exec`; unit-tested here
+#[allow(dead_code, reason = "wired by D9-4")]
+mod windows;
 
 use std::process::ExitCode;
 
