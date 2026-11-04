@@ -311,6 +311,127 @@ fn preserve_read_policy_state_and_resolve_read_answers_decode() {
 }
 
 #[test]
+fn deny_a_resolve_read_scope_other_than_its_verified_contexts() {
+    // DENY, each alone: the envelope would bind another namespace, or another tenant, than the verified context the
+    // ResolveRead carries (INV-RPC-01): refused, nothing sent. PRESERVE: the context's own scope is sent and answered.
+    let rr = wire::decode_resolve_read(&md_golden("resolve-read")).expect("golden rr");
+    let mut own = header(NS, 1);
+    own.scope.tenant = rr.ctx.scope.tenant.as_bytes().to_vec();
+    own.scope.namespace = rr.ctx.scope.namespace.as_bytes().to_vec();
+    let mut other_ns = own.clone();
+    other_ns.scope.namespace[0] ^= 1;
+    let mut other_tenant = own.clone();
+    other_tenant.scope.tenant[0] ^= 1;
+    let (got, held, r) = with_meta(
+        "m-rr-scope",
+        |s| Script::meta(s, vec![Answer::Golden("meta-response-lb-read-plan")]),
+        async move |m| {
+            let a = m.resolve_read(&other_ns, &rr).await.err();
+            let b = m.resolve_read(&other_tenant, &rr).await.err();
+            let c = m.resolve_read(&own, &rr).await.is_ok();
+            (a, b, c)
+        },
+    );
+    for e in [got.0, got.1] {
+        assert!(
+            matches!(
+                e,
+                Some(MetaError::Refused {
+                    status: RpcStatus::NamespaceMismatch,
+                    ..
+                })
+            ),
+            "{e:?}"
+        );
+    }
+    assert!(got.2, "the verified context's own scope is served");
+    assert_eq!(
+        r.meta.len(),
+        1,
+        "only the correctly scoped request was sent"
+    );
+    assert_eq!(held, Held::Stopped);
+}
+
+#[test]
+fn a_signature_failure_refetch_goes_over_c2_and_carries_the_peers_code() {
+    // SEAM-14 §3.8 "No recency oracle": after a signature failure on a cached grant, refetch_with makes a fresh C2 read
+    // through the META client (DENY: storage now answers AUZ_CREDENTIAL_REVOKED, which reaches the signing path
+    // unchanged and evicts the cached grant); PRESERVE: the first read through grant_for filled the cache.
+    struct Clock;
+    impl MonotonicClock for Clock {
+        fn boottime_ns(&self) -> u64 {
+            1
+        }
+    }
+    struct NoLookup;
+    impl CredentialLookup for NoLookup {
+        fn lookup(&self, _: &LookupCredential) -> Result<CredentialAnswer, NvStxError> {
+            Err(NvStxError::builder(auz::AUZ_DEPENDENCY_UNAVAILABLE).build())
+        }
+    }
+    let g = golden_lookup();
+    let endpoint = EndpointBindingRef {
+        binding: EndpointBinding {
+            endpoint: g.endpoint,
+            generation: EndpointGeneration::new(g.endpoint_generation.get()).expect("gen"),
+        },
+        scope: NamespaceScope {
+            tenant: TypedId::from_bytes([0x11; 16]).expect("tenant"),
+            namespace: ns(),
+        },
+    };
+    let akid = AccessKeyId::new(&g.access_key_id).expect("akid");
+    let date = SigV4Date::new(g.date).expect("date");
+    let region = SigningRegion::new(g.region.as_bytes()).expect("region");
+    let provider = Arc::new(LbSigningKeyProvider::new(NoLookup, Clock));
+    let p2 = Arc::clone(&provider);
+    let (got, _, r) = with_meta(
+        "m-refetch",
+        |s| {
+            Script::meta(
+                s,
+                vec![
+                    Answer::Golden("meta-response-credential-answer"),
+                    Answer::Code(auz::AUZ_CREDENTIAL_REVOKED),
+                ],
+            )
+        },
+        async move |m| {
+            let h = header(NS, 4);
+            let f = MetaCredentialFetch {
+                client: &m,
+                header: &h,
+            };
+            let first = p2
+                .grant_for(&f, &endpoint, &akid, date, &region)
+                .await
+                .is_ok();
+            let cached = p2.counters().0;
+            let refetch = p2
+                .refetch_with(
+                    &f,
+                    &endpoint,
+                    &akid,
+                    date,
+                    &region,
+                    std::time::Duration::from_secs(5),
+                )
+                .await
+                .err()
+                .map(|e| e.0.code());
+            (first, cached, refetch, p2.counters().0)
+        },
+    );
+    assert_eq!(got, (true, 1, Some(auz::AUZ_CREDENTIAL_REVOKED), 0));
+    assert_eq!(
+        r.meta.len(),
+        2,
+        "the refetch was a fresh C2 read, not the cache"
+    );
+}
+
+#[test]
 fn deny_read_policy_state_without_bit_15_is_never_sent() {
     // DENY: storage did not offer bit 15, so the call is refused here (REQUIRED_FEATURE_UNKNOWN, SEAM-08 §3.28) and
     // no REQUEST reaches storage. PRESERVE: with bit 15 the same call is sent and answered (the test above), and here
