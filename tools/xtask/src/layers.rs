@@ -1487,7 +1487,19 @@ const STD_EXPR_MACROS: &[&str] = &[
 
 /// The function names the seal scans guard (SEAM-01 0.53, MED-1): `TypedId::generate` and `ids::mint` (CT-WS-65) and
 /// the constructors of [`KERNEL_ONLY_CONSTRUCTORS`] (CT-DM-12) and [`DEV_ONLY_CONSTRUCTORS`] (`for_test`).
-const SEALED_FNS: &[&str] = &["generate", "mint", "with_resolved", "new", "for_test"];
+const SEALED_FNS: &[&str] = &[
+    "generate",
+    "mint",
+    "with_resolved",
+    "new",
+    "for_test",
+    "seal_record",
+    "set_written",
+];
+
+/// The modules and types whose path segment, followed by a pasted one, can reach a sealed entry point: the kernel's
+/// `ids` (`ids::mint`) and the buffer broker's `mint`, `verify` and `TypedBuf` (CT-WS-66, `BUFFER_SEALED_SITES`).
+const SEALED_QUALIFIERS: &[&str] = &["ids", "mint", "verify", "TypedBuf"];
 
 /// The sealed types of [`KERNEL_ONLY_CONSTRUCTORS`] and [`DEV_ONLY_CONSTRUCTORS`].
 fn sealed_type_names() -> Vec<&'static str> {
@@ -1517,10 +1529,11 @@ const KEYWORDS_BEFORE_BANG: &[&str] = &[
 ///
 /// and these, because of the names around them:
 /// - a pasted last segment after `Self` in a trait impl for `TypedId`, a registry type or a metavariable, after a
-///   turbofish on a metavariable (`$t::<K>::$f`), or after a qualified path holding a metavariable, `TypedId` or a
-///   registry name (`<CommitId>::$f`); an unbalanced `>::$f` too;
+///   [`SEALED_QUALIFIERS`] name (`ids::$f`, `mint::$f`; #599 review B2), after a turbofish on a metavariable
+///   (`$t::<K>::$f`), or after a qualified path holding a metavariable, `TypedId` or a registry name
+///   (`<CommitId>::$f`); an unbalanced `>::$f` too;
 /// - a metavariable or repetition right before a [`SEALED_FNS`] name (`$s generate`, `$s new`: `$s` can be `::`), or
-///   right after a sealed type, `TypedId`, a registry name or `ids` (`ResolvedVersion $s $f`);
+///   right after a sealed type, `TypedId`, a registry name or a [`SEALED_QUALIFIERS`] name (`ResolvedVersion $s $f`);
 /// - a [`SEALED_FNS`] name other than `new`, or a sealed type name, among the arguments of a macro invocation other
 ///   than a bare or `std::`/`core::`/`alloc::` [`STD_EXPR_MACROS`] one (`p2!(CommitId, generate, e)`,
 ///   `p3!(nv_stx_kernel ids mint; e)`): a `tt` matcher can rearrange them into a path the scan never reads;
@@ -1589,6 +1602,13 @@ fn token_paste_sites(code: &str, kinds: &KindNames) -> Vec<(usize, String)> {
                      or a macro metavariable"
                         .to_owned(),
                 )
+            } else if let Some((id, _)) =
+                ident_before(code, q).filter(|(id, _)| SEALED_QUALIFIERS.contains(id))
+            {
+                // `ids::$f` is also refused by `ids_mint_sites`; `mint::$f` by `BUFFER_SEALED_SITES`
+                Some(format!(
+                    "pastes the function name after `{id}` (`{id}::$f`), which can name a sealed entry point"
+                ))
             } else if qe > 0 && b[qe - 1] == b'>' {
                 match matching_lt(b, qe - 1) {
                     None => Some("pastes the function name after an unbalanced `>::`".to_owned()),
@@ -1650,7 +1670,8 @@ fn token_paste_sites(code: &str, kinds: &KindNames) -> Vec<(usize, String)> {
             if is_metavar_start(b, n.start()) {
                 continue;
             }
-            if id == "ids" || sealed.contains(&id) || kinds.reaches_generate(id) {
+            if SEALED_QUALIFIERS.contains(&id) || sealed.contains(&id) || kinds.reaches_generate(id)
+            {
                 out.push((
                     n.start(),
                     format!("pastes a macro token right after `{id}`: it can supply the `::` and the function name"),
@@ -1938,16 +1959,22 @@ fn generate_routes(code: &str, kinds: &KindNames) -> Vec<(usize, GenRoute)> {
             }
         }
     }
-    // (D) renames: `X as Y` in a `use` (a qualified path `<X as Tr>` is not one) and `type Y = X…`, with X `TypedId`
-    // or a registry name
+    // (D) renames: `X as Y` in a `use` (a qualified path `<X as Tr>` is not one) with X `TypedId` or a registry alias
+    // (`Y::generate` would then go unread) or with Y `TypedId` or a registry name (an allowed spelling would then mean
+    // another kind, G3: `CommitId as AdmissionId`, `CommitKind as RequestKind`). A kind marker renamed to another
+    // name opens no route, since `TypedId::<Y>` with an unknown `Y` is refused, so the SEAM-03/SEAM-14 enums that
+    // share a marker's name (`CredentialKind as StoredKind`) pass; and `type Y = X…` with X `TypedId` or a
+    // registry name
     if let (Ok(uses), Ok(re)) = (
         Regex::new(r"\buse\b[^;]*;"),
-        Regex::new(r"\b([A-Za-z_][A-Za-z0-9_]*)\s+as\b"),
+        Regex::new(r"\b([A-Za-z_][A-Za-z0-9_]*)\s+as\s+([A-Za-z_][A-Za-z0-9_]*)"),
     ) {
         for u in uses.find_iter(code) {
             for c in re.captures_iter(u.as_str()) {
-                if let (Some(all), Some(n)) = (c.get(0), c.get(1))
-                    && kinds.reaches_generate(n.as_str())
+                if let (Some(all), Some(n), Some(to)) = (c.get(0), c.get(1), c.get(2))
+                    && (n.as_str() == "TypedId"
+                        || kinds.alias(n.as_str()).is_some()
+                        || kinds.reaches_generate(to.as_str()))
                 {
                     out.push((
                         u.start() + all.start(),
@@ -2141,7 +2168,8 @@ fn ids_mint_sites(
                 v.push((
                     m.start(),
                     format!(
-                        "{who} names `::mint` after {p}, which can expand to nv-stx-kernel::ids (SEAM-01 0.53, \
+                        "{who} names `::mint` after {p}, which can expand to nv-stx-kernel::ids or the buffer \
+                         broker's mint module (SEAM-01 0.53, \
                          MED-1)"
                     ),
                 ));
@@ -2864,13 +2892,19 @@ pub fn mint_seal_violations(pkg: &str, rel: &str, src: &str) -> Vec<String> {
 /// unification compiles them into every crate whose graph links the kernel with `buffers` (lb, storage, object-io): the
 /// cfg gate is not a seal and this scan is. Each is matched by its name, so an imported or re-exported path is caught at
 /// the `use` and at the call alike; the module `mint` is matched on any path segment after it (`mint::mint`,
-/// `mint::{..}`, `mint::*`), but not on a turbofish (`mint::<K>`, the kernel's SEAM-02 ID minter `ids::mint`), and a
-/// rename (`mint as x`) is refused.
+/// `mint::{..}`, `mint::*`, and since 0.53 a macro metavariable `mint::$f`), but not on a turbofish (`mint::<K>`, the
+/// kernel's SEAM-02 ID minter `ids::mint`), and a rename (`mint as x`) is refused. Since 0.53 (#599 review B2), a
+/// metavariable before `::mint`, `::seal_record` or `::set_written` is refused too (`$m::mint::<Raw>` with `g!(mint)`):
+/// a metavariable counts against every seal (§3.5).
 pub const BUFFER_SEALED_SITES: &[(&str, &str)] = &[
     ("verify::seal_record", r"\bseal_record\b"),
     ("TypedBuf::set_written", r"\bset_written\b"),
-    ("the mint module", r"\bmint\s*::\s*[A-Za-z_{*]"),
+    ("the mint module", r"\bmint\s*::\s*[A-Za-z_{*$]"),
     ("a rename of mint", r"\bmint\s+as\b"),
+    (
+        "a sealed entry point after a macro metavariable",
+        r"\$\s*[A-Za-z_][A-Za-z0-9_]*\s*::\s*(?:mint|seal_record|set_written)\b",
+    ),
 ];
 
 /// SEAM-01 INV-WS-40 (CT-WS-66; SEAM-09 INV-TR-45): only `nv-stx-transport` (the owner) and the kernel's
@@ -5267,6 +5301,95 @@ mod tests {
         );
     }
 
+    /// CT-WS-65 G3 after the rebase onto #577 (SEAM-01 0.53): a `use … as` rename is a route when its source is
+    /// `TypedId` or a registry alias, or its target a registry name. DENY: `CommitKind as RequestKind` in the console
+    /// (an allowed spelling meaning 0x0006), `CommitId as AdmissionId` in the verifier, `TypedId as T`, `CommitId as
+    /// C`. PRESERVE: CP-019's `CredentialKind as StoredKind` (SEAM-03's enum, which shares the DM marker's name), and
+    /// a marker renamed to an unknown name, whose turbofish is refused on its own.
+    #[test]
+    fn ct_ws_65_renames_read_source_and_target() {
+        let l = layers();
+        let v = |pkg: &str, src: &str| mint_call_violations(pkg, src, &l);
+        for (pkg, src) in [
+            (
+                "nv-stx-console",
+                "use nv_stx_types::id::CommitKind as RequestKind;\nlet r = TypedId::<RequestKind>::generate(&mut e);",
+            ),
+            (
+                "nv-stx-verifier",
+                "use nv_stx_types::id::CommitId as AdmissionId;\nlet a = AdmissionId::generate(&mut e);",
+            ),
+            (
+                "nv-stx-console",
+                "use nv_stx_types::id::TypedId as T;\nlet r = T::<RequestKind>::generate(&mut e);",
+            ),
+            (
+                "nv-stx-console",
+                "use nv_stx_types::id::RequestId as R;\nlet r = R::generate(&mut e);",
+            ),
+        ] {
+            let e = v(pkg, src);
+            assert!(
+                e.iter().any(|x| x.contains("a rename of")),
+                "{pkg}: {src}: {e:#?}"
+            );
+        }
+        let cp019 = "use nv_stx_metadata::records::credential::{\n    CredentialKind as StoredKind, CredentialState as StoredState,\n};\nlet k = StoredKind::Permanent;";
+        assert!(v("nv-stx-cp-019-tikv-metadata", cp019).is_empty());
+        let unknown =
+            "use nv_stx_types::id::CommitKind as Ck;\nlet r = TypedId::<Ck>::generate(&mut e);";
+        let e = v("nv-stx-console", unknown);
+        assert_eq!(e.len(), 1, "{e:#?}");
+        assert!(e[0].contains("not a DM registry kind marker"), "{e:#?}");
+    }
+
+    /// CT-WS-66 and CT-DM-12, #599's review B1 and B2 (SEAM-01 0.53). B1, DENY: `['\'','"']` before a sealed name
+    /// (the reviewer's shapes) no longer hides it from the buffer seal or the kernel-only constructor scan. B2, DENY: a
+    /// metavariable next to the broker's `mint` (`mint::$f::<Raw>` and `$m::mint::<Raw>`, each with `g!(mint)`) is
+    /// refused by CT-WS-66's own scan and by the token-paste rule, each on its own. PRESERVE: the same files without
+    /// the sealed name, and the kernel's `ids::mint::<K>` turbofish, pass the buffer seal.
+    #[test]
+    fn ct_ws_66_char_literals_and_pasted_mint_paths_are_refused() {
+        let l = layers();
+        let trick = "let a = ['\\'','\"'];";
+        let b1 = format!("{trick} let _ = nv_stx_transport::verify::seal_record; let s = \"\";");
+        assert!(!buffer_seal_violations("nv-stx-object-io", "src/lib.rs", &b1).is_empty());
+        let b1c = format!("{trick} let c = RequestContext::mint(x); let s = \"\";");
+        assert!(!kernel_only_constructor_violations("nv-stx-lb", &b1c).is_empty());
+        let plain = format!("{trick} let _ = nv_stx_transport::verify::checked; let s = \"\";");
+        assert!(buffer_seal_violations("nv-stx-object-io", "src/lib.rs", &plain).is_empty());
+        assert!(
+            kernel_only_constructor_violations(
+                "nv-stx-lb",
+                &format!("{trick} let c = Other::mint(x); let s = \"\";")
+            )
+            .is_empty()
+        );
+        for src in [
+            "macro_rules! g { ($f:ident) => { nv_stx_transport::mint::$f::<Raw>(s) } }\nlet b = g!(mint);",
+            "macro_rules! g { ($m:ident) => { $m::mint::<Raw>(s) } }\nlet b = g!(mint);",
+        ] {
+            let seal = buffer_seal_violations("nv-stx-lb", "src/lib.rs", src);
+            assert!(!seal.is_empty(), "CT-WS-66 alone: {src}");
+            let paste = mint_scan("nv-stx-lb", "src/lib.rs", src, false, &l);
+            assert!(!paste.is_empty(), "the MED-1 rules alone: {src}");
+        }
+        let e = token_paste_violations(
+            "nv-stx-lb",
+            "macro_rules! g { ($f:ident) => { nv_stx_transport::mint::$f::<Raw>(s) } }",
+            &l,
+        );
+        assert!(e.iter().any(|x| x.contains("after `mint`")), "{e:#?}");
+        assert!(
+            buffer_seal_violations(
+                "nv-stx-lb",
+                "src/lib.rs",
+                "let r = ids::mint::<Lb, RequestKind>(e);"
+            )
+            .is_empty()
+        );
+    }
+
     /// CT-WS-65, MED-1 P4 in the INV-WS-40 constructor scans (SEAM-01 0.53): they read the same [`scan_code`] text, so
     /// a U+200E or U+200F between path segments (which the regex `\s` misses) no longer hides a kernel-only or a
     /// dev-only constructor. DENY: `RequestContext::\u{200E}mint` and `ResolvedVersion\u{200F}::new` in the lb, and
@@ -5302,10 +5425,11 @@ mod tests {
     }
 
     /// CT-WS-65, MED-1 two-sided over `check()` (SEAM-01 0.53): the four probes of /check-security MED-1, as files of
-    /// nv-stx-agent. DENY: P1 `$m::mint` (the new `::mint` check and the older INV-DM-32 metavariable scan), P2 and P3
+    /// nv-stx-agent. DENY: P1 `$m::mint` (the new `::mint` check, the older INV-DM-32 metavariable scan and, since
+    /// #599's review B2, the CT-WS-66 buffer seal: a metavariable counts against every seal), P2 and P3
     /// (definition and invocation each), and P4 (U+200E/U+200F between path segments, drawing an lb kind and
     /// `CommitId`). PRESERVE in the same files: the agent's own `NodeId::\u{200E}generate` and
-    /// `ids::mint\u{2028}::<Agent, RequestKind>`, and the real tree's pasting macros. Exactly eight findings.
+    /// `ids::mint\u{2028}::<Agent, RequestKind>`, and the real tree's pasting macros. Exactly nine findings.
     #[test]
     fn ct_ws_65_med1_probes_refused_in_check() {
         let preserve = PASTE_PRESERVE.join("\n");
@@ -5348,6 +5472,10 @@ mod tests {
         let want = [
             ("p1.rs", "names `::mint` after a macro metavariable"),
             ("p1.rs", "calls ::mint on a macro metavariable"),
+            (
+                "p1.rs",
+                "reaches a sealed entry point after a macro metavariable",
+            ),
             ("p2.rs", "after a macro metavariable (`$a::$b`)"),
             ("p2.rs", "passes `generate` into the macro `p2!`"),
             ("p3.rs", "a macro repetition joined by `::`"),

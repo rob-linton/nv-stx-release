@@ -304,15 +304,21 @@ pub fn strip_rust_noncode(src: &str) -> String {
                 i += 1;
             }
         } else if c == b'\'' {
-            // char literal ('x', '\n', '\u{..}') versus lifetime ('a)
-            let close = if i + 2 < n && b[i + 1] == b'\\' {
-                b[i + 2..]
+            // char literal ('x', '\n', '\'', '\\', '\x7F', '\u{..}', 'é') versus lifetime ('a). After a backslash the
+            // escaped character is at i + 2, so the close is searched from i + 3: from i + 2, `'\''` closed at its
+            // escaped quote and the real close opened a phantom literal that hid code (SEAM-01 0.53, #599 review B1)
+            let close = if i + 3 < n && b[i + 1] == b'\\' {
+                b[i + 3..]
                     .iter()
                     .take(10)
                     .position(|&x| x == b'\'')
-                    .map(|p| i + 2 + p)
+                    .map(|p| i + 3 + p)
             } else if i + 2 < n && b[i + 2] == b'\'' {
                 Some(i + 2)
+            } else if i + 1 < n && b[i + 1] >= 0xc0 {
+                // one multi-byte character
+                let end = i + 1 + utf8_len(b[i + 1]);
+                (b.get(end) == Some(&b'\'')).then_some(end)
             } else {
                 None
             };
@@ -378,6 +384,36 @@ mod tests {
         // the paired positive: an identifier ending in `r` before a quoted string is not a raw-string prefix
         let s2 = "let bar = 1; f(bar\"x\"); let w = seal_record;";
         assert_eq!(strip_rust_noncode(s2).matches("seal_record").count(), 1);
+    }
+
+    /// SEAM-01 0.53, #599 review B1: an escaped char literal closes after its escaped character. DENY: `'\''` read
+    /// with the close searched from the escaped quote made `['\'','"']` open a phantom string that hid the code after
+    /// it, up to the next `"`. PRESERVE: every char-literal form is still blanked (`'"'` opens no string), a lifetime
+    /// is kept, and offsets and lines are kept.
+    #[test]
+    fn ct_ws_66_escaped_char_literals_hide_no_code() {
+        for s in [
+            "let a = ['\\'','\"']; let _ = nv_stx_transport::verify::seal_record; let s = \"\";",
+            "let a = ['\\'','\"']; let c = RequestContext::mint(x); let s = \"\";",
+            "let a = '\\\\'; let b = '\"'; let c = RequestContext::mint(x); let s = \"\";",
+        ] {
+            let t = strip_rust_noncode(s);
+            assert_eq!(t.len(), s.len(), "{s}");
+            assert!(
+                t.contains("seal_record") || t.contains("RequestContext::mint(x)"),
+                "{s}: {t:?}"
+            );
+        }
+        let forms = "let v = ['\\'', '\\\\', '\\n', '\\x7F', '\\u{10FFFF}', '\u{e9}', '\"', 'x']; fn f<'a>(x: &'a u8) {}";
+        let t = strip_rust_noncode(forms);
+        assert_eq!(t.len(), forms.len());
+        assert!(t.starts_with("let v = ["), "{t:?}");
+        assert!(
+            !t.contains('\\') && !t.contains('"') && !t.contains("7F") && !t.contains("10FFFF"),
+            "{t:?}"
+        );
+        assert!(!t.contains('\u{e9}'), "{t:?}");
+        assert!(t.contains("fn f<'a>(") && t.contains("&'a u8"), "{t:?}");
     }
 
     /// SEAM-01 0.53, /check-security MED-1 P4: every Pattern_White_Space character rustc accepts that the scans' `\s`
