@@ -3714,7 +3714,7 @@ const BUFFER_SEALED_NAMES: [&str; 3] = ["mint", "seal_record", "set_written"];
 /// kernel's buffers module (`restricted_escapes`), any `pub` or `pub(..)` other than `pub(self)`, since a restricted
 /// re-export reaches the rest of the kernel. That also refuses `pub(super)` or `pub(in crate::resources::buffers)` in
 /// a child module of `buffers/`, which stays inside it: a safe over-refusal. A private import needs no check: rustc
-/// refuses to re-export an import more widely than its own visibility (E0364, E0365). Every leaf of a grouped or
+/// refuses to re-export an import more widely than its own visibility (E0364). Every leaf of a grouped or
 /// nested `use` tree counts, across lines; a tree that does not parse and names a sealed entry point is refused.
 fn buffer_reexport_violations(
     pkg: &str,
@@ -7305,7 +7305,7 @@ mod tests {
     /// `mint` without a rename (`…mint::mint`, `mint::{mint}`, `mint::*`), whose callers write `mint::<K>`, which the
     /// scan allows. PRESERVE: unrenamed re-exports of `seal_record`, `set_written` and the module `mint`, the owner's
     /// `pub(crate)` rename, the buffers module's private imports (rustc refuses to re-export a private or crate import
-    /// more widely, E0364/E0365), the real buffers re-export of the `RecordCheck` types, comments and strings. Also the
+    /// more widely, E0364), the real buffers re-export of the `RecordCheck` types, comments and strings. Also the
     /// stripper pins for `br##"…"##` and `cr#"…"#` literals holding `"#` (the 0.56 advisory).
     #[test]
     fn ct_ws_66_renamed_reexports_leave_no_exempt_place() {
