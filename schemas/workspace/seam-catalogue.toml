@@ -1,5 +1,5 @@
 # x-nv-stx-seam: SEAM-01
-# x-nv-stx-seam-version: 0.54
+# x-nv-stx-seam-version: 0.56
 #
 # Seam catalogue (SEAM-01 §3.8; INV-WS-30). `version` equals the seam document's Version row and every owning
 # crate's SEAM_VERSION; a seam version bump changes this entry, the owning crates' constants and every schema header
@@ -10,7 +10,7 @@
 id      = "SEAM-01"
 slug    = "workspace-crates"
 code    = "WS"
-version = "0.54"
+version = "0.56"
 doc     = "PLANS/architecture/seams/SEAM-01-workspace-crates.md"
 skill   = ".claude/skills/nv-stx-seam-workspace-crates/SKILL.md"
 
@@ -26,7 +26,7 @@ skill   = ".claude/skills/nv-stx-seam-domain-model/SKILL.md"
 id      = "SEAM-03"
 slug    = "metadata-store"
 code    = "MD"
-version = "0.21"
+version = "0.23"
 doc     = "PLANS/architecture/seams/SEAM-03-metadata-store.md"
 skill   = ".claude/skills/nv-stx-seam-metadata-store/SKILL.md"
 
@@ -42,7 +42,7 @@ skill   = ".claude/skills/nv-stx-seam-persistence-format/SKILL.md"
 id      = "SEAM-05"
 slug    = "object-io-protocol"
 code    = "IO"
-version = "0.3"
+version = "0.4"
 doc     = "PLANS/architecture/seams/SEAM-05-object-io-protocol.md"
 skill   = ".claude/skills/nv-stx-seam-object-io-protocol/SKILL.md"
 
@@ -74,7 +74,7 @@ skill   = ".claude/skills/nv-stx-seam-lb-storage-rpc/SKILL.md"
 id      = "SEAM-09"
 slug    = "data-transport"
 code    = "TR"
-version = "0.11"
+version = "0.12"
 doc     = "PLANS/architecture/seams/SEAM-09-data-transport.md"
 skill   = ".claude/skills/nv-stx-seam-data-transport/SKILL.md"
 
@@ -162,7 +162,7 @@ skill   = ".claude/skills/nv-stx-seam-deployment-runtime/SKILL.md"
 id      = "SEAM-20"
 slug    = "errors-retries"
 code    = "ERR"
-version = "0.20"
+version = "0.21"
 doc     = "PLANS/architecture/seams/SEAM-20-errors-retries.md"
 skill   = ".claude/skills/nv-stx-seam-errors-retries/SKILL.md"
 

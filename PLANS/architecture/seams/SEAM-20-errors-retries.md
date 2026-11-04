@@ -3,9 +3,9 @@
 | Field | Value |
 |---|---|
 | Seam ID / slug / code | SEAM-20 / errors-retries / ERR |
-| Version | 0.20 (draft for M0 freeze) |
+| Version | 0.21 (draft for M0 freeze) |
 | Status | Draft: [ARCH] items are architecture decisions; [PROPOSED] items need M0 review |
-| Date | 3 November 2026 |
+| Date | 4 November 2026 |
 | Guarding skill | `.claude/skills/nv-stx-seam-errors-retries/SKILL.md` |
 | nv-stx services and tools involved | Every nv-stx component raises, carries, maps or renders errors under this seam. **`nv-stx-lb`** (deadline origin for S3 requests, worker reselection, the single alternate candidate, S3 error rendering through CP-021, `Retry-After`, ambiguous-write reconciliation); **`nv-stx-storage`** (kernel, object I/O, metadata broker, persistence and native adapters raise most data-path codes; reconciliation and abandonment; FFI status translation); **`nv-stx-kms`** (key, lease and policy failures, fail-closed outage behaviour, no profile weakening on retry); **`nv-stx-agent` with its built-in management host** (management problem documents, `feature_not_installed` / `provider_unavailable` / `dependency_unavailable`, idempotency records in the host journal, `202` operations, persistence-failure rejection, reconnect reconciliation); **`nv-stx-console`** (headless console and PDK console backend: channel request identity, idempotent resume by digest and operation ID, rollout partial states, `NOT_AVAILABLE`; [PROPOSED] decision, named by product owner 31 Oct 2026); **`nv-stx-verifier`** (device verifier and service-admission workers: admission and evidence errors, no self-approval, expiry never extended by timeout; [PROPOSED] decision, named by product owner 31 Oct 2026); the **extension host** (`nv-stx-extension`) and **isolated plugin workers** (hook outcomes, plugin-declared errors, job retry/dead-letter/indeterminate, idempotent outputs); **trusted providers** CP-013/014/015/018/019/021/023 and others (map their internal errors into registered codes; CP-021 renders S3 XML errors, CP-019 classifies TiKV/PD client errors, CP-015 maps native status); the **native adapter pool** (`native/nvidia-shim` status codes); **`nv-stxctl`** (problem rendering, exit codes, automatic idempotency keys, never reports a missing response as success); **`nv-stx-plugin`** and the **PDK MCP adapter** (stable SDK errors, run-outcome classes, prerequisite failures, `NOT_AVAILABLE`) |
 | Owning crates | `crates/nv-stx-errors/` (L0, no internal dependencies; SEAM-01 §3.2) |
@@ -429,6 +429,20 @@ ordinal (append-only, INV-ERR-03). `schemas/errors/dep.v1.toml` registers the 25
 ordinals 1-19, and since 0.20 ordinals 20-25 in the order of their rows below. The other SEAM-19 §6 codes stay
 unregistered until classified [PROPOSED].
 
+(0.21) IO registration [PROPOSED]. SEAM-05 0.4's §6 table gives a §3.3 kind and a `RetryClass` name for every live
+row and states that each row's effect is its kind's §3.3 default; this seam accepts the table as written (no override
+row). SEAM-05 §6 is the only copy of the IO classification, so this section keeps no IO table. Ordinals are SEAM-05 §6
+table positions. `schemas/errors/io.v1.toml` (domain `0x05`) registers nine codes at their positions: 1, 8, 9, 19,
+20, 21, 22, 24 and 26. Ordinal 7, the retired `IO_PERMIT_MISMATCH`, is `[[reserved]]`. **Held rule** (the IO
+exception to "a code classified later takes the next free ordinal" above):
+- An unregistered live IO row keeps its table position as its ordinal, and no other code may take that ordinal.
+- A held row is registered only at that ordinal.
+- A held row is never deleted, renamed or moved.
+- A withdrawn held row becomes a Retired row whose ordinal is `[[reserved]]`.
+
+CT-ERR-02 `ct_err_02_io_no_ordinal_reused` enforces the rule against two oracles: the SEAM-05 §6 table, and the
+hand-written golden fixture `schemas/errors/fixtures/io/codes.v1.json`, which pins all 30 positions.
+
 **DM (`DomainError`, SEAM-02 §6)** — `impl From<DomainError> for NvStxError` (location per OD-ERR-01):
 
 | Variant(s) | Code | Kind | Retry |
@@ -482,34 +496,10 @@ unregistered until classified [PROPOSED].
 | `PF_NO_CAPACITY` | `insufficient_capacity` | `after_change` | Never reduce protection |
 | `PF_LENGTH_OVERFLOW` | `limit_exceeded` | `no` | |
 
-**IO (SEAM-05 §6)**:
-
-| Code | Kind | Retry | Effect |
-|---|---|---|---|
-| `IO_ADMISSION_REJECTED` | `overloaded` | `backoff` | `none` |
-| `IO_PROTECTION_UNSATISFIABLE` | `insufficient_capacity` | `backoff` (`after_change`) | `none` |
-| `IO_PROTECTION_INVALID` | `fenced` | `refresh` | `none` |
-| `IO_PROVIDER_MISSING`, `IO_DECODER_UNAVAILABLE` | `plugin_missing` | `after_change` | `none` |
-| `IO_PROVIDER_FAILED` | `provider_unavailable` | `after_change` (`backoff`) | `none` |
-| `IO_PERMIT_MISMATCH` | Retired before first use; the permit mismatch is `TR_PERMIT_MISMATCH` raised by the SEAM-09 matcher (SEAM-05 §6) | — | — |
-| `IO_PRECONDITION_FAILED` | `revision_conflict` | `no` | `none` |
-| `IO_PUBLISH_CONFLICT` | `overloaded` | `backoff` | `none` |
-| `IO_FENCED`, `IO_CAPABILITY_INVALID` | `fenced` | `refresh` | `none` |
-| `IO_AUTHZ_CHANGED` | `permission_denied` | `no` | `none` |
-| `IO_VALIDATION_DENIED` | `gate_rejected` | `no` | `none` |
-| `IO_VALIDATION_INDETERMINATE`, `IO_VALIDATION_INCOMPLETE` | `gate_indeterminate` | `after_change` | `none` |
-| `IO_PIPELINE_REVOKED`, `IO_STALE_LOCATION`, `IO_REUSE_LOST` | `stale_generation` | `refresh` | `none` |
-| `IO_QUOTA` | `quota_exceeded` | `after_change` | `none` |
-| `IO_RETENTION_PROTECTED` | `retention_protected` | `no` | `none` |
-| `IO_CANDIDATE_ABANDONED` | `internal` | `client_restart` | `none` |
-| `IO_COMMIT_AMBIGUOUS` | `outcome_unknown` | `reconcile` | `unknown` |
-| `IO_NOT_FOUND` | `not_found` | `no` | `none` |
-| `IO_NOT_RELEASED` | `not_released` | `after_change` | `none` |
-| `IO_INTEGRITY_FAILURE` | `integrity_failure` | `after_change` | `none` |
-| `IO_STREAM_TERMINATED` | `transport_failure` | `client_restart` | `none` |
-| `IO_CROSS_NAMESPACE` | `not_found` (rendered through the concealment table) | `no` | `none` |
-| `IO_LIMIT_EXCEEDED` | `limit_exceeded` | `no` | `none` |
-| `IO_MAINTENANCE_REJECTED` | `state_conflict` | `refresh` | `none` |
+**IO (SEAM-05 §6)**: no table here since 0.21. SEAM-05 §6 is the single copy of the IO classification, accepted as
+written ("(0.21) IO registration" above), as 0.12 removed the ID seed rows once SEAM-13's table matched them.
+`IO_PERMIT_MISMATCH` stays retired before first use: the permit mismatch is `TR_PERMIT_MISMATCH`, raised by the SEAM-09
+matcher (TR table below).
 
 Protection failures are admission failures, never weaker durability [ARCH]: if the protection policy cannot be
 satisfied anywhere, admission fails rather than weakening it (MVP §12 L914; §11 L770); in the three-node
@@ -2202,7 +2192,7 @@ All numbers are [PROPOSED] engineering targets, not measurements: the architectu
 | SEAM-02 domain-model (DM) | `DomainError` → `DM_*`; `RequestId`, `OperationId`, `CommitId` types; DM-CBE for the binding digest; `RequestContext.deadline` | §3.6 DM table; §3.13; §3.16 |
 | SEAM-03 metadata-store (MD) | `MD_*` codes; stores idempotency (`0x0B`) and job (`0x82`) records; transaction retry and ambiguous-commit handling | §3.6 MD table; §3.16 record |
 | SEAM-04 persistence-format (PF) | `PF_*` codes; integrity and device classes | §3.6 PF table |
-| SEAM-05 object-io-protocol (IO) | `IO_*` codes; crash states and commit reconciliation; failpoints | §3.6 IO table; §3.17; §3.28 |
+| SEAM-05 object-io-protocol (IO) | `IO_*` codes (SEAM-05 §6 is their single classification table; `io.v1.toml` registers nine, the rest held at their table positions); crash states and commit reconciliation; failpoints | §3.6 "(0.21) IO registration" and held rule; §3.17; §3.28 |
 | SEAM-06 locking-fencing (LK) | `LK_*` codes; lock-conflict retryable response; fencing | §3.6 LK table; §3.20 |
 | SEAM-07 s3-api (S3) | Owns S3 code catalogue and XML; this seam owns the mapping function; deadlines in `NormalizedOperation` | §3.20; OD-ERR-07 (decided (a): tag 14 is a process-local `Deadline`) |
 | SEAM-08 lb-storage-rpc (RPC) | `RpcStatus` (including 23 `FAILED`), `StatusDetail` embeds `ErrorStatus`; `budget_ms`; `Reconcile`; dedupe table (duplicate dispatch attaches); `CommitId` returned in `Accepted` | §3.6 RPC table; §3.15; §3.22; §3.13 |
@@ -2397,3 +2387,4 @@ and the generated tables; a new `ErrorKind` needs every mapping table here in th
 | 0.17 | 3 November 2026 | SEAM-23's error fragment `schemas/errors/con.v1.toml` (domain `0x17`, header SEAM-23 0.4). Drafted by lane nv-stx3 on the XO's order; HELD for nv-stx, the SEAM-20 owner and SEAM-23 reviewer. Drafted as 0.15 behind #473 (NET, merged 0.15) and nv-stx2's per-code `http` (#488, merged 0.16), then renumbered. **What it registers:** a §3.6 "CON registration" paragraph. SEAM-23 §6.1 classifies all 32 ordinals and the fragment registers all 32 in table order. Ordinals 6, 7, 9 and 12 (`CON_AUTHORIZATION_PENDING` 400, `CON_AUTHORIZATION_SLOW_DOWN` 400, `CON_AUTHORIZATION_EXPIRED` 410, `CON_ENROLLMENT_BUDGET_EXHAUSTED` 429) carry their §3.21 approved `http` overrides through the 0.16 generator, which now finds every approved row registered; §3.21's "Registered" sentence names them. **Classification:** the 26 codes §3.6 did not list are accepted as SEAM-23 proposes them; the owner's retry stands over the kind default for the three `fenced` rows, `CON_WRONG_CONSOLE`, `CON_REQUEST_EXPIRED` and the two `transport_failure` rows. Effect `none`; `CON_CHANNEL_DISCONNECTED` also allows `unknown` (requests in flight, `ReconcileRef::ChannelOperation`). **Moving together:** `schemas/errors/fixtures/con/codes.v1.json` (hand-copied golden of all 32, CT-ERR-02); `generated/con.rs` (codegen) wired into `DOMAINS`; `tests/ct_err_02_con_seam23_table.rs`, a document oracle that reads SEAM-23 §6.1 (every row registered with its kind and retry) and its §6.1 HTTP paragraph (the four statuses as `http_override`, none on the other 28); `nv-stx-errors` `SEAM_VERSION` and every SEAM-20 schema header at 0.17; both skills. No kind, existing code, ordinal, mapping, exit number, INV, CT or OD changed |
 | 0.19 | 3 November 2026 | §3.6 MD table: classifies SEAM-03's new code `MD_GUARD_KEY_UNKNOWN` (ordinal 21 of `schemas/errors/md.v1.toml`; SEAM-03 0.17 §3.16 skeleton item (d), lane nv-stx's owner ruling of 3 November 2026 on #535): `stale_generation`, retry `refresh`, effect `none`, C2 only. A caller-named ID with no record is a concealed refusal the LB refreshes once, never `integrity_failure`. Drafted as 0.19 because open #531 holds 0.18; the number follows merge order at rebase (lane nv-stx5; the SEAM-03 owner reviews the row). `nv-stx-errors` `SEAM_VERSION` and every SEAM-20 schema header at 0.19; `generated/md.rs` regenerated by `cargo xtask codegen`. No kind, existing code, ordinal, mapping, exit number, INV, CT or OD changed |
 | 0.20 | 3 November 2026 | DEP classifications and the FFI panic row (lane nv-stx, owner; drafted as 0.18 and renumbered 0.20 after #535 took 0.19). These are follow-ups of #492 (SEAM-19 0.25, core-upgrade reconciliation), #516 (`node.toml`, SEAM-19 §3.10), #527 (the SEAM-19 §3.27 BOM preflight) and #487 (SEAM-10 0.7, F47). **§3.6:** six SEAM-19 §6 codes gain a kind and a retry class: `DEP_CONFIG_UNKNOWN_KEY` (`validation_failed`, `no`), `DEP_ACTIVATION_UNCERTAIN` (`outcome_unknown`, `reconcile`, `ReconcileRef::Operation`), `DEP_UPGRADE_INTERRUPTED` (`state_conflict`, `no`), `DEP_LOADED_DIGEST_MISMATCH` and `DEP_INSTALL_INCOMPLETE` (`state_conflict`, `no`, `partial` allowed), and `DEP_PLATFORM_UNSUPPORTED` (`unsupported_feature`, `no`; the agent's process exit 69 is SEAM-19's service status, not the CLI exit). `schemas/errors/dep.v1.toml` registers them as ordinals 20-25, appended in row order. **§3.23:** `NVSTX_E_PANIC` (-63) maps to `FFI_PROVIDER_PANIC`, `internal`, `no`, provider fail-stop. There is no FFI fragment yet, so this row is documentation until one exists. Oracle: `ct_err_02_dep_018_rows_equal_the_registry` reads the §3.6 rows and checks the generated registry. `SEAM_VERSION` and every SEAM-20 schema header move to 0.20. No kind, existing code, ordinal, mapping, exit number, INV, CT or OD changed |
+| 0.21 | 4 November 2026 | IO-REG, SEAM-05's error fragment `schemas/errors/io.v1.toml` (domain `0x05`, header SEAM-05 0.4). Lane nv-stx owns SEAM-20, SEAM-05 and SEAM-03 and decided it on 4 November 2026; the XO ruled that IO-REG ships before X7 and X5-b2. [PROPOSED]. **§3.6 "(0.21) IO registration":** SEAM-05 0.4 §6 gives every live row a kind and a `RetryClass`, and states that each row's effect is its kind's default; this seam accepts the table as written, with no override row. **Nine codes registered** at their table positions, the ones raised from X5-b2 and D9-3/D9-4: `IO_ADMISSION_REJECTED` 1, `IO_PRECONDITION_FAILED` 8, `IO_PUBLISH_CONFLICT` 9, `IO_CANDIDATE_ABANDONED` 19, `IO_GENERATION_EXISTS` 20 (new in SEAM-05 0.4, `internal`, retry `no`: a reused generation is not retryable), `IO_COMMIT_AMBIGUOUS` 21 (effect `unknown`, `ReconcileRef::Commit`), `IO_NOT_FOUND` 22, `IO_INTEGRITY_FAILURE` 24, `IO_STREAM_TERMINATED` 26. Ordinal 7, the retired `IO_PERMIT_MISMATCH`, is `[[reserved]]`. **Held rule** (the IO exception to "next free ordinal"): an unregistered live row keeps its table position as its ordinal, which no other code takes; it is registered only there, never deleted, renamed or moved, and a withdrawn one becomes a Retired row with a reserved ordinal. Every live row is not registered at once because a registered kind is append-only (INV-ERR-03) while §3.6 is final only at the M0 freeze. **IO table removed:** the §3.6 IO table is replaced by a pointer, so SEAM-05 §6 is the single copy (as 0.12 did for the ID seed rows). **No overrides needed:** every IO mapping is its kind's default, so no code carries a per-code `s3` or §3.21 `http` override. **Moving together:** the golden fixture `schemas/errors/fixtures/io/codes.v1.json`, hand-written from SEAM-05 §6, with the nine codes and all 30 positions (CT-ERR-02); generated `generated/io.rs`; tests `ct_err_02_io_codes_resolve`, `ct_err_02_io_retry_and_effect`, `tests/ct_err_02_io_seam05_table.rs` (the document oracle, `ct_err_02_io_registry_equals_seam05_table`) and `ct_err_02_io_no_ordinal_reused`; the `nv-stx-testkit` runner accepts `IO_PRECONDITION_FAILED` as an expected guard and refuses held and retired IO names; §11 SEAM-05 row updated. `nv-stx-errors` `SEAM_VERSION` and every SEAM-20 schema header move to 0.21. No kind, existing code, ordinal, mapping, exit number, INV, CT or OD changed |

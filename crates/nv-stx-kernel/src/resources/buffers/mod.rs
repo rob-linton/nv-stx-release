@@ -22,10 +22,12 @@
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::{Arc, Mutex, MutexGuard};
 
-use nv_stx_transport::class::{OwnerScope, Raw, TypedBuf, Unverified};
+use nv_stx_transport::class::{NarrowError, OwnerScope, Raw, TypedBuf, Unverified, Verified};
 use nv_stx_transport::error::TransportError;
 use nv_stx_transport::mint::{MintError, mint};
 use nv_stx_transport::state::{Event, Slot};
+use nv_stx_transport::verify::seal_record;
+pub use nv_stx_transport::verify::{CheckRange, RecordCheck, RecordFacts, RecordRepr, VerifyError};
 use nv_stx_types::context::RequestContext;
 use nv_stx_types::generation::{ExecutionGeneration, OwnershipGeneration};
 
@@ -291,12 +293,15 @@ impl HostPool {
                 self.inner.grants.fetch_add(1, Ordering::Relaxed);
                 self.inner.in_use.fetch_add(1, Ordering::Relaxed);
                 Ok(HostLease {
-                    pool: Arc::clone(&self.inner),
-                    index,
-                    mem: Some(mem),
-                    offset,
+                    core: LeaseCore {
+                        pool: Arc::clone(&self.inner),
+                        index,
+                        owner_gen: buf.slot().owner_gen().get(),
+                        mem: Some(mem),
+                        offset,
+                        hwm: 0,
+                    },
                     buf,
-                    hwm: 0,
                     pending: 0,
                 })
             }
@@ -316,15 +321,23 @@ impl HostPool {
     }
 }
 
-/// One leased host slot, owned by one request scope. Dropping it releases the slot (zeroed, then cleared).
-pub struct HostLease {
+/// The slot a lease holds: its memory, its ledger handle and the zeroing bound. Dropping it releases the slot (zeroed,
+/// then cleared). Shared by [`HostLease`] and [`VerifiedLease`], so re-typing a lease never releases or copies the slot.
+struct LeaseCore {
     pool: Arc<Inner>,
     index: u32,
+    /// The ownership generation the slot was minted with; only this owner releases it.
+    owner_gen: u64,
     mem: Option<Box<[u8]>>,
     offset: usize,
-    buf: TypedBuf<Raw, Unverified>,
     /// Every byte this owner could have written ends below `hwm` (`write` and `spare` raise it).
     hwm: u64,
+}
+
+/// One leased host slot, owned by one request scope. Dropping it releases the slot (zeroed, then cleared).
+pub struct HostLease {
+    core: LeaseCore,
+    buf: TypedBuf<Raw, Unverified>,
     /// The length of the last `spare` region not yet committed.
     pending: u64,
 }
@@ -333,31 +346,73 @@ impl std::fmt::Debug for HostLease {
     // never the bytes: only the ledger facts
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
         f.debug_struct("HostLease")
-            .field("index", &self.index)
+            .field("index", &self.core.index)
             .field("len", &self.buf.len())
-            .field("owner_gen", &self.buf.slot().owner_gen().get())
-            .field("hwm", &self.hwm)
+            .field("owner_gen", &self.core.owner_gen)
+            .field("hwm", &self.core.hwm)
             .finish_non_exhaustive()
     }
 }
 
-impl HostLease {
+/// A host slot whose bytes the sealed record verifier has checked (SEAM-09 §3.4 "Record verifier", 0.12): its buffer
+/// is `TypedBuf<Raw, Verified>`, and nothing can write to it any more. It holds the slot until it is dropped, so a
+/// narrowed buffer's bytes stay in place, unzeroed and unrelabelled, for as long as its holder (the egress) keeps it
+/// (INV-TR-13). Dropping it releases the slot exactly as a [`HostLease`] does.
+pub struct VerifiedLease {
+    core: LeaseCore,
+    buf: TypedBuf<Raw, Verified>,
+}
+
+impl std::fmt::Debug for VerifiedLease {
+    // never the bytes: only the ledger facts
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("VerifiedLease")
+            .field("index", &self.core.index)
+            .field("offset", &self.buf.offset())
+            .field("len", &self.buf.len())
+            .field("owner_gen", &self.core.owner_gen)
+            .finish_non_exhaustive()
+    }
+}
+
+impl VerifiedLease {
     /// The slot index (diagnostics).
     pub fn index(&self) -> u32 {
-        self.index
+        self.core.index
     }
 
-    /// The buffer: class, owner scope, generation and `len`.
-    pub fn buf(&self) -> &TypedBuf<Raw, Unverified> {
+    /// The verified buffer: class, owner scope, generation, offset and `len`.
+    pub fn buf(&self) -> &TypedBuf<Raw, Verified> {
         &self.buf
     }
 
-    /// The bytes this owner has written: exactly `len` bytes, never more (SEAM-09 §3.4 rule (e)).
+    /// The verified bytes: exactly `[offset, offset + len)` of the slot.
     pub fn view(&self) -> &[u8] {
-        let window = self.window();
-        self.buf.view(window).unwrap_or(&[])
+        self.buf.view(self.core.window()).unwrap_or(&[])
     }
 
+    /// The `[start, start + len)` part of the verified bytes (SEAM-09 0.12 narrowing): the same slot, still verified.
+    ///
+    /// # Errors
+    /// [`NarrowError`] for a range outside the buffer, with the lease returned unchanged.
+    #[allow(
+        clippy::result_large_err,
+        reason = "a refusal hands the lease back by value, so its holder keeps the slot; boxing it would allocate on \
+                  the no-allocation data path"
+    )]
+    pub fn narrow(self, start: u64, len: u64) -> Result<Self, (Self, NarrowError)> {
+        let Self { core, buf } = self;
+        match buf.narrow(start, len) {
+            Ok(buf) => Ok(Self { core, buf }),
+            Err((buf, e)) => Err((Self { core, buf }, e)),
+        }
+    }
+
+    /// Releases the slot now (the same as dropping the lease).
+    pub fn release(self) {}
+}
+
+impl LeaseCore {
     fn window(&self) -> &[u8] {
         let mem = self.mem.as_deref().unwrap_or(&[]);
         let len = usize::try_from(self.pool.cfg.slot_bytes).unwrap_or(0);
@@ -389,6 +444,51 @@ impl HostLease {
         let e = usize::try_from(end).map_err(|_| TransportError::DescriptorInvalid)?;
         Ok((s, e, end))
     }
+}
+
+impl HostLease {
+    /// The slot index (diagnostics).
+    pub fn index(&self) -> u32 {
+        self.core.index
+    }
+
+    /// The buffer: class, owner scope, generation and `len`.
+    pub fn buf(&self) -> &TypedBuf<Raw, Unverified> {
+        &self.buf
+    }
+
+    /// The bytes this owner has written: exactly `len` bytes, never more (SEAM-09 §3.4 rule (e)).
+    pub fn view(&self) -> &[u8] {
+        self.buf.view(self.core.window()).unwrap_or(&[])
+    }
+
+    /// Checks the bytes this lease holds against the record's committed metadata and, only if every check passes,
+    /// re-types the lease [`VerifiedLease`] over the same slot (SEAM-09 §3.4 "Record verifier", 0.12). `header` is the
+    /// record header the read returned; `check` carries the RecordDirectoryEntry's facts and CRC (or the window's
+    /// block CRCs). The lease passes its own slot memory, so no caller can verify one buffer's bytes against
+    /// another's. A host lease is filled synchronously (`write`, or `spare` + `commit`), so its read has completed when
+    /// this is called.
+    ///
+    /// # Errors
+    /// The verifier's refusal, with this lease returned unchanged: the caller drops it, which zeroes and clears the
+    /// slot, and never hands its bytes out (rule (d)).
+    #[allow(
+        clippy::result_large_err,
+        reason = "a refusal hands the lease back by value, so its slot is cleared on drop (rule (d)); boxing it would \
+                  allocate on the no-allocation data path"
+    )]
+    pub fn into_verified(
+        self,
+        header: &RecordFacts,
+        check: &RecordCheck<'_>,
+    ) -> Result<VerifiedLease, (HostLease, VerifyError)> {
+        let HostLease { core, buf, pending } = self;
+        // SEAM-09 INV-TR-45: the kernel lease verifies its own slot bytes through the sealed verifier
+        match seal_record(buf, core.window(), header, check) {
+            Ok(buf) => Ok(VerifiedLease { core, buf }),
+            Err((buf, e)) => Err((HostLease { core, buf, pending }, e)),
+        }
+    }
 
     /// Appends `bytes` after the owner's `len`. Beyond the slot it is refused and nothing changes.
     ///
@@ -397,12 +497,13 @@ impl HostLease {
     pub fn write(&mut self, bytes: &[u8]) -> Result<(), TransportError> {
         let len = self.buf.len();
         let n = u64::try_from(bytes.len()).map_err(|_| TransportError::DescriptorInvalid)?;
-        let (s, e, end) = self.range(len, n)?;
-        self.window_mut()
+        let (s, e, end) = self.core.range(len, n)?;
+        self.core
+            .window_mut()
             .get_mut(s..e)
             .ok_or(TransportError::DescriptorInvalid)?
             .copy_from_slice(bytes);
-        self.hwm = self.hwm.max(end);
+        self.core.hwm = self.core.hwm.max(end);
         self.pending = 0;
         self.buf
             .set_written(end)
@@ -416,10 +517,11 @@ impl HostLease {
     /// `TR_DESCRIPTOR_INVALID` when `n` bytes do not fit the slot.
     pub fn spare(&mut self, n: u64) -> Result<&mut [u8], TransportError> {
         let len = self.buf.len();
-        let (s, e, end) = self.range(len, n)?;
-        self.hwm = self.hwm.max(end);
+        let (s, e, end) = self.core.range(len, n)?;
+        self.core.hwm = self.core.hwm.max(end);
         self.pending = n;
-        self.window_mut()
+        self.core
+            .window_mut()
             .get_mut(s..e)
             .ok_or(TransportError::DescriptorInvalid)
     }
@@ -447,7 +549,7 @@ impl HostLease {
     pub fn release(self) {}
 }
 
-impl Drop for HostLease {
+impl Drop for LeaseCore {
     fn drop(&mut self) {
         // SEAM-09 INV-TR-05: clear before the slot can be relabelled: zero every byte this owner could have written
         let hwm = usize::try_from(self.hwm).unwrap_or(usize::MAX);
@@ -464,7 +566,7 @@ impl Drop for HostLease {
         };
         // SEAM-09 INV-TR-31: only the current owner releases; a lease whose generation is no longer the slot's would
         // be stale, and is dropped, never applied (it cannot happen while leases are move-only and pool-minted)
-        if entry.machine.owner_gen() != self.buf.slot().owner_gen().get() {
+        if entry.machine.owner_gen() != self.owner_gen {
             return;
         }
         let cleared = entry.machine.apply(Event::Release).is_ok()

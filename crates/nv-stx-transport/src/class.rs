@@ -111,13 +111,18 @@ pub trait BufferClass: sealed::Sealed + Send + Sync + 'static {
     const TAG: BufferClassTag;
 }
 
+// The markers are uninhabited; `Debug` lets a `TypedBuf` (which never prints bytes) appear in refusals and test output.
 /// Logical object bytes, or a stored record with compression and encryption `none`.
+#[derive(Debug)]
 pub enum Raw {}
 /// The outermost representation is a codec output (CP-010).
+#[derive(Debug)]
 pub enum Compressed {}
 /// The outermost representation is AEAD ciphertext (CP-011).
+#[derive(Debug)]
 pub enum Encrypted {}
 /// Manifest pages, record headers, bounded metadata payloads.
+#[derive(Debug)]
 pub enum Metadata {}
 
 macro_rules! class {
@@ -134,8 +139,10 @@ class!(Encrypted, Encrypted);
 class!(Metadata, Metadata);
 
 /// Verification typestate: not yet verified (the default).
+#[derive(Debug)]
 pub enum Unverified {}
 /// Verification typestate: verified by a sealed constructor.
+#[derive(Debug)]
 pub enum Verified {}
 
 /// The owner label of a slot (§3.4). Every field is checked on every lease, notice and release.
@@ -174,6 +181,8 @@ impl SlotRef {
 pub struct TypedBuf<C: BufferClass, V = Unverified> {
     slot: SlotRef,
     scope: OwnerScope,
+    /// Where this buffer's bytes start in the slot: 0 unless [`TypedBuf::narrow`]ed (0.12).
+    offset: u64,
     len: u64,
     /// The slot's capacity, recorded at mint (0.9): the bound of every `set_written`, never a caller argument.
     capacity: u64,
@@ -189,6 +198,7 @@ impl<C: BufferClass, V> TypedBuf<C, V> {
         Self {
             slot,
             scope,
+            offset: 0,
             len,
             capacity: len,
             _p: PhantomData,
@@ -213,13 +223,91 @@ impl<C: BufferClass, V> TypedBuf<C, V> {
     pub fn capacity(&self) -> u64 {
         self.capacity
     }
-    /// This buffer's bytes in its slot memory: exactly the first `len` bytes, never more. `None` when `slot_mem` is
-    /// shorter than `len` (or `len` does not fit `usize`).
+    /// Where this buffer's bytes start in its slot: 0 unless narrowed (0.12).
+    pub fn offset(&self) -> u64 {
+        self.offset
+    }
+    /// This buffer's bytes in its slot memory: exactly `[offset, offset + len)`, never more. `None` when `slot_mem` is
+    /// shorter than that (or a bound does not fit `usize`).
     // SEAM-09 INV-TR-05: a view never reaches past what the current owner wrote, so a reused slot's earlier bytes
     // stay out of reach (§3.4 rule, 0.7, (e) and (f)).
     pub fn view<'m>(&self, slot_mem: &'m [u8]) -> Option<&'m [u8]> {
-        slot_mem.get(..usize::try_from(self.len).ok()?)
+        let start = usize::try_from(self.offset).ok()?;
+        let end = start.checked_add(usize::try_from(self.len).ok()?)?;
+        slot_mem.get(start..end)
     }
+}
+
+impl<C: BufferClass> TypedBuf<C, Verified> {
+    /// The `[start, start + len)` part of this buffer (§3.4 "Narrowing", 0.12): the same slot, class, owner scope and
+    /// verification state, over a sub-range of the bytes it already covers. It only shrinks: a range outside the
+    /// buffer, or one whose end overflows, is refused and the buffer comes back unchanged.
+    ///
+    /// Only a `Verified` buffer narrows: its length is final (`set_written` exists only on `Unverified`), so a narrowed
+    /// buffer can never grow back past its range (INV-TR-06). An `Unverified` buffer cannot be narrowed:
+    ///
+    /// ```compile_fail,E0599
+    /// use nv_stx_transport::class::{Raw, TypedBuf, Unverified};
+    /// fn widen_later(b: TypedBuf<Raw, Unverified>) {
+    ///     let _ = b.narrow(1, 1);
+    /// }
+    /// ```
+    ///
+    /// The paired positive, on a `Verified` buffer:
+    ///
+    /// ```
+    /// use nv_stx_transport::class::{Raw, TypedBuf, Verified};
+    /// fn tail(b: TypedBuf<Raw, Verified>) -> Option<TypedBuf<Raw, Verified>> {
+    ///     let n = b.len();
+    ///     b.narrow(1, n.checked_sub(1)?).ok()
+    /// }
+    /// ```
+    ///
+    /// # Errors
+    /// [`NarrowError::OutOfRange`], with the buffer unchanged.
+    #[allow(
+        clippy::result_large_err,
+        reason = "a refusal hands the buffer back by value, so its holder keeps the slot; boxing it would allocate on \
+                  the no-allocation data path (SEAM-09 0.12)"
+    )]
+    pub fn narrow(self, start: u64, len: u64) -> Result<Self, (Self, NarrowError)> {
+        // SEAM-09 INV-TR-46: shrink only, checked u64; class, scope and verification state are the type's and stay
+        let fits = start.checked_add(len).is_some_and(|end| end <= self.len);
+        let Some(offset) = self.offset.checked_add(start).filter(|_| fits) else {
+            let e = NarrowError::OutOfRange {
+                start,
+                len,
+                buf_len: self.len,
+            };
+            return Err((self, e));
+        };
+        Ok(Self {
+            offset,
+            len,
+            ..self
+        })
+    }
+
+    /// Re-types a buffer the sealed record verifier has just checked (`crate::verify::seal_record`). Crate-private and
+    /// behind `mint`: no other path to `Verified` exists.
+    #[cfg(any(test, feature = "mint"))]
+    pub(crate) fn sealed_from(b: TypedBuf<C, Unverified>) -> Self {
+        Self {
+            slot: b.slot,
+            scope: b.scope,
+            offset: b.offset,
+            len: b.len,
+            capacity: b.capacity,
+            _p: PhantomData,
+        }
+    }
+}
+
+/// Why [`TypedBuf::narrow`] refused.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum NarrowError {
+    /// `[start, start + len)` is not inside the buffer's `len` bytes, or its end overflows.
+    OutOfRange { start: u64, len: u64, buf_len: u64 },
 }
 
 impl<C: BufferClass> TypedBuf<C, Unverified> {
@@ -229,6 +317,7 @@ impl<C: BufferClass> TypedBuf<C, Unverified> {
         Self {
             slot,
             scope,
+            offset: 0,
             len,
             capacity,
             _p: PhantomData,
@@ -253,6 +342,7 @@ impl<C: BufferClass> TypedBuf<C, Unverified> {
             return Err(crate::mint::MintError::WrittenBelowLen { len: self.len, n });
         }
         // SEAM-09 INV-TR-01: never more bytes than the slot holds, bounded by the capacity recorded at mint (rule (d)).
+        // An Unverified buffer is never narrowed, so its offset is 0 and len counts from the slot's first byte.
         if n > self.capacity {
             return Err(crate::mint::MintError::LenExceedsCapacity {
                 len: n,
@@ -344,5 +434,60 @@ mod tests {
         let b: TypedBuf<Raw, Verified> =
             TypedBuf::new(SlotRef::new(0, Generation::FIRST), scope(), 10);
         assert_eq!(s.send(b).unwrap().get(), 10);
+    }
+
+    fn verified(len: u64) -> TypedBuf<Raw, Verified> {
+        TypedBuf::new(SlotRef::new(3, Generation::FIRST), scope(), len)
+    }
+
+    // CT-TR-57 (INV-TR-46): a range inside the buffer narrows, and the view is exactly those bytes; twice composes.
+    #[test]
+    fn ct_tr_57_narrowing_views_exactly_the_sub_range() {
+        let mem: Vec<u8> = (0u8..=99).collect();
+        let b = verified(100);
+        let n = b.narrow(10, 20).unwrap();
+        assert_eq!((n.offset(), n.len()), (10, 20));
+        assert_eq!(n.view(&mem).unwrap(), &mem[10..30]);
+        let m = n.narrow(5, 3).unwrap();
+        assert_eq!((m.offset(), m.len()), (15, 3));
+        assert_eq!(m.view(&mem).unwrap(), &[15u8, 16, 17]);
+        // the whole buffer and the empty range at its end are inside it
+        assert_eq!(verified(100).narrow(0, 100).unwrap().len(), 100);
+        assert!(verified(100).narrow(100, 0).unwrap().is_empty());
+        // a slot memory shorter than offset + len is refused, never read short
+        assert!(
+            verified(100)
+                .narrow(90, 10)
+                .unwrap()
+                .view(&mem[..99])
+                .is_none()
+        );
+    }
+
+    // CT-TR-57 (INV-TR-46): narrowing only shrinks. Past the end, or an overflowing end, is refused with the buffer
+    // unchanged; class, scope, slot and verification state are kept on success.
+    #[test]
+    fn ct_tr_57_narrowing_refuses_growth_and_keeps_the_label() {
+        for (start, len) in [(0, 101), (1, 100), (101, 0), (u64::MAX, 1), (1, u64::MAX)] {
+            let (back, e) = verified(100).narrow(start, len).err().unwrap();
+            assert_eq!(
+                e,
+                NarrowError::OutOfRange {
+                    start,
+                    len,
+                    buf_len: 100
+                }
+            );
+            assert_eq!((back.offset(), back.len()), (0, 100));
+        }
+        // a narrowed buffer cannot be widened back
+        let n = verified(100).narrow(10, 20).unwrap();
+        assert!(n.narrow(0, 21).is_err());
+        // the paired positive keeps every label: the type keeps Raw and Verified, the values keep scope and slot
+        let n: TypedBuf<Raw, Verified> = verified(100).narrow(10, 20).unwrap();
+        assert_eq!(*n.scope(), scope());
+        assert_eq!(n.slot().index(), 3);
+        assert_eq!(n.slot().owner_gen(), Generation::FIRST);
+        assert_eq!(n.class(), BufferClassTag::Raw);
     }
 }

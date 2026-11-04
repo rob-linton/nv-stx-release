@@ -5,7 +5,7 @@
 #![deny(unsafe_code)]
 
 /// Version of the seam document this crate implements (`PLANS/architecture/seams/SEAM-09-data-transport.md`).
-pub const SEAM_VERSION: &str = "0.11";
+pub const SEAM_VERSION: &str = "0.12";
 
 pub mod buffer;
 pub mod class;
@@ -17,4 +17,8 @@ pub mod mint;
 pub mod profile;
 pub mod segment;
 pub mod state;
+/// SEAM-09 §3.4 (0.12): the sealed record verifier. Behind `mint`, and its call sites are sealed to the kernel's
+/// `resources::buffers` by SEAM-01's call-site scan (CT-WS-66).
+#[cfg(any(test, feature = "mint"))]
+pub mod verify;
 pub mod window;
