@@ -3918,7 +3918,7 @@ mod tests {
             );
         }
         // the fixture form: every SEAM-19 .nvx expect file carries the stamped SEAM-19 version after the stamp
-        let want = format!("\"seam_version\":\"{}\"", p.stamped["SEAM-19"]);
+        let stamped_19 = format!("\"seam_version\":\"{}\"", p.stamped["SEAM-19"]);
         let expects: Vec<String> = std::fs::read_dir(root.join(NVX_FIXTURES))
             .unwrap()
             .filter_map(|e| e.ok()?.file_name().into_string().ok())
@@ -3928,8 +3928,8 @@ mod tests {
         assert!(expects.len() > 100, "the .nvx fixture set is missing");
         for k in &expects {
             assert!(
-                p.changes.get(k).is_some_and(|t| t.contains(&want)),
-                "{k}: not stamped to {want}"
+                p.changes.get(k).is_some_and(|t| t.contains(&stamped_19)),
+                "{k}: not stamped to {stamped_19}"
             );
         }
         apply(&s.0, &p).unwrap();
