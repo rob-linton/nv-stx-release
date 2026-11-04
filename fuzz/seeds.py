@@ -217,6 +217,7 @@ for name, data in {
 for p in fixtures(f"{xp}/frame-header.v1"):
     _, b = load(p)
     seed("nvpv-frame", f"header-{os.path.basename(p)}", b)          # as the provider's first frame
+    seed("nvpv-frame", f"unread-{os.path.basename(p)}", b + b"\0")  # plus a byte the host never reads (ECONNRESET)
     seed("nvpv-frame", f"oracle-{os.path.basename(p)}", b"\xff" + b)  # header mode, O4 alone
 
 for t in sorted(counts):

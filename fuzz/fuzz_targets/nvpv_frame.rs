@@ -240,9 +240,16 @@ fn session(input: &[u8]) {
 
     // O3: the host's end is closed now (dropped by handshake or shutdown); read everything it wrote
     let mut out = Vec::new();
-    provider
-        .read_to_end(&mut out)
-        .unwrap_or_else(|e| panic!("harness: reading the host's frames: {e}"));
+    match provider.read_to_end(&mut out) {
+        Ok(_) => {}
+        // A host that closes with provider bytes still unread in its receive queue (it refused a header and read no
+        // further) makes Linux report ECONNRESET to this end instead of end of file, after the queued bytes the host
+        // wrote (af_unix stream reads return queued data before the socket error). `read_to_end` keeps those bytes in
+        // `out`, so O3 still checks everything the host sent. First seen as crash-63ec71d3 (25 bytes: one refused
+        // header, one unread byte), 4 November 2026.
+        Err(e) if e.kind() == ErrorKind::ConnectionReset => {}
+        Err(e) => panic!("harness: reading the host's frames: {e}"),
+    }
     o3(&out, established, &sent);
 }
 
