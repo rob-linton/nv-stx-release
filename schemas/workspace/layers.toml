@@ -24,7 +24,7 @@ L5  = ["nv-stx-cp-005-backup", "nv-stx-cp-006-telemetry-export", "nv-stx-cp-009-
        "nv-stx-cp-014-xfs-store", "nv-stx-cp-015-nvidia-transport", "nv-stx-cp-016-repair", "nv-stx-cp-017-gc",
        "nv-stx-cp-018-authz", "nv-stx-cp-019-tikv-metadata", "nv-stx-cp-020-rack-telemetry", "nv-stx-cp-021-s3",
        "nv-stx-cp-022-kms-adapters", "nv-stx-cp-023-admin", "nv-stx-authn-reference", "nv-stx-fabric-transport",
-       "nv-stx-attest-tpm", "nv-stx-attest-bf3"]   # attestation providers, no CP number (0.49; SEAM-16 §3.19.6)
+       "nv-stx-attest-tpm", "nv-stx-attest-bf3"]   # attestation providers, no CP number (0.50; SEAM-16 §3.19.6)
 L5p = ["nv-stx-plugin-sdk", "nv-stx-plugin-sdk-rt", "nv-stx-plugin-sdk-macros"]
 L6  = ["nv-stx-cp-001-notifications", "nv-stx-cp-002-inventory", "nv-stx-cp-003-bulk-jobs",
        "nv-stx-cp-004-lifecycle", "nv-stx-cp-007-validator", "nv-stx-cp-008-derived-output"]
@@ -199,7 +199,8 @@ transitive = true
 rule = "INV-WS-09"
 from = ["nv-stx-agent", "nv-stxctl"]
 to = ["nv-stx-cp-*", "nv-stx-authn-reference", "nv-stx-nvidia", "nv-stx-nvidia-sys", "nv-stx-fabric", "nv-stx-fabric-sys",
-      "nv-stx-fabric-transport", "nv-stx-kms-core", "tikv-client", "nv-stx-object-io", "nv-stx-extension"]
+      "nv-stx-fabric-transport", "nv-stx-kms-core", "tikv-client", "nv-stx-object-io", "nv-stx-extension",
+      "nv-stx-attest-*"]   # (0.50) the attestation providers, linked only by nv-stx-verifier (SEAM-16 §3.19.6)
 transitive = true
 
 [[forbidden]]
@@ -254,7 +255,7 @@ to = ["tss-esapi*", "tpm2-*", "tss2-*", "ibverbs*", "rdma-*", "rdmacm*", "libfab
       "cuda-*", "cust", "cust_core", "cust_raw", "doca-*", "nixl*", "cuobj*", "nvidia-*",
       "reed-solomon*", "reed_solomon*", "isa-l*", "isal*", "gf-*", "gf256*", "galois*", "leopard-*", "erasure-*",
       "nv-stx-nvidia", "nv-stx-nvidia-sys", "nv-stx-fabric", "nv-stx-fabric-sys", "nv-stx-fabric-transport",
-      "nv-stx-cp-*", "nv-stx-authn-reference"]
+      "nv-stx-cp-*", "nv-stx-authn-reference", "nv-stx-attest-*"]   # (0.50) attestation providers: verifier only
 transitive = true
 
 [[forbidden]]
@@ -266,5 +267,6 @@ from = ["nv-stx-lb", "nv-stx-storage", "nv-stx-kms"]
 to = ["tss-esapi*", "tpm2-*", "tss2-*", "ibverbs*", "rdma-*", "rdmacm*", "libfabric*", "ofi-*", "nvml-*", "cudarc",
       "cuda-*", "cust", "cust_core", "cust_raw", "doca-*", "nixl*", "cuobj*", "nvidia-*",
       "reed-solomon*", "reed_solomon*", "isa-l*", "isal*", "gf-*", "gf256*", "galois*", "leopard-*", "erasure-*",
-      "nv-stx-nvidia", "nv-stx-nvidia-sys", "nv-stx-fabric", "nv-stx-fabric-sys"]
+      "nv-stx-nvidia", "nv-stx-nvidia-sys", "nv-stx-fabric", "nv-stx-fabric-sys",
+      "nv-stx-attest-*"]   # (0.50) no data service links an attestation provider; only nv-stx-verifier does
 transitive = false

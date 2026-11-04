@@ -22,7 +22,8 @@ use nv_stx_dcbor::{DValue, DcborError};
 
 use super::{ChallengePurpose, EvidenceFormat, EvidenceRequest, Selector};
 
-/// Largest encoded challenge the decoder reads (a v2 challenge with a 256-byte selector is about 370 bytes).
+/// Largest encoded challenge the decoder reads (a v2 challenge with a 256-byte selector is 380 bytes, the
+/// `v-selector-256` vector).
 pub const MAX_CHALLENGE_LEN: usize = 512;
 
 /// The wire version this release writes and reads (SEAM-13 §3.8, 0.25).
