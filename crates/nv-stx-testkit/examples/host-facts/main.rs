@@ -51,9 +51,10 @@ const USAGE: &str = "usage:
   host-facts delta <before.json> <after.json> [--clk-tck <n>] [--logical-bytes <n> --direction write|read --epsilon <e>]
   host-facts snapshot --out <file>                        (read-only baseline: listeners, addr, route, mounts, units, procs, libs)
   host-facts snapdiff <before.json> <after.json>          (exit 0 identical, 1 changed)
-  host-facts clock-preflight [--max-offset-s <s>]         (exit 0 when chrony follows a real source and its worst-case
-                                                          error |offset| + dispersion + delay/2 is in bounds, 3 NO DATA;
-                                                          default 0.25 s)";
+  host-facts clock-preflight [--max-offset-s <s>]         (exit 0 when the time daemon follows a real source and its
+                                                          worst-case error |offset| + dispersion + delay/2 is in bounds,
+                                                          3 NO DATA; default 0.25 s. chronyc where installed, else
+                                                          ntpsec's `ntpq -n -c rv`; never timedatectl)";
 
 fn main() -> ExitCode {
     let args: Vec<String> = std::env::args().skip(1).collect();
@@ -147,16 +148,7 @@ fn main() -> ExitCode {
                     return ExitCode::from(EXIT_UNHEALTHY);
                 }
             };
-            let t = run_tool("chronyc", &["-c", "tracking"]);
-            let csv = match &t {
-                Tool::Ran {
-                    code: Some(0),
-                    stdout,
-                    ..
-                } => Some(stdout.as_str()),
-                _ => None,
-            };
-            let v = snapshot::clock_preflight(csv, max);
+            let v = snapshot::clock_preflight_cmd(&run_tool, max);
             println!("{v}");
             if v["ok"] == true {
                 ExitCode::SUCCESS

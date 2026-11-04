@@ -429,22 +429,25 @@ When a seam changes, everything that depends on it changes in the same commit or
 The router skill `nv-stx-seams` holds the working checklist.
 
 1. **The seam document first.**
-   - Edit the affected sections. Bump the header **Version** and add a **Changelog** row saying what changed
-     and why.
+   - Edit the affected sections. Add one changelog fragment,
+     `PLANS/architecture/seams/changelog/SEAM-NN/<version>-<slug>.md`, holding the one row that says what changed
+     and why (the version bump). Never edit the derived stamps (the header **Version** row, the generated
+     **Changelog** block, `SEAM_VERSION`, the catalogue entry, the schema headers and the codegen hash lines):
+     `cargo xtask seam-stamp` writes them in the stamp PR (SEAM-01 INV-WS-63, SEAM-01 §13).
    - Update the affected INV, CT and OD rows (append-only) and the §14 source trace.
    - Keep every [ARCH] tag cited, and every new rule tagged.
    - Do this under the seam's own guarding skill.
-2. **Then all referencing code, schemas, tests and `SEAM_VERSION`, in the same change.**
+2. **Then all referencing code, schemas and tests, in the same change.**
    - Update the owning crates and every site that `grep -rn "SEAM-NN"` finds.
-   - Update the `[package.metadata.nv-stx]` lists and the `SEAM_VERSION` constant (plus
-     `schemas/workspace/seam-catalogue.toml` once it exists).
+   - Update the `[package.metadata.nv-stx]` lists. The `SEAM_VERSION` constant and the
+     `schemas/workspace/seam-catalogue.toml` version are derived stamps, left to the stamp PR (INV-WS-63).
    - Update the schemas under `schemas/`, regenerating golden fixtures from the specification.
    - Update the conformance tests and scenarios.
    - A breaking wire or format change follows the seam's own §5 rules: a new major schema file, a new format
      or key version, never a reinterpretation of existing bytes.
 3. **Then the dependent seams.**
    - Change each seam in §11 "Related seams" whose shared types or rules the change touches.
-   - Each dependent document gets its own version bump and changelog row, under its own skill.
+   - Each dependent document gets its own changelog fragment (its version bump), under its own skill.
    - Owners do not move silently. A type, record family, error code, route, metric, listener or ID kind
      belongs to exactly one seam, and only that seam's document defines it.
 4. **The architecture, when an [ARCH] statement changes.**
@@ -454,10 +457,11 @@ The router skill `nv-stx-seams` holds the working checklist.
    - Changing an [ARCH] statement is the operator's decision. Get approval first. Until then, record the need
      as an open decision and leave the architecture document untouched.
 5. **Then this registry and the routing.**
-   - A version bump touches no line of this file: the seam document's Version row and Changelog,
-     `seam-catalogue.toml` and the `SEAM_VERSION` constants carry it. An open decision opened, closed or retired
+   - A version bump touches no line of this file: the seam's changelog fragment carries it, and the stamp PR
+     derives the Version row, the Changelog block, `seam-catalogue.toml` and the `SEAM_VERSION` constants from it
+     (INV-WS-63, SEAM-01 §13). An open decision opened, closed or retired
      changes only that seam's own list in section 9 (its row), never a count, and the matching row of
-     `PLANS/implementation/OPEN-DECISION-SCHEDULE.md`. Record the change in the seam document's Changelog, not in
+     `PLANS/implementation/OPEN-DECISION-SCHEDULE.md`. Record the change in the seam's changelog fragment, not in
      this file's Changelog. `cargo xtask seam-status` prints the counts (SEAM-01 INV-WS-47).
    - Update section 3 only when the seam's owning crates, main schemas, consumers or skill change.
    - Update the matrix in section 2 if a party's role changed, and the graph in section 4 if §11 changed.

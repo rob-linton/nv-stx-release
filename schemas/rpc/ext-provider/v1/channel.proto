@@ -1,5 +1,5 @@
 // x-nv-stx-seam: SEAM-16
-// x-nv-stx-seam-version: 0.22
+// x-nv-stx-seam-version: 0.21
 //
 // nvpv/1, the provider channel (SEAM-16 §3.19.5): the control messages and the dispatch header. The frame is the
 // nvwk/1 24-byte header with magic "NVPV" (4E 56 50 56), sent over the provider's systemd socket unit
