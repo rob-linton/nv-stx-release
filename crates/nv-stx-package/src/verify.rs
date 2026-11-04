@@ -88,6 +88,54 @@ fn platform_consistent(pf: &PlatformFacts) -> bool {
     }
 }
 
+/// SEAM-19 0.32 §3.15 "Version facts": a release version is 2 to `max_parts` dot-separated parts of 1-9 ASCII digits.
+/// Anything else is `None`; step 5 refuses it and never reads it as a number.
+fn release_version(s: &str, max_parts: usize) -> Option<Vec<u64>> {
+    let parts: Vec<&str> = s.split('.').collect();
+    if !(2..=max_parts).contains(&parts.len()) {
+        return None;
+    }
+    parts
+        .iter()
+        .map(|p| {
+            ((1..=9).contains(&p.len()) && p.bytes().all(|b| b.is_ascii_digit()))
+                .then(|| p.parse::<u64>().ok())
+                .flatten()
+        })
+        .collect()
+}
+
+/// The node's kernel release, as the BOM's `os.kernel` and `uname -r` give it: the release version (2-4 parts) before
+/// the first `-`. If a `-` is present, the rest must be non-empty and in `[A-Za-z0-9._+~-]`; it is ignored, so
+/// `6.8.0-1030-bluefield` reads as 6.8.0 and `6.8-rc1` as 6.8.
+fn node_kernel_version(s: &str) -> Option<Vec<u64>> {
+    let (head, rest) = match s.split_once('-') {
+        Some((head, rest)) => (head, Some(rest)),
+        None => (s, None),
+    };
+    let suffix_ok = rest.is_none_or(|r| {
+        !r.is_empty()
+            && r.bytes()
+                .all(|b| b.is_ascii_alphanumeric() || b"._+~-".contains(&b))
+    });
+    suffix_ok.then(|| release_version(head, 4)).flatten()
+}
+
+/// The node's glibc, in `gnu_get_libc_version()` form: a release version of 2-3 parts with no suffix.
+fn node_glibc_version(s: &str) -> Option<Vec<u64>> {
+    release_version(s, 3)
+}
+
+/// `a <= b`, compared numerically part by part, with a missing trailing part reading as 0 (`6.8` = `6.8.0`).
+fn version_le(a: &[u64], b: &[u64]) -> bool {
+    let n = a.len().max(b.len());
+    let at = |v: &[u64], i: usize| v.get(i).copied().unwrap_or(0);
+    (0..n)
+        .map(|i| (at(a, i), at(b, i)))
+        .find(|(x, y)| x != y)
+        .is_none_or(|(x, y)| x < y)
+}
+
 /// Everything one verification uses; never accepted from a request.
 #[derive(Clone, Copy, Debug)]
 pub struct VerificationPolicy<'a> {
@@ -854,11 +902,6 @@ fn evaluate(s: Streamed, p: &VerificationPolicy<'_>) -> Result<Verified, Rejecti
     }
     // ---- step 5
     let (t, pf) = (&m.target, p.platform);
-    let ver = |s: &str| -> Vec<u64> {
-        s.split('.')
-            .map(|x| x.parse::<u64>().unwrap_or(u64::MAX))
-            .collect()
-    };
     // SEAM-19 INV-DEP-58: the (profile, triple) pair, the node's facts and the profile match, before the target
     // fields (0.16 §3.28.2); every refusal is DEP_TARGET_MISMATCH and the agent discards the staged bytes
     let profile = t.deployment_profile.unwrap_or_default();
@@ -907,10 +950,33 @@ fn evaluate(s: Streamed, p: &VerificationPolicy<'_>) -> Result<Verified, Rejecti
         DeploymentProfile::Bluefield => "card",
         DeploymentProfile::GenericHost => "host_class",
     });
+    // SEAM-19 INV-DEP-12: every version is read strictly before it is compared (0.32 §3.15 "Version facts"); an
+    // unparsable node fact or target value is refused, never read as a number that passes every target
+    let Some(node_kernel) = node_kernel_version(&pf.kernel) else {
+        return reject(
+            DepCode::TargetMismatch,
+            "the node's kernel fact is not a kernel release",
+        );
+    };
+    let Some(node_glibc) = node_glibc_version(&pf.glibc) else {
+        return reject(
+            DepCode::TargetMismatch,
+            "the node's glibc fact is not a release version",
+        );
+    };
+    let (Some(glibc_max), Some(kernel_min)) = (
+        release_version(&t.glibc_max, 3),
+        release_version(&t.kernel_min, 4),
+    ) else {
+        return reject(
+            DepCode::TargetMismatch,
+            "the target's glibc_max or kernel_min is not a release version",
+        );
+    };
     if t.triple != pf.triple
         || !t.cpu_features.iter().all(|c| pf.cpu_features.contains(c))
-        || ver(&t.glibc_max) > ver(&pf.glibc)
-        || ver(&t.kernel_min) > ver(&pf.kernel)
+        || !version_le(&glibc_max, &node_glibc)
+        || !version_le(&kernel_min, &node_kernel)
         || (!t.os.is_empty() && !t.os.contains(&pf.os))
         || (!t.bsp.is_empty() && !t.bsp.contains(&pf.bsp))
         || (!t.cards.is_empty() && !t.cards.contains(&pf.card))
@@ -1510,5 +1576,176 @@ mod ct_ws_53 {
         assert!(mirror_accepts(wrong.as_bytes()).is_err());
         let parsed: producer::BuildRecord = serde_json::from_str(&wrong).unwrap();
         assert!(!producer::build_record_errors(&parsed).is_empty());
+    }
+}
+
+/// SEAM-19 0.32 §3.15 "Version facts" (CT-DEP-11): step 5 reads the node's kernel and glibc facts, and the target's
+/// `kernel_min` and `glibc_max`, strictly. An unparsable version is `DEP_TARGET_MISMATCH` at step 5, never a number
+/// (before 0.32 an unparsable part read as `u64::MAX`, above every target). The artifacts are the reference's
+/// committed goldens (`tools/fixture-ref/nvx.py` v10); the facts are `platform-fixture.json`'s with one field changed.
+#[cfg(test)]
+mod ct_dep_11_step5 {
+    use super::{
+        AdmissionMode, PlatformFacts, VerificationPolicy, node_glibc_version, node_kernel_version,
+        release_version, verify_slice, version_le,
+    };
+    use crate::error::DepCode;
+    use crate::manifest::DeploymentProfile;
+    use std::num::NonZeroU64;
+
+    const FIXTURES: &str = "../../schemas/formats/fixtures/artifact/";
+    /// `kernel_min` 5.15, `glibc_max` 2.35, no bsp/os/cards.
+    const VALID: &[u8] =
+        include_bytes!("../../../schemas/formats/fixtures/artifact/valid-unsigned-development.nvx");
+    /// `kernel_min` 6.9.
+    const TOO_OLD: &[u8] = include_bytes!(
+        "../../../schemas/formats/fixtures/artifact/node-kernel-release-too-old.nvx"
+    );
+    const NOW: u64 = 1_793_491_200; // the reference's default, 2026-11-01T00:00:00Z
+
+    /// `platform-fixture.json` (BF3 B3220 card facts modelled on fsp01).
+    fn card() -> PlatformFacts {
+        PlatformFacts {
+            deployment_profile: DeploymentProfile::Bluefield,
+            host_class: None,
+            triple: "aarch64-unknown-linux-gnu".into(),
+            cpu_features: ["aes", "crc", "lse", "neon", "sha2"]
+                .map(String::from)
+                .to_vec(),
+            glibc: "2.39".into(),
+            kernel: "6.8".into(),
+            os: "ubuntu-24.04".into(),
+            bsp: "BF-BSP-4.16.0".into(),
+            doca: Some("3.5.0".into()),
+            card: "bf3-b3220".into(),
+            installed_abis: [("mgmt_api", "1.0"), ("supervisor", "1.0")]
+                .map(|(k, v)| (k.to_owned(), vec![v.to_owned()]))
+                .into(),
+            installed_dependencies: Vec::new(),
+        }
+    }
+
+    /// `Ok(())`, or the refusal's code and step.
+    fn verdict(blob: &[u8], pf: &PlatformFacts) -> Result<(), (DepCode, u8)> {
+        let vp = VerificationPolicy {
+            mode: AdmissionMode::Development {
+                epoch: NonZeroU64::MIN.saturating_add(1),
+            },
+            trust: None,
+            platform: pf,
+            staging_budget_bytes: 2_147_483_648,
+            expected_digest: None,
+            now_unix_s: Some(NOW),
+        };
+        match verify_slice(blob, &vp) {
+            Ok(_) => Ok(()),
+            Err(e) => {
+                let r = e
+                    .rejection()
+                    .unwrap_or_else(|| panic!("{FIXTURES}: not a verdict: {e}"));
+                Err((r.code, r.step()))
+            }
+        }
+    }
+
+    fn with(f: impl FnOnce(&mut PlatformFacts)) -> PlatformFacts {
+        let mut pf = card();
+        f(&mut pf);
+        pf
+    }
+
+    #[test]
+    fn ct_dep_11_step5_unparsable_node_versions_are_refused() {
+        // positive control first: without it a red run cannot be told from a fixture that fails earlier
+        assert_eq!(
+            verdict(VALID, &card()),
+            Ok(()),
+            "the card fixture must pass"
+        );
+        for kernel in ["", "6.x", "v6.8", "6", "6.8.0.1.2", "6.8.0-", "6.8.0+"] {
+            let pf = with(|p| p.kernel = kernel.into());
+            assert_eq!(
+                verdict(VALID, &pf),
+                Err((DepCode::TargetMismatch, 5)),
+                "kernel {kernel:?} must be refused at step 5"
+            );
+        }
+        for glibc in ["", "2.39ubuntu", "2.39-0ubuntu8", "2"] {
+            let pf = with(|p| p.glibc = glibc.into());
+            assert_eq!(
+                verdict(VALID, &pf),
+                Err((DepCode::TargetMismatch, 5)),
+                "glibc {glibc:?} must be refused at step 5"
+            );
+        }
+    }
+
+    #[test]
+    fn ct_dep_11_step5_release_forms_are_read_as_their_release() {
+        // PRESERVE: the r2 BOM's kernel release form and a prerelease meet kernel_min 5.15
+        for kernel in ["6.8.0-1030-bluefield", "6.8-rc1", "6.8"] {
+            let pf = with(|p| p.kernel = kernel.into());
+            assert_eq!(
+                verdict(VALID, &pf),
+                Ok(()),
+                "kernel {kernel:?} must pass kernel_min 5.15"
+            );
+        }
+        // DENY: none of them meets kernel_min 6.9 (before 0.32, "6.8-rc1" read [6, MAX] and passed)
+        for kernel in ["6.8.0-1030-bluefield", "6.8-rc1", "6.8"] {
+            let pf = with(|p| p.kernel = kernel.into());
+            assert_eq!(
+                verdict(TOO_OLD, &pf),
+                Err((DepCode::TargetMismatch, 5)),
+                "kernel {kernel:?} must not meet kernel_min 6.9"
+            );
+        }
+    }
+
+    /// The parsers against the rule text (the same table as `nvx.py selftest`).
+    #[test]
+    fn ct_dep_11_step5_parsers_follow_the_rule() {
+        let v = |x: &[u64]| Some(x.to_vec());
+        for (s, want) in [
+            ("6.8.0-1030-bluefield", v(&[6, 8, 0])),
+            ("6.8-rc1", v(&[6, 8])),
+            ("6.8", v(&[6, 8])),
+            ("5.15.0-1060-aws", v(&[5, 15, 0])),
+            ("", None),
+            ("6", None),
+            ("6.x", None),
+            ("v6.8", None),
+            ("6.8.0-", None),
+            ("6.8.0+", None),
+            ("6.8.0.1.2", None),
+            ("-1030", None),
+            ("6..8", None),
+            ("6.8.0-a b", None),
+            ("６.8", None),
+            ("1234567890.1", None),
+        ] {
+            assert_eq!(node_kernel_version(s), want, "kernel {s:?}");
+        }
+        for (s, want) in [
+            ("2.39", v(&[2, 39])),
+            ("2.35.1", v(&[2, 35, 1])),
+            ("", None),
+            ("2.39ubuntu", None),
+            ("2.39-0ubuntu8", None),
+            ("2", None),
+            ("2.39.1.1", None),
+        ] {
+            assert_eq!(node_glibc_version(s), want, "glibc {s:?}");
+        }
+        // every target value step 3 admits (kernel_min N.N, glibc_max 2.N) parses
+        assert_eq!(release_version("5.15", 4), v(&[5, 15]));
+        assert_eq!(release_version("2.35", 3), v(&[2, 35]));
+        // zero padding: 6.8.0 and 6.8 are equal both ways; plain Vec ordering would put [6, 8, 0] above [6, 8]
+        assert!(version_le(&[6, 8, 0], &[6, 8]));
+        assert!(version_le(&[6, 8], &[6, 8, 0]));
+        assert!(!version_le(&[6, 9], &[6, 8, 0]));
+        assert!(!version_le(&[6, 8, 1], &[6, 8]));
+        assert!(version_le(&[2, 35], &[2, 39]));
+        assert!(!version_le(&[2, 40], &[2, 39]));
     }
 }

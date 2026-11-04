@@ -1169,6 +1169,7 @@ Source: [SEAM-19 §12](SEAM-19-deployment-runtime.md#12-open-decisions). Skill: 
 | OD-DEP-32 | Host match for `generic-host` presets and BOMs (D35): `ResourcePreset.card`/`PlatformBom.card` cannot name a generic host | (a) a `HostMatch { host_class, instance_type?, cpu_model? }` beside `CardMatch`, and `PlatformBom` host facts | DEV-0 on generic hosts (D35 item 2) | open |
 | OD-DEP-33 | The §3.23 statistic for idle core counters: G2a's A/A found a relative ±1 % of a near-zero idle baseline unresolvable (RULE 3) | (a) slice-attributed absolute [ARCH] budgets as a one-sample, one-sided 95 % upper bound (t(0.95; n − 1)), inconclusive above 50 % of the budget, `not demonstrated` apart from `not met`; relative ±1 % kept for workload throughput/latency only; pre-registered background `NO DATA` rule | M0 (WP-M0-20) | open |
 | OD-DEP-34 | How the core `.nvx` exposes the core executables to the §3.15 step 9 ELF checks while its payload is the `.deb` | (a) the three binaries as `.nvx` entrypoints plus the `.deb`, each `data.tar` executable checked byte-identical to its verified entrypoint before install | DEV-0 (WP-D0-02 slice B) | open |
+| OD-DEP-35 | The form of manifest `target.bsp` entries against the node's BOM `os.bsp` release (§3.15 "Version facts") | (a) exact match to the node's `os.bsp` release, as today | M0 freeze | open |
 
 ### SEAM-20 ERR: Error taxonomy, retries and idempotency
 
