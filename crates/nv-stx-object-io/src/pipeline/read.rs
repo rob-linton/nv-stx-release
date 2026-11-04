@@ -28,8 +28,11 @@
 //!   stage worker panicked and tokio dropped its task's future, or a stage ended with the window still queued) ends
 //!   its stream with the path's `lost` failure as its last item and counts the window as drained, so the pin is still
 //!   released. A panic therefore ends only the streams whose windows it held; the others go on on the remaining
-//!   workers. If a stage has no worker left, every window queued for it is lost the same way and later submits are
-//!   refused `Closed`. If the emitter itself dies (it runs the pins' `Drop`), every open stream ends the same way.
+//!   workers. If the emitter itself dies (it runs the pins' `Drop`), every open stream ends the same way.
+//! - A dead worker or emitter is replaced after a backoff, up to `ReadConfig::respawn`'s cap, and
+//!   [`ReadPath::health`] reports a stage with no live worker (`pipeline::health`). Once a stage has no worker left
+//!   and no replacement is owed (past the cap), every window queued for it is lost as above and later submits are
+//!   refused `Closed`.
 //!
 //! Memory bound: at most `max_streams × readahead` windows exist at once, each holding one pooled buffer.
 
@@ -39,11 +42,12 @@ use std::num::NonZeroU32;
 use std::sync::{Arc, Mutex, MutexGuard, PoisonError};
 use std::time::Instant;
 
-use tokio::sync::{Semaphore, mpsc};
+use tokio::sync::{Mutex as AsyncMutex, Semaphore, mpsc, watch};
 use tokio::task::JoinHandle;
 
 use super::export::StageSource;
-use super::stage::{channel, spawn_stage};
+use super::health::{BoardSlot, Health, HealthBoard};
+use super::stage::{Respawn, channel, spawn_supervised_stage, supervise};
 // SEAM-18 INV-TEL-31: the workspace's one stage meter (§3.12.1); relaxed atomics, no allocation or lock
 use nv_stx_telemetry::stage::{Stage, StageMeter};
 
@@ -59,6 +63,9 @@ pub struct ReadConfig {
     pub max_streams: usize,
     /// Windows a stream may have submitted and not yet received (the readahead and the per-stream backpressure).
     pub readahead: usize,
+    /// How each stage (and the emitter) replaces a worker that panicked (`stage::DEFAULT_RESPAWN` in service). A `max`
+    /// above 0 needs tokio's time driver.
+    pub respawn: Respawn,
 }
 
 /// Why a stream could not be opened or a window not submitted.
@@ -134,18 +141,26 @@ struct Ticket<P, O, E> {
     generation: u64,
     /// The window's sequence number, for the log only.
     seq: u64,
+    /// The last stage that took the window (`Read` while it is still queued for the read stage), for the log only.
+    at: Stage,
 }
 
 impl<P, O, E> Ticket<P, O, E> {
     fn disarm(&mut self) {
         self.shared = None;
     }
+
+    /// Records that `stage` has taken the window.
+    fn taken_by(mut self, stage: Stage) -> Self {
+        self.at = stage;
+        self
+    }
 }
 
 impl<P, O, E> Drop for Ticket<P, O, E> {
     fn drop(&mut self) {
         if let Some(shared) = self.shared.take() {
-            lose(&shared, self.slot, self.generation, self.seq);
+            lose(&shared, self.slot, self.generation, self.seq, self.at);
         }
     }
 }
@@ -156,7 +171,7 @@ impl<P, O, E> Drop for Ticket<P, O, E> {
 ///
 /// If an earlier window's own failure was still waiting in the stream's reorder ring, the stream ends with the lost
 /// failure instead; that failure was already reported where it was found (for example the GET's integrity log).
-fn lose<P, O, E>(shared: &Shared<P, O, E>, index: u32, generation: u64, seq: u64) {
+fn lose<P, O, E>(shared: &Shared<P, O, E>, index: u32, generation: u64, seq: u64, at: Stage) {
     let (wake, released) = {
         let mut table = shared.lock();
         let Some(slot) = table.slots.get_mut(index as usize) else {
@@ -166,14 +181,20 @@ fn lose<P, O, E>(shared: &Shared<P, O, E>, index: u32, generation: u64, seq: u64
             return;
         }
         slot.inflight = slot.inflight.saturating_sub(1);
-        let wake = end_lost(slot, shared.lost);
+        let wake = end_lost(slot, shared.lost, &shared.board);
         (wake, settle(&mut table, index))
     };
     if let Some(credits) = wake {
         credits.add_permits(shared.readahead);
+        // a contained loss is never silent: counted on the board (by `end_lost`), and logged with the stage and the
+        // stream
         tracing::error!(
             err.code = "ERR_PANIC_CONTAINED",
             err.kind = "internal",
+            err.retry = "no",
+            // a read changes nothing: the client sees the stream fail and may read again
+            err.effect = "none",
+            stage = ?at,
             slot = index,
             slot_generation = generation,
             seq,
@@ -188,8 +209,13 @@ fn lose<P, O, E>(shared: &Shared<P, O, E>, index: u32, generation: u64, seq: u64
 /// waiting in its reorder ring are discarded, and its one terminal item is queued. The output channel holds
 /// `readahead + 1` items and a stream's own items never exceed its `readahead` credits, so the terminal item always
 /// fits. Returns the credits to wake, so a submitter waiting for one sees the end. A stream already ended (it failed,
-/// or received its last window) or cancelled by its client gets nothing.
-fn end_lost<P, O, E>(slot: &mut Slot<P, O, E>, lost: fn() -> E) -> Option<Arc<Semaphore>> {
+/// or received its last window) or cancelled by its client gets nothing. The stream is counted on `board` before its
+/// terminal item is queued, so a reader that sees the end also sees it counted.
+fn end_lost<P, O, E>(
+    slot: &mut Slot<P, O, E>,
+    lost: fn() -> E,
+    board: &HealthBoard,
+) -> Option<Arc<Semaphore>> {
     if slot.ended || !slot.handle_live {
         return None;
     }
@@ -197,6 +223,7 @@ fn end_lost<P, O, E>(slot: &mut Slot<P, O, E>, lost: fn() -> E) -> Option<Arc<Se
     for entry in &mut slot.ring {
         *entry = None;
     }
+    board.count_lost();
     let queued = slot
         .tx
         .try_send(Out {
@@ -233,6 +260,7 @@ impl<P, O, E> Drop for EmitterGuard<P, O, E> {
             return;
         }
         let shared = &self.shared;
+        let panicked = std::thread::panicking();
         let slots = shared.lock().slots.len();
         let mut ended = 0u32;
         for i in 0..slots {
@@ -240,7 +268,7 @@ impl<P, O, E> Drop for EmitterGuard<P, O, E> {
             let (wake, released) = {
                 let mut table = shared.lock();
                 let wake = match table.slots.get_mut(i) {
-                    Some(slot) if slot.in_use => end_lost(slot, shared.lost),
+                    Some(slot) if slot.in_use => end_lost(slot, shared.lost, &shared.board),
                     _ => None,
                 };
                 (wake, settle(&mut table, index))
@@ -248,14 +276,28 @@ impl<P, O, E> Drop for EmitterGuard<P, O, E> {
             if let Some(credits) = wake {
                 credits.add_permits(shared.readahead);
                 ended = ended.saturating_add(1);
+                // tokio drops a panicked task's future during the unwind; a runtime shutdown drops it without one
+                if panicked {
+                    tracing::error!(
+                        err.code = "ERR_PANIC_CONTAINED",
+                        err.kind = "internal",
+                        err.retry = "no",
+                        err.effect = "none",
+                        stage = ?Stage::Emit,
+                        slot = index,
+                        "io.read: the read path's emitter panicked; this open stream ends with an error"
+                    );
+                }
             }
             drop(released);
         }
-        // tokio drops a panicked task's future during the unwind; a runtime shutdown drops it without one
-        if std::thread::panicking() {
+        if panicked {
             tracing::error!(
                 err.code = "ERR_PANIC_CONTAINED",
                 err.kind = "internal",
+                err.retry = "no",
+                err.effect = "none",
+                stage = ?Stage::Emit,
                 streams_ended = ended,
                 "io.read: the read path's emitter panicked; every open stream ends with an error"
             );
@@ -303,6 +345,8 @@ struct Shared<P, O, E> {
     emit_meter: Arc<StageMeter>,
     /// The failure a stream ends with when one of its windows was lost (`start_read_path`'s `lost`).
     lost: fn() -> E,
+    /// The path's health board, which counts the streams ended by a loss.
+    board: Arc<HealthBoard>,
 }
 
 impl<P, O, E> Shared<P, O, E> {
@@ -338,7 +382,8 @@ pub struct ReadPath<P, D, O, E> {
     input: mpsc::Sender<Flow<Result<D, E>, P, O, E>>,
     pub meters: ReadMeters,
     tasks: Vec<JoinHandle<Result<(), Infallible>>>,
-    emitter: JoinHandle<()>,
+    emitter: JoinHandle<Result<(), Infallible>>,
+    health: Arc<HealthBoard>,
 }
 
 impl<P, D, O, E> std::fmt::Debug for ReadPath<P, D, O, E> {
@@ -378,6 +423,14 @@ where
     Df: Fn(V) -> DFut + Send + Sync + 'static,
     DFut: Future<Output = Result<O, E>> + Send,
 {
+    cfg.respawn.require_timer();
+    let health = HealthBoard::new(&[Stage::Read, Stage::Verify, Stage::Decode, Stage::Emit]);
+    let slot = |index| {
+        Some(BoardSlot {
+            board: Arc::clone(&health),
+            index,
+        })
+    };
     let readahead = cfg.readahead.max(1);
     let meters = ReadMeters {
         read: Arc::new(StageMeter::new()),
@@ -413,6 +466,7 @@ where
         readahead,
         emit_meter: Arc::clone(&meters.emit),
         lost,
+        board: Arc::clone(&health),
     });
 
     let (input, in_rx) = channel::<Flow<Result<D, E>, P, O, E>>(cfg.depth);
@@ -422,8 +476,8 @@ where
 
     // Each stage passes a window's failure through untouched and runs its function only on a good window. The window's
     // ticket moves into the stage's future with it, so if the function panics (tokio then drops the future) the ticket
-    // is dropped armed and the stream ends instead of waiting.
-    let read_stage = spawn_stage(
+    // is dropped armed and the stream ends instead of waiting. The worker is then replaced per `cfg.respawn`.
+    let read_stage = spawn_supervised_stage(
         Arc::clone(&meters.read),
         cfg.read_workers,
         in_rx,
@@ -439,6 +493,7 @@ where
                 ticket,
                 ..
             } = w;
+            let ticket = ticket.taken_by(Stage::Read);
             let next = v.map(&read);
             async move {
                 let v = match next {
@@ -446,7 +501,7 @@ where
                     Err(e) => Err(e),
                 };
                 let bytes = v.as_ref().map_or(0, read_bytes);
-                Ok::<_, Infallible>(Win {
+                Ok::<_, Infallible>(Some(Win {
                     slot,
                     generation,
                     seq,
@@ -454,11 +509,13 @@ where
                     bytes,
                     v,
                     ticket,
-                })
+                }))
             }
         },
+        cfg.respawn,
+        slot(0),
     );
-    let verify_stage = spawn_stage(
+    let verify_stage = spawn_supervised_stage(
         Arc::clone(&meters.verify),
         cfg.verify_workers,
         read_rx,
@@ -474,6 +531,7 @@ where
                 ticket,
                 ..
             } = w;
+            let ticket = ticket.taken_by(Stage::Verify);
             // SEAM-05 INV-IO-12: a window goes on only as verify's output; a failed verify is its final value
             let next = v.map(&verify);
             async move {
@@ -482,7 +540,7 @@ where
                     Err(e) => Err(e),
                 };
                 let bytes = v.as_ref().map_or(0, verified_bytes);
-                Ok::<_, Infallible>(Win {
+                Ok::<_, Infallible>(Some(Win {
                     slot,
                     generation,
                     seq,
@@ -490,11 +548,13 @@ where
                     bytes,
                     v,
                     ticket,
-                })
+                }))
             }
         },
+        cfg.respawn,
+        slot(1),
     );
-    let decode_stage = spawn_stage(
+    let decode_stage = spawn_supervised_stage(
         Arc::clone(&meters.decode),
         cfg.decode_workers,
         ver_rx,
@@ -510,6 +570,7 @@ where
                 ticket,
                 ..
             } = w;
+            let ticket = ticket.taken_by(Stage::Decode);
             let next = v.map(&decode);
             async move {
                 let v = match next {
@@ -517,7 +578,7 @@ where
                     Err(e) => Err(e),
                 };
                 let bytes = v.as_ref().map_or(0, decoded_bytes);
-                Ok::<_, Infallible>(Win {
+                Ok::<_, Infallible>(Some(Win {
                     slot,
                     generation,
                     seq,
@@ -525,30 +586,46 @@ where
                     bytes,
                     v,
                     ticket,
-                })
+                }))
             }
         },
+        cfg.respawn,
+        slot(2),
     );
-    let emitter = tokio::spawn(emit_loop(Arc::clone(&shared), dec_rx));
+    // The emitter is a one-worker supervised stage: if it dies, its guard ends every open stream, and the replacement
+    // (per `cfg.respawn`) takes the same input and serves the streams opened after. A window of an ended stream that
+    // reaches it is only counted down, so the pin is still released.
+    let dec_rx = Arc::new(AsyncMutex::new(dec_rx));
+    let emit_shared = Arc::clone(&shared);
+    let emit_input = Arc::clone(&dec_rx);
+    let emitter = supervise(1, cfg.respawn, slot(3), emit_input, move || {
+        emit_loop(Arc::clone(&emit_shared), Arc::clone(&dec_rx))
+    });
     ReadPath {
         shared,
         input,
         meters,
         tasks: vec![read_stage, verify_stage, decode_stage],
         emitter,
+        health,
     }
 }
 
+/// The emitter's input, shared with its supervisor (which drains it once the emitter stage has ended).
+type EmitInput<P, O, E> = Arc<AsyncMutex<mpsc::Receiver<Flow<Result<O, E>, P, O, E>>>>;
+
 /// The emitter: places each finished window in its stream's reorder ring and emits the stream's next windows in order.
+/// It holds the input for its whole life (it is the emitter stage's only worker).
 async fn emit_loop<P, O, E>(
     shared: Arc<Shared<P, O, E>>,
-    mut rx: mpsc::Receiver<Flow<Result<O, E>, P, O, E>>,
-) {
+    rx: EmitInput<P, O, E>,
+) -> Result<(), Infallible> {
     let meter = Arc::clone(&shared.emit_meter);
     let mut guard = EmitterGuard {
         shared: Arc::clone(&shared),
         armed: true,
     };
+    let mut rx = rx.lock_owned().await;
     loop {
         let waited = Instant::now();
         meter.observe_depth(rx.len() as u64);
@@ -556,7 +633,7 @@ async fn emit_loop<P, O, E>(
         // it is dropped
         let Some(mut w) = rx.recv().await else {
             guard.armed = false;
-            return;
+            return Ok(());
         };
         meter.record_wait_in(waited.elapsed());
         let busy = Instant::now();
@@ -689,8 +766,20 @@ where
         })
     }
 
-    /// Waits for every stage to end (after the path and all its streams are dropped). A stage that panicked re-raises.
-    /// The streams never wait for this: a window a panicking worker held has already ended its stream (`Ticket`).
+    /// The path's [`Health`]: `Ready` while the read, verify, decode and emit stages each have a live worker. The
+    /// receiver's `changed()` fires only when the value changes.
+    pub fn health(&self) -> watch::Receiver<Health> {
+        self.health.subscribe()
+    }
+
+    /// The path's health board: its current value and what it contained (worker panics per stage, streams lost).
+    pub fn board(&self) -> &HealthBoard {
+        &self.health
+    }
+
+    /// Waits for every stage to end (after the path and all its streams are dropped). A stage re-raises a worker panic
+    /// that no replacement answered (past the respawn cap, or while the stage was ending). The streams never wait for
+    /// this: a window a panicking worker held has already ended its stream (`Ticket`).
     pub async fn join(self) {
         let ReadPath {
             shared: _,
@@ -698,6 +787,7 @@ where
             meters: _,
             tasks,
             emitter,
+            health: _,
         } = self;
         drop(input);
         for t in tasks {
@@ -750,11 +840,11 @@ impl<P, D, O, E> ReadStream<P, D, O, E> {
             .acquire()
             .await
             .map_err(|_| ReadRefused::Closed)?;
-        permit.forget();
         // Cancellation safety: reserve the pipeline's capacity first (dropping the reservation commits nothing), then
         // count the window and assign its seq, then send through the reservation with no await in between. A submit
         // cancelled while it waits therefore never leaves a counted window that is never sent (which would keep the pin
-        // forever) nor a seq hole the emitter would wait on.
+        // forever) nor a seq hole the emitter would wait on. The credit is spent (forgotten) only together with that
+        // send: a submit cancelled or refused before it drops the permit, which returns the credit.
         let room = self
             .input
             .reserve()
@@ -774,6 +864,8 @@ impl<P, D, O, E> ReadStream<P, D, O, E> {
             seq
         };
         self.submitted_last = last;
+        // the window's credit returns when its consumer receives it (`recv`), not when this permit drops
+        permit.forget();
         room.send(Win {
             slot: self.slot,
             generation: self.generation,
@@ -788,6 +880,7 @@ impl<P, D, O, E> ReadStream<P, D, O, E> {
                 slot: self.slot,
                 generation: self.generation,
                 seq,
+                at: Stage::Read,
             },
         });
         Ok(())

@@ -671,6 +671,7 @@ async fn preserve_put_then_get_round_trip() {
                 depth: 4,
                 max_streams: 2,
                 readahead: 2,
+                respawn: crate::pipeline::stage::DEFAULT_RESPAWN,
             },
         );
         let mut read_scope = scope(2);
