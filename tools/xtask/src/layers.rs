@@ -1787,8 +1787,8 @@ const STD_EXPR_MACROS: &[&str] = &[
 
 /// The function names the seal scans guard (SEAM-01 0.53, MED-1): `TypedId::generate` and `ids::mint` (CT-WS-65) and
 /// the constructors of [`KERNEL_ONLY_CONSTRUCTORS`] (CT-DM-12) and [`DEV_ONLY_CONSTRUCTORS`] (each row's third
-/// column since 0.49: `for_test`, `BedCa`'s `new`); `ct_ws_65_token_pasted_paths_cover_the_constructor_seals` fails
-/// when a row names a constructor missing here.
+/// column since 0.49: `for_test`, `BedCa`'s `new`; since 0.58 `PlatformProber::bed_probe_root`);
+/// `ct_ws_65_token_pasted_paths_cover_the_constructor_seals` fails when a row names a constructor missing here.
 const SEALED_FNS: &[&str] = &[
     "generate",
     "mint",
@@ -1797,6 +1797,7 @@ const SEALED_FNS: &[&str] = &[
     "for_test",
     "seal_record",
     "set_written",
+    "bed_probe_root",
 ];
 
 /// The modules and types whose path segment, followed by a pasted one, can reach a sealed entry point: the kernel's
