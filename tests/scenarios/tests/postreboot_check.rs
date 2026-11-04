@@ -108,7 +108,8 @@ impl Fx {
             .env("PATH", path)
             .env("PRC_SYSFS", self.dir.join("sys"))
             .env("PRC_DATA_MNT", self.dir.join("data"))
-            .env_remove("PRC_EXPECT_ERR_LOG_ENTRIES");
+            .env_remove("PRC_EXPECT_ERR_LOG_ENTRIES")
+            .env_remove("PRC_ALLOW_FAILED_UNITS");
         for (k, v) in extra {
             c.env(k, v);
         }
@@ -280,4 +281,106 @@ fn an_absent_data_mount_stops_and_an_unreadable_counter_goes_to_review() {
     let (rc, v) = fx.run(&[]);
     assert_eq!((rc, v["verdict"].as_str()), (5, Some("review")), "{v}");
     assert_eq!(v["review"], serde_json::json!(["ext4-errors-unreadable"]));
+}
+
+/// `systemctl --failed --no-legend --plain` lines as the fsp01 BF3 prints them (tee-supplicant: window
+/// 20261104-dcr13, verbatim).
+const TEE: &str = "tee-supplicant.service loaded failed failed TEE Supplicant\n";
+const FWUPD: &str =
+    "fwupd-refresh.service loaded failed failed Refresh fwupd metadata and update motd\n";
+const SSH: &str = "ssh.service loaded failed failed OpenBSD Secure Shell server\n";
+/// fsp01's value (XO ruling 3 on DCR-13, 4 November 2026; fsp01-card.md L117).
+const FSP01_ALLOW: &str = "tee-supplicant.service,fwupd-refresh.service";
+
+/// XO ruling 3 on DCR-13 (4 November 2026), both halves: the two reviewed units may fail without stopping the check
+/// only when the setting names them; any other failed unit still stops, listing only itself.
+#[test]
+fn allowed_failed_units_proceed_only_when_listed_and_reviewed() {
+    let fx = Fx::new("allow");
+    // PRESERVE: tee-supplicant failed, both reviewed units allowed
+    fx.set("failed", TEE);
+    let (rc, v) = fx.run(&[("PRC_ALLOW_FAILED_UNITS", FSP01_ALLOW)]);
+    assert_eq!((rc, v["verdict"].as_str()), (0, Some("proceed")), "{v}");
+    assert_eq!(
+        v["allowed_failed_units"],
+        serde_json::json!(["tee-supplicant.service"])
+    );
+    assert_eq!(
+        v["failed_units"],
+        serde_json::json!(["tee-supplicant.service"])
+    );
+    assert_eq!(
+        v["allow_failed_units"],
+        serde_json::json!(["tee-supplicant.service", "fwupd-refresh.service"])
+    );
+    // DENY: the same failure with no allowance stops, as before this setting existed
+    let (rc, v) = fx.run(&[]);
+    assert_eq!((rc, v["verdict"].as_str()), (4, Some("stop")), "{v}");
+    assert_eq!(
+        reasons(&v),
+        vec!["failed-units:tee-supplicant.service".to_owned()]
+    );
+    assert_eq!(v["allowed_failed_units"], serde_json::json!([]));
+    // DENY: another failed unit beside an allowed one stops, naming only the unit not allowed
+    fx.set("failed", &format!("{SSH}{TEE}"));
+    let (rc, v) = fx.run(&[("PRC_ALLOW_FAILED_UNITS", FSP01_ALLOW)]);
+    assert_eq!((rc, v["verdict"].as_str()), (4, Some("stop")), "{v}");
+    assert_eq!(reasons(&v), vec!["failed-units:ssh.service".to_owned()]);
+    assert_eq!(
+        v["allowed_failed_units"],
+        serde_json::json!(["tee-supplicant.service"])
+    );
+    // PRESERVE: both reviewed units failed, both allowed, written with spaces and an empty item
+    fx.set("failed", &format!("{FWUPD}{TEE}"));
+    let (rc, v) = fx.run(&[(
+        "PRC_ALLOW_FAILED_UNITS",
+        " tee-supplicant.service , ,fwupd-refresh.service,",
+    )]);
+    assert_eq!((rc, v["verdict"].as_str()), (0, Some("proceed")), "{v}");
+    assert_eq!(
+        v["allowed_failed_units"],
+        serde_json::json!(["fwupd-refresh.service", "tee-supplicant.service"])
+    );
+    // DENY: allowing only one of them leaves the other stopping
+    let (rc, v) = fx.run(&[("PRC_ALLOW_FAILED_UNITS", "tee-supplicant.service")]);
+    assert_eq!((rc, v["verdict"].as_str()), (4, Some("stop")), "{v}");
+    assert_eq!(
+        reasons(&v),
+        vec!["failed-units:fwupd-refresh.service".to_owned()]
+    );
+}
+
+/// A setting naming anything outside the reviewed set stops the check on its own (no unit has failed here), so the
+/// allowance can never be widened by a typo or a wildcard.
+#[test]
+fn an_unreviewed_or_inexact_allowance_stops() {
+    let fx = Fx::new("allow-bad");
+    for bad in [
+        "ssh.service",
+        "tee-supplicant",
+        "*",
+        "TEE-SUPPLICANT.SERVICE",
+    ] {
+        let (rc, v) = fx.run(&[(
+            "PRC_ALLOW_FAILED_UNITS",
+            &format!("fwupd-refresh.service,{bad}"),
+        )]);
+        assert_eq!((rc, v["verdict"].as_str()), (4, Some("stop")), "{bad}: {v}");
+        assert_eq!(
+            reasons(&v),
+            vec![format!("allow-failed-units-invalid:{bad}")],
+            "{bad}"
+        );
+    }
+    // and an unreviewed name allows nothing: ssh.service failed with ssh.service "allowed" stops on both counts
+    fx.set("failed", SSH);
+    let (rc, v) = fx.run(&[("PRC_ALLOW_FAILED_UNITS", "ssh.service")]);
+    assert_eq!(rc, 4, "{v}");
+    assert_eq!(
+        reasons(&v),
+        vec![
+            "allow-failed-units-invalid:ssh.service".to_owned(),
+            "failed-units:ssh.service".to_owned()
+        ]
+    );
 }

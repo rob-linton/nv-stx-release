@@ -1,0 +1,1710 @@
+//! The node activation claim and the node realm's accounts over the host journal (WP-D0-05 slice S4b): the agent's
+//! [`BootstrapStore`] and [`LocalCredentialStore`] (SEAM-14 §3.19, §3.4) on records `0x8023` and `0x8060` (SEAM-19
+//! §3.20; payloads SEAM-17 §3.13.1 and SEAM-14 §3.19, codec [`nv_stx_auth::node::journal`]).
+//!
+//! - **One journal, borrowed.** [`JournalBootstrapStore`] is a cloneable handle over the agent's one host journal,
+//!   which the other record owners share; it never opens a second `Store` (the journal lock forbids it). `Bootstrap`
+//!   and `LocalAccountAuthenticator` each own a clone of the same handle. Lock order is the handle's state, then the
+//!   journal, everywhere; a poisoned lock is `Unavailable`.
+//! - **The fold.** Opening folds the journal's committed frames in seq order: the kind-4 `0x8023` claim and the
+//!   `0x8060` accounts, kept by `credential_id`. Other `0x8023` kinds are not this store's and are skipped. A payload
+//!   that does not decode, a `payload_version` other than 1, a step the contract never writes (see [`claim_step_ok`],
+//!   [`account_step_ok`]), a read-only journal or a claim of another realm than the node realm is corruption: it
+//!   latches the handle *damaged*, never "latest wins", so lost or rewritten state can never reset the node to
+//!   unclaimed [ARCH] (ADMIN §1.1 L36).
+//! - **The latch.** Every method checks the latch and the journal's read-only state first and answers
+//!   `StoreError::Unavailable` while either holds; restart reopens and refolds.
+//! - **Writes.** Each mutation is one compare-and-set against the fold and one journal batch (one `fdatasync`), and the
+//!   fold moves only after the batch was acknowledged. A failed write or sync is `StoreError::OutcomeUnknown` and
+//!   latches the handle (SEAM-20 INV-ERR-13).
+//! - **Node realm only.** The store holds the node realm's accounts and nothing else (SEAM-14 INV-AUZ-04): a lookup in
+//!   another realm finds nothing, and the first administrator must be in the node realm (S4 gate S4-7).
+//!
+//! Left to S4c: the audit, operation and idempotency records in the same batch (S4 gate S4-2), the routes, and the
+//! wiring into the service.
+// The fold reads untrusted on-disk bytes (through the codec): no panic, truncation or overflow (SEAM-01 §3.11).
+#![deny(
+    clippy::indexing_slicing,
+    clippy::cast_possible_truncation,
+    clippy::arithmetic_side_effects
+)]
+
+use std::sync::{Arc, Mutex};
+
+use nv_stx_auth::local::{
+    CredentialState, LocalCredentialRecord, LocalCredentialStore, LoginName, PhcString, Recorded,
+    StoreError,
+};
+use nv_stx_auth::node::bootstrap::{
+    ActivationClaim, BootstrapStore, ClaimState, CommitOutcome, FirstAdmin,
+};
+use nv_stx_auth::node::journal::{
+    self as codec, ACCOUNT_RECORD_TYPE, AccountRecord, CLAIM_RECORD_TYPE, ClaimRecord,
+    NODE_ADMIN_ROLE, NodeActivationRecord, PAYLOAD_VERSION,
+};
+use nv_stx_journal::frame::Frame;
+use nv_stx_types::generation::CredentialGeneration;
+use nv_stx_types::id::{CredentialId, NodeId, RealmId};
+use nv_stx_types::principal::AuthorityScope;
+
+use crate::journal::store::{PersistError, Store};
+
+/// What this store needs of the host journal: the agent's [`Store`], or a fault-injecting fake in tests.
+pub(crate) trait Journal: Send {
+    /// Appends one batch, acknowledged after its `fdatasync`.
+    fn append_batch(&mut self, records: &[(u16, u16, Vec<u8>)]) -> Result<u64, PersistError>;
+    /// The committed frames, in seq order.
+    fn frames(&self) -> &[Frame];
+    /// Whether the journal refuses appends (damaged at open, or after an I/O failure).
+    fn read_only(&self) -> bool;
+}
+
+impl Journal for Store {
+    fn append_batch(&mut self, records: &[(u16, u16, Vec<u8>)]) -> Result<u64, PersistError> {
+        Store::append_batch(self, records)
+    }
+    fn frames(&self) -> &[Frame] {
+        Store::frames(self)
+    }
+    fn read_only(&self) -> bool {
+        Store::read_only(self).is_some()
+    }
+}
+
+/// A journal refusal as this store answers it.
+fn persist_error(e: &PersistError) -> StoreError {
+    match e {
+        // SEAM-20 INV-ERR-13: a failed write or sync may have left the batch durable, so the outcome is unknown and is
+        // never answered as "nothing written"; the restart refold decides. A failed segment roll happens before the
+        // batch's write but is also `Io`: conservatively unknown, never a false "not applied"
+        PersistError::Io(_) => StoreError::OutcomeUnknown,
+        // refused before any byte of the batch was written: nothing happened (MGT_LOCAL_PERSIST_FAILED at the host)
+        PersistError::ReadOnly
+        | PersistError::Budget
+        | PersistError::Locked
+        | PersistError::Invalid => StoreError::Unavailable,
+    }
+}
+
+/// Whether an account carries the first administrator's role.
+fn is_admin(a: &AccountRecord) -> bool {
+    a.roles.iter().any(|r| r == NODE_ADMIN_ROLE)
+}
+
+/// Whether `next` may follow `prev` as the kind-4 claim: the same claim and realm, a higher revision, and never a step
+/// after the consume (a consumed claim is never reopened or rewritten [ARCH], ADMIN §1.1 L36). The fold treats any
+/// other step as corruption, and the writes never make one.
+fn claim_step_ok(prev: Option<&NodeActivationRecord>, next: &NodeActivationRecord) -> bool {
+    let Some(prev) = prev else {
+        return true;
+    };
+    next.claim.claim_id == prev.claim.claim_id
+        && next.realm == prev.realm
+        && next.claim.rev > prev.claim.rev
+        && prev.claim.state == ClaimState::Open
+}
+
+/// Whether `next` may join `accounts`: an update keeps its principal, realm and login, never lowers its generation and
+/// never leaves `Revoked`; a new credential takes a (realm, login) no other credential holds.
+fn account_step_ok(accounts: &[AccountRecord], next: &AccountRecord) -> bool {
+    let id = next.record.credential_id;
+    match accounts.iter().find(|a| a.record.credential_id == id) {
+        Some(prev) => {
+            prev.record.principal_id == next.record.principal_id
+                && prev.record.realm == next.record.realm
+                && prev.login == next.login
+                && next.record.generation.get() >= prev.record.generation.get()
+                && (prev.record.state != CredentialState::Revoked
+                    || next.record.state == CredentialState::Revoked)
+        }
+        None => !accounts
+            .iter()
+            .any(|a| a.record.realm == next.record.realm && a.login == next.login),
+    }
+}
+
+/// The claim and the accounts, as folded from the journal.
+#[derive(Default)]
+struct Fold {
+    claim: Option<NodeActivationRecord>,
+    accounts: Vec<AccountRecord>,
+}
+
+impl Fold {
+    /// Folds `frames` in order, or `None` when they hold corruption.
+    fn from_frames(frames: &[Frame]) -> Option<Self> {
+        let mut fold = Self::default();
+        for f in frames {
+            match f.record_type {
+                CLAIM_RECORD_TYPE => {
+                    if f.payload_version != PAYLOAD_VERSION {
+                        return None;
+                    }
+                    match codec::decode_claim_record(&f.payload, f.payload_version).ok()? {
+                        ClaimRecord::NodeActivation(rec) => {
+                            if !claim_step_ok(fold.claim.as_ref(), &rec) {
+                                return None;
+                            }
+                            fold.claim = Some(rec);
+                        }
+                        // console pairing, transfer, reauthorization, cluster join: not this store's records
+                        ClaimRecord::Other(_) => {}
+                    }
+                }
+                ACCOUNT_RECORD_TYPE => {
+                    if f.payload_version != PAYLOAD_VERSION {
+                        return None;
+                    }
+                    let rec = codec::decode_account(&f.payload, f.payload_version).ok()?;
+                    if !account_step_ok(&fold.accounts, &rec) {
+                        return None;
+                    }
+                    fold.put_account(rec);
+                }
+                _ => {}
+            }
+        }
+        Some(fold)
+    }
+
+    /// Stores `rec` by its credential ID (the caller checked the step).
+    fn put_account(&mut self, rec: AccountRecord) {
+        let id = rec.record.credential_id;
+        match self
+            .accounts
+            .iter_mut()
+            .find(|a| a.record.credential_id == id)
+        {
+            Some(slot) => *slot = rec,
+            None => self.accounts.push(rec),
+        }
+    }
+}
+
+struct Inner {
+    /// The agent's one host journal, shared with its other record owners.
+    journal: Arc<Mutex<dyn Journal>>,
+    fold: Fold,
+    /// Corruption at open, or a write whose outcome is unknown: every method is `Unavailable` until restart.
+    damaged: bool,
+    /// The node realm this store holds; equal to the folded claim's when one exists (else the handle is damaged).
+    node_realm: RealmId,
+}
+
+/// Appends `records` as one batch. An unknown outcome latches the handle: the fold may lack a batch that is durable.
+fn append(
+    inner: &mut Inner,
+    journal: &mut dyn Journal,
+    records: &[(u16, u16, Vec<u8>)],
+) -> Result<(), StoreError> {
+    // SEAM-19 INV-DEP-09: one mutation is one batch, acknowledged only after its fdatasync
+    journal.append_batch(records).map(|_| ()).map_err(|e| {
+        let mapped = persist_error(&e);
+        if mapped == StoreError::OutcomeUnknown {
+            inner.damaged = true;
+        }
+        mapped
+    })
+}
+
+/// The agent's [`BootstrapStore`] and [`LocalCredentialStore`] over the host journal (module doc). Clones share one
+/// state and one journal.
+#[derive(Clone)]
+pub(crate) struct JournalBootstrapStore {
+    inner: Arc<Mutex<Inner>>,
+    node: NodeId,
+}
+
+impl JournalBootstrapStore {
+    /// Folds `journal` for node `node`, whose node realm the caller names as `node_realm`.
+    ///
+    /// A journal whose claim or accounts are corrupt, which is read-only, or whose claim names another realm than
+    /// `node_realm`, gives a handle on which every method is `Unavailable` (never a fresh, unclaimed node).
+    ///
+    /// # Errors
+    /// [`StoreError::Unavailable`] when the journal's lock is poisoned.
+    pub(crate) fn open(
+        journal: Arc<Mutex<dyn Journal>>,
+        node: NodeId,
+        node_realm: RealmId,
+    ) -> Result<Self, StoreError> {
+        let (fold, damaged) = {
+            let j = journal.lock().map_err(|_| StoreError::Unavailable)?;
+            match Fold::from_frames(j.frames()) {
+                Some(fold) => {
+                    // SEAM-14 INV-AUZ-04: the node realm is the one written with the claim; another one is refused, and
+                    // this store holds the node realm's accounts only, so an account of any other realm is corruption
+                    // (no write here makes one; S4 gate S4-7)
+                    let realm_ok = fold.claim.as_ref().is_none_or(|c| c.realm == node_realm)
+                        && fold.accounts.iter().all(|a| a.record.realm == node_realm);
+                    let damaged = j.read_only() || !realm_ok;
+                    (fold, damaged)
+                }
+                None => (Fold::default(), true),
+            }
+        };
+        Ok(Self {
+            inner: Arc::new(Mutex::new(Inner {
+                journal,
+                fold,
+                damaged,
+                node_realm,
+            })),
+            node,
+        })
+    }
+
+    /// The node realm persisted in `journal`, read before any handle exists so the agent reuses it at every start and
+    /// never mints a second one (S4c; SEAM-17 0.15 §3.13.1 key 7): the claim's realm, or, with the claim record lost,
+    /// the realm of the node's accounts. `Ok(None)` only for a journal with neither and no damage (a fresh node, which
+    /// mints its realm once and passes it to [`Self::open`]).
+    ///
+    /// # Errors
+    /// [`StoreError::Unavailable`] for a damaged or read-only journal, or accounts of more than one realm: never `None`,
+    /// so lost or corrupt state never reads as a fresh node.
+    pub(crate) fn persisted_node_realm(
+        journal: &Arc<Mutex<dyn Journal>>,
+    ) -> Result<Option<RealmId>, StoreError> {
+        let j = journal.lock().map_err(|_| StoreError::Unavailable)?;
+        if j.read_only() {
+            return Err(StoreError::Unavailable);
+        }
+        let fold = Fold::from_frames(j.frames()).ok_or(StoreError::Unavailable)?;
+        if let Some(c) = fold.claim.as_ref() {
+            return Ok(Some(c.realm));
+        }
+        let mut realms = fold.accounts.iter().map(|a| a.record.realm);
+        match realms.next() {
+            None => Ok(None),
+            Some(first) if realms.all(|r| r == first) => Ok(Some(first)),
+            Some(_) => Err(StoreError::Unavailable),
+        }
+    }
+
+    /// The node realm in force: the folded claim's when one exists, else the one named at open.
+    ///
+    /// # Errors
+    /// [`StoreError::Unavailable`] while the handle is damaged or the journal read-only.
+    pub(crate) fn node_realm(&self) -> Result<RealmId, StoreError> {
+        self.with(|inner, _| {
+            Ok(inner
+                .fold
+                .claim
+                .as_ref()
+                .map_or(inner.node_realm, |c| c.realm))
+        })
+    }
+
+    /// Runs `f` under the state lock, then the journal lock, after the latch check.
+    fn with<T>(
+        &self,
+        f: impl FnOnce(&mut Inner, &mut dyn Journal) -> Result<T, StoreError>,
+    ) -> Result<T, StoreError> {
+        let mut inner = self.inner.lock().map_err(|_| StoreError::Unavailable)?;
+        let journal = Arc::clone(&inner.journal);
+        let mut j = journal.lock().map_err(|_| StoreError::Unavailable)?;
+        // checked on every call, not only at open: another writer's failed I/O makes the shared journal read-only, and
+        // the fold may then lack a batch that is durable on disk
+        if inner.damaged || j.read_only() {
+            return Err(StoreError::Unavailable);
+        }
+        f(&mut inner, &mut *j)
+    }
+}
+
+impl BootstrapStore for JournalBootstrapStore {
+    fn claim(&self) -> Result<Option<ActivationClaim>, StoreError> {
+        self.with(|inner, _| Ok(inner.fold.claim.as_ref().map(|r| r.claim.clone())))
+    }
+
+    fn has_node_admin(&self) -> Result<bool, StoreError> {
+        self.with(|inner, _| {
+            Ok(inner
+                .fold
+                .accounts
+                .iter()
+                .any(|a| a.record.state == CredentialState::Active && is_admin(a)))
+        })
+    }
+
+    fn put_claim(
+        &mut self,
+        claim: ActivationClaim,
+        expected_rev: Option<u64>,
+    ) -> Result<bool, StoreError> {
+        self.with(|inner, j| {
+            let cas = match (inner.fold.claim.as_ref(), expected_rev) {
+                // a first claim only on a node that never had one and never had an administrator in any state: a
+                // revoked first administrator with a lost claim record never re-opens activation (plan L4)
+                (None, None) => !inner.fold.accounts.iter().any(is_admin),
+                (Some(stored), Some(rev)) => stored.claim.rev == rev,
+                _ => false,
+            };
+            if !cas {
+                return Ok(false);
+            }
+            let rec = NodeActivationRecord {
+                claim,
+                realm: inner.node_realm,
+            };
+            if !claim_step_ok(inner.fold.claim.as_ref(), &rec) {
+                return Ok(false);
+            }
+            let bytes = codec::encode_node_activation(&rec).map_err(|_| StoreError::Unavailable)?;
+            append(inner, j, &[(CLAIM_RECORD_TYPE, PAYLOAD_VERSION, bytes)])?;
+            inner.fold.claim = Some(rec);
+            Ok(true)
+        })
+    }
+
+    fn commit_consume(
+        &mut self,
+        consumed: ActivationClaim,
+        expected_rev: u64,
+        admin: FirstAdmin,
+    ) -> Result<CommitOutcome, StoreError> {
+        self.with(|inner, j| {
+            // SEAM-14 INV-AUZ-04: the first administrator is the node realm's; another realm is a caller error, never
+            // a closed bootstrap, and nothing is written (S4 gate S4-7)
+            if admin.record.realm != inner.node_realm {
+                return Err(StoreError::Unavailable);
+            }
+            let open_at_rev = inner.fold.claim.as_ref().is_some_and(|c| {
+                c.claim.rev == expected_rev
+                    && c.claim.state == ClaimState::Open
+                    && c.claim.claim_id == consumed.claim_id
+            });
+            if !open_at_rev {
+                return Ok(CommitOutcome::ClaimMoved);
+            }
+            if inner.fold.accounts.iter().any(is_admin) {
+                return Ok(CommitOutcome::AdminExists);
+            }
+            if inner.fold.accounts.iter().any(|a| a.login == admin.login) {
+                return Ok(CommitOutcome::LoginTaken);
+            }
+            let claim = NodeActivationRecord {
+                claim: consumed,
+                realm: inner.node_realm,
+            };
+            let account = AccountRecord {
+                login: admin.login,
+                record: admin.record,
+                roles: vec![NODE_ADMIN_ROLE.to_owned()],
+            };
+            // the consumed claim names this administrator, and both records are steps the refold accepts
+            let names_admin = claim.claim.state
+                == (ClaimState::Consumed {
+                    by: account.record.principal_id,
+                });
+            if !names_admin
+                || !claim_step_ok(inner.fold.claim.as_ref(), &claim)
+                || !account_step_ok(&inner.fold.accounts, &account)
+            {
+                return Err(StoreError::Unavailable);
+            }
+            let claim_bytes =
+                codec::encode_node_activation(&claim).map_err(|_| StoreError::Unavailable)?;
+            let account_bytes =
+                codec::encode_account(&account).map_err(|_| StoreError::Unavailable)?;
+            // the consumed claim and the administrator in one batch: both durable or neither
+            append(
+                inner,
+                j,
+                &[
+                    (CLAIM_RECORD_TYPE, PAYLOAD_VERSION, claim_bytes),
+                    (ACCOUNT_RECORD_TYPE, PAYLOAD_VERSION, account_bytes),
+                ],
+            )?;
+            inner.fold.claim = Some(claim);
+            inner.fold.put_account(account);
+            Ok(CommitOutcome::Committed)
+        })
+    }
+}
+
+impl LocalCredentialStore for JournalBootstrapStore {
+    fn store_scope(&self) -> AuthorityScope {
+        AuthorityScope::Node(self.node)
+    }
+
+    fn lookup(
+        &self,
+        realm: RealmId,
+        login: &LoginName,
+    ) -> Result<Option<LocalCredentialRecord>, StoreError> {
+        self.with(|inner, _| {
+            // SEAM-14 INV-AUZ-04: this store holds the node realm only; no other realm has an account here
+            if realm != inner.node_realm {
+                return Ok(None);
+            }
+            Ok(inner
+                .fold
+                .accounts
+                .iter()
+                .find(|a| a.record.realm == realm && &a.login == login)
+                .map(|a| a.record.clone()))
+        })
+    }
+
+    fn record_verified(
+        &self,
+        credential: CredentialId,
+        generation: CredentialGeneration,
+        rehash: Option<PhcString>,
+    ) -> Result<Recorded, StoreError> {
+        self.with(|inner, j| {
+            // per SEAM-14 §3.4 (0.15), the verification is checked against the current record, rehash or not. A
+            // credential gone, no longer Active or at another generation (a reset, disable or revoke landed during the
+            // hash) is Stale: nothing is written and the login is refused, and a stale rehash never overwrites a newer
+            // verifier
+            let Some(current) = inner
+                .fold
+                .accounts
+                .iter()
+                .find(|a| a.record.credential_id == credential)
+            else {
+                return Ok(Recorded::Stale);
+            };
+            if current.record.state != CredentialState::Active
+                || current.record.generation != generation
+            {
+                return Ok(Recorded::Stale);
+            }
+            let Some(verifier) = rehash else {
+                return Ok(Recorded::Current);
+            };
+            let next = AccountRecord {
+                record: LocalCredentialRecord {
+                    verifier,
+                    ..current.record.clone()
+                },
+                ..current.clone()
+            };
+            let bytes = codec::encode_account(&next).map_err(|_| StoreError::Unavailable)?;
+            append(inner, j, &[(ACCOUNT_RECORD_TYPE, PAYLOAD_VERSION, bytes)])?;
+            inner.fold.put_account(next);
+            Ok(Recorded::Current)
+        })
+    }
+}
+
+#[cfg(test)]
+#[allow(
+    clippy::indexing_slicing,
+    clippy::arithmetic_side_effects,
+    clippy::cast_possible_truncation
+)]
+mod tests {
+    use super::*;
+    use std::fs::{self, OpenOptions};
+    use std::io;
+    use std::path::{Path, PathBuf};
+    use std::sync::atomic::{AtomicU32, Ordering};
+
+    use nv_stx_auth::AuthError;
+    use nv_stx_auth::local::{LocalAccountAuthenticator, PasswordPolicy, SecretBytes};
+    use nv_stx_auth::node::bootstrap::{Bootstrap, ClaimProof};
+    use nv_stx_auth::token::TokenHash;
+    use nv_stx_journal::frame::{FLAG_BATCH_END, FLAG_BATCH_START};
+    use nv_stx_types::id::{EnrollmentClaimId, PrincipalId};
+
+    // ---- fixtures ----
+
+    struct TmpDir(PathBuf);
+    impl Drop for TmpDir {
+        fn drop(&mut self) {
+            let _ = fs::remove_dir_all(&self.0);
+        }
+    }
+    fn tmp(tag: &str) -> TmpDir {
+        static N: AtomicU32 = AtomicU32::new(0);
+        let p = std::env::temp_dir().join(format!(
+            "nvstx-bootstrap-store-{}-{}-{tag}",
+            std::process::id(),
+            N.fetch_add(1, Ordering::Relaxed)
+        ));
+        let _ = fs::remove_dir_all(&p);
+        TmpDir(p)
+    }
+
+    const NODE_BYTES: [u8; 16] = [7; 16];
+    /// A well-formed Argon2id verifier at the floor (the codec's golden vector); never verified against.
+    const PHC: &str = "$argon2id$v=19$m=19456,t=2,p=1$lJEYvFCBMfcoXmiagrm8RQ$KY5FQjw/005FmC2GYtXCuNhLC80+VtKpIJKT3WDjuVM";
+    const PW: &[u8] = b"correct horse battery staple";
+
+    fn id16(n: u8) -> [u8; 16] {
+        let mut b = [0u8; 16];
+        b[0] = 0x40;
+        b[15] = n;
+        b
+    }
+    fn node() -> NodeId {
+        NodeId::from_bytes(id16(9)).unwrap()
+    }
+    fn realm() -> RealmId {
+        RealmId::from_bytes(id16(1)).unwrap()
+    }
+    /// A tenant or namespace realm: never the node realm.
+    fn other_realm() -> RealmId {
+        RealmId::from_bytes(id16(2)).unwrap()
+    }
+    fn claim_id(n: u8) -> EnrollmentClaimId {
+        EnrollmentClaimId::from_bytes(id16(50 + n)).unwrap()
+    }
+    fn principal(n: u8) -> PrincipalId {
+        PrincipalId::from_bytes(id16(100 + n)).unwrap()
+    }
+    fn credential(n: u8) -> CredentialId {
+        CredentialId::from_bytes(id16(150 + n)).unwrap()
+    }
+    fn name(s: &str) -> LoginName {
+        LoginName::new(s).unwrap()
+    }
+    fn generation(n: u64) -> CredentialGeneration {
+        CredentialGeneration::new(n).unwrap()
+    }
+    /// The floor policy: the cheapest the contract allows, never below it.
+    fn policy() -> PasswordPolicy {
+        PasswordPolicy::new(19_456, 2, 1).unwrap()
+    }
+    fn pw() -> SecretBytes {
+        SecretBytes::new_password(PW).unwrap()
+    }
+
+    fn open_claim(n: u8) -> ActivationClaim {
+        ActivationClaim {
+            claim_id: claim_id(n),
+            secret_hash: TokenHash::of("the claim secret"),
+            secret_generation: 1,
+            state: ClaimState::Open,
+            rev: 1,
+        }
+    }
+    fn consumed(c: &ActivationClaim, by: PrincipalId) -> ActivationClaim {
+        ActivationClaim {
+            state: ClaimState::Consumed { by },
+            rev: c.rev + 1,
+            ..c.clone()
+        }
+    }
+    fn record(
+        cred: u8,
+        who: u8,
+        in_realm: RealmId,
+        gen_: u64,
+        state: CredentialState,
+    ) -> LocalCredentialRecord {
+        LocalCredentialRecord {
+            credential_id: credential(cred),
+            principal_id: principal(who),
+            realm: in_realm,
+            verifier: PhcString::from_stored(PHC.to_owned()),
+            generation: generation(gen_),
+            must_change: false,
+            state,
+        }
+    }
+    fn admin(in_realm: RealmId) -> FirstAdmin {
+        FirstAdmin {
+            login: name("admin1"),
+            record: record(1, 1, in_realm, 1, CredentialState::Active),
+        }
+    }
+    fn account(login: &str, rec: LocalCredentialRecord, roles: &[&str]) -> AccountRecord {
+        AccountRecord {
+            login: name(login),
+            record: rec,
+            roles: roles.iter().map(|r| (*r).to_owned()).collect(),
+        }
+    }
+
+    type Rec = (u16, u16, Vec<u8>);
+    fn claim_rec(claim: ActivationClaim, in_realm: RealmId) -> Rec {
+        let rec = NodeActivationRecord {
+            claim,
+            realm: in_realm,
+        };
+        (
+            CLAIM_RECORD_TYPE,
+            PAYLOAD_VERSION,
+            codec::encode_node_activation(&rec).unwrap(),
+        )
+    }
+    fn account_rec(a: &AccountRecord) -> Rec {
+        (
+            ACCOUNT_RECORD_TYPE,
+            PAYLOAD_VERSION,
+            codec::encode_account(a).unwrap(),
+        )
+    }
+
+    type SharedStore = Arc<Mutex<Store>>;
+    fn open_store(d: &Path) -> SharedStore {
+        Arc::new(Mutex::new(Store::open(d, NODE_BYTES).unwrap()))
+    }
+    fn handle(j: &SharedStore) -> JournalBootstrapStore {
+        JournalBootstrapStore::open(j.clone(), node(), realm()).unwrap()
+    }
+    fn frame_count(j: &SharedStore) -> usize {
+        j.lock().unwrap().frames().len()
+    }
+    /// A journal holding `batches`, appended raw with codec bytes (or hand-made bytes).
+    fn journal_of(tag: &str, batches: &[Vec<Rec>]) -> (TmpDir, SharedStore) {
+        let d = tmp(tag);
+        let j = open_store(&d.0);
+        for b in batches {
+            j.lock().unwrap().append_batch(b).unwrap();
+        }
+        (d, j)
+    }
+    fn last_log(d: &Path) -> PathBuf {
+        let mut v: Vec<PathBuf> = fs::read_dir(d)
+            .unwrap()
+            .map(|e| e.unwrap().path())
+            .filter(|p| p.file_name().unwrap().to_string_lossy().starts_with("log-"))
+            .collect();
+        v.sort();
+        v.pop().unwrap()
+    }
+
+    /// Every method of a latched handle answers `Unavailable`.
+    fn assert_latched(h: &JournalBootstrapStore, case: &str) {
+        let mut h = h.clone();
+        let un: Result<(), StoreError> = Err(StoreError::Unavailable);
+        assert_eq!(h.claim(), un.map(|()| None), "{case}: claim");
+        assert_eq!(
+            h.has_node_admin(),
+            un.map(|()| false),
+            "{case}: has_node_admin"
+        );
+        assert_eq!(
+            h.put_claim(open_claim(1), None),
+            un.map(|()| false),
+            "{case}: put_claim"
+        );
+        let c = open_claim(1);
+        assert_eq!(
+            h.commit_consume(consumed(&c, principal(1)), 1, admin(realm())),
+            un.map(|()| CommitOutcome::Committed),
+            "{case}: commit_consume"
+        );
+        assert_eq!(
+            h.lookup(realm(), &name("admin1")),
+            un.map(|()| None),
+            "{case}: lookup"
+        );
+        assert_eq!(
+            h.record_verified(credential(1), CredentialGeneration::FIRST, None),
+            un.map(|()| Recorded::Current),
+            "{case}: record_verified"
+        );
+        assert_eq!(h.node_realm(), un.map(|()| realm()), "{case}: node_realm");
+    }
+
+    /// The node claim created and consumed through the real `Bootstrap` over `h`.
+    fn create_and_consume(h: &JournalBootstrapStore) {
+        let b = Bootstrap::new(h.clone(), realm());
+        b.create(claim_id(1)).unwrap();
+        b.consume(
+            claim_id(1),
+            ClaimProof::LocalRoot,
+            &name("admin1"),
+            &pw(),
+            principal(1),
+            credential(1),
+            &policy(),
+        )
+        .unwrap();
+    }
+
+    // ---- the fault-injecting journal (test builds only: S4 gate S4-5) ----
+
+    #[derive(Clone, Copy, Debug, PartialEq, Eq)]
+    enum Fault {
+        Off,
+        /// The batch reaches the journal, then the sync fails: `Io`, and the journal is read-only.
+        IoLanded,
+        /// The write fails before any byte lands: `Io`, and the journal is read-only.
+        IoLost,
+        Budget,
+        ReadOnly,
+    }
+
+    struct FakeJournal {
+        frames: Vec<Frame>,
+        fault: Fault,
+        read_only: bool,
+    }
+
+    impl FakeJournal {
+        fn shared(frames: Vec<Frame>) -> Arc<Mutex<FakeJournal>> {
+            Arc::new(Mutex::new(FakeJournal {
+                frames,
+                fault: Fault::Off,
+                read_only: false,
+            }))
+        }
+        fn push(&mut self, records: &[Rec]) -> u64 {
+            let first = self.frames.last().map_or(1, |f| f.seq + 1);
+            let last = records.len() - 1;
+            for (k, (record_type, payload_version, payload)) in records.iter().enumerate() {
+                let mut flags = 0;
+                if k == 0 {
+                    flags |= FLAG_BATCH_START;
+                }
+                if k == last {
+                    flags |= FLAG_BATCH_END;
+                }
+                self.frames.push(Frame {
+                    flags,
+                    seq: first + k as u64,
+                    record_type: *record_type,
+                    payload_version: *payload_version,
+                    payload: payload.clone(),
+                });
+            }
+            first + last as u64
+        }
+    }
+
+    impl Journal for FakeJournal {
+        fn append_batch(&mut self, records: &[Rec]) -> Result<u64, PersistError> {
+            if self.read_only {
+                return Err(PersistError::ReadOnly);
+            }
+            match self.fault {
+                Fault::Off => Ok(self.push(records)),
+                Fault::IoLanded => {
+                    self.push(records);
+                    self.read_only = true;
+                    Err(PersistError::Io(io::Error::other("injected: sync failed")))
+                }
+                Fault::IoLost => {
+                    self.read_only = true;
+                    Err(PersistError::Io(io::Error::other("injected: write failed")))
+                }
+                Fault::Budget => Err(PersistError::Budget),
+                Fault::ReadOnly => {
+                    self.read_only = true;
+                    Err(PersistError::ReadOnly)
+                }
+            }
+        }
+        fn frames(&self) -> &[Frame] {
+            &self.frames
+        }
+        fn read_only(&self) -> bool {
+            self.read_only
+        }
+    }
+
+    fn fake_handle(fake: &Arc<Mutex<FakeJournal>>) -> JournalBootstrapStore {
+        JournalBootstrapStore::open(fake.clone(), node(), realm()).unwrap()
+    }
+    /// A fake journal holding an open claim written through a handle.
+    fn fake_with_open_claim() -> (Arc<Mutex<FakeJournal>>, JournalBootstrapStore) {
+        let fake = FakeJournal::shared(Vec::new());
+        let mut h = fake_handle(&fake);
+        assert_eq!(h.put_claim(open_claim(1), None), Ok(true));
+        (fake, h)
+    }
+
+    // ---- PRESERVE ----
+
+    #[test]
+    fn create_then_reopen_folds_the_same_claim_and_node_realm() {
+        let d = tmp("create");
+        let j = open_store(&d.0);
+        let h = handle(&j);
+        assert_eq!(h.claim(), Ok(None), "a fresh journal holds no claim");
+        Bootstrap::new(h.clone(), realm())
+            .create(claim_id(1))
+            .unwrap();
+        let before = h.claim().unwrap().unwrap();
+        assert_eq!(before.state, ClaimState::Open);
+        assert_eq!(h.node_realm(), Ok(realm()));
+        drop((h, j));
+        let j = open_store(&d.0);
+        let h = handle(&j);
+        assert_eq!(h.claim(), Ok(Some(before)));
+        assert_eq!(h.node_realm(), Ok(realm()), "reopen keeps the node realm");
+        assert_eq!(h.has_node_admin(), Ok(false));
+    }
+
+    #[test]
+    fn consume_then_reopen_folds_the_consumed_claim_and_the_admin() {
+        let d = tmp("consume");
+        let j = open_store(&d.0);
+        create_and_consume(&handle(&j));
+        drop(j);
+        let j = open_store(&d.0);
+        let h = handle(&j);
+        let c = h.claim().unwrap().unwrap();
+        assert_eq!(c.state, ClaimState::Consumed { by: principal(1) });
+        assert_eq!(c.rev, 2);
+        let rec = h.lookup(realm(), &name("admin1")).unwrap().unwrap();
+        assert_eq!(rec.principal_id, principal(1));
+        assert_eq!(rec.credential_id, credential(1));
+        assert_eq!(rec.realm, realm());
+        assert_eq!(rec.state, CredentialState::Active);
+        assert_eq!(h.has_node_admin(), Ok(true));
+    }
+
+    #[test]
+    fn bootstrap_and_authenticator_share_one_journal_and_the_admin_logs_in_after_reopen() {
+        let d = tmp("flow");
+        let j = open_store(&d.0);
+        let h = handle(&j);
+        let b = Bootstrap::new(h.clone(), realm());
+        let auth = LocalAccountAuthenticator::new(h, policy()).unwrap();
+        b.create(claim_id(1)).unwrap();
+        let consume = || {
+            b.consume(
+                claim_id(1),
+                ClaimProof::LocalRoot,
+                &name("admin1"),
+                &pw(),
+                principal(1),
+                credential(1),
+                &policy(),
+            )
+        };
+        assert!(consume().is_ok());
+        // DENY: the claim is consumed once
+        assert_eq!(consume().err(), Some(AuthError::BootstrapClosed));
+        // PRESERVE: the administrator the consume wrote logs in through the authenticator's clone of the handle
+        let ok = auth
+            .verify(realm(), &name("admin1"), &SecretBytes::submitted(PW))
+            .unwrap();
+        assert_eq!(ok.principal_id, principal(1));
+        assert_eq!(
+            auth.verify(
+                realm(),
+                &name("admin1"),
+                &SecretBytes::submitted(b"wrong horse battery staple")
+            ),
+            Err(AuthError::LoginFailed)
+        );
+        drop((b, auth, j));
+        let j = open_store(&d.0);
+        let h = handle(&j);
+        let auth = LocalAccountAuthenticator::new(h.clone(), policy()).unwrap();
+        let ok = auth
+            .verify(realm(), &name("admin1"), &SecretBytes::submitted(PW))
+            .unwrap();
+        assert_eq!(ok.principal_id, principal(1));
+        assert_eq!(
+            Bootstrap::new(h, realm())
+                .consume(
+                    claim_id(1),
+                    ClaimProof::LocalRoot,
+                    &name("admin2"),
+                    &pw(),
+                    principal(2),
+                    credential(2),
+                    &policy(),
+                )
+                .err(),
+            Some(AuthError::BootstrapClosed),
+            "still closed after reopen"
+        );
+    }
+
+    #[test]
+    fn open_renew_consume_folds_clean_after_reopen() {
+        let d = tmp("renew");
+        let j = open_store(&d.0);
+        let b = Bootstrap::new(handle(&j), realm());
+        b.create(claim_id(1)).unwrap();
+        let (renewed, _) = b.renew(ClaimProof::LocalRoot).unwrap();
+        b.consume(
+            claim_id(1),
+            ClaimProof::Secret(renewed.text()),
+            &name("admin1"),
+            &pw(),
+            principal(1),
+            credential(1),
+            &policy(),
+        )
+        .unwrap();
+        drop((b, j));
+        let j = open_store(&d.0);
+        let h = handle(&j);
+        let c = h.claim().unwrap().unwrap();
+        assert_eq!((c.rev, c.secret_generation), (3, 2));
+        assert_eq!(c.state, ClaimState::Consumed { by: principal(1) });
+        assert_eq!(c.secret_hash, renewed.hash());
+        assert_eq!(h.has_node_admin(), Ok(true));
+    }
+
+    #[test]
+    fn a_kind_1_claim_record_leaves_the_fold_clean() {
+        // {1: 1 (console_pairing), 2: null}: a registered kind whose body this store never interprets
+        let (_d, j) = journal_of(
+            "kind1",
+            &[vec![(
+                CLAIM_RECORD_TYPE,
+                PAYLOAD_VERSION,
+                vec![0xA2, 0x01, 0x01, 0x02, 0xF6],
+            )]],
+        );
+        let h = handle(&j);
+        assert_eq!(h.claim(), Ok(None));
+        assert!(
+            Bootstrap::new(h.clone(), realm())
+                .create(claim_id(1))
+                .is_ok()
+        );
+        assert_eq!(h.claim().unwrap().unwrap().claim_id, claim_id(1));
+    }
+
+    // ---- DENY ----
+
+    #[test]
+    fn a_stale_rev_compare_and_set_writes_nothing() {
+        let d = tmp("cas");
+        let j = open_store(&d.0);
+        let mut h = handle(&j);
+        let c = open_claim(1);
+        assert_eq!(h.put_claim(c.clone(), None), Ok(true));
+        let n = frame_count(&j);
+        let renewed = ActivationClaim {
+            secret_generation: 2,
+            rev: 2,
+            ..c.clone()
+        };
+        // DENY: a stale revision, and a second first claim
+        assert_eq!(h.put_claim(renewed.clone(), Some(5)), Ok(false));
+        assert_eq!(h.put_claim(renewed.clone(), None), Ok(false));
+        assert_eq!(
+            h.commit_consume(consumed(&c, principal(1)), 5, admin(realm())),
+            Ok(CommitOutcome::ClaimMoved)
+        );
+        assert_eq!(frame_count(&j), n, "nothing written");
+        assert_eq!(h.claim(), Ok(Some(c)));
+        // PRESERVE: the current revision writes
+        assert_eq!(h.put_claim(renewed.clone(), Some(1)), Ok(true));
+        assert_eq!(frame_count(&j), n + 1);
+        assert_eq!(h.claim(), Ok(Some(renewed)));
+    }
+
+    #[test]
+    fn corrupt_claim_or_account_bytes_latch_every_method() {
+        for (case, rec) in [
+            (
+                "corrupt 0x8023",
+                (CLAIM_RECORD_TYPE, PAYLOAD_VERSION, vec![0xFF, 0x00]),
+            ),
+            (
+                "corrupt 0x8060",
+                (ACCOUNT_RECORD_TYPE, PAYLOAD_VERSION, vec![0xA1, 0x01]),
+            ),
+        ] {
+            let (_d, j) = journal_of(
+                "corrupt",
+                &[vec![claim_rec(open_claim(1), realm())], vec![rec]],
+            );
+            assert_latched(&handle(&j), case);
+        }
+        // PRESERVE: the same journal without the corrupt record folds
+        let (_d, j) = journal_of("corrupt-ok", &[vec![claim_rec(open_claim(1), realm())]]);
+        assert_eq!(handle(&j).claim(), Ok(Some(open_claim(1))));
+    }
+
+    // ---- the persisted node realm, read before a handle exists (/check-gaps item 36) ----
+
+    #[test]
+    fn the_persisted_node_realm_is_read_back_and_lost_or_corrupt_state_is_never_fresh() {
+        fn dynj(j: &SharedStore) -> Arc<Mutex<dyn Journal>> {
+            j.clone()
+        }
+        // a fresh journal has none: the agent mints the realm once
+        let d = tmp("realm-read");
+        let j = open_store(&d.0);
+        assert_eq!(
+            JournalBootstrapStore::persisted_node_realm(&dynj(&j)),
+            Ok(None)
+        );
+        // PRESERVE: after create, a restart reads key 7 back, and a handle opened with it serves the claim
+        let mut h = handle(&j);
+        assert_eq!(h.put_claim(open_claim(1), None), Ok(true));
+        drop(h);
+        drop(j);
+        let j = open_store(&d.0);
+        let persisted = JournalBootstrapStore::persisted_node_realm(&dynj(&j));
+        assert_eq!(persisted, Ok(Some(realm())));
+        let h = JournalBootstrapStore::open(dynj(&j), node(), realm()).unwrap();
+        assert_eq!(h.claim(), Ok(Some(open_claim(1))));
+        // PRESERVE: a lost claim record beside the node's accounts still names their realm
+        let acct = account(
+            "admin1",
+            record(1, 1, realm(), 1, CredentialState::Active),
+            &["node.admin"],
+        );
+        let (_d2, j2) = journal_of("realm-read-acct", &[vec![account_rec(&acct)]]);
+        assert_eq!(
+            JournalBootstrapStore::persisted_node_realm(&dynj(&j2)),
+            Ok(Some(realm()))
+        );
+        // DENY: corrupt bytes, or accounts of two realms, are Unavailable, never "no realm"
+        let (_d3, j3) = journal_of(
+            "realm-read-corrupt",
+            &[
+                vec![claim_rec(open_claim(1), realm())],
+                vec![(CLAIM_RECORD_TYPE, PAYLOAD_VERSION, vec![0xFF, 0x00])],
+            ],
+        );
+        assert_eq!(
+            JournalBootstrapStore::persisted_node_realm(&dynj(&j3)),
+            Err(StoreError::Unavailable)
+        );
+        let other = account(
+            "user2",
+            record(2, 2, other_realm(), 1, CredentialState::Active),
+            &[],
+        );
+        let (_d4, j4) = journal_of(
+            "realm-read-two",
+            &[vec![account_rec(&acct)], vec![account_rec(&other)]],
+        );
+        assert_eq!(
+            JournalBootstrapStore::persisted_node_realm(&dynj(&j4)),
+            Err(StoreError::Unavailable)
+        );
+    }
+
+    #[test]
+    fn an_admin_or_a_revoked_admin_without_a_claim_refuses_create() {
+        let active = account(
+            "admin1",
+            record(1, 1, realm(), 1, CredentialState::Active),
+            &[NODE_ADMIN_ROLE],
+        );
+        let revoked = account(
+            "admin1",
+            record(1, 1, realm(), 1, CredentialState::Revoked),
+            &[NODE_ADMIN_ROLE],
+        );
+        for (case, a, has_admin) in [
+            ("active admin", active, true),
+            ("revoked admin", revoked, false),
+        ] {
+            let (_d, j) = journal_of("noclaim", &[vec![account_rec(&a)]]);
+            let h = handle(&j);
+            assert_eq!(h.has_node_admin(), Ok(has_admin), "{case}");
+            let n = frame_count(&j);
+            assert_eq!(
+                Bootstrap::new(h.clone(), realm()).create(claim_id(1)).err(),
+                Some(AuthError::InvalidInput),
+                "{case}: never a claim on a node that had an administrator"
+            );
+            assert_eq!(frame_count(&j), n, "{case}: nothing written");
+            assert_eq!(h.claim(), Ok(None), "{case}");
+        }
+        // PRESERVE: an empty journal creates
+        let (_d, j) = journal_of("noclaim-ok", &[]);
+        assert!(
+            Bootstrap::new(handle(&j), realm())
+                .create(claim_id(1))
+                .is_ok()
+        );
+    }
+
+    #[test]
+    fn each_fold_rule_latches_damaged_and_the_legal_sequence_folds_clean() {
+        let c1 = open_claim(1);
+        let c1_rev2 = ActivationClaim {
+            secret_generation: 2,
+            rev: 2,
+            ..c1.clone()
+        };
+        let c1_used = consumed(&c1, principal(1));
+        let a = |login: &str, cred: u8, who: u8, r: RealmId, g: u64, s: CredentialState| {
+            account_rec(&account(
+                login,
+                record(cred, who, r, g, s),
+                &[NODE_ADMIN_ROLE],
+            ))
+        };
+        let act = CredentialState::Active;
+        let mut v2 = claim_rec(c1.clone(), realm());
+        v2.1 = 2;
+        let mut a_v2 = a("admin1", 1, 1, realm(), 1, act);
+        a_v2.1 = 2;
+        let cases: Vec<(&str, Vec<Vec<Rec>>)> = vec![
+            ("0x8023 payload_version 2", vec![vec![v2]]),
+            ("0x8060 payload_version 2", vec![vec![a_v2]]),
+            (
+                "a second claim_id",
+                vec![
+                    vec![claim_rec(c1.clone(), realm())],
+                    vec![claim_rec(
+                        ActivationClaim {
+                            rev: 2,
+                            ..open_claim(2)
+                        },
+                        realm(),
+                    )],
+                ],
+            ),
+            (
+                "a changed realm",
+                vec![
+                    vec![claim_rec(c1.clone(), realm())],
+                    vec![claim_rec(c1_rev2.clone(), other_realm())],
+                ],
+            ),
+            (
+                "a rev that does not increase",
+                vec![
+                    vec![claim_rec(c1.clone(), realm())],
+                    vec![claim_rec(c1.clone(), realm())],
+                ],
+            ),
+            (
+                "consumed then open",
+                vec![
+                    vec![claim_rec(c1.clone(), realm())],
+                    vec![claim_rec(c1_used.clone(), realm())],
+                    vec![claim_rec(
+                        ActivationClaim {
+                            rev: 3,
+                            ..c1.clone()
+                        },
+                        realm(),
+                    )],
+                ],
+            ),
+            (
+                "a changed principal",
+                vec![
+                    vec![a("admin1", 1, 1, realm(), 1, act)],
+                    vec![a("admin1", 1, 2, realm(), 2, act)],
+                ],
+            ),
+            (
+                "a changed account realm",
+                vec![
+                    vec![a("admin1", 1, 1, realm(), 1, act)],
+                    vec![a("admin1", 1, 1, other_realm(), 2, act)],
+                ],
+            ),
+            (
+                "a changed login",
+                vec![
+                    vec![a("admin1", 1, 1, realm(), 1, act)],
+                    vec![a("admin2", 1, 1, realm(), 2, act)],
+                ],
+            ),
+            (
+                "a generation that decreases",
+                vec![
+                    vec![a("admin1", 1, 1, realm(), 2, act)],
+                    vec![a("admin1", 1, 1, realm(), 1, act)],
+                ],
+            ),
+            (
+                "revoked then active",
+                vec![
+                    vec![a("admin1", 1, 1, realm(), 1, CredentialState::Revoked)],
+                    vec![a("admin1", 1, 1, realm(), 2, act)],
+                ],
+            ),
+            (
+                "two credentials with one (realm, login)",
+                vec![
+                    vec![a("admin1", 1, 1, realm(), 1, act)],
+                    vec![a("admin1", 2, 2, realm(), 1, act)],
+                ],
+            ),
+        ];
+        for (case, batches) in &cases {
+            let (_d, j) = journal_of("rule", batches);
+            assert_latched(&handle(&j), case);
+        }
+        // PRESERVE: open, renew, consume with the admin, then the account's legal updates
+        let (_d, j) = journal_of(
+            "rule-ok",
+            &[
+                vec![claim_rec(c1.clone(), realm())],
+                vec![claim_rec(c1_rev2.clone(), realm())],
+                vec![
+                    claim_rec(consumed(&c1_rev2, principal(1)), realm()),
+                    a("admin1", 1, 1, realm(), 1, act),
+                ],
+                vec![a("admin1", 1, 1, realm(), 2, act)],
+                vec![a("admin1", 1, 1, realm(), 2, CredentialState::Disabled)],
+                vec![a("admin1", 1, 1, realm(), 2, CredentialState::Revoked)],
+                vec![a("ops", 2, 2, realm(), 1, act)],
+            ],
+        );
+        let h = handle(&j);
+        assert_eq!(h.claim().unwrap().unwrap().rev, 3);
+        assert_eq!(
+            h.lookup(realm(), &name("admin1")).unwrap().unwrap().state,
+            CredentialState::Revoked
+        );
+        assert_eq!(
+            h.lookup(realm(), &name("ops"))
+                .unwrap()
+                .unwrap()
+                .credential_id,
+            credential(2)
+        );
+        assert_eq!(
+            h.has_node_admin(),
+            Ok(true),
+            "ops carries node.admin and is Active"
+        );
+    }
+
+    #[test]
+    fn a_read_only_journal_latches_every_method_at_open_and_at_runtime() {
+        // at open
+        let fake = FakeJournal::shared(Vec::new());
+        fake.lock().unwrap().read_only = true;
+        assert_latched(&fake_handle(&fake), "read-only at open");
+        // at runtime: another record owner's failed write left the shared journal read-only
+        let (fake, h) = fake_with_open_claim();
+        assert_eq!(
+            h.claim(),
+            Ok(Some(open_claim(1))),
+            "PRESERVE: served before"
+        );
+        fake.lock().unwrap().read_only = true;
+        assert_latched(&h, "read-only at runtime");
+    }
+
+    // ---- the SEAM-20 INV-ERR-13 split ----
+
+    #[test]
+    fn an_io_failure_on_commit_consume_is_outcome_unknown_and_restart_decides() {
+        for (mode, landed) in [(Fault::IoLanded, true), (Fault::IoLost, false)] {
+            let (fake, mut h) = fake_with_open_claim();
+            fake.lock().unwrap().fault = mode;
+            let c = open_claim(1);
+            assert_eq!(
+                h.commit_consume(consumed(&c, principal(1)), 1, admin(realm())),
+                Err(StoreError::OutcomeUnknown),
+                "{mode:?}"
+            );
+            // DENY: latched until restart
+            let un: Result<(), StoreError> = Err(StoreError::Unavailable);
+            assert_eq!(h.claim(), un.map(|()| None), "{mode:?}");
+            assert_eq!(h.has_node_admin(), un.map(|()| false), "{mode:?}");
+            assert_eq!(
+                h.lookup(realm(), &name("admin1")),
+                un.map(|()| None),
+                "{mode:?}"
+            );
+            assert_eq!(
+                h.put_claim(c.clone(), Some(1)),
+                un.map(|()| false),
+                "{mode:?}"
+            );
+            // PRESERVE: a restart refolds what the journal made durable
+            let frames = fake.lock().unwrap().frames.clone();
+            let h = fake_handle(&FakeJournal::shared(frames));
+            let claim = h.claim().unwrap().unwrap();
+            let admin_rec = h.lookup(realm(), &name("admin1")).unwrap();
+            if landed {
+                assert_eq!(claim.state, ClaimState::Consumed { by: principal(1) });
+                assert_eq!(admin_rec.unwrap().principal_id, principal(1));
+                assert_eq!(h.has_node_admin(), Ok(true));
+            } else {
+                assert_eq!(claim, c);
+                assert_eq!(admin_rec, None);
+                assert_eq!(h.has_node_admin(), Ok(false));
+            }
+        }
+    }
+
+    #[test]
+    fn budget_and_read_only_refusals_are_unavailable_and_write_nothing() {
+        for mode in [Fault::Budget, Fault::ReadOnly] {
+            let (fake, mut h) = fake_with_open_claim();
+            let n = fake.lock().unwrap().frames.len();
+            fake.lock().unwrap().fault = mode;
+            let c = open_claim(1);
+            assert_eq!(
+                h.commit_consume(consumed(&c, principal(1)), 1, admin(realm())),
+                Err(StoreError::Unavailable),
+                "{mode:?}"
+            );
+            assert_eq!(
+                fake.lock().unwrap().frames.len(),
+                n,
+                "{mode:?}: nothing written"
+            );
+            if mode == Fault::Budget {
+                // the fold did not move, and the handle is not latched by a refusal before the write
+                assert_eq!(h.claim(), Ok(Some(c.clone())));
+                assert_eq!(h.has_node_admin(), Ok(false));
+                assert_eq!(h.lookup(realm(), &name("admin1")), Ok(None));
+                // PRESERVE: with room again, the same consume commits
+                fake.lock().unwrap().fault = Fault::Off;
+                assert_eq!(
+                    h.commit_consume(consumed(&c, principal(1)), 1, admin(realm())),
+                    Ok(CommitOutcome::Committed)
+                );
+                assert_eq!(h.has_node_admin(), Ok(true));
+            }
+        }
+    }
+
+    /// A `put_claim` the journal refuses before any byte lands (Budget) moves neither the journal nor the fold, and does
+    /// not latch the handle: the fold is updated only after the batch is acknowledged.
+    #[test]
+    fn a_budget_refused_put_claim_moves_neither_journal_nor_fold() {
+        // DENY: a first claim under Budget
+        let fake = FakeJournal::shared(Vec::new());
+        let mut h = fake_handle(&fake);
+        let n = fake.lock().unwrap().frames.len();
+        fake.lock().unwrap().fault = Fault::Budget;
+        assert_eq!(
+            h.put_claim(open_claim(1), None),
+            Err(StoreError::Unavailable)
+        );
+        assert_eq!(h.claim(), Ok(None), "the fold holds no claim");
+        assert_eq!(fake.lock().unwrap().frames.len(), n, "nothing written");
+        // PRESERVE: with room again, the same first claim writes and is visible
+        fake.lock().unwrap().fault = Fault::Off;
+        assert_eq!(h.put_claim(open_claim(1), None), Ok(true));
+        assert_eq!(h.claim(), Ok(Some(open_claim(1))));
+        assert_eq!(fake.lock().unwrap().frames.len(), n + 1);
+
+        // DENY: a renew at the current revision under Budget
+        let (fake, mut h) = fake_with_open_claim();
+        let c = open_claim(1);
+        let renewed = ActivationClaim {
+            secret_hash: TokenHash::of("the renewed claim secret"),
+            secret_generation: 2,
+            rev: 2,
+            ..c.clone()
+        };
+        let n = fake.lock().unwrap().frames.len();
+        fake.lock().unwrap().fault = Fault::Budget;
+        assert_eq!(
+            h.put_claim(renewed.clone(), Some(1)),
+            Err(StoreError::Unavailable)
+        );
+        assert_eq!(h.claim(), Ok(Some(c)), "the fold still holds rev 1");
+        assert_eq!(fake.lock().unwrap().frames.len(), n, "nothing written");
+        // PRESERVE: with room again, the same renew writes and is visible
+        fake.lock().unwrap().fault = Fault::Off;
+        assert_eq!(h.put_claim(renewed.clone(), Some(1)), Ok(true));
+        assert_eq!(h.claim(), Ok(Some(renewed)));
+        assert_eq!(fake.lock().unwrap().frames.len(), n + 1);
+    }
+
+    // ---- atomicity ----
+
+    #[test]
+    fn a_torn_consume_batch_folds_neither_record() {
+        for cut_at_boundary in [false, true] {
+            let d = tmp("torn");
+            let j = open_store(&d.0);
+            create_and_consume(&handle(&j));
+            let (claim_frame, account_frame) = {
+                let s = j.lock().unwrap();
+                let f = s.frames();
+                (f[f.len() - 2].clone(), f[f.len() - 1].clone())
+            };
+            // the consume is one batch of two frames
+            assert_eq!(
+                (claim_frame.record_type, claim_frame.flags),
+                (CLAIM_RECORD_TYPE, FLAG_BATCH_START)
+            );
+            assert_eq!(
+                (account_frame.record_type, account_frame.flags),
+                (ACCOUNT_RECORD_TYPE, FLAG_BATCH_END)
+            );
+            drop(j);
+            let log = last_log(&d.0);
+            let len = fs::metadata(&log).unwrap().len();
+            let cut = if cut_at_boundary {
+                // the 0x8023 frame complete, no batch_end
+                32 + account_frame.payload.len() as u64
+            } else {
+                4 // mid-second-frame
+            };
+            OpenOptions::new()
+                .write(true)
+                .open(&log)
+                .unwrap()
+                .set_len(len - cut)
+                .unwrap();
+            let j = open_store(&d.0);
+            let h = handle(&j);
+            let c = h.claim().unwrap().unwrap();
+            assert_eq!(
+                (c.state, c.rev),
+                (ClaimState::Open, 1),
+                "boundary={cut_at_boundary}"
+            );
+            assert_eq!(
+                h.lookup(realm(), &name("admin1")),
+                Ok(None),
+                "boundary={cut_at_boundary}"
+            );
+            assert_eq!(h.has_node_admin(), Ok(false), "boundary={cut_at_boundary}");
+        }
+    }
+
+    // ---- the realm pin (S4 gate S4-7) ----
+
+    /// CT-AUZ-02 (SEAM-14 0.15, S4 gate S4-7, the store half): the realm pin at the commit.
+    #[test]
+    fn commit_consume_refuses_an_admin_of_another_realm_and_the_node_realm_commits() {
+        let d = tmp("realm");
+        let j = open_store(&d.0);
+        let mut h = handle(&j);
+        assert_eq!(h.store_scope(), AuthorityScope::Node(node()));
+        let c = open_claim(1);
+        assert_eq!(h.put_claim(c.clone(), None), Ok(true));
+        let n = frame_count(&j);
+        // DENY: a tenant or namespace realm
+        assert_eq!(
+            h.commit_consume(consumed(&c, principal(1)), 1, admin(other_realm())),
+            Err(StoreError::Unavailable)
+        );
+        assert_eq!(frame_count(&j), n, "nothing written");
+        assert_eq!(h.claim(), Ok(Some(c.clone())));
+        // PRESERVE: the node realm
+        assert_eq!(
+            h.commit_consume(consumed(&c, principal(1)), 1, admin(realm())),
+            Ok(CommitOutcome::Committed)
+        );
+        assert_eq!(frame_count(&j), n + 2);
+        assert_eq!(h.lookup(other_realm(), &name("admin1")), Ok(None));
+        assert_eq!(
+            h.lookup(realm(), &name("admin1"))
+                .unwrap()
+                .unwrap()
+                .principal_id,
+            principal(1)
+        );
+    }
+
+    /// CT-AUZ-02 (SEAM-14 0.15, S4-7): the realm pin at open.
+    #[test]
+    fn opening_with_another_node_realm_than_the_claims_latches_every_method() {
+        let (_d, j) = journal_of("realm-open", &[vec![claim_rec(open_claim(1), realm())]]);
+        let other = JournalBootstrapStore::open(j.clone(), node(), other_realm()).unwrap();
+        assert_latched(&other, "another node realm");
+        drop(other);
+        // PRESERVE: the claim's own realm
+        let h = handle(&j);
+        assert_eq!(h.node_realm(), Ok(realm()));
+        assert_eq!(h.claim(), Ok(Some(open_claim(1))));
+    }
+
+    /// CT-AUZ-02 (SEAM-14 0.15, S4-7): the realm pin on the folded accounts.
+    #[test]
+    fn an_account_of_another_realm_latches_every_method_and_a_node_realm_account_folds() {
+        let c = open_claim(1);
+        let foreign = account(
+            "user1",
+            record(2, 2, other_realm(), 1, CredentialState::Active),
+            &[],
+        );
+        // DENY: this store holds the node realm's accounts only
+        let (_d, j) = journal_of(
+            "realm-acct",
+            &[
+                vec![claim_rec(c.clone(), realm())],
+                vec![account_rec(&foreign)],
+            ],
+        );
+        assert_latched(&handle(&j), "an account of another realm");
+        // PRESERVE: the same account in the node realm folds clean
+        let local = account(
+            "user1",
+            record(2, 2, realm(), 1, CredentialState::Active),
+            &[],
+        );
+        let (_d2, j2) = journal_of(
+            "realm-acct-ok",
+            &[
+                vec![claim_rec(c.clone(), realm())],
+                vec![account_rec(&local)],
+            ],
+        );
+        let h = handle(&j2);
+        assert_eq!(h.claim(), Ok(Some(c)));
+        assert_eq!(
+            h.lookup(realm(), &name("user1"))
+                .unwrap()
+                .unwrap()
+                .credential_id,
+            credential(2)
+        );
+    }
+
+    // ---- commit_consume refusals over the real journal (/check-security MED) ----
+
+    #[test]
+    fn commit_consume_answers_admin_exists_and_login_taken_and_writes_nothing() {
+        let c = open_claim(1);
+        // DENY: an open claim beside a revoked node.admin (has_node_admin is Active-only, so this guard alone holds)
+        let revoked_admin = account(
+            "old",
+            record(2, 2, realm(), 1, CredentialState::Revoked),
+            &["node.admin"],
+        );
+        let (_d, j) = journal_of(
+            "admin-exists",
+            &[
+                vec![claim_rec(c.clone(), realm())],
+                vec![account_rec(&revoked_admin)],
+            ],
+        );
+        let mut h = handle(&j);
+        assert_eq!(h.has_node_admin(), Ok(false));
+        let n = frame_count(&j);
+        assert_eq!(
+            h.commit_consume(consumed(&c, principal(1)), 1, admin(realm())),
+            Ok(CommitOutcome::AdminExists)
+        );
+        assert_eq!(frame_count(&j), n, "AdminExists writes nothing");
+        assert_eq!(h.claim(), Ok(Some(c.clone())));
+        // DENY: an open claim beside a non-admin account holding the chosen login
+        let taken = account(
+            "admin1",
+            record(3, 3, realm(), 1, CredentialState::Active),
+            &[],
+        );
+        let (_d2, j2) = journal_of(
+            "login-taken",
+            &[
+                vec![claim_rec(c.clone(), realm())],
+                vec![account_rec(&taken)],
+            ],
+        );
+        let mut h2 = handle(&j2);
+        let n2 = frame_count(&j2);
+        assert_eq!(
+            h2.commit_consume(consumed(&c, principal(1)), 1, admin(realm())),
+            Ok(CommitOutcome::LoginTaken)
+        );
+        assert_eq!(frame_count(&j2), n2, "LoginTaken writes nothing");
+        assert_eq!(h2.claim(), Ok(Some(c.clone())));
+        // PRESERVE: the same open claim with no other account commits the administrator
+        let (_d3, j3) = journal_of("consume-ok", &[vec![claim_rec(c.clone(), realm())]]);
+        let mut h3 = handle(&j3);
+        assert_eq!(
+            h3.commit_consume(consumed(&c, principal(1)), 1, admin(realm())),
+            Ok(CommitOutcome::Committed)
+        );
+        assert_eq!(h3.has_node_admin(), Ok(true));
+    }
+
+    // ---- record_verified ----
+
+    #[test]
+    fn a_rehash_at_the_current_generation_is_written_and_survives_reopen() {
+        let d = tmp("rehash");
+        let j = open_store(&d.0);
+        let h = handle(&j);
+        create_and_consume(&h);
+        let n = frame_count(&j);
+        // without a rehash nothing is written, and the current credential answers Current
+        assert_eq!(
+            h.record_verified(credential(1), CredentialGeneration::FIRST, None),
+            Ok(Recorded::Current)
+        );
+        assert_eq!(frame_count(&j), n);
+        let fresh = policy().hash(&pw()).unwrap();
+        assert_eq!(
+            h.record_verified(
+                credential(1),
+                CredentialGeneration::FIRST,
+                Some(fresh.clone())
+            ),
+            Ok(Recorded::Current)
+        );
+        assert_eq!(frame_count(&j), n + 1);
+        drop((h, j));
+        let j = open_store(&d.0);
+        let rec = handle(&j)
+            .lookup(realm(), &name("admin1"))
+            .unwrap()
+            .unwrap();
+        assert_eq!(rec.verifier, fresh);
+        assert_eq!(
+            (rec.generation, rec.state),
+            (CredentialGeneration::FIRST, CredentialState::Active)
+        );
+    }
+
+    #[test]
+    fn a_stale_or_disabled_rehash_writes_nothing() {
+        let c = open_claim(1);
+        let (_d, j) = journal_of(
+            "rehash-deny",
+            &[
+                vec![claim_rec(c.clone(), realm())],
+                vec![
+                    claim_rec(consumed(&c, principal(1)), realm()),
+                    account_rec(&account(
+                        "admin1",
+                        record(1, 1, realm(), 1, CredentialState::Active),
+                        &[NODE_ADMIN_ROLE],
+                    )),
+                ],
+                vec![account_rec(&account(
+                    "ops",
+                    record(2, 2, realm(), 1, CredentialState::Disabled),
+                    &[],
+                ))],
+            ],
+        );
+        let h = handle(&j);
+        let n = frame_count(&j);
+        let new = || {
+            Some(PhcString::from_stored(
+                PHC.replace("lJEYvFCBMfcoXmiagrm8RQ", "aRTfBalBDNGfU42kDYrdzA"),
+            ))
+        };
+        // DENY: a stale generation, a disabled credential and an unknown one are Stale, with or without a rehash (the
+        // login is then refused), and nothing is written
+        for rehash in [new(), None] {
+            assert_eq!(
+                h.record_verified(credential(1), generation(2), rehash.clone()),
+                Ok(Recorded::Stale)
+            );
+            assert_eq!(
+                h.record_verified(credential(2), CredentialGeneration::FIRST, rehash.clone()),
+                Ok(Recorded::Stale)
+            );
+            assert_eq!(
+                h.record_verified(credential(9), CredentialGeneration::FIRST, rehash),
+                Ok(Recorded::Stale)
+            );
+        }
+        assert_eq!(frame_count(&j), n, "nothing written");
+        assert_eq!(
+            h.lookup(realm(), &name("admin1"))
+                .unwrap()
+                .unwrap()
+                .verifier
+                .as_str(),
+            PHC
+        );
+        // PRESERVE: the Active credential at its generation is rewritten
+        assert_eq!(
+            h.record_verified(credential(1), CredentialGeneration::FIRST, new()),
+            Ok(Recorded::Current)
+        );
+        assert_eq!(frame_count(&j), n + 1);
+        assert_ne!(
+            h.lookup(realm(), &name("admin1"))
+                .unwrap()
+                .unwrap()
+                .verifier
+                .as_str(),
+            PHC
+        );
+    }
+}

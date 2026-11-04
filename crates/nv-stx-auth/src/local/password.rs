@@ -5,6 +5,7 @@
 //! the floor (INV-AUZ-44): hashing is never weakened for footprint, benchmarks or development. A stored verifier whose
 //! parameters are below the current policy still verifies, and is rehashed on that successful login.
 
+use core::cell::Cell;
 use core::fmt;
 
 use argon2::password_hash::phc::PasswordHash;
@@ -17,6 +18,32 @@ use super::SecretBytes;
 pub const SALT_LEN: usize = 16;
 /// Hash output length, in bytes (SEAM-14 §3.4).
 pub const OUTPUT_LEN: usize = 32;
+
+/// The PHC parameter names a stored verifier carries: exactly these, each once, in this order (SEAM-14 §3.4 step 2).
+const PHC_PARAMS: [&str; 3] = ["m", "t", "p"];
+
+thread_local! {
+    /// Argon2id computations run on this thread, counted where they run (see [`argon2_computations_on_this_thread`]).
+    static ARGON2_COMPUTATIONS: Cell<u64> = const { Cell::new(0) };
+}
+
+/// Counts one Argon2id computation on this thread. Called immediately before the argon2 crate computes, and nowhere
+/// else, so the count is the work done, not what a caller reports.
+fn count_argon2_computation() {
+    ARGON2_COMPUTATIONS.with(|c| c.set(c.get().saturating_add(1)));
+}
+
+/// How many Argon2id computations [`PasswordPolicy::hash`] and [`PasswordPolicy::verify`] have run on the calling
+/// thread since it started: the computation-site count, a test oracle independent of the authenticator's own
+/// `HashStats` (nv-stx7's review MED-2 of #613). It is per thread, so it is not host telemetry; `HashStats` is.
+///
+/// It is incremented inside `hash` (a new verifier, a rehash, the authenticator's dummy) and inside `verify` on the
+/// path that runs Argon2id (a match or a mismatch; never for a [`Verified::Malformed`] verifier, which is not
+/// computed). It is per thread because both run synchronously on the caller's thread, and tests run in parallel on
+/// their own threads: a caller reads it before and after an operation on the same thread and takes the difference.
+pub fn argon2_computations_on_this_thread() -> u64 {
+    ARGON2_COMPUTATIONS.with(Cell::get)
+}
 
 /// Argon2id cost parameters (SEAM-14 §3.4 "Parameters").
 #[derive(Clone, Copy, PartialEq, Eq)]
@@ -136,36 +163,23 @@ impl PasswordPolicy {
         SystemRandom::new()
             .fill(&mut salt)
             .map_err(|_| PolicyError::Hash)?;
-        let phc = self
-            .hasher()?
+        let hasher = self.hasher()?;
+        count_argon2_computation();
+        let phc = hasher
             .hash_password_with_salt(secret.expose(), &salt)
             .map_err(|_| PolicyError::Hash)?;
         Ok(PhcString(phc.to_string()))
     }
 
-    /// Checks `secret` against `stored`. Only an Argon2id v1.3 verifier with a 32-byte output and cost parameters
-    /// within the floor and the ceiling is accepted; anything else is [`Verified::Malformed`], never a match (fail
-    /// closed), and no hash is computed for it.
+    /// Checks `secret` against `stored`. Only an Argon2id v1.3 verifier with a 16-byte salt, a 32-byte output and cost
+    /// parameters within the floor and the ceiling is accepted; anything else is [`Verified::Malformed`], never a match
+    /// (fail closed), and no hash is computed for it.
     pub fn verify(&self, stored: &PhcString, secret: &SecretBytes) -> Verified {
-        let Ok(hash) = PasswordHash::new(&stored.0) else {
+        let Some((hash, params)) = stored.policy_parts() else {
             return Verified::Malformed;
         };
-        let Ok(params) = Params::try_from(&hash) else {
-            return Verified::Malformed;
-        };
-        let argon2id = Algorithm::Argon2id.ident();
-        if hash.algorithm != argon2id
-            || hash.version != Some(Version::V0x13.into())
-            || params.output_len() != Some(OUTPUT_LEN)
-        {
-            return Verified::Malformed;
-        }
-        // SEAM-14 INV-AUZ-44: a stored verifier below the floor never authenticates, and one above the ceiling is
-        // never computed (unbounded memory while holding a hash permit).
-        if !Self::in_bounds(params.m_cost(), params.t_cost(), params.p_cost()) {
-            return Verified::Malformed;
-        }
         let hasher = Argon2::new(Algorithm::Argon2id, Version::V0x13, params.clone());
+        count_argon2_computation();
         match hasher.verify_password(secret.expose(), &hash) {
             Ok(()) => Verified::Match {
                 needs_rehash: params.m_cost() < self.m_kib
@@ -193,7 +207,8 @@ pub enum Verified {
     },
     /// The secret does not match.
     Mismatch,
-    /// The stored verifier is not an Argon2id v1.3 PHC string with a 32-byte output.
+    /// The stored verifier is not an Argon2id v1.3 PHC string with a 16-byte salt, a 32-byte output and parameters
+    /// within the floor and the ceiling.
     Malformed,
 }
 
@@ -210,6 +225,46 @@ impl PhcString {
     /// The PHC text, for the credential store.
     pub fn as_str(&self) -> &str {
         &self.0
+    }
+    /// The parsed verifier and its parameters when it meets every SEAM-14 §3.4 verifier rule: an Argon2id v1.3
+    /// (`v=19`) PHC string whose parameter list is exactly `m`, `t` and `p`, each within [`PasswordPolicy::FLOOR`]..=
+    /// [`PasswordPolicy::CEILING`], with a [`SALT_LEN`]-byte salt and an [`OUTPUT_LEN`]-byte output. `None` otherwise.
+    /// [`PasswordPolicy::verify`] and the host-journal codec both judge a stored verifier by this one function.
+    ///
+    /// "Exactly `m`, `t` and `p`" is checked on the parsed names before any value is read: three parameters, named
+    /// `m`, `t`, `p` in that order (the PHC order of the Argon2 reference encoding, the form §3.4 and the CDDL write,
+    /// and the only form [`PasswordPolicy::hash`] produces). A missing, repeated, reordered or extra name is refused.
+    /// The check must come first: the pinned argon2 0.6.0 `Params::try_from` fills a missing `m`, `t` or `p` with its
+    /// defaults and keeps the last of a repeated one, so a list without it would pass (nv-stx7's review MED-1 of #613).
+    fn policy_parts(&self) -> Option<(PasswordHash, Params)> {
+        let hash = PasswordHash::new(&self.0).ok()?;
+        let mut names = hash.params.iter().map(|(name, _)| name);
+        let exact_mtp = PHC_PARAMS
+            .iter()
+            .all(|want| names.next().is_some_and(|n| n.as_str() == *want))
+            && names.next().is_none();
+        if !exact_mtp {
+            return None;
+        }
+        let params = Params::try_from(&hash).ok()?;
+        let shape_ok = hash.algorithm == Algorithm::Argon2id.ident()
+            && hash.version == Some(Version::V0x13.into())
+            && hash.salt.as_ref().map(|s| s.len()) == Some(SALT_LEN)
+            && hash.hash.as_ref().map(|h| h.len()) == Some(OUTPUT_LEN)
+            && params.output_len() == Some(OUTPUT_LEN)
+            && params.keyid().is_empty()
+            && params.data().is_empty();
+        // SEAM-14 INV-AUZ-44: a stored verifier below the floor never authenticates, and one above the ceiling is
+        // never computed (unbounded memory while holding a hash permit).
+        let bounds_ok =
+            PasswordPolicy::in_bounds(params.m_cost(), params.t_cost(), params.p_cost());
+        (shape_ok && bounds_ok).then_some((hash, params))
+    }
+
+    /// Whether the text meets every §3.4 verifier rule ([`PasswordPolicy::verify`]'s own check). The host-journal
+    /// codec refuses a `0x8060` verifier that fails it as damaged, never as a stale form to rehash.
+    pub(crate) fn is_policy_verifier(&self) -> bool {
+        self.policy_parts().is_some()
     }
 }
 
