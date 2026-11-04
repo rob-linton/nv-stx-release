@@ -246,7 +246,7 @@ fn ct_auz_04_stored_costs_outside_floor_and_ceiling_never_authenticate() {
                 .to_string(),
         )
     };
-    for len in [8, 32] {
+    for len in [8, 15, 17, 32] {
         assert_eq!(
             floor().verify(&with_salt(&vec![7u8; len]), &pw),
             Verified::Malformed,
@@ -255,6 +255,31 @@ fn ct_auz_04_stored_costs_outside_floor_and_ceiling_never_authenticate() {
     }
     assert_eq!(
         floor().verify(&with_salt(&[7u8; 16]), &pw),
+        Verified::Match {
+            needs_rehash: false
+        }
+    );
+    // DENY (§3.4, 0.15: the parameter list is exactly m, t and p): a genuine floor verifier of the right password with
+    // a `keyid` or `data` parameter added is Malformed; PRESERVE: the same verifier with m, t and p only matches
+    let genuine = with_salt(&[7u8; 16]);
+    for extra in ["keyid=AAAAAA", "data=AAAAAA"] {
+        let tampered = genuine
+            .as_str()
+            .replacen("p=1$", &format!("p=1,{extra}$"), 1);
+        assert_ne!(
+            tampered,
+            genuine.as_str(),
+            "{extra}: the parameter was added"
+        );
+        assert_eq!(
+            floor().verify(&PhcString::from_stored(tampered), &pw),
+            Verified::Malformed,
+            "{extra}"
+        );
+    }
+    assert!(genuine.as_str().contains("$m=19456,t=2,p=1$"));
+    assert_eq!(
+        floor().verify(&genuine, &pw),
         Verified::Match {
             needs_rehash: false
         }
