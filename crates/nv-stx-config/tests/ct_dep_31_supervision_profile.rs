@@ -473,6 +473,42 @@ fn ct_dep_31_each_rule_refuses_a_one_member_change() {
         let e = refused(&with(path, Some(value.clone())));
         assert_eq!(e.rule(), *rule, "{path} = {value}: {e}");
     }
+    // R2's name form on its own: the core unit renamed consistently (unit, journald_unit and restart's third element),
+    // so no other R2 or R3 check can be what refuses it; the paired positive is a consistent rename to a good name
+    let renamed = |name: &str| {
+        let mut v = shipped();
+        v["core"]["unit"] = json!(name);
+        v["core"]["logs"]["journald_unit"] = json!(name);
+        v["core"]["restart"][2] = json!(name);
+        serde_json::to_string(&v).unwrap()
+    };
+    SupervisionProfile::parse(&renamed("nv-stx-agent2.service")).unwrap();
+    for bad in [
+        "nv-stx-agent;rm.service",
+        "nv-stx-a/b.service",
+        "nv-stx-agent@.service",
+        "nv-stx-Agent.service",
+        "nv-stx-.service",
+        "nv-stx-agent.socket",
+        "sshd.service",
+    ] {
+        assert_eq!(
+            refused(&renamed(bad)),
+            ProfileError::UnitName("core.unit".to_owned()),
+            "{bad}"
+        );
+    }
+    for bad in [
+        "nv-stx-lb;rm.service",
+        "nv-stx-a/b.service",
+        "nv-stx-lb.timer",
+    ] {
+        assert_eq!(
+            refused(&with("/role_units/0", Some(json!(bad)))),
+            ProfileError::UnitName("role_units[0]".to_owned()),
+            "{bad}"
+        );
+    }
     // each refused member has a paired positive: the shipped value at that path parses (checked once, above, and here
     // for the two template forms R2 must keep accepting)
     for (path, value) in [
