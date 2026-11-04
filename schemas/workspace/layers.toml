@@ -46,7 +46,7 @@ L1 = [["nv-stx-mgmt-api", "nv-stx-telemetry"],
       ["nv-stx-config", "nv-stx-dcbor"],          # 0x8041 CoreUpgrade payload codec (SEAM-19 §3.18.1; SEAM-01 0.37)
       ["nv-stx-mgmt-api", "nv-stx-dcbor"]]        # 0x0040/0x0042 payload codecs (SEAM-17 §3.10.5; SEAM-01 0.63, P7)
 L2 = [["nv-stx-locks", "nv-stx-metadata"], ["nv-stx-kms-client", "nv-stx-identity"],
-      ["nv-stx-s3", "nv-stx-locks"], ["nv-stx-kms-client", "nv-stx-locks"],   # TrustedTime, MonotonicClock
+      ["nv-stx-s3", "nv-stx-locks"], ["nv-stx-kms-client", "nv-stx-locks"],   # QualifiedNow (nv-stx-s3), TrustedTime, MonotonicClock
       ["nv-stx-identity", "nv-stx-net"],
       ["nv-stx-topology", "nv-stx-identity"], ["nv-stx-topology", "nv-stx-net"],
       ["nv-stx-admission", "nv-stx-topology"],

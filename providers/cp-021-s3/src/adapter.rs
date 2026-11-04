@@ -793,8 +793,8 @@ impl S3ProtocolAdapter for Cp021Adapter {
         let rid = request_id.to_text();
         let internal = mapping.http == 500 || mapping.code == "InternalError";
         let message = if internal {
-            // SEAM-20 §3.20 (nv-stx's conditions): an InternalError carries the code, ERR_INTERNAL's message and the
-            // request ID, nothing else; the registered code goes to the log only
+            // SEAM-20 INV-ERR-05: an InternalError carries the S3 code, ERR_INTERNAL's message and the request ID,
+            // nothing else (§3.20, nv-stx's conditions); the registered code goes to the log only
             tracing::error!(
                 err.code = error.code_name(),
                 err.kind = e.kind().public_code(),
