@@ -79,6 +79,19 @@ pub enum ChannelError {
     UnknownFamily(String),
     /// The dispatch does not fit the negotiated `max_body`; nothing was sent.
     TooLarge(String),
+    /// The caller's request is malformed (an all-zero `correlation`): a caller bug, refused before anything was
+    /// sent. The session stays open and no stream or request ID was used (SEAM-16 0.22 §3.19.5).
+    InvalidRequest(String),
+}
+
+/// The identity a caller gives each dispatch, sent unchanged in the `Dispatch` header (SEAM-16 0.22 §3.19.5).
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct DispatchIds {
+    /// The ID the caller's [`ReconcileRef`] names for this call (for example `ReconcileRef::Operation`), so an
+    /// effect-`unknown` failure can be reconciled against the provider's record of the same ID. Never all zeros.
+    pub correlation: [u8; 16],
+    /// SEAM-18 `TraceContext` v1; all zeros means no trace context, which is allowed.
+    pub trace: [u8; 32],
 }
 
 impl ChannelError {
@@ -92,6 +105,7 @@ impl ChannelError {
             ChannelError::DeadlineExceeded => "ERR_DEADLINE_EXCEEDED",
             ChannelError::UnknownFamily(_) => "ERR_UNSUPPORTED",
             ChannelError::TooLarge(_) => "ERR_LIMIT_EXCEEDED",
+            ChannelError::InvalidRequest(_) => "ERR_INTERNAL",
         }
     }
 
@@ -118,6 +132,8 @@ impl ChannelError {
             }
             ChannelError::UnknownFamily(_) => NvStxError::builder(err::ERR_UNSUPPORTED).build(),
             ChannelError::TooLarge(_) => NvStxError::builder(err::ERR_LIMIT_EXCEEDED).build(),
+            // a caller bug, not the provider's: never EXT_PROVIDER_UNAVAILABLE, whose backoff would retry it forever
+            ChannelError::InvalidRequest(_) => NvStxError::builder(err::ERR_INTERNAL).build(),
             // SEAM-16 INV-EXT-80: a failure after a DISPATCH was written is reported with effect unknown, never none
             ChannelError::Interrupted(_) => NvStxError::builder(ext::EXT_PROVIDER_UNAVAILABLE)
                 .effect(Effect::Unknown)
@@ -370,14 +386,21 @@ impl HostSession {
             .unwrap_or(false)
     }
 
-    /// Sends one `DISPATCH` and waits for its `DISPATCH_RESULT` within `deadline`.
+    /// Sends one `DISPATCH`, carrying `ids` unchanged, and waits for its `DISPATCH_RESULT` within `deadline`.
     pub fn dispatch(
         &mut self,
         family: u16,
         method: u16,
         body: &[u8],
         deadline: Duration,
+        ids: &DispatchIds,
     ) -> Result<DispatchReply, ChannelError> {
+        // SEAM-16 INV-EXT-80: a caller bug is refused before anything is sent, and the session stays usable
+        if ids.correlation == [0; 16] {
+            return Err(ChannelError::InvalidRequest(
+                "correlation is all zeros; pass the ID the call's ReconcileRef names".into(),
+            ));
+        }
         // SEAM-16 INV-EXT-80: a session that timed out or failed is never reused; the caller connects again
         if self.closed {
             return Err(unavailable("session closed"));
@@ -395,8 +418,8 @@ impl HostSession {
             method: u32::from(method),
             request_id: self.next_request,
             deadline_ms,
-            correlation: vec![0; 16],
-            trace: vec![0; 32],
+            correlation: ids.correlation.to_vec(),
+            trace: ids.trace.to_vec(),
             body_total: body.len() as u64,
             body: body.to_vec(),
             extensions: Default::default(),
@@ -538,6 +561,10 @@ mod tests {
                 ChannelError::TooLarge(String::new()),
                 err::ERR_LIMIT_EXCEEDED,
             ),
+            (
+                ChannelError::InvalidRequest(String::new()),
+                err::ERR_INTERNAL,
+            ),
         ] {
             let e = c.to_error(R);
             assert_eq!(e.code(), code, "{c:?}");
@@ -545,6 +572,13 @@ mod tests {
             assert_eq!(e.reconcile(), None, "{c:?}");
             assert!(!c.effect_unknown(), "{c:?}");
         }
+        // the caller bug is not retryable and is never blamed on the provider
+        let e = ChannelError::InvalidRequest(String::new()).to_error(R);
+        assert_eq!(e.retry(), RetryClass::No);
+        assert_eq!(
+            ChannelError::InvalidRequest(String::new()).code_name(),
+            "ERR_INTERNAL"
+        );
     }
 
     /// A provider status is decoded through the registry: a registered code is itself, anything else fails closed as

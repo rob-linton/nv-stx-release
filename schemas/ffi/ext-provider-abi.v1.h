@@ -5,14 +5,16 @@
  * with 0 the only success, unknown required_flags rejected, NVSTX_E_PANIC (-63) for a caught panic (OD-EXT-07 /
  * OD-FFI-11). Header-only (SEAM-01 INV-WS-02, 0.40): declarations and constants, no function bodies, no inline
  * functions, no macro with a brace. Every name carries the nvstx_provider_ prefix so this header and the NVIDIA
- * shim header can share one translation unit.
+ * shim header can share one translation unit. The shared header is included by name (SEAM-16 0.22): the build puts
+ * its directory on the include path (native/include here, the SDK's include directory elsewhere), so this file can
+ * be copied out of this repository unchanged.
  * x-nv-stx-seam: SEAM-16
  * x-nv-stx-seam-version: 0.21
  */
 #ifndef NVSTX_EXT_PROVIDER_ABI_V1_H
 #define NVSTX_EXT_PROVIDER_ABI_V1_H
 
-#include "../../native/include/nvstx_common.h"
+#include "nvstx_common.h"
 
 #ifdef __cplusplus
 extern "C" {

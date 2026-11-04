@@ -89,3 +89,42 @@ fn ct_ext_86_provider_abi_layout_equals_the_golden_in_c11_and_cxx17() {
         "C++17 layout differs from schemas/ffi/ext-provider-abi.v1.layout.json"
     );
 }
+
+const HEADER: &str = include_str!("../../../schemas/ffi/ext-provider-abi.v1.h");
+
+/// The name of each `#include "…"` in `text`, in order (`#  include` spacing allowed; `<…>` includes skipped).
+fn quoted_includes(text: &str) -> Vec<&str> {
+    text.lines()
+        .filter_map(|l| l.trim_start().strip_prefix('#'))
+        .filter_map(|l| l.trim_start().strip_prefix("include"))
+        .filter_map(|l| l.trim_start().strip_prefix('"'))
+        .map(|l| l.split('"').next().unwrap_or(l))
+        .collect()
+}
+
+#[test]
+fn ct_ext_86_the_provider_header_includes_by_name_only() {
+    // Rule (SEAM-16 §3.19.4, 0.22): the normative header names the shared header, never a path into this repository, so a
+    // provider author can copy schemas/ffi/ elsewhere. The paired positive is the layout test above: it compiles this
+    // header with native/include on the include path, so a by-name include that the build cannot resolve fails there.
+    let names = quoted_includes(HEADER);
+    // the scanner must see the shared header's include at all (by name or by path), or the path check is vacuous
+    assert!(
+        names.iter().any(|n| n.ends_with("nvstx_common.h")),
+        "NO DATA: no quoted include of nvstx_common.h found in the header (found {names:?})"
+    );
+    let with_path: Vec<&str> = names.iter().copied().filter(|n| n.contains('/')).collect();
+    assert!(
+        with_path.is_empty(),
+        "the provider header includes {with_path:?} by path; include by name and let the build supply the directory"
+    );
+    assert!(
+        names.contains(&"nvstx_common.h"),
+        "the provider header does not include nvstx_common.h by its exact name (found {names:?})"
+    );
+    // the scanner itself: a relative include is seen, and spacing after '#' does not hide it
+    assert_eq!(
+        quoted_includes("# include \"../../native/include/nvstx_common.h\"\n#include <stdint.h>\n"),
+        ["../../native/include/nvstx_common.h"]
+    );
+}

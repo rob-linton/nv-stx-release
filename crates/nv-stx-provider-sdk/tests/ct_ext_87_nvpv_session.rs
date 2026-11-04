@@ -17,9 +17,9 @@ use std::time::{Duration, Instant};
 
 use nv_stx_extension_api::provider_channel::frame::{self, FrameType};
 use nv_stx_extension_api::provider_channel::host::{
-    ChannelError, FamilyRef, HostSession, ProviderExpectation, Timeouts,
+    ChannelError, DispatchIds, FamilyRef, HostSession, ProviderExpectation, Timeouts,
 };
-use nv_stx_extension_api::provider_channel::proto::{FamilyOffer, Hello};
+use nv_stx_extension_api::provider_channel::proto::{Dispatch, DispatchResult, FamilyOffer, Hello};
 use nv_stx_extension_api::provider_channel::{read_frame, write_frame};
 use nv_stx_provider_sdk::nvpv::{ProviderHello, ServeEnd, serve};
 use prost::Message;
@@ -30,6 +30,11 @@ const METHOD_ECHO: u16 = 1;
 const METHOD_SLEEP: u16 = 2;
 const METHOD_REFUSE: u16 = 3;
 const PROVIDER_ENV: &str = "NVPV_TEST_PROVIDER_SOCKET";
+/// The identity every ordinary dispatch here carries (a nonzero correlation, no trace context).
+const IDS: DispatchIds = DispatchIds {
+    correlation: [0x11; 16],
+    trace: [0; 32],
+};
 
 fn socket_path() -> PathBuf {
     static N: AtomicU32 = AtomicU32::new(0);
@@ -95,7 +100,7 @@ fn ct_ext_87_hello_dispatch_and_shutdown() {
     // the host accepted only the family it asked for: index 1, not index 0
     assert!(s.accepts(1) && !s.accepts(0));
     let r = s
-        .dispatch(1, METHOD_ECHO, b"challenge", Duration::from_secs(5))
+        .dispatch(1, METHOD_ECHO, b"challenge", Duration::from_secs(5), &IDS)
         .expect("dispatch");
     assert_eq!(
         (r.status.as_str(), r.body.as_slice()),
@@ -103,12 +108,12 @@ fn ct_ext_87_hello_dispatch_and_shutdown() {
     );
     // a provider refusal is a reported status, not a broken session
     let r = s
-        .dispatch(1, METHOD_REFUSE, b"", Duration::from_secs(5))
+        .dispatch(1, METHOD_REFUSE, b"", Duration::from_secs(5), &IDS)
         .expect("dispatch");
     assert_eq!(r.status, "ERR_UNSUPPORTED");
     // a family the session did not accept is refused before anything is sent
     let e = s
-        .dispatch(0, METHOD_ECHO, b"x", Duration::from_secs(5))
+        .dispatch(0, METHOD_ECHO, b"x", Duration::from_secs(5), &IDS)
         .unwrap_err();
     assert!(matches!(e, ChannelError::UnknownFamily(_)), "{e:?}");
     assert_eq!(e.code_name(), "ERR_UNSUPPORTED");
@@ -119,12 +124,13 @@ fn ct_ext_87_hello_dispatch_and_shutdown() {
             METHOD_ECHO,
             &vec![0u8; 300 * 1024],
             Duration::from_secs(5),
+            &IDS,
         )
         .unwrap_err();
     assert!(matches!(e, ChannelError::TooLarge(_)), "{e:?}");
     assert_eq!(e.code_name(), "ERR_LIMIT_EXCEEDED");
     let r = s
-        .dispatch(1, METHOD_ECHO, b"still open", Duration::from_secs(5))
+        .dispatch(1, METHOD_ECHO, b"still open", Duration::from_secs(5), &IDS)
         .expect("dispatch after a refused one");
     assert_eq!(r.body, b"still open");
     s.shutdown(Duration::from_secs(5)).expect("clean shutdown");
@@ -166,7 +172,7 @@ fn ct_ext_87_across_a_real_process_boundary() {
     let mut s =
         HostSession::connect(&path, &expectation(&[ECHO]), Timeouts::default()).expect("handshake");
     let r = s
-        .dispatch(0, METHOD_ECHO, b"evidence?", Duration::from_secs(5))
+        .dispatch(0, METHOD_ECHO, b"evidence?", Duration::from_secs(5), &IDS)
         .expect("dispatch");
     assert_eq!(r.body, b"evidence?");
     s.shutdown(Duration::from_secs(5)).expect("shutdown");
@@ -322,17 +328,82 @@ fn ct_ext_87_a_session_broken_after_dispatch_is_effect_unknown() {
     let mut sess =
         HostSession::connect(&path, &expectation(&[ECHO]), Timeouts::default()).expect("handshake");
     let e = sess
-        .dispatch(0, METHOD_ECHO, b"x", Duration::from_secs(2))
+        .dispatch(0, METHOD_ECHO, b"x", Duration::from_secs(2), &IDS)
         .unwrap_err();
     assert!(matches!(e, ChannelError::Interrupted(_)), "{e:?}");
     assert!(e.effect_unknown());
     assert_eq!(e.code_name(), "EXT_PROVIDER_UNAVAILABLE");
     // paired: the next call is refused before anything is sent, so its effect is none
     let e = sess
-        .dispatch(0, METHOD_ECHO, b"y", Duration::from_secs(1))
+        .dispatch(0, METHOD_ECHO, b"y", Duration::from_secs(1), &IDS)
         .unwrap_err();
     assert!(matches!(e, ChannelError::Unavailable(_)), "{e:?}");
     assert!(!e.effect_unknown());
+    p.join().unwrap();
+}
+
+/// (h) SEAM-16 0.22 §3.19.5 "Identity": the `DISPATCH` carries the caller's correlation and trace unchanged (the
+/// provider reads them off the wire, an oracle independent of the host's encoder), and an all-zero correlation is a
+/// caller bug refused before anything is sent: the session stays open and uses no stream or request id for it.
+#[test]
+fn ct_ext_87_dispatch_carries_the_callers_ids_and_refuses_a_zero_correlation() {
+    let path = socket_path();
+    let (tx, rx) = std::sync::mpsc::channel();
+    let p = raw_provider(path.clone(), move |s| {
+        write_frame(s, FrameType::Hello, 0, 0, &hello_bytes(0)).unwrap();
+        let (ack, _) = read_frame(s, frame::HELLO_MAX).unwrap();
+        assert_eq!(ack.frame_type, FrameType::HelloAck);
+        let (h, body) = read_frame(s, frame::DEFAULT_MAX_BODY).unwrap();
+        assert_eq!(
+            h.frame_type,
+            FrameType::Dispatch,
+            "harness: the request arrived"
+        );
+        let d = Dispatch::decode(body.as_slice()).unwrap();
+        let reply = DispatchResult {
+            status: String::new(),
+            body_total: d.body.len() as u64,
+            body: d.body.clone(),
+            extensions: Default::default(),
+        }
+        .encode_to_vec();
+        write_frame(s, FrameType::DispatchResult, 0, h.stream_id, &reply).unwrap();
+        tx.send((h.stream_id, d.request_id, d.correlation, d.trace))
+            .unwrap();
+    });
+    let mut sess =
+        HostSession::connect(&path, &expectation(&[ECHO]), Timeouts::default()).expect("handshake");
+    // DENY: an all-zero correlation names no reconcile identity; refused with effect none, nothing sent
+    let zero = DispatchIds {
+        correlation: [0; 16],
+        trace: [0; 32],
+    };
+    let e = sess
+        .dispatch(0, METHOD_ECHO, b"zero", Duration::from_secs(5), &zero)
+        .unwrap_err();
+    assert!(matches!(e, ChannelError::InvalidRequest(_)), "{e:?}");
+    assert!(!e.effect_unknown());
+    assert_eq!(e.code_name(), "ERR_INTERNAL");
+    // PRESERVE: the same session then carries distinct ids, byte for byte
+    let mut trace = [0u8; 32];
+    for (i, b) in trace.iter_mut().enumerate() {
+        *b = u8::try_from(i + 1).unwrap();
+    }
+    let ids = DispatchIds {
+        correlation: [0x5A; 16],
+        trace,
+    };
+    let r = sess
+        .dispatch(0, METHOD_ECHO, b"ids", Duration::from_secs(5), &ids)
+        .expect("the session survived the refused call");
+    assert_eq!(r.status, "");
+    assert_eq!(r.body, b"ids");
+    let (stream_id, request_id, correlation, seen_trace) =
+        rx.recv_timeout(Duration::from_secs(5)).unwrap();
+    // the refused call used no id: this is the session's first stream and first request
+    assert_eq!((stream_id, request_id), (1, 1));
+    assert_eq!(correlation, ids.correlation.to_vec());
+    assert_eq!(seen_trace, ids.trace.to_vec());
     p.join().unwrap();
 }
 
@@ -398,12 +469,12 @@ fn ct_ext_87_a_wrong_peer_account_and_a_missed_deadline() {
         HostSession::connect(&path, &expect, Timeouts::default()).expect("the right account");
     // a dispatch that outlives its deadline is DeadlineExceeded, and the session is closed after it
     let e = s
-        .dispatch(0, METHOD_SLEEP, b"slow", Duration::from_millis(200))
+        .dispatch(0, METHOD_SLEEP, b"slow", Duration::from_millis(200), &IDS)
         .unwrap_err();
     assert_eq!(e, ChannelError::DeadlineExceeded);
     assert!(e.effect_unknown(), "the provider may have acted");
     assert!(matches!(
-        s.dispatch(0, METHOD_ECHO, b"after", Duration::from_secs(1)),
+        s.dispatch(0, METHOD_ECHO, b"after", Duration::from_secs(1), &IDS),
         Err(ChannelError::Unavailable(_))
     ));
     drop(s);
