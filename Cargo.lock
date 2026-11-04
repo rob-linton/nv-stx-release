@@ -2744,6 +2744,7 @@ dependencies = [
 name = "nv-stx-telemetry"
 version = "0.1.0"
 dependencies = [
+ "prost 0.14.4",
  "serde_json",
 ]
 

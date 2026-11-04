@@ -1,0 +1,563 @@
+//! CT-TEL-60: `nvstx.audit.v1` golden vectors and the kind registry (SEAM-18 §3.5-§3.6, 0.10; INV-TEL-54).
+//!
+//! The vectors in `schemas/telemetry/fixtures/audit/audit-event.v1.vectors.txt` come from the independent reference
+//! `tools/fixture-ref/telemetry/audit_ref.py`, which reads `schemas/telemetry/audit-event.v1.proto` itself and shares
+//! no code with this crate (M0 rule F24). Each golden must decode here to exactly the reference's flattened fields,
+//! keep its exact bytes, render its kind as the reference does, and re-encode byte for byte (or, for a vector carrying
+//! a member this build does not define, never re-encode to the same bytes: §3.5 forbids re-encoding a decoded event).
+//! Each refusal must be refused with the reference's reason, and its paired golden must be accepted.
+#![allow(
+    clippy::unwrap_used,
+    clippy::expect_used,
+    clippy::panic,
+    clippy::indexing_slicing,
+    clippy::arithmetic_side_effects
+)] // an integration-test file; SEAM-01 §3.11 allows these in tests
+
+use std::collections::BTreeMap;
+use std::fmt::Write as _;
+use std::fs;
+use std::path::PathBuf;
+
+use nv_stx_telemetry::audit::kinds::{self, KindName};
+use nv_stx_telemetry::audit::proto::{
+    self, AuditEvent, actor::Actor, audit_details::Details, audit_outcome::Outcome,
+    audit_source::Source, mode_stamp::Mode,
+};
+use nv_stx_telemetry::audit::{decode, encode};
+
+struct Case {
+    bytes: Vec<u8>,
+    expect: Vec<String>,
+}
+
+fn vectors() -> BTreeMap<String, Case> {
+    let path = PathBuf::from(env!("CARGO_MANIFEST_DIR"))
+        .join("../../schemas/telemetry/fixtures/audit/audit-event.v1.vectors.txt");
+    let text = fs::read_to_string(path).unwrap();
+    let mut out = BTreeMap::new();
+    let mut cur: Option<String> = None;
+    for line in text.lines() {
+        if line.starts_with('#') || line.trim().is_empty() {
+            continue;
+        }
+        if let Some(name) = line.strip_prefix("== ") {
+            cur = Some(name.to_owned());
+            out.insert(
+                name.to_owned(),
+                Case {
+                    bytes: vec![],
+                    expect: vec![],
+                },
+            );
+            continue;
+        }
+        let case = out.get_mut(cur.as_ref().unwrap()).unwrap();
+        if let Some(hex) = line.strip_prefix("hex: ") {
+            for tok in hex.split_whitespace() {
+                if let Some((h, n)) = tok.split_once('*') {
+                    let byte = u8::from_str_radix(h, 16).unwrap();
+                    case.bytes
+                        .extend(std::iter::repeat_n(byte, n.parse::<usize>().unwrap()));
+                } else {
+                    for i in (0..tok.len()).step_by(2) {
+                        case.bytes
+                            .push(u8::from_str_radix(&tok[i..i + 2], 16).unwrap());
+                    }
+                }
+            }
+        } else {
+            case.expect.push(line.to_owned());
+        }
+    }
+    assert!(
+        out.len() >= 40,
+        "the vectors file holds {} cases",
+        out.len()
+    );
+    out
+}
+
+fn hex(b: &[u8]) -> String {
+    b.iter().fold(String::new(), |mut s, x| {
+        let _ = write!(s, "{x:02x}");
+        s
+    })
+}
+
+/// The reference's flattened form (its docstring): implicit-presence scalars only when not default, `optional` ones
+/// when present, a present message as `path={}` then its fields, oneof members named by the member.
+#[derive(Default)]
+struct Flat(Vec<String>);
+
+impl Flat {
+    fn u(&mut self, p: &str, v: u64) {
+        if v != 0 {
+            self.0.push(format!("{p}={v}"));
+        }
+    }
+    fn i(&mut self, p: &str, v: i64) {
+        if v != 0 {
+            self.0.push(format!("{p}={v}"));
+        }
+    }
+    fn e(&mut self, p: &str, v: i32) {
+        if v != 0 {
+            self.0.push(format!("{p}={v}"));
+        }
+    }
+    fn s(&mut self, p: &str, v: &str) {
+        if !v.is_empty() {
+            self.0.push(format!("{p}={v}"));
+        }
+    }
+    fn b(&mut self, p: &str, v: &[u8]) {
+        if !v.is_empty() {
+            self.0.push(format!("{p}={}", hex(v)));
+        }
+    }
+    fn t(&mut self, p: &str, v: bool) {
+        if v {
+            self.0.push(format!("{p}=true"));
+        }
+    }
+    fn m(&mut self, p: &str) -> String {
+        self.0.push(format!("{p}={{}}"));
+        format!("{p}.")
+    }
+
+    fn scope(&mut self, p: &str, s: &proto::TelemetryScope) {
+        let p = self.m(p);
+        self.e(&format!("{p}kind"), s.kind);
+        self.b(&format!("{p}node_id"), &s.node_id);
+        self.b(&format!("{p}tenant_id"), &s.tenant_id);
+        self.b(&format!("{p}namespace_id"), &s.namespace_id);
+    }
+
+    fn live(&mut self, p: &str, l: &proto::LiveSource) {
+        let p = self.m(p);
+        self.b(&format!("{p}node_id"), &l.node_id);
+        self.s(&format!("{p}service"), &l.service);
+        self.u(&format!("{p}boot_epoch"), l.boot_epoch);
+    }
+
+    fn common(&mut self, p: &str, c: &proto::MgtCommon) {
+        let p = self.m(p);
+        self.e(&format!("{p}origin"), c.origin);
+        self.s(&format!("{p}operation_name"), &c.operation_name);
+        self.u(
+            &format!("{p}route_registry_version"),
+            u64::from(c.route_registry_version),
+        );
+        self.t(&format!("{p}accepted_async"), c.accepted_async);
+    }
+
+    fn event(ev: &AuditEvent) -> Vec<String> {
+        let mut f = Flat::default();
+        f.u("schema_version", u64::from(ev.schema_version));
+        f.b("event_id", &ev.event_id);
+        f.u("kind_code", u64::from(ev.kind_code));
+        if let Some(s) = &ev.stream {
+            f.m("stream");
+            if let Some(sc) = &s.scope {
+                f.scope("stream.scope", sc);
+            }
+            f.e("stream.stream_kind", s.stream_kind);
+            f.b("stream.partition", &s.partition);
+        }
+        f.i("occurred_unix_ns", ev.occurred_unix_ns);
+        if let Some(c) = &ev.clock {
+            f.m("clock");
+            f.e("clock.state", c.state);
+            if let Some(u) = c.uncertainty_ns {
+                f.0.push(format!("clock.uncertainty_ns={u}"));
+            }
+            f.u("clock.policy_generation", c.policy_generation);
+        }
+        if let Some(s) = &ev.source {
+            f.m("source");
+            match &s.source {
+                Some(Source::Live(l)) => f.live("source.live", l),
+                Some(Source::Reconciled(r)) => {
+                    f.m("source.reconciled");
+                    f.e("source.reconciled.original_source", r.original_source);
+                    f.i("source.reconciled.original_unix_ns", r.original_unix_ns);
+                    if let Some(i) = &r.importer {
+                        f.live("source.reconciled.importer", i);
+                    }
+                }
+                None => {}
+            }
+        }
+        if let Some(a) = &ev.actor {
+            f.m("actor");
+            match &a.actor {
+                Some(Actor::Principal(x)) => {
+                    let p = f.m("actor.principal");
+                    f.b(&format!("{p}principal_id"), &x.principal_id);
+                    f.s(&format!("{p}realm"), &x.realm);
+                    f.b(&format!("{p}session_id"), &x.session_id);
+                    f.s(&format!("{p}issuer"), &x.issuer);
+                    f.s(&format!("{p}authn_method"), &x.authn_method);
+                    f.s(&format!("{p}assurance"), &x.assurance);
+                }
+                Some(Actor::NodeRoot(x)) => {
+                    let p = f.m("actor.node_root");
+                    f.u(&format!("{p}uid"), u64::from(x.uid));
+                    f.u(&format!("{p}gid"), u64::from(x.gid));
+                    f.u(&format!("{p}pid"), u64::from(x.pid));
+                    f.u(&format!("{p}loginuid"), u64::from(x.loginuid));
+                    if let Some(s) = &x.sudo_user {
+                        f.0.push(format!("{p}sudo_user={s}"));
+                    }
+                }
+                Some(Actor::LocalPeer(x)) => {
+                    let p = f.m("actor.local_peer");
+                    f.u(&format!("{p}uid"), u64::from(x.uid));
+                    f.u(&format!("{p}gid"), u64::from(x.gid));
+                    f.u(&format!("{p}pid"), u64::from(x.pid));
+                    f.u(&format!("{p}loginuid"), u64::from(x.loginuid));
+                }
+                Some(Actor::System(x)) => {
+                    f.m("actor.system");
+                    f.s("actor.system.service", &x.service);
+                }
+                Some(Actor::Anonymous(_)) => {
+                    f.m("actor.anonymous");
+                }
+                None => {}
+            }
+        }
+        if let Some(t) = &ev.target {
+            f.m("target");
+            if let Some(sc) = &t.scope {
+                f.scope("target.scope", sc);
+            }
+            f.s("target.resource_kind", &t.resource_kind);
+            f.b("target.resource_id", &t.resource_id);
+        }
+        f.u("action", u64::from(ev.action));
+        if let Some(o) = &ev.outcome {
+            f.m("outcome");
+            match &o.outcome {
+                Some(Outcome::Succeeded(_)) => {
+                    f.m("outcome.succeeded");
+                }
+                Some(Outcome::Denied(d)) => {
+                    f.m("outcome.denied");
+                    f.s("outcome.denied.reason", &d.reason);
+                }
+                Some(Outcome::Failed(x)) => {
+                    f.m("outcome.failed");
+                    f.s("outcome.failed.error_code", &x.error_code);
+                }
+                Some(Outcome::Ambiguous(_)) => {
+                    f.m("outcome.ambiguous");
+                }
+                Some(Outcome::Interrupted(_)) => {
+                    f.m("outcome.interrupted");
+                }
+                None => {}
+            }
+        }
+        f.b("request_id", &ev.request_id);
+        f.b("trace_id", &ev.trace_id);
+        f.b("operation_id", &ev.operation_id);
+        f.b("idempotency_digest", &ev.idempotency_digest);
+        if let Some(r) = &ev.revisions {
+            f.m("revisions");
+            f.u("revisions.old_revision", r.old_revision);
+            f.u("revisions.new_revision", r.new_revision);
+        }
+        if let Some(d) = &ev.diff {
+            f.m("diff");
+            f.s("diff.redacted_json", &d.redacted_json);
+        }
+        if let Some(p) = &ev.effective_permissions {
+            f.m("effective_permissions");
+            f.s("effective_permissions.action", &p.action);
+            f.u(
+                "effective_permissions.policy_generation",
+                p.policy_generation,
+            );
+            f.s("effective_permissions.decision", &p.decision);
+        }
+        f.e("claim_class", ev.claim_class);
+        if let Some(x) = &ev.extension {
+            f.m("extension");
+            f.b("extension.package_digest", &x.package_digest);
+            f.b("extension.provider_digest", &x.provider_digest);
+            f.u("extension.binding_generation", x.binding_generation);
+            f.u("extension.pipeline_generation", x.pipeline_generation);
+            f.s("extension.hook", &x.hook);
+            f.b("extension.lease_or_job_id", &x.lease_or_job_id);
+        }
+        if let Some(m) = &ev.mode {
+            f.m("mode");
+            match &m.mode {
+                Some(Mode::Production(_)) => {
+                    f.m("mode.production");
+                }
+                Some(Mode::Development(d)) => {
+                    f.m("mode.development");
+                    f.u("mode.development.epoch", d.epoch);
+                    f.e("mode.development.signature_policy", d.signature_policy);
+                }
+                None => {}
+            }
+        }
+        f.s("reason", &ev.reason);
+        if let Some(d) = &ev.details {
+            f.m("details");
+            match &d.details {
+                Some(Details::MgtClaimRenewed(x)) => {
+                    let p = f.m("details.mgt_claim_renewed");
+                    if let Some(c) = &x.common {
+                        f.common(&format!("{p}common"), c);
+                    }
+                    f.b(&format!("{p}claim_id"), &x.claim_id);
+                    f.u(&format!("{p}secret_generation"), x.secret_generation);
+                }
+                Some(Details::MgtLocalOnlyRefused(x)) => {
+                    let p = f.m("details.mgt_local_only_refused");
+                    if let Some(c) = &x.common {
+                        f.common(&format!("{p}common"), c);
+                    }
+                    f.s(&format!("{p}route"), &x.route);
+                    f.e(&format!("{p}transport"), x.transport);
+                    f.u(&format!("{p}suppressed"), u64::from(x.suppressed));
+                }
+                Some(Details::TelAuditReserveTierChanged(x)) => {
+                    let p = f.m("details.tel_audit_reserve_tier_changed");
+                    f.e(&format!("{p}from_tier"), x.from_tier);
+                    f.e(&format!("{p}to_tier"), x.to_tier);
+                    f.e(&format!("{p}reserve"), x.reserve);
+                }
+                None => {}
+            }
+        }
+        f.u("origin_flags", u64::from(ev.origin_flags));
+        f.0
+    }
+}
+
+fn is_refusal(c: &Case) -> bool {
+    c.expect[0].starts_with("reject=")
+}
+
+/// CT-TEL-60 PRESERVE: every golden decodes to the reference's fields, keeps its bytes, renders its kind and
+/// re-encodes byte for byte (a lossy one never re-encodes to the same bytes).
+#[test]
+fn ct_tel_60_goldens_decode_and_reencode() {
+    let mut n = 0;
+    for (name, c) in vectors().iter().filter(|(_, c)| !is_refusal(c)) {
+        let d = decode(&c.bytes).unwrap_or_else(|e| panic!("{name}: refused: {}", e.reason()));
+        assert_eq!(d.bytes(), c.bytes.as_slice(), "{name}: exact bytes kept");
+        assert_eq!(c.expect[0], format!("kind={}", d.kind()), "{name}");
+        assert_eq!(
+            Flat::event(d.event()),
+            c.expect[2..],
+            "{name}: decoded fields"
+        );
+        let again = encode(d.event());
+        match c.expect[1].as_str() {
+            "reencode=identical" => assert_eq!(again.as_deref(), Ok(c.bytes.as_slice()), "{name}"),
+            "reencode=lossy" => {
+                assert_ne!(again.as_deref(), Ok(c.bytes.as_slice()), "{name}")
+            }
+            other => panic!("{name}: {other}"),
+        }
+        n += 1;
+    }
+    assert!(n >= 14, "{n} goldens");
+}
+
+/// CT-TEL-60 DENY: every refusal vector is refused with the reference's reason, and its paired golden is accepted.
+#[test]
+fn ct_tel_60_refusals_refused_with_paired_golden() {
+    let v = vectors();
+    let mut n = 0;
+    for (name, c) in v.iter().filter(|(_, c)| is_refusal(c)) {
+        let want = c.expect[0].strip_prefix("reject=").unwrap();
+        let pair = c.expect[1].strip_prefix("pair=").unwrap();
+        match decode(&c.bytes) {
+            Ok(_) => panic!("{name}: accepted, expected {want}"),
+            Err(e) => assert_eq!(e.reason(), want, "{name}"),
+        }
+        let p = &v[pair];
+        assert!(!is_refusal(p), "{name}: pair {pair} is a refusal");
+        assert!(decode(&p.bytes).is_ok(), "{name}: pair {pair} refused");
+        n += 1;
+    }
+    assert!(n >= 41, "{n} refusals");
+}
+
+/// DENY/PRESERVE (redacting Debug): a decoded golden's `Debug` names its kind and length and carries none of the
+/// event's bytes and no string value the reference decoded from it (routes, reasons, realms, operation names, ...).
+#[test]
+fn decoded_debug_carries_no_golden_value() {
+    let mut checked = 0;
+    for (name, c) in vectors().iter().filter(|(_, c)| !is_refusal(c)) {
+        let d = decode(&c.bytes).unwrap();
+        let text = format!("{d:?}");
+        assert!(text.contains(&d.kind().to_string()), "{name}: {text}");
+        assert!(
+            text.contains(&format!("len: {}", c.bytes.len())),
+            "{name}: {text}"
+        );
+        let prefix = format!("{:?}", &c.bytes[..4]);
+        assert!(
+            !text.contains(prefix.trim_end_matches(']')),
+            "{name}: bytes in {text}"
+        );
+        for line in &c.expect[2..] {
+            let (path, value) = line.split_once('=').unwrap();
+            let numeric = value.bytes().all(|b| b.is_ascii_digit() || b == b'-');
+            if value.len() < 3 || numeric || value == "{}" || value == "true" {
+                continue;
+            }
+            assert!(
+                !text.contains(value),
+                "{name}: {path} value in Debug: {text}"
+            );
+            checked += 1;
+        }
+    }
+    assert!(checked >= 100, "{checked} values checked");
+}
+
+/// CT-TEL-60: the goldens cover every registered kind, every outcome, both modes and every actor form.
+#[test]
+fn ct_tel_60_vectors_cover_the_contract() {
+    let v = vectors();
+    let goldens: Vec<AuditEvent> = v
+        .values()
+        .filter(|c| !is_refusal(c))
+        .map(|c| decode(&c.bytes).unwrap().event().clone())
+        .collect();
+    for k in kinds::KINDS {
+        let of_kind: Vec<&AuditEvent> = goldens.iter().filter(|e| e.kind_code == k.code).collect();
+        assert!(!of_kind.is_empty(), "no golden for {}", k.name);
+        if k.details_in_envelope() {
+            assert!(
+                of_kind
+                    .iter()
+                    .any(|e| e.details.as_ref().is_some_and(|d| d.details.is_some())),
+                "no golden decodes {}'s details member",
+                k.name
+            );
+        }
+    }
+    let outcome = |e: &AuditEvent| match e.outcome.as_ref().and_then(|o| o.outcome.as_ref()) {
+        Some(Outcome::Succeeded(_)) => 1,
+        Some(Outcome::Denied(_)) => 2,
+        Some(Outcome::Failed(_)) => 3,
+        Some(Outcome::Ambiguous(_)) => 4,
+        Some(Outcome::Interrupted(_)) => 5,
+        None => 0,
+    };
+    let actor = |e: &AuditEvent| match e.actor.as_ref().and_then(|a| a.actor.as_ref()) {
+        Some(Actor::Principal(_)) => 1,
+        Some(Actor::NodeRoot(_)) => 2,
+        Some(Actor::LocalPeer(_)) => 3,
+        Some(Actor::System(_)) => 4,
+        Some(Actor::Anonymous(_)) => 5,
+        None => 0,
+    };
+    let mode = |e: &AuditEvent| match e.mode.as_ref().and_then(|m| m.mode.as_ref()) {
+        Some(Mode::Production(_)) => 1,
+        Some(Mode::Development(_)) => 2,
+        None => 0,
+    };
+    for want in 1..=5 {
+        assert!(goldens.iter().any(|e| outcome(e) == want), "outcome {want}");
+        assert!(goldens.iter().any(|e| actor(e) == want), "actor {want}");
+    }
+    for want in 1..=2 {
+        assert!(goldens.iter().any(|e| mode(e) == want), "mode {want}");
+    }
+    // The two `s3.access.denied` shapes of §3.5 (Field 10, No principal, Owners) are named goldens, so dropping one
+    // from the file fails here, not only in the lane's `audit_ref.py --check` (0.10 R5).
+    let s3_denied = |name: &str| -> AuditEvent {
+        let c = v.get(name).unwrap_or_else(|| panic!("no golden {name}"));
+        let e = decode(&c.bytes).unwrap().event().clone();
+        assert_eq!(e.kind_code, 0x0001_0002, "{name}: s3.access.denied");
+        assert_eq!(actor(&e), 5, "{name}: anonymous actor");
+        let target = e.target.clone().unwrap();
+        assert!(
+            target.resource_kind.is_empty() && target.resource_id.is_empty(),
+            "{name}: no resource"
+        );
+        e
+    };
+    let reason = |e: &AuditEvent| match e.outcome.as_ref().and_then(|o| o.outcome.as_ref()) {
+        Some(Outcome::Denied(d)) => d.reason.clone(),
+        _ => String::new(),
+    };
+    let scope_kind = |e: &AuditEvent| {
+        e.target
+            .as_ref()
+            .and_then(|t| t.scope.as_ref())
+            .map(|s| s.kind)
+    };
+    let pre = s3_denied("s3-access-denied-pre-parse");
+    assert_eq!(pre.action, 0, "pre-parse: action 0");
+    assert_eq!(scope_kind(&pre), Some(1), "pre-parse: system scope");
+    let unknown = s3_denied("s3-access-denied-unknown-key");
+    assert_ne!(unknown.action, 0, "unknown key: the operation's code");
+    assert_eq!(
+        scope_kind(&unknown),
+        Some(4),
+        "unknown key: the endpoint's namespace"
+    );
+    assert_eq!(reason(&unknown), "AUZ_CREDENTIAL_UNKNOWN");
+    // the stream is the endpoint's namespace stream, the same scope as the target (§3.5 No principal, R6)
+    let stream = unknown.stream.clone().unwrap();
+    assert_eq!(
+        stream.scope,
+        unknown.target.as_ref().and_then(|t| t.scope.clone()),
+        "unknown key: stream scope = target scope"
+    );
+    assert_eq!(
+        stream.stream_kind,
+        proto::StreamKind::S1 as i32,
+        "unknown key: the lb's S1 spool"
+    );
+    // a request-bound event: the RequestId's 16 bytes, which are also the root trace ID (INV-TEL-45)
+    assert_eq!(unknown.request_id.len(), 16, "unknown key: request_id");
+    assert_eq!(
+        unknown.trace_id, unknown.request_id,
+        "unknown key: trace_id"
+    );
+}
+
+/// CT-TEL-60: the generated registry keeps §3.6's rules at run time, and an unknown code renders `unknown(<code>)`.
+#[test]
+fn ct_tel_60_registry_rows_and_unknown_rendering() {
+    for k in kinds::KINDS {
+        let dom = u16::try_from(k.code >> 16).unwrap();
+        let prefixes = kinds::DOMAINS
+            .iter()
+            .find(|(d, _)| *d == dom)
+            .map(|(_, p)| *p)
+            .unwrap_or_else(|| panic!("{}: no domain", k.name));
+        assert!(
+            prefixes.contains(&k.name.split('.').next().unwrap()),
+            "{}",
+            k.name
+        );
+        assert_ne!(k.code & 0xFFFF, 0, "{}", k.name);
+        assert_eq!(kinds::lookup(k.code), Some(k));
+        assert_eq!(KindName(k.code).to_string(), k.name);
+    }
+    assert_eq!(
+        KindName(0x000F_0001).to_string(),
+        "unknown(0x000f0001)",
+        "never a guessed name"
+    );
+    assert!(
+        kinds::RESERVED
+            .iter()
+            .all(|(c, _)| kinds::lookup(*c).is_none())
+    );
+}

@@ -1,0 +1,18 @@
+//! Audit (SEAM-18 §3.5-§3.6, 0.10): the `nvstx.audit.v1` envelope and the event-kind registry.
+//!
+//! - [`proto`]: the protobuf mirror of `schemas/telemetry/audit-event.v1.proto`.
+//! - [`kinds`]: the registry generated from `schemas/telemetry/audit-kinds.v1.toml`; [`kinds::KindName`] renders a
+//!   code as its name or `unknown(<code>)`.
+//! - [`encode`] and [`decode`]: the codec. A decoded event keeps its exact bytes ([`DecodedAuditEvent::bytes`]),
+//!   which are what is stored, sealed and exported; a decoded event is never re-encoded.
+//!
+//! Batches, sealing, admission (`AuditAdmission`) and reserve tiers are later slices (§3.7-§3.9).
+
+pub mod kinds;
+pub mod proto;
+
+mod envelope;
+pub use envelope::{
+    AuditCodecError, DecodedAuditEvent, MAX_DETAILS_BYTES, MAX_DIFF_BYTES, MAX_EVENT_BYTES,
+    MAX_PERMISSIONS_BYTES, MAX_REASON_BYTES, SCHEMA_VERSION, decode, encode,
+};
