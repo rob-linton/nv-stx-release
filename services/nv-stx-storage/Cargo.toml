@@ -84,8 +84,13 @@ nv-stx-testkit = { workspace = true }
 serde_json = { workspace = true }
 # D9-1b: the in-process initiator and the bed fixtures of tests/storage_acceptor.rs (and the bed configs of
 # tests/storage_start.rs and tests/ct_ffi_11_artifact.rs): `bed-test-pki` is SEAM-13 0.23's scratch CA, test tooling
-# that only dev-dependencies enable (SEAM-13 §3.15a)
+# that only dev-dependencies enable (SEAM-13 §3.15a); since SEAM-01 0.49 sealed to this dev edge by layers.toml
+# [mint.dev-only], and `BedCa::new` is named only in tests/ (INV-WS-40)
 nv-stx-identity = { workspace = true, features = ["bed-files", "bed-test-pki"] }
+# D36 D9-1: the exec admission tests mint the lb's context (`AuthenticatedNamespaceAuthority::for_test`) and build the
+# session peer (`AuthenticatedPeer::for_test`); SEAM-01 layers.toml [mint.dev-only] "nv-stx-kernel/test-doubles" grants
+# this crate's dev edge only (INV-WS-40), and `xtask dist` refuses the feature in every artifact (INV-WS-15)
+nv-stx-kernel = { workspace = true, features = ["test-doubles"] }
 
 [lints]
 workspace = true

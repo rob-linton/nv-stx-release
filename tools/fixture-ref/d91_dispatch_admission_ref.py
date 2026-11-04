@@ -1,0 +1,158 @@
+#!/usr/bin/env python3
+"""Independent reference for D36 D9-1 (Dispatch admission in nv-stx-storage): the scoped-capability tokens the storage
+admission tests present. nv-stx-storage cannot mint (SEAM-01 [mint] "*/mint" = kernel; SEAM-02 `CapabilityBinding::new`
+is kernel-only), so its tests take their tokens from this file, written from the seam text (SEAM-14 §3.15 token and
+device context digest; SEAM-02 §3.13 `CapabilityBinding`, §3.16 / §3.16a DM-CBE) with its own big-endian writer and
+Python's hashlib/hmac, not from the Rust code.
+
+Token = DM-CBE(CapHeader, 0x1401 v1) || DM-CBE(CapBody, 0x1402 v1) || HMAC-SHA256(key, "NXCAP1" || header || body).
+The session key below is a PUBLISHED TEST VECTOR ONLY (the same one CT-AUZ-62's reference uses).
+
+The fixture (the Rust test in services/nv-stx-storage/src/exec/tests.rs builds its claims and live authority from the
+same values):
+  tenant 01, namespaces A = 02 and B = 03, bucket 14 in both, key "k", internal generation 30 (gen2: 31);
+  range [0, 1024) (range-wide: [0, 2048)); operation 21 (op-other: 22; PUT stage: 20);
+  worker = ServiceInstanceRef(node 05, Storage = 3) (worker-other: node 06); provider profile 3; no binding;
+  policy 4 (policy-other: 5); no fence; capability_id 63 (cap2: 64); issuer InstanceRef(29, gen 1);
+  holder InstanceRef(28, gen 3) with device_context_digest(node 05, device admission 06, spki_sha256 07*32);
+  session_key_id 77, issued_at_ms 0, ttl_ms 30000; principal 08 (principal-other: 09); guard digest 11*16;
+  holder admission AdmissionRef(0A, gen 2, ServiceInstanceRef(node 05, Storage)). An ID "nn" is 15 zero bytes then nn.
+
+Lines: <name>=<hex>. Run: python3 -I tools/fixture-ref/d91_dispatch_admission_ref.py [--print | --check]
+"""
+
+import hashlib
+import hmac
+import os
+import struct
+import sys
+
+OUT = os.path.join(os.path.dirname(os.path.abspath(__file__)), "..", "..", "services", "nv-stx-storage", "tests",
+                   "vectors", "dispatch-admission-v1.txt")
+
+
+def u8(v):
+    return struct.pack(">B", v)
+
+
+def u16(v):
+    return struct.pack(">H", v)
+
+
+def u32(v):
+    return struct.pack(">I", v)
+
+
+def u64(v):
+    return struct.pack(">Q", v)
+
+
+def ident(n):
+    return bytes(15) + bytes([n])
+
+
+ROLE_STORAGE = 3                      # SEAM-02 §3.7 ServiceRole::Storage
+KEY_ID = 77
+KEY = bytes([0x5A]) * 32              # published test vector only
+OPS = {"READ": 1 << 0, "STAGE": 1 << 1, "PUBLISH": 1 << 2}
+KIND = {"ObjectRead": 1, "ObjectStage": 2}
+
+TENANT, NS_A, NS_B, BUCKET = ident(0x01), ident(0x02), ident(0x03), ident(0x14)
+OBJECT_KEY = b"k"
+GEN, GEN2 = ident(0x30), ident(0x31)
+OP_GET, OP_OTHER, OP_PUT = 21, 22, 20
+WORKER_NODE, WORKER_OTHER_NODE = ident(0x05), ident(0x06)
+POLICY, POLICY_OTHER = 4, 5
+CAP_ID, CAP_ID2 = ident(0x63), ident(0x64)
+PRINCIPAL, PRINCIPAL_OTHER = ident(0x08), ident(0x09)
+
+
+def device_context_digest(node, device_admission, spki_sha256):
+    # SEAM-14 §3.15 (0.12): SHA-256("nvstx-cap-device-v1" || node_id || device AdmissionId || spki_sha256)[:16]
+    return hashlib.sha256(b"nvstx-cap-device-v1" + node + device_admission + spki_sha256).digest()[:16]
+
+
+DEVICE = device_context_digest(WORKER_NODE, ident(0x06), bytes([7]) * 32)
+
+
+def instance_ref(n, generation):
+    return ident(n) + u64(generation)                            # SEAM-02 InstanceRef: id, then generation (u64)
+
+
+def service_instance_ref(node, role):
+    return node + u16(role)                                      # SEAM-02 ServiceInstanceRef: node, then role (u16)
+
+
+def capability_binding(ns, generation, rng, op, worker_node, policy):
+    out = u16(0x0201) + u16(1)                                   # SEAM-02 0.22 CapabilityBinding v1
+    out += TENANT + ns + BUCKET                                  # BucketScope: tenant, namespace, bucket
+    out += u16(len(OBJECT_KEY)) + OBJECT_KEY                     # ObjectKey: u16 length, raw bytes
+    out += generation                                            # InternalGenerationId
+    out += u64(rng[0]) + u64(rng[1])                             # ByteRange: start, end_exclusive
+    out += u16(op)                                               # OperationCode
+    out += service_instance_ref(worker_node, ROLE_STORAGE)       # worker
+    out += u8(0)                                                 # fence: None
+    out += u64(3)                                                # provider_profile
+    out += u8(0)                                                 # binding: None
+    out += u64(policy)                                           # policy
+    return out
+
+
+def token(kind="ObjectRead", ops=OPS["READ"], ns=NS_A, cap_id=CAP_ID, generation=GEN, rng=(0, 1024), op=OP_GET,
+          worker_node=WORKER_NODE, policy=POLICY, principal=PRINCIPAL):
+    header = u16(0x1401) + u16(1)
+    header += u8(1) + u8(KIND[kind]) + u16(0)                    # version, kind, flags (not renewable)
+    header += cap_id + u8(0)                                     # capability_id, parent: None
+    header += instance_ref(0x29, 1)                              # issuer (the lb kernel)
+    header += instance_ref(0x28, 3) + DEVICE                     # holder: instance, device context digest
+    header += u32(KEY_ID) + u64(0) + u32(30000)                  # session_key_id, issued_at_ms, ttl_ms
+    body = u16(0x1402) + u16(1)
+    body += capability_binding(ns, generation, rng, op, worker_node, policy)
+    body += principal                                            # principal
+    body += bytes([0x11]) * 16                                   # guard digest
+    body += ident(0x0A) + u64(2) + service_instance_ref(WORKER_NODE, ROLE_STORAGE)   # holder AdmissionRef
+    body += u32(ops)
+    body += u8(0)                                                # io: None
+    body += u32(0)                                               # ExtensionContext: no entries
+    tag = hmac.new(KEY, b"NXCAP1" + header + body, hashlib.sha256).digest()
+    return header + body + tag
+
+
+def render():
+    lines = [
+        "# D36 D9-1 dispatch admission vectors, written by tools/fixture-ref/d91_dispatch_admission_ref.py "
+        "(independent of the code).",
+        "device-context-digest=" + DEVICE.hex(),
+        "token-get-a=" + token().hex(),
+        "token-get-b=" + token(ns=NS_B).hex(),
+        "token-put-stage-a=" + token(kind="ObjectStage", ops=OPS["STAGE"] | OPS["PUBLISH"], op=OP_PUT).hex(),
+        "token-get-a-cap2=" + token(cap_id=CAP_ID2).hex(),
+        "token-get-a-gen2=" + token(generation=GEN2).hex(),
+        "token-get-a-worker-other=" + token(worker_node=WORKER_OTHER_NODE).hex(),
+        "token-get-a-principal-other=" + token(principal=PRINCIPAL_OTHER).hex(),
+        "token-get-a-range-wide=" + token(rng=(0, 2048)).hex(),
+        "token-get-a-op-other=" + token(op=OP_OTHER).hex(),
+        "token-get-a-policy-other=" + token(policy=POLICY_OTHER).hex(),
+    ]
+    return "\n".join(lines) + "\n"
+
+
+def main(argv):
+    if len(argv) != 2 or argv[1] not in ("--print", "--check"):
+        print("usage: d91_dispatch_admission_ref.py --print | --check", file=sys.stderr)
+        return 2
+    text = render()
+    if argv[1] == "--print":
+        sys.stdout.write(text)
+        return 0
+    with open(OUT, encoding="utf-8") as f:
+        have = f.read()
+    if have != text:
+        print(f"MISMATCH: {OUT} differs from the reference", file=sys.stderr)
+        return 1
+    print(f"ok: {OUT} reproduced ({text.count('=')} vectors)")
+    return 0
+
+
+if __name__ == "__main__":
+    sys.exit(main(sys.argv))
