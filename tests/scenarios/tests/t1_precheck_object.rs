@@ -1,9 +1,15 @@
 //! The T1-37 precheck row `nvstx-local-object` (operator directive, 3 November 2026: no performance test unless an
-//! object is really written to disk and read back through lb -> storage) and its two helpers, `s3obj.py` and
-//! `local_meta.py`, in tests/benchmarks/d36-raw-s3/t1/bed/. Lane nv-stx2.
+//! object is really written to disk and read back through lb -> storage), the shared object-check oracles and CLI
+//! `objcheck.py`, and the helpers `s3obj.py` and `local_meta.py`, in tests/benchmarks/d36-raw-s3/t1/bed/. Lane nv-stx2.
+//! Scratch lives under CARGO_TARGET_TMPDIR (disk-backed, asserted not tmpfs: the write_bytes oracle needs block-layer
+//! accounting); each arm's runtime directory stays in a short $TMPDIR (sun_path).
 //! - **PRESERVE:**
 //!   - a storage stub that writes the body into a pool segment file (holding the pool LOCK and the segment open) and
-//!     serves it after a restart, behind an lb stub that forwards over `rpc.sock`: green;
+//!     serves it after a restart, behind an lb stub that forwards over `rpc.sock`: green, storage's write_bytes over
+//!     the PUT at least the object and the lb's below it;
+//!   - the same with the segment closed after the write, and with no pool LOCK at all (D9-1a/D9-1b before D9-2);
+//!   - objcheck's MinIO oracle on fixture trees in the placements the real MinIO wrote (B6), and its CLI against the
+//!     stub arm;
 //!   - `s3obj.sign` reproduces AWS's published SigV4 test-suite signatures (get-vanilla, post-x-www-form-urlencoded);
 //!   - the local_meta pins equal tikv-pd-METHOD.md's amd64 table;
 //!   - a live listener reads "in use", a free port does not.
@@ -14,7 +20,12 @@
 //!   - the lb answers 503: "not serving (503)";
 //!   - the lb returns other bytes: both digests named;
 //!   - the lb cuts its GET reply short: a red row naming `IncompleteRead`, never a crash of the precheck;
-//!   - the lb writes the pool itself: "the lb holds a pool file open";
+//!   - the lb writes the pool itself: "the lb holds a pool file open"; the same with the file closed: red by
+//!     write_bytes alone;
+//!   - a pool LOCK nobody holds, or another process holds; a storage whose writes another process does (both deltas
+//!     0: "no data for (a)"); a segment moved out of the segment directory at stop (red after the restart); pool
+//!     mounts on tmpfs (a stubbed mountinfo, refused outside T1_TEST);
+//!   - MinIO: a missing, duplicated or stray slice, a wrong `part.1` size, a placement that is not MinIO's;
 //!   - a red `nvstx-local-start`, a missing config block, or `meta = none` without T1_TEST;
 //!   - local_meta's preflight refusing low MemAvailable and a bound port;
 //!   - the `timeout` + PR_SET_PDEATHSIG life killing a server whose Python parent is SIGKILLed.
@@ -26,7 +37,7 @@ use std::path::{Path, PathBuf};
 use std::process::Command;
 
 const STORAGE: &str = r#"#!/usr/bin/env python3
-import fcntl, hashlib, json, os, signal, socket, sys, threading
+import fcntl, hashlib, json, os, signal, socket, subprocess, sys, threading
 a = sys.argv[1:]
 if len(a) != 2 or a[0] != "--config":  # storage's D9-1a CLI: `--config <path>` only
     sys.exit(64)
@@ -35,18 +46,47 @@ rt, mounts = cfg["runtime_dir"], cfg["pools"]  # the pool mounts; storage create
 if not all(os.path.isdir(m) and not os.path.islink(m) for m in mounts):
     sys.exit(78)  # as D9-1a storage: a missing or symlinked mount is a config refusal
 mode = os.environ.get("STUB_STORAGE", "disk")
+HDR = b"NVSTXREC-stub-header"
+# another process that holds a pool LOCK until this stub is gone (lock-other)
+HOLD = ("import fcntl, os, sys, time\np = os.getppid()\nf = open(sys.argv[1], 'a+')\nfcntl.flock(f, fcntl.LOCK_EX)\n"
+        "print('held', flush=True)\nwhile os.getppid() == p:\n    time.sleep(0.2)\n")
+# a live child that does storage's file writes (helper): its write_bytes are never in storage's /proc/<pid>/io
+WRITER = ("import os, sys\nwhile True:\n    l = sys.stdin.buffer.readline()\n    if not l:\n        break\n"
+          "    path, n = l.decode().split()\n    data = sys.stdin.buffer.read(int(n))\n    with open(path, 'wb') as f:\n"
+          "        f.write(data); f.flush(); os.fsync(f.fileno())\n    sys.stdout.write('ok\\n'); sys.stdout.flush()\n")
 def note(line):
     if os.environ.get("STUB_ORDER_LOG"):
         open(os.environ["STUB_ORDER_LOG"], "a").write(line + "\n")
+def early_stop(*_):  # until the full handler below is installed, a SIGTERM is still a recorded stop
+    note("stop nv-stx-storage")
+    os._exit(0)
+signal.signal(signal.SIGTERM, early_stop)
+def crashed(t, v, tb):  # a stub that dies on its own records why: the order log settles the cause
+    note(f"crash nv-stx-storage: {v!r}")
+    sys.__excepthook__(t, v, tb)
+sys.excepthook = crashed
 note("start nv-stx-storage")
-locks, open_segs, mem = [], [], {}
+locks, open_segs, mem, kids = [], [], {}, []
 for m in mounts:
     root = os.path.join(m, "nv-stx")
     os.makedirs(os.path.join(root, "a", "00", "alloc1", "s", "00"), mode=0o700, exist_ok=True)
+    if mode in ("nolock", "helper"):  # no pool LOCK file at all, as D9-1a/D9-1b storage before D9-2
+        continue
     f = open(os.path.join(root, "LOCK"), "a+")
-    fcntl.flock(f, fcntl.LOCK_EX)
+    if mode == "lock-other":
+        k = subprocess.Popen([sys.executable, "-c", HOLD, f.name], stdout=subprocess.PIPE)
+        k.stdout.readline()
+        kids.append(k)
+    elif mode != "lock-unheld":  # lock-unheld: the file exists and nobody holds it
+        fcntl.flock(f, fcntl.LOCK_EX)
     locks.append(f)
+writer = None
+if mode == "helper":
+    writer = subprocess.Popen([sys.executable, "-c", WRITER], stdin=subprocess.PIPE, stdout=subprocess.PIPE)
+    kids.append(writer)
+wlock = threading.Lock()
 seg_dir = os.path.join(mounts[0], "nv-stx", "a", "00", "alloc1", "s", "00")
+moved_dir = os.path.join(mounts[0], "nv-stx", "t")
 os.makedirs(os.path.join(rt, "storage"), exist_ok=True)
 sock_path = os.path.join(rt, "storage", "rpc.sock")
 if os.path.exists(sock_path):
@@ -55,8 +95,17 @@ srv = socket.socket(socket.AF_UNIX, socket.SOCK_STREAM)
 srv.bind(sock_path)
 srv.listen()
 def stop(*_):
-    s = socket.socket(socket.AF_UNIX, socket.SOCK_DGRAM)
-    s.sendto(b"STOPPING=1", os.environ["NOTIFY_SOCKET"])
+    if mode == "moves":  # at stop the segments leave the segment directory; GET still serves them after a restart
+        os.makedirs(moved_dir, exist_ok=True)
+        for n in os.listdir(seg_dir):
+            os.rename(os.path.join(seg_dir, n), os.path.join(moved_dir, n[:-4] + ".tmp"))
+    for k in kids:
+        k.kill()
+        k.wait()
+    try:  # best effort: a stop is recorded whether or not the launcher's notify socket still listens
+        socket.socket(socket.AF_UNIX, socket.SOCK_DGRAM).sendto(b"STOPPING=1", os.environ["NOTIFY_SOCKET"])
+    except OSError as err:
+        note(f"stopping-notify-failed nv-stx-storage: {err!r}")
     note("stop nv-stx-storage")
     os._exit(0)
 signal.signal(signal.SIGTERM, stop)
@@ -75,12 +124,21 @@ def serve(c):
         key, n = line[1], int(line[2])
         body = f.read(n)
         name = hashlib.sha256(key.encode()).hexdigest()[:16]
-        if mode in ("disk", "ephemeral"):
+        if mode in ("disk", "ephemeral", "moves", "close", "nolock", "lock-unheld", "lock-other"):
             seg = open(os.path.join(seg_dir, name + ".seg"), "wb")
-            seg.write(b"NVSTXREC-stub-header" + body)  # a framed record: header, then the payload
+            seg.write(HDR + body)  # a framed record: header, then the payload
             seg.flush()
             os.fsync(seg.fileno())
-            open_segs.append(seg)
+            if mode in ("disk", "ephemeral", "moves"):
+                open_segs.append(seg)
+            else:  # the segment closed after the write: its fd's lifetime is not a contract (nv-stx, 4 November)
+                seg.close()
+        elif mode == "helper":
+            with wlock:
+                writer.stdin.write(b"%s %d\n" % (os.path.join(seg_dir, name + ".seg").encode(), len(HDR + body)))
+                writer.stdin.write(HDR + body)
+                writer.stdin.flush()
+                writer.stdout.readline()
         elif mode == "stray":
             os.makedirs(os.path.join(mounts[0], "nv-stx", "t"), exist_ok=True)
             with open(os.path.join(mounts[0], "nv-stx", "t", name + ".tmp"), "wb") as t:
@@ -92,17 +150,19 @@ def serve(c):
         key = line[1]
         body = None
         name = hashlib.sha256(key.encode()).hexdigest()[:16]
-        if mode == "disk":
-            p = os.path.join(seg_dir, name + ".seg")
-            if os.path.exists(p):
-                body = open(p, "rb").read()[len(b"NVSTXREC-stub-header"):]
+        if mode in ("memory", "ephemeral"):
+            body = mem.get(key)
         elif mode == "stray":
             # persisted, but outside a segment file: it survives the restart, so only the pool scan can catch it
             p = os.path.join(mounts[0], "nv-stx", "t", name + ".tmp")
             if os.path.exists(p):
                 body = open(p, "rb").read()
         else:
-            body = mem.get(key)
+            p = os.path.join(seg_dir, name + ".seg")
+            if mode == "moves" and not os.path.exists(p):
+                p = os.path.join(moved_dir, name + ".tmp")
+            if os.path.exists(p):
+                body = open(p, "rb").read()[len(HDR):]
         if body is None:
             c.sendall(b"NF\n")
         else:
@@ -110,6 +170,7 @@ def serve(c):
     c.close()
 s = socket.socket(socket.AF_UNIX, socket.SOCK_DGRAM)
 s.sendto(b"READY=1", os.environ["NOTIFY_SOCKET"])
+note("ready nv-stx-storage")
 while True:
     c, _ = srv.accept()
     threading.Thread(target=serve, args=(c,), daemon=True).start()
@@ -129,6 +190,14 @@ if os.environ.get("STUB_EXIT", "").startswith("nv-stx-lb:"):  # an lb that stops
 def note(line):
     if os.environ.get("STUB_ORDER_LOG"):
         open(os.environ["STUB_ORDER_LOG"], "a").write(line + "\n")
+def early_stop(*_):  # until the full handler below is installed, a SIGTERM is still a recorded stop
+    note("stop nv-stx-lb")
+    os._exit(0)
+signal.signal(signal.SIGTERM, early_stop)
+def crashed(t, v, tb):  # a stub that dies on its own (a bind failure, say) records why
+    note(f"crash nv-stx-lb: {v!r}")
+    sys.__excepthook__(t, v, tb)
+sys.excepthook = crashed
 note("start nv-stx-lb")
 held = []
 def rpc(msg, body=b""):
@@ -158,15 +227,23 @@ class H(http.server.BaseHTTPRequestHandler):
         parts = self.path.strip("/").split("/", 1)
         if len(parts) == 1:
             return self.reply(200)
-        if mode == "lb-writes":
-            # the lb writes the pool itself: <scratch>/data/a/nv-stx/... from runtime_dir <scratch>/rem/nvstx/run
-            root = os.path.join(os.path.dirname(os.path.dirname(os.path.dirname(rt))), "data", "a",
-                                "nv-stx", "a", "00", "alloc1", "s", "00")
+        if os.environ.get("STUB_LB_LOG_BYTES"):  # the lb writes a log page during the PUT, outside every pool root
+            pools = json.load(open(os.path.join(os.path.dirname(a[1]), "storage-config.json")))["values"]["pools"]
+            with open(os.path.join(os.path.dirname(pools[0]), "lb.log"), "ab") as lf:
+                lf.write(b"x" * int(os.environ["STUB_LB_LOG_BYTES"]))
+        if mode in ("lb-writes", "lb-writes-closed"):
+            # the lb writes the pool itself; the pool mounts from storage's config beside this one (R/nvstx/)
+            pools = json.load(open(os.path.join(os.path.dirname(a[1]), "storage-config.json")))["values"]["pools"]
+            root = os.path.join(pools[0], "nv-stx", "a", "00", "alloc1", "s", "00")
             os.makedirs(root, exist_ok=True)
             f = open(os.path.join(root, "lb.seg"), "wb")
             f.write(body)
             f.flush()
-            held.append(f)
+            if mode == "lb-writes":
+                held.append(f)
+            else:  # closed: no fd left for the fd oracle to see, only the kernel's write accounting
+                os.fsync(f.fileno())
+                f.close()
         code, _ = rpc(b"PUT %s %d\n" % (parts[1].encode(), len(body)), body)
         self.reply(200 if code == b"OK" else 500)
     def do_GET(self):
@@ -189,13 +266,16 @@ ctx = ssl.SSLContext(ssl.PROTOCOL_TLS_SERVER)
 ctx.load_cert_chain(files["s3_cert_chain"], files["s3_key"])
 srv.socket = ctx.wrap_socket(srv.socket, server_side=True)
 def stop(*_):
-    s = socket.socket(socket.AF_UNIX, socket.SOCK_DGRAM)
-    s.sendto(b"STOPPING=1", os.environ["NOTIFY_SOCKET"])
+    try:  # best effort: a stop is recorded whether or not the launcher's notify socket still listens
+        socket.socket(socket.AF_UNIX, socket.SOCK_DGRAM).sendto(b"STOPPING=1", os.environ["NOTIFY_SOCKET"])
+    except OSError as err:
+        note(f"stopping-notify-failed nv-stx-lb: {err!r}")
     note("stop nv-stx-lb")
     os._exit(0)
 signal.signal(signal.SIGTERM, stop)
 s = socket.socket(socket.AF_UNIX, socket.SOCK_DGRAM)
 s.sendto(b"READY=1", os.environ["NOTIFY_SOCKET"])
+note("ready nv-stx-lb")
 srv.serve_forever()
 "#;
 
@@ -226,20 +306,55 @@ fn chmod(p: &Path, mode: &str) {
     );
 }
 
+/// The filesystem type of `p`, from `stat -f` (independent of objcheck's mountinfo reader).
+fn fs_type(p: &Path) -> String {
+    let o = Command::new("stat")
+        .args(["-f", "-c", "%T"])
+        .arg(p)
+        .output()
+        .unwrap();
+    String::from_utf8(o.stdout).unwrap().trim().to_owned()
+}
+
+/// A scratch directory on the target directory's filesystem, the object row's `scratch_parent`: the write_bytes oracle
+/// needs a filesystem that accounts block-layer writes. tmpfs there is a named harness error, never a pass or a skip.
 fn scratch(name: &str) -> PathBuf {
-    let d = std::env::temp_dir().join(format!("t1-obj-{name}-{}", std::process::id()));
+    let base = PathBuf::from(env!("CARGO_TARGET_TMPDIR"));
+    std::fs::create_dir_all(&base).unwrap();
+    let t = fs_type(&base);
+    assert!(
+        t != "tmpfs" && t != "ramfs",
+        "HARNESS: CARGO_TARGET_TMPDIR {} is on {t}: the object row's write_bytes oracle has no data there",
+        base.display()
+    );
+    let d = base.join(format!("t1-obj-{name}-{}", std::process::id()));
     let _ = std::fs::remove_dir_all(&d);
-    std::fs::create_dir_all(d.join("tmp")).unwrap();
+    std::fs::create_dir_all(&d).unwrap();
     d
 }
 
-/// The `nvstx-local-object` row from `t1_bed.py precheck --mode bed`, with the stubs as the arm's binaries.
-fn object_row(d: &Path, extra: Value, env: &[(&str, &str)]) -> (bool, String) {
+/// The short $TMPDIR for a scratch arm's runtime directory (storage's payload socket path must fit sun_path, 107 bytes,
+/// which a target-directory path would not).
+fn short_tmp(d: &Path) -> PathBuf {
+    let name = d.file_name().unwrap().to_string_lossy().into_owned();
+    let t = std::env::temp_dir().join(format!("t1o-{}", name.trim_start_matches("t1-obj-")));
+    std::fs::create_dir_all(&t).unwrap();
+    t
+}
+
+/// The two stubs written into `d`, executable: (lb, storage).
+fn stubs(d: &Path) -> (PathBuf, PathBuf) {
     let (lb, st) = (d.join("nv-stx-lb"), d.join("nv-stx-storage"));
     std::fs::write(&lb, LB).unwrap();
     std::fs::write(&st, STORAGE).unwrap();
     chmod(&lb, "755");
     chmod(&st, "755");
+    (lb, st)
+}
+
+/// The `nvstx-local-object` row from `t1_bed.py precheck --mode bed`, with the stubs as the arm's binaries.
+fn object_row(d: &Path, extra: Value, env: &[(&str, &str)]) -> (bool, String) {
+    let (lb, st) = stubs(d);
     // the bed build records of exactly these stubs (host triple, bed-file-identity): A3.1 and A3.1-storage green, the
     // object row's provenance half
     let host = if std::env::consts::ARCH == "aarch64" {
@@ -280,12 +395,13 @@ fn object_row(d: &Path, extra: Value, env: &[(&str, &str)]) -> (bool, String) {
     std::fs::write(&cfg, c.to_string()).unwrap();
     let order = d.join("order.log");
     let _ = std::fs::remove_file(&order);
+    let tmp = short_tmp(d);
     let mut p = Command::new("python3");
     p.args(["-I", "-B"])
         .arg(bed().join("t1_bed.py"))
         .args(["precheck", "--mode", "bed", "--config"])
         .arg(&cfg)
-        .env("TMPDIR", d.join("tmp"))
+        .env("TMPDIR", &tmp)
         .env("STUB_ORDER_LOG", &order);
     for (k, v) in env {
         p.env(k, v);
@@ -298,18 +414,42 @@ fn object_row(d: &Path, extra: Value, env: &[(&str, &str)]) -> (bool, String) {
         )
     });
     let log = std::fs::read_to_string(&order).unwrap_or_default();
+    // the local rows' own reasons, so a residue failure names its cause (the stubs also log `ready` and `crash`)
+    let rows: Vec<String> = doc["checks"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .filter(|c| c["id"].as_str().unwrap_or("").starts_with("nvstx-local"))
+        .map(|c| c["what"].to_string())
+        .collect();
     for name in log.lines().filter_map(|l| l.strip_prefix("start ")) {
+        // no stub outlives a case: every start ends in a stop, or in a recorded crash (a stub that died on its own)
+        let ended = log
+            .lines()
+            .filter(|l| *l == format!("stop {name}") || l.starts_with(&format!("crash {name}:")))
+            .count();
+        let started = log
+            .lines()
+            .filter(|l| *l == format!("start {name}"))
+            .count();
         assert!(
-            log.lines().filter(|l| *l == format!("stop {name}")).count()
-                >= log
-                    .lines()
-                    .filter(|l| *l == format!("start {name}"))
-                    .count(),
-            "{name} started and was not stopped every time: {log}"
+            ended >= started,
+            "{name} started and neither stopped nor crashed every time: {log}\nrows: {rows:?}"
         );
     }
-    let left: Vec<_> = std::fs::read_dir(d.join("tmp")).unwrap().collect();
+    let left: Vec<_> = std::fs::read_dir(&tmp).unwrap().collect();
     assert!(left.is_empty(), "precheck left scratch behind: {left:?}");
+    std::fs::remove_dir(&tmp).unwrap();
+    // the pool mounts' own scratch under scratch_parent is removed too
+    let pools: Vec<_> = std::fs::read_dir(d)
+        .unwrap()
+        .filter_map(|e| e.ok())
+        .filter(|e| e.file_name().to_string_lossy().starts_with("t1-local-"))
+        .collect();
+    assert!(
+        pools.is_empty(),
+        "precheck left pool scratch behind: {pools:?}"
+    );
     let r = doc["checks"]
         .as_array()
         .unwrap()
@@ -333,16 +473,24 @@ fn the_object_row_is_green_only_for_a_real_write_and_read_back() {
     let d = scratch("ok");
     let (ok, what) = object_row(&d, json!({}), &test);
     assert!(ok, "{what}");
-    // green carries its evidence: the digest, the lb's /proc io deltas over the PUT (recorded, not judged: the stub
-    // forwards with send(2), which wchar does not count) and the row's wall time
+    // green carries its evidence: the digest, the write_bytes deltas over the PUT (storage wrote the 1 MiB object; the
+    // lb stub forwards over a socket, which write_bytes does not count), the pool LOCK holder and the row's wall time
+    let ev = what
+        .split("write_bytes over the PUT: ")
+        .nth(1)
+        .unwrap_or_else(|| panic!("no write_bytes evidence: {what}"));
     let field = |name: &str| -> u64 {
-        what.split(&format!("{name} "))
+        ev.split(&format!("{name} "))
             .nth(1)
-            .and_then(|s| s.split(' ').next())
+            .and_then(|s| s.split([' ', ')']).next())
             .and_then(|n| n.parse().ok())
             .unwrap_or_else(|| panic!("no {name} evidence: {what}"))
     };
-    let (_, _) = (field("wchar"), field("write_bytes"));
+    assert!(field("storage") >= 1 << 20, "storage's write_bytes: {what}");
+    assert!(field("lb") < 1 << 20, "the lb's write_bytes: {what}");
+    let _ = field("lb wchar");
+    assert!(what.contains("pool LOCK: ['storage', 'storage']"), "{what}");
+    assert!(what.contains("segment open in storage: True"), "{what}");
     assert!(what.contains("sha256 "), "no digest: {what}");
     assert!(what.contains(" s]"), "no wall time: {what}");
     std::fs::remove_dir_all(&d).unwrap();
@@ -391,6 +539,120 @@ fn the_object_row_is_green_only_for_a_real_write_and_read_back() {
     std::fs::remove_dir_all(&d).unwrap();
 }
 
+/// B1, oracle (a) as nv-stx recommends (4 November 2026: CP-014 holds no pool LOCK before D9-2, and a segment's open
+/// fd is not a contract). Who wrote the object comes from the kernel's write_bytes, the content is checked again after
+/// the restart, and a pool LOCK binds only where one exists.
+/// - **PRESERVE:** storage closes the segment after the write (green, "segment open in storage: False"); storage
+///   holds no pool LOCK at all and closes the segment (green, "no pool LOCK yet (D9-2)"), the real D9-1a/D9-1b case.
+/// - **DENY:** a LOCK file nobody holds (paired with `nolock`) and a LOCK held by another process are red; an lb that
+///   writes the pool and closes the file (no fd left to see) is red by write_bytes alone; a storage whose writes are
+///   done by another process (both deltas 0) is red "no data for (a)"; a storage that moves its segment out of the
+///   segment directory at stop is red after the restart; pool mounts on tmpfs (a stubbed mountinfo) are red "no data
+///   for (a)" before anything starts; the stubbed mountinfo outside T1_TEST is refused.
+#[test]
+fn the_object_row_reads_who_wrote_it_from_write_bytes() {
+    for t in ["python3", "sha256sum", "setsid", "ip", "openssl", "stat"] {
+        need(t);
+    }
+    let test = ("T1_TEST", "1");
+    for (mode, want) in [
+        ("close", "segment open in storage: False"),
+        ("nolock", "pool LOCK: no pool LOCK yet (D9-2)"),
+    ] {
+        let d = scratch(mode);
+        let (ok, what) = object_row(&d, json!({}), &[test, ("STUB_STORAGE", mode)]);
+        assert!(ok && what.contains(want), "{mode}: {what}");
+        std::fs::remove_dir_all(&d).unwrap();
+    }
+    for (env, want) in [
+        (
+            ("STUB_STORAGE", "lock-unheld"),
+            "pool 0's LOCK (nv-stx/LOCK) exists but is held by nobody, not by storage (",
+        ),
+        // write_bytes alone: the lb closed its pool file, so no fd is left for the fd oracle to name first
+        (
+            ("STUB_LB", "lb-writes-closed"),
+            "bytes to the storage layer during the PUT (at least the object): not storage",
+        ),
+        (
+            ("STUB_STORAGE", "helper"),
+            "no data for (a): neither process's write_bytes moved over the PUT",
+        ),
+        (
+            ("STUB_STORAGE", "moves"),
+            "after the restart: the body is in the pool directory but not in a segment file",
+        ),
+    ] {
+        let d = scratch(env.1);
+        let (ok, what) = object_row(&d, json!({}), &[test, env]);
+        assert!(!ok && what.contains(want), "{env:?}: {what}");
+        std::fs::remove_dir_all(&d).unwrap();
+    }
+    // storage's own bound alone (nv-stx3's review of #581, MED-1): another process does storage's writes while the lb
+    // writes one log page, so neither the both-zero NO DATA nor the lb's bound decides; only "storage wrote less than
+    // the object" can
+    let d = scratch("storage-short");
+    let (ok, what) = object_row(
+        &d,
+        json!({}),
+        &[
+            test,
+            ("STUB_STORAGE", "helper"),
+            ("STUB_LB_LOG_BYTES", "4096"),
+        ],
+    );
+    assert!(
+        !ok && what.contains("storage wrote 0 bytes to the storage layer during the PUT, less than the object (1048576)"),
+        "{what}"
+    );
+    std::fs::remove_dir_all(&d).unwrap();
+    // a LOCK held by another process: red, naming that process's PID (a number, not storage's)
+    let d = scratch("lock-other");
+    let (ok, what) = object_row(&d, json!({}), &[test, ("STUB_STORAGE", "lock-other")]);
+    let holder = what
+        .split("exists but is held by ")
+        .nth(1)
+        .and_then(|s| s.split(',').next())
+        .unwrap_or("");
+    assert!(
+        !ok && holder.parse::<u32>().is_ok() && what.contains(", not by storage ("),
+        "{what}"
+    );
+    std::fs::remove_dir_all(&d).unwrap();
+    // tmpfs: a mountinfo naming scratch_parent a tmpfs mount; no tmpfs is mounted
+    let d = scratch("tmpfs");
+    let mi = d.join("mountinfo");
+    std::fs::write(
+        &mi,
+        format!(
+            "1 0 8:1 / / rw,relatime shared:1 - ext4 /dev/sda1 rw\n\
+             90 1 0:61 / {} rw,nosuid shared:9 - tmpfs tmpfs rw,size=65536k\n",
+            d.display()
+        ),
+    )
+    .unwrap();
+    let mi_s = mi.display().to_string();
+    let (ok, what) = object_row(&d, json!({}), &[test, ("T1_TEST_MOUNTINFO", &mi_s)]);
+    assert!(
+        !ok && what.contains("no data for (a): ")
+            && what.contains("is on tmpfs: write_bytes has no data"),
+        "{what}"
+    );
+    let order = std::fs::read_to_string(d.join("order.log")).unwrap_or_default();
+    // local-start ran its own arm (in $TMPDIR); the object row's arm never started
+    assert_eq!(
+        order.lines().filter(|l| l.starts_with("start ")).count(),
+        2,
+        "{order}"
+    );
+    let (ok, what) = object_row(&d, json!({}), &[("T1_TEST_MOUNTINFO", &mi_s)]);
+    assert!(
+        !ok && what.contains("T1_TEST_MOUNTINFO is a test-only setting"),
+        "{what}"
+    );
+    std::fs::remove_dir_all(&d).unwrap();
+}
+
 fn py(code: &str) -> String {
     let o = Command::new("python3")
         .args(["-I", "-B", "-c"])
@@ -403,6 +665,236 @@ fn py(code: &str) -> String {
         .unwrap();
     assert!(o.status.success(), "{}", String::from_utf8_lossy(&o.stderr));
     String::from_utf8(o.stdout).unwrap().trim().to_owned()
+}
+
+/// objcheck's MinIO oracle (B2) against fixture trees in F5's layout, with no MinIO in CI. The placements are the
+/// oracle: drive i's slice for each key as the real pinned MinIO (RELEASE.2025-10-15T17-29-55Z, EC:0, bucket `d36`)
+/// wrote them in B6 on 4 November 2026, copied here from that run's verdict lines, never computed by the code under
+/// test. The keys cover every residue of crc32 mod 4 (so mod 2 too).
+/// - **PRESERVE:** 1, 2 and 4 drives in MinIO's own placement are green, the identity placement and the rotations.
+/// - **DENY (red):** a missing slice, a duplicated slice, a slice outside the object's `part.1` (a stray copy under
+///   `.minio.sys/tmp`), a `part.1` that is not the shard + 32 bytes, and a valid permutation that is not MinIO's.
+/// - **NO DATA:** parity 1, 3 or 8 drives (not qualified), an object larger than one 1 MiB erasure block.
+#[test]
+fn objcheck_reads_minio_s_layout_against_the_real_placements() {
+    let d = scratch("minio");
+    let out = py(&format!(
+        r##"
+import json, os, secrets, objcheck as oc
+D = {d:?}
+body = secrets.token_bytes(1 << 20)
+def tree(name, key, placement, size_fix=0, stray=False):
+    n = len(placement)
+    drives = [os.path.join(D, name, f"d{{i}}") for i in range(n)]
+    sl = -(-len(body) // n)
+    for i, dr in enumerate(drives):
+        obj = os.path.join(dr, "minio", "d36", key)
+        os.makedirs(os.path.join(obj, "uuid-1"))
+        open(os.path.join(obj, "xl.meta"), "wb").write(b"XL2 meta")
+        s = placement[i]
+        if s is not None:
+            open(os.path.join(obj, "uuid-1", "part.1"), "wb").write(os.urandom(32) + body[s * sl:(s + 1) * sl] + b"\0" * size_fix)
+    if stray:
+        t = os.path.join(drives[0], "minio", ".minio.sys", "tmp")
+        os.makedirs(t)
+        open(os.path.join(t, "leftover"), "wb").write(body[:sl])
+    return drives
+def check(drives, key, parity=0, b=body):
+    try:
+        why, ev = oc.minio_slices(drives, "d36", key, b, parity)
+        return ["green", ev] if why is None else ["red", why]
+    except oc.NoData as e:
+        return ["nodata", str(e)]
+real = [(1, "b6-key-5", [0]), (2, "b6-key-5", [1, 0]), (2, "b6-key-1", [0, 1]),
+        (4, "b6-key-5", [1, 2, 3, 0]), (4, "b6-key-1", [2, 3, 0, 1]), (4, "b6-key-4", [3, 0, 1, 2]),
+        (4, "b6-key-0", [0, 1, 2, 3])]
+res = {{"green": [check(tree(f"g{{n}}-{{k}}", k, p), k) for n, k, p in real]}}
+k = "b6-key-5"
+for case, kw in (("missing", dict(placement=[1, 2, 3, None])), ("dup", dict(placement=[1, 1, 3, 0])),
+                 ("stray", dict(placement=[1, 2, 3, 0], stray=True)), ("size", dict(placement=[1, 2, 3, 0], size_fix=1)),
+                 ("order", dict(placement=[0, 1, 2, 3]))):
+    res[case] = check(tree(case, k, **kw), k)
+res["parity"] = check(tree("parity", k, [1, 0]), k, parity=1)
+res["n3"] = check([os.path.join(D, "x")] * 3, k)
+res["n8"] = check([os.path.join(D, "x")] * 8, k)
+res["big"] = check(tree("big", k, [1, 0]), k, b=body + b"x")
+# the content scan's reader: a file gone since the listing is "not found"; one it cannot read is NO DATA, never "the
+# bytes are not there" (a directory stands in for an unreadable file: open() refuses it even as root)
+res["gone"] = oc.find_in_file(os.path.join(D, "no-such-file"), b"x")
+# a drive whose minio/ tree cannot be listed is NO DATA, never red (a file stands where the directory belongs: listing
+# it fails even as root)
+bad = os.path.join(D, "bad-drive")
+os.makedirs(bad)
+open(os.path.join(bad, "minio"), "w").write("x")
+res["unlistable"] = check([bad] * 4, k)
+try:
+    res["unreadable"] = ["found", oc.find_in_file(D, b"x")]
+except oc.NoData as e:
+    res["unreadable"] = ["nodata", str(e)]
+print(json.dumps(res))
+"##
+    ));
+    let r: Value = serde_json::from_str(&out).unwrap();
+    assert_eq!(r["gone"], -1, "{r}");
+    assert_eq!(r["unlistable"][0], "nodata", "{r}");
+    assert!(
+        r["unlistable"][1]
+            .as_str()
+            .unwrap()
+            .contains("cannot list minio (NotADirectoryError)"),
+        "{r}"
+    );
+    assert_eq!(r["unreadable"][0], "nodata", "{r}");
+    assert!(
+        r["unreadable"][1]
+            .as_str()
+            .unwrap()
+            .contains("no data for the content check"),
+        "{r}"
+    );
+    for (i, g) in r["green"].as_array().unwrap().iter().enumerate() {
+        assert_eq!(g[0], "green", "real placement {i}: {g}");
+        assert_eq!(g[1]["map_matches_prediction"], true, "{g}");
+    }
+    for (case, want) in [
+        ("missing", "slice 0 of the object is on no drive"),
+        ("dup", "slice 1 is on 2 drives"),
+        (
+            "stray",
+            "slice 0 is on drive 0 outside the object's part.1 (.minio.sys/tmp/leftover)",
+        ),
+        (
+            "size",
+            "part.1 is 262177 bytes, not the 262144-byte shard + 32",
+        ),
+        ("order", "not MinIO's hashOrder placement [1, 2, 3, 0]"),
+    ] {
+        assert_eq!(r[case][0], "red", "{case}: {r}");
+        assert!(r[case][1].as_str().unwrap().contains(want), "{case}: {r}");
+    }
+    for (case, want) in [
+        ("parity", "only EC:0 is qualified"),
+        ("n3", "3 drives: only [1, 2, 4] are qualified"),
+        ("n8", "8 drives: only [1, 2, 4] are qualified"),
+        ("big", "spans several erasure blocks"),
+    ] {
+        assert_eq!(r[case][0], "nodata", "{case}: {r}");
+        assert!(r[case][1].as_str().unwrap().contains(want), "{case}: {r}");
+    }
+    std::fs::remove_dir_all(&d).unwrap();
+}
+
+/// objcheck's CLI (B2), the one the bed procedure runs on the storage host, end to end against the stub arm brought up
+/// by the launcher, with the kernel's own /proc readers.
+/// - **PRESERVE:** `put` against storage that writes a segment is green (exit 0) with storage's write_bytes at least
+///   the object; after a launcher restart `get` is green with the same sha256.
+/// - **DENY:** storage that keeps the object in memory: `put` red (exit 1, "not in any pool segment file") and `get`
+///   red after the restart; a reused state directory is NO DATA (exit 3), nothing overwritten; a `--pid` without the
+///   lb is a usage error (exit 2).
+/// - **No residue:** the pool scratch under the disk-backed parent is removed.
+#[test]
+fn objcheck_cli_puts_and_gets_through_the_stub_arm() {
+    for t in ["python3", "sha256sum", "setsid", "ip", "openssl"] {
+        need(t);
+    }
+    let d = scratch("cli");
+    stubs(&d);
+    let out = py(&format!(
+        r##"
+import json, os, subprocess, sys, t1_bed
+D = {d:?}
+lb, st = os.path.join(D, "nv-stx-lb"), os.path.join(D, "nv-stx-storage")
+launcher = os.path.join(t1_bed.T1, "nvstx", "nvstx-launcher.sh")
+oc = os.path.join(t1_bed.HERE, "objcheck.py")
+def run(*a):
+    r = subprocess.run([sys.executable, "-I", "-B", oc, *a], capture_output=True, text=True)
+    lines = r.stdout.strip().splitlines()
+    return [r.returncode, json.loads(lines[-1]) if lines else None, r.stderr[-300:]]
+res = {{}}
+for case in ("disk", "memory"):
+    os.environ["STUB_STORAGE"] = case
+    with t1_bed.ScratchArm({{"nvstx_launcher": launcher}}, lb, st, 15, "t1-oc-", data_parent=D) as arm:
+        up = arm.start()
+        creds = os.path.join(arm.d, "c.creds")
+        fd = os.open(creds, os.O_WRONLY | os.O_CREAT | os.O_EXCL, 0o600)
+        os.write(fd, f"access_key_id={{arm.creds[0]}}\nsecret_access_key={{arm.creds[1]}}\n".encode())
+        os.close(fd)
+        common = ["--endpoint", arm.listen, "--name", t1_bed.S3_NAME, "--ca", os.path.join(arm.pki, "ca.crt"),
+                  "--creds", creds]
+        state = os.path.join(arm.d, "state")
+        put = ["--arm", "nvstx", "--bucket", "b1", "--key", "k1", "--drives", ",".join(arm.data)]
+        pids = f"storage={{arm.pid('storage')}},lb={{arm.pid('lb')}}"
+        p = run("put", *common, "--state", state, *put, "--pid", pids)
+        again = run("put", *common, "--state", state, *put, "--pid", pids)
+        nolb = run("put", *common, "--state", state + "2", *put, "--pid", f"storage={{arm.pid('storage')}}")
+        loose = os.path.join(arm.d, "loose.creds")  # a credential file others can read: refused before any state
+        fd = os.open(loose, os.O_WRONLY | os.O_CREAT | os.O_EXCL, 0o600)
+        os.write(fd, b"access_key_id=a\nsecret_access_key=b\n")
+        os.close(fd)
+        os.chmod(loose, 0o644)
+        lc = run("put", *[loose if x == creds else x for x in common], "--state", state + "3", *put, "--pid", pids)
+        arm.stop()
+        up2 = arm.start()
+        g = run("get", *common, "--state", state)
+        res[case] = {{"up": up, "up2": up2, "put": p, "again": again, "nolb": nolb[0], "get": g,
+                      "loose": lc[:2], "loose_state": os.path.exists(state + "3")}}
+res["left"] = [n for n in os.listdir(D) if n.startswith("t1-oc-")]
+print(json.dumps(res))
+"##
+    ));
+    let r: Value = serde_json::from_str(&out).unwrap();
+    let ok = &r["disk"];
+    assert_eq!(ok["up"][0], true, "{r}");
+    assert_eq!(ok["put"][0], 0, "{r}");
+    assert_eq!(ok["put"][1]["verdict"], "green", "{r}");
+    assert!(
+        ok["put"][1]["storage_write_bytes"].as_u64().unwrap() >= 1 << 20,
+        "{r}"
+    );
+    assert_eq!(
+        ok["put"][1]["pool_lock"],
+        json!(["storage", "storage"]),
+        "{r}"
+    );
+    assert_eq!(ok["up2"][0], true, "{r}");
+    assert_eq!(ok["get"][0], 0, "{r}");
+    assert_eq!(ok["get"][1]["sha256"], ok["put"][1]["sha256"], "{r}");
+    assert_eq!(ok["again"][0], 3, "a reused state directory: {r}");
+    assert!(
+        ok["again"][1]["reason"]
+            .as_str()
+            .unwrap()
+            .contains("cannot write the put state"),
+        "{r}"
+    );
+    assert_eq!(ok["nolb"], 2, "{r}");
+    // DENY: a 0644 credential file is NO DATA (exit 3) before any state is written; the reason names no path or value
+    assert_eq!(ok["loose"][0], 3, "{r}");
+    let why = ok["loose"][1]["reason"].as_str().unwrap();
+    assert!(
+        why.contains("--creds file is not a readable 0600 file") && !why.contains("loose.creds"),
+        "{r}"
+    );
+    assert_eq!(ok["loose_state"], false, "{r}");
+    let mem = &r["memory"];
+    assert_eq!(mem["put"][0], 1, "{r}");
+    assert!(
+        mem["put"][1]["reason"]
+            .as_str()
+            .unwrap()
+            .contains("not in any pool segment file"),
+        "{r}"
+    );
+    assert_eq!(mem["get"][0], 1, "{r}");
+    assert!(
+        mem["get"][1]["reason"]
+            .as_str()
+            .unwrap()
+            .starts_with("after the restart: "),
+        "{r}"
+    );
+    assert_eq!(r["left"], json!([]), "pool scratch left: {r}");
+    std::fs::remove_dir_all(&d).unwrap();
 }
 
 /// The oracle is AWS's published SigV4 test suite (aws4_testsuite, credentials AKIDEXAMPLE, 20150830T123600Z),

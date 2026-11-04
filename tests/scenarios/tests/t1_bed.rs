@@ -608,7 +608,7 @@ class T:\n    def __init__(self): self.calls = []; self.puts = []\n    def run(s
 os.makedirs(os.path.join(d, 'pki'))\n\
 for n, body in (('pki/ca.crt', 'CA\\n'), ('pki/storage-service.crt', 'C'), ('meta-ca.crt', 'M\\n'), ('meta.crt', 'm'), ('meta.key', 'k'), ('lb', 'x'), ('st', 'y')):\n    open(os.path.join(d, n), 'w').write(body)\n\
 tool = os.path.join(d, 'fake-tool')\n\
-open(tool, 'w').write('#!/bin/sh\\nprintf \"%s\\\\n\" \"$@\" > \"$FAKE_ARGV\"\\n[ -n \"$FAKE_FAIL\" ] && {{ echo \"bed-admission-fixtures: refused\" >&2; exit 1; }}\\nexit 0\\n')\n\
+open(tool, 'w').write('#!/bin/sh\\nprintf \"%s\\\\n\" \"$@\" > \"$FAKE_ARGV\"\\np=; for a in \"$@\"; do [ \"$p\" = --member-key ] && : > \"$a\" && : > \"$a.made\"; p=$a; done\\n[ -n \"$FAKE_FAIL\" ] && {{ echo \"bed-admission-fixtures: refused\" >&2; exit 1; }}\\nexit 0\\n')\n\
 os.chmod(tool, 0o755)\n\
 os.environ['FAKE_ARGV'] = os.path.join(d, 'argv')\n\
 meta = {{'pd_endpoints': ['127.0.0.1:2379'], 'ca': os.path.join(d, 'meta-ca.crt'), 'cert': os.path.join(d, 'meta.crt'), 'key': os.path.join(d, 'meta.key')}}\n\
@@ -621,16 +621,18 @@ for key, extra, fail in (('with', {{'nvstx_admission_tool': tool}}, False), ('wi
 ('static', {{'nvstx_meta': dict(meta, admission={{'result': 'x', 'signers': 'y'}})}}, False), ('fail', {{'nvstx_admission_tool': tool}}, True), \
 ('roles', {{'nvstx_admission_tool': tool, 'nvstx_admission_roles': ['storage', 'kms']}}, False)):\n\
 \x20   if os.path.exists(os.environ['FAKE_ARGV']): os.remove(os.environ['FAKE_ARGV'])\n\
+\x20   if os.path.exists(os.path.join(d, 'pki', 'member.key.made')): os.remove(os.path.join(d, 'pki', 'member.key.made'))\n\
 \x20   if fail: os.environ['FAKE_FAIL'] = '1'\n\
 \x20   else: os.environ.pop('FAKE_FAIL', None)\n\
 \x20   t = T(); s = t1_bed.Session('rehearsal', dict(base, **extra), transport=t); r = t1_bed_run.Run(s)\n\
 \x20   r.d9_1b_inputs(os.path.join(d, 'pki'))\n\
+\x20   member = {{'made': os.path.exists(os.path.join(d, 'pki', 'member.key.made')), 'left': os.path.exists(os.path.join(d, 'pki', 'member.key'))}}\n\
 \x20   ok, why = r.arm_start('nvstx')\n\
 \x20   env = open(os.path.join(d, 'nvstx-arm.env')).read() if ok else ''\n\
 \x20   argv = open(os.environ['FAKE_ARGV']).read().split() if os.path.exists(os.environ['FAKE_ARGV']) else []\n\
 \x20   out[key] = {{'ok': ok, 'why': why, 'argv': argv, 'launcher': any('/opt/nvstx-launcher.sh' in a for a in t.calls), \
 'env': [l for l in env.splitlines() if 'ADMISSION' in l or 'TOPOLOGY' in l], 'puts': t.puts, \
-'chmod': [c for c in t.calls if c[:2] == ['chmod', '600']]}}\n\
+'chmod': [c for c in t.calls if c[:2] == ['chmod', '600']], 'member': member}}\n\
 stale = [os.path.join(d, 'pki', n) for n in ('signers.cbor', 'storage-admission.cose', 'lb-admission.cose', 'member.key')]\n\
 for p in stale: open(p, 'w').write('a previous session')\n\
 r = t1_bed_run.Run(t1_bed.Session('rehearsal', dict(base, nvstx_admission_tool=tool), transport=T()))\n\
@@ -723,6 +725,15 @@ print(json.dumps(out))"
     // a reused run_dir: the previous session's tool outputs and member key are cleared before minting (the tool never
     // overwrites, so a stale file would otherwise refuse the new session)
     assert_eq!(r["stale_left"], json!([]), "{r}");
+    // the fixture member's signing key exists only for the tool's run (nv-stx3's #575 review (f)): the tool made it,
+    // and it is gone straight after, on success and on failure
+    for case in ["with", "fail"] {
+        assert_eq!(
+            r[case]["member"],
+            json!({"made": true, "left": false}),
+            "{case}: {r}"
+        );
+    }
     let wo = &r["without"];
     assert_eq!(wo["ok"], true, "{r}");
     assert_eq!(wo["argv"], json!([]), "no tool without the key: {r}");
@@ -750,6 +761,385 @@ print(json.dumps(out))"
     );
     assert_eq!(roles["argv"], json!([]), "the tool ran for bad roles: {r}");
     assert_eq!(roles["launcher"], false, "bad roles: the launcher ran: {r}");
+    std::fs::remove_dir_all(d).unwrap();
+}
+
+/// B3, the in-session object check, and B4, the MinIO performance gate (operator directive, 3 November 2026 22:3x: no
+/// MinIO performance test before the object row is green). A recording transport answers objcheck's verdict lines; no
+/// host is touched.
+/// - **PRESERVE:** with precheck's object row green and both verdicts green, the arm's first tier runs exactly
+///   start, health, put, stop, start, health, get, empty, stop, then start and health again before the first timed
+///   configuration, whose s3-load runs; Tier 4 and the warp oracle run too. The object check's credential is put and
+///   chmod 600, and removed with its state after the get.
+/// - **DENY:** with the object row red, the object check still runs (functional), but every MinIO configuration, Tier 4
+///   and warp are recorded `withheld` with the operator's note, and no s3-load or warp runs; a red put (no get runs)
+///   or a red get makes the arm's configurations NoData, naming the check, and nothing timed runs.
+/// - `run_session` sets the gate's first input from the precheck row: true only for a green `nvstx-local-object`.
+#[test]
+fn the_object_check_runs_before_the_timed_tiers_and_gates_minio() {
+    let d = scratch("objcheck");
+    let r = py(&format!(
+        "import os\nimport t1_bed, t1_bed_run\nd = {d:?}\n\
+V = {{}}\n\
+class T:\n\
+\x20   def __init__(self): self.ops = []; self.pid = 4242\n\
+\x20   def run(self, h, argv, timeout=0, env=None):\n\
+\x20       a = [str(x) for x in argv]; j = ' '.join(a)\n\
+\x20       if 'objcheck.py' in j:\n\
+\x20           ph = a[[i for i, x in enumerate(a) if x.endswith('objcheck.py')][0] + 1]\n\
+\x20           self.ops.append('objcheck ' + ph)\n\
+\x20           return (0 if V[ph] == 'green' else 1), json.dumps({{'verdict': V[ph], 'reason': None if V[ph] == 'green' else 'stub ' + ph}}), ''\n\
+\x20       if 'minio-baseline.sh' in j:\n\
+\x20           sub = a[[i for i, x in enumerate(a) if x.endswith('minio-baseline.sh')][0] + 1]\n\
+\x20           self.ops.append('minio ' + sub)\n\
+\x20           if sub == 'start' and not V['same_pid']: self.pid += 1\n\
+\x20           if sub == 'stop' and V['stop_fails']: return 1, '', 'minio-baseline: stop failed'\n\
+\x20           return 0, '', ''\n\
+\x20       if 'minio-info' in j: return 0, json.dumps({{'parity_accepted': 0}}), ''\n\
+\x20       if a[:1] == ['cat'] and a[1].endswith('minio.pid'): return 0, f'{{self.pid}}\\n', ''\n\
+\x20       if 's3-load' in j: self.ops.append('s3load'); return 0, '', ''\n\
+\x20       if 'warp_glue.py' in j: self.ops.append('warp'); return 0, '', ''\n\
+\x20       oc = [os.path.basename(x) for x in a if x.startswith(os.path.join(d, 'rem', 'objcheck'))]\n\
+\x20       if a[:2] == ['chmod', '600'] and oc: self.ops.append('chmod creds')\n\
+\x20       if a[:1] == ['rm'] and oc: self.ops.append('rm ' + ' '.join(oc))\n\
+\x20       return 0, '', ''\n\
+\x20   def put(self, h, src, dst): self.ops.append('put ' + os.path.basename(dst))\n\
+\x20   def get(self, *a): pass\n\
+cfg = {{'hosts': {{'storage': {{'alias': 'l'}}, 'client': {{'alias': 'l'}}}}, 'outbox': os.path.join(d, 'ob'), 'run_dir': d, \
+'remote_dir': os.path.join(d, 'rem'), 'bindir': d, 'profile': 'rehearsal', 'arms': ['minio'], 'drives': ['/x/d1', '/x/d2'], 'cap_min': 600}}\n\
+def session(row_ok, put, get, same_pid=False, stop_fails=False):\n\
+\x20   V.update(put=put, get=get, same_pid=same_pid, stop_fails=stop_fails)\n\
+\x20   t = T(); s = t1_bed.Session('rehearsal', cfg, transport=t); r = t1_bed_run.Run(s)\n\
+\x20   r.bg, r.cuts, r.iface, r.skew, r.ram = [], ['profile'], {{'l': 'lo'}}, 0.0, 1 << 30\n\
+\x20   r.object_row_ok = row_ok\n\
+\x20   r.tier(1, [('put', 64 << 20, 32)], 1)\n\
+\x20   r.tier4()\n\
+\x20   r.closing()\n\
+\x20   return {{'ops': t.ops, 'ledger': [[e['step'], e['decision'], e.get('note')] for e in s.ledger], \
+'check': s.session.get('object_check'), 'configs': len(s.session['configs']), 'pf': s.product_failure}}\n\
+out = {{'both': session(True, 'green', 'green'), 'row_red': session(False, 'green', 'green'), \
+'put_red': session(True, 'red', 'green'), 'get_red': session(True, 'green', 'red'), \
+'same_pid': session(True, 'green', 'green', same_pid=True), 'stop_fails': session(True, 'green', 'green', stop_fails=True)}}\n\
+cap = {{}}\n\
+def pf(self):\n\
+\x20   cap[self.s.cfg['tag']] = self.object_row_ok; return False\n\
+t1_bed_run.Run.preflight = pf\n\
+for tag, rows in (('green', [('nvstx-local-object', True, 'x')]), ('red', [('nvstx-local-object', False, 'x')]), ('absent', [])):\n\
+\x20   t1_bed_run.precheck = lambda mode, c, rows=rows: rows\n\
+\x20   t1_bed_run.run_session(t1_bed.Session('rehearsal', dict(cfg, tag=tag), transport=T()))\n\
+out['row_input'] = cap\n\
+print(json.dumps(out))"
+    ));
+    let timed = |c: &Value| -> Vec<String> {
+        c["ops"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .map(|o| o.as_str().unwrap().to_owned())
+            .filter(|o| {
+                [
+                    "minio start",
+                    "minio stop",
+                    "minio health",
+                    "minio empty",
+                    "objcheck put",
+                    "objcheck get",
+                    "s3load",
+                    "warp",
+                ]
+                .contains(&o.as_str())
+            })
+            .collect()
+    };
+    let both = timed(&r["both"]);
+    let first_load = both
+        .iter()
+        .position(|o| o == "s3load")
+        .expect("a timed run");
+    assert_eq!(
+        both[..=first_load],
+        [
+            "minio start",
+            "minio health",
+            "objcheck put",
+            "minio stop",
+            "minio start",
+            "minio health",
+            "objcheck get",
+            "minio empty",
+            "minio stop",
+            "minio start",
+            "minio health",
+            "s3load"
+        ],
+        "{r}"
+    );
+    assert!(both.contains(&"warp".to_owned()), "warp ran: {r}");
+    assert_eq!(r["both"]["configs"], 1, "{r}");
+    assert_eq!(r["both"]["check"]["minio"]["verdict"], "green", "{r}");
+    let ops: Vec<&str> = r["both"]["ops"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .map(|o| o.as_str().unwrap())
+        .collect();
+    let at = |o: &str| ops.iter().position(|x| *x == o).unwrap_or(usize::MAX);
+    assert!(
+        at("put objcheck-minio.creds") < at("chmod creds")
+            && at("chmod creds") < at("objcheck put"),
+        "{ops:?}"
+    );
+    // the check's own removal names its state directory (minio-<tag>) and the credential file, after its last objcheck
+    // call, on the green path and on both red paths; closing removes both credential files and the state root again
+    let check_rm_after = |c: &Value, after: &str| -> bool {
+        let ops: Vec<&str> = c["ops"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .map(|o| o.as_str().unwrap())
+            .collect();
+        let from = ops.iter().position(|x| *x == after).unwrap_or(usize::MAX);
+        ops.iter().enumerate().any(|(i, x)| {
+            i > from && x.starts_with("rm minio-") && x.ends_with(" objcheck-minio.creds")
+        })
+    };
+    assert!(check_rm_after(&r["both"], "objcheck get"), "{ops:?}");
+    assert!(check_rm_after(&r["put_red"], "objcheck put"), "{r}");
+    assert!(check_rm_after(&r["get_red"], "objcheck get"), "{r}");
+    for case in ["both", "row_red", "put_red", "get_red"] {
+        let c = r[case]["ops"].to_string();
+        assert!(
+            c.contains("\"rm objcheck-minio.creds objcheck-nvstx.creds\"")
+                && c.contains("\"rm objcheck\""),
+            "{case}: closing's removal: {c}"
+        );
+    }
+    // DENY: the object row red withholds every MinIO timed run, with the operator's note; the check itself still runs
+    let rr = &r["row_red"];
+    let t = timed(rr);
+    assert!(
+        t.contains(&"objcheck put".to_owned()) && t.contains(&"objcheck get".to_owned()),
+        "{r}"
+    );
+    assert!(
+        !t.contains(&"s3load".to_owned()) && !t.contains(&"warp".to_owned()),
+        "a timed MinIO run: {r}"
+    );
+    assert_eq!(rr["configs"], 0, "{r}");
+    let withheld: Vec<&str> = rr["ledger"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .filter(|e| e[1] == "withheld")
+        .map(|e| e[0].as_str().unwrap())
+        .collect();
+    assert_eq!(
+        withheld,
+        [
+            "tier 1 minio",
+            "config minio-t1-put-64m-c32.jsonl",
+            "tier 4 minio",
+            "oracle warp minio"
+        ],
+        "{r}"
+    );
+    assert!(
+        rr["ledger"].to_string().contains(
+            "operator 3 Nov 22:3x: no MinIO performance test before the object row is green: precheck's \
+             nvstx-local-object row is not green"
+        ),
+        "{r}"
+    );
+    // DENY: a red put (and no get) or a red get makes the arm NoData, naming the check; nothing timed runs
+    for (case, want, get_ran) in [
+        (
+            "put_red",
+            "this session's object check is not green: put: stub put",
+            false,
+        ),
+        (
+            "get_red",
+            "this session's object check is not green: get: stub get",
+            true,
+        ),
+    ] {
+        let c = &r[case];
+        let t = timed(c);
+        assert_eq!(
+            t.contains(&"objcheck get".to_owned()),
+            get_ran,
+            "{case}: {r}"
+        );
+        assert!(
+            !t.contains(&"s3load".to_owned()) && !t.contains(&"warp".to_owned()),
+            "{case}: {r}"
+        );
+        assert_eq!(c["check"]["minio"]["verdict"], "red", "{case}: {r}");
+        let nodata = c["ledger"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .filter(|e| e[1] == "NoData" && e[2].as_str().is_some_and(|n| n.contains(want)))
+            .count();
+        assert!(nodata >= 2, "{case}: the tier and its configuration: {r}");
+        assert_eq!(
+            c["pf"], false,
+            "a MinIO red is the comparator's, not a product failure: {r}"
+        );
+    }
+    // "served back by a new process" (nv-stx3's review of #581, MED-2): the green check recorded a new PID; a start that
+    // keeps the old PID (MinIO's "already running", exit 0) or a stop that fails is NO DATA, no get runs, nothing timed
+    let pids = &r["both"]["check"]["minio"]["pids"];
+    assert_ne!(pids["before"]["minio"], pids["after"]["minio"], "{r}");
+    for (case, want) in [
+        (
+            "same_pid",
+            "the arm did not restart: PIDs {'minio': '4242'} before, {'minio': '4242'} after",
+        ),
+        ("stop_fails", "the arm did not stop for the restart"),
+    ] {
+        let c = &r[case];
+        assert_eq!(c["check"]["minio"]["verdict"], "nodata", "{case}: {r}");
+        assert!(
+            c["check"]["minio"]["reason"]
+                .as_str()
+                .unwrap()
+                .contains(want),
+            "{case}: {r}"
+        );
+        let t = timed(c);
+        assert!(
+            !t.contains(&"objcheck get".to_owned()) && !t.contains(&"s3load".to_owned()),
+            "{case}: {r}"
+        );
+    }
+    assert_eq!(
+        r["row_input"],
+        json!({"green": true, "red": false, "absent": false}),
+        "{r}"
+    );
+    std::fs::remove_dir_all(d).unwrap();
+}
+
+/// B3's nv-stx arm: its S3 credential is the seeded `nvstx_s3_creds` (D-3), copied to the storage host only when it
+/// is a 0600 file, because the host copy is always chmod 600 and objcheck's own check there would then pass whatever
+/// the workstation file was. A recording transport; no host touched.
+/// - **DENY:** no `nvstx_s3_creds`, or a 0644 one: NO DATA naming the seeded credential; no file is put and objcheck
+///   never runs.
+/// - **PRESERVE:** a 0600 one is put as `objcheck-nvstx.creds` and chmod 600 before objcheck's `put`, which names the
+///   arm and both PIDs from the launcher (`storage=<pid>,lb=<pid>`); a red put is a product failure (nv-stx did not
+///   store the object), and the credential is removed with the check's state.
+#[test]
+fn the_nvstx_object_check_needs_a_private_seeded_credential() {
+    let d = scratch("nvstx-oc");
+    let r = py(&format!(
+        "import os\nimport t1_bed, t1_bed_run\nd = {d:?}\n\
+class T:\n\
+\x20   def __init__(self): self.ops = []\n\
+\x20   def run(self, h, argv, timeout=0, env=None):\n\
+\x20       a = [str(x) for x in argv]; j = ' '.join(a)\n\
+\x20       if 'objcheck.py' in j:\n\
+\x20           self.ops.append('objcheck ' + ' '.join(a[a.index('--arm'):a.index('--arm') + 2] + a[a.index('--pid'):a.index('--pid') + 2]))\n\
+\x20           v = 'green' if CASE == 'onerole' else 'red'\n\
+\x20           return (0 if v == 'green' else 1), json.dumps({{'verdict': v, 'reason': None if v == 'green' else 'stub put'}}), ''\n\
+\x20       if a[0] == '/opt/nvstx-launcher.sh' and a[1] == 'pid':\n\
+\x20           p = PIDS[a[a.index('--role') + 1]]\n\
+\x20           return 0, (p.pop(0) if isinstance(p, list) else p), ''\n\
+\x20       oc = [os.path.basename(x) for x in a if x.startswith(os.path.join(d, 'rem', 'objcheck'))]\n\
+\x20       if a[:2] == ['chmod', '600'] and oc: self.ops.append('chmod creds')\n\
+\x20       if a[:1] == ['rm'] and oc: self.ops.append('rm ' + ' '.join(oc))\n\
+\x20       return 0, '', ''\n\
+\x20   def put(self, h, src, dst):\n\
+\x20       if CASE == 'putfails': raise OSError('scp: lost connection')\n\
+\x20       self.ops.append('put ' + os.path.basename(dst))\n\
+\x20   def get(self, *a): pass\n\
+creds = {{}}\n\
+for mode in (0o600, 0o644):\n\
+\x20   p = os.path.join(d, f'c{{mode:o}}.creds')\n\
+\x20   fd = os.open(p, os.O_WRONLY | os.O_CREAT | os.O_TRUNC, 0o600); os.write(fd, b'access_key_id=NXA\\nsecret_access_key=s\\n'); os.close(fd)\n\
+\x20   os.chmod(p, mode); creds[mode] = p\n\
+cfg = {{'hosts': {{'storage': {{'alias': 'l'}}, 'client': {{'alias': 'l'}}}}, 'outbox': os.path.join(d, 'ob'), 'run_dir': d, \
+'remote_dir': os.path.join(d, 'rem'), 'bindir': d, 'profile': 'rehearsal', 'arms': ['nvstx'], 'drives': ['/x/d1'], \
+'nvstx_launcher': '/opt/nvstx-launcher.sh'}}\n\
+out = {{}}\n\
+for case, extra in (('absent', {{}}), ('loose', {{'nvstx_s3_creds': creds[0o644]}}), ('private', {{'nvstx_s3_creds': creds[0o600]}}), ('nopid', {{'nvstx_s3_creds': creds[0o600]}}), \
+('putfails', {{'nvstx_s3_creds': creds[0o600]}}), ('onerole', {{'nvstx_s3_creds': creds[0o600]}})):\n\
+\x20   CASE = case\n\
+\x20   PIDS = {{'storage': '111\\n', 'lb': '' if case == 'nopid' else '222\\n'}}\n\
+\x20   if case == 'onerole': PIDS = {{'storage': ['111\\n', '333\\n'], 'lb': ['222\\n', '222\\n']}}  # only storage restarted\n\
+\x20   t = T(); s = t1_bed.Session('rehearsal', dict(cfg, **extra), transport=t); r = t1_bed_run.Run(s)\n\
+\x20   r.arm_start = lambda arm: (True, None); r.arm_health = lambda arm: True  # the restart itself reports success\n\
+\x20   ok, why = r.object_check('nvstx')\n\
+\x20   out[case] = {{'ok': ok, 'why': why, 'ops': t.ops, 'pf': s.product_failure, 'verdict': s.session['object_check']['nvstx']['verdict']}}\n\
+print(json.dumps(out))"
+    ));
+    // DENY also: the launcher names no lb PID (nv-stx3's review of #581, LOW 6): NO DATA before anything is copied
+    for (case, want) in [
+        (
+            "absent",
+            "no seeded nv-stx S3 credential (nvstx_s3_creds, a 0600 file; D-3)",
+        ),
+        (
+            "loose",
+            "no seeded nv-stx S3 credential (nvstx_s3_creds, a 0600 file; D-3)",
+        ),
+        ("nopid", "the nvstx arm's PIDs are not known"),
+        // nv-stx3's review of #581: a copy that raises is NO DATA with a verdict, never an exception out of the session
+        (
+            "putfails",
+            "the check's credential could not be copied (OSError)",
+        ),
+        // every role must restart: storage's new PID alone, the lb's unchanged, is NO DATA and no get runs
+        ("onerole", "the arm did not restart: PIDs"),
+    ] {
+        let c = &r[case];
+        assert_eq!(c["ok"], false, "{case}: {r}");
+        assert_eq!(c["verdict"], "nodata", "{case}: {r}");
+        assert!(c["why"].as_str().unwrap().contains(want), "{case}: {r}");
+        let ops = c["ops"].to_string();
+        if case == "onerole" {
+            assert!(
+                ops.contains("objcheck --arm nvstx"),
+                "{case}: the put ran: {r}"
+            );
+        } else {
+            assert!(
+                !ops.contains("put objcheck-nvstx.creds") && !ops.contains("objcheck --arm"),
+                "{case}: a credential was put or objcheck ran: {r}"
+            );
+        }
+        if case == "putfails" {
+            assert!(
+                ops.contains(" objcheck-nvstx.creds\""),
+                "{case}: finish() cleaned up: {r}"
+            );
+        }
+        assert_eq!(c["pf"], false, "{case}: {r}");
+    }
+    let p = &r["private"];
+    let ops: Vec<&str> = p["ops"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .map(|o| o.as_str().unwrap())
+        .collect();
+    let at = |o: &str| ops.iter().position(|x| *x == o).unwrap_or(usize::MAX);
+    let put = "objcheck --arm nvstx --pid storage=111,lb=222";
+    assert!(
+        at("put objcheck-nvstx.creds") < at("chmod creds") && at("chmod creds") < at(put),
+        "{ops:?}"
+    );
+    assert!(
+        ops.iter()
+            .skip(at(put))
+            .any(|x| x.starts_with("rm nvstx-") && x.ends_with(" objcheck-nvstx.creds")),
+        "{ops:?}"
+    );
+    assert_eq!(p["verdict"], "red", "{r}");
+    assert_eq!(
+        p["pf"], true,
+        "a red nv-stx object check is a product failure: {r}"
+    );
     std::fs::remove_dir_all(d).unwrap();
 }
 
