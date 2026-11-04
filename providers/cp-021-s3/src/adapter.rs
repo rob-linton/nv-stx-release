@@ -1,0 +1,1045 @@
+//! CP-021's implementation of the SEAM-07 `S3ProtocolAdapter` (§3.9, 0.6; plan-c2). It composes the P1a head parser,
+//! the SigV4 verifier, the operation classifier and the aws-chunked decoder behind the contract trait, and renders
+//! errors through SEAM-20 §3.20 (`nv_stx_errors::map::s3`).
+//!
+//! CP-021 is a sans-I/O library: it holds no state between requests, makes no lookup of its own (the lb hands it the
+//! `SigningKeyProvider`) and commits nothing.
+
+use core::num::NonZeroU64;
+
+use nv_stx_errors::map::s3::{RetryAfterRule, to_s3};
+use nv_stx_errors::registry::lookup;
+use nv_stx_errors::{ErrorCode, ErrorKind, NvStxError, auz, dm, err, net, s3 as codes};
+use nv_stx_locks::time::QualifiedNow;
+use nv_stx_s3::adapter::{
+    BodyValidator, ConnectionContext, EndpointStateView, ErrorTarget, Fed, FinalValidation,
+    Framing, ParsedParts, ParsedRequest, ProtocolAdapter, S3Error, S3ProtocolAdapter, S3Response,
+};
+use nv_stx_s3::op::{
+    Addressing, AuthForm, BodyPlan, GetArgs, NormalizedOperation, OperationArgs, PayloadMode,
+    PutArgs, RangeSpec, S3OperationId, VerifiedRequestEvidence,
+};
+use nv_stx_s3::sigv4::{
+    AccessKeyId, EndpointBindingRef, SigV4Date, SigningKeyGrant, SigningKeyProvider, SigningRegion,
+};
+use nv_stx_types::context::EndpointBinding;
+use nv_stx_types::id::RequestId;
+use nv_stx_types::name::ObjectKey;
+use nv_stx_types::{ArtifactDigest, DomainError, NamespaceScope, PublicVersionSelector};
+
+use crate::http::aws_chunked::{ChunkError, Decoder, Event};
+use crate::http::head::{BodyFraming, DEFAULT_LIMITS, HeadError, parse_head as parse_http_head};
+use crate::http::pct::decode_once;
+use crate::ingest::IngestHasher;
+use crate::op::{Classified, Op, classify};
+use crate::sigv4::{
+    self, AuthHeader, ChunkChain, Expect, RawRequestHead, Scratch, SigV4Error, parse_amz_date,
+    parse_authorization, verify_header, verify_payload_digest,
+};
+
+/// The `<Message>` of every `InternalError` (SEAM-20 §3.20): `ERR_INTERNAL`'s template, whatever the code was.
+const INTERNAL_FALLBACK: &str = "Internal error.";
+/// `Content-Type` of the user metadata a PUT may store: printable ASCII, at most 256 bytes (§3.9.1).
+const CONTENT_TYPE_MAX: usize = 256;
+/// A user-metadata name, without its prefix, is at most 128 bytes (§3.9.1).
+const META_NAME_MAX: usize = 128;
+/// User metadata, names plus values, is at most 2,048 bytes (INV-S3-36).
+const META_TOTAL_MAX: usize = 2_048;
+/// The longest `Retry-After` CP-021 sends, in seconds (SEAM-20 §3.14).
+const RETRY_AFTER_MAX_S: u32 = 3_600;
+
+/// CP-021, the S3 protocol adapter. Built by nv-stx-lb with the digest of its own build record and its instance
+/// generation (SEAM-16).
+#[derive(Clone, Copy, Debug)]
+pub struct Cp021Adapter {
+    digest: ArtifactDigest,
+    generation: NonZeroU64,
+}
+
+impl Cp021Adapter {
+    /// The adapter of the lb artifact whose digest is `adapter_digest` (SEAM-19 build record).
+    pub fn new(adapter_digest: ArtifactDigest, instance_generation: NonZeroU64) -> Self {
+        Self {
+            digest: adapter_digest,
+            generation: instance_generation,
+        }
+    }
+}
+
+fn fail(code: ErrorCode) -> S3Error {
+    S3Error::code(code)
+}
+
+/// The registered code of each SigV4 refusal (SEAM-07 §3.23; `SigV4Error::code_name`).
+fn sigv4_code(e: SigV4Error) -> ErrorCode {
+    match e {
+        SigV4Error::Anonymous => codes::S3_ANONYMOUS_REJECTED,
+        SigV4Error::AuthFormUnsupported => codes::S3_AUTH_FORM_UNSUPPORTED,
+        SigV4Error::PayloadModeNotImplemented => codes::S3_PAYLOAD_MODE_NOT_IMPLEMENTED,
+        SigV4Error::PresignedNotImplemented => codes::S3_PRESIGNED_NOT_IMPLEMENTED,
+        SigV4Error::AuthHeaderMalformed => codes::S3_AUTH_HEADER_MALFORMED,
+        SigV4Error::UriMalformed => codes::S3_URI_INVALID,
+        SigV4Error::RequestTimeSkewed => codes::S3_REQUEST_TIME_SKEWED,
+        SigV4Error::SignatureMismatch | SigV4Error::SignedHeaderMissing => {
+            codes::S3_SIGNATURE_MISMATCH
+        }
+        SigV4Error::UnsignedAuthorityHeader => codes::S3_AUTHORITY_HEADER_UNSIGNED,
+        SigV4Error::ContentSha256Mismatch => codes::S3_CONTENT_SHA256_MISMATCH,
+        SigV4Error::ChunkSignatureMismatch => codes::S3_CHUNK_SIGNATURE_MISMATCH,
+    }
+}
+
+fn sig(e: SigV4Error) -> S3Error {
+    fail(sigv4_code(e))
+}
+
+/// The registered code of each head refusal (SEAM-07 §3.3).
+fn head_code(e: HeadError) -> ErrorCode {
+    match e {
+        HeadError::RequestLineTooLong | HeadError::BadTarget => codes::S3_URI_INVALID,
+        HeadError::HeaderSectionTooLarge
+        | HeadError::TooManyHeaders
+        | HeadError::HeaderValueTooLarge => codes::S3_HEADER_SECTION_TOO_LARGE,
+        HeadError::UnsupportedTransferEncoding | HeadError::UnsupportedExpect => {
+            codes::S3_HEADER_UNSUPPORTED
+        }
+        HeadError::Incomplete
+        | HeadError::BareCr
+        | HeadError::BareLf
+        | HeadError::ObsFold
+        | HeadError::BadRequestLine
+        | HeadError::BadMethod
+        | HeadError::UnsupportedVersion
+        | HeadError::BadHeaderName
+        | HeadError::BadHeaderValue
+        | HeadError::BadContentLength
+        | HeadError::DuplicateContentLength
+        | HeadError::ContentLengthWithTransferEncoding
+        | HeadError::HostMissingOrDuplicate => err::ERR_MALFORMED_MESSAGE,
+    }
+}
+
+/// The registered code of each aws-chunked refusal (plan-c2 D5). `BadSignature` is malformed framing (no MAC was
+/// compared), never `S3_CHUNK_SIGNATURE_MISMATCH`; a final chunk while decoded bytes are owed is a short body.
+fn chunk_code(e: ChunkError, decoder: &Decoder) -> ErrorCode {
+    match e {
+        ChunkError::TrailerNotSupported => codes::S3_PAYLOAD_MODE_NOT_IMPLEMENTED,
+        ChunkError::LengthMismatch if decoder.ended_short() => codes::S3_INCOMPLETE_BODY,
+        ChunkError::HeaderTooLong
+        | ChunkError::BadSize
+        | ChunkError::BadExtension
+        | ChunkError::BadSignature
+        | ChunkError::MissingCrlf
+        | ChunkError::LengthMismatch
+        | ChunkError::TrailingBytes => codes::S3_CHUNK_FRAMING_INVALID,
+    }
+}
+
+/// The SigV4 view of a parsed request: the very bytes `parse_head` stored (`verify_header`'s caller contract).
+fn raw<'r>(req: &'r ParsedRequest<'_>) -> RawRequestHead<'r> {
+    RawRequestHead {
+        method: req.method(),
+        raw_path: req.raw_path(),
+        raw_query: req.raw_query(),
+        headers: req.headers(),
+    }
+}
+
+/// The single value of `name`: `Ok(None)` when absent, `Err` when repeated.
+fn single<'h>(headers: &[(&'h [u8], &'h [u8])], name: &[u8]) -> Result<Option<&'h [u8]>, ()> {
+    let mut it = headers
+        .iter()
+        .filter(|(n, _)| n.eq_ignore_ascii_case(name))
+        .map(|&(_, v)| v);
+    match (it.next(), it.next()) {
+        (first, None) => Ok(first),
+        (Some(_), Some(_)) | (None, Some(_)) => Err(()),
+    }
+}
+
+/// `Host` without `:port`.
+fn host_of(authority: &[u8]) -> &[u8] {
+    match authority.iter().rposition(|&c| c == b':') {
+        Some(colon) => {
+            let (host, port) = authority.split_at(colon);
+            let digits = port.get(1..).unwrap_or_default();
+            if !digits.is_empty() && digits.iter().all(u8::is_ascii_digit) {
+                host
+            } else {
+                authority
+            }
+        }
+        None => authority,
+    }
+}
+
+/// The addressing style of `host` on an endpoint whose alias is `alias` (§3.5 step 4).
+fn addressing(host: &[u8], alias: &[u8]) -> Result<Addressing, ErrorCode> {
+    if !alias.is_empty() && host.eq_ignore_ascii_case(alias) {
+        return Ok(Addressing::Path);
+    }
+    let label = host
+        .len()
+        .checked_sub(alias.len())
+        .filter(|_| !alias.is_empty())
+        .and_then(|at| {
+            let (head, tail) = host.split_at(at);
+            tail.eq_ignore_ascii_case(alias).then_some(head)
+        })
+        .and_then(|head| head.strip_suffix(b"."));
+    match label {
+        // SEAM-07 INV-S3-22: virtual-hosted addressing is an explicit 501 until P5-3d-2 serves it (owner ruling Q-f,
+        // 5 November 2026); the bucket is never taken from the path instead
+        Some(l) if !l.is_empty() && !l.contains(&b'.') => Err(codes::S3_OPERATION_UNSUPPORTED),
+        _ => Err(net::NET_MISDIRECTED),
+    }
+}
+
+/// The DEV-0 operation's §3.9 identifier.
+fn operation_id(op: Op) -> S3OperationId {
+    match op {
+        Op::ListBuckets => S3OperationId::ListBuckets,
+        Op::CreateBucket => S3OperationId::CreateBucket,
+        Op::DeleteBucket => S3OperationId::DeleteBucket,
+        Op::HeadBucket => S3OperationId::HeadBucket,
+        Op::ListObjectsV2 => S3OperationId::ListObjectsV2,
+        Op::PutObject => S3OperationId::PutObject,
+        Op::CopyObject => S3OperationId::CopyObject,
+        Op::GetObject => S3OperationId::GetObject,
+        Op::HeadObject => S3OperationId::HeadObject,
+        Op::DeleteObject => S3OperationId::DeleteObject,
+        Op::CreateMultipartUpload => S3OperationId::CreateMultipartUpload,
+        Op::UploadPart => S3OperationId::UploadPart,
+        Op::CompleteMultipartUpload => S3OperationId::CompleteMultipartUpload,
+        Op::AbortMultipartUpload => S3OperationId::AbortMultipartUpload,
+    }
+}
+
+/// The credential scope checked against the endpoint, before any lookup (plan-c2 D4 step 4).
+fn scope(
+    head: &RawRequestHead<'_>,
+    auth: &AuthHeader<'_>,
+    region: &SigningRegion,
+) -> Result<(AccessKeyId, SigV4Date, SigningRegion), S3Error> {
+    let bad = || fail(codes::S3_AUTH_HEADER_MALFORMED);
+    // SEAM-07 INV-S3-02: the checks verify_header makes (service `s3`, the endpoint's region, the x-amz-date day), run
+    // here before the lookup with the same code (OD-S3-06: the region is never taken from a header)
+    if auth.service != b"s3" || auth.region != region.as_str().as_bytes() {
+        return Err(bad());
+    }
+    let amz_date = single(head.headers, b"x-amz-date")
+        .map_err(|()| bad())?
+        .ok_or_else(bad)?;
+    let (amz_date, _) = parse_amz_date(amz_date).map_err(sig)?;
+    if amz_date.get(..8) != Some(&auth.date[..]) {
+        return Err(bad());
+    }
+    let akid = AccessKeyId::new(auth.access_key_id).ok_or_else(bad)?;
+    let date = SigV4Date::new(auth.date).ok_or_else(bad)?;
+    let region = SigningRegion::new(auth.region).ok_or_else(bad)?;
+    Ok((akid, date, region))
+}
+
+fn decimal(s: &[u8]) -> Option<u64> {
+    if s.is_empty() || !s.iter().all(u8::is_ascii_digit) {
+        return None;
+    }
+    s.iter().try_fold(0u64, |acc, d| {
+        acc.checked_mul(10)?
+            .checked_add(u64::from(d.wrapping_sub(b'0')))
+    })
+}
+
+/// `x-amz-decoded-content-length`, required for an aws-chunked body.
+fn decoded_length(req: &ParsedRequest<'_>) -> Result<u64, S3Error> {
+    single(req.headers(), b"x-amz-decoded-content-length")
+        .map_err(|()| fail(codes::S3_MISSING_CONTENT_LENGTH))?
+        .and_then(decimal)
+        .ok_or_else(|| fail(codes::S3_MISSING_CONTENT_LENGTH))
+}
+
+/// The SEAM-07 §3.9.1 bucket-name rules.
+fn bucket_name(b: &[u8]) -> bool {
+    let inner = |c: &u8| c.is_ascii_lowercase() || c.is_ascii_digit() || *c == b'.' || *c == b'-';
+    let edge = |c: Option<&u8>| c.is_some_and(|c| c.is_ascii_lowercase() || c.is_ascii_digit());
+    (3..=63).contains(&b.len()) && b.iter().all(inner) && edge(b.first()) && edge(b.last())
+}
+
+fn printable(s: &[u8], max: usize) -> bool {
+    !s.is_empty() && s.len() <= max && s.iter().all(|b| (0x20..=0x7E).contains(b))
+}
+
+/// RFC 9110 `tchar`.
+fn is_tchar(b: u8) -> bool {
+    b.is_ascii_alphanumeric() || b"!#$%&'*+-.^_`|~".contains(&b)
+}
+
+/// RFC 9110 `field-vchar`: VCHAR or obs-text.
+fn is_field_vchar(b: u8) -> bool {
+    (0x21..=0x7E).contains(&b) || b >= 0x80
+}
+
+/// RFC 9110 `field-value`: field-vchar, SP and HTAB inside, no leading or trailing whitespace; empty is allowed.
+fn is_field_value(v: &[u8]) -> bool {
+    let inner = v
+        .iter()
+        .all(|&b| is_field_vchar(b) || b == b' ' || b == b'\t');
+    let edges = match (v.first(), v.last()) {
+        (Some(&a), Some(&z)) => is_field_vchar(a) && is_field_vchar(z),
+        _ => true,
+    };
+    inner && edges
+}
+
+/// Standard base64 with padding, decoded to exactly 16 bytes (`Content-MD5`).
+fn base64_md5(s: &[u8]) -> Option<[u8; 16]> {
+    if s.len() != 24 || !s.ends_with(b"==") {
+        return None;
+    }
+    let val = |c: u8| -> Option<u32> {
+        match c {
+            b'A'..=b'Z' => Some(u32::from(c.wrapping_sub(b'A'))),
+            b'a'..=b'z' => Some(u32::from(c.wrapping_sub(b'a')).wrapping_add(26)),
+            b'0'..=b'9' => Some(u32::from(c.wrapping_sub(b'0')).wrapping_add(52)),
+            b'+' => Some(62),
+            b'/' => Some(63),
+            _ => None,
+        }
+    };
+    let mut bits: u32 = 0;
+    let mut nbits: u32 = 0;
+    let mut out = Vec::with_capacity(16);
+    for &c in s.get(..22)? {
+        bits = (bits.wrapping_shl(6)) | val(c)?;
+        nbits = nbits.wrapping_add(6);
+        if nbits >= 8 {
+            nbits = nbits.wrapping_sub(8);
+            out.push(u8::try_from((bits.wrapping_shr(nbits)) & 0xFF).ok()?);
+        }
+    }
+    // the 4 bits left over must be zero (one canonical encoding)
+    if bits & ((1u32.wrapping_shl(nbits)).wrapping_sub(1)) != 0 {
+        return None;
+    }
+    out.try_into().ok()
+}
+
+/// One `Range: bytes=…` spec (§3.11); `None` for anything else, multiple ranges included.
+fn range(v: &[u8]) -> Option<RangeSpec> {
+    let spec = v.strip_prefix(b"bytes=")?;
+    if spec.contains(&b',') {
+        return None;
+    }
+    let dash = spec.iter().position(|&c| c == b'-')?;
+    let (first, last) = spec.split_at(dash);
+    let last = last.get(1..)?;
+    match (first.is_empty(), last.is_empty()) {
+        (true, false) => decimal(last).filter(|&n| n >= 1).map(RangeSpec::Suffix),
+        (false, true) => decimal(first).map(RangeSpec::From),
+        (false, false) => {
+            let (a, b) = (decimal(first)?, decimal(last)?);
+            (a <= b).then_some(RangeSpec::FromTo(a, b))
+        }
+        (true, true) => None,
+    }
+}
+
+fn starts_with_ci(name: &[u8], prefix: &[u8]) -> bool {
+    name.get(..prefix.len())
+        .is_some_and(|p| p.eq_ignore_ascii_case(prefix))
+}
+
+/// The OD-MD-33 interim (plan-c2 D7): the headers a PUT may not store yet, and a `Content-Encoding` that still names a
+/// coding once `aws-chunked` is removed.
+fn od_md_33_refused(name: &[u8], value: &[u8]) -> bool {
+    let unstored: [&[u8]; 5] = [
+        b"x-amz-sdk-checksum-algorithm",
+        b"cache-control",
+        b"content-disposition",
+        b"content-language",
+        b"expires",
+    ];
+    if starts_with_ci(name, b"x-amz-checksum-")
+        || unstored.iter().any(|u| name.eq_ignore_ascii_case(u))
+    {
+        return true;
+    }
+    name.eq_ignore_ascii_case(b"content-encoding")
+        && value
+            .split(|&c| c == b',')
+            .map(<[u8]>::trim_ascii)
+            .any(|coding| !coding.is_empty() && !coding.eq_ignore_ascii_case(b"aws-chunked"))
+}
+
+/// Conditional headers: `GetArgs`/`PutArgs` carry no condition yet (§3.9.1 tag 9 is reserved), so honouring them is
+/// impossible and ignoring them would change the result.
+fn conditional(name: &[u8]) -> bool {
+    let names: [&[u8]; 4] = [
+        b"if-match",
+        b"if-none-match",
+        b"if-modified-since",
+        b"if-unmodified-since",
+    ];
+    names.iter().any(|n| name.eq_ignore_ascii_case(n))
+}
+
+/// The bucket and key of an object operation.
+fn target(req: &ParsedRequest<'_>) -> Result<(String, ObjectKey), S3Error> {
+    let bucket = req
+        .bucket()
+        .filter(|b| bucket_name(b))
+        .ok_or_else(|| fail(dm::DM_INVALID_NAME))?;
+    let bucket = String::from_utf8(bucket.to_vec()).map_err(|_| fail(dm::DM_INVALID_NAME))?;
+    let key = req.key().ok_or_else(|| fail(codes::S3_KEY_INVALID))?;
+    let key = ObjectKey::from_wire_bytes(key).map_err(|e| match e {
+        DomainError::KeyTooLong => fail(codes::S3_KEY_TOO_LONG),
+        _ => fail(codes::S3_KEY_INVALID),
+    })?;
+    Ok((bucket, key))
+}
+
+fn put_args(req: &ParsedRequest<'_>, ev: &VerifiedRequestEvidence) -> Result<PutArgs, S3Error> {
+    let unsupported = || fail(codes::S3_HEADER_UNSUPPORTED);
+    let mut user_metadata: Vec<(String, String)> = Vec::new();
+    let mut total: usize = 0;
+    for &(name, value) in req.headers() {
+        // SEAM-07 INV-S3-22: a header whose meaning cannot be stored yet is an explicit 501, never dropped (OD-MD-33)
+        if od_md_33_refused(name, value) || conditional(name) {
+            return Err(unsupported());
+        }
+        if starts_with_ci(name, b"x-amz-meta-") {
+            let n = name
+                .get(b"x-amz-meta-".len()..)
+                .unwrap_or_default()
+                .to_ascii_lowercase();
+            let name_ok =
+                !n.is_empty() && n.len() <= META_NAME_MAX && n.iter().all(|&b| is_tchar(b));
+            let value_ok = value.is_empty() || printable(value, META_TOTAL_MAX);
+            if !name_ok || !value_ok {
+                return Err(unsupported());
+            }
+            total = total.saturating_add(n.len()).saturating_add(value.len());
+            let n = String::from_utf8(n).map_err(|_| unsupported())?;
+            let v = String::from_utf8(value.to_vec()).map_err(|_| unsupported())?;
+            if user_metadata.iter().any(|(m, _)| *m == n) {
+                return Err(unsupported());
+            }
+            user_metadata.push((n, v));
+        }
+    }
+    // SEAM-07 INV-S3-36: user metadata at most 2,048 bytes, refused precisely, never truncated
+    if total > META_TOTAL_MAX {
+        return Err(fail(codes::S3_METADATA_TOO_LARGE));
+    }
+    user_metadata.sort();
+    let content_length = match (ev.payload, req.framing()) {
+        (PayloadMode::Streaming { .. }, Framing::Length(_)) => decoded_length(req)?,
+        (PayloadMode::SignedSha256(_) | PayloadMode::Unsigned, Framing::Length(n)) => n,
+        _ => return Err(fail(codes::S3_MISSING_CONTENT_LENGTH)),
+    };
+    let content_md5 = match single(req.headers(), b"content-md5") {
+        Ok(None) => None,
+        Ok(Some(v)) => Some(base64_md5(v).ok_or_else(|| fail(codes::S3_DIGEST_MALFORMED))?),
+        Err(()) => return Err(fail(codes::S3_DIGEST_MALFORMED)),
+    };
+    let content_type = match single(req.headers(), b"content-type") {
+        Ok(None) => None,
+        Ok(Some(v)) if printable(v, CONTENT_TYPE_MAX) => {
+            Some(String::from_utf8(v.to_vec()).map_err(|_| unsupported())?)
+        }
+        _ => return Err(unsupported()),
+    };
+    Ok(PutArgs {
+        content_length,
+        content_md5,
+        content_type,
+        user_metadata,
+    })
+}
+
+fn get_args(req: &ParsedRequest<'_>) -> Result<GetArgs, S3Error> {
+    let unsupported = || fail(codes::S3_HEADER_UNSUPPORTED);
+    if req.headers().iter().any(|&(n, _)| conditional(n)) {
+        return Err(unsupported());
+    }
+    let range = match single(req.headers(), b"range") {
+        Ok(None) => None,
+        // SEAM-07 INV-S3-22: anything but one well-formed range is refused, never served as the whole object
+        Ok(Some(v)) => Some(range(v).ok_or_else(unsupported)?),
+        Err(()) => return Err(unsupported()),
+    };
+    Ok(GetArgs { range })
+}
+
+/// The `<Message>` of a code rendered to an S3 client (SEAM-20 §3.20): its registry template, or, while the
+/// `SafeDetail` placeholder renderer does not exist (`map/problem.rs`), the kind's title for a template with a
+/// placeholder, so a raw `{param}` is never sent.
+pub(crate) fn s3_message(template: &'static str, kind: ErrorKind) -> &'static str {
+    if template.contains('{') {
+        tracing::warn!(
+            err.kind = kind.public_code(),
+            "s3: a message template with a placeholder is rendered as its kind's title"
+        );
+        return kind.title();
+    }
+    template
+}
+
+fn xml_text(s: &str, out: &mut String) {
+    for c in s.chars() {
+        match c {
+            '&' => out.push_str("&amp;"),
+            '<' => out.push_str("&lt;"),
+            '>' => out.push_str("&gt;"),
+            '"' => out.push_str("&quot;"),
+            '\'' => out.push_str("&apos;"),
+            c => out.push(c),
+        }
+    }
+}
+
+/// Render stored user metadata on a GET (SEAM-07 §3.10, Q7). A name is rendered only if it is an RFC 9110 token, and
+/// a value only if it is an RFC 9110 field-value; any other entry is omitted and counted, and `x-amz-missing-meta:
+/// <n>` is appended when `n` is not zero. The GET never fails and no byte is escaped. Returns `n`.
+pub fn render_user_metadata(entries: &[(&[u8], &[u8])], out: &mut Vec<(Vec<u8>, Vec<u8>)>) -> u32 {
+    let mut missing: u32 = 0;
+    for &(name, value) in entries {
+        let name_ok = !name.is_empty() && name.iter().all(|&b| is_tchar(b));
+        if name_ok && is_field_value(value) {
+            let mut n = b"x-amz-meta-".to_vec();
+            n.extend_from_slice(name);
+            out.push((n, value.to_vec()));
+        } else {
+            missing = missing.saturating_add(1);
+        }
+    }
+    if missing != 0 {
+        out.push((
+            b"x-amz-missing-meta".to_vec(),
+            missing.to_string().into_bytes(),
+        ));
+    }
+    missing
+}
+
+impl ProtocolAdapter for Cp021Adapter {
+    fn adapter_digest(&self) -> ArtifactDigest {
+        self.digest
+    }
+
+    fn instance_generation(&self) -> NonZeroU64 {
+        self.generation
+    }
+}
+
+// SEAM-07 INV-S3-46: CP-021 contains no commit protocol; it verifies and normalizes, and the kernel publishes
+// SEAM-07 INV-S3-02: SigV4 is verified over the original bytes parse_head stored, never a rebuilt or normalized head
+impl S3ProtocolAdapter for Cp021Adapter {
+    fn parse_head<'a>(
+        &self,
+        conn: &ConnectionContext<'_>,
+        head: &'a [u8],
+    ) -> Result<ParsedRequest<'a>, S3Error> {
+        let (rh, head_len) =
+            parse_http_head(head, &DEFAULT_LIMITS).map_err(|e| fail(head_code(e)))?;
+        let authority = rh.header(b"host").unwrap_or_default();
+        let host = host_of(authority);
+        // SEAM-07 INV-S3-04: Host is checked against SNI on every request, before anything else
+        if !host.eq_ignore_ascii_case(conn.sni_host) {
+            return Err(fail(net::NET_MISDIRECTED));
+        }
+        match conn.state {
+            EndpointStateView::Active => {}
+            EndpointStateView::Suspended => return Err(fail(codes::S3_ENDPOINT_SUSPENDED)),
+            EndpointStateView::Pending | EndpointStateView::Retired => {
+                return Err(fail(net::NET_MISDIRECTED));
+            }
+        }
+        let headers: Vec<(&'a [u8], &'a [u8])> =
+            rh.headers.iter().map(|h| (h.name, h.value)).collect();
+        let sigv4_head = RawRequestHead {
+            method: rh.method,
+            raw_path: rh.path,
+            raw_query: rh.query.unwrap_or_default(),
+            headers: &headers,
+        };
+        // SEAM-07 INV-S3-25: the Authorization refusals, unsigned x-nv-stx-* included, run before any lookup
+        let auth = parse_authorization(&sigv4_head).map_err(sig)?;
+        let (access_key_id, date, region) = scope(&sigv4_head, &auth, conn.signing_region)?;
+        let addressing = addressing(host, conn.endpoint_alias).map_err(fail)?;
+        let decoded = decode_once(rh.path).map_err(|_| fail(codes::S3_URI_INVALID))?;
+        let copy_source = rh.header(b"x-amz-copy-source").is_some();
+        let (op, bucket, key) = match classify(rh.method, &decoded, rh.query, copy_source) {
+            Classified::Op { op, bucket, key } => (
+                operation_id(op),
+                bucket.map(<[u8]>::to_vec),
+                key.map(<[u8]>::to_vec),
+            ),
+            // SEAM-07 INV-S3-22: an operation outside the served subset is an explicit 501
+            Classified::NotImplemented => return Err(fail(codes::S3_OPERATION_UNSUPPORTED)),
+        };
+        let framing = match rh.framing {
+            BodyFraming::None => Framing::None,
+            BodyFraming::Length(n) => Framing::Length(n),
+            BodyFraming::Chunked => Framing::Chunked,
+        };
+        Ok(ParsedRequest::new(ParsedParts {
+            head_len,
+            method: rh.method,
+            raw_path: rh.path,
+            raw_query: rh.query.unwrap_or_default(),
+            headers,
+            authority,
+            framing,
+            expect_continue: rh.expect_continue,
+            keep_alive: rh.keep_alive,
+            op,
+            bucket,
+            key,
+            addressing,
+            access_key_id,
+            date,
+            region,
+            request_id: conn.request_id,
+        }))
+    }
+
+    fn precheck_time(&self, req: &ParsedRequest<'_>, now: &QualifiedNow) -> Result<(), S3Error> {
+        let bad = || fail(codes::S3_AUTH_HEADER_MALFORMED);
+        let amz_date = single(req.headers(), b"x-amz-date")
+            .map_err(|()| bad())?
+            .ok_or_else(bad)?;
+        let (_, request_time_ms) = parse_amz_date(amz_date).map_err(sig)?;
+        sigv4::check_skew(request_time_ms, now).map_err(sig)
+    }
+
+    fn verify(
+        &self,
+        req: &ParsedRequest<'_>,
+        conn: &ConnectionContext<'_>,
+        keys: &dyn SigningKeyProvider,
+        now: &QualifiedNow,
+    ) -> Result<VerifiedRequestEvidence, S3Error> {
+        let head = raw(req);
+        let auth = parse_authorization(&head).map_err(sig)?;
+        let grant = keys
+            .signing_key(
+                &conn.endpoint,
+                req.access_key_id(),
+                req.date(),
+                req.region(),
+            )
+            .map_err(|e| S3Error::new(e.0))?;
+        // SEAM-07 INV-S3-03: the credential's namespace is the endpoint's, else 403 with no detail
+        if grant.namespace_id != conn.endpoint.scope.namespace {
+            return Err(fail(auz::AUZ_NAMESPACE_MISMATCH));
+        }
+        let expect = Expect {
+            region: conn.signing_region.as_str().as_bytes(),
+            now,
+        };
+        let verified = verify_header(
+            &head,
+            &auth,
+            &grant.k_signing,
+            &expect,
+            &mut Scratch::default(),
+        )
+        .map_err(sig)?;
+        let payload = match verified.payload {
+            sigv4::PayloadMode::SignedSha256(d) => PayloadMode::SignedSha256(d),
+            sigv4::PayloadMode::Unsigned => PayloadMode::Unsigned,
+            sigv4::PayloadMode::Streaming => PayloadMode::Streaming {
+                chunk_signed: true,
+                trailer: false,
+            },
+        };
+        let signed_headers = auth
+            .signed_headers()
+            .split(|&c| c == b';')
+            .map(|h| String::from_utf8_lossy(h).into_owned())
+            .collect();
+        let request_time_ms = u64::try_from(verified.request_time_ms)
+            .map_err(|_| fail(codes::S3_AUTH_HEADER_MALFORMED))?;
+        let ep = conn.endpoint;
+        Ok(VerifiedRequestEvidence {
+            adapter_digest: self.digest,
+            adapter_instance_generation: self.generation,
+            endpoint: ep.binding.endpoint,
+            endpoint_generation: ep.binding.generation,
+            tenant: ep.scope.tenant,
+            namespace: ep.scope.namespace,
+            credential: grant.credential.id,
+            credential_generation: grant.credential.generation,
+            principal: grant.principal,
+            auth_form: AuthForm::Header,
+            payload,
+            signed_headers,
+            request_time_ms,
+            sni_host: String::from_utf8_lossy(conn.sni_host).to_ascii_lowercase(),
+            authority: String::from_utf8_lossy(req.authority()).into_owned(),
+            addressing: req.addressing(),
+            transport: conn.transport,
+            source: conn.source,
+        })
+    }
+
+    fn normalize(
+        &self,
+        req: &ParsedRequest<'_>,
+        ev: &VerifiedRequestEvidence,
+    ) -> Result<NormalizedOperation, S3Error> {
+        let (args, body) = match req.op() {
+            S3OperationId::PutObject => {
+                let put = put_args(req, ev)?;
+                let declared_length = put.content_length;
+                (
+                    OperationArgs::PutObject(put),
+                    BodyPlan::Relay { declared_length },
+                )
+            }
+            S3OperationId::GetObject => (OperationArgs::GetObject(get_args(req)?), BodyPlan::None),
+            // SEAM-07 INV-S3-22: only PutObject and GetObject are normalized in this version (§3.9.1); DeleteObject
+            // included, since no `Current` DELETE is wired yet (P5-3d-4)
+            _ => return Err(fail(codes::S3_OPERATION_UNSUPPORTED)),
+        };
+        let (bucket, key) = target(req)?;
+        Ok(NormalizedOperation {
+            op: req.op(),
+            request_id: *req.request_id(),
+            evidence: ev.clone(),
+            bucket,
+            key,
+            version: PublicVersionSelector::Current,
+            args,
+            body,
+            required_capabilities: Vec::new(),
+        })
+    }
+
+    fn body_validator(
+        &self,
+        req: &ParsedRequest<'_>,
+        ev: &VerifiedRequestEvidence,
+        keys: &dyn SigningKeyProvider,
+    ) -> Result<Box<dyn BodyValidator>, S3Error> {
+        let head = raw(req);
+        let auth = parse_authorization(&head).map_err(sig)?;
+        let endpoint = EndpointBindingRef {
+            binding: EndpointBinding {
+                endpoint: ev.endpoint,
+                generation: ev.endpoint_generation,
+            },
+            scope: NamespaceScope {
+                tenant: ev.tenant,
+                namespace: ev.namespace,
+            },
+        };
+        let grant: SigningKeyGrant = keys
+            .signing_key(&endpoint, req.access_key_id(), req.date(), req.region())
+            .map_err(|e| S3Error::new(e.0))?;
+        // SEAM-07 INV-S3-02: the body is checked under the credential verify accepted; a grant whose credential or
+        // generation changed fails closed, never passes
+        if grant.credential.id != ev.credential
+            || grant.credential.generation != ev.credential_generation
+            || grant.namespace_id != ev.namespace
+        {
+            return Err(fail(codes::S3_SIGNATURE_MISMATCH));
+        }
+        let wire_len = match req.framing() {
+            Framing::Length(n) => n,
+            Framing::None => 0,
+            Framing::Chunked => return Err(fail(codes::S3_MISSING_CONTENT_LENGTH)),
+        };
+        match ev.payload {
+            PayloadMode::Streaming {
+                chunk_signed: true,
+                trailer: false,
+            } => {
+                let decoded = decoded_length(req)?;
+                let chain = sigv4::chain_for(&head, &auth, &grant.k_signing).map_err(sig)?;
+                Ok(Box::new(Chunked {
+                    decoder: Decoder::new(decoded),
+                    chain,
+                    hasher: IngestHasher::new(true),
+                    wire_left: wire_len,
+                    data_left: 0,
+                    pending: None,
+                }))
+            }
+            PayloadMode::Streaming { .. } => Err(fail(codes::S3_PAYLOAD_MODE_NOT_IMPLEMENTED)),
+            PayloadMode::SignedSha256(declared) => Ok(Box::new(Plain {
+                left: wire_len,
+                hasher: IngestHasher::new(false),
+                declared: Some(declared),
+            })),
+            PayloadMode::Unsigned => Ok(Box::new(Plain {
+                left: wire_len,
+                hasher: IngestHasher::new(false),
+                declared: None,
+            })),
+        }
+    }
+
+    fn render_error(
+        &self,
+        error: &S3Error,
+        target: ErrorTarget,
+        request_id: &RequestId,
+    ) -> S3Response {
+        let resource = target.resource();
+        let e: &NvStxError = error.error();
+        let mapping = to_s3(e, resource);
+        let rid = request_id.to_text();
+        let internal = mapping.http == 500 || mapping.code == "InternalError";
+        let message = if internal {
+            // SEAM-20 §3.20 (nv-stx's conditions): an InternalError carries the code, ERR_INTERNAL's message and the
+            // request ID, nothing else; the registered code goes to the log only
+            tracing::error!(
+                err.code = error.code_name(),
+                err.kind = e.kind().public_code(),
+                err.retry = e.retry().name(),
+                err.effect = e.effect().name(),
+                resource = ?resource,
+                req = %rid,
+                "s3: an internal error rendered as InternalError; the client sees the request id only"
+            );
+            lookup(err::ERR_INTERNAL).map_or(INTERNAL_FALLBACK, |en| en.message())
+        } else {
+            e.entry()
+                .map_or(INTERNAL_FALLBACK, |en| s3_message(en.message(), en.kind()))
+        };
+        let retry_after = match (mapping.retry_after, e.retry_after()) {
+            (RetryAfterRule::Never, _) | (RetryAfterRule::WhenHintKnown, None) => None,
+            (_, Some(hint)) => Some(hint.as_secs_ceil().clamp(1, RETRY_AFTER_MAX_S)),
+            (RetryAfterRule::Always, None) => Some(1),
+        };
+        // SEAM-07 INV-S3-40: every response carries x-amz-request-id, the canonical rq_ text, equal to <RequestId>;
+        // no x-amz-id-2 and an empty <HostId/> until the SEAM-13 member secret exists (§3.22); no x-nv-stx-error-code
+        // (OD-S3-02: no manifest lists a code yet)
+        let mut headers = vec![("x-amz-request-id", rid.clone())];
+        if let Some(s) = retry_after {
+            headers.push(("Retry-After", s.to_string()));
+        }
+        // SEAM-20 INV-ERR-01: an error never renders below 400; a HEAD error is the status alone
+        if target.head_only {
+            return S3Response {
+                status: mapping.http,
+                headers,
+                body: Vec::new(),
+            };
+        }
+        headers.push(("Content-Type", "application/xml".to_owned()));
+        let mut body = String::with_capacity(256);
+        body.push_str("<?xml version=\"1.0\" encoding=\"UTF-8\"?><Error><Code>");
+        xml_text(mapping.code, &mut body);
+        body.push_str("</Code><Message>");
+        xml_text(message, &mut body);
+        body.push_str("</Message><Resource/><RequestId>");
+        xml_text(&rid, &mut body);
+        body.push_str("</RequestId><HostId/></Error>");
+        S3Response {
+            status: mapping.http,
+            headers,
+            body: body.into_bytes(),
+        }
+    }
+}
+
+/// The validator of a single-shot body (signed digest or `UNSIGNED-PAYLOAD`).
+struct Plain {
+    left: u64,
+    hasher: IngestHasher,
+    declared: Option<[u8; 32]>,
+}
+
+impl BodyValidator for Plain {
+    fn feed(&mut self, wire: &[u8], out: &mut [u8]) -> Result<Fed, S3Error> {
+        let left = usize::try_from(self.left).unwrap_or(usize::MAX);
+        let take = wire.len().min(out.len()).min(left);
+        let (Some(src), Some(dst)) = (wire.get(..take), out.get_mut(..take)) else {
+            return Err(fail(err::ERR_INTERNAL));
+        };
+        dst.copy_from_slice(src);
+        self.hasher.absorb(src);
+        self.left = self
+            .left
+            .saturating_sub(u64::try_from(take).unwrap_or(u64::MAX));
+        Ok(Fed {
+            consumed: take,
+            produced: take,
+        })
+    }
+
+    fn finish(self: Box<Self>) -> Result<FinalValidation, S3Error> {
+        if self.left != 0 {
+            return Err(fail(codes::S3_INCOMPLETE_BODY));
+        }
+        let (digest, len) = self.hasher.finish();
+        if let Some(declared) = self.declared {
+            verify_payload_digest(&declared, &digest).map_err(sig)?;
+        }
+        Ok(FinalValidation {
+            decoded_length: len,
+            received_digest: digest,
+        })
+    }
+}
+
+/// The validator of an aws-chunked body: framing, every chunk signature, the decoded length.
+struct Chunked {
+    decoder: Decoder,
+    chain: ChunkChain,
+    hasher: IngestHasher,
+    /// Wire bytes still owed by `Content-Length`; nothing past it is consumed (a pipelined next request).
+    wire_left: u64,
+    /// Data bytes still owed by the current chunk.
+    data_left: u64,
+    pending: Option<(u64, [u8; 64])>,
+}
+
+impl BodyValidator for Chunked {
+    fn feed(&mut self, wire: &[u8], out: &mut [u8]) -> Result<Fed, S3Error> {
+        let limit = usize::try_from(self.wire_left)
+            .unwrap_or(usize::MAX)
+            .min(wire.len());
+        let mut rest = wire.get(..limit).unwrap_or_default();
+        let (mut consumed, mut produced) = (0usize, 0usize);
+        while !rest.is_empty() {
+            let room = out.len().saturating_sub(produced);
+            let cap = if self.data_left > 0 {
+                rest.len().min(room)
+            } else {
+                rest.len()
+            };
+            if cap == 0 {
+                break;
+            }
+            let input = rest.get(..cap).unwrap_or_default();
+            let (n, event) = self
+                .decoder
+                .feed(input)
+                .map_err(|e| fail(chunk_code(e, &self.decoder)))?;
+            match event {
+                Some(Event::ChunkStart { size: 0, signature }) => {
+                    let digest = self
+                        .hasher
+                        .end_chunk()
+                        .ok_or_else(|| fail(err::ERR_INTERNAL))?;
+                    self.chain.step(0, &digest, &signature).map_err(sig)?;
+                }
+                Some(Event::ChunkStart { size, signature }) => {
+                    self.pending = Some((size, signature));
+                    self.data_left = size;
+                }
+                Some(Event::Data(data)) => {
+                    let end = produced
+                        .checked_add(data.len())
+                        .ok_or_else(|| fail(err::ERR_INTERNAL))?;
+                    let dst = out
+                        .get_mut(produced..end)
+                        .ok_or_else(|| fail(err::ERR_INTERNAL))?;
+                    dst.copy_from_slice(data);
+                    self.hasher.absorb(data);
+                    produced = end;
+                    self.data_left = self
+                        .data_left
+                        .saturating_sub(u64::try_from(data.len()).unwrap_or(u64::MAX));
+                }
+                Some(Event::ChunkEnd) => {
+                    let (size, signature) =
+                        self.pending.take().ok_or_else(|| fail(err::ERR_INTERNAL))?;
+                    let digest = self
+                        .hasher
+                        .end_chunk()
+                        .ok_or_else(|| fail(err::ERR_INTERNAL))?;
+                    // SEAM-07 INV-S3-20: every chunk signature verifies before the body can complete
+                    self.chain.step(size, &digest, &signature).map_err(sig)?;
+                }
+                Some(Event::End) | None => {}
+            }
+            if n == 0 && event.is_none() {
+                break;
+            }
+            consumed = consumed.saturating_add(n);
+            self.wire_left = self
+                .wire_left
+                .saturating_sub(u64::try_from(n).unwrap_or(u64::MAX));
+            rest = rest.get(n..).unwrap_or_default();
+        }
+        Ok(Fed { consumed, produced })
+    }
+
+    fn finish(self: Box<Self>) -> Result<FinalValidation, S3Error> {
+        if !(self.decoder.is_done() && self.chain.is_finished() && self.wire_left == 0) {
+            return Err(fail(codes::S3_INCOMPLETE_BODY));
+        }
+        let (digest, len) = self.hasher.finish();
+        Ok(FinalValidation {
+            decoded_length: len,
+            received_digest: digest,
+        })
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    /// DENY (rev5 M-1): a template with a placeholder renders the kind's title; neither the placeholder nor a value
+    /// that would fill it appears. PRESERVE: a template without one renders itself.
+    #[test]
+    fn ct_s3_49_a_placeholder_template_renders_the_kind_title() {
+        let shown = s3_message("Bucket {bucket} is gone.", ErrorKind::NotFound);
+        assert_eq!(shown, ErrorKind::NotFound.title());
+        assert!(!shown.contains("{bucket}") && !shown.contains("Bucket"));
+        assert_eq!(
+            s3_message("The access key is not active.", ErrorKind::Unauthenticated),
+            "The access key is not active."
+        );
+    }
+
+    /// The `Content-MD5` decoder against RFC 4648 §10 style vectors: the MD5 of "" and of "abc" (RFC 1321 A.5).
+    #[test]
+    fn content_md5_decodes_only_canonical_base64_of_16_bytes() {
+        assert_eq!(
+            base64_md5(b"1B2M2Y8AsgTpgAmY7PhCfg=="),
+            Some([
+                0xd4, 0x1d, 0x8c, 0xd9, 0x8f, 0x00, 0xb2, 0x04, 0xe9, 0x80, 0x09, 0x98, 0xec, 0xf8,
+                0x42, 0x7e
+            ])
+        );
+        assert_eq!(
+            base64_md5(b"kAFQmDzST7DWlj99KOF/cg=="),
+            Some([
+                0x90, 0x01, 0x50, 0x98, 0x3c, 0xd2, 0x4f, 0xb0, 0xd6, 0x96, 0x3f, 0x7d, 0x28, 0xe1,
+                0x7f, 0x72
+            ])
+        );
+        for bad in [
+            &b"1B2M2Y8AsgTpgAmY7PhCfh=="[..],
+            b"1B2M2Y8AsgTpgAmY7PhCfg=",
+            b"1B2M2Y8AsgTpgAmY7PhC*g==",
+            b"",
+        ] {
+            assert_eq!(base64_md5(bad), None, "{bad:?}");
+        }
+    }
+
+    #[test]
+    fn ranges_parse_one_spec_only() {
+        assert_eq!(range(b"bytes=0-9"), Some(RangeSpec::FromTo(0, 9)));
+        assert_eq!(range(b"bytes=5-"), Some(RangeSpec::From(5)));
+        assert_eq!(range(b"bytes=-3"), Some(RangeSpec::Suffix(3)));
+        for bad in [
+            &b"bytes=9-0"[..],
+            b"bytes=-0",
+            b"bytes=-",
+            b"bytes=0-1,3-4",
+            b"items=0-1",
+            b"bytes=a-1",
+        ] {
+            assert_eq!(range(bad), None, "{bad:?}");
+        }
+    }
+}

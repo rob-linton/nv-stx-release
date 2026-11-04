@@ -11,6 +11,8 @@
 //!
 //! - `sigv4` (WP-D0-16 sub-slice S1a, lane nv-stx7): the SigV4 header verifier and the streaming chunk chain
 //!   (SEAM-07 §3.6). It consumes the hashes `ingest` computes and never hashes body bytes itself.
+//! - `adapter` (C2, SEAM-07 §3.9): `Cp021Adapter`, the `nv_stx_s3::adapter::S3ProtocolAdapter` the lb holds, which
+//!   composes the modules above, and the Q7 rendering of stored user metadata.
 #![forbid(unsafe_code)]
 // Parsers of untrusted bytes must not panic (SEAM-01 §3.11).
 #![deny(
@@ -19,6 +21,7 @@
     clippy::arithmetic_side_effects
 )]
 
+pub mod adapter;
 pub mod http;
 pub mod ingest;
 pub mod op;
