@@ -371,6 +371,41 @@ fn od_md_33_refused(name: &[u8], value: &[u8]) -> bool {
             .any(|coding| !coding.is_empty() && !coding.eq_ignore_ascii_case(b"aws-chunked"))
 }
 
+/// The §3.10 headers refused on any operation in this version: server-side encryption (`501` until FF-023, no false
+/// SSE claim), grants (`501`, OD-S3-08), and the expected-owner checks, which need the bucket owner that P5-3d-2
+/// supplies (`501` until then; never ignored, since a mismatch must be `403`).
+fn refused_on_any_op(name: &[u8]) -> bool {
+    starts_with_ci(name, b"x-amz-server-side-encryption")
+        || starts_with_ci(name, b"x-amz-grant-")
+        || name.eq_ignore_ascii_case(b"x-amz-expected-bucket-owner")
+        || name.eq_ignore_ascii_case(b"x-amz-source-expected-bucket-owner")
+}
+
+/// The PutObject refusal of a §3.10 header the 0.3 operation model cannot carry or this version does not serve:
+/// `x-amz-acl` other than `private` (OD-S3-08), the Object Lock fields (§3.17), `x-amz-tagging` (OD-S3-25),
+/// `x-amz-website-redirect-location` and `x-amz-mfa` (`fields.rejected[]`), all `S3_HEADER_UNSUPPORTED` (`501`); and
+/// `x-amz-storage-class` other than `STANDARD`, `S3_STORAGE_CLASS_INVALID` (`400 InvalidStorageClass`).
+fn put_header_refusal(name: &[u8], value: &[u8]) -> Option<ErrorCode> {
+    let unmodelled: [&[u8]; 6] = [
+        b"x-amz-object-lock-mode",
+        b"x-amz-object-lock-retain-until-date",
+        b"x-amz-object-lock-legal-hold",
+        b"x-amz-tagging",
+        b"x-amz-website-redirect-location",
+        b"x-amz-mfa",
+    ];
+    if refused_on_any_op(name)
+        || unmodelled.iter().any(|u| name.eq_ignore_ascii_case(u))
+        || (name.eq_ignore_ascii_case(b"x-amz-acl") && value != b"private")
+    {
+        return Some(codes::S3_HEADER_UNSUPPORTED);
+    }
+    if name.eq_ignore_ascii_case(b"x-amz-storage-class") && value != b"STANDARD" {
+        return Some(codes::S3_STORAGE_CLASS_INVALID);
+    }
+    None
+}
+
 /// Conditional headers: `GetArgs`/`PutArgs` carry no condition yet (§3.9.1 tag 9 is reserved), so honouring them is
 /// impossible and ignoring them would change the result.
 fn conditional(name: &[u8]) -> bool {
@@ -406,6 +441,11 @@ fn put_args(req: &ParsedRequest<'_>, ev: &VerifiedRequestEvidence) -> Result<Put
         // SEAM-07 INV-S3-22: a header whose meaning cannot be stored yet is an explicit 501, never dropped (OD-MD-33)
         if od_md_33_refused(name, value) || conditional(name) {
             return Err(unsupported());
+        }
+        // SEAM-07 INV-S3-22: a §3.10 header this version does not serve is refused, never ignored (no false SSE,
+        // ACL, lock, tagging or storage-class claim)
+        if let Some(code) = put_header_refusal(name, value) {
+            return Err(fail(code));
         }
         if starts_with_ci(name, b"x-amz-meta-") {
             let n = name
@@ -459,7 +499,12 @@ fn put_args(req: &ParsedRequest<'_>, ev: &VerifiedRequestEvidence) -> Result<Put
 
 fn get_args(req: &ParsedRequest<'_>) -> Result<GetArgs, S3Error> {
     let unsupported = || fail(codes::S3_HEADER_UNSUPPORTED);
-    if req.headers().iter().any(|&(n, _)| conditional(n)) {
+    // SEAM-07 INV-S3-22: SSE-C and the other any-operation refusals of §3.10 are explicit 501s on a GET too
+    if req
+        .headers()
+        .iter()
+        .any(|&(n, _)| conditional(n) || refused_on_any_op(n))
+    {
         return Err(unsupported());
     }
     let range = match single(req.headers(), b"range") {
@@ -474,9 +519,14 @@ fn get_args(req: &ParsedRequest<'_>) -> Result<GetArgs, S3Error> {
 /// The `<Message>` of a code rendered to an S3 client (SEAM-20 §3.20): its registry template, or, while the
 /// `SafeDetail` placeholder renderer does not exist (`map/problem.rs`), the kind's title for a template with a
 /// placeholder, so a raw `{param}` is never sent.
-pub(crate) fn s3_message(template: &'static str, kind: ErrorKind) -> &'static str {
+pub(crate) fn s3_message(
+    code_name: &'static str,
+    template: &'static str,
+    kind: ErrorKind,
+) -> &'static str {
     if template.contains('{') {
         tracing::warn!(
+            err.code = code_name,
             err.kind = kind.public_code(),
             "s3: a message template with a placeholder is rendered as its kind's title"
         );
@@ -630,10 +680,6 @@ impl S3ProtocolAdapter for Cp021Adapter {
                 req.region(),
             )
             .map_err(|e| S3Error::new(e.0))?;
-        // SEAM-07 INV-S3-03: the credential's namespace is the endpoint's, else 403 with no detail
-        if grant.namespace_id != conn.endpoint.scope.namespace {
-            return Err(fail(auz::AUZ_NAMESPACE_MISMATCH));
-        }
         let expect = Expect {
             region: conn.signing_region.as_str().as_bytes(),
             now,
@@ -646,6 +692,11 @@ impl S3ProtocolAdapter for Cp021Adapter {
             &mut Scratch::default(),
         )
         .map_err(sig)?;
+        // SEAM-07 INV-S3-03: the credential's namespace is the endpoint's, else 403 with no detail; checked after the
+        // signature (§3.5 step 8, "after SigV4"), so that answer needs a valid signature
+        if grant.namespace_id != conn.endpoint.scope.namespace {
+            return Err(fail(auz::AUZ_NAMESPACE_MISMATCH));
+        }
         let payload = match verified.payload {
             sigv4::PayloadMode::SignedSha256(d) => PayloadMode::SignedSha256(d),
             sigv4::PayloadMode::Unsigned => PayloadMode::Unsigned,
@@ -806,8 +857,9 @@ impl S3ProtocolAdapter for Cp021Adapter {
             );
             lookup(err::ERR_INTERNAL).map_or(INTERNAL_FALLBACK, |en| en.message())
         } else {
-            e.entry()
-                .map_or(INTERNAL_FALLBACK, |en| s3_message(en.message(), en.kind()))
+            e.entry().map_or(INTERNAL_FALLBACK, |en| {
+                s3_message(en.name(), en.message(), en.kind())
+            })
         };
         let retry_after = match (mapping.retry_after, e.retry_after()) {
             (RetryAfterRule::Never, _) | (RetryAfterRule::WhenHintKnown, None) => None,
@@ -990,11 +1042,19 @@ mod tests {
     /// that would fill it appears. PRESERVE: a template without one renders itself.
     #[test]
     fn ct_s3_49_a_placeholder_template_renders_the_kind_title() {
-        let shown = s3_message("Bucket {bucket} is gone.", ErrorKind::NotFound);
+        let shown = s3_message(
+            "S3_TEST_PLACEHOLDER",
+            "Bucket {bucket} is gone.",
+            ErrorKind::NotFound,
+        );
         assert_eq!(shown, ErrorKind::NotFound.title());
         assert!(!shown.contains("{bucket}") && !shown.contains("Bucket"));
         assert_eq!(
-            s3_message("The access key is not active.", ErrorKind::Unauthenticated),
+            s3_message(
+                "S3_TEST_PLAIN",
+                "The access key is not active.",
+                ErrorKind::Unauthenticated
+            ),
             "The access key is not active."
         );
     }

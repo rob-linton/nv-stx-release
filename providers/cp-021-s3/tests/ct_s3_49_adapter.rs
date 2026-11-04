@@ -89,10 +89,15 @@ fn adapter() -> Cp021Adapter {
     Cp021Adapter::new(ArtifactDigest([7u8; 32]), NonZeroU64::new(3).unwrap())
 }
 
-/// A `SigningKeyProvider` that derives kSigning independently (`common::k_signing`) and counts its calls.
+/// A `SigningKeyProvider` that derives kSigning independently (`common::k_signing`) and counts its calls. Its grant
+/// names the asked endpoint's namespace and credential `id16(4)`, unless a variant says otherwise.
 struct Keys {
     calls: AtomicUsize,
     generation: u64,
+    /// A namespace other than the endpoint's (a grant answered for another namespace).
+    namespace: Option<NamespaceId>,
+    /// A credential other than `credential(..)` (the access key now resolves to another credential).
+    credential_id: Option<CredentialId>,
 }
 
 impl Keys {
@@ -103,6 +108,20 @@ impl Keys {
         Self {
             calls: AtomicUsize::new(0),
             generation,
+            namespace: None,
+            credential_id: None,
+        }
+    }
+    fn foreign_namespace() -> Self {
+        Self {
+            namespace: Some(NamespaceId::from_bytes(id16(12)).unwrap()),
+            ..Self::new()
+        }
+    }
+    fn other_credential() -> Self {
+        Self {
+            credential_id: Some(CredentialId::from_bytes(id16(14)).unwrap()),
+            ..Self::new()
         }
     }
     fn calls(&self) -> usize {
@@ -120,11 +139,15 @@ impl SigningKeyProvider for Keys {
     ) -> Result<SigningKeyGrant, SigningKeyError> {
         self.calls.fetch_add(1, Ordering::SeqCst);
         let date = std::str::from_utf8(date.as_bytes()).unwrap();
+        let mut credential = credential(self.generation);
+        if let Some(id) = self.credential_id {
+            credential.id = id;
+        }
         Ok(SigningKeyGrant {
             k_signing: Zeroizing::new(k_signing(EXAMPLE_SECRET, date, region.as_str(), "s3")),
-            credential: credential(self.generation),
+            credential,
             principal: principal(),
-            namespace_id: endpoint.scope.namespace,
+            namespace_id: self.namespace.unwrap_or(endpoint.scope.namespace),
             restriction: None,
             not_after_ms: u64::MAX,
         })
@@ -538,6 +561,35 @@ fn ct_s3_49_the_chunked_example_verifies_and_a_flipped_signature_does_not() {
     assert_eq!(rendered(&e), (403, "SignatureDoesNotMatch".into()));
 }
 
+/// SEAM-07 INV-S3-03 and §3.5 step 8 ("after SigV4"). DENY: a correctly signed example whose grant names another
+/// namespace is `AUZ_NAMESPACE_MISMATCH` (`403 AccessDenied`); the same grant with a flipped signature is
+/// `SignatureDoesNotMatch`, so the namespace answer needs a valid signature. PRESERVE: the endpoint's own namespace
+/// verifies.
+#[test]
+fn ct_s3_49_namespace_binding_is_checked_after_the_signature() {
+    let a = adapter();
+    let conn = Conn::example();
+    let t = now(EXAMPLE_TIME_MS, EXAMPLE_TIME_MS);
+    let head = wire(&s3_chunked_example());
+    let p = a.parse_head(&conn.ctx(), &head).unwrap();
+    let foreign = Keys::foreign_namespace();
+    let e = a.verify(&p, &conn.ctx(), &foreign, &t).unwrap_err();
+    assert_eq!(code(&e), "AUZ_NAMESPACE_MISMATCH");
+    assert_eq!(rendered(&e), (403, "AccessDenied".into()));
+    let mut bad = s3_chunked_example();
+    let auth = String::from_utf8(bad.get("Authorization").unwrap().to_vec()).unwrap();
+    bad.set(
+        "Authorization",
+        &auth.replacen("Signature=4f23", "Signature=5f23", 1),
+    );
+    let bad_head = wire(&bad);
+    let bp = a.parse_head(&conn.ctx(), &bad_head).unwrap();
+    let e = a.verify(&bp, &conn.ctx(), &foreign, &t).unwrap_err();
+    assert_eq!(code(&e), "S3_SIGNATURE_MISMATCH");
+    let ev = a.verify(&p, &conn.ctx(), &Keys::new(), &t).unwrap();
+    assert_eq!(ev.namespace, endpoint_ref().scope.namespace);
+}
+
 // ---------------------------------------------------------------- parse_head order (D4)
 
 /// DENY: Host ≠ SNI is `421`, before anything else is read. PRESERVE: equal hosts parse.
@@ -842,8 +894,9 @@ fn ct_s3_49_od_md_33_headers_are_501_until_stored() {
         assert_eq!(code(&e), "S3_HEADER_UNSUPPORTED", "{name}: {value}");
         assert_eq!(rendered(&e), (501, "NotImplemented".into()));
     }
-    // aws-chunked alone, STREAMING: the example normalizes to its decoded length
-    let head = wire(&s3_chunked_example());
+    // aws-chunked alone, STREAMING: the example normalizes to its decoded length (with `x-amz-storage-class:
+    // STANDARD`: the published example's REDUCED_REDUNDANCY is a 400, see ct_s3_49_storage_class_other_than_standard)
+    let head = wire(&example_with("x-amz-storage-class", "STANDARD"));
     let p = a.parse_head(&Conn::example().ctx(), &head).unwrap();
     let op = a.normalize(&p, &evidence(STREAMING)).unwrap();
     assert_eq!(
@@ -856,6 +909,192 @@ fn ct_s3_49_od_md_33_headers_are_501_until_stored() {
         OperationArgs::PutObject(put) => assert_eq!(put.content_length, 66_560),
         other => panic!("{other:?}"),
     }
+}
+
+// ---------------------------------------------------------------- §3.10 headers this version does not serve
+
+/// `normalize` of a `method` request on `/bk1/k` carrying `extra`.
+fn normalized(
+    method: &str,
+    extra: &[(&str, &str)],
+) -> Result<nv_stx_s3::op::NormalizedOperation, S3Error> {
+    let a = adapter();
+    let conn = Conn::new("ep", "ep");
+    let mut headers = vec![("Content-Length", "5")];
+    headers.extend_from_slice(extra);
+    if method == "GET" {
+        headers.remove(0);
+    }
+    let head = wire(&unverified(method, "ep", "/bk1/k", "", &headers));
+    let p = a.parse_head(&conn.ctx(), &head).unwrap();
+    a.normalize(&p, &evidence(PayloadMode::Unsigned))
+}
+
+/// DENY each of `headers` on `method` with `code` rendered as (`status`, `s3`), and PRESERVE the same request without it.
+fn refused_each(method: &str, headers: &[(&str, &str)], code_name: &str, status: u16, s3: &str) {
+    for &(name, value) in headers {
+        let e = normalized(method, &[(name, value)]).unwrap_err();
+        assert_eq!(code(&e), code_name, "{method} {name}: {value}");
+        assert_eq!(
+            rendered(&e),
+            (status, s3.into()),
+            "{method} {name}: {value}"
+        );
+    }
+    assert!(normalized(method, &[]).is_ok(), "{method} without them");
+}
+
+/// SEAM-07 §3.10 L1105 (no false SSE claim, until FF-023). DENY: SSE-S3, SSE-KMS and SSE-C headers on a PUT are
+/// `501 NotImplemented`. PRESERVE: the PUT without them.
+#[test]
+fn ct_s3_49_server_side_encryption_is_501() {
+    refused_each(
+        "PUT",
+        &[
+            ("x-amz-server-side-encryption", "AES256"),
+            ("x-amz-server-side-encryption", "aws:kms"),
+            ("x-amz-server-side-encryption-aws-kms-key-id", "k1"),
+            ("x-amz-server-side-encryption-context", "e30="),
+            ("x-amz-server-side-encryption-bucket-key-enabled", "true"),
+            ("x-amz-server-side-encryption-customer-algorithm", "AES256"),
+            ("x-amz-server-side-encryption-customer-key", "a2V5"),
+            ("x-amz-server-side-encryption-customer-key-MD5", "bWQ1"),
+        ],
+        "S3_HEADER_UNSUPPORTED",
+        501,
+        "NotImplemented",
+    );
+}
+
+/// SEAM-07 §3.10 L1105 on a GET. DENY: the SSE-C headers on a GET are `501`. PRESERVE: the GET without them.
+#[test]
+fn ct_s3_49_sse_c_on_get_is_501() {
+    refused_each(
+        "GET",
+        &[
+            ("x-amz-server-side-encryption-customer-algorithm", "AES256"),
+            ("x-amz-server-side-encryption-customer-key", "a2V5"),
+            ("x-amz-server-side-encryption-customer-key-MD5", "bWQ1"),
+        ],
+        "S3_HEADER_UNSUPPORTED",
+        501,
+        "NotImplemented",
+    );
+}
+
+/// SEAM-07 §3.10 L1103-L1104 (OD-S3-08). DENY: `x-amz-grant-*` and an `x-amz-acl` other than `private` are `501`.
+/// PRESERVE: `x-amz-acl: private`, which matches the actual semantics.
+#[test]
+fn ct_s3_49_grants_and_acls_other_than_private_are_501() {
+    refused_each(
+        "PUT",
+        &[
+            ("x-amz-grant-read", "id=1"),
+            ("x-amz-grant-full-control", "id=1"),
+            ("x-amz-acl", "public-read"),
+            ("x-amz-acl", "bucket-owner-full-control"),
+            ("x-amz-acl", "PRIVATE"),
+        ],
+        "S3_HEADER_UNSUPPORTED",
+        501,
+        "NotImplemented",
+    );
+    assert!(normalized("PUT", &[("x-amz-acl", "private")]).is_ok());
+}
+
+/// SEAM-07 §3.10 L1098 (§3.17): the 0.3 operation model carries no Object Lock field. DENY: each lock header on a PUT
+/// is `501`, never stored without its retention. PRESERVE: the PUT without them.
+#[test]
+fn ct_s3_49_object_lock_headers_are_501_until_modelled() {
+    refused_each(
+        "PUT",
+        &[
+            ("x-amz-object-lock-mode", "GOVERNANCE"),
+            (
+                "x-amz-object-lock-retain-until-date",
+                "2030-01-01T00:00:00Z",
+            ),
+            ("x-amz-object-lock-legal-hold", "ON"),
+        ],
+        "S3_HEADER_UNSUPPORTED",
+        501,
+        "NotImplemented",
+    );
+}
+
+/// SEAM-07 §3.10 L1097 (OD-S3-25): the 0.3 model carries no tag set. DENY: `x-amz-tagging` on a PUT is `501`.
+/// PRESERVE: the PUT without it.
+#[test]
+fn ct_s3_49_tagging_is_501_until_modelled() {
+    refused_each(
+        "PUT",
+        &[("x-amz-tagging", "a=b"), ("x-amz-tagging", "k1=v1&k2=v2")],
+        "S3_HEADER_UNSUPPORTED",
+        501,
+        "NotImplemented",
+    );
+}
+
+/// SEAM-07 §3.10 L1076-L1078 (`fields.rejected[]`). DENY: `x-amz-website-redirect-location` and `x-amz-mfa` on a PUT
+/// are `501`. PRESERVE: the PUT without them.
+#[test]
+fn ct_s3_49_rejected_fields_are_501() {
+    refused_each(
+        "PUT",
+        &[
+            ("x-amz-website-redirect-location", "/other"),
+            ("x-amz-mfa", "SERIAL 123456"),
+        ],
+        "S3_HEADER_UNSUPPORTED",
+        501,
+        "NotImplemented",
+    );
+}
+
+/// SEAM-07 §3.10 L1102: an expected-owner header must be compared with the bucket owner (mismatch `403`), which only
+/// P5-3d-2 supplies. DENY: on a PUT and on a GET it is `501` until then, never ignored. PRESERVE: both without it.
+#[test]
+fn ct_s3_49_expected_bucket_owner_is_501_until_p5_3d_2() {
+    for method in ["PUT", "GET"] {
+        refused_each(
+            method,
+            &[
+                ("x-amz-expected-bucket-owner", "123456789012"),
+                ("x-amz-source-expected-bucket-owner", "123456789012"),
+            ],
+            "S3_HEADER_UNSUPPORTED",
+            501,
+            "NotImplemented",
+        );
+    }
+}
+
+/// SEAM-07 §3.10 L1101. DENY: an `x-amz-storage-class` other than `STANDARD` (the published example's
+/// `REDUCED_REDUNDANCY` included) is `400 InvalidStorageClass`. PRESERVE: `STANDARD`, and no header.
+#[test]
+fn ct_s3_49_storage_class_other_than_standard_is_400() {
+    refused_each(
+        "PUT",
+        &[
+            ("x-amz-storage-class", "REDUCED_REDUNDANCY"),
+            ("x-amz-storage-class", "GLACIER"),
+            ("x-amz-storage-class", "standard"),
+        ],
+        "S3_STORAGE_CLASS_INVALID",
+        400,
+        "InvalidStorageClass",
+    );
+    assert!(normalized("PUT", &[("x-amz-storage-class", "STANDARD")]).is_ok());
+    assert!(
+        normalized(
+            "PUT",
+            &[
+                ("x-amz-storage-class", "STANDARD"),
+                ("x-amz-acl", "private")
+            ]
+        )
+        .is_ok()
+    );
 }
 
 // ---------------------------------------------------------------- the body validator (D5)
@@ -1021,6 +1260,23 @@ fn ct_s3_49_body_validator_refuses_a_changed_grant() {
     let same = Keys::new();
     assert!(example_validator(&s3_chunked_example(), &same).is_ok());
     assert_eq!(same.calls(), 1);
+}
+
+/// DENY: a re-fetched grant that names another credential, or another namespace, than the evidence fails closed with
+/// `S3_SIGNATURE_MISMATCH`. PRESERVE: the evidence's own credential and namespace build the validator.
+#[test]
+fn ct_s3_49_body_validator_refuses_another_credential_or_namespace() {
+    for (what, keys) in [
+        ("another credential", Keys::other_credential()),
+        ("another namespace", Keys::foreign_namespace()),
+    ] {
+        let Err(e) = example_validator(&s3_chunked_example(), &keys) else {
+            panic!("{what}: a validator was built");
+        };
+        assert_eq!(code(&e), "S3_SIGNATURE_MISMATCH", "{what}");
+        assert_eq!(keys.calls(), 1, "{what}");
+    }
+    assert!(example_validator(&s3_chunked_example(), &Keys::new()).is_ok());
 }
 
 // ---------------------------------------------------------------- Q7: stored user metadata on GET (D6)
