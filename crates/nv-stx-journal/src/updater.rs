@@ -876,8 +876,31 @@ mod tests {
         }
     }
 
-    /// The test user's supplementary groups other than its effective one, from `/proc/self/status`.
+    /// Whether `g` has a mapping in this process's user namespace (`/proc/self/gid_map` lines are
+    /// `<first inside> <first outside> <count>`).
+    fn gid_is_mapped(g: u32) -> bool {
+        std::fs::read_to_string("/proc/self/gid_map")
+            .unwrap()
+            .lines()
+            .any(|l| {
+                let f: Vec<u64> = l
+                    .split_whitespace()
+                    .filter_map(|v| v.parse().ok())
+                    .collect();
+                f.len() == 3 && f[0] <= u64::from(g) && u64::from(g) < f[0] + f[2]
+            })
+    }
+
+    /// The test user's supplementary groups other than its effective one that it can chown to, from
+    /// `/proc/self/status`. A group with no mapping in this user namespace reads as the kernel's overflow gid and a
+    /// chown to it is EINVAL: the aarch64 runner's nested `unshare -U` maps only the builder's own gid, so there every
+    /// supplementary group reads 65534 (measured 4 November 2026, gid_map `1000 0 1`)
     fn other_groups() -> Vec<u32> {
+        let overflow: u32 = std::fs::read_to_string("/proc/sys/kernel/overflowgid")
+            .unwrap()
+            .trim()
+            .parse()
+            .unwrap();
         let status = std::fs::read_to_string("/proc/self/status").unwrap();
         let line = |k: &str| {
             status
@@ -894,26 +917,45 @@ mod tests {
         line("Groups:")
             .split_whitespace()
             .filter_map(|g| g.parse().ok())
-            .filter(|g| *g != egid)
+            .filter(|g| *g != egid && *g != overflow && gid_is_mapped(*g))
             .collect()
     }
 
     // PRESERVE: a new journal is 0640 and takes the directory's group (SEAM-19 §3.18.3: root:nvstx-agent). When the
-    // test user has a supplementary group, the directory is given it, so the group is the fchown's doing and not the
-    // creating process's
+    // test user has a second usable group, the directory is given it, so the group is the fchown's doing and not the
+    // creating process's. With one mapped gid (the aarch64 runner) no file can have another group, so that half says so
+    // on stderr and runs where a second group exists (the x86 builder). An empty journal left by a crash, with a
+    // wrong mode, is treated as new in both cases: 0640 then shows the created-file branch ran
     #[test]
+    #[allow(clippy::print_stderr)] // reports why the distinct-group half could not run in a one-gid user namespace
     fn a_new_journal_is_0640_with_the_directory_group() {
         let root = Root::new("w-owner");
-        let dir = root.updater_dir("core-updater", 0o750, None);
         let other = other_groups().first().copied();
-        if let Some(g) = other {
-            std::os::unix::fs::chown(&dir, None, Some(g)).unwrap();
+        if other.is_none() {
+            eprintln!(
+                "a_new_journal_is_0640_with_the_directory_group: no second mapped group (gid_map {:?}); the gid check \
+                 cannot tell the fchown from the creator's egid here",
+                std::fs::read_to_string("/proc/self/gid_map").unwrap()
+            );
         }
-        let dir_gid = std::fs::metadata(&dir).unwrap().gid();
-        assert_eq!(append(&root, &dir, 1, Step::Accepted), Ok(2));
-        let m = std::fs::metadata(journal_path(&dir)).unwrap();
-        assert_eq!(m.mode() & 0o7777, JOURNAL_MODE);
-        assert_eq!(m.gid(), dir_gid, "supplementary group used: {other:?}");
+        for (name, journal) in [
+            ("core-updater", None),
+            ("crashed-empty", Some((&[][..], 0o600))),
+        ] {
+            let dir = root.updater_dir(name, 0o750, journal);
+            if let Some(g) = other {
+                std::os::unix::fs::chown(&dir, None, Some(g)).unwrap();
+            }
+            let dir_gid = std::fs::metadata(&dir).unwrap().gid();
+            assert_eq!(append(&root, &dir, 1, Step::Accepted), Ok(2), "{name}");
+            let m = std::fs::metadata(journal_path(&dir)).unwrap();
+            assert_eq!(m.mode() & 0o7777, JOURNAL_MODE, "{name}");
+            assert_eq!(
+                m.gid(),
+                dir_gid,
+                "{name}: supplementary group used: {other:?}"
+            );
+        }
     }
 
     // PRESERVE: a torn tail is cut and the next step goes right after the good frames; the reader agrees. A long zero
