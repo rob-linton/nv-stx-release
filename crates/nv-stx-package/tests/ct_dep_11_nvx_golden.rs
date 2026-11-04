@@ -24,7 +24,7 @@ use std::num::NonZeroU64;
 use std::path::{Path, PathBuf};
 
 const NOW: u64 = 1_793_491_200; // 2026-11-01T00:00:00Z, the reference's default
-const CASES: usize = 113; // 10 new V8 goldens in SEAM-19 0.19 (SEAM-16 0.11 §3.6.1); 9 extension goldens in 0.18
+const CASES: usize = 117; // 4 step-5 version-fact goldens in SEAM-19 0.32; 10 V8 goldens in 0.19 (SEAM-16 0.11 §3.6.1); 9 extension goldens in 0.18
 const POLICIES: usize = 3;
 /// The Rust codes allowed where the reference says `REFERENCE_UNSUPPORTED` (an explicit set, agreed with nv-stx3 and
 /// nv-stx4): at step 8 a plugin/provider artifact that passes V10 and V12 must be refused for the checks this
@@ -195,12 +195,12 @@ fn ct_dep_11_rust_verifier_agrees_with_the_reference() {
     for name in &names {
         let blob = std::fs::read(d.join(format!("{name}.nvx"))).unwrap();
         let meta = json(&d.join(format!("{name}.expect.json")));
-        // F24 (the SEAM-19 §3.14 fixtures): every expect file carries the document version it was generated under.
-        // This crate's SEAM_VERSION equals the catalogue (cargo xtask check-seams), so a stale stamp means the set
-        // was not regenerated with the seam
+        // The SEAM-19 §3.14 fixtures: every expect file carries the SEAM-19 version of the tree, a derived region the
+        // stamp PR moves with the catalogue (SEAM-01 INV-WS-63). This crate's SEAM_VERSION is derived the same way,
+        // so a difference is a hand edit or a missed stamp, never a missed regeneration
         if meta["seam"] != "SEAM-19" || meta["seam_version"] != nv_stx_package::SEAM_VERSION {
             failures.push(format!(
-                "{name}: seam {} version {}, want SEAM-19 {:?}; regenerate with tools/fixture-ref/nvx.py",
+                "{name}: seam {} version {}, want SEAM-19 {:?}; a hand edit or a missed stamp (cargo xtask seam-stamp)",
                 meta["seam"],
                 meta["seam_version"],
                 nv_stx_package::SEAM_VERSION

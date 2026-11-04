@@ -136,7 +136,7 @@ const FABRIC: &str = "devices/virtual/nvme-fabrics/ctl/nvme1";
 fn fsp01(name: &str) -> Tree {
     let t = Tree::new(name);
     t.file(&format!("{PCI}/transport"), "pcie\n");
-    t.file(&format!("{PCI}/serial"), "62T2001GNSJ4        \n");
+    t.file(&format!("{PCI}/serial"), "FAKE0BOOT001        \n");
     t.file(
         &format!("{PCI}/subsysnqn"),
         "nqn.2014.08.org.nvmexpress:boot\n",
@@ -158,7 +158,7 @@ fn fsp01(name: &str) -> Tree {
         &format!("{SUBSYS}/subsysnqn"),
         "nqn.2026-10.fsp01:kingston\n",
     );
-    t.file(&format!("{SUBSYS}/serial"), "9a42e09bde702f6de890\n");
+    t.file(&format!("{SUBSYS}/serial"), "da7ad15c000000000001\n");
     t.file(&format!("{SUBSYS}/nvme1n1/dev"), "259:4\n");
     t.link("class/block/nvme1n1", &format!("{SUBSYS}/nvme1n1"));
     t.file(&format!("{FABRIC}/transport"), "rdma\n");
@@ -245,7 +245,7 @@ fn ct_pf_32_unit_fsp01_sysfs_and_mountinfo_end_to_end() {
     assert_eq!(boot.nvme_transport.as_deref(), Some("pcie\n"));
     assert_eq!(boot.identity.kind, DeviceIdKind::Nguid);
     assert_eq!(boot.identity.id, (1u8..=16).collect::<Vec<_>>());
-    assert_eq!(boot.identity.serial, "62T2001GNSJ4");
+    assert_eq!(boot.identity.serial, "FAKE0BOOT001");
 
     let data = disk(&disks, "nvme1n1");
     assert_eq!(
@@ -254,7 +254,7 @@ fn ct_pf_32_unit_fsp01_sysfs_and_mountinfo_end_to_end() {
     );
     assert_eq!(
         (data.identity.kind, data.identity.serial.as_str()),
-        (DeviceIdKind::None, "9a42e09bde702f6de890")
+        (DeviceIdKind::None, "da7ad15c000000000001")
     );
     assert_eq!(
         (

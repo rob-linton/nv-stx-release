@@ -2011,6 +2011,7 @@ dependencies = [
  "nv-stx-telemetry",
  "nv-stx-topology",
  "nv-stx-types",
+ "tracing",
 ]
 
 [[package]]
@@ -2194,6 +2195,7 @@ dependencies = [
  "aws-lc-rs",
  "nv-stx-auth",
  "nv-stx-errors",
+ "nv-stx-format",
  "nv-stx-identity",
  "nv-stx-metadata",
  "nv-stx-types",
@@ -2359,6 +2361,7 @@ dependencies = [
  "crc-fast",
  "crc32c",
  "md-5",
+ "nv-stx-config",
  "nv-stx-dcbor",
  "nv-stx-errors",
  "nv-stx-net",
@@ -2388,8 +2391,10 @@ dependencies = [
  "nv-stx-errors",
  "nv-stx-metadata",
  "nv-stx-mint-seal",
+ "nv-stx-s3",
  "nv-stx-transport",
  "nv-stx-types",
+ "tracing",
 ]
 
 [[package]]
@@ -2744,6 +2749,7 @@ dependencies = [
 name = "nv-stx-telemetry"
 version = "0.1.0"
 dependencies = [
+ "prost 0.14.4",
  "serde_json",
 ]
 

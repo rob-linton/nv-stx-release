@@ -1,0 +1,33 @@
+; x-nv-stx-seam: SEAM-13
+; x-nv-stx-seam-version: 0.25
+;
+; SEAM-13 §3.3 `IdentityFloors`: the payload of SEAM-19 host-journal record 0x8013 (critical), payload_version 1
+; (0.26). One SEAM-02 §3.16b `nvstx-dcbor-v1` map with uint keys, decoded strictly: an unknown key, a missing required
+; key, a non-canonical encoding or another payload_version is refused, never skipped. A new field is payload_version 2.
+; Codec: crates/nv-stx-identity/src/floors.rs. Independent reference and vectors: tools/fixture-ref/identity_floors_ref.py,
+; crates/nv-stx-identity/tests/vectors/identity-floors-v1.txt (CT-ID-70).
+;
+; floor_mac = HMAC-SHA-256(K, "nv-stx/identity-floors/v1" || 0x00 || dcbor(the map of keys 1..9)), with
+; K = ServiceKeyStore::derive_secret("mk", "nv-stx/identity-floors-mac/v1") (§3.5 baseline item 3). Tamper evidence
+; only, not a boundary against root on the card (MVP §3 L260).
+;
+; Rules beyond the CDDL (§3.3): node_id and cluster_id are never all zero (SEAM-02 INV-DM-24); role keys are SEAM-02
+; ServiceRole codes; between consecutive records nothing decreases or disappears (check_step), and the last record
+; agrees with the SEAM-19 0x8050 mode record (check_mode).
+
+identity-floors-v1 = {
+  1 => bstr .size 16,          ; node_id
+  ? 2 => bstr .size 16,        ; cluster_id (absent = not joined)
+  3 => uint .ge 1,             ; key_epoch
+  4 => bstr .size 32,          ; mk_fingerprint (§3.5 NodeFingerprint)
+  5 => uint .ge 1,             ; development_epoch
+  6 => node-mode,              ; mode at the last floor advance
+  ? 7 => uint .ge 1,           ; trust_bundle_generation
+  ? 8 => uint .ge 1,           ; revocation_feed_generation
+  9 => { * role-code => uint .ge 1 },  ; role_admission: last accepted AdmissionGeneration per role
+  10 => bstr .size 32,         ; floor_mac
+}
+
+node-mode = 0..4               ; SEAM-19 §3.21 NodeMode tag: 0 production, 1 entering_development, 2 development,
+                               ; 3 disabling, 4 production_ineligible
+role-code = 1..10              ; SEAM-02 ServiceRole code (1 agent ... 10 frontend)

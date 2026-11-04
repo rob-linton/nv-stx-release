@@ -1580,6 +1580,22 @@ mod tests {
         // PRESERVE: the same feature name on a package the seal does not name
         let f = audit(&[n("nv-stx-transport", &["scratch-fixture"])], &with_seal);
         assert!(f.ok(), "{f:?}");
+        // since SEAM-01 0.58, the agent's sealed `bed-probe-root` (no grantee). DENY: in the agent's own artifact graph, by
+        // the table and by name. PRESERVE: the agent's `generic` profile feature set passes
+        let agent = |nodes: &[Node], l: &Layers| {
+            let mut f = Findings::default();
+            audit_graph("nv-stx-agent", "card", nodes, l, &mut f);
+            f
+        };
+        let f = agent(&[n("nv-stx-agent", &["bed-probe-root"])], &l);
+        assert!(f.has("nv-stx-agent/bed-probe-root"), "{f:?}");
+        assert!(forbidden_feature("bed-probe-root"));
+        assert!(
+            l.dev_only_grants()
+                .contains_key("nv-stx-agent/bed-probe-root")
+        );
+        let f = agent(&[n("nv-stx-agent", &["generic"])], &l);
+        assert!(f.ok(), "{f:?}");
     }
 
     #[test]

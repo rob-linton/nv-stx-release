@@ -777,7 +777,7 @@ fn authority_head(
     mode: Mode,
     results: &[scenarios::Outcome],
 ) -> serde_json::Value {
-    let cases: serde_json::Map<String, serde_json::Value> = results
+    let mut cases: serde_json::Map<String, serde_json::Value> = results
         .iter()
         .map(|(n, r)| {
             let s = match r {
@@ -787,9 +787,17 @@ fn authority_head(
             ((*n).to_owned(), serde_json::Value::String(s))
         })
         .collect();
+    // the LB adapter scenarios a bed or card binary cannot contain (no test-doubles): listed, never pass or fail
+    for n in scenarios::not_built() {
+        cases.insert(
+            (*n).to_owned(),
+            serde_json::Value::String(scenarios::NOT_BUILT_REASON.to_owned()),
+        );
+    }
     serde_json::json!({"tool": "tikv-pd-fit", "step": "authority", "verdict": v, "reason": reason,
         "harness": if harness_healthy { "healthy" } else { "unhealthy" },
-        "labels": mode.labels(), "host": mode.name(), "offcard": mode != Mode::Card, "scenarios": cases})
+        "labels": mode.labels(), "host": mode.name(), "offcard": mode != Mode::Card, "scenarios": cases,
+        "not_built": scenarios::not_built()})
 }
 
 /// D36 WP-D0-14 S2-min-a T2: start single-member PD and TiKV with TLS under a run-scoped `meta` CA and the SEAM-13
@@ -871,7 +879,9 @@ fn cmd_authority(bin: &Path, root: &str, source: &str, mode: Mode) -> Result<(),
     let post_start = health::probe_with(get);
 
     let tls = nv_stx_cp_019_tikv_metadata::client::MetaTls {
-        ca: PathBuf::from(&files.ca),
+        ca: nv_stx_cp_019_tikv_metadata::client::MetaCaBundle::from_meta_plane_pem(PathBuf::from(
+            &files.ca,
+        )),
         cert: PathBuf::from(client_cert),
         key: PathBuf::from(client_key),
     };
@@ -932,6 +942,35 @@ mod tests {
         let f = authority_head(v, &r, true, gh, &bad);
         assert_eq!(f["verdict"], "fail");
         assert_eq!(f["scenarios"]["s3_namespace_isolation"], "fail: leak");
+    }
+
+    /// GuardStandIns is sealed (the #618 owner follow-up): the LB adapter scenarios exist only with CP-019's
+    /// `test-doubles` door. Without it they are listed `not-built`, never `pass` or `fail` and never dropped; with it,
+    /// nothing is listed.
+    #[test]
+    fn lb_adapter_scenarios_are_not_built_without_the_door() {
+        let gh = Mode::GenericHost;
+        let ok: Vec<scenarios::Outcome> = vec![("s1_publication", Ok(()))];
+        let (v, r) = scenarios::verdict(&ok, true);
+        let head = authority_head(v, &r, true, gh, &ok);
+        let nb = scenarios::not_built();
+        if cfg!(feature = "test-doubles") {
+            assert!(nb.is_empty(), "{nb:?}");
+        } else {
+            let mut want = vec!["s9_read_policy_state", "s11_resolve_read"];
+            if cfg!(feature = "bed-config-source") {
+                want.insert(1, "s10_bed_seed_lookup_credential");
+            }
+            assert_eq!(nb, want.as_slice());
+        }
+        assert_eq!(head["not_built"], serde_json::json!(nb));
+        for n in nb {
+            assert_eq!(head["scenarios"][*n], scenarios::NOT_BUILT_REASON, "{n}");
+            assert!(!scenarios::NOT_BUILT_REASON.starts_with("pass"));
+            assert!(!scenarios::NOT_BUILT_REASON.starts_with("fail"));
+        }
+        // a not-built scenario never turns the run's own verdict
+        assert_eq!(head["verdict"], "pass");
     }
 
     /// The run plan keys on these exact pretty-printed lines (tests/benchmarks/m0/runs/README.md).

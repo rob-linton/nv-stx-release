@@ -23,6 +23,7 @@
 use core::future::Future;
 use core::num::{NonZeroU16, NonZeroU64};
 
+use crate::token_seal::{RingKey, TokenRootRing, TokenSealer};
 use nv_stx_auth::AuthError;
 use nv_stx_auth::action::ActionId;
 use nv_stx_auth::s3cred::{
@@ -53,11 +54,18 @@ use nv_stx_types::generation::EndpointGeneration;
 use nv_stx_types::generation::{
     NamespaceEpoch, PolicyGeneration, ProfileVersion, ProviderProfileGeneration,
 };
-use nv_stx_types::id::{BucketId, CredentialId, EndpointId, NamespaceProfileId, PrincipalId};
+use nv_stx_types::id::{
+    BucketId, ClusterId, CredentialId, EndpointId, NamespaceProfileId, NodeId, PrincipalId,
+};
 use nv_stx_types::profile::TrustClass;
+use nv_stx_types::topology::InstanceRef;
 use nv_stx_types::{
     NamespaceScope, PolicyGuardKey, ProviderRef, Selection, ServiceInstanceRef, ServiceRole,
 };
+
+#[path = "lb_adapter_resolve.rs"]
+mod resolve;
+pub use resolve::{LAYOUT_V1, PLAN_TTL_MS, TOKEN_LIFETIME_MS};
 use zeroize::Zeroizing;
 
 /// An endpoint's namespace at its current generation (SEAM-12 §3.8 EndpointRecord; SEAM-03 §3.16 acceptance rule).
@@ -105,11 +113,66 @@ pub trait PolicyStateStore: Send + Sync {
     fn snapshot(&self) -> impl Future<Output = Result<Self::Snapshot, MdError>> + Send;
 }
 
+/// The seal of [`GuardStandIns`] (lane nv-stx's #618 owner follow-up 1). The module is not `pub`, so no crate outside
+/// CP-019 can name `Sealed`, and so none can implement `GuardStandIns`. The one door is
+/// `test_doubles::GuardStandInsSeal`, which exists only in `cfg(test)` and `test-doubles` builds, for CP-019's own
+/// out-of-crate test targets (the `tikv-pd-fit` scenarios); `test-doubles` is sealed by SEAM-01 `[mint.dev-only]` and
+/// refused by `xtask dist`.
+// SEAM-03 INV-MD-61 OD-MD-29: only CP-019 (and test-doubles builds) may serve stand-in guard values
+pub(crate) mod seal {
+    /// Implemented only inside CP-019, beside each `GuardStandIns` implementation.
+    pub trait Sealed {}
+}
+
 /// Guard generations that have no MD record or body yet (SEAM-03 §3.16 skeleton item (d)). Since 0.21 the `0x08`
 /// credential generation is read from the record itself and is no longer a stand-in.
+///
+/// **Sealed.** Only CP-019 implements it: [`NoStandIns`] (every product build), `bed_source::BedConfigSource` and its
+/// shared form `bed_source::SharedBedSource` (`bed-config-source`) and the `test_doubles` fixture. A crate outside CP-019 cannot, because the supertrait's module
+/// is private. In a `test-doubles` build, CP-019's own test targets go through `test_doubles::GuardStandInsSeal`. This
+/// door, compiled only with that feature:
+#[cfg_attr(not(feature = "test-doubles"), doc = "```compile_fail")]
+#[cfg_attr(feature = "test-doubles", doc = "```")]
+/// use core::num::NonZeroU64;
+/// use nv_stx_cp_019_tikv_metadata::lb_adapter::{GuardStandIns, NamespaceAuthorityStandIn};
+/// use nv_stx_cp_019_tikv_metadata::test_doubles::GuardStandInsSeal;
+/// use nv_stx_types::NamespaceScope;
+/// use nv_stx_types::id::PrincipalId;
+/// struct Outside;
+/// impl GuardStandInsSeal for Outside {}
+/// impl GuardStandIns for Outside {
+///     fn principal_mirror(&self, _: &NamespaceScope, _: &PrincipalId) -> Option<NonZeroU64> { None }
+///     fn tenant_mirror(&self, _: &NamespaceScope) -> Option<NonZeroU64> { None }
+///     fn namespace_owner(&self, _: &NamespaceScope) -> Option<PrincipalId> { None }
+///     fn namespace_authority(&self, _: &NamespaceScope) -> Option<NamespaceAuthorityStandIn> { None }
+/// }
+/// ```
+///
+/// In every build, an outside type without the seal is refused:
+///
+/// ```compile_fail
+/// use core::num::NonZeroU64;
+/// use nv_stx_cp_019_tikv_metadata::lb_adapter::{GuardStandIns, NamespaceAuthorityStandIn};
+/// use nv_stx_types::NamespaceScope;
+/// use nv_stx_types::id::PrincipalId;
+/// struct Outside;
+/// impl GuardStandIns for Outside {
+///     fn principal_mirror(&self, _: &NamespaceScope, _: &PrincipalId) -> Option<NonZeroU64> { None }
+///     fn tenant_mirror(&self, _: &NamespaceScope) -> Option<NonZeroU64> { None }
+///     fn namespace_owner(&self, _: &NamespaceScope) -> Option<PrincipalId> { None }
+///     fn namespace_authority(&self, _: &NamespaceScope) -> Option<NamespaceAuthorityStandIn> { None }
+/// }
+/// ```
+///
+/// and so is naming the seal's private path:
+///
+/// ```compile_fail
+/// struct Outside;
+/// impl nv_stx_cp_019_tikv_metadata::lb_adapter::seal::Sealed for Outside {}
+/// ```
 // SEAM-03 INV-MD-61 OD-MD-29: a skeleton port; implemented by the sealed test-doubles fixture and the bed-only source
 // until the owners' records land (the OD-MD-24 principal and tenant mirrors, SEAM-14 TenantRecord.root_principal)
-pub trait GuardStandIns: Send + Sync {
+pub trait GuardStandIns: seal::Sealed + Send + Sync {
     /// The namespace mirror of a principal's state generation.
     fn principal_mirror(
         &self,
@@ -172,6 +235,8 @@ impl NamespaceAuthorityStandIn {
 #[derive(Clone, Copy, Debug, Default)]
 pub struct NoStandIns;
 
+impl seal::Sealed for NoStandIns {}
+
 // SEAM-03 INV-MD-61 OD-MD-36: a release build never serves a stand-in; every value here is "not held"
 impl GuardStandIns for NoStandIns {
     fn principal_mirror(&self, _: &NamespaceScope, _: &PrincipalId) -> Option<NonZeroU64> {
@@ -192,18 +257,54 @@ impl GuardStandIns for NoStandIns {
 /// assignments, the metadata store, the guard stand-ins, the `s3-credential-seal` opener and the trusted clock. Storage
 /// builds them from `TikvAuthority` plus the bed source in a bed build, or from the sealed fixture in tests; an
 /// operation that needs no port of a kind takes `()` there.
-pub struct AdapterPorts<E, S, P, G, O, K> {
+pub struct AdapterPorts<E, S, P, G, O, K, R, H> {
     pub endpoints: E,
     pub assignments: S,
     pub store: P,
     pub guards: G,
     pub opener: O,
     pub clock: K,
+    /// (0.22) The `cp019-token-root` ring that seals `ResolveRead`'s kind-8 tokens.
+    pub ring: R,
+    /// (0.22) Node → the storage instance serving it, for `ResolveRead`'s candidates.
+    pub holders: H,
+    /// (0.22) The cluster's `authority_id` for sealed tokens (OD-MD-29 stand-in until the cluster identity record).
+    pub cluster: ClusterId,
 }
 
-/// The adapter server over its ports.
-pub struct LbAdapter<E, S, P, G, O, K> {
-    ports: AdapterPorts<E, S, P, G, O, K>,
+/// The adapter server over its ports. It holds one long-lived [`TokenSealer`], so the per-key seal counters
+/// (SEAM-03 §3.10) count every token this server seals.
+pub struct LbAdapter<E, S, P, G, O, K, R, H> {
+    ports: AdapterPorts<E, S, P, G, O, K, R, H>,
+    sealer: TokenSealer,
+}
+
+/// The storage instance a node's records are served by (SEAM-11 ServiceAssignment / instance records; SEAM-03 0.22
+/// §3.16 skeleton item (f)). `None` when the node has no current instance: that placement is skipped, never guessed.
+// SEAM-03 INV-MD-33 OD-MD-29: a skeleton port; implemented by the sealed fixture and the bed-only source until SEAM-11's
+// records replace it. A hint, never authority: no candidate is never an error (the LB falls back)
+pub trait HolderDirectory: Send + Sync {
+    /// The current instance serving `node`.
+    fn instance_of(&self, node: &NodeId) -> Option<InstanceRef>;
+}
+
+/// No holders: every answer has zero candidates and the LB falls back (D-open-2). For adapters whose tests do not
+/// exercise `ResolveRead`.
+impl HolderDirectory for () {
+    fn instance_of(&self, _: &NodeId) -> Option<InstanceRef> {
+        None
+    }
+}
+
+/// No ring: nothing can be sealed, so a `ResolveRead` that reaches the seal step answers `ERR_INTERNAL`. For adapters
+/// whose tests do not exercise `ResolveRead`.
+impl TokenRootRing for () {
+    fn key(&self, _: u32) -> Option<RingKey<'_>> {
+        None
+    }
+    fn active(&self) -> Option<u32> {
+        None
+    }
 }
 
 /// SEAM-08 §3.20 C2 method IDs (SEAM-08 table "Method | ID"; this crate never imports SEAM-08's protos). ID 5 is
@@ -254,15 +355,23 @@ fn auth_error(e: AuthError) -> NvStxError {
     })
 }
 
-impl<E, S, P, G, O, K> LbAdapter<E, S, P, G, O, K> {
+impl<E, S, P, G, O, K, R, H> LbAdapter<E, S, P, G, O, K, R, H> {
     /// Composes the adapter over its ports.
-    pub fn new(ports: AdapterPorts<E, S, P, G, O, K>) -> Self {
-        Self { ports }
+    pub fn new(ports: AdapterPorts<E, S, P, G, O, K, R, H>) -> Self {
+        Self {
+            ports,
+            sealer: TokenSealer::new(),
+        }
     }
 
     /// The ports the adapter was built with.
-    pub fn ports(&self) -> &AdapterPorts<E, S, P, G, O, K> {
+    pub fn ports(&self) -> &AdapterPorts<E, S, P, G, O, K, R, H> {
         &self.ports
+    }
+
+    /// The adapter's token sealer (its seal counters).
+    pub fn sealer(&self) -> &TokenSealer {
+        &self.sealer
     }
 }
 
@@ -302,7 +411,7 @@ impl<T: Clock> Clock for ByRef<'_, T> {
     }
 }
 
-impl<E, S, P, G, O, K> LbAdapter<E, S, P, G, O, K>
+impl<E, S, P, G, O, K, R, H> LbAdapter<E, S, P, G, O, K, R, H>
 where
     E: EndpointDirectory,
     S: ServiceAssignments,
@@ -495,7 +604,7 @@ fn credential_record(
     })
 }
 
-impl<E, S, P, G, O, K> LbAdapter<E, S, P, G, O, K>
+impl<E, S, P, G, O, K, R, H> LbAdapter<E, S, P, G, O, K, R, H>
 where
     E: EndpointDirectory,
     S: ServiceAssignments,
@@ -503,6 +612,8 @@ where
     G: GuardStandIns,
     O: SecretOpener,
     K: Clock,
+    R: TokenRootRing,
+    H: HolderDirectory,
 {
     /// One C2 META request (SEAM-08 §3.20): `method` and its encoded body from the authenticated `peer`, dispatched to
     /// the operation that serves it. Storage wires its C2 side to this.
@@ -510,9 +621,9 @@ where
     /// # Errors
     /// - [`ServeMetaError::MethodUnsupported`]: not a C2 method ID (ID 5, reserved, included).
     /// - [`ServeMetaError::Failed`] with `ERR_FEATURE_DISABLED`: a C2 method outside the single-node skeleton subset
-    ///   (OD-MD-29 (a): `ResolveRead` until D12 part 4b, `PageWindow`, `SubscribeInvalidations`, `LookupLimits`,
-    ///   `AppendMeterCheckpoint`, `ReadTimeState`); refused before any read.
-    /// - [`ServeMetaError::Failed`] with the operation's own documented codes otherwise.
+    ///   (OD-MD-29 (a): `PageWindow`, `SubscribeInvalidations`, `LookupLimits`, `AppendMeterCheckpoint`,
+    ///   `ReadTimeState`); refused before any read.
+    /// - [`ServeMetaError::Failed`] with the operation's own documented codes otherwise (0.22: `ResolveRead` is served).
     pub async fn serve_meta(
         &self,
         peer: &ServiceInstanceRef,
@@ -529,9 +640,13 @@ where
                 .await
                 .map(Zeroizing::new)
                 .map_err(ServeMetaError::Failed),
+            method::RESOLVE_READ => self
+                .resolve_read(peer, body)
+                .await
+                .map(Zeroizing::new)
+                .map_err(ServeMetaError::Failed),
             // SEAM-03 INV-MD-34 OD-MD-29: the closed C2 set outside the skeleton subset is refused, never answered
-            method::RESOLVE_READ
-            | method::PAGE_WINDOW
+            method::PAGE_WINDOW
             | method::SUBSCRIBE_INVALIDATIONS
             | method::LOOKUP_LIMITS
             | method::APPEND_METER_CHECKPOINT
@@ -543,7 +658,7 @@ where
     }
 }
 
-impl<E, S, P, G, O, K> LbAdapter<E, S, P, G, O, K>
+impl<E, S, P, G, O, K, R, H> LbAdapter<E, S, P, G, O, K, R, H>
 where
     E: EndpointDirectory,
     S: ServiceAssignments,

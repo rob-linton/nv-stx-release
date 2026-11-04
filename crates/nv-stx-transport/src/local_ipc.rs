@@ -4,6 +4,8 @@
 //! [`seqpacket`]: the `SOCK_SEQPACKET` control-session socket both services open (WP-D0-16 P5-3c), which neither std nor
 //! tokio provides.
 
+/// `PayloadChannelBind` v1, a channel's first frame (SEAM-09 §3.13 "Binding", 0.13).
+pub mod bind;
 pub mod channel;
 /// 1..=K payload channels per (session, namespace): the acceptor's ledger (SEAM-09 §3.13 "Channel set", 0.8).
 pub mod channels;

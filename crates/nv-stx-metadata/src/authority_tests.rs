@@ -55,7 +55,9 @@ test_id!(
     CommitId,
     PrincipalId,
     CredentialId,
-    ClusterId
+    ClusterId,
+    ManifestId,
+    RecordId
 );
 
 fn id<T: TestId>(b: u8) -> T {
@@ -240,6 +242,47 @@ fn t2c_encode_in_equals_encode_under_a_scope_of_that_namespace() {
     both(&BucketRecordKey { bucket }, &s, &ns, &other);
     both(&BucketPolicyDocumentKey { bucket }, &s, &ns, &other);
     both(&S3CredentialByIdKey { credential: cred }, &s, &ns, &other);
+    // the ResolveRead read set (SEAM-03 0.22, §3.16 skeleton item (f))
+    let (key, generation) = (okey(b"photos/a.jpg"), id::<InternalGenerationId>(0x77));
+    both(
+        &ObjectHeadKey {
+            bucket,
+            key: key.clone(),
+        },
+        &s,
+        &ns,
+        &other,
+    );
+    both(
+        &ObjectVersionKey {
+            bucket,
+            key: key.clone(),
+            generation,
+        },
+        &s,
+        &ns,
+        &other,
+    );
+    both(
+        &VersionReleaseRowKey {
+            bucket,
+            key,
+            generation,
+        },
+        &s,
+        &ns,
+        &other,
+    );
+    both(
+        &ManifestPageKey {
+            manifest: id(0x5C),
+            page: 0,
+        },
+        &s,
+        &ns,
+        &other,
+    );
+    both(&RecordDirectoryKey { record: id(0x5D) }, &s, &ns, &other);
     // the same refusals on both paths
     let bad = PolicyStripeKey {
         scope: StripeScope::Namespace,

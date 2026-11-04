@@ -1,0 +1,280 @@
+//! Q8: storage hosts CP-019's LB adapter and answers nv-stx-lb's C2 META calls (SEAM-03 OD-MD-29; the XO's Q1 (b)
+//! ruling, C1-C5; SEAM-03 0.26 §3.16 skeleton item (e)). Only in a `bed-config-source` build,
+//! and only when the configuration names `[metadata] bed_source` ([`crate::config::BED_SOURCE_KEY`]).
+//!
+//! [`build`] runs before READY, in this order, and any refusal stops the start:
+//! 1. C2, the runtime gate: storage's service leaf (serverAuth, to `identity.files.trust_bundle`) and its meta-plane
+//!    leaf (clientAuth, to `identity.files.metadata_trust_bundle`) are verified as SEAM-13 `VerifiedLeaf`s and must
+//!    name one `dev-*` trust domain ([`verified_domain`]); a `prod` leaf or two domains refuse (78);
+//! 2. CP-019's `BedConfigSource` loads the file for that domain, once; one [`SharedBedSource`] fills the six bed ports
+//!    (78 on any refusal of the file);
+//! 3. the private `identity.files.metadata_key` passes storage's own key-file rule on the descriptor (78);
+//! 4. CP-019 connects to PD with mutual TLS whose CA is the meta-plane bundle ([`MetaCaBundle`], never the
+//!    service-plane `trust_bundle`), within [`PD_CONNECT_TIMEOUT`]; a failure is 70 (a restart may fix it).
+//!
+//! The resulting [`MetaHost`] serves each validated META request on the calling session thread through the process
+//! runtime's handle, bounded by the envelope's budget and [`MAX_META_CALL`]; a bound that runs out is
+//! `ERR_DEADLINE_EXCEEDED` (status 23 through `meta_status_for`). Nothing here logs a body or any key material.
+// SEAM-03 INV-MD-61 OD-MD-29: every bed stand-in here leaves with its owner's record or API (C4: never T1-100 evidence)
+
+use std::path::Path;
+use std::sync::Arc;
+use std::time::Duration;
+
+use nv_stx_auth::s3cred::{Clock, SecretOpener};
+use nv_stx_cp_019_tikv_metadata::authority::TikvAuthority;
+use nv_stx_cp_019_tikv_metadata::bed_source::{
+    BedConfigSource, BedHostClock, DevTrustDomain, SharedBedSource,
+};
+use nv_stx_cp_019_tikv_metadata::client::{MetaCaBundle, MetaTls};
+use nv_stx_cp_019_tikv_metadata::lb_adapter::{
+    AdapterPorts, EndpointDirectory, GuardStandIns, HolderDirectory, LbAdapter, PolicyStateStore,
+    ServeMetaError, ServiceAssignments,
+};
+use nv_stx_cp_019_tikv_metadata::token_seal::TokenRootRing;
+use nv_stx_errors::{NvStxError, err};
+use nv_stx_identity::cert::{self, CertificateDer, UnixTime};
+use nv_stx_identity::names::{LeafUsage, VerifiedLeaf};
+use nv_stx_types::ServiceInstanceRef;
+use zeroize::Zeroizing;
+
+use crate::acceptor::{
+    BedIdentity, MetaAnchors, MetaFailure, MetaServe, ServiceAnchors, read_identity_file,
+};
+use crate::config::{BED_SOURCE_KEY, StorageConfig};
+
+/// The longest one META call may block its session thread, whatever the envelope's budget.
+pub(crate) const MAX_META_CALL: Duration = Duration::from_secs(5);
+/// The longest the start waits for CP-019's PD connection.
+pub(crate) const PD_CONNECT_TIMEOUT: Duration = Duration::from_secs(10);
+/// CP-019's per-request TiKV timeout (inside [`MAX_META_CALL`]).
+const TIKV_REQUEST_TIMEOUT: Duration = Duration::from_secs(2);
+/// The largest PEM identity file read here (the acceptor's own bound).
+const MAX_PEM: u64 = 64 * 1024;
+
+/// Why no META host was built, with the exit class the start maps it to.
+#[derive(Debug)]
+pub(crate) enum HostRefused {
+    /// The identity or the bed source refuses (SEAM-19 exit 78, never restarted).
+    Config(String),
+    /// PD could not be reached in time (exit 70).
+    Internal(String),
+}
+
+impl core::fmt::Display for HostRefused {
+    fn fmt(&self, f: &mut core::fmt::Formatter<'_>) -> core::fmt::Result {
+        match self {
+            HostRefused::Config(s) | HostRefused::Internal(s) => f.write_str(s),
+        }
+    }
+}
+
+/// The adapter and the runtime it runs on.
+pub(crate) struct MetaHost<E, S, P, G, O, K, R, H> {
+    adapter: LbAdapter<E, S, P, G, O, K, R, H>,
+    rt: tokio::runtime::Handle,
+}
+
+impl<E, S, P, G, O, K, R, H> MetaHost<E, S, P, G, O, K, R, H> {
+    /// A host over `ports`, driven on `rt` (the process runtime; never called from one of its own worker threads).
+    pub(crate) fn new(
+        ports: AdapterPorts<E, S, P, G, O, K, R, H>,
+        rt: tokio::runtime::Handle,
+    ) -> Self {
+        Self {
+            adapter: LbAdapter::new(ports),
+            rt,
+        }
+    }
+
+    /// The adapter (its ports, for tests).
+    #[cfg(test)]
+    pub(crate) fn adapter(&self) -> &LbAdapter<E, S, P, G, O, K, R, H> {
+        &self.adapter
+    }
+}
+
+impl<E, S, P, G, O, K, R, H> MetaServe for MetaHost<E, S, P, G, O, K, R, H>
+where
+    E: EndpointDirectory,
+    S: ServiceAssignments,
+    P: PolicyStateStore,
+    G: GuardStandIns,
+    O: SecretOpener,
+    K: Clock,
+    R: TokenRootRing,
+    H: HolderDirectory,
+{
+    fn serve_meta(
+        &self,
+        peer: &ServiceInstanceRef,
+        method: u16,
+        body: &[u8],
+        budget: Duration,
+    ) -> Result<Zeroizing<Vec<u8>>, MetaFailure> {
+        // SEAM-08 INV-RPC-27: the call never outlives the envelope's relative budget (nor the host's own bound)
+        let bound = budget.min(MAX_META_CALL);
+        // the timer is created inside block_on, where the runtime's context is entered (a `timeout` built on the
+        // session thread itself panics: no reactor there)
+        match self.rt.block_on(async {
+            tokio::time::timeout(bound, self.adapter.serve_meta(peer, method, body)).await
+        }) {
+            Ok(Ok(answer)) => Ok(answer),
+            Ok(Err(ServeMetaError::MethodUnsupported)) => Err(MetaFailure::MethodUnsupported),
+            Ok(Err(ServeMetaError::Failed(e))) => Err(MetaFailure::Failed(e)),
+            Err(_) => {
+                tracing::warn!(method, bound_ms = ?bound.as_millis(), "META call ran out of its budget");
+                Err(MetaFailure::Failed(
+                    NvStxError::builder(err::ERR_DEADLINE_EXCEEDED).build(),
+                ))
+            }
+        }
+    }
+}
+
+/// The host a bed build runs: one shared bed source in six ports, the real TiKV store, the bed host clock.
+pub(crate) type BedMetaHost = MetaHost<
+    SharedBedSource,
+    SharedBedSource,
+    TikvAuthority,
+    SharedBedSource,
+    SharedBedSource,
+    BedHostClock,
+    SharedBedSource,
+    SharedBedSource,
+>;
+
+fn ders(certs: &[Vec<u8>]) -> Vec<CertificateDer<'_>> {
+    certs
+        .iter()
+        .map(|c| CertificateDer::from(c.as_slice()))
+        .collect()
+}
+
+/// C2: the node's development trust domain from its two verified leaves. The service leaf verifies (serverAuth) to the
+/// service-plane anchors only and the meta-plane leaf (clientAuth) to the meta-plane anchors only; the two types keep
+/// the bundles from crossing (SEAM-13 INV-ID-25). Both leaves go to `DevTrustDomain::from_verified`, so a `prod` leaf
+/// or two domains refuse.
+pub(crate) fn verified_domain(
+    svc_chain: &[Vec<u8>],
+    svc_anchors: &ServiceAnchors,
+    meta_chain: &[Vec<u8>],
+    meta_anchors: &MetaAnchors,
+    now: UnixTime,
+) -> Result<DevTrustDomain, HostRefused> {
+    let refuse = |key: &str, why: &dyn core::fmt::Display| {
+        HostRefused::Config(format!(
+            "{key}: the bed source's trust-domain gate refuses: {why}"
+        ))
+    };
+    let svc = VerifiedLeaf::verify(
+        &ders(svc_chain),
+        &ders(&svc_anchors.0),
+        now,
+        LeafUsage::ServerAuth,
+    )
+    .map_err(|c| refuse("identity.files.service_cert_chain", &c.as_str()))?;
+    let meta = VerifiedLeaf::verify(
+        &ders(meta_chain),
+        &ders(&meta_anchors.0),
+        now,
+        LeafUsage::ClientAuth,
+    )
+    .map_err(|c| refuse("identity.files.metadata_cert_chain", &c.as_str()))?;
+    // SEAM-03 OD-MD-29: C2, the bed source starts only for a node whose every verified leaf is in one dev-* domain
+    DevTrustDomain::from_verified(&svc, Some(&meta)).map_err(|e| refuse(BED_SOURCE_KEY, &e.rule()))
+}
+
+/// Storage's meta-plane chain (DER, leaf first) from `identity.files.metadata_cert_chain`, under the public-file rules.
+fn meta_chain(path: &Path) -> Result<Vec<Vec<u8>>, HostRefused> {
+    const KEY: &str = "identity.files.metadata_cert_chain";
+    let pem = read_identity_file(path, MAX_PEM, false, KEY)
+        .map_err(|e| HostRefused::Config(e.to_string()))?;
+    Ok(cert::pem_certificates(&pem)
+        .map_err(|e| HostRefused::Config(format!("{KEY}: {e}")))?
+        .into_iter()
+        .map(|c| c.as_ref().to_vec())
+        .collect())
+}
+
+/// The META host of this configuration (see the module note): `None` when `[metadata] bed_source` is absent.
+pub(crate) async fn build(
+    cfg: &StorageConfig,
+    ident: &BedIdentity,
+) -> Result<Option<Arc<BedMetaHost>>, HostRefused> {
+    let Some(path) = cfg.bed_source.as_deref() else {
+        return Ok(None);
+    };
+    let files = &cfg.identity;
+    let (_, now) = crate::acceptor::bed_system_clock();
+    let domain = verified_domain(
+        ident.service_chain(),
+        ident.service_anchors(),
+        &meta_chain(&files.metadata_cert_chain)?,
+        ident.meta_anchors(),
+        now,
+    )?;
+    let source = BedConfigSource::load(path, &domain)
+        .map_err(|e| HostRefused::Config(format!("{BED_SOURCE_KEY}: {} ({e})", e.rule())))?;
+    // the private meta-plane key passes storage's own owner and mode rule (`read_identity_file`, private) before
+    // CP-019's TiKV client re-opens it by path
+    drop(
+        read_identity_file(
+            &files.metadata_key,
+            MAX_PEM,
+            true,
+            "identity.files.metadata_key",
+        )
+        .map_err(|e| HostRefused::Config(e.to_string()))?,
+    );
+    // SEAM-13 INV-ID-25: the PD/TiKV CA is the meta-plane bundle, never the service-plane trust bundle
+    let tls = MetaTls {
+        ca: MetaCaBundle::from_meta_plane_pem(files.metadata_trust_bundle.path().to_path_buf()),
+        cert: files.metadata_cert_chain.clone(),
+        key: files.metadata_key.clone(),
+    };
+    let endpoints = cfg.pd_endpoints.iter().map(ToString::to_string).collect();
+    let store = match tokio::time::timeout(
+        PD_CONNECT_TIMEOUT,
+        TikvAuthority::connect(endpoints, &tls, TIKV_REQUEST_TIMEOUT),
+    )
+    .await
+    {
+        Ok(Ok(s)) => s,
+        Ok(Err(e)) => {
+            return Err(HostRefused::Internal(format!(
+                "metadata.pd_endpoints: the meta-plane connection is refused ({})",
+                e.code()
+            )));
+        }
+        Err(_) => {
+            return Err(HostRefused::Internal(format!(
+                "metadata.pd_endpoints: no meta-plane connection within {} s",
+                PD_CONNECT_TIMEOUT.as_secs()
+            )));
+        }
+    };
+    let shared = SharedBedSource::new(source);
+    let cluster = shared.source().cluster();
+    tracing::info!(
+        trust_domain = domain.as_str(),
+        "C2 META host built from the bed metadata source (bed build only)"
+    );
+    Ok(Some(Arc::new(MetaHost::new(
+        AdapterPorts {
+            endpoints: shared.clone(),
+            assignments: shared.clone(),
+            store,
+            guards: shared.clone(),
+            opener: shared.clone(),
+            clock: BedHostClock,
+            ring: shared.clone(),
+            holders: shared,
+            cluster,
+        },
+        tokio::runtime::Handle::current(),
+    ))))
+}
+
+#[cfg(test)]
+mod tests;

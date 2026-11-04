@@ -15,7 +15,10 @@
 //! 5. HELLO_FINISH: the lb's proof over `leaf_spki(lb leaf)` with the initiator's side and the lb's `SO_PEERCRED`
 //!    transport binding, then `finish_verified` (Ready);
 //! 6. serve: PING and liveness through the machine; a REQUEST is answered `METHOD_UNSUPPORTED` (no method is served
-//!    before D9-1); on stop, GOAWAY then close.
+//!    before D9-1); on stop, GOAWAY then close. Q8: in a `bed-config-source` build whose config names a bed metadata
+//!    source, a META host exists ([`MetaServe`], `crate::meta_host`): the offer adds SEAM-08 bit 15 (supported, never
+//!    required) and a REQUEST for service META is answered by CP-019's `LbAdapter::serve_meta` ([`answer_meta`]), for
+//!    the lb node the verified admission decision names. Every other service is unchanged.
 //!
 //! Every refusal after the uid check sends one SESSION_ERROR and closes. The receive buffer is zeroized after every
 //! frame; the permit key and the capability key are zeroized on drop. Logs carry the reason class only.
@@ -39,6 +42,7 @@ use nv_stx_identity::keystore::{Pkcs8KeyStore, ServiceKeyStore};
 use nv_stx_identity::peer_binding::{
     self, Endpoint, SignerSide, TranscriptFields, Transport as BindingTransport,
 };
+use nv_stx_rpc::exec::{ExecError, service};
 use nv_stx_rpc::features::{Feature, FeatureSet};
 use nv_stx_rpc::frame::{
     self, DEFAULT_MAX_FRAME_BODY, DecodeLimits, Disposition, END_STREAM, FrameHeader, FrameType,
@@ -46,12 +50,15 @@ use nv_stx_rpc::frame::{
 };
 use nv_stx_rpc::hello::{self, LocalHello, Transport, ValidHello};
 use nv_stx_rpc::machine::{Action, GoAwayReason, Phase, Session, SessionConfig, session_error_for};
+use nv_stx_rpc::meta::{self, MetaRequest};
 use nv_stx_rpc::permit::PermitKey;
 use nv_stx_rpc::proto;
 use nv_stx_rpc::session::{Limits, Offer, Side, Versions};
 use nv_stx_rpc::status::RpcStatus;
 use nv_stx_transport::local_ipc::peer::PeerCred;
 use nv_stx_transport::local_ipc::seqpacket::{SeqpacketError, SeqpacketListener, SeqpacketSocket};
+use nv_stx_types::ServiceInstanceRef;
+use nv_stx_types::id::NodeId;
 use nv_stx_types::topology::ServiceRole;
 use prost::Message;
 use rustix::event::{PollFd, PollFlags, Timespec};
@@ -107,7 +114,7 @@ fn refused(what: &str, why: impl core::fmt::Display) -> IdentityRefused {
     clippy::disallowed_methods,
     reason = "SEAM-13 §3.15a: the bed-only system clock; production uses TrustedTime"
 )]
-fn bed_system_clock() -> (u64, UnixTime) {
+pub(crate) fn bed_system_clock() -> (u64, UnixTime) {
     // SEAM-13 INV-ID-57: the system clock is read only in a bed-file-identity build (§3.15a)
     let d = std::time::SystemTime::now()
         .duration_since(std::time::UNIX_EPOCH)
@@ -128,7 +135,7 @@ fn uids() -> Result<(u32, u32), IdentityRefused> {
 /// at the path would otherwise block the start until a writer appears), and anything but a regular file is refused on
 /// the opened descriptor before a byte is read. A private file must also pass `check_key_facts` (regular, 0600 or
 /// tighter, owned by storage's mapped uid) on that descriptor.
-fn read_identity_file(
+pub(crate) fn read_identity_file(
     path: &Path,
     cap: u64,
     private: bool,
@@ -172,10 +179,25 @@ fn read_identity_file(
     Ok(bytes)
 }
 
+/// The service-plane CA certificates (`identity.files.trust_bundle`), DER: what storage's own service leaf and its
+/// nvrpc/1 peers verify to. Its own type, so it is never handed where the meta-plane CA is expected (Q8).
+#[derive(Clone, Debug)]
+#[cfg_attr(not(feature = "bed-config-source"), allow(dead_code))]
+pub(crate) struct ServiceAnchors(pub(crate) Vec<Vec<u8>>);
+
+/// The meta-plane CA certificates (`identity.files.metadata_trust_bundle`), DER: what storage's meta-plane leaf
+/// verifies to, and (by path) what CP-019's client verifies PD/TiKV against. Never the service-plane bundle (nv-stx
+/// ruling, 5 November 2026; SEAM-13 INV-ID-25).
+#[derive(Clone, Debug)]
+#[cfg_attr(not(feature = "bed-config-source"), allow(dead_code))]
+pub(crate) struct MetaAnchors(pub(crate) Vec<Vec<u8>>);
+
 /// Storage's verified bed identity, loaded once before READY (plan §2).
 pub(crate) struct BedIdentity {
     chain: Vec<Vec<u8>>,
     anchors: Vec<TrustAnchor<'static>>,
+    service_anchors: ServiceAnchors,
+    meta_anchors: MetaAnchors,
     keystore: Pkcs8KeyStore,
     signers: AdmissionSigners,
     admission_result: Vec<u8>,
@@ -237,6 +259,31 @@ impl BedIdentity {
         )?;
         let anchors =
             cert::trust_anchors(&bundle).map_err(|e| refused("identity.files.trust_bundle", e))?;
+        let service_anchors = ServiceAnchors(
+            cert::pem_certificates(&bundle)
+                .map_err(|e| refused("identity.files.trust_bundle", e))?
+                .into_iter()
+                .map(|c| c.as_ref().to_vec())
+                .collect(),
+        );
+        // Q8 (nv-stx ruling, 5 November 2026): the meta-plane CA, under trust_bundle's file rules (no symlink, a regular
+        // file, read without blocking) and parsed as anchors here, so a bad file refuses the start (78) in every bed
+        // build, whether or not a META host is built
+        let meta_bundle = read_identity_file(
+            files.metadata_trust_bundle.path(),
+            MAX_PEM_FILE,
+            false,
+            "identity.files.metadata_trust_bundle",
+        )?;
+        cert::trust_anchors(&meta_bundle)
+            .map_err(|e| refused("identity.files.metadata_trust_bundle", e))?;
+        let meta_anchors = MetaAnchors(
+            cert::pem_certificates(&meta_bundle)
+                .map_err(|e| refused("identity.files.metadata_trust_bundle", e))?
+                .into_iter()
+                .map(|c| c.as_ref().to_vec())
+                .collect(),
+        );
         let key_pem = read_identity_file(
             &files.service_key,
             MAX_PEM_FILE,
@@ -302,6 +349,8 @@ impl BedIdentity {
         Ok(Self {
             chain,
             anchors,
+            service_anchors,
+            meta_anchors,
             keystore,
             signers,
             admission_result,
@@ -309,6 +358,24 @@ impl BedIdentity {
             admission_generation,
             node_id,
         })
+    }
+
+    /// Storage's service certificate chain (DER, leaf first), as presented in HELLO_ACK.
+    #[cfg_attr(not(feature = "bed-config-source"), allow(dead_code))]
+    pub(crate) fn service_chain(&self) -> &[Vec<u8>] {
+        &self.chain
+    }
+
+    /// The service-plane CA certificates.
+    #[cfg_attr(not(feature = "bed-config-source"), allow(dead_code))]
+    pub(crate) fn service_anchors(&self) -> &ServiceAnchors {
+        &self.service_anchors
+    }
+
+    /// The meta-plane CA certificates.
+    #[cfg_attr(not(feature = "bed-config-source"), allow(dead_code))]
+    pub(crate) fn meta_anchors(&self) -> &MetaAnchors {
+        &self.meta_anchors
     }
 
     fn admission_ref(&self) -> proto::AdmissionRef {
@@ -347,8 +414,42 @@ pub(crate) fn admit_peer(own_uid: u32, overflow: u32, peer: PeerCred) -> Result<
     u32::try_from(peer.pid).map_err(|_| PeerRefusal::BadPid)
 }
 
+/// Why a META host gave no answer (CP-019's `ServeMetaError`, mirrored so that this module names no provider type).
+#[derive(Debug)]
+#[cfg_attr(
+    not(feature = "bed-config-source"),
+    allow(
+        dead_code,
+        reason = "only the bed-config-source META host constructs one"
+    )
+)]
+pub(crate) enum MetaFailure {
+    /// Not a C2 method: SEAM-08 `METHOD_UNSUPPORTED` (8).
+    MethodUnsupported,
+    /// The operation refused (or its bound ran out) with this SEAM-20 error.
+    Failed(NvStxError),
+}
+
+/// The C2 META server a session hands one validated META request to (Q8). Only a `bed-config-source` build with a bed
+/// metadata source makes one (`crate::meta_host`); every other build has none, so META is refused (8) and bit 15 is
+/// never offered.
+pub(crate) trait MetaServe: Send + Sync {
+    /// Serves one META `method` with its SEAM-03 `body` for the verified lb `peer`, blocking the calling session
+    /// thread for at most `budget` (the envelope's relative budget, SEAM-08 INV-RPC-27), capped by the host's own bound.
+    /// The answer holds a scoped signing key for method 4: the caller wipes every copy.
+    fn serve_meta(
+        &self,
+        peer: &ServiceInstanceRef,
+        method: u16,
+        body: &[u8],
+        budget: Duration,
+    ) -> Result<Zeroizing<Vec<u8>>, MetaFailure>;
+}
+
 /// What every session of this process shares.
 pub(crate) struct ProcessCtx {
+    /// Q8: the META host, when this build and config have one.
+    meta: Option<Arc<dyn MetaServe>>,
     ident: BedIdentity,
     socket_path: Vec<u8>,
     uid: u32,
@@ -384,11 +485,13 @@ impl Drop for SessionSlot {
 }
 
 impl ProcessCtx {
-    /// The context of the acceptor on `socket_path` (the exact bound path the lb dials).
+    /// The context of the acceptor on `socket_path` (the exact bound path the lb dials), with the META host `meta` if
+    /// this build and config have one.
     pub(crate) fn new(
         ident: BedIdentity,
         socket_path: &Path,
         topology: TopologyValues,
+        meta: Option<Arc<dyn MetaServe>>,
     ) -> Result<Self, IdentityRefused> {
         let mut instance_id = [0u8; 16];
         SystemRandom::new()
@@ -400,6 +503,7 @@ impl ProcessCtx {
             .map_err(|_| refused("pid", "out of range"))?;
         let (uid, overflow) = uids()?;
         Ok(Self {
+            meta,
             ident,
             socket_path: socket_path.as_os_str().as_bytes().to_vec(),
             // SO_PEERCRED reports these to the lb: the effective ids and the pid at listen()
@@ -522,13 +626,17 @@ fn accept_loop(listener: &SeqpacketListener, ctx: &Arc<ProcessCtx>, stop: &Arc<A
 }
 
 /// Storage's own HELLO offer, fixed in code and never derived from the lb's (plan §3 step 4; nv-stx8's agreement:
-/// `CORE_V1` required; `TRANSPORT_LOCAL_OWNED` and `PERMIT_SHA256` supported; no `META_POLICY_STATE` until storage
-/// serves method 8).
-fn local_hello() -> Option<LocalHello> {
-    let supported = FeatureSet::EMPTY
+/// `CORE_V1` required; `TRANSPORT_LOCAL_OWNED` and `PERMIT_SHA256` supported). Q8: `META_POLICY_STATE` (bit 15) is
+/// supported only when this process has a META host (`meta_host`), and is never required.
+fn local_hello(meta_host: bool) -> Option<LocalHello> {
+    let mut supported = FeatureSet::EMPTY
         .with(Feature::CORE_V1)
         .with(Feature::TRANSPORT_LOCAL_OWNED)
         .with(Feature::PERMIT_SHA256);
+    // SEAM-08 INV-RPC-05: bit 15 is offered only by a storage that serves method 8, and never made required
+    if meta_host {
+        supported = supported.with(Feature::META_POLICY_STATE);
+    }
     let required = FeatureSet::EMPTY.with(Feature::CORE_V1);
     Some(LocalHello {
         role: ServiceRole::Storage,
@@ -575,6 +683,8 @@ struct VerifiedLb {
     spki: Vec<u8>,
     /// Its transcript endpoint: node and role from the verified decision, instance generation from the HELLO.
     endpoint: Endpoint,
+    /// Q8: the lb's node as its verified admission decision names it: the META peer, never a HELLO field.
+    node: NodeId,
 }
 
 /// SEAM-13 0.23 §3.15a "Symmetric bed checks" 1-4 on the lb's HELLO, first failure wins.
@@ -629,12 +739,14 @@ fn verify_lb(vh: &ValidHello, ident: &BedIdentity) -> Result<VerifiedLb, Refusal
     {
         return Err(id_refusal(IdCode::AdmissionMissing));
     }
+    let node = NodeId::from_bytes(c.node_id).map_err(|_| id_refusal(IdCode::AdmissionMissing))?;
     tracing::info!(
         generation = c.generation,
         clock = "system-bed",
         "lb admission decision verified"
     );
     Ok(VerifiedLb {
+        node,
         spki,
         // SEAM-13 INV-ID-57: the initiator endpoint comes from the verified decision, never the unverified HELLO
         endpoint: Endpoint {
@@ -854,9 +966,14 @@ impl Drop for Conn {
 }
 
 /// The session keys of a Ready session, kept for D9-1 (Dispatch admission) and D9-3 (permits). Both zeroize on drop.
+/// Q8 adds what the META arm needs: the negotiated features and the verified lb's node.
 struct ReadyKeys {
     _cap_key: SessionCapKey,
     _permit_key: PermitKey,
+    /// The session's negotiated feature set (`validate_meta_envelope` checks `required` and bit 15 against it).
+    negotiated: FeatureSet,
+    /// The lb's node from its verified admission decision (SEAM-13 §3.15a check 4), never from the HELLO.
+    lb_node: NodeId,
 }
 
 fn serve_connection(sock: SeqpacketSocket, ctx: &ProcessCtx, stop: &AtomicBool) {
@@ -891,7 +1008,7 @@ fn serve_connection(sock: SeqpacketSocket, ctx: &ProcessCtx, stop: &AtomicBool) 
         return;
     };
     tracing::info!("nvrpc/1 session ready");
-    serve(&mut conn, stop);
+    serve(&mut conn, ctx, &keys, stop);
     drop(keys);
 }
 
@@ -942,7 +1059,7 @@ fn handshake(
             return None;
         }
     };
-    let Some(ours) = local_hello() else {
+    let Some(ours) = local_hello(ctx.meta.is_some()) else {
         conn.refuse(internal(), "local offer");
         return None;
     };
@@ -953,6 +1070,7 @@ fn handshake(
             return None;
         }
     };
+    let features = negotiated.features;
     // step 4: HELLO_ACK, the capability key derived first (plan §3 step 6)
     let rng = SystemRandom::new();
     let mut nonce = [0u8; hello::NONCE_LEN];
@@ -1154,6 +1272,9 @@ fn handshake(
     Some(ReadyKeys {
         _cap_key: cap_key,
         _permit_key: permit_key,
+        negotiated: features,
+        // SEAM-13 INV-ID-57: the META peer is the node the verified decision names, never a HELLO field
+        lb_node: lb.node,
     })
 }
 
@@ -1188,8 +1309,139 @@ fn answer_unsupported(conn: &mut Conn, stream_id: u64) -> bool {
     conn.session.local_end(stream_id).is_ok()
 }
 
+/// The stand-in `ErrorStatus` code of an envelope refusal (§3.28: it keeps its `ExecError` status; the code says why).
+fn envelope_error(status: RpcStatus) -> NvStxError {
+    match status {
+        // SEAM-08 INV-RPC-05: an unknown method or a required feature not negotiated is refused, never stripped
+        RpcStatus::MethodUnsupported | RpcStatus::RequiredFeatureUnknown => {
+            NvStxError::builder(err::ERR_UNSUPPORTED).build()
+        }
+        RpcStatus::ProtocolViolation => NvStxError::builder(err::ERR_MALFORMED_MESSAGE).build(),
+        other => session_error_for(other),
+    }
+}
+
+/// The encoded `ResponseEnvelope` for one META request (Q8; SEAM-08 §3.28 "META bodies", nv-stx8's status rule of
+/// SEAM-08 0.11), in a zeroizing buffer (a method 4 answer holds the scoped signing key, INV-RPC-19). In order:
+/// 1. an undecodable envelope: 21 `PROTOCOL_VIOLATION` (M1);
+/// 2. `validate_meta_envelope` (method, header, no `commit_id`, the body's member and bound, bit 15 negotiated and
+///    required for method 8): a refusal keeps its `ExecError` status, and the host is never called;
+/// 3. `host.serve_meta` for `peer = (lb_node, Lb)`, within the envelope's relative budget;
+/// 4. OK carries the method's body member; a failure carries no body, `meta_status_for(method, kind)` and the error's
+///    own `ErrorStatus`.
+pub(crate) fn meta_response(
+    host: &dyn MetaServe,
+    env: Result<proto::Envelope, prost::DecodeError>,
+    negotiated: FeatureSet,
+    lb_node: NodeId,
+) -> Zeroizing<Vec<u8>> {
+    use proto::response_envelope::Body;
+    let outcome = (|| {
+        let env = env.map_err(|_| {
+            (
+                RpcStatus::ProtocolViolation,
+                envelope_error(RpcStatus::ProtocolViolation),
+            )
+        })?;
+        // SEAM-08 INV-RPC-05: every envelope rule runs before the adapter is called (§3.28)
+        let req = meta::validate_meta_envelope(&env, negotiated).map_err(|e: ExecError| {
+            let st = e.status();
+            (st, envelope_error(st))
+        })?;
+        let body = match req {
+            MetaRequest::ResolveRead(b)
+            | MetaRequest::LookupCredential(b)
+            | MetaRequest::ReadPolicyState(b) => b,
+        };
+        // only 1, 4 and 8 pass validate_meta_envelope, so the conversion cannot fail; never an `as` cast (L1)
+        let method = u16::try_from(env.method).map_err(|_| {
+            (
+                RpcStatus::MethodUnsupported,
+                envelope_error(RpcStatus::MethodUnsupported),
+            )
+        })?;
+        // SEAM-13 INV-ID-57: the peer is the lb node its verified admission decision names, never a HELLO field
+        let peer = ServiceInstanceRef {
+            node: lb_node,
+            role: ServiceRole::Lb,
+        };
+        let budget = Duration::from_millis(u64::from(env.budget_ms));
+        match host.serve_meta(&peer, method, body, budget) {
+            Ok(answer) => Ok((env.method, answer)),
+            Err(MetaFailure::MethodUnsupported) => Err((
+                RpcStatus::MethodUnsupported,
+                envelope_error(RpcStatus::MethodUnsupported),
+            )),
+            // SEAM-08 INV-RPC-32: the status follows the failure's kind (12, 3, 13 or 23), never OK or INTERNAL
+            Err(MetaFailure::Failed(e)) => Err((meta::meta_status_for(env.method, e.kind()), e)),
+        }
+    })();
+    let mut resp = match outcome {
+        Ok((method, mut answer)) => {
+            // the answer's allocation moves into the body (no copy); `Body` wipes a CredentialAnswer on drop
+            let bytes = core::mem::take(&mut *answer);
+            let (body, required) = match method {
+                meta::method::RESOLVE_READ => (Body::LbReadPlan(bytes), None),
+                meta::method::LOOKUP_CREDENTIAL => (Body::CredentialAnswer(bytes), None),
+                _ => (
+                    Body::PolicyStateAnswer(bytes),
+                    Some(FeatureSet::EMPTY.with(Feature::META_POLICY_STATE).into()),
+                ),
+            };
+            proto::ResponseEnvelope {
+                status: RpcStatus::Ok.to_wire(),
+                error: None,
+                required,
+                body: Some(body),
+            }
+        }
+        // a non-OK response carries no body (SEAM-08 §3.28); its ErrorStatus is authoritative (AUZ_* reaches the lb)
+        Err((status, e)) => proto::ResponseEnvelope {
+            status: status.to_wire(),
+            error: Some(e.to_status().into()),
+            required: None,
+            body: None,
+        },
+    };
+    // SEAM-08 INV-RPC-19: the encoding goes straight into a zeroizing buffer (`encode_to_vec` allocates it once)
+    let encoded = Zeroizing::new(resp.encode_to_vec());
+    if let Some(b) = resp.body.as_mut() {
+        b.wipe_secrets();
+    }
+    encoded
+}
+
+/// Answers one META REQUEST on `stream_id` (Q8): [`meta_response`], sent with `END_STREAM`, then wiped. Nothing logs a
+/// body.
+fn answer_meta(
+    conn: &mut Conn,
+    stream_id: u64,
+    env: Result<proto::Envelope, prost::DecodeError>,
+    host: &dyn MetaServe,
+    keys: &ReadyKeys,
+) -> bool {
+    let body = meta_response(host, env, keys.negotiated, keys.lb_node);
+    let Ok(len) = u32::try_from(body.len()) else {
+        return false;
+    };
+    let Ok(h) = FrameHeader::new(
+        FrameType::Response,
+        END_STREAM,
+        stream_id,
+        len,
+        conn.session.decode_limits(),
+    ) else {
+        return false;
+    };
+    // send_frame copies into a zeroizing packet; `body` is wiped when it drops here
+    if !conn.send_frame(&h, &body) {
+        return false;
+    }
+    conn.session.local_end(stream_id).is_ok()
+}
+
 /// The Ready loop (plan §3 steps 7-8).
-fn serve(conn: &mut Conn, stop: &AtomicBool) {
+fn serve(conn: &mut Conn, ctx: &ProcessCtx, keys: &ReadyKeys, stop: &AtomicBool) {
     loop {
         match conn.recv(stop) {
             Recv::Closed => return,
@@ -1201,17 +1453,35 @@ fn serve(conn: &mut Conn, stop: &AtomicBool) {
                 return;
             }
             Recv::Frame(h, n) => {
-                let closed = conn.feed(h, n);
-                conn.wipe(n);
-                if closed {
+                if conn.feed(h, n) {
+                    conn.wipe(n);
                     return;
                 }
                 let id = h.stream_id();
-                // a REQUEST the machine accepted opened a stream; one it ignored (after our GOAWAY) did not
-                if h.frame_type() == FrameType::Request
-                    && conn.session.open_streams().contains(&id)
-                    && !answer_unsupported(conn, id)
-                {
+                // a REQUEST the machine accepted opened a stream; one it ignored (after our GOAWAY) did not (M1)
+                let opened = h.frame_type() == FrameType::Request
+                    && conn.session.open_streams().contains(&id);
+                // Q8 M1: with a META host, the envelope is decoded from the frame before the wipe
+                let request = match (opened, ctx.meta.as_deref()) {
+                    (true, Some(host)) => Some((host, proto::Envelope::decode(conn.body(n)))),
+                    _ => None,
+                };
+                conn.wipe(n);
+                if !opened {
+                    continue;
+                }
+                let answered = match request {
+                    // Q8 (XO ruling, 5 November 2026: one self-contained arm): C2 META, or an envelope that does not
+                    // decode (21), goes to the adapter host
+                    Some((host, env))
+                        if env.as_ref().map_or(true, |e| e.service == service::META) =>
+                    {
+                        answer_meta(conn, id, env, host, keys)
+                    }
+                    // every other service is unchanged, and so is every build without a host
+                    _ => answer_unsupported(conn, id),
+                };
+                if !answered {
                     return;
                 }
             }
@@ -1263,8 +1533,9 @@ mod tests {
 
     #[test]
     fn storages_offer_is_the_agreed_one() {
-        let o = local_hello().expect("offer");
-        // nv-stx8's agreement (plan §7): CORE_V1 required; local-owned and permit-sha256 supported; no bit 15
+        // DENY: with no META host, nv-stx8's agreement (plan §7): CORE_V1 required; local-owned and permit-sha256
+        // supported; no bit 15
+        let o = local_hello(false).expect("offer");
         assert_eq!(o.offer.required(), FeatureSet::EMPTY.with(Feature::CORE_V1));
         let s = o.offer.supported();
         assert!(s.contains(Feature::CORE_V1));
@@ -1272,6 +1543,294 @@ mod tests {
         assert!(s.contains(Feature::PERMIT_SHA256));
         assert!(!s.contains(Feature::META_POLICY_STATE));
         assert_eq!(o.role, ServiceRole::Storage);
+        // PRESERVE (Q8): with a META host, bit 15 is supported and still never required; nothing else changes
+        let m = local_hello(true).expect("offer");
+        assert!(m.offer.supported().contains(Feature::META_POLICY_STATE));
+        assert_eq!(m.offer.required(), FeatureSet::EMPTY.with(Feature::CORE_V1));
+        assert_eq!(
+            m.offer.supported(),
+            s.with(Feature::META_POLICY_STATE),
+            "bit 15 is the only difference"
+        );
+        assert_eq!(m.role, ServiceRole::Storage);
+    }
+
+    /// One recorded call: the peer, the method, the body and the budget.
+    type Call = (ServiceInstanceRef, u16, Vec<u8>, Duration);
+
+    /// A META host that records what it was asked and answers `answer` (a pure stand-in for the adapter).
+    struct Recorder {
+        answer: Result<Vec<u8>, NvStxError>,
+        calls: std::sync::Mutex<Vec<Call>>,
+        unsupported: bool,
+    }
+
+    impl Recorder {
+        fn ok(bytes: &[u8]) -> Self {
+            Self {
+                answer: Ok(bytes.to_vec()),
+                calls: std::sync::Mutex::new(Vec::new()),
+                unsupported: false,
+            }
+        }
+        fn failing(code: nv_stx_errors::ErrorCode) -> Self {
+            Self {
+                answer: Err(NvStxError::builder(code).build()),
+                calls: std::sync::Mutex::new(Vec::new()),
+                unsupported: false,
+            }
+        }
+        fn calls(&self) -> usize {
+            self.calls.lock().map(|c| c.len()).unwrap_or(usize::MAX)
+        }
+    }
+
+    impl MetaServe for Recorder {
+        fn serve_meta(
+            &self,
+            peer: &ServiceInstanceRef,
+            method: u16,
+            body: &[u8],
+            budget: Duration,
+        ) -> Result<Zeroizing<Vec<u8>>, MetaFailure> {
+            if let Ok(mut c) = self.calls.lock() {
+                c.push((*peer, method, body.to_vec(), budget));
+            }
+            if self.unsupported {
+                return Err(MetaFailure::MethodUnsupported);
+            }
+            match &self.answer {
+                Ok(b) => Ok(Zeroizing::new(b.clone())),
+                Err(e) => Err(MetaFailure::Failed(NvStxError::builder(e.code()).build())),
+            }
+        }
+    }
+
+    /// A valid META envelope for `method` with `body` in its member (nv-stx-rpc's meta tests' shape).
+    fn envelope(method: u32, body: Vec<u8>) -> proto::Envelope {
+        use proto::envelope::Body;
+        let all = FeatureSet::EMPTY
+            .with(Feature::CORE_V1)
+            .with(Feature::META_POLICY_STATE);
+        proto::Envelope {
+            service: service::META,
+            method,
+            required: Some(if method == meta::method::READ_POLICY_STATE {
+                all.into()
+            } else {
+                FeatureSet::EMPTY.with(Feature::CORE_V1).into()
+            }),
+            ids: Some(proto::RequestIds {
+                request_id: vec![0x44; 16],
+                route_attempt: 1,
+                delegation_depth: 1,
+                commit_id: vec![],
+            }),
+            scope: Some(proto::EnvelopeScope {
+                tenant: vec![0x11; 16],
+                namespace: vec![0x22; 16],
+                profile_id: vec![0x33; 16],
+                profile_version: 1,
+                policy_generation: 4,
+                namespace_epoch: 2,
+                storage_format_version: 1,
+            }),
+            budget_ms: 2_000,
+            trace: vec![0x77; 32],
+            config_generation: 7,
+            ext: vec![],
+            body: Some(match method {
+                meta::method::RESOLVE_READ => Body::ResolveRead(body),
+                meta::method::LOOKUP_CREDENTIAL => Body::LookupCredential(body),
+                _ => Body::ReadPolicyState(body),
+            }),
+        }
+    }
+
+    fn negotiated() -> FeatureSet {
+        FeatureSet::EMPTY
+            .with(Feature::CORE_V1)
+            .with(Feature::TRANSPORT_LOCAL_OWNED)
+            .with(Feature::PERMIT_SHA256)
+            .with(Feature::META_POLICY_STATE)
+    }
+
+    fn node(b: u8) -> NodeId {
+        NodeId::from_bytes([b; 16]).expect("node")
+    }
+
+    fn decode(bytes: &[u8]) -> proto::ResponseEnvelope {
+        proto::ResponseEnvelope::decode(bytes).expect("a ResponseEnvelope")
+    }
+
+    /// The `ErrorStatus` code's registered name (an independent table: `ErrorCode::name`).
+    fn code_of(r: &proto::ResponseEnvelope) -> String {
+        r.error
+            .as_ref()
+            .and_then(|e| nv_stx_errors::ErrorCode::from_wire(e.code))
+            .and_then(nv_stx_errors::ErrorCode::name)
+            .unwrap_or_default()
+            .to_owned()
+    }
+
+    #[test]
+    fn an_ok_meta_answer_carries_its_methods_member_for_the_decisions_lb_node() {
+        use proto::response_envelope::Body;
+        for (method, want) in [
+            (meta::method::RESOLVE_READ, "plan"),
+            (meta::method::LOOKUP_CREDENTIAL, "cred"),
+            (meta::method::READ_POLICY_STATE, "state"),
+        ] {
+            let host = Recorder::ok(want.as_bytes());
+            let r = decode(&meta_response(
+                &host,
+                Ok(envelope(method, b"request".to_vec())),
+                negotiated(),
+                node(0x4C),
+            ));
+            // PRESERVE: OK, no error, the method's own member with the host's bytes
+            assert_eq!(r.status, RpcStatus::Ok.to_wire(), "{method}");
+            assert!(r.error.is_none());
+            let got = match (method, r.body.as_ref()) {
+                (meta::method::RESOLVE_READ, Some(Body::LbReadPlan(b)))
+                | (meta::method::LOOKUP_CREDENTIAL, Some(Body::CredentialAnswer(b)))
+                | (meta::method::READ_POLICY_STATE, Some(Body::PolicyStateAnswer(b))) => b.clone(),
+                (m, other) => panic!("method {m}: {other:?}"),
+            };
+            assert_eq!(got, want.as_bytes());
+            // the peer is (the verified decision's lb node, Lb); the body and budget pass through unchanged
+            let calls = host.calls.lock().expect("calls");
+            assert_eq!(calls.len(), 1);
+            let (peer, m, body, budget) = calls.first().expect("one call");
+            assert_eq!(
+                *peer,
+                ServiceInstanceRef {
+                    node: node(0x4C),
+                    role: ServiceRole::Lb
+                }
+            );
+            assert_eq!(u32::from(*m), method);
+            assert_eq!(body.as_slice(), b"request");
+            assert_eq!(*budget, Duration::from_millis(2_000));
+        }
+    }
+
+    #[test]
+    fn an_envelope_refusal_never_reaches_the_host() {
+        let host = Recorder::ok(b"never");
+        let ask = |env: Result<proto::Envelope, prost::DecodeError>, neg: FeatureSet| {
+            decode(&meta_response(&host, env, neg, node(0x4C)))
+        };
+        let refused = |r: &proto::ResponseEnvelope, status: RpcStatus, code: &str| {
+            assert_eq!(r.status, status.to_wire(), "{r:?}");
+            assert_eq!(code_of(r), code, "{r:?}");
+            assert!(r.body.is_none(), "a refusal carries no body: {r:?}");
+        };
+        // DENY: an envelope that does not decode is 21 with ERR_MALFORMED_MESSAGE
+        refused(
+            &ask(proto::Envelope::decode(&[0xFF_u8][..]), negotiated()),
+            RpcStatus::ProtocolViolation,
+            "ERR_MALFORMED_MESSAGE",
+        );
+        // DENY: method 8 with bit 15 not negotiated, or not declared required, is 7 (INV-RPC-05)
+        let without = FeatureSet::EMPTY.with(Feature::CORE_V1);
+        refused(
+            &ask(Ok(envelope(8, b"r".to_vec())), without),
+            RpcStatus::RequiredFeatureUnknown,
+            "ERR_UNSUPPORTED",
+        );
+        let mut undeclared = envelope(8, b"r".to_vec());
+        undeclared.required = Some(FeatureSet::EMPTY.with(Feature::CORE_V1).into());
+        refused(
+            &ask(Ok(undeclared), negotiated()),
+            RpcStatus::RequiredFeatureUnknown,
+            "ERR_UNSUPPORTED",
+        );
+        // DENY: C2 methods the skeleton does not carry (2, 5 reserved, 10) are 8
+        for m in [2, 5, 10] {
+            refused(
+                &ask(Ok(envelope(m, b"r".to_vec())), negotiated()),
+                RpcStatus::MethodUnsupported,
+                "ERR_UNSUPPORTED",
+            );
+        }
+        // DENY: an empty body, an over-bound body and a commit_id are 21
+        refused(
+            &ask(Ok(envelope(4, Vec::new())), negotiated()),
+            RpcStatus::ProtocolViolation,
+            "ERR_MALFORMED_MESSAGE",
+        );
+        refused(
+            &ask(
+                Ok(envelope(4, vec![0x41; meta::MAX_LOOKUP_CREDENTIAL + 1])),
+                negotiated(),
+            ),
+            RpcStatus::ProtocolViolation,
+            "ERR_MALFORMED_MESSAGE",
+        );
+        let mut committed = envelope(4, b"r".to_vec());
+        if let Some(ids) = committed.ids.as_mut() {
+            ids.commit_id = vec![0x99; 16];
+        }
+        refused(
+            &ask(Ok(committed), negotiated()),
+            RpcStatus::ProtocolViolation,
+            "ERR_MALFORMED_MESSAGE",
+        );
+        assert_eq!(host.calls(), 0, "no refused envelope reached the adapter");
+        // PRESERVE pair: the same envelope shape, valid, reaches it
+        let ok = ask(Ok(envelope(4, b"r".to_vec())), negotiated());
+        assert_eq!(ok.status, RpcStatus::Ok.to_wire());
+        assert_eq!(host.calls(), 1);
+    }
+
+    #[test]
+    fn a_c2_failure_takes_the_status_of_its_kind_and_keeps_its_own_code() {
+        // nv-stx8's status rule (SEAM-08 §3.28): 12, 3, 13 (method 1 only) and 23, each with the failure's own
+        // ErrorStatus and no body
+        for (method, code, status) in [
+            (
+                4,
+                nv_stx_errors::md::MD_QUORUM_UNAVAILABLE,
+                RpcStatus::AuthorityUnavailable,
+            ),
+            (
+                8,
+                nv_stx_errors::md::MD_GUARD_KEY_UNKNOWN,
+                RpcStatus::StaleGeneration,
+            ),
+            (1, err::ERR_CONCEALED_NOT_FOUND, RpcStatus::NotFound),
+            (4, err::ERR_CONCEALED_NOT_FOUND, RpcStatus::Failed),
+            (4, auz::AUZ_SERVICE_NOT_ASSIGNED, RpcStatus::Failed),
+            (1, err::ERR_DEADLINE_EXCEEDED, RpcStatus::Failed),
+        ] {
+            let host = Recorder::failing(code);
+            let r = decode(&meta_response(
+                &host,
+                Ok(envelope(method, b"r".to_vec())),
+                negotiated(),
+                node(0x4C),
+            ));
+            assert_eq!(r.status, status.to_wire(), "{method} {code}");
+            assert_eq!(
+                r.error.as_ref().map(|e| e.code),
+                Some(code.get()),
+                "{method}"
+            );
+            assert!(r.body.is_none());
+            assert!(r.required.is_none());
+        }
+        // the adapter's own METHOD_UNSUPPORTED is 8, never 23
+        let mut host = Recorder::ok(b"x");
+        host.unsupported = true;
+        let r = decode(&meta_response(
+            &host,
+            Ok(envelope(4, b"r".to_vec())),
+            negotiated(),
+            node(0x4C),
+        ));
+        assert_eq!(r.status, RpcStatus::MethodUnsupported.to_wire());
+        assert_eq!(code_of(&r), "ERR_UNSUPPORTED");
     }
 
     #[test]

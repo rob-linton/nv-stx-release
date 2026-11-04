@@ -8,6 +8,9 @@ x-nv-stx-seam-version = "0.16"
 # `http = 429` override) waited for the generator's §3.21 support and took the next free ordinal, 30 (SEAM-20 §3.6:
 # "a code classified later takes the next free ordinal"; signed off by the SEAM-14 owner). Messages never name an account, tenant or credential (INV-AUZ-41); concealment of foreign-scope
 # identifiers is the renderers' job (SEAM-20 §3.9). Names, ordinals and kinds are append-only (INV-ERR-03).
+# `s3`: SEAM-14 §6's "S3 rendering" column, written only where it differs from the kind's SEAM-20 §3.20 default
+# (AUZ_CREDENTIAL_UNKNOWN and AUZ_CREDENTIAL_REVOKED → InvalidAccessKeyId, rendered identically so that a revoked key
+# is indistinguishable from an unknown one); ct_err_04_s3_overrides checks every row against that column.
 # `cargo xtask codegen` (generator `errors-registry`) validates this file (CT-ERR-01) and emits
 # crates/nv-stx-errors/src/generated/auz.rs; never edit the generated file by hand.
 
@@ -148,6 +151,7 @@ source         = "SEAM-14 §6 (OD-AUZ-05)"
 name           = "AUZ_CREDENTIAL_UNKNOWN"
 ordinal        = 11
 kind           = "unauthenticated"
+s3             = "InvalidAccessKeyId"
 retry          = "no"
 retry_allowed  = ["no"]
 effect         = "none"
@@ -161,14 +165,15 @@ source         = "SEAM-14 §6, §3.8 binding check 1 (the same answer whether th
 name           = "AUZ_CREDENTIAL_REVOKED"
 ordinal        = 12
 kind           = "unauthenticated"
+s3             = "InvalidAccessKeyId"
 retry          = "no"
 retry_allowed  = ["no"]
 effect         = "none"
 message_id     = "auz.credential_revoked"
-message        = "The access key is not active."
+message        = "The access key is not valid for this endpoint."
 status         = "active"
 since          = "0.9"
-source         = "SEAM-14 §6, §3.8 binding check 3"
+source         = "SEAM-14 §6, §3.8 binding check 3; §6 (0.21): one S3 rendering and one message template with AUZ_CREDENTIAL_UNKNOWN, so a revoked key renders as an unknown one"
 
 [[code]]
 name           = "AUZ_NAMESPACE_MISMATCH"

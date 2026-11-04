@@ -73,10 +73,21 @@ pub(crate) struct TopologyValues {
     pub(crate) server: String,
 }
 
+/// The key path of the bed metadata source (Q8; SEAM-19 0.34 §3.10, placed by lane nv-stx, owner). The name lives here
+/// and in the one `Metadata` field below (`bed_source`, serde's name for it); a rename touches exactly those two.
+#[cfg(feature = "bed-config-source")]
+pub(crate) const BED_SOURCE_KEY: &str = "metadata.bed_source";
+
 #[derive(Debug, Deserialize)]
 #[serde(deny_unknown_fields)]
 struct Metadata {
     pd_endpoints: Vec<String>,
+    /// Q8: the path of CP-019's `nv-stx.bed-metadata-source.v1` file ([`BED_SOURCE_KEY`]). Accepted only in a
+    /// `bed-config-source` build; every other build refuses it as an unknown key (SEAM-19 INV-DEP-41, exit 78). Absent
+    /// in a bed build: no META host is built, as in a product build.
+    #[cfg(feature = "bed-config-source")]
+    #[serde(default)]
+    bed_source: Option<String>,
 }
 
 #[cfg(feature = "bed-file-identity")]
@@ -108,6 +119,26 @@ pub(crate) struct IdentityFiles {
     pub(crate) metadata_cert_chain: PathBuf,
     /// Its private key (0600, owned by storage's uid).
     pub(crate) metadata_key: PathBuf,
+    /// Q8 (nv-stx ruling, 5 November 2026): the meta-plane CA bundle (PEM) that CP-019's client verifies PD/TiKV server
+    /// chains against, and storage's meta-plane leaf is verified to. Never the service-plane `trust_bundle`; on the bed
+    /// the two files may hold the same PEM. Required with `metadata_cert_chain` (always present here), under the same
+    /// file rules as `trust_bundle`: absolute, no symlink, a regular file (checked when it is read at start).
+    pub(crate) metadata_trust_bundle: MetadataTrustBundle,
+}
+
+/// `identity.files.metadata_trust_bundle`: its own type, so the service-plane `trust_bundle` (a plain path) cannot be
+/// handed to the meta-plane client by mistake; the META host turns only this type into CP-019's `MetaCaBundle`.
+#[cfg(feature = "bed-file-identity")]
+#[derive(Clone, Debug, Deserialize, PartialEq, Eq)]
+#[serde(transparent)]
+pub(crate) struct MetadataTrustBundle(PathBuf);
+
+#[cfg(feature = "bed-file-identity")]
+impl MetadataTrustBundle {
+    /// The bundle's path.
+    pub(crate) fn path(&self) -> &Path {
+        &self.0
+    }
 }
 
 /// The validated configuration.
@@ -125,6 +156,9 @@ pub(crate) struct StorageConfig {
     /// The bed's topology labels (each 1-63 bytes, SEAM-08 §3.6).
     #[cfg(feature = "bed-file-identity")]
     pub(crate) topology: TopologyValues,
+    /// Q8: the bed metadata source file ([`BED_SOURCE_KEY`]), absolute and normalized; `None` builds no META host.
+    #[cfg(feature = "bed-config-source")]
+    pub(crate) bed_source: Option<PathBuf>,
     /// The effective-config generation.
     pub(crate) generation: u64,
 }
@@ -410,6 +444,10 @@ fn parse_inner(
             (&f.trust_bundle, "identity.files.trust_bundle"),
             (&f.metadata_cert_chain, "identity.files.metadata_cert_chain"),
             (&f.metadata_key, "identity.files.metadata_key"),
+            (
+                &f.metadata_trust_bundle.0,
+                "identity.files.metadata_trust_bundle",
+            ),
             (&f.admission_result, "identity.files.admission_result"),
             (&f.admission_signers, "identity.files.admission_signers"),
         ] {
@@ -446,6 +484,14 @@ fn parse_inner(
         }
         t
     };
+    // Q8: the bed source path, under the pool rule (absolute, no `.` or `..`); CP-019 reads and checks the file at start
+    #[cfg(feature = "bed-config-source")]
+    let bed_source = v
+        .metadata
+        .bed_source
+        .as_deref()
+        .map(|p| normalized_absolute(p, BED_SOURCE_KEY))
+        .transpose()?;
     Ok(StorageConfig {
         pools,
         pd_endpoints,
@@ -454,6 +500,8 @@ fn parse_inner(
         identity,
         #[cfg(feature = "bed-file-identity")]
         topology,
+        #[cfg(feature = "bed-config-source")]
+        bed_source,
         generation: eff.generation,
     })
 }

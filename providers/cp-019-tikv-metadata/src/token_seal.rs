@@ -78,6 +78,9 @@ pub struct Expect {
 /// Seals per derived key, keyed by `(sealing_key_id, tenant, namespace)`.
 type SealCounts = HashMap<(u32, [u8; 16], [u8; 16]), u64>;
 
+/// The count map is pruned of keys out of the ring or Retired when a new derived key would take it to this size.
+pub const PRUNE_AT: usize = 4_096;
+
 /// Seals and opens CP-019's tokens, with the per-member seal counter of SEAM-03 §3.10.
 pub struct TokenSealer {
     alarm_at: u64,
@@ -216,11 +219,19 @@ impl TokenSealer {
             .map_err(|_| seal_failed(Some(key_id), "aead"))?;
         out.extend_from_slice(&nonce);
         out.extend_from_slice(tag.as_ref());
-        self.count(key_id, &header.scope);
+        self.count(ring, key_id, &header.scope);
         Ok(out)
     }
 
-    fn count(&self, key_id: u32, scope: &NamespaceScope) {
+    /// Derived keys counted so far (the size of the count map; lane nv-stx's A1 on #565 bounds it).
+    pub fn counted_keys(&self) -> usize {
+        match self.counts.lock() {
+            Ok(g) => g.len(),
+            Err(p) => p.into_inner().len(),
+        }
+    }
+
+    fn count<R: TokenRootRing + ?Sized>(&self, ring: &R, key_id: u32, scope: &NamespaceScope) {
         let k = (
             key_id,
             *scope.tenant.as_bytes(),
@@ -231,6 +242,15 @@ impl TokenSealer {
             Ok(g) => g,
             Err(p) => p.into_inner(),
         };
+        // lane nv-stx's A1 on #565: past PRUNE_AT entries, drop the counts of keys out of the ring or Retired. A
+        // VerifyOnly key keeps its count (it no longer seals, but the ring still lists it for opening). Only on growth,
+        // never on every seal (the GET path seals under this lock)
+        if counts.len() >= PRUNE_AT && !counts.contains_key(&k) {
+            counts.retain(|(id, _, _), _| {
+                ring.key(*id)
+                    .is_some_and(|m| m.state != RingKeyState::Retired)
+            });
+        }
         let n = counts.entry(k).or_insert(0);
         *n = n.saturating_add(1);
         if *n == self.alarm_at {

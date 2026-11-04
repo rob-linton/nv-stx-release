@@ -561,7 +561,8 @@ fn a_bad_own_identity_refuses_the_start() {
     assert_eq!(start("own-signer", &f), Err(Some(78)));
 }
 
-/// Startup: a FIFO no process writes, at a public identity path (`service_cert_chain`, `trust_bundle`), refuses the
+/// Startup: a FIFO no process writes, at a public identity path (`service_cert_chain`, `trust_bundle`,
+/// `metadata_trust_bundle`), refuses the
 /// start (exit 78, no READY, no rpc.sock) within the wait, never blocking it; the valid files reach READY.
 #[test]
 fn a_fifo_at_a_public_identity_file_refuses_the_start() {
@@ -594,8 +595,12 @@ fn a_fifo_at_a_public_identity_file_refuses_the_start() {
     // PRESERVE
     let preserve = if unmapped { Err(Some(78)) } else { Ok(()) };
     assert_eq!(start("fifo-ok", &StorageFiles::valid(&bed)), preserve);
-    // DENY: each public file as a FIFO
-    for which in ["service_cert_chain", "trust_bundle"] {
+    // DENY: each public file as a FIFO (Q8: the meta-plane bundle under the same rule as trust_bundle)
+    for which in [
+        "service_cert_chain",
+        "trust_bundle",
+        "metadata_trust_bundle",
+    ] {
         let mut f = StorageFiles::valid(&bed);
         f.fifo = Some(which);
         assert_eq!(

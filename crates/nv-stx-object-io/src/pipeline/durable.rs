@@ -19,15 +19,18 @@
 //! one flush, not one record, and `ops` counts failed flushes too (a conservative flush rate: it never hides a flush
 //! that cost time).
 
+use std::convert::Infallible;
 use std::future::Future;
 use std::sync::Arc;
 use std::time::Duration;
 
-use tokio::sync::mpsc;
+use tokio::sync::{Mutex, mpsc};
 use tokio::task::JoinHandle;
 use tokio::time::Instant;
 
 use super::batch::{Batch, Batcher};
+use super::health::BoardSlot;
+use super::stage::{NO_RESPAWN, Respawn, supervise};
 // SEAM-18 INV-TEL-31: the workspace's one stage meter (§3.12.1); relaxed atomics, no allocation or lock
 use nv_stx_telemetry::stage::StageMeter;
 
@@ -45,53 +48,92 @@ pub struct BatchLimits {
 ///
 /// The linger timer needs a Tokio runtime with the time driver enabled (`enable_time` or `enable_all`, as the
 /// service runtimes are built); on a runtime without it Tokio panics at the first linger wait.
+///
+/// The stage's one task is not replaced if it panics ([`NO_RESPAWN`]); the write path runs it supervised.
 pub fn spawn_batch_stage<I, E, F, Fut>(
     meter: Arc<StageMeter>,
-    mut rx: mpsc::Receiver<I>,
+    rx: mpsc::Receiver<I>,
     tx: mpsc::Sender<(I, Result<(), E>)>,
     bytes_of: fn(&I) -> u64,
     limits: BatchLimits,
     flush: F,
-) -> JoinHandle<()>
+) -> JoinHandle<Result<(), Infallible>>
 where
     I: Send + 'static,
     E: Clone + Send + 'static,
     F: Fn(Batch<I>) -> Fut + Send + Sync + 'static,
     Fut: Future<Output = (Batch<I>, Result<(), E>)> + Send,
 {
-    tokio::spawn(async move {
-        let mut batcher = Batcher::new(limits.max_items, limits.max_bytes, limits.linger);
-        loop {
-            meter.observe_depth(rx.len() as u64);
-            let waited = Instant::now();
-            let next = match batcher.deadline() {
-                Some(due) => tokio::time::timeout_at(Instant::from_std(due), rx.recv())
-                    .await
-                    .ok(),
-                None => Some(rx.recv().await),
-            };
-            meter.record_wait_in(waited.elapsed());
-            let now = Instant::now().into_std();
-            let ready = match next {
-                // a record arrived
-                Some(Some(item)) => {
-                    let bytes = bytes_of(&item);
-                    batcher.push(item, bytes, now)
-                }
-                // the input closed: flush what is pending and end
-                Some(None) => {
-                    if let Some(batch) = batcher.flush() {
-                        let _ = run_flush(&meter, &mut batcher, &tx, &flush, batch).await;
+    spawn_supervised_batch_stage(meter, rx, tx, bytes_of, limits, flush, NO_RESPAWN, None)
+}
+
+/// [`spawn_batch_stage`] under a supervisor: if its task panics (in `flush`, say), the batch it held is dropped with it
+/// and, per `respawn`, a new task with a fresh [`Batcher`] takes over the same input. Its live count is kept on `slot`.
+#[allow(clippy::too_many_arguments)]
+pub(crate) fn spawn_supervised_batch_stage<I, E, F, Fut>(
+    meter: Arc<StageMeter>,
+    rx: mpsc::Receiver<I>,
+    tx: mpsc::Sender<(I, Result<(), E>)>,
+    bytes_of: fn(&I) -> u64,
+    limits: BatchLimits,
+    flush: F,
+    respawn: Respawn,
+    slot: Option<BoardSlot>,
+) -> JoinHandle<Result<(), Infallible>>
+where
+    I: Send + 'static,
+    E: Clone + Send + 'static,
+    F: Fn(Batch<I>) -> Fut + Send + Sync + 'static,
+    Fut: Future<Output = (Batch<I>, Result<(), E>)> + Send,
+{
+    let rx = Arc::new(Mutex::new(rx));
+    let flush = Arc::new(flush);
+    let input = Arc::clone(&rx);
+    // the stage's one task; it holds the input for its whole life (an async block, not an `async fn`, whose opaque type
+    // would capture `Fut` and so require it to be `'static`)
+    supervise(1, respawn, slot, input, move || {
+        let (rx, tx, flush, meter) = (
+            Arc::clone(&rx),
+            tx.clone(),
+            Arc::clone(&flush),
+            Arc::clone(&meter),
+        );
+        async move {
+            let mut rx = rx.lock_owned().await;
+            let flush = &*flush;
+            let mut batcher = Batcher::new(limits.max_items, limits.max_bytes, limits.linger);
+            loop {
+                meter.observe_depth(rx.len() as u64);
+                let waited = Instant::now();
+                let next = match batcher.deadline() {
+                    Some(due) => tokio::time::timeout_at(Instant::from_std(due), rx.recv())
+                        .await
+                        .ok(),
+                    None => Some(rx.recv().await),
+                };
+                meter.record_wait_in(waited.elapsed());
+                let now = Instant::now().into_std();
+                let ready = match next {
+                    // a record arrived
+                    Some(Some(item)) => {
+                        let bytes = bytes_of(&item);
+                        batcher.push(item, bytes, now)
                     }
-                    return;
+                    // the input closed: flush what is pending and end
+                    Some(None) => {
+                        if let Some(batch) = batcher.flush() {
+                            let _ = run_flush(&meter, &mut batcher, &tx, flush, batch).await;
+                        }
+                        return Ok::<(), Infallible>(());
+                    }
+                    // the linger expired
+                    None => batcher.due(now),
+                };
+                if let Some(batch) = ready
+                    && !run_flush(&meter, &mut batcher, &tx, flush, batch).await
+                {
+                    return Ok(());
                 }
-                // the linger expired
-                None => batcher.due(now),
-            };
-            if let Some(batch) = ready
-                && !run_flush(&meter, &mut batcher, &tx, &flush, batch).await
-            {
-                return;
             }
         }
     })
@@ -175,7 +217,7 @@ mod tests {
             assert!(r.is_ok());
             seen.push(i);
         }
-        h.await.unwrap();
+        let Ok(()) = h.await.unwrap();
         assert_eq!(seen, (0..10).collect::<Vec<_>>());
         // 4 + 4 + the remainder 2 at close
         assert_eq!(flushes.load(Ordering::SeqCst), 3);
@@ -208,7 +250,7 @@ mod tests {
         while let Some(x) = out_rx.recv().await {
             out.push(x);
         }
-        h.await.unwrap();
+        let Ok(()) = h.await.unwrap();
         assert_eq!(
             out,
             vec![
@@ -280,7 +322,7 @@ mod tests {
         }
         drop(in_tx);
         while out_rx.recv().await.is_some() {}
-        h.await.unwrap();
+        let Ok(()) = h.await.unwrap();
         let r = meter.snapshot();
         assert_eq!((r.ops, r.bytes), (2, 200), "two flushes, one durable");
     }

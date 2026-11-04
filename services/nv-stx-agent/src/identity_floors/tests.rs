@@ -1,0 +1,528 @@
+//! Unit tests of the journal-backed floor store (S1b), on the real `Store` in a temporary directory and a real
+//! file-backed key store. Every handle is dropped before the next open: the journal lock admits one store at a time.
+#![allow(
+    clippy::unwrap_used,
+    clippy::expect_used,
+    clippy::panic,
+    clippy::indexing_slicing,
+    clippy::arithmetic_side_effects
+)]
+
+use std::fs;
+use std::io;
+use std::path::PathBuf;
+use std::sync::atomic::{AtomicU32, Ordering};
+
+use nv_stx_config::devmode::NodeMode;
+use nv_stx_identity::keystore::FileKeyStore;
+use nv_stx_identity::node::activate;
+use nv_stx_types::generation::{AdmissionGeneration, DevelopmentEpoch, TrustBundleGeneration};
+use nv_stx_types::topology::ServiceRole;
+
+use super::*;
+use crate::journal::store::Store;
+
+struct TmpDir(PathBuf);
+impl Drop for TmpDir {
+    fn drop(&mut self) {
+        let _ = fs::remove_dir_all(&self.0);
+    }
+}
+fn tmp(tag: &str) -> TmpDir {
+    static N: AtomicU32 = AtomicU32::new(0);
+    let p = std::env::temp_dir().join(format!(
+        "nvstx-identity-floors-{}-{}-{tag}",
+        std::process::id(),
+        N.fetch_add(1, Ordering::Relaxed)
+    ));
+    let _ = fs::remove_dir_all(&p);
+    fs::create_dir_all(&p).unwrap();
+    TmpDir(p)
+}
+
+const NODE: [u8; 16] = [7; 16];
+
+/// The real journal, with an optional injected write failure.
+struct FaultJournal {
+    store: Store,
+    fail_next: bool,
+}
+impl Journal for FaultJournal {
+    fn append_batch(&mut self, records: &[(u16, u16, Vec<u8>)]) -> Result<u64, PersistError> {
+        if std::mem::take(&mut self.fail_next) {
+            return Err(PersistError::Io(io::Error::other("injected")));
+        }
+        self.store.append_batch(records)
+    }
+    fn frames(&self) -> &[Frame] {
+        self.store.frames()
+    }
+    fn read_only(&self) -> bool {
+        self.store.read_only().is_some()
+    }
+}
+
+/// One card: a journal directory and an `MK` key store.
+struct Card {
+    dir: TmpDir,
+    fks: Arc<FileKeyStore>,
+}
+
+impl Card {
+    fn new(tag: &str) -> Self {
+        let dir = tmp(tag);
+        let fks = Arc::new(FileKeyStore::create(dir.0.join("keys")).unwrap());
+        Card { dir, fks }
+    }
+    fn keys(&self) -> Keys {
+        self.fks.clone()
+    }
+    fn jdir(&self) -> PathBuf {
+        self.dir.0.join("journal")
+    }
+    /// Opens the journal and a floor store with `keys`, runs `f`, then drops both (a restart boundary).
+    fn with<R>(
+        &self,
+        keys: Keys,
+        f: impl FnOnce(&Arc<Mutex<FaultJournal>>, &JournalFloorStore) -> R,
+    ) -> R {
+        let j = Arc::new(Mutex::new(FaultJournal {
+            // each `with` is a restart boundary: the reopen settles (Store::open_settled)
+            store: Store::open_settled(&self.jdir(), NODE).unwrap(),
+            fail_next: false,
+        }));
+        let dynj: Arc<Mutex<dyn Journal>> = j.clone();
+        let s = JournalFloorStore::open(dynj, keys).unwrap();
+        f(&j, &s)
+    }
+    fn load(&self) -> Result<IdentityFloors, FloorError> {
+        self.with(self.keys(), |_, s| s.load())
+    }
+    /// A card activated (`node::activate`) with its first floors written.
+    fn activated(tag: &str) -> (Card, ActivatedIdentity) {
+        let card = Card::new(tag);
+        let a = card.with(card.keys(), |_, s| {
+            let a = activate(&*card.fks).unwrap();
+            s.create_initial(&a).unwrap();
+            a
+        });
+        (card, a)
+    }
+    /// Appends one raw record with the store's own framing (valid CRCs), outside the floor store.
+    fn raw_append(&self, record_type: u16, payload: Vec<u8>) {
+        let mut st = Store::open_settled(&self.jdir(), NODE).unwrap();
+        st.append_batch(&[(record_type, 1, payload)]).unwrap();
+    }
+    fn mac(&self) -> [u8; 32] {
+        *self.fks.derive_secret(MK_KEY_NAME, MAC_KEY_INFO).unwrap()
+    }
+}
+
+fn frames_of(j: &Arc<Mutex<FaultJournal>>) -> usize {
+    j.lock().unwrap().store.frames().len()
+}
+
+#[test]
+fn fresh_card_is_not_activated_then_create_initial_persists() {
+    let card = Card::new("fresh");
+    let f = card.with(card.keys(), |_, s| {
+        assert_eq!(s.load(), Err(FloorError::NotActivated));
+        assert_eq!(s.advance(|_| Ok(())), Err(FloorError::NotActivated));
+        let a = activate(&*card.fks).unwrap();
+        let f = s.create_initial(&a).unwrap();
+        assert_eq!(f.node_id.as_bytes(), &a.node_id);
+        assert_eq!(f.mode, NodeMode::Production);
+        assert_eq!(s.load().unwrap(), f);
+        // a second activation on the same handle never writes a second first record
+        assert_eq!(
+            s.create_initial(&a),
+            Err(FloorError::Immutable {
+                field: FloorField::NodeId
+            })
+        );
+        f
+    });
+    // restart: the same floors come back, and a second activation is still refused
+    card.with(card.keys(), |j, s| {
+        assert_eq!(s.load().unwrap(), f);
+        let before = frames_of(j);
+        let again = ActivatedIdentity {
+            node_id: [9; 16],
+            key_epoch: 1,
+            algorithm: "ecdsa-p256-sha256",
+            mk_spki_der: card.fks.public_key_spki(MK_KEY_NAME).unwrap(),
+            fingerprint: f.mk_fingerprint,
+        };
+        assert_eq!(
+            s.create_initial(&again),
+            Err(FloorError::Immutable {
+                field: FloorField::NodeId
+            })
+        );
+        assert_eq!(frames_of(j), before);
+    });
+}
+
+#[test]
+fn create_initial_refuses_an_activation_that_is_not_the_stores_mk() {
+    let card = Card::new("foreign-activation");
+    let other = Card::new("foreign-activation-other");
+    let foreign = activate(&*other.fks).unwrap();
+    activate(&*card.fks).unwrap();
+    // the card's journal is still empty, but its key store now has its own MK: the open sees MK without floors
+    assert_eq!(
+        card.load(),
+        Err(FloorError::Damaged("an MK exists without identity floors"))
+    );
+    // with no MK at open (fresh card) and a foreign activation, the write is refused
+    let fresh = Card::new("foreign-activation-fresh");
+    fresh.with(fresh.keys(), |j, s| {
+        let before = frames_of(j);
+        assert_eq!(
+            s.create_initial(&foreign),
+            Err(FloorError::Damaged("no MK in the key store"))
+        );
+        activate(&*fresh.fks).unwrap();
+        assert_eq!(
+            s.create_initial(&foreign),
+            Err(FloorError::Damaged(
+                "the activation is not the key store's MK"
+            ))
+        );
+        assert_eq!(frames_of(j), before);
+    });
+}
+
+#[test]
+fn advance_is_durable_and_a_decrease_writes_nothing() {
+    let (card, _) = Card::activated("advance");
+    let next = card.with(card.keys(), |j, s| {
+        let before = frames_of(j);
+        // PRESERVE: a legitimate advance is written once
+        let next = s
+            .advance(|f| {
+                f.trust_bundle_generation = Some(TrustBundleGeneration::new(3).unwrap());
+                f.set_role(ServiceRole::Storage, AdmissionGeneration::new(2).unwrap());
+                Ok(())
+            })
+            .unwrap();
+        assert_eq!(frames_of(j), before + 1);
+        // an unchanged advance writes nothing
+        assert_eq!(s.advance(|_| Ok(())).unwrap(), next);
+        assert_eq!(frames_of(j), before + 1);
+        // DENY: a decrease is ID_FLOOR_ROLLBACK and nothing is written
+        let e = s
+            .advance(|f| {
+                f.trust_bundle_generation = Some(TrustBundleGeneration::new(2).unwrap());
+                Ok(())
+            })
+            .unwrap_err();
+        assert_eq!(
+            e,
+            FloorError::Rollback {
+                field: FloorField::TrustBundleGeneration
+            }
+        );
+        assert_eq!(e.code().unwrap().as_str(), "ID_FLOOR_ROLLBACK");
+        assert_eq!(frames_of(j), before + 1);
+        assert_eq!(s.load().unwrap(), next);
+        // MK rotation is not in this slice
+        let rot = s.advance(|f| {
+            f.key_epoch = f.key_epoch.next().unwrap();
+            f.mk_fingerprint = NodeFingerprint::from_bytes([0x5a; 32]);
+            Ok(())
+        });
+        assert_eq!(
+            rot,
+            Err(FloorError::Unsupported(
+                "MK rotation (SEAM-13 §3.5) is not in this slice"
+            ))
+        );
+        assert_eq!(frames_of(j), before + 1);
+        // a mode or development-epoch advance needs its 0x8050 record in the same batch (SEAM-19 §3.21); alone it
+        // would latch the node at the next open, so it is refused and nothing is written
+        let unsupported = Err(FloorError::Unsupported(
+            "a mode or development-epoch advance travels with its 0x8050 record (SEAM-19 §3.21)",
+        ));
+        let mode = s.advance(|f| {
+            f.mode = NodeMode::EnteringDevelopment;
+            Ok(())
+        });
+        assert_eq!(mode, unsupported);
+        let epoch = s.advance(|f| {
+            f.development_epoch = f.development_epoch.next().unwrap();
+            Ok(())
+        });
+        assert_eq!(epoch, unsupported);
+        assert_eq!(frames_of(j), before + 1);
+        assert_eq!(s.load().unwrap(), next);
+        next
+    });
+    // the advance survived a restart, and the refused ones left nothing behind
+    assert_eq!(card.load().unwrap(), next);
+}
+
+#[test]
+fn an_older_record_appended_is_a_rollback_never_fresh() {
+    let (card, a) = Card::activated("rollback");
+    let old = card.load().unwrap();
+    card.with(card.keys(), |_, s| {
+        s.advance(|f| {
+            f.set_role(ServiceRole::Agent, AdmissionGeneration::new(5).unwrap());
+            Ok(())
+        })
+        .unwrap();
+    });
+    // replay the older, validly sealed record after the newer one
+    card.raw_append(RECORD_TYPE, old.encode(&card.mac()).unwrap());
+    card.with(card.keys(), |j, s| {
+        let e = s.load().unwrap_err();
+        assert_eq!(
+            e,
+            FloorError::Rollback {
+                field: FloorField::RoleAdmission(ServiceRole::Agent)
+            }
+        );
+        assert_eq!(e.code().unwrap().as_str(), "ID_FLOOR_ROLLBACK");
+        // latched: no advance, no re-activation, nothing written
+        let before = frames_of(j);
+        assert_eq!(s.advance(|_| Ok(())), Err(e.clone()));
+        assert_eq!(s.create_initial(&a), Err(e));
+        assert_eq!(frames_of(j), before);
+    });
+}
+
+#[test]
+fn an_edited_middle_record_is_damaged() {
+    let (card, _) = Card::activated("edited");
+    let first = card.load().unwrap();
+    // a validly framed record (the store computes the CRCs) whose MAC does not match its body
+    let mut forged = first.clone();
+    forged.set_role(ServiceRole::Lb, AdmissionGeneration::new(1).unwrap());
+    let mut bytes = forged.encode(&card.mac()).unwrap();
+    let last = bytes.len() - 1;
+    bytes[last] ^= 1;
+    card.raw_append(RECORD_TYPE, bytes);
+    // and a valid later record, so the edited one sits in the middle between consistent neighbours
+    let mut later = forged.clone();
+    later.set_role(ServiceRole::Lb, AdmissionGeneration::new(2).unwrap());
+    card.raw_append(RECORD_TYPE, later.encode(&card.mac()).unwrap());
+    assert_eq!(
+        card.load(),
+        Err(FloorError::Damaged("floor_mac does not verify"))
+    );
+}
+
+#[test]
+fn mk_without_floors_and_floors_without_mk_are_damaged() {
+    // the step-3 crash window: MK created, floors never written
+    let card = Card::new("mk-only");
+    activate(&*card.fks).unwrap();
+    assert_eq!(
+        card.load(),
+        Err(FloorError::Damaged("an MK exists without identity floors"))
+    );
+    // floors whose MK is gone (an empty key store over the old journal)
+    let (card, _) = Card::activated("floors-only");
+    let empty: Keys = Arc::new(FileKeyStore::create(card.dir.0.join("keys2")).unwrap());
+    assert_eq!(
+        card.with(empty, |_, s| s.load()),
+        Err(FloorError::Damaged("identity floors exist without an MK"))
+    );
+    // PRESERVE: the card's own key store still loads them
+    assert!(card.load().is_ok());
+}
+
+#[test]
+fn a_swapped_mk_is_damaged() {
+    let (card, _) = Card::activated("swapped");
+    // another card's key store, with its own MK, over this journal: the MAC key differs too
+    let other = Card::new("swapped-other");
+    activate(&*other.fks).unwrap();
+    assert_eq!(
+        card.with(other.keys(), |_, s| s.load()),
+        Err(FloorError::Damaged("floor_mac does not verify"))
+    );
+}
+
+#[test]
+fn a_record_naming_another_mk_is_damaged() {
+    // a record sealed under this card's MAC key but naming another fingerprint
+    let (card, _) = Card::activated("other-fp");
+    let mut f = card.load().unwrap();
+    f.set_role(ServiceRole::Lb, AdmissionGeneration::new(1).unwrap());
+    f.mk_fingerprint = NodeFingerprint::from_bytes([0x77; 32]);
+    card.raw_append(RECORD_TYPE, f.encode(&card.mac()).unwrap());
+    assert_eq!(
+        card.load(),
+        Err(FloorError::Damaged(
+            "a floors record does not name the current MK"
+        ))
+    );
+}
+
+#[test]
+fn a_mode_record_is_refused_until_its_codec_exists() {
+    let (card, _) = Card::activated("mode");
+    card.raw_append(DEVELOPMENT_MODE_RECORD, vec![0xa0]);
+    assert_eq!(
+        card.load(),
+        Err(FloorError::Damaged(
+            "a 0x8050 mode record is present and has no codec yet"
+        ))
+    );
+}
+
+#[test]
+fn floors_ahead_of_the_mode_record_are_a_rollback() {
+    // floors claiming development epoch 2 on a journal with no mode record (never entered)
+    let (card, _) = Card::activated("ahead");
+    let mut f = card.load().unwrap();
+    f.development_epoch = DevelopmentEpoch::new(2).unwrap();
+    card.raw_append(RECORD_TYPE, f.encode(&card.mac()).unwrap());
+    assert_eq!(
+        card.load(),
+        Err(FloorError::Rollback {
+            field: FloorField::DevelopmentEpoch
+        })
+    );
+    // and a mode other than Production
+    let (card, _) = Card::activated("ahead-mode");
+    let mut f = card.load().unwrap();
+    f.mode = NodeMode::Development;
+    card.raw_append(RECORD_TYPE, f.encode(&card.mac()).unwrap());
+    assert_eq!(
+        card.load(),
+        Err(FloorError::Rollback {
+            field: FloorField::Mode
+        })
+    );
+}
+
+#[test]
+fn a_failed_write_is_outcome_unknown_and_latches() {
+    let (card, _) = Card::activated("io");
+    card.with(card.keys(), |j, s| {
+        j.lock().unwrap().fail_next = true;
+        let e = s
+            .advance(|f| {
+                f.set_role(ServiceRole::Kms, AdmissionGeneration::new(1).unwrap());
+                Ok(())
+            })
+            .unwrap_err();
+        assert_eq!(e, FloorError::OutcomeUnknown);
+        // latched: the handle never answers "not applied"
+        assert_eq!(s.load(), Err(FloorError::OutcomeUnknown));
+        assert_eq!(s.advance(|_| Ok(())), Err(FloorError::OutcomeUnknown));
+    });
+    // the restart refold decides: the injected failure wrote nothing, so the floors are the earlier ones
+    assert_eq!(card.load().unwrap().role(ServiceRole::Kms), None);
+}
+
+#[test]
+fn a_damaged_journal_is_damaged_never_fresh() {
+    let (card, _) = Card::activated("ro");
+    // flip a byte of the first frame (the segment's JournalHeader) so the scan finds a CRC mismatch before the tail
+    let seg = fs::read_dir(card.jdir())
+        .unwrap()
+        .map(|e| e.unwrap().path())
+        .find(|p| p.file_name().unwrap().to_string_lossy().starts_with("log-"))
+        .unwrap();
+    let mut b = fs::read(&seg).unwrap();
+    b[10] ^= 0xff;
+    fs::write(&seg, b).unwrap();
+    assert_eq!(
+        card.load(),
+        Err(FloorError::Damaged("the host journal is read-only"))
+    );
+}
+
+#[test]
+fn a_failed_first_write_is_outcome_unknown_and_latches() {
+    // DENY (nv-stx3's review of #641): create_initial's failed write latches the handle like advance's does
+    let card = Card::new("io-initial");
+    card.with(card.keys(), |j, s| {
+        let a = activate(&*card.fks).unwrap();
+        let before = frames_of(j);
+        j.lock().unwrap().fail_next = true;
+        assert_eq!(s.create_initial(&a), Err(FloorError::OutcomeUnknown));
+        // latched: the handle never answers "not applied" and never retries the first record
+        assert_eq!(s.load(), Err(FloorError::OutcomeUnknown));
+        assert_eq!(s.create_initial(&a), Err(FloorError::OutcomeUnknown));
+        assert_eq!(frames_of(j), before);
+    });
+    // the restart refold decides: the injected failure wrote nothing, so this is the step-3 crash window
+    assert_eq!(
+        card.load(),
+        Err(FloorError::Damaged("an MK exists without identity floors"))
+    );
+}
+
+#[test]
+fn floors_that_appear_after_open_are_never_written_twice() {
+    // DENY (nv-stx3's review of #641): another writer's first record lands between open and create_initial
+    let card = Card::new("after-open");
+    let written = card.with(card.keys(), |j, s| {
+        assert_eq!(s.load(), Err(FloorError::NotActivated));
+        let a = activate(&*card.fks).unwrap();
+        let node = NodeId::from_bytes(a.node_id).unwrap();
+        let first = IdentityFloors::initial(node, a.fingerprint)
+            .encode(&card.mac())
+            .unwrap();
+        j.lock()
+            .unwrap()
+            .store
+            .append_batch(&[(RECORD_TYPE, PAYLOAD_VERSION, first)])
+            .unwrap();
+        let before = frames_of(j);
+        assert_eq!(
+            s.create_initial(&a),
+            Err(FloorError::Immutable {
+                field: FloorField::NodeId
+            })
+        );
+        assert_eq!(frames_of(j), before);
+        node
+    });
+    // PRESERVE: the record the other writer wrote is the card's floors
+    let f = card.load().unwrap();
+    assert_eq!(f.node_id, written);
+    assert_eq!(f.mode, NodeMode::Production);
+}
+
+#[test]
+fn an_mk_swapped_under_an_open_handle_latches_advance() {
+    // DENY (nv-stx3's review of #641): the key store's MK changes while the handle is open
+    let (card, _) = Card::activated("live-swap");
+    let other = Card::new("live-swap-other");
+    activate(&*other.fks).unwrap();
+    card.with(card.keys(), |j, s| {
+        // PRESERVE: before the swap an advance is durable
+        let f = s
+            .advance(|f| {
+                f.set_role(ServiceRole::Kms, AdmissionGeneration::new(1).unwrap());
+                Ok(())
+            })
+            .unwrap();
+        assert!(f.role(ServiceRole::Kms).is_some());
+        // the swap: another card's MK file (0600, copied with its mode) over this card's MK, read per call
+        fs::copy(
+            nv_stx_identity::keystore::key_path(&other.fks, MK_KEY_NAME),
+            nv_stx_identity::keystore::key_path(&card.fks, MK_KEY_NAME),
+        )
+        .unwrap();
+        let before = frames_of(j);
+        let swapped = FloorError::Damaged("the key store's MK is not the one the floors name");
+        assert_eq!(
+            s.advance(|f| {
+                f.set_role(ServiceRole::Lb, AdmissionGeneration::new(1).unwrap());
+                Ok(())
+            }),
+            Err(swapped.clone())
+        );
+        // latched: every later call answers the same error and nothing is written
+        assert_eq!(s.load(), Err(swapped.clone()));
+        assert_eq!(s.advance(|_| Ok(())), Err(swapped));
+        assert_eq!(frames_of(j), before);
+    });
+}

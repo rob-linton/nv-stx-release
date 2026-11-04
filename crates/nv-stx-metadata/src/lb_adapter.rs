@@ -22,7 +22,8 @@ use nv_stx_types::processing::ReleaseState;
 use nv_stx_types::profile::TrustClass;
 use nv_stx_types::{
     BucketContext, ByteRange, CredentialRef, InstanceRef, NamespaceScope, PolicyGuardKey,
-    PolicyGuardSet, ProviderRef, PublicVersionSelector, Selection, VersionKind, VersionSeq,
+    PolicyGuardSet, ProviderRef, PublicVersionId, PublicVersionSelector, Selection, VersionKind,
+    VersionSeq,
 };
 use zeroize::{Zeroize, ZeroizeOnDrop};
 
@@ -475,8 +476,35 @@ impl PageSummary {
 /// Largest `LbReadPlan.confidence`.
 pub const CONFIDENCE_MAX: u8 = 100;
 
+/// Largest `LbReadPlan.content_type`, in bytes (§3.6.11 R3, as stored).
+pub const CONTENT_TYPE_MAX: usize = crate::records::publication::MAX_CONTENT_TYPE_LEN;
+/// Largest `LbReadPlan.user_metadata`, names plus values, in bytes (§3.6.11 R3, as stored).
+pub const USER_METADATA_MAX: usize = crate::records::publication::MAX_USER_METADATA;
+/// Largest user-metadata name, in bytes; a name is never empty (§3.6.11 R3, 0.22), so there are at most 2,048
+/// entries.
+pub const USER_METADATA_NAME_MAX: usize = crate::records::publication::MAX_USER_METADATA_NAME;
+
+/// One user-metadata entry of an `LbReadPlan`, as stored in the ObjectVersion (§3.6.11, `MetadataEntry`). Customer
+/// data: `Debug` shows only the two lengths.
+#[derive(Clone, Eq, PartialEq)]
+pub struct UserMetadataEntry {
+    /// 1..=2,048 bytes.
+    pub name: Vec<u8>,
+    pub value: Vec<u8>,
+}
+
+impl core::fmt::Debug for UserMetadataEntry {
+    // SEAM-03 INV-MD-34: user metadata is customer data and is never rendered; only its lengths
+    fn fmt(&self, f: &mut core::fmt::Formatter<'_>) -> core::fmt::Result {
+        f.debug_struct("UserMetadataEntry")
+            .field("name_len", &self.name.len())
+            .field("value_len", &self.value.len())
+            .finish()
+    }
+}
+
 /// The answer to `ResolveRead` and `PageWindow` (§3.16).
-#[derive(Clone, Debug, Eq, PartialEq)]
+#[derive(Clone, Eq, PartialEq)]
 pub struct LbReadPlan {
     /// Sealed; binds (tenant, namespace, bucket, exact key, generation, range).
     pub plan: ReadPlanToken,
@@ -493,10 +521,49 @@ pub struct LbReadPlan {
     pub ttl_ms: u32,
     /// 0..=100.
     pub confidence: u8,
+    /// The S3 `versionId` (SEAM-02 §3.4). `None` is the null version; `Some(PublicVersionId::Null)` is refused, so
+    /// the null version has one spelling.
+    pub public_version: Option<PublicVersionId>,
+    /// The version's commit time in milliseconds since the Unix epoch, ≥ 1 (S3 `Last-Modified`).
+    pub last_modified_ms: NonZeroU64,
+    /// 0..=1,024 bytes as stored; empty is absent.
+    pub content_type: Vec<u8>,
+    /// As stored, in the stored order: every name 1..=2,048 bytes, names plus values ≤ 2,048 bytes.
+    pub user_metadata: Vec<UserMetadataEntry>,
+}
+
+impl core::fmt::Debug for LbReadPlan {
+    // SEAM-03 INV-MD-34: the content type and the user metadata are customer data and are never rendered; only
+    // their lengths
+    fn fmt(&self, f: &mut core::fmt::Formatter<'_>) -> core::fmt::Result {
+        f.debug_struct("LbReadPlan")
+            .field("plan", &self.plan)
+            .field("generation", &self.generation)
+            .field("version_seq", &self.version_seq)
+            .field("kind", &self.kind)
+            .field("logical_length", &self.logical_length)
+            .field("etag_len", &self.etag.len())
+            .field("release_state", &self.release_state)
+            .field("pages", &self.pages)
+            .field("placement_generation", &self.placement_generation)
+            .field("ttl_ms", &self.ttl_ms)
+            .field("confidence", &self.confidence)
+            .field("public_version", &self.public_version)
+            .field("last_modified_ms", &self.last_modified_ms)
+            .field("content_type_len", &self.content_type.len())
+            .field("user_metadata", &self.user_metadata)
+            .finish()
+    }
 }
 
 impl LbReadPlan {
-    /// The §3.16 shape: confidence ≤ 100, at most `window_pages` summaries, each with at most 4 candidates.
+    /// The §3.16 shape:
+    /// - confidence ≤ 100, at most `window_pages` summaries, each with at most 4 candidates;
+    /// - an `Object` carries a token of 1..=`READ_PLAN_TOKEN_MAX` bytes;
+    /// - a `DeleteMarker` carries no token, no pages, no length, no etag, no content type and no user metadata (it
+    ///   keeps `public_version` and `last_modified_ms`); the LB never dispatches a read for it;
+    /// - `public_version` is never an explicit `Null`;
+    /// - `content_type` ≤ 1,024 bytes and the user metadata within §3.6.11 R3.
     pub fn check_shape(&self, window_pages: u16) -> Result<(), ShapeReject> {
         const OP: &str = "ResolveRead";
         if self.confidence > CONFIDENCE_MAX {
@@ -511,6 +578,51 @@ impl LbReadPlan {
                 "plan token above the envelope bound",
             ));
         }
+        // SEAM-03 INV-MD-34: D-open-1, the token is present exactly for an object; a delete marker is answered
+        // without one and carries none of an object's content fields (M13)
+        match self.kind {
+            VersionKind::Object => {
+                if self.plan.0.is_empty() {
+                    return Err(ShapeReject::shape(OP, "an object without a plan token"));
+                }
+            }
+            VersionKind::DeleteMarker => {
+                if !self.plan.0.is_empty() {
+                    return Err(ShapeReject::shape(OP, "a delete marker with a plan token"));
+                }
+                if !self.pages.is_empty() {
+                    return Err(ShapeReject::shape(OP, "a delete marker with pages"));
+                }
+                if self.logical_length != 0 {
+                    return Err(ShapeReject::shape(OP, "a delete marker with a length"));
+                }
+                if !self.etag.is_empty() {
+                    return Err(ShapeReject::shape(OP, "a delete marker with an etag"));
+                }
+                if !self.content_type.is_empty() {
+                    return Err(ShapeReject::shape(
+                        OP,
+                        "a delete marker with a content type",
+                    ));
+                }
+                if !self.user_metadata.is_empty() {
+                    return Err(ShapeReject::shape(OP, "a delete marker with user metadata"));
+                }
+            }
+        }
+        // SEAM-02 INV-DM-42: one encoding per value; the null version is the absent field, never an explicit Null
+        if self.public_version == Some(PublicVersionId::Null) {
+            return Err(ShapeReject::shape(OP, "public_version is an explicit Null"));
+        }
+        if self.content_type.len() > CONTENT_TYPE_MAX {
+            return Err(ShapeReject::shape(OP, "content_type above 1,024 bytes"));
+        }
+        crate::records::publication::user_metadata_rule(
+            self.user_metadata
+                .iter()
+                .map(|e| (e.name.as_slice(), e.value.as_slice())),
+        )
+        .map_err(|why| ShapeReject::shape(OP, why))?;
         self.pages.iter().try_for_each(PageSummary::check_shape)
     }
 }

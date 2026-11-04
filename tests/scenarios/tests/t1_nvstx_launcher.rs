@@ -60,6 +60,21 @@ def stop(*_):
     sys.exit(0)
 signal.signal(signal.SIGTERM, stop)
 note("start " + name)
+# STUB_BIND=1: the lb binds lb.s3 from its own config (address and port), as the real lb does, before READY
+held = []
+if os.environ.get("STUB_BIND") == "1" and name == "nv-stx-lb":
+    import json
+    v = json.load(open(a[1]))
+    v = v.get("values", v)
+    addr = v["net"]["frontend"]["address"]
+    port = int(v["net"]["listeners"]["lb_s3"]["port"])
+    s3 = socket.socket()
+    try:
+        s3.bind((addr, port)); s3.listen(1); held.append(s3)
+        note(f"bound {port}")
+    except OSError as e:
+        note(f"bind-failed {port} errno {e.errno}")
+        sys.exit(70)
 if os.environ.get("STUB_NO_READY") != name:
     notify("READY=1")
 while True:
@@ -132,6 +147,7 @@ impl Bed {
             "pki/st-svc-cert.pem",
             "pki/meta-cert.pem",
             "pki/st-trust.pem",
+            "pki/meta-trust.pem",
         ] {
             std::fs::write(root.join(f), "test certificate").unwrap();
         }
@@ -166,7 +182,8 @@ impl Bed {
             "NVSTX_STORAGE_BIN={}\nNVSTX_LB_BIN={}\nNVSTX_LISTEN={listen}\nNVSTX_DATA_DIRS={},{}\n\
              NVSTX_TLS_CERT={}\nNVSTX_TLS_KEY={}\nNVSTX_SERVICE_CERT={}\nNVSTX_SERVICE_KEY={}\nNVSTX_CA={}\n\
              NVSTX_STORAGE_SERVICE_CERT={}\nNVSTX_STORAGE_SERVICE_KEY={}\nNVSTX_METADATA_CERT={}\n\
-             NVSTX_METADATA_KEY={}\nNVSTX_STORAGE_TRUST={}\nNVSTX_PD_ENDPOINTS={PD}\n",
+             NVSTX_METADATA_KEY={}\nNVSTX_STORAGE_TRUST={}\nNVSTX_METADATA_TRUST={}\n\
+             NVSTX_PD_ENDPOINTS={PD}\n",
             r.join("nv-stx-storage").display(),
             r.join("nv-stx-lb").display(),
             r.join("d1").display(),
@@ -181,6 +198,7 @@ impl Bed {
             r.join("pki/meta-cert.pem").display(),
             r.join("pki/meta-key.pem").display(),
             r.join("pki/st-trust.pem").display(),
+            r.join("pki/meta-trust.pem").display(),
         );
         let p = self.rem.join("nvstx/arm.env");
         std::fs::write(&p, body).unwrap();
@@ -306,7 +324,8 @@ fn check_storage_config(b: &Bed, path: &Path) {
             "identity": {"files": {"service_cert_chain": p("pki/st-svc-cert.pem"),
                                    "service_key": p("pki/st-svc-key.pem"), "trust_bundle": p("pki/st-trust.pem"),
                                    "metadata_cert_chain": p("pki/meta-cert.pem"),
-                                   "metadata_key": p("pki/meta-key.pem")}}
+                                   "metadata_key": p("pki/meta-key.pem"),
+                                   "metadata_trust_bundle": p("pki/meta-trust.pem")}}
         })
     );
 }
@@ -421,6 +440,7 @@ fn d9_1b_storage_inputs_are_all_or_none_private_and_bounded() {
                                    "service_key": p("pki/st-svc-key.pem"), "trust_bundle": p("pki/st-trust.pem"),
                                    "metadata_cert_chain": p("pki/meta-cert.pem"),
                                    "metadata_key": p("pki/meta-key.pem"),
+                                   "metadata_trust_bundle": p("pki/meta-trust.pem"),
                                    "admission_result": p("pki/storage-admission.cose"),
                                    "admission_signers": p("pki/signers.cbor")}},
             "topology": {"site": "bed", "rack": "rack-1", "server": "storage-0"}
@@ -550,6 +570,124 @@ fn the_launcher_refuses_a_wildcard_or_public_listen_and_starts_nothing() {
     }
 }
 
+/// lb.s3's port is one the lb's own uid can bind, and the bed grants no broader privilege (nv-stx8 via the XO,
+/// 4 November 2026). The lb runs as the launcher's user with no capability (the product unit's
+/// `CAP_NET_BIND_SERVICE` for 443 is SEAM-19's, never the bed's), so the launcher refuses a port below
+/// max(1024, `net.ipv4.ip_unprivileged_port_start`) before anything starts.
+/// - **DENY:** 443 and 1023 are a usage error (2) naming the floor, with no binary run; an injected higher floor
+///   (`T1_TEST_UNPRIV_PORT_FILE`, honoured only with `T1_TEST=1`) refuses a port under it; an injected 0 never lowers
+///   the floor below 1024; the launcher script holds no sudo, setcap, capsh, setuid, setpriv or runuser.
+/// - **PRESERVE:** a port at or above the floor (a claimed one, `t1_bed.claim_port`, held for the test) starts; the
+///   stub lb binds that address and port from its own config; the lb process runs with the launcher's uid and no
+///   capability beyond the launcher's own (none, when not root).
+#[test]
+fn the_lb_s3_port_is_one_its_own_uid_binds_and_no_capability_is_granted() {
+    // (listen, T1_TEST, injected floor file or none, the floor the refusal must name)
+    for (listen, t1_test, file, floor) in [
+        ("127.0.0.1:443", false, None, "1024"),
+        ("127.0.0.1:1023", false, None, "1024"),
+        ("127.0.0.1:19452", true, Some("20000\n"), "20000"),
+        ("127.0.0.1:1023", true, Some("0\n"), "1024"),
+        // the file is honoured only with T1_TEST=1: without it, a 20000 file is ignored (the floor stays 1024)
+        ("127.0.0.1:1023", false, Some("20000\n"), "1024"),
+    ] {
+        let b = Bed::new("port", listen);
+        let f = b.root.join("unpriv");
+        let fs = f.display().to_string();
+        let mut env: Vec<(&str, &str)> = Vec::new();
+        if t1_test {
+            env.push(("T1_TEST", "1"));
+        }
+        if let Some(content) = file {
+            std::fs::write(&f, content).unwrap();
+            env.push(("T1_TEST_UNPRIV_PORT_FILE", fs.as_str()));
+        }
+        let o = b.run("start", &env);
+        let err = String::from_utf8_lossy(&o.stderr);
+        assert_eq!(code(&o), 2, "{listen}: {o:?}");
+        assert!(
+            err.contains(&format!("is below {floor} ")),
+            "{listen}: {err}"
+        );
+        assert!(b.order().is_empty(), "{listen}: a binary ran");
+    }
+    let text = std::fs::read_to_string(launcher()).unwrap();
+    for word in ["sudo", "setcap", "capsh", "setuid", "setpriv", "runuser"] {
+        let code_lines: Vec<&str> = text
+            .lines()
+            .filter(|l| !l.trim_start().starts_with('#') && l.contains(word))
+            .collect();
+        assert!(
+            code_lines.is_empty(),
+            "the launcher uses {word}: {code_lines:?}"
+        );
+    }
+    // PRESERVE: a claimed port (outside the kernel's ephemeral range, held by a child for the test's life)
+    let bed = launcher().parent().unwrap().parent().unwrap().join("bed");
+    let mut holder = Command::new("python3")
+        .args(["-I", "-B", "-c"])
+        .arg(format!(
+            "import sys; sys.path.insert(0, {:?}); import t1_bed\nport, fd = t1_bed.claim_port()\nprint(port, flush=True)\nsys.stdin.read()\n",
+            bed.display().to_string()
+        ))
+        .stdin(std::process::Stdio::piped())
+        .stdout(std::process::Stdio::piped())
+        .spawn()
+        .unwrap();
+    let mut line = String::new();
+    std::io::BufRead::read_line(
+        &mut std::io::BufReader::new(holder.stdout.as_mut().unwrap()),
+        &mut line,
+    )
+    .unwrap();
+    let port: u16 = line.trim().parse().expect("a claimed port");
+    let b = Bed::new("portok", &format!("127.0.0.1:{port}"));
+    let o = b.run("start", &[("STUB_BIND", "1")]);
+    assert_eq!(code(&o), 0, "start: {o:?}");
+    assert!(
+        b.order().contains(&format!("bound {port}")),
+        "the lb did not bind its port: {:?}",
+        b.order()
+    );
+    let pid = b.run("pid", &[]);
+    let pid: u32 = String::from_utf8_lossy(&pid.stdout).trim().parse().unwrap();
+    let field = |pid: &str, key: &str| -> String {
+        std::fs::read_to_string(format!("/proc/{pid}/status"))
+            .unwrap()
+            .lines()
+            .find(|l| l.starts_with(key))
+            .unwrap_or_default()
+            .split_whitespace()
+            .nth(1)
+            .unwrap_or_default()
+            .to_owned()
+    };
+    let me = std::process::id().to_string();
+    let lb = pid.to_string();
+    assert_eq!(
+        field(&lb, "Uid:"),
+        field(&me, "Uid:"),
+        "the lb's uid is the launcher's"
+    );
+    for cap in ["CapEff:", "CapPrm:", "CapAmb:"] {
+        let (l, m) = (
+            u64::from_str_radix(&field(&lb, cap), 16).unwrap(),
+            u64::from_str_radix(&field(&me, cap), 16).unwrap(),
+        );
+        assert_eq!(
+            l & !m,
+            0,
+            "{cap} the lb holds a capability the launcher lacks: {l:x} vs {m:x}"
+        );
+        if field(&me, "Uid:") != "0" {
+            assert_eq!(l, 0, "{cap} a non-root lb holds a capability: {l:x}");
+        }
+    }
+    assert_eq!(code(&b.run("stop", &[])), 0);
+    drop(holder.stdin.take());
+    let _ = holder.wait();
+}
+
 #[test]
 fn only_the_recorded_bytes_run_with_private_keys_and_the_storage_pki() {
     for (what, prep, reason) in [
@@ -564,10 +702,14 @@ fn only_the_recorded_bytes_run_with_private_keys_and_the_storage_pki() {
         ),
         ("metadata key", "pki/meta-key.pem", "metadata-key-not-0600"),
         ("storage trust bundle", "pki/st-trust.pem", "no PKI file"),
+        // Q8: the meta-plane CA bundle is its own required file
+        ("metadata trust bundle", "pki/meta-trust.pem", "no PKI file"),
     ] {
         let b = Bed::new("deny", "127.0.0.1:19444");
         match prep {
-            "pki/st-trust.pem" => std::fs::remove_file(b.root.join(prep)).unwrap(),
+            "pki/st-trust.pem" | "pki/meta-trust.pem" => {
+                std::fs::remove_file(b.root.join(prep)).unwrap()
+            }
             k if k.starts_with("pki/") => chmod(&b.root.join(k), "644"),
             f => std::fs::write(b.rem.join("nvstx").join(f), "0".repeat(64) + "\n").unwrap(),
         }

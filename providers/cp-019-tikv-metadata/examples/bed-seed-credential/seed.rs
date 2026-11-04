@@ -43,7 +43,9 @@ use nv_stx_auth::s3cred::{
 use nv_stx_cp_019_tikv_metadata::bed_source::{
     BedConfigSource, DevTrustDomain, read_key_file, read_private_file, seed_credential,
 };
-use nv_stx_cp_019_tikv_metadata::client::{MetaTls, client_config, install_crypto_provider};
+use nv_stx_cp_019_tikv_metadata::client::{
+    MetaCaBundle, MetaTls, client_config, install_crypto_provider,
+};
 use nv_stx_identity::names::{LeafUsage, VerifiedLeaf};
 use nv_stx_types::NamespaceScope;
 use nv_stx_types::generation::{CredentialGeneration, EndpointGeneration};
@@ -254,7 +256,8 @@ impl CredentialWriter for TikvWriter {
         install_crypto_provider()
             .map_err(|_| "the aws-lc-rs crypto provider cannot be installed")?;
         let tls = MetaTls {
-            ca: a.ca.clone(),
+            // the seed tool's --ca is the meta-plane CA it verifies PD/TiKV against
+            ca: MetaCaBundle::from_meta_plane_pem(a.ca.clone()),
             cert: a.cert.clone(),
             key: a.key.clone(),
         };

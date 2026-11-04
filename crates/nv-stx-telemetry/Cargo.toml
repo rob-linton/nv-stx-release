@@ -6,6 +6,11 @@ edition.workspace = true
 rust-version.workspace = true
 publish.workspace = true
 
+[dependencies]
+# SEAM-18 0.10 §3.3, §3.5: the nvstx.audit.v1 envelope codec (prost derive only: no prost-build, no protoc, no build
+# script; a pure [library] crate, the nv-stx-rpc L1 precedent)
+prost = { workspace = true }
+
 [dev-dependencies]
 serde_json = { workspace = true }  # CT-TEL-59: written stage-meter lines parse as JSON (tests only)
 

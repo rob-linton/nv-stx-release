@@ -53,7 +53,7 @@ SCOPE="$( { git status --porcelain --untracked-files=all | sed 's/^...//; s/.* -
 SCANNED=$(printf '%s\n' "$SCOPE" | sed '/^$/d' | wc -l | tr -d ' ')
 OUT="$(mktemp -d)"
 # Every added line, as "<file>: <line>" — tracked changes vs BASE, plus whole untracked files.
-{ git diff "$BASE" --unified=0 2>/dev/null | awk '/^\+\+\+ b\//{f=substr($0,7)} /^\+[^+]/{print f": "substr($0,2)}'
+{ git diff "$BASE" --unified=0 2>/dev/null | awk '/^\+\+\+ b\//{f=substr($(0),7)} /^\+[^+]/{print f": "substr($(0),2)}'
   git ls-files --others --exclude-standard | while IFS= read -r f; do [ -f "$f" ] && sed "s|^|$f: |" "$f"; done
 } > "$OUT/added.txt"
 echo "files in scope: $SCANNED   added lines: $(wc -l < "$OUT/added.txt" | tr -d ' ')   scratch: $OUT"

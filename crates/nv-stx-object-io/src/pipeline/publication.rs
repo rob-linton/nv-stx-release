@@ -1,0 +1,755 @@
+//! The PUT publication (WP-D0-13 X5-b2; SEAM-05 W6, §3.12, §3.14; SEAM-03 §3.7a): the record set one object
+//! publication writes, and the one guarded transaction that writes it.
+//!
+//! [`build`] is pure: from the request, its permit verdict, the records' durability receipts and the current head it
+//! builds the version (with the SEAM-05 pipeline digest; field 21 `payload_sha256` (SEAM-03 0.24 R19) the verdict's
+//! digest, which is the engine's own SHA-256 of the bytes it received and never a client checksum; field 64
+//! `provider_attachment` absent; field 20 never written), the head (revision rule R8), the order row, the release row, the inline manifest page, one
+//! RecordDirectory entry per record and the PublicationMarker. [`publish`] runs the SEAM-05 §3.14 loop: each attempt
+//! reads the head, then the version key, for update inside one CP-019 transaction, refuses an existing version at the
+//! PUT's generation (E2 expected absent), evaluates G3 on the locked head, writes the set with every new row expected
+//! absent and the head at the revision it read, and commits with the marker. A conflict (`MD_CONFLICT`) rolls back,
+//! waits with full jitter outside any transaction and re-evaluates everything, at most [`PUBLISH_CONFLICT_RETRIES`]
+//! times (INV-IO-52); a publication is acknowledged only after `commit` returns (INV-IO-01); an ambiguous commit is
+//! `IO_COMMIT_AMBIGUOUS`, reconciled by `CommitId`, never retried here (INV-IO-21).
+//!
+//! The walking skeleton (S2b-2 plan B7) publishes unversioned (`Null`) versions with no transforms, in one inline
+//! manifest page (OD-IO-03 (a)). Guards, as SEAM-05 §3.14 numbers them:
+//! - evaluated: G3 (this module, on the head read for update; never through SEAM-03 `Guard::HeadCondition`, whose
+//!   failure is a retryable `MD_CONFLICT`) and G12 (by construction: only a [`PermitVerdict`] from
+//!   [`super::put::PutReady::verdict`] reaches [`PublishRequest`], and its commit and length must be this request's);
+//! - partial: G13 (the marker is written expected absent; no StagingLease body or abandonment path yet) and G8 (each
+//!   receipt's tenant, namespace, security domain and staging lease; the qualification policy is deferred, SEAM-04
+//!   INV-PF-32);
+//! - trivial: G6 and G7 (the zero-plugin plan's required set is empty and the release row is `Released`); not
+//!   applicable: G9 (no reuse) and G11 (no versioning or lock provider bound);
+//! - deferred, never stood in for: G1, G2, G5 and G10 (CP-019 refuses their guards, SEAM-03 §3.7a) and G4 (no
+//!   `Guard::WriterLock` in §3.7a).
+//!
+//! Effects written: E1, E2 (expected absent), E3, E5, E9; E10 (the head moves, the old version stays). E4: none
+//! declared. Deferred: E6 and E11 (§3.7a has no `emit`), E7 and E8 (no StagingLease body; no quota record). The SEAM-20
+//! `RetryBudget` of this loop is deferred with the rest of the SEAM-20 backoff code; attempts and the deadline bound
+//! it until then.
+
+use core::future::Future;
+use std::time::{Duration, Instant};
+
+use aws_lc_rs::digest::{Context, SHA256};
+use nv_stx_encoded_store::receipt::DurabilityReceipt;
+use nv_stx_errors::{GuardId, NvStxError, err, io, md};
+use nv_stx_format::manifest::{
+    AuthTagPolicy, Entries, LEAF_RECORD_KIND_DATA, LeafEntry, ManifestPageV1, encode_manifest_page,
+};
+use nv_stx_metadata::authority::{
+    CommitOutcome, GuardedTxn, ManifestPageKey, MetadataAuthority, MetadataScope, ObjectHeadKey,
+    ObjectVersionKey, ObjectVersionOrderKey, RecordDirectoryKey, ScopePurpose, TxnOptions,
+    VersionReleaseRowKey, Versioned,
+};
+use nv_stx_metadata::records::publication::{
+    EntryKind, HeadSummary, ManifestRootRef, MarkerOutcome, ObjectHead, ObjectVersion,
+    ObjectVersionOrder, PublicVersionKind, PublicationMarker, ReleaseStateCode, Representation,
+    VersionReleaseRow,
+};
+use nv_stx_metadata::records::record_directory::{
+    ManifestPageBody, Placement, ProtectionState, RecordDirectoryEntry, RecordRepresentation,
+    ReprTag,
+};
+use nv_stx_types::context::{BucketContext, RequestContext};
+use nv_stx_types::id::{CommitId, InternalGenerationId, ManifestId};
+
+use super::digest::{PIPELINE_DIGEST_ALG, pipeline_digest};
+use super::engine::{MAX_INLINE_RECORDS, PutCondition, PutRequest};
+use super::put::{PermitVerdict, RAW};
+use super::write::LostAt;
+
+/// The record format version of the skeleton's raw records (SEAM-04 v1).
+pub const RECORD_FORMAT_VERSION: u16 = 1;
+/// The SEAM-04 manifest page format version.
+pub const PAGE_FORMAT_VERSION: u32 = 1;
+/// SEAM-05 §3.14: a conflicted publication is retried this many times, every guard re-evaluated each time.
+// SEAM-05 OD-IO-14: the recommended default of 3 retries (SEAM-20 §3.12 `io.publish_conflict`, 4 attempts)
+pub const PUBLISH_CONFLICT_RETRIES: u32 = 3;
+
+/// SEAM-20 §3.12 `io.publish_conflict`: initial 1 ms, cap 8 ms, multiplier 2, full jitter.
+const BACKOFF_INITIAL_US: u64 = 1_000;
+const BACKOFF_CAP_US: u64 = 8_000;
+/// The static origin of this module's errors and its security event (operator audience only).
+const ORIGIN: &str = "nv-stx-object-io/pipeline.publication";
+
+/// What one PUT publishes. The IDs are kernel-minted by the caller (object-io mints nothing, SEAM-02 INV-DM-32); the
+/// receipts are the records' durability receipts in object order (each follows its `fdatasync`, SEAM-04 INV-PF-11).
+/// The key, the generation and the precondition come only from `put`, the payload length and digest only from
+/// `verdict`; there is no other digest or checksum input.
+#[derive(Debug)]
+pub struct PublishRequest<'a> {
+    /// The kernel-minted request context; scope, bucket, principal and policy come from it, never from a field.
+    pub ctx: &'a RequestContext,
+    /// The admitted PUT: bucket, key, declared length, precondition and the generation to adopt.
+    pub put: &'a PutRequest,
+    /// The permit verdict the engine matched for this commit (G12).
+    pub verdict: &'a PermitVerdict,
+    /// The commit identity, reconciled through the marker (INV-IO-21).
+    pub commit_id: CommitId,
+    /// The manifest of this version.
+    pub manifest_id: ManifestId,
+    /// The records, in object order.
+    pub receipts: &'a [DurabilityReceipt],
+    /// The S3 ETag bytes (at most 64), computed by the engine, never a client or plugin value: an over-long one is a
+    /// wiring fault (`ERR_INTERNAL`). A caller that ever takes an ETag from elsewhere validates it first.
+    pub etag: Vec<u8>,
+    /// When the publication commits, for `Last-Modified`; informational, never a decision (SEAM-06 INV-LK-31).
+    pub committed_at_ns: i64,
+    /// The placement generation the records were written under (SEAM-11; supplied by the exec layer, D9-3); never 0.
+    pub placement_generation: u64,
+}
+
+/// The result of a committed publication.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct PublishOutcome {
+    /// The published generation.
+    pub generation: InternalGenerationId,
+    /// Its commit-order sequence.
+    pub version_seq: u64,
+    /// The commit identity.
+    pub commit_id: CommitId,
+    /// The metadata commit timestamp.
+    pub commit_ts: u64,
+}
+
+/// Every record one publication writes, with the head revision it expects (R8).
+#[derive(Debug, Clone)]
+pub struct PublicationSet {
+    /// ObjectHead `0x10`.
+    pub head_key: ObjectHeadKey,
+    /// The new head.
+    pub head: ObjectHead,
+    /// The head revision read for update (`None`: absent).
+    pub base_revision: Option<u64>,
+    /// ObjectVersion `0x11`.
+    pub version_key: ObjectVersionKey,
+    /// The version.
+    pub version: ObjectVersion,
+    /// ObjectVersionOrder `0x19`.
+    pub order_key: ObjectVersionOrderKey,
+    /// The order row.
+    pub order: ObjectVersionOrder,
+    /// The version release row `0x81`.
+    pub release_key: VersionReleaseRowKey,
+    /// The release row.
+    pub release: VersionReleaseRow,
+    /// ManifestPage `0x20`, the root page.
+    pub page_key: ManifestPageKey,
+    /// The SEAM-04 page bytes.
+    pub page: ManifestPageBody,
+    /// RecordDirectory `0x22`, one per record.
+    pub directory: Vec<(RecordDirectoryKey, RecordDirectoryEntry)>,
+    /// The marker the commit writes.
+    pub marker: PublicationMarker,
+}
+
+fn refuse(code: nv_stx_errors::ErrorCode) -> NvStxError {
+    NvStxError::builder(code).build()
+}
+
+fn sha256(b: &[u8]) -> Vec<u8> {
+    let mut c = Context::new(&SHA256);
+    c.update(b);
+    c.finish().as_ref().to_vec()
+}
+
+fn tag(t: nv_stx_types::repr::ReprTag) -> ReprTag {
+    ReprTag {
+        code: u32::from(t.code),
+        version: u32::from(t.version),
+    }
+}
+
+/// `IO_PRECONDITION_FAILED` for guard G3: never retried, never a conflict (SEAM-05 §3.14).
+fn precondition_failed() -> NvStxError {
+    let b = NvStxError::builder(io::IO_PRECONDITION_FAILED).origin(ORIGIN);
+    match GuardId::new("io.g3") {
+        Some(g) => b.guard(g).build(),
+        None => b.build(),
+    }
+}
+
+/// `IO_COMMIT_AMBIGUOUS`: the outcome is unknown and carries this publication's `CommitId` (SEAM-20 INV-ERR-13).
+fn commit_ambiguous(commit: CommitId) -> NvStxError {
+    NvStxError::builder(io::IO_COMMIT_AMBIGUOUS)
+        .effect(nv_stx_errors::Effect::Unknown)
+        .reconcile(nv_stx_errors::ReconcileRef::Commit {
+            commit_id: u128::from_be_bytes(*commit.as_bytes()),
+        })
+        .origin(ORIGIN)
+        .build()
+}
+
+/// What a PUT object carries through the write path as its key (`start_write_path`'s `key_of`): what its [`put_lost`]
+/// answer needs. More fields arrive with the PUT exec path (E5).
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct PutKey {
+    /// The object's publication attempt.
+    pub commit_id: CommitId,
+}
+
+/// A PUT write path's `lost` answer ([`LostFn`](super::write::LostFn)): the failure an object is answered with when a
+/// stage worker panicked while holding it, or its stage ended with it queued.
+///
+/// - [`LostAt::Staging`] and [`LostAt::Durability`]: `ERR_PANIC_CONTAINED`, effect `none`. Nothing of the object was
+///   published, so it is a definite failure.
+/// - [`LostAt::Publish`]: `IO_COMMIT_AMBIGUOUS`, effect `unknown`, with `ReconcileRef::Commit` naming the key's
+///   `CommitId`. The publication may have committed, so it is never answered as a definite failure that a client
+///   would retry as if nothing had happened. This is the same form `publish` returns for an undetermined commit.
+///
+/// **Unreconciled; the caller reconciles by CommitId (D9-3).** SEAM-05 §6 defines `IO_COMMIT_AMBIGUOUS` as the outcome
+/// still unknown *after* the reconcile deadline. This answer comes before any reconcile, so it must never reach a
+/// response directly. That holds only while `admit` refuses every PUT (X7), until D9-3's reconcile is wired in.
+///
+/// It never panics (it runs in a ticket's `Drop`, possibly while a worker unwinds).
+pub fn put_lost(at: LostAt, key: &PutKey) -> NvStxError {
+    match at {
+        LostAt::Staging | LostAt::Durability => NvStxError::builder(err::ERR_PANIC_CONTAINED)
+            .origin(ORIGIN)
+            .build(),
+        // SEAM-20 INV-ERR-13: an unknown outcome carries the reference that resolves it (CT-ERR-19)
+        // D9-3 seam: reconcile this CommitId within the request deadline before any response (lane nv-stx's D9-3)
+        LostAt::Publish => commit_ambiguous(key.commit_id),
+    }
+}
+
+/// `IO_GENERATION_EXISTS`, with the SEAM-05 §6 security event logged first. Every path that refuses with this code
+/// goes through here. The event names the request, the generation and the error; never the object key, the bucket
+/// name or any body byte (SEAM-18 class S3 stays out of the log).
+fn generation_exists(req: &PublishRequest<'_>) -> NvStxError {
+    let e = NvStxError::builder(io::IO_GENERATION_EXISTS)
+        .origin(ORIGIN)
+        .build();
+    // SEAM-05 INV-IO-54: a PUT whose generation names another commit's version is refused, logged as a security event
+    tracing::error!(
+        request_id = %req.ctx.request_id(),
+        generation = %req.put.generation,
+        err.code = %e.code(),
+        err.kind = e.kind().public_code(),
+        err.retry = e.retry().name(),
+        err.effect = e.effect().name(),
+        origin = ORIGIN,
+        "io.publish: the PUT's generation already names another commit's version; refused (security event)"
+    );
+    e
+}
+
+/// The RecordDirectory entry of one durable record (SEAM-03 §3.6.3, from the SEAM-04 receipt).
+fn directory_entry(
+    r: &DurabilityReceipt,
+    placement_generation: u64,
+) -> Result<RecordDirectoryEntry, NvStxError> {
+    let locator = nv_stx_format::locator::encode_locator(&r.locator)
+        .map_err(|_| refuse(err::ERR_INTERNAL))?;
+    Ok(RecordDirectoryEntry {
+        record_id: r.record_id.as_bytes().to_vec(),
+        security_domain: r.security_domain.as_bytes().to_vec(),
+        representation: Some(RecordRepresentation {
+            compression: Some(tag(r.representation.compression)),
+            encryption: Some(tag(r.representation.encryption)),
+            chunking: Some(tag(r.representation.chunking)),
+            representation_version: u32::from(r.representation.representation_version),
+            checksum_code: u32::from(r.representation.checksum_code),
+        }),
+        logical_length: r.logical_length,
+        stored_length: r.stored_length,
+        placements: vec![Placement {
+            node_id: r.node.as_bytes().to_vec(),
+            pool_id: r.locator.pool_id.to_vec(),
+            locator: locator.to_vec(),
+            placement_generation,
+            allocation_generation: r.allocation_generation,
+            flush_profile: u32::from(r.flush_profile.code()),
+            qualification: u32::from(r.qualification.code()),
+            writer_epoch: r.writer_epoch,
+        }],
+        protection_state: ProtectionState::Protected as i32,
+        live_generation: 1,
+        payload_crc32c: r.payload_crc32c,
+        ..Default::default()
+    })
+}
+
+/// The checks that need no metadata read, run once before the first `begin` (so a refusal here opens no transaction)
+/// and again by [`build`]. Returns the context's bucket.
+fn precheck<'c>(req: &PublishRequest<'c>) -> Result<&'c BucketContext, NvStxError> {
+    let bucket = req
+        .ctx
+        .bucket()
+        .ok_or_else(|| refuse(err::ERR_CONCEALED_NOT_FOUND))?;
+    // SEAM-05 INV-IO-14: the publication never leaves the context's bucket, so never its namespace
+    if req.put.bucket != bucket.bucket {
+        return Err(refuse(err::ERR_CONCEALED_NOT_FOUND));
+    }
+    // the ETag is the engine's own value, so an over-long one is a wiring fault, never a peer's bad message
+    if req.etag.len() > 64 {
+        return Err(refuse(err::ERR_INTERNAL));
+    }
+    // SEAM-05 INV-IO-19: G12, the verdict matched for this commit covers exactly the declared length
+    if req.verdict.commit_id() != req.commit_id || req.verdict.actual_len() != req.put.len {
+        return Err(refuse(err::ERR_INTERNAL));
+    }
+    // SEAM-02 INV-DM-22: a generation is never 0
+    if req.placement_generation == 0 {
+        return Err(refuse(err::ERR_INTERNAL));
+    }
+    // SEAM-05 OD-IO-03: one inline manifest page of at most 16 extents
+    if req.receipts.len() > MAX_INLINE_RECORDS as usize {
+        return Err(refuse(err::ERR_UNSUPPORTED));
+    }
+    let scope = req.ctx.scope();
+    let lease = req.receipts.first().map(|r| r.staging_lease_id);
+    for (i, r) in req.receipts.iter().enumerate() {
+        // SEAM-05 INV-IO-14: every record lives in the context's own namespace
+        if r.tenant != scope.tenant || r.namespace != scope.namespace {
+            return Err(refuse(err::ERR_INTERNAL));
+        }
+        // SEAM-05 INV-IO-13: every record is in the bucket's own security domain (SEAM-04 INV-PF-07)
+        if r.security_domain != bucket.encryption.security_domain {
+            return Err(refuse(err::ERR_INTERNAL));
+        }
+        // G8/G13 (partial): one candidate is staged under one staging lease, and names each record once
+        if Some(r.staging_lease_id) != lease {
+            return Err(refuse(err::ERR_INTERNAL));
+        }
+        if req.receipts[..i].iter().any(|p| p.record_id == r.record_id) {
+            return Err(refuse(err::ERR_INTERNAL));
+        }
+        // SEAM-05 INV-IO-11: the reader decodes by the recorded representation; the skeleton's GET serves raw only,
+        // whose logical bytes are its stored bytes, so anything else would publish a version no GET can serve
+        if r.representation != RAW || r.stored_length != r.logical_length {
+            return Err(refuse(err::ERR_INTERNAL));
+        }
+    }
+    // the leaf entries tile [0, len) in order, checked u64 (SEAM-05 §3.12, INV-IO-40). The receipts are the engine's
+    // own and a client body of the wrong length was already refused by the PUT session, so a mismatch is a wiring
+    // fault
+    let mut total = 0u64;
+    for r in req.receipts {
+        total = total
+            .checked_add(r.logical_length)
+            .ok_or_else(|| refuse(err::ERR_INTERNAL))?;
+    }
+    if total != req.put.len {
+        return Err(refuse(err::ERR_INTERNAL));
+    }
+    Ok(bucket)
+}
+
+/// Builds the record set of one publication over `current`, the head read for update (pure).
+///
+/// # Errors
+/// - `ERR_CONCEALED_NOT_FOUND`: the context names no bucket, or the PUT names another bucket.
+/// - `ERR_UNSUPPORTED`: more than 16 records.
+/// - `ERR_INTERNAL`: a wiring fault no client can cause: an ETag longer than 64 bytes, receipts that do not tile the
+///   PUT's length or whose lengths overflow u64, a verdict for another commit or length, placement generation 0, a
+///   receipt of another tenant, namespace, security domain or staging lease, a duplicate record, a representation
+///   other than raw (or stored ≠ logical length), a page or locator that cannot be encoded, or an overflowing
+///   sequence.
+pub fn build(
+    req: &PublishRequest<'_>,
+    current: Option<&Versioned<ObjectHead>>,
+) -> Result<PublicationSet, NvStxError> {
+    let bucket = precheck(req)?;
+    let scope = req.ctx.scope();
+    let len = req.put.len;
+    let mut entries = Vec::with_capacity(req.receipts.len());
+    let mut offset = 0u64;
+    for r in req.receipts {
+        entries.push(LeafEntry {
+            logical_offset: offset,
+            logical_length: r.logical_length,
+            record_id: *r.record_id.as_bytes(),
+            record_logical_offset: 0,
+            record_logical_length: r.logical_length,
+            record_kind: LEAF_RECORD_KIND_DATA,
+        });
+        // `precheck` refused an overflowing sum already; kept checked (INV-IO-40)
+        offset = offset
+            .checked_add(r.logical_length)
+            .ok_or_else(|| refuse(err::ERR_INTERNAL))?;
+    }
+    let page_bytes = encode_manifest_page(
+        &ManifestPageV1 {
+            page_level: 0,
+            root: true,
+            assembly: false,
+            manifest_id: *req.manifest_id.as_bytes(),
+            page_number: 0,
+            logical_start: 0,
+            logical_end: len,
+            object_logical_length: len,
+            tenant_id: *scope.tenant.as_bytes(),
+            namespace_id: *scope.namespace.as_bytes(),
+            entries: Entries::Leaf(entries),
+            auth_tag: None,
+        },
+        AuthTagPolicy::Absent,
+    )
+    .map_err(|_| refuse(err::ERR_INTERNAL))?;
+    let manifest_root = ManifestRootRef {
+        manifest_id: req.manifest_id.as_bytes().to_vec(),
+        page_count: 1,
+        root_digest: sha256(&page_bytes),
+        page_format_version: PAGE_FORMAT_VERSION,
+    };
+    let page = ManifestPageBody::new(page_bytes).map_err(|_| refuse(err::ERR_INTERNAL))?;
+
+    // R8: the head revision the commit assigns is the stored revision + 1, or 1 when absent
+    let (version_seq, base_revision, head_revision) = match current {
+        Some(v) => (
+            v.record
+                .last_version_seq
+                .checked_add(1)
+                .ok_or_else(|| refuse(err::ERR_INTERNAL))?,
+            Some(v.revision),
+            v.revision
+                .checked_add(1)
+                .ok_or_else(|| refuse(err::ERR_INTERNAL))?,
+        ),
+        None => (1, None, 1),
+    };
+    // SEAM-05 INV-IO-54: the generation the PUT token binds is adopted unchanged; object-io never mints or substitutes
+    // one
+    let generation = req.put.generation.as_bytes().to_vec();
+    let commit_id = req.commit_id.as_bytes().to_vec();
+
+    let version = ObjectVersion {
+        generation: generation.clone(),
+        version_seq,
+        public_version: PublicVersionKind::Null as i32,
+        kind: EntryKind::Object as i32,
+        commit_id: commit_id.clone(),
+        committed_at_ns: req.committed_at_ns,
+        logical_length: len,
+        etag: req.etag.clone(),
+        manifest_root: Some(manifest_root.clone()),
+        representation: Some(Representation {
+            encryption_profile: bucket.encryption.id.as_bytes().to_vec(),
+            pipeline_digest_alg: PIPELINE_DIGEST_ALG,
+            // SEAM-05 INV-IO-53: the one producer of the pipeline digest
+            pipeline_digest: pipeline_digest(bucket, RECORD_FORMAT_VERSION).to_vec(),
+            record_format_version: u32::from(RECORD_FORMAT_VERSION),
+        }),
+        policy_generation: req.ctx.policy_generation().get(),
+        pipeline_generation: bucket.pipeline_generation.get(),
+        placement_generation: req.placement_generation,
+        // SEAM-16 OD-EXT-35: no binding-set generation reaches the zero-plugin path yet; 0 until OD-EXT-35 decides
+        binding_set_generation: 0,
+        owner_principal: req.ctx.principal().principal.as_bytes().to_vec(),
+        // SEAM-05 INV-IO-19: R19 field 21 is the engine's own SHA-256, from the only PermitVerdict constructor
+        // (PutReady::verdict, which copies PutReady::sha256 after the permit matched); never the permit's or a client's
+        // checksum, which PublishRequest cannot carry
+        payload_sha256: req.verdict.digest().to_vec(),
+        // SEAM-03 INV-MD-38: R5, field 64 absent (no versioning or lock provider bound); never filler
+        provider_attachment: Vec::new(),
+        ..Default::default()
+    };
+    let head = ObjectHead {
+        current: generation.clone(),
+        current_kind: EntryKind::Object as i32,
+        last_version_seq: version_seq,
+        null_version: generation.clone(),
+        manifest_root: Some(manifest_root),
+        summary: Some(HeadSummary {
+            logical_length: len,
+            etag: req.etag.clone(),
+            last_modified_ns: req.committed_at_ns,
+            storage_class: 1,
+        }),
+        head_revision,
+        last_commit_id: commit_id.clone(),
+    };
+    let directory = req
+        .receipts
+        .iter()
+        .map(|r| {
+            Ok((
+                RecordDirectoryKey {
+                    record: r.record_id,
+                },
+                directory_entry(r, req.placement_generation)?,
+            ))
+        })
+        .collect::<Result<Vec<_>, NvStxError>>()?;
+    let key = &req.put.key;
+    Ok(PublicationSet {
+        head_key: ObjectHeadKey {
+            bucket: bucket.bucket,
+            key: key.clone(),
+        },
+        head,
+        base_revision,
+        version_key: ObjectVersionKey {
+            bucket: bucket.bucket,
+            key: key.clone(),
+            generation: req.put.generation,
+        },
+        version,
+        order_key: ObjectVersionOrderKey {
+            bucket: bucket.bucket,
+            key: key.clone(),
+            version_seq,
+        },
+        order: ObjectVersionOrder {
+            generation: generation.clone(),
+            kind: EntryKind::Object as i32,
+        },
+        release_key: VersionReleaseRowKey {
+            bucket: bucket.bucket,
+            key: key.clone(),
+            generation: req.put.generation,
+        },
+        release: VersionReleaseRow {
+            release_state: ReleaseStateCode::Released as i32,
+            changed_at_ns: req.committed_at_ns,
+            ..Default::default()
+        },
+        page_key: ManifestPageKey {
+            manifest: req.manifest_id,
+            page: 0,
+        },
+        page,
+        directory,
+        marker: PublicationMarker {
+            commit_id,
+            outcome: MarkerOutcome::Committed as i32,
+            bucket_id: bucket.bucket.as_bytes().to_vec(),
+            key: key.as_bytes().to_vec(),
+            generation,
+            expires_after_ns: 0,
+        },
+    })
+}
+
+/// Guard G3 on the head read for update (SEAM-05 §3.14; MVP §9 L601). `IfNoneMatchAny` holds when there is no head or
+/// no current version; `IfMatch` holds only for a current object whose stored ETag equals the bytes exactly (an
+/// absent head or a delete marker never matches; how S3 renders that is SEAM-07's).
+fn g3_holds(cond: &PutCondition, head: Option<&Versioned<ObjectHead>>) -> bool {
+    match cond {
+        PutCondition::None => true,
+        PutCondition::IfNoneMatchAny => head.is_none_or(|h| h.record.current.is_empty()),
+        PutCondition::IfMatch(etag) => head.is_some_and(|h| {
+            !h.record.current.is_empty()
+                && h.record.current_kind == EntryKind::Object as i32
+                && h.record.summary.as_ref().is_some_and(|s| s.etag == *etag)
+        }),
+    }
+}
+
+/// E2 expected absent (SEAM-05 0.5 INV-IO-54, CT-IO-59; SEAM-03 OD-MD-34): no version may exist at the PUT's
+/// generation. The same `CommitId` there means this publication already committed: INV-IO-54 sends it to the
+/// INV-IO-21/22 reconcile, never to `IO_GENERATION_EXISTS`. It is reachable only when publish runs again after a commit,
+/// which INV-IO-21 forbids (reconcile first), so the branch is a defence, never a second commit.
+fn check_version_absent(
+    req: &PublishRequest<'_>,
+    existing: Option<&Versioned<ObjectVersion>>,
+) -> Result<(), NvStxError> {
+    match existing {
+        None => Ok(()),
+        // SEAM-05 INV-IO-21: an own committed version is reconciled by CommitId, never published twice
+        Some(v) if v.record.commit_id.as_slice() == req.commit_id.as_bytes() => {
+            Err(commit_ambiguous(req.commit_id))
+        }
+        Some(_) => Err(generation_exists(req)),
+    }
+}
+
+/// One attempt's reads, checks and buffered writes. Lock order: the head, then the version key, on every path.
+async fn attempt<T: GuardedTxn>(
+    txn: &mut T,
+    req: &PublishRequest<'_>,
+    head_key: &ObjectHeadKey,
+    version_key: &ObjectVersionKey,
+) -> Result<PublicationSet, NvStxError> {
+    let current = txn.get_for_update::<ObjectHead>(head_key).await?;
+    let existing = txn.get_for_update::<ObjectVersion>(version_key).await?;
+    // R3 before G3 (plan §14 M-1): a replay of a committed attempt reconciles, never fails its own precondition
+    check_version_absent(req, existing.as_ref())?;
+    // SEAM-05 INV-IO-07: G3 is checked on the locked head inside the transaction, and the head write below commits
+    // only at the revision read here, so a concurrent head change conflicts and is re-evaluated
+    if !g3_holds(&req.put.conditional, current.as_ref()) {
+        return Err(precondition_failed());
+    }
+    let set = build(req, current.as_ref())?;
+    txn.put_if_revision(&set.head_key, &set.head, set.base_revision)?;
+    // SEAM-05 INV-IO-54: the version is written only where none exists (E2 expected absent), so a concurrent insert at
+    // the generation conflicts and is refused on the retry, never overwritten
+    txn.put_if_revision(&set.version_key, &set.version, None)?;
+    txn.put_if_revision(&set.order_key, &set.order, None)?;
+    txn.put_if_revision(&set.release_key, &set.release, None)?;
+    txn.put_if_revision(&set.page_key, &set.page, None)?;
+    for (k, v) in &set.directory {
+        txn.put_if_revision(k, v, None)?;
+    }
+    Ok(set)
+}
+
+/// How the retry loop tells time and waits; injected so that tests run on a virtual clock.
+pub(crate) trait Pacer: Sync {
+    /// The current monotonic instant.
+    fn now(&self) -> Instant;
+    /// Waits `d`; called only with no transaction open (INV-IO-05).
+    fn pause(&self, d: Duration) -> impl Future<Output = ()> + Send;
+}
+
+/// The product pacer: the monotonic clock and a tokio timer.
+struct TokioPacer;
+
+impl Pacer for TokioPacer {
+    fn now(&self) -> Instant {
+        Instant::now()
+    }
+    fn pause(&self, d: Duration) -> impl Future<Output = ()> + Send {
+        tokio::time::sleep(d)
+    }
+}
+
+/// SEAM-20 §3.12 `io.publish_conflict` before retry `n` (1-based): uniform in `[0, min(8 ms, 1 ms × 2^(n-1))]`, from
+/// the workspace's one crypto API (SEAM-01 INV-WS-10); an RNG failure is an error, never an unjittered retry.
+fn backoff(n: u32) -> Result<Duration, NvStxError> {
+    let ceiling = BACKOFF_INITIAL_US
+        .checked_shl(n.saturating_sub(1))
+        .map_or(BACKOFF_CAP_US, |c| c.min(BACKOFF_CAP_US));
+    let mut b = [0u8; 8];
+    aws_lc_rs::rand::fill(&mut b).map_err(|_| refuse(err::ERR_INTERNAL))?;
+    Ok(Duration::from_micros(u64::from_le_bytes(b) % (ceiling + 1)))
+}
+
+fn deadline_exceeded() -> NvStxError {
+    NvStxError::builder(err::ERR_DEADLINE_EXCEEDED)
+        .origin(ORIGIN)
+        .build()
+}
+
+/// After the last conflict (plan §15 M-9): one read of the version key, so that a version another commit inserted at
+/// this generation ends as `IO_GENERATION_EXISTS` (E2), not as `IO_PUBLISH_CONFLICT`. Read only; rolled back.
+async fn after_last_conflict<Md: MetadataAuthority>(
+    md: &Md,
+    scope: &MetadataScope,
+    req: &PublishRequest<'_>,
+    version_key: &ObjectVersionKey,
+) -> NvStxError {
+    let mut txn = match md
+        .begin(scope, TxnOptions::publication(req.ctx.deadline()))
+        .await
+    {
+        Ok(t) => t,
+        Err(e) => return e,
+    };
+    let read = txn.get::<ObjectVersion>(version_key).await;
+    let _ = txn.rollback().await;
+    match read {
+        Ok(v) => match check_version_absent(req, v.as_ref()) {
+            // SEAM-05 INV-IO-52: a conflict after the bounded retries is never a precondition failure
+            Ok(()) => NvStxError::builder(io::IO_PUBLISH_CONFLICT)
+                .origin(ORIGIN)
+                .build(),
+            Err(e) => e,
+        },
+        // SEAM-03 INV-MD-19: the store's failure class unchanged, never a guess
+        Err(e) => e,
+    }
+}
+
+/// Publishes one PUT (SEAM-05 W6-W7): the §3.14 attempt loop over one CP-019 transaction per attempt.
+///
+/// # Errors
+/// - [`build`]'s errors, before any transaction is opened.
+/// - `IO_PRECONDITION_FAILED`: G3 does not hold on the current head (never retried).
+/// - `IO_GENERATION_EXISTS`: another commit's version exists at the PUT's generation (never retried; logged as a
+///   security event).
+/// - `IO_COMMIT_AMBIGUOUS` (`Effect::Unknown`, `ReconcileRef::Commit`): the store could not determine the commit; the
+///   caller reconciles by `CommitId` through the marker, never by a replay. The engine reports the store's
+///   undetermined commit as is, with no marker read: SEAM-05 §6 defines this code as the outcome still unknown after
+///   the reconcile deadline, and the deadline is the caller's. So the D9-3 caller reconciles within the request
+///   deadline before the code reaches a client: a `Committed` marker means success (the version supplies
+///   `commit_ts`, which the marker does not hold), an `Abandoned` one means a definite failure with nothing
+///   published, and an absent one at the deadline stays `IO_COMMIT_AMBIGUOUS`, since absence never proves a commit
+///   failed (SEAM-03 INV-MD-60).
+/// - `IO_PUBLISH_CONFLICT`: still conflicting after [`PUBLISH_CONFLICT_RETRIES`] retries.
+/// - `ERR_DEADLINE_EXCEEDED`: the request deadline leaves no room for the next retry.
+/// - Any other store error, unchanged (SEAM-03 INV-MD-19).
+///
+/// On every error the transaction is rolled back or was never committed, and no outcome exists.
+pub async fn publish<Md: MetadataAuthority>(
+    md: &Md,
+    req: &PublishRequest<'_>,
+) -> Result<PublishOutcome, NvStxError> {
+    publish_paced(md, req, &TokioPacer).await
+}
+
+pub(crate) async fn publish_paced<Md: MetadataAuthority, P: Pacer>(
+    md: &Md,
+    req: &PublishRequest<'_>,
+    pacer: &P,
+) -> Result<PublishOutcome, NvStxError> {
+    let bucket = precheck(req)?.bucket;
+    // SEAM-03 INV-MD-02: the scope comes from the kernel-minted context only
+    let scope = MetadataScope::from_verified(req.ctx, ScopePurpose::ObjectIo)?;
+    let deadline = req.ctx.deadline();
+    let head_key = ObjectHeadKey {
+        bucket,
+        key: req.put.key.clone(),
+    };
+    let version_key = ObjectVersionKey {
+        bucket,
+        key: req.put.key.clone(),
+        generation: req.put.generation,
+    };
+    let mut retries = 0u32;
+    loop {
+        let mut txn = md.begin(&scope, TxnOptions::publication(deadline)).await?;
+        match attempt(&mut txn, req, &head_key, &version_key).await {
+            Ok(set) => match txn.commit(Some(set.marker.clone())).await {
+                // SEAM-05 INV-IO-01: the outcome exists only after the commit (with its marker) returned
+                Ok(CommitOutcome::Committed { commit_ts }) => {
+                    return Ok(PublishOutcome {
+                        generation: req.put.generation,
+                        version_seq: set.version.version_seq,
+                        commit_id: req.commit_id,
+                        commit_ts,
+                    });
+                }
+                Err(e) if e.code() == md::MD_CONFLICT => {}
+                // SEAM-05 INV-IO-21: an undetermined commit is reconciled by CommitId, never retried or replayed; the
+                // reconcile within the deadline is the D9-3 caller's (`publish`'s errors), so no marker is read here
+                Err(e) if e.code() == md::MD_AMBIGUOUS_COMMIT => {
+                    return Err(commit_ambiguous(req.commit_id));
+                }
+                Err(e) => return Err(e),
+            },
+            Err(e) => {
+                // nothing was committed; the candidate is abandoned by the caller (SEAM-05 §3.25)
+                let _ = txn.rollback().await;
+                if e.code() != md::MD_CONFLICT {
+                    return Err(e);
+                }
+            }
+        }
+        // SEAM-05 INV-IO-52: a conflict on any guard key is retried with every guard re-evaluated, then refused
+        // as IO_PUBLISH_CONFLICT, never as a precondition failure
+        if retries >= PUBLISH_CONFLICT_RETRIES {
+            return Err(after_last_conflict(md, &scope, req, &version_key).await);
+        }
+        retries += 1;
+        let delay = backoff(retries)?;
+        // SEAM-20 INV-ERR-19: a retry never outlives the request; SEAM-05 INV-IO-05: no wait inside a transaction
+        match deadline.remaining(pacer.now()) {
+            Some(left) if left > delay => {}
+            _ => return Err(deadline_exceeded()),
+        }
+        pacer.pause(delay).await;
+        if deadline.expired(pacer.now()) {
+            return Err(deadline_exceeded());
+        }
+    }
+}
+
+#[cfg(test)]
+#[path = "publication_tests.rs"]
+pub(crate) mod tests;

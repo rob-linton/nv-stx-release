@@ -66,7 +66,8 @@ use std::os::unix::fs::MetadataExt;
 use std::path::{Path, PathBuf};
 
 use crate::lb_adapter::{
-    EndpointDirectory, GuardStandIns, NamespaceAuthorityStandIn, ServiceAssignments,
+    EndpointDirectory, GuardStandIns, HolderDirectory, NamespaceAuthorityStandIn,
+    ServiceAssignments,
 };
 use crate::token_seal::{RingKey, RingKeyState, TokenRootRing};
 use core::num::{NonZeroU16, NonZeroU64};
@@ -77,13 +78,15 @@ use nv_stx_identity::evidence::IdCode;
 use nv_stx_identity::names::{VerifiedLeaf, require_dev};
 use nv_stx_metadata::lb_adapter::ReadAudit;
 use nv_stx_types::generation::{
-    EndpointGeneration, NamespaceEpoch, ProfileVersion, ProviderProfileGeneration,
+    EndpointGeneration, InstanceGeneration, NamespaceEpoch, ProfileVersion,
+    ProviderProfileGeneration,
 };
 use nv_stx_types::id::{
-    ClusterId, CredentialId, EndpointId, NamespaceId, NamespaceProfileId, NodeId, PrincipalId,
-    TenantId,
+    ClusterId, CredentialId, EndpointId, InstanceId, NamespaceId, NamespaceProfileId, NodeId,
+    PrincipalId, TenantId,
 };
 use nv_stx_types::profile::TrustClass;
+use nv_stx_types::topology::InstanceRef;
 use nv_stx_types::{Cbe, NamespaceScope, ProviderRef, Selection, ServiceInstanceRef};
 use serde::Deserialize;
 use zeroize::Zeroizing;
@@ -204,6 +207,16 @@ struct File {
     token_root_active: Option<u32>,
     #[serde(default)]
     s3_credential_seal: Vec<SealRow>,
+    #[serde(default)]
+    holders: Vec<HolderRow>,
+}
+
+#[derive(Deserialize)]
+#[serde(deny_unknown_fields)]
+struct HolderRow {
+    node: String,
+    instance: String,
+    instance_generation: u64,
 }
 
 #[derive(Deserialize)]
@@ -312,6 +325,7 @@ pub struct BedConfigSource {
     token_root_active: Option<u32>,
     seal: RingSecretOpener,
     seal_key_ids: Vec<u32>,
+    holders: Vec<(NodeId, InstanceRef)>,
 }
 
 impl fmt::Debug for BedConfigSource {
@@ -838,6 +852,31 @@ impl BedConfigSource {
             .collect::<Result<Vec<_>, BedSourceError>>()?;
         let seal = RingSecretOpener::new(members)
             .map_err(|_| field("s3_credential_seal", "is not a usable ring"))?;
+        // (0.22) the ResolveRead holder map: node -> storage instance; optional (none gives zero candidates and the
+        // LB falls back), each node and each instance at most once
+        let holders = file
+            .holders
+            .iter()
+            .map(|r| {
+                Ok((
+                    parse_id::<NodeId>(&r.node, "holders[].node")?,
+                    InstanceRef {
+                        id: parse_id::<InstanceId>(&r.instance, "holders[].instance")?,
+                        generation: InstanceGeneration::new(
+                            generation(r.instance_generation, "holders[].instance_generation")?
+                                .get(),
+                        )
+                        .ok_or_else(|| field("holders[].instance_generation", "is 0"))?,
+                    },
+                ))
+            })
+            .collect::<Result<Vec<_>, BedSourceError>>()?;
+        let hn: Vec<_> = holders.iter().map(|(n, _)| *n).collect();
+        // an instance is its id (the generation is only its fence): the same instance at two generations is listed twice
+        let hi: Vec<_> = holders.iter().map(|(_, i)| i.id).collect();
+        if duplicate(&hn) || duplicate(&hi) {
+            return Err(field("holders[]", "lists a node or an instance twice"));
+        }
         Ok(Self {
             trust_domain: domain.clone(),
             cluster,
@@ -848,6 +887,7 @@ impl BedConfigSource {
             token_root_active: file.token_root_active,
             seal,
             seal_key_ids,
+            holders,
         })
     }
 
@@ -895,6 +935,8 @@ impl ServiceAssignments for BedConfigSource {
     }
 }
 
+impl crate::lb_adapter::seal::Sealed for BedConfigSource {}
+
 impl GuardStandIns for BedConfigSource {
     fn principal_mirror(
         &self,
@@ -934,6 +976,16 @@ impl TokenRootRing for BedConfigSource {
     }
 }
 
+// SEAM-03 INV-MD-33 OD-MD-29: (0.22) the ResolveRead holder map of the bed; a hint, never authority
+impl HolderDirectory for BedConfigSource {
+    fn instance_of(&self, node: &NodeId) -> Option<InstanceRef> {
+        self.holders
+            .iter()
+            .find(|(n, _)| n == node)
+            .map(|(_, i)| *i)
+    }
+}
+
 impl SecretOpener for BedConfigSource {
     fn open(
         &self,
@@ -942,6 +994,95 @@ impl SecretOpener for BedConfigSource {
         sealed: &SealedSecret,
     ) -> Result<Zeroizing<[u8; SECRET_LEN]>, AuthError> {
         self.seal.open(scope, credential_id, sealed)
+    }
+}
+
+/// One loaded [`BedConfigSource`], shared (Q8 Task 0). nv-stx-storage loads the bed source once and fills all six ports
+/// of one `LbAdapter` with clones of the same `SharedBedSource` (SEAM-03 OD-MD-36 rule (3): D9's dispatch validation
+/// later reads this same instance through [`SharedBedSource::source`], never a second load of the file).
+///
+/// A newtype over the `Arc`, not impls on `Arc<BedConfigSource>` itself: the orphan rule refuses a foreign trait
+/// (SEAM-14's `SecretOpener`) on the foreign `Arc`. Each port impl is concrete for this one type and delegates to the
+/// by-value impl; never a blanket `impl<T> … for Arc<T>`, which would widen the `GuardStandIns` seal to any type.
+#[derive(Clone)]
+pub struct SharedBedSource(std::sync::Arc<BedConfigSource>);
+
+impl SharedBedSource {
+    /// Shares `source`.
+    pub fn new(source: BedConfigSource) -> Self {
+        Self(std::sync::Arc::new(source))
+    }
+
+    /// The one loaded source, read-only (for D9's admission checks, which must read this same stand-in).
+    pub fn source(&self) -> &BedConfigSource {
+        &self.0
+    }
+}
+
+impl fmt::Debug for SharedBedSource {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        // the source's own Debug, which never renders key bytes
+        f.debug_tuple("SharedBedSource").field(&*self.0).finish()
+    }
+}
+
+impl EndpointDirectory for SharedBedSource {
+    fn namespace_of(&self, e: &EndpointId, g: EndpointGeneration) -> Option<NamespaceScope> {
+        self.0.namespace_of(e, g)
+    }
+}
+
+impl ServiceAssignments for SharedBedSource {
+    fn is_assigned(&self, peer: &ServiceInstanceRef, scope: &NamespaceScope) -> bool {
+        self.0.is_assigned(peer, scope)
+    }
+}
+
+// SEAM-03 INV-MD-61 OD-MD-29: the seal is implemented for this one concrete type, beside its GuardStandIns impl
+impl crate::lb_adapter::seal::Sealed for SharedBedSource {}
+
+impl GuardStandIns for SharedBedSource {
+    fn principal_mirror(
+        &self,
+        scope: &NamespaceScope,
+        principal: &PrincipalId,
+    ) -> Option<NonZeroU64> {
+        self.0.principal_mirror(scope, principal)
+    }
+    fn tenant_mirror(&self, scope: &NamespaceScope) -> Option<NonZeroU64> {
+        self.0.tenant_mirror(scope)
+    }
+    fn namespace_owner(&self, scope: &NamespaceScope) -> Option<PrincipalId> {
+        self.0.namespace_owner(scope)
+    }
+    fn namespace_authority(&self, scope: &NamespaceScope) -> Option<NamespaceAuthorityStandIn> {
+        self.0.namespace_authority(scope)
+    }
+}
+
+impl TokenRootRing for SharedBedSource {
+    fn key(&self, key_id: u32) -> Option<RingKey<'_>> {
+        self.0.key(key_id)
+    }
+    fn active(&self) -> Option<u32> {
+        self.0.active()
+    }
+}
+
+impl HolderDirectory for SharedBedSource {
+    fn instance_of(&self, node: &NodeId) -> Option<InstanceRef> {
+        self.0.instance_of(node)
+    }
+}
+
+impl SecretOpener for SharedBedSource {
+    fn open(
+        &self,
+        scope: NamespaceScope,
+        credential_id: CredentialId,
+        sealed: &SealedSecret,
+    ) -> Result<Zeroizing<[u8; SECRET_LEN]>, AuthError> {
+        self.0.open(scope, credential_id, sealed)
     }
 }
 

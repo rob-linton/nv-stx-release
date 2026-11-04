@@ -344,7 +344,8 @@ fn ct_md_04_publication_bodies_golden() {
     let (ok, bad): (Vec<_>, Vec<_>) = fx.iter().partition(|f| f.ok);
     assert_eq!(
         (ok.len(), bad.len()),
-        (15, 47),
+        // 0.24 adds the payload_sha256 fixtures (R19); 0.22 adds version-user-metadata-empty-name (R3)
+        (15, 48),
         "fixture set changed: update both sides"
     );
     ok.iter().for_each(|f| positive(f));
@@ -404,6 +405,14 @@ fn writers_are_held_to_the_reader_rules() {
         },
         ObjectVersion {
             owner_principal: vec![0; 16],
+            ..version_object()
+        },
+        // R3 (0.22): a user-metadata name is 1..=2,048 bytes, so a writer never stores what ResolveRead refuses
+        ObjectVersion {
+            user_metadata: vec![MetadataEntry {
+                name: vec![],
+                value: b"v".to_vec(),
+            }],
             ..version_object()
         },
     ];

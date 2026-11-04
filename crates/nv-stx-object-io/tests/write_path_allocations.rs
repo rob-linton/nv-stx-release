@@ -14,7 +14,9 @@ use std::time::Duration;
 use nv_stx_alloc_count::{CountingAlloc, count};
 use nv_stx_object_io::pipeline::batch::Batch;
 use nv_stx_object_io::pipeline::durable::BatchLimits;
-use nv_stx_object_io::pipeline::write::{WriteConfig, start_write_path};
+use nv_stx_object_io::pipeline::failstop::FailStopToken;
+use nv_stx_object_io::pipeline::stage::DEFAULT_RESPAWN;
+use nv_stx_object_io::pipeline::write::{Staged, WriteConfig, start_write_path};
 
 #[global_allocator]
 static ALLOC: CountingAlloc = CountingAlloc;
@@ -43,15 +45,24 @@ fn run(objects: u64) -> u64 {
                     max_bytes: u64::MAX,
                     linger: Duration::from_millis(50),
                 },
+                // supervised stages, as in service: the supervisors and the per-object tickets allocate nothing
+                respawn: DEFAULT_RESPAWN,
+                // every stage wrapped (M3): with a zero-sized guard the wrapper itself allocates nothing per object
+                // (a real opener boxes its guard once per poll, lane nv-stx's accepted cost)
+                fail_stop: |_| FailStopToken::new(()),
+                fail_stop_stages: true,
             };
-            let mut path = start_write_path(
+            let path = start_write_path(
                 cfg,
                 bytes,
                 key,
-                |i: u64| async move { Ok::<u64, (u64, ())>(i) },
-                |b: Batch<u64>| async move { (b, Ok(())) },
+                |i: u64| async move { Ok::<u64, ()>(i) },
+                |b: Batch<Staged<u64, u64, u64, ()>>| async move { (b, Ok(())) },
                 |s: u64| async move { Ok::<u64, ()>(s) },
+                |_, _| (),
             );
+            // the acks are read through the reader that also watches health (M2): it allocates nothing per ack
+            let mut path = path.into_parts();
             let input = path.input.clone();
             drop(path.input);
             let feeder = tokio::spawn(async move {
@@ -62,7 +73,8 @@ fn run(objects: u64) -> u64 {
                 }
             });
             let mut ok = 0u64;
-            while let Some(a) = path.acks.recv().await {
+            while let Some(a) = path.acks.next().await {
+                let a = a.expect("a healthy path never reports PathDown");
                 assert!(a.result.is_ok());
                 ok += 1;
             }

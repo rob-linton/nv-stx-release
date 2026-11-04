@@ -1,0 +1,1332 @@
+//! SEAM-14 CT-AUZ-68: the lb kernel's capability issuer (`authority::capability::issue`, §3.15 "Issuer", INV-AUZ-68),
+//! both halves of every rule K1-K8. Every context is minted by the kernel's own `mint_request_context` (from the
+//! sealed test authority) and, for a resolved kind, bound with `RequestContext::with_resolved`, as the lb does. Every
+//! PRESERVE token is verified at its holder through `nv_stx_auth::capability::verify`, and two are compared byte for
+//! byte with the independent `tools/fixture-ref/capability_token_ref.py`. Runs with `--features
+//! capabilities,test-doubles` and `--all-features` (Cargo.toml `[[test]] required-features`).
+#![cfg(all(feature = "capabilities", feature = "test-doubles"))]
+#![allow(
+    clippy::unwrap_used,
+    clippy::expect_used,
+    clippy::panic,
+    clippy::indexing_slicing,
+    clippy::too_many_arguments
+)]
+
+use std::num::NonZeroU64;
+use std::time::{Duration, Instant};
+
+use nv_stx_auth::capability::{
+    CapBodyClaim, CapHeader, CapKind, CapOps, CurrencyCheck, HolderContext, Refusal, RequestFacts,
+    SeenTable, SessionCapKey, VerifiedCapability, device_context_digest, guard_digest, verify,
+};
+use nv_stx_auth::error::AuthError;
+use nv_stx_errors::Deadline;
+use nv_stx_kernel::authority::capability::{
+    HolderFacts, ISSUE_TABLE, IssueRequest, IssuedCapability, TargetForm, issue, op,
+};
+use nv_stx_kernel::authority::{
+    AuthenticatedNamespaceAuthority, LocalService, OwnedBucket, RequestParts, mint_request_context,
+};
+use nv_stx_s3::op::S3OperationId;
+use nv_stx_types::context::{
+    AccessClass, AdmissionRef, BucketContext, BucketEncryptionSummary, EncryptionSummary,
+    EndpointBinding, ObjectTarget, OperationCode, RequestContext, StorageFormatVersion,
+};
+use nv_stx_types::generation::{
+    AdmissionGeneration, BucketGeneration, CredentialGeneration, EndpointGeneration,
+    FencingCounter, InstanceGeneration, NamespaceEpoch, PipelineGeneration, PolicyGeneration,
+    ProfileVersion, ProviderProfileGeneration, WriterFenceRef,
+};
+use nv_stx_types::guard::{PolicyGuardKey, PolicyGuardSet};
+use nv_stx_types::handle::{ByteRange, LogicalLength};
+use nv_stx_types::id::{IdKind, InternalGenerationId, ScopedCapabilityId, TypedId};
+use nv_stx_types::name::ObjectKey;
+use nv_stx_types::principal::{
+    AuthorityScope, CredentialRef, PrincipalContext, PrincipalHome, PrincipalKind,
+};
+use nv_stx_types::profile::{NamespaceProfileRef, Selection, TrustClass};
+use nv_stx_types::scope::{BucketScope, NamespaceScope};
+use nv_stx_types::topology::{InstanceRef, ServiceInstanceRef, ServiceRole};
+use nv_stx_types::version::{
+    ObjectIdentity, ObjectVersionIdentity, PublicVersionId, PublicVersionSelector, ResolvedVersion,
+    VersionKind, VersionSeq,
+};
+
+// ---- fixtures: the same field values as tools/fixture-ref/capability_token_ref.py ----
+
+fn tid<K: IdKind>(n: u8) -> TypedId<K> {
+    let mut b = [0u8; 16];
+    b[15] = n;
+    TypedId::from_bytes(b).unwrap()
+}
+
+const NS: u8 = 2;
+const OTHER_NS: u8 = 7;
+const KEY: &[u8] = b"photos/cat.jpg";
+
+fn ns(n: u8) -> NamespaceScope {
+    NamespaceScope {
+        tenant: tid(1),
+        namespace: tid(n),
+    }
+}
+
+fn object(n: u8) -> ObjectIdentity {
+    ObjectIdentity {
+        bucket: BucketScope {
+            ns: ns(n),
+            bucket: tid(3),
+        },
+        key: ObjectKey::from_wire_bytes(KEY).unwrap(),
+    }
+}
+
+fn generation() -> InternalGenerationId {
+    tid(4)
+}
+
+fn range(start: u64, end: u64) -> ByteRange {
+    ByteRange::new(start, end).unwrap()
+}
+
+fn authority(n: u8) -> AuthenticatedNamespaceAuthority {
+    AuthenticatedNamespaceAuthority::for_test(
+        ns(n),
+        Some(EndpointBinding {
+            endpoint: tid(12),
+            generation: EndpointGeneration::new(1).unwrap(),
+        }),
+        PrincipalContext {
+            principal: tid(8),
+            kind: PrincipalKind::LocalUser,
+            home: PrincipalHome::Tenant(tid(1)),
+            credential: CredentialRef {
+                id: tid(13),
+                generation: CredentialGeneration::new(1).unwrap(),
+            },
+            authority: AuthorityScope::Cluster(tid(18)),
+        },
+        NamespaceProfileRef {
+            profile_id: tid(14),
+            profile_version: ProfileVersion::new(1).unwrap(),
+            trust_class: TrustClass::TrustedInfrastructure,
+        },
+        PolicyGeneration::new(9).unwrap(),
+        StorageFormatVersion(1),
+        NamespaceEpoch::new(1).unwrap(),
+    )
+}
+
+fn local(role: ServiceRole) -> LocalService {
+    let issuer = ServiceInstanceRef {
+        node: tid(41),
+        role,
+    };
+    LocalService {
+        issuer,
+        admission: AdmissionRef {
+            admission: tid(42),
+            generation: AdmissionGeneration::new(1).unwrap(),
+            service: issuer,
+        },
+    }
+}
+
+fn bucket_ctx() -> BucketContext {
+    BucketContext {
+        bucket: tid(3),
+        bucket_generation: BucketGeneration::new(1).unwrap(),
+        pipeline_generation: PipelineGeneration::new(1).unwrap(),
+        deduplication: Selection::None,
+        compression: Selection::None,
+        encryption: BucketEncryptionSummary {
+            id: tid(19),
+            mode: EncryptionSummary::None,
+            security_domain: tid(20),
+        },
+    }
+}
+
+/// What the lb's request pipeline put into the context.
+#[derive(Clone)]
+struct Spec {
+    ns: u8,
+    operation: OperationCode,
+    access: AccessClass,
+    authorized: Option<ByteRange>,
+    fence: Option<u64>,
+    minter: ServiceRole,
+    object: bool,
+}
+
+impl Spec {
+    fn new(operation: OperationCode, access: AccessClass) -> Self {
+        Self {
+            ns: NS,
+            operation,
+            access,
+            authorized: None,
+            fence: None,
+            minter: ServiceRole::Lb,
+            object: true,
+        }
+    }
+    fn get() -> Self {
+        Self {
+            authorized: Some(range(0, 1024)),
+            ..Self::new(op::GET_OBJECT, AccessClass::Read)
+        }
+    }
+    fn head() -> Self {
+        Self::new(op::HEAD_OBJECT, AccessClass::Read)
+    }
+    fn put() -> Self {
+        Self::new(op::PUT_OBJECT, AccessClass::Write)
+    }
+    fn delete() -> Self {
+        Self::new(op::DELETE_OBJECT, AccessClass::Delete)
+    }
+
+    /// The kernel-minted context with the object as the request named it: `{key, selector: Current}`.
+    fn unresolved(&self) -> RequestContext {
+        let parts = RequestParts {
+            request_id: tid(11),
+            target_scope: ns(self.ns),
+            operation: self.operation,
+            access: self.access,
+            bucket: Some(OwnedBucket {
+                scope: BucketScope {
+                    ns: ns(self.ns),
+                    bucket: tid(3),
+                },
+                context: bucket_ctx(),
+            }),
+            object: self.object.then(|| ObjectTarget::Unresolved {
+                key: ObjectKey::from_wire_bytes(KEY).unwrap(),
+                selector: PublicVersionSelector::Current,
+            }),
+            authorized_range: self.authorized,
+            writer: self.fence.map(|c| WriterFenceRef {
+                identity_digest: [0x33; 32],
+                fencing_counter: FencingCounter::new(c).unwrap(),
+                session: tid(15),
+                namespace_epoch: NamespaceEpoch::new(1).unwrap(),
+            }),
+            placement: None,
+            deadline: Deadline::after(Instant::now(), Duration::from_secs(5)),
+        };
+        (*mint_request_context(&authority(self.ns), &local(self.minter), parts).unwrap()).clone()
+    }
+
+    /// The same context bound to generation 4 of its own key, as the lb kernel resolves it.
+    fn resolved(&self) -> RequestContext {
+        // SEAM-02 INV-DM-32: this crate's own test takes the token (nv-stx-kernel is a confined dependent of the seal)
+        let seal = nv_stx_mint_seal::token();
+        let version = ResolvedVersion::new(
+            &seal,
+            ObjectVersionIdentity::new(&seal, object(self.ns), generation()),
+            VersionSeq::new(1).unwrap(),
+            PublicVersionId::Null,
+            VersionKind::Object,
+            Some(tid(17)),
+            Some(LogicalLength::new(4096)),
+        )
+        .unwrap();
+        self.unresolved().with_resolved(&seal, version).unwrap()
+    }
+}
+
+fn storage() -> ServiceInstanceRef {
+    ServiceInstanceRef {
+        node: tid(5),
+        role: ServiceRole::Storage,
+    }
+}
+
+fn device() -> [u8; 16] {
+    device_context_digest(&tid(5), &tid(6), &[7u8; 32])
+}
+
+fn holder() -> HolderFacts {
+    HolderFacts {
+        instance: InstanceRef {
+            id: tid(40),
+            generation: InstanceGeneration::new(3).unwrap(),
+        },
+        service: storage(),
+        admission: AdmissionRef {
+            admission: tid(10),
+            generation: AdmissionGeneration::new(2).unwrap(),
+            service: storage(),
+        },
+        device_context_digest: device(),
+    }
+}
+
+fn guards() -> PolicyGuardSet {
+    PolicyGuardSet::new(vec![
+        (
+            PolicyGuardKey::NsPolicy { stripe: 7 },
+            NonZeroU64::new(5).unwrap(),
+        ),
+        (
+            PolicyGuardKey::BucketPolicy { bucket: tid(3) },
+            NonZeroU64::new(2).unwrap(),
+        ),
+    ])
+    .unwrap()
+}
+
+fn session_key() -> SessionCapKey {
+    SessionCapKey::new(77, [0x5A; 32])
+}
+
+fn request<'a>(
+    ctx: &'a RequestContext,
+    guards: &'a PolicyGuardSet,
+    kind: CapKind,
+    ops: CapOps,
+    range: ByteRange,
+    write_generation: Option<InternalGenerationId>,
+) -> IssueRequest<'a> {
+    IssueRequest {
+        ctx,
+        write_generation,
+        range,
+        kind,
+        ops,
+        holder: holder(),
+        issuer: InstanceRef {
+            id: tid(41),
+            generation: InstanceGeneration::new(1).unwrap(),
+        },
+        guards,
+        provider_profile: ProviderProfileGeneration::new(3).unwrap(),
+        plugin_binding: None,
+        issued_at_ms: 0,
+        ttl_ms: None,
+        io: None,
+    }
+}
+
+fn issued(r: &IssueRequest<'_>) -> IssuedCapability {
+    issue(r, tid(99), &session_key()).unwrap()
+}
+
+/// DENY: `AUZ_CAPABILITY_INVALID` and no token.
+fn refused(r: &IssueRequest<'_>, why: &str) {
+    assert_eq!(
+        issue(r, tid(99), &session_key()).unwrap_err(),
+        AuthError::CapabilityInvalid,
+        "{why}"
+    );
+}
+
+struct Current;
+
+impl CurrencyCheck for Current {
+    fn is_current(&self, _: &CapHeader, _: &CapBodyClaim) -> Result<bool, AuthError> {
+        Ok(true)
+    }
+    fn is_revoked(&self, _: &ScopedCapabilityId) -> Result<bool, AuthError> {
+        Ok(false)
+    }
+}
+
+/// The holder's checks (steps 1-7) for a request naming `object`, `generation`, `range`, `operation` and `ops`.
+fn at_holder(
+    token: &[u8],
+    key: &SessionCapKey,
+    holder_generation: u64,
+    object: &ObjectIdentity,
+    generation: InternalGenerationId,
+    range: ByteRange,
+    operation: OperationCode,
+    ops: CapOps,
+) -> Result<VerifiedCapability, Refusal> {
+    verify(
+        token,
+        &HolderContext {
+            key,
+            instance: InstanceRef {
+                id: tid(40),
+                generation: InstanceGeneration::new(holder_generation).unwrap(),
+            },
+            device_context_digest: device(),
+            now_ns: 1_000,
+            trusted_now_ms: None,
+        },
+        &RequestFacts {
+            object,
+            generation,
+            range,
+            operation,
+            ops,
+        },
+        &Current,
+        &mut SeenTable::new(16),
+    )
+}
+
+const VECTORS: &str = include_str!("vectors/capability-token-v1.txt");
+
+fn vector(name: &str) -> Vec<u8> {
+    let hex = VECTORS
+        .lines()
+        .find_map(|l| l.strip_prefix(&format!("{name}=")))
+        .unwrap_or_else(|| panic!("no vector {name}"));
+    (0..hex.len())
+        .step_by(2)
+        .map(|i| u8::from_str_radix(&hex[i..i + 2], 16).unwrap())
+        .collect()
+}
+
+// ---- K2: the operation codes are SEAM-07's ----
+
+/// PRESERVE against SEAM-07's own registry (`nv_stx_s3::op`, an independent oracle through a dev-dependency): the
+/// issuer's codes are `S3OperationId::code()` of the four operations, each row names the code of its kind's operation,
+/// and v1 has no `ObjectPublish` row and no LIST row (OD-AUZ-33).
+#[test]
+fn ct_auz_68_operation_codes_are_seam_07s() {
+    assert_eq!(op::PUT_OBJECT.0, S3OperationId::PutObject.code());
+    assert_eq!(op::GET_OBJECT.0, S3OperationId::GetObject.code());
+    assert_eq!(op::HEAD_OBJECT.0, S3OperationId::HeadObject.code());
+    assert_eq!(op::DELETE_OBJECT.0, S3OperationId::DeleteObject.code());
+    let expected = [
+        (CapKind::ObjectRead, S3OperationId::GetObject, CapOps::READ),
+        (
+            CapKind::MetadataRead,
+            S3OperationId::HeadObject,
+            CapOps::HEAD,
+        ),
+        (
+            CapKind::ObjectStage,
+            S3OperationId::PutObject,
+            CapOps::STAGE.with(CapOps::PUBLISH),
+        ),
+        (
+            CapKind::ObjectDelete,
+            S3OperationId::DeleteObject,
+            CapOps::DELETE,
+        ),
+    ];
+    assert_eq!(ISSUE_TABLE.len(), expected.len());
+    for (kind, s3, ops) in expected {
+        let row = ISSUE_TABLE.iter().find(|r| r.kind == kind).unwrap();
+        assert_eq!(row.operation.0, s3.code(), "{kind:?}");
+        assert_eq!(row.ops, ops, "{kind:?}");
+    }
+    assert!(ISSUE_TABLE.iter().all(|r| r.kind != CapKind::ObjectPublish));
+    assert!(ISSUE_TABLE.iter().all(|r| !r.ops.contains(CapOps::LIST)));
+    let list = [
+        S3OperationId::ListObjectsV2.code(),
+        S3OperationId::ListObjects.code(),
+        S3OperationId::ListObjectVersions.code(),
+    ];
+    assert!(ISSUE_TABLE.iter().all(|r| !list.contains(&r.operation.0)));
+    assert_eq!(
+        ISSUE_TABLE
+            .iter()
+            .filter(|r| r.target == TargetForm::Unresolved)
+            .map(|r| r.kind)
+            .collect::<Vec<_>>(),
+        vec![CapKind::ObjectStage]
+    );
+}
+
+// ---- PRESERVE: issued tokens verify at their holder and bind exactly the context ----
+
+/// PRESERVE: a resolved GET context issues an `ObjectRead` token that verifies at its holder (steps 1-7), and the
+/// decoded body names exactly the context's tenant, namespace, bucket and key, its resolved generation, the range, the
+/// context's operation, principal and policy generation, the holder, the guard digest and the caller's provider
+/// profile. Paired negatives at verify: another session's key fails step 2; the holder's next instance generation
+/// fails step 3b.
+#[test]
+fn ct_auz_68_a_get_token_verifies_at_its_holder_and_binds_the_context() {
+    let ctx = Spec::get().resolved();
+    let g = guards();
+    let c = issued(&request(
+        &ctx,
+        &g,
+        CapKind::ObjectRead,
+        CapOps::READ,
+        range(0, 512),
+        None,
+    ));
+    assert_eq!(c.id(), tid::<_>(99));
+    let v = at_holder(
+        c.token(),
+        &session_key(),
+        3,
+        &object(NS),
+        generation(),
+        range(0, 512),
+        op::GET_OBJECT,
+        CapOps::READ,
+    )
+    .unwrap();
+    let (h, b) = (v.header(), v.body());
+    assert_eq!(h.kind, CapKind::ObjectRead);
+    assert_eq!(h.capability_id, tid::<_>(99));
+    assert_eq!(h.issuer.id, tid::<_>(41));
+    assert_eq!(h.holder.instance, holder().instance);
+    assert_eq!(h.holder.device_context_digest, device());
+    assert_eq!((h.ttl_ms, h.issued_at_ms, h.renewable), (30_000, 0, false));
+    assert_eq!(b.binding.object, object(NS));
+    assert_eq!(b.binding.object.bucket.ns, *ctx.scope());
+    assert_eq!(b.binding.generation, generation());
+    assert_eq!(b.binding.range, range(0, 512));
+    assert_eq!(b.binding.operation, ctx.operation());
+    assert_eq!(b.binding.worker, storage());
+    assert_eq!(b.binding.fence, None);
+    assert_eq!(
+        b.binding.provider_profile,
+        ProviderProfileGeneration::new(3).unwrap()
+    );
+    assert_eq!(b.binding.binding, None);
+    assert_eq!(b.binding.policy, ctx.policy_generation());
+    assert_eq!(b.principal, ctx.principal().principal);
+    assert_eq!(b.guard_digest, guard_digest(&g));
+    assert_eq!(b.admission, holder().admission);
+    assert_eq!(b.ops, CapOps::READ);
+    let other_key = SessionCapKey::new(77, [0x5B; 32]);
+    let step = |key: &SessionCapKey, holder_generation: u64| {
+        at_holder(
+            c.token(),
+            key,
+            holder_generation,
+            &object(NS),
+            generation(),
+            range(0, 512),
+            op::GET_OBJECT,
+            CapOps::READ,
+        )
+        .unwrap_err()
+        .error
+    };
+    assert_eq!(step(&other_key, 3), AuthError::CapabilityInvalid, "step 2");
+    assert_eq!(
+        step(&session_key(), 4),
+        AuthError::StaleGeneration,
+        "step 3b"
+    );
+}
+
+/// PRESERVE against the independent reference: the kernel-issued PUT (fenced, the caller's write generation) and GET
+/// (a sub-range of the authorized range) tokens equal `capability_token_ref.py`'s vectors byte for byte. `Debug` of
+/// the issued value shows the id and the token length, never token bytes.
+#[test]
+fn ct_auz_68_issued_tokens_equal_the_independent_reference() {
+    let g = guards();
+    let put_ctx = Spec {
+        fence: Some(7),
+        ..Spec::put()
+    }
+    .unresolved();
+    let put = issued(&request(
+        &put_ctx,
+        &g,
+        CapKind::ObjectStage,
+        CapOps::STAGE.with(CapOps::PUBLISH),
+        range(0, 1024),
+        Some(generation()),
+    ));
+    assert_eq!(put.token(), vector("token-kcap-put-stage-fenced"));
+    let get_ctx = Spec::get().resolved();
+    let get = issued(&request(
+        &get_ctx,
+        &g,
+        CapKind::ObjectRead,
+        CapOps::READ,
+        range(0, 512),
+        None,
+    ));
+    assert_eq!(get.token(), vector("token-kcap-get-read-ranged"));
+    let shown = format!("{get:?}");
+    assert!(shown.contains(&format!("token_len: {}", get.token().len())));
+    let tail: String = get.token()[get.token().len() - 8..]
+        .iter()
+        .map(|b| format!("{b:02x}"))
+        .collect();
+    assert!(!shown.contains(&tail), "{shown}");
+    assert_eq!(get.into_token(), vector("token-kcap-get-read-ranged"));
+}
+
+/// PRESERVE (X7, INV-AUZ-64): a single-shot PUT context issues `ObjectStage` with `STAGE | PUBLISH` bound to the
+/// caller's write generation, byte for byte (the bytes the caller puts in SEAM-08 `PutTarget.generation`); the token
+/// verifies at the holder for `STAGE` and for `PUBLISH` with that generation and is refused for another one (step 5).
+/// DENY pair: the same PUT context with no write generation is refused.
+#[test]
+fn ct_auz_68_a_put_token_binds_the_write_generation() {
+    let ctx = Spec::put().unresolved();
+    let g = guards();
+    let ops = CapOps::STAGE.with(CapOps::PUBLISH);
+    let c = issued(&request(
+        &ctx,
+        &g,
+        CapKind::ObjectStage,
+        ops,
+        range(0, 1024),
+        Some(generation()),
+    ));
+    let at = |named: InternalGenerationId, need: CapOps| {
+        at_holder(
+            c.token(),
+            &session_key(),
+            3,
+            &object(NS),
+            named,
+            range(0, 1024),
+            op::PUT_OBJECT,
+            need,
+        )
+    };
+    for need in [CapOps::STAGE, CapOps::PUBLISH] {
+        let v = at(generation(), need).unwrap();
+        assert_eq!(
+            v.body().binding.generation.as_bytes(),
+            generation().as_bytes()
+        );
+        assert_eq!(v.body().binding.object, object(NS));
+    }
+    assert_eq!(
+        at(tid(5), CapOps::STAGE).unwrap_err().error,
+        AuthError::CapabilityInvalid,
+        "another generation (step 5)"
+    );
+    refused(
+        &request(&ctx, &g, CapKind::ObjectStage, ops, range(0, 1024), None),
+        "a PUT without a write generation",
+    );
+}
+
+// ---- K1: the object and version come only from the context ----
+
+/// DENY: a read kind from an unresolved context, with or without a write generation (the caller cannot pick the
+/// version a read token names), and a read kind with a write generation on a resolved context. PRESERVE: the resolved
+/// context's token binds `ctx.object_version()` exactly.
+#[test]
+fn ct_auz_68_reads_bind_only_the_resolved_version() {
+    let g = guards();
+    let unresolved = Spec::get().unresolved();
+    for wg in [None, Some(generation()), Some(tid(5))] {
+        refused(
+            &request(
+                &unresolved,
+                &g,
+                CapKind::ObjectRead,
+                CapOps::READ,
+                range(0, 512),
+                wg,
+            ),
+            "a read from an unresolved context",
+        );
+    }
+    let resolved = Spec::get().resolved();
+    refused(
+        &request(
+            &resolved,
+            &g,
+            CapKind::ObjectRead,
+            CapOps::READ,
+            range(0, 512),
+            Some(tid(5)),
+        ),
+        "a write generation for a resolved kind",
+    );
+    let c = issued(&request(
+        &resolved,
+        &g,
+        CapKind::ObjectRead,
+        CapOps::READ,
+        range(0, 512),
+        None,
+    ));
+    let version = resolved.object_version().unwrap();
+    let v = at_holder(
+        c.token(),
+        &session_key(),
+        3,
+        version.object(),
+        version.generation(),
+        range(0, 512),
+        op::GET_OBJECT,
+        CapOps::READ,
+    )
+    .unwrap();
+    assert_eq!(&v.body().binding.object, version.object());
+    assert_eq!(v.body().binding.generation, version.generation());
+}
+
+/// DENY: a write kind from a resolved context, and from an unresolved one without a write generation. PRESERVE: the
+/// unresolved one with a generation issues (and see the PUT test).
+#[test]
+fn ct_auz_68_a_write_needs_an_unresolved_context_and_a_generation() {
+    let g = guards();
+    let ops = CapOps::STAGE.with(CapOps::PUBLISH);
+    let resolved = Spec::put().resolved();
+    refused(
+        &request(
+            &resolved,
+            &g,
+            CapKind::ObjectStage,
+            ops,
+            range(0, 1024),
+            Some(generation()),
+        ),
+        "a write from a resolved context",
+    );
+    let unresolved = Spec::put().unresolved();
+    refused(
+        &request(
+            &unresolved,
+            &g,
+            CapKind::ObjectStage,
+            ops,
+            range(0, 1024),
+            None,
+        ),
+        "a write without a generation",
+    );
+    assert!(
+        issue(
+            &request(
+                &unresolved,
+                &g,
+                CapKind::ObjectStage,
+                ops,
+                range(0, 1024),
+                Some(generation())
+            ),
+            tid(99),
+            &session_key()
+        )
+        .is_ok()
+    );
+}
+
+/// DENY: a context that names no object (a bucket-level GET context). PRESERVE: the same context with the object.
+#[test]
+fn ct_auz_68_a_context_without_an_object_is_refused() {
+    let g = guards();
+    let no_object = Spec {
+        object: false,
+        ..Spec::get()
+    }
+    .unresolved();
+    assert!(no_object.object().is_none());
+    refused(
+        &request(
+            &no_object,
+            &g,
+            CapKind::ObjectRead,
+            CapOps::READ,
+            range(0, 512),
+            None,
+        ),
+        "no object",
+    );
+    let with_object = Spec::get().resolved();
+    assert!(
+        issue(
+            &request(
+                &with_object,
+                &g,
+                CapKind::ObjectRead,
+                CapOps::READ,
+                range(0, 512),
+                None
+            ),
+            tid(99),
+            &session_key()
+        )
+        .is_ok()
+    );
+}
+
+/// OD-AUZ-34 DENY: an `ObjectDelete` from an unresolved context (selector `Current`, as the lb holds a DELETE before
+/// resolving it; on a versioned bucket that is the marker-creating DELETE) is refused, nothing minted. PRESERVE: the
+/// same context resolved to a named version issues a token that verifies at the holder and binds exactly that version.
+#[test]
+fn ct_auz_68_a_delete_marker_is_refused_and_a_version_delete_verifies() {
+    let g = guards();
+    let unresolved = Spec::delete().unresolved();
+    assert!(matches!(
+        unresolved.object(),
+        Some(ObjectTarget::Unresolved {
+            selector: PublicVersionSelector::Current,
+            ..
+        })
+    ));
+    for wg in [None, Some(tid(5))] {
+        refused(
+            &request(
+                &unresolved,
+                &g,
+                CapKind::ObjectDelete,
+                CapOps::DELETE,
+                range(0, 0),
+                wg,
+            ),
+            "an unresolved DELETE",
+        );
+    }
+    let resolved = Spec::delete().resolved();
+    let c = issued(&request(
+        &resolved,
+        &g,
+        CapKind::ObjectDelete,
+        CapOps::DELETE,
+        range(0, 0),
+        None,
+    ));
+    let v = at_holder(
+        c.token(),
+        &session_key(),
+        3,
+        &object(NS),
+        generation(),
+        range(0, 0),
+        op::DELETE_OBJECT,
+        CapOps::DELETE,
+    )
+    .unwrap();
+    assert_eq!(v.header().kind, CapKind::ObjectDelete);
+    assert_eq!(
+        &v.body().binding.object,
+        resolved.object_version().unwrap().object()
+    );
+    assert_eq!(v.body().binding.generation, generation());
+}
+
+/// OD-AUZ-33 DENY: a LIST context (`ListObjectsV2`, access `List`, no object) asking for `MetadataRead` with `LIST`,
+/// and `LIST` asked on a resolved HEAD context, are refused. PRESERVE on the same fixture: a single-object `ObjectRead`
+/// (GET) and a `MetadataRead` with `HEAD` issue.
+#[test]
+fn ct_auz_68_list_is_refused_and_a_single_object_read_issues() {
+    let g = guards();
+    let list = Spec {
+        object: false,
+        ..Spec::new(
+            OperationCode(S3OperationId::ListObjectsV2.code()),
+            AccessClass::List,
+        )
+    }
+    .unresolved();
+    refused(
+        &request(
+            &list,
+            &g,
+            CapKind::MetadataRead,
+            CapOps::LIST,
+            range(0, 0),
+            None,
+        ),
+        "a LIST page",
+    );
+    let head = Spec::head().resolved();
+    refused(
+        &request(
+            &head,
+            &g,
+            CapKind::MetadataRead,
+            CapOps::LIST,
+            range(0, 0),
+            None,
+        ),
+        "LIST on a HEAD context",
+    );
+    refused(
+        &request(
+            &head,
+            &g,
+            CapKind::MetadataRead,
+            CapOps::HEAD.with(CapOps::LIST),
+            range(0, 0),
+            None,
+        ),
+        "HEAD and LIST",
+    );
+    let h = issued(&request(
+        &head,
+        &g,
+        CapKind::MetadataRead,
+        CapOps::HEAD,
+        range(0, 0),
+        None,
+    ));
+    assert!(
+        at_holder(
+            h.token(),
+            &session_key(),
+            3,
+            &object(NS),
+            generation(),
+            range(0, 0),
+            op::HEAD_OBJECT,
+            CapOps::HEAD
+        )
+        .is_ok()
+    );
+    let get = Spec::get().resolved();
+    let r = issued(&request(
+        &get,
+        &g,
+        CapKind::ObjectRead,
+        CapOps::READ,
+        range(0, 512),
+        None,
+    ));
+    assert!(
+        at_holder(
+            r.token(),
+            &session_key(),
+            3,
+            &object(NS),
+            generation(),
+            range(0, 512),
+            op::GET_OBJECT,
+            CapOps::READ
+        )
+        .is_ok()
+    );
+}
+
+/// DENY (R9): `ObjectPublish` has no row in v1, from any context. PRESERVE: the single-shot PUT is `ObjectStage`.
+#[test]
+fn ct_auz_68_object_publish_is_refused() {
+    let g = guards();
+    let put = Spec::put().unresolved();
+    refused(
+        &request(
+            &put,
+            &g,
+            CapKind::ObjectPublish,
+            CapOps::PUBLISH,
+            range(0, 1024),
+            Some(generation()),
+        ),
+        "ObjectPublish",
+    );
+    assert!(
+        issue(
+            &request(
+                &put,
+                &g,
+                CapKind::ObjectStage,
+                CapOps::STAGE.with(CapOps::PUBLISH),
+                range(0, 1024),
+                Some(generation())
+            ),
+            tid(99),
+            &session_key()
+        )
+        .is_ok()
+    );
+}
+
+// ---- K2: ops are the kind's and match the context's operation ----
+
+/// DENY: ops outside the kind (`DELETE` on `ObjectRead`); ops the kind allows but its row does not (`READ | DECODE`);
+/// a GET context asking for a DELETE token; and, isolated from the access check, a context whose access class is
+/// `Delete` but whose operation is GET asking for `ObjectDelete`. PRESERVE on the same fixture: the DELETE operation.
+#[test]
+fn ct_auz_68_ops_are_the_kinds_and_match_the_operation() {
+    let g = guards();
+    let get = Spec::get().resolved();
+    for ops in [CapOps::DELETE, CapOps::READ.with(CapOps::DECODE)] {
+        refused(
+            &request(&get, &g, CapKind::ObjectRead, ops, range(0, 512), None),
+            "ops not the kind's row",
+        );
+    }
+    refused(
+        &request(
+            &get,
+            &g,
+            CapKind::ObjectDelete,
+            CapOps::DELETE,
+            range(0, 512),
+            None,
+        ),
+        "a GET context asking for DELETE",
+    );
+    let get_op_delete_access = Spec::new(op::GET_OBJECT, AccessClass::Delete).resolved();
+    refused(
+        &request(
+            &get_op_delete_access,
+            &g,
+            CapKind::ObjectDelete,
+            CapOps::DELETE,
+            range(0, 0),
+            None,
+        ),
+        "a GET operation on a DELETE token",
+    );
+    let delete = Spec::new(op::DELETE_OBJECT, AccessClass::Delete).resolved();
+    assert!(
+        issue(
+            &request(
+                &delete,
+                &g,
+                CapKind::ObjectDelete,
+                CapOps::DELETE,
+                range(0, 0),
+                None
+            ),
+            tid(99),
+            &session_key()
+        )
+        .is_ok()
+    );
+}
+
+// ---- K8: access class, issuer, range and fence come from the context ----
+
+/// DENY: a context whose access class is `Read` asking for `ObjectStage` on a PUT operation. PRESERVE: `Write`.
+#[test]
+fn ct_auz_68_the_access_class_must_be_the_kinds() {
+    let g = guards();
+    let ops = CapOps::STAGE.with(CapOps::PUBLISH);
+    let read = Spec::new(op::PUT_OBJECT, AccessClass::Read).unresolved();
+    refused(
+        &request(
+            &read,
+            &g,
+            CapKind::ObjectStage,
+            ops,
+            range(0, 1024),
+            Some(generation()),
+        ),
+        "a Read context asking for ObjectStage",
+    );
+    let write = Spec::new(op::PUT_OBJECT, AccessClass::Write).unresolved();
+    assert!(
+        issue(
+            &request(
+                &write,
+                &g,
+                CapKind::ObjectStage,
+                ops,
+                range(0, 1024),
+                Some(generation())
+            ),
+            tid(99),
+            &session_key()
+        )
+        .is_ok()
+    );
+}
+
+/// DENY: a context minted by a storage kernel. PRESERVE: the same context minted by an lb kernel.
+#[test]
+fn ct_auz_68_only_an_lb_minted_context_issues() {
+    let g = guards();
+    let by_storage = Spec {
+        minter: ServiceRole::Storage,
+        ..Spec::get()
+    }
+    .resolved();
+    refused(
+        &request(
+            &by_storage,
+            &g,
+            CapKind::ObjectRead,
+            CapOps::READ,
+            range(0, 512),
+            None,
+        ),
+        "minted by storage",
+    );
+    let by_lb = Spec::get().resolved();
+    assert_eq!(by_lb.issuer().role, ServiceRole::Lb);
+    assert!(
+        issue(
+            &request(
+                &by_lb,
+                &g,
+                CapKind::ObjectRead,
+                CapOps::READ,
+                range(0, 512),
+                None
+            ),
+            tid(99),
+            &session_key()
+        )
+        .is_ok()
+    );
+}
+
+/// DENY: [0, 2048) against an authorized [0, 1024), and [512, 1025). PRESERVE: [0, 1024) and [512, 1024) issue and the
+/// binding carries exactly that range; with no authorized range any range issues.
+#[test]
+fn ct_auz_68_the_range_lies_within_the_authorized_range() {
+    let g = guards();
+    let ctx = Spec::get().resolved();
+    assert_eq!(ctx.authorized_range(), Some(&range(0, 1024)));
+    for wide in [range(0, 2048), range(512, 1025)] {
+        refused(
+            &request(&ctx, &g, CapKind::ObjectRead, CapOps::READ, wide, None),
+            "wider than authorized",
+        );
+    }
+    for inside in [range(0, 1024), range(512, 1024)] {
+        let c = issued(&request(
+            &ctx,
+            &g,
+            CapKind::ObjectRead,
+            CapOps::READ,
+            inside,
+            None,
+        ));
+        let v = at_holder(
+            c.token(),
+            &session_key(),
+            3,
+            &object(NS),
+            generation(),
+            inside,
+            op::GET_OBJECT,
+            CapOps::READ,
+        )
+        .unwrap();
+        assert_eq!(v.body().binding.range, inside);
+    }
+    let unbounded = Spec {
+        authorized: None,
+        ..Spec::get()
+    }
+    .resolved();
+    assert!(
+        issue(
+            &request(
+                &unbounded,
+                &g,
+                CapKind::ObjectRead,
+                CapOps::READ,
+                range(0, 1 << 40),
+                None
+            ),
+            tid(99),
+            &session_key()
+        )
+        .is_ok()
+    );
+}
+
+/// PRESERVE both ways: a context holding a writer fence issues a token whose binding carries its fencing counter, and
+/// the same context without a writer fence carries none (no caller field can set either).
+#[test]
+fn ct_auz_68_the_fence_is_the_contexts() {
+    let g = guards();
+    let ops = CapOps::STAGE.with(CapOps::PUBLISH);
+    for (fence, want) in [(Some(7), FencingCounter::new(7)), (None, None)] {
+        let ctx = Spec {
+            fence,
+            ..Spec::put()
+        }
+        .unresolved();
+        assert_eq!(
+            ctx.fencing().writer.map(|w| w.fencing_counter),
+            want,
+            "fixture"
+        );
+        let c = issued(&request(
+            &ctx,
+            &g,
+            CapKind::ObjectStage,
+            ops,
+            range(0, 1024),
+            Some(generation()),
+        ));
+        let v = at_holder(
+            c.token(),
+            &session_key(),
+            3,
+            &object(NS),
+            generation(),
+            range(0, 1024),
+            op::PUT_OBJECT,
+            CapOps::STAGE,
+        )
+        .unwrap();
+        assert_eq!(v.body().binding.fence, want);
+    }
+}
+
+// ---- K3: the holder ----
+
+/// DENY: a holder whose admission names another storage service; a holder that is not a storage worker (an lb, with a
+/// consistent admission); an all-zero device digest. PRESERVE: the consistent storage holder.
+#[test]
+fn ct_auz_68_the_holder_is_one_admitted_storage_worker() {
+    let g = guards();
+    let ctx = Spec::get().resolved();
+    let base = || {
+        request(
+            &ctx,
+            &g,
+            CapKind::ObjectRead,
+            CapOps::READ,
+            range(0, 512),
+            None,
+        )
+    };
+    let mut other_admission = base();
+    other_admission.holder.admission.service = ServiceInstanceRef {
+        node: tid(6),
+        role: ServiceRole::Storage,
+    };
+    refused(&other_admission, "admission of another service");
+    let lb = ServiceInstanceRef {
+        node: tid(5),
+        role: ServiceRole::Lb,
+    };
+    let mut not_storage = base();
+    not_storage.holder.service = lb;
+    not_storage.holder.admission.service = lb;
+    refused(&not_storage, "not a storage worker");
+    let mut zero = base();
+    zero.holder.device_context_digest = [0; 16];
+    refused(&zero, "all-zero device digest");
+    assert!(issue(&base(), tid(99), &session_key()).is_ok());
+}
+
+// ---- K4: the lifetime ----
+
+/// DENY: ttl 0 and 300,001 ms. PRESERVE: 1 and 300,000 ms are carried as given; none is the default 30,000 ms.
+#[test]
+fn ct_auz_68_the_lifetime_is_bounded() {
+    let g = guards();
+    let ctx = Spec::get().resolved();
+    let with_ttl = |ttl| IssueRequest {
+        ttl_ms: ttl,
+        ..request(
+            &ctx,
+            &g,
+            CapKind::ObjectRead,
+            CapOps::READ,
+            range(0, 512),
+            None,
+        )
+    };
+    refused(&with_ttl(Some(0)), "ttl 0");
+    refused(&with_ttl(Some(300_001)), "ttl 300,001");
+    for (ttl, want) in [(Some(1), 1), (Some(300_000), 300_000), (None, 30_000)] {
+        let c = issued(&with_ttl(ttl));
+        let v = at_holder(
+            c.token(),
+            &session_key(),
+            3,
+            &object(NS),
+            generation(),
+            range(0, 512),
+            op::GET_OBJECT,
+            CapOps::READ,
+        )
+        .unwrap();
+        assert_eq!(v.header().ttl_ms, want);
+    }
+}
+
+/// DENY: SEAM-05 `io` above 1,024 bytes (mint's bound, which `issue` keeps). PRESERVE: exactly 1,024 bytes.
+#[test]
+fn ct_auz_68_mint_bounds_still_apply() {
+    let g = guards();
+    let ctx = Spec::get().resolved();
+    let big = [0u8; 1025];
+    let ok = [0u8; 1024];
+    let with_io = |io| IssueRequest {
+        io,
+        ..request(
+            &ctx,
+            &g,
+            CapKind::ObjectRead,
+            CapOps::READ,
+            range(0, 512),
+            None,
+        )
+    };
+    refused(&with_io(Some(&big[..])), "io over 1,024 bytes");
+    assert!(issue(&with_io(Some(&ok[..])), tid(99), &session_key()).is_ok());
+}
+
+// ---- isolation, both halves ----
+
+/// Two contexts in two namespaces holding the same bucket ID and key: each GET and PUT token names its own namespace
+/// (PRESERVE), and a namespace-A token presented with namespace B's request facts is refused at step 5 (DENY), while
+/// its own facts verify.
+#[test]
+fn ct_auz_68_namespaces_stay_apart() {
+    let g = guards();
+    for (a, b) in [(NS, OTHER_NS), (OTHER_NS, NS)] {
+        let get = Spec {
+            ns: a,
+            ..Spec::get()
+        }
+        .resolved();
+        let put = Spec {
+            ns: a,
+            ..Spec::put()
+        }
+        .unresolved();
+        let tokens = [
+            (
+                issued(&request(
+                    &get,
+                    &g,
+                    CapKind::ObjectRead,
+                    CapOps::READ,
+                    range(0, 512),
+                    None,
+                )),
+                range(0, 512),
+                op::GET_OBJECT,
+                CapOps::READ,
+            ),
+            (
+                issued(&request(
+                    &put,
+                    &g,
+                    CapKind::ObjectStage,
+                    CapOps::STAGE.with(CapOps::PUBLISH),
+                    range(0, 1024),
+                    Some(generation()),
+                )),
+                range(0, 1024),
+                op::PUT_OBJECT,
+                CapOps::STAGE,
+            ),
+        ];
+        for (c, r, operation, ops) in &tokens {
+            let own = at_holder(
+                c.token(),
+                &session_key(),
+                3,
+                &object(a),
+                generation(),
+                *r,
+                *operation,
+                *ops,
+            )
+            .unwrap();
+            assert_eq!(own.body().binding.object.bucket.ns, ns(a));
+            let foreign = at_holder(
+                c.token(),
+                &session_key(),
+                3,
+                &object(b),
+                generation(),
+                *r,
+                *operation,
+                *ops,
+            );
+            assert_eq!(
+                foreign.unwrap_err().error,
+                AuthError::CapabilityInvalid,
+                "namespace {a} token with namespace {b} facts"
+            );
+        }
+    }
+}

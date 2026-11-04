@@ -16,14 +16,23 @@
 //! - [`get`]: the GET path over [`read`] (X5-c3): one metadata snapshot, the inline manifest, `read_record` per record
 //!   into kernel leases, the sealed record verifier, and the whole-object digest with the last chunk withheld.
 //!
+//! - [`health`]: whether every stage of a path has a live worker, on a watch channel that changes only on a change;
+//!   [`stage`] replaces a panicked worker after a backoff, up to a cap.
+//!
 //! The CP-014 store and SEAM-03 commit functions plug into [`write`] and [`read`] in WP-D0-13 S2b-2.
 
 pub mod batch;
+#[cfg(test)]
+pub(crate) mod capture;
 pub mod digest;
 pub mod durable;
 pub mod engine;
 pub mod export;
+pub mod failstop;
 pub mod get;
+pub mod health;
+pub mod publication;
+pub mod put;
 pub mod read;
 pub mod stage;
 pub mod write;

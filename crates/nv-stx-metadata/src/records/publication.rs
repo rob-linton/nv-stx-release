@@ -24,6 +24,8 @@ pub const MAX_PROVIDER_ATTACHMENT_LEN: usize =
 /// R3 bounds.
 pub const MAX_ETAG_LEN: usize = 64;
 pub const MAX_USER_METADATA: usize = 2048;
+/// R3 (0.22): a user-metadata name is 1..=2,048 bytes, so a version holds at most 2,048 entries.
+pub const MAX_USER_METADATA_NAME: usize = 2048;
 pub const MAX_SYSTEM_METADATA: usize = 2048;
 pub const MAX_CONTENT_TYPE_LEN: usize = 1024;
 pub const MAX_CHECKSUMS: usize = 8;
@@ -409,9 +411,12 @@ impl Body for ObjectVersion {
                 return Err(bad("checksum value outside 1..=64 bytes"));
             }
         }
-        if metadata_len(&self.user_metadata) > MAX_USER_METADATA {
-            return Err(bad("user metadata above 2 KiB"));
-        }
+        user_metadata_rule(
+            self.user_metadata
+                .iter()
+                .map(|e| (e.name.as_slice(), e.value.as_slice())),
+        )
+        .map_err(bad)?;
         if metadata_len(&self.system_metadata) > MAX_SYSTEM_METADATA {
             return Err(bad("system metadata above 2 KiB"));
         }
@@ -525,6 +530,31 @@ impl VersionReleaseRow {
         let code = u32::try_from(self.release_state).map_err(|_| bad("release_state negative"))?;
         release_state_from_code(code)
     }
+}
+
+/// R3 for user metadata: every name 1..=2,048 bytes (0.22) and names plus values at most 2,048 bytes in total. The
+/// one rule for the stored ObjectVersion and for `LbReadPlan.user_metadata` (§3.16), so a writer never stores what
+/// `ResolveRead` refuses.
+///
+/// # Errors
+/// The reason, for the caller's own error type.
+pub(crate) fn user_metadata_rule<'a, I>(entries: I) -> Result<(), &'static str>
+where
+    I: IntoIterator<Item = (&'a [u8], &'a [u8])>,
+{
+    let mut total = 0usize;
+    for (name, value) in entries {
+        // SEAM-03 INV-MD-34: R3 (0.22) is the adapter answer's rule too; an empty name would let empty entries
+        // outgrow every bound that counts only bytes
+        if name.is_empty() || name.len() > MAX_USER_METADATA_NAME {
+            return Err("a user-metadata name outside 1..=2,048 bytes");
+        }
+        total = total.saturating_add(name.len()).saturating_add(value.len());
+        if total > MAX_USER_METADATA {
+            return Err("user metadata above 2 KiB");
+        }
+    }
+    Ok(())
 }
 
 fn metadata_len(entries: &[MetadataEntry]) -> usize {

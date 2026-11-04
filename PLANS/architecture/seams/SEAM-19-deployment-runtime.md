@@ -882,6 +882,12 @@ ADMIN §1.1 L36; CPD §1 L45). Paths are configuration references, not identitie
   share/sbom/<bin>.cdx.json  share/build-records/<bin>.v1.json  (one per binary, from `cargo xtask dist`)
   share/supervision-profile.json  share/node.toml.example
                                                (no release manifest or DSSE here: they name the .deb's digest, §3.16)
+  share/presets/<name>@<revision>.json         root:root 0444: a `ResourcePreset` (§3.8) the agent's preflight reads
+                                               (`schema`, `id`, `bom` in this version; 0.29)
+  share/bom/<bom_digest>.json                  root:root 0444: the `nv-stx.platform-bom.v1` record a preset's `bom`
+                                               names, file name = its `bom_digest` (64 lowercase hex, §3.27; 0.29).
+                                               Both are dpkg-owned and under no `/etc` path; no config layer names or
+                                               overrides them (a layer key for them is an unknown key, INV-DEP-41)
 /usr/bin/nv-stxctl -> /usr/lib/nv-stx/core/bin/nv-stxctl
 /usr/lib/systemd/system/                       nv-stx-agent.service, nv-stx-helper.{path,service},
                                                nv-stx-updater.{path,service}, nvstx*.slice
@@ -1055,6 +1061,7 @@ Layering (lowest to highest precedence) [PROPOSED]:
 | Cluster-derived keys other seams name are ordinary scope-`desired` keys delivered as configuration generations: `billing.metering_enabled: bool` (default `false`; source CP-023 `S/billing/settings`, `BillingSystem` kind 2; reaches nv-stx-lb and nv-stx-storage, whose reported effective generation SEAM-25 uses before writing `MeteringBoundary::Enabled`), apply `hot_reload` | [PROPOSED] (SEAM-25 §3.22.4); raw storage need not wait for billing [ARCH] (MVP §21 L1566; PDE §7 L151) |
 | Each key declares `apply`: `hot_reload`, `worker_restart`, `service_restart` or `creation_only`; framework rules may narrow a release's declaration | [ARCH] (PCFG §2 L38) |
 | An authorised reapplication of earlier settings is a new generation, never an automatic rollback, and cannot weaken retention or revive fenced ownership | [ARCH] (MVP §15 L1027) |
+| (0.34) nv-stx-storage's bed-only keys (`nv-stx.storage-config.v1`). **`[metadata] bed_source`** is the path to CP-019's bed metadata source file (`nv-stx.bed-metadata-source.v1`, SEAM-03 §3.16 skeleton item (e)), in storage's existing `[metadata]` table beside `pd_endpoints`. It is accepted only in a build with storage's `bed-config-source` feature. Every other build, including `default`, `generic` and `bed-file-identity` alone, refuses it as an unknown key (exit 78, INV-DEP-41), and never ignores it. It is not an identity file, so it is not under `identity.files`. **`identity.files.metadata_trust_bundle`** is a PEM path to the anchors for PD/TiKV server chains. It is admitted with the rest of `identity.files` only in a `bed-file-identity` build, and is required whenever `metadata_cert_chain` is present. The rule that CP-019 never uses the service-plane `trust_bundle` for the meta plane is SEAM-03 §3.1's. SEAM-13 §3.15a is the authoritative list of storage's `identity.files` keys and their file rules; this row does not repeat it | [PROPOSED] (lane nv-stx, owner, 5 November 2026; lane nv-stx7, SEAM-13 owner, option (b)); unknown required ⇒ reject [ARCH] (MKT §9 L493) |
 
 ```rust
 // crates/nv-stx-config/src/effective.rs (sketch)
@@ -1141,6 +1148,28 @@ stateDiagram-v2
 | HAProxy readiness of an lb member = lb `data_ready == Ready` and not draining and admitted (probe semantics SEAM-12) | [ARCH] readiness/drain integration (MVP §3 L161); composition [PROPOSED] |
 | Single-node development status shows its limitations (no successor, no failure tolerance, no production durability) | [ARCH] (MVP §3 L232) |
 | `FencePending` holds registered memory, code mappings and buffers until completion or fencing is observed; production readiness stays closed meanwhile | [ARCH] (ADMIN §9.5 L336; PDE §5 L119) |
+| (0.37) `NotReady { reasons }` means the role's own preconditions are not met yet (starting, not opened, not admitted); `Unavailable { dependency }` means a required external dependency is down or failing. One fact has one shape: metadata being down is `Unavailable { dependency: Metadata }`, never a reason; pools not opened yet is the reason `PoolsNotOpen`, and a pool failing after it opened is `Unavailable { dependency: Pools }` | [PROPOSED] (lane nv-stx's ruling, 5 November 2026) |
+| (0.37) A configured role is never `Unconfigured`: that state is the empty host's (no data function configured). A storage role whose configuration names its pools reports `NotReady { reasons: [PoolsNotOpen] }` until they are open | [PROPOSED] |
+| (0.37) Only `Ready` is ready. A `ReasonCode` or `DependencyRef` a reader does not know is kept as unknown and never reads as ready | [PROPOSED] |
+| (0.37) nv-stx-storage maps its hosted engines' health (nv-stx-object-io `Health`) onto `DataReady`: a stage with no live worker, or an engine whose health source is gone, is `EngineStageNoWorker`; a stage past its respawn cap is `EngineStageCapped`; an open role with no engine is `EngineStageNoWorker`. The bridge is event-driven and publishes only changes | [PROPOSED] |
+| (0.37) **Interim** until the supervisor channel (§3.7, SEAM-17 SCC `service-control.proto`; WP-M0-08 task 5): a role's `DataReady` stays in its own process (an in-process value, a log line on each change, and sd_notify `STATUS=` text for display only, never a readiness signal, L547). WP-M0-08 task 5 lifts this; no other wire form is defined meanwhile | [PROPOSED] (XO ruling, 5 November 2026) |
+| (0.37) The lb listener's readiness (SEAM-12 `ReasonCode`) reads the lb role's `DataReady`; where a data-readiness reason has a listener counterpart it carries the same name (`ClockUntrusted`). The two enums stay separate: different subjects (a role's data readiness, a listener's readiness to HAProxy) and owners | [PROPOSED] |
+
+**Readiness codes (0.37)** [PROPOSED]. Code: `crates/nv-stx-config/src/readiness.rs` (`DataReady`, `ReasonCode`, `DependencyRef`). Both sets are `u16`, append-only, 0 invalid; the names are the snake_case wire names (SEAM-17's projection). The rest of the sketch above (`NodeReadiness`, `RoleReadiness`, ...) arrives with the supervisor channel. The set is shared with SEAM-11's per-role readiness semantics (OD-TOP-25 (a)).
+
+| `ReasonCode` | Name | Meaning | Raised by |
+|---|---|---|---|
+| 1 | `engine_stage_no_worker` | an engine stage has no live worker (a replacement may come), an engine's health source is gone, or an open role hosts no engine | nv-stx-storage |
+| 2 | `engine_stage_capped` | an engine stage has no live worker and reached its respawn cap; only a restart clears it | nv-stx-storage |
+| 3 | `pools_not_open` | the role's configured pools are not open yet | nv-stx-storage |
+| 4 | `admission_not_current` | the role's admission is pending or expired (SEAM-13 INV-ID-47; the detail is in `RoleReadiness.admission`) | any admitted role |
+| 5 | `clock_untrusted` | the node's clock is not trusted (as SEAM-12's listener reason) | any role |
+
+| `DependencyRef` | Name | Meaning |
+|---|---|---|
+| 1 | `metadata` | the metadata store (TiKV/PD through CP-019) |
+| 2 | `pools` | an opened data pool that failed |
+| 3 | `kms` | the selected data-KMS (an unselected one is never a failing dependency) |
 
 ### 3.12 Startup sequences
 
@@ -1158,6 +1187,16 @@ stateDiagram-v2
 | 8 | Lazily: adopt running role units (read-only systemd query), connect to each role's supervisor socket, send `Hello` and wait for its `HelloAck` (§3.7) | restart running roles | per-role status |
 | 9 | If an active `ConsoleBinding` (`0x8021`) exists: open the outbound console channel with backoff (SEAM-23) | open any channel without a binding | channel status [ARCH] (ADMIN §1.3 L74) |
 | 10 | Reconcile uncertain operations from the journal (core upgrade, installs, mode transitions) | repeat ambiguous mutations blindly | operation status [ARCH] (PDE §5 L115) |
+
+**Agent argv and the preflight's place** [PROPOSED] (0.29, WP-D0-04 tasks 1-2). The agent's argv is exactly
+`--config <path>` or `--version`; anything else is exit 64. The §3.27 platform preflight runs after step 2 and before
+step 3 (before any role, and before `READY=1`): the selected preset's BOM absent, unreadable or invalid, or a required
+platform fact with no readable source, is exit 78 naming each one; a mismatch is exit 69 `DEP_PLATFORM_UNSUPPORTED`.
+Until steps 3-6 exist, `READY=1` means local startup only and is never management-readiness evidence (§3.5). A build
+with the test-only, sealed cargo feature `bed-probe-root` (SEAM-01 §3.5, §3.9, §3.14) also admits `--probe-root <dir>`
+(every probe path is read under it, and the §3.27 card-facts file below it) and `--preset-dir <dir>` (the `presets/`
+and `bom/` directories), each at most once; without the feature either flag is exit 64. No environment variable or
+`node.toml` key selects either (§3.10).
 
 **Role startup on a storage card** (the agent sequences roles; systemd ordering is advisory only):
 
@@ -1228,7 +1267,9 @@ proposes it (OD-DEP-07).
 
 **Container `.nvx` v1** [PROPOSED] (OD-DEP-07 (a), closed in draft 0.4); the byte-level rules are normative in
 `schemas/formats/artifact-container.v1.md`, with golden fixtures in `schemas/formats/fixtures/artifact/` written by
-the independent reference `tools/fixture-ref/nvx.py`:
+the independent reference `tools/fixture-ref/nvx.py` (each `*.expect.json` file's `seam_version` is the SEAM-19
+version of the tree, a SEAM-01 derived region since SEAM-01 0.61: the stamp PR moves it with the catalogue, `nvx.py`
+writes the catalogue's value, and it is metadata beside the fixture, never in the `.nvx` bytes or their digest):
 
 | Property | Value |
 |---|---|
@@ -1449,7 +1490,7 @@ pub enum AdmissionMode {
 pub struct VerificationPolicy<'a> {
     pub mode: AdmissionMode,
     pub trust: &'a TrustPolicy,
-    pub platform: &'a PlatformFacts,              // card triple, CPU features, glibc, kernel, OS/BSP, DOCA, SKU
+    pub platform: &'a PlatformFacts,              // card triple, CPU features, glibc, kernel, OS/BSP, DOCA, SKU (forms: "Version facts")
     pub installed_abis: &'a AbiInventory,
     pub budgets: &'a StagingBudgets,
 }
@@ -1488,7 +1529,7 @@ Verification steps, in order; each failure stops verification with the listed co
 | 2 | Container layout while streaming (entry types, names, order, counts, sizes, encodings) | ✔ | ✔ | `DEP_ARTIFACT_LAYOUT_INVALID` |
 | 3 | Manifest core schema (`schemas/formats/artifact-manifest.v1.schema.json`), plus the `extension` object and the `privileges` field against SEAM-16's `schemas/records/ext-package-manifest.v1.schema.json` (SEAM-16 §3.6 V3); `extension_version` supported; no unknown required field, `required_features` entry, critical `extensions` entry, hook, capability or profile; a `units[]` name other than `.service`, `.socket`, `.slice` or `.path` (so no systemd timer, CT-DEP-48). Since 0.18 both verifiers run the SEAM-16 half for a `plugin` or `provider` artifact as SEAM-16 0.10 §3.6 V3 states it (`privileges` and a present `extension` against the schema, then any `required_features` entry and any critical `extensions` entry refused); other kinds keep `privileges = {}`, checked at step 8 | ✔ | ✔ | `DEP_MANIFEST_UNKNOWN_REQUIRED` |
 | 4 | Every file digest; whole-artifact digest equals the reserved expected digest; the build-record binding (below) | ✔ | ✔ | `DEP_ARTIFACT_DIGEST_MISMATCH` |
-| 5 | Target: the (profile, triple) pair, the node's facts and host class, the profile match (§3.28.2, 0.17); triple, CPU features ⊆ node features, `glibc_max` ≤ node glibc, kernel, OS/BSP, SKU, DOCA; every ELF entrypoint's `e_machine` is the triple's | ✔ | ✔ | `DEP_TARGET_MISMATCH` |
+| 5 | Target: the (profile, triple) pair, the node's facts and host class, the profile match (§3.28.2, 0.17); triple, CPU features ⊆ node features, `glibc_max` ≤ node glibc, `kernel_min` ≤ node kernel, OS/BSP, SKU, DOCA, every version read strictly ("Version facts" below, 0.32); every ELF entrypoint's `e_machine` is the triple's | ✔ | ✔ | `DEP_TARGET_MISMATCH` |
 | 6 | ABI versions against the installed host and services | ✔ | ✔ | `DEP_ABI_INCOMPATIBLE` |
 | 7 | Dependencies present and admitted, or supplied, at exact digests | ✔ | ✔ | `DEP_DEPENDENCY_MISSING` |
 | 8 | Privilege ceiling for the class, then resources. For an artifact carrying an `extension` object (`artifact_kind` `plugin` or `provider`, SEAM-16 §3.4.2), SEAM-16's extension checks V8 (extension part), V9, V10, V11 and V12 run here in that order and are the privilege-ceiling check (SEAM-16 §3.6); for any other `artifact_kind`, `privileges` must lie within the ceiling of its `execution_class`, and a `.path` trigger unit is within only the `core` kind's ceiling (0.9, INV-DEP-49, CT-DEP-48). V8's extension part (SEAM-16 §3.6.1, 0.19) reads only the `DT_NEEDED` names row 9's bounded capture already holds and the first four decoded bytes of every file, so it adds no bound. Then resources must fit the staging budget and preset | ✔ | ✔ | `EXT_PACKAGE_REJECTED` with a SEAM-16 subcode (extension artifacts); `DEP_PRIVILEGE_EXCEEDED` (other kinds only); `DEP_PRESET_UNFIT` |
@@ -1516,6 +1557,29 @@ A record's optional `deployment_profile` (SEAM-01 0.14 §3.22) must equal the ma
 absent meaning `bluefield` on both sides; otherwise `DEP_ARTIFACT_DIGEST_MISMATCH` (§3.28.2) [PROPOSED] (0.17).
 The release signature binds `artifact_digest`, the manifest binds each record's bytes, and each record binds its
 binary's digest and source, so a signed release names exactly the binaries the admitted builder produced.
+
+**Version facts** (step 5, INV-DEP-12) [PROPOSED] (0.32). Every version step 5 compares is read strictly, and a value it
+cannot read is `DEP_TARGET_MISMATCH` in both modes, never a number. Before 0.32 the Rust verifier read an unparsable
+part as the largest number, so an empty or non-numeric node fact passed every target, and the reference raised.
+- A **release version** is 2 to `n` dot-separated parts, each 1 to 9 ASCII digits, with no sign, space or empty part.
+- **The node's kernel** (`PlatformFacts.kernel`) is the kernel release as the BOM's `os.kernel` and `uname -r` give it,
+  the same value the §3.27 preflight compares (one probe snapshot; `nv-stx-config` `NodeFacts`). Its version is the
+  release version (`n` = 4) before the first `-`. If a `-` is present, the rest must be non-empty and in
+  `[A-Za-z0-9._+~-]`, and it is ignored: `6.8.0-1030-bluefield` reads as 6.8.0, and a prerelease `6.8-rc1` reads as
+  6.8, so it meets a `6.8` minimum. `""`, `6.x`, `v6.8`, `6`, `6.8.0-` and `6.8.0+` are refused, the last only at an
+  availability cost.
+- **The node's glibc** (`PlatformFacts.glibc`) is a release version (`n` = 3) with no suffix, the
+  `gnu_get_libc_version()` form (`2.39`).
+- **The target's** `kernel_min` (`n` = 4) and `glibc_max` (`n` = 3) are read the same way, after step 3's grammar
+  (`N.N` and `2.N`).
+- **Comparison** is numeric part by part, and a missing trailing part reads as 0 (`6.8` = `6.8.0`).
+- **Order and message:** the facts and targets are read after step 5's profile and consistency checks and before the
+  field comparison, and the refusal message names the fact, never a node or manifest value.
+- **OS, BSP, card and DOCA** stay exact matches against the node's fact as reported. `PlatformFacts.bsp` is the BOM's
+  `os.bsp` form (`4.16.0.14075` on fsp01 r2), so a target label such as `BF-BSP-4.16.0` never matches it by prefix, by
+  number or after normalisation (OD-DEP-35).
+- Both verifiers (`verify.rs`, `tools/fixture-ref/nvx.py` reference v10) implement this rule from this text, and
+  CT-DEP-11's goldens compare them.
 
 **Step 10 outcome rules** [PROPOSED], in order: (1) no release envelope ⇒ `DEP_SIGNATURE_REQUIRED` in production,
 `signature_status = not_required_development` in development; (2) a cryptographically invalid signature by a key the
@@ -1546,7 +1610,7 @@ compiler, SDK, VM image or browser console (MVP §3 L183; CPD §1 L37; MKT §1 L
 | `nv-stx-agent` (management host + node agent, built-in TLS/local authentication/signature verification) | `/usr/lib/nv-stx/core/bin/` | ≤ 36 MiB |
 | `nv-stxctl` | same | ≤ 14 MiB |
 | `nv-stx-helper` (prepare, typed actions, `core-update`) | same | ≤ 8 MiB |
-| Units, slices, `sysusers.d`, `tmpfiles.d`, one SBOM and one build record per binary, supervision profile, example config (the release manifest and its signature are outside the `.deb`; see "Container" below) | `/usr/lib/systemd/system/`, `/usr/lib/systemd/system-preset/`, `/usr/lib/nv-stx/core/share/` (with the `sysusers.d`/`tmpfiles.d` fragments; nothing in a boot-scanned directory, INV-DEP-01) (§3.9) | ≤ 2 MiB |
+| Units, slices, `sysusers.d`, `tmpfiles.d`, one SBOM and one build record per binary, supervision profile, example config, the shipped preset and BOM files (`share/presets/`, `share/bom/`, §3.9; 0.29) (the release manifest and its signature are outside the `.deb`; see "Container" below) | `/usr/lib/systemd/system/`, `/usr/lib/systemd/system-preset/`, `/usr/lib/nv-stx/core/share/` (with the `sysusers.d`/`tmpfiles.d` fragments; nothing in a boot-scanned directory, INV-DEP-01) (§3.9) | ≤ 2 MiB |
 | Newly required shared libraries beyond the pinned base OS | none targeted; any `NEEDED` entry outside the base-OS manifest counts against the budget | ≤ 4 MiB |
 | **Total uncompressed incremental installed bytes** | | **≤ 64 MiB** [ARCH] (MVP §3 L195) |
 
@@ -2085,6 +2149,11 @@ divergent semantics).
 service crate (SEAM-01 §3.3); this seam keeps ownership of its values, wire tags and transitions, and the agent keeps
 the state machine, `DevelopmentModeRecord` and journal record `0x8050` [PROPOSED] (answers SEAM-13 §3.3).
 
+The enum between the `node-mode` markers is the oracle of CT-DEP-82 (0.31): the variants, their
+`u8` tags and, by snake_case of the names, the SEAM-17 wire text. CT-DEP-82 also checks that SEAM-17 §3.18.3 and
+SEAM-23 channel status field 12 still list those values.
+
+<!-- node-mode:begin -->
 ```rust
 // crates/nv-stx-config/src/devmode.rs (sketch; values and transitions owned here)
 #[derive(Clone, Copy, Serialize, Deserialize)]
@@ -2098,6 +2167,32 @@ pub enum NodeMode {
     ProductionIneligible = 4,    // requalification pending; management/recovery only, data readiness false
 }
 ```
+<!-- node-mode:end -->
+
+**`NodeMode` in code (0.31, WP-D0-05 S1b).** [PROPOSED]
+- `nv_stx_config::devmode::NodeMode` holds the five states, with `code()`, `from_code(u64) -> Option` and
+  `as_str()`. It holds no transitions. `from_code` takes the decoded integer unnarrowed, so 256 can never read as 0.
+- The tag is never written to SEAM-13 admission-decision key 20 `mode`, which has its own codes.
+- Mode is never a configuration key (INV-DEP-14), so no configuration struct carries a `NodeMode`.
+- `DevelopmentModeRecord` and the `0x8050` payload stay this seam's own work package. No `0x8050` codec exists yet.
+
+**Floor reading of `0x8050` (0.31).** [PROPOSED] A journal with no `0x8050` frame (snapshot frames count) reads as
+`(Production, DevelopmentEpoch 1)` (`devmode::NEVER_ENTERED`), but only together with the SEAM-13 §3.3 cross-check:
+- Every `0x8050` batch carries the `0x8013` floor advance of `mode` and `development_epoch` in the same batch.
+- So an `0x8013` above `(Production, 1)` with `0x8050` absent is `ID_FLOOR_ROLLBACK`.
+
+This is tamper evidence, not a boundary against root (MVP §3 L260). A rollback of the whole journal to an earlier
+consistent state is caught remotely, by three things:
+- the verifier's epoch record;
+- the `prod` decisions revoked at entry;
+- the role keys destroyed at entry.
+
+**Interim (0.31, until the DEP `0x8050` codec).** [PROPOSED]
+- A floor reader that cannot decode a `0x8050` frame's `payload_version` latches management-only *damaged*. Today that
+  is any version, since no codec exists.
+- That state is never `Production`, never a reset, and carries no ID code.
+- The journal itself stays writable for the other stores.
+- The PR that adds the DEP codec replaces this rule.
 
 ```rust
 // services/nv-stx-agent/src/devmode.rs (sketch; journal record 0x8050; schemas/records/dep/devmode.v1.schema.json)
@@ -2435,6 +2530,10 @@ pub struct BomLimits {
 | Rule | Tag |
 |---|---|
 | The agent's preflight compares `PlatformFacts` with the BOM bound to the selected preset; a mismatch on card, mode, firmware, BSP/DOCA, kernel, glibc, systemd or cgroup mode fails with `DEP_PLATFORM_UNSUPPORTED` before any role starts | [ARCH] check before installation (PDE §2 L23); check point [PROPOSED] |
+| The BOM bound to the selected preset (0.29): `node.toml` `resources.preset` names `<name>@<revision>`, read from `share/presets/<name>@<revision>.json` (§3.9). This version reads and checks exactly three members, each failing closed with exit 78: `schema` = `nv-stx.resource-preset.v1`; `id` = the selected preset = the file-name stem; `bom` = 64 lowercase hex. The other `ResourcePreset` members and `check_fit` belong to the §3.8 slice and are not read here. The BOM is `share/bom/<bom>.json`. It is accepted only when four values are equal: the file-name stem, the `bom_digest` recomputed over the file (RFC 8785 canonical JSON without the `bom_digest` member, `nv_stx_config::bom::digest_of`; never the file's SHA-256), the file's own `bom_digest` and the preset's `bom`. A BOM outside the canonical subset (a float, an integer beyond 2^53, a string outside printable ASCII, a duplicate key) is refused (78), never normalised. Only then is it read for the preflight. With no preset or BOM shipped, every node exits 78 "preset … not found" | [PROPOSED] |
+| Probe sources (0.29): std-only reads of world-readable files, no exec, no root, no vendor tool (INV-DEP-43), one snapshot, all missing facts named in one exit 78. Kernel: `/proc/sys/kernel/osrelease`. glibc: the `release version <X.Y>` string, exactly once, in the `libc.so.6` that `/proc/self/maps` names as executable, read up to a hard cap. systemd: the installed version `N` of the one `libsystemd-shared-<N>.so` in `/usr/lib/<multiarch>/systemd/`, not PID 1's. Cgroup mode: the `/proc/mounts` entry mounted exactly at `/sys/fs/cgroup`, `cgroup2` mapped to `cgroup2fs` (`stat -fc %T`'s name, the BOM's source) and any other type passed through verbatim (so it mismatches, 69). More than one candidate is ambiguous (78). Card part number, PSID, generation, execution mode, firmware, BSP and DOCA have no ruled unprivileged source yet, so they are absent and a node exits 78 naming them. `cpu_features` is not probed in this version (an empty, documented snapshot, owed) | [PROPOSED] |
+| `PlatformFacts.os` (0.29) is `<ID>-<VERSION_ID>` from `/etc/os-release` (else `/usr/lib/os-release`), values unquoted per os-release(5) and lowercase as os-release(5) requires (an uppercase value is refused (78), never lowercased), and valid under the manifest `target.os` grammar (`nv_stx_package::manifest::valid_target_os`, the one validator). `ID` or `VERSION_ID` given twice is ambiguous (78). It is not a preflight dimension, and it is not the BOM's `os.distribution`. Step 5 compares it with manifest `target.os` exactly, so a wrong form fails closed | [PROPOSED] |
+| Test-only card facts (0.29, part of the sealed `bed-probe-root` scope, SEAM-01 §3.5/§3.14): in a build with that feature only, and only when `--probe-root` was given, the injected prober reads the seven card facts from `<probe-root>/nv-stx-test/card-facts`: `key=value` lines, exactly the keys `part_number`, `psid`, `generation`, `execution_mode`, `firmware`, `bsp`, `doca` (`doca=none` means no DOCA). An unknown key, a malformed line or a missing key is exit 78, and a key given twice is ambiguous (78). The production prober never reads it. Under a probe root every probed path, this file included, is resolved through its symlinks and must stay inside the resolved root (else 78). READY reached on injected facts is process-test evidence only, never card or BOM-preflight evidence: `xtask dist` refuses the feature, and a card run binds to a dist record (SEAM-01 INV-WS-49) | [PROPOSED] |
 | Standalone and DPF-managed support are separate BOM dimensions; the ordinary BF4 DPU and the Vera BlueField-4 STX Storage Processor are separate BOMs | [ARCH] (NVI §1 L11; MVP §19 L1404) |
 | A storage attachment whose `owner` is not DPU-owned (`dpu-pcie` or `dpu-hba`, SEAM-04) has `qualification_eligible = false` | [ARCH] (MVP §1 L48; MVP §5 L355) |
 | The exact Rust SDK/ABI, OS dependency versions, BSP support, resource ceilings and performance thresholds are selected in M0 (P0) against maintained releases and actual hardware; until then every BOM is `status = proposed` | [ARCH] (MKT §17 L776; MVP §1 L50) |
@@ -2818,7 +2917,7 @@ not change. The `generic-host` profile adds its own rows; it never replaces one:
 | CT-DEP-08 | Host journal golden fixtures: framing, both CRCs, torn tail truncation, mid-file corruption ⇒ read-only, unknown critical/non-critical types; batch flags: a batch without `batch_end` at the tail discarded whole, nested `batch_start` ⇒ read-only; record `0x0100` round-trips the exact SEAM-18 event bytes; every §3.20 registry code decodes with its owner's payload fixture | golden-fixture |
 | CT-DEP-09 | `kill -9` of the agent at every journal step of install, config commit and mode transition; restart recovers; no undurable install acknowledged | unit + real-card |
 | CT-DEP-10 | Injected `ENOSPC`/`EIO` on journal and audit: mutations rejected, reads and diagnostics available; audit reserve behaviour | unit + real-card |
-| CT-DEP-11 | `.nvx` golden fixtures (`schemas/formats/fixtures/artifact/`): valid; traversal and absolute names; symlink/hardlink/device/FIFO/directory entries; GNU and pax-global records; unlisted, duplicate or reordered files; missing or later-major `nvx-layout`; trailing bytes; size and total-size mismatches; zstd expansion bomb; zstd window at the 8 MiB cap (accepted) and above it, for both the `Window_Descriptor` and a single-segment frame (window = content size); a build record that violates SEAM-01 `build-record.v1`; non-canonical manifest bytes; file and artifact digest mismatches; target and ELF-machine mismatches; development-only artifact in production. Oversize file count and 2 GiB limits are unit tests (a fixture would be too large to commit) | golden-fixture + unit |
+| CT-DEP-11 | `.nvx` golden fixtures (`schemas/formats/fixtures/artifact/`): valid; traversal and absolute names; symlink/hardlink/device/FIFO/directory entries; GNU and pax-global records; unlisted, duplicate or reordered files; missing or later-major `nvx-layout`; trailing bytes; size and total-size mismatches; zstd expansion bomb; zstd window at the 8 MiB cap (accepted) and above it, for both the `Window_Descriptor` and a single-segment frame (window = content size); a build record that violates SEAM-01 `build-record.v1`; non-canonical manifest bytes; file and artifact digest mismatches; target and ELF-machine mismatches; development-only artifact in production; since 0.32 the §3.15 "Version facts" (goldens `node-version-facts`, `node-kernel-release-too-old`, `node-kernel-release-at-minimum` on platform files with one fact changed: the r2 BOM kernel release form and a prerelease accepted against their release, an empty, non-numeric or empty-suffix kernel and an empty or suffixed glibc refused at step 5; `target-bsp-label-vs-bom-form` pins OD-DEP-35 (a)'s exact BSP match; unit tests `verify::ct_dep_11_step5`). Oversize file count and 2 GiB limits are unit tests (a fixture would be too large to commit) | golden-fixture + unit |
 | CT-DEP-12 | Manifest unknown top-level field, unknown critical `extensions` entry and malformed digest text ⇒ `DEP_MANIFEST_UNKNOWN_REQUIRED`; an unknown non-critical `extensions` entry is accepted and preserved | golden-fixture |
 | CT-DEP-13 | Production policy: unsigned, wrong signer, wrong kind for signer, revoked digest/key, stale freshness, missing/mismatched provenance, `development_only = true`, lower `security_version` all rejected; valid signed artifact accepted | unit + real-card |
 | CT-DEP-14 | Development policy: unsigned accepted only with the current epoch; `signature_status = not_required_development`, `provenance_status = unverified` recorded; digest, target, ABI, dependency, privilege and resource checks still reject bad artifacts | real-card |
@@ -2887,6 +2986,7 @@ not change. The `generic-host` profile adds its own rows; it never replaces one:
 | CT-DEP-77 | Reconciliation by the loaded digest (§3.18.2, INV-DEP-63), run as SEAM-17's CT-MGT-74 (`crates/nv-stx-mgmt-api/tests/ct_mgt_74_upgrade_reconcile.rs`). **Oracle:** the table between this document's `reconcile-table` markers, applied by the test's own first-match matcher to every combination of the 12 states, L (`to`, `from`, `other`, `unknown`), updater active, reached installed and gate (576 cases), equals `reconcile`. **Consistency:** every resolved result's events replay through §3.15's `next` and end in its state; the DEP code is present exactly in the two failed states; the loaded digest meets §3.18.1 rule (f). **DENY:** at least one per row; for example, L == `to` with the gate expired never reaches `completed`, and an active updater never resolves. **PRESERVE:** R3 reaches `committing`, and R6 with a ready gate reaches `completed`, both with the loaded digest `to`. **Falsification:** R2 placed after R3, R6's expired gate completing, R1 as a no-op, or one DEP code regardless of the updater journal each turns the test red | unit |
 | CT-DEP-78 | The `committing` gate across agent restarts (§3.18.2 "Inputs", INV-DEP-64), run as SEAM-17's CT-MGT-75 (`crates/nv-stx-mgmt-api/tests/ct_mgt_75_upgrade_gate.rs`). **Crash loop:** process 1 resolves R3 to `committing` and crashes before readiness. Processes 2 to N each find `committing` with no start, and each, ready or not, reaches `activation_uncertain` with the loaded digest `to`: never `pending` and never `completed`. **Boundaries:** ready at elapsed 0 and at exactly the gate is `ready`; ready one millisecond later is `expired`; not ready at the gate is `pending` and one millisecond later `expired`; a clock that ran backwards is `expired`. A grid of starts, times, gates and readiness equals a second formulation in the test. **PRESERVE:** process 1 ready within the gate completes. **Falsification:** no start giving `pending`, or no start with readiness giving `ready`, turns the crash-loop test red | unit |
 | CT-DEP-79 | The updater step journal (§3.18.3, INV-DEP-65), against the golden vectors of the independent reference `tools/fixture-ref/updater_step_ref.py`, plus `crates/nv-stx-config/tests/ct_dep_79_updater_step_journal.rs`. **PRESERVE:** each step decodes and re-encodes byte for byte. The happy path gives `reached_installed`. Each crash prefix (after `accepted`, `installing`, `installed`) gives its progress. Replays and other upgrades are ignored. **DENY:** each refusal vector is refused with its class: unknown keys, steps 0 and 6, `dep_code` presence and form, short or all-zero IDs, missing keys, non-canonical CBOR, payload versions 0 and 2. A backward step, the same step repeated under another `request_id`, a step after `failed`, a bad CRC mid-file, a torn frame before the end, a misplaced record type and a changing `to_digest` are each corrupt. A non-root, wrong-type or group-writable file fails the trust check. **Oracle:** the step table between this document's `updater-steps` markers equals `Step`. **Composition:** an `installing`-only journal gives `reached_installed` false, and an `installed` one gives true. These are the values §3.18.2's R4 takes to choose `DEP_INSTALL_INCOMPLETE` or `DEP_LOADED_DIGEST_MISMATCH` (CT-MGT-74 covers that mapping; no crate edge is added for it). **Falsification:** accepting a backward step, counting `installing` as installed, accepting `dep_code` on `installed`, or a wrong step code each turns a test red | unit + golden |
+| CT-DEP-82 | `nv_stx_config::devmode::NodeMode` (§3.21, 0.31), `crates/nv-stx-config/tests/ct_dep_82_node_mode.rs`. **Oracle:** the enum between this document's `node-mode` markers equals `NodeMode` in names, order and `u8` tags, in both directions. The serde text is the snake_case of each name and round-trips. Two independent sources must agree: SEAM-17 §3.18.3's mode text list, and SEAM-23 channel status field 12's tag and text pairs. **DENY:** `from_code` refuses 5, 255, 256, 2^32 and `u64::MAX`, so a narrowed 256 can never read as `Production`. Non-wire texts are refused. **Never entered:** `NEVER_ENTERED` is `(Production, 1)`. Its floor use (the SEAM-13 cross-check, the interim latch) is run as SEAM-13's CT-ID-70 and the agent's `identity_floors` tests | unit |
 
 Tests whose hardware, peers or storage are missing on the test bed (for example remote RDMA, BF4 or DPU-owned
 storage on fsp01) report `unavailable`/`NO DATA`, never a pass with a substitute, and a run whose harness or
@@ -2960,6 +3060,7 @@ target health check failed is `NO DATA`, not a product failure [ARCH] (CPD §5 L
 | OD-DEP-32 | The host match for `generic-host` presets and BOMs (D35, §3.28.4): `ResourcePreset.card` is a `CardMatch` (part, PSID) and `PlatformBom.card` holds card facts, and neither can name a generic host | (a) a `HostMatch { host_class, instance_type: Option, cpu_model: Option }` beside `CardMatch` (one of the two required), and `PlatformBom` host facts (`host_class`, CPU model, kernel, glibc, instance type) beside the card facts; (b) a separate `GenericPreset`/`GenericBom` record | (a): one preset and BOM shape for both profiles keeps `check_fit` and preflight single. Code with D35 item 2 | DEV-0 on generic hosts (D35 item 2) |
 | OD-DEP-33 | The §3.23 statistic for the idle core counters. nv-stx2's G2a A/A re-run (WP-M0-20; scored strictly per its pre-registration, 4876441 + e7baf8c; 10 pairs × 300 s, seed 20261104) differenced **host-wide** counters. It found RULE 3: 10 pairs cannot resolve ±1 % of an idle baseline for CPU (idle ≈ 0.00098 CPU-s/s; predicted 30-min relative half-width 114 %) or context switches (14.9 %); MemAvailable resolves. A relative bound on a near-zero baseline is meaningless, and the [ARCH] idle budgets are absolute (MVP §3 L196-L199) | (a) core counters judged on slice-attributed measurements against the absolute [ARCH] budgets, as a one-sample, one-sided 95 % upper bound (t(0.95; n − 1), 1.833 at n = 10), inconclusive when the margin exceeds 50 % of the budget, with `not demonstrated` reported apart from `not met`; the relative ±1 % paired comparison kept for workload throughput and tail latency only (MVP §3 L202); host-wide deltas as context, with an unattributed-load finding rule; pre-registered per-window background recording and a `NO DATA`-and-re-run threshold; (b) host-wide differencing with absolute bounds and a pair count sized from the A/A noise (about 50 pairs × 30 min for CPU on the measured host); (c) keep the relative ±1 % with more pairs | (a): it is what the architecture states, §3.23's measurement column already names the slice counters, and it removes host background from the comparison instead of averaging it out. The windows and pairs stay at least the §3.23 numbers. Agreed with nv-stx2 (2 November 2026) and pre-registered before any further G2a run: PREREGISTRATION.md addendum 78857e137b3cd891cd71449b6b38cdb81ab0ba6c (reachable from `PR/wp-m0-20-g2a-prereg-original`) records (a), the 50 % floor (≤ 0.0005 CPU-s/s for CPU), the background thresholds of the §3.23 "Noise" row and ≥ 30 min × ≥ 10 pairs. Evidence: nv-stx2's A/A results, `evidence/runs/wp-m0-20-g2a-aa2-20261102/` (5738b7c4; the G2a record merged as #356): 300 s half-widths CPU 0.00273 CPU-s/s, ctxt 37.3/s, MemAvailable 10,483 KiB, all host-wide. If the merged text differs from the addendum, nv-stx2 writes a further addendum before any run. The text as merged adds two points to the addendum, both from nv-stx2's own review of this PR: the one-sided t(0.95) quantile named exactly, with the separate `not demonstrated` verdict; and busy defined without steal. So that further addendum is owed | M0 (WP-M0-20; confirmed at WP-M0-23) |
 | OD-DEP-34 | How the core `.nvx` exposes the core executables to the §3.15 checks while its payload is the `.deb` (§3.16). Step 9 reads each manifest entrypoint's ELF bytes, but executables inside the `.deb` are invisible to it, so installing the `.deb` would install bytes the verifier never read (raised by WP-D0-02 slice A, 0.24) | (a) the core `.nvx` lists `nv-stx-agent`, `nv-stx-helper` and `nv-stxctl` as `entrypoints` (step 9 checks them) and also carries the `.deb` as a payload file; before installing, the bootstrap tool or the updater checks that each `data.tar` executable is byte-identical (SHA-256) to its verified entrypoint, and installs nothing otherwise; (b) step 9 reads the entrypoints from inside the `.deb`'s `data.tar` (the verifier gains an `ar` and a second tar parser); (c) the `.nvx` carries the install tree, not a `.deb`, and the bootstrap tool builds the `.deb` on the node from verified bytes | (a): the verifier stays as it is, every installed executable has passed step 9, and the cost is download size (the binaries twice, compressible per file with `zstd`). (b) puts a second archive parser in the verifier's trusted path; (c) makes the installed package differ from the bytes the builder produced and the publisher signed | DEV-0 (WP-D0-02 slice B, before the first signed core) |
+| OD-DEP-35 | The form of manifest `target.bsp` entries (§3.15 "Version facts", 0.32). `PlatformFacts.bsp` is the BOM's `os.bsp` release (`4.16.0.14075` on fsp01 r2), while the reference fixtures and the package tests use the label `BF-BSP-4.16.0`, which step 5's exact match never pairs with it. So a real artifact naming `BF-BSP-4.16.0` is refused on fsp01 (fail closed: availability, not security) | (a) an entry is the node's `os.bsp` release exactly, as today; (b) a `BF-BSP-<x.y.z>` label matched on whole dotted parts against the release (`4.16.0` matches `4.16.0.14075`, never `4.16.01`), in both verifiers; (c) the agent reports a normalised `BF-BSP-<x.y.z>` fact, which changes the §3.27 preflight's one-snapshot value | (a): exact match; no parse; the fixtures' label is a fixture value and a producer targeting fsp01 names its release. CT-DEP-11 `target-bsp-label-vs-bom-form` pins it | M0 freeze |
 
 ## 13 Change protocol
 

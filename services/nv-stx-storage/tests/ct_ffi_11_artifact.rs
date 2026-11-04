@@ -104,6 +104,22 @@ fn ct_dep_storage_cli_takes_the_golden_config() {
     );
 }
 
+/// Q8 C1, the artifact half: the bed metadata source's marker bytes (CP-019 `bed_source`, `#[used]`) are in the
+/// storage binary exactly when this build has `bed-config-source`: absent from the default, generic and
+/// bed-file-identity-only binaries (DENY), present in a bed-config-source one (PRESERVE, so the scan is not vacuous).
+#[test]
+fn the_bed_source_is_in_the_binary_only_in_a_bed_config_source_build() {
+    const MARKER: &[u8] = b"nvstx-bed-config-source1";
+    let bytes = std::fs::read(env!("CARGO_BIN_EXE_nv-stx-storage")).expect("read the binary");
+    assert!(bytes.len() > 1024, "harness: the binary is empty (NO DATA)");
+    let present = bytes.windows(MARKER.len()).any(|w| w == MARKER);
+    assert_eq!(
+        present,
+        cfg!(feature = "bed-config-source"),
+        "the bed source marker in the storage binary"
+    );
+}
+
 #[test]
 fn ct_ffi_11_storage_artifact_loads_no_native_code() {
     let mut lib_path = std::env::var("LD_LIBRARY_PATH").unwrap_or_default();

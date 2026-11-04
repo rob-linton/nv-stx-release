@@ -13,6 +13,8 @@ use std::process::Command;
 /// SHA-256 of `hello\n`, the fixture data file.
 const HELLO_SHA256: &str = "5891b5b522d5df086d0ff0b110fbd9d21bb4fc7163af34d08286a2e846f6be03";
 const UUID: &str = "835795b2-a3af-48a4-a664-ee111e32d498";
+/// A fake boot_id for the fixture's `proc/sys/kernel/random/boot_id` (no real card's).
+const BOOT_ID: &str = "00000000-0000-4000-8000-00000000b007";
 
 fn script() -> PathBuf {
     Path::new(env!("CARGO_MANIFEST_DIR")).join("../benchmarks/m0/card-window/postreboot-check.sh")
@@ -34,7 +36,13 @@ impl Fx {
         let dir =
             std::env::temp_dir().join(format!("nvstx-postreboot-{}-{name}", std::process::id()));
         let _ = std::fs::remove_dir_all(&dir);
-        for d in ["bin", "readings", "sys/fs/ext4/nvme0n1p2", "data"] {
+        for d in [
+            "bin",
+            "readings",
+            "sys/fs/ext4/nvme0n1p2",
+            "data",
+            "proc/sys/kernel/random",
+        ] {
             std::fs::create_dir_all(dir.join(d)).unwrap();
         }
         let r = dir.join("readings");
@@ -95,6 +103,11 @@ impl Fx {
         );
         std::fs::write(self.dir.join("sys/fs/ext4/nvme0n1p2/errors_count"), "0\n").unwrap();
         std::fs::write(self.dir.join("data/.nvmeof-write-test"), "hello\n").unwrap();
+        std::fs::write(self.boot_id_file(), format!("{BOOT_ID}\n")).unwrap();
+    }
+
+    fn boot_id_file(&self) -> PathBuf {
+        self.dir.join("proc/sys/kernel/random/boot_id")
     }
 
     fn run(&self, extra: &[(&str, &str)]) -> (i32, serde_json::Value) {
@@ -108,6 +121,8 @@ impl Fx {
             .env("PATH", path)
             .env("PRC_SYSFS", self.dir.join("sys"))
             .env("PRC_DATA_MNT", self.dir.join("data"))
+            // always the fixture's proc tree: unset, the script would read this host's real boot_id
+            .env("PRC_PROC", self.dir.join("proc"))
             .env_remove("PRC_EXPECT_ERR_LOG_ENTRIES")
             .env_remove("PRC_ALLOW_FAILED_UNITS");
         for (k, v) in extra {
@@ -157,6 +172,37 @@ fn a_healthy_card_proceeds_with_the_data_checks_recorded() {
     );
     assert_eq!(v["ext4_errors_count"], 0);
     assert_eq!(v["smart"]["media_errors"], 0);
+}
+
+/// The JSON names the boot it was taken on (#631 review LOW-3: a capture is bound to its boot by the file itself, not
+/// by capture times). boot_id is provenance, not health, so an unreadable or malformed one is `null` and changes no
+/// verdict.
+#[test]
+fn the_json_records_the_boot_it_ran_on() {
+    let fx = Fx::new("bootid");
+    let (rc, v) = fx.run(&[]);
+    assert_eq!(rc, 0, "{v}");
+    assert_eq!(v["boot_id"], BOOT_ID, "{v}");
+
+    std::fs::remove_file(fx.boot_id_file()).unwrap();
+    let (rc, v) = fx.run(&[]);
+    assert_eq!(rc, 0, "{v}");
+    assert_eq!(v["verdict"], "proceed", "{v}");
+    assert!(
+        v.as_object().unwrap().contains_key("boot_id") && v["boot_id"].is_null(),
+        "{v}"
+    );
+
+    for bad in [
+        "not-a-uuid\n",
+        "",
+        "00000000-0000-4000-8000-00000000b007-extra\n",
+    ] {
+        std::fs::write(fx.boot_id_file(), bad).unwrap();
+        let (rc, v) = fx.run(&[]);
+        assert_eq!(rc, 0, "{bad:?}: {v}");
+        assert!(v["boot_id"].is_null(), "{bad:?}: {v}");
+    }
 }
 
 #[test]

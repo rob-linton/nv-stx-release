@@ -681,6 +681,193 @@ fn the_seed_tool_fragment_shape_loads() {
     }
 }
 
+fn holder_node(b: u8) -> NodeId {
+    NodeId::from_bytes([b; 16]).unwrap()
+}
+
+fn holder_instance(b: u8, g: u64) -> InstanceRef {
+    InstanceRef {
+        id: InstanceId::from_bytes([b; 16]).unwrap(),
+        generation: InstanceGeneration::new(g).unwrap(),
+    }
+}
+
+/// One `holders[]` row in the file's text form.
+fn holder_row(node: u8, instance: u8, g: u64) -> serde_json::Value {
+    serde_json::json!({
+        "node": holder_node(node).to_text(),
+        "instance": InstanceId::from_bytes([instance; 16]).unwrap().to_text(),
+        "instance_generation": g,
+    })
+}
+
+/// The base file with `rows` as its `holders[]`.
+fn with_holders(base: &serde_json::Value, rows: Vec<serde_json::Value>) -> serde_json::Value {
+    let mut v = base.clone();
+    v["holders"] = serde_json::Value::Array(rows);
+    v
+}
+
+/// The one refusal of a `holders[]` list that names a node or an instance twice: the key and the rule, never a value.
+fn assert_holders_twice(got: Result<BedConfigSource, BedSourceError>, what: &str) {
+    match got {
+        Err(e @ BedSourceError::Field { .. }) => {
+            assert_eq!(
+                e,
+                BedSourceError::Field {
+                    key: "holders[]",
+                    rule: "lists a node or an instance twice",
+                },
+                "{what}"
+            );
+            assert_eq!(e.rule(), "DEP_CONFIG_INVALID", "{what}");
+        }
+        Err(other) => panic!("{what}: {other:?}"),
+        Ok(_) => panic!("{what}: a holders[] list that names one twice was accepted"),
+    }
+}
+
+#[test]
+fn preserve_holders_answer_each_listed_node_its_instance() {
+    // The bed's holder directory (node -> storage InstanceRef) for ResolveRead, OD-MD-29 item (9)
+    let d = Dir::new("holders-ok");
+    let (token, seal) = keys(&d);
+    let v = with_holders(
+        &doc(&token, &seal),
+        vec![holder_row(0x61, 0x71, 3), holder_row(0x62, 0x72, 1)],
+    );
+    let src = load(&v).unwrap();
+    // PRESERVE: each listed node answers its own instance at its listed generation
+    assert_eq!(
+        src.instance_of(&holder_node(0x61)),
+        Some(holder_instance(0x71, 3))
+    );
+    assert_eq!(
+        src.instance_of(&holder_node(0x62)),
+        Some(holder_instance(0x72, 1))
+    );
+    // DENY: a node the list does not name has no holder, never another row's instance; the lb assignment's node
+    // (0x4C) is not a holder either (the two lists are separate)
+    assert_eq!(src.instance_of(&holder_node(0x63)), None);
+    assert_eq!(src.instance_of(&holder_node(0x4C)), None);
+}
+
+#[test]
+fn deny_holders_listing_a_node_twice() {
+    let d = Dir::new("holders-node-twice");
+    let (token, seal) = keys(&d);
+    let base = doc(&token, &seal);
+    // DENY: one node, two instances (the answer would depend on list order)
+    assert_holders_twice(
+        load(&with_holders(
+            &base,
+            vec![holder_row(0x61, 0x71, 1), holder_row(0x61, 0x72, 1)],
+        )),
+        "node 0x61 twice",
+    );
+    // PRESERVE pair: the same two instances on two nodes
+    assert!(
+        load(&with_holders(
+            &base,
+            vec![holder_row(0x61, 0x71, 1), holder_row(0x62, 0x72, 1)],
+        ))
+        .is_ok()
+    );
+}
+
+#[test]
+fn deny_holders_listing_an_instance_twice() {
+    let d = Dir::new("holders-instance-twice");
+    let (token, seal) = keys(&d);
+    let base = doc(&token, &seal);
+    // DENY: one instance (same ID, same generation) on two nodes
+    assert_holders_twice(
+        load(&with_holders(
+            &base,
+            vec![holder_row(0x61, 0x71, 1), holder_row(0x62, 0x71, 1)],
+        )),
+        "instance 0x71 twice",
+    );
+    // PRESERVE pair: two instances on the same two nodes
+    assert!(
+        load(&with_holders(
+            &base,
+            vec![holder_row(0x61, 0x71, 1), holder_row(0x62, 0x72, 1)],
+        ))
+        .is_ok()
+    );
+}
+
+#[test]
+fn deny_holders_listing_an_instance_twice_at_two_generations() {
+    // §3.16 item (e) of SEAM-03 (0.22): "each node and each instance at most once". An instance is its InstanceId; the
+    // generation fences it (SEAM-02 InstanceRef), so one ID at two generations is still one instance listed twice. The
+    // bed refuses it here; ResolveRead, which merges candidates by InstanceId, would refuse such a port answer with
+    // ERR_INTERNAL
+    let d = Dir::new("holders-instance-two-gens");
+    let (token, seal) = keys(&d);
+    let base = doc(&token, &seal);
+    assert_holders_twice(
+        load(&with_holders(
+            &base,
+            vec![holder_row(0x61, 0x71, 1), holder_row(0x62, 0x71, 2)],
+        )),
+        "instance 0x71 at generations 1 and 2",
+    );
+}
+
+#[test]
+fn deny_holders_row_with_an_unknown_key() {
+    let d = Dir::new("holders-unknown-key");
+    let (token, seal) = keys(&d);
+    let base = doc(&token, &seal);
+    let mut row = holder_row(0x61, 0x71, 1);
+    row["pool"] = "p1".into();
+    // DENY: an unknown key in a row is a shape refusal (the parser's position only, never the key's value)
+    match load(&with_holders(&base, vec![row])) {
+        Err(e @ BedSourceError::Shape { .. }) => {
+            assert_eq!(e.rule(), "DEP_CONFIG_UNKNOWN_KEY");
+            assert!(!e.to_string().contains("p1"), "{e}");
+        }
+        other => panic!("an unknown holders[] key: {:?}", other.map(|_| ())),
+    }
+    // DENY: a row's generation 0 names its key and rule
+    assert_eq!(
+        load(&with_holders(&base, vec![holder_row(0x61, 0x71, 0)])).map(|_| ()),
+        Err(BedSourceError::Field {
+            key: "holders[].instance_generation",
+            rule: "is 0; a generation starts at 1",
+        })
+    );
+    // PRESERVE pair: the same row without the unknown key loads
+    assert!(load(&with_holders(&base, vec![holder_row(0x61, 0x71, 1)])).is_ok());
+}
+
+#[test]
+fn holders_absent_or_empty_give_no_candidates() {
+    // D-open-2: no holder list is zero candidates (the LB falls back), never an error and never a guess
+    let d = Dir::new("holders-none");
+    let (token, seal) = keys(&d);
+    let base = doc(&token, &seal);
+    assert!(
+        base.get("holders").is_none(),
+        "the base file lists no holders"
+    );
+    for (what, v) in [
+        ("absent", base.clone()),
+        ("empty", with_holders(&base, vec![])),
+    ] {
+        let src = load(&v).unwrap_or_else(|e| panic!("{what}: {e}"));
+        for n in [0x61, 0x4C, 0x42] {
+            assert_eq!(
+                src.instance_of(&holder_node(n)),
+                None,
+                "{what}: node {n:#x}"
+            );
+        }
+    }
+}
+
 #[test]
 fn c5_key_files_are_private_regular_and_exact() {
     let d = Dir::new("keys");
@@ -980,4 +1167,96 @@ fn the_host_clock_answers_after_1970() {
             .is_some_and(|ms| ms > 1_700_000_000_000)
     );
     assert_eq!(BedConfigSource::marker_len(), 24);
+}
+
+/// Q8 Task 0: one loaded source, shared through [`SharedBedSource`] (an `Arc`), answers every port exactly as the
+/// by-value source does (PRESERVE), and a namespace the file does not list answers `None` through it too (DENY), so the
+/// shared ports can fill one `LbAdapter` from a single load (SEAM-03 OD-MD-36 rule (3)).
+#[test]
+fn the_shared_arc_ports_answer_as_the_by_value_source() {
+    // the generic bounds the adapter puts on its ports: a shared source that did not implement them would not compile
+    fn ports<
+        T: EndpointDirectory
+            + ServiceAssignments
+            + GuardStandIns
+            + TokenRootRing
+            + HolderDirectory
+            + SecretOpener,
+    >(
+        t: &T,
+    ) -> &T {
+        t
+    }
+    let d = Dir::new("arc");
+    let (token, seal) = keys(&d);
+    let mut v = doc(&token, &seal);
+    v["holders"] = serde_json::json!([holder_row(0x5A, 0x5A, 3)]);
+    let by_value = load(&v).unwrap();
+    let shared = SharedBedSource::new(load(&v).unwrap());
+    let clone = shared.clone();
+    // the clones share one loaded source (never a second load), and the read-only view is that source
+    assert!(core::ptr::eq(clone.source(), shared.source()));
+    assert_eq!(shared.source().cluster(), by_value.cluster());
+    let arc = ports(&clone);
+    let s = scope();
+    let e = EndpointId::from_bytes([0x45; 16]).unwrap();
+    let g7 = EndpointGeneration::new(7).unwrap();
+    let lb = ServiceInstanceRef {
+        node: NodeId::from_bytes([0x4C; 16]).unwrap(),
+        role: ServiceRole::Lb,
+    };
+    let p = PrincipalId::from_bytes([0x0F; 16]).unwrap();
+    let n = holder_node(0x5A);
+    // PRESERVE: every port answers the same through the Arc as by value (and the answers are the file's)
+    assert_eq!(arc.namespace_of(&e, g7), by_value.namespace_of(&e, g7));
+    assert_eq!(arc.namespace_of(&e, g7), Some(s));
+    assert_eq!(arc.is_assigned(&lb, &s), by_value.is_assigned(&lb, &s));
+    assert!(arc.is_assigned(&lb, &s));
+    assert_eq!(
+        arc.principal_mirror(&s, &p),
+        by_value.principal_mirror(&s, &p)
+    );
+    assert_eq!(arc.principal_mirror(&s, &p), NonZeroU64::new(9));
+    assert_eq!(arc.tenant_mirror(&s), by_value.tenant_mirror(&s));
+    assert_eq!(arc.namespace_owner(&s), by_value.namespace_owner(&s));
+    assert_eq!(arc.namespace_authority(&s), Some(authority()));
+    assert_eq!(arc.active(), by_value.active());
+    assert_eq!(arc.active(), Some(1));
+    assert_eq!(
+        arc.key(1).map(|k| (**k.secret, k.state, k.not_after_ms)),
+        by_value
+            .key(1)
+            .map(|k| (**k.secret, k.state, k.not_after_ms))
+    );
+    assert_eq!(arc.instance_of(&n), by_value.instance_of(&n));
+    assert_eq!(arc.instance_of(&n), Some(holder_instance(0x5A, 3)));
+    let cid = CredentialId::from_bytes([0x43; 16]).unwrap();
+    let sealed = seal_secret(
+        &Zeroizing::new([0x6B; 32]),
+        1,
+        s,
+        cid,
+        &Zeroizing::new([0x5A; SECRET_LEN]),
+        &aws_lc_rs::rand::SystemRandom::new(),
+    )
+    .unwrap();
+    assert_eq!(*arc.open(s, cid, &sealed).unwrap(), [0x5A; SECRET_LEN]);
+    // DENY: a namespace the file does not list (same namespace ID, another tenant) answers nothing through the Arc
+    let other = NamespaceScope {
+        tenant: TenantId::from_bytes([0x12; 16]).unwrap(),
+        namespace: s.namespace,
+    };
+    assert!(!arc.is_assigned(&lb, &other));
+    assert_eq!(arc.principal_mirror(&other, &p), None);
+    assert_eq!(arc.tenant_mirror(&other), None);
+    assert_eq!(arc.namespace_owner(&other), None);
+    assert_eq!(arc.namespace_authority(&other), None);
+    assert!(arc.open(other, cid, &sealed).is_err());
+    // DENY: an unknown endpoint generation, ring key and node
+    assert_eq!(
+        arc.namespace_of(&e, EndpointGeneration::new(6).unwrap()),
+        None
+    );
+    assert!(arc.key(2).is_none());
+    assert_eq!(arc.instance_of(&holder_node(0x5B)), None);
 }

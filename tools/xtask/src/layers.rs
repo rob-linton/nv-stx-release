@@ -1,6 +1,6 @@
 //! `cargo xtask check-layers` (SEAM-01 §3.3, §3.5, §3.6, §3.21; INV-WS-07, -08, -09, -17, -18, -19, -33, -40, -41).
 
-use crate::util::{Findings, read, strip_rust_noncode, walk};
+use crate::util::{Findings, map_rust_whitespace, read, strip_rust_noncode, walk};
 use crate::workspace::{DepKind, Pkg, Workspace};
 use anyhow::{Context, Result, bail};
 use regex::Regex;
@@ -136,16 +136,77 @@ pub struct Layers {
     /// Forbidden edges.
     #[serde(default)]
     pub forbidden: Vec<Forbidden>,
+    /// The SEAM-02 ID-kind registry the mint call-site scans resolve names through (SEAM-01 0.53); not in
+    /// layers.toml. Empty until [`Layers::load`] (or a test) fills it, and an empty registry resolves no name.
+    #[serde(skip)]
+    pub kinds: KindNames,
+}
+
+/// The SEAM-02 §3.2 ID-kind registry as the mint call-site scans read it (SEAM-01 0.53, which retires the
+/// `[mint.kind-codes]` excerpt): every Rust alias (`CommitId`) and kind marker (`CommitKind`) → (code, active). A
+/// retired kind keeps its row and emits no type (SEAM-02 INV-DM-40), so its names never resolve to a drawable kind.
+#[derive(Debug, Clone, Default)]
+pub struct KindNames {
+    aliases: BTreeMap<String, (u16, bool)>,
+    markers: BTreeMap<String, (u16, bool)>,
+}
+
+impl KindNames {
+    /// Reads `schemas/records/dm/id-kinds.v1.json` text. A parse failure, a `dm-registry` validation finding or an
+    /// empty registry is an error, so a broken registry fails closed instead of resolving nothing quietly.
+    pub fn from_registry_json(text: &str) -> Result<KindNames> {
+        let r: crate::dm_registry::Registry =
+            serde_json::from_str(text).context("parsing the DM ID-kind registry")?;
+        let e = crate::dm_registry::validate(&r);
+        if !e.is_empty() {
+            bail!("the DM ID-kind registry is invalid: {}", e.join("; "));
+        }
+        let mut k = KindNames::default();
+        for kind in &r.kinds {
+            let Some(code) = parse_code(&kind.code).and_then(|c| u16::try_from(c).ok()) else {
+                bail!("the DM ID-kind registry has a bad code {}", kind.code);
+            };
+            let active = kind.state == "active";
+            k.aliases.insert(kind.name.clone(), (code, active));
+            k.markers
+                .insert(crate::dm_registry::kind_marker(&kind.name), (code, active));
+        }
+        if k.aliases.is_empty() {
+            bail!("the DM ID-kind registry has no kinds");
+        }
+        Ok(k)
+    }
+    /// `(code, active)` of a registry alias (`CommitId`).
+    pub fn alias(&self, name: &str) -> Option<(u16, bool)> {
+        self.aliases.get(name).copied()
+    }
+    /// `(code, active)` of a registry kind marker (`CommitKind`).
+    pub fn marker(&self, name: &str) -> Option<(u16, bool)> {
+        self.markers.get(name).copied()
+    }
+    /// Whether `name` is `TypedId`, a registry alias or a registry kind marker: a name through which
+    /// `TypedId::generate` can be reached.
+    fn reaches_generate(&self, name: &str) -> bool {
+        name == "TypedId" || self.aliases.contains_key(name) || self.markers.contains_key(name)
+    }
+    /// Whether nothing is loaded.
+    pub fn is_empty(&self) -> bool {
+        self.aliases.is_empty()
+    }
 }
 
 impl Layers {
-    /// Parses layers.toml text.
+    /// Parses layers.toml text (the DM registry is not read; see [`Layers::load`]).
     pub fn parse(text: &str) -> Result<Layers> {
         toml::from_str(text).context("parsing layers.toml")
     }
-    /// Loads `schemas/workspace/layers.toml`.
+    /// Loads `schemas/workspace/layers.toml` and the SEAM-02 ID-kind registry the mint scans resolve names through
+    /// (SEAM-01 0.53). A missing or invalid registry is an error (fail closed).
     pub fn load(root: &Path) -> Result<Layers> {
-        Layers::parse(&read(&root.join("schemas/workspace/layers.toml"))?)
+        let mut l = Layers::parse(&read(&root.join("schemas/workspace/layers.toml"))?)?;
+        l.kinds = KindNames::from_registry_json(&read(&root.join(crate::dm_registry::SOURCE))?)
+            .context("check-layers resolves ID kinds through the DM registry (fail closed)")?;
+        Ok(l)
     }
     /// Layer of a package.
     pub fn layer_of(&self, name: &str) -> Option<&str> {
@@ -183,17 +244,48 @@ impl Layers {
     pub(crate) fn dev_only_grants(&self) -> BTreeMap<String, Vec<String>> {
         sub_list_table(self.mint.get("dev-only"))
     }
-    fn kind_codes(&self) -> BTreeMap<String, String> {
-        self.mint
-            .get("kind-codes")
-            .and_then(|t| t.as_table())
-            .map(|t| {
-                t.iter()
-                    .filter_map(|(k, v)| Some((k.clone(), v.as_str()?.to_owned())))
-                    .collect()
-            })
-            .unwrap_or_default()
+    /// `[mint.kernel-kinds]` (SEAM-01 0.53): kernel-linked package → the kernel-issued kinds it may draw through
+    /// `nv-stx-kernel::ids::mint` (`"*"`: every kind, marker `Storage`).
+    pub fn kernel_kinds(&self) -> BTreeMap<String, Vec<String>> {
+        sub_list_table(self.mint.get("kernel-kinds"))
     }
+}
+
+/// The issuer marker of a `[mint.kernel-kinds]` row (SEAM-01 0.53): `Storage` for a `"*"` row, else the package name
+/// after `nv-stx-`, each `-`-separated part capitalised (`nv-stx-lb` → `Lb`).
+pub fn kernel_marker(pkg: &str, row: &[String]) -> String {
+    if row.iter().any(|c| c == "*") {
+        return "Storage".to_owned();
+    }
+    pkg.strip_prefix("nv-stx-")
+        .unwrap_or(pkg)
+        .split('-')
+        .map(|part| {
+            let mut c = part.chars();
+            c.next()
+                .map(|f| f.to_ascii_uppercase().to_string() + c.as_str())
+                .unwrap_or_default()
+        })
+        .collect()
+}
+
+/// The kernel, the only package that mints through `TypedId::generate` itself, and `nv-stx-types`, which declares it.
+const KERNEL: &str = "nv-stx-kernel";
+const TYPES: &str = "nv-stx-types";
+/// The kernel's one minting module: the only kernel product file that may reach `TypedId::generate` (SEAM-01 0.53).
+const KERNEL_IDS: &str = "src/ids.rs";
+
+/// Bin targets scanned as their own package (SEAM-01 0.53): `nv-stx-helper` is a bin of the agent package, holds no
+/// mint grant and draws no ID, so its files (`src/bin/` of the agent; the agent's own bin is `src/main.rs`) are read
+/// as a package with no `[mint.kinds]` or `[mint.kernel-kinds]` row. (package, path prefix, scanned as)
+const BIN_PACKAGES: &[(&str, &str, &str)] = &[("nv-stx-agent", "src/bin/", "nv-stx-helper")];
+
+/// The package a file of `pkg` (`rel`: its path relative to the package directory) is scanned as.
+fn scanned_as<'a>(pkg: &'a str, rel: &str) -> &'a str {
+    BIN_PACKAGES
+        .iter()
+        .find(|(p, prefix, _)| *p == pkg && rel.starts_with(*prefix))
+        .map_or(pkg, |(_, _, as_pkg)| *as_pkg)
 }
 
 fn sub_list_table(v: Option<&toml::Value>) -> BTreeMap<String, Vec<String>> {
@@ -398,6 +490,8 @@ pub fn check(ws: &Workspace, layers: &Layers) -> Findings {
     // 5. mint features, dev-only sealed features and kernel features
     f.extend(check_feature_grants(ws, layers));
     f.extend(check_dev_only_features(ws, layers));
+    // 5b. the kernel-issuer table and the DM registry it resolves through (SEAM-01 0.53)
+    f.extend(check_kernel_kinds_table(layers));
     // 6. source-level rules
     for p in ws.pkgs.values() {
         let srcs = rust_sources(&p.dir.join("src"));
@@ -420,6 +514,51 @@ pub fn check(ws: &Workspace, layers: &Layers) -> Findings {
                 files.push((rel, text));
             }
         }
+        // SEAM-01 INV-WS-40: "every target" of §3.5 (0.53, /check-security LOW-1 on #614): a target whose root `cargo
+        // metadata` places outside those four directories (`[[example]] path = "probe/t1.rs"`, a build script, an example
+        // borrowed from another tree) is read too, with the files its `mod x;` declarations reach; `extra_dev` holds
+        // whether each such file belongs to a test, bench or example target
+        let mut extra_dev: BTreeMap<String, bool> = BTreeMap::new();
+        let walked: BTreeSet<std::path::PathBuf> = files
+            .iter()
+            .filter_map(|(rel, _)| std::fs::canonicalize(p.dir.join(rel)).ok())
+            .collect();
+        for t in &p.targets {
+            let dev = t
+                .kind
+                .iter()
+                .any(|k| matches!(k.as_str(), "test" | "bench" | "example"));
+            for (path, text) in target_module_files(&t.src_path) {
+                if walked.contains(&path) {
+                    continue;
+                }
+                let shown = path.to_string_lossy().into_owned();
+                let rel = path
+                    .strip_prefix(std::fs::canonicalize(&p.dir).unwrap_or_else(|_| p.dir.clone()))
+                    .map(|r| r.to_string_lossy().into_owned())
+                    .unwrap_or_else(|_| shown.clone());
+                if let Some(d) = extra_dev.get_mut(&rel) {
+                    // reached from two targets: product wins (fail closed)
+                    *d = false;
+                    continue;
+                }
+                // SEAM-01 INV-WS-40: outside the walked directories a pasted `mod $n;` loads a file no walk reads
+                // (/check-your-work on #614)
+                if pasted_mod_decl(&text) {
+                    f.err(format!(
+                        "INV-WS-40: {shown}: a `mod` whose name a macro pastes (`mod $n;`) in a target tree outside src/, tests/, benches/ and examples/; check-layers cannot resolve the file it loads (fail closed)"
+                    ));
+                }
+                for e in kernel_only_constructor_violations(&p.name, &text) {
+                    f.err(format!("INV-WS-40: {shown}: {e}"));
+                }
+                for e in buffer_seal_violations(&p.name, &rel, &text) {
+                    f.err(format!("INV-WS-40: {shown}: {e}"));
+                }
+                extra_dev.insert(rel.clone(), dev);
+                files.push((rel, text));
+            }
+        }
         // SEAM-02 INV-DM-32: the source half of the MintToken seal (SEAM-01 0.46, CT-WS-62)
         for (rel, text) in &files {
             for e in mint_seal_violations(&p.name, rel, text) {
@@ -429,9 +568,8 @@ pub fn check(ws: &Workspace, layers: &Layers) -> Findings {
         // SEAM-01 INV-WS-40: [mint.dev-only] constructors only in the owner and in its grantees' dev-only code (0.39)
         let test_only = test_only_src_files(&files);
         for (rel, text) in &files {
-            for e in
-                dev_only_constructor_violations(&p.name, rel, text, test_only.contains(rel), layers)
-            {
+            let test_file = test_only.contains(rel) || extra_dev.get(rel) == Some(&true);
+            for e in dev_only_constructor_violations(&p.name, rel, text, test_file, layers) {
                 f.err(format!("INV-WS-40: {}: {rel}: {e}", p.name));
             }
         }
@@ -444,14 +582,31 @@ pub fn check(ws: &Workspace, layers: &Layers) -> Findings {
         let scanned: BTreeMap<std::path::PathBuf, bool> = files
             .iter()
             .filter_map(|(rel, _)| {
-                let dev = !rel.starts_with("src/");
+                let dev = extra_dev
+                    .get(rel)
+                    .copied()
+                    .unwrap_or_else(|| !rel.starts_with("src/"));
                 std::fs::canonicalize(p.dir.join(rel))
                     .ok()
                     .map(|c| (c, dev))
             })
             .collect();
+        let pkg_root = std::fs::canonicalize(&p.dir).unwrap_or_else(|_| p.dir.clone());
         for (rel, text) in &files {
-            let test = !rel.starts_with("src/") || test_only.contains(rel);
+            let test = extra_dev
+                .get(rel)
+                .copied()
+                .unwrap_or_else(|| !rel.starts_with("src/"))
+                || test_only.contains(rel);
+            // SEAM-01 INV-WS-40: mint-ids is unified into every crate of a graph holding the kernel, so the
+            // TypedId::generate routes and the nv-stx-kernel::ids::mint sites are read in every package and target
+            // (0.53, G7)
+            for e in mint_scan(&p.name, rel, text, test, layers) {
+                f.err(format!(
+                    "INV-WS-40: {}: {rel}: {e}",
+                    scanned_as(&p.name, rel)
+                ));
+            }
             let (reached, errs) = follow_includes(&p.dir, &p.dir.join(rel), text, !test);
             for e in errs {
                 f.err(format!("INV-WS-40: {}: {rel}: {e}", p.name));
@@ -473,6 +628,31 @@ pub fn check(ws: &Workspace, layers: &Layers) -> Findings {
                     for e in buffer_seal_violations(&p.name, rel, ttext) {
                         f.err(format!("INV-WS-40: {shown} (included from {rel}): {e}"));
                     }
+                    // SEAM-01 INV-WS-40: an included file is read under its includer's package and kind (0.53, G5)
+                    for e in mint_scan(&p.name, rel, ttext, test, layers) {
+                        f.err(format!(
+                            "INV-WS-40: {}: {shown} (included from {rel}): {e}",
+                            scanned_as(&p.name, rel)
+                        ));
+                    }
+                } else {
+                    // a walked file read on its own under another identity or kind (nv-stx7 L3 on #614): `#[path]` from
+                    // the helper's `src/bin/` into an agent `src/` file compiles it as nv-stx-helper, and from product
+                    // code into a `tests/` file compiles it as product; read it again under the includer's
+                    let target_rel = target
+                        .strip_prefix(&pkg_root)
+                        .map(|r| r.to_string_lossy().into_owned())
+                        .unwrap_or_default();
+                    let other_identity =
+                        scanned_as(&p.name, rel) != scanned_as(&p.name, &target_rel);
+                    if other_identity || (own == Some(&true) && !test) {
+                        for e in mint_scan(&p.name, rel, ttext, test, layers) {
+                            f.err(format!(
+                                "INV-WS-40: {}: {shown} (included from {rel}): {e}",
+                                scanned_as(&p.name, rel)
+                            ));
+                        }
+                    }
                 }
                 // a dev-only file pulled into product code is compiled as product, so it is read again under the
                 // product rules (`#[path = "../tests/x.rs"]` from src/ must not carry a sealed constructor in)
@@ -484,13 +664,6 @@ pub fn check(ws: &Workspace, layers: &Layers) -> Findings {
                         "INV-WS-40: {}: {shown} (included from {rel}): {e}",
                         p.name
                     ));
-                }
-            }
-        }
-        if layers.mint_kinds().contains_key(&p.name) {
-            for (path, text) in &srcs {
-                for e in mint_call_violations(&p.name, text, layers) {
-                    f.err(format!("INV-WS-40: {}: {e}", path));
                 }
             }
         }
@@ -582,14 +755,16 @@ pub fn include_sites(raw: &str) -> Vec<IncludeSite> {
 /// The byte spans of `code` (already stripped) inside an inline module block, as (opening brace, closing brace). An
 /// unbalanced block runs to the end of the text (fail closed).
 fn inline_mod_spans(code: &str) -> Vec<(usize, usize)> {
-    inline_mods(code)
+    inline_mod_spans_named(code)
         .into_iter()
         .map(|(s, e, _)| (s, e))
         .collect()
 }
 
-/// [`inline_mod_spans`] with each inline module's name, as (opening brace, closing brace, name).
-fn inline_mods(code: &str) -> Vec<(usize, usize, String)> {
+/// [`inline_mod_spans`] with each inline module's name, which a `mod x;` inside it joins into its directory
+/// (SEAM-01 0.53, /check-security MED-2 x7 on #614), as (opening brace, closing brace, name). [`follow_sources`]'s
+/// module resolution (SEAM-01 INV-WS-62, 0.51) reads it too.
+fn inline_mod_spans_named(code: &str) -> Vec<(usize, usize, String)> {
     let Ok(re) = Regex::new(r"\bmod\s+(\w+)\s*\{") else {
         return Vec::new();
     };
@@ -618,6 +793,66 @@ fn inline_mods(code: &str) -> Vec<(usize, usize, String)> {
         .collect()
 }
 
+/// The out-of-line `mod x;` children of `file` (text `text`) as (path, whether the child owns its directory), the
+/// way rustc resolves them (SEAM-01 0.53, /check-security MED-2 x6p and x7 on #614). `owns_dir` is true for a
+/// target root, a `mod.rs`, a `#[path]` target and an `include!`d file (rustc treats the last two as mod-rs files:
+/// `rustc_expand` `mod_file_path`, `rustc_builtin_macros` `expand_include`): their children sit beside them;
+/// otherwise under `<stem>/`. Each enclosing inline module adds its name to the directory. The child is `x.rs`
+/// when that file exists, else `x/mod.rs` (which owns its directory); the caller skips a child with no file. A
+/// declaration carrying a plain `#[path = …]` attribute is [`include_sites`]'s; one under `cfg_attr(…, path = …)`
+/// is read both ways, since its predicate picks the file (/check-your-work on #614: a lint name holding `path`,
+/// `#[allow(clippy::path_buf_push_overwrite)] mod b;`, and a false `cfg_attr` pointing at a decoy hid `b.rs`).
+fn module_children(file: &Path, text: &str, owns_dir: bool) -> Vec<(std::path::PathBuf, bool)> {
+    let (Ok(re), Ok(path_attr)) = (
+        Regex::new(
+            r"((?:#\s*\[[^\]]*\]\s*)*)(?:pub(?:\s*\([^)]*\))?\s+)?\bmod\s+([A-Za-z_][A-Za-z0-9_]*)\s*;",
+        ),
+        Regex::new(r"#\s*\[\s*path\s*="),
+    ) else {
+        return Vec::new();
+    };
+    let parent = file.parent().unwrap_or(Path::new("")).to_path_buf();
+    let base = if owns_dir {
+        parent
+    } else {
+        parent.join(file.file_stem().unwrap_or_default())
+    };
+    let code = scan_code(text);
+    let inline = inline_mod_spans_named(&code);
+    let mut out = Vec::new();
+    for c in re.captures_iter(&code) {
+        if c.get(1).is_some_and(|a| path_attr.is_match(a.as_str())) {
+            continue;
+        }
+        let Some(m) = c.get(2) else {
+            continue;
+        };
+        let mut enclosing: Vec<&(usize, usize, String)> = inline
+            .iter()
+            .filter(|(s, e, _)| *s < m.start() && m.start() < *e)
+            .collect();
+        enclosing.sort_by_key(|(s, _, _)| *s);
+        let mut dir = base.clone();
+        for (_, _, n) in enclosing {
+            dir.push(n);
+        }
+        let flat = dir.join(format!("{}.rs", m.as_str()));
+        if flat.is_file() {
+            out.push((flat, false));
+        } else {
+            out.push((dir.join(m.as_str()).join("mod.rs"), true));
+        }
+    }
+    out
+}
+
+/// Whether `text` declares an out-of-line module whose name a macro pastes (`mod $n;`): rustc loads the file the
+/// expansion names, which [`module_children`] cannot resolve, so outside the walked directories it is refused (fail
+/// closed; /check-your-work on #614).
+fn pasted_mod_decl(text: &str) -> bool {
+    Regex::new(r"\bmod\s+\$").is_ok_and(|re| re.is_match(&scan_code(text)))
+}
+
 fn literal_at(raw: &str, at: usize, what: &'static str) -> IncludeSite {
     let lit = raw
         .get(at..)
@@ -635,24 +870,128 @@ fn literal_at(raw: &str, at: usize, what: &'static str) -> IncludeSite {
 }
 
 /// Follows the `include!`/`#[path]` targets of `file` (text `raw`) recursively and returns every reached file as
-/// (canonical path, text), with the refusals: a computed site, a missing or unreadable target, and, when `product`,
-/// a target outside `pkg_dir`. A reached file inherits `product` from the file that includes it (SEAM-01 0.43, INV-WS-40).
+/// (canonical path, text), with the refusals: a computed site, a renamed `include` macro, a `#[path]` in an inline
+/// module, a missing or unreadable target, and, when `product`, a target outside `pkg_dir`. A reached file inherits
+/// `product` from the file that includes it (SEAM-01 0.43, INV-WS-40). Every reached file's out-of-line `mod x;`
+/// children ([`module_children`]) are reached too, recursively, under the same checks (0.53).
 pub fn follow_includes(
     pkg_dir: &Path,
     file: &Path,
     raw: &str,
     product: bool,
 ) -> (Vec<(std::path::PathBuf, String)>, Vec<String>) {
-    let opts = Follow {
-        modules: None,
-        strict: false,
-        walked: None,
-    };
-    let (reached, errs) = follow_sources(pkg_dir, file, raw, product, opts);
-    (
-        reached.into_iter().map(|r| (r.path, r.text)).collect(),
-        errs,
-    )
+    let mut reached = Vec::new();
+    let mut errs = Vec::new();
+    let root = std::fs::canonicalize(pkg_dir).unwrap_or_else(|_| pkg_dir.to_path_buf());
+    let mut seen = BTreeSet::new();
+    // (file, text, how its `mod x;` children resolve: None for the walked file itself, whose children the main
+    // walk and `target_module_files` read; Some((resolution path, owns its directory)) for a reached file)
+    type Entry = (
+        std::path::PathBuf,
+        String,
+        Option<(std::path::PathBuf, bool)>,
+    );
+    let mut stack: Vec<Entry> = vec![(file.to_path_buf(), raw.to_owned(), None)];
+    while let Some((from, text, children)) = stack.pop() {
+        // SEAM-01 INV-WS-40: a file reached through `#[path]`, `include!` or one of their `mod x;` children has its
+        // own `mod x;` children compiled too, recursively (0.53, /check-security MED-2 x6p on #614)
+        if let Some((at, owns_dir)) = &children {
+            if pasted_mod_decl(&text) {
+                errs.push(format!(
+                    "a `mod` whose name a macro pastes (`mod $n;`) in {}, reached through include!/#[path]; check-layers cannot resolve the file it loads (fail closed)",
+                    from.display()
+                ));
+            }
+            for (child, child_owns) in module_children(at, &text, *owns_dir) {
+                // a declared child with no file: cfg-stripped, or a rustc error; not a route
+                let Ok(canon) = std::fs::canonicalize(&child) else {
+                    continue;
+                };
+                if product && !canon.starts_with(&root) {
+                    errs.push(format!(
+                        "`mod` child {} of {} in product code reaches outside the package",
+                        child.display(),
+                        from.display()
+                    ));
+                    continue;
+                }
+                if !seen.insert(canon.clone()) {
+                    continue;
+                }
+                match read(&canon) {
+                    Ok(t) => {
+                        reached.push((canon.clone(), t.clone()));
+                        stack.push((canon, t, Some((child, child_owns))));
+                    }
+                    Err(_) => errs.push(format!(
+                        "`mod` child {} of {} is not readable (fail closed)",
+                        child.display(),
+                        from.display()
+                    )),
+                }
+            }
+        }
+        let dir = from.parent().unwrap_or(Path::new(""));
+        for site in include_sites(&text) {
+            let (what, lit) = match site {
+                IncludeSite::Computed(w) => {
+                    errs.push(format!(
+                        "a computed {w} in {}; check-layers cannot follow it, so the sealed-constructor scans cannot read its code",
+                        from.display()
+                    ));
+                    continue;
+                }
+                // SEAM-01 INV-WS-40: both forms escape the follow (0.43, #509 F1, F2). Refused in every kind of code
+                // since 0.53: `mint_scan` and the kernel-only scan read dev code too (/check-security MED-2 x5a/x5b
+                // on #614)
+                IncludeSite::Aliased => {
+                    errs.push(format!(
+                        "a renamed include macro (`use … include as …`) in {}; check-layers finds include sites by name, so it cannot follow the alias",
+                        from.display()
+                    ));
+                    continue;
+                }
+                IncludeSite::InlinePath => {
+                    errs.push(format!(
+                        "a #[path] inside an inline module in {}; rustc resolves it below the inline module's directory, which check-layers does not model (fail closed)",
+                        from.display()
+                    ));
+                    continue;
+                }
+                IncludeSite::Literal(w, l) => (w, l),
+            };
+            let Ok(target) = std::fs::canonicalize(dir.join(&lit)) else {
+                errs.push(format!(
+                    "{what} \"{lit}\" in {} names no readable file (fail closed)",
+                    from.display()
+                ));
+                continue;
+            };
+            if product && !target.starts_with(&root) {
+                errs.push(format!(
+                    "{what} \"{lit}\" in product code {} reaches outside the package",
+                    from.display()
+                ));
+                continue;
+            }
+            if !seen.insert(target.clone()) {
+                continue;
+            }
+            match read(&target) {
+                Ok(t) => {
+                    reached.push((target.clone(), t.clone()));
+                    // a `#[path]` target and an `include!`d file both resolve their children beside themselves
+                    let at = dir.join(&lit);
+                    stack.push((target, t, Some((at, true))));
+                }
+                Err(_) => errs.push(format!(
+                    "{what} \"{lit}\" in {} names no readable file (fail closed)",
+                    from.display()
+                )),
+            }
+        }
+    }
+    (reached, errs)
 }
 
 /// Where the out-of-line `mod x;` declarations of a file resolve (the Rust Reference, "Module source filenames").
@@ -731,7 +1070,7 @@ fn mod_decls(code: &str) -> Vec<(Vec<String>, String, bool, Option<bool>)> {
     ) else {
         return Vec::new();
     };
-    let inline = inline_mods(code);
+    let inline = inline_mod_spans_named(code);
     let test_spans = cfg_test_item_spans(code);
     let mut out = Vec::new();
     for c in decl.captures_iter(code) {
@@ -982,6 +1321,33 @@ pub fn follow_sources(
         }
     }
     (reached, errs)
+}
+
+/// The files of the target rooted at `root`, as (canonical path, text): the root and every file its out-of-line
+/// `mod x;` declarations reach (`x.rs` or `x/mod.rs` beside a root or `mod.rs`, under `stem/` beside any other file,
+/// below each enclosing inline module's name: [`module_children`]), recursively (SEAM-01 0.53, /check-security LOW-1
+/// and MED-2 x7 on #614). A `#[path]` declaration is [`follow_includes`]'s; a
+/// declared module with no file fails rustc, so it is not a route.
+pub fn target_module_files(root: &Path) -> Vec<(std::path::PathBuf, String)> {
+    let mut out = Vec::new();
+    let mut seen = BTreeSet::new();
+    // (file, whether its children sit beside it: a target root or a `mod.rs`)
+    let mut stack = vec![(root.to_path_buf(), true)];
+    while let Some((file, owns_dir)) = stack.pop() {
+        let Ok(canon) = std::fs::canonicalize(&file) else {
+            continue;
+        };
+        if !seen.insert(canon.clone()) {
+            continue;
+        }
+        let Ok(text) = read(&canon) else {
+            continue;
+        };
+        // resolved from the declared path, as rustc does; inline-module nesting joins the directory (MED-2 x7)
+        stack.extend(module_children(&file, &text, owns_dir));
+        out.push((canon, text));
+    }
+    out
 }
 
 /// Reads every `.rs` file under `dir` as (path, text).
@@ -1396,33 +1762,1141 @@ fn in_ranges(code: u32, ranges: &[String]) -> bool {
     })
 }
 
-/// `TypedId::generate` call sites of a non-kernel minter must name a kind its `[mint.kinds]` entry grants, and it
-/// may never construct `ResolvedVersion`/`ObjectVersionIdentity`/`CapabilityBinding` (CT-WS-23).
-pub fn mint_call_violations(pkg: &str, src: &str, layers: &Layers) -> Vec<String> {
-    let mut v = Vec::new();
-    let code = strip_rust_noncode(src);
-    let ranges = layers.mint_kinds().get(pkg).cloned().unwrap_or_default();
-    let codes = layers.kind_codes();
-    let patterns = [
-        r"\b([A-Z][A-Za-z0-9]*Id)\s*::\s*generate\b",
-        r"\bgenerate\s*::\s*<\s*([A-Z][A-Za-z0-9]*Id)\s*>",
-        r"\bTypedId\s*::\s*<\s*([A-Z][A-Za-z0-9]*Id)\s*>\s*::\s*generate\b",
-    ];
-    for pat in patterns {
-        let Ok(re) = Regex::new(pat) else { continue };
-        for c in re.captures_iter(&code) {
-            let name = &c[1];
-            match codes.get(name).and_then(|s| parse_code(s)) {
-                None => v.push(format!(
-                    "{pkg} generates {name}, which has no [mint.kind-codes] entry"
-                )),
-                Some(k) if !in_ranges(k, &ranges) => {
-                    v.push(format!(
-                        "{pkg} generates {name} (0x{k:04X}), outside its [mint.kinds] {ranges:?}"
+/// Whether `code` renames `name` in a `use` (`Name as X`, also grouped) or a type alias (`type X = …Name…`), the two
+/// ways a name scan loses a type. Unlike [`renames`], `as` outside a `use` (a qualified path `<Name as Tr>`, a cast)
+/// is not a rename (SEAM-01 0.53).
+fn renames_by_use_or_type(code: &str, name: &str) -> bool {
+    let in_use =
+        Regex::new(&format!(r"\buse\b[^;]*\b{name}\s+as\b")).is_ok_and(|re| re.is_match(code));
+    let alias = Regex::new(&format!(
+        r"\btype\s+[A-Za-z_][A-Za-z0-9_]*\s*(?:<[^>]*>)?\s*=\s*[A-Za-z0-9_:]*\b{name}\b"
+    ))
+    .is_ok_and(|re| re.is_match(code));
+    in_use || alias
+}
+
+/// One route to `TypedId::generate` found in scanned code (SEAM-01 0.53, G1-G8).
+#[derive(Debug, Clone, PartialEq, Eq)]
+enum GenRoute {
+    /// `Alias::generate(` with a registry alias (`RequestId::generate(`): one of the two spellings a listed package
+    /// may use, for a kind in its row.
+    Alias(String),
+    /// `TypedId::<Marker>::generate(` with a registry kind marker: the other allowed spelling.
+    Turbofish(String),
+    /// Any other route, with what it is: refused in every package.
+    Refused(String),
+}
+
+fn skip_ws(b: &[u8], mut i: usize) -> usize {
+    while i < b.len() && b[i].is_ascii_whitespace() {
+        i += 1;
+    }
+    i
+}
+
+fn skip_ws_back(b: &[u8], mut i: usize) -> usize {
+    while i > 0 && b[i - 1].is_ascii_whitespace() {
+        i -= 1;
+    }
+    i
+}
+
+fn is_ident_byte(c: u8) -> bool {
+    c.is_ascii_alphanumeric() || c == b'_'
+}
+
+/// `s` after its leading outer attributes (`#[…]`, brackets balanced) and blanks; `None` when an attribute does not
+/// close (SEAM-01 0.53, /check-security MED-1b on #614: `#[cfg(all())] Agent` names `Agent`).
+fn strip_leading_attrs(s: &str) -> Option<&str> {
+    let mut rest = s.trim_start();
+    while let Some(after_hash) = rest.strip_prefix('#') {
+        let after_hash = after_hash.trim_start();
+        if !after_hash.starts_with('[') {
+            return None;
+        }
+        let mut depth = 0usize;
+        let mut end = None;
+        for (k, c) in after_hash.char_indices() {
+            match c {
+                '[' => depth += 1,
+                ']' => {
+                    depth = depth.checked_sub(1)?;
+                    if depth == 0 {
+                        end = Some(k + 1);
+                        break;
+                    }
+                }
+                _ => {}
+            }
+        }
+        rest = after_hash.get(end?..)?.trim_start();
+    }
+    Some(rest)
+}
+
+/// `code[open]` is `<`: the top-level comma-separated arguments up to the matching `>` (an `->` is not a closer), and
+/// the offset just after it. A trailing comma (`::<\n    Lb,\n    Kind,\n>`, which rustfmt writes when it breaks a long
+/// list) adds no empty argument.
+///
+/// Brackets are tracked (SEAM-01 0.53, /check-security MED-1a on #614): inside `(…)`, `[…]` or a `{…}` const block,
+/// `<`, `>`, `,` and `;` belong to the bracket, so `X: Into<[u8; 1]>`, `C<{ 1 }>` and `F: Fn(A, B)` are one argument
+/// each and the arguments after them are still read. A `{` opens a const block only where an argument starts (after
+/// `<`, `,` or `=`) or inside another bracket; anywhere else it is a body, and so is a `;` or an unmatched closer at
+/// bracket depth 0: `None` (not a generic argument list).
+fn angle_args(code: &str, open: usize) -> Option<(Vec<String>, usize)> {
+    let b = code.as_bytes();
+    let mut depth = 0usize;
+    let mut start = open + 1;
+    let mut args = Vec::new();
+    let mut brackets: Vec<u8> = Vec::new();
+    for (k, &c) in b.iter().enumerate().skip(open) {
+        if !brackets.is_empty() {
+            match c {
+                b'(' | b'[' | b'{' => brackets.push(c),
+                b')' | b']' | b'}' => {
+                    let want = match c {
+                        b')' => b'(',
+                        b']' => b'[',
+                        _ => b'{',
+                    };
+                    if brackets.pop() != Some(want) {
+                        return None;
+                    }
+                }
+                _ => {}
+            }
+            continue;
+        }
+        match c {
+            b'(' | b'[' if depth > 0 => brackets.push(c),
+            b'{' if depth > 0
+                && matches!(
+                    b.get(skip_ws_back(b, k).wrapping_sub(1)),
+                    Some(b'<' | b',' | b'=')
+                ) =>
+            {
+                brackets.push(c)
+            }
+            b'<' => depth += 1,
+            b'>' if k > 0 && b[k - 1] == b'-' => {}
+            b'>' => {
+                depth = depth.saturating_sub(1);
+                if depth == 0 {
+                    let last = code.get(start..k)?.trim().to_owned();
+                    if !(last.is_empty() && !args.is_empty()) {
+                        args.push(last);
+                    }
+                    return Some((args, k + 1));
+                }
+            }
+            b',' if depth == 1 => {
+                args.push(code.get(start..k)?.trim().to_owned());
+                start = k + 1;
+            }
+            b';' | b'{' | b'}' => return None,
+            // an unmatched closer: not a generic argument list
+            b')' | b']' if depth > 0 => return None,
+            _ => {}
+        }
+    }
+    None
+}
+
+/// The turbofish `::<…>` starting at `code[at..]` (after optional whitespace), as its arguments.
+fn turbofish_at(code: &str, at: usize) -> Option<Vec<String>> {
+    let b = code.as_bytes();
+    let i = skip_ws(b, at);
+    if !code.get(i..)?.starts_with("::") {
+        return None;
+    }
+    let j = skip_ws(b, i + 2);
+    if b.get(j) != Some(&b'<') {
+        return None;
+    }
+    angle_args(code, j).map(|(a, _)| a)
+}
+
+/// The last segment of a plain type path (`nv_stx_kernel::ids::Lb` → `Lb`, also with a leading `::`); `None` for
+/// anything else (generic arguments, a reference, a macro metavariable). `_` comes back as `_`.
+fn last_segment(t: &str) -> Option<&str> {
+    let re = Regex::new(r"^(?:::\s*)?(?:[A-Za-z_][A-Za-z0-9_]*\s*::\s*)*([A-Za-z_][A-Za-z0-9_]*)$")
+        .ok()?;
+    re.captures(t.trim())
+        .and_then(|c| c.get(1))
+        .map(|m| m.as_str())
+}
+
+/// The identifier that ends just before `end` (after skipping whitespace back), with its start offset.
+fn ident_before(code: &str, end: usize) -> Option<(&str, usize)> {
+    let b = code.as_bytes();
+    let e = skip_ws_back(b, end);
+    let mut s = e;
+    while s > 0 && is_ident_byte(b[s - 1]) {
+        s -= 1;
+    }
+    if s < e {
+        code.get(s..e).map(|id| (id, s))
+    } else {
+        None
+    }
+}
+
+/// The span (opening brace, closing brace) of the `{ … }` block opening at `open`. An unbalanced block runs to the end
+/// of the text (fail closed).
+fn brace_span(b: &[u8], open: usize) -> (usize, usize) {
+    let mut depth = 0usize;
+    for (k, &ch) in b.iter().enumerate().skip(open) {
+        match ch {
+            b'{' => depth += 1,
+            b'}' => {
+                depth = depth.saturating_sub(1);
+                if depth == 0 {
+                    return (open, k);
+                }
+            }
+            _ => {}
+        }
+    }
+    (open, b.len())
+}
+
+/// The spans of every `impl … for $t { … }` (also `for path::$t`): a trait implemented for a type a macro
+/// invocation chooses, so `Self::` inside names a type the scans cannot see (`impl Tr for $t { … Self::generate(e) … }`
+/// with `$t` = `CommitId`; SEAM-01 0.53, /check-security MED-1). An inherent `impl $t { … }` is not one: rustc accepts
+/// an inherent impl only for a type of the defining crate, never for a DM registry type.
+fn pasted_impl_spans(code: &str) -> Vec<(usize, usize)> {
+    let Ok(re) = Regex::new(
+        // `for (T)` and `for(T)` name `T` too (0.53, /check-security LOW-1 on #614)
+        r"\bimpl\b[^{;]*\bfor\b\s*(?:\(\s*)*(?:::\s*)?(?:[A-Za-z_][A-Za-z0-9_]*\s*::\s*)*\$[^{;]*\{",
+    ) else {
+        return Vec::new();
+    };
+    re.find_iter(code)
+        .map(|m| brace_span(code.as_bytes(), m.end() - 1))
+        .collect()
+}
+
+/// The byte spans (opening brace, closing brace) of every `impl … for T { … }` whose `T` reaches `TypedId::generate`
+/// (`TypedId` or a registry name), or is a macro metavariable ([`pasted_impl_spans`]): inside, `Self::generate` names
+/// that function without naming the type.
+fn generate_impl_spans(code: &str, kinds: &KindNames) -> Vec<(usize, usize)> {
+    let Ok(re) = Regex::new(
+        r"\bimpl\b[^{;]*\bfor\b\s*(?:\(\s*)*(?:::\s*)?(?:[A-Za-z_][A-Za-z0-9_]*\s*::\s*)*([A-Za-z_][A-Za-z0-9_]*)\b[^{;]*\{",
+    ) else {
+        return Vec::new();
+    };
+    let b = code.as_bytes();
+    let mut out = Vec::new();
+    for c in re.captures_iter(code) {
+        let (Some(all), Some(ty)) = (c.get(0), c.get(1)) else {
+            continue;
+        };
+        if !kinds.reaches_generate(ty.as_str()) {
+            continue;
+        }
+        out.push(brace_span(b, all.end() - 1));
+    }
+    out.extend(pasted_impl_spans(code));
+    out
+}
+
+/// One macro repetition `$( … ) sep? op` in scanned code (SEAM-01 0.53, MED-1).
+struct Repetition {
+    /// The offset of its `$`.
+    start: usize,
+    /// The offset just after its operator (`*`, `+` or `?`).
+    end: usize,
+    /// Its separator is `::`, so its expansion is a path of segments the invocation supplies (`$($p)::*`).
+    path_sep: bool,
+    /// It holds a fragment specifier (`$p:ident`), so it is a matcher: its expansion is never emitted.
+    matcher: bool,
+}
+
+/// Every macro repetition of `code`. An unbalanced `$(` runs to the end of the text and counts as joined by `::`
+/// (fail closed).
+fn repetitions(code: &str) -> Vec<Repetition> {
+    let b = code.as_bytes();
+    let frag = Regex::new(
+        r"\$\s*[A-Za-z_][A-Za-z0-9_]*\s*:\s*(?:block|expr_2021|expr|ident|item|lifetime|literal|meta|pat_param|pat|path|stmt|tt|ty|vis)\b",
+    )
+    .ok();
+    let is_op = |c: u8| matches!(c, b'*' | b'+' | b'?');
+    let mut out = Vec::new();
+    for (i, _) in code.match_indices('$') {
+        let open = skip_ws(b, i + 1);
+        if b.get(open) != Some(&b'(') {
+            continue;
+        }
+        let mut depth = 0usize;
+        let mut close = None;
+        for (k, &c) in b.iter().enumerate().skip(open) {
+            match c {
+                b'(' | b'[' | b'{' => depth += 1,
+                b')' | b']' | b'}' => {
+                    depth = depth.saturating_sub(1);
+                    if depth == 0 {
+                        close = Some(k);
+                        break;
+                    }
+                }
+                _ => {}
+            }
+        }
+        let Some(close) = close else {
+            out.push(Repetition {
+                start: i,
+                end: b.len(),
+                path_sep: true,
+                matcher: false,
+            });
+            continue;
+        };
+        let matcher = frag
+            .as_ref()
+            .is_some_and(|re| re.is_match(code.get(open..close).unwrap_or_default()));
+        // the separator: `::`, a run of punctuation (`,`, `;`, `=>`) or an identifier; then the operator
+        let mut j = skip_ws(b, close + 1);
+        let mut path_sep = false;
+        if code.get(j..).is_some_and(|t| t.starts_with("::")) {
+            path_sep = true;
+            j = skip_ws(b, j + 2);
+        } else if b.get(j).is_some_and(|&c| !is_op(c)) {
+            let s = j;
+            while j < b.len()
+                && !is_op(b[j])
+                && (b[j].is_ascii_punctuation() || is_ident_byte(b[j]))
+                && !matches!(b[j], b'(' | b'[' | b'{' | b')' | b']' | b'}' | b'$')
+            {
+                j += 1;
+            }
+            if j == s {
+                continue;
+            }
+            j = skip_ws(b, j);
+        }
+        if b.get(j).is_some_and(|&c| is_op(c)) {
+            out.push(Repetition {
+                start: i,
+                end: j + 1,
+                path_sep,
+                matcher,
+            });
+        }
+    }
+    out
+}
+
+/// Whether the identifier starting at `s` is a macro metavariable (`$x`, also `$ x`).
+fn is_metavar_start(b: &[u8], s: usize) -> bool {
+    let sb = skip_ws_back(b, s);
+    sb > 0 && b[sb - 1] == b'$'
+}
+
+/// Whether the path segment starting at `s` follows a type rather than a module: `<X as Tr>::S`, `Foo::<K>::S`,
+/// `T::S`, `Self::S` (the segment before `::` ends with `>` or is a capitalised identifier), so `S` names an associated
+/// type, whose value the scans cannot read where the path is used (/check-your-work, 1ed504ac). A module segment
+/// (`pki::RunPki`, `crate::x`) is snake_case.
+fn associated_type_segment(code: &str, s: usize) -> bool {
+    let b = code.as_bytes();
+    let e = skip_ws_back(b, s);
+    if e < 2 || &b[e - 2..e] != b"::" {
+        return false;
+    }
+    let p = skip_ws_back(b, e - 2);
+    if p > 0 && b[p - 1] == b'>' {
+        return true;
+    }
+    ident_before(code, e - 2)
+        .is_some_and(|(id, _)| id.starts_with(|c: char| c.is_ascii_uppercase()))
+}
+
+/// What a macro pasted just before offset `at` (after skipping whitespace back): a metavariable other than `$crate`,
+/// or a repetition ending there; `None` for a literal token.
+fn pasted_before(code: &str, at: usize, reps: &[Repetition]) -> Option<&'static str> {
+    let b = code.as_bytes();
+    let e = skip_ws_back(b, at);
+    if e > 0 && matches!(b[e - 1], b'*' | b'+' | b'?') && reps.iter().any(|r| r.end == e) {
+        return Some("a macro repetition");
+    }
+    match ident_before(code, at) {
+        Some((id, s)) if id != "crate" && is_metavar_start(b, s) => Some("a macro metavariable"),
+        _ => None,
+    }
+}
+
+/// The offset of the `<` matching the `>` at `gt`, scanning back; `None` when a `;`, `{` or `}` comes first.
+fn matching_lt(b: &[u8], gt: usize) -> Option<usize> {
+    let mut depth = 0usize;
+    for k in (0..=gt).rev() {
+        match b[k] {
+            b'>' if k > 0 && b[k - 1] == b'-' => {}
+            b'>' => depth += 1,
+            b'<' => {
+                depth = depth.saturating_sub(1);
+                if depth == 0 {
+                    return Some(k);
+                }
+            }
+            b';' | b'{' | b'}' => return None,
+            _ => {}
+        }
+    }
+    None
+}
+
+/// The standard-library macros whose arguments rustc parses as expressions, patterns or format arguments, so their
+/// tokens reach the compiler in the order the scans read them (SEAM-01 0.53, MED-1). Any other macro may rearrange
+/// its arguments (a `tt` matcher), so `generate` or `mint` among them is refused ([`token_paste_sites`]).
+const STD_EXPR_MACROS: &[&str] = &[
+    "assert",
+    "assert_eq",
+    "assert_ne",
+    "debug_assert",
+    "debug_assert_eq",
+    "debug_assert_ne",
+    "matches",
+    "vec",
+    "format",
+    "format_args",
+    "print",
+    "println",
+    "eprint",
+    "eprintln",
+    "write",
+    "writeln",
+    "panic",
+    "dbg",
+    "todo",
+    "unimplemented",
+    "unreachable",
+];
+
+/// The function names the seal scans guard (SEAM-01 0.53, MED-1): `TypedId::generate` and `ids::mint` (CT-WS-65) and
+/// the constructors of [`KERNEL_ONLY_CONSTRUCTORS`] (CT-DM-12) and [`DEV_ONLY_CONSTRUCTORS`] (each row's third
+/// column since 0.49: `for_test`, `BedCa`'s `new`; since 0.58 `PlatformProber::bed_probe_root`);
+/// `ct_ws_65_token_pasted_paths_cover_the_constructor_seals` fails when a row names a constructor missing here.
+const SEALED_FNS: &[&str] = &[
+    "generate",
+    "mint",
+    "with_resolved",
+    "new",
+    "for_test",
+    "seal_record",
+    "set_written",
+    "bed_probe_root",
+];
+
+/// The modules and types whose path segment, followed by a pasted one, can reach a sealed entry point: the kernel's
+/// `ids` (`ids::mint`) and the buffer broker's `mint`, `verify` and `TypedBuf` (CT-WS-66, `BUFFER_SEALED_SITES`).
+const SEALED_QUALIFIERS: &[&str] = &["ids", "mint", "verify", "TypedBuf"];
+
+/// The sealed types of [`KERNEL_ONLY_CONSTRUCTORS`] and [`DEV_ONLY_CONSTRUCTORS`].
+fn sealed_type_names() -> Vec<&'static str> {
+    let mut v: Vec<&'static str> = KERNEL_ONLY_CONSTRUCTORS
+        .iter()
+        .map(|(t, _)| *t)
+        .chain(DEV_ONLY_CONSTRUCTORS.iter().map(|(_, t, _)| *t))
+        .collect();
+    v.sort_unstable();
+    v.dedup();
+    v
+}
+
+/// Rust keywords that can stand before `!(` without naming a macro (`if !(x)`, `return !(y)`).
+const KEYWORDS_BEFORE_BANG: &[&str] = &[
+    "as", "box", "break", "else", "if", "in", "let", "match", "move", "mut", "ref", "return",
+    "while", "yield",
+];
+
+/// SEAM-01 0.53 (/check-security MED-1): the token-pasted paths and macro arguments of `code` (already [`scan_code`]
+/// text) that could spell a sealed function out of the seal scans' sight, each with its offset and what it is. The
+/// seals are `TypedId::generate` and `nv-stx-kernel::ids::mint` (CT-WS-65), the kernel-only constructors (CT-DM-12)
+/// and the `[mint.dev-only]` constructors (INV-WS-40); one rule serves all of them, since they share [`scan_code`].
+/// A path segment a macro supplies is invisible to a name scan, so these are refused, whatever names they hold:
+/// - a repetition joined by `::` (`$($p)::*`, MED-1 P3), unless it is a matcher (it holds `$p:frag`);
+/// - a pasted last segment (`::$f`, `::$(…)*`) after a pasted qualifier (`$a::$b`, MED-1 P2);
+///
+/// and these, because of the names around them:
+/// - a pasted last segment after `Self` in a trait impl for `TypedId`, a registry type or a metavariable, after a
+///   [`SEALED_QUALIFIERS`] name (`ids::$f`, `mint::$f`; #599 review B2), after a turbofish on a metavariable
+///   (`$t::<K>::$f`), or after a qualified path holding a metavariable, `TypedId` or a registry name
+///   (`<CommitId>::$f`); an unbalanced `>::$f` too;
+/// - a metavariable or repetition right before a [`SEALED_FNS`] name (`$s generate`, `$s new`: `$s` can be `::`), or
+///   right after a sealed type, `TypedId`, a registry name or a [`SEALED_QUALIFIERS`] name (`ResolvedVersion $s $f`);
+/// - a [`SEALED_FNS`] name other than `new`, or a sealed type name, among the arguments of a macro invocation other
+///   than a bare or `std::`/`core::`/`alloc::` [`STD_EXPR_MACROS`] one (`p2!(CommitId, generate, e)`,
+///   `p3!(nv_stx_kernel ids mint; e)`): a `tt` matcher can rearrange them into a path the scan never reads;
+/// - a `macro_rules!` or a `use … as` that takes a [`STD_EXPR_MACROS`] name, which would shadow the std macro.
+///
+/// Not refused, because the expansion names another item: `$x::` before a literal last segment (`$t::default()`; a
+/// literal sealed name there is judged by its own scan, `$t::generate`, `$m::mint`, `$t::new`), a literal qualifier
+/// other than `Self` before a pasted last segment (`EventClass::$v`), and `$crate::`. `new` is allowed among macro
+/// arguments (`json!`, `thread_local!` take `Foo::new()` in the real tree): a reordered `Ty :: new` needs the sealed
+/// type among the arguments or right before a pasted token, and both are refused. The qualifier of a literal
+/// `::generate` or `::mint` is judged by [`generate_routes`] and [`ids_mint_sites`]; `CommitId::$f`, `ids::$f` and
+/// `Ty::$c` there and in [`sealed_ctor_sites`].
+fn token_paste_sites(code: &str, kinds: &KindNames) -> Vec<(usize, String)> {
+    let b = code.as_bytes();
+    let reps = repetitions(code);
+    let impls = generate_impl_spans(code, kinds);
+    let mut out = Vec::new();
+    for r in reps.iter().filter(|r| r.path_sep && !r.matcher) {
+        out.push((
+            r.start,
+            "pastes a path from a macro repetition joined by `::` (`$(…)::*`): the invocation supplies every segment"
+                .to_owned(),
+        ));
+    }
+    // a pasted last segment and its qualifier
+    if let (Ok(re), Ok(word)) = (
+        Regex::new(r"::\s*\$"),
+        Regex::new(r"\b[A-Za-z_][A-Za-z0-9_]*\b"),
+    ) {
+        for m in re.find_iter(code) {
+            let dollar = m.end() - 1;
+            let seg_end = match reps.iter().find(|r| r.start == dollar) {
+                Some(r) => r.end,
+                None => {
+                    let mut k = skip_ws(b, dollar + 1);
+                    while k < b.len() && is_ident_byte(b[k]) {
+                        k += 1;
+                    }
+                    k
+                }
+            };
+            // a later `::segment` makes this a middle segment (its path's last segment is judged where it stands); a
+            // turbofish `::<…>` still belongs to this one
+            let mut k = skip_ws(b, seg_end);
+            if code.get(k..).is_some_and(|t| t.starts_with("::")) {
+                let j = skip_ws(b, k + 2);
+                if b.get(j) != Some(&b'<') {
+                    continue;
+                }
+                k = angle_args(code, j).map_or(j, |(_, after)| skip_ws(b, after));
+                if code.get(k..).is_some_and(|t| t.starts_with("::")) {
+                    continue;
+                }
+            }
+            let q = m.start();
+            let qe = skip_ws_back(b, q);
+            let what = if let Some(p) = pasted_before(code, q, &reps) {
+                Some(format!(
+                    "pastes a path's last segment after {p} (`$a::$b`): both halves come from the invocation"
+                ))
+            } else if ident_before(code, q).is_some_and(|(id, _)| id == "Self")
+                && impls.iter().any(|&(o, e)| o < q && q < e)
+            {
+                Some(
+                    "pastes the function name after `Self` (`Self::$f`) in an impl for TypedId, a DM registry type \
+                     or a macro metavariable"
+                        .to_owned(),
+                )
+            } else if let Some((id, _)) =
+                ident_before(code, q).filter(|(id, _)| SEALED_QUALIFIERS.contains(id))
+            {
+                // `ids::$f` is also refused by `ids_mint_sites`; `mint::$f` by `BUFFER_SEALED_SITES`
+                Some(format!(
+                    "pastes the function name after `{id}` (`{id}::$f`), which can name a sealed entry point"
+                ))
+            } else if qe > 0 && b[qe - 1] == b'>' {
+                match matching_lt(b, qe - 1) {
+                    None => Some("pastes the function name after an unbalanced `>::`".to_owned()),
+                    Some(lt) => {
+                        let before = skip_ws_back(b, lt);
+                        if before >= 2 && &b[before - 2..before] == b"::" {
+                            ident_before(code, before - 2)
+                                .filter(|&(id, s)| id != "crate" && is_metavar_start(b, s))
+                                .map(|_| {
+                                    "pastes the function name after a turbofish on a macro metavariable \
+                                     (`$t::<K>::$f`)"
+                                        .to_owned()
+                                })
+                        } else {
+                            let inner = code.get(lt + 1..qe - 1).unwrap_or_default();
+                            let reaches = inner.contains('$')
+                                || word
+                                    .find_iter(inner)
+                                    .any(|x| kinds.reaches_generate(x.as_str()));
+                            reaches.then(|| {
+                                "pastes the function name after a qualified path `<…>::$f` holding TypedId, a DM \
+                                 registry name or a macro metavariable"
+                                    .to_owned()
+                            })
+                        }
+                    }
+                }
+            } else {
+                None
+            };
+            if let Some(w) = what {
+                out.push((q, w));
+            }
+        }
+    }
+    // a metavariable or repetition right before a sealed function name (`$s generate`, `$s new`, with `$s` = `::`)
+    if let Ok(re) = Regex::new(&format!(r"\b(?:{})\b", SEALED_FNS.join("|"))) {
+        for m in re.find_iter(code) {
+            if let Some(p) = pasted_before(code, m.start(), &reps) {
+                out.push((
+                    m.start(),
+                    format!(
+                        "pastes {p} right before `{}`: it can supply the `::` and the qualifier",
+                        m.as_str()
+                    ),
+                ));
+            }
+        }
+    }
+    // a metavariable or repetition right after a sealed type, `TypedId`, a registry name or `ids`
+    // (`ResolvedVersion $s $f`, with `$s` = `::`): the rest of the path comes from the invocation
+    let sealed = sealed_type_names();
+    if let Ok(re) = Regex::new(r"\b([A-Za-z_][A-Za-z0-9_]*)\s*\$") {
+        for c in re.captures_iter(code) {
+            let Some(n) = c.get(1) else {
+                continue;
+            };
+            let id = n.as_str();
+            if is_metavar_start(b, n.start()) {
+                continue;
+            }
+            if SEALED_QUALIFIERS.contains(&id) || sealed.contains(&id) || kinds.reaches_generate(id)
+            {
+                out.push((
+                    n.start(),
+                    format!("pastes a macro token right after `{id}`: it can supply the `::` and the function name"),
+                ));
+            }
+        }
+    }
+    // a sealed function or type name among a macro's arguments, and a shadowed std macro
+    let in_args = SEALED_FNS
+        .iter()
+        .filter(|f| **f != "new")
+        .copied()
+        .chain(sealed.iter().copied())
+        .collect::<Vec<_>>()
+        .join("|");
+    if let (Ok(inv), Ok(word)) = (
+        Regex::new(r"\b([A-Za-z_][A-Za-z0-9_]*)\s*!\s*[(\[{]"),
+        Regex::new(&format!(r"\b(?:{in_args})\b")),
+    ) {
+        for c in inv.captures_iter(code) {
+            let (Some(all), Some(n)) = (c.get(0), c.get(1)) else {
+                continue;
+            };
+            let name = n.as_str();
+            if KEYWORDS_BEFORE_BANG.contains(&name) || name == "macro_rules" {
+                continue;
+            }
+            // `std::assert!` keeps the std macro; any other path (or a metavariable, `$m!`) may name another one
+            let q = skip_ws_back(b, n.start());
+            let qualifier = if q >= 2 && &b[q - 2..q] == b"::" {
+                Some(ident_before(code, q - 2).map_or("", |(id, _)| id))
+            } else if q > 0 && b[q - 1] == b'$' {
+                Some("$")
+            } else {
+                None
+            };
+            let std = STD_EXPR_MACROS.contains(&name)
+                && qualifier.is_none_or(|q| matches!(q, "std" | "core" | "alloc"));
+            if std {
+                continue;
+            }
+            let open = all.end() - 1;
+            let close = delimited_end(b, open);
+            let args = code.get(open..close).unwrap_or_default();
+            for w in word.find_iter(args) {
+                out.push((
+                    open + w.start(),
+                    format!(
+                        "passes `{}` into the macro `{name}!`, whose matcher can rearrange it into a path the scan \
+                         never reads; write the call outside the macro",
+                        w.as_str()
+                    ),
+                ));
+            }
+        }
+    }
+    let names = STD_EXPR_MACROS.join("|");
+    if let (Ok(def), Ok(ren)) = (
+        Regex::new(&format!(r"\bmacro_rules\s*!\s*({names})\b")),
+        Regex::new(&format!(r"\bas\s+({names})\b")),
+    ) {
+        for m in def.find_iter(code).chain(ren.find_iter(code)) {
+            out.push((
+                m.start(),
+                format!(
+                    "takes a std macro's name (`{}`), so its arguments would no longer reach the compiler as written",
+                    m.as_str()
+                ),
+            ));
+        }
+    }
+    // a pasted token in a `use` declaration (`use nv_stx_kernel::$k as zz;`, `use nv_stx_kernel::$k::*;` with
+    // `g!(ids)`): the imported item or its alias comes from the invocation, so a later `zz::mint`, bare `mint` or
+    // `Q::generate` names an item the scans cannot see (/check-your-work, 1ed504ac); `$crate` is a literal path
+    let not_crate = |at: usize| {
+        let n = skip_ws(b, at + 1);
+        !(code.get(n..).is_some_and(|t| t.starts_with("crate"))
+            && !b.get(n + 5).is_some_and(|&c| is_ident_byte(c)))
+    };
+    if let Ok(re) = Regex::new(r"\buse\b[^;]*;") {
+        for u in re.find_iter(code) {
+            if let Some(k) = u
+                .as_str()
+                .match_indices('$')
+                .map(|(k, _)| u.start() + k)
+                .find(|&k| not_crate(k))
+            {
+                out.push((
+                    k,
+                    "pastes a macro token into a `use` declaration: the imported item or its alias comes from the \
+                     invocation, so a call through it names an item the scans cannot see"
+                        .to_owned(),
+                ));
+            }
+        }
+    }
+    // a free type alias (outside an `impl` or `trait` block) of a pasted type (`type Q<K> = $t<K>;`) or of a qualified
+    // path (`type Z = <X as Tr>::Key;`): `Q::generate`, `Z::generate` would name TypedId unseen (/check-your-work,
+    // 1ed504ac). An associated type (`type Key = $key;` in an impl, nv-stx-metadata) is judged where it is used
+    // ([`associated_type_segment`])
+    if let (Ok(blk), Ok(alias)) = (
+        // an item `impl`/`trait` (not `-> impl Trait`), at a line start or after `;`, `{`, `}` or `]`
+        Regex::new(
+            r"(?m)(?:^|[;{}\]])\s*(?:pub(?:\([^)]*\))?\s+)?(?:unsafe\s+)?(?:impl|trait)\b[^{;]*\{",
+        ),
+        Regex::new(r"\btype\s+[A-Za-z_][A-Za-z0-9_]*\s*(?:<[^>]*>)?\s*=\s*([^;]*);"),
+    ) {
+        let blocks: Vec<(usize, usize)> = blk
+            .find_iter(code)
+            .map(|m| brace_span(b, m.end() - 1))
+            .collect();
+        for c in alias.captures_iter(code) {
+            let (Some(all), Some(rhs)) = (c.get(0), c.get(1)) else {
+                continue;
+            };
+            if blocks
+                .iter()
+                .any(|&(o, e)| o < all.start() && all.start() < e)
+            {
+                continue;
+            }
+            let pasted = rhs
+                .as_str()
+                .match_indices('$')
+                .any(|(k, _)| not_crate(rhs.start() + k));
+            if pasted || rhs.as_str().trim_start().starts_with('<') {
+                out.push((
+                    all.start(),
+                    "a free type alias of a pasted type or a qualified path (`type Q<K> = $t<K>;`, `type Z = <X as \
+                     Tr>::Key;`): a call through it names a type the scans cannot see"
+                        .to_owned(),
+                ));
+            }
+        }
+    }
+    out.extend(dollar_escape_sites(code));
+    out
+}
+
+/// The spans (start of `macro_rules`, closing delimiter) of every `macro_rules!` definition of `code` (already
+/// [`scan_code`] text). An unbalanced body runs to the end of the text (fail closed).
+fn macro_rules_spans(code: &str) -> Vec<(usize, usize)> {
+    let Ok(re) = Regex::new(r"\bmacro_rules\s*!\s*(?:\$\s*)?[A-Za-z_][A-Za-z0-9_]*\s*[\(\[\{]")
+    else {
+        return Vec::new();
+    };
+    re.find_iter(code)
+        .map(|m| (m.start(), delimited_end(code.as_bytes(), m.end() - 1)))
+        .collect()
+}
+
+/// SEAM-01 0.53 (/check-security MED-1 on #614, the nested-macro dollar escape): a `$` the scans cannot read as a
+/// metavariable. `macro_rules! outer { ($d:tt) => { macro_rules! inner { ($d a:ident; $d e:expr) => { $d a ::
+/// generate($d e) } } } } outer!($);` defines `inner` with `$a::generate($e)`, but the text holds `$d a`, so
+/// [`is_metavar_start`] never sees `a` as one and `a::generate` reads as a literal path. Refused:
+/// - a `macro_rules!` defined inside another's body (a transcriber that emits a macro);
+/// - a `$` outside every `macro_rules!` body: there it starts no metavariable and can only be a token passed to a
+///   macro (`outer!($)`);
+/// - inside a body, a `$` followed by neither an identifier nor `(` (`$$`, `$ ;`): no metavariable or repetition.
+fn dollar_escape_sites(code: &str) -> Vec<(usize, String)> {
+    let b = code.as_bytes();
+    let spans = macro_rules_spans(code);
+    let mut out = Vec::new();
+    for &(s, _) in &spans {
+        if spans.iter().any(|&(o, e)| o < s && s < e) {
+            out.push((
+                s,
+                "defines a macro_rules! inside a macro transcriber: the outer macro can pass `$` as a token (`$d`), so \
+                 the inner macro's metavariables read as literal names (nested-macro dollar escape)"
+                    .to_owned(),
+            ));
+        }
+    }
+    for (at, _) in code.match_indices('$') {
+        if !spans.iter().any(|&(o, e)| o < at && at < e) {
+            out.push((
+                at,
+                "has a `$` token outside every macro_rules! definition, which can only be passed into a macro \
+                 (`outer!($)`) to spell a metavariable the scans cannot read"
+                    .to_owned(),
+            ));
+            continue;
+        }
+        let n = skip_ws(b, at + 1);
+        if !b
+            .get(n)
+            .is_some_and(|&c| c == b'(' || c == b'_' || c.is_ascii_alphabetic())
+        {
+            out.push((
+                at,
+                "has a `$` that starts no metavariable or repetition".to_owned(),
+            ));
+        }
+    }
+    out
+}
+
+/// The offset of the delimiter closing the group opened at `open` (any of `(`, `[`, `{`); the end of the text when it
+/// is unbalanced (fail closed).
+fn delimited_end(b: &[u8], open: usize) -> usize {
+    let mut depth = 0usize;
+    for (k, &c) in b.iter().enumerate().skip(open) {
+        match c {
+            b'(' | b'[' | b'{' => depth += 1,
+            b')' | b']' | b'}' => {
+                depth = depth.saturating_sub(1);
+                if depth == 0 {
+                    return k;
+                }
+            }
+            _ => {}
+        }
+    }
+    b.len()
+}
+
+/// SEAM-01 INV-WS-40 (0.53, /check-security MED-1): [`token_paste_sites`] of one file of `pkg`, every package but the
+/// kernel (read by [`kernel_funnel_violations`], every file but `src/ids.rs`) and `nv-stx-types`, every target and
+/// every `include!`/`#[path]` target: the files the kernel-only and dev-only constructor scans read too. Every
+/// package, not only those whose graph reaches `mint-ids`, the kernel or a sealed type: Cargo unifies `mint-ids`
+/// into every crate of a kernel graph (G7), and a macro defined in any package can be invoked from one that does.
+pub fn token_paste_violations(pkg: &str, src: &str, layers: &Layers) -> Vec<String> {
+    if pkg == KERNEL || pkg == TYPES {
+        return Vec::new();
+    }
+    token_paste_sites(&scan_code(src), &layers.kinds)
+        .into_iter()
+        .map(|(_, w)| {
+            format!(
+                "{pkg} {w} (SEAM-01 0.53: a token-pasted path can spell TypedId::generate, ids::mint or a sealed \
+                 constructor out of the scans' sight)"
+            )
+        })
+        .collect()
+}
+
+/// Every route to `TypedId::generate` that `code` (already [`scan_code`] text) spells with a literal `::generate`
+/// after its qualifier, with its offset (SEAM-01 0.53, G1-G8). Among those it is an allowlist: only `Alias::generate(`
+/// and `TypedId::<Marker>::generate(` with a concrete registry name come back as allowed spellings, and these come
+/// back as a [`GenRoute::Refused`]:
+/// - an inferred `TypedId::generate` (G8), `TypedId::<_>` or a type parameter as the kind (G8), and a function value
+///   (no call) of any spelling;
+/// - a qualified path `<CommitId>::generate`, `<TypedId<CommitKind>>::generate` (G2), and an unbalanced `>::generate`;
+/// - `Self::generate` inside an `impl … for` `TypedId`, a registry type or a macro metavariable (G8);
+/// - a macro metavariable `$t::generate`, `$t::<K>::generate`, `<$t>::generate` (G4), a `::generate` after no
+///   identifier (a macro repetition, a token passed in), and the function name as a macro token (`CommitId::$f`);
+/// - a rename of `TypedId` or of a registry name (`use … as`, `type T = …`; G3, G8);
+/// - `generate::<CommitId>` (G1's old free-function form);
+/// - an unknown `…Id::generate`: not in the DM registry.
+///
+/// A path a macro assembles from pasted segments or from its arguments (`$a::$b` with `p2!(CommitId, generate)`) has no
+/// literal `::generate` here: [`token_paste_sites`] refuses those shapes (MED-1). What neither reads is the output of
+/// a procedural macro, which can build any token (SEAM-01 §3.5 states the limits).
+fn generate_routes(code: &str, kinds: &KindNames) -> Vec<(usize, GenRoute)> {
+    let b = code.as_bytes();
+    let mut out = Vec::new();
+    let impls = generate_impl_spans(code, kinds);
+    let (Ok(word_re), Ok(id_re), Ok(head_re)) = (
+        Regex::new(r"\b[A-Za-z_][A-Za-z0-9_]*\b"),
+        Regex::new(r"^[A-Z][A-Za-z0-9]*Id$"),
+        Regex::new(r"^(?:::\s*)?(?:[A-Za-z_][A-Za-z0-9_]*\s*::\s*)*([A-Za-z_][A-Za-z0-9_]*)"),
+    ) else {
+        return out;
+    };
+    // (A) `<qualifier>::generate`
+    if let Ok(re) = Regex::new(r"::\s*generate\b") {
+        for m in re.find_iter(code) {
+            let after = skip_ws(b, m.end());
+            let called = b.get(after) == Some(&b'(');
+            let q_end = skip_ws_back(b, m.start());
+            let refuse = |what: &str| GenRoute::Refused(what.to_owned());
+            let route = if q_end > 0 && b[q_end - 1] == b'>' {
+                // a turbofish `Base::<…>::generate` or a qualified path `<…>::generate`
+                let gt = q_end - 1;
+                let Some(lt) = matching_lt(b, gt) else {
+                    // no `<` in the statement: the `>` came from a macro token (`$lt $t>::generate`; MED-1)
+                    out.push((
+                        m.start(),
+                        refuse("an unbalanced `>::generate` (no matching `<`)"),
+                    ));
+                    continue;
+                };
+                let inner = code.get(lt + 1..gt).unwrap_or_default();
+                let before = skip_ws_back(b, lt);
+                if before >= 2 && &b[before - 2..before] == b"::" {
+                    // a turbofish: the base is the identifier before `::<`
+                    match ident_before(code, before - 2) {
+                        Some(("TypedId", _)) => {
+                            let args = angle_args(code, lt).map(|(a, _)| a).unwrap_or_default();
+                            match args.as_slice() {
+                                [a] if a.contains('$') => refuse(
+                                    "TypedId::<$k>::generate (a macro metavariable as the kind)",
+                                ),
+                                // `TypedId::<T::NodeKind>`: an associated type's value is not its name (MED-1)
+                                [a] if projection_path(a) => refuse(
+                                    "TypedId::<T::Kind>::generate (an associated type as the kind)",
+                                ),
+                                [a] => match last_segment(a) {
+                                    Some("_") => {
+                                        refuse("TypedId::<_>::generate (an inferred kind)")
+                                    }
+                                    Some(mk) if kinds.marker(mk).is_some() => {
+                                        if called {
+                                            GenRoute::Turbofish(mk.to_owned())
+                                        } else {
+                                            refuse(
+                                                "a function value TypedId::<…>::generate (no call)",
+                                            )
+                                        }
+                                    }
+                                    _ => refuse(
+                                        "TypedId::<K>::generate with K not a DM registry kind marker (a type \
+                                         parameter, or a name outside the registry)",
+                                    ),
+                                },
+                                _ => refuse("TypedId::<…>::generate without exactly one kind"),
+                            }
+                        }
+                        // a metavariable as the base hides `TypedId` or a registry name (MED-1)
+                        Some((id, s)) if id != "crate" && is_metavar_start(b, s) => {
+                            refuse("a macro metavariable $t::<…>::generate")
+                        }
+                        // another name's turbofish with TypedId, a registry alias or a kind marker among its
+                        // arguments: the base can be an alias of TypedId bound where the scan cannot read it
+                        // (`type Q<K> = $t<K>;` with `ta!(TypedId)`), so it is refused (/check-your-work, 1ed504ac)
+                        _ if angle_args(code, lt)
+                            .map(|(a, _)| a)
+                            .unwrap_or_default()
+                            .iter()
+                            .any(|a| {
+                                word_re
+                                    .find_iter(a)
+                                    .any(|x| kinds.reaches_generate(x.as_str()))
+                            }) =>
+                        {
+                            refuse(
+                                "a turbofish naming TypedId or a DM kind on another name (`Q::<CommitKind>::generate`, \
+                                 an alias of TypedId the scan cannot see)",
+                            )
+                        }
+                        // another type's turbofish naming no DM name is not a route to TypedId's function
+                        _ => continue,
+                    }
+                } else if ident_before(code, before).is_some_and(|(id, _)| id == "TypedId") {
+                    refuse("a generic path TypedId<…>::generate")
+                } else if inner.contains('$') {
+                    refuse("a qualified path <$t>::generate (a macro metavariable)")
+                } else if word_re
+                    .find_iter(inner)
+                    .any(|x| kinds.reaches_generate(x.as_str()))
+                {
+                    refuse("a qualified path <…>::generate")
+                } else {
+                    continue;
+                }
+            } else {
+                let Some((last, s)) = ident_before(code, m.start()) else {
+                    // no crate is named `generate`, so a `::generate` after no identifier is a macro repetition
+                    // (`$($p)::*::generate`) or a token passed into a macro (`p!(CommitId, ::generate)`; MED-1)
+                    out.push((
+                        m.start(),
+                        refuse("a `::generate` after no literal qualifier (a macro repetition or token)"),
+                    ));
+                    continue;
+                };
+                let s_back = skip_ws_back(b, s);
+                if s_back > 0 && b[s_back - 1] == b'$' {
+                    refuse("a macro metavariable $t::generate")
+                } else if last == "TypedId" {
+                    refuse("an inferred TypedId::generate (no kind named)")
+                } else if last == "Self" {
+                    if impls.iter().any(|&(o, e)| o < m.start() && m.start() < e) {
+                        refuse("Self::generate inside an impl for TypedId or a DM registry type")
+                    } else {
+                        continue;
+                    }
+                } else if kinds.alias(last).is_some() {
+                    if called {
+                        GenRoute::Alias(last.to_owned())
+                    } else {
+                        refuse("a function value Alias::generate (no call)")
+                    }
+                } else if kinds.marker(last).is_some() {
+                    // `CommitKind::generate` names no function (IdKind has none); not a route
+                    continue;
+                } else if id_re.is_match(last) {
+                    GenRoute::Refused(format!(
+                        "{last}::generate, and {last} is not in the DM registry (schemas/records/dm/id-kinds.v1.json)"
+                    ))
+                } else if associated_type_segment(code, s) {
+                    // `<X as Tr>::Key::generate`, `T::Key::generate`, `Self::Key::generate`: an associated type, whose
+                    // value (`type Key = $key;` with `k!(CommitId)`, or a bound `T: Tr<Key = TypedId<…>>`) the scan
+                    // cannot read at the call (/check-your-work, 1ed504ac)
+                    GenRoute::Refused(format!(
+                        "an associated type {last}::generate (`<X as Tr>::{last}`, `T::{last}`): its value can be \
+                         TypedId or a registry type the scan cannot see"
+                    ))
+                } else {
+                    continue;
+                }
+            };
+            out.push((m.start(), route));
+        }
+    }
+    // (B) the function name supplied as a macro token: `CommitId::$f`, `TypedId::<K>::$f`
+    if let Ok(re) = Regex::new(r"\b([A-Za-z_][A-Za-z0-9_]*)\s*::\s*(?:<[^;{}]*?>\s*::\s*)?\$") {
+        for c in re.captures_iter(code) {
+            if let (Some(all), Some(n)) = (c.get(0), c.get(1))
+                && kinds.reaches_generate(n.as_str())
+            {
+                out.push((
+                    all.start(),
+                    GenRoute::Refused(format!(
+                        "{}::$f (the function name as a macro token)",
+                        n.as_str()
+                    )),
+                ));
+            }
+        }
+    }
+    // (C) `generate::<CommitId>`: no such free function exists, so it is a re-exported or renamed route
+    if let Ok(re) = Regex::new(r"\bgenerate\s*::\s*<") {
+        for m in re.find_iter(code) {
+            let q = skip_ws_back(b, m.start());
+            if q >= 2 && &b[q - 2..q] == b"::" {
+                continue;
+            }
+            let open = m.end() - 1;
+            let args = angle_args(code, open).map(|(a, _)| a).unwrap_or_default();
+            if args
+                .iter()
+                .any(|a| last_segment(a).is_some_and(|n| kinds.reaches_generate(n)))
+            {
+                out.push((
+                    m.start(),
+                    GenRoute::Refused("generate::<…> (a free-function route)".to_owned()),
+                ));
+            }
+        }
+    }
+    // (D) renames: `X as Y` in a `use` (a qualified path `<X as Tr>` is not one) with X `TypedId` or a registry alias
+    // (`Y::generate` would then go unread) or with Y `TypedId` or a registry name (an allowed spelling would then mean
+    // another kind, G3: `CommitId as AdmissionId`, `CommitKind as RequestKind`). A kind marker renamed to another
+    // name opens no route, since `TypedId::<Y>` with an unknown `Y` is refused, so the SEAM-03/SEAM-14 enums that
+    // share a marker's name (`CredentialKind as StoredKind`) pass; and `type Y = X…` with X `TypedId` or a
+    // registry name
+    if let (Ok(uses), Ok(re)) = (
+        Regex::new(r"\buse\b[^;]*;"),
+        Regex::new(r"\b([A-Za-z_][A-Za-z0-9_]*)\s+as\s+([A-Za-z_][A-Za-z0-9_]*)"),
+    ) {
+        for u in uses.find_iter(code) {
+            for c in re.captures_iter(u.as_str()) {
+                if let (Some(all), Some(n), Some(to)) = (c.get(0), c.get(1), c.get(2))
+                    && (n.as_str() == "TypedId"
+                        || kinds.alias(n.as_str()).is_some()
+                        || kinds.reaches_generate(to.as_str()))
+                {
+                    out.push((
+                        u.start() + all.start(),
+                        GenRoute::Refused(format!(
+                            "a rename of {} (`{} as …`); the scan reads names, so no alias is allowed",
+                            n.as_str(),
+                            n.as_str()
+                        )),
                     ));
                 }
-                Some(_) => {}
             }
+        }
+    }
+    if let Ok(re) = Regex::new(r"\btype\s+[A-Za-z_][A-Za-z0-9_]*\s*(?:<[^>]*>)?\s*=\s*([^;]*);") {
+        for c in re.captures_iter(code) {
+            let (Some(all), Some(rhs)) = (c.get(0), c.get(1)) else {
+                continue;
+            };
+            let head = head_re
+                .captures(rhs.as_str().trim())
+                .and_then(|x| x.get(1))
+                .map(|x| x.as_str().to_owned());
+            if let Some(h) = head
+                && kinds.reaches_generate(&h)
+            {
+                out.push((
+                    all.start(),
+                    GenRoute::Refused(format!(
+                        "a type alias of {h} (`type … = {h}…`); the scan reads names, so no alias is allowed"
+                    )),
+                ));
+            }
+        }
+    }
+    out
+}
+
+/// SEAM-01 INV-WS-40 (0.53, G1-G8; CT-WS-23, CT-WS-65): the `TypedId::generate` routes of `pkg`, which is any package
+/// but `nv-stx-kernel` and `nv-stx-types` (the kernel's own rule is [`kernel_funnel_violations`]). Cargo unifies
+/// `mint-ids` into every crate of a graph that holds the kernel, so every package is read, listed or not (G7). A
+/// package without a `[mint.kinds]` row may reach the function by no route; a listed one only as `Alias::generate(`
+/// or `TypedId::<KindMarker>::generate(` with a concrete DM registry name of a kind in its row. Names resolve through
+/// the DM registry (a retired name emits no type). It also refuses the kernel-only constructors
+/// `ResolvedVersion`/`ObjectVersionIdentity`/`CapabilityBinding` (INV-DM-32).
+pub fn mint_call_violations(pkg: &str, src: &str, layers: &Layers) -> Vec<String> {
+    if pkg == KERNEL || pkg == TYPES {
+        return Vec::new();
+    }
+    let mut v = Vec::new();
+    let code = scan_code(src);
+    let row = layers.mint_kinds().get(pkg).cloned();
+    for (_, route) in generate_routes(&code, &layers.kinds) {
+        let name = match route {
+            GenRoute::Refused(what) => {
+                v.push(format!(
+                    "{pkg} reaches TypedId::generate through {what}; only `Alias::generate(` or \
+                     `TypedId::<KindMarker>::generate(` for a kind in a [mint.kinds] row may (SEAM-01 0.53, G8)"
+                ));
+                continue;
+            }
+            GenRoute::Alias(n) => (n.clone(), layers.kinds.alias(&n)),
+            GenRoute::Turbofish(n) => (n.clone(), layers.kinds.marker(&n)),
+        };
+        let (n, resolved) = name;
+        let Some(ranges) = &row else {
+            v.push(format!(
+                "{pkg} generates {n}, but it has no [mint.kinds] row, so it may reach TypedId::generate by no route \
+                 (SEAM-01 0.53, G7)"
+            ));
+            continue;
+        };
+        match resolved {
+            None => v.push(format!("{pkg} generates {n}, which is not in the DM registry")),
+            Some((_, false)) => v.push(format!(
+                "{pkg} generates {n}, a retired DM registry kind (it emits no type, SEAM-02 INV-DM-40)"
+            )),
+            Some((k, true)) if !in_ranges(u32::from(k), ranges) => v.push(format!(
+                "{pkg} generates {n} (0x{k:04X}), outside its [mint.kinds] {ranges:?}"
+            )),
+            Some(_) => {}
         }
     }
     if let Ok(re) = Regex::new(
@@ -1436,6 +2910,681 @@ pub fn mint_call_violations(pkg: &str, src: &str, layers: &Layers) -> Vec<String
         }
     }
     v
+}
+
+/// The `nv-stx-kernel::ids::mint` sites of `code` (already [`scan_code`] text) judged for a caller `who`, with their
+/// offsets (SEAM-01 0.53, §3.5, INV-WS-40). `issuer` is the marker `who` must name, `None` when it has no
+/// `[mint.kernel-kinds]` row (every site is refused); `kinds` is its row's kind codes, `None` for every kind (a `"*"`
+/// row, or the kernel's own funnel). Refused, besides a wrong issuer or kind:
+/// - importing `mint` (`ids::mint`, `ids::{…mint…}`, `ids::*`), so every call spells `ids::mint`;
+/// - renaming `ids` (`ids as`, `self as` in a `use` of it) or an issuer marker (`Lb as`, `type X = Lb`);
+/// - `ids::mint` with no `::<Issuer, Kind>` (inferred, or a function value without a turbofish);
+/// - `_`, a type parameter or a macro metavariable as the issuer, or as the kind under a restricted row;
+/// - the minter's name as a macro token (`ids::$f`), and `::mint` after a macro metavariable or repetition
+///   (`$m::mint`, MED-1 P1).
+///
+/// A path a macro assembles without a literal `ids::mint` (`$($p)::*` with `p3!(nv_stx_kernel ids mint)`) is
+/// [`token_paste_sites`]'s.
+fn ids_mint_sites(
+    who: &str,
+    code: &str,
+    issuer: Option<&str>,
+    kinds: Option<&[String]>,
+    layers: &Layers,
+) -> Vec<(usize, String)> {
+    let mut v = Vec::new();
+    let markers = issuer_markers(layers);
+    // `use` statements: no import of `mint`, no glob of `ids`, no rename of `ids`
+    let mut use_spans = Vec::new();
+    // `ids::{*}`, `ids::{self, *}`, `ids::{Lb::{self}, *}`: a glob inside the group opened after `ids::`
+    // (/check-your-work, 1ed504ac: `use nv_stx_kernel::ids::{*};` then a bare `mint::<Lb, …>` passed)
+    let group_re = Regex::new(r"\bids\s*::\s*\{").ok();
+    let group_glob = |t: &str| {
+        group_re.as_ref().is_some_and(|re| {
+            re.find_iter(t).any(|g| {
+                let open = g.end() - 1;
+                t.get(open..delimited_end(t.as_bytes(), open))
+                    .is_some_and(|grp| grp.contains('*'))
+            })
+        })
+    };
+    if let (Ok(re), Ok(ids), Ok(mint), Ok(glob), Ok(self_as)) = (
+        Regex::new(r"\buse\b[^;]*;"),
+        Regex::new(r"\bids\b"),
+        Regex::new(r"\bmint\b"),
+        Regex::new(r"\bids\s*::\s*\*"),
+        Regex::new(r"\bids\s*::\s*\{[^}]*\bself\s+as\b"),
+    ) {
+        for m in re.find_iter(code) {
+            use_spans.push((m.start(), m.end()));
+            let t = m.as_str();
+            if !ids.is_match(t) {
+                continue;
+            }
+            if mint.is_match(t) {
+                v.push((
+                    m.start(),
+                    format!("{who} imports nv-stx-kernel::ids::mint; spell every call `ids::mint::<Issuer, Kind>`"),
+                ));
+            } else if glob.is_match(t) || group_glob(t) {
+                v.push((
+                    m.start(),
+                    format!(
+                        "{who} glob-imports nv-stx-kernel::ids (`ids::*` or `ids::{{*}}` brings `mint` into scope)"
+                    ),
+                ));
+            }
+            if self_as.is_match(t) {
+                v.push((
+                    m.start(),
+                    format!("{who} renames nv-stx-kernel::ids (`self as`)"),
+                ));
+            }
+        }
+    }
+    if let Ok(re) = Regex::new(r"\bids\s+as\b") {
+        for m in re.find_iter(code) {
+            v.push((
+                m.start(),
+                format!("{who} renames nv-stx-kernel::ids (`ids as`)"),
+            ));
+        }
+    }
+    for mk in &markers {
+        if renames_by_use_or_type(code, mk) {
+            v.push((
+                0,
+                format!(
+                    "{who} renames the issuer marker {mk}; the ids::mint sites are checked by name"
+                ),
+            ));
+        }
+    }
+    if let Ok(re) = Regex::new(r"\bids\s*::\s*\$") {
+        for m in re.find_iter(code) {
+            v.push((
+                m.start(),
+                format!("{who} names an ids:: item through a macro token (`ids::$f`)"),
+            ));
+        }
+    }
+    // the minter's name after a pasted qualifier: `$m::mint` with `$m` = `ids`, or `$($p)*::mint` (MED-1 P1); the
+    // `ids::mint` check below reads only a literal `ids`
+    if let Ok(re) = Regex::new(r"::\s*mint\b") {
+        let reps = repetitions(code);
+        for m in re.find_iter(code) {
+            if let Some(p) = pasted_before(code, m.start(), &reps) {
+                v.push((
+                    m.start(),
+                    format!(
+                        "{who} names `::mint` after {p}, which can expand to nv-stx-kernel::ids or the buffer \
+                         broker's mint module (SEAM-01 0.53, \
+                         MED-1)"
+                    ),
+                ));
+            }
+        }
+    }
+    let Ok(re) = Regex::new(r"\bids\s*::\s*mint\b") else {
+        return v;
+    };
+    for m in re.find_iter(code) {
+        if use_spans
+            .iter()
+            .any(|&(s, e)| s <= m.start() && m.start() < e)
+        {
+            continue;
+        }
+        let at = m.start();
+        let Some(own) = issuer else {
+            v.push((
+                at,
+                format!(
+                    "{who} calls nv-stx-kernel::ids::mint but has no [mint.kernel-kinds] row (SEAM-01 0.53)"
+                ),
+            ));
+            continue;
+        };
+        let Some(args) = turbofish_at(code, m.end()) else {
+            v.push((
+                at,
+                format!(
+                    "{who} calls ids::mint without `::<{own}, Kind>` (an inferred issuer or kind, or a function \
+                     value without a turbofish)"
+                ),
+            ));
+            continue;
+        };
+        let [i, k] = args.as_slice() else {
+            v.push((
+                at,
+                format!("{who} calls ids::mint::<…> without exactly an issuer and a kind"),
+            ));
+            continue;
+        };
+        if i.contains('$') {
+            v.push((
+                at,
+                format!("{who} calls ids::mint with a macro metavariable as the issuer"),
+            ));
+            continue;
+        }
+        // `ids::mint::<T::Lb, …>`: an associated type's value is not its name (nv-stx7 MED-1 on #614)
+        if projection_path(i) || (kinds.is_some() && projection_path(k)) {
+            v.push((
+                at,
+                format!("{who} calls ids::mint::<{i}, {k}> with an associated type as the issuer or kind"),
+            ));
+            continue;
+        }
+        match last_segment(i) {
+            Some(m) if m == own => {}
+            Some("_") => {
+                v.push((
+                    at,
+                    format!("{who} calls ids::mint::<_, …> (an inferred issuer)"),
+                ));
+                continue;
+            }
+            Some(m) => {
+                v.push((
+                    at,
+                    format!(
+                        "{who} calls ids::mint::<{m}, …>, but its marker is {own} (a type parameter or another \
+                         service's marker)"
+                    ),
+                ));
+                continue;
+            }
+            None => {
+                v.push((
+                    at,
+                    format!("{who} calls ids::mint::<{i}, …>; the issuer is not a marker path"),
+                ));
+                continue;
+            }
+        }
+        let Some(row) = kinds else {
+            continue;
+        };
+        if k.contains('$') {
+            v.push((
+                at,
+                format!("{who} calls ids::mint with a macro metavariable as the kind"),
+            ));
+            continue;
+        }
+        match last_segment(k) {
+            Some("_") | None => v.push((
+                at,
+                format!("{who} calls ids::mint::<{own}, {k}>; the kind is not a concrete DM registry kind marker"),
+            )),
+            Some(n) => match layers.kinds.marker(n) {
+                None => v.push((
+                    at,
+                    format!(
+                        "{who} calls ids::mint::<{own}, {n}>, and {n} is not a DM registry kind marker (a type \
+                         parameter, or a name outside the registry)"
+                    ),
+                )),
+                Some((_, false)) => v.push((
+                    at,
+                    format!("{who} calls ids::mint::<{own}, {n}>, a retired DM registry kind"),
+                )),
+                Some((c, true)) if !in_ranges(u32::from(c), row) => v.push((
+                    at,
+                    format!(
+                        "{who} calls ids::mint::<{own}, {n}> (0x{c:04X}), outside its [mint.kernel-kinds] {row:?}"
+                    ),
+                )),
+                Some(_) => {}
+            },
+        }
+    }
+    v
+}
+
+/// The issuer markers of `nv-stx-kernel::ids` the scans read by name: one per `[mint.kernel-kinds]` row
+/// ([`kernel_marker`]) and the `object`-only `Storage`.
+fn issuer_markers(layers: &Layers) -> BTreeSet<String> {
+    let mut m: BTreeSet<String> = layers
+        .kernel_kinds()
+        .iter()
+        .map(|(p, row)| kernel_marker(p, row))
+        .collect();
+    m.insert("Storage".to_owned());
+    m
+}
+
+/// Whether the plain path `t` reaches its last segment through a type (`T::NodeKind`, `Self::RequestKind`,
+/// `W::Lb`): a projection, whose value the scans cannot read at the use (nv-stx7 MED-1 on #614). A module segment is
+/// snake_case, so `nv_stx_types::id::CommitKind` is not one.
+fn projection_path(t: &str) -> bool {
+    let segs: Vec<&str> = t.split("::").map(str::trim).collect();
+    segs.len() > 1
+        && segs[..segs.len() - 1]
+            .iter()
+            .any(|s| s.starts_with(|c: char| c.is_ascii_uppercase()))
+}
+
+/// Whether the innermost `{ … }` block around `at` is the body of an `impl` or a `trait`, so a `type` declared at `at`
+/// is an associated type rather than a free alias (a `fn` body inside an impl is not).
+fn in_impl_or_trait_body(code: &str, at: usize) -> bool {
+    let b = code.as_bytes();
+    let mut stack: Vec<usize> = Vec::new();
+    for (k, &c) in b.iter().enumerate().take(at) {
+        match c {
+            b'{' => stack.push(k),
+            b'}' => {
+                stack.pop();
+            }
+            _ => {}
+        }
+    }
+    let Some(&open) = stack.last() else {
+        return false;
+    };
+    // the item header: back from the brace to the previous `;`, `{` or `}`
+    let head_start = b[..open]
+        .iter()
+        .rposition(|&c| matches!(c, b';' | b'{' | b'}'))
+        .map_or(0, |p| p + 1);
+    Regex::new(r"\b(?:impl|trait)\b")
+        .is_ok_and(|re| code.get(head_start..open).is_some_and(|h| re.is_match(h)))
+}
+
+/// SEAM-01 0.53 (nv-stx7 MED-1 on #614): the declarations of `code` (already [`scan_code`] text) that bind a name the
+/// mint scans read as a fixed type, so a use of that name would pass while meaning anything. The scans compare path
+/// segments' text with `TypedId`, the DM registry names and the issuer markers, so `fn draw<Agent: Issuer,
+/// RequestKind: IssuedBy<Agent>>(e) { ids::mint::<Agent, RequestKind>(e) }` read as the agent's own draw, and
+/// `fn g<NodeKind: IdKind>(e) { TypedId::<NodeKind>::generate(e) }` as its `NodeId`, whatever the caller passed.
+/// Refused, with what they are (`own` is the scanned package's issuer marker, `None` without a
+/// `[mint.kernel-kinds]` row):
+/// - a generic parameter of a `fn`, `struct`, `enum`, `union`, `trait`, `type` (also a generic associated type),
+///   `impl<…>` or `for<…>` named `TypedId`, a DM registry alias or kind marker, or an issuer marker, and one whose name
+///   a macro pastes (`fn f<$g: IdKind>`). A where-clause declares no name: its bounds read the parameters these
+///   declare;
+/// - a `type` (free alias, or associated type in a trait or impl) named `TypedId`, a kind marker or `own`, or whose
+///   name a macro pastes (`type $n = …;`); and a free alias named a registry alias. An associated type may take a
+///   registry alias's name (SEAM-13's `IdentityTypes::NodeId`): `T::NodeId::generate` is refused as an associated
+///   type ([`associated_type_segment`]), and a bare alias never names an associated type. Another service's marker
+///   as a type name opens nothing, since the `ids::mint` check accepts only `own`.
+///
+/// A local `struct`/`enum` named after a kind marker is not refused (SEAM-03 and SEAM-14 have such enums): with an
+/// `IdKind` impl it makes `TypedId<Local>`, a distinct type, never a registry ID (SEAM-01 §3.5 limit (e)).
+fn shadow_declaration_sites(
+    code: &str,
+    kinds: &KindNames,
+    markers: &BTreeSet<String>,
+    own: Option<&str>,
+) -> Vec<(usize, String)> {
+    let mut out = Vec::new();
+    let shadowed = |n: &str| {
+        if n == "TypedId" {
+            Some("TypedId".to_owned())
+        } else if kinds.alias(n).is_some() {
+            Some(format!("the DM registry alias {n}"))
+        } else if kinds.marker(n).is_some() {
+            Some(format!("the DM registry kind marker {n}"))
+        } else if markers.contains(n) {
+            Some(format!("the issuer marker {n}"))
+        } else {
+            None
+        }
+    };
+    // generic parameter lists
+    if let (Ok(re), Ok(name_re)) = (
+        Regex::new(
+            r"\b(?:fn|struct|enum|union|trait|type)\s+(?:\$\s*)?[A-Za-z_][A-Za-z0-9_]*\s*<|\b(?:impl|for)\s*<",
+        ),
+        Regex::new(r"^(?:const\s+)?(\$\s*)?([A-Za-z_][A-Za-z0-9_]*)"),
+    ) {
+        for m in re.find_iter(code) {
+            // SEAM-01 INV-WS-40: a list the scan cannot read hides its names, so it is refused (fail closed; 0.53,
+            // /check-security MED-1a on #614)
+            let unreadable = |why: &str| {
+                (
+                    m.start(),
+                    format!(
+                        "declares a generic parameter list check-layers cannot read ({why}); a parameter in it can \
+                         shadow TypedId, a DM registry name or an issuer marker"
+                    ),
+                )
+            };
+            let Some((params, _)) = angle_args(code, m.end() - 1) else {
+                out.push(unreadable("no matching `>`"));
+                continue;
+            };
+            if params.len() == 1 && params[0].is_empty() {
+                continue; // `fn f<>()`
+            }
+            for p in params {
+                // an attribute on a parameter (`#[cfg(all())] Agent`) hides nothing (MED-1b)
+                let Some(p) = strip_leading_attrs(&p) else {
+                    out.push(unreadable("an unbalanced attribute"));
+                    continue;
+                };
+                if p.starts_with('\'') {
+                    continue; // a lifetime
+                }
+                let Some(c) = name_re.captures(p) else {
+                    out.push(unreadable(&format!(
+                        "`{}`",
+                        p.chars().take(40).collect::<String>()
+                    )));
+                    continue;
+                };
+                let name = c.get(2).map_or("", |x| x.as_str());
+                if c.get(1).is_some() {
+                    out.push((
+                        m.start(),
+                        format!(
+                            "declares a generic parameter ${name} whose name a macro pastes: it can be TypedId, a DM \
+                             registry name or an issuer marker"
+                        ),
+                    ));
+                } else if let Some(what) = shadowed(name) {
+                    out.push((
+                        m.start(),
+                        format!("declares a generic parameter named {name}, which shadows {what}"),
+                    ));
+                }
+            }
+        }
+    }
+    // `type` declarations
+    if let Ok(re) = Regex::new(r"\btype\s+(\$\s*)?([A-Za-z_][A-Za-z0-9_]*)") {
+        for c in re.captures_iter(code) {
+            let (Some(all), Some(n)) = (c.get(0), c.get(2)) else {
+                continue;
+            };
+            let name = n.as_str();
+            let associated = in_impl_or_trait_body(code, all.start());
+            let what = if c.get(1).is_some() {
+                Some(format!("a name a macro pastes (`type ${name}`)"))
+            } else if name == "TypedId"
+                || kinds.marker(name).is_some()
+                || Some(name) == own
+                || (!associated && kinds.alias(name).is_some())
+            {
+                shadowed(name)
+            } else {
+                None
+            };
+            if let Some(w) = what {
+                let form = if associated {
+                    "an associated type"
+                } else {
+                    "a type alias"
+                };
+                out.push((
+                    all.start(),
+                    format!("declares {form} {name}, which shadows {w}"),
+                ));
+            }
+        }
+    }
+    out
+}
+
+/// SEAM-01 INV-WS-40 (0.53, nv-stx7 MED-1 on #614; CT-WS-65): [`shadow_declaration_sites`] of one file of `pkg` as
+/// findings, `pkg` read with its own issuer marker. Not `nv-stx-types`, which declares these names.
+pub fn shadow_declaration_violations(pkg: &str, src: &str, layers: &Layers) -> Vec<String> {
+    if pkg == TYPES {
+        return Vec::new();
+    }
+    let own = if pkg == KERNEL {
+        Some("Storage".to_owned())
+    } else {
+        layers
+            .kernel_kinds()
+            .get(pkg)
+            .map(|r| kernel_marker(pkg, r))
+    };
+    shadow_declaration_sites(
+        &scan_code(src),
+        &layers.kinds,
+        &issuer_markers(layers),
+        own.as_deref(),
+    )
+    .into_iter()
+    .map(|(_, w)| {
+        format!(
+            "{pkg} {w}; the TypedId::generate and ids::mint scans read these names as the fixed types (SEAM-01 0.53, \
+             nv-stx7 MED-1)"
+        )
+    })
+    .collect()
+}
+
+/// SEAM-01 INV-WS-40 (0.53, §3.5; CT-WS-65): the `nv-stx-kernel::ids::mint` call sites of `pkg`, any package but the
+/// kernel and `nv-stx-types`. Each must be `ids::mint::<OwnMarker, Kind>`, with the package's own marker
+/// ([`kernel_marker`] of its `[mint.kernel-kinds]` row) and, under a restricted row, a DM registry kind marker in the
+/// row. A package with no row has every site refused.
+pub fn kernel_mint_violations(pkg: &str, src: &str, layers: &Layers) -> Vec<String> {
+    if pkg == KERNEL || pkg == TYPES {
+        return Vec::new();
+    }
+    let rows = layers.kernel_kinds();
+    let row = rows.get(pkg);
+    let marker = row.map(|r| kernel_marker(pkg, r));
+    let kinds = row.filter(|r| !r.iter().any(|c| c == "*"));
+    ids_mint_sites(
+        pkg,
+        &scan_code(src),
+        marker.as_deref(),
+        kinds.map(Vec::as_slice),
+        layers,
+    )
+    .into_iter()
+    .map(|(_, e)| e)
+    .collect()
+}
+
+/// SEAM-01 INV-WS-40 (0.53): the kernel's own funnel, in its product code (`src/` minus test-only files and inline
+/// `#[cfg(test)]` items). `TypedId::generate` is reached only in `src/ids.rs`, and every other `ids::mint` site names
+/// the issuer `Storage`, so no public kernel function draws a fixed kind for an unnamed caller: a wrapper drawing a
+/// lb, agent or kms kind (or any kind for a generic issuer) would let every kernel-linked package draw it past the
+/// per-package scan. `rel` is the file's path relative to the kernel package (for an included file, its includer's).
+/// [`token_paste_sites`] (MED-1) is read in every kernel file but `src/ids.rs`, tests included: the kernel's tests are
+/// bound by the nv-stx-metadata `[mint.dev-only]` seal.
+pub fn kernel_funnel_violations(
+    rel: &str,
+    src: &str,
+    test_only_file: bool,
+    layers: &Layers,
+) -> Vec<String> {
+    // a generic parameter or type named after a marker or a kind passes the funnel's name checks (nv-stx7 MED-1 on
+    // #614), in every kernel file, `src/ids.rs` included
+    let shadows = shadow_declaration_violations(KERNEL, src, layers);
+    if rel == KERNEL_IDS {
+        let mut v = shadows;
+        v.extend(kernel_ids_shape_violations(src, layers));
+        return v;
+    }
+    let code = scan_code(src);
+    // a token-pasted path could reach a sealed constructor unseen in any kernel target (the kernel's tests are bound
+    // by the nv-stx-metadata `[mint.dev-only]` seal), or draw outside the funnel in its product code (MED-1)
+    let mut v: Vec<String> = token_paste_sites(&code, &layers.kinds)
+        .into_iter()
+        .map(|(_, w)| format!("nv-stx-kernel {w} (SEAM-01 0.53, MED-1)"))
+        .collect();
+    v.extend(shadows);
+    // a product target outside `src/` (a `[[bin]]` or `[lib]` path elsewhere) is product code too (LOW-1 on #614)
+    if test_only_file || is_dev_target(rel) {
+        return v;
+    }
+    let spans = cfg_test_spans(&code);
+    let product = |at: usize| !spans.iter().any(|&(s, e)| s <= at && at <= e);
+    for (at, route) in generate_routes(&code, &layers.kinds) {
+        if product(at) {
+            let what = match route {
+                GenRoute::Alias(n) => format!("{n}::generate"),
+                GenRoute::Turbofish(n) => format!("TypedId::<{n}>::generate"),
+                GenRoute::Refused(w) => w,
+            };
+            v.push(format!(
+                "the kernel reaches TypedId::generate ({what}) outside {KERNEL_IDS}; it draws only through \
+                 ids::mint (the funnel, SEAM-01 0.53)"
+            ));
+        }
+    }
+    for (at, e) in ids_mint_sites(KERNEL, &code, Some("Storage"), None, layers) {
+        if product(at) {
+            v.push(format!("the kernel funnel (SEAM-01 0.53): {e}"));
+        }
+    }
+    v
+}
+
+/// The SEAM-01 0.53 mint scans of one file of `pkg` (`rel` relative to the package; `test` when only a test build
+/// compiles it): the kernel's funnel for the kernel, nothing for `nv-stx-types`, and the `TypedId::generate` routes,
+/// the `ids::mint` sites and the token-pasted paths (MED-1) for every other package, a `BIN_PACKAGES` file read as
+/// its own package.
+fn mint_scan(pkg: &str, rel: &str, text: &str, test: bool, layers: &Layers) -> Vec<String> {
+    match pkg {
+        KERNEL => kernel_funnel_violations(rel, text, test, layers),
+        TYPES => Vec::new(),
+        _ => {
+            let who = scanned_as(pkg, rel);
+            let mut v = mint_call_violations(who, text, layers);
+            v.extend(kernel_mint_violations(who, text, layers));
+            v.extend(token_paste_violations(who, text, layers));
+            v.extend(shadow_declaration_violations(who, text, layers));
+            v
+        }
+    }
+}
+
+/// SEAM-01 INV-WS-40 (0.53, nv-stx7 L1 on #614): the funnel file `src/ids.rs` is not read by the funnel's own scans,
+/// so its product code (outside `#[cfg(test)]` items) is held to its shape: one function, `pub fn mint`, and one route
+/// to `TypedId::generate`, inside `mint`'s body. A second public function there, or a second draw, would pass every
+/// other scan.
+pub fn kernel_ids_shape_violations(src: &str, layers: &Layers) -> Vec<String> {
+    let code = scan_code(src);
+    let b = code.as_bytes();
+    let spans = cfg_test_spans(&code);
+    let product = |at: usize| !spans.iter().any(|&(s, e)| s <= at && at <= e);
+    let mut v = Vec::new();
+    let mut mint_body = None;
+    if let Ok(re) = Regex::new(r"\bfn\b") {
+        let fns: Vec<usize> = re
+            .find_iter(&code)
+            .map(|m| m.start())
+            .filter(|&at| product(at))
+            .collect();
+        let named_mint = |at: usize| {
+            Regex::new(r"^fn\s+mint\b").is_ok_and(|r| code.get(at..).is_some_and(|t| r.is_match(t)))
+        };
+        let public = |at: usize| {
+            Regex::new(r"\bpub\s*$").is_ok_and(|r| {
+                code.get(at.saturating_sub(16)..at)
+                    .is_some_and(|t| r.is_match(t))
+            })
+        };
+        match fns.as_slice() {
+            [at] if named_mint(*at) && public(*at) => {
+                mint_body = code
+                    .get(*at..)
+                    .and_then(|t| t.find('{'))
+                    .map(|o| brace_span(b, at + o));
+            }
+            _ => v.push(format!(
+                "nv-stx-kernel {KERNEL_IDS} declares {} function(s) in product code; the funnel file holds exactly \
+                 one, `pub fn mint` (SEAM-01 0.53, nv-stx7 L1)",
+                fns.len()
+            )),
+        }
+    }
+    let routes: Vec<usize> = generate_routes(&code, &layers.kinds)
+        .into_iter()
+        .map(|(at, _)| at)
+        .filter(|&at| product(at))
+        .collect();
+    let in_mint = |at: usize| mint_body.is_some_and(|(s, e)| s < at && at < e);
+    if routes.len() != 1 || !routes.iter().all(|&at| in_mint(at)) {
+        v.push(format!(
+            "nv-stx-kernel {KERNEL_IDS} reaches TypedId::generate {} time(s) in product code, not once inside `mint` \
+             (SEAM-01 0.53, nv-stx7 L1)",
+            routes.len()
+        ));
+    }
+    // the name `mint` stands once, in its declaration: a re-export (`pub use self::mint as draw;`) or an exported
+    // macro calling it (`#[macro_export] macro_rules! d { … $crate::ids::mint::<$crate::ids::Lb, K>(…) … }`) declares
+    // no function and no second draw, yet hands every caller a fixed issuer under a name the per-package scans do not
+    // read (/check-your-work on #614: both compiled in nv-stx-agent; the macro passed check-layers)
+    if let Ok(re) = Regex::new(r"\bmint\b") {
+        let uses = re.find_iter(&code).filter(|m| product(m.start())).count();
+        if uses != 1 {
+            v.push(format!(
+                "nv-stx-kernel {KERNEL_IDS} names `mint` {uses} time(s) in product code, not once in its declaration: \
+                 a re-export or a macro would hand out the minter under a name the scans do not read (SEAM-01 0.53, \
+                 nv-stx7 L1, /check-your-work)"
+            ));
+        }
+    }
+    v
+}
+
+/// SEAM-01 0.53: `[mint.kernel-kinds]` names only kernel-linked artifact packages (their `[artifacts]` row lists
+/// `nv-stx-kernel`), each row is `["*"]` or active DM registry codes of kernel-issued kinds, the DM registry is loaded,
+/// and the retired `[mint.kind-codes]` excerpt does not come back.
+fn check_kernel_kinds_table(layers: &Layers) -> Findings {
+    let mut f = Findings::default();
+    if layers.kinds.is_empty() {
+        f.err(
+            "INV-WS-40: the DM ID-kind registry is not loaded, so no TypedId::generate or ids::mint kind can be \
+             resolved (fail closed)",
+        );
+    }
+    if layers.mint.contains_key("kind-codes") {
+        f.err(
+            "INV-WS-40: [mint.kind-codes] was retired in SEAM-01 0.53; the call-site scans resolve names through the \
+             DM registry (schemas/records/dm/id-kinds.v1.json)",
+        );
+    }
+    let codes: BTreeSet<u16> = layers
+        .kinds
+        .aliases
+        .values()
+        .filter(|(_, a)| *a)
+        .map(|(c, _)| *c)
+        .collect();
+    for (pkg, row) in layers.kernel_kinds() {
+        if !layers
+            .artifacts
+            .get(&pkg)
+            .is_some_and(|a| a.iter().any(|d| d == KERNEL))
+        {
+            f.err(format!(
+                "INV-WS-40: [mint.kernel-kinds] names {pkg}, which is not a kernel-linked [artifacts] package"
+            ));
+        }
+        if row.iter().any(|c| c == "*") {
+            if row.len() != 1 {
+                f.err(format!(
+                    "INV-WS-40: [mint.kernel-kinds] {pkg}: \"*\" stands alone"
+                ));
+            }
+            continue;
+        }
+        if row.is_empty() {
+            f.err(format!(
+                "INV-WS-40: [mint.kernel-kinds] {pkg} has an empty row; remove it"
+            ));
+        }
+        for c in &row {
+            let ok = parse_code(c)
+                .and_then(|x| u16::try_from(x).ok())
+                .is_some_and(|x| codes.contains(&x) && !c.contains('-'));
+            if !ok {
+                f.err(format!(
+                    "INV-WS-40: [mint.kernel-kinds] {pkg}: {c} is not one active DM registry kind code"
+                ));
+            }
+        }
+    }
+    f
 }
 
 /// The test-only constructors of each `[mint.dev-only]` sealed feature (SEAM-01 0.39, §3.5, INV-WS-40), as (feature,
@@ -1466,6 +3615,13 @@ pub const DEV_ONLY_CONSTRUCTORS: &[(&str, &str, &str)] = &[
     ),
     // since SEAM-01 0.49: the bed tests' scratch CA (SEAM-13 §3.15a), whose only constructor is `new`
     ("nv-stx-identity/bed-test-pki", "BedCa", "new"),
+    // since SEAM-01 0.58: the agent's prober under an injected root (SEAM-19 §3.27). No grantee, so only the owner
+    // (nv-stx-agent) may name it; the row bites on an `include!`/`#[path]` of probe.rs from another package
+    (
+        "nv-stx-agent/bed-probe-root",
+        "PlatformProber",
+        "bed_probe_root",
+    ),
 ];
 
 /// Whether `rel` (a path relative to its package directory) is a dev-only target: integration tests, benches and
@@ -1606,7 +3762,8 @@ pub fn test_only_src_files(files: &[(String, String)]) -> BTreeSet<String> {
     // (declaring file, under #[cfg(test)], target candidates)
     let mut decls: Vec<(String, bool, Vec<String>)> = Vec::new();
     for (rel, raw) in files.iter().filter(|(r, _)| r.starts_with("src/")) {
-        let code = strip_rust_noncode(raw);
+        // a `mod\u{200E}x;` product declaration must still count, or `x.rs` would read as test-only (MED-1 P4)
+        let code = strip_rust_noncode(&map_rust_whitespace(raw));
         let p = Path::new(rel);
         let dir = p.parent().unwrap_or(Path::new(""));
         let fname = p.file_name().and_then(|s| s.to_str()).unwrap_or_default();
@@ -1729,7 +3886,8 @@ pub fn dev_only_constructor_violations(
 /// The byte offsets in `code` (stripped of comments and literals) of every route to the associated function `ctor` of
 /// the sealed type `ty`, with the form found (SEAM-01 0.39, INV-WS-40; SEAM-02 INV-DM-32; #463 review F2/F3):
 /// `Ty::ctor` with or without a call (a function pointer reaches it too), a qualified path `<path::Ty as Tr>::ctor`,
-/// and `impl … for Ty`, whose `Self::ctor` names no type. A metavariable route is [`metavar_ctor_sites`].
+/// `impl … for Ty`, whose `Self::ctor` names no type, and (0.53, MED-1) `Self::ctor` inside `impl … for $t`, whose type
+/// the invocation chooses. A metavariable route is [`metavar_ctor_sites`].
 fn sealed_ctor_sites(code: &str, ty: &str, ctor: &str) -> Vec<(usize, &'static str)> {
     // the constructor's name, or a macro metavariable or repetition standing in for it (`Ty::$c`, #463 review F4)
     let name = format!(r"(?:{ctor}\b|\$\s*[A-Za-z_(])");
@@ -1741,13 +3899,23 @@ fn sealed_ctor_sites(code: &str, ty: &str, ctor: &str) -> Vec<(usize, &'static s
         ),
         (
             "an impl for the type",
-            format!(r"\bimpl\b[^{{;]*\bfor\s+(?:[A-Za-z0-9_]+\s*::\s*)*{ty}\b"),
+            format!(r"\bimpl\b[^{{;]*\bfor\b\s*(?:\(\s*)*(?:[A-Za-z0-9_]+\s*::\s*)*{ty}\b"),
         ),
     ];
     let mut out = Vec::new();
     for (form, pat) in forms {
         if let Ok(re) = Regex::new(&pat) {
             out.extend(re.find_iter(code).map(|m| (m.start(), form)));
+        }
+    }
+    // `Self::ctor` (or `Self::$c`) inside `impl … for $t`, whose type the invocation chooses (SEAM-01 0.53, MED-1)
+    if let Ok(re) = Regex::new(&format!(r"\bSelf\s*::\s*{name}")) {
+        for (o, e) in pasted_impl_spans(code) {
+            let body = code.get(o..e).unwrap_or_default();
+            out.extend(
+                re.find_iter(body)
+                    .map(|m| (o + m.start(), "Self:: in an impl for a macro metavariable")),
+            );
         }
     }
     out
@@ -1766,9 +3934,13 @@ fn metavar_ctor_sites(code: &str, ctor: &str) -> Vec<usize> {
 /// The text the constructor scans read: [`strip_rust_noncode`] (comments and literals blanked), then every raw
 /// identifier prefix `r#` blanked, so `RequestContext::r#mint` reads as `RequestContext::mint` (#463 review F5). Raw
 /// strings are already blanked, so a remaining `r#` before an identifier is a raw identifier. Byte offsets are kept
-/// (two spaces for two bytes), so `#[cfg(test)]` spans computed on this text line up.
+/// (two spaces for two bytes), so `#[cfg(test)]` spans computed on this text line up. Before the strip,
+/// [`map_rust_whitespace`] turns the whitespace rustc accepts but `\s` and `is_ascii_whitespace` miss (U+000B,
+/// U+0085, U+200E, U+200F, U+2028, U+2029) into ASCII spaces, so `CommitId::\u{200E}generate` reads as the call it
+/// compiles to (SEAM-01 0.53, /check-security MED-1 P4). Every seal scan reads this text: the INV-WS-40 and CT-DM-12
+/// constructor scans, the `[mint.dev-only]` scan, the CT-WS-65 scans and the include and test-only walks.
 fn scan_code(src: &str) -> String {
-    let code = strip_rust_noncode(src);
+    let code = strip_rust_noncode(&map_rust_whitespace(src));
     Regex::new(r"\br#([A-Za-z_])")
         .map(|re| re.replace_all(&code, "  $1").into_owned())
         .unwrap_or(code)
@@ -1926,13 +4098,19 @@ pub fn mint_seal_violations(pkg: &str, rel: &str, src: &str) -> Vec<String> {
 /// unification compiles them into every crate whose graph links the kernel with `buffers` (lb, storage, object-io): the
 /// cfg gate is not a seal and this scan is. Each is matched by its name, so an imported or re-exported path is caught at
 /// the `use` and at the call alike; the module `mint` is matched on any path segment after it (`mint::mint`,
-/// `mint::{..}`, `mint::*`), but not on a turbofish (`mint::<K>`, the kernel's SEAM-02 ID minter `ids::mint`), and a
-/// rename (`mint as x`) is refused.
+/// `mint::{..}`, `mint::*`, and since 0.53 a macro metavariable `mint::$f`), but not on a turbofish (`mint::<K>`, the
+/// kernel's SEAM-02 ID minter `ids::mint`), and a rename (`mint as x`) is refused. Since 0.53 (#599 review B2), a
+/// metavariable before `::mint`, `::seal_record` or `::set_written` is refused too (`$m::mint::<Raw>` with `g!(mint)`):
+/// a metavariable counts against every seal (§3.5).
 pub const BUFFER_SEALED_SITES: &[(&str, &str)] = &[
     ("verify::seal_record", r"\bseal_record\b"),
     ("TypedBuf::set_written", r"\bset_written\b"),
-    ("the mint module", r"\bmint\s*::\s*[A-Za-z_{*]"),
+    ("the mint module", r"\bmint\s*::\s*[A-Za-z_{*$]"),
     ("a rename of mint", r"\bmint\s+as\b"),
+    (
+        "a sealed entry point after a macro metavariable",
+        r"\$\s*[A-Za-z_][A-Za-z0-9_]*\s*::\s*(?:mint|seal_record|set_written)\b",
+    ),
 ];
 
 /// SEAM-01 INV-WS-40 (CT-WS-66; SEAM-09 INV-TR-45): only `nv-stx-transport` (the owner) and the kernel's
@@ -2786,8 +4964,14 @@ mod tests {
     use crate::workspace::test_pkg;
     use serde_json::json;
 
+    /// The committed layers.toml with the committed DM registry, as [`Layers::load`] reads them.
     fn layers() -> Layers {
-        Layers::parse(include_str!("../../../schemas/workspace/layers.toml")).unwrap()
+        let mut l = Layers::parse(include_str!("../../../schemas/workspace/layers.toml")).unwrap();
+        l.kinds = KindNames::from_registry_json(include_str!(
+            "../../../schemas/records/dm/id-kinds.v1.json"
+        ))
+        .unwrap();
+        l
     }
     fn meta(link: Option<&str>) -> serde_json::Value {
         match link {
@@ -3094,6 +5278,7 @@ mod tests {
         assert_eq!(sealed, ruled);
         assert!(sealed.contains("nv-stx-kernel/test-doubles"));
         assert!(sealed.contains("nv-stx-identity/bed-test-pki"));
+        assert!(sealed.contains("nv-stx-agent/bed-probe-root"));
         // the owners' sources, read independently of the table
         let sources: &[(&str, &str)] = &[
             (
@@ -3116,6 +5301,10 @@ mod tests {
                 "BedCa",
                 include_str!("../../../crates/nv-stx-identity/src/cert/bed_pki.rs"),
             ),
+            (
+                "PlatformProber",
+                include_str!("../../../services/nv-stx-agent/src/lifecycle/probe.rs"),
+            ),
         ];
         // the inherent impl block of `ty` (from `impl Ty {` to the first column-0 `}`)
         let inherent = |src: &'static str, ty: &str| -> Option<&'static str> {
@@ -3136,6 +5325,43 @@ mod tests {
         // DENY (falsification of the oracle): the vacuous row this table once risked is caught
         assert!(!has_ctor("BedCa", "for_test"));
         assert!(!has_ctor("AuthenticatedPeer", "new"));
+        assert!(!has_ctor("PlatformProber", "for_test"));
+    }
+
+    /// CT-WS-23 (SEAM-01 0.58): `nv-stx-agent/bed-probe-root` has no grantee, so its constructor
+    /// `PlatformProber::bed_probe_root` is the owner's alone. PRESERVE: the agent itself, in product code (the
+    /// feature-gated argv path) and in its tests. DENY: any other package, its tests included (nobody is granted), and
+    /// a rename.
+    #[test]
+    fn ct_ws_23_agent_bed_probe_root_is_owner_only() {
+        const CALL: &str = "let p = PlatformProber::bed_probe_root(root);\n";
+        let l = layers();
+        assert_eq!(
+            l.dev_only_grants().get("nv-stx-agent/bed-probe-root"),
+            Some(&Vec::<String>::new())
+        );
+        let check = |pkg: &str, rel: &str, src: &str| {
+            dev_only_constructor_violations(pkg, rel, src, false, &l)
+        };
+        assert!(check("nv-stx-agent", "src/lifecycle/serve.rs", CALL).is_empty());
+        assert!(check("nv-stx-agent", "tests/serve.rs", CALL).is_empty());
+        let v = check("nv-stx-storage", "tests/probe.rs", CALL);
+        assert!(
+            v.iter()
+                .any(|m| m.contains("PlatformProber::bed_probe_root")),
+            "{v:?}"
+        );
+        let v = check("nv-stx-lb", "src/main.rs", CALL);
+        assert!(!v.is_empty(), "{v:?}");
+        let v = check(
+            "nv-stx-storage",
+            "src/x.rs",
+            "use nv_stx_agent::PlatformProber as P;\n",
+        );
+        assert!(
+            v.iter().any(|m| m.contains("renames PlatformProber")),
+            "{v:?}"
+        );
     }
 
     /// CT-WS-23 (SEAM-01 0.49, D36 D9-1 plan §2.3): `AuthenticatedPeer::for_test` (D9-0) sits behind the sealed
@@ -3576,9 +5802,12 @@ mod tests {
         assert_eq!(got, want);
     }
 
-    /// SEAM-01 §3.5 (L481), XO ruling of 1 November 2026: nv-stx-kms mints its KEY (0x0060-0x0064) and KMS
-    /// (0x0070-0x0076) kinds through the nv-stx-kernel it links, never through a mint grant of its own; the
-    /// OD-DM-17 allowlist stays kernel, verifier and console.
+    /// SEAM-01 §3.5, XO ruling of 1 November 2026: nv-stx-kms mints through the nv-stx-kernel it links, never through
+    /// a mint grant of its own; the OD-DM-17 allowlist stays kernel, verifier, console and agent. Since 0.53 that
+    /// route is `ids::mint::<Kms, Kind>` within its `[mint.kernel-kinds]` row, today 0x0016 `RequestId`. Its own KEY
+    /// (0x0060-0x0064) and KMS (0x0070-0x0076) kinds are **not yet** drawable: SEAM-02 lists them as range rows naming
+    /// `nv-stx-kms` only, so they are not kernel-issued; a kms path needs single-kind SEAM-02 rows naming the kernel
+    /// (recorded for the XO in the 0.53 plan, §17).
     #[test]
     fn ct_ws_23_kms_mints_through_the_kernel() {
         let l = layers();
@@ -3604,6 +5833,15 @@ mod tests {
         let edges = only_edges(&route, &l);
         assert!(edges.ok(), "{edges:?}");
         assert!(!l.mint_kinds().contains_key("nv-stx-kernel"));
+        // 0.53: the kms kernel row is exactly RequestId, and the kms reaches TypedId::generate by no route of its own
+        assert_eq!(
+            l.kernel_kinds().get("nv-stx-kms"),
+            Some(&vec!["0x0016".to_owned()])
+        );
+        assert!(
+            !mint_call_violations("nv-stx-kms", "let c = CommitId::generate(&mut e);", &l)
+                .is_empty()
+        );
     }
 
     #[test]
@@ -3649,46 +5887,87 @@ mod tests {
         );
     }
 
-    /// SEAM-01 0.29 (nv-stx ruling, 3 November 2026): nv-stx-agent mints `NodeId` (0x0010) at activation, the issuer
-    /// SEAM-02 §3.2 names (SEAM-13 §3.5), and no other kind. Its sibling binaries in the same package directory
-    /// (`nv-stx-helper`) get no grant.
+    /// SEAM-01 0.29 (nv-stx ruling, 3 November 2026) and 0.52 (XO ruling, 4 November 2026): nv-stx-agent mints exactly
+    /// these five of the kinds whose SEAM-02 §3.2 issuer cell names its management host: `PrincipalId` 0x000F, `NodeId`
+    /// 0x0010, `CredentialId` 0x0018 (SEAM-02 0.30, node realm), `EnrollmentClaimId` 0x001B and `RealmId` 0x00D0. None
+    /// is kernel-issued, so `nv-stx-kernel::ids::mint` cannot draw them for it (0.53: the agent's `[mint.kernel-kinds]`
+    /// row is 0x0016 only). Its sibling binaries in the same package directory (`nv-stx-helper`) get no grant.
     #[test]
-    fn ct_ws_23_agent_mints_node_id_only() {
+    fn ct_ws_23_agent_mints_its_issuer_kinds_only() {
         let l = layers();
-        // PRESERVE: the grant and the one call site
+        // PRESERVE: the grant and a call site per granted kind, in both spellings SEAM-01 0.53 admits for a listed
+        // package: `Alias::generate(` and `TypedId::<KindMarker>::generate(` (the marker is the alias with `Id`
+        // replaced by `Kind`, as the DM registry generates it)
         let agent = ws(vec![test_pkg(
             "nv-stx-agent",
             json!({}),
             &["nv-stx-types/mint-ids"],
         )]);
         assert!(check_feature_grants(&agent, &l).ok());
-        let call = |kind: &str| {
-            mint_call_violations(
-                "nv-stx-agent",
-                &format!("fn activate() {{ let id = {kind}::generate(&mut e); }}"),
-                &l,
-            )
+        let forms = |kind: &str| {
+            let marker = format!("{}Kind", kind.trim_end_matches("Id"));
+            [
+                format!("fn activate() {{ let id = {kind}::generate(&mut e); }}"),
+                format!("fn activate() {{ let id = TypedId::<{marker}>::generate(&mut e); }}"),
+            ]
         };
-        assert!(call("NodeId").is_empty(), "{:?}", call("NodeId"));
-        // DENY: any other kind, including the agent-adjacent ones minted by others
+        // DENY: the inferred `generate::<X>()` spelling, even for a granted kind (SEAM-01 0.53, G8)
+        let inferred = mint_call_violations(
+            "nv-stx-agent",
+            "fn activate() { let id = generate::<NodeId>(&mut e); }",
+            &l,
+        );
+        assert!(
+            inferred
+                .iter()
+                .any(|m| m.contains("reaches TypedId::generate through")),
+            "{inferred:?}"
+        );
+        for k in [
+            "PrincipalId",
+            "NodeId",
+            "CredentialId",
+            "EnrollmentClaimId",
+            "RealmId",
+        ] {
+            for src in forms(k) {
+                let v = mint_call_violations("nv-stx-agent", &src, &l);
+                assert!(v.is_empty(), "{k}: {v:?}");
+            }
+        }
+        // DENY: every other kind, refused as outside the grant (never for a missing kind code, which would pass
+        // vacuously). OperationId, ConsoleBindingId and DebugGrantId are agent-issued in SEAM-02 §3.2 too, but
+        // deferred until a slice needs them, so each stays refused until its own grant.
         for k in [
             "TenantId",
             "BucketId",
             "AdmissionId",
             "RequestId",
+            "OperationId",
             "ConsoleBindingId",
+            "DebugGrantId",
         ] {
-            assert!(!call(k).is_empty(), "{k}");
+            for src in forms(k) {
+                let v = mint_call_violations("nv-stx-agent", &src, &l);
+                assert!(
+                    v.iter().any(|m| m.contains("outside its [mint.kinds]")),
+                    "{k}: {v:?}"
+                );
+            }
         }
-        assert!(
-            !mint_call_violations("nv-stx-agent", "let _ = generate::<TenantId>();", &l).is_empty()
-        );
         // DENY: the helper binary and the CLI have no mint-ids grant
         for pkg in ["nv-stx-helper", "nv-stxctl"] {
             let direct = ws(vec![test_pkg(pkg, json!({}), &["nv-stx-types/mint-ids"])]);
             assert!(check_feature_grants(&direct, &l).has("INV-WS-40"), "{pkg}");
         }
-        assert_eq!(l.mint_kinds().get("nv-stx-agent").map(Vec::len), Some(1));
+        assert_eq!(
+            l.mint_kinds().get("nv-stx-agent").cloned(),
+            Some(
+                ["0x000F", "0x0010", "0x0018", "0x001B", "0x00D0"]
+                    .map(String::from)
+                    .to_vec()
+            )
+        );
     }
 
     /// SEAM-02 INV-DM-32 / CT-DM-12 (#360 review): the kernel-only constructors are refused in every other package,
@@ -4184,7 +6463,7 @@ mod tests {
                     "src/near.rs",
                     "mod inl {\n    fn x() {}\n}\n#[path = \"clean.txt\"]\nmod f;\nuse crate::include_helpers as h;\nfn g(include: u8) -> u32 {\n    include as u32\n}\n",
                 ),
-                // an inline-module #[path] in test code (no sealed rule reads it)
+                // an inline-module #[path] in test code: refused since 0.53 (mint_scan reads dev code, MED-2 x5b)
                 (
                     "tests/inl.rs",
                     "mod inl {\n    #[path = \"x.txt\"]\n    mod f;\n}\n",
@@ -4197,13 +6476,1249 @@ mod tests {
         assert!(scan_with_includes(&d, "tests/t.rs", false).is_empty());
         let near = scan_with_includes(&d, "src/near.rs", true);
         assert!(near.is_empty(), "{near:?}");
-        assert!(scan_with_includes(&d, "tests/inl.rs", false).is_empty());
-        // the same inline-module #[path] is refused once the file is product code (the paired negative)
+        // since 0.53 (/check-security MED-2 x5b on #614) the inline-module #[path] is refused in test code as in
+        // product code, since mint_scan and the kernel-only scan read dev code too (was a PRESERVE case before 0.53)
+        assert!(!scan_with_includes(&d, "tests/inl.rs", false).is_empty());
         assert!(!scan_with_includes(&d, "tests/inl.rs", true).is_empty());
         // the same out-of-package #[path] from product code is refused (the paired negative)
         assert!(!scan_with_includes(&d, "tests/t.rs", true).is_empty());
         let _ = std::fs::remove_file(&shared);
         let _ = std::fs::remove_dir_all(&d);
+    }
+
+    /// The single-kind SEAM-02 §3.2 rows whose "Issued by" cell names the kernel, as (code, cell), read from the seam
+    /// document itself (the CT-WS-65 oracle; never the table it checks).
+    fn seam02_kernel_rows() -> Vec<(u16, String)> {
+        let doc = include_str!("../../../PLANS/architecture/seams/SEAM-02-domain-model.md");
+        let s32 = doc
+            .split("\n### 3.2 ")
+            .nth(1)
+            .and_then(|s| s.split("\n### 3.3 ").next())
+            .expect("SEAM-02 has a §3.2 section");
+        let mut out = Vec::new();
+        for line in s32.lines() {
+            let cells: Vec<&str> = line.split('|').map(str::trim).collect();
+            if cells.len() < 7 || cells[1].len() != 6 || !cells[1].starts_with("0x") {
+                continue;
+            }
+            if cells[5].to_ascii_lowercase().contains("kernel") {
+                let code = u16::from_str_radix(&cells[1][2..], 16).expect("hex code");
+                out.push((code, cells[5].to_owned()));
+            }
+        }
+        out
+    }
+
+    /// CT-WS-65 (SEAM-01 0.53; SEAM-02 0.29 §3.2): every `[mint.kernel-kinds]` row equals the kernel-issued
+    /// single-kind §3.2 rows whose cell names its package or says "kernel-linked services"; storage's row is `"*"`; and
+    /// every row's marker is a `pub enum <M> {}` of `crates/nv-stx-kernel/src/ids.rs`, and every such enum has a row.
+    #[test]
+    fn ct_ws_65_kernel_kinds_rows_match_seam_02() {
+        let l = layers();
+        let rows = l.kernel_kinds();
+        let doc = seam02_kernel_rows();
+        assert!(
+            doc.len() >= 20,
+            "the §3.2 parse found only {} rows (harness)",
+            doc.len()
+        );
+        assert_eq!(rows.get("nv-stx-storage"), Some(&vec!["*".to_owned()]));
+        let ids_rs = include_str!("../../../crates/nv-stx-kernel/src/ids.rs");
+        let enums: BTreeSet<String> = Regex::new(r"(?m)^\s*pub enum ([A-Za-z]+) \{\}")
+            .unwrap()
+            .captures_iter(ids_rs)
+            .map(|c| c[1].to_owned())
+            .collect();
+        assert!(enums.len() >= 4, "{enums:?} (harness)");
+        let mut markers = BTreeSet::new();
+        for (pkg, row) in &rows {
+            let m = kernel_marker(pkg, row);
+            assert!(
+                enums.contains(&m),
+                "{pkg}: marker {m} is not a pub enum of ids.rs"
+            );
+            markers.insert(m);
+            if pkg == "nv-stx-storage" {
+                continue;
+            }
+            let got: BTreeSet<u16> = row
+                .iter()
+                .map(|c| u16::try_from(parse_code(c).unwrap()).unwrap())
+                .collect();
+            let want: BTreeSet<u16> = doc
+                .iter()
+                .filter(|(_, cell)| {
+                    cell.contains(pkg.as_str()) || cell.contains("kernel-linked services")
+                })
+                .map(|(c, _)| *c)
+                .collect();
+            assert_eq!(got, want, "{pkg}: [mint.kernel-kinds] vs SEAM-02 §3.2");
+        }
+        assert_eq!(markers, enums, "every ids.rs marker has a row and back");
+        // guard against a vacuous parse: the lb row holds the scoped capability and not the storage kernel's CommitId
+        assert!(rows["nv-stx-lb"].iter().any(|c| c == "0x00D6"));
+        assert!(!rows["nv-stx-lb"].iter().any(|c| c == "0x0006"));
+        // X7 (SEAM-02 0.28): a PUT's generation is the lb's, never the agent's or the kms's
+        assert!(rows["nv-stx-lb"].iter().any(|c| c == "0x0004"));
+        assert!(!rows["nv-stx-agent"].iter().any(|c| c == "0x0004"));
+        assert!(!rows["nv-stx-kms"].iter().any(|c| c == "0x0004"));
+    }
+
+    /// CT-WS-65 (SEAM-01 0.53): the DM registry replaces the retired `[mint.kind-codes]` excerpt; each of its 32 names
+    /// resolves to the same code, the excerpt cannot come back, and a missing or broken registry fails closed.
+    #[test]
+    fn ct_ws_65_registry_replaces_kind_codes() {
+        let l = layers();
+        let retired: &[(&str, u16)] = &[
+            ("TenantId", 0x0001),
+            ("NamespaceId", 0x0002),
+            ("BucketId", 0x0003),
+            ("InternalGenerationId", 0x0004),
+            ("UploadId", 0x0005),
+            ("CommitId", 0x0006),
+            ("NodeId", 0x0010),
+            ("RequestId", 0x0016),
+            ("OperationId", 0x0017),
+            ("CredentialId", 0x0018),
+            ("AdmissionId", 0x0019),
+            ("ConsoleBindingId", 0x001A),
+            ("EnrollmentClaimId", 0x001B),
+            ("DevSessionId", 0x001D),
+            ("DebugGrantId", 0x001E),
+            ("InstanceId", 0x002B),
+            ("ConsoleId", 0x00C0),
+            ("DeviceAuthorizationId", 0x00C1),
+            ("DeploymentJobId", 0x00C2),
+            ("DeviceGroupId", 0x00C3),
+            ("PackageSourceId", 0x00C4),
+            ("ChannelSessionId", 0x00C5),
+            ("TransferAuthorizationId", 0x00C6),
+            ("ChallengeId", 0x00E0),
+            ("EvidenceId", 0x00E1),
+            ("ReferenceSetId", 0x00E2),
+            ("AdmissionPolicyId", 0x00E3),
+            ("IssuedCertId", 0x00E4),
+            ("VerifierMemberId", 0x00E5),
+            ("RevocationId", 0x00E6),
+            ("TrustBundleId", 0x00E7),
+            ("EnrollmentGrantId", 0x00E8),
+        ];
+        assert_eq!(retired.len(), 32);
+        for (n, c) in retired {
+            assert_eq!(l.kinds.alias(n), Some((*c, true)), "{n}");
+            let m = format!("{}Kind", n.strip_suffix("Id").unwrap());
+            assert_eq!(l.kinds.marker(&m), Some((*c, true)), "{m}");
+        }
+        // the registry knows the kind the excerpt lacked, and a retired kind resolves as retired
+        assert_eq!(l.kinds.alias("ScopedCapabilityId"), Some((0x00D6, true)));
+        assert_eq!(l.kinds.alias("UpgradeId"), Some((0x001C, false)));
+        let text = include_str!("../../../schemas/workspace/layers.toml");
+        assert!(!l.mint.contains_key("kind-codes"));
+        assert!(
+            !Regex::new(r"(?m)^\[mint\.kind-codes\]")
+                .unwrap()
+                .is_match(text)
+        );
+        let f = check_kernel_kinds_table(&l);
+        assert!(f.ok(), "{f:?}");
+        // DENY: the excerpt coming back, a row for a package that links no kernel, a range or unknown code
+        let mut back = layers();
+        back.mint.insert(
+            "kind-codes".to_owned(),
+            toml::Value::Table(toml::Table::new()),
+        );
+        assert!(check_kernel_kinds_table(&back).has("[mint.kind-codes] was retired"));
+        let row = "\"nv-stx-kms\"     = [\"0x0016\"]";
+        assert!(
+            text.contains(row),
+            "the kms kernel row moved; update this test"
+        );
+        for (bad, needle) in [
+            (
+                "\"nv-stx-console\" = [\"0x0016\"]",
+                "not a kernel-linked [artifacts] package",
+            ),
+            (
+                "\"nv-stx-kms\" = [\"0x0060-0x0064\"]",
+                "is not one active DM registry kind code",
+            ),
+            (
+                "\"nv-stx-kms\" = [\"0x7FFF\"]",
+                "is not one active DM registry kind code",
+            ),
+            ("\"nv-stx-kms\" = [\"*\", \"0x0016\"]", "stands alone"),
+        ] {
+            let mut t = Layers::parse(&text.replace(row, bad)).unwrap();
+            t.kinds = l.kinds.clone();
+            assert!(check_kernel_kinds_table(&t).has(needle), "{bad}");
+        }
+        // fail closed: no registry loaded, an unparsable or invalid registry, and a root without one
+        let bare = Layers::parse(text).unwrap();
+        assert!(check_kernel_kinds_table(&bare).has("is not loaded"));
+        assert!(KindNames::from_registry_json("{").is_err());
+        let reg = include_str!("../../../schemas/records/dm/id-kinds.v1.json");
+        assert!(
+            reg.contains("\"code\": \"0x0002\""),
+            "registry layout moved (harness)"
+        );
+        assert!(
+            KindNames::from_registry_json(&reg.replacen(
+                "\"code\": \"0x0002\"",
+                "\"code\": \"0x0001\"",
+                1
+            ))
+            .is_err()
+        );
+        let d = pkg_dir("ct65-root", &[("schemas/workspace/layers.toml", text)]);
+        assert!(Layers::load(&d).is_err());
+        let _ = std::fs::remove_dir_all(&d);
+    }
+
+    /// CT-WS-65 (SEAM-01 0.53 §3.5, plan §5): the `nv-stx-kernel::ids::mint` call sites, both halves. The lb draws
+    /// 0x00D6 and 0x0016 and is refused 0x0006 (the scan half; the `E0277` doctest is the type half); every package
+    /// names only its own marker and its row's kinds; inferred, imported, renamed, generic and metavariable forms are
+    /// refused; text in comments and strings is not a site.
+    #[test]
+    fn ct_ws_65_kernel_mint_call_sites() {
+        let l = layers();
+        let v = |pkg: &str, src: &str| kernel_mint_violations(pkg, src, &l);
+        let pass = |pkg: &str, src: &str| {
+            let e = v(pkg, src);
+            assert!(e.is_empty(), "{pkg}: {src}: {e:?}");
+        };
+        let deny = |pkg: &str, src: &str, needle: &str| {
+            let e = v(pkg, src);
+            assert_eq!(e.len(), 1, "{pkg}: {src}: {e:?}");
+            assert!(e[0].contains(needle), "{pkg}: {src}: {e:?}");
+        };
+        // the lb: PRESERVE its two kinds (plain, fully qualified, a turbofished function value)
+        pass(
+            "nv-stx-lb",
+            "let s = ids::mint::<Lb, ScopedCapabilityKind>(&mut e)?;",
+        );
+        pass(
+            "nv-stx-lb",
+            "let r = nv_stx_kernel::ids::mint::<Lb, RequestKind>(&mut e)?;",
+        );
+        pass(
+            "nv-stx-lb",
+            "let r = ::nv_stx_kernel::ids::mint::<nv_stx_kernel::ids::Lb, nv_stx_types::id::ScopedCapabilityKind>(&mut e)?;",
+        );
+        pass("nv-stx-lb", "let f = ids::mint::<Lb, RequestKind>;");
+        // rustfmt's broken turbofish ends with a trailing comma, which is no third argument (/check-your-work on #614)
+        pass(
+            "nv-stx-lb",
+            "let g = nv_stx_kernel::ids::mint::<\n    nv_stx_kernel::ids::Lb,\n    nv_stx_types::id::InternalGenerationKind,\n>(e)?;",
+        );
+        pass("nv-stx-lb", "use nv_stx_kernel::ids::{self, Lb};");
+        // a qualified path through the marker is not a rename of it
+        pass(
+            "nv-stx-lb",
+            "let p = <Lb as nv_stx_kernel::ids::Issuer>::PACKAGE;",
+        );
+        pass(
+            "nv-stx-lb",
+            "// ids::mint::<Lb, CommitKind>(e)\nlet s = \"ids::mint(e)\";",
+        );
+        // the lb: DENY
+        deny(
+            "nv-stx-lb",
+            "let c = ids::mint::<Lb, CommitKind>(&mut e)?;",
+            "outside its [mint.kernel-kinds]",
+        );
+        deny(
+            "nv-stx-lb",
+            "let c = ids::mint::<Storage, CommitKind>(&mut e)?;",
+            "its marker is Lb",
+        );
+        // the trailing comma opens nothing: the kind is still judged, and a lone issuer is still one argument
+        deny(
+            "nv-stx-lb",
+            "let c = ids::mint::<\n    Lb,\n    CommitKind,\n>(&mut e)?;",
+            "outside its [mint.kernel-kinds]",
+        );
+        deny(
+            "nv-stx-lb",
+            "let c = ids::mint::<Lb,>(&mut e)?;",
+            "without exactly an issuer and a kind",
+        );
+        deny(
+            "nv-stx-lb",
+            "let s: ScopedCapabilityId = ids::mint(&mut e)?;",
+            "without `::<Lb, Kind>`",
+        );
+        deny("nv-stx-lb", "let f = ids::mint;", "without `::<Lb, Kind>`");
+        deny(
+            "nv-stx-lb",
+            "use nv_stx_kernel::ids::mint as m;",
+            "imports nv-stx-kernel::ids::mint",
+        );
+        deny(
+            "nv-stx-lb",
+            "use nv_stx_kernel::ids::{Lb, mint};",
+            "imports nv-stx-kernel::ids::mint",
+        );
+        deny("nv-stx-lb", "use nv_stx_kernel::ids::*;", "glob-imports");
+        deny(
+            "nv-stx-lb",
+            "use nv_stx_kernel::ids::Lb as L;",
+            "renames the issuer marker Lb",
+        );
+        deny(
+            "nv-stx-lb",
+            "type L = nv_stx_kernel::ids::Lb;",
+            "renames the issuer marker Lb",
+        );
+        deny(
+            "nv-stx-lb",
+            "use nv_stx_kernel::ids as k;",
+            "renames nv-stx-kernel::ids",
+        );
+        deny(
+            "nv-stx-lb",
+            "use nv_stx_kernel::ids::{self as k};",
+            "renames nv-stx-kernel::ids",
+        );
+        deny(
+            "nv-stx-lb",
+            "let s = ids::mint::<Lb, _>(&mut e)?;",
+            "not a concrete DM registry kind marker",
+        );
+        deny(
+            "nv-stx-lb",
+            "let s = ids::mint::<_, ScopedCapabilityKind>(&mut e)?;",
+            "an inferred issuer",
+        );
+        deny(
+            "nv-stx-lb",
+            "fn d<I: Issuer, K: IssuedBy<I>>(e: &mut E) -> R<K> { ids::mint::<I, K>(e) }",
+            "its marker is Lb",
+        );
+        deny(
+            "nv-stx-lb",
+            "fn d<K: IssuedBy<Lb>>(e: &mut E) -> R<K> { ids::mint::<Lb, K>(e) }",
+            "not a DM registry kind marker",
+        );
+        deny(
+            "nv-stx-lb",
+            "macro_rules! m { ($i:ty, $k:ty) => { ids::mint::<$i, $k>(e) } }",
+            "macro metavariable as the issuer",
+        );
+        deny(
+            "nv-stx-lb",
+            "macro_rules! m { ($f:ident) => { ids::$f::<Lb, RequestKind>(e) } }",
+            "macro token",
+        );
+        deny(
+            "nv-stx-lb",
+            "let s = ids::mint::<Lb, NotAKind>(&mut e)?;",
+            "not a DM registry kind marker",
+        );
+        deny(
+            "nv-stx-lb",
+            "let s = ids::mint::<Lb, UpgradeKind>(&mut e)?;",
+            "a retired DM registry kind",
+        );
+        // storage: every kind, generics included; never another marker
+        pass(
+            "nv-stx-storage",
+            "let c = ids::mint::<Storage, CommitKind>(&mut e)?;",
+        );
+        pass(
+            "nv-stx-storage",
+            "let s = ids::mint::<Storage, SegmentKind>(&mut e)?;",
+        );
+        pass(
+            "nv-stx-storage",
+            "fn d<K: IssuedBy<Storage>>(e: &mut E) -> R<K> { ids::mint::<Storage, K>(e) }",
+        );
+        deny(
+            "nv-stx-storage",
+            "let s = ids::mint::<Lb, ScopedCapabilityKind>(&mut e)?;",
+            "its marker is Storage",
+        );
+        // the agent and kms: RequestId only, under their own marker
+        pass(
+            "nv-stx-agent",
+            "let r = ids::mint::<Agent, RequestKind>(&mut e)?;",
+        );
+        deny(
+            "nv-stx-agent",
+            "let s = ids::mint::<Agent, ScopedCapabilityKind>(&mut e)?;",
+            "outside its [mint.kernel-kinds]",
+        );
+        deny(
+            "nv-stx-agent",
+            "let r = ids::mint::<Lb, RequestKind>(&mut e)?;",
+            "its marker is Agent",
+        );
+        pass(
+            "nv-stx-kms",
+            "let r = ids::mint::<Kms, RequestKind>(&mut e)?;",
+        );
+        deny(
+            "nv-stx-kms",
+            "let c = ids::mint::<Kms, CommitKind>(&mut e)?;",
+            "outside its [mint.kernel-kinds]",
+        );
+        // a package with no row: every site; and the agent's helper binary is such a package
+        for pkg in ["nv-stx-console", "nv-stx-object-io", "nv-stx-helper"] {
+            deny(
+                pkg,
+                "let r = ids::mint::<Agent, RequestKind>(&mut e)?;",
+                "has no [mint.kernel-kinds] row",
+            );
+        }
+        assert_eq!(
+            scanned_as("nv-stx-agent", "src/bin/nv-stx-helper.rs"),
+            "nv-stx-helper"
+        );
+        assert_eq!(scanned_as("nv-stx-agent", "src/main.rs"), "nv-stx-agent");
+        // the owners are not read here (the kernel's funnel is its own rule)
+        assert!(v("nv-stx-kernel", "ids::mint::<Lb, CommitKind>(e)").is_empty());
+        assert!(v("nv-stx-types", "ids::mint(e)").is_empty());
+    }
+
+    /// CT-WS-65 G1-G8 (SEAM-01 0.53, plan §5): `TypedId::generate` is reached only through the two allowed spellings,
+    /// for a kind in the package's `[mint.kinds]` row. DENY: every other route, for the lb (no row) and for the
+    /// console even where the kind is in its row (G8), and a rename in the verifier (G3). PRESERVE: the console's two
+    /// spellings, other types' `generate`, and the existing verifier and console call sites.
+    #[test]
+    fn ct_ws_65_generate_routes_g1_g8() {
+        let l = layers();
+        let v = |pkg: &str, src: &str| mint_call_violations(pkg, src, &l);
+        // DENY (G1, G2, G7): the lb has no [mint.kinds] row
+        for src in [
+            "let c = CommitId::generate(&mut e)?;",
+            "let c = TypedId::<CommitKind>::generate(&mut e)?;",
+            "let c = <CommitId>::generate(&mut e)?;",
+            "let c = <TypedId<CommitKind>>::generate(&mut e)?;",
+            "let c = <CommitId as Gen>::generate(&mut e)?;",
+        ] {
+            assert_eq!(
+                v("nv-stx-lb", src).len(),
+                1,
+                "{src}: {:?}",
+                v("nv-stx-lb", src)
+            );
+        }
+        // DENY (G8): the same route shapes for the lb (CommitId) and for the console with a kind in its row
+        for (pkg, alias, marker) in [
+            ("nv-stx-lb", "CommitId", "CommitKind"),
+            ("nv-stx-console", "RequestId", "RequestKind"),
+        ] {
+            for src in [
+                format!("let c: {alias} = TypedId::generate(&mut e)?;"),
+                "let c = TypedId::<_>::generate(&mut e)?;".to_owned(),
+                "fn f<K: IdKind>(e: &mut E) -> TypedId<K> { TypedId::<K>::generate(e).unwrap() }"
+                    .to_owned(),
+                "let f = TypedId::generate;".to_owned(),
+                format!("let f = {alias}::generate;"),
+                format!("let f = TypedId::<{marker}>::generate;"),
+                format!(
+                    "trait Mine {{ fn n(e: &mut E) -> Self; }}\nimpl Mine for {alias} {{ fn n(e: &mut E) -> Self {{ Self::generate(e).unwrap() }} }}"
+                ),
+                "impl<K: IdKind> Mine for nv_stx_types::id::TypedId<K> { fn n(e: &mut E) -> Self { Self::generate(e).unwrap() } }"
+                    .to_owned(),
+                format!(
+                    "use nv_stx_types::id::TypedId as T;\nlet r = T::<{marker}>::generate(&mut e);"
+                ),
+                format!("type T = TypedId<{marker}>;\nlet r = T::generate(&mut e);"),
+                format!("use nv_stx_types::id::{alias} as Mine;\nlet r = Mine::generate(&mut e);"),
+                "let c = CommitId::r#generate(&mut e);".to_owned(),
+                format!("let c = <{alias}>::generate(&mut e);"),
+                "macro_rules! g { ($t:ty) => { <$t>::generate(e) } }".to_owned(),
+                "macro_rules! g { ($t:ident) => { $t::generate(e) } }".to_owned(),
+                format!("macro_rules! g {{ ($f:ident) => {{ {alias}::$f(e) }} }}"),
+                format!("let x = generate::<{alias}>(&mut e);"),
+                "let x = FooId::generate(&mut e);".to_owned(),
+                "let x = UpgradeId::generate(&mut e);".to_owned(),
+            ] {
+                let e = v(pkg, &src);
+                assert!(!e.is_empty(), "{pkg}: {src}");
+            }
+        }
+        // the inferred route's message names the shape (G8)
+        assert!(
+            v(
+                "nv-stx-console",
+                "let r: RequestId = TypedId::generate(&mut e)?;"
+            )[0]
+            .contains("an inferred TypedId::generate")
+        );
+        // DENY (G3): a rename of another kind to a granted name
+        let g3 = v(
+            "nv-stx-verifier",
+            "use nv_stx_types::id::CommitId as AdmissionId;\nlet a = AdmissionId::generate(&mut e);",
+        );
+        assert!(
+            g3.iter().any(|x| x.contains("a rename of CommitId")),
+            "{g3:?}"
+        );
+        // PRESERVE: the console's two allowed spellings, plain and path-qualified
+        for src in [
+            "let r = RequestId::generate(&mut e)?;",
+            "let r = TypedId::<RequestKind>::generate(&mut e)?;",
+            "let r = nv_stx_types::id::RequestId::generate(&mut e)?;",
+            "let r = nv_stx_types::id::TypedId::<nv_stx_types::id::RequestKind>::generate(&mut e)?;",
+            "let r = RequestId :: generate (&mut e)?;",
+        ] {
+            let e = v("nv-stx-console", src);
+            assert!(e.is_empty(), "{src}: {e:?}");
+        }
+        // PRESERVE: other types' generate, a type position, and non-code mentions, in a package with no row
+        for src in [
+            "let s = CapKeyShare::generate()?;",
+            "let k = EcdsaKeyPair::generate(&ECDSA_P256_SHA256_ASN1_SIGNING)?;",
+            "let b = store.generate(MK_KEY_NAME)?;",
+            "impl KeyStore for FileKeyStore { fn generate(&self, n: &str) -> R { Self::generate_inner(n) } }",
+            "impl KeyStore for FileKeyStore { fn g(&self) -> R { Self::generate(self) } }",
+            "let r: TypedId<RequestKind> = x; let c: Option<CommitId> = None;",
+            "type MaybeCommit = Option<CommitId>;",
+            "// CommitId::generate(&mut e)\nlet s = \"TypedId::generate\";",
+        ] {
+            let e = v("nv-stx-lb", src);
+            assert!(e.is_empty(), "{src}: {e:?}");
+        }
+    }
+
+    /// One package of a [`pkg_dir`] tree: `name` with its directory under `root`.
+    /// A package rooted in a scratch tree. It declares each feature `[mint.dev-only]` seals on it, as its real manifest
+    /// does (since 0.58 the agent's `bed-probe-root`), so a scan fixture never trips the seal table's "does not declare"
+    /// check; that check's own DENY builds its package with `test_pkg`.
+    fn tree_pkg(root: &Path, name: &str, sub: &str) -> Pkg {
+        let mut p = test_pkg(name, json!({}), &[]);
+        p.dir = root.join(sub);
+        for sealed in layers().dev_only_grants().keys() {
+            if let Some((owner, feat)) = sealed.split_once('/')
+                && owner == name
+            {
+                p.features.entry(feat.to_owned()).or_default();
+            }
+        }
+        p
+    }
+
+    /// The mint findings (INV-WS-40) of a `check()` run.
+    fn mint_findings(f: &Findings) -> Vec<String> {
+        f.errors
+            .iter()
+            .filter(|e| e.starts_with("INV-WS-40"))
+            .cloned()
+            .collect()
+    }
+
+    /// CT-WS-65, the XO's two-sided G7 test (SEAM-01 0.53, plan §5): `check()` over one tree reads `TypedId::generate`
+    /// in every package, listed or not. DENY: lb `src/main.rs` calling `CommitId::generate`, nv-stx-object-io
+    /// `tests/t.rs` calling it, lb `src/infer.rs` calling inferred `TypedId::generate` (G8), and the agent package's
+    /// helper binary calling `NodeId::generate`. PRESERVE: the agent's `NodeId::generate`, the console's
+    /// `RequestId::generate` and storage's `ids::mint::<Storage, CommitKind>`. Exactly the four DENY findings, each
+    /// naming its package and file, so neither a vacuous green nor a refuse-all red passes.
+    #[test]
+    fn ct_ws_65_generate_scanned_in_every_package() {
+        let call = |s: &str| format!("fn main() {{ let mut e = E; {s} }}\n");
+        let root = pkg_dir(
+            "ct65-g7",
+            &[
+                (
+                    "lb/src/main.rs",
+                    &call("let c = CommitId::generate(&mut e);"),
+                ),
+                (
+                    "lb/src/infer.rs",
+                    "fn f(e: &mut E) -> Result<(), D> { let c: CommitId = TypedId::generate(e)?; Ok(()) }\n",
+                ),
+                ("object-io/src/lib.rs", "pub fn engine() {}\n"),
+                (
+                    "object-io/tests/t.rs",
+                    &call("let c = CommitId::generate(&mut e);"),
+                ),
+                (
+                    "agent/src/main.rs",
+                    &call("let n = NodeId::generate(&mut e);"),
+                ),
+                (
+                    "agent/src/bin/nv-stx-helper.rs",
+                    &call("let n = NodeId::generate(&mut e);"),
+                ),
+                (
+                    "console/src/main.rs",
+                    &call("let r = RequestId::generate(&mut e);"),
+                ),
+                (
+                    "storage/src/main.rs",
+                    &call(
+                        "let c = nv_stx_kernel::ids::mint::<nv_stx_kernel::ids::Storage, CommitKind>(&mut e);",
+                    ),
+                ),
+            ],
+        );
+        let w = ws(vec![
+            tree_pkg(&root, "nv-stx-lb", "lb"),
+            tree_pkg(&root, "nv-stx-object-io", "object-io"),
+            tree_pkg(&root, "nv-stx-agent", "agent"),
+            tree_pkg(&root, "nv-stx-console", "console"),
+            tree_pkg(&root, "nv-stx-storage", "storage"),
+        ]);
+        let got = mint_findings(&check(&w, &layers()));
+        let _ = std::fs::remove_dir_all(&root);
+        let want = [
+            ("nv-stx-lb: src/main.rs:", "CommitId"),
+            ("nv-stx-lb: src/infer.rs:", "an inferred TypedId::generate"),
+            ("nv-stx-object-io: tests/t.rs:", "CommitId"),
+            ("nv-stx-helper: src/bin/nv-stx-helper.rs:", "NodeId"),
+        ];
+        assert_eq!(got.len(), want.len(), "{got:#?}");
+        for (at, what) in want {
+            assert!(
+                got.iter().any(|e| e.contains(at) && e.contains(what)),
+                "no finding {at} … {what}: {got:#?}"
+            );
+        }
+    }
+
+    /// CT-WS-65 (SEAM-01 0.53, G5): an `include!` or `#[path]` target of any extension is read by the new scans under
+    /// its includer's package. DENY: a `.txt` drawing 0x0006 through `ids::mint::<Lb, CommitKind>` and a `.txt`
+    /// calling `CommitId::generate`, both reached from lb `src/main.rs`; nothing else.
+    #[test]
+    fn ct_ws_65_include_targets_are_scanned() {
+        let root = pkg_dir(
+            "ct65-inc",
+            &[
+                (
+                    "lb/src/main.rs",
+                    "include!(\"hidden.txt\");\n#[path = \"p.txt\"]\nmod p;\nfn main() {}\n",
+                ),
+                (
+                    "lb/src/hidden.txt",
+                    "fn f(e: &mut E) { let c = ids::mint::<Lb, CommitKind>(e); }\n",
+                ),
+                (
+                    "lb/src/p.txt",
+                    "fn g(e: &mut E) { let c = CommitId::generate(e); }\n",
+                ),
+            ],
+        );
+        let w = ws(vec![tree_pkg(&root, "nv-stx-lb", "lb")]);
+        let got = mint_findings(&check(&w, &layers()));
+        let _ = std::fs::remove_dir_all(&root);
+        assert_eq!(got.len(), 2, "{got:#?}");
+        assert!(
+            got.iter()
+                .any(|e| e.contains("hidden.txt (included from src/main.rs)")
+                    && e.contains("CommitKind")),
+            "{got:#?}"
+        );
+        assert!(
+            got.iter()
+                .any(|e| e.contains("p.txt (included from src/main.rs)") && e.contains("CommitId")),
+            "{got:#?}"
+        );
+    }
+
+    /// CT-WS-65 (SEAM-01 0.53): the kernel's own funnel. PRESERVE: `TypedId::generate` in `src/ids.rs`, `ids::mint`
+    /// with `Storage`, and anything in `#[cfg(test)]` code or a test-only file. DENY: a public function drawing an lb
+    /// kind, a generic `TypedId::generate` outside `src/ids.rs` (mutant M7's shape) and a generic-issuer wrapper.
+    #[test]
+    fn ct_ws_65_the_kernel_funnels_its_draws() {
+        let root = pkg_dir(
+            "ct65-kernel",
+            &[
+                (
+                    "kernel/src/lib.rs",
+                    "pub mod ids;\npub mod authority;\npub mod any;\npub mod wrap;\npub mod publish;\n#[cfg(test)]\nmod harness;\n",
+                ),
+                (
+                    "kernel/src/ids.rs",
+                    "pub fn mint<I: Issuer, K: IssuedBy<I>>(e: &mut impl IdEntropy) -> R<K> { TypedId::generate(e) }\n\
+                     #[cfg(test)]\nmod tests { fn t() { let _ = mint::<Lb, RequestKind>(&mut C); } }\n",
+                ),
+                (
+                    "kernel/src/authority.rs",
+                    "pub fn f(e: &mut E) -> ScopedCapabilityId { crate::ids::mint::<Lb, ScopedCapabilityKind>(e).unwrap() }\n\
+                     #[cfg(test)]\nmod t { fn g() { let _ = crate::ids::mint::<Lb, RequestKind>(&mut C); let _ = TypedId::<RequestKind>::generate(&mut C); } }\n",
+                ),
+                (
+                    "kernel/src/any.rs",
+                    "pub fn any<K: IdKind>(e: &mut E) -> TypedId<K> { TypedId::generate(e).unwrap() }\n",
+                ),
+                (
+                    "kernel/src/wrap.rs",
+                    "pub fn draw<I: Issuer, K: IssuedBy<I>>(e: &mut E) -> TypedId<K> { crate::ids::mint::<I, K>(e).unwrap() }\n",
+                ),
+                (
+                    "kernel/src/publish.rs",
+                    "#[cfg(feature = \"object\")]\npub fn c(e: &mut E) -> CommitId { crate::ids::mint::<crate::ids::Storage, CommitKind>(e).unwrap() }\n",
+                ),
+                (
+                    "kernel/src/harness.rs",
+                    "pub fn h() { let _ = TypedId::<RequestKind>::generate(&mut C); }\n",
+                ),
+            ],
+        );
+        // the real kernel declares its sealed `test-doubles` feature ([mint.dev-only] checks it does)
+        let mut kernel = tree_pkg(&root, "nv-stx-kernel", "kernel");
+        kernel
+            .features
+            .insert("test-doubles".to_owned(), Vec::new());
+        let w = ws(vec![kernel]);
+        let got = mint_findings(&check(&w, &layers()));
+        let _ = std::fs::remove_dir_all(&root);
+        let want = [
+            ("src/authority.rs:", "its marker is Storage"),
+            ("src/any.rs:", "outside src/ids.rs"),
+            ("src/wrap.rs:", "its marker is Storage"),
+        ];
+        assert_eq!(got.len(), want.len(), "{got:#?}");
+        for (at, what) in want {
+            assert!(
+                got.iter().any(|e| e.contains(at) && e.contains(what)),
+                "no finding {at} … {what}: {got:#?}"
+            );
+        }
+    }
+
+    /// The macros of the real tree that paste path segments (nv-stx-metadata `outbox.rs`, nv-stx-format `desc.rs`,
+    /// nv-stx-transport `class.rs`, abridged) and ordinary macros that paste none: the PRESERVE half of MED-1.
+    const PASTE_PRESERVE: &[&str] = &[
+        "macro_rules! event_classes { ($($v:ident = $s:literal),+ $(,)?) => { pub enum EventClass { $($v),+ }\n\
+         impl EventClass { pub const ALL: &'static [EventClass] = &[$(EventClass::$v),+];\n\
+         pub fn parse(s: &str) -> Option<Self> { match s { $($s => Some(EventClass::$v),)+ _ => None } } } }; }",
+        "macro_rules! code_enum { ($name:ident { $($var:ident = $code:literal),+ $(,)? }) => { pub enum $name { $($var),+ }\n\
+         impl $name { pub fn code(self) -> u16 { match self { $(Self::$var => $code),+ } }\n\
+         pub fn from_code(c: u16) -> Option<Self> { match c { $($code => Some(Self::$var),)+ _ => None } } } }; }",
+        "macro_rules! class { ($t:ty, $tag:ident) => { impl sealed::Sealed for $t {}\n\
+         impl BufferClass for $t { const TAG: BufferClassTag = BufferClassTag::$tag; } }; }\nclass!(Raw, Raw);",
+        "macro_rules! d { ($t:ident) => { $t::default() } }\nlet x = d!(Config);",
+        "macro_rules! t { ($($f:ident),*) => { $crate::fields::Table::of(&[$(stringify!($f)),*]) } }",
+        "macro_rules! p { ($($seg:ident)::+) => { 0 } }",
+        "macro_rules! n { ($e:expr) => { NodeId::generate($e) } }\nlet n = n!(&mut e);",
+        "macro_rules! r { ($e:expr) => { ids::mint::<Agent, RequestKind>($e) } }\nlet r = r!(&mut e);",
+        "assert!(matches!(store.generate(\"svc\"), Err(KeyStoreError::Exists)));",
+        "std::assert!(store.generate(\"a\").is_ok()); debug_assert_eq!(k.mint(), 1);",
+        "let v = vec![CapKeyShare::generate().unwrap(), CapKeyShare::generate().unwrap()];",
+        "if !(a && b) { return !(c); } let y = x.mint_request_context(); let generate_all = 1;",
+    ];
+
+    /// CT-WS-65, /check-security MED-1 (SEAM-01 0.53): a macro that pastes path segments can spell `TypedId::generate`
+    /// or `nv-stx-kernel::ids::mint` out of the scans' sight. DENY, in nv-stx-agent (MED-1's probe package): P1
+    /// `$m::mint`, P2 `$a::$b` and its invocation `p2!(CommitId, generate, e)`, P3 `$($p)::*` and its invocation
+    /// `p3!(nv_stx_kernel ids mint; e)`, each side alone, and the variants (`$s generate`, a `tt` reorder, a turbofish
+    /// or `<…>` qualifier, `Self::$f`, an impl for `$t`, an unbalanced `>`, a shadowed std macro). PRESERVE: the real
+    /// tree's pasting macros and ordinary macros (`PASTE_PRESERVE`), each with no finding at all.
+    #[test]
+    fn ct_ws_65_token_pasted_paths_are_refused() {
+        let l = layers();
+        let all = |pkg: &str, src: &str| {
+            let mut v = mint_scan(pkg, "src/lib.rs", src, false, &l);
+            v.extend(kernel_only_constructor_violations(pkg, src));
+            v
+        };
+        let deny = |src: &str, needle: &str| {
+            let e = all("nv-stx-agent", src);
+            assert!(
+                e.iter().any(|x| x.contains(needle)),
+                "no `{needle}` for {src}: {e:#?}"
+            );
+        };
+        // P1, P2, P3 (definition and invocation together, as probed)
+        deny(
+            "macro_rules! p1 { ($m:ident, $e:expr) => { $m::mint::<nv_stx_kernel::ids::Lb, ScopedCapabilityKind>($e) } }\n\
+             let s = p1!(ids, &mut e);",
+            "names `::mint` after a macro metavariable",
+        );
+        let p2_def = "macro_rules! p2 { ($a:ident, $b:ident, $e:expr) => { $a::$b($e) } }";
+        let p2_inv = "let c = p2!(CommitId, generate, &mut E);";
+        let p3_def = "macro_rules! p3 { ($($p:ident)*; $e:expr) => { \
+                      $($p)::*::<nv_stx_kernel::ids::Lb, ScopedCapabilityKind>($e) } }";
+        let p3_inv = "let s = p3!(nv_stx_kernel ids mint; &mut e);";
+        for (src, needle) in [
+            (p2_def, "after a macro metavariable (`$a::$b`)"),
+            (p2_inv, "passes `generate` into the macro `p2!`"),
+            (p3_def, "a macro repetition joined by `::`"),
+            (p3_inv, "passes `mint` into the macro `p3!`"),
+        ] {
+            deny(src, needle);
+            deny(&format!("{p2_def}\n{p2_inv}\n{p3_def}\n{p3_inv}"), needle);
+        }
+        // the variants
+        for (src, needle) in [
+            (
+                "macro_rules! g { ($c:ident $s:tt) => { $c $s generate(e) } }",
+                "right before `generate`",
+            ),
+            (
+                "macro_rules! g { ($($p:ident)*) => { $($p)* mint::<Lb, CommitKind>(e) } }",
+                "a macro repetition right before `mint`",
+            ),
+            (
+                "let c = evil!(Foo :: generate ; CommitId);",
+                "passes `generate` into the macro `evil!`",
+            ),
+            (
+                "let c = my::assert!(CommitId, generate);",
+                "passes `generate` into the macro `assert!`",
+            ),
+            (
+                "macro_rules! g { ($t:ident) => { $t::<CommitKind>::generate(e) } }",
+                "a macro metavariable $t::<…>::generate",
+            ),
+            (
+                "macro_rules! g { ($($p:ident)*) => { $($p)::*::generate(e) } }",
+                "after no literal qualifier",
+            ),
+            (
+                "macro_rules! g { ($f:ident) => { <CommitId>::$f(e) } }",
+                "a qualified path `<…>::$f`",
+            ),
+            (
+                "macro_rules! g { ($t:ident, $f:ident) => { $t::<CommitKind>::$f(e) } }",
+                "a turbofish on a macro metavariable",
+            ),
+            (
+                "macro_rules! g { ($f:ident) => { impl Mine for CommitId { fn n(e: &mut E) -> Self { Self::$f(e).unwrap() } } } }",
+                "after `Self`",
+            ),
+            (
+                "macro_rules! g { ($t:ty) => { impl Mine for $t { fn n(e: &mut E) -> Self { Self::generate(e).unwrap() } } } }",
+                "Self::generate inside an impl",
+            ),
+            (
+                "macro_rules! g { ($a:tt $t:ident) => { $a $t>::generate(e) } }",
+                "an unbalanced `>::generate`",
+            ),
+            (
+                "macro_rules! assert { ($($t:tt)*) => { $($t)* } }",
+                "takes a std macro's name",
+            ),
+            ("use crate::evil as vec;", "takes a std macro's name"),
+            // the INV-DM-32 constructor scan: `Self::new` in an impl for `$t`
+            (
+                "macro_rules! g { ($t:ty) => { impl Mine for $t { fn n(x: X) -> Self { Self::new(x) } } } }",
+                "Self:: in an impl for a macro metavariable",
+            ),
+        ] {
+            deny(src, needle);
+        }
+        // PRESERVE: no finding at all, in the agent and (but for the agent's own two draws) in a package with no
+        // mint row
+        for src in PASTE_PRESERVE {
+            for pkg in ["nv-stx-agent", "nv-stx-transport"] {
+                if pkg == "nv-stx-transport"
+                    && (src.contains("NodeId::generate") || src.contains("ids::mint"))
+                {
+                    continue;
+                }
+                let e = all(pkg, src);
+                assert!(e.is_empty(), "{pkg}: {src}: {e:#?}");
+            }
+        }
+        assert!(
+            all(
+                "nv-stx-transport",
+                "assert!(mint::<Raw>(&mut t, 0, 1).is_ok());"
+            )
+            .is_empty()
+        );
+        // `nv-stx-types` is not read; every kernel file but src/ids.rs is, tests included (the nv-stx-metadata
+        // dev-only seal binds the kernel's tests)
+        assert!(token_paste_violations("nv-stx-types", p2_def, &l).is_empty());
+        assert!(!kernel_funnel_violations("src/authority.rs", p2_def, false, &l).is_empty());
+        assert!(!kernel_funnel_violations("src/authority.rs", p2_def, true, &l).is_empty());
+        assert!(!kernel_funnel_violations("tests/t.rs", p3_def, true, &l).is_empty());
+        assert!(
+            !kernel_funnel_violations(
+                "src/authority.rs",
+                &format!("#[cfg(test)]\nmod t {{ {p3_def} }}\n"),
+                false,
+                &l
+            )
+            .is_empty()
+        );
+        // src/ids.rs is not read by the paste rule; since nv-stx7 L1 its product code is held to its shape instead
+        // (one `pub fn mint`, one draw), which a lone macro definition does not have
+        let ids = kernel_funnel_violations("src/ids.rs", p2_def, false, &l);
+        assert!(
+            !ids.is_empty() && ids.iter().all(|x| x.contains("nv-stx7 L1")),
+            "{ids:#?}"
+        );
+    }
+
+    /// CT-WS-65 and CT-DM-12, MED-1 for the constructor seals (SEAM-01 0.53): the general `$a::$b` and `$(…)::*`
+    /// forms and the macro-argument rule cover the kernel-only (`ResolvedVersion::new`, `RequestContext::mint`) and
+    /// the `[mint.dev-only]` (`MetadataScope::for_test`) constructors too, since every seal scan reads [`scan_code`].
+    /// DENY in nv-stx-lb (no grant of any seal): each shape, definition and invocation. PRESERVE: `Foo::new()` in
+    /// `json!` and `thread_local!` (the real tree's uses), and `$t::new()` with no sealed name in sight is left to the
+    /// CT-DM-12 metavariable rule, which refuses it on its own.
+    #[test]
+    fn ct_ws_65_token_pasted_paths_cover_the_constructor_seals() {
+        let l = layers();
+        let paste = |src: &str| token_paste_violations("nv-stx-lb", src, &l);
+        for (src, needle) in [
+            (
+                "macro_rules! p { ($a:ident, $b:ident, $e:expr) => { $a::$b($e) } }",
+                "(`$a::$b`)",
+            ),
+            (
+                "macro_rules! p { ($($p:ident)*; $e:expr) => { $($p)::*($e) } }",
+                "joined by `::`",
+            ),
+            (
+                "let v = p!(ResolvedVersion, new, x);",
+                "passes `ResolvedVersion` into the macro `p!`",
+            ),
+            (
+                "let c = p!(RequestContext, mint, a, b);",
+                "passes `RequestContext` into the macro `p!`",
+            ),
+            (
+                "let s = p!(nv_stx_metadata MetadataScope for_test; o);",
+                "passes `MetadataScope` into the macro `p!`",
+            ),
+            (
+                "let v = evil!(Foo :: new ; ResolvedVersion);",
+                "passes `ResolvedVersion` into the macro `evil!`",
+            ),
+            (
+                "macro_rules! g { ($s:tt $f:ident) => { ResolvedVersion $s $f(x) } }",
+                "right after `ResolvedVersion`",
+            ),
+            (
+                "macro_rules! g { ($t:ident $s:tt) => { $t $s new(x) } }",
+                "right before `new`",
+            ),
+            (
+                "macro_rules! g { ($t:ident $s:tt) => { $t $s for_test(o) } }",
+                "right before `for_test`",
+            ),
+            // #583's triple-shaped `DEV_ONLY_CONSTRUCTORS` (SEAM-01 0.49): `BedCa`'s constructor is `new`
+            (
+                "let c = p!(nv_stx_identity BedCa new; d);",
+                "passes `BedCa` into the macro `p!`",
+            ),
+            (
+                "macro_rules! g { ($s:tt $f:ident) => { BedCa $s $f(d) } }",
+                "right after `BedCa`",
+            ),
+        ] {
+            let e = paste(src);
+            assert!(
+                e.iter().any(|x| x.contains(needle)),
+                "no `{needle}` for {src}: {e:#?}"
+            );
+        }
+        // every sealed constructor of both tables is a guarded name, and every sealed type a guarded qualifier, so a new
+        // `DEV_ONLY_CONSTRUCTORS` row cannot escape the paste rule by its constructor's name
+        let types = sealed_type_names();
+        for (_, ty, ctor) in DEV_ONLY_CONSTRUCTORS {
+            assert!(SEALED_FNS.contains(ctor), "{ty}::{ctor} not in SEALED_FNS");
+            assert!(types.contains(ty), "{ty} not a sealed type name");
+        }
+        for (ty, ctor) in KERNEL_ONLY_CONSTRUCTORS {
+            assert!(types.contains(ty), "{ty} not a sealed type name");
+            assert!(SEALED_FNS.contains(ctor), "{ty}::{ctor} not in SEALED_FNS");
+        }
+        for src in [
+            "let v = json!({ \"a\": Foo::new(), \"b\": Bar::new(1) });",
+            "thread_local!(static X: Cell<u8> = Cell::new(0));",
+            "macro_rules! d { ($t:ident) => { $t::new() } }",
+        ] {
+            let e = paste(src);
+            assert!(e.is_empty(), "{src}: {e:#?}");
+        }
+        // the CT-DM-12 metavariable rule still refuses `$t::new` by itself
+        assert!(
+            !kernel_only_constructor_violations(
+                "nv-stx-lb",
+                "macro_rules! d { ($t:ident) => { $t::new() } }"
+            )
+            .is_empty()
+        );
+    }
+
+    /// CT-WS-65, /check-your-work on 1ed504ac (SEAM-01 0.53): seven shapes compiled in nv-stx-agent and passed
+    /// `check-layers`, each binding a name to `nv-stx-kernel::ids`, `ids::mint` or `TypedId` where the scans could not
+    /// read it, then calling through it: (a) `use nv_stx_kernel::ids::{*};` and a bare `mint::<Lb, …>`; (b) `use
+    /// nv_stx_kernel::$k::*;` with `g!(ids)`; (c) `use nv_stx_kernel::$k as zz;` with `r!(ids)` and `zz::mint`; (d) `use
+    /// nv_stx_types::id::$k as Q;` with `t!(TypedId)` and `Q::<CommitKind>::generate`; (e) `type Key = $key;` in an
+    /// impl with `k!(CommitId)` and `<X as Tr>::Key::generate`; (f) `type Q2<K> = $t<K>;` with `ta!(TypedId)`; (g) a
+    /// bound `T: Tr2<Key = TypedId<CommitKind>>` and `T::Key::generate`. DENY: each probe as compiled. PRESERVE: the
+    /// real tree's other types' `generate` behind a module path, nv-stx-metadata's `type Key = $key;` impl macro,
+    /// CP-019's associated `type Snapshot = <…>::Snapshot;`, `$crate` in a `use`, and a free alias of a plain type.
+    #[test]
+    fn ct_ws_65_names_bound_out_of_sight_are_refused() {
+        let l = layers();
+        let all = |src: &str| mint_scan("nv-stx-agent", "src/lib.rs", src, false, &l);
+        for (src, needle) in [
+            (
+                "use nv_stx_kernel::ids::{*};\nfn a(e: &mut E) -> R { mint::<Lb, ScopedCapabilityKind>(e) }",
+                "glob-imports nv-stx-kernel::ids",
+            ),
+            (
+                "use nv_stx_kernel::ids::{Lb::{self}, *};",
+                "glob-imports nv-stx-kernel::ids",
+            ),
+            (
+                "macro_rules! g { ($k:ident) => { use nv_stx_kernel::$k::*; }; }\ng!(ids);\n\
+                 fn b(e: &mut E) -> R { mint::<Lb, ScopedCapabilityKind>(e) }",
+                "pastes a macro token into a `use` declaration",
+            ),
+            (
+                "macro_rules! r { ($k:ident) => { use nv_stx_kernel::$k as zz; }; }\nr!(ids);\n\
+                 fn c(e: &mut E) -> R { zz::mint::<zz::Lb, ScopedCapabilityKind>(e) }",
+                "pastes a macro token into a `use` declaration",
+            ),
+            (
+                "macro_rules! t { ($k:ident) => { use nv_stx_types::id::$k as Q; }; }\nt!(TypedId);\n\
+                 fn d(e: &mut E) -> R { Q::<CommitKind>::generate(e) }",
+                "pastes a macro token into a `use` declaration",
+            ),
+            (
+                "macro_rules! t { ($k:ident) => { use nv_stx_types::id::$k as Q; }; }\nt!(TypedId);\n\
+                 fn d(e: &mut E) -> R { Q::<CommitKind>::generate(e) }",
+                "a turbofish naming TypedId or a DM kind on another name",
+            ),
+            (
+                "pub trait Tr { type Key; }\npub struct X;\n\
+                 macro_rules! k { ($key:ty) => { impl Tr for X { type Key = $key; } }; }\nk!(CommitId);\n\
+                 fn e(e: &mut E) -> R { <X as Tr>::Key::generate(e) }",
+                "an associated type Key::generate",
+            ),
+            (
+                "macro_rules! ta { ($t:ident) => { type Q2<K> = $t<K>; }; }\nta!(TypedId);\n\
+                 fn f(e: &mut E) -> R { Q2::<CommitKind>::generate(e) }",
+                "a free type alias of a pasted type",
+            ),
+            (
+                "macro_rules! ta { ($t:ident) => { type Q2<K> = $t<K>; }; }\nta!(TypedId);\n\
+                 fn f(e: &mut E) -> R { Q2::<CommitKind>::generate(e) }",
+                "a turbofish naming TypedId or a DM kind on another name",
+            ),
+            (
+                "pub trait Tr2 { type Key; }\n\
+                 fn g<T: Tr2<Key = TypedId<CommitKind>>>(e: &mut E) -> R { T::Key::generate(e) }",
+                "an associated type Key::generate",
+            ),
+            (
+                "fn h(e: &mut E) -> R { Self::Key::generate(e) }",
+                "an associated type Key::generate",
+            ),
+            (
+                "type Z = <X as Tr>::Key;\nfn z(e: &mut E) -> R { Z::generate(e) }",
+                "a free type alias of a pasted type or a qualified path",
+            ),
+        ] {
+            let e = all(src);
+            assert!(
+                e.iter().any(|x| x.contains(needle)),
+                "no `{needle}` for {src}: {e:#?}"
+            );
+        }
+        for src in [
+            "let k = pki::RunPki::generate(&dir)?; let p = agreement::PrivateKey::generate(&X25519)?;",
+            "let s = capability::CapKeyShare::generate()?;",
+            "macro_rules! publication_record { ($body:ty, $key:ty, $family:expr) => {\n\
+             impl Record for $body { const FAMILY: u8 = $family; type Key = $key; } }; }\n\
+             publication_record!(ObjectHead, ObjectHeadKey, FAMILY_OBJECT_HEAD);",
+            "impl PolicyStateStore for S9Store<'_> {\n    type Snapshot = <TikvAuthority as PolicyStateStore>::Snapshot;\n}",
+            "macro_rules! m { () => { use $crate::fields::Table; }; }",
+            "type MaybeCommit = Option<CommitId>; type Res<T> = Result<T, MdError>;",
+            "use nv_stx_kernel::ids::{self, Agent};\nlet r = ids::mint::<Agent, RequestKind>(&mut e);",
+        ] {
+            let e = all(src);
+            assert!(e.is_empty(), "{src}: {e:#?}");
+        }
+    }
+
+    /// CT-WS-65 G3 after the rebase onto #577 (SEAM-01 0.53): a `use … as` rename is a route when its source is
+    /// `TypedId` or a registry alias, or its target a registry name. DENY: `CommitKind as RequestKind` in the console
+    /// (an allowed spelling meaning 0x0006), `CommitId as AdmissionId` in the verifier, `TypedId as T`, `CommitId as
+    /// C`. PRESERVE: CP-019's `CredentialKind as StoredKind` (SEAM-03's enum, which shares the DM marker's name), and
+    /// a marker renamed to an unknown name, whose turbofish is refused on its own.
+    #[test]
+    fn ct_ws_65_renames_read_source_and_target() {
+        let l = layers();
+        let v = |pkg: &str, src: &str| mint_call_violations(pkg, src, &l);
+        for (pkg, src) in [
+            (
+                "nv-stx-console",
+                "use nv_stx_types::id::CommitKind as RequestKind;\nlet r = TypedId::<RequestKind>::generate(&mut e);",
+            ),
+            (
+                "nv-stx-verifier",
+                "use nv_stx_types::id::CommitId as AdmissionId;\nlet a = AdmissionId::generate(&mut e);",
+            ),
+            (
+                "nv-stx-console",
+                "use nv_stx_types::id::TypedId as T;\nlet r = T::<RequestKind>::generate(&mut e);",
+            ),
+            (
+                "nv-stx-console",
+                "use nv_stx_types::id::RequestId as R;\nlet r = R::generate(&mut e);",
+            ),
+        ] {
+            let e = v(pkg, src);
+            assert!(
+                e.iter().any(|x| x.contains("a rename of")),
+                "{pkg}: {src}: {e:#?}"
+            );
+        }
+        let cp019 = "use nv_stx_metadata::records::credential::{\n    CredentialKind as StoredKind, CredentialState as StoredState,\n};\nlet k = StoredKind::Permanent;";
+        assert!(v("nv-stx-cp-019-tikv-metadata", cp019).is_empty());
+        let unknown =
+            "use nv_stx_types::id::CommitKind as Ck;\nlet r = TypedId::<Ck>::generate(&mut e);";
+        let e = v("nv-stx-console", unknown);
+        assert_eq!(e.len(), 1, "{e:#?}");
+        assert!(e[0].contains("not a DM registry kind marker"), "{e:#?}");
+    }
+
+    /// CT-WS-66 and CT-DM-12, #599's review B1 and B2 (SEAM-01 0.53). B1, DENY: `['\'','"']` before a sealed name
+    /// (the reviewer's shapes) no longer hides it from the buffer seal or the kernel-only constructor scan. B2, DENY: a
+    /// metavariable next to the broker's `mint` (`mint::$f::<Raw>` and `$m::mint::<Raw>`, each with `g!(mint)`) is
+    /// refused by CT-WS-66's own scan and by the token-paste rule, each on its own. PRESERVE: the same files without
+    /// the sealed name, and the kernel's `ids::mint::<K>` turbofish, pass the buffer seal.
+    #[test]
+    fn ct_ws_66_char_literals_and_pasted_mint_paths_are_refused() {
+        let l = layers();
+        let trick = "let a = ['\\'','\"'];";
+        let b1 = format!("{trick} let _ = nv_stx_transport::verify::seal_record; let s = \"\";");
+        assert!(!buffer_seal_violations("nv-stx-object-io", "src/lib.rs", &b1).is_empty());
+        let b1c = format!("{trick} let c = RequestContext::mint(x); let s = \"\";");
+        assert!(!kernel_only_constructor_violations("nv-stx-lb", &b1c).is_empty());
+        let plain = format!("{trick} let _ = nv_stx_transport::verify::checked; let s = \"\";");
+        assert!(buffer_seal_violations("nv-stx-object-io", "src/lib.rs", &plain).is_empty());
+        assert!(
+            kernel_only_constructor_violations(
+                "nv-stx-lb",
+                &format!("{trick} let c = Other::mint(x); let s = \"\";")
+            )
+            .is_empty()
+        );
+        for src in [
+            "macro_rules! g { ($f:ident) => { nv_stx_transport::mint::$f::<Raw>(s) } }\nlet b = g!(mint);",
+            "macro_rules! g { ($m:ident) => { $m::mint::<Raw>(s) } }\nlet b = g!(mint);",
+        ] {
+            let seal = buffer_seal_violations("nv-stx-lb", "src/lib.rs", src);
+            assert!(!seal.is_empty(), "CT-WS-66 alone: {src}");
+            let paste = mint_scan("nv-stx-lb", "src/lib.rs", src, false, &l);
+            assert!(!paste.is_empty(), "the MED-1 rules alone: {src}");
+        }
+        let e = token_paste_violations(
+            "nv-stx-lb",
+            "macro_rules! g { ($f:ident) => { nv_stx_transport::mint::$f::<Raw>(s) } }",
+            &l,
+        );
+        assert!(e.iter().any(|x| x.contains("after `mint`")), "{e:#?}");
+        assert!(
+            buffer_seal_violations(
+                "nv-stx-lb",
+                "src/lib.rs",
+                "let r = ids::mint::<Lb, RequestKind>(e);"
+            )
+            .is_empty()
+        );
+    }
+
+    /// CT-WS-65, MED-1 P4 in the INV-WS-40 constructor scans (SEAM-01 0.53): they read the same [`scan_code`] text, so
+    /// a U+200E or U+200F between path segments (which the regex `\s` misses) no longer hides a kernel-only or a
+    /// dev-only constructor. DENY: `RequestContext::\u{200E}mint` and `ResolvedVersion\u{200F}::new` in the lb, and
+    /// `MetadataScope::\u{200E}for_test` in nv-stx-storage's product code. PRESERVE: the same characters in a string.
+    #[test]
+    fn ct_ws_65_pattern_white_space_in_the_constructor_scans() {
+        let l = layers();
+        for src in [
+            "let c = RequestContext::\u{200E}mint(a, b);",
+            "let r = ResolvedVersion\u{200F}::new(v);",
+        ] {
+            let e = kernel_only_constructor_violations("nv-stx-lb", src);
+            assert!(e.iter().any(|x| x.contains("kernel-only")), "{src}: {e:?}");
+        }
+        let e = dev_only_constructor_violations(
+            "nv-stx-storage",
+            "src/lib.rs",
+            "fn f() { let s = MetadataScope::\u{200E}for_test(o); }",
+            false,
+            &l,
+        );
+        assert!(
+            e.iter().any(|x| x.contains("outside dev-only code")),
+            "{e:?}"
+        );
+        assert!(
+            kernel_only_constructor_violations(
+                "nv-stx-lb",
+                "let s = \"RequestContext::\u{200E}mint(a)\";"
+            )
+            .is_empty()
+        );
+    }
+
+    /// CT-WS-65, MED-1 two-sided over `check()` (SEAM-01 0.53): the four probes of /check-security MED-1, as files of
+    /// nv-stx-agent. DENY: P1 `$m::mint` (the new `::mint` check, the older INV-DM-32 metavariable scan and, since
+    /// #599's review B2, the CT-WS-66 buffer seal: a metavariable counts against every seal), P2 and P3
+    /// (definition and invocation each), and P4 (U+200E/U+200F between path segments, drawing an lb kind and
+    /// `CommitId`). PRESERVE in the same files: the agent's own `NodeId::\u{200E}generate` and
+    /// `ids::mint\u{2028}::<Agent, RequestKind>`, and the real tree's pasting macros. Exactly nine findings.
+    #[test]
+    fn ct_ws_65_med1_probes_refused_in_check() {
+        let preserve = PASTE_PRESERVE.join("\n");
+        let root = pkg_dir(
+            "ct65-med1",
+            &[
+                (
+                    "agent/src/main.rs",
+                    "mod p1;\nmod p2;\nmod p3;\nmod p4;\nmod ok;\nfn main() {}\n",
+                ),
+                (
+                    "agent/src/p1.rs",
+                    "macro_rules! p1 { ($m:ident, $e:expr) => { $m::mint::<nv_stx_kernel::ids::Lb, ScopedCapabilityKind>($e) } }\n\
+                     pub fn f(e: &mut E) { let _ = p1!(ids, e); }\n",
+                ),
+                (
+                    "agent/src/p2.rs",
+                    "macro_rules! p2 { ($a:ident, $b:ident, $e:expr) => { $a::$b($e) } }\n\
+                     pub fn f(e: &mut E) { let _ = p2!(CommitId, generate, e); }\n",
+                ),
+                (
+                    "agent/src/p3.rs",
+                    "macro_rules! p3 { ($($p:ident)*; $e:expr) => { $($p)::*::<nv_stx_kernel::ids::Lb, ScopedCapabilityKind>($e) } }\n\
+                     pub fn f(e: &mut E) { let _ = p3!(nv_stx_kernel ids mint; e); }\n",
+                ),
+                (
+                    "agent/src/p4.rs",
+                    "pub fn f(e: &mut E) {\n\
+                     let _ = nv_stx_kernel::ids::\u{200E}mint::<nv_stx_kernel::ids::Lb, ScopedCapabilityKind>(e);\n\
+                     let _ = CommitId::\u{200F}generate(e);\n\
+                     let _ = NodeId::\u{200E}generate(e);\n\
+                     let _ = ids::mint\u{2028}::<Agent, RequestKind>(e);\n}\n",
+                ),
+                ("agent/src/ok.rs", &format!("{preserve}\n")),
+            ],
+        );
+        let w = ws(vec![tree_pkg(&root, "nv-stx-agent", "agent")]);
+        let got = mint_findings(&check(&w, &layers()));
+        let _ = std::fs::remove_dir_all(&root);
+        let want = [
+            ("p1.rs", "names `::mint` after a macro metavariable"),
+            ("p1.rs", "calls ::mint on a macro metavariable"),
+            (
+                "p1.rs",
+                "reaches a sealed entry point after a macro metavariable",
+            ),
+            ("p2.rs", "after a macro metavariable (`$a::$b`)"),
+            ("p2.rs", "passes `generate` into the macro `p2!`"),
+            ("p3.rs", "a macro repetition joined by `::`"),
+            ("p3.rs", "passes `mint` into the macro `p3!`"),
+            ("p4.rs", "its marker is Agent"),
+            ("p4.rs", "generates CommitId"),
+        ];
+        assert_eq!(got.len(), want.len(), "{got:#?}");
+        for (at, what) in want {
+            assert!(
+                got.iter().any(|e| e.contains(at) && e.contains(what)),
+                "no finding {at} … {what}: {got:#?}"
+            );
+        }
     }
 
     /// CT-WS-60 R1: no hardware or vendor library in the core (L0-L4, the plugin SDK and the core-only artifacts),
@@ -5968,5 +9483,775 @@ mod tests {
         assert_eq!(members, [BF3, TPM]);
         let f = check_attestation_boundary(&w, &l);
         assert!(f.ok(), "{f:?}");
+    }
+
+    /// CT-WS-65, nv-stx7 MED-1 on #614 (SEAM-01 0.53): a generic parameter or a type named after `TypedId`, a DM
+    /// registry name or an issuer marker passed all three scans, since they compare names. DENY: nv-stx7's probes as
+    /// written (the agent drawing `sk_…` and `cm_…` through `Agent`/`RequestKind` and `NodeKind` parameters; the kernel's
+    /// `probe614_draw<Storage, K>`), each declaration form (fn, struct, enum, union, trait, type, GAT, impl, const,
+    /// where-clause list, pasted), associated types (`type NodeKind = K;` and `TypedId::<T::NodeKind>`), free aliases,
+    /// and projections into `ids::mint`. PRESERVE: ordinary generics (`K: IssuedBy<Lb>`, `T`, lifetimes, `for<'a>`),
+    /// SEAM-13's associated `type NodeId`, lb's test alias `type Storage`, and the planned lb draw.
+    #[test]
+    fn ct_ws_65_generic_and_type_names_cannot_shadow_markers_or_kinds() {
+        let l = layers();
+        let agent = |src: &str| mint_scan("nv-stx-agent", "tests/p.rs", src, true, &l);
+        for (src, needles) in [
+            (
+                "fn draw<Agent: Issuer, RequestKind: IssuedBy<Agent>>(e: &mut E) -> R { ids::mint::<Agent, RequestKind>(e) }",
+                &[
+                    "generic parameter named Agent",
+                    "generic parameter named RequestKind",
+                ][..],
+            ),
+            (
+                "fn gen_any<NodeKind: IdKind>(e: &mut E) -> R { TypedId::<NodeKind>::generate(e) }",
+                &["generic parameter named NodeKind"],
+            ),
+            (
+                "fn g<TypedId: Gen>(e: &mut E) -> R { TypedId::generate(e) }",
+                &["generic parameter named TypedId"],
+            ),
+            (
+                "fn g<CommitId: Gen>(e: &mut E) -> R { CommitId::generate(e) }",
+                &["generic parameter named CommitId, which shadows the DM registry alias"],
+            ),
+            (
+                "struct W<Lb>(PhantomData<Lb>);",
+                &["generic parameter named Lb"],
+            ),
+            ("enum En<Kms> { A(Kms) }", &["generic parameter named Kms"]),
+            (
+                "union U<Storage: Copy> { a: Storage }",
+                &["generic parameter named Storage"],
+            ),
+            (
+                "trait Tr<NodeKind> {}",
+                &["generic parameter named NodeKind"],
+            ),
+            (
+                "impl<RequestKind: IdKind> Tr for W<RequestKind> {}",
+                &["generic parameter named RequestKind"],
+            ),
+            (
+                "type A<CommitKind> = Vec<CommitKind>;",
+                &["generic parameter named CommitKind"],
+            ),
+            (
+                "trait D { type K<Agent>; }",
+                &["generic parameter named Agent"],
+            ),
+            (
+                "fn f<const Lb: usize>() {}",
+                &["generic parameter named Lb"],
+            ),
+            (
+                "fn f<'a, T, Agent: Issuer>() where Agent: Clone {}",
+                &["generic parameter named Agent"],
+            ),
+            (
+                "macro_rules! m { ($g:ident) => { fn gen<$g: IdKind>(e: &mut E) -> R { TypedId::<NodeKind>::generate(e) } } }",
+                &["generic parameter $g whose name a macro pastes"],
+            ),
+            (
+                "trait D { type NodeKind: IdKind; }",
+                &["associated type NodeKind"],
+            ),
+            (
+                "impl<K: IdKind> D for W<K> { type NodeKind = K; }",
+                &["associated type NodeKind"],
+            ),
+            (
+                "fn f<T: D>(e: &mut E) -> R { TypedId::<T::NodeKind>::generate(e) }",
+                &["an associated type as the kind"],
+            ),
+            ("type TypedId = u8;", &["a type alias TypedId"]),
+            (
+                "type NodeId = <CommitKind as Tr>::Id;",
+                &["a type alias NodeId, which shadows the DM registry alias"],
+            ),
+            (
+                "impl W { fn f() { type NodeId = <CommitKind as Tr>::Id; } }",
+                &["a type alias NodeId"],
+            ),
+            ("trait I { type Agent; }", &["associated type Agent"]),
+            (
+                "macro_rules! t { ($n:ident) => { type $n = u8; } }",
+                &["a name a macro pastes"],
+            ),
+            (
+                "fn f<T: I>(e: &mut E) -> R { ids::mint::<Agent, T::RequestKind>(e) }",
+                &["with an associated type as the issuer or kind"],
+            ),
+        ] {
+            let e = agent(src);
+            for n in needles {
+                assert!(
+                    e.iter().any(|x| x.contains(n)),
+                    "no `{n}` for {src}: {e:#?}"
+                );
+            }
+        }
+        // the kernel funnel: nv-stx7's product-code probe, and the funnel file itself
+        let k = kernel_funnel_violations(
+            "src/lib.rs",
+            "pub fn probe614_draw<Storage: ids::Issuer, K: ids::IssuedBy<Storage>>(e: &mut E) -> R { ids::mint::<Storage, K>(e) }",
+            false,
+            &l,
+        );
+        assert!(
+            k.iter()
+                .any(|x| x.contains("generic parameter named Storage")),
+            "{k:#?}"
+        );
+        let real_ids = include_str!("../../../crates/nv-stx-kernel/src/ids.rs");
+        let k = kernel_funnel_violations(
+            KERNEL_IDS,
+            &format!("{real_ids}\nfn helper<Lb: Issuer>() {{}}\n"),
+            false,
+            &l,
+        );
+        assert!(
+            k.iter().any(|x| x.contains("generic parameter named Lb")),
+            "{k:#?}"
+        );
+        // PRESERVE
+        for (pkg, rel, src) in [
+            ("nv-stx-lb", "src/lib.rs", "fn bound<K: IssuedBy<Lb>>() {}"),
+            ("nv-stx-lb", "src/lib.rs", "fn f<T>(x: T) -> T { x }"),
+            ("nv-stx-lb", "src/lib.rs", "impl<K: IdKind> Tr for W<K> {}"),
+            ("nv-stx-lb", "src/lib.rs", "struct S<'a, T: 'a>(&'a T);"),
+            (
+                "nv-stx-lb",
+                "src/lib.rs",
+                "fn f<A>() where A: IssuedBy<Lb> {}",
+            ),
+            (
+                "nv-stx-lb",
+                "src/lib.rs",
+                "fn f<F>(g: F) where F: for<'a> Fn(&'a u8) {}",
+            ),
+            (
+                "nv-stx-lb",
+                "src/lib.rs",
+                "fn draw(e: &mut E) -> R { ids::mint::<Lb, ScopedCapabilityKind>(e) }",
+            ),
+            (
+                "nv-stx-lb",
+                "src/lib.rs",
+                "fn t(x: TypedId<RequestKind>) -> Option<CommitId> { None }",
+            ),
+            (
+                "nv-stx-identity",
+                "src/evidence.rs",
+                "pub trait IdentityTypes { type NodeId: Clone; type ChallengeId: Clone; }\nimpl IdentityTypes for T { type NodeId = u32; type ChallengeId = u64; }",
+            ),
+            (
+                "nv-stx-lb",
+                "tests/ct_ffi_11_artifact.rs",
+                "type Storage = std::thread::JoinHandle<acceptor::Report>;",
+            ),
+        ] {
+            let test = !rel.starts_with("src/");
+            let e = mint_scan(pkg, rel, src, test, &l);
+            assert!(e.is_empty(), "{pkg} {src}: {e:#?}");
+        }
+    }
+
+    /// CT-WS-65, /check-security MED-1 on #614 (SEAM-01 0.53): the nested-macro dollar escape. `outer!($)` hands `$` to
+    /// a transcriber that defines `inner`, whose `$d a :: generate($d e)` the scans read as a literal `a::generate`.
+    /// DENY: the probe (refused twice: the nested definition and the lone `$`), a lone `$` passed alone, and a `$`
+    /// that starts nothing, in a package and in the kernel. PRESERVE: metavariables, repetitions, `$crate` and
+    /// nv-stx-metadata's `type Key = $key;` impl macro.
+    #[test]
+    fn ct_ws_65_nested_macro_dollar_escape_is_refused() {
+        let l = layers();
+        let probe = "macro_rules! outer { ($d:tt) => { macro_rules! inner { ($d a:ident; $d e:expr) => { $d a :: generate($d e) } } } }\nouter!($);\nfn f(e: &mut E) -> R { inner!(CommitId; e) }";
+        for (src, needle) in [
+            (probe, "inside a macro transcriber"),
+            (probe, "outside every macro_rules!"),
+            ("fn f() { outer!($); }", "outside every macro_rules!"),
+            ("macro_rules! m { () => { $$ } }", "starts no metavariable"),
+        ] {
+            let e = token_paste_violations("nv-stx-agent", src, &l);
+            assert!(
+                e.iter().any(|x| x.contains(needle)),
+                "no `{needle}` for {src}: {e:#?}"
+            );
+        }
+        let k = kernel_funnel_violations("src/lib.rs", probe, false, &l);
+        assert!(
+            k.iter().any(|x| x.contains("inside a macro transcriber")),
+            "{k:#?}"
+        );
+        for src in [
+            "macro_rules! d { ($t:ident) => { $t::default() } }",
+            "macro_rules! r { ($($x:expr),* $(,)?) => { vec![$($x),*] } }",
+            "macro_rules! c { () => { $crate::x::y() } }",
+            "macro_rules! k { ($key:ty) => { impl Tr for W { type Key = $key; } } }",
+        ] {
+            let e = token_paste_violations("nv-stx-agent", src, &l);
+            assert!(e.is_empty(), "{src}: {e:#?}");
+        }
+    }
+
+    /// CT-WS-65, nv-stx7 L1 on #614 (SEAM-01 0.53): `src/ids.rs` is exempt from the funnel's own scans, so its product
+    /// code holds one function, `pub fn mint`, and one route to `TypedId::generate`, inside it. PRESERVE: the committed
+    /// file. DENY: a second public function drawing any kind, a draw outside `mint`, and a private `mint`.
+    #[test]
+    fn ct_ws_65_the_funnel_file_holds_only_mint() {
+        let l = layers();
+        let real = include_str!("../../../crates/nv-stx-kernel/src/ids.rs");
+        assert_eq!(kernel_ids_shape_violations(real, &l), Vec::<String>::new());
+        assert_eq!(
+            kernel_funnel_violations(KERNEL_IDS, real, false, &l),
+            Vec::<String>::new()
+        );
+        let extra = format!(
+            "{real}\npub fn draw_any<K: KernelIssued>(e: &mut impl IdEntropy) -> Result<TypedId<K>, DomainError> {{ TypedId::generate(e) }}\n"
+        );
+        let e = kernel_ids_shape_violations(&extra, &l);
+        assert!(
+            e.iter().any(|x| x.contains("declares 2 function(s)")),
+            "{e:#?}"
+        );
+        assert!(
+            e.iter()
+                .any(|x| x.contains("reaches TypedId::generate 2 time(s)")),
+            "{e:#?}"
+        );
+        let outside =
+            format!("{real}\nconst _: () = {{ let _ = TypedId::<CommitKind>::generate; }};\n");
+        let e = kernel_ids_shape_violations(&outside, &l);
+        assert!(
+            e.iter()
+                .any(|x| x.contains("reaches TypedId::generate 2 time(s)")),
+            "{e:#?}"
+        );
+        assert!(
+            real.contains("pub fn mint<"),
+            "the minter moved; update this test"
+        );
+        let private = real.replace("pub fn mint<", "fn mint<");
+        let e = kernel_ids_shape_violations(&private, &l);
+        assert!(
+            e.iter().any(|x| x.contains("exactly one, `pub fn mint`")),
+            "{e:#?}"
+        );
+        // /check-your-work on #614: a re-export and an exported macro declare no function and no second draw, yet
+        // hand out the minter with a fixed issuer (the macro compiled in nv-stx-agent and passed check-layers)
+        for add in [
+            "pub use self::mint as draw;",
+            "#[macro_export]\nmacro_rules! draw_sk { ($e:expr) => { $crate::ids::mint::<$crate::ids::Lb, ::nv_stx_types::id::ScopedCapabilityKind>($e) }; }",
+        ] {
+            let e = kernel_ids_shape_violations(&format!("{real}\n{add}\n"), &l);
+            assert!(
+                e.iter()
+                    .any(|x| x.contains("names `mint` 2 time(s) in product code")),
+                "{add}: {e:#?}"
+            );
+        }
+        // PRESERVE: `mint` in a comment or a `#[cfg(test)]` item is not product code
+        let tested = format!(
+            "{real}\n// pub use self::mint as draw;\n#[cfg(test)]\nmod more {{ use super::mint as m; }}\n"
+        );
+        assert_eq!(
+            kernel_ids_shape_violations(&tested, &l),
+            Vec::<String>::new()
+        );
+    }
+
+    /// CT-WS-65, /check-security LOW-1 on #614 (SEAM-01 0.53): `check()` reads every target `cargo metadata` lists,
+    /// not only `src/`, `examples/`, `tests/` and `benches/`. DENY: an `[[example]] path = "probe/t1.rs"` of the agent
+    /// whose `mod helper;` calls `CommitId::generate`. PRESERVE: the same tree without the example target (the
+    /// directory walk alone never reads `probe/`), and a `#[path]` module declaration left to the include follow.
+    #[test]
+    fn ct_ws_65_every_target_root_is_scanned() {
+        let l = layers();
+        let call = |s: &str| format!("fn f() {{ let mut e = E; {s} }}\n");
+        let root = pkg_dir(
+            "ws65-targets",
+            &[
+                ("agent/src/lib.rs", "pub fn ok() {}\n"),
+                (
+                    "agent/probe/t1.rs",
+                    "mod helper;\n#[path = \"other.rs\"]\nmod other;\nfn main() {}\n",
+                ),
+                (
+                    "agent/probe/helper.rs",
+                    &call("let _ = CommitId::generate(&mut e);"),
+                ),
+                ("agent/probe/other.rs", "fn clean() {}\n"),
+            ],
+        );
+        let mut p = tree_pkg(&root, "nv-stx-agent", "agent");
+        let target = |kind: &str, path: &str| crate::workspace::Target {
+            kind: vec![kind.to_owned()],
+            name: kind.to_owned(),
+            src_path: root.join("agent").join(path),
+        };
+        p.targets = vec![
+            target("lib", "src/lib.rs"),
+            target("example", "probe/t1.rs"),
+        ];
+        let files: Vec<String> = target_module_files(&root.join("agent/probe/t1.rs"))
+            .into_iter()
+            .map(|(f, _)| f.to_string_lossy().into_owned())
+            .collect();
+        assert_eq!(files.len(), 2, "{files:?}");
+        assert!(
+            files.iter().any(|f| f.ends_with("probe/helper.rs")),
+            "{files:?}"
+        );
+        let f = mint_findings(&check(&ws(vec![p.clone()]), &l));
+        assert!(
+            f.iter()
+                .any(|x| x.contains("probe/helper.rs") && x.contains("generates CommitId")),
+            "{f:#?}"
+        );
+        p.targets.truncate(1);
+        let f = mint_findings(&check(&ws(vec![p]), &l));
+        assert!(!f.iter().any(|x| x.contains("probe/")), "{f:#?}");
+        let _ = std::fs::remove_dir_all(&root);
+    }
+
+    /// CT-WS-65, nv-stx7 L3 on #614 (SEAM-01 0.53): a walked file pulled in by `#[path]` is read again under its
+    /// includer's identity. DENY: the helper binary's `#[path = "../node.rs"] mod node;` compiles the agent's
+    /// `NodeId::generate` as nv-stx-helper, which holds no grant. PRESERVE: the agent's own `src/node.rs` alone.
+    #[test]
+    fn ct_ws_65_path_into_another_identity_is_read_as_the_includer() {
+        let l = layers();
+        let node = "fn activate() { let mut e = E; let _ = NodeId::generate(&mut e); }\n";
+        let root = pkg_dir(
+            "ws65-helper-path",
+            &[
+                ("agent/src/main.rs", "mod node;\nfn main() {}\n"),
+                ("agent/src/node.rs", node),
+                (
+                    "agent/src/bin/nv-stx-helper.rs",
+                    "#[path = \"../node.rs\"]\nmod node;\nfn main() {}\n",
+                ),
+            ],
+        );
+        let p = tree_pkg(&root, "nv-stx-agent", "agent");
+        let f = mint_findings(&check(&ws(vec![p]), &l));
+        assert!(
+            f.iter().any(|x| x.contains("nv-stx-helper")
+                && x.contains("included from src/bin/nv-stx-helper.rs")
+                && x.contains("NodeId")),
+            "{f:#?}"
+        );
+        let _ = std::fs::remove_file(root.join("agent/src/bin/nv-stx-helper.rs"));
+        let p = tree_pkg(&root, "nv-stx-agent", "agent");
+        let f = mint_findings(&check(&ws(vec![p]), &l));
+        assert_eq!(f, Vec::<String>::new());
+        let _ = std::fs::remove_dir_all(&root);
+    }
+
+    /// CT-WS-65, /check-security MED-1a on #614 (SEAM-01 0.53, plan §17.2 T1): a bracket inside a generic list or a
+    /// turbofish (`[u8; 1]`, `{ 1 }`, `Fn(A, B)`) no longer ends the read, so the names after it are seen, and a list
+    /// the scan cannot read is refused. DENY: a shadowing parameter after each bracket form, a turbofish whose kind
+    /// follows `[u8; 1]`, and the macro-repetition list `impl<$($k: IdKind),*>` (/check-your-plan MED-3). PRESERVE:
+    /// `const N` with `Into<[u8; N]>`, a const block inside a bracket, and an empty list `<>`.
+    #[test]
+    fn ct_ws_65_bracketed_generic_arguments_are_read() {
+        let l = layers();
+        let lb = |src: &str| mint_scan("nv-stx-lb", "src/lib.rs", src, false, &l);
+        for src in [
+            "fn g<X: Into<[u8;1]>, NodeKind: IdKind>() {}",
+            "fn g<X: C<{1}>, NodeKind: IdKind>() {}",
+            "fn g<F: Fn(A, B), NodeKind: IdKind>() {}",
+            "struct S<X: Into<[u8; { 1 }]>, NodeKind>(X, NodeKind);",
+        ] {
+            let e = lb(src);
+            assert!(
+                e.iter()
+                    .any(|x| x.contains("generic parameter named NodeKind")),
+                "{src}: {e:#?}"
+            );
+        }
+        let e = lb("fn f(e: &mut E) { let x = generate::<[u8;1], CommitId>(&mut e); }");
+        assert!(
+            e.iter().any(|x| x.contains("a free-function route")),
+            "turbofish after [u8;1]: {e:#?}"
+        );
+        let e = lb(
+            "macro_rules! m { ($($k:ident),*) => { impl<$($k: IdKind),*> Tr for W<$($k),*> {} } }",
+        );
+        assert!(
+            e.iter()
+                .any(|x| x.contains("generic parameter list check-layers cannot read")),
+            "{e:#?}"
+        );
+        for src in [
+            "fn f<const N: usize, T: Into<[u8; N]>>() {}",
+            "fn f<const N: usize, T: Into<[u8; { N }]>>() {}",
+            "fn f<>() {}",
+            "fn f(e: &mut E) { let x = g::<[u8; 1], u8>(); }",
+        ] {
+            let e = lb(src);
+            assert!(e.is_empty(), "{src}: {e:#?}");
+        }
+    }
+
+    /// CT-WS-65, /check-security MED-1b on #614 (SEAM-01 0.53, plan §17.2 T2): an attribute before a generic parameter
+    /// hides nothing. DENY: `#[cfg(all())] Agent`. PRESERVE: `#[cfg(all())] T`.
+    #[test]
+    fn ct_ws_65_attributed_generic_parameters_are_read() {
+        let l = layers();
+        let e = mint_scan(
+            "nv-stx-agent",
+            "src/lib.rs",
+            "fn draw<#[cfg(all())] Agent: Issuer, T>() {}",
+            false,
+            &l,
+        );
+        assert!(
+            e.iter()
+                .any(|x| x.contains("generic parameter named Agent")),
+            "{e:#?}"
+        );
+        let e = mint_scan(
+            "nv-stx-agent",
+            "src/lib.rs",
+            "fn f<#[cfg(all())] T, #[cfg(any())] 'a>() {}",
+            false,
+            &l,
+        );
+        assert!(e.is_empty(), "{e:#?}");
+    }
+
+    /// CT-WS-65, /check-security LOW-1 on #614 (SEAM-01 0.53, plan §17.2 T3; /check-your-plan MED-2): parentheses
+    /// around the implementing type hide it from neither `Self::generate` scan nor the sealed-constructor scan. DENY:
+    /// `for (CommitId)`, `for ((CommitId))`, `for(CommitId)` and a pasted `for ($t)`. PRESERVE: `for (Local)`.
+    #[test]
+    fn ct_ws_65_parenthesized_impl_type_is_read() {
+        let l = layers();
+        let body = "{ fn n(e: &mut E) -> Self { Self::generate(e).unwrap() } }";
+        for ty in ["(CommitId)", "((CommitId))", "(CommitId )"] {
+            for sep in [" ", ""] {
+                let src = format!("impl Mine for{sep}{ty} {body}");
+                let e = mint_scan("nv-stx-lb", "src/lib.rs", &src, false, &l);
+                assert!(
+                    e.iter()
+                        .any(|x| x.contains("Self::generate inside an impl")),
+                    "{src}: {e:#?}"
+                );
+            }
+        }
+        let pasted = format!("macro_rules! g {{ ($t:ty) => {{ impl Mine for ($t) {body} }} }}");
+        let e = mint_scan("nv-stx-lb", "src/lib.rs", &pasted, false, &l);
+        assert!(
+            e.iter()
+                .any(|x| x.contains("Self::generate inside an impl")),
+            "{pasted}: {e:#?}"
+        );
+        let local = format!("impl Mine for (Local) {body}");
+        let e = mint_scan("nv-stx-lb", "src/lib.rs", &local, false, &l);
+        assert!(e.is_empty(), "{local}: {e:#?}");
+        // the sealed-constructor scan's "an impl for the type" form
+        for src in [
+            "impl Tr for (MetadataScope) { fn f() -> Self { Self::for_test(p) } }",
+            "impl Tr for(MetadataScope) { fn f() -> Self { Self::for_test(p) } }",
+        ] {
+            let s = sealed_ctor_sites(src, "MetadataScope", "for_test");
+            assert!(
+                s.iter().any(|(_, f)| *f == "an impl for the type"),
+                "{src}: {s:?}"
+            );
+        }
+        let s = sealed_ctor_sites(
+            "impl Tr for (Local) { fn f() -> Self { Self::for_test(p) } }",
+            "MetadataScope",
+            "for_test",
+        );
+        assert!(s.is_empty(), "{s:?}");
+    }
+
+    /// CT-WS-65, /check-security MED-2 x6p on #614 (SEAM-01 0.53, plan §17.2 T4): the `mod x;` children of a file
+    /// reached by `#[path]` or `include!` are read, recursively, as rustc resolves them. DENY through `check()`: the
+    /// agent's `src/main.rs` → `#[path = "../x6p/a.rs"] mod a;` → `mod b;` → `x6p/b.rs` drawing `CommitId`; the
+    /// depth-2 form (`x6p/b.rs` clean → `mod c;` → `x6p/b/c.rs`); an `include!`d file's `mod d;` (beside it, as rustc
+    /// resolves it: /check-your-plan MED-1); a symlinked child outside the package in product code. PRESERVE: the same
+    /// trees with clean leaves give no finding.
+    #[test]
+    fn ct_ws_65_path_module_children_are_followed() {
+        let l = layers();
+        let draw = "fn f() { let mut e = E; let _ = CommitId::generate(&mut e); }\n";
+        let clean = "fn clean() {}\n";
+        let run = |tag: &str, files: &[(&str, &str)]| {
+            let root = pkg_dir(tag, files);
+            let f = mint_findings(&check(
+                &ws(vec![tree_pkg(&root, "nv-stx-agent", "agent")]),
+                &l,
+            ));
+            let _ = std::fs::remove_dir_all(&root);
+            f
+        };
+        let main = (
+            "agent/src/main.rs",
+            "#[path = \"../x6p/a.rs\"]\nmod a;\nfn main() {}\n",
+        );
+        let a = ("agent/x6p/a.rs", "mod b;\n");
+        // depth 1
+        let f = run("ws65-x6p-1", &[main, a, ("agent/x6p/b.rs", draw)]);
+        assert!(
+            f.iter()
+                .any(|x| x.contains("x6p/b.rs") && x.contains("CommitId")),
+            "{f:#?}"
+        );
+        assert_eq!(
+            run("ws65-x6p-1p", &[main, a, ("agent/x6p/b.rs", clean)]),
+            Vec::<String>::new()
+        );
+        // depth 2: b.rs is not a mod-rs file, so its child is under x6p/b/; the decoy x6p/c.rs is never compiled
+        let b = ("agent/x6p/b.rs", "mod c;\n");
+        let f = run(
+            "ws65-x6p-2",
+            &[
+                main,
+                a,
+                b,
+                ("agent/x6p/b/c.rs", draw),
+                ("agent/x6p/c.rs", clean),
+            ],
+        );
+        assert!(
+            f.iter()
+                .any(|x| x.contains("x6p/b/c.rs") && x.contains("CommitId")),
+            "{f:#?}"
+        );
+        assert_eq!(
+            run(
+                "ws65-x6p-2p",
+                &[
+                    main,
+                    a,
+                    b,
+                    ("agent/x6p/b/c.rs", clean),
+                    ("agent/x6p/c.rs", draw)
+                ]
+            ),
+            Vec::<String>::new()
+        );
+        // include!: the included file's `mod d;` resolves beside it
+        let inc = (
+            "agent/src/main.rs",
+            "include!(\"../inc/i.rs\");\nfn main() {}\n",
+        );
+        let i = ("agent/inc/i.rs", "mod d;\n");
+        let f = run("ws65-inc", &[inc, i, ("agent/inc/d.rs", draw)]);
+        assert!(
+            f.iter()
+                .any(|x| x.contains("inc/d.rs") && x.contains("CommitId")),
+            "{f:#?}"
+        );
+        assert_eq!(
+            run("ws65-incp", &[inc, i, ("agent/inc/d.rs", clean)]),
+            Vec::<String>::new()
+        );
+        // a symlinked child that leaves the package, from product code: refused on its canonical path
+        let root = pkg_dir(
+            "ws65-x6p-link",
+            &[main, ("agent/x6p/a.rs", "mod s;\n"), ("outside.rs", clean)],
+        );
+        std::os::unix::fs::symlink(root.join("outside.rs"), root.join("agent/x6p/s.rs")).unwrap();
+        let dir = root.join("agent");
+        let e = scan_with_includes(&dir, "src/main.rs", true);
+        assert!(
+            e.iter().any(|x| x.contains("reaches outside the package")),
+            "{e:#?}"
+        );
+        // the same child from test code is followed, not refused
+        assert!(scan_with_includes(&dir, "src/main.rs", false).is_empty());
+        let _ = std::fs::remove_dir_all(&root);
+    }
+
+    /// CT-WS-65, /check-security MED-2 x7 on #614 (SEAM-01 0.53, plan §17.2 T5): `mod outer { mod inner; }` in a target
+    /// root resolves to `<dir>/outer/inner.rs`. DENY: an `[[example]]` root `probe/t1.rs` whose `probe/outer/inner.rs`
+    /// draws `CommitId` (the decoy `probe/inner.rs` is clean). PRESERVE: a clean `outer/inner.rs` and a drawing decoy
+    /// give no finding, and `target_module_files` lists `probe/outer/inner.rs`.
+    #[test]
+    fn ct_ws_65_inline_module_nesting_in_target_trees() {
+        let l = layers();
+        let draw = "fn f() { let mut e = E; let _ = CommitId::generate(&mut e); }\n";
+        let clean = "fn clean() {}\n";
+        for (tag, nested, decoy, deny) in [
+            ("ws65-x7", draw, clean, true),
+            ("ws65-x7p", clean, draw, false),
+        ] {
+            let root = pkg_dir(
+                tag,
+                &[
+                    ("agent/src/lib.rs", "pub fn ok() {}\n"),
+                    (
+                        "agent/probe/t1.rs",
+                        "mod outer {\n    mod inner;\n}\nfn main() {}\n",
+                    ),
+                    ("agent/probe/outer/inner.rs", nested),
+                    ("agent/probe/inner.rs", decoy),
+                ],
+            );
+            let files: Vec<String> = target_module_files(&root.join("agent/probe/t1.rs"))
+                .into_iter()
+                .map(|(f, _)| f.to_string_lossy().into_owned())
+                .collect();
+            assert!(
+                files.iter().any(|f| f.ends_with("probe/outer/inner.rs")),
+                "{files:?}"
+            );
+            assert!(
+                !files.iter().any(|f| f.ends_with("probe/inner.rs")),
+                "{files:?}"
+            );
+            let mut p = tree_pkg(&root, "nv-stx-agent", "agent");
+            p.targets = vec![crate::workspace::Target {
+                kind: vec!["example".to_owned()],
+                name: "t1".to_owned(),
+                src_path: root.join("agent/probe/t1.rs"),
+            }];
+            let f = mint_findings(&check(&ws(vec![p]), &l));
+            if deny {
+                assert!(
+                    f.iter()
+                        .any(|x| x.contains("probe/outer/inner.rs") && x.contains("CommitId")),
+                    "{f:#?}"
+                );
+            } else {
+                assert_eq!(f, Vec::<String>::new());
+            }
+            let _ = std::fs::remove_dir_all(&root);
+        }
+    }
+
+    /// CT-WS-65, /check-security MED-2 x5a/x5b on #614 (SEAM-01 0.53, plan §17.2 T6): `mint_scan` and the kernel-only
+    /// scan read dev code, so dev code may not hide a file either. DENY in `tests/`: a renamed include macro and a
+    /// `#[path]` in an inline module. PRESERVE: a plain `include!` of a clean file in `tests/`.
+    #[test]
+    fn ct_ws_65_dev_code_hides_no_include() {
+        let d = pkg_dir(
+            "ws65-x5",
+            &[
+                ("tests/a.rs", "use std::include as inc;\ninc!(\"h.txt\");\n"),
+                (
+                    "tests/b.rs",
+                    "mod m {\n    #[path = \"h.txt\"]\n    mod f;\n}\n",
+                ),
+                ("tests/c.rs", "include!(\"h.txt\");\n"),
+                ("tests/h.txt", "fn clean() {}\n"),
+            ],
+        );
+        for (entry, needle) in [
+            ("tests/a.rs", "a renamed include macro"),
+            ("tests/b.rs", "inside an inline module"),
+        ] {
+            let e = scan_with_includes(&d, entry, false);
+            assert!(e.iter().any(|x| x.contains(needle)), "{entry}: {e:?}");
+        }
+        assert_eq!(
+            scan_with_includes(&d, "tests/c.rs", false),
+            Vec::<String>::new()
+        );
+        let _ = std::fs::remove_dir_all(&d);
+    }
+
+    /// CT-WS-65, /check-your-work on #614 (SEAM-01 0.53): only a plain `#[path = …]` moves a `mod x;` child, and a
+    /// child whose name a macro pastes is refused outside the walked directories. DENY through `check()` (agent
+    /// `src/main.rs` → `#[path = "../x6p/a.rs"] mod a;`): `x6p/a.rs` declaring `mod b;` under a lint name holding
+    /// `path` or under a false `cfg_attr(any(), path = "decoy.rs")`, with `x6p/b.rs` drawing `CommitId`; `x6p/a.rs`
+    /// declaring `mod $n;` through a macro; an `[[example]]` root `probe/t1.rs` doing the same. PRESERVE: a plain
+    /// `#[path = "c.rs"] mod b;` reads `c.rs` (clean), never the drawing `b.rs`; the lint-name tree with a clean
+    /// `b.rs`; a `macro_rules!` that declares no module.
+    #[test]
+    fn ct_ws_65_mod_children_path_lookalikes_and_pasted_names() {
+        let l = layers();
+        let draw = "fn f() { let mut e = E; let _ = CommitId::generate(&mut e); }\n";
+        let clean = "fn clean() {}\n";
+        let main = (
+            "agent/src/main.rs",
+            "#[path = \"../x6p/a.rs\"]\nmod a;\nfn main() {}\n",
+        );
+        let run = |tag: &str, a: &str, b: &str| {
+            let root = pkg_dir(
+                tag,
+                &[
+                    main,
+                    ("agent/x6p/a.rs", a),
+                    ("agent/x6p/b.rs", b),
+                    ("agent/x6p/c.rs", clean),
+                    ("agent/x6p/decoy.rs", clean),
+                ],
+            );
+            let f = mint_findings(&check(
+                &ws(vec![tree_pkg(&root, "nv-stx-agent", "agent")]),
+                &l,
+            ));
+            let _ = std::fs::remove_dir_all(&root);
+            f
+        };
+        let lint = "#[allow(dead_code, clippy::path_buf_push_overwrite)]\nmod b;\n";
+        for (tag, a) in [
+            ("ws65-pl-lint", lint),
+            (
+                "ws65-pl-cfg",
+                "#[cfg_attr(any(), path = \"decoy.rs\")]\nmod b;\n",
+            ),
+        ] {
+            let f = run(tag, a, draw);
+            assert!(
+                f.iter()
+                    .any(|x| x.contains("x6p/b.rs") && x.contains("CommitId")),
+                "{a}: {f:#?}"
+            );
+        }
+        let pasted = "macro_rules! m { ($n:ident) => { mod $n; } }\nm!(b);\n";
+        let f = run("ws65-pl-paste", pasted, clean);
+        assert!(
+            f.iter().any(|x| x.contains("whose name a macro pastes")),
+            "{f:#?}"
+        );
+        assert_eq!(run("ws65-pl-lintp", lint, clean), Vec::<String>::new());
+        assert_eq!(
+            run("ws65-pl-path", "#[path = \"c.rs\"]\nmod b;\n", draw),
+            Vec::<String>::new()
+        );
+        assert_eq!(
+            run(
+                "ws65-pl-macro",
+                "macro_rules! m { () => {} }\nm!();\n",
+                draw
+            ),
+            Vec::<String>::new()
+        );
+        // an `[[example]]` root outside the walked directories
+        for (tag, t1, deny) in [
+            ("ws65-pl-t1", pasted, true),
+            ("ws65-pl-t1p", "mod b;\nfn main() {}\n", false),
+        ] {
+            let root = pkg_dir(
+                tag,
+                &[
+                    ("agent/src/lib.rs", "pub fn ok() {}\n"),
+                    ("agent/probe/t1.rs", t1),
+                    ("agent/probe/b.rs", clean),
+                ],
+            );
+            let mut p = tree_pkg(&root, "nv-stx-agent", "agent");
+            p.targets = vec![crate::workspace::Target {
+                kind: vec!["example".to_owned()],
+                name: "t1".to_owned(),
+                src_path: root.join("agent/probe/t1.rs"),
+            }];
+            let f = mint_findings(&check(&ws(vec![p]), &l));
+            let _ = std::fs::remove_dir_all(&root);
+            assert_eq!(
+                f.iter().any(|x| x.contains("whose name a macro pastes")),
+                deny,
+                "{t1}: {f:#?}"
+            );
+            if !deny {
+                assert_eq!(f, Vec::<String>::new());
+            }
+        }
     }
 }

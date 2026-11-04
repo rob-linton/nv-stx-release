@@ -518,7 +518,8 @@ print(json.dumps(out))"
 /// bed's PD/TiKV is a follow-up. DENY: with no `nvstx_meta` block, `arm_start` is NoData ("no bed metadata plane yet")
 /// and the launcher is never run. PRESERVE (paired): with the block, the launcher's start is run and the arm.env
 /// written carries the PD endpoints and the storage-service, metadata and trust paths, and no credential fixture
-/// (XO Q1 (b)); the trust bundle is the session CA followed by the meta CA. A recording transport, no host touched.
+/// (XO Q1 (b)); Q8: the trust bundle is the session CA alone and the meta CA travels as its own file
+/// (`NVSTX_METADATA_TRUST`, `metadata-trust.pem`), so the two never cross. A recording transport, no host touched.
 #[test]
 fn the_nvstx_arm_needs_a_metadata_plane_and_carries_no_credential() {
     let d = scratch("nvstx-meta");
@@ -561,6 +562,10 @@ print(json.dumps(out))"
         format!("NVSTX_METADATA_KEY={}/metadata.key\n", rem.display()),
         format!("NVSTX_STORAGE_TRUST={}/storage-trust.pem\n", rem.display()),
         format!(
+            "NVSTX_METADATA_TRUST={}/metadata-trust.pem\n",
+            rem.display()
+        ),
+        format!(
             "NVSTX_STORAGE_SERVICE_CERT={}/storage-service.crt\n",
             rem.display()
         ),
@@ -575,7 +580,8 @@ print(json.dumps(out))"
         !env.contains("CRED") && !env.contains("creds"),
         "a credential in arm.env: {env}"
     );
-    assert_eq!(pre["trust"], "SESSION-CA\nMETA-CA\n", "{r}");
+    // DENY: the meta-plane CA is no longer in storage's service-plane bundle; PRESERVE: it is put as its own file
+    assert_eq!(pre["trust"], "SESSION-CA\n", "{r}");
     let puts: Vec<&str> = pre["puts"]
         .as_array()
         .unwrap()
@@ -584,6 +590,10 @@ print(json.dumps(out))"
         .collect();
     assert!(
         puts.iter().any(|p| p.ends_with("pki/metadata.key")),
+        "{puts:?}"
+    );
+    assert!(
+        puts.iter().any(|p| p.ends_with("pki/metadata-trust.pem")),
         "{puts:?}"
     );
     assert!(!puts.iter().any(|p| p.contains("creds")), "{puts:?}");
@@ -1169,8 +1179,9 @@ print(json.dumps(out))"
 ///   address and nothing else. PRESERVE: then warp runs by name, and a parsed report closes the step rc 0 with both
 ///   figures; in bed mode the storage address passes preflight's name gate. DENY: another address, a stale extra line,
 ///   no answer and an unreachable client each make the rehearsal's nv-stx warp step NoData naming why (no warp run, no
-///   foreign address recorded), and stop a bed preflight at rc 3 before any certificate; a warp run that prints no
-///   figure closes rc 3 naming it.
+///   foreign address recorded; an unreachable client's `resolves` is unknown, null); another address, a stale line
+///   and no answer stop a bed preflight at rc 3 before any certificate; a warp run that prints no figure closes rc 3
+///   naming it; a storage address that is not IPv4 is refused at preflight.
 #[test]
 fn the_bed_certificate_names_the_s3_endpoint_and_clients_send_it() {
     for t in ["openssl", "python3"] {
@@ -1286,6 +1297,14 @@ for case, GETENT in (('bed_ok', '192.0.2.10'), ('bed_other', '198.51.100.7'), ('
     out[case] = {{'ok': ok, 'rc': pre.get('rc'), 'note': pre.get('note'),
                   'cert': os.path.exists(os.path.join(c['run_dir'], 'pki', 'server.crt')),
                   'resolution': s.session.get('s3_name_resolution')}}
+# a storage address that is not IPv4 (nv-stx3's #610 review): refused at preflight, before any certificate
+c = cfg('v6addr')
+c['hosts'] = {{'storage': {{'alias': 'l', 'addr': '2001:db8::10'}}, 'client': {{'alias': 'l'}}}}
+s = t1_bed.Session('rehearsal', c, transport=T()); r = t1_bed_run.Run(s)
+ok = r.preflight()
+pre = [e for e in s.ledger if e['step'] == 'preflight'][0]
+out['v6addr'] = {{'ok': ok, 'rc': pre.get('rc'), 'note': pre.get('note'),
+                  'cert': os.path.exists(os.path.join(c['run_dir'], 'pki', 'server.crt'))}}
 # the client's loopback sink (stage C, the step-3a falsification; /check-your-work HIGH): a two-host bed preflight
 # (SSM stubbed to accept) puts a sink leaf on the client only; stage C starts the sink with it and s3-load verifies
 # 127.0.0.1 against it; server.crt (the S3 endpoint and the storage address) would be refused for 127.0.0.1
@@ -1389,22 +1408,22 @@ print(json.dumps(out))
         (
             "default",
             "t1-s3.nvstx.internal does not resolve on the client (the bed's /etc/hosts line is missing)",
-            false,
+            json!(false),
         ),
         (
             "other",
             "the client resolves t1-s3.nvstx.internal to another address, not (only) the storage host",
-            true,
+            json!(true),
         ),
         (
             "stale",
             "the client resolves t1-s3.nvstx.internal to another address, not (only) the storage host",
-            true,
+            json!(true),
         ),
         (
             "noask",
             "could not ask the client how it resolves t1-s3.nvstx.internal (rc 255)",
-            false,
+            Value::Null, // never asked: unknown, not "does not resolve" (nv-stx3's #610 review)
         ),
     ] {
         let c = &r[case];
@@ -1478,6 +1497,14 @@ print(json.dumps(out))
         sink["hs_server"], "refused 64",
         "server.crt for 127.0.0.1 (the old pairing) must be refused: {r}"
     );
+    let v6 = &r["v6addr"];
+    assert!(
+        v6["ok"] == false
+            && v6["rc"] == 3
+            && v6["cert"] == false
+            && v6["note"].as_str().unwrap_or("").contains("must be IPv4"),
+        "a non-IPv4 storage address: {r}"
+    );
     // bed mode (plan check HIGH-2, A3.12): a client that does not resolve the name to the storage host alone stops
     // preflight at rc 3 before any certificate (the nv-stx verdicts would all be NoData); the storage address passes
     // the gate (the certificate is issued, and the run stops later only at the stubbed SSM step)
@@ -1524,6 +1551,128 @@ print(json.dumps(out))
     std::fs::remove_dir_all(d).unwrap();
 }
 
+/// The mc glue names the S3 endpoint (nv-stx8 via the XO, 4 November 2026): mc sends MC_HOST_t1's host as SNI and
+/// verifies the certificate against it, so the host is the session's `s3_name`, and mc reaches the storage address
+/// through its own `--resolve NAME:PORT=IP`. The glue runs under `-I` from a tools directory holding only the files a
+/// bed ships (mc_glue.py and s3name.py), with a stand-in mc that prints its argv and MC_HOST_t1's host part.
+/// - **PRESERVE:** MC_HOST_t1's host is `<name>:<port>`; argv carries `--resolve <name>:<port>=<ip>` and never the
+///   credential; `Run.mc()` passes the session's name and ships s3name.py with the tools.
+/// - **DENY:** no `--name`, a wildcard, an IP literal, an uppercase name, a non-IPv4 `--listen`, and a tools directory
+///   without s3name.py each exit 2 before mc runs.
+#[test]
+fn mc_glue_names_the_endpoint_and_maps_it_with_resolve() {
+    let d = scratch("mcglue");
+    let r = py(&format!(
+        r##"
+import os, shutil, subprocess, sys
+import t1_bed, t1_bed_run
+D = {d:?}
+bed = sys.path[0]
+tools = os.path.join(D, 'tools'); os.makedirs(tools)
+for f in ('mc_glue.py', 's3name.py'):
+    shutil.copy(os.path.join(bed, f), tools)
+bindir = os.path.join(D, 'bin'); os.makedirs(bindir)
+mc = os.path.join(bindir, 'mc')
+with open(mc, 'w') as f:
+    # the raw argv also goes to a file the glue never filters, so the credential check below can fail
+    f.write('#!/bin/sh\necho "ARGV:$*"\necho "HOST:${{MC_HOST_t1#*@}}"\necho "CAFILE:$SSL_CERT_FILE"\n'
+            'echo "CADIR:$SSL_CERT_DIR"\necho "$*" > "$(dirname "$0")/raw-argv"\n')
+os.chmod(mc, 0o755)
+ca = os.path.join(D, 'ca.crt'); open(ca, 'w').write('ca\n')
+creds = os.path.join(D, 'creds')
+fd = os.open(creds, os.O_WRONLY | os.O_CREAT, 0o600); os.write(fd, b'MINIO_ROOT_USER=u1\nMINIO_ROOT_PASSWORD=p4ssw0rd\n'); os.close(fd)
+def glue(name='t1-s3.nvstx.internal', listen='192.0.2.10:9000', where=tools):
+    argv = [sys.executable, '-I', os.path.join(where, 'mc_glue.py'), '--bin', bindir, '--creds', creds, '--listen', listen,
+            '--ca', ca, '--config-dir', os.path.join(D, 'mcconf')]
+    if name is not None:
+        argv += ['--name', name]
+    p = subprocess.run(argv + ['--', 'ls', 't1'], capture_output=True, text=True)
+    lines = dict(l.split(':', 1) for l in p.stdout.splitlines() if l.split(':', 1)[0] in ('ARGV', 'HOST', 'CAFILE', 'CADIR'))
+    cadir = lines.get('CADIR', '')
+    return {{'rc': p.returncode, 'ran': 'ARGV' in lines, 'argv': lines.get('ARGV'), 'host': lines.get('HOST'),
+            'cafile_is_session_ca': lines.get('CAFILE') == ca,
+            'cadir_empty_private': bool(cadir) and os.path.isdir(cadir) and not os.listdir(cadir)
+                                   and oct(os.stat(cadir).st_mode & 0o777) == '0o700'
+                                   and cadir.startswith(os.path.join(D, 'mcconf') + os.sep),
+            'err': p.stderr.strip()[-160:]}}
+out = {{'ok': glue()}}
+out['ok']['raw_argv'] = open(os.path.join(bindir, 'raw-argv')).read()  # unfiltered: what mc really received
+for k, kw in (('noname', {{'name': None}}), ('wild', {{'name': '*.t1.internal'}}), ('ip', {{'name': '10.0.0.1'}}),
+              ('upper', {{'name': 'T1.internal'}}), ('v6', {{'listen': '[::1]:9000'}}), ('wide', {{'listen': '300.0.0.1:9000'}}),
+              ('octal', {{'listen': '010.0.0.1:9000'}}), ('zeroport', {{'listen': '192.0.2.10:00443'}})):
+    out[k] = glue(**kw)
+# a roots directory someone planted a certificate in (mc would read it through SSL_CERT_DIR): refused, mc never runs
+open(os.path.join(D, 'mcconf', '.no-system-roots', 'evil.pem'), 'w').write('x\n')
+out['planted'] = glue()
+bare = os.path.join(D, 'bare'); os.makedirs(bare); shutil.copy(os.path.join(tools, 'mc_glue.py'), bare)
+out['no_s3name'] = glue(where=bare)
+class T:
+    calls = []
+    def run(self, h, argv, timeout=0, env=None):
+        self.calls.append([str(x) for x in argv]); return 0, '', ''
+    def put(self, *a): pass
+    def get(self, *a): pass
+c = {{'hosts': {{'storage': {{'alias': 'l', 'addr': '192.0.2.10'}}, 'client': {{'alias': 'l'}}}}, 'run_dir': D,
+      'remote_dir': os.path.join(D, 'rem'), 'outbox': os.path.join(D, 'ob'), 'bindir': D, 'profile': 'rehearsal',
+      's3_name': 'objects.t1.internal'}}
+t = T(); r = t1_bed_run.Run(t1_bed.Session('rehearsal', c, transport=t))
+r.mc('mb', 't1/d36')
+a = t.calls[-1]
+out['run'] = {{'name': a[a.index('--name') + 1] if '--name' in a else None, 'shipped': 's3name.py' in r.tools}}
+print(json.dumps(out))
+"##
+    ));
+    let ok = &r["ok"];
+    assert_eq!(ok["rc"], 0, "{r}");
+    assert_eq!(
+        ok["host"], "t1-s3.nvstx.internal:9000",
+        "mc's SNI host: {r}"
+    );
+    let argv = ok["argv"].as_str().unwrap();
+    assert!(
+        argv.contains("--resolve t1-s3.nvstx.internal:9000=192.0.2.10"),
+        "{r}"
+    );
+    // the raw argv mc received (the glue's redaction never touches it): the credential is not on it
+    let raw = ok["raw_argv"].as_str().unwrap();
+    assert!(
+        raw.contains("--resolve") && !raw.contains("p4ssw0rd") && !raw.contains("u1"),
+        "the credential on argv: {r}"
+    );
+    // mc trusts the session CA alone (/check-security MED): its file is the root bundle, and the extra-roots
+    // directory is an empty private one, so no system root is read
+    assert_eq!(ok["cafile_is_session_ca"], true, "{r}");
+    assert_eq!(ok["cadir_empty_private"], true, "{r}");
+    for k in [
+        "noname",
+        "wild",
+        "ip",
+        "upper",
+        "v6",
+        "wide",
+        "octal",
+        "zeroport",
+        "planted",
+        "no_s3name",
+    ] {
+        assert_eq!(r[k]["rc"], 2, "{k}: {r}");
+        assert_eq!(r[k]["ran"], false, "{k}: mc ran: {r}");
+    }
+    assert!(
+        r["no_s3name"]["err"]
+            .as_str()
+            .unwrap()
+            .contains("s3name.py is not beside"),
+        "{r}"
+    );
+    assert_eq!(
+        r["run"],
+        json!({"name": "objects.t1.internal", "shipped": true}),
+        "{r}"
+    );
+    std::fs::remove_dir_all(d).unwrap();
+}
+
 /// warp trusts the session CA alone (/check-security LOW on the S3-name change: Go's crypto/x509 reads SSL_CERT_FILE
 /// instead of the system bundle but still scans the system certificate directories unless SSL_CERT_DIR names
 /// others). A stand-in warp prints the environment it was given.
@@ -1548,12 +1697,25 @@ os.makedirs(os.path.dirname(out))
 rc = subprocess.run([sys.executable, '-I', os.path.join(sys.path[0], 'warp_glue.py'), '--warp', fake, '--creds', creds,
                      '--ca', ca, '--out', out, '--', 'put', '--host', 'x:1', '--tls'], capture_output=True).returncode
 txt = open(out + '.stdout').read()
+# DENY (nv-stx3's #610 review): a roots directory someone planted a certificate in is refused, warp never runs
+out2 = os.path.join(D, 'out2', 'w')
+def refused(tag, mode, plant):
+    o = os.path.join(D, tag, 'w')
+    rd = os.path.join(os.path.dirname(o), '.warp-no-system-roots')
+    os.makedirs(rd); os.chmod(rd, mode)
+    if plant:
+        open(os.path.join(rd, 'evil.pem'), 'w').write('x\n')
+    p = subprocess.run([sys.executable, '-I', os.path.join(sys.path[0], 'warp_glue.py'), '--warp', fake, '--creds', creds,
+                        '--ca', ca, '--out', o, '--', 'put', '--host', 'x:1', '--tls'], capture_output=True, text=True)
+    return {{'rc': p.returncode, 'ran': os.path.exists(o + '.stdout'), 'err': p.stderr.strip()[-120:]}}
+# a 0700 directory of ours holding a planted root (only its contents can refuse it), and an empty one open to others
+planted = {{'file': refused('out2', 0o700, True), 'open': refused('out3', 0o755, False)}}
 kv = dict(l.split('=', 1) for l in txt.splitlines() if '=' in l)
 dr = kv.get('DIR', '')
 print(json.dumps({{'rc': rc, 'file': kv.get('FILE'), 'dir': dr, 'key': kv.get('KEY'), 'ca': ca,
                   'dir_exists': os.path.isdir(dr), 'dir_entries': os.listdir(dr) if os.path.isdir(dr) else None,
                   'dir_mode': oct(stat.S_IMODE(os.stat(dr).st_mode)) if os.path.isdir(dr) else None,
-                  'under_out': dr.startswith(os.path.dirname(out) + os.sep)}}))
+                  'under_out': dr.startswith(os.path.dirname(out) + os.sep), 'planted': planted}}))
 "##
     ));
     assert_eq!(r["rc"], 0, "{r}");
@@ -1576,6 +1738,16 @@ print(json.dumps({{'rc': rc, 'file': kv.get('FILE'), 'dir': dr, 'key': kv.get('K
         r["under_out"], true,
         "SSL_CERT_DIR is the run's own directory, never a system one: {r}"
     );
+    for (case, why) in [
+        ("file", "is not empty"),
+        ("open", "is not a 0700 directory of ours"),
+    ] {
+        let p = &r["planted"][case];
+        assert!(
+            p["rc"] == 2 && p["ran"] == false && p["err"].as_str().unwrap_or("").contains(why),
+            "{case}: a roots directory that is not empty, private and ours was used: {r}"
+        );
+    }
     std::fs::remove_dir_all(d).unwrap();
 }
 

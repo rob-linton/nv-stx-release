@@ -1,0 +1,548 @@
+//! The startup probes that fill one [`ProbeSnapshot`] (SEAM-19 §3.27 "Probe sources", 0.29; WP-D0-04 task 2).
+//!
+//! Std-only reads of world-readable files under a root (production `/`): no exec, no root, no vendor SDK or tool
+//! (INV-DEP-43), nothing a `PrivateDevices=yes`, `ProtectSystem=strict` unit cannot read. Every read is bounded. Each
+//! probe yields `Result<String, ProbeError>`; [`snapshot`] runs them all and refuses with every fact that has no value
+//! named at once (one exit 78), never stopping at the first and never inventing a default, so no fact reaches
+//! `PlatformFacts` as an empty string (an empty fact would pass every artifact target at verification step 5).
+//!
+//! Sources (nv-stx's rulings Q4 and P3.5, 4 November 2026). The preflight is exact string equality
+//! (`nv_stx_config::bom::preflight`), so each produces the form the fsp01 BOM records:
+//! - kernel: `/proc/sys/kernel/osrelease`, unchanged (`6.8.0-1030-bluefield`, the BOM's `os.kernel`), also
+//!   `PlatformFacts.kernel`;
+//! - glibc: the one `release version <X.Y>` string inside the `libc.so.6` that `/proc/self/maps` names as executable,
+//!   read up to a hard cap (`2.39`);
+//! - systemd: `N` of the one `libsystemd-shared-<N>.so` in `/usr/lib/<multiarch>/systemd/` (`255`): the installed
+//!   version, as `systemctl --version` (the BOM's source) reports it, not PID 1's;
+//! - cgroup mode: the `/proc/mounts` entry mounted exactly at `/sys/fs/cgroup`; `cgroup2` is `stat -fc %T`'s
+//!   `cgroup2fs` (the BOM's source), any other type passes through verbatim and so mismatches (69);
+//! - os: `<ID>-<VERSION_ID>` from os-release, valid under the manifest `target.os` grammar
+//!   (`nv_stx_package::manifest::valid_target_os`); not a preflight dimension, it feeds `PlatformFacts.os`;
+//! - triple: the compile-time architecture; deployment profile: the build's `generic` feature;
+//! - `cpu_features`: not probed in this version (an empty list, owed);
+//! - card part number, PSID, generation, execution mode, firmware, BSP and DOCA: no ruled unprivileged source, so
+//!   [`ProbeError::Absent`], and every node exits 78 naming them. Only the sealed test feature `bed-probe-root` reads
+//!   them from a fixture file below an injected root ([`PlatformProber::bed_probe_root`], SEAM-01 §3.5).
+
+use std::collections::BTreeSet;
+use std::fmt;
+use std::fs::File;
+use std::io::{self, Read};
+use std::path::{Component, Path, PathBuf};
+
+use nv_stx_package::manifest::valid_target_os;
+use nv_stx_package::{DeploymentProfile, TargetTriple};
+
+use super::facts::ProbeSnapshot;
+
+/// Why one probe has no value.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) enum ProbeError {
+    /// The source does not exist (or, for the card facts, no source is ruled).
+    Absent,
+    /// The source exists but cannot be read, is over its bound, or does not hold a value of the expected form.
+    Unreadable,
+    /// The source holds more than one candidate value; none is picked.
+    Ambiguous,
+}
+
+impl fmt::Display for ProbeError {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.write_str(match self {
+            Self::Absent => "absent",
+            Self::Unreadable => "unreadable",
+            Self::Ambiguous => "ambiguous",
+        })
+    }
+}
+
+/// The required facts that have no value, all of them, in probe order (one exit 78).
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub(crate) struct MissingFacts {
+    /// `(fact, why)`; the fact is its BOM record path where it has one.
+    pub(crate) facts: Vec<(&'static str, ProbeError)>,
+}
+
+impl fmt::Display for MissingFacts {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.write_str("required platform facts are unknowable (no default is assumed):")?;
+        for (name, why) in &self.facts {
+            write!(f, " {name} ({why});")?;
+        }
+        Ok(())
+    }
+}
+
+impl std::error::Error for MissingFacts {}
+
+/// Bounds of the probed files.
+const MAX_SMALL: u64 = 4 << 10;
+const MAX_TABLE: u64 = 4 << 20;
+const MAX_LIBC: u64 = 16 << 20;
+
+/// The test-only card-facts file below an injected root (SEAM-19 §3.27, `bed-probe-root` scope).
+#[cfg(feature = "bed-probe-root")]
+const CARD_FACTS_FILE: &str = "/nv-stx-test/card-facts";
+/// Its keys, exactly: an unknown key is a malformed file.
+#[cfg(feature = "bed-probe-root")]
+const CARD_FACT_KEYS: [&str; 7] = [
+    "part_number",
+    "psid",
+    "generation",
+    "execution_mode",
+    "firmware",
+    "bsp",
+    "doca",
+];
+
+/// Reads the platform under a root directory.
+#[derive(Debug, Clone)]
+pub(crate) struct PlatformProber {
+    root: PathBuf,
+    /// Set only by [`Self::bed_probe_root`] (the sealed test feature): the card facts then come from the fixture file
+    /// below the root, in a build with `bed-probe-root` only. Production never sets it.
+    injected: bool,
+}
+
+impl PlatformProber {
+    /// SEAM-01 INV-WS-40 (0.58, `[mint.dev-only]` `nv-stx-agent/bed-probe-root`): the prober under an injected root,
+    /// which also reads the test-only card-facts file there (in a build with the feature). Compiled only for tests and
+    /// for that sealed feature, which `xtask dist` refuses and a release build refuses (`main.rs`).
+    #[cfg(any(test, feature = "bed-probe-root"))]
+    pub(crate) fn bed_probe_root(root: &Path) -> Self {
+        Self {
+            root: root.to_path_buf(),
+            injected: true,
+        }
+    }
+
+    /// The production prober: root `/`, no injection.
+    pub(crate) fn production() -> Self {
+        Self {
+            root: PathBuf::from("/"),
+            injected: false,
+        }
+    }
+
+    /// TEST-ONLY: the same root as [`Self::bed_probe_root`] without the injection bit, the DENY half of the card-facts
+    /// pair (the two differ in that one bit only).
+    #[cfg(test)]
+    pub(crate) fn uninjected_for_test(root: &Path) -> Self {
+        Self {
+            root: root.to_path_buf(),
+            injected: false,
+        }
+    }
+
+    /// `abs` (an absolute path of the probed system) under the root; `None` for a path with `..` or not absolute.
+    fn at(&self, abs: &str) -> Option<PathBuf> {
+        let mut comps = Path::new(abs).components();
+        if comps.next() != Some(Component::RootDir) {
+            return None;
+        }
+        let mut out = self.root.clone();
+        for c in comps {
+            match c {
+                Component::Normal(s) => out.push(s),
+                Component::CurDir => {}
+                Component::RootDir | Component::ParentDir | Component::Prefix(_) => return None,
+            }
+        }
+        Some(out)
+    }
+
+    /// `abs` under the root, ready to open. Under any root other than `/` (the bed's probe root, and the DENY tests'
+    /// fixture root), the path is resolved through its symlinks and must stay inside the resolved root, so a fixture
+    /// symlink never reads outside it (B2 "only below the probe root"; /check-security L1). Production's root is `/`,
+    /// where every path is inside it and the system's own symlinks (`/lib`, `/proc/self`) are followed as they are.
+    fn resolve(&self, abs: &str) -> Result<PathBuf, ProbeError> {
+        let p = self.at(abs).ok_or(ProbeError::Unreadable)?;
+        if self.root == Path::new("/") {
+            return Ok(p);
+        }
+        let real = std::fs::canonicalize(&p).map_err(|e| match e.kind() {
+            io::ErrorKind::NotFound => ProbeError::Absent,
+            _ => ProbeError::Unreadable,
+        })?;
+        let root = std::fs::canonicalize(&self.root).map_err(|_| ProbeError::Unreadable)?;
+        if real.starts_with(&root) {
+            Ok(real)
+        } else {
+            Err(ProbeError::Unreadable)
+        }
+    }
+
+    fn read(&self, abs: &str, max: u64) -> Result<Vec<u8>, ProbeError> {
+        read_bounded(&self.resolve(abs)?, max)
+    }
+
+    fn read_text(&self, abs: &str, max: u64) -> Result<String, ProbeError> {
+        String::from_utf8(self.read(abs, max)?).map_err(|_| ProbeError::Unreadable)
+    }
+
+    /// The kernel release (`/proc/sys/kernel/osrelease`), unchanged.
+    pub(crate) fn kernel(&self) -> Result<String, ProbeError> {
+        let t = self.read_text("/proc/sys/kernel/osrelease", MAX_SMALL)?;
+        one_token(t.strip_suffix('\n').unwrap_or(&t))
+    }
+
+    /// `<ID>-<VERSION_ID>` from `/etc/os-release` (else `/usr/lib/os-release`), unquoted per os-release(5).
+    pub(crate) fn os(&self) -> Result<String, ProbeError> {
+        let t = match self.read_text("/etc/os-release", MAX_SMALL) {
+            Err(ProbeError::Absent) => self.read_text("/usr/lib/os-release", MAX_SMALL)?,
+            other => other?,
+        };
+        let id = os_release_value(&t, "ID")?;
+        let version = os_release_value(&t, "VERSION_ID")?;
+        let s = format!("{id}-{version}");
+        // the one validator of the manifest `target.os` form; a value outside it is refused, never normalised
+        if valid_target_os(&s) {
+            Ok(s)
+        } else {
+            Err(ProbeError::Unreadable)
+        }
+    }
+
+    /// The cgroup mode, as `stat -fc %T /sys/fs/cgroup` names it, from `/proc/mounts`.
+    pub(crate) fn cgroup_mode(&self) -> Result<String, ProbeError> {
+        let t = self.read_text("/proc/mounts", MAX_TABLE)?;
+        let types: BTreeSet<&str> = t
+            .lines()
+            .filter_map(|l| {
+                let mut f = l.split_whitespace();
+                let (_dev, point, fstype) = (f.next()?, f.next()?, f.next()?);
+                (point == "/sys/fs/cgroup").then_some(fstype)
+            })
+            .collect();
+        let fstype = single(types)?;
+        // `stat -fc %T` names the cgroup v2 filesystem `cgroup2fs`; any other type passes through as it is and so
+        // mismatches the BOM (exit 69), never guessed into a name
+        Ok(if fstype == "cgroup2" {
+            "cgroup2fs".to_owned()
+        } else {
+            one_token(fstype)?
+        })
+    }
+
+    /// The glibc release of the `libc.so.6` this process has mapped executable (`/proc/self/maps`).
+    pub(crate) fn glibc(&self) -> Result<String, ProbeError> {
+        let maps = self.read_text("/proc/self/maps", MAX_TABLE)?;
+        let paths: BTreeSet<&str> = maps
+            .lines()
+            .filter_map(|l| {
+                let mut f = l.split_whitespace();
+                let perms = f.nth(1)?;
+                let path = f.nth(3)?;
+                perms.contains('x').then_some(path)
+            })
+            .filter(|p| {
+                p.starts_with('/') && Path::new(p).file_name() == Some("libc.so.6".as_ref())
+            })
+            .collect();
+        let path = single(paths)?;
+        let bytes = self.read(path, MAX_LIBC).map_err(|e| match e {
+            // the library the maps name must exist: its absence is not "no glibc"
+            ProbeError::Absent => ProbeError::Unreadable,
+            other => other,
+        })?;
+        single(release_versions(&bytes)).map_err(|e| match e {
+            ProbeError::Absent => ProbeError::Unreadable,
+            other => other,
+        })
+    }
+
+    /// The installed systemd version from `libsystemd-shared-N.so` under `/usr/lib/<multiarch>/systemd/` (the
+    /// installed package's version, as the BOM's `systemctl --version` oracle reports it, not PID 1's).
+    pub(crate) fn systemd(&self) -> Result<String, ProbeError> {
+        let dir = self.resolve(&format!(
+            "/usr/lib/{}-linux-gnu/systemd",
+            std::env::consts::ARCH
+        ))?;
+        let entries = std::fs::read_dir(&dir).map_err(|e| match e.kind() {
+            io::ErrorKind::NotFound => ProbeError::Absent,
+            _ => ProbeError::Unreadable,
+        })?;
+        let mut versions = BTreeSet::new();
+        for entry in entries {
+            let name = entry.map_err(|_| ProbeError::Unreadable)?.file_name();
+            let Some(name) = name.to_str() else { continue };
+            if let Some(n) = name
+                .strip_prefix("libsystemd-shared-")
+                .and_then(|r| r.strip_suffix(".so"))
+                .filter(|n| !n.is_empty() && n.bytes().all(|c| c.is_ascii_digit()))
+            {
+                versions.insert(n.to_owned());
+            }
+        }
+        single(versions)
+    }
+
+    /// The Rust target triple of this build (a closed list, `TargetTriple`).
+    pub(crate) fn triple(&self) -> Result<String, ProbeError> {
+        let t = format!("{}-unknown-linux-gnu", std::env::consts::ARCH);
+        TargetTriple::parse(&t)
+            .map(|_| t)
+            .ok_or(ProbeError::Unreadable)
+    }
+
+    /// One card fact. No production source is ruled, so it is absent; in a build with the sealed `bed-probe-root`
+    /// feature the injected prober reads it from the test-only card-facts file below its root.
+    fn card(&self, key: &'static str) -> Result<String, ProbeError> {
+        #[cfg(feature = "bed-probe-root")]
+        if self.injected {
+            return self.test_card_fact(key);
+        }
+        let _ = (key, self.injected);
+        Err(ProbeError::Absent)
+    }
+
+    /// The DOCA release; `none` in the test fixture means "no DOCA" (explicitly, never by absence).
+    fn doca(&self) -> Result<Option<String>, ProbeError> {
+        let v = self.card("doca")?;
+        Ok((v != "none").then_some(v))
+    }
+
+    /// TEST-ONLY (feature `bed-probe-root`, SEAM-19 §3.27): one value of `<root>/nv-stx-test/card-facts`. The file is
+    /// `key=value` lines with exactly the seven keys; an unknown key or a malformed line is unreadable, a key given
+    /// twice (even with the same value) is ambiguous, a key not given is absent.
+    #[cfg(feature = "bed-probe-root")]
+    fn test_card_fact(&self, key: &str) -> Result<String, ProbeError> {
+        let t = self.read_text(CARD_FACTS_FILE, MAX_SMALL)?;
+        let mut values: Vec<&str> = Vec::new();
+        for line in t.lines() {
+            let (k, v) = line.split_once('=').ok_or(ProbeError::Unreadable)?;
+            if !CARD_FACT_KEYS.contains(&k) {
+                return Err(ProbeError::Unreadable);
+            }
+            if k == key {
+                values.push(v);
+            }
+        }
+        match values.as_slice() {
+            [] => Err(ProbeError::Absent),
+            [v] => one_token(v),
+            _ => Err(ProbeError::Ambiguous),
+        }
+    }
+}
+
+/// The deployment profile of this build (SEAM-19 §3.28): the `generic` feature set is `generic-host`.
+fn deployment_profile() -> DeploymentProfile {
+    if cfg!(feature = "generic") {
+        DeploymentProfile::GenericHost
+    } else {
+        DeploymentProfile::Bluefield
+    }
+}
+
+/// Runs every probe once and builds the snapshot, or refuses naming every fact without a value.
+///
+/// # Errors
+/// [`MissingFacts`] listing all of them (exit 78).
+pub(crate) fn snapshot(p: &PlatformProber) -> Result<ProbeSnapshot, MissingFacts> {
+    let mut missing: Vec<(&'static str, ProbeError)> = Vec::new();
+    let m = &mut missing;
+    let deployment_profile = deployment_profile();
+    let triple = take(m, "triple", p.triple());
+    let host_class = match deployment_profile {
+        DeploymentProfile::Bluefield => None,
+        DeploymentProfile::GenericHost => triple
+            .as_deref()
+            .and_then(TargetTriple::parse)
+            .map(|t| t.generic_host_class().to_owned()),
+    };
+    let os = take(m, "os", p.os());
+    let kernel = take(m, "os.kernel", p.kernel());
+    let glibc = take(m, "os.glibc", p.glibc());
+    let systemd = take(m, "os.systemd", p.systemd());
+    let cgroup_mode = take(m, "os.cgroup_mode", p.cgroup_mode());
+    let card_part_number = take(m, "card.part_number", p.card("part_number"));
+    let card_psid = take(m, "card.psid", p.card("psid"));
+    let card_generation = take(m, "card.generation", p.card("generation"));
+    let execution_mode = take(m, "card.execution_mode", p.card("execution_mode"));
+    let firmware = take(m, "firmware", p.card("firmware"));
+    let bsp = take(m, "os.bsp", p.card("bsp"));
+    let doca = take(m, "doca.release", p.doca());
+    // every value present, or the refusal naming all of the absent ones: never a partial snapshot with defaults
+    match (
+        triple,
+        os,
+        kernel,
+        glibc,
+        systemd,
+        cgroup_mode,
+        card_part_number,
+        card_psid,
+        card_generation,
+        execution_mode,
+        firmware,
+        bsp,
+        doca,
+    ) {
+        (
+            Some(triple),
+            Some(os),
+            Some(kernel),
+            Some(glibc),
+            Some(systemd),
+            Some(cgroup_mode),
+            Some(card_part_number),
+            Some(card_psid),
+            Some(card_generation),
+            Some(execution_mode),
+            Some(firmware),
+            Some(bsp),
+            Some(doca),
+        ) if missing.is_empty() => Ok(ProbeSnapshot {
+            deployment_profile,
+            host_class,
+            triple,
+            // not probed in this version (SEAM-19 §3.27, 0.29); documented as owed, never a guessed list
+            cpu_features: Vec::new(),
+            os,
+            kernel,
+            glibc,
+            bsp,
+            doca,
+            card_part_number,
+            card_psid,
+            card_generation,
+            execution_mode,
+            firmware,
+            systemd,
+            cgroup_mode,
+        }),
+        _ => Err(MissingFacts { facts: missing }),
+    }
+}
+
+/// The value, or `None` with the fact recorded as missing (never a default in its place).
+fn take<T>(
+    missing: &mut Vec<(&'static str, ProbeError)>,
+    name: &'static str,
+    r: Result<T, ProbeError>,
+) -> Option<T> {
+    match r {
+        Ok(v) => Some(v),
+        Err(e) => {
+            missing.push((name, e));
+            None
+        }
+    }
+}
+
+/// Reads at most `max` bytes of `path`. Not found is [`ProbeError::Absent`]; any other failure or a larger file is
+/// [`ProbeError::Unreadable`].
+fn read_bounded(path: &Path, max: u64) -> Result<Vec<u8>, ProbeError> {
+    let file = File::open(path).map_err(|e| match e.kind() {
+        io::ErrorKind::NotFound => ProbeError::Absent,
+        _ => ProbeError::Unreadable,
+    })?;
+    let mut bytes = Vec::new();
+    file.take(max.saturating_add(1))
+        .read_to_end(&mut bytes)
+        .map_err(|_| ProbeError::Unreadable)?;
+    if u64::try_from(bytes.len()).map_or(true, |n| n > max) {
+        return Err(ProbeError::Unreadable);
+    }
+    Ok(bytes)
+}
+
+/// The one item of `items` (a set counts distinct values, a list every occurrence): none is [`ProbeError::Absent`],
+/// more than one [`ProbeError::Ambiguous`].
+fn single<T>(items: impl IntoIterator<Item = T>) -> Result<T, ProbeError> {
+    let mut it = items.into_iter();
+    match (it.next(), it.next()) {
+        (Some(v), None) => Ok(v),
+        (None, _) => Err(ProbeError::Absent),
+        (Some(_), Some(_)) => Err(ProbeError::Ambiguous),
+    }
+}
+
+/// A non-empty value of printable ASCII with no whitespace (never an empty fact).
+fn one_token(s: &str) -> Result<String, ProbeError> {
+    if !s.is_empty() && s.bytes().all(|c| c.is_ascii_graphic()) {
+        Ok(s.to_owned())
+    } else {
+        Err(ProbeError::Unreadable)
+    }
+}
+
+/// An os-release(5) value: double-quoted (with `\$`, `\"`, `\\` and `` \` `` escapes), single-quoted (literal), or
+/// bare. An unterminated quote is malformed.
+fn os_release_unquote(v: &str) -> Option<String> {
+    if let Some(inner) = v.strip_prefix('"') {
+        let inner = inner.strip_suffix('"')?;
+        let mut out = String::new();
+        let mut chars = inner.chars();
+        while let Some(c) = chars.next() {
+            match c {
+                '\\' => match chars.next()? {
+                    e @ ('$' | '"' | '\\' | '`') => out.push(e),
+                    other => {
+                        out.push('\\');
+                        out.push(other);
+                    }
+                },
+                '"' => return None,
+                c => out.push(c),
+            }
+        }
+        Some(out)
+    } else if let Some(inner) = v.strip_prefix('\'') {
+        let inner = inner.strip_suffix('\'')?;
+        (!inner.contains('\'')).then(|| inner.to_owned())
+    } else {
+        Some(v.to_owned())
+    }
+}
+
+/// The value of `key` in os-release text. A key given twice is ambiguous, whatever its values (nv-stx's P3.5 ruling:
+/// keyed on the key, never on the set of values).
+fn os_release_value(text: &str, key: &str) -> Result<String, ProbeError> {
+    let mut found: Vec<&str> = Vec::new();
+    for line in text.lines() {
+        let line = line.trim();
+        if line.is_empty() || line.starts_with('#') {
+            continue;
+        }
+        if let Some((k, v)) = line.split_once('=')
+            && k == key
+        {
+            found.push(v);
+        }
+    }
+    match found.as_slice() {
+        [] => Err(ProbeError::Absent),
+        [v] => one_token(&os_release_unquote(v).ok_or(ProbeError::Unreadable)?),
+        _ => Err(ProbeError::Ambiguous),
+    }
+}
+
+/// Every `X.Y[.Z]` that follows `release version ` in `bytes` (glibc's version banner), one entry per occurrence:
+/// the banner must appear exactly once (A4), so a repeated banner, even of one version, is ambiguous.
+fn release_versions(bytes: &[u8]) -> Vec<String> {
+    const NEEDLE: &[u8] = b"release version ";
+    let mut out = Vec::new();
+    let mut i = 0;
+    while let Some(off) = bytes
+        .get(i..)
+        .and_then(|rest| rest.windows(NEEDLE.len()).position(|w| w == NEEDLE))
+    {
+        let start = i + off + NEEDLE.len();
+        let tail = bytes.get(start..).unwrap_or_default();
+        let len = tail
+            .iter()
+            .position(|c| !(c.is_ascii_digit() || *c == b'.'))
+            .unwrap_or(tail.len());
+        let v = String::from_utf8_lossy(tail.get(..len).unwrap_or_default());
+        let v = v.trim_end_matches('.');
+        // X.Y at least: digits, one or more dots, no empty part (never an empty value)
+        let parts: Vec<&str> = v.split('.').collect();
+        if parts.len() >= 2 && parts.iter().all(|p| !p.is_empty()) {
+            out.push(v.to_owned());
+        }
+        i = start;
+    }
+    out
+}

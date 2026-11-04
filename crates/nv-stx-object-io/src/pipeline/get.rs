@@ -174,6 +174,9 @@ pub enum GetError {
     Store(NvStxError),
     /// A broken internal invariant (never reachable from a request).
     Internal,
+    /// A window of this GET was lost to a panic in the read path (a stage worker or the emitter), contained there: the
+    /// GET ends with this, never a short success and never a wait (SEAM-05 INV-IO-39).
+    PanicContained,
     /// A failure after response bytes started: the stream ends and the response is aborted, never completed or
     /// spliced (SEAM-20 INV-ERR-15). `cause` is what failed, for example the integrity failure of a later record or of
     /// the withheld-digest check. Before the first byte the cause itself is the answer.
@@ -201,14 +204,14 @@ impl GetError {
 }
 
 /// The one place a typed GET failure becomes a registered code (SEAM-20 INV-ERR-02; plan M6), with SEAM-05 §6's codes
-/// as IO-REG (#601) registered them.
+/// as IO-REG (#601) and SEAM-05 0.5 (X7, #619: `IO_NOT_RELEASED`) registered them.
 fn boundary_code(e: &GetError) -> ErrorCode {
     match e {
         // SEAM-20 INV-ERR-06: absent, foreign and delete marker are one concealed answer
         GetError::NotFound => io::IO_NOT_FOUND,
-        // a stated interim: SEAM-05 §6 names IO_NOT_RELEASED (403 InvalidObjectState), which #601 holds; the switch
-        // waits for nv-stx to un-hold it, and until then this fails closed with a denial (403)
-        GetError::NotReleased(_) => err::ERR_CONCEALED_DENIED,
+        // SEAM-05 INV-IO-49: an unreleased version (pending, denied or with no release row) releases nothing; the
+        // registered code (SEAM-05 0.5 §6, ordinal 23, kind not_released, S3 403 InvalidObjectState)
+        GetError::NotReleased(_) => io::IO_NOT_RELEASED,
         GetError::InvalidRange => dm::DM_RANGE_INVALID,
         // stated, fail-closed limits: staged and assembly manifests, transformed records, a record longer than the
         // slot (SEAM-04 0.12 §3.17), a covering window the read window cannot hold
@@ -220,6 +223,8 @@ fn boundary_code(e: &GetError) -> ErrorCode {
         GetError::Snapshot(e) => e.code(),
         GetError::Scope(e) | GetError::Metadata(e) | GetError::Store(e) => e.code(),
         GetError::Internal => err::ERR_INTERNAL,
+        // SEAM-20 INV-ERR-32: a contained panic in request work, with no success
+        GetError::PanicContained => err::ERR_PANIC_CONTAINED,
         // SEAM-20 INV-ERR-15: after the first byte the response is aborted, whatever the cause
         GetError::Terminated { .. } => io::IO_STREAM_TERMINATED,
     }
@@ -668,7 +673,9 @@ struct Plan {
 
 impl<M: SnapshotSource> GetEngine<M> {
     /// Starts the engine: one read path for every GET, whose stages read from `store` into slots of `pool`. Call it
-    /// inside the tokio runtime reserved for the read path (the stage tasks are spawned there; plan M3).
+    /// inside the tokio runtime reserved for the read path (the stage tasks are spawned there; plan M3), with the time
+    /// driver enabled when `cfg.respawn.max > 0` (a panicked stage worker is replaced after a backoff; without the
+    /// driver this panics here, at the start).
     pub fn start<S: EncodedStore>(meta: M, store: Arc<S>, pool: HostPool, cfg: ReadConfig) -> Self {
         let slot_bytes = pool.config().slot_bytes;
         let path = start_read_path(
@@ -683,6 +690,9 @@ impl<M: SnapshotSource> GetEngine<M> {
             },
             verify,
             |v: VerifiedLease| async move { Ok(v) },
+            // a window lost to a panicking stage worker is a contained panic (SEAM-01 §3.12 `Policy::Service`): its GET
+            // ends with `ERR_PANIC_CONTAINED`, or `IO_STREAM_TERMINATED` once a byte left (SEAM-20 INV-ERR-15)
+            || GetError::PanicContained,
         );
         Self {
             meta,
@@ -696,6 +706,13 @@ impl<M: SnapshotSource> GetEngine<M> {
     /// The read path's stage meters (SEAM-18 §3.12.1).
     pub fn meters(&self) -> &ReadMeters {
         &self.path.meters
+    }
+
+    /// The engine's health: `Ready` while every read-path stage has a live worker (`pipeline::health`).
+    /// nv-stx-storage's readiness bridge (`src/engines.rs`, D9 EXEC E2a) maps it onto the SEAM-19 `DataReady`; storage
+    /// hosts this engine from slice E2b.
+    pub fn health(&self) -> tokio::sync::watch::Receiver<super::health::Health> {
+        self.path.health()
     }
 
     /// Plans and opens a GET.

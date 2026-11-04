@@ -27,6 +27,8 @@ nv-stx-types = { workspace = true }
 # SEAM-13 §3.10 (0.17): the admission-decision codec is a nvstx-dcbor-v1 COSE_Sign1 (SEAM-02 §3.16b); L2 -> L1, and
 # this crate names neither coset nor ciborium (deny.toml wrappers, INV-WS-57)
 nv-stx-dcbor = { workspace = true }
+# SEAM-13 §3.3: `IdentityFloors.mode` is SEAM-19's `nv_stx_config::devmode::NodeMode` (§3.21; OD-DEP-29); L2 -> L1
+nv-stx-config = { workspace = true }
 aws-lc-rs = { workspace = true }
 rustls = { workspace = true }
 rustls-webpki = { workspace = true }

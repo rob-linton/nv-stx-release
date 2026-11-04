@@ -7,6 +7,7 @@
 
 use nv_stx_alloc_count::{CountingAlloc, count};
 use nv_stx_object_io::pipeline::read::{ReadConfig, start_read_path};
+use nv_stx_object_io::pipeline::stage::DEFAULT_RESPAWN;
 
 #[global_allocator]
 static ALLOC: CountingAlloc = CountingAlloc;
@@ -29,6 +30,8 @@ fn streams(n: u64) -> u64 {
                 depth: 16,
                 max_streams: 4,
                 readahead: 4,
+                // supervised stages, as in service: the supervisors allocate nothing per window
+                respawn: DEFAULT_RESPAWN,
             };
             let path = start_read_path::<u64, u64, u64, u64, u64, (), _, _, _, _, _, _>(
                 cfg,
@@ -38,6 +41,7 @@ fn streams(n: u64) -> u64 {
                 |w: u64| async move { Ok(w) },
                 |w: u64| async move { Ok(w) },
                 |w: u64| async move { Ok(w) },
+                || (),
             );
             for s in 0..n {
                 let mut st = path.open(s).unwrap();

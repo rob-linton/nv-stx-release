@@ -1017,7 +1017,12 @@ pub fn plan_with(root: &Path, select: &[String], apply_pending: bool) -> Result<
                     .find(|vc| vc.file == path && Some(&vc.name) == h.name.as_ref())
                     .map(|vc| vc.seam.clone()),
                 "seam-version-const" => h.seam.clone().or_else(|| owners.owner(&view, &path)),
-                "schema-header" => crate::schemas::header(&path, &text).map(|(s, _)| s),
+                // the .nvx expect files' fixture form names its seam in the line (`seam` group); a schema's
+                // header names it in `x-nv-stx-seam`
+                "schema-header" => h
+                    .seam
+                    .clone()
+                    .or_else(|| crate::schemas::header(&path, &text).map(|(s, _)| s)),
                 _ => None,
             };
             let Some(seam) = seam else {
@@ -1170,7 +1175,29 @@ fn regen(view: &mut View, spec: &Spec, errs: &mut Vec<String>, drift: &mut Vec<S
     }
 }
 
-/// Runs the registered generators whose source exists on a view (errors-registry, dm-registry).
+/// The generators the stamp re-runs on its view, as `(name, output directory, source)`: every entry of
+/// `codegen::GENERATORS`, since each output's line 1 names its source's digest and a stamped schema header changes that
+/// digest (`the_stamp_reruns_every_codegen_generator` holds the two lists equal).
+const VIEW_GENERATORS: [(&str, &str, &str); 3] = [
+    (
+        crate::errors_registry::NAME,
+        crate::errors_registry::OUT_DIR,
+        crate::errors_registry::KINDS,
+    ),
+    (
+        crate::dm_registry::NAME,
+        crate::dm_registry::OUT_DIR,
+        crate::dm_registry::SOURCE,
+    ),
+    (
+        crate::audit_kinds::NAME,
+        crate::audit_kinds::OUT_DIR,
+        crate::audit_kinds::SOURCE,
+    ),
+];
+
+/// Runs every `VIEW_GENERATORS` entry whose source exists on a view, one hand-written branch per generator
+/// (`the_stamp_reruns_every_codegen_generator` holds each branch's output equal to codegen's on the real tree).
 fn generate_on(view: &View, errs: &mut Vec<String>) -> Vec<(String, String)> {
     let mut outputs = Vec::new();
     if view.read_opt(crate::errors_registry::KINDS).is_some() {
@@ -1193,6 +1220,12 @@ fn generate_on(view: &View, errs: &mut Vec<String>) -> Vec<(String, String)> {
         match crate::dm_registry::generate_from(&src) {
             Ok(o) => outputs.extend(o),
             Err(e) => errs.push(format!("INV-WS-63: dm-registry on the stamped view: {e:#}")),
+        }
+    }
+    if let Some(src) = view.read_opt(crate::audit_kinds::SOURCE) {
+        match crate::audit_kinds::generate_from(&src) {
+            Ok(o) => outputs.extend(o),
+            Err(e) => errs.push(format!("INV-WS-63: audit-kinds on the stamped view: {e:#}")),
         }
     }
     outputs
@@ -1668,16 +1701,10 @@ pub const VERSION_LITERAL_ALLOW: &[(&str, &str)] = &[
 ];
 
 /// Not scanned by the version-literal check, listed so the exclusion is visible: `(path glob, reason)`.
-pub const VERSION_LITERAL_NOT_SCANNED: &[(&str, &str)] = &[
-    (
-        "schemas/formats/fixtures/artifact/*.expect.json",
-        "SEAM-19 follow-up (A2 (ii)): .nvx fixture data compared in Rust with nv_stx_package::SEAM_VERSION (no literal in code); to carry the fixture-set version",
-    ),
-    (
-        "tools/fixture-ref/nvx.py",
-        "SEAM-19 follow-up (A2 (ii)): the generator of those fixtures (line 16), Python",
-    ),
-];
+pub const VERSION_LITERAL_NOT_SCANNED: &[(&str, &str)] = &[(
+    "schemas/formats/fixtures/artifact/*.expect.json",
+    "fixture data, not code: each file's seam_version is a derived region (seam-derived.toml fixture form, SEAM-01 0.61) and tools/fixture-ref/nvx.py writes the catalogue's value",
+)];
 
 /// One literal site: `(1-based line, message)`.
 pub type LiteralSite = (usize, String);
@@ -2194,18 +2221,7 @@ pub fn view_findings(view: &View, pkgs: &[crate::workspace::Pkg], f: &mut Findin
         f.err(e);
     }
     let mut outs = Vec::new();
-    for (name, dir, src) in [
-        (
-            crate::errors_registry::NAME,
-            crate::errors_registry::OUT_DIR,
-            crate::errors_registry::KINDS,
-        ),
-        (
-            crate::dm_registry::NAME,
-            crate::dm_registry::OUT_DIR,
-            crate::dm_registry::SOURCE,
-        ),
-    ] {
+    for (name, dir, src) in VIEW_GENERATORS {
         if view.read_opt(src).is_none() {
             continue;
         }
@@ -3276,11 +3292,46 @@ mod tests {
         let num = Regex::new(r"\d+\.\d+|\bv\d+\b|\b\d+\b").unwrap();
         let mut corpus = 0;
         let mut headers = 0;
+        let mut fixtures = 0;
         for p in walk(&root.join("schemas")) {
             let path = rel(&root, &p);
             let Ok(text) = read(&p) else { continue };
             let hits = spec.hits(&path, &text);
             for (i, l) in text.lines().enumerate() {
+                // the .nvx expect files' fixture form: only the seam_version value is derived (token level), located
+                // here with str::find, independently of the spec's regex; the rest of the line stays in the corpus.
+                // The same text anywhere else (a comment quoting the form) takes the wire checks below: no hit.
+                let blanked;
+                let in_dir = path.starts_with(&format!("{NVX_FIXTURES}/"));
+                let l = match nvx_seam_version_span(l).filter(|_| in_dir) {
+                    Some((a, b)) => {
+                        let on: Vec<&Hit> = hits.iter().filter(|h| h.line == i).collect();
+                        assert_eq!(on.len(), 1, "{path}:{}: one derived value: {on:?}", i + 1);
+                        assert_eq!(
+                            (on[0].start, on[0].end, on[0].group.as_str()),
+                            (a, b, "version"),
+                            "{path}:{}: the derived span is the seam_version value",
+                            i + 1
+                        );
+                        fixtures += 1;
+                        blanked = format!("{}X{}", &l[..a], &l[b..]);
+                        corpus += 1;
+                        for e in spec
+                            .entries
+                            .iter()
+                            .filter(|e| e.kind != "catalogue" && e.kind != "changelog-block")
+                        {
+                            assert!(
+                                !e.line.as_ref().is_some_and(|r| r.is_match(&blanked)),
+                                "{path}:{}: {} regex matches the fixture line beyond seam_version: {blanked}",
+                                i + 1,
+                                e.kind
+                            );
+                        }
+                        continue;
+                    }
+                    None => l,
+                };
                 let is_header = l.contains("x-nv-stx-seam-version");
                 // the catalogue's own `version =` lines are the seam versions (kind catalogue), not wire versions
                 let wire = path == "schemas/rpc/features.toml"
@@ -3319,6 +3370,114 @@ mod tests {
             headers >= 69,
             "positive control: the schema headers are derived ({headers})"
         );
+        // positive control for the fixture form: every SEAM-19 expect file, counted by listing the directory
+        let want = std::fs::read_dir(root.join(NVX_FIXTURES))
+            .unwrap()
+            .filter_map(|e| e.ok()?.file_name().into_string().ok())
+            .filter(|n| n.ends_with(".expect.json") && n != "policies.expect.json")
+            .count();
+        assert!(want > 100, "the .nvx fixture set is missing ({want})");
+        assert_eq!(
+            fixtures, want,
+            "every .nvx expect file's seam_version is derived"
+        );
+    }
+
+    /// The SEAM-19 `.nvx` expect files (seam-derived.toml's fixture form).
+    const NVX_FIXTURES: &str = "schemas/formats/fixtures/artifact";
+
+    /// The byte span of the `seam_version` value on a fixture-form line (`"seam":"SEAM-NN","seam_version":"X.Y"`),
+    /// found with `str::find` (an oracle independent of the spec's regex).
+    fn nvx_seam_version_span(l: &str) -> Option<(usize, usize)> {
+        const SEAM: &str = "\"seam\":\"SEAM-";
+        const KEY: &str = "\",\"seam_version\":\"";
+        let a = l.find(SEAM)? + SEAM.len();
+        let k = l[a..].find(KEY)?;
+        if k != 2 {
+            return None;
+        }
+        let start = a + k + KEY.len();
+        let len = l[start..].find('"')?;
+        Some((start, start + len))
+    }
+
+    /// CT-WS-69, the fixture form (SEAM-01 0.61): a hand bump of an expect file's seam_version is a derived edit and
+    /// drift; a new expect file at the stamped version and a regenerated one (other content, same version) are not;
+    /// only the seam_version value of a fixture-form line under the fixture directory is derived.
+    #[test]
+    fn ct_ws_69_nvx_fixture_form() {
+        let spec = spec();
+        let x = format!("{NVX_FIXTURES}/x.expect.json");
+        let line = |runs: &str, v: &str| {
+            format!(
+                "{{\"description\":\"d\",\"runs\":[{runs}],\"schema\":\"nv-stx.fixture.nvx-expect.v1\",\"seam\":\"SEAM-07\",\"seam_version\":\"{v}\",\"unidata_version\":\"15.1.0\"}}\n"
+            )
+        };
+        // hits: exactly the value, at the span str::find gives; the other version-looking tokens never
+        let l = line("{\"step\":5}", "0.10");
+        let h = spec.hits(&x, &l);
+        assert_eq!(h.len(), 1, "{h:?}");
+        assert_eq!(
+            (h[0].start, h[0].end, h[0].seam.as_deref()),
+            (
+                nvx_seam_version_span(&l).unwrap().0,
+                nvx_seam_version_span(&l).unwrap().1,
+                Some("SEAM-07")
+            )
+        );
+        for (p, t, why) in [
+            (
+                x.as_str(),
+                "{\"format_version\":\"1.2\",\"seam\":\"SEAM-07\",\"schema_version\":\"1.3\"}\n",
+                "another version key",
+            ),
+            (
+                "schemas/formats/fixtures/other/x.expect.json",
+                l.as_str(),
+                "outside the fixture directory",
+            ),
+            (
+                x.as_str(),
+                "{\"a\":1}\n{\"seam\":\"SEAM-07\",\"seam_version\":\"0.10\"}\n",
+                "beyond line 1",
+            ),
+        ] {
+            assert!(
+                spec.hits(p, t).is_empty(),
+                "DENY ({why}): {:?}",
+                spec.hits(p, t)
+            );
+        }
+        // derived_edits: DENY the hand bump, PRESERVE a new file at the base version and a regenerated file
+        let s = synth("ct-ws-69-nvx");
+        s.w(&x, &line("{\"step\":5}", "0.10"));
+        let base = snapshot(&s);
+        let mut head = base.clone();
+        head.insert(x.clone(), line("{\"step\":5}", "0.11"));
+        let e = derived_edits(&spec, &base, &head);
+        assert!(
+            e.iter().any(|e| e.path == x && e.kind == "schema-header"),
+            "DENY the hand bump: {e:?}"
+        );
+        let mut head = base.clone();
+        head.insert(x.clone(), line("{\"step\":6}", "0.10"));
+        head.insert(
+            format!("{NVX_FIXTURES}/y.expect.json"),
+            line("{\"step\":7}", "0.10"),
+        );
+        let e = derived_edits(&spec, &base, &head);
+        assert!(e.is_empty(), "PRESERVE: {e:?}");
+        // the stamp: a committed hand bump is drift (seam-stamp --check), the stamped version is written back
+        let p = plan_with(&s.0, &[], false).unwrap();
+        assert!(!p.drift.iter().any(|d| d.contains(&x)), "{:?}", p.drift);
+        s.w(&x, &line("{\"step\":5}", "0.11"));
+        let p = plan_with(&s.0, &[], false).unwrap();
+        assert!(
+            p.drift.iter().any(|d| d.contains(&x)),
+            "DENY: a hand-bumped seam_version is drift: {:?}",
+            p.drift
+        );
+        assert_eq!(p.changes[&x], line("{\"step\":5}", "0.10"));
     }
 
     /// CT-WS-69 (A3): DENY a Version-row bump, a schema-header bump, a SEAM_VERSION bump and a hand-edited block row;
@@ -3751,6 +3910,28 @@ mod tests {
             p.changes
                 .contains_key("crates/nv-stx-types/src/generated/id_kinds.rs")
         );
+        // Every generator's line 1 follows its stamped source header (audit-kinds was missed once).
+        for (name, dir, _) in VIEW_GENERATORS {
+            assert!(
+                p.changes.keys().any(|k| k.starts_with(&format!("{dir}/"))),
+                "codegen-hash of {name}"
+            );
+        }
+        // the fixture form: every SEAM-19 .nvx expect file carries the stamped SEAM-19 version after the stamp
+        let stamped_19 = format!("\"seam_version\":\"{}\"", p.stamped["SEAM-19"]);
+        let expects: Vec<String> = std::fs::read_dir(root.join(NVX_FIXTURES))
+            .unwrap()
+            .filter_map(|e| e.ok()?.file_name().into_string().ok())
+            .filter(|n| n.ends_with(".expect.json") && n != "policies.expect.json")
+            .map(|n| format!("{NVX_FIXTURES}/{n}"))
+            .collect();
+        assert!(expects.len() > 100, "the .nvx fixture set is missing");
+        for k in &expects {
+            assert!(
+                p.changes.get(k).is_some_and(|t| t.contains(&stamped_19)),
+                "{k}: not stamped to {stamped_19}"
+            );
+        }
         apply(&s.0, &p).unwrap();
         let ws = crate::workspace::Workspace::load(&root).unwrap();
         let pkgs: Vec<_> = ws
@@ -3766,6 +3947,102 @@ mod tests {
         stamped_view_findings(&s.0, &pkgs, &mut f);
         assert!(f.ok(), "{f:?}");
         assert!(plan(&s.0, &[]).unwrap().changes.is_empty(), "idempotent");
+    }
+
+    /// The stamp re-runs exactly codegen's generators, and each one yields its outputs on the real tree's view: a
+    /// generator codegen registers but the stamp skips leaves a stale line 1 after a stamp (CT-WS-13).
+    #[test]
+    fn the_stamp_reruns_every_codegen_generator() {
+        let stamp: BTreeSet<(&str, &str)> =
+            VIEW_GENERATORS.iter().map(|(n, d, _)| (*n, *d)).collect();
+        let codegen: BTreeSet<(&str, &str)> = crate::codegen::GENERATORS
+            .iter()
+            .map(|g| (g.name, g.out_dir))
+            .collect();
+        assert_eq!(stamp, codegen);
+        let root = crate::root();
+        let view = View::new(&root);
+        let mut errs = Vec::new();
+        let outputs = generate_on(&view, &mut errs);
+        assert!(errs.is_empty(), "{errs:?}");
+        for (name, dir, _) in VIEW_GENERATORS {
+            assert!(
+                outputs
+                    .iter()
+                    .any(|(p, _)| p.starts_with(&format!("{dir}/"))),
+                "{name} yields no output on the view"
+            );
+        }
+        // The source column: view_findings skips a generator whose source is absent from the view, so a wrong path
+        // would silently drop that generator's stamped-view compare. The oracle is codegen's own run of each
+        // generator: line 1 of every output it renders names the source it was derived from.
+        for g in crate::codegen::GENERATORS {
+            let Some((_, _, src)) = VIEW_GENERATORS.iter().find(|(n, _, _)| *n == g.name) else {
+                panic!("{} is not in VIEW_GENERATORS", g.name);
+            };
+            assert!(
+                view.read_opt(src).is_some(),
+                "{}: source {src} is absent from the view",
+                g.name
+            );
+            let mut theirs = (g.generate)(&root).unwrap();
+            let sources: BTreeSet<String> = theirs
+                .iter()
+                .map(|(p, t)| {
+                    let line1 = t.lines().next().unwrap_or_default();
+                    let rest = line1.split_once("; source: ").map(|(_, r)| r);
+                    let src = rest.and_then(|r| r.split_once(" sha256:")).map(|(s, _)| s);
+                    src.unwrap_or_else(|| panic!("{p}: line 1 names no source: {line1}"))
+                        .to_owned()
+                })
+                .collect();
+            assert!(
+                sources.contains(*src),
+                "{}: VIEW_GENERATORS names source {src}, but codegen's outputs name {sources:?}",
+                g.name
+            );
+            // The source is the file that gates the branch, not merely one of its inputs: on a view holding only that
+            // file, generate_on runs this generator (its outputs, or its error).
+            let empty = root.join("target/nvstx-view-generators-no-such-root");
+            assert!(!empty.exists(), "{} exists", empty.display());
+            let mut alone = View::new(&empty);
+            alone.set(src, view.read(src).unwrap());
+            let mut alone_errs = Vec::new();
+            let woke = generate_on(&alone, &mut alone_errs);
+            // The error half holds only while every generate_on error names the generator whose branch raised it, as
+            // "INV-WS-63: <name> on the stamped view: …" (nv-stx's and nv-stx3's #645 review notes); the assert below
+            // keeps that true, so an unnamed error can never stand in for this generator's branch.
+            let prefix = |name: &str| format!("INV-WS-63: {name} on the stamped view: ");
+            for e in &alone_errs {
+                assert!(
+                    crate::codegen::GENERATORS
+                        .iter()
+                        .any(|o| e.starts_with(&prefix(o.name))),
+                    "{}: a generate_on error names no generator: {e}",
+                    g.name
+                );
+            }
+            assert!(
+                woke.iter()
+                    .any(|(p, _)| p.starts_with(&format!("{}/", g.out_dir)))
+                    || alone_errs.iter().any(|e| e.starts_with(&prefix(g.name))),
+                "{}: {src} alone does not run its generate_on branch (not the gating source)",
+                g.name
+            );
+            // generate_on's hand-written branch renders exactly what codegen renders for this generator.
+            let mut ours: Vec<(String, String)> = outputs
+                .iter()
+                .filter(|(p, _)| p.starts_with(&format!("{}/", g.out_dir)))
+                .cloned()
+                .collect();
+            ours.sort();
+            theirs.sort();
+            assert_eq!(
+                ours, theirs,
+                "{}: generate_on and codegen disagree on the real tree",
+                g.name
+            );
+        }
     }
 
     /// Copies the files a stamp reads from the real tree: catalogue, spec, documents (migrated in memory if needed),

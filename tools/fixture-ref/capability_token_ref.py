@@ -75,23 +75,26 @@ def service_instance_ref(node_n, role):
     return ident(node_n) + u16(role)
 
 
-def capability_binding(op):
+def capability_binding(op, range_end=1024, fence=None):
     out = u16(0x0201) + u16(1)                                   # SEAM-02 0.22 CapabilityBinding v1
     out += ident(1) + ident(2) + ident(3)                        # BucketScope: tenant, namespace, bucket
     key = b"photos/cat.jpg"
     out += u16(len(key)) + key                                   # ObjectKey
     out += ident(4)                                              # InternalGenerationId
-    out += u64(0) + u64(1024)                                    # ByteRange
+    out += u64(0) + u64(range_end)                               # ByteRange [0, range_end)
     out += u16(op)                                               # OperationCode
     out += service_instance_ref(5, ROLE_STORAGE)                 # worker
-    out += u8(0)                                                 # fence: None
+    if fence is None:
+        out += u8(0)                                             # fence: None
+    else:
+        out += u8(1) + u64(fence)                                # fence: Some(FencingCounter), SEAM-02 §3.16 option
     out += u64(3)                                                # provider_profile
     out += u8(0)                                                 # binding: None
     out += u64(9)                                                # policy
     return out
 
 
-def token(kind, ops, op):
+def token(kind, ops, op, guard=bytes([0x11]) * 16, range_end=1024, fence=None):
     device = device_context_digest(ident(5), ident(6), bytes([7]) * 32)
     header = u16(0x1401) + u16(1)
     header += u8(1) + u8(kind) + u16(0)                          # version, kind, flags
@@ -100,9 +103,9 @@ def token(kind, ops, op):
     header += instance_ref(40, 3) + device                       # holder: instance, device context digest
     header += u32(KEY_ID) + u64(0) + u32(30000)                  # session_key_id, issued_at_ms, ttl_ms
     body = u16(0x1402) + u16(1)
-    body += capability_binding(op)
+    body += capability_binding(op, range_end, fence)
     body += ident(8)                                             # principal
-    body += bytes([0x11]) * 16                                   # guard_digest (as supplied by the minter)
+    body += guard                                                # guard_digest (as supplied by the minter)
     body += ident(10) + u64(2) + service_instance_ref(5, ROLE_STORAGE)   # AdmissionRef
     body += u32(ops)
     body += u8(0)                                                # io: None
@@ -120,6 +123,15 @@ def render():
         "guard-digest-two=" + guard_digest(guard_set(pairs)).hex(),
         "token-put-stage=" + token(2, OPS["STAGE"] | OPS["PUBLISH"], 20).hex(),
         "token-get-read=" + token(1, OPS["READ"], 21).hex(),
+        # SEAM-14 §3.15 "Issuer", CT-AUZ-68: what the kernel's `issue` must produce from a kernel-minted context in
+        # namespace 2 (tenant 1, bucket 3, key photos/cat.jpg, principal 8, policy generation 9) for the holder above,
+        # with the two-key guard set's real digest. The PUT context holds a writer fence (counter 7) and the caller's
+        # write generation 4; the GET context is resolved to generation 4 and asks for [0, 512) of an authorized
+        # [0, 1024).
+        "token-kcap-put-stage-fenced=" + token(2, OPS["STAGE"] | OPS["PUBLISH"], 20,
+                                               guard=guard_digest(guard_set(pairs)), fence=7).hex(),
+        "token-kcap-get-read-ranged=" + token(1, OPS["READ"], 21,
+                                              guard=guard_digest(guard_set(pairs)), range_end=512).hex(),
     ]
     return "\n".join(lines) + "\n"
 

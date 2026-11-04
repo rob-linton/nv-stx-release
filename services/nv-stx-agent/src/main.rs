@@ -1,10 +1,19 @@
-//! `nv-stx-agent`: node agent and built-in management host (skeleton created by WP-M0-02).
+//! `nv-stx-agent`: node agent and built-in management host.
 //!
 //! First-party edges follow SEAM-01 §3.6 (core-only: no provider, TiKV, NVIDIA, kms-core, object engine or
-//! extension host runtime). The skeleton only answers `--version` with the build information that
-//! `cargo xtask dist` embeds (SEAM-01 §3.16), so WP-M0-03 task 8 can run it on the card behind the guard.
-//! Every other invocation exits 69 (unavailable): the service itself arrives with WP-D0-04..-09.
+//! extension host runtime). `--version` reports the build information that `cargo xtask dist` embeds (SEAM-01
+//! §3.16). `--config <path>` runs the service main (`lifecycle::serve`, WP-D0-04 tasks 1 and 2): `node.toml`, the
+//! preset's BOM preflight over one probe snapshot, the watchdog, `READY=1` and a clean stop on `SIGTERM`. SEAM-19
+//! §3.12 steps 3-10 (journal, identity, trust and mode, Binder, roles, console channel, reconcile) are later slices.
 #![forbid(unsafe_code)]
+
+// The sealed test feature `bed-probe-root` (`--probe-root`, `--preset-dir`, the test-only card-facts file; SEAM-01
+// 0.58 §3.5) never enters a release build: `xtask dist` refuses it in every artifact graph, and this refuses the
+// combination outright (nv-stx's B1.5 ruling keeps both).
+#[cfg(all(feature = "bed-probe-root", not(debug_assertions)))]
+compile_error!(
+    "feature `bed-probe-root` is test-only (WP-D0-04 process tests) and is refused in a release build"
+);
 
 use std::process::ExitCode;
 
@@ -18,14 +27,18 @@ mod journal;
 #[cfg_attr(not(test), allow(dead_code))]
 mod bootstrap_store;
 
+// WP-D0-05 slice S1b: the card's identity floors over the host journal (record 0x8013, SEAM-13 §3.3); the service
+// wires it in with activation (S4c).
+#[cfg_attr(not(test), allow(dead_code))]
+mod identity_floors;
+
 // WP-D1-03 task 3b: reading the core updater's step journal through nv-stx-journal; the service wires it in with the
 // upgrade path. Its reader's tests live in nv-stx-journal, so nothing here calls it in a test build either.
 #[allow(dead_code)]
 mod upgrade;
 
-// WP-D0-04 T2d: startup step 2 (node.toml, exit 78) and the BOM preflight over one probe snapshot (exit 69); the
-// service main wires them in when it lands.
-#[cfg_attr(not(test), allow(dead_code))]
+// WP-D0-04 T2d and tasks 1-2: startup step 2 (node.toml, exit 78), the BOM preflight over one probe snapshot (exit
+// 69) and the service main. The items steps 3-10 will read (later slices) carry their own `dead_code` allows.
 mod lifecycle;
 
 mod build_info {
@@ -53,26 +66,6 @@ mod build_info {
     };
 }
 
-/// sysexits `EX_UNAVAILABLE`: never restarted by the supervisor (SEAM-19 INV-DEP-30).
-const EX_UNAVAILABLE: u8 = 69;
-
 fn main() -> ExitCode {
-    let arg = std::env::args().nth(1);
-    if arg.as_deref() == Some("--version") {
-        #[allow(clippy::print_stdout)]
-        // the --version contract is a stdout report; services log nothing else
-        {
-            println!("nv-stx-agent {}", env!("CARGO_PKG_VERSION"));
-            println!("source_revision={}", build_info::SOURCE_REVISION);
-            println!("build_profile={}", build_info::BUILD_PROFILE);
-            println!("lock_sha256={}", build_info::LOCK_SHA256);
-            println!("toolchain={}", build_info::TOOLCHAIN);
-        }
-        return ExitCode::SUCCESS;
-    }
-    #[allow(clippy::print_stderr)] // no telemetry subscriber exists in the skeleton
-    {
-        eprintln!("nv-stx-agent: skeleton build (WP-M0-02); only --version is implemented");
-    }
-    ExitCode::from(EX_UNAVAILABLE)
+    ExitCode::from(lifecycle::serve::run(std::env::args_os().skip(1)))
 }

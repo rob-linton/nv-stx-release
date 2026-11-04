@@ -428,21 +428,21 @@ pub struct VersionReleaseRowKey {
     pub generation: InternalGenerationId,
 }
 
-impl RecordKey for ObjectHeadKey {
-    fn encode(&self, scope: &MetadataScope) -> Result<Vec<u8>, MdError> {
-        let mut k = scope.key(FAMILY_OBJECT_HEAD)?;
+impl ReadSetKey for ObjectHeadKey {
+    const FAMILY: u8 = FAMILY_OBJECT_HEAD;
+    fn tail(&self, k: &mut KeyBuf) -> Result<(), MdError> {
         k.id(self.bucket.as_bytes())?.esc(self.key.as_bytes());
-        Ok(k.finish()?)
+        Ok(())
     }
 }
 
-impl RecordKey for ObjectVersionKey {
-    fn encode(&self, scope: &MetadataScope) -> Result<Vec<u8>, MdError> {
-        let mut k = scope.key(FAMILY_OBJECT_VERSION)?;
+impl ReadSetKey for ObjectVersionKey {
+    const FAMILY: u8 = FAMILY_OBJECT_VERSION;
+    fn tail(&self, k: &mut KeyBuf) -> Result<(), MdError> {
         k.id(self.bucket.as_bytes())?
             .esc(self.key.as_bytes())
             .id(self.generation.as_bytes())?;
-        Ok(k.finish()?)
+        Ok(())
     }
 }
 
@@ -529,17 +529,23 @@ read_set_key!(
     BucketPolicyDocumentKey,
     S3CredentialByIdKey,
     S3CredentialKey,
+    // the ResolveRead read set (§3.16 skeleton item (f))
+    ObjectHeadKey,
+    ObjectVersionKey,
+    VersionReleaseRowKey,
+    ManifestPageKey,
+    RecordDirectoryKey,
 );
 
-impl RecordKey for VersionReleaseRowKey {
-    fn encode(&self, scope: &MetadataScope) -> Result<Vec<u8>, MdError> {
-        let mut k = scope.key(FAMILY_PROCESSING_STATE)?;
+impl ReadSetKey for VersionReleaseRowKey {
+    const FAMILY: u8 = FAMILY_PROCESSING_STATE;
+    fn tail(&self, k: &mut KeyBuf) -> Result<(), MdError> {
         k.id_or_zero(None)?
             .u64(0)
             .id(self.bucket.as_bytes())?
             .esc(self.key.as_bytes())
             .id(self.generation.as_bytes())?;
-        Ok(k.finish()?)
+        Ok(())
     }
 }
 
@@ -555,11 +561,11 @@ pub struct ManifestPageKey {
     pub page: u32,
 }
 
-impl RecordKey for ManifestPageKey {
-    fn encode(&self, scope: &MetadataScope) -> Result<Vec<u8>, MdError> {
-        let mut k = scope.key(FAMILY_MANIFEST_PAGE)?;
+impl ReadSetKey for ManifestPageKey {
+    const FAMILY: u8 = FAMILY_MANIFEST_PAGE;
+    fn tail(&self, k: &mut KeyBuf) -> Result<(), MdError> {
         k.id(self.manifest.as_bytes())?.u32(self.page);
-        Ok(k.finish()?)
+        Ok(())
     }
 }
 
@@ -569,11 +575,11 @@ pub struct RecordDirectoryKey {
     pub record: RecordId,
 }
 
-impl RecordKey for RecordDirectoryKey {
-    fn encode(&self, scope: &MetadataScope) -> Result<Vec<u8>, MdError> {
-        let mut k = scope.key(FAMILY_RECORD_DIRECTORY)?;
+impl ReadSetKey for RecordDirectoryKey {
+    const FAMILY: u8 = FAMILY_RECORD_DIRECTORY;
+    fn tail(&self, k: &mut KeyBuf) -> Result<(), MdError> {
         k.id(self.record.as_bytes())?;
-        Ok(k.finish()?)
+        Ok(())
     }
 }
 

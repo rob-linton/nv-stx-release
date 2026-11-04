@@ -118,46 +118,34 @@ allowed-literals = [
 # acceptor tests and nv-stx-lb's bed session and admission tests (#584, P5-3c-2: `admission/fixtures.rs` and
 # `session/tests.rs`, both #[cfg(test)]). Nothing chains to it (`bed-test-pki = ["bed-files"]` points the other way)
 "nv-stx-identity/bed-test-pki" = ["nv-stx-storage", "nv-stx-lb"]
+# 0.58: PlatformProber::bed_probe_root, the agent's prober under an injected root plus the test-only card-facts file
+# (SEAM-19 §3.12, §3.27; WP-D0-04 tasks 1-2). No grantee: the agent is a binary, so the feature is enabled only from
+# the cargo command line for its own tests; `xtask dist` refuses it and the agent refuses it without debug_assertions
+"nv-stx-agent/bed-probe-root" = []
 
 [mint.kinds]              # SEAM-02 OD-DM-17 (c), closed 1 November 2026 (SEAM-02 0.2): call-site restriction for
                           # non-kernel minters of mint-ids, TypedId::generate only for these SEAM-02 §3.2 kind codes
 "nv-stx-verifier" = ["0x0019", "0x00E0-0x00E7"]
 "nv-stx-console"  = ["0x0016", "0x0017", "0x001D", "0x00C0-0x00CF", "0x00E8"]
-"nv-stx-agent"    = ["0x0010"]   # NodeId at activation only (SEAM-02 §3.2 issuer; SEAM-13 §3.5; SEAM-01 0.29)
+# nv-stx-agent mints only kinds whose SEAM-02 §3.2 issuer cell names its built-in management host (SEAM-01 0.29
+# principle; 0.52, XO ruling of 4 November 2026; SEAM-02 0.30): PrincipalId 0x000F (the first node administrator),
+# NodeId 0x0010 at activation (SEAM-13 §3.5), CredentialId 0x0018 (node realm, SEAM-02 0.30 option (a)),
+# EnrollmentClaimId 0x001B (SEAM-17 §3.10.3) and RealmId 0x00D0 (the node realm). None is kernel-issued, so
+# nv-stx-kernel::ids::mint cannot draw them for it ([mint.kernel-kinds] gives the agent 0x0016 only, SEAM-01 0.53). Its
+# other §3.2 kinds (among them OperationId 0x0017, ConsoleBindingId 0x001A and DebugGrantId 0x001E) are deferred until
+# a slice needs them, not denied on principle.
+"nv-stx-agent"    = ["0x000F", "0x0010", "0x0018", "0x001B", "0x00D0"]
 
-[mint.kind-codes]         # names used at TypedId::generate call sites -> SEAM-02 §3.2 kind code (registry excerpt)
-TenantId = "0x0001"
-NamespaceId = "0x0002"
-BucketId = "0x0003"
-InternalGenerationId = "0x0004"
-UploadId = "0x0005"
-CommitId = "0x0006"
-NodeId = "0x0010"
-RequestId = "0x0016"
-OperationId = "0x0017"
-CredentialId = "0x0018"
-AdmissionId = "0x0019"
-ConsoleBindingId = "0x001A"
-EnrollmentClaimId = "0x001B"
-DevSessionId = "0x001D"
-DebugGrantId = "0x001E"
-InstanceId = "0x002B"
-ConsoleId = "0x00C0"
-DeviceAuthorizationId = "0x00C1"
-DeploymentJobId = "0x00C2"
-DeviceGroupId = "0x00C3"
-PackageSourceId = "0x00C4"
-ChannelSessionId = "0x00C5"
-TransferAuthorizationId = "0x00C6"
-ChallengeId = "0x00E0"
-EvidenceId = "0x00E1"
-ReferenceSetId = "0x00E2"
-AdmissionPolicyId = "0x00E3"
-IssuedCertId = "0x00E4"
-VerifierMemberId = "0x00E5"
-RevocationId = "0x00E6"
-TrustBundleId = "0x00E7"
-EnrollmentGrantId = "0x00E8"
+[mint.kernel-kinds]       # SEAM-01 0.53 §3.5, INV-WS-40; SEAM-02 §3.2 "Issued by": the kernel-issued kinds each
+                          # kernel-linked package draws, only as nv-stx-kernel::ids::mint::<its marker, kind>. A "*"
+                          # row uses marker Storage (every KernelIssued kind; kernel feature `object`); any other row's
+                          # marker is the package name after nv-stx-, capitalised. A package with no row draws none.
+                          # (`[mint.kind-codes]` is retired: call-site names resolve through the DM registry,
+                          # schemas/records/dm/id-kinds.v1.json)
+"nv-stx-storage" = ["*"]
+"nv-stx-lb"      = ["0x0004", "0x0016", "0x00D6"]   # a PUT's InternalGenerationId (SEAM-02 0.28, X7); RequestId; ScopedCapabilityId (SEAM-14 §3.15)
+"nv-stx-agent"   = ["0x0016"]             # the management requests it receives (SEAM-02 §3.2 0x0016)
+"nv-stx-kms"     = ["0x0016"]             # its KEY/KMS kinds are not kernel-issued yet (SEAM-01 §3.5)
 
 [artifacts]               # first-party edges allowed per L7/L8 artifact: the SEAM-01 §3.6 linkage plan
 "nv-stx-agent"  = ["nv-stx-runtime", "nv-stx-kernel", "nv-stx-auth", "nv-stx-identity", "nv-stx-package",
@@ -199,7 +187,7 @@ EnrollmentGrantId = "0x00E8"
 [kernel-features]         # SEAM-01 §3.5: kernel features each artifact package may enable
 "nv-stx-agent"   = []                      # default only (authority, audit, admission)
 "nv-stx-kms"     = []
-"nv-stx-lb"      = ["keys", "buffers"]
+"nv-stx-lb"      = ["keys", "buffers", "capabilities"]   # capabilities: the token issuer (SEAM-01 0.64; SEAM-14 §3.15 "Issuer")
 "nv-stx-storage" = ["object", "keys", "buffers"]
 
 [core-only]               # INV-WS-09: artifacts of the core-only package

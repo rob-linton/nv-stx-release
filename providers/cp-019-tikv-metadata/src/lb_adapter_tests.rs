@@ -123,7 +123,8 @@ fn record(s: NamespaceScope, akid: &str, cid: u8, state: CredentialState) -> S3C
     }
 }
 
-type Adapter = LbAdapter<Endpoints, Assignments, MemPolicyStore, (), RingSecretOpener, FixedClock>;
+type Adapter =
+    LbAdapter<Endpoints, Assignments, MemPolicyStore, (), RingSecretOpener, FixedClock, (), ()>;
 
 /// Namespace A holds the active AKID and a revoked, a disabled and an expired one; namespace B holds a foreign key.
 /// Every credential is stored as its real coupled `0x08`/`0x45` rows (SEAM-03 0.21).
@@ -180,6 +181,9 @@ fn adapter_over(store: MemPolicyStore) -> Adapter {
         guards: (),
         opener: RingSecretOpener::new([(1, zeroize::Zeroizing::new(RING_KEY))]).unwrap(),
         clock: FixedClock(date_start_ms(DATE).unwrap() + 3_600_000),
+        ring: (),
+        holders: (),
+        cluster: nv_stx_types::id::ClusterId::from_bytes([0xC1; 16]).unwrap(),
     })
 }
 
@@ -473,8 +477,18 @@ fn fixture() -> crate::test_doubles::LbAdapterFixture {
         )],
         token_root_active: Some(1),
         cluster: nv_stx_types::id::ClusterId::from_bytes([0xC1; 16]).unwrap(),
+        // storage node 0x5A is served by instance 0x5A at generation 3 (ResolveRead's holder stand-in)
+        holders: vec![(NodeId::from_bytes([0x5A; 16]).unwrap(), holder())],
     })
     .unwrap()
+}
+
+/// The fixture's one storage instance (node 0x5A).
+fn holder() -> nv_stx_types::topology::InstanceRef {
+    nv_stx_types::topology::InstanceRef {
+        id: nv_stx_types::id::InstanceId::from_bytes([0x5A; 16]).unwrap(),
+        generation: nv_stx_types::generation::InstanceGeneration::new(3).unwrap(),
+    }
 }
 
 // The token envelope (SEAM-03 0.19 §3.10): the sealed fixture's cp019-token-root ring seals and opens a kind-8 token end to end (PRESERVE),
@@ -533,6 +547,7 @@ fn the_sealed_fixture_ring_seals_and_opens_a_read_plan_token() {
             token_root: ring,
             token_root_active: active,
             cluster: fx.cluster(),
+            holders: vec![],
         };
     let k = || zeroize::Zeroizing::new([0x7C; 32]);
     assert!(
@@ -566,6 +581,9 @@ fn the_sealed_fixture_serves_the_real_adapter_both_halves() {
         guards: &fx,
         opener: &fx,
         clock: &fx,
+        ring: &fx,
+        holders: &fx,
+        cluster: fx.cluster(),
     });
     // PRESERVE: the assigned LB gets the fixture credential's real date-scoped key, read from its stored 0x08 record
     let bytes = run(a.lookup_credential(&lb(), &request(0x45, 7, AKID))).unwrap();
@@ -602,6 +620,9 @@ fn serve_meta_dispatches_the_served_methods_and_refuses_the_rest_before_any_read
         guards: &fx,
         opener: &fx,
         clock: &fx,
+        ring: &fx,
+        holders: &fx,
+        cluster: fx.cluster(),
     });
     // PRESERVE: method 4 answers exactly what lookup_credential answers (the key itself compared)
     let req = request(0x45, 7, AKID);
@@ -627,8 +648,9 @@ fn serve_meta_dispatches_the_served_methods_and_refuses_the_rest_before_any_read
     let dispatched = run(a.serve_meta(&lb(), method::READ_POLICY_STATE, &rps)).unwrap();
     assert_eq!(&*dispatched, direct.as_slice());
     let before = a.ports().store.snapshots();
-    // DENY: the C2 methods outside the skeleton subset (OD-MD-29 (a)), refused before any read
-    for m in [1, 2, 3, 6, 7, 9] {
+    // DENY: the C2 methods outside the skeleton subset (OD-MD-29 (a)), refused before any read (0.22: method 1,
+    // ResolveRead, is served; resolve_read_* tests cover its dispatch)
+    for m in [2, 3, 6, 7, 9] {
         match run(a.serve_meta(&lb(), m, &req)) {
             Err(ServeMetaError::Failed(e)) => {
                 assert_eq!(e.code(), err::ERR_FEATURE_DISABLED, "{m}")
@@ -1028,6 +1050,8 @@ mod policy_state {
         tenant: bool,
     }
 
+    impl crate::lb_adapter::seal::Sealed for &Stand {}
+
     impl GuardStandIns for &Stand {
         fn principal_mirror(&self, s: &NamespaceScope, p: &PrincipalId) -> Option<NonZeroU64> {
             (*s == ns(NS_A) && p.as_bytes() == &[0x0F; 16]).then(|| NonZeroU64::new(9).unwrap())
@@ -1053,6 +1077,8 @@ mod policy_state {
 
     /// `Stand` with a replaced namespace-authority stand-in (0.25): `None` holds no view for any namespace.
     struct WithView<'a>(&'a Stand, Option<NamespaceAuthorityStandIn>);
+
+    impl crate::lb_adapter::seal::Sealed for &WithView<'_> {}
 
     impl GuardStandIns for &WithView<'_> {
         fn principal_mirror(&self, s: &NamespaceScope, p: &PrincipalId) -> Option<NonZeroU64> {
@@ -1099,6 +1125,9 @@ mod policy_state {
             guards: stand,
             opener: (),
             clock: (),
+            ring: (),
+            holders: (),
+            cluster: nv_stx_types::id::ClusterId::from_bytes([0xC1; 16]).unwrap(),
         });
         run(a.read_policy_state(p, bytes))
     }
@@ -1645,6 +1674,9 @@ mod policy_state {
             guards: &fx,
             opener: (),
             clock: (),
+            ring: (),
+            holders: (),
+            cluster: nv_stx_types::id::ClusterId::from_bytes([0xC1; 16]).unwrap(),
         });
         let bytes = nv_stx_metadata::lb_adapter::wire::encode_read_policy_state(&req(
             0x45,
@@ -1697,6 +1729,7 @@ mod policy_state {
             token_root: vec![],
             token_root_active: None,
             cluster: nv_stx_types::id::ClusterId::from_bytes([0xC1; 16]).unwrap(),
+            holders: vec![],
         };
         let p = |b| PrincipalId::from_bytes([b; 16]).unwrap();
         assert!(
@@ -1879,6 +1912,9 @@ mod policy_state {
             guards: NoStandIns,
             opener: (),
             clock: (),
+            ring: (),
+            holders: (),
+            cluster: nv_stx_types::id::ClusterId::from_bytes([0xC1; 16]).unwrap(),
         });
         let e = run(product.read_policy_state(&lb(), &bytes)).unwrap_err();
         assert_eq!(e.code(), nv_stx_errors::md::MD_VALUE_MALFORMED);
@@ -1896,6 +1932,9 @@ mod policy_state {
             guards: &fx,
             opener: (),
             clock: (),
+            ring: (),
+            holders: (),
+            cluster: nv_stx_types::id::ClusterId::from_bytes([0xC1; 16]).unwrap(),
         });
         let ans = nv_stx_metadata::lb_adapter::wire::decode_policy_state_answer(
             &run(fixture_path.read_policy_state(&lb(), &bytes)).unwrap(),

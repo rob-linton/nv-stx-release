@@ -217,6 +217,12 @@ pub struct Lb {
     pub proof_side: SignerSide,
     /// The transport binding the proof is made over (`Own` unless changed).
     pub proof_binding: ProofBinding,
+    /// Q8: whether the HELLO_ACK must offer SEAM-08 bit 15 (only a storage with a META host does; `false` unless
+    /// changed). Bit 15 is never required either way.
+    pub storage_offers_bit15: bool,
+    /// The HELLO `instance.instance_id` (random unless set): Q8 shows storage takes the lb's node from the verified
+    /// decision, never from this field.
+    pub hello_instance: Option<[u8; 16]>,
 }
 
 impl Lb {
@@ -258,6 +264,8 @@ impl Lb {
             proof_key,
             proof_side: SignerSide::Initiator,
             proof_binding: ProofBinding::Own,
+            storage_offers_bit15: false,
+            hello_instance: None,
         }
     }
 }
@@ -300,6 +308,9 @@ impl Initiator {
     pub fn hello_body(&self, lb: &Lb) -> Vec<u8> {
         let mut id = random32()[..16].to_vec();
         id[0] |= 1;
+        if let Some(fixed) = lb.hello_instance {
+            id = fixed.to_vec();
+        }
         proto::Hello {
             protocol_major_min: 1,
             protocol_major_max: 1,
@@ -364,7 +375,12 @@ impl Initiator {
             h.features_required,
             FeatureSet::EMPTY.with(Feature::CORE_V1)
         );
-        assert!(!h.features_supported.contains(Feature::META_POLICY_STATE));
+        // Q8: bit 15 is offered exactly when storage hosts the META adapter, and never required
+        assert_eq!(
+            h.features_supported.contains(Feature::META_POLICY_STATE),
+            lb.storage_offers_bit15,
+            "storage's bit 15 offer"
+        );
         let (now_s, now_ms) = now();
         let anchors = trust_anchors(bed.ca.cert_pem().as_bytes()).expect("anchors");
         let chain: Vec<CertificateDer<'_>> = h
@@ -495,11 +511,12 @@ impl Initiator {
 
     /// A REQUEST on stream `id` with END_STREAM (its body is never read before D9-1).
     pub fn request(&self, id: u64) {
-        self.conn.send(
-            FrameType::Request,
-            END_STREAM,
-            id,
-            &proto::Envelope::default().encode_to_vec(),
-        );
+        self.request_with(id, &proto::Envelope::default());
+    }
+
+    /// A REQUEST carrying `env` on stream `id` with END_STREAM (Q8: a META call).
+    pub fn request_with(&self, id: u64, env: &proto::Envelope) {
+        self.conn
+            .send(FrameType::Request, END_STREAM, id, &env.encode_to_vec());
     }
 }

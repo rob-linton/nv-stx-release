@@ -1,0 +1,511 @@
+//! C2 `ResolveRead` (SEAM-08 method 1; SEAM-03 0.22 §3.16 skeleton item (f)), D36 D12 part 4b: the read plan of one
+//! object version, built from one read-only snapshot under the endpoint's namespace, with a sealed kind-8 plan token.
+//!
+//! The order, every step before the snapshot refusing without a read:
+//! 1. decode (`ERR_MALFORMED_MESSAGE`);
+//! 2. the acceptance rule of item (c): the Lb role, the endpoint at its current generation, `ctx.scope` equal to the
+//!    endpoint's scope, the assignment (one uniform `AUZ_SERVICE_NOT_ASSIGNED`);
+//! 3. the selector `Current` only (`ERR_FEATURE_DISABLED`, OD-MD-29);
+//! 4. the context guard kinds: `Folder` is `ERR_FEATURE_DISABLED`, an administrative kind or an `NsPolicy` stripe ≥ 16
+//!    `ERR_MALFORMED_MESSAGE`;
+//! 5. trusted time from the clock port (`AUZ_TIME_UNTRUSTED` without it; never the wall clock);
+//! 6. one snapshot: the context check, the head, the version, the release row and, for an object, the one inline
+//!    manifest page (SEAM-04 `verify_root`), its RecordDirectory rows and the holders;
+//! 7. the plan, its token sealed by the adapter's long-lived `TokenSealer`, `check_shape` and encode.
+
+use core::num::NonZeroU64;
+
+use aws_lc_rs::digest;
+use nv_stx_errors::{NvStxError, auz, err, md};
+use nv_stx_format::manifest::{AuthTagPolicy, Entries, verify_root};
+use nv_stx_metadata::authority::{
+    ManifestPageKey, MdError, NamespaceKey, ObjectHeadKey, ObjectVersionKey, PolicyStripeKey,
+    RecordDirectoryKey, STRIPES, StripeScope, VersionReleaseRowKey,
+};
+use nv_stx_metadata::lb_adapter::wire;
+use nv_stx_metadata::lb_adapter::{
+    CandidateHolder, LayoutTag, LbReadPlan, PageSummary, ReadPlanToken, UserMetadataEntry,
+    release_state_from_code,
+};
+use nv_stx_metadata::read_plan::{self, ReadPlanPayload};
+use nv_stx_metadata::records::publication::{
+    EntryKind, ObjectHead, ObjectVersion, PolicyStripe, PublicVersionKind, VersionReleaseRow,
+};
+use nv_stx_metadata::records::record_directory::{
+    ManifestPageBody, ProtectionState, RecordDirectoryEntry,
+};
+use nv_stx_types::id::{EndpointId, InternalGenerationId, ManifestId, NodeId, RecordId};
+use nv_stx_types::name::ObjectKey;
+use nv_stx_types::principal::AuthorityScope;
+use nv_stx_types::token::{TokenHeader, TokenKind};
+use nv_stx_types::version::{PublicVersionId, VersionToken};
+use nv_stx_types::{
+    NamespaceScope, PolicyGuardKey, PublicVersionSelector, ServiceInstanceRef, ServiceRole,
+    VersionKind, VersionSeq,
+};
+
+use super::{
+    EndpointDirectory, GuardStandIns, HolderDirectory, LbAdapter, PolicySnapshot, PolicyStateStore,
+    ServiceAssignments, error, malformed, not_assigned, read_guard, read_record,
+};
+use crate::token_seal::TokenRootRing;
+use nv_stx_auth::s3cred::Clock;
+use nv_stx_metadata::lb_adapter::GuardRead;
+
+/// `ttl_ms` of every skeleton plan (§3.16 skeleton item (f), D-open-3): validity relative to the response.
+pub const PLAN_TTL_MS: u32 = 30_000;
+/// The §3.23 token lifetime: a sealed plan never outlives it (4a's `/check-security` low).
+pub const TOKEN_LIFETIME_MS: u64 = 24 * 3_600 * 1_000;
+// The expiry cap in `seal_plan` (`min(now + PLAN_TTL_MS, now + TOKEN_LIFETIME_MS)`) cannot bind while the TTL is below
+// the lifetime, so the plan's expiry is always `now + PLAN_TTL_MS`; this pins that at compile time, and raising the TTL
+// to the lifetime or above fails the build instead of silently making the cap live (plan Amendment 4: the "expiry cap
+// off" falsification row is vacuous by construction).
+const _: () = assert!((PLAN_TTL_MS as u64) < TOKEN_LIFETIME_MS);
+/// `LayoutTag` v1 (§3.16 skeleton item (f), M4): layout v1, one inline manifest page, every record a kind-1
+/// segment-copy locator (R11). Any other layout is outside the skeleton subset.
+pub const LAYOUT_V1: u8 = 0x01;
+/// At most this many candidates per page (§3.16 `PageSummary`).
+const CANDIDATES_MAX: usize = 4;
+
+fn policy_changed() -> NvStxError {
+    error(auz::AUZ_POLICY_CHANGED)
+}
+
+fn concealed() -> NvStxError {
+    error(err::ERR_CONCEALED_NOT_FOUND)
+}
+
+fn disabled() -> NvStxError {
+    error(err::ERR_FEATURE_DISABLED)
+}
+
+fn id16(v: &[u8]) -> Result<[u8; 16], MdError> {
+    v.try_into().map_err(|_| malformed())
+}
+
+fn sha256(b: &[u8]) -> [u8; 32] {
+    let mut out = [0u8; 32];
+    out.copy_from_slice(digest::digest(&digest::SHA256, b).as_ref());
+    out
+}
+
+impl<E, S, P, G, O, K, R, H> LbAdapter<E, S, P, G, O, K, R, H>
+where
+    E: EndpointDirectory,
+    S: ServiceAssignments,
+    P: PolicyStateStore,
+    G: GuardStandIns,
+    K: Clock,
+    R: TokenRootRing,
+    H: HolderDirectory,
+{
+    /// C2 `ResolveRead` (SEAM-08 method 1; SEAM-03 0.22 §3.16 skeleton item (f)): the encoded `LbReadPlan` for one
+    /// encoded `ResolveReadRequest` from the authenticated `peer`.
+    ///
+    /// # Errors
+    /// - `ERR_MALFORMED_MESSAGE`: outside the fixed shape, or a context guard of an administrative kind or an `NsPolicy`
+    ///   stripe ≥ 16 (before any read).
+    /// - `AUZ_SERVICE_NOT_ASSIGNED`: not nv-stx-lb, an unknown or stale endpoint, a context scope other than the
+    ///   endpoint's, or an unassigned member (uniform, before any read).
+    /// - `ERR_FEATURE_DISABLED`: a selector other than `Current`, a `Folder` context guard (before any read); a
+    ///   manifest of more than one page or an assembly page (OD-MD-29).
+    /// - `AUZ_TIME_UNTRUSTED`: no trusted time.
+    /// - `AUZ_POLICY_CHANGED`: the context's policy generation or a guard differs from the store (OD-MD-32, closed in
+    ///   draft on SEAM-14 §3.11); the LB refreshes and re-evaluates once.
+    /// - `ERR_CONCEALED_NOT_FOUND`: no head, no current version, or no version record, the same for a key of another
+    ///   namespace and a key that exists nowhere (INV-MD-34: the GET's lookup answers alike).
+    /// - the store's failure class; `MD_VALUE_MALFORMED` / `MD_OWNERSHIP_MISMATCH` for malformed or foreign stored state.
+    /// - `ERR_INTERNAL`: a token that cannot be sealed, an answer that cannot be encoded, or a holder directory that
+    ///   answers one `InstanceId` at two generations (the generation is only the instance's fence).
+    pub async fn resolve_read(
+        &self,
+        peer: &ServiceInstanceRef,
+        request: &[u8],
+    ) -> Result<Vec<u8>, NvStxError> {
+        // SEAM-03 INV-MD-34: the fixed shape is checked before any read
+        let req =
+            wire::decode_resolve_read(request).map_err(|_| error(err::ERR_MALFORMED_MESSAGE))?;
+        // SEAM-03 INV-MD-61: the acceptance rule of skeleton item (c), with its one uniform answer
+        if peer.role != ServiceRole::Lb {
+            return Err(not_assigned());
+        }
+        let scope = self
+            .ports
+            .endpoints
+            .namespace_of(&req.ctx.endpoint, req.ctx.endpoint_generation)
+            .ok_or_else(not_assigned)?;
+        // SEAM-03 INV-MD-02: the verified context names the endpoint's namespace, never another
+        if scope != req.ctx.scope {
+            return Err(not_assigned());
+        }
+        if !self.ports.assignments.is_assigned(peer, &scope) {
+            return Err(not_assigned());
+        }
+        // SEAM-03 INV-MD-34 OD-MD-29: the skeleton resolves the current version only (versioning is a plugin, D37)
+        if req.version != PublicVersionSelector::Current {
+            return Err(disabled());
+        }
+        for (k, _) in req.ctx.guards.pairs() {
+            match k {
+                // SEAM-03 INV-MD-61 OD-MD-29: FolderSecurity 0x40 has no body yet; refused, never answered
+                PolicyGuardKey::Folder { .. } => return Err(disabled()),
+                PolicyGuardKey::NsPolicy { stripe } if *stripe >= STRIPES => {
+                    return Err(error(err::ERR_MALFORMED_MESSAGE));
+                }
+                PolicyGuardKey::NsPolicy { .. }
+                | PolicyGuardKey::BucketPolicy { .. }
+                | PolicyGuardKey::Credential { .. }
+                | PolicyGuardKey::PrincipalMirror { .. }
+                | PolicyGuardKey::TenantMirror => {}
+                // the administrative kinds are outside the namespace (OD-MD-24); SystemMirror has no v1 emitter
+                _ => return Err(error(err::ERR_MALFORMED_MESSAGE)),
+            }
+        }
+        // SEAM-14 OD-AUZ-05: the token's expiry is on trusted time, never the local wall clock (lane nv-stx's A2 on #565)
+        let now = self
+            .ports
+            .clock
+            .now_ms()
+            .ok_or_else(|| error(auz::AUZ_TIME_UNTRUSTED))?;
+        let key =
+            ObjectKey::from_wire_bytes(&req.key).map_err(|_| error(err::ERR_MALFORMED_MESSAGE))?;
+        let mut snap = self.ports.store.snapshot().await?;
+        let built = self.build_plan(&mut snap, &scope, &req, &key, now).await;
+        let plan = match built {
+            Ok(p) => p,
+            Err(e) => {
+                if e.code() == md::MD_VALUE_MALFORMED || e.code() == md::MD_OWNERSHIP_MISMATCH {
+                    // an integrity failure names the endpoint and the code only: never a key, name or metadata
+                    tracing::error!(
+                        endpoint = ?req.ctx.endpoint,
+                        code = ?e.code(),
+                        "md.lb_adapter: read plan refused on malformed stored state"
+                    );
+                }
+                return Err(e);
+            }
+        };
+        // SEAM-03 INV-MD-34: the adapter checks its own answer before it leaves
+        wire::encode_lb_read_plan(&plan, req.window_pages).map_err(|_| error(err::ERR_INTERNAL))
+    }
+
+    async fn build_plan<Q: PolicySnapshot>(
+        &self,
+        snap: &mut Q,
+        scope: &NamespaceScope,
+        req: &nv_stx_metadata::lb_adapter::ResolveRead,
+        key: &ObjectKey,
+        now: u64,
+    ) -> Result<LbReadPlan, MdError> {
+        // (i) the context, at the snapshot's timestamp (SEAM-14 §3.11 step 3)
+        let ns0 = read_record::<PolicyStripe, _>(
+            snap,
+            PolicyStripeKey {
+                scope: StripeScope::Namespace,
+                stripe: 0,
+            }
+            .encode_in(scope)?,
+        )
+        .await?
+        .ok_or_else(malformed)?;
+        // SEAM-03 INV-MD-16 OD-MD-30: all S namespace stripes carry the one policy generation; stripe 0 answers
+        if ns0.policy_generation != req.ctx.policy_generation.get() {
+            return Err(policy_changed());
+        }
+        // the stripe 0 this snapshot just read answers an `NsPolicy{0}` guard pair without a second read (0.25)
+        let stripe0 = NonZeroU64::new(ns0.policy_generation).ok_or_else(malformed)?;
+        for (k, g) in req.ctx.guards.pairs() {
+            match read_guard(snap, scope, k, &self.ports.guards, stripe0).await {
+                // SEAM-03 INV-MD-16 OD-MD-36: a stored NsPolicy stripe that disagrees with stripe 0 is malformed
+                // state, never a policy change; ReadPolicyState refuses the same store (0.25)
+                Ok(GuardRead::Present(now_g))
+                    if matches!(k, PolicyGuardKey::NsPolicy { .. }) && now_g != stripe0 =>
+                {
+                    return Err(malformed());
+                }
+                Ok(GuardRead::Present(now_g)) if now_g == g => {}
+                Ok(GuardRead::Present(_)) => return Err(policy_changed()),
+                // a structural key with no record (TenantMirror, an NsPolicy stripe) is malformed state, as
+                // ReadPolicyState answers it (M9)
+                Ok(GuardRead::Absent) => return Err(malformed()),
+                // SEAM-03 INV-MD-34 OD-MD-32: a caller-named guard with no record changed under the decision
+                Err(e) if e.code() == md::MD_GUARD_KEY_UNKNOWN => return Err(policy_changed()),
+                Err(e) => return Err(e),
+            }
+        }
+        // (ii) the head: absent, or no current version, is the concealed answer (INV-MD-34, as `resolve`)
+        let head = read_record::<ObjectHead, _>(
+            snap,
+            ObjectHeadKey {
+                bucket: req.bucket,
+                key: key.clone(),
+            }
+            .encode_in(scope)?,
+        )
+        .await?
+        .ok_or_else(concealed)?;
+        if head.current.is_empty() {
+            return Err(concealed());
+        }
+        let generation =
+            InternalGenerationId::from_bytes(id16(&head.current)?).map_err(|_| malformed())?;
+        // (iii) the version: absent answers as `resolve` does (M3; INV-MD-34)
+        let version = read_record::<ObjectVersion, _>(
+            snap,
+            ObjectVersionKey {
+                bucket: req.bucket,
+                key: key.clone(),
+                generation,
+            }
+            .encode_in(scope)?,
+        )
+        .await?
+        .ok_or_else(concealed)?;
+        // (iv) the release row, at the same timestamp (CT-MD-64); a non-Released state is answered as read (M5)
+        let release = read_record::<VersionReleaseRow, _>(
+            snap,
+            VersionReleaseRowKey {
+                bucket: req.bucket,
+                key: key.clone(),
+                generation,
+            }
+            .encode_in(scope)?,
+        )
+        .await?
+        .ok_or_else(malformed)?;
+        let release_state = u32::try_from(release.release_state)
+            .ok()
+            .and_then(|c| release_state_from_code(c).ok())
+            .ok_or_else(malformed)?;
+        // M6: the public version from the stored kind; the ID derives from the generation
+        let public_version = match PublicVersionKind::try_from(version.public_version) {
+            Ok(PublicVersionKind::Versioned) => {
+                Some(PublicVersionId::Versioned(VersionToken::of(generation)))
+            }
+            Ok(PublicVersionKind::Null) => None,
+            _ => return Err(malformed()),
+        };
+        let last_modified_ms = u64::try_from(version.committed_at_ns / 1_000_000)
+            .ok()
+            .and_then(NonZeroU64::new)
+            .ok_or_else(|| error(err::ERR_INTERNAL))?;
+        let version_seq = VersionSeq::new(version.version_seq).ok_or_else(malformed)?;
+        let common =
+            |kind, plan, logical_length, etag, pages, content_type, user_metadata, confidence| {
+                LbReadPlan {
+                    plan,
+                    generation,
+                    version_seq,
+                    kind,
+                    logical_length,
+                    etag,
+                    release_state,
+                    pages,
+                    placement_generation: version.placement_generation,
+                    ttl_ms: PLAN_TTL_MS,
+                    confidence,
+                    public_version,
+                    last_modified_ms,
+                    content_type,
+                    user_metadata,
+                }
+            };
+        match EntryKind::try_from(version.kind) {
+            // (v) a delete marker: no token, no pages (D-open-1); the LB never dispatches a read for it
+            Ok(EntryKind::DeleteMarker) => Ok(common(
+                VersionKind::DeleteMarker,
+                ReadPlanToken(Vec::new()),
+                0,
+                Vec::new(),
+                Vec::new(),
+                Vec::new(),
+                Vec::new(),
+                0,
+            )),
+            Ok(EntryKind::Object) => {
+                let (pages, confidence) = self
+                    .one_page(snap, scope, &req.ctx.endpoint, &version)
+                    .await?;
+                let plan = self.seal_plan(scope, req, generation, now)?;
+                Ok(common(
+                    VersionKind::Object,
+                    plan,
+                    version.logical_length,
+                    version.etag.clone(),
+                    pages,
+                    version.content_type.clone(),
+                    version
+                        .user_metadata
+                        .iter()
+                        .map(|m| UserMetadataEntry {
+                            name: m.name.clone(),
+                            value: m.value.clone(),
+                        })
+                        .collect(),
+                    confidence,
+                ))
+            }
+            _ => Err(malformed()),
+        }
+    }
+
+    /// (vi) the object's one inline manifest page, verified against the version's root digest (SEAM-04 `verify_root`,
+    /// R12), and its holders. Returns the one `PageSummary` and the plan's confidence. `endpoint` is for the log only.
+    async fn one_page<Q: PolicySnapshot>(
+        &self,
+        snap: &mut Q,
+        scope: &NamespaceScope,
+        endpoint: &EndpointId,
+        version: &ObjectVersion,
+    ) -> Result<(Vec<PageSummary>, u8), MdError> {
+        let root = version.manifest_root.as_ref().ok_or_else(malformed)?;
+        // SEAM-03 INV-MD-34 OD-MD-29: one inline page only; a larger manifest needs PageWindow (DEV-1)
+        if root.page_count != 1 {
+            return Err(disabled());
+        }
+        let manifest_id = id16(&root.manifest_id)?;
+        let digest: [u8; 32] = root
+            .root_digest
+            .as_slice()
+            .try_into()
+            .map_err(|_| malformed())?;
+        let page = read_record::<ManifestPageBody, _>(
+            snap,
+            ManifestPageKey {
+                manifest: ManifestId::from_bytes(manifest_id).map_err(|_| malformed())?,
+                page: 0,
+            }
+            .encode_in(scope)?,
+        )
+        .await?
+        .ok_or_else(malformed)?;
+        // SEAM-04 INV-PF-33: the digest chain is anchored in the version record. CP-019 has no keyed manifest
+        // verification (no SEAM-15 `manifest-auth` key), so `Absent` is the only policy: a page carrying an auth_tag
+        // fails here as malformed state, never accepted unverified (SEAM-03 §3.16 item (f), manifest authentication)
+        let p = verify_root(page.as_bytes(), &digest, AuthTagPolicy::Absent, &sha256)
+            .map_err(|_| malformed())?;
+        // SEAM-03 INV-MD-05: the page belongs to this namespace and this manifest, page 0, of this object's length
+        if p.tenant_id != *scope.tenant.as_bytes()
+            || p.namespace_id != *scope.namespace.as_bytes()
+            || p.manifest_id != manifest_id
+            || p.page_number != 0
+            || p.object_logical_length != version.logical_length
+        {
+            return Err(malformed());
+        }
+        // a multipart assembly page is outside the skeleton subset
+        if p.assembly {
+            return Err(disabled());
+        }
+        let Entries::Leaf(entries) = p.entries else {
+            return Err(malformed());
+        };
+        // M4: per node, the stored bytes of the page's Protected records on it
+        let mut by_node: Vec<(NodeId, u64)> = Vec::new();
+        for e in &entries {
+            let rec = read_record::<RecordDirectoryEntry, _>(
+                snap,
+                RecordDirectoryKey {
+                    record: RecordId::from_bytes(e.record_id).map_err(|_| malformed())?,
+                }
+                .encode_in(scope)?,
+            )
+            .await?
+            .ok_or_else(malformed)?;
+            if rec.protection_state != ProtectionState::Protected as i32 {
+                continue;
+            }
+            for pl in &rec.placements {
+                let node = NodeId::from_bytes(id16(&pl.node_id)?).map_err(|_| malformed())?;
+                match by_node.iter_mut().find(|(n, _)| *n == node) {
+                    Some((_, b)) => *b = b.saturating_add(rec.stored_length),
+                    None => by_node.push((node, rec.stored_length)),
+                }
+            }
+        }
+        // a hint, never authority: a node with no current instance is skipped; one instance serving two nodes is one
+        // candidate (L8)
+        let mut candidates: Vec<(NodeId, CandidateHolder)> = Vec::new();
+        for (node, bytes) in by_node {
+            let Some(worker) = self.ports.holders.instance_of(&node) else {
+                continue;
+            };
+            // SEAM-03 INV-MD-33 OD-MD-29: an instance is its InstanceId and the generation only its fence, so the merge
+            // keys on the ID. The holder directory answering one ID at two generations broke its contract: refused,
+            // never one picked silently
+            match candidates
+                .iter_mut()
+                .find(|(_, c)| c.worker.id == worker.id)
+            {
+                Some((_, c)) if c.worker.generation == worker.generation => {
+                    c.local_encoded_bytes = c.local_encoded_bytes.saturating_add(bytes);
+                }
+                Some(_) => {
+                    // names the endpoint and the code only: never a node, instance, key or metadata
+                    tracing::error!(
+                        endpoint = ?endpoint,
+                        code = ?err::ERR_INTERNAL,
+                        "md.lb_adapter: read plan refused: the holder directory answered one instance at two generations"
+                    );
+                    return Err(error(err::ERR_INTERNAL));
+                }
+                None => candidates.push((
+                    node,
+                    CandidateHolder {
+                        worker,
+                        local_encoded_bytes: bytes,
+                    },
+                )),
+            }
+        }
+        candidates.sort_by(|(na, a), (nb, b)| {
+            b.local_encoded_bytes
+                .cmp(&a.local_encoded_bytes)
+                .then_with(|| na.as_bytes().cmp(nb.as_bytes()))
+        });
+        candidates.truncate(CANDIDATES_MAX);
+        let confidence = if candidates.is_empty() { 0 } else { 100 };
+        let summary = PageSummary {
+            page: 0,
+            logical_start: 0,
+            logical_len: version.logical_length,
+            candidates: candidates.into_iter().map(|(_, c)| c).collect(),
+            layout: LayoutTag::new(vec![LAYOUT_V1]).map_err(|_| malformed())?,
+        };
+        Ok((vec![summary], confidence))
+    }
+
+    /// The kind-8 token: bucket-bound, `scope_generation` = the context's endpoint generation, one page, expiring
+    /// `PLAN_TTL_MS` after trusted `now`, never past the §3.23 lifetime (SEAM-02 §3.14 header fields; L4).
+    fn seal_plan(
+        &self,
+        scope: &NamespaceScope,
+        req: &nv_stx_metadata::lb_adapter::ResolveRead,
+        generation: InternalGenerationId,
+        now: u64,
+    ) -> Result<ReadPlanToken, MdError> {
+        let payload =
+            ReadPlanPayload::new(req.bucket, req.key.clone(), generation, req.range, 1, 1)
+                .and_then(|p| read_plan::encode(&p))
+                .map_err(|_| error(err::ERR_INTERNAL))?;
+        let expires = now
+            .saturating_add(u64::from(PLAN_TTL_MS))
+            .min(now.saturating_add(TOKEN_LIFETIME_MS));
+        let header = TokenHeader {
+            kind: TokenKind::ReadPlan,
+            authority: AuthorityScope::Cluster(self.ports.cluster),
+            scope: *scope,
+            bucket: Some(req.bucket),
+            scope_generation: req.ctx.endpoint_generation.get(),
+            expires_at_ms: NonZeroU64::new(expires).ok_or_else(|| error(err::ERR_INTERNAL))?,
+            sealing_key_id: 0,
+        };
+        // SEAM-03 INV-MD-27: a seal failure is ERR_INTERNAL, logged by the sealer with the key ID only
+        let token = self.sealer.seal(&self.ports.ring, &header, &payload, now)?;
+        Ok(ReadPlanToken(token))
+    }
+}
+
+#[cfg(test)]
+#[path = "lb_adapter_resolve_tests.rs"]
+mod tests;
