@@ -384,8 +384,10 @@ fn fields(b: &[u8]) -> Option<Vec<(u32, u8, Range<usize>)>> {
     let mut out = vec![];
     let mut i = 0usize;
     while i < b.len() {
-        let key = varint(b, &mut i)?;
-        let number = u32::try_from(key >> 3).ok()?;
+        // SEAM-18 INV-TEL-54: a key above u32::MAX is refused here as prost refuses it, so this walk and the decoder
+        // never disagree on where a level's fields are (§3.5)
+        let key = u32::try_from(varint(b, &mut i)?).ok()?;
+        let number = key >> 3;
         let wire = u8::try_from(key & 7).ok()?;
         if number == 0 {
             return None;
@@ -420,6 +422,10 @@ fn varint(b: &[u8], i: &mut usize) -> Option<u64> {
     for shift in (0u32..64).step_by(7) {
         let byte = *b.get(*i)?;
         *i = i.checked_add(1)?;
+        // SEAM-18 INV-TEL-54: the tenth byte carries bit 63 only; more would overflow u64 (prost refuses it too)
+        if shift == 63 && byte > 1 {
+            return None;
+        }
         v |= u64::from(byte & 0x7f).checked_shl(shift)?;
         if byte & 0x80 == 0 {
             return Some(v);
@@ -984,5 +990,111 @@ mod tests {
         assert!(fields(&[0x0a, 0x05, 1, 2]).is_none());
         assert!(fields(&[0x0b]).is_none());
         assert_eq!(fields(&[0x08, 0x01]).unwrap().len(), 1);
+    }
+
+    /// The walker refuses a key above u32::MAX and a varint that overflows 64 bits, as prost does; the largest key
+    /// (field 2^29-1, wire 0) and u64::MAX are accepted.
+    #[test]
+    fn walker_refuses_oversized_key_and_varint_overflow() {
+        // key 2^32 + 8: field 2^29 + 1, wire 0 (masked to 32 bits it would read as field 1, so a truncating walk
+        // accepts it; field 2^29 alone would mask to the refused field 0)
+        assert!(fields(&[0x88, 0x80, 0x80, 0x80, 0x10, 0x00]).is_none());
+        // key 0xFFFF_FFF8: field 2^29-1, wire 0
+        assert_eq!(
+            fields(&[0xf8, 0xff, 0xff, 0xff, 0x0f, 0x00]).unwrap(),
+            vec![((1 << 29) - 1, 0, 5..6)]
+        );
+        let mut over = vec![0x08];
+        over.extend([0xff; 9]);
+        over.push(0x02);
+        assert!(fields(&over).is_none());
+        let mut max = vec![0x08];
+        max.extend([0xff; 9]);
+        max.push(0x01);
+        assert_eq!(fields(&max).unwrap().len(), 1);
+        let mut i = 0;
+        assert_eq!(varint(&max[1..], &mut i), Some(u64::MAX));
+    }
+
+    /// The singular-field `Shape` table is the proto's message structure: at every level reached from `AuditEvent`,
+    /// its `subs` are exactly the message-typed fields, and `oneof` is set exactly when the fields form one oneof.
+    /// A message field added to `audit-event.v1.proto` without a row here fails this test (a missed row would leave
+    /// that sub-message's duplicates unchecked).
+    #[test]
+    fn shape_table_matches_the_proto() {
+        use std::collections::BTreeMap;
+        /// message name -> (all fields in one oneof, [(number, type)])
+        type Msgs = BTreeMap<String, (bool, Vec<(u32, String)>)>;
+        let path = concat!(
+            env!("CARGO_MANIFEST_DIR"),
+            "/../../schemas/telemetry/audit-event.v1.proto"
+        );
+        let text = std::fs::read_to_string(path).unwrap();
+        let mut msgs: Msgs = BTreeMap::new();
+        let mut cur: Option<String> = None;
+        let (mut in_oneof, mut oneof_fields, mut plain_fields) = (false, 0usize, 0usize);
+        for raw in text.lines() {
+            let line = raw.split("//").next().unwrap().trim();
+            if let Some(rest) = line.strip_prefix("message ") {
+                let name = rest.split_whitespace().next().unwrap().to_owned();
+                msgs.insert(name.clone(), (false, vec![]));
+                (in_oneof, oneof_fields, plain_fields) = (false, 0, 0);
+                cur = (!line.ends_with("{}")).then_some(name);
+                continue;
+            }
+            let Some(name) = cur.clone() else { continue };
+            if line.starts_with("oneof ") {
+                in_oneof = true;
+                continue;
+            }
+            if line == "}" {
+                if in_oneof {
+                    in_oneof = false;
+                } else {
+                    msgs.get_mut(&name).unwrap().0 = oneof_fields > 0 && plain_fields == 0;
+                    cur = None;
+                }
+                continue;
+            }
+            let toks: Vec<&str> = line
+                .trim_end_matches(';')
+                .split_whitespace()
+                .filter(|t| *t != "optional")
+                .collect();
+            if let [ty, _field, "=", n] = toks.as_slice() {
+                if in_oneof {
+                    oneof_fields += 1;
+                } else {
+                    plain_fields += 1;
+                }
+                msgs.get_mut(&name)
+                    .unwrap()
+                    .1
+                    .push((n.parse().unwrap(), (*ty).to_owned()));
+            }
+        }
+        fn walk(msgs: &Msgs, name: &str, shape: &Shape, seen: &mut usize) {
+            *seen += 1;
+            let (oneof, fields) = &msgs[name];
+            let mut want: Vec<(u32, &str)> = fields
+                .iter()
+                .filter(|(_, ty)| msgs.contains_key(ty))
+                .map(|(n, ty)| (*n, ty.as_str()))
+                .collect();
+            want.sort_unstable();
+            let mut have: Vec<u32> = shape.subs.iter().map(|(n, _)| *n).collect();
+            have.sort_unstable();
+            let want_numbers: Vec<u32> = want.iter().map(|(n, _)| *n).collect();
+            assert_eq!(have, want_numbers, "message-typed fields of {name}");
+            assert_eq!(shape.oneof, *oneof, "oneof flag of {name}");
+            for (n, ty) in want {
+                let (_, sub) = shape.subs.iter().find(|(m, _)| *m == n).unwrap();
+                walk(msgs, ty, sub, seen);
+            }
+        }
+        let mut seen = 0;
+        walk(&msgs, "AuditEvent", &EVENT, &mut seen);
+        // every level reached: the event, its 12 message fields and their descendants
+        assert!(seen > 20, "walked only {seen} levels");
     }
 }

@@ -168,6 +168,8 @@ def read_varint(b, i):
             raise Reject("Malformed")
         c = b[i]
         i += 1
+        if shift == 63 and c > 1:
+            raise Reject("Malformed")  # a tenth byte above 1 overflows 64 bits; prost refuses it
         v |= (c & 0x7F) << shift
         shift += 7
         if not c & 0x80:
@@ -179,6 +181,8 @@ def level(b):
     out, i = [], 0
     while i < len(b):
         k, i = read_varint(b, i)
+        if k > 0xFFFFFFFF:
+            raise Reject("Malformed")  # a protobuf key is a uint32; prost refuses a larger one
         num, wire = k >> 3, k & 7
         if num == 0:
             raise Reject("Malformed")
@@ -716,6 +720,12 @@ def refusals(g):
            lambda e: e["actor"].update(__raw__=field_bytes(5, b"")))
     good = encode("AuditEvent", g["kind-claim-renewed"])
     out.append(("refuse-malformed-truncated", "kind-claim-renewed", "Malformed", good[:-1]))
+    # an undefined field whose key is above u32::MAX (number 2**29, wire 0), and one whose varint value overflows 64
+    # bits (a tenth byte of 2): both walkers must refuse what prost refuses, or they disagree on the level's fields
+    out.append(("refuse-field-number-too-large", "kind-claim-renewed", "Malformed",
+                good + varint(1 << 32) + varint(0)))
+    out.append(("refuse-varint-overflow", "kind-claim-renewed", "Malformed",
+                good + key(99, 0) + bytes([0xFF] * 9 + [0x02])))
     return out
 
 
