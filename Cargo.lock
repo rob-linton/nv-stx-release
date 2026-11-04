@@ -2011,6 +2011,8 @@ dependencies = [
  "nv-stx-telemetry",
  "nv-stx-topology",
  "nv-stx-types",
+ "rustix",
+ "tracing",
 ]
 
 [[package]]
