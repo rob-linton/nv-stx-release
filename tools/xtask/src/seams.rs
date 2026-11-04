@@ -1443,7 +1443,6 @@ mod tests {
             );
         }
         std::fs::remove_dir_all(&tmp).ok();
-        fragment_prs_merge_and_converge();
     }
 
     /// One fragment PR: a branch off `main` adding one changelog fragment (the SEAM-01 0.57 recipe).
@@ -1490,11 +1489,12 @@ mod tests {
         assert!(git(dir, &["commit", "-q", "-am", branch]).status.success());
     }
 
-    /// CT-WS-70 (INV-WS-63, the merge half of CT-WS-41 restated for fragments): two PRs adding fragments to the same
-    /// seam and version (different slugs), and one on another seam, merge with `git merge` in either order with no
-    /// conflict, and `seam-stamp` then gives byte-identical trees. Falsification: the same two changes made the old way
-    /// (Version row, a Changelog row, the catalogue) conflict.
-    fn fragment_prs_merge_and_converge() {
+    /// CT-WS-70 (INV-WS-63, the merge half of CT-WS-41 restated for fragments): PRs A and B add fragments to the same
+    /// seam and version (different slugs) and C to another seam; they merge with `git merge` in all six orders with no
+    /// conflict, and `seam-stamp` then gives byte-identical trees. Falsification: the same change on A and B made the
+    /// pre-0.57 way (Version row, a Changelog row, the catalogue) conflicts in both orders.
+    #[test]
+    fn ct_ws_70_same_seam_fragments_merge_in_every_order() {
         use crate::seam_stamp::testutil::{snapshot, synth};
         use crate::seam_stamp::{apply, plan};
         let s = synth("ct-ws-70-merge");
@@ -1506,11 +1506,15 @@ mod tests {
         fragment_pr(&dir, "frag-b", "SEAM-07", "0.11", "02-b");
         fragment_pr(&dir, "frag-c", "SEAM-01", "0.3", "01-c");
         let mut stamped = Vec::new();
-        for (x, y, z) in [
+        let orders = [
             ("frag-a", "frag-b", "frag-c"),
+            ("frag-a", "frag-c", "frag-b"),
             ("frag-b", "frag-a", "frag-c"),
+            ("frag-b", "frag-c", "frag-a"),
+            ("frag-c", "frag-a", "frag-b"),
             ("frag-c", "frag-b", "frag-a"),
-        ] {
+        ];
+        for (x, y, z) in orders {
             assert!(merges_cleanly(&dir, x, y), "{x} then {y} conflicts");
             assert!(
                 git(&dir, &["merge", "-q", "--no-edit", z]).status.success(),
@@ -1524,14 +1528,14 @@ mod tests {
             assert!(git(&dir, &["reset", "-q", "--hard"]).status.success());
             assert!(git(&dir, &["clean", "-q", "-fd"]).status.success());
         }
-        assert_eq!(
-            stamped[0], stamped[1],
-            "the stamp converges whatever the merge order"
-        );
-        assert_eq!(
-            stamped[0], stamped[2],
-            "the stamp converges whatever the merge order"
-        );
+        assert_eq!(stamped.len(), 6, "harness: every order ran");
+        for (i, t) in stamped.iter().enumerate() {
+            assert_eq!(
+                t, &stamped[0],
+                "order {:?} converges to the same bytes as {:?}",
+                orders[i], orders[0]
+            );
+        }
         let doc = &stamped[0]["PLANS/architecture/seams/SEAM-07-s3-api.md"];
         assert!(
             doc.contains("| Version | 0.11 (draft for M0 freeze) |"),

@@ -874,7 +874,8 @@ pub struct Plan {
     pub changes: BTreeMap<String, String>,
     /// Pending fragments applied.
     pub pending: Vec<String>,
-    /// `seam-stamp: drift …` lines.
+    /// `seam-stamp: stamp <path>:<line> want <x> have <y>` lines (a stamp the pending fragments would apply) and
+    /// `seam-stamp: drift …` lines (the committed prefix is already inconsistent there).
     pub drift: Vec<String>,
     /// Stamped version per selected seam.
     pub stamped: BTreeMap<String, String>,
@@ -1054,7 +1055,32 @@ pub fn plan_with(root: &Path, select: &[String], apply_pending: bool) -> Result<
         return Err(bad(errs));
     }
     p.changes = view.changes();
+    if apply_pending {
+        // a change that only the pending fragments cause is a stamp; one the committed prefix already needs
+        // (stamps inconsistent with the block, or a block out of order or duplicated) is drift
+        let prefix = plan_with(root, select, false)?;
+        let real: BTreeSet<String> = prefix.drift.iter().filter_map(|d| drift_key(d)).collect();
+        let bad_blocks: BTreeSet<&String> = cat
+            .seam
+            .iter()
+            .map(|s| &s.doc)
+            .filter(|d| c.drift.iter().any(|x| x.contains(d.as_str())))
+            .collect();
+        for d in &mut p.drift {
+            let Some(k) = drift_key(d) else { continue };
+            let block_drift = bad_blocks.iter().any(|b| k.starts_with(&format!("{b}:")));
+            if !real.contains(&k) && !block_drift {
+                *d = d.replacen("seam-stamp: drift ", "seam-stamp: stamp ", 1);
+            }
+        }
+    }
     Ok(p)
+}
+
+/// The `<path>:<line>` of a `seam-stamp: drift …` line.
+fn drift_key(d: &str) -> Option<String> {
+    let rest = d.strip_prefix("seam-stamp: drift ")?;
+    rest.split_once(' ').map(|(k, _)| k.to_owned())
 }
 
 /// The `id` of the `[[seam]]` table holding a catalogue line.
@@ -2940,7 +2966,7 @@ mod tests {
         );
     }
 
-    /// CT-WS-69: `--seam` limits the stamp; drift lines name path, line, wanted and present value.
+    /// CT-WS-69: `--seam` limits the stamp; stamp lines name path, line, wanted and present value.
     #[test]
     fn ct_ws_69_select_and_drift_lines() {
         let s = synth("ct-ws-69-select");
@@ -2962,11 +2988,76 @@ mod tests {
         );
         assert!(
             p.drift.iter().any(|d| d
-                == "seam-stamp: drift schemas/workspace/seam-catalogue.toml:2 want 0.3 have 0.2"),
+                == "seam-stamp: stamp schemas/workspace/seam-catalogue.toml:2 want 0.3 have 0.2"),
             "{:?}",
             p.drift
         );
+        assert!(
+            p.drift.iter().all(|d| d.starts_with("seam-stamp: stamp ")),
+            "only pending fragments cause these changes: {:?}",
+            p.drift
+        );
         assert_eq!(porcelain(&p), p.changes.keys().cloned().collect::<Vec<_>>());
+    }
+
+    /// CT-WS-69 labels: a change only the pending fragments cause is `stamp`; a change the committed prefix already
+    /// needs (a derived value disagreeing with its Version row, a reordered block) is `drift`, even beside a pending
+    /// fragment.
+    #[test]
+    fn ct_ws_69_stamp_and_drift_labels() {
+        let s = synth("ct-ws-69-labels");
+        let lib = "crates/nv-stx-s3/src/lib.rs";
+        s.w(lib, &s.r(lib).replace("\"0.10\"", "\"0.9\""));
+        let p = plan(&s.0, &[]).unwrap();
+        assert_eq!(
+            p.drift,
+            vec![format!("seam-stamp: drift {lib}:3 want 0.10 have 0.9")],
+            "DENY: real drift with nothing pending"
+        );
+        s.w(
+            &fragment_path("SEAM-07", "0.11", "01-next"),
+            &format!("{}\n", row("0.11", "Next")),
+        );
+        let p = plan(&s.0, &[]).unwrap();
+        assert!(
+            p.drift
+                .contains(&format!("seam-stamp: drift {lib}:3 want 0.11 have 0.9")),
+            "drift stays drift beside a pending fragment: {:?}",
+            p.drift
+        );
+        assert!(
+            p.drift.contains(
+                &"seam-stamp: stamp crates/nv-stx-s3/src/admin.rs:2 want 0.11 have 0.10".to_owned()
+            ),
+            "PRESERVE: a pending-only change is a stamp: {:?}",
+            p.drift
+        );
+        let doc = "PLANS/architecture/seams/SEAM-07-s3-api.md";
+        s.w(lib, &s.r(lib).replace("\"0.9\"", "\"0.10\""));
+        let base = s.r(doc);
+        s.w(
+            doc,
+            &base.replace(
+                &format!(
+                    "{}\n{}",
+                    row("0.9", "Ninth"),
+                    row("0.9", "Ninth again, `a \\| b`")
+                ),
+                &format!(
+                    "{}\n{}",
+                    row("0.9", "Ninth again, `a \\| b`"),
+                    row("0.9", "Ninth")
+                ),
+            ),
+        );
+        let p = plan(&s.0, &[]).unwrap();
+        assert!(
+            p.drift
+                .iter()
+                .any(|d| d.starts_with(&format!("seam-stamp: drift {doc}:"))),
+            "DENY: a reordered block is drift: {:?}",
+            p.drift
+        );
     }
 
     /// CT-WS-69 exits: `--check` is 1 with pending or drift and 0 on a stamped tree; bad input is 3; usage is 2.
