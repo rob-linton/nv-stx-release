@@ -109,4 +109,51 @@ mod tests {
         );
         assert!(!me.matches(None));
     }
+
+    /// Every `.rs` file under `dir`, recursively.
+    fn rust_sources(dir: &std::path::Path, out: &mut Vec<std::path::PathBuf>) {
+        for e in std::fs::read_dir(dir).unwrap() {
+            let p = e.unwrap().path();
+            if p.is_dir() {
+                rust_sources(&p, out);
+            } else if p.extension().is_some_and(|x| x == "rs") {
+                out.push(p);
+            }
+        }
+    }
+
+    /// SEAM-16 0.23 §3.12.1: the in-process test peer (`this_process`, the process's own pid and uid) is test code
+    /// only. No product source under this crate's `src/` defines it; the one definition allowed is this module's
+    /// helper, after peer.rs's `#[cfg(test)] mod tests`. The compiler is the stronger oracle for callers (a product
+    /// caller fails to build once the item is gone); this pins the definition itself.
+    #[test]
+    fn this_process_is_defined_only_in_test_code() {
+        let src = std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("src");
+        let mut files = Vec::new();
+        rust_sources(&src, &mut files);
+        // NO DATA guard: the walk found the crate's sources, this file among them
+        assert!(files.len() >= 20, "harness: only {} sources", files.len());
+        let me = src.join("sandbox").join("peer.rs");
+        assert!(files.contains(&me), "harness: peer.rs not found");
+        let marker = "#[cfg(test)]\nmod tests {";
+        let mut checked = 0;
+        for f in &files {
+            let text = std::fs::read_to_string(f).unwrap();
+            let product = if *f == me {
+                let (head, _) = text
+                    .split_once(marker)
+                    .expect("harness: peer.rs test marker");
+                head
+            } else {
+                text.as_str()
+            };
+            assert!(
+                !product.contains("fn this_process"),
+                "{} defines this_process outside test code",
+                f.display()
+            );
+            checked += 1;
+        }
+        assert_eq!(checked, files.len());
+    }
 }
