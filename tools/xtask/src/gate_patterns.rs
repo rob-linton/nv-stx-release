@@ -93,4 +93,106 @@ mod tests {
         assert_eq!(grep_count(old, "-#![forbid(unsafe_code)]"), 0);
         assert_eq!(grep_count(old, diff), 0);
     }
+
+    /// Every `$` directly followed by an ASCII digit in `text`, as (1-based line, line).
+    fn positional_args(text: &str) -> Vec<(usize, String)> {
+        text.lines()
+            .enumerate()
+            .filter(|(_, l)| {
+                l.as_bytes()
+                    .windows(2)
+                    .any(|w| w[0] == b'$' && w[1].is_ascii_digit())
+            })
+            .map(|(i, l)| (i + 1, l.to_owned()))
+            .collect()
+    }
+
+    /// The bodies Claude Code renders with a command's or skill's arguments: every `*.md` under `.claude/commands`
+    /// (namespaced subdirectories included) and `.claude/skills/*/SKILL.md`, read at run time so a new file is
+    /// covered without editing this test.
+    fn rendered_bodies() -> Vec<(String, String)> {
+        let root = std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("../..");
+        let mut out = Vec::new();
+        let mut dirs = vec![root.join(".claude/commands")];
+        while let Some(dir) = dirs.pop() {
+            for e in std::fs::read_dir(&dir).expect(".claude/commands is readable (harness)") {
+                let p = e.expect("dir entry").path();
+                if p.is_dir() {
+                    dirs.push(p);
+                } else if p.extension().is_some_and(|x| x == "md") {
+                    let name = p
+                        .strip_prefix(&root)
+                        .unwrap_or(&p)
+                        .to_string_lossy()
+                        .into_owned();
+                    out.push((
+                        name,
+                        std::fs::read_to_string(&p).expect("command body is UTF-8"),
+                    ));
+                }
+            }
+        }
+        let skills = root.join(".claude/skills");
+        for e in std::fs::read_dir(&skills).expect(".claude/skills is readable (harness)") {
+            let p = e.expect("dir entry").path().join("SKILL.md");
+            if p.is_file() {
+                let name = p
+                    .strip_prefix(&root)
+                    .unwrap_or(&p)
+                    .to_string_lossy()
+                    .into_owned();
+                out.push((
+                    name,
+                    std::fs::read_to_string(&p).expect("SKILL.md is UTF-8"),
+                ));
+            }
+        }
+        out
+    }
+
+    /// Claude Code substitutes `$0`, `$1`, … (0-based positional arguments) into a command or skill body when it is
+    /// invoked with arguments, and leaves them literal without. A `$` directly before a digit in shell or awk text
+    /// therefore works only when nobody passes arguments: `/check-security <args>` rendered its Step 0 awk
+    /// `substr($0,7)` as `substr(<arg0>,7)`, so every added line came out empty and the secrets, unsafe and FFI
+    /// detectors passed vacuously (5 November 2026; `/test <args>` summed `{p+=<arg1>}` to 0 passed). Write awk fields
+    /// as `$(0)`, `$(1)` and shell positionals as `${1}`, never `$` then a digit.
+    ///
+    /// DENY: no rendered body has one. PRESERVE (non-vacuous): the scanner reports a planted `$0` and `$1`, ignores
+    /// `${1}`, `$(0)` and `$ARGUMENTS`, and the read covers `/check-security` and at least one `SKILL.md`.
+    #[test]
+    fn claude_bodies_have_no_bare_positional_args() {
+        assert_eq!(
+            positional_args("awk '{print $0}'\nd=$(dirname \"$1\")\nok ${1} $(0) $ARGUMENTS\n"),
+            vec![
+                (1, "awk '{print $0}'".to_owned()),
+                (2, "d=$(dirname \"$1\")".to_owned())
+            ]
+        );
+        let bodies = rendered_bodies();
+        assert!(
+            bodies
+                .iter()
+                .any(|(n, _)| n == ".claude/commands/check-security.md"),
+            "the read covers /check-security: {:?}",
+            bodies.iter().map(|(n, _)| n).collect::<Vec<_>>()
+        );
+        assert!(
+            bodies.iter().any(|(n, _)| n.ends_with("/SKILL.md")),
+            "the read covers at least one SKILL.md"
+        );
+        let hits: Vec<String> = bodies
+            .iter()
+            .flat_map(|(n, t)| {
+                positional_args(t)
+                    .into_iter()
+                    .map(move |(i, l)| format!("{n}:{i}: {l}"))
+            })
+            .collect();
+        assert!(
+            hits.is_empty(),
+            "{} line(s) put `$` before a digit, which Claude Code replaces with an argument:\n{}",
+            hits.len(),
+            hits.join("\n")
+        );
+    }
 }
