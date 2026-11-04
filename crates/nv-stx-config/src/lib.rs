@@ -21,5 +21,6 @@ pub mod layering;
 pub mod preset;
 pub mod readiness;
 pub(crate) mod strict_json;
+pub mod supervision;
 pub mod updater_journal;
 pub mod upgrade_record;

@@ -1,0 +1,119 @@
+{
+  "$schema": "https://json-schema.org/draft/2020-12/schema",
+  "$id": "https://nv-stx.invalid/schemas/config/supervision-profile.v1.schema.json",
+  "x-nv-stx-seam": "SEAM-19",
+  "x-nv-stx-seam-version": "0.28",
+  "title": "nv-stx supervision profile /usr/lib/nv-stx/core/share/supervision-profile.json (SEAM-19 §3.22)",
+  "description": "Shipped by the core-only package so recovery tooling never guesses a unit name (INV-DEP-37). Every object is closed and every member required. The rules R1-R9 of §3.22 are enforced by nv_stx_config::supervision::SupervisionProfile::parse; three of them cannot be said here and are enforced only there: core.logs.journald_unit equals core.unit (R2), core.restart's third element is core.unit (R3), and paths have no empty, '.' or '..' component (R4). Strict JSON: a duplicate key at any depth is refused.",
+  "type": "object",
+  "additionalProperties": false,
+  "required": ["schema", "core", "role_units", "state_file", "forbidden"],
+  "properties": {
+    "schema": { "const": "nv-stx.supervision-profile.v1" },
+    "core": {
+      "type": "object",
+      "additionalProperties": false,
+      "required": ["unit", "executable", "user", "readiness", "logs", "restart", "start_limit"],
+      "properties": {
+        "unit": {
+          "description": "The core .service unit, never a template (R2).",
+          "type": "string",
+          "pattern": "^nv-stx-[a-z0-9-]+\\.service$"
+        },
+        "executable": {
+          "description": "The agent executable, under the core bin directory (R4).",
+          "type": "string",
+          "pattern": "^/usr/lib/nv-stx/core/bin/[!-~]+$"
+        },
+        "user": {
+          "description": "The account the core unit runs as (R5).",
+          "type": "string",
+          "pattern": "^nvstx-[a-z0-9-]+$"
+        },
+        "readiness": {
+          "type": "object",
+          "additionalProperties": false,
+          "required": ["local_socket", "route"],
+          "properties": {
+            "local_socket": {
+              "description": "The local management socket, under /run/nv-stx/ (R4).",
+              "type": "string",
+              "pattern": "^/run/nv-stx/[!-~]+$"
+            },
+            "route": {
+              "description": "The readiness route, a GET route (R9).",
+              "type": "string",
+              "pattern": "^GET /[!-~]*$"
+            }
+          }
+        },
+        "logs": {
+          "type": "object",
+          "additionalProperties": false,
+          "required": ["journald_unit", "dir"],
+          "properties": {
+            "journald_unit": {
+              "description": "The journald unit; the parser requires it to equal core.unit (R2).",
+              "type": "string",
+              "pattern": "^nv-stx-[a-z0-9-]+\\.service$"
+            },
+            "dir": {
+              "description": "The core log directory, under /var/lib/nv-stx/ (R4).",
+              "type": "string",
+              "pattern": "^/var/lib/nv-stx/[!-~]+$"
+            }
+          }
+        },
+        "restart": {
+          "description": "The only restart command recovery tooling may run: systemctl restart <core.unit> (R3).",
+          "type": "array",
+          "minItems": 3,
+          "maxItems": 3,
+          "prefixItems": [
+            { "const": "systemctl" },
+            { "const": "restart" },
+            { "type": "string", "pattern": "^nv-stx-[a-z0-9-]+\\.service$" }
+          ],
+          "items": false
+        },
+        "start_limit": {
+          "type": "object",
+          "additionalProperties": false,
+          "required": ["interval_s", "burst"],
+          "properties": {
+            "interval_s": {
+              "description": "StartLimitIntervalSec= of the core unit (R6).",
+              "type": "integer",
+              "minimum": 1,
+              "maximum": 4294967295
+            },
+            "burst": {
+              "description": "StartLimitBurst= of the core unit (R6).",
+              "type": "integer",
+              "minimum": 1,
+              "maximum": 4294967295
+            }
+          }
+        }
+      }
+    },
+    "role_units": {
+      "description": "The units the agent supervises: no duplicate, never core.unit, never a worker instance (R2, R7).",
+      "type": "array",
+      "minItems": 1,
+      "uniqueItems": true,
+      "items": { "type": "string", "pattern": "^nv-stx-[a-z0-9-]+@?\\.(service|socket)$" }
+    },
+    "state_file": {
+      "description": "The advisory runtime state file, under /run/nv-stx/ (R4); its directory outlives agent stops (§3.22).",
+      "type": "string",
+      "pattern": "^/run/nv-stx/[!-~]+$"
+    },
+    "forbidden": {
+      "description": "Actions recovery tooling must never take (R8).",
+      "type": "array",
+      "minItems": 1,
+      "items": { "type": "string", "pattern": "\\S" }
+    }
+  }
+}
