@@ -1,5 +1,5 @@
 {
-  "description": "Hand-written golden values for the DEP domain (SEAM-20 §3.4 layout: domain 0x13 in bits 31-24, reserved bits 23-16 zero, ordinal in bits 15-0; ordinals 1-19 in SEAM-19 §6 table order of the codes SEAM-20 §3.6 classifies, then 20-25 (SEAM-20 0.20) in the order of their §3.6 rows). Each value is \"<u32 hex> <kind> <default retry> <default effect>\" copied from the SEAM-20 §3.6 DEP rows. Independent of the generator and of schemas/errors/dep.v1.toml: crates/nv-stx-errors tests compare the generated registry with this file.",
+  "description": "Hand-written golden values for the DEP domain (SEAM-20 §3.4 layout: domain 0x13 in bits 31-24, reserved bits 23-16 zero, ordinal in bits 15-0; ordinals 1-19 in SEAM-19 §6 table order of the codes SEAM-20 §3.6 classifies, then 20-25 (SEAM-20 0.20) in the order of their §3.6 rows, then 26 (SEAM-20 0.25, DEP_HELPER_REFUSED)). Each value is \"<u32 hex> <kind> <default retry> <default effect>\" copied from the SEAM-20 §3.6 DEP rows. Independent of the generator and of schemas/errors/dep.v1.toml: crates/nv-stx-errors tests compare the generated registry with this file.",
   "domain": "0x13",
   "codes": {
     "DEP_PRESET_UNFIT": "0x13000001 insufficient_capacity after_change none",
@@ -26,6 +26,7 @@
     "DEP_UPGRADE_INTERRUPTED": "0x13000016 state_conflict no none",
     "DEP_LOADED_DIGEST_MISMATCH": "0x13000017 state_conflict no none",
     "DEP_INSTALL_INCOMPLETE": "0x13000018 state_conflict no none",
-    "DEP_PLATFORM_UNSUPPORTED": "0x13000019 unsupported_feature no none"
+    "DEP_PLATFORM_UNSUPPORTED": "0x13000019 unsupported_feature no none",
+    "DEP_HELPER_REFUSED": "0x1300001a permission_denied no none"
   }
 }
