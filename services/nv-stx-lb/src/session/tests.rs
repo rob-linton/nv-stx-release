@@ -936,8 +936,16 @@ fn an_event_beyond_the_credit_ends_the_session_and_fails_the_stream() {
         let script = Script::meta(&storage, vec![Answer::EventsUnmetered(n)]);
         let (got, held, r) = with_streams(&c, storage, script, async |client: streams::Client| {
             let mut s = client.open(lookup_envelope(1), true).await.expect("open");
+            if violation {
+                // `recv` returns each taken event's credit before it waits, and the lb's machine counts a credit from
+                // when it grants it (machine.rs `grant_credit`), so consuming first would let a 17th event in
+                // legitimately (a race, 47 of 300 in probe P1). Take nothing until the session has ended on the
+                // 17th; its 16 queued events are still delivered after the route is dropped.
+                tokio::time::timeout(Duration::from_secs(5), client.closed())
+                    .await
+                    .expect("the session ends on the 17th event");
+            }
             let mut seen = 0u32;
-            // never consumed past the 16th, so no credit goes back
             while seen < 16 {
                 match s.recv().await {
                     Ok(streams::Inbound::Event { .. }) => seen += 1,

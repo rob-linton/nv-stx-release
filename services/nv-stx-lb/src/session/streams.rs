@@ -174,6 +174,15 @@ impl Client {
     }
 }
 
+#[cfg(test)]
+impl Client {
+    /// Resolves once the session task has ended (its command queue is gone). Lets a test hold every credit back
+    /// until the session has acted on all of storage's frames.
+    pub(crate) async fn closed(&self) {
+        self.commands.closed().await;
+    }
+}
+
 /// One of the lb's open streams: its frames, in order.
 pub(crate) struct Stream {
     id: u64,
