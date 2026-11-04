@@ -301,6 +301,43 @@ pub fn audit_profile(
     }
 }
 
+/// The attestation providers by deployment profile (SEAM-16 §3.19.6 item 6; SEAM-01 INV-WS-62, 0.51), as (the linker's
+/// feature, the provider package, whether it is the `generic-host` one).
+pub const ATTESTATION_PROFILES: &[(&str, &str, bool)] = &[
+    ("provider-attest-tpm", "nv-stx-attest-tpm", true),
+    ("provider-attest-bf3", "nv-stx-attest-bf3", false),
+];
+
+/// SEAM-01 INV-WS-62 (§3.22; SEAM-16 §3.19.6 item 6): the attestation half of the per-profile graph audit, both ways.
+/// A card build's graph never holds the other profile's attestation provider (a `generic-host` graph no
+/// `nv-stx-attest-bf3`, a `bluefield` graph no `nv-stx-attest-tpm`), and the graph of a package that declares a
+/// profile's provider feature (`declares`) holds that profile's provider, as a `bluefield` build of a package declaring
+/// `provider-cp-015` holds CP-015.
+pub fn audit_attestation_profile(
+    pkg: &str,
+    generic: bool,
+    declares: &dyn Fn(&str) -> bool,
+    nodes: &[Node],
+    f: &mut Findings,
+) {
+    let name = if generic { "generic-host" } else { "bluefield" };
+    for (feature, provider, generic_one) in ATTESTATION_PROFILES {
+        let held = nodes.iter().any(|n| n.name == *provider);
+        // SEAM-01 INV-WS-62: each profile's graph holds only its own attestation provider
+        if *generic_one != generic && held {
+            f.err(format!(
+                "INV-WS-62: the {name} build of {pkg} contains {provider}, the other profile's attestation provider \
+                 (SEAM-16 §3.19.6 item 6)"
+            ));
+        }
+        if *generic_one == generic && declares(feature) && !held {
+            f.err(format!(
+                "INV-WS-62: the {name} build of {pkg} declares {feature} but its graph does not contain {provider}"
+            ));
+        }
+    }
+}
+
 /// Whether the artifact's rustls is built with the `ring` provider (a third-party feature, e.g. tonic 0.12's
 /// `tokio-rustls/ring`). rustls then has two providers (aws-lc-rs is always there, INV-WS-11) and its process-default
 /// entry points cannot choose one, so the artifact must install aws-lc-rs as the default itself (SEAM-01 INV-WS-52).
@@ -588,6 +625,11 @@ pub fn run(root: &Path, o: &Opts) -> Result<bool> {
     let profile = Profile {
         record: record_profile,
         declares_cp015: pkg.features.contains_key("provider-cp-015"),
+        declares_attest: ATTESTATION_PROFILES
+            .iter()
+            .filter(|(feat, _, _)| pkg.features.contains_key(*feat))
+            .map(|(feat, _, _)| (*feat).to_owned())
+            .collect(),
     };
     let out = dist_dir(root, o, &artifact);
     if out.exists() {
@@ -636,6 +678,8 @@ struct Profile {
     record: Option<String>,
     /// The package declares `provider-cp-015`, so a `bluefield` build must contain CP-015.
     declares_cp015: bool,
+    /// The `ATTESTATION_PROFILES` features the package declares (SEAM-01 INV-WS-62).
+    declares_attest: Vec<String>,
 }
 
 /// The workspace policy of `xtask dist` for the one build pipeline (SEAM-01 INV-WS-56). Every check, message and
@@ -733,6 +777,15 @@ impl nv_stx_build::pipeline::Gates for WorkspaceGates<'_> {
                 &o.package,
                 self.profile.record.is_some(),
                 self.profile.declares_cp015,
+                nodes,
+                &mut audit,
+            );
+            // SEAM-01 INV-WS-62: and each profile's graph holds only its own attestation provider
+            let declared = &self.profile.declares_attest;
+            audit_attestation_profile(
+                &o.package,
+                self.profile.record.is_some(),
+                &|feat: &str| declared.iter().any(|d| d == feat),
                 nodes,
                 &mut audit,
             );
@@ -1161,6 +1214,123 @@ mod tests {
         let mut f = Findings::default();
         audit_profile(CP019, true, false, &bad, &mut f);
         assert_eq!(f.errors.len(), 1, "{:?}", f.errors);
+    }
+
+    /// CT-WS-63 (SEAM-01 INV-WS-62; SEAM-16 §3.19.6 item 6; plan-check L8): the attestation half of the profile audit,
+    /// both ways. DENY: a generic-host graph holding nv-stx-attest-bf3 and a bluefield graph holding
+    /// nv-stx-attest-tpm (also for a package that declares neither feature), and a declaring package's graph without
+    /// its profile's provider, each with the INV-WS-62 finding. PRESERVE: each profile's own provider, and a package
+    /// that declares neither feature needs neither.
+    #[test]
+    fn ct_ws_63_dist_attestation_audit_both_ways() {
+        const TPM: &str = "nv-stx-attest-tpm";
+        const BF3: &str = "nv-stx-attest-bf3";
+        let both = ["provider-attest-tpm", "provider-attest-bf3"];
+        let audit = |generic: bool, declares: &[&str], held: &[&str]| {
+            let mut g = vec![n("nv-stx-verifier", &[]), n("nv-stx-identity", &[])];
+            g.extend(held.iter().map(|x| n(x, &[])));
+            let mut f = Findings::default();
+            audit_attestation_profile(
+                "nv-stx-verifier",
+                generic,
+                &|x: &str| declares.contains(&x),
+                &g,
+                &mut f,
+            );
+            f
+        };
+        assert!(audit(true, &both, &[TPM]).ok());
+        assert!(audit(false, &both, &[BF3]).ok());
+        assert!(audit(true, &[], &[]).ok());
+        assert!(audit(false, &[], &[]).ok());
+        for (generic, declares, held, want) in [
+            (
+                true,
+                &both[..],
+                &[TPM, BF3][..],
+                "INV-WS-62: the generic-host build of nv-stx-verifier contains nv-stx-attest-bf3, the other profile's attestation provider",
+            ),
+            (
+                false,
+                &both[..],
+                &[BF3, TPM][..],
+                "INV-WS-62: the bluefield build of nv-stx-verifier contains nv-stx-attest-tpm, the other profile's attestation provider",
+            ),
+            (
+                true,
+                &[][..],
+                &[BF3][..],
+                "INV-WS-62: the generic-host build of nv-stx-verifier contains nv-stx-attest-bf3",
+            ),
+            (
+                true,
+                &both[..],
+                &[][..],
+                "INV-WS-62: the generic-host build of nv-stx-verifier declares provider-attest-tpm but its graph does not contain nv-stx-attest-tpm",
+            ),
+            (
+                false,
+                &both[..],
+                &[][..],
+                "INV-WS-62: the bluefield build of nv-stx-verifier declares provider-attest-bf3 but its graph does not contain nv-stx-attest-bf3",
+            ),
+        ] {
+            let f = audit(generic, declares, held);
+            assert!(f.has(want), "{want}: {f:?}");
+            assert_eq!(f.errors.len(), 1, "{f:?}");
+        }
+    }
+
+    /// CT-WS-63 (SEAM-01 INV-WS-62): the real resolved nv-stx-verifier graphs, from cargo's resolver over the real
+    /// manifest (an oracle independent of the audit's inputs). The default (`bluefield`) graph holds nv-stx-attest-bf3
+    /// and not nv-stx-attest-tpm, the `generic` graph the reverse, and both pass the audit (not vacuous: each holds its
+    /// provider); each graph with the other provider added fails it.
+    #[test]
+    fn ct_ws_63_real_verifier_graphs_hold_only_their_profile_provider() {
+        const VERIFIER: &str = "nv-stx-verifier";
+        let ws = Workspace::load(&crate::root()).expect("workspace loads (harness)");
+        let pkg = ws
+            .pkgs
+            .get(VERIFIER)
+            .expect("the verifier is a workspace package");
+        let declares = |x: &str| pkg.features.contains_key(x);
+        assert!(declares("provider-attest-tpm") && declares("provider-attest-bf3"));
+        for (generic, own, other) in [
+            (true, "nv-stx-attest-tpm", "nv-stx-attest-bf3"),
+            (false, "nv-stx-attest-bf3", "nv-stx-attest-tpm"),
+        ] {
+            let mut c = Command::new("cargo");
+            c.current_dir(crate::root()).args([
+                "tree",
+                "--locked",
+                "--offline",
+                "-e",
+                "normal",
+                "--prefix",
+                "none",
+                "-f",
+                "{p}|{f}",
+                "-p",
+                VERIFIER,
+                "--target",
+                X86_64,
+            ]);
+            if generic {
+                c.args(["--no-default-features", "--features", "generic"]);
+            }
+            let g = parse_tree(&run_capture(&mut c).expect("cargo tree runs (harness)"));
+            assert!(g.iter().any(|x| x.name == VERIFIER), "harness: empty graph");
+            assert!(g.iter().any(|x| x.name == own), "{own} missing: {g:?}");
+            assert!(!g.iter().any(|x| x.name == other), "{other} present");
+            let mut f = Findings::default();
+            audit_attestation_profile(VERIFIER, generic, &declares, &g, &mut f);
+            assert!(f.ok(), "generic={generic}: {f:?}");
+            let mut bad = g.clone();
+            bad.push(n(other, &[]));
+            let mut f = Findings::default();
+            audit_attestation_profile(VERIFIER, generic, &declares, &bad, &mut f);
+            assert!(f.has(&format!("contains {other}")), "{f:?}");
+        }
     }
 
     /// Whether a package must stay out of the S3-path core graph (D36 XO binding item 5): transform and native
