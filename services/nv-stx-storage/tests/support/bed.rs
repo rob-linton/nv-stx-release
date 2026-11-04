@@ -82,6 +82,27 @@ impl Bed {
             .expect("harness: leaf")
     }
 
+    /// The SEAM-13 §3.12 identity URI of `node` in this bed's cluster for `role` (`domain` is normally
+    /// [`TRUST_DOMAIN`]).
+    pub fn identity_uri(&self, domain: &str, node: [u8; 16], role: &str) -> String {
+        use nv_stx_types::id::{ClusterId, NodeId};
+        format!(
+            "nvstx://{domain}/{}/node/{}/role/{role}",
+            ClusterId::from_bytes(self.cluster)
+                .expect("harness: cluster")
+                .to_text(),
+            NodeId::from_bytes(node).expect("harness: node").to_text()
+        )
+    }
+
+    /// [`Bed::leaf`] with `uri` as its identity URI (Q8: the bed metadata host verifies the node's trust domain from
+    /// it), issued by `ca` (normally this bed's).
+    pub fn leaf_with_uri(&self, ca: &BedCa, cn: &str, usage: LeafUsage, uri: &str) -> BedLeaf {
+        let (s, _) = now();
+        ca.issue_leaf_with_uri(cn, usage, uri, s - 3600, s + 86_400)
+            .expect("harness: leaf")
+    }
+
     /// A kind-2 development decision for `role` bound to `bound_leaf`'s SPKI, valid for an hour, signed by the member,
     /// after `edit` (to break one field).
     pub fn decision(
@@ -165,8 +186,14 @@ pub struct StorageFiles {
     pub bundle_pem: String,
     /// The PKCS#8 key written as `service_key` (normally the leaf's).
     pub key_pkcs8: Vec<u8>,
-    /// A public file (`"service_cert_chain"` or `"trust_bundle"`) written as a FIFO in place of its content (normally
-    /// none).
+    /// Q8: storage's meta-plane leaf (clientAuth, the identity URI of storage's node, role `storage`), written as
+    /// `metadata_cert_chain`, with its key as `metadata_key`.
+    pub meta_leaf: BedLeaf,
+    /// Q8: the meta-plane CA bundle written as `metadata_trust_bundle` (normally the bed CA, which issued both leaves;
+    /// the two keys are still distinct files and distinct types in storage).
+    pub meta_bundle_pem: String,
+    /// A public file (`"service_cert_chain"`, `"trust_bundle"` or `"metadata_trust_bundle"`) written as a FIFO in
+    /// place of its content (normally none).
     pub fifo: Option<&'static str>,
 }
 
@@ -184,10 +211,15 @@ fn make_fifo(path: &str) {
 }
 
 impl StorageFiles {
-    /// A valid storage identity under `bed`: a serverAuth leaf and a Storage decision bound to it.
+    /// A valid storage identity under `bed`: a serverAuth leaf with storage's identity URI, a Storage decision bound
+    /// to it, and a clientAuth meta-plane leaf of the same node and trust domain (Q8).
     pub fn valid(bed: &Bed) -> Self {
-        let leaf = bed.leaf("storage", LeafUsage::Server);
-        let (decision, _) = bed.decision(&leaf.cert_der, ROLE_STORAGE, |_| {});
+        let node = random16();
+        let uri = bed.identity_uri(TRUST_DOMAIN, node, "storage");
+        let leaf = bed.leaf_with_uri(&bed.ca, "storage", LeafUsage::Server, &uri);
+        let (decision, _) = bed.decision(&leaf.cert_der, ROLE_STORAGE, |d| {
+            d.common.node_id = node;
+        });
         let key_pkcs8 = leaf.key_pkcs8_der.to_vec();
         StorageFiles {
             leaf,
@@ -195,6 +227,8 @@ impl StorageFiles {
             signers: bed.signers_bytes(),
             bundle_pem: bed.ca.cert_pem(),
             key_pkcs8,
+            meta_leaf: bed.leaf_with_uri(&bed.ca, "storage-meta", LeafUsage::Client, &uri),
+            meta_bundle_pem: bed.ca.cert_pem(),
             fifo: None,
         }
     }
@@ -207,10 +241,16 @@ impl StorageFiles {
             0o644,
         );
         let bundle = write(&dir.join("bundle.pem"), self.bundle_pem.as_bytes(), 0o644);
+        let meta_bundle = write(
+            &dir.join("meta-bundle.pem"),
+            self.meta_bundle_pem.as_bytes(),
+            0o644,
+        );
         match self.fifo {
             None => {}
             Some("service_cert_chain") => make_fifo(&chain),
             Some("trust_bundle") => make_fifo(&bundle),
+            Some("metadata_trust_bundle") => make_fifo(&meta_bundle),
             Some(other) => panic!("harness: no public identity file {other}"),
         }
         let key = write(
@@ -218,9 +258,14 @@ impl StorageFiles {
             pem("PRIVATE KEY", &self.key_pkcs8).as_bytes(),
             0o600,
         );
+        let meta_chain = write(
+            &dir.join("meta-chain.pem"),
+            pem("CERTIFICATE", &self.meta_leaf.cert_der).as_bytes(),
+            0o644,
+        );
         let meta_key = write(
             &dir.join("meta.key"),
-            b"test placeholder, not a key\n",
+            pem("PRIVATE KEY", &self.meta_leaf.key_pkcs8_der).as_bytes(),
             0o600,
         );
         let adm = write(&dir.join("storage-admission.cose"), &self.decision, 0o600);
@@ -230,8 +275,9 @@ impl StorageFiles {
                 "service_cert_chain": chain,
                 "service_key": key,
                 "trust_bundle": bundle,
-                "metadata_cert_chain": "/etc/nvstx-test/meta.pem",
+                "metadata_cert_chain": meta_chain,
                 "metadata_key": meta_key,
+                "metadata_trust_bundle": meta_bundle,
                 "admission_result": adm,
                 "admission_signers": signers
             }}),

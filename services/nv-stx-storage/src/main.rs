@@ -13,6 +13,13 @@
 #[cfg(feature = "bed-file-identity")]
 mod acceptor;
 mod config;
+// Q8: the C2 META host (CP-019's LbAdapter over the bed metadata source), in a bed-config-source build only
+#[cfg(feature = "bed-config-source")]
+mod meta_host;
+// Q8: the META host's in-process session tests use the binary tests' bed fixtures and in-process lb unchanged
+#[cfg(all(test, feature = "bed-config-source"))]
+#[path = "../tests/support/mod.rs"]
+mod test_support;
 // D36 D9-1 (plan §4): not wired, because every build has no live authority source until X8, the production session
 // peer arrives with D9-4, and an admitted Dispatch has no engine yet; unit-tested here
 #[allow(dead_code, reason = "wired by D9-4")]
@@ -155,6 +162,78 @@ mod ct_ffi_11 {
             "harness: NO DATA, /proc/self unreadable: {o:?}"
         );
         assert!(o.is_clean(), "idle storage holds native state: {o:?}");
+    }
+}
+
+/// Q8, C1's manifest half for storage (CP-019's `bed_source_feature_is_bed_only` is the model): `bed-config-source` is
+/// in neither `default` nor `generic`, and no other feature of this crate names it, so only a build that names it hosts
+/// the META adapter. Runs in every build.
+#[cfg(test)]
+mod bed_config_source_feature_is_bed_only {
+    const MANIFEST: &str = include_str!("../Cargo.toml");
+
+    /// `(name, value)` of every entry of `[features]`, values joined across continuation lines.
+    fn features() -> Vec<(String, String)> {
+        let mut out: Vec<(String, String)> = Vec::new();
+        let mut inside = false;
+        for line in MANIFEST.lines() {
+            let t = line.trim();
+            if t.starts_with('[') && !t.starts_with("[\"") {
+                inside = t == "[features]";
+                continue;
+            }
+            if !inside || t.is_empty() || t.starts_with('#') {
+                continue;
+            }
+            match t.split_once('=') {
+                Some((k, v)) if !k.trim().starts_with('"') => {
+                    out.push((k.trim().to_string(), v.trim().to_string()));
+                }
+                _ => {
+                    if let Some(last) = out.last_mut() {
+                        last.1.push_str(t);
+                    }
+                }
+            }
+        }
+        out
+    }
+
+    #[test]
+    fn only_its_own_entry_names_the_bed_feature() {
+        let f = features();
+        let own = f
+            .iter()
+            .find(|(k, _)| k == "bed-config-source")
+            .unwrap_or_else(|| panic!("harness: the feature is not declared: {f:?}"));
+        // it carries the bed identity, CP-019 and CP-019's own bed source (the plan's exact set)
+        for part in [
+            "\"bed-file-identity\"",
+            "\"provider-cp-019\"",
+            "\"nv-stx-cp-019-tikv-metadata?/bed-config-source\"",
+        ] {
+            assert!(
+                own.1.contains(part),
+                "bed-config-source lacks {part}: {}",
+                own.1
+            );
+        }
+        // DENY: no other entry (default and generic included) names it
+        for (k, v) in &f {
+            if k != "bed-config-source" {
+                assert!(!v.contains("bed-config-source"), "{k} = {v}");
+            }
+        }
+        // PRESERVE pair: the parser does see the entries that exist, with their members
+        let generic = f
+            .iter()
+            .find(|(k, _)| k == "generic")
+            .unwrap_or_else(|| panic!("harness: no generic entry: {f:?}"));
+        assert!(generic.1.contains("\"provider-cp-019\""), "{}", generic.1);
+        assert!(
+            f.iter()
+                .any(|(k, v)| k == "default" && v.contains("provider-cp-015"))
+        );
     }
 }
 
