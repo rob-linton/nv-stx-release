@@ -1,0 +1,24 @@
+== ci: fmt: pass
+== ci: clippy: pass
+== ci: clippy (feature packages, all features): pass
+== ci: test: pass
+== ci: test (feature packages, all features): pass
+== ci: zero-provider build: pass
+== ci: check-layers: pass
+== ci: check-seams: pass
+== ci: check-unsafe: pass
+== ci: check-deps: pass
+== ci: check-schemas: pass
+== ci: codegen --check: pass
+== ci: coverage-check: pass
+== ci: evidence validate: pass
+== ci: evidence validate (benchmarks): pass
+== ci: check-secrets: pass
+== ci: verification manifest: pass
+== ci: cargo deny: pass
+== ci: cargo deny (advisory canary): pass
+== ci: cargo deny (plugins): pass
+== ci: cargo deny (fuzz): FAIL
+== ci: plugins (build): pass
+== ci: fuzz (build): pass
+ci: 23 step(s), 1 failed ["cargo deny (fuzz)"]
