@@ -511,6 +511,24 @@ fn ct_tel_60_vectors_cover_the_contract() {
         "unknown key: the endpoint's namespace"
     );
     assert_eq!(reason(&unknown), "AUZ_CREDENTIAL_UNKNOWN");
+    // the stream is the endpoint's namespace stream, the same scope as the target (§3.5 No principal, R6)
+    let stream = unknown.stream.clone().unwrap();
+    assert_eq!(
+        stream.scope,
+        unknown.target.as_ref().and_then(|t| t.scope.clone()),
+        "unknown key: stream scope = target scope"
+    );
+    assert_eq!(
+        stream.stream_kind,
+        proto::StreamKind::S1 as i32,
+        "unknown key: the lb's S1 spool"
+    );
+    // a request-bound event: the RequestId's 16 bytes, which are also the root trace ID (INV-TEL-45)
+    assert_eq!(unknown.request_id.len(), 16, "unknown key: request_id");
+    assert_eq!(
+        unknown.trace_id, unknown.request_id,
+        "unknown key: trace_id"
+    );
 }
 
 /// CT-TEL-60: the generated registry keeps §3.6's rules at run time, and an unknown code renders `unknown(<code>)`.
