@@ -33,14 +33,6 @@ pub struct ExpectedPeer {
 }
 
 impl ExpectedPeer {
-    /// This process: an in-process worker thread reports the process's own pid and uid (tests).
-    pub fn this_process() -> ExpectedPeer {
-        ExpectedPeer {
-            pid: rustix::process::getpid().as_raw_nonzero().get(),
-            uid: rustix::process::getuid().as_raw(),
-        }
-    }
-
     /// Whether `creds` identify this peer. Missing credentials never match.
     pub fn matches(&self, creds: Option<PeerCreds>) -> bool {
         // SEAM-16 INV-EXT-59: the session belongs to the process the supervisor launched, and to no other sender.
@@ -81,6 +73,14 @@ pub fn recv_with_creds(s: &UnixDatagram, buf: &mut [u8]) -> io::Result<(usize, O
 mod tests {
     use super::*;
 
+    /// This process: an in-process sender reports the process's own pid and uid. Test code only (SEAM-16 0.23).
+    fn this_process() -> ExpectedPeer {
+        ExpectedPeer {
+            pid: rustix::process::getpid().as_raw_nonzero().get(),
+            uid: rustix::process::getuid().as_raw(),
+        }
+    }
+
     #[test]
     fn credentials_identify_the_sender_process() {
         let (a, b) = UnixDatagram::pair().unwrap();
@@ -90,9 +90,9 @@ mod tests {
         let (n, creds) = recv_with_creds(&a, &mut buf).unwrap();
         assert_eq!(n, 1);
         // positive: this process sent it
-        assert!(ExpectedPeer::this_process().matches(creds));
+        assert!(this_process().matches(creds));
         // negative: another pid or uid, or no credentials at all, never matches
-        let me = ExpectedPeer::this_process();
+        let me = this_process();
         assert!(
             !ExpectedPeer {
                 pid: me.pid + 1,

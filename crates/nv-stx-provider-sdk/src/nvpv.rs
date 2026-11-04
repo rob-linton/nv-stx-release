@@ -2,9 +2,9 @@
 //! `nv-stx-extension-api::provider_channel`.
 //!
 //! A provider process takes one connected stream from its host (accepted on its systemd socket unit), checks the
-//! host's account (`SO_PEERCRED`, SEAM-12 0x0062), sends `HELLO`, reads `HELLO_ACK`, then answers each `DISPATCH`
-//! through the handler until `SHUTDOWN` or the host closes the stream. The 0.17 increment carries one request at a
-//! time with bodies of at most the negotiated `max_body`.
+//! host's account (`SO_PEERCRED`, SEAM-12 0x0062; only in the initial pid namespace, SEAM-16 0.23 INV-EXT-85), sends
+//! `HELLO`, reads `HELLO_ACK`, then answers each `DISPATCH` through the handler until `SHUTDOWN` or the host closes the
+//! stream. The 0.17 increment carries one request at a time with bodies of at most the negotiated `max_body`.
 
 use std::io;
 use std::os::unix::fs::MetadataExt;
@@ -60,9 +60,7 @@ pub const PID_NS_INIT_INO: u64 = 0xEFFF_FFFC;
 
 /// Whether `ns_inode`, the inode of `/proc/self/ns/pid`, is the initial pid namespace's.
 pub fn pid_ns_is_initial(ns_inode: u64) -> bool {
-    // STUB (red stage): accepts every inode; the next commit compares with PID_NS_INIT_INO
-    let _ = ns_inode;
-    true
+    ns_inode == PID_NS_INIT_INO
 }
 
 /// A handler's answer: the family body, or a registered SEAM-20 code name.
@@ -116,8 +114,22 @@ fn serve_with_ns(
     ns_probe: impl FnOnce() -> io::Result<u64>,
 ) -> Result<ServeEnd, ServeError> {
     if let Some(uid) = host_uid {
-        // STUB (red stage): the probe is not consulted; the next commit adds the guard
-        let _ = ns_probe;
+        // SEAM-16 INV-EXT-85: SO_PEERCRED reports pid 0 for a peer outside this pid namespace, which rustix reads
+        // into a NonZeroI32 unchecked (a hypothesis from source and the kernel's documentation); outside the initial
+        // namespace, or when that cannot be established, the credentials are never read
+        match ns_probe() {
+            Ok(ino) if pid_ns_is_initial(ino) => {}
+            Ok(ino) => {
+                return Err(ServeError::PidNamespace(format!(
+                    "pid namespace inode {ino:#x} is not the initial namespace's; the host account cannot be checked"
+                )));
+            }
+            Err(e) => {
+                return Err(ServeError::PidNamespace(format!(
+                    "the pid namespace cannot be read ({e}); the host account cannot be checked"
+                )));
+            }
+        }
         let cred = rustix::net::sockopt::socket_peercred(&*stream)
             .map_err(|e| ServeError::Io(e.into()))?;
         if cred.uid.as_raw() != uid {

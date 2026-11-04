@@ -90,6 +90,9 @@ pub enum ChannelError {
 
 /// The identity a caller gives each dispatch (SEAM-16 0.23 §3.19.5). It is built only from the call's
 /// [`ReconcileRef`], so the `correlation` the host sends and the identity an error carries can never disagree.
+///
+/// `correlation` is a reconcile key, not unique per dispatch: the parts of one upload share it. A provider never
+/// uses it as a deduplication key.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub struct DispatchIds {
     correlation: [u8; 16],
@@ -97,18 +100,63 @@ pub struct DispatchIds {
     reconcile: ReconcileRef,
 }
 
-/// STUB (red stage): a fixed identity, replaced by the derivation in the next commit.
-const STUB_RECONCILE: ReconcileRef = ReconcileRef::Commit { commit_id: 1 };
+/// The variant's name, for a refusal's detail.
+fn variant_name(r: &ReconcileRef) -> &'static str {
+    match r {
+        ReconcileRef::Commit { .. } => "Commit",
+        ReconcileRef::Upload { .. } => "Upload",
+        ReconcileRef::Operation { .. } => "Operation",
+        ReconcileRef::Idempotency { .. } => "Idempotency",
+        ReconcileRef::Job { .. } => "Job",
+        ReconcileRef::ChannelOperation { .. } => "ChannelOperation",
+        ReconcileRef::KeyLease { .. } => "KeyLease",
+        ReconcileRef::VendorTask { .. } => "VendorTask",
+        ReconcileRef::Checkpoint { .. } => "Checkpoint",
+    }
+}
 
 impl DispatchIds {
     /// The identity of a dispatch whose effect-`unknown` failure is reconciled by `reconcile`; `trace` is SEAM-18
     /// `TraceContext` v1 (all zeros = no trace context, allowed).
+    ///
+    /// The correlation is the 16 big-endian bytes of the variant's ID: `Operation { operation_id }`,
+    /// `Commit { commit_id }`, or `Upload { upload_id, .. }` (the part stays in the `ReconcileRef` only). Every other
+    /// variant, and an all-zero ID, is refused as [`ChannelError::InvalidRequest`]: `Idempotency` and
+    /// `ChannelOperation` carry only an 8-byte fingerprint; `Job`, `KeyLease`, `Checkpoint` and `VendorTask` have no
+    /// rule yet (the `attempt` or `owner` would be lost). A later change may widen the table, never narrow it.
     pub fn new(reconcile: ReconcileRef, trace: [u8; 32]) -> Result<DispatchIds, ChannelError> {
-        let _ = reconcile;
+        // SEAM-20 INV-ERR-13: the correlation is derived from the reconcile identity, so a reconcile after an
+        // effect-unknown failure looks up the record the provider kept for this very dispatch
+        let id = match reconcile {
+            ReconcileRef::Operation { operation_id } => operation_id,
+            ReconcileRef::Commit { commit_id } => commit_id,
+            ReconcileRef::Upload { upload_id, .. } => upload_id,
+            ReconcileRef::Idempotency { .. } | ReconcileRef::ChannelOperation { .. } => {
+                return Err(ChannelError::InvalidRequest(format!(
+                    "reconcile variant {} has no 16-byte correlation identity",
+                    variant_name(&reconcile)
+                )));
+            }
+            ReconcileRef::Job { .. }
+            | ReconcileRef::KeyLease { .. }
+            | ReconcileRef::Checkpoint { .. }
+            | ReconcileRef::VendorTask { .. } => {
+                return Err(ChannelError::InvalidRequest(format!(
+                    "reconcile variant {} has no correlation rule yet",
+                    variant_name(&reconcile)
+                )));
+            }
+        };
+        // SEAM-16 INV-EXT-80: a caller bug is refused before anything is sent; an all-zero ID names nothing
+        if id == 0 {
+            return Err(ChannelError::InvalidRequest(
+                "reconcile ID is all zeros".into(),
+            ));
+        }
         Ok(DispatchIds {
-            correlation: [0; 16],
+            correlation: id.to_be_bytes(),
             trace,
-            reconcile: STUB_RECONCILE,
+            reconcile,
         })
     }
 
@@ -162,28 +210,39 @@ impl ChannelError {
     ///   `reconcile`).
     /// - After the `DISPATCH` was written but with `ids` `None`: a caller bug, `ERR_INTERNAL` with retry `no`.
     pub fn to_error(&self, ids: Option<&DispatchIds>) -> NvStxError {
-        let _ = ids;
-        let reconcile = STUB_RECONCILE;
-        match self {
-            ChannelError::Missing(_) => NvStxError::builder(ext::EXT_PROVIDER_MISSING).build(),
-            ChannelError::Unavailable(_) => {
+        match (self, ids) {
+            (ChannelError::Missing(_), _) => NvStxError::builder(ext::EXT_PROVIDER_MISSING).build(),
+            (ChannelError::Unavailable(_), _) => {
                 NvStxError::builder(ext::EXT_PROVIDER_UNAVAILABLE).build()
             }
-            ChannelError::UnknownFamily(_) => NvStxError::builder(err::ERR_UNSUPPORTED).build(),
-            ChannelError::TooLarge(_) => NvStxError::builder(err::ERR_LIMIT_EXCEEDED).build(),
+            (ChannelError::UnknownFamily(_), _) => {
+                NvStxError::builder(err::ERR_UNSUPPORTED).build()
+            }
+            (ChannelError::TooLarge(_), _) => NvStxError::builder(err::ERR_LIMIT_EXCEEDED).build(),
             // a caller bug, not the provider's: never EXT_PROVIDER_UNAVAILABLE, whose backoff would retry it forever
-            ChannelError::InvalidRequest(_) => NvStxError::builder(err::ERR_INTERNAL).build(),
+            (ChannelError::InvalidRequest(_), _) => NvStxError::builder(err::ERR_INTERNAL).build(),
             // SEAM-16 INV-EXT-80: a failure after a DISPATCH was written is reported with effect unknown, never none
-            ChannelError::Interrupted(_) => NvStxError::builder(ext::EXT_PROVIDER_UNAVAILABLE)
-                .effect(Effect::Unknown)
-                .retry(RetryClass::No)
-                .reconcile(reconcile)
-                .build(),
-            ChannelError::DeadlineExceeded => NvStxError::builder(err::ERR_DEADLINE_EXCEEDED)
-                .effect(Effect::Unknown)
-                .retry(RetryClass::Reconcile)
-                .reconcile(reconcile)
-                .build(),
+            (ChannelError::Interrupted(_), Some(ids)) => {
+                NvStxError::builder(ext::EXT_PROVIDER_UNAVAILABLE)
+                    .effect(Effect::Unknown)
+                    .retry(RetryClass::No)
+                    .reconcile(ids.reconcile())
+                    .build()
+            }
+            (ChannelError::DeadlineExceeded, Some(ids)) => {
+                NvStxError::builder(err::ERR_DEADLINE_EXCEEDED)
+                    .effect(Effect::Unknown)
+                    .retry(RetryClass::Reconcile)
+                    .reconcile(ids.reconcile())
+                    .build()
+            }
+            // SEAM-20 INV-ERR-13: with no identity a post-send failure is a caller bug, never effect unknown without
+            // a ReconcileRef and never a retry that could replay the request
+            (ChannelError::Interrupted(_) | ChannelError::DeadlineExceeded, None) => {
+                NvStxError::builder(err::ERR_INTERNAL)
+                    .retry(RetryClass::No)
+                    .build()
+            }
         }
     }
 }
@@ -425,7 +484,9 @@ impl HostSession {
             .unwrap_or(false)
     }
 
-    /// Sends one `DISPATCH`, carrying `ids` unchanged, and waits for its `DISPATCH_RESULT` within `deadline`.
+    /// Sends one `DISPATCH`, carrying the correlation and trace of `ids` (built by [`DispatchIds::new`], so never
+    /// all zeros), and waits for its `DISPATCH_RESULT` within `deadline`. A failure is mapped with the same `ids`:
+    /// `err.to_error(Some(&ids))`.
     pub fn dispatch(
         &mut self,
         family: u16,
