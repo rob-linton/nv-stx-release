@@ -24,6 +24,9 @@
 //!   namespace's stripe 0, a request naming no NsPolicy included (PRESERVE); the run's own namespace C with no stripe 0,
 //!   and with a stripe 5 that disagrees with stripe 0, is refused `MD_VALUE_MALFORMED`, while its stripe 0 answers
 //!   (DENY with its pair).
+//! - S11 (SEAM-03 0.22, D12 part 4b): the LB adapter's `ResolveRead` over a real TiKV snapshot. A's endpoint gets the
+//!   plan and a kind-8 token that opens (PRESERVE); B's endpoint, with its own context, gets for A's key exactly the
+//!   answer it gets for a key that exists nowhere (DENY). S11 writes both namespaces' stripes itself.
 
 use core::num::{NonZeroU16, NonZeroU64};
 use std::time::{Duration, Instant};
@@ -693,7 +696,325 @@ pub(crate) async fn run(auth: &TikvAuthority, raw: &TransactionClient) -> Vec<Ou
         "s10_bed_seed_lookup_credential",
         s10_bed_seed_lookup_credential(auth, raw).await,
     ));
+    out.push((
+        "s11_resolve_read",
+        s11_resolve_read(auth, raw, &a, bucket).await,
+    ));
     out
+}
+
+/// S11 (SEAM-03 0.22, D12 part 4b): the LB adapter's `ResolveRead` over a real TiKV snapshot. One publication
+/// transaction writes the object (a real SEAM-04 inline page with its root digest), its version release row and the
+/// RecordDirectory rows; the namespace stripes are written raw. Then:
+/// - PRESERVE: A's endpoint gets the plan (generation, length, the holder of the record's node) and a kind-8 token
+///   that opens for A's namespace, bucket and endpoint generation;
+/// - DENY: B's endpoint, with B's own current context (S11 writes B's stripes itself, so S9's order never decides it),
+///   asking for the same bucket and key gets the concealed `ERR_CONCEALED_NOT_FOUND`, the very answer B gets for a key
+///   that exists nowhere; B's request at A's policy generation is `AUZ_POLICY_CHANGED`, so B's answer was read against
+///   B's own stripes.
+async fn s11_resolve_read(
+    auth: &TikvAuthority,
+    raw: &TransactionClient,
+    a: &MetadataScope,
+    bucket: BucketId,
+) -> Result<(), String> {
+    use nv_stx_cp_019_tikv_metadata::lb_adapter::{HolderDirectory, PLAN_TTL_MS};
+    use nv_stx_cp_019_tikv_metadata::token_seal::{Expect, RingKey, RingKeyState, TokenRootRing};
+    use nv_stx_errors::auz;
+    use nv_stx_format::manifest::{
+        AuthTagPolicy, Entries, LeafEntry, ManifestPageV1, encode_manifest_page,
+    };
+    use nv_stx_metadata::authority::VersionReleaseRowKey;
+    use nv_stx_metadata::lb_adapter::wire::{decode_lb_read_plan, encode_resolve_read};
+    use nv_stx_metadata::lb_adapter::{LbVerifiedContext, ResolveRead};
+    use nv_stx_metadata::records::publication::VersionReleaseRow;
+    use nv_stx_types::generation::{InstanceGeneration, PolicyGeneration};
+    use nv_stx_types::id::{ClusterId, InstanceId};
+    use nv_stx_types::principal::AuthorityScope;
+    use nv_stx_types::token::TokenKind;
+    use nv_stx_types::topology::InstanceRef;
+    use nv_stx_types::{PolicyGuardSet, PublicVersionSelector};
+
+    struct Ring(zeroize::Zeroizing<[u8; 32]>);
+    impl TokenRootRing for Ring {
+        fn key(&self, id: u32) -> Option<RingKey<'_>> {
+            (id == 1).then_some(RingKey {
+                secret: &self.0,
+                state: RingKeyState::Active,
+                not_after_ms: u64::MAX,
+            })
+        }
+        fn active(&self) -> Option<u32> {
+            Some(1)
+        }
+    }
+    struct Holders;
+    impl HolderDirectory for Holders {
+        fn instance_of(&self, n: &NodeId) -> Option<InstanceRef> {
+            if n.as_bytes()[0] != 0x4E {
+                return None;
+            }
+            Some(InstanceRef {
+                id: InstanceId::from_bytes([0x4E; 16]).ok()?,
+                generation: InstanceGeneration::new(2)?,
+            })
+        }
+    }
+    struct Fixed(u64);
+    impl nv_stx_auth::s3cred::Clock for Fixed {
+        fn now_ms(&self) -> Option<u64> {
+            Some(self.0)
+        }
+    }
+
+    let (na, nb) = (ns_scope(1, 2)?, ns_scope(1, 3)?);
+    let manifest = run_bytes(0x4B)?;
+    let record = run_bytes(0x5B)?;
+    let g = generation(0x6B)?;
+    let commit = run_bytes(0xCB)?;
+    let len = 5u64;
+    // the real root leaf page of this 5-byte object (SEAM-04 §3.13), and its digest in the version's root
+    let page = ManifestPageV1 {
+        page_level: 0,
+        root: true,
+        assembly: false,
+        manifest_id: manifest,
+        page_number: 0,
+        logical_start: 0,
+        logical_end: len,
+        object_logical_length: len,
+        tenant_id: *na.tenant.as_bytes(),
+        namespace_id: *na.namespace.as_bytes(),
+        entries: Entries::Leaf(vec![LeafEntry {
+            logical_offset: 0,
+            logical_length: len,
+            record_id: record,
+            record_logical_offset: 0,
+            record_logical_length: len,
+            record_kind: 1,
+        }]),
+        auth_tag: None,
+    };
+    let page_bytes =
+        encode_manifest_page(&page, AuthTagPolicy::Absent).map_err(|e| format!("page: {e:?}"))?;
+    let digest = aws_lc_rs::digest::digest(&aws_lc_rs::digest::SHA256, &page_bytes);
+    let mut v = version(&g, 1, &commit);
+    // a real commit time: ResolveRead answers Last-Modified in milliseconds and refuses a stored commit time below
+    // 1 ms as ERR_INTERNAL (plan M6), which the shared helper's placeholder `committed_at_ns: 1` would hit
+    v.committed_at_ns = 1_762_000_000_123_456_789;
+    v.logical_length = len;
+    v.manifest_root = Some(ManifestRootRef {
+        manifest_id: manifest.to_vec(),
+        page_count: 1,
+        root_digest: digest.as_ref().to_vec(),
+        page_format_version: 1,
+    });
+    let mut h = head(&g, 1, 1, &commit);
+    h.manifest_root = v.manifest_root.clone();
+    let rid = ids(RecordId::from_bytes(record), "record")?;
+    let mid = ids(ManifestId::from_bytes(manifest), "manifest")?;
+    let mut t = auth
+        .begin(a, TxnOptions::publication(a.deadline()))
+        .await
+        .map_err(|e| format!("begin: {:?}", e.code()))?;
+    let staged = t
+        .put(
+            &ObjectVersionKey {
+                bucket,
+                key: key("s11")?,
+                generation: g,
+            },
+            &v,
+        )
+        .and_then(|()| {
+            t.put_if_revision(
+                &ObjectHeadKey {
+                    bucket,
+                    key: key("s11").map_err(|_| md_malformed())?,
+                },
+                &h,
+                None,
+            )
+        })
+        .and_then(|()| {
+            t.put(
+                &VersionReleaseRowKey {
+                    bucket,
+                    key: key("s11").map_err(|_| md_malformed())?,
+                    generation: g,
+                },
+                &VersionReleaseRow {
+                    release_state: 1,
+                    required_receipts: vec![],
+                    binding_set_generation: 1,
+                    changed_at_ns: 1,
+                },
+            )
+        })
+        .and_then(|()| {
+            t.put_if_revision(
+                &ManifestPageKey {
+                    manifest: mid,
+                    page: 0,
+                },
+                &ManifestPageBody::new(page_bytes.clone()).map_err(|_| md_malformed())?,
+                None,
+            )
+        })
+        .and_then(|()| {
+            t.put_if_revision(
+                &RecordDirectoryKey { record: rid },
+                &directory_entry(&rid),
+                None,
+            )
+        });
+    if let Err(e) = staged {
+        let _ = t.rollback().await;
+        return Err(format!("stage: {:?}", e.code()));
+    }
+    step_ok(
+        t.commit(Some(marker(&commit, bucket, "s11", &g))).await,
+        "commit",
+    )?;
+    // every namespace stripe of both namespaces, raw: A at policy generation 4, B at 6. S11 writes B's own stripes, so
+    // B's context check never depends on S9 having run first (S9 writes B's stripe 0 at 6 too, so the two agree in
+    // either order). The generations differ, so a B answer read against A's stripes would fail the context check
+    const A_POLICY: u64 = 4;
+    const B_POLICY: u64 = 6;
+    let md = |e: MdError| format!("key: {:?}", e.code());
+    for (owner, policy_generation) in [(na, A_POLICY), (nb, B_POLICY)] {
+        for stripe in 0..16 {
+            put_owned(
+                raw,
+                &owner,
+                PolicyStripeKey {
+                    scope: StripeScope::Namespace,
+                    stripe,
+                }
+                .encode_in(&owner)
+                .map_err(md)?,
+                &PolicyStripe { policy_generation },
+            )
+            .await?;
+        }
+    }
+    let now = 1_800_000_000_000u64;
+    let cluster = ids(ClusterId::from_bytes([0xC1; 16]), "cluster")?;
+    let ring = Ring(zeroize::Zeroizing::new([0x7C; 32]));
+    let adapter = LbAdapter::new(AdapterPorts {
+        endpoints: S9Endpoints {
+            a: na,
+            b: nb,
+            c: None,
+        },
+        assignments: S9Assigned,
+        store: S9Store(auth),
+        guards: S9StandIns { a: na },
+        opener: (),
+        clock: Fixed(now),
+        ring,
+        holders: Holders,
+        cluster,
+    });
+    let peer = ServiceInstanceRef {
+        node: ids(NodeId::from_bytes([0x4C; 16]), "node")?,
+        role: ServiceRole::Lb,
+    };
+    // one request shape for every call (the same empty guard set), so two answers differ only by what the store holds
+    let request = |e: u8, eg: u64, scope: NamespaceScope, policy: u64, object: &[u8]| {
+        Ok::<_, String>(ResolveRead {
+            ctx: LbVerifiedContext {
+                endpoint: ids(EndpointId::from_bytes([e; 16]), "endpoint")?,
+                endpoint_generation: EndpointGeneration::new(eg).ok_or("endpoint generation")?,
+                scope,
+                principal: ids(PrincipalId::from_bytes([0x0F; 16]), "principal")?,
+                credential: CredentialRef {
+                    id: ids(CredentialId::from_bytes([0x43; 16]), "credential")?,
+                    generation: CredentialGeneration::new(3).ok_or("credential generation")?,
+                },
+                policy_generation: PolicyGeneration::new(policy).ok_or("policy generation")?,
+                guards: PolicyGuardSet::new(vec![]).map_err(|e| format!("guards: {e:?}"))?,
+            },
+            bucket,
+            key: object.to_vec(),
+            version: PublicVersionSelector::Current,
+            range: None,
+            window_pages: 1,
+        })
+    };
+    // PRESERVE: A's endpoint
+    let ra = request(0x45, 7, na, A_POLICY, b"s11")?;
+    let bytes = encode_resolve_read(&ra).map_err(|e| format!("request: {e:?}"))?;
+    let answer = adapter
+        .resolve_read(&peer, &bytes)
+        .await
+        .map_err(|e| format!("A refused: {:?}", e.code()))?;
+    let plan = decode_lb_read_plan(&answer, 1).map_err(|e| format!("answer: {e:?}"))?;
+    if plan.generation != g || plan.logical_length != len || plan.ttl_ms != PLAN_TTL_MS {
+        return Err(format!(
+            "A plan: generation match {}, length {}, ttl {}",
+            plan.generation == g,
+            plan.logical_length,
+            plan.ttl_ms
+        ));
+    }
+    let holders: Vec<_> = plan
+        .pages
+        .first()
+        .map(|p| {
+            p.candidates
+                .iter()
+                .map(|c| c.worker.id.as_bytes()[0])
+                .collect()
+        })
+        .unwrap_or_default();
+    if holders != vec![0x4E] {
+        return Err(format!("A candidates {holders:?}"));
+    }
+    let e = Expect {
+        kind: TokenKind::ReadPlan,
+        authority: AuthorityScope::Cluster(cluster),
+        scope: na,
+        bucket: Some(bucket),
+        scope_generation: 7,
+        now_ms: now,
+    };
+    adapter
+        .sealer()
+        .open(&adapter.ports().ring, &plan.plan.0, &e)
+        .map_err(|e| format!("A token: {:?}", e.code()))?;
+    // B's endpoint, the run's bucket: the refusal of each request (an answer is a failure of S11)
+    let (adapter, peer, request) = (&adapter, &peer, &request);
+    let ask_b = |policy: u64, object: &'static [u8]| async move {
+        let r = request(0x46, 1, nb, policy, object)?;
+        let bytes = encode_resolve_read(&r).map_err(|e| format!("request: {e:?}"))?;
+        match adapter.resolve_read(peer, &bytes).await {
+            Err(e) => Ok::<MdError, String>(e),
+            Ok(_) => Err(format!("B resolved {}", String::from_utf8_lossy(object))),
+        }
+    };
+    // the whole refusal as the LB receives it: code, kind, retry class, effect, every optional field and the static
+    // form (NvStxError has no PartialEq; its Debug renders every model field)
+    let shape = |e: &MdError| (format!("{e:?}"), e.to_string(), e.is_static());
+    // DENY: B's endpoint, same bucket and key, with B's own current context: concealed
+    let foreign = ask_b(B_POLICY, b"s11").await?;
+    if foreign.code() != err::ERR_CONCEALED_NOT_FOUND {
+        return Err(format!("B: {:?}", foreign.code()));
+    }
+    // DENY pair (L5): B asking, in the same shape, for a key that exists nowhere gets exactly the same answer, so A's
+    // object leaves no trace in B's answer
+    let nowhere = ask_b(B_POLICY, b"s11-absent").await?;
+    if shape(&foreign) != shape(&nowhere) {
+        return Err(format!(
+            "B: A's key answers {foreign:?}, a key that exists nowhere {nowhere:?}"
+        ));
+    }
+    // the concealment comes after B's context held against B's own stripes: B's request at A's generation is refused
+    // as a changed policy (OD-MD-32), before the head is read
+    match ask_b(A_POLICY, b"s11").await?.code() {
+        c if c == auz::AUZ_POLICY_CHANGED => Ok(()),
+        c => Err(format!("B at A's policy generation: {c:?}")),
+    }
 }
 
 /// S10 (SEAM-03 0.21, the XO's Q1 (b) ruling C3; bed builds only): the bed seed's write path end to end on real TiKV.
@@ -777,6 +1098,12 @@ async fn s10_bed_seed_lookup_credential(
         opener: RingSecretOpener::new([(1, ring_key.clone())])
             .map_err(|e| format!("ring: {e:?}"))?,
         clock: Fixed(date_start_ms(date).map_err(|e| format!("date: {e:?}"))? + 3_600_000),
+        ring: (),
+        holders: (),
+        cluster: ids(
+            nv_stx_types::id::ClusterId::from_bytes([0xC1; 16]),
+            "cluster",
+        )?,
     });
     let peer = ServiceInstanceRef {
         node: ids(NodeId::from_bytes([0x4C; 16]), "node")?,
@@ -1149,6 +1476,12 @@ async fn s9_read_policy_state(auth: &TikvAuthority, raw: &TransactionClient) -> 
         guards: stand,
         opener: (),
         clock: (),
+        ring: (),
+        holders: (),
+        cluster: ids(
+            nv_stx_types::id::ClusterId::from_bytes([0xC1; 16]),
+            "cluster",
+        )?,
     });
     let peer = ServiceInstanceRef {
         node: ids(NodeId::from_bytes([0x4C; 16]), "node")?,

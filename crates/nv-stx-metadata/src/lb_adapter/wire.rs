@@ -27,8 +27,8 @@ use nv_stx_types::id::{
 use nv_stx_types::profile::TrustClass;
 use nv_stx_types::{
     BucketContext, ByteRange, Cbe, CredentialRef, DomainError, InstanceRef, NamespaceScope,
-    PolicyGuardKey, PolicyGuardSet, ProviderRef, PublicVersionSelector, Selection, VersionKind,
-    VersionSeq,
+    PolicyGuardKey, PolicyGuardSet, ProviderRef, PublicVersionId, PublicVersionSelector, Selection,
+    VersionKind, VersionSeq,
 };
 use prost::Message;
 use zeroize::{Zeroize, Zeroizing};
@@ -39,7 +39,7 @@ use super::{
     BucketPolicyState, CandidateHolder, CredentialAnswer, GuardRead, LayoutTag, LbReadPlan,
     LbVerifiedContext, LookupCredential, NamespaceAuthorityView, PageSummary, PolicyStateAnswer,
     ReadAudit, ReadPlanToken, ReadPolicyState, ResolveRead, ShapeReject, SigningKey,
-    release_state_code, release_state_from_code,
+    USER_METADATA_MAX, UserMetadataEntry, release_state_code, release_state_from_code,
 };
 
 /// `LbReadPlan.etag`: at most 64 bytes (§3.6.11 R3, the stored ETag bound).
@@ -269,8 +269,29 @@ pub mod pb {
         pub layout: Vec<u8>,
     }
 
-    /// `LbReadPlan`.
+    /// `UserMetadataEntry` (SEAM-03 0.22). Customer data: `Debug` shows only the lengths.
     #[derive(Clone, PartialEq, ::prost::Message)]
+    #[prost(skip_debug)]
+    pub struct UserMetadataEntry {
+        #[prost(bytes = "vec", tag = "1")]
+        pub name: Vec<u8>,
+        #[prost(bytes = "vec", tag = "2")]
+        pub value: Vec<u8>,
+    }
+
+    impl core::fmt::Debug for UserMetadataEntry {
+        // SEAM-03 INV-MD-34: user metadata is never rendered; only its lengths
+        fn fmt(&self, f: &mut core::fmt::Formatter<'_>) -> core::fmt::Result {
+            f.debug_struct("UserMetadataEntry")
+                .field("name_len", &self.name.len())
+                .field("value_len", &self.value.len())
+                .finish()
+        }
+    }
+
+    /// `LbReadPlan`. The content type and user metadata are customer data: `Debug` shows only their lengths.
+    #[derive(Clone, PartialEq, ::prost::Message)]
+    #[prost(skip_debug)]
     pub struct LbReadPlan {
         #[prost(bytes = "vec", tag = "1")]
         pub plan: Vec<u8>,
@@ -294,6 +315,29 @@ pub mod pb {
         pub ttl_ms: u32,
         #[prost(uint32, tag = "11")]
         pub confidence: u32,
+        #[prost(bytes = "vec", optional, tag = "12")]
+        pub public_version: Option<Vec<u8>>,
+        #[prost(uint64, tag = "13")]
+        pub last_modified_ms: u64,
+        #[prost(bytes = "vec", tag = "14")]
+        pub content_type: Vec<u8>,
+        #[prost(message, repeated, tag = "15")]
+        pub user_metadata: Vec<UserMetadataEntry>,
+    }
+
+    impl core::fmt::Debug for LbReadPlan {
+        // SEAM-03 INV-MD-34: the content type and the user metadata are never rendered; only their lengths
+        fn fmt(&self, f: &mut core::fmt::Formatter<'_>) -> core::fmt::Result {
+            f.debug_struct("LbReadPlan")
+                .field("plan_len", &self.plan.len())
+                .field("kind", &self.kind)
+                .field("logical_length", &self.logical_length)
+                .field("pages", &self.pages.len())
+                .field("last_modified_ms", &self.last_modified_ms)
+                .field("content_type_len", &self.content_type.len())
+                .field("user_metadata", &self.user_metadata)
+                .finish_non_exhaustive()
+        }
     }
 }
 
@@ -929,6 +973,17 @@ pub fn encode_lb_read_plan(p: &LbReadPlan, window_pages: u16) -> Result<Vec<u8>,
         placement_generation: p.placement_generation,
         ttl_ms: p.ttl_ms,
         confidence: u32::from(p.confidence),
+        public_version: p.public_version.as_ref().map(Cbe::to_cbe_vec),
+        last_modified_ms: p.last_modified_ms.get(),
+        content_type: p.content_type.clone(),
+        user_metadata: p
+            .user_metadata
+            .iter()
+            .map(|e| pb::UserMetadataEntry {
+                name: e.name.clone(),
+                value: e.value.clone(),
+            })
+            .collect(),
     }))
 }
 
@@ -944,6 +999,11 @@ pub fn decode_lb_read_plan(bytes: &[u8], window_pages: u16) -> Result<LbReadPlan
     }
     if w.etag.len() > ETAG_MAX {
         return Err(reject(OP_RESOLVE, "etag above 64 bytes"));
+    }
+    // SEAM-03 INV-MD-34: every name is at least one byte (R3, 0.22), so more than 2,048 entries is outside the shape
+    // before any entry is converted
+    if w.user_metadata.len() > USER_METADATA_MAX {
+        return Err(reject(OP_RESOLVE, "more than 2,048 user-metadata entries"));
     }
     let p = LbReadPlan {
         plan: ReadPlanToken(w.plan),
@@ -965,6 +1025,25 @@ pub fn decode_lb_read_plan(bytes: &[u8], window_pages: u16) -> Result<LbReadPlan
         ttl_ms: w.ttl_ms,
         confidence: u8::try_from(w.confidence)
             .map_err(|_| reject(OP_RESOLVE, "confidence above 100"))?,
+        public_version: w
+            .public_version
+            .as_deref()
+            .map(|b| {
+                cbe::<PublicVersionId>(b, OP_RESOLVE, "public_version is not a PublicVersionId")
+            })
+            .transpose()?,
+        // SEAM-03 INV-MD-38: last-modified is required for both kinds; 0 is refused, never read as "unknown"
+        last_modified_ms: NonZeroU64::new(w.last_modified_ms)
+            .ok_or_else(|| reject(OP_RESOLVE, "last_modified_ms is 0"))?,
+        content_type: w.content_type,
+        user_metadata: w
+            .user_metadata
+            .into_iter()
+            .map(|e| UserMetadataEntry {
+                name: e.name,
+                value: e.value,
+            })
+            .collect(),
     };
     p.check_shape(window_pages)?;
     Ok(p)

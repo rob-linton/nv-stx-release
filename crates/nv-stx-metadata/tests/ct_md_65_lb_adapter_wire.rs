@@ -25,7 +25,7 @@ use nv_stx_metadata::lb_adapter::wire::{
 use nv_stx_metadata::lb_adapter::{
     BucketPolicyState, CandidateHolder, CredentialAnswer, GuardRead, LayoutTag, LbReadPlan,
     LbVerifiedContext, LookupCredential, NamespaceAuthorityView, PageSummary, PolicyStateAnswer,
-    ReadAudit, ReadPlanToken, ReadPolicyState, ResolveRead, SigningKey,
+    ReadAudit, ReadPlanToken, ReadPolicyState, ResolveRead, SigningKey, UserMetadataEntry,
 };
 use nv_stx_types::artifact::ArtifactDigest;
 use nv_stx_types::generation::{
@@ -42,7 +42,7 @@ use nv_stx_types::profile::TrustClass;
 use nv_stx_types::version::VersionToken;
 use nv_stx_types::{
     BucketContext, BucketEncryptionSummary, ByteRange, CredentialRef, EncryptionSummary,
-    InstanceRef, NamespaceScope, PolicyGuardKey, PolicyGuardSet, ProviderRef,
+    InstanceRef, NamespaceScope, PolicyGuardKey, PolicyGuardSet, ProviderRef, PublicVersionId,
     PublicVersionSelector, ReprTag, Selection, VersionKind, VersionSeq,
 };
 use std::collections::BTreeMap;
@@ -315,7 +315,12 @@ fn lb_read_plan(delete_marker: bool) -> LbReadPlan {
         layout: LayoutTag::new(vec![1]).unwrap(),
     };
     LbReadPlan {
-        plan: plan_token(),
+        // 0.22 (D-open-1): a delete marker carries no token
+        plan: if delete_marker {
+            ReadPlanToken(vec![])
+        } else {
+            plan_token()
+        },
         generation: InternalGenerationId::from_bytes(b16(0x47)).unwrap(),
         version_seq: VersionSeq::new(3).unwrap(),
         kind: if delete_marker {
@@ -334,6 +339,33 @@ fn lb_read_plan(delete_marker: bool) -> LbReadPlan {
         placement_generation: 6,
         ttl_ms: 30_000,
         confidence: if delete_marker { 100 } else { 90 },
+        // 0.22 fields 12-15: the object has a Versioned versionId, a content type and two entries; the delete marker
+        // has the null version (absent) and neither
+        public_version: (!delete_marker).then(|| {
+            PublicVersionId::Versioned(VersionToken::of(
+                InternalGenerationId::from_bytes(b16(0x47)).unwrap(),
+            ))
+        }),
+        last_modified_ms: NonZeroU64::new(1_793_664_000_123).unwrap(),
+        content_type: if delete_marker {
+            vec![]
+        } else {
+            b"image/jpeg".to_vec()
+        },
+        user_metadata: if delete_marker {
+            vec![]
+        } else {
+            vec![
+                UserMetadataEntry {
+                    name: b"color".to_vec(),
+                    value: b"blue".to_vec(),
+                },
+                UserMetadataEntry {
+                    name: b"owner".to_vec(),
+                    value: b"cat".to_vec(),
+                },
+            ]
+        },
     }
 }
 
@@ -487,8 +519,9 @@ fn ct_md_65_lb_adapter_wire_golden() {
     let all = cases();
     let (ok, bad): (Vec<_>, Vec<_>) = all.iter().partition(|c| c.ok);
     // 0.16 adds five D13 rejects (pa-policy-*, pa-bucket-without-policy); 0.25 adds seven ok cases (three requests,
-    // four answers) and 25 view rejects (pa-view-*)
-    assert_eq!((ok.len(), bad.len()), (21, 84), "case set changed");
+    // four answers) and 25 view rejects (pa-view-*); 0.22 adds nine LbReadPlan rejects (the delete-marker field set,
+    // fields 12-15)
+    assert_eq!((ok.len(), bad.len()), (21, 93), "case set changed");
     // non-vacuity (0.25): every view reject is present by name, and the wire decoder refuses each
     let view_rejects = bad
         .iter()
@@ -577,6 +610,61 @@ fn writers_refuse_what_readers_refuse() {
     let mut plan = lb_read_plan(false);
     plan.etag = vec![0; 65];
     assert!(encode_lb_read_plan(&plan, 4).is_err());
+    // 0.22: the delete-marker field set, the token rule and fields 12-15, one rule each
+    let refused = |edit: fn(&mut LbReadPlan), dm: bool| {
+        let mut p = lb_read_plan(dm);
+        edit(&mut p);
+        assert!(encode_lb_read_plan(&p, 4).is_err(), "{p:?}");
+    };
+    refused(|p| p.plan = ReadPlanToken(vec![]), false);
+    refused(|p| p.plan = plan_token(), true);
+    refused(|p| p.content_type = b"text/plain".to_vec(), true);
+    refused(
+        |p| {
+            p.user_metadata = vec![UserMetadataEntry {
+                name: b"a".to_vec(),
+                value: vec![],
+            }]
+        },
+        true,
+    );
+    refused(|p| p.etag = vec![1], true);
+    refused(|p| p.logical_length = 1, true);
+    refused(|p| p.public_version = Some(PublicVersionId::Null), false);
+    refused(|p| p.public_version = Some(PublicVersionId::Null), true);
+    refused(|p| p.content_type = vec![b't'; 1025], false);
+    refused(
+        |p| {
+            p.user_metadata.push(UserMetadataEntry {
+                name: vec![],
+                value: b"v".to_vec(),
+            })
+        },
+        false,
+    );
+    refused(
+        |p| {
+            p.user_metadata = vec![UserMetadataEntry {
+                name: vec![b'k'; 16],
+                value: vec![b'v'; 2033],
+            }]
+        },
+        false,
+    );
+    // PRESERVE at the bounds: 1,024 bytes of content type and exactly 2,048 bytes of metadata, and a delete marker
+    // with a Versioned versionId
+    let mut p = lb_read_plan(false);
+    p.content_type = vec![b't'; 1024];
+    p.user_metadata = vec![UserMetadataEntry {
+        name: vec![b'k'; 16],
+        value: vec![b'v'; 2032],
+    }];
+    let bytes = encode_lb_read_plan(&p, 4).unwrap();
+    assert_eq!(decode_lb_read_plan(&bytes, 4).unwrap(), p);
+    let mut dm = lb_read_plan(true);
+    dm.public_version = lb_read_plan(false).public_version;
+    let bytes = encode_lb_read_plan(&dm, 4).unwrap();
+    assert_eq!(decode_lb_read_plan(&bytes, 4).unwrap(), dm);
     // an answer that does not answer its request is never encoded
     let mut ans = policy_answer(None);
     ans.guards.pop();
@@ -604,6 +692,32 @@ fn writers_refuse_what_readers_refuse() {
     encode_resolve_read(&resolve_read(false)).unwrap();
     encode_lb_read_plan(&lb_read_plan(false), 4).unwrap();
     encode_credential_answer(&credential_answer(true)).unwrap();
+}
+
+#[test]
+fn the_content_type_and_user_metadata_are_never_rendered() {
+    // SEAM-03 INV-MD-34: the decoded plan and its wire mirror show lengths only (0.22)
+    let c = cases()
+        .into_iter()
+        .find(|c| c.name == "lb-read-plan")
+        .unwrap();
+    let v = decode_lb_read_plan(&c.bytes, 4).unwrap();
+    let w = <nv_stx_metadata::lb_adapter::wire::pb::LbReadPlan as prost::Message>::decode(
+        c.bytes.as_slice(),
+    )
+    .unwrap();
+    for shown in [format!("{v:?}"), format!("{w:?}")] {
+        for secret in ["image/jpeg", "color", "blue", "owner", "cat"] {
+            assert!(!shown.contains(secret), "{secret} rendered: {shown}");
+        }
+        // the positive control: the lengths are there
+        assert!(
+            shown.contains("content_type_len: 10") && shown.contains("name_len: 5"),
+            "{shown}"
+        );
+        // and the bytes as numbers are not ("blue" is 98, 108, 117, 101)
+        assert!(!shown.contains("98, 108, 117, 101"), "{shown}");
+    }
 }
 
 #[test]

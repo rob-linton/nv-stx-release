@@ -1,5 +1,6 @@
 #!/usr/bin/env python3
-"""Independent reference for SEAM-03 §3.16 "Wire form v1" (0.14): `schemas/rpc/md-lb-adapter.v1.proto`.
+"""Independent reference for SEAM-03 §3.16 "Wire form v1" (0.14; `LbReadPlan` fields 12-15 and the delete-marker
+field set in 0.22): `schemas/rpc/md-lb-adapter.v1.proto`.
 
 Lays the protobuf wire bytes by hand (varints, length-delimited fields, proto3 defaults omitted, `optional` and
 message fields written when present, fields in tag order), and the SEAM-02 DM-CBE bytes of the DM-typed fields from
@@ -267,11 +268,45 @@ def page(cands=None, layout=b"\x01", page_no=0, start=0, length=5):
 PLAN_TOKEN = bytes([0x01, 0x08]) + bytes(range(64))  # opaque to the codec: test filler, never opened here
 
 
-def lb_read_plan(pages=None, kind=1, release=1, seq=3, conf=90, etag=b"\x9a" * 16, length=5, gen=GEN):
+def public_version_versioned(g=GEN):
+    """PublicVersionId (SEAM-02 §3.4 DM-CBE): variant u16 0x0002 Versioned, then the 16-byte token (the generation)."""
+    return u16(0x0002) + g
+
+
+def public_version_null():
+    """PublicVersionId variant u16 0x0001 Null: valid DM-CBE, but refused here (0.22: absent is the one spelling)."""
+    return u16(0x0001)
+
+
+LAST_MODIFIED = 1_793_664_000_123  # 2026-11-02T00:00:00.123Z in ms
+CTYPE = b"image/jpeg"
+USER_META = [(b"color", b"blue"), (b"owner", b"cat")]
+
+
+def meta_entry(name, value):
+    """UserMetadataEntry (0.22): name 1, value 2, each omitted when empty (proto3)."""
+    return f_bytes(1, name) + f_bytes(2, value)
+
+
+def lb_read_plan(pages=None, kind=1, release=1, seq=3, conf=90, etag=b"\x9a" * 16, length=5, gen=GEN,
+                 plan=PLAN_TOKEN, pubver=AUTO, lastmod=LAST_MODIFIED, ctype=CTYPE, meta=None):
+    """`pubver` AUTO: Versioned(GEN); None: field 12 absent (the null version); bytes: those DM-CBE bytes.
+    `meta` None: USER_META; a list of (name, value): those entries (SEAM-03 0.22 fields 12-15)."""
     pages = [page()] if pages is None else pages
-    return (f_bytes(1, PLAN_TOKEN) + f_bytes(2, gen) + f_varint(3, seq) + f_varint(4, kind) + f_varint(5, length)
+    pubver = public_version_versioned() if pubver is AUTO else pubver
+    meta = USER_META if meta is None else meta
+    return (f_bytes(1, plan) + f_bytes(2, gen) + f_varint(3, seq) + f_varint(4, kind) + f_varint(5, length)
             + f_bytes(6, etag) + f_varint(7, release) + f_repeated(8, pages) + f_varint(9, 6) + f_varint(10, 30_000)
-            + f_varint(11, conf))
+            + f_varint(11, conf) + (b"" if pubver is None else f_present(12, pubver)) + f_varint(13, lastmod)
+            + f_bytes(14, ctype) + f_repeated(15, [meta_entry(n, v) for n, v in meta]))
+
+
+def lb_read_plan_dm(**kw):
+    """A delete marker (0.22, D-open-1/M13): no token, no pages, no length, no etag, no content type, no user metadata;
+    the null version (field 12 absent) and a last-modified time."""
+    args = dict(pages=[], kind=2, length=0, etag=b"", conf=100, plan=b"", pubver=None, ctype=b"", meta=[])
+    args.update(kw)
+    return lb_read_plan(**args)
 
 
 # --- cases ----------------------------------------------------------------------------------------------------------
@@ -294,8 +329,8 @@ def cases():
         ("policy-state-answer-namespace-owner", PA, "read-policy-state", "a concealed bucket: namespace owner only (0.18)", policy_state_answer(ns_owner=NAMESPACE_OWNER)),
         ("resolve-read", RR, "-", "current version, whole object", resolve_read()),
         ("resolve-read-id-range", RR, "-", "a version id and a range, 16 pages", resolve_read(version=sel_id(), rng=byte_range(0, 100), window=16)),
-        ("lb-read-plan", PL, "4", "one inline page, one holder", lb_read_plan()),
-        ("lb-read-plan-delete-marker", PL, "4", "a delete marker: no pages", lb_read_plan(pages=[], kind=2, length=0, etag=b"", conf=100)),
+        ("lb-read-plan", PL, "4", "one inline page, one holder; a Versioned versionId, last-modified, content type and two metadata entries (0.22)", lb_read_plan()),
+        ("lb-read-plan-delete-marker", PL, "4", "a delete marker: no token, no pages, no content type or metadata, the null version (0.22)", lb_read_plan_dm()),
         # SEAM-03 0.25: the namespace authority view (field 6) and its generation agreement with any NsPolicy stripe
         ("read-policy-state-stripe-0", RP, "-", "NsPolicy stripe 0 only (0.25)", read_policy_state(keys=[gk_ns(0)], bucket=None)),
         ("read-policy-state-stripe-5", RP, "-", "NsPolicy stripe 5 only (0.25)", read_policy_state(keys=[gk_ns(5)], bucket=None)),
@@ -391,6 +426,16 @@ def cases():
         ("pa-view-stripe-0-mismatch", PA, "read-policy-state-stripe-0", "stripe 0 at 11, view policy generation 12 (0.25)", policy_state_answer(guards=[(gk_ns(0), 1, 11)], view=ns_authority(pg=12))),
         ("pa-view-stripe-5-mismatch", PA, "read-policy-state-stripe-5", "stripe 5 at 11, view policy generation 12 (0.25)", policy_state_answer(guards=[(gk_ns(5), 1, 11)], view=ns_authority(pg=12))),
         ("pa-view-stripe-newer", PA, "read-policy-state", "stripe 3 at 11 newer than the view's 10: never 'the newer wins' (0.25)", policy_state_answer(view=ns_authority(pg=10))),
+        # SEAM-03 0.22: LbReadPlan fields 12-15 and the plan-token presence rule
+        ("pl-object-empty-plan", PL, "4", "an object without a plan token (0.22)", lb_read_plan(plan=b"")),
+        ("pl-delete-marker-with-plan", PL, "4", "a delete marker with a plan token (0.22)", lb_read_plan_dm(plan=PLAN_TOKEN)),
+        ("pl-delete-marker-with-content-type", PL, "4", "a delete marker with a content type (0.22)", lb_read_plan_dm(ctype=CTYPE)),
+        ("pl-delete-marker-with-metadata", PL, "4", "a delete marker with user metadata (0.22)", lb_read_plan_dm(meta=USER_META[:1])),
+        ("pl-user-metadata-empty-name", PL, "4", "a user-metadata entry with an empty name (R3, 0.22)", lb_read_plan(meta=[(b"color", b"blue"), (b"", b"v")])),
+        ("pl-user-metadata-2049", PL, "4", "user metadata of 2,049 bytes, names plus values (R3)", lb_read_plan(meta=[(b"k" * 16, b"v" * 2033)])),
+        ("pl-content-type-1025", PL, "4", "content type above 1,024 bytes (R3)", lb_read_plan(ctype=b"t" * 1025)),
+        ("pl-public-version-explicit-null", PL, "4", "public_version an explicit DM-CBE Null (0.22: absent is the one spelling)", lb_read_plan(pubver=public_version_null())),
+        ("pl-last-modified-zero", PL, "4", "last_modified_ms 0 (omitted)", lb_read_plan(lastmod=0)),
     ]
     return [(n, op, ctx, "ok", why, b) for n, op, ctx, why, b in ok] + \
            [(n, op, ctx, "reject", why, b) for n, op, ctx, why, b in bad]

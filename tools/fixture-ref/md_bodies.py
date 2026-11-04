@@ -1,5 +1,6 @@
 #!/usr/bin/env python3
-"""Independent reference for SEAM-03 §3.6.11 (0.9; R5 rewritten in 0.20): the six publication body schemas v1.
+"""Independent reference for SEAM-03 §3.6.11 (0.9; R5 rewritten in 0.20; R3 non-empty user-metadata names in 0.22):
+the six publication body schemas v1.
 
 Lays the protobuf wire bytes by hand (varint, zig-zag-free int64 as two's-complement varint, length-delimited fields,
 proto3 defaults omitted, fields in tag order). It imports no protobuf library and never calls the Rust codec, so a
@@ -265,6 +266,9 @@ BAD = {
     "version-user-metadata-2049": ("ObjectVersion",
                                    version(d(VER_OBJECT, user=[(bytes([0x6B] * 16), bytes([0x76] * 2033))])),
                                    "R3 user metadata above 2 KiB"),
+    "version-user-metadata-empty-name": ("ObjectVersion",
+                                         version(d(VER_OBJECT, user=[(b"color", b"blue"), (b"", b"v")])),
+                                         "R3 (0.22) a user-metadata name is 1..=2,048 bytes; an empty name"),
     "version-content-type-1025": ("ObjectVersion", version(d(VER_OBJECT, ctype=bytes([0x74] * 1025))), "R3"),
     "version-public-version-3": ("ObjectVersion", version(d(VER_OBJECT, public=3)), "R2 unknown code"),
     "version-kind-unspecified": ("ObjectVersion", version(drop(VER_OBJECT, "kind")), "R2 kind 0"),

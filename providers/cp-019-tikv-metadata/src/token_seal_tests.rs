@@ -593,3 +593,98 @@ fn a_read_plan_token_is_always_bucket_bound() {
             .is_ok()
     );
 }
+
+/// Lane nv-stx's A1 on #565: the count map stays bounded. Past `PRUNE_AT` entries, a new derived key drops the counts
+/// of keys that can no longer seal (out of the ring, or Retired), and keeps every key that still can.
+#[test]
+fn a1_the_count_map_drops_keys_that_can_no_longer_seal_and_keeps_live_ones() {
+    let sc = |i: usize| {
+        let mut b = [1u8; 16];
+        b[..8].copy_from_slice(&(i as u64).to_be_bytes());
+        NamespaceScope {
+            tenant: TenantId::from_bytes([0x11; 16]).unwrap(),
+            namespace: NamespaceId::from_bytes(b).unwrap(),
+        }
+    };
+    let s = TokenSealer::new();
+    let r1 = Ring(vec![(1, RingKeyState::Active, u64::MAX, key1())], Some(1));
+    for i in 0..PRUNE_AT {
+        s.seal(&r1, &header(TokenKind::ListContinuation, sc(i)), b"p", NOW)
+            .unwrap();
+    }
+    assert_eq!(s.counted_keys(), PRUNE_AT);
+    // PRESERVE: after a rotation key 1 is VerifyOnly, still in the ring, so its counts survive the prune
+    let r2 = Ring(
+        vec![
+            (1, RingKeyState::VerifyOnly, u64::MAX, key1()),
+            (2, RingKeyState::Active, u64::MAX, key2()),
+        ],
+        Some(2),
+    );
+    s.seal(&r2, &header(TokenKind::ListContinuation, sc(0)), b"p", NOW)
+        .unwrap();
+    assert_eq!(s.counted_keys(), PRUNE_AT + 1);
+    // DENY: once key 1 has left the ring, the next new derived key prunes its counts
+    let r3 = Ring(vec![(2, RingKeyState::Active, u64::MAX, key2())], Some(2));
+    s.seal(&r3, &header(TokenKind::ListContinuation, sc(1)), b"p", NOW)
+        .unwrap();
+    assert_eq!(s.counted_keys(), 2, "only key 2's two derived keys remain");
+    // a seal under an already-counted key never prunes (the GET path's common case costs no scan)
+    s.seal(&r3, &header(TokenKind::ListContinuation, sc(1)), b"p", NOW)
+        .unwrap();
+    assert_eq!(s.counted_keys(), 2);
+}
+
+/// The prune's other condition: a key still listed in the ring but `Retired` can no longer seal (or open), so its
+/// counts go like those of a key that left the ring; a `VerifyOnly` key's counts stay.
+#[test]
+fn a1_a_retired_key_still_in_the_ring_is_pruned() {
+    let sc = |i: usize| {
+        let mut b = [1u8; 16];
+        b[..8].copy_from_slice(&(i as u64).to_be_bytes());
+        NamespaceScope {
+            tenant: TenantId::from_bytes([0x11; 16]).unwrap(),
+            namespace: NamespaceId::from_bytes(b).unwrap(),
+        }
+    };
+    let s = TokenSealer::new();
+    let r1 = Ring(vec![(1, RingKeyState::Active, u64::MAX, key1())], Some(1));
+    for i in 0..PRUNE_AT {
+        s.seal(&r1, &header(TokenKind::ListContinuation, sc(i)), b"p", NOW)
+            .unwrap();
+    }
+    assert_eq!(s.counted_keys(), PRUNE_AT);
+    // PRESERVE pair: key 1 VerifyOnly beside an Active key 2, so a new derived key keeps key 1's counts
+    let verify_only = Ring(
+        vec![
+            (1, RingKeyState::VerifyOnly, u64::MAX, key1()),
+            (2, RingKeyState::Active, u64::MAX, key2()),
+        ],
+        Some(2),
+    );
+    s.seal(
+        &verify_only,
+        &header(TokenKind::ListContinuation, sc(0)),
+        b"p",
+        NOW,
+    )
+    .unwrap();
+    assert_eq!(s.counted_keys(), PRUNE_AT + 1);
+    // DENY: key 1 is still in the ring but Retired; the next new derived key drops its counts
+    let retired = Ring(
+        vec![
+            (1, RingKeyState::Retired, u64::MAX, key1()),
+            (2, RingKeyState::Active, u64::MAX, key2()),
+        ],
+        Some(2),
+    );
+    assert!(retired.key(1).is_some(), "key 1 is still listed");
+    s.seal(
+        &retired,
+        &header(TokenKind::ListContinuation, sc(1)),
+        b"p",
+        NOW,
+    )
+    .unwrap();
+    assert_eq!(s.counted_keys(), 2, "only key 2's two derived keys remain");
+}
