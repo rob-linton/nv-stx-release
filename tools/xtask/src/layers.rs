@@ -6295,7 +6295,7 @@ mod tests {
             "use nv_stx_kernel::ids::{self as k};",
             "renames nv-stx-kernel::ids",
         );
-        // SEAM-01 0.62 (/check-gaps on 13291be7): past an inner group
+        // 0.62, /check-gaps on 13291be7: past an inner group
         deny(
             "nv-stx-lb",
             "use nv_stx_kernel::ids::{{}, self as k};",
