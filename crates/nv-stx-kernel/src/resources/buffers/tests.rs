@@ -128,7 +128,10 @@ fn reuse_isolation_b_never_sees_a_and_reads_back_its_own_bytes() {
     assert_eq!(b.view(), b"namespace-B");
     assert_eq!(b.buf().len(), 11);
     // the whole window holds no byte of A's (B wrote fewer bytes than A did)
-    assert!(!b.window().contains(&0xA5), "an A byte survived the clear");
+    assert!(
+        !b.core.window().contains(&0xA5),
+        "an A byte survived the clear"
+    );
 }
 
 /// Test 2. INV-TR-31. DENY: a stale (replayed) and a skipped ownership generation are refused with the slot unchanged
@@ -301,7 +304,7 @@ fn construction_bounds_and_aligned_windows() {
     let mut held = Vec::new();
     for r in 1..=4 {
         let l = p.grant(&ctx(1, r), exec()).unwrap();
-        let w = l.window();
+        let w = l.core.window();
         assert_eq!(w.len(), 4096);
         assert_eq!(
             w.as_ptr() as usize % 4096,
@@ -407,4 +410,136 @@ fn a_release_after_a_poisoning_panic_still_clears_and_frees_the_slot() {
     l.release();
     assert_eq!(p.available(), 1);
     assert!(free_window(&p, i).iter().all(|b| *b == 0));
+}
+
+// ---- SEAM-09 0.12: the sealed record verifier on a kernel lease (CT-TR-56, CT-TR-57) ----
+
+fn record(n: usize) -> Vec<u8> {
+    (0..n).map(|i| (i * 13 + 1) as u8).collect()
+}
+
+fn facts(stored_length: u64) -> RecordFacts {
+    RecordFacts {
+        record_id: [7; 16],
+        security_domain: [8; 16],
+        stored_length,
+        repr: RecordRepr::NONE,
+    }
+}
+
+fn whole(bytes: &[u8]) -> RecordCheck<'static> {
+    RecordCheck {
+        directory: facts(bytes.len() as u64),
+        // the product CRC-32C (the transport's test checks it against an independent implementation)
+        payload_crc32c: nv_stx_transport::local_ipc::channel::WindowCrc::crc32c(
+            &nv_stx_transport::local_ipc::channel::Crc32c,
+            bytes,
+        ),
+        range: CheckRange::Whole,
+    }
+}
+
+/// CT-TR-56, INV-TR-45. PRESERVE: a lease holding a record whose CRC matches becomes a `VerifiedLease` over the same
+/// slot, with the same scope and bytes. DENY: one flipped byte comes back as the unchanged `HostLease` with the CRC
+/// refusal, and dropping it zeroes and frees the slot (rule (d)).
+#[test]
+fn ct_tr_56_a_lease_verifies_only_its_own_matching_bytes() {
+    let p = pool(1, 8192);
+    let rec = record(5000);
+    let check = whole(&rec);
+    let mut l = p.grant(&ctx(1, 1), exec()).unwrap();
+    l.write(&rec).unwrap();
+    let scope = *l.buf().scope();
+    let v = l.into_verified(&facts(5000), &check).unwrap();
+    assert_eq!(v.view(), &rec[..]);
+    assert_eq!(*v.buf().scope(), scope);
+    let i = v.index();
+    drop(v);
+    assert_eq!(p.available(), 1);
+    assert!(free_window(&p, i).iter().all(|b| *b == 0));
+
+    let mut bad = rec.clone();
+    bad[2500] ^= 0x10;
+    let mut l = p.grant(&ctx(2, 2), exec()).unwrap();
+    l.write(&bad).unwrap();
+    let (back, e) = l.into_verified(&facts(5000), &check).err().unwrap();
+    assert!(matches!(e, VerifyError::Crc { block: None, .. }), "{e:?}");
+    assert_eq!(back.view(), &bad[..], "the refused lease is unchanged");
+    assert_eq!(p.available(), 0, "a refused lease still holds its slot");
+    back.release();
+    assert_eq!(p.available(), 1);
+    assert!(free_window(&p, i).iter().all(|b| *b == 0));
+}
+
+/// CT-TR-57, INV-TR-46 and INV-TR-13. A narrowed `VerifiedLease` shows exactly its range and keeps the slot leased,
+/// unzeroed, for as long as it is held: no other request can be granted that slot. Once it is dropped the slot is
+/// zeroed and granted again. A range outside the lease is refused with the lease unchanged.
+#[test]
+fn ct_tr_57_a_narrowed_lease_holds_its_slot_until_dropped() {
+    let p = pool(1, 8192);
+    let rec = record(6000);
+    let mut l = p.grant(&ctx(1, 1), exec()).unwrap();
+    l.write(&rec).unwrap();
+    let v = l.into_verified(&facts(6000), &whole(&rec)).unwrap();
+    let (v, e) = v.narrow(5000, 1001).err().unwrap();
+    assert!(matches!(e, NarrowError::OutOfRange { .. }), "{e:?}");
+    assert_eq!(
+        v.view(),
+        &rec[..],
+        "a refused narrow leaves the lease as it was"
+    );
+    let n = v.narrow(1000, 2000).unwrap();
+    assert_eq!(n.view(), &rec[1000..3000]);
+    let n = n.narrow(500, 10).unwrap();
+    assert_eq!(n.view(), &rec[1500..1510]);
+    // held: the slot is not free, so no other request (here another namespace) can get it
+    assert_eq!(p.available(), 0);
+    assert!(matches!(
+        p.grant(&ctx(2, 2), exec()).err(),
+        Some(TransportError::Backpressure)
+    ));
+    assert_eq!(n.view(), &rec[1500..1510], "bytes intact while held");
+    let i = n.index();
+    drop(n);
+    assert_eq!(p.available(), 1);
+    assert!(free_window(&p, i).iter().all(|b| *b == 0));
+    assert!(p.grant(&ctx(2, 2), exec()).is_ok());
+}
+
+/// CT-TR-56: the read side's steady state (grant, fill, verify, narrow, release) allocates nothing per window.
+#[test]
+fn ct_tr_56_verify_and_narrow_allocate_nothing() {
+    let p = pool(2, 8192);
+    let c = ctx(1, 1);
+    let rec = record(4096);
+    let check = whole(&rec);
+    let h = facts(4096);
+    // warm one cycle outside the count
+    let mut w = p.grant(&c, exec()).unwrap();
+    w.write(&rec).unwrap();
+    drop(w.into_verified(&h, &check).unwrap());
+    let (r, s) = count(|| {
+        for _ in 0..16 {
+            let mut l = p.grant(&c, exec())?;
+            l.write(&rec)?;
+            let v = l
+                .into_verified(&h, &check)
+                .map_err(|_| TransportError::DescriptorInvalid)?;
+            let n = v
+                .narrow(100, 200)
+                .map_err(|_| TransportError::DescriptorInvalid)?;
+            assert_eq!(n.view().len(), 200);
+        }
+        Ok::<(), TransportError>(())
+    });
+    r.unwrap();
+    assert_eq!(
+        (s.allocs, s.reallocs),
+        (0, 0),
+        "verify path allocated: {s:?}"
+    );
+    // positive control: the counter sees an allocation
+    let (v, s) = count(|| vec![0u8; 64]);
+    assert!(s.allocs >= 1, "harness: {s:?}");
+    drop(v);
 }
