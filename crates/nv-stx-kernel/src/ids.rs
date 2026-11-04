@@ -1,21 +1,142 @@
-//! Kernel ID minting (SEAM-02 §3.2, 0.20; WP-D0-13 S2b-2 prep B2).
+//! Kernel ID minting (SEAM-02 §3.2, 0.29; SEAM-01 0.53 §3.5, the kernel ID-minting split).
 //!
 //! The kernel holds the all-kinds `mint-ids` grant (SEAM-01 `layers.toml [mint]`), and every crate without one gets
 //! its IDs from the kernel (OD-DM-17 (c), INV-DM-32). [`mint`] issues an ID of a kind whose SEAM-02 §3.2 "Issued by"
 //! cell names the kernel, and only of such a kind: [`KernelIssued`] is sealed and implemented for exactly that list,
 //! and a test parses the §3.2 table and requires equality. A kind with another issuer (`NodeId`, `PrincipalId`,
-//! `ConsoleId`, `AdmissionId`, …) cannot be minted here: `mint` is bounded by `KernelIssued`, whose supertrait
-//! `Sealed` lives in a private module, so no other crate can add an impl.
+//! `ConsoleId`, `AdmissionId`, …) cannot be minted here.
+//!
+//! **The split (SEAM-01 0.53).** This module is always compiled, so every kernel-linked service can draw the kinds
+//! its §3.2 cell gives it, and only those. [`mint`] takes an issuer marker `I` and a kind `K: IssuedBy<I>`:
+//! - [`Lb`], [`Agent`] and [`Kms`] are always compiled, each with exactly the kernel-issued single-kind §3.2 rows
+//!   whose cell names that service or says "kernel-linked services" ([`ISSUED_BY`]; a test parses §3.2);
+//! - `Storage` admits every [`KernelIssued`] kind and exists only under the kernel feature `object`, so a lone lb,
+//!   agent or kms build (`xtask dist` builds one `-p` at a time, SEAM-01 INV-WS-09) cannot name it.
+//!
+//! Every marker and every `IssuedBy` impl is sealed. The type ties a kind to an issuer, not an issuer to the package
+//! naming it, and Cargo unifies `object` into workspace builds, so SEAM-01 `check-layers` ties the two: a package
+//! outside the kernel may spell only `ids::mint::<its own marker, a kind in its [mint.kernel-kinds] row>`.
 //!
 //! The randomness is the caller's [`IdEntropy`]. In production it is the OS CSPRNG (`aws_lc_rs::rand::SystemRandom`),
-//! implemented today in nv-stx-storage, so the kernel gains no crypto edge. A deterministic source exists only in
+//! implemented in each drawing service, so the kernel gains no crypto edge. A deterministic source exists only in
 //! tests. An entropy error is returned, never replaced, and a source that keeps returning zeros ends in `InvalidId`
 //! (SEAM-02 INV-DM-24, in `TypedId::generate`).
 //!
-//! The nv-stx-lb kernel also mints when it authorizes: the `ScopedCapabilityId` (SEAM-02 0.23) and, for a PUT, the
-//! `InternalGenerationId` (SEAM-02 0.28; SEAM-14 0.16 INV-AUZ-64). It cannot yet: this module compiles only under
-//! feature `object`, which nv-stx-lb does not enable, and the lb has no `IdEntropy`. The later SEAM-01 kernel-feature
-//! split adds both.
+//! The nv-stx-lb kernel mints when it authorizes: the `ScopedCapabilityId` (SEAM-02 0.23) and, for a PUT, the
+//! `InternalGenerationId` (SEAM-02 0.28; SEAM-14 0.16 INV-AUZ-64), as `ids::mint::<Lb, …>` with the lb's own
+//! `IdEntropy`.
+//!
+//! # CT-WS-65: the lb is refused a kind outside its set, by the type
+//!
+//! `CommitId` (0x0006) is the storage kernel's; the lb marker does not admit it:
+//!
+//! ```compile_fail,E0277
+//! use nv_stx_kernel::ids::{self, Lb};
+//! use nv_stx_types::DomainError;
+//! use nv_stx_types::id::{CommitKind, IdEntropy};
+//! struct E;
+//! impl IdEntropy for E {
+//!     fn fill(&mut self, o: &mut [u8; 16]) -> Result<(), DomainError> { *o = [7; 16]; Ok(()) }
+//! }
+//! let _ = ids::mint::<Lb, CommitKind>(&mut E);
+//! ```
+//!
+//! The twin that differs only in the kind compiles: the lb draws a `ScopedCapabilityId` (0x00D6, SEAM-14 §3.15):
+//!
+//! ```
+//! use nv_stx_kernel::ids::{self, Lb};
+//! use nv_stx_types::DomainError;
+//! use nv_stx_types::id::{IdEntropy, ScopedCapabilityKind};
+//! struct E;
+//! impl IdEntropy for E {
+//!     fn fill(&mut self, o: &mut [u8; 16]) -> Result<(), DomainError> { *o = [7; 16]; Ok(()) }
+//! }
+//! let _ = ids::mint::<Lb, ScopedCapabilityKind>(&mut E);
+//! ```
+//!
+//! The agent marker does not admit the lb's 0x00D6:
+//!
+//! ```compile_fail,E0277
+//! use nv_stx_kernel::ids::{self, Agent};
+//! use nv_stx_types::DomainError;
+//! use nv_stx_types::id::{IdEntropy, ScopedCapabilityKind};
+//! struct E;
+//! impl IdEntropy for E {
+//!     fn fill(&mut self, o: &mut [u8; 16]) -> Result<(), DomainError> { *o = [7; 16]; Ok(()) }
+//! }
+//! let _ = ids::mint::<Agent, ScopedCapabilityKind>(&mut E);
+//! ```
+//!
+//! Its twin, the agent's `RequestId` (0x0016), compiles:
+//!
+//! ```
+//! use nv_stx_kernel::ids::{self, Agent};
+//! use nv_stx_types::DomainError;
+//! use nv_stx_types::id::{IdEntropy, RequestKind};
+//! struct E;
+//! impl IdEntropy for E {
+//!     fn fill(&mut self, o: &mut [u8; 16]) -> Result<(), DomainError> { *o = [7; 16]; Ok(()) }
+//! }
+//! let _ = ids::mint::<Agent, RequestKind>(&mut E);
+//! ```
+//!
+//! No other crate can widen an issuer's set, because the trait is sealed:
+//!
+//! ```compile_fail,E0277
+//! use nv_stx_kernel::ids::{IssuedBy, Lb};
+//! struct X;
+//! impl IssuedBy<Lb> for X {}
+//! ```
+//!
+//! # CT-WS-65: a PUT's generation (0x0004) is the lb's, never the agent's or the kms's (SEAM-02 0.28, X7)
+//!
+//! The lb kernel draws a PUT's `InternalGenerationId` when it authorizes the PUT:
+//!
+//! ```
+//! use nv_stx_kernel::ids::{self, Lb};
+//! use nv_stx_types::DomainError;
+//! use nv_stx_types::id::{IdEntropy, InternalGenerationKind};
+//! struct E;
+//! impl IdEntropy for E {
+//!     fn fill(&mut self, o: &mut [u8; 16]) -> Result<(), DomainError> { *o = [7; 16]; Ok(()) }
+//! }
+//! let _ = ids::mint::<Lb, InternalGenerationKind>(&mut E);
+//! ```
+//!
+//! The agent marker does not admit it:
+//!
+//! ```compile_fail,E0277
+//! use nv_stx_kernel::ids::{self, Agent};
+//! use nv_stx_types::DomainError;
+//! use nv_stx_types::id::{IdEntropy, InternalGenerationKind};
+//! struct E;
+//! impl IdEntropy for E {
+//!     fn fill(&mut self, o: &mut [u8; 16]) -> Result<(), DomainError> { *o = [7; 16]; Ok(()) }
+//! }
+//! let _ = ids::mint::<Agent, InternalGenerationKind>(&mut E);
+//! ```
+//!
+//! Nor does the kms marker:
+//!
+//! ```compile_fail,E0277
+//! use nv_stx_kernel::ids::{self, Kms};
+//! use nv_stx_types::DomainError;
+//! use nv_stx_types::id::{IdEntropy, InternalGenerationKind};
+//! struct E;
+//! impl IdEntropy for E {
+//!     fn fill(&mut self, o: &mut [u8; 16]) -> Result<(), DomainError> { *o = [7; 16]; Ok(()) }
+//! }
+//! let _ = ids::mint::<Kms, InternalGenerationKind>(&mut E);
+//! ```
+//!
+//! The set itself is usable as a bound: the lb's `RequestKind` satisfies `IssuedBy<Lb>`:
+//!
+//! ```
+//! use nv_stx_kernel::ids::{IssuedBy, Lb};
+//! use nv_stx_types::id::RequestKind;
+//! fn bound<K: IssuedBy<Lb>>() {}
+//! bound::<RequestKind>();
+//! ```
 
 use nv_stx_types::DomainError;
 use nv_stx_types::id::{
@@ -29,6 +150,10 @@ use nv_stx_types::id::{
 mod sealed {
     /// Implemented only here, so no other crate can widen [`super::KernelIssued`].
     pub trait Sealed {}
+    /// Implemented only here, so no other crate can add an [`super::Issuer`].
+    pub trait Issuer {}
+    /// Implemented only here, so no other crate can widen an issuer's [`super::IssuedBy`] set.
+    pub trait IssuedBy<I> {}
 }
 
 /// An ID kind the kernel issues (SEAM-02 §3.2 "Issued by" names the kernel). Sealed: the list below is the whole set.
@@ -69,11 +194,74 @@ kernel_issued!(
     ScopedCapabilityKind, // 0x00D6 lb kernel at authorization, storage kernel per PEER hop (SEAM-02 0.23)
 );
 
-/// A fresh ID of the kernel-issued kind `K`, drawn from `entropy`.
+/// A kernel-linked service that draws kernel-issued IDs (SEAM-01 0.53). Sealed: the markers below are the whole set.
+pub trait Issuer: sealed::Issuer {
+    /// The package whose `[mint.kernel-kinds]` row (SEAM-01 `layers.toml`) this marker answers to.
+    const PACKAGE: &'static str;
+}
+
+/// The nv-stx-lb kernel: 0x0004 `InternalGenerationId` (a PUT's, when it authorizes it; SEAM-02 0.28), 0x0016
+/// `RequestId` and 0x00D6 `ScopedCapabilityId` (SEAM-14 §3.15).
+pub enum Lb {}
+/// The nv-stx-agent kernel: 0x0016 `RequestId`, for the management requests it receives.
+pub enum Agent {}
+/// The nv-stx-kms kernel: 0x0016 `RequestId`.
+pub enum Kms {}
+/// The nv-stx-storage kernel: every [`KernelIssued`] kind. Only under the kernel feature `object`, so a lone lb, agent
+/// or kms build cannot name it (SEAM-01 INV-WS-09).
+#[cfg(feature = "object")]
+pub enum Storage {}
+
+macro_rules! issuer {
+    ($($m:ty => $pkg:literal),* $(,)?) => {
+        $(
+            impl sealed::Issuer for $m {}
+            impl Issuer for $m {
+                const PACKAGE: &'static str = $pkg;
+            }
+        )*
+    };
+}
+
+issuer!(Lb => "nv-stx-lb", Agent => "nv-stx-agent", Kms => "nv-stx-kms");
+#[cfg(feature = "object")]
+issuer!(Storage => "nv-stx-storage");
+
+/// A kernel-issued kind that issuer `I` may draw (SEAM-02 §3.2 "Issued by"). Sealed.
+pub trait IssuedBy<I: Issuer>: KernelIssued + sealed::IssuedBy<I> {}
+
+macro_rules! issued_by {
+    ($($m:ty => [$($k:ty),* $(,)?]),* $(,)?) => {
+        $($(
+            impl sealed::IssuedBy<$m> for $k {}
+            impl IssuedBy<$m> for $k {}
+        )*)*
+        /// `(package, kind codes)` of every always-compiled issuer, the test oracle's other side (SEAM-01 0.53).
+        pub const ISSUED_BY: &[(&str, &[u16])] =
+            &[$((<$m as Issuer>::PACKAGE, &[$(<$k as IdKind>::KIND_CODE),*])),*];
+    };
+}
+
+// SEAM-02 INV-DM-32: each kernel-linked service draws exactly the kinds its §3.2 cell names (SEAM-01 0.53)
+issued_by!(
+    // 0x0004 since SEAM-02 0.28 (X7): a PUT's generation, drawn when the lb kernel authorizes it (SEAM-14 §3.15)
+    Lb => [InternalGenerationKind, RequestKind, ScopedCapabilityKind],
+    Agent => [RequestKind],
+    Kms => [RequestKind],
+);
+
+#[cfg(feature = "object")]
+impl<K: KernelIssued> sealed::IssuedBy<Storage> for K {}
+#[cfg(feature = "object")]
+impl<K: KernelIssued> IssuedBy<Storage> for K {}
+
+/// A fresh ID of kind `K`, drawn from `entropy` for issuer `I`, which must be allowed to issue `K`.
 ///
 /// # Errors
 /// The entropy source's error, unchanged; `InvalidId` if the source returned only zeros (SEAM-02 INV-DM-24).
-pub fn mint<K: KernelIssued>(entropy: &mut impl IdEntropy) -> Result<TypedId<K>, DomainError> {
+pub fn mint<I: Issuer, K: IssuedBy<I>>(
+    entropy: &mut impl IdEntropy,
+) -> Result<TypedId<K>, DomainError> {
     // SEAM-02 INV-DM-24: 16 bytes from the caller's CSPRNG, never derived and never all-zero
     TypedId::generate(entropy)
 }
@@ -82,7 +270,7 @@ pub fn mint<K: KernelIssued>(entropy: &mut impl IdEntropy) -> Result<TypedId<K>,
 mod tests {
     #![allow(clippy::unwrap_used, clippy::expect_used)]
     use super::*;
-    use std::collections::BTreeSet;
+    use std::collections::{BTreeMap, BTreeSet};
 
     /// A deterministic source for tests only: a counter spread over the 16 bytes.
     struct Counter(u64);
@@ -110,15 +298,16 @@ mod tests {
         }
     }
 
-    /// The SEAM-02 §3.2 rows whose "Issued by" cell names the kernel, parsed from the seam document (the oracle).
-    fn seam_kernel_issued() -> BTreeSet<u16> {
+    /// The single-kind SEAM-02 §3.2 rows whose "Issued by" cell names the kernel, as (code, cell), parsed from the
+    /// seam document (the oracle).
+    fn seam_kernel_rows() -> Vec<(u16, String)> {
         let doc = include_str!("../../../PLANS/architecture/seams/SEAM-02-domain-model.md");
         let s32 = doc
             .split("\n### 3.2 ")
             .nth(1)
             .and_then(|s| s.split("\n### 3.3 ").next())
             .expect("SEAM-02 has a §3.2 section");
-        let mut out = BTreeSet::new();
+        let mut out = Vec::new();
         for line in s32.lines() {
             let cells: Vec<&str> = line.split('|').map(str::trim).collect();
             // | code | prefix | Rust type | identifies | issued by | semantics |
@@ -127,10 +316,15 @@ mod tests {
                 continue;
             }
             if cells[5].to_ascii_lowercase().contains("kernel") {
-                out.insert(u16::from_str_radix(&cells[1][2..], 16).expect("hex code"));
+                let code = u16::from_str_radix(&cells[1][2..], 16).expect("hex code");
+                out.push((code, cells[5].to_owned()));
             }
         }
         out
+    }
+
+    fn seam_kernel_issued() -> BTreeSet<u16> {
+        seam_kernel_rows().into_iter().map(|(c, _)| c).collect()
     }
 
     /// The oracle: the sealed set equals the §3.2 kernel-issued rows exactly, in both directions.
@@ -165,38 +359,153 @@ mod tests {
         );
     }
 
+    /// CT-WS-65 oracle (SEAM-01 0.53, SEAM-02 0.29): each always-compiled issuer's set equals the kernel-issued
+    /// single-kind §3.2 rows whose "Issued by" cell names its package or says "kernel-linked services". The document
+    /// is read with `include_str!`, never the table it checks.
+    #[test]
+    fn each_issuer_set_is_exactly_its_seam_02_rows() {
+        let rows = seam_kernel_rows();
+        let doc = |pkg: &str| -> BTreeSet<u16> {
+            rows.iter()
+                .filter(|(_, cell)| cell.contains(pkg) || cell.contains("kernel-linked services"))
+                .map(|(c, _)| *c)
+                .collect()
+        };
+        let code: BTreeMap<&str, BTreeSet<u16>> = ISSUED_BY
+            .iter()
+            .map(|(p, k)| (*p, k.iter().copied().collect()))
+            .collect();
+        assert_eq!(code.len(), ISSUED_BY.len(), "an issuer listed twice");
+        let want: BTreeSet<&str> = [Lb::PACKAGE, Agent::PACKAGE, Kms::PACKAGE].into();
+        assert_eq!(
+            code.keys().copied().collect::<BTreeSet<_>>(),
+            want,
+            "ISSUED_BY names exactly the always-compiled markers"
+        );
+        for (pkg, kinds) in &code {
+            assert_eq!(
+                kinds,
+                &doc(pkg),
+                "{pkg}: ISSUED_BY vs SEAM-02 §3.2 \"Issued by\""
+            );
+            // every issuer's kind is kernel-issued (the KernelIssued supertrait, checked by value too)
+            assert!(kinds.iter().all(|k| KERNEL_ISSUED.contains(k)), "{pkg}");
+        }
+        // guard against a vacuous parse: the lb set is non-empty and holds the scoped capability
+        let lb = code.get("nv-stx-lb").expect("the lb row");
+        assert!(lb.contains(&0x00D6) && lb.contains(&0x0016), "{lb:?}");
+        assert!(!code["nv-stx-agent"].contains(&0x00D6));
+        assert!(!code["nv-stx-kms"].contains(&0x00D6));
+        // X7 (SEAM-02 0.28): a PUT's generation is the lb's when it authorizes; never the agent's or the kms's
+        assert!(lb.contains(&0x0004), "{lb:?}");
+        assert!(!code["nv-stx-agent"].contains(&0x0004));
+        assert!(!code["nv-stx-kms"].contains(&0x0004));
+    }
+
+    /// CT-WS-65 PRESERVE (SEAM-01 0.53; no cfg: it runs in the lb's own feature set `keys,buffers`): the lb kernel
+    /// draws a `ScopedCapabilityId`, a `RequestId` and (SEAM-02 0.28, X7) a PUT's `InternalGenerationId`, non-zero,
+    /// with their text prefixes, and two draws differ.
+    #[test]
+    fn the_lb_kernel_draws_a_scoped_capability_id_and_a_request_id() {
+        let mut e = Counter(0);
+        let a = mint::<Lb, ScopedCapabilityKind>(&mut e).unwrap();
+        let b = mint::<Lb, ScopedCapabilityKind>(&mut e).unwrap();
+        assert_ne!(a.as_bytes(), &[0u8; 16]);
+        assert_ne!(a.as_bytes(), b.as_bytes());
+        assert!(a.to_text().starts_with("sk_"), "{}", a.to_text());
+        let r = mint::<Lb, RequestKind>(&mut e).unwrap();
+        assert_ne!(r.as_bytes(), &[0u8; 16]);
+        assert!(r.to_text().starts_with("rq_"), "{}", r.to_text());
+        // X7 (SEAM-02 0.28): a PUT's InternalGenerationId, drawn when the lb kernel authorizes the PUT
+        let g = mint::<Lb, InternalGenerationKind>(&mut e).unwrap();
+        let g2 = mint::<Lb, InternalGenerationKind>(&mut e).unwrap();
+        assert_ne!(g.as_bytes(), &[0u8; 16]);
+        assert_ne!(g.as_bytes(), g2.as_bytes());
+        assert!(g.to_text().starts_with("gn_"), "{}", g.to_text());
+        // the agent and kms kernels draw their RequestId the same way
+        assert!(mint::<Agent, RequestKind>(&mut e).is_ok());
+        assert!(mint::<Kms, RequestKind>(&mut e).is_ok());
+        // DENY: the broken and zero sources fail for the lb too
+        assert_eq!(
+            mint::<Lb, ScopedCapabilityKind>(&mut Broken).unwrap_err(),
+            DomainError::MalformedEncoding
+        );
+        assert_eq!(
+            mint::<Lb, RequestKind>(&mut Zeros).unwrap_err(),
+            DomainError::InvalidId
+        );
+    }
+
     /// PRESERVE (SEAM-02 0.23): a scoped-capability ID mints, non-zero, with the `sk` text prefix.
+    #[cfg(feature = "object")]
     #[test]
     fn a_scoped_capability_id_mints() {
         let mut e = Counter(0);
-        let id = mint::<ScopedCapabilityKind>(&mut e).unwrap();
+        let id = mint::<Storage, ScopedCapabilityKind>(&mut e).unwrap();
         assert_ne!(id.as_bytes(), &[0u8; 16]);
         assert!(id.to_text().starts_with("sk_"), "{}", id.to_text());
     }
 
     /// PRESERVE: a kernel-issued kind mints a non-zero ID, and two draws differ.
+    #[cfg(feature = "object")]
     #[test]
     fn a_kernel_issued_kind_mints_distinct_nonzero_ids() {
         let mut e = Counter(0);
-        let a = mint::<InternalGenerationKind>(&mut e).unwrap();
-        let b = mint::<InternalGenerationKind>(&mut e).unwrap();
+        let a = mint::<Storage, InternalGenerationKind>(&mut e).unwrap();
+        let b = mint::<Storage, InternalGenerationKind>(&mut e).unwrap();
         assert_ne!(a.as_bytes(), &[0u8; 16]);
         assert_ne!(a.as_bytes(), b.as_bytes());
-        let s = mint::<SegmentKind>(&mut e).unwrap();
+        let s = mint::<Storage, SegmentKind>(&mut e).unwrap();
         assert!(s.to_text().starts_with("sg_"), "{}", s.to_text());
-        let c = mint::<CommitKind>(&mut e).unwrap();
+        let c = mint::<Storage, CommitKind>(&mut e).unwrap();
         assert!(c.to_text().starts_with("cm_"), "{}", c.to_text());
     }
 
+    /// The storage marker admits every kernel-issued kind (SEAM-01 0.53): its set is `KERNEL_ISSUED`.
+    #[cfg(feature = "object")]
+    #[test]
+    fn the_storage_marker_admits_every_kernel_issued_kind() {
+        fn admits<K: IssuedBy<Storage>>() -> u16 {
+            K::KIND_CODE
+        }
+        let got: BTreeSet<u16> = [
+            admits::<BucketKind>(),
+            admits::<InternalGenerationKind>(),
+            admits::<UploadKind>(),
+            admits::<CommitKind>(),
+            admits::<ManifestKind>(),
+            admits::<RecordKind>(),
+            admits::<SegmentKind>(),
+            admits::<AllocationKind>(),
+            admits::<SecurityDomainKind>(),
+            admits::<NamespaceProfileKind>(),
+            admits::<BucketEncryptionProfileKind>(),
+            admits::<RequestKind>(),
+            admits::<StagingLeaseKind>(),
+            admits::<MvccLeaseKind>(),
+            admits::<OutboxEventKind>(),
+            admits::<LockSessionKind>(),
+            admits::<ProtectionReceiptKind>(),
+            admits::<PinKind>(),
+            admits::<ProposalKind>(),
+            admits::<MetadataDeploymentKind>(),
+            admits::<ScopedCapabilityKind>(),
+        ]
+        .into();
+        assert_eq!(got, KERNEL_ISSUED.iter().copied().collect());
+        assert_eq!(Storage::PACKAGE, "nv-stx-storage");
+    }
+
     /// DENY: the entropy's error comes back unchanged; a source of zeros ends in `InvalidId`, never an all-zero ID.
+    #[cfg(feature = "object")]
     #[test]
     fn a_broken_or_zero_source_is_an_error_never_an_id() {
         assert_eq!(
-            mint::<RecordKind>(&mut Broken).unwrap_err(),
+            mint::<Storage, RecordKind>(&mut Broken).unwrap_err(),
             DomainError::MalformedEncoding
         );
         assert_eq!(
-            mint::<RecordKind>(&mut Zeros).unwrap_err(),
+            mint::<Storage, RecordKind>(&mut Zeros).unwrap_err(),
             DomainError::InvalidId
         );
     }
