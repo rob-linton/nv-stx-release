@@ -25,7 +25,8 @@
 //!   its own correct CRCs would pass the verifier), then verifies through SEAM-09 `CheckRange::Blocks` built from those
 //!   CRCs (SEAM-05 OD-IO-21 (b): the store's word, never the request's or the bytes'), then narrows to the piece. A
 //!   record longer than the slot is refused for every GET kind (`RecordLargerThanSlot`, nv-stx's option (b)); a
-//!   covering window the read window cannot hold (an odd `check_block_size`) fails closed as `BlockWindow`.
+//!   covering window the read window cannot hold (an odd `check_block_size`, or a directory/header length
+//!   disagreement, logged at warn) fails closed as `BlockWindow`.
 //! - **Payload digest** (SEAM-03 R19 `payload_sha256`). Checked only on a whole-object GET, with the last chunk withheld
 //!   until it matches; absent means no digest check, and the session never reports [`PayloadCheck::DigestVerified`].
 //!
@@ -117,8 +118,11 @@ pub enum Unsupported {
     /// A record longer than the GET pool's slot (plan M1): refused, never truncated, for every GET kind (whole object,
     /// record-aligned and sub-record ranges; nv-stx's option (b), SEAM-04 0.12 §3.17).
     RecordLargerThanSlot,
-    /// A sub-record range whose covering block window is longer than the GET's read window: the store refused it
-    /// (`PF_LENGTH_OVERFLOW`), which only an odd (non-power-of-two) `check_block_size` can cause (SEAM-04 0.12 §3.17).
+    /// A sub-record range the store refused with `PF_LENGTH_OVERFLOW` (SEAM-04 0.12 §3.17). With a conforming record
+    /// that means a covering block window longer than the GET's read window, which only an odd (non-power-of-two)
+    /// `check_block_size` can cause. The same code also covers a range past the record's payload, which planning
+    /// rules out unless the record directory and the record header disagree on the length; `fetch` logs both
+    /// lengths at warn level so that case is not hidden.
     BlockWindow,
 }
 
@@ -449,6 +453,17 @@ async fn fetch<S: EncodedStore>(
                 // SEAM-04 INV-PF-50: a covering window longer than the read window is refused by the store; the GET
                 // fails closed with a typed refusal, never a raw PF code
                 if win.req.range.is_some() && e.code() == pf::PF_LENGTH_OVERFLOW {
+                    // the same store code also means "range past the record's payload", which planning rules out
+                    // unless the directory and the record header disagree on the length: log both lengths so that
+                    // case stays visible as a possible integrity signal, never only as "unsupported"
+                    tracing::warn!(
+                        err.code = "ERR_UNSUPPORTED",
+                        store.code = ?e.code(),
+                        range = ?win.req.range,
+                        directory.stored_length = stored,
+                        record = ?win.req.record_id,
+                        "io.get: the store refused a range read's covering window; nothing of the part is released"
+                    );
                     GetError::Unsupported(Unsupported::BlockWindow)
                 } else {
                     GetError::Store(e)
