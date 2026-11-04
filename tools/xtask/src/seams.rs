@@ -763,7 +763,7 @@ pub fn run(root: &Path, od_report: bool) -> Result<bool> {
         let ods = read(&root.join(OD_SCHEDULE)).ok();
         check_registry_files(&readme, ods.as_deref(), &mut f);
     }
-    // Changelog fragments (SEAM-01 0.57, INV-WS-62 drafted): C1-C6, the stamped view (R2), the version-literal check
+    // Changelog fragments (SEAM-01 0.57, INV-WS-63): C1-C6, the stamped view (R2), the version-literal check
     let pkgs: Vec<Pkg> = ws.pkgs.values().cloned().collect();
     crate::seam_stamp::check_seams(root, &pkgs, &cat, &mut f);
     let mut sites = Vec::new();
@@ -1490,14 +1490,14 @@ mod tests {
         assert!(git(dir, &["commit", "-q", "-am", branch]).status.success());
     }
 
-    /// CT-WS-65 (INV-WS-62, the merge half of CT-WS-41 restated for fragments): two PRs adding fragments to the same
+    /// CT-WS-70 (INV-WS-63, the merge half of CT-WS-41 restated for fragments): two PRs adding fragments to the same
     /// seam and version (different slugs), and one on another seam, merge with `git merge` in either order with no
     /// conflict, and `seam-stamp` then gives byte-identical trees. Falsification: the same two changes made the old way
     /// (Version row, a Changelog row, the catalogue) conflict.
     fn fragment_prs_merge_and_converge() {
         use crate::seam_stamp::testutil::{snapshot, synth};
         use crate::seam_stamp::{apply, plan};
-        let s = synth("ct-ws-65-merge");
+        let s = synth("ct-ws-70-merge");
         let dir = s.0.clone();
         assert!(git(&dir, &["init", "-q", "-b", "main"]).status.success());
         assert!(git(&dir, &["add", "-A"]).status.success());

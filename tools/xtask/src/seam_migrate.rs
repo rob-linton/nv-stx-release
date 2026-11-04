@@ -421,7 +421,7 @@ pub fn migrate(root: &Path, select: &[String]) -> Result<Migration> {
         match migrate_doc(&s.id, &doc) {
             Ok(d) => {
                 if let Some(c5) = &d.c5 {
-                    errs.push(format!("INV-WS-62: {c5}"));
+                    errs.push(format!("INV-WS-63: {c5}"));
                 }
                 for (p, _) in &d.fragments {
                     if root.join(p).exists() {
@@ -433,7 +433,7 @@ pub fn migrate(root: &Path, select: &[String]) -> Result<Migration> {
                 m.changes.insert(s.doc.clone(), d.doc);
                 m.changes.extend(d.fragments);
             }
-            Err(e) => errs.push(format!("INV-WS-62: {e}")),
+            Err(e) => errs.push(format!("INV-WS-63: {e}")),
         }
     }
     if !errs.is_empty() {

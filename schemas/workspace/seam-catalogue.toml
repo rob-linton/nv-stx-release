@@ -2,7 +2,7 @@
 # x-nv-stx-seam-version: 0.57
 #
 # Seam catalogue (SEAM-01 §3.8; INV-WS-30). `version` equals the seam document's Version row and every owning
-# crate's SEAM_VERSION. Since SEAM-01 0.57 (INV-WS-62) each `version` line is a derived region
+# crate's SEAM_VERSION. Since SEAM-01 0.57 (INV-WS-63) each `version` line is a derived region
 # (schemas/workspace/seam-derived.toml): a seam change adds a changelog fragment, and `cargo xtask seam-stamp` in the
 # stamp PR writes this line, the owning crates' constants and every schema header of that seam. Append-only: a new seam
 # is SEAM-27 onwards, never a reused number. Checked by `cargo xtask check-seams` and `check-schemas`.

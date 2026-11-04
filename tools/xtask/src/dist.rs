@@ -917,6 +917,41 @@ mod tests {
     use super::*;
     use crate::util::run_capture;
 
+    /// CT-WS-69 (A5, option (a)), through `dist::run` itself at the release profile: a tree with a pending changelog
+    /// fragment passes the stamp gate (the run goes on and fails later, at the workspace load of this synthetic tree,
+    /// exactly as a stamped tree does); a drifting tree is refused by the gate (`Ok(false)`) before anything loads.
+    #[test]
+    fn ct_ws_69_dist_release_builds_pending_refuses_drift() {
+        use crate::seam_stamp::fragment_path;
+        use crate::seam_stamp::testutil::{row, synth};
+        let s = synth("ct-ws-69-dist");
+        let o = Opts {
+            package: "nv-stx-s3".into(),
+            target: "x86_64-unknown-linux-gnu".into(),
+            profile: "release".into(),
+            builder_kind: "x86_64-native".into(),
+            ..Opts::default()
+        };
+        let clean = run(&s.0, &o).expect_err("harness: the synthetic tree has no Cargo workspace");
+        s.w(
+            &fragment_path("SEAM-07", "0.11", "01-next"),
+            &format!("{}\n", row("0.11", "Next")),
+        );
+        let pending =
+            run(&s.0, &o).expect_err("PRESERVE: a pending tree passes the gate at release");
+        assert_eq!(
+            format!("{pending:#}"),
+            format!("{clean:#}"),
+            "a pending tree gets as far as a stamped one"
+        );
+        let lib = "crates/nv-stx-s3/src/lib.rs";
+        s.w(lib, &s.r(lib).replace("\"0.10\"", "\"0.9\""));
+        assert!(
+            !run(&s.0, &o).unwrap(),
+            "DENY: drift is refused at the gate"
+        );
+    }
+
     fn layers() -> Layers {
         Layers::parse(include_str!("../../../schemas/workspace/layers.toml")).unwrap()
     }

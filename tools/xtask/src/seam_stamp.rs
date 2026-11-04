@@ -1,5 +1,5 @@
 //! `cargo xtask seam-stamp` and `cargo xtask seam-changelog` (SEAM-01 §3.21, 0.57; INV-WS-47 as amended and the new
-//! INV-WS-62 drafted for 0.57): changelog fragments, the generated Changelog block, the derived version stamps and the
+//! INV-WS-63 drafted for 0.57): changelog fragments, the generated Changelog block, the derived version stamps and the
 //! consistent-prefix rules check-seams enforces.
 //!
 //! - A seam change adds one fragment, `PLANS/architecture/seams/changelog/SEAM-NN/<version>-<slug>.md`, holding exactly
@@ -222,11 +222,11 @@ impl Spec {
     /// Parses and compiles the spec; an unknown kind, a missing field or a bad regex is bad input.
     pub fn parse(text: &str) -> Result<Spec> {
         let raw: RawSpec =
-            toml::from_str(text).map_err(|e| bad(vec![format!("INV-WS-62: {SPEC}: {e}")]))?;
+            toml::from_str(text).map_err(|e| bad(vec![format!("INV-WS-63: {SPEC}: {e}")]))?;
         let mut entries = Vec::new();
         let mut errs = Vec::new();
         for (i, r) in raw.derived.into_iter().enumerate() {
-            let at = format!("INV-WS-62: {SPEC} [[derived]] #{} ({})", i + 1, r.kind);
+            let at = format!("INV-WS-63: {SPEC} [[derived]] #{} ({})", i + 1, r.kind);
             if !KINDS.contains(&r.kind.as_str()) {
                 errs.push(format!(
                     "{at}: kind `{}` is not one of the closed set {KINDS:?}",
@@ -525,7 +525,7 @@ pub fn duplicate_findings(frags: &[Fragment]) -> Vec<String> {
         .filter(|(_, n)| *n > 1)
         .map(|((seam, v, slug), n)| {
             format!(
-                "INV-WS-62: duplicate fragment {} ({n} times: version {v}, slug {slug})",
+                "INV-WS-63: duplicate fragment {} ({n} times: version {v}, slug {slug})",
                 fragment_path(&seam, &v.to_string(), &slug)
             )
         })
@@ -740,20 +740,20 @@ pub fn consistency(view: &View, cat: &Catalogue, spec: &Spec) -> Consistency {
             [dir, file] => {
                 if cat.get(dir).is_none() {
                     c.bad.push(format!(
-                        "INV-WS-62: {p}: {dir} is not a catalogued seam directory"
+                        "INV-WS-63: {p}: {dir} is not a catalogued seam directory"
                     ));
                     continue;
                 }
                 match view.read(&p) {
                     Ok(t) => match parse_fragment(dir, file, &t) {
                         Ok(f) => by_seam.entry((*dir).to_owned()).or_default().push(f),
-                        Err(e) => c.bad.push(format!("INV-WS-62: {e}")),
+                        Err(e) => c.bad.push(format!("INV-WS-63: {e}")),
                     },
-                    Err(e) => c.bad.push(format!("INV-WS-62: {p}: {e:#}")),
+                    Err(e) => c.bad.push(format!("INV-WS-63: {p}: {e:#}")),
                 }
             }
             _ => c.bad.push(format!(
-                "INV-WS-62: {p}: only {CHANGELOG_DIR}/SEAM-NN/<version>-<slug>.md files live under {CHANGELOG_DIR}"
+                "INV-WS-63: {p}: only {CHANGELOG_DIR}/SEAM-NN/<version>-<slug>.md files live under {CHANGELOG_DIR}"
             )),
         }
     }
@@ -773,7 +773,7 @@ pub fn consistency(view: &View, cat: &Catalogue, spec: &Spec) -> Consistency {
         };
         if has_conflict_markers(&doc) {
             c.bad
-                .push(format!("INV-WS-62: {}: conflict markers", s.doc));
+                .push(format!("INV-WS-63: {}: conflict markers", s.doc));
         }
         st.doc_version = spec
             .hits(&s.doc, &doc)
@@ -782,20 +782,20 @@ pub fn consistency(view: &View, cat: &Catalogue, spec: &Spec) -> Consistency {
             .and_then(|h| Version::parse(&h.value));
         if st.doc_version.is_none() {
             c.bad.push(format!(
-                "INV-WS-62: {}: no Version row that seam-derived.toml reads",
+                "INV-WS-63: {}: no Version row that seam-derived.toml reads",
                 s.doc
             ));
         }
         match find_block(&s.id, &doc) {
-            Err(e) => c.bad.push(format!("INV-WS-62: {}: {e}", s.doc)),
+            Err(e) => c.bad.push(format!("INV-WS-63: {}: {e}", s.doc)),
             Ok(None) => {
                 c.warnings.push(format!(
-                    "INV-WS-62: {}: not migrated (no generated Changelog block; `cargo xtask seam-changelog --migrate`)",
+                    "INV-WS-63: {}: not migrated (no generated Changelog block; `cargo xtask seam-changelog --migrate`)",
                     s.id
                 ));
                 if !frags.is_empty() {
                     c.bad.push(format!(
-                        "INV-WS-62: {}: {} fragment(s), but the document is not migrated, so they cannot be stamped",
+                        "INV-WS-63: {}: {} fragment(s), but the document is not migrated, so they cannot be stamped",
                         s.id,
                         frags.len()
                     ));
@@ -810,11 +810,11 @@ pub fn consistency(view: &View, cat: &Catalogue, spec: &Spec) -> Consistency {
                     let at = format!("{}:{}", s.doc, b.begin + 4 + i);
                     match frags.iter().find(|f| &f.row == r) {
                         None => c.bad.push(format!(
-                            "INV-WS-62: {at}: block row has no fragment (hand-edited or invented; edit the fragment instead): {}",
+                            "INV-WS-63: {at}: block row has no fragment (hand-edited or invented; edit the fragment instead): {}",
                             r.chars().take(80).collect::<String>()
                         )),
                         Some(f) if !seen.insert(f.path.clone()) => c.drift.push(format!(
-                            "INV-WS-62: {at}: duplicate block row of {}",
+                            "INV-WS-63: {at}: duplicate block row of {}",
                             f.path
                         )),
                         Some(f) => matched.push(f),
@@ -824,7 +824,7 @@ pub fn consistency(view: &View, cat: &Catalogue, spec: &Spec) -> Consistency {
                 sorted.sort_by(|a, b| (a.version, &a.slug).cmp(&(b.version, &b.slug)));
                 if matched != sorted {
                     c.drift.push(format!(
-                        "INV-WS-62: {}: block rows are not in canonical order (version, then slug)",
+                        "INV-WS-63: {}: block rows are not in canonical order (version, then slug)",
                         s.doc
                     ));
                 }
@@ -833,14 +833,14 @@ pub fn consistency(view: &View, cat: &Catalogue, spec: &Spec) -> Consistency {
                     && m != d
                 {
                     c.drift.push(format!(
-                        "INV-WS-62: {}: Version row {d} != the highest version in the block, {m}",
+                        "INV-WS-63: {}: Version row {d} != the highest version in the block, {m}",
                         s.doc
                     ));
                 }
                 for f in &frags {
                     if !seen.contains(&f.path) {
                         c.warnings.push(format!(
-                            "INV-WS-62: {} fragment {} pending (the next stamp PR applies it)",
+                            "INV-WS-63: {} fragment {} pending (the next stamp PR applies it)",
                             s.id, f.path
                         ));
                         st.pending.push(f.clone());
@@ -854,7 +854,7 @@ pub fn consistency(view: &View, cat: &Catalogue, spec: &Spec) -> Consistency {
     }
     for (dir, fs) in by_seam {
         c.bad.push(format!(
-            "INV-WS-62: {CHANGELOG_DIR}/{dir}: {} fragment(s) of a seam with no catalogue entry",
+            "INV-WS-63: {CHANGELOG_DIR}/{dir}: {} fragment(s) of a seam with no catalogue entry",
             fs.len()
         ));
     }
@@ -897,11 +897,11 @@ pub fn plan_with(root: &Path, select: &[String], apply_pending: bool) -> Result<
     let cat_text = view0.read(CATALOGUE)?;
     if has_conflict_markers(&cat_text) {
         return Err(bad(vec![format!(
-            "INV-WS-62: {CATALOGUE}: conflict markers"
+            "INV-WS-63: {CATALOGUE}: conflict markers"
         )]));
     }
     let cat = Catalogue::parse(&cat_text)
-        .map_err(|e| bad(vec![format!("INV-WS-62: {CATALOGUE}: {e:#}")]))?;
+        .map_err(|e| bad(vec![format!("INV-WS-63: {CATALOGUE}: {e:#}")]))?;
     let spec = Spec::load(root)?;
     for s in select {
         if cat.get(s).is_none() {
@@ -1001,7 +1001,7 @@ pub fn plan_with(root: &Path, select: &[String], apply_pending: bool) -> Result<
         }
         if has_conflict_markers(&text) {
             errs.push(format!(
-                "INV-WS-62: {path}: conflict markers in a derived file"
+                "INV-WS-63: {path}: conflict markers in a derived file"
             ));
             continue;
         }
@@ -1021,7 +1021,7 @@ pub fn plan_with(root: &Path, select: &[String], apply_pending: bool) -> Result<
             };
             let Some(seam) = seam else {
                 errs.push(format!(
-                    "INV-WS-62: {path}:{}: a {} line whose seam cannot be found (a [[version-const]] not in the catalogue, a SEAM_VERSION in a crate that owns no seam, or a header without x-nv-stx-seam)",
+                    "INV-WS-63: {path}:{}: a {} line whose seam cannot be found (a [[version-const]] not in the catalogue, a SEAM_VERSION in a crate that owns no seam, or a header without x-nv-stx-seam)",
                     h.line + 1,
                     h.kind
                 ));
@@ -1133,12 +1133,12 @@ fn regen(view: &mut View, spec: &Spec, errs: &mut Vec<String>, drift: &mut Vec<S
                     view.set(&p, text);
                 } else {
                     errs.push(format!(
-                        "INV-WS-62: {p}: the committed output differs from what its generator makes beyond the derived lines; run `cargo xtask codegen` (CT-WS-13)"
+                        "INV-WS-63: {p}: the committed output differs from what its generator makes beyond the derived lines; run `cargo xtask codegen` (CT-WS-13)"
                     ));
                 }
             }
             None => errs.push(format!(
-                "INV-WS-62: {p}: generated output missing; run `cargo xtask codegen`"
+                "INV-WS-63: {p}: generated output missing; run `cargo xtask codegen`"
             )),
         }
     }
@@ -1159,14 +1159,14 @@ fn generate_on(view: &View, errs: &mut Vec<String>) -> Vec<(String, String)> {
         match crate::errors_registry::generate_with(&|p: &str| v.read(p), &names) {
             Ok(o) => outputs.extend(o),
             Err(e) => errs.push(format!(
-                "INV-WS-62: errors-registry on the stamped view: {e:#}"
+                "INV-WS-63: errors-registry on the stamped view: {e:#}"
             )),
         }
     }
     if let Some(src) = view.read_opt(crate::dm_registry::SOURCE) {
         match crate::dm_registry::generate_from(&src) {
             Ok(o) => outputs.extend(o),
-            Err(e) => errs.push(format!("INV-WS-62: dm-registry on the stamped view: {e:#}")),
+            Err(e) => errs.push(format!("INV-WS-63: dm-registry on the stamped view: {e:#}")),
         }
     }
     outputs
@@ -1908,7 +1908,7 @@ fn run_derived_edits(root: &Path, base: &str) -> Result<bool> {
 pub fn plan_blocks(root: &Path, select: &[String]) -> Result<Plan> {
     let view0 = View::new(root);
     let cat = Catalogue::parse(&view0.read(CATALOGUE)?)
-        .map_err(|e| bad(vec![format!("INV-WS-62: {CATALOGUE}: {e:#}")]))?;
+        .map_err(|e| bad(vec![format!("INV-WS-63: {CATALOGUE}: {e:#}")]))?;
     let spec = Spec::load(root)?;
     let c = consistency(&view0, &cat, &spec);
     if !c.bad.is_empty() {
@@ -2072,10 +2072,10 @@ pub fn literal_findings(
             for (line, msg) in version_literal_sites(&r, &text, spec, &seam_of) {
                 match VERSION_LITERAL_ALLOW.iter().find(|(a, _)| *a == r) {
                     Some((_, why)) => f.warn(format!(
-                        "INV-WS-62: {r}:{line}: allowed seam-version literal ({why})"
+                        "INV-WS-63: {r}:{line}: allowed seam-version literal ({why})"
                     )),
                     None => f.err(format!(
-                        "INV-WS-62: {r}:{line}: {msg}; compare with the crate's SEAM_VERSION or the catalogue, so a stamp never breaks it"
+                        "INV-WS-63: {r}:{line}: {msg}; compare with the crate's SEAM_VERSION or the catalogue, so a stamp never breaks it"
                     )),
                 }
             }
@@ -2197,7 +2197,7 @@ pub fn view_findings(view: &View, pkgs: &[crate::workspace::Pkg], f: &mut Findin
     }
 }
 
-/// check-seams' INV-WS-62 part: the spec, rules C1-C6, the stamped view (R2) and the version-literal check.
+/// check-seams' INV-WS-63 part: the spec, rules C1-C6, the stamped view (R2) and the version-literal check.
 pub fn check_seams(root: &Path, pkgs: &[crate::workspace::Pkg], cat: &Catalogue, f: &mut Findings) {
     let spec = match Spec::load(root) {
         Ok(s) => s,
@@ -2216,7 +2216,7 @@ pub fn check_seams(root: &Path, pkgs: &[crate::workspace::Pkg], cat: &Catalogue,
     if c.bad.is_empty() {
         match plan(root, &[]) {
             Err(e) => f.err(format!(
-                "INV-WS-62: the stamped view cannot be built: {e:#}"
+                "INV-WS-63: the stamped view cannot be built: {e:#}"
             )),
             Ok(p) => {
                 let mut v = View::new(root);
@@ -2227,7 +2227,7 @@ pub fn check_seams(root: &Path, pkgs: &[crate::workspace::Pkg], cat: &Catalogue,
                     let head: Tree = [(k.clone(), t.clone())].into_iter().collect();
                     if !only_derived_changes(&spec, &base, &head) {
                         f.err(format!(
-                            "INV-WS-62: the stamp would edit {k} outside every seam-derived.toml region"
+                            "INV-WS-63: the stamp would edit {k} outside every seam-derived.toml region"
                         ));
                     }
                     v.set(k, t.clone());
@@ -2235,7 +2235,7 @@ pub fn check_seams(root: &Path, pkgs: &[crate::workspace::Pkg], cat: &Catalogue,
                 let mut fv = Findings::default();
                 view_findings(&v, pkgs, &mut fv);
                 for e in fv.errors {
-                    f.err(format!("INV-WS-62: stamped view: {e}"));
+                    f.err(format!("INV-WS-63: stamped view: {e}"));
                 }
             }
         }
@@ -2426,9 +2426,9 @@ mod tests {
         v.join("\n")
     }
 
-    /// CT-WS-63 C1: a well-formed fragment parses; each malformation is refused.
+    /// CT-WS-68 C1: a well-formed fragment parses; each malformation is refused.
     #[test]
-    fn ct_ws_63_fragment_well_formed() {
+    fn ct_ws_68_fragment_well_formed() {
         let good = "| 0.10 | 4 November 2026 | Text with `a \\| b` |\n";
         let f = parse_fragment("SEAM-07", "0.10-01-text.md", good).unwrap();
         assert_eq!(f.version, Version::parse("0.10").unwrap());
@@ -2466,9 +2466,9 @@ mod tests {
         }
     }
 
-    /// CT-WS-63 C2: a duplicate (version, slug) is refused; the same version with two slugs is normal history.
+    /// CT-WS-68 C2: a duplicate (version, slug) is refused; the same version with two slugs is normal history.
     #[test]
-    fn ct_ws_63_duplicates() {
+    fn ct_ws_68_duplicates() {
         let a =
             parse_fragment("SEAM-07", "0.4-01-a.md", "| 0.4 | 4 November 2026 | a |\n").unwrap();
         let b =
@@ -2482,10 +2482,10 @@ mod tests {
         assert!(d[0].contains("0.4-01-a"), "{d:?}");
     }
 
-    /// CT-WS-63 C1 on the tree: an uncatalogued seam directory, a stray file and a nested directory are refused.
+    /// CT-WS-68 C1 on the tree: an uncatalogued seam directory, a stray file and a nested directory are refused.
     #[test]
-    fn ct_ws_63_changelog_tree_shape() {
-        let s = synth("ct-ws-63-tree");
+    fn ct_ws_68_changelog_tree_shape() {
+        let s = synth("ct-ws-68-tree");
         assert!(cons(&s).bad.is_empty(), "PRESERVE: {:?}", cons(&s).bad);
         s.w(
             &format!("{CHANGELOG_DIR}/SEAM-99/0.1-01-x.md"),
@@ -2511,9 +2511,9 @@ mod tests {
         assert!(joined(&cons(&s).bad).contains("sub"), "{:?}", cons(&s).bad);
     }
 
-    /// CT-WS-63: 0.10 sorts after 0.9; within a version, slugs sort (the migration's two-digit ordinals).
+    /// CT-WS-68: 0.10 sorts after 0.9; within a version, slugs sort (the migration's two-digit ordinals).
     #[test]
-    fn ct_ws_63_canonical_order() {
+    fn ct_ws_68_canonical_order() {
         let mk = |n: &str| {
             let v = n.split('-').next().unwrap();
             parse_fragment("SEAM-07", n, &format!("{}\n", row(v, n))).unwrap()
@@ -2533,10 +2533,10 @@ mod tests {
         assert_eq!(row_version(&row("0.10", "x")), Version::parse("0.10"));
     }
 
-    /// CT-WS-63: two out-of-order merges (0.48 lands, then 0.46) give the block order 0.46, 0.48 and stamp 0.48.
+    /// CT-WS-68: two out-of-order merges (0.48 lands, then 0.46) give the block order 0.46, 0.48 and stamp 0.48.
     #[test]
-    fn ct_ws_63_out_of_order_merge() {
-        let s = synth("ct-ws-63-ooo");
+    fn ct_ws_68_out_of_order_merge() {
+        let s = synth("ct-ws-68-ooo");
         s.w(
             &fragment_path("SEAM-01", "0.48", "01-later"),
             &format!("{}\n", row("0.48", "later")),
@@ -2554,11 +2554,11 @@ mod tests {
         assert!(d.contains("| Version | 0.48 (draft for M0 freeze) |"));
     }
 
-    /// CT-WS-63 C4: hand-edited, invented, reordered and duplicate rows, and malformed markers, are refused; the
+    /// CT-WS-68 C4: hand-edited, invented, reordered and duplicate rows, and malformed markers, are refused; the
     /// consistent fixture passes with no warning.
     #[test]
-    fn ct_ws_63_block_rules() {
-        let s = synth("ct-ws-63-block");
+    fn ct_ws_68_block_rules() {
+        let s = synth("ct-ws-68-block");
         let c = cons(&s);
         assert!(
             c.bad.is_empty() && c.drift.is_empty() && c.warnings.is_empty(),
@@ -2630,10 +2630,10 @@ mod tests {
         assert!(cons(&s).bad.is_empty());
     }
 
-    /// CT-WS-63 C5: the Version row equals the highest version in the block.
+    /// CT-WS-68 C5: the Version row equals the highest version in the block.
     #[test]
-    fn ct_ws_63_version_row_is_the_block_max() {
-        let s = synth("ct-ws-63-c5");
+    fn ct_ws_68_version_row_is_the_block_max() {
+        let s = synth("ct-ws-68-c5");
         let path = "PLANS/architecture/seams/SEAM-07-s3-api.md";
         s.w(
             path,
@@ -2651,10 +2651,10 @@ mod tests {
         assert!(cons(&s).drift.is_empty());
     }
 
-    /// CT-WS-63 C6: a fragment not in the block is a pending warning, never an error.
+    /// CT-WS-68 C6: a fragment not in the block is a pending warning, never an error.
     #[test]
-    fn ct_ws_63_pending_is_a_warning() {
-        let s = synth("ct-ws-63-c6");
+    fn ct_ws_68_pending_is_a_warning() {
+        let s = synth("ct-ws-68-c6");
         let f = fragment_path("SEAM-07", "0.11", "01-next");
         s.w(&f, &format!("{}\n", row("0.11", "Next")));
         let c = cons(&s);
@@ -2669,8 +2669,8 @@ mod tests {
 
     /// An unmigrated document (no markers) is accepted with a `not migrated` warning; a fragment for it is refused.
     #[test]
-    fn ct_ws_63_unmigrated_document() {
-        let s = synth("ct-ws-63-unmigrated");
+    fn ct_ws_68_unmigrated_document() {
+        let s = synth("ct-ws-68-unmigrated");
         let path = "PLANS/architecture/seams/SEAM-07-s3-api.md";
         let old = s.r(path);
         let cut = old.find("## Changelog").unwrap();
@@ -2709,9 +2709,9 @@ mod tests {
         );
     }
 
-    /// CT-WS-63: the spec's kind set is closed, and every entry names its value.
+    /// CT-WS-68: the spec's kind set is closed, and every entry names its value.
     #[test]
-    fn ct_ws_63_spec_kinds_closed() {
+    fn ct_ws_68_spec_kinds_closed() {
         let real = spec();
         let kinds: BTreeSet<&str> = real.entries.iter().map(|e| e.kind.as_str()).collect();
         assert_eq!(
@@ -2761,8 +2761,8 @@ mod tests {
 
     /// The seams.rs catalogue walk is recursive: a `changelog/SEAM-NN/` tree raises no INV-WS-30 finding.
     #[test]
-    fn ct_ws_63_changelog_tree_is_not_a_document() {
-        let s = synth("ct-ws-63-walk");
+    fn ct_ws_68_changelog_tree_is_not_a_document() {
+        let s = synth("ct-ws-68-walk");
         let cat = cat_of(&s);
         let docs = cat
             .seam
@@ -2793,7 +2793,7 @@ mod tests {
     /// The version-literal check (owner ruling on A2): DENY a literal equal to the seam's current version, compared or
     /// set; PRESERVE a comparison with the constant, another version, a string's content and the derived declaration.
     #[test]
-    fn ct_ws_63_version_literals() {
+    fn ct_ws_68_version_literals() {
         let p = "crates/nv-stx-s3/tests/t.rs";
         for deny in [
             "assert_eq!(nv_stx_s3::SEAM_VERSION, \"0.10\");",
@@ -2832,7 +2832,7 @@ mod tests {
 
     /// The version-literal check on the real tree: only allow-listed sites remain, and every allow-list entry is used.
     #[test]
-    fn ct_ws_63_version_literals_real_tree() {
+    fn ct_ws_68_version_literals_real_tree() {
         let root = crate::root();
         let mut f = Findings::default();
         let ws = crate::workspace::Workspace::load(&root).unwrap();
@@ -2859,11 +2859,11 @@ mod tests {
         p
     }
 
-    /// CT-WS-64: a stamp applies the pending fragment to every derived kind, leaves look-alikes alone, and a second
+    /// CT-WS-69: a stamp applies the pending fragment to every derived kind, leaves look-alikes alone, and a second
     /// run writes nothing.
     #[test]
-    fn ct_ws_64_stamp_applies_and_is_idempotent() {
-        let s = synth("ct-ws-64-apply");
+    fn ct_ws_69_stamp_applies_and_is_idempotent() {
+        let s = synth("ct-ws-69-apply");
         assert!(
             plan(&s.0, &[]).unwrap().changes.is_empty(),
             "PRESERVE: a stamped tree"
@@ -2940,10 +2940,10 @@ mod tests {
         );
     }
 
-    /// CT-WS-64: `--seam` limits the stamp; drift lines name path, line, wanted and present value.
+    /// CT-WS-69: `--seam` limits the stamp; drift lines name path, line, wanted and present value.
     #[test]
-    fn ct_ws_64_select_and_drift_lines() {
-        let s = synth("ct-ws-64-select");
+    fn ct_ws_69_select_and_drift_lines() {
+        let s = synth("ct-ws-69-select");
         s.w(
             &fragment_path("SEAM-07", "0.11", "01-next"),
             &format!("{}\n", row("0.11", "Next")),
@@ -2969,10 +2969,10 @@ mod tests {
         assert_eq!(porcelain(&p), p.changes.keys().cloned().collect::<Vec<_>>());
     }
 
-    /// CT-WS-64 exits: `--check` is 1 with pending or drift and 0 on a stamped tree; bad input is 3; usage is 2.
+    /// CT-WS-69 exits: `--check` is 1 with pending or drift and 0 on a stamped tree; bad input is 3; usage is 2.
     #[test]
-    fn ct_ws_64_exits() {
-        let s = synth("ct-ws-64-exits");
+    fn ct_ws_69_exits() {
+        let s = synth("ct-ws-69-exits");
         let a = |v: &[&str]| v.iter().map(|x| (*x).to_owned()).collect::<Vec<_>>();
         assert!(
             run_stamp(&s.0, &a(&["--check"])).unwrap(),
@@ -3041,11 +3041,11 @@ mod tests {
             .unwrap()
     }
 
-    /// CT-WS-64 and R2: `--patch` is deterministic, uses `a/`/`b/` repository-relative paths, applies with
+    /// CT-WS-69 and R2: `--patch` is deterministic, uses `a/`/`b/` repository-relative paths, applies with
     /// `git apply -p1` on a git copy, and that copy is then stamped. Falsification: the default prefixes do not apply.
     #[test]
-    fn ct_ws_64_patch_round_trip() {
-        let s = synth("ct-ws-64-patch");
+    fn ct_ws_69_patch_round_trip() {
+        let s = synth("ct-ws-69-patch");
         s.w(
             &fragment_path("SEAM-07", "0.11", "01-next"),
             &format!("{}\n", row("0.11", "Next")),
@@ -3071,7 +3071,7 @@ mod tests {
         assert!(sh(&s.0, &["init", "-q", "-b", "main"]).status.success());
         assert!(sh(&s.0, &["add", "-A"]).status.success());
         assert!(sh(&s.0, &["commit", "-q", "-m", "base"]).status.success());
-        let pf = s.0.join("../nvstx-ct-ws-64-patch.patch");
+        let pf = s.0.join("../nvstx-ct-ws-69-patch.patch");
         std::fs::write(&pf, &bad).unwrap();
         assert!(
             !sh(&s.0, &["apply", "-p1", "--check", pf.to_str().unwrap()])
@@ -3105,11 +3105,11 @@ mod tests {
         );
     }
 
-    /// CT-WS-64 derived-spec coverage: every line a stamp changes is derived (seam-derived.toml), and differs only in
+    /// CT-WS-69 derived-spec coverage: every line a stamp changes is derived (seam-derived.toml), and differs only in
     /// version and digest tokens (an oracle independent of the spec). Falsification: a non-derived line is caught.
     #[test]
-    fn ct_ws_64_derived_spec_coverage() {
-        let s = synth("ct-ws-64-cover");
+    fn ct_ws_69_derived_spec_coverage() {
+        let s = synth("ct-ws-69-cover");
         s.w(
             &fragment_path("SEAM-07", "0.11", "01-next"),
             &format!("{}\n", row("0.11", "Next")),
@@ -3162,10 +3162,10 @@ mod tests {
         }
     }
 
-    /// CT-WS-64 (R1): no entry matches a wire or format version line of the tree (every version-bearing line under
+    /// CT-WS-69 (R1): no entry matches a wire or format version line of the tree (every version-bearing line under
     /// `schemas/` that is not a seam-version header, and `schemas/rpc/features.toml`); positive control: the headers do.
     #[test]
-    fn ct_ws_64_wire_versions_never_derived() {
+    fn ct_ws_69_wire_versions_never_derived() {
         let root = crate::root();
         let spec = spec();
         let ver = Regex::new(r"(?i)version|\bv\d|minor|major").unwrap();
@@ -3217,11 +3217,11 @@ mod tests {
         );
     }
 
-    /// CT-WS-64 (A3): DENY a Version-row bump, a schema-header bump, a SEAM_VERSION bump and a hand-edited block row;
+    /// CT-WS-69 (A3): DENY a Version-row bump, a schema-header bump, a SEAM_VERSION bump and a hand-edited block row;
     /// PRESERVE a new fragment, a regenerated codegen line 1, a new schema file at the base version and a new crate.
     #[test]
-    fn ct_ws_64_derived_edits() {
-        let s = synth("ct-ws-64-edits");
+    fn ct_ws_69_derived_edits() {
+        let s = synth("ct-ws-69-edits");
         let spec = spec();
         let base = snapshot(&s);
         let doc = "PLANS/architecture/seams/SEAM-07-s3-api.md";
@@ -3288,10 +3288,10 @@ mod tests {
         assert!(e.is_empty(), "PRESERVE: {e:?}");
     }
 
-    /// CT-WS-64 (A4): a pure stamp diff needs no verification manifest; the same diff plus one non-derived line does.
+    /// CT-WS-69 (A4): a pure stamp diff needs no verification manifest; the same diff plus one non-derived line does.
     #[test]
-    fn ct_ws_64_pure_stamp_manifest_exemption() {
-        let s = synth("ct-ws-64-a4");
+    fn ct_ws_69_pure_stamp_manifest_exemption() {
+        let s = synth("ct-ws-69-a4");
         s.w(
             &fragment_path("SEAM-07", "0.11", "01-next"),
             &format!("{}\n", row("0.11", "Next")),
@@ -3318,11 +3318,11 @@ mod tests {
         );
     }
 
-    /// CT-WS-64 (A4, the I/O half `ci` calls): against a real base revision, a stamp-only working tree is a pure stamp;
+    /// CT-WS-69 (A4, the I/O half `ci` calls): against a real base revision, a stamp-only working tree is a pure stamp;
     /// one more non-derived line, or a fragment file, is not. `--derived-edits` lists the stamp's edits (exit 1).
     #[test]
-    fn ct_ws_64_pure_stamp_against_git_base() {
-        let s = synth("ct-ws-64-a4-git");
+    fn ct_ws_69_pure_stamp_against_git_base() {
+        let s = synth("ct-ws-69-a4-git");
         s.w(
             &fragment_path("SEAM-07", "0.11", "01-next"),
             &format!("{}\n", row("0.11", "Next")),
@@ -3361,10 +3361,10 @@ mod tests {
         );
     }
 
-    /// CT-WS-64 (A5, option (a)): dist refuses drift and only notes pending fragments, at every profile; package-core
+    /// CT-WS-69 (A5, option (a)): dist refuses drift and only notes pending fragments, at every profile; package-core
     /// (strict) refuses both.
     #[test]
-    fn ct_ws_64_dist_gate() {
+    fn ct_ws_69_dist_gate() {
         assert_eq!(dist_decision(&StampState::Clean, true), Ok(None));
         assert_eq!(dist_decision(&StampState::Clean, false), Ok(None));
         assert_eq!(
@@ -3381,7 +3381,7 @@ mod tests {
                 "DENY drift"
             );
         }
-        let s = synth("ct-ws-64-a5");
+        let s = synth("ct-ws-69-a5");
         assert_eq!(stamp_state(&s.0), StampState::Clean);
         assert!(strict_check(&s.0).is_ok());
         assert_eq!(
@@ -3416,11 +3416,11 @@ mod tests {
         assert!(strict_check(&s.0).is_err());
     }
 
-    /// CT-WS-64 (CT-WS-16 exemption, token level): a stamp-only change is pure; a derived line extended with code, a
+    /// CT-WS-69 (CT-WS-16 exemption, token level): a stamp-only change is pure; a derived line extended with code, a
     /// derived-shaped line inserted or deleted, and trailing text after a schema-header comment are not.
     #[test]
-    fn ct_ws_64_pure_stamp_is_token_level() {
-        let s = synth("ct-ws-64-token");
+    fn ct_ws_69_pure_stamp_is_token_level() {
+        let s = synth("ct-ws-69-token");
         s.w(
             &fragment_path("SEAM-07", "0.11", "01-next"),
             &format!("{}\n", row("0.11", "Next")),
@@ -3499,8 +3499,8 @@ mod tests {
     /// CT-WS-16 with a non-ASCII path: ci's changed-file list names it raw (git quotes it otherwise), the pure-stamp
     /// check reads it in both trees, and a path missing from both (a quoted name) is never pure.
     #[test]
-    fn ct_ws_64_pure_stamp_non_ascii_and_missing_paths() {
-        let s = synth("ct-ws-64-quoted");
+    fn ct_ws_69_pure_stamp_non_ascii_and_missing_paths() {
+        let s = synth("ct-ws-69-quoted");
         let odd = "schemas/s3/\u{e9}t\u{e9}.v1.yaml";
         s.w(
             odd,
@@ -3558,8 +3558,8 @@ mod tests {
     /// JSON header entry takes one key per line), would stay behind. A version-carrying constant the spec cannot see
     /// (`pub(crate)`) is caught earlier, on the committed tree, by the version-literal check.
     #[test]
-    fn ct_ws_64_stamped_view_checked() {
-        let s = synth("ct-ws-64-r2");
+    fn ct_ws_69_stamped_view_checked() {
+        let s = synth("ct-ws-69-r2");
         let pkgs = synth_pkgs(&s);
         let mut f = Findings::default();
         check_seams(&s.0, &pkgs, &cat_of(&s), &mut f);
@@ -3608,13 +3608,13 @@ mod tests {
         ]
     }
 
-    /// CT-WS-64 on a copy of the real tree (migrated in memory when it is not yet): one synthetic fragment per seam, a
+    /// CT-WS-69 on a copy of the real tree (migrated in memory when it is not yet): one synthetic fragment per seam, a
     /// stamp, then (1) every changed line is derived and differs only in version and digest tokens, (2) the stamped
     /// view passes check-schemas, the catalogue, SEAM_VERSION and codegen checks, (3) a second stamp writes nothing.
     #[test]
-    fn ct_ws_64_real_tree_stamp_dry_run() {
+    fn ct_ws_69_real_tree_stamp_dry_run() {
         let root = crate::root();
-        let s = Scratch::new("ct-ws-64-real");
+        let s = Scratch::new("ct-ws-69-real");
         copy_real_tree(&root, &s);
         let cat = cat_of(&s);
         for e in &cat.seam {

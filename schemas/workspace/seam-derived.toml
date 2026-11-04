@@ -1,7 +1,7 @@
 # x-nv-stx-seam: SEAM-01
 # x-nv-stx-seam-version: 0.57
 #
-# The derived seam regions (SEAM-01 §3.21; INV-WS-62). These are the lines `cargo xtask seam-stamp` writes from the
+# The derived seam regions (SEAM-01 §3.21; INV-WS-63). These are the lines `cargo xtask seam-stamp` writes from the
 # changelog fragments under PLANS/architecture/seams/changelog/SEAM-NN/<version>-<slug>.md. A PR adds a fragment and
 # never changes the version value of one of these lines by hand (`seam_stamp::derived_edits` defines a forbidden edit);
 # the train's stamp PR applies them. Read by xtask (seam-stamp, seam-changelog, check-seams, the CT-WS-16 pure-stamp
@@ -22,7 +22,7 @@
 #
 # Never derived: wire and format versions (rpc-v1 minors, record and format schema versions, feature bits, ABI
 # versions, the SEAM-10 shim's NVSTX_*_SEAM_VERSION defines and their bindgen copies, the SEAM-19 .nvx fixtures'
-# seam_version). xtask's ct_ws_64 tests assert that no entry matches any version-bearing line of the tree under
+# seam_version). xtask's ct_ws_69 tests assert that no entry matches any version-bearing line of the tree under
 # schemas/ outside the headers, nor schemas/rpc/features.toml.
 
 # The seam document's header row `| Version | 0.48 (draft for M0 freeze) |`: only the first token is derived.
