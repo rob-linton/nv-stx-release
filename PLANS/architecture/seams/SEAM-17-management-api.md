@@ -3,7 +3,7 @@
 | Field | Value |
 |---|---|
 | Seam ID / slug / code | SEAM-17 / management-api / MGT |
-| Version | 0.14 (draft for M0 freeze) |
+| Version | 0.15 (draft for M0 freeze) |
 | Status | Draft: [ARCH] items are architecture decisions; [PROPOSED] items need M0 review |
 | Date | 2 November 2026 |
 | Guarding skill | `.claude/skills/nv-stx-seam-management-api/SKILL.md` |
@@ -611,8 +611,16 @@ sequenceDiagram
   end
 ```
 
-If the journal append fails, nothing is acknowledged and the response is 503 kind `resource_exhausted`
-(`MGT_LOCAL_PERSIST_FAILED`); read-only diagnosis stays available [ARCH] (ADMIN §1.1 L36; MVP §3 L206). An administrator is never told a
+If the journal append fails, nothing is acknowledged; read-only diagnosis stays available [ARCH] (ADMIN §1.1 L36;
+MVP §3 L206). (0.15) Which error depends on whether the batch can have reached the file [PROPOSED] (SEAM-20
+INV-ERR-13; nv-stx ruling, 4 November 2026):
+- refused before the batch's first `write()` (state budget refused, journal `ReadOnly` or damaged, journal not
+  openable): 503 kind `resource_exhausted` (`MGT_LOCAL_PERSIST_FAILED`, effect `none`);
+- the `write()` or `fdatasync()` itself failed: the batch may or may not be durable, so the response is SEAM-20
+  `ERR_OUTCOME_UNKNOWN` (kind `outcome_unknown`, effect `unknown`, retry `reconcile`) with a
+  `ReconcileRef::Operation`, and the restart replay decides the outcome. The store stays refused until that replay.
+
+An administrator is never told a
 committed action was rolled back because the client cancelled [ARCH] (ADMIN §3 L101).
 
 ### 3.7 Long-running operations
@@ -740,7 +748,7 @@ proposes names and meanings, SEAM-20 approves kind, retry and effect; ordinals a
 
 | Ordinal | Code | Kind | HTTP | Retry | Meaning | Source |
 |---|---|---|---|---|---|---|
-| 1 | `MGT_LOCAL_PERSIST_FAILED` | `resource_exhausted` | 503 | `after_change` | The host journal cannot durably record the mutation or its audit record (I/O error, journal `ReadOnly`, state budget full); nothing acknowledged | [ARCH] (ADMIN §1.1 L36; MVP §3 L206) |
+| 1 | `MGT_LOCAL_PERSIST_FAILED` | `resource_exhausted` | 503 | `after_change` | The host journal refused the batch holding the mutation or its audit record before writing it (journal `ReadOnly` or damaged, state budget full, journal not openable); nothing written, nothing acknowledged. (0.15) A failed `write()` or `fdatasync()` is SEAM-20 `ERR_OUTCOME_UNKNOWN` instead (§3.6) | [ARCH] (ADMIN §1.1 L36; MVP §3 L206) |
 | 2 | `MGT_MODE_ENTRY_REJECTED` | `state_conflict` | 409 | `after_change` | Development entry preconditions unmet; `params.reasons[]` names each failed check (§3.18.2); nothing discarded or migrated | [ARCH] (PDE §3 L58; MVP §3 L252) |
 | 3 | `MGT_FIELD_INVALID` | `validation_failed` | 422 | `no` | One or more fields failed schema or semantic validation; details in `field_errors[]` | [ARCH] (PCFG §4 L93) |
 | 4 | `MGT_FIELD_NOT_INTEGER` | `validation_failed` | 422 | `no` | Field-error code: a fraction or non-integer token for an `integer` field | [ARCH] (PCFG §2 L29) |
@@ -1160,6 +1168,39 @@ The batch rule (SEAM-19 adopts it) [PROPOSED; ARCH ordering (ADMIN §3 L100)]: a
 SEAM-19 batch (`batch_start` … `batch_end`) containing the changed records, its `Operation`, its
 `IdempotencyRecord` and its `AuditRecord`, acknowledged after one `fdatasync`; a batch without `batch_end` at
 replay time is discarded as a whole. Group commit may combine batches arriving within 5 ms [PROPOSED].
+
+(0.15) [PROPOSED] **The `0x8023` `EnrollmentClaim` payload, version 1** (`host-journal-mgt.v1.cddl`; WP-D0-05 S4b).
+This seam defines every byte of it: the envelope and the kind-4 `node_activation` body.
+- **Envelope** `enrollment-claim-v1 = {1: kind, 2: body}`. `kind` is the §3.17.1 code, 1..5; any other kind is
+  refused. A kind-4 body must decode as `node-activation-claim-v1`. Bodies of kinds 1, 2, 3 and 5 are well-formed
+  nvstx-dcbor-v1 items that the node-activation reader does not interpret. Their CDDL comes with their slices (the
+  console sub-map from SEAM-23's `host-journal-con.v1.cddl`).
+- **Kind-4 body** `node-activation-claim-v1`:
+
+  | Key | Field | Rule |
+  |---|---|---|
+  | 1 | `claim_id` | 16-byte `EnrollmentClaimId` |
+  | 2 | `secret_hash` | SHA-256 (32 bytes) of the secret's text; never the secret |
+  | 3 | `secret_generation` | uint ≥ 1 |
+  | 4 | `state` | 1 open, 2 consumed |
+  | 5 | `consumed_by` | 16-byte `PrincipalId`, present exactly when the state is consumed |
+  | 6 | `rev` | uint ≥ 1 |
+  | 7 | `realm` | the node realm's 16-byte `RealmId` |
+
+  The node realm is written once, with the claim, and reused at every start, never minted again (SEAM-14 §3.19).
+  There is no expiry field yet: the claim lifetime is open (S4 gate S4-4) and arrives as payload version 2.
+- **Common rules.** Integer keys and `payload_version = 1`; an unknown key or an unknown version is refused.
+- **Codec.** `nv_stx_auth::node::journal`. The crate that owns SEAM-14's `ActivationClaim` implements this seam's
+  bytes, so it consumes SEAM-17 here. Golden vectors come from the independent reference
+  `tools/fixture-ref/auz_host_journal_ref.py`.
+- **Fold.** A reader folds `0x8023` kind-4 records in journal order, and the latest is the claim. These are
+  corruption, never "latest wins", and leave the store refused (`MGT_LOCAL_PERSIST_FAILED` for mutations, never an
+  unclaimed node) [ARCH] (ADMIN §1.1 L36):
+  - a second `claim_id` or a changed `realm`;
+  - a `rev` that does not increase;
+  - `consumed` followed by `open`.
+
+  A consume writes the consumed claim and the first administrator's `0x8060` in one batch.
 
 [PROPOSED] Forbidden content, enforced by a schema lint on `host-journal-mgt.v1.cddl` and on the decoded journal:
 tenant, namespace or bucket records, object names, product local-user records, billing records, secret values or
@@ -3148,7 +3189,8 @@ Management errors are SEAM-20 problem documents (§3.8): clients classify by the
 [ARCH] If the host cannot safely persist a mutation or its audit record it rejects the mutation and keeps
 read-only diagnosis; exhausted state/reserves make affected mutations fail explicitly; reserve capacity for
 diagnosis and recovery (ADMIN §1.1 L36; MVP §3 L204-L206). [PROPOSED] Failures map to kind `resource_exhausted`
-with `detail_code` `MGT_LOCAL_PERSIST_FAILED` (I/O error, SEAM-19 journal state `ReadOnly`, state budget full) or
+with `detail_code` `MGT_LOCAL_PERSIST_FAILED` (refused before the first write: SEAM-19 journal state `ReadOnly`,
+state budget full; (0.15) a failed `write()` or `fdatasync()` is SEAM-20 `ERR_OUTCOME_UNKNOWN`, §3.6) or
 `TEL_AUDIT_RESERVE_FULL` (audit reserve tier reached, SEAM-18 §3.9); recovery, local-only and teardown batches
 use the reserve (SEAM-19 §3.20) so an operator can always remove a broken provider or reduce state.
 
@@ -3773,3 +3815,18 @@ skill `.claude/skills/nv-stx-seam-management-api/SKILL.md` and the router skill 
   - **§3.15:** the reconciliation paragraph names `upgrade::committing_gate` and SEAM-19 §3.18.2's gate rule.
   - **Added:** CT-MGT-75. No INV or OD is added, renumbered or retired.
   - **Code:** `nv-stx-mgmt-api::upgrade` gains `committing_gate()`. `SEAM_VERSION` moves to 0.14.
+- 0.15, 4 November 2026 (lane nv-stx3, WP-D0-05 S4b; with SEAM-14 0.15 (nv-stx7), on whose PR it stacks;
+  provisional, renumbered at merge in merge order):
+  - **Why:** S4b persists the node activation claim in the host journal, and nothing defined `0x8023`'s bytes.
+    nv-stx ruled on 4 November 2026 that a failed `write()` or `fdatasync()` is an unknown outcome, not "nothing
+    applied".
+  - **§3.13.1:** a new paragraph gives the `0x8023` payload, version 1. It has the envelope `{1: kind, 2: body}` and
+    the kind-4 `node_activation` body (`claim_id`, `secret_hash`, `secret_generation`, `state`, `consumed_by`,
+    `rev`, `realm`). It also names the fold rules that count as corruption, and the codec home,
+    `nv_stx_auth::node::journal`. The owner column is unchanged and still copies SEAM-19.
+  - **New schema:** `schemas/records/mgmt/host-journal-mgt.v1.cddl`.
+  - **Persist failures (§3.6, the §3.8 `MGT_LOCAL_PERSIST_FAILED` row, §3.28):** the code now covers only a batch
+    refused before its first write. A failed `write()` or `fdatasync()` is SEAM-20 `ERR_OUTCOME_UNKNOWN` with a
+    `ReconcileRef::Operation` (SEAM-20 INV-ERR-13). The registered message ("nothing was applied") already says this.
+  - **IDs:** no INV, CT or OD is added, renumbered or retired.
+  - **Code:** `SEAM_VERSION` moves to 0.15. The codec lands in nv-stx-auth, whose `seams-consumed` gains SEAM-17.
