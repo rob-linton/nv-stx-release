@@ -1,0 +1,106 @@
+# x-nv-stx-seam: SEAM-01
+# x-nv-stx-seam-version: 0.57
+#
+# The derived seam regions (SEAM-01 §3.21; INV-WS-63). These are the lines `cargo xtask seam-stamp` writes from the
+# changelog fragments under PLANS/architecture/seams/changelog/SEAM-NN/<version>-<slug>.md. A PR adds a fragment and
+# never changes the version value of one of these lines by hand (`seam_stamp::derived_edits` defines a forbidden edit);
+# the train's stamp PR applies them. Read by xtask (seam-stamp, seam-changelog, check-seams, the CT-WS-16 pure-stamp
+# exemption, dist) and by the build train. Unversioned append-only registry (SEAM-01 §3.18 case (c)).
+#
+# Each [[derived]] entry:
+#   kind        one of the closed set version-row | catalogue | version-const | seam-version-const | schema-header |
+#               codegen-hash | changelog-block; check-seams refuses any other kind
+#   paths       globs of repository paths (`*` stays inside one path segment, `**` crosses segments)
+#   exclude     globs taken out of `paths`
+#   line        a regex matched against each line; the named group `version` is the derived value (codegen-hash names
+#               `source` and `output`, the two digests, or `version` for a body line that embeds a seam version);
+#               a `seam` group, when present, names the seam (SEAM_VERSIONS pairs), else the kind's rule finds it
+#   require     optional regex the whole line must also match (then every match of `line` on it counts)
+#   max-line    optional: only the first N lines of a file (the check-schemas header window is 15)
+#   first-only  optional: only the first matching line of a file
+#   begin, end  changelog-block only: the marker lines; every line from begin to end is derived
+#
+# Never derived: wire and format versions (rpc-v1 minors, record and format schema versions, feature bits, ABI
+# versions, the SEAM-10 shim's NVSTX_*_SEAM_VERSION defines and their bindgen copies, the SEAM-19 .nvx fixtures'
+# seam_version). xtask's ct_ws_69 tests assert that no entry matches any version-bearing line of the tree under
+# schemas/ outside the headers, nor schemas/rpc/features.toml.
+
+# The seam document's header row `| Version | 0.48 (draft for M0 freeze) |`: only the first token is derived.
+[[derived]]
+kind       = "version-row"
+paths      = ["PLANS/architecture/seams/SEAM-*.md"]
+line       = '^\| Version \| (?P<version>\d+\.\d+)(?: [^|]*)? \|$'
+first-only = true
+
+# The generated Changelog block of each seam document.
+[[derived]]
+kind  = "changelog-block"
+paths = ["PLANS/architecture/seams/SEAM-*.md"]
+begin = '^<!-- nv-stx:seam-changelog begin .*-->$'
+end   = '^<!-- nv-stx:seam-changelog end -->$'
+
+# The `version = "…"` line of each [[seam]] of the catalogue (the seam is the table's `id`).
+[[derived]]
+kind  = "catalogue"
+paths = ["schemas/workspace/seam-catalogue.toml"]
+line  = '^version\s*=\s*"(?P<version>\d+\.\d+)"\s*$'
+
+# A catalogue [[version-const]] (today SEAM-22 ADMIN_SEAM_VERSION); the seam is the catalogue entry naming the file
+# and the constant.
+[[derived]]
+kind  = "version-const"
+paths = ["crates/*/src/**.rs", "services/*/src/**.rs", "providers/*/src/**.rs", "tools/*/src/**.rs"]
+line  = '''^\s*pub\s+const\s+(?P<name>[A-Z][A-Z0-9_]*_SEAM_VERSION)\s*:\s*&(?:'static\s+)?str\s*=\s*"(?P<version>\d+\.\d+)"\s*;\s*$'''
+
+# An owning crate's SEAM_VERSION (public or, in a proc-macro crate, private); the seam is the crate's first
+# `seams-owned` entry.
+[[derived]]
+kind  = "seam-version-const"
+paths = ["crates/*/src/**.rs", "services/*/src/**.rs", "providers/*/src/**.rs", "tools/*/src/**.rs", "tests/*/src/**.rs", "plugins/*/src/**.rs"]
+line  = '''^\s*(?:pub(?:\([a-z]+\))?\s+)?const\s+SEAM_VERSION\s*:\s*&(?:'static\s+)?str\s*=\s*"(?P<version>\d+\.\d+)"\s*;\s*$'''
+
+# A multi-seam crate's SEAM_VERSIONS pairs, on the declaring line; the seam is each pair's first element.
+[[derived]]
+kind    = "seam-version-const"
+paths   = ["crates/*/src/**.rs", "services/*/src/**.rs", "providers/*/src/**.rs", "tools/*/src/**.rs", "tests/*/src/**.rs", "plugins/*/src/**.rs"]
+require = '^\s*pub\s+const\s+SEAM_VERSIONS\s*:\s*&\[\(&str,\s*&str\)\]\s*=\s*&\[\s*(?:\(\s*"SEAM-\d{2}"\s*,\s*"\d+\.\d+"\s*\)\s*,?\s*)+\]\s*;\s*$'
+line    = '\(\s*"(?P<seam>SEAM-\d{2})"\s*,\s*"(?P<version>\d+\.\d+)"\s*\)'
+
+# Schema headers (SEAM-01 §3.18; the forms `schemas::header` reads, in its 15-line window); the seam is the file's
+# own `x-nv-stx-seam`. JSON key form:
+[[derived]]
+kind     = "schema-header"
+paths    = ["schemas/**.json"]
+exclude  = ["schemas/**/fixtures/**"]
+line     = '^\s*"x-nv-stx-seam-version"\s*:\s*"(?P<version>\d+\.\d+)"\s*,?\s*$'
+max-line = 15
+
+# TOML key form (the SEAM-20 §3.4 error fragments):
+[[derived]]
+kind     = "schema-header"
+paths    = ["schemas/**.toml"]
+exclude  = ["schemas/**/fixtures/**"]
+line     = '^x-nv-stx-seam-version\s*=\s*"(?P<version>\d+\.\d+)"\s*$'
+max-line = 15
+
+# Comment form (`#`, `//`, `<!--`, `*`, `--`, CDDL `;`, or none):
+[[derived]]
+kind     = "schema-header"
+paths    = ["schemas/**"]
+exclude  = ["schemas/**/fixtures/**"]
+line     = '^\s*(?:#|//|<!--|\*|--|;)?\s*x-nv-stx-seam-version:\s*(?P<version>\d+\.\d+)(?:\s*-->)?\s*$'
+max-line = 15
+
+# Line 1 of every generated file: both digests change when a schema header above changes (SEAM-01 §3.17).
+[[derived]]
+kind     = "codegen-hash"
+paths    = ["crates/*/src/generated/**.rs"]
+line     = '^// @generated by \S+ \S+; source: \S+ sha256:(?P<source>[0-9a-f]{64}); output sha256:(?P<output>[0-9a-f]{64})$'
+max-line = 1
+
+# A generated body line that embeds a seam version: id_kinds.rs line 2 `(SEAM-02 0.27)`.
+[[derived]]
+kind     = "codegen-hash"
+paths    = ["crates/nv-stx-types/src/generated/id_kinds.rs"]
+line     = '^// The ID-kind registry of SEAM-02 §3\.2, generated from \S+ \(SEAM-02 (?P<version>\d+\.\d+)\)\. Included by `id\.rs`$'
+max-line = 2

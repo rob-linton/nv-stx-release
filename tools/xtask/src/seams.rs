@@ -763,6 +763,9 @@ pub fn run(root: &Path, od_report: bool) -> Result<bool> {
         let ods = read(&root.join(OD_SCHEDULE)).ok();
         check_registry_files(&readme, ods.as_deref(), &mut f);
     }
+    // Changelog fragments (SEAM-01 0.57, INV-WS-63): C1-C6, the stamped view (R2), the version-literal check
+    let pkgs: Vec<Pkg> = ws.pkgs.values().cloned().collect();
+    crate::seam_stamp::check_seams(root, &pkgs, &cat, &mut f);
     let mut sites = Vec::new();
     for p in tag_files(root) {
         let text = read(&p).unwrap_or_default();
@@ -1440,5 +1443,113 @@ mod tests {
             );
         }
         std::fs::remove_dir_all(&tmp).ok();
+    }
+
+    /// One fragment PR: a branch off `main` adding one changelog fragment (the SEAM-01 0.57 recipe).
+    fn fragment_pr(dir: &Path, branch: &str, seam: &str, version: &str, slug: &str) {
+        use crate::seam_stamp::{fragment_path, testutil::row};
+        assert!(
+            git(dir, &["checkout", "-q", "-b", branch, "main"])
+                .status
+                .success()
+        );
+        let p = fragment_path(seam, version, slug);
+        std::fs::write(dir.join(&p), format!("{}\n", row(version, branch))).unwrap();
+        assert!(git(dir, &["add", &p]).status.success());
+        assert!(git(dir, &["commit", "-q", "-m", branch]).status.success());
+        let names = git(dir, &["diff", "--name-only", "main", branch]);
+        assert_eq!(
+            String::from_utf8_lossy(&names.stdout).trim(),
+            p,
+            "harness: one fragment only"
+        );
+    }
+
+    /// The same change the old way: the Version row, a row appended to the block and the catalogue version.
+    fn old_style_pr(dir: &Path, branch: &str, text: &str) {
+        use crate::seam_stamp::{END_MARKER, testutil::row};
+        assert!(
+            git(dir, &["checkout", "-q", "-b", branch, "main"])
+                .status
+                .success()
+        );
+        let doc = "PLANS/architecture/seams/SEAM-07-s3-api.md";
+        let d = read(&dir.join(doc)).unwrap();
+        let d = edit_line(&d, "| Version |", |_| {
+            "| Version | 0.11 (draft for M0 freeze) |".into()
+        });
+        let d = d.replace(END_MARKER, &format!("{}\n{END_MARKER}", row("0.11", text)));
+        std::fs::write(dir.join(doc), d).unwrap();
+        let c = read(&dir.join("schemas/workspace/seam-catalogue.toml")).unwrap();
+        std::fs::write(
+            dir.join("schemas/workspace/seam-catalogue.toml"),
+            c.replace("version = \"0.10\"", "version = \"0.11\""),
+        )
+        .unwrap();
+        assert!(git(dir, &["commit", "-q", "-am", branch]).status.success());
+    }
+
+    /// CT-WS-70 (INV-WS-63, the merge half of CT-WS-41 restated for fragments): PRs A and B add fragments to the same
+    /// seam and version (different slugs) and C to another seam; they merge with `git merge` in all six orders with no
+    /// conflict, and `seam-stamp` then gives byte-identical trees. Falsification: the same change on A and B made the
+    /// pre-0.57 way (Version row, a Changelog row, the catalogue) conflicts in both orders.
+    #[test]
+    fn ct_ws_70_same_seam_fragments_merge_in_every_order() {
+        use crate::seam_stamp::testutil::{snapshot, synth};
+        use crate::seam_stamp::{apply, plan};
+        let s = synth("ct-ws-70-merge");
+        let dir = s.0.clone();
+        assert!(git(&dir, &["init", "-q", "-b", "main"]).status.success());
+        assert!(git(&dir, &["add", "-A"]).status.success());
+        assert!(git(&dir, &["commit", "-q", "-m", "base"]).status.success());
+        fragment_pr(&dir, "frag-a", "SEAM-07", "0.11", "01-a");
+        fragment_pr(&dir, "frag-b", "SEAM-07", "0.11", "02-b");
+        fragment_pr(&dir, "frag-c", "SEAM-01", "0.3", "01-c");
+        let mut stamped = Vec::new();
+        let orders = [
+            ("frag-a", "frag-b", "frag-c"),
+            ("frag-a", "frag-c", "frag-b"),
+            ("frag-b", "frag-a", "frag-c"),
+            ("frag-b", "frag-c", "frag-a"),
+            ("frag-c", "frag-a", "frag-b"),
+            ("frag-c", "frag-b", "frag-a"),
+        ];
+        for (x, y, z) in orders {
+            assert!(merges_cleanly(&dir, x, y), "{x} then {y} conflicts");
+            assert!(
+                git(&dir, &["merge", "-q", "--no-edit", z]).status.success(),
+                "{x}+{y} then {z} conflicts"
+            );
+            let p = plan(&dir, &[]).unwrap();
+            assert_eq!(p.pending.len(), 3, "harness: all three fragments pending");
+            apply(&dir, &p).unwrap();
+            assert!(plan(&dir, &[]).unwrap().changes.is_empty());
+            stamped.push(snapshot(&s));
+            assert!(git(&dir, &["reset", "-q", "--hard"]).status.success());
+            assert!(git(&dir, &["clean", "-q", "-fd"]).status.success());
+        }
+        assert_eq!(stamped.len(), 6, "harness: every order ran");
+        for (i, t) in stamped.iter().enumerate() {
+            assert_eq!(
+                t, &stamped[0],
+                "order {:?} converges to the same bytes as {:?}",
+                orders[i], orders[0]
+            );
+        }
+        let doc = &stamped[0]["PLANS/architecture/seams/SEAM-07-s3-api.md"];
+        assert!(
+            doc.contains("| Version | 0.11 (draft for M0 freeze) |"),
+            "{doc}"
+        );
+        old_style_pr(&dir, "old-a", "old a");
+        old_style_pr(&dir, "old-b", "old b");
+        assert!(
+            !merges_cleanly(&dir, "old-a", "old-b"),
+            "falsification: old-style edits must conflict"
+        );
+        assert!(
+            !merges_cleanly(&dir, "old-b", "old-a"),
+            "falsification: old-style edits must conflict"
+        );
     }
 }
