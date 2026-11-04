@@ -55,8 +55,9 @@ pub struct KindRow {
     pub details_schema: &'static str,
     /// Owning seam (`SEAM-NN`).
     pub owner_seam: &'static str,
-    /// Field 10 `action` may be 0 for this kind, on a `denied` outcome only: a denial before the operation was
-    /// known (a signature, parse or endpoint failure). Every other kind refuses action 0.
+    /// Field 10 `action` may be 0 for this kind, on a `denied` outcome only: a denial before the operation could be
+    /// classified (a request-head parse or endpoint-resolution refusal; a SigV4 or credential denial carries its
+    /// operation code, SEAM-18 §3.5). Every other kind refuses action 0.
     pub action_zero_pre_parse_denial: bool,
 }
 

@@ -634,6 +634,15 @@ def goldens():
               actor={"anonymous": {}}, target={"scope": {"kind": 1}}, action=0,
               outcome={"denied": {"reason": "S3_HEADER_SECTION_TOO_LARGE"}}, trace_id=REQ)
     g["s3-access-denied-pre-parse"] = ev
+    # an unknown access key, or a valid key of another namespace (§3.5 "No principal", R4): the operation is known,
+    # the actor is anonymous, the stream and target are the endpoint's namespace, the reason is the unknown-key code
+    ev = base(18, K_S3_DENIED)
+    ev.update(stream={"scope": dict(ns_scope), "stream_kind": 3},
+              source={"live": {"node_id": NODE, "service": "lb", "boot_epoch": 1}},
+              actor={"anonymous": {}}, target={"scope": dict(ns_scope), "resource_kind": "bucket",
+                                               "resource_id": BUCKET},
+              action=GET_OBJECT, outcome={"denied": {"reason": "AUZ_CREDENTIAL_UNKNOWN"}}, trace_id=REQ)
+    g["s3-access-denied-unknown-key"] = ev
     # unknown kinds are kept and rendered unknown(<code>)
     ev = base(12, 0x000F0001)
     g["unknown-kind"] = ev
