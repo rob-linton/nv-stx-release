@@ -4407,6 +4407,24 @@ mod tests {
         scan
     }
 
+    /// Records `want` as missed when `f` lacks it, so a DENY test reports every missing INV-WS-62 finding at once (a
+    /// mutant that disables a rule then names every DENY case it turns red, not only the first).
+    fn miss(f: &Findings, want: &str, misses: &mut Vec<String>) {
+        if !f.has(want) {
+            misses.push(format!("{want}\n    got: {:?}", f.errors));
+        }
+    }
+
+    /// Fails with every missed finding.
+    fn assert_no_misses(misses: &[String]) {
+        assert!(
+            misses.is_empty(),
+            "{} INV-WS-62 finding(s) missing:\n{}",
+            misses.len(),
+            misses.join("\n")
+        );
+    }
+
     /// `from` with one first-party edge to `to` of the given kind.
     fn edge(from: &str, to: &str, kind: DepKind, optional: bool) -> Pkg {
         let mut p = test_pkg(from, meta(None), &[to]);
@@ -4497,6 +4515,7 @@ mod tests {
     /// package, the file and line, and the identifier.
     #[test]
     fn ct_ws_63_core_identifiers_with_attestation_names_are_refused() {
+        let mut misses = Vec::new();
         for (i, (id, src)) in [
             ("Tpm20QuoteV1", "pub enum F { Tpm20QuoteV1 }\n"),
             ("tpm2", "use x::tpm2;\n"),
@@ -4517,7 +4536,7 @@ mod tests {
             let f = scan62(vec![p]).findings;
             let want =
                 format!("INV-WS-62: (c) nv-stx-identity: src/lib.rs:1: identifier `{id}` carries");
-            assert!(f.has(&want), "{id}: {f:?}");
+            miss(&f, &want, &mut misses);
         }
         let p = src_pkg(
             "nv-stx-agent",
@@ -4535,8 +4554,9 @@ mod tests {
             "INV-WS-62: (c) nv-stx-agent: tests/t.rs:2: identifier `tpm_quote_roundtrip`",
             "INV-WS-62: (c) nv-stx-agent: build.rs:2: identifier `spdm`",
         ] {
-            assert!(f.has(want), "{want}: {f:?}");
+            miss(&f, want, &mut misses);
         }
+        assert_no_misses(&misses);
     }
 
     /// CT-WS-63 (INV-WS-62 rule (d)), DENY: a product literal with a banned token is refused unless it equals an allowed
@@ -4583,6 +4603,7 @@ mod tests {
             ],
         );
         let f = scan62(vec![identity, verifier, agent, kms]).findings;
+        let mut misses = Vec::new();
         let none = "and equals no [attestation-boundary] allowed-literals entry (exact match)";
         for want in [
             format!("INV-WS-62: (d) nv-stx-identity: src/lib.rs:1: product literal \"tpm2-quote\" carries the banned token `tpm` {none}"),
@@ -4595,8 +4616,9 @@ mod tests {
             "INV-WS-62: (d) nv-stx-agent: src/lib.rs:2: product literal \"provider-attest-tpm\" carries the banned token `tpm`; it is an allowed literal only in [\"nv-stx-verifier\"]".to_owned(),
             format!("INV-WS-62: (d) nv-stx-kms-core: tests/shared.rs (included from src/lib.rs):1: product literal \"pcr-bank\" carries the banned token `pcr` {none}"),
         ] {
-            assert!(f.has(&want), "{want}: {f:?}");
+            miss(&f, &want, &mut misses);
         }
+        assert_no_misses(&misses);
     }
 
     /// CT-WS-63 (INV-WS-62 rule (b)). DENY: a core feature naming a format (`verify-tpm` on nv-stx-identity,
@@ -4614,6 +4636,7 @@ mod tests {
             }
             p
         };
+        let mut misses = Vec::new();
         let f = scan62(vec![
             with("nv-stx-identity", &[("verify-tpm", &[])]),
             with("nv-stx-agent", &[("collect-spdm", &[])]),
@@ -4632,7 +4655,7 @@ mod tests {
             "INV-WS-62: (b) nv-stx-verifier: feature `provider-attest-tpm` carries the banned token `tpm`",
             "INV-WS-62: (b) nv-stx-verifier: feature `provider-attest-tpm2` carries the banned token `tpm`",
         ] {
-            assert!(f.has(want), "{want}: {f:?}");
+            miss(&f, want, &mut misses);
         }
         for default in [&["verify"][..], &["full"][..]] {
             let p = with(
@@ -4640,13 +4663,16 @@ mod tests {
                 &[("default", default), ("full", &["verify"]), ("verify", &[])],
             );
             let f = scan62(vec![p]).findings;
-            assert!(
-                f.has(
-                    "INV-WS-62: (b) nv-stx-attest-tpm: its `default` feature set enables `verify`"
-                ),
-                "{default:?}: {f:?}"
-            );
+            let want =
+                "INV-WS-62: (b) nv-stx-attest-tpm: its `default` feature set enables `verify`";
+            if !f.has(want) {
+                misses.push(format!(
+                    "{want} (default = {default:?})\n    got: {:?}",
+                    f.errors
+                ));
+            }
         }
+        assert_no_misses(&misses);
         let verifier = service_from_manifest(
             "nv-stx-verifier",
             include_str!("../../../services/nv-stx-verifier/Cargo.toml"),
@@ -4693,6 +4719,7 @@ mod tests {
     fn ct_ws_63_edges_to_attestation_providers_are_confined() {
         let l = layers();
         let only = "only the linker nv-stx-verifier may depend on an attestation provider";
+        let mut misses = Vec::new();
         for (p, want) in [
             (
                 edge("nv-stx-identity", TPM, DepKind::Dev, false),
@@ -4732,8 +4759,9 @@ mod tests {
             ),
         ] {
             let f = attestation_scan(&ws(vec![p]), &l).findings;
-            assert!(f.has(&want), "{want}: {f:?}");
+            miss(&f, &want, &mut misses);
         }
+        assert_no_misses(&misses);
         // the older rules do not see the T-layer edge or a build edge of an artifact to a provider
         let t = ws(vec![edge("nv-stx-scenarios", TPM, DepKind::Normal, false)]);
         let f = only_edges(&t, &l);
@@ -4886,6 +4914,7 @@ mod tests {
         assert_eq!(paths, ["nv_stx_attest_bf3", "nv_stx_attest_tpm"]);
         // the paired negatives: the tool's source as a core crate, the member's under nv-stx-identity, `"generic tpm"`
         // outside #[cfg(test)], and the linker's crate path in another package
+        let mut misses = Vec::new();
         let f = scan62(vec![
             src_pkg("nv-stx-kernel", "p-neg-kernel", &[("src/lib.rs", tool_src)]),
             src_pkg(
@@ -4913,8 +4942,9 @@ mod tests {
             "INV-WS-62: (d) nv-stx-identity: src/lib.rs:2: product literal \"generic tpm\"",
             "INV-WS-62: (c) nv-stx-agent: src/lib.rs:1: identifier `nv_stx_attest_tpm`",
         ] {
-            assert!(f.has(want), "{want}: {f:?}");
+            miss(&f, want, &mut misses);
         }
+        assert_no_misses(&misses);
     }
 
     /// CT-WS-63 (INV-WS-62; plan-check M2, M6): the tables. PRESERVE: the committed tables pass. DENY, each one edit to
@@ -4941,6 +4971,7 @@ mod tests {
             text.replacen(from, to, 1)
         };
         let t = "INV-WS-62: [attestation-boundary]";
+        let mut misses = Vec::new();
         for (changed, want) in [
             (
                 edit("\"tpm\", \"tss\", \"pcr\"", "\"tpm\", \"pcr\""),
@@ -4993,8 +5024,9 @@ mod tests {
             ),
         ] {
             let f = table(&changed, &none);
-            assert!(f.has(&want), "{want}: {f:?}");
+            miss(&f, &want, &mut misses);
         }
+        assert_no_misses(&misses);
         let unregistered = ws(vec![test_pkg(
             "nv-stx-attest-nitro",
             meta(Some("static")),
