@@ -60,6 +60,7 @@ use nv_stx_types::id::{CommitId, InternalGenerationId, ManifestId};
 use super::digest::{PIPELINE_DIGEST_ALG, pipeline_digest};
 use super::engine::{MAX_INLINE_RECORDS, PutCondition, PutRequest};
 use super::put::{PermitVerdict, RAW};
+use super::write::LostAt;
 
 /// The record format version of the skeleton's raw records (SEAM-04 v1).
 pub const RECORD_FORMAT_VERSION: u16 = 1;
@@ -181,6 +182,39 @@ fn commit_ambiguous(commit: CommitId) -> NvStxError {
         })
         .origin(ORIGIN)
         .build()
+}
+
+/// What a PUT object carries through the write path as its key (`start_write_path`'s `key_of`): what its [`put_lost`]
+/// answer needs. More fields arrive with the PUT exec path (E5).
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct PutKey {
+    /// The object's publication attempt.
+    pub commit_id: CommitId,
+}
+
+/// A PUT write path's `lost` answer ([`LostFn`](super::write::LostFn)): the failure an object is answered with when a
+/// stage worker panicked while holding it, or its stage ended with it queued.
+///
+/// - [`LostAt::Staging`] and [`LostAt::Durability`]: `ERR_PANIC_CONTAINED`, effect `none`. Nothing of the object was
+///   published, so it is a definite failure.
+/// - [`LostAt::Publish`]: `IO_COMMIT_AMBIGUOUS`, effect `unknown`, with `ReconcileRef::Commit` naming the key's
+///   `CommitId`. The publication may have committed, so it is never answered as a definite failure that a client
+///   would retry as if nothing had happened. This is the same form `publish` returns for an undetermined commit.
+///
+/// **Unreconciled; the caller reconciles by CommitId (D9-3).** SEAM-05 §6 defines `IO_COMMIT_AMBIGUOUS` as the outcome
+/// still unknown *after* the reconcile deadline. This answer comes before any reconcile, so it must never reach a
+/// response directly. That holds only while `admit` refuses every PUT (X7), until D9-3's reconcile is wired in.
+///
+/// It never panics (it runs in a ticket's `Drop`, possibly while a worker unwinds).
+pub fn put_lost(at: LostAt, key: &PutKey) -> NvStxError {
+    match at {
+        LostAt::Staging | LostAt::Durability => NvStxError::builder(err::ERR_PANIC_CONTAINED)
+            .origin(ORIGIN)
+            .build(),
+        // SEAM-20 INV-ERR-13: an unknown outcome carries the reference that resolves it (CT-ERR-19)
+        // D9-3 seam: reconcile this CommitId within the request deadline before any response (lane nv-stx's D9-3)
+        LostAt::Publish => commit_ambiguous(key.commit_id),
+    }
 }
 
 /// `IO_GENERATION_EXISTS`, with the SEAM-05 §6 security event logged first. Every path that refuses with this code

@@ -277,6 +277,29 @@ fn start_worker<E, W, Fut>(
     });
 }
 
+/// How often a supervisor with no live worker, waiting out a replacement's backoff, checks whether its input closed.
+/// It bounds how long a shutdown waits for a backoff: at most this, never `Respawn::ceiling` (up to [`MAX_BACKOFF`]).
+pub(crate) const CLOSE_POLL: Duration = Duration::from_millis(10);
+
+/// Waits until `at` (a replacement's backoff), or less once the stage's input is closed: every sender is gone, so the
+/// path is shutting down. A closed input means "start the replacement now", never "drop it": `is_closed` is true with
+/// items still queued, and the replacement drains them and ends normally, where dropping it would answer each of them
+/// as lost. tokio's `Receiver` has no awaitable close, so the wait polls `is_closed` every [`CLOSE_POLL`]; the lock is
+/// free, as no worker is live. Nothing here allocates.
+async fn wait_backoff_or_close<I>(at: tokio::time::Instant, input: &Mutex<mpsc::Receiver<I>>) {
+    loop {
+        // L2 (the D9 engine wiring): a shutdown never waits out a backoff
+        if input.lock().await.is_closed() {
+            return;
+        }
+        let now = tokio::time::Instant::now();
+        if now >= at {
+            return;
+        }
+        tokio::time::sleep_until(at.min(now + CLOSE_POLL)).await;
+    }
+}
+
 /// Runs a stage of `workers` workers made by `spawn_worker` (each owns its clones of the stage's input, output and
 /// function), replacing panicked ones per `respawn`. Returns a handle that resolves once every worker has ended and no
 /// replacement is owed: `Ok`, the first error, or the re-raised first panic that got no replacement because the cap
@@ -285,7 +308,8 @@ fn start_worker<E, W, Fut>(
 ///
 /// The initial workers are spawned before this returns, so the board reads their count at once. The supervisor waits
 /// for a backoff with `timeout_at` on the next worker end, never with a plain sleep, so a worker that ends during the
-/// backoff is handled at once.
+/// backoff is handled at once. With no live worker it waits in [`wait_backoff_or_close`], which starts the owed
+/// replacements at once when the input closes, so a shutdown is held at most [`CLOSE_POLL`] by a backoff.
 pub(crate) fn supervise<I, E, W, Fut>(
     workers: usize,
     respawn: Respawn,
@@ -330,7 +354,7 @@ where
             // `None`: the backoff has run; `Some(None)`: no worker left and none owed
             let next = match due {
                 Some(at) if set.is_empty() => {
-                    tokio::time::sleep_until(at).await;
+                    wait_backoff_or_close(at, &input).await;
                     None
                 }
                 Some(at) => tokio::time::timeout_at(at, set.join_next()).await.ok(),
@@ -933,5 +957,69 @@ mod tests {
             "Ready after {:?}, before any replacement could start",
             up - start
         );
+    }
+
+    /// The longest backoff `Respawn` allows: a shutdown that waited it out would wait an hour.
+    const HOUR: Respawn = Respawn {
+        max: 4,
+        initial: MAX_BACKOFF,
+        ceiling: MAX_BACKOFF,
+    };
+
+    /// DENY (L2, the D9 engine wiring): a shutdown is never held by a backoff. The stage's only worker panicked and its
+    /// replacement is owed after an hour; the input then closes. The stage ends `Ok` within `CLOSE_POLL` of the
+    /// close (paused clock), not after the backoff, and the contained panic is not re-raised.
+    #[tokio::test(start_paused = true)]
+    async fn deny_a_shutdown_never_waits_out_a_backoff() {
+        let (in_tx, _out, h, board) = supervised(1, HOUR);
+        in_tx.send(job(true, 0)).await.unwrap();
+        reaches(
+            &board,
+            not_ready(NotReadyReason::NoLiveWorker),
+            Duration::from_secs(5),
+        )
+        .await;
+        let closed = tokio::time::Instant::now();
+        drop(in_tx);
+        let joined = tokio::time::timeout(MAX_BACKOFF, h)
+            .await
+            .expect("the stage ended");
+        let waited = tokio::time::Instant::now() - closed;
+        assert!(
+            waited <= CLOSE_POLL,
+            "the shutdown waited {waited:?}; it may wait at most {CLOSE_POLL:?}, never the backoff"
+        );
+        assert_eq!(
+            joined.unwrap(),
+            Ok(()),
+            "the contained panic is not re-raised"
+        );
+    }
+
+    /// PRESERVE (L2): a closed input starts the owed replacement now, it never drops it. An item queued behind the dead
+    /// worker when the input closes is served by the replacement (it is not answered as lost), well before the hour's
+    /// backoff would have ended.
+    #[tokio::test(start_paused = true)]
+    async fn preserve_an_item_queued_behind_a_dead_worker_is_served_at_shutdown() {
+        let (in_tx, mut out_rx, h, board) = supervised(1, HOUR);
+        in_tx.send(job(true, 0)).await.unwrap();
+        reaches(
+            &board,
+            not_ready(NotReadyReason::NoLiveWorker),
+            Duration::from_secs(5),
+        )
+        .await;
+        in_tx.send(job(false, 0)).await.unwrap();
+        let closed = tokio::time::Instant::now();
+        drop(in_tx);
+        let served = tokio::time::timeout(Duration::from_secs(1), out_rx.recv())
+            .await
+            .expect("the queued item is served before the backoff ends");
+        assert_eq!(served, Some(7), "the replacement served the queued item");
+        assert!(tokio::time::Instant::now() - closed <= CLOSE_POLL);
+        let joined = tokio::time::timeout(Duration::from_secs(1), h)
+            .await
+            .expect("the stage ended");
+        assert_eq!(joined.unwrap(), Ok(()));
     }
 }
