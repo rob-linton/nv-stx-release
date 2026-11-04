@@ -10,9 +10,9 @@
 import base64, hashlib, json, os, re, struct, sys, unicodedata
 from compression import zstd
 
-REFERENCE_VERSION = "9"
+REFERENCE_VERSION = "10"
 # SEAM-19 0.18: steps 3 and 8 check the SEAM-16 0.9 `extension` (schema, V10 cross-field, V12 text); 0.19: step 8 runs
-# SEAM-16 0.11 §3.6.1's V8 byte rules first
+# SEAM-16 0.11 §3.6.1's V8 byte rules first; 0.32 (reference v10): step 5 reads the node's version facts strictly
 SEAM_VERSION = "0.28"
 ROOT = os.path.dirname(os.path.dirname(os.path.dirname(os.path.abspath(__file__))))
 REL_TYPE = "application/vnd.nv-stx.release-statement.v1+json"
@@ -711,7 +711,37 @@ def read_tar(blob):
 
 
 # ---------------------------------------------------------------- verification, SEAM-19 §3.15 steps 2-14
-def ver_tuple(s): return tuple(int(x) for x in s.split("."))
+# SEAM-19 0.32 §3.15 "Version facts" (step 5): a release version is 2..max_parts dot-separated parts of 1-9 ASCII digits;
+# anything else is None and step 5 refuses it (DEP_TARGET_MISMATCH), never a number (the Rust verifier read an unparsable
+# part as u64::MAX, which passed every target, and this reference raised ValueError: both are replaced by this rule)
+def release_version(s, max_parts):
+    p = s.split(".", max_parts)  # at most max_parts + 1 pieces, as the Rust splitn: a longer value fails the count
+    if not 2 <= len(p) <= max_parts or not all(1 <= len(x) <= 9 and x.isascii() and x.isdigit() for x in p):
+        return None
+    return tuple(int(x) for x in p)
+
+
+KERNEL_SUFFIX = set("abcdefghijklmnopqrstuvwxyzABCDEFGHIJKLMNOPQRSTUVWXYZ0123456789._+~-")
+
+
+def node_kernel_version(s):
+    """The node's kernel release (BOM os.kernel, `uname -r`): the release version before the first '-'; if a '-' is
+    present, the rest must be non-empty and in [A-Za-z0-9._+~-] and is ignored (`6.8.0-1030-bluefield` reads 6.8.0)."""
+    head, dash, rest = s.partition("-")
+    if dash and (not rest or not set(rest) <= KERNEL_SUFFIX):
+        return None
+    return release_version(head, 4)
+
+
+def node_glibc_version(s):
+    """The node's glibc (`gnu_get_libc_version()` form): a release version of 2-3 parts, no suffix."""
+    return release_version(s, 3)
+
+
+def version_le(a, b):
+    """a <= b, numeric part by part, a missing trailing part reading as 0."""
+    n = max(len(a), len(b))
+    return a + (0,) * (n - len(a)) <= b + (0,) * (n - len(b))
 
 
 def load_policy(p):
@@ -881,8 +911,15 @@ def verify(blob, mode, policy=None, platform=None, now=NOW, expected_digest=None
     machine, _, _, arch, _ = TRIPLES[t["triple"]]
     matched = ["deployment_profile", "triple", "cpu_features", "glibc", "kernel", "os", "bsp",
                "card" if profile == "bluefield" else "host_class"]
+    # SEAM-19 0.32 §3.15 "Version facts": every version is read strictly, the node's and the target's, before comparing
+    node_glibc, node_kernel = node_glibc_version(pf.get("glibc", "")), node_kernel_version(pf.get("kernel", ""))
+    glibc_max, kernel_min = release_version(t["glibc_max"], 3), release_version(t["kernel_min"], 4)
+    if node_kernel is None: raise Reject("DEP_TARGET_MISMATCH", 5, "the node's kernel fact is not a kernel release")
+    if node_glibc is None: raise Reject("DEP_TARGET_MISMATCH", 5, "the node's glibc fact is not a release version")
+    if glibc_max is None or kernel_min is None:
+        raise Reject("DEP_TARGET_MISMATCH", 5, "the target's glibc_max or kernel_min is not a release version")
     if t["triple"] != pf["triple"] or not set(t["cpu_features"]) <= set(pf["cpu_features"]) \
-            or ver_tuple(t["glibc_max"]) > ver_tuple(pf["glibc"]) or ver_tuple(t["kernel_min"]) > ver_tuple(pf["kernel"]) \
+            or not version_le(glibc_max, node_glibc) or not version_le(kernel_min, node_kernel) \
             or (t["os"] and pf["os"] not in t["os"]) or (t["bsp"] and pf.get("bsp", "") not in t["bsp"]) \
             or (t["cards"] and pf.get("card", "") not in t["cards"]) or ("doca" in t and t["doca"] != pf.get("doca")):
         raise Reject("DEP_TARGET_MISMATCH", 5, "target does not match the card")
@@ -1065,6 +1102,29 @@ GENERIC_PLATFORMS = {
         "cpu_features": ["aes", "crc", "lse", "neon", "sha2"], "glibc": "2.35", "kernel": "6.8", "os": "ubuntu-22.04",
         "installed_abis": {"mgmt_api": ["1.0"], "supervisor": ["1.0"]}, "installed_dependencies": [],
         "staging_budget_bytes": 2147483648}}
+# SEAM-19 0.32 §3.15 "Version facts" (CT-DEP-11): the card fixture with ONE fact changed each, so every DENY run differs
+# from its PRESERVE run in that fact alone. The release-form values are the committed r2 BOM's
+# (evidence/bom/bf3-b3220-fsp01-dev-r2/bom.json.raw: os.kernel 6.8.0-1030-bluefield, os.bsp 4.16.0.14075)
+VERSION_FACT_PLATFORMS = {
+    "platform-kernel-release.json": ("kernel", "6.8.0-1030-bluefield", "the r2 BOM's kernel release form"),
+    "platform-kernel-rc.json": ("kernel", "6.8-rc1", "a prerelease kernel: reads as its release 6.8"),
+    "platform-kernel-empty.json": ("kernel", "", "an unprobed kernel fact"),
+    "platform-kernel-nonnumeric.json": ("kernel", "6.x", "a non-numeric kernel part"),
+    "platform-kernel-empty-suffix.json": ("kernel", "6.8.0-", "a '-' with nothing after it"),
+    "platform-glibc-empty.json": ("glibc", "", "an unprobed glibc fact"),
+    "platform-glibc-suffixed.json": ("glibc", "2.39ubuntu", "a glibc with a suffix"),
+    "platform-bsp-bom-form.json": ("bsp", "4.16.0.14075", "the r2 BOM's os.bsp form"),
+}
+
+
+def version_fact_platform(name):
+    field, value, why = VERSION_FACT_PLATFORMS[name]
+    return dict(PLATFORM, **{field: value, "note": f"fixture card facts with {field} = {value!r} ({why}); not a measurement"})
+
+
+KREL, KRC, KEMPTY, KNONNUM, KEMPTYSFX = ("platform-kernel-release.json", "platform-kernel-rc.json", "platform-kernel-empty.json",
+                                         "platform-kernel-nonnumeric.json", "platform-kernel-empty-suffix.json")
+GEMPTY, GSFX, BSPBOM = "platform-glibc-empty.json", "platform-glibc-suffixed.json", "platform-bsp-bom-form.json"
 GX86, GARM = "platform-generic-x86_64-nvme.json", "platform-generic-aarch64-nvme.json"
 X86_TRIPLE = "x86_64-unknown-linux-gnu"
 
@@ -1433,6 +1493,25 @@ def cases():
         [dict(prod, expect="DEP_DEV_ONLY_ARTIFACT", step=14), dict(dev, expect="DEP_DEV_ONLY_ARTIFACT", step=14)], a[1])
     a = Art(manifest_patch={"target": lambda t: dict(t, glibc_max="2.40")}).build()
     add("target-glibc-too-new", "glibc_max 2.40 on a 2.39 card", assemble(a[0]), [dict(dev, expect="DEP_TARGET_MISMATCH", step=5)], a[1])
+    # ---- SEAM-19 0.32 §3.15 "Version facts" (CT-DEP-11): the node's kernel and glibc facts are read strictly. Each run
+    # differs from the card fixture in one fact (VERSION_FACT_PLATFORMS)
+    vok = dict(dev, expect="ok", signature_status="not_required_development", provenance_status="unverified")
+    vtm = dict(dev, expect="DEP_TARGET_MISMATCH", step=5)
+    a = Art().build()
+    add("node-version-facts", "kernel_min 5.15, glibc_max 2.35: the BOM kernel release form and a prerelease are read as "
+        "their release; an empty, non-numeric or empty-suffix kernel and an empty or suffixed glibc are refused",
+        assemble(a[0]), [dict(vok), dict(vok, platform=KREL), dict(vok, platform=KRC), dict(vtm, platform=KEMPTY),
+                         dict(vtm, platform=KNONNUM), dict(vtm, platform=KEMPTYSFX), dict(vtm, platform=GEMPTY),
+                         dict(vtm, platform=GSFX)], a[1])
+    a = Art(manifest_patch={"target": lambda t: dict(t, kernel_min="6.9")}).build()
+    add("node-kernel-release-too-old", "kernel_min 6.9 on a 6.8 kernel, in the fixture, BOM-release and prerelease forms",
+        assemble(a[0]), [dict(vtm), dict(vtm, platform=KREL), dict(vtm, platform=KRC)], a[1])
+    a = Art(manifest_patch={"target": lambda t: dict(t, kernel_min="6.8")}).build()
+    add("node-kernel-release-at-minimum", "kernel_min 6.8 on a 6.8 kernel, in the fixture, BOM-release and prerelease forms",
+        assemble(a[0]), [dict(vok), dict(vok, platform=KREL), dict(vok, platform=KRC)], a[1])
+    a = Art(manifest_patch={"target": lambda t: dict(t, bsp=["BF-BSP-4.16.0"])}).build()
+    add("target-bsp-label-vs-bom-form", "bsp [BF-BSP-4.16.0] matches only that exact label, never the BOM's 4.16.0.14075 "
+        "(OD-DEP-35 (a), exact match)", assemble(a[0]), [dict(vok), dict(vtm, platform=BSPBOM)], a[1])
     x86 = elf_stub(machine=62)
     a = Art(ep=x86, record=build_record(x86)).build()
     add("x86-64-entrypoint", "the entrypoint is an x86-64 ELF", assemble(a[0]), [dict(dev, expect="DEP_TARGET_MISMATCH", step=5)], a[1])
@@ -1662,6 +1741,8 @@ def generate(d):
     with open(os.path.join(d, "platform-fixture.json"), "wb") as f: f.write(jcs(PLATFORM) + b"\n")
     for name, p in GENERIC_PLATFORMS.items():
         with open(os.path.join(d, name), "wb") as f: f.write(jcs(p) + b"\n")
+    for name in VERSION_FACT_PLATFORMS:
+        with open(os.path.join(d, name), "wb") as f: f.write(jcs(version_fact_platform(name)) + b"\n")
     with open(os.path.join(d, "policies.expect.json"), "wb") as f:
         f.write(jcs({"schema": "nv-stx.fixture.policy-expect.v1", "policies": {n: e for n, (_, e) in policies().items()}}) + b"\n")
     for name, desc, blob, runs in cases():
@@ -1781,6 +1862,18 @@ def selftest():
         except ValueError:
             pass
     if zstd.decompress(zstd.compress(b"nv-stx" * 100)) != b"nv-stx" * 100: errs.append("zstd round trip")
+    # SEAM-19 0.32 §3.15 "Version facts": the parsers, against the rule text (independent of the Rust verifier)
+    for s, want in [("6.8.0-1030-bluefield", (6, 8, 0)), ("6.8-rc1", (6, 8)), ("6.8", (6, 8)), ("5.15.0-1060-aws", (5, 15, 0)),
+                    ("", None), ("6", None), ("6.x", None), ("v6.8", None), ("6.8.0-", None), ("6.8.0+", None),
+                    ("6.8.0.1.2", None), ("-1030", None), ("6..8", None), ("6.8.0-a b", None), ("６.8", None),
+                    ("1234567890.1", None)]:
+        if node_kernel_version(s) != want: errs.append(f"node_kernel_version({s!r}) = {node_kernel_version(s)!r}, want {want!r}")
+    for s, want in [("2.39", (2, 39)), ("2.35.1", (2, 35, 1)), ("", None), ("2.39ubuntu", None), ("2.39-0ubuntu8", None),
+                    ("2", None), ("2.39.1.1", None)]:
+        if node_glibc_version(s) != want: errs.append(f"node_glibc_version({s!r}) = {node_glibc_version(s)!r}, want {want!r}")
+    for a_, b_, want in [((6, 8), (6, 8, 0), True), ((6, 8, 0), (6, 8), True), ((6, 9), (6, 8, 0), False),
+                         ((6, 8, 1), (6, 8), False), ((2, 35), (2, 39), True), ((2, 40), (2, 39), False)]:
+        if version_le(a_, b_) != want: errs.append(f"version_le({a_}, {b_}) != {want}")
     # RFC 8878 §3.1.1.1.2 window arithmetic: 0x68 = 2^23; 0x69 = 2^23 + 2^20 (mantissa 1); single-segment 2-byte FCS +256
     magic = bytes.fromhex("28b52ffd")
     try:
