@@ -4,7 +4,7 @@
 ; AUZ's host-journal payloads (SEAM-14 §3.19, SEAM-19 §3.20). Each payload is one nvstx-dcbor-v1 item (SEAM-02
 ; §3.16b), framed by the journal with its record_type and payload_version. The codec (nv_stx_auth::node::journal),
 ; its golden vectors (crates/nv-stx-auth/tests/vectors/host-journal-auz-v1.txt) and their independent reference
-; generator (tools/fixture-ref/auz_host_journal_ref.py) arrive with WP-D0-05 S4b; none exists yet.
+; generator (tools/fixture-ref/auz_host_journal_ref.py) arrived with WP-D0-05 S4b.
 ; 0x0061 SessionRevocation and the AUZ fields of 0x8012 RecoveryPolicy are not defined yet.
 
 ; record_type 0x8060 LocalAccountVerifier, payload_version 1. Unknown keys are refused; a new field is
