@@ -93,7 +93,8 @@ pub struct PublishRequest<'a> {
     pub manifest_id: ManifestId,
     /// The records, in object order.
     pub receipts: &'a [DurabilityReceipt],
-    /// The S3 ETag bytes (at most 64).
+    /// The S3 ETag bytes (at most 64), computed by the engine, never a client or plugin value: an over-long one is a
+    /// wiring fault (`ERR_INTERNAL`). A caller that ever takes an ETag from elsewhere validates it first.
     pub etag: Vec<u8>,
     /// When the publication commits, for `Last-Modified`; informational, never a decision (SEAM-06 INV-LK-31).
     pub committed_at_ns: i64,
@@ -633,8 +634,9 @@ async fn after_last_conflict<Md: MetadataAuthority>(
 ///   undetermined commit as is, with no marker read: SEAM-05 §6 defines this code as the outcome still unknown after
 ///   the reconcile deadline, and the deadline is the caller's. So the D9-3 caller reconciles within the request
 ///   deadline before the code reaches a client: a `Committed` marker means success (the version supplies
-///   `commit_ts`, which the marker does not hold), and an absent one at the deadline stays `IO_COMMIT_AMBIGUOUS`,
-///   since absence never proves a commit failed (SEAM-03 INV-MD-60).
+///   `commit_ts`, which the marker does not hold), an `Abandoned` one means a definite failure with nothing
+///   published, and an absent one at the deadline stays `IO_COMMIT_AMBIGUOUS`, since absence never proves a commit
+///   failed (SEAM-03 INV-MD-60).
 /// - `IO_PUBLISH_CONFLICT`: still conflicting after [`PUBLISH_CONFLICT_RETRIES`] retries.
 /// - `ERR_DEADLINE_EXCEEDED`: the request deadline leaves no room for the next retry.
 /// - Any other store error, unchanged (SEAM-03 INV-MD-19).
