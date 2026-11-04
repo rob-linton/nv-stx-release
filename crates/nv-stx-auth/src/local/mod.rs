@@ -181,6 +181,10 @@ pub trait LocalCredentialStore: Send + Sync {
     /// disable or revoke landed since the lookup. The login then answers `AUZ_LOGIN_FAILED`, so an old-password login
     /// that races a reset or disable never gets a session, and a stale rehash never overwrites a newer verifier.
     ///
+    /// The authenticator calls it once with `None` after every match (the check). Only when that answers `Current`
+    /// and a rehash is due does it compute the rehash and call again with it, so a stale or failing check costs the
+    /// one Argon2id computation a wrong password costs.
+    ///
     /// # Errors
     /// [`StoreError::Unavailable`]: nothing was written; [`StoreError::OutcomeUnknown`]: the write may or may not be
     /// durable. On the login path both answer `AUZ_LOGIN_FAILED` (INV-AUZ-41).
@@ -486,29 +490,19 @@ impl<S: LocalCredentialStore> LocalAccountAuthenticator<S> {
         if rec.state != CredentialState::Active || rec.realm != realm {
             return Err(AuthError::LoginFailed);
         }
-        // SEAM-14 INV-AUZ-41: after a match, a failure is still `AUZ_LOGIN_FAILED`, never a distinct answer that
-        // would confirm a guessed password to a caller who can make the store fail (nv-stx7's review A2 of #457).
-        let rehash = if needs_rehash {
-            Some(
-                self.policy
-                    .hash(secret)
-                    .map_err(|_| AuthError::LoginFailed)?,
-            )
-        } else {
-            None
-        };
-        // SEAM-14 INV-AUZ-41: a failed record_verified, OutcomeUnknown included, is still AUZ_LOGIN_FAILED. Passing
-        // OutcomeUnknown through would be a distinct answer that only a matching password can reach, and the login
-        // acknowledges nothing: the only write is a rehash of the same password, at the verified generation, which
-        // verifies whether or not it became durable, so the restart refold has nothing to reconcile for the caller.
-        let recorded = self
+        // SEAM-14 INV-AUZ-41: the credential is checked current before any rehash is computed. A credential reset,
+        // disabled or revoked while the hash ran (Stale), or a store failure, OutcomeUnknown included, answers
+        // AUZ_LOGIN_FAILED after the one computation a wrong password costs: neither the answer nor the work tells a
+        // matching password apart (nv-stx7's review A2 of #457; SEAM-14 0.15 §3.4 and its /check-security L4).
+        let current = self
             .store
-            .record_verified(rec.credential_id, rec.generation, rehash)
+            .record_verified(rec.credential_id, rec.generation, None)
             .map_err(|_| AuthError::LoginFailed)?;
-        // SEAM-14 §3.4 (0.15) and INV-AUZ-41: a credential reset, disabled or revoked while the hash ran refuses the
-        // login with the same answer as a disabled credential at lookup, so an old password never outlives its reset
-        if recorded == Recorded::Stale {
+        if current == Recorded::Stale {
             return Err(AuthError::LoginFailed);
+        }
+        if needs_rehash {
+            self.rehash(&rec, secret)?;
         }
         Ok(LocalVerified {
             principal_id: rec.principal_id,
@@ -516,6 +510,30 @@ impl<S: LocalCredentialStore> LocalAccountAuthenticator<S> {
             generation: rec.generation,
             must_change: rec.must_change,
         })
+    }
+
+    /// Rehashes a verifier below the current policy, for a credential just checked current, and writes it
+    /// compare-and-set at the same generation (SEAM-14 §3.4, 0.15).
+    ///
+    /// The rehash is best effort: if computing or writing it fails, OutcomeUnknown included, the stored verifier still
+    /// verifies this password, so the login stands and the rehash is retried at the next login. A `Stale` answer
+    /// means a reset, disable or revoke landed between the check and the write, so the login is refused.
+    ///
+    /// # Errors
+    /// [`AuthError::LoginFailed`] when the write answers `Stale`.
+    fn rehash(&self, rec: &LocalCredentialRecord, secret: &SecretBytes) -> Result<(), AuthError> {
+        // the rehash is an Argon2id computation like any other, counted in `computed`
+        self.computed.fetch_add(1, Ordering::Relaxed);
+        let Ok(fresh) = self.policy.hash(secret) else {
+            return Ok(());
+        };
+        match self
+            .store
+            .record_verified(rec.credential_id, rec.generation, Some(fresh))
+        {
+            Ok(Recorded::Stale) => Err(AuthError::LoginFailed),
+            Ok(Recorded::Current) | Err(_) => Ok(()),
+        }
     }
 }
 
