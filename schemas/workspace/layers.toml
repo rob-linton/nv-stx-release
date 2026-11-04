@@ -102,39 +102,16 @@ L8  = [["nv-stx-plugin", "nv-stx-build"]]   # `pack` builds through the one pipe
 "nv-stx-console"  = ["0x0016", "0x0017", "0x001D", "0x00C0-0x00CF", "0x00E8"]
 "nv-stx-agent"    = ["0x0010"]   # NodeId at activation only (SEAM-02 §3.2 issuer; SEAM-13 §3.5; SEAM-01 0.29)
 
-[mint.kind-codes]         # names used at TypedId::generate call sites -> SEAM-02 §3.2 kind code (registry excerpt)
-TenantId = "0x0001"
-NamespaceId = "0x0002"
-BucketId = "0x0003"
-InternalGenerationId = "0x0004"
-UploadId = "0x0005"
-CommitId = "0x0006"
-NodeId = "0x0010"
-RequestId = "0x0016"
-OperationId = "0x0017"
-CredentialId = "0x0018"
-AdmissionId = "0x0019"
-ConsoleBindingId = "0x001A"
-EnrollmentClaimId = "0x001B"
-DevSessionId = "0x001D"
-DebugGrantId = "0x001E"
-InstanceId = "0x002B"
-ConsoleId = "0x00C0"
-DeviceAuthorizationId = "0x00C1"
-DeploymentJobId = "0x00C2"
-DeviceGroupId = "0x00C3"
-PackageSourceId = "0x00C4"
-ChannelSessionId = "0x00C5"
-TransferAuthorizationId = "0x00C6"
-ChallengeId = "0x00E0"
-EvidenceId = "0x00E1"
-ReferenceSetId = "0x00E2"
-AdmissionPolicyId = "0x00E3"
-IssuedCertId = "0x00E4"
-VerifierMemberId = "0x00E5"
-RevocationId = "0x00E6"
-TrustBundleId = "0x00E7"
-EnrollmentGrantId = "0x00E8"
+[mint.kernel-kinds]       # SEAM-01 0.53 §3.5, INV-WS-40; SEAM-02 §3.2 "Issued by": the kernel-issued kinds each
+                          # kernel-linked package draws, only as nv-stx-kernel::ids::mint::<its marker, kind>. A "*"
+                          # row uses marker Storage (every KernelIssued kind; kernel feature `object`); any other row's
+                          # marker is the package name after nv-stx-, capitalised. A package with no row draws none.
+                          # (`[mint.kind-codes]` is retired: call-site names resolve through the DM registry,
+                          # schemas/records/dm/id-kinds.v1.json)
+"nv-stx-storage" = ["*"]
+"nv-stx-lb"      = ["0x0016", "0x00D6"]   # RequestId; ScopedCapabilityId (SEAM-14 §3.15); 0x0004 joins with SEAM-02 0.28 (X7)
+"nv-stx-agent"   = ["0x0016"]             # the management requests it receives (SEAM-02 §3.2 0x0016)
+"nv-stx-kms"     = ["0x0016"]             # its KEY/KMS kinds are not kernel-issued yet (SEAM-01 §3.5)
 
 [artifacts]               # first-party edges allowed per L7/L8 artifact: the SEAM-01 §3.6 linkage plan
 "nv-stx-agent"  = ["nv-stx-runtime", "nv-stx-kernel", "nv-stx-auth", "nv-stx-identity", "nv-stx-package",

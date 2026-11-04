@@ -82,16 +82,77 @@ pub struct Layers {
     /// Forbidden edges.
     #[serde(default)]
     pub forbidden: Vec<Forbidden>,
+    /// The SEAM-02 ID-kind registry the mint call-site scans resolve names through (SEAM-01 0.53); not in
+    /// layers.toml. Empty until [`Layers::load`] (or a test) fills it, and an empty registry resolves no name.
+    #[serde(skip)]
+    pub kinds: KindNames,
+}
+
+/// The SEAM-02 §3.2 ID-kind registry as the mint call-site scans read it (SEAM-01 0.53, which retires the
+/// `[mint.kind-codes]` excerpt): every Rust alias (`CommitId`) and kind marker (`CommitKind`) → (code, active). A
+/// retired kind keeps its row and emits no type (SEAM-02 INV-DM-40), so its names never resolve to a drawable kind.
+#[derive(Debug, Clone, Default)]
+pub struct KindNames {
+    aliases: BTreeMap<String, (u16, bool)>,
+    markers: BTreeMap<String, (u16, bool)>,
+}
+
+impl KindNames {
+    /// Reads `schemas/records/dm/id-kinds.v1.json` text. A parse failure, a `dm-registry` validation finding or an
+    /// empty registry is an error, so a broken registry fails closed instead of resolving nothing quietly.
+    pub fn from_registry_json(text: &str) -> Result<KindNames> {
+        let r: crate::dm_registry::Registry =
+            serde_json::from_str(text).context("parsing the DM ID-kind registry")?;
+        let e = crate::dm_registry::validate(&r);
+        if !e.is_empty() {
+            bail!("the DM ID-kind registry is invalid: {}", e.join("; "));
+        }
+        let mut k = KindNames::default();
+        for kind in &r.kinds {
+            let Some(code) = parse_code(&kind.code).and_then(|c| u16::try_from(c).ok()) else {
+                bail!("the DM ID-kind registry has a bad code {}", kind.code);
+            };
+            let active = kind.state == "active";
+            k.aliases.insert(kind.name.clone(), (code, active));
+            k.markers
+                .insert(crate::dm_registry::kind_marker(&kind.name), (code, active));
+        }
+        if k.aliases.is_empty() {
+            bail!("the DM ID-kind registry has no kinds");
+        }
+        Ok(k)
+    }
+    /// `(code, active)` of a registry alias (`CommitId`).
+    pub fn alias(&self, name: &str) -> Option<(u16, bool)> {
+        self.aliases.get(name).copied()
+    }
+    /// `(code, active)` of a registry kind marker (`CommitKind`).
+    pub fn marker(&self, name: &str) -> Option<(u16, bool)> {
+        self.markers.get(name).copied()
+    }
+    /// Whether `name` is `TypedId`, a registry alias or a registry kind marker: a name through which
+    /// `TypedId::generate` can be reached.
+    fn reaches_generate(&self, name: &str) -> bool {
+        name == "TypedId" || self.aliases.contains_key(name) || self.markers.contains_key(name)
+    }
+    /// Whether nothing is loaded.
+    pub fn is_empty(&self) -> bool {
+        self.aliases.is_empty()
+    }
 }
 
 impl Layers {
-    /// Parses layers.toml text.
+    /// Parses layers.toml text (the DM registry is not read; see [`Layers::load`]).
     pub fn parse(text: &str) -> Result<Layers> {
         toml::from_str(text).context("parsing layers.toml")
     }
-    /// Loads `schemas/workspace/layers.toml`.
+    /// Loads `schemas/workspace/layers.toml` and the SEAM-02 ID-kind registry the mint scans resolve names through
+    /// (SEAM-01 0.53). A missing or invalid registry is an error (fail closed).
     pub fn load(root: &Path) -> Result<Layers> {
-        Layers::parse(&read(&root.join("schemas/workspace/layers.toml"))?)
+        let mut l = Layers::parse(&read(&root.join("schemas/workspace/layers.toml"))?)?;
+        l.kinds = KindNames::from_registry_json(&read(&root.join(crate::dm_registry::SOURCE))?)
+            .context("check-layers resolves ID kinds through the DM registry (fail closed)")?;
+        Ok(l)
     }
     /// Layer of a package.
     pub fn layer_of(&self, name: &str) -> Option<&str> {
@@ -129,17 +190,48 @@ impl Layers {
     pub(crate) fn dev_only_grants(&self) -> BTreeMap<String, Vec<String>> {
         sub_list_table(self.mint.get("dev-only"))
     }
-    fn kind_codes(&self) -> BTreeMap<String, String> {
-        self.mint
-            .get("kind-codes")
-            .and_then(|t| t.as_table())
-            .map(|t| {
-                t.iter()
-                    .filter_map(|(k, v)| Some((k.clone(), v.as_str()?.to_owned())))
-                    .collect()
-            })
-            .unwrap_or_default()
+    /// `[mint.kernel-kinds]` (SEAM-01 0.53): kernel-linked package → the kernel-issued kinds it may draw through
+    /// `nv-stx-kernel::ids::mint` (`"*"`: every kind, marker `Storage`).
+    pub fn kernel_kinds(&self) -> BTreeMap<String, Vec<String>> {
+        sub_list_table(self.mint.get("kernel-kinds"))
     }
+}
+
+/// The issuer marker of a `[mint.kernel-kinds]` row (SEAM-01 0.53): `Storage` for a `"*"` row, else the package name
+/// after `nv-stx-`, each `-`-separated part capitalised (`nv-stx-lb` → `Lb`).
+pub fn kernel_marker(pkg: &str, row: &[String]) -> String {
+    if row.iter().any(|c| c == "*") {
+        return "Storage".to_owned();
+    }
+    pkg.strip_prefix("nv-stx-")
+        .unwrap_or(pkg)
+        .split('-')
+        .map(|part| {
+            let mut c = part.chars();
+            c.next()
+                .map(|f| f.to_ascii_uppercase().to_string() + c.as_str())
+                .unwrap_or_default()
+        })
+        .collect()
+}
+
+/// The kernel, the only package that mints through `TypedId::generate` itself, and `nv-stx-types`, which declares it.
+const KERNEL: &str = "nv-stx-kernel";
+const TYPES: &str = "nv-stx-types";
+/// The kernel's one minting module: the only kernel product file that may reach `TypedId::generate` (SEAM-01 0.53).
+const KERNEL_IDS: &str = "src/ids.rs";
+
+/// Bin targets scanned as their own package (SEAM-01 0.53): `nv-stx-helper` is a bin of the agent package, holds no
+/// mint grant and draws no ID, so its files (`src/bin/` of the agent; the agent's own bin is `src/main.rs`) are read
+/// as a package with no `[mint.kinds]` or `[mint.kernel-kinds]` row. (package, path prefix, scanned as)
+const BIN_PACKAGES: &[(&str, &str, &str)] = &[("nv-stx-agent", "src/bin/", "nv-stx-helper")];
+
+/// The package a file of `pkg` (`rel`: its path relative to the package directory) is scanned as.
+fn scanned_as<'a>(pkg: &'a str, rel: &str) -> &'a str {
+    BIN_PACKAGES
+        .iter()
+        .find(|(p, prefix, _)| *p == pkg && rel.starts_with(*prefix))
+        .map_or(pkg, |(_, _, as_pkg)| *as_pkg)
 }
 
 fn sub_list_table(v: Option<&toml::Value>) -> BTreeMap<String, Vec<String>> {
@@ -342,6 +434,8 @@ pub fn check(ws: &Workspace, layers: &Layers) -> Findings {
     // 5. mint features, dev-only sealed features and kernel features
     f.extend(check_feature_grants(ws, layers));
     f.extend(check_dev_only_features(ws, layers));
+    // 5b. the kernel-issuer table and the DM registry it resolves through (SEAM-01 0.53)
+    f.extend(check_kernel_kinds_table(layers));
     // 6. source-level rules
     for p in ws.pkgs.values() {
         let srcs = rust_sources(&p.dir.join("src"));
@@ -396,6 +490,15 @@ pub fn check(ws: &Workspace, layers: &Layers) -> Findings {
             .collect();
         for (rel, text) in &files {
             let test = !rel.starts_with("src/") || test_only.contains(rel);
+            // SEAM-01 INV-WS-40: mint-ids is unified into every crate of a graph holding the kernel, so the
+            // TypedId::generate routes and the nv-stx-kernel::ids::mint sites are read in every package and target
+            // (0.53, G7)
+            for e in mint_scan(&p.name, rel, text, test, layers) {
+                f.err(format!(
+                    "INV-WS-40: {}: {rel}: {e}",
+                    scanned_as(&p.name, rel)
+                ));
+            }
             let (reached, errs) = follow_includes(&p.dir, &p.dir.join(rel), text, !test);
             for e in errs {
                 f.err(format!("INV-WS-40: {}: {rel}: {e}", p.name));
@@ -417,6 +520,13 @@ pub fn check(ws: &Workspace, layers: &Layers) -> Findings {
                     for e in buffer_seal_violations(&p.name, rel, ttext) {
                         f.err(format!("INV-WS-40: {shown} (included from {rel}): {e}"));
                     }
+                    // SEAM-01 INV-WS-40: an included file is read under its includer's package and kind (0.53, G5)
+                    for e in mint_scan(&p.name, rel, ttext, test, layers) {
+                        f.err(format!(
+                            "INV-WS-40: {}: {shown} (included from {rel}): {e}",
+                            scanned_as(&p.name, rel)
+                        ));
+                    }
                 }
                 // a dev-only file pulled into product code is compiled as product, so it is read again under the
                 // product rules (`#[path = "../tests/x.rs"]` from src/ must not carry a sealed constructor in)
@@ -428,13 +538,6 @@ pub fn check(ws: &Workspace, layers: &Layers) -> Findings {
                         "INV-WS-40: {}: {shown} (included from {rel}): {e}",
                         p.name
                     ));
-                }
-            }
-        }
-        if layers.mint_kinds().contains_key(&p.name) {
-            for (path, text) in &srcs {
-                for e in mint_call_violations(&p.name, text, layers) {
-                    f.err(format!("INV-WS-40: {}: {e}", path));
                 }
             }
         }
@@ -1060,33 +1163,412 @@ fn in_ranges(code: u32, ranges: &[String]) -> bool {
     })
 }
 
-/// `TypedId::generate` call sites of a non-kernel minter must name a kind its `[mint.kinds]` entry grants, and it
-/// may never construct `ResolvedVersion`/`ObjectVersionIdentity`/`CapabilityBinding` (CT-WS-23).
-pub fn mint_call_violations(pkg: &str, src: &str, layers: &Layers) -> Vec<String> {
-    let mut v = Vec::new();
-    let code = strip_rust_noncode(src);
-    let ranges = layers.mint_kinds().get(pkg).cloned().unwrap_or_default();
-    let codes = layers.kind_codes();
-    let patterns = [
-        r"\b([A-Z][A-Za-z0-9]*Id)\s*::\s*generate\b",
-        r"\bgenerate\s*::\s*<\s*([A-Z][A-Za-z0-9]*Id)\s*>",
-        r"\bTypedId\s*::\s*<\s*([A-Z][A-Za-z0-9]*Id)\s*>\s*::\s*generate\b",
-    ];
-    for pat in patterns {
-        let Ok(re) = Regex::new(pat) else { continue };
-        for c in re.captures_iter(&code) {
-            let name = &c[1];
-            match codes.get(name).and_then(|s| parse_code(s)) {
-                None => v.push(format!(
-                    "{pkg} generates {name}, which has no [mint.kind-codes] entry"
-                )),
-                Some(k) if !in_ranges(k, &ranges) => {
-                    v.push(format!(
-                        "{pkg} generates {name} (0x{k:04X}), outside its [mint.kinds] {ranges:?}"
+/// Whether `code` renames `name` in a `use` (`Name as X`, also grouped) or a type alias (`type X = …Name…`), the two
+/// ways a name scan loses a type. Unlike [`renames`], `as` outside a `use` (a qualified path `<Name as Tr>`, a cast)
+/// is not a rename (SEAM-01 0.53).
+fn renames_by_use_or_type(code: &str, name: &str) -> bool {
+    let in_use =
+        Regex::new(&format!(r"\buse\b[^;]*\b{name}\s+as\b")).is_ok_and(|re| re.is_match(code));
+    let alias = Regex::new(&format!(
+        r"\btype\s+[A-Za-z_][A-Za-z0-9_]*\s*(?:<[^>]*>)?\s*=\s*[A-Za-z0-9_:]*\b{name}\b"
+    ))
+    .is_ok_and(|re| re.is_match(code));
+    in_use || alias
+}
+
+/// One route to `TypedId::generate` found in scanned code (SEAM-01 0.53, G1-G8).
+#[derive(Debug, Clone, PartialEq, Eq)]
+enum GenRoute {
+    /// `Alias::generate(` with a registry alias (`RequestId::generate(`): one of the two spellings a listed package
+    /// may use, for a kind in its row.
+    Alias(String),
+    /// `TypedId::<Marker>::generate(` with a registry kind marker: the other allowed spelling.
+    Turbofish(String),
+    /// Any other route, with what it is: refused in every package.
+    Refused(String),
+}
+
+fn skip_ws(b: &[u8], mut i: usize) -> usize {
+    while i < b.len() && b[i].is_ascii_whitespace() {
+        i += 1;
+    }
+    i
+}
+
+fn skip_ws_back(b: &[u8], mut i: usize) -> usize {
+    while i > 0 && b[i - 1].is_ascii_whitespace() {
+        i -= 1;
+    }
+    i
+}
+
+fn is_ident_byte(c: u8) -> bool {
+    c.is_ascii_alphanumeric() || c == b'_'
+}
+
+/// `code[open]` is `<`: the top-level comma-separated arguments up to the matching `>` (an `->` is not a closer), and
+/// the offset just after it. `None` when a `;`, `{` or `}` comes first (not a generic argument list).
+fn angle_args(code: &str, open: usize) -> Option<(Vec<String>, usize)> {
+    let b = code.as_bytes();
+    let mut depth = 0usize;
+    let mut start = open + 1;
+    let mut args = Vec::new();
+    for (k, &c) in b.iter().enumerate().skip(open) {
+        match c {
+            b'<' => depth += 1,
+            b'>' if k > 0 && b[k - 1] == b'-' => {}
+            b'>' => {
+                depth = depth.saturating_sub(1);
+                if depth == 0 {
+                    args.push(code.get(start..k)?.trim().to_owned());
+                    return Some((args, k + 1));
+                }
+            }
+            b',' if depth == 1 => {
+                args.push(code.get(start..k)?.trim().to_owned());
+                start = k + 1;
+            }
+            b';' | b'{' | b'}' => return None,
+            _ => {}
+        }
+    }
+    None
+}
+
+/// The turbofish `::<…>` starting at `code[at..]` (after optional whitespace), as its arguments.
+fn turbofish_at(code: &str, at: usize) -> Option<Vec<String>> {
+    let b = code.as_bytes();
+    let i = skip_ws(b, at);
+    if !code.get(i..)?.starts_with("::") {
+        return None;
+    }
+    let j = skip_ws(b, i + 2);
+    if b.get(j) != Some(&b'<') {
+        return None;
+    }
+    angle_args(code, j).map(|(a, _)| a)
+}
+
+/// The last segment of a plain type path (`nv_stx_kernel::ids::Lb` → `Lb`, also with a leading `::`); `None` for
+/// anything else (generic arguments, a reference, a macro metavariable). `_` comes back as `_`.
+fn last_segment(t: &str) -> Option<&str> {
+    let re = Regex::new(r"^(?:::\s*)?(?:[A-Za-z_][A-Za-z0-9_]*\s*::\s*)*([A-Za-z_][A-Za-z0-9_]*)$")
+        .ok()?;
+    re.captures(t.trim())
+        .and_then(|c| c.get(1))
+        .map(|m| m.as_str())
+}
+
+/// The identifier that ends just before `end` (after skipping whitespace back), with its start offset.
+fn ident_before(code: &str, end: usize) -> Option<(&str, usize)> {
+    let b = code.as_bytes();
+    let e = skip_ws_back(b, end);
+    let mut s = e;
+    while s > 0 && is_ident_byte(b[s - 1]) {
+        s -= 1;
+    }
+    if s < e {
+        code.get(s..e).map(|id| (id, s))
+    } else {
+        None
+    }
+}
+
+/// The byte spans (opening brace, closing brace) of every `impl … for T { … }` whose `T` reaches `TypedId::generate`
+/// (`TypedId` or a registry name): inside, `Self::generate` names that function without naming the type.
+fn generate_impl_spans(code: &str, kinds: &KindNames) -> Vec<(usize, usize)> {
+    let Ok(re) = Regex::new(
+        r"\bimpl\b[^{;]*\bfor\s+(?:::\s*)?(?:[A-Za-z_][A-Za-z0-9_]*\s*::\s*)*([A-Za-z_][A-Za-z0-9_]*)\b[^{;]*\{",
+    ) else {
+        return Vec::new();
+    };
+    let b = code.as_bytes();
+    let mut out = Vec::new();
+    for c in re.captures_iter(code) {
+        let (Some(all), Some(ty)) = (c.get(0), c.get(1)) else {
+            continue;
+        };
+        if !kinds.reaches_generate(ty.as_str()) {
+            continue;
+        }
+        let open = all.end() - 1;
+        let mut depth = 0usize;
+        // an unbalanced block runs to the end of the text (fail closed)
+        let mut end = b.len();
+        for (k, &ch) in b.iter().enumerate().skip(open) {
+            match ch {
+                b'{' => depth += 1,
+                b'}' => {
+                    depth = depth.saturating_sub(1);
+                    if depth == 0 {
+                        end = k;
+                        break;
+                    }
+                }
+                _ => {}
+            }
+        }
+        out.push((open, end));
+    }
+    out
+}
+
+/// Every route to `TypedId::generate` in `code` (already [`scan_code`] text), with its offset (SEAM-01 0.53, G1-G8).
+/// It is an allowlist: only `Alias::generate(` and `TypedId::<Marker>::generate(` with a concrete registry name come
+/// back as allowed spellings, and every other way of reaching the function is a [`GenRoute::Refused`]:
+/// - an inferred `TypedId::generate` (G8), `TypedId::<_>` or a type parameter as the kind (G8), and a function value
+///   (no call) of any spelling;
+/// - a qualified path `<CommitId>::generate`, `<TypedId<CommitKind>>::generate` (G2);
+/// - `Self::generate` inside an `impl … for` `TypedId` or a registry type (G8);
+/// - a macro metavariable `$t::generate`, `<$t>::generate` (G4), or the function name as a macro token
+///   (`CommitId::$f`);
+/// - a rename of `TypedId` or of a registry name (`use … as`, `type T = …`; G3, G8);
+/// - `generate::<CommitId>` (G1's old free-function form);
+/// - an unknown `…Id::generate`: not in the DM registry.
+fn generate_routes(code: &str, kinds: &KindNames) -> Vec<(usize, GenRoute)> {
+    let b = code.as_bytes();
+    let mut out = Vec::new();
+    let impls = generate_impl_spans(code, kinds);
+    // (A) `<qualifier>::generate`
+    if let Ok(re) = Regex::new(r"::\s*generate\b") {
+        for m in re.find_iter(code) {
+            let after = skip_ws(b, m.end());
+            let called = b.get(after) == Some(&b'(');
+            let q_end = skip_ws_back(b, m.start());
+            let refuse = |what: &str| GenRoute::Refused(what.to_owned());
+            let route = if q_end > 0 && b[q_end - 1] == b'>' {
+                // a turbofish `Base::<…>::generate` or a qualified path `<…>::generate`
+                let gt = q_end - 1;
+                let mut depth = 0usize;
+                let mut lt = None;
+                for k in (0..=gt).rev() {
+                    match b[k] {
+                        b'>' if k > 0 && b[k - 1] == b'-' => {}
+                        b'>' => depth += 1,
+                        b'<' => {
+                            depth = depth.saturating_sub(1);
+                            if depth == 0 {
+                                lt = Some(k);
+                                break;
+                            }
+                        }
+                        b';' | b'{' | b'}' => break,
+                        _ => {}
+                    }
+                }
+                let Some(lt) = lt else {
+                    continue;
+                };
+                let inner = code.get(lt + 1..gt).unwrap_or_default();
+                let before = skip_ws_back(b, lt);
+                if before >= 2 && &b[before - 2..before] == b"::" {
+                    // a turbofish: the base is the identifier before `::<`
+                    match ident_before(code, before - 2) {
+                        Some(("TypedId", _)) => {
+                            let args = angle_args(code, lt).map(|(a, _)| a).unwrap_or_default();
+                            match args.as_slice() {
+                                [a] if a.contains('$') => refuse(
+                                    "TypedId::<$k>::generate (a macro metavariable as the kind)",
+                                ),
+                                [a] => match last_segment(a) {
+                                    Some("_") => {
+                                        refuse("TypedId::<_>::generate (an inferred kind)")
+                                    }
+                                    Some(mk) if kinds.marker(mk).is_some() => {
+                                        if called {
+                                            GenRoute::Turbofish(mk.to_owned())
+                                        } else {
+                                            refuse(
+                                                "a function value TypedId::<…>::generate (no call)",
+                                            )
+                                        }
+                                    }
+                                    _ => refuse(
+                                        "TypedId::<K>::generate with K not a DM registry kind marker (a type \
+                                         parameter, or a name outside the registry)",
+                                    ),
+                                },
+                                _ => refuse("TypedId::<…>::generate without exactly one kind"),
+                            }
+                        }
+                        // another type's turbofish naming a registry type is not a route to TypedId's function
+                        _ => continue,
+                    }
+                } else if ident_before(code, before).is_some_and(|(id, _)| id == "TypedId") {
+                    refuse("a generic path TypedId<…>::generate")
+                } else if inner.contains('$') {
+                    refuse("a qualified path <$t>::generate (a macro metavariable)")
+                } else if Regex::new(r"\b[A-Za-z_][A-Za-z0-9_]*\b").is_ok_and(|w| {
+                    w.find_iter(inner)
+                        .any(|x| kinds.reaches_generate(x.as_str()))
+                }) {
+                    refuse("a qualified path <…>::generate")
+                } else {
+                    continue;
+                }
+            } else {
+                let Some((last, s)) = ident_before(code, m.start()) else {
+                    continue;
+                };
+                let s_back = skip_ws_back(b, s);
+                if s_back > 0 && b[s_back - 1] == b'$' {
+                    refuse("a macro metavariable $t::generate")
+                } else if last == "TypedId" {
+                    refuse("an inferred TypedId::generate (no kind named)")
+                } else if last == "Self" {
+                    if impls.iter().any(|&(o, e)| o < m.start() && m.start() < e) {
+                        refuse("Self::generate inside an impl for TypedId or a DM registry type")
+                    } else {
+                        continue;
+                    }
+                } else if kinds.alias(last).is_some() {
+                    if called {
+                        GenRoute::Alias(last.to_owned())
+                    } else {
+                        refuse("a function value Alias::generate (no call)")
+                    }
+                } else if kinds.marker(last).is_some() {
+                    // `CommitKind::generate` names no function (IdKind has none); not a route
+                    continue;
+                } else if Regex::new(r"^[A-Z][A-Za-z0-9]*Id$").is_ok_and(|r| r.is_match(last)) {
+                    GenRoute::Refused(format!(
+                        "{last}::generate, and {last} is not in the DM registry (schemas/records/dm/id-kinds.v1.json)"
+                    ))
+                } else {
+                    continue;
+                }
+            };
+            out.push((m.start(), route));
+        }
+    }
+    // (B) the function name supplied as a macro token: `CommitId::$f`, `TypedId::<K>::$f`
+    if let Ok(re) = Regex::new(r"\b([A-Za-z_][A-Za-z0-9_]*)\s*::\s*(?:<[^;{}]*?>\s*::\s*)?\$") {
+        for c in re.captures_iter(code) {
+            if let (Some(all), Some(n)) = (c.get(0), c.get(1))
+                && kinds.reaches_generate(n.as_str())
+            {
+                out.push((
+                    all.start(),
+                    GenRoute::Refused(format!(
+                        "{}::$f (the function name as a macro token)",
+                        n.as_str()
+                    )),
+                ));
+            }
+        }
+    }
+    // (C) `generate::<CommitId>`: no such free function exists, so it is a re-exported or renamed route
+    if let Ok(re) = Regex::new(r"\bgenerate\s*::\s*<") {
+        for m in re.find_iter(code) {
+            let q = skip_ws_back(b, m.start());
+            if q >= 2 && &b[q - 2..q] == b"::" {
+                continue;
+            }
+            let open = m.end() - 1;
+            let args = angle_args(code, open).map(|(a, _)| a).unwrap_or_default();
+            if args
+                .iter()
+                .any(|a| last_segment(a).is_some_and(|n| kinds.reaches_generate(n)))
+            {
+                out.push((
+                    m.start(),
+                    GenRoute::Refused("generate::<…> (a free-function route)".to_owned()),
+                ));
+            }
+        }
+    }
+    // (D) renames: `X as Y` in a `use` (a qualified path `<X as Tr>` is not one) and `type Y = X…`, with X `TypedId`
+    // or a registry name
+    if let (Ok(uses), Ok(re)) = (
+        Regex::new(r"\buse\b[^;]*;"),
+        Regex::new(r"\b([A-Za-z_][A-Za-z0-9_]*)\s+as\b"),
+    ) {
+        for u in uses.find_iter(code) {
+            for c in re.captures_iter(u.as_str()) {
+                if let (Some(all), Some(n)) = (c.get(0), c.get(1))
+                    && kinds.reaches_generate(n.as_str())
+                {
+                    out.push((
+                        u.start() + all.start(),
+                        GenRoute::Refused(format!(
+                            "a rename of {} (`{} as …`); the scan reads names, so no alias is allowed",
+                            n.as_str(),
+                            n.as_str()
+                        )),
                     ));
                 }
-                Some(_) => {}
             }
+        }
+    }
+    if let Ok(re) = Regex::new(r"\btype\s+[A-Za-z_][A-Za-z0-9_]*\s*(?:<[^>]*>)?\s*=\s*([^;]*);") {
+        for c in re.captures_iter(code) {
+            let (Some(all), Some(rhs)) = (c.get(0), c.get(1)) else {
+                continue;
+            };
+            let head = Regex::new(
+                r"^(?:::\s*)?(?:[A-Za-z_][A-Za-z0-9_]*\s*::\s*)*([A-Za-z_][A-Za-z0-9_]*)",
+            )
+            .ok()
+            .and_then(|h| h.captures(rhs.as_str().trim()).and_then(|x| x.get(1)))
+            .map(|x| x.as_str().to_owned());
+            if let Some(h) = head
+                && kinds.reaches_generate(&h)
+            {
+                out.push((
+                    all.start(),
+                    GenRoute::Refused(format!(
+                        "a type alias of {h} (`type … = {h}…`); the scan reads names, so no alias is allowed"
+                    )),
+                ));
+            }
+        }
+    }
+    out
+}
+
+/// SEAM-01 INV-WS-40 (0.53, G1-G8; CT-WS-23, CT-WS-65): the `TypedId::generate` routes of `pkg`, which is any package
+/// but `nv-stx-kernel` and `nv-stx-types` (the kernel's own rule is [`kernel_funnel_violations`]). Cargo unifies
+/// `mint-ids` into every crate of a graph that holds the kernel, so every package is read, listed or not (G7). A
+/// package without a `[mint.kinds]` row may reach the function by no route; a listed one only as `Alias::generate(`
+/// or `TypedId::<KindMarker>::generate(` with a concrete DM registry name of a kind in its row. Names resolve through
+/// the DM registry (a retired name emits no type). It also refuses the kernel-only constructors
+/// `ResolvedVersion`/`ObjectVersionIdentity`/`CapabilityBinding` (INV-DM-32).
+pub fn mint_call_violations(pkg: &str, src: &str, layers: &Layers) -> Vec<String> {
+    if pkg == KERNEL || pkg == TYPES {
+        return Vec::new();
+    }
+    let mut v = Vec::new();
+    let code = scan_code(src);
+    let row = layers.mint_kinds().get(pkg).cloned();
+    for (_, route) in generate_routes(&code, &layers.kinds) {
+        let name = match route {
+            GenRoute::Refused(what) => {
+                v.push(format!(
+                    "{pkg} reaches TypedId::generate through {what}; only `Alias::generate(` or \
+                     `TypedId::<KindMarker>::generate(` for a kind in a [mint.kinds] row may (SEAM-01 0.53, G8)"
+                ));
+                continue;
+            }
+            GenRoute::Alias(n) => (n.clone(), layers.kinds.alias(&n)),
+            GenRoute::Turbofish(n) => (n.clone(), layers.kinds.marker(&n)),
+        };
+        let (n, resolved) = name;
+        let Some(ranges) = &row else {
+            v.push(format!(
+                "{pkg} generates {n}, but it has no [mint.kinds] row, so it may reach TypedId::generate by no route \
+                 (SEAM-01 0.53, G7)"
+            ));
+            continue;
+        };
+        match resolved {
+            None => v.push(format!("{pkg} generates {n}, which is not in the DM registry")),
+            Some((_, false)) => v.push(format!(
+                "{pkg} generates {n}, a retired DM registry kind (it emits no type, SEAM-02 INV-DM-40)"
+            )),
+            Some((k, true)) if !in_ranges(u32::from(k), ranges) => v.push(format!(
+                "{pkg} generates {n} (0x{k:04X}), outside its [mint.kinds] {ranges:?}"
+            )),
+            Some(_) => {}
         }
     }
     if let Ok(re) = Regex::new(
@@ -1100,6 +1582,342 @@ pub fn mint_call_violations(pkg: &str, src: &str, layers: &Layers) -> Vec<String
         }
     }
     v
+}
+
+/// The `nv-stx-kernel::ids::mint` sites of `code` (already [`scan_code`] text) judged for a caller `who`, with their
+/// offsets (SEAM-01 0.53, §3.5, INV-WS-40). `issuer` is the marker `who` must name, `None` when it has no
+/// `[mint.kernel-kinds]` row (every site is refused); `kinds` is its row's kind codes, `None` for every kind (a `"*"`
+/// row, or the kernel's own funnel). Refused, besides a wrong issuer or kind:
+/// - importing `mint` (`ids::mint`, `ids::{…mint…}`, `ids::*`), so every call spells `ids::mint`;
+/// - renaming `ids` (`ids as`, `self as` in a `use` of it) or an issuer marker (`Lb as`, `type X = Lb`);
+/// - `ids::mint` with no `::<Issuer, Kind>` (inferred, or a function value without a turbofish);
+/// - `_`, a type parameter or a macro metavariable as the issuer, or as the kind under a restricted row;
+/// - the minter's name as a macro token (`ids::$f`).
+fn ids_mint_sites(
+    who: &str,
+    code: &str,
+    issuer: Option<&str>,
+    kinds: Option<&[String]>,
+    layers: &Layers,
+) -> Vec<(usize, String)> {
+    let mut v = Vec::new();
+    let mut markers: BTreeSet<String> = layers
+        .kernel_kinds()
+        .iter()
+        .map(|(p, row)| kernel_marker(p, row))
+        .collect();
+    markers.insert("Storage".to_owned());
+    // `use` statements: no import of `mint`, no glob of `ids`, no rename of `ids`
+    let mut use_spans = Vec::new();
+    if let (Ok(re), Ok(ids), Ok(mint), Ok(glob), Ok(self_as)) = (
+        Regex::new(r"\buse\b[^;]*;"),
+        Regex::new(r"\bids\b"),
+        Regex::new(r"\bmint\b"),
+        Regex::new(r"\bids\s*::\s*\*"),
+        Regex::new(r"\bids\s*::\s*\{[^}]*\bself\s+as\b"),
+    ) {
+        for m in re.find_iter(code) {
+            use_spans.push((m.start(), m.end()));
+            let t = m.as_str();
+            if !ids.is_match(t) {
+                continue;
+            }
+            if mint.is_match(t) {
+                v.push((
+                    m.start(),
+                    format!("{who} imports nv-stx-kernel::ids::mint; spell every call `ids::mint::<Issuer, Kind>`"),
+                ));
+            } else if glob.is_match(t) {
+                v.push((
+                    m.start(),
+                    format!(
+                        "{who} glob-imports nv-stx-kernel::ids (`ids::*` brings `mint` into scope)"
+                    ),
+                ));
+            }
+            if self_as.is_match(t) {
+                v.push((
+                    m.start(),
+                    format!("{who} renames nv-stx-kernel::ids (`self as`)"),
+                ));
+            }
+        }
+    }
+    if let Ok(re) = Regex::new(r"\bids\s+as\b") {
+        for m in re.find_iter(code) {
+            v.push((
+                m.start(),
+                format!("{who} renames nv-stx-kernel::ids (`ids as`)"),
+            ));
+        }
+    }
+    for mk in &markers {
+        if renames_by_use_or_type(code, mk) {
+            v.push((
+                0,
+                format!(
+                    "{who} renames the issuer marker {mk}; the ids::mint sites are checked by name"
+                ),
+            ));
+        }
+    }
+    if let Ok(re) = Regex::new(r"\bids\s*::\s*\$") {
+        for m in re.find_iter(code) {
+            v.push((
+                m.start(),
+                format!("{who} names an ids:: item through a macro token (`ids::$f`)"),
+            ));
+        }
+    }
+    let Ok(re) = Regex::new(r"\bids\s*::\s*mint\b") else {
+        return v;
+    };
+    for m in re.find_iter(code) {
+        if use_spans
+            .iter()
+            .any(|&(s, e)| s <= m.start() && m.start() < e)
+        {
+            continue;
+        }
+        let at = m.start();
+        let Some(own) = issuer else {
+            v.push((
+                at,
+                format!(
+                    "{who} calls nv-stx-kernel::ids::mint but has no [mint.kernel-kinds] row (SEAM-01 0.53)"
+                ),
+            ));
+            continue;
+        };
+        let Some(args) = turbofish_at(code, m.end()) else {
+            v.push((
+                at,
+                format!(
+                    "{who} calls ids::mint without `::<{own}, Kind>` (an inferred issuer or kind, or a function \
+                     value without a turbofish)"
+                ),
+            ));
+            continue;
+        };
+        let [i, k] = args.as_slice() else {
+            v.push((
+                at,
+                format!("{who} calls ids::mint::<…> without exactly an issuer and a kind"),
+            ));
+            continue;
+        };
+        if i.contains('$') {
+            v.push((
+                at,
+                format!("{who} calls ids::mint with a macro metavariable as the issuer"),
+            ));
+            continue;
+        }
+        match last_segment(i) {
+            Some(m) if m == own => {}
+            Some("_") => {
+                v.push((
+                    at,
+                    format!("{who} calls ids::mint::<_, …> (an inferred issuer)"),
+                ));
+                continue;
+            }
+            Some(m) => {
+                v.push((
+                    at,
+                    format!(
+                        "{who} calls ids::mint::<{m}, …>, but its marker is {own} (a type parameter or another \
+                         service's marker)"
+                    ),
+                ));
+                continue;
+            }
+            None => {
+                v.push((
+                    at,
+                    format!("{who} calls ids::mint::<{i}, …>; the issuer is not a marker path"),
+                ));
+                continue;
+            }
+        }
+        let Some(row) = kinds else {
+            continue;
+        };
+        if k.contains('$') {
+            v.push((
+                at,
+                format!("{who} calls ids::mint with a macro metavariable as the kind"),
+            ));
+            continue;
+        }
+        match last_segment(k) {
+            Some("_") | None => v.push((
+                at,
+                format!("{who} calls ids::mint::<{own}, {k}>; the kind is not a concrete DM registry kind marker"),
+            )),
+            Some(n) => match layers.kinds.marker(n) {
+                None => v.push((
+                    at,
+                    format!(
+                        "{who} calls ids::mint::<{own}, {n}>, and {n} is not a DM registry kind marker (a type \
+                         parameter, or a name outside the registry)"
+                    ),
+                )),
+                Some((_, false)) => v.push((
+                    at,
+                    format!("{who} calls ids::mint::<{own}, {n}>, a retired DM registry kind"),
+                )),
+                Some((c, true)) if !in_ranges(u32::from(c), row) => v.push((
+                    at,
+                    format!(
+                        "{who} calls ids::mint::<{own}, {n}> (0x{c:04X}), outside its [mint.kernel-kinds] {row:?}"
+                    ),
+                )),
+                Some(_) => {}
+            },
+        }
+    }
+    v
+}
+
+/// SEAM-01 INV-WS-40 (0.53, §3.5; CT-WS-65): the `nv-stx-kernel::ids::mint` call sites of `pkg`, any package but the
+/// kernel and `nv-stx-types`. Each must be `ids::mint::<OwnMarker, Kind>`, with the package's own marker
+/// ([`kernel_marker`] of its `[mint.kernel-kinds]` row) and, under a restricted row, a DM registry kind marker in the
+/// row. A package with no row has every site refused.
+pub fn kernel_mint_violations(pkg: &str, src: &str, layers: &Layers) -> Vec<String> {
+    if pkg == KERNEL || pkg == TYPES {
+        return Vec::new();
+    }
+    let rows = layers.kernel_kinds();
+    let row = rows.get(pkg);
+    let marker = row.map(|r| kernel_marker(pkg, r));
+    let kinds = row.filter(|r| !r.iter().any(|c| c == "*"));
+    ids_mint_sites(
+        pkg,
+        &scan_code(src),
+        marker.as_deref(),
+        kinds.map(Vec::as_slice),
+        layers,
+    )
+    .into_iter()
+    .map(|(_, e)| e)
+    .collect()
+}
+
+/// SEAM-01 INV-WS-40 (0.53): the kernel's own funnel, in its product code (`src/` minus test-only files and inline
+/// `#[cfg(test)]` items). `TypedId::generate` is reached only in `src/ids.rs`, and every other `ids::mint` site names
+/// the issuer `Storage`, so no public kernel function draws a fixed kind for an unnamed caller: a wrapper drawing a
+/// lb, agent or kms kind (or any kind for a generic issuer) would let every kernel-linked package draw it past the
+/// per-package scan. `rel` is the file's path relative to the kernel package (for an included file, its includer's).
+pub fn kernel_funnel_violations(
+    rel: &str,
+    src: &str,
+    test_only_file: bool,
+    layers: &Layers,
+) -> Vec<String> {
+    if test_only_file || !rel.starts_with("src/") || rel == KERNEL_IDS {
+        return Vec::new();
+    }
+    let code = scan_code(src);
+    let spans = cfg_test_spans(&code);
+    let product = |at: usize| !spans.iter().any(|&(s, e)| s <= at && at <= e);
+    let mut v = Vec::new();
+    for (at, route) in generate_routes(&code, &layers.kinds) {
+        if product(at) {
+            let what = match route {
+                GenRoute::Alias(n) => format!("{n}::generate"),
+                GenRoute::Turbofish(n) => format!("TypedId::<{n}>::generate"),
+                GenRoute::Refused(w) => w,
+            };
+            v.push(format!(
+                "the kernel reaches TypedId::generate ({what}) outside {KERNEL_IDS}; it draws only through \
+                 ids::mint (the funnel, SEAM-01 0.53)"
+            ));
+        }
+    }
+    for (at, e) in ids_mint_sites(KERNEL, &code, Some("Storage"), None, layers) {
+        if product(at) {
+            v.push(format!("the kernel funnel (SEAM-01 0.53): {e}"));
+        }
+    }
+    v
+}
+
+/// The SEAM-01 0.53 mint scans of one file of `pkg` (`rel` relative to the package; `test` when only a test build
+/// compiles it): the kernel's funnel for the kernel, nothing for `nv-stx-types`, and the `TypedId::generate` routes
+/// and `ids::mint` sites for every other package, a `BIN_PACKAGES` file read as its own package.
+fn mint_scan(pkg: &str, rel: &str, text: &str, test: bool, layers: &Layers) -> Vec<String> {
+    match pkg {
+        KERNEL => kernel_funnel_violations(rel, text, test, layers),
+        TYPES => Vec::new(),
+        _ => {
+            let who = scanned_as(pkg, rel);
+            let mut v = mint_call_violations(who, text, layers);
+            v.extend(kernel_mint_violations(who, text, layers));
+            v
+        }
+    }
+}
+
+/// SEAM-01 0.53: `[mint.kernel-kinds]` names only kernel-linked artifact packages (their `[artifacts]` row lists
+/// `nv-stx-kernel`), each row is `["*"]` or active DM registry codes of kernel-issued kinds, the DM registry is loaded,
+/// and the retired `[mint.kind-codes]` excerpt does not come back.
+fn check_kernel_kinds_table(layers: &Layers) -> Findings {
+    let mut f = Findings::default();
+    if layers.kinds.is_empty() {
+        f.err(
+            "INV-WS-40: the DM ID-kind registry is not loaded, so no TypedId::generate or ids::mint kind can be \
+             resolved (fail closed)",
+        );
+    }
+    if layers.mint.contains_key("kind-codes") {
+        f.err(
+            "INV-WS-40: [mint.kind-codes] was retired in SEAM-01 0.53; the call-site scans resolve names through the \
+             DM registry (schemas/records/dm/id-kinds.v1.json)",
+        );
+    }
+    let codes: BTreeSet<u16> = layers
+        .kinds
+        .aliases
+        .values()
+        .filter(|(_, a)| *a)
+        .map(|(c, _)| *c)
+        .collect();
+    for (pkg, row) in layers.kernel_kinds() {
+        if !layers
+            .artifacts
+            .get(&pkg)
+            .is_some_and(|a| a.iter().any(|d| d == KERNEL))
+        {
+            f.err(format!(
+                "INV-WS-40: [mint.kernel-kinds] names {pkg}, which is not a kernel-linked [artifacts] package"
+            ));
+        }
+        if row.iter().any(|c| c == "*") {
+            if row.len() != 1 {
+                f.err(format!(
+                    "INV-WS-40: [mint.kernel-kinds] {pkg}: \"*\" stands alone"
+                ));
+            }
+            continue;
+        }
+        if row.is_empty() {
+            f.err(format!(
+                "INV-WS-40: [mint.kernel-kinds] {pkg} has an empty row; remove it"
+            ));
+        }
+        for c in &row {
+            let ok = parse_code(c)
+                .and_then(|x| u16::try_from(x).ok())
+                .is_some_and(|x| codes.contains(&x) && !c.contains('-'));
+            if !ok {
+                f.err(format!(
+                    "INV-WS-40: [mint.kernel-kinds] {pkg}: {c} is not one active DM registry kind code"
+                ));
+            }
+        }
+    }
+    f
 }
 
 /// The test-only constructors of each `[mint.dev-only]` sealed feature (SEAM-01 0.39, §3.5, INV-WS-40), as (feature,
@@ -1610,8 +2428,14 @@ mod tests {
     use crate::workspace::test_pkg;
     use serde_json::json;
 
+    /// The committed layers.toml with the committed DM registry, as [`Layers::load`] reads them.
     fn layers() -> Layers {
-        Layers::parse(include_str!("../../../schemas/workspace/layers.toml")).unwrap()
+        let mut l = Layers::parse(include_str!("../../../schemas/workspace/layers.toml")).unwrap();
+        l.kinds = KindNames::from_registry_json(include_str!(
+            "../../../schemas/records/dm/id-kinds.v1.json"
+        ))
+        .unwrap();
+        l
     }
     fn meta(link: Option<&str>) -> serde_json::Value {
         match link {
@@ -2400,9 +3224,12 @@ mod tests {
         assert_eq!(got, want);
     }
 
-    /// SEAM-01 §3.5 (L481), XO ruling of 1 November 2026: nv-stx-kms mints its KEY (0x0060-0x0064) and KMS
-    /// (0x0070-0x0076) kinds through the nv-stx-kernel it links, never through a mint grant of its own; the
-    /// OD-DM-17 allowlist stays kernel, verifier and console.
+    /// SEAM-01 §3.5, XO ruling of 1 November 2026: nv-stx-kms mints through the nv-stx-kernel it links, never through
+    /// a mint grant of its own; the OD-DM-17 allowlist stays kernel, verifier, console and agent. Since 0.53 that
+    /// route is `ids::mint::<Kms, Kind>` within its `[mint.kernel-kinds]` row, today 0x0016 `RequestId`. Its own KEY
+    /// (0x0060-0x0064) and KMS (0x0070-0x0076) kinds are **not yet** drawable: SEAM-02 lists them as range rows naming
+    /// `nv-stx-kms` only, so they are not kernel-issued; a kms path needs single-kind SEAM-02 rows naming the kernel
+    /// (recorded for the XO in the 0.53 plan, §17).
     #[test]
     fn ct_ws_23_kms_mints_through_the_kernel() {
         let l = layers();
@@ -2428,6 +3255,15 @@ mod tests {
         let edges = only_edges(&route, &l);
         assert!(edges.ok(), "{edges:?}");
         assert!(!l.mint_kinds().contains_key("nv-stx-kernel"));
+        // 0.53: the kms kernel row is exactly RequestId, and the kms reaches TypedId::generate by no route of its own
+        assert_eq!(
+            l.kernel_kinds().get("nv-stx-kms"),
+            Some(&vec!["0x0016".to_owned()])
+        );
+        assert!(
+            !mint_call_violations("nv-stx-kms", "let c = CommitId::generate(&mut e);", &l)
+                .is_empty()
+        );
     }
 
     #[test]
@@ -3028,6 +3864,669 @@ mod tests {
         assert!(!scan_with_includes(&d, "tests/t.rs", true).is_empty());
         let _ = std::fs::remove_file(&shared);
         let _ = std::fs::remove_dir_all(&d);
+    }
+
+    /// The single-kind SEAM-02 §3.2 rows whose "Issued by" cell names the kernel, as (code, cell), read from the seam
+    /// document itself (the CT-WS-65 oracle; never the table it checks).
+    fn seam02_kernel_rows() -> Vec<(u16, String)> {
+        let doc = include_str!("../../../PLANS/architecture/seams/SEAM-02-domain-model.md");
+        let s32 = doc
+            .split("\n### 3.2 ")
+            .nth(1)
+            .and_then(|s| s.split("\n### 3.3 ").next())
+            .expect("SEAM-02 has a §3.2 section");
+        let mut out = Vec::new();
+        for line in s32.lines() {
+            let cells: Vec<&str> = line.split('|').map(str::trim).collect();
+            if cells.len() < 7 || cells[1].len() != 6 || !cells[1].starts_with("0x") {
+                continue;
+            }
+            if cells[5].to_ascii_lowercase().contains("kernel") {
+                let code = u16::from_str_radix(&cells[1][2..], 16).expect("hex code");
+                out.push((code, cells[5].to_owned()));
+            }
+        }
+        out
+    }
+
+    /// CT-WS-65 (SEAM-01 0.53; SEAM-02 0.29 §3.2): every `[mint.kernel-kinds]` row equals the kernel-issued
+    /// single-kind §3.2 rows whose cell names its package or says "kernel-linked services"; storage's row is `"*"`; and
+    /// every row's marker is a `pub enum <M> {}` of `crates/nv-stx-kernel/src/ids.rs`, and every such enum has a row.
+    #[test]
+    fn ct_ws_65_kernel_kinds_rows_match_seam_02() {
+        let l = layers();
+        let rows = l.kernel_kinds();
+        let doc = seam02_kernel_rows();
+        assert!(
+            doc.len() >= 20,
+            "the §3.2 parse found only {} rows (harness)",
+            doc.len()
+        );
+        assert_eq!(rows.get("nv-stx-storage"), Some(&vec!["*".to_owned()]));
+        let ids_rs = include_str!("../../../crates/nv-stx-kernel/src/ids.rs");
+        let enums: BTreeSet<String> = Regex::new(r"(?m)^\s*pub enum ([A-Za-z]+) \{\}")
+            .unwrap()
+            .captures_iter(ids_rs)
+            .map(|c| c[1].to_owned())
+            .collect();
+        assert!(enums.len() >= 4, "{enums:?} (harness)");
+        let mut markers = BTreeSet::new();
+        for (pkg, row) in &rows {
+            let m = kernel_marker(pkg, row);
+            assert!(
+                enums.contains(&m),
+                "{pkg}: marker {m} is not a pub enum of ids.rs"
+            );
+            markers.insert(m);
+            if pkg == "nv-stx-storage" {
+                continue;
+            }
+            let got: BTreeSet<u16> = row
+                .iter()
+                .map(|c| u16::try_from(parse_code(c).unwrap()).unwrap())
+                .collect();
+            let want: BTreeSet<u16> = doc
+                .iter()
+                .filter(|(_, cell)| {
+                    cell.contains(pkg.as_str()) || cell.contains("kernel-linked services")
+                })
+                .map(|(c, _)| *c)
+                .collect();
+            assert_eq!(got, want, "{pkg}: [mint.kernel-kinds] vs SEAM-02 §3.2");
+        }
+        assert_eq!(markers, enums, "every ids.rs marker has a row and back");
+        // guard against a vacuous parse: the lb row holds the scoped capability and not the storage kernel's CommitId
+        assert!(rows["nv-stx-lb"].iter().any(|c| c == "0x00D6"));
+        assert!(!rows["nv-stx-lb"].iter().any(|c| c == "0x0006"));
+    }
+
+    /// CT-WS-65 (SEAM-01 0.53): the DM registry replaces the retired `[mint.kind-codes]` excerpt; each of its 32 names
+    /// resolves to the same code, the excerpt cannot come back, and a missing or broken registry fails closed.
+    #[test]
+    fn ct_ws_65_registry_replaces_kind_codes() {
+        let l = layers();
+        let retired: &[(&str, u16)] = &[
+            ("TenantId", 0x0001),
+            ("NamespaceId", 0x0002),
+            ("BucketId", 0x0003),
+            ("InternalGenerationId", 0x0004),
+            ("UploadId", 0x0005),
+            ("CommitId", 0x0006),
+            ("NodeId", 0x0010),
+            ("RequestId", 0x0016),
+            ("OperationId", 0x0017),
+            ("CredentialId", 0x0018),
+            ("AdmissionId", 0x0019),
+            ("ConsoleBindingId", 0x001A),
+            ("EnrollmentClaimId", 0x001B),
+            ("DevSessionId", 0x001D),
+            ("DebugGrantId", 0x001E),
+            ("InstanceId", 0x002B),
+            ("ConsoleId", 0x00C0),
+            ("DeviceAuthorizationId", 0x00C1),
+            ("DeploymentJobId", 0x00C2),
+            ("DeviceGroupId", 0x00C3),
+            ("PackageSourceId", 0x00C4),
+            ("ChannelSessionId", 0x00C5),
+            ("TransferAuthorizationId", 0x00C6),
+            ("ChallengeId", 0x00E0),
+            ("EvidenceId", 0x00E1),
+            ("ReferenceSetId", 0x00E2),
+            ("AdmissionPolicyId", 0x00E3),
+            ("IssuedCertId", 0x00E4),
+            ("VerifierMemberId", 0x00E5),
+            ("RevocationId", 0x00E6),
+            ("TrustBundleId", 0x00E7),
+            ("EnrollmentGrantId", 0x00E8),
+        ];
+        assert_eq!(retired.len(), 32);
+        for (n, c) in retired {
+            assert_eq!(l.kinds.alias(n), Some((*c, true)), "{n}");
+            let m = format!("{}Kind", n.strip_suffix("Id").unwrap());
+            assert_eq!(l.kinds.marker(&m), Some((*c, true)), "{m}");
+        }
+        // the registry knows the kind the excerpt lacked, and a retired kind resolves as retired
+        assert_eq!(l.kinds.alias("ScopedCapabilityId"), Some((0x00D6, true)));
+        assert_eq!(l.kinds.alias("UpgradeId"), Some((0x001C, false)));
+        let text = include_str!("../../../schemas/workspace/layers.toml");
+        assert!(!l.mint.contains_key("kind-codes"));
+        assert!(
+            !Regex::new(r"(?m)^\[mint\.kind-codes\]")
+                .unwrap()
+                .is_match(text)
+        );
+        let f = check_kernel_kinds_table(&l);
+        assert!(f.ok(), "{f:?}");
+        // DENY: the excerpt coming back, a row for a package that links no kernel, a range or unknown code
+        let mut back = layers();
+        back.mint.insert(
+            "kind-codes".to_owned(),
+            toml::Value::Table(toml::Table::new()),
+        );
+        assert!(check_kernel_kinds_table(&back).has("[mint.kind-codes] was retired"));
+        let row = "\"nv-stx-kms\"     = [\"0x0016\"]";
+        assert!(
+            text.contains(row),
+            "the kms kernel row moved; update this test"
+        );
+        for (bad, needle) in [
+            (
+                "\"nv-stx-console\" = [\"0x0016\"]",
+                "not a kernel-linked [artifacts] package",
+            ),
+            (
+                "\"nv-stx-kms\" = [\"0x0060-0x0064\"]",
+                "is not one active DM registry kind code",
+            ),
+            (
+                "\"nv-stx-kms\" = [\"0x7FFF\"]",
+                "is not one active DM registry kind code",
+            ),
+            ("\"nv-stx-kms\" = [\"*\", \"0x0016\"]", "stands alone"),
+        ] {
+            let mut t = Layers::parse(&text.replace(row, bad)).unwrap();
+            t.kinds = l.kinds.clone();
+            assert!(check_kernel_kinds_table(&t).has(needle), "{bad}");
+        }
+        // fail closed: no registry loaded, an unparsable or invalid registry, and a root without one
+        let bare = Layers::parse(text).unwrap();
+        assert!(check_kernel_kinds_table(&bare).has("is not loaded"));
+        assert!(KindNames::from_registry_json("{").is_err());
+        let reg = include_str!("../../../schemas/records/dm/id-kinds.v1.json");
+        assert!(
+            reg.contains("\"code\": \"0x0002\""),
+            "registry layout moved (harness)"
+        );
+        assert!(
+            KindNames::from_registry_json(&reg.replacen(
+                "\"code\": \"0x0002\"",
+                "\"code\": \"0x0001\"",
+                1
+            ))
+            .is_err()
+        );
+        let d = pkg_dir("ct65-root", &[("schemas/workspace/layers.toml", text)]);
+        assert!(Layers::load(&d).is_err());
+        let _ = std::fs::remove_dir_all(&d);
+    }
+
+    /// CT-WS-65 (SEAM-01 0.53 §3.5, plan §5): the `nv-stx-kernel::ids::mint` call sites, both halves. The lb draws
+    /// 0x00D6 and 0x0016 and is refused 0x0006 (the scan half; the `E0277` doctest is the type half); every package
+    /// names only its own marker and its row's kinds; inferred, imported, renamed, generic and metavariable forms are
+    /// refused; text in comments and strings is not a site.
+    #[test]
+    fn ct_ws_65_kernel_mint_call_sites() {
+        let l = layers();
+        let v = |pkg: &str, src: &str| kernel_mint_violations(pkg, src, &l);
+        let pass = |pkg: &str, src: &str| {
+            let e = v(pkg, src);
+            assert!(e.is_empty(), "{pkg}: {src}: {e:?}");
+        };
+        let deny = |pkg: &str, src: &str, needle: &str| {
+            let e = v(pkg, src);
+            assert_eq!(e.len(), 1, "{pkg}: {src}: {e:?}");
+            assert!(e[0].contains(needle), "{pkg}: {src}: {e:?}");
+        };
+        // the lb: PRESERVE its two kinds (plain, fully qualified, a turbofished function value)
+        pass(
+            "nv-stx-lb",
+            "let s = ids::mint::<Lb, ScopedCapabilityKind>(&mut e)?;",
+        );
+        pass(
+            "nv-stx-lb",
+            "let r = nv_stx_kernel::ids::mint::<Lb, RequestKind>(&mut e)?;",
+        );
+        pass(
+            "nv-stx-lb",
+            "let r = ::nv_stx_kernel::ids::mint::<nv_stx_kernel::ids::Lb, nv_stx_types::id::ScopedCapabilityKind>(&mut e)?;",
+        );
+        pass("nv-stx-lb", "let f = ids::mint::<Lb, RequestKind>;");
+        pass("nv-stx-lb", "use nv_stx_kernel::ids::{self, Lb};");
+        // a qualified path through the marker is not a rename of it
+        pass(
+            "nv-stx-lb",
+            "let p = <Lb as nv_stx_kernel::ids::Issuer>::PACKAGE;",
+        );
+        pass(
+            "nv-stx-lb",
+            "// ids::mint::<Lb, CommitKind>(e)\nlet s = \"ids::mint(e)\";",
+        );
+        // the lb: DENY
+        deny(
+            "nv-stx-lb",
+            "let c = ids::mint::<Lb, CommitKind>(&mut e)?;",
+            "outside its [mint.kernel-kinds]",
+        );
+        deny(
+            "nv-stx-lb",
+            "let c = ids::mint::<Storage, CommitKind>(&mut e)?;",
+            "its marker is Lb",
+        );
+        deny(
+            "nv-stx-lb",
+            "let s: ScopedCapabilityId = ids::mint(&mut e)?;",
+            "without `::<Lb, Kind>`",
+        );
+        deny("nv-stx-lb", "let f = ids::mint;", "without `::<Lb, Kind>`");
+        deny(
+            "nv-stx-lb",
+            "use nv_stx_kernel::ids::mint as m;",
+            "imports nv-stx-kernel::ids::mint",
+        );
+        deny(
+            "nv-stx-lb",
+            "use nv_stx_kernel::ids::{Lb, mint};",
+            "imports nv-stx-kernel::ids::mint",
+        );
+        deny("nv-stx-lb", "use nv_stx_kernel::ids::*;", "glob-imports");
+        deny(
+            "nv-stx-lb",
+            "use nv_stx_kernel::ids::Lb as L;",
+            "renames the issuer marker Lb",
+        );
+        deny(
+            "nv-stx-lb",
+            "type L = nv_stx_kernel::ids::Lb;",
+            "renames the issuer marker Lb",
+        );
+        deny(
+            "nv-stx-lb",
+            "use nv_stx_kernel::ids as k;",
+            "renames nv-stx-kernel::ids",
+        );
+        deny(
+            "nv-stx-lb",
+            "use nv_stx_kernel::ids::{self as k};",
+            "renames nv-stx-kernel::ids",
+        );
+        deny(
+            "nv-stx-lb",
+            "let s = ids::mint::<Lb, _>(&mut e)?;",
+            "not a concrete DM registry kind marker",
+        );
+        deny(
+            "nv-stx-lb",
+            "let s = ids::mint::<_, ScopedCapabilityKind>(&mut e)?;",
+            "an inferred issuer",
+        );
+        deny(
+            "nv-stx-lb",
+            "fn d<I: Issuer, K: IssuedBy<I>>(e: &mut E) -> R<K> { ids::mint::<I, K>(e) }",
+            "its marker is Lb",
+        );
+        deny(
+            "nv-stx-lb",
+            "fn d<K: IssuedBy<Lb>>(e: &mut E) -> R<K> { ids::mint::<Lb, K>(e) }",
+            "not a DM registry kind marker",
+        );
+        deny(
+            "nv-stx-lb",
+            "macro_rules! m { ($i:ty, $k:ty) => { ids::mint::<$i, $k>(e) } }",
+            "macro metavariable as the issuer",
+        );
+        deny(
+            "nv-stx-lb",
+            "macro_rules! m { ($f:ident) => { ids::$f::<Lb, RequestKind>(e) } }",
+            "macro token",
+        );
+        deny(
+            "nv-stx-lb",
+            "let s = ids::mint::<Lb, NotAKind>(&mut e)?;",
+            "not a DM registry kind marker",
+        );
+        deny(
+            "nv-stx-lb",
+            "let s = ids::mint::<Lb, UpgradeKind>(&mut e)?;",
+            "a retired DM registry kind",
+        );
+        // storage: every kind, generics included; never another marker
+        pass(
+            "nv-stx-storage",
+            "let c = ids::mint::<Storage, CommitKind>(&mut e)?;",
+        );
+        pass(
+            "nv-stx-storage",
+            "let s = ids::mint::<Storage, SegmentKind>(&mut e)?;",
+        );
+        pass(
+            "nv-stx-storage",
+            "fn d<K: IssuedBy<Storage>>(e: &mut E) -> R<K> { ids::mint::<Storage, K>(e) }",
+        );
+        deny(
+            "nv-stx-storage",
+            "let s = ids::mint::<Lb, ScopedCapabilityKind>(&mut e)?;",
+            "its marker is Storage",
+        );
+        // the agent and kms: RequestId only, under their own marker
+        pass(
+            "nv-stx-agent",
+            "let r = ids::mint::<Agent, RequestKind>(&mut e)?;",
+        );
+        deny(
+            "nv-stx-agent",
+            "let s = ids::mint::<Agent, ScopedCapabilityKind>(&mut e)?;",
+            "outside its [mint.kernel-kinds]",
+        );
+        deny(
+            "nv-stx-agent",
+            "let r = ids::mint::<Lb, RequestKind>(&mut e)?;",
+            "its marker is Agent",
+        );
+        pass(
+            "nv-stx-kms",
+            "let r = ids::mint::<Kms, RequestKind>(&mut e)?;",
+        );
+        deny(
+            "nv-stx-kms",
+            "let c = ids::mint::<Kms, CommitKind>(&mut e)?;",
+            "outside its [mint.kernel-kinds]",
+        );
+        // a package with no row: every site; and the agent's helper binary is such a package
+        for pkg in ["nv-stx-console", "nv-stx-object-io", "nv-stx-helper"] {
+            deny(
+                pkg,
+                "let r = ids::mint::<Agent, RequestKind>(&mut e)?;",
+                "has no [mint.kernel-kinds] row",
+            );
+        }
+        assert_eq!(
+            scanned_as("nv-stx-agent", "src/bin/nv-stx-helper.rs"),
+            "nv-stx-helper"
+        );
+        assert_eq!(scanned_as("nv-stx-agent", "src/main.rs"), "nv-stx-agent");
+        // the owners are not read here (the kernel's funnel is its own rule)
+        assert!(v("nv-stx-kernel", "ids::mint::<Lb, CommitKind>(e)").is_empty());
+        assert!(v("nv-stx-types", "ids::mint(e)").is_empty());
+    }
+
+    /// CT-WS-65 G1-G8 (SEAM-01 0.53, plan §5): `TypedId::generate` is reached only through the two allowed spellings,
+    /// for a kind in the package's `[mint.kinds]` row. DENY: every other route, for the lb (no row) and for the
+    /// console even where the kind is in its row (G8), and a rename in the verifier (G3). PRESERVE: the console's two
+    /// spellings, other types' `generate`, and the existing verifier and console call sites.
+    #[test]
+    fn ct_ws_65_generate_routes_g1_g8() {
+        let l = layers();
+        let v = |pkg: &str, src: &str| mint_call_violations(pkg, src, &l);
+        // DENY (G1, G2, G7): the lb has no [mint.kinds] row
+        for src in [
+            "let c = CommitId::generate(&mut e)?;",
+            "let c = TypedId::<CommitKind>::generate(&mut e)?;",
+            "let c = <CommitId>::generate(&mut e)?;",
+            "let c = <TypedId<CommitKind>>::generate(&mut e)?;",
+            "let c = <CommitId as Gen>::generate(&mut e)?;",
+        ] {
+            assert_eq!(
+                v("nv-stx-lb", src).len(),
+                1,
+                "{src}: {:?}",
+                v("nv-stx-lb", src)
+            );
+        }
+        // DENY (G8): the same route shapes for the lb (CommitId) and for the console with a kind in its row
+        for (pkg, alias, marker) in [
+            ("nv-stx-lb", "CommitId", "CommitKind"),
+            ("nv-stx-console", "RequestId", "RequestKind"),
+        ] {
+            for src in [
+                format!("let c: {alias} = TypedId::generate(&mut e)?;"),
+                "let c = TypedId::<_>::generate(&mut e)?;".to_owned(),
+                "fn f<K: IdKind>(e: &mut E) -> TypedId<K> { TypedId::<K>::generate(e).unwrap() }"
+                    .to_owned(),
+                "let f = TypedId::generate;".to_owned(),
+                format!("let f = {alias}::generate;"),
+                format!("let f = TypedId::<{marker}>::generate;"),
+                format!(
+                    "trait Mine {{ fn n(e: &mut E) -> Self; }}\nimpl Mine for {alias} {{ fn n(e: &mut E) -> Self {{ Self::generate(e).unwrap() }} }}"
+                ),
+                format!(
+                    "impl<K: IdKind> Mine for nv_stx_types::id::TypedId<K> {{ fn n(e: &mut E) -> Self {{ Self::generate(e).unwrap() }} }}"
+                ),
+                format!(
+                    "use nv_stx_types::id::TypedId as T;\nlet r = T::<{marker}>::generate(&mut e);"
+                ),
+                format!("type T = TypedId<{marker}>;\nlet r = T::generate(&mut e);"),
+                format!("use nv_stx_types::id::{alias} as Mine;\nlet r = Mine::generate(&mut e);"),
+                "let c = CommitId::r#generate(&mut e);".to_owned(),
+                format!("let c = <{alias}>::generate(&mut e);"),
+                "macro_rules! g { ($t:ty) => { <$t>::generate(e) } }".to_owned(),
+                "macro_rules! g { ($t:ident) => { $t::generate(e) } }".to_owned(),
+                format!("macro_rules! g {{ ($f:ident) => {{ {alias}::$f(e) }} }}"),
+                format!("let x = generate::<{alias}>(&mut e);"),
+                "let x = FooId::generate(&mut e);".to_owned(),
+                "let x = UpgradeId::generate(&mut e);".to_owned(),
+            ] {
+                let e = v(pkg, &src);
+                assert!(!e.is_empty(), "{pkg}: {src}");
+            }
+        }
+        // the inferred route's message names the shape (G8)
+        assert!(
+            v(
+                "nv-stx-console",
+                "let r: RequestId = TypedId::generate(&mut e)?;"
+            )[0]
+            .contains("an inferred TypedId::generate")
+        );
+        // DENY (G3): a rename of another kind to a granted name
+        let g3 = v(
+            "nv-stx-verifier",
+            "use nv_stx_types::id::CommitId as AdmissionId;\nlet a = AdmissionId::generate(&mut e);",
+        );
+        assert!(
+            g3.iter().any(|x| x.contains("a rename of CommitId")),
+            "{g3:?}"
+        );
+        // PRESERVE: the console's two allowed spellings, plain and path-qualified
+        for src in [
+            "let r = RequestId::generate(&mut e)?;",
+            "let r = TypedId::<RequestKind>::generate(&mut e)?;",
+            "let r = nv_stx_types::id::RequestId::generate(&mut e)?;",
+            "let r = nv_stx_types::id::TypedId::<nv_stx_types::id::RequestKind>::generate(&mut e)?;",
+            "let r = RequestId :: generate (&mut e)?;",
+        ] {
+            let e = v("nv-stx-console", src);
+            assert!(e.is_empty(), "{src}: {e:?}");
+        }
+        // PRESERVE: other types' generate, a type position, and non-code mentions, in a package with no row
+        for src in [
+            "let s = CapKeyShare::generate()?;",
+            "let k = EcdsaKeyPair::generate(&ECDSA_P256_SHA256_ASN1_SIGNING)?;",
+            "let b = store.generate(MK_KEY_NAME)?;",
+            "impl KeyStore for FileKeyStore { fn generate(&self, n: &str) -> R { Self::generate_inner(n) } }",
+            "impl KeyStore for FileKeyStore { fn g(&self) -> R { Self::generate(self) } }",
+            "let r: TypedId<RequestKind> = x; let c: Option<CommitId> = None;",
+            "type MaybeCommit = Option<CommitId>;",
+            "// CommitId::generate(&mut e)\nlet s = \"TypedId::generate\";",
+        ] {
+            let e = v("nv-stx-lb", src);
+            assert!(e.is_empty(), "{src}: {e:?}");
+        }
+    }
+
+    /// One package of a [`pkg_dir`] tree: `name` with its directory under `root`.
+    fn tree_pkg(root: &Path, name: &str, sub: &str) -> Pkg {
+        let mut p = test_pkg(name, json!({}), &[]);
+        p.dir = root.join(sub);
+        p
+    }
+
+    /// The mint findings (INV-WS-40) of a `check()` run.
+    fn mint_findings(f: &Findings) -> Vec<String> {
+        f.errors
+            .iter()
+            .filter(|e| e.starts_with("INV-WS-40"))
+            .cloned()
+            .collect()
+    }
+
+    /// CT-WS-65, the XO's two-sided G7 test (SEAM-01 0.53, plan §5): `check()` over one tree reads `TypedId::generate`
+    /// in every package, listed or not. DENY: lb `src/main.rs` calling `CommitId::generate`, nv-stx-object-io
+    /// `tests/t.rs` calling it, lb `src/infer.rs` calling inferred `TypedId::generate` (G8), and the agent package's
+    /// helper binary calling `NodeId::generate`. PRESERVE: the agent's `NodeId::generate`, the console's
+    /// `RequestId::generate` and storage's `ids::mint::<Storage, CommitKind>`. Exactly the four DENY findings, each
+    /// naming its package and file, so neither a vacuous green nor a refuse-all red passes.
+    #[test]
+    fn ct_ws_65_generate_scanned_in_every_package() {
+        let call = |s: &str| format!("fn main() {{ let mut e = E; {s} }}\n");
+        let root = pkg_dir(
+            "ct65-g7",
+            &[
+                (
+                    "lb/src/main.rs",
+                    &call("let c = CommitId::generate(&mut e);"),
+                ),
+                (
+                    "lb/src/infer.rs",
+                    "fn f(e: &mut E) -> Result<(), D> { let c: CommitId = TypedId::generate(e)?; Ok(()) }\n",
+                ),
+                ("object-io/src/lib.rs", "pub fn engine() {}\n"),
+                (
+                    "object-io/tests/t.rs",
+                    &call("let c = CommitId::generate(&mut e);"),
+                ),
+                (
+                    "agent/src/main.rs",
+                    &call("let n = NodeId::generate(&mut e);"),
+                ),
+                (
+                    "agent/src/bin/nv-stx-helper.rs",
+                    &call("let n = NodeId::generate(&mut e);"),
+                ),
+                (
+                    "console/src/main.rs",
+                    &call("let r = RequestId::generate(&mut e);"),
+                ),
+                (
+                    "storage/src/main.rs",
+                    &call(
+                        "let c = nv_stx_kernel::ids::mint::<nv_stx_kernel::ids::Storage, CommitKind>(&mut e);",
+                    ),
+                ),
+            ],
+        );
+        let w = ws(vec![
+            tree_pkg(&root, "nv-stx-lb", "lb"),
+            tree_pkg(&root, "nv-stx-object-io", "object-io"),
+            tree_pkg(&root, "nv-stx-agent", "agent"),
+            tree_pkg(&root, "nv-stx-console", "console"),
+            tree_pkg(&root, "nv-stx-storage", "storage"),
+        ]);
+        let got = mint_findings(&check(&w, &layers()));
+        let _ = std::fs::remove_dir_all(&root);
+        let want = [
+            ("nv-stx-lb: src/main.rs:", "CommitId"),
+            ("nv-stx-lb: src/infer.rs:", "an inferred TypedId::generate"),
+            ("nv-stx-object-io: tests/t.rs:", "CommitId"),
+            ("nv-stx-helper: src/bin/nv-stx-helper.rs:", "NodeId"),
+        ];
+        assert_eq!(got.len(), want.len(), "{got:#?}");
+        for (at, what) in want {
+            assert!(
+                got.iter().any(|e| e.contains(at) && e.contains(what)),
+                "no finding {at} … {what}: {got:#?}"
+            );
+        }
+    }
+
+    /// CT-WS-65 (SEAM-01 0.53, G5): an `include!` or `#[path]` target of any extension is read by the new scans under
+    /// its includer's package. DENY: a `.txt` drawing 0x0006 through `ids::mint::<Lb, CommitKind>` and a `.txt`
+    /// calling `CommitId::generate`, both reached from lb `src/main.rs`; nothing else.
+    #[test]
+    fn ct_ws_65_include_targets_are_scanned() {
+        let root = pkg_dir(
+            "ct65-inc",
+            &[
+                (
+                    "lb/src/main.rs",
+                    "include!(\"hidden.txt\");\n#[path = \"p.txt\"]\nmod p;\nfn main() {}\n",
+                ),
+                (
+                    "lb/src/hidden.txt",
+                    "fn f(e: &mut E) { let c = ids::mint::<Lb, CommitKind>(e); }\n",
+                ),
+                (
+                    "lb/src/p.txt",
+                    "fn g(e: &mut E) { let c = CommitId::generate(e); }\n",
+                ),
+            ],
+        );
+        let w = ws(vec![tree_pkg(&root, "nv-stx-lb", "lb")]);
+        let got = mint_findings(&check(&w, &layers()));
+        let _ = std::fs::remove_dir_all(&root);
+        assert_eq!(got.len(), 2, "{got:#?}");
+        assert!(
+            got.iter()
+                .any(|e| e.contains("hidden.txt (included from src/main.rs)")
+                    && e.contains("CommitKind")),
+            "{got:#?}"
+        );
+        assert!(
+            got.iter()
+                .any(|e| e.contains("p.txt (included from src/main.rs)") && e.contains("CommitId")),
+            "{got:#?}"
+        );
+    }
+
+    /// CT-WS-65 (SEAM-01 0.53): the kernel's own funnel. PRESERVE: `TypedId::generate` in `src/ids.rs`, `ids::mint`
+    /// with `Storage`, and anything in `#[cfg(test)]` code or a test-only file. DENY: a public function drawing an lb
+    /// kind, a generic `TypedId::generate` outside `src/ids.rs` (mutant M7's shape) and a generic-issuer wrapper.
+    #[test]
+    fn ct_ws_65_the_kernel_funnels_its_draws() {
+        let root = pkg_dir(
+            "ct65-kernel",
+            &[
+                (
+                    "kernel/src/lib.rs",
+                    "pub mod ids;\npub mod authority;\npub mod any;\npub mod wrap;\npub mod publish;\n#[cfg(test)]\nmod harness;\n",
+                ),
+                (
+                    "kernel/src/ids.rs",
+                    "pub fn mint<I: Issuer, K: IssuedBy<I>>(e: &mut impl IdEntropy) -> R<K> { TypedId::generate(e) }\n\
+                     #[cfg(test)]\nmod tests { fn t() { let _ = mint::<Lb, RequestKind>(&mut C); } }\n",
+                ),
+                (
+                    "kernel/src/authority.rs",
+                    "pub fn f(e: &mut E) -> ScopedCapabilityId { crate::ids::mint::<Lb, ScopedCapabilityKind>(e).unwrap() }\n\
+                     #[cfg(test)]\nmod t { fn g() { let _ = crate::ids::mint::<Lb, RequestKind>(&mut C); let _ = TypedId::<RequestKind>::generate(&mut C); } }\n",
+                ),
+                (
+                    "kernel/src/any.rs",
+                    "pub fn any<K: IdKind>(e: &mut E) -> TypedId<K> { TypedId::generate(e).unwrap() }\n",
+                ),
+                (
+                    "kernel/src/wrap.rs",
+                    "pub fn draw<I: Issuer, K: IssuedBy<I>>(e: &mut E) -> TypedId<K> { crate::ids::mint::<I, K>(e).unwrap() }\n",
+                ),
+                (
+                    "kernel/src/publish.rs",
+                    "#[cfg(feature = \"object\")]\npub fn c(e: &mut E) -> CommitId { crate::ids::mint::<crate::ids::Storage, CommitKind>(e).unwrap() }\n",
+                ),
+                (
+                    "kernel/src/harness.rs",
+                    "pub fn h() { let _ = TypedId::<RequestKind>::generate(&mut C); }\n",
+                ),
+            ],
+        );
+        // the real kernel declares its sealed `test-doubles` feature ([mint.dev-only] checks it does)
+        let mut kernel = tree_pkg(&root, "nv-stx-kernel", "kernel");
+        kernel
+            .features
+            .insert("test-doubles".to_owned(), Vec::new());
+        let w = ws(vec![kernel]);
+        let got = mint_findings(&check(&w, &layers()));
+        let _ = std::fs::remove_dir_all(&root);
+        let want = [
+            ("src/authority.rs:", "its marker is Storage"),
+            ("src/any.rs:", "outside src/ids.rs"),
+            ("src/wrap.rs:", "its marker is Storage"),
+        ];
+        assert_eq!(got.len(), want.len(), "{got:#?}");
+        for (at, what) in want {
+            assert!(
+                got.iter().any(|e| e.contains(at) && e.contains(what)),
+                "no finding {at} … {what}: {got:#?}"
+            );
+        }
     }
 
     /// CT-WS-60 R1: no hardware or vendor library in the core (L0-L4, the plugin SDK and the core-only artifacts),
