@@ -199,7 +199,8 @@ fn mapped_uids() -> Result<(u32, u32), &'static str> {
 
 /// Whether this process runs in a user namespace that does not map its uid. The oracle is `/proc/self/uid_map`, which
 /// has no lines in that case, a source the product does not read; the test asserts it agrees with the product's
-/// `me == overflowuid` view.
+/// `me == overflowuid` view. Two setups no leg has today break that agreement and panic here instead of reporting NO
+/// DATA: a mapped namespace whose map does not cover this euid, and tests run as the overflow uid itself (65534).
 fn unmapped() -> bool {
     let map = std::fs::read_to_string("/proc/self/uid_map").expect("harness: /proc/self/uid_map");
     let unmapped = map.lines().next().is_none();
@@ -572,11 +573,23 @@ fn b1_a_root_owned_private_file_is_refused_by_owner() {
     match root_file {
         Some(p) if me != 0 => match read_private_file_with(p, 4096, mapped_uids) {
             Err(BedSourceError::KeyFile { rule, .. }) => {
-                assert_eq!(rule, "must be owned by this process's uid", "{}", p.display());
+                assert_eq!(
+                    rule,
+                    "must be owned by this process's uid",
+                    "{}",
+                    p.display()
+                );
+                eprintln!("b1 root-owned case: {} refused for its owner", p.display());
             }
-            other => panic!("a root-owned key was not refused for its owner: {other:?}"),
+            // the length only: were the check gone, `other` would hold the host key's bytes
+            other => panic!(
+                "a root-owned key was not refused for its owner: {:?}",
+                other.map(|b| b.len())
+            ),
         },
-        _ => eprintln!("b1 root-owned case: no root-owned 0600 host key here, or running as root; the pure table holds it"),
+        _ => eprintln!(
+            "b1 root-owned case: no root-owned 0600 host key here, or running as root; the pure table holds it"
+        ),
     }
 }
 
@@ -596,11 +609,104 @@ fn b1_the_process_view_of_ownership_is_fail_closed() {
             ),
             other => panic!("an unmapped process must refuse: {other:?}"),
         }
+        eprintln!("b1 process view: the unmapped arm ran (refused)");
     } else {
         assert!(got.is_ok(), "a mapped process takes its own files: {got:?}");
         // and the product view reports the euid that owns the files it just wrote
         assert_eq!(process_uids().unwrap().0, owner_of(&seal));
+        eprintln!("b1 process view: the mapped arm ran (accepted its own files)");
     }
+}
+
+/// The child's file path travels in this variable; its presence makes the test the child.
+const UNMAPPED_CHILD: &str = "NVSTX_BED_SOURCE_UNMAPPED_CHILD_FILE";
+
+#[test]
+fn b1_the_product_view_refuses_in_an_unmapped_namespace() {
+    // M4 (/check-your-plan on R1): the unmapped arm of the product view on every leg that can make a user namespace,
+    // not only on a leg that already runs unmapped. The child is this test binary re-run by `unshare -U`
+    // (unprivileged, no mapping written), confirmed unmapped by `/proc/self/uid_map`, which the product does not read.
+    // A broken overflow read in `process_uids` (a constant, the wrong file) lets the child's file pass and fails here.
+    if let Some(path) = std::env::var_os(UNMAPPED_CHILD) {
+        eprintln!("nvstx-b1-child: start");
+        let map =
+            std::fs::read_to_string("/proc/self/uid_map").expect("harness: /proc/self/uid_map");
+        if !map.trim().is_empty() {
+            eprintln!("nvstx-b1-child: mapped");
+            return;
+        }
+        let (me, overflow) = process_uids().expect("the product view");
+        assert_eq!(
+            me, overflow,
+            "an unmapped euid must read as the overflow uid"
+        );
+        match read_private_file(Path::new(&path), 64) {
+            Err(BedSourceError::KeyFile { rule, .. }) => assert_eq!(
+                rule,
+                "cannot establish file ownership (this process's uid is unmapped)"
+            ),
+            other => panic!(
+                "an unmapped process took a file: {:?}",
+                other.map(|b| b.len())
+            ),
+        }
+        eprintln!("nvstx-b1-child: refused");
+        return;
+    }
+    let d = Dir::new("unmapped-child");
+    let (_, seal) = keys(&d);
+    if unmapped() {
+        // this leg is itself unmapped: `b1_the_process_view_of_ownership_is_fail_closed` proves the refusal in
+        // process, and a nested user namespace cannot be made from an unmapped uid
+        eprintln!(
+            "NO DATA: b1 unmapped child: this process is already unmapped (proven in process)"
+        );
+        return;
+    }
+    // PRESERVE: the product view takes the file in this (mapped) process
+    assert!(
+        read_private_file(&seal, 64).is_ok(),
+        "a mapped process takes its own file"
+    );
+    let name = format!(
+        "{}::b1_the_product_view_refuses_in_an_unmapped_namespace",
+        module_path!().split_once("::").map_or("", |(_, rest)| rest)
+    );
+    let exe = std::env::current_exe().expect("harness: current_exe");
+    let child = match std::process::Command::new("unshare")
+        .arg("-U")
+        .arg(&exe)
+        .args(["--exact", &name, "--nocapture", "--test-threads=1"])
+        .env(UNMAPPED_CHILD, &seal)
+        .output()
+    {
+        Ok(c) => c,
+        // only a missing `unshare` is a gap of this leg; any other spawn error is this harness's own fault
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => {
+            eprintln!("NO DATA: b1 unmapped child: no unshare on this leg ({e})");
+            return;
+        }
+        Err(e) => panic!("harness: the unmapped child cannot be spawned: {e}"),
+    };
+    let stderr = String::from_utf8_lossy(&child.stderr);
+    if !stderr.contains("nvstx-b1-child: start") {
+        // unshare itself refused (no unprivileged user namespaces here): the child never ran
+        eprintln!("NO DATA: b1 unmapped child: the child never ran: {stderr}");
+        return;
+    }
+    if stderr.contains("nvstx-b1-child: mapped") {
+        eprintln!("NO DATA: b1 unmapped child: unshare -U gave a mapped namespace");
+        return;
+    }
+    assert!(
+        child.status.success(),
+        "the unmapped child failed: {stderr}"
+    );
+    assert!(
+        stderr.contains("nvstx-b1-child: refused"),
+        "the child did not refuse: {stderr}"
+    );
+    eprintln!("b1 unmapped child: the child ran unmapped and the product view refused");
 }
 
 #[test]

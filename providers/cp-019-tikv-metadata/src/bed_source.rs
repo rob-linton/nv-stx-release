@@ -26,6 +26,36 @@
 //! never from a configuration string. A `prod` leaf, two leaves of different domains or a domain outside the §3.12
 //! ABNF `dev-` + 1..=16 `[a-z0-9]` refuses, so a non-dev node never starts the source. The file's own `trust_domain`
 //! must also equal the verified one (a second check, never the gate).
+//!
+//! **Key files have one door (SEAM-13 INV-ID-14; R1-T6 of the B1 review of #577).** Every private file is judged by
+//! this process's own uid view, and the view is never a parameter of a public function, so no caller can make another
+//! user's file pass. Outside this crate each of these must fail to compile:
+//!
+//! ```compile_fail
+//! let _ = nv_stx_cp_019_tikv_metadata::bed_source::read_private_file_with;
+//! ```
+//! ```compile_fail
+//! let _ = nv_stx_cp_019_tikv_metadata::bed_source::read_key_file_with;
+//! ```
+//! ```compile_fail
+//! let _ = nv_stx_cp_019_tikv_metadata::bed_source::BedConfigSource::load_with;
+//! ```
+//! ```compile_fail
+//! let _ = nv_stx_cp_019_tikv_metadata::bed_source::BedConfigSource::from_json_with;
+//! ```
+//! ```compile_fail
+//! let _ = nv_stx_cp_019_tikv_metadata::bed_source::process_uids;
+//! ```
+//!
+//! while the doors, which always use this process's own view, compile (so each refusal above is the privacy rule, not
+//! a missing module):
+//!
+//! ```
+//! use nv_stx_cp_019_tikv_metadata::bed_source::{
+//!     BedConfigSource, read_key_file, read_private_file,
+//! };
+//! let _ = (read_private_file, read_key_file, BedConfigSource::load, BedConfigSource::from_json);
+//! ```
 // SEAM-03 INV-MD-61 OD-MD-29: every stand-in here leaves when its owner's record or API lands
 
 use std::fmt;
@@ -312,11 +342,11 @@ pub fn read_key_file(path: &Path) -> Result<Zeroizing<[u8; RING_KEY_LEN]>, BedSo
     read_key_file_with(path, process_uids)
 }
 
-/// [`read_key_file`], with ownership judged against `uids`.
+/// [`read_key_file`], with ownership judged against `uids` (crate-private: see [`UidView`]).
 ///
 /// # Errors
 /// As [`read_key_file`].
-pub fn read_key_file_with(
+pub(crate) fn read_key_file_with(
     path: &Path,
     uids: UidView,
 ) -> Result<Zeroizing<[u8; RING_KEY_LEN]>, BedSourceError> {
@@ -355,17 +385,19 @@ pub fn read_private_file(path: &Path, max: usize) -> Result<Zeroizing<Vec<u8>>, 
 }
 
 /// Where a private-file check reads this process's uids, `(me, overflow)`, or the rule that refuses when it cannot.
-/// [`process_uids`] in the product; a test may pass another view of the same process.
-pub type UidView = fn() -> Result<(u32, u32), &'static str>;
+/// The product always passes [`process_uids`]; only this crate's own tests pass another view. It is never part of a
+/// public signature, so no caller outside this crate can supply a view that makes another user's file pass (R1-T6;
+/// nv-stx-lb keeps its `parse_with` seam `pub(crate)` for the same reason).
+pub(crate) type UidView = fn() -> Result<(u32, u32), &'static str>;
 
-/// This process's view: its effective uid, from field 2 of the `Uid:` line of `/proc/self/status` (the owner of
-/// `/proc/self` reads as root for a non-dumpable process, which would let a root-owned file pass as ours), and the
-/// kernel overflow uid (`/proc/sys/kernel/overflowuid`), what an unmapped uid reads as. Either file unreadable fails
-/// closed. The rule nv-stx-lb's `config::process_uids` keeps.
+/// This process's view: its effective uid, read explicitly from field 2 of the `Uid:` line of `/proc/self/status`
+/// (never inferred from the owner of a `/proc` entry), and the kernel overflow uid (`/proc/sys/kernel/overflowuid`),
+/// which this process's uid and every file owner read as in a user namespace that does not map them. Either file
+/// unreadable fails closed. The rule nv-stx-lb's `config::process_uids` keeps.
 ///
 /// # Errors
 /// The rule naming which view could not be read.
-pub fn process_uids() -> Result<(u32, u32), &'static str> {
+pub(crate) fn process_uids() -> Result<(u32, u32), &'static str> {
     let me = std::fs::read_to_string("/proc/self/status")
         .ok()
         .and_then(|status| {
@@ -397,11 +429,11 @@ pub(crate) fn check_owner(owner: u32, me: u32, overflow: u32) -> Result<(), &'st
     Ok(())
 }
 
-/// [`read_private_file`], with ownership judged against `uids`.
+/// [`read_private_file`], with ownership judged against `uids` (crate-private: see [`UidView`]).
 ///
 /// # Errors
 /// As [`read_private_file`].
-pub fn read_private_file_with(
+pub(crate) fn read_private_file_with(
     path: &Path,
     max: usize,
     uids: UidView,
@@ -515,11 +547,11 @@ impl BedConfigSource {
         Self::load_with(path, domain, process_uids)
     }
 
-    /// [`load`](Self::load), with the key files' ownership judged against `uids`.
+    /// [`load`](Self::load), with the key files' ownership judged against `uids` (crate-private: see [`UidView`]).
     ///
     /// # Errors
     /// As [`load`](Self::load).
-    pub fn load_with(
+    pub(crate) fn load_with(
         path: &Path,
         domain: &DevTrustDomain,
         uids: UidView,
@@ -550,11 +582,12 @@ impl BedConfigSource {
         Self::from_json_with(bytes, domain, process_uids)
     }
 
-    /// [`from_json`](Self::from_json), with the key files' ownership judged against `uids`.
+    /// [`from_json`](Self::from_json), with the key files' ownership judged against `uids` (crate-private: see
+    /// [`UidView`]).
     ///
     /// # Errors
     /// As [`load`](Self::load).
-    pub fn from_json_with(
+    pub(crate) fn from_json_with(
         bytes: &[u8],
         domain: &DevTrustDomain,
         uids: UidView,

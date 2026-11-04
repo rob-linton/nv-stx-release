@@ -3,6 +3,11 @@
 //!
 //! The "before any connection" claims are proven with a TCP listener standing in for PD that counts connections: a
 //! refusal leaves it at 0, and a seed that passes every gate connects to it (and then fails, since the stub is not PD).
+//!
+//! The tool judges its private files only by this process's own uid view (the bed source exposes no other; SEAM-13
+//! INV-ID-14, R1-T6 of the B1 review of #577), so these tests need a harness whose uid is mapped: in a user namespace
+//! that does not map it, every file is refused for ownership, by design. The unmapped refusal itself is proven by
+//! `b1_an_unmapped_seed_refuses_its_files_before_any_connection`, in a child `unshare -U` makes.
 #![allow(
     clippy::unwrap_used,
     clippy::expect_used,
@@ -25,7 +30,6 @@ use std::sync::Arc;
 use std::sync::atomic::{AtomicUsize, Ordering};
 use std::time::Duration;
 
-use nv_stx_cp_019_tikv_metadata::bed_source::{UidView, process_uids};
 use nv_stx_identity::names::svc_uri_of;
 use nv_stx_types::id::{ClusterId, EndpointId, NodeId};
 use rcgen::string::Ia5String;
@@ -217,32 +221,9 @@ fn argv(i: &Inputs, extra: &[(&str, &str)]) -> Vec<OsString> {
         .collect()
 }
 
-/// The uid view of a mapped process (this process's uid; an overflow uid that never equals it), so the file rules are
-/// proven in every environment, an unmapped user namespace included; `bed_source`'s tests cover the real view.
-fn mapped_uids() -> Result<(u32, u32), &'static str> {
-    let (me, _) = process_uids()?;
-    Ok((me, u32::MAX))
-}
-
-/// A view in which every file this test writes belongs to another uid.
-fn foreign_uids() -> Result<(u32, u32), &'static str> {
-    let (me, _) = process_uids()?;
-    Ok((me.wrapping_add(1), u32::MAX))
-}
-
-/// A view in which this process's uid is the overflow uid (an unmapped user namespace).
-fn unmapped_uids() -> Result<(u32, u32), &'static str> {
-    let (me, _) = process_uids()?;
-    Ok((me, me))
-}
-
 fn run(args: Vec<OsString>) -> (i32, String, String) {
-    run_viewed(args, mapped_uids)
-}
-
-fn run_viewed(args: Vec<OsString>, uids: UidView) -> (i32, String, String) {
     let (mut out, mut err) = (Vec::new(), Vec::new());
-    let code = seed::run_with(args, &mut out, &mut err, &seed::TikvWriter, uids);
+    let code = seed::run_with(args, &mut out, &mut err, &seed::TikvWriter);
     (
         code,
         String::from_utf8(out).unwrap(),
@@ -360,30 +341,113 @@ fn deny_bad_private_files_and_a_mismatched_domain_before_any_connection() {
             "{what}: {err}"
         );
     }
-    // B1 (owner review): good 0600 files, judged by a view in which another uid owns them, or in which ownership
-    // cannot be established, are refused before any connection
-    for (what, uids, why) in [
-        (
-            "files owned by another uid",
-            foreign_uids as UidView,
-            "must be owned by this process's uid",
-        ),
-        (
-            "an unmapped uid",
-            unmapped_uids as UidView,
-            "cannot establish file ownership",
-        ),
-    ] {
-        let (code, out, err) = run_viewed(argv(&i, &[]), uids);
-        assert_eq!(code, seed::EXIT_REFUSED, "{what}: {err}");
-        assert!(
-            err.contains(why),
-            "{what}: refused for another reason: {err}"
-        );
-        assert!(out.is_empty(), "{what}");
-    }
     settle();
     assert_eq!(conns.load(Ordering::SeqCst), 0, "a refused run connected");
+}
+
+/// The child's argv travels in this variable, each argument hex-encoded and the arguments comma-separated (an
+/// environment value cannot hold NUL); its presence makes the test the child.
+const UNMAPPED_CHILD: &str = "NVSTX_BED_SEED_UNMAPPED_CHILD_ARGV";
+const UNMAPPED_TEST: &str = "b1_an_unmapped_seed_refuses_its_files_before_any_connection";
+
+#[test]
+fn b1_an_unmapped_seed_refuses_its_files_before_any_connection() {
+    use std::os::unix::ffi::{OsStrExt, OsStringExt};
+    // B1 (owner review), the tool's own half: in a user namespace that does not map this uid, every owner (root's
+    // included) reads as the overflow uid, so the tool refuses its good 0600 files for ownership, before any
+    // connection. The child is this test binary re-run by `unshare -U` (unprivileged, no mapping written); the
+    // namespace is confirmed unmapped by `/proc/self/uid_map`, a source the product does not read.
+    if let Some(packed) = std::env::var_os(UNMAPPED_CHILD) {
+        eprintln!("nvstx-b1-child: start");
+        let map =
+            std::fs::read_to_string("/proc/self/uid_map").expect("harness: /proc/self/uid_map");
+        if !map.trim().is_empty() {
+            eprintln!("nvstx-b1-child: mapped");
+            return;
+        }
+        let unhex = |h: &[u8]| -> Vec<u8> {
+            h.chunks(2)
+                .map(|p| u8::from_str_radix(std::str::from_utf8(p).unwrap(), 16).unwrap())
+                .collect()
+        };
+        let args: Vec<OsString> = packed
+            .as_bytes()
+            .split(|b| *b == b',')
+            .map(|a| OsString::from_vec(unhex(a)))
+            .collect();
+        let (code, out, err) = run(args);
+        assert_eq!(code, seed::EXIT_REFUSED, "{err}");
+        assert!(
+            err.contains("cannot establish file ownership"),
+            "refused for another reason: {err}"
+        );
+        assert!(out.is_empty());
+        eprintln!("nvstx-b1-child: refused");
+        return;
+    }
+    let (pd, conns) = pd_stub();
+    let i = inputs("unmapped", "dev-t1", &pd);
+    // PRESERVE first: in this (mapped) process the same files and arguments pass every gate and are written
+    let rec = Recording::default();
+    let (mut out, mut err) = (Vec::new(), Vec::new());
+    let code = seed::run_with(argv(&i, &[]), &mut out, &mut err, &rec);
+    let err = String::from_utf8(err).unwrap();
+    assert_eq!(code, seed::EXIT_WRITTEN, "good files refused here: {err}");
+    assert!(i.emit.exists(), "the mapped run emitted no fragment");
+    std::fs::remove_file(&i.emit).unwrap();
+    let packed = argv(&i, &[])
+        .iter()
+        .map(|a| {
+            a.as_bytes()
+                .iter()
+                .map(|b| format!("{b:02x}"))
+                .collect::<String>()
+        })
+        .collect::<Vec<_>>()
+        .join(",");
+    let exe = std::env::current_exe().expect("harness: current_exe");
+    let child = std::process::Command::new("unshare")
+        .arg("-U")
+        .arg(&exe)
+        .args(["--exact", UNMAPPED_TEST, "--nocapture", "--test-threads=1"])
+        .env(UNMAPPED_CHILD, packed)
+        .output();
+    let child = match child {
+        Ok(c) => c,
+        // only a missing `unshare` is a gap of this leg; any other spawn error is this harness's own fault
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => {
+            eprintln!("NO DATA: b1 unmapped seed: no unshare on this leg ({e})");
+            return;
+        }
+        Err(e) => panic!("harness: the unmapped child cannot be spawned: {e}"),
+    };
+    let stderr = String::from_utf8_lossy(&child.stderr);
+    if !stderr.contains("nvstx-b1-child: start") {
+        // unshare itself refused (no unprivileged user namespaces, or an already unmapped harness): the child never ran
+        eprintln!("NO DATA: b1 unmapped seed: the child never ran: {stderr}");
+        return;
+    }
+    if stderr.contains("nvstx-b1-child: mapped") {
+        eprintln!("NO DATA: b1 unmapped seed: unshare -U gave a mapped namespace");
+        return;
+    }
+    assert!(
+        child.status.success(),
+        "the unmapped child failed: {stderr}"
+    );
+    assert!(
+        stderr.contains("nvstx-b1-child: refused"),
+        "the child did not refuse: {stderr}"
+    );
+    settle();
+    // the child's writer is the real one: a gate it passed would have reached the stub
+    assert_eq!(
+        conns.load(Ordering::SeqCst),
+        0,
+        "the unmapped run connected"
+    );
+    assert!(!i.emit.exists(), "the unmapped run left a fragment");
+    eprintln!("b1 unmapped seed: the child ran unmapped and refused before any connection");
 }
 
 #[test]
@@ -432,7 +496,7 @@ fn preserve_the_success_path_reports_ids_only_and_emits_a_loadable_fragment() {
     let i = inputs("success", "dev-t1", &pd);
     let rec = Recording::default();
     let (mut out, mut err) = (Vec::new(), Vec::new());
-    let code = seed::run_with(argv(&i, &[]), &mut out, &mut err, &rec, mapped_uids);
+    let code = seed::run_with(argv(&i, &[]), &mut out, &mut err, &rec);
     let (out, err) = (
         String::from_utf8(out).unwrap(),
         String::from_utf8(err).unwrap(),
@@ -542,7 +606,7 @@ fn preserve_the_success_path_reports_ids_only_and_emits_a_loadable_fragment() {
     // a second run onto the same fragment path is refused before anything is written (the file is never replaced)
     let (code2, _, err2) = {
         let (mut o, mut e) = (Vec::new(), Vec::new());
-        let c = seed::run_with(argv(&i, &[]), &mut o, &mut e, &rec, mapped_uids);
+        let c = seed::run_with(argv(&i, &[]), &mut o, &mut e, &rec);
         (c, o, String::from_utf8(e).unwrap())
     };
     assert_eq!(code2, seed::EXIT_REFUSED, "{err2}");
