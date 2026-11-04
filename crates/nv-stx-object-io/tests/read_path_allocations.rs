@@ -38,6 +38,7 @@ fn streams(n: u64) -> u64 {
                 |w: u64| async move { Ok(w) },
                 |w: u64| async move { Ok(w) },
                 |w: u64| async move { Ok(w) },
+                || (),
             );
             for s in 0..n {
                 let mut st = path.open(s).unwrap();

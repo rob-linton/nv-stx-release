@@ -11,7 +11,10 @@
 //!
 //! Shutdown and errors propagate. When the input closes, the workers finish and drop the output, so the next stage ends
 //! too. An `Err` from the stage function stops the stage and is returned from its join handle; no later item is
-//! processed and nothing is skipped silently.
+//! processed and nothing is skipped silently. A worker that panics ends; its panic is re-raised from the join handle
+//! once every worker has ended. When the stage has ended its input is closed and drained, so an item is never left
+//! stranded in it: every item is either passed on or dropped (the read path learns from a dropped window that it was
+//! lost, `read.rs`).
 //!
 //! Order: a one-worker stage keeps input order. A stage with more workers may reorder, so items whose order matters
 //! (a part's chunks) carry their own sequence number.
@@ -112,8 +115,11 @@ where
         }));
     }
     drop(tx);
+    // the join task keeps its own handle on the input, so the receiver outlives the workers (see below)
+    let input = rx;
     tokio::spawn(async move {
         let mut first_err = None;
+        let mut panicked = None;
         for h in handles {
             match h.await {
                 Ok(Ok(())) => {}
@@ -122,9 +128,27 @@ where
                         first_err = Some(e);
                     }
                 }
-                // a worker that panicked: the stage cannot claim completion
-                Err(join) => std::panic::resume_unwind(join.into_panic()),
+                // a worker that panicked: the stage cannot claim completion (re-raised below)
+                Err(join) => {
+                    if panicked.is_none() {
+                        panicked = Some(join);
+                    }
+                }
             }
+        }
+        // The stage has ended: close its input and drop everything still in it. Dropping the receiver alone is not
+        // enough: tokio drains the channel once when the receiver drops, so an item sent afterwards through a
+        // reservation taken before (a read window's `submit`, a worker's `send`) would stay in the channel for as long
+        // as any sender lives, and whatever waits for it would wait forever. After `close`, `recv` returns `None` only
+        // once every outstanding reservation has been used or released, so this drops those items too. A normal end
+        // (the input closed and drained) finds nothing.
+        {
+            let mut input = input.lock().await;
+            input.close();
+            while input.recv().await.is_some() {}
+        }
+        if let Some(join) = panicked {
+            std::panic::resume_unwind(join.into_panic());
         }
         first_err.map_or(Ok(()), Err)
     })
@@ -257,5 +281,96 @@ mod tests {
         got.sort_unstable();
         assert_eq!(got, (0..1000).collect::<Vec<_>>());
         assert_eq!(m.snapshot().ops, 1000);
+    }
+
+    /// An item that records when it is dropped; `boom` makes the stage function panic on it.
+    struct Probe {
+        boom: bool,
+        dropped: Arc<std::sync::atomic::AtomicBool>,
+    }
+    impl Drop for Probe {
+        fn drop(&mut self) {
+            self.dropped
+                .store(true, std::sync::atomic::Ordering::SeqCst);
+        }
+    }
+
+    fn probe(boom: bool) -> (Probe, Arc<std::sync::atomic::AtomicBool>) {
+        let dropped = Arc::new(std::sync::atomic::AtomicBool::new(false));
+        (
+            Probe {
+                boom,
+                dropped: Arc::clone(&dropped),
+            },
+            dropped,
+        )
+    }
+
+    fn boom_stage(
+        in_rx: mpsc::Receiver<Probe>,
+        out_tx: mpsc::Sender<u32>,
+    ) -> JoinHandle<Result<(), ()>> {
+        spawn_stage(
+            Arc::new(StageMeter::new()),
+            1,
+            in_rx,
+            out_tx,
+            |_| 0,
+            |p: Probe| async move {
+                if p.boom {
+                    panic!("the stage function panicked (test)");
+                }
+                Ok::<u32, ()>(7)
+            },
+        )
+    }
+
+    /// DENY (the X5-c read-stage panic hang): a stage whose last worker died never strands an item. A sender reserved
+    /// room before the death and sends through it after: the item is dropped within the bound (so whatever it carries,
+    /// a read window's accounting ticket, is released), even though the sender is still alive. The stage's handle
+    /// re-raises the panic. PRESERVE: on a healthy stage an item sent through a held reservation is processed.
+    #[tokio::test(flavor = "current_thread", start_paused = true)]
+    async fn deny_a_dead_stage_never_strands_a_reserved_item() {
+        let (in_tx, in_rx) = channel::<Probe>(4);
+        let (out_tx, mut out_rx) = channel::<u32>(4);
+        let h = boom_stage(in_rx, out_tx);
+        let permit = in_tx.reserve().await.unwrap();
+        in_tx.send(probe(true).0).await.unwrap();
+        // the one worker takes the item and panics
+        tokio::time::sleep(Duration::from_millis(1)).await;
+        let (late, dropped) = probe(false);
+        permit.send(late);
+        tokio::time::timeout(Duration::from_secs(5), async {
+            while !dropped.load(std::sync::atomic::Ordering::SeqCst) {
+                tokio::time::sleep(Duration::from_millis(1)).await;
+            }
+        })
+        .await
+        .expect(
+            "an item sent through an earlier reservation was stranded in the dead stage's channel",
+        );
+        let joined = tokio::time::timeout(Duration::from_secs(5), h)
+            .await
+            .expect("the stage handle resolved");
+        assert!(
+            joined.unwrap_err().is_panic(),
+            "the stage re-raises its worker's panic"
+        );
+        assert!(out_rx.recv().await.is_none(), "nothing was passed on");
+        assert!(
+            in_tx.send(probe(false).0).await.is_err(),
+            "the dead stage refuses new items"
+        );
+
+        // PRESERVE: the same reservation on a healthy stage is processed and passed on
+        let (in_tx, in_rx) = channel::<Probe>(4);
+        let (out_tx, mut out_rx) = channel::<u32>(4);
+        let h = boom_stage(in_rx, out_tx);
+        let permit = in_tx.reserve().await.unwrap();
+        tokio::time::sleep(Duration::from_millis(1)).await;
+        permit.send(probe(false).0);
+        assert_eq!(out_rx.recv().await, Some(7));
+        drop(in_tx);
+        assert_eq!(h.await.unwrap(), Ok(()));
     }
 }

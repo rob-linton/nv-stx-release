@@ -174,6 +174,9 @@ pub enum GetError {
     Store(NvStxError),
     /// A broken internal invariant (never reachable from a request).
     Internal,
+    /// A window of this GET was lost to a panic in the read path (a stage worker or the emitter), contained there: the
+    /// GET ends with this, never a short success and never a wait (SEAM-05 INV-IO-39).
+    PanicContained,
     /// A failure after response bytes started: the stream ends and the response is aborted, never completed or
     /// spliced (SEAM-20 INV-ERR-15). `cause` is what failed, for example the integrity failure of a later record or of
     /// the withheld-digest check. Before the first byte the cause itself is the answer.
@@ -220,6 +223,8 @@ fn boundary_code(e: &GetError) -> ErrorCode {
         GetError::Snapshot(e) => e.code(),
         GetError::Scope(e) | GetError::Metadata(e) | GetError::Store(e) => e.code(),
         GetError::Internal => err::ERR_INTERNAL,
+        // SEAM-20 INV-ERR-32: a contained panic in request work, with no success
+        GetError::PanicContained => err::ERR_PANIC_CONTAINED,
         // SEAM-20 INV-ERR-15: after the first byte the response is aborted, whatever the cause
         GetError::Terminated { .. } => io::IO_STREAM_TERMINATED,
     }
@@ -683,6 +688,9 @@ impl<M: SnapshotSource> GetEngine<M> {
             },
             verify,
             |v: VerifiedLease| async move { Ok(v) },
+            // a window lost to a panicking stage worker is a contained panic (SEAM-01 §3.12 `Policy::Service`): its GET
+            // ends with `ERR_PANIC_CONTAINED`, or `IO_STREAM_TERMINATED` once a byte left (SEAM-20 INV-ERR-15)
+            || GetError::PanicContained,
         );
         Self {
             meta,
