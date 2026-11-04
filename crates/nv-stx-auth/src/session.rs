@@ -28,8 +28,8 @@ use crate::token::{self, IssuedToken, TokenHash, TokenKind};
 pub const MAX_SESSIONS_PER_PRINCIPAL: usize = 32;
 /// Sessions in a node's table (SEAM-14 §3.7).
 pub const MAX_NODE_SESSIONS: usize = 4_096;
-/// Prior refresh hashes kept per session to detect reuse of a rotated refresh token (SEAM-14 §3.7 refresh row; the
-/// bound is this library's, sized so a record stays near §3.7's ≈ 512 B).
+/// Prior refresh hashes kept per session to detect reuse of a rotated refresh token (SEAM-14 §3.7 refresh row and
+/// node-session-table row: 8 × 32 B per record, so 4,096 records are ≈ 2.25 MiB before any store index).
 pub const PRIOR_REFRESH: usize = 8;
 
 /// Compare-and-set attempts to write a refresh-reuse revocation before the refusal reports the store unavailable.
@@ -78,8 +78,8 @@ impl NodeLifetimes {
 /// A recovery session lives 10 minutes and never refreshes (SEAM-14 §3.7; SEAM-17 §3.10.2).
 pub const RECOVERY_MS: u64 = 10 * MINUTE_MS;
 
-/// Assurance of a session (SEAM-14 §3.6): `aal` 1..=3 and the factor set as the broker supplies it (SEAM-14 defines
-/// no factor-bit registry yet, so this library interprets no bit).
+/// Assurance of a session (SEAM-14 §3.6): `aal` 1..=3 and the factor set as the broker supplies it, whose bits are
+/// SEAM-14 §3.6's append-only `FactorSet` registry. This library carries the bits and interprets none of them.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub struct Assurance {
     aal: u8,
@@ -192,7 +192,8 @@ pub enum SessionEvent {
 /// The principal's current standing, read at every use and refresh (ADMIN §3.1 L118).
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub struct PrincipalStanding {
-    /// The principal's credential generation (bumped on reset and revocation).
+    /// The principal's credential generation, bumped on reset, revocation and (SEAM-14 0.15 §3.7, from WP-D0-05 S4) a
+    /// credential disable, so that a session minted before any of them is refused at its next use.
     pub credential_generation: CredentialGeneration,
     /// The principal's role/policy generation (bumped on a privilege change).
     pub policy_generation: u64,
