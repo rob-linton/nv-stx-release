@@ -247,7 +247,7 @@ error category (MVP §16 L1089). [PROPOSED] Schema `nvstx.log.v1`:
 | severity | `sev` | `TRACE\|DEBUG\|INFO\|WARN\|ERROR\|FATAL` | - | yes | OTLP severity numbers 1/5/9/13/17/21 |
 | scope | `scope` | `system\|node\|tenant\|namespace` | - | yes | §3.2 |
 | tenant, namespace | `tn`, `ns` | SEAM-02 text IDs | - | when scope ≥ tenant | |
-| node | `node` | `NodeId` text | - | yes | |
+| node | `node` | `NodeId` text | - | when known | (0.11) Present once the node's identity is activated (SEAM-13 §3.5). Before activation there is no `NodeId`, so the field is absent, the record's `scope` is `system`, and nothing is invented in its place (nv-stx4's WP-D0-04 task 4 ruling Q11) |
 | topology | `site`, `rack`, `server`, `rack_id`, `topo_gen` | names (display), `RackId`, decimal string | - | when known | Names are aliases; `rack_id`+`topo_gen` attribute [ARCH] (MVP §16 L1111) |
 | service | `svc` | `ServiceRole` + instance | - | yes | `lb`, `storage`, `kms`, `agent`, `console`, `verifier`, `plugin-worker`, `cp-NNN` |
 | process epoch | `boot` | u32 | - | yes | Producer boot sequence (§3.18) |
@@ -522,7 +522,7 @@ agent's journal writer admits the built-in management host's J1 events itself, u
 |---|---|
 | Same batch | The event is written as a `0x0100` record in the mutation's own NVJ1 batch (SEAM-19), so the mutation, its audit event and its idempotency record commit in one `fdatasync` and no mutation is ever acknowledged unaudited (INV-TEL-02, INV-MGT-07). The `AuditRef` is `Journal { node, seq }` of that record |
 | Tier first | The writer checks the host-journal audit share's §3.9 tier before any side effect: at `mutation-floor` and `recovery-floor` a mutation is refused with `TEL_AUDIT_RESERVE_FULL` and writes nothing (SEAM-19's 6 MiB audit share) |
-| Refusal folding | Refusals of local-only requests by one non-root peer are folded per peer uid: at most one `mgt.local_only.refused` record per uid per 60 s, carrying in `suppressed` the number of refusals folded into it; the next window writes a new record. None is dropped without being counted (the SEAM-14 §3.21 "at most once per backoff period per key" precedent). SEAM-17 owns the route side of the rule |
+| Refusal folding | Refusals of local-only requests are folded per fold key: at most one `mgt.local_only.refused` record per key per 60 s window, carrying in `suppressed` the number of refusals folded into it; the next window writes a new record. None is dropped without being counted (the SEAM-14 §3.21 "at most once per backoff period per key" precedent). SEAM-17 owns the route side of the rule. (0.11) The fold key is the peer uid on the local socket, SEAM-12's `SourceKey` on a TCP listener, and the console binding over the channel. The in-memory key table holds at most 1,024 keys per transport; a refusal from a key the full table does not hold folds into that transport's one overflow key. So a transport writes at most 1,025 records per window however many sources it sees, and no transport fills the audit share one refusal at a time. A window's record is written at its first refusal and carries in `suppressed` the earlier window's folded count; a clean stop writes the outstanding counts, which can be a key's second record in one window. A crash loses at most the count held in memory since a key's last record. That is the one bounded exception to "none is dropped", and the record already written shows the refusals happened (SEAM-17 0.16 §3.10.4) |
 | Replacement | When the kernel `AuditAdmission` exists in nv-stx-agent it replaces the writer's admission with no change to the bytes, the record type or the `AuditRef` (OD-TEL-23) |
 
 Batching, sealing and signing of J1 (§3.8; OD-TEL-22 keeps J1 unsigned until anchored) are not part of this rule.
@@ -1944,9 +1944,18 @@ migrate in place: a stream rolls to a new layout at a sealed batch boundary and 
 
 Proposed SEAM-20 codes (`schemas/errors/tel.v1.toml`, SEAM-20 §3.4 domain `0x12`) [PROPOSED]:
 
+(0.11) `schemas/errors/tel.v1.toml` exists and registers only `TEL_AUDIT_RESERVE_FULL`, as ordinal 1 at its table
+position. Its `ErrorKind` is `resource_exhausted` and its `RetryClass` is `after_change`, with effect `none` (the
+tier is checked before any side effect, §3.7) (SEAM-20 §3.6). The J1 writer raises it from WP-D0-05 S4c-2. Every
+other row below waits until this seam states its kind and its `RetryClass` name, which replace the free-text
+"Retryable" cell. Each such code then takes its code position in the table as its ordinal, counting codes and not
+rows, so a row naming three codes (`TEL_TICKET_INVALID`, `_EXPIRED`, `_REVOKED`) gives three consecutive ordinals (a
+partial domain, as SEAM-21's). The table is append-only: a code added later goes in a new row at its end and takes the
+next free ordinal, so no position, and no ordinal, ever moves.
+
 | Code | Meaning | Retryable | S3 mapping | Management / stream mapping |
 |---|---|---|---|---|
-| `TEL_AUDIT_RESERVE_FULL` | Audit reserve at mutation or recovery floor (name as already seeded in the SEAM-20 registry) | `after_change` (export, retention-approved compaction or operator action relieves the reserve) | `503 ServiceUnavailable` (SEAM-07 OD-S3-16) | SEAM-20 §3.21 (`resource_exhausted` / `TEL_AUDIT_RESERVE_FULL`), HTTP 503 (OD-TEL-21) |
+| `TEL_AUDIT_RESERVE_FULL` | Audit reserve at mutation or recovery floor (name as already seeded in the SEAM-20 registry). Export, retention-approved compaction or operator action relieves the reserve | kind `resource_exhausted`, `RetryClass` `after_change` (0.11; registered, TEL ordinal 1) | `503 ServiceUnavailable` (SEAM-07 OD-S3-16) | SEAM-20 §3.21 (`resource_exhausted` / `TEL_AUDIT_RESERVE_FULL`), HTTP 503 (OD-TEL-21) |
 | `TEL_AUDIT_UNAVAILABLE` | Required audit cannot be durably admitted (spool/journal I/O error, MD unavailable and spool unusable) | yes | `503 ServiceUnavailable` | `503` |
 | `TEL_AUDIT_SINK_UNQUALIFIED` | Configuring audit delivery to a sink without durable acknowledgment | no | - | `422` |
 | `TEL_AUDIT_VERIFY_FAILED` | Digest/signature/sequence check failed | no | - | query item `verified:false` + alert |
@@ -2259,10 +2268,9 @@ Any change to this seam updates, in the same change set (see router skill `nv-st
      `TEL_AUDIT_RESERVE_FULL`), SEAM-03/09/12/15/21 (metric rows in `metrics.v1.yaml` instead of per-seam files, §3.11),
      SEAM-15 and SEAM-16 (a `TraceContext` field in the KEY protocol and the worker RPC), SEAM-22/23/24/26
      (audit kinds, contributed as rows of `schemas/telemetry/audit-kinds.v1.toml`), SEAM-26 (vendor adapters, `nvp.*` kinds), SEAM-19 (`dep.helper.*` kinds for nv-stx-helper/nv-stx-updater outcomes).
-   - Owed by SEAM-18 itself, before or with S4c (the J1 writer's tier check, §3.7 "Tier first"): main has no
-     `schemas/errors/tel.v1.toml`, so `TEL_AUDIT_RESERVE_FULL` (§6) is not yet a registered code. That fragment is
-     created with SEAM-20's registry rules (and `cargo xtask codegen`) before any writer raises the code (0.10 R6, nv-stx's
-     review).
+   - Owed by SEAM-18 itself, before or with S4c (the J1 writer's tier check, §3.7 "Tier first"): a registered
+     `TEL_AUDIT_RESERVE_FULL` (0.10 R6, nv-stx's review). Delivered in 0.11: `schemas/errors/tel.v1.toml` registers it
+     as TEL ordinal 1, with the generated `nv_stx_errors::tel` (§6).
    - Requested by 0.10 (§3.5-§3.7), each in its owner's document: SEAM-02/SEAM-01, nv-stx-agent's `[mint.kinds]` row
      gains `0x00A3` `AuditEventId` (the J1 issuer, SEAM-02 §3.2); SEAM-14, `mgt.session.bootstrap_consumed` is
      registered as 0x00070001 and its `details` move from `auz-audit-details.v1.json` to

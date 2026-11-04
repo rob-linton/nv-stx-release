@@ -647,7 +647,7 @@ SEAM-12 §6 and `net.v1.toml`):
 | `MGT_PATCH_PATH_INVALID` | `validation_failed` | `no` | Duplicate/overlapping/out-of-schema/protected paths (PCFG §4 L87) |
 | `MGT_TRANSPORT_PROFILE_NOT_FOR_NODE`, `MGT_TRANSPORT_PROFILE_BYPASSES_RDMA` | `validation_failed` | `no` | Field-error codes of the configuration-time transport-profile check: `generic` on a node that is not `generic-host`; a relay-only profile on a node with an admitted RDMA provider (MVP §12 L942; SEAM-17 §3.20, SEAM-09 OD-TR-19 (a); 0.8) |
 | `MGT_TRANSPORT_PROFILE_CONFLICT` | `state_conflict` | `after_change` | Admitting a `RemoteBulkTransport` provider on a node configured with a relay-only profile; change the profile first (MVP §12 L942; SEAM-17 §3.20; 0.8) |
-| `TEL_AUDIT_RESERVE_FULL` | `resource_exhausted` | `after_change` | Audited mutations rejected (MVP §16 L1195) |
+| `TEL_AUDIT_RESERVE_FULL` | `resource_exhausted` | `after_change` | Audited mutations rejected (MVP §16 L1195). (0.26) Registered in `schemas/errors/tel.v1.toml` as TEL ordinal 1, effect `none` (SEAM-18 0.11 §6; partial domain: no other TEL code is registered until SEAM-18 states its kind and `RetryClass`) |
 | `TEL_CURSOR_RESET` | `stale_generation` | `refresh` | Explicit reset/gap and new snapshot (MVP §16 L1175) |
 | `DEP_NOT_READY`, `DEP_DRAINING` | `not_ready` | `reselect` | (MVP §12 L858-L860) |
 | `DEP_UPLOAD_UNBOUND`, `DEP_ARTIFACT_LAYOUT_INVALID`, `DEP_MANIFEST_UNKNOWN_REQUIRED`, `DEP_ARTIFACT_DIGEST_MISMATCH`, `DEP_SOURCE_ARTIFACT_REJECTED` | `validation_failed` | `no` | SEAM-19 §3.15 steps 1-4 and 9 (SEAM-16 §3.6 V1-V4 and the source-only part of V8): tampered or malformed packages are rejected (CPD §6 L253; ADMIN §5.2 L202) |
@@ -1244,6 +1244,22 @@ tuple, in this order (DM-CBE/1 encodings, SEAM-02 §3.16):
   [u8;32] body_digest            SHA-256 of RFC 8785 (JCS) canonical JSON body; SHA-256 of raw bytes for non-JSON bodies
 ```
 
+(0.26) [PROPOSED] **Secret inputs are never digested.** On a route its owning seam names secret-bearing, the members
+it names as secret inputs are removed from the JSON body before JCS canonicalization, and `body_digest` covers the
+rest (SEAM-17 §3.10.5: the claim's `password`). A SHA-256 of a body holding a password is a fast, unsalted hash
+that an offline guesser can test, and it would sit at rest beside the record's other, guessable fields.
+
+A changed body still conflicts and is never executed [ARCH] (ADMIN §3 L100; INV-ERR-24). So the owning seam names,
+for each secret input it leaves out, verification material its own records already hold (SEAM-17 §3.10.5: the
+account's SEAM-14 `LocalAccountVerifier`, `0x8060`). On a replay whose `binding_digest` matches, the host checks
+each supplied secret input against that material, under the owner's hash permit (SEAM-14 §3.4), before it answers
+anything. A mismatch is `409` `ERR_IDEMPOTENCY_KEY_REUSED`, exactly as a changed `body_digest` would be: nothing
+runs, and the recorded status and `resource_id` are not shown. The check uses the material current at replay, so a
+secret changed since the first request also gives `409`, never a second execution. A route may leave a secret input
+out only if its owner names such a check; a secret input with nothing to check against stays in `body_digest`, or
+the route is not secret-bearing. Because a wrong secret recovers nothing, holding the `Idempotency-Key` alone never
+discloses a result, including on a pre-auth route (CT-ERR-11).
+
 **Record** (logical fields; byte encoding is SEAM-03's `0x0B` family for cluster scope and the host journal
 format of SEAM-19 for node scope) [PROPOSED]:
 
@@ -1253,7 +1269,7 @@ format of SEAM-19 for node scope) [PROPOSED]:
 | `binding_digest` | `[u8; 32]` | Compared on every replay |
 | `state` | `Accepted` \| `Completed` | Only committed outcomes are recorded (below) |
 | `operation_id` | `Option<OperationId>` | For `202` operations |
-| `result` | `{ http_status: u16, resource_id: Option<Id128>, body: inline ≤ 16 KiB (CP-019) or ≤ 1 KiB (node journal), else digest + resource link }` | Replayed verbatim after a scope check |
+| `result` | `{ http_status: u16, resource_id: Option<Id128>, body: inline ≤ 16 KiB (CP-019) or ≤ 1 KiB (node journal), else digest + resource link }` | Replayed verbatim after a scope check. (0.26; nv-stx ruling P12, 4 November 2026) The exception is a route its owning seam names secret-bearing, whose response returns a secret once (SEAM-17 §3.10.5: the local claim routes). Its record holds `http_status` and `resource_id` only, with no body. A replay passes the same scope check first, so a different principal never sees the status or `resource_id`, and then answers that status and resource with the owner's warning that the secret is not replayed. Its `binding_digest` leaves out the secret inputs, and the replay checks each against the owner's stored verifier before answering, `409` on a mismatch (above). A secret is never stored to make a replay possible, the rule SEAM-14 already applies to a replayed credential create (`secret: null`, SEAM-14 INV-AUZ-42, OD-AUZ-24) [ARCH] secrets returned once (ADMIN §3 L97) |
 | `created_at` | authority timestamp | Cluster: metadata-authority time (qualify in M0 whether PD TSO physical time is used); node: host wall clock with its qualification state |
 | `expires_at` | authority timestamp | `created_at + retention` (default 24 h, OD-ERR-06) |
 | `audit_ref` | audit event ID | The audit record written in the same atomic step |
@@ -2038,7 +2054,7 @@ resources the development session owns [ARCH] (MVP §20 L1536; PDE §6 L131). Th
 | INV-ERR-21 | Each failure is retried by exactly one layer (§3.10 ownership table) | [PROPOSED] | CT-ERR-15 |
 | INV-ERR-22 | Overload produces a clear retryable error before memory exhaustion; reserves for quorum, repair, audit, control and diagnosis stay available | [ARCH] (MVP §18 L1237; §3 L204) | CT-ERR-22 |
 | INV-ERR-23 | Exhausted reserves or failed local persistence make affected mutations fail explicitly while read-only diagnostics remain | [ARCH] (MVP §3 L206; ADMIN §1.1 L36; MVP §20 L1418; MVP §16 L1195) | CT-ERR-43, CT-ERR-44 |
-| INV-ERR-24 | A management idempotency record binds actor scope, target, operation and body; a repeat recovers the same result; a changed body conflicts and is never executed | [ARCH] (ADMIN §3 L100; MKT §9 L302) | CT-ERR-11, CT-ERR-14 |
+| INV-ERR-24 | A management idempotency record binds actor scope, target, operation and body; a repeat recovers the same result; a changed body conflicts and is never executed. (0.26) On a secret-bearing route a secret input left out of `body_digest` is checked on replay against the owner's stored verifier, and a mismatch conflicts the same way (§3.16) | [ARCH] (ADMIN §3 L100; MKT §9 L302) | CT-ERR-11, CT-ERR-14 |
 | INV-ERR-25 | Mutation, outcome, audit/outbox transition and idempotency record are persisted atomically before acknowledgement | [ARCH] outcome and audit/outbox persisted before acknowledgement (ADMIN §3 L100; PCFG §3 L74); [PROPOSED] idempotency record in the same atomic step | CT-ERR-12 |
 | INV-ERR-26 | Long work returns `202` with an operation ID; acceptance is never reported as completion; cancellation of committed work never implies rollback | [ARCH] (ADMIN §3 L101; DIST §5 L138) | CT-ERR-31, CT-ERR-34 |
 | INV-ERR-27 | Multi-item operations report per-item outcomes; one failure never invents all-or-nothing success; overall success requires zero failed and zero indeterminate items | [ARCH] (MVP §7 L522; CPD §3 L111; COV §4 L103) | CT-ERR-24, CT-ERR-25 |
@@ -2171,7 +2187,7 @@ All numbers are [PROPOSED] engineering targets, not measurements: the architectu
 | CT-ERR-08 | Zero-plugin host: CP-021/CP-023 functions return `feature_not_installed`; management ready, data not ready; no empty tenant/object lists | real-card |
 | CT-ERR-09 | `provider_unavailable` (kill a configured provider) vs `dependency_unavailable` (stop the development KMS process, IdP or billing export target) vs `quorum_unavailable` (stop TiKV/PD) are distinct; billing outage does not affect S3 | real-card |
 | CT-ERR-10 | Selected-but-missing compression/encryption/dedup provider → explicit `plugin_missing`, never raw or `none`; unselected installed transforms do not block readiness | real-card |
-| CT-ERR-11 | Idempotency: same key+body replays (with `Idempotent-Replayed`), changed body → `409`, other actor same key → independent, concurrent duplicates → one execution, revoked actor replay → `permission_denied` | unit + real-card |
+| CT-ERR-11 | Idempotency: same key+body replays (with `Idempotent-Replayed`), changed body → `409` (0.26: on a secret-bearing route also a changed secret input, checked against the stored verifier, with no status or `resource_id` shown), other actor same key → independent, concurrent duplicates → one execution, revoked actor replay → `permission_denied` | unit + real-card |
 | CT-ERR-12 | Failpoint `mgt.journal.after_persist_before_reply`; nv-stxctl retry with the same key gets the original result; exactly one effect and one mutation audit record | real-card |
 | CT-ERR-13 | Failpoint `mgt.idempotency.store_fail`: mutation rejected and not executed | real-card |
 | CT-ERR-14 | Binding digest golden vectors (JCS canonicalisation, field order, optional fields, non-JSON bodies) | golden-fixture |
