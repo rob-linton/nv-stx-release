@@ -258,6 +258,7 @@ class CheckArtifactTests(unittest.TestCase):
         self.assertNotIn("checks=", r.stdout)
         b = self.bed("old-ceiling", ["libc.so.6"], objdump_out=no_glibc)
         r = b.run(old, max_glibc="2.35")
+        self.assert_objdump_ran(b, r)
         self.assertNotEqual(r.returncode, 0, r.stdout + r.stderr)  # it fails closed, but says nothing
         self.assertNotIn("FAIL glibc", r.stdout)
 
