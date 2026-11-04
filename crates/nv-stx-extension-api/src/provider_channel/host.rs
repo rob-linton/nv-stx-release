@@ -241,12 +241,21 @@ impl ChannelError {
             ChannelError::TooLarge(_) => NvStxError::builder(err::ERR_LIMIT_EXCEEDED).build(),
             // a caller bug, not the provider's: never EXT_PROVIDER_UNAVAILABLE, whose backoff would retry it forever
             ChannelError::InvalidRequest(_) => NvStxError::builder(err::ERR_INTERNAL).build(),
-            // STUB (red stage): the post-send arms keep the code's default effect; the next commit restores unknown
-            ChannelError::Interrupted { .. } => {
-                NvStxError::builder(ext::EXT_PROVIDER_UNAVAILABLE).build()
+            // SEAM-16 INV-EXT-80: a failure after a DISPATCH was written is reported with effect unknown, never none
+            ChannelError::Interrupted { ids, .. } => {
+                NvStxError::builder(ext::EXT_PROVIDER_UNAVAILABLE)
+                    .effect(Effect::Unknown)
+                    .retry(RetryClass::No)
+                    .reconcile(ids.reconcile())
+                    .build()
             }
-            ChannelError::DeadlineExceeded { .. } => {
-                NvStxError::builder(err::ERR_DEADLINE_EXCEEDED).build()
+            // SEAM-20 INV-ERR-13: the unknown effect travels with the reconcile identity the DISPATCH was sent with
+            ChannelError::DeadlineExceeded { ids } => {
+                NvStxError::builder(err::ERR_DEADLINE_EXCEEDED)
+                    .effect(Effect::Unknown)
+                    .retry(RetryClass::Reconcile)
+                    .reconcile(ids.reconcile())
+                    .build()
             }
         }
     }
