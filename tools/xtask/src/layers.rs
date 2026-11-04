@@ -458,8 +458,8 @@ pub fn check(ws: &Workspace, layers: &Layers) -> Findings {
                 files.push((rel, text));
             }
         }
-        // SEAM-01 §3.5 "every target" (0.53, /check-security LOW-1 on #614): a target whose root `cargo metadata`
-        // places outside those four directories (`[[example]] path = "probe/t1.rs"`, a build script, an example
+        // SEAM-01 INV-WS-40: "every target" of §3.5 (0.53, /check-security LOW-1 on #614): a target whose root `cargo
+        // metadata` places outside those four directories (`[[example]] path = "probe/t1.rs"`, a build script, an example
         // borrowed from another tree) is read too, with the files its `mod x;` declarations reach; `extra_dev` holds
         // whether each such file belongs to a test, bench or example target
         let mut extra_dev: BTreeMap<String, bool> = BTreeMap::new();
@@ -481,9 +481,9 @@ pub fn check(ws: &Workspace, layers: &Layers) -> Findings {
                     .strip_prefix(std::fs::canonicalize(&p.dir).unwrap_or_else(|_| p.dir.clone()))
                     .map(|r| r.to_string_lossy().into_owned())
                     .unwrap_or_else(|_| shown.clone());
-                if extra_dev.contains_key(&rel) {
+                if let Some(d) = extra_dev.get_mut(&rel) {
                     // reached from two targets: product wins (fail closed)
-                    extra_dev.insert(rel, false);
+                    *d = false;
                     continue;
                 }
                 for e in kernel_only_constructor_violations(&p.name, &text) {
@@ -2719,9 +2719,11 @@ fn shadow_declaration_sites(
             let associated = in_impl_or_trait_body(code, all.start());
             let what = if c.get(1).is_some() {
                 Some(format!("a name a macro pastes (`type ${name}`)"))
-            } else if name == "TypedId" || kinds.marker(name).is_some() || Some(name) == own {
-                shadowed(name)
-            } else if !associated && kinds.alias(name).is_some() {
+            } else if name == "TypedId"
+                || kinds.marker(name).is_some()
+                || Some(name) == own
+                || (!associated && kinds.alias(name).is_some())
+            {
                 shadowed(name)
             } else {
                 None
