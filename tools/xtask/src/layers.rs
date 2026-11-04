@@ -4283,9 +4283,8 @@ mod tests {
                 format!(
                     "trait Mine {{ fn n(e: &mut E) -> Self; }}\nimpl Mine for {alias} {{ fn n(e: &mut E) -> Self {{ Self::generate(e).unwrap() }} }}"
                 ),
-                format!(
-                    "impl<K: IdKind> Mine for nv_stx_types::id::TypedId<K> {{ fn n(e: &mut E) -> Self {{ Self::generate(e).unwrap() }} }}"
-                ),
+                "impl<K: IdKind> Mine for nv_stx_types::id::TypedId<K> { fn n(e: &mut E) -> Self { Self::generate(e).unwrap() } }"
+                    .to_owned(),
                 format!(
                     "use nv_stx_types::id::TypedId as T;\nlet r = T::<{marker}>::generate(&mut e);"
                 ),
