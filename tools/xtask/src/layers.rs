@@ -4613,9 +4613,9 @@ mod tests {
 
     /// SEAM-01 0.29 (nv-stx ruling, 3 November 2026) and 0.52 (XO ruling, 4 November 2026): nv-stx-agent mints exactly
     /// these five of the kinds whose SEAM-02 §3.2 issuer cell names its management host: `PrincipalId` 0x000F, `NodeId`
-    /// 0x0010, `CredentialId` 0x0018 (SEAM-02 0.30, node realm), `EnrollmentClaimId` 0x001B and `RealmId` 0x00D0. The
-    /// kernel cannot mint them for it (`nv-stx-kernel::ids` is under feature `object`). Its sibling binaries in the same
-    /// package directory (`nv-stx-helper`) get no grant.
+    /// 0x0010, `CredentialId` 0x0018 (SEAM-02 0.30, node realm), `EnrollmentClaimId` 0x001B and `RealmId` 0x00D0. None
+    /// is kernel-issued, so `nv-stx-kernel::ids::mint` cannot draw them for it (0.53: the agent's `[mint.kernel-kinds]`
+    /// row is 0x0016 only). Its sibling binaries in the same package directory (`nv-stx-helper`) get no grant.
     #[test]
     fn ct_ws_23_agent_mints_its_issuer_kinds_only() {
         let l = layers();
