@@ -1822,6 +1822,9 @@ struct TypeAlias {
     /// The right-hand side's path ([`type_path`]): `None` when the scan cannot read one (a tuple, a `fn(…)` type, an
     /// array, a qualified path), or when the item does not close.
     path: Option<Vec<String>>,
+    /// The right-hand side's byte span (just after the `=`, the closing `;`); an item that does not close runs to the
+    /// end of the text (fail closed).
+    rhs: (usize, usize),
 }
 
 /// Every [`TypeAlias`] of `code`.
@@ -1893,6 +1896,7 @@ fn type_aliases(code: &str) -> Vec<TypeAlias> {
             start: all.start(),
             name: name.as_str().to_owned(),
             path: rhs_end.and_then(|re| code.get(rs..re)).and_then(type_path),
+            rhs: (rs, rhs_end.unwrap_or(b.len())),
         });
     }
     out
@@ -2366,35 +2370,30 @@ fn token_paste_sites(code: &str, kinds: &KindNames) -> Vec<(usize, String)> {
     // a free type alias (outside an `impl` or `trait` block) of a pasted type (`type Q<K> = $t<K>;`) or of a qualified
     // path (`type Z = <X as Tr>::Key;`): `Q::generate`, `Z::generate` would name TypedId unseen (/check-your-work,
     // 1ed504ac). An associated type (`type Key = $key;` in an impl, nv-stx-metadata) is judged where it is used
-    // ([`associated_type_segment`])
-    if let (Ok(blk), Ok(alias)) = (
+    // ([`associated_type_segment`]). SEAM-01 INV-WS-40: (0.62, /check-your-work on 0923192a) the aliases are read with
+    // their brackets ([`type_aliases`]), so `type Q<T: Into<u8>> = $t<T>;` and a leading `where` clause are read too
+    if let Ok(blk) =
         // an item `impl`/`trait` (not `-> impl Trait`), at a line start or after `;`, `{`, `}` or `]`
         Regex::new(
             r"(?m)(?:^|[;{}\]])\s*(?:pub(?:\([^)]*\))?\s+)?(?:unsafe\s+)?(?:impl|trait)\b[^{;]*\{",
-        ),
-        Regex::new(r"\btype\s+[A-Za-z_][A-Za-z0-9_]*\s*(?:<[^>]*>)?\s*=\s*([^;]*);"),
-    ) {
+        )
+    {
+        // and every `impl … for` body, its header read with its brackets ([`impl_items`]: `impl Tr<[u8; 2]> for W`)
         let blocks: Vec<(usize, usize)> = blk
             .find_iter(code)
             .map(|m| brace_span(b, m.end() - 1))
+            .chain(impl_items(code).into_iter().map(|i| i.body))
             .collect();
-        for c in alias.captures_iter(code) {
-            let (Some(all), Some(rhs)) = (c.get(0), c.get(1)) else {
-                continue;
-            };
-            if blocks
-                .iter()
-                .any(|&(o, e)| o < all.start() && all.start() < e)
-            {
+        for a in type_aliases(code) {
+            if blocks.iter().any(|&(o, e)| o < a.start && a.start < e) {
                 continue;
             }
-            let pasted = rhs
-                .as_str()
-                .match_indices('$')
-                .any(|(k, _)| not_crate(rhs.start() + k));
-            if pasted || rhs.as_str().trim_start().starts_with('<') {
+            let (rs, re) = a.rhs;
+            let rhs = code.get(rs..re).unwrap_or_default();
+            let pasted = rhs.match_indices('$').any(|(k, _)| not_crate(rs + k));
+            if pasted || rhs.trim_start().starts_with('<') {
                 out.push((
-                    all.start(),
+                    a.start,
                     "a free type alias of a pasted type or a qualified path (`type Q<K> = $t<K>;`, `type Z = <X as \
                      Tr>::Key;`): a call through it names a type the scans cannot see"
                         .to_owned(),
@@ -7924,8 +7923,9 @@ mod tests {
     /// DENY 1-5: `Self::generate` and `<Self…>::generate` inside an impl for a registry type whose header holds a
     /// bracketed `;` or `{`, a where clause, or a reference. DENY 8 and 11: aliases with a parenthesised right-hand side,
     /// nested `>` in their generics or a where clause, and `X::generate` on an alias the scan cannot resolve. DENY 6,
-    /// 7, 9 and 10: the same readers in the sealed-constructor and issuer-marker scans. PRESERVE: the same shapes for
-    /// a local type, `impl` in parameter and return position, tuples and declarations, and an HRTB in a where clause.
+    /// 7, 9 and 10: the same readers in the sealed-constructor and issuer-marker scans. DENY 12: the alias reader in
+    /// the token-paste rule on free aliases of a pasted type. PRESERVE: the same shapes for a local type, `impl` in
+    /// parameter and return position, tuples and declarations, and an HRTB in a where clause.
     #[test]
     fn ct_ws_65_bracketed_impl_headers_and_aliases_are_read() {
         let l = layers();
@@ -7998,6 +7998,31 @@ mod tests {
                 &format!("{alias}\nlet c = Q::generate(&mut e)?;"),
                 "Q::generate on a local type alias the scan cannot resolve",
             );
+        }
+        // DENY 12 (/check-your-work on 0923192a): a free alias of a pasted type whose generics hold a nested `>` or
+        // whose `where` clause leads hid from the token-paste rule's flat regex, and `Q::generate` then read as an
+        // unknown name (`type_alias_bounds` is only a warning, so each compiles with `ta!(TypedId)`). PRESERVE: the
+        // same shapes over a plain type, and an associated `type Key = $key;` in an impl
+        let free_pasted = "a free type alias of a pasted type or a qualified path";
+        for alias in [
+            "type Q<T: Into<u8>> = $t<T>;",
+            "type Q<T> where T: Copy = $t<T>;",
+            "type Q<'a> where 'a: 'a = ($t);",
+        ] {
+            let src = format!(
+                "macro_rules! ta {{ ($t:ident) => {{ {alias} }}; }}\nta!(TypedId);\n\
+                 fn f(e: &mut E) -> R {{ let c: CommitId = Q::generate(e)?; }}"
+            );
+            let e = mint_scan("nv-stx-agent", "src/lib.rs", &src, false, &l);
+            assert!(e.iter().any(|x| x.contains(free_pasted)), "{src}: {e:#?}");
+        }
+        for src in [
+            "type Q<T: Into<u8>> = Vec<T>;",
+            "type Q<T> where T: Copy = Vec<T>;",
+            "macro_rules! k { ($key:ty) => { impl Tr<[u8; 2]> for W { type Key = $key; } } }",
+        ] {
+            let e = token_paste_violations("nv-stx-agent", src, &l);
+            assert!(!e.iter().any(|x| x.contains(free_pasted)), "{src}: {e:#?}");
         }
         // PRESERVE (P1, P2, P4, P5, P5b, P8)
         for src in [
