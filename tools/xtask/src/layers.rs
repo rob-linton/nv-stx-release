@@ -3792,6 +3792,160 @@ const EXEMPT_PLACE_ARG_MACROS: &[&str] = &[
     "await",
 ];
 
+/// Standard-library macros that expand to no item and may be called in an exempt place, but never with a sealed
+/// name among their arguments (CT-WS-66, SEAM-01 0.69 Revision 8). `include!` is refused by its own rule.
+const STD_ITEMLESS_MACROS: &[&str] = &[
+    "include_str",
+    "include_bytes",
+    "concat",
+    "stringify",
+    "cfg",
+    "env",
+    "option_env",
+    "line",
+    "column",
+    "file",
+    "module_path",
+    "compile_error",
+];
+
+/// The std derives an exempt place may use (CT-WS-66, Revision 8): any other derive is a proc macro whose expansion
+/// no scan reads.
+const STD_DERIVES: &[&str] = &[
+    "Debug",
+    "Clone",
+    "Copy",
+    "PartialEq",
+    "Eq",
+    "PartialOrd",
+    "Ord",
+    "Hash",
+    "Default",
+];
+
+/// The builtin attributes an exempt place may use (CT-WS-66, Revision 8): any other single-segment attribute could
+/// be an attribute proc macro. `macro_export` is left out on purpose: an exported macro would be called from
+/// packages whose call the exempt-place rules never see. `path` is listed because its own rule refuses it.
+const BUILTIN_ATTRS: &[&str] = &[
+    "allow",
+    "warn",
+    "deny",
+    "forbid",
+    "expect",
+    "cfg",
+    "cfg_attr",
+    "derive",
+    "doc",
+    "inline",
+    "cold",
+    "must_use",
+    "repr",
+    "test",
+    "ignore",
+    "should_panic",
+    "non_exhaustive",
+    "track_caller",
+    "deprecated",
+    "global_allocator",
+    "automatically_derived",
+    "no_mangle",
+    "export_name",
+    "link_section",
+    "used",
+    "target_feature",
+    "path",
+];
+
+/// The tool namespaces whose attributes are inert (`#[rustfmt::skip]`, `#[clippy::…]`).
+const TOOL_ATTR_ROOTS: &[&str] = &["rustfmt", "clippy", "diagnostic", "rustdoc"];
+
+/// The comma-separated items of `s` at bracket depth 0, trimmed, empty ones dropped.
+fn top_level_items(s: &str) -> Vec<&str> {
+    let (mut out, mut depth, mut from) = (Vec::new(), 0usize, 0usize);
+    for (i, ch) in s.char_indices() {
+        match ch {
+            '(' | '[' | '{' => depth += 1,
+            ')' | ']' | '}' => depth = depth.saturating_sub(1),
+            ',' if depth == 0 => {
+                out.push(s.get(from..i).unwrap_or("").trim());
+                from = i + 1;
+            }
+            _ => {}
+        }
+    }
+    out.push(s.get(from..).unwrap_or("").trim());
+    out.retain(|x| !x.is_empty());
+    out
+}
+
+/// Revision 8 (gate round 6, A): why the attribute whose text inside `#[..]` is `a` may not stand in an exempt place,
+/// or `None`. Allowed: a [`BUILTIN_ATTRS`] name, a [`TOOL_ATTR_ROOTS`] path, `derive(..)` of [`STD_DERIVES`] only
+/// (unqualified or under `std::`/`core::`), and `cfg_attr(pred, ..)` whose attributes are each allowed. Anything else
+/// can be a derive or attribute proc macro, which expands text no scan reads; a name that cannot be read is refused.
+fn attribute_violation(a: &str) -> Option<String> {
+    let path = r"(\$?[A-Za-z_][A-Za-z0-9_]*(?:\s*::\s*[A-Za-z_][A-Za-z0-9_]*)*)";
+    let (Ok(head), Ok(whole)) = (
+        Regex::new(&format!(r"^\s*{path}")),
+        Regex::new(&format!(r"^\s*(?:::\s*)?{path}\s*$")),
+    ) else {
+        return Some("uses an attribute the CT-WS-66 pattern could not read".to_owned());
+    };
+    let segs = |m: &str| -> Vec<String> { m.split("::").map(|s| s.trim().to_owned()).collect() };
+    let Some(m) = head.captures(a).and_then(|c| c.get(1)) else {
+        return Some(format!(
+            "uses the attribute `{}`, whose name cannot be read",
+            a.trim()
+        ));
+    };
+    let name = segs(m.as_str());
+    let shown = name.join("::");
+    match name.as_slice() {
+        [root, ..] if name.len() > 1 && TOOL_ATTR_ROOTS.contains(&root.as_str()) => return None,
+        [n] if BUILTIN_ATTRS.contains(&n.as_str()) => {}
+        _ => {
+            return Some(format!(
+                "uses the attribute `{shown}`, which is neither a builtin nor a tool attribute, so an attribute proc \
+                 macro could expand it"
+            ));
+        }
+    }
+    if shown != "derive" && shown != "cfg_attr" {
+        return None;
+    }
+    let rest = a.get(m.end()..).unwrap_or("");
+    let open = rest.len() - rest.trim_start().len();
+    let Some(list) = rest
+        .trim_start()
+        .starts_with('(')
+        .then(|| delimited(rest, open))
+        .flatten()
+    else {
+        return Some(format!(
+            "uses the attribute `{shown}`, whose list cannot be read"
+        ));
+    };
+    let items = top_level_items(list);
+    if shown == "cfg_attr" {
+        return items.into_iter().skip(1).find_map(attribute_violation);
+    }
+    for item in items {
+        let p = whole
+            .captures(item)
+            .and_then(|c| c.get(1))
+            .map(|m| segs(m.as_str()));
+        let std_derive = p.as_ref().is_some_and(|p| {
+            p.last().is_some_and(|l| STD_DERIVES.contains(&l.as_str()))
+                && (p.len() == 1 || matches!(p.first().map(String::as_str), Some("std" | "core")))
+        });
+        if !std_derive {
+            return Some(format!(
+                "derives `{item}`, which is not a std derive, so a derive proc macro could expand it"
+            ));
+        }
+    }
+    None
+}
+
 /// The text inside the delimiter that opens at `open` (a byte index of `(`, `[` or `{` in `code`), up to its
 /// matching close; `None` when it never closes.
 fn delimited(code: &str, open: usize) -> Option<&str> {
@@ -3818,7 +3972,10 @@ fn delimited(code: &str, open: usize) -> Option<&str> {
 /// expression-only standard ones ([`EXEMPT_PLACE_ARG_MACROS`]) with a sealed name among its arguments (a macro defined
 /// elsewhere, given `mint`, can build the path). A body that never closes is refused too. Since Revision 7 a standard
 /// name counts only unqualified or `std::`/`core::`-qualified ([`macro_qualifier`]), and the re-export rules refuse an
-/// import that takes one of those names from elsewhere.
+/// import that takes one of those names from elsewhere. Since Revision 8 (gate round 6) only the standard macros
+/// ([`EXEMPT_PLACE_ARG_MACROS`], [`STD_ITEMLESS_MACROS`]) and a `macro_rules!` defined earlier in the same file may be
+/// called at all (a macro of another crate expands text no scan reads); a local macro's body names no sealed entry
+/// point, and no local macro takes a standard macro's name.
 fn exempt_macro_violations(code: &str) -> Vec<String> {
     let mut v = Vec::new();
     let (Ok(def), Ok(call), Ok(item)) = (
@@ -3832,13 +3989,32 @@ fn exempt_macro_violations(code: &str) -> Vec<String> {
         s.split(|ch: char| !(ch == '_' || ch.is_ascii_alphanumeric()))
             .any(|w| BUFFER_SEALED_NAMES.contains(&w))
     };
+    // each local macro with the byte offset of its first definition: a call counts as local only after it
+    let mut local: BTreeMap<&str, usize> = BTreeMap::new();
     for c in def.captures_iter(code) {
         let name = c.get(1).map_or("", |m| m.as_str());
+        local
+            .entry(name)
+            .or_insert(c.get(0).map_or(usize::MAX, |m| m.start()));
         let open = c.get(0).map_or(0, |m| m.end().saturating_sub(1));
         match delimited(code, open) {
+            // Revision 8: a local macro named like a standard one would be called as that standard macro, whose
+            // arguments may hold a sealed name
+            _ if EXEMPT_PLACE_ARG_MACROS.contains(&name) || STD_ITEMLESS_MACROS.contains(&name) => {
+                v.push(format!(
+                    "defines macro {name}!, which shadows a standard macro the CT-WS-66 macro rule lets take a \
+                     sealed name"
+                ));
+            }
             Some(body) if item.is_match(body) => v.push(format!(
                 "defines macro {name}! whose body declares a module or an import, which can re-export an entry point \
                  wherever it is invoked"
+            )),
+            // Revision 8: nor may it name an entry point, so no token it is handed (a keyword, `re!(use)`) can turn
+            // its text into a re-export of one
+            Some(body) if sealed(body) => v.push(format!(
+                "defines macro {name}! whose body names a sealed entry point, which a token it is handed can turn \
+                 into a re-export"
             )),
             Some(_) => {}
             None => v.push(format!("defines macro {name}! whose body does not close")),
@@ -3850,7 +4026,9 @@ fn exempt_macro_violations(code: &str) -> Vec<String> {
         // `::` allowed), so `dep::assert!(mint)` is read like any other macro
         let q = macro_qualifier(code, c.get(1).map_or(0, |m| m.start()));
         let std_path = matches!(q.as_slice(), [] | ["std"] | ["core"]);
+        // `include!` is refused in both places by its own rule, in every spelling
         if (name == "macro_rules" && q.is_empty())
+            || name == "include"
             || (std_path && EXEMPT_PLACE_ARG_MACROS.contains(&name))
         {
             continue;
@@ -3860,6 +4038,18 @@ fn exempt_macro_violations(code: &str) -> Vec<String> {
         } else {
             format!("{}::{name}", q.join("::"))
         };
+        // Revision 8 (gate round 6, A): a macro defined in another crate (or reached by a path: `crate::m!`,
+        // `$crate::m!`) expands text that no scan reads, and can rename an entry point in its own expansion. Only
+        // the standard macros and a `macro_rules!` defined in this file may be called here.
+        let at = c.get(0).map_or(0, |m| m.start());
+        let defined_before = q.is_empty() && local.get(name).is_some_and(|&p| p < at);
+        if !(std_path && STD_ITEMLESS_MACROS.contains(&name)) && !defined_before {
+            v.push(format!(
+                "invokes {shown}!, a macro that is neither a standard expression macro nor defined in this file, so \
+                 its expansion is read nowhere"
+            ));
+            continue;
+        }
         let open = c.get(0).map_or(0, |m| m.end().saturating_sub(1));
         if delimited(code, open).is_none_or(sealed) {
             v.push(format!(
@@ -3920,7 +4110,9 @@ fn macro_qualifier(code: &str, start: usize) -> Vec<&str> {
 /// `mint::mint` stays allowed), a glob through it (`mint::*`), any macro metavariable, and (Revision 7) an import
 /// named like a standard macro of [`EXEMPT_PLACE_ARG_MACROS`] from outside std or core. Every leaf of a grouped or
 /// nested `use` tree counts, across lines; a tree that does not parse and names a sealed entry point is refused; a
-/// precise-capturing `use<..>` is skipped. The owner's structure keeps "inside mint" a file location and "under mint"
+/// precise-capturing `use<..>` is skipped. Since Revision 8 (gate round 6): attributes only builtin, tool or std-derive
+/// ([`attribute_violation`]), no `std`/`core` rebinding by `use` or `extern crate`, and no private glob whose path does
+/// not start with `self`, `super`, `crate`, `std` or `core`. The owner's structure keeps "inside mint" a file location and "under mint"
 /// a path segment: both exempt places take no `#[path]` (any spelling, each attribute read bracket-balanced) and no
 /// `include!`, `mint` declares no public submodule (a private alias of one would
 /// carry the fn out), and no file outside `mint` defines a `fn mint` (a second copy of `mint.rs`, however made; a
@@ -3969,7 +4161,12 @@ fn buffer_reexport_violations(
                          another name or gain a child outside its directory; {why}"
                     ));
                 }
-                Some(_) => {}
+                // Revision 8 (gate round 6, A): only builtin, tool and std-derive attributes
+                Some(a) => {
+                    if let Some(e) = attribute_violation(a) {
+                        v.insert(format!("{pkg} {rel} {e}: {why}"));
+                    }
+                }
                 None => {
                     v.insert(format!(
                         "{pkg} {rel} has an attribute that does not close, so the #[path] rule cannot read it: {why}"
@@ -3982,6 +4179,31 @@ fn buffer_reexport_violations(
                 "{pkg} {rel} uses include!: {place} takes none, so a module cannot be compiled again under another \
                  name; {why}"
             ));
+        }
+        // Revision 8 (gate round 6, B): `extern crate x as std;` (or `as core`) rebinds the path the standard-macro
+        // rule trusts
+        match Regex::new(
+            r"\bextern\s+crate\s+([A-Za-z_][A-Za-z0-9_]*)\s+as\s+([A-Za-z_][A-Za-z0-9_]*)",
+        ) {
+            Ok(ext) => {
+                for c in ext.captures_iter(&code) {
+                    let (n, a) = (
+                        c.get(1).map_or("", |m| m.as_str()),
+                        c.get(2).map_or("", |m| m.as_str()),
+                    );
+                    if matches!(a, "std" | "core") && n != a {
+                        v.insert(format!(
+                            "{pkg} {rel} rebinds `{a}` to the crate `{n}`, so a `{a}::` macro path would not be the \
+                             standard one: {why}"
+                        ));
+                    }
+                }
+            }
+            Err(_) => {
+                v.insert(format!(
+                    "{pkg} {rel}: the CT-WS-66 extern crate pattern did not compile"
+                ));
+            }
         }
     }
     if pkg == "nv-stx-transport" {
@@ -4029,7 +4251,9 @@ fn buffer_reexport_violations(
         let use_end = body_m.start();
         let before = code.get(..use_end.saturating_sub(3)).unwrap_or("");
         if before.trim_end().ends_with('+')
-            || code.get(use_end..).is_some_and(|t| t.starts_with('<'))
+            || code
+                .get(use_end..)
+                .is_some_and(|t| t.trim_start().starts_with('<'))
         {
             at = use_end;
             continue;
@@ -4063,6 +4287,7 @@ fn buffer_reexport_violations(
             let through_mint = path.iter().take(n.saturating_sub(1)).any(|s| s == "mint");
             let shown = path.join("::");
             let metavar = meta || path.iter().any(|s| s.starts_with('$'));
+            let named = rename.as_deref().unwrap_or(last);
             let finding = match rename.as_deref() {
                 Some(r) if escapes && r != last && BUFFER_SEALED_NAMES.contains(&last) => {
                     Some(format!("re-exports `{shown}` as `{r}`"))
@@ -4071,13 +4296,23 @@ fn buffer_reexport_violations(
                 // Any visibility (#664 owner review MED-1): an import named like a standard macro of
                 // `EXEMPT_PLACE_ARG_MACROS` from outside std or core (`use dep::hand as assert;`, `use dep::assert;`)
                 // would shadow it, and the macro rule lets that name take a sealed one.
-                _ if EXEMPT_PLACE_ARG_MACROS.contains(&rename.as_deref().unwrap_or(last))
+                // Revision 8 widens the names to the itemless std macros and the std derives.
+                _ if (EXEMPT_PLACE_ARG_MACROS.contains(&named)
+                    || STD_ITEMLESS_MACROS.contains(&named)
+                    || STD_DERIVES.contains(&named))
                     && !matches!(path.first().map(String::as_str), Some("std" | "core")) =>
                 {
                     Some(format!(
-                        "{verb} `{shown}` as `{}`, the name of a standard macro the CT-WS-66 macro rule lets take a \
-                         sealed name",
-                        rename.as_deref().unwrap_or(last)
+                        "{verb} `{shown}` as `{named}`, the name of a standard macro the CT-WS-66 macro rule lets \
+                         take a sealed name"
+                    ))
+                }
+                // Revision 8 (gate round 6, B): `std` and `core` are never rebound (`use nv_stx_types as std;`), so a
+                // `std::assert!` here is the standard one
+                _ if matches!(named, "std" | "core") && !(n == 1 && last == named) => {
+                    Some(format!(
+                        "{verb} `{shown}` as `{named}`, which rebinds the standard crate, so a `{named}::` macro path \
+                     would not be the standard one"
                     ))
                 }
                 // Any visibility: a private alias of the module hides it from the next escaping hop
@@ -4087,6 +4322,21 @@ fn buffer_reexport_violations(
                 }
                 _ if last == "*" && through_mint => {
                     Some(format!("{verb} `{shown}`, a glob through the module mint"))
+                }
+                // Revision 8: a private glob from another crate could bring in a macro that shadows a standard one
+                // (`use dep::*; assert!()`); intra-crate and std globs are allowed
+                _ if !escapes
+                    && last == "*"
+                    && !matches!(
+                        path.first().map(String::as_str),
+                        Some("self" | "super" | "crate" | "std" | "core")
+                    ) =>
+                {
+                    Some(format!(
+                        "imports `{shown}`, a glob whose path does not start with self, super, crate, std or core (another \
+                         crate, or an alias the scan does not follow), which can bring in a macro that shadows a \
+                         standard one"
+                    ))
                 }
                 _ if !escapes => None,
                 _ if in_mint => Some(format!(
@@ -7888,6 +8138,19 @@ mod tests {
                 "macro_rules! m { ($x:ident) => { $x }; }\nm!(mint);",
                 "invokes m! with a sealed entry point",
             ),
+            // Revision 8: a local macro may not take a standard macro's name, and counts only after its definition
+            (
+                K,
+                "src/resources/buffers/mod.rs",
+                "macro_rules! assert { ($x:ident) => {}; }",
+                "which shadows a standard macro",
+            ),
+            (
+                T,
+                "src/lib.rs",
+                "m!();\nmacro_rules! m { () => {}; }",
+                FOREIGN,
+            ),
             // #664 owner review MED-1: a standard macro's name counts only unqualified or under std:: or core::, and
             // no import may take one of those names in an exempt place
             (
@@ -7969,7 +8232,7 @@ mod tests {
                 T,
                 "src/buffer.rs",
                 "use dep::*;\nfn f() { assert!(x); }",
-                "a glob from another crate",
+                "a glob whose path does not start with self, super, crate, std or core",
             ),
             // #ws66 gate advisory: a second copy of the module under another name
             (
@@ -7995,7 +8258,7 @@ mod tests {
             (
                 T,
                 "src/lib.rs",
-                "use crate::mint as m;\npub(crate) use m::*;",
+                "use crate::mint as m;\npub(crate) use crate::m::*;",
                 "imports the module `crate::mint` as `m`",
             ),
             (
