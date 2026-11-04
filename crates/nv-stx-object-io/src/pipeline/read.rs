@@ -181,13 +181,13 @@ fn lose<P, O, E>(shared: &Shared<P, O, E>, index: u32, generation: u64, seq: u64
             return;
         }
         slot.inflight = slot.inflight.saturating_sub(1);
-        let wake = end_lost(slot, shared.lost);
+        let wake = end_lost(slot, shared.lost, &shared.board);
         (wake, settle(&mut table, index))
     };
     if let Some(credits) = wake {
         credits.add_permits(shared.readahead);
-        // a contained loss is never silent: counted on the board, and logged with the stage and the stream
-        shared.board.count_lost();
+        // a contained loss is never silent: counted on the board (by `end_lost`), and logged with the stage and the
+        // stream
         tracing::error!(
             err.code = "ERR_PANIC_CONTAINED",
             err.kind = "internal",
@@ -209,8 +209,13 @@ fn lose<P, O, E>(shared: &Shared<P, O, E>, index: u32, generation: u64, seq: u64
 /// waiting in its reorder ring are discarded, and its one terminal item is queued. The output channel holds
 /// `readahead + 1` items and a stream's own items never exceed its `readahead` credits, so the terminal item always
 /// fits. Returns the credits to wake, so a submitter waiting for one sees the end. A stream already ended (it failed,
-/// or received its last window) or cancelled by its client gets nothing.
-fn end_lost<P, O, E>(slot: &mut Slot<P, O, E>, lost: fn() -> E) -> Option<Arc<Semaphore>> {
+/// or received its last window) or cancelled by its client gets nothing. The stream is counted on `board` before its
+/// terminal item is queued, so a reader that sees the end also sees it counted.
+fn end_lost<P, O, E>(
+    slot: &mut Slot<P, O, E>,
+    lost: fn() -> E,
+    board: &HealthBoard,
+) -> Option<Arc<Semaphore>> {
     if slot.ended || !slot.handle_live {
         return None;
     }
@@ -218,6 +223,7 @@ fn end_lost<P, O, E>(slot: &mut Slot<P, O, E>, lost: fn() -> E) -> Option<Arc<Se
     for entry in &mut slot.ring {
         *entry = None;
     }
+    board.count_lost();
     let queued = slot
         .tx
         .try_send(Out {
@@ -262,7 +268,7 @@ impl<P, O, E> Drop for EmitterGuard<P, O, E> {
             let (wake, released) = {
                 let mut table = shared.lock();
                 let wake = match table.slots.get_mut(i) {
-                    Some(slot) if slot.in_use => end_lost(slot, shared.lost),
+                    Some(slot) if slot.in_use => end_lost(slot, shared.lost, &shared.board),
                     _ => None,
                 };
                 (wake, settle(&mut table, index))
@@ -270,7 +276,6 @@ impl<P, O, E> Drop for EmitterGuard<P, O, E> {
             if let Some(credits) = wake {
                 credits.add_permits(shared.readahead);
                 ended = ended.saturating_add(1);
-                shared.board.count_lost();
                 // tokio drops a panicked task's future during the unwind; a runtime shutdown drops it without one
                 if panicked {
                     tracing::error!(

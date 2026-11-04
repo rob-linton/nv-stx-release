@@ -85,8 +85,9 @@ impl WriteConfig {
     /// The ack channel's capacity: the most objects the path can hold at once (the three inter-stage channels and the
     /// ack channel itself, the stage and publish workers, and two batches: the one filling and the one flushing). A
     /// send therefore waits for an ack slot only when the caller is not reading acks, which is the backpressure. The
-    /// sum saturates, and `channel` clamps it to tokio's largest capacity, so a huge configuration never panics at the
-    /// start (it can only make a send wait for an ack slot sooner).
+    /// sum saturates, and `channel` clamps it (like every inter-stage depth) to tokio's largest capacity, so no
+    /// channel capacity panics at the start (a clamped one can only make a send wait sooner). Worker counts and batch
+    /// sizes are not bounded here: validating them is the configuration layer's job.
     fn ack_capacity(&self) -> usize {
         let depth = self.depth.max(1);
         depth
@@ -137,12 +138,13 @@ impl<K, A, E> Drop for WriteTicket<K, A, E> {
         // This may run while a stage worker's task is dropped after its panic; `lost` must not panic.
         if let Some((key, place)) = self.answer.take() {
             let failure = (self.lost)(self.at, &key);
+            // counted before it is answered, so a reader that sees the lost ack also sees it counted
+            self.board.count_lost();
             place.send(Ack {
                 key,
                 bytes: 0,
                 result: Err(failure),
             });
-            self.board.count_lost();
             // a publication lost mid-way may have committed (its outcome is unknown); earlier, nothing was published
             let effect = match self.at {
                 LostAt::Staging | LostAt::Durability => "none",
