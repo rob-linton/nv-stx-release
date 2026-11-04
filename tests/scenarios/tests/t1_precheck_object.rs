@@ -667,6 +667,253 @@ fn py(code: &str) -> String {
     String::from_utf8(o.stdout).unwrap().trim().to_owned()
 }
 
+/// The scratch arm's port claim (the cause of the t1_precheck_object flake, confirmed in train 031139Z: "start exit 1:
+/// OSError: [Errno 98] Address already in use"; the old allocator released a `bind(0)` port that any other process's
+/// `bind(0)` or `connect()` autobind could take before the lb bound it). Narrow test bands make each property able to
+/// fail; children are separate processes with their own TMPDIR and XDG_RUNTIME_DIR, as concurrent tests have. The
+/// test-slice ports are fixed, and remote-cargo's 4 slots run lanes side by side as one user (one /tmp), so a copy of
+/// this test in another lane would take them: the whole body holds a host-wide flock (`test-slice.lock` in the claim
+/// directory, a bounded wait), so concurrent copies run one after another instead of reddening each other.
+/// - **PRESERVE:** every claimed port lies outside the kernel's ephemeral range (read here from /proc); 16 concurrent
+///   claimers on a 16-port band hold 16 distinct ports; a port held by another process is claimable again once that
+///   process exits; ScratchArm releases its claim when the arm is removed.
+/// - **DENY:** while another process holds the only port, or a listener occupies it, a claim is a LocalRowError, never
+///   a fallback; a 17th claim on the full 16-port band is refused (exhaustion); a band inside the kernel's range (an
+///   injected range file), a band outside the test slice, and T1_TEST_PORT_BAND without T1_TEST are refused.
+#[test]
+fn scratch_arm_ports_are_claimed_outside_the_ephemeral_range() {
+    let out = py(r##"
+import fcntl, json, os, socket, subprocess, sys, time, t1_bed
+# Concurrent copies of this test (another lane in another remote-cargo slot, the same user, the same /tmp) would take
+# each other's fixed test-slice ports: serialise on a host-wide lock, released when this process exits.
+SLICE_LOCK = os.open(os.path.join(t1_bed._claim_dir(), "test-slice.lock"), os.O_RDWR | os.O_CREAT | os.O_NOFOLLOW,
+                     0o600)
+_deadline = time.monotonic() + 300
+while True:
+    try:
+        fcntl.flock(SLICE_LOCK, fcntl.LOCK_EX | fcntl.LOCK_NB)
+        break
+    except BlockingIOError:
+        if time.monotonic() > _deadline:
+            raise SystemExit("HARNESS: another copy of this test held test-slice.lock for 300 s")
+        time.sleep(0.2)
+HERE = t1_bed.HERE
+CHILD = ("import os, sys; sys.path.insert(0, sys.argv[1]); import t1_bed\n"
+         "port, fd = t1_bed.claim_port()\n"
+         "print(port, flush=True)\n"
+         "sys.stdin.read()\n")
+import shutil, tempfile
+ENVS = tempfile.mkdtemp(prefix="t1-port-env-")
+def spawn(band, i=0):
+    # each child has its own existing TMPDIR and XDG_RUNTIME_DIR (a missing TMPDIR would fall back to /tmp and hide a
+    # TMPDIR-derived claim directory)
+    own = {k: os.path.join(ENVS, "%s-%s-%d" % (k, band, i)) for k in ("TMPDIR", "XDG_RUNTIME_DIR")}
+    for v in own.values():
+        os.makedirs(v, mode=0o700, exist_ok=True)
+    env = dict(os.environ, T1_TEST="1", T1_TEST_PORT_BAND=band, **own)
+    return subprocess.Popen([sys.executable, "-I", "-B", "-c", CHILD, HERE], env=env, stdin=subprocess.PIPE,
+                            stdout=subprocess.PIPE, text=True)
+def held(p):
+    line = p.stdout.readline()
+    return int(line) if line.strip() else None  # None: the child's claim was refused (its traceback is on stderr)
+def child(band):
+    p = spawn(band)
+    return p, held(p)
+def claim(band=None, **env):
+    old = dict(os.environ)
+    os.environ.pop("T1_TEST_PORT_BAND", None)
+    if band:
+        os.environ["T1_TEST_PORT_BAND"] = band
+    os.environ.update(env)
+    try:
+        port, fd = t1_bed.claim_port()
+        os.close(fd)
+        return ["ok", port]
+    except t1_bed.LocalRowError as e:
+        return ["refused", str(e)]
+    finally:
+        os.environ.clear(); os.environ.update(old)
+res = {}
+lo, hi = (int(x) for x in open("/proc/sys/net/ipv4/ip_local_port_range").read().split())
+res["range"] = [lo, hi]
+default = [claim() for _ in range(20)]
+res["outside"] = all(c[0] == "ok" and not lo <= c[1] <= hi for c in default) or default
+# a port held by another process (its own TMPDIR) is not claimable while held, and is once it exits
+p, res["held_port"] = child("31950-31950")
+res["while_held"] = claim("31950-31950")
+p.stdin.close(); p.wait()
+res["after_exit"] = claim("31950-31950")
+# a listener that does not claim (another program) occupies the only port
+l = socket.socket(); l.bind(("127.0.0.1", 31951)); l.listen(1)
+res["listener"] = claim("31951-31951")
+l.close()
+# 16 claimers on a 16-port band, all started before any is read (they race), each holding until released; then a 17th
+kids = [spawn("31960-31975", i) for i in range(16)]
+ports = [held(k) for k in kids]
+res["ports"] = ports
+res["distinct"] = len({p for p in ports if p is not None})
+res["seventeenth"] = claim("31960-31975")
+for k in kids:
+    k.stdin.close(); k.wait()
+shutil.rmtree(ENVS)
+# the refusals of the band itself: an injected kernel range covering the band
+fd, rng = tempfile.mkstemp(prefix="t1-port-range-")
+os.write(fd, b"1024 65535\n"); os.close(fd)
+res["inside_range"] = claim("31990-31991", T1_TEST_EPHEMERAL=rng)
+os.remove(rng)
+res["outside_slice"] = claim("30000-30001")
+res["test_only"] = claim("31992-31992", T1_TEST="0")
+res["ephemeral_test_only"] = claim(None, T1_TEST="0", T1_TEST_EPHEMERAL=os.devnull)
+# the claim directory, for a stand-in euid (the real directory is never touched): a symlink, another user's directory
+# and a directory of ours open to others are refused; the same directory, ours and 0700, is used (paired positive)
+real_geteuid, real_lstat = os.geteuid, os.lstat
+fake = 3999999000 + os.getpid() % 1000
+cd = "/tmp/nvstx-t1-port-claims-%d" % fake
+target = tempfile.mkdtemp(prefix="t1-port-target-")
+def lstat_as_ours(p, *a, **k):
+    st = real_lstat(p, *a, **k)
+    if p != cd:
+        return st
+    f = list(st); f[4] = fake
+    return os.stat_result(f)
+os.geteuid = lambda: fake
+try:
+    os.symlink(target, cd)
+    res["dir_symlink"] = claim("31994-31994")
+    os.remove(cd)
+    os.mkdir(cd, 0o700)
+    res["dir_foreign"] = claim("31994-31994")
+    os.lstat = lstat_as_ours
+    os.chmod(cd, 0o770)
+    res["dir_open"] = claim("31994-31994")
+    os.chmod(cd, 0o700)
+    res["dir_ours"] = claim("31994-31994")
+finally:
+    os.geteuid, os.lstat = real_geteuid, real_lstat
+    if os.path.islink(cd):
+        os.remove(cd)
+    else:
+        shutil.rmtree(cd, ignore_errors=True)
+    shutil.rmtree(target, ignore_errors=True)
+# ScratchArm holds its claim for its life and releases it when removed
+os.environ["T1_TEST_PORT_BAND"] = "31980-31980"
+arm = t1_bed.ScratchArm({"nvstx_launcher": "/bin/true"}, "/bin/true", "/bin/true", 10, "t1-port-")
+res["arm_listen"] = arm.listen
+res["during_arm"] = claim("31980-31980")
+arm._remove()
+res["after_arm"] = claim("31980-31980")
+res["arm_dir_left"] = os.path.exists(arm.d)
+print(json.dumps(res))
+"##);
+    let r: Value = serde_json::from_str(&out).unwrap();
+    let (lo, hi) = (
+        r["range"][0].as_u64().unwrap(),
+        r["range"][1].as_u64().unwrap(),
+    );
+    // the plan's M1: the host's ephemeral range is evidence on every run (the claim band must lie outside it), so the
+    // test prints it, as d36_provider_alloc prints its measured figures
+    #[allow(clippy::print_stderr)]
+    fn report(line: &str) {
+        eprintln!("{line}");
+    }
+    report(&format!(
+        "ip_local_port_range on this host: {lo}-{hi}; 16 racing claimers held {}",
+        r["ports"]
+    ));
+    assert!(
+        lo > 31999 || hi < 24000,
+        "HARNESS: this host's ephemeral range {lo}-{hi} covers the claim band: {r}"
+    );
+    assert_eq!(r["outside"], true, "{r}");
+    assert_eq!(r["held_port"], 31950, "{r}");
+    assert_eq!(
+        r["while_held"][0], "refused",
+        "another process's claim was taken: {r}"
+    );
+    assert!(
+        r["while_held"][1]
+            .as_str()
+            .unwrap()
+            .contains("no claimable loopback port in 31950-31950"),
+        "{r}"
+    );
+    assert_eq!(
+        r["after_exit"],
+        json!(["ok", 31950]),
+        "the claim is the lock, released with its process: {r}"
+    );
+    assert_eq!(
+        r["listener"][0], "refused",
+        "a port in use was claimed: {r}"
+    );
+    assert_eq!(r["distinct"], 16, "concurrent claimers shared a port: {r}");
+    assert_eq!(r["seventeenth"][0], "refused", "{r}");
+    assert_eq!(
+        r["inside_range"][0], "refused",
+        "a band inside the kernel's range was used: {r}"
+    );
+    assert!(
+        r["inside_range"][1]
+            .as_str()
+            .unwrap()
+            .contains("lies inside the kernel's ephemeral range"),
+        "{r}"
+    );
+    assert!(
+        r["outside_slice"][1]
+            .as_str()
+            .unwrap()
+            .contains("is outside 31900-31999"),
+        "{r}"
+    );
+    assert!(
+        r["test_only"][1].as_str().unwrap().contains("test-only"),
+        "{r}"
+    );
+    assert_eq!(
+        r["ephemeral_test_only"],
+        json!([
+            "refused",
+            "T1_TEST_EPHEMERAL is a test-only setting (T1_TEST=1)"
+        ]),
+        "{r}"
+    );
+    for case in ["dir_symlink", "dir_foreign"] {
+        assert!(
+            r[case][0] == "refused"
+                && r[case][1]
+                    .as_str()
+                    .unwrap()
+                    .contains("is not a directory of ours"),
+            "{case}: {r}"
+        );
+    }
+    assert!(
+        r["dir_open"][0] == "refused"
+            && r["dir_open"][1]
+                .as_str()
+                .unwrap()
+                .contains("is open to other users (mode 770)"),
+        "{r}"
+    );
+    assert_eq!(
+        r["dir_ours"],
+        json!(["ok", 31994]),
+        "the paired positive: {r}"
+    );
+    assert_eq!(r["arm_listen"], "127.0.0.1:31980", "{r}");
+    assert_eq!(
+        r["during_arm"][0], "refused",
+        "the arm's port was claimable during its life: {r}"
+    );
+    assert_eq!(
+        r["after_arm"],
+        json!(["ok", 31980]),
+        "the arm did not release its claim: {r}"
+    );
+    assert_eq!(r["arm_dir_left"], false, "{r}");
+}
+
 /// objcheck's MinIO oracle (B2) against fixture trees in F5's layout, with no MinIO in CI. The placements are the
 /// oracle: drive i's slice for each key as the real pinned MinIO (RELEASE.2025-10-15T17-29-55Z, EC:0, bucket `d36`)
 /// wrote them in B6 on 4 November 2026, copied here from that run's verdict lines, never computed by the code under
