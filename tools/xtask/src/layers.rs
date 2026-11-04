@@ -36,6 +36,53 @@ pub struct KmsProvider {
     pub reason: String,
 }
 
+/// One `[attestation-boundary] allowed-literals` entry (SEAM-01 INV-WS-62, 0.51).
+#[derive(Debug, Clone, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct AllowedLiteral {
+    /// The literal's text after escape decoding, matched by byte equality (never a substring or a prefix).
+    pub literal: String,
+    /// The only packages whose product code may hold it.
+    pub packages: Vec<String>,
+    /// Why the wire string exists.
+    pub reason: String,
+}
+
+/// `[attestation-boundary]` (SEAM-01 INV-WS-62, 0.51; SEAM-16 INV-EXT-82, CT-EXT-92).
+#[derive(Debug, Clone, Default, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct AttestationBoundary {
+    /// The one package that may depend on an `[attestation-providers]` member.
+    #[serde(default)]
+    pub linker: String,
+    /// The layers whose packages form the core here; the `[core-only]` packages are added to them.
+    #[serde(rename = "scope-layers", default)]
+    pub scope_layers: Vec<String>,
+    /// A token equal to one of these is banned.
+    #[serde(rename = "banned-words", default)]
+    pub banned_words: Vec<String>,
+    /// A token that starts with one of these is banned.
+    #[serde(rename = "banned-prefixes", default)]
+    pub banned_prefixes: Vec<String>,
+    /// Product literals that carry a banned token and are allowed, each in its listed packages only.
+    #[serde(rename = "allowed-literals", default)]
+    pub allowed_literals: Vec<AllowedLiteral>,
+}
+
+impl AttestationBoundary {
+    /// The first banned token of `text` ([`attestation_tokens`]), if any: one equal to a `banned-words` entry or
+    /// starting with a `banned-prefixes` entry.
+    pub fn banned_token(&self, text: &str) -> Option<String> {
+        attestation_tokens(text).into_iter().find(|t| {
+            self.banned_words.iter().any(|w| w == t)
+                || self
+                    .banned_prefixes
+                    .iter()
+                    .any(|p| t.starts_with(p.as_str()))
+        })
+    }
+}
+
 /// `[core-only]`.
 #[derive(Debug, Clone, Default, Deserialize)]
 #[serde(deny_unknown_fields)]
@@ -67,6 +114,13 @@ pub struct Layers {
     /// Providers that may depend on `nv-stx-kms-core`.
     #[serde(rename = "kms-providers", default)]
     pub kms_providers: BTreeMap<String, KmsProvider>,
+    /// Attestation providers, member → reason; only the `[attestation-boundary]` linker depends on them (SEAM-01
+    /// INV-WS-62, 0.51; SEAM-16 §3.19.6).
+    #[serde(rename = "attestation-providers", default)]
+    pub attestation_providers: BTreeMap<String, String>,
+    /// The attestation boundary: linker, scope, banned vocabulary and allowed literals (SEAM-01 INV-WS-62, 0.51).
+    #[serde(rename = "attestation-boundary", default)]
+    pub attestation_boundary: AttestationBoundary,
     /// `[mint]` incl. `kinds` and `kind-codes` subtables.
     #[serde(default)]
     pub mint: toml::Table,
@@ -339,6 +393,8 @@ pub fn check(ws: &Workspace, layers: &Layers) -> Findings {
     f.extend(check_core_plugin_boundary(ws, layers));
     // 4d. the provisional C ABI loader stays out of every artifact while OD-WS-04 is open (SEAM-16 CT-EXT-95)
     f.extend(check_cabi_prototype_absent(ws, layers));
+    // 4e. the attestation boundary: edges, features, identifiers and literals (INV-WS-62, CT-WS-63; SEAM-16 CT-EXT-92)
+    f.extend(check_attestation_boundary(ws, layers));
     // 5. mint features, dev-only sealed features and kernel features
     f.extend(check_feature_grants(ws, layers));
     f.extend(check_dev_only_features(ws, layers));
@@ -1592,6 +1648,669 @@ pub fn kms_module_violations(src: &str, modules: &[String]) -> Vec<String> {
         }
     }
     v
+}
+
+// ---------------------------------------------------------------------------------------------------------------------
+// The attestation boundary (SEAM-01 0.51, INV-WS-62, CT-WS-63). SEAM-16 INV-EXT-82: "No core crate, core-only artifact
+// or service implements or names a hardware device-attestation format"; this is CT-EXT-92's identifier half. INV-WS-60
+// R1 keeps the TPM and TSS crate families out of the core; this keeps the vocabulary out, for any purpose, and confines
+// the edges to the attestation providers.
+// ---------------------------------------------------------------------------------------------------------------------
+
+/// SEAM-01 INV-WS-62: the banned words `layers.toml` must keep. The list there may grow; shrinking it below this floor
+/// needs an xtask edit too, so one `layers.toml` edit cannot turn the check green (the INV-WS-58
+/// `INITIAL_IDENTIFIER_EXEMPTIONS` precedent; plan-check M6).
+pub const BANNED_WORDS_FLOOR: &[&str] = &[
+    "tpm", "tss", "pcr", "pcrs", "spdm", "redfish", "nitro", "nitrotpm", "esys", "tcti", "fapi",
+];
+/// SEAM-01 INV-WS-62: the banned prefixes `layers.toml` must keep (M6). `tpm` covers the TSS type prefixes TPMA, TPMI,
+/// TPML, TPMS, TPMT and TPMU, and the letter run of `TPM2B`.
+pub const BANNED_PREFIXES_FLOOR: &[&str] = &["tpm"];
+/// SEAM-01 INV-WS-62: the layers `scope-layers` must keep (M6 applied to the scope): L0-L4, the native adapters, the
+/// plugin SDK and the services. The `[core-only]` packages are always added.
+pub const SCOPE_LAYERS_FLOOR: &[&str] = &["L0", "L1", "L2", "L2n", "L3", "L4", "L5p", "L7"];
+/// SEAM-01 INV-WS-62: the one linker of the attestation providers (SEAM-16 §3.19.6 item 5).
+pub const ATTESTATION_LINKER: &str = "nv-stx-verifier";
+/// SEAM-01 INV-WS-62: the ceiling of `allowed-literals`, as (literal, the packages it may be allowed in). `layers.toml`
+/// may only shrink below it (M6): a new registered wire string with a banned token is an xtask edit, reviewed with it.
+pub const ALLOWED_LITERALS_CEILING: &[(&str, &[&str])] = &[
+    ("tpm-vendor", &["nv-stx-identity"]),
+    ("nv-stx-attest-tpm", &["nv-stx-identity"]),
+    (
+        "kms-custody-tpm-bootstrap",
+        &["nv-stx-kms-core", "nv-stx-kms-proto"],
+    ),
+    ("provider-attest-tpm", &["nv-stx-verifier"]),
+];
+/// The package-name prefix of every attestation provider (plan-check M2): a package carrying it must be a member.
+const ATTEST_PREFIX: &str = "nv-stx-attest-";
+/// A member's verifier half, its library feature, default off (SEAM-16 §3.19.6 item 2).
+const VERIFY_FEATURE: &str = "verify";
+
+/// SEAM-01 INV-WS-62: the tokens of `text`, one function shared by the feature (b), identifier (c) and literal (d)
+/// rules. The text is split on every non-alphanumeric character (`_`, `-`, `.`, space and so on). Each part is split
+/// into maximal runs at a lower→Upper boundary, at the end of an upper-case acronym (an Upper followed by Upper and
+/// lower: `TPMQuote` → `TPM`, `Quote`; `PCRSelection` → `PCR`, `Selection`) and at every letter↔digit boundary. Digit
+/// runs are dropped and every letter run is case-folded: `Tpm20QuoteV1` → `tpm`, `quote`, `v`; `TPM2B_DIGEST` → `tpm`,
+/// `b`, `digest`. Limit: a plural acronym before a lower-case letter splits like any acronym end (`PCRs` → `pc`, `rs`),
+/// while the snake-case `pcrs` is one token.
+pub fn attestation_tokens(text: &str) -> Vec<String> {
+    let mut out = Vec::new();
+    for part in text.split(|c: char| !c.is_alphanumeric()) {
+        let cs: Vec<char> = part.chars().collect();
+        let mut start = 0;
+        for i in 0..=cs.len() {
+            let cut = i == cs.len()
+                || (i > start && {
+                    let (a, b) = (cs[i - 1], cs[i]);
+                    a.is_alphabetic() != b.is_alphabetic()
+                        || (a.is_lowercase() && b.is_uppercase())
+                        || (a.is_uppercase()
+                            && b.is_uppercase()
+                            && cs.get(i + 1).is_some_and(|c| c.is_lowercase()))
+                });
+            if cut {
+                if cs.get(start).is_some_and(|c| c.is_alphabetic()) {
+                    out.push(cs[start..i].iter().collect::<String>().to_lowercase());
+                }
+                start = i;
+            }
+        }
+    }
+    out
+}
+
+/// The string literals of Rust source `src`, as (byte offset, text): plain, byte and C strings with their escapes
+/// decoded, raw strings as written. Comments and char literals are skipped (so `'"'` opens nothing). The offsets are
+/// those of the raw text, which [`scan_code`] keeps, so they compare with [`cfg_test_spans`] (SEAM-01 INV-WS-62 (d)).
+pub fn string_literals(src: &str) -> Vec<(usize, String)> {
+    let b = src.as_bytes();
+    let n = b.len();
+    let ident = |x: u8| x.is_ascii_alphanumeric() || x == b'_';
+    let mut out = Vec::new();
+    let mut i = 0;
+    while i < n {
+        let c = b[i];
+        if c == b'/' && b.get(i + 1) == Some(&b'/') {
+            while i < n && b[i] != b'\n' {
+                i += 1;
+            }
+        } else if c == b'/' && b.get(i + 1) == Some(&b'*') {
+            let mut depth = 0usize;
+            while i < n {
+                if b[i] == b'/' && b.get(i + 1) == Some(&b'*') {
+                    depth += 1;
+                    i += 2;
+                } else if b[i] == b'*' && b.get(i + 1) == Some(&b'/') {
+                    depth = depth.saturating_sub(1);
+                    i += 2;
+                    if depth == 0 {
+                        break;
+                    }
+                } else {
+                    i += 1;
+                }
+            }
+        } else if c == b'r'
+            && matches!(b.get(i + 1), Some(b'"' | b'#'))
+            && (i == 0
+                || !ident(b[i - 1])
+                || (matches!(b[i - 1], b'b' | b'c') && (i < 2 || !ident(b[i - 2]))))
+        {
+            // a raw string r"…", r#"…"#, br"…" or cr"…"; `r#ident` (a raw identifier) is not one
+            let mut j = i + 1;
+            while j < n && b[j] == b'#' {
+                j += 1;
+            }
+            let hashes = j - i - 1;
+            if j < n && b[j] == b'"' {
+                let body = j + 1;
+                let closes = |k: usize| {
+                    b[k] == b'"'
+                        && b.get(k + 1..k + 1 + hashes)
+                            .is_some_and(|h| h.iter().all(|&x| x == b'#'))
+                };
+                let mut k = body;
+                while k < n && !closes(k) {
+                    k += 1;
+                }
+                out.push((i, src.get(body..k).unwrap_or_default().to_owned()));
+                i = (k + 1 + hashes).min(n);
+            } else {
+                i += 1;
+            }
+        } else if c == b'"' {
+            let body = i + 1;
+            let mut k = body;
+            while k < n && b[k] != b'"' {
+                k += if b[k] == b'\\' { 2 } else { 1 };
+            }
+            let k = k.min(n);
+            out.push((i, unescape(src.get(body..k).unwrap_or_default())));
+            i = k + 1;
+        } else if c == b'\'' {
+            // a char literal ('x', '\n', '\u{..}', 'é') is skipped; a lifetime ('a) is not a literal
+            let close = match b.get(i + 1) {
+                Some(b'\\') => b
+                    .get(i + 2..)
+                    .and_then(|r| r.iter().take(10).position(|&x| x == b'\''))
+                    .map(|p| i + 2 + p),
+                Some(&lead) => {
+                    let len = match lead {
+                        0x00..=0x7f => 1,
+                        0xc0..=0xdf => 2,
+                        0xe0..=0xef => 3,
+                        _ => 4,
+                    };
+                    (b.get(i + 1 + len) == Some(&b'\'')).then_some(i + 1 + len)
+                }
+                None => None,
+            };
+            i = close.map_or(i + 1, |e| e + 1);
+        } else {
+            i += 1;
+        }
+    }
+    out
+}
+
+/// Decodes the escapes of a plain string literal's body (`\n`, `\r`, `\t`, `\0`, `\\`, `\'`, `\"`, `\xHH`, `\u{…}` and
+/// a line continuation). An escape it cannot decode is kept as written.
+fn unescape(body: &str) -> String {
+    let mut out = String::with_capacity(body.len());
+    let mut it = body.chars().peekable();
+    while let Some(c) = it.next() {
+        if c != '\\' {
+            out.push(c);
+            continue;
+        }
+        match it.next() {
+            Some('n') => out.push('\n'),
+            Some('r') => out.push('\r'),
+            Some('t') => out.push('\t'),
+            Some('0') => out.push('\0'),
+            Some(e @ ('\\' | '\'' | '"')) => out.push(e),
+            Some('x') => {
+                let hex: String = [it.next(), it.next()].into_iter().flatten().collect();
+                match u8::from_str_radix(&hex, 16) {
+                    Ok(v) if hex.len() == 2 => out.push(char::from(v)),
+                    _ => {
+                        out.push_str("\\x");
+                        out.push_str(&hex);
+                    }
+                }
+            }
+            Some('u') if it.peek() == Some(&'{') => {
+                it.next();
+                let hex: String = it.by_ref().take_while(|&x| x != '}').collect();
+                match u32::from_str_radix(&hex.replace('_', ""), 16)
+                    .ok()
+                    .and_then(char::from_u32)
+                {
+                    Some(ch) => out.push(ch),
+                    None => {
+                        out.push_str("\\u{");
+                        out.push_str(&hex);
+                        out.push('}');
+                    }
+                }
+            }
+            Some('\n') => {
+                while it.peek().is_some_and(|x| x.is_whitespace()) {
+                    it.next();
+                }
+            }
+            Some(o) => {
+                out.push('\\');
+                out.push(o);
+            }
+            None => out.push('\\'),
+        }
+    }
+    out
+}
+
+/// What the INV-WS-62 scan saw besides its findings, so a green real tree can be shown non-vacuous (CT-WS-63).
+#[derive(Debug, Default)]
+pub struct AttestationScan {
+    /// The findings of rules (a)-(d) and of the table checks (the stale-entry check is
+    /// [`check_attestation_boundary`]'s).
+    pub findings: Findings,
+    /// The packages in scope.
+    pub scope: BTreeSet<String>,
+    /// The `allowed-literals` entries matched by a product site of one of their own packages.
+    pub literals_matched: BTreeSet<String>,
+    /// The linker's `nv_stx_attest_<x>` crate-path identifiers that rule (c) exempted, with their counts.
+    pub linker_paths: BTreeMap<String, usize>,
+}
+
+/// SEAM-01 INV-WS-62: the scope, "the core": every package whose layer is in `scope-layers`, plus the `[core-only]`
+/// packages. The providers (L5, the members included), the plugins (L6), the tools other than nv-stxctl (L8) and the
+/// T layer are out of scope.
+pub fn attestation_scope(ws: &Workspace, layers: &Layers) -> BTreeSet<String> {
+    let b = &layers.attestation_boundary;
+    ws.pkgs
+        .keys()
+        .filter(|n| {
+            layers
+                .layer_of(n)
+                .is_some_and(|l| b.scope_layers.iter().any(|s| s == l))
+                || layers.core_only.packages.contains(n)
+        })
+        .cloned()
+        .collect()
+}
+
+/// SEAM-01 INV-WS-62: runs rules (a)-(d) and the table checks; [`check_attestation_boundary`] adds the stale-entry
+/// check.
+pub fn attestation_scan(ws: &Workspace, layers: &Layers) -> AttestationScan {
+    let mut scan = AttestationScan {
+        scope: attestation_scope(ws, layers),
+        ..AttestationScan::default()
+    };
+    check_attestation_table(ws, layers, &mut scan.findings);
+    check_attestation_edges(ws, layers, &mut scan.findings);
+    check_attestation_features(ws, layers, &scan.scope, &mut scan.findings);
+    for name in scan.scope.clone() {
+        if let Some(p) = ws.pkgs.get(&name) {
+            scan_attestation_sources(p, layers, &mut scan);
+        }
+    }
+    scan
+}
+
+/// SEAM-01 INV-WS-62 (CT-WS-63): the attestation boundary as `check-layers` runs it. Every `allowed-literals` entry must
+/// match at least one product site of its packages, or it is a stale entry and an error.
+pub fn check_attestation_boundary(ws: &Workspace, layers: &Layers) -> Findings {
+    let scan = attestation_scan(ws, layers);
+    let mut f = scan.findings;
+    for a in &layers.attestation_boundary.allowed_literals {
+        // SEAM-01 INV-WS-62: an allowance no product site uses is stale, so the list cannot carry dead entries
+        if !scan.literals_matched.contains(&a.literal) {
+            f.err(format!(
+                "INV-WS-62: [attestation-boundary] allowed literal {:?} matches no product site of {:?}; a stale \
+                 entry is an error (remove it)",
+                a.literal, a.packages
+            ));
+        }
+    }
+    f
+}
+
+/// SEAM-01 INV-WS-62: the tables themselves. The xtask floors and ceiling (M6); the linker is
+/// [`ATTESTATION_LINKER`] in L7 and its `[artifacts]` row lists every member; every member is in L5; every package
+/// named `nv-stx-attest-*` is a member (M2); the words and prefixes are lower-case letters (a digit would never
+/// match, since digit runs are dropped); each allowed literal carries a banned token and is listed once.
+fn check_attestation_table(ws: &Workspace, layers: &Layers, f: &mut Findings) {
+    let b = &layers.attestation_boundary;
+    let t = "INV-WS-62: [attestation-boundary]";
+    // SEAM-01 INV-WS-62: the floors and the ceiling live in xtask, a second source beside layers.toml (M6)
+    for (list, floor, key) in [
+        (&b.banned_words, BANNED_WORDS_FLOOR, "banned-words"),
+        (&b.banned_prefixes, BANNED_PREFIXES_FLOOR, "banned-prefixes"),
+        (&b.scope_layers, SCOPE_LAYERS_FLOOR, "scope-layers"),
+    ] {
+        for w in floor
+            .iter()
+            .filter(|w| !list.iter().any(|x| x.as_str() == **w))
+        {
+            f.err(format!(
+                "{t} {key} lacks {w:?}, which xtask's floor keeps (layers.rs); the list may only grow"
+            ));
+        }
+    }
+    for w in b.banned_words.iter().chain(&b.banned_prefixes) {
+        if w.is_empty() || !w.chars().all(|c| c.is_ascii_lowercase()) {
+            f.err(format!(
+                "{t} {w:?} is not a non-empty run of lower-case letters, so no token can match it"
+            ));
+        }
+    }
+    for l in &b.scope_layers {
+        if !layers.layers.contains_key(l) {
+            f.err(format!(
+                "{t} scope-layers names {l:?}, which is not a [layers] layer"
+            ));
+        }
+    }
+    if b.linker != ATTESTATION_LINKER {
+        f.err(format!(
+            "{t} linker is {:?}; xtask's ATTESTATION_LINKER is {ATTESTATION_LINKER:?} (SEAM-16 §3.19.6 item 5)",
+            b.linker
+        ));
+    }
+    if layers.layer_of(&b.linker) != Some("L7") {
+        f.err(format!(
+            "{t} the linker {:?} is not an L7 service",
+            b.linker
+        ));
+    }
+    let row = layers.artifacts.get(&b.linker);
+    for m in layers.attestation_providers.keys() {
+        // SEAM-01 INV-WS-62: a member is a provider (L5), linked only through the linker's §3.6 row
+        if layers.layer_of(m) != Some(PROVIDER_LAYER) {
+            f.err(format!(
+                "INV-WS-62: [attestation-providers] member {m} is not an L5 provider"
+            ));
+        }
+        if !row.is_some_and(|r| r.contains(m)) {
+            f.err(format!(
+                "INV-WS-62: [attestation-providers] member {m} is not in the linker {}'s [artifacts] row",
+                b.linker
+            ));
+        }
+    }
+    // SEAM-01 INV-WS-62: a new attestation provider cannot escape rule (a) by not being registered (M2)
+    for n in ws.pkgs.keys().filter(|n| n.starts_with(ATTEST_PREFIX)) {
+        if !layers.attestation_providers.contains_key(n) {
+            f.err(format!(
+                "INV-WS-62: package {n} is named like an attestation provider but is not an [attestation-providers] \
+                 member, so rule (a) would not confine its edges"
+            ));
+        }
+    }
+    let mut seen = BTreeSet::new();
+    for a in &b.allowed_literals {
+        if !seen.insert(a.literal.as_str()) {
+            f.err(format!(
+                "{t} allowed literal {:?} is listed twice",
+                a.literal
+            ));
+        }
+        if b.banned_token(&a.literal).is_none() {
+            f.err(format!(
+                "{t} allowed literal {:?} carries no banned token, so it needs no entry",
+                a.literal
+            ));
+        }
+        match ALLOWED_LITERALS_CEILING
+            .iter()
+            .find(|(l, _)| *l == a.literal)
+        {
+            None => f.err(format!(
+                "{t} allowed literal {:?} is not in xtask's ALLOWED_LITERALS_CEILING; the allowlist may only shrink",
+                a.literal
+            )),
+            Some((_, pkgs)) => {
+                for p in a.packages.iter().filter(|p| !pkgs.contains(&p.as_str())) {
+                    f.err(format!(
+                        "{t} allowed literal {:?} is allowed in {p}, which xtask's ALLOWED_LITERALS_CEILING does \
+                         not allow; the allowlist may only shrink",
+                        a.literal
+                    ));
+                }
+            }
+        }
+        if a.packages.is_empty() {
+            f.err(format!(
+                "{t} allowed literal {:?} lists no package",
+                a.literal
+            ));
+        }
+    }
+}
+
+/// SEAM-01 INV-WS-62 rule (a): an edge to an `[attestation-providers]` member, of any kind and from any package, is
+/// refused unless it is the linker's normal edge with `optional = true`. So a dev or build edge, every other package
+/// (a T-layer crate, which the layer table lets depend on anything, included) and a non-optional linker edge are
+/// refused, and members never depend on one another.
+fn check_attestation_edges(ws: &Workspace, layers: &Layers, f: &mut Findings) {
+    let linker = &layers.attestation_boundary.linker;
+    for p in ws.pkgs.values() {
+        for d in p
+            .deps
+            .iter()
+            .filter(|d| layers.attestation_providers.contains_key(&d.name))
+        {
+            // SEAM-01 INV-WS-62: only the linker links an attestation provider, optionally (SEAM-16 INV-EXT-82)
+            if p.name != *linker {
+                f.err(format!(
+                    "INV-WS-62: (a) {} -> {} ({:?} edge): only the linker {linker} may depend on an attestation \
+                     provider (SEAM-16 INV-EXT-82, §3.19.6)",
+                    p.name, d.name, d.kind
+                ));
+            } else if d.kind != DepKind::Normal {
+                f.err(format!(
+                    "INV-WS-62: (a) {} -> {} is a {:?} edge; the linker's provider edge is a normal edge with \
+                     optional = true",
+                    p.name, d.name, d.kind
+                ));
+            } else if !d.optional {
+                f.err(format!(
+                    "INV-WS-62: (a) {} -> {} is not optional; the linker's provider edge is a normal edge with \
+                     optional = true, so an unselected format is physically absent (SEAM-16 §3.19.6 item 5)",
+                    p.name, d.name
+                ));
+            }
+        }
+    }
+}
+
+/// SEAM-01 INV-WS-62 rule (b): no in-scope package declares a feature whose name carries a banned token, except the
+/// linker's `provider-attest-<x>` for a member `nv-stx-attest-<x>` whose closure enables `dep:nv-stx-attest-<x>`. And no
+/// member's `default` feature set enables `verify`, its verifier half (SEAM-16 §3.19.6 item 2; plan-check M7).
+fn check_attestation_features(
+    ws: &Workspace,
+    layers: &Layers,
+    scope: &BTreeSet<String>,
+    f: &mut Findings,
+) {
+    let b = &layers.attestation_boundary;
+    for p in ws.pkgs.values() {
+        if scope.contains(&p.name) {
+            for name in p.features.keys() {
+                let Some(tok) = b.banned_token(name) else {
+                    continue;
+                };
+                let provider_feature = p.name == b.linker
+                    && layers.attestation_providers.keys().any(|m| {
+                        m.strip_prefix("nv-stx-")
+                            .is_some_and(|x| *name == format!("provider-{x}"))
+                            && feature_closure(p, name).contains(&format!("dep:{m}"))
+                    });
+                // SEAM-01 INV-WS-62: a core feature never names an attestation format
+                if !provider_feature {
+                    f.err(format!(
+                        "INV-WS-62: (b) {}: feature `{name}` carries the banned token `{tok}`; attestation formats \
+                         are features of their providers only (the linker's provider-attest-<x> enabling \
+                         dep:nv-stx-attest-<x> excepted; SEAM-16 INV-EXT-82)",
+                        p.name
+                    ));
+                }
+            }
+        }
+        // SEAM-01 INV-WS-62: the verifier half stays default-off, so a default-feature dependent never links it
+        if layers.attestation_providers.contains_key(&p.name)
+            && p.features.contains_key("default")
+            && feature_closure(p, "default").contains(VERIFY_FEATURE)
+        {
+            f.err(format!(
+                "INV-WS-62: (b) {}: its `default` feature set enables `{VERIFY_FEATURE}`, the verifier half, which \
+                 stays default-off (SEAM-16 §3.19.6 item 2)",
+                p.name
+            ));
+        }
+    }
+}
+
+/// SEAM-01 INV-WS-62 rules (c) and (d) over one in-scope package: `src/`, `tests/`, `examples/`, `benches/`, `build.rs`
+/// (product code, plan-check L7) and every file `include!`/`#[path]` reaches. (c) on every file: no identifier with a
+/// banned token (comments and literals blanked), except the linker's `nv_stx_attest_<x>` crate paths. (d) on product
+/// code only (not a dev target, not a test-only `src/` file, outside `#[cfg(test)]` items): no string literal with a
+/// banned token unless it equals an `allowed-literals` entry of this package exactly. Doc-test code lives in doc
+/// comments and runs only in test binaries, so it stays out, like `tests/`.
+fn scan_attestation_sources(p: &Pkg, layers: &Layers, scan: &mut AttestationScan) {
+    let b = &layers.attestation_boundary;
+    let crate_paths: BTreeSet<String> = if p.name == b.linker {
+        layers
+            .attestation_providers
+            .keys()
+            .map(|m| m.replace('-', "_"))
+            .collect()
+    } else {
+        BTreeSet::new()
+    };
+    // a word (Unicode `\w`, the `unicode-perl` feature); one starting with a digit is a number literal, skipped below
+    let Ok(ident_re) = Regex::new(r"\b\w+") else {
+        scan.findings.err(format!(
+            "INV-WS-62: {}: the identifier pattern did not compile (fail closed)",
+            p.name
+        ));
+        return;
+    };
+    let mut files = Vec::new();
+    for sub in ["src", "examples", "tests", "benches"] {
+        for (path, text) in rust_sources(&p.dir.join(sub)) {
+            let rel = Path::new(&path)
+                .strip_prefix(&p.dir)
+                .map(|r| r.to_string_lossy().into_owned())
+                .unwrap_or_else(|_| path.clone());
+            files.push((rel, text));
+        }
+    }
+    if let Ok(t) = read(&p.dir.join("build.rs")) {
+        files.push(("build.rs".to_owned(), t));
+    }
+    let test_only = test_only_src_files(&files);
+    let product_of = |rel: &str| !is_dev_target(rel) && !test_only.contains(rel);
+    // each walked file's canonical path, with whether it is product code
+    let walked: BTreeMap<std::path::PathBuf, bool> = files
+        .iter()
+        .filter_map(|(rel, _)| {
+            std::fs::canonicalize(p.dir.join(rel))
+                .ok()
+                .map(|c| (c, product_of(rel)))
+        })
+        .collect();
+    let mut out = BTreeSet::new();
+    let mut src = SourceScan {
+        pkg: &p.name,
+        b,
+        crate_paths: &crate_paths,
+        ident_re: &ident_re,
+        tokens: BTreeMap::new(),
+        out: &mut out,
+        scan: &mut *scan,
+    };
+    for (rel, text) in &files {
+        let product = product_of(rel);
+        src.identifiers(rel, text);
+        if product {
+            src.literals(rel, text);
+        }
+        let (reached, _) = follow_includes(&p.dir, &p.dir.join(rel), text, product);
+        for (target, ttext) in &reached {
+            let shown = target
+                .strip_prefix(std::fs::canonicalize(&p.dir).unwrap_or_else(|_| p.dir.clone()))
+                .map(|r| r.to_string_lossy().into_owned())
+                .unwrap_or_else(|_| target.display().to_string());
+            let shown = format!("{shown} (included from {rel})");
+            let own = walked.get(target);
+            if own.is_none() {
+                src.identifiers(&shown, ttext);
+            }
+            // a dev or unwalked file pulled into product code is compiled as product, so it is read as product
+            if product && own != Some(&true) {
+                src.literals(&shown, ttext);
+            }
+        }
+    }
+    let findings: Vec<String> = out.into_iter().collect();
+    for e in findings {
+        scan.findings.err(e);
+    }
+}
+
+/// The per-package state of rules (c) and (d).
+struct SourceScan<'a> {
+    pkg: &'a str,
+    b: &'a AttestationBoundary,
+    crate_paths: &'a BTreeSet<String>,
+    ident_re: &'a Regex,
+    /// identifier → its banned token, if any (identifiers repeat, so each is tokenized once)
+    tokens: BTreeMap<String, Option<String>>,
+    out: &'a mut BTreeSet<String>,
+    scan: &'a mut AttestationScan,
+}
+
+impl SourceScan<'_> {
+    /// Rule (c): the identifiers of one file, one finding per (file, identifier) at its first line.
+    fn identifiers(&mut self, rel: &str, text: &str) {
+        let code = scan_code(text);
+        let mut seen = BTreeSet::new();
+        for m in self.ident_re.find_iter(&code) {
+            let id = m.as_str();
+            if id.chars().next().is_some_and(|c| c.is_numeric()) {
+                continue;
+            }
+            // SEAM-01 INV-WS-62: the linker names its providers' crates, and only their crate paths are exempt
+            if self.crate_paths.contains(id) {
+                *self.scan.linker_paths.entry(id.to_owned()).or_default() += 1;
+                continue;
+            }
+            let b = self.b;
+            let tok = self
+                .tokens
+                .entry(id.to_owned())
+                .or_insert_with(|| b.banned_token(id))
+                .clone();
+            // SEAM-01 INV-WS-62: no core identifier names an attestation format (SEAM-16 INV-EXT-82, CT-EXT-92)
+            if let Some(tok) = tok
+                && seen.insert(id.to_owned())
+            {
+                self.out.insert(format!(
+                    "INV-WS-62: (c) {}: {rel}:{}: identifier `{id}` carries the banned token `{tok}`; hardware \
+                     attestation names stay in the attestation providers (SEAM-16 INV-EXT-82)",
+                    self.pkg,
+                    line_of(&code, m.start())
+                ));
+            }
+        }
+    }
+
+    /// Rule (d): the product string literals of one file (its `#[cfg(test)]` items excluded).
+    fn literals(&mut self, rel: &str, text: &str) {
+        let spans = cfg_test_spans(&scan_code(text));
+        for (at, lit) in string_literals(text) {
+            if spans.iter().any(|&(s, e)| s <= at && at <= e) {
+                continue;
+            }
+            let Some(tok) = self.b.banned_token(&lit) else {
+                continue;
+            };
+            let line = line_of(text, at);
+            // SEAM-01 INV-WS-62: an allowed literal is byte-equal to its entry and used only in its packages (M1)
+            match self.b.allowed_literals.iter().find(|a| a.literal == lit) {
+                Some(a) if a.packages.iter().any(|x| x == self.pkg) => {
+                    self.scan.literals_matched.insert(lit);
+                }
+                Some(a) => {
+                    self.out.insert(format!(
+                        "INV-WS-62: (d) {}: {rel}:{line}: product literal {lit:?} carries the banned token `{tok}`; \
+                         it is an allowed literal only in {:?}",
+                        self.pkg, a.packages
+                    ));
+                }
+                None => {
+                    self.out.insert(format!(
+                        "INV-WS-62: (d) {}: {rel}:{line}: product literal {lit:?} carries the banned token `{tok}` \
+                         and equals no [attestation-boundary] allowed-literals entry (exact match)",
+                        self.pkg
+                    ));
+                }
+            }
+        }
+    }
+}
+
+/// The 1-based line of byte offset `at` in `text`.
+fn line_of(text: &str, at: usize) -> usize {
+    text.as_bytes()
+        .iter()
+        .take(at)
+        .filter(|&&c| c == b'\n')
+        .count()
+        + 1
 }
 
 /// Entry point: loads the workspace and layers.toml, runs the checks, prints the report.
@@ -3663,5 +4382,756 @@ mod tests {
                 "{pkg} {rel}"
             );
         }
+    }
+
+    // ---- CT-WS-63 (SEAM-01 0.51, INV-WS-62; SEAM-16 CT-EXT-92's identifier half) ----
+
+    const TPM: &str = "nv-stx-attest-tpm";
+    const BF3: &str = "nv-stx-attest-bf3";
+
+    /// A synthetic package whose sources are real files in a temporary directory, so rules (c) and (d) read them
+    /// (`test_pkg` has no source directory; plan-check L5).
+    fn src_pkg(name: &str, tag: &str, files: &[(&str, &str)]) -> Pkg {
+        let mut p = test_pkg(name, meta(None), &[]);
+        p.dir = pkg_dir(&format!("ws63-{tag}"), files);
+        p
+    }
+
+    /// The INV-WS-62 scan of a synthetic workspace under the committed tables; the temporary directories are removed.
+    fn scan62(pkgs: Vec<Pkg>) -> AttestationScan {
+        let dirs: Vec<std::path::PathBuf> = pkgs.iter().map(|p| p.dir.clone()).collect();
+        let scan = attestation_scan(&ws(pkgs), &layers());
+        for d in dirs.iter().filter(|d| d.starts_with(std::env::temp_dir())) {
+            let _ = std::fs::remove_dir_all(d);
+        }
+        scan
+    }
+
+    /// `from` with one first-party edge to `to` of the given kind.
+    fn edge(from: &str, to: &str, kind: DepKind, optional: bool) -> Pkg {
+        let mut p = test_pkg(from, meta(None), &[to]);
+        p.deps[0].kind = kind;
+        p.deps[0].optional = optional;
+        p
+    }
+
+    /// CT-WS-63 (INV-WS-62): the one tokenizer of rules (b), (c) and (d). DENY: each banned form yields its banned
+    /// token, through acronym ends, digit runs and case folding. PRESERVE: the near misses (BF3 hardware-class names
+    /// included, since `bf3` is not a banned word) yield none.
+    #[test]
+    fn ct_ws_63_tokenizer_splits_acronyms_digits_and_case() {
+        let b = layers().attestation_boundary;
+        assert_eq!(attestation_tokens("Tpm20QuoteV1"), ["tpm", "quote", "v"]);
+        assert_eq!(attestation_tokens("TPM2B_DIGEST"), ["tpm", "b", "digest"]);
+        assert_eq!(attestation_tokens("SPDMResponse"), ["spdm", "response"]);
+        assert_eq!(attestation_tokens("PCRSelection"), ["pcr", "selection"]);
+        assert_eq!(attestation_tokens("bf3-b3220"), ["bf", "b"]);
+        assert!(attestation_tokens("").is_empty() && attestation_tokens("_-3.").is_empty());
+        for (text, tok) in [
+            ("Tpm20QuoteV1", "tpm"),
+            ("tpm2", "tpm"),
+            ("PcrSelection", "pcr"),
+            ("spdm_request", "spdm"),
+            ("TPM2B_DIGEST", "tpm"),
+            ("TPMQuote", "tpm"),
+            ("SPDMResponse", "spdm"),
+            ("TPMI_ALG_HASH", "tpmi"),
+            ("TPMS_ATTEST", "tpms"),
+            ("Esys_Quote", "esys"),
+            ("tpm2-quote", "tpm"),
+            ("TPM", "tpm"),
+            ("TSSContext", "tss"),
+            ("tss2Esys", "tss"),
+            ("read_pcrs", "pcrs"),
+            ("NitroTPM", "nitro"),
+            ("nitrotpm", "nitrotpm"),
+            ("redfish.v1", "redfish"),
+            ("Tss2_Tcti_Init", "tss"),
+            ("tcti_ctx", "tcti"),
+            ("fapi_get", "fapi"),
+        ] {
+            assert_eq!(b.banned_token(text).as_deref(), Some(tok), "{text}");
+        }
+        for near in [
+            "PcreRegex",
+            "Pcre2",
+            "nitrogen",
+            "Severity",
+            "stpm",
+            "pcrc",
+            "LookupCredential",
+            "filesystem",
+            "Bf3Dpu",
+            "bf3_dpu",
+            "bf3-b3220",
+            "nv-stx-attest-bf3",
+            "provider-attest-bf3",
+        ] {
+            assert_eq!(b.banned_token(near), None, "{near}");
+        }
+    }
+
+    /// CT-WS-63 (INV-WS-62 (d)): the literals rule (d) reads are the compiler's: comments and char literals hold none,
+    /// escapes are decoded, raw strings are read as written, and a raw identifier is not a raw string.
+    #[test]
+    fn ct_ws_63_string_literals_are_read_like_the_compiler() {
+        let src = "// \"tpm\" in a comment\n/* \"spdm\" /* nested \"pcr\" */ */\nlet a = \"plain \\\"q\\\" \\x54\\u{50}M\";\nlet b = r#\"raw \"tpm\" \"#;\nlet c = br\"bytes\";\nlet d = '\"'; let e: &'x u8; let f = \"after\";\nlet g = r#tpm;\nlet h = \"line \\\n    cont\";\nlet i = 'é';\n";
+        let lits: Vec<String> = string_literals(src).into_iter().map(|(_, s)| s).collect();
+        assert_eq!(
+            lits,
+            [
+                "plain \"q\" TPM",
+                "raw \"tpm\" ",
+                "bytes",
+                "after",
+                "line cont"
+            ]
+        );
+        // the offset is the literal's own, so a #[cfg(test)] span computed on the stripped text contains it
+        let at = string_literals("fn a() {}\nconst X: &str = \"x\";\n")[0].0;
+        assert_eq!(at, "fn a() {}\nconst X: &str = ".len());
+    }
+
+    /// CT-WS-63 (INV-WS-62 rule (c)), DENY: an identifier with a banned token in a core package is refused, in `src/`,
+    /// in `tests/`, in `build.rs` and in a non-`.rs` file an `include!` reaches. Each finding names the rule, the
+    /// package, the file and line, and the identifier.
+    #[test]
+    fn ct_ws_63_core_identifiers_with_attestation_names_are_refused() {
+        for (i, (id, src)) in [
+            ("Tpm20QuoteV1", "pub enum F { Tpm20QuoteV1 }\n"),
+            ("tpm2", "use x::tpm2;\n"),
+            ("PcrSelection", "pub struct PcrSelection;\n"),
+            ("spdm_request", "fn spdm_request() {}\n"),
+            ("TPM2B_DIGEST", "const TPM2B_DIGEST: u16 = 0;\n"),
+            ("TPMQuote", "struct TPMQuote;\n"),
+            ("SPDMResponse", "struct SPDMResponse;\n"),
+            ("TPMI_ALG_HASH", "type TPMI_ALG_HASH = u16;\n"),
+            ("Esys_Quote", "fn Esys_Quote() {}\n"),
+            ("TSSContext", "struct TSSContext;\n"),
+            ("tss2Esys", "fn tss2Esys() {}\n"),
+        ]
+        .into_iter()
+        .enumerate()
+        {
+            let p = src_pkg("nv-stx-identity", &format!("c-{i}"), &[("src/lib.rs", src)]);
+            let f = scan62(vec![p]).findings;
+            let want =
+                format!("INV-WS-62: (c) nv-stx-identity: src/lib.rs:1: identifier `{id}` carries");
+            assert!(f.has(&want), "{id}: {f:?}");
+        }
+        let p = src_pkg(
+            "nv-stx-agent",
+            "c-more",
+            &[
+                ("src/lib.rs", "include!(\"gen.in\");\n"),
+                ("src/gen.in", "fn pcr_extend() {}\n"),
+                ("tests/t.rs", "#[test]\nfn tpm_quote_roundtrip() {}\n"),
+                ("build.rs", "fn main() {\n    let spdm = 1;\n}\n"),
+            ],
+        );
+        let f = scan62(vec![p]).findings;
+        for want in [
+            "INV-WS-62: (c) nv-stx-agent: src/gen.in (included from src/lib.rs):1: identifier `pcr_extend`",
+            "INV-WS-62: (c) nv-stx-agent: tests/t.rs:2: identifier `tpm_quote_roundtrip`",
+            "INV-WS-62: (c) nv-stx-agent: build.rs:2: identifier `spdm`",
+        ] {
+            assert!(f.has(want), "{want}: {f:?}");
+        }
+    }
+
+    /// CT-WS-63 (INV-WS-62 rule (d)), DENY: a product literal with a banned token is refused unless it equals an allowed
+    /// entry of its own package: `"tpm2-quote"`, `"TPM"`, an escaped spelling, literals that contain an allowed entry
+    /// without equalling it (`"tpm-vendor-2"` in nv-stx-identity and `"x-provider-attest-tpm"` in nv-stx-verifier,
+    /// where the contained entry is allowed), an allowed literal outside its packages (plan-check M1), a literal in
+    /// `build.rs`, and one in a `tests/` file that product code pulls in with `#[path]`.
+    #[test]
+    fn ct_ws_63_core_product_literals_with_attestation_names_are_refused() {
+        let lib = "pub const A: &str = \"tpm2-quote\";\npub const B: &str = \"TPM\";\npub const C: &str = \"tpm-vendor-2\";\npub const E: &[u8] = b\"\\x54PM-quote\";\n";
+        let identity = src_pkg(
+            "nv-stx-identity",
+            "d-identity",
+            &[
+                ("src/lib.rs", lib),
+                ("build.rs", "fn main() {\n    let _ = \"spdm\";\n}\n"),
+            ],
+        );
+        let verifier = src_pkg(
+            "nv-stx-verifier",
+            "d-verifier",
+            &[(
+                "src/main.rs",
+                "fn main() {\n    let _ = \"x-provider-attest-tpm\";\n}\n",
+            )],
+        );
+        let agent = src_pkg(
+            "nv-stx-agent",
+            "d-agent",
+            &[(
+                "src/lib.rs",
+                "pub const T: &str = \"tpm-vendor\";\n#[cfg(feature = \"provider-attest-tpm\")]\npub fn f() {}\n",
+            )],
+        );
+        let kms = src_pkg(
+            "nv-stx-kms-core",
+            "d-kms",
+            &[
+                (
+                    "src/lib.rs",
+                    "#[path = \"../tests/shared.rs\"]\nmod shared;\n",
+                ),
+                ("tests/shared.rs", "pub const X: &str = \"pcr-bank\";\n"),
+            ],
+        );
+        let f = scan62(vec![identity, verifier, agent, kms]).findings;
+        let none = "and equals no [attestation-boundary] allowed-literals entry (exact match)";
+        for want in [
+            format!("INV-WS-62: (d) nv-stx-identity: src/lib.rs:1: product literal \"tpm2-quote\" carries the banned token `tpm` {none}"),
+            format!("INV-WS-62: (d) nv-stx-identity: src/lib.rs:2: product literal \"TPM\" carries the banned token `tpm` {none}"),
+            format!("INV-WS-62: (d) nv-stx-identity: src/lib.rs:3: product literal \"tpm-vendor-2\" carries the banned token `tpm` {none}"),
+            format!("INV-WS-62: (d) nv-stx-identity: src/lib.rs:4: product literal \"TPM-quote\" carries the banned token `tpm` {none}"),
+            format!("INV-WS-62: (d) nv-stx-identity: build.rs:2: product literal \"spdm\" carries the banned token `spdm` {none}"),
+            format!("INV-WS-62: (d) nv-stx-verifier: src/main.rs:2: product literal \"x-provider-attest-tpm\" carries the banned token `tpm` {none}"),
+            "INV-WS-62: (d) nv-stx-agent: src/lib.rs:1: product literal \"tpm-vendor\" carries the banned token `tpm`; it is an allowed literal only in [\"nv-stx-identity\"]".to_owned(),
+            "INV-WS-62: (d) nv-stx-agent: src/lib.rs:2: product literal \"provider-attest-tpm\" carries the banned token `tpm`; it is an allowed literal only in [\"nv-stx-verifier\"]".to_owned(),
+            format!("INV-WS-62: (d) nv-stx-kms-core: tests/shared.rs (included from src/lib.rs):1: product literal \"pcr-bank\" carries the banned token `pcr` {none}"),
+        ] {
+            assert!(f.has(&want), "{want}: {f:?}");
+        }
+    }
+
+    /// CT-WS-63 (INV-WS-62 rule (b)). DENY: a core feature naming a format (`verify-tpm` on nv-stx-identity,
+    /// `collect-spdm` on nv-stx-agent); the linker's `provider-attest-tpm` that does not enable the dependency, and a
+    /// `provider-attest-*` name for no member; a member whose `default` set enables `verify`, directly or through a
+    /// chain (plan-check M7). PRESERVE: a core `pcre-regex` feature, the real verifier and provider manifests, and the
+    /// features of out-of-scope packages (a tool, a CP provider).
+    #[test]
+    fn ct_ws_63_feature_names_and_the_default_off_verifier_half() {
+        let with = |name: &str, feats: &[(&str, &[&str])]| {
+            let mut p = test_pkg(name, meta(None), &[]);
+            for (k, v) in feats {
+                let vals = v.iter().map(|x| (*x).to_owned()).collect();
+                p.features.insert((*k).to_owned(), vals);
+            }
+            p
+        };
+        let f = scan62(vec![
+            with("nv-stx-identity", &[("verify-tpm", &[])]),
+            with("nv-stx-agent", &[("collect-spdm", &[])]),
+            with(
+                "nv-stx-verifier",
+                &[
+                    ("provider-attest-tpm", &["nv-stx-attest-tpm/verify"]),
+                    ("provider-attest-tpm2", &["dep:nv-stx-attest-tpm"]),
+                ],
+            ),
+        ])
+        .findings;
+        for want in [
+            "INV-WS-62: (b) nv-stx-identity: feature `verify-tpm` carries the banned token `tpm`",
+            "INV-WS-62: (b) nv-stx-agent: feature `collect-spdm` carries the banned token `spdm`",
+            "INV-WS-62: (b) nv-stx-verifier: feature `provider-attest-tpm` carries the banned token `tpm`",
+            "INV-WS-62: (b) nv-stx-verifier: feature `provider-attest-tpm2` carries the banned token `tpm`",
+        ] {
+            assert!(f.has(want), "{want}: {f:?}");
+        }
+        for default in [&["verify"][..], &["full"][..]] {
+            let p = with(
+                TPM,
+                &[("default", default), ("full", &["verify"]), ("verify", &[])],
+            );
+            let f = scan62(vec![p]).findings;
+            assert!(
+                f.has(
+                    "INV-WS-62: (b) nv-stx-attest-tpm: its `default` feature set enables `verify`"
+                ),
+                "{default:?}: {f:?}"
+            );
+        }
+        let verifier = service_from_manifest(
+            "nv-stx-verifier",
+            include_str!("../../../services/nv-stx-verifier/Cargo.toml"),
+        );
+        assert!(
+            verifier.features.contains_key("provider-attest-tpm")
+                && verifier.features.contains_key("provider-attest-bf3"),
+            "harness: the real verifier features are parsed"
+        );
+        let members = [
+            (
+                TPM,
+                include_str!("../../../providers/attest-tpm/Cargo.toml"),
+            ),
+            (
+                BF3,
+                include_str!("../../../providers/attest-bf3/Cargo.toml"),
+            ),
+        ]
+        .map(|(n, m)| service_from_manifest(n, m));
+        assert!(
+            members
+                .iter()
+                .all(|m| m.features.contains_key(VERIFY_FEATURE))
+        );
+        let mut pkgs = vec![
+            verifier,
+            with("nv-stx-format", &[("pcre-regex", &[])]),
+            with("xtask", &[("tpm-sim", &[])]),
+            with("nv-stx-cp-019-tikv-metadata", &[("tpm-seal", &[])]),
+        ];
+        pkgs.extend(members);
+        let f = scan62(pkgs).findings;
+        assert!(f.ok(), "{f:?}");
+    }
+
+    /// CT-WS-63 (INV-WS-62 rule (a)). DENY: a dev edge nv-stx-identity → attest-tpm, nv-stx-agent → attest-bf3 (even
+    /// optional), a non-optional verifier edge, the verifier's build and dev edges, nv-stx-scenarios (layer T, which
+    /// the layer table lets depend on anything) and an lb build edge, and a member → member edge; each finding names
+    /// rule (a) and the edge. Rule (a) is the only rule that refuses the T-layer and build edges, and its finding is
+    /// what the agent and non-optional verifier cases must meet (older rules refuse those two too). PRESERVE: the
+    /// verifier's optional normal edges.
+    #[test]
+    fn ct_ws_63_edges_to_attestation_providers_are_confined() {
+        let l = layers();
+        let only = "only the linker nv-stx-verifier may depend on an attestation provider";
+        for (p, want) in [
+            (
+                edge("nv-stx-identity", TPM, DepKind::Dev, false),
+                format!("INV-WS-62: (a) nv-stx-identity -> nv-stx-attest-tpm (Dev edge): {only}"),
+            ),
+            (
+                edge("nv-stx-agent", BF3, DepKind::Normal, true),
+                format!("INV-WS-62: (a) nv-stx-agent -> nv-stx-attest-bf3 (Normal edge): {only}"),
+            ),
+            (
+                edge("nv-stx-verifier", TPM, DepKind::Normal, false),
+                "INV-WS-62: (a) nv-stx-verifier -> nv-stx-attest-tpm is not optional".to_owned(),
+            ),
+            (
+                edge("nv-stx-verifier", TPM, DepKind::Build, true),
+                "INV-WS-62: (a) nv-stx-verifier -> nv-stx-attest-tpm is a Build edge".to_owned(),
+            ),
+            (
+                edge("nv-stx-verifier", BF3, DepKind::Dev, false),
+                "INV-WS-62: (a) nv-stx-verifier -> nv-stx-attest-bf3 is a Dev edge".to_owned(),
+            ),
+            (
+                edge("nv-stx-scenarios", TPM, DepKind::Normal, false),
+                format!(
+                    "INV-WS-62: (a) nv-stx-scenarios -> nv-stx-attest-tpm (Normal edge): {only}"
+                ),
+            ),
+            (
+                edge("nv-stx-lb", BF3, DepKind::Build, false),
+                format!("INV-WS-62: (a) nv-stx-lb -> nv-stx-attest-bf3 (Build edge): {only}"),
+            ),
+            (
+                edge(TPM, BF3, DepKind::Normal, false),
+                format!(
+                    "INV-WS-62: (a) nv-stx-attest-tpm -> nv-stx-attest-bf3 (Normal edge): {only}"
+                ),
+            ),
+        ] {
+            let f = attestation_scan(&ws(vec![p]), &l).findings;
+            assert!(f.has(&want), "{want}: {f:?}");
+        }
+        // the older rules do not see the T-layer edge or a build edge of an artifact to a provider
+        let t = ws(vec![edge("nv-stx-scenarios", TPM, DepKind::Normal, false)]);
+        let f = only_edges(&t, &l);
+        assert!(f.ok() && check_core_plugin_boundary(&t, &l).ok(), "{f:?}");
+        let build = ws(vec![edge("nv-stx-lb", BF3, DepKind::Build, false)]);
+        assert!(check_core_plugin_boundary(&build, &l).ok() && check_forbidden(&build, &l).ok());
+        // the provider → provider rule already refuses member → member (INV-WS-07)
+        let mm = ws(vec![edge(TPM, BF3, DepKind::Normal, false)]);
+        assert!(
+            only_edges(&mm, &l).has("L5 nv-stx-attest-tpm -> L5 nv-stx-attest-bf3 is not allowed")
+        );
+        // two DENYs are refused by older rules as well, so their INV-WS-62 assertions above are what rule (a) must meet
+        let agent = ws(vec![edge("nv-stx-agent", BF3, DepKind::Normal, true)]);
+        assert!(check(&agent, &l).has(
+            "INV-WS-07: nv-stx-agent -> nv-stx-attest-bf3 is not in its [artifacts] linkage list"
+        ));
+        let strict = ws(vec![edge("nv-stx-verifier", TPM, DepKind::Normal, false)]);
+        assert!(check_core_plugin_boundary(&strict, &l).has(
+            "INV-WS-60: nv-stx-verifier depends on provider nv-stx-attest-tpm unconditionally"
+        ));
+        // PRESERVE: the linker's two optional normal edges
+        let mut v = edge("nv-stx-verifier", TPM, DepKind::Normal, true);
+        v.deps
+            .extend(edge("nv-stx-verifier", BF3, DepKind::Normal, true).deps);
+        let f = attestation_scan(&ws(vec![v]), &l).findings;
+        assert!(f.ok(), "{f:?}");
+    }
+
+    /// CT-WS-63 (INV-WS-62), PRESERVE: a member's own TPM identifiers and literals; core comments and doc comments
+    /// naming TPM, SPDM and PCR; each allowed literal in its own package; `"generic tpm"` inside `#[cfg(test)]`, a
+    /// literal in an out-of-line `#[cfg(test)] mod` file (plan-check M4) and literals in `tests/`; topology's BF3
+    /// vocabulary (`DpuClass::Bf3Dpu`, `"bf3_dpu"`, `"bf3-b3220"`); the verifier's `cfg(feature =
+    /// "provider-attest-tpm")` and `nv_stx_attest_tpm::PROVIDER`; near-miss identifiers; and out-of-scope packages (a
+    /// tool, a CP provider, the testkit) naming TPM. Each PRESERVE is paired: the same source moved into scope, out of
+    /// `#[cfg(test)]` or out of the linker is refused.
+    #[test]
+    fn ct_ws_63_preserve_comments_tests_members_allowed_literals_and_out_of_scope() {
+        let mut member = src_pkg(
+            TPM,
+            "p-member",
+            &[(
+                "src/lib.rs",
+                "pub struct Tpm20QuoteV1;\npub fn tpms_attest() -> &'static str { \"tpm2-quote\" }\n",
+            )],
+        );
+        member.features.insert(VERIFY_FEATURE.into(), vec![]);
+        let identity_lib = "//! The TPM quote format lives in nv-stx-attest-tpm (SPDM in nv-stx-attest-bf3).\n/// Verifies a TPM quote over the PCR selection (NitroTPM too).\npub fn verify() {}\n/* TPMS_ATTEST, Esys_Quote */\npub fn trust_root() -> &'static str { \"tpm-vendor\" }\npub const OWNER: &str = \"nv-stx-attest-tpm\";\npub const BF3: &str = \"nv-stx-attest-bf3\";\n#[cfg(test)]\nmod tests {\n    #[test]\n    fn t() { let _ = \"generic tpm\"; }\n}\n#[cfg(test)]\nmod outofline;\n";
+        let identity = src_pkg(
+            "nv-stx-identity",
+            "p-identity",
+            &[
+                ("src/lib.rs", identity_lib),
+                ("src/outofline.rs", "const X: &str = \"tpm-bundle\";\n"),
+                (
+                    "tests/t.rs",
+                    "const DEV: &str = \"/dev/tpmrm0\";\nconst C: &str = \"[case v-service-generic-tpm]\";\n",
+                ),
+            ],
+        );
+        let kms_core = src_pkg(
+            "nv-stx-kms-core",
+            "p-kms-core",
+            &[(
+                "src/lib.rs",
+                "pub fn id() -> &'static str { \"kms-custody-tpm-bootstrap\" }\n",
+            )],
+        );
+        let kms_proto = src_pkg(
+            "nv-stx-kms-proto",
+            "p-kms-proto",
+            &[(
+                "src/lib.rs",
+                "pub const IDS: &[&str] = &[\"kms-custody-tpm-bootstrap\"];\n",
+            )],
+        );
+        let verifier_main = "#[cfg(feature = \"provider-attest-bf3\")]\nfn link_bluefield() -> u8 { nv_stx_attest_bf3::PROVIDER }\n#[cfg(feature = \"provider-attest-tpm\")]\nfn link_generic() -> u8 { nv_stx_attest_tpm::PROVIDER }\nfn main() {}\n#[cfg(test)]\nmod tests {\n    #[test]\n    fn t() { assert!(cfg!(feature = \"provider-attest-tpm\"), \"format 4 iff the TPM provider is linked\"); }\n}\n";
+        let mut verifier = service_from_manifest(
+            "nv-stx-verifier",
+            include_str!("../../../services/nv-stx-verifier/Cargo.toml"),
+        );
+        verifier.dir = pkg_dir("ws63-p-verifier", &[("src/main.rs", verifier_main)]);
+        let topology = src_pkg(
+            "nv-stx-topology",
+            "p-topology",
+            &[(
+                "src/lib.rs",
+                "pub enum DpuClass { Bf3Dpu }\npub const WIRE: &str = \"bf3_dpu\";\npub const SKU: &str = \"bf3-b3220\";\n",
+            )],
+        );
+        let mut format = src_pkg(
+            "nv-stx-format",
+            "p-format",
+            &[(
+                "src/lib.rs",
+                "pub struct PcreRegex;\npub fn nitrogen() {}\npub enum Severity { Low }\npub fn stpm() {}\npub fn pcrc() {}\n",
+            )],
+        );
+        format.features.insert("pcre-regex".into(), vec![]);
+        let tool_src = "fn tpm_probe() -> &'static str { \"tpm2-quote\" }\n";
+        let outside = [
+            src_pkg("xtask", "p-xtask", &[("src/main.rs", tool_src)]),
+            src_pkg(
+                "nv-stx-plugin",
+                "p-plugin",
+                &[("src/main.rs", "fn spdm_dump() {}\n")],
+            ),
+            src_pkg(
+                "nv-stx-cp-019-tikv-metadata",
+                "p-cp019",
+                &[("src/lib.rs", "pub struct TpmSeal;\n")],
+            ),
+            src_pkg(
+                "nv-stx-testkit",
+                "p-testkit",
+                &[("src/lib.rs", "pub struct PcrBank;\n")],
+            ),
+        ];
+        let mut pkgs = vec![
+            member, identity, kms_core, kms_proto, verifier, topology, format,
+        ];
+        pkgs.extend(outside);
+        let scan = scan62(pkgs);
+        assert!(scan.findings.ok(), "{:?}", scan.findings);
+        // not vacuous: the core was read, every allowed literal matched its own package's site, and both crate paths
+        // were exempted in the linker
+        for p in [
+            "nv-stx-identity",
+            "nv-stx-kms-core",
+            "nv-stx-kms-proto",
+            "nv-stx-verifier",
+            "nv-stx-topology",
+        ] {
+            assert!(scan.scope.contains(p), "{p}");
+        }
+        for p in [
+            TPM,
+            "xtask",
+            "nv-stx-plugin",
+            "nv-stx-cp-019-tikv-metadata",
+            "nv-stx-testkit",
+        ] {
+            assert!(!scan.scope.contains(p), "{p}");
+        }
+        let all: BTreeSet<String> = ALLOWED_LITERALS_CEILING
+            .iter()
+            .map(|(l, _)| (*l).to_owned())
+            .collect();
+        assert_eq!(scan.literals_matched, all);
+        let paths: Vec<&String> = scan.linker_paths.keys().collect();
+        assert_eq!(paths, ["nv_stx_attest_bf3", "nv_stx_attest_tpm"]);
+        // the paired negatives: the tool's source as a core crate, the member's under nv-stx-identity, `"generic tpm"`
+        // outside #[cfg(test)], and the linker's crate path in another package
+        let f = scan62(vec![
+            src_pkg("nv-stx-kernel", "p-neg-kernel", &[("src/lib.rs", tool_src)]),
+            src_pkg(
+                "nv-stx-identity",
+                "p-neg-identity",
+                &[(
+                    "src/lib.rs",
+                    "pub struct Tpm20QuoteV1;\nfn t() { let _ = \"generic tpm\"; }\n",
+                )],
+            ),
+            src_pkg(
+                "nv-stx-agent",
+                "p-neg-agent",
+                &[(
+                    "src/lib.rs",
+                    "fn f() -> u8 { nv_stx_attest_tpm::PROVIDER }\n",
+                )],
+            ),
+        ])
+        .findings;
+        for want in [
+            "INV-WS-62: (c) nv-stx-kernel: src/lib.rs:1: identifier `tpm_probe`",
+            "INV-WS-62: (d) nv-stx-kernel: src/lib.rs:1: product literal \"tpm2-quote\"",
+            "INV-WS-62: (c) nv-stx-identity: src/lib.rs:1: identifier `Tpm20QuoteV1`",
+            "INV-WS-62: (d) nv-stx-identity: src/lib.rs:2: product literal \"generic tpm\"",
+            "INV-WS-62: (c) nv-stx-agent: src/lib.rs:1: identifier `nv_stx_attest_tpm`",
+        ] {
+            assert!(f.has(want), "{want}: {f:?}");
+        }
+    }
+
+    /// CT-WS-63 (INV-WS-62; plan-check M2, M6): the tables. PRESERVE: the committed tables pass. DENY, each one edit to
+    /// `layers.toml` that would widen the check: a banned word, the prefix or a scope layer dropped below xtask's
+    /// floor; an allowed literal added or allowed in another package beyond xtask's ceiling; an entry without a banned
+    /// token; another linker; a member missing from the linker's `[artifacts]` row or outside L5; a word that no token
+    /// can match. And an `nv-stx-attest-*` package that is not a member is refused (it would escape rule (a)).
+    #[test]
+    fn ct_ws_63_tables_floor_ceiling_and_registration() {
+        let text = include_str!("../../../schemas/workspace/layers.toml");
+        let table = |t: &str, w: &Workspace| {
+            let mut f = Findings::default();
+            check_attestation_table(w, &Layers::parse(t).unwrap(), &mut f);
+            f
+        };
+        let none = Workspace::default();
+        let f = table(text, &none);
+        assert!(f.ok(), "{f:?}");
+        let edit = |from: &str, to: &str| {
+            assert!(
+                text.contains(from),
+                "the layers.toml text {from:?} moved; update this test"
+            );
+            text.replacen(from, to, 1)
+        };
+        let t = "INV-WS-62: [attestation-boundary]";
+        for (changed, want) in [
+            (
+                edit("\"tpm\", \"tss\", \"pcr\"", "\"tpm\", \"pcr\""),
+                format!("{t} banned-words lacks \"tss\", which xtask's floor keeps"),
+            ),
+            (
+                edit("banned-prefixes = [\"tpm\"]", "banned-prefixes = []"),
+                format!("{t} banned-prefixes lacks \"tpm\""),
+            ),
+            (
+                edit("\"L1\", \"L2\", \"L2n\"", "\"L1\", \"L2n\""),
+                format!("{t} scope-layers lacks \"L2\""),
+            ),
+            (
+                edit(
+                    "{ literal = \"tpm-vendor\", packages = [\"nv-stx-identity\"]",
+                    "{ literal = \"tpm-vendor\", packages = [\"nv-stx-identity\", \"nv-stx-agent\"]",
+                ),
+                format!("{t} allowed literal \"tpm-vendor\" is allowed in nv-stx-agent, which xtask's ALLOWED_LITERALS_CEILING does not allow"),
+            ),
+            (
+                edit(
+                    "allowed-literals = [\n",
+                    "allowed-literals = [\n  { literal = \"tpm-quote\", packages = [\"nv-stx-identity\"], reason = \"x\" },\n",
+                ),
+                format!("{t} allowed literal \"tpm-quote\" is not in xtask's ALLOWED_LITERALS_CEILING"),
+            ),
+            (
+                edit(
+                    "allowed-literals = [\n",
+                    "allowed-literals = [\n  { literal = \"nv-stx-attest-bf3\", packages = [\"nv-stx-identity\"], reason = \"x\" },\n",
+                ),
+                format!("{t} allowed literal \"nv-stx-attest-bf3\" carries no banned token"),
+            ),
+            (
+                edit("linker          = \"nv-stx-verifier\"", "linker          = \"nv-stx-console\""),
+                format!("{t} linker is \"nv-stx-console\""),
+            ),
+            (
+                edit("\"nv-stx-attest-tpm\", \"nv-stx-attest-bf3\"]   # only under", "\"nv-stx-attest-bf3\"]   # only under"),
+                "INV-WS-62: [attestation-providers] member nv-stx-attest-tpm is not in the linker nv-stx-verifier's [artifacts] row".to_owned(),
+            ),
+            (
+                edit("[attestation-providers]", "[attestation-providers]\n\"nv-stx-identity\" = \"x\""),
+                "INV-WS-62: [attestation-providers] member nv-stx-identity is not an L5 provider".to_owned(),
+            ),
+            (
+                edit("banned-prefixes = [\"tpm\"]", "banned-prefixes = [\"tpm\", \"tpm2\"]"),
+                format!("{t} \"tpm2\" is not a non-empty run of lower-case letters"),
+            ),
+        ] {
+            let f = table(&changed, &none);
+            assert!(f.has(&want), "{want}: {f:?}");
+        }
+        let unregistered = ws(vec![test_pkg(
+            "nv-stx-attest-nitro",
+            meta(Some("static")),
+            &[],
+        )]);
+        assert!(table(text, &unregistered).has(
+            "INV-WS-62: package nv-stx-attest-nitro is named like an attestation provider but is not an [attestation-providers] member"
+        ));
+        // the baked lists are the ones the contract registers (SEAM-01 §3.3 and INV-WS-62)
+        assert_eq!(BANNED_WORDS_FLOOR.len(), 11);
+        assert_eq!(BANNED_PREFIXES_FLOOR, ["tpm"]);
+        assert_eq!(ALLOWED_LITERALS_CEILING.len(), 4);
+        assert_eq!(ATTESTATION_LINKER, "nv-stx-verifier");
+    }
+
+    /// CT-WS-63 (INV-WS-62): an `allowed-literals` entry that matches no product site of its packages is stale and
+    /// refused. PRESERVE: one product site per entry, each in its own package, leaves no finding at all. DENY: the
+    /// verifier's site moved into `#[cfg(test)]`, and the identity sites moved to nv-stx-agent (where they are refused
+    /// too, and do not count for the entry).
+    #[test]
+    fn ct_ws_63_a_stale_allowed_literal_is_refused() {
+        let l = layers();
+        let identity = |tag: &str, pkg: &str| {
+            src_pkg(
+                pkg,
+                tag,
+                &[(
+                    "src/lib.rs",
+                    "pub const A: &str = \"tpm-vendor\";\npub const B: &str = \"nv-stx-attest-tpm\";\n",
+                )],
+            )
+        };
+        let kms = || {
+            src_pkg(
+                "nv-stx-kms-proto",
+                "s-kms",
+                &[(
+                    "src/lib.rs",
+                    "pub const P: &str = \"kms-custody-tpm-bootstrap\";\n",
+                )],
+            )
+        };
+        let verifier =
+            |src: &str| src_pkg("nv-stx-verifier", "s-verifier", &[("src/main.rs", src)]);
+        let run = |pkgs: Vec<Pkg>| {
+            let dirs: Vec<std::path::PathBuf> = pkgs.iter().map(|p| p.dir.clone()).collect();
+            let f = check_attestation_boundary(&ws(pkgs), &l);
+            for d in dirs {
+                let _ = std::fs::remove_dir_all(d);
+            }
+            f
+        };
+        let product = "#[cfg(feature = \"provider-attest-tpm\")]\nfn f() {}\nfn main() {}\n";
+        let f = run(vec![
+            identity("s-identity", "nv-stx-identity"),
+            kms(),
+            verifier(product),
+        ]);
+        assert!(f.ok(), "{f:?}");
+        let in_test = "fn main() {}\n#[cfg(test)]\nmod tests {\n    #[cfg(feature = \"provider-attest-tpm\")]\n    fn f() {}\n}\n";
+        let f = run(vec![
+            identity("s-identity2", "nv-stx-identity"),
+            kms(),
+            verifier(in_test),
+        ]);
+        assert!(
+            f.has("INV-WS-62: [attestation-boundary] allowed literal \"provider-attest-tpm\" matches no product site of [\"nv-stx-verifier\"]"),
+            "{f:?}"
+        );
+        assert_eq!(f.errors.len(), 1, "{f:?}");
+        let f = run(vec![
+            identity("s-agent", "nv-stx-agent"),
+            kms(),
+            verifier(product),
+        ]);
+        for lit in ["tpm-vendor", "nv-stx-attest-tpm"] {
+            assert!(
+                f.has(&format!("INV-WS-62: [attestation-boundary] allowed literal {lit:?} matches no product site")),
+                "{lit}: {f:?}"
+            );
+            assert!(f.has("INV-WS-62: (d) nv-stx-agent: src/lib.rs"), "{f:?}");
+        }
+    }
+
+    /// CT-WS-63 (INV-WS-62; SEAM-16 CT-EXT-92 "The real workspace is green after the move"): the real tree passes, and
+    /// not vacuously. The scope holds the core packages that carry the registered strings, every `allowed-literals`
+    /// entry matched a product site of its own packages (no stale entry), and the linker's crate-path exemption was
+    /// used for both providers. This proves consistency with the scanner only; the independent inventory
+    /// (`tpm_inventory.py`, in the verification manifest) is the second source.
+    #[test]
+    fn ct_ws_63_real_tree_is_green_and_not_vacuous() {
+        let root = crate::root();
+        let w = Workspace::load(&root).expect("workspace loads (harness)");
+        let l = Layers::load(&root).expect("layers.toml loads (harness)");
+        let scan = attestation_scan(&w, &l);
+        assert!(scan.findings.ok(), "{:?}", scan.findings);
+        for p in [
+            "nv-stx-identity",
+            "nv-stx-kms-core",
+            "nv-stx-kms-proto",
+            "nv-stx-verifier",
+            "nv-stx-agent",
+            "nv-stxctl",
+            "nv-stx-kernel",
+            "nv-stx-plugin-sdk",
+            "nv-stx-nvidia",
+        ] {
+            assert!(scan.scope.contains(p), "{p} is out of scope");
+        }
+        for p in [
+            TPM,
+            BF3,
+            "xtask",
+            "nv-stx-testkit",
+            "nv-stx-scenarios",
+            "nv-stx-plugin",
+        ] {
+            assert!(!scan.scope.contains(p), "{p} is in scope");
+        }
+        let listed: BTreeSet<String> = l
+            .attestation_boundary
+            .allowed_literals
+            .iter()
+            .map(|a| a.literal.clone())
+            .collect();
+        assert_eq!(listed.len(), 4, "the committed allowlist");
+        assert_eq!(scan.literals_matched, listed);
+        for c in ["nv_stx_attest_tpm", "nv_stx_attest_bf3"] {
+            assert!(
+                scan.linker_paths.get(c).is_some_and(|&n| n >= 1),
+                "{c}: {:?}",
+                scan.linker_paths
+            );
+        }
+        let members: Vec<&String> = l.attestation_providers.keys().collect();
+        assert_eq!(members, [BF3, TPM]);
+        let f = check_attestation_boundary(&w, &l);
+        assert!(f.ok(), "{f:?}");
     }
 }
