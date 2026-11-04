@@ -34,8 +34,8 @@ fn count_argon2_computation() {
 }
 
 /// How many Argon2id computations [`PasswordPolicy::hash`] and [`PasswordPolicy::verify`] have run on the calling
-/// thread since it started: the computation-site count, an oracle for tests and telemetry that is independent of the
-/// authenticator's own `HashStats` (nv-stx7's review MED-2 of #613).
+/// thread since it started: the computation-site count, a test oracle independent of the authenticator's own
+/// `HashStats` (nv-stx7's review MED-2 of #613). It is per thread, so it is not host telemetry; `HashStats` is.
 ///
 /// It is incremented inside `hash` (a new verifier, a rehash, the authenticator's dummy) and inside `verify` on the
 /// path that runs Argon2id (a match or a mismatch; never for a [`Verified::Malformed`] verifier, which is not

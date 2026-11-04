@@ -235,7 +235,7 @@ fn ct_auz_host_journal_cddl_node_local_role_rule_is_node_local_roles() {
             let alt = alt.trim();
             alt.strip_prefix('"')
                 .and_then(|a| a.strip_suffix('"'))
-                .unwrap_or_else(|| panic!("not one quoted text value: {alt:?}"))
+                .unwrap_or_else(|| panic!("expected one quoted text value, got {alt:?}"))
         })
         .collect();
     // the parse found the whole list, so the comparison below cannot pass vacuously
