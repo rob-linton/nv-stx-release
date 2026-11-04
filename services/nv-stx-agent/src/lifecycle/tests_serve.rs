@@ -1,0 +1,149 @@
+//! WP-D0-04 task 1: the service main's argv (SEAM-19 §3.12 "Agent argv and the preflight's place", 0.29), the
+//! watchdog's liveness probe (a blocked runtime stops the ping, an idle one keeps it) and the one-shot poll behind the
+//! pending-stop check before READY. The process-level halves are in `tests/service_main.rs`.
+#![allow(clippy::unwrap_used, clippy::expect_used, clippy::panic)] // test module; SEAM-01 §3.11
+
+use std::ffi::OsString;
+use std::num::NonZeroUsize;
+use std::path::PathBuf;
+use std::sync::mpsc;
+use std::time::{Duration, Instant};
+
+use nv_stx_runtime::service::{RuntimeSpec, build_runtime};
+
+use super::serve::{Command, ServeArgs, parse_args, poll_once, watchdog_alive};
+
+fn args(a: &[&str]) -> Vec<OsString> {
+    a.iter().map(OsString::from).collect()
+}
+
+fn serve(config: &str) -> ServeArgs {
+    ServeArgs {
+        config: PathBuf::from(config),
+        #[cfg(feature = "bed-probe-root")]
+        probe_root: None,
+        #[cfg(feature = "bed-probe-root")]
+        preset_dir: None,
+    }
+}
+
+/// CT-DEP-28's usage half: `--version` alone, or `--config <path>` once; anything else is a usage error (64).
+#[test]
+fn argv_is_exactly_config_or_version() {
+    assert_eq!(parse_args(args(&["--version"])), Ok(Command::Version));
+    assert_eq!(
+        parse_args(args(&["--config", "/etc/nv-stx/node.toml"])),
+        Ok(Command::Serve(serve("/etc/nv-stx/node.toml")))
+    );
+    for bad in [
+        &[][..],
+        &["--version", "--version"],
+        &["--version", "--config", "/x"],
+        &["--config"],
+        &["--config", ""],
+        &["--config", "/a", "--config", "/b"],
+        &["--config=/a"],
+        &["/a"],
+        &["--help"],
+        &["--config", "/a", "extra"],
+    ] {
+        assert!(parse_args(args(bad)).is_err(), "{bad:?}");
+    }
+    let e = parse_args(args(&["--nope"])).unwrap_err();
+    assert!(e.to_string().starts_with("usage: nv-stx-agent"), "{e}");
+}
+
+/// DENY (default build): the test-only flags do not exist without the sealed feature, so either is a usage error.
+#[cfg(not(feature = "bed-probe-root"))]
+#[test]
+fn the_test_flags_are_usage_errors_without_the_feature() {
+    for flag in ["--probe-root", "--preset-dir"] {
+        assert!(
+            parse_args(args(&["--config", "/a", flag, "/r"])).is_err(),
+            "{flag}"
+        );
+    }
+}
+
+/// PRESERVE (feature `bed-probe-root`): each test-only flag is accepted once, with a non-empty value.
+#[cfg(feature = "bed-probe-root")]
+#[test]
+fn the_test_flags_are_accepted_once_with_the_feature() {
+    assert_eq!(
+        parse_args(args(&[
+            "--probe-root",
+            "/r",
+            "--config",
+            "/a",
+            "--preset-dir",
+            "/s"
+        ])),
+        Ok(Command::Serve(ServeArgs {
+            config: PathBuf::from("/a"),
+            probe_root: Some(PathBuf::from("/r")),
+            preset_dir: Some(PathBuf::from("/s")),
+        }))
+    );
+    for bad in [
+        &["--probe-root", "/r"][..],
+        &["--config", "/a", "--probe-root", "/r", "--probe-root", "/q"],
+        &["--config", "/a", "--preset-dir", ""],
+        &["--config", "/a", "--preset-dir"],
+    ] {
+        assert!(parse_args(args(bad)).is_err(), "{bad:?}");
+    }
+}
+
+/// The liveness probe over a real runtime: false within its bound while every worker is blocked (so the watchdog stops
+/// pinging and systemd restarts the unit), true again once a worker is free.
+#[test]
+fn the_watchdog_liveness_probe_fails_on_a_blocked_runtime_and_passes_on_an_idle_one() {
+    let rt =
+        build_runtime(&RuntimeSpec::new("nvstx-test-wd").with_worker_threads(NonZeroUsize::MIN))
+            .unwrap();
+    let handle = rt.handle().clone();
+    let spawn = move |task: Box<dyn FnOnce() + Send>| {
+        drop(handle.spawn(async move { task() }));
+    };
+    let interval = Duration::from_millis(400);
+    let alive = watchdog_alive(spawn, interval);
+    // PRESERVE: idle runtime
+    assert!(alive(), "an idle runtime answers the probe");
+
+    // DENY: the one worker is stuck in a blocking call
+    let (started_tx, started_rx) = mpsc::channel::<()>();
+    let (release_tx, release_rx) = mpsc::channel::<()>();
+    drop(rt.spawn(async move {
+        started_tx.send(()).unwrap();
+        // deliberately blocks the worker thread (the hang the probe must see)
+        let _ = release_rx.recv_timeout(Duration::from_secs(10));
+    }));
+    started_rx
+        .recv_timeout(Duration::from_secs(5))
+        .expect("harness: the blocking task never started (NO DATA)");
+    let t = Instant::now();
+    assert!(!alive(), "a blocked runtime must not look alive");
+    let took = t.elapsed();
+    assert!(
+        took >= interval / 4 && took < interval,
+        "the probe waits its bound (a quarter of the interval), no longer: {took:?}"
+    );
+    release_tx.send(()).unwrap();
+    // the probe that timed out may still run once the worker frees; a fresh probe answers
+    let deadline = Instant::now() + Duration::from_secs(5);
+    while !alive() {
+        assert!(
+            Instant::now() < deadline,
+            "the freed runtime never answered"
+        );
+    }
+    rt.shutdown_timeout(Duration::from_secs(1));
+}
+
+/// The pending-stop check before READY polls the signal future once: a ready future yields its value, a pending one
+/// yields nothing and is dropped without waiting.
+#[test]
+fn poll_once_takes_a_ready_value_and_never_waits() {
+    assert_eq!(poll_once(std::future::ready(7)), Some(7));
+    assert_eq!(poll_once(std::future::pending::<u8>()), None);
+}
