@@ -3,7 +3,7 @@
 | Field | Value |
 |---|---|
 | Seam ID / slug / code | SEAM-19 / deployment-runtime / DEP |
-| Version | 0.32 (draft for M0 freeze) |
+| Version | 0.28 (draft for M0 freeze) |
 | Status | Draft: [ARCH] items are architecture decisions; [PROPOSED] items need M0 review |
 | Date | 4 November 2026 |
 | Guarding skill | `.claude/skills/nv-stx-seam-deployment-runtime/SKILL.md` |
@@ -3827,20 +3827,3 @@ When this seam changes, the following change together in one commit or pull requ
   - **Unchanged:** no ID, record type, owner cell or frame rule. SEAM-17 0.15 defines the `0x8023` payload bytes,
     and SEAM-20 0.22 makes the same narrowing.
   - **Moving together:** the 0.28 stamps and the guarding skill.
-- 0.32, 4 November 2026 (lane nv-stx, owner; XO order of 4 November 2026; 0.29-0.31 are other lanes' provisional
-  numbers, so this one is provisional and renumbered at merge in merge order):
-  - **Why:** step 5 read every version part with `parse().unwrap_or(u64::MAX)`. A node kernel or glibc fact that was
-    empty or non-numeric in a compared part (`""`, `6.x`, `2.39ubuntu`, or `6.8-rc1` against a `6.9` minimum) passed
-    every `kernel_min` and `glibc_max`, a fail-open target check (INV-DEP-12). The reference verifier raised on the
-    same input. Both were proven red on the new goldens before the fix. The BOM kernel form `6.8.0-1030-bluefield` was
-    not affected, because step 3 allows a two-part `kernel_min` only.
-  - **§3.15:** step 5's row, the new "Version facts" paragraph (release versions, the kernel release suffix, the
-    glibc form, zero-padded comparison, exact OS/BSP/card/DOCA), and the `PlatformFacts` sketch comment.
-  - **Added:** OD-DEP-35 (the `target.bsp` form; default (a), exact match). There is no new INV or CT: the rule
-    enforces INV-DEP-12, and CT-DEP-11's row gains the four goldens and the unit tests.
-  - **Code:** `verify.rs` step 5 (`release_version`, `node_kernel_version`, `node_glibc_version`, `version_le`).
-    `nvx.py` reference v10 has the same parsers, eight platform files with one fact changed each, four goldens and
-    a selftest table.
-  - **Moving together:** the 0.32 stamps (the three crates, the catalogue, nine schema headers, the generated
-    `dep.rs` source hash, `nvx.py`, every `expect.json`), the guarding skill and its checklist. No existing golden
-    changes its verdict, and no error code or ID is renumbered.

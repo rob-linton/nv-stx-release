@@ -154,7 +154,7 @@ skill   = ".claude/skills/nv-stx-seam-telemetry-audit/SKILL.md"
 id      = "SEAM-19"
 slug    = "deployment-runtime"
 code    = "DEP"
-version = "0.32"
+version = "0.28"
 doc     = "PLANS/architecture/seams/SEAM-19-deployment-runtime.md"
 skill   = ".claude/skills/nv-stx-seam-deployment-runtime/SKILL.md"
 
