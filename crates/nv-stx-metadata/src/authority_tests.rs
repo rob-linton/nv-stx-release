@@ -1294,6 +1294,26 @@ fn ct_md_66_open_refusals_and_store_failures_are_never_an_empty_answer() {
         code(&block_on(mem.read_snapshot(&late, None)).err().unwrap()),
         md::MD_DEADLINE
     );
+    // DENY: a scope of any purpose other than ObjectIo opens nothing (from_verified builds only ObjectIo today, so the
+    // scope is forged here, inside the crate, as a deferred purpose would arrive)
+    for p in [
+        ScopePurpose::LbAdapter,
+        ScopePurpose::Catalog,
+        ScopePurpose::Management,
+        ScopePurpose::BackupRead,
+        ScopePurpose::Export,
+        ScopePurpose::Restore,
+        ScopePurpose::GcPlanning,
+        ScopePurpose::MeteringReconcile,
+    ] {
+        let mut other = s.clone();
+        other.purpose = p;
+        assert_eq!(
+            code(&block_on(mem.read_snapshot(&other, None)).err().unwrap()),
+            md::MD_SCOPE_VIOLATION,
+            "{p:?}"
+        );
+    }
     assert_eq!(mem.snapshots.load(Ordering::SeqCst), opened);
     // DENY: `Id(VersionToken)` is refused before any read (§3.7a)
     let mut snap = block_on(mem.read_snapshot(&s, None)).unwrap();

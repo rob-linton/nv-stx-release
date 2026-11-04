@@ -1,6 +1,6 @@
 //! SEAM-03 0.24 §3.7b: CP-019's read-only snapshot of one read, `MetadataAuthority::read_snapshot`.
 //!
-//! - One timestamp: a [`SnapshotSource`] opens one raw snapshot, at the caller's `at` or at one fresh TSO
+//! - One timestamp: a `SnapshotSource` opens one raw snapshot, at the caller's `at` or at one fresh TSO
 //!   (`TikvAuthority`: `client.current_timestamp()` then `client.snapshot(ts, ..)`, the same code its LB adapter's
 //!   `PolicyStateStore::snapshot` runs, so the two read paths share one mechanism; open PR #587's `ResolveRead` reads
 //!   through that port too).
@@ -12,8 +12,30 @@
 //!   key, family, schema, R8, R12) and the R9 self-key check before the caller sees a field (INV-MD-05). A missing key
 //!   is `Ok(None)`; a store failure keeps its class (INV-MD-19).
 //!
-//! The scope and `at` checks run before the store is asked (`check_snapshot_open`): `at = Some(0)` is
-//! `MD_SNAPSHOT_TOO_OLD`, an expired deadline `MD_DEADLINE`.
+//! The scope and `at` checks run before the store is asked (`check_snapshot_open`): a non-`ObjectIo` scope is
+//! `MD_SCOPE_VIOLATION`, `at = Some(0)` `MD_SNAPSHOT_TOO_OLD`, an expired deadline `MD_DEADLINE`. A `Some(at)` must be a
+//! timestamp the request already holds and never one derived from client data; that is the caller's obligation, not a
+//! check here (§3.7b), and the store's answer for an `at` below the GC safe point or above the current TSO is qualify
+//! in M0 (`tikv-pd-fit`).
+//!
+//! The raw-key port (`SnapshotSource`) and `open` are crate-private: no crate outside CP-019 gets a raw-key read at
+//! a timestamp of its choosing. The only public way in is `MetadataAuthority::read_snapshot`, and the only public
+//! type is [`ScopedSnapshot`], which has private fields and reads typed keys only. Neither name is reachable from
+//! another crate:
+//!
+//! ```compile_fail,E0603
+//! use nv_stx_cp_019_tikv_metadata::read_snapshot::SnapshotSource;
+//! ```
+//!
+//! ```compile_fail,E0603
+//! use nv_stx_cp_019_tikv_metadata::read_snapshot::open;
+//! ```
+//!
+//! while the public type is (the paired positive):
+//!
+//! ```
+//! use nv_stx_cp_019_tikv_metadata::read_snapshot::ScopedSnapshot;
+//! ```
 
 use core::future::Future;
 use std::time::Instant;
@@ -28,8 +50,8 @@ use crate::authority::decode_record;
 use crate::lb_adapter::PolicySnapshot;
 
 /// Opens raw read-only snapshots at one timestamp: `TikvAuthority` in production, an in-memory store in unit tests.
-// SEAM-03 INV-MD-62: one snapshot is one timestamp; the port has no write, lock or commit
-pub trait SnapshotSource: Send + Sync {
+// SEAM-03 INV-MD-62: one snapshot is one timestamp; the port has no write, lock or commit, and is crate-private
+pub(crate) trait SnapshotSource: Send + Sync {
     type Raw: PolicySnapshot;
     /// A raw snapshot at `at`, or at one fresh store timestamp for `None`, with the timestamp it reads at.
     ///
@@ -51,9 +73,9 @@ pub struct ScopedSnapshot<S> {
 /// Opens a [`ScopedSnapshot`] under `scope` from `src`: the checks first, then exactly one raw snapshot.
 ///
 /// # Errors
-/// `MD_SNAPSHOT_TOO_OLD` for `at = Some(0)` and `MD_DEADLINE` past the scope's deadline, both before `src` is asked;
-/// otherwise `src`'s failure class.
-pub async fn open<Src: SnapshotSource>(
+/// `MD_SCOPE_VIOLATION` for a non-`ObjectIo` scope, `MD_SNAPSHOT_TOO_OLD` for `at = Some(0)` and `MD_DEADLINE` past
+/// the scope's deadline, all before `src` is asked; otherwise `src`'s failure class.
+pub(crate) async fn open<Src: SnapshotSource>(
     src: &Src,
     scope: &MetadataScope,
     at: Option<u64>,

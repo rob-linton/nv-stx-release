@@ -1017,13 +1017,19 @@ pub trait MetadataAuthority: Send + Sync + 'static {
         Self: 'a;
 
     /// Opens a read-only snapshot under `scope` at one timestamp (§3.7b): a fresh one for `at = None` (one TSO), or
-    /// `at = Some(ts)` for a timestamp the store issued earlier (another snapshot's `read_ts`, a transaction's
-    /// `start_ts`), with no TSO taken. Every implementor builds keys with [`snapshot_key`] and decodes every value with
-    /// the §3.5 checks before use.
+    /// `at = Some(ts)` with no TSO taken. Every implementor runs [`check_snapshot_open`] first, builds keys with
+    /// [`snapshot_key`] and decodes every value with the §3.5 checks before use.
+    ///
+    /// **`at` is the caller's obligation** (§3.7b): it must be a timestamp this request already holds (another
+    /// snapshot's `read_ts` or a transaction's `start_ts`, issued within the request's life, or one a §3.14 snapshot
+    /// lease protects), and it is never derived from client-supplied data (a token, a header, a request field). Only
+    /// `0` is refused here; nothing checks `at` against the GC safe point or the current TSO, and the store's answer
+    /// for such an `at` is not established (qualify in M0, `tikv-pd-fit`). A caller that cannot meet the obligation
+    /// passes `None`.
     ///
     /// # Errors
-    /// `MD_SNAPSHOT_TOO_OLD` for `Some(0)`, `MD_DEADLINE` past the scope's deadline (both before the store is asked),
-    /// or the store's failure class; never a snapshot that silently reads at another timestamp.
+    /// `MD_SNAPSHOT_TOO_OLD` for `Some(0)`, `MD_DEADLINE` past the scope's deadline, `MD_SCOPE_VIOLATION` for a
+    /// non-`ObjectIo` scope (all before the store is asked), or the store's failure class.
     fn read_snapshot(
         &self,
         scope: &MetadataScope,
@@ -1104,9 +1110,38 @@ mod sealed {
 ///
 /// A type outside this crate cannot become one:
 ///
-/// ```compile_fail,E0277
-/// use nv_stx_metadata::authority::SnapshotRecord;
+/// A foreign type that is a complete `Record` (this compiles, so the `Record` bound is met)...
+///
+/// ```
+/// use nv_stx_metadata::authority::{MdError, ObjectHeadKey, Record};
+/// use nv_stx_metadata::key::DomainClass;
 /// struct Foreign;
+/// impl Record for Foreign {
+///     const DOMAIN: DomainClass = DomainClass::Namespace;
+///     const FAMILY: u8 = 0x10;
+///     const SCHEMA_ID: u16 = 0x0301;
+///     const SCHEMA_VERSION: u16 = 1;
+///     type Key = ObjectHeadKey;
+///     fn encode_body(&self, _out: &mut Vec<u8>) -> Result<(), MdError> { Ok(()) }
+///     fn decode_body(_body: &[u8], _version: u16) -> Result<Self, MdError> { Ok(Foreign) }
+/// }
+/// ```
+///
+/// ...still cannot become a `SnapshotRecord`: the only unmet bound is the private `Sealed` supertrait.
+///
+/// ```compile_fail,E0277
+/// use nv_stx_metadata::authority::{MdError, ObjectHeadKey, Record, SnapshotRecord};
+/// use nv_stx_metadata::key::DomainClass;
+/// struct Foreign;
+/// impl Record for Foreign {
+///     const DOMAIN: DomainClass = DomainClass::Namespace;
+///     const FAMILY: u8 = 0x10;
+///     const SCHEMA_ID: u16 = 0x0301;
+///     const SCHEMA_VERSION: u16 = 1;
+///     type Key = ObjectHeadKey;
+///     fn encode_body(&self, _out: &mut Vec<u8>) -> Result<(), MdError> { Ok(()) }
+///     fn decode_body(_body: &[u8], _version: u16) -> Result<Self, MdError> { Ok(Foreign) }
+/// }
 /// impl SnapshotRecord for Foreign {}
 /// ```
 pub trait SnapshotRecord: Record + sealed::Sealed {}
@@ -1152,14 +1187,21 @@ pub fn snapshot_key<R: SnapshotRecord>(
 
 /// §3.7b: the checks every [`MetadataAuthority::read_snapshot`] makes before it asks the store for anything.
 ///
+/// It does not, and cannot, check that a `Some(at)` is a timestamp the request holds: that is the caller's obligation
+/// (see [`MetadataAuthority::read_snapshot`]).
+///
 /// # Errors
-/// `MD_SNAPSHOT_TOO_OLD` for `at = Some(0)` (never a timestamp the store issued), `MD_DEADLINE` past the scope's
-/// deadline.
+/// `MD_SCOPE_VIOLATION` for a scope whose purpose is not `ObjectIo`, `MD_SNAPSHOT_TOO_OLD` for `at = Some(0)` (never a
+/// timestamp the store issued), `MD_DEADLINE` past the scope's deadline.
 pub fn check_snapshot_open(
     scope: &MetadataScope,
     at: Option<u64>,
     now: std::time::Instant,
 ) -> Result<(), MdError> {
+    // SEAM-03 INV-MD-62: a read snapshot serves object reads only; the deferred purposes get their own read paths
+    if scope.purpose != ScopePurpose::ObjectIo {
+        return Err(NvStxError::builder(md::MD_SCOPE_VIOLATION).build());
+    }
     if at == Some(0) {
         return Err(NvStxError::builder(md::MD_SNAPSHOT_TOO_OLD).build());
     }
@@ -1220,18 +1262,64 @@ fn version_view(
 /// write committed after `read_ts` is never visible to it, and it has no write, guard, commit or rollback method.
 /// Dropping it ends it. It is not a §3.14 snapshot lease (no protected timestamp), so it serves one short read only.
 ///
+/// The read surface compiles (the paired positive of the six refusals below):
+///
+/// ```
+/// use nv_stx_metadata::authority::{ObjectHeadKey, ObjectSelector, ReadSnapshot};
+/// use nv_stx_metadata::records::publication::ObjectHead;
+/// fn reads<S: ReadSnapshot>(s: &mut S, k: &ObjectHeadKey, sel: &ObjectSelector) {
+///     let _ = s.read_ts();
+///     let _ = s.scope();
+///     let _ = s.get::<ObjectHead>(k);
+///     let _ = s.resolve(sel);
+/// }
+/// ```
+///
+/// No write, delete, guard, commit, rollback or locking read exists, each called as `GuardedTxn` would take it:
+///
 /// ```compile_fail,E0599
-/// use nv_stx_metadata::authority::ReadSnapshot;
-/// fn try_commit<S: ReadSnapshot>(s: S) {
-///     let _ = s.commit();
+/// use nv_stx_metadata::authority::{ObjectHeadKey, ReadSnapshot};
+/// use nv_stx_metadata::records::publication::ObjectHead;
+/// fn put<S: ReadSnapshot>(s: &mut S, k: &ObjectHeadKey, v: &ObjectHead) {
+///     let _ = s.put(k, v);
+/// }
+/// ```
+///
+/// ```compile_fail,E0599
+/// use nv_stx_metadata::authority::{ObjectHeadKey, ReadSnapshot};
+/// use nv_stx_metadata::records::publication::ObjectHead;
+/// fn delete<S: ReadSnapshot>(s: &mut S, k: &ObjectHeadKey) {
+///     let _ = s.delete::<ObjectHead>(k);
+/// }
+/// ```
+///
+/// ```compile_fail,E0599
+/// use nv_stx_metadata::authority::{Guard, ReadSnapshot};
+/// fn guard<S: ReadSnapshot>(s: &mut S, g: Guard) {
+///     let _ = s.guard(g);
 /// }
 /// ```
 ///
 /// ```compile_fail,E0599
 /// use nv_stx_metadata::authority::ReadSnapshot;
-/// fn try_write<S: ReadSnapshot>(s: &mut S) {
-///     let _ = s.put();
-///     let _ = s.guard();
+/// use nv_stx_metadata::records::publication::PublicationMarker;
+/// fn commit<S: ReadSnapshot>(s: S, marker: Option<PublicationMarker>) {
+///     let _ = s.commit(marker);
+/// }
+/// ```
+///
+/// ```compile_fail,E0599
+/// use nv_stx_metadata::authority::ReadSnapshot;
+/// fn rollback<S: ReadSnapshot>(s: S) {
+///     let _ = s.rollback();
+/// }
+/// ```
+///
+/// ```compile_fail,E0599
+/// use nv_stx_metadata::authority::{ObjectHeadKey, ReadSnapshot};
+/// use nv_stx_metadata::records::publication::ObjectHead;
+/// fn get_for_update<S: ReadSnapshot>(s: &mut S, k: &ObjectHeadKey) {
+///     let _ = s.get_for_update::<ObjectHead>(k);
 /// }
 /// ```
 pub trait ReadSnapshot: Send {
