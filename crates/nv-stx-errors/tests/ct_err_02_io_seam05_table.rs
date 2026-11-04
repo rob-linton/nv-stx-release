@@ -167,7 +167,7 @@ fn ct_err_02_io_registry_equals_seam05_table() {
         assert_eq!(e.kind(), *kind, "{name} kind");
         assert_eq!(e.retry(), retry[0], "{name} default retry");
         assert_eq!(e.retry_allowed(), retry.as_slice(), "{name} retry_allowed");
-        // SEAM-05 §6 preamble: every row's effect is its kind's §3.3 default.
+        // The §6 preamble: every row's effect is its kind's §3.3 default.
         assert_eq!(e.effect(), e.kind().default_effect(), "{name} effect");
         registered += 1;
     }
