@@ -977,7 +977,8 @@ struct Handshake {
     reason = "read by WP-D0-16 P5-3d-3's capability holder; asserted by the session tests"
 )]
 impl Ready {
-    /// Storage's `InstanceRef`, from its validated HELLO_ACK (the instance its proof covers).
+    /// Storage's `InstanceRef`, from its validated HELLO_ACK. The proof's transcript covers the instance generation; the
+    /// instance id is what the authenticated peer asserts there, not a value the proof itself binds.
     pub(crate) fn storage_instance(&self) -> InstanceRef {
         self.storage.instance
     }
