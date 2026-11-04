@@ -1320,7 +1320,8 @@ fn is_ident_byte(c: u8) -> bool {
 }
 
 /// `code[open]` is `<`: the top-level comma-separated arguments up to the matching `>` (an `->` is not a closer), and
-/// the offset just after it. `None` when a `;`, `{` or `}` comes first (not a generic argument list).
+/// the offset just after it. `None` when a `;`, `{` or `}` comes first (not a generic argument list). A trailing comma
+/// (`::<\n    Lb,\n    Kind,\n>`, which rustfmt writes when it breaks a long list) adds no empty argument.
 fn angle_args(code: &str, open: usize) -> Option<(Vec<String>, usize)> {
     let b = code.as_bytes();
     let mut depth = 0usize;
@@ -1333,7 +1334,10 @@ fn angle_args(code: &str, open: usize) -> Option<(Vec<String>, usize)> {
             b'>' => {
                 depth = depth.saturating_sub(1);
                 if depth == 0 {
-                    args.push(code.get(start..k)?.trim().to_owned());
+                    let last = code.get(start..k)?.trim().to_owned();
+                    if !(last.is_empty() && !args.is_empty()) {
+                        args.push(last);
+                    }
                     return Some((args, k + 1));
                 }
             }
@@ -2925,6 +2929,20 @@ pub fn kernel_ids_shape_violations(src: &str, layers: &Layers) -> Vec<String> {
              (SEAM-01 0.53, nv-stx7 L1)",
             routes.len()
         ));
+    }
+    // the name `mint` stands once, in its declaration: a re-export (`pub use self::mint as draw;`) or an exported
+    // macro calling it (`#[macro_export] macro_rules! d { … $crate::ids::mint::<$crate::ids::Lb, K>(…) … }`) declares
+    // no function and no second draw, yet hands every caller a fixed issuer under a name the per-package scans do not
+    // read (/check-your-work on #614: both compiled in nv-stx-agent; the macro passed check-layers)
+    if let Ok(re) = Regex::new(r"\bmint\b") {
+        let uses = re.find_iter(&code).filter(|m| product(m.start())).count();
+        if uses != 1 {
+            v.push(format!(
+                "nv-stx-kernel {KERNEL_IDS} names `mint` {uses} time(s) in product code, not once in its declaration: \
+                 a re-export or a macro would hand out the minter under a name the scans do not read (SEAM-01 0.53, \
+                 nv-stx7 L1, /check-your-work)"
+            ));
+        }
     }
     v
 }
@@ -5177,6 +5195,11 @@ mod tests {
             "let r = ::nv_stx_kernel::ids::mint::<nv_stx_kernel::ids::Lb, nv_stx_types::id::ScopedCapabilityKind>(&mut e)?;",
         );
         pass("nv-stx-lb", "let f = ids::mint::<Lb, RequestKind>;");
+        // rustfmt's broken turbofish ends with a trailing comma, which is no third argument (/check-your-work on #614)
+        pass(
+            "nv-stx-lb",
+            "let g = nv_stx_kernel::ids::mint::<\n    nv_stx_kernel::ids::Lb,\n    nv_stx_types::id::InternalGenerationKind,\n>(e)?;",
+        );
         pass("nv-stx-lb", "use nv_stx_kernel::ids::{self, Lb};");
         // a qualified path through the marker is not a rename of it
         pass(
@@ -5197,6 +5220,17 @@ mod tests {
             "nv-stx-lb",
             "let c = ids::mint::<Storage, CommitKind>(&mut e)?;",
             "its marker is Lb",
+        );
+        // the trailing comma opens nothing: the kind is still judged, and a lone issuer is still one argument
+        deny(
+            "nv-stx-lb",
+            "let c = ids::mint::<\n    Lb,\n    CommitKind,\n>(&mut e)?;",
+            "outside its [mint.kernel-kinds]",
+        );
+        deny(
+            "nv-stx-lb",
+            "let c = ids::mint::<Lb,>(&mut e)?;",
+            "without exactly an issuer and a kind",
         );
         deny(
             "nv-stx-lb",
@@ -7031,6 +7065,27 @@ mod tests {
         assert!(
             e.iter().any(|x| x.contains("exactly one, `pub fn mint`")),
             "{e:#?}"
+        );
+        // /check-your-work on #614: a re-export and an exported macro declare no function and no second draw, yet
+        // hand out the minter with a fixed issuer (the macro compiled in nv-stx-agent and passed check-layers)
+        for add in [
+            "pub use self::mint as draw;",
+            "#[macro_export]\nmacro_rules! draw_sk { ($e:expr) => { $crate::ids::mint::<$crate::ids::Lb, ::nv_stx_types::id::ScopedCapabilityKind>($e) }; }",
+        ] {
+            let e = kernel_ids_shape_violations(&format!("{real}\n{add}\n"), &l);
+            assert!(
+                e.iter()
+                    .any(|x| x.contains("names `mint` 2 time(s) in product code")),
+                "{add}: {e:#?}"
+            );
+        }
+        // PRESERVE: `mint` in a comment or a `#[cfg(test)]` item is not product code
+        let tested = format!(
+            "{real}\n// pub use self::mint as draw;\n#[cfg(test)]\nmod more {{ use super::mint as m; }}\n"
+        );
+        assert_eq!(
+            kernel_ids_shape_violations(&tested, &l),
+            Vec::<String>::new()
         );
     }
 

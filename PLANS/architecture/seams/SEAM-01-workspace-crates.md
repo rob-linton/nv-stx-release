@@ -569,8 +569,10 @@ product code (`src/` minus test-only files and `#[cfg(test)]` items) `TypedId::g
 any kind for a generic issuer) for an unnamed caller. A generic issuer named `Storage` (`fn probe<Storage: Issuer, K:
 IssuedBy<Storage>>`) is refused at its declaration, in every kernel file. `src/ids.rs`, which the funnel's other scans
 skip, is held to its shape instead (nv-stx7's L1 on #614): its product code declares exactly one function, `pub fn
-mint`, and reaches `TypedId::generate` exactly once, inside `mint`'s body, so a second public function or a second
-draw there is refused. Each drawing service supplies its own production `IdEntropy`.
+mint`, reaches `TypedId::generate` exactly once, inside `mint`'s body, and names `mint` only in that declaration, so
+a second public function, a second draw, a re-export (`pub use self::mint as draw;`) or an exported macro calling the
+minter with a fixed issuer there is refused (the macro compiled in nv-stx-agent and passed before; /check-your-work
+on #614). Each drawing service supplies its own production `IdEntropy`.
 
 **`TypedId::generate` in every package (0.53, G1-G8)** [PROPOSED]. The kernel enables `nv-stx-types/mint-ids`
 unconditionally, and Cargo unifies it into every crate of a graph that holds the kernel (lb, storage, agent, kms and
@@ -673,7 +675,7 @@ boundary: `TypedId::from_bytes`, `parse_text`, `FromStr` and serde build a value
 local type named after a kind marker with its own `IdKind` impl makes a distinct `TypedId<Local>`. An ID is never
 proof of ownership (SEAM-02 §3.2, INV-DM-03, INV-DM-20): authority checks resolve it under its owner, so a decoded or
 forged-kind ID gains nothing a client-supplied one would not. (f) `src/ids.rs` is exempt from the funnel's own scans
-and the token-paste rule as a whole file; only its shape (one `pub fn mint`, one draw) and the shadowing rule read it.
+and the token-paste rule as a whole file; only its shape (one `pub fn mint`, one draw, the name `mint` once) and the shadowing rule read it.
 (g) The `[mint.kernel-kinds]` rows and the kernel's `issued_by!` sets agree only transitively: each is compared with
 SEAM-02 §3.2 by the same substring reading of the "Issued by" cell (`kernel`, the package name), in unit tests, while
 `check-layers` checks the rows' shape at run time; a cell such as "never nv-stx-lb" would read as a grant (nv-stx7's
