@@ -414,6 +414,18 @@ fn ct_auz_61_a_revoked_key_renders_as_an_unknown_one() {
         unknown.http_override(),
         "one management HTTP status override"
     );
+    // DENY: one per-code S3 override (SEAM-14 §6 0.21: on both codes or on neither; SEAM-20 0.24 §3.20 renders it), so
+    // the S3 `<Code>` and status cannot tell the two apart either
+    assert_eq!(
+        revoked.s3_override(),
+        unknown.s3_override(),
+        "one S3 override (both or neither)"
+    );
+    assert_eq!(
+        unknown.s3_override(),
+        Some(("InvalidAccessKeyId", 403)),
+        "the §6 rendering this table promises"
+    );
     // PRESERVE: the shared template is the unknown key's existing answer, which the cross-namespace refusal already
     // gives (ct_auz_61_cross_namespace_is_unknown_like_nowhere), so that answer does not change
     assert_eq!(
