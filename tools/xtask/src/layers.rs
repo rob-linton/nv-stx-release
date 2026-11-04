@@ -1424,6 +1424,24 @@ fn is_metavar_start(b: &[u8], s: usize) -> bool {
     sb > 0 && b[sb - 1] == b'$'
 }
 
+/// Whether the path segment starting at `s` follows a type rather than a module: `<X as Tr>::S`, `Foo::<K>::S`,
+/// `T::S`, `Self::S` (the segment before `::` ends with `>` or is a capitalised identifier), so `S` names an associated
+/// type, whose value the scans cannot read where the path is used (/check-your-work, 1ed504ac). A module segment
+/// (`pki::RunPki`, `crate::x`) is snake_case.
+fn associated_type_segment(code: &str, s: usize) -> bool {
+    let b = code.as_bytes();
+    let e = skip_ws_back(b, s);
+    if e < 2 || &b[e - 2..e] != b"::" {
+        return false;
+    }
+    let p = skip_ws_back(b, e - 2);
+    if p > 0 && b[p - 1] == b'>' {
+        return true;
+    }
+    ident_before(code, e - 2)
+        .is_some_and(|(id, _)| id.starts_with(|c: char| c.is_ascii_uppercase()))
+}
+
 /// What a macro pasted just before offset `at` (after skipping whitespace back): a metavariable other than `$crate`,
 /// or a repetition ending there; `None` for a literal token.
 fn pasted_before(code: &str, at: usize, reps: &[Repetition]) -> Option<&'static str> {
@@ -1743,6 +1761,70 @@ fn token_paste_sites(code: &str, kinds: &KindNames) -> Vec<(usize, String)> {
             ));
         }
     }
+    // a pasted token in a `use` declaration (`use nv_stx_kernel::$k as zz;`, `use nv_stx_kernel::$k::*;` with
+    // `g!(ids)`): the imported item or its alias comes from the invocation, so a later `zz::mint`, bare `mint` or
+    // `Q::generate` names an item the scans cannot see (/check-your-work, 1ed504ac); `$crate` is a literal path
+    let not_crate = |at: usize| {
+        let n = skip_ws(b, at + 1);
+        !(code.get(n..).is_some_and(|t| t.starts_with("crate"))
+            && !b.get(n + 5).is_some_and(|&c| is_ident_byte(c)))
+    };
+    if let Ok(re) = Regex::new(r"\buse\b[^;]*;") {
+        for u in re.find_iter(code) {
+            if let Some(k) = u
+                .as_str()
+                .match_indices('$')
+                .map(|(k, _)| u.start() + k)
+                .find(|&k| not_crate(k))
+            {
+                out.push((
+                    k,
+                    "pastes a macro token into a `use` declaration: the imported item or its alias comes from the \
+                     invocation, so a call through it names an item the scans cannot see"
+                        .to_owned(),
+                ));
+            }
+        }
+    }
+    // a free type alias (outside an `impl` or `trait` block) of a pasted type (`type Q<K> = $t<K>;`) or of a qualified
+    // path (`type Z = <X as Tr>::Key;`): `Q::generate`, `Z::generate` would name TypedId unseen (/check-your-work,
+    // 1ed504ac). An associated type (`type Key = $key;` in an impl, nv-stx-metadata) is judged where it is used
+    // ([`associated_type_segment`])
+    if let (Ok(blk), Ok(alias)) = (
+        // an item `impl`/`trait` (not `-> impl Trait`), at a line start or after `;`, `{`, `}` or `]`
+        Regex::new(
+            r"(?m)(?:^|[;{}\]])\s*(?:pub(?:\([^)]*\))?\s+)?(?:unsafe\s+)?(?:impl|trait)\b[^{;]*\{",
+        ),
+        Regex::new(r"\btype\s+[A-Za-z_][A-Za-z0-9_]*\s*(?:<[^>]*>)?\s*=\s*([^;]*);"),
+    ) {
+        let blocks: Vec<(usize, usize)> = blk
+            .find_iter(code)
+            .map(|m| brace_span(b, m.end() - 1))
+            .collect();
+        for c in alias.captures_iter(code) {
+            let (Some(all), Some(rhs)) = (c.get(0), c.get(1)) else {
+                continue;
+            };
+            if blocks
+                .iter()
+                .any(|&(o, e)| o < all.start() && all.start() < e)
+            {
+                continue;
+            }
+            let pasted = rhs
+                .as_str()
+                .match_indices('$')
+                .any(|(k, _)| not_crate(rhs.start() + k));
+            if pasted || rhs.as_str().trim_start().starts_with('<') {
+                out.push((
+                    all.start(),
+                    "a free type alias of a pasted type or a qualified path (`type Q<K> = $t<K>;`, `type Z = <X as \
+                     Tr>::Key;`): a call through it names a type the scans cannot see"
+                        .to_owned(),
+                ));
+            }
+        }
+    }
     out
 }
 
@@ -1867,7 +1949,25 @@ fn generate_routes(code: &str, kinds: &KindNames) -> Vec<(usize, GenRoute)> {
                         Some((id, s)) if id != "crate" && is_metavar_start(b, s) => {
                             refuse("a macro metavariable $t::<…>::generate")
                         }
-                        // another type's turbofish naming a registry type is not a route to TypedId's function
+                        // another name's turbofish with TypedId, a registry alias or a kind marker among its
+                        // arguments: the base can be an alias of TypedId bound where the scan cannot read it
+                        // (`type Q<K> = $t<K>;` with `ta!(TypedId)`), so it is refused (/check-your-work, 1ed504ac)
+                        _ if angle_args(code, lt)
+                            .map(|(a, _)| a)
+                            .unwrap_or_default()
+                            .iter()
+                            .any(|a| {
+                                word_re
+                                    .find_iter(a)
+                                    .any(|x| kinds.reaches_generate(x.as_str()))
+                            }) =>
+                        {
+                            refuse(
+                                "a turbofish naming TypedId or a DM kind on another name (`Q::<CommitKind>::generate`, \
+                                 an alias of TypedId the scan cannot see)",
+                            )
+                        }
+                        // another type's turbofish naming no DM name is not a route to TypedId's function
                         _ => continue,
                     }
                 } else if ident_before(code, before).is_some_and(|(id, _)| id == "TypedId") {
@@ -1915,6 +2015,14 @@ fn generate_routes(code: &str, kinds: &KindNames) -> Vec<(usize, GenRoute)> {
                 } else if id_re.is_match(last) {
                     GenRoute::Refused(format!(
                         "{last}::generate, and {last} is not in the DM registry (schemas/records/dm/id-kinds.v1.json)"
+                    ))
+                } else if associated_type_segment(code, s) {
+                    // `<X as Tr>::Key::generate`, `T::Key::generate`, `Self::Key::generate`: an associated type, whose
+                    // value (`type Key = $key;` with `k!(CommitId)`, or a bound `T: Tr<Key = TypedId<…>>`) the scan
+                    // cannot read at the call (/check-your-work, 1ed504ac)
+                    GenRoute::Refused(format!(
+                        "an associated type {last}::generate (`<X as Tr>::{last}`, `T::{last}`): its value can be \
+                         TypedId or a registry type the scan cannot see"
                     ))
                 } else {
                     continue;
@@ -2099,6 +2207,18 @@ fn ids_mint_sites(
     markers.insert("Storage".to_owned());
     // `use` statements: no import of `mint`, no glob of `ids`, no rename of `ids`
     let mut use_spans = Vec::new();
+    // `ids::{*}`, `ids::{self, *}`, `ids::{Lb::{self}, *}`: a glob inside the group opened after `ids::`
+    // (/check-your-work, 1ed504ac: `use nv_stx_kernel::ids::{*};` then a bare `mint::<Lb, …>` passed)
+    let group_re = Regex::new(r"\bids\s*::\s*\{").ok();
+    let group_glob = |t: &str| {
+        group_re.as_ref().is_some_and(|re| {
+            re.find_iter(t).any(|g| {
+                let open = g.end() - 1;
+                t.get(open..delimited_end(t.as_bytes(), open))
+                    .is_some_and(|grp| grp.contains('*'))
+            })
+        })
+    };
     if let (Ok(re), Ok(ids), Ok(mint), Ok(glob), Ok(self_as)) = (
         Regex::new(r"\buse\b[^;]*;"),
         Regex::new(r"\bids\b"),
@@ -2117,11 +2237,11 @@ fn ids_mint_sites(
                     m.start(),
                     format!("{who} imports nv-stx-kernel::ids::mint; spell every call `ids::mint::<Issuer, Kind>`"),
                 ));
-            } else if glob.is_match(t) {
+            } else if glob.is_match(t) || group_glob(t) {
                 v.push((
                     m.start(),
                     format!(
-                        "{who} glob-imports nv-stx-kernel::ids (`ids::*` brings `mint` into scope)"
+                        "{who} glob-imports nv-stx-kernel::ids (`ids::*` or `ids::{{*}}` brings `mint` into scope)"
                     ),
                 ));
             }
@@ -5299,6 +5419,100 @@ mod tests {
             )
             .is_empty()
         );
+    }
+
+    /// CT-WS-65, /check-your-work on 1ed504ac (SEAM-01 0.53): seven shapes compiled in nv-stx-agent and passed
+    /// `check-layers`, each binding a name to `nv-stx-kernel::ids`, `ids::mint` or `TypedId` where the scans could not
+    /// read it, then calling through it: (a) `use nv_stx_kernel::ids::{*};` and a bare `mint::<Lb, …>`; (b) `use
+    /// nv_stx_kernel::$k::*;` with `g!(ids)`; (c) `use nv_stx_kernel::$k as zz;` with `r!(ids)` and `zz::mint`; (d) `use
+    /// nv_stx_types::id::$k as Q;` with `t!(TypedId)` and `Q::<CommitKind>::generate`; (e) `type Key = $key;` in an
+    /// impl with `k!(CommitId)` and `<X as Tr>::Key::generate`; (f) `type Q2<K> = $t<K>;` with `ta!(TypedId)`; (g) a
+    /// bound `T: Tr2<Key = TypedId<CommitKind>>` and `T::Key::generate`. DENY: each probe as compiled. PRESERVE: the
+    /// real tree's other types' `generate` behind a module path, nv-stx-metadata's `type Key = $key;` impl macro,
+    /// CP-019's associated `type Snapshot = <…>::Snapshot;`, `$crate` in a `use`, and a free alias of a plain type.
+    #[test]
+    fn ct_ws_65_names_bound_out_of_sight_are_refused() {
+        let l = layers();
+        let all = |src: &str| mint_scan("nv-stx-agent", "src/lib.rs", src, false, &l);
+        for (src, needle) in [
+            (
+                "use nv_stx_kernel::ids::{*};\nfn a(e: &mut E) -> R { mint::<Lb, ScopedCapabilityKind>(e) }",
+                "glob-imports nv-stx-kernel::ids",
+            ),
+            (
+                "use nv_stx_kernel::ids::{Lb::{self}, *};",
+                "glob-imports nv-stx-kernel::ids",
+            ),
+            (
+                "macro_rules! g { ($k:ident) => { use nv_stx_kernel::$k::*; }; }\ng!(ids);\n\
+                 fn b(e: &mut E) -> R { mint::<Lb, ScopedCapabilityKind>(e) }",
+                "pastes a macro token into a `use` declaration",
+            ),
+            (
+                "macro_rules! r { ($k:ident) => { use nv_stx_kernel::$k as zz; }; }\nr!(ids);\n\
+                 fn c(e: &mut E) -> R { zz::mint::<zz::Lb, ScopedCapabilityKind>(e) }",
+                "pastes a macro token into a `use` declaration",
+            ),
+            (
+                "macro_rules! t { ($k:ident) => { use nv_stx_types::id::$k as Q; }; }\nt!(TypedId);\n\
+                 fn d(e: &mut E) -> R { Q::<CommitKind>::generate(e) }",
+                "pastes a macro token into a `use` declaration",
+            ),
+            (
+                "macro_rules! t { ($k:ident) => { use nv_stx_types::id::$k as Q; }; }\nt!(TypedId);\n\
+                 fn d(e: &mut E) -> R { Q::<CommitKind>::generate(e) }",
+                "a turbofish naming TypedId or a DM kind on another name",
+            ),
+            (
+                "pub trait Tr { type Key; }\npub struct X;\n\
+                 macro_rules! k { ($key:ty) => { impl Tr for X { type Key = $key; } }; }\nk!(CommitId);\n\
+                 fn e(e: &mut E) -> R { <X as Tr>::Key::generate(e) }",
+                "an associated type Key::generate",
+            ),
+            (
+                "macro_rules! ta { ($t:ident) => { type Q2<K> = $t<K>; }; }\nta!(TypedId);\n\
+                 fn f(e: &mut E) -> R { Q2::<CommitKind>::generate(e) }",
+                "a free type alias of a pasted type",
+            ),
+            (
+                "macro_rules! ta { ($t:ident) => { type Q2<K> = $t<K>; }; }\nta!(TypedId);\n\
+                 fn f(e: &mut E) -> R { Q2::<CommitKind>::generate(e) }",
+                "a turbofish naming TypedId or a DM kind on another name",
+            ),
+            (
+                "pub trait Tr2 { type Key; }\n\
+                 fn g<T: Tr2<Key = TypedId<CommitKind>>>(e: &mut E) -> R { T::Key::generate(e) }",
+                "an associated type Key::generate",
+            ),
+            (
+                "fn h(e: &mut E) -> R { Self::Key::generate(e) }",
+                "an associated type Key::generate",
+            ),
+            (
+                "type Z = <X as Tr>::Key;\nfn z(e: &mut E) -> R { Z::generate(e) }",
+                "a free type alias of a pasted type or a qualified path",
+            ),
+        ] {
+            let e = all(src);
+            assert!(
+                e.iter().any(|x| x.contains(needle)),
+                "no `{needle}` for {src}: {e:#?}"
+            );
+        }
+        for src in [
+            "let k = pki::RunPki::generate(&dir)?; let p = agreement::PrivateKey::generate(&X25519)?;",
+            "let s = capability::CapKeyShare::generate()?;",
+            "macro_rules! publication_record { ($body:ty, $key:ty, $family:expr) => {\n\
+             impl Record for $body { const FAMILY: u8 = $family; type Key = $key; } }; }\n\
+             publication_record!(ObjectHead, ObjectHeadKey, FAMILY_OBJECT_HEAD);",
+            "impl PolicyStateStore for S9Store<'_> {\n    type Snapshot = <TikvAuthority as PolicyStateStore>::Snapshot;\n}",
+            "macro_rules! m { () => { use $crate::fields::Table; }; }",
+            "type MaybeCommit = Option<CommitId>; type Res<T> = Result<T, MdError>;",
+            "use nv_stx_kernel::ids::{self, Agent};\nlet r = ids::mint::<Agent, RequestKind>(&mut e);",
+        ] {
+            let e = all(src);
+            assert!(e.is_empty(), "{src}: {e:#?}");
+        }
     }
 
     /// CT-WS-65 G3 after the rebase onto #577 (SEAM-01 0.53): a `use … as` rename is a route when its source is
