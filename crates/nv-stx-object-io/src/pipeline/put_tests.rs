@@ -585,13 +585,13 @@ impl EncodedStore for RoundTripStore {
             return Err(mismatch());
         }
         // Rule (SEAM-04 §3.17 step 4, 0.12): a whole read is the payload with no blocks. The round trip reads whole
-        // records only (every leaf covers its record); this double keeps no block table, so a range read is a harness
-        // misuse, refused loudly rather than answered without its covering window's CRCs
-        assert!(
-            req.range.is_none(),
-            "harness: RoundTripStore serves whole-record reads only, got {:?}",
-            req.range
-        );
+        // records only (every leaf covers its record); this double keeps no block table, so a range read is refused
+        // with an error rather than answered without its covering window's CRCs. An error, never a panic: a panic in
+        // a read-stage worker leaves the GET stream open (the #624 gate's M-whole-range mutant hung), an error ends
+        // the GET at once
+        if req.range.is_some() {
+            return Err(NvStxError::builder(nv_stx_errors::err::ERR_UNSUPPORTED).build());
+        }
         let range = StoredRange {
             start: 0,
             len: payload.len() as u64,
