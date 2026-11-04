@@ -764,8 +764,11 @@ os.remove(rng)
 res["outside_slice"] = claim("30000-30001")
 res["test_only"] = claim("31992-31992", T1_TEST="0")
 res["ephemeral_test_only"] = claim(None, T1_TEST="0", T1_TEST_EPHEMERAL=os.devnull)
-# the claim directory, for a stand-in euid (the real directory is never touched): a symlink, another user's directory
-# and a directory of ours open to others are refused; the same directory, ours and 0700, is used (paired positive)
+# the claim directory, for a stand-in euid (the real directory is never touched). Each refusal is reached alone:
+# lstat_as_ours makes whatever sits at the path look owned by the stand-in, so a symlink and a plain file are refused by
+# their type checks only (nv-stx3's MED-1: before, the uid check refused them all); another user's directory by the
+# owner check (lstat real); a directory of ours open to group (0770) or to others (0707) by the mode check; the same
+# directory, ours and 0700, is used (paired positive)
 real_geteuid, real_lstat = os.geteuid, os.lstat
 fake = 3999999000 + os.getpid() % 1000
 cd = "/tmp/nvstx-t1-port-claims-%d" % fake
@@ -778,14 +781,21 @@ def lstat_as_ours(p, *a, **k):
     return os.stat_result(f)
 os.geteuid = lambda: fake
 try:
+    os.lstat = lstat_as_ours
     os.symlink(target, cd)
     res["dir_symlink"] = claim("31994-31994")
     os.remove(cd)
+    open(cd, "w").close()
+    res["dir_file"] = claim("31994-31994")
+    os.remove(cd)
     os.mkdir(cd, 0o700)
+    os.lstat = real_lstat
     res["dir_foreign"] = claim("31994-31994")
     os.lstat = lstat_as_ours
     os.chmod(cd, 0o770)
     res["dir_open"] = claim("31994-31994")
+    os.chmod(cd, 0o707)
+    res["dir_open_others"] = claim("31994-31994")
     os.chmod(cd, 0o700)
     res["dir_ours"] = claim("31994-31994")
 finally:
@@ -820,6 +830,9 @@ print(json.dumps(res))
         "ip_local_port_range on this host: {lo}-{hi}; 16 racing claimers held {}",
         r["ports"]
     ));
+    // the host assumption (stricter than claim_port needs, which only needs one candidate left): the whole claim band
+    // and test slice 24000-31999 lie outside the kernel's range, as on the builder and the bed (32768-60999); a host
+    // whose range reaches into it gives no data here, not a product failure
     assert!(
         lo > 31999 || hi < 24000,
         "HARNESS: this host's ephemeral range {lo}-{hi} covers the claim band: {r}"
@@ -878,24 +891,18 @@ print(json.dumps(res))
         ]),
         "{r}"
     );
-    for case in ["dir_symlink", "dir_foreign"] {
+    for (case, why) in [
+        ("dir_symlink", "is a symlink, not a directory"),
+        ("dir_file", "is not a directory (remove it)"),
+        ("dir_foreign", "not to this user"),
+        ("dir_open", "is open to other users (mode 770)"),
+        ("dir_open_others", "is open to other users (mode 707)"),
+    ] {
         assert!(
-            r[case][0] == "refused"
-                && r[case][1]
-                    .as_str()
-                    .unwrap()
-                    .contains("is not a directory of ours"),
-            "{case}: {r}"
+            r[case][0] == "refused" && r[case][1].as_str().unwrap().contains(why),
+            "{case} must be refused by its own check ({why}): {r}"
         );
     }
-    assert!(
-        r["dir_open"][0] == "refused"
-            && r["dir_open"][1]
-                .as_str()
-                .unwrap()
-                .contains("is open to other users (mode 770)"),
-        "{r}"
-    );
     assert_eq!(
         r["dir_ours"],
         json!(["ok", 31994]),
