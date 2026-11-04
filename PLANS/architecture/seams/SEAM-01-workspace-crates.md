@@ -700,8 +700,9 @@ into every crate of a kernel graph and a macro defined anywhere can be invoked f
   readers take ASCII identifiers only and do not follow `r#` (nv-stx7's N2 on 4ccbe9a8), and [`scan_code`] erases
   `r#`, so a raw identifier reads as the keyword it spells (`r#where`, `r#for`); the readers guard the shapes found so
   far and fail closed on an ambiguous header, but the class stays open. For every shape tested, these are limits
-  of the 0.62 readers, not shapes 0.62 newly lets through: the 0.62 regression differential (every CT-WS-65 input and every escape found in
-  review, among them the `r#for`/`r#where` family, `check-layers` on de1639b6 and on the head) lists no shape the base
+  of the 0.62 readers, not shapes 0.62 newly lets through: the 0.62 regression differential (every CT-WS-65 input
+  and every escape found in review, among them the `r#for`/`r#where` family, `check-layers` on the base and on the
+  head: de1639b6, then c28f4e57 after the rebase, with the same result) lists no shape the base
   refuses that 0.62 allows, except one over-refusal of the base that MED-1 fixed. Adding shapes cannot close them as a
   class; a structural seal on `TypedId::generate` (a `&MintToken` parameter, as the kernel-only constructors carry,
   CT-WS-62) would, and it is the SEAM-01 follow-up (0.66, not yet merged).
