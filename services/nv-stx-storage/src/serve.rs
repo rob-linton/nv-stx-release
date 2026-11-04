@@ -11,6 +11,12 @@
 //! D9-1b). In a `bed-file-identity` build its connections go to the nvrpc/1 acceptor ([`crate::acceptor`]), after storage
 //! verified its own bed identity before READY; a production build has no identity source yet, so an accepted connection
 //! is closed at once with no bytes: fail closed, never a fake `HELLO_ACK` (XO D2).
+//!
+//! D9 EXEC E2a: before the runtime is built, [`run`] installs `nv_stx_runtime::Policy::Service`, so a panic inside a
+//! fail-stop scope (an engine's publish, [`crate::engines::fail_stop_opener`]) aborts the process and any other panic
+//! is contained. The role's data readiness (SEAM-19 §3.11 `DataReady`, kept apart from `READY=1`) comes from
+//! [`crate::engines::spawn_readiness_bridge`]; until the supervisor channel exists (WP-M0-08 task 5) it stays in this
+//! process: a log line on each change and the `STATUS=` text, display only.
 
 use std::io;
 use std::os::fd::{AsFd, OwnedFd};
@@ -30,6 +36,7 @@ use rustix::net::{AddressFamily, SocketAddrUnix, SocketFlags, SocketType};
 use crate::config::{
     LocalKind, POOL_SUBTREE, STORAGE_PAYLOAD_KIND, STORAGE_RPC_KIND, StorageConfig,
 };
+use crate::engines;
 
 /// Why the start fails, and the SEAM-19 L553 exit code it maps to.
 #[derive(Debug)]
@@ -343,6 +350,12 @@ fn storage_runtime_dir(cfg: &StorageConfig) -> Result<OwnedFd, StartError> {
 
 /// Runs storage after its configuration is valid: steps 4-9 of plan §9 D1. Returns the exit code.
 pub(crate) fn run(cfg: &StorageConfig) -> u8 {
+    // SEAM-01 OD-WS-07: (§3.12) the service policy, before any thread: a panic inside a fail-stop scope (a publication,
+    // a stage holding registered memory; `crate::engines`) aborts the process, any other panic is contained
+    if let Err(e) = nv_stx_runtime::install_panic_policy(nv_stx_runtime::Policy::Service) {
+        tracing::error!(err.code = "ERR_INTERNAL", error = %e, "panic policy");
+        return 70;
+    }
     let rt = match nv_stx_runtime::service::build_runtime(
         &nv_stx_runtime::service::RuntimeSpec::new("storage"),
     ) {
@@ -464,18 +477,42 @@ async fn start_and_serve(cfg: &StorageConfig) -> Result<(), StartError> {
     }
     // a READY storage that serves nothing must say so (plan §9.1 M9)
     #[cfg(feature = "bed-file-identity")]
-    let _ = notifier.status(if serves_meta {
+    let base = if serves_meta {
         "bed nvrpc/1 acceptor; C2 META served from the bed metadata source (bed only)"
     } else {
         "bed nvrpc/1 acceptor (no method served before D9-1)"
-    });
+    };
     #[cfg(not(feature = "bed-file-identity"))]
-    let _ = notifier.status("local startup only: no nvrpc/1 acceptor in this build (D9-1a)");
+    let base = "local startup only: no nvrpc/1 acceptor in this build (D9-1a)";
+    // SEAM-19 INV-DEP-31: data readiness is its own signal, never READY=1. No engine is hosted before E2b, so a
+    // configured storage reports NotReady{pools_not_open}. It stays in this process (STATUS shows it as text only)
+    // until the supervisor channel exists (WP-M0-08 task 5)
+    let (mut data_ready, _bridge) = engines::spawn_readiness_bridge(
+        engines::RoleFacts {
+            configured_pools: cfg.pools.len(),
+            pools_open: false,
+        },
+        engines::Sources::none(),
+    );
+    let _ = notifier.status(&engines::status_text(base, &data_ready.borrow_and_update()));
     tracing::info!(rpc = %rpc.path.display(), payload = %payload.file.path.display(), "ready (local startup)");
     // step 8
     let mut tick = tokio::time::interval(Duration::from_secs(1));
+    // The bridge holds its sender while this receiver lives, so `changed` errs only if the bridge task died; the arm is
+    // then switched off (a dropped sender makes `changed` ready at once, which would spin this loop)
+    let mut readiness_live = true;
     loop {
         tokio::select! {
+            changed = data_ready.changed(), if readiness_live => match changed {
+                Ok(()) => {
+                    let text = engines::status_text(base, &data_ready.borrow_and_update());
+                    let _ = notifier.status(&text);
+                }
+                Err(_) => {
+                    readiness_live = false;
+                    tracing::error!(err.code = "ERR_INTERNAL", "data readiness bridge ended; STATUS keeps its last text");
+                }
+            },
             ev = signals.next() => match ev {
                 Some(SignalEvent::Stop(sig)) => {
                     tracing::info!(?sig, "stop requested");
