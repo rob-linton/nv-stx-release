@@ -1,0 +1,1614 @@
+//! D36 D9-1 plan §6: both halves of every admission check. The lb's context is minted by the real kernel over the sealed
+//! `AuthenticatedNamespaceAuthority::for_test`, sent as `ContextClaim` bytes, and every token comes from the
+//! independent oracle `tools/fixture-ref/d91_dispatch_admission_ref.py` (storage cannot mint). Every envelope passes
+//! `nv_stx_rpc::exec::validate_envelope` first, as it will in D9-4. Each DENY asserts the status, the registered code
+//! and the refusing check, and the shared PRESERVE runs on the same fixture.
+#![allow(
+    clippy::unwrap_used,
+    clippy::expect_used,
+    clippy::panic,
+    clippy::indexing_slicing,
+    clippy::arithmetic_side_effects
+)]
+
+use super::*;
+
+use std::cell::RefCell;
+use std::collections::HashMap;
+use std::sync::atomic::{AtomicUsize, Ordering};
+use std::time::Duration;
+
+use nv_stx_auth::capability::device_context_digest;
+use nv_stx_kernel::authority::{
+    AuthenticatedNamespaceAuthority, LiveNamespace, OwnedBucket, RequestParts, mint_request_context,
+};
+use nv_stx_rpc::exec::{ExecRequest, validate_envelope};
+use nv_stx_rpc::features::{Feature, FeatureSet};
+use nv_stx_rpc::proto::envelope::Body;
+use nv_stx_types::context::{
+    AccessClass, AdmissionRef, BucketContext, BucketEncryptionSummary, EncryptionSummary,
+    EndpointBinding, ObjectTargetClaim, OperationCode, ResolvedVersionClaim, StorageFormatVersion,
+};
+use nv_stx_types::generation::{
+    AdmissionGeneration, BucketGeneration, CredentialGeneration, EndpointGeneration,
+    InstanceGeneration, NamespaceEpoch, PipelineGeneration, PolicyGeneration, ProfileVersion,
+};
+use nv_stx_types::id::{EndpointId, IdKind, TypedId};
+use nv_stx_types::principal::{
+    AuthorityScope, CredentialRef, PrincipalContext, PrincipalHome, PrincipalKind,
+};
+use nv_stx_types::profile::{NamespaceProfileRef, Selection, TrustClass};
+use nv_stx_types::topology::{ServiceInstanceRef, ServiceRole};
+use nv_stx_types::version::{PublicVersionId, PublicVersionSelector, VersionKind, VersionSeq};
+use prost::Message;
+
+const VECTORS: &str = include_str!("../../tests/vectors/dispatch-admission-v1.txt");
+
+// the oracle's fixture (see its docstring); an ID "n" is 15 zero bytes then n
+const A: u8 = 0x02;
+const B: u8 = 0x03;
+const BUCKET: u8 = 0x14;
+const KEY: &[u8] = b"k";
+const GEN: u8 = 0x30;
+const GEN2: u8 = 0x31;
+const CAP: u8 = 0x63;
+const CAP2: u8 = 0x64;
+const REQUEST: u8 = 0x0B;
+const BUDGET_MS: u32 = 5_000;
+
+fn v(name: &str) -> Vec<u8> {
+    let hex = VECTORS
+        .lines()
+        .find_map(|l| l.strip_prefix(&format!("{name}=")))
+        .unwrap_or_else(|| panic!("no vector {name}"));
+    (0..hex.len())
+        .step_by(2)
+        .map(|i| u8::from_str_radix(&hex[i..i + 2], 16).unwrap())
+        .collect()
+}
+
+fn raw(n: u8) -> [u8; 16] {
+    let mut b = [0u8; 16];
+    b[15] = n;
+    b
+}
+
+fn tid<K: IdKind>(n: u8) -> TypedId<K> {
+    TypedId::from_bytes(raw(n)).unwrap()
+}
+
+fn ns(n: u8) -> NamespaceScope {
+    NamespaceScope {
+        tenant: tid(0x01),
+        namespace: tid(n),
+    }
+}
+
+// ---- the lb side: its kernel mints the context the claim carries ----
+
+fn lb_service() -> LocalService {
+    let issuer = ServiceInstanceRef {
+        node: tid(0x1E),
+        role: ServiceRole::Lb,
+    };
+    LocalService {
+        issuer,
+        admission: AdmissionRef {
+            admission: tid(0x1F),
+            generation: AdmissionGeneration::new(2).unwrap(),
+            service: issuer,
+        },
+    }
+}
+
+fn endpoint() -> EndpointBinding {
+    EndpointBinding {
+        endpoint: tid::<_>(0x0C),
+        generation: EndpointGeneration::new(1).unwrap(),
+    }
+}
+
+fn principal(n: u8) -> PrincipalContext {
+    PrincipalContext {
+        principal: tid(n),
+        kind: PrincipalKind::LocalUser,
+        home: PrincipalHome::Tenant(tid(0x01)),
+        credential: CredentialRef {
+            id: tid(0x07),
+            generation: CredentialGeneration::new(1).unwrap(),
+        },
+        authority: AuthorityScope::Cluster(tid(0x12)),
+    }
+}
+
+fn profile() -> NamespaceProfileRef {
+    NamespaceProfileRef {
+        profile_id: tid(0x09),
+        profile_version: ProfileVersion::new(3).unwrap(),
+        trust_class: TrustClass::TrustedInfrastructure,
+    }
+}
+
+fn bucket_ctx(b: u8) -> BucketContext {
+    BucketContext {
+        bucket: tid(b),
+        bucket_generation: BucketGeneration::new(1).unwrap(),
+        pipeline_generation: PipelineGeneration::new(1).unwrap(),
+        deduplication: Selection::None,
+        compression: Selection::None,
+        encryption: BucketEncryptionSummary {
+            id: tid(0x0E),
+            mode: EncryptionSummary::None,
+            security_domain: tid(0x0F),
+        },
+    }
+}
+
+fn lb_authority(n: u8) -> AuthenticatedNamespaceAuthority {
+    AuthenticatedNamespaceAuthority::for_test(
+        ns(n),
+        Some(endpoint()),
+        principal(0x08),
+        profile(),
+        PolicyGeneration::new(4).unwrap(),
+        StorageFormatVersion(1),
+        NamespaceEpoch::new(1).unwrap(),
+    )
+}
+
+/// The lb's claim for namespace `n`, bucket `b`, key `key`, request `req`, as it crossed the wire.
+fn lb_claim_for(n: u8, b: u8, key: &[u8], req: u8) -> ContextClaim {
+    let parts = RequestParts {
+        request_id: tid(req),
+        target_scope: ns(n),
+        operation: OperationCode(21),
+        access: AccessClass::Read,
+        bucket: Some(OwnedBucket {
+            scope: BucketScope {
+                ns: ns(n),
+                bucket: tid(b),
+            },
+            context: bucket_ctx(b),
+        }),
+        object: Some(ObjectTarget::Unresolved {
+            key: ObjectKey::from_wire_bytes(key).unwrap(),
+            selector: PublicVersionSelector::Current,
+        }),
+        authorized_range: ByteRange::new(0, 1024),
+        writer: None,
+        placement: None,
+        deadline: Deadline::after(Instant::now(), Duration::from_secs(5)),
+    };
+    let ctx = mint_request_context(&lb_authority(n), &lb_service(), parts).unwrap();
+    ContextClaim::from_cbe_slice(&ctx.to_claim().to_cbe_vec()).unwrap()
+}
+
+fn lb_claim(n: u8) -> ContextClaim {
+    lb_claim_for(n, BUCKET, KEY, REQUEST)
+}
+
+// ---- the storage side ----
+
+#[derive(Default)]
+struct MapAuthority {
+    admissions: HashMap<ServiceInstanceRef, AdmissionRef>,
+    namespaces: HashMap<NamespaceScope, LiveNamespace>,
+    endpoints: HashMap<(NamespaceScope, EndpointId), EndpointGeneration>,
+    buckets: HashMap<(NamespaceScope, BucketId), BucketContext>,
+    guards: HashMap<(NamespaceScope, BucketId), [u8; 16]>,
+    fail_guard: bool,
+    reads: AtomicUsize,
+}
+
+impl MapAuthority {
+    fn read(&self) {
+        self.reads.fetch_add(1, Ordering::Relaxed);
+    }
+}
+
+impl LiveAuthority for MapAuthority {
+    fn admission(&self, s: &ServiceInstanceRef) -> Option<AdmissionRef> {
+        self.read();
+        self.admissions.get(s).copied()
+    }
+    fn namespace(&self, s: &NamespaceScope) -> Option<LiveNamespace> {
+        self.read();
+        self.namespaces.get(s).copied()
+    }
+    fn endpoint(&self, s: &NamespaceScope, e: EndpointId) -> Option<EndpointGeneration> {
+        self.read();
+        self.endpoints.get(&(*s, e)).copied()
+    }
+    fn bucket(&self, s: &NamespaceScope, b: BucketId) -> Option<BucketContext> {
+        self.read();
+        self.buckets.get(&(*s, b)).cloned()
+    }
+}
+
+impl ExecAuthority for MapAuthority {
+    fn guard_digest(&self, s: &NamespaceScope, b: BucketId) -> Result<[u8; 16], ReadFailed> {
+        self.read();
+        if self.fail_guard {
+            return Err(ReadFailed);
+        }
+        self.guards.get(&(*s, b)).copied().ok_or(ReadFailed)
+    }
+    fn writer_fence(
+        &self,
+        _: &NamespaceScope,
+        _: BucketId,
+        _: &ObjectKey,
+    ) -> Result<Option<FencingCounter>, ReadFailed> {
+        self.read();
+        Ok(None)
+    }
+}
+
+fn add_bucket(m: &mut MapAuthority, n: u8, b: u8) {
+    m.buckets.insert((ns(n), tid(b)), bucket_ctx(b));
+    m.guards.insert((ns(n), tid(b)), [0x11; 16]);
+}
+
+/// Current authority for namespaces A and B, each owning bucket 14 (same ID, same key "k").
+fn live() -> MapAuthority {
+    let mut m = MapAuthority::default();
+    m.admissions
+        .insert(lb_service().issuer, lb_service().admission);
+    for n in [A, B] {
+        m.namespaces.insert(
+            ns(n),
+            LiveNamespace {
+                profile: profile(),
+                policy_generation: PolicyGeneration::new(4).unwrap(),
+                storage_format: StorageFormatVersion(1),
+                namespace_epoch: NamespaceEpoch::new(1).unwrap(),
+            },
+        );
+        m.endpoints
+            .insert((ns(n), endpoint().endpoint), endpoint().generation);
+        add_bucket(&mut m, n, BUCKET);
+    }
+    m
+}
+
+fn live_with(f: impl FnOnce(&mut MapAuthority)) -> MapAuthority {
+    let mut m = live();
+    f(&mut m);
+    m
+}
+
+fn worker() -> ServiceInstanceRef {
+    ServiceInstanceRef {
+        node: tid(0x05),
+        role: ServiceRole::Storage,
+    }
+}
+
+fn local() -> LocalExec {
+    LocalExec {
+        instance: InstanceRef {
+            id: tid(0x28),
+            generation: InstanceGeneration::new(3).unwrap(),
+        },
+        service: LocalService {
+            issuer: worker(),
+            admission: AdmissionRef {
+                admission: tid(0x0A),
+                generation: AdmissionGeneration::new(2).unwrap(),
+                service: worker(),
+            },
+        },
+        device_context_digest: v("device-context-digest").try_into().unwrap(),
+    }
+}
+
+fn session_key() -> SessionCapKey {
+    SessionCapKey::new(77, [0x5A; 32])
+}
+
+fn negotiated() -> FeatureSet {
+    FeatureSet::default()
+        .with(Feature::CORE_V1)
+        .with(Feature::TRANSPORT_LOCAL_OWNED)
+        .with(Feature::PERMIT_SHA256)
+}
+
+fn scope_wire(n: u8) -> proto::EnvelopeScope {
+    proto::EnvelopeScope {
+        tenant: raw(0x01).to_vec(),
+        namespace: raw(n).to_vec(),
+        profile_id: raw(0x09).to_vec(),
+        profile_version: 3,
+        policy_generation: 4,
+        namespace_epoch: 1,
+        storage_format_version: 1,
+    }
+}
+
+fn ids(attempt: u32) -> proto::RequestIds {
+    proto::RequestIds {
+        request_id: raw(REQUEST).to_vec(),
+        route_attempt: attempt,
+        delegation_depth: 1,
+        commit_id: vec![],
+    }
+}
+
+fn wrap(n: u8, attempt: u32, body: Body, method: u32) -> proto::Envelope {
+    proto::Envelope {
+        service: nv_stx_rpc::exec::service::EXEC,
+        method,
+        required: Some(negotiated().into()),
+        ids: Some(ids(attempt)),
+        scope: Some(scope_wire(n)),
+        budget_ms: BUDGET_MS,
+        trace: vec![0xAA; 32],
+        config_generation: 1,
+        ext: vec![],
+        body: Some(body),
+    }
+}
+
+fn plan(read: bool) -> px::TransportPlan {
+    px::TransportPlan {
+        kind: nv_stx_rpc::exec::TRANSPORT_LOCAL_IPC,
+        protection: nv_stx_rpc::exec::PROTECTION_LOCAL_PROCESS,
+        suite: 0,
+        window_size: 1 << 20,
+        initial_window_credits: 8,
+        class: 0x0401,
+        digest_alg: nv_stx_rpc::exec::DIGEST_SHA256,
+        release_token: if read { vec![0x55; 32] } else { vec![] },
+    }
+}
+
+fn dispatch(claim: &ContextClaim, token: Vec<u8>, grant: u64, put: bool) -> px::Dispatch {
+    let kind = if put {
+        px::target_identity::Kind::Put(px::PutTarget {
+            bucket: raw(BUCKET).to_vec(),
+            key: KEY.to_vec(),
+            declared_len: Some(5),
+        })
+    } else {
+        px::target_identity::Kind::Read(px::ReadTarget {
+            bucket: raw(BUCKET).to_vec(),
+            key: KEY.to_vec(),
+            generation: raw(GEN).to_vec(),
+            range: None,
+        })
+    };
+    px::Dispatch {
+        op: vec![1; 40],
+        context: claim.to_cbe_vec(),
+        capability: token,
+        capability_id: raw(CAP).to_vec(),
+        evidence: Some(px::OriginalRequestEvidence {
+            method: b"GET".to_vec(),
+            host: b"bk.s3.example".to_vec(),
+            raw_path: b"/k".to_vec(),
+            raw_query: vec![],
+            signed_header_names: vec![b"host".to_vec()],
+            signed_header_values: vec![b"bk.s3.example".to_vec()],
+            credential_scope: b"20261104/us-east-1/s3/aws4_request".to_vec(),
+        }),
+        pins: Some(px::PinnedGenerations {
+            bucket_pipeline: 1,
+            provider_profile: 3,
+            policy: 4,
+            binding: 1,
+            placement: 1,
+            topology: 1,
+            configuration: 1,
+            namespace_epoch: 1,
+            lock_policy: None,
+            writer_fence: vec![],
+        }),
+        target: Some(px::TargetIdentity { kind: Some(kind) }),
+        credit: Some(px::CreditRef {
+            kind: Some(px::credit_ref::Kind::GrantId(grant)),
+        }),
+        transport: Some(plan(!put)),
+        route: Some(px::RouteDecisionRecord {
+            attempt: 1,
+            chosen: Some(proto::InstanceRef {
+                instance_id: raw(0x28).to_vec(),
+                generation: 3,
+            }),
+            reason: 1,
+            band_floor_us: 10,
+            band_ceiling_us: 11,
+            candidates_considered: 1,
+            fallback: 0,
+        }),
+    }
+}
+
+/// A GET in namespace `n` with its own claim and token `token`, spending `grant`.
+fn get(n: u8, token: &str, grant: u64) -> proto::Envelope {
+    get_with(n, &lb_claim(n), v(token), grant)
+}
+
+fn get_with(n: u8, claim: &ContextClaim, token: Vec<u8>, grant: u64) -> proto::Envelope {
+    wrap(
+        n,
+        1,
+        Body::Dispatch(dispatch(claim, token, grant, false)),
+        nv_stx_rpc::exec::method::DISPATCH,
+    )
+}
+
+fn dmut(e: &mut proto::Envelope) -> &mut px::Dispatch {
+    match e.body.as_mut() {
+        Some(Body::Dispatch(d)) => d,
+        _ => panic!("a Dispatch envelope"),
+    }
+}
+
+fn target(e: &mut proto::Envelope) -> &mut px::ReadTarget {
+    match dmut(e).target.as_mut().and_then(|t| t.kind.as_mut()) {
+        Some(px::target_identity::Kind::Read(r)) => r,
+        _ => panic!("a Read target"),
+    }
+}
+
+/// Moves the envelope to route attempt `a` (ids and route record together, as validate_dispatch requires).
+fn set_attempt(e: &mut proto::Envelope, a: u32) {
+    e.ids.as_mut().unwrap().route_attempt = a;
+    dmut(e).route.as_mut().unwrap().attempt = a;
+}
+
+struct Fx {
+    s: ExecSession,
+    t0: Instant,
+    credits: Arc<WorkerCredits>,
+    live: Option<Arc<MapAuthority>>,
+}
+
+struct Spec {
+    peer: Vec<u8>,
+    live: Option<MapAuthority>,
+    local: LocalExec,
+    key: SessionCapKey,
+    limits: ExecLimits,
+    credits: Option<Arc<WorkerCredits>>,
+}
+
+fn spec() -> Spec {
+    Spec {
+        peer: vec![A, B],
+        live: Some(live()),
+        local: local(),
+        key: session_key(),
+        limits: ExecLimits::default(),
+        credits: None,
+    }
+}
+
+impl Fx {
+    fn from(sp: Spec) -> Self {
+        let t0 = Instant::now();
+        let credits = sp
+            .credits
+            .unwrap_or_else(|| Arc::new(WorkerCredits::standard()));
+        let live = sp.live.map(Arc::new);
+        let source: AuthoritySource = live.clone().map(|l| l as Arc<dyn ExecAuthority>);
+        let peer = AuthenticatedPeer::for_test(
+            lb_service().issuer,
+            sp.peer.iter().map(|n| ns(*n)).collect(),
+        );
+        let s = ExecSession::new(
+            peer,
+            sp.key,
+            sp.local,
+            source,
+            credits.clone(),
+            t0,
+            sp.limits,
+        );
+        Self {
+            s,
+            t0,
+            credits,
+            live,
+        }
+    }
+
+    fn std() -> Self {
+        Self::from(spec())
+    }
+
+    fn at(&self, ms: u64) -> Instant {
+        self.t0 + Duration::from_millis(ms)
+    }
+
+    fn reserve_class(
+        &mut self,
+        n: u8,
+        attempt: u32,
+        op_class: u32,
+        at: Instant,
+    ) -> Result<px::CreditGrant, Refused> {
+        let env = wrap(
+            n,
+            attempt,
+            Body::ReserveCredits(px::ReserveCredits {
+                op_class,
+                est_bytes: 0,
+                est_cpu_us: 0,
+                namespace: raw(n).to_vec(),
+            }),
+            nv_stx_rpc::exec::method::RESERVE_CREDITS,
+        );
+        let Ok(ExecRequest::ReserveCredits(r)) = validate_envelope(&env, negotiated()) else {
+            panic!("a valid ReserveCredits");
+        };
+        self.s.reserve_credits(&env, r, at)
+    }
+
+    fn reserve(&mut self, n: u8, attempt: u32, at: Instant) -> u64 {
+        self.reserve_class(n, attempt, 1, at).unwrap().grant_id
+    }
+
+    fn admit(&mut self, env: &proto::Envelope, at: Instant) -> Result<Admission, Refused> {
+        let req = validate_envelope(env, negotiated()).expect("structurally valid");
+        let ExecRequest::Dispatch(d, kind) = req else {
+            panic!("a Dispatch");
+        };
+        admit(&mut self.s, env, d, kind, at)
+    }
+
+    fn reads(&self) -> usize {
+        self.live
+            .as_ref()
+            .map_or(0, |l| l.reads.load(Ordering::Relaxed))
+    }
+}
+
+/// The standard GET in namespace A, with a grant reserved at t0.
+fn ready() -> (Fx, proto::Envelope) {
+    let mut fx = Fx::std();
+    let g = fx.reserve(A, 1, fx.t0);
+    (fx, get(A, "token-get-a", g))
+}
+
+#[track_caller]
+fn admitted(r: Result<Admission, Refused>) -> Admitted {
+    match r {
+        Ok(Admission::New(a)) => *a,
+        Ok(Admission::Duplicate(k)) => panic!("duplicate {k:?}"),
+        Err(e) => panic!("refused: {e:?}"),
+    }
+}
+
+#[track_caller]
+fn deny(
+    r: Result<Admission, Refused>,
+    check: AdmitCheck,
+    status: RpcStatus,
+    code: ErrorCode,
+) -> Refused {
+    let e = match r {
+        Err(e) => e,
+        Ok(a) => panic!("admitted: {a:?}"),
+    };
+    assert_eq!(
+        (e.check, e.status, e.error.code()),
+        (check, status, code),
+        "{e:?}"
+    );
+    // a refusal carries no params (SEAM-20 INV-ERR-05, INV-ERR-06)
+    let status = e.to_response().error.unwrap();
+    assert!(status.params.is_empty());
+    e
+}
+
+fn wire(e: &Refused) -> Vec<u8> {
+    e.to_response().encode_to_vec()
+}
+
+#[track_caller]
+fn concealed_at(r: Result<Admission, Refused>, check: AdmitCheck) -> Refused {
+    deny(r, check, RpcStatus::NamespaceMismatch, dm::DM_OWNERSHIP)
+}
+
+// =====================================================================================================================
+// PRESERVE
+// =====================================================================================================================
+
+/// The oracle and the code agree on the holder's device context digest (SEAM-14 §3.15), so the tokens below are bound
+/// to this worker by an independent computation.
+#[test]
+fn the_oracle_device_digest_matches_the_code() {
+    assert_eq!(
+        device_context_digest(&tid(0x05), &tid(0x06), &[7u8; 32]).to_vec(),
+        v("device-context-digest")
+    );
+}
+
+/// PRESERVE (plan §6): a consistent GET is admitted. The minted context is the lb's in every field the claim carries,
+/// with this storage instance as issuer and admission and the deadline from the envelope budget; the grant is
+/// consumed and the dedupe entry recorded.
+#[test]
+fn preserve_a_consistent_get_is_admitted() {
+    let (mut fx, env) = ready();
+    let at = fx.at(1);
+    let a = admitted(fx.admit(&env, at));
+    let lb = lb_claim(A);
+    let ctx = &a.ctx;
+    assert_eq!(*ctx.scope(), lb.scope);
+    assert_eq!(ctx.endpoint(), lb.endpoint.as_ref());
+    assert_eq!(*ctx.profile(), lb.profile);
+    assert_eq!(ctx.policy_generation(), lb.policy_generation);
+    assert_eq!(*ctx.principal(), lb.principal);
+    assert_eq!(ctx.operation(), lb.operation);
+    assert_eq!(ctx.access(), lb.access);
+    assert_eq!(ctx.bucket(), lb.bucket.as_ref());
+    assert_eq!(ctx.object().map(ObjectTargetClaim::of), lb.object.clone());
+    assert_eq!(ctx.authorized_range(), lb.authorized_range.as_ref());
+    assert_eq!(ctx.request_id(), lb.request_id);
+    assert_eq!(ctx.issuer(), worker());
+    assert_eq!(*ctx.admission(), local().service.admission);
+    assert_eq!(
+        ctx.deadline(),
+        Deadline::from_wire(RemainingBudget::from_millis(BUDGET_MS).unwrap(), at)
+    );
+    assert_eq!(a.capability.header().capability_id.as_bytes(), &raw(CAP));
+    assert_eq!(
+        a.dedupe,
+        DedupeKey {
+            request_id: raw(REQUEST),
+            route_attempt: 1
+        }
+    );
+    assert_eq!(fx.s.dedupe_len(), 1);
+    // the grant is consumed: it cannot be redeemed again, though it still holds its slot until it expires
+    let session = fx.s.session.unwrap();
+    let what = GrantFor {
+        scope: ns(A),
+        class: CreditClass::Read,
+        request_id: raw(REQUEST),
+        route_attempt: 1,
+    };
+    assert!(!fx.credits.redeem(session, a.grant, what, at));
+    assert_eq!(fx.credits.live(at), 1);
+}
+
+/// PRESERVE (SEAM-08 §3.9): the same (request, attempt) reserves the same grant again; another attempt gets its own.
+#[test]
+fn preserve_a_repeated_reserve_returns_the_same_grant() {
+    let mut fx = Fx::std();
+    let first = fx.reserve_class(A, 1, 1, fx.t0).unwrap();
+    let again = fx.reserve_class(A, 1, 1, fx.at(5)).unwrap();
+    assert_eq!(first, again);
+    assert_eq!((first.credits, first.ttl_ms), (1, 2_000));
+    let other = fx.reserve(A, 2, fx.at(5));
+    assert_ne!(other, first.grant_id);
+    // DENY: the same (request, attempt) with other terms is never a second grant (another namespace, another class)
+    let e = fx.reserve_class(B, 1, 1, fx.at(6)).unwrap_err();
+    assert_eq!(
+        (e.status, e.error.code()),
+        (RpcStatus::DeclinedOverload, err::ERR_RESERVE_EXHAUSTED)
+    );
+    let e = fx.reserve_class(A, 1, 2, fx.at(6)).unwrap_err();
+    assert_eq!(e.status, RpcStatus::DeclinedOverload);
+}
+
+/// PRESERVE: two namespaces holding the same bucket ID and key, the peer authorized for both: each GET is admitted
+/// under its own scope (D9-1 plan §6, "Two namespaces, same key").
+#[test]
+fn preserve_two_namespaces_with_the_same_key_each_admit_their_own() {
+    let mut fx = Fx::std();
+    let ga = fx.reserve(A, 1, fx.t0);
+    let gb = fx.reserve(B, 2, fx.t0);
+    let a = admitted(fx.admit(&get(A, "token-get-a", ga), fx.at(1)));
+    let mut eb = get(B, "token-get-b", gb);
+    set_attempt(&mut eb, 2);
+    let b = admitted(fx.admit(&eb, fx.at(2)));
+    assert_eq!(*a.ctx.scope(), ns(A));
+    assert_eq!(*b.ctx.scope(), ns(B));
+    assert_eq!(fx.s.dedupe_len(), 2);
+}
+
+/// SEAM-14 INV-AUZ-42: the session's diagnostics show no key material.
+#[test]
+fn debug_shows_no_key() {
+    let fx = Fx::std();
+    let shown = format!("{:?}", fx.s);
+    assert!(
+        !shown.to_lowercase().contains("5a, 5a") && !shown.contains("90, 90"),
+        "{shown}"
+    );
+}
+
+// =====================================================================================================================
+// DENY, one group per check (plan §6 table)
+// =====================================================================================================================
+
+/// Check 0: no authority source refuses first, before the claim is decoded or a grant spent.
+#[test]
+fn deny_0_no_authority_refuses_before_anything() {
+    let mut fx = Fx::from(Spec {
+        live: None,
+        ..spec()
+    });
+    let mut env = get(A, "token-get-a", 1);
+    dmut(&mut env).context = vec![0xFF; 8];
+    deny(
+        fx.admit(&env, fx.at(1)),
+        AdmitCheck::Authority,
+        RpcStatus::AuthorityUnavailable,
+        md::MD_AUTHORITY_UNAVAILABLE,
+    );
+    // a reservation is refused the same way
+    let e = fx.reserve_class(A, 1, 1, fx.t0).unwrap_err();
+    assert_eq!(
+        (e.check, e.status),
+        (AdmitCheck::Authority, RpcStatus::AuthorityUnavailable)
+    );
+}
+
+/// Check 1: a scope outside the peer's namespaces, and a peer authorized for none (the kernel's form of a `Pool`
+/// decision until D9-4), are concealed, before any live read.
+#[test]
+fn deny_1_scope_outside_the_peer() {
+    for peer in [vec![B], vec![]] {
+        let mut fx = Fx::from(Spec { peer, ..spec() });
+        concealed_at(
+            fx.admit(&get(A, "token-get-a", 1), fx.at(1)),
+            AdmitCheck::Namespace,
+        );
+        assert_eq!(fx.reads(), 0, "row 1 runs before any live read");
+    }
+}
+
+/// Put (XO X7): refused with `METHOD_UNSUPPORTED` straight after row 1: no live read, no grant consumed. Row 1 still
+/// comes first.
+#[test]
+fn deny_put_is_method_unsupported_and_spends_nothing() {
+    let mut fx = Fx::std();
+    let g = fx.reserve(A, 1, fx.t0);
+    let reads = fx.reads();
+    let put = wrap(
+        A,
+        1,
+        Body::Dispatch(dispatch(&lb_claim(A), v("token-put-stage-a"), g, true)),
+        nv_stx_rpc::exec::method::DISPATCH,
+    );
+    deny(
+        fx.admit(&put, fx.at(1)),
+        AdmitCheck::Put,
+        RpcStatus::MethodUnsupported,
+        err::ERR_UNSUPPORTED,
+    );
+    assert_eq!(fx.reads(), reads, "a PUT reads no live authority");
+    // the grant is untouched: the GET of the same request spends it
+    admitted(fx.admit(&get(A, "token-get-a", g), fx.at(2)));
+    // row 1 before the PUT refusal
+    let mut fx = Fx::from(Spec {
+        peer: vec![B],
+        ..spec()
+    });
+    concealed_at(fx.admit(&put, fx.at(1)), AdmitCheck::Namespace);
+}
+
+/// Check a (INV-RPC-24): a foreign `route.chosen` with a token held by this worker is caught by row a alone; the same
+/// id at generation + 1 too.
+#[test]
+fn deny_a_route_must_name_this_worker() {
+    let (mut fx, mut env) = ready();
+    dmut(&mut env).route.as_mut().unwrap().chosen = Some(proto::InstanceRef {
+        instance_id: raw(0x27).to_vec(),
+        generation: 3,
+    });
+    deny(
+        fx.admit(&env, fx.at(1)),
+        AdmitCheck::Route,
+        RpcStatus::StaleGeneration,
+        dm::DM_STALE_GENERATION,
+    );
+    let (mut fx, mut env) = ready();
+    dmut(&mut env)
+        .route
+        .as_mut()
+        .unwrap()
+        .chosen
+        .as_mut()
+        .unwrap()
+        .generation = 4;
+    deny(
+        fx.admit(&env, fx.at(1)),
+        AdmitCheck::Route,
+        RpcStatus::StaleGeneration,
+        dm::DM_STALE_GENERATION,
+    );
+}
+
+/// Check c: a stale pinned/envelope epoch is `STALE_GENERATION` at row c; a namespace live authority does not answer
+/// is the concealed answer.
+#[test]
+fn deny_c_epoch_must_be_current() {
+    let mut fx = Fx::from(Spec {
+        live: Some(live_with(|m| {
+            m.namespaces.get_mut(&ns(A)).unwrap().namespace_epoch = NamespaceEpoch::new(2).unwrap();
+        })),
+        ..spec()
+    });
+    let g = fx.reserve(A, 1, fx.t0);
+    deny(
+        fx.admit(&get(A, "token-get-a", g), fx.at(1)),
+        AdmitCheck::Epoch,
+        RpcStatus::StaleGeneration,
+        dm::DM_STALE_GENERATION,
+    );
+    let mut fx = Fx::from(Spec {
+        live: Some(live_with(|m| {
+            m.namespaces.remove(&ns(A));
+        })),
+        ..spec()
+    });
+    let g = fx.reserve(A, 1, fx.t0);
+    concealed_at(
+        fx.admit(&get(A, "token-get-a", g), fx.at(1)),
+        AdmitCheck::Epoch,
+    );
+}
+
+/// Check b0: a truncated claim is `PROTOCOL_VIOLATION` + `DM_MALFORMED_ENCODING`.
+#[test]
+fn deny_b0_truncated_claim() {
+    let (mut fx, mut env) = ready();
+    dmut(&mut env).context.pop();
+    deny(
+        fx.admit(&env, fx.at(1)),
+        AdmitCheck::ClaimDecode,
+        RpcStatus::ProtocolViolation,
+        dm::DM_MALFORMED_ENCODING,
+    );
+}
+
+#[track_caller]
+fn deny_capability(r: Result<Admission, Refused>) -> Refused {
+    deny(
+        r,
+        AdmitCheck::Capability,
+        RpcStatus::CapabilityInvalid,
+        auz::AUZ_CAPABILITY_INVALID,
+    )
+}
+
+fn flip_tag(env: &mut proto::Envelope) {
+    let token = &mut dmut(env).capability;
+    let last = token.len() - 1;
+    token[last] ^= 0x01;
+}
+
+/// Check b, step 2: a flipped tag byte (only the MAC can catch it: every field is intact).
+#[test]
+fn deny_b_flipped_tag_byte() {
+    let (mut fx, mut env) = ready();
+    flip_tag(&mut env);
+    deny_capability(fx.admit(&env, fx.at(1)));
+}
+
+/// Check b, step 2: a token from a session with another `cap_key_id`.
+#[test]
+fn deny_b_another_cap_key_id() {
+    let mut fx = Fx::from(Spec {
+        key: SessionCapKey::new(78, [0x5A; 32]),
+        ..spec()
+    });
+    let g = fx.reserve(A, 1, fx.t0);
+    deny_capability(fx.admit(&get(A, "token-get-a", g), fx.at(1)));
+}
+
+/// Check b, step 2: the same `cap_key_id` under another session key.
+#[test]
+fn deny_b_another_session_key() {
+    let mut fx = Fx::from(Spec {
+        key: SessionCapKey::new(77, [0x5B; 32]),
+        ..spec()
+    });
+    let g = fx.reserve(A, 1, fx.t0);
+    deny_capability(fx.admit(&get(A, "token-get-a", g), fx.at(1)));
+}
+
+thread_local! {
+    /// The events [`Capture`] saw on this thread, as text.
+    static EVENTS: RefCell<Vec<String>> = const { RefCell::new(Vec::new()) };
+}
+
+/// A tracing subscriber that keeps each event as text in the emitting thread's own buffer, to read the security
+/// record. It is the process-wide default ([`captured`]), not a scoped one. Harness: tracing caches each callsite's
+/// interest globally, computed under the default of whichever thread registers the callsite first. With only a scoped
+/// subscriber, a parallel test that first reaches `refused`'s `warn!` with no subscriber caches it as never, even after
+/// `rebuild_interest_cache` (captured on the builder: `LevelFilter::current()` was TRACE before and after `admit`, and
+/// no event arrived). With a global default, every thread registers against this subscriber.
+struct Capture;
+
+/// Runs `f` with [`Capture`] installed as the global default, and returns its result and the events this thread
+/// emitted meanwhile. Each libtest test runs on its own thread, so another test's events never appear here.
+fn captured<R>(f: impl FnOnce() -> R) -> (R, String) {
+    static INSTALLED: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    let installed =
+        *INSTALLED.get_or_init(|| tracing::subscriber::set_global_default(Capture).is_ok());
+    assert!(
+        installed,
+        "harness: another global tracing subscriber is set"
+    );
+    // a callsite a thread registered before the global default existed is recomputed under it
+    tracing::callsite::rebuild_interest_cache();
+    EVENTS.with(|e| e.borrow_mut().clear());
+    let r = f();
+    let events = EVENTS.with(|e| e.borrow_mut().drain(..).collect::<Vec<_>>());
+    (r, events.join("\n"))
+}
+
+impl tracing::Subscriber for Capture {
+    fn enabled(&self, _: &tracing::Metadata<'_>) -> bool {
+        true
+    }
+    fn new_span(&self, _: &tracing::span::Attributes<'_>) -> tracing::span::Id {
+        tracing::span::Id::from_u64(1)
+    }
+    fn record(&self, _: &tracing::span::Id, _: &tracing::span::Record<'_>) {}
+    fn record_follows_from(&self, _: &tracing::span::Id, _: &tracing::span::Id) {}
+    fn event(&self, event: &tracing::Event<'_>) {
+        struct Text(String);
+        impl tracing::field::Visit for Text {
+            fn record_debug(&mut self, f: &tracing::field::Field, v: &dyn core::fmt::Debug) {
+                self.0.push_str(&format!("{}={v:?} ", f.name()));
+            }
+        }
+        let mut t = Text(format!("{} ", event.metadata().level()));
+        event.record(&mut t);
+        EVENTS.with(|e| e.borrow_mut().push(t.0));
+    }
+    fn enter(&self, _: &tracing::span::Id) {}
+    fn exit(&self, _: &tracing::span::Id) {}
+}
+
+/// Check b, step 3a: a token for another device is refused with the security-event marker, and the security record
+/// is logged with the check, status and marker only (no token, key, bucket or object bytes).
+#[test]
+fn deny_b_another_device_is_a_security_event_and_is_logged() {
+    let mut l = local();
+    l.device_context_digest = [0x99; 16];
+    let mut fx = Fx::from(Spec { local: l, ..spec() });
+    let g = fx.reserve(A, 1, fx.t0);
+    let env = get(A, "token-get-a", g);
+    let (r, events) = captured(|| fx.admit(&env, fx.at(1)));
+    let e = deny_capability(r);
+    assert!(e.security_event);
+    assert!(
+        events.contains("WARN")
+            && events.contains("check=Capability")
+            && events.contains("security_event=true")
+            && events.contains("CAPABILITY_INVALID"),
+        "{events}"
+    );
+    let token_hex: String = v("token-get-a")[..16]
+        .iter()
+        .map(|b| format!("{b:02x}"))
+        .collect();
+    assert!(
+        !events.contains(&token_hex) && !events.contains("90, 90"),
+        "{events}"
+    );
+    // PRESERVE: a refusal that is not 3a carries no marker
+    let (mut fx, env) = ready();
+    let mut env = env;
+    target(&mut env).generation = raw(GEN2).to_vec();
+    assert!(!deny_capability(fx.admit(&env, fx.at(1))).security_event);
+}
+
+/// Check b, step 3b: this worker's instance generation moved on (and the route names it): `STALE_GENERATION` +
+/// `AUZ_STALE_GENERATION`.
+#[test]
+fn deny_b_holder_generation_is_current() {
+    let mut l = local();
+    l.instance.generation = InstanceGeneration::new(4).unwrap();
+    let mut fx = Fx::from(Spec { local: l, ..spec() });
+    let g = fx.reserve(A, 1, fx.t0);
+    let mut env = get(A, "token-get-a", g);
+    dmut(&mut env)
+        .route
+        .as_mut()
+        .unwrap()
+        .chosen
+        .as_mut()
+        .unwrap()
+        .generation = 4;
+    deny(
+        fx.admit(&env, fx.at(1)),
+        AdmitCheck::Capability,
+        RpcStatus::StaleGeneration,
+        auz::AUZ_STALE_GENERATION,
+    );
+}
+
+/// Check b, step 4: 1 ns past the token's lifetime from first sight is refused; exactly at it, admitted.
+#[test]
+fn deny_b_one_nanosecond_past_ttl() {
+    let (mut fx, env) = ready();
+    let first = fx.at(1);
+    admitted(fx.admit(&env, first));
+    let ttl = Duration::from_millis(30_000);
+    let at_ttl = first + ttl;
+    let g = fx.reserve(A, 2, at_ttl);
+    let mut e2 = get(A, "token-get-a", g);
+    set_attempt(&mut e2, 2);
+    admitted(fx.admit(&e2, at_ttl));
+    let late = at_ttl + Duration::from_nanos(1);
+    let g = fx.reserve(A, 3, late);
+    let mut e3 = get(A, "token-get-a", g);
+    set_attempt(&mut e3, 3);
+    deny_capability(fx.admit(&e3, late));
+}
+
+/// Check b, step 5: another internal generation than the token binds.
+#[test]
+fn deny_b_another_generation() {
+    let (mut fx, mut env) = ready();
+    target(&mut env).generation = raw(GEN2).to_vec();
+    deny_capability(fx.admit(&env, fx.at(1)));
+}
+
+/// Check b, step 5: another key than the token binds.
+#[test]
+fn deny_b_another_key() {
+    let (mut fx, mut env) = ready();
+    target(&mut env).key = b"j".to_vec();
+    deny_capability(fx.admit(&env, fx.at(1)));
+}
+
+/// Check b: the `Dispatch.capability_id` must be the token's own.
+#[test]
+fn deny_b_capability_id_is_not_the_tokens() {
+    let (mut fx, mut env) = ready();
+    dmut(&mut env).capability_id = raw(CAP2).to_vec();
+    deny_capability(fx.admit(&env, fx.at(1)));
+}
+
+#[track_caller]
+fn stale_b(r: Result<Admission, Refused>) -> Refused {
+    deny(
+        r,
+        AdmitCheck::Capability,
+        RpcStatus::StaleGeneration,
+        auz::AUZ_STALE_GENERATION,
+    )
+}
+
+/// Check b, step 6: a token bound to another policy generation than current authority's.
+#[test]
+fn deny_b_stale_policy() {
+    let mut fx = Fx::std();
+    let g = fx.reserve(A, 1, fx.t0);
+    stale_b(fx.admit(&get(A, "token-get-a-policy-other", g), fx.at(1)));
+}
+
+/// Check b, step 6: the bucket's guard set changed since the token was minted.
+#[test]
+fn deny_b_changed_guard_digest() {
+    let mut fx = Fx::from(Spec {
+        live: Some(live_with(|m| {
+            m.guards.insert((ns(A), tid(BUCKET)), [0x12; 16]);
+        })),
+        ..spec()
+    });
+    let g = fx.reserve(A, 1, fx.t0);
+    stale_b(fx.admit(&get(A, "token-get-a", g), fx.at(1)));
+}
+
+/// Check b, step 6: this worker was re-admitted since the token was minted.
+#[test]
+fn deny_b_stale_holder_admission() {
+    let mut l = local();
+    l.service.admission.generation = AdmissionGeneration::new(3).unwrap();
+    let mut fx = Fx::from(Spec { local: l, ..spec() });
+    let g = fx.reserve(A, 1, fx.t0);
+    stale_b(fx.admit(&get(A, "token-get-a", g), fx.at(1)));
+}
+
+/// Check b, step 6: a failed guard read refuses with `AUTHORITY_UNAVAILABLE` + `AUZ_DEPENDENCY_UNAVAILABLE` (fail
+/// closed), never passes.
+#[test]
+fn deny_b_failed_guard_read() {
+    let mut fx = Fx::from(Spec {
+        live: Some(live_with(|m| m.fail_guard = true)),
+        ..spec()
+    });
+    let g = fx.reserve(A, 1, fx.t0);
+    deny(
+        fx.admit(&get(A, "token-get-a", g), fx.at(1)),
+        AdmitCheck::Capability,
+        RpcStatus::AuthorityUnavailable,
+        auz::AUZ_DEPENDENCY_UNAVAILABLE,
+    );
+}
+
+/// Check b, step 7: a revoked token is refused.
+#[test]
+fn deny_b_revoked() {
+    let (mut fx, env) = ready();
+    fx.s.revoked.insert(raw(CAP));
+    deny_capability(fx.admit(&env, fx.at(1)));
+}
+
+/// Check b, step 4: a full first-seen table refuses a new token rather than evict a live entry.
+#[test]
+fn deny_b_full_seen_table() {
+    let mut fx = Fx::from(Spec {
+        limits: ExecLimits {
+            seen_entries: 1,
+            ..ExecLimits::default()
+        },
+        ..spec()
+    });
+    let g = fx.reserve(A, 1, fx.t0);
+    admitted(fx.admit(&get(A, "token-get-a", g), fx.at(1)));
+    let g = fx.reserve(A, 2, fx.at(2));
+    let mut env = get(A, "token-get-a-cap2", g);
+    set_attempt(&mut env, 2);
+    dmut(&mut env).capability_id = raw(CAP2).to_vec();
+    deny_capability(fx.admit(&env, fx.at(2)));
+}
+
+/// Check d: the claim's issuer is not the session peer (another lb instance holding the same namespaces).
+#[test]
+fn deny_d_issuer_is_not_the_peer() {
+    let (mut fx, env) = ready();
+    fx.s.peer = AuthenticatedPeer::for_test(
+        ServiceInstanceRef {
+            node: tid(0x40),
+            role: ServiceRole::Lb,
+        },
+        [ns(A), ns(B)].into_iter().collect(),
+    );
+    concealed_at(fx.admit(&env, fx.at(1)), AdmitCheck::Revalidate);
+}
+
+/// Check d: the bucket context moved on (bucket generation) since the lb minted the claim.
+#[test]
+fn deny_d_stale_bucket_generation() {
+    let mut fx = Fx::from(Spec {
+        live: Some(live_with(|m| {
+            m.buckets
+                .get_mut(&(ns(A), tid(BUCKET)))
+                .unwrap()
+                .bucket_generation = BucketGeneration::new(2).unwrap();
+        })),
+        ..spec()
+    });
+    let g = fx.reserve(A, 1, fx.t0);
+    deny(
+        fx.admit(&get(A, "token-get-a", g), fx.at(1)),
+        AdmitCheck::Revalidate,
+        RpcStatus::StaleGeneration,
+        dm::DM_STALE_GENERATION,
+    );
+}
+
+/// Check d: a resolved object target is `FAILED` + `DM_UNSUPPORTED_SCHEMA` (the receiver resolves for itself).
+#[test]
+fn deny_d_resolved_target() {
+    let (mut fx, _) = ready();
+    let g = fx.reserve(A, 2, fx.t0);
+    let mut c = lb_claim(A);
+    c.object = Some(ObjectTargetClaim::Resolved(ResolvedVersionClaim {
+        object: ObjectIdentity {
+            bucket: BucketScope {
+                ns: ns(A),
+                bucket: tid(BUCKET),
+            },
+            key: ObjectKey::from_wire_bytes(KEY).unwrap(),
+        },
+        generation: tid(GEN),
+        seq: VersionSeq::FIRST,
+        public: PublicVersionId::Null,
+        kind: VersionKind::DeleteMarker,
+        manifest: None,
+        logical_length: None,
+    }));
+    let mut env = get_with(A, &c, v("token-get-a"), g);
+    set_attempt(&mut env, 2);
+    deny(
+        fx.admit(&env, fx.at(1)),
+        AdmitCheck::Revalidate,
+        RpcStatus::Failed,
+        dm::DM_UNSUPPORTED_SCHEMA,
+    );
+}
+
+/// Check d2: envelope A with B's claim and A's token (the peer holds both, so revalidate passes and mints a B
+/// context): the row 1 answer.
+#[test]
+fn deny_d2_claim_scope_is_not_the_envelopes() {
+    let (mut fx, _) = ready();
+    let g = fx.reserve(A, 2, fx.t0);
+    let mut env = get_with(A, &lb_claim(B), v("token-get-a"), g);
+    set_attempt(&mut env, 2);
+    concealed_at(fx.admit(&env, fx.at(1)), AdmitCheck::ContextBinding);
+}
+
+fn deny_d2_claim(claim: &ContextClaim) {
+    let mut fx = Fx::from(Spec {
+        live: Some(live_with(|m| add_bucket(m, A, 0x15))),
+        ..spec()
+    });
+    let g = fx.reserve(A, 1, fx.t0);
+    concealed_at(
+        fx.admit(&get_with(A, claim, v("token-get-a"), g), fx.at(1)),
+        AdmitCheck::ContextBinding,
+    );
+}
+
+/// Check d2: the claim names another bucket of the same namespace than the target.
+#[test]
+fn deny_d2_bucket_is_not_the_claims() {
+    deny_d2_claim(&lb_claim_for(A, 0x15, KEY, REQUEST));
+}
+
+/// Check d2: the claim names another key than the target.
+#[test]
+fn deny_d2_key_is_not_the_claims() {
+    deny_d2_claim(&lb_claim_for(A, BUCKET, b"j", REQUEST));
+}
+
+/// Check d2: the claim belongs to another request than the envelope's ids (plan §3 row d2: fail closed).
+#[test]
+fn deny_d2_request_is_not_the_claims() {
+    deny_d2_claim(&lb_claim_for(A, BUCKET, KEY, 0x0D));
+}
+
+/// Check d2: an envelope generation (policy) that is not the minted context's is `STALE_GENERATION`.
+#[test]
+fn deny_d2_envelope_generation_is_not_the_contexts() {
+    let (mut fx, mut env) = ready();
+    env.scope.as_mut().unwrap().policy_generation = 5;
+    dmut(&mut env).pins.as_mut().unwrap().policy = 5;
+    deny(
+        fx.admit(&env, fx.at(1)),
+        AdmitCheck::ContextBinding,
+        RpcStatus::StaleGeneration,
+        dm::DM_STALE_GENERATION,
+    );
+}
+
+/// Check d3: the token's binding must name the context: another worker, another principal and a wider range are
+/// refused at d3. Another operation and another policy are already refused at b (steps 5 and 6), so d3 is their belt
+/// (plan §3 row d3).
+#[test]
+fn deny_d3_the_token_names_the_context() {
+    for token in [
+        "token-get-a-worker-other",
+        "token-get-a-principal-other",
+        "token-get-a-range-wide",
+    ] {
+        let mut fx = Fx::std();
+        let g = fx.reserve(A, 1, fx.t0);
+        deny(
+            fx.admit(&get(A, token, g), fx.at(1)),
+            AdmitCheck::TokenBinding,
+            RpcStatus::CapabilityInvalid,
+            auz::AUZ_CAPABILITY_INVALID,
+        );
+    }
+    let mut fx = Fx::std();
+    let g = fx.reserve(A, 1, fx.t0);
+    deny_capability(fx.admit(&get(A, "token-get-a-op-other", g), fx.at(1)));
+    let mut fx = Fx::std();
+    let g = fx.reserve(A, 1, fx.t0);
+    deny(
+        fx.admit(&get(A, "token-get-a-policy-other", g), fx.at(1)),
+        AdmitCheck::Capability,
+        RpcStatus::StaleGeneration,
+        auz::AUZ_STALE_GENERATION,
+    );
+}
+
+/// Check 2: an identical duplicate is `Duplicate` (no context, no grant); a full table is `RESOURCE_EXHAUSTED`.
+#[test]
+fn deny_2_duplicate_and_full_table() {
+    let (mut fx, env) = ready();
+    admitted(fx.admit(&env, fx.at(1)));
+    let live = fx.credits.live(fx.at(2));
+    match fx.admit(&env, fx.at(2)) {
+        Ok(Admission::Duplicate(k)) => assert_eq!(k.route_attempt, 1),
+        other => panic!("{other:?}"),
+    }
+    assert_eq!(
+        fx.credits.live(fx.at(2)),
+        live,
+        "a duplicate takes no grant"
+    );
+    assert_eq!(fx.s.dedupe_len(), 1);
+    let mut fx = Fx::from(Spec {
+        limits: ExecLimits {
+            dedupe_entries: 1,
+            ..ExecLimits::default()
+        },
+        ..spec()
+    });
+    let g = fx.reserve(A, 1, fx.t0);
+    admitted(fx.admit(&get(A, "token-get-a", g), fx.at(1)));
+    let g = fx.reserve(A, 2, fx.at(2));
+    let mut env = get(A, "token-get-a", g);
+    set_attempt(&mut env, 2);
+    deny(
+        fx.admit(&env, fx.at(2)),
+        AdmitCheck::Dedupe,
+        RpcStatus::ResourceExhausted,
+        err::ERR_RESERVE_EXHAUSTED,
+    );
+}
+
+/// A session whose standard GET (namespace A, request 0B, attempt 1) was admitted at t0 + 1 ms.
+fn after_one_get() -> Fx {
+    let (mut fx, env) = ready();
+    admitted(fx.admit(&env, fx.at(1)));
+    fx
+}
+
+/// Check 2 after authorization: the same ids in another scope (B's claim, token and envelope; the peer holds both)
+/// get the row 1 answer, never `Duplicate`. The grant is bogus and never reached.
+#[test]
+fn deny_2_reused_id_in_another_scope() {
+    let mut fx = after_one_get();
+    concealed_at(
+        fx.admit(&get(B, "token-get-b", 999), fx.at(2)),
+        AdmitCheck::Dedupe,
+    );
+}
+
+/// Check 2: the same ids with another valid token (another `capability_id`) get the row 1 answer.
+#[test]
+fn deny_2_reused_id_with_another_token() {
+    let mut fx = after_one_get();
+    let mut env = get(A, "token-get-a-cap2", 999);
+    dmut(&mut env).capability_id = raw(CAP2).to_vec();
+    concealed_at(fx.admit(&env, fx.at(2)), AdmitCheck::Dedupe);
+}
+
+/// Check 2: the same ids for another target (internal generation) get the row 1 answer.
+#[test]
+fn deny_2_reused_id_for_another_target() {
+    let mut fx = after_one_get();
+    let mut env = get(A, "token-get-a-gen2", 999);
+    target(&mut env).generation = raw(GEN2).to_vec();
+    concealed_at(fx.admit(&env, fx.at(2)), AdmitCheck::Dedupe);
+}
+
+/// Check 2 runs after b: the same ids with a flipped token byte are refused by the MAC, never answered `Duplicate`.
+#[test]
+fn deny_2_reused_id_with_a_flipped_token_is_refused_at_b() {
+    let mut fx = after_one_get();
+    let mut env = get(A, "token-get-a", 999);
+    flip_tag(&mut env);
+    deny_capability(fx.admit(&env, fx.at(2)));
+}
+
+/// Check 2 lifetime (plan §10, until D9-4 binds the entry to its stream): a live entry is never evicted, and an
+/// expired one (admission + `grant_ttl_ms`) frees its slot.
+#[test]
+fn deny_2_a_live_entry_is_kept_and_an_expired_one_freed() {
+    let mut fx = Fx::from(Spec {
+        limits: ExecLimits {
+            dedupe_entries: 1,
+            ..ExecLimits::default()
+        },
+        ..spec()
+    });
+    let g = fx.reserve(A, 1, fx.t0);
+    admitted(fx.admit(&get(A, "token-get-a", g), fx.at(1)));
+    let g2 = fx.reserve(A, 2, fx.at(1_000));
+    let mut env = get(A, "token-get-a", g2);
+    set_attempt(&mut env, 2);
+    deny(
+        fx.admit(&env, fx.at(1_000)),
+        AdmitCheck::Dedupe,
+        RpcStatus::ResourceExhausted,
+        err::ERR_RESERVE_EXHAUSTED,
+    );
+    admitted(fx.admit(&env, fx.at(2_002)));
+    assert_eq!(fx.s.dedupe_len(), 1);
+}
+
+#[track_caller]
+fn deny_credit(r: Result<Admission, Refused>) -> Refused {
+    deny(
+        r,
+        AdmitCheck::Credit,
+        RpcStatus::DeclinedOverload,
+        err::ERR_RESERVE_EXHAUSTED,
+    )
+}
+
+/// Check e: a grant this worker never issued.
+#[test]
+fn deny_e_unknown_grant() {
+    let mut fx = Fx::std();
+    deny_credit(fx.admit(&get(A, "token-get-a", 77), fx.at(1)));
+}
+
+/// Check e: a grant past its `grant_ttl_ms`.
+#[test]
+fn deny_e_expired_grant() {
+    let mut fx = Fx::std();
+    let g = fx.reserve(A, 1, fx.t0);
+    deny_credit(fx.admit(&get(A, "token-get-a", g), fx.at(2_001)));
+}
+
+/// Check e: a consumed grant, re-presented by the same request and attempt once its dedupe entry is gone (so only
+/// the grant's single use refuses it).
+#[test]
+fn deny_e_consumed_grant() {
+    let (mut fx, env) = ready();
+    admitted(fx.admit(&env, fx.at(1)));
+    fx.s.dedupe.clear();
+    deny_credit(fx.admit(&env, fx.at(2)));
+}
+
+/// Check e: another request's grant (attempt 2's grant presented by attempt 1).
+#[test]
+fn deny_e_another_requests_grant() {
+    let mut fx = Fx::std();
+    let g = fx.reserve(A, 2, fx.t0);
+    deny_credit(fx.admit(&get(A, "token-get-a", g), fx.at(1)));
+}
+
+/// Check e: namespace B's grant presented in A.
+#[test]
+fn deny_e_namespace_b_grant_in_a() {
+    let mut fx = Fx::std();
+    let g = fx.reserve(B, 1, fx.t0);
+    deny_credit(fx.admit(&get(A, "token-get-a", g), fx.at(1)));
+}
+
+/// Check e: another session's grant on the same worker (redeemable only on the reserving session, plan §10).
+#[test]
+fn deny_e_another_sessions_grant() {
+    let credits = Arc::new(WorkerCredits::standard());
+    let mut other = Fx::from(Spec {
+        credits: Some(credits.clone()),
+        ..spec()
+    });
+    let g = other.reserve(A, 1, other.t0);
+    let mut fx = Fx::from(Spec {
+        credits: Some(credits),
+        ..spec()
+    });
+    deny_credit(fx.admit(&get(A, "token-get-a", g), fx.at(1)));
+}
+
+/// Credits are worker-wide (plan §10): a bound of one is shared by two sessions, a full table declines and never
+/// evicts, and a session's teardown returns its grants. `Meta` is declined as ineligible.
+#[test]
+fn credits_are_bounded_per_worker_and_released_at_teardown() {
+    let credits = Arc::new(WorkerCredits::new(1, credits::GRANT_TTL));
+    let mut s1 = Fx::from(Spec {
+        credits: Some(credits.clone()),
+        ..spec()
+    });
+    let mut s2 = Fx::from(Spec {
+        credits: Some(credits.clone()),
+        ..spec()
+    });
+    let g1 = s1.reserve(A, 1, s1.t0);
+    let e = s2.reserve_class(A, 1, 1, s2.t0).unwrap_err();
+    assert_eq!(
+        (e.status, e.error.code()),
+        (RpcStatus::DeclinedOverload, err::ERR_RESERVE_EXHAUSTED)
+    );
+    assert_eq!(credits.live(s1.t0), 1);
+    drop(s1);
+    assert_eq!(
+        credits.live(s2.t0),
+        0,
+        "teardown released the session's grant"
+    );
+    let g2 = s2.reserve(A, 1, s2.t0);
+    assert!(g2 > g1);
+    let e = s2.reserve_class(A, 3, 3, s2.t0).unwrap_err();
+    assert_eq!(
+        (e.status, e.error.code()),
+        (RpcStatus::DeclinedIneligible, err::ERR_UNSUPPORTED)
+    );
+    // ReleaseCredits returns an unused grant of this session only
+    let session = s2.s.session.unwrap();
+    assert!(credits.release(session, g2));
+    assert!(!credits.release(session, g2));
+}
+
+/// A reservation follows row 1 too: a namespace outside the peer's, or a body naming another namespace than the
+/// envelope's, is concealed.
+#[test]
+fn reserve_follows_row_1() {
+    let mut fx = Fx::from(Spec {
+        peer: vec![B],
+        ..spec()
+    });
+    let e = fx.reserve_class(A, 1, 1, fx.t0).unwrap_err();
+    assert_eq!(
+        (e.check, e.status),
+        (AdmitCheck::Namespace, RpcStatus::NamespaceMismatch)
+    );
+}
+
+// =====================================================================================================================
+// Concealment (INV-DM-18, INV-ERR-06): identical response bytes, no params
+// =====================================================================================================================
+
+/// A scope that is not the peer's and an unknown namespace; a namespace-B bucket named from A and a bucket that
+/// exists nowhere; a namespace-B grant and an unknown grant.
+#[test]
+fn concealment_pairs_render_identical_bytes() {
+    // scope not the peer's / unknown namespace
+    let mut fx = Fx::from(Spec {
+        peer: vec![B],
+        ..spec()
+    });
+    let not_peers = concealed_at(
+        fx.admit(&get(A, "token-get-a", 1), fx.at(1)),
+        AdmitCheck::Namespace,
+    );
+    let mut fx = Fx::from(Spec {
+        live: Some(live_with(|m| {
+            m.namespaces.remove(&ns(A));
+        })),
+        ..spec()
+    });
+    let unknown = concealed_at(
+        fx.admit(&get(A, "token-get-a", 1), fx.at(1)),
+        AdmitCheck::Epoch,
+    );
+    assert_eq!(wire(&not_peers), wire(&unknown));
+    // a namespace-B bucket named from A / a bucket that exists nowhere
+    let foreign_bucket = {
+        let mut fx = Fx::from(Spec {
+            live: Some(live_with(|m| add_bucket(m, B, 0x16))),
+            ..spec()
+        });
+        let g = fx.reserve(A, 1, fx.t0);
+        let c = lb_claim_for(A, 0x16, KEY, REQUEST);
+        concealed_at(
+            fx.admit(&get_with(A, &c, v("token-get-a"), g), fx.at(1)),
+            AdmitCheck::Revalidate,
+        )
+    };
+    let nowhere = {
+        let mut fx = Fx::std();
+        let g = fx.reserve(A, 1, fx.t0);
+        let c = lb_claim_for(A, 0x17, KEY, REQUEST);
+        concealed_at(
+            fx.admit(&get_with(A, &c, v("token-get-a"), g), fx.at(1)),
+            AdmitCheck::Revalidate,
+        )
+    };
+    assert_eq!(wire(&foreign_bucket), wire(&nowhere));
+    assert_eq!(wire(&foreign_bucket), wire(&not_peers));
+    // a namespace-B grant / an unknown grant
+    let mut fx = Fx::std();
+    let gb = fx.reserve(B, 1, fx.t0);
+    let b_grant = deny_credit(fx.admit(&get(A, "token-get-a", gb), fx.at(1)));
+    let mut fx = Fx::std();
+    let unknown_grant = deny_credit(fx.admit(&get(A, "token-get-a", 4242), fx.at(1)));
+    assert_eq!(wire(&b_grant), wire(&unknown_grant));
+}
+
+/// Two namespaces, same key (plan §6): envelope A with B's token is refused at step 5 (4); envelope A with B's claim
+/// gets the row 1 answer at d2; B's grant cannot be spent in A (in `deny_e_namespace_b_grant_in_a`).
+#[test]
+fn two_namespaces_never_cross() {
+    let (mut fx, _) = ready();
+    let g = fx.reserve(A, 2, fx.t0);
+    let mut env = get(A, "token-get-b", g);
+    set_attempt(&mut env, 2);
+    deny_capability(fx.admit(&env, fx.at(1)));
+    let mut env = get_with(A, &lb_claim(B), v("token-get-a"), g);
+    set_attempt(&mut env, 2);
+    concealed_at(fx.admit(&env, fx.at(2)), AdmitCheck::ContextBinding);
+    // PRESERVE on the same session: A's own GET still passes
+    let g = fx.reserve(A, 1, fx.at(3));
+    admitted(fx.admit(&get(A, "token-get-a", g), fx.at(3)));
+}

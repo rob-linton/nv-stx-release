@@ -1,0 +1,237 @@
+//! The worker's credit grants (SEAM-08 §3.9 `ReserveCredits`, §3.12; D36 D9-1 plan §2.4, §10, §10b): the
+//! bookkeeping SEAM-08 owns, not SEAM-21 policy. One [`WorkerCredits`] per worker, shared by every session.
+//!
+//! - A grant is worker-issued and single use, with `grant_ttl_ms` 2 000 (SEAM-08 L840). It is keyed by
+//!   (session, `request_id`, `route_attempt`), so "same request + attempt returns same grant" (SEAM-08 L664) never
+//!   hands one session another session's grant.
+//! - It is redeemable only on the session that reserved it, for its namespace, class, request and attempt
+//!   (fail closed; for nv-stx8 to confirm, plan §10). A foreign grant answers exactly like an unknown one.
+//! - At most [`MAX_LIVE_GRANTS`] grants live at this worker across all sessions (SEAM-08 L839: a credit is a slot "at
+//!   that worker"). A full table declines and never evicts. An expired grant is reclaimed; a session's grants are
+//!   released at its teardown ([`WorkerCredits::release_session`]).
+//! - Only `Read` and `Write` are served. `Meta` (the §3.12 reserved share) and the peer classes are declined as
+//!   ineligible, so no reserved share is ever spent here (INV-RPC-36, SEAM-21 INV-ADM-24).
+//!
+//! **D9-4 entry condition (plan §10b):** the bound is shared, so one session can hold every slot and decline the rest
+//! until SEAM-21 §3.14 fair queues land. `ReserveCredits` is not served in D9-1, so nothing is exposed yet; D9-4 must
+//! not wire it without a per-session sub-cap or the SEAM-21 policy.
+
+use std::collections::HashMap;
+use std::sync::Mutex;
+use std::time::{Duration, Instant};
+
+use nv_stx_types::scope::NamespaceScope;
+
+/// SEAM-08 `credits.grant_ttl_ms` default (L840).
+pub(crate) const GRANT_TTL: Duration = Duration::from_millis(2_000);
+/// The worker-wide bound on live grants until SEAM-21 §3.14 credit policy replaces it (plan §10).
+pub(crate) const MAX_LIVE_GRANTS: usize = 64;
+
+/// One session's handle into the shared table.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
+pub(crate) struct SessionId(u64);
+
+/// The credit classes this worker serves (SEAM-08 §3.28 `op_class`: 1 `READ`, 2 `WRITE`, 3 `META`).
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) enum CreditClass {
+    /// `op_class` 1.
+    Read,
+    /// `op_class` 2.
+    Write,
+}
+
+impl CreditClass {
+    /// The class of an `op_class` code; `None` for `META` and every other code, which are declined as ineligible.
+    pub(crate) fn from_op_class(code: u32) -> Option<Self> {
+        match code {
+            1 => Some(Self::Read),
+            2 => Some(Self::Write),
+            // SEAM-08 INV-RPC-36: the Meta share stays reserved; it is never spent through this table
+            _ => None,
+        }
+    }
+}
+
+/// Why a reservation was declined.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) enum Decline {
+    /// `DECLINED_OVERLOAD`: the worker-wide table is full, or the (request, attempt) already holds another grant.
+    Overload,
+    /// `DECLINED_INELIGIBLE`: a class this worker does not serve.
+    Ineligible,
+}
+
+/// A grant as `CreditGrant` reports it.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) struct Grant {
+    /// Never 0.
+    pub(crate) grant_id: u64,
+    /// The lifetime it was issued with.
+    pub(crate) ttl_ms: u32,
+}
+
+/// What a grant is for: the reservation's request and the redemption must name the same.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) struct GrantFor {
+    /// The envelope's tenant and namespace.
+    pub(crate) scope: NamespaceScope,
+    /// The class.
+    pub(crate) class: CreditClass,
+    /// `RequestIds.request_id`.
+    pub(crate) request_id: [u8; 16],
+    /// `RequestIds.route_attempt`.
+    pub(crate) route_attempt: u32,
+}
+
+#[derive(Debug)]
+struct Entry {
+    session: SessionId,
+    what: GrantFor,
+    issued: Grant,
+    expires: Instant,
+    consumed: bool,
+}
+
+#[derive(Debug)]
+struct State {
+    next_grant: u64,
+    next_session: u64,
+    grants: HashMap<u64, Entry>,
+}
+
+/// The worker's grant table (see the module documentation).
+#[derive(Debug)]
+pub(crate) struct WorkerCredits {
+    capacity: usize,
+    ttl: Duration,
+    state: Mutex<State>,
+}
+
+impl WorkerCredits {
+    /// A table for at most `capacity` live grants, each living `ttl` (at most `u32::MAX` ms).
+    pub(crate) fn new(capacity: usize, ttl: Duration) -> Self {
+        Self {
+            capacity,
+            ttl,
+            state: Mutex::new(State {
+                next_grant: 1,
+                next_session: 1,
+                grants: HashMap::new(),
+            }),
+        }
+    }
+
+    /// The default table: [`MAX_LIVE_GRANTS`] grants of [`GRANT_TTL`].
+    pub(crate) fn standard() -> Self {
+        Self::new(MAX_LIVE_GRANTS, GRANT_TTL)
+    }
+
+    // A poisoned lock means a panic mid-update: the table may be inconsistent, so every caller fails closed.
+    fn lock(&self) -> Option<std::sync::MutexGuard<'_, State>> {
+        self.state.lock().ok()
+    }
+
+    /// A new session's handle; `None` (no session) if the table is unusable or the counter is spent.
+    pub(crate) fn open_session(&self) -> Option<SessionId> {
+        let mut st = self.lock()?;
+        let id = st.next_session;
+        st.next_session = id.checked_add(1)?;
+        Some(SessionId(id))
+    }
+
+    /// `ReserveCredits` (SEAM-08 §3.9): the same (session, request, attempt) gets the same grant back while it lives.
+    pub(crate) fn reserve(
+        &self,
+        session: SessionId,
+        what: GrantFor,
+        now: Instant,
+    ) -> Result<Grant, Decline> {
+        let mut st = self.lock().ok_or(Decline::Overload)?;
+        // an unused grant expires and is reclaimed (SEAM-08 §3.12)
+        st.grants.retain(|_, e| e.expires > now);
+        if let Some(e) = st.grants.values().find(|e| {
+            e.session == session
+                && e.what.request_id == what.request_id
+                && e.what.route_attempt == what.route_attempt
+        }) {
+            // idempotent on (request, attempt), SEAM-08 §3.9; the same key with other terms is never a second grant
+            return if e.what == what {
+                Ok(e.issued)
+            } else {
+                Err(Decline::Overload)
+            };
+        }
+        // SEAM-08 INV-RPC-16: bounded; a full table declines and never evicts a live grant
+        if st.grants.len() >= self.capacity {
+            return Err(Decline::Overload);
+        }
+        let ttl_ms = u32::try_from(self.ttl.as_millis()).map_err(|_| Decline::Overload)?;
+        let expires = now.checked_add(self.ttl).ok_or(Decline::Overload)?;
+        let grant_id = st.next_grant;
+        st.next_grant = grant_id.checked_add(1).ok_or(Decline::Overload)?;
+        let issued = Grant { grant_id, ttl_ms };
+        st.grants.insert(
+            grant_id,
+            Entry {
+                session,
+                what,
+                issued,
+                expires,
+                consumed: false,
+            },
+        );
+        Ok(issued)
+    }
+
+    /// Consumes `grant_id` for a `Dispatch` (plan §3 check e): live, unconsumed, on this session, and for exactly
+    /// these terms. Every failure is the same `false`, so a foreign grant reads like an unknown one.
+    // SEAM-08 INV-RPC-09: credits are reserved at this worker before dispatch; a grant is single use
+    pub(crate) fn redeem(
+        &self,
+        session: SessionId,
+        grant_id: u64,
+        what: GrantFor,
+        now: Instant,
+    ) -> bool {
+        let Some(mut st) = self.lock() else {
+            return false;
+        };
+        match st.grants.get_mut(&grant_id) {
+            Some(e) if e.session == session && !e.consumed && e.expires > now && e.what == what => {
+                e.consumed = true;
+                true
+            }
+            _ => false,
+        }
+    }
+
+    /// `ReleaseCredits`: returns this session's unused grant to the table; another session's grant is untouched.
+    pub(crate) fn release(&self, session: SessionId, grant_id: u64) -> bool {
+        let Some(mut st) = self.lock() else {
+            return false;
+        };
+        if st
+            .grants
+            .get(&grant_id)
+            .is_some_and(|e| e.session == session && !e.consumed)
+        {
+            st.grants.remove(&grant_id);
+            return true;
+        }
+        false
+    }
+
+    /// Session teardown: every grant the session holds goes back to the shared bound (plan §10b).
+    pub(crate) fn release_session(&self, session: SessionId) {
+        if let Some(mut st) = self.lock() {
+            st.grants.retain(|_, e| e.session != session);
+        }
+    }
+
+    /// Grants still counted against the bound at `now` (live, consumed or not).
+    pub(crate) fn live(&self, now: Instant) -> usize {
+        self.lock().map_or(0, |st| {
+            st.grants.values().filter(|e| e.expires > now).count()
+        })
+    }
+}
