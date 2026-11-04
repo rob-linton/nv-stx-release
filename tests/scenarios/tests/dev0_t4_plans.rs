@@ -2,6 +2,12 @@
 //! `gen.py`): each validates off card, each card-guard definition validates, each would pass the card target's checks
 //! once the window adds provenance, and every step and output marker a plan relies on exists in `t4-card.sh`.
 //! This is not a card run and is never evidence of one.
+#![allow(
+    clippy::unwrap_used,
+    clippy::expect_used,
+    clippy::panic,
+    clippy::indexing_slicing
+)]
 
 use nv_stx_testkit::guard::{OnThrottle, validate_definition};
 use nv_stx_testkit::runner::{
