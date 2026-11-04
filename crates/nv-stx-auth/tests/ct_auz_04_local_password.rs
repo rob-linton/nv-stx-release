@@ -316,6 +316,10 @@ struct MemStore {
     /// When set, the credential moved on while the hash ran (a reset, disable or revoke): `record_verified` writes
     /// nothing and answers `Stale`.
     reset_during_hash: AtomicBool,
+    /// When set, only a call carrying a rehash fails (the check passes, the rehash write does not).
+    fail_rehash_write: AtomicBool,
+    /// When set, only a call carrying a rehash answers `Stale` (a reset landed between the check and the write).
+    reset_after_check: AtomicBool,
 }
 
 impl LocalCredentialStore for MemStore {
@@ -345,6 +349,12 @@ impl LocalCredentialStore for MemStore {
             return Err(StoreError::Unavailable);
         }
         if self.reset_during_hash.load(Ordering::Relaxed) {
+            return Ok(Recorded::Stale);
+        }
+        if rehash.is_some() && self.fail_rehash_write.load(Ordering::Relaxed) {
+            return Err(StoreError::OutcomeUnknown);
+        }
+        if rehash.is_some() && self.reset_after_check.load(Ordering::Relaxed) {
             return Ok(Recorded::Stale);
         }
         self.verified
@@ -411,6 +421,8 @@ fn fixture() -> (LocalAccountAuthenticator<MemStore>, RealmId, SecretBytes) {
         verified: Mutex::new(Vec::new()),
         fail_record: AtomicBool::new(false),
         reset_during_hash: AtomicBool::new(false),
+        fail_rehash_write: AtomicBool::new(false),
+        reset_after_check: AtomicBool::new(false),
     };
     // the authenticator's policy is one step above the floor in t, so erin's floor verifier is stale
     let auth =
@@ -456,10 +468,15 @@ fn ct_auz_04_every_failure_is_login_failed_after_one_computation() {
     let log = auth.store().verified.lock().unwrap().clone();
     assert_eq!(log.len(), 1, "record_verified only on success: {log:?}");
     assert!(log[0].2.is_none(), "alice's verifier is at the policy");
-    // PRESERVE: erin's stale verifier verifies, and the store receives a rehash at the current policy
+    // PRESERVE: erin's stale verifier verifies; the store is checked first (no rehash), then receives a rehash at the
+    // current policy
     auth.verify(realm, &name("erin"), &pw).unwrap();
     let log = auth.store().verified.lock().unwrap().clone();
-    let rehash = log[1].2.clone().expect("a rehash for the stale verifier");
+    assert!(
+        log[1].2.is_none(),
+        "the check comes first, without a rehash"
+    );
+    let rehash = log[2].2.clone().expect("a rehash for the stale verifier");
     assert!(
         rehash
             .as_str()
@@ -493,7 +510,7 @@ fn ct_auz_04_record_verified_receives_the_verified_generation() {
         (gen_of(11), gen_of(15))
     );
     let log = auth.store().verified.lock().unwrap().clone();
-    assert_eq!(log.len(), 2, "{log:?}");
+    assert_eq!(log.len(), 3, "{log:?}");
     assert_eq!(
         (log[0].0, log[0].1, log[0].2.is_some()),
         (alice.credential_id, gen_of(11), false),
@@ -501,6 +518,11 @@ fn ct_auz_04_record_verified_receives_the_verified_generation() {
     );
     assert_eq!(
         (log[1].0, log[1].1, log[1].2.is_some()),
+        (erin.credential_id, gen_of(15), false),
+        "erin's check carries erin's generation"
+    );
+    assert_eq!(
+        (log[2].0, log[2].1, log[2].2.is_some()),
         (erin.credential_id, gen_of(15), true),
         "erin's rehash carries erin's generation"
     );
@@ -510,7 +532,7 @@ fn ct_auz_04_record_verified_receives_the_verified_generation() {
         auth.verify(realm, &name("erin"), &wrong),
         Err(AuthError::LoginFailed)
     );
-    assert_eq!(auth.store().verified.lock().unwrap().len(), 2);
+    assert_eq!(auth.store().verified.lock().unwrap().len(), 3);
 }
 
 /// SEAM-14 §3.4 (0.15, nv-stx7's /check-security HIGH on the stale-rehash rule): a password reset, disable or revoke
@@ -543,7 +565,73 @@ fn ct_auz_04_a_reset_during_the_hash_refuses_the_login() {
     for who in ["alice", "erin"] {
         assert!(auth.verify(realm, &name(who), &pw).is_ok(), "{who}");
     }
-    assert_eq!(auth.store().verified.lock().unwrap().len(), 2);
+    // alice's check, then erin's check and rehash
+    assert_eq!(auth.store().verified.lock().unwrap().len(), 3);
+}
+
+/// SEAM-14 §3.4 (0.15) and INV-AUZ-41, nv-stx7's /check-security L4: when a rehash is due, a credential found Stale
+/// or a failing store at the check costs the one Argon2id computation a wrong password costs, because the rehash is
+/// computed only after the check answers Current. A failed rehash write leaves the stored verifier, which still
+/// verifies, so the login stands; a reset landing between the check and the write refuses it.
+#[test]
+fn ct_auz_04_a_refused_match_costs_what_a_wrong_password_costs() {
+    let (auth, realm, pw) = fixture();
+    let name = |s: &str| LoginName::new(s).unwrap();
+    let wrong = SecretBytes::submitted(b"not the password at all");
+    let cost = |secret: &SecretBytes| {
+        let before = auth.hash_stats().computed;
+        let r = auth.verify(realm, &name("erin"), secret);
+        (
+            r.map(|v| v.credential_id),
+            auth.hash_stats().computed - before,
+        )
+    };
+    // the baseline: a wrong password for erin (whose verifier needs a rehash) is one computation
+    assert_eq!(cost(&wrong), (Err(AuthError::LoginFailed), 1));
+    // DENY: the right password, a Stale credential at the check: the same answer after the same work
+    auth.store()
+        .reset_during_hash
+        .store(true, Ordering::Relaxed);
+    assert_eq!(cost(&pw), (Err(AuthError::LoginFailed), 1), "stale");
+    auth.store()
+        .reset_during_hash
+        .store(false, Ordering::Relaxed);
+    // DENY: the right password, a failing store at the check: the same answer after the same work
+    auth.store().fail_record.store(true, Ordering::Relaxed);
+    assert_eq!(cost(&pw), (Err(AuthError::LoginFailed), 1), "store failure");
+    auth.store().fail_record.store(false, Ordering::Relaxed);
+    assert!(auth.store().verified.lock().unwrap().is_empty());
+    // DENY: a reset between the check and the rehash write still refuses (two computations: the window is the
+    // write's own, after a check that answered Current)
+    auth.store()
+        .reset_after_check
+        .store(true, Ordering::Relaxed);
+    assert_eq!(
+        cost(&pw),
+        (Err(AuthError::LoginFailed), 2),
+        "reset after check"
+    );
+    auth.store()
+        .reset_after_check
+        .store(false, Ordering::Relaxed);
+    // PRESERVE: a failed rehash write (OutcomeUnknown) leaves the old verifier, and the login stands
+    auth.store()
+        .fail_rehash_write
+        .store(true, Ordering::Relaxed);
+    let (r, n) = cost(&pw);
+    assert_eq!(n, 2, "check, then the rehash");
+    let got = r.expect("the login stands when only the rehash write fails");
+    auth.store()
+        .fail_rehash_write
+        .store(false, Ordering::Relaxed);
+    // PRESERVE: the current credential verifies with the check and the rehash recorded
+    let (r2, n2) = cost(&pw);
+    assert_eq!((r2, n2), (Ok(got), 2));
+    let log = auth.store().verified.lock().unwrap().clone();
+    assert!(
+        log.iter().all(|e| e.0 == got),
+        "only erin was recorded: {log:?}"
+    );
 }
 
 #[test]
