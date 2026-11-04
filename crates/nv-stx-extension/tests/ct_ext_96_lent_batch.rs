@@ -176,8 +176,9 @@ fn ct_ext_96_a_refused_lent_batch_comes_back() {
 /// None`): the buffers are leaked, never freed, because the provider may still hold them. "Never freed" is probed
 /// safely: a freed block of this size would be handed out again by the allocator, so none of the next same-size
 /// allocations may land on a leaked address. The probe's positive control first shows that a freed block of that size
-/// *is* reused; without that, the probe could not fail and the run is NO DATA. PRESERVE: the batch before the panic
-/// round-trips (the fixture answers `NVSTX_E_PANIC` for good after it).
+/// *is* reused; without that, the probe could not fail and the run is NO DATA. A later lent batch on the fail-stopped
+/// module is refused before the provider is called and comes back untouched (`returned: Some`, the same allocations).
+/// PRESERVE: the batch before the panic round-trips (the fixture answers `NVSTX_E_PANIC` for good after it).
 #[test]
 fn ct_ext_96_a_fail_stop_leaks_the_lent_batch() {
     const SIZE: usize = 777;
@@ -221,6 +222,21 @@ fn ct_ext_96_a_fail_stop_leaks_the_lent_batch() {
             "a leaked lent buffer was freed and reused"
         );
     }
+    // DENY, later calls: the fail-stopped module refuses the next lent batch before the provider is called, and the
+    // batch comes back as the caller's own allocations, untouched
+    let b = batch(b"after", 5);
+    let before = ptrs(&b);
+    let e = m.run_batch_lent(b, T).unwrap_err();
+    assert_eq!(e.error, CAbiError::FailStopped);
+    let back = e
+        .returned
+        .expect("refused before submit, so the batch comes back");
+    assert_eq!(ptrs(&back), before, "the caller gets its own buffers back");
+    assert_eq!(
+        &back.outputs[0][..],
+        &[0u8; 5][..],
+        "the provider never saw it"
+    );
     drop(m);
     let _ = std::fs::remove_file(&path);
 }
