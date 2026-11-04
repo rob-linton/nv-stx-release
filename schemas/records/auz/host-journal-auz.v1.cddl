@@ -1,5 +1,5 @@
 ; x-nv-stx-seam: SEAM-14
-; x-nv-stx-seam-version: 0.15
+; x-nv-stx-seam-version: 0.16
 ;
 ; AUZ's host-journal payloads (SEAM-14 §3.19, SEAM-19 §3.20). Each payload is one nvstx-dcbor-v1 item (SEAM-02
 ; §3.16b), framed by the journal with its record_type and payload_version. The codec (nv_stx_auth::node::journal),

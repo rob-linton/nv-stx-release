@@ -1,13 +1,14 @@
 x-nv-stx-seam = "SEAM-05"
-x-nv-stx-seam-version = "0.4"
+x-nv-stx-seam-version = "0.5"
 
 # SEAM-05 object I/O codes, domain 0x05 (SEAM-20 §3.4 fragment format; OD-ERR-02 (a); registered by SEAM-20 0.21;
-# `since` is the SEAM-05 version whose §6 table classifies them, 0.4).
+# `since` is the SEAM-05 version whose §6 table registers them: 0.4, and 0.5 for IO_NOT_RELEASED).
 # Meanings, kinds and retry classes: the SEAM-05 §6 table, the single copy of the IO classification, which gives a
 # SEAM-20 §3.3 kind and a §3.10 RetryClass name for every live row; SEAM-20 §3.6 accepts it as written, with no
 # override row.
-# Ordinals are SEAM-05 §6 table positions (row N is ordinal N, the combined rows split in written order). Only the nine
-# codes raised from X5-b2 and D9-3/D9-4 are registered here. Every other live row is held: its table position
+# Ordinals are SEAM-05 §6 table positions (row N is ordinal N, the combined rows split in written order). Only ten
+# codes are registered here: the nine raised from X5-b2 and D9-3/D9-4 (SEAM-05 0.4), and IO_NOT_RELEASED, raised from
+# X5-c3 (SEAM-05 0.5, at its held ordinal 23). Every other live row is held: its table position
 # is its ordinal, which no other code may take, and it is registered only at that ordinal (SEAM-20 §3.6 "held rule";
 # CT-ERR-02 `ct_err_02_io_no_ordinal_reused`). So the IO domain never takes "the next free ordinal".
 # Ordinal 7 is the row SEAM-05 retired before first use, IO_PERMIT_MISMATCH: a permit that does not match is SEAM-09's
@@ -117,6 +118,19 @@ message        = "The object, version or upload was not found."
 status         = "active"
 since          = "0.4"
 source         = "SEAM-05 §6 (no such key, version or upload; S3 NoSuchKey/NoSuchVersion/NoSuchUpload by operation) [PROPOSED]"
+
+[[code]]
+name           = "IO_NOT_RELEASED"
+ordinal        = 23
+kind           = "not_released"
+retry          = "after_change"
+retry_allowed  = ["after_change"]
+effect         = "none"
+message_id     = "io.not_released"
+message        = "The version is not released for reading."
+status         = "active"
+since          = "0.5"
+source         = "SEAM-05 §6 (version pending or denied release; un-held in SEAM-05 0.5 for X5-c3; S3 403 InvalidObjectState) [PROPOSED]"
 
 [[code]]
 name           = "IO_INTEGRITY_FAILURE"
