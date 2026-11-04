@@ -5716,9 +5716,19 @@ mod tests {
     }
 
     /// One package of a [`pkg_dir`] tree: `name` with its directory under `root`.
+    /// A package rooted in a scratch tree. It declares each feature `[mint.dev-only]` seals on it, as its real manifest
+    /// does (since 0.58 the agent's `bed-probe-root`), so a scan fixture never trips the seal table's "does not declare"
+    /// check; that check's own DENY builds its package with `test_pkg`.
     fn tree_pkg(root: &Path, name: &str, sub: &str) -> Pkg {
         let mut p = test_pkg(name, json!({}), &[]);
         p.dir = root.join(sub);
+        for sealed in layers().dev_only_grants().keys() {
+            if let Some((owner, feat)) = sealed.split_once('/')
+                && owner == name
+            {
+                p.features.entry(feat.to_owned()).or_default();
+            }
+        }
         p
     }
 
