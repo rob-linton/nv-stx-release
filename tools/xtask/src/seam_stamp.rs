@@ -3883,6 +3883,9 @@ mod tests {
         copy_real_tree(&root, &s);
         let cat = cat_of(&s);
         let before: BTreeSet<String> = plan(&s.0, &[]).unwrap().pending.into_iter().collect();
+        // an independent baseline (nv-stx5's review of #632): the fragment files whose row is not in their seam's
+        // block, found by reading the files and the blocks directly, so plan() dropping a real fragment is caught
+        assert_eq!(before, unapplied_fragments(&s, &cat), "plan's pending set");
         let mut want = before.clone();
         for e in &cat.seam {
             let v = Version::parse(&e.version).unwrap();
@@ -4043,6 +4046,33 @@ mod tests {
                 g.name
             );
         }
+    }
+
+    /// Every fragment file of the scratch tree whose row (its one line) is not a row of its seam's Changelog block, as
+    /// a repository path. Reads the directory and the documents directly, never `plan`.
+    fn unapplied_fragments(s: &Scratch, cat: &Catalogue) -> BTreeSet<String> {
+        let mut out = BTreeSet::new();
+        for e in &cat.seam {
+            let dir = s.0.join(CHANGELOG_DIR).join(&e.id);
+            let Ok(entries) = std::fs::read_dir(&dir) else {
+                continue;
+            };
+            let block = find_block(&e.id, &s.r(&e.doc))
+                .unwrap()
+                .unwrap_or_else(|| panic!("{} has no Changelog block", e.doc));
+            for f in entries {
+                let name = f.unwrap().file_name().into_string().unwrap();
+                if !name.ends_with(".md") {
+                    continue;
+                }
+                let path = format!("{CHANGELOG_DIR}/{}/{name}", e.id);
+                let text = s.r(&path);
+                if !block.rows.iter().any(|r| r == text.trim_end_matches('\n')) {
+                    out.insert(path);
+                }
+            }
+        }
+        out
     }
 
     /// Copies the files a stamp reads from the real tree: catalogue, spec, documents (migrated in memory if needed),
