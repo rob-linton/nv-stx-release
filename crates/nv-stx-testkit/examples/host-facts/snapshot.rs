@@ -1,6 +1,7 @@
 //! `snapshot`, `snapdiff` and `clock-preflight` (WP-D0-01 in its generic-EC2 form, lane nv-stx2, 3 November 2026):
 //! the read-only host baseline and its before/after comparison, and the clock gate that no TLS, enrollment or
-//! credential step may pass before (OD-CON-22 on the generic host).
+//! credential step may pass before (OD-CON-22 on the generic host). The clock gate reads chrony where chronyc is
+//! installed and ntpsec's `ntpq -c rv` where it is not (the fsp01 BF3; lane nv-stx2, 4 November 2026).
 //!
 //! A snapshot holds no IP address, MAC address or EC2 private DNS name (`ip-a-b-c-d`): every token that looks like one
 //! becomes `<addr>` (its prefix length is kept, which says nothing about the host), and listeners keep only protocol,
@@ -9,6 +10,7 @@
 //! another host by name would keep that name (nv-stx7's review of #436).
 //! Raw host facts only: never a run record and no CT claim (as the rest of host-facts).
 
+use crate::Tool;
 use serde_json::{Value, json};
 use std::collections::{BTreeMap, BTreeSet};
 
@@ -398,6 +400,148 @@ pub(crate) fn clock_preflight(csv: Option<&str>, max_s: f64) -> Value {
            "why": why})
 }
 
+/// ntpd reference IDs that name no real time source: still starting (`INIT`), stepping (`STEP`), or the local clock,
+/// with or without the dots some ntpq builds print.
+const NTPD_NO_SOURCE_REF_IDS: [&str; 6] = ["INIT", ".INIT.", "STEP", ".STEP.", "LOCL", ".LOCL."];
+
+/// The clock gate on ntpsec's `ntpq -n -c rv` system variables (the fsp01 BF3 runs ntpsec 1.2.2 and no chrony; lane
+/// nv-stx2, DCR-13, 4 November 2026). Only `key=value` tokens are read: the output is split on whitespace and commas
+/// and the first value of each key is kept. A quoted value with a space (`version="ntpd ntpsec-1.2.2"`) splits into
+/// stray tokens, which is harmless because the gate reads none of them. The free-text status words are never read:
+/// ntpsec 1.2.2 prints `sync_unspec` both when synchronised and when not (window 20261104-dcr13). It passes only when
+/// all of these hold:
+/// - `leap` is `00` (`11` is unsynchronised; `01`/`10`, a leap second pending, is refused as the chrony gate refuses
+///   anything but `Normal`);
+/// - `stratum` is below 10 and `peer` (the system peer's association ID) is non-zero, so a source is selected;
+/// - `refid` names a real source: not `INIT`, `STEP`, `LOCL`, `.LOCL.`, empty or a `127.127.` local refclock;
+/// - the worst-case error |offset| + rootdisp + rootdelay / 2 is at most `max_s`. ntpq prints the three in
+///   milliseconds.
+pub(crate) fn clock_preflight_ntpsec(rv: Option<&str>, max_s: f64) -> Value {
+    let Some(rv) = rv else {
+        return json!({"ok": false, "source": "ntpsec",
+                      "why": ["ntpq unavailable or failed: the clock cannot be shown in bounds"]});
+    };
+    let mut kv: BTreeMap<&str, &str> = BTreeMap::new();
+    for tok in rv.split(|c: char| c.is_whitespace() || c == ',') {
+        if let Some((k, v)) = tok.split_once('=') {
+            kv.entry(k).or_insert(v);
+        }
+    }
+    let get = |k: &str| kv.get(k).copied();
+    let mut why = Vec::new();
+    let leap = get("leap");
+    match leap {
+        Some("00") => {}
+        Some(l) => why.push(format!(
+            "leap {l:?} is not 00 (11: not synchronised; 01 or 10: a leap second pending)"
+        )),
+        None => why.push("no leap field: ntpd's state is not shown".to_owned()),
+    }
+    let stratum = get("stratum").and_then(|s| s.parse::<u32>().ok());
+    match stratum {
+        Some(s) if s < MAX_STRATUM => {}
+        Some(s) => why.push(format!(
+            "stratum {s} >= {MAX_STRATUM}: not a real time source"
+        )),
+        None => why.push(format!("stratum {:?} is not a number", get("stratum"))),
+    }
+    let peer = get("peer").and_then(|s| s.parse::<u64>().ok());
+    match peer {
+        Some(p) if p != 0 => {}
+        Some(_) => why.push("peer 0: ntpd has selected no system peer".to_owned()),
+        None => why.push(format!("peer {:?} is not a number", get("peer"))),
+    }
+    let ref_id = get("refid").unwrap_or("").to_owned();
+    if ref_id.is_empty()
+        || NTPD_NO_SOURCE_REF_IDS.contains(&ref_id.to_ascii_uppercase().as_str())
+        || ref_id.starts_with("127.127.")
+    {
+        why.push(format!("refid {ref_id:?} names no real time source"));
+    }
+    let secs = |k: &str| -> Result<f64, String> {
+        get(k)
+            .and_then(|v| v.parse::<f64>().ok())
+            .filter(|v| v.is_finite())
+            .map(|ms| ms / 1000.0)
+            .ok_or_else(|| format!("{k} {:?} is not a number", get(k)))
+    };
+    let (offset, delay, dispersion) = match (secs("offset"), secs("rootdelay"), secs("rootdisp")) {
+        (Ok(o), Ok(d), Ok(p)) => (Some(o), Some(d), Some(p)),
+        (o, d, p) => {
+            why.extend([o, d, p].into_iter().filter_map(Result::err));
+            (None, None, None)
+        }
+    };
+    let max_error = match (offset, delay, dispersion) {
+        (Some(o), Some(d), Some(p)) => {
+            let e = o.abs() + p.abs() + d.abs() / 2.0;
+            if e > max_s {
+                why.push(format!(
+                    "worst-case error {e:.6} s (|offset| {:.6} + root dispersion {:.6} + root delay/2 {:.6}) > {max_s} s",
+                    o.abs(),
+                    p.abs(),
+                    d.abs() / 2.0
+                ));
+            }
+            Some(e)
+        }
+        _ => None,
+    };
+    json!({"ok": why.is_empty(), "source": "ntpsec", "offset_s": offset, "root_delay_s": delay,
+           "root_dispersion_s": dispersion, "max_error_s": max_error, "stratum": stratum, "ref_id": ref_id,
+           "peer": peer, "leap": leap, "max_offset_s": max_s, "why": why})
+}
+
+/// Which daemon's own state decides the clock gate.
+#[derive(Debug, PartialEq, Eq)]
+pub(crate) enum ClockSource {
+    Chrony,
+    Ntpsec,
+}
+
+/// chrony is asked first. ntpd is asked only when chronyc is not installed at all: a chronyc that is installed but
+/// fails, times out or cannot be spawned refuses through the chrony gate, never by falling back to another daemon.
+pub(crate) fn pick_clock_source(chrony: &Tool) -> ClockSource {
+    match chrony {
+        Tool::Absent => ClockSource::Ntpsec,
+        _ => ClockSource::Chrony,
+    }
+}
+
+fn ran_ok(t: &Tool) -> Option<&str> {
+    match t {
+        Tool::Ran {
+            code: Some(0),
+            stdout,
+            ..
+        } => Some(stdout.as_str()),
+        _ => None,
+    }
+}
+
+/// `host-facts clock-preflight`: the chrony gate where chronyc is installed, else the ntpsec gate on `ntpq -n -c rv`.
+/// `timedatectl` is never consulted: on the fsp01 BF3 it said `NTPSynchronized=yes` while ntpd was unsynchronised
+/// (window 20261104-dcr13, 07:29Z). `run` is the tool runner (`run_tool` in `main`), injected so the tests can show
+/// which tools were asked.
+pub(crate) fn clock_preflight_cmd(run: &dyn Fn(&str, &[&str]) -> Tool, max_s: f64) -> Value {
+    let chrony = run("chronyc", &["-c", "tracking"]);
+    match pick_clock_source(&chrony) {
+        ClockSource::Chrony => {
+            let mut v = clock_preflight(ran_ok(&chrony), max_s);
+            v["source"] = json!("chrony");
+            v
+        }
+        ClockSource::Ntpsec => {
+            let ntpq = run("ntpq", &["-n", "-c", "rv"]);
+            if matches!(ntpq, Tool::Absent) {
+                return json!({"ok": false, "source": "none",
+                              "why": ["neither chronyc nor ntpq is installed: the clock cannot be shown in bounds"]});
+            }
+            clock_preflight_ntpsec(ran_ok(&ntpq), max_s)
+        }
+    }
+}
+
 #[cfg(test)]
 #[allow(clippy::unwrap_used, clippy::expect_used)]
 mod tests {
@@ -606,6 +750,233 @@ mod tests {
         assert_eq!(
             clock_preflight(Some(&line("A9FEA97B", "4", "0.0", "nan", "0.0")), 0.25)["ok"],
             false
+        );
+    }
+
+    /// `ntpq -c rv` on the fsp01 BF3 at 07:29:15Z, 4 November 2026 (window 20261104-dcr13), verbatim (the gate runs
+    /// `ntpq -n -c rv`; `-n` only stops refid name lookups and changes no field the gate reads): ntpd
+    /// unsynchronised (`minsane 3` with one reachable source). `timedatectl show -p NTPSynchronized` said
+    /// `NTPSynchronized=yes` at 07:29:14Z on the same card.
+    const NTPQ_RV_UNSYNCED: &str =
+        "associd=0 status=c016 leap_alarm, sync_unspec, 1 event, restart,
+leap=11, stratum=16, precision=-23, rootdelay=0.0, rootdisp=73.065,
+refid=INIT, reftime=00000000.00000000 2036-02-07T06:28:16.000Z, tc=0, peer=0,
+offset=0.0, frequency=0.0, sys_jitter=0.0, clk_jitter=0.000119,
+clock=ee955d4b.edd9ad2f 2026-11-04T07:29:15.929Z, processor=\"aarch64\",
+system=\"Linux/6.8.0-1030-bluefield\", version=\"ntpd ntpsec-1.2.2\",
+clk_wander=0.0, leapsec=\"2017-01-01T00:00Z\", expire=\"2027-06-28T00:00Z\",
+mintc=0
+";
+
+    /// The same card at 08:01:00Z, after the operator's q3 fix (fsp01 the sole server, `tos minsane 1`): synchronised,
+    /// `*` system peer, yet the status word still says `sync_unspec`. Verbatim.
+    const NTPQ_RV_SYNCED: &str =
+        "associd=0 status=0018 leap_none, sync_unspec, 1 event, no_sys_peer,
+leap=00, stratum=4, precision=-23, rootdelay=17.2, rootdisp=7.03,
+refid=192.168.98.1, reftime=ee956472.a04c4914 2026-11-04T07:59:46.626Z, tc=6,
+peer=17767, offset=-1.33888, frequency=-0.51712, sys_jitter=0.909149,
+clk_jitter=0.417024, clock=ee9564bc.64c5973f 2026-11-04T08:01:00.393Z,
+processor=\"aarch64\", system=\"Linux/6.8.0-1030-bluefield\",
+version=\"ntpd ntpsec-1.2.2\", clk_wander=0.18283, tai=37,
+leapsec=\"2017-01-01T00:00Z\", expire=\"2027-06-28T00:00Z\", mintc=0
+";
+
+    #[test]
+    fn ntpsec_unsynced_refuses_although_timedatectl_said_synchronised() {
+        let v = clock_preflight_ntpsec(Some(NTPQ_RV_UNSYNCED), 0.25);
+        assert_eq!(v["ok"], false, "{v}");
+        assert_eq!(v["source"], "ntpsec");
+        let why = v["why"].to_string();
+        for part in [
+            "leap \\\"11\\\"",
+            "stratum 16",
+            "peer 0",
+            "refid \\\"INIT\\\"",
+        ] {
+            assert!(why.contains(part), "{part} missing from {why}");
+        }
+    }
+
+    #[test]
+    fn ntpsec_synced_passes_although_the_status_word_says_sync_unspec() {
+        assert!(NTPQ_RV_SYNCED.contains("sync_unspec"));
+        let v = clock_preflight_ntpsec(Some(NTPQ_RV_SYNCED), 0.25);
+        assert_eq!(v["ok"], true, "{v}");
+        assert_eq!(v["stratum"], 4);
+        assert_eq!(v["peer"], 17767);
+        assert_eq!(v["ref_id"], "192.168.98.1");
+        // worked by hand, in ms: |-1.33888| + 7.03 + 17.2 / 2 = 16.96888 ms = 0.01696888 s
+        let e = v["max_error_s"].as_f64().unwrap();
+        assert!((e - 0.016_968_88).abs() < 1e-9, "{e}");
+        assert!(
+            (v["offset_s"].as_f64().unwrap() + 0.001_338_88).abs() < 1e-12,
+            "{v}"
+        );
+    }
+
+    /// Each case changes one value of the synchronised capture, and each must refuse with its own reason.
+    #[test]
+    fn ntpsec_gate_refuses_each_unsynchronised_or_unbounded_field() {
+        let with = |from: &str, to: &str| {
+            assert!(NTPQ_RV_SYNCED.contains(from), "fixture lacks {from}");
+            clock_preflight_ntpsec(Some(&NTPQ_RV_SYNCED.replacen(from, to, 1)), 0.25)
+        };
+        let cases = [
+            ("leap=00,", "leap=11,", "leap \"11\""),
+            ("leap=00,", "leap=01,", "leap \"01\""),
+            ("stratum=4,", "stratum=16,", "stratum 16"),
+            ("peer=17767,", "peer=0,", "peer 0"),
+            (
+                "refid=192.168.98.1,",
+                "refid=INIT,",
+                "names no real time source",
+            ),
+            (
+                "refid=192.168.98.1,",
+                "refid=.INIT.,",
+                "names no real time source",
+            ),
+            (
+                "refid=192.168.98.1,",
+                "refid=.step.,",
+                "names no real time source",
+            ),
+            (
+                "refid=192.168.98.1,",
+                "refid=127.127.1.0,",
+                "names no real time source",
+            ),
+            (
+                "refid=192.168.98.1,",
+                "refid=,",
+                "names no real time source",
+            ),
+            // 300 ms offset alone: 0.3 + 0.00703 + 0.0086 > 0.25 s
+            ("offset=-1.33888,", "offset=300.0,", "worst-case error"),
+            ("rootdisp=7.03,", "rootdisp=nan,", "rootdisp"),
+            ("rootdelay=17.2,", "", "rootdelay"),
+            ("peer=17767,", "peer=x,", "peer Some(\"x\")"),
+        ];
+        for (from, to, reason) in cases {
+            let v = with(from, to);
+            assert_eq!(v["ok"], false, "{from} -> {to}: {v}");
+            let why: Vec<String> = v["why"]
+                .as_array()
+                .unwrap()
+                .iter()
+                .map(|w| w.as_str().unwrap().to_owned())
+                .collect();
+            assert!(
+                why.iter().any(|w| w.contains(reason)),
+                "{from} -> {to}: {reason} not in {why:?}"
+            );
+        }
+        // the milliseconds really are converted: a 200 ms offset is 0.2 s, in bounds at 0.25 s only as seconds
+        // (0.2 + 0.00703 + 0.0086 = 0.21563 s)
+        assert_eq!(with("offset=-1.33888,", "offset=200.0,")["ok"], true);
+        assert_eq!(clock_preflight_ntpsec(None, 0.25)["ok"], false);
+        assert_eq!(clock_preflight_ntpsec(Some("garbage"), 0.25)["ok"], false);
+        assert_eq!(clock_preflight_ntpsec(Some(""), 0.25)["ok"], false);
+    }
+
+    /// A fake tool: its name and what running it returns.
+    type FakeTool<'a> = (&'a str, fn() -> Tool);
+
+    /// A runner standing in for `run_tool`, recording every tool asked.
+    fn runner<'a>(
+        calls: &'a std::cell::RefCell<Vec<String>>,
+        tools: &'a [FakeTool<'a>],
+    ) -> impl Fn(&str, &[&str]) -> Tool + 'a {
+        move |prog: &str, args: &[&str]| {
+            calls
+                .borrow_mut()
+                .push(format!("{prog} {}", args.join(" ")));
+            tools
+                .iter()
+                .find(|(p, _)| *p == prog)
+                .map_or(Tool::Absent, |(_, f)| f())
+        }
+    }
+
+    fn ran(stdout: &str) -> Tool {
+        Tool::Ran {
+            code: Some(0),
+            stdout: stdout.to_owned(),
+            stderr: String::new(),
+        }
+    }
+
+    /// The XO's case (4 November 2026): timedatectl says synchronised, ntpd says not. The command must ask chronyc
+    /// (absent on the card), then ntpq, never timedatectl, and refuse; with the synchronised capture it passes.
+    #[test]
+    fn ntpsec_unsynced_refuses_although_timedatectl_says_synced_end_to_end() {
+        let timedatectl: fn() -> Tool = || ran("NTPSynchronized=yes\n");
+        for (rv, ok) in [
+            ((|| ran(NTPQ_RV_UNSYNCED)) as fn() -> Tool, false),
+            (|| ran(NTPQ_RV_SYNCED), true),
+        ] {
+            let calls = std::cell::RefCell::new(Vec::new());
+            let tools = [("ntpq", rv), ("timedatectl", timedatectl)];
+            let v = clock_preflight_cmd(&runner(&calls, &tools), 0.25);
+            assert_eq!(v["ok"], ok, "{v}");
+            assert_eq!(v["source"], "ntpsec");
+            assert_eq!(
+                *calls.borrow(),
+                vec!["chronyc -c tracking".to_owned(), "ntpq -n -c rv".to_owned()]
+            );
+        }
+    }
+
+    /// ntpd is asked only when chronyc is not installed; any other chronyc outcome is decided (and here refused) by
+    /// the chrony gate, never by falling back to ntpq.
+    #[test]
+    fn ntpq_is_asked_only_when_chronyc_is_absent() {
+        assert_eq!(pick_clock_source(&Tool::Absent), ClockSource::Ntpsec);
+        let failing = [
+            Tool::Ran {
+                code: Some(1),
+                stdout: String::new(),
+                stderr: "506 Cannot talk to daemon".to_owned(),
+            },
+            Tool::Ran {
+                code: None,
+                stdout: String::new(),
+                stderr: String::new(),
+            },
+            Tool::Timeout,
+            Tool::SpawnError("permission denied".to_owned()),
+        ];
+        for t in &failing {
+            assert_eq!(pick_clock_source(t), ClockSource::Chrony, "{t:?}");
+        }
+        let fail: fn() -> Tool = || Tool::Timeout;
+        let synced: fn() -> Tool = || ran(NTPQ_RV_SYNCED);
+        let calls = std::cell::RefCell::new(Vec::new());
+        let tools = [("chronyc", fail), ("ntpq", synced)];
+        let v = clock_preflight_cmd(&runner(&calls, &tools), 0.25);
+        assert_eq!(v["ok"], false, "{v}");
+        assert_eq!(v["source"], "chrony");
+        assert_eq!(*calls.borrow(), vec!["chronyc -c tracking".to_owned()]);
+        // chrony present and synchronised: the chrony gate decides and passes
+        let chrony_ok: fn() -> Tool = || {
+            ran(
+                "A9FEA97B,169.254.169.123,4,1730592000.1,0.000100,0.0,0.1,1.2,0.0,0.0,0.001,0.0002,64.0,Normal\n",
+            )
+        };
+        let calls = std::cell::RefCell::new(Vec::new());
+        let tools = [("chronyc", chrony_ok), ("ntpq", synced)];
+        let v = clock_preflight_cmd(&runner(&calls, &tools), 0.25);
+        assert_eq!(
+            (v["ok"].clone(), v["source"].clone()),
+            (json!(true), json!("chrony"))
+        );
+        // neither installed: refused, naming both
+        let calls = std::cell::RefCell::new(Vec::new());
+        let v = clock_preflight_cmd(&runner(&calls, &[]), 0.25);
+        assert_eq!(v["ok"], false);
+        assert!(
+            v["why"].to_string().contains("neither chronyc nor ntpq"),
+            "{v}"
         );
     }
 }
