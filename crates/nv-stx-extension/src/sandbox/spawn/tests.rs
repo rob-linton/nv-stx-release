@@ -273,7 +273,7 @@ fn probes_do_not_allocate_after_clone() {
             "Vec::",
             "String::",
             "Box::new",
-            // SEAM-16 0.22 (the #540 follow-up): the other common allocating constructs
+            // the other common allocating constructs (nv-stx's #557 advisory, in SEAM-16 0.22)
             "collect",
             "PathBuf",
             "to_path_buf",

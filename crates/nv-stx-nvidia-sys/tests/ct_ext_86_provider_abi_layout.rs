@@ -104,7 +104,7 @@ fn quoted_includes(text: &str) -> Vec<&str> {
 
 #[test]
 fn ct_ext_86_the_provider_header_includes_by_name_only() {
-    // SEAM-16 0.22 §3.19.4: the normative header names the shared header, never a path into this repository, so a
+    // Rule (SEAM-16 §3.19.4, 0.22): the normative header names the shared header, never a path into this repository, so a
     // provider author can copy schemas/ffi/ elsewhere. The paired positive is the layout test above: it compiles this
     // header with native/include on the include path, so a by-name include that the build cannot resolve fails there.
     let names = quoted_includes(HEADER);
