@@ -288,18 +288,15 @@ pub fn validate_definition(d: &RunDefinition) -> Result<(), Vec<String>> {
     }
     // SEAM-19 INV-DEP-67: the guard reads IP counters only of nv-stx units and slices, or units this run created; the
     // name reaches `systemctl show` as one argv element, from a closed character set.
-    for u in &d.ip_accounting_units {
-        let named = u.starts_with("nv-stx-")
-            || (u.starts_with("nvstx") && u.ends_with(".slice"))
-            || d.created_units.contains(u);
-        let safe = !u.is_empty()
-            && !u.starts_with('-')
-            && u.bytes()
-                .all(|b| b.is_ascii_alphanumeric() || b"-_.@".contains(&b));
-        if !(named && safe) {
+    for (i, u) in d.ip_accounting_units.iter().enumerate() {
+        let named = ip_unit_is_nv_stx(u) || d.created_units.contains(u);
+        if !(named && ip_unit_is_safe(u)) {
             e.push(format!(
                 "ip_accounting_units: `{u}` is neither an nv-stx unit or slice nor created by this run"
             ));
+        }
+        if d.ip_accounting_units[..i].contains(u) {
+            e.push(format!("ip_accounting_units: `{u}` is listed twice"));
         }
     }
     // SEAM-19 INV-DEP-59: the profiles stay separate; neither borrows the other's device fields.
@@ -745,7 +742,8 @@ pub enum IpSample {
         /// The counters.
         counters: IpCounters,
     },
-    /// No reading: `not-loaded`, `accounting-off`, `no-invocation-id`, `unreadable:<property>` or `not-run`.
+    /// No reading: `not-loaded`, `accounting-off`, `no-invocation-id`, `unreadable:<property>`, or `not-run` (the
+    /// guard ended before the workload ran, so it took no reading).
     Unavailable {
         /// Why.
         reason: String,
@@ -871,6 +869,27 @@ fn counter_delta(s: &IpCounters, e: &IpCounters) -> Option<IpCounters> {
         egress_bytes: e.egress_bytes.checked_sub(s.egress_bytes)?,
         ingress_bytes: e.ingress_bytes.checked_sub(s.ingress_bytes)?,
     })
+}
+
+/// An nv-stx unit (`nv-stx-*`) or slice (`nvstx*.slice`) by name.
+fn ip_unit_is_nv_stx(u: &str) -> bool {
+    u.starts_with("nv-stx-") || (u.starts_with("nvstx") && u.ends_with(".slice"))
+}
+
+/// A unit name that reaches `systemctl show` as one argv element: non-empty, no leading `-`, `[A-Za-z0-9-_.@]` only.
+fn ip_unit_is_safe(u: &str) -> bool {
+    !u.is_empty()
+        && !u.starts_with('-')
+        && u.bytes()
+            .all(|b| b.is_ascii_alphanumeric() || b"-_.@".contains(&b))
+}
+
+/// Whether a run record of `run_id` may carry an IP window for `unit`: an nv-stx unit or slice, or a unit the run
+/// created (`run-<run_id>-<name>`), in the safe character set (SEAM-19 INV-DEP-67; `evidence validate`).
+pub fn ip_unit_allowed(unit: &str, run_id: &str) -> bool {
+    let own = format!("run-{run_id}-");
+    let created = unit.strip_prefix(&own).is_some_and(|rest| !rest.is_empty());
+    (ip_unit_is_nv_stx(unit) || created) && ip_unit_is_safe(unit)
 }
 
 /// A window whose delta is not the one its readings give (a recorded window is re-derived, never trusted).
@@ -1681,6 +1700,19 @@ mod tests {
             "",
         ] {
             assert!(with(&[bad], &[]).is_err(), "{bad:?} accepted");
+        }
+        // A unit listed twice is refused (the result map would silently collapse it).
+        assert!(with(&["nvstx.slice", "nvstx.slice"], &[]).is_err());
+        // The record-side rule: nv-stx units and slices and the run's own units, nothing else.
+        assert!(ip_unit_allowed("nvstx.slice", "r1") && ip_unit_allowed("run-r1-pc.service", "r1"));
+        for bad in [
+            "kubelet.service",
+            "run-r2-pc.service",
+            "run-r1-",
+            "nv-stx-a b",
+            "-nvstx.slice",
+        ] {
+            assert!(!ip_unit_allowed(bad, "r1"), "{bad:?} allowed");
         }
         // An empty list is left out of a serialized definition, so an older guard still parses it.
         let text = serde_json::to_string(&def()).unwrap();

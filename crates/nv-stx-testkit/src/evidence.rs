@@ -604,6 +604,11 @@ pub fn validate(r: &RunRecord) -> Verdict {
     // SEAM-19 INV-DEP-67: a recorded IP window's delta is the one its readings give (one invocation, end - start, no
     // decrease), never taken on trust.
     for (unit, w) in &r.ip_accounting {
+        if !crate::guard::ip_unit_allowed(unit, &r.run_id) {
+            err(format!(
+                "ip_accounting {unit}: neither an nv-stx unit or slice nor a unit this run created"
+            ));
+        }
         for m in crate::guard::ip_window_errors(unit, w) {
             err(m);
         }
@@ -1644,6 +1649,38 @@ mod tests {
     }
 
     /// A generic-host record built from the valid card fixture: an x86_64 metal host, no card.
+    /// SEAM-19 INV-DEP-67: a record carries IP windows only for nv-stx units and slices or the run's own units.
+    #[test]
+    fn ip_accounting_keys_are_nv_stx_units_or_the_runs_own() {
+        let base = parse(&fault_run()).unwrap();
+        assert!(validate(&base).is_valid(), "{:?}", validate(&base));
+        let gone = || crate::guard::IpSample::Unavailable {
+            reason: "not-loaded".into(),
+        };
+        let with = |unit: String| {
+            let mut r = base.clone();
+            r.ip_accounting = [(unit, crate::guard::ip_window(gone(), gone()))].into();
+            validate(&r)
+        };
+        let own = format!("run-{}-pc.service", base.run_id);
+        for good in [
+            "nvstx.slice".to_owned(),
+            "nv-stx-agent.service".to_owned(),
+            own,
+        ] {
+            assert!(
+                with(good.clone()).is_valid(),
+                "{good}: {:?}",
+                with(good.clone())
+            );
+        }
+        let v = with("kubelet.service".into());
+        assert!(
+            v.errors.len() == 1 && v.errors[0].starts_with("ip_accounting kubelet.service"),
+            "{v:?}"
+        );
+    }
+
     fn generic(level: &str) -> Value {
         let mut v = valid();
         v["level"] = json!(level);
