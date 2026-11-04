@@ -409,6 +409,43 @@ fn d92_leases_carry_the_admitted_scope() {
     assert!(spare.iter().all(|b| *b == 0), "a reused slot is zeroed");
 }
 
+/// DENY: a window the channel refuses (here another stream's) aborts the stream, and every lease parked behind its
+/// outstanding grants is released at once, while the stream object still exists; PRESERVE: before the abort, both
+/// grants held a slot each.
+#[test]
+fn d92_an_abort_releases_every_parked_lease() {
+    let p = pools(3);
+    let foreign = frames(9, &body(1_000, 9));
+    let mut src: &[u8] = &foreign;
+    let mut ing = Ingress::new(&p, ctx(A), exec_gen(), binding(8), 2).unwrap();
+    ing.grant_window().unwrap();
+    ing.grant_window().unwrap();
+    assert_eq!(p.ingress.available(), 1, "each grant holds a slot");
+    let mut reader = Reader::new(&mut src, binding(8), None);
+    let mut sink = Collect(Vec::new());
+    let e = ing.recv_window(&mut reader, &mut sink).unwrap_err();
+    assert!(
+        matches!(
+            e,
+            WindowError::Channel(ChannelError::WrongStream { got: 9 })
+        ),
+        "{e:?}"
+    );
+    assert!(
+        sink.0.is_empty(),
+        "nothing of another stream reached the sink"
+    );
+    assert_eq!(
+        p.ingress.available(),
+        3,
+        "the abort released every parked lease"
+    );
+    assert!(matches!(
+        ing.grant_window(),
+        Err(WindowError::Transport(TransportError::StreamTerminated))
+    ));
+}
+
 /// The binding must name the leases' execution and fit a slot; budgets outside the window range or with no slot are
 /// refused.
 #[test]
