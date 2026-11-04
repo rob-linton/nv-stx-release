@@ -2,6 +2,12 @@
 //! each validates off card, each card-guard definition validates, each would pass the card target's checks once the
 //! window adds provenance, the measure plan reads `nvstx.slice` and owns its two transient units, and every step and
 //! output marker a plan relies on exists in `ct84-card.sh`. This is not a card run and is never evidence of one.
+#![allow(
+    clippy::unwrap_used,
+    clippy::expect_used,
+    clippy::panic,
+    clippy::indexing_slicing
+)]
 
 use nv_stx_testkit::guard::{OnThrottle, validate_definition};
 use nv_stx_testkit::runner::{
