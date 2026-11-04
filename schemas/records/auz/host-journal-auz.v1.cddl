@@ -25,8 +25,8 @@ local-account-verifier-v1 = {
   9 => [0*4 node-local-role],     ; node roles: sorted strictly ascending (bytewise), so unique
 }
 credential-state = 1 / 2 / 3      ; 1 active, 2 disabled, 3 revoked
-; The rows of the SEAM-14 §3.19 node-role table (the Node row of §3.9 points to it) whose "Obtained by" is a
-; node-local account. That table stays the registry;
+; The rows of the SEAM-14 §3.19 node-role table (the table after "Node roles evaluated by the built-in
+; `NodeAdminEvaluator`") whose "Obtained by" cell begins with `node-local account`. That table stays the registry;
 ; the S4b codec test checks that this list equals its node-local-account rows.
 node-local-role = "node.admin" / "node.kms-officer" / "node.operator" / "node.read-only"
 ; Anything outside these rules (a login, verifier or role CDDL admits but SEAM-14 does not, any other role text, an
