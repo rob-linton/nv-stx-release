@@ -584,10 +584,18 @@ impl EncodedStore for RoundTripStore {
         {
             return Err(mismatch());
         }
-        let range = req.range.unwrap_or(StoredRange {
+        // Rule (SEAM-04 §3.17 step 4, 0.12): a whole read is the payload with no blocks. The round trip reads whole
+        // records only (every leaf covers its record); this double keeps no block table, so a range read is a harness
+        // misuse, refused loudly rather than answered without its covering window's CRCs
+        assert!(
+            req.range.is_none(),
+            "harness: RoundTripStore serves whole-record reads only, got {:?}",
+            req.range
+        );
+        let range = StoredRange {
             start: 0,
             len: payload.len() as u64,
-        });
+        };
         let end = range.end_within(payload.len() as u64)?;
         let (out, _) = buf
             .split_at_mut_checked(range.len as usize)
@@ -597,6 +605,7 @@ impl EncodedStore for RoundTripStore {
             header: header.clone(),
             payload: out,
             verified: range,
+            blocks: None,
         })
     }
 }
