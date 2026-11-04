@@ -1,7 +1,8 @@
-//! `AuthError` (SEAM-14 §3.1 `src/error.rs`, §6). Each variant maps to one §6 `AUZ_*` code; the SEAM-20 fragment
-//! `schemas/errors/auz.v1.toml` that registers them does not exist yet, so `code()` is checked against the §6 table.
+//! `AuthError` (SEAM-14 §3.1 `src/error.rs`, §6). Each variant maps to one §6 `AUZ_*` code, checked against the §6
+//! table here and against the SEAM-20 fragment `schemas/errors/auz.v1.toml` by `tests/auz_error_registry.rs`.
 //! Variants arrive with the module that raises them: `s3cred` (§3.8), `local` (§3.4) and its login-attempt throttle
-//! `local::limiter` (§3.5.1, `RateLimited`), and `token`/`session` (§3.7, the token and session codes).
+//! `local::limiter` (§3.5.1, `RateLimited`), `token`/`session` (§3.7, the token and session codes) and
+//! `node::bootstrap` (§3.19, `BootstrapClosed`).
 
 /// Why an authentication or authorization operation was refused.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -21,9 +22,11 @@ pub enum AuthError {
     /// `AUZ_DEPENDENCY_UNAVAILABLE`: a dependency failed, such as the `s3-credential-seal` ring that opens a sealed
     /// secret (§6: new derivations fail 503).
     DependencyUnavailable,
-    /// A caller-contract violation with no `AUZ_*` code: a SigV4 date or region outside its SEAM-07 §3.6.4 bound, or
-    /// a signing scope already past its validity. nv-stx-lb checks those bounds before it calls, so the host renders
-    /// this as a SEAM-20 invalid-argument fault.
+    /// A caller-contract violation with no `AUZ_*` code: an argument outside its documented grammar or bound, or a call
+    /// its contract forbids. The host renders it as a SEAM-20 invalid-argument fault, and each function's `# Errors`
+    /// names its own cases. Examples: a SigV4 date or region outside its SEAM-07 §3.6.4 bound (which nv-stx-lb checks
+    /// before it calls); a login name or a new password outside §3.3/§3.4's rules; and `node::bootstrap`'s refusals of
+    /// a second claim, of a renew presented with the claim secret, and of a login the store reports taken.
     InvalidInput,
     /// `AUZ_LOGIN_FAILED`: a login did not verify (§3.4). The same answer, after the same work, for a wrong password,
     /// an unknown login and a disabled, revoked or other-realm credential (INV-AUZ-41).
@@ -50,6 +53,10 @@ pub enum AuthError {
     SessionRevoked,
     /// `AUZ_PRINCIPAL_INACTIVE`: the session's principal is absent or not active.
     PrincipalInactive,
+    /// `AUZ_BOOTSTRAP_CLOSED`, rendered `not_found`: the node activation claim is consumed, unknown, or its secret is
+    /// wrong or malformed, or the node realm already has an administrator (§3.19; SEAM-17 §3.10.3). One answer for
+    /// each, so a refused consume reveals nothing about the claim's state.
+    BootstrapClosed,
 }
 
 impl AuthError {
@@ -70,11 +77,12 @@ impl AuthError {
             Self::TokenExpired => Some("AUZ_TOKEN_EXPIRED"),
             Self::SessionRevoked => Some("AUZ_SESSION_REVOKED"),
             Self::PrincipalInactive => Some("AUZ_PRINCIPAL_INACTIVE"),
+            Self::BootstrapClosed => Some("AUZ_BOOTSTRAP_CLOSED"),
         }
     }
 
     /// Every variant, for the §6 table test.
-    pub const ALL: [AuthError; 14] = [
+    pub const ALL: [AuthError; 15] = [
         Self::CredentialUnknown,
         Self::CredentialRevoked,
         Self::ServiceNotAssigned,
@@ -89,6 +97,7 @@ impl AuthError {
         Self::TokenExpired,
         Self::SessionRevoked,
         Self::PrincipalInactive,
+        Self::BootstrapClosed,
     ];
 }
 
