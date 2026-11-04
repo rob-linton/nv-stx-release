@@ -345,7 +345,6 @@ mod tests {
     fn ct_err_02_io_retry_and_effect() {
         use crate::ReconcileRef;
         use crate::io;
-        use crate::map::problem::http_status_for;
         use crate::map::rpc::{Call, PeerDefect, decode_status};
 
         let commit = ReconcileRef::Commit { commit_id: 0x5EED };
@@ -370,10 +369,15 @@ mod tests {
         assert_eq!(d.reconcile, Some(commit));
         assert!(d.defects.is_empty(), "{:?}", d.defects);
 
-        let status = |c: ErrorCode| http_status_for(lookup(c).expect("registered"));
-        assert_eq!(status(io::IO_PRECONDITION_FAILED), 412);
-        assert_eq!(status(io::IO_PUBLISH_CONFLICT), 503);
-        assert_eq!(status(io::IO_GENERATION_EXISTS), 500);
+        // `map::problem` (the §3.21 HTTP table) exists only with the crate's `serde` feature.
+        #[cfg(feature = "serde")]
+        {
+            use crate::map::problem::http_status_for;
+            let status = |c: ErrorCode| http_status_for(lookup(c).expect("registered"));
+            assert_eq!(status(io::IO_PRECONDITION_FAILED), 412);
+            assert_eq!(status(io::IO_PUBLISH_CONFLICT), 503);
+            assert_eq!(status(io::IO_GENERATION_EXISTS), 500);
+        }
 
         let g = lookup(io::IO_GENERATION_EXISTS).expect("registered");
         assert!(g.allows_retry(RetryClass::No), "paired positive");
