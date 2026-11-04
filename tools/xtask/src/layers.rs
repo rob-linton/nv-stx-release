@@ -3109,7 +3109,8 @@ fn ids_mint_sites(
         Regex::new(r"\bids\b"),
         Regex::new(r"\bmint\b"),
         Regex::new(r"\bids\s*::\s*\*"),
-        Regex::new(r"\bids\s*::\s*\{[^}]*\bself\s+as\b"),
+        // SEAM-01 INV-WS-40: (0.62, /check-gaps on 13291be7) read to the statement's end, past an inner group
+        Regex::new(r"\bids\s*::\s*\{[^;]*\bself\s+as\b"),
     ) {
         for m in re.find_iter(code) {
             use_spans.push((m.start(), m.end()));
@@ -4053,16 +4054,31 @@ fn dev_only_name_sites(
             .copied()
             .collect::<Vec<_>>()
             .join("|");
+        // (the re-verify of 13291be7: a flat header regex read `where fn() -> Own {` as the implementing type) an
+        // `impl … for` is read by the bracket-aware [`impl_items`]: its implementing type's path ends in an own type
+        // right before the body (no generic arguments, no `where` clause), unambiguous, not qualified, not pasted; an
+        // inherent `impl Own {` by a regex whose generics hold no `<`, `>` or brace
         let own_impls: Vec<(usize, usize)> = if owns {
-            Regex::new(&format!(
-                r"\bimpl\b(?:\s*<[^{{;]*?>)?(?:[^{{;]*\bfor\b)?\s*(?:(?:::\s*)?(?:{IDENT})\s*::\s*)*(?:{own_names})\s*\{{"
-            ))
-            .map(|re| {
-                re.find_iter(code)
-                    .map(|m| brace_span(b, m.end() - 1))
-                    .collect()
-            })
-            .unwrap_or_default()
+            let own_ty = |s: &str| s != "Self" && own.contains(&s);
+            let mut spans: Vec<(usize, usize)> = impl_items(code)
+                .iter()
+                .filter(|i| {
+                    !i.pasted()
+                        && i.other_types.is_empty()
+                        && i.for_type
+                            .as_ref()
+                            .and_then(|p| p.last())
+                            .is_some_and(|s| own_ty(s))
+                        && ident_before(code, i.body.0).is_some_and(|(id, _)| own_ty(id))
+                })
+                .map(|i| i.body)
+                .collect();
+            if let Ok(re) = Regex::new(&format!(
+                r"\bimpl\s*(?:<[^<>{{}};]*>)?\s*(?:(?:::\s*)?(?:{IDENT})\s*::\s*)*(?:{own_names})\s*\{{"
+            )) {
+                spans.extend(re.find_iter(code).map(|m| brace_span(b, m.end() - 1)));
+            }
+            spans
         } else {
             Vec::new()
         };
@@ -4084,7 +4100,15 @@ fn dev_only_name_sites(
                 let e = skip_ws_back(b, s);
                 if e >= 2 && &b[e - 2..e] == b"::" {
                     match ident_before(code, e - 2) {
-                        Some((_, s2)) if s2 == 0 || b[s2 - 1].is_ascii() => s = s2,
+                        // (/check-your-work on 13291be7) a segment before the own type is a module, never `Self`
+                        // or a type-like name: `Self::LbAdapterFixture::for_test` and `T::LbAdapterFixture::for_test`
+                        // reach an associated type
+                        Some((seg, s2))
+                            if (s2 == 0 || b[s2 - 1].is_ascii())
+                                && !seg.starts_with(|c: char| c.is_ascii_uppercase()) =>
+                        {
+                            s = s2
+                        }
                         Some(_) => return false,
                         None => s = e - 2,
                     }
@@ -4207,7 +4231,7 @@ fn renames(code: &str, ty: &str) -> bool {
 
 /// [`renames`], except that an alias naming `ty` only inside the generic arguments of its readable right-hand side
 /// (`type FxHost = MetaHost<&'static Ty>;`) is no rename: a `use … as`, an alias whose path has `ty` as a segment, one
-/// that names `ty` in its own generics or `where` clause (`type X<T = Ty> = T;`), a qualified-path right-hand side
+/// that names `ty` in its own generics or a leading `where` clause (`type X<T = Ty> = T;`), a qualified-path right-hand side
 /// naming it (`<Wrap<Ty> as Pick>::Out`), a `[<…>]` piece and an alias the reader cannot cut or read as a path still
 /// are (SEAM-01 0.62). Only a grantee's whole-test file uses it, where the
 /// constructor is allowed on every route.
@@ -6270,6 +6294,12 @@ mod tests {
         deny(
             "nv-stx-lb",
             "use nv_stx_kernel::ids::{self as k};",
+            "renames nv-stx-kernel::ids",
+        );
+        // SEAM-01 0.62 (/check-gaps on 13291be7): past an inner group
+        deny(
+            "nv-stx-lb",
+            "use nv_stx_kernel::ids::{{}, self as k};",
             "renames nv-stx-kernel::ids",
         );
         deny(
@@ -9023,6 +9053,19 @@ mod tests {
         ] {
             assert!(!cp019(src).is_empty(), "{src}");
         }
+        // DENY (/check-gaps task 13): generic arguments on a dev-only type in a non-grantee's test code, where only the
+        // typed patterns run; first, so a mutant of the typed patterns is measured here
+        for src in [
+            "fn f() { let _ = <nv_stx_metadata::MetadataScope<>>::for_test(p); }\n",
+            "fn f() { let _ = <nv_stx_metadata::MetadataScope::<>>::for_test(p); }\n",
+        ] {
+            let e = dev_only_constructor_violations("nv-stx-lb", "tests/t.rs", src, false, &l);
+            assert!(
+                e.iter()
+                    .any(|x| x.contains("reaches MetadataScope::for_test (a qualified path)")),
+                "{src}: {e:#?}"
+            );
+        }
         assert!(
             kernel_only_constructor_violations(
                 "nv-stx-lb",
@@ -9050,6 +9093,13 @@ mod tests {
             "impl LbAdapterFixture { fn g() { impl Mk for Id<M> { fn mk() -> Self { Self::for_test(p) } } } }\n",
             "fn f() { let _ = ÄLbAdapterFixture::for_test(p); }\n",
             "fn f() { let _ = $t::LbAdapterFixture::for_test(p); }\n",
+            // the re-verify of 13291be7 (MED-1): a where clause ending in `-> LbAdapterFixture {`
+            "pub type Id<T> = T;\nimpl<> Mk for Id<nv_stx_metadata::MetadataScope> where fn() -> LbAdapterFixture: Fn() -> LbAdapterFixture { fn mk(p: u8) -> Self { Self::for_test(p) } }\n",
+            // /check-your-work on 13291be7: an associated type through `Self::` or a type parameter
+            "pub type Id<T> = T;\nimpl Pick for Id<nv_stx_metadata::MetadataScope> { type LbAdapterFixture = Self; fn g(p: P) -> Self { Self::LbAdapterFixture::for_test(p) } }\n",
+            "fn f<T: Pick>(p: P) { let _ = T::LbAdapterFixture::for_test(p); }\n",
+            // /check-security LOW-A on 13291be7: the associated type fixed by the bound
+            "pub fn f<P: Pick<LbAdapterFixture = nv_stx_metadata::MetadataScope>>(p: u8) { let _ = P::LbAdapterFixture::for_test(p); }\n",
         ] {
             assert!(
                 cp019(src)
@@ -9070,19 +9120,8 @@ mod tests {
                 "{src}"
             );
         }
-        for src in [
-            "fn f() { let _ = <nv_stx_metadata::MetadataScope<>>::for_test(p); }\n",
-            "fn f() { let _ = <nv_stx_metadata::MetadataScope::<>>::for_test(p); }\n",
-        ] {
-            let e = dev_only_constructor_violations("nv-stx-lb", "tests/t.rs", src, false, &l);
-            assert!(
-                e.iter()
-                    .any(|x| x.contains("reaches MetadataScope::for_test (a qualified path)")),
-                "{src}: {e:#?}"
-            );
-        }
-        // PRESERVE: the owner's own type and `Self`, plain or path-qualified, in its product code; after `=>` or `->`;
-        // `Self` in an impl of a trait for the own type
+        // PRESERVE: the owner's own type and `Self`, plain or path-qualified, in its product code; after `=>`; `Self` in
+        // an impl of a trait for the own type
         for src in [
             "fn f() { let _ = LbAdapterFixture::for_test(p); }\n",
             "fn f() { let _ = crate::test_doubles::LbAdapterFixture::for_test(p); }\n",
@@ -9090,6 +9129,7 @@ mod tests {
             "fn f(o: Option<u8>) { match o { Some(p) => test_doubles::LbAdapterFixture::for_test(p), None => g() } }\n",
             "fn f() -> LbAdapterFixture { ::nv_stx_cp_019_tikv_metadata::LbAdapterFixture::for_test(p) }\n",
             "impl Clone for LbAdapterFixture { fn clone(&self) -> Self { Self::for_test(p) } }\n",
+            "impl<'a> Tr<'a, [u8; 2]> for test_doubles::LbAdapterFixture { fn g() -> Self { Self::for_test(p) } }\n",
         ] {
             assert!(cp019(src).is_empty(), "{src}: {:#?}", cp019(src));
         }
@@ -9120,6 +9160,8 @@ mod tests {
             "type W = <Wrap<LbAdapterFixture> as Pick>::Out;\n",
             "item! { type X = LbAdapterFixture }\n",
             "use nv_stx_cp_019_tikv_metadata::LbAdapterFixture as F;\n",
+            "use nv_stx_cp_019_tikv_metadata::LbAdapterFixture::{{}, self as F};\n",
+            "type X = MetaHost<[<LbAdapter Fixture>]>;\n",
         ] {
             assert!(renamed("nv-stx-storage", "tests/t.rs", src, false), "{src}");
         }
