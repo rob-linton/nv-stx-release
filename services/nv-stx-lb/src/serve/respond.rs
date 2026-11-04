@@ -251,7 +251,8 @@ pub(crate) async fn connection(
     // the head deadline starts when the handshake completes
     let head = tokio::time::timeout(limits.head, read_head(&mut tls, &mut buf)).await;
     let head_only = matches!(head, Ok(Ok((Head::Complete | Head::Capped, n))) if buf.get(..n).is_some_and(|h| h.starts_with(b"HEAD ")));
-    // the head may carry an Authorization value (secret-class, SEAM-08 INV-RPC-19): it is not kept
+    // the head may carry an Authorization value (secret-class, SEAM-08 INV-RPC-19): the lb's own copy is wiped here
+    // (rustls's received-plaintext buffers are its own and are freed unwiped)
     buf.zeroize();
     let capped = match head {
         Ok(Ok((Head::Complete, _))) => false,
