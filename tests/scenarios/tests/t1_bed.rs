@@ -184,20 +184,35 @@ fn bed_preconditions_fail_closed_and_name_what_is_missing() {
     std::fs::write(&old_m, "case $1 in\n  start) ;;\n  stop) ;;\nesac\n").unwrap();
     std::fs::write(&old_k, "# t1_profile.py start --arm nv-stx|minio\n").unwrap();
     let c = cfg(&old_m, &old_k);
-    let (rc, _, err) = cli(&["precheck", "--mode", "bed", "--config", c.to_str().unwrap()]);
+    let (rc, out, err) = cli(&["precheck", "--mode", "bed", "--config", c.to_str().unwrap()]);
     assert_eq!(rc, 3, "{err}");
-    for id in [
-        "D1 ",
-        "D11 ",
-        "D12 ",
-        "warp ",
-        "nvstx-launcher ",
-        "A3.1 ",
-        "ssh-key ",
-        "A2.2 ",
-    ] {
-        assert!(err.contains(id), "{id} not named: {err}");
+    let all = [
+        "D1",
+        "D11",
+        "D12",
+        "warp",
+        "nvstx-launcher",
+        "A3.1",
+        "A3.1-storage",
+        "D9-storage-cli",
+        "ssh-key",
+        "A2.2",
+        "nvstx-local-start",
+        "nvstx-local-object",
+    ];
+    for id in all {
+        assert!(err.contains(&format!("{id} (")), "{id} not named: {err}");
     }
+    // the exact set: every bed row is red in this empty config, and no row is missing or extra
+    let doc: Value = serde_json::from_str(&out).unwrap();
+    let red: Vec<&str> = doc["checks"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .filter(|c| c["ok"] == false)
+        .map(|c| c["id"].as_str().unwrap())
+        .collect();
+    assert_eq!(red, all, "{out}");
     // rehearsal mode reports the same gaps but proceeds (glue, recorded)
     let (rc, out, _) = cli(&[
         "precheck",
@@ -496,6 +511,245 @@ print(json.dumps(out))"
         r["preserve"][1].as_u64().unwrap() > 0,
         "the configuration started: {r}"
     );
+    std::fs::remove_dir_all(d).unwrap();
+}
+
+/// The bed procedure's nv-stx arm after the storage CLI swap (D9-1a): storage's config needs a metadata plane, and the
+/// bed's PD/TiKV is a follow-up. DENY: with no `nvstx_meta` block, `arm_start` is NoData ("no bed metadata plane yet")
+/// and the launcher is never run. PRESERVE (paired): with the block, the launcher's start is run and the arm.env
+/// written carries the PD endpoints and the storage-service, metadata and trust paths, and no credential fixture
+/// (XO Q1 (b)); the trust bundle is the session CA followed by the meta CA. A recording transport, no host touched.
+#[test]
+fn the_nvstx_arm_needs_a_metadata_plane_and_carries_no_credential() {
+    let d = scratch("nvstx-meta");
+    let r = py(&format!(
+        "import os\nimport t1_bed, t1_bed_run\nd = {d:?}\n\
+class T:\n    def __init__(self): self.calls = []; self.puts = []\n    def run(self, h, argv, timeout=0, env=None):\n        self.calls.append(argv); return 0, '', ''\n    def put(self, h, src, dst): self.puts.append(dst)\n    def get(self, *a): pass\n\
+os.makedirs(os.path.join(d, 'pki'))\n\
+for n, body in (('pki/ca.crt', 'SESSION-CA\\n'), ('meta-ca.crt', 'META-CA\\n'), ('meta.crt', 'm'), ('meta.key', 'k'), ('lb', 'x'), ('st', 'y')):\n    open(os.path.join(d, n), 'w').write(body)\n\
+cfg = {{'hosts': {{'storage': {{'alias': 'l'}}, 'client': {{'alias': 'l'}}}}, 'outbox': os.path.join(d, 'ob'), 'run_dir': d, \
+'remote_dir': os.path.join(d, 'rem'), 'bindir': d, 'profile': 'rehearsal', 'arms': ['nvstx'], 'drives': ['/x/d1'], \
+'nvstx_launcher': '/opt/nvstx-launcher.sh', 'nvstx_binary': os.path.join(d, 'lb'), 'nvstx_storage_binary': os.path.join(d, 'st')}}\n\
+out = {{}}\n\
+for key, meta in (('deny', None), ('preserve', {{'pd_endpoints': ['127.0.0.1:2379'], 'ca': os.path.join(d, 'meta-ca.crt'), \
+'cert': os.path.join(d, 'meta.crt'), 'key': os.path.join(d, 'meta.key')}})):\n    if meta: cfg['nvstx_meta'] = meta\n\
+    \x20   t = T(); s = t1_bed.Session('rehearsal', cfg, transport=t); r = t1_bed_run.Run(s)\n\
+    \x20   ok, why = r.arm_start('nvstx')\n\
+    \x20   env = os.path.join(d, 'nvstx-arm.env')\n\
+    \x20   out[key] = {{'ok': ok, 'why': why, 'launcher': any('/opt/nvstx-launcher.sh' in a for a in t.calls), \
+'env': open(env).read() if meta else None, 'puts': t.puts, \
+'trust': open(os.path.join(d, 'storage-trust.pem')).read() if meta else None}}\n\
+print(json.dumps(out))"
+    ));
+    let deny = &r["deny"];
+    assert_eq!(deny["ok"], false, "{r}");
+    assert!(
+        deny["why"]
+            .as_str()
+            .unwrap()
+            .contains("no bed metadata plane yet"),
+        "{r}"
+    );
+    assert_eq!(deny["launcher"], false, "the launcher ran: {r}");
+    let pre = &r["preserve"];
+    assert_eq!(pre["launcher"], true, "{r}");
+    let env = pre["env"].as_str().unwrap();
+    let rem = d.join("rem/pki");
+    for want in [
+        "NVSTX_PD_ENDPOINTS=127.0.0.1:2379\n".to_owned(),
+        format!("NVSTX_METADATA_CERT={}/metadata.crt\n", rem.display()),
+        format!("NVSTX_METADATA_KEY={}/metadata.key\n", rem.display()),
+        format!("NVSTX_STORAGE_TRUST={}/storage-trust.pem\n", rem.display()),
+        format!(
+            "NVSTX_STORAGE_SERVICE_CERT={}/storage-service.crt\n",
+            rem.display()
+        ),
+        format!(
+            "NVSTX_STORAGE_SERVICE_KEY={}/storage-service.key\n",
+            rem.display()
+        ),
+    ] {
+        assert!(env.contains(&want), "{want:?} not in arm.env: {env}");
+    }
+    assert!(
+        !env.contains("CRED") && !env.contains("creds"),
+        "a credential in arm.env: {env}"
+    );
+    assert_eq!(pre["trust"], "SESSION-CA\nMETA-CA\n", "{r}");
+    let puts: Vec<&str> = pre["puts"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .map(|p| p.as_str().unwrap())
+        .collect();
+    assert!(
+        puts.iter().any(|p| p.ends_with("pki/metadata.key")),
+        "{puts:?}"
+    );
+    assert!(!puts.iter().any(|p| p.contains("creds")), "{puts:?}");
+    std::fs::remove_dir_all(d).unwrap();
+}
+
+/// The bed procedure's D9-1b inputs (#576): the decision is minted per session for that session's
+/// `storage-service.crt`. A recording transport, and a fake `bed-admission-fixtures` that records its argv.
+/// - **PRESERVE:** with `nvstx_admission_tool`, the tool's `--decision` names this session's
+///   `<run_dir>/pki/storage-service.crt`, its trust domain is `dev-<16 of [a-z0-9]>` and its cluster 32 hex; arm.env
+///   carries the two admission files as storage-host paths and the topology; both files are put and chmod 600.
+///   Without the key no tool runs and arm.env carries none of them.
+/// - **DENY:** a static `nvstx_meta.admission` block is refused (NoData, no launcher run); a failing tool makes the
+///   arm NoData naming its stderr, and no launcher runs; `nvstx_admission_roles` naming a role other than storage and
+///   lb is NoData, and neither the tool nor the launcher runs.
+#[test]
+fn the_bed_mints_the_d9_1b_decision_per_session() {
+    let d = scratch("d91b");
+    let r = py(&format!(
+        "import os\nimport t1_bed, t1_bed_run\nd = {d:?}\n\
+class T:\n    def __init__(self): self.calls = []; self.puts = []\n    def run(self, h, argv, timeout=0, env=None):\n        self.calls.append(argv); return 0, '', ''\n    def put(self, h, src, dst): self.puts.append(dst)\n    def get(self, *a): pass\n\
+os.makedirs(os.path.join(d, 'pki'))\n\
+for n, body in (('pki/ca.crt', 'CA\\n'), ('pki/storage-service.crt', 'C'), ('meta-ca.crt', 'M\\n'), ('meta.crt', 'm'), ('meta.key', 'k'), ('lb', 'x'), ('st', 'y')):\n    open(os.path.join(d, n), 'w').write(body)\n\
+tool = os.path.join(d, 'fake-tool')\n\
+open(tool, 'w').write('#!/bin/sh\\nprintf \"%s\\\\n\" \"$@\" > \"$FAKE_ARGV\"\\n[ -n \"$FAKE_FAIL\" ] && {{ echo \"bed-admission-fixtures: refused\" >&2; exit 1; }}\\nexit 0\\n')\n\
+os.chmod(tool, 0o755)\n\
+os.environ['FAKE_ARGV'] = os.path.join(d, 'argv')\n\
+meta = {{'pd_endpoints': ['127.0.0.1:2379'], 'ca': os.path.join(d, 'meta-ca.crt'), 'cert': os.path.join(d, 'meta.crt'), 'key': os.path.join(d, 'meta.key')}}\n\
+base = {{'hosts': {{'storage': {{'alias': 'l'}}, 'client': {{'alias': 'l'}}}}, 'outbox': os.path.join(d, 'ob'), 'run_dir': d, \
+'remote_dir': os.path.join(d, 'rem'), 'bindir': d, 'profile': 'rehearsal', 'arms': ['nvstx'], 'drives': ['/x/d1'], \
+'nvstx_launcher': '/opt/nvstx-launcher.sh', 'nvstx_binary': os.path.join(d, 'lb'), 'nvstx_storage_binary': os.path.join(d, 'st'), 'nvstx_meta': meta}}\n\
+out = {{}}\n\
+for key, extra, fail in (('with', {{'nvstx_admission_tool': tool}}, False), ('without', {{}}, False), \
+('both', {{'nvstx_admission_tool': tool, 'nvstx_admission_roles': ['storage', 'lb']}}, False), \
+('static', {{'nvstx_meta': dict(meta, admission={{'result': 'x', 'signers': 'y'}})}}, False), ('fail', {{'nvstx_admission_tool': tool}}, True), \
+('roles', {{'nvstx_admission_tool': tool, 'nvstx_admission_roles': ['storage', 'kms']}}, False)):\n\
+\x20   if os.path.exists(os.environ['FAKE_ARGV']): os.remove(os.environ['FAKE_ARGV'])\n\
+\x20   if fail: os.environ['FAKE_FAIL'] = '1'\n\
+\x20   else: os.environ.pop('FAKE_FAIL', None)\n\
+\x20   t = T(); s = t1_bed.Session('rehearsal', dict(base, **extra), transport=t); r = t1_bed_run.Run(s)\n\
+\x20   r.d9_1b_inputs(os.path.join(d, 'pki'))\n\
+\x20   ok, why = r.arm_start('nvstx')\n\
+\x20   env = open(os.path.join(d, 'nvstx-arm.env')).read() if ok else ''\n\
+\x20   argv = open(os.environ['FAKE_ARGV']).read().split() if os.path.exists(os.environ['FAKE_ARGV']) else []\n\
+\x20   out[key] = {{'ok': ok, 'why': why, 'argv': argv, 'launcher': any('/opt/nvstx-launcher.sh' in a for a in t.calls), \
+'env': [l for l in env.splitlines() if 'ADMISSION' in l or 'TOPOLOGY' in l], 'puts': t.puts, \
+'chmod': [c for c in t.calls if c[:2] == ['chmod', '600']]}}\n\
+stale = [os.path.join(d, 'pki', n) for n in ('signers.cbor', 'storage-admission.cose', 'lb-admission.cose', 'member.key')]\n\
+for p in stale: open(p, 'w').write('a previous session')\n\
+r = t1_bed_run.Run(t1_bed.Session('rehearsal', dict(base, nvstx_admission_tool=tool), transport=T()))\n\
+os.environ.pop('FAKE_FAIL', None)\n\
+r.d9_1b_inputs(os.path.join(d, 'pki'))\n\
+out['stale_left'] = [os.path.basename(p) for p in stale if os.path.exists(p)]\n\
+print(json.dumps(out))"
+    ));
+    let w = &r["with"];
+    assert_eq!(w["ok"], true, "{r}");
+    let a: Vec<&str> = w["argv"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .map(|x| x.as_str().unwrap())
+        .collect();
+    let arg = |f: &str| a[a.iter().position(|x| *x == f).unwrap() + 1];
+    let pki = d.join("pki").display().to_string();
+    assert_eq!(
+        arg("--decision"),
+        format!("storage:{pki}/storage-service.crt:{pki}/storage-admission.cose")
+    );
+    let td = arg("--trust-domain");
+    assert!(
+        td.len() == 20
+            && td.starts_with("dev-")
+            && td[4..]
+                .bytes()
+                .all(|c| c.is_ascii_digit() || c.is_ascii_lowercase()),
+        "{td}"
+    );
+    let cl = arg("--cluster-id");
+    assert!(
+        cl.len() == 32 && cl.bytes().all(|c| c.is_ascii_hexdigit()),
+        "{cl}"
+    );
+    let rem = d.join("rem/pki").display().to_string();
+    assert_eq!(
+        w["env"],
+        json!([
+            format!("NVSTX_STORAGE_ADMISSION_RESULT={rem}/storage-admission.cose"),
+            format!("NVSTX_STORAGE_ADMISSION_SIGNERS={rem}/signers.cbor"),
+            "NVSTX_STORAGE_TOPOLOGY=bed,bed,storage-0"
+        ])
+    );
+    let puts = w["puts"].to_string();
+    assert!(
+        puts.contains("pki/storage-admission.cose") && puts.contains("pki/signers.cbor"),
+        "{puts}"
+    );
+    let chmod = w["chmod"].to_string();
+    assert!(
+        chmod.contains("pki/storage-admission.cose") && chmod.contains("pki/signers.cbor"),
+        "{chmod}"
+    );
+    // both roles: a decision per role for this session's own leaves, one signers file put once
+    let both = &r["both"];
+    assert_eq!(both["ok"], true, "{r}");
+    let decisions: Vec<&str> = both["argv"]
+        .as_array()
+        .unwrap()
+        .windows(2)
+        .filter(|w| w[0] == "--decision")
+        .map(|w| w[1].as_str().unwrap())
+        .collect();
+    assert_eq!(
+        decisions,
+        [
+            format!("storage:{pki}/storage-service.crt:{pki}/storage-admission.cose"),
+            format!("lb:{pki}/lb-service.crt:{pki}/lb-admission.cose")
+        ]
+    );
+    assert_eq!(
+        both["env"],
+        json!([
+            format!("NVSTX_STORAGE_ADMISSION_RESULT={rem}/storage-admission.cose"),
+            format!("NVSTX_STORAGE_ADMISSION_SIGNERS={rem}/signers.cbor"),
+            "NVSTX_STORAGE_TOPOLOGY=bed,bed,storage-0",
+            format!("NVSTX_LB_ADMISSION_RESULT={rem}/lb-admission.cose"),
+            format!("NVSTX_LB_ADMISSION_SIGNERS={rem}/signers.cbor")
+        ])
+    );
+    let signers_puts = both["puts"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .filter(|p| p.as_str().unwrap().ends_with("pki/signers.cbor"))
+        .count();
+    assert_eq!(signers_puts, 1, "the shared signers file is put once: {r}");
+    // a reused run_dir: the previous session's tool outputs and member key are cleared before minting (the tool never
+    // overwrites, so a stale file would otherwise refuse the new session)
+    assert_eq!(r["stale_left"], json!([]), "{r}");
+    let wo = &r["without"];
+    assert_eq!(wo["ok"], true, "{r}");
+    assert_eq!(wo["argv"], json!([]), "no tool without the key: {r}");
+    assert_eq!(wo["env"], json!([]), "{r}");
+    for (case, want) in [
+        ("static", "nvstx_meta.admission is refused"),
+        (
+            "fail",
+            "the admission tool exited 1: bed-admission-fixtures: refused",
+        ),
+    ] {
+        let c = &r[case];
+        assert_eq!(c["ok"], false, "{case}: {r}");
+        assert!(c["why"].as_str().unwrap().contains(want), "{case}: {r}");
+        assert_eq!(c["launcher"], false, "{case}: the launcher ran: {r}");
+    }
+    // DENY: roles other than a non-empty subset of storage and lb make the arm NoData before the tool runs
+    let roles = &r["roles"];
+    assert_eq!(roles["ok"], false, "{r}");
+    assert!(
+        roles["why"].as_str().unwrap().contains(
+            "D9-1b inputs: nvstx_admission_roles ['storage', 'kms'] is not a non-empty list of storage and lb"
+        ),
+        "{r}"
+    );
+    assert_eq!(roles["argv"], json!([]), "the tool ran for bad roles: {r}");
+    assert_eq!(roles["launcher"], false, "bad roles: the launcher ran: {r}");
     std::fs::remove_dir_all(d).unwrap();
 }
 
