@@ -36,7 +36,7 @@ use std::sync::Arc;
 
 use aws_lc_rs::digest::{Context, SHA256};
 use nv_stx_encoded_store::store::{EncodedStore, ReadRequest, StoreOps, StoreScope};
-use nv_stx_errors::{ErrorCode, NvStxError, dm, err, io, pf};
+use nv_stx_errors::{ErrorCode, NvStxError, dm, err, io, md as md_codes, pf};
 use nv_stx_format::FormatError;
 use nv_stx_format::locator::decode_locator;
 use nv_stx_format::manifest::{AuthTagPolicy, Entries, LeafEntry, verify_root};
@@ -143,7 +143,11 @@ pub enum GetError {
     Backpressure,
     /// The `StoreScope` handed in is not bound to the request's context (X5-b1 `bind_store_scope`).
     Scope(NvStxError),
-    /// A metadata failure other than not-found (its registered `MD_*` code).
+    /// The GET's metadata snapshot outlived its bound: `MD_DEADLINE` (the request's deadline, or the snapshot's hold
+    /// bound, SEAM-03 §3.7b, rechecked on every read) or `MD_SNAPSHOT_TOO_OLD` (a pinned timestamp past its bound).
+    /// Nothing more is read from it.
+    Snapshot(NvStxError),
+    /// A metadata failure other than not-found or a snapshot bound (its registered `MD_*` code).
     Metadata(NvStxError),
     /// A store failure (its registered `PF_*` code).
     Store(NvStxError),
@@ -161,7 +165,7 @@ impl GetError {
     /// The registered error for this failure.
     pub fn into_error(self) -> NvStxError {
         match self {
-            Self::Scope(e) | Self::Metadata(e) | Self::Store(e) => e,
+            Self::Scope(e) | Self::Snapshot(e) | Self::Metadata(e) | Self::Store(e) => e,
             other => NvStxError::builder(boundary_code(&other)).build(),
         }
     }
@@ -190,6 +194,8 @@ fn boundary_code(e: &GetError) -> ErrorCode {
         // before the first byte; after it the failure is `Terminated` with this as its cause
         GetError::Integrity(_) => io::IO_INTEGRITY_FAILURE,
         GetError::Backpressure => err::ERR_RESERVE_EXHAUSTED,
+        // before the first byte a snapshot bound is answered with its registered MD code as is
+        GetError::Snapshot(e) => e.code(),
         GetError::Scope(e) | GetError::Metadata(e) | GetError::Store(e) => e.code(),
         GetError::Internal => err::ERR_INTERNAL,
         // SEAM-20 INV-ERR-15: after the first byte the response is aborted, whatever the cause
@@ -198,8 +204,11 @@ fn boundary_code(e: &GetError) -> ErrorCode {
 }
 
 fn md(e: NvStxError) -> GetError {
-    if e.code() == err::ERR_CONCEALED_NOT_FOUND {
+    let code = e.code();
+    if code == err::ERR_CONCEALED_NOT_FOUND {
         GetError::NotFound
+    } else if code == md_codes::MD_DEADLINE || code == md_codes::MD_SNAPSHOT_TOO_OLD {
+        GetError::Snapshot(e)
     } else {
         GetError::Metadata(e)
     }

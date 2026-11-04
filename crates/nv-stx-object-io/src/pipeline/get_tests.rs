@@ -31,6 +31,7 @@ use nv_stx_kernel::authority::{
 use nv_stx_kernel::resources::buffers::PoolConfig;
 use nv_stx_metadata::authority::{
     MdError, ObjectHeadKey, ObjectVersionKey, SnapshotRecord, Versioned, snapshot_key,
+    snapshot_scope,
 };
 use nv_stx_metadata::records::publication::{
     DIGEST_ALG_SHA256, EntryKind, HeadSummary, ManifestRootRef, ObjectHead, ObjectVersion,
@@ -148,6 +149,11 @@ fn owned(n: u8, b: u8) -> OwnedBucket {
 }
 
 fn context_req(n: u8, bucket: Option<u8>, request: u8) -> Arc<RequestContext> {
+    context_within(n, bucket, request, Duration::from_secs(30))
+}
+
+/// A context whose deadline is `within` from now.
+fn context_within(n: u8, bucket: Option<u8>, request: u8, within: Duration) -> Arc<RequestContext> {
     mint_request_context(
         &authority(n),
         &local(),
@@ -161,7 +167,7 @@ fn context_req(n: u8, bucket: Option<u8>, request: u8) -> Arc<RequestContext> {
             authorized_range: None,
             writer: None,
             placement: None,
-            deadline: Deadline::after(Instant::now(), Duration::from_secs(30)),
+            deadline: Deadline::after(Instant::now(), within),
         },
     )
     .unwrap()
@@ -215,6 +221,8 @@ type Cells = BTreeMap<Vec<u8>, (u16, Vec<u8>)>;
 struct MetaInner {
     cells: Mutex<Cells>,
     opens: AtomicUsize,
+    /// `(after, pause)`: a snapshot stalls for `pause` after its `after`-th read.
+    stall: Mutex<Option<(usize, Duration)>>,
 }
 
 #[derive(Clone, Default)]
@@ -222,7 +230,7 @@ struct MemMeta(Arc<MetaInner>);
 
 impl MemMeta {
     fn put<R: SnapshotRecord>(&self, scope: &MetadataScope, k: &R::Key, v: &R) {
-        let key = snapshot_key::<R>(scope, k).unwrap();
+        let key = snapshot_key::<R>(scope, k, Instant::now()).unwrap();
         let mut body = Vec::new();
         v.encode_body(&mut body).unwrap();
         self.0
@@ -232,38 +240,54 @@ impl MemMeta {
             .insert(key, (R::SCHEMA_VERSION, body));
     }
     fn remove<R: SnapshotRecord>(&self, scope: &MetadataScope, k: &R::Key) {
-        let key = snapshot_key::<R>(scope, k).unwrap();
+        let key = snapshot_key::<R>(scope, k, Instant::now()).unwrap();
         self.0.cells.lock().unwrap().remove(&key);
     }
     fn opens(&self) -> usize {
         self.0.opens.load(Ordering::Relaxed)
+    }
+    /// Every snapshot opened from now on stalls for `pause` after its `after`-th read (a slow store), so a later read
+    /// can find the snapshot past its deadline.
+    fn stall_after(&self, after: usize, pause: Duration) {
+        *self.0.stall.lock().unwrap() = Some((after, pause));
     }
 }
 
 struct MemSnap {
     scope: MetadataScope,
     cells: Cells,
+    reads: usize,
+    stall: Option<(usize, Duration)>,
 }
 
 impl ReadSnapshot for MemSnap {
     fn scope(&self) -> &MetadataScope {
         &self.scope
     }
-    fn read_ts(&self) -> u64 {
-        7
+    fn snapshot_version(&self) -> core::num::NonZeroU64 {
+        core::num::NonZeroU64::MIN.saturating_add(6)
     }
     fn get<R: SnapshotRecord>(
         &mut self,
         k: &R::Key,
     ) -> impl Future<Output = Result<Option<Versioned<R>>, MdError>> + Send {
-        let out = snapshot_key::<R>(&self.scope, k).and_then(|key| match self.cells.get(&key) {
-            None => Ok(None),
-            Some((v, body)) => R::decode_body(body, *v).map(|record| {
-                Some(Versioned {
-                    record,
-                    revision: 1,
-                })
-            }),
+        if let Some((after, pause)) = self.stall
+            && self.reads == after
+        {
+            std::thread::sleep(pause);
+        }
+        self.reads += 1;
+        // the SEAM-03 §3.7b key builder, which also rechecks the snapshot's deadline on every read
+        let out = snapshot_key::<R>(&self.scope, k, Instant::now()).and_then(|key| {
+            match self.cells.get(&key) {
+                None => Ok(None),
+                Some((v, body)) => R::decode_body(body, *v).map(|record| {
+                    Some(Versioned {
+                        record,
+                        revision: 1,
+                    })
+                }),
+            }
         });
         async move { out }
     }
@@ -276,11 +300,14 @@ impl SnapshotSource for MemMeta {
         scope: &'a MetadataScope,
     ) -> impl Future<Output = Result<MemSnap, NvStxError>> + Send + 'a {
         self.0.opens.fetch_add(1, Ordering::Relaxed);
-        let snap = MemSnap {
-            scope: scope.clone(),
+        // the SEAM-03 §3.7b open checks and the hold bound, as CP-019's read_snapshot applies them
+        let snap = snapshot_scope(scope, None, Instant::now()).map(|scope| MemSnap {
+            scope,
             cells: self.0.cells.lock().unwrap().clone(),
-        };
-        async move { Ok(snap) }
+            reads: 0,
+            stall: *self.0.stall.lock().unwrap(),
+        });
+        async move { snap }
     }
 }
 
@@ -1750,6 +1777,49 @@ async fn namespace_isolation_on_a_shared_read_path_and_pool() {
     );
 }
 
+// ---- the snapshot's deadline (SEAM-03 0.24 §3.7b: the hold bound, rechecked on every read)
+
+/// DENY: a GET whose context is past its deadline is refused when the snapshot opens, and a GET whose snapshot passes
+/// its deadline between two reads is refused by the next read, each with `MD_DEADLINE` as is (before any byte), with
+/// nothing read from the store and no lease. PRESERVE: the same object within the deadline reads back.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn deny_a_snapshot_past_its_deadline_reads_nothing() {
+    let w = world();
+    let ctx = context(NS_A, BUCKET);
+    let bytes = data(25_000, 30);
+    put(&w, &ctx, BUCKET, b"obj", &bytes, &Opts::default());
+    let within = context_within(NS_A, Some(BUCKET), 12, Duration::from_secs(5));
+    let d = drain(&mut open(&w, &within, &whole(b"obj")).await.unwrap()).await;
+    assert!(d.failure.is_none(), "{:?}", d.failure);
+    assert_eq!(d.bytes, bytes);
+    let reads = w.store.reads().len();
+    let grants = w.pool.stats().grants;
+    // past the deadline before the snapshot opens
+    let expired = context_within(NS_A, Some(BUCKET), 13, Duration::from_millis(20));
+    tokio::time::sleep(Duration::from_millis(40)).await;
+    let e = open(&w, &expired, &whole(b"obj")).await.unwrap_err();
+    assert!(
+        matches!(&e, GetError::Snapshot(m) if m.code() == md_codes::MD_DEADLINE),
+        "{e:?}"
+    );
+    assert_eq!(e.into_error().code(), md_codes::MD_DEADLINE);
+    // past the deadline after the head and the version were read: the release-row read refuses
+    let mid = context_within(NS_A, Some(BUCKET), 14, Duration::from_millis(150));
+    w.meta.stall_after(2, Duration::from_millis(250));
+    let e = open(&w, &mid, &whole(b"obj")).await.unwrap_err();
+    assert!(
+        matches!(&e, GetError::Snapshot(m) if m.code() == md_codes::MD_DEADLINE),
+        "{e:?}"
+    );
+    assert_eq!(e.into_error().code(), md_codes::MD_DEADLINE);
+    assert_eq!(
+        w.store.reads().len(),
+        reads,
+        "nothing read past the deadline"
+    );
+    assert_eq!(w.pool.stats().grants, grants, "no lease past the deadline");
+}
+
 // ---- the boundary mapping (one function; SEAM-05 §6 codes as IO-REG #601 registered them)
 
 #[test]
@@ -1789,7 +1859,31 @@ fn every_typed_failure_maps_to_a_registered_code() {
             },
             io::IO_STREAM_TERMINATED,
         ),
+        // a snapshot bound before the first byte keeps its registered MD code; after it, the stream is terminated
+        (
+            md(NvStxError::builder(md_codes::MD_DEADLINE).build()),
+            md_codes::MD_DEADLINE,
+        ),
+        (
+            md(NvStxError::builder(md_codes::MD_SNAPSHOT_TOO_OLD).build()),
+            md_codes::MD_SNAPSHOT_TOO_OLD,
+        ),
+        (
+            GetError::Terminated {
+                cause: Box::new(md(NvStxError::builder(md_codes::MD_DEADLINE).build())),
+            },
+            io::IO_STREAM_TERMINATED,
+        ),
     ];
+    for code in [md_codes::MD_DEADLINE, md_codes::MD_SNAPSHOT_TOO_OLD] {
+        let t = GetError::Terminated {
+            cause: Box::new(md(NvStxError::builder(code).build())),
+        };
+        assert!(
+            matches!(t.cause(), GetError::Snapshot(e) if e.code() == code),
+            "{t:?}"
+        );
+    }
     for (e, code) in cases {
         assert_eq!(e.into_error().code(), code);
     }

@@ -31,7 +31,7 @@ use nv_stx_kernel::resources::buffers::{HostPool, PoolConfig};
 use nv_stx_metadata::authority::{
     ManifestPageKey, MdError, MetadataScope, ObjectHeadKey, ObjectVersionKey, ReadSnapshot,
     RecordDirectoryKey, ScopePurpose, SnapshotRecord, VersionReleaseRowKey, Versioned,
-    snapshot_key,
+    snapshot_key, snapshot_scope,
 };
 use nv_stx_metadata::records::publication::{
     DIGEST_ALG_SHA256, EntryKind, HeadSummary, ManifestRootRef, ObjectHead, ObjectVersion,
@@ -163,7 +163,7 @@ impl MemMeta {
         let mut body = Vec::new();
         v.encode_body(&mut body).unwrap();
         self.0.lock().unwrap().insert(
-            snapshot_key::<R>(scope, k).unwrap(),
+            snapshot_key::<R>(scope, k, Instant::now()).unwrap(),
             (R::SCHEMA_VERSION, body),
         );
     }
@@ -178,21 +178,23 @@ impl ReadSnapshot for MemSnap {
     fn scope(&self) -> &MetadataScope {
         &self.scope
     }
-    fn read_ts(&self) -> u64 {
-        1
+    fn snapshot_version(&self) -> core::num::NonZeroU64 {
+        core::num::NonZeroU64::MIN
     }
     fn get<R: SnapshotRecord>(
         &mut self,
         k: &R::Key,
     ) -> impl Future<Output = Result<Option<Versioned<R>>, MdError>> + Send {
-        let out = snapshot_key::<R>(&self.scope, k).and_then(|key| match self.cells.get(&key) {
-            None => Ok(None),
-            Some((v, body)) => R::decode_body(body, *v).map(|record| {
-                Some(Versioned {
-                    record,
-                    revision: 1,
-                })
-            }),
+        let out = snapshot_key::<R>(&self.scope, k, Instant::now()).and_then(|key| {
+            match self.cells.get(&key) {
+                None => Ok(None),
+                Some((v, body)) => R::decode_body(body, *v).map(|record| {
+                    Some(Versioned {
+                        record,
+                        revision: 1,
+                    })
+                }),
+            }
         });
         async move { out }
     }
@@ -204,11 +206,11 @@ impl SnapshotSource for MemMeta {
         &'a self,
         scope: &'a MetadataScope,
     ) -> impl Future<Output = Result<MemSnap, NvStxError>> + Send + 'a {
-        let snap = MemSnap {
-            scope: scope.clone(),
+        let snap = snapshot_scope(scope, None, Instant::now()).map(|scope| MemSnap {
+            scope,
             cells: self.0.lock().unwrap().clone(),
-        };
-        async move { Ok(snap) }
+        });
+        async move { snap }
     }
 }
 
