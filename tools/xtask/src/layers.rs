@@ -4055,9 +4055,9 @@ fn dev_only_name_sites(
             .collect::<Vec<_>>()
             .join("|");
         // (the re-verify of 13291be7: a flat header regex read `where fn() -> Own {` as the implementing type) an
-        // `impl … for` is read by the bracket-aware [`impl_items`]: its implementing type's path ends in an own type
-        // right before the body (no generic arguments, no `where` clause), unambiguous, not qualified, not pasted; an
-        // inherent `impl Own {` by a regex whose generics hold no `<`, `>` or brace
+        // `impl … for` is read by the bracket-aware [`impl_items`]: the last segment of its implementing type's path is
+        // an own type, the header unambiguous, not qualified, not pasted; an inherent `impl Own {` by a regex whose
+        // generics hold no `<`, `>` or brace
         let own_impls: Vec<(usize, usize)> = if owns {
             let own_ty = |s: &str| s != "Self" && own.contains(&s);
             let mut spans: Vec<(usize, usize)> = impl_items(code)
@@ -4069,7 +4069,6 @@ fn dev_only_name_sites(
                             .as_ref()
                             .and_then(|p| p.last())
                             .is_some_and(|s| own_ty(s))
-                        && ident_before(code, i.body.0).is_some_and(|(id, _)| own_ty(id))
                 })
                 .map(|i| i.body)
                 .collect();
