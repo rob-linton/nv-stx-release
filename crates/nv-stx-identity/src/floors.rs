@@ -572,6 +572,9 @@ pub trait FloorStore: Send + Sync {
     /// Applies `f`, rejects any decrease with `ID_FLOOR_ROLLBACK` before writing, and returns the new floors only
     /// after they are durable.
     ///
+    /// A store may run `f` with its own lock held, so `f` must not call back into the store (a re-entrant call can
+    /// deadlock). Compute what `f` needs before calling `advance`.
+    ///
     /// # Errors
     /// As [`FloorStore::load`], plus [`encode_next`]'s refusals, [`FloorError::Unavailable`] and
     /// [`FloorError::OutcomeUnknown`].

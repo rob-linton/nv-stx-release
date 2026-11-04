@@ -16,7 +16,7 @@ use std::sync::atomic::{AtomicU32, Ordering};
 use nv_stx_config::devmode::NodeMode;
 use nv_stx_identity::keystore::FileKeyStore;
 use nv_stx_identity::node::activate;
-use nv_stx_types::generation::{AdmissionGeneration, TrustBundleGeneration};
+use nv_stx_types::generation::{AdmissionGeneration, DevelopmentEpoch, TrustBundleGeneration};
 use nv_stx_types::topology::ServiceRole;
 
 use super::*;
@@ -434,4 +434,94 @@ fn a_damaged_journal_is_damaged_never_fresh() {
         card.load(),
         Err(FloorError::Damaged("the host journal is read-only"))
     );
+}
+
+#[test]
+fn a_failed_first_write_is_outcome_unknown_and_latches() {
+    // DENY (nv-stx3's review of #641): create_initial's failed write latches the handle like advance's does
+    let card = Card::new("io-initial");
+    card.with(card.keys(), |j, s| {
+        let a = activate(&*card.fks).unwrap();
+        let before = frames_of(j);
+        j.lock().unwrap().fail_next = true;
+        assert_eq!(s.create_initial(&a), Err(FloorError::OutcomeUnknown));
+        // latched: the handle never answers "not applied" and never retries the first record
+        assert_eq!(s.load(), Err(FloorError::OutcomeUnknown));
+        assert_eq!(s.create_initial(&a), Err(FloorError::OutcomeUnknown));
+        assert_eq!(frames_of(j), before);
+    });
+    // the restart refold decides: the injected failure wrote nothing, so this is the step-3 crash window
+    assert_eq!(
+        card.load(),
+        Err(FloorError::Damaged("an MK exists without identity floors"))
+    );
+}
+
+#[test]
+fn floors_that_appear_after_open_are_never_written_twice() {
+    // DENY (nv-stx3's review of #641): another writer's first record lands between open and create_initial
+    let card = Card::new("after-open");
+    let written = card.with(card.keys(), |j, s| {
+        assert_eq!(s.load(), Err(FloorError::NotActivated));
+        let a = activate(&*card.fks).unwrap();
+        let node = NodeId::from_bytes(a.node_id).unwrap();
+        let first = IdentityFloors::initial(node, a.fingerprint)
+            .encode(&card.mac())
+            .unwrap();
+        j.lock()
+            .unwrap()
+            .store
+            .append_batch(&[(RECORD_TYPE, PAYLOAD_VERSION, first)])
+            .unwrap();
+        let before = frames_of(j);
+        assert_eq!(
+            s.create_initial(&a),
+            Err(FloorError::Immutable {
+                field: FloorField::NodeId
+            })
+        );
+        assert_eq!(frames_of(j), before);
+        node
+    });
+    // PRESERVE: the record the other writer wrote is the card's floors
+    let f = card.load().unwrap();
+    assert_eq!(f.node_id, written);
+    assert_eq!(f.mode, NodeMode::Production);
+}
+
+#[test]
+fn an_mk_swapped_under_an_open_handle_latches_advance() {
+    // DENY (nv-stx3's review of #641): the key store's MK changes while the handle is open
+    let (card, _) = Card::activated("live-swap");
+    let other = Card::new("live-swap-other");
+    activate(&*other.fks).unwrap();
+    card.with(card.keys(), |j, s| {
+        // PRESERVE: before the swap an advance is durable
+        let f = s
+            .advance(|f| {
+                f.set_role(ServiceRole::Kms, AdmissionGeneration::new(1).unwrap());
+                Ok(())
+            })
+            .unwrap();
+        assert!(f.role(ServiceRole::Kms).is_some());
+        // the swap: another card's MK file (0600, copied with its mode) over this card's MK, read per call
+        fs::copy(
+            nv_stx_identity::keystore::key_path(&other.fks, MK_KEY_NAME),
+            nv_stx_identity::keystore::key_path(&card.fks, MK_KEY_NAME),
+        )
+        .unwrap();
+        let before = frames_of(j);
+        let swapped = FloorError::Damaged("the key store's MK is not the one the floors name");
+        assert_eq!(
+            s.advance(|f| {
+                f.set_role(ServiceRole::Lb, AdmissionGeneration::new(1).unwrap());
+                Ok(())
+            }),
+            Err(swapped.clone())
+        );
+        // latched: every later call answers the same error and nothing is written
+        assert_eq!(s.load(), Err(swapped.clone()));
+        assert_eq!(s.advance(|_| Ok(())), Err(swapped));
+        assert_eq!(frames_of(j), before);
+    });
 }

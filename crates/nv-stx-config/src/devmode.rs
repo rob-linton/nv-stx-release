@@ -14,6 +14,7 @@
 //!   (1 production, 2 development; SEAM-13 §3.10);
 //! - mode is never a configuration key (SEAM-19 INV-DEP-14), so no configuration struct carries a `NodeMode`.
 
+use nv_stx_types::generation::DevelopmentEpoch;
 use serde::{Deserialize, Serialize};
 
 /// The node mode (SEAM-19 §3.21). The `u8` tag is the SEAM-23 channel status field 12 value; the serde text is the
@@ -36,7 +37,8 @@ pub enum NodeMode {
 
 /// The mode and epoch of a node that never entered development mode: `Production` and `DevelopmentEpoch` 1 (SEAM-19
 /// §3.21: "1 = never entered"). The floor reading of a journal that holds no `0x8050` frame.
-pub const NEVER_ENTERED: (NodeMode, u64) = (NodeMode::Production, 1);
+pub const NEVER_ENTERED: (NodeMode, DevelopmentEpoch) =
+    (NodeMode::Production, DevelopmentEpoch::FIRST);
 
 impl NodeMode {
     /// Every mode, in tag order.
