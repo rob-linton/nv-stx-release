@@ -232,6 +232,33 @@ fn ct_auz_04_stored_costs_outside_floor_and_ceiling_never_authenticate() {
             needs_rehash: false
         }
     );
+    // DENY (§3.4 16-byte salt): a genuine floor-cost verifier of the right password with an 8- or 32-byte salt is
+    // Malformed; PRESERVE: the same with a 16-byte salt matches
+    let with_salt = |salt: &[u8]| {
+        let a = Argon2::new(
+            Algorithm::Argon2id,
+            Version::V0x13,
+            Params::new(19_456, 2, 1, Some(32)).unwrap(),
+        );
+        PhcString::from_stored(
+            a.hash_password_with_salt(pw_bytes(&pw), salt)
+                .unwrap()
+                .to_string(),
+        )
+    };
+    for len in [8, 32] {
+        assert_eq!(
+            floor().verify(&with_salt(&vec![7u8; len]), &pw),
+            Verified::Malformed,
+            "salt {len}"
+        );
+    }
+    assert_eq!(
+        floor().verify(&with_salt(&[7u8; 16]), &pw),
+        Verified::Match {
+            needs_rehash: false
+        }
+    );
 
     let (auth, realm, pw) = fixture();
     let name = |s: &str| LoginName::new(s).unwrap();

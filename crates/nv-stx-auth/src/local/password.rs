@@ -143,28 +143,13 @@ impl PasswordPolicy {
         Ok(PhcString(phc.to_string()))
     }
 
-    /// Checks `secret` against `stored`. Only an Argon2id v1.3 verifier with a 32-byte output and cost parameters
-    /// within the floor and the ceiling is accepted; anything else is [`Verified::Malformed`], never a match (fail
-    /// closed), and no hash is computed for it.
+    /// Checks `secret` against `stored`. Only an Argon2id v1.3 verifier with a 16-byte salt, a 32-byte output and cost
+    /// parameters within the floor and the ceiling is accepted; anything else is [`Verified::Malformed`], never a match
+    /// (fail closed), and no hash is computed for it.
     pub fn verify(&self, stored: &PhcString, secret: &SecretBytes) -> Verified {
-        let Ok(hash) = PasswordHash::new(&stored.0) else {
+        let Some((hash, params)) = stored.policy_parts() else {
             return Verified::Malformed;
         };
-        let Ok(params) = Params::try_from(&hash) else {
-            return Verified::Malformed;
-        };
-        let argon2id = Algorithm::Argon2id.ident();
-        if hash.algorithm != argon2id
-            || hash.version != Some(Version::V0x13.into())
-            || params.output_len() != Some(OUTPUT_LEN)
-        {
-            return Verified::Malformed;
-        }
-        // SEAM-14 INV-AUZ-44: a stored verifier below the floor never authenticates, and one above the ceiling is
-        // never computed (unbounded memory while holding a hash permit).
-        if !Self::in_bounds(params.m_cost(), params.t_cost(), params.p_cost()) {
-            return Verified::Malformed;
-        }
         let hasher = Argon2::new(Algorithm::Argon2id, Version::V0x13, params.clone());
         match hasher.verify_password(secret.expose(), &hash) {
             Ok(()) => Verified::Match {
@@ -193,7 +178,8 @@ pub enum Verified {
     },
     /// The secret does not match.
     Mismatch,
-    /// The stored verifier is not an Argon2id v1.3 PHC string with a 32-byte output.
+    /// The stored verifier is not an Argon2id v1.3 PHC string with a 16-byte salt, a 32-byte output and parameters
+    /// within the floor and the ceiling.
     Malformed,
 }
 
@@ -211,10 +197,31 @@ impl PhcString {
     pub fn as_str(&self) -> &str {
         &self.0
     }
-    /// Whether the text is a PHC string by the parser [`PasswordPolicy::verify`] uses (grammar only: the algorithm and
-    /// cost checks stay `verify`'s). The host-journal codec refuses a stored verifier that fails it.
-    pub(crate) fn is_phc(&self) -> bool {
-        PasswordHash::new(&self.0).is_ok()
+    /// The parsed verifier and its parameters when it meets every SEAM-14 §3.4 verifier rule: an Argon2id v1.3
+    /// (`v=19`) PHC string with only the m, t and p parameters, each within [`PasswordPolicy::FLOOR`]..=
+    /// [`PasswordPolicy::CEILING`], a [`SALT_LEN`]-byte salt and an [`OUTPUT_LEN`]-byte output. `None` otherwise.
+    /// [`PasswordPolicy::verify`] and the host-journal codec both judge a stored verifier by this one function.
+    fn policy_parts(&self) -> Option<(PasswordHash, Params)> {
+        let hash = PasswordHash::new(&self.0).ok()?;
+        let params = Params::try_from(&hash).ok()?;
+        let shape_ok = hash.algorithm == Algorithm::Argon2id.ident()
+            && hash.version == Some(Version::V0x13.into())
+            && hash.salt.as_ref().map(|s| s.len()) == Some(SALT_LEN)
+            && hash.hash.as_ref().map(|h| h.len()) == Some(OUTPUT_LEN)
+            && params.output_len() == Some(OUTPUT_LEN)
+            && params.keyid().is_empty()
+            && params.data().is_empty();
+        // SEAM-14 INV-AUZ-44: a stored verifier below the floor never authenticates, and one above the ceiling is
+        // never computed (unbounded memory while holding a hash permit).
+        let bounds_ok =
+            PasswordPolicy::in_bounds(params.m_cost(), params.t_cost(), params.p_cost());
+        (shape_ok && bounds_ok).then_some((hash, params))
+    }
+
+    /// Whether the text meets every §3.4 verifier rule ([`PasswordPolicy::verify`]'s own check). The host-journal
+    /// codec refuses a `0x8060` verifier that fails it as damaged, never as a stale form to rehash.
+    pub(crate) fn is_policy_verifier(&self) -> bool {
+        self.policy_parts().is_some()
     }
 }
 

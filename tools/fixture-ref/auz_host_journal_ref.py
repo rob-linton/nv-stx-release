@@ -10,9 +10,14 @@ dcbor_ref.py), never from the Rust codec.
   kind is refused.
 - record_type 0x8060 LocalAccountVerifier (SEAM-14 0.15 §3.19, schemas/records/auz/host-journal-auz.v1.cddl):
   1 credential_id, 2 principal_id, 3 realm (bstr 16 each), 4 login (tstr, SEAM-14 §3.3: 1..64 bytes of [a-z0-9._-]
-  starting with a letter or digit), 5 verifier (tstr, a PHC string), 6 generation (uint >= 1), 7 must_change (bool),
-  8 state (1 active | 2 disabled | 3 revoked), 9 roles (array of tstr: at most 16, each 1..64 bytes of [a-z0-9.-]
-  starting with a letter, strictly ascending).
+  starting with a letter or digit), 5 verifier (tstr of 1..128 bytes meeting the §3.4 verifier rules: the PHC string
+  $argon2id$v=19$m=<m>,t=<t>,p=<p>$<salt>$<hash> with exactly the parameters m, t and p, each within the
+  PasswordPolicy floor (m 19456, t 2, p 1) and ceiling (m 262144, t 10, p 4), a 16-byte salt and a 32-byte hash, both
+  unpadded standard base64), 6 generation (uint >= 1), 7 must_change (bool), 8 state (1 active | 2 disabled |
+  3 revoked), 9 roles (array of 0..4 tstr, each one of the SEAM-14 §3.19 node-local-account roles "node.admin",
+  "node.kms-officer", "node.operator", "node.read-only", strictly ascending by bytes). Any other role text
+  ("node.recovery", "node.console-delegate", "dev.session", "node-root", "node.x") and a verifier outside the rules
+  are refused (class Rule): a damaged record, never a stale verifier to rehash.
 
 In both, unknown keys and unknown payload_versions are refused, and a 16-byte SEAM-02 ID is never all-zero.
 
@@ -94,17 +99,65 @@ SECRET_HASH = hashlib.sha256(b"claim secret text, generation 1").digest()
 SECRET_HASH2 = hashlib.sha256(b"claim secret text, generation 2").digest()
 
 
-def phc(seed: bytes, t: int = 2) -> str:
-    """A syntactically valid Argon2id PHC string (B64 without padding, PHC string format); the salt and output are
-    SHA-256 derived bytes, never a hash of any real secret."""
-    salt = hashlib.sha256(b"salt:" + seed).digest()[:16]
-    out = hashlib.sha256(b"out:" + seed).digest()
+def phc(seed: bytes, t: int = 2, m: int = 19456, p: int = 1, alg: str = "argon2id", v: int = 19,
+        salt_len: int = 16, hash_len: int = 32, extra: str = "") -> str:
+    """A PHC string (B64 without padding, PHC string format) with the given fields; the salt and output are SHA-256
+    derived bytes, never a hash of any real secret. The defaults meet every §3.4 rule (at the floor)."""
+    salt = (hashlib.sha256(b"salt:" + seed).digest() * 2)[:salt_len]
+    out = (hashlib.sha256(b"out:" + seed).digest() * 2)[:hash_len]
     b64 = lambda b: base64.b64encode(b).decode().rstrip("=")  # noqa: E731
-    return f"$argon2id$v=19$m=19456,t={t},p=1${b64(salt)}${b64(out)}"
+    return f"${alg}$v={v}$m={m},t={t},p={p}{extra}${b64(salt)}${b64(out)}"
+
+
+# ---- the §3.4 verifier rules and the §3.19 roles rule, stated independently of the encoder (a self-check of every
+# vector's intent)
+
+FLOOR = (19456, 2, 1)
+CEILING = (262144, 10, 4)
+NODE_LOCAL_ROLES = ["node.admin", "node.kms-officer", "node.operator", "node.read-only"]
+
+
+def b64_len(text: str):
+    """The decoded length of unpadded standard base64 text, or None when it is not that."""
+    if len(text) % 4 == 1 or not text or any(c not in base64_alphabet for c in text):
+        return None
+    return len(base64.b64decode(text + "=" * (-len(text) % 4)))
+
+
+base64_alphabet = set("ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789+/")
+
+
+def verifier_ok(v) -> bool:
+    if not isinstance(v, str) or not 1 <= len(v.encode()) <= 128:
+        return False
+    parts = v.split("$")
+    if len(parts) != 6 or parts[0] != "" or parts[1] != "argon2id" or parts[2] != "v=19":
+        return False
+    params = dict(kv.split("=", 1) for kv in parts[3].split(",") if "=" in kv)
+    if sorted(params) != ["m", "p", "t"] or len(parts[3].split(",")) != 3:
+        return False
+    try:
+        mtp = tuple(int(params[k]) for k in ("m", "t", "p"))
+    except ValueError:
+        return False
+    if not all(lo <= x <= hi for lo, x, hi in zip(FLOOR, mtp, CEILING)):
+        return False
+    return b64_len(parts[4]) == 16 and b64_len(parts[5]) == 32
+
+
+def roles_ok(r) -> bool:
+    if not isinstance(r, list) or len(r) > 4 or not all(isinstance(x, str) and x in NODE_LOCAL_ROLES for x in r):
+        return False
+    return all(a.encode() < b.encode() for a, b in zip(r, r[1:]))
 
 
 VERIFIER = phc(b"admin1")
 VERIFIER2 = phc(b"ops", t=3)
+VERIFIER_CEILING = phc(b"ceiling", m=262144, t=10, p=4)
+# exactly 129 bytes: a 40-byte salt (54 base64 characters) beside the floor parameters and a 32-byte hash
+VERIFIER_129 = phc(b"long", salt_len=40)
+assert len(VERIFIER_129) == 129, len(VERIFIER_129)
+assert verifier_ok(VERIFIER) and verifier_ok(VERIFIER2) and verifier_ok(VERIFIER_CEILING)
 
 # ---- 0x8023
 
@@ -243,19 +296,21 @@ ADMIN_ACCT = acct()
 DISABLED_TWO = acct({1: CRED2, 2: PR2, 4: "ops.team-2", 5: VERIFIER2, 6: 3, 7: True, 8: 2,
                      9: ["node.admin", "node.kms-officer"]})
 REVOKED_NONE = acct({6: 2, 8: 3, 9: []})
-SIXTEEN = sorted(f"role-{i:02d}" for i in range(16))
-LONG_ROLE = "r" + "a" * 63
+ALL_FOUR = acct({9: list(NODE_LOCAL_ROLES)})
 LONG_LOGIN = "9" + "z" * 63
+AT_CEILING = acct({5: VERIFIER_CEILING})
 
 ACCOUNT_ACCEPT = [
     ("admin-account", acct_expect(ADMIN_ACCT), ADMIN_ACCT),
     ("disabled-account-two-roles", acct_expect(DISABLED_TWO), DISABLED_TWO),
     ("revoked-account-no-roles", acct_expect(REVOKED_NONE), REVOKED_NONE),
-    ("sixteen-roles", acct_expect(acct({9: SIXTEEN})), acct({9: SIXTEEN})),
-    ("role-64-bytes-login-64-bytes", acct_expect(acct({4: LONG_LOGIN, 9: [LONG_ROLE]})),
-     acct({4: LONG_LOGIN, 9: [LONG_ROLE]})),
+    ("all-four-node-local-roles", acct_expect(ALL_FOUR), ALL_FOUR),
+    ("login-64-bytes", acct_expect(acct({4: LONG_LOGIN})), acct({4: LONG_LOGIN})),
+    ("verifier-at-ceiling", acct_expect(AT_CEILING), AT_CEILING),
     ("must-change-max-generation", acct_expect(acct({6: 2**64 - 1, 7: True})), acct({6: 2**64 - 1, 7: True})),
 ]
+for _label, _expect, _a in ACCOUNT_ACCEPT:
+    assert verifier_ok(_a[5]) and roles_ok(_a[9]), _label
 
 ACCOUNT_REFUSE = [
     ("unknown-key-10", "UnknownKey", {**acct(), 10: 0}),
@@ -276,15 +331,33 @@ ACCOUNT_REFUSE = [
     ("login-as-bytes", "Rule", acct({4: b"admin1"})),
     ("verifier-not-phc", "Rule", acct({5: "not a phc string"})),
     ("verifier-empty", "Rule", acct({5: ""})),
+    ("verifier-129-bytes", "Rule", acct({5: VERIFIER_129})),
+    ("verifier-m-below-floor", "Rule", acct({5: phc(b"v", m=19455)})),
+    ("verifier-m-above-ceiling", "Rule", acct({5: phc(b"v", m=262145)})),
+    ("verifier-t-below-floor", "Rule", acct({5: phc(b"v", t=1)})),
+    ("verifier-t-above-ceiling", "Rule", acct({5: phc(b"v", t=11)})),
+    ("verifier-p-above-ceiling", "Rule", acct({5: phc(b"v", p=5)})),
+    ("verifier-argon2i", "Rule", acct({5: phc(b"v", alg="argon2i")})),
+    ("verifier-argon2d", "Rule", acct({5: phc(b"v", alg="argon2d")})),
+    ("verifier-version-16", "Rule", acct({5: phc(b"v", v=16)})),
+    ("verifier-salt-15-bytes", "Rule", acct({5: phc(b"v", salt_len=15)})),
+    ("verifier-salt-17-bytes", "Rule", acct({5: phc(b"v", salt_len=17)})),
+    ("verifier-hash-31-bytes", "Rule", acct({5: phc(b"v", hash_len=31)})),
+    ("verifier-hash-33-bytes", "Rule", acct({5: phc(b"v", hash_len=33)})),
+    ("verifier-extra-parameter", "Rule", acct({5: phc(b"v", extra=",keyid=AAAAAA")})),
+    ("verifier-no-salt-or-hash", "Rule", acct({5: "$argon2id$v=19$m=19456,t=2,p=1"})),
     ("must-change-as-uint", "Rule", acct({7: 0})),
     ("roles-unsorted", "Rule", acct({9: ["node.kms-officer", "node.admin"]})),
     ("roles-duplicated", "Rule", acct({9: ["node.admin", "node.admin"]})),
-    ("roles-17", "Rule", acct({9: sorted(f"role-{i:02d}" for i in range(17))})),
-    ("role-65-bytes", "Rule", acct({9: [LONG_ROLE + "a"]})),
+    ("roles-5", "Rule", acct({9: NODE_LOCAL_ROLES + ["node.recovery"]})),
+    ("role-node-recovery", "Rule", acct({9: ["node.recovery"]})),
+    ("role-node-console-delegate", "Rule", acct({9: ["node.admin", "node.console-delegate"]})),
+    ("role-dev-session", "Rule", acct({9: ["dev.session"]})),
+    ("role-node-root", "Rule", acct({9: ["node-root"]})),
+    ("role-node-x", "Rule", acct({9: ["node.x"]})),
     ("role-empty", "Rule", acct({9: [""]})),
     ("role-uppercase", "Rule", acct({9: ["Node.admin"]})),
-    ("role-leading-digit", "Rule", acct({9: ["1node"]})),
-    ("role-underscore", "Rule", acct({9: ["node_admin"]})),
+    ("role-trailing-space", "Rule", acct({9: ["node.admin "]})),
     ("role-not-tstr", "Rule", acct({9: [1]})),
     ("roles-not-array", "Rule", acct({9: "node.admin"})),
     ("missing-roles", "Rule", acct({9: None})),
@@ -292,6 +365,12 @@ ACCOUNT_REFUSE = [
     ("missing-must-change", "Rule", acct({7: None})),
     ("not-a-map", "Rule", [1, 2]),
 ]
+for _label, _cls, _a in ACCOUNT_REFUSE:
+    # each verifier or roles refusal breaks exactly the rule it is named for, and nothing else
+    if _label.startswith("verifier-"):
+        assert not verifier_ok(_a[5]) and roles_ok(_a[9]), _label
+    if _label.startswith("role"):
+        assert verifier_ok(_a[5]) and not roles_ok(_a.get(9)), _label
 
 
 def account_noncanonical():
