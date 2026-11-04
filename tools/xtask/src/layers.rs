@@ -7130,6 +7130,153 @@ mod tests {
         }
     }
 
+    /// CT-WS-66 (SEAM-01 0.59, the #599 review advisories; SEAM-09 INV-TR-45). The two exempt places, nv-stx-transport
+    /// and the kernel's `src/resources/buffers/`, could hand a sealed entry point to every other package under a name
+    /// the scan does not know. DENY, exactly one finding each: a re-export that renames `mint`, `seal_record` or
+    /// `set_written`, at `pub` from the transport crate (its root included) or at any `pub(..)` from the kernel's buffers
+    /// module, plain, grouped, nested or across lines; and a re-export that puts the fn `mint::mint` outside the module
+    /// `mint` without a rename (`…mint::mint`, `mint::{mint}`, `mint::*`), whose callers write `mint::<K>`, which the
+    /// scan allows. PRESERVE: unrenamed re-exports of `seal_record`, `set_written` and the module `mint`, the owner's
+    /// `pub(crate)` rename, the buffers module's private imports (rustc refuses to re-export a private or crate import
+    /// more widely, E0364/E0365), the real buffers re-export of the `RecordCheck` types, comments and strings. Also the
+    /// stripper pins for `br##"…"##` and `cr#"…"#` literals holding `"#` (the 0.56 advisory).
+    #[test]
+    fn ct_ws_66_renamed_reexports_leave_no_exempt_place() {
+        const T: &str = "nv-stx-transport";
+        const K: &str = "nv-stx-kernel";
+        let deny: &[(&str, &str, &str)] = &[
+            (T, "src/lib.rs", "pub use mint::mint as forge;"),
+            (
+                T,
+                "src/lib.rs",
+                "pub use crate::verify::{seal_record as check, Other};",
+            ),
+            (T, "src/buffer.rs", "pub use self::mint as m;"),
+            (
+                K,
+                "src/resources/buffers/mod.rs",
+                "pub(crate) use nv_stx_transport::mint::mint as forge;",
+            ),
+            (
+                K,
+                "src/resources/buffers/lease.rs",
+                "pub use nv_stx_transport::verify::seal_record as s;",
+            ),
+            (
+                K,
+                "src/resources/buffers/mod.rs",
+                "pub(super) use nv_stx_transport::TypedBuf; pub use x::set_written as w;",
+            ),
+            (
+                K,
+                "src/resources/buffers/mod.rs",
+                "pub(in crate::resources) use nv_stx_transport::buffer::{TypedBuf, r#set_written as w};",
+            ),
+            (
+                K,
+                "src/resources/buffers/mod.rs",
+                "pub(crate) use nv_stx_transport::mint::mint;",
+            ),
+            (
+                K,
+                "src/resources/buffers/mod.rs",
+                "pub use nv_stx_transport::mint::*;",
+            ),
+            (
+                K,
+                "src/resources/buffers/mod.rs",
+                "pub(crate) use nv_stx_transport::mint::{MintError, mint};",
+            ),
+            (T, "src/lib.rs", "pub use mint::mint;"),
+            (T, "src/lib.rs", "pub use self::mint::{self as m};"),
+            (
+                T,
+                "src/lib.rs",
+                "pub use crate::{\n    buffer::TypedBuf,\n    verify::{\n        seal_record as check,\n    },\n};",
+            ),
+        ];
+        for (pkg, rel, src) in deny {
+            let v = buffer_seal_violations(pkg, rel, src);
+            assert_eq!(v.len(), 1, "{pkg} {rel}: {src}: {v:#?}");
+            assert!(
+                v[0].contains("re-exports") && v[0].contains("SEAM-09 INV-TR-45"),
+                "{v:#?}"
+            );
+        }
+        // The consumer of an unrenamed fn re-export is not refused by itself: the producer-side refusal is the seal.
+        assert_eq!(
+            buffer_seal_violations(
+                K,
+                "src/authority.rs",
+                "use crate::resources::buffers::mint;\nfn f() { let _ = mint::<Raw>(s); }"
+            ),
+            Vec::<String>::new()
+        );
+        let preserve: &[(&str, &str, &str)] = &[
+            (
+                K,
+                "src/resources/buffers/mod.rs",
+                "pub use nv_stx_transport::mint;",
+            ),
+            (
+                K,
+                "src/resources/buffers/mod.rs",
+                "use nv_stx_transport::mint::{MintError, mint};",
+            ),
+            (
+                K,
+                "src/resources/buffers/mod.rs",
+                "pub use nv_stx_transport::verify::{CheckRange, RecordCheck, RecordFacts, RecordRepr, VerifyError};",
+            ),
+            (
+                K,
+                "src/resources/buffers/mod.rs",
+                "use nv_stx_transport::mint::mint as forge;\npub(self) use nv_stx_transport::verify::seal_record as s;",
+            ),
+            (T, "src/lib.rs", "pub use verify::seal_record;"),
+            (T, "src/lib.rs", "pub use buffer::TypedBuf;\npub mod mint;"),
+            (T, "src/lib.rs", "pub(crate) use mint::mint as m;"),
+            (T, "src/mint.rs", "pub use self::mint;"),
+            (
+                T,
+                "src/lib.rs",
+                "// pub use mint as m;\nconst S: &str = \"pub use mint::mint as forge;\";",
+            ),
+        ];
+        for (pkg, rel, src) in preserve {
+            assert_eq!(
+                buffer_seal_violations(pkg, rel, src),
+                Vec::<String>::new(),
+                "{pkg} {rel}: {src}"
+            );
+        }
+        // Stripper pins: a `br##` or `cr#` literal whose body holds `"#` blanks the sealed text inside it, and the code
+        // after it on the same line is still read.
+        for src in [
+            "let a = br##\"x\"# mint::mint seal_record\"##; let _ = seal_record;",
+            "let a = cr#\"\"\" mint::mint\"#; let _ = seal_record;",
+        ] {
+            let t = crate::util::strip_rust_noncode(src);
+            assert_eq!(t.matches("seal_record").count(), 1, "{t}");
+            assert!(!t.contains("mint::mint"), "{t}");
+            assert_eq!(
+                buffer_seal_violations("nv-stx-lb", "src/x.rs", src).len(),
+                1,
+                "{src}"
+            );
+        }
+        for src in [
+            "let a = br##\"x\"# mint::mint seal_record\"##;",
+            "let a = cr#\"\"\" mint::mint\"#;",
+        ] {
+            assert_eq!(
+                buffer_seal_violations("nv-stx-lb", "src/x.rs", src),
+                Vec::<String>::new(),
+                "{src}"
+            );
+        }
+    }
+
     /// CT-WS-65, nv-stx7 MED-1 on #614 (SEAM-01 0.53): a generic parameter or a type named after `TypedId`, a DM
     /// registry name or an issuer marker passed all three scans, since they compare names. DENY: nv-stx7's probes as
     /// written (the agent drawing `sk_…` and `cm_…` through `Agent`/`RequestKind` and `NodeKind` parameters; the kernel's
