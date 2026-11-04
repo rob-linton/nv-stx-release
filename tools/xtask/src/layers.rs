@@ -4661,46 +4661,87 @@ mod tests {
         );
     }
 
-    /// SEAM-01 0.29 (nv-stx ruling, 3 November 2026): nv-stx-agent mints `NodeId` (0x0010) at activation, the issuer
-    /// SEAM-02 §3.2 names (SEAM-13 §3.5), and no other kind. Its sibling binaries in the same package directory
-    /// (`nv-stx-helper`) get no grant.
+    /// SEAM-01 0.29 (nv-stx ruling, 3 November 2026) and 0.52 (XO ruling, 4 November 2026): nv-stx-agent mints exactly
+    /// these five of the kinds whose SEAM-02 §3.2 issuer cell names its management host: `PrincipalId` 0x000F, `NodeId`
+    /// 0x0010, `CredentialId` 0x0018 (SEAM-02 0.30, node realm), `EnrollmentClaimId` 0x001B and `RealmId` 0x00D0. None
+    /// is kernel-issued, so `nv-stx-kernel::ids::mint` cannot draw them for it (0.53: the agent's `[mint.kernel-kinds]`
+    /// row is 0x0016 only). Its sibling binaries in the same package directory (`nv-stx-helper`) get no grant.
     #[test]
-    fn ct_ws_23_agent_mints_node_id_only() {
+    fn ct_ws_23_agent_mints_its_issuer_kinds_only() {
         let l = layers();
-        // PRESERVE: the grant and the one call site
+        // PRESERVE: the grant and a call site per granted kind, in both spellings SEAM-01 0.53 admits for a listed
+        // package: `Alias::generate(` and `TypedId::<KindMarker>::generate(` (the marker is the alias with `Id`
+        // replaced by `Kind`, as the DM registry generates it)
         let agent = ws(vec![test_pkg(
             "nv-stx-agent",
             json!({}),
             &["nv-stx-types/mint-ids"],
         )]);
         assert!(check_feature_grants(&agent, &l).ok());
-        let call = |kind: &str| {
-            mint_call_violations(
-                "nv-stx-agent",
-                &format!("fn activate() {{ let id = {kind}::generate(&mut e); }}"),
-                &l,
-            )
+        let forms = |kind: &str| {
+            let marker = format!("{}Kind", kind.trim_end_matches("Id"));
+            [
+                format!("fn activate() {{ let id = {kind}::generate(&mut e); }}"),
+                format!("fn activate() {{ let id = TypedId::<{marker}>::generate(&mut e); }}"),
+            ]
         };
-        assert!(call("NodeId").is_empty(), "{:?}", call("NodeId"));
-        // DENY: any other kind, including the agent-adjacent ones minted by others
+        // DENY: the inferred `generate::<X>()` spelling, even for a granted kind (SEAM-01 0.53, G8)
+        let inferred = mint_call_violations(
+            "nv-stx-agent",
+            "fn activate() { let id = generate::<NodeId>(&mut e); }",
+            &l,
+        );
+        assert!(
+            inferred
+                .iter()
+                .any(|m| m.contains("reaches TypedId::generate through")),
+            "{inferred:?}"
+        );
+        for k in [
+            "PrincipalId",
+            "NodeId",
+            "CredentialId",
+            "EnrollmentClaimId",
+            "RealmId",
+        ] {
+            for src in forms(k) {
+                let v = mint_call_violations("nv-stx-agent", &src, &l);
+                assert!(v.is_empty(), "{k}: {v:?}");
+            }
+        }
+        // DENY: every other kind, refused as outside the grant (never for a missing kind code, which would pass
+        // vacuously). OperationId, ConsoleBindingId and DebugGrantId are agent-issued in SEAM-02 §3.2 too, but
+        // deferred until a slice needs them, so each stays refused until its own grant.
         for k in [
             "TenantId",
             "BucketId",
             "AdmissionId",
             "RequestId",
+            "OperationId",
             "ConsoleBindingId",
+            "DebugGrantId",
         ] {
-            assert!(!call(k).is_empty(), "{k}");
+            for src in forms(k) {
+                let v = mint_call_violations("nv-stx-agent", &src, &l);
+                assert!(
+                    v.iter().any(|m| m.contains("outside its [mint.kinds]")),
+                    "{k}: {v:?}"
+                );
+            }
         }
-        assert!(
-            !mint_call_violations("nv-stx-agent", "let _ = generate::<TenantId>();", &l).is_empty()
-        );
         // DENY: the helper binary and the CLI have no mint-ids grant
         for pkg in ["nv-stx-helper", "nv-stxctl"] {
             let direct = ws(vec![test_pkg(pkg, json!({}), &["nv-stx-types/mint-ids"])]);
             assert!(check_feature_grants(&direct, &l).has("INV-WS-40"), "{pkg}");
         }
-        assert_eq!(l.mint_kinds().get("nv-stx-agent").map(Vec::len), Some(1));
+        assert_eq!(
+            l.mint_kinds().get("nv-stx-agent").cloned(),
+            Some(
+                ["0x000F", "0x0010", "0x0018", "0x001B", "0x00D0"]
+                    .map(String::from)
+                    .to_vec()
+            )
+        );
     }
 
     /// SEAM-02 INV-DM-32 / CT-DM-12 (#360 review): the kernel-only constructors are refused in every other package,
