@@ -3844,6 +3844,21 @@ mod tests {
                 "{}: VIEW_GENERATORS names source {src}, but codegen's outputs name {sources:?}",
                 g.name
             );
+            // The source is the file that gates the branch, not merely one of its inputs: on a view holding only that
+            // file, generate_on runs this generator (its outputs, or its error).
+            let empty = root.join("target/nvstx-view-generators-no-such-root");
+            assert!(!empty.exists(), "{} exists", empty.display());
+            let mut alone = View::new(&empty);
+            alone.set(src, view.read(src).unwrap());
+            let mut alone_errs = Vec::new();
+            let woke = generate_on(&alone, &mut alone_errs);
+            assert!(
+                woke.iter()
+                    .any(|(p, _)| p.starts_with(&format!("{}/", g.out_dir)))
+                    || alone_errs.iter().any(|e| e.contains(g.name)),
+                "{}: {src} alone does not run its generate_on branch (not the gating source)",
+                g.name
+            );
             // generate_on's hand-written branch renders exactly what codegen renders for this generator.
             let mut ours: Vec<(String, String)> = outputs
                 .iter()
