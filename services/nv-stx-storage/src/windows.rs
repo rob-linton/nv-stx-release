@@ -3,8 +3,12 @@
 //!
 //! - **Pools, once.** [`LeasePools`] holds the worker's ingress (PUT) and egress (GET) pools, each `depth` slots of one
 //!   window, allocated when the worker starts and never per object, stream or window (SEAM-09 INV-TR-27; MVP §18
-//!   L1229). The worker's lease memory is Σ depth × window.
-//! - **A credit is a lease.** [`Ingress::grant_window`] leases a slot first and only then grants the window (§3.9: the
+//!   L1229). The worker's lease memory is Σ depth × (window + align − 1): each slot over-allocates `align − 1` bytes
+//!   for its aligned window (≈ 16.06 MiB per direction at the defaults).
+//! - **No allocation per window.** Granting, receiving and releasing a window allocate nothing, for every credit count
+//!   the ingress accepts (the transport's `GrantLedger` keeps its outstanding windows in a ring allocated once).
+//! - **A credit is a lease.** [`Ingress::grant_window`] checks that a credit is free (a refused credit takes no slot),
+//!   then leases a slot, and only then grants the window (§3.9: the
 //!   receiver owns the destination memory and grants windows), so every granted window has a landing slot and the
 //!   stream's outstanding credits never exceed what the pool holds for it. A full pool refuses with
 //!   `TR_BACKPRESSURE`, allocates nothing and grants nothing: no credit is outstanding, so the sender's
@@ -39,7 +43,7 @@ mod tests;
 /// [PROPOSED] default window per direction, 1 MiB (plan OQ-2, agreed by the D9 owner): a constant here until SEAM-21
 /// (the budget type) and SEAM-19 (the preset value) own it; not a measured value.
 pub(crate) const DEFAULT_WINDOW: u32 = 1 << 20;
-/// [PROPOSED] default slots per direction, 16 (plan OQ-2; same future owners). Ingress plus egress: 32 MiB. A stream's
+/// [PROPOSED] default slots per direction, 16 (plan OQ-2; same future owners). Ingress plus egress: ≈ 32 MiB. A stream's
 /// credits never exceed the pool's depth ([`ConfigError::CreditsOverDepth`]); at SEAM-09 §3.9's default of 8 credits
 /// per stream, depth 16 holds two full-rate PUT streams per worker, and D9-4's admission refuses a stream it cannot
 /// grant a first window (SEAM-09 §6).
@@ -253,12 +257,15 @@ impl Ingress {
         if self.aborted {
             return Err(WindowError::Transport(TransportError::StreamTerminated));
         }
-        // SEAM-09 INV-TR-27: the lease first; a full pool refuses, allocates nothing and issues no credit
+        // no credit, no lease: a refused credit takes no slot, so it advances no slot's generation (#591 review A3)
+        self.ledger.check_grant().map_err(WindowError::Credit)?;
+        // SEAM-09 INV-TR-15: the lease first, then the credit; a full pool refuses, allocates nothing (MVP §18 L1229)
+        // and issues no credit
         let lease = self
             .pool
             .grant(&self.ctx, self.exec_gen)
             .map_err(WindowError::Transport)?;
-        // a refused grant drops the lease here, back to the pool
+        // `check_grant` just passed and nothing ran in between (`&mut self`); a refusal here still drops the lease
         let seq = self.ledger.grant().map_err(WindowError::Credit)?;
         let place = self.place(seq);
         match self.parked.get_mut(place) {

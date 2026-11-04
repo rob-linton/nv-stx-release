@@ -323,55 +323,108 @@ fn d92_a_window_without_a_grant_aborts_unread() {
     ));
 }
 
-/// The CT-WS-56 pattern: after a warm-up round, 256 windows with every credit outstanding allocate nothing on this
-/// thread, and the leased memory never exceeds depth × window. The counter's positive controls run before and after.
-#[test]
-fn d92_steady_state_allocates_nothing_per_window() {
-    const DEPTH: u32 = 16;
-    const N: u32 = 256 + DEPTH;
-    let p = pools(DEPTH);
-    let data = body(N as usize * W as usize, 4);
+/// One steady-state run with `credits` credits on a `depth`-slot pool: after a warm-up of two rounds, 256 windows with
+/// every credit outstanding are counted. Returns the allocation counts and the most slots leased at once; checks the
+/// bytes that reached the sink.
+fn steady_state(depth: u32, credits: u16) -> (nv_stx_alloc_count::AllocStats, u64) {
+    const STEPS: u32 = 256;
+    let c = u32::from(credits);
+    let n = STEPS + 3 * c;
+    let p = pools(depth);
+    let data = body(n as usize * W as usize, 4);
     let wire = frames(4, &data);
     let mut src: &[u8] = &wire;
-    let mut ing = Ingress::new(&p, ctx(A), exec_gen(), binding(4), DEPTH as u16).unwrap();
+    let mut ing = Ingress::new(&p, ctx(A), exec_gen(), binding(4), credits).unwrap();
     let mut reader = ing.reader(&mut src, None);
     let mut sink = Sum::default();
-    for _ in 0..DEPTH {
+    for _ in 0..c {
         ing.grant_window().unwrap();
     }
-    // warm-up: one round of DEPTH windows
-    for _ in 0..DEPTH {
+    // warm-up: two rounds of `credits` windows
+    for _ in 0..2 * c {
         ing.recv_window(&mut reader, &mut sink).unwrap();
         ing.grant_window().unwrap();
     }
-    let steps = N - 2 * DEPTH;
-    assert!(counter_live(), "NO DATA: the counter is not live (before)");
     let (max_in_use, stats) = count(|| {
         let mut max_in_use = 0u64;
-        for _ in 0..steps {
+        for _ in 0..STEPS {
             ing.recv_window(&mut reader, &mut sink).unwrap();
             ing.grant_window().unwrap();
             max_in_use = max_in_use.max(p.ingress.stats().in_use);
         }
         max_in_use
     });
-    assert!(counter_live(), "NO DATA: the counter is not live (after)");
-    assert_eq!(
-        (stats.allocs, stats.reallocs, stats.bytes),
-        (0, 0, 0),
-        "a window allocated in the steady state"
-    );
-    assert!(
-        max_in_use <= u64::from(DEPTH),
-        "leased slots exceeded depth: {max_in_use}"
-    );
     // drain the rest and check the bytes
-    for _ in 0..DEPTH {
+    for _ in 0..c {
         ing.recv_window(&mut reader, &mut sink).unwrap();
     }
     let mut expect = Sum::default();
     expect.write(&data).unwrap();
-    assert_eq!((sink.len, sink.acc), (expect.len, expect.acc));
+    assert_eq!(
+        (sink.len, sink.acc),
+        (expect.len, expect.acc),
+        "credits {credits}"
+    );
+    (stats, max_in_use)
+}
+
+/// The CT-WS-56 pattern, for **every** credit count `Ingress::new` accepts on the default-depth pool (1..=16; #591
+/// review B1: a count of 12 once allocated per window): after warm-up, 256 windows with every credit outstanding
+/// allocate nothing on this thread, and at most `credits` slots are leased at once. Every failing count is collected
+/// and named. The counter's positive controls run before and after the sweep.
+#[test]
+fn d92_steady_state_allocates_nothing_per_window() {
+    const DEPTH: u32 = DEFAULT_DEPTH;
+    assert!(counter_live(), "NO DATA: the counter is not live (before)");
+    let mut failed = Vec::new();
+    for credits in 1..=u16::try_from(DEPTH).unwrap() {
+        let (stats, max_in_use) = steady_state(DEPTH, credits);
+        if (stats.allocs, stats.reallocs, stats.bytes) != (0, 0, 0) {
+            failed.push((credits, stats.allocs, stats.reallocs, stats.bytes));
+        }
+        assert!(
+            max_in_use <= u64::from(credits),
+            "credits {credits}: leased slots exceeded the credits: {max_in_use}"
+        );
+    }
+    assert!(counter_live(), "NO DATA: the counter is not live (after)");
+    assert!(
+        failed.is_empty(),
+        "steady state allocated per window at (credits, allocs, reallocs, bytes): {failed:?}"
+    );
+}
+
+/// DENY (#591 review A3): with every credit outstanding, a grant is refused with `NoCredit` and takes no lease: the
+/// pool's grant counter and free slots do not move. PRESERVE (paired): after a window is released, the next grant takes
+/// exactly one lease.
+#[test]
+fn d92_a_refused_credit_takes_no_lease() {
+    let p = pools(4);
+    let data = body(3 * W as usize, 6);
+    let wire = frames(6, &data);
+    let mut src: &[u8] = &wire;
+    let mut ing = Ingress::new(&p, ctx(A), exec_gen(), binding(6), 2).unwrap();
+    assert_eq!(ing.grant_window().unwrap(), 0);
+    assert_eq!(ing.grant_window().unwrap(), 1);
+    let grants = p.ingress.stats().grants;
+    let free = p.ingress.available();
+    let e = ing.grant_window().unwrap_err();
+    assert!(
+        matches!(e, WindowError::Credit(CreditError::NoCredit)),
+        "{e:?}"
+    );
+    assert_eq!(
+        p.ingress.stats().grants,
+        grants,
+        "a refused credit took a lease"
+    );
+    assert_eq!(p.ingress.available(), free);
+    // PRESERVE: release one window, the next grant takes exactly one lease
+    let mut reader = ing.reader(&mut src, None);
+    let mut sink = Collect(Vec::with_capacity(data.len()));
+    ing.recv_window(&mut reader, &mut sink).unwrap();
+    assert_eq!(ing.grant_window().unwrap(), 2);
+    assert_eq!(p.ingress.stats().grants, grants + 1);
 }
 
 /// Isolation (SEAM-02 INV-DM-18): two namespaces PUT the same key at once from the same pool. Each parked lease carries
