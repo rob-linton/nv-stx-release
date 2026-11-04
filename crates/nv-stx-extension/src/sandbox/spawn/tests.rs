@@ -276,7 +276,7 @@ fn probes_do_not_allocate_after_clone() {
     let mut code: Vec<(String, &str)> = Vec::new();
     for h in helpers {
         let body = piece(h).unwrap_or_else(|| panic!("harness: child helper {h:?} not found"));
-        code.push((h.trim().to_owned(), body));
+        code.push((h.trim().trim_end_matches(['(', '<']).to_owned(), body));
     }
     let mut probes = 0;
     for chunk in src.split("\nfn p_").skip(1) {
