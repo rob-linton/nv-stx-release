@@ -57,7 +57,7 @@ const USAGE: &str = "usage: cargo xtask <command>
                                     core-only .deb from three dist outputs, installed-bytes budget (SEAM-19 §3.16)
   ci [--base REF] [-j N] [--only STEP]... | [--preflight]
                                     every gate; --only runs the named steps (repeatable, one exact name each),
-                                    --preflight the static pre-flight set (no compile step) (CT-WS-63)";
+                                    --preflight the static pre-flight set (no compile step) (CT-WS-65)";
 
 /// Repository root (two levels above this crate's directory).
 ///
@@ -205,7 +205,7 @@ pub fn run(args: &[String]) -> Result<bool> {
             _ => bail!("dist-compare needs two build records"),
         },
         Some("ci") => {
-            // CT-WS-63: a step selection; an unknown name or both flags exit 2 with the valid names
+            // CT-WS-65: a step selection; an unknown name or both flags exit 2 with the valid names
             let only = ci::only_args(args)?;
             let select = ci::selection(&only, has("--preflight"))?;
             ci::run(

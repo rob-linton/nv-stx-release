@@ -1,7 +1,7 @@
 //! `cargo xtask ci` (SEAM-01 §3.21): fmt, clippy, unit tests, every check, cargo-deny, check-secrets, the
 //! verification-manifest rule (CT-WS-16) and the nested `plugins/` and `fuzz/` workspaces (build only).
 //!
-//! Since SEAM-01 0.54 (CT-WS-63) a run may select steps: `--only <step>` (repeatable) or `--preflight` (the static
+//! Since SEAM-01 0.54 (CT-WS-65) a run may select steps: `--only <step>` (repeatable) or `--preflight` (the static
 //! pre-flight set, no compile step). No selection runs every step of [`STEPS`] in order, as before.
 
 use crate::deps::FUZZ_DENY;
@@ -19,11 +19,11 @@ pub struct Opts {
     pub jobs: Option<String>,
     /// Base ref for check-deps and the verification-manifest rule (default `origin/main`).
     pub base: Option<String>,
-    /// The selected steps in run order (CT-WS-63), or `None` for every step. Built by [`selection`].
+    /// The selected steps in run order (CT-WS-65), or `None` for every step. Built by [`selection`].
     pub select: Option<Vec<&'static str>>,
 }
 
-/// CT-WS-63: every step of `ci`, by its `== ci:` name, in run order. A step `run` uses must be listed here.
+/// CT-WS-65: every step of `ci`, by its `== ci:` name, in run order. A step `run` uses must be listed here.
 pub const STEPS: &[&str] = &[
     "fmt",
     "clippy",
@@ -50,7 +50,7 @@ pub const STEPS: &[&str] = &[
     "fuzz (build)",
 ];
 
-/// CT-WS-63: the static pre-flight set (`ci --preflight`; XO order, 4 November 2026): the cheap steps that compile
+/// CT-WS-65: the static pre-flight set (`ci --preflight`; XO order, 4 November 2026): the cheap steps that compile
 /// nothing beyond xtask itself. The build train runs it per member before the union.
 pub const PREFLIGHT_STEPS: &[&str] = &[
     "fmt",
@@ -64,7 +64,7 @@ pub const PREFLIGHT_STEPS: &[&str] = &[
     "cargo deny (fuzz)",
 ];
 
-/// CT-WS-63: the selection of `ci --only <step>... | --preflight`, in [`STEPS`] order; `None` is every step. The two
+/// CT-WS-65: the selection of `ci --only <step>... | --preflight`, in [`STEPS`] order; `None` is every step. The two
 /// flags are mutually exclusive, and an unknown step name is refused with the valid names.
 pub fn selection(only: &[String], preflight: bool) -> Result<Option<Vec<&'static str>>> {
     if preflight && !only.is_empty() {
@@ -127,7 +127,7 @@ impl Runner<'_> {
     }
 
     /// Runs one step if it is selected: its `== ci:` line, then its `ci-time:` line (which never starts with
-    /// `== ci:`, so the train's step parsers ignore it). CT-WS-63: an unregistered name is an error.
+    /// `== ci:`, so the train's step parsers ignore it). CT-WS-65: an unregistered name is an error.
     #[allow(clippy::print_stdout)] // CLI report
     fn step(&mut self, name: &'static str, f: impl FnOnce() -> Result<bool>) -> Result<()> {
         if !STEPS.contains(&name) {
@@ -160,7 +160,7 @@ fn cargo(root: &Path, args: &[&str], jobs: &Option<String>) -> Command {
 }
 
 /// The arguments of ci's default-feature test step: every workspace member's tests, with the features the members
-/// enable on one another. Unchanged by SEAM-01 0.26, which adds the feature-package step beside it. CT-WS-63 (0.54):
+/// enable on one another. Unchanged by SEAM-01 0.26, which adds the feature-package step beside it. CT-WS-65 (0.54):
 /// `--no-fail-fast`, as the feature step has, so a red step has run every test binary and reports every failing one
 /// (the build train re-runs exactly the failed targets of a test-only red, OPS-train-speedup-2.md §2.2).
 pub(crate) const DEFAULT_TEST_ARGS: &[&str] =
@@ -258,7 +258,7 @@ pub fn run(root: &Path, o: &Opts) -> Result<bool> {
         )
     })?;
     // CT-WS-47: feature-gated code (CP-020 `quic`, the KMS `rustcrypto-pqc` feature, ...) is compiled and linted too;
-    // the workspace clippy above sees default features only. CT-WS-63: the list loads only for a selected feature step
+    // the workspace clippy above sees default features only. CT-WS-65: the list loads only for a selected feature step
     const FEATURE_STEPS: [&str; 2] = [
         "clippy (feature packages, all features)",
         "test (feature packages, all features)",
@@ -448,7 +448,7 @@ mod tests {
 
     /// CT-WS-47 (SEAM-01 0.26), the preserved half: the default-feature workspace test step keeps its selection
     /// (every member, default features, the locked lockfile). Changed expectation in 0.54: it gains `--no-fail-fast`
-    /// (CT-WS-63), which selects no other package or feature.
+    /// (CT-WS-65), which selects no other package or feature.
     #[test]
     fn ct_ws_47_default_test_step_is_unchanged() {
         assert_eq!(
@@ -458,10 +458,10 @@ mod tests {
         assert!(!DEFAULT_TEST_ARGS.contains(&"--all-features"));
     }
 
-    /// CT-WS-63 (0.54): both test steps carry `--no-fail-fast`, so a red test step has run every test binary; the
+    /// CT-WS-65 (0.54): both test steps carry `--no-fail-fast`, so a red test step has run every test binary; the
     /// train's flake re-run of the failed targets then covers every failure (OPS-train-speedup-2.md §2.2, H1 (a)).
     #[test]
-    fn ct_ws_63_both_test_steps_run_every_binary() {
+    fn ct_ws_65_both_test_steps_run_every_binary() {
         assert!(DEFAULT_TEST_ARGS.contains(&"--no-fail-fast"));
         let feature = feature_step_args(FeatureStep::Test, &pkgs());
         assert!(feature.iter().any(|a| a == "--no-fail-fast"), "{feature:?}");
@@ -498,10 +498,10 @@ mod tests {
         v.iter().map(|x| (*x).to_owned()).collect()
     }
 
-    /// CT-WS-63 PRESERVE: no selection is every step, and `STEPS` is the 23 steps in the order a real train run printed
+    /// CT-WS-65 PRESERVE: no selection is every step, and `STEPS` is the 23 steps in the order a real train run printed
     /// them.
     #[test]
-    fn ct_ws_63_no_selection_runs_every_step_in_order() {
+    fn ct_ws_65_no_selection_runs_every_step_in_order() {
         assert_eq!(selection(&[], false).expect("no selection"), None);
         assert_eq!(real_steps().len(), 23, "the fixture holds a whole run");
         assert_eq!(STEPS, real_steps().as_slice());
@@ -512,10 +512,10 @@ mod tests {
         assert!(STEPS.iter().all(|n| r.selected(n)));
     }
 
-    /// CT-WS-63 DENY: `--preflight` selects exactly the static pre-flight set and no compile step; an unknown name and
+    /// CT-WS-65 DENY: `--preflight` selects exactly the static pre-flight set and no compile step; an unknown name and
     /// the two flags together are refused.
     #[test]
-    fn ct_ws_63_preflight_is_exactly_the_static_set_and_bad_selections_are_refused() {
+    fn ct_ws_65_preflight_is_exactly_the_static_set_and_bad_selections_are_refused() {
         let pf = selection(&[], true)
             .expect("preflight")
             .expect("a selection");
@@ -545,9 +545,9 @@ mod tests {
         assert!(e.to_string().contains("mutually exclusive"), "{e}");
     }
 
-    /// CT-WS-63: `--only` is repeatable, one exact name per flag (a name may hold a comma), and runs in `STEPS` order.
+    /// CT-WS-65: `--only` is repeatable, one exact name per flag (a name may hold a comma), and runs in `STEPS` order.
     #[test]
-    fn ct_ws_63_only_takes_exact_names_in_run_order() {
+    fn ct_ws_65_only_takes_exact_names_in_run_order() {
         let args = s(&[
             "ci",
             "--only",
@@ -570,9 +570,9 @@ mod tests {
         assert!(only_args(&s(&["ci", "-j", "4"])).expect("none").is_empty());
     }
 
-    /// CT-WS-63: an unselected step's command never runs, and a name missing from `STEPS` is an error.
+    /// CT-WS-65: an unselected step's command never runs, and a name missing from `STEPS` is an error.
     #[test]
-    fn ct_ws_63_unselected_steps_do_not_run_and_unregistered_names_fail() {
+    fn ct_ws_65_unselected_steps_do_not_run_and_unregistered_names_fail() {
         let sel = selection(&s(&["check-secrets"]), false).expect("known");
         let mut r = Runner {
             select: &sel,
@@ -594,10 +594,10 @@ mod tests {
         assert!(e.to_string().contains("not registered"), "{e}");
     }
 
-    /// CT-WS-63: every step name `run` uses is registered, and every registered step is used exactly once (a source
+    /// CT-WS-65: every step name `run` uses is registered, and every registered step is used exactly once (a source
     /// scan of this file's `r.step("…"` calls).
     #[test]
-    fn ct_ws_63_every_step_run_uses_is_registered() {
+    fn ct_ws_65_every_step_run_uses_is_registered() {
         let src = include_str!("ci.rs");
         let body = src
             .split("pub fn run(")
@@ -621,9 +621,9 @@ mod tests {
         }
     }
 
-    /// CT-WS-63: the `ci-time:` line never starts with `== ci:`, so the train's step parsers ignore it.
+    /// CT-WS-65: the `ci-time:` line never starts with `== ci:`, so the train's step parsers ignore it.
     #[test]
-    fn ct_ws_63_timing_lines_are_not_step_lines() {
+    fn ct_ws_65_timing_lines_are_not_step_lines() {
         let line = format!("ci-time: {}: {:.1} s", "fmt", 2.0_f64);
         assert!(!line.starts_with("== ci:"));
         assert_eq!(line, "ci-time: fmt: 2.0 s");
