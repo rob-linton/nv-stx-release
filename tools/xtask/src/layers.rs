@@ -2467,22 +2467,16 @@ fn token_paste_sites(code: &str, kinds: &KindNames) -> Vec<(usize, String)> {
     // 1ed504ac). An associated type (`type Key = $key;` in an impl, nv-stx-metadata) is judged where it is used
     // ([`associated_type_segment`]). SEAM-01 INV-WS-40: (0.62, /check-your-work on 0923192a) the aliases are read with
     // their brackets ([`type_aliases`]), so `type Q<T: Into<u8>> = $t<T>;` and a leading `where` clause are read too
-    if let Ok(blk) =
-        // an item `impl`/`trait` (not `-> impl Trait`), at a line start or after `;`, `{`, `}` or `]`
-        Regex::new(
-            r"(?m)(?:^|[;{}\]])\s*(?:pub(?:\([^)]*\))?\s+)?(?:unsafe\s+)?(?:impl|trait)\b[^{;]*\{",
-        )
     {
-        // and every `impl … for` body, its header read with its brackets ([`impl_items`]: `impl Tr<[u8; 2]> for W`)
-        let blocks: Vec<(usize, usize)> = blk
-            .find_iter(code)
-            .map(|m| brace_span(b, m.end() - 1))
-            .chain(impl_items(code).into_iter().map(|i| i.body))
-            .collect();
-        // SEAM-01 INV-WS-40: (0.62, /check-security on e69e8766, MED-1 and MED-2) only an associated type (an item at
-        // the top level of an `impl` or `trait` body) is exempt: an alias in a function body inside one is a free alias
+        // SEAM-01 INV-WS-40: (0.62, /check-security on e69e8766, MED-1 and MED-2; on 4ccbe9a8, MED-5) only an
+        // associated type is exempt: an item at the top level of an `impl … for` body, its header read with its
+        // brackets ([`impl_items`]: `impl Tr<[u8; 2]> for W`). On stable Rust only a trait impl gives an associated
+        // type a value (inherent associated types and trait defaults are unstable), so a flat `impl`/`trait` regex is
+        // not used: it took an `impl Sized { … }` in return or argument position, or the `{` of a const generic
+        // argument in a header, for an impl body. An alias in a function body, or anywhere else, is a free alias
         // (`fn f() { type Q = <W as Tr>::It; <Q>::generate(e) }`), and the right-hand side is read through redundant
         // parentheses, `&` and lifetimes ([`qualified_type`]: `type Z = (<X as Tr>::Key);`)
+        let blocks: Vec<(usize, usize)> = impl_items(code).into_iter().map(|i| i.body).collect();
         let depth = |o: usize, at: usize| {
             b.get(o..at)
                 .unwrap_or_default()
@@ -8199,6 +8193,14 @@ mod tests {
             "type Z = (<Wrap<CommitId> as Id>::It);\nfn f(e: &mut E) -> R { <Z>::generate(e) }",
             "type Z = ((<Wrap<CommitId> as Id>::It));\nuse self::Z as Y;\nfn f(e: &mut E) -> R { Y::generate(e) }",
             "pub type Z = &'static (<Wrap<CommitId> as Id>::It);",
+            // DENY 17 (/check-security MED-5 on 4ccbe9a8): an `impl Trait` in return or argument position that starts a
+            // line, and the `{` of a const generic argument, are no impl body, so an alias there is free
+            "pub fn f(e: &mut E) ->\nimpl Sized { type Q = <Wrap<CommitId> as Id>::It; <Q>::generate(e) }",
+            "pub fn f(e: &mut E, _x:\nimpl Sized) -> R { type Q = <Wrap<CommitId> as Id>::It; <Q>::generate(e) }",
+            "impl W { fn f(e: &mut E) ->\nimpl Sized { type Q = <Wrap<CommitId> as Id>::It; Q::<>::generate(e) } }",
+            "pub fn f(e: &mut E) -> Option<\nimpl Sized> { type Q = <Wrap<CommitId> as Id>::It; <Q>::generate(e) }",
+            "impl Tr2<{ type Q = <Wrap<CommitId> as Id>::It; impl Mk for W { fn mk(e: &mut E) -> R { <Q>::generate(e) } \
+             } 0 }> for W {}",
         ] {
             // the whole per-file scan check-layers runs ([`mint_scan`]: the free-alias rule is a token-paste rule)
             let e = mint_scan("nv-stx-lb", "src/lib.rs", src, false, &l);
