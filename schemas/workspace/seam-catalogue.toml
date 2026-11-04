@@ -18,7 +18,7 @@ skill   = ".claude/skills/nv-stx-seam-workspace-crates/SKILL.md"
 id      = "SEAM-02"
 slug    = "domain-model"
 code    = "DM"
-version = "0.28"
+version = "0.30"
 doc     = "PLANS/architecture/seams/SEAM-02-domain-model.md"
 skill   = ".claude/skills/nv-stx-seam-domain-model/SKILL.md"
 
