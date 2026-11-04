@@ -93,7 +93,8 @@ pub struct PublishRequest<'a> {
     pub manifest_id: ManifestId,
     /// The records, in object order.
     pub receipts: &'a [DurabilityReceipt],
-    /// The S3 ETag bytes (at most 64).
+    /// The S3 ETag bytes (at most 64), computed by the engine, never a client or plugin value: an over-long one is a
+    /// wiring fault (`ERR_INTERNAL`). A caller that ever takes an ETag from elsewhere validates it first.
     pub etag: Vec<u8>,
     /// When the publication commits, for `Last-Modified`; informational, never a decision (SEAM-06 INV-LK-31).
     pub committed_at_ns: i64,
@@ -250,8 +251,9 @@ fn precheck<'c>(req: &PublishRequest<'c>) -> Result<&'c BucketContext, NvStxErro
     if req.put.bucket != bucket.bucket {
         return Err(refuse(err::ERR_CONCEALED_NOT_FOUND));
     }
+    // the ETag is the engine's own value, so an over-long one is a wiring fault, never a peer's bad message
     if req.etag.len() > 64 {
-        return Err(refuse(err::ERR_MALFORMED_MESSAGE));
+        return Err(refuse(err::ERR_INTERNAL));
     }
     // SEAM-05 INV-IO-19: G12, the verdict matched for this commit covers exactly the declared length
     if req.verdict.commit_id() != req.commit_id || req.verdict.actual_len() != req.put.len {
@@ -289,15 +291,17 @@ fn precheck<'c>(req: &PublishRequest<'c>) -> Result<&'c BucketContext, NvStxErro
             return Err(refuse(err::ERR_INTERNAL));
         }
     }
-    // the leaf entries tile [0, len) in order, checked u64 (SEAM-05 §3.12, INV-IO-40)
+    // the leaf entries tile [0, len) in order, checked u64 (SEAM-05 §3.12, INV-IO-40). The receipts are the engine's
+    // own and a client body of the wrong length was already refused by the PUT session, so a mismatch is a wiring
+    // fault
     let mut total = 0u64;
     for r in req.receipts {
         total = total
             .checked_add(r.logical_length)
-            .ok_or_else(|| refuse(err::ERR_MALFORMED_MESSAGE))?;
+            .ok_or_else(|| refuse(err::ERR_INTERNAL))?;
     }
     if total != req.put.len {
-        return Err(refuse(err::ERR_MALFORMED_MESSAGE));
+        return Err(refuse(err::ERR_INTERNAL));
     }
     Ok(bucket)
 }
@@ -306,10 +310,10 @@ fn precheck<'c>(req: &PublishRequest<'c>) -> Result<&'c BucketContext, NvStxErro
 ///
 /// # Errors
 /// - `ERR_CONCEALED_NOT_FOUND`: the context names no bucket, or the PUT names another bucket.
-/// - `ERR_MALFORMED_MESSAGE`: the receipts do not tile the PUT's length, or the ETag is longer than 64 bytes.
 /// - `ERR_UNSUPPORTED`: more than 16 records.
-/// - `ERR_INTERNAL`: a wiring fault no client can cause: a verdict for another commit or length, placement generation
-///   0, a receipt of another tenant, namespace, security domain or staging lease, a duplicate record, a representation
+/// - `ERR_INTERNAL`: a wiring fault no client can cause: an ETag longer than 64 bytes, receipts that do not tile the
+///   PUT's length or whose lengths overflow u64, a verdict for another commit or length, placement generation 0, a
+///   receipt of another tenant, namespace, security domain or staging lease, a duplicate record, a representation
 ///   other than raw (or stored ≠ logical length), a page or locator that cannot be encoded, or an overflowing
 ///   sequence.
 pub fn build(
@@ -330,9 +334,10 @@ pub fn build(
             record_logical_length: r.logical_length,
             record_kind: LEAF_RECORD_KIND_DATA,
         });
+        // `precheck` refused an overflowing sum already; kept checked (INV-IO-40)
         offset = offset
             .checked_add(r.logical_length)
-            .ok_or_else(|| refuse(err::ERR_MALFORMED_MESSAGE))?;
+            .ok_or_else(|| refuse(err::ERR_INTERNAL))?;
     }
     let page_bytes = encode_manifest_page(
         &ManifestPageV1 {
@@ -625,7 +630,13 @@ async fn after_last_conflict<Md: MetadataAuthority>(
 /// - `IO_GENERATION_EXISTS`: another commit's version exists at the PUT's generation (never retried; logged as a
 ///   security event).
 /// - `IO_COMMIT_AMBIGUOUS` (`Effect::Unknown`, `ReconcileRef::Commit`): the store could not determine the commit; the
-///   caller reconciles by `CommitId` through the marker, never by a replay.
+///   caller reconciles by `CommitId` through the marker, never by a replay. The engine reports the store's
+///   undetermined commit as is, with no marker read: SEAM-05 §6 defines this code as the outcome still unknown after
+///   the reconcile deadline, and the deadline is the caller's. So the D9-3 caller reconciles within the request
+///   deadline before the code reaches a client: a `Committed` marker means success (the version supplies
+///   `commit_ts`, which the marker does not hold), an `Abandoned` one means a definite failure with nothing
+///   published, and an absent one at the deadline stays `IO_COMMIT_AMBIGUOUS`, since absence never proves a commit
+///   failed (SEAM-03 INV-MD-60).
 /// - `IO_PUBLISH_CONFLICT`: still conflicting after [`PUBLISH_CONFLICT_RETRIES`] retries.
 /// - `ERR_DEADLINE_EXCEEDED`: the request deadline leaves no room for the next retry.
 /// - Any other store error, unchanged (SEAM-03 INV-MD-19).
@@ -671,7 +682,8 @@ pub(crate) async fn publish_paced<Md: MetadataAuthority, P: Pacer>(
                     });
                 }
                 Err(e) if e.code() == md::MD_CONFLICT => {}
-                // SEAM-05 INV-IO-21: an undetermined commit is reconciled by CommitId, never retried or replayed
+                // SEAM-05 INV-IO-21: an undetermined commit is reconciled by CommitId, never retried or replayed; the
+                // reconcile within the deadline is the D9-3 caller's (`publish`'s errors), so no marker is read here
                 Err(e) if e.code() == md::MD_AMBIGUOUS_COMMIT => {
                     return Err(commit_ambiguous(req.commit_id));
                 }

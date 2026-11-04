@@ -908,7 +908,9 @@ fn ct_io_55_conflict_retried_then_committed() {
 
 // ---------------------------------------------------------------- DENY
 
-/// D1 DENY: receipts that do not tile the declared length publish nothing and open no transaction.
+/// D1 DENY: receipts that do not tile the declared length publish nothing and open no transaction. The receipts are
+/// the engine's own (a client body of the wrong length was refused by the PUT session), so this is a wiring fault:
+/// `ERR_INTERNAL`, never a peer's protocol violation (#624 review S1).
 #[test]
 fn deny_untiled_length_publishes_nothing() {
     let ctx = context();
@@ -917,7 +919,40 @@ fn deny_untiled_length_publishes_nothing() {
     c.put.len = 11;
     c.verdict = PermitVerdict::for_test(c.commit, 11);
     let e = run(&md, &ctx, &c).unwrap_err();
-    assert_eq!(e.code(), err::ERR_MALFORMED_MESSAGE);
+    assert_eq!(e.code(), err::ERR_INTERNAL);
+    assert_eq!(counts(&md), (0, 0, 0, 0));
+}
+
+/// D1b DENY (#624 review S1): the engine's own values out of bounds are wiring faults, `ERR_INTERNAL`, each refused
+/// before any transaction opens: an ETag of 65 bytes, and receipts whose logical lengths overflow u64. PRESERVE: each
+/// case's neighbour one field away publishes (an ETag of exactly 64 bytes), so neither refusal is vacuous.
+#[test]
+fn deny_engine_wiring_faults_are_internal() {
+    let ctx = context();
+    let publish_with_etag = |md: &Mem, c: &Case, etag: Vec<u8>| {
+        let mut r = c.req(&ctx);
+        r.etag = etag;
+        block_on(publish_paced(md, &r, &TestPacer::new()))
+    };
+
+    let md = Mem::default();
+    let c = Case::new(0x11, 0x61, &[10]);
+    let e = publish_with_etag(&md, &c, vec![b'e'; 65]).unwrap_err();
+    assert_eq!(e.code(), err::ERR_INTERNAL, "a 65-byte ETag");
+    assert_eq!(counts(&md).0, 0, "no transaction for a 65-byte ETag");
+    let out = publish_with_etag(&md, &c, vec![b'e'; 64]).expect("a 64-byte ETag publishes");
+    assert_eq!(out.version_seq, 1);
+    assert_eq!(counts(&md).1, 1, "one commit");
+
+    // two receipts whose lengths sum past u64::MAX (stored = logical, so the representation check passes)
+    let md = Mem::default();
+    let mut c = Case::new(0x12, 0x62, &[10, 1]);
+    c.receipts[0].logical_length = u64::MAX;
+    c.receipts[0].stored_length = u64::MAX;
+    c.put.len = u64::MAX;
+    c.verdict = PermitVerdict::for_test(c.commit, u64::MAX);
+    let e = run(&md, &ctx, &c).unwrap_err();
+    assert_eq!(e.code(), err::ERR_INTERNAL, "overflowing receipt lengths");
     assert_eq!(counts(&md), (0, 0, 0, 0));
 }
 
