@@ -27,8 +27,9 @@
 //! the same transaction, creates its namespace's `S` NsPolicy stripes at generation 1 (SEAM-03 §3.8 (b1); the SEAM-03
 //! owner's Q9 Q-E answer), insert-if-absent. [`seed_bucket`] writes one bucket (catalog `0x02`, record `0x03` with an
 //! explicit-`none` context, `S` bucket stripes, owner-only document `0x06`) only into a namespace that already has its
-//! stripes, and never writes a namespace record or anything for the bucket's owner. `S` is a [`PolicyStripes`] (the
-//! bed's is 16). Both judge the namespace by one symmetric rule: all `S` stripes stored is a namespace, none is no
+//! stripes, and never writes a namespace record or anything for the bucket's owner. `S` is a [`PolicyStripes`], which
+//! loads only as 16 (the product's stripe selection is `mod 16`) and is passed in until OD-MD-36 exits. Both judge the
+//! namespace by one symmetric rule: all `S` stripes stored at one policy generation is a namespace, none is no
 //! namespace, and any other set is malformed state, refused with nothing written. Both run their reads and writes
 //! through [`SeedTxn`]. Neither writes an OD-MD-24 mirror: the bed's mirrors are this source's file values.
 //!
@@ -655,9 +656,11 @@ impl SeedTxn for tikv_client::Transaction {
 }
 
 /// A namespace's policy-stripe count `S`: the NamespaceDescriptor's `policy_stripes` (SEAM-03 §3.6, fixed at creation,
-/// default 16), which every bucket of the namespace shares. No record carries it yet (the descriptor is OD-MD-36's
-/// exit), so the seeds take it as this value and check the stored stripes against it. `1..=STRIPES`: the adapter
-/// refuses a stripe index at or above `STRIPES` (OD-MD-07).
+/// default 16), which every bucket of the namespace shares. Known limit: S is passed in, not read from
+/// `policy_stripes`, until OD-MD-36 exits (no record carries it yet), so the seeds take it as this value and check the
+/// stored stripes against it. Only `STRIPES` (16) loads: the product's `stripe_from_digest` is `mod STRIPES`
+/// (OD-MD-07), so a namespace of any other S would guard publications on stripes it does not have, until that function
+/// takes S (nv-stx's Q9 ruling R-3).
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub struct PolicyStripes(u16);
 
@@ -665,10 +668,12 @@ impl PolicyStripes {
     /// The bed's `S`: the seam's default, OD-MD-07's `STRIPES`.
     pub const BED_DEFAULT: Self = Self(STRIPES);
 
-    /// `S`, or `None` outside `1..=STRIPES`.
+    /// `S`, or `None` for any S but `STRIPES`.
     #[must_use]
     pub fn new(s: u16) -> Option<Self> {
-        (1..=STRIPES).contains(&s).then_some(Self(s))
+        // SEAM-03 INV-MD-16 OD-MD-07: S must equal the stripe selection's modulus, or a publication's guard stripe
+        // could lie outside the namespace's S
+        (s == STRIPES).then_some(Self(s))
     }
 
     /// The count.
