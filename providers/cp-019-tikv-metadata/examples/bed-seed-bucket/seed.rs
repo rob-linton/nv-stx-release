@@ -283,7 +283,21 @@ pub(crate) fn run_with(
 }
 
 fn seed(a: &Args, writer: &dyn BucketWriter) -> Result<String, String> {
-    let domain_text = a.trust_domain.clone().unwrap_or_default();
+    // 2. the gate, before any connection
+    let chain = certs(&a.cert)?;
+    let anchors = certs(&a.ca)?;
+    let leaf = VerifiedLeaf::verify(&chain, &anchors, UnixTime::now(), LeafUsage::ClientAuth)
+        .map_err(|c| format!("the meta-plane leaf does not verify: {}", c.as_str()))?;
+    // SEAM-13 INV-ID-17: a production identity never seeds a bed record; the domain comes from the verified leaf only
+    let domain = DevTrustDomain::from_verified(&leaf, None).map_err(|e| e.to_string())?;
+    if let Some(td) = &a.trust_domain
+        && td != domain.as_str()
+    {
+        return Err("--trust-domain differs from the verified leaf's trust domain".into());
+    }
+    // 3. the private file: the TLS key is judged by this process's own uid view, before any connection
+    // SEAM-13 INV-ID-14: a key file another user could read or control is never used
+    read_private_file(&a.key, MAX_KEY_FILE).map_err(|e| e.to_string())?;
     // 4. the records
     let rng = SystemRandom::new();
     let id = |what: &str| -> Result<[u8; 16], String> {
@@ -323,13 +337,7 @@ fn seed(a: &Args, writer: &dyn BucketWriter) -> Result<String, String> {
         "bucket": s.bucket.to_text(),
         "bucket_name": a.bucket,
         "owner": s.owner.to_text(),
-        "trust_domain": domain_text,
+        "trust_domain": domain.as_str(),
     })
     .to_string())
-}
-
-// RED stub: the gate and the file check are not wired yet
-#[allow(dead_code)]
-fn gate_unused(_: &VerifiedLeaf, _: &DevTrustDomain, _: LeafUsage, _: UnixTime) {
-    let _ = (certs, read_private_file, MAX_KEY_FILE);
 }

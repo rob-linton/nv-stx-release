@@ -556,7 +556,8 @@ fn test_scope(n: u8) -> NamespaceScope {
 
 #[test]
 fn preserve_a_new_namespace_gets_every_nspolicy_stripe_at_generation_1_with_its_credential() {
-    // SEAM-03 §3.8 (b1): the S NsPolicy stripes are written with the namespace, at generation 1 (never 0, INV-DM-22)
+    // Rule (SEAM-03 §3.8 (b1)): the S NsPolicy stripes are written with the namespace, at generation 1, never 0
+    // (INV-DM-22 of SEAM-02)
     let scope = test_scope(0x62);
     let p = PrincipalId::from_bytes([0x63; 16]).unwrap();
     let rec = support::credential(scope, p, [0x64; 16], 'C');

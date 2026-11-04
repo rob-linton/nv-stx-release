@@ -23,6 +23,12 @@
 //! The S3 credential itself is **not** here: it is the real `0x08` record (SEAM-03 §3.6.11 R17), read from TiKV by the
 //! adapter (C3).
 //!
+//! **The seed writers** (bed tooling, never a product write path). [`seed_credential`] writes that credential and, in
+//! the same transaction, creates its namespace's `S` NsPolicy stripes at generation 1 (SEAM-03 §3.8 (b1); the SEAM-03
+//! owner's Q9 Q-E answer), insert-if-absent. [`seed_bucket`] writes one bucket (catalog `0x02`, record `0x03` with an
+//! explicit-`none` context, `S` bucket stripes, owner-only document `0x06`) only into a namespace that already has its
+//! stripe 0, and never writes a namespace record. Both run their reads and writes through [`SeedTxn`].
+//!
 //! **Runtime gate (C2).** [`BedConfigSource::load`] takes a [`DevTrustDomain`], which only
 //! [`DevTrustDomain::from_verified`] makes: from SEAM-13 `VerifiedLeaf`s (chains verified to the node's trust bundle),
 //! never from a configuration string. A `prod` leaf, two leaves of different domains or a domain outside the §3.12
@@ -77,11 +83,19 @@ use nv_stx_auth::s3cred::seal::RingSecretOpener;
 use nv_stx_auth::s3cred::{Clock, SECRET_LEN, SealedSecret, SecretOpener};
 use nv_stx_identity::evidence::IdCode;
 use nv_stx_identity::names::{VerifiedLeaf, require_dev};
-use nv_stx_metadata::authority::MdError;
+use nv_stx_metadata::MdCodecError;
+use nv_stx_metadata::authority::{
+    BucketNameKey, BucketPolicyDocumentKey, BucketRecordKey, MdError, NamespaceKey,
+    PolicyStripeKey, STRIPES, StripeScope,
+};
 use nv_stx_metadata::lb_adapter::ReadAudit;
+use nv_stx_metadata::records::policy_state::{
+    BucketNameEntry, BucketRecord, BucketState, PolicyDocument, Versioning,
+};
+use nv_stx_metadata::records::publication::PolicyStripe;
 use nv_stx_types::generation::{
-    EndpointGeneration, InstanceGeneration, NamespaceEpoch, ProfileVersion,
-    ProviderProfileGeneration,
+    BucketGeneration, EndpointGeneration, InstanceGeneration, NamespaceEpoch, PipelineGeneration,
+    ProfileVersion, ProviderProfileGeneration,
 };
 use nv_stx_types::id::{
     BucketEncryptionProfileId, BucketId, ClusterId, CredentialId, EndpointId, InstanceId,
@@ -89,6 +103,7 @@ use nv_stx_types::id::{
 };
 use nv_stx_types::profile::TrustClass;
 use nv_stx_types::topology::InstanceRef;
+use nv_stx_types::{BucketContext, BucketEncryptionSummary, EncryptionSummary};
 use nv_stx_types::{Cbe, NamespaceScope, ProviderRef, Selection, ServiceInstanceRef};
 use serde::Deserialize;
 use zeroize::Zeroizing;
@@ -650,8 +665,50 @@ pub enum NamespaceStripes {
 /// # Errors
 /// The codecs' refusals.
 pub fn namespace_stripe_rows(scope: &NamespaceScope) -> Result<Vec<Row>, MdError> {
-    let _ = scope;
-    Ok(Vec::new())
+    stripe_rows(scope, StripeScope::Namespace)
+}
+
+/// The `S` PolicyStripes of `stripes` in `scope`, each at generation 1 (SEAM-03 §3.8 (b1): a guard record that exists by
+/// construction is written with the scope that makes it readable, at generation 1).
+fn stripe_rows(scope: &NamespaceScope, stripes: StripeScope) -> Result<Vec<Row>, MdError> {
+    (0..STRIPES)
+        .map(|stripe| {
+            let k = PolicyStripeKey {
+                scope: stripes,
+                stripe,
+            }
+            .encode_in(scope)?;
+            // SEAM-02 INV-DM-22: a policy generation starts at 1, never 0
+            let v = crate::record_value::encode_owned(
+                scope,
+                &k,
+                &PolicyStripe {
+                    policy_generation: 1,
+                },
+            )?;
+            Ok((k, v))
+        })
+        .collect()
+}
+
+/// The stored NsPolicy stripe 0 of `scope`, decoded with the §3.5 owner check, or `None`: the record whose presence
+/// means the namespace exists (every `ReadPolicyState` reads it, SEAM-03 0.25).
+async fn namespace_stripe0<T: SeedTxn>(
+    txn: &mut T,
+    scope: &NamespaceScope,
+) -> Result<Option<PolicyStripe>, MdError> {
+    let k = PolicyStripeKey {
+        scope: StripeScope::Namespace,
+        stripe: 0,
+    }
+    .encode_in(scope)?;
+    match txn.get(&k).await? {
+        None => Ok(None),
+        // SEAM-03 INV-MD-05: a stored stripe is read through CP-019's reader, owner stamp included
+        Some(v) => Ok(Some(
+            crate::authority::decode_record::<PolicyStripe>(&k, &v)?.record,
+        )),
+    }
 }
 
 /// [`seed_credential`]'s writes in `txn`, which the caller commits or rolls back.
@@ -683,8 +740,22 @@ pub async fn seed_credential_in<T: SeedTxn>(
             put: Some((1, &b45)),
         },
     ])?;
+    // SEAM-03 INV-MD-16: (Q9, the SEAM-03 owner's Q-E answer; §3.8 (b1)) the namespace's S NsPolicy stripes exist by
+    // construction: written with the namespace, in this transaction, insert-if-absent. A namespace that already has
+    // its stripe 0 keeps every stripe as stored; one with stripe 0 absent but another stripe present fails the
+    // insert, so the whole transaction writes nothing
+    let stripes = match namespace_stripe0(txn, &rec.scope).await? {
+        Some(_) => None,
+        None => Some(namespace_stripe_rows(&rec.scope)?),
+    };
     txn.insert(k08, v08).await?;
     txn.insert(k45, v45).await?;
+    let Some(rows) = stripes else {
+        return Ok(NamespaceStripes::Kept);
+    };
+    for (k, v) in rows {
+        txn.insert(k, v).await?;
+    }
     Ok(NamespaceStripes::Written)
 }
 
@@ -758,8 +829,83 @@ pub enum BucketSeedOutcome {
 /// # Errors
 /// The codecs' refusals.
 pub fn bucket_rows(seed: &BucketSeed) -> Result<Vec<Row>, MdError> {
-    let _ = seed;
-    Ok(Vec::new())
+    use crate::authority::{CoupledWrite, check_bucket_context_coupling};
+    use nv_stx_metadata::authority::Record;
+    let s = &seed.scope;
+    // SEAM-02 INV-DM-13: the encryption profile is the explicit `none` with its security domain, fixed at creation
+    // SEAM-02 INV-DM-14: compression and deduplication are persisted explicitly as `none`, never left out
+    let context = BucketContext {
+        bucket: seed.bucket,
+        bucket_generation: BucketGeneration::new(1)
+            .ok_or(MdCodecError::ValueMalformed("bucket generation"))?,
+        pipeline_generation: PipelineGeneration::new(1)
+            .ok_or(MdCodecError::ValueMalformed("pipeline generation"))?,
+        deduplication: Selection::None,
+        compression: Selection::None,
+        encryption: BucketEncryptionSummary {
+            id: seed.encryption_profile,
+            mode: EncryptionSummary::None,
+            security_domain: seed.security_domain,
+        },
+    };
+    let catalog = BucketNameEntry {
+        bucket_id: seed.bucket.as_bytes().to_vec(),
+        owner_principal: seed.owner.as_bytes().to_vec(),
+        generation: 1,
+        encryption_profile: seed.encryption_profile.as_bytes().to_vec(),
+    };
+    let record = BucketRecord {
+        bucket_id: seed.bucket.as_bytes().to_vec(),
+        name: seed.name.clone(),
+        owner_principal: seed.owner.as_bytes().to_vec(),
+        created_at_ns: seed.created_at_ns,
+        versioning: Versioning::Unversioned as i32,
+        encryption_profile: seed.encryption_profile.as_bytes().to_vec(),
+        pipeline_generation: 1,
+        // SEAM-03 INV-MD-16: the bucket's one policy generation, the value of every one of its S stripes below
+        bucket_policy_generation: 1,
+        state: BucketState::Active as i32,
+        context: context.to_cbe_vec(),
+    };
+    let k02 = BucketNameKey {
+        name: seed.name.clone(),
+    }
+    .encode_in(s)?;
+    let k03 = BucketRecordKey {
+        bucket: seed.bucket,
+    }
+    .encode_in(s)?;
+    let (mut b02, mut b03) = (Vec::new(), Vec::new());
+    catalog.encode_body(&mut b02)?;
+    record.encode_body(&mut b03)?;
+    // SEAM-03 INV-MD-38: the catalog entry is written only with its Active record (CP-019's own write-set check)
+    check_bucket_context_coupling([
+        CoupledWrite {
+            key: &k02,
+            put: Some((BucketNameEntry::SCHEMA_VERSION, &b02)),
+        },
+        CoupledWrite {
+            key: &k03,
+            put: Some((BucketRecord::SCHEMA_VERSION, &b03)),
+        },
+    ])?;
+    let v02 = crate::record_value::encode_owned(s, &k02, &catalog)?;
+    let v03 = crate::record_value::encode_owned(s, &k03, &record)?;
+    let mut rows = vec![(k02, v02), (k03, v03)];
+    rows.extend(stripe_rows(s, StripeScope::Bucket(seed.bucket))?);
+    let k06 = BucketPolicyDocumentKey {
+        bucket: seed.bucket,
+    }
+    .encode_in(s)?;
+    let v06 = crate::record_value::encode_owned(
+        s,
+        &k06,
+        &PolicyDocument {
+            document: OWNER_ONLY_POLICY.to_vec(),
+        },
+    )?;
+    rows.push((k06, v06));
+    Ok(rows)
 }
 
 /// [`seed_bucket`]'s reads and writes in `txn`; the caller commits only a `Written` outcome.
@@ -770,7 +916,32 @@ pub async fn seed_bucket_in<T: SeedTxn>(
     txn: &mut T,
     seed: &BucketSeed,
 ) -> Result<BucketSeedOutcome, MdError> {
-    let _ = (txn, seed);
+    // every row is built and checked before the store is touched
+    let rows = bucket_rows(seed)?;
+    // SEAM-03 INV-MD-03: (Q9, nv-stx) only a namespace the credential seed created gets a bucket; this tool never
+    // writes a namespace record itself, so a namespace without its stripe 0 is refused with nothing written
+    if namespace_stripe0(txn, &seed.scope).await?.is_none() {
+        return Ok(BucketSeedOutcome::NamespaceUnseeded);
+    }
+    let name_key = BucketNameKey {
+        name: seed.name.clone(),
+    }
+    .encode_in(&seed.scope)?;
+    // SEAM-02 INV-DM-04: a bucket name is unique in its namespace; a taken name is reported, never written over
+    if let Some(v) = txn.get(&name_key).await? {
+        let entry = crate::authority::decode_record::<BucketNameEntry>(&name_key, &v)?.record;
+        let id: [u8; 16] = entry
+            .bucket_id
+            .as_slice()
+            .try_into()
+            .map_err(|_| MdCodecError::ValueMalformed("catalog bucket_id is not 16 bytes"))?;
+        let existing = BucketId::from_bytes(id)
+            .map_err(|_| MdCodecError::ValueMalformed("catalog bucket_id is not an ID"))?;
+        return Ok(BucketSeedOutcome::NameTaken(existing));
+    }
+    for (k, v) in rows {
+        txn.insert(k, v).await?;
+    }
     Ok(BucketSeedOutcome::Written)
 }
 
