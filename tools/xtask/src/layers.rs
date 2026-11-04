@@ -3762,12 +3762,12 @@ fn buffer_reexport_violations(
         }
     }
     for c in re.captures_iter(&code) {
-        let escapes = c.get(2).is_some()
-            || match c.get(1).map(|m| m.as_str()) {
-                None => true,
-                Some("self") => false,
-                Some(_) => restricted_escapes,
-            };
+        // A `$v use` has no `pub(..)` group, so it counts as escaping.
+        let escapes = match c.get(1).map(|m| m.as_str()) {
+            None => true,
+            Some("self") => false,
+            Some(_) => restricted_escapes,
+        };
         if !escapes {
             continue;
         }
@@ -7420,7 +7420,7 @@ mod tests {
             (
                 K,
                 "src/resources/buffers/mod.rs",
-                "macro_rules! re { ($f:ident) => { pub(crate) use nv_stx_transport::mint::$f as forge; }; }\nre!(mint);",
+                "macro_rules! re { ($m:ident, $f:ident) => { pub(crate) use nv_stx_transport::$m::$f; }; }\nre!(mint, mint);",
             ),
             (
                 T,
