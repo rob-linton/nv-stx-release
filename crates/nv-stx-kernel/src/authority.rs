@@ -8,9 +8,12 @@
 //! `check-layers` admits only on their `[dev-dependencies]` and `xtask dist` refuses in every artifact. So no product
 //! build can fabricate an authority.
 //!
-//! `RequestContext::mint` itself is reachable from any crate that links the kernel (Cargo feature unification), so
-//! `cargo xtask check-layers` refuses a call to it, or to the other kernel-only constructors, in every other package
-//! (SEAM-02 INV-DM-32, CT-DM-12). This function is the only path.
+//! `RequestContext::mint` and the other kernel-only constructors are compiled into every crate that links the kernel
+//! (Cargo feature unification), but since SEAM-02 0.27 each takes a `&MintToken`, and only this crate can obtain one:
+//! `nv_stx_mint_seal::token()` needs a direct dependency, which SEAM-01 `[first-party.confined]` grants only to
+//! `nv-stx-types` and `nv-stx-kernel`. [`SEAL`] is `pub(crate)` and no public item of the kernel returns or holds a token
+//! (check-layers). The `cargo xtask check-layers` call-site scan stays as a second fence (SEAM-02 INV-DM-32, CT-DM-12).
+//! This function is the only path.
 
 use std::collections::BTreeSet;
 use std::sync::Arc;
@@ -31,6 +34,10 @@ use nv_stx_types::principal::{AuthorityScope, PrincipalContext, PrincipalHome};
 use nv_stx_types::profile::NamespaceProfileRef;
 use nv_stx_types::scope::{BucketScope, NamespaceScope};
 use nv_stx_types::topology::{ServiceInstanceRef, ServiceRole};
+
+/// The kernel's mint token (SEAM-02 0.27 §3.13). Crate-private: no public kernel item returns or holds one.
+// SEAM-02 INV-DM-32: the token is the seal of the kernel-only constructors
+pub(crate) const SEAL: nv_stx_types::MintToken = nv_stx_mint_seal::token();
 
 /// What authentication and the credential binding established for one request: the namespace the credential and the
 /// endpoint both belong to, the principal, and the namespace's current profile, policy generation and epoch.
@@ -163,28 +170,31 @@ pub fn mint_request_context(
     {
         return Err(DomainError::StaleGeneration);
     }
-    let ctx = RequestContext::mint(RequestContextParts {
-        request_id: req.request_id,
-        issuer: local.issuer,
-        scope: auth.scope,
-        endpoint: auth.endpoint,
-        profile: auth.profile,
-        policy_generation: auth.policy_generation,
-        storage_format: auth.storage_format,
-        principal: auth.principal,
-        operation: req.operation,
-        access: req.access,
-        bucket: req.bucket.map(|b| b.context),
-        object: req.object,
-        authorized_range: req.authorized_range,
-        fencing: FencingRef {
-            namespace_epoch: auth.namespace_epoch,
-            writer: req.writer,
-            placement: req.placement,
+    let ctx = RequestContext::mint(
+        &SEAL,
+        RequestContextParts {
+            request_id: req.request_id,
+            issuer: local.issuer,
+            scope: auth.scope,
+            endpoint: auth.endpoint,
+            profile: auth.profile,
+            policy_generation: auth.policy_generation,
+            storage_format: auth.storage_format,
+            principal: auth.principal,
+            operation: req.operation,
+            access: req.access,
+            bucket: req.bucket.map(|b| b.context),
+            object: req.object,
+            authorized_range: req.authorized_range,
+            fencing: FencingRef {
+                namespace_epoch: auth.namespace_epoch,
+                writer: req.writer,
+                placement: req.placement,
+            },
+            admission: local.admission,
+            deadline: req.deadline,
         },
-        admission: local.admission,
-        deadline: req.deadline,
-    })?;
+    )?;
     Ok(Arc::new(ctx))
 }
 
@@ -341,28 +351,31 @@ pub fn revalidate(
         }),
         Some(ObjectTargetClaim::Resolved(_)) => return Err(DomainError::UnsupportedSchema),
     };
-    let ctx = RequestContext::mint(RequestContextParts {
-        request_id: claim.request_id,
-        issuer: local.issuer,
-        scope: claim.scope,
-        endpoint: claim.endpoint,
-        profile: ns.profile,
-        policy_generation: ns.policy_generation,
-        storage_format: ns.storage_format,
-        principal: claim.principal,
-        operation: claim.operation,
-        access: claim.access,
-        bucket: claim.bucket.clone(),
-        object,
-        authorized_range: claim.authorized_range,
-        fencing: FencingRef {
-            namespace_epoch: ns.namespace_epoch,
-            writer: claim.fencing.writer,
-            placement: claim.fencing.placement,
+    let ctx = RequestContext::mint(
+        &SEAL,
+        RequestContextParts {
+            request_id: claim.request_id,
+            issuer: local.issuer,
+            scope: claim.scope,
+            endpoint: claim.endpoint,
+            profile: ns.profile,
+            policy_generation: ns.policy_generation,
+            storage_format: ns.storage_format,
+            principal: claim.principal,
+            operation: claim.operation,
+            access: claim.access,
+            bucket: claim.bucket.clone(),
+            object,
+            authorized_range: claim.authorized_range,
+            fencing: FencingRef {
+                namespace_epoch: ns.namespace_epoch,
+                writer: claim.fencing.writer,
+                placement: claim.fencing.placement,
+            },
+            admission: local.admission,
+            deadline,
         },
-        admission: local.admission,
-        deadline,
-    })?;
+    )?;
     Ok(Arc::new(ctx))
 }
 
@@ -606,6 +619,7 @@ mod tests {
             VersionSeq,
         };
         let id = ObjectVersionIdentity::new(
+            &super::SEAL,
             ObjectIdentity {
                 bucket: BucketScope {
                     ns: ns(n),
@@ -616,6 +630,7 @@ mod tests {
             InternalGenerationId::from_bytes([16; 16]).unwrap(),
         );
         ResolvedVersion::new(
+            &super::SEAL,
             id,
             VersionSeq::new(1).unwrap(),
             PublicVersionId::Null,
@@ -640,7 +655,7 @@ mod tests {
             Arc::unwrap_or_clone(mint_request_context(&authority(2, 1), &local(), p).unwrap())
         };
         let good = ctx()
-            .with_resolved(resolved(2, 20, b"photos/a.jpg"))
+            .with_resolved(&super::SEAL, resolved(2, 20, b"photos/a.jpg"))
             .unwrap();
         assert_eq!(
             good.object_version().map(|v| v.object().key.as_bytes()),
@@ -652,13 +667,15 @@ mod tests {
             (2, 20, &b"photos/b.jpg"[..]),
         ] {
             assert_eq!(
-                ctx().with_resolved(resolved(n, b, k)).unwrap_err(),
+                ctx()
+                    .with_resolved(&super::SEAL, resolved(n, b, k))
+                    .unwrap_err(),
                 DomainError::ScopeMismatch,
                 "{n} {b}"
             );
         }
         assert_eq!(
-            good.with_resolved(resolved(2, 20, b"photos/a.jpg"))
+            good.with_resolved(&super::SEAL, resolved(2, 20, b"photos/a.jpg"))
                 .unwrap_err(),
             DomainError::ContextWidening
         );

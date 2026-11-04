@@ -19,6 +19,9 @@ test-doubles = []
 
 [dependencies]
 nv-stx-types = { workspace = true, features = ["mint-context", "mint-ids"] }
+# SEAM-02 0.27 §3.13, INV-DM-32: the kernel alone may call `nv_stx_mint_seal::token()` (SEAM-01 [first-party.confined]);
+# it passes `&MintToken` to every kernel-only constructor and never hands a token out
+nv-stx-mint-seal = { workspace = true }
 nv-stx-errors = { workspace = true }
 nv-stx-transport = { workspace = true, optional = true }
 

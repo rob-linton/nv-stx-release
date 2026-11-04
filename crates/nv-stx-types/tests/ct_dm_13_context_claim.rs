@@ -324,8 +324,9 @@ mod kernel {
     /// PRESERVE: a minted context's claim round-trips, field for field, minimal and full, unresolved and resolved.
     #[test]
     fn ct_dm_13_a_minted_context_round_trips_as_its_claim() {
+        let seal = nv_stx_mint_seal::token();
         for full in [false, true] {
-            let ctx = RequestContext::mint(parts(5_000, full)).unwrap();
+            let ctx = RequestContext::mint(&seal, parts(5_000, full)).unwrap();
             let claim = ctx.to_claim();
             let back = ContextClaim::from_cbe_slice(&claim.to_cbe_vec()).unwrap();
             assert_eq!(back, claim, "full={full}");
@@ -344,7 +345,8 @@ mod kernel {
             key: key(),
         };
         let r = ResolvedVersion::new(
-            ObjectVersionIdentity::new(o.clone(), tid(30)),
+            &seal,
+            ObjectVersionIdentity::new(&seal, o.clone(), tid(30)),
             VersionSeq::new(3).unwrap(),
             PublicVersionId::Null,
             VersionKind::Object,
@@ -352,9 +354,9 @@ mod kernel {
             Some(LogicalLength::new(4096)),
         )
         .unwrap();
-        let ctx = RequestContext::mint(parts(5_000, true))
+        let ctx = RequestContext::mint(&seal, parts(5_000, true))
             .unwrap()
-            .with_resolved(r)
+            .with_resolved(&seal, r)
             .unwrap();
         let claim = ctx.to_claim();
         let back = ContextClaim::from_cbe_slice(&claim.to_cbe_vec()).unwrap();
@@ -372,8 +374,11 @@ mod kernel {
     /// The deadline never crosses the wire: two contexts that differ only in their deadline give identical bytes.
     #[test]
     fn ct_dm_13_the_deadline_is_not_in_the_claim() {
-        let a = RequestContext::mint(parts(1, true)).unwrap().to_claim();
-        let b = RequestContext::mint(parts(3_600_000, true))
+        let seal = nv_stx_mint_seal::token();
+        let a = RequestContext::mint(&seal, parts(1, true))
+            .unwrap()
+            .to_claim();
+        let b = RequestContext::mint(&seal, parts(3_600_000, true))
             .unwrap()
             .to_claim();
         assert_eq!(a.to_cbe_vec(), b.to_cbe_vec());
@@ -383,7 +388,9 @@ mod kernel {
     /// object without a bucket is refused as the kernel's constructor refuses it.
     #[test]
     fn ct_dm_13_every_field_reaches_the_bytes() {
-        let base = RequestContext::mint(parts(5_000, true)).unwrap().to_claim();
+        let base = RequestContext::mint(&nv_stx_mint_seal::token(), parts(5_000, true))
+            .unwrap()
+            .to_claim();
         let b0 = base.to_cbe_vec();
         let mut variants: Vec<ContextClaim> = Vec::new();
         let mut v = base.clone();

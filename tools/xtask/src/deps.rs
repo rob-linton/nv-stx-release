@@ -1588,6 +1588,101 @@ mod tests {
         );
     }
 
+    /// CT-WS-62 (SEAM-01 0.46 INV-WS-57; SEAM-02 0.27 INV-DM-32): the manifest half of the MintToken seal. The committed
+    /// policy confines the first-party `nv-stx-mint-seal` to nv-stx-types and nv-stx-kernel. DENY a third package's
+    /// normal, dev or build edge (by key and by `package` rename) and the nested plugins root; PRESERVE the root pin and
+    /// both holders' edges (the kernel's dev-dependency use included).
+    #[test]
+    fn ct_ws_62_mint_seal_confined_to_types_and_kernel() {
+        let policy = Policy::load(&crate::root()).unwrap();
+        let confined = policy.confined();
+        assert_eq!(
+            confined.get("nv-stx-mint-seal"),
+            Some(&Confined::All(vec![
+                "nv-stx-types".to_owned(),
+                "nv-stx-kernel".to_owned()
+            ])),
+            "nv-stx-mint-seal must be confined to nv-stx-types and nv-stx-kernel"
+        );
+        // PRESERVE
+        let mut f = Findings::default();
+        check_confined(
+            &[
+                owned(
+                    None,
+                    "Cargo.toml",
+                    "[workspace.dependencies]\nnv-stx-mint-seal = { path = \"crates/nv-stx-mint-seal\", version = \"=0.1.0\" }\n",
+                ),
+                owned(
+                    Some("nv-stx-types"),
+                    "crates/nv-stx-types/Cargo.toml",
+                    "[dependencies]\nnv-stx-mint-seal = { workspace = true }\n",
+                ),
+                owned(
+                    Some("nv-stx-kernel"),
+                    "crates/nv-stx-kernel/Cargo.toml",
+                    "[dependencies]\nnv-stx-mint-seal = { workspace = true }\n[dev-dependencies]\nnv-stx-mint-seal = { workspace = true }\n",
+                ),
+            ],
+            &[owned(
+                Some("nv-stx-kernel"),
+                "crates/nv-stx-kernel/src/authority.rs",
+                "pub(crate) const SEAL: nv_stx_types::MintToken = nv_stx_mint_seal::token();",
+            )],
+            confined,
+            &mut f,
+        );
+        assert!(f.ok(), "{f:?}");
+        // DENY
+        let mut f = Findings::default();
+        check_confined(
+            &[
+                owned(
+                    Some("nv-stx-lb"),
+                    "services/nv-stx-lb/Cargo.toml",
+                    "[dependencies]\nnv-stx-mint-seal = { workspace = true }\n",
+                ),
+                owned(
+                    Some("nv-stx-storage"),
+                    "services/nv-stx-storage/Cargo.toml",
+                    "[dev-dependencies]\nseal = { package = \"nv-stx-mint-seal\", path = \"../../crates/nv-stx-mint-seal\" }\n",
+                ),
+                owned(
+                    Some("nv-stx-metadata"),
+                    "crates/nv-stx-metadata/Cargo.toml",
+                    "[build-dependencies]\nnv-stx-mint-seal = { workspace = true }\n",
+                ),
+                owned(
+                    None,
+                    "plugins/Cargo.toml",
+                    "[workspace.dependencies]\nnv-stx-mint-seal = { path = \"../crates/nv-stx-mint-seal\" }\n",
+                ),
+            ],
+            &[owned(
+                Some("nv-stx-auth"),
+                "crates/nv-stx-auth/src/x.rs",
+                "let t = nv_stx_mint_seal::token();",
+            )],
+            confined,
+            &mut f,
+        );
+        for path in [
+            "services/nv-stx-lb/Cargo.toml",
+            "services/nv-stx-storage/Cargo.toml",
+            "crates/nv-stx-metadata/Cargo.toml",
+            "plugins/Cargo.toml",
+        ] {
+            assert!(
+                f.has(&format!("{path} names `nv-stx-mint-seal`")),
+                "{path}: {f:?}"
+            );
+        }
+        assert!(
+            f.has("crates/nv-stx-auth/src/x.rs calls the `nv-stx-mint-seal` API"),
+            "{f:?}"
+        );
+    }
+
     /// CT-WS-28 (SEAM-01 0.41 §3.14, XO ruling of 3 November 2026): `toml` is `[library]`, so a product crate (the
     /// `node.toml` parser in nv-stx-config) may name it, while its chain stays `[tool]` and `toml` is not confined.
     #[test]

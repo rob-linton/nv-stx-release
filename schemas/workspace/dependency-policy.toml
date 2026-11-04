@@ -315,6 +315,9 @@ ciborium-ll   = ["nv-stx-dcbor"]
 coset         = ["nv-stx-dcbor"]
 argon2        = { normal = ["nv-stx-auth"], dev = ["nv-stx-identity"] }
 password-hash = { normal = ["nv-stx-auth"], dev = ["nv-stx-identity"] }
+# SEAM-02 0.27 (SEAM-01 0.46, INV-DM-32): the seal of the kernel-only constructors. Only nv-stx-types (the type's
+# re-export) and nv-stx-kernel (the only caller of `token()`) may name it; Rust reaches only direct dependencies.
+nv-stx-mint-seal = ["nv-stx-types", "nv-stx-kernel"]
 rcgen         = { normal = ["nv-stx-identity"], dev = ["nv-stx-cp-019-tikv-metadata", "nv-stx-cp-020-rack-telemetry", "nv-stx-scenarios"] }
 # yasna and time (rcgen's chain) are confined on the built graph instead, by deny.toml `wrappers` (only their
 # third-party parents): first-party crates have local `time` modules, so a `time::` source scan cannot tell them apart

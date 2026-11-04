@@ -2371,6 +2371,7 @@ dependencies = [
  "nv-stx-auth",
  "nv-stx-errors",
  "nv-stx-metadata",
+ "nv-stx-mint-seal",
  "nv-stx-transport",
  "nv-stx-types",
 ]
@@ -2489,6 +2490,10 @@ dependencies = [
  "serde",
  "serde_json",
 ]
+
+[[package]]
+name = "nv-stx-mint-seal"
+version = "0.1.0"
 
 [[package]]
 name = "nv-stx-net"
@@ -2757,6 +2762,7 @@ name = "nv-stx-types"
 version = "0.1.0"
 dependencies = [
  "nv-stx-errors",
+ "nv-stx-mint-seal",
  "nv-stx-types",
  "serde",
  "serde_json",
