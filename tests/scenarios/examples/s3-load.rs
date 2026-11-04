@@ -147,7 +147,7 @@ fn main() -> ExitCode {
         "kind": "s3load.summary", "mode": format!("{:?}", c.mode).to_lowercase(), "size": c.size,
         "concurrency": c.concurrency, "seed": c.seed, "content": c.content.to_string(), "credited_bytes": r.total.credited_bytes,
         "credited_objects": r.total.credited_objects, "refused": r.total.refused, "warmup_ops": r.warmup_ops,
-        "readback_checked": r.readback_checked, "readback_failed": r.readback_failed,
+        "late_ops": r.late_ops, "first_completion_ms": r.first_completion_ms, "readback_checked": r.readback_checked, "readback_failed": r.readback_failed,
         "product_failure": r.product_failure,
     }));
     let text: String = lines.iter().map(|l| format!("{l}\n")).collect();
