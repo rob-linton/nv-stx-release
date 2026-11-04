@@ -528,7 +528,7 @@ fn the_object_row_reads_who_wrote_it_from_write_bytes() {
     for (env, want) in [
         (
             ("STUB_STORAGE", "lock-unheld"),
-            "LOCK exists but is held by nobody",
+            "pool 0's LOCK (nv-stx/LOCK) exists but is held by nobody, not by storage (",
         ),
         // write_bytes alone: the lb closed its pool file, so no fd is left for the fd oracle to name first
         (
@@ -661,10 +661,26 @@ res["parity"] = check(tree("parity", k, [1, 0]), k, parity=1)
 res["n3"] = check([os.path.join(D, "x")] * 3, k)
 res["n8"] = check([os.path.join(D, "x")] * 8, k)
 res["big"] = check(tree("big", k, [1, 0]), k, b=body + b"x")
+# the content scan's reader: a file gone since the listing is "not found"; one it cannot read is NO DATA, never "the
+# bytes are not there" (a directory stands in for an unreadable file: open() refuses it even as root)
+res["gone"] = oc.find_in_file(os.path.join(D, "no-such-file"), b"x")
+try:
+    res["unreadable"] = ["found", oc.find_in_file(D, b"x")]
+except oc.NoData as e:
+    res["unreadable"] = ["nodata", str(e)]
 print(json.dumps(res))
 "##
     ));
     let r: Value = serde_json::from_str(&out).unwrap();
+    assert_eq!(r["gone"], -1, "{r}");
+    assert_eq!(r["unreadable"][0], "nodata", "{r}");
+    assert!(
+        r["unreadable"][1]
+            .as_str()
+            .unwrap()
+            .contains("no data for the content check"),
+        "{r}"
+    );
     for (i, g) in r["green"].as_array().unwrap().iter().enumerate() {
         assert_eq!(g[0], "green", "real placement {i}: {g}");
         assert_eq!(g[1]["map_matches_prediction"], true, "{g}");
@@ -740,10 +756,17 @@ for case in ("disk", "memory"):
         p = run("put", *common, "--state", state, *put, "--pid", pids)
         again = run("put", *common, "--state", state, *put, "--pid", pids)
         nolb = run("put", *common, "--state", state + "2", *put, "--pid", f"storage={{arm.pid('storage')}}")
+        loose = os.path.join(arm.d, "loose.creds")  # a credential file others can read: refused before any state
+        fd = os.open(loose, os.O_WRONLY | os.O_CREAT | os.O_EXCL, 0o600)
+        os.write(fd, b"access_key_id=a\nsecret_access_key=b\n")
+        os.close(fd)
+        os.chmod(loose, 0o644)
+        lc = run("put", *[loose if x == creds else x for x in common], "--state", state + "3", *put, "--pid", pids)
         arm.stop()
         up2 = arm.start()
         g = run("get", *common, "--state", state)
-        res[case] = {{"up": up, "up2": up2, "put": p, "again": again, "nolb": nolb[0], "get": g}}
+        res[case] = {{"up": up, "up2": up2, "put": p, "again": again, "nolb": nolb[0], "get": g,
+                      "loose": lc[:2], "loose_state": os.path.exists(state + "3")}}
 res["left"] = [n for n in os.listdir(D) if n.startswith("t1-oc-")]
 print(json.dumps(res))
 "##
@@ -774,6 +797,14 @@ print(json.dumps(res))
         "{r}"
     );
     assert_eq!(ok["nolb"], 2, "{r}");
+    // DENY: a 0644 credential file is NO DATA (exit 3) before any state is written; the reason names no path or value
+    assert_eq!(ok["loose"][0], 3, "{r}");
+    let why = ok["loose"][1]["reason"].as_str().unwrap();
+    assert!(
+        why.contains("--creds file is not a readable 0600 file") && !why.contains("loose.creds"),
+        "{r}"
+    );
+    assert_eq!(ok["loose_state"], false, "{r}");
     let mem = &r["memory"];
     assert_eq!(mem["put"][0], 1, "{r}");
     assert!(

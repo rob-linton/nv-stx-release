@@ -795,8 +795,9 @@ class T:\n\
 \x20       if a[:1] == ['cat'] and a[1].endswith('minio.pid'): return 0, '4242\\n', ''\n\
 \x20       if 's3-load' in j: self.ops.append('s3load'); return 0, '', ''\n\
 \x20       if 'warp_glue.py' in j: self.ops.append('warp'); return 0, '', ''\n\
-\x20       if a[:2] == ['chmod', '600'] and 'objcheck-' in j: self.ops.append('chmod creds')\n\
-\x20       if a[:1] == ['rm'] and 'objcheck' in j: self.ops.append('rm objcheck')\n\
+\x20       oc = [os.path.basename(x) for x in a if x.startswith(os.path.join(d, 'rem', 'objcheck'))]\n\
+\x20       if a[:2] == ['chmod', '600'] and oc: self.ops.append('chmod creds')\n\
+\x20       if a[:1] == ['rm'] and oc: self.ops.append('rm ' + ' '.join(oc))\n\
 \x20       return 0, '', ''\n\
 \x20   def put(self, h, src, dst): self.ops.append('put ' + os.path.basename(dst))\n\
 \x20   def get(self, *a): pass\n\
@@ -809,7 +810,7 @@ def session(row_ok, put, get):\n\
 \x20   r.object_row_ok = row_ok\n\
 \x20   r.tier(1, [('put', 64 << 20, 32)], 1)\n\
 \x20   r.tier4()\n\
-\x20   r.oracle()\n\
+\x20   r.closing()\n\
 \x20   return {{'ops': t.ops, 'ledger': [[e['step'], e['decision'], e.get('note')] for e in s.ledger], \
 'check': s.session.get('object_check'), 'configs': len(s.session['configs']), 'pf': s.product_failure}}\n\
 out = {{'both': session(True, 'green', 'green'), 'row_red': session(False, 'green', 'green'), \
@@ -883,7 +884,31 @@ print(json.dumps(out))"
             && at("chmod creds") < at("objcheck put"),
         "{ops:?}"
     );
-    assert!(at("objcheck get") < at("rm objcheck"), "{ops:?}");
+    // the check's own removal names its state directory (minio-<tag>) and the credential file, after its last objcheck
+    // call, on the green path and on both red paths; closing removes both credential files and the state root again
+    let check_rm_after = |c: &Value, after: &str| -> bool {
+        let ops: Vec<&str> = c["ops"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .map(|o| o.as_str().unwrap())
+            .collect();
+        let from = ops.iter().position(|x| *x == after).unwrap_or(usize::MAX);
+        ops.iter().enumerate().any(|(i, x)| {
+            i > from && x.starts_with("rm minio-") && x.ends_with(" objcheck-minio.creds")
+        })
+    };
+    assert!(check_rm_after(&r["both"], "objcheck get"), "{ops:?}");
+    assert!(check_rm_after(&r["put_red"], "objcheck put"), "{r}");
+    assert!(check_rm_after(&r["get_red"], "objcheck get"), "{r}");
+    for case in ["both", "row_red", "put_red", "get_red"] {
+        let c = r[case]["ops"].to_string();
+        assert!(
+            c.contains("\"rm objcheck-minio.creds objcheck-nvstx.creds\"")
+                && c.contains("\"rm objcheck\""),
+            "{case}: closing's removal: {c}"
+        );
+    }
     // DENY: the object row red withholds every MinIO timed run, with the operator's note; the check itself still runs
     let rr = &r["row_red"];
     let t = timed(rr);
@@ -961,6 +986,94 @@ print(json.dumps(out))"
         r["row_input"],
         json!({"green": true, "red": false, "absent": false}),
         "{r}"
+    );
+    std::fs::remove_dir_all(d).unwrap();
+}
+
+/// B3's nv-stx arm: its S3 credential is the seeded `nvstx_s3_creds` (D-3), copied to the storage host only when it
+/// is a 0600 file, because the host copy is always chmod 600 and objcheck's own check there would then pass whatever
+/// the workstation file was. A recording transport; no host touched.
+/// - **DENY:** no `nvstx_s3_creds`, or a 0644 one: NO DATA naming the seeded credential; no file is put and objcheck
+///   never runs.
+/// - **PRESERVE:** a 0600 one is put as `objcheck-nvstx.creds` and chmod 600 before objcheck's `put`, which names the
+///   arm and both PIDs from the launcher (`storage=<pid>,lb=<pid>`); a red put is a product failure (nv-stx did not
+///   store the object), and the credential is removed with the check's state.
+#[test]
+fn the_nvstx_object_check_needs_a_private_seeded_credential() {
+    let d = scratch("nvstx-oc");
+    let r = py(&format!(
+        "import os\nimport t1_bed, t1_bed_run\nd = {d:?}\n\
+class T:\n\
+\x20   def __init__(self): self.ops = []\n\
+\x20   def run(self, h, argv, timeout=0, env=None):\n\
+\x20       a = [str(x) for x in argv]; j = ' '.join(a)\n\
+\x20       if 'objcheck.py' in j:\n\
+\x20           self.ops.append('objcheck ' + ' '.join(a[a.index('--arm'):a.index('--arm') + 2] + a[a.index('--pid'):a.index('--pid') + 2]))\n\
+\x20           return 1, json.dumps({{'verdict': 'red', 'reason': 'stub put'}}), ''\n\
+\x20       if a[0] == '/opt/nvstx-launcher.sh' and a[1] == 'pid':\n\
+\x20           return 0, {{'storage': '111\\n', 'lb': '222\\n'}}[a[a.index('--role') + 1]], ''\n\
+\x20       oc = [os.path.basename(x) for x in a if x.startswith(os.path.join(d, 'rem', 'objcheck'))]\n\
+\x20       if a[:2] == ['chmod', '600'] and oc: self.ops.append('chmod creds')\n\
+\x20       if a[:1] == ['rm'] and oc: self.ops.append('rm ' + ' '.join(oc))\n\
+\x20       return 0, '', ''\n\
+\x20   def put(self, h, src, dst): self.ops.append('put ' + os.path.basename(dst))\n\
+\x20   def get(self, *a): pass\n\
+creds = {{}}\n\
+for mode in (0o600, 0o644):\n\
+\x20   p = os.path.join(d, f'c{{mode:o}}.creds')\n\
+\x20   fd = os.open(p, os.O_WRONLY | os.O_CREAT | os.O_TRUNC, 0o600); os.write(fd, b'access_key_id=NXA\\nsecret_access_key=s\\n'); os.close(fd)\n\
+\x20   os.chmod(p, mode); creds[mode] = p\n\
+cfg = {{'hosts': {{'storage': {{'alias': 'l'}}, 'client': {{'alias': 'l'}}}}, 'outbox': os.path.join(d, 'ob'), 'run_dir': d, \
+'remote_dir': os.path.join(d, 'rem'), 'bindir': d, 'profile': 'rehearsal', 'arms': ['nvstx'], 'drives': ['/x/d1'], \
+'nvstx_launcher': '/opt/nvstx-launcher.sh'}}\n\
+out = {{}}\n\
+for case, extra in (('absent', {{}}), ('loose', {{'nvstx_s3_creds': creds[0o644]}}), ('private', {{'nvstx_s3_creds': creds[0o600]}})):\n\
+\x20   t = T(); s = t1_bed.Session('rehearsal', dict(cfg, **extra), transport=t); r = t1_bed_run.Run(s)\n\
+\x20   ok, why = r.object_check('nvstx')\n\
+\x20   out[case] = {{'ok': ok, 'why': why, 'ops': t.ops, 'pf': s.product_failure, 'verdict': s.session['object_check']['nvstx']['verdict']}}\n\
+print(json.dumps(out))"
+    ));
+    for case in ["absent", "loose"] {
+        let c = &r[case];
+        assert_eq!(c["ok"], false, "{case}: {r}");
+        assert_eq!(c["verdict"], "nodata", "{case}: {r}");
+        assert!(
+            c["why"]
+                .as_str()
+                .unwrap()
+                .contains("no seeded nv-stx S3 credential (nvstx_s3_creds, a 0600 file; D-3)"),
+            "{case}: {r}"
+        );
+        let ops = c["ops"].to_string();
+        assert!(
+            !ops.contains("put objcheck-nvstx.creds") && !ops.contains("objcheck --arm"),
+            "{case}: a credential was put or objcheck ran: {r}"
+        );
+        assert_eq!(c["pf"], false, "{case}: {r}");
+    }
+    let p = &r["private"];
+    let ops: Vec<&str> = p["ops"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .map(|o| o.as_str().unwrap())
+        .collect();
+    let at = |o: &str| ops.iter().position(|x| *x == o).unwrap_or(usize::MAX);
+    let put = "objcheck --arm nvstx --pid storage=111,lb=222";
+    assert!(
+        at("put objcheck-nvstx.creds") < at("chmod creds") && at("chmod creds") < at(put),
+        "{ops:?}"
+    );
+    assert!(
+        ops.iter()
+            .skip(at(put))
+            .any(|x| x.starts_with("rm nvstx-") && x.ends_with(" objcheck-nvstx.creds")),
+        "{ops:?}"
+    );
+    assert_eq!(p["verdict"], "red", "{r}");
+    assert_eq!(
+        p["pf"], true,
+        "a red nv-stx object check is a product failure: {r}"
     );
     std::fs::remove_dir_all(d).unwrap();
 }
