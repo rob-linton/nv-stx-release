@@ -1332,13 +1332,28 @@ mod tests {
         .await
     }
 
+    /// The longest an async test may run before it is a failure: 10× `BUDGET`, and twice the longest wait a mutant
+    /// is meant to provoke (a waiter outwaiting its budget by 10 s), so no passing test comes near it.
+    #[cfg(feature = "bed-file-identity")]
+    const TEST_HANG_CAP: Duration = Duration::from_secs(20);
+
+    /// Runs an async test body on a current-thread runtime. A body still pending after [`TEST_HANG_CAP`] (a wedged
+    /// flight or a waiter nobody wakes) fails the test instead of hanging it. Only an async wedge is caught: a body
+    /// that blocks the thread starves the timer too.
     #[cfg(feature = "bed-file-identity")]
     fn block_on<T>(f: impl Future<Output = T>) -> T {
         tokio::runtime::Builder::new_current_thread()
             .enable_all()
             .build()
             .unwrap()
-            .block_on(f)
+            // the timeout is created inside the runtime (on the first poll), never before it exists
+            .block_on(async move { tokio::time::timeout(TEST_HANG_CAP, f).await })
+            .unwrap_or_else(|_| {
+                panic!(
+                    "the test's future did not finish within TEST_HANG_CAP ({TEST_HANG_CAP:?}): a wedged flight or \
+                     waiter"
+                )
+            })
     }
 
     /// PRESERVE (async front): a signature failure's refetch is answered from the C2 read, never the cache, and
