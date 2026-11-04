@@ -4,9 +4,13 @@
 //! Bodies arrive with the work packages that own this crate. The first startup step is already fixed: the process-wide
 //! rustls provider (SEAM-01 INV-WS-52). D36 D9-1a adds the CLI (SEAM-19 §3.2: `nv-stx-storage --config <path>`), the
 //! `nv-stx.storage-config.v1` validation in [`config`], and the local start in [`serve`]: pool subtrees, the two local
-//! listeners, `READY=1`, and the stop on `SIGTERM`. The nvrpc/1 acceptor is D9-1b; the exec server D9-4.
+//! listeners, `READY=1`, and the stop on `SIGTERM`. D9-1b adds the bed build's nvrpc/1 acceptor on `rpc.sock` in
+//! [`acceptor`] (HELLO, HELLO_ACK, HELLO_FINISH, then PING and liveness; no method served before D9-1); the exec server
+//! is D9-4.
 #![forbid(unsafe_code)]
 
+#[cfg(feature = "bed-file-identity")]
+mod acceptor;
 mod config;
 mod serve;
 

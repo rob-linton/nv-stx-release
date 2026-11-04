@@ -12,10 +12,15 @@ endpoint = []
 collect-bf3 = []
 verify-bf3 = ["verifier"]   # the BF3 parser implements attest::EvidenceParser
 verify-tpm = ["verifier"]   # the Tpm20QuoteV1 parser implements attest::EvidenceParser (SEAM-13 §3.27.1, 0.13)
-# SEAM-13 §3.15a (0.22): the bed's unsigned admission-signers decoder (`decision::signers`, INV-ID-56) and the one-key
-# `keystore::Pkcs8KeyStore`. Enabled only by nv-stx-lb's `bed-file-identity` (a development build) and by tests, so a
-# production build contains no unsigned-trust-root decoder. Never in `default`.
+# SEAM-13 §3.15a (0.22; 0.23 adds storage): the bed's unsigned admission-signers decoder (`decision::signers`,
+# INV-ID-56) and the one-key `keystore::Pkcs8KeyStore`. Enabled only by nv-stx-lb's and nv-stx-storage's
+# `bed-file-identity` (development builds) and by tests, so a production build contains no unsigned-trust-root
+# decoder. Never in `default`.
 bed-files = []
+# SEAM-13 §3.15a (0.23): `cert::bed_pki`, the bed's scratch PKI (an in-memory CA issuing P-256 leaves, rcgen). Test
+# tooling only: enabled only from `[dev-dependencies]` (nv-stx-storage's acceptor tests), never by a normal
+# dependency, so no product or bed binary issues certificates. Never in `default`.
+bed-test-pki = ["bed-files"]
 
 [dependencies]
 # SEAM-13 §3.6: `claims` re-exports nv_stx_types::ClaimClass (declared in SEAM-02, semantics owned here); L2 -> L0

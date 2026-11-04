@@ -54,13 +54,18 @@ fn with_identity(mut v: Value, tag: &str, key_mode: u32) -> Value {
     let d = scratch(tag);
     let k = key_file(&d, "service.key", key_mode);
     let mk = key_file(&d, "meta.key", 0o600);
+    let ar = key_file(&d, "admission.cose", 0o600);
+    let sg = key_file(&d, "signers.cbor", 0o600);
     v["identity"] = json!({ "files": {
         "service_cert_chain": "/etc/nvstx-bed/storage.pem",
         "service_key": k,
         "trust_bundle": "/etc/nvstx-bed/ca.pem",
         "metadata_cert_chain": "/etc/nvstx-bed/meta.pem",
-        "metadata_key": mk
+        "metadata_key": mk,
+        "admission_result": ar,
+        "admission_signers": sg
     }});
+    v["topology"] = json!({ "site": "bed", "rack": "bed", "server": "storage-0" });
     v
 }
 
@@ -69,14 +74,33 @@ fn with_identity(v: Value, _tag: &str, _key_mode: u32) -> Value {
     v
 }
 
+/// The uid view of a mapped process: this process's own uid, and an overflow uid that can never equal it (`u32::MAX`,
+/// the invalid uid `(uid_t)-1`), as nv-stx-lb's tests do. Every bed parse here uses it, so each rule is proven in every
+/// environment, an unmapped user namespace (the aarch64 ci leg) included; the real view has its own test.
+#[cfg(feature = "bed-file-identity")]
+fn mapped_uids(key: &'static str) -> Result<(u32, u32), StorageConfigError> {
+    let (me, _) = process_uids(key)?;
+    Ok((me, u32::MAX))
+}
+
+#[cfg(feature = "bed-file-identity")]
+fn parse_t(bytes: &[u8]) -> Result<StorageConfig, StorageConfigError> {
+    parse_with(bytes, mapped_uids)
+}
+
+#[cfg(not(feature = "bed-file-identity"))]
+fn parse_t(bytes: &[u8]) -> Result<StorageConfig, StorageConfigError> {
+    parse(bytes)
+}
+
 fn refused(v: Value) -> StorageConfigError {
-    parse(&file(v, ROLE)).expect_err("refused")
+    parse_t(&file(v, ROLE)).expect_err("refused")
 }
 
 #[test]
 fn a_valid_config_gives_the_pools_endpoints_and_sockets() {
     // PRESERVE: every value reaches the validated config; the sockets are the SEAM-12 §3.3 paths
-    let c = parse(&file(values("ok"), ROLE)).expect("valid");
+    let c = parse_t(&file(values("ok"), ROLE)).expect("valid");
     assert_eq!(
         c.pools,
         vec![
@@ -114,7 +138,7 @@ fn defaults_apply_when_optional_keys_are_absent() {
     v.as_object_mut().expect("object").remove("runtime_dir");
     v["pools"] = json!(["/srv/p"]);
     v["metadata"]["pd_endpoints"] = json!(["[fd00::7]:2379"]);
-    let c = parse(&file(v, ROLE)).expect("valid");
+    let c = parse_t(&file(v, ROLE)).expect("valid");
     assert_eq!(c.runtime_dir, PathBuf::from(DEFAULT_RUNTIME_DIR));
     assert_eq!(c.pools, vec![PathBuf::from("/srv/p")]);
     assert_eq!(c.pd_endpoints.len(), 1);
@@ -122,7 +146,7 @@ fn defaults_apply_when_optional_keys_are_absent() {
     let mut v = values("slash");
     v["pools"] = json!(["/srv/p/"]);
     assert_eq!(
-        parse(&file(v, ROLE)).expect("valid").pools,
+        parse_t(&file(v, ROLE)).expect("valid").pools,
         vec![PathBuf::from("/srv/p")]
     );
 }
@@ -130,10 +154,10 @@ fn defaults_apply_when_optional_keys_are_absent() {
 #[test]
 fn the_wrong_role_is_refused() {
     // DENY: an lb config is not a storage config (SEAM-19 §3.10 role check)
-    let e = parse(&file(values("role"), "lb")).expect_err("refused");
+    let e = parse_t(&file(values("role"), "lb")).expect_err("refused");
     assert_eq!(e, StorageConfigError::Effective(ConfigError::Role));
     // PRESERVE pair: the same values under the storage role
-    assert!(parse(&file(values("role-ok"), ROLE)).is_ok());
+    assert!(parse_t(&file(values("role-ok"), ROLE)).is_ok());
 }
 
 /// One refusal case: the key path, the edit that breaks it, and a fragment of the rule text.
@@ -281,7 +305,7 @@ fn a_production_build_refuses_the_file_identity() {
 #[test]
 fn the_bed_build_takes_paths_and_checks_the_key_files() {
     // PRESERVE: the bed build takes the identity table
-    let c = parse(&file(values("bed-ok"), ROLE)).expect("valid");
+    let c = parse_t(&file(values("bed-ok"), ROLE)).expect("valid");
     assert!(c.identity.service_key.is_absolute());
     // DENY: a group- or world-readable key
     let e = refused(with_identity(
@@ -328,7 +352,7 @@ fn the_bed_build_takes_paths_and_checks_the_key_files() {
     let foreign = "/etc/ssh/ssh_host_ed25519_key";
     {
         use std::os::unix::fs::MetadataExt;
-        let me = std::fs::metadata("/proc/self").expect("proc").uid();
+        let (me, _) = process_uids("probe").expect("harness: the process uid view");
         let md = std::fs::symlink_metadata(foreign)
             .unwrap_or_else(|_| panic!("harness: NO DATA, {foreign} is absent"));
         assert!(
@@ -363,7 +387,133 @@ fn the_bed_build_takes_paths_and_checks_the_key_files() {
     // PRESERVE pair of the symlink case: the link's own target is accepted
     let mut v = values("bed-symlink-ok");
     v["identity"]["files"]["service_key"] = json!(target);
-    assert!(parse(&file(v, ROLE)).is_ok());
+    assert!(parse_t(&file(v, ROLE)).is_ok());
+}
+
+/// nv-stx7's finding on D9-1a: the owner rule is a pure function over the facts, so both halves hold in every
+/// environment. The owner comes from `/proc/self/status`, never from the owner of `/proc/self`.
+#[cfg(feature = "bed-file-identity")]
+#[test]
+fn the_owner_rule_fails_closed_when_ownership_cannot_be_established() {
+    const K: &str = "identity.files.service_key";
+    const OVERFLOW: u32 = 65_534;
+    let facts = |owner| KeyFileFacts {
+        regular: true,
+        mode: 0o100_600,
+        owner,
+    };
+    // PRESERVE: a mapped 0600 file owned by our own uid
+    assert_eq!(check_key_facts(facts(1001), 1001, OVERFLOW, K), Ok(()));
+    // DENY: our euid is the overflow uid (an unmapped user namespace), even with owner == euid
+    assert_eq!(
+        check_key_facts(facts(OVERFLOW), OVERFLOW, OVERFLOW, K),
+        Err(StorageConfigError::Field {
+            key: K,
+            rule: "cannot establish file ownership (this process's uid is unmapped)"
+        })
+    );
+    // DENY: a root-owned key when our euid is not 0 (the non-dumpable /proc/self case)
+    assert_eq!(
+        check_key_facts(facts(0), 1001, OVERFLOW, K),
+        Err(StorageConfigError::Field {
+            key: K,
+            rule: "must be owned by storage's uid"
+        })
+    );
+    assert_eq!(owner_rule(0, 1001, OVERFLOW), Err(OwnerRefusal::Foreign));
+    assert_eq!(
+        owner_rule(OVERFLOW, OVERFLOW, OVERFLOW),
+        Err(OwnerRefusal::Unmapped)
+    );
+    assert_eq!(owner_rule(1001, 1001, OVERFLOW), Ok(()));
+    // the real view reads field 2 (the euid) of the Uid: line; independent oracle: rustix's geteuid
+    let (me, overflow) = read_process_uids().expect("harness: /proc readable");
+    assert_eq!(me, rustix::process::geteuid().as_raw());
+    assert_ne!(overflow, 0, "the overflow uid is never root");
+}
+
+/// The bed admission files and the topology labels (D9-1b, SEAM-13 0.23 §3.15a; SEAM-08 §3.6 label bound).
+#[cfg(feature = "bed-file-identity")]
+#[test]
+fn the_bed_admission_files_and_topology_are_required_and_checked() {
+    // PRESERVE: the bed values with both admission files (0600, ours) and the three labels
+    let c = parse_t(&file(values("adm-ok"), ROLE)).expect("valid");
+    assert!(c.identity.admission_result.is_absolute());
+    assert!(c.identity.admission_signers.is_absolute());
+    assert_eq!(c.topology.server, "storage-0");
+    for key in ["admission_result", "admission_signers"] {
+        // DENY: each file missing from the table (a bed build requires both)
+        let mut v = values("adm-absent");
+        v["identity"]["files"]
+            .as_object_mut()
+            .expect("table")
+            .remove(key);
+        assert!(
+            matches!(refused(v), StorageConfigError::Effective(_)),
+            "{key} absent"
+        );
+        // DENY: group-readable
+        let d = scratch("adm-mode");
+        let mut v = values("adm-mode-v");
+        v["identity"]["files"][key] = json!(key_file(&d, "loose", 0o640));
+        assert_eq!(refused(v).rule(), "DEP_CONFIG_INVALID", "{key} 0640");
+        // DENY: a symlink to a 0600 file of ours
+        let d = scratch("adm-link");
+        let target = key_file(&d, "real", 0o600);
+        let link = d.join("link");
+        let _ = std::fs::remove_file(&link);
+        std::os::unix::fs::symlink(&target, &link).expect("symlink");
+        let mut v = values("adm-link-v");
+        v["identity"]["files"][key] = json!(link.to_str().expect("utf-8"));
+        assert!(
+            matches!(
+                refused(v),
+                StorageConfigError::Field {
+                    rule: "must be a regular file (no symlink)",
+                    ..
+                }
+            ),
+            "{key} symlink"
+        );
+    }
+    // DENY: the topology table absent, an unknown topology key, an empty and a 64-byte label
+    let mut v = values("topo-absent");
+    v.as_object_mut().expect("values").remove("topology");
+    assert!(matches!(refused(v), StorageConfigError::Effective(_)));
+    let mut v = values("topo-unknown");
+    v["topology"]["power_domain"] = json!("pd-1");
+    assert_eq!(refused(v).rule(), "DEP_CONFIG_UNKNOWN_KEY");
+    let mut v = values("topo-empty");
+    v["topology"]["rack"] = json!("");
+    assert_eq!(
+        refused(v),
+        StorageConfigError::Field {
+            key: "topology.rack",
+            rule: "must be 1-63 bytes"
+        }
+    );
+    let mut v = values("topo-long");
+    v["topology"]["site"] = json!("s".repeat(64));
+    assert_eq!(
+        refused(v),
+        StorageConfigError::Field {
+            key: "topology.site",
+            rule: "must be 1-63 bytes"
+        }
+    );
+    // PRESERVE pair of the length case: a 63-byte label
+    let mut v = values("topo-63");
+    v["topology"]["site"] = json!("s".repeat(63));
+    assert!(parse_t(&file(v, ROLE)).is_ok());
+}
+
+/// A production build refuses the bed-only topology table as an unknown key (it is sent only in the bed's HELLO_ACK).
+#[cfg(not(feature = "bed-file-identity"))]
+#[test]
+fn a_production_build_refuses_the_topology_table() {
+    let mut v = values("prod-topo");
+    v["topology"] = json!({ "site": "bed", "rack": "bed", "server": "s" });
+    assert_eq!(refused(v).rule(), "DEP_CONFIG_UNKNOWN_KEY");
 }
 
 /// The socket paths and types come from SEAM-12 §3.3, an independent source: the 0x0021 and 0x0022 registry rows of
@@ -419,7 +569,7 @@ fn the_longest_socket_path_that_fits_is_accepted() {
     // PRESERVE pair of the length case: 86 + "/storage/payload.sock" (21) = 107 bytes
     let mut v = values("len-ok");
     v["runtime_dir"] = json!(format!("/{}", "r".repeat(85)));
-    let c = parse(&file(v, ROLE)).expect("valid");
+    let c = parse_t(&file(v, ROLE)).expect("valid");
     assert_eq!(c.payload_socket().as_os_str().len(), MAX_SOCKET_PATH);
 }
 

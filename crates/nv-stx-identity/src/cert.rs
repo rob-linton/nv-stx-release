@@ -9,6 +9,10 @@
 //!   serverAuth only.
 //! * Both signatures go through [`ServiceKeyStore::sign`]: no private key leaves the store (INV-ID-14).
 //! * The issue time is the caller's trusted time ([`IssueTime`]); nothing here reads a clock.
+//!
+//! Since SEAM-13 0.23 it also holds the service-chain check of §3.15 check 1 for the bed's Unix-domain sessions
+//! (§3.15a "Symmetric bed checks"): [`verify_chain_to_bundle`] verifies a peer's HELLO `service_cert_chain` to the
+//! anchors of a trust-bundle PEM ([`trust_anchors`]) through `rustls-webpki`, with no first-party ASN.1 parsing.
 
 use core::fmt;
 use std::net::IpAddr;
@@ -19,10 +23,96 @@ use rcgen::{
     Issuer, KeyIdMethod, KeyUsagePurpose, PKCS_ECDSA_P256_SHA256, PublicKeyData, SanType,
     SerialNumber, SignatureAlgorithm, SigningKey,
 };
-use rustls::pki_types::CertificateDer;
+use rustls::pki_types::SignatureVerificationAlgorithm;
+use rustls::pki_types::pem::PemObject;
+/// The certificate, trust-anchor and time types of [`verify_chain_to_bundle`], re-exported so a consumer (the storage
+/// acceptor) names them through this crate.
+pub use rustls::pki_types::{CertificateDer, TrustAnchor, UnixTime};
+/// The extended-key-usage requirement of [`verify_chain_to_bundle`]: `KeyUsage::server_auth()` for an acceptor's leaf,
+/// `KeyUsage::client_auth()` for an initiator's.
+pub use webpki::KeyUsage;
 
+use crate::evidence::IdCode;
 use crate::keystore::{KeyStoreError, ServiceKeyStore};
 use nv_stx_types::id::NodeId;
+
+/// The bed's scratch PKI (test tooling; feature `bed-test-pki`, enabled only from `[dev-dependencies]`).
+#[cfg(feature = "bed-test-pki")]
+pub mod bed_pki;
+
+/// Certificate-signature algorithms a service chain may use: ECDSA P-256 and P-384 on aws-lc-rs only, as the KMS
+/// profile lists them (`tls.rs`).
+static CHAIN_SIG_ALGS: &[&dyn SignatureVerificationAlgorithm] = &[
+    webpki::aws_lc_rs::ECDSA_P256_SHA256,
+    webpki::aws_lc_rs::ECDSA_P384_SHA384,
+];
+
+/// Every certificate of a PEM document, in order (other PEM sections are skipped). An unreadable PEM section, or a
+/// document with no certificate, is `ID_CERT_CHAIN_INVALID`.
+///
+/// # Errors
+/// [`IdCode::CertChainInvalid`].
+pub fn pem_certificates(pem: &[u8]) -> Result<Vec<CertificateDer<'static>>, IdCode> {
+    let mut out = Vec::new();
+    for c in CertificateDer::pem_slice_iter(pem) {
+        out.push(c.map_err(|_| IdCode::CertChainInvalid)?);
+    }
+    if out.is_empty() {
+        return Err(IdCode::CertChainInvalid);
+    }
+    Ok(out)
+}
+
+/// The trust anchors of a trust-bundle PEM (`identity.files.trust_bundle`, §3.15a): every certificate, each through
+/// `webpki::anchor_from_trusted_cert`. An empty bundle, an unparseable PEM or a certificate webpki cannot read as an
+/// anchor is `ID_CERT_CHAIN_INVALID`.
+///
+/// # Errors
+/// [`IdCode::CertChainInvalid`].
+pub fn trust_anchors(bundle_pem: &[u8]) -> Result<Vec<TrustAnchor<'static>>, IdCode> {
+    let certs = pem_certificates(bundle_pem)?;
+    let mut out = Vec::with_capacity(certs.len());
+    for c in &certs {
+        let a = webpki::anchor_from_trusted_cert(c).map_err(|_| IdCode::CertChainInvalid)?;
+        out.push(a.to_owned());
+    }
+    Ok(out)
+}
+
+/// §3.15 check 1 for a Unix-domain HELLO (§3.15a "Symmetric bed checks", 0.23): `chain` (leaf first, then
+/// intermediates, as HELLO field 20 carries it) verifies to one of `anchors` at `now`, with `usage` required of the leaf
+/// (serverAuth for an acceptor, clientAuth for an initiator), ECDSA P-256/P-384 signatures only. Returns the leaf.
+///
+/// `now` is the caller's: production passes SEAM-06 trusted time; only a `bed-file-identity` build may pass the system
+/// clock (§3.15a "Bed system clock"). Nothing here reads a clock, and no revocation is checked (a bed has no feed).
+///
+/// # Errors
+/// [`IdCode::CertChainInvalid`] for every failure: an empty chain, no anchors, an unparseable leaf, an unknown issuer,
+/// an expired or not-yet-valid certificate, a missing extended key usage or a bad signature.
+pub fn verify_chain_to_bundle<'a>(
+    chain: &'a [CertificateDer<'a>],
+    anchors: &[TrustAnchor<'_>],
+    now: UnixTime,
+    usage: KeyUsage,
+) -> Result<CertificateDer<'a>, IdCode> {
+    // SEAM-13 INV-ID-57: a peer's chain is verified to this side's own trust bundle before its decision is read
+    let (leaf, intermediates) = chain.split_first().ok_or(IdCode::CertChainInvalid)?;
+    if anchors.is_empty() {
+        return Err(IdCode::CertChainInvalid);
+    }
+    let ee = webpki::EndEntityCert::try_from(leaf).map_err(|_| IdCode::CertChainInvalid)?;
+    ee.verify_for_usage(
+        CHAIN_SIG_ALGS,
+        anchors,
+        intermediates,
+        now,
+        usage,
+        None,
+        None,
+    )
+    .map_err(|_| IdCode::CertChainInvalid)?;
+    Ok(leaf.clone())
+}
 
 /// The MTK leaf's lifetime: `notAfter` = issue + 30 days (SEAM-13 §3.12 profile `mgmt`).
 pub const MGMT_LEAF_LIFETIME_S: u64 = 30 * 86_400;

@@ -5,6 +5,11 @@
 //!
 //! Every wait is bounded and every child is killed on every path (a drop guard). No tracing subscriber is installed yet,
 //! so the tests assert on exit codes, notify messages and the filesystem, never on log text.
+//!
+//! D9-1b: in a `bed-file-identity` build the config names real bed identity files (storage verifies them before READY),
+//! and rpc.sock holds an accepted connection open awaiting its HELLO instead of closing it (the handshake itself is
+//! `tests/storage_acceptor.rs`); the close-at-once assertion holds for the production build only. In a user namespace
+//! that does not map this uid a bed start is refused (78) by design, so the tests that need READY assert that and stop.
 #![cfg(target_os = "linux")]
 #![allow(
     clippy::unwrap_used,
@@ -12,6 +17,8 @@
     clippy::panic,
     clippy::indexing_slicing
 )] // an integration-test file; SEAM-01 §3.11
+
+mod support;
 
 use std::os::unix::fs::{FileTypeExt, MetadataExt, PermissionsExt};
 use std::os::unix::net::UnixDatagram;
@@ -41,25 +48,20 @@ fn scratch(tag: &str) -> Scratch {
 }
 
 fn config(dir: &Path, pool: &Path) -> PathBuf {
+    #[cfg_attr(not(feature = "bed-file-identity"), allow(unused_mut))]
     let mut values = json!({
         "pools": [pool.to_str().expect("utf-8")],
         "metadata": { "pd_endpoints": ["127.0.0.1:2379"] },
         "runtime_dir": dir.join("run").to_str().expect("utf-8")
     });
-    if cfg!(feature = "bed-file-identity") {
-        let key = |name: &str| {
-            let p = dir.join(name);
-            std::fs::write(&p, b"test placeholder, not a key\n").expect("write");
-            std::fs::set_permissions(&p, std::fs::Permissions::from_mode(0o600)).expect("chmod");
-            p.to_str().expect("utf-8").to_owned()
-        };
-        values["identity"] = json!({ "files": {
-            "service_cert_chain": "/etc/nvstx-test/storage.pem",
-            "service_key": key("service.key"),
-            "trust_bundle": "/etc/nvstx-test/ca.pem",
-            "metadata_cert_chain": "/etc/nvstx-test/meta.pem",
-            "metadata_key": key("meta.key")
-        }});
+    // D9-1b: a bed build verifies its own identity before READY (SEAM-13 0.23 §3.15a), so its config names real bed
+    // files: a scratch CA, a Storage decision bound to the leaf, the signers file and the topology labels
+    #[cfg(feature = "bed-file-identity")]
+    {
+        let bed = support::bed::Bed::new();
+        let (identity, topology) = support::bed::StorageFiles::valid(&bed).write(dir);
+        values["identity"] = identity;
+        values["topology"] = topology;
     }
     let mut env = Map::new();
     env.insert("schema".into(), json!(nv_stx_config::effective::SCHEMA));
@@ -167,6 +169,26 @@ impl Storage {
     }
 }
 
+/// In a bed build in a user namespace that does not map this uid, storage refuses its private files (78) by design:
+/// asserts that and returns true, so a test that needs READY stops there.
+#[allow(
+    clippy::print_stderr,
+    reason = "the harness reports why a test stopped early"
+)]
+fn bed_unmapped(dir: &Path, cfg: &Path) -> bool {
+    #[cfg(feature = "bed-file-identity")]
+    if support::bed::unmapped() {
+        let mut st = Storage::spawn(dir, cfg, true);
+        assert_eq!(st.wait_for("READY=1"), Err(Some(78)));
+        eprintln!(
+            "unmapped user namespace: the bed start is refused (78); READY-dependent checks not run"
+        );
+        return true;
+    }
+    let _ = (dir, cfg);
+    false
+}
+
 fn connect(path: &Path, ty: SocketType) -> rustix::io::Result<std::os::fd::OwnedFd> {
     let fd = rustix::net::socket_with(AddressFamily::UNIX, ty, SocketFlags::CLOEXEC, None)?;
     rustix::net::connect(&fd, &SocketAddrUnix::new(path)?)?;
@@ -183,6 +205,9 @@ fn storage_starts_binds_reports_ready_and_stops_cleanly() {
     let pool = s.0.join("pool");
     std::fs::create_dir(&pool).expect("pool");
     let cfg = config(&s.0, &pool);
+    if bed_unmapped(&s.0, &cfg) {
+        return;
+    }
     let rpc = s.0.join("run/storage/rpc.sock");
     let payload = s.0.join("run/storage/payload.sock");
     let mut st = Storage::spawn(&s.0, &cfg, true);
@@ -194,27 +219,44 @@ fn storage_starts_binds_reports_ready_and_stops_cleanly() {
         assert_eq!(mode(p), 0o660, "{} mode", p.display());
     }
     assert_eq!(mode(&pool.join("nv-stx")), 0o700, "pool subtree mode");
-    // rpc.sock is SEQPACKET (SEAM-12 0x0021): a STREAM connect is refused, a SEQPACKET one is accepted and then closed
-    // with no bytes (XO D2: never a fake HELLO_ACK)
+    // rpc.sock is SEQPACKET (SEAM-12 0x0021): a STREAM connect is refused, a SEQPACKET one is accepted
     assert!(
         connect(&rpc, SocketType::STREAM).is_err(),
         "rpc.sock took a STREAM peer"
     );
     let c = connect(&rpc, SocketType::SEQPACKET).expect("rpc.sock accepts a SEQPACKET peer");
-    rustix::net::sockopt::set_socket_timeout(
-        &c,
-        rustix::net::sockopt::Timeout::Recv,
-        Some(Duration::from_secs(5)),
-    )
-    .expect("timeout");
     let mut buf = [0u8; 64];
-    assert_eq!(
-        rustix::net::recv(&c, &mut buf, rustix::net::RecvFlags::empty())
-            .map(|(n, _)| n)
-            .expect("EOF, not a timeout"),
-        0,
-        "storage sent bytes on rpc.sock"
-    );
+    if cfg!(feature = "bed-file-identity") {
+        // bed (D9-1b): the acceptor awaits the peer's HELLO and sends nothing first (never an unsolicited
+        // HELLO_ACK); within 1 s the connection is neither written to nor closed
+        rustix::net::sockopt::set_socket_timeout(
+            &c,
+            rustix::net::sockopt::Timeout::Recv,
+            Some(Duration::from_secs(1)),
+        )
+        .expect("timeout");
+        assert_eq!(
+            rustix::net::recv(&c, &mut buf, rustix::net::RecvFlags::empty()).map(|(n, _)| n),
+            Err(rustix::io::Errno::AGAIN),
+            "storage wrote to or closed an rpc.sock peer before its HELLO"
+        );
+    } else {
+        // production: closed with no bytes (XO D2: never a fake HELLO_ACK)
+        rustix::net::sockopt::set_socket_timeout(
+            &c,
+            rustix::net::sockopt::Timeout::Recv,
+            Some(Duration::from_secs(5)),
+        )
+        .expect("timeout");
+        assert_eq!(
+            rustix::net::recv(&c, &mut buf, rustix::net::RecvFlags::empty())
+                .map(|(n, _)| n)
+                .expect("EOF, not a timeout"),
+            0,
+            "storage sent bytes on rpc.sock"
+        );
+    }
+    drop(c);
     // payload.sock is STREAM (0x0022)
     assert!(
         connect(&payload, SocketType::STREAM).is_ok(),
@@ -242,6 +284,9 @@ fn without_notify_socket_storage_still_binds_and_serves() {
     let pool = s.0.join("pool");
     std::fs::create_dir(&pool).expect("pool");
     let cfg = config(&s.0, &pool);
+    if bed_unmapped(&s.0, &cfg) {
+        return;
+    }
     let rpc = s.0.join("run/storage/rpc.sock");
     let mut st = Storage::spawn(&s.0, &cfg, false);
     let deadline = Instant::now() + WAIT;
@@ -343,6 +388,9 @@ fn listener_and_lock_fds_are_cloexec_and_a_second_storage_is_refused() {
     let pool = s.0.join("pool");
     std::fs::create_dir(&pool).expect("pool");
     let cfg = config(&s.0, &pool);
+    if bed_unmapped(&s.0, &cfg) {
+        return;
+    }
     let rpc = s.0.join("run/storage/rpc.sock");
     let payload = s.0.join("run/storage/payload.sock");
     let mut st = Storage::spawn(&s.0, &cfg, true);
@@ -408,6 +456,9 @@ fn a_symlinked_runtime_dir_refuses_the_start() {
     let pool = s.0.join("pool");
     std::fs::create_dir(&pool).expect("pool");
     let cfg = config(&s.0, &pool);
+    if bed_unmapped(&s.0, &cfg) {
+        return;
+    }
     let elsewhere = s.0.join("elsewhere");
     std::fs::create_dir(&elsewhere).expect("target");
     std::fs::create_dir(s.0.join("run")).expect("run");
@@ -447,6 +498,9 @@ fn a_live_socket_at_the_path_is_never_stolen() {
     let pool = s.0.join("pool");
     std::fs::create_dir(&pool).expect("pool");
     let cfg = config(&s.0, &pool);
+    if bed_unmapped(&s.0, &cfg) {
+        return;
+    }
     let dir = s.0.join("run/storage");
     std::fs::create_dir_all(&dir).expect("runtime dir");
     let rpc = dir.join("rpc.sock");

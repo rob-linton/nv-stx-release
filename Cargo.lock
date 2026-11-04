@@ -2655,6 +2655,7 @@ dependencies = [
 name = "nv-stx-storage"
 version = "0.1.0"
 dependencies = [
+ "aws-lc-rs",
  "nv-stx-admission",
  "nv-stx-auth",
  "nv-stx-backup",
@@ -2687,11 +2688,13 @@ dependencies = [
  "nv-stx-topology",
  "nv-stx-transport",
  "nv-stx-types",
+ "prost 0.14.4",
  "rustix",
  "serde",
  "serde_json",
  "tokio",
  "tracing",
+ "zeroize",
 ]
 
 [[package]]

@@ -293,7 +293,8 @@ pub fn key_path(store: &FileKeyStore, name: &str) -> PathBuf {
 /// A one-key store over a PKCS#8 P-256 document the caller has read (SEAM-13 §3.15a, 0.22): the bed's file-backed
 /// service key (`identity.files.service_key`) behind the [`ServiceKeyStore`] surface, so [`crate::peer_binding`]
 /// signs the same way in the bed as with a [`FileKeyStore`]. Only in builds with feature `bed-files` (enabled by
-/// nv-stx-lb's `bed-file-identity`), never in a production build. It answers only for its own key name, cannot
+/// nv-stx-lb's or nv-stx-storage's `bed-file-identity`, SEAM-13 0.23), never in a production build. It answers only
+/// for its own key name, cannot
 /// generate, and zeroizes its copy of the document on drop.
 #[cfg(feature = "bed-files")]
 pub struct Pkcs8KeyStore {
@@ -318,6 +319,25 @@ impl Pkcs8KeyStore {
             pair,
             pkcs8,
         })
+    }
+
+    /// Like [`Pkcs8KeyStore::new`], over a PEM file's bytes (`identity.files.service_key`, SEAM-13 0.23): the first
+    /// `PRIVATE KEY` section, decoded straight into a zeroizing buffer. A document with no such section (an
+    /// `EC PRIVATE KEY` included) is `Malformed`.
+    ///
+    /// # Errors
+    /// As [`Pkcs8KeyStore::new`]; [`KeyStoreError::Malformed`] for an unreadable PEM or no `PRIVATE KEY` section.
+    pub fn from_pem(name: &str, pem: &[u8]) -> Result<Self, KeyStoreError> {
+        use rustls::pki_types::pem::{PemObject, SectionKind};
+        for section in <(SectionKind, Vec<u8>)>::pem_slice_iter(pem) {
+            let (kind, der) = section.map_err(|_| KeyStoreError::Malformed)?;
+            // SEAM-13 INV-ID-14: the key bytes go into a zeroizing buffer at once
+            let der = Zeroizing::new(der);
+            if kind == SectionKind::PrivateKey {
+                return Self::new(name, der);
+            }
+        }
+        Err(KeyStoreError::Malformed)
     }
 
     fn own(&self, name: &str) -> Result<(), KeyStoreError> {
