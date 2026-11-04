@@ -1763,8 +1763,12 @@ struct ImplItem {
     start: usize,
     /// The implementing type's path ([`type_path`]); `None` when it starts with no path (`for *const T`).
     for_type: Option<Vec<String>>,
-    /// The implementing type is a qualified path ([`qualified_type`]), whose value the scans cannot read.
+    /// The implementing type is a qualified path ([`qualified_type`]), whose value the scans cannot read; also set when
+    /// the header is ambiguous (more than one header-level `for`, or a `for` after `$` or a non-ASCII byte).
     qualified: bool,
+    /// When the header is ambiguous, the path after every header-level `for` but the last (each read up to the next
+    /// one), so a type named by any candidate counts ([`ImplItem::names`]; nv-stx7's R1 on 7fde162f).
+    other_types: Vec<Vec<String>>,
     /// The body's (opening brace, closing brace); an unbalanced body runs to the end of the text (fail closed).
     body: (usize, usize),
 }
@@ -1774,7 +1778,9 @@ impl ImplItem {
     fn names(&self, name: &str) -> bool {
         self.for_type
             .as_ref()
-            .is_some_and(|p| p.iter().any(|s| s == name))
+            .into_iter()
+            .chain(self.other_types.iter())
+            .any(|p| p.iter().any(|s| s == name))
     }
     /// A macro invocation chooses the implementing type: a segment of its path is a metavariable (`for $t`,
     /// `for path::$t`, `for $t::Assoc`, `for $crate::X`), so `Self::` inside names a type the scans cannot see. A
@@ -1808,6 +1814,8 @@ fn impl_items(code: &str) -> Vec<ImplItem> {
         let mut brackets: Vec<u8> = Vec::new();
         let mut for_end: Option<usize> = None;
         let mut type_end: Option<usize> = None;
+        // every header-level `for` as (start, end) (nv-stx7's R1 on 7fde162f)
+        let mut fors: Vec<(usize, usize)> = Vec::new();
         let mut k = m.end();
         // (where the header stops, whether a body `{` stopped it)
         let (stop, has_body) = loop {
@@ -1861,7 +1869,10 @@ fn impl_items(code: &str) -> Vec<ImplItem> {
                             }
                             // an HRTB `for<'a>` (or `for<>`) is no header-level `for`; `for <X as Tr>::It` is
                             // (/check-security MED-C on 50c46ee5: a qualified-path implementing type)
-                            "for" if type_end.is_none() && !hrtb_after(b, e) => for_end = Some(e),
+                            "for" if type_end.is_none() && !hrtb_after(b, e) => {
+                                fors.push((k, e));
+                                for_end = Some(e)
+                            }
                             _ => {}
                         }
                         k = e;
@@ -1877,13 +1888,29 @@ fn impl_items(code: &str) -> Vec<ImplItem> {
             continue;
         };
         let ty = code.get(fe..type_end.unwrap_or(stop)).unwrap_or_default();
+        // SEAM-01 INV-WS-40: (0.62, nv-stx7's R1 on 7fde162f) a header with more than one header-level `for`, or one after
+        // `$` or a non-ASCII byte, is ambiguous: `impl Tr for CommitId where ::std::primitive::u8: r#for` (the `r#` blanked
+        // by [`scan_code`]), `äfor`, `$for`. The word readers cannot tell an identifier `for` from the keyword (N2), so
+        // every candidate's path is kept for [`ImplItem::names`] and the type is also read as unseen, fail closed
+        let ambiguous = fors.len() > 1
+            || fors
+                .iter()
+                .any(|&(s, _)| s > 0 && (b[s - 1] == b'$' || !b[s - 1].is_ascii()));
+        let other_types: Vec<Vec<String>> = if ambiguous {
+            fors.windows(2)
+                .filter_map(|w| code.get(w[0].1..w[1].0).and_then(type_path))
+                .collect()
+        } else {
+            Vec::new()
+        };
         out.push(ImplItem {
             start: m.start(),
             for_type: type_path(ty),
             // SEAM-01 INV-WS-40: (0.62, nv-stx7's N1 on 4ccbe9a8) [`type_path`] reads a non-ASCII segment, but the
             // other word readers are ASCII-only (N2), so a non-ASCII implementing type (`impl Tr for ä::CommitId`) is
             // also read like a qualified one, unseen: `Self::generate` inside is refused, fail closed
-            qualified: qualified_type(ty) || !ty.is_ascii(),
+            qualified: qualified_type(ty) || !ty.is_ascii() || ambiguous,
+            other_types,
             // a header with no literal body (`impl Tr for Ty $body` in a macro) still names its type, with an empty span
             body: if has_body {
                 brace_span(b, stop)
@@ -8219,6 +8246,40 @@ mod tests {
         gen_clean("impl r#where for FileKeyStore { fn g(&self) -> R { Self::generate(self) } }");
         gen_clean(
             "impl<T> r#where for FileKeyStore where T: Copy { fn g(&self) -> R { Self::generate(self) } }",
+        );
+        // DENY 19 (nv-stx7's R1 on 7fde162f): a where clause whose first bound starts with `::` is no stop (the `:` rule
+        // for `r#where::X`), so a `for` word in a bound (`r#for`, `äfor`, `$for`) was taken for the header `for`
+        // and the implementing type was lost; an ambiguous header keeps every candidate's path and is read as unseen.
+        // PRESERVE: the same where clause with a plain bound, over a non-registry type
+        let where_colon = "where ::std::primitive::u8:";
+        for src in [
+            format!("impl Tr for CommitId {where_colon} r#for {body}"),
+            format!("impl Tr for CommitId {where_colon} äfor {body}"),
+            format!(
+                "macro_rules! g {{ ($for:ident) => {{ impl Tr for CommitId {where_colon} $for {body} }} }}"
+            ),
+            format!("impl Tr for CommitId {where_colon} Copy {body}"),
+        ] {
+            gen_refused(&src, inside);
+        }
+        for src in [
+            format!("impl Tr for RequestContext {where_colon} r#for {{}}"),
+            format!("impl Tr for RequestContext {where_colon} äfor {{}}"),
+        ] {
+            assert!(
+                !kernel_only_constructor_violations("nv-stx-lb", &src).is_empty(),
+                "{src}"
+            );
+        }
+        gen_clean(&format!(
+            "impl Tr for FileKeyStore {where_colon} Copy {{ fn g(&self) -> R {{ Self::generate(self) }} }}"
+        ));
+        assert!(
+            kernel_only_constructor_violations(
+                "nv-stx-lb",
+                &format!("impl Tr for Local {where_colon} Copy {{}}")
+            )
+            .is_empty()
         );
         // DENY 15 (/check-security MED-D on ac050f6f): a local alias whose right-hand side is a qualified path, inside an
         // impl's method (where the free-alias rule does not read), is an associated type's value: `Q::generate` on it is
