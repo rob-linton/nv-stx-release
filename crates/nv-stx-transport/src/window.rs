@@ -193,6 +193,9 @@ pub struct GrantLedger {
 }
 
 impl GrantLedger {
+    /// A ledger for `credits` windows of `window` bytes. Its ring of `credits` entries (8 bytes each) is allocated here,
+    /// once, so a caller that takes `credits` from a peer or from configuration caps it first (storage caps it at the
+    /// pool depth, `ConfigError::CreditsOverDepth`).
     pub fn new(window: u32, credits: u16) -> Result<Self, CreditError> {
         if window == 0 || window > MAX_WINDOW || credits == 0 {
             return Err(CreditError::BadConfig);
