@@ -1945,6 +1945,8 @@ fn generate_impl_spans(code: &str, kinds: &KindNames) -> Vec<(usize, usize)> {
 struct TypeAlias {
     /// The offset of `type`.
     start: usize,
+    /// The offset just after the alias's name (SEAM-01 0.62, plan §8): [`aliases_name`] reads from here.
+    after_name: usize,
     /// The alias's name.
     name: String,
     /// The right-hand side's path ([`type_path`]): `None` when the scan cannot read one (a tuple, a `fn(…)` type, an
@@ -1954,12 +1956,19 @@ struct TypeAlias {
     /// The right-hand side's byte span (just after the `=`, the closing `;`); an item that does not close runs to the
     /// end of the text (fail closed).
     rhs: (usize, usize),
+    /// The right-hand side as read: from just after the `=` to where the walk stopped (the closing `;`, the closer of
+    /// the enclosing macro body or bracket, or the end of the text). [`aliases_name`] reads an unreadable right-hand side
+    /// here, so an unclosed alias does not reach the code after it (SEAM-01 0.62, plan §8).
+    rhs_read: (usize, usize),
 }
 
-/// Every [`TypeAlias`] of `code`.
+/// Every [`TypeAlias`] of `code`. SEAM-01 0.62 (plan §8, U2): the name may be a macro metavariable (`type $n`) or a
+/// token-pasted name (`type [<X>]`); such an alias is read like any other, so its right-hand side is checked.
 fn type_aliases(code: &str) -> Vec<TypeAlias> {
     let b = code.as_bytes();
-    let Ok(kw) = Regex::new(r"\btype\s+([A-Za-z_][A-Za-z0-9_]*)") else {
+    let Ok(kw) =
+        Regex::new(r"\btype\s+(\$\s*[A-Za-z_][A-Za-z0-9_]*|\[<[^\]]*>\]|[A-Za-z_][A-Za-z0-9_]*)")
+    else {
         return Vec::new();
     };
     let mut out = Vec::new();
@@ -2023,20 +2032,40 @@ fn type_aliases(code: &str) -> Vec<TypeAlias> {
         };
         out.push(TypeAlias {
             start: all.start(),
+            after_name: all.end(),
             name: name.as_str().to_owned(),
             path: rhs_end.and_then(|re| code.get(rs..re)).and_then(type_path),
             rhs: (rs, rhs_end.unwrap_or(b.len())),
+            // the walk stopped at `k`: the `;`, the unmatched closer, or the end of the text
+            rhs_read: (rs, k.min(b.len())),
         });
     }
     out
 }
 
-/// Whether some alias of `code` has `name` as any segment of its right-hand side's path ([`type_aliases`]; SEAM-01
-/// 0.62): `type X = Name;`, `type X = (Name);`, `type X<T: Into<u8>> = path::Name<T>;`, `type X<'a> = &'a Name;`.
+/// Whether some alias of `code` may give `name` another name ([`type_aliases`]; SEAM-01 0.62, plan §8, nv-stx5's
+/// CHANGES REQUESTED on #644). Fail closed: an alias counts when `name` occurs as a word anywhere in its item after the
+/// alias's own name (its generics, bounds and right-hand side, to where the walk stopped), never only when the scan
+/// reads its target as a path ending in `name`. The alias's own name is not read here: a `type Storage = …;` of
+/// another type opens nothing, and a name that shadows a marker is [`shadow_declaration_sites`]'s to refuse:
+/// - a path with `name` as a segment: `type X = Name;`, `type X = (Name);`, `type X<'a> = &'a Name;`;
+/// - a right-hand side that is no path or never closes (U1): `item! { type X = path::Name }`, `item!(type X =
+///   path::Name);`, `type X = [Name; 1];`;
+/// - `name` in the header or behind a qualifier (U1): a generic default (`type X<T = Name> = T;`), an associated type's
+///   qualified value (`type O = <Option<Name> as IntoIterator>::Item;`);
+/// - a token-pasted piece (`[<…>]`, U3) anywhere in the item: the name need never appear whole, so every name counts.
+///
+/// A name a macro supplies is judged where it is written: a sealed name among a macro's arguments
+/// ([`token_paste_sites`]) or inside a `macro_rules!` body ([`macro_body_sealed_names`]) is refused on its own.
 fn aliases_name(code: &str, name: &str) -> bool {
-    type_aliases(code)
-        .iter()
-        .any(|a| a.path.as_ref().is_some_and(|p| p.iter().any(|s| s == name)))
+    let word = Regex::new(&format!(r"\b{}\b", regex::escape(name))).ok();
+    type_aliases(code).iter().any(|a| {
+        let item = code.get(a.after_name..a.rhs_read.1).unwrap_or_default();
+        item.contains("[<")
+            || a.path.as_ref().is_some_and(|p| p.iter().any(|s| s == name))
+            // fail closed: a name the regex cannot take counts as mentioned
+            || word.as_ref().is_none_or(|re| re.is_match(item))
+    })
 }
 
 /// One macro repetition `$( … ) sep? op` in scanned code (SEAM-01 0.53, MED-1).
@@ -2528,7 +2557,8 @@ fn token_paste_sites(code: &str, kinds: &KindNames) -> Vec<(usize, String)> {
             {
                 continue;
             }
-            let (rs, re) = a.rhs;
+            // the right-hand side as read: an unclosed alias stops at its closer (plan §8, /check-your-plan LOW-1)
+            let (rs, re) = a.rhs_read;
             let rhs = code.get(rs..re).unwrap_or_default();
             let pasted = rhs.match_indices('$').any(|(k, _)| not_crate(rs + k));
             if pasted || rhs.trim_start().starts_with('<') || qualified_type(rhs) {
@@ -2632,7 +2662,8 @@ pub fn token_paste_violations(pkg: &str, src: &str, layers: &Layers) -> Vec<Stri
     if pkg == KERNEL || pkg == TYPES {
         return Vec::new();
     }
-    token_paste_sites(&scan_code(src), &layers.kinds)
+    let code = scan_code(src);
+    let mut v: Vec<String> = token_paste_sites(&code, &layers.kinds)
         .into_iter()
         .map(|(_, w)| {
             format!(
@@ -2640,7 +2671,61 @@ pub fn token_paste_violations(pkg: &str, src: &str, layers: &Layers) -> Vec<Stri
                  constructor out of the scans' sight)"
             )
         })
-        .collect()
+        .collect();
+    // SEAM-01 INV-WS-40: (0.62, plan §8) a sealed type a non-owner's macro body names reaches its constructor unseen
+    v.extend(
+        macro_body_sealed_names(&code, pkg)
+            .into_iter()
+            .map(|(_, w)| format!("{pkg} {w} (SEAM-01 0.62)")),
+    );
+    v
+}
+
+/// SEAM-01 0.62 (plan §8; /check-your-plan HIGH-1 on 6403e16c): a sealed type name ([`sealed_type_names`]) inside the
+/// body of a `macro_rules!` definition of `code` (already [`scan_code`] text), with its offset. The body's tokens are
+/// emitted wherever the macro is invoked, in any position: a type macro (`macro_rules! m { () => { path::Ty } }` with
+/// `type X = m!();` or `<m!()>::ctor`), a pasted keyword (`$kw X = path::Ty;` with `k!(type)`). The scans read neither
+/// as a rename, so the name is refused where it is written, as among a macro's arguments ([`token_paste_sites`]). The
+/// owner of a `[mint.dev-only]` type ([`DEV_ONLY_CONSTRUCTORS`]) may name its own type (nv-stx-metadata's
+/// `authority.rs` does); the kernel-only types' owners, the kernel and `nv-stx-types`, are not scanned here.
+fn macro_body_sealed_names(code: &str, pkg: &str) -> Vec<(usize, String)> {
+    let own: Vec<&str> = DEV_ONLY_CONSTRUCTORS
+        .iter()
+        .filter(|(sealed, _, _)| sealed.split_once('/').map_or(*sealed, |(o, _)| o) == pkg)
+        .map(|(_, t, _)| *t)
+        .collect();
+    let names: Vec<&str> = sealed_type_names()
+        .into_iter()
+        .filter(|t| !own.contains(t))
+        .collect();
+    let mut out = Vec::new();
+    if names.is_empty() {
+        return out;
+    }
+    let (Ok(def), Ok(word)) = (
+        Regex::new(r"\bmacro_rules\s*!\s*[A-Za-z_][A-Za-z0-9_]*\s*[(\[{]"),
+        Regex::new(&format!(r"\b(?:{})\b", names.join("|"))),
+    ) else {
+        // fail closed: no reader, no pass
+        return vec![(0, "has a macro_rules! body the scan cannot read".to_owned())];
+    };
+    let b = code.as_bytes();
+    for m in def.find_iter(code) {
+        let open = m.end() - 1;
+        let close = delimited_end(b, open);
+        let body = code.get(open..close).unwrap_or_default();
+        for w in word.find_iter(body) {
+            out.push((
+                open + w.start(),
+                format!(
+                    "names `{}` inside a macro_rules! body, which can emit it as a type the scans never read (a type \
+                     macro, a pasted `type`); write the type outside the macro",
+                    w.as_str()
+                ),
+            ));
+        }
+    }
+    out
 }
 
 /// Every route to `TypedId::generate` that `code` (already [`scan_code`] text) spells with a literal `::generate`
@@ -8439,6 +8524,212 @@ mod tests {
             "type L<T: Into<u8>> = LbFixture;",
             "Lb"
         ));
+    }
+
+    /// CT-WS-65, nv-stx5's CHANGES REQUESTED on #644 at 0a82c5c0 (SEAM-01 0.62, plan §8): a rename binding the scans
+    /// cannot read is a rename, in all three scans that read aliases (the `[mint.dev-only]` scan, the kernel-only
+    /// constructor scan, the issuer-marker scan). (U1) An alias whose right-hand side does not read as a path, either
+    /// because it never closes (a macro body: `item! { type X = path::Ty }`, `item!(type X = path::Ty);`) or because it
+    /// is not a path (`[Ty; 1]`), renames every sealed name it mentions. (U2) An alias named by a macro metavariable
+    /// (`type $n`) or a token-pasted name (`type [<X>]`) is read. PRESERVE: a plain alias and a direct call keep their
+    /// findings, and an unclosed alias of another type does not reach a later mention of the sealed one.
+    #[test]
+    fn ct_ws_65_unreadable_alias_bindings_are_renames() {
+        let l = layers();
+        let shapes = |path: &str, ty: &str| {
+            [
+                format!(
+                    "macro_rules! item {{ ($($t:tt)*) => {{ $($t)*; }}; }}\nitem! {{ type X = {path} }}\n"
+                ),
+                format!("item!(type X = {path});\n"),
+                format!("type X = [{ty}; 1];\n"),
+                format!("macro_rules! m {{ ($n:ident) => {{ type $n = {path}; }}; }}\nm!(X);\n"),
+                format!("paste::paste! {{ type [<X>] = {path}; }}\n"),
+            ]
+        };
+        let dev = |pkg: &str, src: &str| {
+            dev_only_constructor_violations(pkg, "src/lib.rs", src, false, &l)
+        };
+        // DENY (U1, U2): the `[mint.dev-only]` scan, in a grantee's product code
+        for (path, ty) in [
+            ("nv_stx_metadata::MetadataScope", "MetadataScope"),
+            (
+                "nv_stx_cp_019_tikv_metadata::LbAdapterFixture",
+                "LbAdapterFixture",
+            ),
+        ] {
+            for src in shapes(path, ty) {
+                let src = format!("{src}fn f() {{ let _ = X::for_test(parts); }}\n");
+                let e = dev("nv-stx-storage", &src);
+                assert!(
+                    e.iter().any(|x| x.contains(&format!("renames {ty}"))),
+                    "{src}: {e:#?}"
+                );
+            }
+        }
+        // DENY (U1, U2): the kernel-only constructor scan
+        for src in shapes("nv_stx_types::context::RequestContext", "RequestContext") {
+            let src = format!("{src}fn f(p: P) {{ let _ = X::mint(p); }}\n");
+            let e = kernel_only_constructor_violations("nv-stx-lb", &src);
+            assert!(
+                e.iter().any(|x| x.contains("renames RequestContext")),
+                "{src}: {e:#?}"
+            );
+        }
+        // DENY (U1, U2): the issuer-marker scan
+        for src in shapes("nv_stx_kernel::ids::Lb", "Lb") {
+            let e = kernel_mint_violations("nv-stx-lb", &src, &l);
+            assert!(
+                e.iter().any(|x| x.contains("renames the issuer marker Lb")),
+                "{src}: {e:#?}"
+            );
+        }
+        // PRESERVE: a plain alias (A) and the direct call (E) keep their findings
+        let a = dev(
+            "nv-stx-storage",
+            "type X = nv_stx_metadata::MetadataScope;\nfn f() { let _ = X::for_test(p); }\n",
+        );
+        assert!(
+            a.iter().any(|x| x.contains("renames MetadataScope")),
+            "{a:#?}"
+        );
+        let e = dev(
+            "nv-stx-storage",
+            "fn f() { let _ = MetadataScope::for_test(p); }\n",
+        );
+        assert!(
+            !e.is_empty() && !e.iter().any(|x| x.contains("renames")),
+            "{e:#?}"
+        );
+        // PRESERVE: the read span of an unclosed alias stops at its closer, so an alias of another type is no rename of
+        // a sealed type the code mentions after it; nor is a tuple alias of a local type
+        for src in [
+            "item! { type X = u8 }\nfn f(c: &RequestContext) {}\n",
+            "item!(type X = u8);\nfn f(c: &RequestContext) {}\n",
+            "type X = (Local, u8);\nfn f(c: &RequestContext) {}\n",
+        ] {
+            assert!(!renames(src, "RequestContext"), "{src}");
+            assert!(
+                kernel_only_constructor_violations("nv-stx-lb", src).is_empty(),
+                "{src}"
+            );
+        }
+        assert!(
+            dev(
+                "nv-stx-storage",
+                "item! { type X = u8 }\nfn f(s: &MetadataScope) {}\n"
+            )
+            .is_empty()
+        );
+        assert!(!renames_by_use_or_type(
+            "item! { type X = u8 }\nfn f(m: Lb) {}\n",
+            "Lb"
+        ));
+        // DENY (U1, XO probe 2): a token-pasted piece (`[<Metadata Scope>]`), where the name never appears whole; the
+        // sealed name in the header (a generic default) or behind a qualifier (an associated type's value)
+        for src in [
+            "paste::paste! { type [<X>] = [<Metadata Scope>]; }\nfn f() { let _ = X::for_test(p); }\n",
+            "paste::paste! { type X = nv_stx_metadata::[<Metadata Scope>]; }\nfn f() { let _ = X::for_test(p); }\n",
+            "type X<T = nv_stx_metadata::MetadataScope> = T;\nfn f() { let _ = <X>::for_test(p); }\n",
+            "impl Tr for L { type O = <Option<nv_stx_metadata::MetadataScope> as IntoIterator>::Item; }\n\
+             fn f() { let _ = <L as Tr>::O::for_test(p); }\n",
+        ] {
+            let e = dev("nv-stx-storage", src);
+            assert!(
+                e.iter().any(|x| x.contains("renames MetadataScope")),
+                "{src}: {e:#?}"
+            );
+        }
+        // DENY: a name a macro supplies is refused where it is written: among the invocation's arguments (a pasted path
+        // segment `nv_stx_metadata::$t`, a pasted type `$t`), or inside a non-owner's macro_rules! body (a type macro, a
+        // pasted `type` keyword), for a `[mint.dev-only]` type and a kernel-only one
+        let paste = |pkg: &str, src: &str| token_paste_violations(pkg, src, &l);
+        for (pkg, src, needle) in [
+            (
+                "nv-stx-storage",
+                "macro_rules! m { ($t:ident) => { type X = nv_stx_metadata::$t; }; }\nm!(MetadataScope);\n",
+                "passes `MetadataScope` into the macro `m!`",
+            ),
+            (
+                "nv-stx-storage",
+                "macro_rules! m { ($t:ty) => { type X = $t; }; }\nm!(nv_stx_metadata::MetadataScope);\n",
+                "passes `MetadataScope` into the macro `m!`",
+            ),
+            (
+                "nv-stx-storage",
+                "macro_rules! m { () => { nv_stx_metadata::MetadataScope } }\ntype X = m!();\n\
+                 fn f() { let _ = X::for_test(p); }\n",
+                "names `MetadataScope` inside a macro_rules! body",
+            ),
+            (
+                "nv-stx-storage",
+                "macro_rules! k { ($kw:tt) => { $kw X = nv_stx_metadata::MetadataScope; } }\nk!(type);\n\
+                 fn f() { let _ = X::for_test(p); }\n",
+                "names `MetadataScope` inside a macro_rules! body",
+            ),
+            (
+                "nv-stx-lb",
+                "macro_rules! m { () => { nv_stx_types::context::RequestContext } }\ntype X = m!();\n\
+                 fn f(p: P) { let _ = X::mint(p); }\n",
+                "names `RequestContext` inside a macro_rules! body",
+            ),
+            (
+                "nv-stx-metadata",
+                "macro_rules! m { () => { nv_stx_types::context::RequestContext } }\n",
+                "names `RequestContext` inside a macro_rules! body",
+            ),
+        ] {
+            let e = paste(pkg, src);
+            assert!(e.iter().any(|x| x.contains(needle)), "{pkg}: {src}: {e:#?}");
+        }
+        // PRESERVE: the owner of a `[mint.dev-only]` type names it in its own macro bodies (nv-stx-metadata's
+        // authority.rs); a macro body naming no sealed type
+        for (pkg, src) in [
+            (
+                "nv-stx-metadata",
+                "macro_rules! m { () => { MetadataScope } }\n",
+            ),
+            (
+                "nv-stx-storage",
+                "macro_rules! m { ($t:ty) => { impl Tr for $t { fn f() {} } } }\n",
+            ),
+        ] {
+            let e = paste(pkg, src);
+            assert!(
+                !e.iter().any(|x| x.contains("macro_rules! body")),
+                "{pkg}: {src}: {e:#?}"
+            );
+        }
+        // DENY (XO probe 1): a chain is refused at its first link, the alias that names the sealed type, wherever it is
+        let chain = "type A = nv_stx_metadata::MetadataScope;\ntype B = A;\nfn f() { let _ = B::for_test(p); }\n";
+        assert!(
+            dev("nv-stx-storage", chain)
+                .iter()
+                .any(|x| x.contains("renames MetadataScope")),
+            "{chain}"
+        );
+        assert!(
+            dev(
+                "nv-stx-storage",
+                "pub type A = nv_stx_metadata::MetadataScope;\n"
+            )
+            .iter()
+            .any(|x| x.contains("renames MetadataScope"))
+        );
+        // PRESERVE: a pasted segment inside generic arguments (`TypedId<$kind>`, nv-stx-types' alias macro), and a
+        // pasted associated type (nv-stx-metadata's `type Key = $key;`) in a file that names a sealed type elsewhere:
+        // the alias itself never names it, and a word outside the alias's item is not read
+        for src in [
+            "macro_rules! a { ($name:ident, $kind:ty) => { pub type $name = TypedId<$kind>; }; }\na!(CommitId, CommitKind);\n",
+            "macro_rules! k { ($key:ty) => { impl Tr for W { type Key = $key; } } }\nk!(NsKey);\n\
+             fn g(c: &RequestContext, s: &MetadataScope) {}\n",
+        ] {
+            assert!(dev("nv-stx-storage", src).is_empty(), "{src}");
+            assert!(!renames(src, "RequestContext"), "{src}");
+        }
+        // PRESERVE (/check-your-plan LOW-2): a word, never a substring, on a right-hand side that is no path
+        assert!(!renames_by_use_or_type("type X = (LbFixture, u8);", "Lb"));
+        assert!(renames_by_use_or_type("type X = (Lb, u8);", "Lb"));
     }
 
     /// CT-WS-65, /check-security MED-2 x6p on #614 (SEAM-01 0.53, plan §17.2 T4): the `mod x;` children of a file
