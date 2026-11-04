@@ -84,12 +84,16 @@ L8  = [["nv-stx-plugin", "nv-stx-build"]]   # `pack` builds through the one pipe
                           # [dev-dependencies] of the listed packages; never a normal or build edge, a [features]
                           # entry or another feature of the owner (check-layers); `xtask dist` refuses them (INV-WS-15)
 "nv-stx-metadata/test-doubles" = ["nv-stx-cp-019-tikv-metadata"]   # MetadataScope::for_test, CP-019's real-TiKV test
-# 0.39: AuthenticatedNamespaceAuthority::for_test, the walking skeleton's tests (D36 S2b-2 B1). A sealed kernel feature
-# is exempt from [kernel-features] (INV-WS-09), because this table's rule is stricter
+# 0.39: AuthenticatedNamespaceAuthority::for_test, the walking skeleton's tests (D36 S2b-2 B1); 0.49: and
+# AuthenticatedPeer::for_test (D36 D9-0/D9-1). A sealed kernel feature is exempt from [kernel-features] (INV-WS-09),
+# because this table's rule is stricter
 "nv-stx-kernel/test-doubles"   = ["nv-stx-storage", "nv-stx-object-io"]
 # 0.42: LbAdapterFixture::for_test, the LB adapter's skeleton stand-ins (SEAM-03 §3.16 (c), OD-MD-29; D36 D12 part 2b).
 # Only nv-stx-storage's tests (the skeleton harness, D9's exec-server tests); object-io never links a provider
 "nv-stx-cp-019-tikv-metadata/test-doubles" = ["nv-stx-storage"]
+# 0.49: BedCa::new, the bed's scratch CA (SEAM-13 §3.15a), which exports leaf private keys; only nv-stx-storage's bed
+# acceptor tests. Nothing chains to it (`bed-test-pki = ["bed-files"]` points the other way)
+"nv-stx-identity/bed-test-pki" = ["nv-stx-storage"]
 
 [mint.kinds]              # SEAM-02 OD-DM-17 (c), closed 1 November 2026 (SEAM-02 0.2): call-site restriction for
                           # non-kernel minters of mint-ids, TypedId::generate only for these SEAM-02 §3.2 kind codes

@@ -124,8 +124,9 @@ impl Layers {
         sub_list_table(self.mint.get("kinds"))
     }
     /// `[mint.dev-only]` (SEAM-01 0.30): sealed feature `package/feature` → the packages whose `[dev-dependencies]`
-    /// may enable it. No normal or build edge, `[features]` entry or other owner feature may.
-    fn dev_only_grants(&self) -> BTreeMap<String, Vec<String>> {
+    /// may enable it. No normal or build edge, `[features]` entry or other owner feature may. Crate-visible since 0.49:
+    /// `xtask dist`'s release audit refuses every key of this table in an artifact graph (INV-WS-15).
+    pub(crate) fn dev_only_grants(&self) -> BTreeMap<String, Vec<String>> {
         sub_list_table(self.mint.get("dev-only"))
     }
     fn kind_codes(&self) -> BTreeMap<String, String> {
@@ -1101,22 +1102,34 @@ pub fn mint_call_violations(pkg: &str, src: &str, layers: &Layers) -> Vec<String
     v
 }
 
-/// The test-only constructor of each `[mint.dev-only]` sealed feature (SEAM-01 0.39, §3.5, INV-WS-40): the type whose
-/// `for_test` the feature exposes. The edge seal alone is not enough: once a grantee's `[dev-dependencies]` enable the
-/// feature, Cargo unifies it into every crate of a build that also compiles that grantee's tests (`cargo test
-/// --workspace`, `cargo check -p nv-stx-lb -p nv-stx-storage --tests`), so product code naming `for_test` would compile
-/// there and only fail in a lone or `dist` build (#463 review, nv-stx7, 3 November 2026). Every sealed feature needs a
-/// row here (`ct_ws_23_every_dev_only_seal_has_a_call_site_rule`).
-pub const DEV_ONLY_CONSTRUCTORS: &[(&str, &str)] = &[
-    ("nv-stx-metadata/test-doubles", "MetadataScope"),
+/// The test-only constructors of each `[mint.dev-only]` sealed feature (SEAM-01 0.39, §3.5, INV-WS-40), as (feature,
+/// type, associated function): the constructor the feature exposes. The edge seal alone is not enough: once a
+/// grantee's `[dev-dependencies]` enable the feature, Cargo unifies it into every crate of a build that also compiles
+/// that grantee's tests (`cargo test --workspace`, `cargo check -p nv-stx-lb -p nv-stx-storage --tests`), so product
+/// code naming the constructor would compile there and only fail in a lone or `dist` build (#463 review, nv-stx7,
+/// 3 November 2026). Every sealed feature needs a row here (`ct_ws_23_every_dev_only_seal_has_a_call_site_rule`), and
+/// since 0.49 a row names its constructor, so a seal whose constructor is not `for_test` (`BedCa::new`) is scanned
+/// under its own name rather than vacuously for a `for_test` that does not exist.
+pub const DEV_ONLY_CONSTRUCTORS: &[(&str, &str, &str)] = &[
+    ("nv-stx-metadata/test-doubles", "MetadataScope", "for_test"),
     (
         "nv-stx-kernel/test-doubles",
         "AuthenticatedNamespaceAuthority",
+        "for_test",
+    ),
+    // since SEAM-01 0.49: D9-0's session peer, behind the same kernel feature (D36 D9-1 plan §2.3)
+    (
+        "nv-stx-kernel/test-doubles",
+        "AuthenticatedPeer",
+        "for_test",
     ),
     (
         "nv-stx-cp-019-tikv-metadata/test-doubles",
         "LbAdapterFixture",
+        "for_test",
     ),
+    // since SEAM-01 0.49: the bed tests' scratch CA (SEAM-13 §3.15a), whose only constructor is `new`
+    ("nv-stx-identity/bed-test-pki", "BedCa", "new"),
 ];
 
 /// Whether `rel` (a path relative to its package directory) is a dev-only target: integration tests, benches and
@@ -1271,7 +1284,8 @@ pub fn test_only_src_files(files: &[(String, String)]) -> BTreeSet<String> {
         .collect()
 }
 
-/// SEAM-01 INV-WS-40 (0.39): where `pkg` may name a `[mint.dev-only]` constructor (`<Type>::for_test`). The owner may
+/// SEAM-01 INV-WS-40 (0.39): where `pkg` may name a `[mint.dev-only]` constructor (the row's `<Type>::<ctor>`, 0.49;
+/// `for_test` for every seal but `BedCa::new`). The owner may
 /// anywhere (its own definition and tests). A grantee may only in dev-only code: `tests/`, `benches/`, `examples/`, a
 /// test-only `src/` file, or an inline `#[cfg(test)]` item. Every other package may never. Renaming the type (`Type
 /// as X`, `type X = Type`) is refused outside the owner, because a renamed path escapes the scan. `rel` is the file's
@@ -1287,7 +1301,7 @@ pub fn dev_only_constructor_violations(
     let code = scan_code(src);
     let spans = cfg_test_spans(&code);
     let mut v = Vec::new();
-    for (sealed, ty) in DEV_ONLY_CONSTRUCTORS {
+    for (sealed, ty, ctor) in DEV_ONLY_CONSTRUCTORS {
         let owner = sealed.split_once('/').map_or(*sealed, |(o, _)| o);
         if pkg == owner {
             continue;
@@ -1301,10 +1315,11 @@ pub fn dev_only_constructor_violations(
             ));
         }
         // every route to the constructor: the type's path, a qualified path, an `impl … for` the type (`Self::`), and a
-        // macro metavariable (`$t::for_test`, `<$t>::for_test`), whose type the scan cannot see (#463 review F2)
-        let mut sites = sealed_ctor_sites(&code, ty, "for_test");
+        // macro metavariable (`$t::ctor`, `<$t>::ctor`), whose type the scan cannot see (#463 review F2). SEAM-01 0.49:
+        // the row's own constructor, never a hardwired `for_test`
+        let mut sites = sealed_ctor_sites(&code, ty, ctor);
         sites.extend(
-            metavar_ctor_sites(&code, "for_test")
+            metavar_ctor_sites(&code, ctor)
                 .into_iter()
                 .map(|s| (s, "a macro metavariable")),
         );
@@ -1314,7 +1329,7 @@ pub fn dev_only_constructor_violations(
                 || spans.iter().any(|&(s, e)| s <= at && at <= e);
             if !granted || !in_test {
                 v.push(format!(
-                    "{pkg} reaches {ty}::for_test ({form}) outside dev-only code ({sealed}: only the tests, \
+                    "{pkg} reaches {ty}::{ctor} ({form}) outside dev-only code ({sealed}: only the tests, \
                      benches and examples of {:?}, and #[cfg(test)] code)",
                     grants.get(*sealed).cloned().unwrap_or_default()
                 ));
@@ -1889,15 +1904,216 @@ mod tests {
 
     /// CT-WS-23 (SEAM-01 0.39): the call-site table and `[mint.dev-only]` name the same sealed features, so a new seal
     /// without a call-site rule fails here (an edge seal alone leaks through feature unification, #463 review).
+    ///
+    /// Since 0.49 each row names its constructor, and the second oracle is the owner's source: the row's constructor
+    /// must be an associated function of the row's type there (`impl Type { … fn ctor( … }`). A row naming a
+    /// constructor the type does not have (`BedCa::for_test`) would scan for nothing: a vacuous seal.
     #[test]
     fn ct_ws_23_every_dev_only_seal_has_a_call_site_rule() {
         let sealed: BTreeSet<String> = layers().dev_only_grants().into_keys().collect();
         let ruled: BTreeSet<String> = DEV_ONLY_CONSTRUCTORS
             .iter()
-            .map(|(s, _)| (*s).to_owned())
+            .map(|(s, _, _)| (*s).to_owned())
             .collect();
         assert_eq!(sealed, ruled);
         assert!(sealed.contains("nv-stx-kernel/test-doubles"));
+        assert!(sealed.contains("nv-stx-identity/bed-test-pki"));
+        // the owners' sources, read independently of the table
+        let sources: &[(&str, &str)] = &[
+            (
+                "MetadataScope",
+                include_str!("../../../crates/nv-stx-metadata/src/authority.rs"),
+            ),
+            (
+                "AuthenticatedNamespaceAuthority",
+                include_str!("../../../crates/nv-stx-kernel/src/authority.rs"),
+            ),
+            (
+                "AuthenticatedPeer",
+                include_str!("../../../crates/nv-stx-kernel/src/authority.rs"),
+            ),
+            (
+                "LbAdapterFixture",
+                include_str!("../../../providers/cp-019-tikv-metadata/src/test_doubles.rs"),
+            ),
+            (
+                "BedCa",
+                include_str!("../../../crates/nv-stx-identity/src/cert/bed_pki.rs"),
+            ),
+        ];
+        // the inherent impl block of `ty` (from `impl Ty {` to the first column-0 `}`)
+        let inherent = |src: &'static str, ty: &str| -> Option<&'static str> {
+            let start = src.find(&format!("\nimpl {ty} {{\n"))?;
+            let body = &src[start..];
+            Some(&body[..body.find("\n}\n").unwrap_or(body.len())])
+        };
+        let has_ctor = |ty: &str, ctor: &str| {
+            sources
+                .iter()
+                .filter(|(t, _)| *t == ty)
+                .filter_map(|(_, src)| inherent(src, ty))
+                .any(|block| block.contains(&format!("fn {ctor}(")))
+        };
+        for (sealed, ty, ctor) in DEV_ONLY_CONSTRUCTORS {
+            assert!(has_ctor(ty, ctor), "{sealed}: {ty} has no fn {ctor}");
+        }
+        // DENY (falsification of the oracle): the vacuous row this table once risked is caught
+        assert!(!has_ctor("BedCa", "for_test"));
+        assert!(!has_ctor("AuthenticatedPeer", "new"));
+    }
+
+    /// CT-WS-23 (SEAM-01 0.49, D36 D9-1 plan §2.3): `AuthenticatedPeer::for_test` (D9-0) sits behind the sealed
+    /// `nv-stx-kernel/test-doubles` and now has its own call-site row. PRESERVE: the kernel, storage's `tests/` and a
+    /// storage `#[cfg(test)]` item (D9-1's `exec/tests.rs` is one). DENY: storage product code, nv-stx-lb's tests (not a
+    /// grantee), object-io product code (a grantee), and a rename.
+    #[test]
+    fn ct_ws_23_kernel_peer_for_test_is_sealed() {
+        const PEER: &str = "let p = AuthenticatedPeer::for_test(lb, namespaces);\n";
+        let l = layers();
+        let check = |pkg: &str, rel: &str, src: &str| {
+            dev_only_constructor_violations(pkg, rel, src, false, &l)
+        };
+        let in_cfg_test = format!("#[cfg(test)]\nmod tests {{\n    fn t() {{ {PEER} }}\n}}\n");
+        for (pkg, rel, src) in [
+            ("nv-stx-kernel", "src/authority.rs", PEER.to_owned()),
+            ("nv-stx-storage", "tests/exec.rs", PEER.to_owned()),
+            ("nv-stx-storage", "src/exec.rs", in_cfg_test),
+            ("nv-stx-object-io", "tests/engine.rs", PEER.to_owned()),
+        ] {
+            let v = check(pkg, rel, &src);
+            assert!(v.is_empty(), "{pkg} {rel}: {v:?}");
+        }
+        for (pkg, rel, src) in [
+            ("nv-stx-storage", "src/exec.rs", PEER),
+            (
+                "nv-stx-storage",
+                "src/acceptor.rs",
+                "let f = AuthenticatedPeer::for_test;",
+            ),
+            ("nv-stx-lb", "tests/gateway.rs", PEER),
+            ("nv-stx-object-io", "src/engine.rs", PEER),
+            (
+                "nv-stx-storage",
+                "tests/alias.rs",
+                "use nv_stx_kernel::authority::AuthenticatedPeer as P;\n",
+            ),
+        ] {
+            let v = check(pkg, rel, src);
+            assert!(
+                v.iter().any(|e| e.contains("AuthenticatedPeer")),
+                "{pkg} {rel}: {v:?}"
+            );
+        }
+    }
+
+    /// CT-WS-23 (SEAM-01 0.49, D36 D9-1 plan §2.3; #576's follow-up): `nv-stx-identity/bed-test-pki` (`BedCa::new`, the
+    /// bed tests' scratch CA, SEAM-13 §3.15a) is sealed to nv-stx-storage's `[dev-dependencies]`, and its constructor,
+    /// which is `new`, not `for_test`, stays in nv-stx-identity and storage's test code.
+    #[test]
+    fn ct_ws_23_bed_test_pki_is_sealed_to_storage() {
+        const SEALED: &str = "nv-stx-identity/bed-test-pki";
+        const CA: &str = "let ca = BedCa::new(\"bed-ca\", s - 3600, s + 86_400).expect(\"CA\");\n";
+        let l = layers();
+        assert_eq!(
+            l.dev_only_grants().get(SEALED),
+            Some(&vec!["nv-stx-storage".to_owned()])
+        );
+        let identity = || {
+            let mut p = test_pkg("nv-stx-identity", json!({}), &["nv-stx-types"]);
+            p.features.insert("bed-files".into(), vec![]);
+            p.features
+                .insert("bed-test-pki".into(), vec!["bed-files".into()]);
+            p
+        };
+        let with_dev = |pkg: &str, normal: &str, dev: &str| {
+            let mut p = test_pkg(pkg, json!({}), &[normal]);
+            let mut d = test_pkg(pkg, json!({}), &[dev]).deps;
+            d[0].kind = DepKind::Dev;
+            p.deps.extend(d);
+            p
+        };
+        // PRESERVE: storage's dev edge (bed-files and bed-test-pki) beside its normal edge, and storage's product
+        // feature `bed-file-identity`, which names only bed-files
+        let mut storage = with_dev(
+            "nv-stx-storage",
+            "nv-stx-identity",
+            "nv-stx-identity/bed-files,bed-test-pki",
+        );
+        storage.features.insert(
+            "bed-file-identity".into(),
+            vec!["nv-stx-identity/bed-files".into()],
+        );
+        let f = check_dev_only_features(&ws(vec![identity(), storage]), &l);
+        assert!(f.ok(), "{f:?}");
+        // DENY: storage's normal edge, nv-stx-lb's dev edge, and a [features] entry naming it
+        let mut normal = test_pkg("nv-stx-storage", json!({}), &[]);
+        normal.deps = test_pkg(
+            "nv-stx-storage",
+            json!({}),
+            &["nv-stx-identity/bed-files,bed-test-pki"],
+        )
+        .deps;
+        let mut feature_entry = test_pkg("nv-stx-storage", json!({}), &["nv-stx-identity"]);
+        feature_entry
+            .features
+            .insert("bed-file-identity".into(), vec![SEALED.into()]);
+        for (name, p) in [
+            ("storage normal edge", normal),
+            (
+                "lb dev edge",
+                with_dev("nv-stx-lb", "nv-stx-identity", SEALED),
+            ),
+            ("storage [features] entry", feature_entry),
+        ] {
+            let bad = ws(vec![identity(), p]);
+            assert!(check_dev_only_features(&bad, &l).has("INV-WS-40"), "{name}");
+        }
+        // call sites. PRESERVE: the owner's source, storage's bed support file, and a mention in a comment
+        let check = |pkg: &str, rel: &str, src: &str| {
+            dev_only_constructor_violations(pkg, rel, src, false, &l)
+        };
+        for (pkg, rel, src) in [
+            ("nv-stx-identity", "src/cert/bed_pki.rs", CA),
+            ("nv-stx-storage", "tests/support/bed.rs", CA),
+            ("nv-stx-storage", "tests/storage_acceptor.rs", CA),
+            (
+                "nv-stx-storage",
+                "src/main.rs",
+                "// tests build a BedCa::new scratch CA\n",
+            ),
+        ] {
+            let v = check(pkg, rel, src);
+            assert!(v.is_empty(), "{pkg} {rel}: {v:?}");
+        }
+        // DENY: storage product code, a qualified path, an impl for the type, product code after a #[cfg(test)] item
+        // ends, and nv-stx-lb's tests (not a grantee)
+        let after_item = format!("#[cfg(test)]\nfn helper() {{}}\nfn product() {{ {CA} }}\n");
+        for (pkg, rel, src) in [
+            ("nv-stx-storage", "src/main.rs", CA.to_owned()),
+            (
+                "nv-stx-storage",
+                "src/acceptor.rs",
+                "let ca = <BedCa>::new(n, a, b);\n".to_owned(),
+            ),
+            (
+                "nv-stx-storage",
+                "src/acceptor.rs",
+                "trait Make { fn make(); }\nimpl Make for BedCa { fn make() { let _ = Self::new; } }\n"
+                    .to_owned(),
+            ),
+            ("nv-stx-storage", "src/serve.rs", after_item),
+            ("nv-stx-lb", "tests/support/bed.rs", CA.to_owned()),
+        ] {
+            let v = check(pkg, rel, &src);
+            assert!(v.iter().any(|e| e.contains("BedCa")), "{pkg} {rel}: {v:?}");
+        }
+        // DENY: the finding names the row's constructor, never a hardwired `for_test`
+        let v = check("nv-stx-storage", "src/main.rs", CA);
+        assert!(
+            v.iter()
+                .any(|e| e.contains("BedCa::new") && !e.contains("for_test")),
+            "{v:?}"
+        );
     }
 
     /// CT-WS-23 (SEAM-01 0.42, D36 D12 part 2b): `nv-stx-cp-019-tikv-metadata/test-doubles` (`LbAdapterFixture::for_test`,
