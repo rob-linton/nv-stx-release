@@ -345,6 +345,23 @@ fn ct_dep_31_the_schema_patterns_follow_the_rule_table() {
     }
 }
 
+#[test]
+fn ct_dep_31_r8_blank_is_unicode_white_space() {
+    // R8's "empty" is `str::trim` (Unicode White_Space); recovery_profile.py's `_blank` mirrors it, and its
+    // test_forbidden_blank_is_rusts_white_space asserts the same boundary on the Python side
+    for blank in ["\u{2003}\t", "\u{3000}", "\u{85}"] {
+        assert_eq!(
+            refused(&with("/forbidden/0", Some(json!(blank)))),
+            ProfileError::Forbidden,
+            "{blank:?}"
+        );
+    }
+    for sep in ['\u{1c}', '\u{1d}', '\u{1e}', '\u{1f}'] {
+        SupervisionProfile::parse(&with("/forbidden/0", Some(json!(sep.to_string()))))
+            .unwrap_or_else(|e| panic!("{sep:?}: {e}"));
+    }
+}
+
 /// The shipped profile with one change at `path` (a JSON pointer); `None` removes the member.
 fn with(path: &str, value: Option<Value>) -> String {
     let mut v = shipped();
