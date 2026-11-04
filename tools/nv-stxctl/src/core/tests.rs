@@ -224,8 +224,8 @@ impl Systemd for Fake {
         out
     }
 
-    fn pause(&mut self, _d: std::time::Duration) {
-        self.calls.push("pause".to_owned());
+    fn pause(&mut self, d: std::time::Duration) {
+        self.calls.push(format!("pause {}ms", d.as_millis()));
         if !self.settle.is_empty() {
             let next = self.settle.remove(0);
             self.active.insert(A.to_owned(), next);
@@ -436,7 +436,7 @@ fn repair_from(pauses: usize) -> Vec<String> {
         QUERY[1],
     ]);
     for _ in 0..pauses {
-        s.extend(seq(&["pause", QUERY[0], QUERY[1]]));
+        s.extend(seq(&["pause 1000ms", QUERY[0], QUERY[1]]));
     }
     s.extend(seq(&[
         "start nv-stx-helper.path nv-stx-updater.path",
@@ -599,9 +599,33 @@ fn ct_dep_81_enable_while_activating_that_never_settles_is_12() {
     fake.set_enabled(A, "enabled").set_active(A, "activating");
     let (code, _, err) = fx.run(Verb::Enable, &mut fake);
     assert_eq!(code, 12, "{err}");
-    let pauses = fake.calls.iter().filter(|c| *c == "pause").count();
+    let pauses = fake.calls.iter().filter(|c| *c == "pause 1000ms").count();
     assert_eq!(pauses, SETTLE_STEPS as usize, "{err}");
     assert!(!fake.calls.contains(&"prepare".to_owned()));
+}
+
+#[test]
+fn ct_dep_81_the_settle_wait_outlasts_one_start_attempt_of_the_agent_unit() {
+    // One start attempt is TimeoutStartSec plus RestartSec of the shipped unit; the wait must be longer, or an agent
+    // in a slow first start would be reported unknown (12) after no real wait.
+    let unit = String::from_utf8(shipped("packaging/core/systemd/nv-stx-agent.service")).unwrap();
+    let secs = |key: &str| -> u64 {
+        let line = unit
+            .lines()
+            .find_map(|l| l.strip_prefix(key))
+            .unwrap_or_else(|| panic!("harness: {key} not in the shipped agent unit (NO DATA)"));
+        line.trim().trim_end_matches('s').parse().unwrap()
+    };
+    let attempt = secs("TimeoutStartSec=") + secs("RestartSec=");
+    assert!(
+        SETTLE_STEP * SETTLE_STEPS > std::time::Duration::from_secs(attempt),
+        "settle wait {:?} x {SETTLE_STEPS} must exceed one start attempt ({attempt} s)",
+        SETTLE_STEP
+    );
+    assert!(
+        SETTLE_STEP >= std::time::Duration::from_millis(500),
+        "a step is a real wait"
+    );
 }
 
 #[test]
