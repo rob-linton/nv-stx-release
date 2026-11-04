@@ -1,0 +1,1238 @@
+//! CT-S3-49 (SEAM-07 §3.9 "Protocol adapter", 0.6): the `S3ProtocolAdapter` trait as CP-021 implements it. Every
+//! refusal is paired with the legitimate request it differs from (DENY ⇄ PRESERVE on one fixture).
+//!
+//! Oracles, none of them the code under test:
+//! - the AWS S3 chunked-upload example (`common::s3_chunked_example`, its published chunk signatures) and nv-stx4's
+//!   independent client signer (`nv_stx_scenarios::sigv4`, #347);
+//! - RFC 9110's `tchar` and field-value sets, written here as literals;
+//! - SEAM-07 §3.23 codes and statuses, reached through SEAM-20's `map::s3` (C2a) and the registry templates.
+#![allow(
+    clippy::unwrap_used,
+    clippy::expect_used,
+    clippy::panic,
+    clippy::indexing_slicing,
+    clippy::arithmetic_side_effects
+)]
+
+mod common;
+
+use std::num::NonZeroU64;
+use std::sync::atomic::{AtomicUsize, Ordering};
+
+use common::{EXAMPLE_SECRET, EXAMPLE_TIME_MS, Owned, k_signing, now, s3_chunked_example, sha256};
+use nv_stx_cp_021_s3::adapter::{Cp021Adapter, render_user_metadata};
+use nv_stx_errors::map::s3::{S3Resource, to_s3_entry};
+use nv_stx_errors::registry::{CodeStatus, entries, lookup};
+use nv_stx_errors::{Effect, ErrorCode, NvStxError, ReconcileRef, adm, auz, dep, err, md, net, s3};
+use nv_stx_s3::adapter::{
+    BodyValidator, ConnectionContext, EndpointStateView, ErrorTarget, ParsedRequest,
+    ProtocolAdapter, S3Error, S3ProtocolAdapter, S3Response,
+};
+use nv_stx_s3::op::{
+    Addressing, AuthForm, BodyPlan, OperationArgs, PayloadMode, S3OperationId, SourceAddr,
+    TransportFacts, VerifiedRequestEvidence,
+};
+use nv_stx_s3::sigv4::{
+    AccessKeyId, EndpointBindingRef, SigV4Date, SigningKeyError, SigningKeyGrant,
+    SigningKeyProvider, SigningRegion,
+};
+use nv_stx_scenarios::sigv4::{
+    Credentials, Payload, Request, Signed, SigningParams, UriMode, sign,
+};
+use nv_stx_types::context::EndpointBinding;
+use nv_stx_types::generation::{CredentialGeneration, EndpointGeneration};
+use nv_stx_types::id::{CredentialId, EndpointId, NamespaceId, PrincipalId, RequestId, TenantId};
+use nv_stx_types::{ArtifactDigest, CredentialRef, NamespaceScope, PublicVersionSelector};
+use zeroize::Zeroizing;
+
+const AKID: &str = "AKIAIOSFODNN7EXAMPLE";
+const DATE: &str = "20130524T000000Z";
+const MIN: i64 = 60_000;
+
+// ---------------------------------------------------------------- fixtures
+
+fn id16(last: u8) -> [u8; 16] {
+    let mut b = [0u8; 16];
+    b[15] = last;
+    b
+}
+
+fn endpoint_ref() -> EndpointBindingRef {
+    EndpointBindingRef {
+        binding: EndpointBinding {
+            endpoint: EndpointId::from_bytes(id16(3)).unwrap(),
+            generation: EndpointGeneration::new(1).unwrap(),
+        },
+        scope: NamespaceScope {
+            tenant: TenantId::from_bytes(id16(1)).unwrap(),
+            namespace: NamespaceId::from_bytes(id16(2)).unwrap(),
+        },
+    }
+}
+
+fn request_id() -> RequestId {
+    RequestId::from_bytes(id16(9)).unwrap()
+}
+
+fn credential(generation: u64) -> CredentialRef {
+    CredentialRef {
+        id: CredentialId::from_bytes(id16(4)).unwrap(),
+        generation: CredentialGeneration::new(generation).unwrap(),
+    }
+}
+
+fn principal() -> PrincipalId {
+    PrincipalId::from_bytes(id16(5)).unwrap()
+}
+
+fn adapter() -> Cp021Adapter {
+    Cp021Adapter::new(ArtifactDigest([7u8; 32]), NonZeroU64::new(3).unwrap())
+}
+
+/// A `SigningKeyProvider` that derives kSigning independently (`common::k_signing`) and counts its calls.
+struct Keys {
+    calls: AtomicUsize,
+    generation: u64,
+}
+
+impl Keys {
+    fn new() -> Self {
+        Self::at(1)
+    }
+    fn at(generation: u64) -> Self {
+        Self {
+            calls: AtomicUsize::new(0),
+            generation,
+        }
+    }
+    fn calls(&self) -> usize {
+        self.calls.load(Ordering::SeqCst)
+    }
+}
+
+impl SigningKeyProvider for Keys {
+    fn signing_key(
+        &self,
+        endpoint: &EndpointBindingRef,
+        _akid: &AccessKeyId,
+        date: SigV4Date,
+        region: &SigningRegion,
+    ) -> Result<SigningKeyGrant, SigningKeyError> {
+        self.calls.fetch_add(1, Ordering::SeqCst);
+        let date = std::str::from_utf8(date.as_bytes()).unwrap();
+        Ok(SigningKeyGrant {
+            k_signing: Zeroizing::new(k_signing(EXAMPLE_SECRET, date, region.as_str(), "s3")),
+            credential: credential(self.generation),
+            principal: principal(),
+            namespace_id: endpoint.scope.namespace,
+            restriction: None,
+            not_after_ms: u64::MAX,
+        })
+    }
+}
+
+/// The connection facts the lb supplies.
+struct Conn {
+    sni: Vec<u8>,
+    alias: Vec<u8>,
+    region: SigningRegion,
+    state: EndpointStateView,
+}
+
+impl Conn {
+    fn new(sni: &str, alias: &str) -> Self {
+        Self {
+            sni: sni.as_bytes().to_vec(),
+            alias: alias.as_bytes().to_vec(),
+            region: SigningRegion::new(b"us-east-1").unwrap(),
+            state: EndpointStateView::Active,
+        }
+    }
+    fn example() -> Self {
+        Self::new("s3.amazonaws.com", "s3.amazonaws.com")
+    }
+    fn ctx(&self) -> ConnectionContext<'_> {
+        ConnectionContext {
+            sni_host: &self.sni,
+            endpoint_alias: &self.alias,
+            endpoint: endpoint_ref(),
+            signing_region: &self.region,
+            state: self.state,
+            transport: TransportFacts { resumed: false },
+            source: SourceAddr::V4([192, 0, 2, 1], 50_000),
+            request_id: request_id(),
+        }
+    }
+}
+
+/// The request head as it goes on the wire, ending with the empty line.
+fn wire(req: &Owned) -> Vec<u8> {
+    let mut b = Vec::new();
+    b.extend_from_slice(&req.method);
+    b.push(b' ');
+    b.extend_from_slice(&req.path);
+    if !req.query.is_empty() {
+        b.push(b'?');
+        b.extend_from_slice(&req.query);
+    }
+    b.extend_from_slice(b" HTTP/1.1\r\n");
+    for (n, v) in &req.headers {
+        b.extend_from_slice(n);
+        b.extend_from_slice(b": ");
+        b.extend_from_slice(v);
+        b.extend_from_slice(b"\r\n");
+    }
+    b.extend_from_slice(b"\r\n");
+    b
+}
+
+/// Sign with #347 (the independent client signer) and return the request as sent, plus the signing result.
+#[allow(clippy::too_many_arguments)]
+fn signed_with(
+    method: &'static str,
+    host: &str,
+    path: &str,
+    query: &str,
+    extra: &[(&str, &str)],
+    payload: Payload,
+    service: &str,
+    region: &str,
+) -> (Owned, Signed) {
+    let mut headers: Vec<(String, String)> = vec![("host".into(), host.into())];
+    headers.extend(
+        extra
+            .iter()
+            .map(|(n, v)| ((*n).to_owned(), (*v).to_owned())),
+    );
+    let req = Request {
+        method,
+        path,
+        query,
+        headers: &headers,
+        payload,
+    };
+    let params = SigningParams {
+        region,
+        service,
+        amz_date: DATE,
+        uri_mode: UriMode::S3,
+        content_sha256_header: true,
+        omit_session_token: false,
+    };
+    let s = sign(&req, &params, &Credentials::new(AKID, EXAMPLE_SECRET)).unwrap();
+    let wire_path = s.canonical_request.split('\n').nth(1).unwrap().to_owned();
+    let mut all: Vec<(Vec<u8>, Vec<u8>)> = headers
+        .iter()
+        .map(|(n, v)| (n.as_bytes().to_vec(), v.as_bytes().to_vec()))
+        .collect();
+    all.extend(
+        s.added_headers
+            .iter()
+            .map(|(n, v)| (n.as_bytes().to_vec(), v.as_bytes().to_vec())),
+    );
+    all.push((
+        b"Authorization".to_vec(),
+        s.authorization_header.clone().into_bytes(),
+    ));
+    let owned = Owned {
+        method: method.as_bytes().to_vec(),
+        path: wire_path.into_bytes(),
+        query: query.as_bytes().to_vec(),
+        headers: all,
+    };
+    (owned, s)
+}
+
+fn signed(method: &'static str, host: &str, path: &str, extra: &[(&str, &str)]) -> Owned {
+    signed_with(
+        method,
+        host,
+        path,
+        "",
+        extra,
+        Payload::Unsigned,
+        "s3",
+        "us-east-1",
+    )
+    .0
+}
+
+/// A head with a well-formed `Authorization` whose signature is not checked: for the steps `parse_head` runs before
+/// any lookup.
+fn unverified(method: &str, host: &str, path: &str, query: &str, extra: &[(&str, &str)]) -> Owned {
+    let mut headers: Vec<(Vec<u8>, Vec<u8>)> = vec![
+        (b"Host".to_vec(), host.as_bytes().to_vec()),
+        (b"x-amz-date".to_vec(), DATE.as_bytes().to_vec()),
+        (
+            b"x-amz-content-sha256".to_vec(),
+            b"UNSIGNED-PAYLOAD".to_vec(),
+        ),
+        (
+            b"Authorization".to_vec(),
+            format!(
+                "AWS4-HMAC-SHA256 Credential={AKID}/20130524/us-east-1/s3/aws4_request, \
+                 SignedHeaders=host;x-amz-content-sha256;x-amz-date, Signature={}",
+                "0".repeat(64)
+            )
+            .into_bytes(),
+        ),
+    ];
+    headers.extend(
+        extra
+            .iter()
+            .map(|(n, v)| (n.as_bytes().to_vec(), v.as_bytes().to_vec())),
+    );
+    Owned {
+        method: method.as_bytes().to_vec(),
+        path: path.as_bytes().to_vec(),
+        query: query.as_bytes().to_vec(),
+        headers,
+    }
+}
+
+fn parse<'a>(conn: &Conn, head: &'a [u8]) -> Result<ParsedRequest<'a>, S3Error> {
+    adapter().parse_head(&conn.ctx(), head)
+}
+
+/// The registered code name an error carries.
+fn code(e: &S3Error) -> &'static str {
+    e.code_name()
+}
+
+/// Render `e` for a GET of an object and return (status, `<Code>`).
+fn rendered(e: &S3Error) -> (u16, String) {
+    let r = adapter().render_error(
+        e,
+        ErrorTarget {
+            head_only: false,
+            op: Some(S3OperationId::GetObject),
+            version_selected: false,
+        },
+        &request_id(),
+    );
+    (r.status, element(&r, "Code"))
+}
+
+fn body_text(r: &S3Response) -> String {
+    String::from_utf8(r.body.clone()).unwrap()
+}
+
+/// The text of `<name>…</name>` in the body; empty for `<name/>`.
+fn element(r: &S3Response, name: &str) -> String {
+    let b = body_text(r);
+    if b.contains(&format!("<{name}/>")) {
+        return String::new();
+    }
+    let open = format!("<{name}>");
+    let start = b.find(&open).map(|i| i + open.len()).unwrap();
+    let end = b[start..].find(&format!("</{name}>")).unwrap() + start;
+    b[start..end].to_owned()
+}
+
+/// The registry's own effect rules: an unknown default effect needs a `ReconcileRef` (INV-ERR-13).
+fn raise(code: ErrorCode) -> NvStxError {
+    let b = NvStxError::builder(code);
+    if lookup(code).unwrap().effect() == Effect::Unknown {
+        b.reconcile(ReconcileRef::Commit { commit_id: 1 }).build()
+    } else {
+        b.build()
+    }
+}
+
+/// XML text escaping by the XML 1.0 predefined entities, written here independently of the renderer.
+fn xml_escape(s: &str) -> String {
+    s.replace('&', "&amp;")
+        .replace('<', "&lt;")
+        .replace('>', "&gt;")
+        .replace('"', "&quot;")
+        .replace('\'', "&apos;")
+}
+
+/// An evidence value for `normalize` and `body_validator` tests whose subject is not `verify`.
+fn evidence(payload: PayloadMode) -> VerifiedRequestEvidence {
+    let ep = endpoint_ref();
+    VerifiedRequestEvidence {
+        adapter_digest: ArtifactDigest([7u8; 32]),
+        adapter_instance_generation: NonZeroU64::new(3).unwrap(),
+        endpoint: ep.binding.endpoint,
+        endpoint_generation: ep.binding.generation,
+        tenant: ep.scope.tenant,
+        namespace: ep.scope.namespace,
+        credential: credential(1).id,
+        credential_generation: credential(1).generation,
+        principal: principal(),
+        auth_form: AuthForm::Header,
+        payload,
+        signed_headers: vec!["host".into()],
+        request_time_ms: EXAMPLE_TIME_MS as u64,
+        sni_host: "s3.amazonaws.com".into(),
+        authority: "s3.amazonaws.com".into(),
+        addressing: Addressing::Path,
+        transport: TransportFacts { resumed: false },
+        source: SourceAddr::V4([192, 0, 2, 1], 50_000),
+    }
+}
+
+const STREAMING: PayloadMode = PayloadMode::Streaming {
+    chunk_signed: true,
+    trailer: false,
+};
+
+/// The S3 chunked example's published chunks: (data length, chunk signature).
+const EXAMPLE_CHUNKS: [(usize, &str); 3] = [
+    (
+        65_536,
+        "ad80c730a21e5b8d04586a2213dd63b9a0e99e0e2307b0ade35a65485a288648",
+    ),
+    (
+        1_024,
+        "0055627c9e194cb4542bae2aa5492e3c1575bbb81b612b7d234b86a503ef5497",
+    ),
+    (
+        0,
+        "b6c6ea8a5354eaf15b3cb7646744f4275b71ea724fed81ceb9323e279d449df9",
+    ),
+];
+
+/// The example's aws-chunked body (66,824 wire bytes, 66,560 decoded `a`s).
+fn example_body() -> Vec<u8> {
+    let mut body = Vec::new();
+    for (len, sig) in EXAMPLE_CHUNKS {
+        body.extend_from_slice(format!("{len:x};chunk-signature={sig}\r\n").as_bytes());
+        body.extend(std::iter::repeat_n(b'a', len));
+        body.extend_from_slice(b"\r\n");
+    }
+    body
+}
+
+/// The example head with one header replaced.
+fn example_with(name: &str, value: &str) -> Owned {
+    let mut req = s3_chunked_example();
+    req.set(name, value);
+    req
+}
+
+/// What a body run produced.
+#[derive(Debug)]
+struct Drained {
+    consumed: usize,
+    decoded: Vec<u8>,
+}
+
+/// Feed `wire` through the validator in reads of `piece` bytes into slots of `slot` bytes, the way the lb will.
+fn drain(
+    v: &mut Box<dyn BodyValidator>,
+    wire: &[u8],
+    piece: usize,
+    slot: usize,
+) -> Result<Drained, S3Error> {
+    let mut consumed = 0;
+    let mut decoded = Vec::new();
+    let mut out = vec![0u8; slot];
+    for read in wire.chunks(piece) {
+        let mut rest = read;
+        loop {
+            let fed = v.feed(rest, &mut out)?;
+            decoded.extend_from_slice(&out[..fed.produced]);
+            consumed += fed.consumed;
+            rest = &rest[fed.consumed..];
+            if fed.consumed == 0 && fed.produced == 0 {
+                break;
+            }
+            if rest.is_empty() {
+                break;
+            }
+        }
+    }
+    Ok(Drained { consumed, decoded })
+}
+
+/// The example's verified evidence and its parsed head, through the trait.
+fn example_validator(req: &Owned, keys: &Keys) -> Result<Box<dyn BodyValidator>, S3Error> {
+    let head = wire(req);
+    let conn = Conn::example();
+    let parsed = parse(&conn, &head)?;
+    adapter().body_validator(&parsed, &evidence(STREAMING), keys)
+}
+
+// ---------------------------------------------------------------- the example through the trait
+
+/// PRESERVE: the AWS chunked example, and a header-signed request at the same time, verify through
+/// `parse_head` → `precheck_time` → `verify` into evidence carrying the example's fields; one grant lookup each.
+/// DENY: the same example with one signature hex digit flipped is `403 SignatureDoesNotMatch`.
+#[test]
+fn ct_s3_49_the_chunked_example_verifies_and_a_flipped_signature_does_not() {
+    let a = adapter();
+    let conn = Conn::example();
+    let t = now(EXAMPLE_TIME_MS, EXAMPLE_TIME_MS);
+    let keys = Keys::new();
+    let head = wire(&s3_chunked_example());
+    let parsed = a.parse_head(&conn.ctx(), &head).unwrap();
+    assert_eq!(parsed.op(), S3OperationId::PutObject);
+    assert_eq!(parsed.bucket(), Some(&b"examplebucket"[..]));
+    assert_eq!(parsed.key(), Some(&b"chunkObject.txt"[..]));
+    assert_eq!(parsed.addressing(), Addressing::Path);
+    assert_eq!(parsed.head_len(), head.len());
+    a.precheck_time(&parsed, &t).unwrap();
+    assert_eq!(keys.calls(), 0, "parse_head and precheck_time look nothing up");
+    let ev = a.verify(&parsed, &conn.ctx(), &keys, &t).unwrap();
+    assert_eq!(keys.calls(), 1);
+    let ep = endpoint_ref();
+    assert_eq!(ev.adapter_digest, ArtifactDigest([7u8; 32]));
+    assert_eq!(ev.adapter_instance_generation.get(), 3);
+    assert_eq!(
+        (ev.endpoint, ev.endpoint_generation),
+        (ep.binding.endpoint, ep.binding.generation)
+    );
+    assert_eq!((ev.tenant, ev.namespace), (ep.scope.tenant, ep.scope.namespace));
+    assert_eq!(
+        (ev.credential, ev.credential_generation, ev.principal),
+        (credential(1).id, credential(1).generation, principal())
+    );
+    assert_eq!(ev.auth_form, AuthForm::Header);
+    assert_eq!(ev.payload, STREAMING);
+    assert_eq!(
+        ev.signed_headers,
+        [
+            "content-encoding",
+            "content-length",
+            "host",
+            "x-amz-content-sha256",
+            "x-amz-date",
+            "x-amz-decoded-content-length",
+            "x-amz-storage-class"
+        ]
+    );
+    assert_eq!(ev.request_time_ms, EXAMPLE_TIME_MS as u64);
+    assert_eq!(ev.sni_host, "s3.amazonaws.com");
+    assert_eq!(ev.authority, "s3.amazonaws.com");
+    assert_eq!(ev.addressing, Addressing::Path);
+    assert_eq!(ev.source, SourceAddr::V4([192, 0, 2, 1], 50_000));
+    // the header-signed variant at the example's time
+    let plain = wire(&signed("PUT", "s3.amazonaws.com", "/bucket/key", &[("content-length", "0")]));
+    let p = a.parse_head(&conn.ctx(), &plain).unwrap();
+    let ev = a.verify(&p, &conn.ctx(), &keys, &t).unwrap();
+    assert_eq!(ev.payload, PayloadMode::Unsigned);
+    // DENY: one signature digit flipped
+    let mut bad = s3_chunked_example();
+    let auth = String::from_utf8(bad.get("Authorization").unwrap().to_vec()).unwrap();
+    let flipped = auth.replacen("Signature=4f23", "Signature=5f23", 1);
+    assert_ne!(auth, flipped);
+    bad.set("Authorization", &flipped);
+    let head = wire(&bad);
+    let p = a.parse_head(&conn.ctx(), &head).unwrap();
+    let e = a.verify(&p, &conn.ctx(), &keys, &t).unwrap_err();
+    assert_eq!(code(&e), "S3_SIGNATURE_MISMATCH");
+    assert_eq!(rendered(&e), (403, "SignatureDoesNotMatch".into()));
+}
+
+// ---------------------------------------------------------------- parse_head order (D4)
+
+/// DENY: Host ≠ SNI is `421`, before anything else is read. PRESERVE: equal hosts parse.
+#[test]
+fn ct_s3_49_host_must_equal_sni() {
+    let conn = Conn::new("ep.example", "ep.example");
+    let other = wire(&unverified("GET", "other.example", "/b1/k", "", &[]));
+    let e = parse(&conn, &other).unwrap_err();
+    assert_eq!(code(&e), "NET_MISDIRECTED");
+    assert_eq!(rendered(&e), (421, "MisdirectedRequest".into()));
+    // a port on Host does not count, case does not count
+    let ok = wire(&unverified("GET", "EP.example:443", "/b1/k", "", &[]));
+    assert_eq!(parse(&conn, &ok).unwrap().op(), S3OperationId::GetObject);
+}
+
+/// Pins the interim of SEAM-07 §3.5 step 4 (owner ruling Q-f, 5 November 2026): virtual-hosted addressing is answered
+/// `501 S3_OPERATION_UNSUPPORTED` until P5-3d-2 serves it, and is never classified from the path. DENY:
+/// `mybucket.<alias>` + `/a/b` is refused and never becomes bucket `a`, key `b`. PRESERVE: the same path on the alias
+/// itself is path-style bucket `a`, key `b`.
+#[test]
+fn ct_s3_49_virtual_hosted_is_501_until_p5_3d_2_and_never_classified() {
+    let vhost = Conn::new("mybucket.ep", "ep");
+    for method in ["GET", "PUT", "HEAD", "DELETE"] {
+        let head = wire(&unverified(method, "mybucket.ep", "/a/b", "", &[]));
+        let e = parse(&vhost, &head).unwrap_err();
+        assert_eq!(code(&e), "S3_OPERATION_UNSUPPORTED", "{method}");
+        assert_eq!(rendered(&e), (501, "NotImplemented".into()));
+    }
+    let path = Conn::new("ep", "ep");
+    let head = wire(&unverified("GET", "ep", "/a/b", "", &[]));
+    let p = parse(&path, &head).unwrap();
+    assert_eq!(p.addressing(), Addressing::Path);
+    assert_eq!((p.bucket(), p.key()), (Some(&b"a"[..]), Some(&b"b"[..])));
+}
+
+/// DENY (owner condition 4): a Host that is neither the alias nor `<label>.<alias>` with a single dot-free label is
+/// `421`. PRESERVE: Host equal to the alias parses.
+#[test]
+fn ct_s3_49_host_neither_alias_nor_one_label_under_it_is_421() {
+    for host in ["x.mybucket.ep", "other.example", "ep.other", ".ep", "xep"] {
+        let conn = Conn::new(host, "ep");
+        let head = wire(&unverified("GET", host, "/a/b", "", &[]));
+        let e = parse(&conn, &head).unwrap_err();
+        assert_eq!(code(&e), "NET_MISDIRECTED", "{host}");
+        assert_eq!(rendered(&e).0, 421);
+    }
+    let conn = Conn::new("ep", "ep");
+    let head = wire(&unverified("GET", "ep", "/a/b", "", &[]));
+    assert!(parse(&conn, &head).is_ok());
+}
+
+/// DENY: a `Suspended` endpoint is `403 AccessDenied`; `Pending` and `Retired` are `421` (§3.5 step 5). PRESERVE:
+/// `Active` parses.
+#[test]
+fn ct_s3_49_endpoint_state_is_checked_per_request() {
+    let head = wire(&unverified("GET", "ep", "/b1/k", "", &[]));
+    let mut conn = Conn::new("ep", "ep");
+    for (state, name, status) in [
+        (EndpointStateView::Suspended, "S3_ENDPOINT_SUSPENDED", (403, "AccessDenied")),
+        (EndpointStateView::Pending, "NET_MISDIRECTED", (421, "MisdirectedRequest")),
+        (EndpointStateView::Retired, "NET_MISDIRECTED", (421, "MisdirectedRequest")),
+    ] {
+        conn.state = state;
+        let e = parse(&conn, &head).unwrap_err();
+        assert_eq!(code(&e), name, "{state:?}");
+        assert_eq!(rendered(&e), (status.0, status.1.into()), "{state:?}");
+    }
+    conn.state = EndpointStateView::Active;
+    assert!(parse(&conn, &head).is_ok());
+}
+
+/// DENY: presigned query authentication without `Authorization` is `501`, not the anonymous `403` (presigned is
+/// checked first). PRESERVE: the header-signed request parses.
+#[test]
+fn ct_s3_49_presigned_is_501_not_403() {
+    let conn = Conn::new("ep", "ep");
+    let mut req = unverified(
+        "GET",
+        "ep",
+        "/b1/k",
+        "X-Amz-Algorithm=AWS4-HMAC-SHA256&X-Amz-Credential=a%2F20130524%2Fus-east-1%2Fs3%2Faws4_request\
+         &X-Amz-Signature=00",
+        &[],
+    );
+    req.remove("Authorization");
+    let head = wire(&req);
+    let e = parse(&conn, &head).unwrap_err();
+    assert_eq!(code(&e), "S3_PRESIGNED_NOT_IMPLEMENTED");
+    assert_eq!(rendered(&e), (501, "NotImplemented".into()));
+    let ok = wire(&signed("GET", "ep", "/b1/k", &[]));
+    assert!(parse(&conn, &ok).is_ok());
+}
+
+/// DENY: no `Authorization` is `403 AccessDenied` (OD-S3-07). PRESERVE: the signed request parses.
+#[test]
+fn ct_s3_49_anonymous_is_403() {
+    let conn = Conn::new("ep", "ep");
+    let mut anon = signed("GET", "ep", "/b1/k", &[]);
+    anon.remove("Authorization");
+    let e = parse(&conn, &wire(&anon)).unwrap_err();
+    assert_eq!(code(&e), "S3_ANONYMOUS_REJECTED");
+    assert_eq!(rendered(&e), (403, "AccessDenied".into()));
+    assert!(parse(&conn, &wire(&signed("GET", "ep", "/b1/k", &[]))).is_ok());
+}
+
+/// CT-S3-47 through the trait (INV-S3-25). DENY: an unsigned `x-nv-stx-*` header is `400 InvalidRequest` at
+/// `parse_head`, which takes no key provider. PRESERVE: the same header signed parses and verifies.
+#[test]
+fn ct_s3_49_unsigned_authority_header_is_refused_before_any_lookup() {
+    let a = adapter();
+    let conn = Conn::new("ep", "ep");
+    let t = now(EXAMPLE_TIME_MS, EXAMPLE_TIME_MS);
+    let keys = Keys::new();
+    let mut unsigned = signed("GET", "ep", "/b1/k", &[]);
+    unsigned
+        .headers
+        .push((b"x-nv-stx-processing-state".to_vec(), b"1".to_vec()));
+    let e = parse(&conn, &wire(&unsigned)).unwrap_err();
+    assert_eq!(code(&e), "S3_AUTHORITY_HEADER_UNSIGNED");
+    assert_eq!(rendered(&e), (400, "InvalidRequest".into()));
+    let ok = wire(&signed("GET", "ep", "/b1/k", &[("x-nv-stx-processing-state", "1")]));
+    let p = a.parse_head(&conn.ctx(), &ok).unwrap();
+    let ev = a.verify(&p, &conn.ctx(), &keys, &t).unwrap();
+    assert!(ev.signed_headers.iter().any(|h| h == "x-nv-stx-processing-state"));
+    assert_eq!(keys.calls(), 1);
+}
+
+/// DENY: a credential-scope region other than the endpoint's, a service other than `s3`, and a scope date other than
+/// the `x-amz-date` day are `400 AuthorizationHeaderMalformed` at `parse_head`, before any lookup: the same code
+/// `verify_header` gives. PRESERVE: matching scope parses.
+#[test]
+fn ct_s3_49_scope_is_checked_before_the_lookup() {
+    use nv_stx_cp_021_s3::sigv4::SigV4Error;
+    let conn = Conn::new("ep", "ep");
+    let wrong_region = signed_with("GET", "ep", "/b1/k", "", &[], Payload::Unsigned, "s3", "eu-west-1").0;
+    let wrong_service = signed_with("GET", "ep", "/b1/k", "", &[], Payload::Unsigned, "iam", "us-east-1").0;
+    let mut wrong_day = signed("GET", "ep", "/b1/k", &[]);
+    wrong_day.set("x-amz-date", "20130525T000000Z");
+    for (what, req) in [
+        ("region", wrong_region),
+        ("service", wrong_service),
+        ("date", wrong_day),
+    ] {
+        let e = parse(&conn, &wire(&req)).unwrap_err();
+        assert_eq!(code(&e), "S3_AUTH_HEADER_MALFORMED", "{what}");
+        assert_eq!(SigV4Error::AuthHeaderMalformed.code_name(), Some(code(&e)));
+        assert_eq!(rendered(&e), (400, "AuthorizationHeaderMalformed".into()), "{what}");
+    }
+    assert!(parse(&conn, &wire(&signed("GET", "ep", "/b1/k", &[]))).is_ok());
+}
+
+/// DENY: the ±15 min bound before the lookup: 16 min either way is refused, and 14 min fails on the protective side
+/// of a wide qualified interval. PRESERVE: 14 min with a narrow interval passes.
+#[test]
+fn ct_s3_49_precheck_time_applies_the_skew_on_both_sides() {
+    let a = adapter();
+    let conn = Conn::example();
+    let head = wire(&s3_chunked_example());
+    let p = a.parse_head(&conn.ctx(), &head).unwrap();
+    let t0 = EXAMPLE_TIME_MS;
+    for (lower, upper) in [(t0 + 16 * MIN, t0 + 16 * MIN), (t0 - 16 * MIN, t0 - 16 * MIN)] {
+        let e = a.precheck_time(&p, &now(lower, upper)).unwrap_err();
+        assert_eq!(code(&e), "S3_REQUEST_TIME_SKEWED");
+        assert_eq!(rendered(&e), (403, "RequestTimeTooSkewed".into()));
+    }
+    // a wide interval: the request is 14 min after its lower bound but the interval's upper bound is 30 min later
+    let wide = now(t0 - 14 * MIN, t0 + 16 * MIN);
+    assert_eq!(code(&a.precheck_time(&p, &wide).unwrap_err()), "S3_REQUEST_TIME_SKEWED");
+    let wide = now(t0 - 16 * MIN, t0 + 14 * MIN);
+    assert_eq!(code(&a.precheck_time(&p, &wide).unwrap_err()), "S3_REQUEST_TIME_SKEWED");
+    for narrow in [t0 + 14 * MIN, t0 - 14 * MIN] {
+        a.precheck_time(&p, &now(narrow, narrow)).unwrap();
+    }
+}
+
+// ---------------------------------------------------------------- normalize (D7) and operations
+
+/// DENY: `DeleteObject` is `501` (no `Current` DELETE is wired; nv-stx7's P5-3d-4 constraint). PRESERVE: `GetObject`
+/// normalizes to the current version with no range.
+#[test]
+fn ct_s3_49_delete_object_is_501_and_get_object_normalizes() {
+    let a = adapter();
+    let conn = Conn::new("ep", "ep");
+    let del = wire(&unverified("DELETE", "ep", "/b1/k", "", &[]));
+    let p = a.parse_head(&conn.ctx(), &del).unwrap();
+    assert_eq!(p.op(), S3OperationId::DeleteObject);
+    let e = a.normalize(&p, &evidence(PayloadMode::Unsigned)).unwrap_err();
+    assert_eq!(code(&e), "S3_OPERATION_UNSUPPORTED");
+    assert_eq!(rendered(&e), (501, "NotImplemented".into()));
+    let get = wire(&unverified("GET", "ep", "/b1/k", "", &[]));
+    let p = a.parse_head(&conn.ctx(), &get).unwrap();
+    let op = a.normalize(&p, &evidence(PayloadMode::Unsigned)).unwrap();
+    assert_eq!(op.op, S3OperationId::GetObject);
+    assert_eq!(op.request_id, request_id());
+    assert_eq!(op.bucket, "b1");
+    assert_eq!(op.key.as_bytes(), b"k");
+    assert_eq!(op.version, PublicVersionSelector::Current);
+    assert_eq!(op.body, BodyPlan::None);
+    assert!(matches!(op.args, OperationArgs::GetObject(g) if g.range.is_none()));
+    // the control-body path is a provided method: 501 until an operation overrides it
+    let e = a.normalize_control(&p, &evidence(PayloadMode::Unsigned), b"<x/>").unwrap_err();
+    assert_eq!(code(&e), "S3_OPERATION_UNSUPPORTED");
+}
+
+/// The OD-MD-33 interim (D7). DENY: each header alone, `Content-Encoding: gzip`, and `aws-chunked,gzip` are
+/// `501 NotImplemented` (`S3_HEADER_UNSUPPORTED`). PRESERVE: the same PUT without them normalizes, and `aws-chunked`
+/// alone with the STREAMING payload normalizes to its decoded length.
+#[test]
+fn ct_s3_49_od_md_33_headers_are_501_until_stored() {
+    let a = adapter();
+    let conn = Conn::new("ep", "ep");
+    let base = [("Content-Length", "5")];
+    let ok = wire(&unverified("PUT", "ep", "/b1/k", "", &base));
+    let p = a.parse_head(&conn.ctx(), &ok).unwrap();
+    let op = a.normalize(&p, &evidence(PayloadMode::Unsigned)).unwrap();
+    assert_eq!(op.op, S3OperationId::PutObject);
+    assert_eq!(op.body, BodyPlan::Relay { declared_length: 5 });
+    for (name, value) in [
+        ("x-amz-checksum-crc32", "AAAAAA=="),
+        ("x-amz-checksum-sha256", "47DEQpj8HBSa+/TImW+5JCeuQeRkm5NMpJWZG3hSuFU="),
+        ("x-amz-sdk-checksum-algorithm", "CRC32"),
+        ("Cache-Control", "no-cache"),
+        ("Content-Disposition", "inline"),
+        ("Content-Language", "en"),
+        ("Expires", "Thu, 01 Dec 1994 16:00:00 GMT"),
+        ("Content-Encoding", "gzip"),
+        ("Content-Encoding", "aws-chunked,gzip"),
+        ("Content-Encoding", "aws-chunked, identity"),
+    ] {
+        let head = wire(&unverified("PUT", "ep", "/b1/k", "", &[base[0], (name, value)]));
+        let p = a.parse_head(&conn.ctx(), &head).unwrap();
+        let e = a.normalize(&p, &evidence(PayloadMode::Unsigned)).unwrap_err();
+        assert_eq!(code(&e), "S3_HEADER_UNSUPPORTED", "{name}: {value}");
+        assert_eq!(rendered(&e), (501, "NotImplemented".into()));
+    }
+    // aws-chunked alone, STREAMING: the example normalizes to its decoded length
+    let head = wire(&s3_chunked_example());
+    let p = a.parse_head(&Conn::example().ctx(), &head).unwrap();
+    let op = a.normalize(&p, &evidence(STREAMING)).unwrap();
+    assert_eq!(op.body, BodyPlan::Relay { declared_length: 66_560 });
+    match op.args {
+        OperationArgs::PutObject(put) => assert_eq!(put.content_length, 66_560),
+        other => panic!("{other:?}"),
+    }
+}
+
+// ---------------------------------------------------------------- the body validator (D5)
+
+/// PRESERVE: the example's body decodes into the caller's slots in any read and slot size, `consumed` is the exact
+/// wire length, and `finish` reports the decoded length and its SHA-256. DENY: wire bytes after the declared
+/// `Content-Length` (a pipelined next request) are never consumed.
+#[test]
+fn ct_s3_49_the_example_body_decodes_and_nothing_past_it_is_consumed() {
+    let keys = Keys::new();
+    let body = example_body();
+    assert_eq!(body.len(), 66_824);
+    let want = vec![b'a'; 66_560];
+    for (piece, slot) in [(body.len(), 1 << 20), (4_096, 1_000), (1, 7), (97, 65_536)] {
+        let mut v = example_validator(&s3_chunked_example(), &keys).unwrap();
+        let d = drain(&mut v, &body, piece, slot).unwrap();
+        assert_eq!(d.consumed, body.len(), "piece {piece} slot {slot}");
+        assert_eq!(d.decoded, want);
+        let fin = v.finish().unwrap();
+        assert_eq!(fin.decoded_length, 66_560);
+        assert_eq!(fin.received_digest, sha256(&want));
+    }
+    // DENY M7: a pipelined request after the body is left for the next parse
+    let mut pipelined = body.clone();
+    pipelined.extend_from_slice(b"GET /b1/k HTTP/1.1\r\nHost: s3.amazonaws.com\r\n\r\n");
+    let mut v = example_validator(&s3_chunked_example(), &keys).unwrap();
+    let fed = v.feed(&pipelined, &mut vec![0u8; 1 << 20]).unwrap();
+    assert_eq!(fed.consumed, body.len());
+    let fed = v.feed(&pipelined[body.len()..], &mut [0u8; 64]).unwrap();
+    assert_eq!((fed.consumed, fed.produced), (0, 0));
+    assert_eq!(v.finish().unwrap().decoded_length, 66_560);
+}
+
+/// DENY: malformed aws-chunked framing is `400 InvalidRequest` (`S3_CHUNK_FRAMING_INVALID`): a bad size line, a missing
+/// CRLF, bytes after the final chunk inside the declared length, a chunk overrunning the decoded length, and a chunk
+/// signature that is not 64 lowercase hex (upper case, 63 characters). PRESERVE: the well-framed body decodes.
+#[test]
+fn ct_s3_49_malformed_chunk_framing_is_invalid_request() {
+    let keys = Keys::new();
+    let body = example_body();
+    let text = String::from_utf8(body.clone()).unwrap();
+    let sig0 = EXAMPLE_CHUNKS[0].1;
+    let cases: Vec<(&str, Owned, Vec<u8>)> = vec![
+        (
+            "bad size",
+            s3_chunked_example(),
+            text.replacen("10000;", "1000z;", 1).into_bytes(),
+        ),
+        (
+            "missing CRLF",
+            s3_chunked_example(),
+            text.replacen("a\r\n400;", "aQQ400;", 1).into_bytes(),
+        ),
+        ("trailing bytes", example_with("Content-Length", "66828"), {
+            let mut b = body.clone();
+            b.extend_from_slice(b"junk");
+            b
+        }),
+        (
+            "overrun",
+            example_with("x-amz-decoded-content-length", "66559"),
+            body.clone(),
+        ),
+        (
+            "upper-case signature",
+            s3_chunked_example(),
+            text.replacen(sig0, &sig0.to_uppercase(), 1).into_bytes(),
+        ),
+        (
+            "63-character signature",
+            example_with("Content-Length", "66823"),
+            text.replacen(sig0, &sig0[..63], 1).into_bytes(),
+        ),
+    ];
+    for (what, req, wire_body) in cases {
+        let mut v = example_validator(&req, &keys).unwrap();
+        let e = drain(&mut v, &wire_body, 4_096, 65_536).unwrap_err();
+        assert_eq!(code(&e), "S3_CHUNK_FRAMING_INVALID", "{what}");
+        assert_eq!(rendered(&e), (400, "InvalidRequest".into()), "{what}");
+    }
+    let mut v = example_validator(&s3_chunked_example(), &keys).unwrap();
+    drain(&mut v, &body, 4_096, 65_536).unwrap();
+    v.finish().unwrap();
+}
+
+/// DENY: a flipped data byte is `403 SignatureDoesNotMatch` (its chunk signature fails); a body one byte short is
+/// `400 IncompleteBody`; a decoded total under `x-amz-decoded-content-length` is `400 IncompleteBody`; a signed
+/// single-shot body whose SHA-256 differs is `400 XAmzContentSHA256Mismatch`. PRESERVE: the unaltered bodies pass.
+#[test]
+fn ct_s3_49_body_signatures_lengths_and_digests_are_enforced() {
+    let keys = Keys::new();
+    let body = example_body();
+    // a flipped data byte inside the first chunk
+    let mut flipped = body.clone();
+    flipped[200] = b'b';
+    let mut v = example_validator(&s3_chunked_example(), &keys).unwrap();
+    let e = drain(&mut v, &flipped, 4_096, 65_536).unwrap_err();
+    assert_eq!(code(&e), "S3_CHUNK_SIGNATURE_MISMATCH");
+    assert_eq!(rendered(&e), (403, "SignatureDoesNotMatch".into()));
+    // one byte short: the input ends, finish refuses
+    let mut v = example_validator(&s3_chunked_example(), &keys).unwrap();
+    drain(&mut v, &body[..body.len() - 1], 4_096, 65_536).unwrap();
+    let e = v.finish().unwrap_err();
+    assert_eq!(code(&e), "S3_INCOMPLETE_BODY");
+    assert_eq!(rendered(&e), (400, "IncompleteBody".into()));
+    // the final chunk arrives while declared decoded bytes are still owed
+    let mut v = example_validator(&example_with("x-amz-decoded-content-length", "66561"), &keys).unwrap();
+    let e = drain(&mut v, &body, 4_096, 65_536).unwrap_err();
+    assert_eq!(code(&e), "S3_INCOMPLETE_BODY");
+    // the paired positive of all three
+    let mut v = example_validator(&s3_chunked_example(), &keys).unwrap();
+    drain(&mut v, &body, 4_096, 65_536).unwrap();
+    v.finish().unwrap();
+
+    // a signed single-shot payload
+    let a = adapter();
+    let conn = Conn::new("ep", "ep");
+    let hex = common::hex(&sha256(b"hello"));
+    let (req, _) = signed_with(
+        "PUT",
+        "ep",
+        "/b1/k",
+        "",
+        &[("content-length", "5")],
+        Payload::Sha256Hex(hex),
+        "s3",
+        "us-east-1",
+    );
+    let head = wire(&req);
+    let p = a.parse_head(&conn.ctx(), &head).unwrap();
+    let t = now(EXAMPLE_TIME_MS, EXAMPLE_TIME_MS);
+    let ev = a.verify(&p, &conn.ctx(), &keys, &t).unwrap();
+    let mut v = a.body_validator(&p, &ev, &keys).unwrap();
+    let d = drain(&mut v, b"hellp", 5, 64).unwrap();
+    assert_eq!(d.consumed, 5);
+    let e = v.finish().unwrap_err();
+    assert_eq!(code(&e), "S3_CONTENT_SHA256_MISMATCH");
+    assert_eq!(rendered(&e), (400, "XAmzContentSHA256Mismatch".into()));
+    let mut v = a.body_validator(&p, &ev, &keys).unwrap();
+    let d = drain(&mut v, b"hello", 2, 3).unwrap();
+    assert_eq!(d.decoded, b"hello");
+    let fin = v.finish().unwrap();
+    assert_eq!((fin.decoded_length, fin.received_digest), (5, sha256(b"hello")));
+}
+
+/// D2 (rev4 L8): `body_validator` fetches the grant again and fails closed when its credential generation differs
+/// from the evidence's (DENY), and builds the validator when it matches (PRESERVE).
+#[test]
+fn ct_s3_49_body_validator_refuses_a_changed_grant() {
+    let rotated = Keys::at(2);
+    let e = example_validator(&s3_chunked_example(), &rotated).unwrap_err();
+    assert_eq!(code(&e), "S3_SIGNATURE_MISMATCH");
+    assert_eq!(rotated.calls(), 1);
+    let same = Keys::new();
+    assert!(example_validator(&s3_chunked_example(), &same).is_ok());
+    assert_eq!(same.calls(), 1);
+}
+
+// ---------------------------------------------------------------- Q7: stored user metadata on GET (D6)
+
+/// RFC 9110 §5.6.2 `tchar`, written as a literal (the oracle).
+const TCHAR: &[u8] = b"!#$%&'*+-.^_`|~0123456789ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz";
+
+/// RFC 9110 §5.5 `field-vchar` (VCHAR 0x21-0x7E, obs-text 0x80-0xFF).
+fn field_vchar(b: u8) -> bool {
+    (0x21..=0x7E).contains(&b) || b >= 0x80
+}
+
+/// DENY: a non-token name and values carrying LF, 0x01, NUL and CR are omitted, and `x-amz-missing-meta: 5` says so.
+/// PRESERVE: a token name with a VCHAR/SP value renders byte-exact with no `x-amz-missing-meta`. Every single byte is
+/// also checked against the RFC sets above, inside a name and inside a value.
+#[test]
+fn ct_s3_49_stored_metadata_renders_only_valid_fields() {
+    let stored: [(&[u8], &[u8]); 6] = [
+        (b"bad name", b"v"),
+        (b"lf", b"a\nb"),
+        (b"soh", b"a\x01b"),
+        (b"nul", b"a\x00b"),
+        (b"cr", b"a\rb"),
+        (b"Good-Name", b"some value \x80!"),
+    ];
+    let mut out = Vec::new();
+    assert_eq!(render_user_metadata(&stored, &mut out), 5);
+    assert_eq!(
+        out,
+        vec![
+            (b"x-amz-meta-Good-Name".to_vec(), b"some value \x80!".to_vec()),
+            (b"x-amz-missing-meta".to_vec(), b"5".to_vec()),
+        ]
+    );
+    let mut out = Vec::new();
+    assert_eq!(render_user_metadata(&[(b"name", b"v a l")], &mut out), 0);
+    assert_eq!(out, vec![(b"x-amz-meta-name".to_vec(), b"v a l".to_vec())]);
+    // every byte, as a name and inside a value, against the literal RFC sets
+    for b in 0u8..=255 {
+        let mut out = Vec::new();
+        let name = [b'n', b];
+        let missing = render_user_metadata(&[(&name, b"v")], &mut out);
+        assert_eq!(missing == 0, TCHAR.contains(&b), "name byte {b:#04x}");
+        let value = [b'a', b, b'z'];
+        let mut out = Vec::new();
+        let missing = render_user_metadata(&[(b"n", &value)], &mut out);
+        let ok = field_vchar(b) || b == b' ' || b == b'\t';
+        assert_eq!(missing == 0, ok, "value byte {b:#04x}");
+    }
+    // leading or trailing whitespace is not a field-value
+    for v in [&b" a"[..], b"a ", b"\ta", b"a\t"] {
+        let mut out = Vec::new();
+        assert_eq!(render_user_metadata(&[(b"n", v)], &mut out), 1, "{v:?}");
+    }
+    // an empty value is a field-value
+    let mut out = Vec::new();
+    assert_eq!(render_user_metadata(&[(b"n", b"")], &mut out), 0);
+}
+
+// ---------------------------------------------------------------- render_error (D8)
+
+/// `Retry-After` per SEAM-20 §3.20 (M2), both halves. `Always` without a hint sends `1` (no `lock_conflict` code is
+/// registered, so `OperationAborted` cannot be raised yet; `SlowDown` carries the same `Always` rule); a `WhenHintKnown`
+/// 503 with a 2,500 ms hint sends `3` and without one sends nothing; a `Never` code with a hint sends nothing.
+#[test]
+fn ct_s3_49_retry_after_follows_the_mapping_rule() {
+    let a = adapter();
+    let t = ErrorTarget {
+        head_only: false,
+        op: Some(S3OperationId::GetObject),
+        version_selected: false,
+    };
+    let render = |e: NvStxError| a.render_error(&S3Error::new(e), t, &request_id());
+    let r = render(raise(adm::ADM_RATE_LIMITED));
+    assert_eq!((r.status, element(&r, "Code")), (503, "SlowDown".into()));
+    assert_eq!(r.header("Retry-After"), Some("1"));
+    let r = render(NvStxError::builder(adm::ADM_RATE_LIMITED).retry_after(2_500).build());
+    assert_eq!(r.header("Retry-After"), Some("3"));
+    let r = render(NvStxError::builder(dep::DEP_NOT_READY).retry_after(2_500).build());
+    assert_eq!((r.status, element(&r, "Code")), (503, "ServiceUnavailable".into()));
+    assert_eq!(r.header("Retry-After"), Some("3"));
+    let r = render(raise(dep::DEP_NOT_READY));
+    assert_eq!(r.status, 503);
+    assert_eq!(r.header("Retry-After"), None);
+    let r = render(NvStxError::builder(s3::S3_SIGNATURE_MISMATCH).retry_after(2_500).build());
+    assert_eq!(r.status, 403);
+    assert_eq!(r.header("Retry-After"), None);
+}
+
+/// DENY: a `500` reveals nothing: `MD_KEY_MALFORMED` and `MD_AMBIGUOUS_COMMIT` (templates other than "Internal
+/// error.") render exactly `InternalError`, "Internal error." and the request ID, with no code name. PRESERVE: a
+/// `Bucket`-scoped `not_found` renders `NoSuchBucket`.
+#[test]
+fn ct_s3_49_internal_errors_render_nothing_but_the_request_id() {
+    let a = adapter();
+    let rid = request_id();
+    let want = format!(
+        "<?xml version=\"1.0\" encoding=\"UTF-8\"?><Error><Code>InternalError</Code><Message>Internal error.</Message>\
+         <Resource/><RequestId>{}</RequestId><HostId/></Error>",
+        rid.to_text()
+    );
+    for c in [md::MD_KEY_MALFORMED, md::MD_AMBIGUOUS_COMMIT] {
+        let entry = lookup(c).unwrap();
+        assert_ne!(entry.message(), "Internal error.", "{}", entry.name());
+        let r = a.render_error(
+            &S3Error::new(raise(c)),
+            ErrorTarget {
+                head_only: false,
+                op: Some(S3OperationId::PutObject),
+                version_selected: false,
+            },
+            &rid,
+        );
+        assert_eq!(r.status, 500);
+        assert_eq!(body_text(&r), want);
+        assert!(!body_text(&r).contains(entry.name()));
+        assert!(r.headers.iter().all(|(_, v)| !v.contains(entry.name())));
+    }
+    let r = a.render_error(
+        &S3Error::new(raise(err::ERR_CONCEALED_NOT_FOUND)),
+        ErrorTarget {
+            head_only: false,
+            op: Some(S3OperationId::HeadBucket),
+            version_selected: false,
+        },
+        &rid,
+    );
+    assert_eq!(r.status, 404);
+    assert_eq!(element(&r, "Code"), "NoSuchBucket");
+}
+
+/// PRESERVE (the oracle for nv-stx7's SEAM-14 template-parity PR): an unknown and a revoked access key render
+/// byte-identical documents apart from `<RequestId>` (INV-ERR-07: pre-authentication errors never reveal whether a
+/// credential exists).
+#[test]
+#[ignore = "red until the SEAM-14 template-parity PR is on the base (plan-c2 Q-e)"]
+fn ct_s3_49_unknown_and_revoked_keys_render_alike() {
+    let a = adapter();
+    let t = ErrorTarget {
+        head_only: false,
+        op: Some(S3OperationId::GetObject),
+        version_selected: false,
+    };
+    let unknown = a.render_error(
+        &S3Error::new(raise(auz::AUZ_CREDENTIAL_UNKNOWN)),
+        t,
+        &RequestId::from_bytes(id16(10)).unwrap(),
+    );
+    let revoked = a.render_error(
+        &S3Error::new(raise(auz::AUZ_CREDENTIAL_REVOKED)),
+        t,
+        &RequestId::from_bytes(id16(11)).unwrap(),
+    );
+    assert_eq!(unknown.status, revoked.status);
+    let strip = |r: &S3Response| body_text(r).replace(&element(r, "RequestId"), "");
+    assert_eq!(strip(&unknown), strip(&revoked));
+    assert_eq!(element(&unknown, "Code"), "InvalidAccessKeyId");
+}
+
+/// PRESERVE: `<Message>` is the registered code's own template (`CodeEntry::message()`) for every active code whose
+/// S3 mapping is not a 500, byte for byte after XML escaping.
+#[test]
+fn ct_s3_49_message_is_the_registry_template() {
+    let a = adapter();
+    let t = ErrorTarget {
+        head_only: false,
+        op: Some(S3OperationId::GetObject),
+        version_selected: false,
+    };
+    let mut checked = 0;
+    for e in entries().filter(|e| e.status() == CodeStatus::Active) {
+        if to_s3_entry(e, S3Resource::Object).http == 500 {
+            continue;
+        }
+        let r = a.render_error(&S3Error::new(raise(e.code())), t, &request_id());
+        assert_eq!(element(&r, "Message"), xml_escape(e.message()), "{}", e.name());
+        checked += 1;
+    }
+    assert!(checked > 200, "only {checked} codes checked");
+}
+
+/// DENY: a GetObject `not_found` without `versionId` is `NoSuchKey`, never `NoSuchVersion`. PRESERVE: with `versionId`
+/// it is `NoSuchVersion`. The operation → resource map covers the other families too.
+#[test]
+fn ct_s3_49_version_selected_picks_no_such_version() {
+    let a = adapter();
+    let render = |op: S3OperationId, version_selected: bool| {
+        let r = a.render_error(
+            &S3Error::new(raise(err::ERR_CONCEALED_NOT_FOUND)),
+            ErrorTarget {
+                head_only: false,
+                op: Some(op),
+                version_selected,
+            },
+            &request_id(),
+        );
+        (r.status, element(&r, "Code"))
+    };
+    assert_eq!(render(S3OperationId::GetObject, false), (404, "NoSuchKey".into()));
+    assert_eq!(render(S3OperationId::GetObject, true), (404, "NoSuchVersion".into()));
+    assert_eq!(render(S3OperationId::DeleteObject, true), (404, "NoSuchKey".into()));
+    assert_eq!(render(S3OperationId::HeadBucket, false), (404, "NoSuchBucket".into()));
+    assert_eq!(render(S3OperationId::UploadPart, false), (404, "NoSuchUpload".into()));
+    assert_eq!(
+        render(S3OperationId::GetObjectLockConfiguration, false),
+        (404, "ObjectLockConfigurationNotFoundError".into())
+    );
+    assert_eq!(
+        render(S3OperationId::GetObjectRetention, false),
+        (404, "NoSuchObjectLockConfiguration".into())
+    );
+    // ListBuckets names no resource: a not_found there is a defect, never a 404 or a success
+    assert_eq!(render(S3OperationId::ListBuckets, false), (500, "InternalError".into()));
+    let unparsed = a.render_error(
+        &S3Error::new(raise(err::ERR_CONCEALED_NOT_FOUND)),
+        ErrorTarget::unparsed(false),
+        &request_id(),
+    );
+    assert_eq!(unparsed.status, 500);
+}
+
+/// Pins the interim of SEAM-07 §3.22 (owner ruling Q-g, 5 November 2026): until P5-3d-2 supplies the bucket-existence
+/// fact, an absent bucket on an object operation renders the operation's resource, `NoSuchKey`. P5-3d-2 flips this
+/// test to OD-S3-22's default, `404 NoSuchBucket`.
+#[test]
+fn ct_s3_49_missing_bucket_on_an_object_get_is_no_such_key_until_p5_3d_2() {
+    let r = adapter().render_error(
+        &S3Error::new(raise(err::ERR_CONCEALED_NOT_FOUND)),
+        ErrorTarget {
+            head_only: false,
+            op: Some(S3OperationId::GetObject),
+            version_selected: false,
+        },
+        &request_id(),
+    );
+    assert_eq!((r.status, element(&r, "Code")), (404, "NoSuchKey".into()));
+}
+
+/// DENY: a HEAD error has no body (SEAM-20 §3.20, CT-ERR-04). PRESERVE: the GET error carries the §3.22 document,
+/// `x-amz-request-id` equal to `<RequestId>` in the canonical `rq_` form, and no `x-amz-id-2` (no member secret yet).
+#[test]
+fn ct_s3_49_head_errors_have_no_body() {
+    let a = adapter();
+    let e = S3Error::new(raise(net::NET_MISDIRECTED));
+    let rid = request_id();
+    let head = a.render_error(&e, ErrorTarget::unparsed(true), &rid);
+    assert_eq!(head.status, 421);
+    assert!(head.body.is_empty());
+    assert_eq!(head.header("x-amz-request-id"), Some(rid.to_text().as_str()));
+    assert_eq!(head.header("Content-Type"), None);
+    let get = a.render_error(&e, ErrorTarget::unparsed(false), &rid);
+    assert_eq!(get.status, 421);
+    let text = rid.to_text();
+    assert!(text.starts_with("rq_") && text.len() == 29, "{text}");
+    assert_eq!(get.header("x-amz-request-id"), Some(text.as_str()));
+    assert_eq!(element(&get, "RequestId"), text);
+    assert_eq!(get.header("x-amz-id-2"), None);
+    assert_eq!(element(&get, "HostId"), "");
+    assert_eq!(element(&get, "Resource"), "");
+    assert_eq!(get.header("Content-Type"), Some("application/xml"));
+    assert!(body_text(&get).starts_with("<?xml version=\"1.0\" encoding=\"UTF-8\"?><Error><Code>MisdirectedRequest</Code>"));
+}
+
+// ---------------------------------------------------------------- redaction (INV-S3-39)
+
+/// DENY: `{:?}` of a parsed request and of an error never shows the path, a header value or the access key ID.
+/// PRESERVE: it shows the shapes (the operation, the registered code name).
+#[test]
+fn ct_s3_49_debug_shows_shapes_only() {
+    let conn = Conn::new("ep", "ep");
+    let mut req = unverified(
+        "PUT",
+        "ep",
+        "/zebrabucket/secret-key-qx7",
+        "",
+        &[("Content-Length", "1"), ("x-amz-meta-tag", "VALUE-QX9")],
+    );
+    let auth = String::from_utf8(req.get("Authorization").unwrap().to_vec()).unwrap();
+    req.set("Authorization", &auth.replace(AKID, "AKIDDISTINCTIVE77"));
+    let head = wire(&req);
+    let p = parse(&conn, &head).unwrap();
+    assert_eq!(p.access_key_id().as_str(), "AKIDDISTINCTIVE77");
+    let mut misdirected = req.clone();
+    misdirected.set("Host", "other");
+    let head2 = wire(&misdirected);
+    let e = parse(&conn, &head2).unwrap_err();
+    let shown = format!("{p:?} {e:?} {:?}", conn.ctx());
+    for secret in [
+        "zebrabucket",
+        "secret-key-qx7",
+        "VALUE-QX9",
+        "AKIDDISTINCTIVE77",
+        "192, 0, 2",
+    ] {
+        assert!(!shown.contains(secret), "{secret} in {shown}");
+    }
+    assert!(shown.contains("PutObject"), "{shown}");
+    assert!(shown.contains("NET_MISDIRECTED"), "{shown}");
+}
+
+/// The trait identifies the adapter: the digest and instance generation it was built with (reporting, not
+/// enforcement: the kernel compares the evidence with its own configured value).
+#[test]
+fn ct_s3_49_adapter_reports_its_digest_and_generation() {
+    let a = adapter();
+    assert_eq!(a.adapter_digest(), ArtifactDigest([7u8; 32]));
+    assert_eq!(a.instance_generation().get(), 3);
+    let boxed: Box<dyn S3ProtocolAdapter> = Box::new(adapter());
+    assert_eq!(boxed.instance_generation().get(), 3);
+}
