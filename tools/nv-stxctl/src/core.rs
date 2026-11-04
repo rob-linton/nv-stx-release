@@ -11,6 +11,9 @@
 //! | Not root | `permission_denied` | none | 4 |
 //! | `node.toml` absent | `not_found` | none | 5 |
 //! | Disable refused, busy | `state_conflict` | none | 6 |
+//! | Enable refused: the agent is `deactivating`, or in a state enable does not act on | `state_conflict` | none | 6 |
+//! | Enable's repair path: the agent settled `failed` (or not `active`) | `internal` | partial | 15 |
+//! | Enable's repair path: the agent did not settle within 45 s | `internal` | unknown | 12 |
 //! | Another `core enable|disable` holds the lock | `lock_conflict` | none | 6 |
 //! | Core package not installed | `feature_not_installed` | none | 9 |
 //! | Any failure once `prepare` ran or a unit was changed, the state known | (any) | partial | 15 |
@@ -22,6 +25,7 @@ use std::fs::{self, File, Permissions, TryLockError};
 use std::io::{self, Read, Write};
 use std::os::unix::fs::{MetadataExt, OpenOptionsExt, PermissionsExt};
 use std::path::Path;
+use std::time::Duration;
 
 use nv_stx_config::bootstrap::{MAX_BOOTSTRAP_BYTES, NODE_TOML, NodeBootstrap};
 use nv_stx_config::supervision::{MAX_PROFILE_BYTES, PROFILE_PATH, SupervisionProfile};
@@ -65,6 +69,40 @@ const LIVE_STATES: [&str; 5] = [
     "reloading",
     "refreshing",
 ];
+
+/// `ActiveState` values in which the agent is up or on its way up: `core enable` only repairs enablement then, and
+/// never runs `prepare` itself (the unit's own `ExecStartPre=` owns it; nv-stx's A1 ruling, SEAM-19 0.30 §3.16).
+const AGENT_UP_STATES: [&str; 4] = ["active", "activating", "reloading", "refreshing"];
+
+/// `ActiveState` values the settle wait keeps polling through.
+const AGENT_TRANSIENT_STATES: [&str; 3] = ["activating", "reloading", "refreshing"];
+
+/// One settle-wait step, and how many: past `TimeoutStartSec=30s` plus `RestartSec=2s` of the agent unit
+/// (`packaging/core/systemd/nv-stx-agent.service`), so one start attempt has settled.
+pub(crate) const SETTLE_STEP: Duration = Duration::from_secs(1);
+pub(crate) const SETTLE_STEPS: u32 = 45;
+
+/// How `core enable` treats the agent's `ActiveState` (SEAM-19 §3.16 Enable row).
+#[derive(Debug, Clone, PartialEq, Eq)]
+enum AgentPhase {
+    /// `inactive` or `failed`: prepare, enable, start, verify, roll back on failure.
+    Down,
+    /// [`AGENT_UP_STATES`]: repair the enablement only, then wait for the unit to settle.
+    Up,
+    /// `deactivating`: refused (busy), nothing changed.
+    Stopping,
+    /// Anything else (`maintenance`, an unparseable line): refused, failing closed.
+    Unknown(String),
+}
+
+fn agent_phase(state: &str) -> AgentPhase {
+    match state {
+        "inactive" | "failed" => AgentPhase::Down,
+        "deactivating" => AgentPhase::Stopping,
+        s if AGENT_UP_STATES.contains(&s) => AgentPhase::Up,
+        s => AgentPhase::Unknown(s.to_owned()),
+    }
+}
 
 /// The verbs.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -629,24 +667,92 @@ fn enable(cx: &mut Cx<'_>) -> Result<(), Fail> {
         cx.note("core already enabled");
         return Ok(());
     }
-    // nv-stx's Q1 ruling (plan §14 R1): an active agent already ran prepare as its ExecStartPre, and prepare would
-    // refuse while the agent's uid is live, so only the enablement is repaired.
-    let repair = before.agent_active();
-    if repair {
-        cx.note("the agent is active; repairing unit enablement without running prepare");
-    } else {
-        run_prepare(cx)?;
-    }
-    agent_can_read(cx)?;
-    match start_and_verify(cx) {
-        Ok(()) => {
+    let agent = before.active.first().cloned().unwrap_or_default();
+    match agent_phase(&agent) {
+        AgentPhase::Stopping => Err(Fail::new(
+            ErrorKind::StateConflict,
+            Effect::None,
+            format!(
+                "{AGENT_UNIT} is deactivating; run core enable again once its stop has completed; nothing was \
+                 changed"
+            ),
+        )),
+        AgentPhase::Unknown(s) => Err(Fail::new(
+            ErrorKind::StateConflict,
+            Effect::None,
+            format!(
+                "{AGENT_UNIT} is in state {s:?}, which core enable does not act on; nothing was changed"
+            ),
+        )),
+        // nv-stx's Q1 and A1 rulings: an agent that is up, or on its way up, runs prepare as its own ExecStartPre,
+        // and a second prepare here could run tmpfiles after the first had let the agent start. Only the enablement
+        // is repaired, and a run that found the agent up never stops it.
+        AgentPhase::Up => {
+            cx.note(&format!(
+                "{AGENT_UNIT} is {agent}; repairing unit enablement without running prepare"
+            ));
+            agent_can_read(cx)?;
+            repair_and_settle(cx)?;
             cx.note("core enabled");
             Ok(())
         }
-        // A run that found the agent active never stops it: there is nothing of this run's to roll back.
-        Err(f) if repair => Err(f),
-        Err(f) => Err(rollback(cx, f)),
+        AgentPhase::Down => {
+            run_prepare(cx)?;
+            agent_can_read(cx)?;
+            match start_and_verify(cx) {
+                Ok(()) => {
+                    cx.note("core enabled");
+                    Ok(())
+                }
+                Err(f) => Err(rollback(cx, f)),
+            }
+        }
     }
+}
+
+/// The repair path: `daemon-reload`, `enable` the three units, wait for the agent to settle, then start any path unit
+/// that is not active and verify. An agent that settles anywhere but `active` is reported with its state (effect
+/// `partial`, 15), never followed by a `prepare` of this run's own.
+fn repair_and_settle(cx: &mut Cx<'_>) -> Result<(), Fail> {
+    cx.mutate(&["daemon-reload"])?;
+    cx.mutate(&["enable", AGENT_UNIT, HELPER_PATH_UNIT, UPDATER_PATH_UNIT])?;
+    let settled = settle(cx)?;
+    if !settled.agent_active() {
+        return Err(cx.fail(
+            ErrorKind::Internal,
+            format!(
+                "{AGENT_UNIT} settled at {:?}, not active ({}); its own ExecStartPre ran prepare: read `journalctl \
+                 -u {AGENT_UNIT}`, then run core enable again",
+                settled.active.first().map_or("", String::as_str),
+                settled.describe()
+            ),
+        ));
+    }
+    start_paths_and_verify(cx, settled)
+}
+
+/// Reads the state until the agent leaves [`AGENT_TRANSIENT_STATES`], at most [`SETTLE_STEPS`] steps of
+/// [`SETTLE_STEP`]. A unit still in transit after that is an unknown outcome (12), with the commands to reconcile.
+fn settle(cx: &mut Cx<'_>) -> Result<CoreState, Fail> {
+    for step in 0..=SETTLE_STEPS {
+        let s = cx.state()?;
+        let agent = s.active.first().map_or("", String::as_str);
+        if !AGENT_TRANSIENT_STATES.contains(&agent) {
+            return Ok(s);
+        }
+        if step < SETTLE_STEPS {
+            cx.systemd.pause(SETTLE_STEP);
+        }
+    }
+    cx.uncertain = true;
+    Err(cx.fail(
+        ErrorKind::Internal,
+        format!(
+            "{AGENT_UNIT} did not settle within {} s; reconcile by hand: systemctl is-active {AGENT_UNIT}; \
+             journalctl -u {AGENT_UNIT}",
+            SETTLE_STEP.as_secs() * u64::from(SETTLE_STEPS)
+        ),
+    ))
 }
 
 /// `daemon-reload`, `enable` the three units, `reset-failed` the agent (a unit that hit `StartLimitBurst` refuses
@@ -658,7 +764,13 @@ fn start_and_verify(cx: &mut Cx<'_>) -> Result<(), Fail> {
     cx.mutate(&["enable", AGENT_UNIT, HELPER_PATH_UNIT, UPDATER_PATH_UNIT])?;
     cx.mutate(&["reset-failed", AGENT_UNIT])?;
     cx.mutate(&["start", AGENT_UNIT])?;
-    let mut after = cx.state()?;
+    let after = cx.state()?;
+    start_paths_and_verify(cx, after)
+}
+
+/// With the agent up: every unit must be enabled; start a path unit the agent's start did not pull in, then verify
+/// every unit enabled and active.
+fn start_paths_and_verify(cx: &mut Cx<'_>, mut after: CoreState) -> Result<(), Fail> {
     if !after.all_enabled() || !after.agent_active() {
         return Err(cx.fail(
             ErrorKind::Internal,

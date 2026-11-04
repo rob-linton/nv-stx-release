@@ -401,6 +401,9 @@ pub(crate) struct ProcEntry {
     pub(crate) gids: [u32; 4],
     /// `Groups:`.
     pub(crate) groups: Vec<u32>,
+    /// `Threads:`, when the status names it. A zombie leader whose other threads still run shows `State: Z` with
+    /// their count here.
+    pub(crate) threads: Option<u32>,
     /// At most 512 bytes of `/proc/<pid>/cgroup`.
     pub(crate) cgroup: String,
 }
@@ -583,6 +586,7 @@ pub(crate) fn parse_status(pid: u32, text: &str) -> Option<ProcEntry> {
                     .collect::<Result<_, _>>()
                     .ok()?;
             }
+            "Threads" => entry.threads = Some(value.trim().parse().ok()?),
             _ => {}
         }
     }
@@ -839,11 +843,15 @@ fn check_accounts(host: &Host<'_>, budget: &Budget) -> Result<AgentIds, Refusal>
     Ok(ids)
 }
 
-/// Step 6: no process other than this one holds the agent's uid or its group's gid. A zombie holds nothing.
+/// Step 6: no process other than this one holds the agent's uid or its group's gid. A single-threaded zombie holds
+/// nothing; a zombie leader with live threads does.
 fn check_no_live_agent(host: &Host<'_>, ids: AgentIds) -> Result<(), Refusal> {
     const STEP: u8 = 6;
     let procs = host.procs.scan().map_err(|e| io(STEP, e, Some("/proc")))?;
-    for p in procs.iter().filter(|p| p.state != 'Z') {
+    // A zombie holds nothing only when it is the whole process: a leader that exited while other threads still run
+    // shows `Z` and keeps the threads' credentials (nv-stx's A2 ruling), and no `Threads:` line is never skipped.
+    let dead = |p: &ProcEntry| p.state == 'Z' && p.threads == Some(1);
+    for p in procs.iter().filter(|p| !dead(p)) {
         let live = |rule| {
             Refusal::new(Class::Transient, rule, STEP).with(|f| {
                 f.pid = Some(p.pid);

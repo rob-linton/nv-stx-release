@@ -369,6 +369,7 @@ fn proc_entry(pid: u32, state: char, uid: u32, gid: u32, groups: Vec<u32>) -> Pr
         uids: [uid; 4],
         gids: [gid; 4],
         groups,
+        threads: Some(1),
         cgroup: "0::/system.slice/test.service".to_owned(),
     }
 }
@@ -934,6 +935,23 @@ fn ct_dep_80_a_zombie_holding_the_uid_is_not_a_refusal() {
     deny(fx.run(), "agent_uid_live", Class::Transient);
 }
 
+#[test]
+fn ct_dep_80_a_zombie_leader_with_live_threads_holding_the_uid_is_refused() {
+    // nv-stx's A2 ruling: a thread-group leader that called pthread_exit shows State Z while its other threads keep
+    // the uid, so only a single-threaded zombie is skipped.
+    let fx = Fx::new("r11t");
+    let mut leader = proc_entry(779, 'Z', AGENT_UID, AGENT_GID, vec![]);
+    leader.threads = Some(3);
+    fx.procs.entries.borrow_mut().push(leader);
+    deny(fx.run(), "agent_uid_live", Class::Transient);
+    // a status with no Threads line is never skipped either (fail closed)
+    fx.procs.entries.borrow_mut()[0].threads = None;
+    deny(fx.run(), "agent_uid_live", Class::Transient);
+    // PRESERVE: once the threads are gone the zombie holds nothing
+    fx.procs.entries.borrow_mut()[0].threads = Some(1);
+    pass(fx.run());
+}
+
 // ---------------------------------------------------------------------------------------------------------------
 // U12, U13, R8, R12: children
 // ---------------------------------------------------------------------------------------------------------------
@@ -1492,12 +1510,19 @@ fn ct_dep_80_refusal_lines_never_carry_passwd_lines_or_gecos() {
 
 #[test]
 fn ct_dep_80_proc_status_parse() {
-    let text = "Name:\tx\nState:\tZ (zombie)\nUid:\t990\t990\t990\t990\nGid:\t5\t5\t5\t5\nGroups:\t4 27 990 \n";
+    let text = "Name:\tx\nState:\tZ (zombie)\nUid:\t990\t990\t990\t990\nGid:\t5\t5\t5\t5\nGroups:\t4 27 990 \nThreads:\t3\n";
     let e = parse_status(12, text).unwrap();
     assert_eq!(
-        (e.pid, e.state, e.uids, e.gids, e.groups),
-        (12, 'Z', [990; 4], [5; 4], vec![4, 27, 990])
+        (e.pid, e.state, e.uids, e.gids, e.groups, e.threads),
+        (12, 'Z', [990; 4], [5; 4], vec![4, 27, 990], Some(3))
     );
+    assert_eq!(
+        parse_status(1, "State:\tS\nUid:\t1 1 1 1\nGid:\t1 1 1 1\n")
+            .unwrap()
+            .threads,
+        None
+    );
+    assert!(parse_status(1, "State:\tS\nUid:\t1 1 1 1\nGid:\t1 1 1 1\nThreads:\tx\n").is_none());
     assert!(parse_status(1, "State:\tS\nUid:\t1 2 3\nGid:\t1 1 1 1\n").is_none());
     assert!(parse_status(1, "Uid:\t1 1 1 1\nGid:\t1 1 1 1\n").is_none());
 }

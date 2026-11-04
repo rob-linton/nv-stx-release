@@ -57,6 +57,8 @@ struct Fake {
     fail: BTreeMap<String, Status>,
     /// After this call, set this unit to this active state.
     after: Option<(String, String, String)>,
+    /// The agent's active state after each `pause`, in order; once empty, a pause changes nothing.
+    settle: Vec<String>,
 }
 
 impl Fake {
@@ -220,6 +222,14 @@ impl Systemd for Fake {
             self.active.insert(unit, state);
         }
         out
+    }
+
+    fn pause(&mut self, _d: std::time::Duration) {
+        self.calls.push("pause".to_owned());
+        if !self.settle.is_empty() {
+            let next = self.settle.remove(0);
+            self.active.insert(A.to_owned(), next);
+        }
     }
 
     fn prepare(&mut self) -> Output {
@@ -413,6 +423,29 @@ fn enable_from_dormant() -> Vec<String> {
     ])
 }
 
+/// The repair sequence for an agent that is up (nv-stx's A1 ruling): query, daemon-reload, enable ×3, one settle read
+/// before the first and after each of `pauses` pauses, start the path units, verify. Never `prepare`, `reset-failed`
+/// or a `start` of the agent.
+fn repair_from(pauses: usize) -> Vec<String> {
+    let mut s = seq(&[
+        QUERY[0],
+        QUERY[1],
+        "daemon-reload",
+        "enable nv-stx-agent.service nv-stx-helper.path nv-stx-updater.path",
+        QUERY[0],
+        QUERY[1],
+    ]);
+    for _ in 0..pauses {
+        s.extend(seq(&["pause", QUERY[0], QUERY[1]]));
+    }
+    s.extend(seq(&[
+        "start nv-stx-helper.path nv-stx-updater.path",
+        QUERY[0],
+        QUERY[1],
+    ]));
+    s
+}
+
 /// The idle-core disable sequence: query, check A, stop paths, check B, stop agent, disable ×3, verify.
 fn disable_idle() -> Vec<String> {
     seq(&[
@@ -461,28 +494,14 @@ fn ct_dep_81_enable_on_an_enabled_core_makes_queries_only() {
 #[test]
 fn ct_dep_81_enable_converges_from_a_half_enabled_state() {
     // The agent is active but both path units are disabled and stopped: prepare would refuse (agent_uid_live), so
-    // it is skipped; the enablement is repaired and the path units are started explicitly.
+    // it is skipped; the enablement is repaired (no reset-failed, no start of the agent) and the path units are
+    // started explicitly.
     let fx = Fixture::new("c11");
     let mut fake = Fake::dormant();
     fake.set_enabled(A, "enabled").set_active(A, "active");
     let (code, _, err) = fx.run(Verb::Enable, &mut fake);
     assert_eq!(code, 0, "{err}");
-    assert_eq!(
-        fake.calls,
-        seq(&[
-            QUERY[0],
-            QUERY[1],
-            "daemon-reload",
-            "enable nv-stx-agent.service nv-stx-helper.path nv-stx-updater.path",
-            "reset-failed nv-stx-agent.service",
-            "start nv-stx-agent.service",
-            QUERY[0],
-            QUERY[1],
-            "start nv-stx-helper.path nv-stx-updater.path",
-            QUERY[0],
-            QUERY[1],
-        ])
-    );
+    assert_eq!(fake.calls, repair_from(0));
     // A failure in the repair case never stops the agent this run found active.
     let mut fake = Fake::dormant();
     fake.set_enabled(A, "enabled")
@@ -512,6 +531,96 @@ fn ct_dep_81_enable_resets_a_failed_unit_before_start() {
     assert_eq!(code, 0, "{err}");
     assert_eq!(fake.calls, enable_from_dormant());
     assert_eq!(fake.act(A), "active");
+}
+
+#[test]
+fn ct_dep_81_enable_while_activating_repairs_without_prepare_then_settles() {
+    // nv-stx's A1 ruling: an agent in auto-restart (or its own ExecStartPre in flight) is up; enable never runs a
+    // second prepare beside it, repairs the enablement and waits for the unit to settle at active.
+    let fx = Fixture::new("c12");
+    let mut fake = Fake::dormant();
+    fake.set_enabled(A, "enabled").set_active(A, "activating");
+    fake.settle = vec!["activating".to_owned(), "active".to_owned()];
+    let (code, out, err) = fx.run(Verb::Enable, &mut fake);
+    assert_eq!(code, 0, "{err}");
+    assert_eq!(fake.calls, repair_from(2));
+    assert!(!fake.calls.contains(&"prepare".to_owned()));
+    assert!(out.contains("without running prepare"), "{out}");
+    for u in CORE_UNITS {
+        assert_eq!(
+            (fake.en(u), fake.act(u)),
+            ("enabled".into(), "active".into())
+        );
+    }
+    // reloading and refreshing take the same path
+    for state in ["reloading", "refreshing"] {
+        let mut fake = Fake::dormant();
+        fake.set_enabled(A, "enabled").set_active(A, state);
+        fake.settle = vec!["active".to_owned()];
+        let (code, _, err) = fx.run(Verb::Enable, &mut fake);
+        assert_eq!(code, 0, "{state}: {err}");
+        assert_eq!(fake.calls, repair_from(1), "{state}");
+    }
+}
+
+#[test]
+fn ct_dep_81_enable_while_activating_that_settles_failed_is_15_without_a_second_prepare() {
+    let fx = Fixture::new("c13");
+    let mut fake = Fake::dormant();
+    fake.set_enabled(A, "enabled").set_active(A, "activating");
+    fake.settle = vec!["failed".to_owned()];
+    let (code, _, err) = fx.run(Verb::Enable, &mut fake);
+    assert_eq!(code, 15, "{err} {:?}", fake.calls);
+    assert!(err.contains("settled at \"failed\""), "{err}");
+    assert!(
+        !fake.calls.contains(&"prepare".to_owned()),
+        "{:?}",
+        fake.calls
+    );
+    assert!(
+        !fake.calls.contains(&ROLLBACK.to_owned()),
+        "{:?}",
+        fake.calls
+    );
+    assert!(
+        !fake
+            .calls
+            .iter()
+            .any(|c| c.starts_with("start ") || c.starts_with("reset-failed")),
+        "{:?}",
+        fake.calls
+    );
+}
+
+#[test]
+fn ct_dep_81_enable_while_activating_that_never_settles_is_12() {
+    let fx = Fixture::new("c14");
+    let mut fake = Fake::dormant();
+    fake.set_enabled(A, "enabled").set_active(A, "activating");
+    let (code, _, err) = fx.run(Verb::Enable, &mut fake);
+    assert_eq!(code, 12, "{err}");
+    let pauses = fake.calls.iter().filter(|c| *c == "pause").count();
+    assert_eq!(pauses, SETTLE_STEPS as usize, "{err}");
+    assert!(!fake.calls.contains(&"prepare".to_owned()));
+}
+
+#[test]
+fn ct_dep_81_enable_while_deactivating_or_unknown_is_refused_6_with_queries_only() {
+    let fx = Fixture::new("c15");
+    for state in ["deactivating", "maintenance", "no-such-state"] {
+        let mut fake = Fake::dormant();
+        fake.set_enabled(A, "enabled").set_active(A, state);
+        let (code, _, err) = fx.run(Verb::Enable, &mut fake);
+        assert_eq!(code, 6, "{state}: {err}");
+        assert_eq!(fake.calls, seq(&QUERY), "{state}: nothing is changed");
+        assert_eq!(fake.act(A), state);
+    }
+    // PRESERVE: the same core once the stop has completed (inactive) takes the dormant path and comes up
+    let mut fake = Fake::dormant();
+    fake.set_enabled(A, "enabled").set_active(A, "inactive");
+    let (code, _, err) = fx.run(Verb::Enable, &mut fake);
+    assert_eq!(code, 0, "{err}");
+    assert_eq!(fake.calls, enable_from_dormant());
 }
 
 #[test]

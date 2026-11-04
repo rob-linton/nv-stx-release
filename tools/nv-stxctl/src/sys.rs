@@ -179,6 +179,8 @@ pub(crate) trait Systemd {
     fn systemctl(&mut self, args: &[&str]) -> Output;
     /// `nv-stx-helper prepare`, bounded by [`PREPARE_BOUND`], output bounded by [`STDERR_CAP`].
     fn prepare(&mut self) -> Output;
+    /// Waits `d` between two state reads while a unit settles (the fake records it and steps its model instead).
+    fn pause(&mut self, d: Duration);
 }
 
 /// The production [`Systemd`]: executes the real binaries.
@@ -204,6 +206,10 @@ impl Systemd for HostSystemd {
             STDERR_CAP,
             STDERR_CAP,
         )
+    }
+
+    fn pause(&mut self, d: Duration) {
+        std::thread::sleep(d);
     }
 }
 
