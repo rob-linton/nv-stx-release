@@ -304,7 +304,7 @@ if(BUILD_TESTING AND NVSTX_NULL_BACKEND)
   # Task 2a: the probe against the null library. The null device is reported with SIMULATED engines; the paired run
   # with only mlx5_0 allowlisted reports no device (the allowlist is honoured, nothing is invented).
   add_test(NAME capability_probe_null
-           COMMAND bash -c "set -euo pipefail; o=$($1 $2 nvstx_null0); echo \"$o\"; echo \"$o\" | grep -q '\"null_backend\":true'; echo \"$o\" | grep -q '\"name\":\"nvstx_null0\"'; echo \"$o\" | grep -q '\"support\":\"SIMULATED\"'; p=$($1 $2 mlx5_0); echo \"$p\" | grep -q '\"devices\":\\[\\]'"
+           COMMAND bash -c "set -euo pipefail; o=$($1 $2 nvstx_null0); echo \"$o\"; grep -q '\"null_backend\":true' <<<\"$o\"; grep -q '\"name\":\"nvstx_null0\"' <<<\"$o\"; grep -q '\"support\":\"SIMULATED\"' <<<\"$o\"; p=$($1 $2 mlx5_0); grep -q '\"devices\":\\[\\]' <<<\"$p\""
                    _ $<TARGET_FILE:nvstx_capability_probe> $<TARGET_FILE:nvstx_nvidia_shim>)
 
   # Artifact checks: exports, NEEDED, glibc ceiling, build-id, RELRO/BIND_NOW.
