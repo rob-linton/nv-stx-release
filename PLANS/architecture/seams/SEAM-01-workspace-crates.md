@@ -740,13 +740,18 @@ into every crate of a kernel graph and a macro defined anywhere can be invoked f
       refused on any receiver in product code. Product code means a file that is not a dev target or a test-only file,
       and code outside `#[cfg(test)]`. Generic arguments on the type, with or without `::` (`<Ty<>>::ctor`,
       `<Ty::<>>::ctor`), are read by the typed patterns.
-      - The only receiver read is a row owner's own. A plain path ending in one of its row types passes
-        (`LbAdapterFixture::for_test`, `crate::test_doubles::LbAdapterFixture::for_test`), as does `Self` in the body
-        of an `impl` whose implementing type is exactly one of them, with no other `impl` in between.
+      - The only receiver read is a row owner's own. Two cases pass:
+        - a plain path ending in one of its row types, whose earlier segments are modules (`crate`, `self`,
+          `super`, lowercase names): `LbAdapterFixture::for_test`, `crate::test_doubles::LbAdapterFixture::for_test`;
+        - `Self` in the body of an `impl` whose implementing type, as the bracket-aware header reader reads it, is
+          exactly one of them, with no other `impl` in between.
       - Every other receiver is refused, the owner's included:
         - an associated-type route (`<<Option<Ty> as IntoIterator>::Item>::for_test`, `<T::Item>::for_test`);
+        - a type-like segment before the own name (`Self::LbAdapterFixture::for_test`,
+          `P::LbAdapterFixture::for_test` with `P: Pick<LbAdapterFixture = MetadataScope>`);
         - a path that starts after a `>` closing a qualified path (`<W<Ty> as Pick>::LbAdapterFixture::for_test`), a
           `$` or a non-ASCII byte;
+        - `Self` under a header that is not exactly an own type (a `where` clause, generic arguments);
         - a method call;
         - `Self` in an impl for another type (`impl Mk for Id<MetadataScope>`).
       - In test code the type-named routes still decide. So a package's test code can still reach a dev-only
@@ -775,6 +780,13 @@ into every crate of a kernel graph and a macro defined anywhere can be invoked f
       `Cargo.lock`, and adding it is a dependency-policy change.
     - The registry kinds of `TypedId::generate` are not in the body rule. The type-macro limit above stays for them,
       and the `&MintToken` seal (0.66) closes it structurally.
+    - An owner's own type name bound, in the owner itself, to a projection that no scanned text names
+      (`type LbAdapterFixture = <X as T>::Scope;` in CP-019). None exists in the tree. The feature seal keeps any such
+      call out of every artifact.
+    - Older than 0.62: a `#[path]` spelled with `./` (`#[path = "./x.rs"]`) beside a `#[cfg(test)]` `#[path]` to the
+      same file makes the scans read that file as test-only, because include paths are compared unnormalised
+      (/check-security LOW-B on 13291be7). It is recorded for a follow-up, and the feature seal keeps it out of
+      release builds.
   - **Evidence.** The `check-layers` probe matrix (base 7a887ea1, head 6403e16c, fixed) is in the 0.62 manifest.
     - Every shape tested now has at least one finding.
     - The generic default, the type macro, the pasted keyword, the qualified associated value and the pasted name
