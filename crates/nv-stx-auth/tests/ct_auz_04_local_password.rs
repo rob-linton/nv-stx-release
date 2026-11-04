@@ -345,6 +345,10 @@ struct MemStore {
     fail_rehash_write: AtomicBool,
     /// When set, only a call carrying a rehash answers `Stale` (a reset landed between the check and the write).
     reset_after_check: AtomicBool,
+    /// When set, only the check (a call without a rehash) fails with `OutcomeUnknown`.
+    check_outcome_unknown: AtomicBool,
+    /// When set, only a call carrying a rehash fails with `Unavailable`.
+    rehash_write_unavailable: AtomicBool,
 }
 
 impl LocalCredentialStore for MemStore {
@@ -376,8 +380,14 @@ impl LocalCredentialStore for MemStore {
         if self.reset_during_hash.load(Ordering::Relaxed) {
             return Ok(Recorded::Stale);
         }
+        if rehash.is_none() && self.check_outcome_unknown.load(Ordering::Relaxed) {
+            return Err(StoreError::OutcomeUnknown);
+        }
         if rehash.is_some() && self.fail_rehash_write.load(Ordering::Relaxed) {
             return Err(StoreError::OutcomeUnknown);
+        }
+        if rehash.is_some() && self.rehash_write_unavailable.load(Ordering::Relaxed) {
+            return Err(StoreError::Unavailable);
         }
         if rehash.is_some() && self.reset_after_check.load(Ordering::Relaxed) {
             return Ok(Recorded::Stale);
@@ -448,6 +458,8 @@ fn fixture() -> (LocalAccountAuthenticator<MemStore>, RealmId, SecretBytes) {
         reset_during_hash: AtomicBool::new(false),
         fail_rehash_write: AtomicBool::new(false),
         reset_after_check: AtomicBool::new(false),
+        check_outcome_unknown: AtomicBool::new(false),
+        rehash_write_unavailable: AtomicBool::new(false),
     };
     // the authenticator's policy is one step above the floor in t, so erin's floor verifier is stale
     let auth =
@@ -598,6 +610,77 @@ fn ct_auz_04_a_reset_during_the_hash_refuses_the_login() {
 /// or a failing store at the check costs the one Argon2id computation a wrong password costs, because the rehash is
 /// computed only after the check answers Current. A failed rehash write leaves the stored verifier, which still
 /// verifies, so the login stands; a reset landing between the check and the write refuses it.
+/// SEAM-14 0.15 §3.4 step 2 (nv-stx7's #607 owed clause, at login level): a stored verifier with a 15- or 17-byte
+/// salt, or with a `keyid` or `data` parameter, is never computed. The login answers `AUZ_LOGIN_FAILED` after exactly
+/// the one dummy computation a wrong password costs, and records nothing. A well-formed m/t/p verifier still logs in.
+#[test]
+fn ct_auz_04_a_malformed_stored_verifier_costs_one_dummy_computation() {
+    let pw = SecretBytes::new_password(b"correct horse battery staple").unwrap();
+    let realm = RealmId::from_bytes(id16(1)).unwrap();
+    let with_salt = |salt: &[u8]| {
+        let a = Argon2::new(
+            Algorithm::Argon2id,
+            Version::V0x13,
+            Params::new(19_456, 2, 1, Some(32)).unwrap(),
+        );
+        PhcString::from_stored(
+            a.hash_password_with_salt(pw_bytes(&pw), salt)
+                .unwrap()
+                .to_string(),
+        )
+    };
+    let genuine = with_salt(&[7u8; 16]);
+    let with_param = |extra: &str| {
+        PhcString::from_stored(
+            genuine
+                .as_str()
+                .replacen("p=1$", &format!("p=1,{extra}$"), 1),
+        )
+    };
+    let cases = [
+        ("salt15", with_salt(&[7u8; 15])),
+        ("salt17", with_salt(&[7u8; 17])),
+        ("keyid", with_param("keyid=AAAAAA")),
+        ("data", with_param("data=AAAAAA")),
+        ("good", genuine.clone()),
+    ];
+    let records = cases
+        .iter()
+        .enumerate()
+        .map(|(i, (login, v))| {
+            let n = u8::try_from(i + 1).unwrap();
+            (
+                LoginName::new(login).unwrap(),
+                record(n, realm, v.clone(), CredentialState::Active),
+            )
+        })
+        .collect();
+    let store = MemStore {
+        records,
+        verified: Mutex::new(Vec::new()),
+        fail_record: AtomicBool::new(false),
+        reset_during_hash: AtomicBool::new(false),
+        fail_rehash_write: AtomicBool::new(false),
+        reset_after_check: AtomicBool::new(false),
+        check_outcome_unknown: AtomicBool::new(false),
+        rehash_write_unavailable: AtomicBool::new(false),
+    };
+    let auth = LocalAccountAuthenticator::new(store, floor()).unwrap();
+    let cost = |login: &str| {
+        let before = auth.hash_stats().computed;
+        let r = auth.verify(realm, &LoginName::new(login).unwrap(), &pw);
+        (r.is_ok(), auth.hash_stats().computed - before)
+    };
+    // DENY: each malformed form fails after exactly one (dummy) computation, and nothing is recorded
+    for login in ["salt15", "salt17", "keyid", "data"] {
+        assert_eq!(cost(login), (false, 1), "{login}");
+    }
+    assert!(auth.store().verified.lock().unwrap().is_empty());
+    // PRESERVE: the well-formed m/t/p verifier at the policy logs in after one computation and is recorded
+    assert_eq!(cost("good"), (true, 1));
+    assert_eq!(auth.store().verified.lock().unwrap().len(), 1);
+}
+
 #[test]
 fn ct_auz_04_a_refused_match_costs_what_a_wrong_password_costs() {
     let (auth, realm, pw) = fixture();
@@ -625,6 +708,18 @@ fn ct_auz_04_a_refused_match_costs_what_a_wrong_password_costs() {
     auth.store().fail_record.store(true, Ordering::Relaxed);
     assert_eq!(cost(&pw), (Err(AuthError::LoginFailed), 1), "store failure");
     auth.store().fail_record.store(false, Ordering::Relaxed);
+    // DENY: the same with an unknown outcome at the check (OutcomeUnknown is never shown after a match)
+    auth.store()
+        .check_outcome_unknown
+        .store(true, Ordering::Relaxed);
+    assert_eq!(
+        cost(&pw),
+        (Err(AuthError::LoginFailed), 1),
+        "unknown outcome at the check"
+    );
+    auth.store()
+        .check_outcome_unknown
+        .store(false, Ordering::Relaxed);
     assert!(auth.store().verified.lock().unwrap().is_empty());
     // DENY: a reset between the check and the rehash write still refuses (two computations: the window is the
     // write's own, after a check that answered Current)
@@ -648,6 +743,14 @@ fn ct_auz_04_a_refused_match_costs_what_a_wrong_password_costs() {
     let got = r.expect("the login stands when only the rehash write fails");
     auth.store()
         .fail_rehash_write
+        .store(false, Ordering::Relaxed);
+    // PRESERVE: the same with the rehash write refused before it was written (Unavailable)
+    auth.store()
+        .rehash_write_unavailable
+        .store(true, Ordering::Relaxed);
+    assert_eq!(cost(&pw), (Ok(got), 2), "rehash write Unavailable");
+    auth.store()
+        .rehash_write_unavailable
         .store(false, Ordering::Relaxed);
     // PRESERVE: the current credential verifies with the check and the rehash recorded
     let (r2, n2) = cost(&pw);
