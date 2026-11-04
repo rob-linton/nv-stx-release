@@ -203,12 +203,19 @@ fn q4_a_cargo_toml_version_that_differs_is_refused() {
 #[test]
 fn preserve_a_committed_project_builds_a_recorded_aarch64_artifact() {
     let p = scaffold("ok");
-    // This test runs inside the builder runner's `test` sandbox: network off already, in a nested unmapped user
-    // namespace where a further `unshare -rn` is refused (measured 1 Nov 2026, build 20261101T193139Z-845da25ddb20:
-    // "unshare: Operation not permitted", and the pipeline refused the release build, fail-closed). So the build
-    // runs with `--allow-cargo-offline`, and the record must break exactly one rule, the one that sandbox forces:
-    // a release record without the pipeline's own netns (INV-WS-29). A netns-isolated plugin record needs
-    // `nv-stx-plugin` run outside that sandbox (a runner `pack` mode, slice 3).
+    // This test runs inside the builder runner's `test` sandbox, network off already. Whether the pipeline can make
+    // its own netns there depends on that sandbox, so the test asks the kernel itself (an oracle independent of the
+    // pipeline's `netns_available`):
+    // - unmapped user namespace (the runner before 4 November 2026): a further `unshare -rn` is refused (measured
+    //   1 Nov 2026, build 20261101T193139Z-845da25ddb20: "unshare: Operation not permitted"). The build runs with
+    //   `--allow-cargo-offline`, and the record breaks exactly one rule, the one that sandbox forces: a release record
+    //   without the pipeline's own netns (INV-WS-29);
+    // - the builder's uid mapped (the runner since 4 November 2026, measured on the aarch64 builder: a nested
+    //   `unshare -rn true` succeeds): the pipeline isolates the build itself, and the record is clean, `offline`.
+    let nested_netns = std::process::Command::new("unshare")
+        .args(["-rn", "true"])
+        .status()
+        .is_ok_and(|s| s.success());
     let (code, out, err) = pack(
         &p,
         &[
@@ -227,12 +234,17 @@ fn preserve_a_committed_project_builds_a_recorded_aarch64_artifact() {
     let r: nv_stx_testkit::build_record::BuildRecord =
         serde_json::from_slice(&std::fs::read(&record_path).unwrap()).unwrap();
     let errors = nv_stx_testkit::build_record::build_record_errors(&r);
-    assert_eq!(
-        errors,
-        ["release builds need network isolation (INV-WS-29, CT-WS-17)"],
-        "record errors"
-    );
-    assert_eq!(r.builder.network, "cargo-offline");
+    if nested_netns {
+        assert!(errors.is_empty(), "record errors: {errors:?}");
+        assert_eq!(r.builder.network, "offline");
+    } else {
+        assert_eq!(
+            errors,
+            ["release builds need network isolation (INV-WS-29, CT-WS-17)"],
+            "record errors"
+        );
+        assert_eq!(r.builder.network, "cargo-offline");
+    }
     assert_eq!(r.builder.kind, "native-aarch64");
     assert_eq!(r.artifact_class, "card");
     assert_eq!(r.target, AARCH64);
