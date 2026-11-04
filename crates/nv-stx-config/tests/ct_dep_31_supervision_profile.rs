@@ -257,6 +257,94 @@ fn ct_dep_31_the_schema_declares_exactly_the_parsers_members() {
     );
 }
 
+/// The `| Rn | … |` row of the §3.22 rule table.
+fn rule_row(rule: &str) -> String {
+    let table = section("| Rule | A profile must |", "Recovery tooling rules:");
+    let want = format!("| {rule} | ");
+    table
+        .lines()
+        .find(|l| l.starts_with(want.as_str()))
+        .unwrap_or_else(|| panic!("harness: no {rule} row in §3.22 (NO DATA)"))
+        .to_owned()
+}
+
+/// The schema's `pattern` at a JSON pointer.
+fn schema_pattern(schema: &Value, pointer: &str) -> String {
+    schema
+        .pointer(pointer)
+        .and_then(Value::as_str)
+        .unwrap_or_else(|| panic!("harness: no schema pattern at {pointer} (NO DATA)"))
+        .to_owned()
+}
+
+#[test]
+fn ct_dep_31_the_schema_patterns_follow_the_rule_table() {
+    // The expected patterns are built from the §3.22 rule rows (the document, a source independent of the schema):
+    // each row must state the name class or prefix, and `[!-~]` encodes R4's "no whitespace or control byte".
+    let schema: Value =
+        serde_json::from_str(&read("schemas/config/supervision-profile.v1.schema.json")).unwrap();
+    let class = "[a-z0-9-]";
+    let r2 = rule_row("R2");
+    assert!(
+        r2.contains(&format!(
+            "`nv-stx-` plus `{class}`, an optional `@` template marker, then `.service` or `.socket`"
+        )),
+        "R2 row: {r2}"
+    );
+    let core_unit = format!("^nv-stx-{class}+\\.service$");
+    let any_unit = format!("^nv-stx-{class}+@?\\.(service|socket)$");
+    let r5 = rule_row("R5");
+    assert!(
+        r5.contains(&format!("`nvstx-` plus `{class}`")),
+        "R5 row: {r5}"
+    );
+    let r4 = rule_row("R4");
+    assert!(r4.contains("no whitespace or control byte"), "R4 row: {r4}");
+    let under = |member: &str, prefix: &str| {
+        assert!(
+            r4.contains(&format!("`{member}`")) && r4.contains(&format!("under `{prefix}`")),
+            "R4 row does not put {member} under {prefix}: {r4}"
+        );
+        format!("^{prefix}[!-~]+$")
+    };
+    let r9 = rule_row("R9");
+    assert!(r9.contains("a `GET /…` route"), "R9 row: {r9}");
+    let p = "/properties/core/properties";
+    let cases = [
+        (format!("{p}/unit/pattern"), core_unit.clone()),
+        (
+            format!("{p}/logs/properties/journald_unit/pattern"),
+            core_unit.clone(),
+        ),
+        (format!("{p}/restart/prefixItems/2/pattern"), core_unit),
+        ("/properties/role_units/items/pattern".to_owned(), any_unit),
+        (format!("{p}/user/pattern"), format!("^nvstx-{class}+$")),
+        (
+            format!("{p}/executable/pattern"),
+            under("core.executable", "/usr/lib/nv-stx/core/bin/"),
+        ),
+        (
+            format!("{p}/readiness/properties/local_socket/pattern"),
+            under("core.readiness.local_socket", "/run/nv-stx/"),
+        ),
+        (
+            "/properties/state_file/pattern".to_owned(),
+            under("state_file", "/run/nv-stx/"),
+        ),
+        (
+            format!("{p}/logs/properties/dir/pattern"),
+            under("core.logs.dir", "/var/lib/nv-stx/"),
+        ),
+        (
+            format!("{p}/readiness/properties/route/pattern"),
+            "^GET /[!-~]*$".to_owned(),
+        ),
+    ];
+    for (pointer, want) in &cases {
+        assert_eq!(&schema_pattern(&schema, pointer), want, "{pointer}");
+    }
+}
+
 /// The shipped profile with one change at `path` (a JSON pointer); `None` removes the member.
 fn with(path: &str, value: Option<Value>) -> String {
     let mut v = shipped();
