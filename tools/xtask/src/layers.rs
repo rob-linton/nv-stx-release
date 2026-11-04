@@ -3735,6 +3735,106 @@ fn package_symlinks(dir: &Path) -> Vec<PathBuf> {
 /// The sealed names a re-export from an exempt place must not rename (CT-WS-66, SEAM-01 0.59).
 const BUFFER_SEALED_NAMES: [&str; 3] = ["mint", "seal_record", "set_written"];
 
+/// Standard-library macros (and the keywords before a `!(..)` negation) that may take a sealed entry point as an
+/// argument in an exempt place: they expand to expressions, never to items (CT-WS-66, SEAM-01 0.59).
+const EXEMPT_PLACE_ARG_MACROS: &[&str] = &[
+    "assert",
+    "assert_eq",
+    "assert_ne",
+    "debug_assert",
+    "debug_assert_eq",
+    "debug_assert_ne",
+    "matches",
+    "format",
+    "format_args",
+    "write",
+    "writeln",
+    "print",
+    "println",
+    "eprint",
+    "eprintln",
+    "panic",
+    "unreachable",
+    "todo",
+    "unimplemented",
+    "vec",
+    "dbg",
+    "if",
+    "while",
+    "match",
+    "return",
+    "let",
+    "in",
+    "else",
+    "break",
+    "await",
+];
+
+/// The text inside the delimiter that opens at `open` (a byte index of `(`, `[` or `{` in `code`), up to its
+/// matching close; `None` when it never closes.
+fn delimited(code: &str, open: usize) -> Option<&str> {
+    let mut depth = 0usize;
+    for (i, ch) in code.get(open..)?.char_indices() {
+        match ch {
+            '(' | '[' | '{' => depth += 1,
+            ')' | ']' | '}' => {
+                depth = depth.checked_sub(1)?;
+                if depth == 0 {
+                    return code.get(open + 1..open + i);
+                }
+            }
+            _ => {}
+        }
+    }
+    None
+}
+
+/// SEAM-01 INV-WS-40 (CT-WS-66, since 0.59): macros in the exempt places, over [`scan_code`] text. A macro expands
+/// where it is invoked, so its text can sit outside the place the re-export rules read (a `macro_rules!` in
+/// transport's `lib.rs` invoked in `mint.rs` that declares `pub mod alias { pub use super::mint; }`). Refused: a
+/// `macro_rules!` whose body declares a module or an import (`mod`, `use`), and a call of any macro but the
+/// expression-only standard ones ([`EXEMPT_PLACE_ARG_MACROS`]) with a sealed name among its arguments (a macro defined
+/// elsewhere, given `mint`, can build the path). A body that never closes is refused too.
+fn exempt_macro_violations(code: &str) -> Vec<String> {
+    let mut v = Vec::new();
+    let (Ok(def), Ok(call), Ok(item)) = (
+        Regex::new(r"\bmacro_rules\s*!\s*([A-Za-z_][A-Za-z0-9_]*)\s*[(\[{]"),
+        Regex::new(r"\b([A-Za-z_][A-Za-z0-9_]*)\s*!\s*[(\[{]"),
+        Regex::new(r"\b(?:mod|use)\b"),
+    ) else {
+        return vec!["the CT-WS-66 macro patterns did not compile".to_owned()];
+    };
+    let sealed = |s: &str| {
+        s.split(|ch: char| !(ch == '_' || ch.is_ascii_alphanumeric()))
+            .any(|w| BUFFER_SEALED_NAMES.contains(&w))
+    };
+    for c in def.captures_iter(code) {
+        let name = c.get(1).map_or("", |m| m.as_str());
+        let open = c.get(0).map_or(0, |m| m.end().saturating_sub(1));
+        match delimited(code, open) {
+            Some(body) if item.is_match(body) => v.push(format!(
+                "defines macro {name}! whose body declares a module or an import, which can re-export an entry point \
+                 wherever it is invoked"
+            )),
+            Some(_) => {}
+            None => v.push(format!("defines macro {name}! whose body does not close")),
+        }
+    }
+    for c in call.captures_iter(code) {
+        let name = c.get(1).map_or("", |m| m.as_str());
+        if name == "macro_rules" || EXEMPT_PLACE_ARG_MACROS.contains(&name) {
+            continue;
+        }
+        let open = c.get(0).map_or(0, |m| m.end().saturating_sub(1));
+        if delimited(code, open).is_none_or(sealed) {
+            v.push(format!(
+                "invokes {name}! with a sealed entry point among its arguments, from which the macro can build a path"
+            ));
+        }
+    }
+    v
+}
+
 /// SEAM-01 INV-WS-40 (CT-WS-66, since 0.59; SEAM-09 INV-TR-45): the places [`buffer_seal_violations`] exempts may name
 /// the sealed entry points, but must not hand them on under a name the scan does not know. The fn `mint::mint` needs
 /// the most care: its callers write `mint::<K>`, which the scan allows for the kernel's ID minter, so any path that
@@ -3818,6 +3918,11 @@ fn buffer_reexport_violations(
             }
         }
     }
+    v.extend(
+        exempt_macro_violations(&code)
+            .into_iter()
+            .map(|e| format!("{pkg} {rel} {e}: {why}")),
+    );
     for c in re.captures_iter(&code) {
         let meta = c.get(3).is_some();
         // A `$v use` has no `pub(..)` group, so it counts as escaping; a `use` without `pub` is private.
@@ -7490,17 +7595,28 @@ mod tests {
                 "src/lib.rs",
                 "#[cfg(feature = \"mint\")]\npub use mint::alias;",
             ),
-            // #ws66 gate MED: macro metavariables in the path and in the visibility
+            // #ws66 gate MED: macro metavariables in the path and in the visibility (a macro body's text; the
+            // macro rules below refuse the definition and the call on their own)
             (
                 K,
                 "src/resources/buffers/mod.rs",
-                "macro_rules! re { ($m:ident, $f:ident) => { pub(crate) use nv_stx_transport::$m::$f; }; }\nre!(mint, mint);",
+                "pub(crate) use nv_stx_transport::$m::$f;",
             ),
+            (T, "src/lib.rs", "$v use crate::verify::seal_record;"),
+            // #ws66 fourth gate HIGH: a macro expands where it is invoked. A body that declares a module or an import,
+            // and a call that hands a macro a sealed name, are refused in the exempt places.
             (
                 T,
                 "src/lib.rs",
-                "macro_rules! re { ($v:vis) => { $v use crate::verify::seal_record; }; }\nre!(pub);",
+                "macro_rules! hand { () => { pub mod alias { pub use super::mint; } }; }",
             ),
+            (
+                K,
+                "src/resources/buffers/mod.rs",
+                "macro_rules! h { () => { use nv_stx_transport::verify as v; }; }",
+            ),
+            (K, "src/resources/buffers/mod.rs", "hand!(mint, mint);"),
+            (T, "src/mint.rs", "crate::forge![seal_record];"),
             // #ws66 gate advisory: a second copy of the module under another name
             (
                 T,
@@ -7524,7 +7640,7 @@ mod tests {
             (
                 K,
                 "src/resources/buffers/mod.rs",
-                "macro_rules! al { ($m:ident, $a:ident) => { use nv_stx_transport::$m as $a; }; }\nal!(mint, m);",
+                "use nv_stx_transport::$m as $a;",
             ),
             // fail closed: a tree the reader cannot parse that names a sealed entry point
             (T, "src/lib.rs", "pub use crate::verify::{seal_record as};"),
@@ -7592,6 +7708,17 @@ mod tests {
                 T,
                 "src/local_ipc/seqpacket/tests.rs",
                 "let path = d.join(\"rpc.sock\");\nconst S: &str = include_str!(\"x.txt\");\nfn mint_window() {}",
+            ),
+            // the real class! macro (impls only) and std macros taking an entry point
+            (
+                T,
+                "src/class.rs",
+                "macro_rules! class {\n    ($t:ty, $tag:ident) => {\n        impl sealed::Sealed for $t {}\n        impl BufferClass for $t {\n            const TAG: BufferClassTag = BufferClassTag::$tag;\n        }\n    };\n}\nclass!(Raw, Raw);",
+            ),
+            (
+                T,
+                "src/verify.rs",
+                "fn t() { assert!(seal_record(buf(4096), &m).is_ok()); assert_eq!(b.set_written(1), Ok(())); if !(mint::<Raw>(x).is_ok()) {} }",
             ),
             (T, "src/lib.rs", "pub use crate::buffer::{TypedBuf as};"),
             (T, "src/verify.rs", "fn t() { use crate::mint::mint; }"),
