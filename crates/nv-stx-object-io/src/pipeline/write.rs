@@ -1,8 +1,8 @@
 //! The write path's stage wiring (SEAM-05 §8 "Pipelining"; W1-W7; D36 rule (b)):
 //!
 //! ```text
-//! input ─► stage (N workers) ─► durability (one group-commit task) ─► publish (M workers) ─► acks
-//!              │ per-object failure ─────────────────────────────────────────────────────────►┘
+//! input ─► stage (N workers) ─► durability (one group-commit task) ─► publish (M workers)
+//!   │ each object's WriteTicket answers it once, from whichever stage it ends in ──────────────► acks
 //! ```
 //!
 //! Each arrow is a bounded channel, so a slow stage pushes back instead of a queue growing, and each stage has its
@@ -16,19 +16,30 @@
 //!   ambiguous commit is resolved by the caller's `CommitId` reconciliation (SEAM-05 OD-IO-19 (a)).
 //! - If the ack receiver is dropped, the path stops taking new work. Objects already flushed but not yet published
 //!   are never published or acknowledged; they remain staged data for abandoned-staging cleanup (WP-D0-13 task 6).
+//! - Every object is answered exactly once, even when it is lost (SEAM-05 INV-IO-39: worker death is not completion).
+//!   [`WriteInput::send`] reserves the object's place on the ack channel before it accepts the object, and the object
+//!   carries that place as its [`WriteTicket`] through every stage. A stage worker that panics drops the object it held
+//!   (tokio drops the task's future), and a stage that has ended drops what is still queued for it; either way the
+//!   ticket answers the object with `lost` for its [`LostAt`], at once and without waiting for room. A caller waiting
+//!   for an object's acknowledgement therefore never waits for an object nobody holds any more.
+//! - A panicked worker is replaced per [`WriteConfig::respawn`], and [`WritePath::health`] reports a stage with no live
+//!   worker (`pipeline::health`).
 
 use std::convert::Infallible;
 use std::future::Future;
 use std::num::NonZeroU32;
+use std::ops::{Deref, DerefMut};
 use std::sync::Arc;
 
 use tokio::sync::mpsc;
+use tokio::sync::mpsc::error::SendError;
 use tokio::task::JoinHandle;
 
 use super::batch::Batch;
-use super::durable::{BatchLimits, spawn_batch_stage};
+use super::durable::{BatchLimits, spawn_supervised_batch_stage};
 use super::export::StageSource;
-use super::stage::{channel, spawn_routing_stage, spawn_stage};
+use super::health::{BoardSlot, HealthBoard};
+use super::stage::{Respawn, channel, spawn_supervised_sink, spawn_supervised_stage};
 // SEAM-18 INV-TEL-31: the workspace's one stage meter (§3.12.1); relaxed atomics, no allocation or lock
 use nv_stx_telemetry::stage::{Stage, StageMeter};
 
@@ -64,12 +75,177 @@ pub struct WriteConfig {
     /// Capacity of each inter-stage channel.
     pub depth: usize,
     pub batch: BatchLimits,
+    /// How each stage replaces a worker that panicked (`stage::DEFAULT_RESPAWN` in service). A `max` above 0 needs
+    /// tokio's time driver, which the durability stage's linger needs anyway.
+    pub respawn: Respawn,
+}
+
+impl WriteConfig {
+    /// The ack channel's capacity: the most objects the path can hold at once (the three inter-stage channels and the
+    /// ack channel itself, the stage and publish workers, and two batches: the one filling and the one flushing). A
+    /// send therefore waits for an ack slot only when the caller is not reading acks, which is the backpressure.
+    fn ack_capacity(&self) -> usize {
+        let depth = self.depth.max(1);
+        depth
+            .saturating_mul(4)
+            .saturating_add(self.stage_workers.max(1))
+            .saturating_add(self.publish_workers.max(1))
+            .saturating_add(self.batch.max_items.max(1).saturating_mul(2))
+    }
+}
+
+/// An object's key and its reserved place on the ack channel.
+type Answer<K, A, E> = (K, mpsc::OwnedPermit<Ack<K, A, E>>);
+
+/// One object's claim on its acknowledgement: a reserved place on the ack channel and the object's key. It travels
+/// with the object from [`WriteInput::send`] to its end and answers it exactly once: [`ack`](Self::ack) with the
+/// object's outcome, or, dropped unanswered (the object was lost), with `lost` for the place it was lost. Answering
+/// never waits (the place was reserved) and takes no lock.
+pub struct WriteTicket<K, A, E> {
+    answer: Option<Answer<K, A, E>>,
+    at: LostAt,
+    lost: fn(LostAt) -> E,
+}
+
+impl<K, A, E> WriteTicket<K, A, E> {
+    fn ack(mut self, bytes: u64, result: Result<A, E>) {
+        if let Some((key, place)) = self.answer.take() {
+            place.send(Ack { key, bytes, result });
+        }
+    }
+}
+
+impl<K, A, E> Drop for WriteTicket<K, A, E> {
+    fn drop(&mut self) {
+        // SEAM-05 INV-IO-39: an object nobody holds any more is answered as lost, never left for its caller to wait on.
+        // This may run while a stage worker's task is dropped after its panic; `lost` must not panic.
+        if let Some((key, place)) = self.answer.take() {
+            place.send(Ack {
+                key,
+                bytes: 0,
+                result: Err((self.lost)(self.at)),
+            });
+        }
+    }
+}
+
+impl<K, A, E> std::fmt::Debug for WriteTicket<K, A, E> {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("WriteTicket")
+            .field("armed", &self.answer.is_some())
+            .field("at", &self.at)
+            .finish_non_exhaustive()
+    }
+}
+
+/// A staged record on its way through durability to publication, with its object's ticket. It dereferences to the
+/// record, so `flush` reads and stamps records through it; the ticket is never reachable from a flush.
+pub struct Staged<S, K, A, E> {
+    record: S,
+    /// The object's logical bytes (`bytes_of` at staging).
+    bytes: u64,
+    ticket: WriteTicket<K, A, E>,
+}
+
+impl<S, K, A, E> Staged<S, K, A, E> {
+    /// The staged record.
+    pub fn record(&self) -> &S {
+        &self.record
+    }
+}
+
+impl<S, K, A, E> Deref for Staged<S, K, A, E> {
+    type Target = S;
+    fn deref(&self) -> &S {
+        &self.record
+    }
+}
+
+impl<S, K, A, E> DerefMut for Staged<S, K, A, E> {
+    fn deref_mut(&mut self) -> &mut S {
+        &mut self.record
+    }
+}
+
+impl<S: std::fmt::Debug, K, A, E> std::fmt::Debug for Staged<S, K, A, E> {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("Staged")
+            .field("record", &self.record)
+            .field("bytes", &self.bytes)
+            .finish_non_exhaustive()
+    }
+}
+
+fn staged_bytes<S, K, A, E>(s: &Staged<S, K, A, E>) -> u64 {
+    s.bytes
+}
+
+/// The write path's input. [`send`](Self::send) accepts one object and guarantees it exactly one acknowledgement.
+pub struct WriteInput<I, K, A, E> {
+    tx: mpsc::Sender<(I, WriteTicket<K, A, E>)>,
+    acks: mpsc::Sender<Ack<K, A, E>>,
+    key_of: fn(&I) -> K,
+    lost: fn(LostAt) -> E,
+}
+
+impl<I, K, A, E> Clone for WriteInput<I, K, A, E> {
+    fn clone(&self) -> Self {
+        Self {
+            tx: self.tx.clone(),
+            acks: self.acks.clone(),
+            key_of: self.key_of,
+            lost: self.lost,
+        }
+    }
+}
+
+impl<I, K, A, E> std::fmt::Debug for WriteInput<I, K, A, E> {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("WriteInput")
+            .field("closed", &self.tx.is_closed())
+            .finish_non_exhaustive()
+    }
+}
+
+impl<I, K, A, E> WriteInput<I, K, A, E> {
+    /// Sends one object into the path. Waits while the path is full or the caller has not read enough acks.
+    ///
+    /// Cancellation safety: the object's ack place and its place in the path are both reserved first, and only then is
+    /// its ticket made and the object sent, with no await in between. A send cancelled while it waits therefore drops
+    /// only reservations: the object was never accepted and is never answered (no phantom ack for its key).
+    ///
+    /// # Errors
+    /// The object back, unaccepted and unanswered, when the path has stopped or the acks were dropped.
+    pub async fn send(&self, object: I) -> Result<(), SendError<I>> {
+        let Ok(place) = self.acks.clone().reserve_owned().await else {
+            return Err(SendError(object));
+        };
+        let Ok(room) = self.tx.reserve().await else {
+            return Err(SendError(object));
+        };
+        let key = (self.key_of)(&object);
+        room.send((
+            object,
+            WriteTicket {
+                answer: Some((key, place)),
+                at: LostAt::Staging,
+                lost: self.lost,
+            },
+        ));
+        Ok(())
+    }
+
+    /// Whether the path has stopped taking objects.
+    pub fn is_closed(&self) -> bool {
+        self.tx.is_closed()
+    }
 }
 
 /// The three stage meters, named by SEAM-18 §3.12.1's closed write set: a bench line reports them as
 /// `Stage::{Stage, Durability, Publish}` with `Dir::Write` (`nv_stx_telemetry::stage::StageLine`). The set's `ack`
-/// stage is metered where acknowledgements are consumed (the S3 response path, WP-D0-13 S2b-2); until then the publish
-/// meter's `blocked_out_ns` is the caller's backpressure, because publish blocks on the ack channel.
+/// stage is metered where acknowledgements are consumed (the S3 response path, WP-D0-13 S2b-2). An acknowledgement
+/// goes through the place its send reserved, so publish never blocks on the ack channel: the caller's backpressure
+/// shows as [`WriteInput::send`] waiting for a place.
 #[derive(Clone, Debug)]
 pub struct WriteMeters {
     pub stage: Arc<StageMeter>,
@@ -110,22 +286,26 @@ impl WriteMeters {
 /// sends everything before reading stalls once the path holds its capacity: that is the backpressure, not a leak.
 #[derive(Debug)]
 pub struct WritePath<I, K, A, E> {
-    pub input: mpsc::Sender<I>,
+    pub input: WriteInput<I, K, A, E>,
     pub acks: mpsc::Receiver<Ack<K, A, E>>,
     pub meters: WriteMeters,
     pub tasks: WriteTasks,
+    /// The live workers of `Stage::{Stage, Durability, Publish}`; `subscribe()` for the path's
+    /// [`Health`](super::health::Health), which changes only on a change.
+    pub health: Arc<HealthBoard>,
 }
 
 /// The path's tasks. They end once `input` is dropped and every object has been handed on.
 #[derive(Debug)]
 pub struct WriteTasks {
     stage: JoinHandle<Result<(), Infallible>>,
-    durability: JoinHandle<()>,
+    durability: JoinHandle<Result<(), Infallible>>,
     publish: JoinHandle<Result<(), Infallible>>,
 }
 
 impl WriteTasks {
-    /// Wait for every stage to end. A stage that panicked re-raises its panic here.
+    /// Wait for every stage to end. A stage re-raises here a worker panic that no replacement answered (past the
+    /// respawn cap, or while the stage was ending); a panic answered by a replacement was contained and logged.
     pub async fn join(self) {
         let resume = |e: tokio::task::JoinError| std::panic::resume_unwind(e.into_panic());
         if let Err(e) = self.stage.await {
@@ -140,28 +320,30 @@ impl WriteTasks {
     }
 }
 
-fn acked_bytes<K, A, E>(a: &Ack<K, A, E>) -> u64 {
-    if a.result.is_ok() { a.bytes } else { 0 }
-}
-
 /// Start the write path.
 ///
-/// - `stage` writes one object's records (not yet durable) and returns the staged record, or the object's key and
-///   failure.
-/// - `flush` makes a batch of staged records durable with one flush and returns the batch with the outcome.
+/// - `stage` writes one object's records (not yet durable) and returns the staged record, or the object's failure.
+/// - `flush` makes a batch of staged records durable with one flush and returns the batch with the outcome. It reaches
+///   each record through its [`Staged`] (which dereferences to it).
 /// - `publish` publishes one durable object and returns its acknowledgement value.
-/// - `bytes_of` and `key_of` read a staged record's logical bytes and key. Logical bytes are the object's payload
-///   as the client sent it, never the encoded record's size (framing, block CRCs, padding), so every stage meter and
-///   `Ack.bytes` count what D36 T1 counts.
+/// - `bytes_of` reads a staged record's logical bytes, and `key_of` an object's key. Logical bytes are the object's
+///   payload as the client sent it, never the encoded record's size (framing, block CRCs, padding), so every stage
+///   meter and `Ack.bytes` count what D36 T1 counts.
+/// - `lost` is the failure an object is answered with when the path lost it (a stage worker panicked while holding it,
+///   or a stage ended with it queued): an internal failure, never a success. For [`LostAt::Publish`] the publication
+///   may have committed, so the caller treats that outcome as unknown and reconciles by `CommitId`.
+///
+/// Call it inside a tokio runtime with the time driver enabled (the linger and the respawn backoff need it; with
+/// `cfg.respawn.max > 0` a runtime without it panics here, at the start).
 #[allow(clippy::too_many_arguments)]
 pub fn start_write_path<I, S, K, A, E, St, StFut, Fl, FlFut, Pu, PuFut>(
     cfg: WriteConfig,
     bytes_of: fn(&S) -> u64,
-    key_of: fn(&S) -> K,
+    key_of: fn(&I) -> K,
     stage: St,
     flush: Fl,
     publish: Pu,
-    _lost: fn(LostAt) -> E,
+    lost: fn(LostAt) -> E,
 ) -> WritePath<I, K, A, E>
 where
     I: Send + 'static,
@@ -170,71 +352,89 @@ where
     A: Send + 'static,
     E: Clone + Send + 'static,
     St: Fn(I) -> StFut + Send + Sync + 'static,
-    StFut: Future<Output = Result<S, (K, E)>> + Send,
-    Fl: Fn(Batch<S>) -> FlFut + Send + Sync + 'static,
-    FlFut: Future<Output = (Batch<S>, Result<(), E>)> + Send,
+    StFut: Future<Output = Result<S, E>> + Send,
+    Fl: Fn(Batch<Staged<S, K, A, E>>) -> FlFut + Send + Sync + 'static,
+    FlFut: Future<Output = (Batch<Staged<S, K, A, E>>, Result<(), E>)> + Send,
     Pu: Fn(S) -> PuFut + Send + Sync + 'static,
     PuFut: Future<Output = Result<A, E>> + Send,
 {
+    cfg.respawn.require_timer();
     let meters = WriteMeters {
         stage: Arc::new(StageMeter::new()),
         durability: Arc::new(StageMeter::new()),
         publish: Arc::new(StageMeter::new()),
     };
-    let (input, in_rx) = channel::<I>(cfg.depth);
-    let (dur_tx, dur_rx) = channel::<S>(cfg.depth);
-    let (pub_tx, pub_rx) = channel::<(S, Result<(), E>)>(cfg.depth);
-    let (ack_tx, acks) = channel::<Ack<K, A, E>>(cfg.depth);
+    let health = HealthBoard::new(&[Stage::Stage, Stage::Durability, Stage::Publish]);
+    let slot = |index| {
+        Some(BoardSlot {
+            board: Arc::clone(&health),
+            index,
+        })
+    };
+    let (input, in_rx) = channel::<(I, WriteTicket<K, A, E>)>(cfg.depth);
+    let (dur_tx, dur_rx) = channel::<Staged<S, K, A, E>>(cfg.depth);
+    let (pub_tx, pub_rx) = channel::<(Staged<S, K, A, E>, Result<(), E>)>(cfg.depth);
+    let (ack_tx, acks) = mpsc::channel::<Ack<K, A, E>>(cfg.ack_capacity());
 
-    let failed = ack_tx.clone();
-    let stage = spawn_routing_stage(
+    let stage = spawn_supervised_stage(
         meters.stage.clone(),
         cfg.stage_workers,
         in_rx,
         dur_tx,
-        bytes_of,
-        move |item| {
-            let fut = stage(item);
-            let failed = failed.clone();
+        staged_bytes::<S, K, A, E>,
+        move |(object, mut ticket): (I, WriteTicket<K, A, E>)| {
+            // the ticket moves into the future with the object: if `stage` panics, both are dropped and the ticket
+            // answers the object as lost
+            let fut = stage(object);
             async move {
                 match fut.await {
-                    Ok(staged) => Ok::<_, Infallible>(Some(staged)),
-                    Err((key, e)) => {
-                        // a closed ack channel means nobody is waiting: the failure has nobody to tell
-                        let _ = failed
-                            .send(Ack {
-                                key,
-                                bytes: 0,
-                                result: Err(e),
-                            })
-                            .await;
+                    Ok(record) => {
+                        ticket.at = LostAt::Durability;
+                        let bytes = bytes_of(&record);
+                        Ok::<_, Infallible>(Some(Staged {
+                            record,
+                            bytes,
+                            ticket,
+                        }))
+                    }
+                    Err(e) => {
+                        ticket.ack(0, Err(e));
                         Ok(None)
                     }
                 }
             }
         },
+        cfg.respawn,
+        slot(0),
     );
 
-    let durability = spawn_batch_stage(
+    let durability = spawn_supervised_batch_stage(
         meters.durability.clone(),
         dur_rx,
         pub_tx,
-        bytes_of,
+        staged_bytes::<S, K, A, E>,
         cfg.batch,
         flush,
+        cfg.respawn,
+        slot(1),
     );
 
-    let publish = spawn_stage(
+    let publish = spawn_supervised_sink(
         meters.publish.clone(),
         cfg.publish_workers,
         pub_rx,
-        ack_tx,
-        acked_bytes::<K, A, E>,
-        move |(staged, flushed): (S, Result<(), E>)| {
-            let key = key_of(&staged);
-            let bytes = bytes_of(&staged);
+        ack_tx.clone(),
+        move |(staged, flushed): (Staged<S, K, A, E>, Result<(), E>)| {
+            let Staged {
+                record,
+                bytes,
+                mut ticket,
+            } = staged;
             // SEAM-05 INV-IO-01: publish only what the covering flush made durable; a failed flush publishes nothing
-            let published = flushed.map(|()| publish(staged));
+            let published = flushed.map(|()| {
+                ticket.at = LostAt::Publish;
+                publish(record)
+            });
             async move {
                 let result = match published {
                     Ok(fut) => fut.await,
@@ -242,13 +442,21 @@ where
                 };
                 // `bytes` counts acknowledged durable logical bytes: a failed flush or publication acknowledges none
                 let bytes = if result.is_ok() { bytes } else { 0 };
-                Ok::<_, Infallible>(Ack { key, bytes, result })
+                ticket.ack(bytes, result);
+                Ok::<_, Infallible>(bytes)
             }
         },
+        cfg.respawn,
+        slot(2),
     );
 
     WritePath {
-        input,
+        input: WriteInput {
+            tx: input,
+            acks: ack_tx,
+            key_of,
+            lost,
+        },
         acks,
         meters,
         tasks: WriteTasks {
@@ -256,6 +464,7 @@ where
             durability,
             publish,
         },
+        health,
     }
 }
 
@@ -287,8 +496,12 @@ mod tests {
                 max_bytes: u64::MAX,
                 linger: Duration::from_millis(1),
             },
+            respawn: crate::pipeline::stage::DEFAULT_RESPAWN,
         }
     }
+
+    /// A batch of staged records of a test path (keys `u32`).
+    type B<S, A, E> = Batch<Staged<S, u32, A, E>>;
 
     fn ten(_: &u32) -> u64 {
         10
@@ -318,9 +531,9 @@ mod tests {
             key,
             move |i: u32| {
                 l1.lock().unwrap().push(Ev::Staged(i));
-                async move { Ok::<u32, (u32, &'static str)>(i) }
+                async move { Ok::<u32, &'static str>(i) }
             },
-            move |b: Batch<u32>| {
+            move |b: B<u32, u32, &'static str>| {
                 let nth = batches.fetch_add(1, Ordering::SeqCst);
                 let fail = fail_batches.contains(&nth);
                 let l2 = l2.clone();
@@ -329,7 +542,7 @@ mod tests {
                     if !fail {
                         l2.lock()
                             .unwrap()
-                            .extend(b.items().iter().map(|i| Ev::Flushed(*i)));
+                            .extend(b.items().iter().map(|i| Ev::Flushed(**i)));
                     }
                     (b, if fail { Err("EIO") } else { Ok(()) })
                 }
@@ -387,10 +600,6 @@ mod tests {
         10
     }
 
-    fn key_stamped(s: &Stamped) -> u32 {
-        s.0
-    }
-
     /// B5 (S2b-2): what the flush records in its batch's items reaches each item's publication. PRESERVE: every
     /// object is published with a stamp. DENY: no object ever carries the stamp of a batch it was not flushed in (the
     /// exact `(key, batch)` pair the flush recorded), and an unstamped object fails its publication.
@@ -402,9 +611,9 @@ mod tests {
         let mut path = start_write_path(
             cfg(4, 2),
             ten_stamped,
-            key_stamped,
-            |i: u32| async move { Ok::<Stamped, (u32, &'static str)>((i, None)) },
-            move |mut b: Batch<Stamped>| {
+            key,
+            |i: u32| async move { Ok::<Stamped, &'static str>((i, None)) },
+            move |mut b: B<Stamped, (u32, usize), &'static str>| {
                 let nth = batches.fetch_add(1, Ordering::SeqCst);
                 let f2 = f2.clone();
                 async move {
@@ -525,9 +734,9 @@ mod tests {
             cfg(2, 1),
             ten,
             key,
-            |i: u32| async move { if i == 1 { Err((i, "ENOSPC")) } else { Ok(i) } },
-            move |b: Batch<u32>| {
-                f2.lock().unwrap().extend_from_slice(b.items());
+            |i: u32| async move { if i == 1 { Err("ENOSPC") } else { Ok(i) } },
+            move |b: B<u32, u32, &'static str>| {
+                f2.lock().unwrap().extend(b.items().iter().map(|s| **s));
                 async move { (b, Ok(())) }
             },
             move |s: u32| {
@@ -579,8 +788,8 @@ mod tests {
             cfg(2, 2),
             ten,
             key,
-            |i: u32| async move { Ok::<u32, (u32, ())>(i) },
-            |b: Batch<u32>| async move { (b, Ok(())) },
+            |i: u32| async move { Ok::<u32, ()>(i) },
+            |b: B<u32, u32, ()>| async move { (b, Ok(())) },
             move |s: u32| {
                 p2.fetch_add(1, Ordering::SeqCst);
                 async move { Ok::<u32, ()>(s) }
@@ -611,8 +820,8 @@ mod tests {
             c,
             ten,
             key,
-            |i: u32| async move { Ok::<u32, (u32, ())>(i) },
-            move |b: Batch<u32>| {
+            |i: u32| async move { Ok::<u32, ()>(i) },
+            move |b: B<u32, u32, ()>| {
                 let g = g2.clone();
                 async move {
                     g.acquire().await.unwrap().forget();
@@ -696,10 +905,10 @@ mod tests {
                 if at == WBoom::Stage && i == boom {
                     panic!("the stage function panicked (test)");
                 }
-                Ok::<u32, (u32, &'static str)>(i)
+                Ok::<u32, &'static str>(i)
             },
-            move |b: Batch<u32>| async move {
-                if at == WBoom::Flush && b.items().contains(&boom) {
+            move |b: B<u32, u32, &'static str>| async move {
+                if at == WBoom::Flush && b.items().iter().any(|s| **s == boom) {
                     panic!("the flush panicked (test)");
                 }
                 (b, Ok(()))
@@ -802,5 +1011,74 @@ mod tests {
         let mut published = boom_run(cfg(2, 2), 6, WBoom::Publish, 4).await;
         published.sort_unstable();
         assert_eq!(published, (0..6).collect::<Vec<_>>(), "one call per object");
+    }
+
+    /// DENY (check-your-plan HIGH-2): a send cancelled while it waits for room in the path is never answered: the
+    /// object was not accepted, so no ack (above all no lost failure) may appear for its key, which a caller matching
+    /// acks by key would take for a later send of the same key. PRESERVE: a later send of that key gets exactly one
+    /// ack, its own success, and every other object exactly one.
+    #[tokio::test(start_paused = true)]
+    async fn deny_a_cancelled_send_gets_no_ack() {
+        let gate = Arc::new(tokio::sync::Semaphore::new(0));
+        let g2 = gate.clone();
+        let c = WriteConfig {
+            stage_workers: 1,
+            publish_workers: 1,
+            depth: 1,
+            batch: BatchLimits {
+                max_items: 1,
+                max_bytes: u64::MAX,
+                linger: Duration::from_millis(1),
+            },
+            respawn: crate::pipeline::stage::DEFAULT_RESPAWN,
+        };
+        let mut path = start_write_path(
+            c,
+            ten,
+            key,
+            move |i: u32| {
+                let g = g2.clone();
+                async move {
+                    g.acquire().await.unwrap().forget();
+                    Ok::<u32, &'static str>(i)
+                }
+            },
+            |b: B<u32, u32, &'static str>| async move { (b, Ok(())) },
+            |s: u32| async move { Ok::<u32, &'static str>(s * 100) },
+            lost,
+        );
+        // object 0 holds the stalled stage worker, object 1 fills the depth-1 input
+        path.input.send(0).await.unwrap();
+        path.input.send(1).await.unwrap();
+        let cancelled = tokio::time::timeout(Duration::from_millis(10), path.input.send(99)).await;
+        assert!(
+            cancelled.is_err(),
+            "the send should have waited for room, then been cancelled"
+        );
+        gate.add_permits(100);
+        path.input.send(99).await.unwrap();
+        drop(path.input);
+        let mut acks = Vec::new();
+        tokio::time::timeout(Duration::from_secs(5), async {
+            while let Some(a) = path.acks.recv().await {
+                acks.push(a);
+            }
+        })
+        .await
+        .expect("the acks closed once the input was dropped");
+        acks.sort_by_key(|a| a.key);
+        assert_eq!(
+            acks,
+            [0, 1, 99]
+                .into_iter()
+                .map(|k| Ack {
+                    key: k,
+                    bytes: 10,
+                    result: Ok(k * 100)
+                })
+                .collect::<Vec<_>>(),
+            "exactly one ack per accepted object, none for the cancelled send"
+        );
+        path.tasks.join().await;
     }
 }

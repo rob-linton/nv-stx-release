@@ -14,7 +14,8 @@ use std::time::Duration;
 use nv_stx_alloc_count::{CountingAlloc, count};
 use nv_stx_object_io::pipeline::batch::Batch;
 use nv_stx_object_io::pipeline::durable::BatchLimits;
-use nv_stx_object_io::pipeline::write::{WriteConfig, start_write_path};
+use nv_stx_object_io::pipeline::stage::DEFAULT_RESPAWN;
+use nv_stx_object_io::pipeline::write::{Staged, WriteConfig, start_write_path};
 
 #[global_allocator]
 static ALLOC: CountingAlloc = CountingAlloc;
@@ -43,13 +44,15 @@ fn run(objects: u64) -> u64 {
                     max_bytes: u64::MAX,
                     linger: Duration::from_millis(50),
                 },
+                // supervised stages, as in service: the supervisors and the per-object tickets allocate nothing
+                respawn: DEFAULT_RESPAWN,
             };
             let mut path = start_write_path(
                 cfg,
                 bytes,
                 key,
-                |i: u64| async move { Ok::<u64, (u64, ())>(i) },
-                |b: Batch<u64>| async move { (b, Ok(())) },
+                |i: u64| async move { Ok::<u64, ()>(i) },
+                |b: Batch<Staged<u64, u64, u64, ()>>| async move { (b, Ok(())) },
                 |s: u64| async move { Ok::<u64, ()>(s) },
                 |_| (),
             );

@@ -44,6 +44,7 @@ use nv_stx_metadata::records::record_directory::{
 use nv_stx_object_io::pipeline::engine::{GetRequest, VersionSelector};
 use nv_stx_object_io::pipeline::get::{GetEngine, SnapshotSource};
 use nv_stx_object_io::pipeline::read::ReadConfig;
+use nv_stx_object_io::pipeline::stage::DEFAULT_RESPAWN;
 use nv_stx_types::ByteRange;
 use nv_stx_types::context::{
     AccessClass, AdmissionRef, BucketContext, BucketEncryptionSummary, EncryptionSummary,
@@ -540,6 +541,7 @@ fn streaming_a_get_allocates_nothing_per_record() {
             depth: 4,
             max_streams: 2,
             readahead: 3,
+            respawn: DEFAULT_RESPAWN,
         },
     );
     let scope = StoreScope {
@@ -621,6 +623,7 @@ fn streaming_a_sub_record_range_allocates_nothing_per_window() {
             depth: 4,
             max_streams: 2,
             readahead: 3,
+            respawn: DEFAULT_RESPAWN,
         },
     );
     let scope = StoreScope {

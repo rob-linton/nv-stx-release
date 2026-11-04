@@ -11,10 +11,17 @@
 //!
 //! Shutdown and errors propagate. When the input closes, the workers finish and drop the output, so the next stage ends
 //! too. An `Err` from the stage function stops the stage and is returned from its join handle; no later item is
-//! processed and nothing is skipped silently. A worker that panics ends; its panic is re-raised from the join handle
-//! once every worker has ended. When the stage has ended its input is closed and drained, so an item is never left
-//! stranded in it: every item is either passed on or dropped (the read path learns from a dropped window that it was
-//! lost, `read.rs`).
+//! processed and nothing is skipped silently. When the stage has ended its input is closed and drained, so an item is
+//! never left stranded in it: every item is either passed on or dropped (the read and write paths learn from a dropped
+//! item that it was lost, `read.rs` `Ticket`, `write.rs` `WriteTicket`).
+//!
+//! A worker that panics ends, and the item it held is dropped with its task. Each stage has a supervisor, which
+//! replaces such a worker according to its [`Respawn`]: after a backoff that doubles with each replacement (from
+//! `initial` up to `ceiling`), at most `max` times over the stage's life. A panic that was answered by a replacement is
+//! logged and contained. A panic past the cap, or one while the stage was already ending, is re-raised from the join
+//! handle once every worker has ended. The live workers of each stage are counted on the path's
+//! [`HealthBoard`](super::health::HealthBoard). [`spawn_stage`] and [`spawn_routing_stage`] replace no worker
+//! ([`NO_RESPAWN`]); the read and write paths take their [`Respawn`] from their configuration.
 //!
 //! Order: a one-worker stage keeps input order. A stage with more workers may reorder, so items whose order matters
 //! (a part's chunks) carry their own sequence number.
@@ -24,17 +31,60 @@
 
 use std::future::Future;
 use std::sync::Arc;
-use std::time::Instant;
+use std::time::{Duration, Instant};
 
 use tokio::sync::{Mutex, mpsc};
-use tokio::task::JoinHandle;
+use tokio::task::{JoinHandle, JoinSet};
 
+use super::health::{BoardSlot, Live};
 // SEAM-18 INV-TEL-31: the workspace's one stage meter (§3.12.1); relaxed atomics, no allocation or lock
 use nv_stx_telemetry::stage::StageMeter;
 
 /// A bounded channel between two stages; `depth` is its capacity, the backpressure point.
 pub fn channel<T>(depth: usize) -> (mpsc::Sender<T>, mpsc::Receiver<T>) {
     mpsc::channel(depth.max(1))
+}
+
+/// How a stage's supervisor replaces a worker that panicked: at most `max` replacements over the stage's life, the
+/// `n`th (from 0) after waiting `initial × 2^n`, at most `ceiling`. The cap never decays: past it the stage keeps its
+/// remaining workers, and once none is left the path reports `RespawnCapReached` until it is restarted, so a
+/// deterministic bug cannot become an endless respawn loop.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct Respawn {
+    pub max: u32,
+    pub initial: Duration,
+    pub ceiling: Duration,
+}
+
+/// No replacement: a panicked worker stays dead (the stage ends once its last worker has).
+pub const NO_RESPAWN: Respawn = Respawn {
+    max: 0,
+    initial: Duration::ZERO,
+    ceiling: Duration::ZERO,
+};
+
+/// Eight replacements per stage, the first after 10 ms, doubling up to 1 s.
+pub const DEFAULT_RESPAWN: Respawn = Respawn {
+    max: 8,
+    initial: Duration::from_millis(10),
+    ceiling: Duration::from_secs(1),
+};
+
+impl Respawn {
+    /// The wait before replacement `n` (from 0): `initial × 2^n`, at most `ceiling`.
+    pub fn backoff(&self, n: u32) -> Duration {
+        let factor = 1u32.checked_shl(n).unwrap_or(u32::MAX);
+        self.initial.saturating_mul(factor).min(self.ceiling)
+    }
+
+    /// A replacement waits on tokio's timer. Constructing a timer here fails at the path's start on a runtime without
+    /// the time driver, instead of at the first panic, where the supervisor would die before it closed and drained its
+    /// input (the X5-c hang again).
+    pub(crate) fn require_timer(&self) {
+        if self.max > 0 {
+            drop(tokio::time::sleep(Duration::ZERO));
+        }
+    }
 }
 
 /// Start a stage of `workers` tasks (at least 1). `f` turns an input item into an output item; `bytes_of` gives an
@@ -79,13 +129,42 @@ where
     F: Fn(I) -> Fut + Send + Sync + 'static,
     Fut: Future<Output = Result<Option<O>, E>> + Send,
 {
+    spawn_supervised_stage(meter, workers, rx, tx, bytes_of, f, NO_RESPAWN, None)
+}
+
+/// [`spawn_routing_stage`] under a supervisor that replaces panicked workers per `respawn` and counts the stage's live
+/// workers on `slot`. A `respawn.max > 0` needs tokio's time driver ([`Respawn::require_timer`]).
+#[allow(clippy::too_many_arguments)]
+pub(crate) fn spawn_supervised_stage<I, O, E, F, Fut>(
+    meter: Arc<StageMeter>,
+    workers: usize,
+    rx: mpsc::Receiver<I>,
+    tx: mpsc::Sender<O>,
+    bytes_of: fn(&O) -> u64,
+    f: F,
+    respawn: Respawn,
+    slot: Option<BoardSlot>,
+) -> JoinHandle<Result<(), E>>
+where
+    I: Send + 'static,
+    O: Send + 'static,
+    E: Send + 'static,
+    F: Fn(I) -> Fut + Send + Sync + 'static,
+    Fut: Future<Output = Result<Option<O>, E>> + Send,
+{
     let rx = Arc::new(Mutex::new(rx));
     let f = Arc::new(f);
-    let workers = workers.max(1);
-    let mut handles = Vec::with_capacity(workers);
-    for _ in 0..workers {
-        let (rx, tx, f, meter) = (rx.clone(), tx.clone(), f.clone(), meter.clone());
-        handles.push(tokio::spawn(async move {
+    let input = Arc::clone(&rx);
+    // one worker: take an item, run `f`, pass its output on, until the input or the downstream closes (an async block,
+    // not an `async fn`, whose opaque type would capture `Fut` and so require it to be `'static`)
+    supervise(workers, respawn, slot, input, move || {
+        let (rx, tx, f, meter) = (
+            Arc::clone(&rx),
+            tx.clone(),
+            Arc::clone(&f),
+            Arc::clone(&meter),
+        );
+        async move {
             loop {
                 let waited = Instant::now();
                 let item = {
@@ -112,30 +191,184 @@ where
                 }
                 meter.record_blocked_out(blocked.elapsed());
             }
-        }));
+        }
+    })
+}
+
+/// A supervised stage with no output channel: `f` delivers each item's outcome itself and returns the logical bytes it
+/// delivered, for the meter. `downstream` is only watched: once it is closed, the stage starts no new work (the write
+/// path's publish stage watches the acknowledgement channel, so nothing is published once nobody can be told).
+#[allow(clippy::too_many_arguments)]
+pub(crate) fn spawn_supervised_sink<I, X, E, F, Fut>(
+    meter: Arc<StageMeter>,
+    workers: usize,
+    rx: mpsc::Receiver<I>,
+    downstream: mpsc::Sender<X>,
+    f: F,
+    respawn: Respawn,
+    slot: Option<BoardSlot>,
+) -> JoinHandle<Result<(), E>>
+where
+    I: Send + 'static,
+    X: Send + 'static,
+    E: Send + 'static,
+    F: Fn(I) -> Fut + Send + Sync + 'static,
+    Fut: Future<Output = Result<u64, E>> + Send,
+{
+    let rx = Arc::new(Mutex::new(rx));
+    let f = Arc::new(f);
+    let input = Arc::clone(&rx);
+    supervise(workers, respawn, slot, input, move || {
+        let (rx, downstream, f, meter) = (
+            Arc::clone(&rx),
+            downstream.clone(),
+            Arc::clone(&f),
+            Arc::clone(&meter),
+        );
+        async move {
+            loop {
+                let waited = Instant::now();
+                let item = {
+                    let mut guard = rx.lock().await;
+                    meter.observe_depth(guard.len() as u64);
+                    guard.recv().await
+                };
+                meter.record_wait_in(waited.elapsed());
+                let Some(item) = item else { return Ok(()) };
+                if downstream.is_closed() {
+                    return Ok(());
+                }
+                let busy = Instant::now();
+                let bytes = f(item).await?;
+                meter.record(bytes, busy.elapsed());
+            }
+        }
+    })
+}
+
+/// Starts one worker: counted live on the board from now until its task ends (the count is owned by the task, so a
+/// panic's unwind uncounts it at once, whatever the supervisor is doing).
+fn start_worker<E, W, Fut>(
+    set: &mut JoinSet<Result<(), E>>,
+    spawn_worker: &W,
+    slot: Option<&BoardSlot>,
+) where
+    E: Send + 'static,
+    W: Fn() -> Fut,
+    Fut: Future<Output = Result<(), E>> + Send + 'static,
+{
+    let live = Live::start(slot);
+    let work = spawn_worker();
+    set.spawn(async move {
+        let _live = live;
+        work.await
+    });
+}
+
+/// Runs a stage of `workers` workers made by `spawn_worker` (each owns its clones of the stage's input, output and
+/// function), replacing panicked ones per `respawn`. Returns a handle that resolves once every worker has ended and no
+/// replacement is owed: `Ok`, the first error, or the re-raised first panic no replacement answered.
+///
+/// The initial workers are spawned before this returns, so the board reads their count at once. The supervisor waits
+/// for a backoff with `timeout_at` on the next worker end, never with a plain sleep, so a worker that ends during the
+/// backoff is handled at once.
+pub(crate) fn supervise<I, E, W, Fut>(
+    workers: usize,
+    respawn: Respawn,
+    slot: Option<BoardSlot>,
+    input: Arc<Mutex<mpsc::Receiver<I>>>,
+    spawn_worker: W,
+) -> JoinHandle<Result<(), E>>
+where
+    I: Send + 'static,
+    E: Send + 'static,
+    W: Fn() -> Fut + Send + 'static,
+    Fut: Future<Output = Result<(), E>> + Send + 'static,
+{
+    let mut set = JoinSet::new();
+    for _ in 0..workers.max(1) {
+        start_worker(&mut set, &spawn_worker, slot.as_ref());
     }
-    drop(tx);
-    // the join task keeps its own handle on the input, so the receiver outlives the workers (see below)
-    let input = rx;
     tokio::spawn(async move {
+        let stage = slot.as_ref().and_then(BoardSlot::stage);
         let mut first_err = None;
-        let mut panicked = None;
-        for h in handles {
-            match h.await {
-                Ok(Ok(())) => {}
+        let mut unanswered = None;
+        // set once a worker ended normally (the input or the downstream closed) or with an error: no replacement after
+        let mut ending = false;
+        let mut respawned = 0u32;
+        let mut owed = 0u32;
+        let mut due: Option<tokio::time::Instant> = None;
+        loop {
+            if ending {
+                owed = 0;
+                due = None;
+            }
+            // `None`: the backoff has run; `Some(None)`: no worker left and none owed
+            let next = match due {
+                Some(at) if set.is_empty() => {
+                    tokio::time::sleep_until(at).await;
+                    None
+                }
+                Some(at) => tokio::time::timeout_at(at, set.join_next()).await.ok(),
+                None => Some(set.join_next().await),
+            };
+            let Some(next) = next else {
+                due = None;
+                for _ in 0..std::mem::take(&mut owed) {
+                    start_worker(&mut set, &spawn_worker, slot.as_ref());
+                }
+                continue;
+            };
+            let Some(ended) = next else { break };
+            match ended {
+                Ok(Ok(())) => ending = true,
                 Ok(Err(e)) => {
+                    ending = true;
                     if first_err.is_none() {
                         first_err = Some(e);
                     }
                 }
-                // a worker that panicked: the stage cannot claim completion (re-raised below)
-                Err(join) => {
-                    if panicked.is_none() {
-                        panicked = Some(join);
+                Err(join) if join.is_panic() => {
+                    if !ending && respawned < respawn.max {
+                        let wait = respawn.backoff(respawned);
+                        respawned += 1;
+                        owed += 1;
+                        let at = tokio::time::Instant::now() + wait;
+                        due = Some(due.map_or(at, |d| d.max(at)));
+                        // SEAM-05 INV-IO-39: the item the worker held was dropped with it and answered as lost
+                        tracing::error!(
+                            err.code = "ERR_PANIC_CONTAINED",
+                            err.kind = "internal",
+                            stage = ?stage,
+                            respawn = respawned,
+                            respawn_max = respawn.max,
+                            backoff_ms = u64::try_from(wait.as_millis()).unwrap_or(u64::MAX),
+                            "io.pipeline: a stage worker panicked; it is replaced after a backoff"
+                        );
+                    } else {
+                        if !ending && let Some(s) = &slot {
+                            s.board.set_capped(s.index);
+                        }
+                        tracing::error!(
+                            err.code = "ERR_PANIC_CONTAINED",
+                            err.kind = "internal",
+                            stage = ?stage,
+                            respawn = respawned,
+                            respawn_max = respawn.max,
+                            stage_ending = ending,
+                            "io.pipeline: a stage worker panicked and is not replaced"
+                        );
+                        if unanswered.is_none() {
+                            unanswered = Some(join);
+                        }
                     }
                 }
+                // cancelled: the runtime is shutting down
+                Err(_) => ending = true,
             }
         }
+        // the workers' factory holds the stage's output sender: dropping it lets the downstream stage end
+        drop(spawn_worker);
         // The stage has ended: close its input and drop everything still in it. Dropping the receiver alone is not
         // enough: tokio drains the channel once when the receiver drops, so an item sent afterwards through a
         // reservation taken before (a read window's `submit`, a worker's `send`) would stay in the channel for as long
@@ -147,7 +380,7 @@ where
             input.close();
             while input.recv().await.is_some() {}
         }
-        if let Some(join) = panicked {
+        if let Some(join) = unanswered {
             std::panic::resume_unwind(join.into_panic());
         }
         first_err.map_or(Ok(()), Err)
@@ -372,5 +605,205 @@ mod tests {
         assert_eq!(out_rx.recv().await, Some(7));
         drop(in_tx);
         assert_eq!(h.await.unwrap(), Ok(()));
+    }
+
+    // ---- supervised stages: respawn with backoff and a cap, and the health board (the X5-c follow-up)
+
+    use crate::pipeline::health::{Health, HealthBoard, NotReadyReason};
+    use nv_stx_telemetry::stage::Stage;
+
+    /// A job for a supervised test stage: after `delay_ms` (paused clock), it panics if `boom`, else passes 7 on.
+    struct Job {
+        boom: bool,
+        delay_ms: u64,
+    }
+
+    const fn job(boom: bool, delay_ms: u64) -> Job {
+        Job { boom, delay_ms }
+    }
+
+    fn respawn(max: u32, initial_ms: u64) -> Respawn {
+        Respawn {
+            max,
+            initial: Duration::from_millis(initial_ms),
+            ceiling: Duration::from_secs(60),
+        }
+    }
+
+    /// A supervised test stage: its input, its output, its handle and its board.
+    type Supervised = (
+        mpsc::Sender<Job>,
+        mpsc::Receiver<u32>,
+        JoinHandle<Result<(), ()>>,
+        Arc<HealthBoard>,
+    );
+
+    /// A supervised `Stage::Verify` stage of `workers` workers on its own board.
+    fn supervised(workers: usize, respawn: Respawn) -> Supervised {
+        let (in_tx, in_rx) = channel::<Job>(8);
+        let (out_tx, out_rx) = channel::<u32>(8);
+        let board = HealthBoard::new(&[Stage::Verify]);
+        let h = spawn_supervised_stage(
+            Arc::new(StageMeter::new()),
+            workers,
+            in_rx,
+            out_tx,
+            |_| 0,
+            |j: Job| async move {
+                tokio::time::sleep(Duration::from_millis(j.delay_ms)).await;
+                if j.boom {
+                    panic!("the stage function panicked (test)");
+                }
+                Ok::<_, ()>(Some(7u32))
+            },
+            respawn,
+            Some(BoardSlot {
+                board: Arc::clone(&board),
+                index: 0,
+            }),
+        );
+        (in_tx, out_rx, h, board)
+    }
+
+    const fn not_ready(reason: NotReadyReason) -> Health {
+        Health::NotReady {
+            stage: Stage::Verify,
+            reason,
+        }
+    }
+
+    /// Waits (bounded by `within`, paused clock) until the board reads `want`; returns when it did.
+    async fn reaches(board: &HealthBoard, want: Health, within: Duration) -> tokio::time::Instant {
+        let mut rx = board.subscribe();
+        let reached = tokio::time::timeout(within, rx.wait_for(|x| *x == want))
+            .await
+            .map(|r| r.is_ok());
+        assert_eq!(
+            reached,
+            Ok(true),
+            "the board never read {want:?} within {within:?}; it reads {:?}",
+            board.current()
+        );
+        tokio::time::Instant::now()
+    }
+
+    /// DENY (XO ruling (1)(a)): the last worker of a stage dying is reported. A one-worker stage with no respawn reads
+    /// `Ready`, then, once its worker has panicked, `NotReady { RespawnCapReached }` within the bound, and its handle
+    /// re-raises the panic (no replacement answered it).
+    #[tokio::test(start_paused = true)]
+    async fn deny_the_last_worker_dying_reports_not_ready() {
+        let (in_tx, _out, h, board) = supervised(1, NO_RESPAWN);
+        assert_eq!(board.current(), Health::Ready);
+        in_tx.send(job(true, 0)).await.unwrap();
+        reaches(
+            &board,
+            not_ready(NotReadyReason::RespawnCapReached),
+            Duration::from_secs(5),
+        )
+        .await;
+        let joined = tokio::time::timeout(Duration::from_secs(5), h)
+            .await
+            .expect("the stage ended");
+        assert!(joined.unwrap_err().is_panic());
+    }
+
+    /// PRESERVE (XO ruling (1)(b)): a dead worker is replaced after its backoff, no earlier, and the replacement
+    /// serves the next item; health reads `NotReady { NoLiveWorker }` in between and `Ready` after. A panic a
+    /// replacement answered is contained: the stage then ends `Ok` when its input closes.
+    #[tokio::test(start_paused = true)]
+    async fn preserve_a_dead_worker_is_respawned_with_backoff() {
+        let (in_tx, mut out_rx, h, board) = supervised(1, respawn(3, 100));
+        in_tx.send(job(true, 0)).await.unwrap();
+        let down = reaches(
+            &board,
+            not_ready(NotReadyReason::NoLiveWorker),
+            Duration::from_secs(5),
+        )
+        .await;
+        let up = reaches(&board, Health::Ready, Duration::from_secs(5)).await;
+        assert!(
+            up - down >= Duration::from_millis(100) && up - down < Duration::from_millis(200),
+            "replaced after {:?}; the backoff is 100 ms",
+            up - down
+        );
+        in_tx.send(job(false, 0)).await.unwrap();
+        assert_eq!(out_rx.recv().await, Some(7), "the replacement serves");
+        drop(in_tx);
+        let joined = tokio::time::timeout(Duration::from_secs(5), h)
+            .await
+            .expect("the stage ended");
+        assert_eq!(joined.unwrap(), Ok(()));
+    }
+
+    /// DENY (XO ruling (1)(b), the cap): with `max: 2`, the third panic is not answered. The backoff doubles (at least
+    /// 100 ms, then 200 ms), the board then reads `RespawnCapReached` and still does a minute later, the stage's handle
+    /// re-raises the panic, and the stage refuses new items.
+    #[tokio::test(start_paused = true)]
+    async fn deny_past_the_respawn_cap_the_stage_stays_not_ready() {
+        let (in_tx, _out, h, board) = supervised(1, respawn(2, 100));
+        let mut waits = Vec::new();
+        for _ in 0..2 {
+            in_tx.send(job(true, 0)).await.unwrap();
+            let down = reaches(
+                &board,
+                not_ready(NotReadyReason::NoLiveWorker),
+                Duration::from_secs(5),
+            )
+            .await;
+            let up = reaches(&board, Health::Ready, Duration::from_secs(5)).await;
+            waits.push(up - down);
+        }
+        assert!(
+            waits[0] >= Duration::from_millis(100) && waits[1] >= Duration::from_millis(200),
+            "the backoff doubles: {waits:?}"
+        );
+        in_tx.send(job(true, 0)).await.unwrap();
+        reaches(
+            &board,
+            not_ready(NotReadyReason::RespawnCapReached),
+            Duration::from_secs(5),
+        )
+        .await;
+        let joined = tokio::time::timeout(Duration::from_secs(5), h)
+            .await
+            .expect("the stage ended");
+        assert!(
+            joined.unwrap_err().is_panic(),
+            "the unanswered panic is re-raised"
+        );
+        tokio::time::sleep(Duration::from_secs(60)).await;
+        assert_eq!(
+            board.current(),
+            not_ready(NotReadyReason::RespawnCapReached),
+            "no replacement past the cap, however long"
+        );
+        assert!(
+            in_tx.send(job(false, 0)).await.is_err(),
+            "the dead stage refuses new items"
+        );
+    }
+
+    /// DENY (check-your-plan HIGH-4): a second worker dying while the supervisor waits out the first one's backoff is
+    /// reported at once, not when the backoff ends: with a 1 s backoff, health reads `NotReady { NoLiveWorker }` within
+    /// 5 ms of the second death, and `Ready` again only once a replacement has started (after the backoff).
+    #[tokio::test(start_paused = true)]
+    async fn deny_two_workers_dying_during_a_backoff_report_not_ready() {
+        let (in_tx, _out, _h, board) = supervised(2, respawn(4, 1000));
+        let start = tokio::time::Instant::now();
+        in_tx.send(job(true, 0)).await.unwrap();
+        in_tx.send(job(true, 1)).await.unwrap();
+        let down = reaches(
+            &board,
+            not_ready(NotReadyReason::NoLiveWorker),
+            Duration::from_millis(5),
+        )
+        .await;
+        assert!(down - start < Duration::from_millis(5));
+        let up = reaches(&board, Health::Ready, Duration::from_secs(5)).await;
+        assert!(
+            up - start >= Duration::from_millis(1000),
+            "Ready after {:?}, before any replacement could start",
+            up - start
+        );
     }
 }

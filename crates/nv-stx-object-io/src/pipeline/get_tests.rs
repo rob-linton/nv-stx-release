@@ -546,6 +546,7 @@ fn world_sized(slots: u32, slot_bytes: u64, max_streams: usize) -> World {
             depth: 4,
             max_streams,
             readahead: 2,
+            respawn: crate::pipeline::stage::DEFAULT_RESPAWN,
         },
     );
     World {

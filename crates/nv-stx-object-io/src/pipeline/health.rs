@@ -1,0 +1,173 @@
+//! Engine health: whether every stage of a read or write path has a live worker (the X5-c follow-up; SEAM-05 INV-IO-39:
+//! worker death is not completion, and a stage with no worker left is not a silent outage).
+//!
+//! A [`HealthBoard`] holds one entry per stage: its live worker count and whether its respawn cap was reached. Every
+//! worker start and end updates it. The board publishes a [`Health`] on a `tokio::sync::watch` channel and notifies
+//! watchers only when the value changes (event-driven, never polled; the rule SEAM-19 sets for readiness).
+//!
+//! - `Ready`: every stage has at least one live worker.
+//! - `NotReady { stage, reason }`: the first stage in pipeline order with none. The reason is
+//!   [`NotReadyReason::RespawnCapReached`] once that stage's supervisor has stopped replacing dead workers (it stays so
+//!   until the engine is restarted), else [`NotReadyReason::NoLiveWorker`] (a replacement may be on its way, or the
+//!   path has shut down after its input closed).
+//!
+//! The SEAM-19 readiness bridge (a `ReasonCode` and the `nv-stx-config` readiness types) is owed to the D9 engine
+//! wiring, where storage hosts the engines.
+//!
+//! The board is allocated once, when the path starts; an update is a few atomics and one watch write, and allocates
+//! nothing.
+
+use std::sync::Arc;
+use std::sync::atomic::{AtomicBool, AtomicU32, Ordering};
+
+use tokio::sync::watch;
+
+use nv_stx_telemetry::stage::Stage;
+
+/// Why an engine is not ready.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum NotReadyReason {
+    /// The stage has no live worker. Its supervisor may still replace one after a backoff.
+    NoLiveWorker,
+    /// The stage's supervisor reached its respawn cap: dead workers are no longer replaced. Only a restart of the
+    /// engine clears this.
+    RespawnCapReached,
+}
+
+/// A read or write path's health.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Health {
+    /// Every stage has a live worker.
+    Ready,
+    /// The first stage, in pipeline order, without a live worker.
+    NotReady {
+        stage: Stage,
+        reason: NotReadyReason,
+    },
+}
+
+#[derive(Debug)]
+struct Entry {
+    stage: Stage,
+    live: AtomicU32,
+    capped: AtomicBool,
+}
+
+/// The live-worker board of one path's stages (see the module docs).
+#[derive(Debug)]
+pub struct HealthBoard {
+    entries: Box<[Entry]>,
+    tx: watch::Sender<Health>,
+}
+
+impl HealthBoard {
+    /// A board for `stages`, in pipeline order, each with no live worker yet.
+    pub(crate) fn new(stages: &[Stage]) -> Arc<Self> {
+        let entries: Box<[Entry]> = stages
+            .iter()
+            .map(|&stage| Entry {
+                stage,
+                live: AtomicU32::new(0),
+                capped: AtomicBool::new(false),
+            })
+            .collect();
+        let first = stages.first().copied().unwrap_or(Stage::Ingest);
+        let (tx, _) = watch::channel(Health::NotReady {
+            stage: first,
+            reason: NotReadyReason::NoLiveWorker,
+        });
+        let board = Arc::new(Self { entries, tx });
+        board.recompute();
+        board
+    }
+
+    /// A receiver of the board's value; `changed()` fires only when the value changes.
+    pub fn subscribe(&self) -> watch::Receiver<Health> {
+        self.tx.subscribe()
+    }
+
+    /// The board's current value.
+    pub fn current(&self) -> Health {
+        *self.tx.borrow()
+    }
+
+    fn compute(&self) -> Health {
+        for e in self.entries.iter() {
+            if e.live.load(Ordering::SeqCst) == 0 {
+                let reason = if e.capped.load(Ordering::SeqCst) {
+                    NotReadyReason::RespawnCapReached
+                } else {
+                    NotReadyReason::NoLiveWorker
+                };
+                return Health::NotReady {
+                    stage: e.stage,
+                    reason,
+                };
+            }
+        }
+        Health::Ready
+    }
+
+    /// Re-reads the counts under the watch's write lock, so concurrent updates are applied in lock order and the last
+    /// one sees every count stored before it; watchers are notified only on a change. Never panics (it runs in a
+    /// worker's drop, possibly while its thread unwinds).
+    fn recompute(&self) {
+        self.tx.send_if_modified(|current| {
+            let now = self.compute();
+            if *current == now {
+                false
+            } else {
+                *current = now;
+                true
+            }
+        });
+    }
+
+    pub(crate) fn set_capped(&self, index: usize) {
+        if let Some(e) = self.entries.get(index) {
+            e.capped.store(true, Ordering::SeqCst);
+            self.recompute();
+        }
+    }
+}
+
+/// A stage's place on a board, given to its supervisor.
+#[derive(Clone, Debug)]
+pub(crate) struct BoardSlot {
+    pub(crate) board: Arc<HealthBoard>,
+    pub(crate) index: usize,
+}
+
+impl BoardSlot {
+    pub(crate) fn stage(&self) -> Option<Stage> {
+        self.board.entries.get(self.index).map(|e| e.stage)
+    }
+}
+
+/// One live worker, counted from its creation (before it is spawned) until its task ends. It is owned by the worker's
+/// task, so its `Drop` runs on every end, including a panic's unwind, whatever the supervisor is doing at the time.
+#[derive(Debug)]
+pub(crate) struct Live(Option<BoardSlot>);
+
+impl Live {
+    pub(crate) fn start(slot: Option<&BoardSlot>) -> Self {
+        if let Some(s) = slot
+            && let Some(e) = s.board.entries.get(s.index)
+        {
+            e.live.fetch_add(1, Ordering::SeqCst);
+            s.board.recompute();
+        }
+        Self(slot.cloned())
+    }
+}
+
+impl Drop for Live {
+    fn drop(&mut self) {
+        if let Some(s) = &self.0
+            && let Some(e) = s.board.entries.get(s.index)
+        {
+            e.live.fetch_sub(1, Ordering::SeqCst);
+            s.board.recompute();
+        }
+    }
+}

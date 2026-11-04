@@ -673,7 +673,9 @@ struct Plan {
 
 impl<M: SnapshotSource> GetEngine<M> {
     /// Starts the engine: one read path for every GET, whose stages read from `store` into slots of `pool`. Call it
-    /// inside the tokio runtime reserved for the read path (the stage tasks are spawned there; plan M3).
+    /// inside the tokio runtime reserved for the read path (the stage tasks are spawned there; plan M3), with the time
+    /// driver enabled when `cfg.respawn.max > 0` (a panicked stage worker is replaced after a backoff; without the
+    /// driver this panics here, at the start).
     pub fn start<S: EncodedStore>(meta: M, store: Arc<S>, pool: HostPool, cfg: ReadConfig) -> Self {
         let slot_bytes = pool.config().slot_bytes;
         let path = start_read_path(
@@ -704,6 +706,12 @@ impl<M: SnapshotSource> GetEngine<M> {
     /// The read path's stage meters (SEAM-18 §3.12.1).
     pub fn meters(&self) -> &ReadMeters {
         &self.path.meters
+    }
+
+    /// The engine's health: `Ready` while every read-path stage has a live worker (`pipeline::health`). The D9 engine
+    /// wiring owes its mapping onto the SEAM-19 readiness record.
+    pub fn health(&self) -> tokio::sync::watch::Receiver<super::health::Health> {
+        self.path.health()
     }
 
     /// Plans and opens a GET.

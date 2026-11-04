@@ -1,5 +1,7 @@
 #![allow(clippy::unwrap_used, clippy::expect_used)]
 use super::*;
+use crate::pipeline::health::NotReadyReason;
+use crate::pipeline::stage::{DEFAULT_RESPAWN, NO_RESPAWN};
 use std::time::Duration;
 
 /// A planned window: which stream, its index, how long its read takes (paused clock), and whether its verify fails.
@@ -58,6 +60,8 @@ fn cfg(max_streams: usize, readahead: usize) -> ReadConfig {
         depth: 8,
         max_streams,
         readahead,
+        // the #642 tests run on stages whose dead workers stay dead (the at-cap path); respawn has its own tests
+        respawn: NO_RESPAWN,
     }
 }
 
@@ -574,6 +578,7 @@ async fn a_cancelled_submit_leaves_no_hole_and_no_stuck_pin() {
         depth: 1,
         max_streams: 1,
         readahead: 16,
+        respawn: NO_RESPAWN,
     };
     let p = path(c, &log);
     let mut a = p.open(Pin(log.clone(), 1)).unwrap();
@@ -623,6 +628,7 @@ async fn preserve_a_cancelled_submit_returns_its_credit() {
         depth: 1,
         max_streams: 4,
         readahead: 1,
+        respawn: NO_RESPAWN,
     };
     let p = path(c, &log);
     let mut a = p.open(Pin(log.clone(), 1)).unwrap();
@@ -661,6 +667,7 @@ fn single(max_streams: usize, readahead: usize) -> ReadConfig {
         depth: 8,
         max_streams,
         readahead,
+        respawn: NO_RESPAWN,
     }
 }
 
@@ -884,4 +891,132 @@ async fn preserve_a_loss_after_the_stream_ended_adds_nothing() {
     .await
     .expect("C on B's reused slot completed");
     assert_eq!(got_c, vec![Ok(3000)]);
+}
+
+// ---- dead workers replaced and reported (the X5-c follow-up: XO ruling (1) on #642's M2)
+
+/// `c` with dead workers replaced as in service.
+fn respawning(c: ReadConfig) -> ReadConfig {
+    ReadConfig {
+        respawn: DEFAULT_RESPAWN,
+        ..c
+    }
+}
+
+/// Waits (bounded, paused clock) until the path's health reads `want`, and returns when it did.
+async fn health_reaches(
+    h: &mut watch::Receiver<Health>,
+    want: Health,
+    what: &str,
+) -> tokio::time::Instant {
+    let reached = tokio::time::timeout(Duration::from_secs(5), h.wait_for(|x| *x == want))
+        .await
+        .map(|r| r.is_ok());
+    assert_eq!(
+        reached,
+        Ok(true),
+        "{what}: health never read {want:?} within the bound"
+    );
+    tokio::time::Instant::now()
+}
+
+/// The respawn sibling of `deny_a_read_worker_panic_ends_every_open_stream_with_an_error` (same setup, one worker per
+/// stage). DENY: A, whose window the read worker held when it panicked, still ends with the lost failure within the
+/// bound, and its pin is released. PRESERVE (the behaviour respawn changes): B's windows, queued behind A's, are read
+/// by the replacement worker and arrive in order, and a stream opened afterwards reads.
+#[tokio::test(start_paused = true)]
+async fn preserve_a_read_worker_panic_with_respawn_loses_only_the_window_it_held() {
+    let log: Log = Arc::default();
+    let p = boom_path(respawning(single(4, 2)), &log, Some((Boom::Read, 1, 0)));
+    let mut a = p.open(Pin(log.clone(), 1)).unwrap();
+    let mut b = p.open(Pin(log.clone(), 2)).unwrap();
+    a.submit(tw(1, 0, 5), false).await.unwrap();
+    b.submit(tw(2, 0, 1), false).await.unwrap();
+    b.submit(tw(2, 1, 1), true).await.unwrap();
+    let ended = tokio::time::timeout(Duration::from_secs(5), async {
+        (collect(&mut a).await, collect(&mut b).await)
+    })
+    .await
+    .expect("a stream waited for a window a dead worker held (the hang)");
+    assert_eq!(ended, (vec![Err(LOST)], vec![Ok(2000), Ok(2001)]));
+    assert!(pos(&log, "pin1").is_some(), "A's pin released");
+    let mut c = p.open(Pin(log.clone(), 3)).unwrap();
+    let got_c = tokio::time::timeout(Duration::from_secs(5), async {
+        c.submit(tw(3, 0, 1), true).await.unwrap();
+        collect(&mut c).await
+    })
+    .await
+    .expect("a stream after the panic read on the replacement worker");
+    assert_eq!(got_c, vec![Ok(3000)]);
+}
+
+/// XO ruling (1) on the read engine, for a stage worker and for the emitter. DENY: once the stage's only worker has
+/// died, the path's health reads `NotReady { stage, NoLiveWorker }` within the bound. PRESERVE: after the backoff (no
+/// earlier than `initial`) a replacement starts, health reads `Ready` again, and a new stream reads its windows. The
+/// emitter is killed by a pin whose release panics (the pin is dropped on the emitter); the stream opened after it is
+/// served by the replacement emitter.
+#[tokio::test(start_paused = true)]
+async fn preserve_the_read_engine_recovers_after_a_stage_panic() {
+    let log: Log = Arc::default();
+    let p = boom_path(respawning(single(4, 2)), &log, Some((Boom::Read, 1, 0)));
+    let mut h = p.health();
+    assert_eq!(
+        *h.borrow(),
+        Health::Ready,
+        "every stage starts with a worker"
+    );
+    let mut a = p.open(Pin(log.clone(), 1)).unwrap();
+    a.submit(tw(1, 0, 1), true).await.unwrap();
+    let down = health_reaches(
+        &mut h,
+        Health::NotReady {
+            stage: Stage::Read,
+            reason: NotReadyReason::NoLiveWorker,
+        },
+        "read worker",
+    )
+    .await;
+    let up = health_reaches(&mut h, Health::Ready, "read worker").await;
+    assert!(
+        up - down >= DEFAULT_RESPAWN.initial,
+        "replaced after {:?}, before the backoff",
+        up - down
+    );
+    assert_eq!(collect(&mut a).await, vec![Err(LOST)]);
+    let mut c = p.open(Pin(log.clone(), 3)).unwrap();
+    let got_c = tokio::time::timeout(Duration::from_secs(5), async {
+        c.submit(tw(3, 0, 1), true).await.unwrap();
+        collect(&mut c).await
+    })
+    .await
+    .expect("a stream read on the replaced read worker");
+    assert_eq!(got_c, vec![Ok(3000)]);
+
+    // the emitter
+    let log: Log = Arc::default();
+    let p = path(respawning(cfg(2, 2)), &log);
+    let mut h = p.health();
+    let mut b = p.open(Pin(log.clone(), BOOM_PIN)).unwrap();
+    b.submit(tw(2, 0, 1), true).await.unwrap();
+    assert_eq!(collect(&mut b).await, vec![Ok(2000)]);
+    let down = health_reaches(
+        &mut h,
+        Health::NotReady {
+            stage: Stage::Emit,
+            reason: NotReadyReason::NoLiveWorker,
+        },
+        "emitter",
+    )
+    .await;
+    let up = health_reaches(&mut h, Health::Ready, "emitter").await;
+    assert!(up - down >= DEFAULT_RESPAWN.initial);
+    let mut d = p.open(Pin(log.clone(), 4)).unwrap();
+    let got_d = tokio::time::timeout(Duration::from_secs(5), async {
+        d.submit(tw(4, 0, 1), false).await.unwrap();
+        d.submit(tw(4, 1, 1), true).await.unwrap();
+        collect(&mut d).await
+    })
+    .await
+    .expect("a stream opened after the emitter died was served by its replacement");
+    assert_eq!(got_d, vec![Ok(4000), Ok(4001)]);
 }
