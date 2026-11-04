@@ -3888,6 +3888,10 @@ mod tests {
         let v0 = Version::parse(&e0.version).unwrap();
         let next0 = format!("{}.{}", v0.major, v0.minor + 1);
         let probe = fragment_path(&e0.id, &next0, "01-baseline-probe");
+        assert!(
+            !s.0.join(&probe).exists(),
+            "the probe fragment collides with a real one"
+        );
         s.w(&probe, &format!("{}\n", row(&next0, "baseline probe")));
         let before: BTreeSet<String> = plan(&s.0, &[]).unwrap().pending.into_iter().collect();
         // an independent baseline (nv-stx5's review of #632): the fragment files whose row is not in their seam's
