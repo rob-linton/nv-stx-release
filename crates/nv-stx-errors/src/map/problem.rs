@@ -208,6 +208,8 @@ pub const fn http_status_for(entry: &CodeEntry) -> u16 {
 
 /// The management HTTP status of an error: [`http_status_for`] its registered code, or its kind's status when the code
 /// is not registered here (a peer's newer code decodes to its kind, SEAM-20 §3.22).
+///
+/// The `http` override never affects S3: S3 follows SEAM-20 §3.20 through [`crate::map::s3::to_s3`].
 pub fn http_status_of(err: &NvStxError) -> u16 {
     match lookup(err.code()) {
         Some(e) => http_status_for(e),

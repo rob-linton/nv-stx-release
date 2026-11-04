@@ -59,23 +59,76 @@ fn table_after(text: &str, header: &str) -> Vec<Vec<String>> {
 
 /// SEAM-20 §3.20: kind -> default S3 code. `by_resource` for `not_found`; absent for "not used on S3".
 fn seam20_kind_defaults() -> BTreeMap<String, String> {
+    seam20_kind_rows()
+        .into_iter()
+        .map(|(k, (code, _, _))| (k, code))
+        .collect()
+}
+
+/// SEAM-20 §3.20: kind -> (default S3 code, status, `Retry-After` rule).
+/// - The code is the default cell's first backticked token, and the status the first number after it; `not_found` is
+///   `by_resource` with 404.
+/// - The rule is "always" for `Retry-After`, "when_hint_known" for "optional" or "when hint known", else "never".
+/// - A "not used on S3" kind is absent.
+fn seam20_kind_rows() -> BTreeMap<String, (String, u16, String)> {
     let text = repo("PLANS/architecture/seams/SEAM-20-errors-retries.md");
     let section = &text[text.find("### 3.20 Mapping to S3").expect("SEAM-20 §3.20")..];
     let mut out = BTreeMap::new();
     for row in table_after(section, "| Kind | Default S3 code / HTTP |") {
-        let default = if row[1].starts_with("by resource") {
-            "by_resource".to_owned()
+        let (default, http) = if row[1].starts_with("by resource") {
+            ("by_resource".to_owned(), 404)
         } else if row[1].starts_with("not used") {
             continue;
         } else {
-            ticks(&row[1])
+            let code = ticks(&row[1])
                 .into_iter()
                 .next()
-                .unwrap_or_else(|| panic!("§3.20 default cell {:?}", row[1]))
+                .unwrap_or_else(|| panic!("§3.20 default cell {:?}", row[1]));
+            let after = &row[1][row[1].find(&format!("`{code}`")).unwrap() + code.len() + 2..];
+            let http = after
+                .split(|c: char| !c.is_ascii_digit())
+                .find(|w| !w.is_empty())
+                .and_then(|w| w.parse().ok())
+                .unwrap_or_else(|| panic!("§3.20 default cell {:?} has no status", row[1]));
+            (code, http)
+        };
+        let retry = match row[3].as_str() {
+            "`Retry-After`" => "always",
+            "optional" | "when hint known" => "when_hint_known",
+            _ => "never",
         };
         for kind in ticks(&row[0]) {
-            out.insert(kind, default.clone());
+            out.insert(kind, (default.clone(), http, retry.to_owned()));
         }
+    }
+    out
+}
+
+/// `schemas/errors/s3-mapping.v1.toml`'s `[[kind]]` rows, read as text: kind -> (s3, http, retry_after).
+fn mapping_rows() -> BTreeMap<String, (String, u16, String)> {
+    let text = repo("schemas/errors/s3-mapping.v1.toml");
+    let mut out = BTreeMap::new();
+    // a table header is a line of its own; the header comment also says "[[kind]]"
+    for block in text.split("\n[[kind]]\n").skip(1) {
+        let block = block.split("\n[").next().unwrap_or(block);
+        let value = |key: &str| -> String {
+            block
+                .lines()
+                .find_map(|l| {
+                    let (k, v) = l.split_once('=')?;
+                    (k.trim() == key).then(|| v.trim().trim_matches('"').to_owned())
+                })
+                .unwrap_or_else(|| panic!("s3-mapping row without {key}: {block}"))
+        };
+        let prev = out.insert(
+            value("code"),
+            (
+                value("s3"),
+                value("http").parse().unwrap(),
+                value("retry_after"),
+            ),
+        );
+        assert!(prev.is_none(), "a kind has two rows");
     }
     out
 }
@@ -202,6 +255,56 @@ fn ct_err_04_s3_overrides_follow_their_owners() {
         wrong.len(),
         wrong.join("\n")
     );
+}
+
+/// CT-ERR-04: the machine form equals the document. Every `s3-mapping.v1.toml` row has the code, status and
+/// `Retry-After` rule of its SEAM-20 §3.20 row, every §3.20 kind has a machine row, and the one kind §3.20 does not
+/// use on S3 (`idempotency_conflict`) carries the defensive `InternalError` 500.
+#[test]
+fn ct_err_04_s3_mapping_equals_section_3_20() {
+    let doc = seam20_kind_rows();
+    let map = mapping_rows();
+    assert!(doc.len() >= 43, "§3.20 parsed: {}", doc.len());
+    for (kind, want) in &doc {
+        assert_eq!(
+            map.get(kind),
+            Some(want),
+            "kind {kind}: §3.20 says {want:?}"
+        );
+    }
+    for (kind, got) in &map {
+        if !doc.contains_key(kind) {
+            assert_eq!(kind, "idempotency_conflict", "{kind} has no §3.20 row");
+            assert_eq!(got, &("InternalError".to_owned(), 500, "never".to_owned()));
+        }
+    }
+}
+
+/// CT-ERR-04, paired with the test above: the text reader is not vacuous. A §3.20 row it skips or misreads would show
+/// as a missing or different value, so the reader must find the rows the C2a overrides rely on.
+#[test]
+fn ct_err_04_section_3_20_reader_reads_known_rows() {
+    let doc = seam20_kind_rows();
+    let row = |k: &str| doc.get(k).cloned().unwrap();
+    assert_eq!(
+        row("overloaded"),
+        ("SlowDown".to_owned(), 503, "always".to_owned())
+    );
+    assert_eq!(
+        row("misdirected"),
+        ("MisdirectedRequest".to_owned(), 421, "never".to_owned())
+    );
+    assert_eq!(
+        row("not_ready"),
+        (
+            "ServiceUnavailable".to_owned(),
+            503,
+            "when_hint_known".to_owned()
+        )
+    );
+    assert_eq!(row("not_found").0, "by_resource");
+    assert_eq!(row("feature_not_installed").1, 501);
+    assert!(!doc.contains_key("idempotency_conflict"));
 }
 
 #[test]

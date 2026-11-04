@@ -1,0 +1,293 @@
+x-nv-stx-seam = "SEAM-20"
+x-nv-stx-seam-version = "0.23"
+
+# SEAM-20 §3.20: the machine form of the "Mapping to S3" table [PROPOSED throughout; the S3 codes and statuses are
+# SEAM-07 §3.23's catalogue].
+# - One [[kind]] row per kinds.v1.toml kind, in kind order: `code` (the kind), `s3` (its default S3 code), `http` (that
+#   code's §3.23 status, 400-599) and `retry_after` ("never", "always" or "when_hint_known"; §3.20's "Retry header"
+#   column, where "optional" is "when_hint_known").
+# - `not_found` maps by resource (`s3 = "by_resource"`), through the [not_found] table. `Service` is a request that
+#   names no S3 resource: a defect, rendered `InternalError` 500, never a success (SEAM-20 0.24).
+# - The free-text cells of §3.20 take one machine value each: `cancelled` and `transport_failure` render
+#   `ServiceUnavailable` 503 when a response can still be sent; `gate_indeterminate` renders `AccessDenied` 403;
+#   `idempotency_conflict` ("not used on S3") renders `InternalError` 500 as a defensive default. The conditional
+#   overrides in §3.20's "Common per-code overrides" column are per-code `s3` fields in the fragments, never here.
+# - This file holds no copy of the S3 catalogue. The generator `errors-registry` reads SEAM-07 §3.23 from its document
+#   and refuses a row whose code is not in it or whose `http` differs from it (CT-ERR-01). It renders
+#   crates/nv-stx-errors/src/generated/s3_mapping.rs; ct_err_04_s3_overrides checks every row against the §3.20 table
+#   in the SEAM-20 document.
+
+[[kind]]
+code        = "invalid_argument"
+s3          = "InvalidArgument"
+http        = 400
+retry_after = "never"
+
+[[kind]]
+code        = "validation_failed"
+s3          = "InvalidArgument"
+http        = 400
+retry_after = "never"
+
+[[kind]]
+code        = "limit_exceeded"
+s3          = "InvalidArgument"
+http        = 400
+retry_after = "never"
+
+[[kind]]
+code        = "payload_invalid"
+s3          = "InvalidRequest"
+http        = 400
+retry_after = "never"
+
+[[kind]]
+code        = "protocol_violation"
+s3          = "InvalidRequest"
+http        = 400
+retry_after = "never"
+
+[[kind]]
+code        = "misdirected"
+s3          = "MisdirectedRequest"
+http        = 421
+retry_after = "never"
+
+[[kind]]
+code        = "unauthenticated"
+s3          = "AccessDenied"
+http        = 403
+retry_after = "never"
+
+[[kind]]
+code        = "permission_denied"
+s3          = "AccessDenied"
+http        = 403
+retry_after = "never"
+
+[[kind]]
+code        = "not_found"
+s3          = "by_resource"
+http        = 404
+retry_after = "never"
+
+[[kind]]
+code        = "already_exists"
+s3          = "BucketAlreadyOwnedByYou"
+http        = 409
+retry_after = "never"
+
+[[kind]]
+code        = "revision_conflict"
+s3          = "PreconditionFailed"
+http        = 412
+retry_after = "never"
+
+[[kind]]
+code        = "precondition_required"
+s3          = "AccessDenied"
+http        = 403
+retry_after = "never"
+
+[[kind]]
+code        = "state_conflict"
+s3          = "InvalidRequest"
+http        = 400
+retry_after = "never"
+
+[[kind]]
+code        = "lock_conflict"
+s3          = "OperationAborted"
+http        = 409
+retry_after = "always"
+
+[[kind]]
+code        = "idempotency_conflict"
+s3          = "InternalError"
+http        = 500
+retry_after = "never"
+
+[[kind]]
+code        = "retention_protected"
+s3          = "AccessDenied"
+http        = 403
+retry_after = "never"
+
+[[kind]]
+code        = "fenced"
+s3          = "OperationAborted"
+http        = 409
+retry_after = "never"
+
+[[kind]]
+code        = "stale_generation"
+s3          = "ServiceUnavailable"
+http        = 503
+retry_after = "when_hint_known"
+
+[[kind]]
+code        = "quota_exceeded"
+s3          = "QuotaExceeded"
+http        = 403
+retry_after = "never"
+
+[[kind]]
+code        = "parent_limit_exceeded"
+s3          = "QuotaExceeded"
+http        = 403
+retry_after = "never"
+
+[[kind]]
+code        = "insufficient_capacity"
+s3          = "ServiceUnavailable"
+http        = 503
+retry_after = "when_hint_known"
+
+[[kind]]
+code        = "gate_rejected"
+s3          = "AccessDenied"
+http        = 403
+retry_after = "never"
+
+[[kind]]
+code        = "gate_indeterminate"
+s3          = "AccessDenied"
+http        = 403
+retry_after = "never"
+
+[[kind]]
+code        = "not_released"
+s3          = "InvalidObjectState"
+http        = 403
+retry_after = "never"
+
+[[kind]]
+code        = "unsupported_feature"
+s3          = "NotImplemented"
+http        = 501
+retry_after = "never"
+
+[[kind]]
+code        = "feature_not_installed"
+s3          = "NotImplemented"
+http        = 501
+retry_after = "never"
+
+[[kind]]
+code        = "plugin_missing"
+s3          = "ServiceUnavailable"
+http        = 503
+retry_after = "when_hint_known"
+
+[[kind]]
+code        = "runtime_abi_incompatible"
+s3          = "ServiceUnavailable"
+http        = 503
+retry_after = "when_hint_known"
+
+[[kind]]
+code        = "provider_unavailable"
+s3          = "ServiceUnavailable"
+http        = 503
+retry_after = "when_hint_known"
+
+[[kind]]
+code        = "dependency_unavailable"
+s3          = "ServiceUnavailable"
+http        = 503
+retry_after = "when_hint_known"
+
+[[kind]]
+code        = "authority_unavailable"
+s3          = "ServiceUnavailable"
+http        = 503
+retry_after = "when_hint_known"
+
+[[kind]]
+code        = "quorum_unavailable"
+s3          = "ServiceUnavailable"
+http        = 503
+retry_after = "when_hint_known"
+
+[[kind]]
+code        = "key_unavailable"
+s3          = "ServiceUnavailable"
+http        = 503
+retry_after = "when_hint_known"
+
+[[kind]]
+code        = "freshness_unavailable"
+s3          = "ServiceUnavailable"
+http        = 503
+retry_after = "when_hint_known"
+
+[[kind]]
+code        = "device_lost"
+s3          = "ServiceUnavailable"
+http        = 503
+retry_after = "when_hint_known"
+
+[[kind]]
+code        = "not_ready"
+s3          = "ServiceUnavailable"
+http        = 503
+retry_after = "when_hint_known"
+
+[[kind]]
+code        = "overloaded"
+s3          = "SlowDown"
+http        = 503
+retry_after = "always"
+
+[[kind]]
+code        = "resource_exhausted"
+s3          = "ServiceUnavailable"
+http        = 503
+retry_after = "when_hint_known"
+
+[[kind]]
+code        = "deadline_exceeded"
+s3          = "ServiceUnavailable"
+http        = 503
+retry_after = "never"
+
+[[kind]]
+code        = "cancelled"
+s3          = "ServiceUnavailable"
+http        = 503
+retry_after = "never"
+
+[[kind]]
+code        = "outcome_unknown"
+s3          = "InternalError"
+http        = 500
+retry_after = "never"
+
+[[kind]]
+code        = "transport_failure"
+s3          = "ServiceUnavailable"
+http        = 503
+retry_after = "never"
+
+[[kind]]
+code        = "integrity_failure"
+s3          = "InternalError"
+http        = 500
+retry_after = "never"
+
+[[kind]]
+code        = "internal"
+s3          = "InternalError"
+http        = 500
+retry_after = "never"
+
+# `not_found` by resource (SEAM-20 §3.20 "by resource"; SEAM-07 §3.23 rows). Every `map::s3::S3Resource` has exactly
+# one row.
+[not_found]
+Object                  = "NoSuchKey"
+Bucket                  = "NoSuchBucket"
+Upload                  = "NoSuchUpload"
+Version                 = "NoSuchVersion"
+ObjectLockConfiguration = "ObjectLockConfigurationNotFoundError"
+ObjectLockSetting       = "NoSuchObjectLockConfiguration"
+Service                 = "InternalError"
