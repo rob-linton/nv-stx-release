@@ -1454,6 +1454,7 @@ mod tests {
 
     // ---- the realm pin (S4 gate S4-7) ----
 
+    /// CT-AUZ-02 (SEAM-14 0.15, S4 gate S4-7, the store half): the realm pin at the commit.
     #[test]
     fn commit_consume_refuses_an_admin_of_another_realm_and_the_node_realm_commits() {
         let d = tmp("realm");
@@ -1486,6 +1487,7 @@ mod tests {
         );
     }
 
+    /// CT-AUZ-02 (SEAM-14 0.15, S4-7): the realm pin at open.
     #[test]
     fn opening_with_another_node_realm_than_the_claims_latches_every_method() {
         let (_d, j) = journal_of("realm-open", &[vec![claim_rec(open_claim(1), realm())]]);
@@ -1498,6 +1500,7 @@ mod tests {
         assert_eq!(h.claim(), Ok(Some(open_claim(1))));
     }
 
+    /// CT-AUZ-02 (SEAM-14 0.15, S4-7): the realm pin on the folded accounts.
     #[test]
     fn an_account_of_another_realm_latches_every_method_and_a_node_realm_account_folds() {
         let c = open_claim(1);
