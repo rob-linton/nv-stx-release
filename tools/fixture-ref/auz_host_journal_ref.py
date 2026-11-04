@@ -11,7 +11,8 @@ dcbor_ref.py), never from the Rust codec.
 - record_type 0x8060 LocalAccountVerifier (SEAM-14 0.15 §3.19, schemas/records/auz/host-journal-auz.v1.cddl):
   1 credential_id, 2 principal_id, 3 realm (bstr 16 each), 4 login (tstr, SEAM-14 §3.3: 1..64 bytes of [a-z0-9._-]
   starting with a letter or digit), 5 verifier (tstr of 1..128 bytes meeting the §3.4 verifier rules: the PHC string
-  $argon2id$v=19$m=<m>,t=<t>,p=<p>$<salt>$<hash> with exactly the parameters m, t and p, each within the
+  $argon2id$v=19$m=<m>,t=<t>,p=<p>$<salt>$<hash> with exactly the parameters m, t and p (each once, in that
+  order; a missing, repeated, reordered or extra name is refused), each within the
   PasswordPolicy floor (m 19456, t 2, p 1) and ceiling (m 262144, t 10, p 4), a 16-byte salt and a 32-byte hash, both
   unpadded standard base64), 6 generation (uint >= 1), 7 must_change (bool), 8 state (1 active | 2 disabled |
   3 revoked), 9 roles (array of 0..4 tstr, each one of the SEAM-14 §3.19 node-local-account roles "node.admin",
@@ -100,13 +101,16 @@ SECRET_HASH2 = hashlib.sha256(b"claim secret text, generation 2").digest()
 
 
 def phc(seed: bytes, t: int = 2, m: int = 19456, p: int = 1, alg: str = "argon2id", v: int = 19,
-        salt_len: int = 16, hash_len: int = 32, extra: str = "") -> str:
+        salt_len: int = 16, hash_len: int = 32, extra: str = "", params=None) -> str:
     """A PHC string (B64 without padding, PHC string format) with the given fields; the salt and output are SHA-256
-    derived bytes, never a hash of any real secret. The defaults meet every §3.4 rule (at the floor)."""
+    derived bytes, never a hash of any real secret. The defaults meet every §3.4 rule (at the floor). `params`, when
+    given, replaces the whole parameter field; an empty `params` leaves the field out ($argon2id$v=19$<salt>$<hash>)."""
     salt = (hashlib.sha256(b"salt:" + seed).digest() * 2)[:salt_len]
     out = (hashlib.sha256(b"out:" + seed).digest() * 2)[:hash_len]
     b64 = lambda b: base64.b64encode(b).decode().rstrip("=")  # noqa: E731
-    return f"${alg}$v={v}$m={m},t={t},p={p}{extra}${b64(salt)}${b64(out)}"
+    field = f"m={m},t={t},p={p}{extra}" if params is None else params
+    middle = f"${field}" if field else ""
+    return f"${alg}$v={v}{middle}${b64(salt)}${b64(out)}"
 
 
 # ---- the §3.4 verifier rules and the §3.19 roles rule, stated independently of the encoder (a self-check of every
@@ -133,9 +137,12 @@ def verifier_ok(v) -> bool:
     parts = v.split("$")
     if len(parts) != 6 or parts[0] != "" or parts[1] != "argon2id" or parts[2] != "v=19":
         return False
-    params = dict(kv.split("=", 1) for kv in parts[3].split(",") if "=" in kv)
-    if sorted(params) != ["m", "p", "t"] or len(parts[3].split(",")) != 3:
+    # exactly the three parameters m, t and p, each once, in that order (the form §3.4 and the CDDL write): a missing,
+    # repeated, reordered or extra name is refused, whatever its value
+    pairs = [kv.split("=", 1) for kv in parts[3].split(",")]
+    if any(len(kv) != 2 for kv in pairs) or [kv[0] for kv in pairs] != ["m", "t", "p"]:
         return False
+    params = dict(pairs)
     try:
         mtp = tuple(int(params[k]) for k in ("m", "t", "p"))
     except ValueError:
@@ -346,6 +353,14 @@ ACCOUNT_REFUSE = [
     ("verifier-hash-33-bytes", "Rule", acct({5: phc(b"v", hash_len=33)})),
     ("verifier-extra-parameter", "Rule", acct({5: phc(b"v", extra=",keyid=AAAAAA")})),
     ("verifier-no-salt-or-hash", "Rule", acct({5: "$argon2id$v=19$m=19456,t=2,p=1"})),
+    # the parameter list is exactly m, t, p (nv-stx7's MED-1 of #613): argon2 0.6.0 fills a missing one with its
+    # default (m 19456, t 2, p 1, the floor) and keeps the last of a repeated one, so each of these would parse
+    ("verifier-only-m", "Rule", acct({5: phc(b"v", params="m=19456")})),
+    ("verifier-no-params", "Rule", acct({5: phc(b"v", params="")})),
+    ("verifier-m-t-only", "Rule", acct({5: phc(b"v", params="m=19456,t=2")})),
+    ("verifier-m-repeated", "Rule", acct({5: phc(b"v", params="m=19456,t=2,p=1,m=19456")})),
+    ("verifier-m-twice-no-p", "Rule", acct({5: phc(b"v", params="m=19456,t=2,m=19456")})),
+    ("verifier-params-reordered", "Rule", acct({5: phc(b"v", params="t=2,m=19456,p=1")})),
     ("must-change-as-uint", "Rule", acct({7: 0})),
     ("roles-unsorted", "Rule", acct({9: ["node.kms-officer", "node.admin"]})),
     ("roles-duplicated", "Rule", acct({9: ["node.admin", "node.admin"]})),
