@@ -349,8 +349,8 @@ pub(crate) fn parse_with(bytes: &[u8], uids: UidView) -> Result<LbConfig, LbConf
             (&t.rack, "topology.rack"),
             (&t.server, "topology.server"),
         ] {
-            // SEAM-08 §3.6: a HELLO topology label is 1-63 bytes; a label storage would refuse is a configuration
-            // error now, never a session that cannot form
+            // SEAM-19 INV-DEP-30: a HELLO topology label is 1-63 bytes (SEAM-08 §3.6); a label storage would refuse is
+            // a configuration error now (78), never a session that cannot form and restarts in a loop (75)
             if s.is_empty() || s.len() > nv_stx_rpc::hello::MAX_LABEL {
                 return Err(field(key, "must be 1-63 bytes"));
             }

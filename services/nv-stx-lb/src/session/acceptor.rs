@@ -141,6 +141,8 @@ pub(crate) struct Script {
     pub(crate) chain: Vec<Vec<u8>>,
     /// The admission id HELLO_ACK's `admission_ref` names (normally the decision's, [`STORAGE_ADMISSION`]).
     pub(crate) admission_id: [u8; 16],
+    /// The trust-bundle generation HELLO_ACK sends and storage's proof is signed with (a bed: 1, SEAM-13 §3.15a).
+    pub(crate) trust_bundle_generation: u64,
     /// For [`Fault::SessionErrorThenClose`]: the SESSION_ERROR body.
     pub(crate) session_error_body: Vec<u8>,
     /// For [`After::Ping`]: the PING body.
@@ -156,6 +158,7 @@ impl Script {
             decision: id.decision.clone(),
             chain: id.chain.clone(),
             admission_id: STORAGE_ADMISSION,
+            trust_bundle_generation: 1,
             session_error_body: Vec::new(),
             ping_body: Vec::new(),
         }
@@ -368,7 +371,8 @@ fn serve(sock: &SeqpacketSocket, path: &Path, id: &StorageId, s: &Script) -> Rep
         Fault::ForeignProofKey => (&foreign, SignerSide::Acceptor),
         _ => (&id.store, SignerSide::Acceptor),
     };
-    let proof = peer_binding::sign_proof(store, "svc", &fields, side, 1).expect("proof");
+    let proof = peer_binding::sign_proof(store, "svc", &fields, side, s.trust_bundle_generation)
+        .expect("proof");
     let _cap_key =
         SessionCapKey::derive_uds(share, &vh.cap_key_share, &vh.nonce, &nonce, cap_key_id)
             .expect("cap key");
@@ -408,7 +412,7 @@ fn serve(sock: &SeqpacketSocket, path: &Path, id: &StorageId, s: &Script) -> Rep
             payload_transports: vec![1],
             nonce: nonce.to_vec(),
             channel_binding_proof: proof,
-            trust_bundle_generation: 1,
+            trust_bundle_generation: s.trust_bundle_generation,
             service_cert_chain: s.chain.clone(),
             cap_key_share: our_share.to_vec(),
         }),

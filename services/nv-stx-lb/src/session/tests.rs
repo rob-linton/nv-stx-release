@@ -345,8 +345,44 @@ fn deny_a_decision_for_another_key() {
 }
 
 #[test]
+fn deny_another_trust_bundle_generation() {
+    // SEAM-13 §3.15a: a bed session runs on trust-bundle generation 1; storage sending (and signing with) 2 is refused
+    // before its chain is judged, never verified at the generation the message names (INV-ID-55). PRESERVE: the
+    // conformant run sends and signs 1
+    deny_identity(
+        "tbgen",
+        |s, _, _| s.trust_bundle_generation = 2,
+        idc::ID_CERT_CHAIN_INVALID,
+        "trust_bundle_generation",
+    );
+}
+
+#[test]
+fn deny_an_expired_storage_chain() {
+    // SEAM-13 §3.15 check 2: a chain under a trusted issuer whose leaf (30 days of validity) was issued 31 days ago is
+    // ID_CERT_EXPIRED, not a chain error; the issuer is in the lb's trust bundle, so only the time is wrong
+    let (mut c, _) = case("certexp");
+    let old = StorageId::new(&c.bed.member, c.now_ms - 31 * 24 * 3_600 * 1_000);
+    let bundle = write(&c.bed.dir, "old-ca.pem", old.ca_pem.as_bytes(), 0o644);
+    c.inputs = Inputs::read(c.inputs.path.clone(), &bundle, c.inputs.topology.clone())
+        .expect("harness: the session inputs");
+    let script = Script::conformant(&old);
+    let (out, r) = run(&c, old, script, params(10_000), None);
+    match out {
+        Err(SessionError::Identity { rule, code }) => {
+            assert_eq!(code, idc::ID_CERT_EXPIRED, "{rule}");
+        }
+        other => panic!("expected ID_CERT_EXPIRED, got {other:?}"),
+    }
+    assert_eq!(
+        r.lb_session_error,
+        Some((RpcStatus::Failed.to_wire(), idc::ID_CERT_EXPIRED.get()))
+    );
+}
+
+#[test]
 fn deny_an_admission_ref_that_does_not_name_the_decision() {
-    // SEAM-13 §3.15 check 5: a valid decision, bound to the presented leaf, but HELLO_ACK's admission_ref names
+    // DENY, SEAM-13 §3.15 check 5: a valid decision, bound to the presented leaf, but HELLO_ACK's admission_ref names
     // another admission id; the PRESERVE half is the conformant run, whose admission_ref names the decision
     deny_identity(
         "aref",

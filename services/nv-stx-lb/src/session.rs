@@ -362,6 +362,9 @@ impl Sock {
         &self.sock
     }
 
+    /// The reader takes a new size at its next receive, so a receive already blocked keeps the old buffer. Today the
+    /// two are equal (the lb offers `DEFAULT_MAX_FRAME_BODY`, PRE_HELLO's bound); P5-3d, if it offers a larger
+    /// `max_frame_body`, must size the reader for it before Ready, or the first large frame is `Truncated`.
     fn set_buf_len(&self, n: usize) {
         self.want.store(n, Ordering::Relaxed);
     }
@@ -490,28 +493,42 @@ fn chain_algorithms() -> Vec<&'static dyn SignatureVerificationAlgorithm> {
         .collect()
 }
 
-/// SEAM-13 §3.15 check 1 for storage's HELLO_ACK chain (leaf first, as field 20 carries it): it verifies to one of the
-/// lb's trust anchors at `now` with serverAuth (the acceptor's usage). Returns the leaf.
+/// SEAM-13 §3.15 checks 1 and 2 for storage's HELLO_ACK chain (leaf first, as field 20 carries it): it verifies to one
+/// of the lb's trust anchors at `now` with serverAuth (the acceptor's usage). Returns the leaf; a chain outside its
+/// validity at `now` is `ID_CERT_EXPIRED` (check 2), any other failure `ID_CERT_CHAIN_INVALID` (check 1).
 fn chain_to_bundle<'a>(
     chain: &'a [Vec<u8>],
     anchors: &RootCertStore,
     now: UnixTime,
-) -> Option<CertificateDer<'a>> {
+) -> Result<CertificateDer<'a>, IdRefusal> {
+    use rustls::CertificateError as C;
+    let invalid = (
+        "storage's certificate chain does not verify to the trust bundle",
+        registered(IdCode::CertChainInvalid),
+    );
     let certs: Vec<CertificateDer<'a>> = chain
         .iter()
         .map(|c| CertificateDer::from(c.as_slice()))
         .collect();
-    let (leaf, intermediates) = certs.split_first()?;
-    let parsed = rustls::server::ParsedCertificate::try_from(leaf).ok()?;
-    rustls::client::verify_server_cert_signed_by_trust_anchor(
+    let (leaf, intermediates) = certs.split_first().ok_or(invalid)?;
+    let parsed = rustls::server::ParsedCertificate::try_from(leaf).map_err(|_| invalid)?;
+    match rustls::client::verify_server_cert_signed_by_trust_anchor(
         &parsed,
         anchors,
         intermediates,
         now,
         &chain_algorithms(),
-    )
-    .ok()?;
-    Some(leaf.clone())
+    ) {
+        Ok(()) => Ok(leaf.clone()),
+        Err(rustls::Error::InvalidCertificate(
+            C::Expired | C::ExpiredContext { .. } | C::NotValidYet | C::NotValidYetContext { .. },
+        )) => Err((
+            // nv-stx-identity's IdCode has no ID_CERT_EXPIRED variant; the registered SEAM-13 code is used directly
+            "storage's certificate chain is outside its validity on the bed clock",
+            id_codes::ID_CERT_EXPIRED,
+        )),
+        Err(_) => Err(invalid),
+    }
 }
 
 /// Storage, as verified at HELLO_ACK.
@@ -544,12 +561,17 @@ fn verify_storage(
     now: (u64, UnixTime),
 ) -> Result<VerifiedStorage, IdRefusal> {
     let h = &ack.hello;
+    // SEAM-13 INV-ID-56: until a TrustBundle exists both sides of a bed session run on generation 1 (§3.15a); the
+    // chain below is judged against that bundle only, so another generation is refused, never taken from the message
+    if h.trust_bundle_generation.get() != BED_TRUST_BUNDLE_GENERATION {
+        return Err((
+            "storage's trust_bundle_generation is not the bed's 1",
+            registered(IdCode::CertChainInvalid),
+        ));
+    }
     // SEAM-08 INV-RPC-18: a local session authenticates the peer's service identity: storage's chain verifies to the
     // lb's own trust bundle (SEAM-13 §3.15 check 1), serverAuth
-    let leaf = chain_to_bundle(&h.service_cert_chain, anchors, now.1).ok_or((
-        "storage's certificate chain does not verify to the trust bundle",
-        registered(IdCode::CertChainInvalid),
-    ))?;
+    let leaf = chain_to_bundle(&h.service_cert_chain, anchors, now.1)?;
     let spki = peer_binding::leaf_spki(leaf.as_ref()).ok_or((
         "storage's leaf certificate does not parse",
         registered(IdCode::CertChainInvalid),
@@ -944,7 +966,7 @@ async fn connect_until(
         match attempt {
             Err(_) => return Err(SessionError::Connect),
             Ok(Ok(Ok(s))) => {
-                // SEAM-08 §3.6 rule 8: PRE_HELLO limits until Ready
+                // SEAM-08 INV-RPC-28: PRE_HELLO limits until Ready (§3.6 rule 8); a larger packet is refused
                 return Sock::new(s, buffer_len(DecodeLimits::PRE_HELLO))
                     .map_err(|_| SessionError::Transport("the session's reader"));
             }
@@ -1056,7 +1078,7 @@ fn build_hello(
         max_frame_body: ours.limits.max_frame_body,
         max_streams: ours.limits.max_streams,
         initial_event_credits: ours.limits.initial_event_credits,
-        payload_transports: vec![1], // SEAM-09 TransportKind::LocalIpc (0x01)
+        payload_transports: vec![1], // TransportKind::LocalIpc, SEAM-09 code 0x01
         nonce: nonce.to_vec(),
         // SEAM-08 INV-RPC-18: the initiator's proof travels in HELLO_FINISH, never in HELLO (0.9, §3.6 rule 15)
         channel_binding_proof: Vec::new(),
@@ -1151,12 +1173,13 @@ async fn handshake(
         transport_binding: peer_binding::unix_transport_binding(path, cred.uid, cred.gid, peer_pid),
         cap_key_shares_digest: shares_digest,
     };
-    // SEAM-13 INV-ID-55: the transcript is rebuilt with storage's side (Acceptor), so a reflected proof never verifies
+    // SEAM-13 INV-ID-55: the transcript is rebuilt with storage's side (Acceptor) and this session's trust-bundle
+    // generation, never the message's, so a reflected proof never verifies
     if peer_binding::verify_proof(
         &storage.spki,
         &storage_fields,
         SignerSide::Acceptor,
-        ack.hello.trust_bundle_generation.get(),
+        BED_TRUST_BUNDLE_GENERATION,
         &ack.hello.channel_binding_proof,
     )
     .is_err()
@@ -1181,7 +1204,8 @@ async fn handshake(
         Ok(n) => n,
         Err(e) => return Err(conn.refuse_hello(e).await),
     };
-    // SEAM-14 INV-AUZ-42: the key is derived before HELLO_FINISH; a refused share is never a Ready session
+    // SEAM-14 OD-AUZ-04: the §3.15.1 Unix-domain key (default (a)), derived before HELLO_FINISH; a refused share is
+    // never a Ready session
     let cap_key = match SessionCapKey::derive_uds(
         share,
         &ack.hello.cap_key_share,
