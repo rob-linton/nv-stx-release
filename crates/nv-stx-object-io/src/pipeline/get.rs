@@ -557,7 +557,7 @@ impl<M: SnapshotSource> GetEngine<M> {
         Ok(session)
     }
 
-    /// SEAM-05 R1 and R5's plan, all from one snapshot: resolve, release check, root page, directory entries.
+    /// The plan of SEAM-05 R1 and R5, all from one snapshot: resolve, release check, root page, directory entries.
     async fn plan(&self, ctx: &RequestContext, req: &GetRequest) -> Result<Plan, GetError> {
         let scope = MetadataScope::from_verified(ctx, ScopePurpose::ObjectIo)
             .map_err(GetError::Metadata)?;

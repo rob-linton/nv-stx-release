@@ -324,7 +324,7 @@ impl MemStore {
         let rec = recs
             .get(req.record_id.as_bytes())
             .ok_or_else(owner_mismatch)?;
-        // SEAM-04 INV-PF-09, as CP-014: the record is the scope's tenant, namespace and allocation, and the locator's
+        // SEAM-04 INV-PF-09: as CP-014, the record is the scope's tenant, namespace and allocation, and the locator's
         if rec.tenant != *scope.tenant.as_bytes()
             || rec.namespace != *scope.namespace.as_bytes()
             || rec.allocation != *scope.allocation.as_bytes()
