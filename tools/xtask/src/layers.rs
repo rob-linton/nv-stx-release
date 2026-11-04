@@ -2007,8 +2007,9 @@ mod tests {
     }
 
     /// CT-WS-23 (SEAM-01 0.49, D36 D9-1 plan §2.3; #576's follow-up): `nv-stx-identity/bed-test-pki` (`BedCa::new`, the
-    /// bed tests' scratch CA, SEAM-13 §3.15a) is sealed to nv-stx-storage's `[dev-dependencies]`, and its constructor,
-    /// which is `new`, not `for_test`, stays in nv-stx-identity and storage's test code.
+    /// bed tests' scratch CA, SEAM-13 §3.15a) is sealed to the `[dev-dependencies]` of nv-stx-storage and (since #584,
+    /// P5-3c-2's bed session tests) nv-stx-lb, and its constructor, which is `new`, not `for_test`, stays in
+    /// nv-stx-identity and the two grantees' test code.
     #[test]
     fn ct_ws_23_bed_test_pki_is_sealed_to_storage() {
         const SEALED: &str = "nv-stx-identity/bed-test-pki";
@@ -2016,7 +2017,7 @@ mod tests {
         let l = layers();
         assert_eq!(
             l.dev_only_grants().get(SEALED),
-            Some(&vec!["nv-stx-storage".to_owned()])
+            Some(&vec!["nv-stx-storage".to_owned(), "nv-stx-lb".to_owned()])
         );
         let identity = || {
             let mut p = test_pkg("nv-stx-identity", json!({}), &["nv-stx-types"]);
@@ -2043,9 +2044,18 @@ mod tests {
             "bed-file-identity".into(),
             vec!["nv-stx-identity/bed-files".into()],
         );
-        let f = check_dev_only_features(&ws(vec![identity(), storage]), &l);
+        // and nv-stx-lb's dev edge (bed-files and bed-test-pki, as #584 declares it) beside its normal edge
+        let lb = with_dev(
+            "nv-stx-lb",
+            "nv-stx-identity",
+            "nv-stx-identity/bed-files,bed-test-pki",
+        );
+        let f = check_dev_only_features(&ws(vec![identity(), storage, lb]), &l);
         assert!(f.ok(), "{f:?}");
-        // DENY: storage's normal edge, nv-stx-lb's dev edge, and a [features] entry naming it
+        // DENY: storage's and nv-stx-lb's normal edges, nv-stx-object-io's dev edge (not a grantee), and a
+        // [features] entry naming it
+        let mut lb_normal = test_pkg("nv-stx-lb", json!({}), &[]);
+        lb_normal.deps = test_pkg("nv-stx-lb", json!({}), &[SEALED]).deps;
         let mut normal = test_pkg("nv-stx-storage", json!({}), &[]);
         normal.deps = test_pkg(
             "nv-stx-storage",
@@ -2059,34 +2069,39 @@ mod tests {
             .insert("bed-file-identity".into(), vec![SEALED.into()]);
         for (name, p) in [
             ("storage normal edge", normal),
+            ("lb normal edge", lb_normal),
             (
-                "lb dev edge",
-                with_dev("nv-stx-lb", "nv-stx-identity", SEALED),
+                "object-io dev edge",
+                with_dev("nv-stx-object-io", "nv-stx-identity", SEALED),
             ),
             ("storage [features] entry", feature_entry),
         ] {
             let bad = ws(vec![identity(), p]);
             assert!(check_dev_only_features(&bad, &l).has("INV-WS-40"), "{name}");
         }
-        // call sites. PRESERVE: the owner's source, storage's bed support file, and a mention in a comment
+        // call sites. PRESERVE: the owner's source, storage's bed support file, nv-stx-lb's tests and a #[cfg(test)]
+        // module of its src (#584's `session/tests.rs` and `admission/fixtures.rs` shape), and a mention in a comment
         let check = |pkg: &str, rel: &str, src: &str| {
             dev_only_constructor_violations(pkg, rel, src, false, &l)
         };
+        let lb_cfg_test = format!("#[cfg(test)]\nmod tests {{\n    fn t() {{ {CA} }}\n}}\n");
         for (pkg, rel, src) in [
-            ("nv-stx-identity", "src/cert/bed_pki.rs", CA),
-            ("nv-stx-storage", "tests/support/bed.rs", CA),
-            ("nv-stx-storage", "tests/storage_acceptor.rs", CA),
+            ("nv-stx-identity", "src/cert/bed_pki.rs", CA.to_owned()),
+            ("nv-stx-storage", "tests/support/bed.rs", CA.to_owned()),
+            ("nv-stx-storage", "tests/storage_acceptor.rs", CA.to_owned()),
+            ("nv-stx-lb", "tests/support/bed.rs", CA.to_owned()),
+            ("nv-stx-lb", "src/session.rs", lb_cfg_test),
             (
                 "nv-stx-storage",
                 "src/main.rs",
-                "// tests build a BedCa::new scratch CA\n",
+                "// tests build a BedCa::new scratch CA\n".to_owned(),
             ),
         ] {
-            let v = check(pkg, rel, src);
+            let v = check(pkg, rel, &src);
             assert!(v.is_empty(), "{pkg} {rel}: {v:?}");
         }
         // DENY: storage product code, a qualified path, an impl for the type, product code after a #[cfg(test)] item
-        // ends, and nv-stx-lb's tests (not a grantee)
+        // ends, nv-stx-lb product code, and nv-stx-object-io's tests (not a grantee)
         let after_item = format!("#[cfg(test)]\nfn helper() {{}}\nfn product() {{ {CA} }}\n");
         for (pkg, rel, src) in [
             ("nv-stx-storage", "src/main.rs", CA.to_owned()),
@@ -2102,7 +2117,8 @@ mod tests {
                     .to_owned(),
             ),
             ("nv-stx-storage", "src/serve.rs", after_item),
-            ("nv-stx-lb", "tests/support/bed.rs", CA.to_owned()),
+            ("nv-stx-lb", "src/session.rs", CA.to_owned()),
+            ("nv-stx-object-io", "tests/support/bed.rs", CA.to_owned()),
         ] {
             let v = check(pkg, rel, &src);
             assert!(v.iter().any(|e| e.contains("BedCa")), "{pkg} {rel}: {v:?}");
