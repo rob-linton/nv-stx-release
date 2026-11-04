@@ -582,12 +582,21 @@ pub fn include_sites(raw: &str) -> Vec<IncludeSite> {
 /// The byte spans of `code` (already stripped) inside an inline module block, as (opening brace, closing brace). An
 /// unbalanced block runs to the end of the text (fail closed).
 fn inline_mod_spans(code: &str) -> Vec<(usize, usize)> {
-    let Ok(re) = Regex::new(r"\bmod\s+\w+\s*\{") else {
+    inline_mods(code)
+        .into_iter()
+        .map(|(s, e, _)| (s, e))
+        .collect()
+}
+
+/// [`inline_mod_spans`] with each inline module's name, as (opening brace, closing brace, name).
+fn inline_mods(code: &str) -> Vec<(usize, usize, String)> {
+    let Ok(re) = Regex::new(r"\bmod\s+(\w+)\s*\{") else {
         return Vec::new();
     };
     let b = code.as_bytes();
-    re.find_iter(code)
-        .map(|m| {
+    re.captures_iter(code)
+        .filter_map(|c| Some((c.get(0)?, c.get(1)?.as_str().to_owned())))
+        .map(|(m, name)| {
             let open = m.end() - 1;
             let mut depth = 0usize;
             let mut end = b.len();
@@ -604,7 +613,7 @@ fn inline_mod_spans(code: &str) -> Vec<(usize, usize)> {
                     _ => {}
                 }
             }
-            (open, end)
+            (open, end, name)
         })
         .collect()
 }
@@ -634,14 +643,190 @@ pub fn follow_includes(
     raw: &str,
     product: bool,
 ) -> (Vec<(std::path::PathBuf, String)>, Vec<String>) {
-    let mut reached = Vec::new();
+    let opts = Follow {
+        modules: None,
+        strict: false,
+        walked: None,
+    };
+    let (reached, errs) = follow_sources(pkg_dir, file, raw, product, opts);
+    (
+        reached.into_iter().map(|r| (r.path, r.text)).collect(),
+        errs,
+    )
+}
+
+/// Where the out-of-line `mod x;` declarations of a file resolve (the Rust Reference, "Module source filenames").
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum ModDir {
+    /// A crate or target root, a `mod.rs`, or a file loaded by `#[path]`: `mod x;` is `<dir>/x.rs` or
+    /// `<dir>/x/mod.rs`.
+    Owns,
+    /// Any other module file `<dir>/f.rs`: `mod x;` is `<dir>/f/x.rs` or `<dir>/f/x/mod.rs`.
+    Nested,
+}
+
+/// One file [`follow_sources`] reached.
+#[derive(Debug)]
+pub struct Reached {
+    /// Its canonical path.
+    pub path: std::path::PathBuf,
+    /// Its text.
+    pub text: String,
+    /// Whether a product build compiles it: an include inherits it, and a module declared under `#[cfg(test)]` (on
+    /// the declaration or an enclosing inline item) is test code.
+    pub product: bool,
+    /// How it was reached: `"included from"` (`include!`, `#[path]`) or `"module reached from"` (`mod x;`).
+    pub via: &'static str,
+}
+
+/// The options of [`follow_sources`].
+#[derive(Clone, Copy)]
+pub struct Follow<'a> {
+    /// Also follow every out-of-line `mod x;` (SEAM-01 INV-WS-62, 0.51), resolving the start file as given. `None`
+    /// follows only `include!` and `#[path]` (INV-WS-40's sealed-constructor scans).
+    pub modules: Option<ModDir>,
+    /// Refuse a renamed `include` macro and a `#[path]` inside an inline module in every file, test code included
+    /// (INV-WS-62); otherwise only in product code (INV-WS-40).
+    pub strict: bool,
+    /// Files the caller reads on its own (canonical path → product): they are reported when reached but not descended
+    /// into, unless reached as product while read as test code.
+    pub walked: Option<&'a BTreeMap<std::path::PathBuf, bool>>,
+}
+
+/// One file waiting in [`follow_sources`]: its path, text and product flag, the directories its `mod x;` may resolve
+/// under (in order), and whether every one is read (`union`, an `include!`d file, whose items belong to the
+/// includer's module) or only the first with a hit.
+struct FollowNode {
+    path: std::path::PathBuf,
+    text: String,
+    product: bool,
+    bases: Vec<std::path::PathBuf>,
+    union: bool,
+}
+
+/// The module directories of `file` read as `md`: the Reference's directory first, then the other reading as a
+/// fallback (a guessed reading that misses reads more files, never fewer).
+fn mod_bases(file: &Path, md: ModDir) -> Vec<std::path::PathBuf> {
+    let dir = file.parent().unwrap_or(Path::new("")).to_path_buf();
+    let stem = file
+        .file_stem()
+        .map(|s| dir.join(s))
+        .unwrap_or_else(|| dir.clone());
+    match md {
+        ModDir::Owns => vec![dir, stem],
+        ModDir::Nested => vec![stem, dir],
+    }
+}
+
+/// The out-of-line module declarations of `code` (stripped by [`scan_code`]), as (inline module path, name, test
+/// only, path attribute). A declaration is test only when its own attributes hold `#[cfg(test)]` or a `#[cfg(test)]`
+/// item encloses it. The path attribute is `Some(true)` for a plain `#[path]` (followed as an include, so not
+/// resolved here) and `Some(false)` for a `cfg_attr(…, path = …)` (both readings may apply).
+fn mod_decls(code: &str) -> Vec<(Vec<String>, String, bool, Option<bool>)> {
+    let (Ok(decl), Ok(plain), Ok(cfg_attr), Ok(cfg_test)) = (
+        Regex::new(r"\bmod\s+(\w+)\s*;"),
+        Regex::new(r"#\s*\[\s*path\s*="),
+        Regex::new(r"\bcfg_attr\s*\([^\]]*?\bpath\s*="),
+        Regex::new(r"#\s*\[\s*cfg\s*\(\s*test\s*\)\s*\]"),
+    ) else {
+        return Vec::new();
+    };
+    let inline = inline_mods(code);
+    let test_spans = cfg_test_item_spans(code);
+    let mut out = Vec::new();
+    for c in decl.captures_iter(code) {
+        let (Some(m), Some(name)) = (c.get(0), c.get(1)) else {
+            continue;
+        };
+        // the attributes and visibility: back to the end of the previous item or the opening of the enclosing block
+        let lead_start = code[..m.start()]
+            .rfind([';', '{', '}'])
+            .map_or(0, |k| k + 1);
+        let lead = &code[lead_start..m.start()];
+        let path_attr = if plain.is_match(lead) {
+            Some(true)
+        } else if cfg_attr.is_match(lead) {
+            Some(false)
+        } else {
+            None
+        };
+        let test = cfg_test.is_match(lead)
+            || test_spans
+                .iter()
+                .any(|&(s, e)| s <= m.start() && m.start() <= e);
+        let mut enclosing: Vec<&(usize, usize, String)> = inline
+            .iter()
+            .filter(|(s, e, _)| *s < m.start() && m.start() < *e)
+            .collect();
+        enclosing.sort_by_key(|(s, _, _)| *s);
+        let path = enclosing.into_iter().map(|(_, _, n)| n.clone()).collect();
+        out.push((path, name.as_str().to_owned(), test, path_attr));
+    }
+    out
+}
+
+/// Follows the `include!`/`#[path]` targets of `file` (text `raw`) recursively, and with [`Follow::modules`] every
+/// out-of-line `mod x;` too, and returns every reached file with the refusals.
+///
+/// Includes (SEAM-01 0.43, INV-WS-40): a computed site, a missing or unreadable target, and, when `product`, a target
+/// outside `pkg_dir` are refused; so are a renamed `include` macro and an inline-module `#[path]` in product code (in
+/// every file with [`Follow::strict`]). A reached file inherits `product` from the file that includes it.
+///
+/// Modules (SEAM-01 INV-WS-62, 0.51): `mod x;` inside inline modules `a::b` resolves to `<base>/a/b/x.rs` or
+/// `<base>/a/b/x/mod.rs`, where the base is the declaring file's directory for a root, a `mod.rs` or a `#[path]` file
+/// ([`ModDir::Owns`]) and `<dir>/<stem>` for any other module file ([`ModDir::Nested`]); an `include!`d file tries
+/// both and its includer's. A declaration that resolves to no file, or to one outside `pkg_dir`, is refused (fail
+/// closed), except under a `cfg_attr(…, path = …)`, whose path is followed as an include.
+pub fn follow_sources(
+    pkg_dir: &Path,
+    file: &Path,
+    raw: &str,
+    product: bool,
+    opts: Follow<'_>,
+) -> (Vec<Reached>, Vec<String>) {
+    let mut reached: Vec<Reached> = Vec::new();
     let mut errs = Vec::new();
     let root = std::fs::canonicalize(pkg_dir).unwrap_or_else(|_| pkg_dir.to_path_buf());
-    let mut seen = BTreeSet::new();
-    let mut stack = vec![(file.to_path_buf(), raw.to_owned())];
-    while let Some((from, text)) = stack.pop() {
+    // canonical path → its index in `reached`
+    let mut seen: BTreeMap<std::path::PathBuf, usize> = BTreeMap::new();
+    let mut stack = vec![FollowNode {
+        path: file.to_path_buf(),
+        text: raw.to_owned(),
+        product,
+        bases: opts.modules.map_or_else(Vec::new, |md| mod_bases(file, md)),
+        union: false,
+    }];
+    // records `target` as reached; returns whether it must be (re)descended into
+    let mut reach = |target: &std::path::PathBuf,
+                     text: &str,
+                     product: bool,
+                     via: &'static str,
+                     reached: &mut Vec<Reached>| {
+        match seen.get(target) {
+            Some(&k) if reached[k].product || !product => false,
+            Some(&k) => {
+                reached[k].product = true;
+                true
+            }
+            None => {
+                seen.insert(target.clone(), reached.len());
+                reached.push(Reached {
+                    path: target.clone(),
+                    text: text.to_owned(),
+                    product,
+                    via,
+                });
+                // a file the caller reads itself is descended into only when it is reached as product but read as test
+                opts.walked
+                    .and_then(|w| w.get(target))
+                    .is_none_or(|&own| product && !own)
+            }
+        }
+    };
+    while let Some(node) = stack.pop() {
+        let from = &node.path;
         let dir = from.parent().unwrap_or(Path::new(""));
-        for site in include_sites(&text) {
+        for site in include_sites(&node.text) {
             let (what, lit) = match site {
                 IncludeSite::Computed(w) => {
                     errs.push(format!(
@@ -651,20 +836,23 @@ pub fn follow_includes(
                     continue;
                 }
                 // SEAM-01 INV-WS-40: both forms escape the follow, so product code may not use them (0.43, #509 F1,
-                // F2); test code may, since no sealed-constructor rule reads it
+                // F2); test code may, since no sealed-constructor rule reads it. SEAM-01 INV-WS-62: rule (c) reads
+                // test code too, so the attestation scan refuses them everywhere (strict)
                 IncludeSite::Aliased => {
-                    if product {
+                    if node.product || opts.strict {
                         errs.push(format!(
-                            "a renamed include macro (`use … include as …`) in product code {}; check-layers finds include sites by name, so it cannot follow the alias",
+                            "a renamed include macro (`use … include as …`) in {} {}; check-layers finds include sites by name, so it cannot follow the alias",
+                            if node.product { "product code" } else { "test code" },
                             from.display()
                         ));
                     }
                     continue;
                 }
                 IncludeSite::InlinePath => {
-                    if product {
+                    if node.product || opts.strict {
                         errs.push(format!(
-                            "a #[path] inside an inline module in product code {}; rustc resolves it below the inline module's directory, which check-layers does not model (fail closed)",
+                            "a #[path] inside an inline module in {} {}; rustc resolves it below the inline module's directory, which check-layers does not model (fail closed)",
+                            if node.product { "product code" } else { "test code" },
                             from.display()
                         ));
                     }
@@ -679,25 +867,117 @@ pub fn follow_includes(
                 ));
                 continue;
             };
-            if product && !target.starts_with(&root) {
+            if node.product && !target.starts_with(&root) {
                 errs.push(format!(
                     "{what} \"{lit}\" in product code {} reaches outside the package",
                     from.display()
                 ));
                 continue;
             }
-            if !seen.insert(target.clone()) {
-                continue;
-            }
             match read(&target) {
                 Ok(t) => {
-                    reached.push((target.clone(), t.clone()));
-                    stack.push((target, t));
+                    if reach(&target, &t, node.product, "included from", &mut reached) {
+                        // a `#[path]` file owns its directory; an `include!`d file's items are the includer's
+                        let (bases, union) = match (opts.modules, what) {
+                            (None, _) => (Vec::new(), false),
+                            (Some(_), "#[path]") => (mod_bases(&target, ModDir::Owns), false),
+                            (Some(_), _) => {
+                                let mut b = mod_bases(&target, ModDir::Owns);
+                                b.extend(node.bases.iter().cloned());
+                                (b, true)
+                            }
+                        };
+                        stack.push(FollowNode {
+                            path: target,
+                            text: t,
+                            product: node.product,
+                            bases,
+                            union,
+                        });
+                    }
                 }
                 Err(_) => errs.push(format!(
                     "{what} \"{lit}\" in {} names no readable file (fail closed)",
                     from.display()
                 )),
+            }
+        }
+        if opts.modules.is_none() {
+            continue;
+        }
+        for (inline, name, test, path_attr) in mod_decls(&scan_code(&node.text)) {
+            // SEAM-01 INV-WS-62: a plain #[path] module is the include follow's; resolving it here would read a
+            // file rustc never compiles
+            if path_attr == Some(true) {
+                continue;
+            }
+            let mut found = Vec::new();
+            let mut tried = Vec::new();
+            for base in &node.bases {
+                let sub = inline.iter().fold(base.clone(), |b, n| b.join(n));
+                let cands = [
+                    sub.join(format!("{name}.rs")),
+                    sub.join(&name).join("mod.rs"),
+                ];
+                let hits: Vec<std::path::PathBuf> =
+                    cands.iter().filter(|c| c.is_file()).cloned().collect();
+                tried.extend(cands);
+                if !hits.is_empty() {
+                    found.extend(hits);
+                    if !node.union {
+                        break;
+                    }
+                }
+            }
+            if found.is_empty() {
+                // SEAM-01 INV-WS-62: a module the scan cannot find is code it cannot read (fail closed)
+                if path_attr.is_none() {
+                    errs.push(format!(
+                        "module `{name}` declared in {} resolves to no file (tried {}) (fail closed)",
+                        from.display(),
+                        tried
+                            .iter()
+                            .map(|t| t.display().to_string())
+                            .collect::<Vec<_>>()
+                            .join(", ")
+                    ));
+                }
+                continue;
+            }
+            let product = node.product && !test;
+            for cand in found {
+                let target = std::fs::canonicalize(&cand).unwrap_or(cand);
+                // SEAM-01 INV-WS-62: a module file outside the package is code the package scan does not own
+                if !target.starts_with(&root) {
+                    errs.push(format!(
+                        "module `{name}` declared in {} resolves to {}, outside the package (fail closed)",
+                        from.display(),
+                        target.display()
+                    ));
+                    continue;
+                }
+                let Ok(t) = read(&target) else {
+                    errs.push(format!(
+                        "module `{name}` declared in {} names no readable file {} (fail closed)",
+                        from.display(),
+                        target.display()
+                    ));
+                    continue;
+                };
+                if reach(&target, &t, product, "module reached from", &mut reached) {
+                    let md = if target.file_name().is_some_and(|f| f == "mod.rs") {
+                        ModDir::Owns
+                    } else {
+                        ModDir::Nested
+                    };
+                    stack.push(FollowNode {
+                        bases: mod_bases(&target, md),
+                        path: target,
+                        text: t,
+                        product,
+                        union: false,
+                    });
+                }
             }
         }
     }
@@ -1754,8 +2034,10 @@ const PRODUCT_TARGET_KINDS: &[&str] = &[
 /// into maximal runs at a lower→Upper boundary, at the end of an upper-case acronym (an Upper followed by Upper and
 /// lower: `TPMQuote` → `TPM`, `Quote`; `PCRSelection` → `PCR`, `Selection`) and at every letter↔digit boundary. Digit
 /// runs are dropped and every letter run is case-folded: `Tpm20QuoteV1` → `tpm`, `quote`, `v`; `TPM2B_DIGEST` → `tpm`,
-/// `b`, `digest`. Limit: a plural acronym before a lower-case letter splits like any acronym end (`PCRs` → `pc`, `rs`),
-/// while the snake-case `pcrs` is one token.
+/// `b`, `digest`. At an acronym end the run that keeps the next upper-case letter is a token too, since that letter
+/// may close the acronym rather than open a word: `TPMv2Quote` → `tp`, `tpm`, `mv`, `quote`; `SPDMs` → `spd`, `spdm`,
+/// `ms`; `PCRs` → `pc`, `pcr`, `rs`; `SPDMResponse` → `spdm`, `spdmr`, `response` (#592 MED-1). The extra run only
+/// adds tokens, so it can only add findings.
 pub fn attestation_tokens(text: &str) -> Vec<String> {
     let mut out = Vec::new();
     for part in text.split(|c: char| !c.is_alphanumeric()) {
@@ -1774,6 +2056,10 @@ pub fn attestation_tokens(text: &str) -> Vec<String> {
             if cut {
                 if cs.get(start).is_some_and(|c| c.is_alphabetic()) {
                     out.push(cs[start..i].iter().collect::<String>().to_lowercase());
+                    // SEAM-01 INV-WS-62: an acronym end also yields the acronym with its last capital (`TPMv2` → `tpm`)
+                    if i < cs.len() && cs[i].is_uppercase() && cs[i - 1].is_uppercase() {
+                        out.push(cs[start..=i].iter().collect::<String>().to_lowercase());
+                    }
                 }
                 start = i;
             }
@@ -1944,6 +2230,9 @@ pub struct AttestationScan {
     pub literals_matched: BTreeSet<String>,
     /// The linker's `nv_stx_attest_<x>` crate-path identifiers that rule (c) exempted, with their counts.
     pub linker_paths: BTreeMap<String, usize>,
+    /// The distinct (package, module file) pairs an out-of-line `mod x;` resolved to, so a green tree shows the
+    /// module follow ran (#592 B1).
+    pub module_files: BTreeSet<(String, std::path::PathBuf)>,
 }
 
 /// SEAM-01 INV-WS-62: the scope, "the core": every package whose layer is in `scope-layers`, plus the `[core-only]`
@@ -2197,8 +2486,9 @@ fn check_attestation_features(
 
 /// SEAM-01 INV-WS-62 rules (c) and (d) over one in-scope package: `src/`, `tests/`, `examples/`, `benches/`, `build.rs`
 /// (product code, plan-check L7), every declared target root (`Pkg::targets`, a custom `build = "…"` script and a root
-/// outside the package included) with its directory, and every file `include!`/`#[path]` reaches; an unreadable root
-/// and an include the follow refuses are findings (fail closed). (c) on every file: no identifier with a banned token
+/// outside the package included) with its directory, and every file an `include!`, a `#[path]` or an out-of-line
+/// `mod x;` reaches ([`follow_sources`], #592 B1); an unreadable root, and an include or module the follow refuses, are
+/// findings (fail closed). (c) on every file: no identifier with a banned token
 /// (comments and literals blanked), except the linker's `nv_stx_attest_<x>` crate paths. (d) on product code only (not
 /// a dev target, not a test-only `src/` file, outside `#[cfg(test)]` items, [`cfg_test_item_spans`]; a product target's
 /// root and directory are product wherever they live): no string literal with a banned token unless it equals an
@@ -2319,33 +2609,65 @@ fn scan_attestation_sources(p: &Pkg, layers: &Layers, scan: &mut AttestationScan
         out: &mut out,
         scan: &mut *scan,
     };
+    // SEAM-01 INV-WS-62: a target root (a build script included) and a `lib.rs`, `main.rs` or `mod.rs` own their
+    // directory for `mod x;`; any other file nests its modules below its stem
+    let roots: BTreeSet<String> = p
+        .targets
+        .iter()
+        .map(|t| rel_of(&t.src_path))
+        .chain(std::iter::once("build.rs".to_owned()))
+        .collect();
+    let canon_dir = std::fs::canonicalize(&p.dir).unwrap_or_else(|_| p.dir.clone());
     for (rel, text) in &files {
         let product = product_of(rel);
         src.identifiers(rel, text);
         if product {
             src.literals(rel, text);
         }
-        let (reached, errs) = follow_includes(&p.dir, &p.dir.join(rel), text, product);
+        let fname = Path::new(rel)
+            .file_name()
+            .and_then(|f| f.to_str())
+            .unwrap_or_default();
+        let md = if roots.contains(rel) || ["lib.rs", "main.rs", "mod.rs"].contains(&fname) {
+            ModDir::Owns
+        } else {
+            ModDir::Nested
+        };
+        // SEAM-01 INV-WS-62: every `include!`, `#[path]` and out-of-line `mod x;` is followed, so a module file
+        // outside the walked directories (beside a package-root `lib.rs` or `build.rs`) is read too (#592 B1)
+        let opts = Follow {
+            modules: Some(md),
+            strict: true,
+            walked: Some(&walked),
+        };
+        let (reached, errs) = follow_sources(&p.dir, &p.dir.join(rel), text, product, opts);
         for e in errs {
-            // SEAM-01 INV-WS-62: an include the scan cannot follow hides code from rules (c) and (d) (fail closed)
+            // SEAM-01 INV-WS-62: an include or module the scan cannot follow hides code from rules (c) and (d) (fail
+            // closed)
             src.out.insert(format!(
                 "INV-WS-62: {}: {rel}: {e}; the attestation scan cannot read it (fail closed)",
                 p.name
             ));
         }
-        for (target, ttext) in &reached {
-            let shown = target
-                .strip_prefix(std::fs::canonicalize(&p.dir).unwrap_or_else(|_| p.dir.clone()))
-                .map(|r| r.to_string_lossy().into_owned())
-                .unwrap_or_else(|_| target.display().to_string());
-            let shown = format!("{shown} (included from {rel})");
-            let own = walked.get(target);
+        for r in &reached {
+            if r.via == "module reached from" {
+                src.scan
+                    .module_files
+                    .insert((p.name.clone(), r.path.clone()));
+            }
+            let shown = r
+                .path
+                .strip_prefix(&canon_dir)
+                .map(|x| x.to_string_lossy().into_owned())
+                .unwrap_or_else(|_| r.path.display().to_string());
+            let shown = format!("{shown} ({} {rel})", r.via);
+            let own = walked.get(&r.path);
             if own.is_none() {
-                src.identifiers(&shown, ttext);
+                src.identifiers(&shown, &r.text);
             }
             // a dev or unwalked file pulled into product code is compiled as product, so it is read as product
-            if product && own != Some(&true) {
-                src.literals(&shown, ttext);
+            if r.product && own != Some(&true) {
+                src.literals(&shown, &r.text);
             }
         }
     }
@@ -4576,8 +4898,21 @@ mod tests {
         let b = layers().attestation_boundary;
         assert_eq!(attestation_tokens("Tpm20QuoteV1"), ["tpm", "quote", "v"]);
         assert_eq!(attestation_tokens("TPM2B_DIGEST"), ["tpm", "b", "digest"]);
-        assert_eq!(attestation_tokens("SPDMResponse"), ["spdm", "response"]);
-        assert_eq!(attestation_tokens("PCRSelection"), ["pcr", "selection"]);
+        assert_eq!(
+            attestation_tokens("SPDMResponse"),
+            ["spdm", "spdmr", "response"]
+        );
+        assert_eq!(
+            attestation_tokens("PCRSelection"),
+            ["pcr", "pcrs", "selection"]
+        );
+        // #592 MED-1: an acronym before a lower-case letter also yields the acronym with its last capital
+        assert_eq!(
+            attestation_tokens("TPMv2Quote"),
+            ["tp", "tpm", "mv", "quote"]
+        );
+        assert_eq!(attestation_tokens("SPDMs"), ["spd", "spdm", "ms"]);
+        assert_eq!(attestation_tokens("PCRs"), ["pc", "pcr", "rs"]);
         assert_eq!(attestation_tokens("bf3-b3220"), ["bf", "b"]);
         assert!(attestation_tokens("").is_empty() && attestation_tokens("_-3.").is_empty());
         for (text, tok) in [
@@ -4602,6 +4937,11 @@ mod tests {
             ("Tss2_Tcti_Init", "tss"),
             ("tcti_ctx", "tcti"),
             ("fapi_get", "fapi"),
+            ("TPMv2Quote", "tpm"),
+            ("SPDMv1Session", "spdm"),
+            ("TPMs", "tpm"),
+            ("SPDMs", "spdm"),
+            ("PCRs", "pcr"),
         ] {
             assert_eq!(b.banned_token(text).as_deref(), Some(tok), "{text}");
         }
@@ -4619,6 +4959,11 @@ mod tests {
             "bf3-b3220",
             "nv-stx-attest-bf3",
             "provider-attest-bf3",
+            // the acronym-end run of MED-1 on acronyms that are not attestation vocabulary
+            "HTTPServer",
+            "PCIe",
+            "TLSv13",
+            "DPUs",
         ] {
             assert_eq!(b.banned_token(near), None, "{near}");
         }
@@ -4663,6 +5008,12 @@ mod tests {
             ("Esys_Quote", "fn Esys_Quote() {}\n"),
             ("TSSContext", "struct TSSContext;\n"),
             ("tss2Esys", "fn tss2Esys() {}\n"),
+            // #592 MED-1: an acronym before a lower-case letter
+            ("TPMv2Quote", "struct TPMv2Quote;\n"),
+            ("SPDMv1Session", "struct SPDMv1Session;\n"),
+            ("TPMs", "struct TPMs;\n"),
+            ("SPDMs", "struct SPDMs;\n"),
+            ("PCRs", "type PCRs = u8;\n"),
         ]
         .into_iter()
         .enumerate()
@@ -5402,11 +5753,155 @@ mod tests {
         assert_no_misses(&misses);
     }
 
+    /// CT-WS-63 (INV-WS-62 rules (c) and (d); #592 review B1): every out-of-line `mod x;` is followed from every scanned
+    /// file, under the Reference's module rules. DENY (the two probe shapes of the review, then the other resolution
+    /// rules): a `[lib] path = "lib.rs"` at the package root with `mod quote;` (`quote.rs` holds `Tpm20Quote` and
+    /// `"tpm-quote"`); a `build.rs` with `mod gen;` (`gen.rs` holds `spdm_gen` and `"tpm-gen"`); a nested `quote/inner.rs`
+    /// (a non-`mod.rs` file nests below its stem); `outer/deep.rs` declared inside an inline `mod outer { }`; a
+    /// `viadir/mod.rs` and its `viadir/leaf.rs`; a module that resolves to no file; one whose file leaves the package; a
+    /// renamed include macro and an inline-module `#[path]` in `tests/` (refused in all scanned code, review A2).
+    /// PRESERVE: the same shapes with clean names pass, as do a plain `#[path]` module (followed as an include, its
+    /// default file never required), a `cfg_attr(…, path = …)` module without a default file, and a literal in a
+    /// `#[cfg(test)] mod` file beside a package-root `lib.rs`; paired, the same file without `#[cfg(test)]` is refused.
+    #[test]
+    fn ct_ws_63_out_of_line_modules_are_followed() {
+        let agent = with_targets(
+            src_pkg(
+                "nv-stx-agent",
+                "b1-deny",
+                &[
+                    (
+                        "lib.rs",
+                        "mod quote;\nmod outer {\n    pub mod deep;\n}\nmod viadir;\nmod ghost;\n",
+                    ),
+                    (
+                        "quote.rs",
+                        "pub struct Tpm20Quote;\npub const Q: &str = \"tpm-quote\";\nmod inner;\n",
+                    ),
+                    ("quote/inner.rs", "pub fn spdm_inner() {}\n"),
+                    ("outer/deep.rs", "pub const D: &str = \"pcr-deep\";\n"),
+                    ("viadir/mod.rs", "pub fn tss_dir() {}\nmod leaf;\n"),
+                    ("viadir/leaf.rs", "pub fn esys_leaf() {}\n"),
+                    ("build.rs", "mod gen;\nfn main() {}\n"),
+                    (
+                        "gen.rs",
+                        "pub fn spdm_gen() {}\npub const G: &str = \"tpm-gen\";\n",
+                    ),
+                    (
+                        "tests/t.rs",
+                        "use std::include as inc;\nmod m {\n    #[path = \"x.rs\"]\n    mod x;\n}\n",
+                    ),
+                    ("tests/x.rs", "\n"),
+                ],
+            ),
+            &[
+                ("lib", "nv_stx_agent", "lib.rs"),
+                ("custom-build", "build-script-build", "build.rs"),
+                ("test", "t", "tests/t.rs"),
+            ],
+        );
+        let outside = std::env::temp_dir().join(format!(
+            "nvstx-ct-ws-63-b1-outside-{}.rs",
+            std::process::id()
+        ));
+        std::fs::write(&outside, "pub fn pcr_outside() {}\n").unwrap();
+        let esc = with_targets(
+            src_pkg("nv-stx-identity", "b1-escape", &[("lib.rs", "mod away;\n")]),
+            &[("lib", "nv_stx_identity", "lib.rs")],
+        );
+        std::os::unix::fs::symlink(&outside, esc.dir.join("away.rs")).unwrap();
+        let f = scan62(vec![agent, esc]).findings;
+        let _ = std::fs::remove_file(&outside);
+        let mut misses = Vec::new();
+        for want in [
+            "INV-WS-62: (c) nv-stx-agent: quote.rs (module reached from lib.rs):1: identifier `Tpm20Quote`",
+            "INV-WS-62: (d) nv-stx-agent: quote.rs (module reached from lib.rs):2: product literal \"tpm-quote\"",
+            "INV-WS-62: (c) nv-stx-agent: gen.rs (module reached from build.rs):1: identifier `spdm_gen`",
+            "INV-WS-62: (d) nv-stx-agent: gen.rs (module reached from build.rs):2: product literal \"tpm-gen\"",
+            "INV-WS-62: (c) nv-stx-agent: quote/inner.rs (module reached from lib.rs):1: identifier `spdm_inner`",
+            "INV-WS-62: (d) nv-stx-agent: outer/deep.rs (module reached from lib.rs):1: product literal \"pcr-deep\"",
+            "INV-WS-62: (c) nv-stx-agent: viadir/mod.rs (module reached from lib.rs):1: identifier `tss_dir`",
+            "INV-WS-62: (c) nv-stx-agent: viadir/leaf.rs (module reached from lib.rs):1: identifier `esys_leaf`",
+        ] {
+            miss(&f, want, &mut misses);
+        }
+        for (prefix, body) in [
+            (
+                "INV-WS-62: nv-stx-agent: lib.rs: module `ghost` declared in ",
+                "resolves to no file",
+            ),
+            (
+                "INV-WS-62: nv-stx-identity: lib.rs: module `away` declared in ",
+                "outside the package (fail closed)",
+            ),
+            (
+                "INV-WS-62: nv-stx-agent: tests/t.rs: ",
+                "a renamed include macro (`use … include as …`) in test code",
+            ),
+            (
+                "INV-WS-62: nv-stx-agent: tests/t.rs: ",
+                "a #[path] inside an inline module in test code",
+            ),
+        ] {
+            if !f
+                .errors
+                .iter()
+                .any(|e| e.starts_with(prefix) && e.contains(body))
+            {
+                misses.push(format!("{prefix}… {body}\n    got: {:?}", f.errors));
+            }
+        }
+        assert_no_misses(&misses);
+        // PRESERVE: the same shapes with clean names, a plain #[path] module, a cfg_attr path module without a
+        // default file, and a #[cfg(test)] module's literal
+        let clean = |test_attr: &str, tag: &str| {
+            with_targets(
+                src_pkg(
+                    "nv-stx-agent",
+                    tag,
+                    &[
+                        (
+                            "lib.rs",
+                            &format!(
+                                "mod quote;\nmod outer {{\n    pub mod deep;\n}}\nmod viadir;\n#[path = \"elsewhere/p.rs\"]\nmod q;\n#[cfg_attr(unix, path = \"alt.rs\")]\nmod opt;\n{test_attr}mod checks;\n"
+                            ),
+                        ),
+                        ("quote.rs", "pub struct Quote;\nmod inner;\n"),
+                        ("quote/inner.rs", "pub fn inner() {}\n"),
+                        ("outer/deep.rs", "pub const D: &str = \"deep\";\n"),
+                        ("viadir/mod.rs", "mod leaf;\n"),
+                        ("viadir/leaf.rs", "pub fn leaf() {}\n"),
+                        ("elsewhere/p.rs", "pub fn p() {}\n"),
+                        ("alt.rs", "pub fn alt() {}\n"),
+                        ("checks.rs", "const T: &str = \"generic tpm\";\n"),
+                        ("build.rs", "mod gen;\nfn main() {}\n"),
+                        ("gen.rs", "pub fn generate() {}\n"),
+                    ],
+                ),
+                &[
+                    ("lib", "nv_stx_agent", "lib.rs"),
+                    ("custom-build", "build-script-build", "build.rs"),
+                ],
+            )
+        };
+        let f = scan62(vec![clean("#[cfg(test)]\n", "b1-keep")]).findings;
+        assert!(f.ok(), "{f:?}");
+        let f = scan62(vec![clean("", "b1-pair")]).findings;
+        let mut misses = Vec::new();
+        miss(
+            &f,
+            "INV-WS-62: (d) nv-stx-agent: checks.rs (module reached from lib.rs):1: product literal \"generic tpm\"",
+            &mut misses,
+        );
+        assert_no_misses(&misses);
+        assert_eq!(f.errors.len(), 1, "{f:?}");
+    }
+
     /// CT-WS-63 (INV-WS-62; SEAM-16 CT-EXT-92 "The real workspace is green after the move"): the real tree passes, and
     /// not vacuously. The scope holds the core packages that carry the registered strings, every `allowed-literals`
     /// entry matched a product site of its own packages (no stale entry), and the linker's crate-path exemption was
     /// used for both providers. This proves consistency with the scanner only; the independent inventory
-    /// (`tpm_inventory.py`, in the verification manifest) is the second source.
+    /// (`tools/fixture-ref/attestation_inventory.py`, its result in the verification manifest) is the second source.
     #[test]
     fn ct_ws_63_real_tree_is_green_and_not_vacuous() {
         let root = crate::root();
@@ -5420,6 +5915,10 @@ mod tests {
             "nv-stx-kms-proto",
             "nv-stx-verifier",
             "nv-stx-agent",
+            "nv-stx-lb",
+            "nv-stx-storage",
+            "nv-stx-kms",
+            "nv-stx-console",
             "nv-stxctl",
             "nv-stx-kernel",
             "nv-stx-plugin-sdk",
@@ -5450,6 +5949,19 @@ mod tests {
                 scan.linker_paths.get(c).is_some_and(|&n| n >= 1),
                 "{c}: {:?}",
                 scan.linker_paths
+            );
+        }
+        // #592 B1: the module follow ran on the real tree: it resolved the out-of-line `mod x;` declarations of the
+        // in-scope crates, nv-stx-identity's and nv-stx-agent's among them (290 module files on 4 November 2026)
+        assert!(
+            scan.module_files.len() >= 250,
+            "{} module files followed",
+            scan.module_files.len()
+        );
+        for p in ["nv-stx-identity", "nv-stx-agent"] {
+            assert!(
+                scan.module_files.iter().any(|(n, _)| n == p),
+                "no module of {p} followed"
             );
         }
         let members: Vec<&String> = l.attestation_providers.keys().collect();
