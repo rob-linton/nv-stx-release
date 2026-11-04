@@ -1200,6 +1200,54 @@ fn is_dev_target(rel: &str) -> bool {
 /// the attribute, any further attributes, and the item up to its matching closing brace. An attribute that reaches a
 /// `;` first (an out-of-line `mod x;`) covers no span here; `test_only_src_files` follows those.
 fn cfg_test_spans(code: &str) -> Vec<(usize, usize)> {
+    cfg_test_spans_where(code, |_, _| true)
+}
+
+/// SEAM-01 INV-WS-62 (d): [`cfg_test_spans`] for the attestation literal rule, where a `#[cfg(test)]` covers a span only
+/// when it is attached to an item: after its further attributes, any visibility (`pub`, `pub(…)`) and `async`, `unsafe`,
+/// `extern`, `default` or `safe`, the next word is `mod`, `fn`, `impl`, `const`, `static`, `struct`, `enum` or `trait`.
+/// On a struct field, an enum variant, a match arm or a statement it covers nothing, because the first brace after it
+/// can open the NEXT item, whose product literals would then escape (fail closed). The other callers keep
+/// [`cfg_test_spans`] unchanged.
+fn cfg_test_item_spans(code: &str) -> Vec<(usize, usize)> {
+    cfg_test_spans_where(code, starts_item)
+}
+
+/// Whether the stripped code `b` at `i` starts an item that [`cfg_test_item_spans`] honours a `#[cfg(test)]` on.
+fn starts_item(b: &[u8], mut i: usize) -> bool {
+    loop {
+        while i < b.len() && b[i].is_ascii_whitespace() {
+            i += 1;
+        }
+        let s = i;
+        while i < b.len() && (b[i].is_ascii_alphanumeric() || b[i] == b'_') {
+            i += 1;
+        }
+        match b.get(s..i).unwrap_or_default() {
+            b"pub" => {
+                let mut j = i;
+                while j < b.len() && b[j].is_ascii_whitespace() {
+                    j += 1;
+                }
+                if b.get(j) == Some(&b'(') {
+                    match b.get(j..).and_then(|r| r.iter().position(|&c| c == b')')) {
+                        Some(p) => i = j + p + 1,
+                        None => return false,
+                    }
+                }
+            }
+            b"async" | b"unsafe" | b"extern" | b"default" | b"safe" => {}
+            b"mod" | b"fn" | b"impl" | b"const" | b"static" | b"struct" | b"enum" | b"trait" => {
+                return true;
+            }
+            _ => return false,
+        }
+    }
+}
+
+/// [`cfg_test_spans`] with `accept(code, i)` deciding, at the first byte after the attributes, whether a `#[cfg(test)]`
+/// may cover a span at all.
+fn cfg_test_spans_where(code: &str, accept: impl Fn(&[u8], usize) -> bool) -> Vec<(usize, usize)> {
     let Ok(re) = Regex::new(r"#\s*\[\s*cfg\s*\(\s*test\s*\)\s*\]") else {
         return Vec::new();
     };
@@ -1220,6 +1268,9 @@ fn cfg_test_spans(code: &str) -> Vec<(usize, usize)> {
             } else {
                 break;
             }
+        }
+        if !accept(b, i) {
+            continue;
         }
         let Some(open) = b[i.min(b.len())..]
             .iter()
@@ -1686,6 +1737,17 @@ pub const ALLOWED_LITERALS_CEILING: &[(&str, &[&str])] = &[
 const ATTEST_PREFIX: &str = "nv-stx-attest-";
 /// A member's verifier half, its library feature, default off (SEAM-16 §3.19.6 item 2).
 const VERIFY_FEATURE: &str = "verify";
+/// The cargo target kinds whose root is product code (a `custom-build` script runs in every product build).
+const PRODUCT_TARGET_KINDS: &[&str] = &[
+    "lib",
+    "rlib",
+    "dylib",
+    "cdylib",
+    "staticlib",
+    "bin",
+    "proc-macro",
+    "custom-build",
+];
 
 /// SEAM-01 INV-WS-62: the tokens of `text`, one function shared by the feature (b), identifier (c) and literal (d)
 /// rules. The text is split on every non-alphanumeric character (`_`, `-`, `.`, space and so on). Each part is split
@@ -2134,11 +2196,14 @@ fn check_attestation_features(
 }
 
 /// SEAM-01 INV-WS-62 rules (c) and (d) over one in-scope package: `src/`, `tests/`, `examples/`, `benches/`, `build.rs`
-/// (product code, plan-check L7) and every file `include!`/`#[path]` reaches. (c) on every file: no identifier with a
-/// banned token (comments and literals blanked), except the linker's `nv_stx_attest_<x>` crate paths. (d) on product
-/// code only (not a dev target, not a test-only `src/` file, outside `#[cfg(test)]` items): no string literal with a
-/// banned token unless it equals an `allowed-literals` entry of this package exactly. Doc-test code lives in doc
-/// comments and runs only in test binaries, so it stays out, like `tests/`.
+/// (product code, plan-check L7), every declared target root (`Pkg::targets`, a custom `build = "…"` script and a root
+/// outside the package included) with its directory, and every file `include!`/`#[path]` reaches; an unreadable root
+/// and an include the follow refuses are findings (fail closed). (c) on every file: no identifier with a banned token
+/// (comments and literals blanked), except the linker's `nv_stx_attest_<x>` crate paths. (d) on product code only (not
+/// a dev target, not a test-only `src/` file, outside `#[cfg(test)]` items, [`cfg_test_item_spans`]; a product target's
+/// root and directory are product wherever they live): no string literal with a banned token unless it equals an
+/// `allowed-literals` entry of this package exactly. Doc-test code lives in doc comments and runs only in test
+/// binaries, so it stays out, like `tests/`.
 fn scan_attestation_sources(p: &Pkg, layers: &Layers, scan: &mut AttestationScan) {
     let b = &layers.attestation_boundary;
     let crate_paths: BTreeSet<String> = if p.name == b.linker {
@@ -2158,21 +2223,84 @@ fn scan_attestation_sources(p: &Pkg, layers: &Layers, scan: &mut AttestationScan
         ));
         return;
     };
-    let mut files = Vec::new();
+    let mut out = BTreeSet::new();
+    // a path relative to the package directory, or the whole path for one outside it
+    let rel_of = |path: &Path| {
+        path.strip_prefix(&p.dir)
+            .map(|r| r.to_string_lossy().into_owned())
+            .unwrap_or_else(|_| path.display().to_string())
+    };
+    let mut files: Vec<(String, String)> = Vec::new();
     for sub in ["src", "examples", "tests", "benches"] {
         for (path, text) in rust_sources(&p.dir.join(sub)) {
-            let rel = Path::new(&path)
-                .strip_prefix(&p.dir)
-                .map(|r| r.to_string_lossy().into_owned())
-                .unwrap_or_else(|_| path.clone());
-            files.push((rel, text));
+            files.push((rel_of(Path::new(&path)), text));
         }
     }
     if let Ok(t) = read(&p.dir.join("build.rs")) {
         files.push(("build.rs".to_owned(), t));
     }
+    // SEAM-01 INV-WS-62: every declared target root is read too (a `[lib]`/`[[bin]]` `path`, a `build = "…"` script, a
+    // root outside the package), with the files of its directory when that is not one already walked; a product
+    // target's root and directory are product code wherever they live, a dev root's own directory is dev code
+    let (mut product_roots, mut product_dirs) = (BTreeSet::new(), Vec::new());
+    let (mut dev_roots, mut dev_dirs) = (BTreeSet::new(), Vec::new());
+    for t in &p.targets {
+        let product = t
+            .kind
+            .iter()
+            .any(|k| PRODUCT_TARGET_KINDS.contains(&k.as_str()));
+        let rel = rel_of(&t.src_path);
+        let standard = ["src/", "examples/", "tests/", "benches/"]
+            .iter()
+            .any(|d| rel.starts_with(d));
+        let dir = t
+            .src_path
+            .parent()
+            .filter(|d| *d != p.dir.as_path())
+            .map(|d| (d, format!("{}/", rel_of(d))));
+        if let (false, Some((d, _))) = (standard, &dir) {
+            for (path, text) in rust_sources(d) {
+                let r = rel_of(Path::new(&path));
+                if !files.iter().any(|(x, _)| *x == r) {
+                    files.push((r, text));
+                }
+            }
+        }
+        if !files.iter().any(|(x, _)| *x == rel) {
+            match read(&t.src_path) {
+                Ok(text) => files.push((rel.clone(), text)),
+                // SEAM-01 INV-WS-62: a target root the scan cannot read is code it cannot check (fail closed)
+                Err(_) => {
+                    out.insert(format!(
+                        "INV-WS-62: {}: target `{}` root {rel} cannot be read, so the attestation scan cannot check \
+                         it (fail closed)",
+                        p.name, t.name
+                    ));
+                }
+            }
+        }
+        if product {
+            product_roots.insert(rel.clone());
+            if let Some((_, d)) = dir.filter(|_| !rel.starts_with("src/")) {
+                product_dirs.push(d);
+            }
+        } else if !standard {
+            dev_roots.insert(rel.clone());
+            if let Some((_, d)) = dir {
+                dev_dirs.push(d);
+            }
+        }
+    }
     let test_only = test_only_src_files(&files);
-    let product_of = |rel: &str| !is_dev_target(rel) && !test_only.contains(rel);
+    let product_of = |rel: &str| {
+        let under = |dirs: &[String]| dirs.iter().any(|d| rel.starts_with(d.as_str()));
+        product_roots.contains(rel)
+            || under(product_dirs.as_slice())
+            || (!dev_roots.contains(rel)
+                && !under(dev_dirs.as_slice())
+                && !is_dev_target(rel)
+                && !test_only.contains(rel))
+    };
     // each walked file's canonical path, with whether it is product code
     let walked: BTreeMap<std::path::PathBuf, bool> = files
         .iter()
@@ -2182,7 +2310,6 @@ fn scan_attestation_sources(p: &Pkg, layers: &Layers, scan: &mut AttestationScan
                 .map(|c| (c, product_of(rel)))
         })
         .collect();
-    let mut out = BTreeSet::new();
     let mut src = SourceScan {
         pkg: &p.name,
         b,
@@ -2198,7 +2325,14 @@ fn scan_attestation_sources(p: &Pkg, layers: &Layers, scan: &mut AttestationScan
         if product {
             src.literals(rel, text);
         }
-        let (reached, _) = follow_includes(&p.dir, &p.dir.join(rel), text, product);
+        let (reached, errs) = follow_includes(&p.dir, &p.dir.join(rel), text, product);
+        for e in errs {
+            // SEAM-01 INV-WS-62: an include the scan cannot follow hides code from rules (c) and (d) (fail closed)
+            src.out.insert(format!(
+                "INV-WS-62: {}: {rel}: {e}; the attestation scan cannot read it (fail closed)",
+                p.name
+            ));
+        }
         for (target, ttext) in &reached {
             let shown = target
                 .strip_prefix(std::fs::canonicalize(&p.dir).unwrap_or_else(|_| p.dir.clone()))
@@ -2270,7 +2404,8 @@ impl SourceScan<'_> {
 
     /// Rule (d): the product string literals of one file (its `#[cfg(test)]` items excluded).
     fn literals(&mut self, rel: &str, text: &str) {
-        let spans = cfg_test_spans(&scan_code(text));
+        // SEAM-01 INV-WS-62: only a #[cfg(test)] attached to an item excludes code (a field or arm attribute does not)
+        let spans = cfg_test_item_spans(&scan_code(text));
         for (at, lit) in string_literals(text) {
             if spans.iter().any(|&(s, e)| s <= at && at <= e) {
                 continue;
@@ -5109,6 +5244,162 @@ mod tests {
             );
             assert!(f.has("INV-WS-62: (d) nv-stx-agent: src/lib.rs"), "{f:?}");
         }
+    }
+
+    /// CT-WS-63 (INV-WS-62 rule (d); check-security MED-1): a `#[cfg(test)]` on a struct field, an enum variant or a match
+    /// arm excludes nothing, although [`cfg_test_spans`] (unchanged for its other callers) would give it the span of the
+    /// NEXT item's braces. DENY: the product literals after each are refused. PRESERVE: a `#[cfg(test)]` on a `mod`, a
+    /// `pub(crate) unsafe fn` behind a further attribute, an `impl` and a `pub async fn` still excludes its item, with
+    /// the same spans as before.
+    #[test]
+    fn ct_ws_63_cfg_test_on_a_field_variant_or_arm_hides_no_product_literal() {
+        let deny = "pub struct S {\n    #[cfg(test)]\n    a: u8,\n    b: u8,\n}\nimpl S {\n    pub fn f() -> &'static str { \"tpm-quote\" }\n}\npub enum E {\n    #[cfg(test)]\n    A,\n    B,\n}\npub fn g() -> &'static str { \"spdm-x\" }\npub fn h(x: u8) -> u8 {\n    match x {\n        #[cfg(test)]\n        0 => 1,\n        _ => 2,\n    }\n}\npub fn k() -> &'static str { \"pcr-y\" }\n";
+        // the old span rule hides all three (that is the bypass), and the item rule gives none
+        assert_eq!(cfg_test_spans(&scan_code(deny)).len(), 3);
+        assert!(cfg_test_item_spans(&scan_code(deny)).is_empty());
+        let f = scan62(vec![src_pkg(
+            "nv-stx-identity",
+            "m1-deny",
+            &[("src/lib.rs", deny)],
+        )])
+        .findings;
+        let mut misses = Vec::new();
+        for (line, lit) in [(7, "tpm-quote"), (14, "spdm-x"), (22, "pcr-y")] {
+            let want = format!(
+                "INV-WS-62: (d) nv-stx-identity: src/lib.rs:{line}: product literal {lit:?}"
+            );
+            miss(&f, &want, &mut misses);
+        }
+        assert_no_misses(&misses);
+        let keep = "pub struct Q;\n#[cfg(test)]\nmod tests {\n    fn t() -> &'static str { \"tpm-a\" }\n}\n#[cfg(test)]\n#[allow(dead_code)]\npub(crate) unsafe fn helper() -> &'static str { \"tpm-b\" }\n#[cfg(test)]\nimpl Q {\n    fn q() -> &'static str { \"tpm-c\" }\n}\n#[cfg(test)]\npub async fn w() -> &'static str { \"tpm-d\" }\n";
+        assert_eq!(
+            cfg_test_item_spans(&scan_code(keep)),
+            cfg_test_spans(&scan_code(keep))
+        );
+        assert_eq!(cfg_test_item_spans(&scan_code(keep)).len(), 4);
+        let f = scan62(vec![src_pkg(
+            "nv-stx-identity",
+            "m1-keep",
+            &[("src/lib.rs", keep)],
+        )])
+        .findings;
+        assert!(f.ok(), "{f:?}");
+    }
+
+    /// `p` with cargo targets (kind, name, path relative to its directory).
+    fn with_targets(mut p: Pkg, targets: &[(&str, &str, &str)]) -> Pkg {
+        p.targets = targets
+            .iter()
+            .map(|(kind, name, rel)| crate::workspace::Target {
+                kind: vec![(*kind).to_owned()],
+                name: (*name).to_owned(),
+                src_path: p.dir.join(rel),
+            })
+            .collect();
+        p
+    }
+
+    /// CT-WS-63 (INV-WS-62 rules (c) and (d); check-security MED-2 and LOW-1): every declared target root is read, and an
+    /// include the follow refuses is a finding. DENY: a `[[bin]]` rooted in `tools/` (and its `mod` file there), a
+    /// `[[bin]]` rooted in `tests/` (product code, though under `tests/`), a custom `build = "gen/build_script.rs"`, an
+    /// unreadable target root, an `include!` of a missing file in `src/` and a computed `include!` in `build.rs`.
+    /// PRESERVE: a `[[test]]` rooted in `harness/` (and its `mod` file) holds test literals, and a followable `include!`
+    /// passes; paired, the same `harness/` root as a `[[bin]]` is refused.
+    #[test]
+    fn ct_ws_63_target_roots_and_unfollowable_includes_are_read() {
+        let agent = with_targets(
+            src_pkg(
+                "nv-stx-agent",
+                "m2-deny",
+                &[
+                    ("src/lib.rs", "include!(\"missing.in\");\n"),
+                    (
+                        "build.rs",
+                        "fn main() {\n    include!(concat!(env!(\"OUT_DIR\"), \"/x.rs\"));\n}\n",
+                    ),
+                    (
+                        "tools/run.rs",
+                        "mod helper;\nfn main() { let _ = \"tpm-run\"; }\n",
+                    ),
+                    (
+                        "tools/helper.rs",
+                        "pub fn spdm_helper() {}\npub const H: &str = \"pcr-helper\";\n",
+                    ),
+                    ("tests/prod.rs", "fn main() { let _ = \"spdm-prod\"; }\n"),
+                    (
+                        "gen/build_script.rs",
+                        "fn main() { let _ = \"tss-build\"; }\n",
+                    ),
+                ],
+            ),
+            &[
+                ("lib", "nv_stx_agent", "src/lib.rs"),
+                ("bin", "run", "tools/run.rs"),
+                ("bin", "prod", "tests/prod.rs"),
+                ("custom-build", "build-script-build", "gen/build_script.rs"),
+                ("bin", "ghost", "bin/ghost.rs"),
+            ],
+        );
+        let f = scan62(vec![agent]).findings;
+        let mut misses = Vec::new();
+        for want in [
+            "INV-WS-62: (d) nv-stx-agent: tools/run.rs:2: product literal \"tpm-run\"",
+            "INV-WS-62: (c) nv-stx-agent: tools/helper.rs:1: identifier `spdm_helper`",
+            "INV-WS-62: (d) nv-stx-agent: tools/helper.rs:2: product literal \"pcr-helper\"",
+            "INV-WS-62: (d) nv-stx-agent: tests/prod.rs:1: product literal \"spdm-prod\"",
+            "INV-WS-62: (d) nv-stx-agent: gen/build_script.rs:1: product literal \"tss-build\"",
+            "INV-WS-62: nv-stx-agent: target `ghost` root bin/ghost.rs cannot be read",
+        ] {
+            miss(&f, want, &mut misses);
+        }
+        for (prefix, body) in [
+            (
+                "INV-WS-62: nv-stx-agent: src/lib.rs: ",
+                "names no readable file",
+            ),
+            ("INV-WS-62: nv-stx-agent: build.rs: ", "a computed"),
+        ] {
+            if !f
+                .errors
+                .iter()
+                .any(|e| e.starts_with(prefix) && e.contains(body))
+            {
+                misses.push(format!("{prefix}… {body}\n    got: {:?}", f.errors));
+            }
+        }
+        assert_no_misses(&misses);
+        let harness = |kind: &str, tag: &str| {
+            with_targets(
+                src_pkg(
+                    "nv-stx-identity",
+                    tag,
+                    &[
+                        ("src/lib.rs", "include!(\"ok.in\");\n"),
+                        ("src/ok.in", "pub fn fine() {}\n"),
+                        (
+                            "harness/t.rs",
+                            "mod util;\n#[test]\nfn t() { let _ = \"tpm-harness\"; }\n",
+                        ),
+                        ("harness/util.rs", "pub const U: &str = \"spdm-util\";\n"),
+                    ],
+                ),
+                &[
+                    ("lib", "nv_stx_identity", "src/lib.rs"),
+                    (kind, "t", "harness/t.rs"),
+                ],
+            )
+        };
+        let f = scan62(vec![harness("test", "m2-keep")]).findings;
+        assert!(f.ok(), "{f:?}");
+        let f = scan62(vec![harness("bin", "m2-pair")]).findings;
+        let mut misses = Vec::new();
+        for want in [
+            "INV-WS-62: (d) nv-stx-identity: harness/t.rs:3: product literal \"tpm-harness\"",
+            "INV-WS-62: (d) nv-stx-identity: harness/util.rs:1: product literal \"spdm-util\"",
+        ] {
+            miss(&f, want, &mut misses);
+        }
+        assert_no_misses(&misses);
     }
 
     /// CT-WS-63 (INV-WS-62; SEAM-16 CT-EXT-92 "The real workspace is green after the move"): the real tree passes, and
