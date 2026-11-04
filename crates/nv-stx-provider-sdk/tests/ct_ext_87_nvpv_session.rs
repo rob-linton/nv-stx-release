@@ -341,22 +341,28 @@ fn ct_ext_87_a_session_broken_after_dispatch_is_effect_unknown() {
     let e = sess
         .dispatch(0, METHOD_ECHO, b"x", Duration::from_secs(2), &sent)
         .unwrap_err();
-    assert!(matches!(e, ChannelError::Interrupted(_)), "{e:?}");
+    assert!(
+        matches!(&e, ChannelError::Interrupted { ids, .. } if *ids == sent),
+        "{e:?}"
+    );
     assert!(e.effect_unknown());
     assert_eq!(e.code_name(), "EXT_PROVIDER_UNAVAILABLE");
-    // since SEAM-16 0.23 the error is reconciled by the identity the dispatch was built from, operation 7
-    let err = e.to_error(Some(&sent));
+    // since SEAM-16 0.23 the error carries the ids it was sent with: effect unknown, reconciled by operation 7
+    let err = e.to_error();
+    assert_eq!(err.effect().name(), "unknown");
     assert_eq!(
         err.reconcile(),
         Some(&ReconcileRef::Operation { operation_id: 7 })
     );
     assert_eq!(sent.correlation(), 7u128.to_be_bytes());
-    // paired: the next call is refused before anything is sent, so its effect is none
+    // paired: the next call is refused before anything is sent, so its effect is none and it carries no ids
     let e = sess
         .dispatch(0, METHOD_ECHO, b"y", Duration::from_secs(1), &ids())
         .unwrap_err();
     assert!(matches!(e, ChannelError::Unavailable(_)), "{e:?}");
     assert!(!e.effect_unknown());
+    assert_eq!(e.sent_ids(), None);
+    assert_eq!(e.to_error().reconcile(), None);
     p.join().unwrap();
 }
 
@@ -483,8 +489,12 @@ fn ct_ext_87_a_wrong_peer_account_and_a_missed_deadline() {
     let e = s
         .dispatch(0, METHOD_SLEEP, b"slow", Duration::from_millis(200), &ids())
         .unwrap_err();
-    assert_eq!(e, ChannelError::DeadlineExceeded);
+    assert_eq!(e, ChannelError::DeadlineExceeded { ids: ids() });
     assert!(e.effect_unknown(), "the provider may have acted");
+    // the error carries the ids it was sent with: effect unknown, reconciled by the dispatched operation
+    let err = e.to_error();
+    assert_eq!(err.effect().name(), "unknown");
+    assert_eq!(err.reconcile(), Some(&OP));
     assert!(matches!(
         s.dispatch(0, METHOD_ECHO, b"after", Duration::from_secs(1), &ids()),
         Err(ChannelError::Unavailable(_))

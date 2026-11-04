@@ -4,8 +4,10 @@
 //! family 0, family 1) and `shutdown`. Properties, each a panic on violation:
 //! - O1: no panic, overflow or out-of-bounds anywhere (built with debug assertions, the `cargo fuzz` default);
 //! - O2 (INV-EXT-80): once a dispatch fails after its `DISPATCH` was written (`Interrupted`, `DeadlineExceeded`), the
-//!   session is closed and every later dispatch is `Err(Unavailable)`. Since SEAM-16 0.23 an all-zero reconcile ID
-//!   cannot become a `DispatchIds` at all: `DispatchIds::new` refuses it as `InvalidRequest`, checked on every input;
+//!   session is closed and every later dispatch is `Err(Unavailable)`. Since SEAM-16 0.23 such a failure carries the
+//!   `DispatchIds` it was sent with and `to_error()` maps it to effect `unknown` with their `ReconcileRef`, never
+//!   `none`; an all-zero reconcile ID cannot become a `DispatchIds` at all: `DispatchIds::new` refuses it as
+//!   `InvalidRequest`, checked on every input;
 //! - O3: every frame the host writes is complete, decodes with `frame::decode_header`, and is a type the frame table
 //!   lets the host send (host → provider, or either), on a stream the host may use: session frames on stream 0, each
 //!   `DISPATCH` on the next odd stream (1, 3, 5, ...) with the next request ID, the `correlation` derived from the
@@ -227,9 +229,22 @@ fn session(input: &[u8]) {
                     continue;
                 }
                 match &r {
-                    Ok(_)
-                    | Err(ChannelError::Interrupted(_))
-                    | Err(ChannelError::DeadlineExceeded) => sent.push(Sent { family }),
+                    Ok(_) => sent.push(Sent { family }),
+                    Err(
+                        e @ (ChannelError::Interrupted { .. } | ChannelError::DeadlineExceeded { .. }),
+                    ) => {
+                        // O2: a post-send failure carries the ids it was sent with and maps to effect unknown
+                        // with their reconcile identity, never effect none
+                        assert_eq!(e.sent_ids(), Some(&ids), "O2: {e:?} does not carry the sent ids");
+                        let mapped = e.to_error();
+                        assert_eq!(mapped.effect().name(), "unknown", "O2: {e:?} mapped to {mapped:?}");
+                        assert_eq!(
+                            mapped.reconcile(),
+                            Some(&ids.reconcile()),
+                            "O2: {e:?} reconciles by another identity"
+                        );
+                        sent.push(Sent { family });
+                    }
                     Err(ChannelError::UnknownFamily(_)) | Err(ChannelError::TooLarge(_)) => {}
                     Err(e) => panic!("O2: an open session refused a valid dispatch with {e:?}"),
                 }

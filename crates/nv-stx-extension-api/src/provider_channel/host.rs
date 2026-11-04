@@ -75,10 +75,20 @@ pub enum ChannelError {
     /// The provider could not be reached, refused the session, or the session was already closed. Nothing was sent.
     Unavailable(String),
     /// The session failed after the `DISPATCH` was written: the provider closed, sent `SESSION_ERROR`, broke the
-    /// protocol, or the write failed part-way. The provider may have acted, so the effect is unknown.
-    Interrupted(String),
-    /// The dispatch deadline passed with no result; the session is closed. The provider may have acted.
-    DeadlineExceeded,
+    /// protocol, or the write failed part-way. The provider may have acted, so the effect is unknown. `ids` are the
+    /// ones that `DISPATCH` carried.
+    Interrupted {
+        /// What failed.
+        detail: String,
+        /// The identity the `DISPATCH` was sent with; [`ChannelError::to_error`] reconciles by it.
+        ids: DispatchIds,
+    },
+    /// The dispatch deadline passed with no result; the session is closed. The provider may have acted. `ids` are
+    /// the ones that `DISPATCH` carried.
+    DeadlineExceeded {
+        /// The identity the `DISPATCH` was sent with; [`ChannelError::to_error`] reconciles by it.
+        ids: DispatchIds,
+    },
     /// The dispatch named a family the session did not accept; nothing was sent.
     UnknownFamily(String),
     /// The dispatch does not fit the negotiated `max_body`; nothing was sent.
@@ -89,9 +99,8 @@ pub enum ChannelError {
 }
 
 /// The identity a caller gives each dispatch (SEAM-16 0.23 §3.19.5). It is built only from the call's
-/// [`ReconcileRef`], so the `correlation` it sends and the identity [`ChannelError::to_error`] attaches come from one
-/// value. They agree when the caller passes `to_error` the same `DispatchIds` it dispatched; that is a caller rule,
-/// and the type does not enforce it (`dispatch(&x)` then `to_error(Some(&y))` compiles).
+/// [`ReconcileRef`]. A failure after the `DISPATCH` was written carries the `DispatchIds` it was sent with, so the
+/// error's reconcile identity is always the one the provider received.
 ///
 /// `correlation` is a reconcile key, not unique per dispatch: the parts of one upload share it. A provider never
 /// uses it as a deduplication key.
@@ -183,10 +192,10 @@ impl ChannelError {
     pub fn code_name(&self) -> &'static str {
         match self {
             ChannelError::Missing(_) => ExtError::ProviderMissing.code_name(),
-            ChannelError::Unavailable(_) | ChannelError::Interrupted(_) => {
+            ChannelError::Unavailable(_) | ChannelError::Interrupted { .. } => {
                 ExtError::ProviderUnavailable.code_name()
             }
-            ChannelError::DeadlineExceeded => "ERR_DEADLINE_EXCEEDED",
+            ChannelError::DeadlineExceeded { .. } => "ERR_DEADLINE_EXCEEDED",
             ChannelError::UnknownFamily(_) => "ERR_UNSUPPORTED",
             ChannelError::TooLarge(_) => "ERR_LIMIT_EXCEEDED",
             ChannelError::InvalidRequest(_) => "ERR_INTERNAL",
@@ -197,53 +206,47 @@ impl ChannelError {
     /// `unknown` and the request's identity (SEAM-20 INV-ERR-13), never `none`. Every other variant was refused
     /// before anything reached the provider (effect `none`).
     pub fn effect_unknown(&self) -> bool {
-        matches!(
-            self,
-            ChannelError::Interrupted(_) | ChannelError::DeadlineExceeded
-        )
+        self.sent_ids().is_some()
+    }
+
+    /// The `DispatchIds` the failed `DISPATCH` was sent with: `Some` exactly for the post-send variants
+    /// (`Interrupted`, `DeadlineExceeded`), `None` for a refusal before anything was sent.
+    pub fn sent_ids(&self) -> Option<&DispatchIds> {
+        match self {
+            ChannelError::Interrupted { ids, .. } | ChannelError::DeadlineExceeded { ids } => {
+                Some(ids)
+            }
+            ChannelError::Missing(_)
+            | ChannelError::Unavailable(_)
+            | ChannelError::UnknownFamily(_)
+            | ChannelError::TooLarge(_)
+            | ChannelError::InvalidRequest(_) => None,
+        }
     }
 
     /// The registered error a caller raises, with the effect this failure had (SEAM-20 §3.7, INV-ERR-13).
-    /// - Refused before anything was sent: the code's default, effect `none`; no reconcile identity is attached, and
-    ///   `ids` may be `None` (no `DispatchIds` exists for a refused constructor, `connect` or `handshake`).
-    /// - After the `DISPATCH` was written (`Interrupted`, `DeadlineExceeded`): effect `unknown`, with the reconcile
-    ///   identity of `ids`, the same `DispatchIds` the dispatch sent. The retry class never invites a blind replay:
-    ///   `reconcile` for `ERR_DEADLINE_EXCEEDED`, `no` for `EXT_PROVIDER_UNAVAILABLE` (whose `retry_allowed` has no
-    ///   `reconcile`).
-    /// - After the `DISPATCH` was written but with `ids` `None`: a caller bug, `ERR_INTERNAL` with retry `no`.
-    pub fn to_error(&self, ids: Option<&DispatchIds>) -> NvStxError {
-        match (self, ids) {
-            (ChannelError::Missing(_), _) => NvStxError::builder(ext::EXT_PROVIDER_MISSING).build(),
-            (ChannelError::Unavailable(_), _) => {
+    /// - Refused before anything was sent: the code's default, effect `none`, no reconcile identity; retried per
+    ///   the code's class.
+    /// - After the `DISPATCH` was written (`Interrupted`, `DeadlineExceeded`): always effect `unknown`, with the
+    ///   reconcile identity of the `DispatchIds` the error carries, which are the ones the `DISPATCH` was sent with.
+    ///   The retry class never invites a blind replay: `reconcile` for `ERR_DEADLINE_EXCEEDED`, `no` for
+    ///   `EXT_PROVIDER_UNAVAILABLE` (whose `retry_allowed` has no `reconcile`).
+    pub fn to_error(&self) -> NvStxError {
+        match self {
+            ChannelError::Missing(_) => NvStxError::builder(ext::EXT_PROVIDER_MISSING).build(),
+            ChannelError::Unavailable(_) => {
                 NvStxError::builder(ext::EXT_PROVIDER_UNAVAILABLE).build()
             }
-            (ChannelError::UnknownFamily(_), _) => {
-                NvStxError::builder(err::ERR_UNSUPPORTED).build()
-            }
-            (ChannelError::TooLarge(_), _) => NvStxError::builder(err::ERR_LIMIT_EXCEEDED).build(),
+            ChannelError::UnknownFamily(_) => NvStxError::builder(err::ERR_UNSUPPORTED).build(),
+            ChannelError::TooLarge(_) => NvStxError::builder(err::ERR_LIMIT_EXCEEDED).build(),
             // a caller bug, not the provider's: never EXT_PROVIDER_UNAVAILABLE, whose backoff would retry it forever
-            (ChannelError::InvalidRequest(_), _) => NvStxError::builder(err::ERR_INTERNAL).build(),
-            // SEAM-16 INV-EXT-80: a failure after a DISPATCH was written is reported with effect unknown, never none
-            (ChannelError::Interrupted(_), Some(ids)) => {
-                NvStxError::builder(ext::EXT_PROVIDER_UNAVAILABLE)
-                    .effect(Effect::Unknown)
-                    .retry(RetryClass::No)
-                    .reconcile(ids.reconcile())
-                    .build()
+            ChannelError::InvalidRequest(_) => NvStxError::builder(err::ERR_INTERNAL).build(),
+            // STUB (red stage): the post-send arms keep the code's default effect; the next commit restores unknown
+            ChannelError::Interrupted { .. } => {
+                NvStxError::builder(ext::EXT_PROVIDER_UNAVAILABLE).build()
             }
-            (ChannelError::DeadlineExceeded, Some(ids)) => {
-                NvStxError::builder(err::ERR_DEADLINE_EXCEEDED)
-                    .effect(Effect::Unknown)
-                    .retry(RetryClass::Reconcile)
-                    .reconcile(ids.reconcile())
-                    .build()
-            }
-            // SEAM-20 INV-ERR-13: with no identity a post-send failure is a caller bug, never effect unknown without
-            // a ReconcileRef and never a retry that could replay the request
-            (ChannelError::Interrupted(_) | ChannelError::DeadlineExceeded, None) => {
-                NvStxError::builder(err::ERR_INTERNAL)
-                    .retry(RetryClass::No)
-                    .build()
+            ChannelError::DeadlineExceeded { .. } => {
+                NvStxError::builder(err::ERR_DEADLINE_EXCEEDED).build()
             }
         }
     }
@@ -487,8 +490,8 @@ impl HostSession {
     }
 
     /// Sends one `DISPATCH`, carrying the correlation and trace of `ids` (built by [`DispatchIds::new`], so never
-    /// all zeros), and waits for its `DISPATCH_RESULT` within `deadline`. A failure is mapped with the same `ids`:
-    /// `err.to_error(Some(&ids))`.
+    /// all zeros), and waits for its `DISPATCH_RESULT` within `deadline`. A failure after the `DISPATCH` was written
+    /// carries these `ids`, so `err.to_error()` reconciles by the identity that was sent.
     pub fn dispatch(
         &mut self,
         family: u16,
@@ -531,8 +534,10 @@ impl HostSession {
         let stream_id = self.next_stream;
         self.next_stream += 2; // host-opened streams are odd
         self.next_request += 1;
-        // from here on the provider may have the request: every failure is Interrupted (effect unknown)
-        let interrupted = ChannelError::Interrupted;
+        // from here on the provider may have the request: every failure is Interrupted or DeadlineExceeded (effect
+        // unknown), carrying the ids this DISPATCH was sent with
+        let sent = *ids;
+        let interrupted = |detail: String| ChannelError::Interrupted { detail, ids: sent };
         if let Err(e) = write_frame(&mut self.stream, FrameType::Dispatch, 0, stream_id, &header) {
             self.closed = true;
             return Err(interrupted(format!("DISPATCH: {e}")));
@@ -548,7 +553,7 @@ impl HostSession {
                 // the answer may still arrive; a late answer must never be read as the next request's, so close
                 self.closed = true;
                 send_session_error(&mut self.stream, "deadline_exceeded", "dispatch deadline");
-                return Err(ChannelError::DeadlineExceeded);
+                return Err(ChannelError::DeadlineExceeded { ids: sent });
             }
             Err(e) => {
                 self.closed = true;
@@ -727,50 +732,61 @@ mod tests {
             assert_eq!(refusal(r), zero);
         }
         // the refusal is a caller bug: ERR_INTERNAL, effect none, no reconcile identity, never retried
-        let e = ChannelError::InvalidRequest(zero).to_error(None);
+        let e = ChannelError::InvalidRequest(zero).to_error();
         assert_eq!(e.code(), err::ERR_INTERNAL);
         assert_eq!(e.effect(), Effect::None);
         assert_eq!(e.retry(), RetryClass::No);
         assert_eq!(e.reconcile(), None);
     }
 
-    /// SEAM-20 INV-ERR-13: a post-send failure mapped with no `DispatchIds` is a caller bug. It is never effect
-    /// `unknown` without a reconcile identity, and never a retry that could replay: `ERR_INTERNAL`, retry `no`.
+    /// DENY (SEAM-20 INV-ERR-13; SEAM-16 INV-EXT-80; nv-stx's ruling (b), 5 November 2026): a failure after the
+    /// DISPATCH was written is never effect `none`. `Interrupted` and `DeadlineExceeded` always map to effect
+    /// `unknown` with the `ReconcileRef` of the `DispatchIds` they carry, the ones that were dispatched, and the retry
+    /// class never invites a blind replay. This replaces the 0.23 draft's pin that mapped such an error without ids to
+    /// `ERR_INTERNAL` with effect `none`: SEAM-20 removed that rule, so no post-send error without ids exists.
     #[test]
-    fn ct_ext_87_post_send_errors_without_ids_are_internal_and_not_retried() {
-        for c in [
-            ChannelError::Interrupted("closed".into()),
-            ChannelError::DeadlineExceeded,
+    fn ct_ext_87_post_send_errors_are_never_effect_none_and_carry_the_sent_ids() {
+        for r in [
+            R,
+            ReconcileRef::Commit { commit_id: 99 },
+            ReconcileRef::Upload {
+                upload_id: 5,
+                part: Some(2),
+            },
         ] {
-            let e = c.to_error(None);
-            assert_eq!(e.code(), err::ERR_INTERNAL, "{c:?}");
-            assert_eq!(e.retry(), RetryClass::No, "{c:?}");
-            assert_ne!(e.effect(), Effect::Unknown, "{c:?}");
-            assert_eq!(e.reconcile(), None, "{c:?}");
+            let sent = ids(r);
+            for (c, code, retry) in [
+                (
+                    ChannelError::Interrupted {
+                        detail: "closed".into(),
+                        ids: sent,
+                    },
+                    ext::EXT_PROVIDER_UNAVAILABLE,
+                    RetryClass::No,
+                ),
+                (
+                    ChannelError::DeadlineExceeded { ids: sent },
+                    err::ERR_DEADLINE_EXCEEDED,
+                    RetryClass::Reconcile,
+                ),
+            ] {
+                assert_eq!(c.sent_ids(), Some(&sent), "{c:?}");
+                assert!(c.effect_unknown(), "{c:?}");
+                let e = c.to_error();
+                assert_eq!(e.code(), code, "{c:?}");
+                assert_ne!(e.effect(), Effect::None, "{c:?}");
+                assert_eq!(e.effect(), Effect::Unknown, "{c:?}");
+                assert_eq!(e.retry(), retry, "{c:?}");
+                // the error's identity is the one dispatched, never a fixed value
+                assert_eq!(e.reconcile(), Some(&r), "{c:?}");
+            }
         }
     }
 
-    /// INV-EXT-80 with SEAM-20 INV-ERR-13: a failure after the DISPATCH was written builds an error with effect
-    /// `unknown` and the reconcile identity of the dispatch's own `DispatchIds`, and is not clamped back to `none`
-    /// (the registry allows it). A refusal before sending builds the code's default, effect `none`, with no
-    /// reconcile identity, whether or not `DispatchIds` are given.
+    /// PRESERVE: a refusal before anything was sent builds the code's registry default: effect `none`, no reconcile
+    /// identity, retried per the code's class.
     #[test]
-    fn ct_ext_87_post_send_errors_carry_effect_unknown_and_pre_send_none() {
-        let i = ids(R);
-        let e = ChannelError::Interrupted("closed".into()).to_error(Some(&i));
-        assert_eq!(e.code(), ext::EXT_PROVIDER_UNAVAILABLE);
-        assert_eq!(e.effect(), Effect::Unknown);
-        assert_eq!(e.retry(), RetryClass::No);
-        assert_eq!(e.reconcile(), Some(&R));
-        let e = ChannelError::DeadlineExceeded.to_error(Some(&i));
-        assert_eq!(e.code(), err::ERR_DEADLINE_EXCEEDED);
-        assert_eq!(e.effect(), Effect::Unknown);
-        assert_eq!(e.retry(), RetryClass::Reconcile);
-        assert_eq!(e.reconcile(), Some(&R));
-        // another dispatch's ids give that dispatch's identity: the error follows the ids, never a fixed value
-        let other = ReconcileRef::Commit { commit_id: 99 };
-        let e = ChannelError::DeadlineExceeded.to_error(Some(&ids(other)));
-        assert_eq!(e.reconcile(), Some(&other));
+    fn ct_ext_87_pre_send_failures_are_effect_none() {
         for (c, code) in [
             (
                 ChannelError::Missing(String::new()),
@@ -793,16 +809,17 @@ mod tests {
                 err::ERR_INTERNAL,
             ),
         ] {
-            for given in [None, Some(&i)] {
-                let e = c.to_error(given);
-                assert_eq!(e.code(), code, "{c:?} {given:?}");
-                assert_eq!(e.effect(), Effect::None, "{c:?} {given:?}");
-                assert_eq!(e.reconcile(), None, "{c:?} {given:?}");
-            }
+            let e = c.to_error();
+            assert_eq!(e.code(), code, "{c:?}");
+            assert_eq!(e.effect(), Effect::None, "{c:?}");
+            assert_eq!(e.reconcile(), None, "{c:?}");
+            let entry = registry::lookup(code).unwrap();
+            assert_eq!(e.retry(), entry.retry(), "{c:?}");
+            assert_eq!(c.sent_ids(), None, "{c:?}");
             assert!(!c.effect_unknown(), "{c:?}");
         }
         // the caller bug is not retryable and is never blamed on the provider
-        let e = ChannelError::InvalidRequest(String::new()).to_error(None);
+        let e = ChannelError::InvalidRequest(String::new()).to_error();
         assert_eq!(e.retry(), RetryClass::No);
         assert_eq!(
             ChannelError::InvalidRequest(String::new()).code_name(),
