@@ -234,9 +234,8 @@ billing ledger (MVP §15 L1067; ADMIN §7 L233).
 [PROPOSED] SEAM-02 §3.2 allocates BIL `0x0090`-`0x009F` (and BAK `0x0080`-`0x008F`), following the KEY/KMS
 precedent (SEAM-15 §3.3; OD-BIL-01, SEAM-02 OD-DM-20). All are random 128-bit SEAM-02 `TypedId`s issued by
 CP-023, the issuer the SEAM-02 §3.2 registry names. The bytes are drawn only through the SEAM-02 minting path:
-only `nv-stx-kernel` draws BIL kinds under `mint-ids`, because the two non-kernel holders, `nv-stx-verifier` and
-`nv-stx-console`, are limited by SEAM-01 `[mint.kinds]` to the kinds they issue (SEAM-02 INV-DM-32, OD-DM-17
-default (c)). CP-023, a provider that cannot depend on the kernel, obtains them through a kernel allocation
+only `nv-stx-kernel` draws BIL kinds, because since SEAM-01 0.66 (SEAM-02 0.32) it is the only holder of
+`mint-ids` and of the `&MintToken` that `TypedId::generate` takes (SEAM-02 INV-DM-32, OD-DM-17). CP-023, a provider that cannot depend on the kernel, obtains them through a kernel allocation
 capability and never enables a mint feature (SEAM-01 §3.5; SEAM-02 §3.2 registry rules, OD-DM-20). The CP-019 broker only inserts them and never
 generates them (SEAM-03 §3.18, INV-MD-59). None is derived from content, time or counters.
 

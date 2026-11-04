@@ -527,8 +527,9 @@ replaces it.
    "`IdentityFloors` in code"). It writes key epoch 1 and `Production` at development epoch 1, only for the `MK` now
    in the key store, and only on a journal with no floors. Before 0.26 this was a later slice.
 6. Typing the bytes as SEAM-02 `NodeId` happens in nv-stx-agent. SEAM-02 §3.2 names nv-stx-agent as the issuer of
-   kind 0x0010, but SEAM-01's `[mint]` table grants `mint-ids` only to the kernel, the verifier and the console. The
-   grant is requested from SEAM-01 (§13 item 5).
+   kind 0x0010. Since SEAM-01 0.66 (SEAM-02 0.32) `TypedId::generate` takes the kernel's `&MintToken` and only the
+   kernel holds `mint-ids`, so the agent draws `NodeId` through the kernel funnel `issued_by!` (SEAM-01's D4 item,
+   next after 0.66), never through a grant of its own (§13 item 5).
 
 [ARCH] The built-in supervisor provides HTTPS management, bootstrap/node-admin authentication and TLS with zero
 plugins (MKT L27; ADMIN §1.1 L21); restricted node administration is bootstrapped through the built-in
@@ -2819,8 +2820,9 @@ A change to this seam updates, in the same change set:
    new route updates SEAM-17, a new audit event updates SEAM-18. Open cross-seam requests from this document:
    SEAM-02 declares `ClaimClass` in `nv-stx-types` and adds `ServiceRole::Frontend`; SEAM-19 adds host-journal
    record `0x8013 IdentityFloors` and hosts `NodeMode` in `nv-stx-config` (both answered: the registry row, and
-   SEAM-19 0.31 `devmode::NodeMode`); SEAM-01 grants nv-stx-agent `mint-ids`
-   for kind 0x0010 `NodeId` only, matching SEAM-02 §3.2's issuer column (§3.5, 0.14); SEAM-12 renders the frontend readiness
+   SEAM-19 0.31 `devmode::NodeMode`); SEAM-01 lets nv-stx-agent draw kind 0x0010 `NodeId`, matching SEAM-02 §3.2's
+   issuer column (§3.5, 0.14), since SEAM-01 0.66 through the kernel funnel (D4) rather than a `mint-ids` grant;
+   SEAM-12 renders the frontend readiness
    certificate and pins it by `frontends[].identity_ref`; SEAM-18 registers the `id.*` kinds and metrics marked "requested"
    in §3.24; SEAM-14 registers `mgmt:system.admission.evidence.read`; SEAM-16 carries `admission_result` in the
    remote `nvwk/1` HELLO when remote workers are specified (M2+); SEAM-22 and SEAM-23 cite the renamed §3.25 keys
