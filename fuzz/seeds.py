@@ -192,5 +192,32 @@ seed("s3-sigv4-verify", "edit-signature", b"\x00" + bytes([5, 0, 90, 7]))
 seed("s3-sigv4-verify", "edit-path", b"\x00" + bytes([1, 0, 3, 9]))
 seed("s3-sigv4-verify", "arbitrary-aws-head", b"\x01" + head_lines)
 
+# SEAM-16 CT-EXT-87 (0.22): nvpv-frame, the provider's bytes to the host (no mode byte; `[0xFF][header]` is header
+# mode). The target's ProviderExpectation matches hello.hex (digest 0x07 x 32, nv-stx.test.echo.v1 major 1, at index 1),
+# so the valid sequence passes the handshake and its DISPATCH_RESULT (stream 1, the host's first stream) answers the
+# first dispatch. The provider sends HELLO and the host answers HELLO_ACK, so provider bytes never start with HELLO_ACK.
+xp = "schemas/rpc/fixtures/ext-provider"
+_, phello = load(os.path.join(root, xp, "messages.v1/hello.hex"))
+_, presult = load(os.path.join(root, xp, "messages.v1/dispatch-result.hex"))
+
+def pframe(t, stream, body):
+    return b"NVPV" + bytes([1, t]) + b"\0\0" + struct.pack(">QII", stream, len(body), 0) + body
+
+perr = bytes.fromhex("0A 12") + b"protocol_violation" + bytes.fromhex("12 04") + b"test"  # SessionError{status, detail}
+PH, PR, PE = 0x01, 0x11, 0x41
+for name, data in {
+    "valid-hello-result": pframe(PH, 0, phello) + pframe(PR, 1, presult),
+    "valid-hello-three-results": pframe(PH, 0, phello) + pframe(PR, 1, presult) + pframe(PR, 3, presult)
+                                 + pframe(PR, 5, presult),
+    "hello-eof": pframe(PH, 0, phello),
+    "hello-session-error": pframe(PH, 0, phello) + pframe(PE, 0, perr),
+    "hello-result-wrong-stream": pframe(PH, 0, phello) + pframe(PR, 3, presult),
+}.items():
+    seed("nvpv-frame", name, data)
+for p in fixtures(f"{xp}/frame-header.v1"):
+    _, b = load(p)
+    seed("nvpv-frame", f"header-{os.path.basename(p)}", b)          # as the provider's first frame
+    seed("nvpv-frame", f"oracle-{os.path.basename(p)}", b"\xff" + b)  # header mode, O4 alone
+
 for t in sorted(counts):
     print(f"{t}: {counts[t]} seeds")

@@ -6,8 +6,9 @@
 #
 # Targets (SEAM-04 CT-PF-05; SEAM-03 key/value decoders): pf-record, pf-images, pf-manifest-locator, md-key-value
 # (sources in fuzz_targets/<name with underscores>.rs); SEAM-02 §3.16b: dcbor-decode, cose-sign1-parse; SEAM-16
-# CT-EXT-19: ext-worker-session (the broker side of an `nvwk/1` session, WP-M0-15 T1-03); SEAM-07 CT-S3-09 (CP-021, the
-# operator's nightly-fuzz GO for the S3 parsers): s3-http-head, s3-pct-decode, s3-aws-chunked (#376),
+# CT-EXT-19: ext-worker-session (the broker side of an `nvwk/1` session, WP-M0-15 T1-03); SEAM-16 CT-EXT-87 (0.22):
+# nvpv-frame (the host side of an `nvpv/1` session, with a header oracle from the frame table); SEAM-07 CT-S3-09
+# (CP-021, the operator's nightly-fuzz GO for the S3 parsers): s3-http-head, s3-pct-decode, s3-aws-chunked (#376),
 # s3-sigv4-parse-authorization (#379), s3-sigv4-verify (#366).
 # Third-party dependencies here are not seen by `cargo xtask check-deps` (it reads the root and plugins/ lockfiles);
 # `xtask ci` checks this graph with cargo-deny against fuzz/deny.toml. No publication-age rule (SEAM-01 0.4).
@@ -115,6 +116,13 @@ bench = false
 [[bin]]
 name  = "ext-worker-session"
 path  = "fuzz_targets/ext_worker_session.rs"
+test  = false
+doc   = false
+bench = false
+
+[[bin]]
+name  = "nvpv-frame"
+path  = "fuzz_targets/nvpv_frame.rs"
 test  = false
 doc   = false
 bench = false
