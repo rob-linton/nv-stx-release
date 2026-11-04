@@ -12,7 +12,7 @@
   "role_units": ["nv-stx-lb.service", "nv-stx-storage.service", "nv-stx-kms.service", "nv-stx-verifier.service",
                  "nv-stx-tikv.service", "nv-stx-pd.service", "nv-stx-provider@.service", "nv-stx-provider@.socket",
                  "nv-stx-provider-mgmt@.socket", "nv-stx-frontend.service"],
-  "state_file": "/run/nv-stx/agent/supervision-state.json",
+  "state_file": "/run/nv-stx/supervision/supervision-state.json",
   "forbidden": ["kill processes outside nvstx.slice", "copy or install packages over SSH",
                 "edit files under /var/lib/nv-stx", "change development mode except through nv-stxctl"]
 }

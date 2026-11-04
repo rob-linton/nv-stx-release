@@ -30,7 +30,7 @@ TimeoutStopSec=30s
 KillMode=mixed
 UMask=0077
 RuntimeDirectory=nv-stx/agent
-# admin.sock is 0600 itself; supervision-state.json is world-readable
+# admin.sock is 0600 itself; the supervision state file is in /run/nv-stx/supervision/ (removed here on every stop)
 RuntimeDirectoryMode=0755
 RuntimeDirectoryPreserve=no
 StateDirectory=nv-stx/agent

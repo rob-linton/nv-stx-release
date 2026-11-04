@@ -336,7 +336,7 @@ TimeoutStopSec=30s
 KillMode=mixed
 UMask=0077
 RuntimeDirectory=nv-stx/agent
-RuntimeDirectoryMode=0755                 # admin.sock is 0600 itself; supervision-state.json is world-readable
+RuntimeDirectoryMode=0755                 # admin.sock is 0600 itself; the state file is not here (removed on every stop), §3.22
 RuntimeDirectoryPreserve=no
 StateDirectory=nv-stx/agent
 StateDirectoryMode=0700
@@ -951,7 +951,10 @@ ADMIN §1.1 L36; CPD §1 L45). Paths are configuration references, not identitie
                                                other `/local/v1/*` `LocalOnly` routes (node claim, claim-info, development status, external evidence,
                                                recovery policy) for a uid-0 peer mapped to `node-root` (SEAM-17 §3.10.4)
     recovery.sock                              recovery identity only (SEAM-12 0x0003), nvstx-agent:nvstx-recovery 0660
-    supervision-state.json                     actual installed units, active digests, mode/epoch (0644, §3.22)
+  supervision/                                 nvstx-agent:nvstx-agent 0755 (core tmpfiles.d, not the agent's RuntimeDirectory: it
+                                               outlives every agent stop until reboot; 0.38, §3.22)
+    supervision-state.json                     boot ID, writer InvocationID, installed units, active digests, mode/epoch; advisory
+                                               only (0644, written only by the agent, atomic rename; §3.22)
   helper/{queue,results}/  updater/{queue,results}/    root:nvstx-agent 0770
   storage/{rpc.sock,payload.sock}              dir nvstx-storage:nvstx-lb 0750, sockets 0660 (SEAM-08/09; SEAM-12 0x0021): nv-stx-lb only
   mdbroker/broker.sock                         CP-019 broker in nv-stx-storage for nv-stx-agent and nvstx-cp023 (`InfraCatalog`/`AdminDomain`, metadata
@@ -2293,17 +2296,50 @@ The core-only package ships a static profile and the agent maintains a runtime s
   "role_units": ["nv-stx-lb.service", "nv-stx-storage.service", "nv-stx-kms.service", "nv-stx-verifier.service",
                  "nv-stx-tikv.service", "nv-stx-pd.service", "nv-stx-provider@.service", "nv-stx-provider@.socket",
                  "nv-stx-provider-mgmt@.socket", "nv-stx-frontend.service"],
-  "state_file": "/run/nv-stx/agent/supervision-state.json",
+  "state_file": "/run/nv-stx/supervision/supervision-state.json",
   "forbidden": ["kill processes outside nvstx.slice", "copy or install packages over SSH",
                 "edit files under /var/lib/nv-stx", "change development mode except through nv-stxctl"]
 }
 ```
 
-`/run/nv-stx/agent/supervision-state.json` (0644) lists the `node_id`, the card management-key fingerprint, the
-installed role units, their active artifact digests, current mode and epoch, and the agent PID; it is rewritten
-atomically on change so it stays readable when the agent is down [PROPOSED]. Because `/run` is tmpfs, after a
-reboot without a running agent the tooling falls back to the static profile plus `systemctl list-units
-'nv-stx-*'` [PROPOSED].
+`/run/nv-stx/supervision/supervision-state.json` (0644) lists the `node_id`, the card management-key fingerprint, the
+installed role units, their active artifact digests, current mode and epoch, and the agent PID [PROPOSED]. It also
+names the boot it was written in (`/proc/sys/kernel/random/boot_id`) and the writing agent's systemd `InvocationID`
+(0.38, owner ruling of 5 November 2026). [PROPOSED]:
+- **Who writes it, and how.** Only the agent writes the file, with a `.tmp` write, `fsync` and a rename, on every
+  change.
+- **Its directory.** The directory `/run/nv-stx/supervision/` is a core `tmpfiles.d` line, `d 0755 nvstx-agent
+  nvstx-agent`. It is not the agent's `RuntimeDirectory=`: systemd removes `/run/nv-stx/agent/` on every stop
+  (`RuntimeDirectoryPreserve=no`, §3.5), automatic restarts included. A file there would be absent exactly when
+  recovery needs it.
+- **It is advisory only.**
+  - A reader treats the file as stale when its boot ID is not the running boot's.
+  - A missing, stale or malformed file sends the tooling back to the static profile plus `systemctl list-units
+    'nv-stx-*'`. `/run` is tmpfs, so that is also the state after every reboot.
+  - Nothing ever acts on the file alone.
+- **No secrets and no tenant data.** The file holds identifiers, unit names, digests, mode, epoch and a PID, never key
+  material, credentials or any tenant or namespace value. It is world-readable for that reason.
+
+The profile is read by `nv_stx_config::supervision::SupervisionProfile::parse` and is described by
+`schemas/config/supervision-profile.v1.schema.json` [PROPOSED] (0.38). The parse is strict JSON: a duplicate key at any
+depth and an unknown member at any level are refused. Then the rules below are checked in order, and a profile that
+breaks one is refused:
+
+| Rule | A profile must |
+|---|---|
+| R1 | have `schema` exactly `nv-stx.supervision-profile.v1` |
+| R2 | name units as `nv-stx-` plus `[a-z0-9-]`, an optional `@` template marker, then `.service` or `.socket`. `core.unit` and `core.logs.journald_unit` are one `.service`, and the same one |
+| R3 | have `core.restart` exactly `["systemctl", "restart", <core.unit>]`, so a profile can never make the tooling restart another unit |
+| R4 | give only absolute paths with no empty, `.` or `..` component and no whitespace or control byte. `core.executable` is under `/usr/lib/nv-stx/core/bin/`, `core.readiness.local_socket` and `state_file` under `/run/nv-stx/`, and `core.logs.dir` under `/var/lib/nv-stx/` |
+| R5 | name `core.user` as `nvstx-` plus `[a-z0-9-]` |
+| R6 | have `core.start_limit.interval_s` and `burst` at least 1 |
+| R7 | list at least one role unit, with no duplicate and never `core.unit`. The list holds the units the agent supervises, so `nvstx-worker@<uid>.service` instances (started by nv-stx-storage, §3.5) are not role units |
+| R8 | list at least one `forbidden` action, none empty |
+| R9 | give `core.readiness.route` as a `GET /…` route |
+
+The development recovery tool `.claude/skills/nv-stx-dev-session/scripts/recovery_profile.py` [PROPOSED] reads a
+profile copied read-only off the card. It applies the same rules independently and prints the read-only inspect
+commands, the restart argv and the after-reboot fallback, all taken from the profile. It runs nothing itself.
 
 Recovery tooling rules:
 
@@ -2937,7 +2973,7 @@ not change. The `generic-host` profile adds its own rows; it never replaces one:
 | CT-DEP-28 | Missing provider ⇒ no restart loop; config error exit 78 not restarted; start limit leads to explicit `Failed` | real-card |
 | CT-DEP-29 | Management address absent at start ⇒ `NET_BIND_ADDRESS_ABSENT` reported, wait without wildcard bind; appears later ⇒ bind; no firewall/route change | real-card |
 | CT-DEP-30 | File permissions: service accounts cannot write their binaries/units; worker UIDs cannot read agent state, pool roots, KMS state, role key stores or other workers; each `keys/<role>/` is unreadable to every other account; the `nvstx-verifier-worker` uid cannot read `verifier/` | real-card |
-| CT-DEP-31 | SSH/OS recovery path: stop/crash agent, tool reads supervision profile and state file, restarts the discovered unit, reconnect and reconcile; no guessed names | real-card |
+| CT-DEP-31 | SSH/OS recovery path: stop/crash agent, tool reads supervision profile and state file, restarts the discovered unit, reconnect and reconcile; no guessed names. Off-card half (0.38, `crates/nv-stx-config/tests/ct_dep_31_supervision_profile.rs`): the shipped profile meets R1-R9 (§3.22), equals the §3.22 block, and agrees with the shipped agent unit (`User=`, `ExecStart=`, the start limit, `Documentation=`), `sysusers.d`, `tmpfiles.d` (the log directory, and the `d` line of `state_file`'s directory, owned by `core.user`), the package-core install paths and the §3.2 units; each refusal pairs with the shipped profile | unit, real-card |
 | CT-DEP-32 | Socket and listener inventory in development mode shows no debug relay, extra listener or public debugger port; on-demand debugger runs only in `nvstx-dev.slice` and is removed on disable | real-card |
 | CT-DEP-33 | Config layering: precedence, floors clamp, unknown key rejection, local override audit, provenance map | unit + golden-fixture |
 | CT-DEP-34 | Crash during activation link swap: active generation is old or new, never mixed; journal reconciled | real-card |
