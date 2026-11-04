@@ -5030,6 +5030,10 @@ mod tests {
         // guard against a vacuous parse: the lb row holds the scoped capability and not the storage kernel's CommitId
         assert!(rows["nv-stx-lb"].iter().any(|c| c == "0x00D6"));
         assert!(!rows["nv-stx-lb"].iter().any(|c| c == "0x0006"));
+        // SEAM-02 0.28 (X7): a PUT's generation is the lb's, never the agent's or the kms's
+        assert!(rows["nv-stx-lb"].iter().any(|c| c == "0x0004"));
+        assert!(!rows["nv-stx-agent"].iter().any(|c| c == "0x0004"));
+        assert!(!rows["nv-stx-kms"].iter().any(|c| c == "0x0004"));
     }
 
     /// CT-WS-65 (SEAM-01 0.53): the DM registry replaces the retired `[mint.kind-codes]` excerpt; each of its 32 names

@@ -88,6 +88,47 @@
 //! impl IssuedBy<Lb> for X {}
 //! ```
 //!
+//! # CT-WS-65: a PUT's generation (0x0004) is the lb's, never the agent's or the kms's (SEAM-02 0.28, X7)
+//!
+//! The lb kernel draws a PUT's `InternalGenerationId` when it authorizes the PUT:
+//!
+//! ```
+//! use nv_stx_kernel::ids::{self, Lb};
+//! use nv_stx_types::DomainError;
+//! use nv_stx_types::id::{IdEntropy, InternalGenerationKind};
+//! struct E;
+//! impl IdEntropy for E {
+//!     fn fill(&mut self, o: &mut [u8; 16]) -> Result<(), DomainError> { *o = [7; 16]; Ok(()) }
+//! }
+//! let _ = ids::mint::<Lb, InternalGenerationKind>(&mut E);
+//! ```
+//!
+//! The agent marker does not admit it:
+//!
+//! ```compile_fail,E0277
+//! use nv_stx_kernel::ids::{self, Agent};
+//! use nv_stx_types::DomainError;
+//! use nv_stx_types::id::{IdEntropy, InternalGenerationKind};
+//! struct E;
+//! impl IdEntropy for E {
+//!     fn fill(&mut self, o: &mut [u8; 16]) -> Result<(), DomainError> { *o = [7; 16]; Ok(()) }
+//! }
+//! let _ = ids::mint::<Agent, InternalGenerationKind>(&mut E);
+//! ```
+//!
+//! Nor does the kms marker:
+//!
+//! ```compile_fail,E0277
+//! use nv_stx_kernel::ids::{self, Kms};
+//! use nv_stx_types::DomainError;
+//! use nv_stx_types::id::{IdEntropy, InternalGenerationKind};
+//! struct E;
+//! impl IdEntropy for E {
+//!     fn fill(&mut self, o: &mut [u8; 16]) -> Result<(), DomainError> { *o = [7; 16]; Ok(()) }
+//! }
+//! let _ = ids::mint::<Kms, InternalGenerationKind>(&mut E);
+//! ```
+//!
 //! The set itself is usable as a bound: the lb's `RequestKind` satisfies `IssuedBy<Lb>`:
 //!
 //! ```
@@ -159,7 +200,8 @@ pub trait Issuer: sealed::Issuer {
     const PACKAGE: &'static str;
 }
 
-/// The nv-stx-lb kernel: 0x0016 `RequestId` and 0x00D6 `ScopedCapabilityId` (SEAM-14 §3.15).
+/// The nv-stx-lb kernel: 0x0004 `InternalGenerationId` (a PUT's, when it authorizes it; SEAM-02 0.28), 0x0016
+/// `RequestId` and 0x00D6 `ScopedCapabilityId` (SEAM-14 §3.15).
 pub enum Lb {}
 /// The nv-stx-agent kernel: 0x0016 `RequestId`, for the management requests it receives.
 pub enum Agent {}
@@ -202,7 +244,8 @@ macro_rules! issued_by {
 
 // SEAM-02 INV-DM-32: each kernel-linked service draws exactly the kinds its §3.2 cell names (SEAM-01 0.53)
 issued_by!(
-    Lb => [RequestKind, ScopedCapabilityKind],
+    // 0x0004 since SEAM-02 0.28 (X7): a PUT's generation, drawn when the lb kernel authorizes it (SEAM-14 §3.15)
+    Lb => [InternalGenerationKind, RequestKind, ScopedCapabilityKind],
     Agent => [RequestKind],
     Kms => [RequestKind],
 );
@@ -353,10 +396,15 @@ mod tests {
         assert!(lb.contains(&0x00D6) && lb.contains(&0x0016), "{lb:?}");
         assert!(!code["nv-stx-agent"].contains(&0x00D6));
         assert!(!code["nv-stx-kms"].contains(&0x00D6));
+        // SEAM-02 0.28 (X7): a PUT's generation is the lb's when it authorizes; never the agent's or the kms's
+        assert!(lb.contains(&0x0004), "{lb:?}");
+        assert!(!code["nv-stx-agent"].contains(&0x0004));
+        assert!(!code["nv-stx-kms"].contains(&0x0004));
     }
 
     /// CT-WS-65 PRESERVE (SEAM-01 0.53; no cfg: it runs in the lb's own feature set `keys,buffers`): the lb kernel
-    /// draws a `ScopedCapabilityId` and a `RequestId`, non-zero, with their text prefixes, and two draws differ.
+    /// draws a `ScopedCapabilityId`, a `RequestId` and (SEAM-02 0.28, X7) a PUT's `InternalGenerationId`, non-zero,
+    /// with their text prefixes, and two draws differ.
     #[test]
     fn the_lb_kernel_draws_a_scoped_capability_id_and_a_request_id() {
         let mut e = Counter(0);
@@ -368,6 +416,12 @@ mod tests {
         let r = mint::<Lb, RequestKind>(&mut e).unwrap();
         assert_ne!(r.as_bytes(), &[0u8; 16]);
         assert!(r.to_text().starts_with("rq_"), "{}", r.to_text());
+        // SEAM-02 0.28 (X7): a PUT's InternalGenerationId, drawn when the lb kernel authorizes the PUT
+        let g = mint::<Lb, InternalGenerationKind>(&mut e).unwrap();
+        let g2 = mint::<Lb, InternalGenerationKind>(&mut e).unwrap();
+        assert_ne!(g.as_bytes(), &[0u8; 16]);
+        assert_ne!(g.as_bytes(), g2.as_bytes());
+        assert!(g.to_text().starts_with("gn_"), "{}", g.to_text());
         // the agent and kms kernels draw their RequestId the same way
         assert!(mint::<Agent, RequestKind>(&mut e).is_ok());
         assert!(mint::<Kms, RequestKind>(&mut e).is_ok());
