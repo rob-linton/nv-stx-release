@@ -40,7 +40,7 @@ message AuditEvent {
   AuditTarget target = 9;
   uint32 action = 10;                           // operation code of the emitting registry (S3/MGT/KMS/console);
                                                 // 0 only on a kind whose registry row has action_zero (a denial
-                                                // before the operation was known)
+                                                // before the operation could be classified, §3.5)
   AuditOutcome outcome = 11;
   bytes request_id = 12;                        // 16 B when request-bound
   bytes trace_id = 13;                          // 16 B when traced

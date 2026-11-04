@@ -87,8 +87,8 @@ pub struct Kind {
     /// Architecture or seam citation.
     pub arch_source: String,
     /// When `action` (field 10) may be 0 for this kind: absent (never), or `pre-parse-denial` (a denial before the
-    /// operation could be classified: a request-head parse or endpoint-resolution refusal; a SigV4 or credential
-    /// denial carries its operation code, SEAM-18 §3.5).
+    /// operation could be classified: a request-head parse or endpoint-resolution refusal, or a head naming no
+    /// operation the producer can classify; a SigV4 or credential denial carries its operation code, SEAM-18 §3.5).
     #[serde(default)]
     pub action_zero: Option<String>,
 }

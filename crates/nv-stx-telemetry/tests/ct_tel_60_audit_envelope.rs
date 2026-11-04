@@ -476,6 +476,41 @@ fn ct_tel_60_vectors_cover_the_contract() {
     for want in 1..=2 {
         assert!(goldens.iter().any(|e| mode(e) == want), "mode {want}");
     }
+    // The two `s3.access.denied` shapes of §3.5 (Field 10, No principal, Owners) are named goldens, so dropping one
+    // from the file fails here, not only in the lane's `audit_ref.py --check` (0.10 R5).
+    let s3_denied = |name: &str| -> AuditEvent {
+        let c = v.get(name).unwrap_or_else(|| panic!("no golden {name}"));
+        let e = decode(&c.bytes).unwrap().event().clone();
+        assert_eq!(e.kind_code, 0x0001_0002, "{name}: s3.access.denied");
+        assert_eq!(actor(&e), 5, "{name}: anonymous actor");
+        let target = e.target.clone().unwrap();
+        assert!(
+            target.resource_kind.is_empty() && target.resource_id.is_empty(),
+            "{name}: no resource"
+        );
+        e
+    };
+    let reason = |e: &AuditEvent| match e.outcome.as_ref().and_then(|o| o.outcome.as_ref()) {
+        Some(Outcome::Denied(d)) => d.reason.clone(),
+        _ => String::new(),
+    };
+    let scope_kind = |e: &AuditEvent| {
+        e.target
+            .as_ref()
+            .and_then(|t| t.scope.as_ref())
+            .map(|s| s.kind)
+    };
+    let pre = s3_denied("s3-access-denied-pre-parse");
+    assert_eq!(pre.action, 0, "pre-parse: action 0");
+    assert_eq!(scope_kind(&pre), Some(1), "pre-parse: system scope");
+    let unknown = s3_denied("s3-access-denied-unknown-key");
+    assert_ne!(unknown.action, 0, "unknown key: the operation's code");
+    assert_eq!(
+        scope_kind(&unknown),
+        Some(4),
+        "unknown key: the endpoint's namespace"
+    );
+    assert_eq!(reason(&unknown), "AUZ_CREDENTIAL_UNKNOWN");
 }
 
 /// CT-TEL-60: the generated registry keeps §3.6's rules at run time, and an unknown code renders `unknown(<code>)`.
