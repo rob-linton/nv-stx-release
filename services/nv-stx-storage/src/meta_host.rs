@@ -181,7 +181,7 @@ pub(crate) fn verified_domain(
         LeafUsage::ClientAuth,
     )
     .map_err(|c| refuse("identity.files.metadata_cert_chain", &c.as_str()))?;
-    // SEAM-13 INV-ID-17: the bed source starts only for a node whose every verified leaf is in one dev-* domain
+    // SEAM-03 OD-MD-29: C2, the bed source starts only for a node whose every verified leaf is in one dev-* domain
     DevTrustDomain::from_verified(&svc, Some(&meta)).map_err(|e| refuse(BED_SOURCE_KEY, &e.rule()))
 }
 
@@ -216,7 +216,8 @@ pub(crate) async fn build(
     )?;
     let source = BedConfigSource::load(path, &domain)
         .map_err(|e| HostRefused::Config(format!("{BED_SOURCE_KEY}: {} ({e})", e.rule())))?;
-    // SEAM-13 INV-ID-56: the private meta-plane key passes storage's own owner and mode rule before CP-019 reads it
+    // the private meta-plane key passes storage's own owner and mode rule (`read_identity_file`, private) before
+    // CP-019's TiKV client re-opens it by path
     drop(
         read_identity_file(
             &files.metadata_key,

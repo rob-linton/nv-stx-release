@@ -2247,7 +2247,10 @@ these limits:
     one concrete type, never as a blanket `Arc<T>` impl, so the seal is not widened. Anything that later reads the
     stand-in, such as storage's INV-RPC-24 validation, reads this same instance through `SharedBedSource::source`,
     never a second load (OD-MD-36 rule (3)). The store is a `TikvAuthority`
-    over a client built from `metadata.pd_endpoints` and §3.1's meta-plane TLS. Any failure fails the start closed,
+    over a client built from `metadata.pd_endpoints` and §3.1's meta-plane TLS. Storage verifies
+    `metadata_cert_chain` and checks `metadata_key` on its own descriptors, and the TiKV client then re-opens both
+    by path. So the leaf C2 verified is not provably the one PD sees: a bed-only limit, acceptable while the files
+    sit in storage's own 0600 directory and the source is development-only. Any failure fails the start closed,
     with no READY (a configuration or identity refusal is exit 78). A bed build whose configuration has no `bed_source` builds no host: it refuses META and offers no SEAM-08
     bit 15, as a product build does.
 - **(f) ResolveRead** (0.22; D36 D12 part 4b; the XO's order of 4 November 2026; selector agreed with lane nv-stx8,
