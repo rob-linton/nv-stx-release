@@ -98,6 +98,10 @@ serde_json = { workspace = true }
 # signers files the encoder refuses to write (a `prod` domain, duplicates, 17 members) are built with nv-stx-dcbor
 aws-lc-rs = { workspace = true }
 nv-stx-dcbor = { workspace = true }
+# P5-3c-2 tests (bed build): the lb's service leaf comes from SEAM-13 0.23's scratch CA (`cert::bed_pki`, clientAuth and
+# serverAuth, as storage requires of an initiator's leaf, INV-ID-57). `bed-test-pki` is test tooling that only
+# dev-dependencies enable (SEAM-13 §3.15a), as nv-stx-storage's tests do; no product build links it.
+nv-stx-identity = { workspace = true, features = ["bed-files", "bed-test-pki"] }
 
 [lints]
 workspace = true

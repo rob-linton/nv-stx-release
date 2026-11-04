@@ -181,6 +181,10 @@ pub(crate) struct Report {
     pub(crate) after_ack: Option<FrameType>,
     /// Whether the lb's HELLO_FINISH proof verified (initiator side, the lb's `SO_PEERCRED`).
     pub(crate) finish_verified: Option<bool>,
+    /// Whether the lb's HELLO chain carries clientAuth on its leaf and verifies to its own issuer now, as the real
+    /// storage requires of an initiator (SEAM-13 0.23 §3.15a "Symmetric bed checks" item 1, `KeyUsage::client_auth()`).
+    /// The anchor is the chain's own last certificate: this checks the usage and validity, not the trust root.
+    pub(crate) lb_client_auth: Option<bool>,
     /// A SESSION_ERROR from the lb: (status, wire code).
     pub(crate) lb_session_error: Option<(u32, u32)>,
     /// The PONG body received.
@@ -293,6 +297,28 @@ pub(crate) fn spawn(path: &Path, id: StorageId, script: Script) -> std::thread::
     })
 }
 
+/// The real storage's usage check on the lb's chain (`cert::verify_chain_to_bundle` with `KeyUsage::client_auth()`),
+/// anchored at the chain's own last certificate.
+fn lb_chain_has_client_auth(chain: &[Vec<u8>]) -> bool {
+    use nv_stx_identity::cert::{self, CertificateDer, KeyUsage, UnixTime};
+    let Some(top) = chain.last() else {
+        return false;
+    };
+    let Ok(anchors) = cert::trust_anchors(pem("CERTIFICATE", top).as_bytes()) else {
+        return false;
+    };
+    let certs: Vec<CertificateDer<'_>> = chain
+        .iter()
+        .map(|c| CertificateDer::from(c.as_slice()))
+        .collect();
+    #[allow(
+        clippy::disallowed_methods,
+        reason = "test support: the bed's system clock, as the real storage reads it in a bed build (SEAM-13 §3.15a)"
+    )]
+    let now = UnixTime::now();
+    cert::verify_chain_to_bundle(&certs, &anchors, now, KeyUsage::client_auth()).is_ok()
+}
+
 fn serve(sock: &SeqpacketSocket, path: &Path, id: &StorageId, s: &Script) -> Report {
     let mut r = Report {
         accepted: true,
@@ -338,6 +364,7 @@ fn serve(sock: &SeqpacketSocket, path: &Path, id: &StorageId, s: &Script) -> Rep
             return r;
         }
     };
+    r.lb_client_auth = Some(lb_chain_has_client_auth(&vh.service_cert_chain));
     let ours = storage_hello();
     let negotiated = hello::negotiate_hello(&ours, &vh).expect("negotiation");
     let rng = SystemRandom::new();

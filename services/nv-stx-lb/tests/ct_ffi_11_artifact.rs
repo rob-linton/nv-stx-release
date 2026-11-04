@@ -143,6 +143,8 @@ fn ct_ffi_11_lb_artifact_loads_no_native_code() {
             "harness: NO DATA, the binary never reached storage's socket"
         );
         assert_eq!(r.finish_verified, Some(true), "{r:?}");
+        // the binary presented a clientAuth leaf, as the real storage requires (SEAM-13 INV-ID-57)
+        assert_eq!(r.lb_client_auth, Some(true), "{r:?}");
     }
     #[cfg(not(feature = "bed-file-identity"))]
     let () = storage;

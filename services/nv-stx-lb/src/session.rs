@@ -30,6 +30,7 @@ use std::time::{Duration, Instant};
 use aws_lc_rs::rand::{SecureRandom, SystemRandom};
 use nv_stx_auth::capability::{CapKeyShare, SessionCapKey};
 use nv_stx_errors::{ErrorCode, NvStxError, auz, err, id as id_codes, registry};
+use nv_stx_identity::cert::{self, KeyUsage, TrustAnchor};
 use nv_stx_identity::decision::{DecisionKind, VerifyContext, verify_decision};
 use nv_stx_identity::evidence::IdCode;
 use nv_stx_identity::peer_binding::{
@@ -49,9 +50,8 @@ use nv_stx_transport::local_ipc::peer::PeerCred;
 use nv_stx_transport::local_ipc::seqpacket::{self, SeqpacketError, SeqpacketSocket};
 use nv_stx_types::topology::ServiceRole;
 use prost::Message as _;
-use rustls::RootCertStore;
 use rustls::pki_types::pem::PemObject as _;
-use rustls::pki_types::{CertificateDer, SignatureVerificationAlgorithm, UnixTime};
+use rustls::pki_types::{CertificateDer, UnixTime};
 use zeroize::{Zeroize as _, Zeroizing};
 
 use crate::admission::{self, BedIdentity, PEER_AUDIENCE, SERVICE_KEY_NAME};
@@ -108,8 +108,8 @@ impl Default for StartParams {
 pub(crate) struct Inputs {
     /// `<runtime_dir>/storage/rpc.sock`, exactly as configured: its bytes enter both transport bindings (§3.14).
     path: PathBuf,
-    /// The trust anchors of `identity.files.trust_bundle`.
-    anchors: RootCertStore,
+    /// The trust anchors of `identity.files.trust_bundle` (SEAM-13 `cert::trust_anchors`).
+    anchors: Vec<TrustAnchor<'static>>,
     /// The HELLO topology labels.
     topology: Topology,
 }
@@ -146,16 +146,19 @@ impl Inputs {
         const K: &str = "identity.files.trust_bundle";
         let (f, _) = admission::open_regular(trust_bundle, K)?;
         let pem = admission::read_bounded(f, TRUST_BUNDLE_CAP, K, "larger than 65536 bytes")?;
-        let mut anchors = RootCertStore::empty();
+        // the file's shape first, so a refusal names what is wrong with it
+        let mut certs = 0usize;
         for c in CertificateDer::pem_slice_iter(&pem) {
-            let c = c.map_err(|_| field(K, "not a PEM certificate bundle"))?;
-            anchors
-                .add(c)
-                .map_err(|_| field(K, "holds a certificate that is not a valid trust anchor"))?;
+            c.map_err(|_| field(K, "not a PEM certificate bundle"))?;
+            certs = certs.saturating_add(1);
         }
-        if anchors.is_empty() {
+        if certs == 0 {
             return Err(field(K, "holds no certificate"));
         }
+        // SEAM-13 INV-ID-57: the anchors storage's chain is verified to are SEAM-13's own reading of the bundle, the one
+        // storage uses for the lb's chain (§3.15a "Symmetric bed checks" item 1)
+        let anchors = cert::trust_anchors(&pem)
+            .map_err(|_| field(K, "holds a certificate that is not a valid trust anchor"))?;
         Ok(Inputs {
             path,
             anchors,
@@ -478,59 +481,6 @@ fn bed_clock() -> Result<(u64, UnixTime), SessionError> {
     Ok((ms, UnixTime::since_unix_epoch(Duration::from_millis(ms))))
 }
 
-/// The signature algorithms a service chain may use: ECDSA P-256 and P-384 on aws-lc-rs (as SEAM-13's KMS profile).
-fn chain_algorithms() -> Vec<&'static dyn SignatureVerificationAlgorithm> {
-    let wanted = [
-        rustls::SignatureScheme::ECDSA_NISTP256_SHA256,
-        rustls::SignatureScheme::ECDSA_NISTP384_SHA384,
-    ];
-    rustls::crypto::aws_lc_rs::default_provider()
-        .signature_verification_algorithms
-        .mapping
-        .iter()
-        .filter(|(s, _)| wanted.contains(s))
-        .flat_map(|(_, algs)| algs.iter().copied())
-        .collect()
-}
-
-/// SEAM-13 §3.15 checks 1 and 2 for storage's HELLO_ACK chain (leaf first, as field 20 carries it): it verifies to one
-/// of the lb's trust anchors at `now` with serverAuth (the acceptor's usage). Returns the leaf; a chain outside its
-/// validity at `now` is `ID_CERT_EXPIRED` (check 2), any other failure `ID_CERT_CHAIN_INVALID` (check 1).
-fn chain_to_bundle<'a>(
-    chain: &'a [Vec<u8>],
-    anchors: &RootCertStore,
-    now: UnixTime,
-) -> Result<CertificateDer<'a>, IdRefusal> {
-    use rustls::CertificateError as C;
-    let invalid = (
-        "storage's certificate chain does not verify to the trust bundle",
-        registered(IdCode::CertChainInvalid),
-    );
-    let certs: Vec<CertificateDer<'a>> = chain
-        .iter()
-        .map(|c| CertificateDer::from(c.as_slice()))
-        .collect();
-    let (leaf, intermediates) = certs.split_first().ok_or(invalid)?;
-    let parsed = rustls::server::ParsedCertificate::try_from(leaf).map_err(|_| invalid)?;
-    match rustls::client::verify_server_cert_signed_by_trust_anchor(
-        &parsed,
-        anchors,
-        intermediates,
-        now,
-        &chain_algorithms(),
-    ) {
-        Ok(()) => Ok(leaf.clone()),
-        Err(rustls::Error::InvalidCertificate(
-            C::Expired | C::ExpiredContext { .. } | C::NotValidYet | C::NotValidYetContext { .. },
-        )) => Err((
-            // nv-stx-identity's IdCode has no ID_CERT_EXPIRED variant; the registered SEAM-13 code is used directly
-            "storage's certificate chain is outside its validity on the bed clock",
-            id_codes::ID_CERT_EXPIRED,
-        )),
-        Err(_) => Err(invalid),
-    }
-}
-
 /// Storage, as verified at HELLO_ACK.
 struct VerifiedStorage {
     /// The DER SPKI of its leaf, for its proof.
@@ -557,7 +507,7 @@ fn registered(code: IdCode) -> ErrorCode {
 fn verify_storage(
     ack: &ValidHelloAck,
     me: &BedIdentity,
-    anchors: &RootCertStore,
+    anchors: &[TrustAnchor<'_>],
     now: (u64, UnixTime),
 ) -> Result<VerifiedStorage, IdRefusal> {
     let h = &ack.hello;
@@ -569,9 +519,22 @@ fn verify_storage(
             registered(IdCode::CertChainInvalid),
         ));
     }
-    // SEAM-08 INV-RPC-18: a local session authenticates the peer's service identity: storage's chain verifies to the
-    // lb's own trust bundle (SEAM-13 §3.15 check 1), serverAuth
-    let leaf = chain_to_bundle(&h.service_cert_chain, anchors, now.1)?;
+    // SEAM-08 INV-RPC-18: a local session authenticates the peer's service identity
+    let chain: Vec<CertificateDer<'_>> = h
+        .service_cert_chain
+        .iter()
+        .map(|c| CertificateDer::from(c.as_slice()))
+        .collect();
+    // SEAM-13 INV-ID-57: storage's chain verifies to the lb's own trust bundle through SEAM-13's one check (§3.15a
+    // "Symmetric bed checks" item 1: checks 1-2, serverAuth for the acceptor's leaf), the check storage runs on the lb's;
+    // every failure, an expired certificate included, is ID_CERT_CHAIN_INVALID
+    let leaf = cert::verify_chain_to_bundle(&chain, anchors, now.1, KeyUsage::server_auth())
+        .map_err(|c| {
+            (
+                "storage's certificate chain does not verify to the trust bundle (serverAuth, validity)",
+                registered(c),
+            )
+        })?;
     let spki = peer_binding::leaf_spki(leaf.as_ref()).ok_or((
         "storage's leaf certificate does not parse",
         registered(IdCode::CertChainInvalid),

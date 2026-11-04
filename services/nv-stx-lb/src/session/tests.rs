@@ -169,6 +169,8 @@ fn preserve_a_conformant_storage_gives_a_ready_session_that_answers_ping() {
     assert!(r.hello_seen && r.hello_invalid.is_none(), "{r:?}");
     assert_eq!(r.after_ack, Some(FrameType::HelloFinish));
     assert_eq!(r.finish_verified, Some(true));
+    // the lb's leaf carries clientAuth, which the real storage requires of its initiator (SEAM-13 INV-ID-57)
+    assert_eq!(r.lb_client_auth, Some(true), "{r:?}");
     assert_eq!(Some(cap_key_id), r.cap_key_id);
     assert_eq!(permit_gen, r.permit_key_generation);
     // liveness through the machine: the golden PING's PONG carries the same nonce, byte for byte
@@ -359,8 +361,9 @@ fn deny_another_trust_bundle_generation() {
 
 #[test]
 fn deny_an_expired_storage_chain() {
-    // DENY, check 2 of SEAM-13 §3.15: a chain under a trusted issuer whose leaf (30 days of validity) was issued 31 days
-    // ago is ID_CERT_EXPIRED, not a chain error; the issuer is in the lb's trust bundle, so only the time is wrong
+    // DENY, checks 1-2 of SEAM-13 §3.15: a chain under a trusted issuer whose leaf (30 days of validity) was issued 31
+    // days ago; the issuer is in the lb's trust bundle, so only the time is wrong. SEAM-13 0.23 §3.15a "Symmetric bed
+    // checks" item 1 makes every failure of checks 1-2 ID_CERT_CHAIN_INVALID, the code storage sends for the lb's chain
     let (mut c, _) = case("certexp");
     let old = StorageId::new(&c.bed.member, c.now_ms - 31 * 24 * 3_600 * 1_000);
     let bundle = write(&c.bed.dir, "old-ca.pem", old.ca_pem.as_bytes(), 0o644);
@@ -370,14 +373,81 @@ fn deny_an_expired_storage_chain() {
     let (out, r) = run(&c, old, script, params(10_000), None);
     match out {
         Err(SessionError::Identity { rule, code }) => {
-            assert_eq!(code, idc::ID_CERT_EXPIRED, "{rule}");
+            assert_eq!(code, idc::ID_CERT_CHAIN_INVALID, "{rule}");
         }
-        other => panic!("expected ID_CERT_EXPIRED, got {other:?}"),
+        other => panic!("expected ID_CERT_CHAIN_INVALID, got {other:?}"),
     }
     assert_eq!(
         r.lb_session_error,
-        Some((RpcStatus::Failed.to_wire(), idc::ID_CERT_EXPIRED.get()))
+        Some((
+            RpcStatus::Failed.to_wire(),
+            idc::ID_CERT_CHAIN_INVALID.get()
+        ))
     );
+}
+
+/// A storage chain `[leaf, ca]` from SEAM-13's scratch CA, with the given leaf usage, valid now; `ca` is the lb's only
+/// trust anchor. Storage's decision is bound to another key, so a chain that passes check 1 is refused next at the
+/// decision, which tells the two outcomes apart.
+fn scratch_storage_chain(
+    c: &mut Case,
+    tag: &str,
+    usage: nv_stx_identity::cert::bed_pki::LeafUsage,
+) -> Vec<Vec<u8>> {
+    use nv_stx_identity::cert::bed_pki::BedCa;
+    let now_s = c.now_ms / 1000;
+    let ca = BedCa::new("storage scratch ca", now_s - 300, now_s + 86_400).expect("ca");
+    let leaf = ca
+        .issue_leaf("storage", usage, now_s - 300, now_s + 86_400)
+        .expect("leaf");
+    let bundle = write(
+        &c.bed.dir,
+        &format!("scratch-{tag}.pem"),
+        ca.cert_pem().as_bytes(),
+        0o644,
+    );
+    c.inputs = Inputs::read(c.inputs.path.clone(), &bundle, c.inputs.topology.clone())
+        .expect("harness: the session inputs");
+    vec![leaf.cert_der.clone(), ca.cert_der().to_vec()]
+}
+
+#[test]
+fn deny_a_storage_leaf_without_server_auth() {
+    use nv_stx_identity::cert::bed_pki::LeafUsage;
+    // SEAM-13 INV-ID-57: storage is the acceptor, so its leaf must carry serverAuth (§3.15a item 1). DENY: a clientAuth-
+    // only leaf under a trusted CA is refused at the chain, ID_CERT_CHAIN_INVALID
+    let (mut c, storage) = case("eku-deny");
+    let chain = scratch_storage_chain(&mut c, "deny", LeafUsage::Client);
+    let mut script = Script::conformant(&storage);
+    script.chain = chain;
+    let (out, r) = run(&c, storage, script, params(10_000), None);
+    match out {
+        Err(SessionError::Identity { rule, code }) => {
+            assert_eq!(code, idc::ID_CERT_CHAIN_INVALID, "{rule}");
+            assert!(rule.contains("serverAuth"), "{rule}");
+        }
+        other => panic!("expected ID_CERT_CHAIN_INVALID at the chain, got {other:?}"),
+    }
+    assert_eq!(
+        r.lb_session_error,
+        Some((
+            RpcStatus::Failed.to_wire(),
+            idc::ID_CERT_CHAIN_INVALID.get()
+        ))
+    );
+    // PRESERVE half: the same CA's serverAuth leaf passes check 1, and the refusal moves on to the decision, which is
+    // bound to another key (ID_KEY_POSSESSION_FAILED), so the usage alone decided the DENY above
+    let (mut c, storage) = case("eku-preserve");
+    let chain = scratch_storage_chain(&mut c, "preserve", LeafUsage::Server);
+    let mut script = Script::conformant(&storage);
+    script.chain = chain;
+    let (out, _) = run(&c, storage, script, params(10_000), None);
+    match out {
+        Err(SessionError::Identity { code, rule }) => {
+            assert_eq!(code, idc::ID_KEY_POSSESSION_FAILED, "{rule}");
+        }
+        other => panic!("expected the decision's refusal after check 1 passed, got {other:?}"),
+    }
 }
 
 #[test]
