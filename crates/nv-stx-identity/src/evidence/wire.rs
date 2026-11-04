@@ -1,22 +1,32 @@
-//! The challenge wire form (SEAM-13 §3.8, 0.18; D35.2 slice 3c): the bytes `OpenChallenge` returns, a `nvstx-dcbor-v1`
-//! map (SEAM-02 §3.16b) that carries the verifier's `EvidenceRequest` to the agent's collector.
+//! The challenge wire form (SEAM-13 §3.8; v1 0.18, **v2 0.25**): the bytes `OpenChallenge` returns, a
+//! `nvstx-dcbor-v1` map (SEAM-02 §3.16b) that carries the verifier's `EvidenceRequest` to the agent's collector.
+//!
+//! **v2, provider-typed (0.25).** Key 1 is `2`. Key 7 is `[provider, selector]`: `provider` is the evidence-format code
+//! (the provider id: SEAM-13's static table maps it to the owning attestation provider, and `Collect` carries it as
+//! `format_code`), and `selector` is 1-256 opaque bytes the core never parses. Key 7 is present exactly when the
+//! format's table row takes a selector, and `provider` must equal key 6. A v1 map (key 1 = `1`) is refused
+//! ([`WireError::UnsupportedVersion`]): nothing deployed produces it (`schemas/records/id/challenge.v1.cddl` stays as
+//! the historic file).
 //!
 //! **Unsigned.** The challenge travels on the `MK`-authenticated (before admission) or `svc` mTLS session that
-//! `OpenChallenge` requires (§3.17, INV-ID-44). Changing `request` in transit cannot weaken anything: check 6 reads the
-//! verifier's own stored challenge (0.16), so a quote over another selection is refused.
+//! `OpenChallenge` requires (§3.17, INV-ID-44). Changing `request` in transit cannot weaken anything: row 6 reads the
+//! verifier's own stored challenge (0.16), so evidence over another selection is refused.
 //!
 //! **Times are the verifier's.** The decoder checks only `issued_at_ms < expires_at_ms`. A collector never compares
 //! them with its own wall clock, which may be far behind after a reboot (the fsp01 card), and it checks `node_id`
 //! against its own `NodeId` before collecting.
 //!
-//! **Feature-free:** the verifier encodes and the agent decodes; nothing here parses device evidence.
+//! **Feature-free:** the verifier encodes and the agent decodes; nothing here parses device evidence or a selector.
 
 use nv_stx_dcbor::{DValue, DcborError};
 
-use super::{ChallengePurpose, EvidenceFormat, EvidenceRequest, PcrSelection};
+use super::{ChallengePurpose, EvidenceFormat, EvidenceRequest, Selector};
 
-/// Largest encoded challenge the decoder reads (a valid one is about 120 bytes).
+/// Largest encoded challenge the decoder reads (a v2 challenge with a 256-byte selector is about 370 bytes).
 pub const MAX_CHALLENGE_LEN: usize = 512;
+
+/// The wire version this release writes and reads (SEAM-13 §3.8, 0.25).
+pub const CHALLENGE_VERSION: u64 = 2;
 
 const K_VERSION: u64 = 1;
 const K_CHALLENGE_ID: u64 = 2;
@@ -44,8 +54,6 @@ const KNOWN: [u64; 12] = [
     K_POLICY_GENERATION,
     K_EXTENSIONS,
 ];
-/// `request` kind 1: `Tpm2Quote`, followed by the 6-byte `TPMS_PCR_SELECTION`.
-const REQUEST_TPM2_QUOTE: u64 = 1;
 
 /// A challenge in its wire form: the SEAM-02 identifiers as their 16 bytes (the verifier service maps its typed IDs).
 /// `Debug` leaves the nonce out, as `Challenge`'s does: it is public once sent, but a one-time value kept out of logs.
@@ -92,7 +100,8 @@ impl core::fmt::Debug for ChallengeWire {
     }
 }
 
-/// Why a challenge could not be encoded or decoded.
+/// Why a challenge could not be encoded or decoded. (0.25: `BadSelection` is retired; a v2 challenge never parses a
+/// selector.)
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 #[non_exhaustive]
 pub enum WireError {
@@ -102,21 +111,24 @@ pub enum WireError {
     Encoding(DcborError),
     /// Not a map, a required key missing, or a value of the wrong type or length; the detail names it.
     Malformed(&'static str),
-    /// A key v1 does not define.
+    /// A key the wire form does not define.
     UnknownKey,
-    /// `version` is not 1.
+    /// `version` is not 2 (a v1 challenge included).
     UnsupportedVersion,
     /// A purpose code this release does not know (0 included).
     UnknownPurpose,
-    /// A format code this release does not know (0 included).
+    /// A format code the table does not list (0 included).
     UnknownFormat,
-    /// The request does not fit the format: a TPM challenge without a selection, or a selection on another format.
+    /// The request does not fit the format: a selector-taking format without key 7, or key 7 on a format whose row
+    /// takes no selector.
     RequestMismatch,
-    /// A `TPMS_PCR_SELECTION` outside the SHA-256 bank, not 6 bytes, `sizeofSelect` not 3, or empty.
-    BadSelection,
+    /// Key 7's `provider` is not key 6's format code.
+    ProviderMismatch,
+    /// Key 7's selector is 0 or more than 256 bytes.
+    SelectorLength,
     /// `expires_at_ms` is not after `issued_at_ms`.
     BadValidity,
-    /// A critical (negative-key) extension: v1 knows none (SEAM-13 §5 item 2).
+    /// A critical (negative-key) extension: the wire form knows none (SEAM-13 §5 item 2).
     CriticalExtension,
     /// `challenge_id`, `node_id` or `verifier` is all zero, which no SEAM-02 identifier ever is (INV-DM-24).
     ZeroId,
@@ -148,6 +160,12 @@ fn check(c: &ChallengeWire) -> Result<(), WireError> {
     {
         return Err(WireError::ZeroId);
     }
+    // SEAM-13 INV-ID-59: key 7's provider is key 6's format, and key 7 is present exactly when the table says (0.25)
+    if let EvidenceRequest::Provider { provider, .. } = &c.request
+        && *provider != c.format.code()
+    {
+        return Err(WireError::ProviderMismatch);
+    }
     // SEAM-13 INV-ID-06: the request travels in the single-use challenge and must fit its format (0.16, 0.18)
     if !c.request.fits(c.format) {
         return Err(WireError::RequestMismatch);
@@ -165,13 +183,13 @@ fn check(c: &ChallengeWire) -> Result<(), WireError> {
     Ok(())
 }
 
-/// The `nvstx-dcbor-v1` bytes of `c` (SEAM-13 §3.8, 0.18).
+/// The `nvstx-dcbor-v1` bytes of `c` (SEAM-13 §3.8, v2 0.25).
 pub fn encode_challenge(c: &ChallengeWire) -> Result<Vec<u8>, WireError> {
     check(c)?;
     let b = |k: u64, v: &[u8]| (DValue::Uint(k), DValue::Bytes(v.to_vec()));
     let u = |k: u64, v: u64| (DValue::Uint(k), DValue::Uint(v));
     let mut m = vec![
-        u(K_VERSION, 1),
+        u(K_VERSION, CHALLENGE_VERSION),
         b(K_CHALLENGE_ID, &c.challenge_id),
         b(K_NONCE, &c.nonce),
         b(K_NODE_ID, &c.node_id),
@@ -182,13 +200,13 @@ pub fn encode_challenge(c: &ChallengeWire) -> Result<Vec<u8>, WireError> {
         b(K_VERIFIER, &c.verifier),
         u(K_POLICY_GENERATION, c.policy_generation),
     ];
-    match c.request {
+    match &c.request {
         EvidenceRequest::None => {}
-        EvidenceRequest::Tpm2Quote { pcrs } => m.push((
+        EvidenceRequest::Provider { provider, selector } => m.push((
             DValue::Uint(K_REQUEST),
             DValue::Array(vec![
-                DValue::Uint(REQUEST_TPM2_QUOTE),
-                DValue::Bytes(pcrs.marshal().to_vec()),
+                DValue::Uint(*provider),
+                DValue::Bytes(selector.as_bytes().to_vec()),
             ]),
         )),
     }
@@ -205,11 +223,11 @@ pub fn encode_challenge(c: &ChallengeWire) -> Result<Vec<u8>, WireError> {
     Ok(out)
 }
 
-/// Decode and check a challenge (SEAM-13 §3.8, 0.18), failing closed: at most [`MAX_CHALLENGE_LEN`] bytes, a strict
-/// `nvstx-dcbor-v1` map, every key known, every required key present, `version` 1, known purpose and format codes, a
-/// request that fits the format (a TPM selection in the SHA-256 bank, non-empty), `issued_at_ms < expires_at_ms` and
-/// no critical extension. The caller (the agent) still compares `node_id` with its own `NodeId`, and never compares
-/// the times with its own clock.
+/// Decode and check a challenge (SEAM-13 §3.8, v2 0.25), failing closed: at most [`MAX_CHALLENGE_LEN`] bytes, a strict
+/// `nvstx-dcbor-v1` map, every key known, every required key present, `version` 2, known purpose and format codes, key
+/// 7 present exactly when the format takes a selector, its `provider` equal to the format and its selector 1-256 bytes
+/// (never parsed), `issued_at_ms < expires_at_ms` and no critical extension. The caller (the agent) still compares
+/// `node_id` with its own `NodeId`, and never compares the times with its own clock.
 pub fn decode_challenge(bytes_in: &[u8]) -> Result<ChallengeWire, WireError> {
     if bytes_in.len() > MAX_CHALLENGE_LEN {
         return Err(WireError::TooLarge);
@@ -233,7 +251,8 @@ pub fn decode_challenge(bytes_in: &[u8]) -> Result<ChallengeWire, WireError> {
         })
     };
     let req = |key: u64, what: &'static str| get(key).ok_or(WireError::Malformed(what));
-    if uint(req(K_VERSION, "version")?, "version")? != 1 {
+    // SEAM-13 INV-ID-59: only v2 is read; a v1 challenge (key 7 = [1, TPMS_PCR_SELECTION]) is refused (0.25)
+    if uint(req(K_VERSION, "version")?, "version")? != CHALLENGE_VERSION {
         return Err(WireError::UnsupportedVersion);
     }
     let purpose = ChallengePurpose::from_code(uint(req(K_PURPOSE, "purpose")?, "purpose")?)
@@ -243,8 +262,10 @@ pub fn decode_challenge(bytes_in: &[u8]) -> Result<ChallengeWire, WireError> {
     let request = match get(K_REQUEST) {
         None => EvidenceRequest::None,
         Some(DValue::Array(a)) => match a.as_slice() {
-            [DValue::Uint(REQUEST_TPM2_QUOTE), DValue::Bytes(sel)] => EvidenceRequest::Tpm2Quote {
-                pcrs: PcrSelection::from_tpms(sel).map_err(|_| WireError::BadSelection)?,
+            [DValue::Uint(provider), DValue::Bytes(sel)] => EvidenceRequest::Provider {
+                provider: *provider,
+                // SEAM-13 INV-ID-59: 1..=256 opaque bytes, never parsed here
+                selector: Selector::new(sel.clone()).map_err(|_| WireError::SelectorLength)?,
             },
             _ => return Err(WireError::Malformed("request")),
         },

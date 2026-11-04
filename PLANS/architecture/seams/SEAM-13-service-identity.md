@@ -3,14 +3,14 @@
 | Field | Value |
 |---|---|
 | Seam ID / slug / code | SEAM-13 / service-identity / ID |
-| Version | 0.23 (draft for M0 freeze) |
+| Version | 0.25 (draft for M0 freeze) |
 | Status | Draft: [ARCH] items are architecture decisions; [PROPOSED] items need M0 review |
-| Date | 3 November 2026 |
+| Date | 4 November 2026 |
 | Guarding skill | `.claude/skills/nv-stx-seam-service-identity/SKILL.md` |
 | nv-stx services and tools involved | **nv-stx-verifier** (owner: device-evidence verification, `AdmissionPolicy` evaluation, signed scoped admission decisions, service-identity certificate issuance, revocation feed; never approves its own requester; holds no key-custody credentials). **nv-stx-agent** with its built-in management host (card activation identity: `NodeId` and the card management key; evidence collection and relay; service CSR relay; identity floors in the host journal; per-role readiness gating; the local side of console enrollment; cannot approve its own attestation). **nv-stx-lb** (service identity `lb`; holds namespace endpoint TLS identities through `EndpointIdentity`; mTLS client to nv-stx-storage, the CP-019 adapter and nv-stx-kms; checks admission of every routing candidate and RDMA peer). **nv-stx-storage** (service identity `storage`; mTLS server for LB and peer storage; holds the CP-019 metadata-plane client identity; hosts the TiKV/PD processes whose identities this seam issues). **nv-stx-kms** (member identity `kms`, plus an `svc` leaf with role `kms` used only as a `verifier.api` client and (0.8) the K1 `audit-seal` signer; admitted by already trusted peers plus an independent security-administrator bootstrap; verifies recipient identity and admission at every lease acquisition and renewal; supplies peer evidence to the verifier). **nv-stx-console** (one logical console TLS identity shared by HA replicas; issues card management credentials bound to the card key; never issues service identities, production admission or data keys). **Extension host** (`crates/nv-stx-extension`, inside nv-stx-storage and, with feature `gate`, nv-stx-lb per SEAM-16 OD-EXT-04; never inside nv-stx-agent, SEAM-01 INV-WS-33) and **plugin workers** (local bucket workers never receive service keys; remote workers use admitted service identities). **Provider processes** `nv-stx-provider@<cp>` (CP-005, CP-006, CP-020, CP-023, the reference `AuthenticationProvider` and the SEAM-26 `nv-stx-provider@nvi-*` adapters; each runs with its own explicit `svc` identity `plugin-worker/q/<package>`; CP-023's identity is the peer identity from which CP-019 derives administrative scope). **nv-stx-frontend** (the optional BlueField-hosted HAProxy unit, SEAM-19: holds only a readiness-probe client certificate accepted on `lb.readiness`). **nv-stxctl** (`attestation` and `identity` command groups, `console register`, local `development enable/disable`; shows fingerprints, never private keys). **nv-stx-plugin** and **pdk-mcp** (development trust domain only; `/nv-dev-core` approves exactly one matching enrollment request; never export the card private key). Third parties: TiKV/PD (metadata-plane mTLS identities, not independently attested), HAProxy (readiness-probe client certificate only, no customer TLS keys, not attested), NVIDIA BMC and device firmware (evidence transport and source, never self-authorizing), NVIDIA attestation collateral (certificate chains and reference values), external HSM/KMS, S3 clients and console browsers (declared non-NVIDIA trust policies) |
-| Owning crates | `crates/nv-stx-identity` (identity names and codecs, trust bundle, claims model, `AttestationProvider`, `EvidenceSource`, `AdmissionPolicy`, `EndpointIdentity`, `ServiceKeyStore`, decision codec and verification, certificate profiles and CSR handling, rustls configuration builders and peer verifiers, local peer proof, revocation-feed client, identity floors); `services/nv-stx-verifier` (implementing service with `seams-owned = []`, since services own no seam, SEAM-01 §3.2: verifier worker, admission signer, issuing CAs, revocation feed, replicated verifier journal, bootstrap ceremony) |
+| Owning crates | `crates/nv-stx-identity` (identity names and codecs, trust bundle, claims model, `AttestationProvider`, `EvidenceSource`, `AdmissionPolicy`, `EndpointIdentity`, `ServiceKeyStore`, decision codec and verification, certificate profiles and CSR handling, rustls configuration builders and peer verifiers, local peer proof, revocation-feed client, identity floors); `services/nv-stx-verifier` (implementing service with `seams-owned = []`, since services own no seam, SEAM-01 §3.2: verifier worker, admission signer, issuing CAs, revocation feed, replicated verifier journal, bootstrap ceremony). (0.25) The hardware evidence formats are implemented by the attestation providers `providers/attest-tpm` (`nv-stx-attest-tpm`, format 4) and `providers/attest-bf3` (`nv-stx-attest-bf3`, format 1), which own no seam (SEAM-16 §3.19.6) |
 | Consuming crates/services | `services/nv-stx-agent` (activation, enrollment identity, evidence collection, CSR relay, readiness gating), `services/nv-stx-lb`, `services/nv-stx-storage`, `services/nv-stx-kms`, `services/nv-stx-console`, `crates/nv-stx-kernel` (admission references in capabilities and RequestContext), `crates/nv-stx-rpc` (HELLO identity and channel-binding fields), `crates/nv-stx-transport` (mTLS and Unix-domain sessions, RDMA peer admission), `crates/nv-stx-kms-client` and `crates/nv-stx-kms-proto` (recipient identity), `crates/nv-stx-kms-core` (peer admission before replication/unseal), `crates/nv-stx-console-proto` (enrollment identity fields), `crates/nv-stx-mgmt-api` (admission, trust, certificate and endpoint routes), `crates/nv-stx-auth` (service principals, node-maintenance audience), `crates/nv-stx-extension` (product-service identities, worker identity rule), `crates/nv-stx-telemetry` (audit events, admission metrics), `crates/nv-stx-topology` (inventory association of node and device), `crates/nv-stx-net` (listener bindings), `crates/nv-stx-config` (identity tunables), `providers/cp-019-tikv-metadata` (metadata-plane client identity), `providers/cp-020-rack-telemetry` (publisher identity), `providers/cp-021-s3` (endpoint binding consumer), `providers/cp-023-admin` and `providers/authn-reference` (provider-process `svc` identities), `tools/nv-stxctl`, `tools/nv-stx-plugin`, `tools/pdk-mcp`, `crates/nv-stx-testkit` |
-| Machine-readable schemas | `schemas/records/id/claim-keys.v1.toml`, `schemas/records/id/challenge.v1.cddl`, `schemas/records/id/evidence-bundle.v1.cddl`, `schemas/records/id/admission-decision.v1.cddl`, `schemas/records/id/admission-signers.v1.cddl` (0.22, §3.15a), `schemas/records/id/revocation-feed.v1.cddl`, `schemas/records/id/trust-bundle.v1.cddl`, `schemas/records/id/enrollment-grant.v1.cddl`, `schemas/records/id/admission-policy.v1.schema.json`, `schemas/records/id/reference-set.v1.schema.json`, `schemas/records/id/identity-floors.v1.schema.json`, `schemas/records/id/cert-profiles.v1.toml`, `schemas/records/id/local-peer-proof.v1.md` (byte layout), `schemas/rpc/id/v1/verifier.proto`, `schemas/rpc/id/v1/verifier-peer.proto`, `schemas/errors/id.v1.toml` (shared with ERR), `schemas/config/identity.v1.schema.json` (shared with DEP), `schemas/records/id/fixtures/` (golden decisions, feeds, bundles; sanitized BF3 evidence fixtures) (all to be created) |
+| Machine-readable schemas | `schemas/records/id/claim-keys.v1.toml`, `schemas/records/id/challenge.v1.cddl` (historic since 0.25), `schemas/records/id/challenge.v2.cddl` (0.25), `schemas/rpc/id/attest-collect.v1.cddl` (0.25, SEAM-16 §3.19.6 `Collect`), `schemas/records/id/evidence-bundle.v1.cddl`, `schemas/records/id/admission-decision.v1.cddl`, `schemas/records/id/admission-signers.v1.cddl` (0.22, §3.15a), `schemas/records/id/revocation-feed.v1.cddl`, `schemas/records/id/trust-bundle.v1.cddl`, `schemas/records/id/enrollment-grant.v1.cddl`, `schemas/records/id/admission-policy.v1.schema.json`, `schemas/records/id/reference-set.v1.schema.json`, `schemas/records/id/identity-floors.v1.schema.json`, `schemas/records/id/cert-profiles.v1.toml`, `schemas/records/id/local-peer-proof.v1.md` (byte layout), `schemas/rpc/id/v1/verifier.proto`, `schemas/rpc/id/v1/verifier-peer.proto`, `schemas/errors/id.v1.toml` (shared with ERR), `schemas/config/identity.v1.schema.json` (shared with DEP), `schemas/records/id/fixtures/` (golden decisions, feeds, bundles; sanitized BF3 evidence fixtures) (all to be created) |
 | Architecture sources | MVP §1 (L12, L26, L30, L40); §3 (L124-L146, L155-L190, L206, L212, L218, L234, L242, L248-L256, L258-L283); §4 (L290, L310, L327-L328, L333, L345, L349); §6 (L385, L397, L428, L448); §9 (L611, L613); §10 (L631, L647, L663-L667, L680, L692-L698, L708, L726-L730); §11 (L778); §12 (L828, L846, L854-L880, L900, L934, L950, L956); §14 (L1011); §15 (L1017-L1033, L1073-L1077); §16 (L1095, L1145, L1189, L1193); §17 (L1201-L1208); §18 (L1260, L1295, L1299, L1305, L1323, L1339-L1342, L1350, L1362, L1364); §19 (L1378, L1394); §20 (L1420, L1434, L1445, L1522-L1540); §21 (L1554-L1585); §22 (L1609, L1630, L1645, L1646, L1672); §23 (L1682-L1690, L1744-L1756); ADMIN §1.1 (L21-L46), §1.2 (L54), §1.3 (L58-L74), §2 (L80, L87), §3 (L97), §3.1 (L114-L128), §4 (L140), §5 (L172), §5.2 (L198-L202), §8 (L259), §9.2 (L282), §9.3 (L295, L301), §9.4 (L314-L320), §9.5 (L328-L344), §9.7 (L366); DIST §2 (L27-L37), §2.1 (L51-L65), §2.2 (L69-L71), §3 (L83-L96), §4 (L115-L121), §6 (L148-L155); PDE §1 (L17), §2 (L27-L43), §3 (L56-L68), §4 (L74-L99), §5 (L105), §6 (L135), §7 (L139-L155), §8 (L160-L168); PCFG (L13, L56-L58, L81, L93-L95, L195-L201); MKT (L17, L23-L29, L66, L86, L125-L129, L152, L182-L184, L247, L263, L336, L390, L432-L436, L456, L517-L553, L616, L628, L661-L685, L712, L735-L774); CPD (L17-L29, L37, L49, L55, L159, L178, L183, L198, L250-L265); COV (L23, L35-L36, L48, L54, L60, L79-L87, L136-L148, L163, L215-L241); CONF §1 (L15-L23), §1.1 (L34, L42), §1.2 (L48), §1.3 (L68-L69), §1.4 (L80), §3 (L110-L120), §4 (L142), §5 (L163, L223-L282), §7 (L314-L322), §9.1 (L351-L353), §10 (L357), §12 (L421-L465), §13.2 (L497), §14 (L529-L579), §15 (L613-L625); NVI §2 (L23, L29, L35, L85, L91), §3 (L128), §4 (L146-L148), §5 (L152, L160), §6 (L166, L179); CHECK (L29, L66, L86, L100, L149-L151, L244-L251); FUTURE-FEATURES FF-001 (L60); FUTURE-AI-DATA-CENTER-PLAN §8 (L117); added in review: MVP §3 (L164, L204, L236, L254), §10 (L730), §12 (L956), §18 (L1315-L1316), §21 (L1573, L1576, L1580), §23 (L1686); ADMIN §1.1 (L32), §1.3 (L64); CONF §3.1 (L112-L114), §4 (L142); NVI §2 (L21) |
 
 ## 1 Purpose and boundary
@@ -185,8 +185,11 @@ crates/nv-stx-identity/              # [package.metadata.nv-stx] seams-owned = [
   src/floors.rs                      # IdentityFloors, FloorStore trait (monotonic, crash-safe)
   src/trust.rs                       # TrustBundle, anchors, plane CAs, verifier member certs
   src/claims.rs                      # ClaimKey registry, Claim, Coverage; re-exports nv_stx_types::ClaimClass
-  src/evidence.rs                    # Challenge, EvidenceBundle, EvidenceSource trait; (0.16) EvidenceRequest, PcrSelection
-  src/attest.rs                      # AttestationProvider trait, VerifiedClaims      (feature "verifier")
+  src/evidence.rs                    # Challenge, EvidenceBundle, EvidenceSource trait; (0.16) EvidenceRequest; (0.25) the
+                                     #   static FORMAT_TABLE, FormatCode, Selector, ProviderRegistry (PcrSelection moved
+                                     #   to providers/attest-tpm)
+  src/attest.rs                      # AttestationProvider trait, VerifiedClaims; (0.25) FormatProvider, LinkedProviders
+                                     #   (feature "verifier")
   src/policy.rs                      # AdmissionPolicy trait, PolicyDocument, ReferenceSet
   src/decision.rs                    # Device/ServiceAdmissionDecision, COSE codec, DecisionVerifier; (0.17) the codec is
                                      #   src/decision/codec.rs (sign_decision, verify_decision), feature-free; (0.22)
@@ -211,9 +214,18 @@ crates/nv-stx-identity/              # [package.metadata.nv-stx] seams-owned = [
   src/secrets.rs                     # ServiceSecretRing delivery and verification
   src/signing.rs                     # authz-assertion: COSE_Sign1 signing through the ServiceKeyStore and the signer check (§3.19.1)
   src/dev.rs                         # development-mode identity rules, re-entry checklist
-  src/bf3/                           # BF3 SPDM collection (feature "collect-bf3") and verification (feature "verify-bf3")
-  src/tpm2/                          # Tpm20QuoteV1 verification (feature "verify-tpm", implies "verifier"; §3.27.1, 0.13)
+                                     # (0.25) no src/bf3/ or src/tpm2/, and no collect-bf3, verify-bf3 or verify-tpm
+                                     #   feature: hardware formats are attestation providers (SEAM-16 INV-EXT-82)
+providers/attest-tpm/                # (0.25) nv-stx-attest-tpm, L5, link-mode static, no CP number; seams-owned = []
+  src/lib.rs                         # FORMATS = [(4, GenericHost)]; verifier half behind library feature "verify"
+  src/tpm2/                          # Tpm20QuoteV1Parser, AkPublic, requested_task (moved verbatim from identity)
+  src/selection.rs                   # PcrSelection, TPM_ALG_SHA256, TPM2_QUOTE_TASK_ID: the format-4 selector
+  src/provider.rs                    # PROVIDER: attest::FormatProvider (parser, chain step, selector_for)
+providers/attest-bf3/                # (0.25) nv-stx-attest-bf3, L5, link-mode static, no CP number; seams-owned = []
+  src/lib.rs, src/bf3/, src/provider.rs   # FORMATS = [(1, Bluefield)]; Bf3SpdmRedfishV1Parser (refuses all), PROVIDER
 services/nv-stx-verifier/            # [package.metadata.nv-stx] seams-owned = [] seams-consumed = ["SEAM-13", ...]  (services own no seam, SEAM-01 §3.2)
+                                     # (0.25) optional provider edges: feature provider-attest-bf3 (default) and
+                                     #   provider-attest-tpm (in "generic"); registration at start (LinkedProviders)
   src/main.rs                        # supervisor of the two processes below
   src/worker/                        # evidence parsing and policy evaluation; unprivileged; no signing keys
   src/signer/                        # admission signer: decision key, issuing CA keys, feed signing
@@ -229,8 +241,10 @@ artifact (the offline bootstrap verification of §3.17); never by the core-only 
 verification, TLS, peer and `signing` (§3.19.1) code, so untrusted evidence parsing never runs inside a data service. The `nvid/1`
 codec (`src/verifier_rpc.rs`, no feature gate) is linked by `services/nv-stx-verifier` (server) and by its clients
 `services/nv-stx-agent`, `services/nv-stx-lb`, `services/nv-stx-storage` and `services/nv-stx-kms` (SEAM-01 §3.4
-ownership row; SEAM-12 E-02, E-19). Whether the BF3 adapter later moves to a separate provider crate is left to
-SEAM-01 (no CP number exists for it in CPD).
+ownership row; SEAM-12 E-02, E-19). (0.25) The BF3 adapter, like the TPM one, is a separate provider package with no
+CP number (SEAM-16 §3.19.6, OD-EXT-37 default (a); SEAM-01 §3.2 catalogue rows). Each provider's verifier half is its
+library feature `verify`, enabled only through nv-stx-verifier's `provider-attest-*` features; the identity crate links
+no vendor parser.
 
 ### 3.3 Identifiers, generations and floors
 
@@ -645,16 +659,15 @@ pub struct Challenge {
     pub policy_generation: AdmissionPolicyGeneration,
 }
 #[non_exhaustive]
-pub enum EvidenceFormat {
-    Bf3SpdmRedfishV1,                    // BF3 SPDM via BMC Redfish ComponentIntegrity; details qualified in M0
-    Bf4Pending,                          // no schema yet: always ID_UNSUPPORTED_EVIDENCE_FORMAT (MVP §3 L272)
-    DevelopmentNone,                     // development trust domain only; yields no HardwareMeasured claims
-    Tpm20QuoteV1,                        // (0.13) generic-host TPM 2.0 / NitroTPM quote, container v1 (§3.27.1 item 1)
+pub enum EvidenceFormat {                // (0.25) vendor-neutral: the format names live only in the table below
+    DevelopmentNone,                     // code 3; development trust domain only; yields no HardwareMeasured claims
+    Provider(FormatCode),                // a provider-owned code of the static format table (1, 2, 4 today)
 }
 #[non_exhaustive]
 pub enum EvidenceRequest {               // (0.16) issued only if it fits the format (IssueError::RequestMismatch)
-    None,                                // Bf3SpdmRedfishV1 (its Redfish task is created at collection), Bf4Pending, DevelopmentNone
-    Tpm2Quote { pcrs: PcrSelection },    // Tpm20QuoteV1 only: SHA-256 bank, PCRs 0-23, non-empty (§3.27.1 item 1)
+    None,                                // every format whose table row takes no selector
+    Provider { provider: u64, selector: Selector }, // (0.25) provider == the format's code; Selector is 1-256
+                                         //   opaque bytes; built by EvidenceRequest::for_format (checked), never parsed
 }
 pub struct EvidenceBundle {
     pub id: EvidenceId,
@@ -688,7 +701,7 @@ pub struct VerifiedClaims {
     pub device_identity: DeviceIdentity, // from the NVIDIA chain
     pub claims: Vec<Claim>,              // HardwareMeasured from evidence + carried RuntimeObserved, never merged
     pub signature_algorithms: Vec<SigAlgReport>, // actual hardware-signature algorithms (MVP §3 L280)
-    pub trust_root: Option<TrustRoot>,   // (0.15) tpm-vendor | aws for Tpm20QuoteV1 (§3.27.1 item 8); None for NVIDIA
+    pub trust_root: Option<TrustRoot>,   // (0.15) tpm-vendor | aws where the table row sets needs_trust_root (§3.27.1 item 8)
     pub collateral_generation: CollateralGeneration,
     pub reference_set: (ReferenceSetId, ReferenceSetGeneration),
 }
@@ -702,21 +715,70 @@ pub trait AttestationProvider: Send + Sync {
 }
 ```
 
-(0.18) [PROPOSED] **Challenge wire form** (`evidence::wire`, feature-free; `schemas/records/id/challenge.v1.cddl`;
-CT-ID-62). The bytes `OpenChallenge` returns (§3.17) are a SEAM-02 §3.16b `nvstx-dcbor-v1` map, at most 512 bytes:
-- **Keys:** 1 `version` = 1; 2 `challenge_id` bstr 16; 3 `nonce` bstr 32; 4 `node_id` bstr 16; 5 `purpose`;
-  6 `format`; 7 `request` (absent for `EvidenceRequest::None`, else `[1, bstr 6]` for `Tpm2Quote`, the bytes being
-  the `TPMS_PCR_SELECTION` of `PcrSelection::marshal`); 8 `issued_at_ms`; 9 `expires_at_ms`; 10 `verifier`
-  (member ID) bstr 16; 11 `policy_generation`; 21 `extensions` (a negative key is critical and refused, §5 item 2;
-  omitted when empty).
+(0.25) [PROPOSED] **Evidence formats** (`evidence::FORMAT_TABLE`, feature-free; INV-ID-59). One static table maps each
+evidence-format code to its owning attestation provider package (SEAM-16 §3.19.6), its deployment profile and three
+check columns. Core names only the codes and these columns; the format names below are this text's (SEAM-16
+INV-EXT-82). A change to a row is a change of this document. Codes are append-only and 0 is never valid.
+
+| Code | Format (this text's name) | Owner | Profile | Takes selector | Names signer | Needs trust root |
+|---|---|---|---|---|---|---|
+| 1 | `Bf3SpdmRedfishV1` (BF3 SPDM via BMC Redfish `ComponentIntegrity`; vendor details qualify in M0) | `nv-stx-attest-bf3` | `bluefield` | no | no | no |
+| 2 | `Bf4Pending` (no schema yet: always `ID_UNSUPPORTED_EVIDENCE_FORMAT`, MVP §3 L272, INV-ID-43) | none (unowned) | `bluefield` | no | no | no |
+| 3 | `DevelopmentNone` (development trust domain only; no `HardwareMeasured` claim, INV-ID-45) | core | both | no | no | no |
+| 4 | `Tpm20QuoteV1` (TPM 2.0 / NitroTPM quote, container v1, §3.27.1 item 1) | `nv-stx-attest-tpm` | `generic-host` | yes | yes | yes |
+
+- **Profile** (INV-ID-52): `DeploymentProfile::admits` reads the profile column, and `FormatAdmission::admit` refuses a
+  `HardwareClass` row whose format is not one of its class's profile. A provider never decides it.
+- **Takes selector:** the challenge's key 7 is present exactly when this is yes (wire v2 below; `EvidenceRequest::fits`).
+- **Names signer / needs trust root** (INV-ID-53): row 5 refuses evidence of a "names signer" format whose parser
+  reported no signer name, and row 4 refuses a chain of a "needs trust root" format that names no root. Both checks read
+  the columns in the core pipeline, never a vendor type, and never move into a provider.
+- **Unowned and core codes:** code 2 has no provider, so no provider can register it and no row resolves to it
+  (`ID_UNSUPPORTED_EVIDENCE_FORMAT`). Code 3 is core's and needs no provider.
+
+(0.25) [PROPOSED] **Attestation providers in the verifier** (`attest::FormatProvider`, `attest::LinkedProviders`,
+`evidence::ProviderRegistry`; SEAM-16 §3.19.6 owns the packaging). nv-stx-verifier links each provider's verifier half
+statically behind its feature and dispatches through `FormatProvider` (code, profile, parser, chain step,
+`selector_for`). Rules:
+1. **Registration** (SEAM-16 INV-EXT-83 owns the fail-closed rule; this seam supplies the table it checks against). At
+   start each linked provider registers `(code, profile)`. It is refused when the code is absent from the table, is not
+   provider-owned (2, 3), is registered under a profile other than the table's, or is already held. A refusal stops the
+   verifier before it serves.
+2. **No provider, no format.** `ChallengeStore::issue` refuses a provider format that no linked provider registered
+   (`IssueError::NoProvider`, `ID_UNSUPPORTED_EVIDENCE_FORMAT`; nothing is stored), and row 1 refuses its evidence with
+   `ID_UNSUPPORTED_EVIDENCE_FORMAT` before the challenge is consumed (`VerifyInputs.providers`). The zero-provider
+   verifier serves only `DevelopmentNone`, in the development trust domain.
+3. **The selector.** For a "takes selector" format the verifier builds the challenge's request through the format's
+   provider (`LinkedProviders::request_for` → `selector_for(&ReferenceSet)` → `EvidenceRequest::for_format`, the
+   checked constructor: `provider` = the format's code, selector 1-256 bytes). The core carries the selector opaquely.
+4. **Row 6 stays in core.** The provider's parser decodes the stored challenge's selector (`EvidenceParser::
+   selector_task`, decode only; the default refuses) into the task/target the evidence must match, and the pipeline
+   compares it with the parsed evidence's task exactly as before (0.16). A provider never decides row 6 ("Providers
+   parse", SEAM-16 §3.19.6 item 5). `VerifyInputs.requested` keeps its selector-less, exactly-one-source rule.
+
+(0.18; **v2 since 0.25**) [PROPOSED] **Challenge wire form** (`evidence::wire`, feature-free;
+`schemas/records/id/challenge.v2.cddl`; CT-ID-62). The bytes `OpenChallenge` returns (§3.17) are a SEAM-02 §3.16b
+`nvstx-dcbor-v1` map, at most 512 bytes (a challenge with a 256-byte selector is 380 bytes; a vector sits at the maximum
+selector):
+- **Keys:** 1 `version` = **2**; 2 `challenge_id` bstr 16; 3 `nonce` bstr 32; 4 `node_id` bstr 16; 5 `purpose`;
+  6 `format`; 7 `provider-request` = `[provider, selector]` (absent for `EvidenceRequest::None`): `provider` is the
+  evidence-format code, which is the provider id (the table maps it to the owning attestation provider, and SEAM-16
+  `Collect` carries it as `format_code`), and `selector` is a `bstr .size (1..256)` the core never parses;
+  8 `issued_at_ms`; 9 `expires_at_ms`; 10 `verifier` (member ID) bstr 16; 11 `policy_generation`; 21 `extensions` (a
+  negative key is critical and refused, §5 item 2; omitted when empty).
 - **Codes** (append-only, 0 never valid, an unknown code refused): `ChallengePurpose` 1 `Enrollment`, 2 `Boot`,
-  3 `Refresh`, 4 `FirmwareChange`, 5 `Replacement`, 6 `PostUpdate`, 7 `Bootstrap`; `EvidenceFormat`
-  1 `Bf3SpdmRedfishV1`, 2 `Bf4Pending`, 3 `DevelopmentNone`, 4 `Tpm20QuoteV1`.
-- **Decode, fail closed:** every key known, required keys 1-6 and 8-11 present, `version` 1, known codes, a request
-  that fits the format (`EvidenceRequest::fits`), a selection with `hash` `0x000B`, `sizeofSelect` 3 and at least
-  one PCR (`PcrSelection::from_tpms`), `issued_at_ms < expires_at_ms`, no critical extension, and no all-zero
-  `challenge_id`, `node_id` or `verifier` (SEAM-02 INV-DM-24: no identifier is all zero). The encoder holds the same
-  rules, so the verifier never sends a challenge the agent refuses.
+  3 `Refresh`, 4 `FirmwareChange`, 5 `Replacement`, 6 `PostUpdate`, 7 `Bootstrap`; `EvidenceFormat` the codes of the
+  format table above.
+- **Decode, fail closed:** every key known, required keys 1-6 and 8-11 present, `version` 2 (a v1 map is refused
+  `UnsupportedVersion`), known codes, key 7 present exactly when the format's row takes a selector
+  (`RequestMismatch`), its `provider` equal to key 6 (`ProviderMismatch`), its selector 1-256 bytes (`SelectorLength`),
+  `issued_at_ms < expires_at_ms`, no critical extension, and no all-zero `challenge_id`, `node_id` or `verifier`
+  (SEAM-02 INV-DM-24). The encoder holds the same rules, so the verifier never sends a challenge the agent refuses.
+- **v1 is historic.** `schemas/records/id/challenge.v1.cddl` (0.18: key 1 = 1, key 7 = `[1, TPMS_PCR_SELECTION]`) stays
+  in the tree. Nothing deployed produces it (the verifier is a skeleton), so a v1 map is refused, and its vectors are
+  CT-ID-62 negative cases. `WireError::BadSelection` is retired: a v2 challenge never parses a selector.
+- **To the collector** (SEAM-16 §3.19.6 item 3, `schemas/rpc/id/attest-collect.v1.cddl`): the agent copies key 6 as
+  `format_code`, key 3 as `nonce`, and key 7's selector as `selector`, or an **empty** selector when key 7 is absent.
 - **Unsigned:** the challenge travels on the `MK`-authenticated or `svc` mTLS session `OpenChallenge` requires
   (INV-ID-44). A changed `request` cannot weaken anything, because row 6 reads the verifier's stored challenge (0.16).
 - **The collector's duties:** compare `node_id` with its own `NodeId` before collecting, and never compare the times
@@ -786,6 +848,8 @@ to exactly one SEAM-19 §3.28 profile, which the class itself decides (`Identity
 table refuses a row whose format is not one of that profile's at the moment it is added (`ProfileMismatch`), so check 1
 can never resolve across profiles. `bluefield` admits `Bf3SpdmRedfishV1`, `Bf4Pending` and `DevelopmentNone`;
 `generic-host` admits `Tpm20QuoteV1` and `DevelopmentNone`. For `Tpm20QuoteV1`, rows 3-7 read through §3.27.1 item 1.
+(0.25) The profile comes from the static format table's profile column above, never from a provider's declaration, so
+no provider (or bug in one) can widen it.
 
 [PROPOSED] Collection path default is agent-mediated (the diagram has storage nodes sending evidence, MVP §3
 L142-L143); verifier-direct BMC collection is an alternative (OD-ID-05). Either way integrity rests on checks
@@ -2129,8 +2193,11 @@ Every TPM and NitroTPM fact below is **qualify in M0**: nothing is admitted unti
    - AWS NitroTPM (EC2) is the same format with its own trust root and `HardwareClass` rows.
    - Qualify in M0, per platform: the EK certificate chain provided, the AK binding procedure, and which PCRs a
      qualified boot chain covers.
-   - (0.13) **Container v1 and its verifier-side parser** (`crates/nv-stx-identity/src/tpm2/`, feature `verify-tpm`;
-     CT-ID-58). `vendor_evidence` is, big-endian as the TPM marshals it (TPM 2.0 Library Specification Part 2):
+   - (0.25) **Implemented by `nv-stx-attest-tpm`** (SEAM-16 §3.19.6). The rules of this item stay this seam's text;
+     the code that implements them (the container v1 parser, the AK public area v1 and the selector below) lives in
+     the provider, `providers/attest-tpm`, behind its library feature `verify`, and the core names only format code 4.
+   - (0.13) **Container v1 and its verifier-side parser** (since 0.25 `providers/attest-tpm/src/tpm2/`, feature
+     `verify`; until 0.25 `crates/nv-stx-identity/src/tpm2/`, feature `verify-tpm`; CT-ID-58). `vendor_evidence` is, big-endian as the TPM marshals it (TPM 2.0 Library Specification Part 2):
      `u16` length ‖ `TPMS_ATTEST` ‖ `u16` length ‖ `TPMT_SIGNATURE` ‖ `u8` count ‖ count × (`u8` PCR index ‖
      32-byte SHA-256 PCR value), with nothing after. Anything else is `ID_EVIDENCE_MALFORMED` (row 3):
      - `TPMS_ATTEST`: `magic` = `TPM_GENERATED_VALUE` (`0xFF544347`); `type` = `TPM_ST_ATTEST_QUOTE` (`0x8018`);
@@ -2155,30 +2222,41 @@ Every TPM and NitroTPM fact below is **qualify in M0**: nothing is admitted unti
        or a public area on one side only also fails. Both come from the same bytes, so a chain step cannot pair one
        AK's name with another key;
      - row 6 compares task `tpm2-quote` and target `sha256:<ascending PCR indices>` of the quoted selection with the
-       selection the verifier requested, which (0.16) is the selection the single-use challenge carries;
+       selection the verifier requested, which (0.16) is the selection the single-use challenge carries; (0.25) the
+       provider's `selector_task` decodes the challenge's selector into that task and target, and the core pipeline
+       compares;
      - row 7 compares the PCR values (index = PCR index, algorithm `0x000B`) with the reference set, and
        `firmwareVersion` with the security-version floor.
    - The parser never answers "not qualified": no `HardwareClass` row admits the format until its qualification row
      exists (item 3), so check 1 refuses it first.
-   - (0.16) **Challenge-side PCR selection** (`evidence::PcrSelection`, `EvidenceRequest`; CT-ID-61) [PROPOSED]:
+   - (0.16; **the provider's selector definition since 0.25**) **Challenge-side PCR selection** (since 0.25
+     `nv_stx_attest_tpm::selection::PcrSelection`, carried as the challenge's opaque selector; until 0.25
+     `evidence::PcrSelection` and `EvidenceRequest::Tpm2Quote`; CT-ID-61) [PROPOSED]. Format 4's selector is the
+     `TPMS_PCR_SELECTION` below; the core never parses it (§3.8 wire v2):
      - **The choice.** The verifier asks for exactly the PCRs of the class's approved reference set
        (`PcrSelection::from_reference_set`), since row 7 compares the quoted values with that set exactly. Every
        approved measurement must be a SHA-256 bank PCR (algorithm `0x000B`, index 0-23, a 32-byte digest), or the
        set is not a TPM reference set and no challenge is built from it. Which PCRs a qualified boot chain covers is
        qualify in M0, per platform (item 2); this rule only says the challenge follows the approved set.
-     - **The carrier.** The challenge carries the selection (`Challenge.request = Tpm2Quote { pcrs }`), so the request
-       travels inside the single-use, node-bound challenge (INV-ID-06) and reaches the agent's collector with the
-       nonce. `PcrSelection` is not feature-gated; its `marshal` is the `TPMS_PCR_SELECTION` (Part 2: `hash`
-       `0x000B`, `sizeofSelect` 3, bit j of byte i = PCR 8i+j) the collector sends as the single entry of the quote's
-       `TPML_PCR_SELECTION`.
-     - **Issue.** A challenge is issued only with a request that fits its format: `Tpm20QuoteV1` needs a selection,
-       every other format none (`IssueError::RequestMismatch`, a caller defect with no wire code, like
-       `DuplicateId`; nothing is stored).
+     - **The carrier.** The challenge carries the selection as its provider selector (0.25: `Challenge.request =
+       Provider { provider: 4, selector }`, built by the provider's `selector_for`), so the request travels inside the
+       single-use, node-bound challenge (INV-ID-06) and reaches the agent's collector with the nonce. The selector is
+       `PcrSelection::marshal`, the `TPMS_PCR_SELECTION` (Part 2: `hash` `0x000B`, `sizeofSelect` 3, bit j of byte i =
+       PCR 8i+j) the collector sends as the single entry of the quote's `TPML_PCR_SELECTION`. The provider decodes it
+       again with `PcrSelection::from_tpms`, which refuses another bank, `sizeofSelect` ≠ 3, an empty bitmap or a
+       length other than 6 (the 0.18 wire negatives `x-selection-sha1-bank`, `x-selection-size-4` and
+       `x-selection-empty` are provider decode cases since 0.25).
+     - **Issue.** A challenge is issued only with a request that fits its format: a format whose table row takes a
+       selector needs one, every other format none (`IssueError::RequestMismatch`, a caller defect with no wire code,
+       like `DuplicateId`; nothing is stored), and only for a format a linked provider registered (0.25,
+       `IssueError::NoProvider`).
      - **Row 6.** For a challenge that carries a request, row 6 reads it from the challenge taken at row 2 and never
-       from the caller. `VerifyInputs.requested` is only for a challenge without one (BF3). Exactly one of the two
-       must be present, else `ID_EVIDENCE_TASK_MISMATCH`, so the two sources can never disagree silently. A quote
-       over any other selection, smaller, larger or different, fails row 6.
-   - (0.15) **AK public area v1** (`tpm2::AkPublic`, CT-ID-60) [PROPOSED]. A marshalled `TPMT_PUBLIC` (TPM 2.0 Part
+       from the caller. `VerifyInputs.requested` is only for a challenge without one (format 1). Exactly one of the
+       two must be present, else `ID_EVIDENCE_TASK_MISMATCH`, so the two sources can never disagree silently. A quote
+       over any other selection, smaller, larger or different, fails row 6. (0.25) The comparison is core's (§3.8
+       "Attestation providers in the verifier" rule 4); the provider only decodes the selector.
+   - (0.15) **AK public area v1** (since 0.25 `nv_stx_attest_tpm::tpm2::AkPublic`; until 0.25 `tpm2::AkPublic` in
+     identity; CT-ID-60) [PROPOSED]. A marshalled `TPMT_PUBLIC` (TPM 2.0 Part
      2) with `type` `TPM_ALG_ECC` (`0x0023`); `nameAlg` `TPM_ALG_SHA256`; `objectAttributes` with `fixedTPM` (bit 1),
      `fixedParent` (4), `sensitiveDataOrigin` (5), `restricted` (16) and `sign` (18) set and `decrypt` (17) clear;
      `authPolicy` empty or 32 bytes; `symmetric` `TPM_ALG_NULL` (`0x0010`); `scheme` `TPM_ALG_ECDSA` with

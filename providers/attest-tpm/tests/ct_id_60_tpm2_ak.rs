@@ -1,11 +1,12 @@
 //! SEAM-13 CT-ID-60 (0.15, INV-ID-53), parser half: the AK public area v1 (§3.27.1 item 1) on specification vectors.
 //! The pipeline half (the quote's `qualifiedSigner` bound to the verifying AK, and the trust root) is in
-//! `ct_id_58_tpm2_quote.rs`, on the same world as CT-ID-58.
+//! `ct_id_58_tpm2_quote.rs`, on the same world as CT-ID-58. Moved from `crates/nv-stx-identity/tests/` to this provider
+//! in SEAM-13 0.25 (SEAM-16 INV-EXT-82); the vectors are byte-identical.
 //!
 //! Oracle: `tests/vectors/tpm2-ak-public-v1.txt`, written by the independent reference
 //! `tools/fixture-ref/tpm2_quote_ref.py` (`--print-ak`; `--check` reproduces it) from the TPM 2.0 Part 2
 //! `TPMT_PUBLIC` layout. Unit / golden-vector level: no real TPM's AK has been read yet (qualify in M0).
-#![cfg(feature = "verify-tpm")]
+#![cfg(feature = "verify")]
 #![allow(
     clippy::unwrap_used,
     clippy::expect_used,
@@ -13,8 +14,8 @@
     clippy::indexing_slicing
 )]
 
+use nv_stx_attest_tpm::tpm2::{AK_NAME_LEN, AkPublic, Tpm20QuoteV1Parser};
 use nv_stx_identity::attest::{EvidenceParser, ParseError};
-use nv_stx_identity::tpm2::{AK_NAME_LEN, AkPublic, Tpm20QuoteV1Parser};
 
 const VECTORS: &str = include_str!("vectors/tpm2-ak-public-v1.txt");
 

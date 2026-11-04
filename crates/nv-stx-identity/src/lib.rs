@@ -5,12 +5,12 @@
 #![forbid(unsafe_code)]
 
 /// Version of the seam document this crate implements (`PLANS/architecture/seams/SEAM-13-service-identity.md`).
-pub const SEAM_VERSION: &str = "0.23";
+pub const SEAM_VERSION: &str = "0.25";
 
+// SEAM-16 INV-EXT-82 (SEAM-13 0.25): no hardware attestation format is implemented here; the vendor parsers live in
+// the attestation providers `providers/attest-tpm` and `providers/attest-bf3`, reached through `attest::FormatProvider`.
 #[cfg(feature = "verifier")]
 pub mod attest;
-#[cfg(feature = "verify-bf3")]
-pub mod bf3;
 pub mod cert;
 pub mod claims;
 pub mod decision;
@@ -23,5 +23,3 @@ pub mod policy;
 #[cfg(test)]
 mod registry_check;
 pub mod tls;
-#[cfg(feature = "verify-tpm")]
-pub mod tpm2;

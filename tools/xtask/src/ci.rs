@@ -134,8 +134,9 @@ pub fn run(root: &Path, o: &Opts) -> Result<bool> {
     );
     step("test", run_status(&mut cargo(root, DEFAULT_TEST_ARGS, j))?);
     // CT-WS-47 (0.26): the tests of feature-gated code run too. The workspace test above unifies only the
-    // features some member enables, so a test behind a feature nobody enables (`nv-stx-identity`'s `verify-tpm`) never
-    // ran in ci; the same package list as the lint, from the same function, so the two cannot drift.
+    // features some member enables, so a test behind a feature nobody enables in a default build (`nv-stx-attest-tpm`'s
+    // `verify`, which only the verifier's `generic` set enables; until SEAM-13 0.25 `nv-stx-identity`'s `verify-tpm`)
+    // never ran in ci; the same package list as the lint, from the same function, so the two cannot drift.
     let test_args = feature_step_args(FeatureStep::Test, &feature_pkgs);
     let test_args: Vec<&str> = test_args.iter().map(String::as_str).collect();
     step(

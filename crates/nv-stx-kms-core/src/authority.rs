@@ -25,8 +25,9 @@ pub enum CustodyProfile {
     DedicatedHost,
     /// `kms-custody-external-hsm`.
     ExternalHsm,
-    /// `kms-custody-tpm-bootstrap`.
-    TpmBootstrap,
+    /// `kms-custody-tpm-bootstrap` (registered wire string, unchanged): the hardware-sealed bootstrap, implemented by a
+    /// SEAM-22 custody provider (CP-022) when `CustodyProvider` lands (SEAM-22 0.14 neutral Rust name).
+    HardwareSealedBootstrap,
     /// `kms-custody-colocated-dev`: the colocated development KMS (§3.22).
     ColocatedDev,
 }
@@ -38,8 +39,24 @@ impl CustodyProfile {
             CustodyProfile::DedicatedDpu => "kms-custody-dedicated-dpu",
             CustodyProfile::DedicatedHost => "kms-custody-dedicated-host",
             CustodyProfile::ExternalHsm => "kms-custody-external-hsm",
-            CustodyProfile::TpmBootstrap => "kms-custody-tpm-bootstrap",
+            // SEAM-22 §3.25.1 / SEAM-15 §3.19: the registered wire string is unchanged by the 0.14 neutral name
+            CustodyProfile::HardwareSealedBootstrap => "kms-custody-tpm-bootstrap",
             CustodyProfile::ColocatedDev => "kms-custody-colocated-dev",
+        }
+    }
+
+    /// The SEAM-13 evidence-format codes a member of this profile may be admitted with (SEAM-22 §3.25.1, 0.14: "a
+    /// current decision in a provider format the custody profile names"; SEAM-13 §3.8 format table). Empty for a
+    /// profile whose admission rule is not written (refused) or that takes any admitted format (`ColocatedDev`).
+    pub const fn evidence_codes(self) -> &'static [u64] {
+        match self {
+            // SEAM-13 table row 4 (`generic-host`)
+            CustodyProfile::DedicatedHost => &[4],
+            // SEAM-13 table row 1 (`bluefield`)
+            CustodyProfile::DedicatedDpu => &[1],
+            CustodyProfile::ExternalHsm
+            | CustodyProfile::HardwareSealedBootstrap
+            | CustodyProfile::ColocatedDev => &[],
         }
     }
 }
@@ -68,7 +85,8 @@ pub struct MemberEvidence {
     pub deployment: DeploymentProfile,
     /// The admitted evidence format.
     pub format: EvidenceFormat,
-    /// The root the evidence chained to (SEAM-13 §3.27.1 item 8); `Some` for `Tpm20QuoteV1`.
+    /// The root the evidence chained to (SEAM-13 §3.27.1 item 8); `Some` for a format whose SEAM-13 table row sets
+    /// `needs_trust_root` (code 4).
     pub trust_root: Option<TrustRoot>,
 }
 
@@ -103,7 +121,7 @@ pub enum MemberRefusal {
     EvidenceProfileMismatch,
     /// The profile needs another deployment profile or evidence format.
     EvidenceNotForProfile,
-    /// A TPM-evidenced member's decision names no trust root.
+    /// A dedicated-host member's decision names no trust root.
     TrustRootMissing,
     /// The hardening record has a failing row.
     HardeningFailing {
@@ -130,11 +148,11 @@ pub fn admit_member(
     }
     match profile {
         CustodyProfile::DedicatedHost => {
-            // SEAM-22 INV-KMS-42: a dedicated-host member needs a current Tpm20QuoteV1 decision (with its trust
-            // root, §3.25.1 item 1, T3), a passing generic hardening record and no other nv-stx role; it is a
-            // host separation, never a card one.
+            // SEAM-22 INV-KMS-42: a dedicated-host member needs a current decision in a provider format the custody
+            // profile names (SEAM-13 table code 4, with its trust root, §3.25.1 item 1, T3), a passing generic
+            // hardening record and no other nv-stx role; it is a host separation, never a card one.
             if ev.deployment != DeploymentProfile::GenericHost
-                || ev.format != EvidenceFormat::Tpm20QuoteV1
+                || !profile.evidence_codes().contains(&ev.format.code())
             {
                 return Err(MemberRefusal::EvidenceNotForProfile);
             }
@@ -152,7 +170,7 @@ pub fn admit_member(
             // SEAM-22 INV-KMS-38: a production card member needs a passing hardening record and a current verifier
             // admission of NVIDIA device evidence; only KMS runs on the card (§3.3 `kms_only_roles`).
             if ev.deployment != DeploymentProfile::Bluefield
-                || ev.format != EvidenceFormat::Bf3SpdmRedfishV1
+                || !profile.evidence_codes().contains(&ev.format.code())
             {
                 return Err(MemberRefusal::EvidenceNotForProfile);
             }
@@ -176,9 +194,9 @@ pub fn admit_member(
                 trust_root: ev.trust_root,
             })
         }
-        // External HSM custody and the U3 TPM bootstrap have their own admission rules (SEAM-22 §3.17, §3.14 and
-        // §3.25.1 item 4, after qualification); none is written yet, so they are refused rather than guessed.
-        CustodyProfile::ExternalHsm | CustodyProfile::TpmBootstrap => {
+        // External HSM custody and the U3 hardware-sealed bootstrap have their own admission rules (SEAM-22 §3.17,
+        // §3.14 and §3.25.1 item 4, after qualification); none is written yet, so they are refused rather than guessed.
+        CustodyProfile::ExternalHsm | CustodyProfile::HardwareSealedBootstrap => {
             Err(MemberRefusal::ProfileNotCovered)
         }
     }

@@ -17,17 +17,23 @@ use nv_stx_kms_proto::lease_types::{
 use nv_stx_types::id::KeyAuthorityId;
 use nv_stx_types::profile::ProfileRef;
 
+/// A SEAM-13 evidence format by its table code (SEAM-13 0.25: core names codes, never vendor formats).
+fn fmt(code: u64) -> EvidenceFormat {
+    EvidenceFormat::from_code(code).unwrap()
+}
+
 fn passing() -> HardeningVerdict {
     HardeningVerdict::Passing {
         record_digest: [0x11; 32],
     }
 }
 
-fn tpm_host(root: Option<TrustRoot>) -> MemberFacts {
+/// A generic host whose device decision is in format 4 (the SEAM-13 table's `generic-host` row).
+fn host_member(root: Option<TrustRoot>) -> MemberFacts {
     MemberFacts {
         evidence: MemberEvidence {
             deployment: DeploymentProfile::GenericHost,
-            format: EvidenceFormat::Tpm20QuoteV1,
+            format: fmt(4),
             trust_root: root,
         },
         other_nvstx_roles: false,
@@ -35,11 +41,12 @@ fn tpm_host(root: Option<TrustRoot>) -> MemberFacts {
     }
 }
 
-fn bf3_card() -> MemberFacts {
+/// A BlueField card whose device decision is in format 1 (the SEAM-13 table's `bluefield` provider row).
+fn card_member() -> MemberFacts {
     MemberFacts {
         evidence: MemberEvidence {
             deployment: DeploymentProfile::Bluefield,
-            format: EvidenceFormat::Bf3SpdmRedfishV1,
+            format: fmt(1),
             trust_root: None,
         },
         other_nvstx_roles: false,
@@ -69,13 +76,34 @@ fn with_evidence(
     f
 }
 
+/// INV-KMS-42 (SEAM-22 0.14): each dedicated profile names the SEAM-13 format codes it admits; the profiles with no
+/// written rule name none.
+#[test]
+fn ct_kms_44_profiles_name_their_evidence_codes() {
+    assert_eq!(CustodyProfile::DedicatedHost.evidence_codes(), &[4]);
+    assert_eq!(CustodyProfile::DedicatedDpu.evidence_codes(), &[1]);
+    for p in [
+        CustodyProfile::ExternalHsm,
+        CustodyProfile::HardwareSealedBootstrap,
+        CustodyProfile::ColocatedDev,
+    ] {
+        assert!(p.evidence_codes().is_empty(), "{p:?}");
+    }
+    // the registered wire string is unchanged by the neutral Rust name
+    assert_eq!(
+        CustodyProfile::HardwareSealedBootstrap.id(),
+        "kms-custody-tpm-bootstrap"
+    );
+}
+
 #[test]
 fn ct_kms_44_dedicated_host_preserve_and_deny() {
     use CustodyProfile::DedicatedHost as H;
-    // PRESERVE: a TPM-evidenced generic host, both roots, passing record, no other role → Host, root surfaced.
-    for root in [TrustRoot::TpmVendor, TrustRoot::Aws] {
+    // PRESERVE: a generic host with a format-4 decision, both roots, passing record, no other role → Host, root
+    // surfaced.
+    for root in [TrustRoot::HardwareVendor, TrustRoot::CloudProvider] {
         assert_eq!(
-            admit_member(H, &tpm_host(Some(root))),
+            admit_member(H, &host_member(Some(root))),
             Ok(MemberCustody {
                 profile: H,
                 separation: Separation::Host,
@@ -85,10 +113,10 @@ fn ct_kms_44_dedicated_host_preserve_and_deny() {
     }
     // DENY, one field each:
     assert_eq!(
-        admit_member(H, &tpm_host(None)),
+        admit_member(H, &host_member(None)),
         Err(MemberRefusal::TrustRootMissing)
     );
-    let mut f = tpm_host(Some(TrustRoot::TpmVendor));
+    let mut f = host_member(Some(TrustRoot::HardwareVendor));
     f.hardening = HardeningVerdict::Failing {
         item: "swap-off-or-encrypted".into(),
     };
@@ -100,16 +128,16 @@ fn ct_kms_44_dedicated_host_preserve_and_deny() {
     );
     f.hardening = HardeningVerdict::Absent;
     assert_eq!(admit_member(H, &f), Err(MemberRefusal::HardeningAbsent));
-    let mut f = tpm_host(Some(TrustRoot::TpmVendor));
+    let mut f = host_member(Some(TrustRoot::HardwareVendor));
     f.other_nvstx_roles = true;
     assert_eq!(admit_member(H, &f), Err(MemberRefusal::OtherRolePresent));
-    // BF3 evidence, DevelopmentNone, and a TPM quote on a BlueField class are not this profile's evidence.
+    // Format 1, DevelopmentNone, and format 4 on a BlueField class are not this profile's evidence.
     assert_eq!(
-        admit_member(H, &bf3_card()),
+        admit_member(H, &card_member()),
         Err(MemberRefusal::EvidenceNotForProfile)
     );
     let f = with_evidence(
-        tpm_host(Some(TrustRoot::TpmVendor)),
+        host_member(Some(TrustRoot::HardwareVendor)),
         DeploymentProfile::GenericHost,
         EvidenceFormat::DevelopmentNone,
     );
@@ -118,9 +146,9 @@ fn ct_kms_44_dedicated_host_preserve_and_deny() {
         Err(MemberRefusal::EvidenceNotForProfile)
     );
     let f = with_evidence(
-        tpm_host(Some(TrustRoot::TpmVendor)),
+        host_member(Some(TrustRoot::HardwareVendor)),
         DeploymentProfile::Bluefield,
-        EvidenceFormat::Tpm20QuoteV1,
+        fmt(4),
     );
     assert_eq!(
         admit_member(H, &f),
@@ -131,31 +159,27 @@ fn ct_kms_44_dedicated_host_preserve_and_deny() {
 #[test]
 fn ct_kms_44_dedicated_dpu_preserve_and_deny() {
     use CustodyProfile::DedicatedDpu as D;
-    // PRESERVE: BF3 evidence, passing card record, KMS only → Dpu.
+    // PRESERVE: format-1 evidence, passing card record, KMS only → Dpu.
     assert_eq!(
-        admit_member(D, &bf3_card()),
+        admit_member(D, &card_member()),
         Ok(MemberCustody {
             profile: D,
             separation: Separation::Dpu,
             trust_root: None,
         })
     );
-    // DENY: TPM evidence, BF4 (never admitted), DevelopmentNone, NVIDIA evidence on a generic class.
+    // DENY: format 4, format 2 (unowned, never admitted), DevelopmentNone, format 1 on a generic class.
     assert_eq!(
-        admit_member(D, &tpm_host(Some(TrustRoot::TpmVendor))),
+        admit_member(D, &host_member(Some(TrustRoot::HardwareVendor))),
         Err(MemberRefusal::EvidenceNotForProfile)
     );
-    let f = with_evidence(
-        bf3_card(),
-        DeploymentProfile::Bluefield,
-        EvidenceFormat::Bf4Pending,
-    );
+    let f = with_evidence(card_member(), DeploymentProfile::Bluefield, fmt(2));
     assert_eq!(
         admit_member(D, &f),
         Err(MemberRefusal::EvidenceNotForProfile)
     );
     let f = with_evidence(
-        bf3_card(),
+        card_member(),
         DeploymentProfile::Bluefield,
         EvidenceFormat::DevelopmentNone,
     );
@@ -163,19 +187,15 @@ fn ct_kms_44_dedicated_dpu_preserve_and_deny() {
         admit_member(D, &f),
         Err(MemberRefusal::EvidenceNotForProfile)
     );
-    let f = with_evidence(
-        bf3_card(),
-        DeploymentProfile::GenericHost,
-        EvidenceFormat::Bf3SpdmRedfishV1,
-    );
+    let f = with_evidence(card_member(), DeploymentProfile::GenericHost, fmt(1));
     assert_eq!(
         admit_member(D, &f),
         Err(MemberRefusal::EvidenceProfileMismatch)
     );
-    let mut f = bf3_card();
+    let mut f = card_member();
     f.hardening = HardeningVerdict::Absent;
     assert_eq!(admit_member(D, &f), Err(MemberRefusal::HardeningAbsent));
-    let mut f = bf3_card();
+    let mut f = card_member();
     f.other_nvstx_roles = true;
     assert_eq!(admit_member(D, &f), Err(MemberRefusal::OtherRolePresent));
 }
@@ -208,13 +228,16 @@ fn ct_kms_44_colocated_dev_follows_the_node_and_uncovered_profiles_refuse() {
         assert!(admit_member(p, &dev(DeploymentProfile::GenericHost)).is_err());
     }
     // DENY: profiles with no rule in this build fail closed, even on otherwise perfect facts.
-    for p in [CustodyProfile::ExternalHsm, CustodyProfile::TpmBootstrap] {
+    for p in [
+        CustodyProfile::ExternalHsm,
+        CustodyProfile::HardwareSealedBootstrap,
+    ] {
         assert_eq!(
-            admit_member(p, &tpm_host(Some(TrustRoot::TpmVendor))),
+            admit_member(p, &host_member(Some(TrustRoot::HardwareVendor))),
             Err(MemberRefusal::ProfileNotCovered)
         );
         assert_eq!(
-            admit_member(p, &bf3_card()),
+            admit_member(p, &card_member()),
             Err(MemberRefusal::ProfileNotCovered)
         );
     }
@@ -254,10 +277,10 @@ fn report(custody: &str, separation: Option<Separation>, development: bool) -> K
 fn ct_kms_44_report_matches_the_admission() {
     let host = admit_member(
         CustodyProfile::DedicatedHost,
-        &tpm_host(Some(TrustRoot::Aws)),
+        &host_member(Some(TrustRoot::CloudProvider)),
     )
     .unwrap();
-    let card = admit_member(CustodyProfile::DedicatedDpu, &bf3_card()).unwrap();
+    let card = admit_member(CustodyProfile::DedicatedDpu, &card_member()).unwrap();
     let dev_host = admit_member(
         CustodyProfile::ColocatedDev,
         &dev(DeploymentProfile::GenericHost),

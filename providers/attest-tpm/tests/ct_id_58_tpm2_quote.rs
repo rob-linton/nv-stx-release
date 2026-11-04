@@ -1,6 +1,8 @@
 //! SEAM-13 CT-ID-58 (0.13): the `Tpm20QuoteV1` parser (§3.27.1 item 1) and its mapping into the §3.8 pipeline,
 //! both halves, at **unit / golden-vector level**. These are specification vectors, not captured TPM or NitroTPM
 //! evidence: CT-ID-54 (qualified fixtures from a real TPM) stays open, and nothing here admits a hardware class.
+//! Moved from `crates/nv-stx-identity/tests/` to this provider in SEAM-13 0.25 (SEAM-16 INV-EXT-82); the vectors are
+//! byte-identical.
 //!
 //! Oracles:
 //! - `tests/vectors/tpm2-quote-v1.txt`, written by the independent reference `tools/fixture-ref/tpm2_quote_ref.py`
@@ -11,10 +13,14 @@
 //!   to the reference by `ct_id_58_builder_matches_the_reference_attest`: for the reference nonce it must reproduce
 //!   the reference `TPMS_ATTEST` and PCR list byte for byte.
 //!
+//! The pipeline runs through the provider as the verifier links it (0.25): `LinkedProviders` registers [`PROVIDER`]
+//! against SEAM-13's static table, the challenge's selector is built by its `selector_for`, the challenge travels as
+//! wire v2, and core `verify_evidence` decodes the selector back through `selector_task` and compares at row 6.
+//!
 //! CT-ID-60 (0.15, INV-ID-53) pipeline half lives here too, on the same world: the quote's `qualifiedSigner` must be
 //! the verifying AK's name, derived from the AK public area the chain step hands over, and the chain must name its
 //! trust root. The AK public area builder is pinned to `tests/vectors/tpm2-ak-public-v1.txt` (the reference's `v-ak`).
-#![cfg(feature = "verify-tpm")]
+#![cfg(feature = "verify")]
 #![allow(
     clippy::unwrap_used,
     clippy::expect_used,
@@ -29,21 +35,34 @@ use aws_lc_rs::signature::{
     UnparsedPublicKey,
 };
 
+use nv_stx_attest_tpm::selection::PcrSelection;
+use nv_stx_attest_tpm::tpm2::{TPM_ALG_SHA256, Tpm20QuoteV1Parser, requested_task};
+use nv_stx_attest_tpm::{FORMAT, PROVIDER};
 use nv_stx_identity::attest::{
     AdmissionRowError, ChainVerifier, DeviceAssociation, DeviceIdentity, DeviceKey, EvidenceParser,
-    FormatAdmission, ParseError, SigAlg, TrustDomainKind, VerifiedEvidence, VerifyError,
-    VerifyInputs, verify_evidence,
+    FormatAdmission, LinkedProviders, ParseError, SigAlg, TrustDomainKind, VerifiedEvidence,
+    VerifyError, VerifyInputs, verify_evidence,
 };
 use nv_stx_identity::evidence::bundle::forwarder_message;
+use nv_stx_identity::evidence::wire::{ChallengeWire, decode_challenge, encode_challenge};
 use nv_stx_identity::evidence::{
     ChallengePurpose, ChallengeRequest, ChallengeStore, ChallengeTtl, DeploymentProfile,
     EvidenceBundle, EvidenceFormat, EvidenceRequest, IdCode, IdentityTypes, MemChallengeStore,
-    PcrSelection, TrustRoot,
+    TrustRoot,
 };
 use nv_stx_identity::policy::{Measurement, ReferenceSet};
-use nv_stx_identity::tpm2::{TPM_ALG_SHA256, Tpm20QuoteV1Parser, requested_task};
 
 const VECTORS: &str = include_str!("vectors/tpm2-quote-v1.txt");
+
+/// Format 1 (a `bluefield` format of another provider), named by its code only.
+fn format_1() -> EvidenceFormat {
+    EvidenceFormat::from_code(1).unwrap()
+}
+
+/// Format 2 (the unowned `bluefield` code).
+fn format_2() -> EvidenceFormat {
+    EvidenceFormat::from_code(2).unwrap()
+}
 
 // ---------------------------------------------------------------------------------------------------------------
 // The vectors file
@@ -410,7 +429,7 @@ fn ct_id_60_ak_public_builder_matches_the_reference() {
 }
 
 // ---------------------------------------------------------------------------------------------------------------
-// Pipeline (§3.8 checks 1-9 through verify_evidence)
+// Pipeline (§3.8 checks 1-9 through verify_evidence, the provider linked as the verifier links it)
 // ---------------------------------------------------------------------------------------------------------------
 
 /// Test identity types: integers and strings stand in for the SEAM-02 types; a class named `generic-…` is a generic
@@ -475,6 +494,8 @@ struct World {
     other_ak: EcdsaKeyPair,
     mk: EcdsaKeyPair,
     admission: FormatAdmission<G>,
+    /// The TPM provider linked as nv-stx-verifier links it (registration checked against SEAM-13's table).
+    linked: LinkedProviders<'static>,
     store: MemChallengeStore<G>,
     refs: ReferenceSet,
     association: DeviceAssociation<G>,
@@ -509,7 +530,7 @@ struct Fault {
     chain_without_public: bool,
     /// The chain step names no trust root.
     chain_without_trust_root: bool,
-    /// The chain reached AWS (NitroTPM) rather than a TPM vendor.
+    /// The chain reached a cloud provider's root (NitroTPM) rather than a hardware vendor's.
     aws_root: bool,
 }
 
@@ -521,6 +542,12 @@ fn tpm_name(public: &[u8]) -> Vec<u8> {
     n
 }
 
+fn b16(n: u64) -> [u8; 16] {
+    let mut out = [0u8; 16];
+    out[8..].copy_from_slice(&n.to_be_bytes());
+    out
+}
+
 impl World {
     fn new() -> Self {
         let ak = EcdsaKeyPair::generate(&ECDSA_P256_SHA256_FIXED_SIGNING).unwrap();
@@ -528,12 +555,10 @@ impl World {
         // the forwarder signature is fixed `r || s` over the SEAM-13 §3.8 forwarder message (0.20)
         let mk = EcdsaKeyPair::generate(&ECDSA_P256_SHA256_FIXED_SIGNING).unwrap();
         let mut admission = FormatAdmission::new();
-        admission
-            .admit(GENERIC.into(), EvidenceFormat::Tpm20QuoteV1)
-            .unwrap();
-        admission
-            .admit(BF3.into(), EvidenceFormat::Bf3SpdmRedfishV1)
-            .unwrap();
+        admission.admit(GENERIC.into(), FORMAT).unwrap();
+        admission.admit(BF3.into(), format_1()).unwrap();
+        let mut linked = LinkedProviders::new();
+        linked.link(&PROVIDER).unwrap();
         let refs = ReferenceSet::new(
             reference_pcrs()
                 .into_iter()
@@ -557,6 +582,7 @@ impl World {
             other_ak,
             mk,
             admission,
+            linked,
             store: MemChallengeStore::new(64, ChallengeTtl::default()),
             refs,
             association,
@@ -568,11 +594,13 @@ impl World {
     fn run(&mut self, f: Fault) -> Result<VerifiedEvidence, VerifyError> {
         let id = self.next_id;
         self.next_id += 1;
-        // The verifier's choice (0.16): exactly the approved reference set's PCRs, as the issuing verifier derives it.
-        let pcrs = if f.request_other_selection {
-            PcrSelection::from_indices(&SELECTION[..2]).unwrap()
+        // The verifier's choice (0.16): exactly the approved reference set's PCRs, built by the provider's
+        // `selector_for` through the linked providers (0.25).
+        let request = if f.request_other_selection {
+            let other = PcrSelection::from_indices(&SELECTION[..2]).unwrap();
+            EvidenceRequest::for_format(FORMAT, Some(other.marshal().to_vec())).unwrap()
         } else {
-            PcrSelection::from_reference_set(&self.refs).unwrap()
+            self.linked.request_for(FORMAT, &self.refs).unwrap()
         };
         let challenge = self
             .store
@@ -581,15 +609,33 @@ impl World {
                     id,
                     node: NODE,
                     purpose: ChallengePurpose::Boot,
-                    format: EvidenceFormat::Tpm20QuoteV1,
-                    request: EvidenceRequest::Tpm2Quote { pcrs },
+                    format: FORMAT,
+                    request,
                     verifier: 1,
                     policy_generation: 1,
                 },
+                self.linked.registry(),
                 self.now,
             )
             .unwrap();
-        let mut nonce = challenge.nonce;
+        // The challenge reaches the collector as wire v2 (SEAM-13 §3.8, 0.25): encode, decode, and collect from the
+        // decoded copy (the nonce and the selector the collector quotes).
+        let wire = ChallengeWire {
+            challenge_id: b16(challenge.id),
+            nonce: challenge.nonce,
+            node_id: b16(u64::from(challenge.node)),
+            purpose: challenge.purpose,
+            format: challenge.format,
+            request: challenge.request.clone(),
+            issued_at_ms: challenge.issued_at_ms,
+            expires_at_ms: challenge.expires_at_ms,
+            verifier: b16(u64::from(challenge.verifier)),
+            policy_generation: challenge.policy_generation,
+            extensions: Vec::new(),
+        };
+        let collected = decode_challenge(&encode_challenge(&wire).unwrap()).unwrap();
+        assert_eq!(collected.request, challenge.request);
+        let mut nonce = collected.nonce;
         if f.nonce {
             nonce[0] ^= 1;
         }
@@ -626,7 +672,7 @@ impl World {
         let bundle = EvidenceBundle::<G> {
             id: 1000 + id,
             challenge: id,
-            format: EvidenceFormat::Tpm20QuoteV1,
+            format: FORMAT,
             format_version: 1,
             node: NODE,
             key_epoch: EPOCH,
@@ -650,19 +696,22 @@ impl World {
             trust_root: if f.chain_without_trust_root {
                 None
             } else if f.aws_root {
-                Some(TrustRoot::Aws)
+                Some(TrustRoot::CloudProvider)
             } else {
-                Some(TrustRoot::TpmVendor)
+                Some(TrustRoot::HardwareVendor)
             },
         };
+        // The parser comes from the linked provider, as the verifier dispatches it by format code.
+        let provider = self.linked.get(FORMAT).expect("the TPM provider is linked");
         let inputs = VerifyInputs {
             domain: TrustDomainKind::Production,
             admission: &self.admission,
+            providers: self.linked.registry(),
             hardware_class: &class,
             now_ms: self.now + 1,
             bundle: &bundle,
             bundle_digest: &digest_bytes,
-            parser: &Tpm20QuoteV1Parser,
+            parser: provider.parser(),
             chain: &chain,
             requested,
             references: &self.refs,
@@ -677,11 +726,13 @@ fn denied(r: Result<VerifiedEvidence, VerifyError>) -> (IdCode, u8) {
     (e.code, e.check)
 }
 
+/// PRESERVE (CT-EXT-90 PRESERVE half; SEAM-13 CT-ID-69): with the TPM provider linked, the honest quote verifies end
+/// to end through core `verify_evidence`, with its challenge carried as wire v2.
 #[test]
 fn ct_id_58_pipeline_preserve_admits_the_honest_quote() {
     let mut w = World::new();
     let v = w.run(Fault::default()).expect("the honest quote verifies");
-    assert_eq!(v.format, EvidenceFormat::Tpm20QuoteV1);
+    assert_eq!(v.format, FORMAT);
     assert_eq!(
         v.device_identity,
         Some(DeviceIdentity(b"host-ak-7".to_vec()))
@@ -691,7 +742,7 @@ fn ct_id_58_pipeline_preserve_admits_the_honest_quote() {
     let indices: Vec<u32> = v.measurements.iter().map(|m| m.index).collect();
     assert_eq!(indices, vec![0, 4, 7]);
     assert!(w.refs.matches(&v.measurements));
-    assert_eq!(v.trust_root, Some(TrustRoot::TpmVendor));
+    assert_eq!(v.trust_root, Some(TrustRoot::HardwareVendor));
 }
 
 /// CT-ID-60 (INV-ID-53), pipeline half: the quote's `qualifiedSigner` is the verifying AK's own name, derived from
@@ -702,7 +753,7 @@ fn ct_id_60_pipeline_signer_binding_and_trust_root() {
     // PRESERVE: the AK signs a quote naming itself; both roots are reported as they were reached.
     assert_eq!(
         w.run(Fault::default()).unwrap().trust_root,
-        Some(TrustRoot::TpmVendor)
+        Some(TrustRoot::HardwareVendor)
     );
     assert_eq!(
         w.run(Fault {
@@ -711,7 +762,7 @@ fn ct_id_60_pipeline_signer_binding_and_trust_root() {
         })
         .unwrap()
         .trust_root,
-        Some(TrustRoot::Aws)
+        Some(TrustRoot::CloudProvider)
     );
     // DENY: the quote names another AK, although the right AK signed it.
     assert_eq!(
@@ -750,10 +801,10 @@ fn ct_id_60_pipeline_signer_binding_and_trust_root() {
 }
 
 /// CT-ID-61 (0.16), pipeline part: check 6 compares the quoted selection with the selection the single-use challenge
-/// carries. DENY: a challenge asking for {0, 4} against a quote over {0, 4, 7}, with no caller value to fall back on;
-/// and a caller `requested` beside the challenge's request (here equal to the quote's own selection, so a check that
-/// read the caller's value would pass). PRESERVE: the challenge built from the approved reference set admits the
-/// honest quote, before and after.
+/// carries (0.25: decoded by the provider's `selector_task`, compared by core row 6). DENY: a challenge asking for
+/// {0, 4} against a quote over {0, 4, 7}, with no caller value to fall back on; and a caller `requested` beside the
+/// challenge's request (here equal to the quote's own selection, so a check that read the caller's value would pass).
+/// PRESERVE: the challenge built from the approved reference set admits the honest quote, before and after.
 #[test]
 fn ct_id_61_pipeline_check_6_reads_the_challenge() {
     let mut w = World::new();
@@ -864,31 +915,26 @@ fn ct_id_58_pipeline_deny_each_check() {
 }
 
 #[test]
-/// CT-ID-55 (INV-ID-52), the admission-table part, through the public API.
+/// CT-ID-55 (INV-ID-52), the admission-table part, through the public API (formats by code; the profiles come from
+/// SEAM-13's static table).
 fn ct_id_55_tpm_and_nvidia_never_cross() {
     let mut a = FormatAdmission::<G>::new();
-    // DENY: a BlueField class never admits a TPM quote, a generic host never admits NVIDIA evidence.
+    // DENY: a BlueField class never admits format 4, a generic host never admits formats 1 or 2.
     assert_eq!(
-        a.admit("bf3-other".into(), EvidenceFormat::Tpm20QuoteV1),
+        a.admit("bf3-other".into(), FORMAT),
         Err(AdmissionRowError::ProfileMismatch)
     );
     assert_eq!(
-        a.admit("generic-other".into(), EvidenceFormat::Bf3SpdmRedfishV1),
+        a.admit("generic-other".into(), format_1()),
         Err(AdmissionRowError::ProfileMismatch)
     );
     assert_eq!(
-        a.admit("generic-other".into(), EvidenceFormat::Bf4Pending),
+        a.admit("generic-other".into(), format_2()),
         Err(AdmissionRowError::ProfileMismatch)
     );
     // PRESERVE: the matching rows, and DevelopmentNone in either profile.
-    assert_eq!(
-        a.admit("generic-other".into(), EvidenceFormat::Tpm20QuoteV1),
-        Ok(())
-    );
-    assert_eq!(
-        a.admit("bf3-other".into(), EvidenceFormat::Bf3SpdmRedfishV1),
-        Ok(())
-    );
+    assert_eq!(a.admit("generic-other".into(), FORMAT), Ok(()));
+    assert_eq!(a.admit("bf3-other".into(), format_1()), Ok(()));
     assert_eq!(
         a.admit("generic-dev".into(), EvidenceFormat::DevelopmentNone),
         Ok(())
@@ -899,6 +945,6 @@ fn ct_id_55_tpm_and_nvidia_never_cross() {
     );
     assert_eq!(
         a.resolve(&"generic-other".to_owned(), TrustDomainKind::Production),
-        Ok(EvidenceFormat::Tpm20QuoteV1)
+        Ok(FORMAT)
     );
 }

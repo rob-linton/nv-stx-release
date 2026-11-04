@@ -1,0 +1,28 @@
+x-nv-stx-seam: SEAM-13
+x-nv-stx-seam-version: 0.25
+; The two lines above are the schema header that `cargo xtask check-schemas` reads; they are not CDDL rules.
+;
+; SEAM-13 §3.8 / SEAM-16 §3.19.6 item 3 (0.25): the bodies of `Collect`, method 1 of the attestation collector family
+; `nv-stx.attest.v1`, dispatched by nv-stx-agent to `nv-stx-provider@attest-<vendor>` over `nvpv/1` (SEAM-16 §3.19.5).
+; Both are SEAM-02 §3.16b `nvstx-dcbor-v1` maps. Created with the attestation move as schema only: no code consumes it
+; until the collector change, so it has no vectors beyond `cargo xtask check-schemas`.
+;
+; The agent copies the request from the verifier's challenge (challenge.v2.cddl): `format_code` from key 6, `nonce`
+; from key 3, and `selector` from key 7's selector, or EMPTY when key 7 is absent (a format whose table row takes no
+; selector). The collector is an untrusted requester (SEAM-16 INV-EXT-84): its answer is opaque evidence that only the
+; verifier worker parses (INV-ID-32).
+
+collect-request = {
+  1 => uint,                     ; format_code: the evidence-format code (the challenge's key 6)
+  2 => bstr .size (0..256),      ; selector: the challenge's key 7 selector; empty when key 7 is absent
+  3 => bstr .size 32,            ; nonce: the challenge's key 3
+}
+
+; Within the SEAM-13 §3.8 EvidenceBundle bounds and the session's max_body (SEAM-16 §3.19.5): the agent wraps these
+; bytes in the evidence bundle (evidence-bundle.v1.cddl) and never parses them.
+collect-answer = {
+  1 => bstr .size (0..262144),   ; vendor_evidence: the format's container, opaque to the agent
+  2 => [0*8 cert],               ; the vendor certificate chain, DER, leaf first
+}
+
+cert = bstr .size (1..8192)
