@@ -8,10 +8,12 @@
 //! One writer only: `open` holds an exclusive lock on `journal.lock`.
 //!
 //! SEAM-20 INV-ERR-13: the management host renders a refusal before the batch's first write (`ReadOnly`, `Budget`,
-//! `Locked`, `Invalid`) as `MGT_LOCAL_PERSIST_FAILED` (SEAM-17 §3.8, effect none) and [`PersistError::Io`] (a failed
-//! write or sync; the batch may be durable) as `ERR_OUTCOME_UNKNOWN` with a `ReconcileRef::Operation` (SEAM-17 0.15
-//! §3.6, SEAM-19 0.28 §3.20; nv-stx ruling, 4 November 2026). A failed segment roll is also `Io`: it happens before the
-//! batch's write, so it is conservatively unknown, never a false "not applied". Not yet in scope:
+//! `Locked`, `Invalid`) as `MGT_LOCAL_PERSIST_FAILED` (SEAM-17 §3.8, effect none), and a [`PersistError::Io`] from
+//! [`Store::append_batch`] (a failed write or sync; the batch may be durable) as `ERR_OUTCOME_UNKNOWN` with a
+//! `ReconcileRef::Operation` (SEAM-17 0.15 §3.6, SEAM-19 0.28 §3.20; nv-stx ruling, 4 November 2026). A failed segment
+//! roll inside `append_batch` is also `Io`: it happens before the batch's write, so it is conservatively unknown, never
+//! a false "not applied". An `Io` from [`Store::open`] is a failed open, before any batch exists: that is
+//! `MGT_LOCAL_PERSIST_FAILED`, never unknown. Not yet in scope:
 //! snapshots and compaction, `audit-` segments and the audit reserve, group commit.
 
 use std::fs::{self, File, OpenOptions, TryLockError};

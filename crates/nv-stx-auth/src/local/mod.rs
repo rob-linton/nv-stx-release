@@ -34,7 +34,9 @@ pub use limiter::{
     AccountKey, Attempt, AttemptLimiter, KeyClass, LoginChannel, MECHANISM_LOCAL, Subject,
     ThrottleEvent, Throttled,
 };
-pub use password::{PasswordPolicy, PhcString, PolicyError, Verified};
+pub use password::{
+    PasswordPolicy, PhcString, PolicyError, Verified, argon2_computations_on_this_thread,
+};
 
 /// Concurrent hash computations per host (SEAM-14 §3.4).
 pub const HASH_PERMITS: usize = 2;
@@ -219,7 +221,8 @@ pub struct LocalVerified {
     pub must_change: bool,
 }
 
-/// Hash-computation counters, for telemetry and tests.
+/// Hash-computation counters, for telemetry and tests. `computed` is what the authenticator reports; the independent
+/// count taken where Argon2id actually runs is [`argon2_computations_on_this_thread`].
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
 pub struct HashStats {
     /// Argon2id computations started, real or dummy.

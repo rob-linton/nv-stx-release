@@ -12,6 +12,7 @@ use nv_stx_auth::AuthError;
 use nv_stx_auth::local::{
     CredentialState, LocalAccountAuthenticator, LocalCredentialRecord, LocalCredentialStore,
     LoginName, PasswordPolicy, PhcString, PolicyError, Recorded, SecretBytes, StoreError, Verified,
+    argon2_computations_on_this_thread,
 };
 use nv_stx_types::generation::CredentialGeneration;
 use nv_stx_types::id::{ClusterId, CredentialId, PrincipalId, RealmId};
@@ -51,6 +52,69 @@ fn id16(n: u8) -> [u8; 16] {
 /// The floor policy: the cheapest policy the contract allows, so the tests stay fast without going below it.
 fn floor() -> PasswordPolicy {
     PasswordPolicy::new(19_456, 2, 1).unwrap()
+}
+
+/// Both computation counts: the authenticator's own `HashStats::computed`, and the count taken on this thread where
+/// Argon2id actually runs (`PasswordPolicy::hash` and `verify`). The second is the independent oracle: an uncounted
+/// computation added to the login path shows in it even when `HashStats` misses it (nv-stx7's review MED-2 of #613).
+fn counts<S: LocalCredentialStore>(auth: &LocalAccountAuthenticator<S>) -> (u64, u64) {
+    (
+        auth.hash_stats().computed,
+        argon2_computations_on_this_thread(),
+    )
+}
+
+/// The two counts' increase since `before` (from [`counts`]), as (`HashStats`, computation site).
+fn spent<S: LocalCredentialStore>(
+    auth: &LocalAccountAuthenticator<S>,
+    before: (u64, u64),
+) -> (u64, u64) {
+    let now = counts(auth);
+    (now.0 - before.0, now.1 - before.1)
+}
+
+/// The computation-site counter counts what it claims: one per `hash`, one per computed `verify` (match or mismatch),
+/// none for a `Malformed` verifier (never computed), and only the calling thread's work.
+#[test]
+fn ct_auz_04_the_computation_counter_counts_at_the_computation_site() {
+    let pol = floor();
+    let pw = SecretBytes::new_password(b"correct horse battery staple").unwrap();
+    let at = argon2_computations_on_this_thread;
+    let before = at();
+    let phc = pol.hash(&pw).unwrap();
+    assert_eq!(at() - before, 1, "hash");
+    let before = at();
+    assert_eq!(
+        pol.verify(&phc, &pw),
+        Verified::Match {
+            needs_rehash: false
+        }
+    );
+    assert_eq!(at() - before, 1, "verify, match");
+    let before = at();
+    assert_eq!(
+        pol.verify(&phc, &SecretBytes::submitted(b"wrong")),
+        Verified::Mismatch
+    );
+    assert_eq!(at() - before, 1, "verify, mismatch");
+    // DENY: a refused verifier is never computed, so it is never counted
+    let before = at();
+    let refused = phc.as_str().replacen("$argon2id$", "$argon2i$", 1);
+    assert_eq!(
+        pol.verify(&PhcString::from_stored(refused), &pw),
+        Verified::Malformed
+    );
+    assert_eq!(at() - before, 0, "verify, malformed");
+    // another thread's computation is counted on that thread, never on this one
+    let before = at();
+    let other = std::thread::spawn(move || {
+        let start = argon2_computations_on_this_thread();
+        let _ = floor().hash(&SecretBytes::submitted(b"elsewhere")).unwrap();
+        argon2_computations_on_this_thread() - start
+    })
+    .join()
+    .unwrap();
+    assert_eq!((other, at() - before), (1, 0));
 }
 
 #[test]
@@ -278,22 +342,44 @@ fn ct_auz_04_stored_costs_outside_floor_and_ceiling_never_authenticate() {
         );
     }
     assert!(genuine.as_str().contains("$m=19456,t=2,p=1$"));
+    // DENY (nv-stx7's MED-1 of #613: exactly m, t and p, in that order): the same genuine floor verifier of the right
+    // password with a parameter missing, all of them missing, one repeated or the list reordered is Malformed and is
+    // never computed. argon2 0.6.0 would fill a missing one with its default (19456/2/1, the floor) and match.
+    for (what, list) in mtp_variants() {
+        let tampered = genuine.as_str().replacen("$m=19456,t=2,p=1$", list, 1);
+        assert_ne!(tampered, genuine.as_str(), "{what}: the list was changed");
+        let before = argon2_computations_on_this_thread();
+        assert_eq!(
+            floor().verify(&PhcString::from_stored(tampered), &pw),
+            Verified::Malformed,
+            "{what}"
+        );
+        assert_eq!(
+            argon2_computations_on_this_thread() - before,
+            0,
+            "{what}: never computed"
+        );
+    }
+    // PRESERVE: the genuine m, t, p form matches, after one computation
+    let before = argon2_computations_on_this_thread();
     assert_eq!(
         floor().verify(&genuine, &pw),
         Verified::Match {
             needs_rehash: false
         }
     );
+    assert_eq!(argon2_computations_on_this_thread() - before, 1);
 
     let (auth, realm, pw) = fixture();
     let name = |s: &str| LoginName::new(s).unwrap();
-    // DENY (F1 + A1): frank's sub-floor record with the right password fails after exactly one computation
-    let before = auth.hash_stats().computed;
+    // DENY (F1 + A1): frank's sub-floor record with the right password fails after exactly one computation, by both
+    // counts (the authenticator's and the computation site's)
+    let before = counts(&auth);
     assert_eq!(
         auth.verify(realm, &name("frank"), &pw),
         Err(AuthError::LoginFailed)
     );
-    assert_eq!(auth.hash_stats().computed - before, 1);
+    assert_eq!(spent(&auth, before), (1, 1));
     assert!(
         auth.store().verified.lock().unwrap().is_empty(),
         "nothing recorded for frank"
@@ -330,6 +416,19 @@ fn ct_auz_04_stored_costs_outside_floor_and_ceiling_never_authenticate() {
     // PRESERVE: the store back, alice verifies again
     auth.store().fail_record.store(false, Ordering::Relaxed);
     assert!(auth.verify(realm, &name("alice"), &pw).is_ok());
+}
+
+/// Parameter lists that are not exactly `m`, `t`, `p` (SEAM-14 §3.4 step 2), each replacing the `$m=19456,t=2,p=1$`
+/// field of a genuine floor verifier: (login-safe label, replacement). Every one of them names only floor values, so
+/// argon2's own parsing would accept it and match.
+fn mtp_variants() -> [(&'static str, &'static str); 5] {
+    [
+        ("only-m", "$m=19456$"),
+        ("no-params", "$"),
+        ("m-t-only", "$m=19456,t=2$"),
+        ("m-repeated", "$m=19456,t=2,p=1,m=19456$"),
+        ("reordered", "$t=2,m=19456,p=1$"),
+    ]
 }
 
 /// An in-memory store: a list of login → record, and a log of `record_verified` calls.
@@ -472,15 +571,14 @@ fn ct_auz_04_every_failure_is_login_failed_after_one_computation() {
     let (auth, realm, pw) = fixture();
     let wrong = SecretBytes::submitted(b"not the password at all");
     let name = |s: &str| LoginName::new(s).unwrap();
-    let mut computed = auth.hash_stats().computed;
+    let mut computed = counts(&auth);
     let mut once = |auth: &LocalAccountAuthenticator<MemStore>, what: &str| {
-        let now = auth.hash_stats().computed;
         assert_eq!(
-            now - computed,
-            1,
-            "{what}: exactly one Argon2id computation"
+            spent(auth, computed),
+            (1, 1),
+            "{what}: exactly one Argon2id computation, by HashStats and at the computation site"
         );
-        computed = now;
+        computed = counts(auth);
     };
     // PRESERVE: alice with the right password is verified, and the store records it without a rehash
     let ok = auth.verify(realm, &name("alice"), &pw).unwrap();
@@ -607,8 +705,10 @@ fn ct_auz_04_a_reset_during_the_hash_refuses_the_login() {
 }
 
 /// SEAM-14 0.15 §3.4 step 2 (nv-stx7's #607 owed clause, at login level): a stored verifier with a 15- or 17-byte
-/// salt, or with a `keyid` or `data` parameter, is never computed. The login answers `AUZ_LOGIN_FAILED` after exactly
-/// the one dummy computation a wrong password costs, and records nothing. A well-formed m/t/p verifier still logs in.
+/// salt, with a `keyid` or `data` parameter, or with a parameter list that is not exactly `m`, `t`, `p` (one missing,
+/// none, one repeated, reordered; nv-stx7's MED-1 of #613), is never computed. The login answers `AUZ_LOGIN_FAILED`
+/// after exactly the one dummy computation a wrong password costs, by both counts, and records nothing. The
+/// well-formed m/t/p verifier of the same password still logs in.
 #[test]
 fn ct_auz_04_a_malformed_stored_verifier_costs_one_dummy_computation() {
     let pw = SecretBytes::new_password(b"correct horse battery staple").unwrap();
@@ -633,13 +733,19 @@ fn ct_auz_04_a_malformed_stored_verifier_costs_one_dummy_computation() {
                 .replacen("p=1$", &format!("p=1,{extra}$"), 1),
         )
     };
-    let cases = [
+    let mut cases = vec![
         ("salt15", with_salt(&[7u8; 15])),
         ("salt17", with_salt(&[7u8; 17])),
         ("keyid", with_param("keyid=AAAAAA")),
         ("data", with_param("data=AAAAAA")),
-        ("good", genuine.clone()),
     ];
+    for (login, list) in mtp_variants() {
+        let tampered = genuine.as_str().replacen("$m=19456,t=2,p=1$", list, 1);
+        assert_ne!(tampered, genuine.as_str(), "{login}");
+        cases.push((login, PhcString::from_stored(tampered)));
+    }
+    let malformed: Vec<&str> = cases.iter().map(|(login, _)| *login).collect();
+    cases.push(("good", genuine.clone()));
     let records = cases
         .iter()
         .enumerate()
@@ -663,17 +769,18 @@ fn ct_auz_04_a_malformed_stored_verifier_costs_one_dummy_computation() {
     };
     let auth = LocalAccountAuthenticator::new(store, floor()).unwrap();
     let cost = |login: &str| {
-        let before = auth.hash_stats().computed;
+        let before = counts(&auth);
         let r = auth.verify(realm, &LoginName::new(login).unwrap(), &pw);
-        (r.is_ok(), auth.hash_stats().computed - before)
+        (r.is_ok(), spent(&auth, before))
     };
-    // DENY: each malformed form fails after exactly one (dummy) computation, and nothing is recorded
-    for login in ["salt15", "salt17", "keyid", "data"] {
-        assert_eq!(cost(login), (false, 1), "{login}");
+    // DENY: each malformed form fails after exactly one (dummy) computation, by both counts, and nothing is recorded
+    assert_eq!(malformed.len(), 9, "{malformed:?}");
+    for login in malformed {
+        assert_eq!(cost(login), (false, (1, 1)), "{login}");
     }
     assert!(auth.store().verified.lock().unwrap().is_empty());
     // PRESERVE: the well-formed m/t/p verifier at the policy logs in after one computation and is recorded
-    assert_eq!(cost("good"), (true, 1));
+    assert_eq!(cost("good"), (true, (1, 1)));
     assert_eq!(auth.store().verified.lock().unwrap().len(), 1);
 }
 
@@ -686,27 +793,29 @@ fn ct_auz_04_a_refused_match_costs_what_a_wrong_password_costs() {
     let (auth, realm, pw) = fixture();
     let name = |s: &str| LoginName::new(s).unwrap();
     let wrong = SecretBytes::submitted(b"not the password at all");
+    // (the result, and the computations by HashStats and at the computation site, which must agree)
     let cost = |secret: &SecretBytes| {
-        let before = auth.hash_stats().computed;
+        let before = counts(&auth);
         let r = auth.verify(realm, &name("erin"), secret);
-        (
-            r.map(|v| v.credential_id),
-            auth.hash_stats().computed - before,
-        )
+        (r.map(|v| v.credential_id), spent(&auth, before))
     };
     // the baseline: a wrong password for erin (whose verifier needs a rehash) is one computation
-    assert_eq!(cost(&wrong), (Err(AuthError::LoginFailed), 1));
+    assert_eq!(cost(&wrong), (Err(AuthError::LoginFailed), (1, 1)));
     // DENY: the right password, a Stale credential at the check: the same answer after the same work
     auth.store()
         .reset_during_hash
         .store(true, Ordering::Relaxed);
-    assert_eq!(cost(&pw), (Err(AuthError::LoginFailed), 1), "stale");
+    assert_eq!(cost(&pw), (Err(AuthError::LoginFailed), (1, 1)), "stale");
     auth.store()
         .reset_during_hash
         .store(false, Ordering::Relaxed);
     // DENY: the right password, a failing store at the check: the same answer after the same work
     auth.store().fail_record.store(true, Ordering::Relaxed);
-    assert_eq!(cost(&pw), (Err(AuthError::LoginFailed), 1), "store failure");
+    assert_eq!(
+        cost(&pw),
+        (Err(AuthError::LoginFailed), (1, 1)),
+        "store failure"
+    );
     auth.store().fail_record.store(false, Ordering::Relaxed);
     // DENY: the same with an unknown outcome at the check (OutcomeUnknown is never shown after a match)
     auth.store()
@@ -714,7 +823,7 @@ fn ct_auz_04_a_refused_match_costs_what_a_wrong_password_costs() {
         .store(true, Ordering::Relaxed);
     assert_eq!(
         cost(&pw),
-        (Err(AuthError::LoginFailed), 1),
+        (Err(AuthError::LoginFailed), (1, 1)),
         "unknown outcome at the check"
     );
     auth.store()
@@ -728,7 +837,7 @@ fn ct_auz_04_a_refused_match_costs_what_a_wrong_password_costs() {
         .store(true, Ordering::Relaxed);
     assert_eq!(
         cost(&pw),
-        (Err(AuthError::LoginFailed), 2),
+        (Err(AuthError::LoginFailed), (2, 2)),
         "reset after check"
     );
     auth.store()
@@ -739,7 +848,7 @@ fn ct_auz_04_a_refused_match_costs_what_a_wrong_password_costs() {
         .fail_rehash_write
         .store(true, Ordering::Relaxed);
     let (r, n) = cost(&pw);
-    assert_eq!(n, 2, "check, then the rehash");
+    assert_eq!(n, (2, 2), "check, then the rehash");
     let got = r.expect("the login stands when only the rehash write fails");
     auth.store()
         .fail_rehash_write
@@ -748,13 +857,13 @@ fn ct_auz_04_a_refused_match_costs_what_a_wrong_password_costs() {
     auth.store()
         .rehash_write_unavailable
         .store(true, Ordering::Relaxed);
-    assert_eq!(cost(&pw), (Ok(got), 2), "rehash write Unavailable");
+    assert_eq!(cost(&pw), (Ok(got), (2, 2)), "rehash write Unavailable");
     auth.store()
         .rehash_write_unavailable
         .store(false, Ordering::Relaxed);
     // PRESERVE: the current credential verifies with the check and the rehash recorded
     let (r2, n2) = cost(&pw);
-    assert_eq!((r2, n2), (Ok(got), 2));
+    assert_eq!((r2, n2), (Ok(got), (2, 2)));
     let log = auth.store().verified.lock().unwrap().clone();
     assert!(
         log.iter().all(|e| e.0 == got),
