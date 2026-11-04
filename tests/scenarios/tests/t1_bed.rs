@@ -1040,14 +1040,18 @@ class T:\n\
 \x20       a = [str(x) for x in argv]; j = ' '.join(a)\n\
 \x20       if 'objcheck.py' in j:\n\
 \x20           self.ops.append('objcheck ' + ' '.join(a[a.index('--arm'):a.index('--arm') + 2] + a[a.index('--pid'):a.index('--pid') + 2]))\n\
-\x20           return 1, json.dumps({{'verdict': 'red', 'reason': 'stub put'}}), ''\n\
+\x20           v = 'green' if CASE == 'onerole' else 'red'\n\
+\x20           return (0 if v == 'green' else 1), json.dumps({{'verdict': v, 'reason': None if v == 'green' else 'stub put'}}), ''\n\
 \x20       if a[0] == '/opt/nvstx-launcher.sh' and a[1] == 'pid':\n\
-\x20           return 0, PIDS[a[a.index('--role') + 1]], ''\n\
+\x20           p = PIDS[a[a.index('--role') + 1]]\n\
+\x20           return 0, (p.pop(0) if isinstance(p, list) else p), ''\n\
 \x20       oc = [os.path.basename(x) for x in a if x.startswith(os.path.join(d, 'rem', 'objcheck'))]\n\
 \x20       if a[:2] == ['chmod', '600'] and oc: self.ops.append('chmod creds')\n\
 \x20       if a[:1] == ['rm'] and oc: self.ops.append('rm ' + ' '.join(oc))\n\
 \x20       return 0, '', ''\n\
-\x20   def put(self, h, src, dst): self.ops.append('put ' + os.path.basename(dst))\n\
+\x20   def put(self, h, src, dst):\n\
+\x20       if CASE == 'putfails': raise OSError('scp: lost connection')\n\
+\x20       self.ops.append('put ' + os.path.basename(dst))\n\
 \x20   def get(self, *a): pass\n\
 creds = {{}}\n\
 for mode in (0o600, 0o644):\n\
@@ -1058,9 +1062,13 @@ cfg = {{'hosts': {{'storage': {{'alias': 'l'}}, 'client': {{'alias': 'l'}}}}, 'o
 'remote_dir': os.path.join(d, 'rem'), 'bindir': d, 'profile': 'rehearsal', 'arms': ['nvstx'], 'drives': ['/x/d1'], \
 'nvstx_launcher': '/opt/nvstx-launcher.sh'}}\n\
 out = {{}}\n\
-for case, extra in (('absent', {{}}), ('loose', {{'nvstx_s3_creds': creds[0o644]}}), ('private', {{'nvstx_s3_creds': creds[0o600]}}), ('nopid', {{'nvstx_s3_creds': creds[0o600]}})):\n\
+for case, extra in (('absent', {{}}), ('loose', {{'nvstx_s3_creds': creds[0o644]}}), ('private', {{'nvstx_s3_creds': creds[0o600]}}), ('nopid', {{'nvstx_s3_creds': creds[0o600]}}), \
+('putfails', {{'nvstx_s3_creds': creds[0o600]}}), ('onerole', {{'nvstx_s3_creds': creds[0o600]}})):\n\
+\x20   CASE = case\n\
 \x20   PIDS = {{'storage': '111\\n', 'lb': '' if case == 'nopid' else '222\\n'}}\n\
+\x20   if case == 'onerole': PIDS = {{'storage': ['111\\n', '333\\n'], 'lb': ['222\\n', '222\\n']}}  # only storage restarted\n\
 \x20   t = T(); s = t1_bed.Session('rehearsal', dict(cfg, **extra), transport=t); r = t1_bed_run.Run(s)\n\
+\x20   r.arm_start = lambda arm: (True, None); r.arm_health = lambda arm: True  # the restart itself reports success\n\
 \x20   ok, why = r.object_check('nvstx')\n\
 \x20   out[case] = {{'ok': ok, 'why': why, 'ops': t.ops, 'pf': s.product_failure, 'verdict': s.session['object_check']['nvstx']['verdict']}}\n\
 print(json.dumps(out))"
@@ -1076,16 +1084,36 @@ print(json.dumps(out))"
             "no seeded nv-stx S3 credential (nvstx_s3_creds, a 0600 file; D-3)",
         ),
         ("nopid", "the nvstx arm's PIDs are not known"),
+        // nv-stx3's review of #581: a copy that raises is NO DATA with a verdict, never an exception out of the session
+        (
+            "putfails",
+            "the check's credential could not be copied (OSError)",
+        ),
+        // every role must restart: storage's new PID alone, the lb's unchanged, is NO DATA and no get runs
+        ("onerole", "the arm did not restart: PIDs"),
     ] {
         let c = &r[case];
         assert_eq!(c["ok"], false, "{case}: {r}");
         assert_eq!(c["verdict"], "nodata", "{case}: {r}");
         assert!(c["why"].as_str().unwrap().contains(want), "{case}: {r}");
         let ops = c["ops"].to_string();
-        assert!(
-            !ops.contains("put objcheck-nvstx.creds") && !ops.contains("objcheck --arm"),
-            "{case}: a credential was put or objcheck ran: {r}"
-        );
+        if case == "onerole" {
+            assert!(
+                ops.contains("objcheck --arm nvstx"),
+                "{case}: the put ran: {r}"
+            );
+        } else {
+            assert!(
+                !ops.contains("put objcheck-nvstx.creds") && !ops.contains("objcheck --arm"),
+                "{case}: a credential was put or objcheck ran: {r}"
+            );
+        }
+        if case == "putfails" {
+            assert!(
+                ops.contains(" objcheck-nvstx.creds\""),
+                "{case}: finish() cleaned up: {r}"
+            );
+        }
         assert_eq!(c["pf"], false, "{case}: {r}");
     }
     let p = &r["private"];
