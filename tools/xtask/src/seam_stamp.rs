@@ -2762,7 +2762,7 @@ mod tests {
         for (p, _) in VERSION_LITERAL_ALLOW {
             assert!(
                 f.warnings.iter().any(|w| w.contains(p)),
-                "unused allow-list entry {p}: {f:?}"
+                "unused allow-list entry {p}: either its owner's follow-up removed the literal (drop the entry) or a stamp moved the seam past it before the decoupling landed (the literal is now stale; the train's stamp step must stay off until it lands): {f:?}"
             );
         }
     }
@@ -3229,6 +3229,49 @@ mod tests {
         assert!(
             crate::evidence::manifest_required_given(&changed, pure),
             "DENY: a non-derived line"
+        );
+    }
+
+    /// CT-WS-64 (A4, the I/O half `ci` calls): against a real base revision, a stamp-only working tree is a pure stamp;
+    /// one more non-derived line, or a fragment file, is not. `--derived-edits` lists the stamp's edits (exit 1).
+    #[test]
+    fn ct_ws_64_pure_stamp_against_git_base() {
+        let s = synth("ct-ws-64-a4-git");
+        s.w(
+            &fragment_path("SEAM-07", "0.11", "01-next"),
+            &format!("{}\n", row("0.11", "Next")),
+        );
+        assert!(sh(&s.0, &["init", "-q", "-b", "main"]).status.success());
+        assert!(sh(&s.0, &["add", "-A"]).status.success());
+        assert!(sh(&s.0, &["commit", "-q", "-m", "base"]).status.success());
+        let p = apply_plan(&s);
+        let changed: Vec<String> = p.changes.keys().cloned().collect();
+        assert!(pure_stamp_change(&s.0, "HEAD", &changed), "PRESERVE");
+        let a = |v: &[&str]| v.iter().map(|x| (*x).to_owned()).collect::<Vec<_>>();
+        assert!(
+            !run_stamp(&s.0, &a(&["--derived-edits", "HEAD"])).unwrap(),
+            "the stamp's own edits are derived edits (the train exempts only its stamp PR)"
+        );
+        let k = "crates/nv-stx-s3/src/lib.rs";
+        s.w(k, &format!("{}// more\n", s.r(k)));
+        assert!(
+            !pure_stamp_change(&s.0, "HEAD", &changed),
+            "DENY: one more line"
+        );
+        s.w(k, &p.changes[k]);
+        let mut with_frag = changed.clone();
+        with_frag.push(fragment_path("SEAM-07", "0.12", "01-x"));
+        s.w(
+            &with_frag[with_frag.len() - 1],
+            &format!("{}\n", row("0.12", "x")),
+        );
+        assert!(
+            !pure_stamp_change(&s.0, "HEAD", &with_frag),
+            "DENY: a new file"
+        );
+        assert!(
+            run_stamp(&s.0, &a(&["--derived-edits", "no-such-rev"])).is_err(),
+            "an unknown revision is an error, never a pass"
         );
     }
 
