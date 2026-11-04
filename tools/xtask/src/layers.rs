@@ -7523,77 +7523,175 @@ mod tests {
     fn ct_ws_66_renamed_reexports_leave_no_exempt_place() {
         const T: &str = "nv-stx-transport";
         const K: &str = "nv-stx-kernel";
-        let deny: &[(&str, &str, &str)] = &[
-            (T, "src/lib.rs", "pub use mint::mint as forge;"),
+        // (package, file, source, a substring naming the rule that must fire): each case gives exactly one finding,
+        // and it is that rule's (#664 owner review L1), so no case passes on the wrong rule.
+        const UNDER: &str = "from under the module mint";
+        const INSIDE: &str = "from inside the module mint";
+        const PATH: &str = "uses #[path]";
+        const INCLUDE: &str = "uses include!";
+        const META: &str = "through a macro metavariable";
+        const LEAF: &str = "under the name mint by a path other than";
+        const GLOB: &str = "re-exports the glob";
+        const STD: &str = "the name of a standard macro";
+        let deny: &[(&str, &str, &str, &str)] = &[
+            (
+                T,
+                "src/lib.rs",
+                "pub use mint::mint as forge;",
+                "re-exports `mint::mint` as `forge`",
+            ),
             (
                 T,
                 "src/lib.rs",
                 "pub use crate::verify::{seal_record as check, Other};",
+                "re-exports `crate::verify::seal_record` as `check`",
             ),
-            (T, "src/buffer.rs", "pub use self::mint as m;"),
+            (
+                T,
+                "src/buffer.rs",
+                "pub use self::mint as m;",
+                "re-exports `self::mint` as `m`",
+            ),
             (
                 K,
                 "src/resources/buffers/mod.rs",
                 "pub(crate) use nv_stx_transport::mint::mint as forge;",
+                "re-exports `nv_stx_transport::mint::mint` as `forge`",
             ),
             (
                 K,
                 "src/resources/buffers/lease.rs",
                 "pub use nv_stx_transport::verify::seal_record as s;",
+                "re-exports `nv_stx_transport::verify::seal_record` as `s`",
             ),
             (
                 K,
                 "src/resources/buffers/mod.rs",
                 "pub(super) use nv_stx_transport::TypedBuf; pub use x::set_written as w;",
+                "re-exports `x::set_written` as `w`",
             ),
             (
                 K,
                 "src/resources/buffers/mod.rs",
                 "pub(in crate::resources) use nv_stx_transport::buffer::{TypedBuf, r#set_written as w};",
+                "re-exports `nv_stx_transport::buffer::set_written` as `w`",
             ),
             (
                 K,
                 "src/resources/buffers/mod.rs",
                 "pub(crate) use nv_stx_transport::mint::mint;",
+                UNDER,
             ),
             (
                 K,
                 "src/resources/buffers/mod.rs",
                 "pub use nv_stx_transport::mint::*;",
+                "a glob through the module mint",
             ),
             (
                 K,
                 "src/resources/buffers/mod.rs",
                 "pub(crate) use nv_stx_transport::mint::{mint};",
+                UNDER,
             ),
             // nothing under the module mint leaves, the error type included (a deliberate over-refusal)
             (
                 K,
                 "src/resources/buffers/mod.rs",
                 "pub use nv_stx_transport::mint::MintError;",
+                UNDER,
             ),
-            (T, "src/lib.rs", "pub use mint::mint;"),
-            (T, "src/lib.rs", "pub use self::mint::{self as m};"),
+            (T, "src/lib.rs", "pub use mint::mint;", UNDER),
+            (
+                T,
+                "src/lib.rs",
+                "pub use self::mint::{self as m};",
+                "re-exports `self::mint` as `m`",
+            ),
             // #ws66 gate HIGH: the fn reached from inside the module mint, then a child module re-exported
-            (T, "src/mint.rs", "mod alias {\n    pub use super::mint;\n}"),
-            (T, "src/mint.rs", "mod alias { pub use super::*; }"),
+            (
+                T,
+                "src/mint.rs",
+                "mod alias {\n    pub use super::mint;\n}",
+                INSIDE,
+            ),
+            (T, "src/mint.rs", "mod alias { pub use super::*; }", INSIDE),
             // #ws66 third gate HIGH: the owner's structure. No public submodule of mint (a private alias of one, at
             // the root, would carry the fn out), no #[path] in any spelling, no include!, no second fn mint.
-            (T, "src/mint.rs", "pub mod alias;"),
-            (T, "src/mint/inner.rs", "pub(crate) mod deeper;"),
+            (
+                T,
+                "src/mint.rs",
+                "pub mod alias;",
+                "declares a public submodule of mint",
+            ),
+            (
+                T,
+                "src/mint/inner.rs",
+                "pub(crate) mod deeper;",
+                "declares a public submodule of mint",
+            ),
             (
                 T,
                 "src/lib.rs",
                 "#[cfg_attr(feature = \"mint\", path = \"mint.rs\")]\npub mod forge;",
+                PATH,
             ),
-            (T, "src/lib.rs", "#[path = r\"mint.rs\"]\nmod forge;"),
-            (T, "src/lib.rs", "#[path = \"window_impl.rs\"]\nmod window;"),
-            (T, "src/forge.rs", "pub fn mint<C>(c: C) -> C { c }"),
-            (T, "src/mint/inner.rs", "pub use super::mint as _;"),
+            (T, "src/lib.rs", "#[path = r\"mint.rs\"]\nmod forge;", PATH),
+            (
+                T,
+                "src/lib.rs",
+                "#[path = \"window_impl.rs\"]\nmod window;",
+                PATH,
+            ),
+            // #664 owner review HIGH-1: a bracket inside the attribute before `path =` hid it from a `[^\]]*` read
+            (
+                T,
+                "src/lib.rs",
+                "#[cfg_attr(all(), cfg_attr(any(), x[0]), path = \"mint.rs\")] pub mod forge;",
+                PATH,
+            ),
+            (
+                T,
+                "src/lib.rs",
+                "#[cfg_attr(all(), rustfmt::skip::attributes[x], path = \"mint.rs\")] pub mod forge;",
+                PATH,
+            ),
+            (
+                T,
+                "src/lib.rs",
+                "#![cfg_attr(all(), path = \"mint.rs\")\npub mod forge;",
+                "an attribute that does not close",
+            ),
+            // #664 owner review MED-2: the kernel's buffers module takes no #[path] and no include! either
+            (
+                K,
+                "src/resources/buffers/mod.rs",
+                "#[path = \"../../forge.rs\"]\nmod forge;",
+                PATH,
+            ),
+            (
+                K,
+                "src/resources/buffers/mod.rs",
+                "mod forge { include!(\"../../forge.rs\"); }",
+                INCLUDE,
+            ),
+            (
+                T,
+                "src/forge.rs",
+                "pub fn mint<C>(c: C) -> C { c }",
+                "defines a fn mint outside the module mint",
+            ),
+            (
+                T,
+                "src/mint/inner.rs",
+                "pub use super::mint as _;",
+                "re-exports `super::mint` as `_`",
+            ),
             (
                 T,
                 "src/lib.rs",
                 "#[cfg(feature = \"mint\")]\npub use mint::alias;",
+                UNDER,
             ),
             // #ws66 gate MED: macro metavariables in the path and in the visibility (a macro body's text; the
             // macro rules below refuse the definition and the call on their own)
@@ -7601,59 +7699,160 @@ mod tests {
                 K,
                 "src/resources/buffers/mod.rs",
                 "pub(crate) use nv_stx_transport::$m::$f;",
+                META,
             ),
-            (T, "src/lib.rs", "$v use crate::verify::seal_record;"),
+            (T, "src/lib.rs", "$v use crate::verify::seal_record;", META),
             // #ws66 fourth gate HIGH: a macro expands where it is invoked. A body that declares a module or an import,
-            // and a call that hands a macro a sealed name, are refused in the exempt places.
+            // and a call that hands a macro a sealed name, are refused in the exempt places. (Its inner re-export is
+            // crate-only, so the exact-leaf rule stays out of this case.)
             (
                 T,
                 "src/lib.rs",
-                "macro_rules! hand { () => { pub mod alias { pub use super::mint; } }; }",
+                "macro_rules! hand { () => { pub mod alias { pub(crate) use super::mint; } }; }",
+                "whose body declares a module or an import",
             ),
             (
                 K,
                 "src/resources/buffers/mod.rs",
                 "macro_rules! h { () => { use nv_stx_transport::verify as v; }; }",
+                "whose body declares a module or an import",
             ),
-            (K, "src/resources/buffers/mod.rs", "hand!(mint, mint);"),
-            (T, "src/mint.rs", "crate::forge![seal_record];"),
+            (
+                K,
+                "src/resources/buffers/mod.rs",
+                "hand!(mint, mint);",
+                "invokes hand! with a sealed entry point",
+            ),
+            (
+                T,
+                "src/mint.rs",
+                "crate::forge![seal_record];",
+                "invokes crate::forge! with a sealed entry point",
+            ),
+            // #664 owner review MED-1: a standard macro's name counts only unqualified or under std:: or core::, and
+            // no import may take one of those names in an exempt place
+            (
+                T,
+                "src/verify.rs",
+                "fn t() { dep::assert!(seal_record(x)); }",
+                "invokes dep::assert! with a sealed entry point",
+            ),
+            (
+                K,
+                "src/resources/buffers/mod.rs",
+                "use dep::hand as assert;",
+                STD,
+            ),
+            (K, "src/resources/buffers/mod.rs", "use dep::assert;", STD),
             // #ws66 gate advisory: a second copy of the module under another name
             (
                 T,
                 "src/lib.rs",
                 "#[cfg(feature = \"mint\")]\n#[path = \"mint.rs\"]\npub mod forge;",
+                PATH,
             ),
-            (T, "src/lib.rs", "pub mod forge { include!(\"mint.rs\"); }"),
-            // #ws66 re-gate HIGH: a private alias of the module hides it from the next escaping hop; the alias is refused
+            (
+                T,
+                "src/lib.rs",
+                "pub mod forge { include!(\"mint.rs\"); }",
+                INCLUDE,
+            ),
+            // #ws66 re-gate HIGH: a private alias of the module hides it from the next escaping hop; the alias is
+            // refused (the escaping hop of the pair is its own case below, under the exact-leaf rule)
             (
                 K,
                 "src/resources/buffers/mod.rs",
-                "use nv_stx_transport::mint as m;\npub(crate) use m::mint;",
+                "use nv_stx_transport::mint as m;",
+                "imports the module `nv_stx_transport::mint` as `m`",
             ),
-            (T, "src/lib.rs", "use crate::mint as m;\npub use m::*;"),
-            (T, "src/lib.rs", "pub(crate) use crate::mint::{self as m};"),
+            (
+                T,
+                "src/lib.rs",
+                "use crate::mint as m;\npub(crate) use m::*;",
+                "imports the module `crate::mint` as `m`",
+            ),
+            (
+                T,
+                "src/lib.rs",
+                "pub(crate) use crate::mint::{self as m};",
+                "imports the module `crate::mint` as `m`",
+            ),
             (
                 K,
                 "src/resources/buffers/mod.rs",
                 "use nv_stx_transport::mint::*;",
+                "imports `nv_stx_transport::mint::*`, a glob through the module mint",
             ),
             (
                 K,
                 "src/resources/buffers/mod.rs",
                 "use nv_stx_transport::$m as $a;",
+                META,
+            ),
+            // #664 owner review MED-1: an escaping leaf named mint only by its exact path (a macro defined elsewhere
+            // can expand `pub mod alias { pub use super::mint; }` in mint.rs, and the root hands it on)
+            (
+                T,
+                "src/lib.rs",
+                "use mint::alias as a;\npub use a::mint;",
+                LEAF,
+            ),
+            (
+                T,
+                "src/lib.rs",
+                "pub use crate::verify::hidden as mint;",
+                LEAF,
+            ),
+            (
+                K,
+                "src/resources/buffers/mod.rs",
+                "pub(crate) use m::mint;",
+                LEAF,
+            ),
+            (
+                K,
+                "src/resources/buffers/mod.rs",
+                "pub use crate::resources::buffers::mint;",
+                LEAF,
+            ),
+            // #664 owner review MED-1: no escaping glob in either place
+            (T, "src/lib.rs", "pub use a::*;", GLOB),
+            (
+                K,
+                "src/resources/buffers/mod.rs",
+                "pub(crate) use nv_stx_transport::verify::*;",
+                GLOB,
+            ),
+            // #664 owner review L2: a precise-capturing `use<..>` is skipped, and the read restarts after its `use`,
+            // so a real `use` inside the same span is still read
+            (
+                T,
+                "src/verify.rs",
+                "fn f() -> impl Sized + use<> { use crate::mint as m; }",
+                "imports the module `crate::mint` as `m`",
             ),
             // fail closed: a tree the reader cannot parse that names a sealed entry point
-            (T, "src/lib.rs", "pub use crate::verify::{seal_record as};"),
+            (
+                T,
+                "src/lib.rs",
+                "pub use crate::verify::{seal_record as};",
+                "an unreadable `use` tree",
+            ),
             (
                 T,
                 "src/lib.rs",
                 "pub use crate::{\n    buffer::TypedBuf,\n    verify::{\n        seal_record as check,\n    },\n};",
+                "re-exports `crate::verify::seal_record` as `check`",
             ),
         ];
-        for (pkg, rel, src) in deny {
+        for (pkg, rel, src, want) in deny {
             let v = buffer_seal_violations(pkg, rel, src);
             assert_eq!(v.len(), 1, "{pkg} {rel}: {src}: {v:#?}");
             assert!(v[0].contains("SEAM-09 INV-TR-45"), "{v:#?}");
+            assert!(
+                v[0].contains(want),
+                "{pkg} {rel}: {src}: wanted the rule naming {want:?}, got {v:#?}"
+            );
         }
         // The consumer of an unrenamed fn re-export is not refused by itself: the producer-side refusal is the seal.
         assert_eq!(
@@ -7727,6 +7926,30 @@ mod tests {
                 "src/resources/buffers/mod.rs",
                 "use nv_stx_transport::{mint, verify::seal_record};",
             ),
+            // #664 owner review: the exact escaping paths of the module mint, std- and core-qualified standard macros
+            // taking an entry point, a precise-capturing `use<..>` (L2), and a bracketed attribute without `path`
+            (T, "src/buffer.rs", "pub use crate::mint;"),
+            (
+                K,
+                "src/resources/buffers/lease.rs",
+                "pub(crate) use nv_stx_transport::mint;",
+            ),
+            (
+                T,
+                "src/verify.rs",
+                "fn t() { std::assert!(seal_record(b, &m).is_ok()); ::core::debug_assert!(set_written(1).is_ok()); }",
+            ),
+            (
+                T,
+                "src/verify.rs",
+                "fn f<'a>(x: &'a u8) -> impl Sized + use<'a> { seal_record(x); }\nfn g<'a>(x: &'a u8) -> impl use<'a> + Sized { seal_record(x); }",
+            ),
+            (
+                K,
+                "src/resources/buffers/mod.rs",
+                "#[cfg_attr(test, allow(clippy::indexing_slicing), doc = \"[x]\")]\n#[allow(clippy::too_many_arguments)]\nfn f() { let a = [0u8; 4]; let _ = a[0]; }",
+            ),
+            (K, "src/resources/buffers/mod.rs", "use std::assert;"),
             (
                 T,
                 "src/lib.rs",
