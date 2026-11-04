@@ -83,6 +83,7 @@ Explicit non-goals (owned by a neighbour; this document states only the interfac
 | Each record has a small replica group, not 64 copies. | [ARCH] (MVP §6 L385) |
 | Metadata WAL/SST files live on NVMe, isolated from bulk object writes. | [ARCH] (MVP §5 L365; §18 L1232) |
 | TiKV's authenticated TCP/gRPC transport is used (a proposed exception to RDMA-only networking); metadata traffic is bounded and kept off the payload path. | [ARCH] (MVP §6 L397) |
+| (0.26) CP-019's meta-plane client verifies PD/TiKV server chains against `identity.files.metadata_trust_bundle`, never the service-plane `trust_bundle`; on the bed the two files may hold the same PEM. `client::MetaTls { ca, cert, key }` is the only TLS input of the TiKV client, and its `ca` is filled only from `metadata_trust_bundle`, never from a service-plane bundle. The key's place in storage's configuration is SEAM-13 §3.15a (the bed `identity.files` table) and SEAM-19 §3.10. | [PROPOSED] (lane nv-stx, owner, 5 November 2026; the planes stay separate, SEAM-13 INV-ID-25) |
 | The transaction and query contract does not depend on where TiKV/PD runs. | [ARCH] (MVP §4 L341) |
 | Metadata replicas are restored only through the database's supported recovery process. | [ARCH] (MVP §17 L1203) |
 | nv-stx-storage, nv-stx-lb and nv-stx-kms have no runtime dependency on an external metadata database; all metadata execution stays on BlueField with no host CPU dependency. | [ARCH] (MVP §3 L80; §22 L1606) |
@@ -2234,6 +2235,17 @@ these limits:
   - (0.22) The file may also list `holders[] {node, instance, instance_generation}`, the holder directory of item
     (f); each node and each instance (its `InstanceId`, whatever the generation) at most once. An absent list gives
     zero candidates and the LB falls back.
+  - (0.26, Q8) **The bed host.** nv-stx-storage hosts `LbAdapter` only in a build with its `bed-config-source`
+    feature, which enables this one and is in neither storage's `default` nor `generic`. Storage reads the file path
+    from SEAM-19 §3.10's `[metadata] bed_source`. It loads the file **once**, after its own leaves are verified
+    (C2: `DevTrustDomain::from_verified` with both the service and the meta-plane leaf). The one
+    `Arc<BedConfigSource>` then fills every port the source answers: endpoints, assignments, guards, ring, holders
+    and opener. CP-019 implements those ports for that `Arc` concretely, never as a blanket `Arc<T>` impl, so the
+    `GuardStandIns` seal is not widened. Anything that later reads the stand-in, such as storage's INV-RPC-24
+    validation, reads this same instance, never a second load (OD-MD-36 rule (3)). The store is a `TikvAuthority`
+    over a client built from `metadata.pd_endpoints` and §3.1's meta-plane TLS. Any failure fails the start closed,
+    with no READY (a configuration or identity refusal is exit 78). A bed build whose configuration has no `bed_source` builds no host: it refuses META and offers no SEAM-08
+    bit 15, as a product build does.
 - **(f) ResolveRead** (0.22; D36 D12 part 4b; the XO's order of 4 November 2026; selector agreed with lane nv-stx8,
   the P5-3d GET consumer; OD-MD-29, OD-MD-30, OD-MD-32). CP-019's `LbAdapter::resolve_read` runs, in order, every step
   before 6 refusing without a read:
