@@ -1382,11 +1382,8 @@ fn in_ranges(code: u32, ranges: &[String]) -> bool {
 fn renames_by_use_or_type(code: &str, name: &str) -> bool {
     let in_use =
         Regex::new(&format!(r"\buse\b[^;]*\b{name}\s+as\b")).is_ok_and(|re| re.is_match(code));
-    let alias = Regex::new(&format!(
-        r"\btype\s+[A-Za-z_][A-Za-z0-9_]*\s*(?:<[^>]*>)?\s*=\s*[A-Za-z0-9_:]*\b{name}\b"
-    ))
-    .is_ok_and(|re| re.is_match(code));
-    in_use || alias
+    // SEAM-01 INV-WS-40 (0.62, /check-security MED-2 on #614): the alias half reads every alias with its brackets
+    in_use || aliases_name(code, name)
 }
 
 /// One route to `TypedId::generate` found in scanned code (SEAM-01 0.53, G1-G8).
@@ -1574,44 +1571,339 @@ fn brace_span(b: &[u8], open: usize) -> (usize, usize) {
     (open, b.len())
 }
 
-/// The spans of every `impl … for $t { … }` (also `for path::$t`): a trait implemented for a type a macro
-/// invocation chooses, so `Self::` inside names a type the scans cannot see (`impl Tr for $t { … Self::generate(e) … }`
-/// with `$t` = `CommitId`; SEAM-01 0.53, /check-security MED-1). An inherent `impl $t { … }` is not one: rustc accepts
-/// an inherent impl only for a type of the defining crate, never for a DM registry type.
-fn pasted_impl_spans(code: &str) -> Vec<(usize, usize)> {
-    let Ok(re) = Regex::new(
-        // `for (T)` and `for(T)` name `T` too (0.53, /check-security LOW-1 on #614)
-        r"\bimpl\b[^{;]*\bfor\b\s*(?:\(\s*)*(?:::\s*)?(?:[A-Za-z_][A-Za-z0-9_]*\s*::\s*)*\$[^{;]*\{",
-    ) else {
+/// The identifier starting at `code[i]`, if one starts there (not inside a longer identifier), with its end offset.
+fn word_at(code: &str, i: usize) -> Option<(&str, usize)> {
+    let b = code.as_bytes();
+    if !b
+        .get(i)
+        .is_some_and(|&c| c.is_ascii_alphabetic() || c == b'_')
+        || (i > 0 && is_ident_byte(b[i - 1]))
+    {
+        return None;
+    }
+    let mut e = i;
+    while e < b.len() && is_ident_byte(b[e]) {
+        e += 1;
+    }
+    code.get(i..e).map(|w| (w, e))
+}
+
+/// The path segments a type expression starts with, read the way the scans read an implementing type or an alias's
+/// right-hand side (SEAM-01 0.62, /check-security MED-1 and MED-2 on #614). Removed first, repeatedly: blanks, a
+/// leading `::`, `&`, a lifetime, `mut`, `dyn` and redundant parentheses (`((CommitId))` reads as `CommitId`; a
+/// parenthesis holding a top-level comma is a tuple, which names no path). A segment is an identifier or a macro
+/// metavariable (`$t`, also a bare `$` before a repetition). `None` when the text starts with no path: a tuple, an array,
+/// a pointer, a qualified path `<…>::`, or a `fn`/`unsafe`/`extern`/`impl` type.
+fn type_path(t: &str) -> Option<Vec<String>> {
+    let mut s = t.trim_start();
+    loop {
+        let before = s.len();
+        if let Some(r) = s.strip_prefix("::") {
+            s = r;
+        } else if let Some(r) = s.strip_prefix('&') {
+            s = r;
+        } else if let Some(r) = s.strip_prefix('\'') {
+            // a lifetime: `'a`, `'static`, `'_`
+            s = r.trim_start_matches(|c: char| c.is_ascii_alphanumeric() || c == '_');
+        } else if let Some((w, e)) = word_at(s, 0)
+            && matches!(w, "mut" | "dyn")
+        {
+            s = s.get(e..).unwrap_or_default();
+        } else if s.starts_with('(') {
+            // `delimited_end` is the closer's own offset (the end of the text when unbalanced)
+            let close = delimited_end(s.as_bytes(), 0);
+            let inner = s.get(1..close).unwrap_or_default();
+            if top_level_comma(inner) {
+                return None;
+            }
+            s = inner;
+        }
+        s = s.trim_start();
+        if s.len() == before {
+            break;
+        }
+    }
+    let b = s.as_bytes();
+    let mut i = 0;
+    let mut segs = Vec::new();
+    loop {
+        i = skip_ws(b, i);
+        let seg_start = i;
+        if b.get(i) == Some(&b'$') {
+            i += 1;
+        }
+        while i < b.len() && is_ident_byte(b[i]) {
+            i += 1;
+        }
+        if i == seg_start {
+            break;
+        }
+        segs.push(s.get(seg_start..i).unwrap_or_default().to_owned());
+        let j = skip_ws(b, i);
+        if s.get(j..).is_some_and(|r| r.starts_with("::")) {
+            i = j + 2;
+        } else {
+            break;
+        }
+    }
+    match segs.first().map(String::as_str) {
+        None | Some("fn" | "unsafe" | "extern" | "impl") => None,
+        _ => Some(segs),
+    }
+}
+
+/// Whether `s` has a `,` outside every bracket it opens.
+fn top_level_comma(s: &str) -> bool {
+    let mut depth = 0usize;
+    for (k, c) in s.bytes().enumerate() {
+        match c {
+            b'(' | b'[' | b'{' | b'<' => depth += 1,
+            b'>' if k > 0 && s.as_bytes()[k - 1] == b'-' => {}
+            b')' | b']' | b'}' | b'>' => depth = depth.saturating_sub(1),
+            b',' if depth == 0 => return true,
+            _ => {}
+        }
+    }
+    false
+}
+
+/// One `impl … for T { … }` item, its header read with its brackets (SEAM-01 0.62, /check-security MED-1a on #614).
+#[derive(Debug)]
+struct ImplItem {
+    /// The offset of `impl`.
+    start: usize,
+    /// The implementing type's path ([`type_path`]); `None` when it starts with no path (`for *const T`).
+    for_type: Option<Vec<String>>,
+    /// The body's (opening brace, closing brace); an unbalanced body runs to the end of the text (fail closed).
+    body: (usize, usize),
+}
+
+impl ImplItem {
+    /// The implementing type names `name` as any segment of its path (`for CommitId`, `for id::CommitId<K>`).
+    fn names(&self, name: &str) -> bool {
+        self.for_type
+            .as_ref()
+            .is_some_and(|p| p.iter().any(|s| s == name))
+    }
+    /// A macro invocation chooses the implementing type: a segment of its path is a metavariable (`for $t`,
+    /// `for path::$t`, `for $t::Assoc`, `for $crate::X`), so `Self::` inside names a type the scans cannot see.
+    fn pasted(&self) -> bool {
+        self.for_type
+            .as_ref()
+            .is_some_and(|p| p.iter().any(|s| s.starts_with('$')))
+    }
+}
+
+/// Every `impl … for T { … }` of `code`, read with the bracket discipline of [`angle_args`] (SEAM-01 0.62, MED-1a): a
+/// `;` or `{` inside `(…)`, `[…]`, `<…>` or a const block belongs to the bracket, so `impl Tr<[u8; 2]> for CommitId`,
+/// `impl Tr<{ 1 }> for CommitId` and `where [(); 1]: Sized` are read. At bracket and angle depth 0, before any `where`,
+/// a `for` that no `<` follows (an HRTB `for<'a>` is skipped) starts the implementing type, which runs to the `where` or
+/// the body. A `;` or an unmatched closer at depth 0 means the `impl` was not an item (`x: impl Fn(u8) -> u8` in a
+/// parameter list, `-> impl Iterator<Item = u8>;`), and an `impl` with no header-level `for` (an inherent impl, a
+/// return-position `impl Trait { … }`) is not one either.
+fn impl_items(code: &str) -> Vec<ImplItem> {
+    let b = code.as_bytes();
+    let Ok(kw) = Regex::new(r"\bimpl\b") else {
         return Vec::new();
     };
-    re.find_iter(code)
-        .map(|m| brace_span(code.as_bytes(), m.end() - 1))
+    let mut out = Vec::new();
+    for m in kw.find_iter(code) {
+        let mut angle = 0usize;
+        let mut brackets: Vec<u8> = Vec::new();
+        let mut for_end: Option<usize> = None;
+        let mut type_end: Option<usize> = None;
+        let mut k = m.end();
+        // (where the header stops, whether a body `{` stopped it)
+        let (stop, has_body) = loop {
+            let Some(&c) = b.get(k) else {
+                break (k, false);
+            };
+            if !brackets.is_empty() {
+                match c {
+                    b'(' | b'[' | b'{' => brackets.push(c),
+                    b')' | b']' | b'}' => {
+                        let want = match c {
+                            b')' => b'(',
+                            b']' => b'[',
+                            _ => b'{',
+                        };
+                        if brackets.pop() != Some(want) {
+                            break (k, false);
+                        }
+                    }
+                    _ => {}
+                }
+                k += 1;
+                continue;
+            }
+            match c {
+                b'(' | b'[' => brackets.push(c),
+                b'{' if angle > 0 => brackets.push(c),
+                b'{' => break (k, true),
+                b'<' => angle += 1,
+                b'>' if k > 0 && b[k - 1] == b'-' => {}
+                b'>' => angle = angle.saturating_sub(1),
+                b';' | b')' | b']' | b'}' => break (k, false),
+                _ if angle == 0 => {
+                    if let Some((w, e)) = word_at(code, k) {
+                        match w {
+                            "where" if type_end.is_none() => type_end = Some(k),
+                            "for" if type_end.is_none() && b.get(skip_ws(b, e)) != Some(&b'<') => {
+                                for_end = Some(e)
+                            }
+                            _ => {}
+                        }
+                        k = e;
+                        continue;
+                    }
+                }
+                _ => {}
+            }
+            k += 1;
+        };
+        // no header-level `for`: an inherent impl, or `impl` in a parameter, return or bound position
+        let Some(fe) = for_end else {
+            continue;
+        };
+        let ty = code.get(fe..type_end.unwrap_or(stop)).unwrap_or_default();
+        out.push(ImplItem {
+            start: m.start(),
+            for_type: type_path(ty),
+            // a header with no literal body (`impl Tr for Ty $body` in a macro) still names its type, with an empty span
+            body: if has_body {
+                brace_span(b, stop)
+            } else {
+                (stop, stop)
+            },
+        });
+    }
+    out
+}
+
+/// The spans of every `impl … for $t { … }` ([`ImplItem::pasted`]): a trait implemented for a type a macro invocation
+/// chooses, so `Self::` inside names a type the scans cannot see (`impl Tr for $t { … Self::generate(e) … }` with `$t`
+/// = `CommitId`; SEAM-01 0.53, /check-security MED-1). An inherent `impl $t { … }` is not one: rustc accepts an
+/// inherent impl only for a type of the defining crate, never for a DM registry type.
+fn pasted_impl_spans(code: &str) -> Vec<(usize, usize)> {
+    impl_items(code)
+        .into_iter()
+        .filter(ImplItem::pasted)
+        .map(|i| i.body)
         .collect()
 }
 
 /// The byte spans (opening brace, closing brace) of every `impl … for T { … }` whose `T` reaches `TypedId::generate`
-/// (`TypedId` or a registry name), or is a macro metavariable ([`pasted_impl_spans`]): inside, `Self::generate` names
-/// that function without naming the type.
+/// (`TypedId` or a registry name as any segment of its path, also behind `&` or parentheses; SEAM-01 0.62), or is
+/// chosen by a macro ([`pasted_impl_spans`]): inside, `Self::generate` names that function without naming the type.
 fn generate_impl_spans(code: &str, kinds: &KindNames) -> Vec<(usize, usize)> {
-    let Ok(re) = Regex::new(
-        r"\bimpl\b[^{;]*\bfor\b\s*(?:\(\s*)*(?:::\s*)?(?:[A-Za-z_][A-Za-z0-9_]*\s*::\s*)*([A-Za-z_][A-Za-z0-9_]*)\b[^{;]*\{",
-    ) else {
+    impl_items(code)
+        .into_iter()
+        .filter(|i| {
+            i.pasted()
+                || i.for_type
+                    .as_ref()
+                    .is_some_and(|p| p.iter().any(|s| kinds.reaches_generate(s)))
+        })
+        .map(|i| i.body)
+        .collect()
+}
+
+/// One `type X … = …;` item (a free alias, or an associated type with a value), read with its brackets (SEAM-01 0.62,
+/// /check-security MED-2 on #614): its generics (`type Q<T: Into<u8>>`) and a leading `where` clause are skipped, the
+/// right-hand side starts at the first `=` outside every bracket (the `=` of `Iterator<Item = u8>` is inside one) and
+/// runs to the `;` outside every bracket. A `;` before any such `=` is a declaration (`type Key;`, `type Key: Tr;`),
+/// not an alias.
+#[derive(Debug)]
+struct TypeAlias {
+    /// The offset of `type`.
+    start: usize,
+    /// The alias's name.
+    name: String,
+    /// The right-hand side's path ([`type_path`]): `None` when the scan cannot read one (a tuple, a `fn(…)` type, an
+    /// array, a qualified path), or when the item does not close.
+    path: Option<Vec<String>>,
+}
+
+/// Every [`TypeAlias`] of `code`.
+fn type_aliases(code: &str) -> Vec<TypeAlias> {
+    let b = code.as_bytes();
+    let Ok(kw) = Regex::new(r"\btype\s+([A-Za-z_][A-Za-z0-9_]*)") else {
         return Vec::new();
     };
-    let b = code.as_bytes();
     let mut out = Vec::new();
-    for c in re.captures_iter(code) {
-        let (Some(all), Some(ty)) = (c.get(0), c.get(1)) else {
+    'items: for c in kw.captures_iter(code) {
+        let (Some(all), Some(name)) = (c.get(0), c.get(1)) else {
             continue;
         };
-        if !kinds.reaches_generate(ty.as_str()) {
+        let mut angle = 0usize;
+        let mut brackets: Vec<u8> = Vec::new();
+        let mut rhs_start: Option<usize> = None;
+        let mut k = all.end();
+        let rhs_end = loop {
+            let Some(&ch) = b.get(k) else {
+                break None;
+            };
+            if !brackets.is_empty() {
+                match ch {
+                    b'(' | b'[' | b'{' => brackets.push(ch),
+                    b')' | b']' | b'}' => {
+                        let want = match ch {
+                            b')' => b'(',
+                            b']' => b'[',
+                            _ => b'{',
+                        };
+                        if brackets.pop() != Some(want) {
+                            break None;
+                        }
+                    }
+                    _ => {}
+                }
+                k += 1;
+                continue;
+            }
+            match ch {
+                b'(' | b'[' => brackets.push(ch),
+                b'{' if angle > 0 => brackets.push(ch),
+                b'<' => angle += 1,
+                b'>' if k > 0 && b[k - 1] == b'-' => {}
+                b'>' => angle = angle.saturating_sub(1),
+                b'=' if angle == 0 && rhs_start.is_none() => rhs_start = Some(k + 1),
+                b';' if angle == 0 => {
+                    if rhs_start.is_none() {
+                        // a declaration without a value
+                        continue 'items;
+                    }
+                    break Some(k);
+                }
+                b'{' | b')' | b']' | b'}' => {
+                    if rhs_start.is_none() {
+                        // not an item (`type` in some other position)
+                        continue 'items;
+                    }
+                    break None;
+                }
+                _ => {}
+            }
+            k += 1;
+        };
+        let Some(rs) = rhs_start else {
             continue;
-        }
-        out.push(brace_span(b, all.end() - 1));
+        };
+        out.push(TypeAlias {
+            start: all.start(),
+            name: name.as_str().to_owned(),
+            path: rhs_end.and_then(|re| code.get(rs..re)).and_then(type_path),
+        });
     }
-    out.extend(pasted_impl_spans(code));
     out
+}
+
+/// Whether some alias of `code` has `name` as any segment of its right-hand side's path ([`type_aliases`]; SEAM-01
+/// 0.62): `type X = Name;`, `type X = (Name);`, `type X<T: Into<u8>> = path::Name<T>;`, `type X<'a> = &'a Name;`.
+fn aliases_name(code: &str, name: &str) -> bool {
+    type_aliases(code)
+        .iter()
+        .any(|a| a.path.as_ref().is_some_and(|p| p.iter().any(|s| s == name)))
 }
 
 /// One macro repetition `$( … ) sep? op` in scanned code (SEAM-01 0.53, MED-1).
@@ -2232,10 +2524,10 @@ fn generate_routes(code: &str, kinds: &KindNames) -> Vec<(usize, GenRoute)> {
     let b = code.as_bytes();
     let mut out = Vec::new();
     let impls = generate_impl_spans(code, kinds);
-    let (Ok(word_re), Ok(id_re), Ok(head_re)) = (
+    let aliases = type_aliases(code);
+    let (Ok(word_re), Ok(id_re)) = (
         Regex::new(r"\b[A-Za-z_][A-Za-z0-9_]*\b"),
         Regex::new(r"^[A-Z][A-Za-z0-9]*Id$"),
-        Regex::new(r"^(?:::\s*)?(?:[A-Za-z_][A-Za-z0-9_]*\s*::\s*)*([A-Za-z_][A-Za-z0-9_]*)"),
     ) else {
         return out;
     };
@@ -2320,6 +2612,15 @@ fn generate_routes(code: &str, kinds: &KindNames) -> Vec<(usize, GenRoute)> {
                     }
                 } else if ident_before(code, before).is_some_and(|(id, _)| id == "TypedId") {
                     refuse("a generic path TypedId<…>::generate")
+                } else if word_re.find(inner).is_some_and(|w| w.as_str() == "Self")
+                    && impls.iter().any(|&(o, e)| o < m.start() && m.start() < e)
+                {
+                    // SEAM-01 INV-WS-40: `<Self>::generate`, `< Self >::generate` and `<Self as Tr>::generate` inside an
+                    // impl for TypedId, a registry type or a pasted type (0.62, /check-security MED-1b on #614); the
+                    // last conservatively, as `<CommitId as Tr>::generate` is
+                    refuse(
+                        "a qualified path <Self…>::generate inside an impl for TypedId or a DM registry type",
+                    )
                 } else if inner.contains('$') {
                     refuse("a qualified path <$t>::generate (a macro metavariable)")
                 } else if word_re
@@ -2363,6 +2664,12 @@ fn generate_routes(code: &str, kinds: &KindNames) -> Vec<(usize, GenRoute)> {
                 } else if id_re.is_match(last) {
                     GenRoute::Refused(format!(
                         "{last}::generate, and {last} is not in the DM registry (schemas/records/dm/id-kinds.v1.json)"
+                    ))
+                } else if aliases.iter().any(|a| a.name == last && a.path.is_none()) {
+                    // SEAM-01 INV-WS-40 (0.62, /check-security MED-2 on #614): a local alias whose right-hand side the
+                    // scan cannot read as a path names a type it cannot see, so its `::generate` is refused, fail closed
+                    GenRoute::Refused(format!(
+                        "{last}::generate on a local type alias the scan cannot resolve to a path"
                     ))
                 } else if associated_type_segment(code, s) {
                     // `<X as Tr>::Key::generate`, `T::Key::generate`, `Self::Key::generate`: an associated type, whose
@@ -2444,25 +2751,18 @@ fn generate_routes(code: &str, kinds: &KindNames) -> Vec<(usize, GenRoute)> {
             }
         }
     }
-    if let Ok(re) = Regex::new(r"\btype\s+[A-Za-z_][A-Za-z0-9_]*\s*(?:<[^>]*>)?\s*=\s*([^;]*);") {
-        for c in re.captures_iter(code) {
-            let (Some(all), Some(rhs)) = (c.get(0), c.get(1)) else {
-                continue;
-            };
-            let head = head_re
-                .captures(rhs.as_str().trim())
-                .and_then(|x| x.get(1))
-                .map(|x| x.as_str().to_owned());
-            if let Some(h) = head
-                && kinds.reaches_generate(&h)
-            {
-                out.push((
-                    all.start(),
-                    GenRoute::Refused(format!(
-                        "a type alias of {h} (`type … = {h}…`); the scan reads names, so no alias is allowed"
-                    )),
-                ));
-            }
+    // SEAM-01 INV-WS-40 (0.62, /check-security MED-2 on #614): every alias read with its brackets ([`type_aliases`]):
+    // generics with a nested `>`, a leading `where` clause and redundant parentheses no longer hide its target
+    for a in &aliases {
+        if let Some(h) = a.path.as_ref().and_then(|p| p.last())
+            && kinds.reaches_generate(h)
+        {
+            out.push((
+                a.start,
+                GenRoute::Refused(format!(
+                    "a type alias of {h} (`type … = {h}…`); the scan reads names, so no alias is allowed"
+                )),
+            ));
         }
     }
     out
@@ -3460,10 +3760,6 @@ fn sealed_ctor_sites(code: &str, ty: &str, ctor: &str) -> Vec<(usize, &'static s
             "a qualified path",
             format!(r"<\s*(?:[A-Za-z0-9_]+\s*::\s*)*{ty}\b[^<>]*>\s*::\s*{name}"),
         ),
-        (
-            "an impl for the type",
-            format!(r"\bimpl\b[^{{;]*\bfor\b\s*(?:\(\s*)*(?:[A-Za-z0-9_]+\s*::\s*)*{ty}\b"),
-        ),
     ];
     let mut out = Vec::new();
     for (form, pat) in forms {
@@ -3471,8 +3767,19 @@ fn sealed_ctor_sites(code: &str, ty: &str, ctor: &str) -> Vec<(usize, &'static s
             out.extend(re.find_iter(code).map(|m| (m.start(), form)));
         }
     }
-    // `Self::ctor` (or `Self::$c`) inside `impl … for $t`, whose type the invocation chooses (SEAM-01 0.53, MED-1)
-    if let Ok(re) = Regex::new(&format!(r"\bSelf\s*::\s*{name}")) {
+    // `impl … for Ty`, its header read with its brackets (SEAM-01 0.62, /check-security MED-1a on #614:
+    // `impl Tr<[u8; 2]> for RequestContext` hid from a `[^{;]*` header), `Ty` any segment of the implementing type's path
+    out.extend(
+        impl_items(code)
+            .iter()
+            .filter(|i| i.names(ty))
+            .map(|i| (i.start, "an impl for the type")),
+    );
+    // `Self::ctor` (or `Self::$c`), and `<Self>::ctor` / `<Self as Tr>::ctor` (0.62, MED-1b), inside `impl … for $t`,
+    // whose type the invocation chooses (SEAM-01 0.53, MED-1)
+    if let Ok(re) = Regex::new(&format!(
+        r"\bSelf\s*::\s*{name}|<\s*Self\b[^<>]*>\s*::\s*{name}"
+    )) {
         for (o, e) in pasted_impl_spans(code) {
             let body = code.get(o..e).unwrap_or_default();
             out.extend(
@@ -3511,10 +3818,9 @@ fn scan_code(src: &str) -> String {
 
 /// Whether `code` renames `ty` (`Ty as X`, `type X = Ty`): a renamed path escapes a name scan.
 fn renames(code: &str, ty: &str) -> bool {
-    Regex::new(&format!(
-        r"\b{ty}\s+as\b|\btype\s+[A-Za-z_][A-Za-z0-9_]*\s*(?:<[^>]*>)?\s*=\s*[A-Za-z0-9_:]*\b{ty}\b"
-    ))
-    .is_ok_and(|re| re.is_match(code))
+    // SEAM-01 INV-WS-40 (0.62, /check-security MED-2 on #614): aliases are read with their brackets ([`type_aliases`])
+    Regex::new(&format!(r"\b{ty}\s+as\b")).is_ok_and(|re| re.is_match(code))
+        || aliases_name(code, ty)
 }
 
 /// The kernel-only constructors of SEAM-02 (INV-DM-32, OD-DM-17; CT-DM-12), as (type, associated function).
@@ -7611,6 +7917,174 @@ mod tests {
             "for_test",
         );
         assert!(s.is_empty(), "{s:?}");
+    }
+
+    /// CT-WS-65 (SEAM-01 0.62; /check-security MED-1 and MED-2 on #614, nv-stx7's N1; plan
+    /// `SEAM-01-0.53-followups-plan.md` §4): impl headers and type aliases are read with their brackets.
+    /// DENY 1-5: `Self::generate` and `<Self…>::generate` inside an impl for a registry type whose header holds a
+    /// bracketed `;` or `{`, a where clause, or a reference. DENY 8 and 11: aliases with a parenthesised right-hand side,
+    /// nested `>` in their generics or a where clause, and `X::generate` on an alias the scan cannot resolve. DENY 6,
+    /// 7, 9 and 10: the same readers in the sealed-constructor and issuer-marker scans. PRESERVE: the same shapes for
+    /// a local type, `impl` in parameter and return position, tuples and declarations, and an HRTB in a where clause.
+    #[test]
+    fn ct_ws_65_bracketed_impl_headers_and_aliases_are_read() {
+        let l = layers();
+        let gen_refused = |src: &str, needle: &str| {
+            let e = mint_call_violations("nv-stx-lb", src, &l);
+            assert!(e.iter().any(|x| x.contains(needle)), "{src}: {e:#?}");
+        };
+        let gen_clean = |src: &str| {
+            let e = mint_call_violations("nv-stx-lb", src, &l);
+            assert!(e.is_empty(), "{src}: {e:#?}");
+        };
+        let body = "{ fn n(e: &mut E) -> Self { Self::generate(e).unwrap() } }";
+        let inside = "Self::generate inside an impl";
+        // DENY 1-4 (MED-1a; DENY 4 is new in 0.62)
+        for header in [
+            "impl Tr<[u8; 2]> for CommitId",
+            "impl<T> Tr for CommitId where [(); 1]: Sized",
+            "impl Tr<{ 1 }> for CommitId",
+            "impl Tr for &CommitId",
+            "impl<'a> Tr for &'a mut CommitId",
+            "impl Tr<[u8; 2]> for nv_stx_types::id::CommitId",
+        ] {
+            gen_refused(&format!("{header} {body}"), inside);
+        }
+        // a pasted type behind a bracketed header, `path::$t` and `$crate::X` (P6f)
+        for header in [
+            "impl Tr<[u8; 2]> for $t",
+            "impl Tr for path::$t",
+            "impl Tr for $crate::CommitId",
+        ] {
+            gen_refused(
+                &format!("macro_rules! g {{ ($t:ty) => {{ {header} {body} }} }}"),
+                inside,
+            );
+        }
+        // DENY 5 (MED-1b)
+        for call in [
+            "<Self>::generate(e)",
+            "< Self >::generate(e)",
+            "<Self as Tr>::generate(e)",
+        ] {
+            gen_refused(
+                &format!(
+                    "impl Tr for CommitId {{ fn n(e: &mut E) -> Self {{ {call}.unwrap() }} }}"
+                ),
+                "a qualified path <Self…>::generate inside an impl",
+            );
+        }
+        // DENY 8 (MED-2; 8e is a regression guard, refused before 0.62 too)
+        for alias in [
+            "type Q = (CommitId);",
+            "type Q = ((CommitId));",
+            "type Q<T: Into<u8>> = CommitId;",
+            "type Q<T> where T: Copy = CommitId;",
+            "type Q = CommitId where Self: Sized;",
+            "type Q<'a> = &'a CommitId;",
+        ] {
+            gen_refused(
+                &format!("{alias}\nlet c = Q::generate(&mut e)?;"),
+                "a type alias of CommitId",
+            );
+        }
+        // DENY 11: an alias the scan cannot read as a path (new in 0.62)
+        for alias in [
+            "type Q = fn() -> u8;",
+            "type Q = (A, B);",
+            "type Q = [u8; 4];",
+        ] {
+            gen_refused(
+                &format!("{alias}\nlet c = Q::generate(&mut e)?;"),
+                "Q::generate on a local type alias the scan cannot resolve",
+            );
+        }
+        // PRESERVE (P1, P2, P4, P5, P5b, P8)
+        for src in [
+            "impl Tr<[u8; 2]> for FileKeyStore { fn g(&self) -> R { Self::generate(self) } }",
+            "impl Tr for FileKeyStore { fn g(e: &mut E) -> R { <Self>::generate(e) } }",
+            "type Pair = (CommitId, CommitId);",
+            "type Ids = Vec<CommitId>;",
+            "type Store = FileKeyStore;\nlet k = Store::generate(&mut e)?;",
+            "type Q = fn() -> u8;",
+            "trait T { type Key; type Bound: Tr; }",
+            "trait T { type Key: Iterator<Item = CommitId>; }",
+            "impl<T> Tr for FileKeyStore where T: Into<CommitId> + for<'a> Fn(&'a CommitId) { fn g(&self) -> R { Self::generate(self) } }",
+        ] {
+            gen_clean(src);
+        }
+        // P3: `impl` in parameter and return position is no impl item, and a `for` loop is no header
+        for src in [
+            "fn f(x: impl Fn(u8) -> u8) -> u8 { for i in 0..1 {} 0 }",
+            "fn g() -> impl Iterator<Item = u8> { for i in 0..1 {} std::iter::empty() }",
+            "fn h() -> impl for<'a> Fn(&'a u8) { |_| () }",
+        ] {
+            assert!(impl_items(src).is_empty(), "{src}: {:?}", impl_items(src));
+        }
+        // P5b: a `=` inside `<…>` starts no right-hand side
+        assert!(type_aliases("trait T { type Key: Iterator<Item = CommitId>; }").is_empty());
+        // DENY 6 / P6b: `<Self>::ctor` inside a pasted impl, and inside an impl for a local type
+        let s = sealed_ctor_sites(
+            "macro_rules! g { ($t:ty) => { impl Tr for $t { fn f(p: P) -> Self { <Self>::mint(p) } } } }",
+            "RequestContext",
+            "mint",
+        );
+        assert!(
+            s.iter()
+                .any(|(_, f)| *f == "Self:: in an impl for a macro metavariable"),
+            "{s:?}"
+        );
+        let s = sealed_ctor_sites(
+            "impl Tr for Local { fn f(p: P) -> Self { <Self>::mint(p) } }",
+            "RequestContext",
+            "mint",
+        );
+        assert!(s.is_empty(), "{s:?}");
+        // DENY 7 / P6c: a bracketed header naming a sealed type, and a local one; a header with no literal body
+        for src in [
+            "impl Tr<[u8; 2]> for RequestContext {}",
+            "impl<T> Tr for RequestContext where [(); 1]: Sized {}",
+            "macro_rules! m { ($b:tt) => { impl Tr for RequestContext $b } }",
+        ] {
+            assert!(
+                !kernel_only_constructor_violations("nv-stx-lb", src).is_empty(),
+                "{src}"
+            );
+        }
+        assert!(
+            kernel_only_constructor_violations("nv-stx-lb", "impl Tr<[u8; 2]> for Local {}")
+                .is_empty()
+        );
+        // DENY 9 / P6d: the rename check reads aliases with their brackets
+        for src in [
+            "type Q = (RequestContext);",
+            "type Q<T: Into<u8>> = RequestContext;",
+            "type Q<T> where T: Copy = nv_stx_types::context::RequestContext;",
+        ] {
+            assert!(renames(src, "RequestContext"), "{src}");
+            assert!(
+                !kernel_only_constructor_violations("nv-stx-lb", src).is_empty(),
+                "{src}"
+            );
+        }
+        for src in ["type Q = (Local);", "type Q<T: Into<u8>> = Local;"] {
+            assert!(!renames(src, "RequestContext"), "{src}");
+        }
+        // DENY 10 / P6e: the issuer-marker rename check too
+        for src in [
+            "type L<T: Into<u8>> = nv_stx_kernel::ids::Lb;",
+            "type L = (Lb);",
+        ] {
+            let e = kernel_mint_violations("nv-stx-lb", src, &l);
+            assert!(
+                e.iter().any(|x| x.contains("renames the issuer marker Lb")),
+                "{src}: {e:?}"
+            );
+        }
+        assert!(!renames_by_use_or_type(
+            "type L<T: Into<u8>> = LbFixture;",
+            "Lb"
+        ));
     }
 
     /// CT-WS-65, /check-security MED-2 x6p on #614 (SEAM-01 0.53, plan §17.2 T4): the `mod x;` children of a file
