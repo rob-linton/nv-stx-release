@@ -11,7 +11,7 @@ workspace = true
 
 [package.metadata.nv-stx]
 seams-owned    = []
-seams-consumed = ["SEAM-03", "SEAM-14"]
+seams-consumed = ["SEAM-03", "SEAM-13", "SEAM-14"]
 layer          = "provider"
 role           = "provider"
 unsafe-policy  = "forbid"
@@ -39,6 +39,11 @@ rustls        = { workspace = true }
 tikv-client   = { path = "../../vendor/rust/client-rust-547a216", default-features = false }
 zeroize       = { workspace = true }   # the encoded CredentialAnswer holds the signing key
 tracing       = { workspace = true }   # SEAM-18: the adapter's invariant-break record (no key material)
+# SEAM-03 0.21 OD-MD-29 (the XO's Q1 (b) ruling): optional, enabled only by `bed-config-source` below. SEAM-13
+# `names::VerifiedLeaf` is the bed source's trust-domain gate; serde/serde_json parse its one JSON file
+nv-stx-identity = { workspace = true, optional = true }
+serde           = { workspace = true, optional = true }
+serde_json      = { workspace = true, optional = true }
 
 # SEAM-01 0.14 §3.22 (D35, XO ruling R-H): the named feature set of a `generic-host` build (xtask dist
 # --deployment-profile generic-host, e.g. the `tikv-pd-fit` example for the EC2 beds). CP-019 links no NVIDIA crate in any
@@ -48,6 +53,12 @@ generic = []
 # SEAM-01 INV-WS-40 / SEAM-03 OD-MD-29: the LB adapter's skeleton fixture (`test_doubles::LbAdapterFixture`), sealed by
 # layers.toml [mint.dev-only] to nv-stx-storage's [dev-dependencies]; `xtask dist` refuses it in any artifact
 test-doubles = []
+# SEAM-03 0.21 OD-MD-29 (the XO's Q1 (b) ruling of 3 November 2026, C1): the bed-only metadata source
+# (`bed_source::BedConfigSource`), the precedent of the lb's `bed-file-identity`. In neither `default` nor `generic`,
+# and no other feature of this crate enables it (`bed_source_feature_is_bed_only` checks this manifest); storage's
+# own `bed-config-source` feature forwards to it in a bed build only (D9-1b). It refuses to start unless the node's
+# verified trust domain is `dev-*` (C2). Evidence from a build with it never counts for T1-100 or a DoD row (C4)
+bed-config-source = ["dep:nv-stx-identity", "dep:serde", "dep:serde_json"]
 
 # WP-M0-11 test tooling (MASTER_PLAN §9.2.5: probes live under the real crate's examples/, never a product binary).
 # Dev-dependencies only: nothing here enters the CP-019 library or the nv-stx-storage artifact.
@@ -67,3 +78,14 @@ tokio      = { workspace = true, features = ["rt-multi-thread", "time"] }
 name = "tikv-pd-fit"
 path = "examples/tikv-pd-fit/main.rs"
 test = true
+
+# SEAM-03 0.21 OD-MD-29 (the XO's Q1 (b) ruling): the bed seed tool, test tooling never packaged (SEAM-01 INV-WS-50)
+[[example]]
+name = "bed-seed-credential"
+path = "examples/bed-seed-credential/main.rs"
+required-features = ["bed-config-source"]
+
+[[test]]
+name = "bed_seed"
+path = "tests/bed_seed.rs"
+required-features = ["bed-config-source"]

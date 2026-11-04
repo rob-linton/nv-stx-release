@@ -8,6 +8,8 @@
 //! It serves `LookupCredential` (D12 part 2a) and, since SEAM-03 0.17 (D12 part 3b), `ReadPolicyState`: one read-only
 //! snapshot ([`PolicyStateStore`]) under the endpoint's namespace, with the guard generations that have no record yet
 //! taken from [`GuardStandIns`] (skeleton item (d), OD-MD-29, OD-MD-30). `ResolveRead` waits on its prerequisites.
+//! Since SEAM-03 0.21 (the XO's Q1 (b) ruling) both read the real S3Credential `0x08` record (§3.6.11 R17), the ports
+//! are bound once at construction ([`AdapterPorts`]), and [`LbAdapter::serve_meta`] dispatches one C2 META request.
 //!
 //! The §3.16 acceptance rule needs two facts with no record codec yet: an endpoint's namespace at its current
 //! generation (EndpointRecord `0x19`, SEAM-12) and the LB member's ServiceAssignment (`0x0E`, SEAM-11). Here they are
@@ -19,21 +21,30 @@ use core::future::Future;
 use core::num::NonZeroU64;
 
 use nv_stx_auth::AuthError;
-use nv_stx_auth::s3cred::CredentialAuthority;
+use nv_stx_auth::action::ActionId;
+use nv_stx_auth::s3cred::{
+    Clock, CredentialAuthority, CredentialKind, CredentialRestriction, CredentialState,
+    RecordCredentialAuthority, RecordLookup, S3CredentialRecord, SECRET_LEN, SealedSecret,
+    SecretOpener, is_record_access_key_id,
+};
 use nv_stx_errors::{NvStxError, auz, err, md};
 use nv_stx_metadata::authority::{
     BucketNameKey, BucketPolicyDocumentKey, BucketRecordKey, MdError, NamespaceKey,
-    PolicyStripeKey, Record, S3CredentialByIdKey, STRIPES, StripeScope,
+    PolicyStripeKey, Record, S3CredentialByIdKey, S3CredentialKey, STRIPES, StripeScope,
 };
 use nv_stx_metadata::lb_adapter::wire;
 use nv_stx_metadata::lb_adapter::{
     BucketPolicyState, CredentialAnswer, GuardRead, PolicyStateAnswer, SigningKey,
+};
+use nv_stx_metadata::records::credential::{
+    CredentialKind as StoredKind, CredentialState as StoredState, S3CredentialBody,
 };
 use nv_stx_metadata::records::policy_state::{
     AssembledBucket, BucketNameEntry, BucketRecord, PolicyDocument, S3CredentialById,
     assemble_bucket,
 };
 use nv_stx_metadata::records::publication::PolicyStripe;
+use nv_stx_types::generation::CredentialGeneration;
 use nv_stx_types::generation::EndpointGeneration;
 use nv_stx_types::id::{BucketId, CredentialId, EndpointId, PrincipalId};
 use nv_stx_types::{NamespaceScope, PolicyGuardKey, ServiceInstanceRef, ServiceRole};
@@ -84,19 +95,11 @@ pub trait PolicyStateStore: Send + Sync {
     fn snapshot(&self) -> impl Future<Output = Result<Self::Snapshot, MdError>> + Send;
 }
 
-/// Guard generations that have no MD record or body yet (SEAM-03 §3.16 skeleton item (d)).
-// SEAM-03 INV-MD-61 OD-MD-29: a skeleton port; its only implementation is the sealed test-doubles fixture until the
-// owners' records land (SEAM-14 S3Credential 0x08, the OD-MD-24 principal and tenant mirrors)
+/// Guard generations that have no MD record or body yet (SEAM-03 §3.16 skeleton item (d)). Since 0.21 the `0x08`
+/// credential generation is read from the record itself and is no longer a stand-in.
+// SEAM-03 INV-MD-61 OD-MD-29: a skeleton port; implemented by the sealed test-doubles fixture and the bed-only source
+// until the owners' records land (the OD-MD-24 principal and tenant mirrors, SEAM-14 TenantRecord.root_principal)
 pub trait GuardStandIns: Send + Sync {
-    /// The `credential_generation` of the namespace's credential `credential` whose access key ID is
-    /// `access_key_id`; `None` unless both match one credential (a stale `0x45` row never answers with another
-    /// credential's generation).
-    fn credential_generation(
-        &self,
-        scope: &NamespaceScope,
-        credential: &CredentialId,
-        access_key_id: &[u8],
-    ) -> Option<NonZeroU64>;
     /// The namespace mirror of a principal's state generation.
     fn principal_mirror(
         &self,
@@ -110,11 +113,45 @@ pub trait GuardStandIns: Send + Sync {
     fn namespace_owner(&self, scope: &NamespaceScope) -> Option<PrincipalId>;
 }
 
+/// The adapter's ports, bound once at construction (SEAM-03 0.21 §3.16): the endpoint directory, the service
+/// assignments, the metadata store, the guard stand-ins, the `s3-credential-seal` opener and the trusted clock. Storage
+/// builds them from `TikvAuthority` plus the bed source in a bed build, or from the sealed fixture in tests; an
+/// operation that needs no port of a kind takes `()` there.
+pub struct AdapterPorts<E, S, P, G, O, K> {
+    pub endpoints: E,
+    pub assignments: S,
+    pub store: P,
+    pub guards: G,
+    pub opener: O,
+    pub clock: K,
+}
+
 /// The adapter server over its ports.
-pub struct LbAdapter<E, S, C> {
-    endpoints: E,
-    assignments: S,
-    credentials: C,
+pub struct LbAdapter<E, S, P, G, O, K> {
+    ports: AdapterPorts<E, S, P, G, O, K>,
+}
+
+/// SEAM-08 §3.20 C2 method IDs (SEAM-08 table "Method | ID"; this crate never imports SEAM-08's protos). ID 5 is
+/// reserved and never reused.
+pub mod method {
+    pub const RESOLVE_READ: u16 = 1;
+    pub const PAGE_WINDOW: u16 = 2;
+    pub const SUBSCRIBE_INVALIDATIONS: u16 = 3;
+    pub const LOOKUP_CREDENTIAL: u16 = 4;
+    pub const LOOKUP_LIMITS: u16 = 6;
+    pub const APPEND_METER_CHECKPOINT: u16 = 7;
+    pub const READ_POLICY_STATE: u16 = 8;
+    pub const READ_TIME_STATE: u16 = 9;
+}
+
+/// Why `serve_meta` gave no answer.
+#[derive(Debug)]
+pub enum ServeMetaError {
+    /// The method ID is not a C2 method (ID 5, reserved, included): SEAM-08's `METHOD_UNSUPPORTED` (`RpcStatus` 8),
+    /// which the transport renders; it carries no SEAM-20 code (SEAM-08 L270, L1343, L1600).
+    MethodUnsupported,
+    /// The method ran and refused, with its documented code.
+    Failed(NvStxError),
 }
 
 fn error(code: nv_stx_errors::ErrorCode) -> NvStxError {
@@ -142,30 +179,79 @@ fn auth_error(e: AuthError) -> NvStxError {
     })
 }
 
-impl<E, S, C> LbAdapter<E, S, C> {
-    /// Composes the adapter. Each operation states the ports it needs (`ReadPolicyState` needs no credential
-    /// authority).
-    pub fn new(endpoints: E, assignments: S, credentials: C) -> Self {
-        Self {
-            endpoints,
-            assignments,
-            credentials,
-        }
+impl<E, S, P, G, O, K> LbAdapter<E, S, P, G, O, K> {
+    /// Composes the adapter over its ports.
+    pub fn new(ports: AdapterPorts<E, S, P, G, O, K>) -> Self {
+        Self { ports }
+    }
+
+    /// The ports the adapter was built with.
+    pub fn ports(&self) -> &AdapterPorts<E, S, P, G, O, K> {
+        &self.ports
     }
 }
 
-impl<E: EndpointDirectory, S: ServiceAssignments, C: CredentialAuthority> LbAdapter<E, S, C> {
+/// The one `0x08` record read for a request, handed to SEAM-14's `RecordCredentialAuthority`: it answers only the scope
+/// and access key it was read for (SEAM-14 INV-AUZ-18).
+struct Prefetched {
+    scope: NamespaceScope,
+    record: Option<S3CredentialRecord>,
+}
+
+impl RecordLookup for Prefetched {
+    fn lookup(&self, scope: NamespaceScope, access_key_id: &str) -> Option<S3CredentialRecord> {
+        self.record
+            .as_ref()
+            .filter(|r| scope == self.scope && r.scope == scope && r.access_key_id == access_key_id)
+            .cloned()
+    }
+}
+
+/// A port borrowed for one derive.
+struct ByRef<'a, T>(&'a T);
+
+impl<T: SecretOpener> SecretOpener for ByRef<'_, T> {
+    fn open(
+        &self,
+        scope: NamespaceScope,
+        credential_id: CredentialId,
+        sealed: &SealedSecret,
+    ) -> Result<Zeroizing<[u8; SECRET_LEN]>, AuthError> {
+        self.0.open(scope, credential_id, sealed)
+    }
+}
+
+impl<T: Clock> Clock for ByRef<'_, T> {
+    fn now_ms(&self) -> Option<u64> {
+        self.0.now_ms()
+    }
+}
+
+impl<E, S, P, G, O, K> LbAdapter<E, S, P, G, O, K>
+where
+    E: EndpointDirectory,
+    S: ServiceAssignments,
+    P: PolicyStateStore,
+    O: SecretOpener,
+    K: Clock,
+{
     /// C2 `LookupCredential` (SEAM-08 method 4): the encoded `CredentialAnswer` for one encoded
     /// `LookupCredentialRequest` from the authenticated `peer`. The bytes hold the signing key and are wiped on drop.
+    ///
+    /// Since SEAM-03 0.21 the credential is the real S3Credential `0x08` record (§3.6.11 R17), read in one snapshot of
+    /// the store under the endpoint's namespace, and SEAM-14's `RecordCredentialAuthority` derives the key from it.
     ///
     /// # Errors
     /// - `ERR_MALFORMED_MESSAGE`: the request is outside its fixed §3.16 shape (refused before any lookup), or its date
     ///   or region is outside SEAM-07's bounds.
     /// - `AUZ_SERVICE_NOT_ASSIGNED`: the peer is not nv-stx-lb, the endpoint is unknown or not at that generation, or
-    ///   the peer is not assigned to the endpoint's namespace. All three give the same answer.
+    ///   the peer is not assigned to the endpoint's namespace. All three give the same answer, before any read.
     /// - `AUZ_CREDENTIAL_UNKNOWN`: the access key is unknown in that namespace, whether it exists elsewhere or nowhere.
-    /// - `AUZ_CREDENTIAL_REVOKED`, `AUZ_TIME_UNTRUSTED`, `AUZ_DEPENDENCY_UNAVAILABLE`: from the credential authority.
-    pub fn lookup_credential(
+    /// - `AUZ_CREDENTIAL_REVOKED`, `AUZ_TIME_UNTRUSTED`: from the credential authority.
+    /// - the store's failure class (`MD_QUORUM_UNAVAILABLE`, …), never an answer and never "unknown".
+    /// - `AUZ_DEPENDENCY_UNAVAILABLE`: a stored `0x08` value that is malformed or foreign-owned (fail closed, logged
+    ///   with the endpoint and the code only), or a secret that does not open.
+    pub async fn lookup_credential(
         &self,
         peer: &ServiceInstanceRef,
         request: &[u8],
@@ -180,16 +266,29 @@ impl<E: EndpointDirectory, S: ServiceAssignments, C: CredentialAuthority> LbAdap
         // SEAM-14 INV-AUZ-18: the credential is looked up only under the namespace of the named endpoint at its
         // current generation; an unknown endpoint and a stale generation answer like an unassigned one
         let scope = self
+            .ports
             .endpoints
             .namespace_of(&req.endpoint, req.endpoint_generation)
             .ok_or_else(not_assigned)?;
         // SEAM-03 INV-MD-61 OD-MD-29: a namespace-scoped request needs the LB member's ServiceAssignment for that
         // namespace
-        if !self.assignments.is_assigned(peer, &scope) {
+        if !self.ports.assignments.is_assigned(peer, &scope) {
             return Err(not_assigned());
         }
-        let derived = self
-            .credentials
+        // a key ID outside the record form names no record: no read, and the authority answers it as unknown
+        let akid = core::str::from_utf8(&req.access_key_id)
+            .ok()
+            .filter(|a| is_record_access_key_id(a));
+        let record = match akid {
+            Some(a) => self.read_credential(&scope, a, &req.endpoint).await?,
+            None => None,
+        };
+        let authority = RecordCredentialAuthority::new(
+            Prefetched { scope, record },
+            ByRef(&self.ports.opener),
+            ByRef(&self.ports.clock),
+        );
+        let derived = authority
             .derive(scope, &req.access_key_id, req.date, &req.region, peer)
             .map_err(auth_error)?;
         let answer = CredentialAnswer {
@@ -220,9 +319,162 @@ impl<E: EndpointDirectory, S: ServiceAssignments, C: CredentialAuthority> LbAdap
         }
         encode_answer(&answer)
     }
+
+    /// The `0x08` record of `akid` under `scope`, read in one snapshot, as SEAM-14's record (§3.6.11 R17).
+    async fn read_credential(
+        &self,
+        scope: &NamespaceScope,
+        akid: &str,
+        endpoint: &EndpointId,
+    ) -> Result<Option<S3CredentialRecord>, NvStxError> {
+        let key = S3CredentialKey {
+            access_key_id: akid.as_bytes().to_vec(),
+        }
+        .encode_in(scope)?;
+        let mut snap = self.ports.store.snapshot().await?;
+        let found = read_record::<S3CredentialBody, _>(&mut snap, key)
+            .await
+            .and_then(|b| b.map(|b| credential_record(*scope, &b)).transpose());
+        match found {
+            Ok(r) => Ok(r),
+            Err(e)
+                if e.code() == md::MD_VALUE_MALFORMED || e.code() == md::MD_OWNERSHIP_MISMATCH =>
+            {
+                // SEAM-03 INV-MD-05: malformed or foreign-owned credential state fails closed; the record names the
+                // endpoint and the code, never the key ID or any secret byte
+                tracing::error!(
+                    endpoint = ?endpoint,
+                    code = ?e.code(),
+                    "md.lb_adapter: credential record refused on malformed stored state"
+                );
+                Err(error(auz::AUZ_DEPENDENCY_UNAVAILABLE))
+            }
+            // the store's failure class, never an answer and never "unknown"
+            Err(e) => Err(e),
+        }
+    }
 }
 
-impl<E: EndpointDirectory, S: ServiceAssignments, C> LbAdapter<E, S, C> {
+/// SEAM-14's in-memory record from the stored `0x08` body under `scope`, the scope of the key it was read under
+/// (INV-MD-05: never from the body). Every field rule has already held at decode (R17); a value SEAM-14's types still
+/// refuse is malformed state.
+fn credential_record(
+    scope: NamespaceScope,
+    b: &S3CredentialBody,
+) -> Result<S3CredentialRecord, MdError> {
+    let id16 = |v: &[u8]| -> Result<[u8; 16], MdError> { v.try_into().map_err(|_| malformed()) };
+    let sealed = b.sealed_secret.as_ref().ok_or_else(malformed)?;
+    let restriction = match &b.restriction {
+        None => None,
+        Some(r) => Some(
+            CredentialRestriction::new(
+                r.buckets
+                    .iter()
+                    .map(|x| BucketId::from_bytes(id16(x)?).map_err(|_| malformed()))
+                    .collect::<Result<_, _>>()?,
+                r.actions
+                    .iter()
+                    .map(|a| a.parse::<ActionId>().map_err(|_| malformed()))
+                    .collect::<Result<_, _>>()?,
+            )
+            .map_err(|_| malformed())?,
+        ),
+    };
+    Ok(S3CredentialRecord {
+        credential_id: CredentialId::from_bytes(id16(&b.credential_id)?)
+            .map_err(|_| malformed())?,
+        access_key_id: String::from_utf8(b.access_key_id.clone()).map_err(|_| malformed())?,
+        scope,
+        principal_id: PrincipalId::from_bytes(id16(&b.principal_id)?).map_err(|_| malformed())?,
+        kind: match StoredKind::try_from(b.kind) {
+            Ok(StoredKind::Permanent) => CredentialKind::Permanent,
+            // R17: Temporary (FF-001) is refused at decode; never read as another kind
+            _ => return Err(malformed()),
+        },
+        restriction,
+        sealed_secret: SealedSecret {
+            key_id: sealed.key_id,
+            nonce: sealed
+                .nonce
+                .as_slice()
+                .try_into()
+                .map_err(|_| malformed())?,
+            ct: sealed
+                .ciphertext
+                .as_slice()
+                .try_into()
+                .map_err(|_| malformed())?,
+            tag: sealed.tag.as_slice().try_into().map_err(|_| malformed())?,
+        },
+        state: match StoredState::try_from(b.state) {
+            Ok(StoredState::Active) => CredentialState::Active,
+            Ok(StoredState::Disabled) => CredentialState::Disabled,
+            Ok(StoredState::Revoked) => CredentialState::Revoked,
+            Ok(StoredState::Expired) => CredentialState::Expired,
+            _ => return Err(malformed()),
+        },
+        credential_generation: CredentialGeneration::new(b.credential_generation)
+            .ok_or_else(malformed)?,
+        created_at_ms: b.created_at_ms,
+        expires_at_ms: b.expires_at_ms,
+    })
+}
+
+impl<E, S, P, G, O, K> LbAdapter<E, S, P, G, O, K>
+where
+    E: EndpointDirectory,
+    S: ServiceAssignments,
+    P: PolicyStateStore,
+    G: GuardStandIns,
+    O: SecretOpener,
+    K: Clock,
+{
+    /// One C2 META request (SEAM-08 §3.20): `method` and its encoded body from the authenticated `peer`, dispatched to
+    /// the operation that serves it. Storage wires its C2 side to this.
+    ///
+    /// # Errors
+    /// - [`ServeMetaError::MethodUnsupported`]: not a C2 method ID (ID 5, reserved, included).
+    /// - [`ServeMetaError::Failed`] with `ERR_FEATURE_DISABLED`: a C2 method outside the single-node skeleton subset
+    ///   (OD-MD-29 (a): `ResolveRead` until D12 part 4b, `PageWindow`, `SubscribeInvalidations`, `LookupLimits`,
+    ///   `AppendMeterCheckpoint`, `ReadTimeState`); refused before any read.
+    /// - [`ServeMetaError::Failed`] with the operation's own documented codes otherwise.
+    pub async fn serve_meta(
+        &self,
+        peer: &ServiceInstanceRef,
+        method: u16,
+        body: &[u8],
+    ) -> Result<Zeroizing<Vec<u8>>, ServeMetaError> {
+        match method {
+            method::LOOKUP_CREDENTIAL => self
+                .lookup_credential(peer, body)
+                .await
+                .map_err(ServeMetaError::Failed),
+            method::READ_POLICY_STATE => self
+                .read_policy_state(peer, body)
+                .await
+                .map(Zeroizing::new)
+                .map_err(ServeMetaError::Failed),
+            // SEAM-03 INV-MD-34 OD-MD-29: the closed C2 set outside the skeleton subset is refused, never answered
+            method::RESOLVE_READ
+            | method::PAGE_WINDOW
+            | method::SUBSCRIBE_INVALIDATIONS
+            | method::LOOKUP_LIMITS
+            | method::APPEND_METER_CHECKPOINT
+            | method::READ_TIME_STATE => {
+                Err(ServeMetaError::Failed(error(err::ERR_FEATURE_DISABLED)))
+            }
+            _ => Err(ServeMetaError::MethodUnsupported),
+        }
+    }
+}
+
+impl<E, S, P, G, O, K> LbAdapter<E, S, P, G, O, K>
+where
+    E: EndpointDirectory,
+    S: ServiceAssignments,
+    P: PolicyStateStore,
+    G: GuardStandIns,
+{
     /// C2 `ReadPolicyState` (SEAM-08 method 8; SEAM-03 §3.16 skeleton item (d)): the encoded `PolicyStateAnswer` for
     /// one encoded `ReadPolicyStateRequest` from the authenticated `peer`, read in one snapshot of `store`.
     ///
@@ -234,13 +486,12 @@ impl<E: EndpointDirectory, S: ServiceAssignments, C> LbAdapter<E, S, C> {
     /// - the store's failure class (`MD_QUORUM_UNAVAILABLE`, …), never an answer.
     /// - `MD_VALUE_MALFORMED` / `MD_OWNERSHIP_MISMATCH`: malformed or foreign-owned stored state (fail closed).
     /// - `ERR_INTERNAL`: an answer that cannot be encoded.
-    pub async fn read_policy_state<P: PolicyStateStore, G: GuardStandIns>(
+    pub async fn read_policy_state(
         &self,
         peer: &ServiceInstanceRef,
         request: &[u8],
-        store: &P,
-        stand_ins: &G,
     ) -> Result<Vec<u8>, NvStxError> {
+        let (store, stand_ins) = (&self.ports.store, &self.ports.guards);
         // SEAM-03 INV-MD-34: the fixed shape is checked before any read
         let req = wire::decode_read_policy_state(request)
             .map_err(|_| error(err::ERR_MALFORMED_MESSAGE))?;
@@ -249,10 +500,11 @@ impl<E: EndpointDirectory, S: ServiceAssignments, C> LbAdapter<E, S, C> {
             return Err(not_assigned());
         }
         let scope = self
+            .ports
             .endpoints
             .namespace_of(&req.endpoint, req.endpoint_generation)
             .ok_or_else(not_assigned)?;
-        if !self.assignments.is_assigned(peer, &scope) {
+        if !self.ports.assignments.is_assigned(peer, &scope) {
             return Err(not_assigned());
         }
         // each distinct key is answered once, in first-seen order (check_against wants every distinct key once)
@@ -385,9 +637,23 @@ async fn read_guard<P: PolicySnapshot, G: GuardStandIns>(
             }
             .encode_in(scope)?;
             let generation = match read_record::<S3CredentialById, _>(snap, index).await? {
-                // SEAM-03 OD-MD-29: the 0x08 generation comes from the stand-in until SEAM-14's body lands; it must be
-                // this credential's, so a stale index row never answers with another credential's generation
-                Some(i) => stand_ins.credential_generation(scope, credential, &i.access_key_id),
+                // SEAM-03 INV-MD-38: (0.21) the 0x08 record itself, at the same read timestamp. R18 writes 0x45 and
+                // 0x08 together, so an index row whose record is absent, or names another credential, is malformed
+                // state; never another credential's generation and never a concealed answer
+                Some(i) => {
+                    let key = S3CredentialKey {
+                        access_key_id: i.access_key_id,
+                    }
+                    .encode_in(scope)
+                    .map_err(|_| malformed())?;
+                    let body = read_record::<S3CredentialBody, _>(snap, key)
+                        .await?
+                        .ok_or_else(malformed)?;
+                    if body.credential_id.as_slice() != credential.as_bytes().as_slice() {
+                        return Err(malformed());
+                    }
+                    Some(NonZeroU64::new(body.credential_generation).ok_or_else(malformed)?)
+                }
                 None => None,
             };
             named(generation)?

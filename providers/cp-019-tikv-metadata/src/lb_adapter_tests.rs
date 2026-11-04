@@ -10,11 +10,13 @@
 )]
 
 use super::*;
+use crate::record_value::credential_rows;
+use crate::test_doubles::MemPolicyStore;
 use aws_lc_rs::rand::SystemRandom;
 use nv_stx_auth::s3cred::seal::{RingSecretOpener, seal_secret};
 use nv_stx_auth::s3cred::{
-    Clock, CredentialKind, CredentialState, RecordCredentialAuthority, RecordLookup,
-    S3CredentialRecord, SECRET_LEN, date_start_ms, sigv4_signing_key,
+    Clock, CredentialKind, CredentialState, S3CredentialRecord, SECRET_LEN, date_start_ms,
+    sigv4_signing_key,
 };
 use nv_stx_metadata::lb_adapter::LookupCredential;
 use nv_stx_types::CredentialRef;
@@ -22,6 +24,16 @@ use nv_stx_types::generation::CredentialGeneration;
 use nv_stx_types::id::{CredentialId, NamespaceId, NodeId, PrincipalId, TenantId};
 use std::sync::Arc;
 use std::sync::atomic::{AtomicUsize, Ordering};
+use std::task::{Context, Poll, Waker};
+
+/// The futures here never wait (the store is in memory), so one poll completes them.
+fn run<F: core::future::Future>(f: F) -> F::Output {
+    let mut f = core::pin::pin!(f);
+    match f.as_mut().poll(&mut Context::from_waker(Waker::noop())) {
+        Poll::Ready(v) => v,
+        Poll::Pending => panic!("an in-memory read waited"),
+    }
+}
 
 /// Marks the fixture code in a binary: present in the test binary, absent from every release artifact.
 #[used]
@@ -51,6 +63,7 @@ fn peer(node: u8, role: ServiceRole) -> ServiceInstanceRef {
 }
 
 /// Endpoint 0x45 at generation 7 is namespace A (0x11/0x22); endpoint 0x46 at generation 1 is namespace B.
+#[derive(Clone, Copy)]
 struct Endpoints;
 
 impl EndpointDirectory for Endpoints {
@@ -64,27 +77,12 @@ impl EndpointDirectory for Endpoints {
 }
 
 /// LB node 0x4C is assigned to namespace A only.
+#[derive(Clone, Copy)]
 struct Assignments;
 
 impl ServiceAssignments for Assignments {
     fn is_assigned(&self, p: &ServiceInstanceRef, s: &NamespaceScope) -> bool {
         p.node.as_bytes()[0] == 0x4C && *s == scope(0x11, 0x22)
-    }
-}
-
-/// The fixture credential records, counting every lookup.
-struct Records {
-    recs: Vec<S3CredentialRecord>,
-    lookups: Arc<AtomicUsize>,
-}
-
-impl RecordLookup for Records {
-    fn lookup(&self, s: NamespaceScope, akid: &str) -> Option<S3CredentialRecord> {
-        self.lookups.fetch_add(1, Ordering::SeqCst);
-        self.recs
-            .iter()
-            .find(|r| r.scope == s && r.access_key_id == akid)
-            .cloned()
     }
 }
 
@@ -125,16 +123,20 @@ fn record(s: NamespaceScope, akid: &str, cid: u8, state: CredentialState) -> S3C
     }
 }
 
-type Adapter = LbAdapter<
-    Endpoints,
-    Assignments,
-    RecordCredentialAuthority<Records, RingSecretOpener, FixedClock>,
->;
+type Adapter = LbAdapter<Endpoints, Assignments, MemPolicyStore, (), RingSecretOpener, FixedClock>;
 
-/// Namespace A holds the active AKID and a revoked one; namespace B holds a foreign key.
-fn adapter() -> (Adapter, Arc<AtomicUsize>) {
-    let lookups = Arc::new(AtomicUsize::new(0));
-    let recs = vec![
+/// Namespace A holds the active AKID and a revoked, a disabled and an expired one; namespace B holds a foreign key.
+/// Every credential is stored as its real coupled `0x08`/`0x45` rows (SEAM-03 0.21).
+fn store() -> MemPolicyStore {
+    let mut m = MemPolicyStore::default();
+    let mut expired = record(
+        scope(0x11, 0x22),
+        "NXEEEEEEEEEEEEEEEEEE",
+        0x47,
+        CredentialState::Active,
+    );
+    expired.expires_at_ms = Some(date_start_ms(DATE).unwrap());
+    for r in [
         record(scope(0x11, 0x22), AKID, 0x43, CredentialState::Active),
         record(
             scope(0x11, 0x22),
@@ -148,18 +150,65 @@ fn adapter() -> (Adapter, Arc<AtomicUsize>) {
             0x45,
             CredentialState::Active,
         ),
-    ];
-    let opener = RingSecretOpener::new([(1, zeroize::Zeroizing::new(RING_KEY))]).unwrap();
-    let now = date_start_ms(DATE).unwrap() + 3_600_000;
-    let authority = RecordCredentialAuthority::new(
-        Records {
-            recs,
-            lookups: Arc::clone(&lookups),
-        },
-        opener,
-        FixedClock(now),
-    );
-    (LbAdapter::new(Endpoints, Assignments, authority), lookups)
+        record(
+            scope(0x11, 0x22),
+            "NXDDDDDDDDDDDDDDDDDD",
+            0x46,
+            CredentialState::Disabled,
+        ),
+        // the stored state Expired (SEAM-14 §3.8), beside the Active record whose expiry has passed
+        record(
+            scope(0x11, 0x22),
+            "NXSSSSSSSSSSSSSSSSSS",
+            0x48,
+            CredentialState::Expired,
+        ),
+        expired,
+    ] {
+        for (k, v) in credential_rows(&r).unwrap() {
+            m.insert(k, v);
+        }
+    }
+    m
+}
+
+fn adapter_over(store: MemPolicyStore) -> Adapter {
+    LbAdapter::new(AdapterPorts {
+        endpoints: Endpoints,
+        assignments: Assignments,
+        store,
+        guards: (),
+        opener: RingSecretOpener::new([(1, zeroize::Zeroizing::new(RING_KEY))]).unwrap(),
+        clock: FixedClock(date_start_ms(DATE).unwrap() + 3_600_000),
+    })
+}
+
+fn adapter() -> Adapter {
+    adapter_over(store())
+}
+
+/// Harness: the tests that reach the credential integrity-failure `tracing::error!` callsite take this lock, so no
+/// parallel test registers that callsite's interest while the logging test's subscriber is in scope (tracing caches a
+/// callsite's interest globally; the same harness as `policy_state::INTEGRITY_CALLSITE`). It changes no assertion.
+static CREDENTIAL_CALLSITE: std::sync::Mutex<()> = std::sync::Mutex::new(());
+
+fn credential_callsite() -> std::sync::MutexGuard<'static, ()> {
+    CREDENTIAL_CALLSITE
+        .lock()
+        .unwrap_or_else(std::sync::PoisonError::into_inner)
+}
+
+/// Snapshots the adapter's store has opened (a refusal before any read opens none).
+fn reads(a: &Adapter) -> usize {
+    a.ports().store.snapshots()
+}
+
+fn lookup(
+    a: &Adapter,
+    p: &ServiceInstanceRef,
+    req: &[u8],
+) -> Result<Zeroizing<Vec<u8>>, NvStxError> {
+    run(a.lookup_credential(p, req))
 }
 
 fn request(e: u8, generation: u64, akid: &str) -> Vec<u8> {
@@ -184,8 +233,9 @@ fn code(r: Result<Zeroizing<Vec<u8>>, NvStxError>) -> nv_stx_errors::ErrorCode {
 #[test]
 fn preserve_the_assigned_lb_gets_the_date_scoped_key() {
     assert_eq!(FIXTURE_MARKER.len(), 24);
-    let (a, _) = adapter();
-    let bytes = a.lookup_credential(&lb(), &request(0x45, 7, AKID)).unwrap();
+    let a = adapter();
+    let bytes = lookup(&a, &lb(), &request(0x45, 7, AKID)).unwrap();
+    assert_eq!(reads(&a), 1, "one snapshot");
     let ans = wire::decode_credential_answer(&bytes, &scope(0x11, 0x22).namespace).unwrap();
     // the independent oracle: SEAM-14's SigV4 derivation of the fixture secret for the scope's date and region
     assert_eq!(
@@ -208,88 +258,47 @@ fn preserve_the_assigned_lb_gets_the_date_scoped_key() {
 
 #[test]
 fn deny_only_the_lb_role_receives_keys() {
-    let (a, lookups) = adapter();
+    let a = adapter();
     for role in [ServiceRole::Storage, ServiceRole::Agent] {
         assert_eq!(
-            code(a.lookup_credential(&peer(0x4C, role), &request(0x45, 7, AKID))),
+            code(lookup(&a, &peer(0x4C, role), &request(0x45, 7, AKID))),
             auz::AUZ_SERVICE_NOT_ASSIGNED,
             "{role:?}"
         );
     }
-    // refused before any lookup
-    assert_eq!(lookups.load(Ordering::SeqCst), 0);
-}
-
-/// A credential authority that refuses nothing by role and counts every call: the adapter's own role check must
-/// stop a non-LB peer before it (SEAM-14's authority checks the role too; this keeps the adapter's check tested
-/// on its own).
-struct CountingAuthority(Arc<AtomicUsize>);
-
-impl CredentialAuthority for CountingAuthority {
-    fn derive(
-        &self,
-        _scope: NamespaceScope,
-        _akid: &[u8],
-        _date: [u8; 8],
-        _region: &str,
-        _caller: &ServiceInstanceRef,
-    ) -> Result<nv_stx_auth::s3cred::DerivedSigningKey, AuthError> {
-        self.0.fetch_add(1, Ordering::SeqCst);
-        Err(AuthError::CredentialUnknown)
-    }
-}
-
-#[test]
-fn deny_the_adapter_itself_refuses_a_non_lb_peer() {
-    let calls = Arc::new(AtomicUsize::new(0));
-    let a = LbAdapter::new(
-        Endpoints,
-        Assignments,
-        CountingAuthority(Arc::clone(&calls)),
-    );
-    // node 0x4C is assigned to namespace A, so only the role tells a storage peer apart
-    assert_eq!(
-        code(a.lookup_credential(&peer(0x4C, ServiceRole::Storage), &request(0x45, 7, AKID))),
-        auz::AUZ_SERVICE_NOT_ASSIGNED
-    );
-    assert_eq!(
-        calls.load(Ordering::SeqCst),
-        0,
-        "the authority was never asked"
-    );
-    // PRESERVE pair: an LB peer reaches the authority
-    assert_eq!(
-        code(a.lookup_credential(&lb(), &request(0x45, 7, AKID))),
-        auz::AUZ_CREDENTIAL_UNKNOWN
-    );
-    assert_eq!(calls.load(Ordering::SeqCst), 1);
+    // the adapter refused by itself, before any read: SEAM-14's authority checks the role too, but only after the
+    // record is read, so a read here would mean the adapter's own check was skipped
+    assert_eq!(reads(&a), 0);
+    // PRESERVE pair: node 0x4C as the lb reads once and gets its key
+    lookup(&a, &lb(), &request(0x45, 7, AKID)).unwrap();
+    assert_eq!(reads(&a), 1);
 }
 
 #[test]
 fn deny_unassigned_unknown_and_stale_endpoints_answer_alike() {
-    let (a, lookups) = adapter();
+    let a = adapter();
     let refused = [
         // an LB member not assigned to namespace A
-        a.lookup_credential(&peer(0x4D, ServiceRole::Lb), &request(0x45, 7, AKID)),
+        lookup(&a, &peer(0x4D, ServiceRole::Lb), &request(0x45, 7, AKID)),
         // namespace B's endpoint: the LB is not assigned there
-        a.lookup_credential(&lb(), &request(0x46, 1, "NXFFFFFFFFFFFFFFFFFF")),
+        lookup(&a, &lb(), &request(0x46, 1, "NXFFFFFFFFFFFFFFFFFF")),
         // an unknown endpoint
-        a.lookup_credential(&lb(), &request(0x47, 7, AKID)),
+        lookup(&a, &lb(), &request(0x47, 7, AKID)),
         // a stale generation of a known endpoint
-        a.lookup_credential(&lb(), &request(0x45, 6, AKID)),
+        lookup(&a, &lb(), &request(0x45, 6, AKID)),
     ];
     for r in refused {
         assert_eq!(code(r), auz::AUZ_SERVICE_NOT_ASSIGNED);
     }
-    assert_eq!(lookups.load(Ordering::SeqCst), 0, "no credential lookup");
+    assert_eq!(reads(&a), 0, "no credential read");
 }
 
 #[test]
 fn deny_foreign_and_missing_keys_answer_identically() {
-    let (a, _) = adapter();
+    let a = adapter();
     // namespace B's key at namespace A's endpoint, and a key that exists nowhere: the same answer (CT-MD-60)
-    let foreign = a.lookup_credential(&lb(), &request(0x45, 7, "NXFFFFFFFFFFFFFFFFFF"));
-    let missing = a.lookup_credential(&lb(), &request(0x45, 7, "NXZZZZZZZZZZZZZZZZZZ"));
+    let foreign = lookup(&a, &lb(), &request(0x45, 7, "NXFFFFFFFFFFFFFFFFFF"));
+    let missing = lookup(&a, &lb(), &request(0x45, 7, "NXZZZZZZZZZZZZZZZZZZ"));
     let (f, m) = (foreign.expect_err("foreign"), missing.expect_err("missing"));
     assert_eq!(f.code(), auz::AUZ_CREDENTIAL_UNKNOWN);
     assert_eq!(f.code(), m.code());
@@ -298,30 +307,89 @@ fn deny_foreign_and_missing_keys_answer_identically() {
         format!("{m}"),
         "indistinguishable rendering"
     );
-    // a revoked key in the right namespace
+    // a revoked, a disabled, a stored-Expired and a past-expiry key in the right namespace (SEAM-14 §3.8: only an
+    // Active, unexpired record derives)
+    for akid in [
+        "NXRRRRRRRRRRRRRRRRRR",
+        "NXDDDDDDDDDDDDDDDDDD",
+        "NXSSSSSSSSSSSSSSSSSS",
+        "NXEEEEEEEEEEEEEEEEEE",
+    ] {
+        assert_eq!(
+            code(lookup(&a, &lb(), &request(0x45, 7, akid))),
+            auz::AUZ_CREDENTIAL_REVOKED,
+            "{akid}"
+        );
+    }
+}
+
+#[test]
+fn deny_a_key_outside_the_record_form_is_unknown_without_a_read() {
+    let a = adapter();
+    // lowercase is not the record form (NX + 18 base32): no record can be named, so nothing is read
     assert_eq!(
-        code(a.lookup_credential(&lb(), &request(0x45, 7, "NXRRRRRRRRRRRRRRRRRR"))),
-        auz::AUZ_CREDENTIAL_REVOKED
+        code(lookup(&a, &lb(), &request(0x45, 7, "nxaaaaaaaaaaaaaaaaaa"))),
+        auz::AUZ_CREDENTIAL_UNKNOWN
     );
+    assert_eq!(reads(&a), 0);
+    // PRESERVE pair
+    lookup(&a, &lb(), &request(0x45, 7, AKID)).unwrap();
+    assert_eq!(reads(&a), 1);
 }
 
 #[test]
 fn deny_a_malformed_request_before_any_lookup() {
-    let (a, lookups) = adapter();
+    let a = adapter();
     let mut bad = request(0x45, 7, AKID);
     bad.truncate(bad.len() - 3);
-    assert_eq!(
-        code(a.lookup_credential(&lb(), &bad)),
-        err::ERR_MALFORMED_MESSAGE
-    );
-    assert_eq!(
-        code(a.lookup_credential(&lb(), &[])),
-        err::ERR_MALFORMED_MESSAGE
-    );
-    assert_eq!(lookups.load(Ordering::SeqCst), 0);
+    assert_eq!(code(lookup(&a, &lb(), &bad)), err::ERR_MALFORMED_MESSAGE);
+    assert_eq!(code(lookup(&a, &lb(), &[])), err::ERR_MALFORMED_MESSAGE);
+    assert_eq!(reads(&a), 0);
     // PRESERVE pair: the same adapter answers a well-formed request
-    a.lookup_credential(&lb(), &request(0x45, 7, AKID)).unwrap();
-    assert_eq!(lookups.load(Ordering::SeqCst), 1);
+    lookup(&a, &lb(), &request(0x45, 7, AKID)).unwrap();
+    assert_eq!(reads(&a), 1);
+}
+
+#[test]
+fn deny_a_lost_store_is_its_failure_class_never_unknown() {
+    let mut m = store();
+    m.set_down(true);
+    let a = adapter_over(m);
+    assert_eq!(
+        code(lookup(&a, &lb(), &request(0x45, 7, AKID))),
+        nv_stx_errors::md::MD_QUORUM_UNAVAILABLE
+    );
+}
+
+#[test]
+fn deny_malformed_or_foreign_owned_credential_state_fails_closed() {
+    let _g = credential_callsite();
+    let a_scope = scope(0x11, 0x22);
+    let key = S3CredentialKey {
+        access_key_id: AKID.as_bytes().to_vec(),
+    }
+    .encode_in(&a_scope)
+    .unwrap();
+    // (1) a value that is not a value
+    let mut m = store();
+    m.insert(key.clone(), vec![0x4D, 0x44, 0x00]);
+    let a = adapter_over(m);
+    assert_eq!(
+        code(lookup(&a, &lb(), &request(0x45, 7, AKID))),
+        auz::AUZ_DEPENDENCY_UNAVAILABLE
+    );
+    // (2) namespace B's record planted at namespace A's key: the owner stamp refuses it (INV-MD-05)
+    let b_rec = record(scope(0x11, 0x23), AKID, 0x43, CredentialState::Active);
+    let rows = credential_rows(&b_rec).unwrap();
+    let mut m = store();
+    m.insert(key, rows[0].1.clone());
+    let a = adapter_over(m);
+    assert_eq!(
+        code(lookup(&a, &lb(), &request(0x45, 7, AKID))),
+        auz::AUZ_DEPENDENCY_UNAVAILABLE
+    );
+    // PRESERVE pair: the untouched store answers
+    lookup(&adapter(), &lb(), &request(0x45, 7, AKID)).unwrap();
 }
 
 // --- part 2b: the sealed fixture and the #493 review follow-ups -----------------------------------------------------
@@ -448,26 +516,97 @@ fn the_sealed_fixture_ring_seals_and_opens_a_read_plan_token() {
 fn the_sealed_fixture_serves_the_real_adapter_both_halves() {
     let fx = fixture();
     assert_eq!(crate::test_doubles::LbAdapterFixture::marker_len(), 24);
-    let a = LbAdapter::new(&fx, &fx, RecordCredentialAuthority::new(&fx, &fx, &fx));
-    // PRESERVE: the assigned LB gets the fixture credential's real date-scoped key
-    let bytes = a.lookup_credential(&lb(), &request(0x45, 7, AKID)).unwrap();
+    let a = LbAdapter::new(AdapterPorts {
+        endpoints: &fx,
+        assignments: &fx,
+        store: fx.store().unwrap(),
+        guards: &fx,
+        opener: &fx,
+        clock: &fx,
+    });
+    // PRESERVE: the assigned LB gets the fixture credential's real date-scoped key, read from its stored 0x08 record
+    let bytes = run(a.lookup_credential(&lb(), &request(0x45, 7, AKID))).unwrap();
     let ans = wire::decode_credential_answer(&bytes, &scope(0x11, 0x22).namespace).unwrap();
     assert_eq!(
         ans.k_signing.expose(),
         &*sigv4_signing_key(&secret(), DATE, REGION)
     );
     // DENY: an unassigned LB, a stale endpoint generation, an unknown key
+    let refused = |p: &ServiceInstanceRef, r: Vec<u8>| {
+        run(a.lookup_credential(p, &r)).expect_err("refused").code()
+    };
     assert_eq!(
-        code(a.lookup_credential(&peer(0x4D, ServiceRole::Lb), &request(0x45, 7, AKID))),
+        refused(&peer(0x4D, ServiceRole::Lb), request(0x45, 7, AKID)),
         auz::AUZ_SERVICE_NOT_ASSIGNED
     );
     assert_eq!(
-        code(a.lookup_credential(&lb(), &request(0x45, 6, AKID))),
+        refused(&lb(), request(0x45, 6, AKID)),
         auz::AUZ_SERVICE_NOT_ASSIGNED
     );
     assert_eq!(
-        code(a.lookup_credential(&lb(), &request(0x45, 7, "NXZZZZZZZZZZZZZZZZZZ"))),
+        refused(&lb(), request(0x45, 7, "NXZZZZZZZZZZZZZZZZZZ")),
         auz::AUZ_CREDENTIAL_UNKNOWN
+    );
+}
+
+#[test]
+fn serve_meta_dispatches_the_served_methods_and_refuses_the_rest_before_any_read() {
+    let fx = fixture();
+    let a = LbAdapter::new(AdapterPorts {
+        endpoints: &fx,
+        assignments: &fx,
+        store: fx.store().unwrap(),
+        guards: &fx,
+        opener: &fx,
+        clock: &fx,
+    });
+    // PRESERVE: method 4 answers exactly what lookup_credential answers (the key itself compared)
+    let req = request(0x45, 7, AKID);
+    let via = run(a.serve_meta(&lb(), method::LOOKUP_CREDENTIAL, &req)).unwrap();
+    let ans = wire::decode_credential_answer(&via, &scope(0x11, 0x22).namespace).unwrap();
+    assert_eq!(
+        ans.k_signing.expose(),
+        &*sigv4_signing_key(&secret(), DATE, REGION)
+    );
+    // PRESERVE: method 8 answers exactly what read_policy_state answers
+    let rps = wire::encode_read_policy_state(&nv_stx_metadata::lb_adapter::ReadPolicyState {
+        endpoint: endpoint(0x45),
+        endpoint_generation: EndpointGeneration::new(7).unwrap(),
+        credential: CredentialRef {
+            id: CredentialId::from_bytes([0x43; 16]).unwrap(),
+            generation: CredentialGeneration::new(3).unwrap(),
+        },
+        guard_keys: vec![PolicyGuardKey::TenantMirror],
+        bucket: None,
+    })
+    .unwrap();
+    let direct = run(a.read_policy_state(&lb(), &rps)).unwrap();
+    let dispatched = run(a.serve_meta(&lb(), method::READ_POLICY_STATE, &rps)).unwrap();
+    assert_eq!(&*dispatched, direct.as_slice());
+    let before = a.ports().store.snapshots();
+    // DENY: the C2 methods outside the skeleton subset (OD-MD-29 (a)), refused before any read
+    for m in [1, 2, 3, 6, 7, 9] {
+        match run(a.serve_meta(&lb(), m, &req)) {
+            Err(ServeMetaError::Failed(e)) => {
+                assert_eq!(e.code(), err::ERR_FEATURE_DISABLED, "{m}")
+            }
+            other => panic!("method {m}: {other:?}"),
+        }
+    }
+    // DENY: reserved ID 5 and IDs that are not C2 methods are SEAM-08's METHOD_UNSUPPORTED, never a SEAM-20 code
+    for m in [0, 5, 10, u16::MAX] {
+        assert!(
+            matches!(
+                run(a.serve_meta(&lb(), m, &req)),
+                Err(ServeMetaError::MethodUnsupported)
+            ),
+            "{m}"
+        );
+    }
+    assert_eq!(
+        a.ports().store.snapshots(),
+        before,
+        "no refused method read the store"
     );
 }
 
@@ -496,32 +635,6 @@ fn follow_up_an_unencodable_answer_is_internal() {
         super::encode_answer(&bad).expect_err("refused").code(),
         err::ERR_INTERNAL
     );
-}
-
-/// An authority that answers for another namespace (an invariant break the adapter must catch and record).
-struct WrongNamespace;
-
-impl CredentialAuthority for WrongNamespace {
-    fn derive(
-        &self,
-        _scope: NamespaceScope,
-        _akid: &[u8],
-        _date: [u8; 8],
-        _region: &str,
-        _caller: &ServiceInstanceRef,
-    ) -> Result<nv_stx_auth::s3cred::DerivedSigningKey, AuthError> {
-        Ok(nv_stx_auth::s3cred::DerivedSigningKey {
-            k_signing: zeroize::Zeroizing::new([0x6b; 32]),
-            credential: CredentialRef {
-                id: CredentialId::from_bytes([0x43; 16]).unwrap(),
-                generation: CredentialGeneration::new(3).unwrap(),
-            },
-            principal: PrincipalId::from_bytes([0x50; 16]).unwrap(),
-            namespace_id: scope(0x11, 0x23).namespace,
-            restriction: None,
-            not_after_ms: 9,
-        })
-    }
 }
 
 /// A test-only subscriber recording every ERROR event's fields as text.
@@ -557,24 +670,38 @@ impl tracing::Subscriber for ErrorLog {
 }
 
 #[test]
-fn follow_up_a_namespace_mismatch_is_recorded_without_the_key() {
+fn follow_up_foreign_owned_credential_state_is_recorded_without_the_key() {
+    // namespace B's record planted at namespace A's key (an invariant break): refused and recorded with the endpoint
+    // and the code only, never the access key ID or a secret byte
+    let _g = credential_callsite();
+    let key = S3CredentialKey {
+        access_key_id: AKID.as_bytes().to_vec(),
+    }
+    .encode_in(&scope(0x11, 0x22))
+    .unwrap();
+    let foreign = credential_rows(&record(
+        scope(0x11, 0x23),
+        AKID,
+        0x43,
+        CredentialState::Active,
+    ))
+    .unwrap();
+    let mut m = store();
+    m.insert(key, foreign[0].1.clone());
+    let a = adapter_over(m);
     let log = std::sync::Arc::new(ErrorLog::default());
-    let a = LbAdapter::new(Endpoints, Assignments, WrongNamespace);
     let r = tracing::subscriber::with_default(std::sync::Arc::clone(&log), || {
-        a.lookup_credential(&lb(), &request(0x45, 7, AKID))
+        lookup(&a, &lb(), &request(0x45, 7, AKID))
     });
-    // DENY: refused like an unassigned endpoint, never answered
-    assert_eq!(code(r), auz::AUZ_SERVICE_NOT_ASSIGNED);
+    assert_eq!(code(r), auz::AUZ_DEPENDENCY_UNAVAILABLE);
     let events = log.0.lock().unwrap();
     assert_eq!(events.len(), 1, "{events:?}");
     let e = &events[0];
-    assert!(
-        e.contains("endpoint=")
-            && e.contains("endpoint_namespace=")
-            && e.contains("answer_namespace=")
-    );
-    // the key bytes (0x6b = 107) never reach the record
-    assert!(!e.contains("107") && !e.contains("6b6b"), "{e}");
+    assert!(e.contains("endpoint=") && e.contains("code="), "{e}");
+    assert!(!e.contains(AKID) && !e.contains("NXAAAA"), "{e}");
+    // the secret's text form never reaches the record either
+    let text = nv_stx_auth::s3cred::secret_text(&secret());
+    assert!(!e.contains(core::str::from_utf8(&text[..]).unwrap()), "{e}");
 }
 
 #[test]
@@ -656,7 +783,7 @@ mod policy_state {
         }
     }
 
-    impl PolicyStateStore for Mem {
+    impl PolicyStateStore for &Mem {
         type Snapshot = MemSnap;
         async fn snapshot(&self) -> Result<MemSnap, MdError> {
             self.snapshots.fetch_add(1, Ordering::SeqCst);
@@ -816,24 +943,31 @@ mod policy_state {
                 access_key_id: AKID.as_bytes().to_vec(),
             },
         );
+        // 0.21: the credential's real 0x08 record (generation 3), coupled with the 0x45 row above (R18)
+        m.put(
+            ns(NS_A),
+            S3CredentialKey {
+                access_key_id: AKID.as_bytes().to_vec(),
+            }
+            .encode_in(&ns(NS_A))
+            .unwrap(),
+            &crate::record_value::credential_body(&record(
+                ns(NS_A),
+                AKID,
+                0x43,
+                CredentialState::Active,
+            )),
+        );
         m
     }
 
-    /// Test stand-ins: credential `AKID` at 3, principal 0x0F's mirror at 9, the tenant mirror at 2, all in A only.
+    /// Test stand-ins: principal 0x0F's mirror at 9, the tenant mirror at 2, all in A only (since 0.21 the credential
+    /// generation is the stored record's).
     struct Stand {
         tenant: bool,
     }
 
-    impl GuardStandIns for Stand {
-        fn credential_generation(
-            &self,
-            s: &NamespaceScope,
-            c: &CredentialId,
-            akid: &[u8],
-        ) -> Option<NonZeroU64> {
-            (*s == ns(NS_A) && c.as_bytes() == &[0x43; 16] && akid == AKID.as_bytes())
-                .then(|| NonZeroU64::new(3).unwrap())
-        }
+    impl GuardStandIns for &Stand {
         fn principal_mirror(&self, s: &NamespaceScope, p: &PrincipalId) -> Option<NonZeroU64> {
             (*s == ns(NS_A) && p.as_bytes() == &[0x0F; 16]).then(|| NonZeroU64::new(9).unwrap())
         }
@@ -847,6 +981,7 @@ mod policy_state {
     }
 
     /// LB node 0x4C is assigned to both namespaces (B needs an assigned member to reach its own reads).
+    #[derive(Clone, Copy)]
     struct Both;
 
     impl ServiceAssignments for Both {
@@ -855,8 +990,28 @@ mod policy_state {
         }
     }
 
-    fn adapter_both() -> LbAdapter<Endpoints, Both, ()> {
-        LbAdapter::new(Endpoints, Both, ())
+    /// The endpoint directory and assignments a call's adapter is built over (with the store and stand-ins it reads).
+    fn adapter_both() -> (Endpoints, Both) {
+        (Endpoints, Both)
+    }
+
+    /// One `read_policy_state` over an adapter bound to `ports.0`, `ports.1`, `m` and `stand`.
+    fn raw<E: EndpointDirectory + Copy, S: ServiceAssignments + Copy>(
+        ports: &(E, S),
+        m: &Mem,
+        stand: &Stand,
+        p: &ServiceInstanceRef,
+        bytes: &[u8],
+    ) -> Result<Vec<u8>, NvStxError> {
+        let a = LbAdapter::new(AdapterPorts {
+            endpoints: ports.0,
+            assignments: ports.1,
+            store: m,
+            guards: stand,
+            opener: (),
+            clock: (),
+        });
+        run(a.read_policy_state(p, bytes))
     }
 
     fn req(e: u8, g: u64, keys: Vec<PolicyGuardKey>, bucket: Option<&[u8]>) -> ReadPolicyState {
@@ -892,15 +1047,15 @@ mod policy_state {
         GuardRead::Present(NonZeroU64::new(g).unwrap())
     }
 
-    fn call<E: EndpointDirectory, S: ServiceAssignments, C>(
-        a: &LbAdapter<E, S, C>,
+    fn call<E: EndpointDirectory + Copy, S: ServiceAssignments + Copy>(
+        a: &(E, S),
         m: &Mem,
         stand: &Stand,
         p: &ServiceInstanceRef,
         r: &ReadPolicyState,
     ) -> Result<PolicyStateAnswer, nv_stx_errors::ErrorCode> {
         let bytes = nv_stx_metadata::lb_adapter::wire::encode_read_policy_state(r).unwrap();
-        run(a.read_policy_state(p, &bytes, m, stand))
+        raw(a, m, stand, p, &bytes)
             .map(|b| nv_stx_metadata::lb_adapter::wire::decode_policy_state_answer(&b, r).unwrap())
             .map_err(|e| e.code())
     }
@@ -1059,7 +1214,7 @@ mod policy_state {
         let m = seeded();
         let st = Stand { tenant: true };
         let k = || vec![PolicyGuardKey::NsPolicy { stripe: 3 }];
-        let a = LbAdapter::new(Endpoints, Assignments, ());
+        let a = (Endpoints, Assignments);
         let nsa = auz::AUZ_SERVICE_NOT_ASSIGNED;
         assert_eq!(
             call(
@@ -1100,9 +1255,7 @@ mod policy_state {
             Err(err::ERR_MALFORMED_MESSAGE)
         );
         assert_eq!(
-            run(a.read_policy_state(&lb(), b"\x0a\x10\x45", &m, &st))
-                .unwrap_err()
-                .code(),
+            raw(&a, &m, &st, &lb(), b"\x0a\x10\x45").unwrap_err().code(),
             err::ERR_MALFORMED_MESSAGE
         );
         assert_eq!(
@@ -1202,6 +1355,49 @@ mod policy_state {
         );
     }
 
+    /// 0.21 (R18): `0x45` and `0x08` are written together, so an index row whose `0x08` record is absent or names
+    /// another credential is malformed state: refused, never another credential's generation and never concealed
+    /// (#535 advisory 2 still holds: the generation of 0x43 never answers for 0x44).
+    #[test]
+    fn an_index_row_without_its_own_record_is_malformed_state() {
+        let _g = callsite_lock();
+        let st = Stand { tenant: true };
+        let a = adapter_both();
+        let cred = |b: u8| PolicyGuardKey::Credential {
+            credential: CredentialId::from_bytes([b; 16]).unwrap(),
+        };
+        let index = |m: &mut Mem, c: u8, akid: &str| {
+            m.put(
+                ns(NS_A),
+                S3CredentialByIdKey {
+                    credential: CredentialId::from_bytes([c; 16]).unwrap(),
+                }
+                .encode_in(&ns(NS_A))
+                .unwrap(),
+                &S3CredentialById {
+                    access_key_id: akid.as_bytes().to_vec(),
+                },
+            );
+        };
+        // a stale 0x45 row for credential 0x44 that names 0x43's access key (its 0x08 names 0x43)
+        let mut stale = seeded();
+        index(&mut stale, 0x44, AKID);
+        // a 0x45 row whose 0x08 record does not exist
+        let mut orphan = seeded();
+        index(&mut orphan, 0x48, "NXOOOOOOOOOOOOOOOOOO");
+        for (what, m, c) in [("stale", &stale, 0x44), ("orphan", &orphan, 0x48)] {
+            assert_eq!(
+                call(&a, m, &st, &lb(), &req(0x45, 7, vec![cred(c)], None)),
+                Err(nv_stx_errors::md::MD_VALUE_MALFORMED),
+                "{what}"
+            );
+        }
+        // PRESERVE pair: the coupled credential answers its stored generation
+        let m = seeded();
+        let ans = call(&a, &m, &st, &lb(), &req(0x45, 7, vec![cred(0x43)], None)).unwrap();
+        assert_eq!(ans.guards, vec![(cred(0x43), present(3))]);
+    }
+
     /// nv-stx's owner ruling on #535 (F1): a caller-named ID with no record is (i), the one concealed refusal
     /// `MD_GUARD_KEY_UNKNOWN` (`stale_generation`, refresh once), identical for an invented, a deleted and a foreign ID,
     /// and never an error-level log; a present record that fails decode or the owner check stays (ii).
@@ -1215,7 +1411,7 @@ mod policy_state {
             credential: CredentialId::from_bytes([b; 16]).unwrap(),
         };
         let log = Arc::new(ErrorLog::default());
-        let (invented, deleted, foreign, mirror, b_bucket, stale_index) =
+        let (invented, deleted, foreign, mirror, b_bucket) =
             tracing::subscriber::with_default(log.clone(), || {
                 tracing::callsite::rebuild_interest_cache();
                 let m = seeded();
@@ -1253,28 +1449,7 @@ mod policy_state {
                         None,
                     ),
                 );
-                // advisory 2: a stale 0x45 row for credential 0x44 that names 0x43's access key never answers with
-                // 0x43's generation
-                let mut stale = seeded();
-                stale.put(
-                    ns(NS_A),
-                    S3CredentialByIdKey {
-                        credential: CredentialId::from_bytes([0x44; 16]).unwrap(),
-                    }
-                    .encode_in(&ns(NS_A))
-                    .unwrap(),
-                    &S3CredentialById {
-                        access_key_id: AKID.as_bytes().to_vec(),
-                    },
-                );
-                let stale_index = call(
-                    &a,
-                    &stale,
-                    &st,
-                    &lb(),
-                    &req(0x45, 7, vec![cred(0x44)], None),
-                );
-                (invented, deleted, foreign, mirror, b_bucket, stale_index)
+                (invented, deleted, foreign, mirror, b_bucket)
             });
         for (what, got) in [
             ("invented", invented),
@@ -1282,7 +1457,6 @@ mod policy_state {
             ("foreign", foreign),
             ("mirror", mirror),
             ("other namespace's bucket", b_bucket),
-            ("stale index row", stale_index),
         ] {
             assert_eq!(got, Err(unknown), "{what}");
         }
@@ -1374,8 +1548,15 @@ mod policy_state {
     fn the_sealed_fixture_serves_read_policy_state() {
         // XO ruling (3 November 2026): the principal and tenant mirrors come from the sealed fixture, end to end
         let fx = fixture();
-        let a = LbAdapter::new(&fx, &fx, ());
         let m = seeded();
+        let a = LbAdapter::new(AdapterPorts {
+            endpoints: &fx,
+            assignments: &fx,
+            store: &m,
+            guards: &fx,
+            opener: (),
+            clock: (),
+        });
         let bytes = nv_stx_metadata::lb_adapter::wire::encode_read_policy_state(&req(
             0x45,
             7,
@@ -1385,7 +1566,7 @@ mod policy_state {
         .unwrap();
         let r = req(0x45, 7, all_kinds(), Some(b"photos"));
         let ans = nv_stx_metadata::lb_adapter::wire::decode_policy_state_answer(
-            &run(a.read_policy_state(&lb(), &bytes, &m, &&fx)).unwrap(),
+            &run(a.read_policy_state(&lb(), &bytes)).unwrap(),
             &r,
         )
         .unwrap();

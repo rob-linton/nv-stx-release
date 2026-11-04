@@ -584,3 +584,183 @@ fn a_bucket_catalog_entry_never_changes_without_its_record() {
     // DENY: a released name whose only record mutation is a delete (no record write is committed)
     assert!(check(&[del(&nk), put(&rk, &deleting), del(&rk)]).is_err());
 }
+
+/// An S3Credential `0x08` body (SEAM-03 0.21 §3.6.11 R17) for `credential` under `akid`.
+fn credential_body(
+    credential: u8,
+    akid: &[u8],
+) -> nv_stx_metadata::records::credential::S3CredentialBody {
+    use nv_stx_metadata::records::credential::{
+        CredentialKind, CredentialState, S3CredentialBody, SealedSecret,
+    };
+    S3CredentialBody {
+        credential_id: vec![credential; 16],
+        access_key_id: akid.to_vec(),
+        principal_id: vec![0x50; 16],
+        kind: CredentialKind::Permanent as i32,
+        restriction: None,
+        sealed_secret: Some(SealedSecret {
+            key_id: 3,
+            nonce: vec![0xA1; 12],
+            ciphertext: vec![0xA2; 30],
+            tag: vec![0xA3; 16],
+        }),
+        state: CredentialState::Active as i32,
+        credential_generation: 1,
+        created_at_ms: 1_793_000_000_000,
+        expires_at_ms: None,
+    }
+}
+
+const AKID_A: &[u8] = b"NXAB2345CDEFGH67IJKL";
+const AKID_B: &[u8] = b"NXZZ2345CDEFGH67IJKL";
+
+/// SEAM-03 0.21 §3.6.11 R17: an S3Credential body lives only under the key its own `access_key_id` forms, checked on
+/// write (`check_self_key`), on a scoped read (`decode`) and on the scope-free read the LB adapter uses
+/// (`decode_record`).
+#[test]
+fn r17_credential_body_lives_only_under_its_own_access_key_id() {
+    use nv_stx_metadata::authority::S3CredentialKey;
+    use nv_stx_metadata::records::credential::S3CredentialBody;
+    let a = scope(1, 2);
+    let ka = S3CredentialKey {
+        access_key_id: AKID_A.to_vec(),
+    }
+    .encode(&a)
+    .unwrap();
+    let kb = S3CredentialKey {
+        access_key_id: AKID_B.to_vec(),
+    }
+    .encode(&a)
+    .unwrap();
+    let body = credential_body(0x43, AKID_A);
+    // PRESERVE: under its own key it is written and read back intact by both read paths
+    check_self_key(&a, &body, &ka).unwrap();
+    let stored = stored_record(&a, &ka, &body, 0);
+    assert_eq!(
+        decode::<S3CredentialBody>(&a, &ka, &stored).unwrap().record,
+        body
+    );
+    assert_eq!(
+        decode_record::<S3CredentialBody>(&ka, &stored)
+            .unwrap()
+            .record,
+        body
+    );
+    // DENY: the same body under another credential's key is refused on write and on both reads
+    assert_eq!(
+        code(&check_self_key(&a, &body, &kb).unwrap_err()),
+        md::MD_VALUE_MALFORMED
+    );
+    let moved = stored_record(&a, &kb, &body, 0);
+    assert_eq!(
+        code(&decode::<S3CredentialBody>(&a, &kb, &moved).unwrap_err()),
+        md::MD_VALUE_MALFORMED
+    );
+    assert_eq!(
+        code(&decode_record::<S3CredentialBody>(&kb, &moved).unwrap_err()),
+        md::MD_VALUE_MALFORMED
+    );
+}
+
+/// SEAM-03 0.21 §3.6.11 R18 (lane nv-stx's #522 advisory 2): S3Credential `0x08` and S3CredentialById `0x45` are
+/// written together; for each key only the last mutation counts.
+#[test]
+fn an_s3_credential_never_changes_without_its_by_id_row() {
+    use nv_stx_metadata::authority::{S3CredentialByIdKey, S3CredentialKey};
+    use nv_stx_metadata::records::policy_state::{POLICY_STATE_SCHEMA_VERSION, S3CredentialById};
+    use nv_stx_metadata::records::publication::encode_body;
+    let s = scope(1, 0x22);
+    let other_ns = scope(1, 0x23);
+    let cred_key = |sc: &MetadataScope, akid: &[u8]| {
+        S3CredentialKey {
+            access_key_id: akid.to_vec(),
+        }
+        .encode(sc)
+        .unwrap()
+    };
+    let id_key = |sc: &MetadataScope, c: u8| {
+        S3CredentialByIdKey {
+            credential: CredentialId::from_bytes([c; 16]).unwrap(),
+        }
+        .encode(sc)
+        .unwrap()
+    };
+    let cred = |c: u8, akid: &[u8]| encode_body(&credential_body(c, akid)).unwrap();
+    let index = |akid: &[u8]| {
+        encode_body(&S3CredentialById {
+            access_key_id: akid.to_vec(),
+        })
+        .unwrap()
+    };
+    let (v8, v45) = (
+        nv_stx_metadata::records::credential::S3_CREDENTIAL_SCHEMA_VERSION,
+        POLICY_STATE_SCHEMA_VERSION,
+    );
+    let (ka, kb) = (cred_key(&s, AKID_A), cred_key(&s, AKID_B));
+    let (i43, i44) = (id_key(&s, 0x43), id_key(&s, 0x44));
+    let (ka_other, i43_other) = (cred_key(&other_ns, AKID_A), id_key(&other_ns, 0x43));
+    let (c43a, c44b, c44a) = (cred(0x43, AKID_A), cred(0x44, AKID_B), cred(0x44, AKID_A));
+    let (xa, xb) = (index(AKID_A), index(AKID_B));
+    // (key, Some(body)) is a put, (key, None) a delete; the schema version is the family's
+    let put = |k: &[u8], b: &[u8]| (k.to_vec(), Some(b.to_vec()));
+    let del = |k: &[u8]| (k.to_vec(), None::<Vec<u8>>);
+    let check = |ws: &[(Vec<u8>, Option<Vec<u8>>)]| {
+        check_bucket_context_coupling(ws.iter().map(|(k, b)| {
+            let (h, _) = read_header(k).unwrap();
+            let v = if h.family == 0x08 { v8 } else { v45 };
+            CoupledWrite {
+                key: k,
+                put: b.as_deref().map(|b| (v, b)),
+            }
+        }))
+    };
+    let denied = |ws: &[(Vec<u8>, Option<Vec<u8>>)]| {
+        assert_eq!(code(&check(ws).unwrap_err()), md::MD_VALUE_MALFORMED);
+    };
+    // PRESERVE: a coupled put pair (either order)
+    check(&[put(&ka, &c43a), put(&i43, &xa)]).unwrap();
+    check(&[put(&i43, &xa), put(&ka, &c43a)]).unwrap();
+    // PRESERVE: a coupled delete pair
+    check(&[del(&ka), del(&i43)]).unwrap();
+    // PRESERVE: two independent credentials in one buffer
+    check(&[
+        put(&ka, &c43a),
+        put(&kb, &c44b),
+        put(&i44, &xb),
+        put(&i43, &xa),
+    ])
+    .unwrap();
+    // DENY: 0x08 alone; 0x45 alone
+    denied(&[put(&ka, &c43a)]);
+    denied(&[put(&i43, &xa)]);
+    // DENY: mismatched credential_id (the 0x45 row of another credential)
+    denied(&[put(&ka, &c43a), put(&i44, &xa)]);
+    // DENY: mismatched access_key_id (the 0x45 body names another key)
+    denied(&[put(&ka, &c43a), put(&i43, &xb)]);
+    // DENY: the pair in two namespaces
+    denied(&[put(&ka, &c43a), put(&i43_other, &xa)]);
+    denied(&[put(&ka_other, &c43a), put(&i43, &xa)]);
+    // DENY: a 0x08 put later overridden by a 0x08 delete, with no 0x45 delete
+    denied(&[put(&ka, &c43a), put(&i43, &xa), del(&ka)]);
+    // DENY: a 0x45 put later overridden by a 0x45 delete, with no 0x08 delete
+    denied(&[put(&ka, &c43a), put(&i43, &xa), del(&i43)]);
+    // DENY: a delete of one without the other
+    denied(&[del(&ka)]);
+    denied(&[del(&i43)]);
+    denied(&[del(&ka), del(&i43_other)]);
+    // DENY: a later 0x08 put names another credential than the 0x45 row (last mutation decides)
+    denied(&[put(&ka, &c43a), put(&i43, &xa), put(&ka, &c44a)]);
+    // PRESERVE pair: the last put re-couples it (an earlier put of another credential under the key is overridden)
+    check(&[put(&ka, &c43a), del(&ka), put(&ka, &c44a), put(&i44, &xa)]).unwrap();
+    // DENY: a 0x45 delete pairs only with a 0x08 delete in its namespace; an access key ID moved to a new credential
+    // in place (0x08 overwritten, old 0x45 deleted) has none, so it is refused (a delete carries no body to pair by)
+    denied(&[put(&ka, &c44a), put(&i44, &xa), del(&i43)]);
+    // PRESERVE pair: rotation, the old credential's pair deleted and the new one's written
+    check(&[del(&ka), del(&i43), put(&kb, &c44b), put(&i44, &xb)]).unwrap();
+    // PRESERVE pair of the override DENY: put then delete of both is a coupled delete
+    check(&[put(&ka, &c43a), put(&i43, &xa), del(&ka), del(&i43)]).unwrap();
+    // DENY: a body that does not decode, in either family
+    denied(&[put(&ka, b"\xff\xff"), put(&i43, &xa)]);
+    denied(&[put(&ka, &c43a), put(&i43, b"\xff\xff")]);
+}

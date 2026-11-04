@@ -27,9 +27,10 @@ use std::time::{Duration, Instant};
 
 use nv_stx_cp_019_tikv_metadata::authority::TikvAuthority;
 use nv_stx_cp_019_tikv_metadata::lb_adapter::{
-    EndpointDirectory, GuardStandIns, LbAdapter, ServiceAssignments,
+    AdapterPorts, EndpointDirectory, GuardStandIns, LbAdapter, PolicyStateStore, ServiceAssignments,
 };
 use nv_stx_errors::{Deadline, ErrorCode, err, md};
+use nv_stx_metadata::authority::S3CredentialKey;
 use nv_stx_metadata::authority::{
     BucketNameKey, BucketPolicyDocumentKey, BucketRecordKey, NamespaceKey, PolicyStripeKey,
     S3CredentialByIdKey, StripeScope,
@@ -42,6 +43,10 @@ use nv_stx_metadata::authority::{
 use nv_stx_metadata::families::validate_key;
 use nv_stx_metadata::lb_adapter::wire::{decode_policy_state_answer, encode_read_policy_state};
 use nv_stx_metadata::lb_adapter::{BucketPolicyState, GuardRead, ReadPolicyState};
+use nv_stx_metadata::records::credential::{
+    CredentialKind as StoredKind, CredentialState as StoredState, S3CredentialBody,
+    SealedSecret as StoredSealed,
+};
 use nv_stx_metadata::records::policy_state::{
     BucketNameEntry, BucketRecord, BucketState, PolicyDocument, S3CredentialById, Versioning,
 };
@@ -675,7 +680,155 @@ pub(crate) async fn run(auth: &TikvAuthority, raw: &TransactionClient) -> Vec<Ou
         "s9_read_policy_state",
         s9_read_policy_state(auth, raw).await,
     ));
+    #[cfg(feature = "bed-config-source")]
+    out.push((
+        "s10_bed_seed_lookup_credential",
+        s10_bed_seed_lookup_credential(auth, raw).await,
+    ));
     out
+}
+
+/// S10 (SEAM-03 0.21, the XO's Q1 (b) ruling C3; bed builds only): the bed seed's write path end to end on real TiKV.
+/// `bed_source::seed_credential` writes the run's `0x08` record and `0x45` row, and the LB adapter's `LookupCredential`
+/// reads that record back through `TikvAuthority` and derives the date-scoped key:
+/// - PRESERVE: the assigned lb gets SEAM-14's SigV4 key of the seeded secret (the independent oracle), and
+///   `ReadPolicyState` answers the credential's stored generation;
+/// - DENY: a second seed of the same access key writes nothing (insert-if-absent); the same key at namespace B's
+///   endpoint is unknown, with the answer of a key that exists nowhere.
+#[cfg(feature = "bed-config-source")]
+async fn s10_bed_seed_lookup_credential(
+    auth: &TikvAuthority,
+    raw: &TransactionClient,
+) -> Result<(), String> {
+    use nv_stx_auth::s3cred::seal::{RingSecretOpener, seal_secret};
+    use nv_stx_auth::s3cred::{
+        Clock, CredentialKind, CredentialState, S3CredentialRecord, SECRET_LEN, date_start_ms,
+        sigv4_signing_key,
+    };
+    use nv_stx_cp_019_tikv_metadata::bed_source::seed_credential;
+    use nv_stx_metadata::lb_adapter::LookupCredential;
+    use nv_stx_metadata::lb_adapter::wire::{decode_credential_answer, encode_lookup_credential};
+    use zeroize::Zeroizing;
+
+    struct Fixed(u64);
+    impl Clock for Fixed {
+        fn now_ms(&self) -> Option<u64> {
+            Some(self.0)
+        }
+    }
+    let (a, b) = (ns_scope(1, 2)?, ns_scope(1, 3)?);
+    let cred = ids(CredentialId::from_bytes(run_bytes(0xCA)?), "credential")?;
+    let akid = String::from_utf8(record_akid(run_bytes(0xEA)?)).map_err(|_| "akid")?;
+    let ring_key = Zeroizing::new([0x6B; 32]);
+    let secret = Zeroizing::new([0x5A; SECRET_LEN]);
+    let rng = aws_lc_rs::rand::SystemRandom::new();
+    let rec = S3CredentialRecord {
+        credential_id: cred,
+        access_key_id: akid.clone(),
+        scope: a,
+        principal_id: ids(PrincipalId::from_bytes([0x0F; 16]), "principal")?,
+        kind: CredentialKind::Permanent,
+        restriction: None,
+        sealed_secret: seal_secret(&ring_key, 1, a, cred, &secret, &rng)
+            .map_err(|e| format!("seal: {e:?}"))?,
+        state: CredentialState::Active,
+        credential_generation: CredentialGeneration::new(4).ok_or("generation")?,
+        created_at_ms: 1,
+        expires_at_ms: None,
+    };
+    seed_credential(raw, &rec)
+        .await
+        .map_err(|e| format!("seed: {:?}", e.code()))?;
+    // DENY: a second seed of the same access key (another credential ID) writes nothing
+    let mut again = rec.clone();
+    again.credential_id = ids(CredentialId::from_bytes(run_bytes(0xCB)?), "credential 2")?;
+    if seed_credential(raw, &again).await.is_ok() {
+        return Err("a second seed of the same access key was written".into());
+    }
+    let date = *b"20261104";
+    let adapter = LbAdapter::new(AdapterPorts {
+        endpoints: S9Endpoints { a, b },
+        assignments: S9Assigned,
+        store: S9Store(auth),
+        guards: S9StandIns { a },
+        opener: RingSecretOpener::new([(1, ring_key.clone())])
+            .map_err(|e| format!("ring: {e:?}"))?,
+        clock: Fixed(date_start_ms(date).map_err(|e| format!("date: {e:?}"))? + 3_600_000),
+    });
+    let peer = ServiceInstanceRef {
+        node: ids(NodeId::from_bytes([0x4C; 16]), "node")?,
+        role: ServiceRole::Lb,
+    };
+    let ask = |e: u8, g: u64, key: &str| {
+        encode_lookup_credential(&LookupCredential {
+            endpoint: EndpointId::from_bytes([e; 16]).map_err(|_| "endpoint".to_string())?,
+            endpoint_generation: EndpointGeneration::new(g).ok_or("endpoint generation")?,
+            access_key_id: key.as_bytes().to_vec(),
+            date,
+            region: "us-east-1".to_string(),
+        })
+        .map_err(|e| format!("request: {e:?}"))
+    };
+    // PRESERVE: A's endpoint derives the seeded secret's key
+    let bytes = adapter
+        .lookup_credential(&peer, &ask(0x45, 7, &akid)?)
+        .await
+        .map_err(|e| format!("A refused: {:?}", e.code()))?;
+    let ans =
+        decode_credential_answer(&bytes, &a.namespace).map_err(|e| format!("answer: {e:?}"))?;
+    if ans.k_signing.expose() != &*sigv4_signing_key(&secret, date, "us-east-1") {
+        return Err("the derived key is not SEAM-14's SigV4 key of the seeded secret".into());
+    }
+    if ans.credential.id != cred || ans.credential.generation.get() != 4 {
+        return Err(format!("credential ref {:?}", ans.credential));
+    }
+    // PRESERVE: ReadPolicyState answers the stored generation through 0x45 -> 0x08
+    let rps = ReadPolicyState {
+        endpoint: ids(EndpointId::from_bytes([0x45; 16]), "endpoint")?,
+        endpoint_generation: EndpointGeneration::new(7).ok_or("endpoint generation")?,
+        credential: CredentialRef {
+            id: cred,
+            generation: CredentialGeneration::new(4).ok_or("generation")?,
+        },
+        guard_keys: vec![PolicyGuardKey::Credential { credential: cred }],
+        bucket: None,
+    };
+    let req = encode_read_policy_state(&rps).map_err(|e| format!("request: {e:?}"))?;
+    let got = adapter
+        .read_policy_state(&peer, &req)
+        .await
+        .map_err(|e| format!("policy state refused: {:?}", e.code()))?;
+    let got = decode_policy_state_answer(&got, &rps).map_err(|e| format!("answer: {e:?}"))?;
+    let want = NonZeroU64::new(4)
+        .map(GuardRead::Present)
+        .ok_or("generation")?;
+    if got.guards != vec![(PolicyGuardKey::Credential { credential: cred }, want)] {
+        return Err(format!("guards {:?}", got.guards));
+    }
+    // DENY: the same key at B's endpoint is unknown, exactly like a key that exists nowhere
+    let foreign = adapter
+        .lookup_credential(&peer, &ask(0x46, 1, &akid)?)
+        .await;
+    let nowhere = adapter
+        .lookup_credential(&peer, &ask(0x45, 7, "NXZZZZZZZZZZZZZZZZZZ")?)
+        .await;
+    match (foreign, nowhere) {
+        (Err(f), Err(n))
+            if f.code() == n.code() && f.code() == nv_stx_errors::auz::AUZ_CREDENTIAL_UNKNOWN =>
+        {
+            Ok(())
+        }
+        (Err(f), _) if f.code() == nv_stx_errors::auz::AUZ_SERVICE_NOT_ASSIGNED => {
+            // namespace B is not assigned in S9Assigned only if the lb node differs; S9Assigned assigns node 0x4C to
+            // every namespace, so this is not expected
+            Err("B's endpoint refused as unassigned, not as an unknown key".into())
+        }
+        (f, n) => Err(format!(
+            "foreign {:?} / nowhere {:?}",
+            f.map(|_| ()).map_err(|e| e.code()),
+            n.map(|_| ()).map_err(|e| e.code())
+        )),
+    }
 }
 
 // --- S9 (SEAM-03 0.17, D12 part 3b): the LB adapter's ReadPolicyState over a real TiKV snapshot ------------------------
@@ -748,20 +901,27 @@ impl ServiceAssignments for S9Assigned {
 /// tenant mirror at 2, all in namespace A only.
 struct S9StandIns {
     a: NamespaceScope,
-    credential: CredentialId,
-    akid: Vec<u8>,
+}
+
+/// The run's `TikvAuthority` borrowed as the adapter's store port.
+struct S9Store<'a>(&'a TikvAuthority);
+
+impl PolicyStateStore for S9Store<'_> {
+    type Snapshot = <TikvAuthority as PolicyStateStore>::Snapshot;
+    async fn snapshot(&self) -> Result<Self::Snapshot, MdError> {
+        self.0.snapshot().await
+    }
+}
+
+/// A record-form access key ID (`NX` + 18 RFC 4648 base32, SEAM-03 §3.6.11 R17) unique to this run.
+fn record_akid(b: [u8; 16]) -> Vec<u8> {
+    const B32: &[u8; 32] = b"ABCDEFGHIJKLMNOPQRSTUVWXYZ234567";
+    let mut out = b"NX".to_vec();
+    out.extend((0..18usize).map(|i| B32[usize::from(b[i % 16] ^ (i as u8)) % 32]));
+    out
 }
 
 impl GuardStandIns for S9StandIns {
-    fn credential_generation(
-        &self,
-        s: &NamespaceScope,
-        c: &CredentialId,
-        akid: &[u8],
-    ) -> Option<NonZeroU64> {
-        (*s == self.a && *c == self.credential && akid == self.akid.as_slice())
-            .then_some(NonZeroU64::MIN.saturating_add(2))
-    }
     fn principal_mirror(&self, s: &NamespaceScope, p: &PrincipalId) -> Option<NonZeroU64> {
         (*s == self.a && p.as_bytes() == &[0x0F; 16]).then_some(NonZeroU64::MIN.saturating_add(8))
     }
@@ -790,7 +950,7 @@ async fn s9_read_policy_state(auth: &TikvAuthority, raw: &TransactionClient) -> 
         .map(|x| format!("{x:02x}"))
         .collect();
     let name = format!("s9-{suffix}").into_bytes();
-    let akid = format!("NXS9{}", suffix.to_uppercase()).into_bytes();
+    let akid = record_akid(run_bytes(0xE9)?);
     let doc = br#"{"version":"nv-stx-bucket-policy/1","statements":[]}"#.to_vec();
     let ctx = BucketContext {
         bucket,
@@ -889,13 +1049,45 @@ async fn s9_read_policy_state(auth: &TikvAuthority, raw: &TransactionClient) -> 
         },
     )
     .await?;
+    // the credential's real 0x08 record at generation 3 (R17, since 0.21), coupled with its 0x45 row (R18); the
+    // adapter reads the generation from it (no stand-in). Its sealed secret is filler: S9 never opens it
+    put_owned(
+        raw,
+        &a,
+        S3CredentialKey {
+            access_key_id: akid.clone(),
+        }
+        .encode_in(&a)
+        .map_err(md)?,
+        &S3CredentialBody {
+            credential_id: cred.as_bytes().to_vec(),
+            access_key_id: akid.clone(),
+            principal_id: vec![0x0F; 16],
+            kind: StoredKind::Permanent as i32,
+            restriction: None,
+            sealed_secret: Some(StoredSealed {
+                key_id: 1,
+                nonce: vec![0x11; 12],
+                ciphertext: vec![0x22; 30],
+                tag: vec![0x33; 16],
+            }),
+            state: StoredState::Active as i32,
+            credential_generation: 3,
+            created_at_ms: 1,
+            expires_at_ms: None,
+        },
+    )
+    .await?;
 
-    let adapter = LbAdapter::new(S9Endpoints { a, b }, S9Assigned, ());
-    let stand = S9StandIns {
-        a,
-        credential: cred,
-        akid,
-    };
+    let stand = S9StandIns { a };
+    let adapter = LbAdapter::new(AdapterPorts {
+        endpoints: S9Endpoints { a, b },
+        assignments: S9Assigned,
+        store: S9Store(auth),
+        guards: stand,
+        opener: (),
+        clock: (),
+    });
     let peer = ServiceInstanceRef {
         node: ids(NodeId::from_bytes([0x4C; 16]), "node")?,
         role: ServiceRole::Lb,
@@ -920,17 +1112,13 @@ async fn s9_read_policy_state(auth: &TikvAuthority, raw: &TransactionClient) -> 
             bucket: bucket_name,
         })
     };
-    let (adapter, peer, stand) = (&adapter, &peer, &stand);
+    let (adapter, peer) = (&adapter, &peer);
     let ask = |r: ReadPolicyState| async move {
         let bytes = encode_read_policy_state(&r).map_err(|e| format!("request: {e:?}"))?;
-        Ok::<_, String>(
-            match adapter.read_policy_state(peer, &bytes, auth, stand).await {
-                Ok(b) => {
-                    Ok(decode_policy_state_answer(&b, &r).map_err(|e| format!("answer: {e:?}"))?)
-                }
-                Err(e) => Err(e.code()),
-            },
-        )
+        Ok::<_, String>(match adapter.read_policy_state(peer, &bytes).await {
+            Ok(b) => Ok(decode_policy_state_answer(&b, &r).map_err(|e| format!("answer: {e:?}"))?),
+            Err(e) => Err(e.code()),
+        })
     };
     // PRESERVE: A's endpoint
     let ans = ask(request(0x45, 7, keys.clone(), Some(name.clone()))?)

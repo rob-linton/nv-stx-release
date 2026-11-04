@@ -8,3 +8,5 @@ pub mod record_directory;
 // The ReadPolicyState read set: BucketNameCatalog 0x02, BucketRecord 0x03, PolicyDocument 0x06 and S3CredentialById
 // 0x45 (SEAM-03 0.16 §3.6.11, R13-R16).
 pub mod policy_state;
+// The S3Credential 0x08 body (SEAM-03 0.21 §3.6.11, R17).
+pub mod credential;

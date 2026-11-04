@@ -472,6 +472,8 @@ fn schema_ids_match_the_generated_registry() {
         ns(0x03, 0x0309, "BucketRecord"),
         ns(0x05, PolicyStripe::SCHEMA_ID, "PolicyStripe"),
         ns(0x06, 0x030A, "PolicyDocument"),
+        // 0.21: the S3Credential body (s3-credential.v1.proto, R17)
+        ns(0x08, 0x030C, "S3CredentialBody"),
         ns(0x10, ObjectHead::SCHEMA_ID, "ObjectHead"),
         ns(0x11, ObjectVersion::SCHEMA_ID, "ObjectVersion"),
         ns(0x16, PublicationMarker::SCHEMA_ID, "PublicationMarker"),

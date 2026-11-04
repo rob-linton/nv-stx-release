@@ -45,8 +45,11 @@ use nv_stx_metadata::authority::{
 };
 use nv_stx_metadata::error::MdCodecError;
 use nv_stx_metadata::families::validate_key;
-use nv_stx_metadata::key::{DomainClass, read_header};
-use nv_stx_metadata::records::policy_state::{BucketNameEntry, BucketRecord, BucketState};
+use nv_stx_metadata::key::{DomainClass, KeyHeader, read_header};
+use nv_stx_metadata::records::credential::S3CredentialBody;
+use nv_stx_metadata::records::policy_state::{
+    BucketNameEntry, BucketRecord, BucketState, S3CredentialById,
+};
 use nv_stx_metadata::records::publication::{
     EntryKind, ObjectHead, ObjectVersion, PublicVersionKind, PublicationMarker, decode_object_head,
 };
@@ -54,7 +57,7 @@ use nv_stx_metadata::value::{
     FLAG_EXTERNAL_BODY, ValueHeader, ValueProtection, decode_value, encode_value,
 };
 use nv_stx_types::id::{CommitId, InternalGenerationId, NamespaceId, TenantId};
-use nv_stx_types::{PublicVersionSelector, VersionKind};
+use nv_stx_types::{NamespaceScope, PublicVersionSelector, VersionKind};
 use tikv_client::{CheckLevel, TimestampExt, Transaction, TransactionClient, TransactionOptions};
 
 /// What a buffered write expects to find at commit time.
@@ -163,6 +166,9 @@ const FAMILY_BUCKET_ENCRYPTION_PROFILE: u8 = 0xC1;
 const FAMILY_BUCKET_TRANSFORM_CONFIG: u8 = 0xC2;
 const FAMILY_BUCKET_NAME_CATALOG: u8 = 0x02;
 const FAMILY_BUCKET_RECORD: u8 = 0x03;
+/// S3Credential and S3CredentialById family tags (SEAM-03 §3.4.4; coupled by §3.6.11 R18, 0.21).
+const FAMILY_S3_CREDENTIAL: u8 = nv_stx_metadata::authority::FAMILY_S3_CREDENTIAL;
+const FAMILY_S3_CREDENTIAL_BY_ID: u8 = nv_stx_metadata::authority::FAMILY_S3_CREDENTIAL_BY_ID;
 
 /// One buffered mutation as [`check_bucket_context_coupling`] sees it: its key and, for a put, the body's
 /// `schema_version` and bytes (a delete has none).
@@ -181,6 +187,16 @@ pub struct CoupledWrite<'a> {
 /// - (0.18) A `0x02` delete needs a `0x03` put in the same namespace (its key holds the name only, and the check reads
 ///   no stored state, so it cannot name the bucket).
 ///
+/// The same write-set check enforces §3.6.11 R18 (0.21, lane nv-stx's #522 advisory 2), the S3Credential `0x08` /
+/// S3CredentialById `0x45` coupling:
+/// - a `0x08` put needs a `0x45` put in its namespace keyed by the body's `credential_id`, whose body `access_key_id`
+///   equals the `0x08` key's;
+/// - a `0x45` put needs that matching `0x08` put;
+/// - a `0x08` delete needs a `0x45` delete in its namespace, and a `0x45` delete a `0x08` delete (a delete has no body,
+///   so the two pair by namespace only).
+///
+/// For every coupled family only each key's LAST mutation counts.
+///
 /// # Errors
 /// `MD_VALUE_MALFORMED` (a writer never stores what a reader refuses) for an uncoupled change, or a key or body of
 /// those families that does not decode.
@@ -196,6 +212,10 @@ pub fn check_bucket_context_coupling<'a>(
     let mut record_last: Vec<(_, [u8; 16], Option<bool>)> = Vec::new();
     // 0x02: key -> (tenant, namespace) and Some(bucket named) for a final put, None for a final delete
     let mut catalog_last: Vec<(&[u8], _, Option<[u8; 16]>)> = Vec::new();
+    // 0x08: (tenant, namespace, access_key_id from the key) -> Some(credential_id) for a final put, None for a delete
+    let mut credential_last: Vec<CredentialWrite> = Vec::new();
+    // 0x45: (tenant, namespace, credential_id from the key) -> Some(access_key_id) for a final put, None for a delete
+    let mut by_id_last: Vec<ByIdWrite> = Vec::new();
     for w in writes {
         let (h, mut r) = read_header(w.key)?;
         if h.domain != DomainClass::Namespace {
@@ -233,9 +253,35 @@ pub fn check_bucket_context_coupling<'a>(
                 catalog_last.retain(|(k, _, _)| *k != w.key);
                 catalog_last.push((w.key, ns, named));
             }
+            (FAMILY_S3_CREDENTIAL, put) => {
+                let akid = r.esc()?;
+                let credential = match put {
+                    Some((version, body)) => {
+                        let b = S3CredentialBody::decode_body(body, version)?;
+                        Some(b.credential_id.as_slice().try_into().map_err(|_| {
+                            MdCodecError::ValueMalformed("credential_id is not 16 bytes")
+                        })?)
+                    }
+                    None => None,
+                };
+                credential_last.retain(|(n, a, _)| !(*n == ns && *a == akid));
+                credential_last.push((ns, akid, credential));
+            }
+            (FAMILY_S3_CREDENTIAL_BY_ID, put) => {
+                let credential = r.id()?;
+                let akid = match put {
+                    Some((version, body)) => {
+                        Some(S3CredentialById::decode_body(body, version)?.access_key_id)
+                    }
+                    None => None,
+                };
+                by_id_last.retain(|(n, c, _)| !(*n == ns && *c == credential));
+                by_id_last.push((ns, credential, akid));
+            }
             _ => {}
         }
     }
+    check_credential_coupling(&credential_last, &by_id_last)?;
     // SEAM-03 INV-MD-38: a BucketContext input never changes without its BucketRecord rewritten in the same commit
     if inputs.iter().any(|b| !records.contains(b)) {
         return Err(MdCodecError::ValueMalformed(
@@ -273,6 +319,72 @@ pub fn check_bucket_context_coupling<'a>(
             "a bucket catalog entry deleted without a BucketRecord write",
         )
         .into());
+    }
+    Ok(())
+}
+
+/// The `(tenant, namespace)` of a namespace-domain key header.
+type NsOf = (Option<[u8; 16]>, Option<[u8; 16]>);
+/// A `0x08` key's last mutation: its namespace, the key's `access_key_id`, and the body's `credential_id` for a put
+/// (`None` for a delete).
+type CredentialWrite = (NsOf, Vec<u8>, Option<[u8; 16]>);
+/// A `0x45` key's last mutation: its namespace, the key's `credential_id`, and the body's `access_key_id` for a put
+/// (`None` for a delete).
+type ByIdWrite = (NsOf, [u8; 16], Option<Vec<u8>>);
+
+/// SEAM-03 §3.6.11 R18 (0.21) over each key's last mutation: the S3Credential `0x08` (by `access_key_id`, with the
+/// body's `credential_id` for a put) and S3CredentialById `0x45` (by `credential_id`, with the body's `access_key_id`
+/// for a put) writes of one transaction.
+fn check_credential_coupling(
+    credential_last: &[CredentialWrite],
+    by_id_last: &[ByIdWrite],
+) -> Result<(), MdError> {
+    let refuse = |why: &'static str| -> MdError { MdCodecError::ValueMalformed(why).into() };
+    // SEAM-03 INV-MD-38: R18, a credential and its by-id index row are written in one transaction or not at all
+    for (ns, akid, credential) in credential_last {
+        match credential {
+            Some(c) => {
+                let indexed = by_id_last
+                    .iter()
+                    .any(|(n, k, a)| n == ns && k == c && a.as_ref() == Some(akid));
+                if !indexed {
+                    return Err(refuse(
+                        "an S3Credential written without its matching S3CredentialById",
+                    ));
+                }
+            }
+            None => {
+                if !by_id_last.iter().any(|(n, _, a)| n == ns && a.is_none()) {
+                    return Err(refuse(
+                        "an S3Credential deleted without an S3CredentialById delete",
+                    ));
+                }
+            }
+        }
+    }
+    for (ns, c, akid) in by_id_last {
+        match akid {
+            Some(a) => {
+                let stored = credential_last
+                    .iter()
+                    .any(|(n, k, cred)| n == ns && k == a && cred.as_ref() == Some(c));
+                if !stored {
+                    return Err(refuse(
+                        "an S3CredentialById written without its matching S3Credential",
+                    ));
+                }
+            }
+            None => {
+                if !credential_last
+                    .iter()
+                    .any(|(n, _, cred)| n == ns && cred.is_none())
+                {
+                    return Err(refuse(
+                        "an S3CredentialById deleted without an S3Credential delete",
+                    ));
+                }
+            }
+        }
     }
     Ok(())
 }
@@ -373,6 +485,25 @@ fn check_self_key<R: Record>(scope: &MetadataScope, record: &R, key: &[u8]) -> R
     }
 }
 
+/// §3.6.11 R17 (0.21): the scope-free half of [`check_self_key`], for [`decode_record`]. A body that names its own key
+/// (`Record::self_key_in`, S3CredentialBody's `access_key_id`) is read only under that key, in the key's own namespace;
+/// such a body under another domain (the `0x31` restore staging copy has no reader yet) is refused, never read
+/// unchecked.
+fn check_self_key_in<R: Record>(kh: &KeyHeader, record: &R, key: &[u8]) -> Result<(), MdError> {
+    let (Some(t), Some(n)) = (kh.tenant, kh.namespace) else {
+        return Ok(());
+    };
+    let ns = NamespaceScope {
+        tenant: TenantId::from_bytes(t).map_err(|_| malformed())?,
+        namespace: NamespaceId::from_bytes(n).map_err(|_| malformed())?,
+    };
+    // SEAM-03 INV-MD-38: R17, a credential body is never released under another credential's key
+    match record.self_key_in(&ns)? {
+        Some(own) if kh.domain != DomainClass::Namespace || own != key => Err(malformed()),
+        _ => Ok(()),
+    }
+}
+
 /// Decodes the stored `bytes` of `key` as an `R` under `scope`, with every §3.5 check before a field is used.
 fn decode<R: Record>(
     scope: &MetadataScope,
@@ -402,6 +533,7 @@ pub(crate) fn decode_record<R: Record>(key: &[u8], bytes: &[u8]) -> Result<Versi
     }
     check_header_rules(v.header.family, v.header.record_revision, &v.body)?;
     let record = R::decode_body(&v.body, v.header.schema_version)?;
+    check_self_key_in(&kh, &record, key)?;
     Ok(Versioned {
         record,
         revision: v.header.record_revision,

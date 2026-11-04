@@ -1,5 +1,5 @@
 // x-nv-stx-seam: SEAM-03
-// x-nv-stx-seam-version: 0.20
+// x-nv-stx-seam-version: 0.21
 //
 // SEAM-03 §3.6.11 (0.9): body schemas v1 of the publication key set. Each message is the `body` of one §3.5 value
 // whose header names its `schema_id` (0x0301-0x0306) and `schema_version` 1. proto3, no `map`, field numbers never

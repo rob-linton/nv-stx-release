@@ -153,6 +153,43 @@ fn ca(cn: &str, today: i64) -> Result<CertifiedIssuer<'static, KeyPair>, String>
     CertifiedIssuer::self_signed(p, key).map_err(e2s)
 }
 
+/// The run's development trust domain, `dev-` + 1..=16 `[a-z0-9]` (SEAM-13 §3.12 ABNF, the form
+/// `nv_stx_identity::names` parses): the run tag's lowercase letters and digits, at most 16, `run` if none.
+pub(crate) fn run_domain(run: &str) -> String {
+    let id: String = run
+        .chars()
+        .filter(|c| c.is_ascii_alphanumeric())
+        .map(|c| c.to_ascii_lowercase())
+        .take(16)
+        .collect();
+    format!("dev-{}", if id.is_empty() { "run" } else { &id })
+}
+
+/// SAN URI 1 of a run leaf (SEAM-13 §3.12): the run's dev domain, a fresh random cluster and node ID per leaf in their
+/// SEAM-02 text forms (nothing in the fit run compares them across leaves), and the role. The CN label `role` maps onto the §3.12 role set: `tikv-pd` (the leaf PD and TiKV present) is
+/// role `metadata-tikv`; `storage/q/cp-019` keeps its qualifier, tagged with the run's ID.
+fn svc_uri(run: &str, role: &str) -> Result<String, String> {
+    use nv_stx_types::id::{ClusterId, NodeId};
+    let domain = run_domain(run);
+    let dev_id = domain.trim_start_matches("dev-");
+    let mut b = [0u8; 32];
+    aws_lc_rs::rand::fill(&mut b).map_err(|_| "random source".to_string())?;
+    // a random 16-byte ID is all-zero with negligible probability; set one bit so it never is (SEAM-02 INV-DM-24)
+    b[0] |= 1;
+    b[16] |= 1;
+    let (mut c, mut n) = ([0u8; 16], [0u8; 16]);
+    c.copy_from_slice(&b[..16]);
+    n.copy_from_slice(&b[16..]);
+    let cl = ClusterId::from_bytes(c).map_err(e2s)?.to_text();
+    let nd = NodeId::from_bytes(n).map_err(e2s)?.to_text();
+    let tail = match role {
+        "tikv-pd" => "metadata-tikv".to_string(),
+        "storage/q/cp-019" => format!("storage/q/cp-019.{dev_id}"),
+        other => other.to_string(),
+    };
+    Ok(format!("nvstx://{domain}/{cl}/node/{nd}/role/{tail}"))
+}
+
 fn leaf(
     issuer: &Issuer<'_, KeyPair>,
     run: &str,
@@ -163,7 +200,7 @@ fn leaf(
     let key = KeyPair::generate_for(&rcgen::PKCS_ECDSA_P256_SHA256).map_err(e2s)?;
     let mut p = CertificateParams::default();
     p.distinguished_name = dn(&format!("{role}.{run}")); // informational only (SEAM-13 §3.12)
-    let uri = format!("nvstx://dev/{run}/node/run-host/role/{role}");
+    let uri = svc_uri(run, role)?;
     p.subject_alt_names = vec![SanType::URI(Ia5String::try_from(uri).map_err(e2s)?)];
     if server {
         p.subject_alt_names.push(SanType::IpAddress(LOOPBACK));

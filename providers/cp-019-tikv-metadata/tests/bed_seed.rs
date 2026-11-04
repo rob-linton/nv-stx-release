@@ -1,0 +1,650 @@
+//! The bed seed tool (`examples/bed-seed-credential`), both halves, without a metadata store (the XO's Q1 (b) ruling:
+//! C2 tool side, C5; SEAM-03 0.21 OD-MD-29). Its real-TiKV half is scenario S10 of `tikv-pd-fit`.
+//!
+//! The "before any connection" claims are proven with a TCP listener standing in for PD that counts connections: a
+//! refusal leaves it at 0, and a seed that passes every gate connects to it (and then fails, since the stub is not PD).
+//!
+//! The tool judges its private files only by this process's own uid view (the bed source exposes no other; SEAM-13
+//! INV-ID-14, R1-T6 of the B1 review of #577), so these tests need a harness whose uid is mapped: in a user namespace
+//! that does not map it, every file is refused for ownership, by design. The unmapped refusal itself is proven by
+//! `b1_an_unmapped_seed_refuses_its_files_before_any_connection`, in a child `unshare -U` makes.
+// the B1 test reports on stderr which arm ran, and NO DATA when it cannot run here; its unshare -U child speaks to
+// the parent through stderr too
+#![allow(
+    clippy::unwrap_used,
+    clippy::expect_used,
+    clippy::panic,
+    clippy::indexing_slicing,
+    clippy::print_stderr
+)]
+
+#[allow(dead_code)]
+#[path = "../examples/tikv-pd-fit/pki.rs"]
+mod pki;
+#[allow(dead_code)]
+#[path = "../examples/bed-seed-credential/seed.rs"]
+mod seed;
+
+use std::ffi::OsString;
+use std::net::TcpListener;
+use std::os::unix::fs::PermissionsExt;
+use std::path::{Path, PathBuf};
+use std::sync::Arc;
+use std::sync::atomic::{AtomicUsize, Ordering};
+use std::time::Duration;
+
+use nv_stx_identity::names::svc_uri_of;
+use nv_stx_types::id::{ClusterId, EndpointId, NodeId};
+use rcgen::string::Ia5String;
+use rcgen::{
+    BasicConstraints, CertificateParams, CertifiedIssuer, DistinguishedName, DnType,
+    ExtendedKeyUsagePurpose, IsCa, Issuer, KeyPair, KeyUsagePurpose, SanType,
+};
+
+/// A private 0700 directory, removed on drop.
+struct Dir(PathBuf);
+
+impl Dir {
+    fn new(tag: &str) -> Self {
+        let p = std::env::temp_dir().join(format!("nvstx-bed-seed-{tag}-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&p);
+        std::fs::create_dir_all(&p).unwrap();
+        std::fs::set_permissions(&p, std::fs::Permissions::from_mode(0o700)).unwrap();
+        Self(p)
+    }
+    fn file(&self, name: &str, bytes: &[u8], mode: u32) -> PathBuf {
+        let p = self.0.join(name);
+        std::fs::write(&p, bytes).unwrap();
+        std::fs::set_permissions(&p, std::fs::Permissions::from_mode(mode)).unwrap();
+        p
+    }
+}
+
+impl Drop for Dir {
+    fn drop(&mut self) {
+        let _ = std::fs::remove_dir_all(&self.0);
+    }
+}
+
+fn dn(cn: &str) -> DistinguishedName {
+    let mut d = DistinguishedName::new();
+    d.push(DnType::CommonName, cn);
+    d
+}
+
+/// A meta-issuing CA and one client leaf of `domain` (SEAM-13 §3.12 URI 1, role `storage/q/cp-019.t1`), as PEM
+/// files `ca.pem`, `cert.pem`, `key.pem` in `d`.
+fn pki_files(d: &Dir, domain: &str) -> (PathBuf, PathBuf, PathBuf) {
+    let ca_key = KeyPair::generate_for(&rcgen::PKCS_ECDSA_P256_SHA256).unwrap();
+    let mut p = CertificateParams::default();
+    p.distinguished_name = dn("meta-issuing-test");
+    p.is_ca = IsCa::Ca(BasicConstraints::Constrained(0));
+    p.key_usages = vec![KeyUsagePurpose::KeyCertSign];
+    let ca = CertifiedIssuer::self_signed(p, ca_key).unwrap();
+    let uri = format!(
+        "nvstx://{domain}/{}/node/{}/role/storage/q/cp-019.t1",
+        ClusterId::from_bytes([0x31; 16]).unwrap().to_text(),
+        NodeId::from_bytes([0x42; 16]).unwrap().to_text()
+    );
+    let key = KeyPair::generate_for(&rcgen::PKCS_ECDSA_P256_SHA256).unwrap();
+    let mut l = CertificateParams::default();
+    l.distinguished_name = dn("storage/q/cp-019.t1");
+    l.subject_alt_names = vec![SanType::URI(Ia5String::try_from(uri).unwrap())];
+    l.is_ca = IsCa::ExplicitNoCa;
+    l.key_usages = vec![KeyUsagePurpose::DigitalSignature];
+    l.extended_key_usages = vec![ExtendedKeyUsagePurpose::ClientAuth];
+    l.use_authority_key_identifier_extension = true;
+    let i: &Issuer<'_, KeyPair> = &ca;
+    let cert = l.signed_by(&key, i).unwrap();
+    (
+        d.file("ca.pem", pem("CERTIFICATE", ca.der()).as_bytes(), 0o644),
+        d.file("cert.pem", pem("CERTIFICATE", cert.der()).as_bytes(), 0o644),
+        d.file(
+            "key.pem",
+            pem("PRIVATE KEY", &key.serialize_der()).as_bytes(),
+            0o600,
+        ),
+    )
+}
+
+/// RFC 7468 PEM of `der` (rcgen is built without its `pem` feature here).
+fn pem(label: &str, der: &[u8]) -> String {
+    const A: &[u8; 64] = b"ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789+/";
+    let mut b64 = String::new();
+    for c in der.chunks(3) {
+        let n = c.len();
+        let v = (u32::from(c[0]) << 16)
+            | (u32::from(*c.get(1).unwrap_or(&0)) << 8)
+            | u32::from(*c.get(2).unwrap_or(&0));
+        for i in 0..4 {
+            b64.push(if i <= n {
+                char::from(A[((v >> (18 - 6 * i)) & 63) as usize])
+            } else {
+                '='
+            });
+        }
+    }
+    let mut out = format!("-----BEGIN {label}-----\n");
+    for line in b64.as_bytes().chunks(64) {
+        out.push_str(std::str::from_utf8(line).unwrap());
+        out.push('\n');
+    }
+    out.push_str(&format!("-----END {label}-----\n"));
+    out
+}
+
+/// The 40-character canonical base64 text of a 30-byte secret (no `+`, `/` or padding needed for this one).
+const SECRET_TEXT: &str = "Q1BedSeedSecretForTestsOnly0123456789ABC";
+
+#[test]
+fn harness_the_test_secret_is_a_canonical_40_character_text() {
+    // the oracle for every secret-file case below: without this, a refusal could come from a bad fixture
+    assert_eq!(SECRET_TEXT.len(), 40);
+}
+
+/// A PD stand-in that counts connections and closes each at once.
+fn pd_stub() -> (String, Arc<AtomicUsize>) {
+    let l = TcpListener::bind("127.0.0.1:0").unwrap();
+    let addr = l.local_addr().unwrap().to_string();
+    let n = Arc::new(AtomicUsize::new(0));
+    let c = Arc::clone(&n);
+    std::thread::spawn(move || {
+        for s in l.incoming() {
+            c.fetch_add(1, Ordering::SeqCst);
+            drop(s);
+        }
+    });
+    (addr, n)
+}
+
+struct Inputs {
+    d: Dir,
+    pd: String,
+    ca: PathBuf,
+    cert: PathBuf,
+    key: PathBuf,
+    secret: PathBuf,
+    seal: PathBuf,
+    token: PathBuf,
+    emit: PathBuf,
+}
+
+fn inputs(tag: &str, domain: &str, pd: &str) -> Inputs {
+    let d = Dir::new(tag);
+    let (ca, cert, key) = pki_files(&d, domain);
+    let secret = d.file("secret", SECRET_TEXT.as_bytes(), 0o600);
+    // key files hold the 32-byte key as 64 lowercase hex characters (an SSM parameter is text)
+    let seal = d.file("seal-1", "6b".repeat(32).as_bytes(), 0o600);
+    let token = d.file("token-root-1", "7c".repeat(32).as_bytes(), 0o600);
+    let emit = d.0.join("bed-source.json");
+    Inputs {
+        d,
+        pd: pd.to_string(),
+        ca,
+        cert,
+        key,
+        secret,
+        seal,
+        token,
+        emit,
+    }
+}
+
+fn argv(i: &Inputs, extra: &[(&str, &str)]) -> Vec<OsString> {
+    let p = |x: &Path| x.display().to_string();
+    let mut v = vec![
+        ("--pd", i.pd.clone()),
+        ("--ca", p(&i.ca)),
+        ("--cert", p(&i.cert)),
+        ("--key", p(&i.key)),
+        (
+            "--endpoint-id",
+            EndpointId::from_bytes([0x45; 16]).unwrap().to_text(),
+        ),
+        ("--endpoint-generation", "7".to_string()),
+        (
+            "--lb-node",
+            NodeId::from_bytes([0x4C; 16]).unwrap().to_text(),
+        ),
+        ("--secret-file", p(&i.secret)),
+        ("--seal-key-file", p(&i.seal)),
+        ("--seal-key-id", "1".to_string()),
+        ("--token-root-key-file", p(&i.token)),
+        ("--emit-bed-source", p(&i.emit)),
+    ];
+    for (k, val) in extra {
+        if let Some(e) = v.iter_mut().find(|(f, _)| f == k) {
+            e.1 = (*val).to_string();
+        } else {
+            v.push((k, (*val).to_string()));
+        }
+    }
+    v.into_iter()
+        .flat_map(|(f, val)| [OsString::from(f), OsString::from(val)])
+        .collect()
+}
+
+fn run(args: Vec<OsString>) -> (i32, String, String) {
+    let (mut out, mut err) = (Vec::new(), Vec::new());
+    let code = seed::run_with(args, &mut out, &mut err, &seed::TikvWriter);
+    (
+        code,
+        String::from_utf8(out).unwrap(),
+        String::from_utf8(err).unwrap(),
+    )
+}
+
+/// Waits briefly for the stub to see what it will see (a refused run sees nothing; give a connection time to land).
+fn settle() {
+    std::thread::sleep(Duration::from_millis(200));
+}
+
+#[test]
+fn usage_errors_exit_2() {
+    let (pd, _) = pd_stub();
+    let i = inputs("usage", "dev-t1", &pd);
+    assert_eq!(run(vec![]).0, seed::EXIT_USAGE);
+    let mut a = argv(&i, &[]);
+    a.extend([OsString::from("--secret"), OsString::from("x")]);
+    assert_eq!(run(a).0, seed::EXIT_USAGE, "unknown flag");
+    let mut a = argv(&i, &[]);
+    a.truncate(a.len() - 2);
+    assert_eq!(run(a).0, seed::EXIT_USAGE, "missing --emit-bed-source");
+    let mut a = argv(&i, &[]);
+    a.extend([OsString::from("--pd"), OsString::from("127.0.0.1:1")]);
+    assert_eq!(run(a).0, seed::EXIT_USAGE, "a flag given twice");
+    assert_eq!(
+        run(argv(&i, &[("--endpoint-generation", "0")])).0,
+        seed::EXIT_USAGE
+    );
+}
+
+#[test]
+fn c5_no_flag_carries_a_secret() {
+    // every secret input is a file: the flag table has no flag that takes a secret value
+    for f in seed::FLAGS {
+        let secretish = ["secret", "seal-key", "token-root", "key"]
+            .iter()
+            .any(|w| f.contains(w));
+        assert!(
+            !secretish || f.ends_with("-file") || *f == "--key" || *f == "--seal-key-id",
+            "{f}"
+        );
+    }
+    // `--key` is the TLS key's path (rustls reads it), `--seal-key-id` a member number: neither is key material
+    assert!(seed::FLAGS.contains(&"--secret-file") && !seed::FLAGS.contains(&"--secret"));
+}
+
+#[test]
+fn c2_a_production_or_bare_dev_leaf_is_refused_before_any_connection() {
+    for (tag, domain) in [("prod", "prod"), ("bare", "dev")] {
+        let (pd, conns) = pd_stub();
+        let i = inputs(tag, domain, &pd);
+        let (code, out, err) = run(argv(&i, &[]));
+        settle();
+        assert_eq!(code, seed::EXIT_REFUSED, "{domain}: {err}");
+        assert_eq!(conns.load(Ordering::SeqCst), 0, "{domain}: connected");
+        assert!(out.is_empty());
+        assert!(!i.emit.exists(), "{domain}: a fragment was left");
+    }
+}
+
+#[test]
+fn deny_bad_private_files_and_a_mismatched_domain_before_any_connection() {
+    let (pd, conns) = pd_stub();
+    let i = inputs("files", "dev-t1", &pd);
+    let open = i.d.file("open", SECRET_TEXT.as_bytes(), 0o644);
+    let short = i.d.file("short", &SECRET_TEXT.as_bytes()[..39], 0o600);
+    let dash = i.d.file(
+        "dash",
+        "Q1BedSeedSecretForTestsOnly0123456789A-C".as_bytes(),
+        0o600,
+    );
+    // raw key bytes, not the 64-hex text form
+    let seal31 = i.d.file("seal31", &[0x6B; 32], 0o600);
+    // each case names the reason it must be refused for, so a refusal for another reason fails the test
+    let cases: Vec<(&str, Vec<OsString>, &str)> = vec![
+        (
+            "secret 0644",
+            argv(&i, &[("--secret-file", &open.display().to_string())]),
+            "must be mode 0600 or tighter",
+        ),
+        (
+            "secret 39 chars",
+            argv(&i, &[("--secret-file", &short.display().to_string())]),
+            "40-character canonical base64",
+        ),
+        (
+            "secret not base64",
+            argv(&i, &[("--secret-file", &dash.display().to_string())]),
+            "40-character canonical base64",
+        ),
+        (
+            "seal key as raw bytes",
+            argv(&i, &[("--seal-key-file", &seal31.display().to_string())]),
+            "is not exactly 64 lowercase hex characters",
+        ),
+        (
+            "--trust-domain differs",
+            argv(&i, &[("--trust-domain", "dev-t2")]),
+            "--trust-domain differs",
+        ),
+    ];
+    for (what, a, why) in cases {
+        let (code, out, err) = run(a);
+        assert_eq!(code, seed::EXIT_REFUSED, "{what}: {err}");
+        assert!(
+            err.contains(why),
+            "{what}: refused for another reason: {err}"
+        );
+        assert!(out.is_empty(), "{what}");
+        // the refusal never echoes the secret
+        assert!(
+            !err.contains(SECRET_TEXT) && !err.contains("SeedSecret"),
+            "{what}: {err}"
+        );
+    }
+    settle();
+    assert_eq!(conns.load(Ordering::SeqCst), 0, "a refused run connected");
+}
+
+/// The child's argv travels in this variable, each argument hex-encoded and the arguments comma-separated (an
+/// environment value cannot hold NUL); its presence makes the test the child.
+const UNMAPPED_CHILD: &str = "NVSTX_BED_SEED_UNMAPPED_CHILD_ARGV";
+const UNMAPPED_TEST: &str = "b1_an_unmapped_seed_refuses_its_files_before_any_connection";
+
+#[test]
+fn b1_an_unmapped_seed_refuses_its_files_before_any_connection() {
+    use std::os::unix::ffi::{OsStrExt, OsStringExt};
+    // B1 (owner review), the tool's own half: in a user namespace that does not map this uid, every owner (root's
+    // included) reads as the overflow uid, so the tool refuses its good 0600 files for ownership, before any
+    // connection. The child is this test binary re-run by `unshare -U` (unprivileged, no mapping written); the
+    // namespace is confirmed unmapped by `/proc/self/uid_map`, a source the product does not read.
+    if let Some(packed) = std::env::var_os(UNMAPPED_CHILD) {
+        eprintln!("nvstx-b1-child: start");
+        let map =
+            std::fs::read_to_string("/proc/self/uid_map").expect("harness: /proc/self/uid_map");
+        if !map.trim().is_empty() {
+            eprintln!("nvstx-b1-child: mapped");
+            return;
+        }
+        let unhex = |h: &[u8]| -> Vec<u8> {
+            h.chunks(2)
+                .map(|p| u8::from_str_radix(std::str::from_utf8(p).unwrap(), 16).unwrap())
+                .collect()
+        };
+        let args: Vec<OsString> = packed
+            .as_bytes()
+            .split(|b| *b == b',')
+            .map(|a| OsString::from_vec(unhex(a)))
+            .collect();
+        let (code, out, err) = run(args);
+        assert_eq!(code, seed::EXIT_REFUSED, "{err}");
+        assert!(
+            err.contains("cannot establish file ownership"),
+            "refused for another reason: {err}"
+        );
+        assert!(out.is_empty());
+        eprintln!("nvstx-b1-child: refused");
+        return;
+    }
+    let (pd, conns) = pd_stub();
+    let i = inputs("unmapped", "dev-t1", &pd);
+    // PRESERVE first: in this (mapped) process the same files and arguments pass every gate and are written
+    let rec = Recording::default();
+    let (mut out, mut err) = (Vec::new(), Vec::new());
+    let code = seed::run_with(argv(&i, &[]), &mut out, &mut err, &rec);
+    let err = String::from_utf8(err).unwrap();
+    assert_eq!(code, seed::EXIT_WRITTEN, "good files refused here: {err}");
+    assert!(i.emit.exists(), "the mapped run emitted no fragment");
+    std::fs::remove_file(&i.emit).unwrap();
+    let packed = argv(&i, &[])
+        .iter()
+        .map(|a| {
+            a.as_bytes()
+                .iter()
+                .map(|b| format!("{b:02x}"))
+                .collect::<String>()
+        })
+        .collect::<Vec<_>>()
+        .join(",");
+    let exe = std::env::current_exe().expect("harness: current_exe");
+    let child = std::process::Command::new("unshare")
+        .arg("-U")
+        .arg(&exe)
+        .args(["--exact", UNMAPPED_TEST, "--nocapture", "--test-threads=1"])
+        .env(UNMAPPED_CHILD, packed)
+        .output();
+    let child = match child {
+        Ok(c) => c,
+        // only a missing `unshare` is a gap of this leg; any other spawn error is this harness's own fault
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => {
+            eprintln!("NO DATA: b1 unmapped seed: no unshare on this leg ({e})");
+            return;
+        }
+        Err(e) => panic!("harness: the unmapped child cannot be spawned: {e}"),
+    };
+    let stderr = String::from_utf8_lossy(&child.stderr);
+    if !stderr.contains("nvstx-b1-child: start") {
+        // the child never reached this test. Only unshare's own refusal (no unprivileged user namespaces, or an already
+        // unmapped harness: it exits non-zero, names itself and runs nothing) is a gap of this leg; a child that ran
+        // and found no test (a wrong --exact name) is this harness's bug, never NO DATA
+        let stdout = String::from_utf8_lossy(&child.stdout);
+        assert!(
+            !child.status.success()
+                && stderr.trim_start().starts_with("unshare:")
+                && !stdout.contains("running "),
+            "harness: the unmapped child ran no test (exit {:?}): {stdout} {stderr}",
+            child.status.code()
+        );
+        eprintln!("NO DATA: b1 unmapped seed: unshare refused here: {stderr}");
+        return;
+    }
+    if stderr.contains("nvstx-b1-child: mapped") {
+        eprintln!("NO DATA: b1 unmapped seed: unshare -U gave a mapped namespace");
+        return;
+    }
+    assert!(
+        child.status.success(),
+        "the unmapped child failed: {stderr}"
+    );
+    assert!(
+        stderr.contains("nvstx-b1-child: refused"),
+        "the child did not refuse: {stderr}"
+    );
+    settle();
+    // the child's writer is the real one: a gate it passed would have reached the stub
+    assert_eq!(
+        conns.load(Ordering::SeqCst),
+        0,
+        "the unmapped run connected"
+    );
+    assert!(!i.emit.exists(), "the unmapped run left a fragment");
+    eprintln!("b1 unmapped seed: the child ran unmapped and refused before any connection");
+}
+
+#[test]
+fn preserve_a_dev_leaf_with_good_files_passes_every_gate_and_only_then_connects() {
+    let (pd, conns) = pd_stub();
+    let i = inputs("ok", "dev-t1", &pd);
+    // a secret file with one trailing newline (what `ssm-secrets.py get --out` may write) is accepted
+    std::fs::write(&i.secret, format!("{SECRET_TEXT}\n")).unwrap();
+    let (code, out, err) = run(argv(&i, &[("--trust-domain", "dev-t1")]));
+    settle();
+    // the stub is not PD: the write fails after connecting, so nothing is reported and no fragment is left
+    assert_eq!(code, seed::EXIT_REFUSED, "{err}");
+    assert!(
+        conns.load(Ordering::SeqCst) >= 1,
+        "the gate passed but no connection was made: {err}"
+    );
+    assert!(err.contains("metadata store"), "{err}");
+    assert!(out.is_empty());
+    assert!(!i.emit.exists());
+    assert!(!err.contains(SECRET_TEXT), "{err}");
+}
+
+/// Records what the tool would write to TiKV (the real write is scenario S10's), so the success path runs end to end.
+#[derive(Default)]
+struct Recording(std::sync::Mutex<Vec<nv_stx_auth::s3cred::S3CredentialRecord>>);
+
+impl seed::CredentialWriter for Recording {
+    fn write(
+        &self,
+        _a: &seed::Args,
+        rec: &nv_stx_auth::s3cred::S3CredentialRecord,
+    ) -> Result<(), String> {
+        // the rows the real write would insert must encode (codecs and the R18 pair) before anything is reported
+        nv_stx_cp_019_tikv_metadata::record_value::credential_rows(rec)
+            .map_err(|e| format!("rows: {:?}", e.code()))?;
+        self.0.lock().unwrap().push(rec.clone());
+        Ok(())
+    }
+}
+
+#[test]
+fn preserve_the_success_path_reports_ids_only_and_emits_a_loadable_fragment() {
+    use nv_stx_auth::s3cred::seal::RingSecretOpener;
+    use nv_stx_auth::s3cred::{CredentialKind, CredentialState, SecretOpener};
+    let (pd, conns) = pd_stub();
+    let i = inputs("success", "dev-t1", &pd);
+    let rec = Recording::default();
+    let (mut out, mut err) = (Vec::new(), Vec::new());
+    let code = seed::run_with(argv(&i, &[]), &mut out, &mut err, &rec);
+    let (out, err) = (
+        String::from_utf8(out).unwrap(),
+        String::from_utf8(err).unwrap(),
+    );
+    assert_eq!(code, seed::EXIT_WRITTEN, "{err}");
+    assert!(err.is_empty(), "{err}");
+    settle();
+    assert_eq!(
+        conns.load(Ordering::SeqCst),
+        0,
+        "the recording writer opens no connection"
+    );
+    // exactly one JSON line of exactly the six IDs
+    let lines: Vec<&str> = out.lines().collect();
+    assert_eq!(lines.len(), 1, "{out}");
+    let report: serde_json::Value = serde_json::from_str(lines[0]).unwrap();
+    let mut keys: Vec<&str> = report
+        .as_object()
+        .unwrap()
+        .keys()
+        .map(String::as_str)
+        .collect();
+    keys.sort_unstable();
+    assert_eq!(
+        keys,
+        [
+            "access_key_id",
+            "credential",
+            "namespace",
+            "principal",
+            "tenant",
+            "trust_domain"
+        ]
+    );
+    assert_eq!(report["trust_domain"], "dev-t1");
+    // the written record is the reported one, sealed under the seal key file's key, opening to the secret file's secret
+    let written = rec.0.lock().unwrap();
+    assert_eq!(written.len(), 1);
+    let r = &written[0];
+    assert_eq!(report["access_key_id"], r.access_key_id.as_str());
+    assert_eq!(report["credential"], r.credential_id.to_text());
+    assert_eq!(report["tenant"], r.scope.tenant.to_text());
+    assert_eq!(report["principal"], r.principal_id.to_text());
+    assert!(nv_stx_auth::s3cred::is_record_access_key_id(
+        &r.access_key_id
+    ));
+    assert_eq!(
+        (
+            r.kind,
+            r.state,
+            r.credential_generation.get(),
+            r.expires_at_ms
+        ),
+        (CredentialKind::Permanent, CredentialState::Active, 1, None)
+    );
+    let secret = seed::decode_secret_text(SECRET_TEXT.as_bytes()).unwrap();
+    let opener = RingSecretOpener::new([(1, zeroize::Zeroizing::new([0x6B; 32]))]).unwrap();
+    assert_eq!(
+        *opener
+            .open(r.scope, r.credential_id, &r.sealed_secret)
+            .unwrap(),
+        *secret
+    );
+    // no secret or key material in the output: the secret's text and hex, and both key files' hex
+    let secret_hex: String = secret.iter().map(|b| format!("{b:02x}")).collect();
+    for leak in [
+        SECRET_TEXT,
+        secret_hex.as_str(),
+        &"6b".repeat(32),
+        &"7c".repeat(32),
+    ] {
+        assert!(!out.contains(leak), "stdout leaks key material");
+    }
+    drop(written);
+    // the fragment: a new 0600 file naming the record's scope, the owner, explicit none, the lb node and key paths only
+    let md = std::fs::metadata(&i.emit).unwrap();
+    assert_eq!(md.permissions().mode() & 0o777, 0o600);
+    let text = std::fs::read_to_string(&i.emit).unwrap();
+    for leak in [
+        SECRET_TEXT,
+        secret_hex.as_str(),
+        &"6b".repeat(32),
+        &"7c".repeat(32),
+    ] {
+        assert!(!text.contains(leak), "the fragment leaks key material");
+    }
+    let f: serde_json::Value = serde_json::from_str(&text).unwrap();
+    assert_eq!(f["schema"], "nv-stx.bed-metadata-source.v1");
+    assert_eq!(f["trust_domain"], "dev-t1");
+    assert_eq!(f["endpoints"][0]["tenant"], report["tenant"]);
+    assert_eq!(f["endpoints"][0]["namespace"], report["namespace"]);
+    assert_eq!(f["endpoints"][0]["generation"], 7);
+    assert_eq!(
+        f["assignments"][0]["node"],
+        NodeId::from_bytes([0x4C; 16]).unwrap().to_text()
+    );
+    assert_eq!(f["namespaces"][0]["owner"], report["principal"]);
+    assert_eq!(f["namespaces"][0]["default_bucket_profile"], "none");
+    assert_eq!(
+        f["s3_credential_seal"][0]["key_file"],
+        i.seal.display().to_string()
+    );
+    assert_eq!(
+        f["token_root"][0]["key_file"],
+        i.token.display().to_string()
+    );
+    // a second run onto the same fragment path is refused before anything is written (the file is never replaced)
+    let (code2, _, err2) = {
+        let (mut o, mut e) = (Vec::new(), Vec::new());
+        let c = seed::run_with(argv(&i, &[]), &mut o, &mut e, &rec);
+        (c, o, String::from_utf8(e).unwrap())
+    };
+    assert_eq!(code2, seed::EXIT_REFUSED, "{err2}");
+    assert_eq!(
+        rec.0.lock().unwrap().len(),
+        1,
+        "nothing written by the refused second run"
+    );
+}
+
+#[test]
+fn d7_every_fit_pki_leaf_uri_is_the_seam13_form() {
+    // the run tag of tikv-pd-fit (hyphens, uppercase) becomes `dev-` + up to 16 [a-z0-9]
+    assert_eq!(
+        pki::run_domain("Run-2026-11-04T0300Z-abc"),
+        "dev-run20261104t0300"
+    );
+    assert_eq!(pki::run_domain("---"), "dev-run");
+    let run = pki::RunPki::generate("fit-4b2c").unwrap();
+    for (what, der) in [
+        ("server", &run.server.cert_der),
+        ("client_meta", &run.client_meta.cert_der),
+        ("client_svc", &run.client_svc.cert_der),
+    ] {
+        let uri = svc_uri_of(der).unwrap_or_else(|c| panic!("{what}: {}", c.as_str()));
+        assert_eq!(uri.trust_domain(), "dev-fit4b2c", "{what}");
+    }
+}

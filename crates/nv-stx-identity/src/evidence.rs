@@ -117,6 +117,8 @@ pub enum IdCode {
     AdmissionExpired,
     /// The decision's lineage is revoked at the consumer's feed generation (§6.1; decision rule 2, 0.17).
     AdmissionRevoked,
+    /// A certificate of a service chain is outside its validity (§6.1; §3.15 check 2; raised by `names`).
+    CertExpired,
 }
 
 impl IdCode {
@@ -144,6 +146,7 @@ impl IdCode {
             IdCode::AdmissionMissing => "ID_ADMISSION_MISSING",
             IdCode::AdmissionExpired => "ID_ADMISSION_EXPIRED",
             IdCode::AdmissionRevoked => "ID_ADMISSION_REVOKED",
+            IdCode::CertExpired => "ID_CERT_EXPIRED",
         }
     }
 }
