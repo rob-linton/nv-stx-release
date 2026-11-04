@@ -32,6 +32,9 @@ pub struct CodeEntry {
     /// `errors-registry` generator sets it only for a row of §3.21's "Approved per-code `http` overrides" table, read
     /// from the seam document (CT-ERR-01).
     http: u16,
+    /// The per-code S3 override (SEAM-20 §3.20): the S3 code and its SEAM-07 §3.23 status, or `None` for the kind's
+    /// default. The generator sets it only from the fragment's `s3` field, checked against SEAM-07 §3.23 (CT-ERR-01).
+    s3: Option<(&'static str, u16)>,
 }
 
 impl CodeEntry {
@@ -59,7 +62,21 @@ impl CodeEntry {
             message,
             status,
             http: 0,
+            s3: None,
         }
+    }
+
+    /// Used by the generated tables only, for a code whose fragment carries an `s3` override (SEAM-20 §3.20). The
+    /// status is the S3 code's SEAM-07 §3.23 catalogue status, which the generator reads from that document.
+    pub(crate) const fn with_s3(mut self, code: &'static str, status: u16) -> Self {
+        self.s3 = Some((code, status));
+        self
+    }
+
+    /// The per-code S3 override (SEAM-20 §3.20), or `None` when the code renders its kind's default. Used by
+    /// [`crate::map::s3::to_s3`].
+    pub const fn s3_override(&self) -> Option<(&'static str, u16)> {
+        self.s3
     }
 
     /// Used by the generated tables only, for a code with a SEAM-20 §3.21 approved `http` override (the generator
@@ -70,7 +87,8 @@ impl CodeEntry {
     }
 
     /// The approved per-code management HTTP status (SEAM-20 §3.21), or `None` when the code renders its kind's
-    /// status. It applies to the management problem document only: S3, RPC and CLI renderings stay kind-based.
+    /// status. It applies to the management problem document only: it never affects S3 (which follows SEAM-20 §3.20,
+    /// the kind default or the code's `s3`), RPC or CLI renderings.
     pub const fn http_override(&self) -> Option<u16> {
         if self.http == 0 {
             None
