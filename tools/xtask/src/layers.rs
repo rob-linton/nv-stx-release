@@ -6,7 +6,7 @@ use anyhow::{Context, Result, bail};
 use regex::Regex;
 use serde::Deserialize;
 use std::collections::{BTreeMap, BTreeSet};
-use std::path::Path;
+use std::path::{Path, PathBuf};
 
 /// One `[[forbidden]]` rule.
 #[derive(Debug, Clone, Deserialize)]
@@ -443,6 +443,15 @@ pub fn check(ws: &Workspace, layers: &Layers) -> Findings {
         // since a feature-unified build compiles them all)
         let mut files = Vec::new();
         for sub in ["src", "examples", "tests", "benches"] {
+            // SEAM-01 INV-WS-40: the walk does not follow a symlink, so a symlinked file or directory would compile
+            // unread by every scan here (a second copy of `mint.rs`, CT-WS-66): refuse it.
+            for s in package_symlinks(&p.dir.join(sub)) {
+                f.err(format!(
+                    "INV-WS-40: {}: a symlink inside a package is not read by the source scans; replace it with \
+                     the file it points to (CT-WS-66)",
+                    s.display()
+                ));
+            }
             for (path, text) in rust_sources(&p.dir.join(sub)) {
                 for e in kernel_only_constructor_violations(&p.name, &text) {
                     f.err(format!("INV-WS-40: {path}: {e}"));
@@ -3702,6 +3711,27 @@ pub fn buffer_seal_violations(pkg: &str, rel: &str, src: &str) -> Vec<String> {
     v.into_iter().collect()
 }
 
+/// Every symlink (file or directory) under `dir`, without following any (CT-WS-66, SEAM-01 0.59): the source walk
+/// skips them, so check-layers refuses them instead of reading past them.
+fn package_symlinks(dir: &Path) -> Vec<PathBuf> {
+    let mut out = Vec::new();
+    let mut stack = vec![dir.to_path_buf()];
+    while let Some(d) = stack.pop() {
+        let Ok(rd) = std::fs::read_dir(&d) else {
+            continue;
+        };
+        for e in rd.flatten() {
+            match e.file_type() {
+                Ok(t) if t.is_symlink() => out.push(e.path()),
+                Ok(t) if t.is_dir() => stack.push(e.path()),
+                _ => {}
+            }
+        }
+    }
+    out.sort();
+    out
+}
+
 /// The sealed names a re-export from an exempt place must not rename (CT-WS-66, SEAM-01 0.59).
 const BUFFER_SEALED_NAMES: [&str; 3] = ["mint", "seal_record", "set_written"];
 
@@ -3726,9 +3756,11 @@ const BUFFER_SEALED_NAMES: [&str; 3] = ["mint", "seal_record", "set_written"];
 /// here. Such a hop can still hide the module behind an alias, so `use` statements of every visibility are read for
 /// three more refusals: a rename of the module `mint` (`mint as m`, `mint::{self as m}`; a private rename of the fn
 /// `mint::mint` stays allowed), a glob through it (`mint::*`), and any macro metavariable. Every leaf of a grouped or
-/// nested `use` tree counts, across lines; a tree that does not parse and names a sealed entry point is refused. In
-/// nv-stx-transport a `#[path]` or `include!` whose target is the module `mint` (`mint.rs`, `mint/…`) is refused
-/// too: it compiles a second copy under another name.
+/// nested `use` tree counts, across lines; a tree that does not parse and names a sealed entry point is refused.
+/// The owner's structure keeps "inside mint" a file location and "under mint" a path segment: nv-stx-transport takes
+/// no `#[path]` (any spelling) and no `include!`, `mint` declares no public submodule (a private alias of one would
+/// carry the fn out), and no file outside `mint` defines a `fn mint` (a second copy of `mint.rs`, however made; a
+/// symlinked copy is refused by check-layers' symlink rule, since the walk skips symlinks).
 fn buffer_reexport_violations(
     pkg: &str,
     rel: &str,
@@ -3740,29 +3772,47 @@ fn buffer_reexport_violations(
     let why = "other packages would reach it under a name the CT-WS-66 scan does not refuse (SEAM-09 INV-TR-45)";
     let in_mint =
         pkg == "nv-stx-transport" && (rel == "src/mint.rs" || rel.starts_with("src/mint/"));
-    let (Ok(re), Ok(path_attr), Ok(include)) = (
+    let (Ok(re), Ok(path_attr), Ok(include), Ok(fn_mint), Ok(pub_mod)) = (
         Regex::new(
             r"(?:(\bpub)\s*(?:\(\s*([^)]*?)\s*\))?\s*|(\$)\s*[A-Za-z_][A-Za-z0-9_]*\s*)?\buse\b([^;]*);",
         ),
-        Regex::new(r#"#\s*\[\s*path\s*=\s*"([^"]*)""#),
-        Regex::new(r#"\binclude\s*!\s*[(\[{]\s*"([^"]*)""#),
+        Regex::new(r"#\s*!?\s*\[[^\]]*\bpath\s*="),
+        Regex::new(r"\binclude\s*!"),
+        Regex::new(r"\bfn\s+mint\b"),
+        Regex::new(r"\bpub\s*(?:\(\s*([^)]*?)\s*\))?\s*mod\b"),
     ) else {
         return vec![format!(
             "{pkg} {rel}: the CT-WS-66 re-export pattern did not compile"
         )];
     };
     if pkg == "nv-stx-transport" {
-        // Read on the source with comments kept as text: the target is a string, which `scan_code` blanks.
-        let text = map_rust_whitespace(src);
-        for (how, pat) in [("#[path]", &path_attr), ("include!", &include)] {
-            for c in pat.captures_iter(&text) {
-                let target = c.get(1).map_or("", |m| m.as_str());
-                let segs: Vec<&str> = target.split('/').collect();
-                let dirs = segs.get(..segs.len().saturating_sub(1)).unwrap_or_default();
-                if segs.last() == Some(&"mint.rs") || dirs.contains(&"mint") {
+        // The owner's module structure is what makes "inside mint" a file location and "under mint" a path segment:
+        // no `#[path]` (any spelling, `cfg_attr` included; read on `scan_code` text, so the target string does not
+        // matter) and no `include!` anywhere in the crate, no public submodule of `mint`, and no second `fn mint`
+        // (a copy of `mint.rs` under another name, however it was made).
+        if path_attr.is_match(&code) {
+            v.insert(format!(
+                "{pkg} {rel} uses #[path]: nv-stx-transport takes none, so the module mint cannot be compiled again \
+                 under another name or gain a child outside src/mint/; {why}"
+            ));
+        }
+        if include.is_match(&code) {
+            v.insert(format!(
+                "{pkg} {rel} uses include!: nv-stx-transport takes none, so the module mint cannot be compiled \
+                 again under another name; {why}"
+            ));
+        }
+        if !in_mint && fn_mint.is_match(&code) {
+            v.insert(format!(
+                "{pkg} {rel} defines a fn mint outside the module mint (a second copy under another name): {why}"
+            ));
+        }
+        if in_mint {
+            for c in pub_mod.captures_iter(&code) {
+                if c.get(1).map(|m| m.as_str()) != Some("self") {
                     v.insert(format!(
-                        "{pkg} {rel} re-exports the module mint as a second copy under another name, through \
-                         {how} \"{target}\": {why}"
+                        "{pkg} {rel} declares a public submodule of mint, which a private alias could carry out \
+                         of the module: {why}"
                     ));
                 }
             }
@@ -7420,12 +7470,20 @@ mod tests {
             (T, "src/lib.rs", "pub use mint::mint;"),
             (T, "src/lib.rs", "pub use self::mint::{self as m};"),
             // #ws66 gate HIGH: the fn reached from inside the module mint, then a child module re-exported
+            (T, "src/mint.rs", "mod alias {\n    pub use super::mint;\n}"),
+            (T, "src/mint.rs", "mod alias { pub use super::*; }"),
+            // #ws66 third gate HIGH: the owner's structure. No public submodule of mint (a private alias of one, at
+            // the root, would carry the fn out), no #[path] in any spelling, no include!, no second fn mint.
+            (T, "src/mint.rs", "pub mod alias;"),
+            (T, "src/mint/inner.rs", "pub(crate) mod deeper;"),
             (
                 T,
-                "src/mint.rs",
-                "pub mod alias {\n    pub use super::mint;\n}",
+                "src/lib.rs",
+                "#[cfg_attr(feature = \"mint\", path = \"mint.rs\")]\npub mod forge;",
             ),
-            (T, "src/mint.rs", "pub mod alias { pub use super::*; }"),
+            (T, "src/lib.rs", "#[path = r\"mint.rs\"]\nmod forge;"),
+            (T, "src/lib.rs", "#[path = \"window_impl.rs\"]\nmod window;"),
+            (T, "src/forge.rs", "pub fn mint<C>(c: C) -> C { c }"),
             (T, "src/mint/inner.rs", "pub use super::mint as _;"),
             (
                 T,
@@ -7527,8 +7585,13 @@ mod tests {
             ),
             (
                 T,
-                "src/lib.rs",
-                "#[path = \"window_impl.rs\"]\nmod window;\npub use crate::window::Window;",
+                "src/mint.rs",
+                "#[cfg(test)]\nmod tests;\npub(self) mod helper;\npub fn mint<C>(c: C) -> C { c }",
+            ),
+            (
+                T,
+                "src/local_ipc/seqpacket/tests.rs",
+                "let path = d.join(\"rpc.sock\");\nconst S: &str = include_str!(\"x.txt\");\nfn mint_window() {}",
             ),
             (T, "src/lib.rs", "pub use crate::buffer::{TypedBuf as};"),
             (T, "src/verify.rs", "fn t() { use crate::mint::mint; }"),
@@ -7537,7 +7600,6 @@ mod tests {
                 "src/resources/buffers/mod.rs",
                 "use nv_stx_transport::{mint, verify::seal_record};",
             ),
-            (T, "src/lib.rs", "include!(\"gen/tables.rs\");"),
             (
                 T,
                 "src/lib.rs",
@@ -7576,6 +7638,24 @@ mod tests {
                 "{src}"
             );
         }
+        // A symlinked file or directory inside a package is listed (check-layers refuses it: the source walk skips
+        // it, so `src/forge.rs -> mint.rs` would compile unread); a plain file and a plain directory are not.
+        let d = std::env::temp_dir().join(format!("nvstx-ct-ws-66-ln-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&d);
+        std::fs::create_dir_all(d.join("src/plain")).unwrap();
+        std::fs::write(d.join("src/mint.rs"), "pub fn mint() {}").unwrap();
+        std::fs::write(d.join("src/plain/x.rs"), "").unwrap();
+        std::os::unix::fs::symlink(d.join("src/mint.rs"), d.join("src/forge.rs")).unwrap();
+        std::os::unix::fs::symlink(d.join("src/plain"), d.join("src/linked")).unwrap();
+        let got = package_symlinks(&d.join("src"));
+        let _ = std::fs::remove_dir_all(&d);
+        assert_eq!(
+            got.iter()
+                .filter_map(|p| p.file_name())
+                .map(|n| n.to_string_lossy().into_owned())
+                .collect::<Vec<_>>(),
+            vec!["forge.rs".to_owned(), "linked".to_owned()]
+        );
     }
 
     /// CT-WS-65, nv-stx7 MED-1 on #614 (SEAM-01 0.53): a generic parameter or a type named after `TypedId`, a DM
