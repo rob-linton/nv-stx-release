@@ -39,7 +39,7 @@ impl CustodyProfile {
             CustodyProfile::DedicatedDpu => "kms-custody-dedicated-dpu",
             CustodyProfile::DedicatedHost => "kms-custody-dedicated-host",
             CustodyProfile::ExternalHsm => "kms-custody-external-hsm",
-            // SEAM-22 §3.25.1 / SEAM-15 §3.19: the registered wire string is unchanged by the 0.14 neutral name
+            // The registered wire string is unchanged by the 0.14 neutral name (SEAM-22 §3.25.1, SEAM-15 §3.19)
             CustodyProfile::HardwareSealedBootstrap => "kms-custody-tpm-bootstrap",
             CustodyProfile::ColocatedDev => "kms-custody-colocated-dev",
         }
@@ -50,9 +50,9 @@ impl CustodyProfile {
     /// profile whose admission rule is not written (refused) or that takes any admitted format (`ColocatedDev`).
     pub const fn evidence_codes(self) -> &'static [u64] {
         match self {
-            // SEAM-13 table row 4 (`generic-host`)
+            // Row 4 of the SEAM-13 §3.8 format table (`generic-host`)
             CustodyProfile::DedicatedHost => &[4],
-            // SEAM-13 table row 1 (`bluefield`)
+            // Row 1 of the SEAM-13 §3.8 format table (`bluefield`)
             CustodyProfile::DedicatedDpu => &[1],
             CustodyProfile::ExternalHsm
             | CustodyProfile::HardwareSealedBootstrap
