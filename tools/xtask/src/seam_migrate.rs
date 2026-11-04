@@ -887,6 +887,113 @@ mod tests {
         }
     }
 
+    fn git(dir: &Path, args: &[&str]) -> std::process::Output {
+        std::process::Command::new("git")
+            .current_dir(dir)
+            .env("GIT_CONFIG_GLOBAL", "/dev/null")
+            .env("GIT_CONFIG_NOSYSTEM", "1")
+            .args([
+                "-c",
+                "user.name=ct",
+                "-c",
+                "user.email=ct@example.invalid",
+                "-c",
+                "commit.gpgsign=false",
+            ])
+            .args(args)
+            .output()
+            .unwrap()
+    }
+
+    /// End to end on a scratch git repository: `--migrate --patch` (new files included) applies with
+    /// `git apply -p1`, the result is a consistent stamped tree with no `not migrated` warning, and `--verify` against
+    /// the pinned pre-migration commit passes. Falsification: one word dropped from one fragment is red.
+    #[test]
+    fn migrate_patch_apply_verify_end_to_end() {
+        let s = crate::seam_stamp::testutil::synth("seam-migrate-e2e-src");
+        let u = Scratch::new("seam-migrate-e2e");
+        // both seams at 0.48, the highest version of TABLE, so the migrated tree needs no stamp
+        for p in [crate::seam_stamp::CATALOGUE, crate::seam_stamp::SPEC] {
+            let t = s
+                .r(p)
+                .replace("version = \"0.2\"", "version = \"0.48\"")
+                .replace("version = \"0.10\"", "version = \"0.48\"")
+                .replace(
+                    "x-nv-stx-seam-version: 0.2\n",
+                    "x-nv-stx-seam-version: 0.48\n",
+                );
+            u.w(p, &t);
+        }
+        for name in ["SEAM-01-workspace-crates.md", "SEAM-07-s3-api.md"] {
+            u.w(
+                &format!("PLANS/architecture/seams/{name}"),
+                &format!(
+                    "# x\n\n| Version | 0.48 (draft for M0 freeze) |\n\n## Changelog\n{TABLE}"
+                ),
+            );
+        }
+        assert!(git(&u.0, &["init", "-q", "-b", "main"]).status.success());
+        assert!(git(&u.0, &["add", "-A"]).status.success());
+        assert!(
+            git(&u.0, &["commit", "-q", "-m", "pre-migration"])
+                .status
+                .success()
+        );
+        let sha = String::from_utf8(git(&u.0, &["rev-parse", "HEAD"]).stdout).unwrap();
+        let sha = sha.trim();
+        let f = verify(&u.0, sha).unwrap();
+        assert!(
+            f.ok(),
+            "the in-memory migration verifies before it is applied: {f:?}"
+        );
+        let m = migrate(&u.0, &[]).unwrap();
+        let patch = crate::seam_stamp::render_patch(&u.0, &m.changes).unwrap();
+        let heads: Vec<&str> = patch
+            .lines()
+            .filter(|l| l.starts_with("diff --git "))
+            .collect();
+        assert_eq!(heads.len(), 10);
+        assert!(
+            heads.iter().all(|h| h.starts_with("diff --git a/")),
+            "{heads:?}"
+        );
+        let pf = u.0.join("../nvstx-seam-migrate-e2e.patch");
+        std::fs::write(&pf, &patch).unwrap();
+        let pfs = pf.to_str().unwrap();
+        assert!(
+            git(&u.0, &["apply", "-p1", "--check", pfs])
+                .status
+                .success()
+        );
+        assert!(git(&u.0, &["apply", "-p1", pfs]).status.success());
+        std::fs::remove_file(&pf).ok();
+        let cat = Catalogue::load(&u.0).unwrap();
+        let spec = crate::seam_stamp::Spec::load(&u.0).unwrap();
+        let c = crate::seam_stamp::consistency(&View::new(&u.0), &cat, &spec);
+        assert!(
+            c.bad.is_empty() && c.drift.is_empty() && c.warnings.is_empty(),
+            "{c:?}"
+        );
+        assert!(
+            crate::seam_stamp::plan(&u.0, &[])
+                .unwrap()
+                .changes
+                .is_empty()
+        );
+        let f = verify(&u.0, sha).unwrap();
+        assert!(f.ok(), "PRESERVE: {f:?}");
+        assert!(
+            f.warnings
+                .iter()
+                .any(|w| w.contains("8 old entr(y/ies), 8 fragment(s)")),
+            "{f:?}"
+        );
+        let frag = fragment_path("SEAM-07", "0.48", "01-later");
+        u.w(&frag, "| 0.48 | 4 November 2026 | Lat |\n");
+        let f = verify(&u.0, sha).unwrap();
+        assert!(!f.ok(), "DENY: a changed word: {f:?}");
+    }
+
     /// `migrate` writes nothing itself, refuses a migrated tree with exit 3, and `--verify` of a missing commit is NO
     /// DATA (exit 4), never a pass.
     #[test]

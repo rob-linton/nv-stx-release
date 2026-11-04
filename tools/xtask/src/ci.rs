@@ -198,7 +198,7 @@ pub fn run(root: &Path, o: &Opts) -> Result<bool> {
     );
     step("check-secrets", crate::secrets::run(root, None)?);
     let changed = changed_files(root, &base);
-    // SEAM-01 0.57 (plan-check A4): a pure seam-stamp change, every changed line inside a seam-derived.toml region
+    // CT-WS-16 since SEAM-01 0.57 (plan-check A4): a pure seam-stamp change, every changed line inside a seam-derived.toml region
     // against the merge base, needs no manifest; decided from content, not from paths
     let mb = run_capture(
         Command::new("git")

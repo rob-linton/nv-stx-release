@@ -419,7 +419,7 @@ pub fn control(version: &str, architecture: &str) -> Control {
 
 /// Entry point.
 pub fn run(root: &Path, o: &Opts) -> Result<bool> {
-    // SEAM-01 0.57 (owner ruling R3, plan-check A5): the core package is a release, so its tree's seam stamps may
+    // Seam stamps (SEAM-01 0.57, owner ruling R3, plan-check A5): the core package is a release, so its stamps may
     // neither lag (a pending changelog fragment) nor drift
     if let Err(e) = crate::seam_stamp::strict_check(root) {
         eprintln!("package-core: {e}");

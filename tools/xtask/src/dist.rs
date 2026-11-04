@@ -566,7 +566,7 @@ pub fn record_kind(o: &Opts) -> Option<ArtifactKind> {
 #[allow(clippy::print_stdout)] // CLI report
 pub fn run(root: &Path, o: &Opts) -> Result<bool> {
     let artifact = artifact_name(o)?;
-    // SEAM-01 0.57 (owner ruling R3 as scoped by plan-check A5): dist always refuses seam-stamp drift; pending
+    // Seam stamps (SEAM-01 0.57, owner ruling R3 as scoped by plan-check A5): dist always refuses drift; pending
     // changelog fragments only in a release-profile build that is not an example, else it notes them
     let strict = o.profile == "release" && o.example.is_none();
     match crate::seam_stamp::dist_decision(&crate::seam_stamp::stamp_state(root), strict) {

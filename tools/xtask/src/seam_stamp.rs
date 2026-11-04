@@ -1262,6 +1262,19 @@ pub fn render_patch_opts(
             c.push_str(l);
         }
     }
+    if empty_prefixes {
+        // a new file comes out as `diff --git b/<path> b/<path>`; write the usual `a/<path> b/<path>` header
+        for c in &mut chunks {
+            let (head, rest) = c.split_once('\n').unwrap_or((c.as_str(), ""));
+            if let Some(p) = head
+                .rsplit_once(" b/")
+                .map(|(_, p)| p)
+                .filter(|_| head.starts_with("diff --git "))
+            {
+                *c = format!("diff --git a/{p} b/{p}\n{rest}");
+            }
+        }
+    }
     chunks.sort_by(|a, b| a.lines().next().cmp(&b.lines().next()));
     Ok(chunks.concat())
 }
