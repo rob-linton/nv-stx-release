@@ -1592,37 +1592,12 @@ fn word_at(code: &str, i: usize) -> Option<(&str, usize)> {
 /// right-hand side (SEAM-01 0.62, /check-security MED-1 and MED-2 on #614). Removed first, repeatedly: blanks, a
 /// leading `::`, `&`, a lifetime, `mut`, `dyn` and redundant parentheses (`((CommitId))` reads as `CommitId`; a
 /// parenthesis holding a top-level comma is a tuple, which names no path). A segment is an identifier or a macro
-/// metavariable (`$t`, also a bare `$` before a repetition). `None` when the text starts with no path: a tuple, an array,
-/// a pointer, a qualified path `<…>::`, or a `fn`/`unsafe`/`extern`/`impl` type.
+/// metavariable (`$t`, also a bare `$` before a repetition). A qualified path `<T as Tr>::X` or `<T>::X` reads as the
+/// segments of `T`, `Tr` and `X` ([`qualified_type_path`]); its value is still unknown to the scans
+/// ([`qualified_type`]). `None` when the text starts with no path: a tuple, an array, a pointer, or a
+/// `fn`/`unsafe`/`extern`/`impl` type.
 fn type_path(t: &str) -> Option<Vec<String>> {
-    let mut s = t.trim_start();
-    loop {
-        let before = s.len();
-        if let Some(r) = s.strip_prefix("::") {
-            s = r;
-        } else if let Some(r) = s.strip_prefix('&') {
-            s = r;
-        } else if let Some(r) = s.strip_prefix('\'') {
-            // a lifetime: `'a`, `'static`, `'_`
-            s = r.trim_start_matches(|c: char| c.is_ascii_alphanumeric() || c == '_');
-        } else if let Some((w, e)) = word_at(s, 0)
-            && matches!(w, "mut" | "dyn")
-        {
-            s = s.get(e..).unwrap_or_default();
-        } else if s.starts_with('(') {
-            // `delimited_end` is the closer's own offset (the end of the text when unbalanced)
-            let close = delimited_end(s.as_bytes(), 0);
-            let inner = s.get(1..close).unwrap_or_default();
-            if top_level_comma(inner) {
-                return None;
-            }
-            s = inner;
-        }
-        s = s.trim_start();
-        if s.len() == before {
-            break;
-        }
-    }
+    let s = type_head(t)?;
     if s.starts_with('<') {
         return qualified_type_path(s);
     }
@@ -1653,6 +1628,48 @@ fn type_path(t: &str) -> Option<Vec<String>> {
         None | Some("fn" | "unsafe" | "extern" | "impl") => None,
         _ => Some(segs),
     }
+}
+
+/// Whether the type expression `t` is a qualified path (`<T as Tr>::X`, `<T>::X`, also behind `&`, a lifetime, `mut`
+/// or parentheses): its value comes from an associated type, which the scans cannot read, so an impl for it or an
+/// alias of it names a type the scans cannot see, like a pasted one (SEAM-01 0.62, /check-security MED-D and MED-E on
+/// ac050f6f: `type Q = <CommitId as Me>::It;` in a method body, `impl Tr for <Wrap<CommitId> as Id>::It`).
+fn qualified_type(t: &str) -> bool {
+    type_head(t).is_some_and(|s| s.starts_with('<'))
+}
+
+/// `t` with blanks, a leading `::`, `&`, lifetimes, `mut`, `dyn` and redundant parentheses removed, repeatedly; `None`
+/// for a tuple (a parenthesis holding a top-level comma).
+fn type_head(t: &str) -> Option<&str> {
+    let mut s = t.trim_start();
+    loop {
+        let before = s.len();
+        if let Some(r) = s.strip_prefix("::") {
+            s = r;
+        } else if let Some(r) = s.strip_prefix('&') {
+            s = r;
+        } else if let Some(r) = s.strip_prefix('\'') {
+            // a lifetime: `'a`, `'static`, `'_`
+            s = r.trim_start_matches(|c: char| c.is_ascii_alphanumeric() || c == '_');
+        } else if let Some((w, e)) = word_at(s, 0)
+            && matches!(w, "mut" | "dyn")
+        {
+            s = s.get(e..).unwrap_or_default();
+        } else if s.starts_with('(') {
+            // `delimited_end` is the closer's own offset (the end of the text when unbalanced)
+            let close = delimited_end(s.as_bytes(), 0);
+            let inner = s.get(1..close).unwrap_or_default();
+            if top_level_comma(inner) {
+                return None;
+            }
+            s = inner;
+        }
+        s = s.trim_start();
+        if s.len() == before {
+            break;
+        }
+    }
+    Some(s)
 }
 
 /// Whether the `for` ending at `e` opens a higher-ranked binder: `for<'a, …>` or `for<>`, the `<` followed by a
@@ -1743,6 +1760,8 @@ struct ImplItem {
     start: usize,
     /// The implementing type's path ([`type_path`]); `None` when it starts with no path (`for *const T`).
     for_type: Option<Vec<String>>,
+    /// The implementing type is a qualified path ([`qualified_type`]), whose value the scans cannot read.
+    qualified: bool,
     /// The body's (opening brace, closing brace); an unbalanced body runs to the end of the text (fail closed).
     body: (usize, usize),
 }
@@ -1755,18 +1774,23 @@ impl ImplItem {
             .is_some_and(|p| p.iter().any(|s| s == name))
     }
     /// A macro invocation chooses the implementing type: a segment of its path is a metavariable (`for $t`,
-    /// `for path::$t`, `for $t::Assoc`, `for $crate::X`), so `Self::` inside names a type the scans cannot see.
+    /// `for path::$t`, `for $t::Assoc`, `for $crate::X`), so `Self::` inside names a type the scans cannot see. A
+    /// qualified-path implementing type (`for <Wrap<CommitId> as Id>::It`, 0.62 MED-E) is read the same way: its value
+    /// is an associated type the scans cannot read.
     fn pasted(&self) -> bool {
-        self.for_type
-            .as_ref()
-            .is_some_and(|p| p.iter().any(|s| s.starts_with('$')))
+        self.qualified
+            || self
+                .for_type
+                .as_ref()
+                .is_some_and(|p| p.iter().any(|s| s.starts_with('$')))
     }
 }
 
 /// Every `impl … for T { … }` of `code`, read with the bracket discipline of [`angle_args`] (SEAM-01 0.62, MED-1a): a
 /// `;` or `{` inside `(…)`, `[…]`, `<…>` or a const block belongs to the bracket, so `impl Tr<[u8; 2]> for CommitId`,
 /// `impl Tr<{ 1 }> for CommitId` and `where [(); 1]: Sized` are read. At bracket and angle depth 0, before any `where`,
-/// a `for` that no `<` follows (an HRTB `for<'a>` is skipped) starts the implementing type, which runs to the `where` or
+/// a `for` that opens no binder (an HRTB `for<'a>` or `for<>` is skipped, [`hrtb_after`]; `for <X as Tr>::It` is a
+/// qualified-path type) starts the implementing type, which runs to the `where` or
 /// the body. A `;` or an unmatched closer at depth 0 means the `impl` was not an item (`x: impl Fn(u8) -> u8` in a
 /// parameter list, `-> impl Iterator<Item = u8>;`), and an `impl` with no header-level `for` (an inherent impl, a
 /// return-position `impl Trait { … }`) is not one either.
@@ -1838,6 +1862,7 @@ fn impl_items(code: &str) -> Vec<ImplItem> {
         out.push(ImplItem {
             start: m.start(),
             for_type: type_path(ty),
+            qualified: qualified_type(ty),
             // a header with no literal body (`impl Tr for Ty $body` in a macro) still names its type, with an empty span
             body: if has_body {
                 brace_span(b, stop)
@@ -1889,7 +1914,8 @@ struct TypeAlias {
     /// The alias's name.
     name: String,
     /// The right-hand side's path ([`type_path`]): `None` when the scan cannot read one (a tuple, a `fn(…)` type, an
-    /// array, a qualified path), or when the item does not close.
+    /// array), or when the item does not close. A qualified path reads through its qualifier, and `X::generate` on it is
+    /// refused all the same ([`qualified_type`]).
     path: Option<Vec<String>>,
     /// The right-hand side's byte span (just after the `=`, the closing `;`); an item that does not close runs to the
     /// end of the text (fail closed).
@@ -2733,9 +2759,15 @@ fn generate_routes(code: &str, kinds: &KindNames) -> Vec<(usize, GenRoute)> {
                     GenRoute::Refused(format!(
                         "{last}::generate, and {last} is not in the DM registry (schemas/records/dm/id-kinds.v1.json)"
                     ))
-                } else if aliases.iter().any(|a| a.name == last && a.path.is_none()) {
+                } else if aliases.iter().any(|a| {
+                    a.name == last
+                        && (a.path.is_none()
+                            || code.get(a.rhs.0..a.rhs.1).is_some_and(qualified_type))
+                }) {
                     // SEAM-01 INV-WS-40: (0.62, /check-security MED-2 on #614) a local alias whose right-hand side the
-                    // scan cannot read as a path names a type it cannot see, so its `::generate` is refused, fail closed
+                    // scan cannot read as a path names a type it cannot see, so its `::generate` is refused, fail closed;
+                    // so does a qualified-path right-hand side, an associated type's value (MED-D on ac050f6f:
+                    // `type Q = <CommitId as Me>::It;` in a method body)
                     GenRoute::Refused(format!(
                         "{last}::generate on a local type alias the scan cannot resolve to a path"
                     ))
@@ -8109,11 +8141,39 @@ mod tests {
             Some(["super", "CommitId", "Id", "It"].map(String::from).to_vec())
         );
         for src in [
-            format!("impl Tr for <super::FileKeyStore as Id>::It {body}"),
             format!("impl<T> Tr for FileKeyStore where for<'a> T: Fn(&'a u8) {body}"),
             format!("impl Tr for FileKeyStore where for<> u8: Copy {body}"),
         ] {
             gen_clean(&src);
+        }
+        // DENY 14 (/check-security MED-E on ac050f6f): a qualified-path implementing type's value is an associated type,
+        // which may come from the qualifier's generic arguments (`impl<T> Id for Wrap<T> { type It = T; }`), so
+        // `Self::generate` inside is refused whatever the qualifier names, like a pasted type
+        for src in [
+            format!("impl Tr for <Wrap<CommitId> as Id>::It {body}"),
+            format!("impl Tr for <super::FileKeyStore as Id>::It {body}"),
+            format!("impl Tr for &<W as Id>::It {body}"),
+        ] {
+            gen_refused(&src, inside);
+        }
+        // DENY 15 (/check-security MED-D on ac050f6f): a local alias whose right-hand side is a qualified path, inside an
+        // impl's method (where the free-alias rule does not read), is an associated type's value: `Q::generate` on it is
+        // refused, fail closed
+        for src in [
+            "impl W { fn f(e: &mut E) -> R { type Q = <CommitId as Me>::It; Q::generate(e) } }",
+            "impl Tr for W { fn f(e: &mut E) -> R { type Q = <Wrap<CommitId> as Id>::It; Q::generate(e) } }",
+        ] {
+            gen_refused(src, "on a local type alias the scan cannot resolve");
+        }
+        // PRESERVE: the same shapes with no `generate` (the real tree's CP-019 `type Snapshot = <TikvAuthority as
+        // PolicyStateStore>::Snapshot;` among them), and an associated-type alias drawn through nothing
+        for src in [
+            "impl Tr for <super::FileKeyStore as Id>::It { fn f(&self) -> u8 { 0 } }",
+            "impl PolicyStateStore for S9Store<'_> { type Snapshot = <TikvAuthority as PolicyStateStore>::Snapshot; \
+             async fn snapshot(&self) -> R<Self::Snapshot> { self.0.snapshot().await } }",
+            "impl W { fn f() { type Q = <W as Id>::It; let _q: Option<Q> = None; } }",
+        ] {
+            gen_clean(src);
         }
         // PRESERVE (P1, P2, P4, P5, P5b, P8)
         for src in [
