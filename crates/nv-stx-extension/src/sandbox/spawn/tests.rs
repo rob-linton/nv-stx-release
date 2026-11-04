@@ -273,6 +273,15 @@ fn probes_do_not_allocate_after_clone() {
             "Vec::",
             "String::",
             "Box::new",
+            // SEAM-16 0.22 (the #540 follow-up): the other common allocating constructs
+            "collect",
+            "PathBuf",
+            "to_path_buf",
+            ".join(",
+            "Arc::new",
+            "Rc::new",
+            "BTreeMap",
+            "HashMap",
         ] {
             assert!(
                 !body.contains(banned),

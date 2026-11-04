@@ -29,50 +29,17 @@ const INVOKE_DEADLINE: Duration = Duration::from_secs(2);
 /// Bounds one whole worker run (spawn, session, wait); a hang fails the test instead of stalling it.
 const WATCHDOG: Duration = Duration::from_secs(15);
 
-/// The example executable in `<target>/<profile>/examples/`, next to the test binary's `deps` directory. A normal
-/// `cargo test` build links `seccomp_worker-<hash>` and uplifts it to the plain name, which is therefore this build's;
-/// without the plain name the newest hashed executable is used. A missing example is a failure, never a skip, and
-/// so is a stale one: a build that skips examples (`cargo test --test …`, `--lib`) can leave an executable older than
-/// its source, and a test run against it would prove nothing about the current code.
-fn example_path() -> PathBuf {
-    let exe = find_example();
-    let src = Path::new(env!("CARGO_MANIFEST_DIR")).join("examples/seccomp_worker.rs");
-    let mtime = |p: &Path| std::fs::metadata(p).and_then(|m| m.modified()).unwrap();
-    assert!(
-        mtime(&exe) >= mtime(&src),
-        "{} is older than {}: rebuild the examples (run `cargo test -p nv-stx-extension` with all targets)",
-        exe.display(),
-        src.display()
-    );
-    exe
-}
+// cargo's dep-info staleness check, shared with tests/hook_overhead_selftest.rs (SEAM-16 0.22, the #525 follow-up)
+#[path = "../../../../tests/support/dep_info.rs"]
+mod dep_info;
 
-fn find_example() -> PathBuf {
-    let me = std::env::current_exe().unwrap();
-    let dir = me.parent().and_then(Path::parent).unwrap().join("examples");
-    if dir.join(EXAMPLE).is_file() {
-        return dir.join(EXAMPLE);
-    }
-    let hashed = format!("{EXAMPLE}-");
-    let newest = std::fs::read_dir(&dir)
-        .into_iter()
-        .flatten()
-        .filter_map(Result::ok)
-        .filter(|e| {
-            let name = e.file_name();
-            let name = name.to_string_lossy();
-            name == EXAMPLE
-                || (name.starts_with(&hashed) && !name.contains('.') && name.len() > hashed.len())
-        })
-        .filter_map(|e| Some((e.metadata().ok()?.modified().ok()?, e.path())))
-        .max();
-    match newest {
-        Some((_, p)) => p,
-        None => panic!(
-            "no {EXAMPLE} executable in {}: build the examples (run `cargo test` without --lib)",
-            dir.display()
-        ),
-    }
+/// The example executable in `<target>/<profile>/examples/`, next to the test binary's `deps` directory, under its
+/// plain (uplifted) name. It must be at least as new as every source cargo's dep-info (`seccomp_worker.d`) lists, the
+/// SDK's included, not only `examples/seccomp_worker.rs`. Missing, without its dep-info, or stale is a failure, never
+/// a skip: a build that skips examples (`cargo test --test …`, `--lib`) can leave an executable older than its
+/// sources, and a test run against it would prove nothing about the current code.
+fn example_path() -> PathBuf {
+    dep_info::example(EXAMPLE)
 }
 
 /// The runtime-library directories: each directory holding a shared object mapped into this process (the loader,

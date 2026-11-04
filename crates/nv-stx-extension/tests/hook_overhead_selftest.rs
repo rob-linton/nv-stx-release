@@ -8,104 +8,16 @@ use std::path::{Path, PathBuf};
 use std::process::Command;
 use std::time::SystemTime;
 
-/// The built example, which must not be older than any source it was built from. A build that skips examples
-/// (`--test`, `--lib`, `--examples`, which builds only the example's test harness) can leave a stale executable, and a
-/// run against it proves nothing about the current code. That was observed twice: while writing this test, and when a
-/// `--examples` run left an example built before a `src/resolver.rs` change, so the zero-allocation falsification read
-/// `pass`. Missing or stale is a failure, never a skip.
-///
-/// "Built from" is cargo's own record: the dep-info file cargo writes beside the uplifted executable
-/// (`examples/hook_overhead.d`). It lists every source the example and its local dependencies were compiled from. A
-/// `#[cfg(test)]`-only module is not among them, and a change to one rightly does not relink the example. Comparing
-/// against every file under `src/` instead failed every train whose union changed `src/sandbox/spawn/tests.rs`
-/// (train-20261103T021158Z). The comparison is on cargo's own rebuild basis (source mtimes against the build), so it
-/// can disagree with cargo only when cargo's freshness is itself wrong.
+// the staleness check shared with the allowlist unit tests (src/sandbox/spawn/tests/allowlist.rs)
+#[path = "support/dep_info.rs"]
+mod dep_info;
+use dep_info::stale_against_dep_info;
+
+const NAME: &str = "hook_overhead";
+
+/// The built example, checked against cargo's dep-info (`support/dep_info.rs`): missing or stale is a failure.
 fn example() -> PathBuf {
-    let me = std::env::current_exe().unwrap();
-    let dir = me.parent().and_then(Path::parent).unwrap().join("examples");
-    let exe = dir.join("hook_overhead");
-    let dep_info = dir.join("hook_overhead.d");
-    assert!(
-        exe.is_file() && dep_info.is_file(),
-        "no {} with its dep-info {}: build the examples (run `cargo test -p nv-stx-extension` with all targets)",
-        exe.display(),
-        dep_info.display()
-    );
-    let text = std::fs::read_to_string(&dep_info).unwrap();
-    if let Err(why) = stale_against_dep_info(&exe, &text, Path::new(env!("CARGO_MANIFEST_DIR"))) {
-        panic!(
-            "{why}: rebuild the examples (run `cargo test -p nv-stx-extension` with all targets)"
-        );
-    }
-    exe
-}
-
-/// The prerequisites of the dep-info rule for `exe`: Makefile syntax, `\ ` an escaped space, `\` + newline a
-/// continuation.
-fn dep_info_sources(exe: &Path, text: &str) -> Result<Vec<PathBuf>, String> {
-    let joined = text.replace("\\\n", " ");
-    let rule = joined
-        .lines()
-        .find(|l| !l.trim().is_empty())
-        .ok_or("the dep-info is empty")?;
-    let (target, deps) = rule
-        .split_once(": ")
-        .ok_or_else(|| format!("the dep-info rule has no target: {rule:.80}"))?;
-    let canon = |p: &Path| std::fs::canonicalize(p).unwrap_or_else(|_| p.to_path_buf());
-    if canon(Path::new(target.trim())) != canon(exe) {
-        return Err(format!(
-            "the dep-info names {}, not {}",
-            target.trim(),
-            exe.display()
-        ));
-    }
-    let mut out = Vec::new();
-    let mut cur = String::new();
-    let mut chars = deps.chars().peekable();
-    while let Some(c) = chars.next() {
-        match c {
-            '\\' if chars.peek() == Some(&' ') => {
-                cur.push(' ');
-                chars.next();
-            }
-            ' ' | '\t' => {
-                if !cur.is_empty() {
-                    out.push(PathBuf::from(std::mem::take(&mut cur)));
-                }
-            }
-            _ => cur.push(c),
-        }
-    }
-    if !cur.is_empty() {
-        out.push(PathBuf::from(cur));
-    }
-    Ok(out)
-}
-
-/// `Ok` when `exe` is at least as new as every source its dep-info lists. The list must name the example's source and
-/// at least one library source of this crate (`crate_dir`), so an empty or foreign list never passes.
-fn stale_against_dep_info(exe: &Path, text: &str, crate_dir: &Path) -> Result<(), String> {
-    let mtime = |p: &Path| -> Result<SystemTime, String> {
-        std::fs::metadata(p)
-            .and_then(|m| m.modified())
-            .map_err(|e| format!("{}: {e} (built from a file that is gone)", p.display()))
-    };
-    let sources = dep_info_sources(exe, text)?;
-    if !sources.contains(&crate_dir.join("examples/hook_overhead.rs"))
-        || !sources.iter().any(|s| s.starts_with(crate_dir.join("src")))
-    {
-        return Err(format!(
-            "the dep-info for {} does not list this crate's example and library sources",
-            exe.display()
-        ));
-    }
-    let built = mtime(exe)?;
-    for s in &sources {
-        if mtime(s)? > built {
-            return Err(format!("{} is older than {}", exe.display(), s.display()));
-        }
-    }
-    Ok(())
+    dep_info::example(NAME)
 }
 
 /// The guard itself (no example involved): a listed source newer than the executable is stale; a newer file that is
@@ -146,25 +58,25 @@ fn stale_guard_compares_only_the_sources_cargo_built_from() {
         esc(&lib)
     );
     // PRESERVE: everything listed is older than the executable
-    assert_eq!(stale_against_dep_info(&exe, &dep, &krate), Ok(()));
+    assert_eq!(stale_against_dep_info(&exe, &dep, &krate, NAME), Ok(()));
     // PRESERVE: a newer cfg(test)-only file is not listed, so it does not make the example stale (the train's case)
     at(&test_only, t0 + Duration::from_secs(120));
-    assert_eq!(stale_against_dep_info(&exe, &dep, &krate), Ok(()));
+    assert_eq!(stale_against_dep_info(&exe, &dep, &krate, NAME), Ok(()));
     // DENY: a newer listed library source does
     at(&lib, t0 + Duration::from_secs(120));
-    let e = stale_against_dep_info(&exe, &dep, &krate).unwrap_err();
+    let e = stale_against_dep_info(&exe, &dep, &krate, NAME).unwrap_err();
     assert!(e.contains("is older than") && e.contains("lib.rs"), "{e}");
     at(&lib, t0);
     // DENY: an empty dep-info, one for another executable, one missing the library, and a listed file that is gone
-    assert!(stale_against_dep_info(&exe, "", &krate).is_err());
+    assert!(stale_against_dep_info(&exe, "", &krate, NAME).is_err());
     let other = dep.replacen(&exe.display().to_string(), "/elsewhere/hook_overhead", 1);
     assert!(
-        stale_against_dep_info(&exe, &other, &krate)
+        stale_against_dep_info(&exe, &other, &krate, NAME)
             .unwrap_err()
             .contains("names")
     );
     let no_lib = format!("{}: {}\n", exe.display(), esc(&example_src));
-    assert!(stale_against_dep_info(&exe, &no_lib, &krate).is_err());
+    assert!(stale_against_dep_info(&exe, &no_lib, &krate, NAME).is_err());
     let gone = format!(
         "{}: {} {} {}\n",
         exe.display(),
@@ -173,7 +85,7 @@ fn stale_guard_compares_only_the_sources_cargo_built_from() {
         esc(&krate.join("src/gone.rs"))
     );
     assert!(
-        stale_against_dep_info(&exe, &gone, &krate)
+        stale_against_dep_info(&exe, &gone, &krate, NAME)
             .unwrap_err()
             .contains("gone")
     );

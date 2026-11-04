@@ -21,6 +21,8 @@ fn main() {
     // (tests/common_header.rs, tests/ct_ext_86_provider_abi_layout.rs). The provider header is SEAM-16's
     // (schemas/ffi/ext-provider-abi.v1.h, since SEAM-16 0.16); this crate only compiles it into the test units.
     let provider_dir = "../../schemas/ffi";
+    // the provider header includes `nvstx_common.h` by name (SEAM-16 0.22 §3.19.4); this is its directory
+    let common_dir = "../../native/include";
     let c11 = "../../native/nvidia-shim/tests/common_header_c11.c";
     let cxx17 = "../../native/nvidia-shim/tests/common_header_cxx17.cpp";
     println!("cargo:rerun-if-changed={c11}");
@@ -30,6 +32,7 @@ fn main() {
         .file(c11)
         .include(header_dir)
         .include(provider_dir)
+        .include(common_dir)
         .flag("-std=c11")
         .flag("-pedantic")
         .warnings(true)
@@ -40,6 +43,7 @@ fn main() {
         .file(cxx17)
         .include(header_dir)
         .include(provider_dir)
+        .include(common_dir)
         .flag("-std=c++17")
         .warnings(true)
         .warnings_into_errors(true)
