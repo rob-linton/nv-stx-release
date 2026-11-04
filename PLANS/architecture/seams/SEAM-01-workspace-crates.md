@@ -760,6 +760,10 @@ into every crate of a kernel graph and a macro defined anywhere can be invoked f
         6002f7fc). What closes them is the feature seal: `bed-test-pki` only on the grantees' dev edges, and
         `xtask dist` refusing it in every artifact (INV-WS-15), so no release build compiles such a call.
     - `use …::Ty::{self as X}` is a rename, also after an inner group (`{{}, self as X}`).
+    - In a grantee's dev-target or test-only file, where the constructor is allowed on every route, a dev-only type
+      named only inside the generic arguments of an alias's readable path is no rename
+      (`type FxHost = MetaHost<&'static LbAdapterFixture>;`). A `use … as`, an alias whose path, own generics or
+      qualified-path right-hand side names the type, and an unreadable alias are still renames there.
     - Alias, `macro_rules!` and macro-invocation names may be non-ASCII (`type Ä = …;`), as rustc accepts.
   - **Recorded, and closed elsewhere.** The `TypedId::generate` routes' `use … as` rename check reads ASCII names
     only, so `use …::CommitId as ÄStore;` followed by `ÄStore::generate(e)` passes it. That is on main before 0.62
