@@ -96,6 +96,10 @@ L8  = [["nv-stx-plugin", "nv-stx-build"]]   # `pack` builds through the one pipe
 # acceptor tests and nv-stx-lb's bed session and admission tests (#584, P5-3c-2: `admission/fixtures.rs` and
 # `session/tests.rs`, both #[cfg(test)]). Nothing chains to it (`bed-test-pki = ["bed-files"]` points the other way)
 "nv-stx-identity/bed-test-pki" = ["nv-stx-storage", "nv-stx-lb"]
+# 0.58: PlatformProber::bed_probe_root, the agent's prober under an injected root plus the test-only card-facts file
+# (SEAM-19 §3.12, §3.27; WP-D0-04 tasks 1-2). No grantee: the agent is a binary, so the feature is enabled only from
+# the cargo command line for its own tests; `xtask dist` refuses it and the agent refuses it without debug_assertions
+"nv-stx-agent/bed-probe-root" = []
 
 [mint.kinds]              # SEAM-02 OD-DM-17 (c), closed 1 November 2026 (SEAM-02 0.2): call-site restriction for
                           # non-kernel minters of mint-ids, TypedId::generate only for these SEAM-02 §3.2 kind codes

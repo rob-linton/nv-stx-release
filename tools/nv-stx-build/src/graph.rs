@@ -42,7 +42,8 @@ pub fn parse_tree(out: &str) -> Vec<Node> {
 }
 
 /// Feature names that may never be resolved in a release artifact (SEAM-01 §3.9; INV-WS-15, -16). Since 0.49 this
-/// includes `bed-test-pki`, the bed tests' scratch CA (SEAM-13 §3.15a); `xtask dist` also refuses every
+/// includes `bed-test-pki`, the bed tests' scratch CA (SEAM-13 §3.15a), and since 0.58 `bed-probe-root`, the agent's
+/// test-only probe-root injection (SEAM-19 §3.27); `xtask dist` also refuses every
 /// `layers.toml` `[mint.dev-only]` key by itself, so this list is the belt, not the only copy.
 pub fn forbidden_feature(name: &str) -> bool {
     [
@@ -61,6 +62,8 @@ pub fn forbidden_feature(name: &str) -> bool {
             "hazmat",
             "deterministic-rng",
             "bed-test-pki",
+            // since SEAM-01 0.58: the agent's sealed probe-root injection (SEAM-19 §3.27), command-line only
+            "bed-probe-root",
         ]
         .contains(&name)
 }
@@ -141,6 +144,7 @@ mod tests {
             "deterministic-rng",
             "dev-mode",
             "bed-test-pki",
+            "bed-probe-root",
             "insecure-tls",
             "skip-verify",
             "fake-clock",
@@ -153,6 +157,7 @@ mod tests {
             "devmode-view",
             "my-test-doubles",
             "bed-test-pki-extra",
+            "bed-probe-root-extra",
         ] {
             assert!(!forbidden_feature(f), "{f}");
         }
