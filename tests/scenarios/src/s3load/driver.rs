@@ -90,6 +90,8 @@ pub struct Report {
     pub windows: Vec<Window>,
     pub total: Tally,
     pub warmup_ops: u64,
+    /// Ops that completed after the last window (in flight at the deadline): counted, credited nowhere.
+    pub late_ops: u64,
     pub readback_checked: u64,
     pub readback_failed: u64,
     /// A read-back mismatch or missing object: the run is a product failure, never a pass.
@@ -311,7 +313,6 @@ pub async fn run(t: Target, cfg: Config) -> Result<Report, String> {
     let unix0 = SystemTime::now()
         .duration_since(UNIX_EPOCH)
         .map_or(0.0, |d| d.as_secs_f64());
-    let unix = |t: Instant| unix0 + (t - t0).as_secs_f64();
     let timed = cfg.mode != Mode::Populate && limit.is_none();
     let deadline = timed.then(|| t0 + cfg.warmup + cfg.window * cfg.windows);
     let next = Arc::new(AtomicU64::new(0));
@@ -375,7 +376,7 @@ pub async fn run(t: Target, cfg: Config) -> Result<Report, String> {
             .map_err(str::to_owned)?;
     }
     let ops = std::mem::take(&mut *ops.lock().map_err(|_| "poisoned")?);
-    let mut rep = Report::default();
+    let (mut readback_checked, mut readback_failed, mut product_failure) = (0u64, 0u64, false);
 
     // read-back for PUT and Populate: every acknowledged object at ≤ 64 MiB, else a seeded 10 % sample of ≥ 64
     let mut withdrawn: BTreeMap<u64, Refusal> = BTreeMap::new();
@@ -400,10 +401,10 @@ pub async fn run(t: Target, cfg: Config) -> Result<Report, String> {
             let mut c = connect(&t).await?;
             for i in sample {
                 let want = gen_data::sha256_as(cfg.content, cfg.seed, i, cfg.size);
-                rep.readback_checked += 1;
+                readback_checked += 1;
                 if let Err(r) = get(&mut c, &t, cfg.seed, i, cfg.size, &want).await {
-                    rep.readback_failed += 1;
-                    rep.product_failure = true;
+                    readback_failed += 1;
+                    product_failure = true;
                     if matches!(r, Refusal::Transport(_)) {
                         c = connect(&t).await?;
                     }
@@ -413,6 +414,29 @@ pub async fn run(t: Target, cfg: Config) -> Result<Report, String> {
         }
     }
 
+    let mut rep = tally(&ops, &cfg, timed, t0, unix0, &withdrawn);
+    (
+        rep.readback_checked,
+        rep.readback_failed,
+        rep.product_failure,
+    ) = (readback_checked, readback_failed, product_failure);
+    Ok(rep)
+}
+
+/// The classification of a run's completed ops, by completion time, with no clock of its own: the caller passes the
+/// run's origin (`t0`, and the wall clock read beside it, `unix0`), so a test can drive it with injected instants.
+/// An op that completed before `t0 + warmup` is counted in `warmup_ops`, one that completed after the last window in
+/// `late_ops`; neither is credited. Every other op lands in the window its completion time falls in.
+fn tally(
+    ops: &[Op],
+    cfg: &Config,
+    timed: bool,
+    t0: Instant,
+    unix0: f64,
+    withdrawn: &BTreeMap<u64, Refusal>,
+) -> Report {
+    let unix = |t: Instant| unix0 + (t - t0).as_secs_f64();
+    let mut rep = Report::default();
     let n_windows = if timed { cfg.windows.max(1) } else { 1 };
     let mut win: Vec<Window> = (0..n_windows)
         .map(|k| Window {
@@ -422,7 +446,7 @@ pub async fn run(t: Target, cfg: Config) -> Result<Report, String> {
         .collect();
     let mut lat: Vec<Vec<f64>> = vec![Vec::new(); n_windows as usize];
     let begin = t0 + if timed { cfg.warmup } else { Duration::ZERO };
-    for o in &ops {
+    for o in ops {
         if o.end < begin {
             rep.warmup_ops += 1;
             continue;
@@ -432,7 +456,10 @@ pub async fn run(t: Target, cfg: Config) -> Result<Report, String> {
         } else {
             0
         };
-        let Some(w) = win.get_mut(k) else { continue };
+        let Some(w) = win.get_mut(k) else {
+            rep.late_ops += 1; // completed after the last window: credited nowhere, as warm-up ops are
+            continue;
+        };
         match (&o.outcome, withdrawn.get(&o.i)) {
             (Ok(()), None) => {
                 w.tally.credit(cfg.size);
@@ -475,7 +502,7 @@ pub async fn run(t: Target, cfg: Config) -> Result<Report, String> {
         (w.p50_ms, w.p99_ms) = (q(0.5), q(0.99));
     }
     rep.windows = win;
-    Ok(rep)
+    rep
 }
 
 #[cfg(test)]
@@ -493,5 +520,127 @@ mod tests {
         );
         assert_eq!(at(1_709_208_000), "20240229T120000Z", "leap day");
         assert_eq!(at(1_793_577_600), "20261102T000000Z");
+    }
+
+    // `tally` with injected instants: every op is placed at an exact offset from one origin, so the warm-up and window
+    // rules are checked without reading time (the live test, d36_s3load.rs, checks the same function on a real run by
+    // conservation). One `Instant::now()` gives the origin; `Instant` has no other constructor.
+    const MS: Duration = Duration::from_millis(1);
+
+    fn timed_cfg() -> Config {
+        Config {
+            mode: Mode::Put,
+            size: 1000,
+            seed: 1,
+            concurrency: 1,
+            objects: 0,
+            limit: None,
+            warmup: 150 * MS,
+            windows: 2,
+            window: 250 * MS,
+            content: gen_data::Content::Random,
+        }
+    }
+
+    fn op(t0: Instant, i: u64, start_ms: u32, end_ms: u32, outcome: Result<(), Refusal>) -> Op {
+        Op {
+            i,
+            start: t0 + start_ms * MS,
+            end: t0 + end_ms * MS,
+            outcome,
+        }
+    }
+
+    #[test]
+    fn tally_discards_the_warm_up_and_splits_by_completion_time() {
+        let t0 = Instant::now();
+        let ops = [
+            op(t0, 0, 0, 149, Ok(())), // completed in the warm-up: counted there, credited nowhere
+            op(t0, 1, 100, 150, Ok(())), // completed exactly at the warm-up's end: window 0 (end < begin is warm-up)
+            op(t0, 2, 10, 300, Ok(())), // started in the warm-up, completed in window 0: completion time decides
+            op(t0, 3, 390, 400, Ok(())), // completed exactly at begin + window: window 1
+            op(t0, 4, 500, 649, Ok(())), // the last instant inside window 1
+            op(t0, 5, 600, 650, Ok(())), // completed at the deadline: after the last window, late
+            op(t0, 6, 640, 900, Ok(())), // in flight at the deadline: late
+        ];
+        let r = tally(&ops, &timed_cfg(), true, t0, 1000.0, &BTreeMap::new());
+        assert_eq!(r.warmup_ops, 1);
+        assert_eq!(r.late_ops, 2);
+        let credited: Vec<u64> = r.windows.iter().map(|w| w.tally.credited_objects).collect();
+        assert_eq!(credited, [2, 2]);
+        assert_eq!(r.total.credited_objects, 4);
+        assert_eq!(r.total.credited_bytes, 4000);
+        assert_eq!(r.windows[0].acked_bytes, 2000);
+        // every op is placed exactly once
+        assert_eq!(
+            r.warmup_ops + r.total.credited_objects + r.late_ops,
+            ops.len() as u64
+        );
+        // the bounds come from the origin alone: unix0 + warm-up + k * window, each one window long
+        let b: Vec<(f64, f64)> = r
+            .windows
+            .iter()
+            .map(|w| (w.t_start_unix, w.t_end_unix))
+            .collect();
+        for (k, (s, e)) in b.iter().enumerate() {
+            assert!((s - (1000.15 + 0.25 * k as f64)).abs() < 1e-9, "{b:?}");
+            assert!((e - s - 0.25).abs() < 1e-9, "{b:?}");
+        }
+        // credited bytes over the window, and latency from the credited ops only: window 0's are 50 ms and 290 ms
+        assert!((r.windows[0].gb_per_s - 2000.0 / 0.25 / 1e9).abs() < 1e-15);
+        assert!(
+            (r.windows[0].p99_ms - 290.0).abs() < 1e-9,
+            "{:?}",
+            r.windows[0]
+        );
+    }
+
+    #[test]
+    fn tally_counts_refusals_where_they_complete_and_never_credits_them() {
+        let t0 = Instant::now();
+        let refused = || Err(Refusal::Status(503));
+        let ops = [
+            op(t0, 0, 0, 100, refused()), // a refusal in the warm-up is a warm-up op, not a window refusal
+            op(t0, 1, 150, 200, refused()), // window 0
+            op(t0, 2, 150, 210, Ok(())), // acknowledged, but its read-back failed: refused, acked bytes kept
+            op(t0, 3, 450, 500, Ok(())), // window 1, credited
+            op(t0, 4, 600, 700, refused()), // after the last window: late, not a window refusal
+        ];
+        let withdrawn = BTreeMap::from([(
+            2,
+            Refusal::ReadbackFailed(Box::new(Refusal::DigestMismatch)),
+        )]);
+        let r = tally(&ops, &timed_cfg(), true, t0, 0.0, &withdrawn);
+        assert_eq!((r.warmup_ops, r.late_ops), (1, 1));
+        assert_eq!(r.total.credited_objects, 1);
+        assert_eq!(r.windows[1].tally.credited_objects, 1);
+        let w0 = &r.windows[0].tally;
+        assert_eq!(w0.credited_objects, 0);
+        assert_eq!(w0.refused.get("status-503"), Some(&1));
+        assert_eq!(w0.refused.get("readback-digest-mismatch"), Some(&1));
+        assert_eq!(r.windows[0].acked_bytes, 1000);
+        assert_eq!(r.total.refused_total(), 2);
+    }
+
+    #[test]
+    fn an_untimed_tally_has_one_window_and_no_warm_up() {
+        let t0 = Instant::now();
+        let mut cfg = timed_cfg();
+        cfg.limit = Some(3);
+        let ops = [
+            op(t0, 0, 0, 10, Ok(())), // inside the configured warm-up, but an untimed run has none
+            op(t0, 1, 0, 900, Ok(())), // beyond the configured windows, but an untimed run has one open window
+            op(t0, 2, 5, 20, Ok(())),
+        ];
+        let r = tally(&ops, &cfg, false, t0, 0.0, &BTreeMap::new());
+        assert_eq!((r.warmup_ops, r.late_ops), (0, 0));
+        assert_eq!(r.windows.len(), 1);
+        assert_eq!(r.windows[0].tally.credited_objects, 3);
+        // the window spans the run: the last completion, 900 ms after the origin
+        assert!(
+            (r.windows[0].t_end_unix - 0.9).abs() < 1e-9,
+            "{:?}",
+            r.windows[0]
+        );
     }
 }

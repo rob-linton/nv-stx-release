@@ -326,6 +326,19 @@ fn a_server_the_driver_cannot_verify_is_never_sent_a_request() {
     assert!(tls::client(Vec::new()).is_err());
 }
 
+/// A timed run on the real driver and sink. How ops split between the warm-up, the windows and the deadline depends on
+/// how fast they complete, so the split's rules are proven with injected instants in `driver.rs`'s
+/// `tally_discards_the_warm_up_and_splits_by_completion_time` (and its two siblings). This live run checks what
+/// holds at any latency:
+/// - the wall-clock bounds and contiguity, which are arithmetic on the run's one origin;
+/// - no refusal and no failed read-back;
+/// - conservation: every op the sink received was acknowledged, read back (300 KiB is below the read-back-all size)
+///   and placed exactly once, in the warm-up, a window or late. The sink's own PUT count is the independent oracle: it
+///   catches an op the driver lost before classifying it.
+///
+/// A stall moves ops between those three places and never fails the test (train-20261104T014043Z failed the old
+/// `warmup_ops > 0` here: no op completed within the 150 ms warm-up). The one timing bound left is stated: at least
+/// one op must have started, which fails only if neither worker is first polled within the 650 ms timed span.
 #[test]
 fn timed_windows_discard_the_warm_up_and_split_by_completion_time() {
     let b = bed(Faults::default());
@@ -354,12 +367,17 @@ fn timed_windows_discard_the_warm_up_and_split_by_completion_time() {
     );
     assert!((w0.t_end_unix - w0.t_start_unix - 0.25).abs() < 1e-6);
     assert!((w1.t_start_unix - w0.t_end_unix).abs() < 1e-6);
-    assert!(r.warmup_ops > 0, "the warm-up is not counted");
-    assert!(
-        r.windows.iter().all(|w| w.tally.credited_objects > 0),
-        "{:?}",
-        r.windows
+    assert_eq!(r.total.refused_total(), 0, "{r:?}");
+    assert_eq!(r.readback_failed, 0, "{r:?}");
+    let received = b.stats.puts.load(Ordering::Relaxed);
+    assert!(received >= 1, "no op started within the timed span: {r:?}");
+    assert_eq!(
+        r.readback_checked, received,
+        "every op the sink received was acknowledged and read back: {r:?}"
     );
-    assert_eq!(r.total.refused_total(), 0);
-    assert_eq!(r.readback_failed, 0);
+    assert_eq!(
+        r.warmup_ops + r.total.credited_objects + r.late_ops,
+        received,
+        "every op is placed exactly once (warm-up, a window, or late): {r:?}"
+    );
 }
