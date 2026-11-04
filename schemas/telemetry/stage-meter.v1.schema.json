@@ -2,7 +2,7 @@
   "$schema": "https://json-schema.org/draft/2020-12/schema",
   "$id": "https://nv-stx.invalid/schemas/telemetry/stage-meter.v1.schema.json",
   "x-nv-stx-seam": "SEAM-18",
-  "x-nv-stx-seam-version": "0.9",
+  "x-nv-stx-seam-version": "0.10",
   "title": "nv-stx stage-meter bench line (nv-stx.stage-meter.v1), SEAM-18 §3.12.1",
   "description": "One JSON object per stdout line from a benchmark or bed probe. Counters are cumulative from the meter's start; peak_depth is a level; t_ns is the emitter's monotonic time. The key order (schema, run, seq, t_ns, dir, stage, concurrency, bytes, ops, busy_ns, wait_in_ns, blocked_out_ns, peak_depth) is fixed by the writer, nv_stx_telemetry::stage::write_line; JSON Schema cannot express it, so readers must not depend on it. Derivations and NO DATA rules are in SEAM-18 §3.12.1. Golden lines: schemas/telemetry/fixtures/stage-meter/.",
   "type": "object",

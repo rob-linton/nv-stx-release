@@ -1,0 +1,353 @@
+// x-nv-stx-seam: SEAM-18
+// x-nv-stx-seam-version: 0.10
+//
+// nvstx.audit.v1, the audit event envelope (SEAM-18 §3.5; 0.10). The single definition of the envelope bytes; the
+// kind registry is schemas/telemetry/audit-kinds.v1.toml (§3.6).
+//
+// Rules (SEAM-18 §3.5, INV-TEL-54):
+// - proto3, no `map` fields, so the prost encoding (fields in number order, proto3 defaults omitted) is deterministic.
+//   The stored bytes are the event; a decoded event is never re-encoded for storage, export or forwarding (prost drops
+//   unknown fields), so digests always cover the exact bytes admitted (§3.8).
+// - Field 3 is the kind code only. No kind name is carried, and a renderer never trusts a wire name: it looks the code
+//   up in the registry and renders an unknown code as `unknown(<code>)` (§5). Field 25 is reserved for an optional
+//   name, a compatible addition.
+// - Presence: every required scalar and enum is invalid at 0 (schema_version, kind_code, occurred_unix_ns, action, and
+//   the enums below whose value 0 is UNSPECIFIED); a required message field must be present. origin_flags = 0 is
+//   legitimate (no flag). Required: fields 1-11, 21 and 24.
+// - Sizes: an encoded event is at most 12 KiB (12,288 bytes) and its `details` value at most 6 KiB (6,144 bytes).
+// - `details` (field 23) wraps a oneof whose member field number equals the event's kind code (field 3). A details
+//   value holds exactly one member, and a member numbered other than the kind is refused. Codes are 0xDDDDNNNN with
+//   the domain DDDD at most 0x1FFF, so every code is a valid field number (< 2^29) outside 19000-19999.
+// - Messages keep their unused field numbers for growth; a new field is a compatible addition with a new number.
+syntax = "proto3";
+
+package nvstx.audit.v1;
+
+message AuditEvent {
+  uint32 schema_version = 1;                    // 1
+  bytes event_id = 2;                           // 16 B AuditEventId (SEAM-02 0x00A3), never all zero
+  uint32 kind_code = 3;                         // audit-kinds.v1.toml code; no name on the wire
+  AuditStreamRef stream = 4;
+  int64 occurred_unix_ns = 5;                   // creating service wall clock; ordering never uses it
+  ClockQualityStamp clock = 6;
+  AuditSource source = 7;
+  Actor actor = 8;
+  AuditTarget target = 9;
+  uint32 action = 10;                           // operation code of the emitting registry (S3/MGT/KMS/console);
+                                                // 0 only on a kind whose registry row has action_zero (a denial
+                                                // before the operation was known)
+  AuditOutcome outcome = 11;
+  bytes request_id = 12;                        // 16 B when request-bound
+  bytes trace_id = 13;                          // 16 B when traced
+  bytes operation_id = 14;                      // 16 B when a long-running operation exists
+  bytes idempotency_digest = 15;                // 32 B SHA-256 over (actor, key); never the key
+  Revisions revisions = 16;
+  RedactedDiff diff = 17;                       // <= 4 KiB encoded
+  PermissionSummary effective_permissions = 18; // <= 1 KiB encoded
+  ClaimClass claim_class = 19;
+  ExtensionProvenance extension = 20;
+  ModeStamp mode = 21;
+  string reason = 22;                           // <= 512 B, operator-supplied
+  AuditDetails details = 23;                    // <= 6 KiB; member number = kind_code
+  uint32 origin_flags = 24;                     // bit0 break-glass, bit1 recovery-role, bit2 bypass-used,
+                                                // bit3 log-export-origin
+  reserved 25;                                  // an optional kind name, if ever added
+}
+
+// §3.2 TelemetryScope. SYSTEM carries no ID; NODE carries node_id; TENANT carries tenant_id; NAMESPACE carries
+// tenant_id and namespace_id. Each ID is 16 B. Any other combination is invalid.
+enum ScopeKind {
+  SCOPE_KIND_UNSPECIFIED = 0;
+  SCOPE_KIND_SYSTEM = 1;
+  SCOPE_KIND_NODE = 2;
+  SCOPE_KIND_TENANT = 3;
+  SCOPE_KIND_NAMESPACE = 4;
+}
+
+message TelemetryScope {
+  ScopeKind kind = 1;
+  bytes node_id = 2;
+  bytes tenant_id = 3;
+  bytes namespace_id = 4;
+}
+
+// §3.7 admission paths.
+enum StreamKind {
+  STREAM_KIND_UNSPECIFIED = 0;
+  STREAM_KIND_T1 = 1;
+  STREAM_KIND_T2 = 2;
+  STREAM_KIND_S1 = 3;
+  STREAM_KIND_J1 = 4;
+  STREAM_KIND_K1 = 5;
+  STREAM_KIND_V1 = 6;
+  STREAM_KIND_C1 = 7;
+}
+
+message AuditStreamRef {
+  TelemetryScope scope = 1;                     // required
+  StreamKind stream_kind = 2;                   // required
+  bytes partition = 3;                          // <= 16 B
+}
+
+// §3.18 ClockQualityStamp { state, uncertainty_ns: Option<u64>, policy_generation }; ClockState is SEAM-06 §3.15.3's.
+enum ClockState {
+  CLOCK_STATE_UNSPECIFIED = 0;
+  CLOCK_STATE_UNQUALIFIED = 1;
+  CLOCK_STATE_QUALIFYING = 2;
+  CLOCK_STATE_QUALIFIED = 3;
+  CLOCK_STATE_DEGRADED = 4;
+  CLOCK_STATE_BLOCKED = 5;
+}
+
+message ClockQualityStamp {
+  ClockState state = 1;                         // required
+  optional uint64 uncertainty_ns = 2;           // absent = unknown; 0 is a real value
+  uint64 policy_generation = 3;
+}
+
+// Field 7: a live source, or an SSH/OS/console action reconciled after the fact (ADMIN §3 L106).
+message AuditSource {
+  oneof source {
+    LiveSource live = 1;
+    ReconciledSource reconciled = 2;
+  }
+}
+
+message LiveSource {
+  bytes node_id = 1;                            // 16 B NodeId
+  string service = 2;                           // 1-32 B, the §3.4 `svc` value
+  uint64 boot_epoch = 3;
+}
+
+enum OriginalSource {
+  ORIGINAL_SOURCE_UNSPECIFIED = 0;
+  ORIGINAL_SOURCE_OS = 1;
+  ORIGINAL_SOURCE_SSH = 2;
+  ORIGINAL_SOURCE_CONSOLE = 3;
+}
+
+message ReconciledSource {
+  OriginalSource original_source = 1;           // required
+  int64 original_unix_ns = 2;                   // the original timestamp, never backdated into the sequence
+  LiveSource importer = 3;                      // required: the service that imported it
+}
+
+// Field 8. A form outside this oneof is refused.
+message Actor {
+  oneof actor {
+    PrincipalActor principal = 1;
+    NodeRootActor node_root = 2;
+    LocalPeerActor local_peer = 3;
+    SystemActor system = 4;
+    AnonymousActor anonymous = 5;
+  }
+}
+
+// An authenticated principal (SEAM-17 §3.23: PrincipalRef, session ID, issuer). Never a credential or secret.
+message PrincipalActor {
+  bytes principal_id = 1;                       // 16 B
+  string realm = 2;                             // <= 64 B
+  bytes session_id = 3;                         // empty or 16 B
+  string issuer = 4;                            // <= 128 B
+  string authn_method = 5;                      // <= 32 B
+  string assurance = 6;                         // <= 32 B
+}
+
+// `node-root` on a local socket (SEAM-17 §3.22: peer uid/gid/pid, /proc/<pid>/loginuid, SUDO_USER hint). uid is 0.
+message NodeRootActor {
+  uint32 uid = 1;
+  uint32 gid = 2;
+  uint32 pid = 3;
+  uint32 loginuid = 4;
+  optional string sudo_user = 5;                // informational, <= 32 B
+}
+
+// A non-root peer of a local socket (a refused peer, so its identity is not repeated in `details`). uid is not 0.
+message LocalPeerActor {
+  uint32 uid = 1;
+  uint32 gid = 2;
+  uint32 pid = 3;
+  uint32 loginuid = 4;
+}
+
+message SystemActor {
+  string service = 1;                           // 1-32 B
+}
+
+// No authenticated principal (an unknown access key, a bad signature). Carries nothing: never the client-supplied
+// access-key ID, whole or in part.
+message AnonymousActor {}
+
+// Field 9. Authority and the full parent chain (SEAM-17 §3.23) are a compatible addition (fields 4+).
+message AuditTarget {
+  TelemetryScope scope = 1;                     // required
+  string resource_kind = 2;                     // <= 32 B
+  bytes resource_id = 3;                        // <= 16 B
+}
+
+// Field 11, exactly the five values of §3.5 [ARCH]. `accepted_async` is not an outcome: it is `succeeded` with
+// operation_id set and the details' accepted_async = true (SEAM-17 §3.23).
+message AuditOutcome {
+  oneof outcome {
+    Succeeded succeeded = 1;
+    Denied denied = 2;
+    Failed failed = 3;
+    Ambiguous ambiguous = 4;
+    Interrupted interrupted = 5;
+  }
+}
+
+message Succeeded {}
+
+message Denied {
+  string reason = 1;                            // 1-64 B, a registered SEAM-20 code name (AUZ_*, S3_*, NET_*, ...),
+                                                // never free text
+}
+
+message Failed {
+  string error_code = 1;                        // 1-64 B, a SEAM-20 code name ([A-Z][A-Z0-9_]*)
+}
+
+message Ambiguous {}
+
+message Interrupted {}
+
+// Field 16 (stub; for mutations).
+message Revisions {
+  uint64 old_revision = 1;                      // 0 = none (a create)
+  uint64 new_revision = 2;                      // 0 = none (a delete)
+}
+
+// Field 17 (stub; for configuration changes). Credentials, secret configuration and customer content are redacted.
+message RedactedDiff {
+  string redacted_json = 1;
+}
+
+// Field 18 (stub; administrative mutations).
+message PermissionSummary {
+  string action = 1;
+  uint64 policy_generation = 2;
+  string decision = 3;
+}
+
+// Field 19, nv_stx_types::ClaimClass codes (SEAM-02 §3.7); 0 = not an admission or evidence event.
+enum ClaimClass {
+  CLAIM_CLASS_UNSPECIFIED = 0;
+  CLAIM_CLASS_HARDWARE_MEASURED = 1;
+  CLAIM_CLASS_ADMINISTRATOR_AUTHORIZED = 2;
+  CLAIM_CLASS_RUNTIME_OBSERVED = 3;
+}
+
+// Field 20 (stub; plugin and provider events).
+message ExtensionProvenance {
+  bytes package_digest = 1;                     // 32 B
+  bytes provider_digest = 2;                    // 32 B
+  uint64 binding_generation = 3;
+  uint64 pipeline_generation = 4;
+  string hook = 5;
+  bytes lease_or_job_id = 6;                    // 16 B
+}
+
+// Field 21, exactly the two forms of §3.5 [ARCH].
+message ModeStamp {
+  oneof mode {
+    Production production = 1;
+    Development development = 2;
+  }
+}
+
+message Production {}
+
+enum SignaturePolicy {
+  SIGNATURE_POLICY_UNSPECIFIED = 0;
+  SIGNATURE_POLICY_ENFORCED = 1;
+  SIGNATURE_POLICY_BYPASSED = 2;
+}
+
+message Development {
+  uint64 epoch = 1;                             // DevelopmentEpoch, >= 1
+  SignaturePolicy signature_policy = 2;         // required
+}
+
+// Field 23. Member field number = kind code. Each owning seam defines its members; TEL never defines a second copy.
+message AuditDetails {
+  oneof details {
+    // 65537 (0x00010001) s3.access.allowed and 65538 (0x00010002) s3.access.denied: slots held for SEAM-14's
+    // S3AccessAllowed and S3AccessDenied (with SEAM-07), to be imported from auz-audit-details.v1.proto (owed). The
+    // common fields come from the envelope: request_id (12), actor (8), target (9; the bucket, and the object key only
+    // in the S3-class redacted form of §3.2, a compatible addition), outcome (11).
+    // 458753 (0x00070001) mgt.session.bootstrap_consumed: slot held for SEAM-14's MgtBootstrapConsumed, to be imported
+    // from schemas/telemetry/auz-audit-details.v1.proto when SEAM-14 publishes it (owed). Until then such an event
+    // carries no details, or a member it cannot decode, which is kept as raw bytes.
+    MgtClaimRenewed mgt_claim_renewed = 458754;                       // 0x00070002, SEAM-17
+    MgtLocalOnlyRefused mgt_local_only_refused = 458755;              // 0x00070003, SEAM-17
+    TelAuditReserveTierChanged tel_audit_reserve_tier_changed = 786433; // 0x000C0001, SEAM-18
+  }
+}
+
+// --- SEAM-17 members (held here until SEAM-17 publishes them in its own file; the bytes do not change) ---
+
+enum MgtOrigin {
+  MGT_ORIGIN_UNSPECIFIED = 0;
+  MGT_ORIGIN_HTTP_NODE = 1;
+  MGT_ORIGIN_HTTP_CLUSTER = 2;
+  MGT_ORIGIN_LOCAL_SOCKET = 3;
+  MGT_ORIGIN_CONSOLE_CHANNEL = 4;
+  MGT_ORIGIN_RECOVERY = 5;
+}
+
+// SEAM-17 §3.23's common management details, embedded in every mgt.* member.
+message MgtCommon {
+  MgtOrigin origin = 1;                         // required
+  string operation_name = 2;                    // 1-64 B
+  uint32 route_registry_version = 3;
+  bool accepted_async = 4;
+}
+
+message MgtClaimRenewed {
+  MgtCommon common = 1;                         // required
+  bytes claim_id = 2;                           // 16 B
+  uint64 secret_generation = 3;                 // >= 1; the secret itself is never recorded
+}
+
+enum LocalOnlyTransport {
+  LOCAL_ONLY_TRANSPORT_UNSPECIFIED = 0;
+  LOCAL_ONLY_TRANSPORT_LOCAL_SOCKET = 1;        // a non-root peer on agent.mgmt.local
+  LOCAL_ONLY_TRANSPORT_TCP_LISTENER = 2;
+  LOCAL_ONLY_TRANSPORT_CONSOLE_CHANNEL = 3;
+}
+
+message MgtLocalOnlyRefused {
+  MgtCommon common = 1;                         // required
+  string route = 2;                             // 1-128 B, the attempted route path
+  LocalOnlyTransport transport = 3;             // required
+  uint32 suppressed = 4;                        // refusals from the same uid folded into this record
+}
+
+// --- SEAM-18 members ---
+
+enum ReserveTier {
+  RESERVE_TIER_UNSPECIFIED = 0;
+  RESERVE_TIER_NORMAL = 1;
+  RESERVE_TIER_WARN = 2;
+  RESERVE_TIER_MUTATION_FLOOR = 3;
+  RESERVE_TIER_RECOVERY_FLOOR = 4;
+}
+
+// §3.9 reserves.
+enum AuditReserve {
+  AUDIT_RESERVE_UNSPECIFIED = 0;
+  AUDIT_RESERVE_NODE_SPOOL = 1;
+  AUDIT_RESERVE_HOST_JOURNAL_SHARE = 2;
+  AUDIT_RESERVE_NAMESPACE_OUTBOX = 3;
+  AUDIT_RESERVE_R1_STORE = 4;
+  AUDIT_RESERVE_K1_STORE = 5;
+  AUDIT_RESERVE_V1_STORE = 6;
+  AUDIT_RESERVE_C1_STORE = 7;
+}
+
+message TelAuditReserveTierChanged {
+  ReserveTier from_tier = 1;                    // required
+  ReserveTier to_tier = 2;                      // required, different from from_tier
+  AuditReserve reserve = 3;                     // required
+}

@@ -8,6 +8,7 @@
 /// Version of the seam document this crate implements (`PLANS/architecture/seams/SEAM-01-workspace-crates.md`).
 pub const SEAM_VERSION: &str = "0.56";
 
+pub mod audit_kinds;
 pub mod benchmark;
 pub mod ci;
 pub mod codegen;

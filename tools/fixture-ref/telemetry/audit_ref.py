@@ -1,0 +1,897 @@
+#!/usr/bin/env python3
+"""Independent reference for the SEAM-18 `nvstx.audit.v1` envelope (§3.5) and the kind registry (§3.6), 0.10.
+
+It reads `schemas/telemetry/audit-event.v1.proto` itself (a small proto3 parser for the subset that file uses), encodes
+and decodes protobuf by hand, and shares no code with the Rust crate `nv-stx-telemetry` (M0 rule F24: golden fixtures
+independent of the codec under test). It reproduces prost's encoding: fields in number order, proto3 implicit-presence
+defaults (0, false, "", empty bytes) omitted, `optional` scalars and set oneof members always written. CT-TEL-60.
+
+Usage (always `python3 -I`, standard library only):
+  python3 -I tools/fixture-ref/telemetry/audit_ref.py --write [--out DIR]  # (re)generate the vectors
+                                                                          # (default schemas/telemetry/fixtures/audit/)
+  python3 -I tools/fixture-ref/telemetry/audit_ref.py --check  # lint the registry against the proto; regenerate every
+                                                               # vector in memory and require the files to match byte
+                                                               # for byte; decode every vector with this reference
+                                                               # and require its expectation
+  python3 -I tools/fixture-ref/telemetry/audit_ref.py --lint   # the registry lint only
+
+Vectors: one file, `schemas/telemetry/fixtures/audit/audit-event.v1.vectors.txt` (format in its header). A golden
+case's expectation is `kind=<rendered kind>`, `reencode=identical|lossy` and the flattened fields; a refusal's is
+`reject=<Reason>` and `pair=<golden case>` (the valid vector the refusal differs from).
+
+Flattened form, one `path=value` line per field in field-number order, depth first: an implicit-presence scalar only
+when it is not its default; an `optional` scalar when present; a present message (and a set oneof member, named by
+the member, not the oneof) as `path={}` followed by its fields under `path.`. Integers and enums decimal, bools
+`true`/`false`, strings verbatim, bytes lowercase hex.
+"""
+import re
+import sys
+import tomllib
+from pathlib import Path
+
+ROOT = Path(__file__).resolve().parents[3]
+PROTO = ROOT / "schemas" / "telemetry" / "audit-event.v1.proto"
+REGISTRY = ROOT / "schemas" / "telemetry" / "audit-kinds.v1.toml"
+FIX = ROOT / "schemas" / "telemetry" / "fixtures" / "audit"
+
+MAX_EVENT = 12 * 1024
+MAX_DETAILS = 6 * 1024
+SCALARS = {"uint32", "uint64", "int64", "int32", "bool", "string", "bytes"}
+
+
+# ----------------------------------------------------------------------------------------------- the .proto subset
+def parse_proto(text):
+    """{message: [(number, name, type, label, oneof)]}, {enum: {name: value}} from the proto3 subset of the file."""
+    messages, enums, stack = {}, {}, []
+    for raw in text.splitlines():
+        line = raw.split("//", 1)[0].strip()
+        if not line or line.startswith(("syntax", "package", "reserved")):
+            continue
+        m = re.match(r"^(message|enum|oneof)\s+(\w+)\s*\{\s*(\})?$", line)
+        if m:
+            kind, name, closed = m.groups()
+            if kind == "message":
+                messages[name] = []
+            elif kind == "enum":
+                enums[name] = {}
+            if not closed:
+                stack.append((kind, name))
+            continue
+        if line == "}":
+            stack.pop()
+            continue
+        if not stack:
+            raise SystemExit(f"proto: unexpected line outside a block: {raw!r}")
+        kind, name = stack[-1]
+        if kind == "enum":
+            m = re.match(r"^(\w+)\s*=\s*(\d+)\s*;$", line)
+            if not m:
+                raise SystemExit(f"proto: bad enum value: {raw!r}")
+            enums[name][m.group(1)] = int(m.group(2))
+            continue
+        m = re.match(r"^(optional\s+)?([\w.]+)\s+(\w+)\s*=\s*(\d+)\s*;$", line)
+        if not m:
+            raise SystemExit(f"proto: bad field: {raw!r}")
+        opt, ftype, fname, num = m.groups()
+        oneof = name if kind == "oneof" else None
+        owner = next(n for k, n in reversed(stack) if k == "message")
+        messages[owner].append((int(num), fname, ftype, "optional" if opt else None, oneof))
+    for fields in messages.values():
+        fields.sort()
+    return messages, enums
+
+
+MESSAGES, ENUMS = parse_proto(PROTO.read_text())
+
+
+def field_kind(ftype):
+    if ftype in SCALARS:
+        return "scalar"
+    if ftype in ENUMS:
+        return "enum"
+    if ftype in MESSAGES:
+        return "message"
+    raise SystemExit(f"proto: unknown type {ftype}")
+
+
+# --------------------------------------------------------------------------------------------------- encoding
+def varint(v):
+    if v < 0:
+        v += 1 << 64
+    out = bytearray()
+    while True:
+        b = v & 0x7F
+        v >>= 7
+        if v:
+            out.append(b | 0x80)
+        else:
+            out.append(b)
+            return bytes(out)
+
+
+def key(num, wire):
+    return varint((num << 3) | wire)
+
+
+def encode_scalar(ftype, v):
+    if ftype == "bool":
+        return 0, varint(1 if v else 0)
+    if ftype in ("uint32", "uint64", "int64", "int32"):
+        return 0, varint(v)
+    if ftype == "string":
+        b = v.encode()
+        return 2, varint(len(b)) + b
+    if ftype == "bytes":
+        return 2, varint(len(v)) + v
+    raise SystemExit(ftype)
+
+
+def is_default(ftype, v):
+    return v in (0, False, "", b"") if field_kind(ftype) != "message" else v is None
+
+
+def encode(msg, v):
+    """prost order: every field in number order; implicit-presence defaults omitted. `__raw__` bytes are appended
+    verbatim (vectors only: fields this schema does not define)."""
+    out = bytearray()
+    for num, name, ftype, label, oneof in MESSAGES[msg]:
+        if name not in v or v[name] is None:
+            continue
+        val = v[name]
+        fk = field_kind(ftype)
+        if fk == "message":
+            body = encode(ftype, val)
+            out += key(num, 2) + varint(len(body)) + body
+            continue
+        if label != "optional" and oneof is None and is_default(ftype, val):
+            continue
+        wire, body = encode_scalar("uint32" if fk == "enum" else ftype, val)
+        out += key(num, wire) + body
+    out += v.get("__raw__", b"")
+    return bytes(out)
+
+
+# --------------------------------------------------------------------------------------------------- decoding
+class Reject(Exception):
+    """Bytes the envelope refuses; the message is the reason name shared with the Rust AuditCodecError::reason."""
+
+
+def read_varint(b, i):
+    v, shift = 0, 0
+    while True:
+        if i >= len(b) or shift >= 64:
+            raise Reject("Malformed")
+        c = b[i]
+        i += 1
+        v |= (c & 0x7F) << shift
+        shift += 7
+        if not c & 0x80:
+            return v & ((1 << 64) - 1), i
+
+
+def level(b):
+    """[(number, wire, value)] of one message level; value is an int (varint) or bytes."""
+    out, i = [], 0
+    while i < len(b):
+        k, i = read_varint(b, i)
+        num, wire = k >> 3, k & 7
+        if num == 0:
+            raise Reject("Malformed")
+        if wire == 0:
+            val, i = read_varint(b, i)
+        elif wire in (1, 5):
+            n = 8 if wire == 1 else 4
+            if i + n > len(b):
+                raise Reject("Malformed")
+            val, i = b[i:i + n], i + n
+        elif wire == 2:
+            n, i = read_varint(b, i)
+            if i + n > len(b):
+                raise Reject("Malformed")
+            val, i = b[i:i + n], i + n
+        else:
+            raise Reject("Malformed")
+        out.append((num, wire, val))
+    return out
+
+
+def decode(msg, b):
+    spec = {num: (name, ftype, label, oneof) for num, name, ftype, label, oneof in MESSAGES[msg]}
+    v = {}
+    for num, wire, val in level(b):
+        if num not in spec:
+            v.setdefault("__unknown__", []).append(num)
+            continue
+        name, ftype, label, oneof = spec[num]
+        fk = field_kind(ftype)
+        if fk == "message":
+            if wire != 2:
+                raise Reject("Malformed")
+            if oneof:
+                for n2, (nm2, _t, _l, o2) in spec.items():
+                    if o2 == oneof:
+                        v.pop(nm2, None)
+            v[name] = decode(ftype, val)
+        elif ftype in ("string", "bytes"):
+            if wire != 2:
+                raise Reject("Malformed")
+            if ftype == "string":
+                try:
+                    v[name] = val.decode()
+                except UnicodeDecodeError:
+                    raise Reject("Malformed") from None
+            else:
+                v[name] = bytes(val)
+        else:
+            if wire != 0:
+                raise Reject("Malformed")
+            if ftype == "bool":
+                val = val != 0
+            elif ftype == "int64" and val >= 1 << 63:
+                val -= 1 << 64
+            elif ftype in ("uint32",) or fk == "enum":
+                val &= 0xFFFFFFFF
+                if fk == "enum" and val >= 1 << 31:
+                    val -= 1 << 32
+            v[name] = val
+    return v
+
+
+# --------------------------------------------------------------------------------------------------- the rules
+def id16(b):
+    return len(b) == 16 and any(b)
+
+
+def opt_len(b, n):
+    return len(b) in (0, n)
+
+
+def need(ok, field):
+    if not ok:
+        raise Reject(f"Invalid({field})")
+
+
+def scope_ok(s, path):
+    if s is None:
+        raise Reject(f"Missing({path})")
+    node, ten, ns = s.get("node_id", b""), s.get("tenant_id", b""), s.get("namespace_id", b"")
+    k = s.get("kind", 0)
+    shape = {1: not node and not ten and not ns,
+             2: id16(node) and not ten and not ns,
+             3: not node and id16(ten) and not ns,
+             4: not node and id16(ten) and id16(ns)}.get(k, False)
+    need(shape, path)
+
+
+def live_ok(l, path):
+    need(id16(l.get("node_id", b"")) and 1 <= len(l.get("service", "").encode()) <= 32, path)
+
+
+def utf8len(s):
+    return len(s.encode())
+
+
+def validate(ev):
+    """The §3.5 field rules in field-number order (the `details` member is checked separately)."""
+    sv = ev.get("schema_version", 0)
+    if sv == 0:
+        raise Reject("Missing(schema_version)")
+    if sv != 1:
+        raise Reject("SchemaVersion")
+    if not ev.get("event_id"):
+        raise Reject("Missing(event_id)")
+    need(id16(ev["event_id"]), "event_id")
+    if not ev.get("kind_code"):
+        raise Reject("Missing(kind_code)")
+    st = ev.get("stream")
+    if st is None:
+        raise Reject("Missing(stream)")
+    scope_ok(st.get("scope"), "stream.scope")
+    if not st.get("stream_kind"):
+        raise Reject("Missing(stream.stream_kind)")
+    need(st["stream_kind"] in ENUMS["StreamKind"].values(), "stream.stream_kind")
+    need(len(st.get("partition", b"")) <= 16, "stream.partition")
+    if not ev.get("occurred_unix_ns"):
+        raise Reject("Missing(occurred_unix_ns)")
+    ck = ev.get("clock")
+    if ck is None:
+        raise Reject("Missing(clock)")
+    if not ck.get("state"):
+        raise Reject("Missing(clock.state)")
+    need(ck["state"] in ENUMS["ClockState"].values(), "clock.state")
+    src = ev.get("source")
+    if src is None:
+        raise Reject("Missing(source)")
+    if "live" in src:
+        live_ok(src["live"], "source")
+    elif "reconciled" in src:
+        r = src["reconciled"]
+        need(r.get("original_source", 0) in (1, 2, 3), "source.original_source")
+        if r.get("importer") is None:
+            raise Reject("Missing(source.importer)")
+        live_ok(r["importer"], "source.importer")
+    else:
+        raise Reject("Invalid(source)")
+    ac = ev.get("actor")
+    if ac is None:
+        raise Reject("Missing(actor)")
+    if "principal" in ac:
+        p = ac["principal"]
+        need(id16(p.get("principal_id", b"")), "actor.principal_id")
+        need(opt_len(p.get("session_id", b""), 16), "actor.session_id")
+        need(utf8len(p.get("realm", "")) <= 64 and utf8len(p.get("issuer", "")) <= 128
+             and utf8len(p.get("authn_method", "")) <= 32 and utf8len(p.get("assurance", "")) <= 32,
+             "actor.principal")
+    elif "node_root" in ac:
+        n = ac["node_root"]
+        need(n.get("uid", 0) == 0, "actor.uid")
+        need(n.get("sudo_user") is None or utf8len(n["sudo_user"]) <= 32, "actor.sudo_user")
+    elif "local_peer" in ac:
+        need(ac["local_peer"].get("uid", 0) != 0, "actor.uid")
+    elif "system" in ac:
+        need(1 <= utf8len(ac["system"].get("service", "")) <= 32, "actor.service")
+    elif "anonymous" in ac:
+        pass
+    else:
+        raise Reject("Invalid(actor)")
+    tg = ev.get("target")
+    if tg is None:
+        raise Reject("Missing(target)")
+    scope_ok(tg.get("scope"), "target.scope")
+    need(utf8len(tg.get("resource_kind", "")) <= 32 and len(tg.get("resource_id", b"")) <= 16, "target.resource")
+    if not ev.get("action"):
+        row = kind_rows().get(ev["kind_code"])
+        pre_parse = row is not None and row.get("action_zero") == "pre-parse-denial"
+        if not (pre_parse and "denied" in (ev.get("outcome") or {})):
+            raise Reject("Missing(action)")
+    oc = ev.get("outcome")
+    if oc is None:
+        raise Reject("Missing(outcome)")
+    if "denied" in oc:
+        need(re.fullmatch(r"[A-Z][A-Z0-9_]{0,63}", oc["denied"].get("reason", "")) is not None, "outcome.reason")
+    elif "failed" in oc:
+        need(re.fullmatch(r"[A-Z][A-Z0-9_]{0,63}", oc["failed"].get("error_code", "")) is not None,
+             "outcome.error_code")
+    elif not any(k in oc for k in ("succeeded", "ambiguous", "interrupted")):
+        raise Reject("Outcome")
+    for f, n in (("request_id", 16), ("trace_id", 16), ("operation_id", 16), ("idempotency_digest", 32)):
+        need(opt_len(ev.get(f, b""), n), f)
+    if ev.get("diff") is not None:
+        need(len(encode("RedactedDiff", ev["diff"])) <= 4096, "diff")
+    if ev.get("effective_permissions") is not None:
+        need(len(encode("PermissionSummary", ev["effective_permissions"])) <= 1024, "effective_permissions")
+    need(ev.get("claim_class", 0) in ENUMS["ClaimClass"].values(), "claim_class")
+    x = ev.get("extension")
+    if x is not None:
+        need(opt_len(x.get("package_digest", b""), 32) and opt_len(x.get("provider_digest", b""), 32)
+             and opt_len(x.get("lease_or_job_id", b""), 16), "extension")
+    md = ev.get("mode")
+    if md is None:
+        raise Reject("Missing(mode)")
+    if "development" in md:
+        d = md["development"]
+        if d.get("signature_policy", 0) not in (1, 2):
+            raise Reject("Mode")
+        need(d.get("epoch", 0) >= 1, "mode.epoch")
+    elif "production" not in md:
+        raise Reject("Mode")
+    need(utf8len(ev.get("reason", "")) <= 512, "reason")
+
+
+def registry():
+    return tomllib.loads(REGISTRY.read_text())
+
+
+def kind_rows():
+    return {k["code"]: k for k in registry().get("kind", [])}
+
+
+def in_envelope(row):
+    s = row["details_schema"]
+    return s.startswith("audit-event.v1.proto#") and not s.endswith(" (owed)")
+
+
+def details_members():
+    """{field number: member name} of AuditDetails."""
+    return {num: name for num, name, _t, _l, _o in MESSAGES["AuditDetails"]}
+
+
+def common_ok(c):
+    if c is None:
+        raise Reject("Missing(details.common)")
+    need(c.get("origin", 0) in range(1, 6), "details.common.origin")
+    need(1 <= utf8len(c.get("operation_name", "")) <= 64, "details.common.operation_name")
+
+
+def validate_member(name, m):
+    if name == "mgt_claim_renewed":
+        common_ok(m.get("common"))
+        need(id16(m.get("claim_id", b"")), "details.claim_id")
+        need(m.get("secret_generation", 0) >= 1, "details.secret_generation")
+    elif name == "mgt_local_only_refused":
+        common_ok(m.get("common"))
+        need(1 <= utf8len(m.get("route", "")) <= 128, "details.route")
+        need(m.get("transport", 0) in (1, 2, 3), "details.transport")
+    elif name == "tel_audit_reserve_tier_changed":
+        f, t = m.get("from_tier", 0), m.get("to_tier", 0)
+        need(f in (1, 2, 3, 4) and t in (1, 2, 3, 4) and f != t, "details.tier")
+        need(m.get("reserve", 0) in range(1, 8), "details.reserve")
+
+
+def decode_event(b):
+    """The reference decoder: the same check order as the contract states (size, details size, wire form, fields,
+    details member)."""
+    if len(b) > MAX_EVENT:
+        raise Reject("EventTooLarge")
+    top = level(b)
+    det = [val for num, wire, val in top if num == 23]
+    if len(det) > 1 or any(wire != 2 for num, wire, _ in top if num == 23):
+        raise Reject("Malformed")
+    if det and len(det[0]) > MAX_DETAILS:
+        raise Reject("DetailsTooLarge")
+    ev = decode("AuditEvent", b)
+    validate(ev)
+    rows = kind_rows()
+    kc = ev["kind_code"]
+    row = rows.get(kc)
+    if not det:
+        if row and in_envelope(row):
+            raise Reject("Missing(details)")
+        return ev
+    inner = level(det[0])
+    member = inner[0][0] if len(inner) == 1 and inner[0][1] == 2 else None
+    if member != kc:
+        raise Reject("DetailsMismatch")
+    name = details_members().get(member)
+    if name is None:
+        if row and in_envelope(row):
+            raise Reject("Malformed")
+        return ev
+    validate_member(name, ev["details"][name])
+    return ev
+
+
+# --------------------------------------------------------------------------------------------------- flatten
+def scalar_text(ftype, v):
+    if ftype == "bool":
+        return "true" if v else "false"
+    if ftype == "bytes":
+        return v.hex()
+    return str(v)
+
+
+def flatten(msg, v, prefix=""):
+    lines = []
+    for num, name, ftype, label, oneof in MESSAGES[msg]:
+        if name not in v or v[name] is None:
+            continue
+        val, path = v[name], prefix + name
+        if field_kind(ftype) == "message":
+            lines.append(f"{path}={{}}")
+            lines += flatten(ftype, val, path + ".")
+        elif label == "optional" or oneof is not None or not is_default(ftype, val):
+            lines.append(f"{path}={scalar_text(ftype, val)}")
+    return lines
+
+
+def render_kind(code):
+    row = kind_rows().get(code)
+    return row["name"] if row else f"unknown(0x{code:08x})"
+
+
+# --------------------------------------------------------------------------------------------------- the cases
+NODE = bytes.fromhex("6e640000000000000000000000000001")
+TENANT = bytes.fromhex("746e0000000000000000000000000002")
+NAMESPACE = bytes.fromhex("6e730000000000000000000000000003")
+CLAIM = bytes.fromhex("636c0000000000000000000000000004")
+REQ = bytes.fromhex("72710000000000000000000000000005")
+TRACE = bytes.fromhex("4bf92f3577b34da6a3ce929d0e0e4736")
+OPER = bytes.fromhex("6f700000000000000000000000000006")
+PRINCIPAL = bytes.fromhex("70720000000000000000000000000007")
+SESSION = bytes.fromhex("73650000000000000000000000000008")
+IDEM = bytes(range(32))
+T0 = 1_793_000_000_123_456_789  # 2026-10-26, a capture time; ordering never uses it
+
+K_BOOT, K_RENEW, K_REFUSE, K_TIER = 0x00070001, 0x00070002, 0x00070003, 0x000C0001
+K_S3_ALLOWED, K_S3_DENIED = 0x00010001, 0x00010002
+BUCKET = bytes.fromhex("626b0000000000000000000000000009")
+GET_OBJECT = 21  # nv_stx_s3::op::S3OperationId::GetObject
+NODE_SCOPE = {"kind": 2, "node_id": NODE}
+
+
+def eid(n):
+    return bytes([0xA0, n]) + bytes(13) + bytes([n])
+
+
+def common(op, origin=3, accepted_async=False):
+    return {"origin": origin, "operation_name": op, "route_registry_version": 1, "accepted_async": accepted_async}
+
+
+def base(n, kind=K_RENEW):
+    """A valid J1 event of `kind` by node-root on agent.mgmt.local (the S4c shape)."""
+    ev = {
+        "schema_version": 1, "event_id": eid(n), "kind_code": kind,
+        "stream": {"scope": dict(NODE_SCOPE), "stream_kind": 4},
+        "occurred_unix_ns": T0 + n,
+        "clock": {"state": 1, "uncertainty_ns": None, "policy_generation": 0},
+        "source": {"live": {"node_id": NODE, "service": "agent", "boot_epoch": 3}},
+        "actor": {"node_root": {"uid": 0, "gid": 0, "pid": 4242, "loginuid": 1000, "sudo_user": "rob"}},
+        "target": {"scope": dict(NODE_SCOPE), "resource_kind": "node_claim", "resource_id": CLAIM},
+        "action": 2, "outcome": {"succeeded": {}}, "request_id": REQ, "mode": {"production": {}},
+        "origin_flags": 0,
+    }
+    if kind == K_RENEW:
+        ev["details"] = {"mgt_claim_renewed": {"common": common("node.claim_info"), "claim_id": CLAIM,
+                                               "secret_generation": 2}}
+    return ev
+
+
+def refused(route="/local/v1/node/claim", suppressed=0, transport=1):
+    return {"mgt_local_only_refused": {"common": common("node.claim"), "route": route, "transport": transport,
+                                       "suppressed": suppressed}}
+
+
+def goldens():
+    g = {}
+    # every registered kind
+    ev = base(1, K_BOOT)
+    ev.update(action=1, operation_id=OPER, idempotency_digest=IDEM,
+              revisions={"old_revision": 0, "new_revision": 1},
+              clock={"state": 3, "uncertainty_ns": 0, "policy_generation": 7},
+              mode={"development": {"epoch": 3, "signature_policy": 2}})
+    ev["actor"]["node_root"]["sudo_user"] = None
+    g["kind-bootstrap-consumed"] = ev
+    g["kind-claim-renewed"] = base(2)
+    ev = base(3, K_REFUSE)
+    ev.update(actor={"local_peer": {"uid": 1000, "gid": 1000, "pid": 31337, "loginuid": 1000}},
+              outcome={"denied": {"reason": "MGT_LOCAL_ONLY_OPERATION"}}, action=1,
+              target={"scope": dict(NODE_SCOPE), "resource_kind": "route"},
+              details=refused(suppressed=999))
+    g["kind-local-only-refused"] = ev
+    ev = base(4, K_TIER)
+    ev.update(actor={"system": {"service": "agent"}}, action=1, target={"scope": dict(NODE_SCOPE)},
+              details={"tel_audit_reserve_tier_changed": {"from_tier": 2, "to_tier": 3, "reserve": 2}},
+              request_id=b"")
+    g["kind-reserve-tier-changed"] = ev
+    # every outcome (succeeded and denied above)
+    ev = base(5)
+    ev["outcome"] = {"failed": {"error_code": "MGT_LOCAL_PERSIST_FAILED"}}
+    g["outcome-failed"] = ev
+    ev = base(6)
+    ev["outcome"] = {"ambiguous": {}}
+    g["outcome-ambiguous"] = ev
+    ev = base(7)
+    ev["outcome"] = {"interrupted": {}}
+    g["outcome-interrupted"] = ev
+    # both modes (production above; development bypassed above)
+    ev = base(8)
+    ev["mode"] = {"development": {"epoch": 1, "signature_policy": 1}}
+    g["mode-development-enforced"] = ev
+    # every actor form (node_root, local_peer, system above)
+    ev = base(9)
+    ev["actor"] = {"principal": {"principal_id": PRINCIPAL, "realm": "local", "session_id": SESSION,
+                                 "issuer": "agent", "authn_method": "password", "assurance": "aal1"}}
+    ev["stream"]["scope"] = {"kind": 1}
+    ev["target"]["scope"] = {"kind": 4, "tenant_id": TENANT, "namespace_id": NAMESPACE}
+    ev["details"]["mgt_claim_renewed"]["common"] = common("node.claim_info", origin=1, accepted_async=True)
+    ev["operation_id"] = OPER
+    g["actor-principal"] = ev
+    ev = base(10, K_REFUSE)
+    ev.update(actor={"anonymous": {}}, outcome={"denied": {"reason": "MGT_LOCAL_ONLY_OPERATION"}}, action=1,
+              target={"scope": {"kind": 3, "tenant_id": TENANT}}, details=refused(transport=2))
+    g["actor-anonymous"] = ev
+    # every field 1-24, with a reconciled source
+    ev = base(11)
+    ev.update(
+        stream={"scope": dict(NODE_SCOPE), "stream_kind": 4, "partition": b"\x00\x01"},
+        clock={"state": 4, "uncertainty_ns": 250_000_000, "policy_generation": 9},
+        source={"reconciled": {"original_source": 2, "original_unix_ns": T0 - 60_000_000_000,
+                               "importer": {"node_id": NODE, "service": "agent", "boot_epoch": 4}}},
+        trace_id=TRACE, operation_id=OPER, idempotency_digest=IDEM,
+        revisions={"old_revision": 4, "new_revision": 5},
+        diff={"redacted_json": '{"secret":"<redacted>"}'},
+        effective_permissions={"action": "mgmt:node.claim.renew", "policy_generation": 3, "decision": "allow"},
+        claim_class=2,
+        extension={"package_digest": bytes([0x11] * 32), "provider_digest": bytes([0x22] * 32),
+                   "binding_generation": 1, "pipeline_generation": 2, "hook": "put.admit",
+                   "lease_or_job_id": bytes([0x33] * 16)},
+        reason="operator rotated the claim secret", origin_flags=0b0010)
+    g["fields-all"] = ev
+    # S3 access from nv-stx-lb, details empty (SEAM-14's, owed); trace_id = the RequestId's bytes (INV-TEL-45)
+    ns_scope = {"kind": 4, "tenant_id": TENANT, "namespace_id": NAMESPACE}
+    principal = {"principal": {"principal_id": PRINCIPAL, "realm": "s3", "authn_method": "sigv4"}}
+    for case, n, kind, outcome in (("s3-access-allowed", 15, K_S3_ALLOWED, {"succeeded": {}}),
+                                   ("s3-access-denied", 16, K_S3_DENIED, {"denied": {"reason": "AUZ_DENIED"}})):
+        ev = base(n, kind)
+        ev.update(stream={"scope": dict(ns_scope), "stream_kind": 3},
+                  source={"live": {"node_id": NODE, "service": "lb", "boot_epoch": 1}},
+                  actor=_copy(principal), target={"scope": dict(ns_scope), "resource_kind": "bucket",
+                                                  "resource_id": BUCKET},
+                  action=GET_OBJECT, outcome=outcome, trace_id=REQ)
+        g[case] = ev
+    # a denial before the operation was known (bad signature, unknown key): action 0, anonymous, system scope
+    ev = base(17, K_S3_DENIED)
+    ev.update(stream={"scope": {"kind": 1}, "stream_kind": 3},
+              source={"live": {"node_id": NODE, "service": "lb", "boot_epoch": 1}},
+              actor={"anonymous": {}}, target={"scope": {"kind": 1}}, action=0,
+              outcome={"denied": {"reason": "AUZ_CREDENTIAL_UNKNOWN"}}, trace_id=REQ)
+    g["s3-access-denied-pre-parse"] = ev
+    # unknown kinds are kept and rendered unknown(<code>)
+    ev = base(12, 0x000F0001)
+    g["unknown-kind"] = ev
+    ev = base(13, 0x00080001)
+    ev["details"] = {"__raw__": key(0x00080001, 2) + bytes([2, 0x08, 0x01])}
+    g["unknown-kind-raw-member"] = ev
+    # SEAM-14's owed member: a writer that has it is accepted, its bytes kept
+    ev = base(14, K_BOOT)
+    ev["details"] = {"__raw__": key(K_BOOT, 2) + bytes([18]) + bytes([0x12, 16]) + PRINCIPAL}
+    g["bootstrap-consumed-raw-member"] = ev
+    return g
+
+
+def refusals(g):
+    """(case, pair, reason, bytes): each refuses one change to its paired golden."""
+    out = []
+
+    def mutate(name, pair, reason, fn):
+        ev = _copy(g[pair])
+        fn(ev)
+        out.append((name, pair, reason, encode("AuditEvent", ev)))
+
+    mutate("refuse-schema-version-2", "kind-claim-renewed", "SchemaVersion",
+           lambda e: e.update(schema_version=2))
+    for f in ("event_id", "stream", "clock", "source", "actor", "target", "outcome", "mode"):
+        mutate(f"refuse-missing-{f.replace('_', '-')}", "kind-claim-renewed", f"Missing({f})",
+               lambda e, f=f: e.pop(f))
+    mutate("refuse-missing-kind", "kind-claim-renewed", "Missing(kind_code)", lambda e: e.update(kind_code=0))
+    mutate("refuse-action-zero", "kind-claim-renewed", "Missing(action)", lambda e: e.update(action=0))
+    mutate("refuse-action-zero-s3-allowed", "s3-access-allowed", "Missing(action)", lambda e: e.update(action=0))
+    mutate("refuse-action-zero-not-denied", "s3-access-denied-pre-parse", "Missing(action)",
+           lambda e: e.update(outcome={"succeeded": {}}))
+    mutate("refuse-denied-reason-free-text", "s3-access-denied", "Invalid(outcome.reason)",
+           lambda e: e["outcome"]["denied"].update(reason="access denied"))
+    mutate("refuse-occurred-zero", "kind-claim-renewed", "Missing(occurred_unix_ns)",
+           lambda e: e.update(occurred_unix_ns=0))
+    mutate("refuse-clock-state-zero", "kind-claim-renewed", "Missing(clock.state)",
+           lambda e: e["clock"].update(state=0))
+    mutate("refuse-event-id-zero", "kind-claim-renewed", "Invalid(event_id)",
+           lambda e: e.update(event_id=bytes(16)))
+    mutate("refuse-event-id-short", "kind-claim-renewed", "Invalid(event_id)",
+           lambda e: e.update(event_id=bytes([1] * 15)))
+    mutate("refuse-node-root-uid", "kind-claim-renewed", "Invalid(actor.uid)",
+           lambda e: e["actor"]["node_root"].update(uid=1000))
+    mutate("refuse-local-peer-uid-zero", "kind-local-only-refused", "Invalid(actor.uid)",
+           lambda e: e["actor"]["local_peer"].update(uid=0))
+    mutate("refuse-scope-node-without-id", "kind-claim-renewed", "Invalid(stream.scope)",
+           lambda e: e["stream"].update(scope={"kind": 2}))
+    mutate("refuse-details-mismatch", "kind-claim-renewed", "DetailsMismatch",
+           lambda e: e.update(details=refused()))
+    mutate("refuse-details-unknown-member-mismatch", "unknown-kind", "DetailsMismatch",
+           lambda e: e.update(details={"__raw__": key(0x000F0002, 2) + b"\x00"}))
+    mutate("refuse-details-empty", "kind-claim-renewed", "DetailsMismatch", lambda e: e.update(details={}))
+    mutate("refuse-details-missing", "kind-claim-renewed", "Missing(details)", lambda e: e.pop("details"))
+    mutate("refuse-details-generation-zero", "kind-claim-renewed", "Invalid(details.secret_generation)",
+           lambda e: e["details"]["mgt_claim_renewed"].update(secret_generation=0))
+    mutate("refuse-outcome-accepted-async", "kind-claim-renewed", "Outcome",
+           lambda e: e.update(outcome={"__raw__": key(6, 2) + b"\x00"}))
+    mutate("refuse-outcome-empty", "kind-claim-renewed", "Outcome", lambda e: e.update(outcome={}))
+    mutate("refuse-mode-empty", "kind-claim-renewed", "Mode", lambda e: e.update(mode={}))
+    mutate("refuse-mode-signature-policy-3", "mode-development-enforced", "Mode",
+           lambda e: e["mode"]["development"].update(signature_policy=3))
+    mutate("refuse-mode-signature-policy-0", "mode-development-enforced", "Mode",
+           lambda e: e["mode"]["development"].update(signature_policy=0))
+    mutate("refuse-mode-epoch-zero", "mode-development-enforced", "Invalid(mode.epoch)",
+           lambda e: e["mode"]["development"].update(epoch=0))
+    mutate("refuse-event-oversize", "kind-claim-renewed", "EventTooLarge",
+           lambda e: e.update(reason="r" * (13 * 1024)))
+    mutate("refuse-details-oversize", "kind-local-only-refused", "DetailsTooLarge",
+           lambda e: e.update(details=refused(route="/" * 6200)))
+    good = encode("AuditEvent", g["kind-claim-renewed"])
+    out.append(("refuse-malformed-truncated", "kind-claim-renewed", "Malformed", good[:-1]))
+    return out
+
+
+def _copy(v):
+    if isinstance(v, dict):
+        return {k: _copy(x) for k, x in v.items()}
+    return v
+
+
+# --------------------------------------------------------------------------------------------------- registry lint
+def lint():
+    """The §3.6 rules on the TOML, plus the registry/proto pairing of every in-envelope details member."""
+    r, errs = registry(), []
+    if r.get("x-nv-stx-seam") != "SEAM-18":
+        errs.append("x-nv-stx-seam is not SEAM-18")
+    seg = re.compile(r"^[a-z][a-z0-9_]*$")
+    domains = {}
+    for d in r.get("domain", []):
+        if not 1 <= d["code"] <= 0x1FFF:
+            errs.append(f"domain {d['code']:#x} outside 1..=0x1FFF")
+        if d["code"] in domains:
+            errs.append(f"duplicate domain {d['code']:#06x}")
+        domains[d["code"]] = d["prefixes"]
+    codes, names = set(), set()
+    members = details_members()
+    for k in r.get("kind", []):
+        c, n = k["code"], k["name"]
+        parts = n.split(".")
+        if c in codes:
+            errs.append(f"duplicate code {c:#010x}")
+        if n in names:
+            errs.append(f"duplicate name {n}")
+        codes.add(c)
+        names.add(n)
+        if c >> 16 not in domains or c & 0xFFFF == 0 or c > 0x1FFFFFFF:
+            errs.append(f"{n}: code {c:#010x} outside its range")
+        elif len(parts) != 3 or not all(seg.match(p) for p in parts):
+            errs.append(f"{n}: bad name")
+        elif parts[0] not in domains[c >> 16]:
+            errs.append(f"{n}: name domain not in range {c >> 16:#06x}")
+        if "action_zero" in k and (k["action_zero"] != "pre-parse-denial" or not n.endswith(".denied")):
+            errs.append(f"{n}: action_zero only as pre-parse-denial on a .denied kind")
+        if in_envelope(k):
+            msg = k["details_schema"].split("#", 1)[1]
+            got = [(num, t) for num, _nm, t, _l, _o in MESSAGES["AuditDetails"] if num == c]
+            if got != [(c, msg)]:
+                errs.append(f"{n}: AuditDetails has no member {msg} = {c}")
+    for num in members:
+        if num not in codes:
+            errs.append(f"AuditDetails member {num} names no registered kind")
+    for w in r.get("reserved", []):
+        if w["code"] in codes or w["name"] in names:
+            errs.append(f"reserved {w['name']} reused")
+    return errs
+
+
+# --------------------------------------------------------------------------------------------------- files
+VECTORS = "audit-event.v1.vectors.txt"
+HEADER = """# nvstx.audit.v1 vectors (SEAM-18 §3.5, 0.10; CT-TEL-60), generated by tools/fixture-ref/telemetry/audit_ref.py
+# (independent reference; regenerate with --write, verify with --check). One block per case:
+#   == <case>
+#   hex: <lowercase hex>       repeatable, concatenated; `<hh>*<n>` stands for byte hh repeated n times
+#   <expectation line>         every other line of the block
+# A golden case expects `kind=`, `reencode=identical|lossy` and the flattened fields (see the reference's docstring);
+# a refusal expects `reject=<Reason>` and `pair=<golden case>`.
+"""
+
+
+def hex_lines(b):
+    """`hex:` lines of 64 bytes, with runs of 32 or more equal bytes written `<hh>*<n>`."""
+    tokens, i = [], 0
+    while i < len(b):
+        j = i
+        while j < len(b) and b[j] == b[i]:
+            j += 1
+        if j - i >= 32:
+            tokens.append(f" {b[i]:02x}*{j - i} ")
+            i = j
+        else:
+            tokens.append(b[i:i + 1].hex())
+            i += 1
+    out, cur, n = [], "", 0
+    for t in tokens:
+        cur += t
+        n += 1
+        if n == 64 or "*" in t:
+            out.append("hex: " + cur.strip())
+            cur, n = "", 0
+    if cur:
+        out.append("hex: " + cur.strip())
+    return out
+
+
+def read_hex(lines):
+    b = bytearray()
+    for line in lines:
+        for tok in line.split():
+            if "*" in tok:
+                h, n = tok.split("*")
+                b += bytes([int(h, 16)]) * int(n)
+            else:
+                b += bytes.fromhex(tok)
+    return bytes(b)
+
+
+def render_cases():
+    """[(case, bytes, expectation lines)] in file order: goldens, then refusals."""
+    g, out = goldens(), []
+    for case, ev in g.items():
+        b = encode("AuditEvent", ev)
+        lossy = encode("AuditEvent", decode_event(b)) != b
+        exp = [f"kind={render_kind(ev['kind_code'])}", f"reencode={'lossy' if lossy else 'identical'}"]
+        out.append((case, b, exp + flatten("AuditEvent", ev)))
+    for case, pair, reason, b in refusals(g):
+        out.append((case, b, [f"reject={reason}", f"pair={pair}"]))
+    return out
+
+
+def render_text():
+    parts = [HEADER]
+    for case, b, exp in render_cases():
+        parts.append("\n".join([f"== {case}"] + hex_lines(b) + exp) + "\n")
+    return "\n".join(parts)
+
+
+def parse_text(text):
+    """{case: (bytes, expectation lines)} from the vectors file."""
+    cases, cur = {}, None
+    for line in text.splitlines():
+        if line.startswith("#") or not line.strip():
+            continue
+        if line.startswith("== "):
+            cur = line[3:]
+            cases[cur] = ([], [])
+        elif line.startswith("hex: "):
+            cases[cur][0].append(line[5:])
+        else:
+            cases[cur][1].append(line)
+    return {c: (read_hex(h), e) for c, (h, e) in cases.items()}
+
+
+def check():
+    errs = lint()
+    text = render_text()
+    path = FIX / VECTORS
+    if not path.is_file() or path.read_text() != text:
+        errs.append(f"{path.relative_to(ROOT)}: differs from the reference (run --write)")
+    extra = [p.name for p in FIX.iterdir() if p.name != VECTORS] if FIX.is_dir() else []
+    errs += [f"{name}: not produced by the reference" for name in extra]
+    cases = parse_text(text)
+    for case, (b, exp) in cases.items():
+        head = dict(l.split("=", 1) for l in exp[:2])
+        try:
+            ev, got = decode_event(b), None
+        except Reject as e:
+            got = str(e)
+        if "reject" in head:
+            if got != head["reject"]:
+                errs.append(f"{case}: reference gives {got}, expected reject={head['reject']}")
+            if head["pair"] not in cases or "reject=" in cases[head["pair"]][1][0]:
+                errs.append(f"{case}: pair {head['pair']} is not a golden case")
+        elif got is not None:
+            errs.append(f"{case}: golden refused by the reference: {got}")
+        elif flatten("AuditEvent", ev) != exp[2:]:
+            errs.append(f"{case}: decoded fields differ from the expectation")
+    covered = set()
+    for _b, exp in cases.values():
+        covered |= {l.split("=", 1)[0] for l in exp} | {l for l in exp if l.startswith("kind=")}
+    for k in kind_rows().values():
+        if f"kind={k['name']}" not in covered:
+            errs.append(f"no golden vector for kind {k['name']}")
+    for need_path in ("outcome.succeeded", "outcome.denied", "outcome.failed", "outcome.ambiguous",
+                      "outcome.interrupted", "mode.production", "mode.development", "actor.principal",
+                      "actor.node_root", "actor.local_peer", "actor.system", "actor.anonymous",
+                      "source.live", "source.reconciled"):
+        if need_path not in covered:
+            errs.append(f"no golden vector covers {need_path}")
+    for e in errs:
+        print(f"audit_ref: {e}")
+    print(f"audit_ref: {len(cases)} vectors, {len(errs)} problem(s)")
+    return 1 if errs else 0
+
+
+def write(out):
+    out.mkdir(parents=True, exist_ok=True)
+    (out / VECTORS).write_text(render_text())
+    print(f"audit_ref: wrote {len(render_cases())} vectors to {out / VECTORS}")
+    return 0
+
+
+def main(argv):
+    if "--write" in argv:
+        return write(Path(argv[argv.index("--out") + 1]) if "--out" in argv else FIX)
+    if "--check" in argv:
+        return check()
+    if "--lint" in argv:
+        errs = lint()
+        for e in errs:
+            print(f"audit_ref: {e}")
+        print(f"audit_ref: registry lint, {len(errs)} problem(s)")
+        return 1 if errs else 0
+    print(__doc__)
+    return 2
+
+
+if __name__ == "__main__":
+    sys.exit(main(sys.argv[1:]))

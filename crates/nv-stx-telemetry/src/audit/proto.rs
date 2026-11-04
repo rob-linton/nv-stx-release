@@ -1,0 +1,705 @@
+//! Protobuf mirror of `schemas/telemetry/audit-event.v1.proto` (`nvstx.audit.v1`, SEAM-18 §3.5, 0.10).
+//!
+//! Written by hand from the `.proto` file (prost derive only: no prost-build, no protoc, no build script; the nv-stx-rpc
+//! precedent). The golden vectors in `schemas/telemetry/fixtures/audit/`, written by the independent reference
+//! `tools/fixture-ref/telemetry/audit_ref.py` from the `.proto` text, hold this file to the schema field by field
+//! (CT-TEL-60). A decoded event is never re-encoded for storage, export or forwarding: prost drops unknown fields
+//! (SEAM-18 §3.5, M4). Enum fields are `i32` as prost represents them; the codec refuses values the contract does not
+//! define.
+
+// SEAM-18 INV-TEL-54: the envelope bytes are this mirror's deterministic prost encoding (no `map` fields).
+
+/// `AuditEvent`, the envelope.
+#[derive(Clone, PartialEq, ::prost::Message)]
+pub struct AuditEvent {
+    /// 1: `1`.
+    #[prost(uint32, tag = "1")]
+    pub schema_version: u32,
+    /// 2: 16-byte `AuditEventId` (SEAM-02 0x00A3).
+    #[prost(bytes = "vec", tag = "2")]
+    pub event_id: Vec<u8>,
+    /// 3: the registry kind code; no name on the wire.
+    #[prost(uint32, tag = "3")]
+    pub kind_code: u32,
+    /// 4.
+    #[prost(message, optional, tag = "4")]
+    pub stream: Option<AuditStreamRef>,
+    /// 5: creating service wall clock.
+    #[prost(int64, tag = "5")]
+    pub occurred_unix_ns: i64,
+    /// 6.
+    #[prost(message, optional, tag = "6")]
+    pub clock: Option<ClockQualityStamp>,
+    /// 7.
+    #[prost(message, optional, tag = "7")]
+    pub source: Option<AuditSource>,
+    /// 8.
+    #[prost(message, optional, tag = "8")]
+    pub actor: Option<Actor>,
+    /// 9.
+    #[prost(message, optional, tag = "9")]
+    pub target: Option<AuditTarget>,
+    /// 10: operation code, never 0.
+    #[prost(uint32, tag = "10")]
+    pub action: u32,
+    /// 11.
+    #[prost(message, optional, tag = "11")]
+    pub outcome: Option<AuditOutcome>,
+    /// 12: 16 bytes when request-bound.
+    #[prost(bytes = "vec", tag = "12")]
+    pub request_id: Vec<u8>,
+    /// 13: 16 bytes when traced.
+    #[prost(bytes = "vec", tag = "13")]
+    pub trace_id: Vec<u8>,
+    /// 14: 16 bytes when an operation exists.
+    #[prost(bytes = "vec", tag = "14")]
+    pub operation_id: Vec<u8>,
+    /// 15: 32-byte SHA-256 over (actor, key).
+    #[prost(bytes = "vec", tag = "15")]
+    pub idempotency_digest: Vec<u8>,
+    /// 16.
+    #[prost(message, optional, tag = "16")]
+    pub revisions: Option<Revisions>,
+    /// 17: at most 4 KiB encoded.
+    #[prost(message, optional, tag = "17")]
+    pub diff: Option<RedactedDiff>,
+    /// 18: at most 1 KiB encoded.
+    #[prost(message, optional, tag = "18")]
+    pub effective_permissions: Option<PermissionSummary>,
+    /// 19: [`ClaimClass`].
+    #[prost(enumeration = "ClaimClass", tag = "19")]
+    pub claim_class: i32,
+    /// 20.
+    #[prost(message, optional, tag = "20")]
+    pub extension: Option<ExtensionProvenance>,
+    /// 21.
+    #[prost(message, optional, tag = "21")]
+    pub mode: Option<ModeStamp>,
+    /// 22: at most 512 bytes.
+    #[prost(string, tag = "22")]
+    pub reason: String,
+    /// 23: member number = `kind_code`; at most 6 KiB.
+    #[prost(message, optional, tag = "23")]
+    pub details: Option<AuditDetails>,
+    /// 24: bit0 break-glass, bit1 recovery-role, bit2 bypass-used, bit3 log-export-origin.
+    #[prost(uint32, tag = "24")]
+    pub origin_flags: u32,
+}
+
+/// `ScopeKind`.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash, PartialOrd, Ord, ::prost::Enumeration)]
+#[repr(i32)]
+pub enum ScopeKind {
+    /// Invalid on the wire.
+    Unspecified = 0,
+    /// `System`.
+    System = 1,
+    /// `Node(NodeId)`.
+    Node = 2,
+    /// `Tenant(TenantId)`.
+    Tenant = 3,
+    /// `Namespace(NamespaceScope)`.
+    Namespace = 4,
+}
+
+/// `TelemetryScope` (§3.2).
+#[derive(Clone, PartialEq, ::prost::Message)]
+pub struct TelemetryScope {
+    /// [`ScopeKind`].
+    #[prost(enumeration = "ScopeKind", tag = "1")]
+    pub kind: i32,
+    /// 16 bytes for `Node`.
+    #[prost(bytes = "vec", tag = "2")]
+    pub node_id: Vec<u8>,
+    /// 16 bytes for `Tenant` and `Namespace`.
+    #[prost(bytes = "vec", tag = "3")]
+    pub tenant_id: Vec<u8>,
+    /// 16 bytes for `Namespace`.
+    #[prost(bytes = "vec", tag = "4")]
+    pub namespace_id: Vec<u8>,
+}
+
+/// `StreamKind` (§3.7 paths).
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash, PartialOrd, Ord, ::prost::Enumeration)]
+#[repr(i32)]
+pub enum StreamKind {
+    /// Invalid on the wire.
+    Unspecified = 0,
+    /// T1 in-transaction outbox.
+    T1 = 1,
+    /// T2 in-transaction audit head.
+    T2 = 2,
+    /// S1 node protected spool.
+    S1 = 3,
+    /// J1 host journal.
+    J1 = 4,
+    /// K1 KMS quorum.
+    K1 = 5,
+    /// V1 verifier store.
+    V1 = 6,
+    /// C1 console store.
+    C1 = 7,
+}
+
+/// `AuditStreamRef`.
+#[derive(Clone, PartialEq, ::prost::Message)]
+pub struct AuditStreamRef {
+    /// Required.
+    #[prost(message, optional, tag = "1")]
+    pub scope: Option<TelemetryScope>,
+    /// [`StreamKind`], required.
+    #[prost(enumeration = "StreamKind", tag = "2")]
+    pub stream_kind: i32,
+    /// At most 16 bytes.
+    #[prost(bytes = "vec", tag = "3")]
+    pub partition: Vec<u8>,
+}
+
+/// `ClockState` (SEAM-06 §3.15.3; §3.18).
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash, PartialOrd, Ord, ::prost::Enumeration)]
+#[repr(i32)]
+pub enum ClockState {
+    /// Invalid on the wire.
+    Unspecified = 0,
+    /// `Unqualified`.
+    Unqualified = 1,
+    /// `Qualifying`.
+    Qualifying = 2,
+    /// `Qualified`.
+    Qualified = 3,
+    /// `Degraded`.
+    Degraded = 4,
+    /// `Blocked`.
+    Blocked = 5,
+}
+
+/// `ClockQualityStamp` (§3.18).
+#[derive(Clone, PartialEq, ::prost::Message)]
+pub struct ClockQualityStamp {
+    /// [`ClockState`], required.
+    #[prost(enumeration = "ClockState", tag = "1")]
+    pub state: i32,
+    /// Absent = unknown.
+    #[prost(uint64, optional, tag = "2")]
+    pub uncertainty_ns: Option<u64>,
+    /// LK time-policy generation.
+    #[prost(uint64, tag = "3")]
+    pub policy_generation: u64,
+}
+
+/// `AuditSource`.
+#[derive(Clone, PartialEq, ::prost::Message)]
+pub struct AuditSource {
+    /// The form.
+    #[prost(oneof = "audit_source::Source", tags = "1, 2")]
+    pub source: Option<audit_source::Source>,
+}
+
+/// `AuditSource` forms.
+pub mod audit_source {
+    /// The `source` oneof.
+    #[derive(Clone, PartialEq, ::prost::Oneof)]
+    pub enum Source {
+        /// A live source.
+        #[prost(message, tag = "1")]
+        Live(super::LiveSource),
+        /// An action reconciled after the fact.
+        #[prost(message, tag = "2")]
+        Reconciled(super::ReconciledSource),
+    }
+}
+
+/// `LiveSource`.
+#[derive(Clone, PartialEq, ::prost::Message)]
+pub struct LiveSource {
+    /// 16-byte `NodeId`.
+    #[prost(bytes = "vec", tag = "1")]
+    pub node_id: Vec<u8>,
+    /// 1-32 bytes.
+    #[prost(string, tag = "2")]
+    pub service: String,
+    /// Process boot epoch.
+    #[prost(uint64, tag = "3")]
+    pub boot_epoch: u64,
+}
+
+/// `OriginalSource`.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash, PartialOrd, Ord, ::prost::Enumeration)]
+#[repr(i32)]
+pub enum OriginalSource {
+    /// Invalid on the wire.
+    Unspecified = 0,
+    /// OS audit evidence.
+    Os = 1,
+    /// SSH.
+    Ssh = 2,
+    /// Console.
+    Console = 3,
+}
+
+/// `ReconciledSource`.
+#[derive(Clone, PartialEq, ::prost::Message)]
+pub struct ReconciledSource {
+    /// [`OriginalSource`], required.
+    #[prost(enumeration = "OriginalSource", tag = "1")]
+    pub original_source: i32,
+    /// The original timestamp.
+    #[prost(int64, tag = "2")]
+    pub original_unix_ns: i64,
+    /// The importing service, required.
+    #[prost(message, optional, tag = "3")]
+    pub importer: Option<LiveSource>,
+}
+
+/// `Actor`.
+#[derive(Clone, PartialEq, ::prost::Message)]
+pub struct Actor {
+    /// The form.
+    #[prost(oneof = "actor::Actor", tags = "1, 2, 3, 4, 5")]
+    pub actor: Option<actor::Actor>,
+}
+
+/// `Actor` forms.
+pub mod actor {
+    /// The `actor` oneof.
+    #[derive(Clone, PartialEq, ::prost::Oneof)]
+    pub enum Actor {
+        /// An authenticated principal.
+        #[prost(message, tag = "1")]
+        Principal(super::PrincipalActor),
+        /// `node-root` on a local socket.
+        #[prost(message, tag = "2")]
+        NodeRoot(super::NodeRootActor),
+        /// A non-root local-socket peer.
+        #[prost(message, tag = "3")]
+        LocalPeer(super::LocalPeerActor),
+        /// A service.
+        #[prost(message, tag = "4")]
+        System(super::SystemActor),
+        /// Unauthenticated.
+        #[prost(message, tag = "5")]
+        Anonymous(super::AnonymousActor),
+    }
+}
+
+/// `PrincipalActor`.
+#[derive(Clone, PartialEq, ::prost::Message)]
+pub struct PrincipalActor {
+    /// 16 bytes.
+    #[prost(bytes = "vec", tag = "1")]
+    pub principal_id: Vec<u8>,
+    /// At most 64 bytes.
+    #[prost(string, tag = "2")]
+    pub realm: String,
+    /// Empty or 16 bytes.
+    #[prost(bytes = "vec", tag = "3")]
+    pub session_id: Vec<u8>,
+    /// At most 128 bytes.
+    #[prost(string, tag = "4")]
+    pub issuer: String,
+    /// At most 32 bytes.
+    #[prost(string, tag = "5")]
+    pub authn_method: String,
+    /// At most 32 bytes.
+    #[prost(string, tag = "6")]
+    pub assurance: String,
+}
+
+/// `NodeRootActor`; `uid` is 0.
+#[derive(Clone, PartialEq, ::prost::Message)]
+pub struct NodeRootActor {
+    /// Peer uid.
+    #[prost(uint32, tag = "1")]
+    pub uid: u32,
+    /// Peer gid.
+    #[prost(uint32, tag = "2")]
+    pub gid: u32,
+    /// Peer pid.
+    #[prost(uint32, tag = "3")]
+    pub pid: u32,
+    /// `/proc/<pid>/loginuid`.
+    #[prost(uint32, tag = "4")]
+    pub loginuid: u32,
+    /// `SUDO_USER`, informational, at most 32 bytes.
+    #[prost(string, optional, tag = "5")]
+    pub sudo_user: Option<String>,
+}
+
+/// `LocalPeerActor`; `uid` is not 0.
+#[derive(Clone, PartialEq, ::prost::Message)]
+pub struct LocalPeerActor {
+    /// Peer uid.
+    #[prost(uint32, tag = "1")]
+    pub uid: u32,
+    /// Peer gid.
+    #[prost(uint32, tag = "2")]
+    pub gid: u32,
+    /// Peer pid.
+    #[prost(uint32, tag = "3")]
+    pub pid: u32,
+    /// `/proc/<pid>/loginuid`.
+    #[prost(uint32, tag = "4")]
+    pub loginuid: u32,
+}
+
+/// `SystemActor`.
+#[derive(Clone, PartialEq, ::prost::Message)]
+pub struct SystemActor {
+    /// 1-32 bytes.
+    #[prost(string, tag = "1")]
+    pub service: String,
+}
+
+/// `AnonymousActor`: no authenticated principal; carries nothing, never the client's access-key ID.
+#[derive(Clone, PartialEq, ::prost::Message)]
+pub struct AnonymousActor {}
+
+/// `AuditTarget`.
+#[derive(Clone, PartialEq, ::prost::Message)]
+pub struct AuditTarget {
+    /// Required.
+    #[prost(message, optional, tag = "1")]
+    pub scope: Option<TelemetryScope>,
+    /// At most 32 bytes.
+    #[prost(string, tag = "2")]
+    pub resource_kind: String,
+    /// At most 16 bytes.
+    #[prost(bytes = "vec", tag = "3")]
+    pub resource_id: Vec<u8>,
+}
+
+/// `AuditOutcome`, the five §3.5 values.
+#[derive(Clone, PartialEq, ::prost::Message)]
+pub struct AuditOutcome {
+    /// The value.
+    #[prost(oneof = "audit_outcome::Outcome", tags = "1, 2, 3, 4, 5")]
+    pub outcome: Option<audit_outcome::Outcome>,
+}
+
+/// `AuditOutcome` values.
+pub mod audit_outcome {
+    /// The `outcome` oneof.
+    #[derive(Clone, PartialEq, ::prost::Oneof)]
+    pub enum Outcome {
+        /// `succeeded`.
+        #[prost(message, tag = "1")]
+        Succeeded(super::Succeeded),
+        /// `denied{reason}`.
+        #[prost(message, tag = "2")]
+        Denied(super::Denied),
+        /// `failed{error_code}`.
+        #[prost(message, tag = "3")]
+        Failed(super::Failed),
+        /// `ambiguous`.
+        #[prost(message, tag = "4")]
+        Ambiguous(super::Ambiguous),
+        /// `interrupted`.
+        #[prost(message, tag = "5")]
+        Interrupted(super::Interrupted),
+    }
+}
+
+/// `Succeeded`.
+#[derive(Clone, PartialEq, ::prost::Message)]
+pub struct Succeeded {}
+
+/// `Denied`.
+#[derive(Clone, PartialEq, ::prost::Message)]
+pub struct Denied {
+    /// 1-64 bytes, a registered SEAM-20 code name, never free text.
+    #[prost(string, tag = "1")]
+    pub reason: String,
+}
+
+/// `Failed`.
+#[derive(Clone, PartialEq, ::prost::Message)]
+pub struct Failed {
+    /// 1-64 bytes, a SEAM-20 code name.
+    #[prost(string, tag = "1")]
+    pub error_code: String,
+}
+
+/// `Ambiguous`.
+#[derive(Clone, PartialEq, ::prost::Message)]
+pub struct Ambiguous {}
+
+/// `Interrupted`.
+#[derive(Clone, PartialEq, ::prost::Message)]
+pub struct Interrupted {}
+
+/// `Revisions` (stub).
+#[derive(Clone, PartialEq, ::prost::Message)]
+pub struct Revisions {
+    /// 0 = none.
+    #[prost(uint64, tag = "1")]
+    pub old_revision: u64,
+    /// 0 = none.
+    #[prost(uint64, tag = "2")]
+    pub new_revision: u64,
+}
+
+/// `RedactedDiff` (stub).
+#[derive(Clone, PartialEq, ::prost::Message)]
+pub struct RedactedDiff {
+    /// Redacted JSON.
+    #[prost(string, tag = "1")]
+    pub redacted_json: String,
+}
+
+/// `PermissionSummary` (stub).
+#[derive(Clone, PartialEq, ::prost::Message)]
+pub struct PermissionSummary {
+    /// The evaluated action.
+    #[prost(string, tag = "1")]
+    pub action: String,
+    /// Policy generation.
+    #[prost(uint64, tag = "2")]
+    pub policy_generation: u64,
+    /// The decision.
+    #[prost(string, tag = "3")]
+    pub decision: String,
+}
+
+/// `ClaimClass` (`nv_stx_types::ClaimClass` codes).
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash, PartialOrd, Ord, ::prost::Enumeration)]
+#[repr(i32)]
+pub enum ClaimClass {
+    /// Not an admission or evidence event.
+    Unspecified = 0,
+    /// `HardwareMeasured`.
+    HardwareMeasured = 1,
+    /// `AdministratorAuthorized`.
+    AdministratorAuthorized = 2,
+    /// `RuntimeObserved`.
+    RuntimeObserved = 3,
+}
+
+/// `ExtensionProvenance` (stub).
+#[derive(Clone, PartialEq, ::prost::Message)]
+pub struct ExtensionProvenance {
+    /// 32 bytes.
+    #[prost(bytes = "vec", tag = "1")]
+    pub package_digest: Vec<u8>,
+    /// 32 bytes.
+    #[prost(bytes = "vec", tag = "2")]
+    pub provider_digest: Vec<u8>,
+    /// Binding generation.
+    #[prost(uint64, tag = "3")]
+    pub binding_generation: u64,
+    /// Pipeline generation.
+    #[prost(uint64, tag = "4")]
+    pub pipeline_generation: u64,
+    /// Hook name.
+    #[prost(string, tag = "5")]
+    pub hook: String,
+    /// 16 bytes.
+    #[prost(bytes = "vec", tag = "6")]
+    pub lease_or_job_id: Vec<u8>,
+}
+
+/// `ModeStamp`, the two §3.5 forms.
+#[derive(Clone, PartialEq, ::prost::Message)]
+pub struct ModeStamp {
+    /// The form.
+    #[prost(oneof = "mode_stamp::Mode", tags = "1, 2")]
+    pub mode: Option<mode_stamp::Mode>,
+}
+
+/// `ModeStamp` forms.
+pub mod mode_stamp {
+    /// The `mode` oneof.
+    #[derive(Clone, PartialEq, ::prost::Oneof)]
+    pub enum Mode {
+        /// `production`.
+        #[prost(message, tag = "1")]
+        Production(super::Production),
+        /// `development{epoch, signature_policy}`.
+        #[prost(message, tag = "2")]
+        Development(super::Development),
+    }
+}
+
+/// `Production`.
+#[derive(Clone, PartialEq, ::prost::Message)]
+pub struct Production {}
+
+/// `SignaturePolicy`.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash, PartialOrd, Ord, ::prost::Enumeration)]
+#[repr(i32)]
+pub enum SignaturePolicy {
+    /// Invalid on the wire.
+    Unspecified = 0,
+    /// Signatures enforced.
+    Enforced = 1,
+    /// Signature checks bypassed.
+    Bypassed = 2,
+}
+
+/// `Development`.
+#[derive(Clone, PartialEq, ::prost::Message)]
+pub struct Development {
+    /// `DevelopmentEpoch`, at least 1.
+    #[prost(uint64, tag = "1")]
+    pub epoch: u64,
+    /// [`SignaturePolicy`], required.
+    #[prost(enumeration = "SignaturePolicy", tag = "2")]
+    pub signature_policy: i32,
+}
+
+/// `AuditDetails`: member field number = kind code.
+#[derive(Clone, PartialEq, ::prost::Message)]
+pub struct AuditDetails {
+    /// The member.
+    #[prost(oneof = "audit_details::Details", tags = "458754, 458755, 786433")]
+    pub details: Option<audit_details::Details>,
+}
+
+/// `AuditDetails` members (65537 `s3.access.allowed`, 65538 `s3.access.denied` and 458753
+/// `mgt.session.bootstrap_consumed` are SEAM-14's and owed).
+pub mod audit_details {
+    /// The `details` oneof.
+    #[derive(Clone, PartialEq, ::prost::Oneof)]
+    pub enum Details {
+        /// 0x00070002 `mgt.claim.renewed` (SEAM-17).
+        #[prost(message, tag = "458754")]
+        MgtClaimRenewed(super::MgtClaimRenewed),
+        /// 0x00070003 `mgt.local_only.refused` (SEAM-17).
+        #[prost(message, tag = "458755")]
+        MgtLocalOnlyRefused(super::MgtLocalOnlyRefused),
+        /// 0x000C0001 `tel.audit.reserve_tier_changed` (SEAM-18).
+        #[prost(message, tag = "786433")]
+        TelAuditReserveTierChanged(super::TelAuditReserveTierChanged),
+    }
+}
+
+/// `MgtOrigin`.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash, PartialOrd, Ord, ::prost::Enumeration)]
+#[repr(i32)]
+pub enum MgtOrigin {
+    /// Invalid on the wire.
+    Unspecified = 0,
+    /// `http_node`.
+    HttpNode = 1,
+    /// `http_cluster`.
+    HttpCluster = 2,
+    /// `local_socket`.
+    LocalSocket = 3,
+    /// `console_channel`.
+    ConsoleChannel = 4,
+    /// `recovery`.
+    Recovery = 5,
+}
+
+/// `MgtCommon` (SEAM-17 §3.23).
+#[derive(Clone, PartialEq, ::prost::Message)]
+pub struct MgtCommon {
+    /// [`MgtOrigin`], required.
+    #[prost(enumeration = "MgtOrigin", tag = "1")]
+    pub origin: i32,
+    /// 1-64 bytes.
+    #[prost(string, tag = "2")]
+    pub operation_name: String,
+    /// Route registry version.
+    #[prost(uint32, tag = "3")]
+    pub route_registry_version: u32,
+    /// `succeeded` with an operation ID.
+    #[prost(bool, tag = "4")]
+    pub accepted_async: bool,
+}
+
+/// `MgtClaimRenewed`.
+#[derive(Clone, PartialEq, ::prost::Message)]
+pub struct MgtClaimRenewed {
+    /// Required.
+    #[prost(message, optional, tag = "1")]
+    pub common: Option<MgtCommon>,
+    /// 16 bytes.
+    #[prost(bytes = "vec", tag = "2")]
+    pub claim_id: Vec<u8>,
+    /// At least 1.
+    #[prost(uint64, tag = "3")]
+    pub secret_generation: u64,
+}
+
+/// `LocalOnlyTransport`.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash, PartialOrd, Ord, ::prost::Enumeration)]
+#[repr(i32)]
+pub enum LocalOnlyTransport {
+    /// Invalid on the wire.
+    Unspecified = 0,
+    /// A non-root peer on `agent.mgmt.local`.
+    LocalSocket = 1,
+    /// A TCP listener.
+    TcpListener = 2,
+    /// The console channel.
+    ConsoleChannel = 3,
+}
+
+/// `MgtLocalOnlyRefused`.
+#[derive(Clone, PartialEq, ::prost::Message)]
+pub struct MgtLocalOnlyRefused {
+    /// Required.
+    #[prost(message, optional, tag = "1")]
+    pub common: Option<MgtCommon>,
+    /// 1-128 bytes.
+    #[prost(string, tag = "2")]
+    pub route: String,
+    /// [`LocalOnlyTransport`], required.
+    #[prost(enumeration = "LocalOnlyTransport", tag = "3")]
+    pub transport: i32,
+    /// Refusals from the same uid folded into this record.
+    #[prost(uint32, tag = "4")]
+    pub suppressed: u32,
+}
+
+/// `ReserveTier` (§3.9).
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash, PartialOrd, Ord, ::prost::Enumeration)]
+#[repr(i32)]
+pub enum ReserveTier {
+    /// Invalid on the wire.
+    Unspecified = 0,
+    /// `normal`.
+    Normal = 1,
+    /// `warn`.
+    Warn = 2,
+    /// `mutation-floor`.
+    MutationFloor = 3,
+    /// `recovery-floor`.
+    RecoveryFloor = 4,
+}
+
+/// `AuditReserve` (§3.9 reserves).
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash, PartialOrd, Ord, ::prost::Enumeration)]
+#[repr(i32)]
+pub enum AuditReserve {
+    /// Invalid on the wire.
+    Unspecified = 0,
+    /// Node protected spool.
+    NodeSpool = 1,
+    /// Host-journal audit share.
+    HostJournalShare = 2,
+    /// Namespace outbox budget used by audit.
+    NamespaceOutbox = 3,
+    /// R1 store quota.
+    R1Store = 4,
+    /// nv-stx-kms K1 store.
+    K1Store = 5,
+    /// nv-stx-verifier V1 store.
+    V1Store = 6,
+    /// nv-stx-console C1 store.
+    C1Store = 7,
+}
+
+/// `TelAuditReserveTierChanged`.
+#[derive(Clone, PartialEq, ::prost::Message)]
+pub struct TelAuditReserveTierChanged {
+    /// [`ReserveTier`], required.
+    #[prost(enumeration = "ReserveTier", tag = "1")]
+    pub from_tier: i32,
+    /// [`ReserveTier`], required, different from `from_tier`.
+    #[prost(enumeration = "ReserveTier", tag = "2")]
+    pub to_tier: i32,
+    /// [`AuditReserve`], required.
+    #[prost(enumeration = "AuditReserve", tag = "3")]
+    pub reserve: i32,
+}

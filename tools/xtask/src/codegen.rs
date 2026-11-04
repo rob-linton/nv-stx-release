@@ -7,7 +7,9 @@
 //! the committed files (so a stale output is caught even when its header was edited to match), and flags files in a
 //! generator's output directory that it no longer produces. Generators register in [`GENERATORS`]: since WP-M0-07,
 //! `errors-registry` (SEAM-20, `schemas/errors/` → `crates/nv-stx-errors/src/generated/`); since DM slice 3a,
-//! `dm-registry` (SEAM-02 §3.2, `schemas/records/dm/id-kinds.v1.json` → `crates/nv-stx-types/src/generated/`).
+//! `dm-registry` (SEAM-02 §3.2, `schemas/records/dm/id-kinds.v1.json` → `crates/nv-stx-types/src/generated/`); since
+//! SEAM-18 0.10, `audit-kinds` (SEAM-18 §3.6, `schemas/telemetry/audit-kinds.v1.toml` →
+//! `crates/nv-stx-telemetry/src/generated/`).
 
 use crate::util::{Findings, read, rel, sha256_file, sha256_hex, walk};
 use anyhow::Result;
@@ -42,6 +44,12 @@ pub const GENERATORS: &[Generator] = &[
         version: crate::dm_registry::VERSION,
         out_dir: crate::dm_registry::OUT_DIR,
         generate: crate::dm_registry::generate,
+    },
+    Generator {
+        name: crate::audit_kinds::NAME,
+        version: crate::audit_kinds::VERSION,
+        out_dir: crate::audit_kinds::OUT_DIR,
+        generate: crate::audit_kinds::generate,
     },
 ];
 

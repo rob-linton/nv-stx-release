@@ -1,0 +1,138 @@
+x-nv-stx-seam = "SEAM-18"
+x-nv-stx-seam-version = "0.10"
+
+# The single audit event-kind registry (SEAM-18 §3.6; 0.10). `audit-kinds.v1.yaml` in any seam document means this
+# file. Owning seams contribute kinds as rows here; there are no per-seam kind files. A row's owner seam defines its
+# `details`; TEL owns the envelope (schemas/telemetry/audit-event.v1.proto), the stream and the requirement class.
+#
+# Rules (INV-TEL-54; `cargo xtask codegen`, generator `audit-kinds`, refuses a violation and writes
+# crates/nv-stx-telemetry/src/generated/audit_kinds.rs; never edit the generated file by hand):
+# - A code is a u32 0xDDDDNNNN: DDDD is a `[[domain]]` code (1..=0x1FFF, so every code is a valid protobuf field
+#   number and the code can number its `details` member), NNNN is 1..=0xFFFF. Codes are unique.
+# - A name is `<domain>.<entity>.<action>`, each segment [a-z][a-z0-9_]*; its first segment is one of the domain's
+#   prefixes. Names are unique.
+# - Rows are append-only: a code or name is never renumbered or reused. A withdrawn kind moves to `[[reserved]]`
+#   (`{ code, name, note }`) and its code and name are never registered again. None is withdrawn yet.
+# - `stream`: namespace | infrastructure | administrative | node | kms | verifier | console | per-scope (§3.6, §3.7).
+#   `requirement`: A1 | A2 | policy (§3.7; `policy` = per the namespace audit policy).
+#   `details_schema`: `none`, or `<file under schemas/telemetry/>#<Message>`, with ` (owed)` when the owner has not
+#   published the message yet. Optional `action_zero = "pre-parse-denial"`, only on a `.denied` kind: field 10
+#   `action` may be 0 for that kind when the request was denied before its operation was known (a signature, parse
+#   or endpoint failure); every other kind refuses action 0.
+# - SEAM-26 §3.20 already names the nvp.* codes 0x000E0001-0x000E0040; SEAM-26 registers them as rows here.
+
+# Domains (§3.6 table): code = DDDD; prefixes = the name domains allowed in that range.
+[[domain]]
+code = 0x0001
+prefixes = ["s3", "auz"]
+
+[[domain]]
+code = 0x0002
+prefixes = ["io"]
+
+[[domain]]
+code = 0x0003
+prefixes = ["lk"]
+
+[[domain]]
+code = 0x0004
+prefixes = ["kms", "key"]
+
+[[domain]]
+code = 0x0005
+prefixes = ["id"]
+
+[[domain]]
+code = 0x0006
+prefixes = ["top", "net"]
+
+[[domain]]
+code = 0x0007
+prefixes = ["mgt", "adm", "bil"]
+
+[[domain]]
+code = 0x0008
+prefixes = ["ext"]
+
+[[domain]]
+code = 0x0009
+prefixes = ["bak"]
+
+[[domain]]
+code = 0x000A
+prefixes = ["dep", "dev"]
+
+[[domain]]
+code = 0x000B
+prefixes = ["con"]
+
+[[domain]]
+code = 0x000C
+prefixes = ["tel"]
+
+[[domain]]
+code = 0x000D
+prefixes = ["pf", "top"]
+
+[[domain]]
+code = 0x000E
+prefixes = ["nvp"]
+
+# Kinds, in registration order (WP-D0-05 S4c-1a: the first rows).
+[[kind]]
+code           = 0x00070001
+name           = "mgt.session.bootstrap_consumed"
+stream         = "node"
+requirement    = "A1"
+details_schema = "auz-audit-details.v1.proto#MgtBootstrapConsumed (owed)"
+owner_seam     = "SEAM-14"
+arch_source    = "ADMIN §1.1 L25; SEAM-14 §3.21 (activation claim consumed, first node administrator)"
+
+[[kind]]
+code           = 0x00070002
+name           = "mgt.claim.renewed"
+stream         = "node"
+requirement    = "A1"
+details_schema = "audit-event.v1.proto#MgtClaimRenewed"
+owner_seam     = "SEAM-17"
+arch_source    = "ADMIN §3 L106 (every administrative mutation is audited); SEAM-17 §3.22 claim-info renewal"
+
+[[kind]]
+code           = 0x00070003
+name           = "mgt.local_only.refused"
+stream         = "node"
+requirement    = "A1"
+details_schema = "audit-event.v1.proto#MgtLocalOnlyRefused"
+owner_seam     = "SEAM-17"
+arch_source    = "ADMIN §9.5 L332; SEAM-17 §3.22 (a refused local-only request is audited)"
+
+[[kind]]
+code           = 0x000C0001
+name           = "tel.audit.reserve_tier_changed"
+stream         = "per-scope"
+requirement    = "A1"
+details_schema = "audit-event.v1.proto#TelAuditReserveTierChanged"
+owner_seam     = "SEAM-18"
+arch_source    = "MVP §16 L1195 (explicit reserve-full behaviour); SEAM-18 §3.9"
+
+# S3 access (XO, 4 November 2026, for nv-stx-lb). A2 is the begin-durable class of a read whose namespace policy
+# requires read audit; an audited mutation's record is A1 (§3.7). The details content is SEAM-14's (with SEAM-07).
+# `action` is the nv_stx_s3::op::S3OperationId code (u16, 0x0001-0x7FFF, append-only; INV-S3-43).
+[[kind]]
+code           = 0x00010001
+name           = "s3.access.allowed"
+stream         = "namespace"
+requirement    = "A2"
+details_schema = "auz-audit-details.v1.proto#S3AccessAllowed (owed)"
+owner_seam     = "SEAM-14"
+arch_source    = "MVP §16 L1091 (access per namespace audit policy); SEAM-18 §3.7 A2; SEAM-14 §3.21"
+
+[[kind]]
+code           = 0x00010002
+name           = "s3.access.denied"
+stream         = "namespace"
+requirement    = "A1"
+details_schema = "auz-audit-details.v1.proto#S3AccessDenied (owed)"
+owner_seam     = "SEAM-14"
+arch_source    = "MVP §16 L1091 (denied access is audited); SEAM-18 §3.6; SEAM-14 §3.21"
+action_zero    = "pre-parse-denial"
