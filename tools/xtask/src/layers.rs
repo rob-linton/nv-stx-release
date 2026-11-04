@@ -7682,6 +7682,8 @@ mod tests {
         const LEAF: &str = "under the name mint by a path other than";
         const GLOB: &str = "re-exports the glob";
         const STD: &str = "the name of a standard macro";
+        const FOREIGN: &str =
+            "a macro that is neither a standard expression macro nor defined in this file";
         let deny: &[(&str, &str, &str, &str)] = &[
             (
                 T,
@@ -7870,13 +7872,21 @@ mod tests {
                 K,
                 "src/resources/buffers/mod.rs",
                 "hand!(mint, mint);",
-                "invokes hand! with a sealed entry point",
+                "invokes hand!, a macro that is neither",
             ),
             (
                 T,
                 "src/mint.rs",
                 "crate::forge![seal_record];",
-                "invokes crate::forge! with a sealed entry point",
+                "invokes crate::forge!, a macro that is neither",
+            ),
+            // a macro defined in this file may not be handed a sealed name either (Revision 8 keeps the old rule for
+            // local macros)
+            (
+                T,
+                "src/lib.rs",
+                "macro_rules! m { ($x:ident) => { $x }; }\nm!(mint);",
+                "invokes m! with a sealed entry point",
             ),
             // #664 owner review MED-1: a standard macro's name counts only unqualified or under std:: or core::, and
             // no import may take one of those names in an exempt place
@@ -7884,7 +7894,7 @@ mod tests {
                 T,
                 "src/verify.rs",
                 "fn t() { dep::assert!(seal_record(x)); }",
-                "invokes dep::assert! with a sealed entry point",
+                "invokes dep::assert!, a macro that is neither",
             ),
             (
                 K,
@@ -7893,6 +7903,74 @@ mod tests {
                 STD,
             ),
             (K, "src/resources/buffers/mod.rs", "use dep::assert;", STD),
+            // Revision 8 (gate round 6, A): a macro defined in another crate expands text no scan reads, so in the
+            // exempt places only the standard macros and a `macro_rules!` of the same file may be called, derives
+            // only the std ones, and attributes only the builtin and tool ones (`#[macro_export]` excluded)
+            (
+                K,
+                "src/resources/buffers/mod.rs",
+                "nv_stx_types::hand!();",
+                FOREIGN,
+            ),
+            (T, "src/lib.rs", "dep::m!();", FOREIGN),
+            (
+                T,
+                "src/buffer.rs",
+                "#[derive(Debug, Foreign)]\npub struct S;",
+                "derives `Foreign`",
+            ),
+            (
+                K,
+                "src/resources/buffers/mod.rs",
+                "#[cfg_attr(test, derive(Clone, serde::Serialize))]\nstruct S;",
+                "derives `serde::Serialize`",
+            ),
+            (
+                T,
+                "src/buffer.rs",
+                "#[foreign_attr]\nfn f() {}",
+                "the attribute `foreign_attr`",
+            ),
+            (
+                K,
+                "src/resources/buffers/mod.rs",
+                "#[cfg_attr(all(), dep::wrap)]\nfn f() {}",
+                "the attribute `dep::wrap`",
+            ),
+            (
+                T,
+                "src/lib.rs",
+                "#[macro_export]\nmacro_rules! m { () => {}; }",
+                "the attribute `macro_export`",
+            ),
+            // Revision 8: a `macro_rules!` body in an exempt place names no sealed entry point, which also closes the
+            // keyword-token route of Revision 6 (`re!(use)` with the body `pub $k crate::mint::mint as forge;`)
+            (
+                T,
+                "src/lib.rs",
+                "macro_rules! re { ($k:tt) => { pub $k crate::mint::mint as forge; }; }\nre!(use);",
+                "whose body names a sealed entry point",
+            ),
+            // Revision 8 (B): `std` and `core` are never rebound in an exempt place
+            (
+                T,
+                "src/buffer.rs",
+                "use nv_stx_types as std;\nfn f() { std::assert!(mint::<Raw>()); }",
+                "as `std`",
+            ),
+            (
+                K,
+                "src/resources/buffers/mod.rs",
+                "extern crate nv_stx_types as core;",
+                "rebinds `core`",
+            ),
+            // Revision 8: a private glob from another crate could bring a macro that shadows a standard one
+            (
+                T,
+                "src/buffer.rs",
+                "use dep::*;\nfn f() { assert!(x); }",
+                "a glob from another crate",
+            ),
             // #ws66 gate advisory: a second copy of the module under another name
             (
                 T,
@@ -7979,6 +8057,13 @@ mod tests {
                 "src/verify.rs",
                 "fn f() -> impl Sized + use<> { use crate::mint as m; }",
                 "imports the module `crate::mint` as `m`",
+            ),
+            // Revision 8 (C): the precise-capturing skip tolerates whitespace before `<`
+            (
+                T,
+                "src/lib.rs",
+                "pub fn f() -> impl use <> + Sized { 0 } pub use a::*;",
+                GLOB,
             ),
             // fail closed: a tree the reader cannot parse that names a sealed entry point
             (
@@ -8099,6 +8184,19 @@ mod tests {
                 "#[cfg_attr(test, allow(clippy::indexing_slicing), doc = \"[x]\")]\n#[allow(clippy::too_many_arguments)]\nfn f() { let a = [0u8; 4]; let _ = a[0]; }",
             ),
             (K, "src/resources/buffers/mod.rs", "use std::assert;"),
+            // Revision 8: std derives (plain, `core::`-qualified, under cfg_attr), builtin and tool attributes, the
+            // itemless std macros, intra-crate and std globs, `extern crate` without a std/core rebinding
+            (
+                T,
+                "src/buffer.rs",
+                "#[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash, Default)]\n#[non_exhaustive]\n#[repr(u8)]\npub enum E { A }\n#[derive(core::fmt::Debug)]\nstruct S;",
+            ),
+            (
+                K,
+                "src/resources/buffers/tests.rs",
+                "#![allow(clippy::unwrap_used)]\nuse super::*;\nuse std::collections::*;\n#[cfg_attr(test, derive(Debug))]\nstruct S;\n#[test]\n#[ignore = \"slow\"]\n#[should_panic(expected = \"x\")]\n#[rustfmt::skip]\nfn t() { let _ = stringify!(x); let _ = include_bytes!(\"a.bin\"); }",
+            ),
+            (T, "src/lib.rs", "extern crate alloc;\nuse core as c;"),
             (
                 T,
                 "src/lib.rs",
