@@ -176,3 +176,183 @@ fn response_bounds_and_a_foreign_body_put_back() {
         Err("BodyMismatch")
     );
 }
+
+// ---- SEAM-08 0.11 §3.28 "The status of a C2 failure" (CT-RPC-51, unit half) ----
+//
+// The oracle is this literal table, written from the seam text and SEAM-20 §3.3's kind list, never from
+// `meta_status_for`: (kind name, wire status from ResolveRead (method 1), wire status from any other method).
+// 12 AUTHORITY_UNAVAILABLE, 3 STALE_GENERATION, 13 NOT_FOUND, 23 FAILED (SEAM-08 §6.1).
+const ORACLE: [(&str, u32, u32); 44] = [
+    ("invalid_argument", 23, 23),
+    ("validation_failed", 23, 23),
+    ("limit_exceeded", 23, 23),
+    ("payload_invalid", 23, 23),
+    ("protocol_violation", 23, 23),
+    ("misdirected", 23, 23),
+    ("unauthenticated", 23, 23),
+    ("permission_denied", 23, 23),
+    ("not_found", 13, 23),
+    ("already_exists", 23, 23),
+    ("revision_conflict", 23, 23),
+    ("precondition_required", 23, 23),
+    ("state_conflict", 23, 23),
+    ("lock_conflict", 23, 23),
+    ("idempotency_conflict", 23, 23),
+    ("retention_protected", 23, 23),
+    ("fenced", 23, 23),
+    ("stale_generation", 3, 3),
+    ("quota_exceeded", 23, 23),
+    ("parent_limit_exceeded", 23, 23),
+    ("insufficient_capacity", 23, 23),
+    ("gate_rejected", 23, 23),
+    ("gate_indeterminate", 23, 23),
+    ("not_released", 23, 23),
+    ("unsupported_feature", 23, 23),
+    ("feature_not_installed", 23, 23),
+    ("plugin_missing", 23, 23),
+    ("runtime_abi_incompatible", 23, 23),
+    ("provider_unavailable", 23, 23),
+    ("dependency_unavailable", 23, 23),
+    ("authority_unavailable", 12, 12),
+    ("quorum_unavailable", 12, 12),
+    ("key_unavailable", 23, 23),
+    ("freshness_unavailable", 23, 23),
+    ("device_lost", 23, 23),
+    ("not_ready", 23, 23),
+    ("overloaded", 23, 23),
+    ("resource_exhausted", 23, 23),
+    ("deadline_exceeded", 23, 23),
+    ("cancelled", 23, 23),
+    ("outcome_unknown", 23, 23),
+    ("transport_failure", 23, 23),
+    ("integrity_failure", 23, 23),
+    ("internal", 23, 23),
+];
+
+/// Every other C2 method ID, assigned or not (2, 3, 6, 7 and 9 have no wire body yet; 5 is reserved forever; 10 is
+/// the next free ID), plus the two META methods 4 and 8.
+const NOT_RESOLVE_READ: [u32; 10] = [
+    method::LOOKUP_CREDENTIAL,
+    method::READ_POLICY_STATE,
+    2,
+    3,
+    5,
+    6,
+    7,
+    9,
+    10,
+    u32::MAX,
+];
+
+fn kind(name: &str) -> ErrorKind {
+    ErrorKind::ALL
+        .iter()
+        .copied()
+        .find(|k| k.public_code() == name)
+        .unwrap_or_else(|| panic!("{name} is not a SEAM-20 kind"))
+}
+
+#[test]
+fn ct_rpc_51_meta_status_authority_kinds_fail_closed() {
+    for name in ["authority_unavailable", "quorum_unavailable"] {
+        for m in [method::RESOLVE_READ].iter().chain(NOT_RESOLVE_READ.iter()) {
+            let s = meta_status_for(*m, kind(name));
+            assert_eq!(s.to_wire(), 12, "{name} from method {m}");
+            assert_eq!(s.name(), "AUTHORITY_UNAVAILABLE");
+        }
+    }
+    // PRESERVE: a kind that is not an authority loss is not 12
+    assert_eq!(
+        meta_status_for(method::RESOLVE_READ, kind("key_unavailable")).to_wire(),
+        23
+    );
+}
+
+#[test]
+fn ct_rpc_51_meta_status_stale_generation_refreshes() {
+    for m in [method::RESOLVE_READ].iter().chain(NOT_RESOLVE_READ.iter()) {
+        let s = meta_status_for(*m, kind("stale_generation"));
+        assert_eq!(s.to_wire(), 3, "method {m}");
+        assert_eq!(s.name(), "STALE_GENERATION");
+    }
+}
+
+#[test]
+fn ct_rpc_51_meta_status_not_found_only_from_resolve_read() {
+    let s = meta_status_for(method::RESOLVE_READ, kind("not_found"));
+    assert_eq!((s.to_wire(), s.name()), (13, "NOT_FOUND"));
+    // DENY: absence from LookupCredential, ReadPolicyState or any other method is never NOT_FOUND
+    for m in NOT_RESOLVE_READ {
+        let s = meta_status_for(m, kind("not_found"));
+        assert_eq!((s.to_wire(), s.name()), (23, "FAILED"), "method {m}");
+    }
+}
+
+#[test]
+fn ct_rpc_51_meta_status_auz_kinds_are_failed() {
+    use nv_stx_errors::registry::lookup_name;
+    // Resolved through the SEAM-20 registry, so a code that changes kind moves its status visibly here. The rule is
+    // by kind (lane nv-stx8's reading of "AUZ_* included", pending the XO's confirmation).
+    let cases: [(&str, u32, u32); 7] = [
+        ("AUZ_STALE_GENERATION", 3, 3),
+        ("AUZ_POLICY_CHANGED", 3, 3),
+        ("AUZ_NOT_FOUND", 13, 23),
+        ("AUZ_DENIED", 23, 23),
+        ("AUZ_CAPABILITY_INVALID", 23, 23),
+        ("AUZ_NAMESPACE_MISMATCH", 23, 23),
+        ("AUZ_SERVICE_NOT_ASSIGNED", 23, 23),
+    ];
+    for (code, from_resolve_read, from_others) in cases {
+        let k = lookup_name(code)
+            .unwrap_or_else(|| panic!("{code} is registered"))
+            .kind();
+        assert_eq!(
+            meta_status_for(method::RESOLVE_READ, k).to_wire(),
+            from_resolve_read,
+            "{code} from ResolveRead"
+        );
+        for m in NOT_RESOLVE_READ {
+            let s = meta_status_for(m, k);
+            assert_eq!(s.to_wire(), from_others, "{code} from method {m}");
+            // never the EXEC capability statuses
+            assert!(
+                !matches!(
+                    s,
+                    RpcStatus::CapabilityInvalid | RpcStatus::NamespaceMismatch
+                ),
+                "{code}"
+            );
+        }
+    }
+}
+
+#[test]
+fn ct_rpc_51_meta_status_covers_every_kind() {
+    // A kind SEAM-20 adds fails here until the table (and the seam text) names it.
+    assert_eq!(
+        ORACLE.len(),
+        ErrorKind::ALL.len(),
+        "the oracle lists every SEAM-20 kind"
+    );
+    for k in ErrorKind::ALL {
+        assert!(
+            ORACLE.iter().any(|(name, _, _)| *name == k.public_code()),
+            "{} has no row in the oracle",
+            k.public_code()
+        );
+    }
+    for (name, from_resolve_read, from_others) in ORACLE {
+        let k = kind(name);
+        let s = meta_status_for(method::RESOLVE_READ, k);
+        assert_eq!(s.to_wire(), from_resolve_read, "{name} from ResolveRead");
+        for m in NOT_RESOLVE_READ {
+            let s = meta_status_for(m, k);
+            assert_eq!(s.to_wire(), from_others, "{name} from method {m}");
+        }
+        for m in [method::RESOLVE_READ].iter().chain(NOT_RESOLVE_READ.iter()) {
+            let s = meta_status_for(*m, k);
+            assert!(!s.is_ok(), "{name}: a failure is never OK");
+            assert_ne!(s, RpcStatus::Internal, "{name}: never INTERNAL");
+        }
+    }
+}

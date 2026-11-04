@@ -5,6 +5,7 @@
 //! each body as its encoded bytes. That is wire-identical to the embedded message. These checks are structural; the
 //! strict SEAM-03 decode (`nv_stx_metadata::lb_adapter::wire::decode_*`) runs in the service and is never skipped.
 
+use nv_stx_errors::ErrorKind;
 use zeroize::Zeroizing;
 
 use crate::exec::{self, ExecError, service};
@@ -151,6 +152,32 @@ pub fn take_response_body(
     r.body = None;
     bounded(&bytes, max, field)?;
     Ok(bytes)
+}
+
+/// The `RpcStatus` of a C2 failure (SEAM-08 0.11 §3.28 "The status of a C2 failure"; XO ruling, 4 November 2026),
+/// from the C2 `method` that failed and the SEAM-20 [`ErrorKind`] of the failure's code. The response carries that
+/// code's `ErrorStatus` as well, which stays authoritative.
+///
+/// - `authority_unavailable`, `quorum_unavailable` → 12 `AUTHORITY_UNAVAILABLE` (fail closed, no routing fallback);
+/// - `stale_generation` → 3 `STALE_GENERATION` (the lb refreshes once);
+/// - `not_found` from `ResolveRead` (method 1) → 13 `NOT_FOUND` (authoritative absence);
+/// - every other kind, the kinds of `AUZ_*` codes included, and `not_found` from any other method → 23 `FAILED`.
+///
+/// It never returns `OK` or `INTERNAL`. Envelope refusals (unknown method, missing feature bit, malformed envelope)
+/// are not C2 failures: they keep [`ExecError::status`].
+pub fn meta_status_for(method: u32, kind: ErrorKind) -> RpcStatus {
+    match kind {
+        // SEAM-08 INV-RPC-32: lost metadata quorum or namespace authority fails the request closed, never a fallback
+        ErrorKind::AuthorityUnavailable | ErrorKind::QuorumUnavailable => {
+            RpcStatus::AuthorityUnavailable
+        }
+        ErrorKind::StaleGeneration => RpcStatus::StaleGeneration,
+        // SEAM-08 INV-RPC-12: only ResolveRead's authoritative lookup reports absence; elsewhere it is FAILED
+        ErrorKind::NotFound if method == method::RESOLVE_READ => RpcStatus::NotFound,
+        // ErrorKind is non-exhaustive: a kind SEAM-20 adds later is FAILED until the §3.28 table names it
+        // (ct_rpc_51_meta_status_covers_every_kind fails until then)
+        _ => RpcStatus::Failed,
+    }
 }
 
 #[cfg(test)]
