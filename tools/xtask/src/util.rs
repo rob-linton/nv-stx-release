@@ -230,9 +230,12 @@ pub fn strip_rust_noncode(src: &str) -> String {
         } else if c == b'r'
             && i + 1 < n
             && (b[i + 1] == b'"' || b[i + 1] == b'#')
-            && !prev_ident(b, i)
+            && (!prev_ident(b, i)
+                || (i >= 1 && (b[i - 1] == b'b' || b[i - 1] == b'c') && !prev_ident(b, i - 1)))
         {
-            // raw string r"..." or r#"..."#
+            // raw string r"..." or r#"..."#, also with a `b` (byte) or `c` (C string) prefix: `br"\"`, `cr#"..."#`.
+            // Without the prefix case, `br"\"` read as a plain string whose `\"` escapes the quote, and the code up to
+            // the next quote was blanked: a sealed call could hide there (X5-c1 /check-security M1, SEAM-01 0.56)
             let mut j = i + 1;
             let mut hashes = 0;
             while j < n && b[j] == b'#' {
@@ -330,6 +333,22 @@ mod tests {
         assert_eq!(t.matches("unsafe").count(), 1, "{t}");
         assert!(t.contains("fn f<'a>()"));
         assert_eq!(t.lines().count(), s.lines().count());
+    }
+
+    /// CT-WS-66 (X5-c1 /check-security M1): a `b`/`c`-prefixed raw string is a raw string, so its trailing `\` escapes
+    /// nothing and the code after it stays visible to the scans. An identifier that merely ends in `r` before a quote
+    /// is not a raw-string prefix.
+    #[test]
+    fn ct_ws_66_prefixed_raw_strings_do_not_hide_code() {
+        let s = "let a = br\"\\\";\nlet v = seal_record;\nlet b = br\"\\\";\nlet c = cr#\"x\"#; let d = seal_record;";
+        let t = strip_rust_noncode(s);
+        assert_eq!(t.matches("seal_record").count(), 2, "{t}");
+        assert_eq!(t.lines().count(), s.lines().count());
+        // the raw strings themselves are blanked
+        assert!(!t.contains('\\'), "{t}");
+        // the paired positive: an identifier ending in `r` before a quoted string is not a raw-string prefix
+        let s2 = "let bar = 1; f(bar\"x\"); let w = seal_record;";
+        assert_eq!(strip_rust_noncode(s2).matches("seal_record").count(), 1);
     }
 
     #[test]
