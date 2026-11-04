@@ -144,9 +144,9 @@ pub fn parse(kind: TokenKind, presented: &str) -> Result<TokenHash, AuthError> {
 }
 
 /// Issues a claim secret (SEAM-17 §3.10.3, the `node_activation` claim; WP-D0-05 slice S3d): 32 bytes of the system
-/// CSPRNG as 43 canonical unpadded base64url characters, with no prefix. No seam fixes the claim secret's text form
-/// yet; this is the library's choice, raised with the SEAM-17 and SEAM-14 owners (S3d finding F1). Its hash is the
-/// SHA-256 of the 43 characters, the only form stored.
+/// CSPRNG as 43 canonical unpadded base64url characters, with no prefix. SEAM-14 0.15 requires a kind prefix that
+/// secret scanners can match and leaves its spelling to SEAM-17 (OD-AUZ-31, open); until SEAM-17 spells it, this
+/// bare form is the library's. Its hash is the SHA-256 of the 43 characters, the only form stored.
 ///
 /// # Errors
 /// [`AuthError::DependencyUnavailable`] if the random source fails.
