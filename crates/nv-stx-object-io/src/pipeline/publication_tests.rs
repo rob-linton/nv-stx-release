@@ -1,0 +1,1106 @@
+//! X5-b2 publication tests (`PLANS/implementation/notes/D36-X5-b2-publication-plan.md` §6). Every DENY also checks
+//! that no row and no marker were written, and counts the transactions begun and committed.
+//!
+//! Oracles independent of this module: every body passes the metadata crate's own `encode_body`/`decode_body` inside
+//! the `Mem` double (goldens from `tools/fixture-ref/md_bodies.py`, `md_record_bodies.py`); the page is read back with
+//! SEAM-04's `verify_root`/`decode_manifest_page`; the pipeline digest is SEAM-05 §3.12's literal (Python `hashlib`).
+//! `Mem` follows SEAM-03 §3.7a and CP-019's `authority.rs`: writes are buffered and checked at commit (`Expect`
+//! `Any`/`Absent`/`Revision`, `next_revision`), an ObjectHead must carry the revision the commit assigns (R8), a
+//! RecordDirectory entry is stored only under its own key (R9), the marker is written expected absent, a failed
+//! `HeadCondition` guard is `MD_CONFLICT` (never a precondition code), and a write commit needs a marker. It is never
+//! integration evidence: real TiKV is D9-5's run.
+#![allow(clippy::unwrap_used, clippy::expect_used, clippy::panic)]
+
+use super::*;
+
+use std::collections::{BTreeMap, BTreeSet};
+use std::sync::{Arc, Mutex};
+
+use nv_stx_encoded_store::store::Representation as StoreRepresentation;
+use nv_stx_errors::{Deadline, Effect, ReconcileRef};
+use nv_stx_format::desc::{FlushProfile, Qualification};
+use nv_stx_format::locator::{RecordLocatorV1, decode_locator};
+use nv_stx_format::manifest::{decode_manifest_page, verify_root};
+use nv_stx_kernel::authority::{
+    AuthenticatedNamespaceAuthority, LocalService, OwnedBucket, RequestParts, mint_request_context,
+};
+use nv_stx_metadata::authority::{
+    Guard, HeadCondition, ObjectSelector, PublicationMarkerKey, Record, RecordKey,
+    VersionRecordView,
+};
+use nv_stx_metadata::records::publication::decode_object_head;
+use nv_stx_types::ArtifactDigest;
+use nv_stx_types::context::{
+    AccessClass, AdmissionRef, BucketEncryptionSummary, EncryptionSummary, EndpointBinding,
+    OperationCode, StorageFormatVersion,
+};
+use nv_stx_types::generation::{
+    AdmissionGeneration, BucketGeneration, CredentialGeneration, EndpointGeneration,
+    NamespaceEpoch, PipelineGeneration, PolicyGeneration, ProfileVersion,
+};
+use nv_stx_types::id::{
+    AdmissionId, BucketEncryptionProfileId, BucketId, ClusterId, CredentialId, EndpointId,
+    NamespaceId, NamespaceProfileId, NodeId, PrincipalId, RecordId, RequestId, ScopedCapabilityId,
+    SecurityDomainId, StagingLeaseId, TenantId,
+};
+use nv_stx_types::name::ObjectKey;
+use nv_stx_types::principal::{
+    AuthorityScope, CredentialRef, PrincipalContext, PrincipalHome, PrincipalKind,
+};
+use nv_stx_types::profile::{NamespaceProfileRef, Selection, TrustClass};
+use nv_stx_types::repr::ReprTag as DmReprTag;
+use nv_stx_types::scope::{BucketScope, NamespaceScope};
+use nv_stx_types::topology::{ServiceInstanceRef, ServiceRole};
+
+// ---------------------------------------------------------------- the in-memory MetadataAuthority double
+
+pub(crate) type Rows = BTreeMap<Vec<u8>, (Vec<u8>, u64)>; // key bytes -> (body bytes, revision)
+type Hook = Box<dyn FnMut(usize, &mut Rows) + Send>;
+
+#[derive(Default)]
+pub(crate) struct Store {
+    pub(crate) rows: Rows,
+    pub(crate) markers: Vec<PublicationMarker>,
+    /// Transactions begun.
+    pub(crate) begins: usize,
+    /// `commit` calls (each publication attempt that reached its commit).
+    pub(crate) commits: usize,
+    /// Commit numbers (1-based) answered `MD_CONFLICT` before any check, as a conflict on a non-head guard key.
+    pub(crate) conflict_on: BTreeSet<usize>,
+    /// Commit numbers answered `MD_AMBIGUOUS_COMMIT`, with nothing applied.
+    pub(crate) ambiguous_on: BTreeSet<usize>,
+    /// Runs at the start of commit `n`: a concurrent writer acting between this attempt's reads and its commit.
+    pub(crate) before_commit: Option<Hook>,
+}
+
+#[derive(Clone, Default)]
+pub(crate) struct Mem(pub(crate) Arc<Mutex<Store>>);
+
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum Expect {
+    Any,
+    Absent,
+    Revision(u64),
+}
+
+struct Op {
+    key: Vec<u8>,
+    body: Vec<u8>,
+    expect: Expect,
+    /// An ObjectHead's `head_revision` (R8).
+    head_revision: Option<u64>,
+}
+
+pub(crate) struct MemTxn {
+    store: Arc<Mutex<Store>>,
+    scope: MetadataScope,
+    ops: Vec<Op>,
+}
+
+impl MetadataAuthority for Mem {
+    type Txn<'a> = MemTxn;
+    async fn begin(&self, scope: &MetadataScope, o: TxnOptions) -> Result<MemTxn, NvStxError> {
+        o.check()?;
+        self.0.lock().unwrap().begins += 1;
+        Ok(MemTxn {
+            store: self.0.clone(),
+            scope: scope.clone(),
+            ops: Vec::new(),
+        })
+    }
+    async fn resolve(
+        &self,
+        _s: &MetadataScope,
+        _sel: &ObjectSelector,
+    ) -> Result<VersionRecordView, NvStxError> {
+        Err(refuse(err::ERR_UNSUPPORTED))
+    }
+}
+
+/// CP-019 `head_condition_holds` (`providers/cp-019-tikv-metadata/src/authority.rs`), restated from SEAM-03 §3.7a.
+fn head_condition_holds(head: Option<&Versioned<ObjectHead>>, cond: HeadCondition) -> bool {
+    match cond {
+        HeadCondition::Absent => head.is_none_or(|h| h.record.current.is_empty()),
+        HeadCondition::CurrentGeneration(g) => {
+            head.is_some_and(|h| h.record.current.as_slice() == g.as_bytes())
+        }
+        HeadCondition::Revision(r) => head.is_some_and(|h| h.revision == r),
+    }
+}
+
+impl MemTxn {
+    fn read<R: Record>(&self, k: &R::Key) -> Result<Option<Versioned<R>>, NvStxError> {
+        let kb = k.encode(&self.scope)?;
+        let s = self.store.lock().unwrap();
+        match s.rows.get(&kb) {
+            None => Ok(None),
+            Some((b, rev)) => Ok(Some(Versioned {
+                record: R::decode_body(b, R::SCHEMA_VERSION)?,
+                revision: *rev,
+            })),
+        }
+    }
+    fn queue<R: Record>(&mut self, k: &R::Key, v: &R, expect: Expect) -> Result<(), NvStxError> {
+        let key = k.encode(&self.scope)?;
+        // R9: a body that names its own key is stored only under it
+        if let Some(own) = v.self_key()?
+            && own.encode(&self.scope)? != key
+        {
+            return Err(refuse(md::MD_VALUE_MALFORMED));
+        }
+        let mut body = Vec::new();
+        // the oracle: SEAM-03's own body validation
+        v.encode_body(&mut body)?;
+        let head_revision = if R::FAMILY == nv_stx_metadata::authority::FAMILY_OBJECT_HEAD {
+            Some(
+                <ObjectHead as Record>::decode_body(&body, <ObjectHead as Record>::SCHEMA_VERSION)?
+                    .head_revision,
+            )
+        } else {
+            None
+        };
+        self.ops.push(Op {
+            key,
+            body,
+            expect,
+            head_revision,
+        });
+        Ok(())
+    }
+}
+
+impl GuardedTxn for MemTxn {
+    fn start_ts(&self) -> u64 {
+        1
+    }
+    async fn get<R: Record>(&mut self, k: &R::Key) -> Result<Option<Versioned<R>>, NvStxError> {
+        self.read(k)
+    }
+    async fn get_for_update<R: Record>(
+        &mut self,
+        k: &R::Key,
+    ) -> Result<Option<Versioned<R>>, NvStxError> {
+        self.read(k)
+    }
+    fn put<R: Record>(&mut self, k: &R::Key, v: &R) -> Result<(), NvStxError> {
+        self.queue(k, v, Expect::Any)
+    }
+    fn put_if_revision<R: Record>(
+        &mut self,
+        k: &R::Key,
+        v: &R,
+        expected: Option<u64>,
+    ) -> Result<(), NvStxError> {
+        self.queue(k, v, expected.map_or(Expect::Absent, Expect::Revision))
+    }
+    fn delete<R: Record>(&mut self, _k: &R::Key) -> Result<(), NvStxError> {
+        Err(refuse(err::ERR_UNSUPPORTED))
+    }
+    async fn guard(&mut self, g: Guard) -> Result<(), NvStxError> {
+        match g {
+            Guard::HeadCondition { bucket, key, cond } => {
+                let head = self.read::<ObjectHead>(&ObjectHeadKey { bucket, key })?;
+                if head_condition_holds(head.as_ref(), cond) {
+                    Ok(())
+                } else {
+                    // as CP-019: a failed HeadCondition is a conflict, never a precondition code
+                    Err(nv_stx_metadata::authority::conflict())
+                }
+            }
+            _ => Err(refuse(err::ERR_FEATURE_DISABLED)),
+        }
+    }
+    async fn commit(self, marker: Option<PublicationMarker>) -> Result<CommitOutcome, NvStxError> {
+        let mut s = self.store.lock().unwrap();
+        s.commits += 1;
+        let n = s.commits;
+        if marker.is_none() && !self.ops.is_empty() {
+            return Err(refuse(err::ERR_FEATURE_DISABLED));
+        }
+        if let Some(mut hook) = s.before_commit.take() {
+            hook(n, &mut s.rows);
+            s.before_commit = Some(hook);
+        }
+        if s.conflict_on.contains(&n) {
+            return Err(nv_stx_metadata::authority::conflict());
+        }
+        if s.ambiguous_on.contains(&n) {
+            // as CP-019 reports it: outcome unknown, reconciled by the CommitId (SEAM-20 INV-ERR-13)
+            let m = marker.as_ref().unwrap();
+            let commit = CommitId::from_bytes(m.commit_id.as_slice().try_into().unwrap()).unwrap();
+            return Err(nv_stx_metadata::authority::ambiguous_commit(&commit));
+        }
+        // every conditional write is checked first; any miss aborts the whole transaction
+        for op in &self.ops {
+            let current = s.rows.get(&op.key).map(|(_, r)| *r);
+            let ok = match op.expect {
+                Expect::Any => true,
+                Expect::Absent => current.is_none(),
+                Expect::Revision(r) => current == Some(r),
+            };
+            if !ok {
+                return Err(nv_stx_metadata::authority::conflict());
+            }
+            // R8: the head carries the revision this commit assigns
+            if op.head_revision.is_some() {
+                let next = current.map_or(1, |r| r + 1);
+                decode_object_head(&op.body, next).map_err(NvStxError::from)?;
+            }
+        }
+        let mut marker_row = None;
+        if let Some(m) = &marker {
+            let commit = CommitId::from_bytes(m.commit_id.as_slice().try_into().unwrap()).unwrap();
+            let key = PublicationMarkerKey { commit }.encode(&self.scope)?;
+            if s.rows.contains_key(&key) {
+                return Err(nv_stx_metadata::authority::conflict());
+            }
+            let mut body = Vec::new();
+            m.encode_body(&mut body)?;
+            marker_row = Some((key, body));
+        }
+        for op in self.ops {
+            let rev = s.rows.get(&op.key).map_or(1, |(_, r)| r + 1);
+            s.rows.insert(op.key, (op.body, rev));
+        }
+        if let (Some((k, b)), Some(m)) = (marker_row, marker) {
+            s.rows.insert(k, (b, 1));
+            s.markers.push(m);
+        }
+        Ok(CommitOutcome::Committed { commit_ts: 42 })
+    }
+    async fn rollback(self) -> Result<(), NvStxError> {
+        Ok(())
+    }
+}
+
+// ---------------------------------------------------------------- a virtual clock
+
+pub(crate) struct TestPacer {
+    base: Instant,
+    skew: Mutex<Duration>,
+    /// Added to the clock after every pause (a stalled retry).
+    jump: Duration,
+    pub(crate) pauses: Mutex<Vec<Duration>>,
+}
+
+impl TestPacer {
+    pub(crate) fn new() -> Self {
+        Self::jumping(Duration::ZERO)
+    }
+    fn jumping(jump: Duration) -> Self {
+        Self {
+            base: Instant::now(),
+            skew: Mutex::new(Duration::ZERO),
+            jump,
+            pauses: Mutex::new(Vec::new()),
+        }
+    }
+}
+
+impl Pacer for TestPacer {
+    fn now(&self) -> Instant {
+        self.base + *self.skew.lock().unwrap()
+    }
+    fn pause(&self, d: Duration) -> impl Future<Output = ()> + Send {
+        self.pauses.lock().unwrap().push(d);
+        *self.skew.lock().unwrap() += d + self.jump;
+        std::future::ready(())
+    }
+}
+
+// ---------------------------------------------------------------- a kernel-minted context
+
+fn ns(n: u8) -> NamespaceScope {
+    NamespaceScope {
+        tenant: TenantId::from_bytes([1; 16]).unwrap(),
+        namespace: NamespaceId::from_bytes([n; 16]).unwrap(),
+    }
+}
+
+/// The SEAM-05 §3.12 example selection: no transforms, encryption `none`, pipeline generation 1, profile `[0x0E; 16]`,
+/// security domain `[0x0F; 16]`.
+pub(crate) fn bucket_ctx() -> BucketContext {
+    BucketContext {
+        bucket: BucketId::from_bytes([3; 16]).unwrap(),
+        bucket_generation: BucketGeneration::new(1).unwrap(),
+        pipeline_generation: PipelineGeneration::new(1).unwrap(),
+        deduplication: Selection::None,
+        compression: Selection::None,
+        encryption: BucketEncryptionSummary {
+            id: BucketEncryptionProfileId::from_bytes([14; 16]).unwrap(),
+            mode: EncryptionSummary::None,
+            security_domain: SecurityDomainId::from_bytes([15; 16]).unwrap(),
+        },
+    }
+}
+
+pub(crate) fn context() -> Arc<RequestContext> {
+    context_with(bucket_ctx(), TrustClass::TrustedInfrastructure)
+}
+
+pub(crate) fn context_with(b: BucketContext, trust_class: TrustClass) -> Arc<RequestContext> {
+    let auth = AuthenticatedNamespaceAuthority::for_test(
+        ns(2),
+        Some(EndpointBinding {
+            endpoint: EndpointId::from_bytes([5; 16]).unwrap(),
+            generation: EndpointGeneration::new(1).unwrap(),
+        }),
+        PrincipalContext {
+            principal: PrincipalId::from_bytes([6; 16]).unwrap(),
+            kind: PrincipalKind::LocalUser,
+            home: PrincipalHome::Tenant(TenantId::from_bytes([1; 16]).unwrap()),
+            credential: CredentialRef {
+                id: CredentialId::from_bytes([7; 16]).unwrap(),
+                generation: CredentialGeneration::new(1).unwrap(),
+            },
+            authority: AuthorityScope::Cluster(ClusterId::from_bytes([18; 16]).unwrap()),
+        },
+        NamespaceProfileRef {
+            profile_id: NamespaceProfileId::from_bytes([9; 16]).unwrap(),
+            profile_version: ProfileVersion::new(3).unwrap(),
+            trust_class,
+        },
+        PolicyGeneration::new(4).unwrap(),
+        StorageFormatVersion(1),
+        NamespaceEpoch::new(1).unwrap(),
+    );
+    let issuer = ServiceInstanceRef {
+        node: NodeId::from_bytes([8; 16]).unwrap(),
+        role: ServiceRole::Storage,
+    };
+    let local = LocalService {
+        issuer,
+        admission: AdmissionRef {
+            admission: AdmissionId::from_bytes([10; 16]).unwrap(),
+            generation: AdmissionGeneration::new(1).unwrap(),
+            service: issuer,
+        },
+    };
+    mint_request_context(
+        &auth,
+        &local,
+        RequestParts {
+            request_id: RequestId::from_bytes([11; 16]).unwrap(),
+            target_scope: ns(2),
+            operation: OperationCode(1),
+            access: AccessClass::Write,
+            bucket: Some(OwnedBucket {
+                scope: BucketScope {
+                    ns: ns(2),
+                    bucket: b.bucket,
+                },
+                context: b,
+            }),
+            object: None,
+            authorized_range: None,
+            writer: None,
+            placement: None,
+            deadline: Deadline::after(Instant::now(), Duration::from_secs(5)),
+        },
+    )
+    .unwrap()
+}
+
+// ---------------------------------------------------------------- fixtures
+
+pub(crate) const KEY: &[u8] = b"photos/a.jpg";
+const PLACEMENT_GENERATION: u64 = 7;
+/// SEAM-05 §3.12's literal pipeline digest of the example selection (Python `hashlib`, #515).
+const PIPELINE_DIGEST_HEX: &str =
+    "358fa5741531a7db3104902914feadf56a0f9a8eecf8b6679e500228f9f48a14";
+
+pub(crate) fn hex(b: &[u8]) -> String {
+    b.iter().map(|x| format!("{x:02x}")).collect()
+}
+
+fn receipt(id: u8, len: u64, namespace: u8) -> DurabilityReceipt {
+    DurabilityReceipt {
+        receipt_version: 1,
+        record_id: RecordId::from_bytes([id; 16]).unwrap(),
+        tenant: TenantId::from_bytes([1; 16]).unwrap(),
+        namespace: NamespaceId::from_bytes([namespace; 16]).unwrap(),
+        security_domain: SecurityDomainId::from_bytes([15; 16]).unwrap(),
+        node: NodeId::from_bytes([8; 16]).unwrap(),
+        locator: RecordLocatorV1 {
+            span_len: 8192,
+            offset: (u64::from(id) + 1) * 8192,
+            segment_generation: 1,
+            pool_id: [0x31; 16],
+            allocation_id: [0x32; 16],
+            segment_id: [0x33; 16],
+            prefix_crc: 7,
+        },
+        allocation_generation: 1,
+        logical_length: len,
+        stored_length: len,
+        prefix_crc32c: 0x1111_1111,
+        payload_crc32c: 0x2222_2222 ^ u32::from(id),
+        representation: StoreRepresentation {
+            representation_version: 1,
+            chunking: DmReprTag {
+                code: 0x0301,
+                version: 1,
+            },
+            checksum_code: 1,
+            compression: DmReprTag {
+                code: 0x0101,
+                version: 1,
+            },
+            encryption: DmReprTag {
+                code: 0x0201,
+                version: 1,
+            },
+        },
+        flush_profile: FlushProfile::XfsBufferedFdatasync,
+        qualification: Qualification::DevelopmentOnly,
+        sync_seq: 1,
+        writer_epoch: 1,
+        staging_lease_id: StagingLeaseId::from_bytes([0x41; 16]).unwrap(),
+        provider_digest: ArtifactDigest::from_cbe([0x42; 32]),
+        scope_capability: ScopedCapabilityId::from_bytes([0x43; 16]).unwrap(),
+    }
+}
+
+/// One publication's inputs. Generation, commit, manifest and record IDs are pairwise distinct (plan §14 L-4).
+pub(crate) struct Case {
+    pub(crate) put: PutRequest,
+    pub(crate) verdict: PermitVerdict,
+    pub(crate) receipts: Vec<DurabilityReceipt>,
+    pub(crate) commit: CommitId,
+    pub(crate) manifest: ManifestId,
+    pub(crate) placement_generation: u64,
+}
+
+/// The first record byte of a case of `generation`: `0x80 + 8 × (generation mod 16)`, eight records per case.
+fn first_record(generation: u8) -> u8 {
+    0x80 + ((generation & 0x0F) << 3)
+}
+
+impl Case {
+    /// Generation `generation`, commit `commit`, manifest `generation + 0x60`, and the records of `lens`, numbered
+    /// from [`first_record`] (fresh per generation, as a real minter's are, so two cases never share a record).
+    pub(crate) fn new(generation: u8, commit: u8, lens: &[u64]) -> Self {
+        let receipts: Vec<_> = lens
+            .iter()
+            .zip(first_record(generation)..)
+            .map(|(l, id)| receipt(id, *l, 2))
+            .collect();
+        let len = lens.iter().sum();
+        let commit = CommitId::from_bytes([commit; 16]).unwrap();
+        Self {
+            put: PutRequest {
+                bucket: BucketId::from_bytes([3; 16]).unwrap(),
+                key: ObjectKey::from_wire_bytes(KEY).unwrap(),
+                len,
+                conditional: PutCondition::None,
+                generation: InternalGenerationId::from_bytes([generation; 16]).unwrap(),
+            },
+            verdict: PermitVerdict::for_test(commit, len),
+            receipts,
+            commit,
+            manifest: ManifestId::from_bytes([generation.wrapping_add(0x60); 16]).unwrap(),
+            placement_generation: PLACEMENT_GENERATION,
+        }
+    }
+    pub(crate) fn with(mut self, cond: PutCondition) -> Self {
+        self.put.conditional = cond;
+        self
+    }
+    pub(crate) fn req<'a>(&'a self, ctx: &'a RequestContext) -> PublishRequest<'a> {
+        PublishRequest {
+            ctx,
+            put: &self.put,
+            verdict: &self.verdict,
+            commit_id: self.commit,
+            manifest_id: self.manifest,
+            receipts: &self.receipts,
+            etag: b"\"0123456789abcdef0123456789abcdef\"".to_vec(),
+            committed_at_ns: 1_762_000_000_000_000_000,
+            placement_generation: self.placement_generation,
+        }
+    }
+}
+
+pub(crate) fn block_on<F: std::future::Future>(f: F) -> F::Output {
+    tokio::runtime::Builder::new_current_thread()
+        .enable_time()
+        .build()
+        .unwrap()
+        .block_on(f)
+}
+
+fn run(md: &Mem, ctx: &RequestContext, c: &Case) -> Result<PublishOutcome, NvStxError> {
+    block_on(publish_paced(md, &c.req(ctx), &TestPacer::new()))
+}
+
+fn run_paced(
+    md: &Mem,
+    ctx: &RequestContext,
+    c: &Case,
+    p: &TestPacer,
+) -> Result<PublishOutcome, NvStxError> {
+    block_on(publish_paced(md, &c.req(ctx), p))
+}
+
+fn scope(ctx: &RequestContext) -> MetadataScope {
+    MetadataScope::from_verified(ctx, ScopePurpose::ObjectIo).unwrap()
+}
+
+/// Reads one row back through the metadata crate's own decoder.
+pub(crate) fn read<R: Record>(md: &Mem, ctx: &RequestContext, k: &R::Key) -> Option<Versioned<R>> {
+    MemTxn {
+        store: md.0.clone(),
+        scope: scope(ctx),
+        ops: vec![],
+    }
+    .read::<R>(k)
+    .unwrap()
+}
+
+pub(crate) fn head_key() -> ObjectHeadKey {
+    ObjectHeadKey {
+        bucket: BucketId::from_bytes([3; 16]).unwrap(),
+        key: ObjectKey::from_wire_bytes(KEY).unwrap(),
+    }
+}
+
+fn version_key(generation: u8) -> ObjectVersionKey {
+    ObjectVersionKey {
+        bucket: BucketId::from_bytes([3; 16]).unwrap(),
+        key: ObjectKey::from_wire_bytes(KEY).unwrap(),
+        generation: InternalGenerationId::from_bytes([generation; 16]).unwrap(),
+    }
+}
+
+fn row<R: Record>(ctx: &RequestContext, k: &R::Key, v: &R) -> (Vec<u8>, Vec<u8>) {
+    let mut b = Vec::new();
+    v.encode_body(&mut b).unwrap();
+    (k.encode(&scope(ctx)).unwrap(), b)
+}
+
+/// (begins, commits, markers, rows)
+fn counts(md: &Mem) -> (usize, usize, usize, usize) {
+    let s = md.0.lock().unwrap();
+    (s.begins, s.commits, s.markers.len(), s.rows.len())
+}
+
+fn sha(b: &[u8]) -> [u8; 32] {
+    let mut out = [0u8; 32];
+    out.copy_from_slice(aws_lc_rs::digest::digest(&SHA256, b).as_ref());
+    out
+}
+
+// ---------------------------------------------------------------- PRESERVE
+
+/// P1 PRESERVE: a first PUT of two records writes the §3 record set, every row through SEAM-03's own decoder, field 64
+/// absent; and every fact the X5-c3 GET reads back holds on what was written (plan §3).
+#[test]
+fn preserve_first_put_writes_the_record_set() {
+    let ctx = context();
+    let md = Mem::default();
+    let c = Case::new(0x11, 0x61, &[4096, 100]);
+    let out = run(&md, &ctx, &c).unwrap();
+    assert_eq!((out.version_seq, out.commit_ts), (1, 42));
+    // head, version, order, release, page, two directory entries and the marker
+    assert_eq!(counts(&md), (1, 1, 1, 8));
+
+    let h = read::<ObjectHead>(&md, &ctx, &head_key()).unwrap();
+    assert_eq!((h.revision, h.record.head_revision), (1, 1));
+    assert_eq!(h.record.current, vec![0x11; 16]);
+    assert_eq!(h.record.current_kind, EntryKind::Object as i32);
+    let v = read::<ObjectVersion>(&md, &ctx, &version_key(0x11))
+        .unwrap()
+        .record;
+    assert!(v.provider_attachment.is_empty(), "field 64 absent (R5)");
+    assert_eq!(v.kind, EntryKind::Object as i32);
+    assert_eq!(v.public_version, PublicVersionKind::Null as i32);
+    assert_eq!(v.logical_length, 4196);
+    assert_eq!(v.commit_id, vec![0x61; 16]);
+    assert_eq!(v.placement_generation, PLACEMENT_GENERATION);
+    assert_eq!(v.binding_set_generation, 0);
+    let r = v.representation.as_ref().unwrap();
+    assert_eq!(hex(&r.pipeline_digest), PIPELINE_DIGEST_HEX);
+    let order = read::<ObjectVersionOrder>(
+        &md,
+        &ctx,
+        &ObjectVersionOrderKey {
+            bucket: BucketId::from_bytes([3; 16]).unwrap(),
+            key: ObjectKey::from_wire_bytes(KEY).unwrap(),
+            version_seq: 1,
+        },
+    )
+    .unwrap()
+    .record;
+    assert_eq!(order.generation, vec![0x11; 16]);
+    // the GET releases only a Released version (get.rs L627-642)
+    let rel = read::<VersionReleaseRow>(
+        &md,
+        &ctx,
+        &VersionReleaseRowKey {
+            bucket: BucketId::from_bytes([3; 16]).unwrap(),
+            key: ObjectKey::from_wire_bytes(KEY).unwrap(),
+            generation: InternalGenerationId::from_bytes([0x11; 16]).unwrap(),
+        },
+    )
+    .unwrap()
+    .record;
+    assert_eq!(rel.release_state, ReleaseStateCode::Released as i32);
+    let m = md.0.lock().unwrap().markers[0].clone();
+    assert_eq!(
+        (m.outcome, m.generation.clone()),
+        (MarkerOutcome::Committed as i32, vec![0x11; 16])
+    );
+
+    // the manifest root, checked as the reader checks it (get.rs L652-697)
+    let root = v.manifest_root.as_ref().unwrap();
+    assert_eq!((root.page_count, root.page_format_version), (1, 1));
+    assert_eq!(root.manifest_id, vec![0x71; 16]);
+    let page = read::<ManifestPageBody>(
+        &md,
+        &ctx,
+        &ManifestPageKey {
+            manifest: c.manifest,
+            page: 0,
+        },
+    )
+    .unwrap()
+    .record;
+    let digest: [u8; 32] = root.root_digest.as_slice().try_into().unwrap();
+    let p = verify_root(page.as_bytes(), &digest, AuthTagPolicy::Absent, &sha).unwrap();
+    assert_eq!(sha(page.as_bytes()), digest);
+    assert_eq!(p.manifest_id, [0x71; 16]);
+    assert_eq!((p.tenant_id, p.namespace_id), ([1; 16], [2; 16]));
+    assert_eq!(p.object_logical_length, v.logical_length);
+    assert!(!p.assembly && p.root);
+    let Entries::Leaf(leaves) = p.entries else {
+        panic!("a ROOT leaf page")
+    };
+    assert_eq!(leaves.len(), 2);
+    let mut at = 0;
+    for (leaf, rc) in leaves.iter().zip(&c.receipts) {
+        assert_eq!(leaf.logical_offset, at);
+        at += leaf.logical_length;
+        assert_eq!(leaf.record_logical_offset, 0);
+        let e = read::<RecordDirectoryEntry>(
+            &md,
+            &ctx,
+            &RecordDirectoryKey {
+                record: RecordId::from_bytes(leaf.record_id).unwrap(),
+            },
+        )
+        .unwrap()
+        .record;
+        assert_eq!(e.record_id, leaf.record_id.to_vec());
+        assert_eq!(leaf.record_logical_length, e.logical_length);
+        assert_eq!(e.logical_length, e.stored_length);
+        let rep = e.representation.as_ref().unwrap();
+        assert_eq!(
+            (
+                rep.encryption.as_ref().unwrap().code,
+                rep.compression.as_ref().unwrap().code,
+                rep.chunking.as_ref().unwrap().code
+            ),
+            (0x0201, 0x0101, 0x0301)
+        );
+        assert_eq!(e.security_domain.len(), 16);
+        assert_eq!(e.placements.len(), 1);
+        assert_eq!(
+            decode_locator(&e.placements[0].locator).unwrap(),
+            rc.locator
+        );
+        assert_eq!(e.placements[0].placement_generation, PLACEMENT_GENERATION);
+        assert_eq!(e.payload_crc32c, rc.payload_crc32c);
+        assert_eq!(e.live_generation, 1);
+    }
+    assert_eq!(at, v.logical_length);
+}
+
+/// P2 PRESERVE: a second PUT over the head bumps the sequence and the head revision (R8), and keeps the first version
+/// (E10).
+#[test]
+fn preserve_second_put_follows_r8() {
+    let ctx = context();
+    let md = Mem::default();
+    run(&md, &ctx, &Case::new(0x11, 0x61, &[10])).unwrap();
+    let out = run(&md, &ctx, &Case::new(0x12, 0x62, &[20])).unwrap();
+    assert_eq!(out.version_seq, 2);
+    let h = read::<ObjectHead>(&md, &ctx, &head_key()).unwrap();
+    assert_eq!((h.revision, h.record.head_revision), (2, 2));
+    assert_eq!(h.record.current, vec![0x12; 16]);
+    assert_eq!(h.record.last_version_seq, 2);
+    assert!(read::<ObjectVersion>(&md, &ctx, &version_key(0x11)).is_some());
+    assert_eq!(counts(&md).2, 2);
+}
+
+/// P3 PRESERVE: an empty object publishes one ROOT leaf with zero entries (SEAM-04) and no directory entry.
+#[test]
+fn preserve_empty_object_publishes() {
+    let ctx = context();
+    let md = Mem::default();
+    let c = Case::new(0x11, 0x61, &[]);
+    let out = run(&md, &ctx, &c).unwrap();
+    assert_eq!(out.version_seq, 1);
+    // head, version, order, release, page and the marker
+    assert_eq!(counts(&md), (1, 1, 1, 6));
+    let page = read::<ManifestPageBody>(
+        &md,
+        &ctx,
+        &ManifestPageKey {
+            manifest: c.manifest,
+            page: 0,
+        },
+    )
+    .unwrap()
+    .record;
+    let p = decode_manifest_page(page.as_bytes(), AuthTagPolicy::Absent).unwrap();
+    assert_eq!(p.object_logical_length, 0);
+    assert!(matches!(p.entries, Entries::Leaf(ref l) if l.is_empty()));
+}
+
+/// P4 PRESERVE: the generation is the `PutRequest`'s, byte for byte, everywhere it is written, and never the commit,
+/// manifest or record bytes (the CT-IO-59 PRESERVE's W6 half; its versionId half waits for a versioning provider).
+#[test]
+fn preserve_generation_is_adopted() {
+    let ctx = context();
+    let md = Mem::default();
+    let c = Case::new(0x11, 0x61, &[10]);
+    let out = run(&md, &ctx, &c).unwrap();
+    let g = vec![0x11; 16];
+    assert_eq!(out.generation, c.put.generation);
+    assert_eq!(out.generation.as_bytes().to_vec(), g);
+    let h = read::<ObjectHead>(&md, &ctx, &head_key()).unwrap().record;
+    assert_eq!(
+        (h.current.clone(), h.null_version.clone()),
+        (g.clone(), g.clone())
+    );
+    let v = read::<ObjectVersion>(&md, &ctx, &version_key(0x11))
+        .unwrap()
+        .record;
+    assert_eq!(v.generation, g);
+    let rel = VersionReleaseRowKey {
+        bucket: BucketId::from_bytes([3; 16]).unwrap(),
+        key: ObjectKey::from_wire_bytes(KEY).unwrap(),
+        generation: c.put.generation,
+    };
+    assert!(read::<VersionReleaseRow>(&md, &ctx, &rel).is_some());
+    let order = read::<ObjectVersionOrder>(
+        &md,
+        &ctx,
+        &ObjectVersionOrderKey {
+            bucket: BucketId::from_bytes([3; 16]).unwrap(),
+            key: ObjectKey::from_wire_bytes(KEY).unwrap(),
+            version_seq: 1,
+        },
+    )
+    .unwrap()
+    .record;
+    assert_eq!(order.generation, g);
+    assert_eq!(md.0.lock().unwrap().markers[0].generation, g);
+    for other in [[0x61u8; 16], [0x71; 16], [first_record(0x11); 16]] {
+        assert_ne!(g, other.to_vec());
+    }
+}
+
+/// P5 PRESERVE (CT-IO-03, G3 holding): `If-None-Match: *` with no head, then `If-Match` with the current ETag.
+#[test]
+fn ct_io_03_g3_holds() {
+    let ctx = context();
+    let md = Mem::default();
+    run(
+        &md,
+        &ctx,
+        &Case::new(0x11, 0x61, &[10]).with(PutCondition::IfNoneMatchAny),
+    )
+    .unwrap();
+    let etag = b"\"0123456789abcdef0123456789abcdef\"".to_vec();
+    let out = run(
+        &md,
+        &ctx,
+        &Case::new(0x12, 0x62, &[10]).with(PutCondition::IfMatch(etag)),
+    )
+    .unwrap();
+    assert_eq!(out.version_seq, 2);
+    assert_eq!(counts(&md).2, 2);
+}
+
+/// P6 PRESERVE (unit half of CT-IO-55): an `If-None-Match: *` PUT whose first commit conflicts on a non-head guard key
+/// is retried with every guard re-evaluated and commits once; the wait follows `io.publish_conflict`.
+#[test]
+fn ct_io_55_conflict_retried_then_committed() {
+    let ctx = context();
+    let md = Mem::default();
+    md.0.lock().unwrap().conflict_on.insert(1);
+    let p = TestPacer::new();
+    let c = Case::new(0x11, 0x61, &[10]).with(PutCondition::IfNoneMatchAny);
+    let out = run_paced(&md, &ctx, &c, &p).unwrap();
+    assert_eq!(out.version_seq, 1);
+    let (begins, commits, markers, _) = counts(&md);
+    assert_eq!((begins, commits, markers), (2, 2, 1));
+    let pauses = p.pauses.lock().unwrap().clone();
+    assert_eq!(pauses.len(), 1);
+    assert!(pauses[0] <= Duration::from_millis(1));
+}
+
+// ---------------------------------------------------------------- DENY
+
+/// D1 DENY: receipts that do not tile the declared length publish nothing and open no transaction.
+#[test]
+fn deny_untiled_length_publishes_nothing() {
+    let ctx = context();
+    let md = Mem::default();
+    let mut c = Case::new(0x11, 0x61, &[10]);
+    c.put.len = 11;
+    c.verdict = PermitVerdict::for_test(c.commit, 11);
+    let e = run(&md, &ctx, &c).unwrap_err();
+    assert_eq!(e.code(), err::ERR_MALFORMED_MESSAGE);
+    assert_eq!(counts(&md), (0, 0, 0, 0));
+}
+
+/// D2 DENY: a receipt of another namespace never reaches a publication (INV-IO-14).
+#[test]
+fn deny_foreign_namespace_receipt_publishes_nothing() {
+    let ctx = context();
+    let md = Mem::default();
+    let mut c = Case::new(0x11, 0x61, &[10]);
+    c.receipts[0].namespace = NamespaceId::from_bytes([9; 16]).unwrap();
+    let e = run(&md, &ctx, &c).unwrap_err();
+    assert_eq!(e.code(), err::ERR_INTERNAL);
+    assert_eq!(counts(&md), (0, 0, 0, 0));
+}
+
+/// D3 DENY: a receipt of another security domain, a second staging lease, a repeated record, a non-raw representation
+/// and a stored length other than the logical length are each refused before any transaction (INV-IO-13; plan §3).
+#[test]
+fn deny_receipt_wiring_faults_publish_nothing() {
+    let ctx = context();
+    type Fault = fn(&mut Vec<DurabilityReceipt>);
+    let faults: [(&str, Fault); 5] = [
+        ("domain", |r| {
+            r[1].security_domain = SecurityDomainId::from_bytes([0x16; 16]).unwrap()
+        }),
+        ("lease", |r| {
+            r[1].staging_lease_id = StagingLeaseId::from_bytes([0x44; 16]).unwrap()
+        }),
+        ("duplicate", |r| r[1].record_id = r[0].record_id),
+        ("representation", |r| {
+            r[1].representation.compression = DmReprTag {
+                code: 0x0102,
+                version: 1,
+            }
+        }),
+        ("stored length", |r| r[1].stored_length += 64),
+    ];
+    for (name, fault) in faults {
+        let md = Mem::default();
+        let mut c = Case::new(0x11, 0x61, &[10, 20]);
+        fault(&mut c.receipts);
+        let e = run(&md, &ctx, &c).unwrap_err();
+        assert_eq!(e.code(), err::ERR_INTERNAL, "{name}");
+        assert_eq!(counts(&md), (0, 0, 0, 0), "{name}");
+    }
+}
+
+/// D4 DENY (CT-IO-03, G3 failing alone): `If-None-Match: *` over a current head, an `If-Match` that differs, and an
+/// `If-Match` over an absent head each give `IO_PRECONDITION_FAILED` after one begin and write nothing.
+#[test]
+fn ct_io_03_g3_fails_alone() {
+    let ctx = context();
+    let md = Mem::default();
+    run(&md, &ctx, &Case::new(0x11, 0x61, &[10])).unwrap();
+    let before = counts(&md);
+    for (i, cond) in [
+        PutCondition::IfNoneMatchAny,
+        PutCondition::IfMatch(b"\"other\"".to_vec()),
+    ]
+    .into_iter()
+    .enumerate()
+    {
+        let e = run(&md, &ctx, &Case::new(0x12, 0x62, &[10]).with(cond)).unwrap_err();
+        assert_eq!(e.code(), io::IO_PRECONDITION_FAILED);
+        assert_eq!(e.guard(), GuardId::new("io.g3"));
+        let now = counts(&md);
+        assert_eq!(now, (before.0 + 1 + i, before.1, before.2, before.3));
+    }
+    let md = Mem::default();
+    let e = run(
+        &md,
+        &ctx,
+        &Case::new(0x12, 0x62, &[10]).with(PutCondition::IfMatch(b"\"e\"".to_vec())),
+    )
+    .unwrap_err();
+    assert_eq!(e.code(), io::IO_PRECONDITION_FAILED);
+    assert_eq!(counts(&md), (1, 0, 0, 0));
+}
+
+/// D4b DENY (CT-IO-55's other half): the head changes between the read and the commit of an `If-None-Match: *` PUT; the
+/// conflict is retried, G3 re-evaluated, and only then is the answer 412 (`IO_PRECONDITION_FAILED` after 2 begins).
+#[test]
+fn ct_io_55_head_moved_gives_precondition_after_retry() {
+    let ctx = context();
+    let md = Mem::default();
+    let other = Case::new(0x13, 0x63, &[10]);
+    let theirs = build(&other.req(&ctx), None).unwrap();
+    let (k, b) = row(&ctx, &theirs.head_key, &theirs.head);
+    md.0.lock().unwrap().before_commit = Some(Box::new(move |n, rows| {
+        if n == 1 {
+            rows.insert(k.clone(), (b.clone(), 1));
+        }
+    }));
+    let c = Case::new(0x11, 0x61, &[10]).with(PutCondition::IfNoneMatchAny);
+    let e = run(&md, &ctx, &c).unwrap_err();
+    assert_eq!(e.code(), io::IO_PRECONDITION_FAILED);
+    let (begins, commits, markers, rows) = counts(&md);
+    assert_eq!((begins, commits, markers, rows), (2, 1, 0, 1));
+}
+
+/// D5 DENY (unit half of CT-IO-55; INV-IO-52): a conflict on every attempt ends `IO_PUBLISH_CONFLICT` after the
+/// bounded retries, never 412; four publication commits, one read-only check of the version key, jittered waits
+/// under the profile's ceilings (1, 2, 4 ms), and nothing written.
+#[test]
+fn inv_io_52_conflict_exhausted() {
+    let ctx = context();
+    let md = Mem::default();
+    md.0.lock().unwrap().conflict_on = (1..=4).collect();
+    let p = TestPacer::new();
+    let c = Case::new(0x11, 0x61, &[10]).with(PutCondition::IfNoneMatchAny);
+    let e = run_paced(&md, &ctx, &c, &p).unwrap_err();
+    assert_eq!(e.code(), io::IO_PUBLISH_CONFLICT);
+    assert_ne!(e.code(), io::IO_PRECONDITION_FAILED);
+    assert_eq!(counts(&md), (5, 4, 0, 0));
+    let pauses = p.pauses.lock().unwrap().clone();
+    assert_eq!(pauses.len(), 3);
+    for (d, ceiling) in pauses.iter().zip([1u64, 2, 4]) {
+        assert!(*d <= Duration::from_millis(ceiling), "{d:?} > {ceiling} ms");
+    }
+}
+
+/// D6 DENY: an undetermined commit gives `IO_COMMIT_AMBIGUOUS` with `Effect::Unknown` and this publication's
+/// `CommitId`, after one commit, never retried, and no outcome (INV-IO-01, INV-IO-21).
+#[test]
+fn deny_ambiguous_commit_no_outcome() {
+    let ctx = context();
+    let md = Mem::default();
+    md.0.lock().unwrap().ambiguous_on.insert(1);
+    let e = run(&md, &ctx, &Case::new(0x11, 0x61, &[10])).unwrap_err();
+    assert_eq!(e.code(), io::IO_COMMIT_AMBIGUOUS);
+    assert_eq!(e.effect(), Effect::Unknown);
+    assert_eq!(
+        e.reconcile(),
+        Some(&ReconcileRef::Commit {
+            commit_id: u128::from_be_bytes([0x61; 16])
+        })
+    );
+    assert_eq!(counts(&md), (1, 1, 0, 0));
+}
+
+/// D7 DENY (CT-IO-59 DENY, W6/E2 half; the W1 half is D9-3's): another commit's version at the PUT's generation gives
+/// `IO_GENERATION_EXISTS` after one begin and no commit; the same commit replayed gives `IO_COMMIT_AMBIGUOUS`, also
+/// under `If-None-Match: *` (R3 is evaluated before G3, plan §14 M-1).
+#[test]
+fn deny_generation_exists() {
+    let ctx = context();
+    let md = Mem::default();
+    run(&md, &ctx, &Case::new(0x11, 0x61, &[10])).unwrap();
+    let before = counts(&md);
+    let e = run(&md, &ctx, &Case::new(0x11, 0x62, &[20])).unwrap_err();
+    assert_eq!(e.code(), io::IO_GENERATION_EXISTS);
+    assert_eq!(counts(&md), (before.0 + 1, before.1, before.2, before.3));
+    for cond in [PutCondition::None, PutCondition::IfNoneMatchAny] {
+        let e = run(&md, &ctx, &Case::new(0x11, 0x61, &[10]).with(cond)).unwrap_err();
+        assert_eq!(e.code(), io::IO_COMMIT_AMBIGUOUS);
+        assert_eq!(e.effect(), Effect::Unknown);
+    }
+    let v = read::<ObjectVersion>(&md, &ctx, &version_key(0x11))
+        .unwrap()
+        .record;
+    assert_eq!(
+        v.commit_id,
+        vec![0x61; 16],
+        "the first version is untouched"
+    );
+    assert_eq!(counts(&md).1, before.1);
+}
+
+fn foreign_version(ctx: &RequestContext) -> (Vec<u8>, Vec<u8>) {
+    let theirs = build(&Case::new(0x11, 0x62, &[20]).req(ctx), None).unwrap();
+    row(ctx, &theirs.version_key, &theirs.version)
+}
+
+/// D8 DENY (CT-IO-59, concurrent insert): a version inserted at the generation between the read and the commit makes
+/// the commit conflict; the retry re-reads the version key and ends `IO_GENERATION_EXISTS`, never
+/// `IO_PUBLISH_CONFLICT`.
+#[test]
+fn deny_generation_race() {
+    let ctx = context();
+    let md = Mem::default();
+    let (k, b) = foreign_version(&ctx);
+    md.0.lock().unwrap().before_commit = Some(Box::new(move |n, rows| {
+        if n == 1 {
+            rows.insert(k.clone(), (b.clone(), 1));
+        }
+    }));
+    let e = run(&md, &ctx, &Case::new(0x11, 0x61, &[10])).unwrap_err();
+    assert_eq!(e.code(), io::IO_GENERATION_EXISTS);
+    assert_eq!(counts(&md), (2, 1, 0, 1));
+}
+
+/// D8b DENY (plan §15 M-9): the insert lands on the last attempt's commit; the read-only check after the last conflict
+/// still ends `IO_GENERATION_EXISTS`.
+#[test]
+fn deny_generation_race_on_last_attempt() {
+    let ctx = context();
+    let md = Mem::default();
+    let (k, b) = foreign_version(&ctx);
+    {
+        let mut s = md.0.lock().unwrap();
+        s.conflict_on = (1..=3).collect();
+        s.before_commit = Some(Box::new(move |n, rows| {
+            if n == 4 {
+                rows.insert(k.clone(), (b.clone(), 1));
+            }
+        }));
+    }
+    let e = run(&md, &ctx, &Case::new(0x11, 0x61, &[10])).unwrap_err();
+    assert_eq!(e.code(), io::IO_GENERATION_EXISTS);
+    assert_eq!(counts(&md), (5, 4, 0, 1));
+}
+
+/// D9 DENY (G12): a verdict for another commit, or for another length than the PUT's, publishes nothing.
+#[test]
+fn deny_verdict_for_another_commit_or_length() {
+    let ctx = context();
+    for (commit, len) in [(0x62u8, 10u64), (0x61, 11)] {
+        let md = Mem::default();
+        let mut c = Case::new(0x11, 0x61, &[10]);
+        c.verdict = PermitVerdict::for_test(CommitId::from_bytes([commit; 16]).unwrap(), len);
+        let e = run(&md, &ctx, &c).unwrap_err();
+        assert_eq!(e.code(), err::ERR_INTERNAL);
+        assert_eq!(counts(&md), (0, 0, 0, 0));
+    }
+}
+
+/// D10 DENY (plan §14 M-5): the deadline passes while waiting for a retry: `ERR_DEADLINE_EXCEEDED` with no effect, no
+/// further begin and no marker.
+#[test]
+fn deny_deadline_before_retry() {
+    let ctx = context();
+    let md = Mem::default();
+    md.0.lock().unwrap().conflict_on.insert(1);
+    let p = TestPacer::jumping(Duration::from_secs(10));
+    let e = run_paced(&md, &ctx, &Case::new(0x11, 0x61, &[10]), &p).unwrap_err();
+    assert_eq!(e.code(), err::ERR_DEADLINE_EXCEEDED);
+    assert_eq!(e.effect(), Effect::None);
+    assert_eq!(counts(&md), (1, 1, 0, 0));
+}
+
+/// DENY: a PUT naming another bucket than the context's is refused before any transaction, as an absent object.
+#[test]
+fn deny_foreign_bucket_publishes_nothing() {
+    let ctx = context();
+    let md = Mem::default();
+    let mut c = Case::new(0x11, 0x61, &[10]);
+    c.put.bucket = BucketId::from_bytes([4; 16]).unwrap();
+    let e = run(&md, &ctx, &c).unwrap_err();
+    assert_eq!(e.code(), err::ERR_CONCEALED_NOT_FOUND);
+    assert_eq!(counts(&md), (0, 0, 0, 0));
+}

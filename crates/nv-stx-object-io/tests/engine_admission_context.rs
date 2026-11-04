@@ -23,7 +23,8 @@ use nv_stx_types::generation::{
 };
 use nv_stx_types::id::{
     AdmissionId, BucketEncryptionProfileId, BucketId, ClusterId, CredentialId, EndpointId,
-    NamespaceId, NamespaceProfileId, NodeId, PrincipalId, RequestId, SecurityDomainId, TenantId,
+    InternalGenerationId, NamespaceId, NamespaceProfileId, NodeId, PrincipalId, RequestId,
+    SecurityDomainId, TenantId,
 };
 use nv_stx_types::name::ObjectKey;
 use nv_stx_types::principal::{
@@ -134,6 +135,7 @@ fn put(b: u8) -> PutRequest {
         key: ObjectKey::from_wire_bytes(b"a/b").unwrap(),
         len: 10 << 20,
         conditional: PutCondition::None,
+        generation: InternalGenerationId::from_bytes([0x11; 16]).unwrap(),
     }
 }
 
