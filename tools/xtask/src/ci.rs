@@ -40,8 +40,15 @@ fn cargo(root: &Path, args: &[&str], jobs: &Option<String>) -> Command {
 /// enable on one another. Unchanged by SEAM-01 0.26, which adds the feature-package step beside it.
 pub(crate) const DEFAULT_TEST_ARGS: &[&str] = &["test", "--workspace", "--locked"];
 
-/// CT-WS-60 R4: the `[artifacts]` packages that may link a provider (SEAM-01 §3.6), each built with none.
-pub(crate) const ZERO_PROVIDER_SERVICES: &[&str] = &["nv-stx-lb", "nv-stx-storage", "nv-stx-kms"];
+/// CT-WS-60 R4: the `[artifacts]` packages that may link a provider (SEAM-01 §3.6), each built with none: the data
+/// services and (0.50) nv-stx-verifier, whose attestation providers are optional edges (SEAM-16 §3.19.6 item 5: the
+/// zero-provider verifier builds and refuses every hardware format).
+pub(crate) const ZERO_PROVIDER_SERVICES: &[&str] = &[
+    "nv-stx-lb",
+    "nv-stx-storage",
+    "nv-stx-kms",
+    "nv-stx-verifier",
+];
 
 /// The zero-provider build of one data service: no default features, every target, the locked lockfile.
 pub(crate) fn zero_provider_args(pkg: &str) -> Vec<String> {
@@ -139,16 +146,18 @@ pub fn run(root: &Path, o: &Opts) -> Result<bool> {
     );
     step("test", run_status(&mut cargo(root, DEFAULT_TEST_ARGS, j))?);
     // CT-WS-47 (0.26): the tests of feature-gated code run too. The workspace test above unifies only the
-    // features some member enables, so a test behind a feature nobody enables (`nv-stx-identity`'s `verify-tpm`) never
-    // ran in ci; the same package list as the lint, from the same function, so the two cannot drift.
+    // features some member enables, so a test behind a feature nobody enables in a default build (`nv-stx-attest-tpm`'s
+    // `verify`, which only the verifier's `generic` set enables; until SEAM-13 0.25 `nv-stx-identity`'s `verify-tpm`)
+    // never ran in ci; the same package list as the lint, from the same function, so the two cannot drift.
     let test_args = feature_step_args(FeatureStep::Test, &feature_pkgs);
     let test_args: Vec<&str> = test_args.iter().map(String::as_str).collect();
     step(
         "test (feature packages, all features)",
         feature_pkgs.is_empty() || run_status(&mut cargo(root, &test_args, j))?,
     );
-    // CT-WS-60 R4 (SEAM-01 0.44): every data service builds with no provider, one invocation each so no other
-    // package's features unify in; the core-only artifacts link none at all (INV-WS-09)
+    // CT-WS-60 R4 (SEAM-01 0.44; the verifier since 0.50): every data service and the verifier build with no
+    // provider, one invocation each so no other package's features unify in; the core-only artifacts link none at all
+    // (INV-WS-09)
     let mut zero = true;
     for pkg in ZERO_PROVIDER_SERVICES {
         let args = zero_provider_args(pkg);

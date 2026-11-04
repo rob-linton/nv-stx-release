@@ -1,9 +1,12 @@
-//! SEAM-13 CT-ID-62 (0.18): the challenge wire form (§3.8), both halves.
+//! SEAM-13 CT-ID-62 (0.18; wire v2 since 0.25): the challenge wire form (§3.8), both halves.
 //!
-//! Oracle: `tests/vectors/challenge-v1.txt`, written by the independent reference `tools/fixture-ref/challenge_ref.py`
-//! (its own deterministic-CBOR encoder, the Part 2 `TPMS_PCR_SELECTION` layout; `--check` reproduces it byte for
-//! byte). Each valid case decodes to the reference fields and our encoder reproduces the reference bytes exactly; each
-//! invalid case is refused with its own error. A challenge issued by `MemChallengeStore` round-trips unchanged.
+//! Oracle: `tests/vectors/challenge-v2.txt`, written by the independent reference `tools/fixture-ref/challenge_ref.py`
+//! (its own deterministic-CBOR encoder; selectors are opaque bytes to it and to the core; `--check` reproduces it byte
+//! for byte). Each valid case decodes to the reference fields and our encoder reproduces the reference bytes exactly;
+//! each invalid case is refused with its own error. The historic `tests/vectors/challenge-v1.txt` (0.18, reproduced
+//! by the same reference) is read as negative cases: a v1 map is refused. A challenge issued by `MemChallengeStore`
+//! round-trips unchanged. The code-4 provider's own selector bytes are checked against these vectors in
+//! `providers/attest-tpm` (CT-ID-61, provider half).
 #![allow(
     clippy::unwrap_used,
     clippy::expect_used,
@@ -16,12 +19,12 @@ use nv_stx_identity::evidence::wire::{
 };
 use nv_stx_identity::evidence::{
     ChallengePurpose, ChallengeRequest, ChallengeStore, ChallengeTtl, DeploymentProfile,
-    EvidenceFormat, EvidenceRequest, IdentityTypes, MemChallengeStore, PcrSelection,
-    TPM_ALG_SHA256,
+    EvidenceFormat, EvidenceRequest, IdentityTypes, MAX_SELECTOR_LEN, MemChallengeStore,
+    ProviderRegistry, Selector,
 };
-use nv_stx_identity::policy::{Measurement, ReferenceSet};
 
-const VECTORS: &str = include_str!("vectors/challenge-v1.txt");
+const VECTORS_V2: &str = include_str!("vectors/challenge-v2.txt");
+const VECTORS_V1: &str = include_str!("vectors/challenge-v1.txt");
 
 fn unhex(s: &str) -> Vec<u8> {
     assert!(s.len().is_multiple_of(2));
@@ -31,15 +34,19 @@ fn unhex(s: &str) -> Vec<u8> {
         .collect()
 }
 
+fn hex(b: &[u8]) -> String {
+    b.iter().map(|x| format!("{x:02x}")).collect()
+}
+
 struct Case {
     name: String,
     bytes: Vec<u8>,
     expect: String,
 }
 
-fn cases() -> Vec<Case> {
+fn cases(text: &str) -> Vec<Case> {
     let mut out: Vec<Case> = Vec::new();
-    for line in VECTORS.lines() {
+    for line in text.lines() {
         if line.is_empty() || line.starts_with('#') {
             continue;
         }
@@ -70,22 +77,32 @@ fn field<'a>(expect: &'a str, key: &str) -> &'a str {
         .unwrap()
 }
 
+fn format(code: u64) -> EvidenceFormat {
+    EvidenceFormat::from_code(code).unwrap()
+}
+
 #[test]
 fn ct_id_62_vectors_cover_both_halves() {
-    let c = cases();
-    assert_eq!(c.len(), 20);
-    assert_eq!(c.iter().filter(|c| c.expect.starts_with("ok")).count(), 4);
+    let c = cases(VECTORS_V2);
+    assert_eq!(c.len(), 29);
+    assert_eq!(c.iter().filter(|c| c.expect.starts_with("ok")).count(), 6);
     assert_eq!(
         c.iter().filter(|c| c.expect.starts_with("err=")).count(),
-        16
+        23
     );
+    // the historic v1 file is unchanged: 20 cases
+    assert_eq!(cases(VECTORS_V1).len(), 20);
 }
 
 /// PRESERVE: each reference challenge decodes to the reference fields, and our encoder reproduces its bytes exactly.
+/// The pair of the 0/257 DENY: selectors of 1 and 256 bytes decode, and the 256-byte case is within 512 bytes.
 #[test]
 fn ct_id_62_reference_challenges_decode_and_reencode() {
     let mut checked = 0;
-    for c in cases().iter().filter(|c| c.expect.starts_with("ok")) {
+    for c in cases(VECTORS_V2)
+        .iter()
+        .filter(|c| c.expect.starts_with("ok"))
+    {
         let w =
             decode_challenge(&c.bytes).unwrap_or_else(|e| panic!("[{}] refused: {e:?}", c.name));
         assert_eq!(
@@ -100,34 +117,43 @@ fn ct_id_62_reference_challenges_decode_and_reencode() {
             "[{}]",
             c.name
         );
-        let request = match w.request {
+        let request = match &w.request {
             EvidenceRequest::None => "none".to_owned(),
-            EvidenceRequest::Tpm2Quote { pcrs } => format!(
-                "tpm:{}",
-                pcrs.indices()
-                    .iter()
-                    .map(u8::to_string)
-                    .collect::<Vec<_>>()
-                    .join(",")
-            ),
+            EvidenceRequest::Provider { provider, selector } => {
+                format!("provider:{provider}:{}", hex(selector.as_bytes()))
+            }
             _ => "other".to_owned(),
         };
         assert_eq!(request, field(&c.expect, "request"), "[{}]", c.name);
         assert_eq!(w.nonce.len(), 32);
+        assert!(c.bytes.len() <= MAX_CHALLENGE_LEN, "[{}]", c.name);
         assert_eq!(encode_challenge(&w).unwrap(), c.bytes, "[{}] bytes", c.name);
         checked += 1;
     }
-    assert_eq!(checked, 4);
+    assert_eq!(checked, 6);
+    let lens: Vec<usize> = cases(VECTORS_V2)
+        .iter()
+        .filter(|c| c.name.starts_with("v-selector-"))
+        .map(|c| match decode_challenge(&c.bytes).unwrap().request {
+            EvidenceRequest::Provider { selector, .. } => selector.as_bytes().len(),
+            _ => 0,
+        })
+        .collect();
+    assert_eq!(lens, [1, MAX_SELECTOR_LEN]);
 }
 
-/// DENY: each reference negative is refused with its own error (version 2, an unknown key, purpose 0 and 8, format
-/// 5, a TPM challenge without a selection, a selection on a BF3 challenge, a SHA-1 bank, `sizeofSelect` 4, an empty
-/// selection, a 31-byte nonce, an all-zero `challenge_id`, `node_id` or `verifier` (SEAM-02 INV-DM-24),
-/// `expires <= issued`, a critical extension).
+/// DENY: each reference negative is refused with its own error (version 1 and 3, an unknown key, purpose 0 and 8,
+/// format 0 and 5, format 4 without key 7, key 7 on format 1 and on `DevelopmentNone`, a provider other than the
+/// format, a selector of 0 and 257 bytes, a key 7 that is not a two-item array, a 31-byte nonce, an all-zero
+/// `challenge_id`, `node_id` or `verifier` (SEAM-02 INV-DM-24), `expires <= issued`, a critical extension, and a
+/// challenge over 512 bytes).
 #[test]
 fn ct_id_62_reference_negatives_are_refused() {
     let mut checked = 0;
-    for c in cases().iter().filter(|c| c.expect.starts_with("err=")) {
+    for c in cases(VECTORS_V2)
+        .iter()
+        .filter(|c| c.expect.starts_with("err="))
+    {
         let want = c.expect.strip_prefix("err=").unwrap();
         let e = decode_challenge(&c.bytes)
             .err()
@@ -140,7 +166,31 @@ fn ct_id_62_reference_negatives_are_refused() {
         );
         checked += 1;
     }
-    assert_eq!(checked, 16);
+    assert_eq!(checked, 23);
+}
+
+/// DENY (0.25, INV-ID-59): every case of the historic v1 file is refused, and each valid v1 challenge is refused as
+/// `UnsupportedVersion`, so a v1 map is never read as v2.
+#[test]
+fn ct_id_62_v1_challenges_are_refused() {
+    let v1 = cases(VECTORS_V1);
+    for c in &v1 {
+        assert!(
+            decode_challenge(&c.bytes).is_err(),
+            "[v1 {}] accepted",
+            c.name
+        );
+    }
+    let ok: Vec<&Case> = v1.iter().filter(|c| c.expect.starts_with("ok")).collect();
+    assert_eq!(ok.len(), 4);
+    for c in ok {
+        assert_eq!(
+            decode_challenge(&c.bytes),
+            Err(WireError::UnsupportedVersion),
+            "[v1 {}]",
+            c.name
+        );
+    }
 }
 
 /// DENY: more than 512 bytes is refused before decoding; every truncation of a valid challenge is refused.
@@ -150,7 +200,7 @@ fn ct_id_62_oversize_and_truncations_are_refused() {
         decode_challenge(&vec![0u8; MAX_CHALLENGE_LEN + 1]),
         Err(WireError::TooLarge)
     );
-    let valid = &cases()[0].bytes;
+    let valid = &cases(VECTORS_V2)[0].bytes;
     assert!(decode_challenge(valid).is_ok());
     for n in 0..valid.len() {
         assert!(
@@ -176,19 +226,17 @@ fn ct_id_62_codes_round_trip() {
     }
     assert_eq!(ChallengePurpose::from_code(0), None);
     assert_eq!(ChallengePurpose::from_code(8), None);
-    for f in [
-        EvidenceFormat::Bf3SpdmRedfishV1,
-        EvidenceFormat::Bf4Pending,
-        EvidenceFormat::DevelopmentNone,
-        EvidenceFormat::Tpm20QuoteV1,
-    ] {
+    for code in 1..=4u64 {
+        let f = format(code);
+        assert_eq!(f.code(), code);
         assert_eq!(EvidenceFormat::from_code(f.code()), Some(f));
     }
+    assert_eq!(
+        EvidenceFormat::from_code(3),
+        Some(EvidenceFormat::DevelopmentNone)
+    );
     assert_eq!(EvidenceFormat::from_code(0), None);
     assert_eq!(EvidenceFormat::from_code(5), None);
-    // `from_tpms` is the inverse of `marshal`
-    let s = PcrSelection::from_indices(&[0, 7, 8, 23]).unwrap();
-    assert_eq!(PcrSelection::from_tpms(&s.marshal()), Ok(s));
 }
 
 struct G;
@@ -218,22 +266,15 @@ fn b16(n: u64) -> [u8; 16] {
     out
 }
 
-/// PRESERVE: a challenge the store issues for a TPM node, its request built from the approved reference set,
-/// round-trips through the wire unchanged (the verifier encodes, the agent decodes the same request).
+/// PRESERVE: a challenge the store issues for a selector-taking format, its request built through the checked
+/// constructor, round-trips through the wire unchanged (the verifier encodes, the agent decodes the same request).
 #[test]
 fn ct_id_62_an_issued_challenge_round_trips() {
-    let refs = ReferenceSet::new(
-        [0u32, 4, 7]
-            .iter()
-            .map(|i| Measurement {
-                index: *i,
-                alg: TPM_ALG_SHA256,
-                digest: vec![1; 32],
-            })
-            .collect(),
-        0,
-    )
-    .unwrap();
+    let mut providers = ProviderRegistry::new();
+    providers
+        .register(4, DeploymentProfile::GenericHost)
+        .unwrap();
+    let request = EvidenceRequest::for_format(format(4), Some(vec![0xA5, 0x5A, 0x01])).unwrap();
     let mut store = MemChallengeStore::<G>::new(4, ChallengeTtl::default());
     let ch = store
         .issue(
@@ -241,13 +282,12 @@ fn ct_id_62_an_issued_challenge_round_trips() {
                 id: 77,
                 node: 9,
                 purpose: ChallengePurpose::Boot,
-                format: EvidenceFormat::Tpm20QuoteV1,
-                request: EvidenceRequest::Tpm2Quote {
-                    pcrs: PcrSelection::from_reference_set(&refs).unwrap(),
-                },
+                format: format(4),
+                request,
                 verifier: 3,
                 policy_generation: 5,
             },
+            &providers,
             1_000_000,
         )
         .unwrap();
@@ -257,7 +297,7 @@ fn ct_id_62_an_issued_challenge_round_trips() {
         node_id: b16(u64::from(ch.node)),
         purpose: ch.purpose,
         format: ch.format,
-        request: ch.request,
+        request: ch.request.clone(),
         issued_at_ms: ch.issued_at_ms,
         expires_at_ms: ch.expires_at_ms,
         verifier: b16(u64::from(ch.verifier)),
@@ -276,14 +316,26 @@ fn ct_id_62_an_issued_challenge_round_trips() {
                 .to_owned()
         )
     );
-    let EvidenceRequest::Tpm2Quote { pcrs } = back.request else {
-        panic!("the TPM request was lost");
+    let EvidenceRequest::Provider { provider, selector } = &back.request else {
+        panic!("the provider request was lost");
     };
-    assert_eq!(pcrs.indices(), [0, 4, 7]);
+    assert_eq!(
+        (*provider, selector.as_bytes()),
+        (4, &[0xA5, 0x5A, 0x01][..])
+    );
     // DENY at the encoder too: the verifier can never send a challenge the agent refuses
     let mut unfit = w.clone();
     unfit.request = EvidenceRequest::None;
     assert_eq!(encode_challenge(&unfit), Err(WireError::RequestMismatch));
+    let mut other_provider = w.clone();
+    other_provider.request = EvidenceRequest::Provider {
+        provider: 1,
+        selector: Selector::new(vec![1]).unwrap(),
+    };
+    assert_eq!(
+        encode_challenge(&other_provider),
+        Err(WireError::ProviderMismatch)
+    );
     let mut backwards = w.clone();
     backwards.expires_at_ms = backwards.issued_at_ms;
     assert_eq!(encode_challenge(&backwards), Err(WireError::BadValidity));

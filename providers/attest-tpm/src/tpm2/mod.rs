@@ -1,11 +1,13 @@
-//! `Tpm20QuoteV1` evidence (SEAM-13 §3.27.1 item 1, 0.13; feature `verify-tpm`): the verifier-side parser of a TPM 2.0
-//! (or AWS NitroTPM) `TPM2_Quote` carried in the v1 `vendor_evidence` container.
+//! `Tpm20QuoteV1` evidence (SEAM-13 §3.27.1 item 1, 0.13; format code 4): the verifier-side parser of a TPM 2.0
+//! (or AWS NitroTPM) `TPM2_Quote` carried in the v1 `vendor_evidence` container. Moved verbatim from
+//! `nv-stx-identity::tpm2` (feature `verify-tpm`) to this provider in SEAM-13 0.25 (SEAM-16 INV-EXT-82); only the
+//! imports, `format()` and the decode-only `selector_task` changed.
 //!
-//! The parser only locates fields; [`crate::attest::verify_evidence`] runs the §3.8 checks over what it returns
-//! (nonce, AK signature, PCR selection, reference values, firmware floor). It runs only inside the verifier worker
-//! (INV-ID-32), after the pipeline's 256 KiB bound, with a checked cursor: every length is validated before use and no
-//! allocation is sized from an unchecked field. Anything the v1 rules do not name is [`ParseError::Malformed`]; the
-//! parser never answers `NotQualified`, because qualification is the admission table's job: no `HardwareClass` row
+//! The parser only locates fields; `nv_stx_identity::attest::verify_evidence` runs the §3.8 checks over what it
+//! returns (nonce, AK signature, PCR selection, reference values, firmware floor). It runs only inside the verifier
+//! worker (INV-ID-32), after the pipeline's 256 KiB bound, with a checked cursor: every length is validated before use
+//! and no allocation is sized from an unchecked field. Anything the v1 rules do not name is [`ParseError::Malformed`];
+//! the parser never answers `NotQualified`, because qualification is the admission table's job: no `HardwareClass` row
 //! admits this format until its qualification row exists (§3.27.1).
 //!
 //! Container v1 (all integers big-endian, as the TPM marshals them, TPM 2.0 Library Specification Part 2):
@@ -14,17 +16,19 @@
 
 use aws_lc_rs::digest::{SHA256, digest};
 
-use crate::attest::{
+use nv_stx_identity::attest::{
     EvidenceParser, ParseError, ParsedEvidence, SigAlg, SignerKey, TaskCorrelation,
 };
-use crate::evidence::{EvidenceFormat, pcr_target};
-use crate::policy::Measurement;
+use nv_stx_identity::evidence::EvidenceFormat;
+use nv_stx_identity::policy::Measurement;
 
-/// `TPM_ALG_SHA256`, also the measurement algorithm code of a PCR [`Measurement`]; defined beside the challenge's
-/// `PcrSelection` (SEAM-13 0.16), which is not feature-gated.
-pub use crate::evidence::TPM_ALG_SHA256;
-/// The check-6 task identifier of a TPM quote (SEAM-13 §3.27.1 0.13); defined beside the challenge (0.16).
-pub use crate::evidence::TPM2_QUOTE_TASK_ID as QUOTE_TASK_ID;
+use crate::selection::{PcrSelection, pcr_target};
+
+/// `TPM_ALG_SHA256`, also the measurement algorithm code of a PCR [`Measurement`]; defined beside the challenge
+/// selector's `PcrSelection` (SEAM-13 0.16).
+pub use crate::selection::TPM_ALG_SHA256;
+/// The check-6 task identifier of a TPM quote (SEAM-13 §3.27.1 0.13); defined beside the selector (0.16).
+pub use crate::selection::TPM2_QUOTE_TASK_ID as QUOTE_TASK_ID;
 
 /// `TPM_GENERATED_VALUE`: every TPM-produced attestation structure starts with it.
 pub const TPM_GENERATED_VALUE: u32 = 0xFF54_4347;
@@ -48,7 +52,7 @@ pub struct Tpm20QuoteV1Parser;
 
 impl EvidenceParser for Tpm20QuoteV1Parser {
     fn format(&self) -> EvidenceFormat {
-        EvidenceFormat::Tpm20QuoteV1
+        crate::FORMAT
     }
 
     fn parse(&self, vendor_evidence: &[u8]) -> Result<ParsedEvidence, ParseError> {
@@ -107,11 +111,20 @@ impl EvidenceParser for Tpm20QuoteV1Parser {
             sec1_point: ak.sec1_point().to_vec(),
         })
     }
+
+    /// Decode the challenge's selector, the `TPMS_PCR_SELECTION` this provider built (SEAM-13 §3.8 row 6, 0.25):
+    /// task `tpm2-quote`, target `sha256:<ascending indices>`. Decode only: the core pipeline compares it with the
+    /// quote's own selection. A selector that is not a v1 selection (another bank, `sizeofSelect` ≠ 3, empty, not 6
+    /// bytes) is refused, which row 6 reports as `ID_EVIDENCE_TASK_MISMATCH`.
+    fn selector_task(&self, selector: &[u8]) -> Result<TaskCorrelation, ParseError> {
+        let selection = PcrSelection::from_tpms(selector).map_err(|_| ParseError::Malformed)?;
+        Ok(requested_task(&selection.indices()))
+    }
 }
 
 /// The check-6 correlation for a quote over `selected` SHA-256 PCRs (ascending indices): `tpm2-quote` and
 /// `sha256:<comma-separated indices>`. The parser reports the selection the quote actually covers with it; since 0.16
-/// check 6 builds the requested side from the challenge's `PcrSelection` with the same formatting, so a different
+/// check 6 builds the requested side from the challenge's selection with the same formatting, so a different
 /// selection fails check 6.
 pub fn requested_task(selected: &[u8]) -> TaskCorrelation {
     TaskCorrelation {

@@ -6254,11 +6254,34 @@ mod tests {
         ]);
         let f = check_forbidden(&fine, &l);
         assert!(!f.has("INV-WS-60"), "{f:?}");
-        // DENY (the data services' row): lb, storage and kms naming a vendor family or an L2n adapter themselves.
+        // DENY (0.50): the attestation providers are linked only by nv-stx-verifier (SEAM-16 §3.19.6), so the core
+        // (here a contract crate and the agent) never reaches one, transitively.
+        for (from, to) in [
+            ("nv-stx-identity", "nv-stx-attest-tpm"),
+            ("nv-stx-agent", "nv-stx-attest-bf3"),
+        ] {
+            let w = ws(vec![test_pkg(from, meta(None), &[to])]);
+            assert!(
+                check_forbidden(&w, &l)
+                    .has(&format!("INV-WS-60: {from} must never depend on {to}")),
+                "{from} -> {to}"
+            );
+        }
+        // PRESERVE (0.50): the verifier, the one linker, keeps its provider edges under R1.
+        let verifier = ws(vec![test_pkg(
+            "nv-stx-verifier",
+            meta(None),
+            &["nv-stx-attest-tpm", "nv-stx-attest-bf3"],
+        )]);
+        let f = check_forbidden(&verifier, &l);
+        assert!(!f.has("INV-WS-60"), "{f:?}");
+        // DENY (the data services' row): lb, storage and kms naming a vendor family, an L2n adapter or (0.50) an
+        // attestation provider themselves.
         for (from, to) in [
             ("nv-stx-storage", "ibverbs"),
             ("nv-stx-kms", "tss-esapi"),
             ("nv-stx-lb", "nv-stx-nvidia"),
+            ("nv-stx-lb", "nv-stx-attest-bf3"),
         ] {
             let w = ws(vec![test_pkg(from, meta(None), &[to])]);
             assert!(

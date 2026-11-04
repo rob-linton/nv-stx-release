@@ -1,5 +1,6 @@
-//! BF3 SPDM evidence via BMC Redfish `ComponentIntegrity` (SEAM-13 §3.2 `src/bf3/`, feature
-//! `verify-bf3`; §3.8 format `Bf3SpdmRedfishV1`).
+//! BF3 SPDM evidence via BMC Redfish `ComponentIntegrity` (SEAM-13 §3.8 format code 1, `Bf3SpdmRedfishV1`). Moved
+//! verbatim from `nv-stx-identity::bf3` (feature `verify-bf3`) to this provider in SEAM-13 0.25 (SEAM-16
+//! INV-EXT-82); only the imports and `format()` changed.
 //!
 //! **Not qualified.** The response format, resource paths, task model, measurement layout and
 //! security-version field are discovered on the dev card's BMC (firmware 32.50.1002, operator
@@ -7,11 +8,11 @@
 //! fixtures (task 3, `schemas/records/id/fixtures/bf3/`). Until then nothing about the byte format is
 //! assumed here (SEAM-13 skill: "never invent NVIDIA SPDM, BMC Redfish facts"), and the parser
 //! refuses every input with [`ParseError::NotQualified`], which the pipeline reports as
-//! `ID_UNSUPPORTED_EVIDENCE_FORMAT` at check 1. The collector half (feature `collect-bf3`, in
-//! nv-stx-agent) waits for the BMC probe result (task 1, OD-ID-05 / OD-NET-19).
+//! `ID_UNSUPPORTED_EVIDENCE_FORMAT` at check 1. The collector half (this provider's collector process,
+//! SEAM-16 §3.19.6) waits for the BMC probe result (task 1, OD-ID-05 / OD-NET-19).
 
-use crate::attest::{EvidenceParser, ParseError, ParsedEvidence};
-use crate::evidence::EvidenceFormat;
+use nv_stx_identity::attest::{EvidenceParser, ParseError, ParsedEvidence};
+use nv_stx_identity::evidence::EvidenceFormat;
 
 /// Parser for `Bf3SpdmRedfishV1` evidence. Not qualified yet: refuses every input.
 #[derive(Debug, Clone, Copy, Default)]
@@ -19,7 +20,7 @@ pub struct Bf3SpdmRedfishV1Parser;
 
 impl EvidenceParser for Bf3SpdmRedfishV1Parser {
     fn format(&self) -> EvidenceFormat {
-        EvidenceFormat::Bf3SpdmRedfishV1
+        crate::FORMAT
     }
 
     fn parse(&self, _vendor_evidence: &[u8]) -> Result<ParsedEvidence, ParseError> {
@@ -38,7 +39,8 @@ mod tests {
     #[test]
     fn bf3_parser_not_qualified() {
         let p = Bf3SpdmRedfishV1Parser;
-        assert_eq!(p.format(), EvidenceFormat::Bf3SpdmRedfishV1);
+        assert_eq!(p.format(), crate::FORMAT);
+        assert_eq!(p.format().code(), 1);
         for input in [&b""[..], &[0u8; 64][..], &[0xFFu8; 4096][..]] {
             assert!(matches!(p.parse(input), Err(ParseError::NotQualified)));
         }
