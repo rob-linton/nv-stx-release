@@ -3993,10 +3993,11 @@ pub fn dev_only_constructor_violations(
 }
 
 /// SEAM-01 0.62 (plan §8.2): every `::ctor` or `.ctor` of `code` (already [`scan_code`] text) in product code, for each
-/// distinctive constructor name of [`DEV_ONLY_CONSTRUCTORS`] (every one but `new`), whatever the receiver, in a package
-/// that owns no row with that name. Product code is any file that is not a dev target, not a test-only file and not
-/// inside a `#[cfg(test)]` span; there no package may call a dev-only constructor, so no receiver needs reading. In
-/// test code the type-named routes of [`dev_only_constructor_violations`] still apply.
+/// distinctive constructor name of [`DEV_ONLY_CONSTRUCTORS`] (every one but `new`), whatever the receiver. Product code
+/// is any file that is not a dev target, not a test-only file and not inside a `#[cfg(test)]` span. The one receiver
+/// read is a row owner's own (0.62 §8.3): a plain path ending in one of its row types, or `Self` in the body of an
+/// `impl` for exactly one; every other receiver is refused. In test code the type-named routes of
+/// [`dev_only_constructor_violations`] still apply.
 fn dev_only_name_sites(
     pkg: &str,
     rel: &str,
@@ -4015,6 +4016,7 @@ fn dev_only_name_sites(
         .collect();
     let mut out = Vec::new();
     let b = code.as_bytes();
+    let impl_kw = Regex::new(r"\bimpl\b").ok();
     for ctor in names {
         // SEAM-01 INV-WS-40: (0.62, re-verify of 251c0683) an owner is exempt for its own types only: a site whose
         // receiver is one of them (`Own::ctor`, read as a whole identifier) or `Self` passes; any other receiver, a
@@ -4031,11 +4033,64 @@ fn dev_only_name_sites(
             out.push(format!("{pkg} has a `{ctor}` route the scan cannot read"));
             continue;
         };
-        // the receiver right before `::ctor` is a whole identifier (no non-ASCII byte glued in front) naming an own type
+        // SEAM-01 INV-WS-40: (0.62, /check-security LOW-1 on 6002f7fc) `Self` is an own type only in the body of an
+        // `impl` whose implementing type is exactly one, with no other `impl` between that body and the site
+        // (`impl Mk for Id<MetadataScope> { … Self::for_test … }` is refused)
+        let own_names = own
+            .iter()
+            .filter(|t| **t != "Self")
+            .copied()
+            .collect::<Vec<_>>()
+            .join("|");
+        let own_impls: Vec<(usize, usize)> = if owns {
+            Regex::new(&format!(
+                r"\bimpl\b(?:\s*<[^{{;]*?>)?(?:[^{{;]*\bfor\b)?\s*(?:(?:::\s*)?(?:{IDENT})\s*::\s*)*(?:{own_names})\s*\{{"
+            ))
+            .map(|re| {
+                re.find_iter(code)
+                    .map(|m| brace_span(b, m.end() - 1))
+                    .collect()
+            })
+            .unwrap_or_default()
+        } else {
+            Vec::new()
+        };
+        let in_own_impl = |at: usize| {
+            own_impls.iter().any(|&(o, e)| {
+                o < at
+                    && at <= e
+                    && impl_kw
+                        .as_ref()
+                        .is_some_and(|k| !k.is_match(code.get(o..at).unwrap_or("impl")))
+            })
+        };
+        // the receiver right before `::ctor` is a whole identifier (no non-ASCII byte glued in front) naming an own type,
+        // reached by a plain path: the path does not start after a `>` closing generic arguments or a qualified path, a
+        // `$` or a non-ASCII byte (`<W<MetadataScope> as Pick>::LbAdapterFixture::for_test` is refused; `=>` and `->`
+        // are no closer)
+        let plain_path_start = |mut s: usize| {
+            loop {
+                let e = skip_ws_back(b, s);
+                if e >= 2 && &b[e - 2..e] == b"::" {
+                    match ident_before(code, e - 2) {
+                        Some((_, s2)) if s2 == 0 || b[s2 - 1].is_ascii() => s = s2,
+                        Some(_) => return false,
+                        None => s = e - 2,
+                    }
+                } else {
+                    let p = e;
+                    return p == 0
+                        || (b[p - 1].is_ascii()
+                            && b[p - 1] != b'$'
+                            && (b[p - 1] != b'>' || (p >= 2 && matches!(b[p - 2], b'=' | b'-'))));
+                }
+            }
+        };
         let own_receiver = |at: usize| {
             owns && code.get(at..).is_some_and(|r| r.starts_with("::"))
-                && ident_before(code, at)
-                    .is_some_and(|(id, s)| own.contains(&id) && (s == 0 || b[s - 1].is_ascii()))
+                && ident_before(code, at).is_some_and(|(id, s)| {
+                    own.contains(&id) && plain_path_start(s) && (id != "Self" || in_own_impl(at))
+                })
         };
         if re.find_iter(code).any(|m| {
             !spans.iter().any(|&(s, e)| s <= m.start() && m.start() <= e)
@@ -4061,8 +4116,8 @@ fn sealed_ctor_sites(code: &str, ty: &str, ctor: &str) -> Vec<(usize, &'static s
     // SEAM-01 INV-WS-40: (0.62, plan §8.2, /check-your-plan HIGH-1 on 543cdfe1) a turbofish on the type
     // (`Ty::<>::ctor`), and a qualified path with parentheses or a leading `::` (`<(path::Ty)>::ctor`,
     // `<::path::Ty>::ctor`); generic arguments on the type, two levels deep (`<Ty<>>::ctor`, `<Ty<A<B>>>::ctor`; the
-    // re-verify of 251c0683)
-    let generics = r"(?:<[^<>]*(?:<[^<>]*>[^<>]*)*>\s*)?";
+    // re-verify of 251c0683), also after a `::` (`<Ty::<>>::ctor`, `<Ty::<> as Tr>::ctor`; the re-verify of 6002f7fc)
+    let generics = r"(?:(?:::\s*)?<[^<>]*(?:<[^<>]*>[^<>]*)*>\s*)?";
     let forms = [
         (
             "a path",
@@ -8938,11 +8993,61 @@ mod tests {
             "use nv_stx_types::context::RequestContext::{{}, self as R};",
             "RequestContext"
         ));
-        // PRESERVE: the owner's own type and `Self`, plain or path-qualified, in its product code
+        // DENY (gates on 6002f7fc): the issuer-marker half of `{…, self as X}` (/check-gaps task 14); an own type's name
+        // reached through a qualified path or after a non-ASCII byte, and `Self` in an impl for another type
+        // (/check-security LOW-1); `Ty::<>` inside a qualified path (/check-your-plan MED-1); generic arguments on a
+        // dev-only type in a non-grantee's test code, where only the typed patterns run (/check-gaps task 13)
+        assert!(renames_by_use_or_type(
+            "use nv_stx_kernel::ids::Lb::{{}, self as M};",
+            "Lb"
+        ));
+        for src in [
+            "pub trait Pick { type LbAdapterFixture; }\nfn f() { let _ = <W<nv_stx_metadata::MetadataScope> as Pick>::LbAdapterFixture::for_test(p); }\n",
+            "impl Z { fn f() { let _ = <W<nv_stx_metadata::MetadataScope> as Pick>::LbAdapterFixture::for_test(p); } }\n",
+            "pub type Id<T> = T;\nimpl Mk for Id<nv_stx_metadata::MetadataScope> { fn mk(p: u8) -> Self { Self::for_test(p) } }\n",
+            "impl LbAdapterFixture { fn g() { impl Mk for Id<M> { fn mk() -> Self { Self::for_test(p) } } } }\n",
+            "fn f() { let _ = ÄLbAdapterFixture::for_test(p); }\n",
+            "fn f() { let _ = $t::LbAdapterFixture::for_test(p); }\n",
+        ] {
+            assert!(
+                cp019(src)
+                    .iter()
+                    .any(|x| x.contains("calls `for_test` in product code")),
+                "{src}: {:#?}",
+                cp019(src)
+            );
+        }
+        for src in [
+            "fn f(p: P) { let _ = <RequestContext::<>>::mint(p); }\n",
+            "fn f(p: P) { let _ = <nv_stx_types::context::RequestContext::<> as Tr>::mint(p); }\n",
+        ] {
+            assert!(
+                kernel_only_constructor_violations("nv-stx-lb", src)
+                    .iter()
+                    .any(|x| x.contains("calls RequestContext::mint")),
+                "{src}"
+            );
+        }
+        for src in [
+            "fn f() { let _ = <nv_stx_metadata::MetadataScope<>>::for_test(p); }\n",
+            "fn f() { let _ = <nv_stx_metadata::MetadataScope::<>>::for_test(p); }\n",
+        ] {
+            let e = dev_only_constructor_violations("nv-stx-lb", "tests/t.rs", src, false, &l);
+            assert!(
+                e.iter()
+                    .any(|x| x.contains("reaches MetadataScope::for_test (a qualified path)")),
+                "{src}: {e:#?}"
+            );
+        }
+        // PRESERVE: the owner's own type and `Self`, plain or path-qualified, in its product code; after `=>` or `->`;
+        // `Self` in an impl of a trait for the own type
         for src in [
             "fn f() { let _ = LbAdapterFixture::for_test(p); }\n",
             "fn f() { let _ = crate::test_doubles::LbAdapterFixture::for_test(p); }\n",
             "impl LbAdapterFixture { fn g() -> Self { Self::for_test(p) } }\n",
+            "fn f(o: Option<u8>) { match o { Some(p) => test_doubles::LbAdapterFixture::for_test(p), None => g() } }\n",
+            "fn f() -> LbAdapterFixture { ::nv_stx_cp_019_tikv_metadata::LbAdapterFixture::for_test(p) }\n",
+            "impl Clone for LbAdapterFixture { fn clone(&self) -> Self { Self::for_test(p) } }\n",
         ] {
             assert!(cp019(src).is_empty(), "{src}: {:#?}", cp019(src));
         }
