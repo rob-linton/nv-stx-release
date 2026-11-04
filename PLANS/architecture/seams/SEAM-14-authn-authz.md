@@ -527,7 +527,7 @@ values are the current contract awaiting the M0 freeze:
 
 | Rule | Contract | Tag |
 |---|---|---|
-| What is counted | A failed credential-bearing step: `AUZ_LOGIN_FAILED` from `POST /v1/auth/sessions`, and a failed factor or `AUZ_LOGIN_FAILED` from `POST /v1/auth/challenges/{challenge_id}/complete`, for the local mechanism and for provider mechanisms alike. Not counted: `AUZ_PROVIDER_UNAVAILABLE`, `AUZ_TXN_EXPIRED`, `AUZ_TXN_FENCED`, `AUZ_REPLAY`, and attempts the throttle itself rejects. Claim consumes keep their own attempt budget (SEAM-17 §3.17.1; SEAM-21 `ClaimAttemptBudget`), and S3 SigV4 failures stay under SEAM-21 pre-authentication budgets | [PROPOSED] |
+| What is counted | A failed credential-bearing step: `AUZ_LOGIN_FAILED` from `POST /v1/auth/sessions`, and a failed factor or `AUZ_LOGIN_FAILED` from `POST /v1/auth/challenges/{challenge_id}/complete`, for the local mechanism and for provider mechanisms alike. Not counted: `AUZ_PROVIDER_UNAVAILABLE`, `AUZ_TXN_EXPIRED`, `AUZ_TXN_FENCED`, `AUZ_REPLAY`, and attempts the throttle itself rejects. (0.22) The remote claim consume, `POST /v1/system/enrollment-claims/{claim_id}/consume`, whose claim secret can be guessed, keeps its own attempt budget (SEAM-17 §3.17.1 and INV-MGT-30; SEAM-21 `ClaimAttemptBudget`). The local claim routes on `agent.mgmt.local`, `POST /local/v1/node/claim` and `POST /local/v1/node/claim-info` (SEAM-17 §3.10.5), take no secret to guess, have no attempt budget and are not counted here: their caller is `node-root` by `SO_PEERCRED`, which this throttle never applies to ("Local sockets and break-glass" below). S3 SigV4 failures stay under SEAM-21 pre-authentication budgets | [PROPOSED] |
 | Account key | `(authority, realm, mechanism, normalized login identifier as submitted)`. It is computed the same way whether or not the account exists, so a throttle response is no existence oracle (INV-AUZ-41). The table holds it only as HMAC-SHA-256 under a random per-boot in-memory key, so no login name is stored | [PROPOSED] |
 | Source key | The SEAM-21 `SourceKey` of the connection (SEAM-21 §3.16, OD-ADM-16; `UnixUid` on the local sockets), passed to `nv-stx-auth` as its encoded bytes, so the crate takes no `nv-stx-admission` edge (SEAM-01 §3.3) | [PROPOSED] |
 | Per-(account, source) window | 5 counted failures are free. Each further failure sets a backoff of 2^(n − 5) s, where n is the counted failures (1 s, 2 s, 4 s, ...), capped at 900 s. The counter resets on a successful login from that pair, or after 3,600 s with no counted failure | [PROPOSED] |
@@ -746,10 +746,18 @@ the host-journal store that S4 adds.
   compare-and-set with `AUZ_DEPENDENCY_UNAVAILABLE`; that is not silent, and it cannot happen with one `Sessions`
   per store under its lock, but the shared host-journal store must retry.
 
-[PROPOSED] API secrets are returned exactly once, in the creating response. An idempotent replay of the create
-request (SEAM-17/20 idempotency) returns the same `credential_id` with `secret: null` and
-`secret_status: "already_delivered"`; the client revokes and recreates if it lost the response (OD-AUZ-24). No
-secret is stored for replay.
+[PROPOSED] API secrets are returned exactly once, in the creating response, and no secret is stored for replay
+(INV-AUZ-42; OD-AUZ-24 (a), never re-deliver). An idempotent replay (SEAM-17/20 idempotency) answers SEAM-20 §3.16's
+recorded result, which never holds the secret. (0.22) There are two renderings, one per route kind:
+- **Credential creates** (API keys, S3 credentials): the replay returns the same `credential_id` with
+  `secret: null` and `secret_status: "already_delivered"`. A client that lost the response revokes and recreates.
+- **SEAM-17 §3.10.5's claim routes** (`POST /local/v1/node/claim` and `POST /local/v1/node/claim-info`): the record
+  keeps only the status and the resource ID, the replay omits the secret-bearing field and carries the warning
+  `secret_not_replayed` (SEAM-17 §3.9), and the operator then logs in with the password (claim) or runs `claim-info`
+  again (claim-info). SEAM-17 owns that rendering.
+
+[PROPOSED] Neither replay answers `AUZ_SECRET_ALREADY_DELIVERED`: what that code answers is open (OD-AUZ-37,
+default (a)).
 
 ### 3.8 S3 credentials and the SigV4 credential binding
 
@@ -2409,7 +2417,7 @@ unavailable classes ARCH (ADMIN §3 L102; ADMIN §1.1 L42)]:
 | `AUZ_EVALUATOR_UNAVAILABLE`, `AUZ_DEPENDENCY_UNAVAILABLE` | CP-018, CP-019 or CP-023 missing/failed. Metadata quorum loss is not mapped here: it propagates `MD_QUORUM_UNAVAILABLE` (kind `quorum_unavailable`; management `code = dependency_unavailable` with `detail_code = MD_QUORUM_UNAVAILABLE`, SEAM-20 OD-ERR-18), so recovery tests can tell no quorum from an unavailable provider or dependency (COV §3 L91) | yes | `503 ServiceUnavailable` | 503 `provider_unavailable` / `dependency_unavailable` |
 | `AUZ_FEATURE_NOT_INSTALLED` | Product identity features without CP-023 | no | n/a | 501/404 `feature_not_installed` |
 | `AUZ_DESCRIPTOR_UNSUPPORTED`, `AUZ_DESCRIPTOR_REFRESH` | Unsupported descriptor form; descriptor generation catching up | no / yes | `400 InvalidArgument` / internal retry | 422 / 409 |
-| `AUZ_SECRET_ALREADY_DELIVERED` | Replay of a create that returned a secret | no | n/a | 409 |
+| `AUZ_SECRET_ALREADY_DELIVERED` | Replay of a create that returned a secret (open, OD-AUZ-37: a replay answers the recorded result without the secret, §3.7, and is never this 409 until the OD decides) | no | n/a | 409 |
 | `AUZ_BOOTSTRAP_CLOSED` | Activation claim already consumed, past its expiry (§3.19 gate S4-4), or first-administrator bootstrap closed | no | n/a | 404 `not_found` (SEAM-17 §3.10.3: a second consume reveals nothing about claim state) |
 | `AUZ_SID_IN_USE` | An identity-mapping write names a SID that this namespace maps, or once mapped, to a different subject (§3.14) | no | n/a | 409 `already_exists` |
 
@@ -2484,7 +2492,7 @@ next free ordinal").
 | Revocation during an in-flight write | G2 re-check fails at publication; staged data is abandoned and reclaimed by SEAM-05 recovery | [ARCH] (MVP §6 L498; §9 L596) |
 | Crash during a role/credential/descriptor change | The change, its guard bump, outbox invalidation and audit commit in one transaction or not at all; propagation jobs resume from their cursor; access uses on-the-fly inheritance meanwhile | [ARCH] audit/outbox before acknowledgement (ADMIN §3 L100); job model [PROPOSED] |
 | Refresh-token reuse | The whole session is revoked and audited | [PROPOSED] |
-| Lost create response for a secret-bearing credential | Replay returns the ID without the secret (`AUZ_SECRET_ALREADY_DELIVERED`); the caller revokes and recreates | [PROPOSED] (OD-AUZ-24) |
+| Lost create response for a secret-bearing credential | Replay returns the recorded result without the secret (`secret: null`, `secret_status: "already_delivered"`, §3.7); the caller revokes and recreates. Whether `AUZ_SECRET_ALREADY_DELIVERED` is ever answered is open (OD-AUZ-37, default (a): never on a replay) | [PROPOSED] (OD-AUZ-24, OD-AUZ-37) |
 | Key revocation in the KMS | Dependent capabilities in that key domain are revoked within the documented deadline; new unwraps fail closed | [ARCH] (MVP §10 L645) |
 | Host journal cannot persist an auth mutation or its audit | Reject the mutation explicitly; read-only diagnosis continues | [ARCH] (ADMIN §1.1 L36; MVP §3 L206) |
 
@@ -2785,6 +2793,7 @@ valid credential or lease [ARCH] (MVP §18 L1291; PDE §6 L133; MKT §17 L761).
 | OD-AUZ-34 | (0.18) How does the issuer tell a marker-creating DELETE (a versioned bucket, no `versionId`) from a version DELETE, given that `with_resolved` drops the selector and `BucketContext` has no versioning state (§3.15 "Issuer", residuals)? Owner SEAM-14, co-owner SEAM-02 | (a) SEAM-02 keeps the selector in `ObjectTarget::Resolved` (or adds a `marker_intent` bit), so `issue` refuses or admits a marker DELETE by rule; (b) `BucketContext` gains the bucket's versioning state; (c) the lb alone decides, with no kernel check | (a). Until it is decided, v1 refuses every unresolved `ObjectDelete` (CT-AUZ-68), the lb does not resolve a DELETE with selector `Current` on a versioning-enabled or suspended bucket, and nv-stx-storage has no DELETE path, so the marker case fails closed (XO ruling, 5 November 2026) | DEV-0, before the P5-3d-4 DELETE wiring or SEAM-05's DELETE conditions 1-3 land (with SEAM-02) |
 | OD-AUZ-35 | (0.18; owed from the #607 review) Which actions may the claim-consume session (`NodeMgmt` with `restriction = HostMaintenance`, §3.7, §3.19) perform? ADMIN §1.1 L46 grants "a restricted host-maintenance session" that may stage and start the providers enrollment needs, and names no other set | (a) self-service (`/v1/me*`), the `node.read-only` action set and the ADMIN §1.1 L46 enrollment packages (staging and starting the signed, approved bootstrap, verifier and metadata providers); everything else denied; (b) (a) plus node-local account administration; (c) the full `node.admin` set for a bounded time | (a): the narrowest set the [ARCH] text needs; production credentials, namespace grants and data keys stay unavailable (ADMIN §1.1 L46). CT-AUZ-67 tests it | DEV-0, before the WP-D0-05 S4 restricted session is wired (with SEAM-17) |
 | OD-AUZ-36 | (0.19) The scope of the `HostMaintenance` restriction (§3.19 S4-14; nv-stx7's ruling P5, 4 November 2026). The action set itself is OD-AUZ-35 | (a) the claim-consume session only; (d) every node-realm `NodeMgmt` session until production admission, not only the claim session | (a), the claim session only (not (d)). (d) is not needed for ADMIN §1.1 L46: its lasting guarantees (no production credentials, namespace grants or data keys before admission) are INV-AUZ-34, INV-AUZ-13 and INV-AUZ-47 on every session. It would also bar a node with no admission path (D24's single card) from the rest of `node.admin`. A later password login is therefore unrestricted at node scope (S4-14, CT-AUZ-69) | DEV-0, with WP-D0-05 S4c-2 |
+| OD-AUZ-37 | (0.22) What does `AUZ_SECRET_ALREADY_DELIVERED` (§6: 409, "Replay of a create that returned a secret") answer, when a replay answers SEAM-20 §3.16's recorded result ([ARCH] same result, ADMIN §3 L100) and §3.7 renders that result without the secret? The code is registered (`auz.v1.toml` ordinal 27) and raised nowhere. Owners: SEAM-14 with SEAM-20 (nv-stx decides as SEAM-20 co-owner) | (a) a replay never raises it: it answers the recorded 2xx without the secret (§3.7's two renderings), and the code is kept for a later request that asks for an already-delivered secret again, or retired with SEAM-20; (b) a replay of a secret-bearing create answers 409 with this code instead of the recorded result: this contradicts SEAM-20 §3.16's [ARCH] "same result" and so needs an operator-approved architecture change, not only a SEAM-20 exception. Neither option re-delivers a secret, so both stay inside closed OD-AUZ-24 (a) | (a): it keeps the [ARCH] replay rule, and no route raises the code today | DEV-0, before the first secret-bearing create route (API key or S3 credential) or the WP-D0-05 S4 claim-route replay ships (with SEAM-20) |
 
 ## 13 Change protocol
 
@@ -2955,6 +2964,7 @@ follow the same append-only rule.
 | The PUT generation: minted by the nv-stx-lb kernel with the PUT token, CSPRNG, ≥ 128 bits, one per token, never client-supplied; step 5 compares `PutTarget.generation`; residual risk for abandoned attempts (§3.15 "The PUT generation", INV-AUZ-64, CT-AUZ-62 (0.16 clause), CT-AUZ-66) | XO ruling X7 (a), 4 November 2026, and the XO ruling of 4 November 2026 on "exists"; MVP §6 L494; MVP §9 L613 |
 | (0.18) The lb kernel's issuer: every bound field from the kernel-minted context, the K1-K8 rules, the kind table, the caller inputs and their sources, LIST and delete-marker refusals (§3.15 "Issuer", INV-AUZ-68, CT-AUZ-68, OD-AUZ-33, OD-AUZ-34) | MVP §9 L613 (the bound scope; public aliases resolved first); MVP §4 L333; MVP §18 L1323; XO rulings of 4 and 5 November 2026 (K-CAP plan, LIST, delete markers); nv-stx's confirmation (b) of 4 November 2026 as X7/SEAM-05 owner; SEAM-03 0.25 `PolicyStateAnswer` field 9 (agreed with nv-stx5) |
 | (0.18) The owed #607 and #613 review items: PHC parameter order, the node store's damage latch after an unknown rehash write, a failed segment roll as outcome unknown, the realm-pin refusal's attribution, the S4-7 test home, the `0x8060` fold rule, the HostMaintenance action set (§3.4, §3.19, §6, §10, OD-AUZ-35) | ADMIN §1.1 L36, L46; SEAM-19 0.28 §3.20; SEAM-20 INV-ERR-13; XO ruling of 4 November 2026 (the owed items ride in this version) |
+| (0.22) The claim attempt budget is the remote consume's only; the two replay renderings of a secret-bearing route; what `AUZ_SECRET_ALREADY_DELIVERED` answers (§3.5.1, §3.7, §6, OD-AUZ-37) | ADMIN §3 L97 (secrets returned once), L100 (repeated requests recover the same result); SEAM-17 §3.9 `secret_not_replayed`, §3.10.5, §3.17.1, INV-MGT-30; SEAM-20 §3.16; nv-stx7's #649/#650 review notes of 5 November 2026 |
 
 ## Changelog
 
