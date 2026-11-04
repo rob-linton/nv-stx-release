@@ -3,10 +3,11 @@
 //!
 //! A test that runs a built example needs that example to be at least as new as every source it was built from. A
 //! build that skips examples (`--test`, `--lib`, `--examples`, which builds only the example's test harness, or
-//! `--all-targets`, which uplifted neither the executable nor its dep-info in a run of 4 November 2026) can leave a stale or missing executable, and a run against a stale one proves
-//! nothing about the current code. That was observed twice: while
-//! writing hook_overhead's test, and when a `--examples` run left an example built before a `src/resolver.rs` change,
-//! so the zero-allocation falsification read `pass`. Missing or stale is a failure, never a skip.
+//! `--all-targets`, which uplifted neither the executable nor its dep-info in a run of 4 November 2026) can leave a
+//! stale or missing executable, and a run against a stale one proves nothing about the current code. That was
+//! observed twice: while writing hook_overhead's test, and when a `--examples` run left an example built before a
+//! `src/resolver.rs` change, so the zero-allocation falsification read `pass`. Missing or stale is a failure, never a
+//! skip.
 //!
 //! "Built from" is cargo's own record: the dep-info file cargo writes beside the uplifted executable
 //! (`examples/<name>.d`). It lists every source the example and its local dependencies were compiled from. A

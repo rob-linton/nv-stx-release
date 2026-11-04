@@ -255,14 +255,41 @@ fn pid_suffixed_names_without_allocating() {
 
 /// The probes run in the clone3 child before exec, where an allocation can deadlock on a lock another thread held
 /// at the clone (a copy of one thread, with no fork handlers). This guard reads every probe's source and refuses a
-/// heap-allocating construct; a probe needs only precomputed `CString`s and stack buffers.
+/// heap-allocating construct; a probe needs only precomputed `CString`s and stack buffers. It reads the helpers the
+/// probes call in the child too (`probe_syscall`, `open_errno`, `pid_suffixed` and the `killed_probe!` body), and it
+/// fails unless it found every one of them and all nine probes, so a renamed probe or helper cannot drop out unseen.
 #[test]
 fn probes_do_not_allocate_after_clone() {
     let src = include_str!("tests.rs");
+    // each piece of code that runs in the child: from its start to the next item
+    let piece = |start: &str| -> Option<&str> {
+        let at = src.find(start)?;
+        let rest = &src[at + 1..];
+        Some(&src[at..at + 1 + rest.find("\nfn ").unwrap_or(rest.len())])
+    };
+    let helpers = [
+        "\nfn probe_syscall(",
+        "\nmacro_rules! killed_probe",
+        "\nfn open_errno(",
+        "\nfn pid_suffixed<",
+    ];
+    let mut code: Vec<(String, &str)> = Vec::new();
+    for h in helpers {
+        let body = piece(h).unwrap_or_else(|| panic!("harness: child helper {h:?} not found"));
+        code.push((h.trim().to_owned(), body));
+    }
     let mut probes = 0;
     for chunk in src.split("\nfn p_").skip(1) {
         let body = chunk.split("\nfn ").next().unwrap_or(chunk);
         let name = body.split('(').next().unwrap_or("?");
+        code.push((format!("probe p_{name}"), body));
+        probes += 1;
+    }
+    assert!(
+        probes >= 9,
+        "harness: found {probes} probes, expected the nine"
+    );
+    for (name, body) in code {
         for banned in [
             "format!(",
             "CString::new",
@@ -282,15 +309,17 @@ fn probes_do_not_allocate_after_clone() {
             "Rc::new",
             "BTreeMap",
             "HashMap",
+            // conversions and growth that allocate on a String or Vec (check-security L1 on SEAM-16 0.22)
+            ".into()",
+            "push(",
+            "extend",
         ] {
             assert!(
                 !body.contains(banned),
-                "probe p_{name} uses `{banned}` after clone3"
+                "{name} uses `{banned}` after clone3"
             );
         }
-        probes += 1;
     }
-    assert!(probes >= 5, "harness: found {probes} probes");
 }
 
 fn p_limits_and_fds() -> i32 {
