@@ -59,26 +59,16 @@ const K_KEY: &str = "identity.files.service_key";
 /// What the load-time check produced, for the storage session (P5-3c-2). Holds no secret in its `Debug`.
 pub(crate) struct BedIdentity {
     /// The decision bytes, sent verbatim as HELLO `admission_result` (§3.15a).
-    #[allow(
-        dead_code,
-        reason = "sent as HELLO admission_result by the P5-3c-2 session driver"
-    )]
     pub(crate) admission_result: Vec<u8>,
     /// Derived from the verified payload, never configured (§3.15a).
     pub(crate) admission_ref: AdmissionRef,
     /// The decision's `not_after_ms`.
     pub(crate) not_after_ms: u64,
     /// The signers file, for the HELLO_ACK check of storage's decision (§3.15a).
-    #[allow(
-        dead_code,
-        reason = "verifies storage's decision at HELLO_ACK in P5-3c-2"
-    )]
     pub(crate) signers: AdmissionSigners,
-    /// The lb's service key, whose public key is the leaf's SPKI (checked).
-    #[allow(dead_code, reason = "signs the HELLO_FINISH proof in P5-3c-2")]
+    /// The lb's service key, whose public key is the leaf's SPKI (checked); it signs the HELLO_FINISH proof.
     pub(crate) service_key: Pkcs8KeyStore,
     /// The service certificate chain, leaf first (HELLO `service_cert_chain`).
-    #[allow(dead_code, reason = "sent as HELLO service_cert_chain in P5-3c-2")]
     pub(crate) service_cert_chain: Vec<CertificateDer<'static>>,
 }
 
@@ -115,7 +105,7 @@ pub(crate) fn system_now_ms() -> Result<u64, LbConfigError> {
 
 /// Opens `p` without following a final symlink and without blocking on a FIFO, then `fstat`s the descriptor: the
 /// checks then judge the file actually opened, never a path that could be swapped between a check and the read.
-fn open_regular(
+pub(crate) fn open_regular(
     p: &Path,
     key: &'static str,
 ) -> Result<(std::fs::File, KeyFileFacts), LbConfigError> {
@@ -142,7 +132,7 @@ fn open_regular(
 }
 
 /// Reads at most `cap` bytes of an opened file; one byte more is a refusal (never truncated).
-fn read_bounded(
+pub(crate) fn read_bounded(
     f: std::fs::File,
     cap: usize,
     key: &'static str,
@@ -322,7 +312,7 @@ fn signers_rule(e: SignersError) -> &'static str {
 }
 
 /// The SEAM-13 §3.10 rule 2 step a refused decision broke.
-fn decision_rule(e: DecisionError) -> &'static str {
+pub(crate) fn decision_rule(e: DecisionError) -> &'static str {
     match e {
         DecisionError::TooLarge => "larger than 4096 bytes",
         DecisionError::Malformed(_) => "not a v1 COSE_Sign1 admission decision",

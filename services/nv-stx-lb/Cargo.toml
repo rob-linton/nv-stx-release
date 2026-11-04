@@ -25,7 +25,20 @@ provider-fabric = ["dep:nv-stx-fabric-transport"]
 # WP-D0-16 P5-3c-1 (SEAM-13 §3.15a, 0.22): it also enables nv-stx-identity's `bed-files` (the unsigned admission-signers
 # decoder and the one-key `Pkcs8KeyStore`, INV-ID-56), rustls for the PEM files (`rustls::pki_types::pem`) and rustix
 # `fs` for the O_NOFOLLOW open and fstat of the admission and key files. A production build links none of them here.
-bed-file-identity = ["nv-stx-net/bed-file-identity", "nv-stx-identity/bed-files", "dep:rustls", "dep:rustix"]
+# WP-D0-16 P5-3c-2: it also enables the lb's nvrpc/1 client session to storage (`src/session.rs`): tokio (the session's
+# timers, its reader thread's channel and blocking sends), prost (the HELLO body), aws-lc-rs (the HELLO nonce and the
+# per-process `InstanceId`) and rustix `process` and `net` (the lb's own credentials for its transport binding, the
+# socket timeouts and the closing shutdown). A production build refuses to start the client (exit 78, XO D-R3) and
+# links none of them here.
+bed-file-identity = [
+  "nv-stx-net/bed-file-identity",
+  "nv-stx-identity/bed-files",
+  "dep:rustls",
+  "dep:rustix",
+  "dep:tokio",
+  "dep:prost",
+  "dep:aws-lc-rs",
+]
 
 [dependencies]
 nv-stx-runtime = { workspace = true }
@@ -64,7 +77,16 @@ tracing = { workspace = true }
 # (rustls's re-export of rustls-pki-types; [library]), and the O_NOFOLLOW open and fstat of the private files (rustix
 # `fs`, as nv-stx-agent's updater-journal reader; never `libc`, and this crate stays forbid(unsafe_code))
 rustls = { workspace = true, optional = true }
-rustix = { workspace = true, optional = true, features = ["fs"] }
+rustix = { workspace = true, optional = true, features = ["fs", "process", "net"] }
+# WP-D0-16 P5-3c-2, `bed-file-identity` only: the storage session (SEAM-08 §3.6 over SEAM-09's SEQPACKET helper). tokio
+# is the only async runtime (SEAM-01 §3.13; already in the graph through nv-stx-runtime): `rt` for the blocking pool
+# (connect, send), `sync` for the reader thread's channel, `time` for the start budget and the liveness tick, `macros`
+# for `select!`. prost encodes the HELLO (OD-RPC-01 (a)); aws-lc-rs `SystemRandom` draws the nonce and the
+# `InstanceId`. All three [library], already in the graph (nv-stx-rpc, nv-stx-runtime, nv-stx-identity); no provider
+# crate.
+tokio = { workspace = true, optional = true, features = ["rt", "sync", "time", "macros"] }
+prost = { workspace = true, optional = true }
+aws-lc-rs = { workspace = true, optional = true }
 
 # D35 CT-FFI-11 (generic host): the native-absence oracle for the bin unit test and tests/ct_ffi_11_artifact.rs.
 [dev-dependencies]
@@ -76,6 +98,10 @@ serde_json = { workspace = true }
 # signers files the encoder refuses to write (a `prod` domain, duplicates, 17 members) are built with nv-stx-dcbor
 aws-lc-rs = { workspace = true }
 nv-stx-dcbor = { workspace = true }
+# P5-3c-2 tests (bed build): the lb's service leaf comes from SEAM-13 0.23's scratch CA (`cert::bed_pki`, clientAuth and
+# serverAuth, as storage requires of an initiator's leaf, INV-ID-57). `bed-test-pki` is test tooling that only
+# dev-dependencies enable (SEAM-13 §3.15a), as nv-stx-storage's tests do; no product build links it.
+nv-stx-identity = { workspace = true, features = ["bed-files", "bed-test-pki"] }
 
 [lints]
 workspace = true

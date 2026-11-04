@@ -94,6 +94,8 @@ fn with_identity(mut v: Value, tag: &str, key_mode: u32) -> Value {
         "admission_result": "/etc/nvstx-bed/admission.cose",
         "admission_signers": "/etc/nvstx-bed/signers.cbor"
     }});
+    // P5-3c-2: the SEAM-19 bootstrap topology keys, carried for the HELLO (required in a bed build)
+    v["topology"] = json!({ "site": "bed", "rack": "bed", "server": "lb-1" });
     v
 }
 
@@ -195,6 +197,64 @@ fn unknown_keys_are_refused_at_every_level() {
             nv_stx_config::effective::ConfigError::Role
         ))
     ));
+}
+
+#[cfg(feature = "bed-file-identity")]
+#[test]
+fn the_bed_build_carries_the_topology_labels() {
+    // PRESERVE: the three labels reach the HELLO inputs, 1 and 63 bytes included
+    let mut v = values("topo");
+    v["topology"]["server"] = json!("s".repeat(63));
+    v["topology"]["rack"] = json!("r");
+    let c = parse_mapped(&file(v, ROLE)).expect("labels");
+    assert_eq!(
+        (
+            c.topology.site.as_str(),
+            c.topology.rack.as_str(),
+            c.topology.server.len()
+        ),
+        ("bed", "r", 63)
+    );
+    // DENY: an empty or 64-byte label (storage's validate_hello would refuse it), a missing table or key, an unknown
+    // key (power-domain is a node.toml key the HELLO does not carry)
+    for key in ["site", "rack", "server"] {
+        for bad in [String::new(), "x".repeat(64)] {
+            let mut v = values(&format!("topo-{key}-{}", bad.len()));
+            v["topology"][key] = json!(bad);
+            assert!(
+                matches!(refused(v), LbConfigError::Field { key: k, rule: "must be 1-63 bytes" } if k.ends_with(key)),
+                "{key} = {} bytes",
+                bad.len()
+            );
+        }
+        let mut v = values(&format!("topo-absent-{key}"));
+        v["topology"].as_object_mut().expect("topology").remove(key);
+        assert_eq!(refused(v).rule(), "DEP_CONFIG_INVALID", "{key} is required");
+    }
+    let mut v = values("topo-absent");
+    v.as_object_mut().expect("values").remove("topology");
+    assert_eq!(refused(v).rule(), "DEP_CONFIG_INVALID");
+    let mut v = values("topo-unknown");
+    v["topology"]["power-domain"] = json!("feed-a");
+    assert_eq!(refused(v).rule(), "DEP_CONFIG_UNKNOWN_KEY");
+}
+
+#[cfg(not(feature = "bed-file-identity"))]
+#[test]
+fn a_production_build_refuses_the_topology_table() {
+    // a production build starts no storage client (XO D-R3), so its config carries no HELLO topology: unknown key
+    let mut v = values("prod-topo");
+    v["topology"] = json!({ "site": "bed", "rack": "bed", "server": "lb-1" });
+    assert_eq!(refused(v).rule(), "DEP_CONFIG_UNKNOWN_KEY");
+}
+
+#[cfg(not(feature = "bed-file-identity"))]
+#[test]
+fn m8_a_production_build_refuses_to_start_the_storage_client() {
+    // plan §5 M8 (XO D-R3): PRESERVE, the configuration is valid; DENY, the client is not started: exit 78, never 75
+    // (a restart loop) and never 0 before READY
+    let c = parse_mapped(&file(values("m8"), ROLE)).expect("a valid configuration");
+    assert_eq!(crate::start_client(&c, &crate::Start::default()), 78);
 }
 
 #[cfg(not(feature = "bed-file-identity"))]
@@ -414,8 +474,10 @@ fn the_cli_takes_exactly_one_config() {
         crate::run(args(&["--config", bad.to_str().expect("utf-8")])),
         crate::EXIT_CONFIG
     );
-    // A valid file: 0 after validation (P5-3a binds nothing). `run` reads the file through the real uid view, so a bed
-    // build in an unmapped user namespace refuses its own keys there (78, fail closed); every other case is 0.
+    // A valid file. P5-3c-2: after validation a bed build dials storage, and none listens at the config's runtime
+    // directory, so it exits 75 when its start budget (shortened here) runs out (plan §0); a production build refuses
+    // to start the client (78, M8). `run` reads the file through the real uid view, so a bed build in an unmapped user
+    // namespace refuses its own keys there (78, fail closed).
     let good = d.join("lb.json");
     // P5-3c-1: `run` also verifies the bed's admission files at load, on the system clock, so the bed build is given a
     // complete bed issued now (fixtures.rs, the independent writer)
@@ -434,15 +496,16 @@ fn the_cli_takes_exactly_one_config() {
     let good_values = values("cli-ok");
     std::fs::write(&good, file(good_values, ROLE)).expect("write");
     #[cfg(feature = "bed-file-identity")]
-    let want = if unmapped() {
-        crate::EXIT_CONFIG
-    } else {
-        crate::EXIT_OK
+    let (want, start) = {
+        let want = if unmapped() { crate::EXIT_CONFIG } else { 75 };
+        let mut start = crate::Start::default();
+        start.session.budget = std::time::Duration::from_millis(300);
+        (want, start)
     };
     #[cfg(not(feature = "bed-file-identity"))]
-    let want = crate::EXIT_OK;
+    let (want, start) = (crate::EXIT_CONFIG, crate::Start::default());
     assert_eq!(
-        crate::run(args(&["--config", good.to_str().expect("utf-8")])),
+        crate::run_with(args(&["--config", good.to_str().expect("utf-8")]), &start),
         want
     );
     // DENY (bed build): the same config with a decision that expired before now is 78, never 0
