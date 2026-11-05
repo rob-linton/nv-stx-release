@@ -523,9 +523,10 @@ fn ct_auz_62_steps_6_and_7_fail_closed() {
 }
 
 // =====================================================================================================================
-// CT-AUZ-62, the 0.25 clause: the PUBLISH re-run (SEAM-14 0.25 §3.15; `reverify_publish` and `StagePass` are named in
-// SEAM-14 0.29, nv-stx7, pending; D36 D9-3 plan §21.2-§21.3). Each DENY has its PRESERVE on the same fixture: a head
-// verify of the STAGE request, the pass taken for execution 1, the re-run of the same token in execution 1.
+// CT-AUZ-62, the 0.25 clause: the PUBLISH re-run (SEAM-14 0.25 §3.15; the names `reverify_publish` and `StagePass` are
+// those of SEAM-14 0.29, nv-stx7, pending; D36 D9-3 plan §21.2-§21.3). Each DENY has its PRESERVE on the same
+// fixture: a head verify of the STAGE request, the pass taken for execution 1, the re-run of the same token in
+// execution 1.
 // =====================================================================================================================
 
 const TTL_NS: u64 = 30_000 * 1_000_000;
