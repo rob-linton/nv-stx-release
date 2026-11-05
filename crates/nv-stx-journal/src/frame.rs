@@ -225,8 +225,53 @@ pub enum ReadFrame {
 /// # Errors
 /// The reader's own I/O errors (an end of file is [`ReadFrame::End`] or [`ReadFrame::Short`], never an error).
 pub fn read_frame<R: std::io::Read>(r: &mut R, buf: &mut Vec<u8>) -> std::io::Result<ReadFrame> {
-    let _ = (r, buf);
-    Ok(ReadFrame::End)
+    /// Fills `dst` from `r`: the bytes read (fewer than asked only at the end of the reader).
+    fn fill<R: std::io::Read>(r: &mut R, dst: &mut [u8]) -> std::io::Result<usize> {
+        let mut got = 0usize;
+        while got < dst.len() {
+            let n = match r.read(dst.get_mut(got..).unwrap_or_default()) {
+                Ok(0) => break,
+                Ok(n) => n,
+                Err(e) if e.kind() == std::io::ErrorKind::Interrupted => continue,
+                Err(e) => return Err(e),
+            };
+            got = got.saturating_add(n);
+        }
+        Ok(got)
+    }
+    buf.clear();
+    buf.resize(HEADER_LEN, 0);
+    let got = fill(r, buf.as_mut_slice())?;
+    if got == 0 {
+        return Ok(ReadFrame::End);
+    }
+    if got < HEADER_LEN {
+        return Ok(ReadFrame::Short);
+    }
+    // the header alone decides the extent (or refuses): an intact header's declared payload is then read
+    let extent = match decode(buf) {
+        Decoded::Ok(f, n) => return Ok(ReadFrame::Frame(f, n)),
+        Decoded::Invalid { why, .. } => return Ok(ReadFrame::Invalid(why)),
+        Decoded::Short => {
+            // an intact header whose payload is not in `buf` yet: its declared length is at bytes 20..24
+            let len = u32_at(buf, 20).map_or(0, |l| l as usize);
+            HEADER_LEN.saturating_add(len.min(MAX_PAYLOAD.saturating_add(1)))
+        }
+    };
+    if extent > HEADER_LEN.saturating_add(MAX_PAYLOAD) {
+        return Ok(ReadFrame::Invalid(Invalid::PayloadTooLong));
+    }
+    buf.resize(extent, 0);
+    let want = extent.saturating_sub(HEADER_LEN);
+    let got = fill(r, buf.get_mut(HEADER_LEN..).unwrap_or_default())?;
+    if got < want {
+        return Ok(ReadFrame::Short);
+    }
+    Ok(match decode(buf) {
+        Decoded::Ok(f, n) => ReadFrame::Frame(f, n),
+        Decoded::Invalid { why, .. } => ReadFrame::Invalid(why),
+        Decoded::Short => ReadFrame::Short,
+    })
 }
 
 #[cfg(test)]

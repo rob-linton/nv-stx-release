@@ -40,10 +40,69 @@ pub enum TombstoneError {
     Range,
 }
 
+/// CBOR (RFC 8949 §3.1) head of major type 0 (unsigned) with argument `v`, shortest form (§4.2.1).
+fn uint(out: &mut Vec<u8>, v: u64) {
+    if let Ok(b) = u8::try_from(v)
+        && b < 24
+    {
+        out.push(b);
+    } else if let Ok(b) = u8::try_from(v) {
+        out.extend_from_slice(&[24, b]);
+    } else if let Ok(s) = u16::try_from(v) {
+        out.push(25);
+        out.extend_from_slice(&s.to_be_bytes());
+    } else if let Ok(w) = u32::try_from(v) {
+        out.push(26);
+        out.extend_from_slice(&w.to_be_bytes());
+    } else {
+        out.push(27);
+        out.extend_from_slice(&v.to_be_bytes());
+    }
+}
+
 /// Encodes `t` (the caller keeps the range rules; [`decode`] checks them).
+// SEAM-19 OD-DEP-10: deterministic CBOR is the only body encoding of a state record
 pub fn encode(t: &Tombstone) -> Vec<u8> {
-    let _ = t;
-    Vec::new()
+    let mut out = Vec::with_capacity(23);
+    out.push(0xA4); // map(4)
+    for (k, v) in [
+        (1, u64::from(t.family)),
+        (2, t.first_seq),
+        (3, t.last_seq),
+        (4, t.dropped),
+    ] {
+        uint(&mut out, k);
+        uint(&mut out, v);
+    }
+    out
+}
+
+/// Reads one shortest-form unsigned integer at the start of `b`: its value and length.
+fn read_uint(b: &[u8]) -> Option<(u64, usize)> {
+    let (&head, rest) = b.split_first()?;
+    if head >> 5 != 0 {
+        return None;
+    }
+    let info = head & 0x1F;
+    let (v, n) = match info {
+        0..=23 => (u64::from(info), 0usize),
+        24 => (u64::from(*rest.first()?), 1),
+        25 => (
+            u64::from(u16::from_be_bytes(rest.get(..2)?.try_into().ok()?)),
+            2,
+        ),
+        26 => (
+            u64::from(u32::from_be_bytes(rest.get(..4)?.try_into().ok()?)),
+            4,
+        ),
+        27 => (u64::from_be_bytes(rest.get(..8)?.try_into().ok()?), 8),
+        _ => return None,
+    };
+    // shortest form only: re-encoding the value must give the same length
+    let mut again = Vec::with_capacity(9);
+    uint(&mut again, v);
+    let len = n.checked_add(1)?;
+    (again.len() == len).then_some((v, len))
 }
 
 /// Decodes a payload of version 1.
@@ -51,8 +110,39 @@ pub fn encode(t: &Tombstone) -> Vec<u8> {
 /// # Errors
 /// [`TombstoneError`].
 pub fn decode(bytes: &[u8]) -> Result<Tombstone, TombstoneError> {
-    let _ = bytes;
-    Err(TombstoneError::Malformed)
+    let (&head, mut rest) = bytes.split_first().ok_or(TombstoneError::Malformed)?;
+    if head != 0xA4 {
+        return Err(TombstoneError::Malformed);
+    }
+    let mut vals = [0u64; 4];
+    for (want, slot) in (1u64..=4).zip(vals.iter_mut()) {
+        let (k, n) = read_uint(rest).ok_or(TombstoneError::Malformed)?;
+        if k != want {
+            return Err(TombstoneError::Malformed);
+        }
+        rest = rest.get(n..).ok_or(TombstoneError::Malformed)?;
+        let (v, n) = read_uint(rest).ok_or(TombstoneError::Malformed)?;
+        *slot = v;
+        rest = rest.get(n..).ok_or(TombstoneError::Malformed)?;
+    }
+    if !rest.is_empty() {
+        return Err(TombstoneError::Malformed);
+    }
+    let [family, first_seq, last_seq, dropped] = vals;
+    let family = u16::try_from(family).map_err(|_| TombstoneError::Family)?;
+    let span = last_seq
+        .checked_sub(first_seq)
+        .and_then(|d| d.checked_add(1))
+        .ok_or(TombstoneError::Range)?;
+    if first_seq == 0 || dropped == 0 || dropped > span {
+        return Err(TombstoneError::Range);
+    }
+    Ok(Tombstone {
+        family,
+        first_seq,
+        last_seq,
+        dropped,
+    })
 }
 
 #[cfg(test)]

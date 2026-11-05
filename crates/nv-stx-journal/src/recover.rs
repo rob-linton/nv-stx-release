@@ -20,13 +20,14 @@ use crate::frame::{
     AUDIT_RECORD, CRITICAL, Decoded, FLAG_AUDIT, FLAG_BATCH_END, FLAG_BATCH_START, Frame,
     JOURNAL_HEADER, decode,
 };
-use crate::tombstone::Tombstone;
+use crate::frame::{FLAG_SNAPSHOT, FLAG_TOMBSTONE};
+use crate::tombstone::{self, RECORD_TYPE as TOMBSTONE_TYPE, Tombstone};
 
-/// The append-only §3.20 record-type registry this version knows.
+/// The append-only §3.20 record-type registry this version knows (SEAM-19 0.44 adds `0x8002` `CompactionTombstone`).
 const KNOWN_TYPES: &[u16] = &[
-    0x8001, 0x8010, 0x8011, 0x8012, 0x8013, 0x8020, 0x8021, 0x0022, 0x8023, 0x8030, 0x0031, 0x8032,
-    0x8033, 0x0040, 0x8041, 0x0042, 0x0043, 0x8050, 0x0051, 0x8060, 0x0061, 0x8070, 0x8080, 0x8081,
-    0x8090, 0x80A0, 0x80A1, 0x80A2, 0x80A3, 0x00A4, 0x00A5, 0x0100,
+    0x8001, 0x8002, 0x8010, 0x8011, 0x8012, 0x8013, 0x8020, 0x8021, 0x0022, 0x8023, 0x8030, 0x0031,
+    0x8032, 0x8033, 0x0040, 0x8041, 0x0042, 0x0043, 0x8050, 0x0051, 0x8060, 0x0061, 0x8070, 0x8080,
+    0x8081, 0x8090, 0x80A0, 0x80A1, 0x80A2, 0x80A3, 0x00A4, 0x00A5, 0x0100,
 ];
 
 /// Why the journal is read-only.
@@ -298,11 +299,77 @@ pub struct SnapshotInvalid {
 /// # Errors
 /// [`SnapshotInvalid`] naming the first frame that breaks a rule.
 pub fn scan_snapshot(bytes: &[u8], s: u64) -> Result<SnapshotScan, SnapshotInvalid> {
-    let _ = (bytes, s);
-    Err(SnapshotInvalid {
-        offset: 0,
-        rule: SnapshotRule::Frame,
-    })
+    let mut kept = Vec::new();
+    let mut tombstones: Vec<Tombstone> = Vec::new();
+    let mut off = 0usize;
+    let mut last: Option<u64> = None;
+    let mut first = true;
+    let no = |offset: usize, rule: SnapshotRule| Err(SnapshotInvalid { offset, rule });
+    if bytes.is_empty() {
+        return no(0, SnapshotRule::Header);
+    }
+    while off < bytes.len() {
+        let rest = bytes.get(off..).unwrap_or_default();
+        let (f, len) = match decode(rest) {
+            Decoded::Ok(f, len) => (f, len),
+            _ => return no(off, SnapshotRule::Frame),
+        };
+        if first {
+            // SEAM-19 INV-DEP-09: frame 0 is the snapshot's own header at seq S, outside the record order
+            if f.record_type != JOURNAL_HEADER || f.flags != FLAG_SNAPSHOT || f.seq != s {
+                return no(off, SnapshotRule::Header);
+            }
+            first = false;
+            off = off.saturating_add(len);
+            continue;
+        }
+        if f.record_type == JOURNAL_HEADER {
+            return no(off, SnapshotRule::Header);
+        }
+        // SEAM-18 INV-TEL-05: audit records are moved to `audit-`, never kept in a snapshot
+        if f.record_type == AUDIT_RECORD {
+            return no(off, SnapshotRule::AuditRecord);
+        }
+        if f.record_type & CRITICAL != 0 && !KNOWN_TYPES.contains(&f.record_type) {
+            return no(off, SnapshotRule::UnknownCritical);
+        }
+        let is_tomb = f.record_type == TOMBSTONE_TYPE;
+        let want = if is_tomb {
+            FLAG_SNAPSHOT | FLAG_TOMBSTONE
+        } else {
+            FLAG_SNAPSHOT
+        };
+        if f.flags != want {
+            return no(off, SnapshotRule::Flags);
+        }
+        if is_tomb {
+            let Ok(t) = tombstone::decode(&f.payload) else {
+                return no(off, SnapshotRule::Tombstone);
+            };
+            // a run stands for dropped frames of one record family: never an audit record or a tombstone
+            if f.payload_version != tombstone::PAYLOAD_VERSION
+                || t.last_seq != f.seq
+                || t.family == AUDIT_RECORD
+                || t.family == TOMBSTONE_TYPE
+                || tombstones.iter().any(|x| x.family == t.family)
+            {
+                return no(off, SnapshotRule::Tombstone);
+            }
+            tombstones.push(t);
+        }
+        if last.is_some_and(|p| f.seq <= p) {
+            return no(off, SnapshotRule::Order);
+        }
+        if f.seq > s || f.seq == 0 {
+            return no(off, SnapshotRule::Range);
+        }
+        last = Some(f.seq);
+        if !is_tomb {
+            kept.push(f);
+        }
+        off = off.saturating_add(len);
+    }
+    Ok(SnapshotScan { kept, tombstones })
 }
 
 #[cfg(test)]
