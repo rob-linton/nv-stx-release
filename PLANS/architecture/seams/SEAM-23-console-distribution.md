@@ -265,7 +265,7 @@ Generations (types declared in SEAM-02 §3.8 `nv-stx-types`; semantics with the 
 
 | Generation | Type | Scope | Advances when | Held by |
 |---|---|---|---|---|
-| `ConsoleBindingGeneration` | `NonZeroU64` (SEAM-02 §3.8 type; semantics CON, requested by ID) | one card's binding lineage | first bind (1), transfer, re-bind after removal | agent journal; console registry |
+| `ConsoleBindingGeneration` | `NonZeroU64` (SEAM-02 §3.8 type; semantics CON, requested by ID) | one card's binding lineage | first bind (1), transfer, re-bind after removal; (0.6) each new binding (`console_pairing` or `transfer`) takes the card's reservation, its console-binding floor + 1, which the console accepts or refuses (§3.4.2; OD-CON-29); a re-authorization keeps it | agent journal; console registry |
 | `CredentialGeneration` | `NonZeroU64` (SEAM-02 §3.8) | management credential within a binding | issue, renewal, re-authorization, revocation | agent; console |
 | `KeyEpoch` | `NonZeroU64` (SEAM-02 §3.8 type; semantics ID) | card `MK` | key rotation | agent; console; verifier |
 | `DevelopmentEpoch` | SEAM-02 §3.8 `Generation` (`NonZeroU64`; 1 = never entered, SEAM-19 §3.21) | card mode | every enable and disable (SEAM-19 §3.21) | agent; reported in HELLO key 13 and pinned in sessions |
@@ -313,11 +313,12 @@ sequenceDiagram
   participant D as Console admin or /nv-dev-core
   O->>X: console register --url URL [--ca-file F] [--expect-console-spki H] [--allow G] [--authorization-fd N]
   X->>A: POST /v1/system/console-bindings {console_url, expected_trust, requested_groups, channel_enabled} + Idempotency-Key (SEAM-17 §3.17.2)
-  A->>A: journal batch: ConsoleBinding (pending) 0x8021 + EnrollmentClaim (console_pairing) 0x8023 + Operation + audit; fdatasync
+  A->>A: (0.6) read binding_floor, reserve g = binding_floor + 1, or refuse with nothing journalled (DM_GENERATION_OVERFLOW, ID_REVOCATION_FEED_STALE, CON_CLAMP_MAP_FULL)
+  A->>A: journal batch: ConsoleBinding (pending, 0.6 with g, binding_floor and clamp map) 0x8021 + EnrollmentClaim (console_pairing) 0x8023 + Operation + audit; fdatasync
   A->>C: TLS 1.3 to URL; verify server cert against pin (no 0-RTT, no insecure bypass)
-  A->>C: POST /v1/system/device-authorizations {node_id, key_epoch, csr(MK), request_nonce, expected_console_identity, fingerprint, requested_actions, claim_ref, request_id}
-  C->>C: budgets (§3.4.6); verify CSR signature and SAN; store Pending (TTL 15 min)
-  C-->>A: 201 {dz id, user_code, verification_uri, expires_in, interval, device_code, console_id, console_identity}
+  A->>C: POST /v1/system/device-authorizations {node_id, key_epoch, csr(MK), request_nonce, binding_floor, expected_console_identity, fingerprint, requested_actions, claim_ref, request_id}
+  C->>C: budgets (§3.4.6); verify CSR signature, SAN and the floor digest; accept exactly g or refuse (CON_OWNER_CONFLICT, binding_floor = u64::MAX included); store Pending (TTL 15 min)
+  C-->>A: 201 {dz id, user_code, verification_uri, expires_in, interval, device_code, console_id, console_identity, binding_generation = g}
   A-->>X: operation pending + display fields (device_code withheld)
   X-->>O: verification URL, user code, console identity, card fingerprint
   D->>C: GET /v1/system/device-authorizations?user_code=XXXX-XXXX
@@ -334,6 +335,21 @@ sequenceDiagram
   A->>C: open channel (§3.10), HELLO
 ```
 
+(0.6) [PROPOSED] **The reservation comes before the pending batch** (OD-CON-29; SEAM-13 0.32 §3.16 "The
+`ConsoleBinding` subject", rule 1, which this seam cites and does not restate). A create whose claim makes a new
+binding (`console_pairing` here; `transfer` in §3.7.1 and §3.7.2) reserves its generation on the card: the card reads
+its console-binding floor (`binding_floor`, §3.4.2), fixes g = `binding_floor` + 1 and writes g, the floor and the
+clamp map (§3.5.1 keys 6, 22 and 23) into the pending `0x8021` of the batch above. That batch is durable before the
+create leaves the card, so no console ever sees a g the card's floor does not count. A re-authorization reserves
+nothing (§3.6.3). Before that batch, the local route (SEAM-17 §3.17.2's register and transfer routes) refuses
+synchronously, in this order, with nothing journalled and nothing sent:
+1. `binding_floor` = `u64::MAX`: SEAM-02's `DM_GENERATION_OVERFLOW` (there is no g). This is the card's local answer
+   only; a console that receives such a create answers `CON_OWNER_CONFLICT`, never a server-fault code (§3.4.2);
+2. after a restart, before the first verified revocation-feed snapshot (SEAM-13 §3.3 item 8): SEAM-13's
+   `ID_REVOCATION_FEED_STALE`, except on a card with no feed at all (SEAM-13 §3.16 rule 2's fourth state);
+3. the clamp map this reservation must write would hold more than 64 entries after settled entries are pruned
+   (§3.5.1; a map of exactly 64 that this reservation does not grow still succeeds): `CON_CLAMP_MAP_FULL` (§6.1).
+
 #### 3.4.2 Create request (card → console, pre-authentication)
 
 `POST /v1/system/device-authorizations` on `console.api`, no session, no client certificate required, JSON
@@ -345,15 +361,16 @@ sequenceDiagram
 | `request_id` | `RequestId` text | 16 B | idempotency of create: same `request_id` + same CSR ⇒ same response while pending |
 | `node_id` | `NodeId` text | 16 B | equals the CSR SAN node (SEAM-13 §3.6) |
 | `key_epoch` | u64 | | current `KeyEpoch` |
-| `csr_der_b64` | base64 | ≤ 4 KiB decoded | PKCS#10 signed by `MK`; SAN URI `nvstx://mgmt/node/<node_id>`; extension carries SHA-256 of `request_nonce` [ARCH] proof of possession (MVP §15 L1023) |
+| `csr_der_b64` | base64 | ≤ 4 KiB decoded | PKCS#10 signed by `MK`; SAN URI `nvstx://mgmt/node/<node_id>`; extension carries SHA-256 of `request_nonce` [ARCH] proof of possession (MVP §15 L1023). (0.6) [PROPOSED] (OD-CON-29; SEAM-13 0.32 §3.6 `csr` row) the extension carries instead the one digest SHA-256(`"nv-stx/con/enroll-request/v1"` ‖ 0x00 ‖ `request_nonce`(32) ‖ be64(`binding_floor`)), so the `MK` proof covers the floor too; the console recomputes it from the body's `request_nonce_b64` and `binding_floor`, and a mismatch ⇒ `ID_KEY_POSSESSION_FAILED` |
 | `request_nonce_b64` | base64 | 32 B | fresh per request [ARCH] fresh request (MVP §15 L1023; ADMIN §1.3 L63) |
+| `binding_floor` | u64 | | (0.6) [PROPOSED] (OD-CON-29) the card's console-binding floor (SEAM-13 0.32 §3.6 `binding_floor` row and §3.16 "The `ConsoleBinding` subject"), 0 if the card never held a binding. It is read before this request's own reservation and stored with it (§3.5.1 key 22); every send of the request, a retry with the same `request_id` or a resume after a restart, carries the stored value, never a re-read one. A new binding's generation is derived, g = `binding_floor` + 1; there is no generation field. Covered by the `MK` proof through the `csr_der_b64` digest. A re-authorization carries the field and reserves nothing |
 | `fingerprint` | string | `nvfp1:` display form (SEAM-13 §3.5) | console recomputes from `node_id` and CSR key; mismatch ⇒ `CON_FINGERPRINT_MISMATCH` |
 | `expected_console_identity` | string | ≤ 253 B | must equal this console's identity, else `CON_WRONG_CONSOLE` [ARCH] reject wrong-console (ADMIN §1.3 L68) |
 | `requested_actions` | array of `ActionGroup` | ≤ 16 | card-side ceiling chosen locally (§3.5.3): the `requested_groups` of the SEAM-17 §3.17.2 register body, stored as key 12 of the pending `0x8021` record |
 | `claim_ref` | `EnrollmentClaimId` text | 16 B | card-side reconciliation handle |
 | `device_hint` | object `{psid, model, serial?}` | each ≤ 64 B | display only; never an admission claim (SEAM-13 §3.6) |
 | `agent` | object `{version, loaded_core_digest, mode, development_epoch}` | | display only; the `dev` group may be delegated whatever the mode at registration because it is effective only while the card reports mode `Development` (§3.5.3), so registration may precede or follow local enablement (§3.20.2) |
-| `prior_binding` | `? {console_id, console_identity, binding_generation}` | | required for claim kinds `transfer` and `reauthorization`, absent for `console_pairing`; on a transfer the new console sets `binding_generation = prior + 1` (§3.7.1); a missing or inconsistent value ⇒ `CON_OWNER_CONFLICT` |
+| `prior_binding` | `? {console_id, console_identity, binding_generation}` | | required for claim kinds `transfer` and `reauthorization`, absent for `console_pairing`; (0.6) on a transfer the new binding takes the card's reservation g (below), never `prior + 1` (OD-CON-29); a missing or inconsistent value ⇒ `CON_OWNER_CONFLICT` |
 | `enrollment_grant` | string (COSE_Sign1, base64) | ≤ 4 KiB | optional unattended grant (§3.4.5) |
 | `transfer_authorization` | string (COSE_Sign1, base64) | ≤ 4 KiB | optional (§3.7.2) |
 
@@ -369,10 +386,46 @@ Response `201 Created`:
 | `device_code` | base64url, 32 random bytes | secret polling credential; never displayed or logged [ARCH] (DIST §3 L86) |
 | `console_id`, `console_identity` | | the card compares with its pin again (SEAM-13 §3.6 rule 2) |
 | `console_role` | `production` \| `pdk` | shown to the operator; the card re-checks it in the redeem body and in `HELLO_ACK` and audits a change |
+| `binding_generation` | u64 | (0.6) [PROPOSED] (OD-CON-29) echoes the generation the console accepted: g for a new binding, the binding's own generation for a re-authorization. The card refuses a 201 carrying any other value with `CON_OWNER_CONFLICT`, refused alone (nothing journalled; SEAM-13 0.32 §3.16 rule 1) |
 
 The card keeps `device_code`, `request_nonce` and `dz` ID in its pending claim record (SEAM-19 `0x8023`
 `EnrollmentClaim`, MGT / CON; CON fields in `host-journal-con.v1.cddl`) sealed with a key derived
 from `MK` (SEAM-13 floors HMAC derivation pattern), so a crash before redeem can resume [PROPOSED].
+
+(0.6) [PROPOSED] **The generation of a new binding** (OD-CON-29, closed in draft; the card's half is SEAM-13 0.32
+§3.16 "The `ConsoleBinding` subject", rule 1). For a create whose claim kind is `console_pairing` or `transfer`
+(§3.4.3 derives it from `prior_binding`), the console accepts exactly g = `binding_floor` + 1 and never picks a
+generation itself:
+- **Conflict.** It answers `CON_OWNER_CONFLICT` if its own record for `node_id` (in any state, a `Removed` tombstone
+  included) or `prior_binding.binding_generation` is ≥ g. Every g a card sends is already counted in its floor, so
+  this happens only after a card-side rollback or restore. A `binding_floor` of `u64::MAX` gives no g, and the console
+  refuses it with `CON_OWNER_CONFLICT` too (`state_conflict`, 409): no generation above that floor exists for it to
+  accept. A conforming card never sends one (§3.4.1), so only a non-conforming client can, and the create field is
+  pre-authentication input; the console never answers it with `DM_GENERATION_OVERFLOW` or any other `internal`-kind
+  code, which would let an unauthenticated caller trigger a server-fault response. No §6.1 `invalid_argument` code
+  fits a field value that cannot be honoured (`CON_SCHEMA_UNSUPPORTED` is the schema major, and
+  `CON_IMPORT_REFERENCE_MUTABLE` an import reference), so the generation conflict code is used.
+- **Supersede.** An unredeemed reservation the console holds for the node is superseded, and does not count in its
+  record for the conflict rule, only when all of these hold:
+  (a) the new create is `MK`-signed and verified, with the same `node_id` and the same `MK` SPKI SHA-256 as the old
+  reservation;
+  (b) the old reservation was never redeemed (no credential was fetched under it); "abandoned" means exactly that;
+  (c) the console store transaction that accepts g also cancels the old device authorization (`Cancelled`, §3.4.7),
+  so a late approval or redeem of the old `user_code` fails;
+  (d) the supersede is audited (`con.enrollment.superseded`, §3.25).
+  A redeemed g stays `CON_OWNER_CONFLICT`.
+- **Console hygiene only** (OD-CON-29, L1 of its plan check). No card-side safety property depends on this
+  conflict check or on the supersede: the card accepts only its own stored g at the 201 and at redeem (§3.4.4;
+  SEAM-13 §3.16 rule 1), whatever a console answers.
+- **Retries and the crash window.** A create with the same `request_id` and CSR while pending is answered with the
+  same response, g included (the `request_id` row). The reservation is journalled before the create is sent
+  (§3.4.1), so the only window is journalled, then sent, then a crash. On restart the card either resumes the same
+  request with the stored g and `binding_floor` (an idempotent retry at the console) or ends it (the pending record
+  moves to `removed` and keeps g, §3.5.1). Its next create proposes g + 1, which is above the console's record, so
+  nothing conflicts.
+
+A re-authorization keeps the record's `binding_generation` (§3.4.3, §3.6.3); the console checks its `binding_floor`
+digest like any create but reads no generation from it.
 
 #### 3.4.3 Approval and denial (console administrator)
 
@@ -388,12 +441,21 @@ L96); mechanics [PROPOSED]:
 
 | Console registry state for `node_id` | Same `MK` SPKI? | Result |
 |---|---|---|
-| none | — | New registration: `binding_generation = 1` |
-| `Removed` tombstone | any | New registration: `binding_generation = tombstone + 1`; floors kept |
-| `Registered` to this console, never connected with the issued credential | yes | Re-issue: same `binding_generation`, `credential_generation + 1`, old credential revoked (crash between redeem and journal; DIST §3 L87 reconcile) |
+| none | — | New registration: `binding_generation = 1`; (0.6) the card's reservation g instead (§3.4.2; OD-CON-29) |
+| `Removed` tombstone | any | New registration: `binding_generation = tombstone + 1`; floors kept; (0.6) the card's reservation g instead, refused with `CON_OWNER_CONFLICT` unless g is above the tombstone's generation (§3.4.2) |
+| `Registered` to this console, never connected with the issued credential | yes | Re-issue: same `binding_generation`, `credential_generation + 1`, old credential revoked (crash between redeem and journal; DIST §3 L87 reconcile); (0.6) within §3.4.4's re-delivery window the card redeems its own stored g again; a later `console_pairing` create carries a new reservation above the record and is a new registration at that g, the old credential revoked (§3.4.2) |
 | `Registered` to this console, active | yes | Re-authorization of an expired/revoked credential (§3.6.3): same binding, `credential_generation + 1` |
 | `Registered` to this console | no | Requires `recovery: true` and action `console:devices.recover`; treated as recovery rotation (SEAM-13 §3.5); `key_epoch` must be greater |
+| (0.5) `Revoked` or `Transferred` | either | As the `Registered` rows above, for the `MK` check and the generation alike ((0.6) OD-CON-29 is settled: a new binding takes the card's reservation g, which the console accepts or refuses, §3.4.2, and the console never picks a generation; a `reauthorization` keeps the record's), except that a `reauthorization` of a `Transferred` record's binding is refused (`CON_OWNER_CONFLICT`): the transfer revoked it on the card. Never treated as a `Removed` tombstone, which only the console's own `DELETE` creates (§3.7.3) |
 | Card reports another console's binding (`agent` hint) and no transfer authorization | — | Allowed only as local transfer started by the node administrator (the card-side claim says so); console marks `transfer_in` |
+
+(0.5) [PROPOSED] The create request carries no claim kind, so the console derives it from `prior_binding`: absent is
+`console_pairing`; naming this console and the record's `binding_generation` is `reauthorization`; naming another
+console is `transfer`; naming this console with any other generation is `CON_OWNER_CONFLICT`. The different-`MK` row
+applies to every claim kind, a `transfer` included. (0.6) OD-CON-29 is settled (closed in draft): the generation of
+a new binding (`console_pairing` or `transfer`) is the card's reservation, `binding_floor` + 1, which the console
+accepts exactly or refuses (§3.4.2); the console never picks one. A `prior_binding` that names this console when the
+console holds no record for the node, or only a `Removed` tombstone, stays `CON_OWNER_CONFLICT`, permanently.
 
 Automation (`/nv-dev-core`) uses exactly this route with `expected_fingerprint` and `expected_request_nonce_sha256`
 obtained over trusted SSH [ARCH] (ADMIN §1.3 L70; DIST §3 L92); there is no approve-all action [ARCH] (DIST §3 L92).
@@ -423,7 +485,7 @@ Success body:
 | Field | Type | Meaning |
 |---|---|---|
 | `console_id`, `console_identity`, `console_role` | | pin and role |
-| `binding_generation`, `credential_generation`, `delegation_revision` | u64 | starting generations |
+| `binding_generation`, `credential_generation`, `delegation_revision` | u64 | starting generations; (0.6) for a new binding `binding_generation` is exactly the card's stored reservation g (below) |
 | `delegated_actions` | array | effective action set |
 | `credential_chain_der_b64` | array of base64 | leaf (key = `MK`, SAN `nvstx://mgmt/console/<console_identity>/node/<node_id>/binding/<binding_generation>`, SEAM-13 profile) + device-management CA |
 | `credential_not_after` | RFC 3339 | default issue + 7 d (SEAM-13 `mgmt_credential_ttl`) |
@@ -431,6 +493,21 @@ Success body:
 | `alg` | `{credential_sig: tstr, desired_state_sig: tstr}` (COSE/X.509 algorithm names) | actual algorithms used, recorded on both sides [ARCH] (MKT §14 L685) |
 | `channel_url` | URL | `https://<console>/v1/system/registered-devices/<node_id>/channel` |
 | `channel_params` | object | initial limits (§3.14.6) |
+
+(0.6) [PROPOSED] **Card checks on a success body** (OD-CON-29; SEAM-13 0.32 §3.16 "The `ConsoleBinding` subject",
+rules 1 and 2, which run in nv-stx-agent before the redeem batch):
+- **A new binding** (`console_pairing`, `transfer`) is activated only at exactly its pending record's stored g
+  (§3.5.1 key 6), and only while g is still the card's floor, that is while no later create has reserved above it.
+  A pending record a later create superseded (a second registration while one is pending) is refused alone with
+  `CON_OWNER_CONFLICT` and keeps counting in the floor; so is a success body, like a 201 (§3.4.2), that carries
+  another `binding_generation`, or whose credential leaf's SAN `/binding/<binding_generation>` segment (SEAM-13
+  §3.6) differs from the stored g.
+- **A re-authorization** follows rule 2: a binding a held `ConsoleBinding` entry covers is refused alone with
+  `ID_FLOOR_ROLLBACK`, a missing or stale revoked set with `ID_REVOCATION_FEED_STALE`, and a card with no feed at all
+  proceeds (§3.6.3).
+- **Refused alone** means nothing is journalled, the received credential is dropped and the node keeps its state.
+- **The redeem batch** that moves the record to `active` keeps key 6 and writes no key 22 or 23. The clamp map rides
+  only on reservation frames (§3.5.1).
 
 #### 3.4.5 Unattended enrollment
 
@@ -501,7 +578,7 @@ console-binding = {             ; record 0x8021 (critical)
   3: tstr,                      ; console_identity (expected SAN)
   4: console-pin,
   ? 5: bstr .size 16,           ; console_id (cs)
-  ? 6: uint,                    ; binding_generation (≥ 1)
+  6: uint,                      ; binding_generation (≥ 1); (0.6) in a pending record, the card's reservation g
   ? 7: uint,                    ; credential_generation (≥ 1)
   ? 8: uint,                    ; key_epoch at issue
   ? 9: [+ bstr],                ; credential chain, DER, leaf first
@@ -517,7 +594,21 @@ console-binding = {             ; record 0x8021 (critical)
   ? 19: uint,                   ; last accepted desired-state revision (§3.15.3)
   ? 20: transfer-pending,       ; §3.7.2
   ? 21: uint,                   ; revoked_credential_floor (highest revoked credential_generation)
+  ? 22: uint,                   ; (0.6) binding_floor read before this reservation (§3.4.2); key 6 = this + 1;
+                                ; present exactly when state = 0 (pending), absent in every other state
+  ? 23: revocation-clamps,      ; (0.6) cumulative ConsoleBinding clamp map at this reservation; present exactly
+                                ; when state = 0 (pending), absent in every other state (the decoder enforces both)
 }
+revocation-clamps = { * clamp-key => clamp-value }   ; (0.6) ≤ 64 entries (the cap); order and uniqueness from the
+                                                     ; deterministic encoding (map keys sorted bytewise, no duplicates)
+clamp-key = [
+  bstr .size 16,                ; id: the feed entry's RevocationId (SEAM-13 §3.16)
+  bstr .size 16,                ; subject: ConsoleBinding { node_id } without its bound, so this card's own node_id
+]
+clamp-value = [
+  uint,                         ; signed_bound: below_binding_generation as signed, at the apply that set the clamp (≥ 1)
+  uint,                         ; clamp: the bound the card enforces (1 ≤ clamp ≤ signed_bound; SEAM-13 §3.16 rule 3)
+]
 console-pin = { 1: trust-ref, ? 2: bstr .size 32 }   ; trust-ref: 0 provisioned | {1: SHA-256 of CA file}; 2: SPKI SHA-256
 consumed-claim = {              ; record 0x8020 (critical)
   1: bstr .size 16,             ; claim_id (nc)
@@ -534,13 +625,122 @@ Rules [PROPOSED]: the binding's move to `active`, the consumed claim, `IdentityF
 audit record are one journal batch, `fdatasync`ed before the card reports success [ARCH] (DIST §3 L87; ADMIN §1.1
 L36). `console register` (`POST /v1/system/console-bindings`, SEAM-17 §3.17.2) first writes this record in state
 0 `pending` with keys 1-4, 12, 14 and 15 only: key 2 `console_url`, key 3 the expected identity taken from
-`console_url`, key 4 `expected_trust` as `console-pin`, key 12 `requested_groups`, key 15 `channel_enabled`. It is
-written in one batch with its `console_pairing` `EnrollmentClaim` `0x8023` [ARCH] node creates binding records
-with the selected endpoint and expected trust (ADMIN §1.3 L62); layout [PROPOSED]. Keys 5-11, 13 and 16-18 are
+`console_url`, key 4 `expected_trust` as `console-pin`, key 12 `requested_groups`, key 15 `channel_enabled`; (0.6)
+and with keys 6, 22 and 23, the reservation (below). It is written in one batch with its `console_pairing`
+`EnrollmentClaim` `0x8023` [ARCH] node creates binding records
+with the selected endpoint and expected trust (ADMIN §1.3 L62); layout [PROPOSED]. Keys 5, 7-11, 13 and 16-18 are
 present exactly when the state is not `pending`, except on a record moved straight from `pending` to `removed`
-(§3.5.2, §6.2), which keeps only the pending keys; the redeem batch that moves the record to `active` sets them. A
-pending record sets no SEAM-13 floor. The device code and private keys are never in these payloads. Compaction
+(§3.5.2, §6.2), which keeps only the pending keys other than 22 and 23 (below); the redeem batch that moves the record to `active` sets them.
+(0.6) [PROPOSED] Key 6 left that list: every `0x8021` is written first by a new-binding create (`console_pairing`
+here, `transfer` in §3.7.1), which sets key 6 to its reservation, and every later frame of the record carries the same
+key 6 in every state. Keys 22 and 23 are present exactly on a frame in state `pending` (a reservation frame) and
+absent from every other frame: activation, the moves to and from `Transferring`, to `Revoked` and to `Removed` (a
+pending record moved to `removed` included), renewal, rotation and re-authorization (nv-stx's LOW-B on #707, replacing
+0.6's first-draft carry-forward). That keeps a no-op revoke's record comparison (SEAM-13 0.32 §3.3 item 8) and the
+Recovery class of a real revoke or unregister free of map changes. A re-authorization creates no `0x8021` and writes
+no key 22 or 23 value (SEAM-13 0.32 §3.16 rule 1).
+(0.6, replacing "A pending record sets no SEAM-13 floor") Every `0x8021` counts in the card's console-binding floor at
+its key 6, pending, expired and removed records included (SEAM-13 0.32 §3.16 "The `ConsoleBinding` subject"), and a
+pending record moved to `removed` keeps its g. The device code and private keys are never in these payloads. Compaction
 never drops a binding, its generations or consumed claims [ARCH] (MVP §3 L206).
+
+(0.6) [PROPOSED] **The reservation and the clamp map** (OD-CON-29, closed in draft; the rules are SEAM-13 0.32 §3.16
+"The `ConsoleBinding` subject", rules 1-3, which this seam cites and does not restate; this seam owns their encoding,
+the cap, the settled rule and the relief):
+- **Keys.** Key 6 of a pending record is the reservation g = key 22 + 1 (§3.4.2). Key 23 is the cumulative map from
+  (`id`, `subject`) to (signed bound, clamp) that SEAM-13 rule 3 records; its CDDL is `revocation-clamps` above. The
+  clamps that rule 3 holds in memory become durable in the next reservation's batch, inside that reservation's key 23.
+  A record's key 6 never changes after its reservation. A decoder refuses:
+  - a frame without key 6;
+  - a `pending` frame without key 22 or 23, or whose key 6 is not key 22 + 1;
+  - a frame in any other state that carries key 22 or 23;
+  - a map over the cap (more than 64 entries);
+  - an entry whose clamp is 0 or above its signed bound.
+- **Reservation frames are kept (fail closed).** The map lives only on reservation frames. Any SEAM-19 compaction or
+  fold of `0x8021`:
+  - keeps the newest reservation frame verbatim, even when a later frame of the same record moved it on;
+  - keeps the maximum key 6, which is the counting rule's input;
+  - never removes a reservation frame, by folding or otherwise, except by merging an older one into the two items
+    above, so the journal always still holds the maximum key 6 and the newest reservation frame (SEAM-13's "never to
+    absence").
+  A fold that kept only each record's newest frame would drop the map once its binding activated. A re-delivered
+  entry would then be re-clamped at the higher current floor. That fails closed, not open: the higher clamp covers
+  more generations, never fewer, so a binding reserved after the entry's first apply (CT-CON-56's B at 8) would be
+  refused re-authorization and denied by verifier consumers, an availability loss and never a security one. The frame
+  is kept because SEAM-13 consents to a fold of `0x8021` only on these conditions (SEAM-13 0.32 §3.16 "The
+  `ConsoleBinding` subject" and §13 item 5; nv-stx's #707 SEAM-19 conditions, (c) as corrected by its LOW-B):
+  - (b) the fold's check proves, on the full journal and on the folded one, equal values of the maximum
+    `binding_generation` over every `0x8021` (removed and expired reservations included), each (`id`, `subject`)'s
+    signed bound and clamp, and each binding's latest state and `revoked_credential_floor`;
+  - (c) it never drops the frame that carries the clamp map, on which rule 3's "never lowered" and "what enforcement
+    reads" depend.
+- **The authoritative map** is key 23 of the newest reservation frame: the `pending` frame with the highest key 6.
+  Only reservations raise the floor and each takes floor + 1, so that frame is the latest reservation. It is never
+  "the latest frame in journal order", which would be an activation or a revoke carrying no map.
+- **Cap.** At most 64 entries. An entry encodes in at most 54 bytes: the key `[bstr16, bstr16]` is 35, and the value
+  `[u64, u64]` is at most 19. A full map is therefore at most 3,458 bytes (64 × 54, plus a 2-byte map header).
+  - Only a `pending` frame carries the map. It holds no credential chain (that arrives at redeem). Its largest other
+    field is key 2 `console_url`, which alone is at most 2,048 bytes (about 2 KiB; 2,052 encoded with its key and
+    3-byte string header). Key 3, the identity taken from it, is at most 253 bytes (§3.4.2
+    `expected_console_identity`; 256 encoded). The remaining pending keys (1, 4, 6, 12, 14, 15, 22 and the outer map
+    header) take at most 151 bytes (key 12 counted at its 16-group limit with 2-byte codes). With a full map (3,459
+    encoded with its key) a pending frame is therefore at most 3,459 + 2,052 + 256 + 151 = 5,918 bytes, about
+    5.8 KiB.
+  - The largest frame without a map is an active binding with its P-256 chain (SEAM-13 §3.6: `MK` and `MTK` are
+    ECDSA P-256). That is about 1.5 KiB DER for the leaf and the issuing CA, plus the same key 2 and key 3 (up to
+    2,308 bytes) and under 0.5 KiB of other fields, about 4.2 KiB.
+  - Both stay within this seam's binding bound of ≤ 8 KiB with chain (§8, the core-owned mutable state row) and far
+    under the NVJ1 frame's `MAX_PAYLOAD` of 65,536 B (`nv-stx-journal`). Sizes are ASSUMED, from the encodings stated
+    here.
+  - A credential algorithm with larger certificates (for example a post-quantum chain) re-checks this bound before
+    it is adopted (nv-stx's SEAM-19 condition (d) on #707).
+  - At a reservation the card writes the authoritative map plus the clamps applied since, less every settled entry
+    (pruning, below). The reservation is refused with `CON_CLAMP_MAP_FULL` when the map it must write would hold more
+    than 64 entries after settled entries are pruned; a map of exactly 64 that this reservation does not grow is
+    written and the reservation succeeds. A refused create is refused alone, before any journal write, and nothing is
+    sent (§3.4.1, §6.1). This fails closed and costs availability only.
+- **g_min.** The lowest key 6 over every `0x8021` in state `pending` (superseded ones included, which is
+  conservative), `active`, `transferring` or `revoked`; `binding_floor` + 1 when there is none. These are the
+  bindings the card could still activate or re-authorize. The feed never writes a `0x8021` state: the only writers
+  of `→ Revoked` are the local revoke route, `con.binding.console_revoked` and §3.7.1's completing batch (§3.6.2). So
+  every `revoked` record was revoked outside the feed and could still be re-authorized (§3.6.3), and a binding
+  revoked only by the feed is still `active` in its record and counted. No cause field is needed.
+- **Settled entries** (an exception to SEAM-13 0.32 §3.16 rule 3's "no reservation commits while an applied entry's
+  clamp is not durable", co-decided with nv-stx7 under OD-CON-29; SEAM-13's pointer to it is SEAM-13 0.33 (owed)). An
+  entry whose signed bound is ≤ g_min is settled. It needs no stored clamp, and neither the current reservation nor
+  any later one writes it (pruning: it is left out of the key 23 the reservation writes), so rule 3's durability duty
+  is met by irrelevance, not by a write. It is safe because:
+  - g_min never decreases. A reservation is `binding_floor` + 1, above every held generation; a binding leaves the
+    set only through `removed`; and `Active → Revoked` and `Revoked → Active` keep the generation.
+  - (1) Enforcement and rule 2 read a settled entry's signed bound, which is ≤ g_min, so it covers no generation the
+    card holds or could activate or re-authorize.
+  - (2) "Settled" is re-evaluated against the current g_min at each reservation, and an entry is never un-settled,
+    because g_min only rises.
+  - (3) A later copy of a settled or pruned `id` is a first apply: clamp = min(signed bound, floor + 1), stored only
+    when its signed bound is > g_min. A raised copy of a settled entry whose new signed bound is > g_min is therefore
+    the one way a settled `id` re-enters the map, and then max(stored, min(new, floor + 1)) equals the first-apply
+    value. Any re-apply of a settled entry clamps to ≤ its signed bound ≤ g_min and covers nothing held.
+  - Like every re-clamp at a higher floor, these re-applies fail closed, never open: a higher clamp only covers more
+    generations (the fold bullet above). Pruning is a reservation's own write, not a fold of `0x8021`, so SEAM-13's
+    consent conditions (b) and (c) (stated there) are untouched by it: the newest reservation frame, which a fold
+    keeps verbatim, is the one that already leaves the settled entries out.
+  - An entry still in the current verified set but missing from the map, and not settled, is clamped as a first
+    apply at the current floor (SEAM-13 rule 3).
+  - Settling and pruning touch only the clamp map, never the in-memory revoked set.
+- **Relief.** The in-contract relief for a full map of legitimate entries is the node administrator unregistering
+  stale `Revoked` bindings (`DELETE`, §3.7.3: `Revoked → Removed`), which raises g_min and settles the entries below
+  it. Any other operator relief must never drop the clamp of an entry that the current verified set holds, and must
+  be audited; none is defined, so a full map otherwise stays a stated residual (OD-CON-29).
+- **Versions.** `payload_version` stays 1: no writer of `0x8021` exists yet (WP-D0-10, and
+  `schemas/records/con/` does not exist), so no record of the earlier shape can be on any card.
+
+(0.5) [PROPOSED] **The `transfer` claim.** The `0x8023` kind-2 body is this seam's (SEAM-17 §3.13.1 defines the
+envelope; the body's CDDL comes into this file with the binding code). It holds at least the claim ID, the old
+binding's `binding_id`, a state (pending, consumed, cancelled, or aborted on expiry or denial) and, for a §3.7.2
+offer, the `ta_id` and the authorization's `not_after`. Key 20 `transfer-pending` names that claim while the binding
+is `Transferring`. A claim that holds a `ta_id` is kept at least until `not_after` + 24 h, the same margin as key 6
+above, so it outlives the authorization: §3.7.2 step 2's held-`ta_id` check cannot lapse while the authorization
+could still be accepted, after a re-authorization (same `binding_generation`) too.
 
 #### 3.5.2 Binding lifecycle (card)
 
@@ -548,12 +748,15 @@ never drops a binding, its generations or consumed claims [ARCH] (MVP §3 L206).
 stateDiagram-v2
   [*] --> Pending: console register (pending binding + console_pairing claim journaled, SEAM-17 §3.17.2)
   Pending --> Active: redeem success journaled
-  Pending --> Removed: claim cancelled, denied or expired (no credential issued, no floor set)
+  Pending --> Removed: claim cancelled, denied or expired (no credential issued, keeps its generation in the floor, 0.6)
   Active --> Transferring: transfer started (local or owner-authorized §3.7.2)
   Transferring --> Active: transfer aborted or expired
   Transferring --> Revoked: new binding with another console activated (same journal batch)
+  Transferring --> Revoked: credential revoked (local or console), cancelling the pending transfer in the same journal batch (0.5)
+  Transferring --> Removed: local unregister (DELETE), cancelling the pending transfer in the same journal batch (0.5)
   Active --> Revoked: credential revoked (local or console), or card-side revoke
   Revoked --> Active: re-authorization with the same console (§3.6.3)
+  Revoked --> Revoked: (0.6) defence only, local revoke only - raises key 21 to the binding's own credential_generation, fires at most once (§3.7.1)
   Active --> Removed: local unregister (DELETE)
   Revoked --> Removed: local unregister
   Removed --> [*]
@@ -562,6 +765,55 @@ stateDiagram-v2
 [ARCH] At most one active binding per card by default; a PDK and a production console never both own a card
 (ADMIN §1.3 L68; DIST §2.2 L71). [PROPOSED] The card refuses to activate a second binding while one is `Active` or
 `Transferring` unless the new binding's journal batch revokes the old one atomically.
+
+**Leaving `Transferring` (0.5)** [PROPOSED]. [ARCH] Revocation works with the console offline, and there is no
+indefinite offline management authority (ADMIN §1.3 L74); rebinding needs the owner workflow or local recovery
+(DIST §3 L96). A transfer in progress therefore never blocks a revocation or an unregister:
+- **Allowed as in `Active`.** A binding in `Transferring` can have its credential revoked (locally by the node
+  administrator, or by the console through the card's handler; §3.6.2) or be unregistered (§3.7.3), exactly as in
+  `Active`. A transfer never makes either one refused.
+  At the host-journal audit floors and the state budget, the batch is classified as SEAM-13 §3.3 item 8 says (below).
+- **The transfer is cancelled in the same batch.** The binding's `0x8021` change, the `transfer` claim's `0x8023`
+  moving to cancelled (§3.7.1; for a §3.7.2 offer, the claim carries the `ta_id`), the audit record and the operation's own records
+  are one batch. That batch carries no record of another operation. A §3.7.1 local transfer's own SEAM-17 operation
+  is ended as cancelled in a later batch of its own (SEAM-17's operation rules), so the exit stays within SEAM-13
+  §3.3 item 8's batch rule. Cancelling is the fail-safe choice: a §3.7.2 transfer was started by the console whose credential may
+  now be revoked, and one in progress must never complete toward a console that console chose. It also means console A
+  can end a local transfer away from itself by revoking its own credential. That is deliberate (fail-safe over
+  availability). The node administrator then unregisters and registers with the new console (floors kept; (0.6) the
+  new binding takes the card's reservation, §3.4.2).
+- **A cancelled transfer never activates a binding.** The §3.7.1 completing batch (new binding, old binding `Revoked`,
+  consumed claim, audit) commits only if, read under the journal's single writer at commit, the old binding is still
+  `Transferring` and the `transfer` claim it names is still pending. Otherwise the redeem response is discarded,
+  nothing is journalled and the received credential is dropped (the `MK` never left the card). The revoke and
+  unregister batches re-check the same state, so whichever batch commits first wins. If the completion won, the old
+  binding is already `Revoked` (transferred): a revoke of it changes nothing and returns the binding's current view
+  (state `revoked`; SEAM-17 owns the route's response), and a `DELETE` of it moves it
+  `Revoked → Removed` as for any revoked binding (floors kept). Neither touches the new binding; revoking or
+  unregistering that is a separate request. An abort or expiry (`Transferring → Active`) commits under the same
+  precondition, so it never follows a revoke, an unregister or a completion. This precondition is the guard; the
+  cancelled `0x8023` is its record.
+  Stopping the poll alone would not do: §3.5.2's one-active-binding rule no longer applies once the old binding is
+  `Revoked` or `Removed`.
+- **The new console.** After the batch the card stops polling console B and cancels its pending device authorization
+  there when reachable (§3.4.7, `device_code` + PoP; the cancelled `0x8023` keeps its sealed `device_code` until the
+  authorization's TTL). An approved or unreachable authorization expires instead. A `RegisteredDevice` that console B
+  created from a redeem the card discarded never connects (liveness `NeverConnected`, then `Unreachable`), grants
+  nothing on the card, and is removed by B's administrator (§3.7.3).
+- **Floors and what comes next.** The `revoked_credential_floor` and the binding's floors are kept (§3.6.2, §3.7.3). A
+  discarded §3.7.2 `TransferAuthorization` is never accepted again: its `ta_id` stays in the cancelled claim for the
+  retention §3.5.1 sets, and §3.7.2 step 2 refuses a `ta_id` the card already holds. From `Revoked` the next step is
+  re-authorization with the same console (§3.6.3) followed by a new transfer, or unregister and a new registration.
+  From `Removed`, only a new registration.
+- **Audit.** The batch's audit record (`con.binding.revoked` or `con.binding.removed`, §3.25) also carries the cancelled
+  claim's ID, the `ta_id` for a §3.7.2 offer, and the initiator side (`local` or `console`).
+- **Class at the audit floors (SEAM-13 §3.3 item 8).** The `transfer` claim's cancellation written in these two batches
+  is Recovery-class: `transfer` is one of SEAM-23's claim kinds (SEAM-17 §3.17.1, codes 1-3), so SEAM-23 classifies it as
+  that record's owning seam. The batch therefore keeps the class of its binding change. The binding changes
+  `Transferring → Revoked` and `Transferring → Removed` are Recovery-class only once SEAM-13 lists them as `Recovery`
+  rows (SEAM-13 0.31, requested in §11). Until then SEAM-13's mapping rule would make every operation that can write
+  them ordinary, the `Active` revocation included. For that reason this change lands with SEAM-13 0.31 or after it, and
+  no writer implements these exits before both are on main.
 
 #### 3.5.3 Action groups and delegation
 
@@ -616,15 +868,64 @@ The console issues `credential_generation + 1` and returns the chain. The card j
 `credential.overlap_s` (default 1 h). The console accepts the previous generation only for HELLO during the overlap
 and revokes it on the first HELLO with the new one or at overlap end.
 
+(0.6) [PROPOSED] **Renewal reads the feed** (OD-CON-29; this closes the point SEAM-13 0.32 §3.16 and §13 item 5 left
+open with this seam). Before it journals the new credential, the card runs SEAM-13 0.32 §3.16 rule 2's feed check on
+the active binding, in nv-stx-agent:
+- a binding a held `ConsoleBinding` entry covers (at its clamped bound): `ID_FLOOR_ROLLBACK`;
+- the revoked set missing, or older than `identity.feed.max_staleness_s`: `ID_REVOCATION_FEED_STALE`;
+- a card with no feed at all: the renewal proceeds.
+
+A refusal is refused alone: nothing is journalled and the received credential is dropped. Renewal makes no
+reservation (rule 1 applies to new bindings only).
+
 #### 3.6.2 Revocation
 
 | Initiator | Route | Effect |
 |---|---|---|
-| Console administrator | `POST S/registered-devices/{device_id}/credentials/revoke` | Console records the generation as revoked, drops the per-device queue, sends `SESSION_ERROR(CON_CREDENTIAL_REVOKED)`, closes; refuses HELLO with any generation ≤ revoked; device `registration_state = Revoked` |
-| Node administrator (card) | `POST S/console-bindings/{id}/credentials/revoke` (SEAM-17; local, works with the console offline) | Card journals `revoked_credential_floor`, closes the channel, rejects any frame bearing that generation; sends `con.binding.released` if connected |
+| Console administrator | `POST S/registered-devices/{device_id}/credentials/revoke` | Console records the generation as revoked, drops the per-device queue, sends `SESSION_ERROR(CON_CREDENTIAL_REVOKED)`, closes; refuses HELLO with any generation ≤ revoked; device `registration_state = Revoked`. (0.5) The card, on that `SESSION_ERROR` or on a HELLO refused with `CON_CREDENTIAL_REVOKED`, journals its `0x8021` → `Revoked` with `revoked_credential_floor` at the session's own `credential_generation`, from `Active` or `Transferring` (cancelling a pending transfer, §3.5.2 "Leaving `Transferring`"), only for the session's own binding (HELLO key 6) and only when that generation is its current one (below). (0.5) The console revokes every `credential_generation` up to the highest it issued for the binding |
+| Node administrator (card) | `POST S/console-bindings/{id}/credentials/revoke` (SEAM-17; local, works with the console offline) | Card journals `revoked_credential_floor`, closes the channel, rejects any frame bearing that generation; sends `con.binding.released` if connected ((0.5) reason `revoked`) |
 
 After revocation the card stops reconnecting (no backoff loop) until a local re-authorization or unregister
 [PROPOSED]; this keeps the default "no indefinite offline management authority" [ARCH] (ADMIN §1.3 L74).
+
+(0.5) [PROPOSED] The card writes a console-initiated revocation through one handler of its own, the named operation
+`con.binding.console_revoked` for SEAM-13 §3.3 item 8's mapping test, never through a route a caller selects. ((0.6)
+`con.binding.console_revoked` is a SEAM-23 operation name for that handler, not a SEAM-18 audit kind; the handler's
+audit event is `con.binding.revoked`, §3.25. nv-stx's #694 review; SEAM-13 0.33 (owed) says the same on its side.) It is
+the "card-side revoke" of §3.5.2's `Active → Revoked` edge: the card has no other writer of `→ Revoked` than this
+handler, the node administrator's revoke route and §3.7.1's completing batch. It acts only on a
+`SESSION_ERROR(CON_CREDENTIAL_REVOKED)` or HELLO refusal received in a session whose server passed the `console-pin`
+check (§3.10). It acts only on the binding the session was opened for, the `0x8021` record whose `binding_id` is the
+session's HELLO key 6, and only while that record is `Active` or `Transferring` and the session's `credential_generation`
+is its current one, so a late notice in an earlier binding's session never touches a binding that replaced it. The floor
+it writes is that generation, never a value taken from the message. A `CON_CREDENTIAL_REVOKED` in a session of an
+older generation of the same binding (the `credential.overlap_s` window after a renewal, §3.6.1) writes nothing and
+moves the channel to `Backoff`, not `Revoked`. The card then reconnects with its current generation, and the console,
+which revokes every generation it issued for the binding, refuses that HELLO with `CON_CREDENTIAL_REVOKED`; the handler
+acts on that refusal. The card sends HELLO only with its journalled current generation (§3.6.1), so a HELLO refusal
+always concerns the current one. Any other `SESSION_ERROR` code (`CON_BINDING_STALE` included),
+a transport loss or a `GOAWAY` changes neither the binding nor a pending transfer.
+
+On the console side, `con.binding.released` carries the card's reason (§3.13: `transferred`, `revoked` or `removed`),
+because the same notice ends a completed transfer (§3.7.1) and a revocation or unregister. The console sets the
+device's `registration_state` from it, from `Registered` or `Transferring` only: `transferred` gives `Transferred`;
+`revoked` and `removed` give `Revoked`. On any of the three the console revokes every `credential_generation` up to the
+highest it issued for the binding (its own value, never one from the message), so HELLO with any of those generations
+is refused; only a later re-authorization or registration issues a usable one. A card's notice never creates the
+`Removed` tombstone, whose approval row accepts any `MK` (§3.4.3); only the console's own `DELETE` does (§3.7.3). A
+reason outside 1-3, or a missing body, changes nothing and is audited (`con.channel.rejected`, §3.25). The console sets `Transferring` only from
+`Registered`, when the card accepts its §3.7.2 offer or reports a transfer start (`BindingNotice`, §3.13), and returns
+it to `Registered` only from `Transferring`, when its own authorization expires or is denied or the card reports the
+transfer aborted (`BindingNotice`).
+Without that message the record keeps its state, and its liveness turns `Stale` and then `Unreachable`. This is
+bookkeeping only: the card's floor already refuses the revoked generation.
+
+(0.6) [PROPOSED] **The mirror rule** (OD-CON-29; SEAM-13 0.32 §3.16 rule 3 depends on it and §13 item 5 asks it of
+this seam). Each console revocation of a binding that reaches the revocation feed as a `ConsoleBinding { node_id,
+below_binding_generation }` entry (mirrored from CON for verifier consumers) reaches it under a new `RevocationId`, or
+under an existing `id` only with a strictly higher signed `below_binding_generation`. It is never folded into an `id`
+whose signed bound is already at or above the new one: the signed state would not change, the card would keep the
+old clamp, and a feed-revoked binding could stay re-authorizable, which fails open.
 
 #### 3.6.3 Expiry and re-authorization [PROPOSED] (OD-CON-11)
 
@@ -634,12 +935,23 @@ If the credential expired (for example the card was offline longer than its life
 `credential_generation + 1`, approval by a console administrator with fingerprint confirmation. There is no grace
 renewal with an expired credential.
 
+(0.6) [PROPOSED] (OD-CON-29; SEAM-13 0.32 §3.16 rule 2) A re-authorization reserves nothing. A binding that a held
+`ConsoleBinding` entry covers (at its clamped bound) is not re-authorizable: the card refuses the redeem alone with
+`ID_FLOOR_ROLLBACK`, or with `ID_REVOCATION_FEED_STALE` while the revoked set is missing or stale, and only a new
+binding, reserved by the card (§3.4.2), restores management. A binding revoked outside the feed (the local revoke
+route, or `con.binding.console_revoked`, §3.6.2) stays re-authorizable when no entry covers it, at its own
+generation.
+
 #### 3.6.4 Key rotation
 
 `MK` rotation is SEAM-13's (continuity vs recovery rotation). Over this seam: continuity rotation uses
 `ChannelOp::Named("con.key.rotate")` carrying the new CSR and SEAM-13 `RotationStatement`; the console issues a
 credential for the new key with `credential_generation + 1` and records `key_epoch + 1`. Recovery rotation (for
 example after development exit, PDE §3 L68) goes through re-authorization (§3.6.3) with `recovery: true` [PROPOSED].
+(0.6) [PROPOSED] (OD-CON-29) Continuity rotation runs the same feed check as renewal (§3.6.1) on the active binding
+before it journals the new credential: `ID_FLOOR_ROLLBACK` when an entry covers it, `ID_REVOCATION_FEED_STALE` when
+the revoked set is missing or stale, and it proceeds on a card with no feed; it reserves nothing. Recovery rotation is
+a re-authorization and follows §3.6.3.
 
 ### 3.7 Transfer, unregister, console loss and replacement
 
@@ -654,24 +966,44 @@ console's card (ADMIN §9.5 L330).
 
 `sudo nv-stxctl console transfer --url URL [pin options]` creates a claim of kind `transfer` and runs §3.4 against
 the new console. The old binding enters `Transferring`: only `observe` requests are honoured from the old console.
-On redeem success the card writes, in one batch: new binding (`binding_generation = old + 1`), old binding
-`Revoked`, consumed claim, audit. The old console sees `con.binding.released` if connected, otherwise HELLO
-rejection (`CON_BINDING_STALE`) when it is next contacted [PROPOSED].
+On redeem success the card writes, in one batch: new binding (`binding_generation` = (0.6) the reservation g of its
+pending `0x8021`, §3.4.2, replacing 0.5's "old + 1"), old binding `Revoked`, consumed claim, audit. (0.6) [PROPOSED]
+Like every write that moves a binding to `Revoked`, the completing batch sets the old binding's
+`revoked_credential_floor` (key 21) to its current `credential_generation`. A later revoke of that binding therefore
+changes nothing (§3.5.2). SEAM-23 states both halves (nv-stx's LOW-A on #707):
+- The completion batch sets key 21, so the next edge is unreachable.
+- That edge is still listed as a defence transition, Revoked → Revoked:
+  - it is taken by the local revoke route only (SEAM-13 0.32 r2 Recovery row);
+  - its only change raises `revoked_credential_floor` to the binding's own `credential_generation` (never above it);
+  - every other field is unchanged;
+  - it fires at most once per binding (the next revoke is a no-op).
+
+(0.6) [PROPOSED] (OD-CON-29) The transfer's create reserves exactly like a pairing (§3.4.1): the new binding's pending `0x8021` (claim kind
+`transfer`) carries g = `binding_floor` + 1, the stored floor and the clamp map, journalled before the create leaves
+for the new console, with the same three refusals before it. The old console sees `con.binding.released` (0.5: reason `transferred`) if
+connected, otherwise HELLO rejection (`CON_BINDING_STALE`) when it is next contacted [PROPOSED]. (0.5) The completing batch
+commits only while the old binding is still `Transferring` and the claim still pending. A revocation or unregister
+during the transfer cancels it (§3.5.2 "Leaving `Transferring`").
 
 #### 3.7.2 Owner-authorized transfer [PROPOSED] (OD-CON-14)
 
 Only when the binding's effective set includes group 8 `transfer` (opt-in at registration, never default):
 
 1. Console A: `POST S/registered-devices/{device_id}/transfer` `{to_console_url, to_console_identity, to_console_spki_sha256?, ttl_s ≤ 3600}` → `TransferAuthorization` = COSE_Sign1 (desired-state key) over `{ta_id, node_id, binding_generation, from_console_id, to_console_identity, to_pin, not_after, nonce}`.
-2. Console A sends it as `ChannelOp::Named("con.transfer.offer")`; the card checks the signature against its pinned desired-state key and the generations, stores `transfer-pending`, enters `Transferring`.
+2. Console A sends it as `ChannelOp::Named("con.transfer.offer")`; the card checks the signature against its pinned desired-state key and the generations, stores `transfer-pending`, enters `Transferring`. (0.5) It refuses an authorization whose `not_after` has passed or lies more than 3600 s plus SEAM-13's `identity.max_clock_skew_s` ahead on its trusted clock (OD-CON-22), and a `ta_id` it already holds, including one that a cancelled transfer discarded (§3.5.2 "Leaving `Transferring`").
 3. The card runs §3.4 against console B with `transfer_authorization` attached; console B's administrator still approves with fingerprint confirmation.
-4. Completion as §3.7.1. Expiry or denial returns the old binding to `Active`.
+4. Completion as §3.7.1. Expiry or denial returns the old binding to `Active`. A revocation or unregister cancels it (0.5, §3.5.2).
+
+(0.6) [PROPOSED] (OD-CON-29) The `binding_generation` in step 1's `TransferAuthorization` names console A's
+**active** binding generation, never a reservation. Step 3 reserves for console B as §3.7.1 does. On expiry or
+denial the old binding returns to `Active`, and B's pending record stays and keeps counting in the floor, after it
+moves to `removed` too (§3.5.1; SEAM-13 0.32 §3.16 rule 1).
 
 #### 3.7.3 Unregister and removal
 
 | Side | Action | Effect |
 |---|---|---|
-| Card | `DELETE S/console-bindings/{id}` (local) | Binding `Removed`; channel closed; floors kept; local management unchanged [ARCH] (ADMIN §1.3 L62; ADMIN §8 L259) |
+| Card | `DELETE S/console-bindings/{id}` (local) | Binding `Removed`; (0.5) `con.binding.released` (reason `removed`) if connected, then channel closed; floors kept; local management unchanged [ARCH] (ADMIN §1.3 L62; ADMIN §8 L259) |
 | Console | `DELETE S/registered-devices/{device_id}` | Revokes the credential if not revoked; record becomes a `Removed` tombstone keeping `node_id`, `MK` SPKI SHA-256 and generation floors; never touches the card's data |
 
 #### 3.7.4 Console loss
@@ -957,11 +1289,12 @@ drops) [PROPOSED]:
 | 5 | `UploadProgress` | `upload_id`, verified bytes |
 | 6 | `CoreRestartImminent` | `upgrade_id` (`OperationId`, `op_…`, of the SEAM-19 `CoreUpgrade` record, §3.3) (best effort before the updater restarts the core) |
 | 7 | `CredentialInstalled` | `credential_generation` |
-| 8 | `BindingNotice` | binding state change made locally (revoke, transfer start, unregister) |
+| 8 | `BindingNotice` | binding state change made locally (revoke, transfer start, unregister; (0.5) transfer abort or expiry) |
 | 9 | `Coalesced` | `dropped` count |
 
 Card-originated `REQUEST`s use `ChannelOp::Named` and only these names: `con.credential.renew` (§3.6.1),
-`con.key.rotate` (§3.6.4), `con.binding.released` (notice before close). The console rejects any other name with
+`con.key.rotate` (§3.6.4), `con.binding.released` (notice before close; (0.5) [PROPOSED] body `{1: reason}`, `reason`
+1 `transferred`, 2 `revoked`, 3 `removed`, §3.6.2). The console rejects any other name with
 `CON_ACTION_NOT_DELEGATED` [PROPOSED].
 
 Console-originated named operations defined by this seam (all other console-originated requests are node routes or
@@ -1017,6 +1350,7 @@ stateDiagram-v2
   Handshaking --> CredentialExpired: ID_CERT_EXPIRED
   Connected --> Backoff: transport lost, GOAWAY, missed heartbeats
   Connected --> Revoked: SESSION_ERROR revoked
+  Connected --> Backoff: SESSION_ERROR revoked for an older generation of the binding (0.5)
   Backoff --> Connecting: timer
   Revoked --> Connecting: local re-authorization succeeded
   CredentialExpired --> Connecting: local re-authorization succeeded
@@ -1764,11 +2098,12 @@ details below are [PROPOSED]:
 | `con.enrollment.requested` | create accepted | `dz`, `node_id`, fingerprint, source address, requested actions |
 | `con.enrollment.key_conflict` | a create for a `node_id` that already has a pending request with a different key (§3.4.6) | `node_id`, both fingerprints, source addresses |
 | `con.enrollment.lookup_throttled` | failed `user_code` lookup budget exhausted (§3.4.6) | principal, count |
+| `con.enrollment.superseded` | (0.6) the console supersedes its own unredeemed reservation for a node under the same `MK` and cancels the old device authorization (§3.4.2 condition (d); OD-CON-29) | `node_id`, fingerprint, old and new `dz`, the superseded and the accepted `binding_generation` |
 | `con.enrollment.approved` / `rejected` / `expired` | ceremony transitions | `dz`, approver principal, delegated actions, reason |
 | `con.card.registered` | redeem success | `node_id`, binding and credential generations, console role |
-| `con.binding.renewed` / `revoked` / `transferred` / `removed` | credential and binding changes | generations, initiator side |
+| `con.binding.renewed` / `revoked` / `transferred` / `removed` | credential and binding changes | generations, initiator side; (0.5) for a revocation or removal that cancels a transfer (§3.5.2 "Leaving `Transferring`"), the cancelled claim's ID and, for a §3.7.2 offer, its `ta_id`. (0.6) [PROPOSED] A no-op revoke or unregister (the binding is already in the target state, SEAM-13 0.32 §3.3 item 8) uses the route's own kind (`revoked` or `removed`) with the detail `unchanged = true` and the binding's current state and generations. It is one J1 `AuditOnly` event at `normal`, `warn` and `mutation-floor`, and none at `recovery-floor` (nv-stx3's SEAM-18 ruling, recorded in SEAM-13 0.32 §13 item 5). A failed write of it changes neither the route's answer nor its code |
 | `con.channel.session` | every session open/close, never sampled (A1 audit, path C1; only debug logs may be sampled [ARCH] (MVP §16 L1195; SEAM-18 INV-TEL-03); the card's reconnect backoff, §3.14.4, bounds the rate) | `cn`, replica, close reason |
-| `con.channel.rejected` | §3.12 rejections of classes 2-4 | code, `node_id`, `request_id` |
+| `con.channel.rejected` | §3.12 rejections of classes 2-4; (0.5) a `con.binding.released` the console cannot read (reason outside 1-3 or no body, §3.6.2) | code, `node_id`, `request_id` |
 | `con.artifact.imported` / `verified` / `rejected` | import pipeline | digest, kind, source, precheck statuses |
 | `con.rollout.state_changed` | each `DeviceRollout` transition | `dj`, `node_id`, from/to, wait reason, error code |
 | `con.job.created` / `cancelled` / `completed` | job lifecycle | counts |
@@ -1867,6 +2202,7 @@ keys follow SEAM-19 §3.10 (`snake_case` dotted paths, quantities carry their un
 | INV-CON-52 | The console never competes with an existing DPF, network or fleet owner's reconciliation; bare-package installation and empty-host recovery do not depend on any controller | [ARCH] (MVP §3 L212; NVI §2 NVI-04 L43); exclusion mechanism [PROPOSED] (OD-CON-28) | CT-CON-52 |
 | INV-CON-53 | New installations and updates require trust evidence within the configured maximum age; restoring a console store or an old policy snapshot cannot revive a revoked release | [ARCH] new installations and updates need trust evidence within the configured maximum age, with rollback/freeze protection (MKT §13 L667); a restored console store or old policy snapshot never revives a revoked release in the baseline [PROPOSED] (stated by the architecture for confidential deployments, MKT §13 L667); console-side gate [PROPOSED] | CT-CON-53 |
 | INV-CON-54 | A pending enrollment request is superseded or cancelled only by a newer request signed by the same card key or by the card itself with its device code and proof of possession; requests under another key for the same `node_id` never cancel it | [PROPOSED] (keeps the bounded enrollment of MVP §15 L1023 available under the floods of MVP §18 L1340) | CT-CON-54 |
+| INV-CON-55 | (0.5) A binding in `Transferring` can have its credential revoked or be unregistered exactly as in `Active`. A transfer never makes either one refused; at the host-journal audit floors and the state budget the batch is classified as SEAM-13 §3.3 item 8 says. Either one cancels the pending transfer in the same journal batch. A transfer completes only if, at commit, its old binding is still `Transferring` and its claim still pending, so a cancelled transfer never activates a binding, and a discarded `ta_id` is never accepted again | [ARCH] revocation works with the console offline; no indefinite offline management authority (ADMIN §1.3 L74); rebinding only through the owner workflow or local recovery (DIST §3 L96) + [PROPOSED] the two transitions and the commit precondition (§3.5.2) | CT-CON-55 |
 
 ## 5 Versioning and compatibility
 
@@ -1926,6 +2262,7 @@ already lists keep their kinds.
 | 30 | `CON_SCHEMA_UNSUPPORTED` | `invalid_argument` | `no` | Unknown enrollment schema major |
 | 31 | `CON_SESSION_SUPERSEDED` | `transport_failure` | `client_restart` | A newer session for the device took over |
 | 32 | `CON_CACHE_EXHAUSTED` | `resource_exhausted` | `after_change` | Cache cannot admit without evicting pinned entries |
+| 33 | `CON_CLAMP_MAP_FULL` | `resource_exhausted` | `after_change` | (0.6, OD-CON-29) The `ConsoleBinding` clamp map a new-binding reservation must write would hold more than 64 entries after settled entries are pruned (§3.5.1; a map of exactly 64 that the reservation does not grow succeeds). The reservation is refused alone at the card, before any journal write, and nothing is sent; never retried automatically, it needs operator action (§3.5.1 relief) |
 
 HTTP status: every CON code uses the SEAM-20 §3.21 per-kind status, except these per-code `http` overrides declared
 in `con.v1.toml` [PROPOSED] (SEAM-20 §3.21 allows per-code overrides; they need SEAM-20 §3.6 approval):
@@ -1933,7 +2270,9 @@ in `con.v1.toml` [PROPOSED] (SEAM-20 §3.21 allows per-code overrides; they need
 OD-CON-04), `CON_AUTHORIZATION_EXPIRED` 410, `CON_ENROLLMENT_BUDGET_EXHAUSTED` 429 (a per-caller pre-authentication
 budget, like `ADM_PREAUTH_BUDGET` in SEAM-20 §3.21). §3.4.4 and §3.4.6 use these values.
 
-Reused codes: `ID_KEY_POSSESSION_FAILED`, `ID_CERT_EXPIRED`, `ID_TIME_UNTRUSTED`, `ID_FLOOR_ROLLBACK` (SEAM-13);
+Reused codes: `ID_KEY_POSSESSION_FAILED`, `ID_CERT_EXPIRED`, `ID_TIME_UNTRUSTED`, `ID_FLOOR_ROLLBACK`, (0.6)
+`ID_REVOCATION_FEED_STALE` (SEAM-13); (0.6) `DM_GENERATION_OVERFLOW` (SEAM-02, §3.4.1, the card's local route
+only; the console answers a sent `binding_floor` = `u64::MAX` with `CON_OWNER_CONFLICT`, §3.4.2);
 `DEP_*` verification codes (SEAM-19) carried unchanged inside rollout errors; `ERR_IDEMPOTENCY_*`,
 `ERR_OUTCOME_UNKNOWN`, `ERR_NOT_AVAILABLE`, `ERR_UNKNOWN_REQUIRED_CAPABILITY` (SEAM-20).
 
@@ -1941,8 +2280,8 @@ Reused codes: `ID_KEY_POSSESSION_FAILED`, `ID_CERT_EXPIRED`, `ID_TIME_UNTRUSTED`
 
 | Situation | Behaviour | Tag |
 |---|---|---|
-| Console unreachable at `console register` | The registration operation fails with the TLS/transport code. In one batch the pending `console_pairing` claim ends unconsumed and the pending `0x8021` binding is set to `removed`. No credential, generation or floor is written, and nothing is sent anywhere else | [ARCH] no insecure bypass (DIST §3 L83); pending-record handling [PROPOSED] |
-| Crash after redeem, before journal | On restart the card retries redeem with the sealed device code and gets the same credential; if the pending record is lost, a new request triggers the "re-issue" row of §3.4.3 | [ARCH] reconcile by request identity (DIST §3 L87); mechanism [PROPOSED] |
+| Console unreachable at `console register` | The registration operation fails with the TLS/transport code. In one batch the pending `console_pairing` claim ends unconsumed and the pending `0x8021` binding is set to `removed`. No credential, generation or floor is written, and nothing is sent anywhere else; (0.6) the `removed` record keeps the reservation g its pending write made, which stays in the floor (§3.5.1; OD-CON-29) | [ARCH] no insecure bypass (DIST §3 L83); pending-record handling [PROPOSED] |
+| Crash after redeem, before journal | On restart the card retries redeem with the sealed device code and gets the same credential; if the pending record is lost, a new request triggers the "re-issue" row of §3.4.3; (0.6) a new request carries a new reservation (§3.4.2) | [ARCH] reconcile by request identity (DIST §3 L87); mechanism [PROPOSED] |
 | Journal append fails during binding write | Registration reported failed; credential not used; console sees no HELLO and re-issues on the next attempt | [ARCH] never acknowledge undurable mutations (ADMIN §1.1 L36) |
 | Channel lost mid-request | In-flight mutations become `outcome_unknown`; §3.21 reconciles by operation key | [ARCH] (ADMIN §1.3 L74; PDE §5 L115) |
 | Channel lost mid-transfer | Device `Waiting(ChannelUnavailable)`; resume by `GET …/uploads/{id}` ranges | [ARCH] (MVP §15 L1033) |
@@ -2111,25 +2450,27 @@ L1574; MKT §13 L648).
 | CT-CON-52 | Card reporting an external lifecycle owner: job lists it as excluded (`ExternallyManaged`); bare-package install and local recovery still work with no controller | unit + real-card |
 | CT-CON-53 | Trust evidence older than `trust.max_age_s`: no new `Downloading` step; restore an old console store snapshot after a revocation: revoked release not delivered and HELLOs above restored generations refused | unit + real-card |
 | CT-CON-54 | Flood creates for a real card's `node_id` under foreign keys: the real request stays `Pending`, foreign ones capped at 3 and audited; same-key resubmission supersedes | unit + real-card |
+| CT-CON-55 | (0.5) Leaving `Transferring` (§3.5.2, INV-CON-55), once with a local transfer (§3.7.1) and once with a §3.7.2 offer. **PRESERVE:** a local revoke commits (binding `Revoked`, `revoked_credential_floor` at the old generation, claim cancelled, channel closed, no reconnect); a local unregister commits (`Removed`, floors kept, claim cancelled); a console-initiated revocation (`SESSION_ERROR(CON_CREDENTIAL_REVOKED)`) gives the same result as the local revoke; after a console-initiated revocation of a local transfer, unregister and a new registration with console B succeed (floors kept; (0.6) at the card's reservation, CT-CON-56). A HELLO refused with `CON_CREDENTIAL_REVOKED` (the card was offline at the revoke) gives the same result as the `SESSION_ERROR` at the binding's current generation (PRESERVE) and writes nothing at an older one (DENY); after a completed transfer, a `SESSION_ERROR(CON_CREDENTIAL_REVOKED)` in a session of the old binding never touches the new binding (DENY). **DENY:** after each of them the new console's approval and redeem never activate a binding, and the binding never returns to `Active` by an abort. Race, with the redeem response held by fault injection until the revoke or unregister batch is durable: the late success journals nothing and leaves no `Active` binding. The re-offered `ta_id` is refused, also after a re-authorization (same `binding_generation`, `credential_generation + 1`) inside the authorization's `not_after`, while a fresh `TransferAuthorization` (new `ta_id`) from the re-authorized console is accepted. `SESSION_ERROR` with any other code (`CON_BINDING_STALE`), a transport loss and a `GOAWAY` leave the binding and the transfer unchanged; a `SESSION_ERROR(CON_CREDENTIAL_REVOKED)` for a generation older than the binding's current one writes nothing and moves the channel to `Backoff`; inside the renewal overlap, the reconnect at the current generation is then refused and the handler gives the local-revoke result, a pending §3.7.2 transfer included (PRESERVE); and a server that fails the `console-pin` check never reaches the handler. **Race, other order (PRESERVE):** a completing batch that commits first wins: a later revoke of the old binding reports it already `Revoked` and changes nothing, and a later `DELETE` of it moves it `Revoked → Removed` (floors kept); neither touches the new binding. **Paired control:** with no revoke, the same transfer completes (§3.7.1), and the old console's `registration_state` becomes `Transferred` from `con.binding.released` (`transferred`), while a revoke during a transfer gives `Revoked` (`revoked`). **DENY (console side):** a card's `removed` notice gives `Revoked`, never the `Removed` tombstone, so a following registration with a different `MK` without `recovery: true` and `console:devices.recover` is refused; a notice never changes a `Revoked` or `Removed` record; a reason outside 1-3 or a missing body changes nothing. An offered authorization past its `not_after`, or more than 3600 s plus `identity.max_clock_skew_s` ahead, is refused, and one of the maximum `ttl_s` from a console clock ahead by less than that skew is accepted (PRESERVE). An abort or expiry after a committed revoke, unregister or completion writes nothing. **PRESERVE (approval, §3.4.3):** from a console `Revoked` record, a same-`MK` `reauthorization` re-authorizes (same binding, `credential_generation + 1`), as from `Registered`. **DENY (approval):** a `reauthorization` of a `Transferred` record's binding, and a `prior_binding` naming this console with another generation, are refused with `CON_OWNER_CONFLICT`; a different `MK` without `recovery: true` and `console:devices.recover` is refused from a `Revoked` or `Transferred` record for every claim kind, a `transfer` included. **PRESERVE (recovery):** a different `MK` with `recovery: true`, `console:devices.recover` and a greater `key_epoch` succeeds from a `Revoked` or a `Transferred` record. A notice during a renew overlap leaves no issued generation of the binding usable at the console. The audit-floor half is SEAM-13's CT-ID-71 | unit + real-card |
+| CT-CON-56 | (0.6) OD-CON-29, the card-reserved binding generation and the clamp map (§3.4.1-§3.4.4, §3.5.1, §3.6.1-§3.6.4, §3.7.1, §3.7.2; SEAM-13 0.32 §3.16 rules 1-3 and §13 item 5). Owed with the binding code (DEV-0 WP-D0-10): no code exists, so none of these cases runs before it. **DENY (card, create):** a create at `binding_floor` = `u64::MAX` gives `DM_GENERATION_OVERFLOW` with no journal write and nothing sent; a create after a restart, before the first verified feed snapshot, gives `ID_REVOCATION_FEED_STALE` with no journal write; 64 stored entries, none settled, and one new entry (the map it must write would hold 65 after pruning) refuses with exactly `CON_CLAMP_MAP_FULL`, refused alone, no journal write, nothing sent. **PRESERVE (card, create):** at `binding_floor` = `u64::MAX` − 1 the reservation g = `u64::MAX` is made and accepted; the same create on a card with no feed at all proceeds after a restart; below the cap (63 stored entries plus one new) a reservation succeeds; at the boundary (64 stored entries, none settled, no new entry, so the map stays at exactly 64) a reservation succeeds and writes the 64; a retry with the same `request_id`, and a resume after a restart, carry the stored g and `binding_floor` (the console answers the same 201); a re-create after the journalled-then-sent crash window succeeds at the stored g; after A's unredeemed reservation of 6, a create to console B proposes 7, never 6. A mutant on the cap (64 read as 65, or the check removed) must turn the cap DENY green into a failure, and a mutant that refuses a map of exactly 64 (`≥ 64` for `> 64`) must fail the boundary PRESERVE. **DENY (console, create and approval):** a create whose body `binding_floor` differs from the one the `csr_der_b64` digest covers gives `ID_KEY_POSSESSION_FAILED`; a create carrying `binding_floor` = `u64::MAX` (only a non-conforming client sends one) gives `CON_OWNER_CONFLICT` (409), never `DM_GENERATION_OVERFLOW` or any other `internal`-kind code; a create whose g is at or below the console's record or `prior_binding` gives `CON_OWNER_CONFLICT`; a supersede under another `MK` supersedes nothing (the older request stays `Pending`, §3.4.6); a late approval or redeem of a superseded authorization fails. **PRESERVE (console):** a fresh console pairs a card whose floor is 7 at 8; a transfer A → B → C → A runs at strictly increasing generations; a same-`MK` create supersedes the console's own unredeemed reservation, cancels its device authorization and is audited `con.enrollment.superseded`. **DENY (card, redeem):** a 201 or a success body carrying a g other than the stored one gives `CON_OWNER_CONFLICT`, refused alone, and so does a success body whose `binding_generation` is the stored g but whose credential leaf's SAN `/binding/` segment is not (PRESERVE: both equal to g activates); a redeem of a pending record that a later reservation superseded gives `CON_OWNER_CONFLICT`, refused alone, and that record keeps counting in the floor; a re-authorization of a feed-revoked binding gives `ID_FLOOR_ROLLBACK` and journals nothing; renewal (`con.credential.renew`) and continuity rotation (`con.key.rotate`) of a covered binding give `ID_FLOOR_ROLLBACK` and journal nothing. **PRESERVE (card, redeem):** a re-authorization reserves nothing (the floor is unchanged); a re-authorization at its own generation after a local revoke commits; renewal and rotation proceed on a card with no feed. **Clamp (card):** DENY an entry `below 1000` applied at floor 7 is clamped to 8, and a later pairing at 9 is not covered; PRESERVE a legitimate revocation of the active generation still revokes it after the clamp. Restart: an entry first applied at floor 7 (clamp 8), a restart, and the snapshot re-delivering it at floor 8 leave the stored clamp 8 in force (DENY: a re-authorization of a binding below 8 is still refused, and the entry is never re-clamped to 9) and B's binding 8 uncovered (PRESERVE: a binding reserved after the first apply stays uncovered). Activation: after redeem moves the reservation to `active` (the active frame carries no key 22 or 23), a restart and a re-delivery at a higher floor read the stored clamp from key 23 of the newest reservation frame (§3.5.1), and it holds. Raise: DENY a re-authorization at 5 after entry X (`below 3` at floor 5, clamp 3) is raised to `below 6` (clamp 6). **Settled entries and pruning (card):** PRESERVE a settled entry (signed bound ≤ g_min) that the current set still holds is not re-written by the next reservation, and the map then admits a new entry; DENY binding A at 5, revoked locally and covered by X (`below 6`, clamp 6), whose snapshot then drops X: at the next reservation X is not settled (g_min 5 counts the `revoked` A), it stays in the map, and A's re-authorization at 5 is refused; a raised copy of a settled entry whose new signed bound is above g_min is stored as a first apply (PRESERVE: it covers the active generation when the new bound exceeds it) and a re-authorization at a generation it covers is then refused (DENY). (LOW-B) DENY: a non-`pending` frame carrying key 22 or 23 is refused by the decoder; PRESERVE: after activation, a fold that keeps the newest reservation frame verbatim leaves the map authoritative, and a re-delivered entry keeps its stored clamp after a restart. Mutant: the fold keeps only the newest frame per record, which fails the PRESERVE. (LOW-A) DENY: a local revoke of a `Revoked` binding whose key 21 equals its `credential_generation` writes no state batch (a no-op); PRESERVE: the defence edge Revoked → Revoked, reached only through a forged held record whose key 21 is below its `credential_generation`, raises key 21 to exactly `credential_generation` and changes no other field, and a second revoke is then a no-op | unit (card and console halves; owed with WP-D0-10) |
 
 ## 11 Related seams
 
 | Seam | Relationship | Shared types / rules |
 |---|---|---|
 | SEAM-01 workspace-crates (WS) | Crate layering of `nv-stx-console-proto` (L1) and `nv-stx-console` (L7); console build targets (OD-WS-09) | L1 edges to `nv-stx-mgmt-api`, `nv-stx-telemetry` (OD-CON-20) |
-| SEAM-02 domain-model (DM) | ID kinds and generations | `NodeId`, `CredentialGeneration`, `DevelopmentEpoch`, CON range `0x00C0-0x00CF` (`cs`/`dz`/`dj`/`gp`/`po`/`cn`/`ta`), MGT kinds `cb`/`nc`/`ds`/`db` (0x001A, 0x001B, 0x001D, 0x001E; 0x001C `ug` retired, core upgrades use `OperationId` 0x0017, OD-MGT-18), console-drawn kinds under the OD-DM-17 allowlist (CON range, `RequestId` 0x0016, `OperationId` 0x0017, `DevSessionId` 0x001D in the PDK role, SEAM-13 `EnrollmentGrantId` 0x00E8; SEAM-01 `[mint.kinds]`), `AuthorityScope::Console` (OD-AUZ-18), `ArtifactDigest` (SEAM-02 §3.7b; DEP semantics) |
+| SEAM-02 domain-model (DM) | ID kinds and generations | `NodeId`, `CredentialGeneration`, `DevelopmentEpoch`, CON range `0x00C0-0x00CF` (`cs`/`dz`/`dj`/`gp`/`po`/`cn`/`ta`), MGT kinds `cb`/`nc`/`ds`/`db` (0x001A, 0x001B, 0x001D, 0x001E; 0x001C `ug` retired, core upgrades use `OperationId` 0x0017, OD-MGT-18), console-drawn kinds under the OD-DM-17 allowlist (CON range, `RequestId` 0x0016, `OperationId` 0x0017, `DevSessionId` 0x001D in the PDK role, SEAM-13 `EnrollmentGrantId` 0x00E8; SEAM-01 `[mint.kinds]`), `AuthorityScope::Console` (OD-AUZ-18), `ArtifactDigest` (SEAM-02 §3.7b; DEP semantics); (0.6) `DM_GENERATION_OVERFLOW` reused at a reservation from `binding_floor` = `u64::MAX` (§3.4.1) |
 | SEAM-03 metadata-store (MD) | Independence: the console never reads TiKV/PD | INV-CON-32 |
 | SEAM-06 locking-fencing (LK) | Trusted time for certificate validity; desired-state delivery of time policy is cluster-side | `ID_TIME_UNTRUSTED` |
 | SEAM-11 cluster-topology (TOP) | Registration ≠ membership; rollout groups use the offline-safety check; topology tags are scheduling hints | `SafetyReport`, INV-TOP-40 |
 | SEAM-12 network-topology (NET) | `console.api`/`console.pdk.local` listeners, E-01/E-17/E-18 egress, `mgmt` pre-auth class, dev-card addressing | listener codes `0x0050`, `0x0051`; OD-NET-14 |
-| SEAM-13 service-identity (ID) | Key, fingerprint, CSR and credential profile; floors; unattended grant content | `NodeFingerprint`, `KeyEpoch`, `ConsoleBindingGeneration`, `EnrollmentGrant`, `ID_*` codes |
+| SEAM-13 service-identity (ID) | Key, fingerprint, CSR and credential profile; floors; unattended grant content | `NodeFingerprint`, `KeyEpoch`, `ConsoleBindingGeneration`, `EnrollmentGrant`, `ID_*` codes; (0.5) the §3.3 item 8 classification of the `0x8021` changes: `Transferring → Revoked` and `Transferring → Removed` (§3.5.2) are requested as `Recovery` rows (SEAM-13 0.31), written by the revoke and unregister routes and the card's named handler `con.binding.console_revoked` (§3.6.2), and the `transfer` claim's cancellation in those batches is Recovery-class (classified here). Until those rows exist, SEAM-13's mapping rule makes every operation that can write these exits ordinary, so this change lands with SEAM-13 0.31 or after it; (0.6) OD-CON-29, co-decided: SEAM-13 0.32 §3.16 "The `ConsoleBinding` subject" (rules 1-3), its §3.6 `csr` and `binding_floor` rows and its §6.1 `ID_FLOOR_ROLLBACK` and `ID_KEY_POSSESSION_FAILED` rows are SEAM-13's half, cited here and never restated; this seam writes the `binding_floor` field and the CSR digest bytes (§3.4.2), the reservation keys and the clamp map's encoding, cap, settled rule and relief (§3.5.1), the route answers `DM_GENERATION_OVERFLOW`, `ID_REVOCATION_FEED_STALE` and `CON_CLAMP_MAP_FULL` (§3.4.1), the mirror rule (§3.6.2) and the renewal and rotation feed check (§3.6.1, §3.6.4). Asked of SEAM-13: a rule 3 pointer to §3.5.1's settled entries, SEAM-13 0.33 (owed) |
 | SEAM-14 authn-authz (AUZ) | Console sessions, audiences, `node.console-delegate`, console-plane `ActionId`s (§3.22) and requested console role presets | `ConsoleMgmt(ConsoleId)` audience |
 | SEAM-15 key-provider (KEY) | Registration grants no keys; KMS client packages distributed here | INV-KEY-23 |
 | SEAM-16 plugin-extension (EXT) | Packages delivered here; activation and bindings stay EXT | manifest `extension`, plugin-change warning, `PackageUploadId` (`pu`, 0x004E) for every upload session including core |
-| SEAM-17 management-api (MGT) | Card routes invoked over the channel; route registry tags; `/dev/v1` schemas; `ChannelState`, `ConsoleBindingView` | `x-nv-stx-channel-group`, `DevBinding`, upload sessions, `ConsoleBindingId` (`cb`), `EnrollmentClaimId` (`nc`), `DevSessionId` (`ds`), `DebugGrantId` (`db`); core-upgrade `upgrade_id: OperationId` (SEAM-17 §3.15, OD-MGT-18) |
-| SEAM-18 telemetry-audit (TEL) | Audit kinds `con.*`, C1 console store path, trace propagation | `TraceContext.parent_untrusted` |
-| SEAM-19 deployment-runtime (DEP) | `.nvx` container, verification and `DEP_*` codes, core upgrade mechanics (`nv-stx-updater`, §2), host journal records `0x8020`/`0x8021` and the CON fields of `0x8023`, development-mode state machine | `ArtifactDigest` (declared in `nv-stx-types`, SEAM-02 §3.7b, so `nv-stx-console-proto` needs no `nv-stx-package` edge), `ArtifactKind`, `VerificationRecord` |
-| SEAM-20 errors-retries (ERR) | `CON_*` registry, retry classes, idempotency keys | `ErrorStatus`, `con.v1.toml` |
+| SEAM-17 management-api (MGT) | Card routes invoked over the channel; route registry tags; `/dev/v1` schemas; `ChannelState`, `ConsoleBindingView` | `x-nv-stx-channel-group`, `DevBinding`, upload sessions, `ConsoleBindingId` (`cb`), `EnrollmentClaimId` (`nc`), `DevSessionId` (`ds`), `DebugGrantId` (`db`); core-upgrade `upgrade_id: OperationId` (SEAM-17 §3.15, OD-MGT-18); (0.5) the binding revoke and `DELETE` routes (§3.17.2) carry no state precondition, so they apply in `transferring` as SEAM-23 §3.5.2 now allows, with no SEAM-17 text change; `transfer` (claim kind 2, §3.17.1) is one of SEAM-23's claim kinds, so its cancellation in those batches is classified here; (0.6) OD-CON-29: SEAM-17 0.20 §3.17.1 kind 1 (redeem sets the non-pending keys other than `binding_generation`, which is the card's reservation already in the pending record; the active frame carries no key 22 or 23) and kind 2 (the card's reservation, binding floor + 1, accepted by the console, replacing `old + 1`), and §3.17.2's register and transfer routes, which name the three synchronous refusals of §3.4.1 as problem-document `detail_code`s with no new MGT code |
+| SEAM-18 telemetry-audit (TEL) | Audit kinds `con.*`, C1 console store path, trace propagation | `TraceContext.parent_untrusted`; (0.6) the proposed kind `con.enrollment.superseded` (§3.25), for registration with the other `con.*` rows in `schemas/telemetry/audit-kinds.v1.toml` |
+| SEAM-19 deployment-runtime (DEP) | `.nvx` container, verification and `DEP_*` codes, core upgrade mechanics (`nv-stx-updater`, §2), host journal records `0x8020`/`0x8021` and the CON fields of `0x8023`, development-mode state machine | `ArtifactDigest` (declared in `nv-stx-types`, SEAM-02 §3.7b, so `nv-stx-console-proto` needs no `nv-stx-package` edge), `ArtifactKind`, `VerificationRecord`; (0.6) SEAM-19 keeps every `0x8021` today (no fold runs; the t3c-2 plan for SEAM-19 0.44, when it lands, keeps `0x8021` outside its fold list). A later fold of expired or removed reservations keeps the maximum key 6 (`binding_generation`) and the newest reservation frame verbatim, the one that carries the authoritative clamp map, and never removes a reservation frame otherwise (§3.5.1); each reservation adds one record of up to about 5.8 KiB inside the host-journal state budget |
+| SEAM-20 errors-retries (ERR) | `CON_*` registry, retry classes, idempotency keys | `ErrorStatus`, `con.v1.toml`; (0.6) `CON_CLAMP_MAP_FULL`, CON ordinal 33 (`resource_exhausted`, `after_change`, effect `none`, no per-code `http`), registered by SEAM-20 0.28 §3.6 "CON registration" |
 | SEAM-21 admission-quotas (ADM) | Bounded management work queues; overload codes | kind `overloaded` (as `ADM_OVERLOADED`, `ADM_RATE_LIMITED`; SEAM-21 §6.1, SEAM-20 §3.6) |
 | SEAM-22 kms-service (KMS) | KMS releases delivered; KMS recovery independent of the console | MVP §10 L678 |
 | SEAM-24 backup-recovery (BAK) | Restore uses operator-supplied plugins, never console-retained old versions; console store backup is an operator procedure | MKT §16 L718 |
@@ -2168,6 +2509,7 @@ L1574; MKT §13 L648).
 | OD-CON-26 | Registry protocol and identity mapping for imports: the architecture says only "OCI-compatible registry with ORAS", enterprise mirrors and offline export (MKT §2 L65; §13 L628) and illustrates `…@sha256:<release-digest>` (MKT §9 L352) | (a) OCI reference by OCI manifest digest plus a separately checked `expected_artifact_digest` (§3.16.1); (b) define the nv-stx release digest to equal the OCI manifest digest | **Closed (1 November 2026, WP-M0-08 Gate A): (a), the recorded default only**: an OCI reference by OCI manifest digest plus a separately checked `expected_artifact_digest` (§3.16.1), under SEAM-19 §3.14's OCI projection. The qualification of the registry auth schemes and the supported registry products against the selected registries stays an M0 verification obligation and is not claimed by this closure. The recorded default: (a); the OCI layout, artifact type and media types are SEAM-19's OCI projection (SEAM-19 §3.14, OD-DEP-07), which keeps `artifact_digest` as the identity; only the auth schemes and supported registry products are qualified in M0 against the selected registries, not assumed | M0 with SEAM-19 |
 | OD-CON-27 | Group size for jobs that affect active roles: MVP §15 L1081 says appliance updates drain one node at a time; DIST §5 L138 allows bounded rolling groups with declared minimum availability | (a) groups of exactly one for active-role changes; (b) groups > 1 when the offline-safety report proves the whole group safe | (a) until M3 scale evidence justifies (b) through an architecture change | M3 with SEAM-11 |
 | OD-CON-28 | Coexistence with an external DPF/fleet controller (MVP §3 L212; NVI §2 NVI-04 L43) | (a) cards reporting an external owner for an artifact kind are excluded from console jobs of that kind and the console only stages on request; (b) the console drives the controller through `PlatformLifecycleAdapter` | (a) for M1; (b) only with a qualified adapter (SEAM-26) | M1 with SEAM-26, SEAM-19 |
+| OD-CON-29 | (0.5) Binding-generation arithmetic across consoles. The base rules give a transfer `prior + 1` (§3.4.2, §3.7.1; SEAM-17 §3.17.1 kind 2: `old + 1`) and a re-authorization or a repeated `console_pairing` the record's own generation (§3.4.3). So a transfer back to a console that already issued a higher generation for the node can repeat or undercut it (A issues up to 5, A → B gives 6, the card later pairs with C at 1, C → A gives 2); a re-registration at a console whose record is `Transferred` or `Revoked` repeats that record's generation; and a fresh console's first generation, 1, can fall below the card's binding-generation floor (SEAM-13 `FloorStore`, read from the `0x8021` records) or reuse a value its node-scoped `ConsoleBinding { node_id, below_binding_generation }` revocation subject already covers. Also undefined: a `prior_binding` that names this console when the console holds no record for the node, or only a `Removed` tombstone | (a) every new binding a console issues takes max(its record for the node, `prior_binding`) + 1, and the card checks only that a transfer increases the generation; SEAM-17 kind 2 then reads "max(record, prior) + 1"; (b) generations count per (node, console): SEAM-13's floor and revocation subject gain the console's identity; (c) the card names the next generation (its floor + 1) in the MK-signed create request, and the console issues it unless it already issued that value | **Closed in draft (5 November 2026)**: the card-reserved form, which has option (c)'s shape. The card names the next generation, its console-binding floor + 1, in the `MK`-signed create request (`binding_floor`, covered by the CSR digest), and the console accepts exactly that or refuses with `CON_OWNER_CONFLICT`; the console never picks one (§3.4.1, §3.4.2). Co-decided by nv-stx3 (SEAM-23) and nv-stx7 (SEAM-13), 5 November 2026, with SEAM-17's consent: the XO's (a), superseded by the A1 ruling into the card-reserved form. SEAM-13 0.32 §3.16 "The `ConsoleBinding` subject" (rules 1-3) is the card's half: the floor counts every reservation, a new binding activates only at its reservation, a feed-covered binding is not re-authorized, and a `ConsoleBinding` bound is clamped to floor + 1, stored in §3.5.1's clamp map (cap 64, settled entries, `CON_CLAMP_MAP_FULL`). Renewal and continuity rotation read the feed (§3.6.1, §3.6.4); the mirror rule is §3.6.2's; a `prior_binding` naming this console when it holds no record for the node, or only a `Removed` tombstone, stays `CON_OWNER_CONFLICT`, permanently. SEAM-17 0.20 §3.17.1 kinds 1 and 2 and §3.17.2 follow; SEAM-20 0.28 registers `CON_CLAMP_MAP_FULL`. SEAM-19 keeps every `0x8021` today (no fold runs; the t3c-2 plan for SEAM-19 0.44, when it lands, keeps `0x8021` outside its fold list); a later fold keeps the maximum key 6 and the newest reservation frame verbatim and never removes a reservation frame otherwise (§3.5.1). Residuals, all failing closed: (1) an entry whose bound is above a generation pending or active at its first apply still covers that generation (a new reservation recovers the card); (2) the verifier mirror keeps the unclamped bound, so verifier consumers can deny a binding the card accepts; (3) the journal grows by one `0x8021` per create, up to about 5.8 KiB each (the full map rides every reservation), while SEAM-19 keeps every `0x8021`, inside the host-journal share of SEAM-19's 16 MiB state budget, and a full budget refuses the create with `MGT_LOCAL_PERSIST_FAILED`; (4) an entry with a high signed bound is never settled, so 64 revocations from one hostile or erroneous console (each a new `id` under the mirror rule) block re-pairing permanently: unregistering stale `Revoked` bindings (§3.5.1) relieves only legitimate accumulation, and no other operator relief is defined; (5) the card does not refuse to activate a reservation that a later raised clamp covers (it is not re-authorized, and verifier consumers deny it); (6) because renewal reads the feed, a feed or verifier outage longer than the channel credential's lifetime ends console management, since renewal and re-authorization both refuse a stale set; local recovery remains | DEV-0, before WP-D0-10's binding code issues a generation (CT-CON-56), with SEAM-13 and SEAM-17 |
 
 ## 13 Change protocol
 
@@ -2183,7 +2525,18 @@ Files that must change together with this document (router skill `nv-stx-seams`;
    `schemas/errors/con.v1.toml`, `con.*` rows of `schemas/telemetry/audit-kinds.v1.yaml`.
 5. Neighbour items when touched: SEAM-17 route registry `x-nv-stx-channel-group` tags, `ChannelState`
    (`credential_expired` value) and §3.17.4 (transfer, OD-CON-14); SEAM-19 journal record ownership rows
-   `0x8020`/`0x8021`/`0x8023`/`0x0031`/`0x0051`; SEAM-13 identity fields and tunables; SEAM-02 ID rows; SEAM-14 console-plane
+   `0x8020`/`0x8021`/`0x8023`/`0x0031`/`0x0051`; SEAM-13 identity fields and tunables, and the §3.3 item 8 class of every
+   `0x8021` transition (0.5: the two `Transferring` exits, written by the two routes and the card's named handler
+   `con.binding.console_revoked`); (0.5) the decision of OD-CON-29 on binding-generation arithmetic across consoles,
+   which moves SEAM-13's binding-generation floor and `ConsoleBinding` revocation subject and SEAM-17 §3.17.1 kind
+   2's `old + 1` with it; (0.6) OD-CON-29 is closed in draft: a change to the reservation (§3.4.1, §3.4.2), the CSR
+   digest bytes, keys 6, 22 and 23 or the clamp map's cap, settled rule or relief (§3.5.1), the mirror rule
+   (§3.6.2) or the renewal and rotation feed check (§3.6.1, §3.6.4) moves with SEAM-13 0.32 §3.16 "The
+   `ConsoleBinding` subject" (rules 1-3), §3.6's `csr` and `binding_floor` rows and its §13 item 5; with SEAM-17
+   §3.17.1 kinds 1 and 2 and §3.17.2's register and transfer refusals; with SEAM-20 §3.6 "CON registration" for
+   `CON_CLAMP_MAP_FULL`; and with any SEAM-19 compaction or fold of `0x8021`, which keeps the maximum generation and
+   the newest reservation frame verbatim (§3.5.1). Owed to them: SEAM-13 0.33 (owed) a rule 3 pointer to §3.5.1's settled entries; SEAM-18
+   the `con.enrollment.superseded` kind row; SEAM-02 ID rows; SEAM-14 console-plane
    `ActionId`s, console role presets and audience; SEAM-12 listener/egress rows; SEAM-18 audit kinds; SEAM-20 registry; SEAM-11 SafetyReport
    use; SEAM-16 change-warning schema copied into job records; SEAM-26 external lifecycle-owner capability
    (OD-CON-28).
@@ -2295,6 +2648,8 @@ Files that must change together with this document (router skill `nv-stx-seams`;
 | Run preconditions check enrolled card/mode generation and loaded digest | PDE §6 L133 |
 | Numbers are proposed acceptance criteria; BlueField must own or access its disks | MVP §1 L48, L50 |
 | Console name `nv-stx-console`, verifier name `nv-stx-verifier` | [PROPOSED] decision "named by product owner 31 Oct 2026" (brief §1a) |
+| (0.5) A transfer in progress never blocks a revocation or an unregister, and a cancelled transfer never activates a binding (§3.5.2, INV-CON-55) | ADMIN §1.3 L74; DIST §3 L96; lane nv-stx3's review of #687 (SEAM-13 0.30, issuecomment-6649513661, notes 3-4); XO assignment of SEAM-23 0.5, 5 November 2026 |
+| (0.6) A new binding's generation is reserved by the card (floor + 1) and only accepted by the console; `ConsoleBinding` bounds are clamped and stored in a capped map with settled entries; renewal and rotation read the feed (§3.4.1-§3.4.4, §3.5.1, §3.6.1-§3.6.4, §3.7.1, §3.7.2, OD-CON-29, CT-CON-56) | MVP §15 L1023 (the credential bound to the card key, console and request); ADMIN §1.3 L68 (rebinding only by transfer or local recovery; floors never reset), L74 (revocation works offline); MVP §3 L278 (known revocation stops new grants); SEAM-13 0.32 §3.16 "The `ConsoleBinding` subject" (co-decided with nv-stx7, 5 November 2026); the XO's ruling (a) and A1 ruling, 5 November 2026 |
 
 ## Changelog
 

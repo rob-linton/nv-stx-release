@@ -4,7 +4,12 @@
 //! [`crate::hello::validate_hello`]. These checks are structural: they never authorize anything. The receiving worker's
 //! §3.8 checks (capability, namespace authority, gates) and SEAM-09's permit matcher run after them (INV-RPC-03).
 //! Opaque carried values (S3OperationWire, ContextClaim, ScopedCapability, WriterFenceRef, AuditRef, provider window
-//! references) are checked only for their carriage bound here; their owners decode them.
+//! references) are checked only for their carriage bound here; their owners decode them. The one exception is
+//! `Dispatch.policy_guards` (0.14, §3.28 "The policy guard set"): a SEAM-02 `PolicyGuardSet`, which
+//! [`validate_dispatch`] decodes strictly with the SEAM-02 decoder and refuses outside 1-32 pairs and kinds
+//! 0x0001-0x0006.
+
+use nv_stx_types::{Cbe as _, PolicyGuardSet};
 
 use crate::features::FeatureSet;
 use crate::proto;
@@ -22,6 +27,14 @@ pub const MAX_OP: usize = 16 * 1024;
 pub const MAX_CONTEXT: usize = 8 * 1024;
 /// `Dispatch.capability` (ScopedCapability) carriage bound.
 pub const MAX_CAPABILITY: usize = 4096;
+/// `Dispatch.policy_guards` pair bound (0.14, §3.28): SEAM-03 §3.16 `ReadPolicyState` reads at most 32 guard keys.
+pub const MAX_POLICY_GUARD_PAIRS: usize = 32;
+/// `Dispatch.policy_guards` byte bound (0.14, §3.28): 4 + 32 × 1,052, the largest pair being a `Folder` with a
+/// 1,024-byte prefix.
+pub const MAX_POLICY_GUARD_BYTES: usize = 33_668;
+/// The highest `PolicyGuardKey` code a data decision binds (0.14, §3.28): `0x0006` `TenantMirror`; the
+/// administrative-domain kinds `0x0007`-`0x000A` are refused.
+pub const MAX_POLICY_GUARD_KIND: u16 = 0x0006;
 /// `ObjectKey` bound (SEAM-02 §3.3).
 pub const MAX_KEY: usize = 1024;
 /// `OriginalRequestEvidence.method` bound.
@@ -50,8 +63,10 @@ pub const MAX_WINDOW_REF: usize = 4096;
 pub const MAX_ETAG: usize = 64;
 /// `PublicVersionId` text bound (SEAM-02: `null` or 27 characters).
 pub const MAX_PUBLIC_VERSION_ID: usize = 27;
-/// `HeadConfirm.representation` and `AuditEvidence.persisted` bound.
+/// `HeadConfirm.representation` bound.
 pub const MAX_SMALL_REF: usize = 64;
+/// `AuditEvidence.persisted` bound: one SEAM-18 `AuditRef` (`MAX_AUDIT_REF_BYTES`, §3.5).
+pub const MAX_AUDIT_REF: usize = 128;
 /// `TraceContext` v1 length (SEAM-18 §3.13).
 pub const TRACE_LEN: usize = 32;
 /// Payload-channel token length.
@@ -222,6 +237,12 @@ pub enum ExecError {
         /// The binding that failed.
         field: &'static str,
     },
+    /// (0.14) A carried SEAM-02 DM-CBE value is not exactly one canonical encoding (for example
+    /// `Dispatch.policy_guards`: trailing bytes, unsorted or repeated pairs, a generation 0 or an unknown variant).
+    Malformed {
+        /// The field.
+        field: &'static str,
+    },
 }
 
 impl ExecError {
@@ -263,6 +284,7 @@ impl ExecError {
             ExecError::PermitKeyUnknown => "PermitKeyUnknown",
             ExecError::PermitTagInvalid => "PermitTagInvalid",
             ExecError::PermitBinding { .. } => "PermitBinding",
+            ExecError::Malformed { .. } => "Malformed",
         }
     }
 }
@@ -474,6 +496,7 @@ pub fn validate_dispatch(
     bounded(&d.context, 1, MAX_CONTEXT, "context")?;
     bounded(&d.capability, 1, MAX_CAPABILITY, "capability")?;
     id(&d.capability_id, "capability_id")?;
+    validate_policy_guards(&d.policy_guards)?;
     validate_evidence(need(&d.evidence, "evidence")?)?;
     validate_pins(need(&d.pins, "pins")?, scope)?;
     let kind = validate_target(need(&d.target, "target")?)?;
@@ -511,6 +534,43 @@ pub fn validate_dispatch(
         });
     }
     Ok(kind)
+}
+
+/// `Dispatch.policy_guards` (0.14, §3.28 "The policy guard set"): exactly one canonical SEAM-02 `PolicyGuardSet`
+/// (the strict decode refuses trailing bytes, unsorted or repeated pairs, one key twice, a generation 0, an unknown
+/// variant and a bad folder prefix), 1-32 pairs, data-decision kinds only. Nothing decoded is returned: the worker
+/// decodes the carried bytes again for §3.8 check 5, and never derives the set itself.
+///
+/// (0.14, revision 2) The order is §3.28's, for every count: the byte bound (`Length`); fewer than 4 bytes
+/// (`Malformed`); the 4-byte big-endian count, 0 or above 32 (`Length`), before any decode or allocation; the strict
+/// decode (`Malformed`); the kinds (`BadCode`).
+fn validate_policy_guards(b: &[u8]) -> Result<()> {
+    bounded(b, 1, MAX_POLICY_GUARD_BYTES, "policy_guards")?;
+    // SEAM-08 INV-RPC-05: a non-canonical or unknown encoding is refused, never read leniently or stripped
+    let malformed = ExecError::Malformed {
+        field: "policy_guards",
+    };
+    let count = b.first_chunk::<4>().ok_or(malformed)?;
+    // The declared count is bounded before the decoder reads or allocates anything for it (§3.28, revision 2)
+    let count = usize::try_from(u32::from_be_bytes(*count)).unwrap_or(usize::MAX);
+    if count == 0 || count > MAX_POLICY_GUARD_PAIRS {
+        return Err(ExecError::Length {
+            field: "policy_guards",
+        });
+    }
+    let set = PolicyGuardSet::from_cbe_slice(b).map_err(|_| malformed)?;
+    // The administrative-domain kinds 0x0007-0x000A never belong to a namespace-scoped data decision (§3.28)
+    if let Some(code) = set
+        .pairs()
+        .map(|(k, _)| k.code())
+        .find(|c| *c > MAX_POLICY_GUARD_KIND)
+    {
+        return Err(ExecError::BadCode {
+            field: "policy_guards.kind",
+            code: u32::from(code),
+        });
+    }
+    Ok(())
 }
 
 // SEAM-08 INV-RPC-20: the evidence is byte-exact and bounded; an `Authorization` header is never signed evidence
@@ -795,6 +855,11 @@ pub struct PermitContext<'a> {
     pub commit_id: &'a [u8],
     /// `StreamEnd.total_len`.
     pub total_len: u64,
+    /// The permit's issuer as this side knows it. On the worker it is the session peer's verified HELLO `instance`
+    /// (from the authenticated session, never from the frame), and that compare is the binding. The lb's
+    /// `Operation` passes back the issuer it wrote into its own permit, so its compare is only a self-check of the
+    /// permit it signed, never a check of who signed it.
+    pub issuer: &'a proto::InstanceRef,
 }
 
 /// Checks a `FinalValidationPermit`'s structure and its binding to the stream (§3.14), everything but `auth`.
@@ -873,6 +938,11 @@ pub fn validate_permit_binding(
     let i = need(&p.issuer, "issuer")?;
     id(&i.instance_id, "issuer.instance_id")?;
     nonzero(i.generation, "issuer.generation")?;
+    // SEAM-08 INV-RPC-06: the issuer is the session peer (id and generation), so a durable verdict never names an lb
+    // instance that did not issue the permit, and a key that outlives its session still binds to its peer
+    if i != cx.issuer {
+        return Err(ExecError::PermitBinding { field: "issuer" });
+    }
     let a = need(&p.auth, "auth")?;
     bounded(&a.key_ref, 1, MAX_PERMIT_KEY_REF, "auth.key_ref")?;
     bounded(&a.value, 1, MAX_PERMIT_AUTH, "auth.value")?;
@@ -909,7 +979,7 @@ pub fn validate_completed(c: &px::Completed, kind: TargetKind, commit_id: &[u8])
         (None, _) => return Err(ExecError::UnknownVariant { field: "outcome" }),
     }
     let a = need(&c.audit, "audit")?;
-    bounded(&a.persisted, 0, MAX_SMALL_REF, "audit.persisted")?;
+    bounded(&a.persisted, 0, MAX_AUDIT_REF, "audit.persisted")?;
     // MVP §12 L854: success only after the required audit evidence
     if a.required && a.persisted.is_empty() {
         return Err(ExecError::Missing {

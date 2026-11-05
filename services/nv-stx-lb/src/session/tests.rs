@@ -1041,3 +1041,120 @@ fn a_request_over_max_frame_body_is_refused_before_a_stream_opens() {
     assert_eq!(got, (Some(streams::OpenError::TooLarge), true));
     assert_eq!(r.meta.len(), 1, "only the second request reached storage");
 }
+
+/// (SEAM-08 0.14 revision 2, §3.28 "Frame budget") A structurally valid PUT `Dispatch` envelope: SEAM-08's golden
+/// `dispatch-guards-32-max-bytes` case (`tools/fixture-ref/nvrpc_exec.py`, an oracle the lb's code did not write),
+/// decoded and re-encoded with nv-stx-rpc's prost mirror, with `op` at its 16,384-byte SEAM-07 carriage bound (the
+/// operation carries the target key), two more signed headers of 8,192 bytes each (16 KiB of headers), and the first
+/// `folders` pairs of the golden 32-Folder guard set (1,052 bytes each, already sorted, so still canonical).
+fn deep_dispatch(folders: usize, request_last: u8) -> (proto::Envelope, Zeroizing<Vec<u8>>) {
+    let golden = acceptor::golden_exec("dispatch-guards-32-max-bytes");
+    let mut e = proto::Envelope::decode(golden.as_slice()).expect("harness: the golden envelope");
+    e.ids.as_mut().expect("harness: ids").request_id[15] = request_last;
+    let Some(proto::envelope::Body::Dispatch(d)) = e.body.as_mut() else {
+        panic!("harness: the golden case is not a Dispatch");
+    };
+    d.op.resize(16 * 1024, 0);
+    let ev = d.evidence.as_mut().expect("harness: evidence");
+    for (name, fill) in [(&b"x-amz-meta-f"[..], b'f'), (&b"x-amz-meta-g"[..], b'g')] {
+        ev.signed_header_names.push(name.to_vec());
+        ev.signed_header_values.push(vec![fill; 8 * 1024]);
+    }
+    let count = u32::try_from(folders).expect("harness: count");
+    d.policy_guards = [
+        &count.to_be_bytes()[..],
+        &d.policy_guards[4..4 + folders * 1_052],
+    ]
+    .concat();
+    let bytes = Zeroizing::new(e.encode_to_vec());
+    (e, bytes)
+}
+
+/// The reference's fixed exec context (`tools/fixture-ref/nvrpc_exec.py` `FEATURES`: bits 0, 1 and 5).
+fn exec_negotiated() -> FeatureSet {
+    FeatureSet::EMPTY
+        .with(Feature::CORE_V1)
+        .with(Feature::TRANSPORT_LOCAL_OWNED)
+        .with(Feature::PERMIT_SHA256)
+}
+
+#[test]
+fn a_dispatch_with_a_worst_case_guard_set_over_max_frame_body_is_never_sent() {
+    // DENY (revision 2 of SEAM-08's 0.14, §3.28 "Frame budget"; CT-RPC-02's sender half): a worst-case guard set
+    // (32 Folder pairs, 33,668 B) beside a 16 KiB op and 16 KiB of signed headers encodes to 67,387 B (the reference
+    // arithmetic), over the agreed default max_frame_body of 65,536 B. The envelope is structurally valid, so only its
+    // size refuses it: streams::open answers TooLarge before the machine opens a stream, and storage receives nothing.
+    // Observed as in a_request_over_max_frame_body_is_refused_before_a_stream_opens, plus the stream id: the same
+    // session's next request is the lb's first stream, so the refused one spent none, and the session is still the
+    // lb's to stop.
+    let (e, big) = deep_dispatch(32, 1);
+    let Some(proto::envelope::Body::Dispatch(d)) = &e.body else {
+        panic!("harness: a Dispatch");
+    };
+    assert_eq!(d.policy_guards.len(), 33_668, "4 + 32 * 1,052");
+    assert_eq!(big.len(), 67_387);
+    assert!(big.len() > DEFAULT_MAX_FRAME_BODY as usize);
+    assert!(
+        nv_stx_rpc::exec::validate_envelope(&e, exec_negotiated()).is_ok(),
+        "harness: the envelope is structurally valid; only its size may refuse it"
+    );
+    let (c, storage) = case("deepguards");
+    let script = Script::meta(
+        &storage,
+        vec![Answer::Golden("meta-response-credential-answer")],
+    );
+    let (got, held, r) = with_streams(&c, storage, script, async |client: streams::Client| {
+        let refused = client.open(big, true).await.err();
+        let mut s = client.open(lookup_envelope(2), true).await.expect("open");
+        let answered = matches!(
+            s.recv().await,
+            Ok(streams::Inbound::Response { end: true, .. })
+        );
+        (refused, answered)
+    });
+    assert_eq!(got, (Some(streams::OpenError::TooLarge), true));
+    assert_eq!(r.meta.len(), 1, "storage received only the second request");
+    assert_eq!(r.meta[0].request_id.last(), Some(&2));
+    assert_eq!(
+        Some(r.meta[0].stream),
+        nv_stx_rpc::session::StreamIds::new(Side::Initiator).next_local(),
+        "the refused envelope spent no stream id"
+    );
+    assert_eq!(r.lb_session_error, None);
+    assert_eq!(held, Held::Stopped);
+}
+
+#[test]
+fn a_dispatch_with_the_deepest_guard_set_that_fits_is_sent_whole() {
+    // PRESERVE (revision 2 of SEAM-08's 0.14, §3.28 "Frame budget"): beside the same 16 KiB op and 16 KiB of headers,
+    // 30 Folder pairs (31,564 B of guards) encode to 65,283 B, within 65,536 B, and the envelope is sent: storage
+    // receives exactly those bytes on the lb's first stream and answers it. 31 pairs encode to 66,335 B, over the
+    // bound, so 30 is the deepest set that fits (the reference arithmetic).
+    let (e, fits) = deep_dispatch(30, 3);
+    assert_eq!(fits.len(), 65_283);
+    assert_eq!(deep_dispatch(31, 3).1.len(), 66_335);
+    assert!(fits.len() <= DEFAULT_MAX_FRAME_BODY as usize);
+    assert!(
+        nv_stx_rpc::exec::validate_envelope(&e, exec_negotiated()).is_ok(),
+        "harness: the envelope is structurally valid"
+    );
+    let sent = fits.to_vec();
+    let (c, storage) = case("fitguards");
+    let script = Script::meta(&storage, vec![Answer::Code(err::ERR_UNSUPPORTED)]);
+    let (answered, held, r) = with_streams(&c, storage, script, async |client: streams::Client| {
+        let mut s = client.open(fits, true).await.expect("open");
+        matches!(
+            s.recv().await,
+            Ok(streams::Inbound::Response { end: true, .. })
+        )
+    });
+    assert!(answered, "storage answered the Dispatch's stream");
+    assert_eq!(r.meta.len(), 1);
+    assert_eq!(r.meta[0].envelope, sent, "the Dispatch arrived whole");
+    assert_eq!(
+        Some(r.meta[0].stream),
+        nv_stx_rpc::session::StreamIds::new(Side::Initiator).next_local()
+    );
+    assert_eq!(r.lb_session_error, None);
+    assert_eq!(held, Held::Stopped);
+}

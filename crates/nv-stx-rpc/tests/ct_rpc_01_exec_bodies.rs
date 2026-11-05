@@ -98,11 +98,17 @@ fn round<M: Message + Default>(name: &str, bytes: &[u8]) -> M {
 fn ct_rpc_01_exec_bodies_golden_fixtures() {
     let s = scope();
     let x = exec_ref();
+    // the reference's issuer (nvrpc_exec.py: 12*16, generation 1), standing for the session peer
+    let issuer = nv_stx_rpc::proto::InstanceRef {
+        instance_id: vec![0x12; 16],
+        generation: 1,
+    };
     let cx = PermitContext {
         scope: &s,
         exec: &x,
         commit_id: &COMMIT,
         total_len: 5,
+        issuer: &issuer,
     };
     // The reference's session permit key (a fixed test vector, SEAM-08 0.6 §3.6 rule 14).
     let key = PermitKey::new(
@@ -271,9 +277,10 @@ fn ct_rpc_02_exec_bodies_truncated() {
         }
         n += 1;
     }
-    // 93 before SEAM-08 0.10 added the four PUT-generation cases
+    // 93 before SEAM-08 0.10 added the four PUT-generation cases; 97 before 0.14 added the fourteen policy-guard cases;
+    // 111 before 0.14's revision 2 added dispatch-guards-count-1025
     assert_eq!(
-        n, 97,
+        n, 112,
         "every golden case but the two unknown-variant ones and the MAC input"
     );
 }
@@ -337,6 +344,7 @@ const FIELDS: &[(&str, &str, &str, u32)] = &[
     ("exec", "Dispatch", "credit", 8),
     ("exec", "Dispatch", "transport", 9),
     ("exec", "Dispatch", "route", 10),
+    ("exec", "Dispatch", "policy_guards", 13),
     ("exec", "OriginalRequestEvidence", "method", 1),
     ("exec", "OriginalRequestEvidence", "host", 2),
     ("exec", "OriginalRequestEvidence", "raw_path", 3),

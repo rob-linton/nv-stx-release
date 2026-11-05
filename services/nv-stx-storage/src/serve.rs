@@ -2,10 +2,12 @@
 //! the storage binary and lb READY top priority", and the XO's rulings D1-D3).
 //!
 //! `READY=1` means local startup only (SEAM-19 §3.5 L547; INV-DEP-31 keeps management and data readiness apart): the
-//! configuration is valid, every `<mount>/nv-stx/` pool root exists (0700, SEAM-04 §3.4), and both local listeners
-//! are bound and listening. Pool provisioning proper (`POOL.desc`, `LOCK`, segments) is CP-014's, with the data path. No
-//! metadata connection is made, except (Q8) in a `bed-config-source` build whose config names `[metadata] bed_source`:
-//! there [`crate::meta_host::build`] connects CP-019 to PD before READY, so storage can answer C2 META.
+//! configuration is valid, every configured mount is a real directory (an existing `nv-stx/` pool root too), and both
+//! local listeners are bound and listening. Storage start writes nothing to a pool (SEAM-19 §3.12, 0.39): a pool root
+//! is created only by adoption. No metadata connection is made, except (Q8) in a `bed-config-source` build whose config
+//! names `[metadata] bed_source`: there [`crate::meta_host::build`] connects CP-019 to PD before READY, so storage can
+//! answer C2 META, and after READY (D9 E2b) the pools are opened through SEAM-04 `PoolLifecycle::open` on a read
+//! runtime and the GET engine is hosted over the one open pool (`crate::pools`; [`serve_until_stop`]).
 //!
 //! `rpc.sock` (SEAM-12 0x0021) is opened through the shared SEQPACKET helper (`nv_stx_transport::local_ipc::seqpacket`,
 //! D9-1b). In a `bed-file-identity` build its connections go to the nvrpc/1 acceptor ([`crate::acceptor`]), after storage
@@ -36,7 +38,8 @@ use rustix::net::{AddressFamily, SocketAddrUnix, SocketFlags, SocketType};
 use crate::config::{
     LocalKind, POOL_SUBTREE, STORAGE_PAYLOAD_KIND, STORAGE_RPC_KIND, StorageConfig,
 };
-use crate::engines;
+use crate::engines::{self, OpenDriver};
+use nv_stx_config::readiness::DataReady;
 
 /// Why the start fails, and the SEAM-19 L553 exit code it maps to.
 #[derive(Debug)]
@@ -68,8 +71,9 @@ fn internal(what: &str, e: impl core::fmt::Display) -> StartError {
     StartError::Internal(format!("{what}: {e}"))
 }
 
-/// Step 5: every configured mount exists as a real directory, and its `nv-stx/` pool root is created 0700 (or already is a real
-/// directory). Nothing else is written.
+/// Step 5: every configured mount exists as a real directory, and an existing `nv-stx/` pool root is a real directory.
+/// Nothing is written (SEAM-19 §3.12, 0.39): a pool root is created only by adoption (SEAM-04 OD-PF-06; on the bed,
+/// its init tool), and a missing one is not a start refusal, only a pool that does not open (`PoolsNotOpen`).
 pub(crate) fn prepare_pools(cfg: &StorageConfig) -> Result<(), StartError> {
     for pool in &cfg.pools {
         // SEAM-04 INV-PF-10: writes resolve beneath a verified pool root; a missing or symlinked root refuses the start
@@ -91,13 +95,13 @@ pub(crate) fn prepare_pools(cfg: &StorageConfig) -> Result<(), StartError> {
                     sub.display()
                 )));
             }
+            // SEAM-04 INV-PF-10: nothing is written before a pool's §3.4 verification; on a missing device this
+            // directory would land on the parent filesystem, so storage start never creates it
             Err(e) if e.kind() == io::ErrorKind::NotFound => {
-                std::fs::DirBuilder::new()
-                    .mode(0o700)
-                    .create(&sub)
-                    .map_err(|e| {
-                        StartError::Config(format!("{} cannot be created: {e}", sub.display()))
-                    })?;
+                tracing::info!(
+                    pool = ?sub,
+                    "storage: the pool root does not exist and is not created at start; that pool does not open"
+                );
             }
             Err(e) => {
                 return Err(StartError::Config(format!(
@@ -365,8 +369,28 @@ pub(crate) fn run(cfg: &StorageConfig) -> u8 {
             return 70;
         }
     };
-    rt.block_on(async {
-        match start_and_serve(cfg).await {
+    // D9 E2b: the runtime reserved for the read path (object-io's `GetEngine::start` precondition), built only where a
+    // pool can be opened: a bed-config-source build whose config names `bed_source`
+    #[cfg(feature = "bed-config-source")]
+    let read_rt = match cfg.bed_source {
+        Some(_) => match nv_stx_runtime::service::build_runtime(
+            &nv_stx_runtime::service::RuntimeSpec::new("storage-read")
+                .with_worker_threads(crate::pools::READ_WORKERS),
+        ) {
+            Ok(rt) => Some(rt),
+            Err(e) => {
+                tracing::error!(error = %e, "read runtime");
+                return 70;
+            }
+        },
+        None => None,
+    };
+    #[cfg(feature = "bed-config-source")]
+    let read = read_rt.as_ref().map(|r| r.handle().clone());
+    #[cfg(not(feature = "bed-config-source"))]
+    let read: Option<tokio::runtime::Handle> = None;
+    let code = rt.block_on(async {
+        match start_and_serve(cfg, read).await {
             Ok(()) => 0,
             Err(e) => {
                 // SEAM-19 INV-DEP-30: a refused start never sent READY=1; 78 is never restarted (70 follows the unit)
@@ -375,7 +399,14 @@ pub(crate) fn run(cfg: &StorageConfig) -> u8 {
                 e.exit_code()
             }
         }
-    })
+    });
+    // outside any async context (a runtime dropped inside one panics); an open pass still blocked in I/O is not waited
+    // for past the bound, and the process exit closes what it holds
+    #[cfg(feature = "bed-config-source")]
+    if let Some(r) = read_rt {
+        r.shutdown_timeout(Duration::from_secs(1));
+    }
+    code
 }
 
 /// The launcher prints the stderr tail on a refused start (nv-stx2's T1 contract); with no tracing subscriber installed
@@ -388,7 +419,10 @@ fn eprintln_reason(e: &StartError) {
     eprintln!("nv-stx-storage: start refused: {e}");
 }
 
-async fn start_and_serve(cfg: &StorageConfig) -> Result<(), StartError> {
+async fn start_and_serve(
+    cfg: &StorageConfig,
+    read: Option<tokio::runtime::Handle>,
+) -> Result<(), StartError> {
     // step 4: the stop path exists before any long step
     let mut signals = ShutdownSignals::install().map_err(|e| internal("signals", e))?;
     // a malformed NOTIFY_SOCKET refuses the start here, before any pool or socket file is written (step 7 uses it)
@@ -401,7 +435,7 @@ async fn start_and_serve(cfg: &StorageConfig) -> Result<(), StartError> {
     // Q8 (bed-config-source build): the C2 META host is built before any pool or socket file is written: its C2
     // trust-domain gate and the bed source refuse with 78, an unreachable PD with 70, and neither reports READY
     #[cfg(feature = "bed-config-source")]
-    let meta: Option<Arc<dyn crate::acceptor::MetaServe>> = crate::meta_host::build(cfg, &ident)
+    let bed = crate::meta_host::build(cfg, &ident)
         .await
         .map_err(|e| match e {
             crate::meta_host::HostRefused::Config(s) => {
@@ -410,8 +444,11 @@ async fn start_and_serve(cfg: &StorageConfig) -> Result<(), StartError> {
             crate::meta_host::HostRefused::Internal(s) => {
                 StartError::Internal(format!("META host: {s}"))
             }
-        })?
-        .map(|h| h as Arc<dyn crate::acceptor::MetaServe>);
+        })?;
+    #[cfg(feature = "bed-config-source")]
+    let meta: Option<Arc<dyn crate::acceptor::MetaServe>> = bed
+        .as_ref()
+        .map(|b| Arc::clone(&b.host) as Arc<dyn crate::acceptor::MetaServe>);
     // every other bed build has no META host: META is refused (8) and bit 15 is never offered
     #[cfg(all(feature = "bed-file-identity", not(feature = "bed-config-source")))]
     let meta: Option<Arc<dyn crate::acceptor::MetaServe>> = None;
@@ -484,48 +521,36 @@ async fn start_and_serve(cfg: &StorageConfig) -> Result<(), StartError> {
     };
     #[cfg(not(feature = "bed-file-identity"))]
     let base = "local startup only: no nvrpc/1 acceptor in this build (D9-1a)";
-    // SEAM-19 INV-DEP-31: data readiness is its own signal, never READY=1. No engine is hosted before E2b, so a
-    // configured storage reports NotReady{pools_not_open}. It stays in this process (STATUS shows it as text only)
-    // until the supervisor channel exists (WP-M0-08 task 5)
-    let (mut data_ready, _bridge) = engines::spawn_readiness_bridge(
-        engines::RoleFacts {
-            configured_pools: cfg.pools.len(),
-            pools_open: false,
-        },
-        engines::Sources::none(),
-    );
-    let _ = notifier.status(&engines::status_text(base, &data_ready.borrow_and_update()));
     tracing::info!(rpc = %rpc.path.display(), payload = %payload.file.path.display(), "ready (local startup)");
-    // step 8
-    let mut tick = tokio::time::interval(Duration::from_secs(1));
-    // The bridge holds its sender while this receiver lives, so `changed` errs only if the bridge task died; the arm is
-    // then switched off (a dropped sender makes `changed` ready at once, which would spin this loop)
-    let mut readiness_live = true;
-    loop {
-        tokio::select! {
-            changed = data_ready.changed(), if readiness_live => match changed {
-                Ok(()) => {
-                    let text = engines::status_text(base, &data_ready.borrow_and_update());
-                    let _ = notifier.status(&text);
-                }
-                Err(_) => {
-                    readiness_live = false;
-                    tracing::error!(err.code = "ERR_INTERNAL", "data readiness bridge ended; STATUS keeps its last text");
-                }
-            },
-            ev = signals.next() => match ev {
-                Some(SignalEvent::Stop(sig)) => {
-                    tracing::info!(?sig, "stop requested");
-                    break;
-                }
-                Some(SignalEvent::Reload) => tracing::info!("SIGHUP ignored: storage has no reload"),
-                None => break,
-            },
-            _ = tick.tick() => {
-                heartbeat.fetch_add(1, Ordering::Relaxed);
-            }
-        }
+    // D9 E2b: the open pass starts only now, after READY=1, on the read runtime; the step-8 loop never waits for it
+    #[cfg(feature = "bed-config-source")]
+    let mut open = match (&bed, read) {
+        (Some(b), Some(h)) => Some(crate::pools::bed_opening(&cfg.pools, b, h)),
+        _ => None,
+    };
+    #[cfg(not(feature = "bed-config-source"))]
+    let mut open: Option<engines::NoOpen> = {
+        drop(read);
+        None
+    };
+    if open.is_none() {
+        tracing::info!(
+            "storage: no pool registration source in this build or configuration; no pool is opened (the role reads pools_not_open)"
+        );
     }
+    // step 8
+    let _hosted = serve_until_stop(
+        &mut signals,
+        &mut open,
+        cfg.pools.len(),
+        &mut |now| {
+            let _ = notifier.status(&engines::status_text(base, now));
+        },
+        &|| {
+            heartbeat.fetch_add(1, Ordering::Relaxed);
+        },
+    )
+    .await;
     // step 9: STOPPING=1, stop accepting (a Ready nvrpc/1 session gets its GOAWAY within one poll slice, plan §3
     // step 8), then remove only our own socket files
     let _ = notifier.stopping();
@@ -533,4 +558,72 @@ async fn start_and_serve(cfg: &StorageConfig) -> Result<(), StartError> {
     rpc.unlink();
     payload.file.unlink();
     Ok(())
+}
+
+/// Where step 8 hears a stop: the service's signals (a channel in tests).
+pub(crate) trait StopSource {
+    /// The next stop or reload; `None` when the source is gone.
+    fn next_stop(&mut self) -> impl std::future::Future<Output = Option<SignalEvent>>;
+}
+
+impl StopSource for ShutdownSignals {
+    fn next_stop(&mut self) -> impl std::future::Future<Output = Option<SignalEvent>> {
+        self.next()
+    }
+}
+
+/// Step 8: serve until a stop. The role's data readiness (SEAM-19 INV-DEP-31: its own signal, never READY=1) comes from
+/// the bridge, and each change goes to `status` (STATUS text only, held in this process until the supervisor channel,
+/// WP-M0-08 task 5). The open pass (`open`) is one arm of the loop, never awaited before it (D9 E2b, §7 M1): when every
+/// pool is open and hosted, the bridge is respawned with `pools_open` and the engine's health (the old bridge ends
+/// when its receiver is dropped). A stop aborts a pass in flight. Returns what the hosting keeps alive.
+pub(crate) async fn serve_until_stop<S: StopSource, O: OpenDriver>(
+    stop: &mut S,
+    open: &mut O,
+    configured_pools: usize,
+    status: &mut dyn FnMut(&DataReady),
+    beat: &dyn Fn(),
+) -> Option<Box<dyn std::any::Any + Send>> {
+    let role = |pools_open| engines::RoleFacts {
+        configured_pools,
+        pools_open,
+    };
+    let (mut data_ready, mut bridge) =
+        engines::spawn_readiness_bridge(role(false), engines::Sources::none());
+    status(&data_ready.borrow_and_update());
+    let mut hosted = None;
+    let mut tick = tokio::time::interval(Duration::from_secs(1));
+    // The bridge holds its sender while this receiver lives, so `changed` errs only if the bridge task died; the arm is
+    // then switched off (a dropped sender makes `changed` ready at once, which would spin this loop)
+    let mut readiness_live = true;
+    loop {
+        tokio::select! {
+            changed = data_ready.changed(), if readiness_live => match changed {
+                Ok(()) => status(&data_ready.borrow_and_update()),
+                Err(_) => {
+                    readiness_live = false;
+                    tracing::error!(err.code = "ERR_INTERNAL", "data readiness bridge ended; STATUS keeps its last text");
+                }
+            },
+            h = open.next() => {
+                let engines::Hosted { sources, keep } = h;
+                (data_ready, bridge) = engines::spawn_readiness_bridge(role(true), sources);
+                hosted = Some(keep);
+                readiness_live = true;
+                status(&data_ready.borrow_and_update());
+            },
+            ev = stop.next_stop() => match ev {
+                Some(SignalEvent::Stop(sig)) => {
+                    tracing::info!(?sig, "stop requested");
+                    break;
+                }
+                Some(SignalEvent::Reload) => tracing::info!("SIGHUP ignored: storage has no reload"),
+                None => break,
+            },
+            _ = tick.tick() => beat(),
+        }
+    }
+    open.abort();
+    drop(bridge);
+    hosted
 }

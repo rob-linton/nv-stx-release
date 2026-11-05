@@ -481,7 +481,8 @@ mod tests {
                 include_str!("../../../schemas/errors/fixtures/s3/codes.v1.json"),
                 "S3_",
                 0x07,
-                34,
+                // ordinals 1-30 and 32-36 (36, S3_CHUNK_FRAMING_INVALID, since SEAM-07 0.6 / C2)
+                35,
             ),
             (
                 include_str!("../../../schemas/errors/fixtures/id/codes.v1.json"),
@@ -511,7 +512,8 @@ mod tests {
                 include_str!("../../../schemas/errors/fixtures/con/codes.v1.json"),
                 "CON_",
                 0x17,
-                32,
+                // all 33 SEAM-23 §6.1 ordinals (32 at SEAM-20 0.17; CON_CLAMP_MAP_FULL, ordinal 33, since 0.28)
+                33,
             ),
             (
                 include_str!("../../../schemas/errors/fixtures/io/codes.v1.json"),
