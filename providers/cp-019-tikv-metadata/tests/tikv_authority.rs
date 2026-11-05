@@ -634,8 +634,17 @@ fn taken_claimed_port_is_no_data_and_its_holder_survives() {
     let eph = read_ephemeral(Path::new(EPHEMERAL_RANGE)).unwrap();
     let claims = claim_ports(1, TEST_BAND, eph, &d).unwrap();
     let p = claims[0].port;
-    let mut holder = Command::new("python3")
-        .args([
+    // this test's own child, killed and reaped on drop, so a failing assertion never leaves it holding the port
+    struct Holder(Child);
+    impl Drop for Holder {
+        fn drop(&mut self) {
+            let _ = self.0.kill();
+            let _ = self.0.wait();
+        }
+    }
+    let mut holder = Holder(
+        Command::new("python3")
+            .args([
             "-I",
             "-c",
             "import socket,sys,time\ns=socket.socket()\ns.bind(('127.0.0.1',int(sys.argv[1])))\ns.listen(1)\n\
@@ -644,9 +653,10 @@ fn taken_claimed_port_is_no_data_and_its_holder_survives() {
         ])
         .stdout(Stdio::piped())
         .spawn()
-        .unwrap_or_else(|e| no_data(format!("python3: {e}")));
+        .unwrap_or_else(|e| no_data(format!("python3: {e}"))),
+    );
     let mut line = String::new();
-    std::io::BufReader::new(holder.stdout.take().unwrap())
+    std::io::BufReader::new(holder.0.stdout.take().unwrap())
         .read_line(&mut line)
         .unwrap();
     assert_eq!(line.trim(), "held", "the holder bound {p}");
@@ -658,15 +668,14 @@ fn taken_claimed_port_is_no_data_and_its_holder_survives() {
         "{e}"
     );
     assert!(
-        matches!(holder.try_wait(), Ok(None)),
+        matches!(holder.0.try_wait(), Ok(None)),
         "the holder was not signalled"
     );
     assert!(
         std::net::TcpListener::bind(("127.0.0.1", p)).is_err(),
         "the holder still listens on {p}"
     );
-    holder.kill().unwrap();
-    holder.wait().unwrap();
+    drop(holder); // killed and reaped
     assert!(
         claimed_ports_still_free(&claims).is_ok(),
         "free again once the holder is gone"
@@ -705,7 +714,7 @@ fn mem_floor_is_no_data_below_and_passes_above() {
 
 /// XO condition (a): nothing in this file signals a process by name or refuses on another lane's process name. The
 /// only signals are `Kids::stop`'s SIGTERM to the pid of a `Child` it holds and its `kill()` of that `Child`, plus
-/// the `kill()` of this file's own python holder.
+/// the drop-time `kill()` of this file's own python holder.
 #[test]
 fn no_name_based_signal_or_host_wide_process_refusal() {
     let src = include_str!("tikv_authority.rs");
@@ -755,6 +764,10 @@ fn tikv_authority_on_pinned_tikv_pd() {
         .unwrap_or_else(|| no_data("the x86_64 pins only: not an x86_64 host"));
     nv_stx_cp_019_tikv_metadata::client::install_crypto_provider()
         .unwrap_or_else(|e| no_data(format!("crypto provider: {e:?}")));
+    // the per-copy memory floor first, before the ~490 MB download (checked again right before TiKV starts)
+    let meminfo = std::fs::read_to_string("/proc/meminfo")
+        .unwrap_or_else(|e| no_data(format!("/proc/meminfo: {e}")));
+    let mem_available_b = mem_floor(&meminfo, MIN_MEM_AVAILABLE).unwrap_or_else(|e| no_data(e));
     let mut tagb = [0u8; 4];
     aws_lc_rs::rand::fill(&mut tagb).unwrap_or_else(|_| no_data("random source"));
     let tag = format!(
@@ -829,11 +842,9 @@ fn tikv_authority_on_pinned_tikv_pd() {
         let _ = std::fs::remove_file(&tar_path);
     }
 
-    // 2. preconditions on a shared builder (other lanes' copies may run beside this one): memory, then this run's
-    // own claimed ports. Declared before `kids`, so the claims drop only after the children have stopped.
-    let meminfo = std::fs::read_to_string("/proc/meminfo")
-        .unwrap_or_else(|e| no_data(format!("/proc/meminfo: {e}")));
-    let mem_available_b = mem_floor(&meminfo, MIN_MEM_AVAILABLE).unwrap_or_else(|e| no_data(e));
+    // 2. preconditions on a shared builder (other lanes' copies may run beside this one; memory was checked before
+    // the download): this run's own claimed ports. Declared before `kids`, so the claims drop only after the
+    // children have stopped.
     let ephemeral = read_ephemeral(Path::new(EPHEMERAL_RANGE)).unwrap_or_else(|e| no_data(e));
     let claim_d = claim_dir(Path::new("/tmp")).unwrap_or_else(|e| no_data(e));
     let claims = claim_ports(3, REAL_BAND, ephemeral, &claim_d).unwrap_or_else(|e| no_data(e));
