@@ -809,7 +809,19 @@ Effects, written atomically by the same transaction:
 | E8 | Quota reservation → committed usage | Quota and usage | [ARCH] (MVP §6 L458) |
 | E9 | Reuse pins → durable references; staging lease released | SEAM-03 RecordDirectory `0x22` (with RecordPin `0x23`; the optional CP-009 FingerprintIndex `0x21` is never needed to resolve a reference) / `StagingLease` | [ARCH] (MVP §9 L595; §10 L748); record directory distinct from the optional dedup index (MVP §23 L1764; SEAM-03 OD-MD-20) |
 | E10 | Previous head generation marked superseded (kept while pinned; not exposed as an S3 version where the API forbids it) | Object version | [ARCH] (MVP §6 L494) |
-| E11 | Mandatory audit capture for the mutation (`audit.required` outbox event, SEAM-18 path T1; OD-IO-18, closed 0.2) | Outbox / audit spool | [ARCH] (MVP §20 L1438; MKT §3 L129) |
+| E11 | Mandatory audit capture for the mutation (`audit.required` outbox event, SEAM-18 path T1; OD-IO-18, closed 0.2). For a publication the event is SEAM-18 `io.object.published` (0x00020001, A1, namespace stream, 0.6), whose `details` (`IoObjectPublished`: `commit_id`, `internal_generation`, `public_version_id`, `version_seq`) this seam owns | Outbox / audit spool | [ARCH] (MVP §20 L1438; MKT §3 L129); kind and details [PROPOSED] |
+
+[PROPOSED] (0.6; X10 rulings, 5 November 2026) **E11 is required in every namespace.** MVP §20 L1438 names "mandatory
+audit capture for the mutation", so a publication's audit is `required = true` in every namespace, and no namespace
+policy, bucket setting or binding can turn it off. That is the whole rule: the audit decision does not depend on a
+policy read, so it races no policy change and needs no SEAM-03 change, and each publication writes one
+`audit.required` outbox row. A per-namespace audit rule is owed (§12, "Owed: per-namespace publication audit") and
+must be decided before any switch that disables mutation audit exists. The failure half (INV-IO-48): the E11 row is
+written in the W6 transaction under SEAM-03's namespace outbox budget, and a full budget refuses the transaction with
+`MD_OUTBOX_BACKPRESSURE` (SEAM-03 INV-MD-32: mandatory outbox rows are never dropped to make room). The publication
+then does not commit, nothing is published, and no success or `AuditRef` is returned; the client sees SEAM-03's
+`SlowDown`/503 mapping (CT-IO-61). A committed publication's `AuditRef` is the T1 outbox position of its E11 row,
+returned in SEAM-08 `AuditEvidence.persisted` (CT-IO-62).
 
 [PROPOSED] (0.5; XO ruling X7 (a), 4 November 2026) **The E2 expected-absent precondition.** It refuses with its own
 code, so it works as a commit-time guard, evaluated inside the transaction like G1..G13; it is stated with E2 and not
@@ -1342,7 +1354,7 @@ all are namespace-scoped [ARCH] (MVP §14 L1005; MKT §3 L84).
 | `routing.invalidate` | W6 and delete commits; MT5 apply | bucket, key, generation; for MT5: subject, old/new protection generation | hint invalidation (SEAM-11), CP-005, placement aggregates (SEAM-18) |
 | `object.release-changed` | disposition transition | bucket, key, generation, new SEAM-16 `ReleaseState` | hooks, CP-005 |
 | `metering.evidence` | in the same transaction as W6, delete commit, UploadPart / UploadPartCopy part commit, Complete/Abort and permanent deletion | payload owned by SEAM-25 §3.8; at part commit the `storage.staged` delta `+P` (`+P_new − P_old` on replacement) (SEAM-25 OD-BIL-16) | CP-023 metering, SEAM-21 reconciliation |
-| `audit.required` | same transactions, when the namespace audit policy requires it (E11, SEAM-18 path T1) | SEAM-18 envelope | audit forwarder |
+| `audit.required` | same transactions, when the namespace audit policy requires it (E11, SEAM-18 path T1); since 0.6 every publication transaction in every namespace (`io.object.published`, the §3.14 E11 rule) | SEAM-18 envelope | audit forwarder |
 
 `object.release-changed` is registered in SEAM-03 §3.6.6 (payload: bucket, key, generation, SEAM-16
 `ReleaseState`), as are `object.tags-changed` and `upload.initiated`. The class names `object.version-committed`, `object.delete-marker-committed`,
@@ -1746,6 +1758,8 @@ privileged API (MKT §16 L720; PDE §7 L153).
 | CT-IO-57 | Read audit A2 under a namespace policy that requires read audit: no GET/range response byte precedes the begin record's `AuditRef`; a stream killed after the first byte leaves a begin record reconciled as `interrupted`; at the SEAM-18 `recovery-floor` tier such reads are refused with `TEL_AUDIT_RESERVE_FULL` while unaudited reads continue (SEAM-18 §3.7, §3.9; OD-TEL-05) | real-card |
 | CT-IO-58 | The §3.12 pipeline digest (INV-IO-53, 0.3). **Golden:** the §3.12 example selection gives the stated 67-byte input and digest, computed independently from the text (a Python `hashlib` byte string, recorded in the test). **PRESERVE:** two contexts that differ only in bucket ID, bucket name or bucket generation give one digest. **DENY:** a change of pipeline generation, either selection, the encryption summary or `record_format_version` each changes the digest. **Falsification:** dropping any one input turns its DENY red | unit |
 | CT-IO-59 | (0.5) The PUT generation is adopted, never minted (INV-IO-54). **DENY:** one attempt whose token-bound generation already names a committed version at the key ends in `IO_GENERATION_EXISTS` on the first evaluation, with nothing published (refused at W1, nothing staged either); this is deterministic, never a retried `MD_CONFLICT`, `IO_PUBLISH_CONFLICT` or 412. A concurrent insert between W1's read and W6 ends the same way at E2, and the candidate is abandoned. **PRESERVE:** the committed `ObjectVersion` key's generation, `WriteContext.generation` and the `versionId` all derive from the `PutTarget.generation` the token binds, never from a storage-minted value; a version at the generation that carries the candidate's own `CommitId` is reconciled as its own commit (INV-IO-21), never refused. **Falsification:** a plain put with no W1 read, or the refusal treated as a retried `MD_CONFLICT`, turns the DENY red (M7); a W1 that mints its own generation for a PUT turns only the PRESERVE half red (M9). Lands with X5-b2 and D9-3 | unit (with the SEAM-03 test double) + real-card |
+| CT-IO-61 | (0.6) No publication without its audit capture (INV-IO-48, §3.14 E11 rule). **DENY:** with the SEAM-03 test double's namespace outbox budget full, a PUT's W6 transaction is refused with `MD_OUTBOX_BACKPRESSURE`: no version, marker or E11 row is written, the candidate is not published, and the client gets no success and no `AuditRef`, only SEAM-03's `SlowDown`/503 mapping. **PRESERVE:** with room in the budget, the same PUT commits, and its E11 row is an `io.object.published` event whose `details` carry the commit's `CommitId`, generation, `versionId` and `VersionSeq`. **Falsification:** a W6 that writes the version and skips E11 when the budget is full turns the DENY red. Lands with X10b | unit (with the SEAM-03 test double) |
+| CT-IO-62 | (0.6) Publication audit is required in every namespace (§3.14 E11 rule). For namespaces with each audit-policy shape the test double can express (no policy record, an explicit "off", an explicit "on"), every committed publication writes exactly one `audit.required` row, and the SEAM-08 `Completed` carries `AuditEvidence { required: true, persisted: <the T1 AuditRef> }`. **Falsification:** reading `required` from the namespace policy turns the "no policy" and "off" cases red. Lands with X10b | unit (with the SEAM-03 test double) |
 
 ## 11 Related seams
 
@@ -1804,6 +1818,23 @@ privileged API (MKT §16 L720; PDE §7 L153).
 | OD-IO-21 | Integrity granularity for sub-record range reads | (a) whole-record verification before any release; (b) per-block checksums in SEAM-04 framing for raw records | Closed (cross-seam audit, 31 Oct 2026): (b) for raw records, using the SEAM-04 §3.8 per-block CRC32C check blocks (CT-PF-18/19); whole-record verification for compressed or encrypted records | Confirm at M0 with SEAM-04 |
 | OD-IO-22 | Type of the bucket hook-plan generation (`WriteContext.binding_set_generation`, `RequiredReceiptSet.binding_set_generation`, formerly `pipeline_generation`): SEAM-02 defines `BindingGeneration` per binding and `PipelineGeneration` for the transform pipeline | (a) new per-bucket generation in SEAM-02; (b) a vector of `(binding_id, BindingGeneration)`; (c) reuse `PipelineGeneration` for both plans | Closed (cross-seam audit, 31 Oct 2026): (a), named `BindingSetGeneration` (the name SEAM-03 `ObjectVersion.binding_set_generation` already uses); one value recorded in the release decision as MKT §6 L226 requires; SEAM-02 adds the type | Confirm at M0 with SEAM-02/SEAM-16 |
 | OD-IO-23 | Which data is "suitable" for 4+2 EC (MVP §11 L772 names larger immutable chunks or sealed groups) | per-record size threshold; sealed segment groups only; per-bucket policy choice | Sealed segment groups (no further appends) whose data fragments are each at least one record target (OD-IO-07); everything else stays replicated; converted through MT1..MT8 | M2 with SEAM-04/SEAM-11 |
+
+**Owed: per-namespace publication audit** (0.6; X10 rulings, 5 November 2026). Until it is decided, §3.14's E11 rule
+holds: publication audit is required in every namespace. A per-namespace rule, if one is wanted, must be decided
+before any switch that disables mutation audit exists (an owner for the namespace audit policy that SEAM-18
+OD-TEL-05 refers to). It must then meet
+four conditions (SEAM-03 co-owner nv-stx5, 5 November 2026):
+1. **Guard G2 covers it only with a real record.** It holds only after SEAM-03 OD-MD-36 gives the policy its real
+   record, and only if a change to the rule bumps `policy_generation` in the same transaction. The stand-in view is
+   static, so it guards nothing.
+2. **Fail closed at both layers.** The SEAM-03 view and this seam's decision both read an unknown or absent value as
+   `required = true`. DENY tests cover a wire value of 0 and an absent stand-in field.
+3. **The view's bytes.** The field goes into `NamespaceAuthorityView` field 10, either as an additive v1 field or
+   with a view version bump, together with the decoder rule for a reader that predates it.
+4. **Bound to the snapshot.** The plan states how `required` travels bound to the `PolicyGuardSet` snapshot that W6
+   re-checks, so the decision and the guard read the same generation.
+
+SEAM-18 §3.6 (the `io.object.published` row) records the same item from its side.
 
 ## 13 Change protocol
 
@@ -1965,6 +1996,7 @@ A change to this seam updates, in the same change set (router skill `nv-stx-seam
 | Successful and failed access recorded according to policy (A2 read audit) | MVP §16 L1091 |
 | Restore retains ownership and retention state; new access/fencing generation | MVP §6 L466 |
 | A PUT's generation is minted by the nv-stx-lb kernel at authorization, bound by the PUT token and adopted at W1; a duplicate committed generation is refused; abandoned-attempt uniqueness rests on the lb CSPRNG and the token (§3.2, §3.5, §3.8, §3.16, INV-IO-54, CT-IO-59, `IO_GENERATION_EXISTS`) | XO ruling X7 (a), 4 November 2026, and XO rulings of 4 November 2026 on `IO_GENERATION_EXISTS` and "exists"; MVP §6 L494 |
+| Publication audit: E11 is `io.object.published`, required in every namespace; a full namespace outbox refuses the publication (`MD_OUTBOX_BACKPRESSURE`); the per-namespace rule is owed with four conditions (§3.14, §3.28, §12, INV-IO-48, CT-IO-61, CT-IO-62) | MVP §20 L1438; MVP §12 L854; SEAM-03 INV-MD-32; X10 rulings of 5 November 2026 (nv-stx; nv-stx5's conditions) |
 
 ## Changelog
 

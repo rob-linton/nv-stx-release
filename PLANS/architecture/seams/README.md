@@ -1145,6 +1145,7 @@ Source: [SEAM-18 §12](SEAM-18-telemetry-audit.md#12-open-decisions). Skill: `nv
 | OD-TEL-21 | Management problem document when the audit reserve fills | (c): management problem per SEAM-20 §3.21: `code = resource_exhausted` … | M0 with SEAM-17, SEAM-20, SEAM-21 | closed in draft |
 | OD-TEL-22 | Audit sealers without a qualifying `svc`-leaf signing use: pre-admission agent (`MK`), nv-stx-console (C1), nv-stx-verifier (V1) | (a) hash-chained, unsigned until anchored by the first signed batch; reported `unsigned_until_anchored`, never a full pass; K1 left this decision in SEAM-18 0.8 (the kms leaf signs, SEAM-13 0.8, SEAM-22 0.8) | M0 with SEAM-13, SEAM-23 | open |
 | OD-TEL-23 | Who admits the management host's J1 audit events before the kernel `AuditAdmission` runs in nv-stx-agent | (a) the agent's journal writer, in the mutation's own NVJ1 batch, the host-journal audit share's tier checked first, local-only refusals folded per peer uid (one record per 60 s with `suppressed`); the kernel admission replaces it with the same bytes | DEV-0 (the kernel audit slice) with SEAM-17, SEAM-19 | open |
+| OD-TEL-24 | The node spool's forwarder: when and how S1 events leave the spool (in SEAM-18 0.15 nothing forwards, seals, exports or trims it) | (a) the kernel forwarder and sealer (S1 into T1, or T2 for `rpc.request.rejected`); acceptable unforwarded only before multi-node or customer-data deployment | M1 with SEAM-03, SEAM-19 | open |
 
 ### SEAM-19 DEP: Process model, packaging, configuration and on-card layout
 
@@ -1187,6 +1188,7 @@ Source: [SEAM-19 §12](SEAM-19-deployment-runtime.md#12-open-decisions). Skill: 
 | OD-DEP-33 | The §3.23 statistic for idle core counters: G2a's A/A found a relative ±1 % of a near-zero idle baseline unresolvable (RULE 3) | (a) slice-attributed absolute [ARCH] budgets as a one-sample, one-sided 95 % upper bound (t(0.95; n − 1)), inconclusive above 50 % of the budget, `not demonstrated` apart from `not met`; relative ±1 % kept for workload throughput/latency only; pre-registered background `NO DATA` rule | M0 (WP-M0-20) | open |
 | OD-DEP-34 | How the core `.nvx` exposes the core executables to the §3.15 step 9 ELF checks while its payload is the `.deb` | (a) the three binaries as `.nvx` entrypoints plus the `.deb`, each `data.tar` executable checked byte-identical to its verified entrypoint before install | DEV-0 (WP-D0-02 slice B) | open |
 | OD-DEP-35 | The form of manifest `target.bsp` entries against the node's BOM `os.bsp` release (§3.15 "Version facts") | (a) exact match to the node's `os.bsp` release, as today | M0 freeze | open |
+| OD-DEP-36 | Where nv-stx-lb's S1 audit spool lives (an lb card may have no data NVMe; the storage spool moved to the data NVMe) | (b) forwarded to a storage spool where the lb shares a node with storage, else (a) a bounded boot-SSD spool with an operator exception; recommended, not decided | D9-4's lb-side audit, or M1 | open |
 
 ### SEAM-20 ERR: Error taxonomy, retries and idempotency
 

@@ -50,8 +50,10 @@ pub const MAX_WINDOW_REF: usize = 4096;
 pub const MAX_ETAG: usize = 64;
 /// `PublicVersionId` text bound (SEAM-02: `null` or 27 characters).
 pub const MAX_PUBLIC_VERSION_ID: usize = 27;
-/// `HeadConfirm.representation` and `AuditEvidence.persisted` bound.
+/// `HeadConfirm.representation` bound.
 pub const MAX_SMALL_REF: usize = 64;
+/// `AuditEvidence.persisted` bound: one SEAM-18 `AuditRef` (`MAX_AUDIT_REF_BYTES`, §3.5).
+pub const MAX_AUDIT_REF: usize = 128;
 /// `TraceContext` v1 length (SEAM-18 §3.13).
 pub const TRACE_LEN: usize = 32;
 /// Payload-channel token length.
@@ -909,7 +911,7 @@ pub fn validate_completed(c: &px::Completed, kind: TargetKind, commit_id: &[u8])
         (None, _) => return Err(ExecError::UnknownVariant { field: "outcome" }),
     }
     let a = need(&c.audit, "audit")?;
-    bounded(&a.persisted, 0, MAX_SMALL_REF, "audit.persisted")?;
+    bounded(&a.persisted, 0, MAX_AUDIT_REF, "audit.persisted")?;
     // MVP §12 L854: success only after the required audit evidence
     if a.required && a.persisted.is_empty() {
         return Err(ExecError::Missing {
