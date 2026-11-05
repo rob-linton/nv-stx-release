@@ -500,7 +500,7 @@ pub fn check(ws: &Workspace, layers: &Layers) -> Findings {
         let mut files = Vec::new();
         for sub in ["src", "examples", "tests", "benches"] {
             // SEAM-01 INV-WS-40: the walk does not follow a symlink, so a symlinked file or directory would compile
-            // unread by every scan here (a second copy of `mint.rs`, CT-WS-66): refuse it.
+            // unread by every scan here (a second copy of a scanned file): refuse it.
             let (links, unreadable) = package_symlinks(&p.dir.join(sub));
             for s in links {
                 f.err(format!(
@@ -525,10 +525,6 @@ pub fn check(ws: &Workspace, layers: &Layers) -> Findings {
                     .strip_prefix(&p.dir)
                     .map(|r| r.to_string_lossy().into_owned())
                     .unwrap_or_else(|_| path.clone());
-                // SEAM-01 INV-WS-40: the buffer broker's sealed entry points, every target (CT-WS-66; SEAM-09 INV-TR-45)
-                for e in buffer_seal_violations(&p.name, &rel, &text) {
-                    f.err(format!("INV-WS-40: {path}: {e}"));
-                }
                 files.push((rel, text));
             }
         }
@@ -568,9 +564,6 @@ pub fn check(ws: &Workspace, layers: &Layers) -> Findings {
                     ));
                 }
                 for e in kernel_only_constructor_violations(&p.name, &text) {
-                    f.err(format!("INV-WS-40: {shown}: {e}"));
-                }
-                for e in buffer_seal_violations(&p.name, &rel, &text) {
                     f.err(format!("INV-WS-40: {shown}: {e}"));
                 }
                 extra_dev.insert(rel.clone(), dev);
@@ -639,11 +632,6 @@ pub fn check(ws: &Workspace, layers: &Layers) -> Findings {
                     }
                     // an included file is compiled as the includer's: read it under the includer's kind
                     for e in mint_seal_violations(&p.name, rel, ttext) {
-                        f.err(format!("INV-WS-40: {shown} (included from {rel}): {e}"));
-                    }
-                    // an included file is read under the includer's location: only an include from the kernel's
-                    // buffers module may carry a sealed buffer entry point
-                    for e in buffer_seal_violations(&p.name, rel, ttext) {
                         f.err(format!("INV-WS-40: {shown} (included from {rel}): {e}"));
                     }
                     // SEAM-01 INV-WS-40: an included file is read under its includer's package and kind (0.53, G5)
@@ -2199,14 +2187,13 @@ const SEALED_FNS: &[&str] = &[
     "with_resolved",
     "new",
     "for_test",
-    "seal_record",
-    "set_written",
     "bed_probe_root",
 ];
 
-/// The modules and types whose path segment, followed by a pasted one, can reach a sealed entry point: the kernel's
-/// `ids` (`ids::mint`) and the buffer broker's `mint`, `verify` and `TypedBuf` (CT-WS-66, `BUFFER_SEALED_SITES`).
-const SEALED_QUALIFIERS: &[&str] = &["ids", "mint", "verify", "TypedBuf"];
+/// The modules whose path segment, followed by a pasted one, can reach a sealed entry point: the kernel's `ids`
+/// (`ids::mint`). The buffer broker's `mint`, `verify` and `TypedBuf` left this list in SEAM-01 0.69: their entry
+/// points take a `&BufferSeal` that only the two holder crates can obtain, which rustc enforces (CT-WS-66).
+const SEALED_QUALIFIERS: &[&str] = &["ids"];
 
 /// The sealed types of [`KERNEL_ONLY_CONSTRUCTORS`] and [`DEV_ONLY_CONSTRUCTORS`].
 fn sealed_type_names() -> Vec<&'static str> {
@@ -2312,7 +2299,7 @@ fn token_paste_sites(code: &str, kinds: &KindNames) -> Vec<(usize, String)> {
             } else if let Some((id, _)) =
                 ident_before(code, q).filter(|(id, _)| SEALED_QUALIFIERS.contains(id))
             {
-                // `ids::$f` is also refused by `ids_mint_sites`; `mint::$f` by `BUFFER_SEALED_SITES`
+                // `ids::$f` is also refused by `ids_mint_sites`
                 Some(format!(
                     "pastes the function name after `{id}` (`{id}::$f`), which can name a sealed entry point"
                 ))
@@ -3035,8 +3022,7 @@ fn ids_mint_sites(
                 v.push((
                     m.start(),
                     format!(
-                        "{who} names `::mint` after {p}, which can expand to nv-stx-kernel::ids or the buffer \
-                         broker's mint module (SEAM-01 0.53, \
+                        "{who} names `::mint` after {p}, which can expand to nv-stx-kernel::ids (SEAM-01 0.53, \
                          MED-1)"
                     ),
                 ));
@@ -4111,52 +4097,6 @@ pub fn mint_seal_violations(pkg: &str, rel: &str, src: &str) -> Vec<String> {
     v
 }
 
-/// The buffer broker's sealed entry points (SEAM-09 0.12 §3.4; SEAM-01 INV-WS-40, CT-WS-66), as (what, pattern over
-/// [`scan_code`] text). `nv-stx-transport/mint` exposes them, and the kernel's `buffers` feature enables it, so feature
-/// unification compiles them into every crate whose graph links the kernel with `buffers` (lb, storage, object-io): the
-/// cfg gate is not a seal and this scan is. Each is matched by its name, so an imported or re-exported path is caught at
-/// the `use` and at the call alike; the module `mint` is matched on any path segment after it (`mint::mint`,
-/// `mint::{..}`, `mint::*`, and since 0.53 a macro metavariable `mint::$f`), but not on a turbofish (`mint::<K>`, the
-/// kernel's SEAM-02 ID minter `ids::mint`), and a rename (`mint as x`) is refused. Since 0.53 (#599 review B2), a
-/// metavariable before `::mint`, `::seal_record` or `::set_written` is refused too (`$m::mint::<Raw>` with `g!(mint)`):
-/// a metavariable counts against every seal (§3.5).
-pub const BUFFER_SEALED_SITES: &[(&str, &str)] = &[
-    ("verify::seal_record", r"\bseal_record\b"),
-    ("TypedBuf::set_written", r"\bset_written\b"),
-    ("the mint module", r"\bmint\s*::\s*[A-Za-z_{*$]"),
-    ("a rename of mint", r"\bmint\s+as\b"),
-    (
-        "a sealed entry point after a macro metavariable",
-        r"\$\s*[A-Za-z_][A-Za-z0-9_]*\s*::\s*(?:mint|seal_record|set_written)\b",
-    ),
-];
-
-/// SEAM-01 INV-WS-40 (CT-WS-66; SEAM-09 INV-TR-45): only `nv-stx-transport` (the owner) and the kernel's
-/// `resources::buffers` module (`src/resources/buffers/`, the broker and `HostLease::into_verified`) may reach the
-/// broker's sealed entry points: the record verifier `verify::seal_record`, the constructor `mint::mint` and the write
-/// count `TypedBuf::set_written`. Every target counts (tests and examples too: a feature-unified build compiles them),
-/// and the rest of the kernel is refused like any other package. `rel` is the file's path relative to the package
-/// directory. Since 0.69 the two exempt places are read too, for re-exports only ([`buffer_reexport_violations`]).
-pub fn buffer_seal_violations(pkg: &str, rel: &str, src: &str) -> Vec<String> {
-    if pkg == "nv-stx-transport" {
-        return buffer_reexport_violations(pkg, rel, src, false);
-    }
-    if pkg == "nv-stx-kernel" && rel.starts_with("src/resources/buffers/") {
-        return buffer_reexport_violations(pkg, rel, src, true);
-    }
-    let code = scan_code(src);
-    let mut v = BTreeSet::new();
-    for (what, pat) in BUFFER_SEALED_SITES {
-        if Regex::new(pat).is_ok_and(|re| re.is_match(&code)) {
-            v.insert(format!(
-                "{pkg} reaches {what}: the buffer broker's sealed entry points are the kernel's resources::buffers \
-                 only (SEAM-09 INV-TR-45)"
-            ));
-        }
-    }
-    v.into_iter().collect()
-}
-
 /// Every symlink (file or directory) under `dir`, without following any, and every directory or entry under it that
 /// could not be read (CT-WS-66, SEAM-01 0.69), as (symlinks, unreadable). The source walk skips both, so check-layers
 /// refuses them instead of reading past them: a directory the walk cannot list could hold a file no scan reads (fail
@@ -4189,814 +4129,6 @@ fn package_symlinks(dir: &Path) -> (Vec<PathBuf>, Vec<PathBuf>) {
     unreadable.sort();
     unreadable.dedup();
     (links, unreadable)
-}
-
-/// The sealed names a re-export from an exempt place must not rename (CT-WS-66, SEAM-01 0.69).
-const BUFFER_SEALED_NAMES: [&str; 3] = ["mint", "seal_record", "set_written"];
-
-/// Standard-library macros (and the keywords before a `!(..)` negation) that may take a sealed entry point as an
-/// argument in an exempt place: they expand to expressions, never to items (CT-WS-66, SEAM-01 0.69).
-const EXEMPT_PLACE_ARG_MACROS: &[&str] = &[
-    "assert",
-    "assert_eq",
-    "assert_ne",
-    "debug_assert",
-    "debug_assert_eq",
-    "debug_assert_ne",
-    "matches",
-    "format",
-    "format_args",
-    "write",
-    "writeln",
-    "print",
-    "println",
-    "eprint",
-    "eprintln",
-    "panic",
-    "unreachable",
-    "todo",
-    "unimplemented",
-    "vec",
-    "dbg",
-    "if",
-    "while",
-    "match",
-    "return",
-    "let",
-    "in",
-    "else",
-    "break",
-    "await",
-];
-
-/// Standard-library macros that expand to no item and may be called in an exempt place, but never with a sealed
-/// name among their arguments (CT-WS-66, SEAM-01 0.69 Revision 8). `include!` is refused by its own rule.
-const STD_ITEMLESS_MACROS: &[&str] = &[
-    "include_str",
-    "include_bytes",
-    "concat",
-    "stringify",
-    "cfg",
-    "env",
-    "option_env",
-    "line",
-    "column",
-    "file",
-    "module_path",
-    "compile_error",
-];
-
-/// The std derives an exempt place may use (CT-WS-66, Revision 8): any other derive is a proc macro whose expansion
-/// no scan reads.
-const STD_DERIVES: &[&str] = &[
-    "Debug",
-    "Clone",
-    "Copy",
-    "PartialEq",
-    "Eq",
-    "PartialOrd",
-    "Ord",
-    "Hash",
-    "Default",
-];
-
-/// The builtin attributes an exempt place may use (CT-WS-66, Revision 8): any other single-segment attribute could
-/// be an attribute proc macro. `macro_export` is left out on purpose: an exported macro would be called from
-/// packages whose call the exempt-place rules never see. `path` is listed because its own rule refuses it.
-const BUILTIN_ATTRS: &[&str] = &[
-    "allow",
-    "warn",
-    "deny",
-    "forbid",
-    "expect",
-    "cfg",
-    "cfg_attr",
-    "derive",
-    "doc",
-    "inline",
-    "cold",
-    "must_use",
-    "repr",
-    "test",
-    "ignore",
-    "should_panic",
-    "non_exhaustive",
-    "track_caller",
-    "deprecated",
-    "global_allocator",
-    "automatically_derived",
-    "no_mangle",
-    "export_name",
-    "link_section",
-    "used",
-    "target_feature",
-    "path",
-];
-
-/// The tool namespaces whose attributes are inert (`#[rustfmt::skip]`, `#[clippy::…]`).
-const TOOL_ATTR_ROOTS: &[&str] = &["rustfmt", "clippy", "diagnostic", "rustdoc"];
-
-/// The comma-separated items of `s` at bracket depth 0, trimmed, empty ones dropped.
-fn top_level_items(s: &str) -> Vec<&str> {
-    let (mut out, mut depth, mut from) = (Vec::new(), 0usize, 0usize);
-    for (i, ch) in s.char_indices() {
-        match ch {
-            '(' | '[' | '{' => depth += 1,
-            ')' | ']' | '}' => depth = depth.saturating_sub(1),
-            ',' if depth == 0 => {
-                out.push(s.get(from..i).unwrap_or("").trim());
-                from = i + 1;
-            }
-            _ => {}
-        }
-    }
-    out.push(s.get(from..).unwrap_or("").trim());
-    out.retain(|x| !x.is_empty());
-    out
-}
-
-/// Revision 8 (gate round 6, A): why the attribute whose text inside `#[..]` is `a` may not stand in an exempt place,
-/// or `None`. Allowed: a [`BUILTIN_ATTRS`] name, a [`TOOL_ATTR_ROOTS`] path, `derive(..)` of [`STD_DERIVES`] only
-/// (unqualified or under `std::`/`core::`), and `cfg_attr(pred, ..)` whose attributes are each allowed. Anything else
-/// can be a derive or attribute proc macro, which expands text no scan reads; a name that cannot be read is refused.
-fn attribute_violation(a: &str) -> Option<String> {
-    let path = r"(\$?[A-Za-z_][A-Za-z0-9_]*(?:\s*::\s*[A-Za-z_][A-Za-z0-9_]*)*)";
-    let (Ok(head), Ok(whole)) = (
-        Regex::new(&format!(r"^\s*{path}")),
-        Regex::new(&format!(r"^\s*(?:::\s*)?{path}\s*$")),
-    ) else {
-        return Some("uses an attribute the CT-WS-66 pattern could not read".to_owned());
-    };
-    let segs = |m: &str| -> Vec<String> { m.split("::").map(|s| s.trim().to_owned()).collect() };
-    let Some(m) = head.captures(a).and_then(|c| c.get(1)) else {
-        return Some(format!(
-            "uses the attribute `{}`, whose name cannot be read",
-            a.trim()
-        ));
-    };
-    let name = segs(m.as_str());
-    let shown = name.join("::");
-    match name.as_slice() {
-        [root, ..] if name.len() > 1 && TOOL_ATTR_ROOTS.contains(&root.as_str()) => return None,
-        [n] if BUILTIN_ATTRS.contains(&n.as_str()) => {}
-        _ => {
-            return Some(format!(
-                "uses the attribute `{shown}`, which is neither a builtin nor a tool attribute, so an attribute proc \
-                 macro could expand it"
-            ));
-        }
-    }
-    if shown != "derive" && shown != "cfg_attr" {
-        return None;
-    }
-    let rest = a.get(m.end()..).unwrap_or("");
-    let open = rest.len() - rest.trim_start().len();
-    let Some(list) = rest
-        .trim_start()
-        .starts_with('(')
-        .then(|| delimited(rest, open))
-        .flatten()
-    else {
-        return Some(format!(
-            "uses the attribute `{shown}`, whose list cannot be read"
-        ));
-    };
-    let items = top_level_items(list);
-    if shown == "cfg_attr" {
-        return items.into_iter().skip(1).find_map(attribute_violation);
-    }
-    for item in items {
-        let p = whole
-            .captures(item)
-            .and_then(|c| c.get(1))
-            .map(|m| segs(m.as_str()));
-        let std_derive = p.as_ref().is_some_and(|p| {
-            p.last().is_some_and(|l| STD_DERIVES.contains(&l.as_str()))
-                && (p.len() == 1 || matches!(p.first().map(String::as_str), Some("std" | "core")))
-        });
-        if !std_derive {
-            return Some(format!(
-                "derives `{item}`, which is not a std derive, so a derive proc macro could expand it"
-            ));
-        }
-    }
-    None
-}
-
-/// The text inside the delimiter that opens at `open` (a byte index of `(`, `[` or `{` in `code`), up to its
-/// matching close; `None` when it never closes.
-fn delimited(code: &str, open: usize) -> Option<&str> {
-    let mut depth = 0usize;
-    for (i, ch) in code.get(open..)?.char_indices() {
-        match ch {
-            '(' | '[' | '{' => depth += 1,
-            ')' | ']' | '}' => {
-                depth = depth.checked_sub(1)?;
-                if depth == 0 {
-                    return code.get(open + 1..open + i);
-                }
-            }
-            _ => {}
-        }
-    }
-    None
-}
-
-/// SEAM-01 INV-WS-40 (CT-WS-66, since 0.69): macros in the exempt places, over [`scan_code`] text. A macro expands
-/// where it is invoked, so its text can sit outside the place the re-export rules read (a `macro_rules!` in
-/// transport's `lib.rs` invoked in `mint.rs` that declares `pub mod alias { pub use super::mint; }`). Refused: a
-/// `macro_rules!` whose body declares a module or an import (`mod`, `use`), and a call of any macro but the
-/// expression-only standard ones ([`EXEMPT_PLACE_ARG_MACROS`]) with a sealed name among its arguments (a macro defined
-/// elsewhere, given `mint`, can build the path). A body that never closes is refused too. Since Revision 7 a standard
-/// name counts only unqualified or `std::`/`core::`-qualified ([`macro_qualifier`]), and the re-export rules refuse an
-/// import that takes one of those names from elsewhere. Since Revision 8 (gate round 6) only the standard macros
-/// ([`EXEMPT_PLACE_ARG_MACROS`], [`STD_ITEMLESS_MACROS`]) and a local macro may be called (a macro of another crate
-/// expands text no scan reads); a local macro's body names no sealed entry point, and no local macro takes a standard
-/// macro's name. Since Revision 9 a local macro is a `macro_rules!` defined earlier in the same file at bracket depth 0
-/// with no attribute ([`macro_def_scope`]); any other `macro_rules!` is refused outright, and so is a call named by a
-/// metavariable (`$i!`).
-fn exempt_macro_violations(code: &str) -> Vec<String> {
-    let mut v = Vec::new();
-    let (Ok(def), Ok(call), Ok(item)) = (
-        Regex::new(r"\bmacro_rules\s*!\s*([A-Za-z_][A-Za-z0-9_]*)\s*[(\[{]"),
-        Regex::new(r"\b([A-Za-z_][A-Za-z0-9_]*)\s*!\s*[(\[{]"),
-        Regex::new(r"\b(?:mod|use)\b"),
-    ) else {
-        return vec!["the CT-WS-66 macro patterns did not compile".to_owned()];
-    };
-    let sealed = |s: &str| {
-        s.split(|ch: char| !(ch == '_' || ch.is_ascii_alphanumeric()))
-            .any(|w| BUFFER_SEALED_NAMES.contains(&w))
-    };
-    // each local macro with the byte offset of its first definition: a call counts as local only after it
-    let mut local: BTreeMap<&str, usize> = BTreeMap::new();
-    for c in def.captures_iter(code) {
-        let name = c.get(1).map_or("", |m| m.as_str());
-        let start = c.get(0).map_or(0, |m| m.start());
-        let (depth, attributed) = macro_def_scope(code, start);
-        if depth == 0 && !attributed {
-            local.entry(name).or_insert(start);
-        }
-        let open = c.get(0).map_or(0, |m| m.end().saturating_sub(1));
-        match delimited(code, open) {
-            // Revision 9 (gate round 7 HIGH-1): a local macro is a `macro_rules!` at depth 0 of the file with no
-            // attribute. One in a block (`mod x { .. }`, a fn body) or under an attribute (`#[cfg(any())]`) has a
-            // scope other than the rest of the file, so a later call or import of its name is another macro.
-            _ if depth != 0 => v.push(format!(
-                "defines macro {name}! inside a block, where its scope is not the rest of the file, so a call or \
-                 import of that name elsewhere is another macro"
-            )),
-            _ if attributed => {
-                // an attribute the attribute rule already refuses (`#[macro_export]`) is one finding, not two
-                if attribute_before(code, start).and_then(attribute_violation).is_none() {
-                    v.push(format!(
-                        "defines macro {name}! under an attribute, which can end or move its scope"
-                    ));
-                }
-            }
-            // Revision 8: a local macro named like a standard one would be called as that standard macro, whose
-            // arguments may hold a sealed name
-            _ if EXEMPT_PLACE_ARG_MACROS.contains(&name) || STD_ITEMLESS_MACROS.contains(&name) => {
-                v.push(format!(
-                    "defines macro {name}!, which shadows a standard macro the CT-WS-66 macro rule lets take a \
-                     sealed name"
-                ));
-            }
-            Some(body) if item.is_match(body) => v.push(format!(
-                "defines macro {name}! whose body declares a module or an import, which can re-export an entry point \
-                 wherever it is invoked"
-            )),
-            // Revision 8: nor may it name an entry point, so no token it is handed (a keyword, `re!(use)`) can turn
-            // its text into a re-export of one
-            Some(body) if sealed(body) => v.push(format!(
-                "defines macro {name}! whose body names a sealed entry point, which a token it is handed can turn \
-                 into a re-export"
-            )),
-            Some(_) => {}
-            None => v.push(format!("defines macro {name}! whose body does not close")),
-        }
-    }
-    for c in call.captures_iter(code) {
-        let name = c.get(1).map_or("", |m| m.as_str());
-        // Revision 9 (gate round 7 HIGH-2): `$i!(..)` in a macro body calls whatever macro its caller names, so it is
-        // never a local or standard macro, whatever `i` is
-        if code
-            .get(..c.get(1).map_or(0, |m| m.start()))
-            .is_some_and(|t| t.ends_with('$'))
-        {
-            v.push(format!(
-                "invokes ${name}!, a macro named by a metavariable, which can be any macro its caller passes"
-            ));
-            continue;
-        }
-        // #664 owner review MED-1: a standard macro's name counts only unqualified or as `std::`/`core::` (a leading
-        // `::` allowed), so `dep::assert!(mint)` is read like any other macro
-        let q = macro_qualifier(code, c.get(1).map_or(0, |m| m.start()));
-        let std_path = matches!(q.as_slice(), [] | ["std"] | ["core"]);
-        // `include!` is refused in both places by its own rule, in every spelling
-        if (name == "macro_rules" && q.is_empty())
-            || name == "include"
-            || (std_path && EXEMPT_PLACE_ARG_MACROS.contains(&name))
-        {
-            continue;
-        }
-        let shown = if q.is_empty() {
-            name.to_owned()
-        } else {
-            format!("{}::{name}", q.join("::"))
-        };
-        // Revision 8 (gate round 6, A): a macro defined in another crate (or reached by a path: `crate::m!`,
-        // `$crate::m!`) expands text that no scan reads, and can rename an entry point in its own expansion. Only
-        // the standard macros and a `macro_rules!` defined in this file may be called here.
-        let at = c.get(0).map_or(0, |m| m.start());
-        let defined_before = q.is_empty() && local.get(name).is_some_and(|&p| p < at);
-        if !(std_path && STD_ITEMLESS_MACROS.contains(&name)) && !defined_before {
-            v.push(format!(
-                "invokes {shown}!, a macro that is neither a standard expression macro nor defined in this file, so \
-                 its expansion is read nowhere"
-            ));
-            continue;
-        }
-        let open = c.get(0).map_or(0, |m| m.end().saturating_sub(1));
-        if delimited(code, open).is_none_or(sealed) {
-            v.push(format!(
-                "invokes {shown}! with a sealed entry point among its arguments, from which the macro can build a path"
-            ));
-        }
-    }
-    v
-}
-
-/// Revision 9: where the `macro_rules!` that starts at byte `start` of `code` stands, as (bracket depth, attributed).
-/// Depth counts `(`, `[` and `{` together over [`scan_code`] text, so 0 is the file's top level. It is attributed
-/// when the last non-space text before it closes a bracket (an attribute; anything else there fails closed).
-fn macro_def_scope(code: &str, start: usize) -> (usize, bool) {
-    let before = code.get(..start).unwrap_or("");
-    let depth = before.chars().fold(0usize, |d, ch| match ch {
-        '(' | '[' | '{' => d + 1,
-        ')' | ']' | '}' => d.saturating_sub(1),
-        _ => d,
-    });
-    (depth, before.trim_end().ends_with(']'))
-}
-
-/// The names of the local macros in `code` ([`scan_code`] text): each `macro_rules!` at depth 0 with no attribute
-/// ([`macro_def_scope`]), the only definitions [`exempt_macro_violations`] counts as local.
-fn local_macros(code: &str) -> BTreeSet<String> {
-    let Ok(def) = Regex::new(r"\bmacro_rules\s*!\s*([A-Za-z_][A-Za-z0-9_]*)\s*[(\[{]") else {
-        return BTreeSet::new();
-    };
-    def.captures_iter(code)
-        .filter(|c| macro_def_scope(code, c.get(0).map_or(0, |m| m.start())) == (0, false))
-        .filter_map(|c| c.get(1).map(|m| m.as_str().to_owned()))
-        .collect()
-}
-
-/// The text inside the attribute whose `]` is the last non-space text before byte `at` of `code`, or `None`.
-fn attribute_before(code: &str, at: usize) -> Option<&str> {
-    let before = code.get(..at)?.trim_end();
-    let close = before.len().checked_sub(1)?;
-    if !before.ends_with(']') {
-        return None;
-    }
-    let mut depth = 0usize;
-    for (i, ch) in before.char_indices().rev() {
-        match ch {
-            ')' | ']' | '}' => depth += 1,
-            '(' | '[' | '{' => {
-                depth = depth.checked_sub(1)?;
-                if depth == 0 {
-                    return before.get(i + 1..close);
-                }
-            }
-            _ => {}
-        }
-    }
-    None
-}
-
-/// The path segments written before the macro name that starts at byte `start` of `code`, in source order:
-/// `dep::assert!` gives `["dep"]`, `::std::assert!` gives `["std"]` (a leading `::` is dropped), `assert!` none.
-fn macro_qualifier(code: &str, start: usize) -> Vec<&str> {
-    let ident = |ch: char| ch == '_' || ch == '$' || ch.is_ascii_alphanumeric();
-    let mut segs = Vec::new();
-    let mut rest = code.get(..start).unwrap_or("");
-    while let Some(t) = rest.trim_end().strip_suffix("::") {
-        let t = t.trim_end();
-        let at = t
-            .char_indices()
-            .rev()
-            .find(|&(_, ch)| !ident(ch))
-            .map_or(0, |(i, ch)| i + ch.len_utf8());
-        let seg = t.get(at..).unwrap_or("");
-        if seg.is_empty() {
-            break;
-        }
-        segs.push(seg);
-        rest = t.get(..at).unwrap_or("");
-    }
-    segs.reverse();
-    segs
-}
-
-/// SEAM-01 INV-WS-40 (CT-WS-66, since 0.69; SEAM-09 INV-TR-45): the places [`buffer_seal_violations`] exempts may name
-/// the sealed entry points, but must not hand them on under a name the scan does not know. The fn `mint::mint` needs
-/// the most care: its callers write `mint::<K>`, which the scan allows for the kernel's ID minter, so any path that
-/// reaches it without the segment pair `mint::mint` hides it. A re-export that escapes the place is refused, one
-/// finding per leaf, in this order:
-/// - it renames `mint` (the module or the fn), `seal_record` or `set_written` (`… as x`, `mint::{self as x}`);
-/// - its visibility or a path segment is a macro metavariable (`$v use`, `…::mint::$f`): a metavariable counts
-///   against every seal (§3.5);
-/// - it is written inside the module `mint` (transport `src/mint.rs` or `src/mint/`), where `self::`, `super::`, a
-///   bare name or a glob can each reach the fn;
-/// - its path goes through the module `mint` (`…mint::mint`, `mint::{mint}`, `mint::*`, `mint::alias`, even
-///   `mint::MintError`): nothing under the module leaves an exempt place except the module itself;
-/// - since Revision 7 (#664 owner review MED-1), its leaf or rename is `mint` and its path is not exactly the module
-///   (`mint`, `self::mint` or `crate::mint` in transport, `nv_stx_transport::mint` in the kernel's buffers module), or
-///   it is a glob (`pub use a::*;`).
-///
-/// What escapes: from nv-stx-transport, an unrestricted `pub use` (a `pub(crate)` one stays in the owner); from the
-/// kernel's buffers module (`restricted_escapes`), any `pub` or `pub(..)` other than `pub(self)`, since a restricted
-/// re-export reaches the rest of the kernel. That also refuses `pub(super)` or `pub(in crate::resources::buffers)` in
-/// a child module of `buffers/`, which stays inside it: a safe over-refusal. rustc refuses to re-export an import
-/// more widely than its own visibility (E0364), so every hop that makes the fn public is an escaping re-export read
-/// here. Such a hop can still hide the module behind an alias, so `use` statements of every visibility are read for
-/// three more refusals: a rename of the module `mint` (`mint as m`, `mint::{self as m}`; a private rename of the fn
-/// `mint::mint` stays allowed), a glob through it (`mint::*`), any macro metavariable, and (Revision 7) an import
-/// named like a standard macro of [`EXEMPT_PLACE_ARG_MACROS`] from outside std or core. Every leaf of a grouped or
-/// nested `use` tree counts, across lines; a tree that does not parse and names a sealed entry point is refused; a
-/// precise-capturing `use<..>` is skipped. Since Revision 8 (gate round 6): attributes only builtin, tool or std-derive
-/// ([`attribute_violation`]), no `std`/`core` rebinding by `use` or `extern crate`, and no private glob whose path does
-/// not start with `self`, `super`, `crate`, `std` or `core`. The owner's structure keeps "inside mint" a file location and "under mint"
-/// a path segment: both exempt places take no `#[path]` (any spelling, each attribute read bracket-balanced) and no
-/// `include!`, `mint` declares no public submodule (a private alias of one would
-/// carry the fn out), and no file outside `mint` defines a `fn mint` (a second copy of `mint.rs`, however made; a
-/// symlinked copy is refused by check-layers' symlink rule, since the walk skips symlinks).
-fn buffer_reexport_violations(
-    pkg: &str,
-    rel: &str,
-    src: &str,
-    restricted_escapes: bool,
-) -> Vec<String> {
-    let code = scan_code(src);
-    let mut v = BTreeSet::new();
-    let why = "other packages would reach it under a name the CT-WS-66 scan does not refuse (SEAM-09 INV-TR-45)";
-    let in_mint =
-        pkg == "nv-stx-transport" && (rel == "src/mint.rs" || rel.starts_with("src/mint/"));
-    let (Ok(re), Ok(attr_open), Ok(path_key), Ok(include), Ok(fn_mint), Ok(pub_mod)) = (
-        Regex::new(
-            r"(?:(\bpub)\s*(?:\(\s*([^)]*?)\s*\))?\s*|(\$)\s*[A-Za-z_][A-Za-z0-9_]*\s*)?\buse\b([^;]*);",
-        ),
-        Regex::new(r"#\s*!?\s*\["),
-        Regex::new(r"\bpath\s*="),
-        Regex::new(r"\binclude\s*!"),
-        Regex::new(r"\bfn\s+mint\b"),
-        Regex::new(r"\bpub\s*(?:\(\s*([^)]*?)\s*\))?\s*mod\b"),
-    ) else {
-        return vec![format!(
-            "{pkg} {rel}: the CT-WS-66 re-export pattern did not compile"
-        )];
-    };
-    // Both exempt places: no `#[path]` in any spelling and no `include!` (#664 owner review MED-2 adds the kernel's
-    // buffers module, whose child could otherwise sit outside `src/resources/buffers/` and pick up its private import
-    // of the fn through `use super::*`). Each attribute is read whole, bracket-balanced, so a bracket before `path =`
-    // hides nothing (#664 owner review HIGH-1: `#[cfg_attr(all(), cfg_attr(any(), x[0]), path = "mint.rs")]`); one
-    // that never closes is refused. Read on `scan_code` text, so the target string does not matter.
-    // Revision 9: the local macros (depth 0, no attribute), whose names no import or extern crate may take
-    let locals = local_macros(&code);
-    let place = if pkg == "nv-stx-transport" {
-        "nv-stx-transport"
-    } else {
-        "the kernel's src/resources/buffers/"
-    };
-    if pkg == "nv-stx-transport" || restricted_escapes {
-        for m in attr_open.find_iter(&code) {
-            match delimited(&code, m.end().saturating_sub(1)) {
-                Some(a) if path_key.is_match(a) => {
-                    v.insert(format!(
-                        "{pkg} {rel} uses #[path]: {place} takes none, so a module cannot be compiled again under \
-                         another name or gain a child outside its directory; {why}"
-                    ));
-                }
-                // Revision 8 (gate round 6, A): only builtin, tool and std-derive attributes
-                Some(a) => {
-                    if let Some(e) = attribute_violation(a) {
-                        v.insert(format!("{pkg} {rel} {e}: {why}"));
-                    }
-                }
-                None => {
-                    v.insert(format!(
-                        "{pkg} {rel} has an attribute that does not close, so the #[path] rule cannot read it: {why}"
-                    ));
-                }
-            }
-        }
-        if include.is_match(&code) {
-            v.insert(format!(
-                "{pkg} {rel} uses include!: {place} takes none, so a module cannot be compiled again under another \
-                 name; {why}"
-            ));
-        }
-        // Revision 8 (gate round 6, B): `extern crate x as std;` (or `as core`) rebinds the path the standard-macro
-        // rule trusts
-        // Revision 9: nor does it take a local macro's name (`extern crate m;` beside `macro_rules! m`)
-        match Regex::new(
-            r"\bextern\s+crate\s+([A-Za-z_][A-Za-z0-9_]*)(?:\s+as\s+([A-Za-z_][A-Za-z0-9_]*))?",
-        ) {
-            Ok(ext) => {
-                for c in ext.captures_iter(&code) {
-                    let n = c.get(1).map_or("", |m| m.as_str());
-                    let a = c.get(2).map_or(n, |m| m.as_str());
-                    if matches!(a, "std" | "core") && n != a {
-                        v.insert(format!(
-                            "{pkg} {rel} rebinds `{a}` to the crate `{n}`, so a `{a}::` macro path would not be the \
-                             standard one: {why}"
-                        ));
-                    } else if locals.contains(a) {
-                        v.insert(format!(
-                            "{pkg} {rel} brings in the crate `{n}` as `{a}`, the name of a macro defined in this \
-                             file, so the two would shadow each other: {why}"
-                        ));
-                    }
-                }
-            }
-            Err(_) => {
-                v.insert(format!(
-                    "{pkg} {rel}: the CT-WS-66 extern crate pattern did not compile"
-                ));
-            }
-        }
-    }
-    if pkg == "nv-stx-transport" {
-        // The owner's module structure is what makes "inside mint" a file location and "under mint" a path segment:
-        // with the two rules above, no public submodule of `mint` and no second `fn mint` (a copy of `mint.rs` under
-        // another name, however it was made).
-        if !in_mint && fn_mint.is_match(&code) {
-            v.insert(format!(
-                "{pkg} {rel} defines a fn mint outside the module mint (a second copy under another name): {why}"
-            ));
-        }
-        if in_mint {
-            for c in pub_mod.captures_iter(&code) {
-                if c.get(1).map(|m| m.as_str()) != Some("self") {
-                    v.insert(format!(
-                        "{pkg} {rel} declares a public submodule of mint, which a private alias could carry out \
-                         of the module: {why}"
-                    ));
-                }
-            }
-        }
-    }
-    v.extend(
-        exempt_macro_violations(&code)
-            .into_iter()
-            .map(|e| format!("{pkg} {rel} {e}: {why}")),
-    );
-    // The exact paths by which an escaping re-export may name a leaf `mint` (#664 owner review MED-1): the module
-    // itself, never an alias of it or of something under it. A macro defined outside the exempt places can expand a
-    // child of `mint` that re-exports the fn (`pub mod alias { pub use super::mint; }`); its text is read nowhere, but
-    // any hop that carries the fn out of the place under the name `mint` must be one of these paths.
-    let exact_mint: &[&[&str]] = if pkg == "nv-stx-transport" {
-        &[&["mint"], &["self", "mint"], &["crate", "mint"]]
-    } else {
-        &[&["nv_stx_transport", "mint"]]
-    };
-    let mut at = 0;
-    while let Some(c) = re.captures_at(&code, at) {
-        let (Some(whole), Some(body_m)) = (c.get(0), c.get(4)) else {
-            break;
-        };
-        // #664 owner review L2: precise capturing (`impl Trait + use<'a>`, `impl use<'a> + Trait`) is not a `use`
-        // statement. Skip it, and restart the read just after its `use`, so a real `use` inside the span the pattern
-        // took is still read.
-        let use_end = body_m.start();
-        let before = code.get(..use_end.saturating_sub(3)).unwrap_or("");
-        if before.trim_end().ends_with('+')
-            || code
-                .get(use_end..)
-                .is_some_and(|t| t.trim_start().starts_with('<'))
-        {
-            at = use_end;
-            continue;
-        }
-        at = whole.end();
-        let meta = c.get(3).is_some();
-        // A `$v use` has no `pub(..)` group, so it counts as escaping; a `use` without `pub` is private.
-        let escapes = meta
-            || (c.get(1).is_some()
-                && match c.get(2).map(|m| m.as_str()) {
-                    None => true,
-                    Some("self") => false,
-                    Some(_) => restricted_escapes,
-                });
-        let verb = if escapes { "re-exports" } else { "imports" };
-        let body = c.get(4).map_or("", |m| m.as_str());
-        let Some(leaves) = use_tree_leaves(body) else {
-            if body
-                .split(|ch: char| !(ch == '_' || ch.is_ascii_alphanumeric()))
-                .any(|w| BUFFER_SEALED_NAMES.contains(&w))
-            {
-                v.insert(format!(
-                    "{pkg} {rel} {verb} an unreadable `use` tree naming a sealed entry point: {why}"
-                ));
-            }
-            continue;
-        };
-        for (path, rename) in leaves {
-            let n = path.len();
-            let last = path.last().map_or("", String::as_str);
-            let through_mint = path.iter().take(n.saturating_sub(1)).any(|s| s == "mint");
-            let shown = path.join("::");
-            let metavar = meta || path.iter().any(|s| s.starts_with('$'));
-            let named = rename.as_deref().unwrap_or(last);
-            let finding = match rename.as_deref() {
-                Some(r) if escapes && r != last && BUFFER_SEALED_NAMES.contains(&last) => {
-                    Some(format!("re-exports `{shown}` as `{r}`"))
-                }
-                _ if metavar => Some(format!("{verb} `{shown}` through a macro metavariable")),
-                // Any visibility (#664 owner review MED-1): an import named like a standard macro of
-                // `EXEMPT_PLACE_ARG_MACROS` from outside std or core (`use dep::hand as assert;`, `use dep::assert;`)
-                // would shadow it, and the macro rule lets that name take a sealed one.
-                // Revision 8 widens the names to the itemless std macros and the std derives.
-                _ if (EXEMPT_PLACE_ARG_MACROS.contains(&named)
-                    || STD_ITEMLESS_MACROS.contains(&named)
-                    || STD_DERIVES.contains(&named))
-                    && !matches!(path.first().map(String::as_str), Some("std" | "core")) =>
-                {
-                    Some(format!(
-                        "{verb} `{shown}` as `{named}`, the name of a standard macro the CT-WS-66 macro rule lets \
-                         take a sealed name"
-                    ))
-                }
-                // Revision 8 (gate round 6, B): `std` and `core` are never rebound (`use nv_stx_types as std;`), so a
-                // `std::assert!` here is the standard one
-                _ if matches!(named, "std" | "core") && !(n == 1 && last == named) => {
-                    Some(format!(
-                        "{verb} `{shown}` as `{named}`, which rebinds the standard crate, so a `{named}::` macro path \
-                     would not be the standard one"
-                    ))
-                }
-                // Revision 9 (gate round 7): no import, of any visibility, takes a local macro's name (`use dep::m;`
-                // beside `macro_rules! m`), so the call `m!` is the local macro and nothing else
-                _ if locals.contains(named) => Some(format!(
-                    "{verb} `{shown}` as `{named}`, the name of a macro defined in this file, so the two would \
-                     shadow each other"
-                )),
-                // Any visibility: a private alias of the module hides it from the next escaping hop
-                // (`use …::mint as m; pub(crate) use m::mint;`), and a private glob through it brings the fn in.
-                Some(r) if r != "mint" && last == "mint" && !(n >= 2 && path[n - 2] == "mint") => {
-                    Some(format!("{verb} the module `{shown}` as `{r}`"))
-                }
-                _ if last == "*" && through_mint => {
-                    Some(format!("{verb} `{shown}`, a glob through the module mint"))
-                }
-                // Revision 8: a private glob from another crate could bring in a macro that shadows a standard one
-                // (`use dep::*; assert!()`); intra-crate and std globs are allowed
-                _ if !escapes
-                    && last == "*"
-                    && !matches!(
-                        path.first().map(String::as_str),
-                        Some("self" | "super" | "crate" | "std" | "core")
-                    ) =>
-                {
-                    Some(format!(
-                        "imports `{shown}`, a glob whose path does not start with self, super, crate, std or core (another \
-                         crate, or an alias the scan does not follow), which can bring in a macro that shadows a \
-                         standard one"
-                    ))
-                }
-                _ if !escapes => None,
-                _ if in_mint => Some(format!(
-                    "re-exports `{shown}` from inside the module mint, where it can reach the fn mint::mint"
-                )),
-                _ if through_mint => Some(format!(
-                    "re-exports `{shown}` from under the module mint, which can put the fn mint::mint where its \
-                     callers write `mint::<K>`"
-                )),
-                _ if (last == "mint" || rename.as_deref() == Some("mint"))
-                    && !exact_mint.iter().any(|e| {
-                        e.len() == n && e.iter().zip(&path).all(|(a, b)| *a == b.as_str())
-                    }) =>
-                {
-                    Some(format!(
-                        "re-exports `{shown}` under the name mint by a path other than {}, so it can carry the fn \
-                         mint::mint out of the place",
-                        exact_mint
-                            .iter()
-                            .map(|e| format!("`{}`", e.join("::")))
-                            .collect::<Vec<_>>()
-                            .join(", ")
-                    ))
-                }
-                // #664 owner review MED-1: no escaping glob (no current site uses one); a glob can carry an entry
-                // point out of the place under a name no rule here reads
-                _ if last == "*" => Some(format!(
-                    "re-exports the glob `{shown}`, which can carry a sealed entry point out under a name the scan \
-                     does not read"
-                )),
-                _ => None,
-            };
-            if let Some(f) = finding {
-                v.insert(format!("{pkg} {rel} {f}: {why}"));
-            }
-        }
-    }
-    v.into_iter().collect()
-}
-
-/// The leaves of a `use` tree in [`scan_code`] text (the part after `use`, before `;`): each leaf's full path and its
-/// rename. A glob leaf ends in `*`; a `self` leaf in a group is its group's path. `None` when the text is not a `use`
-/// tree (macro metavariables `$x` count as segments).
-fn use_tree_leaves(body: &str) -> Option<Vec<(Vec<String>, Option<String>)>> {
-    let mut toks: Vec<String> = Vec::new();
-    let b = body.as_bytes();
-    let mut i = 0;
-    while i < b.len() {
-        let ch = b[i];
-        if ch.is_ascii_whitespace() {
-            i += 1;
-        } else if ch == b':' && b.get(i + 1) == Some(&b':') {
-            toks.push("::".to_owned());
-            i += 2;
-        } else if matches!(ch, b'{' | b'}' | b',' | b'*') {
-            toks.push(char::from(ch).to_string());
-            i += 1;
-        } else if ch == b'$' || ch == b'_' || ch.is_ascii_alphabetic() {
-            let s = i;
-            i += 1;
-            while i < b.len() && (b[i] == b'_' || b[i].is_ascii_alphanumeric()) {
-                i += 1;
-            }
-            toks.push(body.get(s..i)?.to_owned());
-        } else {
-            return None;
-        }
-    }
-    let mut out = Vec::new();
-    let mut at = 0;
-    if toks.first().is_some_and(|t| t == "::") {
-        at = 1;
-    }
-    use_subtree(&toks, &mut at, Vec::new(), &mut out)?;
-    (at == toks.len()).then_some(out)
-}
-
-fn use_subtree(
-    toks: &[String],
-    at: &mut usize,
-    mut prefix: Vec<String>,
-    out: &mut Vec<(Vec<String>, Option<String>)>,
-) -> Option<()> {
-    let is_ident = |t: &str| t != "::" && t != "{" && t != "}" && t != "," && t != "*" && t != "as";
-    loop {
-        let t = toks.get(*at)?.as_str();
-        match t {
-            "{" => {
-                *at += 1;
-                while toks.get(*at)?.as_str() != "}" {
-                    use_subtree(toks, at, prefix.clone(), out)?;
-                    match toks.get(*at)?.as_str() {
-                        "," => *at += 1,
-                        "}" => {}
-                        _ => return None,
-                    }
-                }
-                *at += 1;
-                return Some(());
-            }
-            "*" => {
-                *at += 1;
-                prefix.push("*".to_owned());
-                out.push((prefix, None));
-                return Some(());
-            }
-            seg if is_ident(seg) => {
-                *at += 1;
-                let next = toks.get(*at).map(String::as_str);
-                if next == Some("::") {
-                    *at += 1;
-                    prefix.push(seg.to_owned());
-                    continue;
-                }
-                if !(seg == "self" && !prefix.is_empty()) {
-                    prefix.push(seg.to_owned());
-                }
-                let rename = if next == Some("as") {
-                    let r = toks.get(*at + 1)?.clone();
-                    if !is_ident(&r) {
-                        return None;
-                    }
-                    *at += 2;
-                    Some(r)
-                } else {
-                    None
-                };
-                out.push((prefix, rename));
-                return Some(());
-            }
-            _ => return None,
-        }
-    }
 }
 
 /// A `[kms-providers]` package may name only its listed `nv_stx_kms_core` modules (CT-WS-37).
@@ -5969,6 +5101,54 @@ mod tests {
             test_pkg("nv-stx-console", json!({}), &["nv-stx-types/mint-ids"]),
         ]);
         assert!(check_feature_grants(&ok, &l).ok());
+    }
+
+    /// CT-WS-66 (SEAM-01 0.69, nv-stx's changes 1 and 4): the kernel's buffer broker crate is bound by every kernel rule.
+    /// DENY: nv-stx-kernel-buffers -> nv-stx-object-io (and -> a provider) under INV-WS-08; it enabling
+    /// `nv-stx-types/mint-context` or `mint-ids` (it has no `[mint]` grant); the reverse same-layer edge to the kernel.
+    /// PRESERVE: the kernel -> nv-stx-kernel-buffers (feature `buffers`), and the broker crate's own edges to
+    /// nv-stx-transport, nv-stx-types and nv-stx-buffer-seal.
+    #[test]
+    fn ct_ws_66_the_broker_crate_is_bound_by_the_kernel_rules() {
+        let l = layers();
+        assert_eq!(l.layer_of("nv-stx-kernel-buffers"), Some("L3"));
+        assert_eq!(l.layer_of("nv-stx-buffer-seal"), Some("L0"));
+        // PRESERVE
+        let good = ws(vec![
+            test_pkg("nv-stx-kernel", json!({}), &["nv-stx-kernel-buffers"]),
+            test_pkg(
+                "nv-stx-kernel-buffers",
+                json!({}),
+                &["nv-stx-transport", "nv-stx-types", "nv-stx-buffer-seal"],
+            ),
+            test_pkg("nv-stx-transport", json!({}), &["nv-stx-buffer-seal"]),
+        ]);
+        assert!(only_edges(&good, &l).ok(), "{:?}", only_edges(&good, &l));
+        // DENY: INV-WS-08, the kernel's forbidden edges
+        for to in [
+            "nv-stx-object-io",
+            "nv-stx-cp-014-xfs-store",
+            "nv-stx-extension",
+        ] {
+            let bad = ws(vec![test_pkg("nv-stx-kernel-buffers", json!({}), &[to])]);
+            assert!(
+                check_forbidden(&bad, &l).has("INV-WS-08"),
+                "nv-stx-kernel-buffers -> {to}: {:?}",
+                check_forbidden(&bad, &l)
+            );
+        }
+        // DENY: no mint grant
+        for feat in ["nv-stx-types/mint-context", "nv-stx-types/mint-ids"] {
+            let bad = ws(vec![test_pkg("nv-stx-kernel-buffers", json!({}), &[feat])]);
+            assert!(check_feature_grants(&bad, &l).has("INV-WS-40"), "{feat}");
+        }
+        // DENY: the broker crate never depends on the kernel (one same-layer direction only)
+        let back = ws(vec![test_pkg(
+            "nv-stx-kernel-buffers",
+            json!({}),
+            &["nv-stx-kernel"],
+        )]);
+        assert!(!only_edges(&back, &l).ok());
     }
 
     /// CT-WS-23 (SEAM-01 0.30): `[mint.dev-only]` seals `nv-stx-metadata/test-doubles` to CP-019's
@@ -8435,21 +7615,18 @@ mod tests {
         assert!(e[0].contains("not a DM registry kind marker"), "{e:#?}");
     }
 
-    /// CT-WS-66 and CT-DM-12, #599's review B1 and B2 (SEAM-01 0.53). B1, DENY: `['\'','"']` before a sealed name
-    /// (the reviewer's shapes) no longer hides it from the buffer seal or the kernel-only constructor scan. B2, DENY: a
-    /// metavariable next to the broker's `mint` (`mint::$f::<Raw>` and `$m::mint::<Raw>`, each with `g!(mint)`) is
-    /// refused by CT-WS-66's own scan and by the token-paste rule, each on its own. PRESERVE: the same files without
-    /// the sealed name, and the kernel's `ids::mint::<K>` turbofish, pass the buffer seal.
+    /// CT-DM-12 and CT-WS-65, #599's review B1 and B2 (SEAM-01 0.53), the halves that outlive CT-WS-66's text scan
+    /// (retired in 0.69). B1, DENY: `['\'','"']` before a sealed name (the reviewer's shape) does not hide it from the
+    /// kernel-only constructor scan; PRESERVE: the same file with another type's `mint` passes. B2, DENY: a
+    /// metavariable right before `mint` (`$m::mint::<Raw>` with `g!(mint)`) is refused by the MED-1 rules, because
+    /// `$m` can be the kernel's `ids`. (`nv_stx_transport::mint::$f` is no longer refused by text: since 0.69 the
+    /// transport's entry points take a `&BufferSeal`, which rustc keeps from every crate but the two holders.)
     #[test]
-    fn ct_ws_66_char_literals_and_pasted_mint_paths_are_refused() {
+    fn ct_ws_65_char_literals_and_a_metavariable_before_mint_are_refused() {
         let l = layers();
         let trick = "let a = ['\\'','\"'];";
-        let b1 = format!("{trick} let _ = nv_stx_transport::verify::seal_record; let s = \"\";");
-        assert!(!buffer_seal_violations("nv-stx-object-io", "src/lib.rs", &b1).is_empty());
         let b1c = format!("{trick} let c = RequestContext::mint(x); let s = \"\";");
         assert!(!kernel_only_constructor_violations("nv-stx-lb", &b1c).is_empty());
-        let plain = format!("{trick} let _ = nv_stx_transport::verify::checked; let s = \"\";");
-        assert!(buffer_seal_violations("nv-stx-object-io", "src/lib.rs", &plain).is_empty());
         assert!(
             kernel_only_constructor_violations(
                 "nv-stx-lb",
@@ -8457,29 +7634,9 @@ mod tests {
             )
             .is_empty()
         );
-        for src in [
-            "macro_rules! g { ($f:ident) => { nv_stx_transport::mint::$f::<Raw>(s) } }\nlet b = g!(mint);",
-            "macro_rules! g { ($m:ident) => { $m::mint::<Raw>(s) } }\nlet b = g!(mint);",
-        ] {
-            let seal = buffer_seal_violations("nv-stx-lb", "src/lib.rs", src);
-            assert!(!seal.is_empty(), "CT-WS-66 alone: {src}");
-            let paste = mint_scan("nv-stx-lb", "src/lib.rs", src, false, &l);
-            assert!(!paste.is_empty(), "the MED-1 rules alone: {src}");
-        }
-        let e = token_paste_violations(
-            "nv-stx-lb",
-            "macro_rules! g { ($f:ident) => { nv_stx_transport::mint::$f::<Raw>(s) } }",
-            &l,
-        );
-        assert!(e.iter().any(|x| x.contains("after `mint`")), "{e:#?}");
-        assert!(
-            buffer_seal_violations(
-                "nv-stx-lb",
-                "src/lib.rs",
-                "let r = ids::mint::<Lb, RequestKind>(e);"
-            )
-            .is_empty()
-        );
+        let src = "macro_rules! g { ($m:ident) => { $m::mint::<Raw>(s) } }\nlet b = g!(mint);";
+        let paste = mint_scan("nv-stx-lb", "src/lib.rs", src, false, &l);
+        assert!(!paste.is_empty(), "the MED-1 rules: {src}");
     }
 
     /// CT-WS-65, MED-1 P4 in the INV-WS-40 constructor scans (SEAM-01 0.53): they read the same [`scan_code`] text, so
@@ -8517,11 +7674,11 @@ mod tests {
     }
 
     /// CT-WS-65, MED-1 two-sided over `check()` (SEAM-01 0.53): the four probes of /check-security MED-1, as files of
-    /// nv-stx-agent. DENY: P1 `$m::mint` (the new `::mint` check, the older INV-DM-32 metavariable scan and, since
-    /// #599's review B2, the CT-WS-66 buffer seal: a metavariable counts against every seal), P2 and P3
-    /// (definition and invocation each), and P4 (U+200E/U+200F between path segments, drawing an lb kind and
-    /// `CommitId`). PRESERVE in the same files: the agent's own `NodeId::\u{200E}generate` and
-    /// `ids::mint\u{2028}::<Agent, RequestKind>`, and the real tree's pasting macros. Exactly nine findings.
+    /// nv-stx-agent. DENY: P1 `$m::mint` (the new `::mint` check and the older INV-DM-32 metavariable scan; CT-WS-66's
+    /// text scan, a third finding here until SEAM-01 0.69, is retired), P2 and P3 (definition and invocation each),
+    /// and P4 (U+200E/U+200F between path segments, drawing an lb kind and `CommitId`). PRESERVE in the same files:
+    /// the agent's own `NodeId::\u{200E}generate` and `ids::mint\u{2028}::<Agent, RequestKind>`, and the real tree's
+    /// pasting macros. Exactly eight findings.
     #[test]
     fn ct_ws_65_med1_probes_refused_in_check() {
         let preserve = PASTE_PRESERVE.join("\n");
@@ -8564,10 +7721,6 @@ mod tests {
         let want = [
             ("p1.rs", "names `::mint` after a macro metavariable"),
             ("p1.rs", "calls ::mint on a macro metavariable"),
-            (
-                "p1.rs",
-                "reaches a sealed entry point after a macro metavariable",
-            ),
             ("p2.rs", "after a macro metavariable (`$a::$b`)"),
             ("p2.rs", "passes `generate` into the macro `p2!`"),
             ("p3.rs", "a macro repetition joined by `::`"),
@@ -9120,776 +8273,14 @@ mod tests {
         );
     }
 
-    /// CT-WS-66 (INV-WS-40; SEAM-09 INV-TR-45). DENY: every route to the buffer broker's sealed entry points from
-    /// another package, or from the kernel outside `resources::buffers`, in any target. PRESERVE: the owner, the
-    /// kernel's buffers module, comments and strings, and the kernel's SEAM-02 ID minter `ids::mint::<K>`.
+    /// INV-WS-40 (since SEAM-01 0.69): a symlinked file or directory inside a package is listed, so check-layers
+    /// refuses it (the source walk skips it, so it would compile unread by every scan), and so is a directory the
+    /// walk cannot list; a plain file, a plain directory and an absent directory are not.
     #[test]
-    fn ct_ws_66_buffer_seals_reach_only_the_kernel_buffers_module() {
-        let deny: &[(&str, &str, &str)] = &[
-            (
-                "nv-stx-object-io",
-                "src/pipeline/get.rs",
-                "fn f(b: B, m: &[u8], h: &H, c: &C) { let _ = nv_stx_transport::verify::seal_record(b, m, h, c); }",
-            ),
-            (
-                "nv-stx-object-io",
-                "src/a.rs",
-                "use nv_stx_transport::verify::seal_record;\nfn f() { let _ = seal_record; }",
-            ),
-            (
-                "nv-stx-storage",
-                "src/windows.rs",
-                "fn f(b: &mut B) { let _ = b.set_written(10); }",
-            ),
-            ("nv-stx-lb", "src/x.rs", "use nv_stx_transport::mint::mint;"),
-            (
-                "nv-stx-lb",
-                "src/x.rs",
-                "use nv_stx_transport as t;\nfn f() { let _ = t::mint::mint::<R>; }",
-            ),
-            (
-                "nv-stx-lb",
-                "src/x.rs",
-                "use nv_stx_transport::{mint as m};",
-            ),
-            ("nv-stx-lb", "src/x.rs", "use nv_stx_transport::mint::*;"),
-            (
-                "nv-stx-lb",
-                "src/x.rs",
-                "use nv_stx_transport::mint::{mint as g};",
-            ),
-            ("nv-stx-lb", "src/x.rs", "fn f() { let _ = r#seal_record; }"),
-            // the kernel outside its buffers module is refused like any package
-            (
-                "nv-stx-kernel",
-                "src/authority.rs",
-                "fn f() { let _ = nv_stx_transport::verify::seal_record; }",
-            ),
-            // tests and examples count: a feature-unified build compiles them
-            (
-                "nv-stx-object-io",
-                "tests/get.rs",
-                "#[test] fn t() { let _ = seal_record; }",
-            ),
-        ];
-        for (pkg, rel, src) in deny {
-            assert!(
-                !buffer_seal_violations(pkg, rel, src).is_empty(),
-                "{pkg} {rel}: {src}"
-            );
-        }
-        let preserve: &[(&str, &str, &str)] = &[
-            (
-                "nv-stx-transport",
-                "src/verify.rs",
-                "pub fn seal_record() {} fn g(b: &mut B) { b.set_written(1); crate::mint::mint(); }",
-            ),
-            (
-                "nv-stx-kernel",
-                "src/resources/buffers/mod.rs",
-                "use nv_stx_transport::mint::{MintError, mint};\nuse nv_stx_transport::verify::seal_record;\nfn f(b: &mut B) { b.set_written(1); }",
-            ),
-            (
-                "nv-stx-kernel",
-                "src/resources/buffers/tests.rs",
-                "fn t() { let _ = seal_record; }",
-            ),
-            (
-                "nv-stx-object-io",
-                "src/pipeline/get.rs",
-                "// the kernel lease calls seal_record and set_written; mint::mint is the broker's\nconst S: &str = \"seal_record mint::mint set_written\";",
-            ),
-            (
-                "nv-stx-kernel",
-                "src/ids.rs",
-                "fn t() { let id = mint::<ScopedCapabilityKind>(&mut e); }",
-            ),
-            (
-                "nv-stx-object-io",
-                "src/pipeline/get.rs",
-                "use nv_stx_kernel::resources::buffers::{HostLease, RecordCheck, VerifiedLease};\nfn f(l: HostLease, h: &H, c: &RecordCheck) { let _ = l.into_verified(h, c); }",
-            ),
-        ];
-        for (pkg, rel, src) in preserve {
-            assert_eq!(
-                buffer_seal_violations(pkg, rel, src),
-                Vec::<String>::new(),
-                "{pkg} {rel}"
-            );
-        }
-    }
-
-    /// CT-WS-66 (SEAM-01 0.69, the #599 review advisories; SEAM-09 INV-TR-45). The two exempt places, nv-stx-transport
-    /// and the kernel's `src/resources/buffers/`, could hand a sealed entry point to every other package under a name
-    /// the scan does not know. DENY, exactly one finding each: a re-export that renames `mint`, `seal_record` or
-    /// `set_written`, at `pub` from the transport crate (its root included) or at any `pub(..)` from the kernel's buffers
-    /// module, plain, grouped, nested or across lines; a re-export through the module `mint` (`…mint::mint`,
-    /// `mint::{mint}`, `mint::*`, `mint::alias`, `mint::MintError`) or written inside it (`super::mint`, `super::*`),
-    /// since the fn's callers write `mint::<K>`, which the scan allows; a macro metavariable in the path or the
-    /// visibility; and in transport a `#[path]` to the module `mint`. PRESERVE: unrenamed re-exports of `seal_record`,
-    /// `set_written` and the module `mint`, the owner's `pub(crate)` re-exports (also inside `mint.rs`), the buffers
-    /// module's private imports (rustc refuses to re-export a private or crate import more widely, E0364), the real
-    /// buffers re-export of the `RecordCheck` types, another `#[path]` module, comments and strings. Also the
-    /// stripper pins for `br##"…"##` and `cr#"…"#` literals holding `"#` (the 0.56 advisory). Revision 7 (#664 owner
-    /// review): every DENY case names the rule that must fire (L1); DENY adds bracketed and unclosed `#[path]`
-    /// attributes (HIGH-1), the kernel buffers' `#[path]` and `include!` (MED-2), an escaping leaf `mint` by any path
-    /// but the module's exact one, escaping globs, qualified standard macros and imports named like them (MED-1), and
-    /// a real `use` inside a precise-capturing span (L2); PRESERVE adds the exact paths, `std::`/`core::` macros and
-    /// `use<'a>` captures; the symlink walk lists an unreadable directory (L3).
-    #[test]
-    fn ct_ws_66_renamed_reexports_leave_no_exempt_place() {
-        const T: &str = "nv-stx-transport";
-        const K: &str = "nv-stx-kernel";
-        // (package, file, source, a substring naming the rule that must fire): each case gives exactly one finding,
-        // and it is that rule's (#664 owner review L1), so no case passes on the wrong rule.
-        const UNDER: &str = "from under the module mint";
-        const INSIDE: &str = "from inside the module mint";
-        const PATH: &str = "uses #[path]";
-        const INCLUDE: &str = "uses include!";
-        const META: &str = "through a macro metavariable";
-        const LEAF: &str = "under the name mint by a path other than";
-        const GLOB: &str = "re-exports the glob";
-        const STD: &str = "the name of a standard macro";
-        const FOREIGN: &str =
-            "a macro that is neither a standard expression macro nor defined in this file";
-        const NESTED: &str = "inside a block, where its scope is not the rest of the file";
-        const ATTRIBUTED: &str = "under an attribute, which can end or move its scope";
-        const LOCAL_NAME: &str = "the name of a macro defined in this file";
-        let deny: &[(&str, &str, &str, &str)] = &[
-            (
-                T,
-                "src/lib.rs",
-                "pub use mint::mint as forge;",
-                "re-exports `mint::mint` as `forge`",
-            ),
-            (
-                T,
-                "src/lib.rs",
-                "pub use crate::verify::{seal_record as check, Other};",
-                "re-exports `crate::verify::seal_record` as `check`",
-            ),
-            (
-                T,
-                "src/buffer.rs",
-                "pub use self::mint as m;",
-                "re-exports `self::mint` as `m`",
-            ),
-            (
-                K,
-                "src/resources/buffers/mod.rs",
-                "pub(crate) use nv_stx_transport::mint::mint as forge;",
-                "re-exports `nv_stx_transport::mint::mint` as `forge`",
-            ),
-            (
-                K,
-                "src/resources/buffers/lease.rs",
-                "pub use nv_stx_transport::verify::seal_record as s;",
-                "re-exports `nv_stx_transport::verify::seal_record` as `s`",
-            ),
-            (
-                K,
-                "src/resources/buffers/mod.rs",
-                "pub(super) use nv_stx_transport::TypedBuf; pub use x::set_written as w;",
-                "re-exports `x::set_written` as `w`",
-            ),
-            (
-                K,
-                "src/resources/buffers/mod.rs",
-                "pub(in crate::resources) use nv_stx_transport::buffer::{TypedBuf, r#set_written as w};",
-                "re-exports `nv_stx_transport::buffer::set_written` as `w`",
-            ),
-            (
-                K,
-                "src/resources/buffers/mod.rs",
-                "pub(crate) use nv_stx_transport::mint::mint;",
-                UNDER,
-            ),
-            (
-                K,
-                "src/resources/buffers/mod.rs",
-                "pub use nv_stx_transport::mint::*;",
-                "a glob through the module mint",
-            ),
-            (
-                K,
-                "src/resources/buffers/mod.rs",
-                "pub(crate) use nv_stx_transport::mint::{mint};",
-                UNDER,
-            ),
-            // nothing under the module mint leaves, the error type included (a deliberate over-refusal)
-            (
-                K,
-                "src/resources/buffers/mod.rs",
-                "pub use nv_stx_transport::mint::MintError;",
-                UNDER,
-            ),
-            (T, "src/lib.rs", "pub use mint::mint;", UNDER),
-            (
-                T,
-                "src/lib.rs",
-                "pub use self::mint::{self as m};",
-                "re-exports `self::mint` as `m`",
-            ),
-            // #ws66 gate HIGH: the fn reached from inside the module mint, then a child module re-exported
-            (
-                T,
-                "src/mint.rs",
-                "mod alias {\n    pub use super::mint;\n}",
-                INSIDE,
-            ),
-            (T, "src/mint.rs", "mod alias { pub use super::*; }", INSIDE),
-            // #ws66 third gate HIGH: the owner's structure. No public submodule of mint (a private alias of one, at
-            // the root, would carry the fn out), no #[path] in any spelling, no include!, no second fn mint.
-            (
-                T,
-                "src/mint.rs",
-                "pub mod alias;",
-                "declares a public submodule of mint",
-            ),
-            (
-                T,
-                "src/mint/inner.rs",
-                "pub(crate) mod deeper;",
-                "declares a public submodule of mint",
-            ),
-            (
-                T,
-                "src/lib.rs",
-                "#[cfg_attr(feature = \"mint\", path = \"mint.rs\")]\npub mod forge;",
-                PATH,
-            ),
-            (T, "src/lib.rs", "#[path = r\"mint.rs\"]\nmod forge;", PATH),
-            (
-                T,
-                "src/lib.rs",
-                "#[path = \"window_impl.rs\"]\nmod window;",
-                PATH,
-            ),
-            // #664 owner review HIGH-1: a bracket inside the attribute before `path =` hid it from a `[^\]]*` read
-            (
-                T,
-                "src/lib.rs",
-                "#[cfg_attr(all(), cfg_attr(any(), x[0]), path = \"mint.rs\")] pub mod forge;",
-                PATH,
-            ),
-            (
-                T,
-                "src/lib.rs",
-                "#[cfg_attr(all(), rustfmt::skip::attributes[x], path = \"mint.rs\")] pub mod forge;",
-                PATH,
-            ),
-            (
-                T,
-                "src/lib.rs",
-                "#![cfg_attr(all(), path = \"mint.rs\")\npub mod forge;",
-                "an attribute that does not close",
-            ),
-            // #664 owner review MED-2: the kernel's buffers module takes no #[path] and no include! either
-            (
-                K,
-                "src/resources/buffers/mod.rs",
-                "#[path = \"../../forge.rs\"]\nmod forge;",
-                PATH,
-            ),
-            (
-                K,
-                "src/resources/buffers/mod.rs",
-                "mod forge { include!(\"../../forge.rs\"); }",
-                INCLUDE,
-            ),
-            (
-                T,
-                "src/forge.rs",
-                "pub fn mint<C>(c: C) -> C { c }",
-                "defines a fn mint outside the module mint",
-            ),
-            (
-                T,
-                "src/mint/inner.rs",
-                "pub use super::mint as _;",
-                "re-exports `super::mint` as `_`",
-            ),
-            (
-                T,
-                "src/lib.rs",
-                "#[cfg(feature = \"mint\")]\npub use mint::alias;",
-                UNDER,
-            ),
-            // #ws66 gate MED: macro metavariables in the path and in the visibility (a macro body's text; the
-            // macro rules below refuse the definition and the call on their own)
-            (
-                K,
-                "src/resources/buffers/mod.rs",
-                "pub(crate) use nv_stx_transport::$m::$f;",
-                META,
-            ),
-            (T, "src/lib.rs", "$v use crate::verify::seal_record;", META),
-            // #ws66 fourth gate HIGH: a macro expands where it is invoked. A body that declares a module or an import,
-            // and a call that hands a macro a sealed name, are refused in the exempt places. (Its inner re-export is
-            // crate-only, so the exact-leaf rule stays out of this case.)
-            (
-                T,
-                "src/lib.rs",
-                "macro_rules! hand { () => { pub mod alias { pub(crate) use super::mint; } }; }",
-                "whose body declares a module or an import",
-            ),
-            (
-                K,
-                "src/resources/buffers/mod.rs",
-                "macro_rules! h { () => { use nv_stx_transport::verify as v; }; }",
-                "whose body declares a module or an import",
-            ),
-            (
-                K,
-                "src/resources/buffers/mod.rs",
-                "hand!(mint, mint);",
-                "invokes hand!, a macro that is neither",
-            ),
-            (
-                T,
-                "src/mint.rs",
-                "crate::forge![seal_record];",
-                "invokes crate::forge!, a macro that is neither",
-            ),
-            // a macro defined in this file may not be handed a sealed name either (Revision 8 keeps the old rule for
-            // local macros)
-            (
-                T,
-                "src/lib.rs",
-                "macro_rules! m { ($x:ident) => { $x }; }\nm!(mint);",
-                "invokes m! with a sealed entry point",
-            ),
-            // Revision 8: a local macro may not take a standard macro's name, and counts only after its definition
-            (
-                K,
-                "src/resources/buffers/mod.rs",
-                "macro_rules! assert { ($x:ident) => {}; }",
-                "which shadows a standard macro",
-            ),
-            (
-                T,
-                "src/lib.rs",
-                "m!();\nmacro_rules! m { () => {}; }",
-                FOREIGN,
-            ),
-            // Revision 9 (gate round 7 HIGH-1): a local macro is only a `macro_rules!` at depth 0 of the file with no
-            // attribute; any other definition there is refused outright, since its scope is not the rest of the file
-            // (the gate's escape: `mod rv_scope { macro_rules! rv_hand {..} } use nv_stx_types::rv_hand; rv_hand!();`)
-            (
-                K,
-                "src/resources/buffers/mod.rs",
-                "mod rv_scope { macro_rules! rv_hand { () => {}; } }",
-                NESTED,
-            ),
-            (
-                T,
-                "src/buffer.rs",
-                "fn f() { macro_rules! m { () => {}; } }",
-                NESTED,
-            ),
-            (
-                K,
-                "src/resources/buffers/mod.rs",
-                "#[cfg(any())]\nmacro_rules! m { () => {}; }",
-                ATTRIBUTED,
-            ),
-            (
-                T,
-                "src/lib.rs",
-                "#[allow(unused_macros)]\nmacro_rules! m { () => {}; }",
-                ATTRIBUTED,
-            ),
-            // Revision 9 (gate round 7 HIGH-2): a macro named by a metavariable can be any macro its caller passes
-            (
-                T,
-                "src/lib.rs",
-                "macro_rules! i { ($x:expr) => {}; }\nmacro_rules! c { ($i:ident) => { $i!(\"x\") }; }\nuse tracing::warn;\nc!(warn);",
-                "a macro named by a metavariable",
-            ),
-            // Revision 9: no import takes a local macro's name, either way round
-            (
-                K,
-                "src/resources/buffers/mod.rs",
-                "macro_rules! m { () => {}; }\nuse dep::m;\nm!();",
-                LOCAL_NAME,
-            ),
-            (
-                T,
-                "src/lib.rs",
-                "macro_rules! m { () => {}; }\nextern crate m;",
-                LOCAL_NAME,
-            ),
-            // Revision 9: `#[macro_use]` brings another crate's macros into textual scope; refused (the tree uses none)
-            (
-                K,
-                "src/resources/buffers/mod.rs",
-                "#[macro_use]\nextern crate dep;",
-                "the attribute `macro_use`",
-            ),
-            (
-                T,
-                "src/lib.rs",
-                "#[macro_use]\nmod m;",
-                "the attribute `macro_use`",
-            ),
-            // #664 owner review MED-1: a standard macro's name counts only unqualified or under std:: or core::, and
-            // no import may take one of those names in an exempt place
-            (
-                T,
-                "src/verify.rs",
-                "fn t() { dep::assert!(seal_record(x)); }",
-                "invokes dep::assert!, a macro that is neither",
-            ),
-            (
-                K,
-                "src/resources/buffers/mod.rs",
-                "use dep::hand as assert;",
-                STD,
-            ),
-            (K, "src/resources/buffers/mod.rs", "use dep::assert;", STD),
-            // Revision 8: the std derives and the itemless std macros may not be shadowed by an import either
-            (
-                K,
-                "src/resources/buffers/mod.rs",
-                "use dep::m as Debug;",
-                STD,
-            ),
-            (T, "src/buffer.rs", "use dep::stringify;", STD),
-            // Revision 8 (gate round 6, A): a macro defined in another crate expands text no scan reads, so in the
-            // exempt places only the standard macros and a `macro_rules!` of the same file may be called, derives
-            // only the std ones, and attributes only the builtin and tool ones (`#[macro_export]` excluded)
-            (
-                K,
-                "src/resources/buffers/mod.rs",
-                "nv_stx_types::hand!();",
-                FOREIGN,
-            ),
-            (T, "src/lib.rs", "dep::m!();", FOREIGN),
-            (
-                T,
-                "src/buffer.rs",
-                "#[derive(Debug, Foreign)]\npub struct S;",
-                "derives `Foreign`",
-            ),
-            (
-                K,
-                "src/resources/buffers/mod.rs",
-                "#[cfg_attr(test, derive(Clone, serde::Serialize))]\nstruct S;",
-                "derives `serde::Serialize`",
-            ),
-            (
-                T,
-                "src/buffer.rs",
-                "#[foreign_attr]\nfn f() {}",
-                "the attribute `foreign_attr`",
-            ),
-            (
-                K,
-                "src/resources/buffers/mod.rs",
-                "#[cfg_attr(all(), dep::wrap)]\nfn f() {}",
-                "the attribute `dep::wrap`",
-            ),
-            (
-                T,
-                "src/lib.rs",
-                "#[macro_export]\nmacro_rules! m { () => {}; }",
-                "the attribute `macro_export`",
-            ),
-            // Revision 8: a `macro_rules!` body in an exempt place names no sealed entry point, which also closes the
-            // keyword-token route of Revision 6 (`re!(use)` with the body `pub $k crate::mint::mint as forge;`)
-            (
-                T,
-                "src/lib.rs",
-                "macro_rules! re { ($k:tt) => { pub $k crate::mint::mint as forge; }; }\nre!(use);",
-                "whose body names a sealed entry point",
-            ),
-            // Revision 8 (B): `std` and `core` are never rebound in an exempt place
-            (
-                T,
-                "src/buffer.rs",
-                "use nv_stx_types as std;\nfn f() { std::assert!(mint::<Raw>()); }",
-                "as `std`",
-            ),
-            (
-                K,
-                "src/resources/buffers/mod.rs",
-                "extern crate nv_stx_types as core;",
-                "rebinds `core`",
-            ),
-            // Revision 8: a private glob from another crate could bring a macro that shadows a standard one
-            (
-                T,
-                "src/buffer.rs",
-                "use dep::*;\nfn f() { assert!(x); }",
-                "a glob whose path does not start with self, super, crate, std or core",
-            ),
-            // #ws66 gate advisory: a second copy of the module under another name
-            (
-                T,
-                "src/lib.rs",
-                "#[cfg(feature = \"mint\")]\n#[path = \"mint.rs\"]\npub mod forge;",
-                PATH,
-            ),
-            (
-                T,
-                "src/lib.rs",
-                "pub mod forge { include!(\"mint.rs\"); }",
-                INCLUDE,
-            ),
-            // #ws66 re-gate HIGH: a private alias of the module hides it from the next escaping hop; the alias is
-            // refused (the escaping hop of the pair is its own case below, under the exact-leaf rule)
-            (
-                K,
-                "src/resources/buffers/mod.rs",
-                "use nv_stx_transport::mint as m;",
-                "imports the module `nv_stx_transport::mint` as `m`",
-            ),
-            (
-                T,
-                "src/lib.rs",
-                "use crate::mint as m;\npub(crate) use crate::m::*;",
-                "imports the module `crate::mint` as `m`",
-            ),
-            (
-                T,
-                "src/lib.rs",
-                "pub(crate) use crate::mint::{self as m};",
-                "imports the module `crate::mint` as `m`",
-            ),
-            (
-                K,
-                "src/resources/buffers/mod.rs",
-                "use nv_stx_transport::mint::*;",
-                "imports `nv_stx_transport::mint::*`, a glob through the module mint",
-            ),
-            (
-                K,
-                "src/resources/buffers/mod.rs",
-                "use nv_stx_transport::$m as $a;",
-                META,
-            ),
-            // #664 owner review MED-1: an escaping leaf named mint only by its exact path (a macro defined elsewhere
-            // can expand `pub mod alias { pub use super::mint; }` in mint.rs, and the root hands it on)
-            (
-                T,
-                "src/lib.rs",
-                "use mint::alias as a;\npub use a::mint;",
-                LEAF,
-            ),
-            (
-                T,
-                "src/lib.rs",
-                "pub use crate::verify::hidden as mint;",
-                LEAF,
-            ),
-            (
-                K,
-                "src/resources/buffers/mod.rs",
-                "pub(crate) use m::mint;",
-                LEAF,
-            ),
-            (
-                K,
-                "src/resources/buffers/mod.rs",
-                "pub use crate::resources::buffers::mint;",
-                LEAF,
-            ),
-            // #664 owner review MED-1: no escaping glob in either place
-            (T, "src/lib.rs", "pub use a::*;", GLOB),
-            (
-                K,
-                "src/resources/buffers/mod.rs",
-                "pub(crate) use nv_stx_transport::verify::*;",
-                GLOB,
-            ),
-            // #664 owner review L2: a precise-capturing `use<..>` is skipped, and the read restarts after its `use`,
-            // so a real `use` inside the same span is still read
-            (
-                T,
-                "src/verify.rs",
-                "fn f() -> impl Sized + use<> { use crate::mint as m; }",
-                "imports the module `crate::mint` as `m`",
-            ),
-            // Revision 8 (C): the precise-capturing skip tolerates whitespace before `<`
-            (
-                T,
-                "src/lib.rs",
-                "pub fn f() -> impl use <> + Sized { 0 } pub use a::*;",
-                GLOB,
-            ),
-            // fail closed: a tree the reader cannot parse that names a sealed entry point
-            (
-                T,
-                "src/lib.rs",
-                "pub use crate::verify::{seal_record as};",
-                "an unreadable `use` tree",
-            ),
-            (
-                T,
-                "src/lib.rs",
-                "pub use crate::{\n    buffer::TypedBuf,\n    verify::{\n        seal_record as check,\n    },\n};",
-                "re-exports `crate::verify::seal_record` as `check`",
-            ),
-        ];
-        for (pkg, rel, src, want) in deny {
-            let v = buffer_seal_violations(pkg, rel, src);
-            assert_eq!(v.len(), 1, "{pkg} {rel}: {src}: {v:#?}");
-            assert!(v[0].contains("SEAM-09 INV-TR-45"), "{v:#?}");
-            assert!(
-                v[0].contains(want),
-                "{pkg} {rel}: {src}: wanted the rule naming {want:?}, got {v:#?}"
-            );
-        }
-        // The consumer of an unrenamed fn re-export is not refused by itself: the producer-side refusal is the seal.
-        assert_eq!(
-            buffer_seal_violations(
-                K,
-                "src/authority.rs",
-                "use crate::resources::buffers::mint;\nfn f() { let _ = mint::<Raw>(s); }"
-            ),
-            Vec::<String>::new()
-        );
-        let preserve: &[(&str, &str, &str)] = &[
-            (
-                K,
-                "src/resources/buffers/mod.rs",
-                "pub use nv_stx_transport::mint;",
-            ),
-            // a `self` leaf is its group's path: the module itself, not something under it
-            (
-                K,
-                "src/resources/buffers/mod.rs",
-                "pub use nv_stx_transport::mint::{self};",
-            ),
-            (
-                K,
-                "src/resources/buffers/mod.rs",
-                "use nv_stx_transport::mint::{MintError, mint};",
-            ),
-            (
-                K,
-                "src/resources/buffers/mod.rs",
-                "pub use nv_stx_transport::verify::{CheckRange, RecordCheck, RecordFacts, RecordRepr, VerifyError};",
-            ),
-            (
-                K,
-                "src/resources/buffers/mod.rs",
-                "use nv_stx_transport::mint::mint as forge;\npub(self) use nv_stx_transport::verify::seal_record as s;",
-            ),
-            (T, "src/lib.rs", "pub use verify::seal_record;"),
-            (T, "src/lib.rs", "pub use buffer::TypedBuf;\npub mod mint;"),
-            (T, "src/lib.rs", "pub(crate) use mint::mint as m;"),
-            (
-                T,
-                "src/mint.rs",
-                "pub(crate) use super::error::E;\npub fn mint<C>() {}",
-            ),
-            (
-                T,
-                "src/mint.rs",
-                "#[cfg(test)]\nmod tests;\npub(self) mod helper;\npub fn mint<C>(c: C) -> C { c }",
-            ),
-            (
-                T,
-                "src/local_ipc/seqpacket/tests.rs",
-                "let path = d.join(\"rpc.sock\");\nconst S: &str = include_str!(\"x.txt\");\nfn mint_window() {}",
-            ),
-            // the real class! macro (impls only) and std macros taking an entry point
-            (
-                T,
-                "src/class.rs",
-                "macro_rules! class {\n    ($t:ty, $tag:ident) => {\n        impl sealed::Sealed for $t {}\n        impl BufferClass for $t {\n            const TAG: BufferClassTag = BufferClassTag::$tag;\n        }\n    };\n}\nclass!(Raw, Raw);",
-            ),
-            (
-                T,
-                "src/verify.rs",
-                "fn t() { assert!(seal_record(buf(4096), &m).is_ok()); assert_eq!(b.set_written(1), Ok(())); if !(mint::<Raw>(x).is_ok()) {} }",
-            ),
-            (T, "src/lib.rs", "pub use crate::buffer::{TypedBuf as};"),
-            (T, "src/verify.rs", "fn t() { use crate::mint::mint; }"),
-            (
-                K,
-                "src/resources/buffers/mod.rs",
-                "use nv_stx_transport::{mint, verify::seal_record};",
-            ),
-            // #664 owner review: the exact escaping paths of the module mint, std- and core-qualified standard macros
-            // taking an entry point, a precise-capturing `use<..>` (L2), and a bracketed attribute without `path`
-            (T, "src/buffer.rs", "pub use crate::mint;"),
-            (
-                K,
-                "src/resources/buffers/lease.rs",
-                "pub(crate) use nv_stx_transport::mint;",
-            ),
-            (
-                T,
-                "src/verify.rs",
-                "fn t() { std::assert!(seal_record(b, &m).is_ok()); ::core::debug_assert!(set_written(1).is_ok()); }",
-            ),
-            (
-                T,
-                "src/verify.rs",
-                "fn f<'a>(x: &'a u8) -> impl Sized + use<'a> { seal_record(x); }\nfn g<'a>(x: &'a u8) -> impl use<'a> + Sized { seal_record(x); }",
-            ),
-            (
-                K,
-                "src/resources/buffers/mod.rs",
-                "#[cfg_attr(test, allow(clippy::indexing_slicing), doc = \"[x]\")]\n#[allow(clippy::too_many_arguments)]\nfn f() { let a = [0u8; 4]; let _ = a[0]; }",
-            ),
-            (K, "src/resources/buffers/mod.rs", "use std::assert;"),
-            // Revision 8: std derives (plain, `core::`-qualified, under cfg_attr), builtin and tool attributes, the
-            // itemless std macros, intra-crate and std globs, `extern crate` without a std/core rebinding
-            (
-                T,
-                "src/buffer.rs",
-                "#[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash, Default)]\n#[non_exhaustive]\n#[repr(u8)]\npub enum E { A }\n#[derive(core::fmt::Debug)]\nstruct S;",
-            ),
-            (
-                K,
-                "src/resources/buffers/tests.rs",
-                "#![allow(clippy::unwrap_used)]\nuse super::*;\nuse std::collections::*;\n#[cfg_attr(test, derive(Debug))]\nstruct S;\n#[test]\n#[ignore = \"slow\"]\n#[should_panic(expected = \"x\")]\n#[rustfmt::skip]\nfn t() { let _ = stringify!(x); let _ = include_bytes!(\"a.bin\"); }",
-            ),
-            (T, "src/lib.rs", "extern crate alloc;\nuse core as c;"),
-            (
-                T,
-                "src/lib.rs",
-                "// pub use mint as m;\nconst S: &str = \"pub use mint::mint as forge;\";",
-            ),
-        ];
-        for (pkg, rel, src) in preserve {
-            assert_eq!(
-                buffer_seal_violations(pkg, rel, src),
-                Vec::<String>::new(),
-                "{pkg} {rel}: {src}"
-            );
-        }
-        // Stripper pins: a `br##` or `cr#` literal whose body holds `"#` blanks the sealed text inside it, and the code
-        // after it on the same line is still read.
-        for src in [
-            "let a = br##\"x\"# mint::mint seal_record\"##; let _ = seal_record;",
-            "let a = cr#\"\"\" mint::mint\"#; let _ = seal_record;",
-        ] {
-            let t = crate::util::strip_rust_noncode(src);
-            assert_eq!(t.matches("seal_record").count(), 1, "{t}");
-            assert!(!t.contains("mint::mint"), "{t}");
-            assert_eq!(
-                buffer_seal_violations("nv-stx-lb", "src/x.rs", src).len(),
-                1,
-                "{src}"
-            );
-        }
-        for src in [
-            "let a = br##\"x\"# mint::mint seal_record\"##;",
-            "let a = cr#\"\"\" mint::mint\"#;",
-        ] {
-            assert_eq!(
-                buffer_seal_violations("nv-stx-lb", "src/x.rs", src),
-                Vec::<String>::new(),
-                "{src}"
-            );
-        }
+    fn ct_ws_40_symlinked_and_unreadable_package_paths_are_listed() {
         // A symlinked file or directory inside a package is listed (check-layers refuses it: the source walk skips
         // it, so `src/forge.rs -> mint.rs` would compile unread); a plain file and a plain directory are not.
-        let d = std::env::temp_dir().join(format!("nvstx-ct-ws-66-ln-{}", std::process::id()));
+        let d = std::env::temp_dir().join(format!("nvstx-ct-ws-40-ln-{}", std::process::id()));
         let _ = std::fs::remove_dir_all(&d);
         std::fs::create_dir_all(d.join("src/plain")).unwrap();
         std::fs::write(d.join("src/mint.rs"), "pub fn mint() {}").unwrap();

@@ -1678,6 +1678,141 @@ mod tests {
         );
     }
 
+    /// CT-WS-66 (SEAM-01 0.69 INV-WS-57; SEAM-09 INV-TR-45): the manifest half of the buffer seal and of the broker
+    /// crate's confinement. The committed policy confines `nv-stx-buffer-seal` to nv-stx-transport and
+    /// nv-stx-kernel-buffers, and `nv-stx-kernel-buffers` to nv-stx-kernel (the XO's Q1 condition (a)). DENY: the
+    /// kernel and nv-stx-lb naming the seal; nv-stx-lb naming the broker crate as a normal, a dev and a renamed
+    /// dependency (condition (b): the kernel re-export is the only path); a source use outside the holders. PRESERVE:
+    /// the root pins, the two seal holders' edges, the kernel's optional edge to the broker crate, and their sources.
+    #[test]
+    fn ct_ws_66_buffer_seal_and_broker_crate_are_confined() {
+        let policy = Policy::load(&crate::root()).unwrap();
+        let confined = policy.confined();
+        assert_eq!(
+            confined.get("nv-stx-buffer-seal"),
+            Some(&Confined::All(vec![
+                "nv-stx-transport".to_owned(),
+                "nv-stx-kernel-buffers".to_owned()
+            ])),
+            "nv-stx-buffer-seal must be confined to nv-stx-transport and nv-stx-kernel-buffers"
+        );
+        assert_eq!(
+            confined.get("nv-stx-kernel-buffers"),
+            Some(&Confined::All(vec!["nv-stx-kernel".to_owned()])),
+            "nv-stx-kernel-buffers must be confined to nv-stx-kernel"
+        );
+        // PRESERVE
+        let mut f = Findings::default();
+        check_confined(
+            &[
+                owned(
+                    None,
+                    "Cargo.toml",
+                    "[workspace.dependencies]\nnv-stx-buffer-seal = { path = \"crates/nv-stx-buffer-seal\", version = \"=0.1.0\" }\nnv-stx-kernel-buffers = { path = \"crates/nv-stx-kernel-buffers\", version = \"=0.1.0\" }\n",
+                ),
+                owned(
+                    Some("nv-stx-transport"),
+                    "crates/nv-stx-transport/Cargo.toml",
+                    "[dependencies]\nnv-stx-buffer-seal = { workspace = true }\n",
+                ),
+                owned(
+                    Some("nv-stx-kernel-buffers"),
+                    "crates/nv-stx-kernel-buffers/Cargo.toml",
+                    "[dependencies]\nnv-stx-buffer-seal = { workspace = true }\n",
+                ),
+                owned(
+                    Some("nv-stx-kernel"),
+                    "crates/nv-stx-kernel/Cargo.toml",
+                    "[dependencies]\nnv-stx-kernel-buffers = { workspace = true, optional = true }\n",
+                ),
+            ],
+            &[
+                owned(
+                    Some("nv-stx-kernel-buffers"),
+                    "crates/nv-stx-kernel-buffers/src/lib.rs",
+                    "use nv_stx_buffer_seal::issue;",
+                ),
+                owned(
+                    Some("nv-stx-transport"),
+                    "crates/nv-stx-transport/src/mint.rs",
+                    "use nv_stx_buffer_seal::BufferSeal;",
+                ),
+                owned(
+                    Some("nv-stx-kernel"),
+                    "crates/nv-stx-kernel/src/resources/buffers/mod.rs",
+                    "pub use nv_stx_kernel_buffers::*;",
+                ),
+            ],
+            confined,
+            &mut f,
+        );
+        assert!(f.ok(), "{f:?}");
+        // DENY
+        let mut f = Findings::default();
+        check_confined(
+            &[
+                owned(
+                    Some("nv-stx-kernel"),
+                    "crates/nv-stx-kernel/Cargo.toml",
+                    "[dependencies]\nnv-stx-buffer-seal = { workspace = true }\n",
+                ),
+                owned(
+                    Some("nv-stx-lb"),
+                    "services/nv-stx-lb/Cargo.toml",
+                    "[dependencies]\nnv-stx-buffer-seal = { workspace = true }\nnv-stx-kernel-buffers = { workspace = true }\n",
+                ),
+                owned(
+                    Some("nv-stx-storage"),
+                    "services/nv-stx-storage/Cargo.toml",
+                    "[dev-dependencies]\nnv-stx-kernel-buffers = { workspace = true }\n",
+                ),
+                owned(
+                    Some("nv-stx-object-io"),
+                    "crates/nv-stx-object-io/Cargo.toml",
+                    "[dependencies]\nkb = { package = \"nv-stx-kernel-buffers\", path = \"../nv-stx-kernel-buffers\" }\n",
+                ),
+            ],
+            &[
+                owned(
+                    Some("nv-stx-kernel"),
+                    "crates/nv-stx-kernel/src/lib.rs",
+                    "let s = nv_stx_buffer_seal::issue();",
+                ),
+                owned(
+                    Some("nv-stx-lb"),
+                    "services/nv-stx-lb/src/x.rs",
+                    "use nv_stx_kernel_buffers::HostPool;",
+                ),
+            ],
+            confined,
+            &mut f,
+        );
+        for (path, krate) in [
+            ("crates/nv-stx-kernel/Cargo.toml", "nv-stx-buffer-seal"),
+            ("services/nv-stx-lb/Cargo.toml", "nv-stx-buffer-seal"),
+            ("services/nv-stx-lb/Cargo.toml", "nv-stx-kernel-buffers"),
+            (
+                "services/nv-stx-storage/Cargo.toml",
+                "nv-stx-kernel-buffers",
+            ),
+            (
+                "crates/nv-stx-object-io/Cargo.toml",
+                "nv-stx-kernel-buffers",
+            ),
+        ] {
+            assert!(f.has(&format!("{path} names `{krate}`")), "{path}: {f:?}");
+        }
+        for (path, krate) in [
+            ("crates/nv-stx-kernel/src/lib.rs", "nv-stx-buffer-seal"),
+            ("services/nv-stx-lb/src/x.rs", "nv-stx-kernel-buffers"),
+        ] {
+            assert!(
+                f.has(&format!("{path} calls the `{krate}` API")),
+                "{path}: {f:?}"
+            );
+        }
+    }
+
     /// CT-WS-28 (SEAM-01 0.41 §3.14, XO ruling of 3 November 2026): `toml` is `[library]`, so a product crate (the
     /// `node.toml` parser in nv-stx-config) may name it, while its chain stays `[tool]` and `toml` is not confined.
     #[test]
