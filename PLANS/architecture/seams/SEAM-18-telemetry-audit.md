@@ -1704,6 +1704,7 @@ pub enum Provenance {                     // MVP §3 L262 and CONF §9 L347 clas
 | `cpu_seconds`, `cpu_ratio_of_one_core` | s, ratio | CPU-seconds divided by elapsed seconds, not percentage of all cores [ARCH] (MVP §3 L198) |
 | `wakeups_per_second` | 1/s | |
 | `write_bytes`, `network_bytes` | bytes | Attributed, including management polling [ARCH] (ADMIN §1.2 L52) |
+| `ip_egress_packets`, `ip_ingress_packets` | packets | [PROPOSED] (SEAM-18 0.12) Deltas of systemd's `IPEgressPackets`/`IPIngressPackets` for the core's slice, taken only within one `InvocationID` (SEAM-19 §3.23, 0.35); `network_bytes` is the `IPEgressBytes` + `IPIngressBytes` delta of the same window. A changed invocation, an unloaded slice or `IPAccounting=no` is `Unavailable`, never 0 |
 | `state_bytes`, `log_bytes`, `audit_bytes`, `package_cache_bytes` | bytes | Against configured limits |
 | `interval`, `instrumentation`, `observed_state` | - | Measurements bound to profile, interval, instrumentation, platform and observed state [ARCH] (COV §3 L85) |
 | each field | `Measured{value} \| Unavailable{reason} \| Target{value}` | Reported measurements, unavailable counters and proposed targets kept distinct; unavailable is never zero [ARCH] (ADMIN §1.2 L52; COV §3 L85) |

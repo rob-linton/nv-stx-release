@@ -51,6 +51,13 @@ nv-stx-journal = { workspace = true }
 # SEAM-01 0.58 (nv-stx's A6 ruling, 4 November 2026): one `tracing` event per terminal outcome of the service main
 # (SEAM-18 field names); the subscriber is installed by nv-stx-runtime in a later slice
 tracing = { workspace = true }
+# SEAM-19 0.36 §3.23: the `FootprintReport` JSON form (schemas/telemetry/footprint-report.v1.schema.json); Serialize
+# only. Already in the agent's graph through nv-stx-mgmt-api and nv-stx-config, so no crate enters the artifact
+serde = { workspace = true }
+
+[dev-dependencies]
+# SEAM-19 0.36: the footprint report's schema-agreement test serialises the report and reads the schema file
+serde_json = { workspace = true }
 
 [lints]
 workspace = true

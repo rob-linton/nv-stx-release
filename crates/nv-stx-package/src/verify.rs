@@ -54,7 +54,10 @@ pub enum AdmissionMode {
 }
 
 /// Facts of the node (a card, or a generic host) the artifact is verified for.
-#[derive(Clone, Debug, Default, PartialEq, Eq)]
+///
+/// `Serialize` only, with these field names: the agent's `FootprintReport.platform` (SEAM-19 0.36 §3.23,
+/// `schemas/telemetry/footprint-report.v1.schema.json`). Nothing decodes it.
+#[derive(Clone, Debug, Default, PartialEq, Eq, serde::Serialize)]
 pub struct PlatformFacts {
     /// The node's deployment profile (SEAM-19 0.16 §3.28.2).
     pub deployment_profile: DeploymentProfile,

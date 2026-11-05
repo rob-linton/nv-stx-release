@@ -318,6 +318,12 @@ password-hash = { normal = ["nv-stx-auth"], dev = ["nv-stx-identity"] }
 # SEAM-02 0.27 (SEAM-01 0.46, INV-DM-32): the seal of the kernel-only constructors. Only nv-stx-types (the type's
 # re-export) and nv-stx-kernel (the only caller of `token()`) may name it; Rust reaches only direct dependencies.
 nv-stx-mint-seal = ["nv-stx-types", "nv-stx-kernel"]
+# SEAM-01 0.69 (CT-WS-66; SEAM-09 0.14 INV-TR-45): the buffer seal. Only nv-stx-transport (its sealed entry points take
+# `&BufferSeal`) and nv-stx-kernel-buffers (the broker, the only caller of `issue()`) may name it; nv-stx-kernel itself
+# may not. The broker crate's only first-party dependent is nv-stx-kernel, so lb, storage and object-io reach the broker
+# only through the kernel feature `buffers` and its re-export (the XO's Q1 condition (a); INV-WS-09 [kernel-features]).
+nv-stx-buffer-seal    = ["nv-stx-transport", "nv-stx-kernel-buffers"]
+nv-stx-kernel-buffers = ["nv-stx-kernel"]
 # SEAM-01 0.63 (nv-stx ruling P1, 4 November 2026; WP-D0-05 S4c): the bounded first-party HTTP/1.1 head reader of
 # agent.mgmt.local (SEAM-17 §3.10.5) and its client in nv-stxctl. Only these three may name it; it arrives elsewhere only
 # transitively (CP-019's hyper). Its class is [library] above.
