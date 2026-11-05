@@ -745,10 +745,11 @@ fn deny_a_bucket_name_outside_seam_02_in_the_library_before_any_read() {
 
 #[test]
 fn the_owner_only_evaluator_allows_the_seeded_owner_and_denies_a_second_member() {
-    // The owner-only evaluator (SEAM-14 §3.11.1, INV-AUZ-62) over what the seed wrote, read back with nv-stx-metadata's decoders and
-    // `assemble_bucket` (the oracle ReadPolicyState uses), shaped as nv-stx-lb's PolicySnapshot: the bucket owner,
-    // the bucket policy and the namespace policy generation as stored. The evaluator never reads the document (rule
-    // 5), so the document is checked here on its own: no statement. The real-TiKV twin is S12.
+    // The owner-only evaluator (SEAM-14 §3.11.1, INV-AUZ-62) over what the seed wrote, read back with
+    // nv-stx-metadata's decoders and `assemble_bucket` (the oracle ReadPolicyState uses), shaped as nv-stx-lb's
+    // PolicySnapshot: the bucket owner, the bucket policy and the namespace policy generation as stored. The
+    // evaluator never reads the document (rule 5), so the document is checked here on its own: no statement. The
+    // real-TiKV twin is S12.
     use nv_stx_auth::decision::{
         AuthorizationEvaluator, AuthzRequest, AuthzTarget, DecisionEffect, DenyReason,
         OwnerOnlyEvaluator, PolicySnapshot,

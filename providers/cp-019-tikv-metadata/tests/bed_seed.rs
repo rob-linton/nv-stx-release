@@ -604,7 +604,7 @@ fn plant(store: &mut support::Stored, scope: &NamespaceScope, keys: &[Vec<u8>], 
 }
 
 #[test]
-fn the_bed_default_s_is_16_and_s_is_bounded_by_the_stripe_key_space() {
+fn the_bed_default_s_is_16_and_s_0_and_s_17_are_refused_at_load() {
     // the seam's default (SEAM-03 §3.6 NamespaceDescriptor `policy_stripes`: "default 16"), spelled as the literal
     assert_eq!(bed_source::PolicyStripes::BED_DEFAULT.get(), 16);
     // the adapter refuses a stripe index at or above 16 (OD-MD-07), so a larger S could never be read

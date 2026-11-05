@@ -703,8 +703,8 @@ pub fn namespace_stripe_rows(
     stripe_rows(scope, StripeScope::Namespace, s)
 }
 
-/// The `S` PolicyStripes of `stripes` in `scope`, each at generation 1 (SEAM-03 §3.8 (b1): a guard record that exists by
-/// construction is written with the scope that makes it readable, at generation 1).
+/// The `S` PolicyStripes of `stripes` in `scope`, each at generation 1 (SEAM-03 §3.8 (b1): a guard record that
+/// exists by construction is written with the scope that makes it readable, at generation 1).
 fn stripe_rows(
     scope: &NamespaceScope,
     stripes: StripeScope,
@@ -879,9 +879,9 @@ pub async fn seed_credential(
 /// beyond the owner-only evaluator's owner rule. Never a permissive default.
 pub const OWNER_ONLY_POLICY: &[u8] = br#"{"version":"nv-stx-bucket-policy/1","statements":[]}"#;
 
-/// The bucket-name rule (SEAM-02 §3.3 `BucketName`): 3-63 bytes of `[a-z0-9.-]`, alphanumeric at both ends, no `..`, `.-` or `-.`, and not
-/// formatted as an IPv4 address. A pure function with no locale or Unicode tables, so the seed tool and the library
-/// give the same verdict.
+/// The bucket-name rule (SEAM-02 §3.3 `BucketName`): 3-63 bytes of `[a-z0-9.-]`, alphanumeric at both ends, no
+/// `..`, `.-` or `-.`, and not formatted as an IPv4 address. A pure function with no locale or Unicode tables, so the
+/// seed tool and the library give the same verdict.
 #[must_use]
 pub fn is_bucket_name(name: &[u8]) -> bool {
     let inner = |c: &u8| c.is_ascii_lowercase() || c.is_ascii_digit() || *c == b'.' || *c == b'-';

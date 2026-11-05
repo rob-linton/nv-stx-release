@@ -6,11 +6,12 @@
 //! 1. **Arguments.** Every flag takes a value. `--tenant`, `--namespace` and `--principal` are the text IDs of
 //!    `bed-seed-credential`'s JSON line; `--bucket` (default `p5-3d-seed`) must be a SEAM-02 §3.3 bucket name.
 //! 2. **Trust-domain gate, before any connection.** The meta-plane client chain (`--cert`) must verify to `--ca`
-//!    (SEAM-13 `VerifiedLeaf`), and its SAN URI 1 must name a `dev-*` domain. `--trust-domain`, if given, must equal the
-//!    verified domain; it is a second check, never the gate.
+//!    (SEAM-13 `VerifiedLeaf`), and its SAN URI 1 must name a `dev-*` domain. `--trust-domain`, if given, must equal
+//!    the verified domain; it is a second check, never the gate.
 //! 3. **Private files.** `--key`, the meta-plane TLS key, must be 0600 or tighter, owned by this uid and not a symlink.
 //!    Known limit: the TiKV client takes key paths only (`Config::with_security`) and reopens the file by path, so the
 //!    file it reads is not the descriptor checked here; a same-uid swap between the two opens is not caught.
+//!    Follow-up: pass the checked key bytes once the client accepts them.
 //! 4. **Records.** The tool draws the bucket, encryption-profile and security-domain IDs from the OS random source.
 //! 5. **TiKV.** One transaction (`bed_source::seed_bucket`), with the bed's `S` (`PolicyStripes::BED_DEFAULT`). A
 //!    namespace with none of its NsPolicy stripes is refused (seed it with `bed-seed-credential` first: this tool never
@@ -91,8 +92,8 @@ pub(crate) struct Args {
     pub(crate) trust_domain: Option<String>,
 }
 
-/// The bucket-name rule (SEAM-02 §3.3 `BucketName`), the library's (`bed_source::is_bucket_name`), so a bad name is a usage error here
-/// and the library refuses it again.
+/// The bucket-name rule (SEAM-02 §3.3 `BucketName`), the library's (`bed_source::is_bucket_name`), so a bad name is
+/// a usage error here and the library refuses it again.
 pub(crate) fn is_bucket_name(s: &str) -> bool {
     bed_source::is_bucket_name(s.as_bytes())
 }
