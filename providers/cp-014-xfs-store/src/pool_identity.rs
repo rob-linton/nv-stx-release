@@ -45,6 +45,13 @@ pub enum IdentityMismatch {
     Pool,
     DescriptorFsUuid,
     HostExportedProduction,
+    /// `PoolLifecycle::open` (§3.21a, 0.13): `nv-stx` exists but cannot be opened beneath the mount as a directory (a
+    /// symlink, a mount crossing, not a directory).
+    PoolRootUnusable,
+    /// `LOCK` exists but is not a regular file.
+    LockNotRegular,
+    /// Another owner holds the pool's `LOCK` (INV-PF-36).
+    LockHeld,
 }
 
 impl std::fmt::Display for IdentityMismatch {
@@ -55,7 +62,7 @@ impl std::fmt::Display for IdentityMismatch {
 
 impl std::error::Error for IdentityMismatch {}
 
-fn refuse(m: IdentityMismatch) -> NvStxError {
+pub(crate) fn refuse(m: IdentityMismatch) -> NvStxError {
     NvStxError::builder(pf::PF_POOL_UNAVAILABLE)
         .source(m)
         .build()

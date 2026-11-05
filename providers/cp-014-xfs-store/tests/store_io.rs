@@ -53,14 +53,14 @@ use nv_stx_format::record::{
     CHECKSUM_CRC32C_BLOCKED, COMPRESSION_NONE, DecodeOptions, ENCRYPTION_NONE, RecordKind,
     ReprField, ReprRegistry, Tlv, decode_record_prefix,
 };
-use nv_stx_types::DomainError;
-use nv_stx_types::repr;
 use nv_stx_format::segment::LaneClass;
 use nv_stx_types::ArtifactDigest;
+use nv_stx_types::DomainError;
 use nv_stx_types::id::{
     AllocationId, NamespaceId, NodeId, RecordId, ScopedCapabilityId, SecurityDomainId,
     StagingLeaseId, TenantId,
 };
+use nv_stx_types::repr;
 use nv_stx_types::repr::ReprTag;
 
 const DIGEST: [u8; 32] = [0xAD; 32];
@@ -673,9 +673,15 @@ fn baseline_repr_accepts_exactly_the_raw_baseline() {
     }
     // DENY: every transform code at every lz4 version, and the baseline codes in the wrong family
     for v in [repr::LZ4_BLOCK, repr::LZ4_FRAME, repr::LZ4_FRAME_CHECKSUMS] {
-        assert!(!b.accepts(Compression, repr::COMPRESSION_LZ4, v), "lz4 v{v}");
+        assert!(
+            !b.accepts(Compression, repr::COMPRESSION_LZ4, v),
+            "lz4 v{v}"
+        );
     }
-    for c in [repr::ENCRYPTION_AES_256_GCM, repr::ENCRYPTION_AES_256_GCM_SEG_V1] {
+    for c in [
+        repr::ENCRYPTION_AES_256_GCM,
+        repr::ENCRYPTION_AES_256_GCM_SEG_V1,
+    ] {
         assert!(!b.accepts(Encryption, c, 1), "{c:#06x}");
     }
     assert!(!b.accepts(Chunking, repr::CHUNKING_FIXED_SIZE, 1));

@@ -10,6 +10,7 @@
 
 use std::ffi::OsStr;
 use std::io::Read;
+use std::os::fd::AsFd;
 use std::os::unix::ffi::OsStrExt;
 use std::path::Path;
 
@@ -120,11 +121,20 @@ fn root_occupied(root: &std::os::fd::OwnedFd) -> Result<bool, NvStxError> {
 }
 
 fn read_descriptor(root: &std::os::fd::OwnedFd) -> Result<Option<Vec<u8>>, NvStxError> {
-    let path = format!("{POOL_ROOT}/POOL.desc");
+    read_descriptor_at(root.as_fd(), &format!("{POOL_ROOT}/POOL.desc"))
+}
+
+/// Reads one descriptor image at `path` beneath `dir`: `None` when it is absent, `PF_IO` when it cannot be opened
+/// beneath `dir` (a symlink, a mount crossing, an I/O error) or is larger than one image. `PoolLifecycle::open` reads
+/// `POOL.desc` with it beneath the pool-root fd it keeps.
+pub(crate) fn read_descriptor_at(
+    dir: std::os::fd::BorrowedFd<'_>,
+    path: &str,
+) -> Result<Option<Vec<u8>>, NvStxError> {
     // SEAM-04 INV-PF-10: the descriptor is resolved beneath the verified root, never through a symlink or another mount
     let fd = match openat2(
-        root,
-        path.as_str(),
+        dir,
+        path,
         OFlags::RDONLY | OFlags::CLOEXEC | OFlags::NOFOLLOW,
         Mode::empty(),
         ResolveFlags::BENEATH
