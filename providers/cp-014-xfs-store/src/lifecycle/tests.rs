@@ -437,6 +437,19 @@ fn ct_pf_52_each_identity_mismatch_is_refused_with_zero_writes() {
     bed.mountinfo(&[(MNT_ID, "/elsewhere")]);
     bed.denied(bed.fake(), &good, M::MountMismatch);
     bed.mountinfo(&[(MNT_ID, &bed.mnt.to_string_lossy())]);
+    // the entry names mount_ref but another device than the fd's st_dev (udev is looked up by that device)
+    let (ma, mi) = bed.dev;
+    std::fs::write(
+        &bed.host.mountinfo,
+        format!(
+            "{MNT_ID} 1 {ma}:{} / {} rw,relatime shared:1 - xfs /dev/fake rw\n",
+            mi.wrapping_add(1),
+            bed.mnt.to_string_lossy()
+        ),
+    )
+    .unwrap();
+    bed.denied(bed.fake(), &good, M::MountMismatch);
+    bed.mountinfo(&[(MNT_ID, &bed.mnt.to_string_lossy())]);
     // the pool root is on another mount than mount_ref (a missing mount leaves nv-stx on the parent)
     bed.denied(
         Fake {
@@ -539,6 +552,37 @@ fn ct_pf_52_symlinks_and_a_lock_that_is_not_a_file_are_refused() {
     let e = bed.open_with(bed.fake(), &bed.reg()).err().unwrap();
     assert_eq!(e.code().name(), Some("PF_IO"));
     assert_eq!(bed.snapshot(), before);
+    // POOL.desc a FIFO with no writer, or a directory: PF_IO at once (never a blocked read), and no LOCK. The open runs
+    // on a thread with a bound, so a regression fails here instead of hanging the suite.
+    for kind in ["fifo", "dir"] {
+        let bed = Bed::new(&format!("desc-{kind}"));
+        let desc = bed.pool().join("POOL.desc");
+        std::fs::remove_file(&desc).unwrap();
+        match kind {
+            "fifo" => rustix::fs::mknodat(
+                rustix::fs::CWD,
+                &desc,
+                FileType::Fifo,
+                Mode::RUSR | Mode::WUSR,
+                0,
+            )
+            .unwrap(),
+            _ => std::fs::create_dir(&desc).unwrap(),
+        }
+        let before = bed.snapshot();
+        let (tx, rx) = std::sync::mpsc::channel();
+        let (fake, reg) = (bed.fake(), bed.reg());
+        let lc = bed.lifecycle(fake);
+        let mnt = bed.mnt.clone();
+        std::thread::spawn(move || {
+            let _ = tx.send(block_on(lc.open(&mnt, &reg)).err().map(|e| e.code().name()));
+        });
+        let got = rx
+            .recv_timeout(std::time::Duration::from_secs(10))
+            .unwrap_or_else(|_| panic!("POOL.desc {kind}: open blocked"));
+        assert_eq!(got, Some(Some("PF_IO")), "{kind}");
+        assert_eq!(bed.snapshot(), before, "{kind}");
+    }
     // --mount itself a symlink to the real mount: refused (O_NOFOLLOW|O_DIRECTORY)
     let bed = Bed::new("sym-mount");
     let link = bed.dir.join("link");

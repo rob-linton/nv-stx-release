@@ -135,7 +135,8 @@ pub(crate) fn read_descriptor_at(
     let fd = match openat2(
         dir,
         path,
-        OFlags::RDONLY | OFlags::CLOEXEC | OFlags::NOFOLLOW,
+        // NONBLOCK|NOCTTY: a FIFO or a device planted as the descriptor never blocks or becomes a controlling tty
+        OFlags::RDONLY | OFlags::CLOEXEC | OFlags::NOFOLLOW | OFlags::NOCTTY | OFlags::NONBLOCK,
         Mode::empty(),
         ResolveFlags::BENEATH
             | ResolveFlags::NO_XDEV
@@ -146,6 +147,13 @@ pub(crate) fn read_descriptor_at(
         Err(rustix::io::Errno::NOENT) => return Ok(None),
         Err(_) => return Err(io_err(ProbeError::DescriptorUnreadable)),
     };
+    // SEAM-04 INV-PF-10: the descriptor is a regular file; anything else is unreadable, never read
+    match fstat(&fd) {
+        Ok(st)
+            if rustix::fs::FileType::from_raw_mode(st.st_mode)
+                == rustix::fs::FileType::RegularFile => {}
+        _ => return Err(io_err(ProbeError::DescriptorUnreadable)),
+    }
     let mut buf = Vec::with_capacity(DESC_LEN);
     std::fs::File::from(fd)
         .take(u64::try_from(DESC_LEN.saturating_add(1)).unwrap_or(u64::MAX))
