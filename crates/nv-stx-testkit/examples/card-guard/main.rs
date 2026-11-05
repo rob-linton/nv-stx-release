@@ -536,7 +536,7 @@ fn run(def: &RunDefinition, env: &Env, hb: Box<dyn BufRead + Send>) -> GuardResu
             0.0,
         );
     };
-    // SEAM-19 INV-DEP-68 (operator decision, 5 November 2026 (D40)): on a card the critical rule is a required source;
+    // SEAM-19 INV-DEP-68: on a card the critical rule (operator decision, 5 November 2026 (D40)) is a required source;
     // it is resolved before any sampler or the workload starts, so a refusal leaves nothing to clean up.
     let thermal_plan = if def.guard_profile == GuardProfile::Card {
         match thermal_start(def, env, &mut result.thermal) {
@@ -903,7 +903,7 @@ fn run(def: &RunDefinition, env: &Env, hb: Box<dyn BufRead + Send>) -> GuardResu
             nvme: smart_now,
             ..Default::default()
         };
-        // SEAM-19 INV-DEP-68 (D40): every watched sensor, every tick (1 s, within the 2 s cadence); the critical rule
+        // SEAM-19 INV-DEP-68: D40, every watched sensor, every tick (1 s, within the 2 s cadence); the critical rule
         // runs before every other check and in every on_throttle mode. A watched sensor unread for more than 2 s aborts.
         if let (Some(plan), Some(rec)) = (thermal_plan.as_ref(), result.thermal.as_mut()) {
             let rd = sys::thermal_readings(r);
