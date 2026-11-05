@@ -2055,12 +2055,24 @@ or substitute TiKV quorum; never merged into customer metadata; an undurable ins
 
 ```text
 /var/lib/nv-stx/agent/journal/
-  snapshot-<seq:016x>.nvj      compacted state up to and including seq (at most two kept)
-  log-<seq:016x>.nvj           append segments starting at seq; rolled at 1 MiB, only between batches
+  snapshot-<seq:016x>.nvj      compacted state up to and including seq S: a JournalHeader at seq S, the kept frames
+                               and the 0x8002 tombstone runs (0.44); one after a completed compaction, at most two
+                               at any crash point (the older one is deleted by step 8 or at the next open)
+  log-<seq:016x>.nvj           append segments starting at seq; rolled at 1 MiB, only between batches; (0.44) after a
+                               compaction the lowest live one is the marker segment log-<S+1> (JournalHeader at S+1,
+                               0x8002 marker at S+2)
+  .tmp-marker-<S+1>            (0.44) the marker segment's temporary file, outside the log- name pattern; linked in
+                               as log-<S+1> by compaction step 6, deleted at open
 /var/lib/nv-stx/agent/audit/
-  audit-<seq:016x>.nvj         same framing, record type 0x0100 only: audit records moved out of log- segments by
-                               compaction, and audit events not tied to a state mutation (payload SEAM-18 §3.5)
+  audit-<seq:016x>.nvj         (0.44) written only by the compaction that wrote snapshot-S, named by that S: the
+                               exact log- bytes (flags included) of every 0x0100 frame in (S_prev, S], strictly
+                               increasing seq, no JournalHeader, read under the newest snapshot's header format;
+                               never deleted by compaction (payload SEAM-18 §3.5)
 ```
+
+As built in 0.44, an audit event not tied to a state mutation reaches `audit-` only through compaction (the interim
+below); nothing writes `audit-` directly. `*.nvj.tmp` files in either directory are the temporary files of a new
+segment, snapshot or `audit-` file and are deleted at open.
 
 **Interim (0.41; t3c's compaction closes it)** [PROPOSED] (nv-stx rulings Q6 (a), Q10-Q16, 5 November 2026). Until
 compaction and the `audit-` scan exist, an audit event not tied to a state mutation (SEAM-18 §3.7, J1) is its own
@@ -2071,7 +2083,9 @@ treatment of an A2 read-begin record; the `tel.audit.reserve_tier_changed` event
 takes the tier-change door below instead). The writer takes only a codec-checked SEAM-18 event whose stream is J1 and
 whose `stream.scope` is `Node(<this node's NodeId>)`, and stores its exact bytes; any other event, and every event while
 the node has no `NodeId` (SEAM-18 defines no pre-claim J1 scope), is refused before the first `write()`
-(`MGT_LOCAL_PERSIST_FAILED`, nothing written). Compaction moves such a frame to `audit-` keeping its seq. Code:
+(`MGT_LOCAL_PERSIST_FAILED`, nothing written). (0.44) Compaction moves such a frame to `audit-` keeping its seq, its
+exact bytes and its flags (both batch flags and bit1), like every `0x0100` frame (**Compaction (0.44)** below); the
+event itself is still written to `log-` first, so this write path stands. Code:
 `services/nv-stx-agent/src/journal/store.rs` (`Store::append_audit_event`, the batch class `AuditOnly`).
 
 **The tier-change door (0.42)** [PROPOSED] (nv-stx rulings (b), T1, T2 and Q-C1..Q-C4 (a), 5 November 2026). The
@@ -2096,14 +2110,15 @@ a `0x0100` that decodes as that kind in any other batch (ordinary, `LocalOnly` o
 `write()` (`MGT_LOCAL_PERSIST_FAILED`). Code: `Store::append_audit_event`, `Store::pending_crossing`, the batch class
 `TierChange`.
 
-Record frame (little-endian; every segment starts with a `JournalHeader` record):
+Record frame (little-endian; every `log-` segment and every snapshot starts with a `JournalHeader` record; (0.44)
+`audit-` files carry none):
 
 | Offset | Size | Field | Notes |
 |---|---|---|---|
 | 0 | 4 | `magic` | `0x314A564E` ("NVJ1" in byte order) |
 | 4 | 2 | `header_len` | 32 |
-| 6 | 2 | `flags` | bit0 snapshot record; bit1 audit; bit2 compaction tombstone; bit3 `batch_start`; bit4 `batch_end`; others 0 |
-| 8 | 8 | `seq` | strictly increasing by 1 across all segments |
+| 6 | 2 | `flags` | bit0 snapshot record; bit1 audit; bit2 compaction tombstone ((0.44) only on a `0x8002` frame inside a snapshot, always with bit0); bit3 `batch_start`; bit4 `batch_end`; others 0 |
+| 8 | 8 | `seq` | strictly increasing by 1 across all segments; (0.44) across the live run of `log-` segments: a snapshot's `JournalHeader` carries S outside the record order, its tombstone runs carry their `last_seq`, `audit-` frames keep their `log-` seqs, and covered segments left below the marker segment may leave gaps between them (**Compaction (0.44)**) |
 | 16 | 2 | `record_type` | bit 15 = critical: an unknown critical type makes the journal read-only for this version |
 | 18 | 2 | `payload_version` | per record type |
 | 20 | 4 | `payload_len` | ≤ 65 536 |
@@ -2122,8 +2137,8 @@ the SEAM-18 §3.8 batch digests cover the exact stored event bytes and a re-enco
 
 Batches [PROPOSED]: the records of one mutation (its state records, its `OperationRecord`, its `IdempotencyRecord`
 and its `AuditRecord`) form one batch: the first frame sets `batch_start`, the last sets `batch_end`, a one-frame
-batch sets both, and frames written outside a mutation (`JournalHeader`, snapshot records, compaction tombstones)
-set neither; (0.41) an audit event not tied to a state mutation is the exception, a one-frame batch that sets both
+batch sets both, and frames written outside a mutation (`JournalHeader`, snapshot records, compaction tombstones and
+(0.44) the `log-` marker) set neither; (0.41) an audit event not tied to a state mutation is the exception, a one-frame batch that sets both
 (the interim above). A mutation is one batch; it is acknowledged only after `fdatasync`; a batch without `batch_end` at
 replay is discarded as a whole (SEAM-17 §3.13.1). Group commit may cover batches arriving within 5 ms with one
 `fdatasync` (SEAM-17 §3.13.1). Example: console registration is two batches. `POST /v1/system/console-bindings`
@@ -2138,7 +2153,8 @@ Record types (append-only registry; a seam needing a new type requests it throug
 
 | Type | Name and content | Payload owner | Critical | Name or source elsewhere |
 |---|---|---|---|---|
-| `0x8001` | `JournalHeader` (format version, node_id, created seq; first record of every segment, snapshots included) | DEP | yes | |
+| `0x8001` | `JournalHeader` (format version, node_id, created seq; first record of every segment, snapshots included; (0.44) first frame of every `log-` segment and every snapshot, a snapshot's header seq being S, outside the record order; `audit-` files carry no header and are read under the newest snapshot's header format) | DEP | yes | |
+| `0x8002` | `CompactionTombstone` (0.44; payload v1 `{1: family, 2: first_seq, 3: last_seq, 4: dropped}`, **Compaction (0.44)**). Legal only as a snapshot tombstone run (flags bit0\|bit2, seq = its `last_seq`) and as the `log-` marker, frame 1 of the marker segment (flags 0, seq S+2); anywhere else the journal is `ReadOnly`. Written only by compaction, never through an append; hidden from `frames()` | DEP | yes | |
 | `0x8010` | `NodeIdentityRef` (key id, public fingerprint; private key stays in `identity/`) | ID | yes | SEAM-17 `NodeIdentity` |
 | `0x8011` | `TrustPolicy` (§3.15) | DEP | yes | SEAM-17 `TrustAnchor` |
 | `0x8012` | `RecoveryPolicy` (recovery public keys, policy generation, allowed operations) | MGT / AUZ | yes | SEAM-17 §3.19, SEAM-14 §3.19 (formerly listed here as `RecoveryIdentityRef`; code unchanged) |
@@ -2170,17 +2186,242 @@ Record types (append-only registry; a seam needing a new type requests it throug
 | `0x80A3` | `EnforcementProposalState` | NVP | yes | SEAM-26 §3.6 |
 | `0x00A4` | `PlatformBaselineDeclaration` | NVP | no | SEAM-26 §3.6 |
 | `0x00A5` | `MatrixBinding` | NVP | no | SEAM-26 §3.6 |
-| `0x0100` | `AuditRecord` (exact `nvstx.audit.v1` protobuf bytes, SEAM-18 §3.5; inside a mutation's batch in `log-` segments, moved to `audit-` segments by compaction; (0.41, interim) an event not tied to a state mutation is a one-frame batch of its own in `log-`; (0.42) a `tel.audit.reserve_tier_changed` event only as the tier-change door's one-frame batch. Every frame of this type carries bit1, and no frame of another type does) | TEL | no | SEAM-17 `AuditRecord` |
+| `0x0100` | `AuditRecord` (exact `nvstx.audit.v1` protobuf bytes, SEAM-18 §3.5; inside a mutation's batch in `log-` segments, moved to `audit-` segments by compaction ((0.44) as built: byte-exact with its flags, keeping its seq, never dropped and never folded, **Compaction (0.44)**); (0.41, interim) an event not tied to a state mutation is a one-frame batch of its own in `log-`; (0.42) a `tel.audit.reserve_tier_changed` event only as the tier-change door's one-frame batch. Every frame of this type carries bit1, and no frame of another type does) | TEL | no | SEAM-17 `AuditRecord` |
 
 | Rule | Tag |
 |---|---|
 | Append: write the batch's frames, `fdatasync` once, then acknowledge; a new segment is created as a temp file, `fsync`ed, renamed, then the directory is `fsync`ed; a batch never spans two segments | [PROPOSED]; never acknowledge undurable mutations [ARCH] (ADMIN §1.1 L36) |
 | A mutation is one batch (`batch_start` ... `batch_end`) holding its state records, its `OperationRecord`, its `IdempotencyRecord` and its `AuditRecord`; it is acknowledged only after `fdatasync`; a batch without `batch_end` at replay is discarded as a whole (SEAM-17 §3.13.1); if the batch is refused before its first `write()` (journal `ReadOnly`, state budget refused, journal not openable), the mutation is rejected with `MGT_LOCAL_PERSIST_FAILED` (SEAM-17 §3.8, the one management-host persistence code) and nothing is acknowledged; (0.28) if the `write()` or `fdatasync()` itself fails, the batch may or may not be durable, so nothing is acknowledged and the caller gets SEAM-20 `ERR_OUTCOME_UNKNOWN` with a `ReconcileRef::Operation`. The journal then turns `ReadOnly` (`AfterIoError`), and the restart replay decides the outcome (SEAM-20 INV-ERR-13; nv-stx ruling, 4 November 2026). A failed segment roll (the new segment's temp file, `fsync`, rename or directory `fsync`) also reports the batch as unknown although none of its bytes were written: conservative, never a false "not applied" | [ARCH] audit before acknowledgment (MVP §3 L206; ADMIN §3 L100); batch mechanism [PROPOSED] |
-| Recovery: scan segments in order; a torn final frame (short read or CRC mismatch at the tail) is truncated together with the rest of its unfinished batch; a CRC mismatch before the tail, a missing seq, or a `batch_start` followed by another `batch_start` before `batch_end` makes the journal `ReadOnly` (mutations refused, diagnostics available); (0.41) bit1 is set on exactly the `0x0100` frames, so a CRC-valid frame whose bit1 disagrees with its type (a `0x0100` without it, any other type with it) makes the journal `ReadOnly` wherever it is, inside an unfinished batch at the tail included: it was written that way, so it is never truncated as a torn write, while the same bytes with consistent flags in a torn tail are still truncated (nv-stx rulings Q4, Q13) | [ARCH] read-only diagnosis preserved (ADMIN §1.1 L36); mechanism [PROPOSED] |
-| Compaction writes a snapshot of live state, moves audit records from covered `log-` segments into `audit-` segments, then deletes covered segments; security records (trust, claims, bindings, identity and revocation floors, mode transitions, revocations, recovery policy, NVP controller tasks) and their history floors are never dropped; an unexported audit record is never dropped | [ARCH] compaction cannot discard required security records (MVP §3 L206) |
-| Budgets inside 16 MiB: identity/config 1 MiB, journal 4 MiB, audit 6 MiB, logs 4 MiB, reserve 1 MiB. The audit share follows the SEAM-18 §3.9 tiers: at `mutation-floor` audited mutations fail with `TEL_AUDIT_RESERVE_FULL` (SEAM-18 OD-TEL-17: one code for a full audit reserve) while reads and recovery stay available; at `recovery-floor` only recovery, break-glass and reserve-relief batches are admitted. A full state budget outside the audit share rejects mutations with `MGT_LOCAL_PERSIST_FAILED` (SEAM-17 §3.8), reads and recovery staying available. (0.41) A recovery-class batch (teardown, recovery identity, break-glass) carries at least one `0x0100` record and at least one state record; a batch lacking either is refused before its first `write()` with `MGT_LOCAL_PERSIST_FAILED` and nothing is written, at every tier. A recovery batch passes the floors only with its own audit record and state, and the only audit-only writes admitted at a floor are the interim one-frame audit batch, refused at `recovery-floor` (nv-stx ruling on t3b, 5 November 2026), plus (0.42) the tier-change door's `TierChange` batch, admitted at every tier (an ordinary batch of `0x0100` records alone is refused at both floors like every ordinary batch). (0.42, reworded in 0.43) The reserve (MED-4, nv-stx ruling on #680; Q-C1; nv-stx's #691 MED-1): a `LocalOnly` or `TierChange` batch that takes reserve bytes (the reserve held after it exceeds the reserve held before it; a segment roll's `JournalHeader` charged into a full journal share counts) is refused before the first `write()` if the reserve's own SEAM-18 §3.9 tier after it would be `mutation-floor` or worse, or if it would overrun the reserve (`LocalOnly` with `MGT_LOCAL_PERSIST_FAILED`, or `TEL_AUDIT_RESERVE_FULL` when its audit part does not fit; `TierChange` with `TEL_AUDIT_RESERVE_FULL`); one that takes no reserve bytes passes the cap whatever the reserve's tier. So at least 10 % of the reserve is always left for recovery-class batches, which keep the whole reserve. (0.43) A `LocalOnly` batch carries at least one state record; a batch of `0x0100` records alone is refused before the first `write()` with `MGT_LOCAL_PERSIST_FAILED` and nothing is written, at every tier (nv-stx ruling on t3c-1, 5 November 2026: audit-only bytes follow the audit class's own tier rules) | [ARCH] 16 MiB, reserves (MVP §3 L197; MVP §16 L1195); split and tiers [PROPOSED] (SEAM-18 §3.9); the 0.41 recovery-batch shape [PROPOSED]; the 0.42 door and reserve cap [PROPOSED]; the 0.43 cap wording and `LocalOnly` shape [PROPOSED] |
+| Recovery: scan segments in order; a torn final frame (short read or CRC mismatch at the tail) is truncated together with the rest of its unfinished batch; a CRC mismatch before the tail, a missing seq, or a `batch_start` followed by another `batch_start` before `batch_end` makes the journal `ReadOnly` (mutations refused, diagnostics available); (0.41) bit1 is set on exactly the `0x0100` frames, so a CRC-valid frame whose bit1 disagrees with its type (a `0x0100` without it, any other type with it) makes the journal `ReadOnly` wherever it is, inside an unfinished batch at the tail included: it was written that way, so it is never truncated as a torn write, while the same bytes with consistent flags in a torn tail are still truncated (nv-stx rulings Q4, Q13); (0.44) with a snapshot, an `audit-` file or a `0x8002` present, the open classifies first and acts second under the open rules of **Compaction (0.44)** (rules 0-5): the live run and each leftover segment below the marker are scanned separately, damage in frame 0 or 1 of a marker segment is corruption, never a torn tail, and an unreadable or corrupt `audit-` file makes the journal `ReadOnly` | [ARCH] read-only diagnosis preserved (ADMIN §1.1 L36); mechanism [PROPOSED] |
+| Compaction writes a snapshot of live state, moves audit records from covered `log-` segments into `audit-` segments, then deletes covered segments; security records (trust, claims, bindings, identity and revocation floors, mode transitions, revocations, recovery policy, NVP controller tasks) and their history floors are never dropped; an unexported audit record is never dropped. (0.44) How this is read and done: **Compaction (0.44)** below (the fold reading of nv-stx's ruling of 5 November 2026 on Q-E1 (b), accepted by the operator; `FOLD_ELIGIBLE`; the owner contract and the store-side post-condition; the crash-safe order; the open rules) | [ARCH] compaction cannot discard required security records (MVP §3 L206); the 0.44 reading and protocol [PROPOSED] |
+| Budgets inside 16 MiB: identity/config 1 MiB, journal 4 MiB, audit 6 MiB, logs 4 MiB, reserve 1 MiB. The audit share follows the SEAM-18 §3.9 tiers: at `mutation-floor` audited mutations fail with `TEL_AUDIT_RESERVE_FULL` (SEAM-18 OD-TEL-17: one code for a full audit reserve) while reads and recovery stay available; at `recovery-floor` only recovery, break-glass and reserve-relief batches are admitted. A full state budget outside the audit share rejects mutations with `MGT_LOCAL_PERSIST_FAILED` (SEAM-17 §3.8), reads and recovery staying available. (0.41) A recovery-class batch (teardown, recovery identity, break-glass) carries at least one `0x0100` record and at least one state record; a batch lacking either is refused before its first `write()` with `MGT_LOCAL_PERSIST_FAILED` and nothing is written, at every tier. A recovery batch passes the floors only with its own audit record and state, and the only audit-only writes admitted at a floor are the interim one-frame audit batch, refused at `recovery-floor` (nv-stx ruling on t3b, 5 November 2026), plus (0.42) the tier-change door's `TierChange` batch, admitted at every tier (an ordinary batch of `0x0100` records alone is refused at both floors like every ordinary batch). (0.42, reworded in 0.43) The reserve (MED-4, nv-stx ruling on #680; Q-C1; nv-stx's #691 MED-1): a `LocalOnly` or `TierChange` batch that takes reserve bytes (the reserve held after it exceeds the reserve held before it; a segment roll's `JournalHeader` charged into a full journal share counts) is refused before the first `write()` if the reserve's own SEAM-18 §3.9 tier after it would be `mutation-floor` or worse, or if it would overrun the reserve (`LocalOnly` with `MGT_LOCAL_PERSIST_FAILED`, or `TEL_AUDIT_RESERVE_FULL` when its audit part does not fit; `TierChange` with `TEL_AUDIT_RESERVE_FULL`); one that takes no reserve bytes passes the cap whatever the reserve's tier. So at least 10 % of the reserve is always left for recovery-class batches, which keep the whole reserve. (0.43) A `LocalOnly` batch carries at least one state record; a batch of `0x0100` records alone is refused before the first `write()` with `MGT_LOCAL_PERSIST_FAILED` and nothing is written, at every tier (nv-stx ruling on t3c-1, 5 November 2026: audit-only bytes follow the audit class's own tier rules). (0.44) Compaction is the reserve-relief action of `recovery-floor` (SEAM-18 §3.9; it drops no audit record, so it needs no retention approval): it is not a batch, has no batch class and passes every tier; its transient (the new snapshot and the `audit-` copy) is charged to the total of the journal share, the audit share and the reserve, it may use the reserve for that, and one that does not fit is refused with nothing written (**Compaction (0.44)**) | [ARCH] 16 MiB, reserves (MVP §3 L197; MVP §16 L1195); split and tiers [PROPOSED] (SEAM-18 §3.9); the 0.41 recovery-batch shape [PROPOSED]; the 0.42 door and reserve cap [PROPOSED]; the 0.43 cap wording and `LocalOnly` shape [PROPOSED]; the 0.44 reserve-relief rule [PROPOSED] |
 | Missing or corrupt host state never silently resets an enrolled node to unclaimed; recovery follows independently held policy and identity | [ARCH] (ADMIN §1.1 L36) |
 | The journal is never replayed or imported as tenant or cluster authority | [ARCH] (CPD §1 L45; MKT §16 L712) |
+
+**Compaction (0.44)** [PROPOSED] (WP-D0-04 task 3 slice t3c-2; nv-stx's ruling of 5 November 2026 on Q-E1 (b) with
+constraints 1-3, accepted by the operator the same day; nv-stx's rulings on the `log-` marker, the `0x8060` rehash
+bound and the open rules, and its reviews of the plan up to revision 8; SEAM-17 consent for the kind-4-only `0x8023`
+fold from nv-stx, SEAM-23 non-author consent from lane nv-stx7, sole-owner stand-in). The [ARCH] source is MVP §3
+L206, "State compaction cannot discard required security records", which the Compaction row above restates; this
+paragraph is how that row is read and done. Code: `services/nv-stx-agent/src/journal/store.rs` (`Store::compact`,
+`Store::compaction_due`, the open), `services/nv-stx-agent/src/journal/fold.rs` (`FOLD_ELIGIBLE`, `FoldOwner`), the
+owners in `identity_floors.rs` and `bootstrap_store.rs`, and `crates/nv-stx-journal` (the snapshot and `audit-`
+scans, the `0x8002` codec, `KNOWN_TYPES` with `0x8002`).
+
+**The reading of the [ARCH] row.** Keep the current security state and its rollback floors, plus every security
+event; older same-key copies may fold. A superseded frame folds only when all three hold:
+1. the snapshot keeps its key's last (highest-seq) frame, and every monotone field (generations, epochs, floors) is
+   carried at its maximum, in that frame or in `0x8013`: no fold lowers a floor;
+2. event-type security records never fold: every instance is kept;
+3. an unexported audit record is never dropped.
+
+**What may fold.** `FOLD_ELIGIBLE` is a closed allowlist of (record type, owner). Adding a type is a `FOLD_ELIGIBLE`
+change in a SEAM-19 version, under the router.
+
+| Type | Rule | Owner and key | A superseded frame is dropped when |
+|---|---|---|---|
+| `0x8013` `IdentityFloors` | folds to the last frame | `identity_floors` (SEAM-13 payload), one key | always: `check_step`'s ≤ rules are transitive, so the last frame dominates |
+| `0x8023` `EnrollmentClaim`, kind 4 only | folds to the last frame per key | `bootstrap_store` (the `nv-stx-auth` kind-4 codec), key (kind = 4, `claim_id`), never `claim_id` alone | always; a consumed claim folds to its consumed last frame (the owner's own end state), never to absence. Kinds 1-3, and any kind ≥ 5 a later version adds, have no key and are kept verbatim. A frame whose kind or `claim_id` does not decode is damage: compaction is refused, the frame is never folded or skipped |
+| `0x8060` `LocalAccountVerifier` | folds to the last frame per key | `bootstrap_store`, key `credential_id` | only when its generation is strictly lower than the kept frame's; a frame at an equal generation (a rehash) is kept, so every dropped frame is blocked from rollback by a higher generation |
+| `0x8050`, `0x8020`, `0x8012`, `0x80A2` | never fold (event-type security records: mode transitions, consumed claims, recovery policy, NVP controller tasks) | none; an owner claiming one is refused | never |
+| `0x0100` | never folds: moved to `audit-` byte-exact, never dropped (constraint 3) | none; an owner claiming it is refused | never |
+| `0x8001`, `0x8002` | store framing | none; an owner claiming one is refused | only covered `JournalHeader`s and covered markers, counted in the `0x8001` run |
+| every other type, `0x0061`, `0x8011`, `0x8021`, `0x8032`, `0x0040` and `0x0042` included | Keep: every frame verbatim, until its payload owner registers a rule in a later SEAM-19 version | none; an owner claiming one is refused | never |
+
+- **`0x0061` stays Keep.** SEAM-14 0.25 §3.19 (held) states a session fold rule, but dropping an ended session's entry
+  and revocation is not an "older same-key copy" under the accepted reading. Operator ruling q10 (5 November 2026): a
+  later card-journal compaction version may drop a `0x0061` node-session revocation only together with a session that
+  can never be accepted again (another boot, or past its expiry on the card's monotonic clock); that version cites q10
+  and SEAM-14's §3.19 rule.
+- **`0x8020` and `0x8021` stay Keep** (a condition of the SEAM-23 consent): SEAM-13 0.32 counts pending and expired
+  `0x8021` reservations toward the binding floor, and any later fold of `0x8021` folds only into the maximum and never
+  drops one.
+
+**The owner contract.** An owner (`FoldOwner`) is a pure value: it holds codecs, step functions and key material,
+locks nothing, and derives any MAC key inside the call. It has `record_types`, `key(frame)` (`None`: keep this frame
+verbatim; an error refuses the compaction), `may_drop(superseded, kept)` (an error refuses) and `check(full,
+folded)`: the owner's own fold over the frames of its own types succeeds (not damaged or latched) and equals its fold
+over the folded view, and every frame with no key is byte-present in the folded view. The store:
+1. refuses an owner of a type outside `FOLD_ELIGIBLE` and two owners of one type;
+2. keeps every frame of an eligible type that has no owner, so `compact(&[])` writes the verbatim snapshot;
+3. routes to each owner only the frames of the types it claims, groups them by (record type, key), keeps the
+   highest-seq frame of each group and asks `may_drop` for every other frame of the group;
+4. runs each owner's `check`;
+5. checks its own post-condition, independent of every owner, before any write: every frame of an unclaimed type is
+   in the snapshot under kept-frame equality, the highest-seq frame of every folded key is kept, the drop set holds
+   only frames of claimed types, and every `0x0100` frame is moved to `audit-`, never dropped.
+
+Any refusal writes nothing, keeps the store writable and emits `tracing::warn!` naming the type and the reason. The
+store never decodes a payload.
+
+**Kept frames (F4) and equality.**
+- Every kept frame keeps its record type, payload version, seq and payload bytes exactly as read from disk. Its flags
+  are rewritten to bit0 (batch flags stripped) and its CRCs recomputed.
+- No frame is synthesised or re-encoded from a decoded value. Apart from the `JournalHeader`s of the snapshot and the
+  marker segment, the `0x8002` frames are the only frames compaction writes, and frames are dropped only by an
+  allowlisted owner rule.
+- **Kept-frame equality:** (record type, payload version, seq, payload) equal, and the snapshot frame's flags exactly
+  bit0. Encoded bytes and CRCs are never compared for kept frames.
+- **`audit-` equality:** whole-frame byte equality, flags included, so a tier-change door frame keeps
+  `batch_start|batch_end` and the announced tier derives the same after a compaction.
+
+**`0x8002 CompactionTombstone`, payload version 1** (DEP; `schemas/records/dep/host-journal-dep.v1.cddl`; codec in
+`nv-stx-journal`, hand-encoded like the header). A deterministic CBOR uint-key map; an unknown key or payload version
+is refused:
+
+```cddl
+compaction-tombstone-v1 = {
+  1: uint .le 65535,   ; family: the record type of the dropped run (0x8001 for covered headers and markers)
+  2: uint,             ; first_seq
+  3: uint,             ; last_seq
+  4: uint,             ; dropped: the seqs in [first_seq, last_seq] held by no kept or audit- frame
+}
+```
+
+- **Snapshot tombstones:** flags bit0|bit2, no batch flags. One merged run per family whose `dropped` is > 0, plus the
+  `0x8001` run (which always counts at least one covered header), each extended by every later compaction, so their
+  number stays constant. A tombstone's seq is its key 3 (`last_seq`), a dropped seq that no kept frame carries; the
+  snapshot is written in seq order.
+- **Coverage, (0, S]:** every seq ≤ S is in a kept frame, an `audit-` frame or a run's range, and the number of seqs
+  found in no frame equals the sum of the runs' `dropped`, so one lost frame is always detected. As an explicit
+  exception, the `0x8001` run also counts the seqs of covered markers.
+- **The `log-` marker:** frame 1 of the marker segment `log-<S+1>`, after its `JournalHeader` at seq S+1 (`created_seq`
+  S+1); seq S+2, flags 0 (no bit0, no bit2, no batch flags). Same codec: `{1: 0x8002, 2: 1, 3: S, 4: the sum of the
+  snapshot tombstones' dropped}`. It is the only legal `0x8002` in `log-`. A pre-0.44 reader, whose known types lack
+  `0x8002`, meets an unknown critical type and opens `ReadOnly`: the marker exists for that.
+- **Flags:** bit2 on any other type, a snapshot `0x8002` without bit2, bit2 in `log-` or `audit-`, bit2 without bit0,
+  or a `0x8002` in `log-` other than a marker segment's frame 1 makes the journal `ReadOnly`.
+- **Never served:** tombstones and markers are hidden from `frames()`, from the announced-tier derivation and from
+  `pending_crossing`; `tombstones()` is a diagnostic view.
+
+**Definitions.**
+- **S:** the snapshot's header seq, the last committed seq the compaction covers. **S_prev:** the newest snapshot's S
+  before this compaction (0 if none). **S_new:** the newest snapshot present. **S_m:** the S named by the lowest marker
+  segment, if any.
+- **Orphan threshold T** = max(S_new, the S named by the highest marker segment); never taken from the snapshots alone.
+- **Marker segment:** a `log-<X>` whose frame 0 is the `JournalHeader` at seq X and whose frame 1 is a `0x8002` with
+  flags 0 at seq X+1, naming S = X−1. Frames 0 and 1 are written as one temporary file and linked in, so no crash tears
+  them apart; frames 2 and later are ordinary appends.
+- **Covered segment:** a `log-` whose frames all lie at or below S_new. **Live segment:** one whose first seq is above
+  S_new. A segment with frames on both sides **straddles**. **Below the marker:** a `log-` with a lower name than the
+  marker segment.
+- **Two runs, scanned separately.** The **live run** (the marker segment upward, or every `log-` with no marker) is
+  scanned as one 0.43 chain: contiguous +1 seqs across segments, the torn-tail allowance on the globally last segment
+  only. The **leftover set** (the `log-` segments below the marker segment) is scanned one segment at a time:
+  internally contiguous, no torn tail. Gaps between leftovers, and between the highest leftover and the marker, are
+  normal and never a seq gap.
+
+**The order (live path).** Under the journal lock (`&mut` store), never inside an append:
+
+| Step | Action | A failure here |
+|---|---|---|
+| 0 | Close in memory: no current segment, `next_seq` unchanged, no file created. S = the last committed seq, so the compaction covers through the segment just closed | |
+| 1 | Fold in memory over the base (the current snapshot, if any, and the live chain); run the owner checks and the store-side post-condition | nothing written, store writable |
+| 2 | First the in-session orphan pass: every `audit-X` with X > S_prev is left by an earlier failed attempt in this session; each needs the one-way proof (each of its `0x0100` frames byte-equal to a frame in live `log-`) and is then unlinked, `audit/` `fsync`ed. Then write a fresh `audit-S` (temporary file opened `create_new`, `fdatasync`, rename, `fsync` `audit/`) | an unproven orphan or a failed unlink: `ReadOnly(AfterIoError)`, nothing else written. `ENOSPC` or `EIO` while writing `audit-S`: only this compaction fails, appends continue |
+| 3 | Read `audit-S` back: the covered `0x0100` frames in (S_prev, S] equal `audit-S`'s, byte for byte, both ways. Nothing is unlinked here | `audit-S` stays as an orphan (removed after proof by the next compaction's step 2 or the next open), store writable |
+| 4 | Write `snapshot-S`: temporary file, `fdatasync`, rename, `fsync` `journal/` | before the rename: store writable. From the rename on, every failure is `ReadOnly(AfterIoError)` until reopen |
+| 5 | Read `snapshot-S` back: CRCs, the snapshot scan, kept-frame equality with the fold, tombstone coverage with the sum of `dropped` | `ReadOnly(AfterIoError)` |
+| 6 | The marker: write `.tmp-marker-<S+1>` (header at S+1, marker at S+2), `fdatasync`; `hard_link` it to `log-<S+1>` (no-replace: `EEXIST` is refused, and step 0 makes it unreachable); unlink the temporary file; `fsync` `journal/`. `next_seq` = S+3 and the marker segment is the current segment | `ReadOnly(AfterIoError)` |
+| 7 | Unlink the covered `log-` segments (every `log-` whose frames all lie at or below S, an older marker segment included), newest first; `fsync` `journal/` | `ReadOnly(AfterIoError)`; the open finishes the unlinks (rule 1b) |
+| 8 | Unlink the older snapshots, never an `audit-` file; `fsync` `journal/` | `ReadOnly(AfterIoError)`; the open finishes (rules 1, 1b) |
+
+Every step boundary has a failpoint (CT-DEP-10). Compaction never unlinks an `audit-X` with X ≤ S_prev: the only
+`audit-` files anything unlinks are a proven orphan above the newest snapshot (step 2's pass or the open's orphan
+pass) and `audit-S_new` in a rule-3 roll-back after the two-way check. `audit-` files therefore accumulate, one per
+compaction, until an R0/R1 trim exists (SEAM-18 §3.8; owed to CP-006 export and a node-stream retention period).
+
+**The open (0.44 reader): classify first, then act.**
+
+Phase A, classification, read-only under the journal lock:
+- Take an inventory of snapshots, `audit-` files, `log-` segments, `*.nvj.tmp` and `.tmp-marker-*`.
+- Scan the live run and each leftover segment separately (the two runs above), and compute, without applying it, the
+  torn-tail truncation of the globally last segment. Never run one whole-chain 0.43 scan over every `log-`.
+- **Damage scope.** Corruption applies to frames 0 and 1 of a marker segment only: a `log-<X>` whose frame 1 decodes
+  as `0x8002`, or `log-<S_new+1>` when no `log-` lies below it. Every other segment keeps the 0.43 rules: a torn tail
+  of the last segment, a torn frame 1 after a roll included, is truncated, and damage anywhere else is corruption. If
+  `log-<S_new+1>` is the last segment with a torn frame 1 while the full chain 1..S_new lies below it, the chain is
+  whole (a 0.43 roll after a downgrade, or a marker damaged before any unlink): it is truncated and rule 3 rolls back
+  losslessly.
+- Pick exactly one rule. The preconditions are mutually exclusive, so their order carries no meaning.
+
+| Rule | Precondition | Action (Phase B) |
+|---|---|---|
+| 0 | No snapshot, no `0x8002` anywhere in `log-`, and at least one `log-` (or a directory empty apart from temporary files) | The 0.43 open, then the cleanup |
+| 1 | A marker segment names S_new, no `log-` lies below it, its keys check against `snapshot-S_new` (key 2 = 1, key 3 = S_new, key 4 = the sum of its tombstones' `dropped`), and it is the only marker segment | Delete the snapshots older than S_new, `fsync`. Normal open |
+| 1b | A marker segment names S_new, some `log-` lie below it, and no marker segment lies above it. Each segment below lies entirely at or below S_new (a straddle is rule 5) and passes the one-way check keyed by seq: a frame at a seq the snapshot keeps equals that kept frame (kept-frame equality; a mismatch is rule 5); a frame at any other seq lies inside a tombstone run of its own family (an eligible type, a covered header, or an older segment's frame-1 marker naming an older snapshot ≤ S_new), or is a `0x0100` frame byte-equal in the `audit-` file whose range holds its seq | Finish the unlinks newest first, then delete the snapshots older than S_new, with `fsync`s. Normal open |
+| 2 | No marker segment exists (a first compaction), the chain is complete 1..S_new, and no committed frame has a seq above S_new | Roll forward after the owner-free re-verify: kept-frame equality, tombstone coverage with the sum of `dropped`, the two-way `audit-S_new` check, and the highest-seq base frame of each folded type kept. Then steps 6-8. A mismatch is rule 5 |
+| 3 | No marker segment exists, the chain is complete 1..S_new, and a committed frame has a seq above S_new in any segment (inside the last covered segment, or in a rolled `log-<S_new+1>`, a header-only one included): only a pre-0.44 agent appending after a downgrade produces this | Roll back: the two-way `audit-S_new` check against the whole chain, then delete `snapshot-S_new`, then `audit-S_new`, with `fsync`s, and open the whole chain. A mismatch is rule 5, nothing deleted |
+| 4 | All of: (i) no marker names S_new (implied by (ii), kept as documentation); (ii) exactly one marker segment exists, it names a present snapshot S_m < S_new, and no `log-` lies below it; (iii) the chain (S_m, S_new] is complete, checked from the marker's header at S_m+1; (iv) the base check against snapshot-S_m plus the chain (S_m, S_new]: kept frames ≤ S_m equal S_m's, kept frames in (S_m, S_new] equal the chain's, seqs present in S_m but absent from S_new lie in S_new's runs, the growth of the sum of `dropped` equals the frames dropped from that base (covered headers and markers counted), and the two-way `audit-S_new` check over (S_m, S_new] holds | Delete the snapshots older than S_m. With no committed frame above S_new, roll forward (steps 6-8; step 7 also unlinks the old marker segment); otherwise roll back as in rule 3, leaving a rule-1 state. No crash reaches the roll-back branch, which is tested as a forged state |
+| 5 | Anything else | `ReadOnly`. Nothing is written or deleted, temporary files and orphans included |
+
+Rule 5 includes a marker naming a missing snapshot; a key mismatch; a seq gap inside the live run or inside one
+leftover segment; a straddle below a marker (the straddle check applies only when a marker exists, never in rules 2
+and 3); a `0x8002` anywhere other than a marker segment's frame 1; damage in frame 0 or 1 of a marker segment; a
+snapshot with no `log-` at all; no `log-` at all while any `audit-` or snapshot file exists; and a chain that is
+incomplete below S_new with no marker.
+
+Phase B, rules 0-4 only, each step crash-safe (temporary file, rename, `fsync`; the directory `fsync`ed after each
+rename and unlink), under the journal lock before any writer, with failpoints:
+1. apply Phase A's torn-tail truncation of the last segment (a segment torn inside its header is removed, as before);
+2. delete `*.nvj.tmp` in `journal/` and `audit/`, and `.tmp-marker-*` in `journal/`, then `fsync` each directory
+   touched; step 6 then never meets a stale marker file, and still opens its own with `create_new`;
+3. run the rule's action;
+4. the orphan pass: an `audit-X` with X > T is unlinked only after the one-way proof that each of its `0x0100` frames is
+   byte-equal to a frame in live `log-`; a mismatch is `ReadOnly`, and the file is kept.
+
+After the open, `frames()` is the snapshot's kept frames followed by the live `log-` frames (readers merge by seq and
+never assume contiguous seqs), `audit_frames()` streams the moved `0x0100` frames from disk, and the announced tier is
+derived over the `audit-` frames up to S and then over `frames()`.
+
+**The 0.43-reader guarantee.** A 0.43 agent reads every crash state of a 0.44 compaction as either complete from
+seq 1 (the full old chain) or `ReadOnly` (a seq gap below the marker segment, or the marker's unknown critical type),
+never as a silent reset (the [ARCH] row above: missing or corrupt host state never silently resets an enrolled node to
+unclaimed). Every crash state keeps at least one `log-` file, because a 0.43 open that finds none creates a fresh,
+empty journal. Residual: a 0.43 reader would truncate a corrupted final marker as a torn tail; that needs media
+corruption plus a downgrade, and OD-DEP-03 rules out automatic reverts.
+
+**Trigger, relief and failure.**
+- **Trigger.** `compaction_due()` and `compact(owners)` are store calls, never made inside an append (SEAM-20
+  INV-ERR-13). No product caller compacts yet: the caller is owed to the journal wiring (WP-D0-05 S4c-2d), and until
+  then the bounds below are a store property, not product behaviour.
+- **Reserve relief.** Compaction is the reserve-relief action of the budgets row: no batch class, every tier. It is
+  refused only when the journal is `ReadOnly`, when the transient does not fit (`Budget`, nothing written), or by a
+  fold refusal. It writes nothing when nothing folds and the lowest live segment holds only the header and the marker.
+- **What it frees.** Of the journal share only: the dropped frames, the covered headers and markers, less the
+  tombstones and the new snapshot's header and marker. Never audit bytes: `audit_used`, the audit tier and
+  `audit_status()` are unchanged, and compaction claims no Q9 exit (`FullNoExporter` stays until CP-006 export and an
+  R0/R1 trim exist).
+- **Failure.** Before step 4's rename a failure fails only that compaction and appends continue; after it the journal
+  is `ReadOnly(AfterIoError)` until reopen, and appends get `MGT_LOCAL_PERSIST_FAILED`.
+
+**Growth bounds** (arithmetic from the §3.20 budgets and the t3c-0 measurement, the max pairing of a 273-B state frame
+and a 587-B audit frame per batch; recorded in the slice's verification manifest).
+- **Journal share after a compaction:** J ≤ 333,174 + T + P·k′·f + N_sessions·(f_entry + f_revocation) B, where:
+  - P is passes of the EX-D0 campaign (68 J1-audited mutations each);
+  - T is the tombstone and marker frames (at most five frames of ≤ 55 B, so T ≤ 275 B);
+  - k′ is the frames per pass of never-fold and Keep types other than `0x0061`, at f B each;
+  - N_sessions is the node sessions, each leaving one `0x0061` entry and one revocation.
+- **This is not flat.** It grows per security event, never per mutation. The audit share binds first: 9,647 max-size
+  events, 141 passes. With `0x0061` counted in k (k = 17 per pass), the transient ceiling below is reached after 241
+  (f = 587) to 519 (f = 273) passes.
+- **Transient ceiling:** late in life the old and new snapshots coexist, so 2·S0 ≤ 11,534,336 − 332,901 − 715,553 −
+  5,662,789 (covered segment state and headers, covered audit copy, audit at floor entry), that is S0 ≤ 2,411,546 B.
+  Beyond it every compaction is refused with `Budget` and the journal grows at the uncompacted rate; the existing
+  fail-closed path then applies (an ordinary batch is refused with `MGT_LOCAL_PERSIST_FAILED`, `LocalOnly` and recovery
+  batches may use the reserve). The journal share has no tier and no status of its own; a journal-share status or
+  readiness reason is owed (with SEAM-11 OD-TOP-25).
+- **`0x0061` growth.** Until a later SEAM-19 version folds it (q10 above), `0x0061` is the one Keep type that grows
+  with logins, bounded by the total of sessions: about 4,415 sessions to the transient ceiling at f = 273 B, about
+  2,053 at f = 587 B (about 85 days at one login per hour). No product caller writes `0x0061` yet, and 0.44 is no
+  worse than 0.43 here.
+- **`0x8060` rehash bound.** Equal-generation `0x8060` frames are kept and counted in k′. There are at most
+  HASH_PERMITS (2 in `nv-stx-auth` at this version) per (generation, policy change): SEAM-14 §3.4 rehashes only a
+  verifier below the current policy, as a compare-and-set at the same generation, so after one successful rehash none
+  follows until the policy changes, and two logins racing on the old verifier write at most two. SEAM-14's
+  monotone-successor rule, once WP-D0-05 S4c implements it, tightens this to one.
+- **ASSUMED.** The frame sizes f, f_entry and f_revocation, and the per-pass counts in k′ and k, are assumptions:
+  `0x8050`, `0x8020`, `0x0061` and `0x8021` have no codec at this version, and no rehash frame has been measured. They
+  are restated once those codecs exist; the formula, not the number, is the contract.
 
 ### 3.21 Development-mode state machine
 
@@ -2966,7 +3207,7 @@ not change. The `generic-host` profile adds its own rows; it never replaces one:
 | CT-DEP-07 | Paired absent/dormant/enabled-empty workload regression with confidence intervals; "inconclusive" when 1 % is unresolvable | real-card (BF3), real-card (BF4) |
 | CT-DEP-08 | Host journal golden fixtures: framing, both CRCs, torn tail truncation, mid-file corruption ⇒ read-only, unknown critical/non-critical types; batch flags: a batch without `batch_end` at the tail discarded whole, nested `batch_start` ⇒ read-only; record `0x0100` round-trips the exact SEAM-18 event bytes; every §3.20 registry code decodes with its owner's payload fixture; (0.41) bit1 on exactly the `0x0100` frames: a `0x0100` frame without it, or a frame of another type with it, makes the journal read-only at that frame, mid-file and inside an unfinished tail batch (never truncated), and the flag-consistent twin stays writable, or is truncated as a torn tail as before (`nv-stx-journal` `recover::tests::ct_dep_08_audit_flag_must_match_the_type`; the agent store's `ct_dep_08_a_flag_mismatch_on_disk_opens_read_only`) | golden-fixture |
 | CT-DEP-09 | `kill -9` of the agent at every journal step of install, config commit and mode transition; restart recovers; no undurable install acknowledged | unit + real-card |
-| CT-DEP-10 | Injected `ENOSPC`/`EIO` on journal and audit: mutations rejected, reads and diagnostics available; audit reserve behaviour | unit + real-card |
+| CT-DEP-10 | Injected `ENOSPC`/`EIO` on journal and audit: mutations rejected, reads and diagnostics available; audit reserve behaviour. (0.44) The compaction half (§3.20 **Compaction (0.44)**; the `audit-` half owed since 0.41), unit tests in the agent's `journal::store` tests and the `nv-stx-journal` scan tests, `ct_dep_10_*` (names fixed at implementation). Oracles: the pre-compaction store's frames, written by the append path and never by compaction, compared under kept-frame equality through the last committed seq; events are SEAM-18 golden vectors, never encoded by the test; each DENY asserts its fixture first and leaves both directories byte-unchanged. **Order and failpoints:** a failpoint at every step boundary of the live path (after `audit-S`, after its read-back, after the snapshot rename, after the snapshot read-back, after the marker's `fdatasync`, link and `fsync`, after each covered unlink, after the old snapshot) and at every open-time action (rule 1b's unlinks, rule 2's marker write, rule 3's deletes); at each, the 0.44 open takes the expected rule and ends read-write with every value equal to the uncompacted chain (PRESERVE), and no value is lost or half-served (DENY). **The W6 matrix** runs this for a first compaction and again on a journal compacted once (a second compaction with a non-zero fold of frames the first snapshot kept), with every non-prefix subset of the step-7 unlinks; a classifier property test enumerates its crash states and asserts exactly one rule's precondition holds for each, the second-compaction states after the new marker's link giving rule 1b, never rule 4. **Open rules:** each of rules 0-5 has a PRESERVE fixture and the rule-5 bullets a DENY each (`ReadOnly`, directory unchanged), among them a marker naming a missing snapshot with `audit-S_new` untouched, a leftover at a kept seq with one payload byte changed (CRC recomputed), a stray second marker, a snapshot with no `log-`, no `log-` beside an `audit-` file (and its twin, a truly empty directory, opening read-write), a torn frame 1 after a roll in its three positions, and the three forged rule-4 states (each clause (ii), (iii) and (iv) failing alone). The rule-3 fixture is the real 0.43 open plus an append on a copy of the state "snapshot renamed, no marker", in both shapes (appended inside the last segment, and rolled to `log-<S+1>`), committed as golden bytes with the producing run in the manifest; without them that row is NOT RUN. **Recovery across `log-`, snapshot and `audit-`:** `ENOSPC`/`EIO` while writing `audit-` fails only that compaction and appends continue; an unreadable or corrupt `audit-` at open, or a failure after the snapshot rename, is `ReadOnly` with appends `MGT_LOCAL_PERSIST_FAILED` until reopen; an in-session orphan left by a failed attempt is proven and removed by the next compaction (exactly one `audit-` file per `0x0100` seq, `audit_used` unchanged), and a forged orphan frame missing from `log-` is `ReadOnly` with the file kept; two compactions keep every `0x0100` seq; the transient ceiling refuses one byte over with `Budget`; at `recovery-floor` compaction commits with `audit_used`, the tier and `audit_status()` unchanged while an ordinary batch is `TEL_AUDIT_RESERVE_FULL`; a share full of never-fold frames frees only headers. **The frozen 0.43 oracle:** `frame.rs`, `crc32c.rs`, `header.rs` and `recover.rs` of `crates/nv-stx-journal/src/` at 12bfd9671 (PR #698's head), vendored as one test module and pinned by git blob id, plus a hand-written model of the 0.43 store open (the `log-` filter; no `log-` creates a fresh journal) cross-checked against the real 12bfd9671 `Store::open` run on copies of the crash-state directories in a detached worktree (outcomes in the manifest); every W6 crash state reads as complete from seq 1 or `ReadOnly` under it, never through 0.44's own known-type list. **Falsification:** skipping the step-2 orphan pass, skipping the snapshot read-back, tmp cleanup after the rule's action, unlinking orphans before classifying, a whole-chain 0.43 scan in Phase A, rule 4 checked against the chain alone or without its "only marker" clause, comparing encoded kept frames, deleting an older `audit-`, opening with an unmarked segment written after a snapshot, the straddle check without a marker, or removing the transient check each turns a test red. The real-card half is not run by the 0.44 slice | unit + real-card |
 | CT-DEP-11 | `.nvx` golden fixtures (`schemas/formats/fixtures/artifact/`): valid; traversal and absolute names; symlink/hardlink/device/FIFO/directory entries; GNU and pax-global records; unlisted, duplicate or reordered files; missing or later-major `nvx-layout`; trailing bytes; size and total-size mismatches; zstd expansion bomb; zstd window at the 8 MiB cap (accepted) and above it, for both the `Window_Descriptor` and a single-segment frame (window = content size); a build record that violates SEAM-01 `build-record.v1`; non-canonical manifest bytes; file and artifact digest mismatches; target and ELF-machine mismatches; development-only artifact in production; since 0.32 the §3.15 "Version facts" (goldens `node-version-facts`, `node-kernel-release-too-old`, `node-kernel-release-at-minimum` on platform files with one fact changed: the r2 BOM kernel release form and a prerelease accepted against their release, an empty, non-numeric or empty-suffix kernel and an empty or suffixed glibc refused at step 5; `target-bsp-label-vs-bom-form` pins OD-DEP-35 (a)'s exact BSP match; unit tests `verify::ct_dep_11_step5`). Oversize file count and 2 GiB limits are unit tests (a fixture would be too large to commit) | golden-fixture + unit |
 | CT-DEP-12 | Manifest unknown top-level field, unknown critical `extensions` entry and malformed digest text ⇒ `DEP_MANIFEST_UNKNOWN_REQUIRED`; an unknown non-critical `extensions` entry is accepted and preserved | golden-fixture |
 | CT-DEP-13 | Production policy: unsigned, wrong signer, wrong kind for signer, revoked digest/key, stale freshness, missing/mismatched provenance, `development_only = true`, lower `security_version` all rejected; valid signed artifact accepted | unit + real-card |
@@ -3040,6 +3281,7 @@ not change. The `generic-host` profile adds its own rows; it never replaces one:
 | CT-DEP-83 | IP accounting on the shipped core units (§3.5, INV-DEP-67), `crates/nv-stx-config/tests/ct_dep_83_ip_accounting.rs`. **PRESERVE:** every `.service`, `.socket` and `.slice` file under `packaging/core/systemd/` sets `IPAccounting=yes` exactly once, in `[Service]`, `[Socket]` or `[Slice]`. **DENY:** a missing line, a misspelt key, the key under `[Unit]`, the key on a `.path` unit, `=no`, the key set twice and a commented-out line are each refused, and a unit type the rule does not name fails the test. **Oracle:** the file text against the unit-type rule, never a list of the edited files; the test refuses a unit set with fewer than three services, nine slices and two path units (NO DATA). **Falsification:** deleting the line from one shipped slice turns it red | unit |
 | CT-DEP-84 | IP accounting on the card (§3.23, INV-DEP-67), inside card-guard with the definition's `ip_accounting_units` set to `nvstx.slice`. **Preconditions:** the slice is active before the guard's first reading (a dormant core leaves it inactive, and its reading is then `Unavailable`, which makes the run NO DATA, never a refutation). **PRESERVE (positive control):** a transient unit `run-<id>-pc` started with `systemd-run --slice=nvstx.slice -p IPAccounting=yes` reads its own counters, opens one TCP connection, then reads them again within one invocation; its `IPEgressPackets` and the slice's rise. **DENY (paired negative):** `run-<id>-nc`, the same unit with `PrivateNetwork=yes`, attempts the same connection; its delta is `Measured` and exactly 0. **Records:** the guard's `ip_accounting` windows and the run record's (SEAM-01 0.65). A positive control that does not rise refutes the slice-subtree or D26-systemd behaviour (§3.5 rule) and is reported, never worked around. **Observation only:** the helper's counters after one of its runs (a oneshot, so a delta across runs is always `restarted`); they become an assertion only if counter reset at restart is shown first | real-card (BF3) |
 | CT-DEP-85 | (0.41) Audit events not tied to a state mutation (§3.20 interim) and the recovery-batch shape (§3.20 budgets row), `services/nv-stx-agent/src/journal/store.rs` tests `ct_dep_85_*`. The events are SEAM-18's golden vectors (independent reference `audit_ref.py`), decoded and never encoded by the test. **PRESERVE:** a J1 event of this node is one frame with both batch flags and bit1 at the next seq, holding its exact bytes (a `reencode=lossy` vector is stored byte for byte), charged to the audit share only and found again after a reopen; it commits at `mutation-floor`, and at a roll boundary in a new segment (header n, event n + 1, no seq gap); events and mutations interleave with consecutive seqs and the reopen recounts the same usage; a teardown or recovery action with a state record and its audit record commits at `normal` and at `recovery-floor`. **DENY:** an S1 event, a J1 event moved to S1, an event scoped to another node, and any event on a store with no `NodeId` (decided by the typed decode, SEAM-02 §3.2) are refused before any write; at `recovery-floor` the event is refused with `TEL_AUDIT_RESERVE_FULL` (at a roll boundary too, with no segment created); it never spills into the reserve; a teardown or recovery action with only state or only an audit record is refused at `normal` and at `recovery-floor` (`MGT_LOCAL_PERSIST_FAILED`, nothing written). **Falsification:** admitting the event at `recovery-floor` or refusing it at `mutation-floor`, letting it use the reserve, dropping its batch flags, re-encoding it, dropping the J1 or the node check, checking its tier after the roll, or dropping either half of the recovery-batch rule each turns a test red. (0.42) The tier-change door and the reserve cap (§3.20 door paragraph and budgets row), events again golden vectors (`kind-reserve-tier-changed` restreamed to this node, its details byte-patched by the harness and decoded). **PRESERVE:** at `recovery-floor` with `normal -> recovery-floor` pending the matching event commits as one frame with its exact bytes, uses the reserve and clears the crossing; crossings collapse into one pending pair, logged once per pair; a crossing refused under the cap stays pending across a restart and commits after the reserve is relieved; a crossing back to the announced tier leaves nothing pending; a `LocalOnly` batch that leaves the reserve above its own `mutation-floor` commits and a teardown at the same reserve level commits past it; `audit_status` is `Ok` at `normal` and `warn`; after every committing case a reopen derives the same announced tier and pending crossing. **DENY:** another kind at `recovery-floor`; a second event for the same crossing; from/to swapped, a stale `to`, a wrong `from`, the node spool's reserve or another node's scope; a tier-changed event with nothing pending; the event under the cap when the reserve would reach its floor (`TEL_AUDIT_RESERVE_FULL`, still pending); a tier-changed event inside an ordinary, `LocalOnly`, teardown or recovery batch, at `normal` and at a real pending crossing (each refused, nothing written); a stale event never hides a later real crossing; a `LocalOnly` batch that would take the reserve to its floor; `audit_status` is `FullNoExporter` with the reason "audit share full, no exporter" at `mutation-floor` and `recovery-floor`. **Falsification (0.42):** dropping the from/to check or the pending check, letting `TierChange` skip the cap, not re-deriving the announced tier after a commit, not deriving it at open, judging MED-4 before the batch, accepting the kind in an ordinary batch, or admitting it as an audit-only event with nothing pending each turns a test red. (0.43) The cap counts only reserve bytes taken, an event counts only alone in its batch, and the `LocalOnly` shape (§3.20 budgets row and door paragraph; nv-stx's #691 MED-1, LOW-1, LOW-2 and t3c-1 ruling). **PRESERVE:** with the journal share full and the reserve at its own `mutation-floor`, the door event that fits the audit share without a roll takes no reserve bytes and commits, the reserve unchanged and the crossing cleared; its twin with a segment margin that needs no roll commits too; a door event torn off the tail is cut with its batch at open and the crossing is pending again with the same pair, and the same event then commits; a tier-changed event alone in its batch (hand-written segment) moves the announced tier; a `LocalOnly` batch with a state record commits. **DENY:** at the same reserve a `LocalOnly` batch whose state goes into the full journal share is refused (`MGT_LOCAL_PERSIST_FAILED`, nothing written); a door event that needs a roll, whose 64-byte header charge into the full journal share takes reserve bytes, is `TEL_AUDIT_RESERVE_FULL` with no segment created and the crossing still pending; a tier-changed event first, last or in the middle of a batch beside state records never moves the announced tier; a `LocalOnly` batch of `0x0100` records alone is refused before any write (`MGT_LOCAL_PERSIST_FAILED`) at `normal`, `mutation-floor` and `recovery-floor`, while its twin with a state record at each floor is `TEL_AUDIT_RESERVE_FULL` (the shape is checked before the tier). **Falsification (0.43):** judging the cap on the reserve's tier alone, `>=` for `>` in the taken test, dropping the floor arm, dropping the roll header's charge, dropping the alone-in-batch filter or counting only `batch_start` or only `batch_end`, dropping the `LocalOnly` shape check, moving it after the tier gate, or a `spill_of` that miscounts each turns a test red | unit |
+| CT-DEP-86 | (0.44) Compaction folding under the reading of MVP §3 L206 (§3.20 **Compaction (0.44)**: `FOLD_ELIGIBLE`, the owner contract, the store-side post-condition, kept frames), unit tests in `services/nv-stx-agent`: the agent's `journal::fold` and `journal::store` tests and the owners' tests in `identity_floors.rs` and `bootstrap_store.rs`, `ct_dep_86_*` (names fixed at implementation). **Oracle:** the owners' own checkers and reader folds (`identity_floors`'s fold and `check_step`, `bootstrap_store`'s `Fold::from_frames`, `claim_step_ok` and `account_step_ok`) over the pre-compaction frames, which the append path wrote, against the folded view and after a reopen; raw on-disk histories that the append path refuses are written frame by frame. Each DENY: the compaction is refused or the frame kept, both directories byte-unchanged, the store writable, the owner's fold unchanged after a reopen. **DENY classes:** a monotone field lowered by the last frame (`0x8013` once per floor field `check_step` guards; kind-4 `0x8023` consumed then open, or `rev` not increasing; `0x8060` generation decreased; `0x8060` revoked then active) is refused by the owner's `check`; an owner claiming each event type (`0x8050`, `0x8020`, `0x8012`, `0x80A2`), each Keep type (`0x0061`, `0x8011`, `0x8021`, `0x8032`, `0x0040`, `0x0042`), `0x8001` or `0x8002` is refused by the allowlist; a consumed kind-4 `0x8023` going to absence is refused by the post-condition or `check`; an owner claiming `0x0100` is refused and every covered `0x0100` stays byte-equal in `audit-`; a `0x8060` frame at a generation not strictly lower than the kept frame's is kept (a rehash pair, today's non-monotone v1 pair included, keeps both and the compaction succeeds); two owners of one type are refused; a constant `0x8060` key over two credentials keeps both credentials' frames; a console-kind `0x8023` with the same `claim_id` as a kind-4 frame is kept verbatim; an undecodable kind or `claim_id` refuses the compaction. **PRESERVE (same fixtures):** same-key frames (`0x8013` ×5, `0x8060` ×3 at rising generations, kind-4 `0x8023` open, renewed, consumed) fold to the last frame per key, kept-frame equal, with every monotone field at its maximum checked field by field, owner folds and `last_folded_seq` equal before, after and after a reopen, and a reopened store still refusing an older write; never-fold and Keep types beside them keep every instance; `compact(&[])` writes the verbatim snapshot byte for byte; snapshot `0x8002` runs and the marker open writable and are hidden from `frames()`, with both seqs asserted; after a policy raise two logins write one `0x8060` frame, and two logins held at a barrier on the old verifier write at most HASH_PERMITS, a third none (tightened to one when SEAM-14's monotone-successor rule lands); after the 9,647 max-pairing mutations and `compact()`, `audit_status()` is `FullNoExporter` and `audit_used` unchanged. **Falsification (one mutant per DENY):** skipping `check` for `0x8013`, dominance replaced by `true`, the allowlist accepting each refused type in turn, `0x0100` routed to an owner, a consumed claim's key dropping it, `<=` for `<` in the `0x8060` rule, the `0x8023` key erroring on or keying other kinds, keying by `claim_id` alone, skipping an undecodable frame, grouping by key without the record type, duplicate owners accepted, the post-condition removed, `compact(&[])` folding, a `0x8002` accepted without bit2, `frames()` yielding tombstones, keeping the first frame instead of the last, and an always-rehash login each turns a test red | unit |
 
 Tests whose hardware, peers or storage are missing on the test bed (for example remote RDMA, BF4 or DPU-owned
 storage on fsp01) report `unavailable`/`NO DATA`, never a pass with a substitute, and a run whose harness or
