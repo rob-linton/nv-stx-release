@@ -1099,9 +1099,15 @@ fn local_refusals_map_to_their_own_codes() {
         MetaError::Timeout.policy_code(),
         auz::AUZ_DEPENDENCY_UNAVAILABLE
     );
+    // fix round 3 (SEAM-14 owner review LOW-1): an answer outside its shape is CP-019's failure,
+    // AUZ_DEPENDENCY_UNAVAILABLE, on both paths; never AUZ_PROVIDER_UNAVAILABLE (an external authentication provider)
     assert_eq!(
         MetaError::Malformed { rule: "t" }.policy_code(),
-        auz::AUZ_PROVIDER_UNAVAILABLE
+        auz::AUZ_DEPENDENCY_UNAVAILABLE
+    );
+    assert_eq!(
+        MetaError::Malformed { rule: "t" }.credential_code(),
+        auz::AUZ_DEPENDENCY_UNAVAILABLE
     );
 }
 

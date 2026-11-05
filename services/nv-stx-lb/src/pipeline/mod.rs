@@ -11,7 +11,8 @@
 //! 4. qualified time ([`clock`]; none: 503 `AUZ_TIME_UNTRUSTED`) and CP-021's `precheck_time`;
 //! 5. authentication ([`authn`]): the grant through C2 `LookupCredential`, `verify` against it pinned, one refetch on a
 //!    signature mismatch;
-//! 6. authorization ([`authz`]): C2 `ReadPolicyState`, the evaluator, the decision;
+//! 6. authorization ([`authz`]): C2 `ReadPolicyState`, the verified grant's credential restriction (SEAM-14 §3.8
+//!    binding check 6), the evaluator, the decision;
 //! 7. an authorized request gets the not-ready 503 (`DEP_NOT_READY`) until P5-3d-3 dispatches it.
 //!
 //! No per-connection state outlives its connection and nothing durable is held here (SEAM-07 INV-S3-27).
@@ -280,13 +281,14 @@ impl<C: MonotonicClock> Pipeline<C> {
             header: &header,
         };
         let budget = deadline.remaining(Instant::now()).unwrap_or_default();
-        let ev =
+        let verified =
             match authn::authenticate(&self.adapter, &self.keys, &fetch, &p, &ctx, &now, budget)
                 .await
             {
-                Ok(ev) => ev,
+                Ok(v) => v,
                 Err(e) => return fail(e, Stage::Authn),
             };
+        let ev = &verified.evidence;
         // 6. Authorization
         let Some(bucket) = p.bucket() else {
             tracing::error!("a served object operation without a bucket passed parse_head");
@@ -295,8 +297,15 @@ impl<C: MonotonicClock> Pipeline<C> {
                 Stage::Authz,
             );
         };
-        let decided = match authz::read_policy_state(&self.meta, &header, &ev, bucket).await {
-            Ok(answer) => authz::decide(&ep.binding.scope, p.op(), p.key(), &ev, &answer),
+        let decided = match authz::read_policy_state(&self.meta, &header, ev, bucket).await {
+            Ok(answer) => authz::decide(
+                &ep.binding.scope,
+                p.op(),
+                p.key(),
+                ev,
+                verified.restriction.as_ref(),
+                &answer,
+            ),
             Err(code) => Err(code),
         };
         if let Err(code) = decided {

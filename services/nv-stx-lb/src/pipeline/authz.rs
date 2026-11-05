@@ -1,7 +1,9 @@
 //! Authorization (WP-D0-16 P5-3d-2, plan D7; SEAM-14 §3.11.1): one `ReadPolicyState` for the verified credential and
 //! the request's bucket, retried exactly once on `AUZ_SERVICE_NOT_ASSIGNED` or `MD_GUARD_KEY_UNKNOWN`; the evaluator
 //! the namespace's persisted selection names (explicit `none` is the core owner-only evaluator; a selected provider
-//! has no admitted instance in this slice, so it is 503, never owner-only); the decision over the answer's snapshot.
+//! has no admitted instance in this slice, so it is 503, never owner-only); the credential restriction (binding
+//! check 6, before the evaluator); the decision over the answer's snapshot. A second `MD_GUARD_KEY_UNKNOWN` is the lb's
+//! own deny (`AUZ_DENIED`), never the MD code.
 
 use std::str::FromStr as _;
 use std::sync::Arc;
@@ -13,6 +15,8 @@ use nv_stx_auth::decision::{
 use nv_stx_errors::{ErrorCode, auz, err, md};
 use nv_stx_metadata::lb_adapter::{PolicyStateAnswer, ReadPolicyState};
 use nv_stx_s3::op::{S3OperationId, VerifiedRequestEvidence};
+use nv_stx_s3::sigv4::CredentialRestrictionView;
+use nv_stx_types::id::BucketId;
 use nv_stx_types::name::ObjectKey;
 use nv_stx_types::{ActionId, Cbe as _, CredentialRef, NamespaceScope, PolicyGuardKey};
 
@@ -50,7 +54,8 @@ pub(crate) const POLICY_READS: usize = 2;
 /// retry rereads the same binding; the retry is real and counted.
 ///
 /// # Errors
-/// The SEAM-20 code ([`crate::meta::MetaError::policy_code`]) of the last failed read.
+/// The SEAM-20 code ([`crate::meta::MetaError::policy_code`]) of the last failed read; `AUZ_DENIED` when that is
+/// `MD_GUARD_KEY_UNKNOWN` (SEAM-03 §6: not client-facing).
 pub(crate) async fn read_policy_state(
     meta: &MetaClient,
     header: &MetaHeader,
@@ -80,14 +85,50 @@ pub(crate) async fn read_policy_state(
                     "ReadPolicyState failed"
                 );
                 last = code;
-                // SEAM-14 INV-AUZ-62: one retry, only for the two codes SEAM-03 §3.16 names, never unbounded
+                // SEAM-03 OD-MD-23: one retry (the §6 MD_GUARD_KEY_UNKNOWN row's refresh; the XO order of 3 November
+                // 2026 for AUZ_SERVICE_NOT_ASSIGNED), only for those two codes, never for any other, never unbounded
                 if code != auz::AUZ_SERVICE_NOT_ASSIGNED && code != md::MD_GUARD_KEY_UNKNOWN {
                     break;
                 }
             }
         }
     }
-    Err(last)
+    Err(client_code(last))
+}
+
+/// The code a failed policy read is answered with. `MD_GUARD_KEY_UNKNOWN` is not client-facing (SEAM-03 §6): after its
+/// one refresh the lb fails the request closed as its own SEAM-14 decision, `AUZ_DENIED`, rendered as the evaluator's
+/// deny (403 `AccessDenied`), never a retryable 503 carrying the MD code. Every other code is unchanged.
+fn client_code(last: ErrorCode) -> ErrorCode {
+    // SEAM-03 OD-MD-23: the §6 MD_GUARD_KEY_UNKNOWN row: not client-facing; the lb's own SEAM-14 decision denies
+    if last == md::MD_GUARD_KEY_UNKNOWN {
+        auz::AUZ_DENIED
+    } else {
+        last
+    }
+}
+
+/// SEAM-14 §3.8 binding check 6: whether a request falls inside its credential's restriction. `touches` is every
+/// (answered bucket, SEAM-14 §3.10 action text) pair the request needs: exactly one for Get/Head/Put; two for a COPY
+/// (source read, destination write), whose pipeline test is owed with the copy slice (COPY stays behind the op gate).
+/// `None` is the only "unrestricted" and passes everything. With `Some(r)` EVERY pair must pass: its bucket is `Some`
+/// and in `r.buckets()` (a request with no answered bucket, such as ListBuckets or CreateBucket, matches nothing on
+/// that axis), and its action is in `r.actions()`; an empty list matches nothing, and an empty `touches` refuses
+/// (fail closed). The restriction narrows only (SEAM-14 owner rulings on #701, fix round 3). Called by the lb's
+/// pipeline only, never inside an evaluator, so no evaluator can widen it.
+pub(crate) fn within_restriction(
+    r: Option<&CredentialRestrictionView>,
+    touches: &[(Option<&BucketId>, &str)],
+) -> bool {
+    let Some(r) = r else {
+        return true;
+    };
+    !touches.is_empty()
+        && touches.iter().all(|&(bucket, action)| {
+            let bucket_in = bucket.is_some_and(|b| r.buckets().contains(b));
+            let action_in = r.actions().iter().any(|a| &**a == action);
+            bucket_in && action_in
+        })
 }
 
 /// Plan D7 step 3: the evaluator a persisted selection names. Only an explicit `none` chooses owner-only; a missing
@@ -113,32 +154,40 @@ pub(crate) fn evaluator_for(
     resolve_evaluator(&choice, |_| None).map_err(refused)
 }
 
-/// Plan D7 steps 3-5: the decision for `ev`'s principal on (bucket, key) over the answer.
+/// Plan D7 steps 3-5: the decision for `ev`'s principal on (bucket, key) over the answer, inside the verified grant's
+/// `restriction` (SEAM-14 §3.8 binding check 6), which is checked after the bucket is answered and before the
+/// evaluator runs.
 ///
 /// # Errors
 /// `ERR_CONCEALED_NOT_FOUND` for a bucket the answer reports absent (in this namespace; a foreign one answers the
-/// same), `AUZ_DENIED`, or the evaluator's code.
+/// same), `AUZ_DENIED` (outside the restriction, or the evaluator's deny), or the evaluator's code.
 pub(crate) fn decide(
     scope: &NamespaceScope,
     op: S3OperationId,
     key: Option<&[u8]>,
     ev: &VerifiedRequestEvidence,
+    restriction: Option<&CredentialRestrictionView>,
     answer: &PolicyStateAnswer,
 ) -> Result<(), ErrorCode> {
     // SEAM-07 INV-S3-14: a bucket outside this namespace is absent here, byte for byte as one that exists nowhere
     let Some(bucket) = answer.bucket.as_ref() else {
         return Err(err::ERR_CONCEALED_NOT_FOUND);
     };
-    let evaluator = evaluator_for(choose_evaluator(Some(
-        &answer.namespace_authority.authz_selection.to_cbe_vec(),
-    )))?;
     let internal = |what: &str| {
         tracing::error!(what, "an authorized request's target cannot be formed");
         err::ERR_INTERNAL
     };
-    let action = action_of(op)
-        .and_then(|a| ActionId::from_str(a).ok())
-        .ok_or_else(|| internal("action"))?;
+    let action_text = action_of(op).ok_or_else(|| internal("action"))?;
+    // SEAM-14 INV-AUZ-62: binding check 6 narrows owner-only: outside the credential's restriction is AUZ_DENIED,
+    // rendered as the evaluator's deny, so a restricted key learns nothing a denied one does not
+    if !within_restriction(restriction, &[(Some(&bucket.bucket), action_text)]) {
+        tracing::debug!("outside the credential restriction; denied");
+        return Err(auz::AUZ_DENIED);
+    }
+    let evaluator = evaluator_for(choose_evaluator(Some(
+        &answer.namespace_authority.authz_selection.to_cbe_vec(),
+    )))?;
+    let action = ActionId::from_str(action_text).map_err(|_| internal("action"))?;
     let key = key
         .and_then(|k| ObjectKey::from_wire_bytes(k).ok())
         .ok_or_else(|| internal("object key"))?;

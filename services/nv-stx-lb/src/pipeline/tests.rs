@@ -56,31 +56,53 @@ const OWNER_KEY: &str = "AKIDBEDOWNER0000001";
 const OTHER_KEY: &str = "AKIDBEDOTHER0000001";
 const UNKNOWN_KEY: &str = "AKIDBEDUNKNOWN00001";
 const REVOKED_KEY: &str = "AKIDBEDREVOKED00001";
+/// An active key of the owner that exists only in namespace B.
+const FOREIGN_KEY: &str = "AKIDBEDFOREIGN00001";
+/// The owner's key restricted to bucket `own` and `s3:GetObject`.
+const GET_ONLY_KEY: &str = "AKIDBEDGETONLY00001";
+/// The owner's key restricted to empty lists (matches nothing).
+const EMPTY_KEY: &str = "AKIDBEDEMPTYRS00001";
 const SECRET: &str = "bed-owner-secret-key-0001";
 const OTHER_SECRET: &str = "bed-other-secret-key-0001";
 
 fn creds() -> Vec<Cred> {
-    let c = |akid: &str, secret: &str, principal, state| Cred {
+    let c = |akid: &str, secret: &str, principal, namespace, state| Cred {
         akid: akid.into(),
         secret: secret.into(),
         principal,
-        namespace: A,
+        namespace,
         state,
     };
     vec![
-        c(OWNER_KEY, SECRET, OWNER, CredState::Active),
-        c(OTHER_KEY, OTHER_SECRET, OTHER, CredState::Active),
-        c(REVOKED_KEY, SECRET, OWNER, CredState::Revoked),
+        c(OWNER_KEY, SECRET, OWNER, A, CredState::Active),
+        c(OTHER_KEY, OTHER_SECRET, OTHER, A, CredState::Active),
+        c(REVOKED_KEY, SECRET, OWNER, A, CredState::Revoked),
+        c(FOREIGN_KEY, SECRET, OWNER, B, CredState::Active),
+        c(GET_ONLY_KEY, SECRET, OWNER, A, CredState::Active),
+        c(EMPTY_KEY, SECRET, OWNER, A, CredState::Active),
     ]
 }
 
-/// `own` in A (the caller's), `b` in B only (owned by the caller there too).
+/// `own` and `own2` in A (the caller's), `b` in B only (owned by the caller there too).
 fn buckets() -> Vec<([u8; 16], Vec<u8>, [u8; 16])> {
-    vec![(A, b"own".to_vec(), OWNER), (B, b"b".to_vec(), OWNER)]
+    vec![
+        (A, b"own".to_vec(), OWNER),
+        (A, b"own2".to_vec(), OWNER),
+        (B, b"b".to_vec(), OWNER),
+    ]
 }
 
 fn world() -> Double {
-    Double::new(creds(), buckets())
+    let mut d = Double::new(creds(), buckets());
+    d.restrictions = vec![
+        (
+            GET_ONLY_KEY.into(),
+            vec![double::bucket_id(&A, b"own")],
+            vec!["s3:GetObject".into()],
+        ),
+        (EMPTY_KEY.into(), Vec::new(), Vec::new()),
+    ];
+    d
 }
 
 /// The endpoint file text binding `alias` to namespace `ns` (the format of `endpoint.rs`).
@@ -366,6 +388,36 @@ fn ct_s3_50_unknown_and_revoked_keys_render_alike_and_an_active_key_is_authorize
     assert_authorized(&a[2], "an active key");
 }
 
+/// Fix round 3 (SEAM-14 owner review LOW-4; binding check 1): the double's lookup is keyed by (envelope namespace,
+/// access key), as CP-019's. DENY: the owner's active key that exists only in namespace B, used on A's endpoint, is
+/// refused byte for byte as a key that exists nowhere (but for the request id). PRESERVE: the owner's key of A.
+#[test]
+fn ct_s3_50_a_key_of_another_namespace_renders_as_an_unknown_key() {
+    let foreign = signed_at("GET", NAME, "/own/k", &[], FOREIGN_KEY, SECRET, 0);
+    let unknown = signed_at("GET", NAME, "/own/k", &[], UNKNOWN_KEY, SECRET, 0);
+    let (a, d) = answers(
+        "p-foreign-key",
+        world(),
+        directory(NAME),
+        true,
+        vec![(NAME, foreign), (NAME, unknown), (NAME, get_own())],
+    );
+    assert_refused(&a[0], 403, "InvalidAccessKeyId", "a key of namespace B");
+    assert_eq!(a[0].code, auz::AUZ_CREDENTIAL_UNKNOWN);
+    assert_refused(&a[1], 403, "InvalidAccessKeyId", "a key of no namespace");
+    assert_eq!(a[1].code, auz::AUZ_CREDENTIAL_UNKNOWN);
+    assert_eq!(
+        masked(&a[0]),
+        masked(&a[1]),
+        "a foreign key renders as an unknown one"
+    );
+    assert_authorized(&a[2], "the owner's key of A");
+    assert!(
+        d.namespaces().iter().all(|n| n.as_slice() == A),
+        "every lookup was made under A"
+    );
+}
+
 #[test]
 fn ct_s3_50_no_authorization_is_403_access_denied_and_signed_is_authorized() {
     let anon = format!("GET /own/k HTTP/1.1\r\nHost: {NAME}\r\n\r\n").into_bytes();
@@ -581,7 +633,9 @@ fn ct_s3_50_service_not_assigned_is_retried_exactly_once() {
 
 #[test]
 fn ct_s3_50_guard_key_unknown_is_retried_exactly_once() {
-    // DENY: MD_GUARD_KEY_UNKNOWN twice is refused after exactly two reads (never a third, never authorized)
+    // DENY: MD_GUARD_KEY_UNKNOWN twice is refused after exactly two reads (never a third, never authorized), as the
+    // lb's own SEAM-14 decision: 403 AUZ_DENIED, byte for byte the evaluator's deny (but for the request id), never a
+    // retryable 503 carrying the MD code (SEAM-03 §6: not client-facing; fix round 3, SEAM-14 owner review MED-2)
     let mut twice = world();
     twice.policy_codes = vec![
         nv_stx_errors::md::MD_GUARD_KEY_UNKNOWN,
@@ -589,14 +643,225 @@ fn ct_s3_50_guard_key_unknown_is_retried_exactly_once() {
     ];
     let (a, d) = one("p-gku2", twice, get_own());
     assert!(!authorized(&a), "MD_GUARD_KEY_UNKNOWN twice is refused");
-    assert_eq!(a.code, nv_stx_errors::md::MD_GUARD_KEY_UNKNOWN);
+    assert_refused(&a, 403, "AccessDenied", "MD_GUARD_KEY_UNKNOWN twice");
+    assert_eq!(a.code, auz::AUZ_DENIED);
+    assert_eq!(a.stage, Stage::Authz);
     assert_eq!(d.calls(double::READ_POLICY_STATE), 2, "exactly two reads");
+    let other = signed_at("GET", NAME, "/own/k", &[], OTHER_KEY, OTHER_SECRET, 0);
+    let (denied, _) = one("p-gku-eval", world(), other);
+    assert_eq!(denied.code, auz::AUZ_DENIED, "the evaluator's deny");
+    assert_eq!(
+        masked(&a),
+        masked(&denied),
+        "rendered as the evaluator's deny"
+    );
     // PRESERVE: once, then OK, is authorized on the second read
     let mut once = world();
     once.policy_codes = vec![nv_stx_errors::md::MD_GUARD_KEY_UNKNOWN];
     let (a, d) = one("p-gku1", once, get_own());
     assert_authorized(&a, "once, then OK");
     assert_eq!(d.calls(double::READ_POLICY_STATE), 2, "exactly two reads");
+}
+
+/// Fix round 3 (SEAM-14 owner review MED-1): only `AUZ_SERVICE_NOT_ASSIGNED` and `MD_GUARD_KEY_UNKNOWN` are retried.
+/// DENY: `code`, followed by an OK the double would give, is refused with its own code after exactly one read (a retry
+/// would have been authorized). PRESERVE on the same fixture: no refusal, one read, authorized (the once-then-OK cases
+/// above are the retried codes' PRESERVE). One test per code, so a "retry any code" mutant turns each one red.
+fn never_retried(tag: &str, code: nv_stx_errors::ErrorCode, status: u16, s3: &str) {
+    let mut d = world();
+    d.policy_codes = vec![code];
+    let (a, d) = one(tag, d, get_own());
+    assert!(!authorized(&a), "DENY {tag}: never retried into the OK");
+    assert_refused(&a, status, s3, tag);
+    assert_eq!(a.code, code, "{tag}");
+    assert_eq!(a.stage, Stage::Authz, "{tag}");
+    assert_eq!(
+        d.calls(double::READ_POLICY_STATE),
+        1,
+        "{tag}: exactly one read"
+    );
+    let (a, d) = one(&format!("{tag}-ok"), world(), get_own());
+    assert_authorized(&a, "no refusal");
+    assert_eq!(d.calls(double::READ_POLICY_STATE), 1, "exactly one read");
+}
+
+#[test]
+fn ct_s3_50_feature_disabled_is_never_retried() {
+    never_retried("p-fd1", err::ERR_FEATURE_DISABLED, 501, "NotImplemented");
+}
+
+#[test]
+fn ct_s3_50_dependency_unavailable_is_never_retried() {
+    never_retried(
+        "p-dep1",
+        auz::AUZ_DEPENDENCY_UNAVAILABLE,
+        503,
+        "ServiceUnavailable",
+    );
+}
+
+/// Fix round 3 (SEAM-14 owner review MED-3): SEAM-14 §3.8 binding check 6 at the lb. Every key here is the bucket
+/// owner's, so owner-only alone would allow each request; only the verified grant's restriction narrows it.
+/// - DENY: the key restricted to (`own`, `s3:GetObject`) on the owned bucket `own2` (another bucket), and on a
+///   PutObject to `own` (another action); the key restricted to empty lists on `own`. Each is 403 `AUZ_DENIED`, byte
+///   for byte the owner-only evaluator's deny of the same request by a non-owner (but for the request id).
+/// - PRESERVE: the restricted key's GetObject on `own` passes authorization and gets exactly what the unrestricted
+///   owner gets there (the evaluator was reached and allowed: only an allow reaches `Stage::Authorized`). In #701 that
+///   is the authorized 503 `DEP_NOT_READY`; the "real bytes" half comes with P5-3d-3b's data path. The unrestricted
+///   owner (`None`) is served on `own2`.
+/// - An absent bucket is still answered as absent before the check (SEAM-07 INV-S3-03): the restricted key's 404 is
+///   the unrestricted owner's.
+///
+/// ListBuckets and CreateBucket (no answered bucket) cannot reach this check at the pipeline: #701's op gate answers
+/// them 501 before any lookup (`the_op_gate_serves_exactly_what_cp021_normalizes`); the unit test
+/// `binding_check_6_no_answered_bucket_is_outside_a_restriction` covers them.
+#[test]
+fn ct_s3_50_the_credential_restriction_narrows_the_owner() {
+    let get = |akid: &str, path: &str| signed_at("GET", NAME, path, &[], akid, SECRET, 0);
+    let put = |akid: &str, secret: &str| {
+        signed_at(
+            "PUT",
+            NAME,
+            "/own/k",
+            &[("content-length", "0")],
+            akid,
+            secret,
+            0,
+        )
+    };
+    let other_get = |path: &str| signed_at("GET", NAME, path, &[], OTHER_KEY, OTHER_SECRET, 0);
+    let (a, _) = answers(
+        "p-restrict",
+        world(),
+        directory(NAME),
+        true,
+        vec![
+            (NAME, get(GET_ONLY_KEY, "/own/k")),
+            (NAME, get(OWNER_KEY, "/own/k")),
+            (NAME, get(GET_ONLY_KEY, "/own2/k")),
+            (NAME, other_get("/own2/k")),
+            (NAME, put(GET_ONLY_KEY, SECRET)),
+            (NAME, put(OTHER_KEY, OTHER_SECRET)),
+            (NAME, get(EMPTY_KEY, "/own/k")),
+            (NAME, other_get("/own/k")),
+            (NAME, get(GET_ONLY_KEY, "/nowhere/k")),
+            (NAME, get(OWNER_KEY, "/nowhere/k")),
+            (NAME, get(OWNER_KEY, "/own2/k")),
+        ],
+    );
+    // PRESERVE: inside the restriction, the owner's answer exactly
+    assert_authorized(&a[0], "the restricted key on its own bucket and action");
+    assert_authorized(&a[1], "the unrestricted owner");
+    assert_eq!(
+        masked(&a[0]),
+        masked(&a[1]),
+        "exactly what the unrestricted owner gets"
+    );
+    // DENY: another bucket, another action, empty lists; each the evaluator's deny byte for byte
+    for (i, reference, what) in [
+        (2, 3, "another bucket"),
+        (4, 5, "another action"),
+        (6, 7, "empty lists"),
+    ] {
+        assert_refused(&a[i], 403, "AccessDenied", what);
+        assert_eq!(a[i].code, auz::AUZ_DENIED, "{what}");
+        assert_eq!(a[i].stage, Stage::Authz, "{what}");
+        assert_eq!(a[reference].code, auz::AUZ_DENIED, "{what}: the reference");
+        assert_eq!(
+            masked(&a[i]),
+            masked(&a[reference]),
+            "{what}: rendered as the evaluator's deny"
+        );
+    }
+    // absence first: the restricted key's absent bucket is the owner's absent bucket
+    assert_eq!(a[8].code, err::ERR_CONCEALED_NOT_FOUND);
+    assert_eq!(masked(&a[8]), masked(&a[9]));
+    // PRESERVE: None is unrestricted
+    assert_authorized(&a[10], "the unrestricted owner on own2");
+}
+
+// Binding check 6 (SEAM-14 §3.8) as a pure function, `authz::within_restriction(r, touches)` (fix round 3, the owner
+// rulings on MED-3): `None` is the only "unrestricted"; with `Some(r)` every (bucket, action) pair must pass, a
+// pair with no answered bucket matches nothing on the bucket axis, an empty list matches nothing, and an empty `touches`
+// refuses. The bucket-less (ListBuckets, CreateBucket) and two-pair (COPY) shapes are tested here only: the op gate
+// answers those operations 501 before any lookup, so no pipeline request reaches the check with them; their pipeline
+// tests are owed with the slices that open them.
+
+fn bid(x: u8) -> nv_stx_types::id::BucketId {
+    nv_stx_types::id::BucketId::from_bytes([x; 16]).unwrap()
+}
+
+fn restriction(buckets: &[u8], actions: &[&str]) -> nv_stx_s3::sigv4::CredentialRestrictionView {
+    nv_stx_s3::sigv4::CredentialRestrictionView::new(
+        buckets.iter().map(|x| bid(*x)).collect(),
+        actions.iter().map(|a| (*a).into()).collect(),
+    )
+    .unwrap()
+}
+
+/// DENY: `Some(r)` with no answered bucket, for `s3:ListBuckets` and `s3:CreateBucket`, also when `r` lists those
+/// actions (so only the bucket axis refuses). PRESERVE: `None` with no bucket.
+#[test]
+fn binding_check_6_no_answered_bucket_is_outside_a_restriction() {
+    let within = authz::within_restriction;
+    let bucketless = restriction(&[1], &["s3:ListBuckets", "s3:CreateBucket"]);
+    let get_only = restriction(&[1], &["s3:GetObject"]);
+    assert!(!within(Some(&bucketless), &[(None, "s3:ListBuckets")]));
+    assert!(!within(Some(&bucketless), &[(None, "s3:CreateBucket")]));
+    assert!(!within(Some(&get_only), &[(None, "s3:ListBuckets")]));
+    assert!(!within(Some(&get_only), &[(None, "s3:CreateBucket")]));
+    assert!(within(None, &[(None, "s3:ListBuckets")]));
+    assert!(within(None, &[(None, "s3:CreateBucket")]));
+}
+
+/// DENY: an empty `touches` with `Some(r)` (fail closed), and empty bucket or action lists. PRESERVE: `None` passes
+/// everything, an empty `touches` too.
+#[test]
+fn binding_check_6_empty_touches_refuse_and_empty_lists_match_nothing() {
+    let within = authz::within_restriction;
+    let get_only = restriction(&[1], &["s3:GetObject"]);
+    assert!(!within(Some(&get_only), &[]));
+    let one = [(Some(&bid(1)), "s3:GetObject")];
+    assert!(!within(Some(&restriction(&[], &[])), &one));
+    assert!(!within(Some(&restriction(&[1], &[])), &one));
+    assert!(!within(Some(&restriction(&[], &["s3:GetObject"])), &one));
+    assert!(within(None, &[]));
+    assert!(within(None, &one));
+}
+
+/// The Get/Head/Put shape, one pair. DENY: another bucket; another action. PRESERVE: its own bucket and action; `None`
+/// on any.
+#[test]
+fn binding_check_6_one_pair_needs_both_axes() {
+    let within = authz::within_restriction;
+    let get_only = restriction(&[1], &["s3:GetObject"]);
+    assert!(!within(Some(&get_only), &[(Some(&bid(2)), "s3:GetObject")]));
+    assert!(!within(Some(&get_only), &[(Some(&bid(1)), "s3:PutObject")]));
+    assert!(within(Some(&get_only), &[(Some(&bid(1)), "s3:GetObject")]));
+    assert!(within(None, &[(Some(&bid(2)), "s3:PutObject")]));
+}
+
+/// The COPY shape, two pairs (source read, destination write); COPY stays behind the op gate, so its pipeline test is
+/// owed with the copy slice. DENY: a key restricted to bucket A reading B and writing A (only the second pair is
+/// inside), and the same pairs with the outside one second (which is what refuses a check of the first pair only).
+/// PRESERVE: reading and writing A with both actions listed.
+#[test]
+fn binding_check_6_copy_every_pair_must_pass() {
+    let within = authz::within_restriction;
+    let (a, b) = (bid(1), bid(2));
+    let a_only = restriction(&[1], &["s3:GetObject", "s3:PutObject"]);
+    assert!(!within(
+        Some(&a_only),
+        &[(Some(&b), "s3:GetObject"), (Some(&a), "s3:PutObject")]
+    ));
+    assert!(!within(
+        Some(&a_only),
+        &[(Some(&a), "s3:PutObject"), (Some(&b), "s3:GetObject")]
+    ));
+    assert!(within(
+        Some(&a_only),
+        &[(Some(&a), "s3:GetObject"), (Some(&a), "s3:PutObject")]
+    ));
 }
 
 #[test]
@@ -613,8 +878,8 @@ fn ct_s3_50_a_selected_or_missing_evaluator_is_never_owner_only() {
     let (a, _) = one("p-sel-missing", missing, get_own());
     assert_eq!(
         (a.response.status, a.code),
-        (503, auz::AUZ_PROVIDER_UNAVAILABLE),
-        "no field 6: malformed"
+        (503, auz::AUZ_DEPENDENCY_UNAVAILABLE),
+        "no field 6: malformed, CP-019's failure (fix round 3, LOW-1)"
     );
     // PRESERVE: explicit none is owner-only, which decides both ways (the owner row above)
     let (a, _) = one("p-sel-none", world(), get_own());
@@ -868,7 +1133,7 @@ fn authenticate_head<C: MonotonicClock, R>(
         &host_now(),
         Duration::from_secs(1),
     ));
-    then(&adapter, &p, verdict)
+    then(&adapter, &p, verdict.map(|v| v.evidence))
 }
 
 #[test]

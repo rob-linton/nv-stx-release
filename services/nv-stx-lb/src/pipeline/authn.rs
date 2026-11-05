@@ -12,11 +12,22 @@ use nv_stx_metadata::lb_adapter::{CredentialAnswer, LookupCredential};
 use nv_stx_s3::adapter::{ConnectionContext, ParsedRequest, S3Error, S3ProtocolAdapter as _};
 use nv_stx_s3::op::VerifiedRequestEvidence;
 use nv_stx_s3::sigv4::{
-    AccessKeyId, EndpointBindingRef, SigV4Date, SigningKeyError, SigningKeyGrant,
-    SigningKeyProvider, SigningRegion,
+    AccessKeyId, CredentialRestrictionView, EndpointBindingRef, SigV4Date, SigningKeyError,
+    SigningKeyGrant, SigningKeyProvider, SigningRegion,
 };
 
 use crate::signing::{CredentialFetch, CredentialLookup, LbSigningKeyProvider};
+
+/// An authenticated request: CP-021's evidence and the restriction of the very grant `verify` accepted (the first
+/// fetch, or the refetch after a mismatch). The restriction is carried from the verified grant to the decision and is
+/// never fetched again (fix round 3, SEAM-14 owner review MED-3).
+#[derive(Debug)]
+pub(crate) struct Verified {
+    /// CP-021's evidence.
+    pub(crate) evidence: VerifiedRequestEvidence,
+    /// The verified grant's credential restriction (SEAM-14 §3.8 binding check 6); `None` is unrestricted.
+    pub(crate) restriction: Option<CredentialRestrictionView>,
+}
 
 /// The grant cache's synchronous lookup in the pipeline: never used. The pipeline fetches through the asynchronous
 /// front and pins the grant for `verify`, so a call here is a defect: `ERR_INTERNAL`, logged.
@@ -97,7 +108,7 @@ pub(crate) async fn authenticate<C: MonotonicClock, F: CredentialFetch>(
     ctx: &ConnectionContext<'_>,
     now: &QualifiedNow,
     budget: Duration,
-) -> Result<VerifiedRequestEvidence, S3Error> {
+) -> Result<Verified, S3Error> {
     let (endpoint, akid, date, region) =
         (&ctx.endpoint, req.access_key_id(), req.date(), req.region());
     let grant = keys
@@ -111,15 +122,24 @@ pub(crate) async fn authenticate<C: MonotonicClock, F: CredentialFetch>(
         region,
         grant,
     };
-    match adapter.verify(req, ctx, &pinned(grant), now) {
-        Ok(ev) => Ok(ev),
+    // binding check 6 (SEAM-14 §3.8) reads the restriction of the grant that verified the signature, never another lookup
+    let verified = |evidence, p: PinnedGrant<'_>| Verified {
+        evidence,
+        restriction: p.grant.restriction,
+    };
+    let first = pinned(grant);
+    match adapter.verify(req, ctx, &first, now) {
+        Ok(ev) => Ok(verified(ev, first)),
         Err(e) if e.error().code() == s3_codes::S3_SIGNATURE_MISMATCH => {
             // SEAM-14 INV-AUZ-41: a mismatch is answered from one refetch, never from the cache, and never retried twice
-            let fresh = keys
-                .refetch_with(fetch, endpoint, akid, date, region, budget)
-                .await
-                .map_err(|e| S3Error::new(e.0))?;
-            adapter.verify(req, ctx, &pinned(fresh), now)
+            let fresh = pinned(
+                keys.refetch_with(fetch, endpoint, akid, date, region, budget)
+                    .await
+                    .map_err(|e| S3Error::new(e.0))?,
+            );
+            adapter
+                .verify(req, ctx, &fresh, now)
+                .map(|ev| verified(ev, fresh))
         }
         Err(e) => Err(e),
     }

@@ -484,10 +484,12 @@ impl<L: CredentialLookup, C: MonotonicClock> LbSigningKeyProvider<L, C> {
             }
         };
         let fail = |code| NvStxError::builder(code).build();
-        // SEAM-03 INV-MD-34: an answer outside its fixed shape is a failed read, and the request fails closed
+        // SEAM-03 INV-MD-34: an answer outside its fixed shape is a failed read, and the request fails closed; CP-019
+        // failed, so AUZ_DEPENDENCY_UNAVAILABLE (AUZ_PROVIDER_UNAVAILABLE is SEAM-14 §6's external authentication
+        // provider; fix round 3, SEAM-14 owner review LOW-1)
         answer
             .check_shape()
-            .map_err(|_| fail(auz::AUZ_PROVIDER_UNAVAILABLE))?;
+            .map_err(|_| fail(auz::AUZ_DEPENDENCY_UNAVAILABLE))?;
         // SEAM-07 INV-S3-03: the credential's namespace must be the endpoint's
         if answer.namespace_id != endpoint.scope.namespace {
             return Err(fail(auz::AUZ_NAMESPACE_MISMATCH));
@@ -499,7 +501,7 @@ impl<L: CredentialLookup, C: MonotonicClock> LbSigningKeyProvider<L, C> {
                     buckets.clone(),
                     actions.iter().map(|a| a.as_str().into()).collect(),
                 )
-                .ok_or_else(|| fail(auz::AUZ_PROVIDER_UNAVAILABLE))?,
+                .ok_or_else(|| fail(auz::AUZ_DEPENDENCY_UNAVAILABLE))?,
             ),
         };
         let entry = Entry {
@@ -905,7 +907,9 @@ mod tests {
         assert!(ask(&p, &endpoint(3), "NXAKID").is_ok());
     }
 
-    /// DENY: an answer outside its shape (65 buckets) fails closed.
+    /// DENY: an answer outside its shape (65 buckets) fails closed, as CP-019's failure `AUZ_DEPENDENCY_UNAVAILABLE`
+    /// (fix round 3, LOW-1: never `AUZ_PROVIDER_UNAVAILABLE`, SEAM-14 §6's external authentication provider).
+    /// PRESERVE: the same restricted answer within its shape is granted, its restriction carried.
     #[test]
     fn an_answer_outside_its_shape_fails_closed() {
         let clock = Clock::default();
@@ -917,9 +921,18 @@ mod tests {
         let p = LbSigningKeyProvider::new(&d, &clock);
         assert_eq!(
             code(ask(&p, &endpoint(2), "NXAKID")),
-            auz::AUZ_PROVIDER_UNAVAILABLE
+            auz::AUZ_DEPENDENCY_UNAVAILABLE
         );
         assert_eq!(p.counters().0, 0);
+        let clock = Clock::default();
+        let d = Double::new(Reply::Ok {
+            ns: 2,
+            restricted: true,
+            oversize: false,
+        });
+        let p = LbSigningKeyProvider::new(&d, &clock);
+        let grant = ask(&p, &endpoint(2), "NXAKID").expect("PRESERVE: within its shape");
+        assert!(grant.restriction.is_some(), "the restriction is carried");
     }
 
     /// DENY: a lookup error passes through unchanged and is never cached.

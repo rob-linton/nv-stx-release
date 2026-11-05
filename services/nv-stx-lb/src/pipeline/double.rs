@@ -21,7 +21,7 @@ use nv_stx_metadata::lb_adapter::{
 use nv_stx_rpc::proto;
 use nv_stx_rpc::status::RpcStatus;
 use nv_stx_types::generation::CredentialGeneration;
-use nv_stx_types::id::{CredentialId, NamespaceId, PrincipalId};
+use nv_stx_types::id::{BucketId, CredentialId, NamespaceId, PrincipalId};
 use nv_stx_types::profile::Selection;
 use nv_stx_types::{CredentialRef, PolicyGuardKey};
 use prost::Message as _;
@@ -75,6 +75,9 @@ pub(crate) struct Double {
     pub(crate) policy_codes: Vec<ErrorCode>,
     /// After a mismatch: the answers to the later lookups of an access key, in order (a rotated secret, or a refusal).
     pub(crate) later: Mutex<Vec<(String, Result<String, ErrorCode>)>>,
+    /// The credential restrictions its grants carry: (access key, bucket IDs, action texts); a key not listed is
+    /// unrestricted (`None`).
+    pub(crate) restrictions: Vec<(String, Vec<[u8; 16]>, Vec<String>)>,
     /// What it saw: (method, namespace) per request.
     pub(crate) seen: Mutex<Vec<(u32, Vec<u8>)>>,
 }
@@ -194,6 +197,7 @@ impl Double {
             selection: Sel::None,
             policy_codes: Vec::new(),
             later: Mutex::new(Vec::new()),
+            restrictions: Vec::new(),
             seen: Mutex::new(Vec::new()),
         }
     }
@@ -226,16 +230,22 @@ impl Double {
             s.iter().filter(|(m, _)| *m == READ_POLICY_STATE).count()
         };
         match method {
-            LOOKUP_CREDENTIAL => self.lookup(body),
+            LOOKUP_CREDENTIAL => self.lookup(namespace, body),
             READ_POLICY_STATE => self.policy(namespace, body, policy_index - 1),
             m => panic!("harness: META method {m}"),
         }
     }
 
-    fn lookup(&self, body: &[u8]) -> Vec<u8> {
+    /// A lookup keyed by (envelope namespace, access key), as CP-019's (SEAM-14 §3.8 binding check 1): a key that exists
+    /// only in another namespace is unknown here, exactly as one that exists nowhere.
+    fn lookup(&self, namespace: &[u8], body: &[u8]) -> Vec<u8> {
         let req = wire::decode_lookup_credential(body).expect("harness: the lb's LookupCredential");
         let akid = String::from_utf8(req.access_key_id.clone()).expect("ascii");
-        let Some(c) = self.creds.iter().find(|c| c.akid == akid) else {
+        let Some(c) = self
+            .creds
+            .iter()
+            .find(|c| c.akid == akid && c.namespace.as_slice() == namespace)
+        else {
             return failed(nv_stx_errors::auz::AUZ_CREDENTIAL_UNKNOWN);
         };
         let mut secret = c.secret.clone();
@@ -271,7 +281,17 @@ impl Double {
             },
             principal: PrincipalId::from_bytes(c.principal).expect("principal"),
             namespace_id: NamespaceId::from_bytes(c.namespace).expect("namespace"),
-            restriction: None,
+            restriction: self.restrictions.iter().find(|(k, _, _)| *k == c.akid).map(
+                |(_, buckets, actions)| {
+                    (
+                        buckets
+                            .iter()
+                            .map(|b| BucketId::from_bytes(*b).expect("bucket"))
+                            .collect(),
+                        actions.clone(),
+                    )
+                },
+            ),
             not_after_ms: NOT_AFTER_MS,
         };
         let bytes = wire::encode_credential_answer(&a).expect("harness: a credential answer");
@@ -310,11 +330,15 @@ impl Double {
             self.buckets
                 .iter()
                 .find(|(ns, b, _)| ns.as_slice() == namespace && b == name)
-                .map(|(_, _, o)| *o)
+                .map(|(_, b, o)| (bucket_id(namespace, b), *o))
         });
         match owner {
-            Some(o) => {
+            Some((id, o)) => {
                 a.bucket_owner = Some(PrincipalId::from_bytes(o).expect("owner"));
+                // each bucket answers its own ID (the golden context otherwise unchanged)
+                if let Some(ctx) = a.bucket.as_mut() {
+                    ctx.bucket = BucketId::from_bytes(id).expect("bucket id");
+                }
             }
             None => {
                 // absent in this namespace, whether it exists elsewhere or nowhere: the same answer (SEAM-03 §3.16)
@@ -341,6 +365,16 @@ impl Double {
         };
         ok(proto::response_envelope::Body::PolicyStateAnswer(bytes))
     }
+}
+
+/// The bucket ID the double answers for (namespace, name): distinct per bucket, never zero.
+pub(crate) fn bucket_id(namespace: &[u8], name: &[u8]) -> [u8; 16] {
+    let mut id = [0x6Bu8; 16];
+    for (i, b) in namespace.iter().chain(name.iter()).enumerate() {
+        id[i % 16] ^= b.rotate_left(u32::try_from(i / 16).expect("small") % 8);
+    }
+    id[0] |= 1;
+    id
 }
 
 /// A credential id derived from the access key (distinct per key, never zero).

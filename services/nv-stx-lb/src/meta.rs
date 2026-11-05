@@ -100,12 +100,13 @@ impl MetaError {
     }
 
     /// The SEAM-20 code of a credential lookup that failed this way (the signing path's codes): storage's own code
-    /// unchanged; an answer outside its shape `AUZ_PROVIDER_UNAVAILABLE` (as the cache's own shape check); no answer
-    /// `AUZ_DEPENDENCY_UNAVAILABLE` (the uncached path's 503 in an outage).
+    /// unchanged; an answer outside its shape `AUZ_DEPENDENCY_UNAVAILABLE` (CP-019 failed; as the cache's own shape
+    /// check; never `AUZ_PROVIDER_UNAVAILABLE`, which SEAM-14 §6 keeps for an external authentication provider); no
+    /// answer `AUZ_DEPENDENCY_UNAVAILABLE` (the uncached path's 503 in an outage).
     pub(crate) fn credential_code(&self) -> ErrorCode {
         match self {
             MetaError::Peer { error, .. } => error.code,
-            MetaError::Malformed { .. } => auz::AUZ_PROVIDER_UNAVAILABLE,
+            MetaError::Malformed { .. } => auz::AUZ_DEPENDENCY_UNAVAILABLE,
             MetaError::Refused { status, .. } => refused_code(*status),
             MetaError::Timeout | MetaError::Lost(_) => auz::AUZ_DEPENDENCY_UNAVAILABLE,
         }
