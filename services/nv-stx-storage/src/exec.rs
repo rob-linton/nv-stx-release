@@ -68,6 +68,9 @@ pub(crate) mod bed_authority;
 mod credits;
 mod currency;
 pub(crate) mod entropy;
+// D9-3 plan §21.8 (nv-stx's ruling (b) on the Q5 guard): the PUT executor is test-only, so no product code can name a
+// `put` item and the compiler is the fence; the slice that serves a PUT (E5/S8 or D9-4) flips this cfg
+#[cfg(test)]
 pub(crate) mod put;
 // the D9-3b PUT tests (`exec/put_tests.rs`) are a child of `tests`, so they share its fixtures
 #[cfg(test)]
