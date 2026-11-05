@@ -150,7 +150,7 @@ fn host(t: u64) -> Value {
 }
 
 fn props(cgroup: &str, ingress: u64, egress: u64) -> Value {
-    json!({"LoadState": "loaded", "ActiveState": "active", "InvocationID": format!("inv-{}", cgroup.len()),
+    json!({"LoadState": "loaded", "ActiveState": "active", "InvocationID": format!("inv-{cgroup}"),
            "NRestarts": "0", "IPAccounting": "yes", "IPIngressBytes": ingress.to_string(),
            "IPEgressBytes": egress.to_string(), "ControlGroup": format!("/{cgroup}")})
 }
@@ -984,13 +984,10 @@ fn a_gap_a_heartbeat_or_a_baseline_restart_is_never_a_pass() {
     }
     s[END]["host"]["stat_t"] = json!("HUGE");
     let o = score_text(&r, &s, to_huge);
-    assert_eq!(o.rc, 0, "{}", o.err);
-    assert_eq!(
-        status(&o.doc, "throttle"),
-        "NoData",
-        "{}",
-        o.doc["conditions"]["throttle"]
-    );
+    // (#672 round 17, the closed schema: a stat_t that is not a finite number is malformed, exit 3 naming it, where
+    // it was a stale source, exit 0 with throttle NoData; the same NO DATA weight)
+    assert_eq!(o.rc, 3, "{}", o.err);
+    assert!(o.err.contains("stat_t"), "{}", o.err);
     // check-gaps G10-1 (round 10; also check-your-work CYW-R10-1/2, check-security INFO-2/3): an integer reading
     // outside u64 is malformed, never a reading: a 401-digit cur_khz and a 2**64 mem_available scored met. The samples
     // are not scored, exit 3. PRESERVE (paired): mem_available u64::MAX is a reading
@@ -1059,12 +1056,14 @@ fn a_gap_a_heartbeat_or_a_baseline_restart_is_never_a_pass() {
     // bottom (2**64 10 deep exits 3, 0 there is scored), never a RecursionError traceback (exit 1). Round 12
     // (check-security SEC-R12-1/2, check-your-work CYW-R12-1/2, check-gaps G12-2/3): a record nested deeper than 32 is
     // malformed (records are a few levels deep), exit 3 on every Python, whatever depth its JSON parser takes (40
-    // deep, 100 000 deep), so the report never echoes a value too deep to write
+    // deep, 100 000 deep), so the report never echoes a value too deep to write. Round 17 (the closed schema): `extra`
+    // is a key the sampler never writes, so "0" 10 deep there is malformed too (it was scored, exit 0). Each case
+    // names the rule that refused it (the u64 and depth walk runs first), so no rule masks another
     for (bottom, depth, want) in [
-        ("18446744073709551616", 10, 3),
-        ("0", 10, 0),
-        ("0", 40, 3),
-        ("0", 100_000, 3),
+        ("18446744073709551616", 10, "outside u64"),
+        ("0", 10, "unknown key 'extra'"),
+        ("0", 40, "nested deeper"),
+        ("0", 100_000, "nested deeper|recursion"),
     ] {
         let mut s = samples();
         s[5]["extra"] = json!("DEEP");
@@ -1075,7 +1074,12 @@ fn a_gap_a_heartbeat_or_a_baseline_restart_is_never_a_pass() {
                 &format!("{}{bottom}{}", "[".repeat(depth), "]".repeat(depth)),
             )
         });
-        assert_eq!(o.rc, want, "{bottom} nested {depth} deep: {}", o.err);
+        assert_eq!(o.rc, 3, "{bottom} nested {depth} deep: {}", o.err);
+        assert!(
+            want.split('|').any(|w| o.err.contains(w)),
+            "{bottom} nested {depth} deep names {want}: {}",
+            o.err
+        );
     }
     // check-gaps G-4 (round 8): a negative disk floor is refused like the other floors
     let mut r = run_def(&d.join("hb"));
@@ -1164,6 +1168,22 @@ fn a_gap_a_heartbeat_or_a_baseline_restart_is_never_a_pass() {
         let (rc, _, err) = fit(&["score", rp.to_str().unwrap(), sp.to_str().unwrap()], &[]);
         assert_eq!(rc, 2, "{what}: {err}");
         assert!(!err.contains("Traceback"), "{what}: {err}");
+        // (round 17: each row names the rule that refused it, so the closed schema cannot mask another rule)
+        let want = match what {
+            "a disk path named twice" => "disk path",
+            "a disk path that is an integer" => "disks.0.path",
+            "a disk entry that is not an object" => "disks.0",
+            "disks that are not a list" => "disks",
+            "a unit name that is an integer" | "a unit name that is empty" => "units.0.name",
+            "a unit entry that is not an object" => "units.0",
+            "an integer outside u64" => "outside u64",
+            "nesting 40 deep" => "nested deeper",
+            _ => "nested deeper|recursion",
+        };
+        assert!(
+            want.split('|').any(|w| err.contains(w)),
+            "{what} names {want}: {err}"
+        );
     }
     std::fs::remove_dir_all(&d).unwrap();
 }
@@ -1307,6 +1327,476 @@ fn a_restart_or_a_counter_reset_is_never_a_measured_delta() {
     std::fs::remove_dir_all(&d).unwrap();
 }
 
+type RunEdit = Box<dyn Fn(&mut Value)>;
+type SamplesEdit = Box<dyn Fn(&mut Vec<Value>)>;
+
+/// #672 round 17 (the XO's rule after five malformed -> met holes of one class, rounds 13-17): one closed schema in
+/// front of `score`. Every object is closed (an unknown key or a missing required key is malformed), every value has
+/// one exact type, identity is unique (unit name, systemd_unit, cgroup, disk path, InvocationID), the run names a
+/// core unit. A run definition that breaks a rule exits 2, samples exit 3, each naming the rule. PRESERVE (paired):
+/// the fixture, the sampler's own output (the sampler tests), and the legitimate shapes at the end.
+#[test]
+fn a_malformed_input_is_refused_by_the_closed_schema() {
+    let d = scratch("schema");
+    let run = run_def(&d.join("hb"));
+    let (rc, _, err) = score(&run, &samples());
+    assert_eq!(rc, 0, "PRESERVE: the fixture conforms: {err}");
+    let unit_n = |i: usize, k: &'static str, v: Value| -> RunEdit {
+        Box::new(move |r: &mut Value| r["units"][i][k] = v.clone())
+    };
+    let top =
+        |k: &'static str, v: Value| -> RunEdit { Box::new(move |r: &mut Value| r[k] = v.clone()) };
+    let run_rows: Vec<(&str, RunEdit, &str)> = vec![
+        (
+            "an unknown top-level key",
+            top("extra", json!(1)),
+            "unknown key 'extra'",
+        ),
+        (
+            "an unknown unit key",
+            unit_n(0, "memory", json!(1)),
+            "units.0 has an unknown key 'memory'",
+        ),
+        (
+            "an unknown disk key",
+            Box::new(|r: &mut Value| r["disks"][0]["mount"] = json!("x")),
+            "disks.0 has an unknown key 'mount'",
+        ),
+        (
+            "an unknown heartbeat key",
+            Box::new(|r: &mut Value| r["heartbeat"]["mtime"] = json!(1)),
+            "heartbeat has an unknown key 'mtime'",
+        ),
+        (
+            "a missing required key",
+            Box::new(|r: &mut Value| {
+                r.as_object_mut().unwrap().remove("reserve_bytes");
+            }),
+            "lacks 'reserve_bytes'",
+        ),
+        (
+            "a unit without a name",
+            Box::new(|r: &mut Value| {
+                r["units"][0].as_object_mut().unwrap().remove("name");
+            }),
+            "units.0 lacks 'name'",
+        ),
+        (
+            "a floor that is a float",
+            top("mem_floor_bytes", json!(1.5)),
+            "mem_floor_bytes is not an integer",
+        ),
+        (
+            "a floor that is a boolean",
+            top("reserve_bytes", json!(true)),
+            "reserve_bytes is not an integer",
+        ),
+        (
+            "a stable flag that is a string",
+            unit_n(3, "pre_run_stable_30min", json!("no")),
+            "pre_run_stable_30min is not a boolean",
+        ),
+        (
+            "a digest that is not hex",
+            top("bom_sha256", json!("abc")),
+            "bom_sha256 is not 64 lowercase hex",
+        ),
+        (
+            "a timeout of 0",
+            top("heartbeat_timeout_s", json!(0)),
+            "heartbeat_timeout_s is not a finite number > 0",
+        ),
+        (
+            "a group not in GROUPS",
+            unit_n(1, "group", json!("other")),
+            "units.1.group is not one of",
+        ),
+        (
+            "an empty preset",
+            top("preset", json!("")),
+            "preset is not a non-empty string",
+        ),
+        (
+            "stand_ins that are not a list",
+            top("stand_ins", json!("x")),
+            "stand_ins is not a list",
+        ),
+        ("no units", top("units", json!([])), "units is empty"),
+        (
+            "a heartbeat that is not an object",
+            top("heartbeat", json!("x")),
+            "heartbeat is not an object",
+        ),
+        (
+            "a shared systemd_unit (SEC-R20-1)",
+            unit_n(2, "systemd_unit", json!("nv-stx-agent.service")),
+            "shares systemd_unit",
+        ),
+        (
+            "a shared cgroup",
+            unit_n(2, "cgroup", json!("nvstx.slice/agent")),
+            "shares cgroup",
+        ),
+        (
+            "a shared cgroup, a leading /",
+            unit_n(2, "cgroup", json!("/nvstx.slice/agent")),
+            "shares cgroup",
+        ),
+        (
+            "a shared cgroup, a leading //",
+            unit_n(2, "cgroup", json!("//nvstx.slice/agent")),
+            "shares cgroup",
+        ),
+        (
+            "a disk path alias /data/",
+            Box::new(
+                |r: &mut Value| r["disks"] = json!([{"path": "/data", "floor_bytes": 200 * GIB}, {"path": "/data/", "floor_bytes": 1}]),
+            ),
+            "the same path",
+        ),
+        (
+            "a disk path alias //data",
+            Box::new(
+                |r: &mut Value| r["disks"] = json!([{"path": "/data", "floor_bytes": 200 * GIB}, {"path": "//data", "floor_bytes": 1}]),
+            ),
+            "the same path",
+        ),
+        (
+            "a disk path alias /./data",
+            Box::new(
+                |r: &mut Value| r["disks"] = json!([{"path": "/data", "floor_bytes": 200 * GIB}, {"path": "/./data", "floor_bytes": 1}]),
+            ),
+            "the same path",
+        ),
+        (
+            "a disk path with ..",
+            Box::new(|r: &mut Value| r["disks"][0]["path"] = json!("/data/../x")),
+            "'..'",
+        ),
+        (
+            "a relative disk path",
+            Box::new(|r: &mut Value| r["disks"][0]["path"] = json!("data")),
+            "absolute",
+        ),
+        (
+            "no core unit (the XO's ruling)",
+            unit_n(0, "group", json!("role")),
+            "no core unit",
+        ),
+        (
+            "a unit name twice",
+            unit_n(2, "name", json!("lb")),
+            "shares name 'lb'",
+        ),
+    ];
+    for (what, edit, want) in &run_rows {
+        let mut r = run_def(&d.join("hb"));
+        edit(&mut r);
+        let (rc, _, err) = score(&r, &samples());
+        assert_eq!(rc, 2, "{what}: {err}");
+        assert!(err.contains(want), "{what} names {want}: {err}");
+    }
+    let at = |i: usize, f: fn(&mut Value)| -> SamplesEdit {
+        Box::new(move |s: &mut Vec<Value>| f(&mut s[i]))
+    };
+    let samples_rows: Vec<(&str, SamplesEdit, String)> = vec![
+        (
+            "an unknown start key",
+            at(0, |x| x["extra"] = json!(1)),
+            "record 0 has an unknown key 'extra'".into(),
+        ),
+        (
+            "an unknown sample key",
+            at(3, |x| x["extra"] = json!(1)),
+            "record 3 has an unknown key 'extra'".into(),
+        ),
+        (
+            "an unknown end key",
+            at(END, |x| x["extra"] = json!(1)),
+            format!("record {END} has an unknown key 'extra'"),
+        ),
+        (
+            "an unknown host key",
+            at(3, |x| x["host"]["temp"] = json!(1)),
+            "host has an unknown key 'temp'".into(),
+        ),
+        (
+            "an unknown unit reading",
+            at(3, |x| x["units"]["agent"]["extra"] = json!(1)),
+            "units.agent has an unknown key 'extra'".into(),
+        ),
+        (
+            "an unknown cpu field",
+            at(3, |x| x["host"]["cpus"]["cpu0"]["x"] = json!(1)),
+            "cpus.cpu0 has an unknown key 'x'".into(),
+        ),
+        (
+            "an unknown cooling field",
+            at(3, |x| {
+                x["host"]["cooling"]["cooling_device0"]["x"] = json!(1)
+            }),
+            "cooling.cooling_device0 has an unknown key 'x'".into(),
+        ),
+        (
+            "an unknown throttle count",
+            at(3, |x| {
+                x["host"]["throttle_counts"]["cpu0"]["power_limit_count"] = json!(1)
+            }),
+            "throttle_counts.cpu0 has an unknown key 'power_limit_count'".into(),
+        ),
+        (
+            "an unknown systemd prop",
+            at(0, |x| x["systemd"]["agent"]["Foo"] = json!("x")),
+            "systemd.agent has an unknown key 'Foo'".into(),
+        ),
+        (
+            "a host reading missing",
+            at(3, |x| {
+                x["host"].as_object_mut().unwrap().remove("oom_kill");
+            }),
+            "host lacks 'oom_kill'".into(),
+        ),
+        (
+            "a unit reading missing",
+            at(3, |x| {
+                x["units"]["agent"]
+                    .as_object_mut()
+                    .unwrap()
+                    .remove("memory_current");
+            }),
+            "units.agent lacks 'memory_current'".into(),
+        ),
+        (
+            "a start key missing",
+            at(0, |x| {
+                x.as_object_mut().unwrap().remove("cgroup_root");
+            }),
+            "lacks 'cgroup_root'".into(),
+        ),
+        (
+            "a reading that is a string",
+            at(3, |x| x["units"]["agent"]["memory_current"] = json!("1")),
+            "units.agent.memory_current is not an integer or null".into(),
+        ),
+        (
+            "a reading that is a float",
+            at(3, |x| x["host"]["mem_available"] = json!(1.5)),
+            "host.mem_available is not an integer or null".into(),
+        ),
+        (
+            "a phase that is a number",
+            at(3, |x| x["phase"] = json!(5)),
+            "phase is not a string".into(),
+        ),
+        (
+            "test_overrides a string",
+            at(0, |x| x["test_overrides"] = json!("no")),
+            "test_overrides is not a boolean".into(),
+        ),
+        (
+            "an unknown unavailable reason",
+            at(3, |x| {
+                x["host"]["unavailable"] = json!({"mem_available": "nope"})
+            }),
+            "unavailable.mem_available is not one of".into(),
+        ),
+        (
+            "a stamp that is a string",
+            at(3, |x| x["t"] = json!("x")),
+            "record 3.t is not a finite number".into(),
+        ),
+        (
+            "a unit the run does not name",
+            at(3, |x| x["units"]["kubelet"] = unit(3)),
+            "units has an unknown key 'kubelet'".into(),
+        ),
+        (
+            "a unit the run names, missing",
+            at(3, |x| {
+                x["units"].as_object_mut().unwrap().remove("lb");
+            }),
+            "units lacks 'lb'".into(),
+        ),
+        (
+            "a systemd entry the run does not name",
+            at(0, |x| {
+                x["systemd"]["kubelet"] = x["systemd"]["sshd"].clone()
+            }),
+            "systemd has an unknown key 'kubelet'".into(),
+        ),
+        (
+            "a systemd entry missing",
+            at(END, |x| {
+                x["systemd"].as_object_mut().unwrap().remove("lb");
+            }),
+            "systemd lacks 'lb'".into(),
+        ),
+        (
+            "a disk the run does not name",
+            at(3, |x| x["host"]["disk_free"]["/other"] = json!(1)),
+            "disk_free has an unknown key '/other'".into(),
+        ),
+        (
+            "a disk the run names, missing",
+            at(3, |x| {
+                x["host"]["disk_free"]
+                    .as_object_mut()
+                    .unwrap()
+                    .remove("/data");
+            }),
+            "disk_free lacks '/data'".into(),
+        ),
+        (
+            "systemd_unavailable for a unit the run does not name",
+            at(0, |x| {
+                x["systemd_unavailable"]["kubelet"] = json!("systemctl-failed")
+            }),
+            "systemd_unavailable has an unknown key 'kubelet'".into(),
+        ),
+        (
+            "systemd_unavailable with another reason",
+            at(0, |x| x["systemd_unavailable"]["sshd"] = json!("x")),
+            "systemd_unavailable.sshd is not one of".into(),
+        ),
+        (
+            "a cpus key that is not a CPU",
+            at(3, |x| {
+                x["host"]["cpus"]["gpu0"] = x["host"]["cpus"]["cpu0"].clone()
+            }),
+            "a key 'gpu0'".into(),
+        ),
+        (
+            "a cooling key that is not a cooling device",
+            at(3, |x| {
+                x["host"]["cooling"]["fan0"] = x["host"]["cooling"]["cooling_device0"].clone()
+            }),
+            "a key 'fan0'".into(),
+        ),
+        (
+            "two units with one InvocationID (M3: an alias)",
+            at(0, |x| {
+                x["systemd"]["storage"]["InvocationID"] =
+                    x["systemd"]["agent"]["InvocationID"].clone()
+            }),
+            "InvocationID".into(),
+        ),
+        (
+            "a start record in the middle",
+            at(3, |x| x["kind"] = json!("start")),
+            "record 3.kind is not one of".into(),
+        ),
+        (
+            "another schema",
+            at(0, |x| x["schema"] = json!("x")),
+            "schema is not one of".into(),
+        ),
+        (
+            "imported_sha256 not an object",
+            at(0, |x| x["imported_sha256"] = json!("x")),
+            "imported_sha256 is not an object".into(),
+        ),
+        (
+            "a binding that is not a string",
+            at(0, |x| x["run_definition_sha256"] = json!(7)),
+            "run_definition_sha256 is not a string".into(),
+        ),
+    ];
+    for (what, edit, want) in &samples_rows {
+        let mut s = samples();
+        edit(&mut s);
+        let (rc, _, err) = score(&run, &s);
+        assert_eq!(rc, 3, "{what}: {err}");
+        assert!(err.contains(want.as_str()), "{what} names {want}: {err}");
+    }
+    // a record that is not an object (a JSON list where a sample stands)
+    let o = score_text(&run, &samples(), |b: String| {
+        b.lines()
+            .enumerate()
+            .map(|(i, l)| {
+                if i == 3 {
+                    "[]\n".to_owned()
+                } else {
+                    l.to_owned() + "\n"
+                }
+            })
+            .collect()
+    });
+    assert_eq!(o.rc, 3, "a record that is a list: {}", o.err);
+    assert!(
+        o.err.contains("record 3 is not an object"),
+        "a record that is a list names record 3 is not an object: {}",
+        o.err
+    );
+    // M-a: an empty samples file and a start-only one are no run (placement: at least 2 records, START first, END last)
+    for (what, keep) in [
+        ("an empty samples file", 0),
+        ("a start-only samples file", 1),
+    ] {
+        let o = score_text(&run, &samples(), |b: String| {
+            b.lines().take(keep).map(|l| l.to_owned() + "\n").collect()
+        });
+        assert_eq!(o.rc, 3, "{what}: {}", o.err);
+        assert!(o.err.contains("start or end record"), "{what}: {}", o.err);
+    }
+    // PRESERVE (paired), each a shape the sampler or a real run definition can write
+    let ok = |r: &Value, s: &[Value], what: &str| -> Value {
+        let (rc, doc, err) = score(r, s);
+        assert_eq!(rc, 0, "PRESERVE {what}: {err}");
+        doc
+    };
+    let mut r = run_def(&d.join("hb"));
+    r["units"][2]["cgroup"] = json!("nvstx.slice/agent/storage");
+    ok(&r, &samples(), "a cgroup nested under another unit's");
+    let mut r = run_def(&d.join("hb"));
+    r["disks"] =
+        json!([{"path": "/data", "floor_bytes": GIB}, {"path": "/data2", "floor_bytes": GIB}]);
+    let mut s = samples();
+    for line in &mut s {
+        line["host"]["disk_free"]["/data2"] = json!(100 * GIB);
+    }
+    ok(&r, &s, "two distinct disk paths");
+    let mut s = samples();
+    for line in &mut s {
+        line["host"]["stat_t"] = Value::Null;
+    }
+    ok(&run, &s, "stat_t null in every record");
+    let mut s = samples();
+    for u in ["sshd", "lb"] {
+        s[END]["systemd"][u] = Value::Null;
+        s[END]["systemd_unavailable"][u] = json!("systemctl-failed");
+    }
+    ok(&run, &s, "two units whose systemctl call failed");
+    let mut s = samples();
+    for u in ["sshd", "lb"] {
+        s[0]["systemd"][u]["InvocationID"] = json!("");
+    }
+    ok(&run, &s, "two units with an empty InvocationID");
+    // the XO's ruling: a group with no member units reports null totals, never 0. PRESERVE: a group with members sums
+    let mut r = run_def(&d.join("hb"));
+    r["units"][1]["group"] = json!("baseline");
+    r["units"][2]["group"] = json!("baseline");
+    let doc = ok(&r, &samples(), "no role unit");
+    for k in ["cpu_s_per_s_mean", "peak_rss_bytes", "peak_charge_bytes"] {
+        assert_eq!(
+            doc["groups"]["role"][k],
+            Value::Null,
+            "an empty group's {k}: {}",
+            doc["groups"]
+        );
+        assert!(
+            doc["groups"]["core"][k].is_number(),
+            "core {k}: {}",
+            doc["groups"]
+        );
+    }
+    assert_eq!(
+        doc["groups"]["role"]["reason"], "no-units",
+        "{}",
+        doc["groups"]
+    );
+    std::fs::remove_dir_all(&d).unwrap();
+}
+
 /// H2 and M3: every runnable phase needs samples; the compared phases need enough of them.
 #[test]
 fn a_run_that_did_not_cover_its_phases_is_never_scored_in_full() {
@@ -1398,6 +1888,13 @@ fn a_thermal_or_frequency_throttle_excludes_the_run() {
         );
         assert_eq!(doc["verdict"], "NoData", "{why}");
         doc
+    };
+    // #672 round 17 (the XO's closed-schema rule): a throttle source of a type the sampler never writes is malformed,
+    // exit 3 (NO DATA) naming the field, where it was a stale source (exit 0, throttle NoData): the same NO DATA weight
+    let malformed = |s: &[Value], why: &str, path: &str| {
+        let (rc, _, err) = score(&run, s);
+        assert_eq!(rc, 3, "{why}: {err}");
+        assert!(err.contains(path), "{why}: the error names {path}: {err}");
     };
     // a cooling device that can signal, active in one sample
     let mut s = samples();
@@ -1549,10 +2046,20 @@ fn a_thermal_or_frequency_throttle_excludes_the_run() {
     }
     let doc = nodata(&s, "a throttle count on a CPU online mid-run grew");
     assert_eq!(doc["throttled"], true);
+    // (round 17: the new counter is one the sampler writes, cpu0's package count absent in records 0-3)
     let mut s = samples();
-    for (k, line) in s.iter_mut().enumerate().skip(4) {
-        line["host"]["throttle_counts"]["cpu0"]["power_limit_count"] =
-            json!(if k < 9 { 1 } else { 3 });
+    for (k, line) in s.iter_mut().enumerate() {
+        let counts = line["host"]["throttle_counts"]["cpu0"]
+            .as_object_mut()
+            .unwrap();
+        if k < 4 {
+            counts.remove("package_throttle_count");
+        } else {
+            counts.insert(
+                "package_throttle_count".to_owned(),
+                json!(if k < 9 { 1 } else { 3 }),
+            );
+        }
     }
     let doc = nodata(&s, "a new counter on a start CPU grew");
     assert_eq!(doc["throttled"], true);
@@ -1642,12 +2149,18 @@ fn a_thermal_or_frequency_throttle_excludes_the_run() {
     // later: stale, never skipped
     let mut s = samples();
     s[0]["host"]["throttle_counts"]["cpu3"] = json!("garbage");
-    let doc = nodata(&s, "a malformed count entry at the start");
-    assert_eq!(doc["conditions"]["throttle"]["reason"], "source-stale");
+    malformed(
+        &s,
+        "a malformed count entry at the start",
+        "throttle_counts.cpu3",
+    );
     let mut s = samples();
     s[5]["host"]["throttle_counts"]["cpu3"] = json!([1]);
-    let doc = nodata(&s, "a malformed count entry mid-run");
-    assert_eq!(doc["conditions"]["throttle"]["reason"], "source-stale");
+    malformed(
+        &s,
+        "a malformed count entry mid-run",
+        "throttle_counts.cpu3",
+    );
     // check-security INFO-D (round 5): a CPU whose /proc/stat counters go down is stale, a start source or not
     let mut s = samples();
     for (k, line) in s.iter_mut().enumerate().skip(1) {
@@ -1718,37 +2231,55 @@ fn a_thermal_or_frequency_throttle_excludes_the_run() {
     for bad in [json!([]), json!(0), Value::Null] {
         let mut s = samples();
         s[0]["host"]["throttle_counts"] = bad.clone();
-        let doc = nodata(&s, &format!("throttle_counts {bad} at the start"));
-        assert_eq!(doc["conditions"]["throttle"]["reason"], "source-stale");
+        malformed(
+            &s,
+            &format!("throttle_counts {bad} at the start"),
+            "host.throttle_counts",
+        );
     }
     // check-security INFO-3 (round 6): a count or CPU field that is present and not an integer is stale, also with no
     // `unavailable` entry
     let mut s = samples();
     s[4]["host"]["throttle_counts"]["cpu2"] = json!({"core_throttle_count": "9"});
-    let doc = nodata(&s, "a count that is a string");
-    assert_eq!(doc["conditions"]["throttle"]["reason"], "source-stale");
+    malformed(
+        &s,
+        "a count that is a string",
+        "throttle_counts.cpu2.core_throttle_count",
+    );
     let mut s = samples();
     s[4]["host"]["cpus"]["cpu3"] =
         json!({"cur_khz": "x", "max_khz": 3_000_000, "busy": 400, "idle": 100});
-    let doc = nodata(&s, "a CPU field that is not an integer");
-    assert_eq!(doc["conditions"]["throttle"]["reason"], "source-stale");
+    malformed(
+        &s,
+        "a CPU field that is not an integer",
+        "cpus.cpu3.cur_khz",
+    );
     // check-gaps D-a / check-your-work 2 (round 7): a cooling device that was no source at the start, with a value that
     // is not an integer or an entry that is not a mapping, is stale, never skipped
     let mut s = samples();
     s[5]["host"]["cooling"]["cooling_device9"] = json!({"cur": "1", "max": 3});
-    let doc = nodata(&s, "a mid-run cooling device with a string cur");
-    assert_eq!(doc["conditions"]["throttle"]["reason"], "source-stale");
+    malformed(
+        &s,
+        "a mid-run cooling device with a string cur",
+        "cooling.cooling_device9.cur",
+    );
     let mut s = samples();
     s[6]["host"]["cooling"]["cooling_device8"] = json!("x");
-    let doc = nodata(&s, "a mid-run cooling entry that is not a mapping");
-    assert_eq!(doc["conditions"]["throttle"]["reason"], "source-stale");
+    malformed(
+        &s,
+        "a mid-run cooling entry that is not a mapping",
+        "cooling.cooling_device8",
+    );
     // check-your-work 1 (round 7): a top-level cpus or cooling that is present and not a mapping, even an empty one,
     // is stale, never "no source"
     for (key, bad) in [("cpus", json!([])), ("cooling", Value::Null)] {
         let mut s = samples();
         s[0]["host"][key] = bad.clone();
-        let doc = nodata(&s, &format!("{key} {bad} at the start"));
-        assert_eq!(doc["conditions"]["throttle"]["reason"], "source-stale");
+        malformed(
+            &s,
+            &format!("{key} {bad} at the start"),
+            &format!("host.{key}"),
+        );
     }
     // check-gaps D-b / check-your-work 6 (round 7): host.stat_t is used only when every record carries one: a set
     // with one record missing it is stale
@@ -1790,8 +2321,7 @@ fn a_thermal_or_frequency_throttle_excludes_the_run() {
         line["host"]["throttle_counts"] = json!({});
     }
     s[5]["host"]["throttle_counts"] = json!([]);
-    let doc = nodata(&s, "throttle_counts [] mid-run");
-    assert_eq!(doc["conditions"]["throttle"]["reason"], "source-stale");
+    malformed(&s, "throttle_counts [] mid-run", "host.throttle_counts");
     // check-security T6d (round 7): a mid-run CPU with a null field and no `unavailable` entry is stale, never
     // skipped; and an `unavailable` that is not a mapping hides which source was unreadable: stale
     let mut s = samples();
@@ -1801,8 +2331,7 @@ fn a_thermal_or_frequency_throttle_excludes_the_run() {
     assert_eq!(doc["conditions"]["throttle"]["reason"], "source-stale");
     let mut s = samples();
     s[4]["host"]["unavailable"] = json!("cpus.cpu0.busy");
-    let doc = nodata(&s, "unavailable that is not a mapping");
-    assert_eq!(doc["conditions"]["throttle"]["reason"], "source-stale");
+    malformed(&s, "unavailable that is not a mapping", "host.unavailable");
     // check-gaps G-1 / check-your-work M1 / check-security LOW-1 (round 8): the start record gets the same checks: a
     // start count "5" with 9 in every later record would make 9 the baseline and hide the growth; a start cpufreq
     // field "x" and a null start cooling cur with no `unavailable` entry would drop the source unseen. Each stale
@@ -1811,12 +2340,14 @@ fn a_thermal_or_frequency_throttle_excludes_the_run() {
     for line in &mut s[1..] {
         line["host"]["throttle_counts"]["cpu0"]["core_throttle_count"] = json!(9);
     }
-    let doc = nodata(&s, "a start count \"5\", 9 afterwards");
-    assert_eq!(doc["conditions"]["throttle"]["reason"], "source-stale");
+    malformed(
+        &s,
+        "a start count \"5\", 9 afterwards",
+        "throttle_counts.cpu0.core_throttle_count",
+    );
     let mut s = samples();
     s[0]["host"]["cpus"]["cpu0"]["cur_khz"] = json!("x");
-    let doc = nodata(&s, "a start cpufreq field \"x\"");
-    assert_eq!(doc["conditions"]["throttle"]["reason"], "source-stale");
+    malformed(&s, "a start cpufreq field \"x\"", "cpus.cpu0.cur_khz");
     let mut s = samples();
     s[0]["host"]["cooling"]["cooling_device0"]["cur"] = Value::Null;
     let doc = nodata(&s, "a null start cooling cur with no unavailable entry");
@@ -2073,7 +2604,7 @@ fn the_sampler_records_units_host_and_throttle_sources() {
         "#!/bin/sh\nfor a; do u=$a; done\ncase $u in\n\
          nv-stx-lb.service) cg=/nvstx.slice/lb;;\nnv-stx-agent.service) cg=/nvstx.slice/agent;;\n\
          *) echo LoadState=not-found; echo ActiveState=inactive; echo InvocationID=; echo NRestarts=0; exit 0;;\nesac\n\
-         echo LoadState=loaded\necho ActiveState=active\necho InvocationID=0123abcd\necho NRestarts=0\n\
+         echo LoadState=loaded\necho ActiveState=active\necho InvocationID=inv-$u\necho NRestarts=0\n\
          echo IPAccounting=yes\necho IPIngressBytes=100\necho IPEgressBytes=200\necho ControlGroup=$cg\n",
     );
     std::fs::write(d.join("hb"), "").unwrap();
