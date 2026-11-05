@@ -41,8 +41,8 @@ use nv_stx_metadata::authority::{
 };
 use nv_stx_metadata::lb_adapter::wire;
 use nv_stx_metadata::lb_adapter::{
-    BucketPolicyState, CredentialAnswer, GuardRead, NamespaceAuthorityView, PolicyStateAnswer,
-    ReadAudit, SigningKey,
+    BucketPolicyState, CredentialAnswer, GuardRead, MembershipFact, NamespaceAuthorityView,
+    PolicyStateAnswer, ReadAudit, SigningKey,
 };
 use nv_stx_metadata::records::credential::{
     CredentialKind as StoredKind, CredentialState as StoredState, S3CredentialBody,
@@ -60,6 +60,7 @@ use nv_stx_types::generation::{
 use nv_stx_types::id::{
     BucketId, ClusterId, CredentialId, EndpointId, NamespaceProfileId, NodeId, PrincipalId,
 };
+use nv_stx_types::principal::{PrincipalHome, PrincipalKind};
 use nv_stx_types::profile::TrustClass;
 use nv_stx_types::topology::InstanceRef;
 use nv_stx_types::{
@@ -188,6 +189,17 @@ pub trait GuardStandIns: seal::Sealed + Send + Sync {
         scope: &NamespaceScope,
         principal: &PrincipalId,
     ) -> Option<NonZeroU64>;
+    /// (SEAM-03 0.32) The principal's kind, home and membership state as `scope`'s namespace mirror holds them, from
+    /// the same (namespace, principal) row as [`principal_mirror`](Self::principal_mirror), whose generation fences
+    /// them. `None` when no facts are held, which `LookupCredential` answers exactly as an unknown access key (never a
+    /// default). The default body holds none, so an implementor that serves no facts need not name it.
+    fn principal_facts(
+        &self,
+        _scope: &NamespaceScope,
+        _principal: &PrincipalId,
+    ) -> Option<PrincipalFacts> {
+        None
+    }
     /// The namespace mirror of the tenant policy generation.
     fn tenant_mirror(&self, scope: &NamespaceScope) -> Option<NonZeroU64>;
     /// The tenant root principal of `scope`'s namespace (SEAM-03 0.18; SEAM-14 §3.3 `TenantRecord.root_principal`,
@@ -201,6 +213,20 @@ pub trait GuardStandIns: seal::Sealed + Send + Sync {
     fn endpoints_of(&self, _scope: &NamespaceScope) -> Vec<(EndpointId, EndpointGeneration)> {
         Vec::new()
     }
+}
+
+/// A principal's facts in one namespace (SEAM-03 0.32 §3.16 "The principal's facts"): what `LookupCredential` adds to
+/// its answer after `derive`. All three come from one (namespace, principal) row of the endpoint's namespace mirror
+/// (OD-MD-29 item (3) until the OD-MD-24 mirror body and SEAM-14's `0x42` NamespaceMembership exist), never from the
+/// administrative `0x04` Principal record.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct PrincipalFacts {
+    /// SEAM-02 §3.6 `PrincipalKind`.
+    pub kind: PrincipalKind,
+    /// SEAM-02 §3.6 `PrincipalHome`. Passed through: the kernel refuses a tenant home outside its tenant (INV-DM-30).
+    pub home: PrincipalHome,
+    /// `Active` only when the principal and its membership in the namespace are both `Active`.
+    pub membership: MembershipFact,
 }
 
 /// The stand-in part of a [`NamespaceAuthorityView`] (SEAM-03 0.25, OD-MD-36): every field but `policy_generation`,
@@ -254,6 +280,11 @@ impl seal::Sealed for NoStandIns {}
 // SEAM-03 INV-MD-61 OD-MD-36: a release build never serves a stand-in; every value here is "not held"
 impl GuardStandIns for NoStandIns {
     fn principal_mirror(&self, _: &NamespaceScope, _: &PrincipalId) -> Option<NonZeroU64> {
+        None
+    }
+    // SEAM-03 INV-MD-61 OD-MD-29: (0.32) the product path holds no principal facts, so every key answers as unknown
+    // until the OD-MD-24 mirror records and SEAM-14's 0x42 body exist (uniform across keys: no existence oracle)
+    fn principal_facts(&self, _: &NamespaceScope, _: &PrincipalId) -> Option<PrincipalFacts> {
         None
     }
     fn tenant_mirror(&self, _: &NamespaceScope) -> Option<NonZeroU64> {
@@ -639,6 +670,7 @@ where
     E: EndpointDirectory,
     S: ServiceAssignments,
     P: PolicyStateStore,
+    G: GuardStandIns,
     O: SecretOpener,
     K: Clock,
 {
@@ -659,7 +691,10 @@ where
     ///   (0.28) Also, with the same bytes, a fault confined to one record: a stored `0x08` value that is malformed or
     ///   foreign-owned, or a sealed secret the held ring does not open. Those raise the integrity alarm (one
     ///   `tracing::error!` per record and reason per process, [`IntegrityAlarm`]), never cache anything, and never
-    ///   answer 503.
+    ///   answer 503. Also, with the same bytes, a key whose principal has no facts in the endpoint's namespace mirror
+    ///   (checked after `derive` and its per-record fault handling, so a revoked key keeps `AUZ_CREDENTIAL_REVOKED`
+    ///   and a faulted record never reaches the facts read). An `Inactive` membership is a normal answer carrying
+    ///   `Inactive`, never a refusal here.
     /// - `AUZ_CREDENTIAL_REVOKED`, `AUZ_TIME_UNTRUSTED`: from the credential authority.
     /// - the store's failure class (`MD_QUORUM_UNAVAILABLE`, …), never an answer and never "unknown".
     /// - `AUZ_DEPENDENCY_UNAVAILABLE`: a held ring that lacks the member the record's `key_id` names (the
@@ -742,6 +777,9 @@ where
                 }
                 auth_error(e)
             })?;
+        // SEAM-03 INV-MD-02 OD-MD-29: (0.32) the step after derive and after its per-record fault handling (0.28): the
+        // principal's facts, from the endpoint's own scope
+        let facts = self.facts_of(&scope, &derived.principal, &req.endpoint)?;
         let answer = CredentialAnswer {
             // borrowed from the authority's Zeroizing key; no by-value temporary of the key (nv-stx review on #493)
             k_signing: SigningKey::from_bytes(&derived.k_signing),
@@ -755,6 +793,9 @@ where
                 )
             }),
             not_after_ms: derived.not_after_ms,
+            principal_kind: facts.kind,
+            principal_home: facts.home,
+            membership: facts.membership,
         };
         // SEAM-03 INV-MD-34: an answer never crosses into another namespace's endpoint
         if answer.check_namespace(&scope.namespace).is_err() {
@@ -769,6 +810,30 @@ where
             return Err(not_assigned());
         }
         encode_answer(&answer)
+    }
+
+    /// (SEAM-03 0.32) The derived credential's principal's facts in the endpoint's namespace: the
+    /// [`GuardStandIns::principal_facts`] row of `scope` (never a caller-named scope), copied whatever its membership.
+    /// No row is exactly the unknown-key refusal (the one `derive` gives a key with no record).
+    fn facts_of(
+        &self,
+        scope: &NamespaceScope,
+        principal: &PrincipalId,
+        endpoint: &EndpointId,
+    ) -> Result<PrincipalFacts, NvStxError> {
+        self.ports
+            .guards
+            .principal_facts(scope, principal)
+            .ok_or_else(|| {
+                // a state, not corruption: the principal is not (or no longer) mirrored in this namespace. No alarm;
+                // the endpoint only, never the key
+                tracing::debug!(
+                    endpoint = ?endpoint,
+                    "md.lb_adapter: no principal facts in the endpoint's namespace; answered as an unknown key"
+                );
+                // SEAM-14 INV-AUZ-18: the same code path and bytes as an access key with no 0x08 record (no oracle)
+                auth_error(AuthError::CredentialUnknown)
+            })
     }
 
     /// The `0x08` record of `akid` under `scope`, read in one snapshot, as SEAM-14's record (§3.6.11 R17). A stored

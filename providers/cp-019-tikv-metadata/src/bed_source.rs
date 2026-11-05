@@ -77,7 +77,7 @@ use std::os::unix::fs::MetadataExt;
 use std::path::{Path, PathBuf};
 
 use crate::lb_adapter::{
-    EndpointDirectory, GuardStandIns, HolderDirectory, NamespaceAuthorityStandIn,
+    EndpointDirectory, GuardStandIns, HolderDirectory, NamespaceAuthorityStandIn, PrincipalFacts,
     ServiceAssignments,
 };
 use crate::record_value::Row;
@@ -93,7 +93,7 @@ use nv_stx_metadata::authority::{
     BucketNameKey, BucketPolicyDocumentKey, BucketRecordKey, MdError, NamespaceKey,
     PolicyStripeKey, STRIPES, StripeScope,
 };
-use nv_stx_metadata::lb_adapter::ReadAudit;
+use nv_stx_metadata::lb_adapter::{MembershipFact, ReadAudit};
 use nv_stx_metadata::records::policy_state::{
     BucketNameEntry, BucketRecord, BucketState, PolicyDocument, Versioning,
 };
@@ -107,6 +107,7 @@ use nv_stx_types::id::{
     BucketEncryptionProfileId, BucketId, ClusterId, CredentialId, EndpointId, InstanceId,
     NamespaceId, NamespaceProfileId, NodeId, PrincipalId, SecurityDomainId, TenantId,
 };
+use nv_stx_types::principal::{PrincipalHome, PrincipalKind};
 use nv_stx_types::profile::TrustClass;
 use nv_stx_types::topology::InstanceRef;
 use nv_stx_types::{BucketContext, BucketEncryptionSummary, EncryptionSummary};
@@ -315,6 +316,90 @@ struct NamespaceAuthorityRow {
 struct PrincipalMirrorRow {
     principal: String,
     generation: u64,
+    /// (SEAM-03 0.32) Required. `Option` only so that a missing value is refused by its field name with the fix (a
+    /// pre-0.32 file names the re-seed), never as a bare shape error and never as a default.
+    #[serde(default)]
+    kind: Option<String>,
+    /// (0.32) Required: `system` or `tenant:<TenantId>` of the row's own tenant.
+    #[serde(default)]
+    home: Option<String>,
+    /// (0.32) Required: `active` or `inactive`.
+    #[serde(default)]
+    membership: Option<String>,
+}
+
+/// One row's principal facts (SEAM-03 0.32 §3.16 item (e)), checked at load so the source never holds what the adapter
+/// would have to refuse: every value explicit, a tenant home only of the row's own tenant (SEAM-02 INV-DM-30).
+fn principal_facts_of(
+    m: &PrincipalMirrorRow,
+    scope: &NamespaceScope,
+) -> Result<PrincipalFacts, BedSourceError> {
+    const KIND: &str = "namespaces[].principal_mirrors[].kind";
+    const HOME: &str = "namespaces[].principal_mirrors[].home";
+    const MEMBERSHIP: &str = "namespaces[].principal_mirrors[].membership";
+    // SEAM-03 INV-MD-38 OD-MD-29: (0.32) every fact is stated explicitly; a missing one refuses the file and names the
+    // fix, never a default
+    let kind = match m.kind.as_deref() {
+        None => {
+            return Err(field(
+                KIND,
+                "is missing (SEAM-03 0.32): re-seed with bed-seed-credential, or add \"kind\": \"local-user\" for the \
+                 seed tool's principal",
+            ));
+        }
+        Some("local-user") => PrincipalKind::LocalUser,
+        Some("service-account") => PrincipalKind::ServiceAccount,
+        Some("mapped-external") => PrincipalKind::MappedExternal,
+        Some("service-identity") => PrincipalKind::ServiceIdentity,
+        Some("node-maintenance") => PrincipalKind::NodeMaintenance,
+        Some(_) => {
+            return Err(field(
+                KIND,
+                "is not one of local-user, service-account, mapped-external, service-identity, node-maintenance",
+            ));
+        }
+    };
+    let home = match m.home.as_deref() {
+        None => {
+            return Err(field(
+                HOME,
+                "is missing (SEAM-03 0.32): re-seed with bed-seed-credential, or add \"home\": \"tenant:<the row's \
+                 tenant>\" for the seed tool's principal",
+            ));
+        }
+        Some("system") => PrincipalHome::System,
+        Some(h) => match h.strip_prefix("tenant:").map(str::parse::<TenantId>) {
+            Some(Ok(t)) if t == scope.tenant => PrincipalHome::Tenant(t),
+            // SEAM-02 INV-DM-30: a tenant principal belongs to its own tenant; a row naming another is a
+            // configuration error the adapter must never serve
+            Some(Ok(_)) => {
+                return Err(field(
+                    HOME,
+                    "names another tenant than the row's namespace (SEAM-02 INV-DM-30)",
+                ));
+            }
+            _ => {
+                return Err(field(HOME, "is not system or tenant:<canonical TenantId>"));
+            }
+        },
+    };
+    let membership = match m.membership.as_deref() {
+        None => {
+            return Err(field(
+                MEMBERSHIP,
+                "is missing (SEAM-03 0.32): re-seed with bed-seed-credential, or add \"membership\": \"active\" for \
+                 the seed tool's principal",
+            ));
+        }
+        Some("active") => MembershipFact::Active,
+        Some("inactive") => MembershipFact::Inactive,
+        Some(_) => return Err(field(MEMBERSHIP, "is not one of active, inactive")),
+    };
+    Ok(PrincipalFacts {
+        kind,
+        home,
+        membership,
+    })
 }
 
 #[derive(Deserialize)]
@@ -347,7 +432,8 @@ pub enum DefaultBucketProfile {
 struct NamespaceFacts {
     scope: NamespaceScope,
     tenant_mirror: NonZeroU64,
-    principal_mirrors: Vec<(PrincipalId, NonZeroU64)>,
+    /// `(principal, mirror generation, facts)`: (0.32) the generation fences the facts of the same row.
+    principal_mirrors: Vec<(PrincipalId, NonZeroU64, PrincipalFacts)>,
     owner: Option<PrincipalId>,
     default_bucket_profile: DefaultBucketProfile,
     authority: NamespaceAuthorityStandIn,
@@ -1366,6 +1452,7 @@ impl BedConfigSource {
             .namespaces
             .iter()
             .map(|r| {
+                let scope = scope_of(&r.tenant, &r.namespace, "namespaces[].namespace")?;
                 let principal_mirrors = r
                     .principal_mirrors
                     .iter()
@@ -1379,10 +1466,11 @@ impl BedConfigSource {
                                 m.generation,
                                 "namespaces[].principal_mirrors[].generation",
                             )?,
+                            principal_facts_of(m, &scope)?,
                         ))
                     })
                     .collect::<Result<Vec<_>, BedSourceError>>()?;
-                let principals: Vec<_> = principal_mirrors.iter().map(|(p, _)| *p).collect();
+                let principals: Vec<_> = principal_mirrors.iter().map(|(p, ..)| *p).collect();
                 if duplicate(&principals) {
                     return Err(field(
                         "namespaces[].principal_mirrors[].principal",
@@ -1397,7 +1485,7 @@ impl BedConfigSource {
                     ));
                 }
                 Ok(NamespaceFacts {
-                    scope: scope_of(&r.tenant, &r.namespace, "namespaces[].namespace")?,
+                    scope,
                     tenant_mirror: generation(r.tenant_mirror, "namespaces[].tenant_mirror")?,
                     principal_mirrors,
                     owner: r
@@ -1555,8 +1643,20 @@ impl GuardStandIns for BedConfigSource {
         self.facts(scope)?
             .principal_mirrors
             .iter()
-            .find(|(p, _)| p == principal)
-            .map(|(_, g)| *g)
+            .find(|(p, ..)| p == principal)
+            .map(|(_, g, _)| *g)
+    }
+    // SEAM-03 INV-MD-02 OD-MD-29: (0.32) only the asked namespace's row of that principal, never another namespace's
+    fn principal_facts(
+        &self,
+        scope: &NamespaceScope,
+        principal: &PrincipalId,
+    ) -> Option<PrincipalFacts> {
+        self.facts(scope)?
+            .principal_mirrors
+            .iter()
+            .find(|(p, ..)| p == principal)
+            .map(|(.., f)| *f)
     }
     fn tenant_mirror(&self, scope: &NamespaceScope) -> Option<NonZeroU64> {
         self.facts(scope).map(|n| n.tenant_mirror)
@@ -1671,6 +1771,13 @@ impl GuardStandIns for SharedBedSource {
         principal: &PrincipalId,
     ) -> Option<NonZeroU64> {
         self.0.principal_mirror(scope, principal)
+    }
+    fn principal_facts(
+        &self,
+        scope: &NamespaceScope,
+        principal: &PrincipalId,
+    ) -> Option<PrincipalFacts> {
+        self.0.principal_facts(scope, principal)
     }
     fn tenant_mirror(&self, scope: &NamespaceScope) -> Option<NonZeroU64> {
         self.0.tenant_mirror(scope)

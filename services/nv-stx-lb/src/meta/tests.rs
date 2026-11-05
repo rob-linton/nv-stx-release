@@ -121,6 +121,10 @@ fn same_answer(a: &CredentialAnswer, b: &CredentialAnswer) -> bool {
         && a.namespace_id == b.namespace_id
         && a.restriction == b.restriction
         && a.not_after_ms == b.not_after_ms
+        // SEAM-03 0.32: the principal's facts travel too
+        && a.principal_kind == b.principal_kind
+        && a.principal_home == b.principal_home
+        && a.membership == b.membership
 }
 
 fn golden_lookup() -> LookupCredential {

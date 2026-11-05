@@ -710,6 +710,10 @@ fn bed_source_file(dir: &Path) -> PathBuf {
             "principal_mirrors": [{
                 "principal": PrincipalId::from_bytes([0x0F; 16]).unwrap().to_text(),
                 "generation": 9,
+                // SEAM-03 0.32: every bed principal row states its facts
+                "kind": "local-user",
+                "home": format!("tenant:{tn}"),
+                "membership": "active",
             }],
             "owner": PrincipalId::from_bytes([0x5B; 16]).unwrap().to_text(),
             "default_bucket_profile": "none",
