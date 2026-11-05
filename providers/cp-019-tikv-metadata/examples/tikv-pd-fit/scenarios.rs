@@ -714,6 +714,11 @@ pub(crate) async fn run(auth: &TikvAuthority, raw: &TransactionClient) -> Vec<Ou
         "s11_resolve_read",
         s11_resolve_read(auth, raw, &a, bucket).await,
     ));
+    #[cfg(all(feature = "bed-config-source", feature = "test-doubles"))]
+    out.push((
+        "s12_bed_seed_bucket_policy_state",
+        s12_bed_seed_bucket_policy_state(auth, raw).await,
+    ));
     out
 }
 
@@ -735,6 +740,7 @@ pub(crate) fn not_built() -> &'static [&'static str] {
             "s9_read_policy_state",
             "s10_bed_seed_lookup_credential",
             "s11_resolve_read",
+            "s12_bed_seed_bucket_policy_state",
         ]
     }
     #[cfg(all(not(feature = "test-doubles"), not(feature = "bed-config-source")))]
@@ -1058,13 +1064,59 @@ async fn s11_resolve_read(
     }
 }
 
+/// The NsPolicy stripes `scope` holds, read raw at one snapshot and decoded by nv-stx-metadata's own codec, as
+/// `[stripe@generation, …]`: the evidence a seed refusal is judged against.
+#[cfg(all(feature = "bed-config-source", feature = "test-doubles"))]
+async fn ns_stripe_census(
+    raw: &TransactionClient,
+    scope: &NamespaceScope,
+) -> Result<String, String> {
+    let mut t = raw
+        .begin_optimistic()
+        .await
+        .map_err(|e| format!("census begin: {e}"))?;
+    let mut found = Vec::new();
+    for stripe in 0..nv_stx_metadata::authority::STRIPES {
+        let k = PolicyStripeKey {
+            scope: StripeScope::Namespace,
+            stripe,
+        }
+        .encode_in(scope)
+        .map_err(|e| format!("key: {:?}", e.code()))?;
+        if let Some(v) = t
+            .get(k.clone())
+            .await
+            .map_err(|e| format!("census get: {e}"))?
+        {
+            let (kh, _) = validate_key(&k).map_err(|e| format!("census key: {e:?}"))?;
+            let value = nv_stx_metadata::value::decode_value(&kh, &v, &[])
+                .map_err(|e| format!("census value: {e:?}"))?;
+            let body = PolicyStripe::decode_body(&value.body, value.header.schema_version)
+                .map_err(|e| format!("census body: {e:?}"))?;
+            found.push(format!("{stripe}@{}", body.policy_generation));
+        }
+    }
+    let _ = t.rollback().await;
+    Ok(format!("[{}]", found.join(", ")))
+}
+
+/// The refusal's own detail (the source's text, never a value), so a capture names the check that refused.
+#[cfg(all(feature = "bed-config-source", feature = "test-doubles"))]
+fn seed_refusal_detail(e: &MdError) -> String {
+    std::error::Error::source(e).map_or_else(|| "no detail".to_owned(), ToString::to_string)
+}
+
 /// S10 (SEAM-03 0.21, the XO's Q1 (b) ruling C3; bed builds only): the bed seed's write path end to end on real TiKV.
 /// `bed_source::seed_credential` writes the run's `0x08` record and `0x45` row, and the LB adapter's `LookupCredential`
-/// reads that record back through `TikvAuthority` and derives the date-scoped key:
-/// - PRESERVE: the assigned lb gets SEAM-14's SigV4 key of the seeded secret (the independent oracle), and
-///   `ReadPolicyState` answers the credential's stored generation;
-/// - DENY: a second seed of the same access key writes nothing (insert-if-absent); the same key at namespace B's
-///   endpoint is unknown, with the answer of a key that exists nowhere.
+/// reads that record back through `TikvAuthority` and derives the date-scoped key. Since Q9 the seed also creates the
+/// namespace's 16 NsPolicy stripes, so it seeds N, a namespace drawn for this run that no other scenario touches:
+/// - PRESERVE: the seed into N is `Written` and N then holds stripes 0..16 at generation 1; the assigned lb gets
+///   SEAM-14's SigV4 key of the seeded secret (the independent oracle), and `ReadPolicyState` answers the
+///   credential's stored generation with N's view at generation 1;
+/// - DENY: a seed into S9's namespace A, which holds NsPolicy stripe 0 only, is refused `MD_VALUE_MALFORMED` by the
+///   partial-stripe check and writes nothing (A's stripes, `0x08` and `0x45` unchanged); a second seed of the same
+///   access key writes nothing (insert-if-absent); the same key at namespace B's endpoint is unknown, with the answer
+///   of a key that exists nowhere.
 #[cfg(all(feature = "bed-config-source", feature = "test-doubles"))]
 async fn s10_bed_seed_lookup_credential(
     auth: &TikvAuthority,
@@ -1075,7 +1127,7 @@ async fn s10_bed_seed_lookup_credential(
         Clock, CredentialKind, CredentialState, S3CredentialRecord, SECRET_LEN, date_start_ms,
         sigv4_signing_key,
     };
-    use nv_stx_cp_019_tikv_metadata::bed_source::seed_credential;
+    use nv_stx_cp_019_tikv_metadata::bed_source::{NamespaceStripes, seed_credential};
     use nv_stx_metadata::lb_adapter::LookupCredential;
     use nv_stx_metadata::lb_adapter::wire::{decode_credential_answer, encode_lookup_credential};
     use zeroize::Zeroizing;
@@ -1086,36 +1138,50 @@ async fn s10_bed_seed_lookup_credential(
             Some(self.0)
         }
     }
+    // N is drawn for this run and written only by this scenario's seed (since Q9 the seed creates a namespace's 16
+    // NsPolicy stripes, so it needs a namespace no other scenario has touched); A is S9's namespace, holding only
+    // NsPolicy stripe 0 at 4; B is S9's other namespace
+    let n = NamespaceScope {
+        tenant: ids(TenantId::from_bytes([1; 16]), "tenant")?,
+        namespace: ids(NamespaceId::from_bytes(run_bytes(0x2A)?), "namespace N")?,
+    };
     let (a, b) = (ns_scope(1, 2)?, ns_scope(1, 3)?);
     let cred = ids(CredentialId::from_bytes(run_bytes(0xCA)?), "credential")?;
     let akid = String::from_utf8(record_akid(run_bytes(0xEA)?)).map_err(|_| "akid")?;
     let ring_key = Zeroizing::new([0x6B; 32]);
     let secret = Zeroizing::new([0x5A; SECRET_LEN]);
     let rng = aws_lc_rs::rand::SystemRandom::new();
-    let rec = S3CredentialRecord {
-        credential_id: cred,
-        access_key_id: akid.clone(),
-        scope: a,
-        principal_id: ids(PrincipalId::from_bytes([0x0F; 16]), "principal")?,
-        kind: CredentialKind::Permanent,
-        restriction: None,
-        sealed_secret: seal_secret(&ring_key, 1, a, cred, &secret, &rng)
-            .map_err(|e| format!("seal: {e:?}"))?,
-        state: CredentialState::Active,
-        credential_generation: CredentialGeneration::new(4).ok_or("generation")?,
-        created_at_ms: 1,
-        expires_at_ms: None,
+    let record_in = |scope: NamespaceScope,
+                     credential_id: CredentialId,
+                     access_key_id: String|
+     -> Result<S3CredentialRecord, String> {
+        Ok(S3CredentialRecord {
+            credential_id,
+            access_key_id,
+            scope,
+            principal_id: ids(PrincipalId::from_bytes([0x0F; 16]), "principal")?,
+            kind: CredentialKind::Permanent,
+            restriction: None,
+            sealed_secret: seal_secret(&ring_key, 1, scope, credential_id, &secret, &rng)
+                .map_err(|e| format!("seal: {e:?}"))?,
+            state: CredentialState::Active,
+            credential_generation: CredentialGeneration::new(4).ok_or("generation")?,
+            created_at_ms: 1,
+            expires_at_ms: None,
+        })
     };
-    seed_credential(raw, &rec)
-        .await
-        .map_err(|e| format!("seed: {:?}", e.code()))?;
-    // DENY: a second seed of the same access key (another credential ID) writes nothing
-    let mut again = rec.clone();
-    again.credential_id = ids(CredentialId::from_bytes(run_bytes(0xCB)?), "credential 2")?;
-    if seed_credential(raw, &again).await.is_ok() {
-        return Err("a second seed of the same access key was written".into());
-    }
-    // (SEAM-03 0.25) every ReadPolicyState reads A's NsPolicy stripe 0; written here (at S9's value) so S10 stands alone
+    let raw_get = |k: Vec<u8>| async move {
+        let mut t = raw
+            .begin_optimistic()
+            .await
+            .map_err(|e| format!("raw begin: {e}"))?;
+        let v = t.get(k).await.map_err(|e| format!("raw get: {e}"));
+        let _ = t.rollback().await;
+        v
+    };
+    let key_err = |e: MdError| format!("key: {:?}", e.code());
+    // DENY (Q9): a credential seed into A, which S9 left with NsPolicy stripe 0 only, is refused by the partial-stripe
+    // check and writes nothing. A's stripe 0 is (re)written here at S9's value, so S10 stands alone
     put_owned(
         raw,
         &a,
@@ -1124,18 +1190,83 @@ async fn s10_bed_seed_lookup_credential(
             stripe: 0,
         }
         .encode_in(&a)
-        .map_err(|e| format!("key: {:?}", e.code()))?,
+        .map_err(key_err)?,
         &PolicyStripe {
             policy_generation: 4,
         },
     )
     .await?;
+    let a_before = ns_stripe_census(raw, &a).await?;
+    if a_before != "[0@4]" {
+        return Err(format!("A's stripes before the DENY: {a_before}"));
+    }
+    let into_a = record_in(
+        a,
+        ids(CredentialId::from_bytes(run_bytes(0xCC)?), "credential A")?,
+        String::from_utf8(record_akid(run_bytes(0xEC)?)).map_err(|_| "akid A")?,
+    )?;
+    match seed_credential(raw, &into_a).await {
+        Err(e)
+            if e.code() == md::MD_VALUE_MALFORMED
+                && seed_refusal_detail(&e).ends_with("(partial)") => {}
+        other => {
+            return Err(format!(
+                "a seed into partially seeded A: {:?}",
+                other.map_err(|e| (e.code(), seed_refusal_detail(&e)))
+            ));
+        }
+    }
+    let a_after = ns_stripe_census(raw, &a).await?;
+    let a_k08 = S3CredentialKey {
+        access_key_id: into_a.access_key_id.as_bytes().to_vec(),
+    }
+    .encode_in(&a)
+    .map_err(key_err)?;
+    let a_k45 = S3CredentialByIdKey {
+        credential: into_a.credential_id,
+    }
+    .encode_in(&a)
+    .map_err(key_err)?;
+    if a_after != a_before || raw_get(a_k08).await?.is_some() || raw_get(a_k45).await?.is_some() {
+        return Err(format!("the refused seed into A wrote: stripes {a_after}"));
+    }
+    // PRESERVE: the seed into N writes the credential and N's 16 NsPolicy stripes at generation 1
+    let rec = record_in(n, cred, akid.clone())?;
+    let n_before = ns_stripe_census(raw, &n).await?;
+    match seed_credential(raw, &rec).await {
+        Ok(NamespaceStripes::Written) => {}
+        other => {
+            return Err(format!(
+                "seed: {:?}; N's stripes before the seed: {n_before}",
+                other.map_err(|e| (e.code(), seed_refusal_detail(&e)))
+            ));
+        }
+    }
+    let all_16_at_1: Vec<String> = (0..16).map(|s| format!("{s}@1")).collect();
+    let n_after = ns_stripe_census(raw, &n).await?;
+    if n_after != format!("[{}]", all_16_at_1.join(", ")) {
+        return Err(format!("N's stripes after the seed: {n_after}"));
+    }
+    // DENY: a second seed of the same access key (another credential ID) writes nothing
+    let mut again = rec.clone();
+    again.credential_id = ids(CredentialId::from_bytes(run_bytes(0xCB)?), "credential 2")?;
+    if seed_credential(raw, &again).await.is_ok() {
+        return Err("a second seed of the same access key was written".into());
+    }
+    let again_k45 = S3CredentialByIdKey {
+        credential: again.credential_id,
+    }
+    .encode_in(&n)
+    .map_err(key_err)?;
+    if raw_get(again_k45).await?.is_some() || ns_stripe_census(raw, &n).await? != n_after {
+        return Err("the refused second seed wrote".into());
+    }
     let date = *b"20261104";
     let adapter = LbAdapter::new(AdapterPorts {
-        endpoints: S9Endpoints { a, b, c: None },
+        endpoints: S9Endpoints { a: n, b, c: None },
         assignments: S9Assigned,
         store: S9Store(auth),
-        guards: S9StandIns { a },
+        guards: S9StandIns { a: n },
         opener: RingSecretOpener::new([(1, ring_key.clone())])
             .map_err(|e| format!("ring: {e:?}"))?,
         clock: Fixed(date_start_ms(date).map_err(|e| format!("date: {e:?}"))? + 3_600_000),
@@ -1160,13 +1291,13 @@ async fn s10_bed_seed_lookup_credential(
         })
         .map_err(|e| format!("request: {e:?}"))
     };
-    // PRESERVE: A's endpoint derives the seeded secret's key
+    // PRESERVE: N's endpoint derives the seeded secret's key
     let bytes = adapter
         .lookup_credential(&peer, &ask(0x45, 7, &akid)?)
         .await
-        .map_err(|e| format!("A refused: {:?}", e.code()))?;
+        .map_err(|e| format!("N refused: {:?}", e.code()))?;
     let ans =
-        decode_credential_answer(&bytes, &a.namespace).map_err(|e| format!("answer: {e:?}"))?;
+        decode_credential_answer(&bytes, &n.namespace).map_err(|e| format!("answer: {e:?}"))?;
     if ans.k_signing.expose() != &*sigv4_signing_key(&secret, date, "us-east-1") {
         return Err("the derived key is not SEAM-14's SigV4 key of the seeded secret".into());
     }
@@ -1196,8 +1327,8 @@ async fn s10_bed_seed_lookup_credential(
     if got.guards != vec![(PolicyGuardKey::Credential { credential: cred }, want)] {
         return Err(format!("guards {:?}", got.guards));
     }
-    // (SEAM-03 0.25) the answer carries A's view at A's stripe 0
-    if got.namespace_authority != s9_view(&a, 4)? {
+    // (SEAM-03 0.25) the answer carries N's view at N's stripe 0, the generation 1 the seed wrote
+    if got.namespace_authority != s9_view(&n, 1)? {
         return Err(format!("view {:?}", got.namespace_authority));
     }
     // DENY: the same key at B's endpoint is unknown, exactly like a key that exists nowhere
@@ -1223,6 +1354,408 @@ async fn s10_bed_seed_lookup_credential(
             f.map(|_| ()).map_err(|e| e.code()),
             n.map(|_| ()).map_err(|e| e.code())
         )),
+    }
+}
+
+/// S12 (D36 P5-3d Q9 PR-1, T2; bed builds only): both bed seeds end to end on real TiKV, in a namespace drawn for this
+/// run that nothing else writes. `bed_source::seed_credential` creates it (its credential and its 16 NsPolicy stripes,
+/// SEAM-03 §3.8 (b1)), `bed_source::seed_bucket` writes the bucket, and the LB adapter's real `ReadPolicyState` reads
+/// them back through `TikvAuthority`:
+/// - PRESERVE: NsPolicy stripes 0 and 9 and the bucket guard answer Present at generation 1, the bucket's owner is the
+///   credential's principal, its context is explicit `none` and its document the owner-only one (parsed: no
+///   statement); a second credential seed in the namespace, for a second principal, leaves stripe 0's bytes unchanged;
+///   the namespace's authorization selection chooses SEAM-14's owner-only evaluator, which over the answer's own
+///   fields allows the owner `s3:GetObject`, `s3:PutObject` and `s3:ListBucket`;
+/// - DENY: the same evaluation for the second principal, a member of the namespace, is `NotOwner`, both over the
+///   owner's answer and over the `ReadPolicyState` made with the member's own credential (read as a guard from its
+///   real record, Present at 1; that answer equals the owner's in every other field);
+/// - DENY: the bucket seed into a second fresh namespace the credential seed never wrote refuses and writes nothing
+///   (no stripe, no name), and that namespace's endpoint is still refused `MD_VALUE_MALFORMED`; in a third namespace
+///   holding one of its 16 stripes (written raw), both seeds refuse `MD_VALUE_MALFORMED` and write nothing; the same
+///   name again in the seeded namespace is refused naming the first bucket.
+#[cfg(all(feature = "bed-config-source", feature = "test-doubles"))]
+async fn s12_bed_seed_bucket_policy_state(
+    auth: &TikvAuthority,
+    raw: &TransactionClient,
+) -> Result<(), String> {
+    use nv_stx_auth::s3cred::seal::seal_secret;
+    use nv_stx_auth::s3cred::{CredentialKind, CredentialState, S3CredentialRecord, SECRET_LEN};
+    use nv_stx_cp_019_tikv_metadata::bed_source::{
+        BucketSeed, BucketSeedOutcome, NamespaceStripes, OWNER_ONLY_POLICY, PolicyStripes,
+        namespace_stripe_rows, seed_bucket, seed_credential,
+    };
+    use nv_stx_types::id::SecurityDomainId;
+    use zeroize::Zeroizing;
+
+    // E is seeded by this scenario; U is never seeded by anyone
+    let e = NamespaceScope {
+        tenant: ids(TenantId::from_bytes(run_bytes(0x1E)?), "tenant")?,
+        namespace: ids(NamespaceId::from_bytes(run_bytes(0x2E)?), "namespace E")?,
+    };
+    let u = NamespaceScope {
+        tenant: e.tenant,
+        namespace: ids(NamespaceId::from_bytes(run_bytes(0x3E)?), "namespace U")?,
+    };
+    let principal = ids(PrincipalId::from_bytes(run_bytes(0x5E)?), "principal")?;
+    // a second principal of E, with its own credential there, never the bucket's owner
+    let member = ids(PrincipalId::from_bytes(run_bytes(0x6E)?), "member")?;
+    let rng = aws_lc_rs::rand::SystemRandom::new();
+    let ring_key = Zeroizing::new([0x6B; 32]);
+    let secret = Zeroizing::new([0x5A; SECRET_LEN]);
+    let credential_of = |tag: u8,
+                         scope: NamespaceScope,
+                         principal_id: PrincipalId|
+     -> Result<S3CredentialRecord, String> {
+        let cred = ids(CredentialId::from_bytes(run_bytes(tag)?), "credential")?;
+        Ok(S3CredentialRecord {
+            credential_id: cred,
+            access_key_id: String::from_utf8(record_akid(run_bytes(tag ^ 0x80)?))
+                .map_err(|_| "akid")?,
+            scope,
+            principal_id,
+            kind: CredentialKind::Permanent,
+            restriction: None,
+            sealed_secret: seal_secret(&ring_key, 1, scope, cred, &secret, &rng)
+                .map_err(|e| format!("seal: {e:?}"))?,
+            state: CredentialState::Active,
+            credential_generation: CredentialGeneration::new(1).ok_or("generation")?,
+            created_at_ms: 1,
+            expires_at_ms: None,
+        })
+    };
+    let rec = credential_of(0xC1, e, principal)?;
+    match seed_credential(raw, &rec).await {
+        Ok(NamespaceStripes::Written) => {}
+        other => return Err(format!("credential seed {:?}", other.map_err(|e| e.code()))),
+    }
+    let stripe0 = |s: &NamespaceScope| {
+        PolicyStripeKey {
+            scope: StripeScope::Namespace,
+            stripe: 0,
+        }
+        .encode_in(s)
+        .map_err(|e| format!("key: {:?}", e.code()))
+    };
+    let raw_get = |k: Vec<u8>| async move {
+        let mut t = raw
+            .begin_optimistic()
+            .await
+            .map_err(|e| format!("raw begin: {e}"))?;
+        let v = t.get(k).await.map_err(|e| format!("raw get: {e}"));
+        let _ = t.rollback().await;
+        v
+    };
+    let first = raw_get(stripe0(&e)?)
+        .await?
+        .ok_or("stripe 0 was not written")?;
+    // PRESERVE: a second credential seed in E, the member's, keeps every stripe as stored
+    let rec_member = credential_of(0xC2, e, member)?;
+    match seed_credential(raw, &rec_member).await {
+        Ok(NamespaceStripes::Kept) => {}
+        other => {
+            return Err(format!(
+                "second credential seed {:?}",
+                other.map_err(|e| e.code())
+            ));
+        }
+    }
+    if raw_get(stripe0(&e)?).await?.as_ref() != Some(&first) {
+        return Err("a re-seed changed stripe 0".into());
+    }
+    let suffix: String = run_bytes(0xD2)?[2..8]
+        .iter()
+        .map(|x| format!("{x:02x}"))
+        .collect();
+    let name = format!("s12-{suffix}").into_bytes();
+    let bucket = ids(BucketId::from_bytes(run_bytes(0xB2)?), "bucket")?;
+    let seed = |scope: NamespaceScope, bucket: BucketId| -> Result<BucketSeed, String> {
+        Ok(BucketSeed {
+            scope,
+            bucket,
+            name: name.clone(),
+            owner: principal,
+            encryption_profile: ids(
+                BucketEncryptionProfileId::from_bytes(run_bytes(0xE2)?),
+                "profile",
+            )?,
+            security_domain: ids(SecurityDomainId::from_bytes(run_bytes(0xF2)?), "domain")?,
+            created_at_ns: 1,
+            policy_stripes: PolicyStripes::BED_DEFAULT,
+        })
+    };
+    // DENY: U was never seeded; the bucket seed refuses and writes nothing there
+    match seed_bucket(raw, &seed(u, bucket)?).await {
+        Ok(BucketSeedOutcome::NamespaceUnseeded) => {}
+        other => {
+            return Err(format!(
+                "bucket seed into U {:?}",
+                other.map_err(|e| e.code())
+            ));
+        }
+    }
+    let u_name = BucketNameKey { name: name.clone() }
+        .encode_in(&u)
+        .map_err(|e| format!("key: {:?}", e.code()))?;
+    if raw_get(stripe0(&u)?).await?.is_some() || raw_get(u_name).await?.is_some() {
+        return Err("the refused bucket seed wrote into U".into());
+    }
+    // DENY: M holds one of its S stripes (stripe 3, written raw): neither seed accepts the mix, and neither writes
+    let m = NamespaceScope {
+        tenant: e.tenant,
+        namespace: ids(NamespaceId::from_bytes(run_bytes(0x4E)?), "namespace M")?,
+    };
+    let (k3, v3) = namespace_stripe_rows(&m, PolicyStripes::BED_DEFAULT)
+        .map_err(|e| format!("rows: {:?}", e.code()))?
+        .swap_remove(3);
+    raw_write(raw, k3, Some(v3)).await?;
+    let rec_m = credential_of(0xC3, m, principal)?;
+    match seed_credential(raw, &rec_m).await {
+        Err(err) if err.code() == md::MD_VALUE_MALFORMED => {}
+        other => {
+            return Err(format!(
+                "credential seed into M {:?}",
+                other.map_err(|e| e.code())
+            ));
+        }
+    }
+    match seed_bucket(raw, &seed(m, bucket)?).await {
+        Err(err) if err.code() == md::MD_VALUE_MALFORMED => {}
+        other => {
+            return Err(format!(
+                "bucket seed into M {:?}",
+                other.map_err(|e| e.code())
+            ));
+        }
+    }
+    let m_cred = S3CredentialKey {
+        access_key_id: rec_m.access_key_id.as_bytes().to_vec(),
+    }
+    .encode_in(&m)
+    .map_err(|e| format!("key: {:?}", e.code()))?;
+    if raw_get(stripe0(&m)?).await?.is_some() || raw_get(m_cred).await?.is_some() {
+        return Err("a refused seed wrote into M".into());
+    }
+    // the bucket in E
+    let written = seed(e, bucket)?;
+    match seed_bucket(raw, &written).await {
+        Ok(BucketSeedOutcome::Written) => {}
+        other => return Err(format!("bucket seed {:?}", other.map_err(|e| e.code()))),
+    }
+    // DENY: the same name again is refused, naming the first bucket
+    let again = ids(BucketId::from_bytes(run_bytes(0xB3)?), "bucket 2")?;
+    match seed_bucket(raw, &seed(e, again)?).await {
+        Ok(BucketSeedOutcome::NameTaken(b)) if b == bucket => {}
+        other => {
+            return Err(format!(
+                "second bucket seed {:?}",
+                other.map_err(|e| e.code())
+            ));
+        }
+    }
+    let adapter = LbAdapter::new(AdapterPorts {
+        endpoints: S9Endpoints {
+            a: e,
+            b: u,
+            c: None,
+        },
+        assignments: S9Assigned,
+        store: S9Store(auth),
+        guards: S9StandIns { a: e },
+        opener: (),
+        clock: (),
+        ring: (),
+        holders: (),
+        cluster: ids(
+            nv_stx_types::id::ClusterId::from_bytes([0xC1; 16]),
+            "cluster",
+        )?,
+    });
+    let peer = ServiceInstanceRef {
+        node: ids(NodeId::from_bytes([0x4C; 16]), "node")?,
+        role: ServiceRole::Lb,
+    };
+    let keys = vec![
+        PolicyGuardKey::NsPolicy { stripe: 0 },
+        PolicyGuardKey::NsPolicy { stripe: 9 },
+        PolicyGuardKey::BucketPolicy { bucket },
+    ];
+    let request = |cred: &S3CredentialRecord,
+                   ep: u8,
+                   g: u64,
+                   keys: Vec<PolicyGuardKey>,
+                   bucket_name: Option<Vec<u8>>| {
+        Ok::<_, String>(ReadPolicyState {
+            endpoint: ids(EndpointId::from_bytes([ep; 16]), "endpoint")?,
+            endpoint_generation: EndpointGeneration::new(g).ok_or("endpoint generation")?,
+            credential: CredentialRef {
+                id: cred.credential_id,
+                generation: cred.credential_generation,
+            },
+            guard_keys: keys,
+            bucket: bucket_name,
+        })
+    };
+    // PRESERVE: E's endpoint
+    let rps = request(&rec, 0x45, 7, keys.clone(), Some(name.clone()))?;
+    let bytes = encode_read_policy_state(&rps).map_err(|e| format!("request: {e:?}"))?;
+    let got = adapter
+        .read_policy_state(&peer, &bytes)
+        .await
+        .map_err(|e| format!("E refused: {:?}", e.code()))?;
+    let got = decode_policy_state_answer(&got, &rps).map_err(|e| format!("answer: {e:?}"))?;
+    let one = NonZeroU64::new(1)
+        .map(GuardRead::Present)
+        .ok_or("generation")?;
+    let want: Vec<_> = keys.iter().map(|k| (k.clone(), one)).collect();
+    if got.guards != want {
+        return Err(format!("E guards {:?}", got.guards));
+    }
+    if got.bucket_owner != Some(principal) {
+        return Err(format!("bucket owner {:?}", got.bucket_owner));
+    }
+    let ctx = got.bucket.as_ref().ok_or("no bucket context")?;
+    if ctx.bucket != bucket
+        || ctx.deduplication != Selection::None
+        || ctx.compression != Selection::None
+        || ctx.encryption.mode != EncryptionSummary::None
+        || ctx.encryption.security_domain != written.security_domain
+    {
+        return Err(format!("bucket context {ctx:?}"));
+    }
+    let policy = got.bucket_policy.as_ref().ok_or("no bucket policy state")?;
+    if policy.generation.get() != 1 || policy.document.as_deref() != Some(OWNER_ONLY_POLICY) {
+        return Err("bucket policy state differs".into());
+    }
+    if got.namespace_authority != s9_view(&e, 1)? {
+        return Err(format!("view {:?}", got.namespace_authority));
+    }
+    // the member's own ReadPolicyState: its credential, read as a guard from its real 0x08 record in E
+    let member_keys = vec![
+        PolicyGuardKey::NsPolicy { stripe: 0 },
+        PolicyGuardKey::BucketPolicy { bucket },
+        PolicyGuardKey::Credential {
+            credential: rec_member.credential_id,
+        },
+    ];
+    let rps_m = request(
+        &rec_member,
+        0x45,
+        7,
+        member_keys.clone(),
+        Some(name.clone()),
+    )?;
+    let bytes = encode_read_policy_state(&rps_m).map_err(|e| format!("request: {e:?}"))?;
+    let got_m = adapter
+        .read_policy_state(&peer, &bytes)
+        .await
+        .map_err(|e| format!("E refused the member: {:?}", e.code()))?;
+    let got_m = decode_policy_state_answer(&got_m, &rps_m).map_err(|e| format!("answer: {e:?}"))?;
+    let want_m: Vec<_> = member_keys.iter().map(|k| (k.clone(), one)).collect();
+    if got_m.guards != want_m {
+        return Err(format!("member guards {:?}", got_m.guards));
+    }
+    // SEAM-14 INV-AUZ-62: the owner-only evaluation over this real answer, as nv-stx-lb runs it after ReadPolicyState:
+    // the namespace's authorization selection chooses the evaluator (only an explicit none is owner-only, rule 8), and
+    // the PolicySnapshot is the answer's own fields
+    {
+        use nv_stx_auth::decision::{
+            AuthzRequest, AuthzTarget, DecisionEffect, DenyReason, EvaluatorChoice, PolicySnapshot,
+            choose_evaluator, resolve_evaluator,
+        };
+        use nv_stx_metadata::lb_adapter::PolicyStateAnswer;
+        use nv_stx_types::ActionId;
+        use nv_stx_types::canon::Cbe;
+        let view = &got.namespace_authority;
+        let choice = choose_evaluator(Some(&view.authz_selection.to_cbe_vec()))
+            .map_err(|err| format!("evaluator choice {err:?}"))?;
+        if choice != EvaluatorChoice::OwnerOnly {
+            return Err(format!("evaluator choice {choice:?}"));
+        }
+        let evaluator =
+            resolve_evaluator(&choice, |_| None).map_err(|err| format!("evaluator {err:?}"))?;
+        // the evaluator never reads the document (rule 5), so the document is checked on its own: no statement
+        let document = policy.document.clone().ok_or("no bucket policy document")?;
+        let parsed: serde_json::Value =
+            serde_json::from_slice(&document).map_err(|_| "the bucket policy is not JSON")?;
+        if parsed["version"] != "nv-stx-bucket-policy/1"
+            || parsed["statements"] != serde_json::json!([])
+        {
+            return Err("the bucket policy document carries a statement".into());
+        }
+        // each principal is decided over the answer read with its own credential, never over another's
+        let snapshot =
+            |ans: &PolicyStateAnswer, p: PrincipalId| -> Result<PolicySnapshot, String> {
+                let state = ans.bucket_policy.as_ref().ok_or("no bucket policy state")?;
+                Ok(PolicySnapshot {
+                    scope: e,
+                    bucket: Some(bucket),
+                    policy_generation: ans.namespace_authority.policy_generation,
+                    bucket_owner: ans.bucket_owner,
+                    namespace_owner: ans.namespace_owner,
+                    bucket_policy: Some((
+                        state.generation.get(),
+                        state.document.clone().ok_or("no bucket policy document")?,
+                    )),
+                    // the snapshot is read for the requesting principal, whose credential is in E
+                    namespace_member: Some(p),
+                })
+            };
+        let key = ids(ObjectKey::from_wire_bytes(b"s12/object"), "object key")?;
+        for (action, target) in [
+            ("s3:GetObject", AuthzTarget::Object(bucket, key.clone())),
+            ("s3:PutObject", AuthzTarget::Object(bucket, key)),
+            ("s3:ListBucket", AuthzTarget::Bucket(bucket)),
+        ] {
+            let decide =
+                |ans: &PolicyStateAnswer, p: PrincipalId| -> Result<DecisionEffect, String> {
+                    let req = AuthzRequest {
+                        scope: e,
+                        principal: p,
+                        action: ids(action.parse::<ActionId>(), "action")?,
+                        target: target.clone(),
+                    };
+                    Ok(evaluator
+                        .evaluate(&req, &snapshot(ans, p)?)
+                        .map_err(|err| format!("evaluate {err:?}"))?
+                        .effect)
+                };
+            // PRESERVE: the credential's principal, the bucket's owner, over its own answer
+            if decide(&got, principal)? != DecisionEffect::Allow {
+                return Err(format!("{action}: the owner was denied"));
+            }
+            // DENY: the second principal of E is not the owner, over the owner's answer and over its own
+            if decide(&got, member)? != DecisionEffect::Deny(DenyReason::NotOwner) {
+                return Err(format!("{action}: the member was not denied as NotOwner"));
+            }
+            if decide(&got_m, member)? != DecisionEffect::Deny(DenyReason::NotOwner) {
+                return Err(format!(
+                    "{action}: the member, over its own answer, was not denied as NotOwner"
+                ));
+            }
+        }
+    }
+    // the member's answer is the owner's in every field but the guards it asked for
+    if got_m.bucket_owner != got.bucket_owner
+        || got_m.namespace_owner != got.namespace_owner
+        || got_m.bucket != got.bucket
+        || got_m.bucket_policy != got.bucket_policy
+        || got_m.namespace_authority != got.namespace_authority
+    {
+        return Err("the member's answer differs from the owner's".into());
+    }
+    // DENY: U's endpoint, never seeded, is still refused for its absent stripe 0
+    let rps_u = request(
+        &rec,
+        0x46,
+        1,
+        vec![PolicyGuardKey::NsPolicy { stripe: 0 }],
+        None,
+    )?;
+    let bytes = encode_read_policy_state(&rps_u).map_err(|e| format!("request: {e:?}"))?;
+    match adapter.read_policy_state(&peer, &bytes).await {
+        Err(err) if err.code() == md::MD_VALUE_MALFORMED => Ok(()),
+        Err(err) => Err(format!("U refused as {:?}", err.code())),
+        Ok(_) => Err("U, never seeded, was answered".into()),
     }
 }
 

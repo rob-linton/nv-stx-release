@@ -86,4 +86,67 @@ mod bed_source_feature_is_bed_only {
         // PRESERVE pair: the parser does see the entries that exist
         assert!(f.iter().any(|(k, v)| k == "generic" && v == "[]"));
     }
+
+    /// `(table, name, required-features)` of every `[[example]]` and `[[test]]` target, the value as written (`None`
+    /// when the key is absent).
+    fn targets() -> Vec<(String, String, Option<String>)> {
+        let mut out: Vec<(String, String, Option<String>)> = Vec::new();
+        let mut table: Option<String> = None;
+        for line in MANIFEST.lines() {
+            let t = line.trim();
+            if t.starts_with('[') {
+                table = match t {
+                    "[[example]]" | "[[test]]" => {
+                        out.push((t.to_string(), String::new(), None));
+                        Some(t.to_string())
+                    }
+                    _ => None,
+                };
+                continue;
+            }
+            let (Some(_), Some(last)) = (&table, out.last_mut()) else {
+                continue;
+            };
+            match t.split_once('=') {
+                Some((k, v)) if k.trim() == "name" => {
+                    last.1 = v.trim().trim_matches('"').to_string()
+                }
+                Some((k, v)) if k.trim() == "required-features" => {
+                    last.2 = Some(v.trim().to_string());
+                }
+                _ => {}
+            }
+        }
+        out
+    }
+
+    /// T4 of D36 P5-3d Q9 PR-1: every bed seed target builds only with exactly `bed-config-source`, so no default,
+    /// generic or release build ever compiles one (SEAM-01 INV-WS-50).
+    #[test]
+    fn every_bed_seed_target_requires_exactly_the_bed_feature() {
+        let t = targets();
+        for (table, name) in [
+            ("[[example]]", "bed-seed-credential"),
+            ("[[example]]", "bed-seed-bucket"),
+            ("[[test]]", "bed_seed"),
+            ("[[test]]", "bed_seed_bucket"),
+        ] {
+            let found: Vec<_> = t
+                .iter()
+                .filter(|(tb, n, _)| tb == table && n == name)
+                .collect();
+            assert_eq!(found.len(), 1, "{table} {name}: {t:?}");
+            assert_eq!(
+                found[0].2.as_deref(),
+                Some(r#"["bed-config-source"]"#),
+                "{table} {name}"
+            );
+        }
+        // PRESERVE pair: the parser sees a target without the key as such (the fit probe builds in every build)
+        assert!(
+            t.iter()
+                .any(|(tb, n, rf)| tb == "[[example]]" && n == "tikv-pd-fit" && rf.is_none()),
+            "{t:?}"
+        );
+    }
 }

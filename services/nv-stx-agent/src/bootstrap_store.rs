@@ -83,6 +83,9 @@ fn persist_error(e: &PersistError) -> StoreError {
         | PersistError::Budget
         | PersistError::Locked
         | PersistError::Invalid => StoreError::Unavailable,
+        // a full audit share (SEAM-18 §3.9 floors) is also refused before any write, effect none; the S4c-2 route
+        // checks the store's `audit_tier()` first under the same lock and renders TEL_AUDIT_RESERVE_FULL there
+        PersistError::AuditReserveFull => StoreError::Unavailable,
     }
 }
 

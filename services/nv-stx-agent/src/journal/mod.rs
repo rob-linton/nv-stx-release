@@ -3,8 +3,19 @@
 //! The frame codec, its CRC-32C, the recovery scan and the `JournalHeader` payload are `nv-stx-journal`'s, the one
 //! NVJ1 codec of the agent and the root core updater (SEAM-01 0.48, INV-WS-61); this module keeps no copy. Here is the
 //! durable store ([`store`]: one `fdatasync` per batch before any acknowledgement, segment roll by temp file, `fsync`,
-//! rename and directory `fsync`, the budgets, `MGT_LOCAL_PERSIST_FAILED` before a write and `ERR_OUTCOME_UNKNOWN`
-//! after a failed write or sync); its first caller is the bootstrap store (`bootstrap_store`, WP-D0-05 S4b).
+//! rename and directory `fsync`, `MGT_LOCAL_PERSIST_FAILED` before a write and `ERR_OUTCOME_UNKNOWN` after a failed
+//! write or sync); its first caller is the bootstrap store (`bootstrap_store`, WP-D0-05 S4b).
+//!
+//! Budgets (t3a): the store holds three shares of the 16 MiB state budget, journal 4 MiB, audit 6 MiB and reserve
+//! 1 MiB, charged by record type (`0x0100` frames to the audit share, everything else to the journal share) with the
+//! file sum bounded by their total. The audit share follows the SEAM-18 §3.9 tiers through
+//! `nv_stx_telemetry::audit::reserve::tier_of`, checked before any side effect: at `mutation-floor` and
+//! `recovery-floor` only recovery batches (teardown, recovery identity, break-glass) are admitted, and every other
+//! mutation is refused with `TEL_AUDIT_RESERVE_FULL`. A batch's class follows from its operation's type, never from a
+//! caller flag. `LocalOnly`, teardown and recovery batches may spill into the reserve (SEAM-17 §3.13.1).
+//!
+//! Not yet in scope: snapshots and compaction, `audit-` segments, audit events outside a mutation, the
+//! `tel.audit.reserve_tier_changed` event, group commit.
 //!
 //! SEAM-19 INV-DEP-09: a mutation whose state or audit record cannot be persisted is rejected, and read-only
 //! diagnosis remains. Recovery never resets state: a damaged journal becomes `ReadOnly`, never empty.

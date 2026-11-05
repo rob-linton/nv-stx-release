@@ -6,10 +6,13 @@
 //! - [`encode`] and [`decode`]: the codec. A decoded event keeps its exact bytes ([`DecodedAuditEvent::bytes`]),
 //!   which are what is stored, sealed and exported; a decoded event is never re-encoded.
 //!
-//! Batches, sealing, admission (`AuditAdmission`) and reserve tiers are later slices (§3.7-§3.9).
+//! - [`reserve`]: the §3.9 reserve-tier classifier [`reserve::tier_of`], the one definition of the thresholds.
+//!
+//! Batches, sealing and admission (`AuditAdmission`) are later slices (§3.7-§3.8).
 
 pub mod kinds;
 pub mod proto;
+pub mod reserve;
 
 mod envelope;
 pub use envelope::{

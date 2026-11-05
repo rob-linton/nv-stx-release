@@ -579,36 +579,63 @@ fn tls_opts(args: &[String]) -> Result<TlsOpts, String> {
     Ok(o)
 }
 
-fn cmd_tls(bin: &Path, root: &str, source: &str, mode: Mode, opts: TlsOpts) -> Result<(), String> {
-    let pre = match preflight(root, source, mode) {
-        Ok(p) => p,
-        Err(why) => {
-            emit(&no_data_in("tls", &format!("precondition: {why}")));
-            return Ok(());
-        }
-    };
-    if let Some(why) = foreign_running() {
-        emit(&no_data_in(
-            "tls",
+/// The preconditions of a step that writes a run-scoped key directory (`tls`, `authority`), in order: `preflight`,
+/// then a foreign TiKV/PD (`foreign`: `foreign_running` in production; the tests inject it, so the host's processes
+/// and listeners never decide a unit test), then `{root}/nv-stx-meta/{key_dir}` left by an earlier run.
+/// `Ok(the preflight json)` or `Err(the NO DATA json the step emits)`. It leaves nothing behind (`preflight`'s write
+/// check removes its own probe file) and never creates or removes a key directory.
+fn key_dir_gate(
+    step: &str,
+    key_dir: &str,
+    root: &str,
+    source: &str,
+    mode: Mode,
+    foreign: impl FnOnce() -> Option<String>,
+) -> Result<serde_json::Value, serde_json::Value> {
+    let pre = preflight(root, source, mode)
+        .map_err(|why| no_data_in(step, &format!("precondition: {why}")))?;
+    if let Some(why) = foreign() {
+        return Err(no_data_in(
+            step,
             &format!(
                 "refusing to start: {why} (the harness never adopts or stops a foreign process)"
             ),
         ));
-        return Ok(());
     }
-    let tls_path = PathBuf::from(format!("{root}/nv-stx-meta/tls"));
-    if tls_path.exists() {
+    let key_path = PathBuf::from(format!("{root}/nv-stx-meta/{key_dir}"));
+    if key_path.exists() {
         // a key directory this run did not create (an earlier run was killed): a precondition, never reused or
         // removed by this run, and never scored as a product failure
-        emit(&no_data_in(
-            "tls",
+        return Err(no_data_in(
+            step,
             &format!(
                 "precondition: {} exists from an earlier run",
-                tls_path.display()
+                key_path.display()
             ),
         ));
-        return Ok(());
     }
+    Ok(pre)
+}
+
+/// The `tls` preconditions (`key_dir_gate` with the key directory `nv-stx-meta/tls`).
+fn tls_gate(
+    root: &str,
+    source: &str,
+    mode: Mode,
+    foreign: impl FnOnce() -> Option<String>,
+) -> Result<serde_json::Value, serde_json::Value> {
+    key_dir_gate("tls", "tls", root, source, mode, foreign)
+}
+
+fn cmd_tls(bin: &Path, root: &str, source: &str, mode: Mode, opts: TlsOpts) -> Result<(), String> {
+    let pre = match tls_gate(root, source, mode, foreign_running) {
+        Ok(p) => p,
+        Err(nd) => {
+            emit(&nd);
+            return Ok(());
+        }
+    };
+    let tls_path = PathBuf::from(format!("{root}/nv-stx-meta/tls"));
     let run_tag = format!("tls-{}", std::process::id());
     let pki = pki::RunPki::generate(&run_tag)?;
     std::fs::create_dir_all(format!("{root}/nv-stx-meta")).map_err(|e| format!("{root}: {e}"))?;
@@ -800,40 +827,32 @@ fn authority_head(
         "not_built": scenarios::not_built()})
 }
 
+/// The `authority` preconditions (`key_dir_gate` with the key directory `nv-stx-meta/tls-authority`).
+fn authority_gate(
+    root: &str,
+    source: &str,
+    mode: Mode,
+    foreign: impl FnOnce() -> Option<String>,
+) -> Result<serde_json::Value, serde_json::Value> {
+    key_dir_gate("authority", "tls-authority", root, source, mode, foreign)
+}
+
 /// D36 WP-D0-14 S2-min-a T2: start single-member PD and TiKV with TLS under a run-scoped `meta` CA and the SEAM-13
-/// listener rule (as `tls`, with its own key and config directories; `cmd_tls` is untouched), connect CP-019's
+/// listener rule (as `tls`, but with its own key directory `nv-stx-meta/tls-authority` and its own config directory,
+/// so neither step ever touches the other's keys), connect CP-019's
 /// `TikvAuthority` with the run's `storage/q/cp-019` client leaf (mTLS only, INV-MD-01), run the scenarios S1-S5
 /// (`scenarios.rs`), stop, and remove the keys. Harness gate: unhealthy with nothing started, healthy after start and
 /// before stop; anything else is NO DATA. Preconditions as `fit`: unmet means NO DATA with exit 0.
 fn cmd_authority(bin: &Path, root: &str, source: &str, mode: Mode) -> Result<(), String> {
     const STEP: &str = "authority";
-    let pre = match preflight(root, source, mode) {
+    let pre = match authority_gate(root, source, mode, foreign_running) {
         Ok(p) => p,
-        Err(why) => {
-            emit(&no_data_in(STEP, &format!("precondition: {why}")));
+        Err(nd) => {
+            emit(&nd);
             return Ok(());
         }
     };
-    if let Some(why) = foreign_running() {
-        emit(&no_data_in(
-            STEP,
-            &format!(
-                "refusing to start: {why} (the harness never adopts or stops a foreign process)"
-            ),
-        ));
-        return Ok(());
-    }
     let tls_path = PathBuf::from(format!("{root}/nv-stx-meta/tls-authority"));
-    if tls_path.exists() {
-        emit(&no_data_in(
-            STEP,
-            &format!(
-                "precondition: {} exists from an earlier run",
-                tls_path.display()
-            ),
-        ));
-        return Ok(());
-    }
     let run_tag = format!("authority-{}", std::process::id());
     let pki = pki::RunPki::generate(&run_tag)?;
     std::fs::create_dir_all(format!("{root}/nv-stx-meta")).map_err(|e| format!("{root}: {e}"))?;
@@ -960,6 +979,7 @@ mod tests {
             let mut want = vec!["s9_read_policy_state", "s11_resolve_read"];
             if cfg!(feature = "bed-config-source") {
                 want.insert(1, "s10_bed_seed_lookup_credential");
+                want.push("s12_bed_seed_bucket_policy_state");
             }
             assert_eq!(nb, want.as_slice());
         }
@@ -1093,47 +1113,144 @@ mod tests {
         assert_eq!(r, Ok(()));
     }
 
-    /// The `tls` preconditions are NO DATA (exit 0), never an error: a data root that is not writable, and a key
-    /// directory left by an earlier run, which this run neither reuses nor removes.
+    /// A foreign TiKV/PD probe for the gate tests: injected, so the result never depends on this host's processes or
+    /// listeners (another lane's real PD/TiKV on the shared builder used to turn these tests red).
+    type Probe = Box<dyn FnOnce() -> Option<String>>;
+
+    fn no_foreign() -> Probe {
+        Box::new(|| None)
+    }
+
+    /// The cases both key-directory gates share. `gate` is the gate of `step`, whose key directory is `own`; `other`
+    /// is the other step's key directory. Every assert prints the NO DATA json, so a red run names the precondition
+    /// that fired, and for a foreign TiKV/PD which half (`a pd-server process` or `something already listens on`).
+    /// Returns the temp directory; its `leftover` root holds `nv-stx-meta/{own}/marker`.
+    fn key_dir_gate_cases(
+        step: &str,
+        own: &str,
+        other: &str,
+        gate: &dyn Fn(&str, Probe) -> Result<serde_json::Value, serde_json::Value>,
+    ) -> PathBuf {
+        let tmp = std::env::temp_dir().join(format!("tikv-pd-{step}-pre-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&tmp);
+        let fresh = |name: &str| {
+            let p = tmp.join(name);
+            std::fs::create_dir_all(&p).unwrap();
+            p.to_str().unwrap().to_owned()
+        };
+        // Reached: a key directory left by an earlier run is NO DATA with its exact reason, and is left alone
+        let base = fresh("leftover");
+        let leftover = tmp.join("leftover/nv-stx-meta").join(own);
+        std::fs::create_dir_all(&leftover).unwrap();
+        std::fs::write(leftover.join("marker"), b"x").unwrap();
+        assert!(
+            preflight(&base, "/dev/x", Mode::Offcard).is_ok(),
+            "harness: preflight of the temp root"
+        );
+        let nd = gate(&base, no_foreign()).expect_err("a leftover key directory is NO DATA");
+        assert_eq!(nd["step"], step, "{nd}");
+        assert_eq!(nd["verdict"], "no-data", "{nd}");
+        assert_eq!(
+            nd["reason"],
+            format!("precondition: {base}/nv-stx-meta/{own} exists from an earlier run"),
+            "{nd}"
+        );
+        assert!(
+            leftover.join("marker").exists(),
+            "never removed or reused: {nd}"
+        );
+        // positive control: with no key directory the same gate passes, so the key directory caused the refusal
+        let clean = fresh("clean");
+        match gate(&clean, no_foreign()) {
+            Ok(pre) => assert_eq!(pre["step"], "preflight", "{pre}"),
+            Err(nd) => panic!("a clean root passes the {step} gate: {nd}"),
+        }
+        // each gate refuses only its own key directory
+        let beside = fresh("other");
+        std::fs::create_dir_all(tmp.join("other/nv-stx-meta").join(other)).unwrap();
+        if let Err(nd) = gate(&beside, no_foreign()) {
+            panic!("nv-stx-meta/{other} never stops {step}: {nd}");
+        }
+        // DENY, both halves of the foreign check, which comes before the key directory
+        for why in [
+            "a pd-server process is already running",
+            "something already listens on 127.0.0.1:2379",
+        ] {
+            let w = why.to_owned();
+            let nd =
+                gate(&base, Box::new(move || Some(w))).expect_err("a foreign TiKV/PD is NO DATA");
+            assert_eq!(nd["step"], step, "{nd}");
+            assert_eq!(
+                nd["reason"],
+                format!(
+                    "refusing to start: {why} (the harness never adopts or stops a foreign process)"
+                ),
+                "{nd}"
+            );
+            assert!(leftover.join("marker").exists(), "{nd}");
+        }
+        // a missing data root comes first of all
+        let missing = tmp.join("missing");
+        let nd =
+            gate(missing.to_str().unwrap(), no_foreign()).expect_err("a missing root is NO DATA");
+        assert!(
+            nd["reason"]
+                .as_str()
+                .is_some_and(|r| r.starts_with("precondition: data root")),
+            "{nd}"
+        );
+        tmp
+    }
+
+    /// The `tls` preconditions are NO DATA (exit 0), never an error: a data root that is not writable, a foreign
+    /// TiKV/PD, and a key directory left by an earlier run, which this run neither reuses nor removes.
     #[test]
     fn tls_preconditions_are_no_data_and_a_leftover_key_dir_is_left_alone() {
         if Path::new(CARD_DATA_MOUNT).exists() {
             return; // a card host: off-card mode is refused there
         }
-        let base = std::env::temp_dir().join(format!("tikv-pd-tls-pre-{}", std::process::id()));
-        let _ = std::fs::remove_dir_all(&base);
-        let leftover = base.join("nv-stx-meta/tls");
-        std::fs::create_dir_all(&leftover).unwrap();
-        std::fs::write(leftover.join("marker"), b"x").unwrap();
-        // harness: the earlier preconditions hold here, so the run reaches the key-directory check (not vacuous)
-        assert!(
-            foreign_running().is_none(),
-            "harness: a TiKV/PD process or listener on this host"
-        );
-        assert!(
-            preflight(base.to_str().unwrap(), "/dev/x", Mode::Offcard).is_ok(),
-            "harness: preflight of the temp root"
-        );
-        let r = cmd_tls(
-            Path::new("/nonexistent-bin"),
-            base.to_str().unwrap(),
-            "/dev/x",
-            Mode::Offcard,
-            TlsOpts::default(),
-        );
-        assert_eq!(r, Ok(()));
-        assert!(leftover.join("marker").exists(), "never removed or reused");
-        assert_eq!(
-            cmd_tls(
+        let tmp = key_dir_gate_cases("tls", "tls", "tls-authority", &|root, probe| {
+            tls_gate(root, "/dev/x", Mode::Offcard, probe)
+        });
+        // end to end, with the real probe: exit 0 whatever this host shows. Only on the leftover root and a missing
+        // root, where every precondition outcome is NO DATA and nothing is generated or spawned
+        for root in [tmp.join("leftover"), tmp.join("missing")] {
+            let r = cmd_tls(
                 Path::new("/nonexistent-bin"),
-                base.join("missing").to_str().unwrap(),
+                root.to_str().unwrap(),
                 "/dev/x",
                 Mode::Offcard,
-                TlsOpts::default()
-            ),
-            Ok(())
+                TlsOpts::default(),
+            );
+            assert_eq!(r, Ok(()), "{}", root.display());
+        }
+        assert!(tmp.join("leftover/nv-stx-meta/tls/marker").exists());
+        let _ = std::fs::remove_dir_all(&tmp);
+    }
+
+    /// The `authority` preconditions, as `tls`'s, against its own key directory `nv-stx-meta/tls-authority`.
+    #[test]
+    fn authority_preconditions_are_no_data_and_a_leftover_key_dir_is_left_alone() {
+        if Path::new(CARD_DATA_MOUNT).exists() {
+            return; // a card host: off-card mode is refused there
+        }
+        let tmp = key_dir_gate_cases("authority", "tls-authority", "tls", &|root, probe| {
+            authority_gate(root, "/dev/x", Mode::Offcard, probe)
+        });
+        for root in [tmp.join("leftover"), tmp.join("missing")] {
+            let r = cmd_authority(
+                Path::new("/nonexistent-bin"),
+                root.to_str().unwrap(),
+                "/dev/x",
+                Mode::Offcard,
+            );
+            assert_eq!(r, Ok(()), "{}", root.display());
+        }
+        assert!(
+            tmp.join("leftover/nv-stx-meta/tls-authority/marker")
+                .exists()
         );
-        let _ = std::fs::remove_dir_all(&base);
+        let _ = std::fs::remove_dir_all(&tmp);
     }
 
     /// SEAM-13 0.10 (CT-ID-24) per listener, from synthetic outcomes:

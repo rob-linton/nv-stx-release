@@ -23,6 +23,16 @@
 //! The S3 credential itself is **not** here: it is the real `0x08` record (SEAM-03 §3.6.11 R17), read from TiKV by the
 //! adapter (C3).
 //!
+//! **The seed writers** (bed tooling, never a product write path). [`seed_credential`] writes that credential and, in
+//! the same transaction, creates its namespace's `S` NsPolicy stripes at generation 1 (SEAM-03 §3.8 (b1); the SEAM-03
+//! owner's Q9 Q-E answer), insert-if-absent. [`seed_bucket`] writes one bucket (catalog `0x02`, record `0x03` with an
+//! explicit-`none` context, `S` bucket stripes, owner-only document `0x06`) only into a namespace that already has its
+//! stripes, and never writes a namespace record or anything for the bucket's owner. `S` is a [`PolicyStripes`], which
+//! loads only as 16 (the product's stripe selection is `mod 16`) and is passed in until OD-MD-36 exits. Both judge the
+//! namespace by one symmetric rule: all `S` stripes stored at one policy generation is a namespace, none is no
+//! namespace, and any other set is malformed state, refused with nothing written. Both run their reads and writes
+//! through [`SeedTxn`]. Neither writes an OD-MD-24 mirror: the bed's mirrors are this source's file values.
+//!
 //! **Runtime gate (C2).** [`BedConfigSource::load`] takes a [`DevTrustDomain`], which only
 //! [`DevTrustDomain::from_verified`] makes: from SEAM-13 `VerifiedLeaf`s (chains verified to the node's trust bundle),
 //! never from a configuration string. A `prod` leaf, two leaves of different domains or a domain outside the §3.12
@@ -69,6 +79,7 @@ use crate::lb_adapter::{
     EndpointDirectory, GuardStandIns, HolderDirectory, NamespaceAuthorityStandIn,
     ServiceAssignments,
 };
+use crate::record_value::Row;
 use crate::token_seal::{RingKey, RingKeyState, TokenRootRing};
 use core::num::{NonZeroU16, NonZeroU64};
 use nv_stx_auth::AuthError;
@@ -76,17 +87,27 @@ use nv_stx_auth::s3cred::seal::RingSecretOpener;
 use nv_stx_auth::s3cred::{Clock, SECRET_LEN, SealedSecret, SecretOpener};
 use nv_stx_identity::evidence::IdCode;
 use nv_stx_identity::names::{VerifiedLeaf, require_dev};
+use nv_stx_metadata::MdCodecError;
+use nv_stx_metadata::authority::{
+    BucketNameKey, BucketPolicyDocumentKey, BucketRecordKey, MdError, NamespaceKey,
+    PolicyStripeKey, STRIPES, StripeScope,
+};
 use nv_stx_metadata::lb_adapter::ReadAudit;
+use nv_stx_metadata::records::policy_state::{
+    BucketNameEntry, BucketRecord, BucketState, PolicyDocument, Versioning,
+};
+use nv_stx_metadata::records::publication::PolicyStripe;
 use nv_stx_types::generation::{
-    EndpointGeneration, InstanceGeneration, NamespaceEpoch, ProfileVersion,
-    ProviderProfileGeneration,
+    BucketGeneration, EndpointGeneration, InstanceGeneration, NamespaceEpoch, PipelineGeneration,
+    ProfileVersion, ProviderProfileGeneration,
 };
 use nv_stx_types::id::{
-    ClusterId, CredentialId, EndpointId, InstanceId, NamespaceId, NamespaceProfileId, NodeId,
-    PrincipalId, TenantId,
+    BucketEncryptionProfileId, BucketId, ClusterId, CredentialId, EndpointId, InstanceId,
+    NamespaceId, NamespaceProfileId, NodeId, PrincipalId, SecurityDomainId, TenantId,
 };
 use nv_stx_types::profile::TrustClass;
 use nv_stx_types::topology::InstanceRef;
+use nv_stx_types::{BucketContext, BucketEncryptionSummary, EncryptionSummary};
 use nv_stx_types::{Cbe, NamespaceScope, ProviderRef, Selection, ServiceInstanceRef};
 use serde::Deserialize;
 use zeroize::Zeroizing;
@@ -605,20 +626,187 @@ pub(crate) fn read_private_file_with(
     Ok(bytes)
 }
 
-/// Writes one S3 credential as its real coupled rows (SEAM-03 §3.6.11 R17 + R18): the `0x08` record and its `0x45`
-/// index, owner-stamped to the credential's scope, in one TiKV transaction, each insert-if-absent. CP-019's own
-/// coupling check runs over the pair before anything is sent. Used by the bed seed tool and its real-TiKV scenario;
-/// it is not a product write path (a product credential write needs SEAM-03 to define a non-publication commit's
-/// reconcile identity, SEAM-20 INV-ERR-13, which `TikvTxn` refuses without).
+/// The one write transaction a bed seed runs in: TiKV's optimistic transaction in the tools and their real-TiKV
+/// scenarios, an in-memory double in their unit tests. Bed tooling only (OD-MD-29); never a product write path.
+pub trait SeedTxn {
+    /// The stored value at `key`, read in this transaction.
+    ///
+    /// # Errors
+    /// The store's failure class.
+    fn get(&mut self, key: &[u8]) -> impl Future<Output = Result<Option<Vec<u8>>, MdError>>;
+    /// Inserts `value` at `key`. A key that already exists fails the transaction, and nothing it holds is written.
+    ///
+    /// # Errors
+    /// The store's failure class.
+    fn insert(&mut self, key: Vec<u8>, value: Vec<u8>)
+    -> impl Future<Output = Result<(), MdError>>;
+}
+
+impl SeedTxn for tikv_client::Transaction {
+    async fn get(&mut self, key: &[u8]) -> Result<Option<Vec<u8>>, MdError> {
+        tikv_client::Transaction::get(self, key.to_vec())
+            .await
+            .map_err(|e| crate::authority::map_client_error(&e, None))
+    }
+    async fn insert(&mut self, key: Vec<u8>, value: Vec<u8>) -> Result<(), MdError> {
+        tikv_client::Transaction::insert(self, key, value)
+            .await
+            .map_err(|e| crate::authority::map_client_error(&e, None))
+    }
+}
+
+/// A namespace's policy-stripe count `S`: the NamespaceDescriptor's `policy_stripes` (SEAM-03 §3.6, fixed at creation,
+/// default 16), which every bucket of the namespace shares. Known limit: S is passed in, not read from
+/// `policy_stripes`, until OD-MD-36 exits (no record carries it yet), so the seeds take it as this value and check the
+/// stored stripes against it. Only `STRIPES` (16) loads: the product's `stripe_from_digest` is `mod STRIPES`
+/// (OD-MD-07), so a namespace of any other S would guard publications on stripes it does not have, until that function
+/// takes S (nv-stx's Q9 ruling R-3).
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct PolicyStripes(u16);
+
+impl PolicyStripes {
+    /// The bed's `S`: the seam's default, OD-MD-07's `STRIPES`.
+    pub const BED_DEFAULT: Self = Self(STRIPES);
+
+    /// `S`, or `None` for any S but `STRIPES`.
+    ///
+    /// The change that lets this accept an S other than `STRIPES` also brings back the mutant M-stripes-hardcoded
+    /// (`0..S` → `0..STRIPES` in the seeds) and its S = 4 and S = 8 tests, retired while S is always `STRIPES` (Q9
+    /// plan §10, ruling R-3).
+    #[must_use]
+    pub fn new(s: u16) -> Option<Self> {
+        // SEAM-03 INV-MD-16 OD-MD-07: S must equal the stripe selection's modulus, or a publication's guard stripe
+        // could lie outside the namespace's S
+        (s == STRIPES).then_some(Self(s))
+    }
+
+    /// The count.
+    #[must_use]
+    pub fn get(self) -> u16 {
+        self.0
+    }
+}
+
+/// What the credential seed did with the namespace's `S` NsPolicy stripes.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum NamespaceStripes {
+    /// The namespace had none of its stripes: all `S` were written at generation 1.
+    Written,
+    /// The namespace had exactly its `S` stripes: every stripe was left as stored.
+    Kept,
+}
+
+/// The `S` NsPolicy stripes of a new namespace, each at generation 1: `(key, value)`, owned by `scope`.
 ///
 /// # Errors
-/// The codecs' refusals, `MD_VALUE_MALFORMED` from the coupling check, or the store's failure class; a key that
-/// already exists aborts the transaction and writes nothing.
-pub async fn seed_credential(
-    client: &tikv_client::TransactionClient,
+/// The codecs' refusals.
+pub fn namespace_stripe_rows(
+    scope: &NamespaceScope,
+    s: PolicyStripes,
+) -> Result<Vec<Row>, MdError> {
+    stripe_rows(scope, StripeScope::Namespace, s)
+}
+
+/// The `S` PolicyStripes of `stripes` in `scope`, each at generation 1 (SEAM-03 §3.8 (b1): a guard record that
+/// exists by construction is written with the scope that makes it readable, at generation 1).
+fn stripe_rows(
+    scope: &NamespaceScope,
+    stripes: StripeScope,
+    s: PolicyStripes,
+) -> Result<Vec<Row>, MdError> {
+    // SEAM-03 INV-MD-16: exactly the scope's S stripes, never a fixed count
+    (0..s.get())
+        .map(|stripe| {
+            let k = PolicyStripeKey {
+                scope: stripes,
+                stripe,
+            }
+            .encode_in(scope)?;
+            // SEAM-02 INV-DM-22: a policy generation starts at 1, never 0
+            let v = crate::record_value::encode_owned(
+                scope,
+                &k,
+                &PolicyStripe {
+                    policy_generation: 1,
+                },
+            )?;
+            Ok((k, v))
+        })
+        .collect()
+}
+
+/// Whether `scope`'s namespace exists, judged from its stored NsPolicy stripes against its `s` (the SEAM-03 owner's
+/// symmetric rule, nv-stx's Q9 correction 2): `false` when none of its stripes is stored, `true` when exactly stripes
+/// `0..S` are, all at one `policy_generation`. Every index of the stripe key space (`0..STRIPES`, OD-MD-07) is read,
+/// so a stripe beyond `S` counts too.
+///
+/// # Errors
+/// `MD_VALUE_MALFORMED` for any other set (stripe 0 without another stripe, another stripe without stripe 0, or a
+/// stripe beyond `S`) or for stripes at two generations: malformed state, never filled in or kept; a stored stripe
+/// that fails the §3.5 owner check or its body rules; or the store's failure class.
+async fn namespace_seeded<T: SeedTxn>(
+    txn: &mut T,
+    scope: &NamespaceScope,
+    s: PolicyStripes,
+) -> Result<bool, MdError> {
+    let (mut any, mut partial, mut mixed) = (false, false, false);
+    // which stripe indices are stored, bit i for stripe i (STRIPES is 16), for the refusal's log line
+    let mut present: u32 = 0;
+    let mut generation: Option<u64> = None;
+    for stripe in 0..STRIPES {
+        let k = PolicyStripeKey {
+            scope: StripeScope::Namespace,
+            stripe,
+        }
+        .encode_in(scope)?;
+        let here = match txn.get(&k).await? {
+            None => false,
+            // SEAM-03 INV-MD-05: a stored stripe is read through CP-019's reader, owner stamp included
+            Some(v) => {
+                let g = crate::authority::decode_record::<PolicyStripe>(&k, &v)?
+                    .record
+                    .policy_generation;
+                // SEAM-03 INV-MD-16: one namespace policy generation on every stripe, never "newer wins"
+                mixed |= *generation.get_or_insert(g) != g;
+                true
+            }
+        };
+        any |= here;
+        present |= u32::from(here) << stripe;
+        partial |= here != (stripe < s.get());
+    }
+    // SEAM-03 INV-MD-16: a namespace with some of its S stripes, or with stripes at two generations, is malformed
+    // state; the seed refuses before any insert, so its transaction writes nothing. The two refusals carry their own
+    // detail, so a capture names the check that refused
+    let refusal = match (any, partial, mixed) {
+        (false, _, _) => return Ok(false),
+        (true, false, false) => return Ok(true),
+        (true, true, _) => {
+            "the namespace's NsPolicy stripes are neither all of its S nor none (partial)"
+        }
+        (true, false, true) => {
+            "the namespace's NsPolicy stripes carry two policy generations (mixed)"
+        }
+    };
+    tracing::warn!(
+        check = if partial { "partial" } else { "mixed" },
+        stripes_present = present,
+        s = s.get(),
+        "bed seed refused a malformed namespace"
+    );
+    Err(MdCodecError::ValueMalformed(refusal).into())
+}
+
+/// [`seed_credential`]'s writes in `txn`, which the caller commits or rolls back.
+///
+/// # Errors
+/// As [`seed_credential`].
+pub async fn seed_credential_in<T: SeedTxn>(
+    txn: &mut T,
     rec: &nv_stx_auth::s3cred::S3CredentialRecord,
-) -> Result<(), nv_stx_metadata::authority::MdError> {
-    use crate::authority::{CoupledWrite, check_bucket_context_coupling, map_client_error};
+    s: PolicyStripes,
+) -> Result<NamespaceStripes, MdError> {
+    use crate::authority::{CoupledWrite, check_bucket_context_coupling};
     use nv_stx_metadata::authority::Record;
     use nv_stx_metadata::records::policy_state::S3CredentialById;
     let [(k08, v08), (k45, v45)] = crate::record_value::credential_rows(rec)?;
@@ -639,21 +827,278 @@ pub async fn seed_credential(
             put: Some((1, &b45)),
         },
     ])?;
+    // SEAM-03 INV-MD-16: (Q9, the SEAM-03 owner's Q-E answer and correction 2; §3.8 (b1)) the namespace's S NsPolicy
+    // stripes exist by construction: written with the namespace, in this transaction, insert-if-absent. A namespace
+    // with all S keeps every stripe as stored; one with none gets all S; any other set is refused before any insert
+    let stripes = if namespace_seeded(txn, &rec.scope, s).await? {
+        None
+    } else {
+        Some(namespace_stripe_rows(&rec.scope, s)?)
+    };
+    txn.insert(k08, v08).await?;
+    txn.insert(k45, v45).await?;
+    let Some(rows) = stripes else {
+        return Ok(NamespaceStripes::Kept);
+    };
+    for (k, v) in rows {
+        txn.insert(k, v).await?;
+    }
+    Ok(NamespaceStripes::Written)
+}
+
+/// Writes one S3 credential as its real coupled rows (SEAM-03 §3.6.11 R17 + R18): the `0x08` record and its `0x45`
+/// index, owner-stamped to the credential's scope, in one TiKV transaction, each insert-if-absent. CP-019's own
+/// coupling check runs over the pair before anything is sent. Used by the bed seed tool and its real-TiKV scenario;
+/// it is not a product write path (a product credential write needs SEAM-03 to define a non-publication commit's
+/// reconcile identity, SEAM-20 INV-ERR-13, which `TikvTxn` refuses without).
+///
+/// # Errors
+/// The codecs' refusals, `MD_VALUE_MALFORMED` from the coupling check, or the store's failure class; a key that
+/// already exists aborts the transaction and writes nothing.
+pub async fn seed_credential(
+    client: &tikv_client::TransactionClient,
+    rec: &nv_stx_auth::s3cred::S3CredentialRecord,
+) -> Result<NamespaceStripes, MdError> {
+    use crate::authority::map_client_error;
     let mut txn = client
         .begin_optimistic()
         .await
         .map_err(|e| map_client_error(&e, None))?;
-    let written = async {
-        txn.insert(k08, v08).await?;
-        txn.insert(k45, v45).await?;
-        txn.commit().await
-    }
-    .await;
-    match written {
-        Ok(_) => Ok(()),
+    match seed_credential_in(&mut txn, rec, PolicyStripes::BED_DEFAULT).await {
+        Ok(stripes) => match txn.commit().await {
+            Ok(_) => Ok(stripes),
+            Err(e) => {
+                let _ = txn.rollback().await;
+                Err(map_client_error(&e, None))
+            }
+        },
         Err(e) => {
             let _ = txn.rollback().await;
-            Err(map_client_error(&e, None))
+            Err(e)
+        }
+    }
+}
+
+/// The bucket policy document the bucket seed writes: SEAM-14 `bucket-policy.v1` with no statement, so nothing grants
+/// beyond the owner-only evaluator's owner rule. Never a permissive default.
+pub const OWNER_ONLY_POLICY: &[u8] = br#"{"version":"nv-stx-bucket-policy/1","statements":[]}"#;
+
+/// The bucket-name rule (SEAM-02 §3.3 `BucketName`): 3-63 bytes of `[a-z0-9.-]`, alphanumeric at both ends, no
+/// `..`, `.-` or `-.`, and not formatted as an IPv4 address. A pure function with no locale or Unicode tables, so the
+/// seed tool and the library give the same verdict.
+#[must_use]
+pub fn is_bucket_name(name: &[u8]) -> bool {
+    let inner = |c: &u8| c.is_ascii_lowercase() || c.is_ascii_digit() || *c == b'.' || *c == b'-';
+    let edge = |c: Option<&u8>| c.is_some_and(|c| c.is_ascii_lowercase() || c.is_ascii_digit());
+    let has = |pair: &[u8; 2]| name.windows(2).any(|w| w == pair);
+    let ipv4 = {
+        let mut parts = 0usize;
+        let all_digits = name.split(|c| *c == b'.').all(|p| {
+            parts += 1;
+            !p.is_empty() && p.iter().all(u8::is_ascii_digit)
+        });
+        all_digits && parts == 4
+    };
+    (3..=63).contains(&name.len())
+        && name.iter().all(inner)
+        && edge(name.first())
+        && edge(name.last())
+        && !has(b"..")
+        && !has(b".-")
+        && !has(b"-.")
+        && !ipv4
+}
+
+/// One bed bucket to write: every ID drawn by the caller from the OS random source, never derived.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct BucketSeed {
+    /// The namespace, which the credential seed must already have written.
+    pub scope: NamespaceScope,
+    pub bucket: BucketId,
+    /// The bucket name; [`bucket_rows`] refuses one that breaks the SEAM-02 rules ([`is_bucket_name`]).
+    pub name: Vec<u8>,
+    /// The owner: the bucket's `owner_principal` in both its catalog entry and its record.
+    pub owner: PrincipalId,
+    /// The ID of the bucket's encryption profile, explicit `none`.
+    pub encryption_profile: BucketEncryptionProfileId,
+    /// The `none` profile's security domain.
+    pub security_domain: SecurityDomainId,
+    pub created_at_ns: i64,
+    /// The namespace's `S`, which the bucket's own stripes share; the namespace's stored stripes must be exactly
+    /// `0..S`.
+    pub policy_stripes: PolicyStripes,
+}
+
+/// What the bucket seed did. Only `Written` wrote anything.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum BucketSeedOutcome {
+    /// The catalog entry, the record, the `S` bucket stripes and the policy document.
+    Written,
+    /// The name is already a bucket of the namespace, this one; nothing was written.
+    NameTaken(BucketId),
+    /// The namespace has none of its NsPolicy stripes (the credential seed never wrote it); nothing was written.
+    NamespaceUnseeded,
+}
+
+/// The rows of one new bucket, `(key, value)`, owned by its namespace.
+///
+/// # Errors
+/// `MD_VALUE_MALFORMED` for a name outside the SEAM-02 rules ([`is_bucket_name`]), before anything else; the codecs'
+/// refusals.
+pub fn bucket_rows(seed: &BucketSeed) -> Result<Vec<Row>, MdError> {
+    use crate::authority::{CoupledWrite, check_bucket_context_coupling};
+    use nv_stx_metadata::authority::Record;
+    // Rule (SEAM-02 §3.3 BucketName): the library refuses an invalid name itself, so no caller of the seed (the tool
+    // or any other) can write one
+    if !is_bucket_name(&seed.name) {
+        return Err(
+            MdCodecError::ValueMalformed("the bucket name breaks the SEAM-02 rules").into(),
+        );
+    }
+    let s = &seed.scope;
+    // SEAM-02 INV-DM-13: the encryption profile is the explicit `none` with its security domain, fixed at creation
+    // SEAM-02 INV-DM-14: compression and deduplication are persisted explicitly as `none`, never left out
+    let context = BucketContext {
+        bucket: seed.bucket,
+        bucket_generation: BucketGeneration::new(1)
+            .ok_or(MdCodecError::ValueMalformed("bucket generation"))?,
+        pipeline_generation: PipelineGeneration::new(1)
+            .ok_or(MdCodecError::ValueMalformed("pipeline generation"))?,
+        deduplication: Selection::None,
+        compression: Selection::None,
+        encryption: BucketEncryptionSummary {
+            id: seed.encryption_profile,
+            mode: EncryptionSummary::None,
+            security_domain: seed.security_domain,
+        },
+    };
+    let catalog = BucketNameEntry {
+        bucket_id: seed.bucket.as_bytes().to_vec(),
+        owner_principal: seed.owner.as_bytes().to_vec(),
+        generation: 1,
+        encryption_profile: seed.encryption_profile.as_bytes().to_vec(),
+    };
+    let record = BucketRecord {
+        bucket_id: seed.bucket.as_bytes().to_vec(),
+        name: seed.name.clone(),
+        owner_principal: seed.owner.as_bytes().to_vec(),
+        created_at_ns: seed.created_at_ns,
+        versioning: Versioning::Unversioned as i32,
+        encryption_profile: seed.encryption_profile.as_bytes().to_vec(),
+        pipeline_generation: 1,
+        // SEAM-03 INV-MD-16: the bucket's one policy generation, the value of every one of its S stripes below
+        bucket_policy_generation: 1,
+        state: BucketState::Active as i32,
+        context: context.to_cbe_vec(),
+    };
+    let k02 = BucketNameKey {
+        name: seed.name.clone(),
+    }
+    .encode_in(s)?;
+    let k03 = BucketRecordKey {
+        bucket: seed.bucket,
+    }
+    .encode_in(s)?;
+    let (mut b02, mut b03) = (Vec::new(), Vec::new());
+    catalog.encode_body(&mut b02)?;
+    record.encode_body(&mut b03)?;
+    // SEAM-03 INV-MD-38: the catalog entry is written only with its Active record (CP-019's own write-set check)
+    check_bucket_context_coupling([
+        CoupledWrite {
+            key: &k02,
+            put: Some((BucketNameEntry::SCHEMA_VERSION, &b02)),
+        },
+        CoupledWrite {
+            key: &k03,
+            put: Some((BucketRecord::SCHEMA_VERSION, &b03)),
+        },
+    ])?;
+    let v02 = crate::record_value::encode_owned(s, &k02, &catalog)?;
+    let v03 = crate::record_value::encode_owned(s, &k03, &record)?;
+    let mut rows = vec![(k02, v02), (k03, v03)];
+    rows.extend(stripe_rows(
+        s,
+        StripeScope::Bucket(seed.bucket),
+        seed.policy_stripes,
+    )?);
+    let k06 = BucketPolicyDocumentKey {
+        bucket: seed.bucket,
+    }
+    .encode_in(s)?;
+    let v06 = crate::record_value::encode_owned(
+        s,
+        &k06,
+        &PolicyDocument {
+            document: OWNER_ONLY_POLICY.to_vec(),
+        },
+    )?;
+    rows.push((k06, v06));
+    Ok(rows)
+}
+
+/// [`seed_bucket`]'s reads and writes in `txn`; the caller commits only a `Written` outcome.
+///
+/// # Errors
+/// As [`seed_bucket`].
+pub async fn seed_bucket_in<T: SeedTxn>(
+    txn: &mut T,
+    seed: &BucketSeed,
+) -> Result<BucketSeedOutcome, MdError> {
+    // every row is built and checked before the store is touched
+    let rows = bucket_rows(seed)?;
+    // SEAM-03 INV-MD-03: (Q9, nv-stx) only a namespace the credential seed created gets a bucket; this tool never
+    // writes a namespace record itself, so a namespace with none of its stripes is refused with nothing written, and
+    // one with some but not all of its S is malformed state, refused the same way
+    if !namespace_seeded(txn, &seed.scope, seed.policy_stripes).await? {
+        return Ok(BucketSeedOutcome::NamespaceUnseeded);
+    }
+    let name_key = BucketNameKey {
+        name: seed.name.clone(),
+    }
+    .encode_in(&seed.scope)?;
+    // SEAM-02 INV-DM-04: a bucket name is unique in its namespace; a taken name is reported, never written over
+    if let Some(v) = txn.get(&name_key).await? {
+        let entry = crate::authority::decode_record::<BucketNameEntry>(&name_key, &v)?.record;
+        let id: [u8; 16] = entry
+            .bucket_id
+            .as_slice()
+            .try_into()
+            .map_err(|_| MdCodecError::ValueMalformed("catalog bucket_id is not 16 bytes"))?;
+        let existing = BucketId::from_bytes(id)
+            .map_err(|_| MdCodecError::ValueMalformed("catalog bucket_id is not an ID"))?;
+        return Ok(BucketSeedOutcome::NameTaken(existing));
+    }
+    for (k, v) in rows {
+        txn.insert(k, v).await?;
+    }
+    Ok(BucketSeedOutcome::Written)
+}
+
+/// Writes one bed bucket in one TiKV transaction (bed tooling only, like [`seed_credential`]).
+///
+/// # Errors
+/// The codecs' refusals, `MD_VALUE_MALFORMED` from the coupling check or for malformed stored state, or the store's
+/// failure class; nothing is written.
+pub async fn seed_bucket(
+    client: &tikv_client::TransactionClient,
+    seed: &BucketSeed,
+) -> Result<BucketSeedOutcome, MdError> {
+    use crate::authority::map_client_error;
+    let mut txn = client
+        .begin_optimistic()
+        .await
+        .map_err(|e| map_client_error(&e, None))?;
+    match seed_bucket_in(&mut txn, seed).await {
+        Ok(BucketSeedOutcome::Written) => match txn.commit().await {
+            Ok(_) => Ok(BucketSeedOutcome::Written),
+            Err(e) => {
+                let _ = txn.rollback().await;
+                Err(map_client_error(&e, None))
+            }
+        },
+        other => {
+            let _ = txn.rollback().await;
+            other
         }
     }
 }
