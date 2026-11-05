@@ -14,7 +14,8 @@
 //! - the `cp019-token-root` and `s3-credential-seal` ring members (SEAM-13 §3.19), each a key file holding the 32-byte
 //!   key as 64 lowercase hex characters, which the operator fills by SSM parameter name
 //!   (`ssm-secrets.py get <name> --out <file>`); the JSON holds paths only (C5);
-//! - the cluster's `authority_id` for sealed tokens.
+//! - the cluster's `authority_id` for sealed tokens;
+//! - the pool rows (SEAM-03 0.28, OD-MD-29 item (11)): [`BedPoolRow`], each on a `holders[]` node, all on one node.
 //!
 //! It also supplies [`BedHostClock`], the host wall clock, in place of SEAM-06's trusted clock, which has no
 //! implementation yet. Each of these is an OD-MD-29 stand-in that leaves with its owner's record or API, and evidence
@@ -118,6 +119,9 @@ pub const SCHEMA: &str = "nv-stx.bed-metadata-source.v1";
 pub const MAX_FILE_LEN: u64 = 64 * 1024;
 /// A ring key file is exactly this many raw bytes.
 pub const RING_KEY_LEN: usize = 32;
+/// The most `pools[]` rows a file may list. It equals nv-stx-storage's `config::MAX_POOLS` (the storage node's pool
+/// bound); D9 E2b adds the cross-crate equality test in storage, which can see both.
+pub const MAX_POOLS: usize = 16;
 
 /// Marks the bed source in a binary: a build without the feature must not contain it (the storage artifact check,
 /// D9-1b, looks for these bytes in both halves).
@@ -230,6 +234,19 @@ struct File {
     s3_credential_seal: Vec<SealRow>,
     #[serde(default)]
     holders: Vec<HolderRow>,
+    #[serde(default)]
+    pools: Vec<PoolRow>,
+}
+
+/// One `pools[]` row (SEAM-03 0.28): every key required, no default (a missing key is a shape refusal).
+#[derive(Deserialize)]
+#[serde(deny_unknown_fields)]
+struct PoolRow {
+    node: String,
+    mount: String,
+    pool: String,
+    fs_uuid: String,
+    attachment: String,
 }
 
 #[derive(Deserialize)]
@@ -335,6 +352,24 @@ struct NamespaceFacts {
     authority: NamespaceAuthorityStandIn,
 }
 
+/// One XFS pool's registration on the bed, a `pools[]` row (SEAM-03 0.28 §3.16 item (e), OD-MD-29 item (11)). The
+/// loader has checked every field; D9 E2b pairs it with storage's own `pools` and checks the declared attachment
+/// against the observed one (never CP-019's check).
+#[derive(Clone, Debug, PartialEq, Eq)]
+#[non_exhaustive] // only the loader builds one
+pub struct BedPoolRow {
+    /// The storage node that opens the pool: a `holders[]` node, the same for every row on the bed.
+    pub node: NodeId,
+    /// The mount path, absolute in its one normalized spelling; it pairs with storage's `pools` entry.
+    pub mount: PathBuf,
+    /// The pool's ID, never zero.
+    pub pool: nv_stx_types::id::PoolId,
+    /// The filesystem UUID, never all zero.
+    pub fs_uuid: [u8; 16],
+    /// The declared attachment class (SEAM-04 §3.10): `DpuPcie`, `DpuHba` or `HostExported`, never `Unknown`.
+    pub attachment: nv_stx_format::desc::AttachmentClass,
+}
+
 /// The bed's stand-ins, loaded from one file under a verified development trust domain (see the module note).
 pub struct BedConfigSource {
     trust_domain: DevTrustDomain,
@@ -347,6 +382,8 @@ pub struct BedConfigSource {
     seal: RingSecretOpener,
     seal_key_ids: Vec<u32>,
     holders: Vec<(NodeId, InstanceRef)>,
+    pools: Vec<BedPoolRow>,
+    pool_node: Option<NodeId>,
 }
 
 impl fmt::Debug for BedConfigSource {
@@ -366,6 +403,7 @@ impl fmt::Debug for BedConfigSource {
                     .collect::<Vec<_>>(),
             )
             .field("s3_credential_seal", &self.seal_key_ids)
+            .field("pools", &self.pools.len())
             .finish_non_exhaustive()
     }
 }
@@ -482,6 +520,125 @@ fn duplicate<T: PartialEq>(items: &[T]) -> bool {
         .iter()
         .enumerate()
         .any(|(i, a)| items[..i].contains(a))
+}
+
+// SEAM-03 INV-MD-61 OD-MD-29: (11) the bed pool registration; leaves with the Pool 0x08 / Node 0x07 records
+
+/// The longest `pools[].mount` accepted, in bytes (`PATH_MAX` less its NUL).
+const MAX_MOUNT_LEN: usize = 4095;
+
+/// A mount path in its one normalized spelling: absolute, not `/`, no NUL, at most [`MAX_MOUNT_LEN`] bytes, and no
+/// empty, `.` or `..` segment (so no `//` and no trailing `/`). Checked on the raw `/`-split text, because
+/// `Path::components` silently drops an interior `.` and repeated or trailing separators. Stricter than storage's
+/// `pools` rule, which normalizes: two spellings of one mount can never pass the duplicate and nesting checks.
+fn bed_mount(s: &str) -> Option<PathBuf> {
+    let rest = s.strip_prefix('/')?;
+    if rest.is_empty() || s.len() > MAX_MOUNT_LEN || s.contains('\0') {
+        return None;
+    }
+    if rest
+        .split('/')
+        .any(|seg| seg.is_empty() || seg == "." || seg == "..")
+    {
+        return None;
+    }
+    Some(PathBuf::from(s))
+}
+
+/// A filesystem UUID in its canonical text: lowercase hex in groups of 8-4-4-4-12 joined by `-`, never all zero.
+fn bed_fs_uuid(s: &str) -> Option<[u8; 16]> {
+    let groups: Vec<&str> = s.split('-').collect();
+    if groups.iter().map(|g| g.len()).ne([8, 4, 4, 4, 12]) {
+        return None;
+    }
+    let id: [u8; 16] = lower_hex(&groups.concat())?.try_into().ok()?;
+    (id != [0; 16]).then_some(id)
+}
+
+/// The declared attachment: exactly one of the SEAM-04 §3.10 names a check can compare. `unknown` is refused, never
+/// mapped: a declared class is what E2b checks the observed one against.
+fn bed_attachment(s: &str) -> Option<nv_stx_format::desc::AttachmentClass> {
+    use nv_stx_format::desc::AttachmentClass;
+    match s {
+        "dpu-pcie" => Some(AttachmentClass::DpuPcie),
+        "dpu-hba" => Some(AttachmentClass::DpuHba),
+        "host-exported" => Some(AttachmentClass::HostExported),
+        _ => None,
+    }
+}
+
+/// The `pools[]` rows, each parsed in file order, then refused as a whole for a count above [`MAX_POOLS`], a repeated
+/// pool or fs UUID, an equal or nested mount, a node that is not a holder, or a second node. Returns the rows and the
+/// one node they name (`None` for no rows). Every refusal names the key and the rule, never a value.
+fn pools_of(
+    rows: &[PoolRow],
+    holders: &[(NodeId, InstanceRef)],
+) -> Result<(Vec<BedPoolRow>, Option<NodeId>), BedSourceError> {
+    let pools = rows
+        .iter()
+        .map(|r| {
+            Ok(BedPoolRow {
+                node: parse_id::<NodeId>(&r.node, "pools[].node")?,
+                mount: bed_mount(&r.mount).ok_or_else(|| {
+                    field(
+                        "pools[].mount",
+                        "is not an absolute path in its one normalized spelling",
+                    )
+                })?,
+                pool: parse_id::<nv_stx_types::id::PoolId>(&r.pool, "pools[].pool")?,
+                fs_uuid: bed_fs_uuid(&r.fs_uuid).ok_or_else(|| {
+                    field(
+                        "pools[].fs_uuid",
+                        "is not a non-zero lowercase 8-4-4-4-12 UUID",
+                    )
+                })?,
+                attachment: bed_attachment(&r.attachment).ok_or_else(|| {
+                    field(
+                        "pools[].attachment",
+                        "is not one of dpu-pcie, dpu-hba, host-exported",
+                    )
+                })?,
+            })
+        })
+        .collect::<Result<Vec<_>, BedSourceError>>()?;
+    if pools.len() > MAX_POOLS {
+        return Err(field("pools", "lists more than 16 rows"));
+    }
+    let ids: Vec<_> = pools.iter().map(|p| p.pool).collect();
+    if duplicate(&ids) {
+        return Err(field("pools[].pool", "is listed twice"));
+    }
+    let uuids: Vec<_> = pools.iter().map(|p| p.fs_uuid).collect();
+    if duplicate(&uuids) {
+        return Err(field("pools[].fs_uuid", "is listed twice"));
+    }
+    // SEAM-04 INV-PF-10: no pool root lies under another (component-wise, as storage's `pools` rule)
+    let nested = pools.iter().enumerate().any(|(i, a)| {
+        pools[..i]
+            .iter()
+            .any(|b| a.mount.starts_with(&b.mount) || b.mount.starts_with(&a.mount))
+    });
+    if nested {
+        return Err(field(
+            "pools[].mount",
+            "repeats or nests another row's mount",
+        ));
+    }
+    if pools
+        .iter()
+        .any(|p| !holders.iter().any(|(n, _)| *n == p.node))
+    {
+        return Err(field("pools[].node", "is not a node in holders[]"));
+    }
+    // the bed's single-node limit (lane nv-stx's Q1 ruling): it goes when E4/E5 dispatch by locator
+    let node = pools.first().map(|p| p.node);
+    if pools.iter().any(|p| Some(p.node) != node) {
+        return Err(field(
+            "pools[].node",
+            "names a second node; the bed's rows name one node",
+        ));
+    }
+    Ok((pools, node))
 }
 
 /// Reads one ring key file: an absolute path to a regular file (not a symlink), mode 0600 or tighter, owned by this
@@ -1322,6 +1479,8 @@ impl BedConfigSource {
         if duplicate(&hn) || duplicate(&hi) {
             return Err(field("holders[]", "lists a node or an instance twice"));
         }
+        // (0.28) the pool rows, after the holders they must name
+        let (pools, pool_node) = pools_of(&file.pools, &holders)?;
         Ok(Self {
             trust_domain: domain.clone(),
             cluster,
@@ -1333,6 +1492,8 @@ impl BedConfigSource {
             seal,
             seal_key_ids,
             holders,
+            pools,
+            pool_node,
         })
     }
 
@@ -1344,6 +1505,16 @@ impl BedConfigSource {
     /// The cluster's `authority_id` for sealed tokens (OD-MD-29 stand-in).
     pub fn cluster(&self) -> ClusterId {
         self.cluster
+    }
+
+    /// The bed's pool registrations (`pools[]`, OD-MD-29 item (11)), in file order; empty when the file lists none.
+    pub fn pools(&self) -> &[BedPoolRow] {
+        &self.pools
+    }
+
+    /// The one node the pool rows name, or `None` when there are no rows (the bed's single-node limit).
+    pub fn pool_node(&self) -> Option<NodeId> {
+        self.pool_node
     }
 
     /// The namespace's default bucket profile, or `None` for a namespace the file does not list (OD-MD-29 stand-in;
