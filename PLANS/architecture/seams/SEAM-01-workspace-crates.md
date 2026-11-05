@@ -742,16 +742,29 @@ into every crate of a kernel graph and a macro defined anywhere can be invoked f
       `<Ty::<>>::ctor`), are read by the typed patterns.
       - The only receiver read is a row owner's own. Two cases pass:
         - a plain path ending in one of its row types, whose earlier segments are modules (`crate`, `self`,
-          `super`, lowercase names): `LbAdapterFixture::for_test`, `crate::test_doubles::LbAdapterFixture::for_test`;
-        - `Self` in the body of an `impl` whose implementing type, as the bracket-aware header reader reads it, is
-          exactly one of them, with no other `impl` in between.
+          `super`, lowercase names the file does not declare as generic parameters):
+          `LbAdapterFixture::for_test`, `crate::test_doubles::LbAdapterFixture::for_test`;
+        - `Self` in the body of an `impl` for one of them, with no other `impl` in between. An `impl … for` counts
+          when the bracket-aware header reader reads its implementing type as a plain path of module segments ending
+          in the own type, and that type is the last word before the body. An inherent impl counts when it is
+          spelled `impl Own {` or `impl<…> Own {`: the word `impl`, no path, starting where an item can start (the
+          start of the text, or after `{`, `}`, `;` or an attribute's `]`).
       - Every other receiver is refused, the owner's included:
         - an associated-type route (`<<Option<Ty> as IntoIterator>::Item>::for_test`, `<T::Item>::for_test`);
-        - a type-like segment before the own name (`Self::LbAdapterFixture::for_test`,
-          `P::LbAdapterFixture::for_test` with `P: Pick<LbAdapterFixture = MetadataScope>`);
+        - a type-like segment or a generic parameter before the own name (`Self::LbAdapterFixture::for_test`,
+          `P::LbAdapterFixture::for_test` with `P: Pick<LbAdapterFixture = MetadataScope>`, `_P::…`, and a
+          lowercase `p::…` under `#[allow(non_camel_case_types)]`). The parameter set is every name after a `<` or
+          `,` followed by `:`, `,`, `>` or `=` anywhere in the file, an over-approximation that can only refuse;
         - a path that starts after a `>` closing a qualified path (`<W<Ty> as Pick>::LbAdapterFixture::for_test`), a
           `$` or a non-ASCII byte;
-        - `Self` under a header that is not exactly an own type (a `where` clause, generic arguments);
+        - `Self` in an impl whose header ends in anything but the own type, which fails closed. That covers generic
+          arguments (`impl Mk for m::LbAdapterFixture<MetadataScope>`, where a generic alias drops its argument) and a
+          `where` clause, including an owner's own `impl<T> Tr<T> for LbAdapterFixture where T: Copy`, which must
+          name the type instead of `Self`;
+        - `Self` in an impl for a generic parameter's associated type (`impl<P: Pick<…>> Mk<P> for P::LbAdapterFixture`);
+        - `Self` under text that only resembles an inherent impl: `impl_m::LbAdapterFixture {` in a `where` bound, a
+          struct literal or an `if` condition, `implLbAdapterFixture {`, and a return-position `-> impl
+          LbAdapterFixture {`;
         - a method call;
         - `Self` in an impl for another type (`impl Mk for Id<MetadataScope>`).
       - In test code the type-named routes still decide. So a package's test code can still reach a dev-only
