@@ -913,6 +913,22 @@ fn deny_the_host_kingston_watch() {
                 stops_at(name, opts, want);
             });
         }
+        // Heat on both sides of one run (round-2 gates HIGH): the Kingston at its cut stops the host side, then the
+        // card pulls back. The host stop wins: the session ends `host-thermal-abort` and never retries the tier
+        // with the host watch already spent.
+        s.spawn(|| {
+            let b = stops_at(
+                "khotpb",
+                json!({"modes": {"guard": {"t1-minio-1": "kingston-hot-pulled-back:1"}},
+                       "config": {"tiers": long_window()}}),
+                "guard.host-thermal-abort",
+            );
+            assert!(
+                !b.p("stub/shared/defs/t1-minio-2.json").exists(),
+                "no retry after a host stop: {}",
+                b.ledger()
+            );
+        });
         // A silent watcher is caught inside the window by the stale layer, not only by the end check after
         // the run (mutant b55: the in-run stale check disabled still stops the session, at the end).
         s.spawn(|| {
