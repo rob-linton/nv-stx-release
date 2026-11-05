@@ -980,6 +980,7 @@ mod tests {
             if cfg!(feature = "bed-config-source") {
                 want.insert(1, "s10_bed_seed_lookup_credential");
                 want.push("s12_bed_seed_bucket_policy_state");
+                want.push("s13_exec_reads");
             }
             assert_eq!(nb, want.as_slice());
         }
