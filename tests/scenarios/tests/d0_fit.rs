@@ -803,6 +803,32 @@ fn a_gap_a_heartbeat_or_a_baseline_restart_is_never_a_pass() {
         assert_eq!(rc, 2, "{cg}: {err}");
         assert!(err.contains("cgroup"), "{cg}: {err}");
     }
+    // check-gaps G-3 (round 8): a NaN or infinite run bound would disable it (NaN passes `<= 0`): refused, exit 2.
+    // JSON has no NaN, so the run definition is written as text (Python's reader takes NaN and Infinity)
+    for (k, bad) in [
+        ("heartbeat_timeout_s", "NaN"),
+        ("max_duration_s", "Infinity"),
+    ] {
+        let r = run_def(&d.join("hb"));
+        let text = r
+            .to_string()
+            .replace(&format!("\"{k}\":{}", r[k]), &format!("\"{k}\":{bad}"));
+        assert!(text.contains(bad), "{text}");
+        let (rp, sp) = (d.join("nan-run.json"), d.join("nan-s.jsonl"));
+        std::fs::write(&rp, &text).unwrap();
+        let mut s = samples();
+        s[0]["run_definition_sha256"] = json!(sha256_hex(text.as_bytes()));
+        let body: String = s.iter().map(|l| l.to_string() + "\n").collect();
+        std::fs::write(&sp, body).unwrap();
+        let (rc, _, err) = fit(&["score", rp.to_str().unwrap(), sp.to_str().unwrap()], &[]);
+        assert_eq!(rc, 2, "{k} {bad}: {err}");
+        assert!(err.contains(k), "{k} {bad}: {err}");
+    }
+    // check-gaps G-4 (round 8): a negative disk floor is refused like the other floors
+    let mut r = run_def(&d.join("hb"));
+    r["disks"][0]["floor_bytes"] = json!(-1);
+    let (rc, _, err) = score(&r, &samples());
+    assert_eq!(rc, 2, "{err}");
     std::fs::remove_dir_all(&d).unwrap();
 }
 
@@ -1440,6 +1466,69 @@ fn a_thermal_or_frequency_throttle_excludes_the_run() {
     let mut s = samples();
     s[4]["host"]["unavailable"] = json!("cpus.cpu0.busy");
     let doc = nodata(&s, "unavailable that is not a mapping");
+    assert_eq!(doc["conditions"]["throttle"]["reason"], "source-stale");
+    // check-gaps G-1 / check-your-work M1 / check-security LOW-1 (round 8): the start record gets the same checks: a
+    // start count "5" with 9 in every later record would make 9 the baseline and hide the growth; a start cpufreq
+    // field "x" and a null start cooling cur with no `unavailable` entry would drop the source unseen. Each stale
+    let mut s = samples();
+    s[0]["host"]["throttle_counts"]["cpu0"]["core_throttle_count"] = json!("5");
+    for line in &mut s[1..] {
+        line["host"]["throttle_counts"]["cpu0"]["core_throttle_count"] = json!(9);
+    }
+    let doc = nodata(&s, "a start count \"5\", 9 afterwards");
+    assert_eq!(doc["conditions"]["throttle"]["reason"], "source-stale");
+    let mut s = samples();
+    s[0]["host"]["cpus"]["cpu0"]["cur_khz"] = json!("x");
+    let doc = nodata(&s, "a start cpufreq field \"x\"");
+    assert_eq!(doc["conditions"]["throttle"]["reason"], "source-stale");
+    let mut s = samples();
+    s[0]["host"]["cooling"]["cooling_device0"]["cur"] = Value::Null;
+    let doc = nodata(&s, "a null start cooling cur with no unavailable entry");
+    assert_eq!(doc["conditions"]["throttle"]["reason"], "source-stale");
+    // check-gaps G-2 / check-your-work L1 (round 8): the start record is searched for signals too: a cooling device
+    // active at the start and idle afterwards throttles the run
+    let mut s = samples();
+    s[0]["host"]["cooling"]["cooling_device0"]["cur"] = json!(2);
+    let doc = nodata(&s, "a cooling device active in the start record");
+    assert_eq!(doc["throttled"], true);
+    // check-security LOW-2 (round 8): a negative value or a zero maximum is malformed, never a reading: a cooling
+    // cur of -1, and a busy CPU at 1 000 000 kHz of a max_khz of -1 or 0 (no "below its maximum"), each stale
+    let mut s = samples();
+    s[5]["host"]["cooling"]["cooling_device0"]["cur"] = json!(-1);
+    let doc = nodata(&s, "a cooling cur of -1");
+    assert_eq!(doc["conditions"]["throttle"]["reason"], "source-stale");
+    for max in [-1, 0] {
+        let mut s = samples();
+        for line in &mut s[1..] {
+            let t = line["t"].as_f64().unwrap() as u64;
+            line["host"]["cpus"]["cpu3"] =
+                json!({"cur_khz": 1_000_000, "max_khz": max, "busy": 90 * t, "idle": 10 * t});
+        }
+        let doc = nodata(&s, &format!("a busy CPU with max_khz {max}"));
+        assert_eq!(doc["conditions"]["throttle"]["reason"], "source-stale");
+    }
+    // check-security INFO-4 (round 8): busy + idle cannot advance faster than the tick: a mid-run cpu3 busy 90 a
+    // second below its maximum, its idle jumping by 10 000 a second (diluting it to under 1 % busy), is stale
+    let mut s = samples();
+    for line in &mut s[1..] {
+        let t = line["t"].as_f64().unwrap() as u64;
+        line["host"]["cpus"]["cpu3"] =
+            json!({"cur_khz": 1_000_000, "max_khz": 3_000_000, "busy": 90 * t, "idle": 10_000 * t});
+    }
+    let doc = nodata(&s, "idle faster than the tick");
+    assert_eq!(doc["conditions"]["throttle"]["reason"], "source-stale");
+    // check-your-work L2 (round 8): the upper bound alone (stat_t[i] < t[i+1]): stamps stretched to 100 s a record
+    // would widen the tick-rate window and pass cpu3's impossible idle jump (above) as a reading. Stale, never met
+    let mut s = samples();
+    for (k, line) in s.iter_mut().enumerate() {
+        line["host"]["stat_t"] = json!(100.0 * k as f64);
+        if k > 0 {
+            let t = k as u64;
+            line["host"]["cpus"]["cpu3"] = json!(
+                {"cur_khz": 1_000_000, "max_khz": 3_000_000, "busy": 90 * t, "idle": 10_000 * t});
+        }
+    }
+    let doc = nodata(&s, "stat_t stretched past the next record's stamp");
     assert_eq!(doc["conditions"]["throttle"]["reason"], "source-stale");
     // PRESERVE (paired): the base fixture's idle cpu1 sits below its maximum, cpu0 is busy at its maximum and every
     // cur_state is 0: met
