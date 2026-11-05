@@ -149,6 +149,13 @@ def build(d, opts):
     write(os.path.join(cr, "proc", "self", "limits"), LIMITS.format(soft=1024, hard=o.get("card_nofile_hard",
                                                                                            1048576)))
     write(os.path.join(cr, "etc", "ssh", "ssh_host_ed25519_key.pub"), f"256 {FPR} root@card (ED25519)\n")
+    # Addendum D: the iperf3 launcher's exec target (D4, X5), and the data device as a native-multipath head with
+    # one path device (D1, H22: what stage A records from sysfs)
+    write(os.path.join(cr, "usr", "bin", "iperf3"), "stub iperf3 exec target\n")
+    write(os.path.join(cr, "sys", "block", "nvme1n1", "queue", "iostats"), "1\n")
+    write(os.path.join(cr, "sys", "block", "nvme1n1", "stat"), "  100 0 800 10 200 0 1600 20 0 30 30 0 0 0 0 0 0\n")
+    write(os.path.join(cr, "sys", "class", "nvme", "nvme1", "nvme1c1n1", "stat"),
+          "  100 0 800 10 200 0 1600 20 0 30 30 0 0 0 0 0 0\n")
     if o.get("marker_pending"):
         write(os.path.join(stub, "card", "home", ".local", "state", "nv-stx-card-guard", "thermal-abort.json"), "{}")
     # the boot log: benign XFS and NVMe lines of a normal boot (mount, queues; an nvme0 line the data-device rule
@@ -212,6 +219,9 @@ def build(d, opts):
     write(os.path.join(fr, "sys", "class", "nvme", "nvme1", "model"), "CT2000E100SSD8\n")
     pyexec = "import subprocess, sys\nsys.exit(subprocess.call([sys.executable, '-I', '{}', '{}', *sys.argv[1:]]))\n"
     exe(os.path.join(stub, "fsp01", "stage", "warp_glue.py"), pyexec.format(HERE, "glue"))
+    # Addendum D: the staged warp answers `put|get --help` (D2, X12); stage A's fio on the card (D1, X11)
+    exe(os.path.join(stub, "fsp01", "stage", "warp"), f"#!/bin/sh\nexec python3 -I '{HERE}' tool fsp01 warp \"$@\"\n")
+    exe(os.path.join(stage, "fio"), f"#!/bin/sh\nexec python3 -I '{HERE}' tool card fio \"$@\"\n")
     # the local side: pinned dummies, the stub card-guard and its build record, the stub SSM tool
     b = os.path.join(d, "bin")
     for n in ("minio-arm64", "mc-arm64", "warp-amd64"):
@@ -256,6 +266,10 @@ def build(d, opts):
          "heartbeat_every_s": 0.5, "heartbeat_timeout_s": 2, "live_every_s": 1,
          "local_tmp": os.path.join(d, "tmp"), "pool_hold": os.path.join(d, "pool-hold.json"),
          "ssm_tool": os.path.join(b, "ssm-secrets.py"), "pins_file": os.path.join(d, "pins.json")}
+    if o.get("fio"):
+        # stage A on (D1): a pinned dummy fio on the workstation; the card runs the stub `fio` staged in its place
+        exe(os.path.join(b, "fio"), "#!/bin/sh\necho fio-dummy\n")
+        c.update({"fio": os.path.join(b, "fio"), "fio_sha256": sha256(os.path.join(b, "fio"))})
     os.makedirs(c["local_tmp"], exist_ok=True)
     if o.get("local_tmp_exists"):
         # a directory of the same name that this session did not create: refused, and never removed
@@ -343,6 +357,65 @@ def tool(host, name, argv):
         return iperf3(host, argv)
     elif name == "mc":
         return 0
+    elif name == "warp":
+        return warp_help(argv)
+    elif name == "fio":
+        return fio(argv, m)
+    return 0
+
+
+def warp_help(argv):
+    """The staged warp on fsp01: `put|get --help` prints a help text in warp 1.3.1's shape (the flags the driver's
+    windows use); anything else is not a call the stub world expects."""
+    if len(argv) == 2 and argv[0] in ("put", "get") and argv[1] == "--help":
+        print(f"NAME:\n  warp {argv[0]} - benchmark {argv[0]} objects\n\nUSAGE:\n  warp {argv[0]} [FLAGS]\n\nFLAGS:\n"
+              "  --obj.size value     Size of each generated object. (default: \"10MiB\")\n"
+              "  --concurrent value   Run this many concurrent operations per warp client (default: 20)\n"
+              "  --duration value     Duration to run the benchmark. (default: 5m0s)\n")
+        return 0
+    print(f"stub warp: unexpected {argv}", file=sys.stderr)
+    return 2
+
+
+def fio(argv, m):
+    """Stage A's fio on the card (D1). `--rw=write` lays down the file (a few bytes, never 8 GiB); `--rw=read` needs it.
+    JSON as fio prints it: `jobs[0].<rw>.bw_bytes` (write 1.8e9, read 2.4e9 B/s) and `disk_util` for the device under
+    the file. Each pass's entry has both counters above zero (XFS metadata writes during a read), so judging a pass on
+    the other pass's counter is visible. Modes, each naming the pass it hits (`write`|`read`) unless boolean:
+    `fio_disk` (another device name), `fio_zero_ios` (that pass's own counter 0), `fio_no_disk_util`, `fio_rc` (exit 1),
+    `fio_bad_json` (an error line, no JSON), `fio_zero_bw` (`bw_bytes` 0), `fio_keep_file` (the read pass leaves a
+    non-empty directory where the file was, so the driver's removal fails)."""
+    opt = dict(a[2:].split("=", 1) for a in argv if a.startswith("--") and "=" in a)
+    rw, path = opt.get("rw"), opt.get("filename", "")
+    if rw == "write":
+        write(path, "g1a\n")
+    elif rw == "read":
+        if not os.path.isfile(path):
+            print(f"fio: {path}: no such file for a read pass", file=sys.stderr)
+            return 1
+        if m.get("fio_keep_file"):
+            os.remove(path)
+            write(os.path.join(path, "held"), "x\n")
+    else:
+        return 1
+    if m.get("fio_rc") == rw:
+        print("fio: io_u error on file: Input/output error", file=sys.stderr)
+        return 1
+    if m.get("fio_bad_json") == rw:
+        print("fio: error: no JSON for this pass")
+        return 0
+    bw = 0 if m.get("fio_zero_bw") == rw else (1.8e9 if rw == "write" else 2.4e9)
+    own, other = (8192, 2) if rw == "write" else (8192, 3)
+    if m.get("fio_zero_ios") == rw:
+        own = 0
+    ios = {"write_ios": own, "read_ios": other} if rw == "write" else {"read_ios": own, "write_ios": other}
+    job = {"jobname": "g1a", "error": 0, "read": {"bw_bytes": 0, "io_bytes": 0},
+           "write": {"bw_bytes": 0, "io_bytes": 0}}
+    job[rw] = {"bw_bytes": int(bw), "io_bytes": 8 << 30}
+    out = {"fio version": "fio-3.36", "jobs": [job]}
+    if not m.get("fio_no_disk_util"):
+        out["disk_util"] = [{"name": m.get("fio_disk", "nvme1n1"), **ios, "util": 99.1}]
+    print(json.dumps(out, indent=1))
     return 0
 
 
@@ -491,6 +564,9 @@ def wrapper(argv):
         a[argv[i]] = argv[i + 1] if i + 1 < len(argv) else ""
         i += 2
     rid, run, listen = a["--run-id"], a["--run-dir"], a["--listen"]
+    # what the data directory holds when this MinIO run starts (stage A's file must be gone before the listener)
+    dd = os.path.join(a.get("--drive", ""), "minio")
+    log("card", "drive-entries", [rid] + (sorted(os.listdir(dd)) if os.path.isdir(dd) else ["<no data dir>"]))
     m = modes()
     child = subprocess.Popen([sys.executable, "-I", "-c", "import time; time.sleep(3600)", "server", run])
     write(os.path.join(run, "minio.pid"), f"{child.pid}\n")

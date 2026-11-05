@@ -453,7 +453,104 @@ fn preserve_a_full_session_counts_and_tears_down() {
     }
     assert!(!String::from_utf8_lossy(&o.stdout).contains(pw));
     assert!(!String::from_utf8_lossy(&o.stderr).contains(pw));
+    // Addendum D. X11: with no fio configured, the summary says the media ceiling was not measured
+    assert_eq!(
+        s["media_ceiling"],
+        json!({"measured": false, "why": "no fio configured"}),
+        "{s}"
+    );
+    // X12: warp's put and get help, captured on fsp01 at stage.host into raw/, recorded and deciding nothing
+    for verb in ["put", "get"] {
+        let h = std::fs::read_to_string(b.p(&format!("outbox/{SESSION}/raw/warp-{verb}-help.txt")))
+            .unwrap_or_else(|e| panic!("raw/warp-{verb}-help.txt: {e}"));
+        assert!(
+            h.contains(&format!("warp {verb} "))
+                && h.contains("--obj.size")
+                && h.contains("--concurrent"),
+            "{verb}: {h}"
+        );
+        assert!(h.trim_end().ends_with("rc=0"), "{verb}: {h}");
+    }
+    let wh = &steps(&l, "stage.warp-help")[0];
+    assert_eq!(wh["decision"], "recorded", "{wh}");
+    assert_eq!(wh["put"]["rc"], 0, "{wh}");
+    // X2: the floor and its formula, and both ends' readings (the judged /proc/self/limits value and the `ulimit -Hn`
+    // builtin, recorded) in raw/nofile.json
+    let nf = read_json(&b.p(&format!("outbox/{SESSION}/raw/nofile.json")));
+    assert_eq!(nf["floor"], 1088, "1024 + 16 x 4: {nf}");
+    assert_eq!(nf["max_concurrency"], 4, "{nf}");
+    assert_eq!(nf["formula"], "1024 + 16 x max concurrency", "{nf}");
+    for host in ["card", "fsp01"] {
+        assert_eq!(nf[host]["proc_limits_hard"], 1_048_576, "{host}: {nf}");
+        let u = nf[host]["ulimit_Hn"].as_str().unwrap_or_default();
+        assert!(
+            u == "unlimited" || (!u.is_empty() && u.bytes().all(|c| c.is_ascii_digit())),
+            "{host}: ulimit -Hn read {u:?}: {nf}"
+        );
+    }
+    // X5: the iperf3 launcher's sha256 (the staged bytes, hashed here by sha256sum: the stub's launcher) and its exec
+    // target, the target as found on the card, and the driver's own launcher text
+    let il = read_json(&b.p(&format!("outbox/{SESSION}/raw/iperf3-launcher.json")));
+    assert_eq!(il["staged_as"], "bin/iperf3-pid", "{il}");
+    assert_eq!(
+        il["sha256"],
+        sha256sum(&b.p("stub/card/stage/iperf3-pid")),
+        "{il}"
+    );
+    assert_eq!(
+        il["staged_is_driver_text"], false,
+        "the stub's launcher was staged: {il}"
+    );
+    assert_eq!(il["exec_target"], "/usr/bin/iperf3", "{il}");
+    let (text_sha, target, execs) = driver_launcher();
+    assert_eq!(il["driver_text_sha256"], text_sha, "{il}");
+    assert_eq!(target, "/usr/bin/iperf3");
+    assert!(execs, "the driver's launcher execs its recorded target");
+    assert_eq!(
+        il["target_on_card"]["sha256"],
+        sha256sum(&b.p("stub/card/root/usr/bin/iperf3")),
+        "{il}"
+    );
+    assert_eq!(il["target_on_card"]["realpath"], "/usr/bin/iperf3", "{il}");
     product_shapes(&b, true);
+}
+
+/// The sha256 of a file by `sha256sum` (an oracle independent of the driver's hashing).
+fn sha256sum(p: &Path) -> String {
+    let o = Command::new("sha256sum")
+        .arg(p)
+        .output()
+        .expect("HARNESS: sha256sum runs");
+    assert!(o.status.success(), "HARNESS: sha256sum {}", p.display());
+    String::from_utf8_lossy(&o.stdout)
+        .split_whitespace()
+        .next()
+        .unwrap()
+        .to_owned()
+}
+
+/// The driver's own iperf3 launcher: (sha256 of its text, `IPERF3_TARGET`, whether the text execs that target).
+fn driver_launcher() -> (String, String, bool) {
+    let dir = driver().parent().unwrap().to_owned();
+    let code = format!(
+        "import hashlib, json, sys\nsys.path.insert(0, {dir:?})\nimport minio_session as m\n\
+         print(json.dumps([hashlib.sha256(m.IPERF3_LAUNCHER.encode()).hexdigest(), m.IPERF3_TARGET, \
+         ('exec ' + m.IPERF3_TARGET + ' ') in m.IPERF3_LAUNCHER]))\n",
+        dir = dir.to_str().unwrap()
+    );
+    let o = Command::new("python3")
+        .arg("-I")
+        .arg("-c")
+        .arg(code)
+        .output()
+        .expect("HARNESS: python3 runs");
+    assert!(o.status.success(), "{}", text(&o));
+    let v: Value = serde_json::from_slice(&o.stdout).unwrap();
+    (
+        v[0].as_str().unwrap().to_owned(),
+        v[1].as_str().unwrap().to_owned(),
+        v[2].as_bool().unwrap(),
+    )
 }
 
 #[test]
@@ -1630,4 +1727,212 @@ fn deny_a_failed_health_after_the_last_window() {
         2,
         "both windows ran first"
     );
+}
+
+// ------------------------------------------------------------------------------- Addendum D (XO ruling, 6 Nov 2026)
+
+/// The stub fio's argv on the card, in call order.
+fn fio_calls(b: &Bed) -> Vec<Vec<String>> {
+    b.calls()
+        .into_iter()
+        .filter(|c| c["host"] == "card" && c["tool"] == "fio")
+        .map(|c| {
+            c["argv"]
+                .as_array()
+                .unwrap()
+                .iter()
+                .map(|a| a.as_str().unwrap().to_owned())
+                .collect()
+        })
+        .collect()
+}
+
+fn flag<'a>(argv: &'a [String], name: &str) -> Option<&'a str> {
+    argv.iter()
+        .find_map(|a| a.strip_prefix(&format!("--{name}=")))
+}
+
+fn media_ceiling(b: &Bed) -> Value {
+    read_json(&b.p(&format!("outbox/{SESSION}/summary.json.raw")))["media_ceiling"].clone()
+}
+
+/// X11 (D1): stage A is a guarded write pass and then a guarded read pass on the same file, each judged on fio's own
+/// `disk_util` for the data device with I/O; the media ceilings (write and read) go to the ledger and the summary, the
+/// file is gone before the first MinIO run, and the sysfs reads of the data device are recorded (H22).
+#[test]
+fn preserve_stage_a_measures_write_and_read_on_the_data_device() {
+    let b = Bed::new("stagea", json!({"fio": true}));
+    let o = b.run();
+    assert_eq!(o.status.code(), Some(0), "{}", text(&o));
+    let l = b.ledger();
+    let calls = fio_calls(&b);
+    let rws: Vec<_> = calls.iter().map(|a| flag(a, "rw").unwrap_or("?")).collect();
+    assert_eq!(rws, ["write", "read"], "{calls:?}");
+    let file = flag(&calls[0], "filename").unwrap();
+    assert!(file.ends_with("/minio/.g1-stage-a"), "{file}");
+    for a in &calls {
+        assert_eq!(flag(a, "filename"), Some(file), "the same file: {a:?}");
+        for (k, v) in [
+            ("direct", "1"),
+            ("bs", "1M"),
+            ("size", "8G"),
+            ("output-format", "json"),
+        ] {
+            assert_eq!(flag(a, k), Some(v), "{k}: {a:?}");
+        }
+    }
+    for rid in ["stage-a-write", "stage-a-read"] {
+        let g: Vec<_> = steps(&l, "guard")
+            .into_iter()
+            .filter(|g| g["run_id"] == rid)
+            .collect();
+        assert_eq!(g.len(), 1, "{rid} is a guarded run: {l}");
+        assert!(
+            b.p(&format!("outbox/{SESSION}/raw/{rid}.json")).exists(),
+            "{rid}"
+        );
+    }
+    let a = &steps(&l, "stage-a")[0];
+    assert_eq!(a["decision"], "ok", "{a}");
+    let mc = media_ceiling(&b);
+    assert_eq!(mc["measured"], true, "{mc}");
+    assert!(
+        (mc["write_GBps"].as_f64().unwrap() - 1.8).abs() < 1e-9,
+        "{mc}"
+    );
+    assert!(
+        (mc["read_GBps"].as_f64().unwrap() - 2.4).abs() < 1e-9,
+        "{mc}"
+    );
+    assert_eq!(mc["device"], "nvme1n1", "{mc}");
+    assert_eq!(mc["write_ios"], 8192, "{mc}");
+    assert_eq!(mc["read_ios"], 8192, "{mc}");
+    assert_eq!(
+        a["write_GBps"], mc["write_GBps"],
+        "ledger and summary agree"
+    );
+    // the file was removed by stage A itself: the listener's MinIO (the stub wrapper's own view) found an empty
+    // data directory
+    let entries = b
+        .calls()
+        .into_iter()
+        .find(|c| c["tool"] == "drive-entries")
+        .expect("the listener's MinIO started");
+    assert_eq!(entries["argv"], json!(["listener"]), "{entries}");
+    // H22: the head's iostats, its stat and the path device's stat, before and after each pass
+    let sy =
+        std::fs::read_to_string(b.p(&format!("outbox/{SESSION}/raw/stage-a-sysfs.txt"))).unwrap();
+    for w in ["when=before", "when=after-write", "when=after-read"] {
+        assert!(sy.contains(w), "{w}: {sy}");
+    }
+    assert_eq!(sy.matches("iostats=1").count(), 3, "{sy}");
+    assert_eq!(sy.matches("path_nvme1c1n1_stat=").count(), 3, "{sy}");
+    product_shapes(&b, true);
+}
+
+/// X11 (D1): `disk_util` must name the data device with I/O for the pass (`write_ios` for the write pass, `read_ios`
+/// for the read pass); another device, a zero count, or no `disk_util` stops at `stage-a.disk-util`, naming what fio
+/// reported and the head's iostats. Nothing counts (`media_ceiling` not measured) and the listener never starts.
+#[test]
+fn deny_stage_a_without_io_on_the_data_device_stops() {
+    let cases: Vec<(&str, Value, Vec<&str>)> = vec![
+        (
+            "other",
+            json!({"fio_disk": "nvme0n1"}),
+            vec!["write pass", "nvme0n1"],
+        ),
+        (
+            "zw",
+            json!({"fio_zero_ios": "write"}),
+            vec!["write pass", "write_ios=0"],
+        ),
+        (
+            "zr",
+            json!({"fio_zero_ios": "read"}),
+            vec!["read pass", "read_ios=0", "write_ios=3"],
+        ),
+        (
+            "nodu",
+            json!({"fio_no_disk_util": true}),
+            vec!["write pass", "no disk_util"],
+        ),
+    ];
+    for (name, modes, want) in cases {
+        let b = stops_at(
+            &format!("sa-{name}"),
+            json!({"fio": true, "modes": modes}),
+            "stage-a.disk-util",
+        );
+        let d = b.stop_detail();
+        for w in want.iter().chain(["iostats=1"].iter()) {
+            assert!(d.contains(w), "{name}: {w}: {d}");
+        }
+        let mc = media_ceiling(&b);
+        assert_eq!(mc["measured"], false, "{name}: {mc}");
+        assert!(steps(&b.ledger(), "listener").is_empty(), "{name}");
+        assert!(
+            steps(&b.ledger(), "stage-a.file-left").is_empty(),
+            "{name}: the file was removed"
+        );
+    }
+}
+
+/// X11 (D1, H23): a pass whose fio fails, prints no JSON or reports no bandwidth stops at `stage-a.fio` (naming the
+/// pass); a file stage A cannot remove stops at `stage-a.file`. Nothing counts and the teardown completes.
+#[test]
+fn deny_stage_a_unreadable_fio_or_a_left_file_stops() {
+    let cases: Vec<(&str, Value, &str, &str)> = vec![
+        (
+            "rcw",
+            json!({"fio_rc": "write"}),
+            "stage-a.fio",
+            "write pass",
+        ),
+        ("rcr", json!({"fio_rc": "read"}), "stage-a.fio", "read pass"),
+        (
+            "jsw",
+            json!({"fio_bad_json": "write"}),
+            "stage-a.fio",
+            "write pass",
+        ),
+        (
+            "jsr",
+            json!({"fio_bad_json": "read"}),
+            "stage-a.fio",
+            "read pass",
+        ),
+        (
+            "bww",
+            json!({"fio_zero_bw": "write"}),
+            "stage-a.fio",
+            "write pass",
+        ),
+        (
+            "bwr",
+            json!({"fio_zero_bw": "read"}),
+            "stage-a.fio",
+            "read pass",
+        ),
+        (
+            "keep",
+            json!({"fio_keep_file": true}),
+            "stage-a.file",
+            ".g1-stage-a",
+        ),
+    ];
+    for (name, modes, check, want) in cases {
+        let b = stops_at(
+            &format!("sb-{name}"),
+            json!({"fio": true, "modes": modes}),
+            check,
+        );
+        let d = b.stop_detail();
+        assert!(d.contains(want), "{name}: {d}");
+        let mc = media_ceiling(&b);
+        assert_eq!(mc["measured"], false, "{name}: {mc}");
+        assert!(
+            mc["why"].as_str().unwrap_or_default().contains(check),
+            "{name}: {mc}"
+        );
+    }
 }
