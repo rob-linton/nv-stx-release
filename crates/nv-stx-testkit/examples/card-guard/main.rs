@@ -362,6 +362,9 @@ struct ThermalReader {
     /// to the publication of the next one, so a read that starts in time but completes late, or a sweep published
     /// late, counts too.
     recovered: Arc<Mutex<BTreeMap<String, f64>>>,
+    /// The reader's start (seconds from `t0`, taken before its thread starts): the freshness baseline of every sensor
+    /// before its first good read, for the main thread and for `recovered` alike.
+    started: f64,
 }
 
 /// SEAM-19 INV-DEP-68 (#703 re-review, nv-stx MED): one capture (`devlink`, or `systemctl show` of the platform units)
@@ -434,6 +437,7 @@ impl ThermalReader {
         let stop = Arc::new(AtomicBool::new(false));
         let max_sweep_us = Arc::new(AtomicU64::new(0));
         let recovered = Arc::new(Mutex::new(BTreeMap::new()));
+        let started = t0.elapsed().as_secs_f64();
         let (l, s, m, rc) = (
             latest.clone(),
             stop.clone(),
@@ -442,7 +446,7 @@ impl ThermalReader {
         );
         std::thread::spawn(move || {
             std::thread::sleep(first_delay);
-            // The start of each sensor's latest good read seen by this thread.
+            // The start of each sensor's latest good read seen by this thread; before its first, the reader's start.
             let mut good: BTreeMap<String, f64> = BTreeMap::new();
             while !s.load(Ordering::SeqCst) {
                 let began = Instant::now();
@@ -455,14 +459,13 @@ impl ThermalReader {
                     if rdg.input_mc.is_none() {
                         continue;
                     }
-                    let prev = good.get(&rdg.key).copied();
-                    if let Some(p) = prev
-                        && guard::stale(p, published)
+                    let prev = good.get(&rdg.key).copied().unwrap_or(started);
+                    if guard::stale(prev, published)
                         && let Ok(mut g) = rc.lock()
                     {
                         g.insert(rdg.key.clone(), published);
                     }
-                    good.insert(rdg.key.clone(), prev.map_or(*at, |p| p.max(*at)));
+                    good.insert(rdg.key.clone(), prev.max(*at));
                 }
                 if let Ok(mut g) = l.lock() {
                     *g = Some(sw);
@@ -475,6 +478,7 @@ impl ThermalReader {
             stop,
             max_sweep_us,
             recovered,
+            started,
         }
     }
 
@@ -1059,7 +1063,8 @@ fn run_with(
     // freshness starts at this instant (never at `thermal_start`'s read, which the smart-log baseline wait can leave
     // more than 2 s behind the first tick; #703 plan check HIGH-1).
     let reader = ThermalReader::spawn(env.root.clone(), t0, env.reader_first_delay);
-    let reader_started = now();
+    // The one baseline of both freshness views: the reader's own record counts from it too (round-8 gates, CYW HIGH-1).
+    let reader_started = reader.started;
     let mut good_at: BTreeMap<String, f64> = thermal_plan
         .iter()
         .flatten()
@@ -4321,10 +4326,12 @@ mod tests {
     ///   blind sensor).
     #[test]
     fn ct_dep_86_a_blind_stretch_in_the_ip_readings_never_counts() {
-        let case = |name: &str, body: &str| {
+        // `workload` runs after `ran` is touched; `first_delay` holds the reader's first sweep back.
+        let case_with = |name: &str, body: &str, workload: &str, first_delay: Duration| {
             let fx = Fx::new(name, 70_000);
             let d0 = fx.dir.display();
             let mut env = fx.env();
+            env.reader_first_delay = first_delay;
             env.systemctl_ip = fx.script(
                 "sysip-blind",
                 &format!(
@@ -4334,7 +4341,13 @@ mod tests {
                     body.replace("@D", &d0.to_string())
                 ),
             );
-            let w = fx.script("w-ran", &format!("touch '{d0}/ran'"));
+            let w = fx.script(
+                "w-ran",
+                &format!(
+                    "touch '{d0}/ran'; {}",
+                    workload.replace("@D", &d0.to_string())
+                ),
+            );
             let wr: Vec<&str> = w.iter().map(String::as_str).collect();
             let mut d = fx.def(&wr, 20);
             d.ip_accounting_units = vec!["nv-stx-fx.service".into()];
@@ -4342,6 +4355,7 @@ mod tests {
             let marked = marker(&fx).exists();
             (r, marked)
         };
+        let case = |name: &str, body: &str| case_with(name, body, "true", Duration::ZERO);
         let (r, marked) = case(
             "d40-ip-blind-back",
             // 1 s after the restore before returning: the reader has swept fresh readings, so the last judge sees the
@@ -4376,6 +4390,34 @@ mod tests {
             ),
         );
         assert_eq!(r.end, stale_temperatures(), "DENY (late read): {r:?}");
+        assert_eq!(
+            r.sources.get("temperatures").map(String::as_str),
+            Some("stale-after-loop"),
+            "{r:?}"
+        );
+        assert!(!marked, "{r:?}");
+
+        // Round-8 gates (CYW HIGH-1, GAPS F2, SEC LOW-1): blind from the reader's start. The reader's first sweep is
+        // held back 0.5 s and the workload zeroes the input and exits at once, so the reader never sees a good read
+        // before the loop ends (well inside 2 s, so the loop never judges it stale); the input comes back 2.5 s into
+        // the IP reading, held 1 s, so the last judge sees it fresh. The reader's first good read counts from its own
+        // start, the main thread's baseline.
+        let (r, marked) = case_with(
+            "d40-ip-blind-from-start",
+            &format!("sleep 2.5; printf '70000\\n' > '@D/{ASIC0}'; sleep 1"),
+            &format!("printf '0\\n' > '@D/{ASIC0}'"),
+            Duration::from_millis(500),
+        );
+        assert_eq!(
+            r.end,
+            stale_temperatures(),
+            "DENY (blind from the start): {r:?}"
+        );
+        assert_eq!(
+            r.sources.get("temperatures").map(String::as_str),
+            Some("stale-after-loop"),
+            "{r:?}"
+        );
         assert!(!marked, "{r:?}");
 
         let (r, marked) = case("d40-ip-slow-fresh", "sleep 3");
