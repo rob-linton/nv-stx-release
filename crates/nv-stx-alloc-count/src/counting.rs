@@ -12,6 +12,28 @@
 //!
 //! A panic inside `count`'s closure restores the enclosing scope (a drop guard), so counting is not left on and an
 //! outer `count` keeps its totals.
+//!
+//! **The peak (`peak_bytes`, SEAM-01 0.59)** is the high-water mark of the calling thread's *requested* live bytes
+//! during the scope: `alloc` and `alloc_zeroed` add their size, `dealloc` subtracts it, and `realloc` adds the new
+//! size, takes the peak, then subtracts the old size (a moving `realloc` holds both blocks at once, so this is an
+//! upper bound for it). It is an upper bound on requested bytes, not the allocator's real footprint: size classes,
+//! allocator metadata, other threads, foreign heaps (a C library's `malloc`) and kernel buffers are not measured, and
+//! it is never RSS. The live count starts at 0 when the scope opens and never goes below 0: freeing a block the
+//! scope inherited lowers the live count to at most 0, so it cannot push the peak below what the scope itself
+//! reached (free 8 KiB inherited, then allocate 4 KiB: the peak is 4096). A scope that frees inherited blocks while
+//! its own are live can therefore under-count; a measurement keeps every object allocated before the scope alive
+//! past it. A nested scope rolls up as `outer.peak = max(outer.peak, outer live at the inner open + inner.peak)`.
+//!
+//! **Attribution (SEAM-01 0.59).** Inside a `count` scope, [`attribute`] marks the code it runs as one owner, such
+//! as a third-party library a test calls into, so a peak can be split by owner, not guessed as total minus the rest.
+//! Every block is charged to the side that allocated it: `attributed_peak_bytes` is the high-water mark of the
+//! attributed side's live bytes and `other_peak_bytes` that of the rest, each an upper bound like `peak_bytes`. The
+//! two peaks need not fall at the same instant, so `peak_bytes ≤ attributed_peak_bytes + other_peak_bytes`. The
+//! allocator keeps no per-block owner, so a free is charged to the side running when it happens. The split is exact
+//! only when every block is freed on the side that allocated it. The evidence for that is
+//! `attributed_live_bytes == 0` at the end (no attributed block outlived the scope or was freed on the other side)
+//! with `attribution_underflows == 0` (no attributed free exceeded the attributed live bytes). A measurement asserts
+//! both, or its split is NO DATA.
 
 use std::alloc::{GlobalAlloc, Layout, System};
 use std::cell::Cell;
@@ -21,6 +43,15 @@ thread_local! {
     static ALLOCS: Cell<u64> = const { Cell::new(0) };
     static REALLOCS: Cell<u64> = const { Cell::new(0) };
     static BYTES: Cell<u64> = const { Cell::new(0) };
+    static LIVE: Cell<u64> = const { Cell::new(0) };
+    static PEAK: Cell<u64> = const { Cell::new(0) };
+    // attribution (SEAM-01 0.59): which side runs now, and each side's live bytes and peak
+    static MARK: Cell<bool> = const { Cell::new(false) };
+    static LIVE_A: Cell<u64> = const { Cell::new(0) };
+    static PEAK_A: Cell<u64> = const { Cell::new(0) };
+    static LIVE_O: Cell<u64> = const { Cell::new(0) };
+    static PEAK_O: Cell<u64> = const { Cell::new(0) };
+    static UNDER: Cell<u64> = const { Cell::new(0) };
 }
 
 /// What [`count`] observed on the calling thread.
@@ -32,6 +63,86 @@ pub struct AllocStats {
     pub reallocs: u64,
     /// Bytes requested by those calls (a `realloc` counts its new size).
     pub bytes: u64,
+    /// The high-water mark of requested live bytes during the scope (module docs: an upper bound on requested
+    /// bytes, never the allocator's footprint or RSS).
+    pub peak_bytes: u64,
+    /// The high-water mark of the live bytes allocated inside [`attribute`] (module docs, "Attribution").
+    pub attributed_peak_bytes: u64,
+    /// The high-water mark of the live bytes allocated outside [`attribute`].
+    pub other_peak_bytes: u64,
+    /// Attributed bytes still live when the scope ended; 0 when every attributed block was freed inside
+    /// [`attribute`].
+    pub attributed_live_bytes: u64,
+    /// Frees inside [`attribute`] that exceeded the attributed live bytes, which means a block allocated outside was
+    /// freed inside.
+    pub attribution_underflows: u64,
+}
+
+/// Adds `size` to the live count and raises the peak to it, when counting is on.
+fn grow(size: usize) {
+    if !ACTIVE.try_with(Cell::get).unwrap_or(false) {
+        return;
+    }
+    let live = LIVE
+        .try_with(|l| {
+            let v = l.get().saturating_add(size as u64);
+            l.set(v);
+            v
+        })
+        .unwrap_or(0);
+    let _ = PEAK.try_with(|p| p.set(p.get().max(live)));
+    let (side, peak) = if marked() {
+        (&LIVE_A, &PEAK_A)
+    } else {
+        (&LIVE_O, &PEAK_O)
+    };
+    let side_live = side
+        .try_with(|l| {
+            let v = l.get().saturating_add(size as u64);
+            l.set(v);
+            v
+        })
+        .unwrap_or(0);
+    let _ = peak.try_with(|p| p.set(p.get().max(side_live)));
+}
+
+/// Subtracts `size` from the live count, never below 0, when counting is on.
+fn shrink(size: usize) {
+    if !ACTIVE.try_with(Cell::get).unwrap_or(false) {
+        return;
+    }
+    let _ = LIVE.try_with(|l| l.set(l.get().saturating_sub(size as u64)));
+    if marked() {
+        let _ = LIVE_A.try_with(|l| {
+            if l.get() < size as u64 {
+                // a block the attributed side did not allocate is freed inside `attribute`
+                let _ = UNDER.try_with(|u| u.set(u.get().saturating_add(1)));
+            }
+            l.set(l.get().saturating_sub(size as u64));
+        });
+    } else {
+        // the other side also frees blocks the scope inherited, as the total does
+        let _ = LIVE_O.try_with(|l| l.set(l.get().saturating_sub(size as u64)));
+    }
+}
+
+fn marked() -> bool {
+    MARK.try_with(Cell::get).unwrap_or(false)
+}
+
+/// Runs `f` with its allocations charged to the attributed side of every enclosing [`count`] scope (module docs,
+/// "Attribution"). Outside a `count` scope it only runs `f`. Nesting `attribute` calls is allowed. A panic in `f`
+/// restores the previous side.
+pub fn attribute<R>(f: impl FnOnce() -> R) -> R {
+    struct Restore(bool);
+    impl Drop for Restore {
+        fn drop(&mut self) {
+            let _ = MARK.try_with(|m| m.set(self.0));
+        }
+    }
+    let _restore = Restore(marked());
+    let _ = MARK.try_with(|m| m.set(true));
+    f()
 }
 
 /// The counting allocator. Install it with `#[global_allocator]` in a test or benchmark binary.
@@ -52,13 +163,42 @@ fn snapshot() -> AllocStats {
         allocs: ALLOCS.try_with(Cell::get).unwrap_or(0),
         reallocs: REALLOCS.try_with(Cell::get).unwrap_or(0),
         bytes: BYTES.try_with(Cell::get).unwrap_or(0),
+        peak_bytes: PEAK.try_with(Cell::get).unwrap_or(0),
+        attributed_peak_bytes: PEAK_A.try_with(Cell::get).unwrap_or(0),
+        other_peak_bytes: PEAK_O.try_with(Cell::get).unwrap_or(0),
+        attributed_live_bytes: LIVE_A.try_with(Cell::get).unwrap_or(0),
+        attribution_underflows: UNDER.try_with(Cell::get).unwrap_or(0),
     }
 }
 
-fn restore(s: AllocStats) {
+/// The live counts: the total, the attributed side and the other side.
+#[derive(Clone, Copy, Default)]
+struct Live {
+    total: u64,
+    attributed: u64,
+    other: u64,
+}
+
+fn live() -> Live {
+    Live {
+        total: LIVE.try_with(Cell::get).unwrap_or(0),
+        attributed: LIVE_A.try_with(Cell::get).unwrap_or(0),
+        other: LIVE_O.try_with(Cell::get).unwrap_or(0),
+    }
+}
+
+/// Sets every counter; the live counts come from `live` (`s.attributed_live_bytes` is read back from `LIVE_A`).
+fn restore(s: AllocStats, live: Live) {
     let _ = ALLOCS.try_with(|c| c.set(s.allocs));
     let _ = REALLOCS.try_with(|c| c.set(s.reallocs));
     let _ = BYTES.try_with(|c| c.set(s.bytes));
+    let _ = PEAK.try_with(|c| c.set(s.peak_bytes));
+    let _ = PEAK_A.try_with(|c| c.set(s.attributed_peak_bytes));
+    let _ = PEAK_O.try_with(|c| c.set(s.other_peak_bytes));
+    let _ = UNDER.try_with(|c| c.set(s.attribution_underflows));
+    let _ = LIVE.try_with(|c| c.set(live.total));
+    let _ = LIVE_A.try_with(|c| c.set(live.attributed));
+    let _ = LIVE_O.try_with(|c| c.set(live.other));
 }
 
 /// Runs `f` and returns its result with the allocations the calling thread made while it ran.
@@ -78,6 +218,7 @@ pub fn count<R>(f: impl FnOnce() -> R) -> (R, AllocStats) {
 struct Scope {
     was_active: bool,
     outer: AllocStats,
+    outer_live: Live,
     done: bool,
 }
 
@@ -85,11 +226,13 @@ impl Scope {
     fn enter() -> Self {
         let was_active = ACTIVE.try_with(Cell::get).unwrap_or(false);
         let outer = snapshot();
-        restore(AllocStats::default());
+        let outer_live = live();
+        restore(AllocStats::default(), Live::default());
         let _ = ACTIVE.try_with(|a| a.set(true));
         Self {
             was_active,
             outer,
+            outer_live,
             done: false,
         }
     }
@@ -103,11 +246,42 @@ impl Scope {
     fn close(&self) -> AllocStats {
         let _ = ACTIVE.try_with(|a| a.set(self.was_active));
         let inner = snapshot();
-        restore(AllocStats {
-            allocs: self.outer.allocs.saturating_add(inner.allocs),
-            reallocs: self.outer.reallocs.saturating_add(inner.reallocs),
-            bytes: self.outer.bytes.saturating_add(inner.bytes),
-        });
+        let inner_live = live();
+        restore(
+            AllocStats {
+                allocs: self.outer.allocs.saturating_add(inner.allocs),
+                reallocs: self.outer.reallocs.saturating_add(inner.reallocs),
+                bytes: self.outer.bytes.saturating_add(inner.bytes),
+                // the inner scope's peak sits on top of what the outer scope held when the inner one opened
+                peak_bytes: self
+                    .outer
+                    .peak_bytes
+                    .max(self.outer_live.total.saturating_add(inner.peak_bytes)),
+                // each side rolls up the same way, on its own live bytes
+                attributed_peak_bytes: self.outer.attributed_peak_bytes.max(
+                    self.outer_live
+                        .attributed
+                        .saturating_add(inner.attributed_peak_bytes),
+                ),
+                other_peak_bytes: self
+                    .outer
+                    .other_peak_bytes
+                    .max(self.outer_live.other.saturating_add(inner.other_peak_bytes)),
+                attributed_live_bytes: 0,
+                attribution_underflows: self
+                    .outer
+                    .attribution_underflows
+                    .saturating_add(inner.attribution_underflows),
+            },
+            Live {
+                total: self.outer_live.total.saturating_add(inner_live.total),
+                attributed: self
+                    .outer_live
+                    .attributed
+                    .saturating_add(inner_live.attributed),
+                other: self.outer_live.other.saturating_add(inner_live.other),
+            },
+        );
         inner
     }
 }
@@ -139,7 +313,11 @@ unsafe impl GlobalAlloc for CountingAlloc {
         //   bounds: `layout` is the caller's, forwarded unchanged, so its non-zero-size precondition carries over.
         //   aliasing: a fresh allocation aliases nothing.
         //   lifetime: valid until the caller passes it to `dealloc` with the same layout.
-        unsafe { System.alloc(layout) }
+        let p = unsafe { System.alloc(layout) };
+        if !p.is_null() {
+            grow(layout.size());
+        }
+        p
     }
 
     /// # Safety
@@ -151,7 +329,11 @@ unsafe impl GlobalAlloc for CountingAlloc {
         //   bounds: `layout` is the caller's, forwarded unchanged, so its non-zero-size precondition carries over.
         //   aliasing: a fresh allocation aliases nothing.
         //   lifetime: valid until the caller passes it to `dealloc` with the same layout.
-        unsafe { System.alloc_zeroed(layout) }
+        let p = unsafe { System.alloc_zeroed(layout) };
+        if !p.is_null() {
+            grow(layout.size());
+        }
+        p
     }
 
     /// # Safety
@@ -163,7 +345,8 @@ unsafe impl GlobalAlloc for CountingAlloc {
         //     allocation.
         //   aliasing: the caller guarantees no live reference into the block remains.
         //   lifetime: the block ends here; nothing in this module keeps the pointer.
-        unsafe { System.dealloc(ptr, layout) }
+        unsafe { System.dealloc(ptr, layout) };
+        shrink(layout.size());
     }
 
     /// # Safety
@@ -177,6 +360,12 @@ unsafe impl GlobalAlloc for CountingAlloc {
         //     `GlobalAlloc::realloc` preconditions carry over.
         //   aliasing: the caller guarantees no live reference into the old block remains.
         //   lifetime: the old block ends on success; the new one lives until it is passed to `dealloc`.
-        unsafe { System.realloc(ptr, layout, new_size) }
+        let p = unsafe { System.realloc(ptr, layout, new_size) };
+        if !p.is_null() {
+            // the new size first, then the peak, then the old size: a moving realloc holds both blocks at once
+            grow(new_size);
+            shrink(layout.size());
+        }
+        p
     }
 }

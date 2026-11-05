@@ -2451,6 +2451,7 @@ version = "0.1.0"
 dependencies = [
  "aws-lc-rs",
  "nv-stx-admission",
+ "nv-stx-alloc-count",
  "nv-stx-auth",
  "nv-stx-billing",
  "nv-stx-config",
@@ -2481,9 +2482,11 @@ dependencies = [
  "prost 0.14.4",
  "rustix",
  "rustls",
+ "rustls-webpki",
  "serde",
  "serde_json",
  "tokio",
+ "tokio-rustls",
  "tracing",
  "zeroize",
 ]
