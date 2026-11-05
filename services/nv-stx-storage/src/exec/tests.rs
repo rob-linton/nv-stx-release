@@ -463,6 +463,14 @@ fn dispatch(claim: &ContextClaim, token: Vec<u8>, grant: u64, put: bool) -> px::
             candidates_considered: 1,
             fallback: 0,
         }),
+        // (0.14) A valid PolicyGuardSet (SEAM-08 §3.28), so the Dispatch passes validate_dispatch and reaches
+        // admission; storage's re-read of the set at step 6 is E3's (lane nv-stx5), not this fixture's
+        policy_guards: nv_stx_types::PolicyGuardSet::new(vec![(
+            nv_stx_types::PolicyGuardKey::NsPolicy { stripe: 0 },
+            core::num::NonZeroU64::MIN,
+        )])
+        .expect("one pair")
+        .to_cbe_vec(),
     }
 }
 
