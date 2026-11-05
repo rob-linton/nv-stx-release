@@ -651,7 +651,7 @@ LB refreshes and retries once. Every `CAPABILITY_INVALID` is audited (§7).
 | 2 | Capability decodes within SEAM-14 bounds and its MAC verifies under this session's capability key (`session_key_id` = HELLO `cap_key_id`, §3.6) (SEAM-14 steps 1-2) | `CAPABILITY_INVALID` (`AUZ_CAPABILITY_INVALID`) | [ARCH] (MVP §9 L613); order and code SEAM-14 [PROPOSED] |
 | 3 | Holder binding (SEAM-14 step 3): the holder `InstanceRef` and the device context (`device_context_digest`, SEAM-14 §3.15) equal this worker; the instance generation equals this worker's current HELLO generation. (0.6, D4b) The token carries no execution generation; the execution comparison is the stream's `ExecutionRef` check (§3.9 `Accepted.exec`, §3.14 permit `exec`) | wrong worker or device context: `CAPABILITY_INVALID` (`AUZ_CAPABILITY_INVALID`); stale instance or execution generation: `STALE_GENERATION` (`AUZ_STALE_GENERATION`) | [ARCH] only the corresponding worker and device context may use it (MVP §9 L613); fence replaced instances (MVP §12 L973) |
 | 4 | Lifetime on the holder's monotonic clock, plus trusted time when both sides have it (SEAM-14 step 4) | `CAPABILITY_INVALID` (`AUZ_CAPABILITY_INVALID`); re-issued once by the issuing kernel (SEAM-20 `refresh`) | [ARCH] short-lived (MVP §9 L613); time base SEAM-14 [PROPOSED] |
-| 5 | In SEAM-14 order: request tenant, namespace, bucket, exact key, internal generation, byte range and operation lie within the capability (step 5; (0.10) for a PUT the request's internal generation is `PutTarget.generation`, never the token's own, INV-RPC-37); holder admission, policy generation and guard digest, writer fencing counter (when relevant) and binding/provider profile are current or refresh succeeds (step 6); the capability is not on the session's revocation list (step 7). (0.14) Step 6 checks the decision's guards from `Dispatch.policy_guards` (§3.10, §3.28), never a set the worker derives (SEAM-14 0.26 §3.15): a set whose `guard_digest` differs from the token's is `CAPABILITY_INVALID` (`AUZ_CAPABILITY_INVALID`), because it is not the set the token binds; storage re-reads the set's keys in the snapshot it admits from, one snapshot per `Dispatch`, in the envelope's namespace only, and a key with no record there (a foreign `BucketId`, a deleted record, a bound `Folder` that now reads Absent) is not current, answered `STALE_GENERATION` (`AUZ_STALE_GENERATION`) byte-identical to a changed generation (SEAM-14 0.26 §3.12); a store failure is `AUTHORITY_UNAVAILABLE` (12) with the `ErrorStatus` code SEAM-14 0.26 §3.15 names; the order of these comparisons is SEAM-14's | step 5 or 7: `CAPABILITY_INVALID` (`AUZ_CAPABILITY_INVALID`); step 6: `STALE_GENERATION` (`AUZ_STALE_GENERATION`) | [ARCH] (MVP §9 L613; MVP §6 L494; MKT §16 L716) |
+| 5 | In SEAM-14 order: request tenant, namespace, bucket, exact key, internal generation, byte range and operation lie within the capability (step 5; (0.10) for a PUT the request's internal generation is `PutTarget.generation`, never the token's own, INV-RPC-37); holder admission, policy generation and guard digest, writer fencing counter (when relevant) and binding/provider profile are current or refresh succeeds (step 6); the capability is not on the session's revocation list (step 7). (0.14) Step 6 checks the decision's guards from `Dispatch.policy_guards` (§3.10, §3.28), never a set the worker derives (SEAM-14 0.26 §3.15). The order is SEAM-14 0.26 §3.15's (ruling of nv-stx7, 5 November 2026): the digest comparison runs inside step 6, after the MAC and before any re-read of the keys. Storage (E3) hashes the `policy_guards` bytes as carried, never a re-encoding of them; a set whose `guard_digest` differs from the token's is `CAPABILITY_INVALID` (`AUZ_CAPABILITY_INVALID`), because it is not the set the token binds, so a set the token does not bind never drives a metadata read. Only a matching set is re-read: storage reads its keys in the snapshot it admits from, one snapshot per `Dispatch`, in the envelope's namespace only, and a key with no record there (a foreign `BucketId`, a deleted record, a bound `Folder` that now reads Absent) is not current, answered `STALE_GENERATION` (`AUZ_STALE_GENERATION`) byte-identical to a changed generation (SEAM-14 0.26 §3.12). A store failure is `AUTHORITY_UNAVAILABLE` (12) carrying `AUZ_DEPENDENCY_UNAVAILABLE` in its `ErrorStatus`; `MD_QUORUM_UNAVAILABLE` stays the cause and is never the code (SEAM-14 0.26 §3.15; ruling of nv-stx7, 5 November 2026) | step 5 or 7: `CAPABILITY_INVALID` (`AUZ_CAPABILITY_INVALID`); step 6: `STALE_GENERATION` (`AUZ_STALE_GENERATION`); (0.14) step 6 `guard_digest` mismatch: `CAPABILITY_INVALID` (`AUZ_CAPABILITY_INVALID`); step 6 store failure: `AUTHORITY_UNAVAILABLE` (`AUZ_DEPENDENCY_UNAVAILABLE`) | [ARCH] (MVP §9 L613; MVP §6 L494; MKT §16 L716) |
 | 6 | Required namespace capability set (profile) is implemented by this worker | `DECLINED_INELIGIBLE` | [ARCH] (CONF §1.2 L56; MVP §4 L333) |
 | 7 | Enabled plugin gates for the binding generation are satisfied at this worker | gate-specific (SEAM-16) | [ARCH] (MVP §9 L613; MKT §12 L610) |
 | 8 | Commit guards apply at publication (SEAM-05/06), not only at dispatch | per guard | [ARCH] (MVP §12 L874) |
@@ -1462,31 +1462,60 @@ and field numbers are the same, and the wire does not change. Field numbers are 
   §3.13b `PolicyGuardSet` DM-CBE, the bytes the capability's `guard_digest` hashes (SEAM-14 0.26 §3.15): a 4-byte
   count, then `(PolicyGuardKey, generation u64)` pairs sorted by their own encoding, one generation per key, no
   generation 0. There is no second encoding. `validate_dispatch` decodes it strictly, before §3.8 check 1, in this
-  order; every refusal is `PROTOCOL_VIOLATION` with `ERR_MALFORMED_MESSAGE` (§3.6 rule 13):
-  - empty (absent reads as empty in proto3) or above 33 668 bytes: `Length` (field `policy_guards`);
-  - not exactly one canonical set (trailing bytes, unsorted or repeated pairs, one key with two generations, a
-    generation 0, an unknown variant code, a folder prefix above 1 024 bytes or not UTF-8): `Malformed` (field
-    `policy_guards`);
-  - 0 pairs or more than 32: `Length` (field `policy_guards`);
-  - a key kind outside `0x0001`-`0x0006` (NsPolicy, BucketPolicy, Folder, Credential, PrincipalMirror,
-    TenantMirror): `BadCode` (field `policy_guards.kind`). The administrative-domain kinds `0x0007`-`0x000A` never
-    belong to a data decision; the allowlist is the one SEAM-03 §3.16 `ReadPolicyState` applies to `guard_keys`.
+  order, the same for every count; every refusal is `PROTOCOL_VIOLATION` with `ERR_MALFORMED_MESSAGE` (§3.6
+  rule 13):
+  1. empty (absent reads as empty in proto3) or above 33 668 bytes: `Length` (field `policy_guards`);
+  2. fewer than 4 bytes, so no count: `Malformed` (field `policy_guards`);
+  3. the count, the first 4 bytes read as a big-endian `u32`, is 0 or above 32: `Length` (field `policy_guards`).
+     (Revision 2) This step comes before any decode or allocation, so a declared count never sizes anything: a
+     count of 1 025 over a short body is `Length`, never the decoder's `Malformed`;
+  4. not exactly one canonical set (trailing bytes, too few bytes for the count, unsorted or repeated pairs, one key
+     with two generations, a generation 0, an unknown variant code, a folder prefix above 1 024 bytes or not UTF-8):
+     `Malformed` (field `policy_guards`);
+  5. a key kind outside `0x0001`-`0x0006` (NsPolicy, BucketPolicy, Folder, Credential, PrincipalMirror,
+     TenantMirror): `BadCode` (field `policy_guards.kind`). The administrative-domain kinds `0x0007`-`0x000A` never
+     belong to a data decision; the allowlist is the one SEAM-03 §3.16 `ReadPolicyState` applies to `guard_keys`.
 
   **Why 32.** SEAM-03 §3.16 caps one `ReadPolicyState` at 32 guard keys, and a decision's set comes from one such
   read: the `Credential` key is one of its ≤ 32 keys. A decision always binds its namespace stripe, so a set holds
-  1-32 pairs. The bound is coupled to SEAM-03 OD-MD-27 (the folder-discovery bound): if OD-MD-27 or SEAM-14 lets a
-  decision bind keys from more than one read, this bound moves with it, in the same change. 33 668 bytes is
-  4 + 32 × 1 052, the largest pair being a `Folder`: code 2, `BucketId` 16, the prefix's 2-byte length and 1 024
-  bytes, generation 8.
+  1-32 pairs. (Revision 2) SEAM-03 OD-MD-27's default (a) keeps one `ReadPolicyState` and adds a separate
+  folder-discovery list of up to 128 prefixes, whose answers are discovery only and never bound. So the 32-pair
+  bound moves only if a decision comes to bind more than 32 keys in its guard set, in the same change as that rule.
+  33 668 bytes is 4 + 32 × 1 052, the largest pair being a `Folder`: code 2, `BucketId` 16, the prefix's 2-byte
+  length and 1 024 bytes, generation 8.
   **No absent entry.** SEAM-14 OD-AUZ-28 (b) never folds an Absent read into a set, so an "absent" entry could only
   arrive as a generation-0 pair, which the decode refuses. No extra rule is needed.
   **Namespace.** The set names no namespace: it is read only in the envelope's namespace (INV-RPC-01). The worker
   decodes the carried bytes again with the same SEAM-02 decode and uses them at §3.8 check 5; `nv-stx-rpc` returns
-  no decoded set.
-  **Frame budget.** A worst-case set beside the other fields' bounds can exceed the default `rpc.max_frame_body`
-  (65 536 B). Such a `Dispatch` fails closed as a frame `PROTOCOL_VIOLATION`, never a truncated set: nv-stx-lb
-  refuses it before sending, or the deployment negotiates a larger `max_frame_body`. The field bounds already sum
-  past 64 KiB through the signed headers. [PROPOSED] (0.14; agreed with nv-stx5 and nv-stx8, 5 November 2026)
+  no decoded set. (Revision 2) Storage (E3) computes `guard_digest` over the bytes as carried, never over a
+  re-encoding of the decoded set (§3.8 check 5).
+  **Frame budget (revision 2).** The overflow is possible: a guard set at its depth bound (32 `Folder` pairs,
+  33 668 B) beside a SEAM-07-capped `op` (16 384 B, which carries the target key) and 16 KiB of signed headers can
+  exceed the default `rpc.max_frame_body` (65 536 B). The SEAM-08 owner's figures: 57 525 B with no guards, and
+  85 580 B with a real 27-folder set. With the golden `dispatch-guards-32-max-bytes` `Dispatch`, a 16 384-byte `op`
+  and two 8 192-byte signed headers, 32 pairs encode to 67 387 B and 30 pairs, the deepest set that fits, to
+  65 283 B. The rule:
+  - nv-stx-lb encodes the `Dispatch` envelope before it opens a stream. If the encoding is over the session's
+    negotiated `max_frame_body`, the lb sends nothing (no stream is opened and no byte is written) and tries no
+    other worker or session.
+  - The client gets SEAM-20 `ERR_LIMIT_EXCEEDED`, the existing code: kind `limit_exceeded`, S3 400
+    `InvalidArgument`, retry `no`. Never `PROTOCOL_VIOLATION` or `InvalidRequest`: the client sent a valid request,
+    and the overflow comes from guard-set depth the operator controls. The S3 error message stays generic and
+    reveals nothing of the policy structure.
+  - Operator visibility (the SEAM-08 owner's condition): on the refusal the lb logs one `tracing::warn!` and
+    increments one metric. Both carry the encoded sizes (`op`, signed headers, `policy_guards` and the total
+    envelope) and the pair count, never a folder name, prefix or ID. No metric fits in `schemas/telemetry/` today
+    (`metrics.v1.yaml` is not yet created), so the metric's row is owed to SEAM-18's owner, lane nv-stx3; this seam
+    names no metric.
+  - The receiver path stays as it is: an over-bound frame is §6.1 row 21 `PROTOCOL_VIOLATION`, which closes the
+    session of a non-compliant sender.
+  - Owed code: the `streams::open` `TooLarge` refusal → `ERR_LIMIT_EXCEEDED` mapping for exec, and the warn and
+    metric, are P5-3d's exec client (lane nv-stx8). The sender half proven here is that `streams::open` refuses
+    before any stream or byte (CT-RPC-02).
+  - A deployment may negotiate a larger `max_frame_body` (up to the 1 MiB hard cap) to carry deeper sets.
+
+  [PROPOSED] (0.14; agreed with nv-stx5 and nv-stx8, 5 November 2026; revision 2, the SEAM-08 owner's #712 review,
+  5 November 2026)
 - **Credit.** `credit` is an explicit `grant_id` (OD-RPC-15). `route.attempt` equals `ids.route_attempt`.
 - **Route record.** `route.chosen` is a valid `InstanceRef`; `reason` is nonzero, and an unknown nonzero
   `reason` or `fallback` is kept, because the record is diagnostic. `band_floor_us <= band_ceiling_us`, and
@@ -1861,14 +1890,14 @@ thermally guarded scenarios. Performance numbers from fsp01 are not representati
 
 | ID | What | Level |
 |---|---|---|
-| CT-RPC-01 | Encode/decode every frame type and message against `schemas/rpc/v1/fixtures/`; round trip byte-exact (0.2: `frame-header.v1/` and `hello.v1/`; 0.3: `session.v1/`, which 0.4 extends with the SESSION_ERROR bodies; 0.5: `exec.v1/`, the request envelope and the exec bodies, each case with the §3.29 verdict it is built to have, from `tools/fixture-ref/nvrpc_exec.py`, test `ct_rpc_01_exec_bodies_golden_fixtures`, with `the_mirror_matches_the_proto_files`; 0.7: `exec.v1/` also holds META envelopes and responses for methods 1, 4 and 8, embedding SEAM-03's own golden bodies, each also decoded by `nv_stx_metadata::lb_adapter::wire`; 0.10: `PutTarget.generation` (field 4) in every put target, and the `BadId` cases `dispatch-put-no-generation` (also the decodable 0.9 form), `dispatch-put-generation-zero`, `-15` and `-17`; 0.14: `Dispatch.policy_guards` (field 13, a five-pair set) in every dispatch, the ok cases `dispatch-guards-one` and `dispatch-guards-32-max-bytes` (33 668 bytes), and the `dispatch-guards-*` refusals of §3.28 (`Length`, `Malformed`, `BadCode`); each from an independent reference under `tools/fixture-ref/`) | golden-fixture |
-| CT-RPC-02 | Fuzz frame header and bodies: oversize, reserved bits, unknown types, truncated bodies; bounded allocation, correct rejection | unit (fuzz) |
+| CT-RPC-01 | Encode/decode every frame type and message against `schemas/rpc/v1/fixtures/`; round trip byte-exact (0.2: `frame-header.v1/` and `hello.v1/`; 0.3: `session.v1/`, which 0.4 extends with the SESSION_ERROR bodies; 0.5: `exec.v1/`, the request envelope and the exec bodies, each case with the §3.29 verdict it is built to have, from `tools/fixture-ref/nvrpc_exec.py`, test `ct_rpc_01_exec_bodies_golden_fixtures`, with `the_mirror_matches_the_proto_files`; 0.7: `exec.v1/` also holds META envelopes and responses for methods 1, 4 and 8, embedding SEAM-03's own golden bodies, each also decoded by `nv_stx_metadata::lb_adapter::wire`; 0.10: `PutTarget.generation` (field 4) in every put target, and the `BadId` cases `dispatch-put-no-generation` (also the decodable 0.9 form), `dispatch-put-generation-zero`, `-15` and `-17`; 0.14: `Dispatch.policy_guards` (field 13, a five-pair set) in every dispatch, the ok cases `dispatch-guards-one` and `dispatch-guards-32-max-bytes` (33 668 bytes), and the `dispatch-guards-*` refusals of §3.28 (`Length`, `Malformed`, `BadCode`), with revision 2's `dispatch-guards-count-1025` (`Length` by the count step, before the decode); each from an independent reference under `tools/fixture-ref/`) | golden-fixture |
+| CT-RPC-02 | Fuzz frame header and bodies: oversize, reserved bits, unknown types, truncated bodies; bounded allocation, correct rejection. (0.14) Sender half: an envelope over the peer's negotiated `max_frame_body` is never sent; nv-stx-lb refuses it before opening a stream and writes no bytes (§3.28 "Frame budget"; `services/nv-stx-lb/src/session/tests.rs` `a_dispatch_with_a_worst_case_guard_set_over_max_frame_body_is_never_sent`, with `a_dispatch_with_the_deepest_guard_set_that_fits_is_sent_whole` its PRESERVE half) | unit (fuzz) |
 | CT-RPC-03 | HELLO negotiation matrix: majors, minors, supported/required feature sets; unknown required bit rejects the session (0.2: `negotiation.v1/`, including a newer peer under the §5 staged rollout) | golden-fixture |
 | CT-RPC-04 | Message with unknown required feature or required extension field is rejected, not stripped | golden-fixture |
 | CT-RPC-05 | Forged local peer (wrong uid, missing or invalid identity proof, wrong role) rejected on the UDS socket | real-card |
 | CT-RPC-06 | Remote session without client certificate, with an unadmitted device, wrong role or early data rejected; resumed full handshakes still work | real-card (smoke) / multi-card |
 | CT-RPC-07 | Stream namespace differs from capability or peer authorization: `NAMESPACE_MISMATCH`; same-name namespaces in two tenants stay separate; part of the shared-profile conformance suite (namespace scope in trusted processes/listeners, stale handles after cross-namespace capacity reuse; CPD L242; MKT §17 L756) | real-card |
-| CT-RPC-08 | Capability field mismatches (worker, generation, range, operation, expiry, fence) each rejected; no dispatch before authentication. (0.10) For a PUT the generation compared is `PutTarget.generation` (CT-RPC-53 (b)) | unit + real-card |
+| CT-RPC-08 | Capability field mismatches (worker, generation, range, operation, expiry, fence) each rejected; no dispatch before authentication. (0.10) For a PUT the generation compared is `PutTarget.generation` (CT-RPC-53 (b)). (0.14) `Dispatch.policy_guards`: each §3.28 strict-decode refusal (`Length`, `Malformed`, `BadCode`, all `PROTOCOL_VIOLATION`) before §3.8 check 1, and a set whose `guard_digest`, computed over the bytes as carried, differs from the token's: `CAPABILITY_INVALID` at check 5, before any re-read | unit + real-card |
 | CT-RPC-09 | Policy generation advanced or plugin gate enabled after the LB check: worker refreshes or rejects; gate not bypassed | real-card |
 | CT-RPC-10 | Parity suite: the same S3/multipart/retention/lock scenarios produce identical outcomes over local IPC and remote transport; original request bytes preserved (encoded keys, duplicate slashes); this is the release-gate "protocol/path parity for S3, local and RDMA work" (COV L91; MVP §18 L1317) | real-card + multi-card |
 | CT-RPC-11 | Invalid streaming signature, trailer or checksum after windows reached the worker: never published | real-card |
