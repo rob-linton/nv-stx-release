@@ -773,37 +773,30 @@ into every crate of a kernel graph and a macro defined anywhere can be invoked f
       refused on any receiver in product code. Product code means a file that is not a dev target or a test-only file,
       and code outside `#[cfg(test)]`. Generic arguments on the type, with or without `::` (`<Ty<>>::ctor`,
       `<Ty::<>>::ctor`), are read by the typed patterns.
-      - The only receiver read is a row owner's own. Two cases pass:
-        - a plain path ending in one of its row types, whose earlier segments are modules (`crate`, `self`,
-          `super`, lowercase names the file does not declare as generic parameters):
-          `LbAdapterFixture::for_test`, `crate::test_doubles::LbAdapterFixture::for_test`;
-        - `Self` in the body of an `impl` for one of them, with no other `impl` in between. An `impl … for` counts
-          when the bracket-aware header reader reads its implementing type as a plain path of module segments ending
-          in the own type, and the header ends in exactly `for` and that path (in a `where` clause `for` only opens a
-          binder, `for<'a>`, so no `where` clause can supply it). An inherent impl counts when it is spelled
-          `impl Own {` or `impl<…> Own {`: the word `impl`, no path, starting where an item can start (the start of
-          the text, or after `{`, `}`, `;` or `]`).
+      - The only receiver read is a row owner's own: one of its row types, named by where its path starts, never by
+        what surrounds it (plan §8.8, the two-strike reframe after the gates on 64fd380a). Two forms pass:
+        - the bare name: `LbAdapterFixture::for_test`;
+        - a root-anchored module path: `crate::…`, `self::…`, `super::…` (`super` may follow `self` or `super`) or
+          a leading `::krate::…`, every segment after the root a lower-case-led ASCII identifier
+          (`crate::test_doubles::LbAdapterFixture::for_test`, `super::probe::PlatformProber::bed_probe_root`).
+          - Rust never resolves a generic parameter, `Self` or an associated type through such a root: E0433 for
+            `crate::m::p::…` or `self::p::…` with a generic `p`, and for `self::Self::…`; E0223 or E0658 for a type
+            segment. So the scan needs no reader for parameter lists or impl headers.
+          - A `::krate::…` path reaches only another crate (the N3 limit below).
+        - The path's leftmost segment (the root, or the bare name) starts like a bare name: not after a `$`, a non-ASCII
+          byte, or a `>` closing generic arguments or a qualified path (`=>` and `->` are no closer), with white space
+          skipped. `$super::…` and `$self::…` are macro metavariables named like a root, which the invocation can bind
+          to a generic parameter, so they are refused, also as `$ super`, `$/* c */super` and `$`+newline+`self`.
       - Every other receiver is refused, the owner's included:
-        - an associated-type route (`<<Option<Ty> as IntoIterator>::Item>::for_test`, `<T::Item>::for_test`);
-        - a type-like segment or a generic parameter before the own name (`Self::LbAdapterFixture::for_test`,
-          `P::LbAdapterFixture::for_test` with `P: Pick<LbAdapterFixture = MetadataScope>`, `_P::…`, and a
-          lowercase `p::…` under `#[allow(non_camel_case_types)]`, also with an attribute on the parameter,
-          `<#[cfg(all())] p: …>`). The parameter set is every name after a `<` or `,`, past `#[…]` attributes and
-          `const`, followed by `,`, `>`, `=` or a `:` that does not start `::`, anywhere in the file. Within the file it
-          over-approximates the declared parameters (a function parameter or field named like a module refuses that
-          module's path there);
-        - a path that starts after a `>` closing a qualified path (`<W<Ty> as Pick>::LbAdapterFixture::for_test`), a
-          `$` or a non-ASCII byte;
-        - `Self` in an impl whose header ends in anything but the own type, which fails closed. That covers generic
-          arguments (`impl Mk for m::LbAdapterFixture<MetadataScope>`, where a generic alias drops its argument) and a
-          `where` clause, including an owner's own `impl<T> Tr<T> for LbAdapterFixture where T: Copy`, which must
-          name the type instead of `Self`;
-        - `Self` in an impl for a generic parameter's associated type (`impl<P: Pick<…>> Mk<P> for P::LbAdapterFixture`);
-        - `Self` under text that only resembles an inherent impl: `impl_m::LbAdapterFixture {` in a `where` bound, a
-          struct literal or an `if` condition, `implLbAdapterFixture {`, and a return-position `-> impl
-          LbAdapterFixture {`;
-        - a method call;
-        - `Self` in an impl for another type (`impl Mk for Id<MetadataScope>`).
+        - `Self::for_test` and `<Self>::for_test`, in any impl. An owner names its own type instead.
+        - An unrooted module path (`test_doubles::LbAdapterFixture::for_test`). That also covers a generic parameter
+          (`P::…`, `_P::…`, `p::…`, with or without attributes) and a type segment (`T::…`).
+        - An associated-type route (`<<Option<Ty> as IntoIterator>::Item>::for_test`, `<T::Item>::for_test`).
+        - A path after a `>` closing a qualified path (`<W<Ty> as Pick>::LbAdapterFixture::for_test`), a `$` or a
+          non-ASCII byte.
+        - A method call.
+      - Recorded, fail closed: a leading `::` after a keyword (`return ::krate::…`) reads the keyword as a segment and
+        is refused. No real-tree site has it.
       - In test code the type-named routes still decide. So a package's test code can still reach a dev-only
         constructor through an associated-type route, whether or not the package holds a grant. That is a stated
         limit: test code never enters a release build, because the feature seal keeps the constructor out of every
@@ -833,13 +826,12 @@ into every crate of a kernel graph and a macro defined anywhere can be invoked f
     - An owner's own type name bound, in the owner itself, to a projection that no scanned text names
       (`type LbAdapterFixture = <X as T>::Scope;` in CP-019). None exists in the tree. The feature seal keeps any such
       call out of every artifact.
-    - A generic parameter declared in the file that `include!`s the call (`fn f<s: Pick<…>>() { include!("b.inc") }`
-      with `s::LbAdapterFixture::for_test` in `b.inc`): an included file is scanned with its own parameter set only
-      (/check-security N2 on da4ef141). The feature seal keeps it out of every artifact.
     - Another owner crate re-exporting a sealed type under this owner's row name (`pub use
-      authority::MetadataScope as LbAdapterFixture;` in nv-stx-metadata, then `nv_stx_metadata::LbAdapterFixture::for_test`
-      in CP-019): owners are exempt from the rename rule and the own receiver is matched by name (/check-security N3
-      on da4ef141). It needs an edit in a second owner crate; the feature seal keeps it out of every artifact.
+      authority::MetadataScope as LbAdapterFixture;` in nv-stx-metadata, then `use nv_stx_metadata::LbAdapterFixture;`
+      and a bare `LbAdapterFixture::for_test`, or `::nv_stx_metadata::LbAdapterFixture::for_test`, in CP-019). Owners
+      are exempt from the rename rule, and the own receiver is matched by name (/check-security N3 on da4ef141). It
+      needs an edit in a second owner crate, and the feature seal keeps it out of every artifact. (The §8.7 limit "a
+      parameter declared in the file that `include!`s the call" is gone with the parameter set in §8.8.)
     - Older than 0.62: a `#[path]` spelled with `./` (`#[path = "./x.rs"]`) beside a `#[cfg(test)]` `#[path]` to the
       same file makes the scans read that file as test-only, because include paths are compared unnormalised
       (/check-security LOW-B on 13291be7). It is recorded for a follow-up, and the feature seal keeps it out of
