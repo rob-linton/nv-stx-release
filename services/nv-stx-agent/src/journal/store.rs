@@ -98,8 +98,11 @@ use nv_stx_telemetry::audit::reserve::tier_of;
 use nv_stx_telemetry::audit::{DecodedAuditEvent, SCHEMA_VERSION, decode};
 use nv_stx_types::id::NodeId;
 
-use super::fold::FoldOwner;
-use super::layout::Rule;
+use nv_stx_journal::frame::{FLAG_SNAPSHOT, FLAG_TOMBSTONE, ReadFrame, read_frame};
+use nv_stx_journal::tombstone::{self, RECORD_TYPE as TOMBSTONE};
+
+use super::fold::{self, FoldOwner};
+use super::layout::{self, Rule, audit_name, log_name, marker_tmp_name, snapshot_name};
 
 /// Segments roll at 1 MiB, between batches (SEAM-19 §3.20).
 pub(crate) const SEGMENT_MAX: u64 = 1 << 20;
@@ -489,8 +492,14 @@ pub(crate) struct Store {
     snapshot_seq: u64,
     /// The newest snapshot's tombstone runs (diagnostic; never in [`Store::frames`]).
     tombstones: Vec<Tombstone>,
-    /// The open rule this store was opened under (§8.19.3).
+    /// The open rule this store was opened under (§8.19.3): the first one classified.
     open_rule: Rule,
+    /// The `audit-` files holding moved records, by seq (each at or below the newest snapshot).
+    audit_files: Vec<u64>,
+    /// The live `log-` segments.
+    live_segments: usize,
+    /// The seq of the live run's marker frame (hidden from [`Store::frames`]), if any.
+    marker_seq: Option<u64>,
     _lock: File,
     node_id: [u8; 16],
     read_only: Option<ReadOnlyReason>,
@@ -594,16 +603,283 @@ pub(crate) fn audit_dir_of(dir: &Path) -> PathBuf {
     dir.with_file_name(name)
 }
 
-fn segment_seq(name: &str) -> Option<u64> {
-    let hex = name.strip_prefix("log-")?.strip_suffix(".nvj")?;
-    if hex.len() != 16
-        || !hex
-            .bytes()
-            .all(|b| b.is_ascii_digit() || (b'a'..=b'f').contains(&b))
+fn tick(label: &'static str) -> io::Result<()> {
+    failpoint::tick(label)
+}
+
+/// Phase B steps 1 and 2 (H-C order): Phase A's torn-tail truncation of the live run's last segment, then the temp
+/// files of both directories, each followed by its directory fsync.
+fn phase_b_prepare(dir: &Path, audit: &Path, a: &layout::Analysis) -> io::Result<()> {
+    if let Some((i, at)) = a.live.truncate
+        && let Some(l) = a.logs.get(a.live_from.saturating_add(i))
     {
-        return None;
+        // SEAM-19 INV-DEP-09: the torn tail and its unfinished batch are cut, durably, before any append or action
+        tick("open.truncate")?;
+        let path = dir.join(log_name(l.seq));
+        let f = OpenOptions::new().write(true).open(&path)?;
+        f.set_len(len_u64(at))?;
+        f.sync_all()?;
+        if at == 0 {
+            // its own JournalHeader was torn: the segment holds nothing, so it goes
+            drop(f);
+            fs::remove_file(&path)?;
+        }
+        sync_dir(dir)?;
     }
-    u64::from_str_radix(hex, 16).ok()
+    for (d, tmps) in [(dir, &a.journal_tmps), (audit, &a.audit_tmps)] {
+        if tmps.is_empty() {
+            continue;
+        }
+        for n in tmps {
+            // a temp file that was never renamed or linked into place is not part of the journal
+            tick("open.tmp.unlink")?;
+            fs::remove_file(d.join(n))?;
+        }
+        sync_dir(d)?;
+    }
+    Ok(())
+}
+
+/// Unlinks every snapshot older than `s`, then fsyncs the directory (never an `audit-`: C1).
+fn unlink_older_snapshots(dir: &Path, s: u64) -> io::Result<()> {
+    let mut any = false;
+    for n in fs::read_dir(dir)? {
+        let n = n?.file_name().to_string_lossy().into_owned();
+        if layout::seq_of(&n, "snapshot-").is_some_and(|x| x < s) {
+            tick("snapshot.unlink")?;
+            fs::remove_file(dir.join(&n))?;
+            any = true;
+        }
+    }
+    if any {
+        tick("snapshot.unlink.dirsync")?;
+        sync_dir(dir)?;
+    }
+    Ok(())
+}
+
+/// Step 7: unlinks every `log-` at or below `s` (the covered segments, an older marker segment included), newest
+/// first, then fsyncs the directory.
+fn unlink_covered(dir: &Path, s: u64) -> io::Result<()> {
+    let mut covered: Vec<u64> = Vec::new();
+    for n in fs::read_dir(dir)? {
+        let n = n?.file_name().to_string_lossy().into_owned();
+        if let Some(x) = layout::seq_of(&n, "log-")
+            && x <= s
+        {
+            covered.push(x);
+        }
+    }
+    covered.sort_unstable();
+    for x in covered.iter().rev() {
+        // SEAM-19 INV-DEP-09: newest first, so every crash leaves a prefix-free set the marker stands above
+        tick("unlink.log")?;
+        fs::remove_file(dir.join(log_name(*x)))?;
+    }
+    tick("unlink.dirsync")?;
+    sync_dir(dir)
+}
+
+/// The marker segment `log-<S+1>`: its header at S+1 and the marker at S+2, `{0x8002, 1, S, sigma}`, flags 0.
+fn marker_bytes(node: &[u8; 16], s: u64, sigma: u64) -> io::Result<Vec<u8>> {
+    let x = s.saturating_add(1);
+    let header = Frame {
+        flags: 0,
+        seq: x,
+        record_type: JOURNAL_HEADER,
+        payload_version: 1,
+        payload: header_payload(node, x),
+    };
+    let marker = Frame {
+        flags: 0,
+        seq: x.saturating_add(1),
+        record_type: TOMBSTONE,
+        payload_version: tombstone::PAYLOAD_VERSION,
+        payload: tombstone::encode(&Tombstone {
+            family: TOMBSTONE,
+            first_seq: 1,
+            last_seq: s,
+            dropped: sigma,
+        }),
+    };
+    let bad = |_| io::Error::other("marker frame encode");
+    let mut b = header.encode().map_err(bad)?;
+    b.extend(marker.encode().map_err(bad)?);
+    Ok(b)
+}
+
+/// Step 6 (LOW-2): the marker segment written as one temp file, `fdatasync`ed, hard-linked to `log-<S+1>` (EEXIST is
+/// the no-replace refusal), the temp unlinked and the directory fsynced. Frames 0 and 1 are never torn.
+fn write_marker(dir: &Path, node: &[u8; 16], s: u64, sigma: u64) -> io::Result<u64> {
+    let b = marker_bytes(node, s, sigma)?;
+    let x = s.saturating_add(1);
+    let tmp = dir.join(marker_tmp_name(x));
+    tick("marker.tmp.write")?;
+    let mut t = OpenOptions::new().create_new(true).write(true).open(&tmp)?;
+    t.write_all(&b)?;
+    tick("marker.tmp.sync")?;
+    t.sync_data()?;
+    drop(t);
+    tick("marker.link")?;
+    // SEAM-19 INV-DEP-09: a link never replaces an existing log-<S+1>
+    fs::hard_link(&tmp, dir.join(log_name(x)))?;
+    tick("marker.tmp.unlink")?;
+    fs::remove_file(&tmp)?;
+    tick("marker.dirsync")?;
+    sync_dir(dir)?;
+    Ok(len_u64(b.len()))
+}
+
+/// The open's action for rules 1b, 2, 3 and 4 (§8.19.3), after [`phase_b_prepare`].
+fn act(
+    dir: &Path,
+    audit: &Path,
+    a: &layout::Analysis,
+    rule: Rule,
+    node: [u8; 16],
+) -> io::Result<()> {
+    let s = a.s_new.ok_or_else(|| io::Error::other("no snapshot"))?;
+    let sigma_of = |x: u64| {
+        a.snapshots
+            .get(&x)
+            .and_then(|(_, r)| r.as_ref().ok())
+            .map_or(0, |sc| {
+                sc.tombstones
+                    .iter()
+                    .fold(0u64, |t, r| t.saturating_add(r.dropped))
+            })
+    };
+    let roll_back = |s: u64| -> io::Result<()> {
+        // SEAM-18 INV-TEL-05: the two-way check proved audit-S redundant; the snapshot goes first, then audit-S
+        tick("open.rollback.snapshot")?;
+        fs::remove_file(dir.join(snapshot_name(s)))?;
+        sync_dir(dir)?;
+        tick("open.rollback.audit")?;
+        fs::remove_file(audit.join(audit_name(s)))?;
+        sync_dir(audit)
+    };
+    let last = a.last_seq().unwrap_or(0);
+    match rule {
+        Rule::OneB => {
+            unlink_covered(dir, s)?;
+            unlink_older_snapshots(dir, s)
+        }
+        Rule::Two => {
+            write_marker(dir, &node, s, sigma_of(s))?;
+            unlink_covered(dir, s)?;
+            unlink_older_snapshots(dir, s)
+        }
+        Rule::Three => roll_back(s),
+        Rule::Four => {
+            let s_m = a.markers.last().map_or(0, |m| m.names);
+            unlink_older_snapshots(dir, s_m)?;
+            if last == s {
+                write_marker(dir, &node, s, sigma_of(s))?;
+                unlink_covered(dir, s)?;
+                unlink_older_snapshots(dir, s)
+            } else {
+                roll_back(s)
+            }
+        }
+        Rule::Zero | Rule::One | Rule::Five => Ok(()),
+    }
+}
+
+/// The open's orphan pass (§8.19.3 Phase B step 4): each `audit-X` with X > T is unlinked only after every record in
+/// it is proven byte-equal to a frame of the live run. Returns the first unproven file's seq (kept; nothing else is
+/// unlinked after it).
+fn orphan_pass(audit: &Path, a: &layout::Analysis) -> io::Result<Option<u64>> {
+    let live: std::collections::BTreeMap<u64, &Frame> =
+        a.live.frames.iter().map(|f| (f.seq, f)).collect();
+    let mut any = false;
+    for (x, f) in a.audits.range(a.t.saturating_add(1)..) {
+        let proven = f
+            .frames
+            .as_ref()
+            .is_ok_and(|v| v.iter().all(|r| live.get(&r.seq).is_some_and(|l| *l == r)));
+        if !proven {
+            return Ok(Some(*x));
+        }
+        // SEAM-18 INV-TEL-05: every record of the orphan is still in log-
+        tick("open.orphan.unlink")?;
+        fs::remove_file(audit.join(audit_name(*x)))?;
+        any = true;
+    }
+    if any {
+        sync_dir(audit)?;
+    }
+    Ok(None)
+}
+
+/// Reads one file's frames through [`read_frame`] (one reused buffer); `None` when a frame is short or invalid.
+fn read_frames_streamed(path: &Path) -> io::Result<Option<Vec<Frame>>> {
+    let mut r = io::BufReader::new(File::open(path)?);
+    let mut buf = Vec::new();
+    let mut v = Vec::new();
+    loop {
+        match read_frame(&mut r, &mut buf)? {
+            ReadFrame::Frame(f, _) => v.push(f),
+            ReadFrame::End => return Ok(Some(v)),
+            ReadFrame::Short | ReadFrame::Invalid(_) => return Ok(None),
+        }
+    }
+}
+
+/// How compaction steps 2 and 3 failed: an I/O error (writable, L6) or an unproven orphan (read-only, H-B).
+enum AuditStep {
+    Io(io::Error),
+    Unproven(u64),
+}
+
+impl From<io::Error> for AuditStep {
+    fn from(e: io::Error) -> Self {
+        AuditStep::Io(e)
+    }
+}
+
+/// [`Store::audit_frames`]: the `audit-` files in seq order, read one frame at a time through [`read_frame`] (one
+/// reused buffer; a file is never read whole). A short or invalid frame ends the iteration with an error.
+struct AuditFrames {
+    dir: PathBuf,
+    files: std::collections::VecDeque<u64>,
+    cur: Option<io::BufReader<File>>,
+    buf: Vec<u8>,
+    done: bool,
+}
+
+impl Iterator for AuditFrames {
+    type Item = Result<Frame, PersistError>;
+
+    fn next(&mut self) -> Option<Self::Item> {
+        while !self.done {
+            let Some(r) = self.cur.as_mut() else {
+                let x = self.files.pop_front()?;
+                match File::open(self.dir.join(audit_name(x))) {
+                    Ok(f) => self.cur = Some(io::BufReader::new(f)),
+                    Err(e) => {
+                        self.done = true;
+                        return Some(Err(PersistError::Io(e)));
+                    }
+                }
+                continue;
+            };
+            match read_frame(r, &mut self.buf) {
+                Ok(ReadFrame::Frame(f, _)) => return Some(Ok(f)),
+                Ok(ReadFrame::End) => self.cur = None,
+                Ok(ReadFrame::Short | ReadFrame::Invalid(_)) => {
+                    self.done = true;
+                    return Some(Err(PersistError::Io(io::Error::other(
+                        "an audit- file does not scan",
+                    ))));
+                }
+                Err(e) => {
+                    self.done = true;
+                    return Some(Err(PersistError::Io(e)));
+                }
+            }
+        }
+        None
+    }
 }
 
 fn len_u64(n: usize) -> u64 {
@@ -747,6 +1023,9 @@ impl Store {
             snapshot_seq: 0,
             tombstones: Vec::new(),
             open_rule: Rule::Zero,
+            audit_files: Vec::new(),
+            live_segments: 0,
+            marker_seq: None,
             _lock: lock,
             node_id,
             read_only: None,
@@ -761,98 +1040,150 @@ impl Store {
             warned_pending: None,
             full_no_exporter: false,
         };
-        let mut names: Vec<(u64, String)> = Vec::new();
-        for e in fs::read_dir(dir).map_err(PersistError::Io)? {
-            let name = e
-                .map_err(PersistError::Io)?
-                .file_name()
-                .to_string_lossy()
-                .into_owned();
-            if !name.starts_with("log-") {
-                continue;
+        // SEAM-19 INV-DEP-09: Phase A classifies read-only; Phase B acts only for rules 0-4, each step crash-safe, and
+        // re-classifies after an action until the directories are in rule 0 or 1 (plan §8.19.3)
+        let mut first = true;
+        for _ in 0..4 {
+            let a = layout::analyse(dir, audit).map_err(PersistError::Io)?;
+            let rule = a.rule();
+            if first {
+                store.open_rule = rule;
+                first = false;
             }
-            if name.ends_with(".nvj.tmp") {
-                // a segment that was never renamed into place is not part of the journal
-                fs::remove_file(dir.join(&name)).map_err(PersistError::Io)?;
-                sync_dir(dir).map_err(PersistError::Io)?;
-                continue;
-            }
-            match segment_seq(&name) {
-                Some(s) => names.push((s, name)),
-                None => {
-                    store.read_only = Some(ReadOnlyReason::BadSegmentName(name));
+            match rule {
+                Rule::Five => {
+                    store.refuse_open(&a, a.damage());
                     return Ok(store);
+                }
+                Rule::Zero if a.live.state != State::Writable => {
+                    // the 0.43 open of a damaged chain: read-only, nothing written
+                    store.refuse_open(&a, a.damage());
+                    return Ok(store);
+                }
+                Rule::Zero | Rule::One => {
+                    phase_b_prepare(dir, audit, &a).map_err(PersistError::Io)?;
+                    if let Some(s) = a.s_new {
+                        unlink_older_snapshots(dir, s).map_err(PersistError::Io)?;
+                    }
+                    if let Some(x) = orphan_pass(audit, &a).map_err(PersistError::Io)? {
+                        tracing::warn!(
+                            f.audit_seq = x,
+                            "host journal: an orphan audit- file is unproven; read-only"
+                        );
+                        store.refuse_open(&a, layout::Damage::Layout("orphan"));
+                        store.read_only = Some(ReadOnlyReason::OrphanUnproven(x));
+                        return Ok(store);
+                    }
+                    store.load(dir, audit, &a)?;
+                    return Ok(store);
+                }
+                Rule::OneB | Rule::Two | Rule::Three | Rule::Four => {
+                    tracing::warn!(f.rule = ?rule, "host journal: finishing an interrupted compaction at open");
+                    phase_b_prepare(dir, audit, &a).map_err(PersistError::Io)?;
+                    act(dir, audit, &a, rule, node_id).map_err(PersistError::Io)?;
                 }
             }
         }
-        names.sort_unstable();
-        let mut bytes: Vec<Vec<u8>> = Vec::with_capacity(names.len());
-        for (_, n) in &names {
-            bytes.push(fs::read(dir.join(n)).map_err(PersistError::Io)?);
-        }
-        let refs: Vec<&[u8]> = bytes.iter().map(Vec::as_slice).collect();
-        let r = recover::scan(&refs);
-        store.frames = r.frames;
-        let mut lens: Vec<u64> = bytes.iter().map(|b| len_u64(b.len())).collect();
-        // SEAM-19 INV-DEP-09: the shares are recounted from the disk, so a reopen never forgets a full audit share
-        store.audit_used = audit_bytes(&store.frames);
-        // SEAM-18 INV-TEL-02: the announced tier is re-derived from the recovered frames, never persisted (nv-stx T2),
-        // so a crossing that was refused or never announced before a restart is pending again
-        store.announced = announced_after(&store.frames, &store.node_id, ReserveTier::Normal);
-        store.journal_used = lens
-            .iter()
-            .fold(0u64, |a, b| a.saturating_add(*b))
-            .saturating_sub(store.audit_used);
-        if let State::ReadOnly(why) = r.state {
-            // SEAM-19 INV-DEP-09: a damaged journal keeps its frames for diagnosis and is never truncated or reset
-            store.read_only = Some(ReadOnlyReason::Scan(why));
-            return Ok(store);
-        }
-        store.next_seq = store.frames.last().map_or(1, |f| f.seq.saturating_add(1));
-        if let Some((i, at)) = r.truncate {
-            // SEAM-19 INV-DEP-09: the torn tail and its unfinished batch are cut, durably, before any append
-            let (_, name) = names.get(i).ok_or(PersistError::Invalid)?;
-            let path = dir.join(name);
-            let f = OpenOptions::new()
-                .write(true)
-                .open(&path)
-                .map_err(PersistError::Io)?;
-            f.set_len(len_u64(at)).map_err(PersistError::Io)?;
-            f.sync_all().map_err(PersistError::Io)?;
-            if at == 0 {
-                // its own JournalHeader was torn: the segment holds nothing, so it goes
-                drop(f);
-                fs::remove_file(&path).map_err(PersistError::Io)?;
-                names.truncate(i);
-                lens.truncate(i);
-            } else if let Some(l) = lens.get_mut(i) {
-                *l = len_u64(at);
-            }
-            sync_dir(dir).map_err(PersistError::Io)?;
-            // the scan's frames already end before the cut; the journal share is the file bytes left, less the audit
-            store.journal_used = lens
-                .iter()
-                .fold(0u64, |a, b| a.saturating_add(*b))
-                .saturating_sub(store.audit_used);
-        }
-        if let (Some((_, name)), Some(len)) = (names.last(), lens.last()) {
-            let file = OpenOptions::new()
-                .append(true)
-                .open(dir.join(name))
-                .map_err(PersistError::Io)?;
-            let header_only = store
-                .frames
-                .last()
-                .is_some_and(|f| f.record_type == JOURNAL_HEADER);
-            store.segment = Some(Segment {
-                file,
-                len: *len,
-                has_batches: !header_only,
-            });
-        } else {
-            store.new_segment()?;
-        }
+        store.read_only = Some(ReadOnlyReason::Layout("open recovery did not converge"));
         Ok(store)
+    }
+
+    /// Rule 5 (or a damaged 0.43 chain): read-only, the live run's frames kept for diagnosis, nothing written.
+    fn refuse_open(&mut self, a: &layout::Analysis, why: layout::Damage) {
+        tracing::warn!(f.reason = ?why, "host journal opens read-only");
+        self.read_only = Some(match why {
+            layout::Damage::BadName(n) => ReadOnlyReason::BadSegmentName(n),
+            layout::Damage::Scan(r) => ReadOnlyReason::Scan(r),
+            layout::Damage::Snapshot { seq, offset } => ReadOnlyReason::Snapshot { seq, offset },
+            layout::Damage::Audit { seq, offset } => ReadOnlyReason::Audit { seq, offset },
+            layout::Damage::Coverage => ReadOnlyReason::SnapshotCoverage,
+            layout::Damage::Layout(w) => ReadOnlyReason::Layout(w),
+        });
+        self.frames = a.live.frames.clone();
+        // SEAM-19 INV-DEP-09: the shares are recounted from the disk, so a reopen never forgets a full audit share
+        self.audit_used = audit_bytes(&self.frames);
+        let logs = a
+            .logs
+            .iter()
+            .fold(0u64, |s, l| s.saturating_add(len_u64(l.bytes.len())));
+        self.journal_used = logs.saturating_sub(self.audit_used);
+        self.announced = announced_after(&self.frames, &self.node_id, ReserveTier::Normal);
+    }
+
+    /// Loads a rule-0 or rule-1 journal after Phase B: the newest snapshot's kept frames and the live run (the marker
+    /// hidden), the shares recounted from the files, the announced tier derived over `audit-` and then the frames.
+    fn load(&mut self, dir: &Path, audit: &Path, a: &layout::Analysis) -> Result<(), PersistError> {
+        let len = |p: PathBuf| fs::metadata(p).map(|m| m.len()).map_err(PersistError::Io);
+        let mut frames = Vec::new();
+        let mut snapshot_len = 0u64;
+        if let Some(s) = a.s_new
+            && let Some((l, Ok(scan))) = a.snapshots.get(&s)
+        {
+            frames.extend(scan.kept.iter().cloned());
+            self.tombstones = scan.tombstones.clone();
+            self.snapshot_seq = s;
+            snapshot_len = *l;
+        }
+        let live: Vec<Frame> = a.live.frames.clone();
+        self.marker_seq = live
+            .iter()
+            .find(|f| f.record_type == TOMBSTONE)
+            .map(|f| f.seq);
+        let live_audit = audit_bytes(&live);
+        frames.extend(live.into_iter().filter(|f| f.record_type != TOMBSTONE));
+        self.frames = frames;
+        self.audit_files = a.audits.range(..=a.t).map(|(x, _)| *x).collect();
+        let audit_files = a
+            .audits
+            .range(..=a.t)
+            .fold(0u64, |s, (_, f)| s.saturating_add(f.len));
+        let mut logs_len = 0u64;
+        let mut names = Vec::new();
+        for l in a.logs.iter().skip(a.live_from) {
+            let p = dir.join(log_name(l.seq));
+            if p.exists() {
+                logs_len = logs_len.saturating_add(len(p)?);
+                names.push(l.seq);
+            }
+        }
+        self.live_segments = names.len();
+        // SEAM-19 INV-DEP-09: the shares are recounted from the disk, so a reopen never forgets a full audit share
+        self.audit_used = live_audit.saturating_add(audit_files);
+        self.journal_used = logs_len
+            .saturating_sub(live_audit)
+            .saturating_add(snapshot_len);
+        // SEAM-18 INV-TEL-02: the announced tier is re-derived from the moved and the live frames, never persisted
+        // (nv-stx T2; plan D8), so a crossing that was refused or never announced before a restart is pending again
+        let mut announced = ReserveTier::Normal;
+        for x in &self.audit_files {
+            if let Some(f) = a.audits.get(x).and_then(|f| f.frames.as_ref().ok()) {
+                announced = announced_after(f, &self.node_id, announced);
+            }
+        }
+        self.announced = announced_after(&self.frames, &self.node_id, announced);
+        self.next_seq = a.live.frames.last().map_or(1, |f| f.seq.saturating_add(1));
+        let _ = audit;
+        match names.last() {
+            Some(last) => {
+                let path = dir.join(log_name(*last));
+                let file = OpenOptions::new()
+                    .append(true)
+                    .open(&path)
+                    .map_err(PersistError::Io)?;
+                let seg_len = len(path)?;
+                let header_only =
+                    a.live.frames.last().is_some_and(|f| {
+                        f.record_type == JOURNAL_HEADER || f.record_type == TOMBSTONE
+                    });
+                self.segment = Some(Segment {
+                    file,
+                    len: seg_len,
+                    has_batches: !header_only,
+                });
+            }
+            None => self.new_segment()?,
+        }
+        Ok(())
     }
 
     /// Writes a new segment holding only a `JournalHeader`: temp file, `sync_all`, rename, directory `sync_all`.
@@ -894,6 +1225,7 @@ impl Store {
         self.journal_used = self.journal_used.saturating_add(len);
         self.next_seq = seq.saturating_add(1);
         self.frames.push(header);
+        self.live_segments = self.live_segments.saturating_add(1);
         Ok(())
     }
 
@@ -1204,17 +1536,19 @@ impl Store {
     }
 
     /// The Q9 status of the audit share (XO ruling Q9 (a)): `FullNoExporter` at `mutation-floor` or worse while no
-    /// exporter exists (always, until CP-006). Queryable here; its readiness surface is owed (SEAM-19 with SEAM-11,
-    /// OD-TOP-25).
+    /// exporter exists (always, until CP-006), `FullExportPending` there when one exists (Q-E4: never `Ok` at a floor;
+    /// compaction moves audit bytes but frees none). Queryable here; its readiness surface is owed (SEAM-19 with
+    /// SEAM-11, OD-TOP-25).
     pub(crate) fn audit_status(&self) -> AuditShareStatus {
         let floor = matches!(
             self.audit_tier(),
             ReserveTier::MutationFloor | ReserveTier::RecoveryFloor
         );
-        if floor && !exporter() {
-            AuditShareStatus::FullNoExporter
-        } else {
-            AuditShareStatus::Ok
+        // SEAM-18 INV-TEL-02: a full audit share is reported at every floor, whether or not an exporter exists (Q-E4)
+        match (floor, exporter()) {
+            (false, _) => AuditShareStatus::Ok,
+            (true, false) => AuditShareStatus::FullNoExporter,
+            (true, true) => AuditShareStatus::FullExportPending,
         }
     }
 
@@ -1229,9 +1563,11 @@ impl Store {
         )
     }
 
-    /// Whether a compaction would cover a closed segment (at least two live `log-` segments).
+    /// Whether a compaction would cover a closed segment (at least two live `log-` segments). The caller is the
+    /// journal's owner, after an acknowledged commit and once after open, never inside an append (INV-ERR-13); that
+    /// caller is owed to the journal wiring (WP-D0-05 S4c-2d).
     pub(crate) fn compaction_due(&self) -> bool {
-        false
+        self.read_only.is_none() && self.live_segments >= 2
     }
 
     /// Compacts the journal (SEAM-19 0.44 §3.20 Compaction): folds under `owners`, moves the covered `0x0100` frames to
@@ -1247,13 +1583,347 @@ impl Store {
         &mut self,
         owners: &[&dyn FoldOwner],
     ) -> Result<Option<CompactReport>, PersistError> {
-        let _ = owners;
-        Ok(None)
+        if self.read_only.is_some() {
+            return Err(PersistError::ReadOnly);
+        }
+        let s_prev = self.snapshot_seq;
+        let (old, live): (Vec<&Frame>, Vec<&Frame>) =
+            self.frames.iter().partition(|f| f.seq <= s_prev);
+        // N6: nothing but headers (and the hidden marker) in the live run writes nothing
+        if live.iter().all(|f| f.record_type == JOURNAL_HEADER) {
+            return Ok(None);
+        }
+        let s = self.next_seq.saturating_sub(1);
+        // step 1: the fold, the owners' checks and the store's post-condition, in memory
+        let base: Vec<Frame> = old
+            .iter()
+            .chain(live.iter())
+            .filter(|f| f.record_type != JOURNAL_HEADER && f.record_type != AUDIT_RECORD)
+            .map(|f| (*f).clone())
+            .collect();
+        let plan = fold::plan(&base, owners).map_err(|r| {
+            tracing::warn!(
+                f.record_type = r.record_type,
+                f.reason = r.why,
+                "host journal compaction refused by the fold; nothing written"
+            );
+            PersistError::Invalid
+        })?;
+        let mut runs: std::collections::BTreeMap<u16, Tombstone> =
+            self.tombstones.iter().map(|t| (t.family, *t)).collect();
+        let mut add = |family: u16, seq: u64| {
+            let r = runs.entry(family).or_insert(Tombstone {
+                family,
+                first_seq: seq,
+                last_seq: seq,
+                dropped: 0,
+            });
+            r.first_seq = r.first_seq.min(seq);
+            r.last_seq = r.last_seq.max(seq);
+            r.dropped = r.dropped.saturating_add(1);
+        };
+        for (seq, ty) in &plan.dropped {
+            add(*ty, *seq);
+        }
+        // the covered headers and the covered marker count in the 0x8001 run (§8.16 M2)
+        for f in live.iter().filter(|f| f.record_type == JOURNAL_HEADER) {
+            add(JOURNAL_HEADER, f.seq);
+        }
+        if let Some(m) = self.marker_seq {
+            add(JOURNAL_HEADER, m);
+        }
+        let sigma = runs.values().fold(0u64, |a, r| a.saturating_add(r.dropped));
+        // F4: every kept frame as read, flags rewritten to bit0; the runs are the only frames compaction writes
+        let kept: Vec<Frame> = base
+            .iter()
+            .filter(|f| !plan.dropped.contains(&(f.seq, f.record_type)))
+            .map(|f| Frame {
+                flags: FLAG_SNAPSHOT,
+                ..f.clone()
+            })
+            .collect();
+        let mut body: Vec<Frame> = kept.clone();
+        for r in runs.values() {
+            body.push(Frame {
+                flags: FLAG_SNAPSHOT | FLAG_TOMBSTONE,
+                seq: r.last_seq,
+                record_type: TOMBSTONE,
+                payload_version: tombstone::PAYLOAD_VERSION,
+                payload: tombstone::encode(r),
+            });
+        }
+        body.sort_by_key(|f| f.seq);
+        let mut snap_bytes = Frame {
+            flags: FLAG_SNAPSHOT,
+            seq: s,
+            record_type: JOURNAL_HEADER,
+            payload_version: 1,
+            payload: header_payload(&self.node_id, s),
+        }
+        .encode()
+        .map_err(|_| PersistError::Invalid)?;
+        for f in &body {
+            snap_bytes.extend(f.encode().map_err(|_| PersistError::Invalid)?);
+        }
+        // SEAM-18 INV-TEL-05: the covered audit records, exact bytes and flags, in seq order
+        let moved: Vec<Frame> = live
+            .iter()
+            .filter(|f| f.record_type == AUDIT_RECORD)
+            .map(|f| (*f).clone())
+            .collect();
+        let mut audit_bytes_new = Vec::new();
+        for f in &moved {
+            audit_bytes_new.extend(f.encode().map_err(|_| PersistError::Invalid)?);
+        }
+        let marker = marker_bytes(&self.node_id, s, sigma).map_err(PersistError::Io)?;
+        // Q-D1 (a), MED-3: the transient (new audit-, new snapshot, marker segment) fits the total, reserve included
+        let transient = len_u64(snap_bytes.len())
+            .saturating_add(len_u64(audit_bytes_new.len()))
+            .saturating_add(len_u64(marker.len()));
+        if self
+            .journal_used
+            .saturating_add(self.audit_used)
+            .saturating_add(transient)
+            > self.budgets.total()
+        {
+            tracing::warn!(
+                f.transient = transient,
+                "host journal compaction refused: the transient does not fit the total"
+            );
+            return Err(PersistError::Budget);
+        }
+        let report = CompactReport {
+            snapshot_seq: s,
+            kept: len_u64(kept.len()),
+            dropped: sigma,
+            moved: len_u64(moved.len()),
+        };
+        let live_frames: Vec<Frame> = live.iter().map(|f| (*f).clone()).collect();
+        // step 0 (LOW-1): the in-memory close; next_seq is unchanged and no file is created
+        self.segment = None;
+        // steps 2 and 3: an L6 failure leaves the store writable
+        match self.write_audit(s_prev, s, &audit_bytes_new, &moved, &live_frames) {
+            Ok(()) => {}
+            Err(AuditStep::Unproven(x)) => {
+                tracing::warn!(
+                    f.audit_seq = x,
+                    "host journal: an orphan audit- file is unproven; read-only"
+                );
+                self.read_only = Some(ReadOnlyReason::AfterIoError);
+                return Err(PersistError::ReadOnly);
+            }
+            Err(AuditStep::Io(e)) => {
+                tracing::warn!(f.error = %e, "host journal compaction failed before the snapshot; writable");
+                return Err(PersistError::Io(e));
+            }
+        }
+        // steps 4-8: after the snapshot rename every failure is read-only until reopen
+        let marker_len = match self.write_snapshot(s, &snap_bytes, &kept, sigma, &marker) {
+            Ok(n) => n,
+            Err((renamed, e)) => {
+                tracing::warn!(f.error = %e, f.renamed = renamed, "host journal compaction failed");
+                if renamed {
+                    self.read_only = Some(ReadOnlyReason::AfterIoError);
+                }
+                return Err(PersistError::Io(e));
+            }
+        };
+        let x = s.saturating_add(1);
+        let file = OpenOptions::new()
+            .append(true)
+            .open(self.dir.join(log_name(x)))
+            .map_err(|e| {
+                self.read_only = Some(ReadOnlyReason::AfterIoError);
+                PersistError::Io(e)
+            })?;
+        let mut frames = kept;
+        frames.push(Frame {
+            flags: 0,
+            seq: x,
+            record_type: JOURNAL_HEADER,
+            payload_version: 1,
+            payload: header_payload(&self.node_id, x),
+        });
+        self.frames = frames;
+        self.tombstones = runs.into_values().collect();
+        self.tombstones.sort_by_key(|t| t.last_seq);
+        self.snapshot_seq = s;
+        self.marker_seq = Some(x.saturating_add(1));
+        self.audit_files.push(s);
+        self.live_segments = 1;
+        // the audit share is unchanged (a moved frame costs the same); the journal share is the snapshot and the
+        // marker segment
+        self.journal_used = len_u64(snap_bytes.len()).saturating_add(marker_len);
+        self.next_seq = x.saturating_add(2);
+        self.segment = Some(Segment {
+            file,
+            len: marker_len,
+            has_batches: false,
+        });
+        self.observe();
+        Ok(Some(report))
+    }
+
+    /// Steps 2 and 3: the in-session orphan pass (H-B), `audit-<S>` written fresh (temp file, `fdatasync`, rename,
+    /// `audit/` fsync) and read back two-way (M6). Nothing here unlinks a renamed `audit-<S>` (C1).
+    fn write_audit(
+        &self,
+        s_prev: u64,
+        s: u64,
+        bytes: &[u8],
+        moved: &[Frame],
+        live: &[Frame],
+    ) -> Result<(), AuditStep> {
+        let dir = &self.audit_dir;
+        if !dir.exists() {
+            tick("audit.mkdir")?;
+            fs::create_dir_all(dir)?;
+            if let Some(parent) = dir.parent() {
+                sync_dir(parent)?;
+            }
+        }
+        // H-B: every audit-X above the newest snapshot is an orphan of an earlier failed attempt in this session
+        let by_seq: std::collections::BTreeMap<u64, &Frame> =
+            live.iter().map(|f| (f.seq, f)).collect();
+        let mut removed = false;
+        for n in fs::read_dir(dir)? {
+            let n = n?.file_name().to_string_lossy().into_owned();
+            let Some(x) = layout::seq_of(&n, "audit-") else {
+                continue;
+            };
+            if x <= s_prev {
+                continue;
+            }
+            let proven = read_frames_streamed(&dir.join(&n))?.is_some_and(|v| {
+                v.iter()
+                    .all(|r| by_seq.get(&r.seq).is_some_and(|l| *l == r))
+            });
+            if !proven {
+                return Err(AuditStep::Unproven(x));
+            }
+            // SEAM-18 INV-TEL-05: every record of the orphan is still in log-
+            tick("orphan.unlink")?;
+            fs::remove_file(dir.join(&n))?;
+            removed = true;
+        }
+        if removed {
+            tick("orphan.dirsync")?;
+            sync_dir(dir)?;
+        }
+        let tmp = dir.join(format!("{}.tmp", audit_name(s)));
+        let path = dir.join(audit_name(s));
+        let written = (|| -> io::Result<()> {
+            tick("audit.tmp.write")?;
+            if failpoint::fault(failpoint::Fault::AuditWrite) {
+                return Err(io::Error::from_raw_os_error(28));
+            }
+            let mut t = OpenOptions::new().create_new(true).write(true).open(&tmp)?;
+            t.write_all(bytes)?;
+            tick("audit.tmp.sync")?;
+            t.sync_data()
+        })();
+        if let Err(e) = written {
+            let _ = fs::remove_file(&tmp);
+            return Err(AuditStep::Io(e));
+        }
+        tick("audit.rename")?;
+        fs::rename(&tmp, &path)?;
+        tick("audit.dirsync")?;
+        if failpoint::fault(failpoint::Fault::AuditDirSync) {
+            return Err(AuditStep::Io(io::Error::from_raw_os_error(5)));
+        }
+        sync_dir(dir)?;
+        // step 3, M6: the read-back equals the moved records both ways, before anything is unlinked
+        tick("audit.readback")?;
+        let mut back = read_frames_streamed(&path)?.unwrap_or_default();
+        if failpoint::fault(failpoint::Fault::AuditReadBack) {
+            back.pop();
+        }
+        if back != moved {
+            return Err(AuditStep::Io(io::Error::other("audit- read-back differs")));
+        }
+        Ok(())
+    }
+
+    /// Steps 4-8: `snapshot-<S>` (temp, `fdatasync`, rename, fsync), its read-back, the marker segment, the covered
+    /// `log-` unlinks and the older snapshots. Returns the marker segment's length; an error says whether the
+    /// snapshot was renamed.
+    fn write_snapshot(
+        &self,
+        s: u64,
+        bytes: &[u8],
+        kept: &[Frame],
+        sigma: u64,
+        marker: &[u8],
+    ) -> Result<u64, (bool, io::Error)> {
+        let dir = &self.dir;
+        let tmp = dir.join(format!("{}.tmp", snapshot_name(s)));
+        let path = dir.join(snapshot_name(s));
+        let before = (|| -> io::Result<()> {
+            tick("snapshot.tmp.write")?;
+            if failpoint::fault(failpoint::Fault::SnapshotWrite) {
+                return Err(io::Error::from_raw_os_error(28));
+            }
+            let mut t = OpenOptions::new().create_new(true).write(true).open(&tmp)?;
+            t.write_all(bytes)?;
+            tick("snapshot.tmp.sync")?;
+            t.sync_data()?;
+            drop(t);
+            tick("snapshot.rename")?;
+            fs::rename(&tmp, &path)
+        })();
+        if let Err(e) = before {
+            let _ = fs::remove_file(&tmp);
+            return Err((false, e));
+        }
+        let after = (|| -> io::Result<u64> {
+            tick("snapshot.dirsync")?;
+            if failpoint::fault(failpoint::Fault::SnapshotDirSync) {
+                return Err(io::Error::from_raw_os_error(5));
+            }
+            sync_dir(dir)?;
+            // step 5 (LOW-7): the snapshot as read from disk
+            tick("snapshot.readback")?;
+            let mut back = fs::read(&path)?;
+            if failpoint::fault(failpoint::Fault::SnapshotReadBack)
+                && let Some(b) = back.last_mut()
+            {
+                *b ^= 0x01;
+            }
+            let scan = recover::scan_snapshot(&back, s)
+                .map_err(|e| io::Error::other(format!("snapshot read-back: {e:?}")))?;
+            let same = scan.kept.len() == kept.len()
+                && scan.kept.iter().zip(kept).all(|(a, b)| a == b)
+                && scan
+                    .tombstones
+                    .iter()
+                    .fold(0u64, |t, r| t.saturating_add(r.dropped))
+                    == sigma;
+            if !same {
+                return Err(io::Error::other("snapshot read-back differs"));
+            }
+            // step 6
+            let marker_len = write_marker(dir, &self.node_id, s, sigma)?;
+            if len_u64(marker.len()) != marker_len {
+                return Err(io::Error::other("marker length"));
+            }
+            // steps 7 and 8
+            unlink_covered(dir, s)?;
+            unlink_older_snapshots(dir, s)?;
+            Ok(marker_len)
+        })();
+        after.map_err(|e| (true, e))
     }
 
     /// The `0x0100` frames moved to `audit-` files, re-read from disk in seq order, one frame at a time.
     pub(crate) fn audit_frames(&self) -> impl Iterator<Item = Result<Frame, PersistError>> + use<> {
-        std::iter::empty()
+        AuditFrames {
+            dir: self.audit_dir.clone(),
+            files: self.audit_files.clone().into(),
+            cur: None,
+            buf: Vec::new(),
+            done: false,
+        }
     }
 
     /// The newest snapshot's tombstone runs (diagnostic).

@@ -239,8 +239,13 @@ fn audit_of(s: &Store) -> Vec<Frame> {
     v.sort_by_key(|f| f.seq);
     v
 }
+/// The fold-invariant values under [`LAST`]: the last `0x8013` (seq, payload) per key, and every other state frame.
+type Values = (BTreeMap<u8, (u64, Vec<u8>)>, Vec<Val>);
+/// A forgery applied to one file's decoded frames.
+type Forge = Box<dyn Fn(&mut Vec<Frame>)>;
+
 /// The fold-invariant values under [`LAST`]: the last `0x8013` payload per key, and every other state frame.
-fn values(frames: &[Frame]) -> (BTreeMap<u8, (u64, Vec<u8>)>, Vec<Val>) {
+fn values(frames: &[Frame]) -> Values {
     let mut last = BTreeMap::new();
     let mut rest = Vec::new();
     for v in state_of(frames) {
@@ -427,7 +432,7 @@ fn check_state(
     label: &str,
     d: &Dirs,
     old_pre: &[Frame],
-    want: &(BTreeMap<u8, (u64, Vec<u8>)>, Vec<Val>),
+    want: &Values,
     want_audit: &[Frame],
 ) -> Rule {
     let held = layout::rules_holding(&d.j, &d.a).unwrap();
@@ -742,13 +747,7 @@ fn ct_dep_86_groups_are_per_record_type() {
     }
     let pre = s.frames().to_vec();
     s.compact(&[&Const]).unwrap().expect("compacted");
-    let last_of = |ty: u16| {
-        state_of(&pre)
-            .into_iter()
-            .filter(|v| v.0 == ty)
-            .last()
-            .unwrap()
-    };
+    let last_of = |ty: u16| state_of(&pre).into_iter().rfind(|v| v.0 == ty).unwrap();
     assert_eq!(state_of(s.frames()), vec![last_of(0x8013), last_of(0x8060)]);
 }
 
@@ -765,7 +764,7 @@ fn ct_dep_86_tombstone_type_rules() {
     let snap = d.j.join(snapshot_name(big_s));
     let audit = d.a.join(audit_name(big_s));
     let marker = d.j.join(log_name(big_s + 1));
-    let cases: [(&str, &Path, Box<dyn Fn(&mut Vec<Frame>)>); 4] = [
+    let cases: [(&str, &Path, Forge); 4] = [
         (
             "bit2 on a kept frame",
             &snap,
@@ -1210,7 +1209,8 @@ fn ct_dep_10_any_subset_of_the_unlink_window_reopens() {
         let (old_pre, want, want_audit) = if second {
             let mut s = open(&t);
             s.compact(&[&LAST]).unwrap().unwrap();
-            fixture(&mut s, 3, 30);
+            // enough rounds for three covered segments beside the first marker segment
+            fixture(&mut s, 5, 30);
             let f = s.frames().to_vec();
             let a = audit_of(&s);
             (f.clone(), values(&f), a)
@@ -1704,14 +1704,17 @@ fn ct_dep_10_audit_half_open_failures() {
 /// folding does not exit Q9 (status and `audit_used` unchanged by `compact()`). PRESERVE: the rising-generation
 /// `0x8060` frames fold to the last one, and `journal_used` ≤ 333,174 + T (T ≤ 280) after the compaction. (The
 /// equal-generation branch is V5's: at the floor no further mutation is admitted.)
+///
+/// The journal compacts whenever [`Store::compaction_due`] after a commit (the Q-D4 caller model), as §8.10.6's figures
+/// assume ("covered audit copy" 715,553 B per compaction). One compaction after all 9,647 mutations would copy the whole
+/// 5,662,789-byte audit share at once, which MED-3's transient rule (W3) refuses with `Budget`.
 #[test]
 fn ct_dep_86_q9_figures_hold_after_folding() {
     use super::tests::{j1_mutation_events, state_records};
     use crate::bootstrap_store::BootstrapFold;
     let st = state_records()
         .into_iter()
-        .filter(|r| r.1 == 0x8060)
-        .last()
+        .rfind(|r| r.1 == 0x8060)
         .unwrap();
     let au = j1_mutation_events().last().unwrap().clone();
     assert_eq!(
@@ -1744,10 +1747,16 @@ fn ct_dep_86_q9_figures_hold_after_folding() {
     };
     let d = dirs("u8");
     let mut s = Store::open_settled(&d.j, NODE).unwrap();
+    let mut compactions = 0;
     for g in 1..=9_647u64 {
         s.append_batch(&[(0x8060, 1, with_gen(g)), (AUDIT_RECORD, 1, au.1.clone())])
             .unwrap();
+        if g < 9_647 && s.compaction_due() {
+            s.compact(&[&BootstrapFold]).unwrap().expect("compacted");
+            compactions += 1;
+        }
     }
+    assert!(compactions > 0, "harness: compactions during the run");
     assert_eq!(s.audit_status(), AuditShareStatus::FullNoExporter);
     assert_eq!(s.usage().audit_used, 5_662_789);
     s.compact(&[&BootstrapFold]).unwrap().expect("compacted");
@@ -1765,4 +1774,37 @@ fn ct_dep_86_q9_figures_hold_after_folding() {
         .collect();
     assert_eq!(accounts.len(), 1, "the rising generations fold to the last");
     assert_eq!(accounts[0].payload, with_gen(9_647));
+}
+
+/// The agent's layout (SEAM-19 §3.20): [`Store::open_agent`] keeps `log-` and `snapshot-` files in
+/// `state_root/journal` and `audit-` files in `state_root/audit`; a reopen finds the moved records there.
+#[test]
+fn ct_dep_10_the_agent_layout_is_journal_and_audit_under_the_state_root() {
+    let tmp = dirs("agent-root");
+    let root = tmp.j.clone();
+    let d = Dirs {
+        j: root.join("journal"),
+        a: root.join("audit"),
+    };
+    let mut s = Store::open_agent(&root, NODE).unwrap();
+    s.set_segment_max(SEG);
+    assert_eq!(s.audit_dir(), d.a.as_path());
+    fixture(&mut s, 4, 0);
+    let audit = s
+        .frames()
+        .iter()
+        .filter(|f| f.record_type == AUDIT_RECORD)
+        .cloned()
+        .collect::<Vec<_>>();
+    assert!(!audit.is_empty(), "harness: audit frames");
+    let big_s = s.compact(&[]).unwrap().expect("compacted").snapshot_seq;
+    assert!(d.j.join(snapshot_name(big_s)).exists());
+    assert!(d.a.join(audit_name(big_s)).exists());
+    drop(s);
+    let s = Store::open_agent(&root, NODE).unwrap();
+    assert_eq!(s.read_only(), None);
+    assert_eq!(audit_of(&s), audit);
+    drop(s);
+    drop(d);
+    drop(tmp);
 }
