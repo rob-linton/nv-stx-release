@@ -957,8 +957,12 @@ fn run_with(
     // the end: whoever wins `claimed`. The loop claims it the moment it breaks, before the post-loop phase.
     let pass_ms = Arc::new(AtomicU64::new(0));
     let claimed = Arc::new(AtomicBool::new(false));
+    // Set once the dead man has written its marker, stopped the units and reported (a test build; in production it
+    // exits first). A wedged pass that comes back meanwhile waits for it (#703 gates round 2, CYW HIGH-1).
+    let dead_man_done = Arc::new(AtomicBool::new(false));
     {
         let (pass_ms, claimed, on_stall) = (pass_ms.clone(), claimed.clone(), on_stall.clone());
+        let (done, sweep_us) = (dead_man_done.clone(), reader.max_sweep_us.clone());
         let mut skel = result.clone();
         skel.ip_accounting = not_run_ip(def);
         let out_dir = out_dir.clone();
@@ -992,21 +996,29 @@ fn run_with(
                 skel.end = end;
                 skel.duration_s = w0.elapsed().as_secs_f64();
                 skel.survivors = sys::group_members(pgid.as_raw_pid());
+                // #703 CYW A2: no run starts again before `thermal-clear`. Written first, right after the kill, so
+                // nothing that follows (a slow unit stop) can delay the hold.
+                if mark_stalled(&env2, &run_id, skel.duration_s).is_err() {
+                    skel.sources
+                        .insert("thermal-state".into(), "unwritable".into());
+                }
                 // #703 SEC MED-1: the units this run created (load outside the workload's group) are stopped too,
                 // each within a bound so a hung stop never keeps the result back.
                 for u in &units {
                     let s = run_unit_cmd(&env2.systemctl_stop, u, DEAD_MAN_UNIT_STOP);
                     skel.units_stopped.insert(u.clone(), s);
                 }
-                // #703 CYW A2: no run starts again before `thermal-clear`.
-                if mark_stalled(&env2, &run_id, skel.duration_s).is_err() {
-                    skel.sources
-                        .insert("thermal-state".into(), "unwritable".into());
+                let us = sweep_us.load(Ordering::SeqCst);
+                if let Some(rec) = skel.thermal.as_mut()
+                    && us > 0
+                {
+                    rec.max_sweep_s = Some(us as f64 / 1e6);
                 }
                 if let Ok(body) = serde_json::to_string_pretty(&skel) {
                     let _ = write_atomic(&out_dir, "result.json", &body);
                 }
                 on_stall(skel);
+                done.store(true, Ordering::SeqCst);
                 return;
             }
         });
@@ -1335,6 +1347,17 @@ fn run_with(
         let _ = rustix::process::kill_process_group(pgid, Signal::KILL);
         let t = Instant::now();
         while t.elapsed() < Duration::from_secs(2) && group_alive(pgid) {
+            std::thread::sleep(Duration::from_millis(50));
+        }
+        // #703 gates round 2 (CYW HIGH-1, SEC MED-1): returning ends the process, and with it a dead man still
+        // stopping units or writing the hold. Wait for it, bounded by its own work: its group wait, each unit's stop,
+        // and slack for the marker and result writes. In production it exits from `stall_exit` before this ends.
+        let bound = Duration::from_secs(7).saturating_add(
+            DEAD_MAN_UNIT_STOP
+                .saturating_mul(u32::try_from(def.stop_units.len()).unwrap_or(u32::MAX)),
+        );
+        let t = Instant::now();
+        while t.elapsed() < bound && !dead_man_done.load(Ordering::SeqCst) {
             std::thread::sleep(Duration::from_millis(50));
         }
         drop(reader);
@@ -3571,6 +3594,15 @@ mod tests {
                 .unwrap();
         assert_eq!(written.end, r.end, "the unwedged loop never overwrites it");
 
+        assert!(
+            written
+                .thermal
+                .as_ref()
+                .and_then(|t| t.max_sweep_s)
+                .is_some(),
+            "the dead man's result records the longest sweep: {written:?}"
+        );
+
         // M1: no `thermal_required` on a card refuses the start; the PRESERVE runs are every other test here.
         let fx = Fx::new("d40-noreq", 70_000);
         let mut d = fx.def(&["true"], 30);
@@ -3579,6 +3611,90 @@ mod tests {
         assert!(
             matches!(&r.end, EndReason::StartFailed { reason } if reason.contains("thermal_required missing")),
             "DENY: {r:?}"
+        );
+    }
+
+    /// #703 gates round 2 (CYW HIGH-1, SEC MED-1): a wedged pass that comes back (a `devlink` capture of 7 s from
+    /// about 1 s in; the dead man fires at about 6 s) while it is still stopping a slow unit (4 s) must not end the run before the dead man has written the
+    /// re-entry hold, stopped the unit and reported: in production returning from `run_with` ends the process.
+    #[test]
+    fn ct_dep_86_a_stall_that_comes_back_keeps_the_dead_mans_work() {
+        let fx = Fx::new("d40-stall-back", 70_000);
+        let mut env = fx.env();
+        let d0 = fx.dir.display();
+        env.devlink = fx.script(
+            "devlink-slow-once",
+            &format!(
+                "n=$(cat '{d0}/dl-n' 2>/dev/null || echo 0); n=$((n+1)); echo $n > '{d0}/dl-n'\n\
+                 if [ $n -eq 3 ]; then sleep 7; fi\n\
+                 echo '{{\"health\":{{\"pci/0000:03:00.0\":[{{\"reporter\":\"fw_fatal\",\"error\":0}}]}}}}'"
+            ),
+        );
+        let w = fx.script("w-sleep", "trap '' TERM; sleep 30; sleep 30");
+        env.systemctl_stop = fx.script(
+            "sysstop-slow",
+            &format!("sleep 4; echo \"$1\" >> '{d0}/units-stopped'"),
+        );
+        let mut d = fx.def(&w.iter().map(String::as_str).collect::<Vec<_>>(), 60);
+        d.stop_units = vec!["nv-stx-fx.service".into()];
+        let (tx, rx) = std::sync::mpsc::channel();
+        let tx2 = tx.clone();
+        let (env2, d2) = (env.clone(), d.clone());
+        std::thread::spawn(move || {
+            let r = run_with(
+                &d2,
+                &env2,
+                hb(),
+                Arc::new(move |r| {
+                    let _ = tx2.send(("dead-man", r));
+                }),
+            );
+            let _ = tx.send(("returned", r));
+        });
+        let (first, r1) = rx
+            .recv_timeout(Duration::from_secs(30))
+            .expect("an end within 30 s");
+        // What a returning `run_with` would leave behind if the process ended now.
+        let hold = marker(&fx).exists();
+        let stopped = fs::read_to_string(fx.dir.join("units-stopped")).unwrap_or_default();
+        assert_eq!(
+            first, "dead-man",
+            "the dead man reports before the run returns: {r1:?}"
+        );
+        assert!(
+            hold,
+            "DENY: the re-entry hold is written before the run returns"
+        );
+        assert_eq!(
+            stopped.trim(),
+            "nv-stx-fx.service",
+            "the unit is stopped before the run returns"
+        );
+        assert_eq!(
+            r1.units_stopped
+                .get("nv-stx-fx.service")
+                .map(String::as_str),
+            Some("stopped"),
+            "{r1:?}"
+        );
+        let (second, r2) = rx
+            .recv_timeout(Duration::from_secs(30))
+            .expect("the unwedged run returns");
+        assert_eq!(second, "returned");
+        for r in [&r1, &r2] {
+            assert_eq!(
+                r.end,
+                EndReason::Aborted {
+                    trigger: GUARD_STALLED.into(),
+                    source: "card-guard".into()
+                },
+                "{r:?}"
+            );
+        }
+        assert!(
+            fs::read_to_string(fx.dir.join("dl-n"))
+                .is_ok_and(|n| n.trim().parse::<u32>().is_ok_and(|n| n >= 3)),
+            "the slow capture ran"
         );
     }
 
