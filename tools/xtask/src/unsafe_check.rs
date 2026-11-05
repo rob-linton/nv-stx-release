@@ -500,7 +500,8 @@ mod tests {
             Ok(vec![
                 node(pkg, &[]),
                 node("nv-stx-kernel", &["buffers"]),
-                node("nv-stx-transport", &["mint"]),
+                node("nv-stx-kernel-buffers", &[]),
+                node("nv-stx-transport", &[]),
             ])
         };
         let mut f = Findings::default();

@@ -10,7 +10,7 @@
 //!
 //! Deferred by §3.21a and never stood in for:
 //! - `descriptor`, `verify`, `relocate`, `reclaim`, `seal_lanes`, `recover`, `inspect`, `capacity`, and their ops;
-//! - `PoolLifecycle` and `ProtectionProvider`;
+//! - the rest of `PoolLifecycle` (its `open` subset is in `pool`, since 0.13) and `ProtectionProvider`;
 //! - the receipt's encoding;
 //! - the OD-PF-05 worker pool (v1's futures run their blocking I/O on the polling thread);
 //! - the OD-PF-15 window.

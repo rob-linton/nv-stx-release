@@ -17,6 +17,7 @@ pub mod bom;
 pub mod bootstrap;
 pub mod devmode;
 pub mod effective;
+pub mod ip_accounting;
 pub mod layering;
 pub mod preset;
 pub mod readiness;

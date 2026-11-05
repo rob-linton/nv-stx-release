@@ -97,6 +97,12 @@ fn parse_t(bytes: &[u8]) -> Result<StorageConfig, StorageConfigError> {
     parse(bytes)
 }
 
+/// A valid configuration of this build (its two pools are never touched by a caller that refuses the start before
+/// step 5, as the D9 E2b MED-2 child does).
+pub(crate) fn valid_config(tag: &str) -> StorageConfig {
+    parse_t(&file(values(tag), ROLE)).expect("a valid configuration")
+}
+
 fn refused(v: Value) -> StorageConfigError {
     parse_t(&file(v, ROLE)).expect_err("refused")
 }

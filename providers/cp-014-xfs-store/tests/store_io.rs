@@ -38,7 +38,7 @@ use std::task::{Context, Poll, Waker};
 
 use common::*;
 use nv_stx_cp_014_xfs_store::lane::{SegmentOwner, allocation_dir, segment_path};
-use nv_stx_cp_014_xfs_store::store::{SegmentIdSource, XfsStore, XfsStoreConfig};
+use nv_stx_cp_014_xfs_store::store::{BaselineRepr, SegmentIdSource, XfsStore, XfsStoreConfig};
 use nv_stx_encoded_store::store::{
     EncodedStore, MAX_READ_WINDOW, MAX_VERIFIED_BLOCKS, ReadRequest, RecordWrite, Representation,
     StoreOps, StoreScope, StoredRange, WriteBatch,
@@ -50,15 +50,17 @@ use nv_stx_format::desc::{
     encode_allocation_descriptor,
 };
 use nv_stx_format::record::{
-    CHECKSUM_CRC32C_BLOCKED, COMPRESSION_NONE, DecodeOptions, ENCRYPTION_NONE, RecordKind, Tlv,
-    decode_record_prefix,
+    CHECKSUM_CRC32C_BLOCKED, COMPRESSION_NONE, DecodeOptions, ENCRYPTION_NONE, RecordKind,
+    ReprField, ReprRegistry, Tlv, decode_record_prefix,
 };
 use nv_stx_format::segment::LaneClass;
 use nv_stx_types::ArtifactDigest;
+use nv_stx_types::DomainError;
 use nv_stx_types::id::{
     AllocationId, NamespaceId, NodeId, RecordId, ScopedCapabilityId, SecurityDomainId,
     StagingLeaseId, TenantId,
 };
+use nv_stx_types::repr;
 use nv_stx_types::repr::ReprTag;
 
 const DIGEST: [u8; 32] = [0xAD; 32];
@@ -80,8 +82,8 @@ fn code(e: &NvStxError) -> ErrorCode {
 
 struct Counter(AtomicU64);
 impl SegmentIdSource for Counter {
-    fn segment_id(&self) -> [u8; 16] {
-        test_id(0x5B, self.0.fetch_add(1, Ordering::Relaxed))
+    fn segment_id(&self) -> Result<[u8; 16], NvStxError> {
+        Ok(test_id(0x5B, self.0.fetch_add(1, Ordering::Relaxed)))
     }
 }
 
@@ -118,6 +120,18 @@ fn pool_with(state: AllocationState) -> Pool {
 }
 
 fn store(pool: &Pool) -> XfsStore {
+    store_with(
+        pool,
+        Arc::new(Counter(AtomicU64::new(0))),
+        Arc::new(RawCodes),
+    )
+}
+
+fn store_with(
+    pool: &Pool,
+    ids: Arc<dyn SegmentIdSource>,
+    reg: Arc<dyn ReprRegistry + Send + Sync>,
+) -> XfsStore {
     XfsStore::new(
         pool.root.try_clone().unwrap(),
         XfsStoreConfig {
@@ -131,8 +145,8 @@ fn store(pool: &Pool) -> XfsStore {
             target_size_bytes: 1 << 30,
             first_segment_generation: 1,
         },
-        Arc::new(Counter(AtomicU64::new(0))),
-        Arc::new(RawCodes),
+        ids,
+        reg,
     )
 }
 
@@ -590,4 +604,106 @@ fn ct_pf_51_a_window_longer_than_the_bound_or_the_buffer_is_refused() {
     let mut block = vec![0u8; 4096];
     let rec = block_on(st.read_record(&sc, range_req(&r, 4096 + 100, 10), &mut block)).unwrap();
     assert_eq!(&rec.payload[100..110], &p[4196..4206]);
+}
+
+/// Fails its first `n` draws with the entropy source's own SEAM-02 error, then counts like `Counter`.
+struct FailFirst(AtomicU64, u64);
+impl SegmentIdSource for FailFirst {
+    fn segment_id(&self) -> Result<[u8; 16], NvStxError> {
+        let i = self.0.fetch_add(1, Ordering::Relaxed);
+        if i < self.1 {
+            return Err(DomainError::InvalidId.into());
+        }
+        Ok(test_id(0x5C, i))
+    }
+}
+
+/// E2b task 5: a failing segment-ID source refuses the write with its own code before any file is created and burns
+/// no segment generation; the next write takes `first_segment_generation`.
+#[test]
+fn a_failing_segment_id_source_refuses_the_write_before_any_file() {
+    let pool = pool_with(AllocationState::Active);
+    let st = store_with(
+        &pool,
+        Arc::new(FailFirst(AtomicU64::new(0), 2)),
+        Arc::new(BaselineRepr),
+    );
+    let sc = scope(&OWNER, rw());
+    let tlvs = [profile_context()];
+    let p = pattern(3, 5000);
+    // DENY, twice: the SEAM-02 code passes through unchanged, and no segment exists
+    for _ in 0..2 {
+        let e = block_on(st.write_records(
+            &sc,
+            batch(&[record(41, OWNER.security_domain_id, &p, &tlvs)]),
+        ))
+        .unwrap_err();
+        assert_eq!(e.code().name(), Some("DM_INVALID_ID"));
+        assert_eq!(segments(&pool), 0);
+    }
+    // PRESERVE: the source recovers, the write lands in generation 1 (none burned) and reads back
+    let r = block_on(st.write_records(
+        &sc,
+        batch(&[record(41, OWNER.security_domain_id, &p, &tlvs)]),
+    ))
+    .unwrap()
+    .remove(0);
+    assert_eq!(r.locator.segment_generation, 1);
+    assert_eq!(segments(&pool), 1);
+    assert_eq!(read_all(&st, &sc, &r), p);
+}
+
+/// E2b task 4: `BaselineRepr` accepts exactly the raw baseline (none/none/raw-framing, version 1), from SEAM-02's
+/// registry constants; every transform code, other version and cross-family code is refused.
+#[test]
+fn baseline_repr_accepts_exactly_the_raw_baseline() {
+    use ReprField::{Chunking, Compression, Encryption};
+    let b = BaselineRepr;
+    // PRESERVE
+    for (f, c) in [
+        (Compression, repr::COMPRESSION_NONE),
+        (Encryption, repr::ENCRYPTION_NONE),
+        (Chunking, repr::CHUNKING_RAW_FRAMING),
+    ] {
+        assert!(b.accepts(f, c, 1), "{f:?} {c:#06x}");
+        // DENY: any other version of the same code
+        for v in [0, 2, 3, u16::MAX] {
+            assert!(!b.accepts(f, c, v), "{f:?} {c:#06x} v{v}");
+        }
+    }
+    // DENY: every transform code at every lz4 version, and the baseline codes in the wrong family
+    for v in [repr::LZ4_BLOCK, repr::LZ4_FRAME, repr::LZ4_FRAME_CHECKSUMS] {
+        assert!(
+            !b.accepts(Compression, repr::COMPRESSION_LZ4, v),
+            "lz4 v{v}"
+        );
+    }
+    for c in [
+        repr::ENCRYPTION_AES_256_GCM,
+        repr::ENCRYPTION_AES_256_GCM_SEG_V1,
+    ] {
+        assert!(!b.accepts(Encryption, c, 1), "{c:#06x}");
+    }
+    assert!(!b.accepts(Chunking, repr::CHUNKING_FIXED_SIZE, 1));
+    assert!(!b.accepts(Compression, repr::ENCRYPTION_NONE, 1));
+    assert!(!b.accepts(Encryption, repr::CHUNKING_RAW_FRAMING, 1));
+    assert!(!b.accepts(Chunking, repr::COMPRESSION_NONE, 1));
+    assert!(!b.accepts(Compression, 0, 1));
+    // PRESERVE through the store: a raw record written and read back under BaselineRepr
+    let pool = pool_with(AllocationState::Active);
+    let st = store_with(
+        &pool,
+        Arc::new(Counter(AtomicU64::new(0))),
+        Arc::new(BaselineRepr),
+    );
+    let sc = scope(&OWNER, rw());
+    let tlvs = [profile_context()];
+    let p = pattern(5, 9000);
+    let r = block_on(st.write_records(
+        &sc,
+        batch(&[record(42, OWNER.security_domain_id, &p, &tlvs)]),
+    ))
+    .unwrap()
+    .remove(0);
+    assert_eq!(read_all(&st, &sc, &r), p);
 }

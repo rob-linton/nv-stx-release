@@ -6,9 +6,66 @@
 # An exempt record is reported on every run, never silently skipped; a record whose path or schema differs from
 # its entry is validated (and rejected) as usual. Unversioned append-only registry (SEAM-01 §3.18 case (c)); an entry
 # is retired by deleting it in the change that makes the record valid.
+#
+# Optional `sha256` (SEAM-01 0.74): the lower-case hex SHA-256 of the file's bytes. A pinned entry covers only those
+# bytes; when the file changes, the pin no longer matches, which is an error, and the record is validated as well. A
+# malformed pin fails the load, and so do two entries for one path and schema. Pin every entry whose bytes something else already pins (a README digest table).
 
 [[exempt]]
 path   = "evidence/runs/m0-fsp01-probe-20261101-s1/probe-record.v0.json"
 schema = "nv-stx.m0.fsp01-probe-record.v0"
 reason = "WP-M0-01 read-only fsp01 probe record v0, written before the run-record contract existed (MASTER_PLAN §9.2.6 deliverables, F76)"
 until  = "permanent: the F76 alternative (WP-M0-03 task 1). A committed record is never rewritten, and the v0 read-only probe had no guarded workload or assertions to re-emit as a v1 run; WP-M0-05 binds the BOM to its digest"
+
+# The 7 unpublished WP-M0-03 run records (SEAM-01 0.74, the XO's ruling of 5 November 2026, option (i)). Each is
+# runner output whose README pins its digest (the line named in each `until`), so it is never rewritten (F76); none
+# is evidence for any CT, and none was published.
+
+[[exempt]]
+path   = "evidence/runs/wp-m0-03-cg-qual-20261101/r1-run-record.unpublished.json.raw"
+schema = "nv-stx.evidence.run.v1"
+reason = "unpublished run record, not evidence: runner output kept for transparency; ct_ids is the plan template's placeholder CT-WS-15 and its README claims no CT; the record was never published (secrets_removed false); check-secrets clean (5 November 2026)"
+until  = "permanent while the file is kept: a claim needs a published run; the entry goes with the file. Digest pinned in the run's README.md L97"
+sha256 = "7033b8e4ad28f45bdeedc70ba45afcd18ad7e4f39072574c6376e3d82bdd3209"
+
+[[exempt]]
+path   = "evidence/runs/wp-m0-03-cg-qual-20261101/r2-run-record.unpublished.json.raw"
+schema = "nv-stx.evidence.run.v1"
+reason = "unpublished run record, not evidence: runner output kept for transparency; ct_ids is the plan template's placeholder CT-WS-15 and its README claims no CT; the record was never published (secrets_removed false); check-secrets clean (5 November 2026)"
+until  = "permanent while the file is kept: a claim needs a published run; the entry goes with the file. Digest pinned in the run's README.md L100"
+sha256 = "c9047b3a1e113daf6785c0a562f4416ec85d4e73bf26f8154086ab5d936f147d"
+
+[[exempt]]
+path   = "evidence/runs/wp-m0-03-window-2-20261101/w2b-run-record.unpublished.json.raw"
+schema = "nv-stx.evidence.run.v1"
+reason = "unpublished run record, not evidence: runner output kept for transparency; ct_ids is the plan template's placeholder CT-WS-15 and its README claims no CT; the record was never published (secrets_removed false); check-secrets clean (5 November 2026)"
+until  = "permanent while the file is kept: a claim needs a published run; the entry goes with the file. Digest pinned in the run's README.md L63"
+sha256 = "6c0af2a242841bb9b338014212e5d50d41f06da8a51c7d4366075451013459ff"
+
+[[exempt]]
+path   = "evidence/runs/wp-m0-03-window-2-20261101/w3a-run-record.unpublished.json.raw"
+schema = "nv-stx.evidence.run.v1"
+reason = "unpublished run record, not evidence: runner output kept for transparency; ct_ids is the plan template's placeholder CT-WS-15 and its README claims no CT; the record was never published (secrets_removed false); check-secrets clean (5 November 2026)"
+until  = "permanent while the file is kept: a claim needs a published run; the entry goes with the file. Digest pinned in the run's README.md L68"
+sha256 = "c522796b1d0b21571a4afbf704a6578b0e2be95e196bfcee8b0ab44e8030cf17"
+
+[[exempt]]
+path   = "evidence/runs/wp-m0-03-window-4-20261101/version-run-record.unpublished.json.raw"
+schema = "nv-stx.evidence.run.v1"
+reason = "unpublished run record, not evidence: runner output kept beside the window README, which reports the result but publishes no run record; ct_ids names CT-MD-38 and this file is not evidence for it, a claim needs a published run; the record was never published (secrets_removed false); check-secrets clean (5 November 2026)"
+until  = "permanent while the file is kept: a claim needs a published run; the entry goes with the file. Digest pinned in the run's README.md L93"
+sha256 = "782ddfe7e2013ff5012f00df2187f2fc50ef29b817388440dde46295120dba3f"
+
+[[exempt]]
+path   = "evidence/runs/wp-m0-03-window-4-20261101/fit-run-record.unpublished.json.raw"
+schema = "nv-stx.evidence.run.v1"
+reason = "unpublished run record, not evidence: runner output kept beside the window README, which reports the result but publishes no run record; ct_ids names CT-MD-39 and this file is not evidence for it, a claim needs a published run; the record was never published (secrets_removed false); check-secrets clean (5 November 2026)"
+until  = "permanent while the file is kept: a claim needs a published run; the entry goes with the file. Digest pinned in the run's README.md L98"
+sha256 = "42363c4e3f5a295d96fc60e308ebb8a68c5c5097b3dd8f17facd869b351515e7"
+
+[[exempt]]
+path   = "evidence/runs/wp-m0-03-window-5-20261101/fit-run-record.unpublished.json.raw"
+schema = "nv-stx.evidence.run.v1"
+reason = "unpublished run record, not evidence: runner output kept beside the window README, which reports the result but publishes no run record; ct_ids names CT-MD-39 and this file is not evidence for it, a claim needs a published run; the record was never published (secrets_removed false); check-secrets clean (5 November 2026)"
+until  = "permanent while the file is kept: a claim needs a published run; the entry goes with the file. Digest pinned in the run's README.md L82"
+sha256 = "e9819ef01081ef94d33f200e77a4d31f73c2a066c32b15ec0394d8c602ad58c6"

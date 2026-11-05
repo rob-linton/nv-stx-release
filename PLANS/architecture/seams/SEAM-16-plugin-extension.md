@@ -1875,7 +1875,7 @@ L320-L331; FPC §1 L21-L24)]:
 | Family ID | Architecture contract | Trait home (SEAM-01 §3.4) | Semantics owner | Hosting |
 |---|---|---|---|---|
 | `nv-stx.authn.v1` | `AuthenticationProvider` | `nv-stx-auth` | SEAM-14 | Confined provider process outside the management host (§3.2) |
-| `nv-stx.protocol.s3.v1` | `ProtocolAdapter` (CP-021) | `nv-stx-s3` | SEAM-07 | Static in nv-stx-lb |
+| `nv-stx.protocol.s3.v1` | `S3ProtocolAdapter` (family `ProtocolAdapter`) (CP-021) | `nv-stx-s3` | SEAM-07 | Static in nv-stx-lb |
 | `nv-stx.authz.v1` | `AuthorizationEvaluator` (CP-018) | `nv-stx-auth` | SEAM-14 | Static |
 | `nv-stx.metadata.v1` | `MetadataBackend`/`MetadataAuthority` (CP-019) | `nv-stx-metadata` | SEAM-03 | Static in nv-stx-storage |
 | `nv-stx.encoded-store.v1`, `nv-stx.protection.v1` | `EncodedStore`, `ProtectionProvider` (CP-014, CP-012) | `nv-stx-encoded-store` | SEAM-04 | Static (CP-014), OD-EXT-03 (CP-012) |
