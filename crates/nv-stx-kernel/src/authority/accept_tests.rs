@@ -99,7 +99,7 @@ fn decide(guards: &PolicyGuardSet) -> AuthzDecision {
 }
 
 fn accept(snap: &PolicyGuardSet, d: &AuthzDecision) -> Result<AcceptedDecision, AcceptRefusal> {
-    accept_decision(&fx::authority(), snap, &target(), &get(), d)
+    accept_decision(&fx::input(), snap, &target(), &get(), d)
 }
 
 /// An allowed decision over `snapshot(5)` whose binding `f` alters, and the result of accepting it over `snap`.
@@ -119,6 +119,15 @@ fn accept_altered(
 
 /// The oracle: SHA-256 over hand-encoded DM-CBE bytes of the expected accepted set, first 16 bytes.
 fn oracle(bucket_gen: u64) -> [u8; 16] {
+    let b = oracle_bytes(bucket_gen);
+    let d = aws_lc_rs::digest::digest(&aws_lc_rs::digest::SHA256, &b);
+    let mut out = [0u8; 16];
+    out.copy_from_slice(&d.as_ref()[..16]);
+    out
+}
+
+/// The hand-encoded DM-CBE bytes of the expected accepted set (never `PolicyGuardSet`'s encoder).
+fn oracle_bytes(bucket_gen: u64) -> Vec<u8> {
     let mut b = Vec::new();
     b.extend(5u32.to_be_bytes());
     // NsPolicy { stripe: 9 } at the policy generation
@@ -140,10 +149,7 @@ fn oracle(bucket_gen: u64) -> [u8; 16] {
     // TenantMirror
     b.extend(0x0006u16.to_be_bytes());
     b.extend(2u64.to_be_bytes());
-    let d = aws_lc_rs::digest::digest(&aws_lc_rs::digest::SHA256, &b);
-    let mut out = [0u8; 16];
-    out.copy_from_slice(&d.as_ref()[..16]);
-    out
+    b
 }
 
 fn hex(b: &[u8]) -> String {
@@ -224,7 +230,7 @@ fn ct_auz_19_deny_target_mismatch() {
     let snap = snapshot(5);
     let d = decide(&snap);
     assert_eq!(
-        accept_decision(&fx::authority(), &snap, &target_key(b"k2"), &get(), &d).err(),
+        accept_decision(&fx::input(), &snap, &target_key(b"k2"), &get(), &d).err(),
         Some(AcceptRefusal::TargetMismatch)
     );
     assert_eq!(
@@ -278,7 +284,9 @@ fn ct_auz_19_deny_guard_not_read() {
 }
 
 /// DENY 6: `Credential(c)` at another generation than the verified one, higher or lower: bound by the decision (and
-/// so read), or only read by the snapshot. An authority with no verified credential is refused too.
+/// so read), or only read by the snapshot. An authority with no verified credential (the test authority) cannot be
+/// passed at all since `accept_decision` takes the bound `S3AuthorityInput`, which always holds one: the module's
+/// compile-fail doctest proves it, with its compiling twin.
 #[test]
 fn ct_auz_19_deny_credential_generation_mismatch() {
     let credential_key = PolicyGuardKey::Credential {
@@ -309,22 +317,30 @@ fn ct_auz_19_deny_credential_generation_mismatch() {
             "read at {other}"
         );
     }
-    // the test authority, equal to the fixture's in every field the earlier checks read, has no verified credential
-    let real = fx::authority();
-    let test_authority = AuthenticatedNamespaceAuthority::for_test(
-        *real.scope(),
-        real.endpoint,
-        *real.principal(),
-        real.profile,
-        real.policy_generation(),
-        real.storage_format,
-        real.namespace_epoch,
-    );
+    // PRESERVE on the same fixture: read at the verified generation, accepted
     let snap = snapshot(5);
-    assert_eq!(
-        accept_decision(&test_authority, &snap, &target(), &get(), &decide(&snap)).err(),
-        Some(AcceptRefusal::CredentialGenerationMismatch)
-    );
+    assert!(accept(&snap, &decide(&snap)).is_ok());
+}
+
+/// B6 (SEAM-08 `Dispatch.policy_guards` carries these bytes in P5-3d-3b): `guard_bytes()` is the DM-CBE encoding the
+/// digest is of. Its bytes equal the hand-built oracle encoding; `guard_digest` over the set decoded from them equals
+/// `guard_digest()`; decoding gives back `guards()`. With BucketPolicy at another generation the bytes differ, at
+/// exactly the oracle's position.
+#[test]
+fn ct_auz_19_preserve_the_guard_bytes_are_the_encoding_the_digest_is_of() {
+    use nv_stx_types::canon::Cbe as _;
+    let snap = snapshot(5);
+    let a = accept(&snap, &decide(&snap)).unwrap();
+    assert_eq!(a.guard_bytes(), oracle_bytes(5).as_slice());
+    let decoded = PolicyGuardSet::from_cbe_slice(a.guard_bytes()).unwrap();
+    assert_eq!(&decoded, a.guards());
+    assert_eq!(guard_digest(&decoded), a.guard_digest());
+    // the digest is SHA-256 over exactly these bytes (the oracle's own hash of its bytes)
+    assert_eq!(a.guard_digest(), oracle(5));
+    let snap8 = snapshot(8);
+    let a8 = accept(&snap8, &decide(&snap8)).unwrap();
+    assert_eq!(a8.guard_bytes(), oracle_bytes(8).as_slice());
+    assert_ne!(a8.guard_bytes(), a.guard_bytes());
 }
 
 /// DENY 7: a bound set that is full (`MAX_POLICY_GUARDS` pairs, all read) leaves no room for the credential: refused,

@@ -67,8 +67,10 @@ pub(super) fn credential() -> CredentialFacts {
         generation: CredentialGeneration::new(CREDENTIAL_GEN).unwrap(),
         principal: principal_id(PRINCIPAL),
         namespace: NamespaceId::from_bytes([NS; 16]).unwrap(),
-        principal_kind: PrincipalKind::LocalUser,
-        principal_home: PrincipalHome::Tenant(TenantId::from_bytes([TENANT; 16]).unwrap()),
+        principal_kind: Some(PrincipalKind::LocalUser),
+        principal_home: Some(PrincipalHome::Tenant(
+            TenantId::from_bytes([TENANT; 16]).unwrap(),
+        )),
     }
 }
 
@@ -100,11 +102,14 @@ fn bind_with(
     S3AuthorityInput::bind(evidence, credential, policy, endpoint(NS))
 }
 
+/// The bound input of the fixture's request, through the product path.
+pub(super) fn input() -> S3AuthorityInput {
+    bind_with(evidence(), credential(), checked(NS)).unwrap()
+}
+
 /// The authority of the fixture's request, through the product path.
 pub(super) fn authority() -> AuthenticatedNamespaceAuthority {
-    AuthenticatedNamespaceAuthority::from_s3(
-        &bind_with(evidence(), credential(), checked(NS)).unwrap(),
-    )
+    AuthenticatedNamespaceAuthority::from_s3(&input()).unwrap()
 }
 
 /// PRESERVE: the bound authority's namespace, principal and credential are the evidence's, it acts under the
@@ -113,8 +118,16 @@ pub(super) fn authority() -> AuthenticatedNamespaceAuthority {
 fn preserve_principal_and_namespace_are_the_evidences() {
     let input = bind_with(evidence(), credential(), checked(NS)).unwrap();
     assert_eq!(*input.scope(), scope(NS));
-    assert_eq!(input.principal().principal, evidence().principal);
-    let a = AuthenticatedNamespaceAuthority::from_s3(&input);
+    assert_eq!(input.principal(), evidence().principal);
+    assert_eq!(
+        input.credential(),
+        CredentialRef {
+            id: evidence().credential,
+            generation: evidence().credential_generation
+        }
+    );
+    let a = AuthenticatedNamespaceAuthority::from_s3(&input).unwrap();
+    assert_eq!(a.principal().kind, PrincipalKind::LocalUser);
     let ev = evidence();
     assert_eq!(a.scope().tenant, ev.tenant);
     assert_eq!(a.scope().namespace, ev.namespace);
@@ -169,8 +182,77 @@ fn preserve_principal_and_namespace_are_the_evidences() {
     assert_eq!(c.endpoint(), Some(&binding(1)));
     // a system principal (no tenant home) binds too: INV-DM-30 constrains only tenant homes
     let mut system = credential();
-    system.principal_home = PrincipalHome::System;
+    system.principal_home = Some(PrincipalHome::System);
     assert!(bind_with(evidence(), system, checked(NS)).is_ok());
+}
+
+/// nv-stx7's condition (SEAM-14 0.26): DENY an unserved kind, an unserved home, and both: `bind` binds (with one
+/// warning) and `from_s3` refuses `PrincipalFactsMissing`, so no authority and no context exists, and no kind or home
+/// is ever defaulted. PRESERVE on the same fixture: both served, the authority carries exactly them.
+#[test]
+fn deny_from_s3_without_principal_kind_or_home() {
+    let unserved = [
+        (None, Some(PrincipalHome::System)),
+        (Some(PrincipalKind::LocalUser), None),
+        (None, None),
+    ];
+    for (kind, home) in unserved {
+        let mut c = credential();
+        c.principal_kind = kind;
+        c.principal_home = home;
+        let input =
+            bind_with(evidence(), c, checked(NS)).expect("binds: the facts are carried unserved");
+        assert_eq!(
+            AuthenticatedNamespaceAuthority::from_s3(&input).err(),
+            Some(AuthorityRefusal::PrincipalFactsMissing),
+            "{kind:?} {home:?}"
+        );
+    }
+    let a = authority();
+    assert_eq!(a.principal().kind, PrincipalKind::LocalUser);
+    assert_eq!(
+        a.principal().home,
+        PrincipalHome::Tenant(TenantId::from_bytes([TENANT; 16]).unwrap())
+    );
+}
+
+/// PRESERVE: a `System`-home principal binds and gets an authority on the endpoint of any tenant (INV-DM-30 constrains
+/// only tenant homes). Its membership is binding check 4's, outside `bind` (see the lb report: the lb cannot express
+/// an inactive membership yet). DENY on the same fixtures: a principal homed in the first tenant on the second
+/// tenant's endpoint is `NamespaceMismatch`.
+#[test]
+fn preserve_a_system_home_binds_on_any_tenants_endpoint() {
+    for t in [TENANT, TENANT + 1] {
+        let tenant = TenantId::from_bytes([t; 16]).unwrap();
+        let sc = NamespaceScope {
+            tenant,
+            namespace: NamespaceId::from_bytes([NS; 16]).unwrap(),
+        };
+        let ep = EndpointFacts {
+            scope: sc,
+            ..endpoint(NS)
+        };
+        let mut v = view(NS);
+        v.scope = sc;
+        let policy = CheckedPolicyFacts::check(v, &ep).unwrap();
+        let ev = S3EvidenceFacts {
+            tenant,
+            ..evidence()
+        };
+        let mut system = credential();
+        system.principal_home = Some(PrincipalHome::System);
+        let input = S3AuthorityInput::bind(ev, system, policy.clone(), ep).unwrap();
+        let a = AuthenticatedNamespaceAuthority::from_s3(&input).unwrap();
+        assert_eq!(a.scope().tenant, tenant);
+        assert_eq!(a.principal().home, PrincipalHome::System);
+        if t != TENANT {
+            assert_eq!(
+                S3AuthorityInput::bind(ev, credential(), policy, ep).err(),
+                Some(AuthorityRefusal::NamespaceMismatch),
+                "a first-tenant home on tenant {t}'s endpoint"
+            );
+        }
+    }
 }
 
 /// DENY: a foreign namespace from each of the three sources (the evidence, the credential answer, the policy view),
@@ -210,7 +292,9 @@ fn deny_a_foreign_namespace_from_each_source() {
     assert_eq!(bind_with(evidence(), credential(), stale).err(), mismatch);
     // a tenant principal of another tenant
     let mut c = credential();
-    c.principal_home = PrincipalHome::Tenant(TenantId::from_bytes([TENANT + 1; 16]).unwrap());
+    c.principal_home = Some(PrincipalHome::Tenant(
+        TenantId::from_bytes([TENANT + 1; 16]).unwrap(),
+    ));
     assert_eq!(bind_with(evidence(), c, checked(NS)).err(), mismatch);
 }
 
