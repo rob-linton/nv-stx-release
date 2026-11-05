@@ -30,7 +30,7 @@ use nv_stx_encoded_store::pool::{
 };
 use nv_stx_encoded_store::store::{EncodedStore, PfError};
 use nv_stx_errors::{ErrorCode, NvStxError};
-use nv_stx_kernel::ids::{Storage, mint};
+use nv_stx_kernel::ids::{self, Storage};
 use nv_stx_kernel::resources::buffers::{HostPool, PoolConfig};
 use nv_stx_object_io::pipeline::engine::EngineLimits;
 use nv_stx_object_io::pipeline::get::{GetEngine, SnapshotSource};
@@ -114,7 +114,7 @@ impl IdEntropy for Csprng<'_> {
 impl SegmentIdSource for KernelSegmentIds {
     fn segment_id(&self) -> Result<[u8; 16], PfError> {
         // SEAM-02 INV-DM-24: 16 bytes from the OS CSPRNG through the storage kernel's minter, never derived, never zero
-        let id = mint::<Storage, SegmentKind>(&mut Csprng(&self.0))?;
+        let id = ids::mint::<Storage, SegmentKind>(&mut Csprng(&self.0))?;
         Ok(*id.as_bytes())
     }
 }
