@@ -6,7 +6,7 @@
     stubworld.py guard run|thermal-clear --def FILE   the stub card-guard (staged on the card by the driver)
     stubworld.py wrapper ARGS...          the stub minio-guarded.sh (staged in its place)
     stubworld.py glue ARGS...             the stub warp_glue.py (staged in its place on fsp01)
-    stubworld.py ssm push|describe ...    the stub SsmSecrets tool
+    stubworld.py ssm push|list|delete ... the stub SsmSecrets tool
 
 The driver (`tests/benchmarks/d36-raw-s3/t1/card/minio_session.py`) runs under its local runner: every host is
 `bash -s` here with PATH=<stub>/<host>/bin first, HOME=<stub>/<host>/home and $R=<stub>/<host>/root. Every stub tool
@@ -161,6 +161,13 @@ def build(d, opts):
     exe(os.path.join(b, "mc-amd64"), f"#!/bin/sh\nexec python3 -I '{HERE}' tool fsp01 mc \"$@\"\n")
     exe(os.path.join(b, "card-guard"), f"#!/bin/sh\nexec python3 -I '{HERE}' guard \"$@\"\n")
     exe(os.path.join(b, "ssm-secrets.py"), pyexec.format(HERE, "ssm"))
+    # the parameter store holds another session's parameter under the same prefix (the teardown must leave it), and
+    # with `ssm_same_exists` one with this session's own name (the driver must refuse to touch it)
+    pstore = os.path.join(sh, "ssm", "nottracked", "nv-stx")
+    for n, opt in (("minio-bf3-session-earlier.txt", True), ("minio-bf3-session-g1-test.txt",
+                                                            o.get("ssm_same_exists", False))):
+        if opt:
+            write(os.path.join(pstore, n), "MINIO_ROOT_USER=earlier\nMINIO_ROOT_PASSWORD=EarlierNotOurs000\n", 0o600)
     pins = {"minio arm64": sha256(os.path.join(b, "minio-arm64")), "mc arm64": sha256(os.path.join(b, "mc-arm64")),
             "mc amd64": sha256(os.path.join(b, "mc-amd64")), "warp amd64": sha256(os.path.join(b, "warp-amd64"))}
     if o.get("pins_bad"):
@@ -406,7 +413,8 @@ def guard(argv):
         for _ in sys.stdin:
             last_hb[0] = time.time()
         eof[0] = True
-    threading.Thread(target=hb, daemon=True).start()
+    if not mode.startswith("stdin-closed"):  # that mode closes fd 0 below; a blocked reader would keep the pipe open
+        threading.Thread(target=hb, daemon=True).start()
     out = d["out_dir"]
     os.makedirs(out, exist_ok=True)
     trip = None
@@ -437,10 +445,16 @@ def guard(argv):
             if kind == "survivors":
                 survivors = [4242]
             break
-        if eof[0] or now - last_hb[0] > d["heartbeat_timeout_s"]:
+        if kind != "stdin-closed" and (eof[0] or now - last_hb[0] > d["heartbeat_timeout_s"]):
             group(p, signal.SIGTERM, 2)
             end = {"kind": "HeartbeatLost"}
             break
+        if kind == "stdin-closed" and not fired and now - t0 >= delay:
+            # the guard's stdin breaks while the guard runs on: the driver's next heartbeat write fails, and that
+            # must count as a lost heartbeat even though this guard ends Completed
+            fired = True
+            os.close(0)
+            continue
         if kind and not fired and now - t0 >= delay:
             fired = True
             if kind == "thermal-abort":
@@ -501,19 +515,47 @@ def result(d, end, t0, trip, survivors, bad_source=False):
 
 # ---------------------------------------------------------------------------------------------------------- ssm
 def ssm(argv):
-    """Runs on the driver's `local` host (its runner sets MINIO_G1_STUB=<stub>/local). It keeps the pushed file in
-    <stub>/shared/ssm (0600) so a test can check that the credential never reached an argv, log or record."""
+    """The stub SsmSecrets tool, on the driver's `local` host. Its parameter store is <stub>/shared/ssm/<full name>
+    (0600 files): `push` creates or updates and says which (as the real tool's "create"/"update" line), `list --mine
+    --json` prints the names under the prefix (never values), `delete NAME... --yes` removes exactly the named ones.
+    Every value pushed is also kept in <stub>/shared/ssm-pushed/ so a test can scan for it after the delete."""
     cmd = argv[0]
+    log("local", "ssm", argv)
+    prefix = argv[argv.index("--prefix") + 1] if "--prefix" in argv else "/nottracked/default"
+    store = os.path.join(shared(), "ssm", prefix.strip("/"))
     if cmd == "push":
         name, dirp = argv[1], argv[argv.index("--dir") + 1]
         if sorted(os.listdir(dirp)) != [name]:
             print("stub ssm: the push directory holds more than the named file", file=sys.stderr)
             return 1
-        store = os.path.join(shared(), "ssm")
+        existed = os.path.exists(os.path.join(store, name))
         os.makedirs(store, mode=0o700, exist_ok=True)
-        shutil.copyfile(os.path.join(dirp, name), os.path.join(store, name))
-        os.chmod(os.path.join(store, name), 0o600)
-    log("local", "ssm", argv)
+        os.makedirs(os.path.join(shared(), "ssm-pushed"), mode=0o700, exist_ok=True)
+        for dst in (os.path.join(store, name), os.path.join(shared(), "ssm-pushed", name)):
+            shutil.copyfile(os.path.join(dirp, name), dst)
+            os.chmod(dst, 0o600)
+        print(f"  {'update' if existed else 'create':<12} {name} -> v1 (read back, byte-identical)")
+        return 0
+    if cmd == "list":
+        names = sorted(os.listdir(store)) if os.path.isdir(store) else []
+        print(json.dumps([{"name": f"{prefix}/{n}", "description": "stub", "version": 1} for n in names]))
+        return 0
+    if cmd == "delete":
+        if "--yes" not in argv:
+            return 3
+        bad = 0
+        skip = {argv.index("--prefix") + 1} if "--prefix" in argv else set()
+        for i, n in enumerate(argv[1:], 1):
+            if n.startswith("--") or i in skip:
+                continue
+            p = os.path.join(store, n)
+            if os.path.exists(p):
+                os.remove(p)
+                print(f"  deleted    {prefix}/{n}")
+            else:
+                print(f"  not found  {prefix}/{n}", file=sys.stderr)
+                bad = 1
+        return bad
     return 0
 
 

@@ -4,13 +4,16 @@
 //! stub records its argv. Nothing here reaches a card, a host, SSM or a network.
 //! - **PRESERVE:** a full session gates, stages, runs every guarded run (listener, objcheck, iperf3 L and -R, the
 //!   MinIO tier, the post-tier iperf3), keeps both windows on the netdev oracle, writes the summary with the EX-D0-16
-//!   label, and tears down completely (scratch, data directory, SSM marked RETIRED, never deleted). The credential
+//!   label, and tears down completely (scratch, data directory, and under q8 the session's own SSM parameter deleted,
+//!   another session's parameter under the same prefix kept; on every stop path too). The credential
 //!   reaches no argv, transcript, ledger, raw file or summary. A pending thermal marker is cleared by
 //!   `thermal-clear` and the session runs; a pull-back is retried once and counts. `plan`, `rows` and `defs` run
 //!   nothing.
 //! - **DENY:** each gate stops before any host command (pool hold, register row, q4 ruling, pins, card-guard
 //!   record, a public SF address, iperf3's port, a missing margin or one below q5's 2 °C, a capped warp flag, `lo`,
-//!   test-only keys without `MINIO_G1_TEST=1`); a pool hold on the card stops the session at its first card step.
+//!   an SSM prefix outside /nottracked/nv-stx, test-only keys without `MINIO_G1_TEST=1`; an SSM parameter that
+//!   already has the session's name: never created over, never deleted); a pool hold on the card stops the session
+//!   at its first card step.
 //!   Each injection stops the session at its named check and the teardown still completes: card thermal abort (the
 //!   fsp01 client is killed, the marker stays), an NVMe-oF reset (card-guard's abort, or a data-device reset line
 //!   between runs) and an XFS error, during the session or earlier in the card boot (pool hold written here and on
@@ -33,6 +36,9 @@ use std::path::{Path, PathBuf};
 use std::process::{Command, Output};
 
 const SESSION: &str = "g1-test";
+/// q8: the session's own SSM parameter, under /nottracked/nv-stx (the stub store keeps it at `STORE/<name>`).
+const OWN_PARAM: &str = "minio-bf3-session-g1-test.txt";
+const STORE: &str = "stub/shared/ssm/nottracked/nv-stx";
 const LABEL: &str = "MinIO arm only; 8 cores; EX-D0-16 NOT met by this record";
 
 fn manifest() -> PathBuf {
@@ -279,17 +285,41 @@ fn preserve_a_full_session_counts_and_tears_down() {
     assert!(!b.p("mnt/minio").exists());
     assert!(b.p("mnt/.nvmeof-write-test").exists());
     assert!(!b.p("tmp/nv-stx-minio-g1-g1-test").exists());
+    // q8: list (the name is new), create, then at teardown delete exactly the session's own parameter and check it is
+    // gone; the other session's parameter under the same prefix is left alone
     let ssm: Vec<_> = b
         .calls()
         .into_iter()
         .filter(|c| c["tool"] == "ssm")
+        .map(|c| c["argv"].clone())
         .collect();
-    assert_eq!(ssm.len(), 2, "{ssm:?}");
-    assert_eq!(ssm[0]["argv"][0], "push");
-    assert_eq!(ssm[1]["argv"][0], "describe");
-    assert!(ssm[1]["argv"][2].as_str().unwrap().starts_with("RETIRED "));
+    let verbs: Vec<_> = ssm.iter().map(|a| a[0].as_str().unwrap()).collect();
+    assert_eq!(verbs, ["list", "push", "delete", "list"], "{ssm:?}");
+    assert_eq!(ssm[1][1], OWN_PARAM);
+    assert_eq!(
+        ssm[2],
+        json!([
+            "delete",
+            OWN_PARAM,
+            "--prefix",
+            "/nottracked/nv-stx",
+            "--yes"
+        ]),
+        "exactly the session's own parameter"
+    );
+    assert!(!b.p(&format!("{STORE}/{OWN_PARAM}")).exists(), "deleted");
+    assert!(
+        b.p(&format!("{STORE}/minio-bf3-session-earlier.txt"))
+            .exists(),
+        "another session's parameter is never deleted"
+    );
+    assert_eq!(
+        steps(&l, "teardown.ssm")[0]["name"],
+        format!("/nottracked/nv-stx/{OWN_PARAM}")
+    );
     // the credential reached no argv, transcript, ledger, raw file or summary
-    let cred = std::fs::read_to_string(b.p("stub/shared/ssm/minio-g1-g1-test.txt")).unwrap();
+    let cred =
+        std::fs::read_to_string(b.p(&format!("stub/shared/ssm-pushed/{OWN_PARAM}"))).unwrap();
     let pw = cred
         .lines()
         .find_map(|l| l.strip_prefix("MINIO_ROOT_PASSWORD="))
@@ -472,6 +502,11 @@ fn deny_the_gates_stop_before_any_host_command() {
             "sf_iface must be the SF netdev",
         ),
         (
+            "ssmprefix",
+            json!({"ssm_prefix": "/nottracked/claude-code-session-observer"}),
+            "ssm_prefix must be /nottracked/nv-stx",
+        ),
+        (
             "capped",
             json!({"tiers": t(&["--rps-limit", "10"])}),
             "q4: no cap",
@@ -528,8 +563,45 @@ fn stops_at(name: &str, opts: Value, want: &str) -> Bed {
         !b.p("stub/card/home/nv-stx-run-minio-g1-test").exists(),
         "{name}"
     );
+    // q8 on every exit path: the session's own parameter is gone, the other session's one is kept
+    assert!(!b.p(&format!("{STORE}/{OWN_PARAM}")).exists(), "{name}");
+    assert!(
+        b.p(&format!("{STORE}/minio-bf3-session-earlier.txt"))
+            .exists(),
+        "{name}"
+    );
     product_shapes(&b, !want.starts_with("pre."));
     b
+}
+
+/// q8: a parameter that already has this session's name belongs to someone else. The driver refuses before creating
+/// anything, and the teardown deletes nothing.
+#[test]
+fn deny_an_existing_parameter_name_is_never_created_over_or_deleted() {
+    let b = Bed::new("ssmsame", json!({"ssm_same_exists": true}));
+    let o = b.run();
+    assert_eq!(o.status.code(), Some(3), "{}", text(&o));
+    let l = b.ledger();
+    assert_eq!(b.stop().as_deref(), Some("local.ssm-exists"), "{l}");
+    assert_eq!(l["teardown"], "complete", "{l}");
+    let verbs: Vec<_> = b
+        .calls()
+        .into_iter()
+        .filter(|c| c["tool"] == "ssm")
+        .map(|c| c["argv"][0].as_str().unwrap().to_owned())
+        .collect();
+    assert_eq!(verbs, ["list"], "no push, no delete");
+    let kept = std::fs::read_to_string(b.p(&format!("{STORE}/{OWN_PARAM}"))).unwrap();
+    assert!(
+        kept.contains("MINIO_ROOT_USER=earlier"),
+        "untouched: {kept}"
+    );
+    for id in ["access", "pre", "stage"] {
+        assert!(
+            steps(&l, id).is_empty(),
+            "the session stopped before {id}: {l}"
+        );
+    }
 }
 
 /// One 10 s window, so an injection fired 1-2 s into the MinIO run (and the 4 s stale bound after it) lands inside it.
@@ -653,6 +725,13 @@ fn deny_guard_and_listener_injections_stop_at_their_check() {
             "hb",
             json!({"modes": {"health_delay_s": 3}, "config": {"heartbeat_every_s": 3}}),
             "guard.HeartbeatLost",
+        ),
+        // the guard's stdin breaks while it runs on (it ends Completed): a failed heartbeat write still stops. The
+        // MinIO tier run with one 10 s window, so heartbeats are written after the break on any machine
+        (
+            "hbwrite",
+            json!({"modes": {"guard": {"t1-minio-1": "stdin-closed:0"}}, "config": {"tiers": long_window()}}),
+            "guard.heartbeat",
         ),
         (
             "wildcard",
