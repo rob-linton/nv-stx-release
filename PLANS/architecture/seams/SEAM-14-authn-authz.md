@@ -3242,10 +3242,11 @@ router skill `nv-stx-seams` and `.claude/skills/nv-stx-seam-authn-authz/SKILL.md
      is inside `r.buckets` (§3.8 check 6); (b) cp-019's storage-side refusal of an answer for another namespace
      (`lookup_credential`'s `check_namespace` guard, today `AUZ_SERVICE_NOT_ASSIGNED`): whether it becomes the
      unknown-key answer too, so both halves of that fault render alike; not changed here without that answer;
-     (c) whether CP-019's host gate (a `LookupCredential` refusal for a ring not held, before any read) and the
-     unknown-key answer for a malformed or foreign-owned `0x08` (was `AUZ_DEPENDENCY_UNAVAILABLE`) need a SEAM-03
-     §3.16 fragment of their own; if so, it is written by or with nv-stx under the metadata-store skill. Both are
-     the principle nv-stx agreed as SEAM-03 owner, and the cp-019 lines are in this change for nv-stx's review.
+     (c) answered in this change: SEAM-03 0.31 (number registered by the XO; nv-stx5 and nv-stx approve as owners)
+     writes CP-019's host gate as `LookupCredential` step 5, a refusal for a ring not held before any read, and the
+     unknown-key answer plus alarm for a malformed or foreign-owned `0x08` (was `AUZ_DEPENDENCY_UNAVAILABLE`) into
+     SEAM-03 §3.16 and CT-MD-60. Both follow the principle nv-stx agreed as SEAM-03 owner, and the cp-019 lines are
+     in this change for nv-stx's review.
    - SEAM-18 (nv-stx3): the audit kind `auz.credential.seal_integrity_failed` (code `0x00010003`, stream
      `infrastructure`, requirement A1, `owner_seam = "SEAM-14"`) with the counter
      `nvstx_auth_credential_integrity_faults_total{reason}`, and, for the lb's check-2 fault (site 3, #701), the kind
