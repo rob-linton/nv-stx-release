@@ -660,7 +660,8 @@ fn escape_at(s: &str) -> Option<(char, usize)> {
     }
     match s.as_bytes().get(1)? {
         b'u' if s.as_bytes().get(2) == Some(&b'{') => {
-            let close = s.get(3..)?.find('}')?;
+            // at most six digits, so the search for `}` is bounded (never the rest of a 1 MiB line)
+            let close = s.get(3..s.len().min(10))?.find('}')?;
             if close > 6 {
                 return None;
             }
@@ -679,6 +680,18 @@ fn escape_at(s: &str) -> Option<(char, usize)> {
         }
         b'U' => Some((char::from_u32(hex(s, 2, 8)?)?, 10)),
         b'x' => Some((char::from_u32(hex(s, 2, 2)?)?, 4)),
+        // the short escapes of JSON, TOML and YAML that name a control character (/check-your-work advisory on
+        // 74b0eed56): `"sche\tma"` is a key with a tab inside, and `is_invisible` removes it like a literal tab
+        b't' => Some(('\t', 2)),
+        b'n' => Some(('\n', 2)),
+        b'r' => Some(('\r', 2)),
+        b'0' => Some(('\0', 2)),
+        b'b' => Some(('\u{8}', 2)),
+        b'f' => Some(('\u{c}', 2)),
+        b'a' => Some(('\u{7}', 2)),
+        b'v' => Some(('\u{b}', 2)),
+        b'e' => Some(('\u{1b}', 2)),
+        b'N' => Some(('\u{85}', 2)),
         _ => None,
     }
 }
@@ -2187,9 +2200,21 @@ sha256 = "{pin}"
             format!("schema: nv-stx{b}x2Eworkspace.build-record.v1"),
             format!("{b}u0073chema: nv-stx.evidence.run.v1"),
             format!("[{{\"schema\": \"nv-stx{b}u002eevidence.run.v1\"}}]"),
+            // /check-your-work advisory on 74b0eed56: a short escape naming a control character inside the key
+            format!("\"sche{b}tma\" = \"nv-stx.evidence.run.v1\""),
+            format!("sch{b}0ema: nv-stx.workspace.build-record.v1"),
         ] {
             assert!(is_record_line(l.as_bytes()), "DENY: {l}");
         }
+        // the same advisory: a line of unclosed `\u{` escapes is scanned in linear time (the `}` search is bounded)
+        let unclosed = format!("{b}u{{").repeat(200_000);
+        let started = std::time::Instant::now();
+        assert!(!is_record_line(unclosed.as_bytes()));
+        assert!(
+            started.elapsed() < std::time::Duration::from_secs(5),
+            "{:?}",
+            started.elapsed()
+        );
         for l in [
             format!("schema = \"nv-stx{b}u002Eother.v1\""),
             format!("path: C:{b}x{b}users{b}u12 and schema"),
