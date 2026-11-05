@@ -922,6 +922,12 @@ fn tikv_authority_on_pinned_tikv_pd() {
                 log_tail(&pd_log, 5)
             ))
         });
+    // the floor again, immediately before this copy's TiKV starts: another lane's copy may have started its own
+    // since the precondition check (the floor is per copy, checked before each TiKV)
+    let mem_before_tikv_b = std::fs::read_to_string("/proc/meminfo")
+        .map_err(|e| format!("/proc/meminfo: {e}"))
+        .and_then(|m| mem_floor(&m, MIN_MEM_AVAILABLE))
+        .unwrap_or_else(|e| no_data(e));
     kids.0
         .push(("tikv-server", spawn("tikv-server", &tikv_cfg, &tikv_log)));
     let tikv_up_s = wait_until(Duration::from_secs(120), || health::probe_with(get).is_ok())
@@ -981,6 +987,7 @@ fn tikv_authority_on_pinned_tikv_pd() {
         "artifacts": artifacts, "mirror": MIRROR,
         "binds": binds, "port_claims": port_claims,
         "pd_spawned_unix_s": pd_spawned_unix_s, "stopped_unix_s": stopped_unix_s,
+        "mem_available_before_tikv_mib": mem_before_tikv_b >> 20,
         "client": {"identity": "storage/q/cp-019 (run-scoped meta CA)", "tls": "mTLS, aws-lc-rs"},
         "probe": {"pre": "unhealthy", "post_start": post_start.err().unwrap_or_else(|| "healthy".into()),
                   "pre_stop": pre_stop.err().unwrap_or_else(|| "healthy".into())},
