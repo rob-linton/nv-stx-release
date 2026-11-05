@@ -381,14 +381,11 @@ fn refused_on_any_op(name: &[u8]) -> bool {
         || name.eq_ignore_ascii_case(b"x-amz-source-expected-bucket-owner")
 }
 
-/// The PutObject refusal of a §3.10 header the 0.3 operation model cannot carry or this version does not serve:
-/// `x-amz-acl` other than `private` (OD-S3-08), the Object Lock fields (§3.17), `x-amz-tagging` (OD-S3-25),
-/// `x-amz-website-redirect-location` and `x-amz-mfa` (`fields.rejected[]`), all `S3_HEADER_UNSUPPORTED` (`501`); and
-/// `x-amz-storage-class` other than `STANDARD`, `S3_STORAGE_CLASS_INVALID` (`400 InvalidStorageClass`).
-fn put_header_refusal(name: &[u8], value: &[u8]) -> Option<ErrorCode> {
-    if cuobject(name) {
-        return Some(codes::S3_CUOBJECT_NOT_QUALIFIED);
-    }
+/// The PutObject refusal of a §3.10 header the 0.3 operation model cannot carry or this version does not serve, all
+/// `S3_HEADER_UNSUPPORTED` (`501`): the any-operation refusals, `x-amz-acl` other than `private` (OD-S3-08), the
+/// Object Lock fields (§3.17), `x-amz-tagging` (OD-S3-25), `x-amz-website-redirect-location` and `x-amz-mfa`
+/// (`fields.rejected[]`).
+fn put_header_unsupported(name: &[u8], value: &[u8]) -> bool {
     let unmodelled: [&[u8]; 7] = [
         // §3.17 L1315: the writer-lock token reaches the kernel through a field the 0.3 model does not have yet
         b"x-nv-stx-lock-token",
@@ -399,16 +396,14 @@ fn put_header_refusal(name: &[u8], value: &[u8]) -> Option<ErrorCode> {
         b"x-amz-website-redirect-location",
         b"x-amz-mfa",
     ];
-    if refused_on_any_op(name)
+    refused_on_any_op(name)
         || unmodelled.iter().any(|u| name.eq_ignore_ascii_case(u))
         || (name.eq_ignore_ascii_case(b"x-amz-acl") && value != b"private")
-    {
-        return Some(codes::S3_HEADER_UNSUPPORTED);
-    }
-    if name.eq_ignore_ascii_case(b"x-amz-storage-class") && value != b"STANDARD" {
-        return Some(codes::S3_STORAGE_CLASS_INVALID);
-    }
-    None
+}
+
+/// `x-amz-storage-class` other than `STANDARD`: `S3_STORAGE_CLASS_INVALID` (`400 InvalidStorageClass`).
+fn storage_class_invalid(name: &[u8], value: &[u8]) -> bool {
+    name.eq_ignore_ascii_case(b"x-amz-storage-class") && value != b"STANDARD"
 }
 
 /// The cuObject control headers (§3.10, §3.20): until a release's manifest marks cuObject qualified, a request
@@ -449,16 +444,26 @@ fn put_args(req: &ParsedRequest<'_>, ev: &VerifiedRequestEvidence) -> Result<Put
     let unsupported = || fail(codes::S3_HEADER_UNSUPPORTED);
     let mut user_metadata: Vec<(String, String)> = Vec::new();
     let mut total: usize = 0;
-    for &(name, value) in req.headers() {
-        // SEAM-07 INV-S3-22: a header whose meaning cannot be stored yet is an explicit 501, never dropped (OD-MD-33)
-        if od_md_33_refused(name, value) || conditional(name) {
-            return Err(unsupported());
-        }
-        // SEAM-07 INV-S3-22: a §3.10 header this version does not serve is refused, never ignored (no false SSE,
-        // ACL, lock, tagging or storage-class claim)
-        if let Some(code) = put_header_refusal(name, value) {
-            return Err(fail(code));
-        }
+    let headers = req.headers();
+    // The refusal is chosen by precedence over all headers, never by header order (§3.23 "Other §3.10 headers"):
+    // cuObject, then a named-header 501, then the storage class, then the user-metadata checks below.
+    // SEAM-07 INV-S3-33: a cuObject-selecting PUT is refused before qualification, never relayed as an HTTPS body
+    if headers.iter().any(|&(n, _)| cuobject(n)) {
+        return Err(fail(codes::S3_CUOBJECT_NOT_QUALIFIED));
+    }
+    // SEAM-07 INV-S3-22: a header whose meaning cannot be stored yet (OD-MD-33), a conditional, or a §3.10 header
+    // this version does not serve is an explicit 501, never dropped (no false SSE, ACL, lock or tagging claim)
+    if headers
+        .iter()
+        .any(|&(n, v)| od_md_33_refused(n, v) || conditional(n) || put_header_unsupported(n, v))
+    {
+        return Err(unsupported());
+    }
+    // SEAM-07 INV-S3-22: a storage class other than STANDARD is refused precisely, never stored as STANDARD
+    if headers.iter().any(|&(n, v)| storage_class_invalid(n, v)) {
+        return Err(fail(codes::S3_STORAGE_CLASS_INVALID));
+    }
+    for &(name, value) in headers {
         if starts_with_ci(name, b"x-amz-meta-") {
             let n = name
                 .get(b"x-amz-meta-".len()..)
@@ -524,6 +529,9 @@ fn get_args(req: &ParsedRequest<'_>) -> Result<GetArgs, S3Error> {
     }) {
         return Err(unsupported());
     }
+    // SEAM-07 INV-S3-22: `x-amz-checksum-mode: ENABLED` is accepted and returns no checksum, which is true only while
+    // `od_md_33_refused` refuses every checksum on PutObject (§3.23 OD-MD-33 interim); storing checksums must change
+    // this in the same change
     let range = match single(req.headers(), b"range") {
         Ok(None) => None,
         // SEAM-07 INV-S3-22: anything but one well-formed range is refused, never served as the whole object
@@ -815,7 +823,8 @@ impl S3ProtocolAdapter for Cp021Adapter {
             .signing_key(&endpoint, req.access_key_id(), req.date(), req.region())
             .map_err(|e| S3Error::new(e.0))?;
         // SEAM-07 INV-S3-02: the body is checked under the credential verify accepted; a grant whose credential or
-        // generation changed fails closed, never passes
+        // generation changed fails closed, never passes. Expiry (`not_after_ms`) is decided once, at the head, in
+        // `verify`; this re-fetch does not re-check it (an open question to SEAM-14, INV-AUZ-29)
         if grant.credential.id != ev.credential
             || grant.credential.generation != ev.credential_generation
             || grant.namespace_id != ev.namespace

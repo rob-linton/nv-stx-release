@@ -633,8 +633,18 @@ fn ct_s3_49_an_expired_grant_is_refused_on_the_protective_side() {
         let e = a.verify(&p, &conn.ctx(), &keys, t).unwrap_err();
         assert_eq!(code(&e), "AUZ_CREDENTIAL_REVOKED", "{what}");
         let unknown = S3Error::new(raise(auz::AUZ_CREDENTIAL_UNKNOWN));
-        assert_eq!(rendered(&e), rendered(&unknown), "{what}");
         assert_eq!(rendered(&e), (403, "InvalidAccessKeyId".into()), "{what}");
+        // the whole response, byte for byte, under one target and one request ID: an expired grant is not
+        // distinguishable from an unknown key in any status, header or body byte
+        let target = ErrorTarget::for_request(&p);
+        let rid = RequestId::from_bytes(id16(7)).unwrap();
+        let whole = |err: &S3Error| {
+            let r = a.render_error(err, target, &rid);
+            let headers: Vec<(&str, String)> =
+                r.headers.iter().map(|(n, v)| (*n, v.clone())).collect();
+            (r.status, headers, body_text(&r))
+        };
+        assert_eq!(whole(&e), whole(&unknown), "{what}");
     }
     let ok = Keys::expiring_at(t0 + 1);
     assert!(a.verify(&p, &conn.ctx(), &ok, &narrow).is_ok());
@@ -1236,6 +1246,105 @@ fn ct_s3_49_storage_class_other_than_standard_is_400() {
         )
         .is_ok()
     );
+}
+
+/// SEAM-07 §3.23 "Other §3.10 headers in 0.6": a PutObject carrying several refused headers gets one code by
+/// precedence, never by header order: cuObject, then a named-header 501, then the storage class, then the
+/// user-metadata checks. DENY: each pair, in both orders, gives the expected code, so a wrongly ranked order-free
+/// implementation fails as well as a wire-order one. PRESERVE: the PUT without either header, and `STANDARD` with
+/// `private`.
+#[test]
+fn ct_s3_49_put_refusal_does_not_depend_on_header_order() {
+    // a user-metadata entry with an empty name: refused by the metadata checks alone (step 4)
+    let bad_meta = ("x-amz-meta-", "v");
+    let e = normalized("PUT", &[bad_meta]).unwrap_err();
+    assert_eq!(code(&e), "S3_HEADER_UNSUPPORTED", "the step-4 header alone");
+    for (first, second, code_name, status, s3_code) in [
+        (
+            ("If-Match", "\"e\""),
+            ("x-amz-rdma-token", "dG9rZW4="),
+            "S3_CUOBJECT_NOT_QUALIFIED",
+            501,
+            "NotImplemented",
+        ),
+        (
+            ("Cache-Control", "no-cache"),
+            ("x-amz-rdma-reply", "1"),
+            "S3_CUOBJECT_NOT_QUALIFIED",
+            501,
+            "NotImplemented",
+        ),
+        (
+            ("x-amz-storage-class", "GLACIER"),
+            ("x-amz-server-side-encryption", "AES256"),
+            "S3_HEADER_UNSUPPORTED",
+            501,
+            "NotImplemented",
+        ),
+        (
+            ("x-amz-storage-class", "GLACIER"),
+            bad_meta,
+            "S3_STORAGE_CLASS_INVALID",
+            400,
+            "InvalidStorageClass",
+        ),
+    ] {
+        for (what, headers) in [("in order", [first, second]), ("reversed", [second, first])] {
+            let e = normalized("PUT", &headers).unwrap_err();
+            assert_eq!(code(&e), code_name, "{}+{} {what}", first.0, second.0);
+            assert_eq!(
+                rendered(&e),
+                (status, s3_code.into()),
+                "{}+{} {what}",
+                first.0,
+                second.0
+            );
+        }
+    }
+    assert!(normalized("PUT", &[]).is_ok());
+    assert!(
+        normalized(
+            "PUT",
+            &[
+                ("x-amz-acl", "private"),
+                ("x-amz-storage-class", "STANDARD")
+            ]
+        )
+        .is_ok()
+    );
+}
+
+/// SEAM-07 §3.10 L1196 and the §3.23 OD-MD-33 interim. PRESERVE: `x-amz-checksum-mode: ENABLED` on GetObject is
+/// accepted and normalizes exactly like the GET without it (no checksum is returned, which is true because none is
+/// stored). DENY, the coupling that makes the no-op true: a PutObject carrying a checksum is `501`, so no object
+/// stores one.
+#[test]
+fn ct_s3_49_checksum_mode_on_get_is_a_noop_while_puts_carry_no_checksum() {
+    let plain = normalized("GET", &[]).unwrap();
+    let with = normalized("GET", &[("x-amz-checksum-mode", "ENABLED")]).unwrap();
+    assert_eq!(with.op, S3OperationId::GetObject);
+    assert_eq!(
+        (&with.op, &with.bucket, &with.key, &with.args, &with.body),
+        (
+            &plain.op,
+            &plain.bucket,
+            &plain.key,
+            &plain.args,
+            &plain.body
+        )
+    );
+    for (name, value) in [
+        ("x-amz-checksum-crc32", "AAAAAA=="),
+        ("x-amz-checksum-crc32c", "AAAAAA=="),
+        (
+            "x-amz-checksum-sha256",
+            "47DEQpj8HBSa+/TImW+5JCeuQeRkm5NMpJWZG3hSuFU=",
+        ),
+    ] {
+        let e = normalized("PUT", &[(name, value)]).unwrap_err();
+        assert_eq!(code(&e), "S3_HEADER_UNSUPPORTED", "{name}");
+        assert_eq!(rendered(&e), (501, "NotImplemented".into()), "{name}");
+    }
 }
 
 // ---------------------------------------------------------------- the body validator (D5)
