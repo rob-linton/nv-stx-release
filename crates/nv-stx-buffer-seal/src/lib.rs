@@ -8,10 +8,14 @@
 //! and never hands it out) to depend on this crate. So the seal is the checked dependency graph, not a scan of call
 //! sites: a foreign crate cannot name this crate even through a macro that writes the path for it (E0433).
 //!
-//! The limit (SEAM-09 §3.4): a holder crate can still choose to re-export [`issue`] or to expose a public wrapper over a
-//! sealed entry point, and `unsafe` code in a crate that declares nv-stx-transport can conjure a reference to this
-//! zero-sized type. Both are review checks on the two holders and on `unsafe-allowlist.toml`, not something this crate
-//! can refuse.
+//! The limit (SEAM-09 §3.4) is a set of review checks, not something this crate can refuse:
+//! - the only public items of nv-stx-kernel-buffers that reach a sealed entry point are `HostPool::grant` (reaches
+//!   `mint::mint`), `HostLease::write` and `HostLease::commit` (each reaches `set_written`) and
+//!   `HostLease::into_verified` (reaches `seal_record`);
+//! - apart from the three entry points themselves, no public item of either holder takes, returns or stores a
+//!   [`BufferSeal`], and neither holder re-exports [`issue`], [`BufferSeal`] or this crate;
+//! - `unsafe` code in a crate that declares nv-stx-transport can conjure a reference to this zero-sized type, so a new
+//!   `unsafe-allowlist.toml` module in such a crate needs SEAM-01 owner review.
 //!
 //! The type has a private field and no `Clone`, `Copy` or `Default`, so no other crate can build or duplicate one:
 //!

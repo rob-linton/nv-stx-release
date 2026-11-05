@@ -108,8 +108,9 @@ pub fn audit_graph(pkg: &str, class: &str, nodes: &[Node], layers: &Layers, f: &
                     "tikv-client",
                     "nv-stx-object-io",
                     "nv-stx-extension",
-                    // the kernel's buffer broker and its seal (CT-WS-66, SEAM-01 0.69); reached only through
-                    // kernel feature `buffers`, which no core-only build enables
+                    // the kernel's buffer broker and its seal (CT-WS-66, SEAM-01 0.69): any transport edge
+                    // reaches the seal, and the broker crate is reached only through kernel feature `buffers`,
+                    // which no core-only build enables
                     "nv-stx-kernel-buffers",
                     "nv-stx-buffer-seal",
                 ]

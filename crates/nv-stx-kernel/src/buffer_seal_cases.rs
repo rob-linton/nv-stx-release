@@ -143,6 +143,35 @@
 //! }
 //! ```
 //!
+//! **D10a** (nv-stx8's MED-2 on #664: a seal parameter turned generic, `&impl Sized`, would accept any reference and
+//! keep every holder call and transport's fn-pointer pin compiling). `mint` with `&()` as the seal. Its positive is the
+//! twin of D1.
+//! ```compile_fail,E0308
+//! use nv_stx_transport::class::{OwnerScope, Raw};
+//! use nv_stx_transport::mint::mint;
+//! use nv_stx_transport::state::Slot;
+//! fn forge(slot: &mut Slot, scope: OwnerScope) {
+//!     let _ = mint::<Raw>(&(), slot, 0, 4096, scope, 0);
+//! }
+//! ```
+//!
+//! **D10b.** `seal_record` with `&()` as the seal. Its positive is the twin of D4.
+//! ```compile_fail,E0308
+//! use nv_stx_transport::class::{Raw, TypedBuf, Unverified};
+//! use nv_stx_transport::verify::{RecordCheck, RecordFacts, seal_record};
+//! fn forge(buf: TypedBuf<Raw, Unverified>, mem: &[u8], header: &RecordFacts, check: &RecordCheck<'_>) {
+//!     let _ = seal_record(&(), buf, mem, header, check);
+//! }
+//! ```
+//!
+//! **D10c.** `set_written` with `&()` as the seal. Its positive is the twin of D5.
+//! ```compile_fail,E0308
+//! use nv_stx_transport::class::{Raw, TypedBuf, Unverified};
+//! fn forge(buf: &mut TypedBuf<Raw, Unverified>, n: u64) {
+//!     let _ = buf.set_written(&(), n);
+//! }
+//! ```
+//!
 //! **D9.** Declaring the seal crate by hand.
 //! ```compile_fail,E0463
 //! extern crate nv_stx_buffer_seal;

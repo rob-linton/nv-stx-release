@@ -473,11 +473,10 @@ pub fn check_confined(
             }
         }
         let ok = dev_ok;
-        let uses = Regex::new(&format!(
-            r"\b{}\s*::",
-            regex::escape(&krate.replace('-', "_"))
-        ))
-        .ok();
+        // A path (`<crate>::`) or an `extern crate <crate>` line, with or without `as` (CT-WS-66, nv-stx8's LOW on
+        // #664): the latter would name the crate through a `-L` link path without any manifest edge.
+        let ident = regex::escape(&krate.replace('-', "_"));
+        let uses = Regex::new(&format!(r"\b{ident}\s*::|\bextern\s+crate\s+{ident}\b")).ok();
         for s in sources {
             if !ok(s)
                 && uses
@@ -1808,6 +1807,55 @@ mod tests {
         ] {
             assert!(
                 f.has(&format!("{path} calls the `{krate}` API")),
+                "{path}: {f:?}"
+            );
+        }
+        // `extern crate` (nv-stx8's LOW on #664). DENY: an undeclared crate that names the seal crate with
+        // `extern crate`, with or without `as`, as a `-L` link path would let it. PRESERVE: the same line in a holder,
+        // and a lookalike crate name in lb.
+        let mut f = Findings::default();
+        check_confined(
+            &[],
+            &[
+                owned(
+                    Some("nv-stx-transport"),
+                    "crates/nv-stx-transport/src/lib.rs",
+                    "extern crate nv_stx_buffer_seal as s;",
+                ),
+                owned(
+                    Some("nv-stx-lb"),
+                    "services/nv-stx-lb/src/y.rs",
+                    "extern crate nv_stx_buffer_seal_x;",
+                ),
+            ],
+            confined,
+            &mut f,
+        );
+        assert!(f.ok(), "{f:?}");
+        let mut f = Findings::default();
+        check_confined(
+            &[],
+            &[
+                owned(
+                    Some("nv-stx-lb"),
+                    "services/nv-stx-lb/src/e.rs",
+                    "extern crate nv_stx_buffer_seal as s;",
+                ),
+                owned(
+                    Some("nv-stx-storage"),
+                    "services/nv-stx-storage/src/e.rs",
+                    "extern  crate\n    nv_stx_buffer_seal;",
+                ),
+            ],
+            confined,
+            &mut f,
+        );
+        for path in [
+            "services/nv-stx-lb/src/e.rs",
+            "services/nv-stx-storage/src/e.rs",
+        ] {
+            assert!(
+                f.has(&format!("{path} calls the `nv-stx-buffer-seal` API")),
                 "{path}: {f:?}"
             );
         }

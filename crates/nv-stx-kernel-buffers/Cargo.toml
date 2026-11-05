@@ -15,13 +15,16 @@ publish.workspace = true
 nv-stx-types = { workspace = true }
 nv-stx-transport = { workspace = true }
 # SEAM-09 INV-TR-45: `issue()` is passed to `mint::mint`, `verify::seal_record` and `TypedBuf::set_written`. Only this
-# crate and nv-stx-transport may declare nv-stx-buffer-seal ([first-party.confined]); this crate never re-exports it,
-# `issue` or a seal-taking wrapper other than `HostLease::into_verified`
+# crate and nv-stx-transport may declare nv-stx-buffer-seal ([first-party.confined]). The limit (SEAM-09 §3.4): the
+# only public items here that reach a sealed entry point are HostPool::grant (mint), HostLease::write and
+# HostLease::commit (set_written) and HostLease::into_verified (seal_record); no public item takes, returns or stores a
+# BufferSeal, and this crate never re-exports `issue`, `BufferSeal` or the seal crate
 nv-stx-buffer-seal = { workspace = true }
 
 # No dev-dependencies: the zero-allocation tests (MVP §18 L1229) go through the public `grant(ctx)` path and so stay in
-# nv-stx-kernel, the only crate that can mint a `RequestContext`. Tests here are unit tests only: a `tests/` file would
-# be a separate crate, which may not name this confined crate (dependency-policy.toml [first-party.confined]).
+# nv-stx-kernel, the only crate that can mint a `RequestContext`. Tests here are unit tests and one crate doctest (the
+# shadowed-`vec!` PRESERVE in lib.rs): a `tests/` file would be a separate crate, which may not name this confined crate
+# (dependency-policy.toml [first-party.confined]).
 
 [lints]
 workspace = true
