@@ -35,10 +35,11 @@ use nv_stx_encoded_store::store::{
 };
 use nv_stx_errors::{NvStxError, pf};
 use nv_stx_format::desc::{AllocationState, FlushProfile, MediaClass, Qualification};
-use nv_stx_format::record::{RecordHeaderV1, ReprRegistry, TLV_PROFILE_CONTEXT, Tlv};
+use nv_stx_format::record::{RecordHeaderV1, ReprField, ReprRegistry, TLV_PROFILE_CONTEXT, Tlv};
 use nv_stx_format::segment::{LaneClass, SegmentHeaderV1};
 use nv_stx_types::ArtifactDigest;
 use nv_stx_types::id::NodeId;
+use nv_stx_types::repr;
 
 use crate::lane::{
     Lane, LaneReceipt, ReadScratch, RecordWrite, SegmentOwner, SegmentReader,
@@ -47,7 +48,28 @@ use crate::lane::{
 
 /// Fresh segment IDs from the kernel's OS CSPRNG (INV-PF-34). Never content-derived.
 pub trait SegmentIdSource: Send + Sync {
-    fn segment_id(&self) -> [u8; 16];
+    /// One fresh, non-zero segment ID. A failing entropy source is an error (its own SEAM-02 code), never a panic
+    /// and never zeros; the store draws before it takes a segment generation, so a failure burns none.
+    fn segment_id(&self) -> Result<[u8; 16], PfError>;
+}
+
+/// The product representation registry of the raw baseline: compression `none` v1, encryption `none` v1 and
+/// chunking `raw-framing` v1, and nothing else. That is what the v1 GET serves and the bed seed writes; a transform
+/// code arrives with its provider.
+#[derive(Clone, Copy, Debug, Default)]
+pub struct BaselineRepr;
+
+impl ReprRegistry for BaselineRepr {
+    fn accepts(&self, field: ReprField, code: u16, version: u16) -> bool {
+        // SEAM-04 INV-PF-02: the codes are SEAM-02's registry constants, never a PF-local copy
+        version == 1
+            && code
+                == match field {
+                    ReprField::Compression => repr::COMPRESSION_NONE,
+                    ReprField::Encryption => repr::ENCRYPTION_NONE,
+                    ReprField::Chunking => repr::CHUNKING_RAW_FRAMING,
+                }
+    }
 }
 
 /// What one store instance writes with: the node, the pool's descriptor values (§3.5) and the provider's identity.
@@ -160,6 +182,8 @@ impl XfsStore {
         profile: &Tlv,
         reserved_to: u64,
     ) -> Result<Lane, PfError> {
+        // SEAM-04 INV-PF-34: the ID is drawn first, so a failing source returns before any I/O and burns no generation
+        let segment_id = self.ids.segment_id()?;
         let generation = self.next_generation.fetch_add(1, Ordering::Relaxed);
         // SEAM-04 INV-PF-09: a segment generation never exceeds the allocation's reserved block (§3.6)
         if generation > reserved_to {
@@ -169,7 +193,7 @@ impl XfsStore {
             optional_features: 0,
             record_alignment: self.cfg.record_alignment,
             check_block_size: self.cfg.check_block_size,
-            segment_id: self.ids.segment_id(),
+            segment_id,
             pool_id: owner.pool_id,
             allocation_id: owner.allocation_id,
             tenant_id: owner.tenant_id,

@@ -6,23 +6,16 @@
 //! (`PF_POOL_UNAVAILABLE`). This module is the pure decision; the `statfs`, mount-ID and descriptor reads are the I/O
 //! half.
 
-use nv_stx_encoded_store::pool::{Attachment, AttachmentClass, Qualification};
+use nv_stx_encoded_store::pool::{AttachmentClass, Qualification};
 use nv_stx_errors::{NvStxError, pf};
 use nv_stx_format::desc::{PoolDescriptorV1, decode_pool_descriptor};
 use nv_stx_format::record::DecodeOptions;
 
+/// The registration moved to the contract crate with `PoolLifecycle::open` (§3.21a, 0.13); re-exported unchanged.
+pub use nv_stx_encoded_store::pool::PoolRegistration;
+
 /// `statfs.f_type` of XFS: the same four bytes as the superblock magic `XFSB`.
 pub const XFS_SUPER_MAGIC: u64 = 0x5846_5342;
-
-/// What the pool was registered with (SEAM-03 routing state; §3.2 registration).
-#[derive(Clone, Copy, Debug, Eq, PartialEq)]
-pub struct PoolRegistration {
-    pub cluster_id: [u8; 16],
-    pub node_id: [u8; 16],
-    pub pool_id: [u8; 16],
-    pub fs_uuid: [u8; 16],
-    pub attachment: Attachment,
-}
 
 /// What CP-014 observed at start or remount.
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
