@@ -520,8 +520,9 @@ pub fn check_confined(
 
 /// SEAM-01 0.69 INV-WS-57 on each package's dependency list in `cargo metadata`: every first-party edge to a confined
 /// crate, by its real package name (whatever key, rename or `workspace = true` the manifest used), comes from a package
-/// the rule allows for that edge kind. The manifest check above reads keys; this reads what cargo built (nv-stx's
-/// HIGH-1 on #664: a root alias key reached the seal from a provider with every check green).
+/// the rule allows for that edge kind. The manifest check above reads keys; this reads each package's declared
+/// dependency list, optional edges included, by real name (nv-stx's HIGH-1 on #664: a root alias key reached the seal
+/// from a provider with every check green).
 /// `edges` is (from package, to package, kind).
 pub fn check_confined_edges(
     edges: &[(String, String, DepKind)],
@@ -1958,9 +1959,9 @@ mod tests {
             );
         }
         // nv-stx's mutant B (HIGH-1 on #664): a root alias key, `seal = { package = "nv-stx-buffer-seal", … }`, and a
-        // provider's `seal = { workspace = true }`. DENY: the alias in the root manifest, and the resolved edges from
-        // the provider (normal) and from nv-stx-lb (dev) to the seal crate and the broker crate. PRESERVE: the
-        // holders' resolved edges.
+        // provider's `seal = { workspace = true }`. DENY: the alias in the root manifest, and the dependency-list edges
+        // from the provider (normal) and from nv-stx-lb (dev) to the seal crate and the broker crate. PRESERVE: the
+        // holders' dependency-list edges.
         let mut f = Findings::default();
         check_confined(
             &[
