@@ -423,8 +423,9 @@ pub struct Owned {
 ///
 /// The manifest half carries the rule: a crate cannot use a library its manifest does not declare. The source half
 /// (the crate's name as a whole word outside comments and strings, since 0.69: a path, `use <crate> as c;` or
-/// `extern crate <crate>`) is defence in depth against a `-L` or `--extern` flag that makes an undeclared crate
-/// resolve. A third-party macro that writes the name is not read.
+/// `extern crate <crate>`) is defence in depth against a `-L` flag that makes an undeclared crate resolve. A
+/// `--extern` that renames the crate, a third-party macro that writes the name, and a file the walk does not read
+/// (under a skipped directory, a non-`.rs` file, `fuzz/`'s sources) are not seen: they are review-only (SEAM-01 §3.5).
 ///
 /// Since 0.29 a `{ normal, dev }` entry allows a normal or build dependency only for `normal`, and a dev-dependency
 /// for `normal` or `dev`.
@@ -517,8 +518,8 @@ pub fn check_confined(
     }
 }
 
-/// SEAM-01 0.69 INV-WS-57 on the resolved graph: every first-party edge to a confined crate, as `cargo metadata`
-/// resolves it (the package name, whatever key, rename or `workspace = true` the manifest used), comes from a package
+/// SEAM-01 0.69 INV-WS-57 on each package's dependency list in `cargo metadata`: every first-party edge to a confined
+/// crate, by its real package name (whatever key, rename or `workspace = true` the manifest used), comes from a package
 /// the rule allows for that edge kind. The manifest check above reads keys; this reads what cargo built (nv-stx's
 /// HIGH-1 on #664: a root alias key reached the seal from a provider with every check green).
 /// `edges` is (from package, to package, kind).
