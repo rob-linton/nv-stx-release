@@ -97,11 +97,13 @@ async fn read_active_bucket<P: PolicySnapshot>(
     let Some(record) = read_record::<BucketRecord, _>(snap, key).await? else {
         return Ok(None);
     };
-    // SEAM-03 INV-MD-38: the record under a bucket's key names that bucket; anything else is malformed state
+    // SEAM-03 INV-MD-05: validated before release: the record under a bucket's key names that bucket; anything else
+    // is malformed state
     if record.bucket_id.as_slice() != id.as_bytes().as_slice() {
         return Err(malformed());
     }
-    // SEAM-03 INV-MD-38: only an Active bucket is answered (a Deleting or Tombstoned one is "not a bucket here")
+    // D9 E3, item (g) (the §3.20 lifecycle): only an Active bucket is answered; a Deleting or Tombstoned one is "not a
+    // bucket here"
     if record.state != BucketState::Active as i32 {
         return Ok(None);
     }

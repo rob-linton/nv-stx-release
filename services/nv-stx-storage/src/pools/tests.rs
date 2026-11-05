@@ -748,6 +748,12 @@ async fn an_open_role_whose_host_pool_fails_is_engine_stage_no_worker() {
 /// opened store is moved once, into the GET engine, and never cloned. The harness first checks that each needle is
 /// the API its defining crate declares (an independent source), so a rename cannot make the scan vacuous. Comment
 /// lines are skipped, and the needles are split with `concat!` so this file never matches itself.
+///
+/// Each needle is the bare identifier, so every call form matches: a method call, `EncodedStore::write_records(s, ..)`,
+/// `<S as EncodedStore>::write_records(..)`, a renamed trait import (lane nv-stx's #715 MED-1 mutant B). A skipped
+/// `tests.rs` must be declared test-only by its parent (`#[cfg(test)]` on the line above `mod tests;`), and product
+/// code may pull in no source through `#[path]` or `include!`, so nothing outside the scanned files can hide a write
+/// (#715 LOW-1).
 #[test]
 fn no_write_path_reaches_an_opened_pool() {
     fn rs_files(dir: &std::path::Path, out: &mut Vec<std::path::PathBuf>) {
@@ -788,7 +794,7 @@ fn no_write_path_reaches_an_opened_pool() {
     // (needle, its defining file, the declaration that makes it the real API)
     let needles = [
         (
-            concat!(".write", "_records("),
+            concat!("write", "_records"),
             "crates/nv-stx-encoded-store/src/store.rs",
             concat!("fn write", "_records("),
         ),
@@ -815,10 +821,40 @@ fn no_write_path_reaches_an_opened_pool() {
     let mut files = Vec::new();
     rs_files(&crate_dir.join("src"), &mut files);
     let mut scanned = 0;
-    for f in files
-        .iter()
-        .filter(|f| f.file_name().is_some_and(|n| n != "tests.rs"))
-    {
+    let mut skipped = 0;
+    for f in &files {
+        if f.file_name().is_some_and(|n| n == "tests.rs") {
+            // skipped only when its parent (`<dir>.rs` beside the directory) declares it test-only
+            let parent = f
+                .parent()
+                .map(|d| d.with_extension("rs"))
+                .expect("harness: tests.rs has a directory");
+            let src = std::fs::read_to_string(&parent).unwrap_or_else(|e| {
+                panic!(
+                    "harness: {} declares {}: {e}",
+                    parent.display(),
+                    f.display()
+                )
+            });
+            let lines: Vec<&str> = src.lines().map(str::trim).collect();
+            let declared: Vec<usize> = lines
+                .iter()
+                .enumerate()
+                .filter(|(_, l)| l.ends_with(concat!("mod tests", ";")))
+                .map(|(i, _)| i)
+                .collect();
+            assert!(
+                !declared.is_empty()
+                    && declared
+                        .iter()
+                        .all(|&i| i > 0 && lines[i - 1] == "#[cfg(test)]"),
+                "{}: tests.rs is not declared test-only by {}",
+                f.display(),
+                parent.display()
+            );
+            skipped += 1;
+            continue;
+        }
         scanned += 1;
         for (n, line) in code_lines(&std::fs::read_to_string(f).unwrap()) {
             for (needle, _, _) in needles {
@@ -828,9 +864,18 @@ fn no_write_path_reaches_an_opened_pool() {
                     f.display()
                 );
             }
+            // no product source outside the scanned files: no `#[path]` module and no `include!` of code
+            for pull in [concat!("#[pa", "th"), concat!("incl", "ude!(")] {
+                assert!(
+                    !line.contains(pull),
+                    "{}:{n}: product code pulls in a source the scan does not read ({pull}): {line}",
+                    f.display()
+                );
+            }
         }
     }
     assert!(scanned >= 10, "harness: scanned {scanned} source files");
+    assert!(skipped >= 5, "harness: checked {skipped} test files");
     // the opened store: moved once, into the GET engine, and never cloned
     let pools = code_lines(&std::fs::read_to_string(crate_dir.join("src/pools.rs")).unwrap());
     let moved = pools
