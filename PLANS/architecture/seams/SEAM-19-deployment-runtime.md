@@ -1245,7 +1245,10 @@ sequenceDiagram
   A->>H: UnitControl start nv-stx-provider@cp-020
 ```
 
-(0.39) Storage start writes nothing to a pool [PROPOSED] (lane nv-stx's ruling, 5 November 2026). A pool root is
+(0.39) Storage start writes nothing to a pool [PROPOSED] (lane nv-stx's ruling, 5 November 2026). (0.46) This is
+about the pool root and its contents. From X10b storage also creates the S1 spool subtree `nv-stx-spool/storage/`
+beside the pool root, never under it (§3.9 spool rule). It does so only after SEAM-04 §3.4's pre-write checks of
+that mount, at the spool's open and never at start, so the two rules agree. A pool root is
 created only by adoption (SEAM-04 OD-PF-06; on the development bed, its init tool). "Pools verified" above is SEAM-04's
 `PoolLifecycle::open`, which runs the §3.4 checks before its first write, the pool's `LOCK`. A missing
 `<mount>/nv-stx/` therefore means the pool is not open: the role reports `NotReady { reasons: [PoolsNotOpen] }`, the
@@ -2036,7 +2039,8 @@ re-header of an existing step journal. (0.46 revision 2, nv-stx LOW-1) The steps
   format 1 drop rule's DEP code (§3.20). Otherwise the journal simply stays uncompacted. An appender that was waiting
   on the lock checks, once it holds it, that its descriptor is still the file at `updater.journal` (same `st_dev`
   and `st_ino`). If a compaction renamed over it, the appender reopens the file and locks again, so no append lands
-  in the replaced file.
+  in the replaced file. A compaction that waited on the lock makes the same check before its leftover step and
+  reopens likewise, so it never compacts a replaced file (revision 3, /check-security LOW-3).
   Before any byte is written it is `fchown`ed to root:`nvstx-agent` and `fchmod`ed to 0640, the owner and mode of
   `updater.journal` (U1), so the agent's `fstat` trust check accepts the renamed file.
 - **Seq numbering.** The compacted file is a fresh NVJ1 sequence: its `JournalHeader` frame has seq 1 and

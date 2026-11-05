@@ -466,7 +466,29 @@ fn ct_tel_60_refusals_refused_with_paired_golden() {
         assert!(decode(&p.bytes).is_ok(), "{name}: pair {pair} refused");
         n += 1;
     }
-    assert!(n >= 42, "{n} refusals");
+    // 77 refusals since X10a revision 3, among them INV-TEL-55's `refuse-rejected-*` set, pinned by name below so
+    // deleting them from both the reference and the vectors file turns this test red
+    assert!(n >= 77, "{n} refusals");
+    for name in [
+        "refuse-rejected-namespace-stream",
+        "refuse-rejected-namespace-target",
+        "refuse-rejected-target-bucket",
+        "refuse-rejected-trace-id",
+        "refuse-rejected-operation-id",
+        "refuse-rejected-idempotency",
+        "refuse-rejected-partition",
+        "refuse-rejected-stream-kind-j1",
+        "refuse-rejected-stream-kind-t1",
+        "refuse-rejected-request-id-not-first",
+        "refuse-rejected-system-service-agent",
+        "refuse-rejected-system-service-kms",
+        "refuse-rejected-system-actor-forged",
+        "refuse-rejected-unverified-system",
+        "refuse-rejected-local-peer-verified",
+        "refuse-rejected-anonymous-actor",
+    ] {
+        assert!(v.get(name).is_some_and(is_refusal), "{name}: missing from the vectors");
+    }
 }
 
 /// CT-TEL-60 `AuditRef` PRESERVE (0.15): every reference golden decodes to the reference's fields and re-encodes
