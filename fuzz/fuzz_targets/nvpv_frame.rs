@@ -231,13 +231,22 @@ fn session(input: &[u8]) {
                 match &r {
                     Ok(_) => sent.push(Sent { family }),
                     Err(
-                        e @ (ChannelError::Interrupted { .. } | ChannelError::DeadlineExceeded { .. }),
+                        e @ (ChannelError::Interrupted { .. }
+                        | ChannelError::DeadlineExceeded { .. }),
                     ) => {
                         // O2: a post-send failure carries the ids it was sent with and maps to effect unknown
                         // with their reconcile identity, never effect none
-                        assert_eq!(e.sent_ids(), Some(&ids), "O2: {e:?} does not carry the sent ids");
+                        assert_eq!(
+                            e.sent_ids(),
+                            Some(&ids),
+                            "O2: {e:?} does not carry the sent ids"
+                        );
                         let mapped = e.to_error();
-                        assert_eq!(mapped.effect().name(), "unknown", "O2: {e:?} mapped to {mapped:?}");
+                        assert_eq!(
+                            mapped.effect().name(),
+                            "unknown",
+                            "O2: {e:?} mapped to {mapped:?}"
+                        );
                         assert_eq!(
                             mapped.reconcile(),
                             Some(&ids.reconcile()),
