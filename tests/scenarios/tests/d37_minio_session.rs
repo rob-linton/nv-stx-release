@@ -923,10 +923,17 @@ fn deny_the_host_kingston_watch() {
                        "config": {"tiers": long_window()}}),
                 "guard.host-thermal-abort",
             );
+            // The injection fired: the run's guard really ended `PulledBack` (after the host stop's marker).
+            let l = b.ledger();
+            assert!(
+                steps(&l, "guard")
+                    .iter()
+                    .any(|g| g["run_id"] == "t1-minio-1" && g["decision"] == "PulledBack"),
+                "{l}"
+            );
             assert!(
                 !b.p("stub/shared/defs/t1-minio-2.json").exists(),
-                "no retry after a host stop: {}",
-                b.ledger()
+                "no retry after a host stop: {l}"
             );
         });
         // A silent watcher is caught inside the window by the stale layer, not only by the end check after

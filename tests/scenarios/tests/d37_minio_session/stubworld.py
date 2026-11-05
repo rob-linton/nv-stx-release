@@ -580,13 +580,20 @@ def guard(argv):
     samples = open(os.path.join(out, "samples.jsonl"), "w")
     survivors = []
     fired = False
-    pull_back_at = None  # `kingston-hot-pulled-back`: the card pulls back this long after the Kingston turned hot
+    # `kingston-hot-pulled-back`: the card pulls back once the driver's host stop has touched the run's stop marker
+    # (checked before the workload's own exit, which that marker also causes)
+    pull_back_on = None
     while end is None:
         time.sleep(0.2)
         now = time.time()
         samples.write(json.dumps({"t_s": round(now - t0, 2), "thermal_max_mc": 70000,
                                   "thermal_hottest": "mlx5:0000:03:00.0:asic", "thermal_headroom_mc": 19000}) + "\n")
         samples.flush()
+        if pull_back_on is not None and os.path.exists(pull_back_on):
+            group(p, signal.SIGTERM, 2)
+            end = {"kind": "PulledBack", "trigger": "nvme-t2-time", "source": "nvme-smart-log"}
+            log("card", "pulled-back-after-host-stop", [rid])
+            break
         rc = p.poll()
         if rc is not None:
             end = {"kind": "Completed", "exit_code": rc}
@@ -623,11 +630,10 @@ def guard(argv):
                 write(kh, f"{value or 78000}\n")
                 log("card", "kingston-hot", [str(value or 78000)])
             elif kind == "kingston-hot-pulled-back":
-                # heat on both sides of one run: the host watch stops it first, then the card pulls back (the host
-                # stop kills only the fsp01 clients, so the card run is still up)
+                # heat on both sides of one run: the host watch stops it first, then the card pulls back
                 write(kh, f"{value or 78000}\n")
                 log("card", "kingston-hot", [str(value or 78000)])
-                pull_back_at = now + 2.5
+                pull_back_on = os.path.join(os.path.dirname(os.path.dirname(out)), f"stop-{rid}")
             elif kind == "kingston-stale":
                 os.chmod(kh, 0)
             elif kind in ("kingston-watcher-exit", "kingston-watcher-held"):
@@ -645,10 +651,6 @@ def guard(argv):
                 if os.path.exists(s3):
                     os.remove(s3)
                     log("card", "rm-s3obj", [s3])
-        if end is None and pull_back_at is not None and now >= pull_back_at:
-            group(p, signal.SIGTERM, 2)
-            end = {"kind": "PulledBack", "trigger": "nvme-t2-time", "source": "nvme-smart-log"}
-            break
         if now - t0 > d["max_duration_s"]:
             group(p, signal.SIGTERM, 2)
             end = {"kind": "MaxDuration"}
