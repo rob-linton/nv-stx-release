@@ -562,9 +562,10 @@ The request of §13 item 5 is answered.
            audit record (SEAM-18 §3.9, `recovery-floor` row). It is not refused, and nothing is fabricated or queued.
          - It never writes a `0x0040`/`0x0042` batch or a `0x8021`.
        - **A failed audit write** (agreed with nv-stx3 as SEAM-18 owner, 5 November 2026):
-         - (a) Two failures are covered: a refusal before the first `write()` (`MGT_LOCAL_PERSIST_FAILED`), and a
-           failed `write()` or `fdatasync` (outcome unknown). In both, the route still answers its current view, and
-           the answer and its code do not change.
+         - (a) Three failures are covered: a refusal before the first `write()` (`MGT_LOCAL_PERSIST_FAILED`), the
+           store refusing the event itself (`AuditReserveFull`, `Store::append_audit_event`), and a failed `write()`
+           or `fdatasync` (outcome unknown). In each, the route still answers its current view, and the answer and
+           its code do not change.
          - (b) The store's own consequences stand. A failed `write()` or `fdatasync` turns the journal
            `ReadOnly(AfterIoError)` (SEAM-19 §3.20), with whatever readiness follows. The route never retries the
            event: after an unknown outcome it may already be durable, and a retry would duplicate the audit record.
