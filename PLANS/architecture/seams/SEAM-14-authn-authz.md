@@ -955,8 +955,10 @@ reaches them has proven the secret.
 
 One pre-signature answer is outside both conditions and is not a binding check: `derive` step 7's
 `AUZ_DEPENDENCY_UNAVAILABLE` (503, the ring member does not open) differs from the unknown-key answer during a ring
-outage. That is the outage residual OD-AUZ-29 records and the "No recency oracle" rule (below) bounds; 0.27 does not
-change it.
+outage. While the ring is unavailable (the outage OD-AUZ-29 records), a caller without the secret can therefore tell
+an `Active` key from an unknown or revoked one, whose lookup fails first at step 4 or 5. "No recency oracle" (above)
+makes a cached and an uncached `Active` key answer alike in that window; it does not hide this distinction. It is a
+named residual of the outage, not claimed closed, and 0.27 does not change it.
 
 (0.27) [PROPOSED] **Check 6, the restriction.** `restriction = None` is the only unrestricted credential. `Some(r)`
 narrows, and a request passes check 6 only if every bucket it touches is in `r.buckets` and every §3.10 action it is
