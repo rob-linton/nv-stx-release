@@ -639,15 +639,25 @@ the cap, the settled rule and the relief):
   A record's key 6 never changes after its reservation, so a decoder refuses a record without key 6, 22 or 23, a key
   6 other than key 22 + 1, a map over the cap, or an entry whose clamp is 0 or above its signed bound.
 - **Carry-forward (fail closed).** Every later rewrite of a `0x8021` copies keys 22 and 23 unchanged: the activation
-  at redeem (§3.4.4), the moves to and from `Transferring`, to `Revoked` and to `Removed`, a re-authorization
-  (§3.6.3), and any SEAM-19 compaction or fold. Dropping key 23 on the redeem rewrite would lose the latest map at
-  the next restart, and a re-delivered entry would be re-clamped at a higher floor, which fails open.
+  at redeem (§3.4.4), the moves to and from `Transferring`, to `Revoked` and to `Removed`, a renewal (§3.6.1), a
+  key rotation (§3.6.4), a re-authorization (§3.6.3), and any SEAM-19 compaction or fold. Dropping key 23 on the
+  redeem rewrite would lose the latest map at the next restart, and a re-delivered entry would be re-clamped at a
+  higher floor, which fails open. Because every frame of a binding carries keys 22 and 23, a later SEAM-19 fold that
+  keeps only each binding's newest `0x8021` frame keeps the map. Such a fold must also keep the maximum key 6, the
+  counting rule's input (nv-stx's SEAM-19 conditions (c) on #707, 6 November 2026).
 - **The authoritative map** is the key 23 value of the `0x8021` with the highest key 6. Only reservations raise the
   floor, so that record is the latest reservation. It is never "the latest record in journal order", a reading that
   would not survive compaction or a fold.
-- **Cap.** At most 64 entries, about 4 KiB per reservation record (an entry encodes in about 55 bytes; the SEAM-19
-  NVJ1 frame's `MAX_PAYLOAD` is 64 KiB, `nv-stx-journal`). At a reservation the card writes the authoritative map
-  plus the clamps applied since, less every settled entry (pruning, below). If that is still more than 64 entries,
+- **Cap.** At most 64 entries. An entry encodes in at most 54 bytes: the key `[bstr16, bstr16]` is 35, and the value
+  `[u64, u64]` is at most 19. A full map is therefore at most 3,459 bytes (64 × 54, plus a 3-byte map header).
+  - A `0x8021` frame carrying it stays within this seam's binding bound of ≤ 8 KiB with chain (§8, the core-owned mutable state row). The
+    largest frame is an active binding with its P-256 credential chain (SEAM-13 §3.6: `MK` and `MTK` are ECDSA P-256),
+    about 1.5 KiB DER for the leaf and the issuing CA, plus under 1 KiB of other fields. So 3,459 + ~2.5 KiB, about
+    6 KiB, is under 8 KiB and far under the NVJ1 frame's `MAX_PAYLOAD` of 65,536 B (`nv-stx-journal`). Sizes are
+    ASSUMED, from the encodings stated here.
+  - A credential algorithm with larger certificates (for example a post-quantum chain) re-checks this bound before
+    it is adopted (nv-stx's SEAM-19 condition (d) on #707).
+  - At a reservation the card writes the authoritative map plus the clamps applied since, less every settled entry (pruning, below). If that is still more than 64 entries,
   the create is refused alone with
   `CON_CLAMP_MAP_FULL` before any journal write and nothing is sent (§3.4.1, §6.1). This fails closed and costs
   availability only.
