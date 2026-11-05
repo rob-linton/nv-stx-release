@@ -35,8 +35,12 @@
 //! announced tier (SEAM-19 0.43).
 //! `Store::audit_status` reports the Q9 "audit share full, no exporter" status.
 //!
-//! Not yet in scope: snapshots and compaction, `audit-` segments, group commit, the readiness surface for the Q9
-//! status.
+//! Compaction (SEAM-19 0.44): `Store::compact` folds under the owners of `fold::FOLD_ELIGIBLE`, moves the covered
+//! audit frames to `audit-` byte for byte, writes a snapshot and the `log-` marker segment and unlinks the covered
+//! segments; the open classifies the directories (`layout`, rules 0-5) before it acts.
+//!
+//! Not yet in scope: group commit, the product caller of `Store::compact` (WP-D0-05 S4c-2d), the journal-share status
+//! and the readiness surface for the Q9 status, the R0/R1 trim of `audit-` files.
 //!
 //! SEAM-19 INV-DEP-09: a mutation whose state or audit record cannot be persisted is rejected, and read-only
 //! diagnosis remains. Recovery never resets state: a damaged journal becomes `ReadOnly`, never empty.

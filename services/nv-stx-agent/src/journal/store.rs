@@ -11,9 +11,10 @@
 //! the journal share (4 MiB), the audit share (6 MiB) and the reserve (1 MiB). Bytes are charged by record type: a
 //! `0x0100` `AuditRecord` frame (32-byte header plus payload) counts to the audit share wherever it sits, every other
 //! frame (`JournalHeader`s included) to the journal share; what a share cannot hold spills into the reserve, and the
-//! file sum never exceeds the three shares together. Until compaction moves audit into `audit-` segments (t3c), the
-//! `log-` segments may therefore hold up to 11 MiB. At open the audit share is recounted from the recovered frames and
-//! the journal share is the rest of the file bytes.
+//! file sum never exceeds the three shares together. Between compactions the `log-` segments may therefore hold up to
+//! 11 MiB; compaction (SEAM-19 0.44, [`Store::compact`]) moves the covered audit frames to `audit-` files at the same
+//! charge. At open the audit share is recounted from the recovered frames and the journal share is the rest of the
+//! file bytes.
 //!
 //! Batch classes ([`BatchClass`]) follow from the operation's type ([`Operation`], sealed here), never from a caller
 //! flag: an ordinary mutation ([`Mutation`], what [`Store::append_batch`] writes) uses the shares only; a `LocalOnly`
@@ -70,8 +71,15 @@
 //! a false "not applied". An `Io` from [`Store::open`] is a failed open, before any batch exists: that is
 //! `MGT_LOCAL_PERSIST_FAILED`, never unknown. [`PersistError::code`] is that mapping, by [`PersistPhase`].
 //!
-//! Not yet in scope: snapshots and compaction, `audit-` segments, group commit, the readiness surface for the Q9
-//! status (owed to SEAM-19 with SEAM-11, OD-TOP-25).
+//! Compaction (SEAM-19 0.44 §3.20 Compaction): [`Store::compaction_due`] and [`Store::compact`], snapshots, `audit-`
+//! files and the marker segment; the open classifies a directory under the open rules (`layout`) before it acts.
+//! A compaction refused with `Budget` (its transient does not fit the total) writes nothing and leaves the store
+//! writable; later batches are admitted or refused by the budgets alone.
+//!
+//! Not yet in scope: group commit; the product caller of [`Store::compact`] (WP-D0-05 S4c-2d); a bounded way out of a
+//! refused compaction (SEAM-19 0.44 open decision); the journal-share status and the readiness surface for the Q9
+//! status (owed to SEAM-19 with SEAM-11, OD-TOP-25); the R0/R1 trim of `audit-` files; streaming `audit-` reads at
+//! open.
 
 use std::fs::{self, File, OpenOptions, TryLockError};
 use std::io::{self, Write};

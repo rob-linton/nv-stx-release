@@ -1761,20 +1761,10 @@ fn ct_dep_10_audit_half_open_failures() {
     assert_eq!(s.read_only(), None);
 }
 
-/// U8 (Q9 after folding; plan §8.2, §8.10.8). The max pairing (the largest `0x8060` golden, 273-byte frame, with its
-/// generation byte-patched to rise per mutation, and the largest J1 golden, 587-byte frame), 9,647 mutations under
-/// the product shares: the audit share enters `mutation-floor` (`FullNoExporter`, `audit_used` = 5,662,789). DENY:
-/// folding does not exit Q9 (status and `audit_used` unchanged by `compact()`). PRESERVE: the rising-generation
-/// `0x8060` frames fold to the last one, and `journal_used` ≤ 333,174 + T (T ≤ 280) after the compaction. (The
-/// equal-generation branch is V5's: at the floor no further mutation is admitted.)
-///
-/// The journal compacts whenever [`Store::compaction_due`] after a commit (the Q-D4 caller model), as §8.10.6's figures
-/// assume ("covered audit copy" 715,553 B per compaction). One compaction after all 9,647 mutations would copy the whole
-/// 5,662,789-byte audit share at once, which MED-3's transient rule (W3) refuses with `Budget`.
-#[test]
-fn ct_dep_86_q9_figures_hold_after_folding() {
+/// The max pairing of U8 (plan §8.2): the largest `0x8060` golden (273-byte frame) as a template with the offset of
+/// its one generation field, and the largest J1 golden event (587-byte frame).
+fn max_pairing() -> (Vec<u8>, usize, Vec<u8>) {
     use super::tests::{j1_mutation_events, state_records};
-    use crate::bootstrap_store::BootstrapFold;
     let st = state_records()
         .into_iter()
         .rfind(|r| r.1 == 0x8060)
@@ -1792,27 +1782,48 @@ fn ct_dep_86_q9_figures_hold_after_folding() {
             .map(|(i, _)| i)
             .collect();
     assert_eq!(at.len(), 1, "harness: one generation field");
-    let with_gen = |g: u64| {
-        let mut p = st.2[..=at[0]].to_vec();
-        match g {
-            0..=23 => p.push(g as u8),
-            24..=255 => p.extend([0x18, g as u8]),
-            _ => p.extend([0x19, (g >> 8) as u8, g as u8]),
-        }
-        p.extend_from_slice(&st.2[at[0] + 2..]);
-        let rec = nv_stx_auth::node::journal::decode_account(&p, 1).unwrap();
-        assert_eq!(
-            rec.record.generation.get(),
-            g,
-            "harness: the patched generation decodes"
-        );
-        p
-    };
+    (st.2, at[0], au.1)
+}
+
+/// The `0x8060` template of [`max_pairing`] with its generation byte-patched to `g` (decoded back as a check).
+fn account_with_gen(template: &[u8], at: usize, g: u64) -> Vec<u8> {
+    let mut p = template[..=at].to_vec();
+    match g {
+        0..=23 => p.push(g as u8),
+        24..=255 => p.extend([0x18, g as u8]),
+        _ => p.extend([0x19, (g >> 8) as u8, g as u8]),
+    }
+    p.extend_from_slice(&template[at + 2..]);
+    let rec = nv_stx_auth::node::journal::decode_account(&p, 1).unwrap();
+    assert_eq!(
+        rec.record.generation.get(),
+        g,
+        "harness: the patched generation decodes"
+    );
+    p
+}
+
+/// U8 (Q9 after folding; plan §8.2, §8.10.8). The max pairing (the largest `0x8060` golden, 273-byte frame, with its
+/// generation byte-patched to rise per mutation, and the largest J1 golden, 587-byte frame), 9,647 mutations under
+/// the product shares: the audit share enters `mutation-floor` (`FullNoExporter`, `audit_used` = 5,662,789). DENY:
+/// folding does not exit Q9 (status and `audit_used` unchanged by `compact()`). PRESERVE: the rising-generation
+/// `0x8060` frames fold to the last one, and `journal_used` ≤ 333,174 + T (T ≤ 271) after the compaction. (The
+/// equal-generation branch is V5's: at the floor no further mutation is admitted.)
+///
+/// The journal compacts whenever [`Store::compaction_due`] after a commit (the Q-D4 caller model), as §8.10.6's figures
+/// assume ("covered audit copy" 715,553 B per compaction). One compaction after all 9,647 mutations would copy the whole
+/// 5,662,789-byte audit share at once, which MED-3's transient rule (W3) refuses with `Budget`
+/// (`ct_dep_10_a_refused_compaction_fails_closed_and_reopens_identically`).
+#[test]
+fn ct_dep_86_q9_figures_hold_after_folding() {
+    use crate::bootstrap_store::BootstrapFold;
+    let (tpl, at, au) = max_pairing();
+    let with_gen = |g: u64| account_with_gen(&tpl, at, g);
     let d = dirs("u8");
     let mut s = Store::open_settled(&d.j, NODE).unwrap();
     let mut compactions = 0;
     for g in 1..=9_647u64 {
-        s.append_batch(&[(0x8060, 1, with_gen(g)), (AUDIT_RECORD, 1, au.1.clone())])
+        s.append_batch(&[(0x8060, 1, with_gen(g)), (AUDIT_RECORD, 1, au.clone())])
             .unwrap();
         if g < 9_647 && s.compaction_due() {
             s.compact(&[&BootstrapFold]).unwrap().expect("compacted");
@@ -1829,7 +1840,7 @@ fn ct_dep_86_q9_figures_hold_after_folding() {
         "folding does not exit Q9"
     );
     assert_eq!(s.usage().audit_used, 5_662_789);
-    assert!(s.usage().journal_used <= 333_174 + 280, "{:?}", s.usage());
+    assert!(s.usage().journal_used <= 333_174 + 271, "{:?}", s.usage());
     let accounts: Vec<&Frame> = s
         .frames()
         .iter()
@@ -1837,6 +1848,74 @@ fn ct_dep_86_q9_figures_hold_after_folding() {
         .collect();
     assert_eq!(accounts.len(), 1, "the rising generations fold to the last");
     assert_eq!(accounts[0].payload, with_gen(9_647));
+}
+
+/// U8 (b) (nv-stx's ruling (1) (b) on t3c-2): one deferred compaction over a full audit share. U8's max pairing, 9,647
+/// mutations under the product shares with no compaction between them (a caller that deferred it): the audit share is
+/// at `mutation-floor` and a compaction is due. DENY: `compact()` is refused by the transient bound with `Budget` and
+/// writes nothing (a second attempt too: the transient only grows); the next ordinary mutation, with or without its
+/// audit record, is refused with `AuditReserveFull` (`TEL_AUDIT_RESERVE_FULL`) by the audit share's tier gate, nothing
+/// written (the store keeps no memory of the refused compaction). PRESERVE: the store stays writable and not read-only;
+/// a reopen finds every file, every frame and the usage identical and opens under rule 0; a recovery batch still
+/// commits (its tier rule).
+#[test]
+fn ct_dep_10_a_refused_compaction_fails_closed_and_reopens_identically() {
+    use crate::bootstrap_store::BootstrapFold;
+    let (tpl, at, au) = max_pairing();
+    let with_gen = |g: u64| account_with_gen(&tpl, at, g);
+    let d = dirs("u8b");
+    let mut s = Store::open_settled(&d.j, NODE).unwrap();
+    for g in 1..=9_647u64 {
+        s.append_batch(&[(0x8060, 1, with_gen(g)), (AUDIT_RECORD, 1, au.clone())])
+            .unwrap();
+    }
+    let usage = s.usage();
+    assert_eq!(usage.audit_used, 5_662_789, "harness: U8's audit share");
+    assert_eq!(s.audit_tier(), ReserveTier::MutationFloor, "harness: floor");
+    assert_eq!(s.audit_status(), AuditShareStatus::FullNoExporter);
+    assert!(s.compaction_due(), "harness: a compaction is due");
+    // harness: the copy of the covered audit share alone does not fit beside the files
+    assert!(
+        usage.journal_used + 2 * usage.audit_used > BUDGETS.total(),
+        "harness: the transient is over the total: {usage:?}"
+    );
+    let before = files(&d);
+    let frames = s.frames().to_vec();
+    assert!(matches!(
+        s.compact(&[&BootstrapFold]),
+        Err(PersistError::Budget)
+    ));
+    assert_eq!(files(&d), before, "a refused compaction writes nothing");
+    assert_eq!(
+        s.read_only(),
+        None,
+        "a refused compaction keeps the store writable"
+    );
+    assert_eq!(s.usage(), usage);
+    let e = s
+        .append_batch(&[(0x8060, 1, with_gen(9_648)), (AUDIT_RECORD, 1, au.clone())])
+        .unwrap_err();
+    assert!(matches!(e, PersistError::AuditReserveFull), "{e:?}");
+    assert_eq!(e.code(PersistPhase::Append), tel::TEL_AUDIT_RESERVE_FULL);
+    assert!(matches!(
+        s.append_batch(&[(0x8060, 1, with_gen(9_648))]),
+        Err(PersistError::AuditReserveFull)
+    ));
+    assert!(matches!(
+        s.compact(&[&BootstrapFold]),
+        Err(PersistError::Budget)
+    ));
+    assert_eq!(files(&d), before, "nothing written after the refusal");
+    drop(s);
+    let mut s = Store::open_settled(&d.j, NODE).unwrap();
+    assert_eq!(s.read_only(), None);
+    assert_eq!(s.open_rule(), Rule::Zero);
+    assert_eq!(s.frames(), frames.as_slice());
+    assert_eq!(s.usage(), usage);
+    assert_eq!(s.audit_status(), AuditShareStatus::FullNoExporter);
+    assert_eq!(files(&d), before, "the reopen is identical");
+    s.append::<RecoveryAction>(&[(0x8060, 1, with_gen(9_648)), (AUDIT_RECORD, 1, au.clone())])
+        .unwrap();
 }
 
 /// The agent's layout (SEAM-19 §3.20): [`Store::open_agent`] keeps `log-` and `snapshot-` files in
