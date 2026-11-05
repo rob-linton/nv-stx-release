@@ -278,8 +278,10 @@ mod tests {
     /// `DataReady`, `ReasonCode`, `DependencyRef` or `UnknownCode`. The attributes on each of those declarations name no
     /// serde trait, protobuf derive, DM-CBE or byte encoder; `readiness.rs` names no protobuf, DM-CBE or byte encoder at
     /// all; and no file of this crate implements a serde trait for them. The footprint states in this file are
-    /// SEAM-19 0.36's (#666) and serialise by design, so the serde needles are scoped to the guarded declarations, not
-    /// the whole file. Every needle is built with `concat!`, so this scan never finds its own source.
+    /// SEAM-19 0.36's (#666) and serialise by design, so `readiness.rs` names a serde trait on exactly three lines, all
+    /// #666's: its `use serde` line and the derive line above `FootprintState` and above `RunningState`. Any other line
+    /// naming one (a wire struct carrying `DataReady`, a `serialize_with` helper, a manual impl) fails. Every needle is
+    /// built with `concat!`, so this scan never finds its own source.
     #[test]
     fn readiness_types_have_no_encoding_yet() {
         fn rs_files(dir: &std::path::Path, out: &mut Vec<std::path::PathBuf>) {
@@ -340,6 +342,35 @@ mod tests {
                 assert!(hit.is_none(), "{decl}: {a}");
             }
         }
+        // the whole file: a serde trait is named only on #666's three lines
+        let use_line = concat!("use serde::{Deseri", "alize, Seri", "alize};");
+        let mut allowed = vec![
+            lines
+                .iter()
+                .position(|l| *l == use_line)
+                .unwrap_or_else(|| panic!("harness: no {use_line}")),
+        ];
+        for decl in ["pub enum FootprintState ", "pub enum RunningState "] {
+            let at = lines
+                .iter()
+                .position(|l| l.starts_with(decl))
+                .unwrap_or_else(|| panic!("harness: {decl} not found"));
+            let derive = (0..at)
+                .rev()
+                .take_while(|&i| !lines[i].trim().is_empty())
+                .find(|&i| lines[i].starts_with("#[derive("))
+                .unwrap_or_else(|| panic!("harness: no derive above {decl}"));
+            allowed.push(derive);
+        }
+        let mut named = 0;
+        for (i, l) in lines.iter().enumerate() {
+            if encoders[..2].iter().any(|e| l.contains(e)) {
+                assert!(allowed.contains(&i), "readiness.rs:{}: {l}", i + 1);
+                named += 1;
+            }
+        }
+        // harness: the scan saw #666's three lines, or it proves nothing
+        assert_eq!(named, 3, "harness: serde lines in readiness.rs");
         let traits = [concat!("Seri", "alize"), concat!("Deseri", "alize")];
         let types = ["DataReady", "ReasonCode", "DependencyRef", "UnknownCode"];
         for f in &files {
