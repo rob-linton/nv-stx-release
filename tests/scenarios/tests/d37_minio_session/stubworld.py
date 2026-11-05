@@ -1,0 +1,515 @@
+#!/usr/bin/env python3
+"""The stub world of `tests/scenarios/tests/d37_minio_session.rs` (lane nv-stx2, 5 November 2026). Stdlib only.
+
+    stubworld.py build DIR OPTIONS_JSON   writes a bed: config, register, pins, the stub hosts `card` and `fsp01`
+    stubworld.py tool HOST NAME ARGS...   one stub tool (the hosts' bin/ entries exec this)
+    stubworld.py guard run|thermal-clear --def FILE   the stub card-guard (staged on the card by the driver)
+    stubworld.py wrapper ARGS...          the stub minio-guarded.sh (staged in its place)
+    stubworld.py glue ARGS...             the stub warp_glue.py (staged in its place on fsp01)
+    stubworld.py ssm push|describe ...    the stub SsmSecrets tool
+
+The driver (`tests/benchmarks/d36-raw-s3/t1/card/minio_session.py`) runs under its local runner: every host is
+`bash -s` here with PATH=<stub>/<host>/bin first, HOME=<stub>/<host>/home and $R=<stub>/<host>/root. Every stub tool
+appends its host, name and argv to <stub>/shared/argv.jsonl (never its stdin or environment), so a test can assert
+that nothing ran, and that no secret reached an argv. Injections are keys of <stub>/shared/modes.json, read on each
+call. This file is test tooling: it never touches a real card, host, SSM parameter or network.
+"""
+import json
+import os
+import shutil
+import signal
+import subprocess
+import sys
+import threading
+import time
+
+HERE = os.path.abspath(__file__)
+MIB = 1 << 20
+CARD_SF, HOST_SF, PORT, IFACE = "10.99.98.2", "10.99.98.1", 9000, "enp3s0f0s0"
+MGMT = ["10.99.100.2", "10.99.1.2"]
+FPR = "SHA256:" + "A" * 43
+OVERHEAD = 1.05
+SOURCES = ["kernel-log", "nvme-smart-log", "pressure", "devlink", "units", "temperatures"]
+
+
+def shared():
+    return os.path.join(os.path.dirname(os.environ["MINIO_G1_STUB"]), "shared")
+
+
+def modes():
+    try:
+        with open(os.path.join(shared(), "modes.json")) as f:
+            return json.load(f)
+    except (OSError, ValueError):
+        return {}
+
+
+def log(host, name, argv):
+    with open(os.path.join(shared(), "argv.jsonl"), "a") as f:
+        f.write(json.dumps({"host": host, "tool": name, "argv": argv, "t": time.time()}) + "\n")
+
+
+def write(path, text, mode=None):
+    os.makedirs(os.path.dirname(path), exist_ok=True)
+    with open(path, "w") as f:
+        f.write(text)
+    if mode is not None:
+        os.chmod(path, mode)
+
+
+def exe(path, body):
+    write(path, body, 0o755)
+
+
+def sha256(path):
+    import hashlib
+    with open(path, "rb") as f:
+        return hashlib.sha256(f.read()).hexdigest()
+
+
+def netdev_add(rx=0, tx=0):
+    """The card's /proc/net/dev SF line: the stub clients add what they moved (the driver's oracle reads it)."""
+    p = os.path.join(shared(), "..", "card", "root", "proc", "net", "dev")
+    with open(p) as f:
+        lines = f.read().splitlines()
+    out = []
+    for ln in lines:
+        if ln.strip().startswith(IFACE + ":"):
+            cols = ln.split(":", 1)[1].split()
+            cols[0] = str(int(cols[0]) + int(rx))
+            cols[8] = str(int(cols[8]) + int(tx))
+            ln = f"  {IFACE}: " + " ".join(cols)
+        out.append(ln)
+    with open(p, "w") as f:
+        f.write("\n".join(out) + "\n")
+
+
+# ---------------------------------------------------------------------------------------------------------- build
+def build(d, opts):
+    o = json.loads(opts)
+    stub = os.path.join(d, "stub")
+    sh = os.path.join(stub, "shared")
+    os.makedirs(sh, exist_ok=True)
+    write(os.path.join(sh, "modes.json"), json.dumps(o.get("modes", {})))
+    write(os.path.join(sh, "argv.jsonl"), "")
+    write(os.path.join(sh, "card-listen.txt"), "")
+    for host, tools in (("card", ["nproc", "systemctl", "findmnt", "ntpq", "pgrep", "ss", "sudo", "nvme", "rdma",
+                                  "ovs-vsctl", "journalctl", "ssh-keygen", "curl", "iperf3"]),
+                        ("fsp01", ["ss", "curl", "iperf3"])):
+        for t in tools:
+            exe(os.path.join(stub, host, "bin", t), f"#!/bin/sh\nexec python3 -I '{HERE}' tool {host} {t} \"$@\"\n")
+        os.makedirs(os.path.join(stub, host, "home"), exist_ok=True)
+    mnt = os.path.join(d, "mnt")
+    os.makedirs(mnt, exist_ok=True)
+    if o.get("known_file", True):
+        write(os.path.join(mnt, ".nvmeof-write-test"), "known\n")
+    cr = os.path.join(stub, "card", "root")
+    write(os.path.join(cr, "proc", "cmdline"), "BOOT_IMAGE=/vmlinuz root=/dev/nvme0n1p2 nr_cpus=8 quiet\n")
+    write(os.path.join(cr, "etc", "default", "grub"), 'GRUB_CMDLINE_LINUX="nr_cpus=8"\n')
+    write(os.path.join(cr, "boot", "grub", "grub.cfg"), "linux /vmlinuz nr_cpus=8\n")
+    for k in ("possible", "present", "online"):
+        write(os.path.join(cr, "sys", "devices", "system", "cpu", k), "0-7\n")
+    write(os.path.join(cr, "etc", "default", "bf3-cpu-limit"), "BF3_ONLINE_CPUS=8\n")
+    write(os.path.join(cr, "proc", "sys", "kernel", "random", "boot_id"), "3f1e0c56-0000-4000-8000-000000000001\n")
+    write(os.path.join(cr, "proc", "net", "dev"), "Inter-|   Receive |  Transmit\n face |bytes packets\n"
+          f"  {IFACE}: 1000 10 0 0 0 0 0 0 2000 20 0 0 0 0 0 0\n")
+    write(os.path.join(cr, "etc", "ssh", "ssh_host_ed25519_key.pub"), f"256 {FPR} root@card (ED25519)\n")
+    if o.get("marker_pending"):
+        write(os.path.join(stub, "card", "home", ".local", "state", "nv-stx-card-guard", "thermal-abort.json"), "{}")
+    write(os.path.join(sh, "klog.txt"), "1730800000.000000 card kernel: XFS (nvme1n1): metadata I/O error in "
+          "\"xfs_buf_ioend\" at daddr 0x10\n" if o.get("klog_xfs") else "1730800000.000000 card kernel: ok\n")
+    tools = os.path.join(stub, "card", "tools")
+    exe(os.path.join(tools, "snapshot.sh"), "#!/bin/sh\necho '{\"verdict\": \"clean\"}'\n")
+    exe(os.path.join(tools, "t2-precheck.sh"), "#!/bin/sh\necho '{\"idle_rate\": 0.0}'\n")
+    stage = os.path.join(stub, "card", "stage")
+    exe(os.path.join(stage, "minio-guarded.sh"), f"#!/bin/sh\nexec python3 -I '{HERE}' wrapper \"$@\"\n")
+    exe(os.path.join(stage, "objcheck.py"), "import json, sys\nprint(json.dumps({'ok': True, 'op': sys.argv[1]}))\n")
+    parity = o.get("config", {}).get("parity", 2)
+    exe(os.path.join(stage, "minio-baseline.sh"), f"#!/bin/sh\necho '{{\"standardSCParity\":{parity}}}'\n")
+    fr = os.path.join(stub, "fsp01", "root")
+    write(os.path.join(fr, "proc", "sys", "net", "ipv4", "ip_forward"), "0\n")
+    kh = os.path.join(fr, "sys", "class", "nvme", "nvme0")
+    write(os.path.join(kh, "model"), "KINGSTON SNV3S1000G                     \n")
+    hot = 78_000 if o.get("kingston_start_hot") else 40_000
+    for f, v in (("temp1_input", hot), ("temp1_crit", 79_850), ("temp1_max", 74_850), ("temp1_alarm", 0)):
+        write(os.path.join(kh, "hwmon0", f), f"{v}\n")
+    write(os.path.join(fr, "sys", "class", "nvme", "nvme1", "model"), "CT2000E100SSD8\n")
+    pyexec = "import subprocess, sys\nsys.exit(subprocess.call([sys.executable, '-I', '{}', '{}', *sys.argv[1:]]))\n"
+    exe(os.path.join(stub, "fsp01", "stage", "warp_glue.py"), pyexec.format(HERE, "glue"))
+    # the local side: pinned dummies, the stub card-guard and its build record, the stub SSM tool
+    b = os.path.join(d, "bin")
+    for n in ("minio-arm64", "mc-arm64", "warp-amd64"):
+        exe(os.path.join(b, n), f"#!/bin/sh\necho {n}\n")
+    exe(os.path.join(b, "mc-amd64"), f"#!/bin/sh\nexec python3 -I '{HERE}' tool fsp01 mc \"$@\"\n")
+    exe(os.path.join(b, "card-guard"), f"#!/bin/sh\nexec python3 -I '{HERE}' guard \"$@\"\n")
+    exe(os.path.join(b, "ssm-secrets.py"), pyexec.format(HERE, "ssm"))
+    pins = {"minio arm64": sha256(os.path.join(b, "minio-arm64")), "mc arm64": sha256(os.path.join(b, "mc-arm64")),
+            "mc amd64": sha256(os.path.join(b, "mc-amd64")), "warp amd64": sha256(os.path.join(b, "warp-amd64"))}
+    if o.get("pins_bad"):
+        pins["warp amd64"] = "0" * 64
+    write(os.path.join(d, "pins.json"), json.dumps(pins))
+    rec = {"profile": "release", "artifact_kind": "example", "package": "nv-stx-testkit",
+           "target": "aarch64-unknown-linux-gnu",
+           "binary": {"sha256": "0" * 64 if o.get("record_bad") else sha256(os.path.join(b, "card-guard"))}}
+    write(os.path.join(d, "card-guard.record.json"), json.dumps(rec))
+    q4 = "Operator answers, terminal /blockers, 2026-11-05 18:33"
+    reg = {"with-row": f"| 2026-11-05 | nv-stx2 | R07-S1 (R07, q1) | session g1-test; {q4} | teardown | - |\n",
+           "no-row": "| 2026-11-05 | nv-stx2 | R07-S2 (R07, q1) | another session | teardown | - |\n",
+           "no-q4": "| 2026-11-05 | nv-stx2 | R07-S1 (R07, q1) | session g1-test; no ruling | teardown | - |\n"}
+    write(os.path.join(d, "register.md"), "# register\n\n" + reg[o.get("register", "with-row")])
+    c = {"schema": "nv-stx.d37.minio-g1-session.v1", "session_id": "g1-test", "register_row": "R07-S1",
+         "register": os.path.join(d, "register.md"), "operator_ruling_ref": q4, "outbox": os.path.join(d, "outbox"),
+         "ssh_config": os.path.join(d, "ssh_config"), "card_host_keys": [FPR], "sf_card_ip": CARD_SF,
+         "sf_host_ip": HOST_SF, "sf_iface": IFACE, "mgmt_card_ips": MGMT, "port": PORT, "mount": mnt,
+         "data_device": "nvme1n1", "card_user": "ubuntu", "card_group": "ubuntu",
+         "minio_arm64": os.path.join(b, "minio-arm64"), "mc_arm64": os.path.join(b, "mc-arm64"),
+         "mc_amd64": os.path.join(b, "mc-amd64"), "warp_amd64": os.path.join(b, "warp-amd64"),
+         "card_guard": os.path.join(b, "card-guard"), "card_guard_record": os.path.join(d, "card-guard.record.json"),
+         "ssm_prefix": "/nottracked/nv-stx", "thermal_margin_c": 2, "host_watch_model": "KINGSTON SNV3S1000G",
+         "profile": "rehearsal", "parity": parity,
+         "tiers": [{"name": "t1", "op": "put", "sizes": [1048576], "concurrency": [4], "window_s": 1, "windows": 2,
+                    "warmup_s": 0}],
+         "iperf_streams": 4, "iperf_seconds": 1, "grace_s": 6, "wrapper_grace_s": 2, "clear_wait_s": 0,
+         "heartbeat_every_s": 0.5, "heartbeat_timeout_s": 2, "live_every_s": 1,
+         "local_tmp": os.path.join(d, "tmp"), "pool_hold": os.path.join(d, "pool-hold.json"),
+         "ssm_tool": os.path.join(b, "ssm-secrets.py"), "pins_file": os.path.join(d, "pins.json")}
+    os.makedirs(c["local_tmp"], exist_ok=True)
+    for k, v in o.get("config", {}).items():
+        if v is None:
+            c.pop(k, None)
+        else:
+            c[k] = v
+    if o.get("pool_hold"):
+        write(c["pool_hold"], json.dumps({"why": "an earlier session"}))
+    write(os.path.join(d, "config.json"), json.dumps(c, indent=1))
+
+
+# ---------------------------------------------------------------------------------------------------------- tools
+def tool(host, name, argv):
+    log(host, name, argv)
+    m = modes()
+    if name == "nproc":
+        print(8)
+    elif name == "systemctl":
+        print("enabled" if argv[0] == "is-enabled" else "active")
+    elif name == "findmnt":
+        print("/dev/nvme1n1 xfs" if "SOURCE,FSTYPE" in argv else "/dev/nvme1n1")
+    elif name == "ntpq":
+        print("leap=00, stratum=3, peer=4242, refid=x" if "rv" in argv else f"*{HOST_SF} .GPS. 1 u 1 64 377 0.1")
+    elif name == "pgrep":
+        pass
+    elif name == "ss":
+        if "state" in argv and "established" in argv:
+            return 0
+        port = next((a.split(":")[-1] for a in argv if a.startswith("sport")), None)
+        rows = []
+        if host == "card":
+            with open(os.path.join(shared(), "card-listen.txt")) as f:
+                rows = [ln for ln in f.read().splitlines() if ln.strip()]
+        for ln in rows:
+            pid = ln.split("pid=", 1)[1].split(",", 1)[0] if "pid=" in ln else ""
+            if pid and not os.path.exists(f"/proc/{pid}"):
+                continue  # a killed listener's socket is gone, as on the card
+            if port is None or f":{port} " in ln:
+                print(ln)
+    elif name == "sudo":
+        a = argv[1:] if argv[:1] == ["-n"] else argv
+        if a[:1] == ["install"]:
+            keep, i = [], 1
+            while i < len(a):
+                if a[i] in ("-o", "-g"):
+                    i += 2
+                    continue
+                keep.append(a[i])
+                i += 1
+            return subprocess.call(["/usr/bin/install", *keep])
+        if a[:1] == ["rmdir"]:
+            return subprocess.call(["rmdir", *a[1:]])
+        if a[:1] and a[0] in ("nvme", "rdma", "ovs-vsctl", "journalctl"):
+            return tool(host, a[0], a[1:])
+        return 1
+    elif name == "nvme":
+        print(json.dumps({"critical_warning": int(m.get("critical_warning", 0))}))
+    elif name == "rdma":
+        print("0: mlx5_0: pd 4 cq 8 qp 2 cm_id 0 mr 0 ctx 0 srq 2")
+    elif name == "ovs-vsctl":
+        print("Bridge ovsbr1\n    Port p0")
+    elif name == "journalctl":
+        with open(os.path.join(shared(), "klog.txt")) as f:
+            sys.stdout.write(f.read())
+    elif name == "ssh-keygen":
+        with open(argv[-1]) as f:
+            sys.stdout.write(f.read())
+    elif name == "curl":
+        return curl(host, argv, m)
+    elif name == "iperf3":
+        return iperf3(host, argv)
+    elif name == "mc":
+        return 0
+    return 0
+
+
+def curl(host, argv, m):
+    url = next(a for a in argv if a.startswith("https://"))
+    ip = url.split("//", 1)[1].split(":", 1)[0]
+    port = url.split("//", 1)[1].split(":", 1)[1].split("/", 1)[0]
+    if "/minio/health/" in url:
+        first = os.path.join(shared(), "health-first")
+        if not os.path.exists(first):
+            write(first, str(time.time()))
+        with open(first) as f:
+            t0 = float(f.read())
+        if time.time() - t0 < float(m.get("health_delay_s", 0)):
+            print("000", end="")
+            return 7
+        print("200", end="")
+        return 0
+    if "-k" in argv:  # the driver's TCP probe (verbose): refused unless the injection opens this address
+        if ip in m.get("open", []):
+            return 0
+        print(f"* connect to {ip} port {port} from 10.99.98.1 port 51000 failed: Connection refused", file=sys.stderr)
+        print(f"curl: (7) Failed to connect to {ip} port {port} after 0 ms: Could not connect to server",
+              file=sys.stderr)
+        return 7
+    print(m.get("anon_code", "403"), end="")
+    return 0
+
+
+def iperf3(host, argv):
+    done = os.path.join(shared(), "iperf-client-done")
+    if host == "card":  # the one-shot server: ends after one client
+        t0 = time.time()
+        while not os.path.exists(done) and time.time() - t0 < 60:
+            time.sleep(0.1)
+        if os.path.exists(done):
+            os.remove(done)
+        print(json.dumps({"end": {"sum_received": {"bytes": 1}}}))
+        return 0
+    secs = int(argv[argv.index("-t") + 1])
+    rev = "-R" in argv
+    gbps = 2.0 if not rev else 2.2
+    payload = int(gbps * 1e9 * secs)
+    time.sleep(min(secs, 1))
+    netdev_add(tx=payload * OVERHEAD) if rev else netdev_add(rx=payload * OVERHEAD)
+    write(done, "1")
+    print(json.dumps({"end": {"sum_received": {"bytes": payload, "bits_per_second": gbps * 8e9}}}))
+    return 0
+
+
+# ---------------------------------------------------------------------------------------------------------- glue
+def glue(argv):
+    log("fsp01", "warp_glue", argv)
+    m = modes()
+    rest = argv[argv.index("--") + 1:]
+    op = rest[0]
+    size = int(rest[rest.index("--obj.size") + 1])
+    conc = int(rest[rest.index("--concurrent") + 1])
+    secs = float(rest[rest.index("--duration") + 1].rstrip("s"))
+    killed = os.path.join(shared(), "client-killed")
+
+    def on_term(signum, frame):
+        write(killed, f"{signum}\n")
+        sys.exit(143)
+    signal.signal(signal.SIGTERM, on_term)
+    time.sleep(secs)
+    rate = 0.5e9  # bytes/s
+    moved = rate * secs * (float(m.get("oracle_scale", 1.0)))
+    netdev_add(rx=moved * OVERHEAD) if op == "put" else netdev_add(tx=moved * OVERHEAD)
+    print(f"Report: {op.upper()}. Concurrency: {conc}. Ran: {secs}s\n * Average: {rate / MIB:.2f} MiB/s, "
+          f"{rate / size:.2f} obj/s\nThroughput, split into 1 x 1s:\n")
+    return 0
+
+
+# ---------------------------------------------------------------------------------------------------------- wrapper
+def wrapper(argv):
+    log("card", "minio-guarded", argv)
+    a = dict(zip(argv[::2], argv[1::2]))
+    rid, run, listen = a["--run-id"], a["--run-dir"], a["--listen"]
+    m = modes()
+    child = subprocess.Popen([sys.executable, "-I", "-c", "import time; time.sleep(3600)", "server", run])
+    write(os.path.join(run, "minio.pid"), f"{child.pid}\n")
+    bind = f"0.0.0.0:{listen.rsplit(':', 1)[1]}" if m.get("wildcard") else listen
+    row = f"LISTEN 0 4096 {bind} 0.0.0.0:* users:((\"minio\",pid={child.pid},fd=7))"
+    lp = os.path.join(shared(), "card-listen.txt")
+    with open(lp, "a") as f:
+        f.write(row + "\n")
+
+    def clean():
+        child.terminate()
+        child.wait()
+        with open(lp) as f:
+            rows = [ln for ln in f.read().splitlines() if ln.strip() and ln != row]
+        with open(lp, "w") as f:
+            f.write("".join(r + "\n" for r in rows))
+
+    def on_term(signum, frame):
+        clean()
+        sys.exit(143)
+    signal.signal(signal.SIGTERM, on_term)
+    signal.signal(signal.SIGINT, on_term)
+    marker = os.path.join(run, f"stop-{rid}")
+    while not os.path.exists(marker):
+        time.sleep(0.2)
+    clean()
+    return 0
+
+
+# ---------------------------------------------------------------------------------------------------------- guard
+def guard(argv):
+    log("card", "card-guard", argv)
+    cmd = argv[0]
+    with open(argv[argv.index("--def") + 1]) as f:
+        d = json.load(f)
+    rid = d["run_id"]
+    sh = shared()
+    os.makedirs(os.path.join(sh, "defs"), exist_ok=True)
+    write(os.path.join(sh, "defs", f"{rid}.json"), json.dumps(d))
+    marker = os.path.join(os.environ["HOME"], ".local", "state", "nv-stx-card-guard", "thermal-abort.json")
+    m = modes()
+    if cmd == "thermal-clear":
+        ok = m.get("clear", "ok") == "ok"
+        time.sleep(0.2)
+        if ok and os.path.exists(marker):
+            os.remove(marker)
+        print(json.dumps({"cleared": ok, "waited_s": 0.2, "reason": None if ok else "thermal-reentry-timeout"}))
+        return 0
+    mode = str(m.get("guard", {}).get(rid, ""))
+    t0 = time.time()
+    last_hb = [t0]
+    eof = [False]
+
+    def hb():
+        for _ in sys.stdin:
+            last_hb[0] = time.time()
+        eof[0] = True
+    threading.Thread(target=hb, daemon=True).start()
+    out = d["out_dir"]
+    os.makedirs(out, exist_ok=True)
+    trip = None
+    if mode == "start-refused":
+        end = {"kind": "StartFailed", "reason": "thermal-reentry-pending"}
+        return result(d, end, t0, None, [])
+    w = list(d["workload"])
+    stub_bin = os.path.join(os.environ["MINIO_G1_STUB"], "bin", os.path.basename(w[0]))
+    if w[0].startswith("/usr/bin/") and os.path.exists(stub_bin):
+        w[0] = stub_bin
+    with open(os.path.join(out, "workload.stdout"), "w") as so, open(os.path.join(out, "workload.stderr"), "w") as se:
+        p = subprocess.Popen(w, stdout=so, stderr=se, stdin=subprocess.DEVNULL, start_new_session=True)
+    kind, delay = (mode.split(":") + ["0"])[:2] if mode else ("", "0")
+    delay = float(delay)
+    end = None
+    samples = open(os.path.join(out, "samples.jsonl"), "w")
+    survivors = []
+    fired = False
+    while end is None:
+        time.sleep(0.2)
+        now = time.time()
+        samples.write(json.dumps({"t_s": round(now - t0, 2), "thermal_max_mc": 70000,
+                                  "thermal_hottest": "mlx5:0000:03:00.0:asic", "thermal_headroom_mc": 19000}) + "\n")
+        samples.flush()
+        rc = p.poll()
+        if rc is not None:
+            end = {"kind": "Completed", "exit_code": rc}
+            if kind == "survivors":
+                survivors = [4242]
+            break
+        if eof[0] or now - last_hb[0] > d["heartbeat_timeout_s"]:
+            group(p, signal.SIGTERM, 2)
+            end = {"kind": "HeartbeatLost"}
+            break
+        if kind and not fired and now - t0 >= delay:
+            fired = True
+            if kind == "thermal-abort":
+                group(p, signal.SIGKILL, 0)
+                trip = {"trigger": "thermal-critical-margin", "sensor": "mlx5:0000:03:00.0:asic", "reading_mc": 89000,
+                        "crit_mc": 91000, "cut_mc": 89000, "t_s": round(now - t0, 2)}
+                write(marker, json.dumps({"run_id": rid, "trip": trip}))
+                end = {"kind": "Aborted", "trigger": "thermal-abort", "source": "temperatures"}
+            elif kind == "pool":
+                group(p, signal.SIGTERM, 2)
+                end = {"kind": "Aborted", "trigger": "nvme-reset-or-timeout", "source": "kernel-log"}
+            elif kind == "pulled-back":
+                group(p, signal.SIGTERM, 2)
+                end = {"kind": "PulledBack", "trigger": "nvme-t2-time", "source": "nvme-smart-log"}
+            elif kind == "kingston-hot":
+                write(os.path.join(sh, "..", "fsp01", "root", "sys", "class", "nvme", "nvme0", "hwmon0",
+                                   "temp1_input"), "78000\n")
+            elif kind == "kingston-stale":
+                os.chmod(os.path.join(sh, "..", "fsp01", "root", "sys", "class", "nvme", "nvme0", "hwmon0",
+                                      "temp1_input"), 0)
+        if now - t0 > d["max_duration_s"]:
+            group(p, signal.SIGTERM, 2)
+            end = {"kind": "MaxDuration"}
+    samples.close()
+    return result(d, end, t0, trip, survivors, bad_source=kind == "sources-bad")
+
+
+def group(p, sig, grace):
+    try:
+        os.killpg(p.pid, sig)
+    except ProcessLookupError:
+        return
+    try:
+        p.wait(timeout=grace or 2)
+    except subprocess.TimeoutExpired:
+        os.killpg(p.pid, signal.SIGKILL)
+        p.wait()
+
+
+def result(d, end, t0, trip, survivors, bad_source=False):
+    src = {s: "ok" for s in SOURCES}
+    src.update({"cooling": "cannot-signal", "cpufreq": "not-exposed"})
+    if bad_source:
+        src["temperatures"] = "unreadable"
+    plan = {"key": "mlx5:0000:03:00.0:asic", "action": "watch", "crit_mc": 91000, "cut_mc": 89000,
+            "warn_mc": 89000, "warn_source": "cut", "covered_by": None, "reason": "the card's ASIC"}
+    r = {"schema": "nv-stx.m0.card-guard.result.v1", "run_id": d["run_id"], "end": end, "labels": [],
+         "duration_s": round(time.time() - t0, 2), "sources": src, "survivors": survivors, "units_stopped": {},
+         "memory_locked": True, "privileged_sampler_exited": True, "throttle_signals": [], "fixture_root": None,
+         "last_samples": [], "thermal": {"margin_c": d.get("thermal_margin_c"), "sensors": [plan], "max_mc": 70000,
+                                         "hottest": plan["key"], "min_headroom_mc": 19000, "trip": trip}}
+    text = json.dumps(r)
+    write(os.path.join(d["out_dir"], "result.json"), text)
+    write(os.path.join(shared(), "results", f"{d['run_id']}.json"), text)
+    print(text)
+    return 0
+
+
+# ---------------------------------------------------------------------------------------------------------- ssm
+def ssm(argv):
+    """Runs on the driver's `local` host (its runner sets MINIO_G1_STUB=<stub>/local). It keeps the pushed file in
+    <stub>/shared/ssm (0600) so a test can check that the credential never reached an argv, log or record."""
+    cmd = argv[0]
+    if cmd == "push":
+        name, dirp = argv[1], argv[argv.index("--dir") + 1]
+        if sorted(os.listdir(dirp)) != [name]:
+            print("stub ssm: the push directory holds more than the named file", file=sys.stderr)
+            return 1
+        store = os.path.join(shared(), "ssm")
+        os.makedirs(store, mode=0o700, exist_ok=True)
+        shutil.copyfile(os.path.join(dirp, name), os.path.join(store, name))
+        os.chmod(os.path.join(store, name), 0o600)
+    log("local", "ssm", argv)
+    return 0
+
+
+def main():
+    cmd, rest = sys.argv[1], sys.argv[2:]
+    if cmd == "build":
+        build(rest[0], rest[1])
+        return 0
+    if cmd == "tool":
+        return tool(rest[0], rest[1], rest[2:])
+    if cmd == "guard":
+        return guard(rest)
+    if cmd == "wrapper":
+        return wrapper(rest)
+    if cmd == "glue":
+        return glue(rest)
+    if cmd == "ssm":
+        return ssm(rest)
+    return 2
+
+
+if __name__ == "__main__":
+    sys.exit(main() or 0)

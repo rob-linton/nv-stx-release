@@ -1,0 +1,678 @@
+//! D37 MinIO G1 session driver (`tests/benchmarks/d36-raw-s3/t1/card/minio_session.py`; lane nv-stx2, 5 November
+//! 2026) against the stub world `tests/d37_minio_session/stubworld.py`: the card and fsp01 are stub hosts (`bash -s`
+//! with stub tools first on PATH), card-guard, the MinIO wrapper, warp and the SsmSecrets tool are stubs, and every
+//! stub records its argv. Nothing here reaches a card, a host, SSM or a network.
+//! - **PRESERVE:** a full session gates, stages, runs every guarded run (listener, objcheck, iperf3 L and -R, the
+//!   MinIO tier, the post-tier iperf3), keeps both windows on the netdev oracle, writes the summary with the EX-D0-16
+//!   label, and tears down completely (scratch, data directory, SSM marked RETIRED, never deleted). The credential
+//!   reaches no argv, transcript, ledger, raw file or summary. A pending thermal marker is cleared by
+//!   `thermal-clear` and the session runs; a pull-back is retried once and counts. `plan`, `rows` and `defs` run
+//!   nothing.
+//! - **DENY:** each gate stops before any host command (pool hold, register row, q4 ruling, pins, card-guard
+//!   record, a public SF address, iperf3's port, a missing or negative margin, a capped warp flag, `lo`, test-only
+//!   keys without `MINIO_G1_TEST=1`). Each injection stops the session at its named check and the teardown still
+//!   completes: card thermal abort (the fsp01 client is killed, the marker stays), an NVMe-oF reset and an XFS error
+//!   (pool hold written), a lost heartbeat, the Kingston at its cut, stale or hot at the start, a wildcard bind, an
+//!   open management address, a missing guard source, survivors, a start refusal, a card that does not cool,
+//!   `critical_warning`. An oracle mismatch keeps the windows out of the statistics. A teardown that cannot finish
+//!   blocks the next `run` until `teardown` completes.
+//! - **Oracles from the product types:** every definition the driver wrote deserialises into
+//!   `nv_stx_testkit::guard::RunDefinition` and passes `validate_definition` with the operator's margin 2 and the
+//!   D40 rules; every stub guard result deserialises into `GuardResult`, so the driver judges the real result shape;
+//!   the driver's `REQUIRED_SOURCES` is `runner::REQUIRED_GUARD_SOURCES`.
+#![allow(clippy::unwrap_used, clippy::expect_used, clippy::panic)]
+
+use nv_stx_testkit::guard::{
+    GuardResult, RunDefinition, default_thermal_rules, validate_definition,
+};
+use nv_stx_testkit::runner::REQUIRED_GUARD_SOURCES;
+use serde_json::{Value, json};
+use std::path::{Path, PathBuf};
+use std::process::{Command, Output};
+
+const SESSION: &str = "g1-test";
+const LABEL: &str = "MinIO arm only; 8 cores; EX-D0-16 NOT met by this record";
+
+fn manifest() -> PathBuf {
+    PathBuf::from(env!("CARGO_MANIFEST_DIR"))
+}
+
+fn driver() -> PathBuf {
+    manifest().join("../../tests/benchmarks/d36-raw-s3/t1/card/minio_session.py")
+}
+
+fn stubworld() -> PathBuf {
+    manifest().join("tests/d37_minio_session/stubworld.py")
+}
+
+struct Bed {
+    dir: PathBuf,
+}
+
+impl Bed {
+    fn new(name: &str, opts: Value) -> Bed {
+        let dir = std::env::temp_dir().join(format!("d37s-{}-{name}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        let st = Command::new("python3")
+            .arg("-I")
+            .arg(stubworld())
+            .arg("build")
+            .arg(&dir)
+            .arg(opts.to_string())
+            .status()
+            .expect("HARNESS: python3 runs the stub world");
+        assert!(st.success(), "HARNESS: the stub world builds");
+        Bed { dir }
+    }
+
+    fn p(&self, rel: &str) -> PathBuf {
+        self.dir.join(rel)
+    }
+
+    fn driver(&self, args: &[&str], test_env: bool) -> Output {
+        let mut c = Command::new("timeout");
+        c.arg("300")
+            .arg("python3")
+            .arg("-I")
+            .arg(driver())
+            .args(args)
+            .current_dir(&self.dir)
+            .env_remove("MINIO_G1_TEST");
+        if test_env {
+            c.env("MINIO_G1_TEST", "1");
+        }
+        let out = c.output().expect("HARNESS: the driver runs");
+        assert_ne!(
+            out.status.code(),
+            Some(124),
+            "HARNESS: the driver timed out"
+        );
+        out
+    }
+
+    fn run(&self) -> Output {
+        let cfg = self.p("config.json");
+        let stub = self.p("stub");
+        self.driver(
+            &[
+                "run",
+                "--config",
+                cfg.to_str().unwrap(),
+                "--runner",
+                "local",
+                "--stub",
+                stub.to_str().unwrap(),
+            ],
+            true,
+        )
+    }
+
+    fn ledger(&self) -> Value {
+        read_json(&self.p(&format!("outbox/{SESSION}/ledger.json")))
+    }
+
+    fn stop(&self) -> Option<String> {
+        self.ledger()["steps"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .find(|s| s["id"] == "stop")
+            .map(|s| s["decision"].as_str().unwrap().to_owned())
+    }
+
+    fn calls(&self) -> Vec<Value> {
+        let t = std::fs::read_to_string(self.p("stub/shared/argv.jsonl")).unwrap();
+        t.lines()
+            .map(|l| serde_json::from_str(l).unwrap())
+            .collect()
+    }
+
+    fn host_calls(&self) -> usize {
+        self.calls().iter().filter(|c| c["host"] != "local").count()
+    }
+}
+
+impl Drop for Bed {
+    fn drop(&mut self) {
+        let _ = Command::new("chmod")
+            .arg("-R")
+            .arg("u+rwX")
+            .arg(&self.dir)
+            .status();
+        let _ = std::fs::remove_dir_all(&self.dir);
+    }
+}
+
+fn read_json(p: &Path) -> Value {
+    serde_json::from_str(
+        &std::fs::read_to_string(p).unwrap_or_else(|e| panic!("{}: {e}", p.display())),
+    )
+    .unwrap()
+}
+
+fn text(o: &Output) -> String {
+    format!(
+        "rc {:?}\nstdout {}\nstderr {}",
+        o.status.code(),
+        String::from_utf8_lossy(&o.stdout),
+        String::from_utf8_lossy(&o.stderr)
+    )
+}
+
+fn steps(l: &Value, id: &str) -> Vec<Value> {
+    l["steps"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .filter(|s| s["id"] == id)
+        .cloned()
+        .collect()
+}
+
+fn files_under(d: &Path, out: &mut Vec<PathBuf>) {
+    let Ok(rd) = std::fs::read_dir(d) else {
+        return;
+    };
+    for e in rd.flatten() {
+        let p = e.path();
+        if p.is_dir() {
+            files_under(&p, out);
+        } else {
+            out.push(p);
+        }
+    }
+}
+
+/// The definitions the driver handed card-guard are the product's `RunDefinition`, valid, with the operator's margin
+/// and the D40 rules; the stub results it judged are the product's `GuardResult`.
+fn product_shapes(b: &Bed, ran_a_guard: bool) {
+    let mut defs = Vec::new();
+    files_under(&b.p("stub/shared/defs"), &mut defs);
+    assert_eq!(
+        !defs.is_empty(),
+        ran_a_guard,
+        "HARNESS: the stub card-guard saw definitions exactly when a guarded step ran"
+    );
+    let rules = serde_json::to_value(default_thermal_rules()).unwrap();
+    for p in &defs {
+        let d: RunDefinition = serde_json::from_str(&std::fs::read_to_string(p).unwrap())
+            .unwrap_or_else(|e| panic!("{}: not a RunDefinition: {e}", p.display()));
+        validate_definition(&d).unwrap_or_else(|e| panic!("{}: {e:?}", p.display()));
+        assert_eq!(d.thermal_margin_c, Some(2.0), "{}", p.display());
+        assert_eq!(serde_json::to_value(&d.thermal_rules).unwrap(), rules);
+    }
+    let mut res = Vec::new();
+    files_under(&b.p("stub/shared/results"), &mut res);
+    for p in &res {
+        let _: GuardResult = serde_json::from_str(&std::fs::read_to_string(p).unwrap())
+            .unwrap_or_else(|e| panic!("{}: not a GuardResult: {e}", p.display()));
+    }
+}
+
+#[test]
+fn preserve_a_full_session_counts_and_tears_down() {
+    let b = Bed::new("full", json!({}));
+    let o = b.run();
+    assert_eq!(o.status.code(), Some(0), "{}", text(&o));
+    let l = b.ledger();
+    assert_eq!(l["teardown"], "complete", "{l}");
+    assert_eq!(l["label"], LABEL);
+    for id in [
+        "gate", "access", "pre", "stage", "listener", "objcheck", "check", "post",
+    ] {
+        assert_eq!(steps(&l, id).len(), 1, "step {id}: {l}");
+    }
+    assert_eq!(steps(&l, "reentry")[0]["decision"], "none-pending");
+    assert_eq!(steps(&l, "pre.kingston")[0]["decision"], "watched");
+    assert_eq!(
+        steps(&l, "pre.kingston")[0]["cut_mc"],
+        77_850,
+        "79.85 - 2 °C"
+    );
+    let tier: Vec<_> = steps(&l, "tier.t1");
+    assert_eq!(tier.last().unwrap()["decision"], "ok", "{l}");
+    let w = steps(&l, "window");
+    assert_eq!(w.len(), 2);
+    for x in &w {
+        assert_eq!(x["verdict"], "ok", "the netdev oracle agrees: {x}");
+        assert!((x["oracle_ratio"].as_f64().unwrap() - 1.0).abs() < 0.01);
+    }
+    assert!(steps(&l, "stop").is_empty(), "{l}");
+    // every guarded run counted or ended by itself as planned
+    for g in steps(&l, "guard") {
+        assert_eq!(
+            g["end"],
+            json!({"kind": "Completed", "exit_code": 0}),
+            "{g}"
+        );
+    }
+    // heartbeats flowed: the stub guard ends a run that hears none for 2 s, and the tier run lasted longer
+    let tr = read_json(&b.p("stub/shared/results/t1-minio-1.json"));
+    assert!(tr["duration_s"].as_f64().unwrap() > 2.0, "{tr}");
+    let s = read_json(&b.p(&format!("outbox/{SESSION}/summary.json.raw")));
+    assert_eq!(s["label"], LABEL);
+    assert_eq!(s["qualifies"], json!(["EX-D0-16"]));
+    assert_eq!(
+        s["ruling"]["q4"],
+        "Operator answers, terminal /blockers, 2026-11-05 18:33"
+    );
+    assert_eq!(s["rows"].as_array().unwrap().len(), 1);
+    assert_eq!(s["rows"][0]["n"], 2);
+    // teardown: scratch, data dir and local tmp gone; the mount's known file kept; SSM pushed, then marked RETIRED
+    assert!(!b.p("stub/card/home/nv-stx-run-minio-g1-test").exists());
+    assert!(!b.p("stub/fsp01/home/nv-stx-run-minio-g1-test").exists());
+    assert!(!b.p("mnt/minio").exists());
+    assert!(b.p("mnt/.nvmeof-write-test").exists());
+    assert!(!b.p("tmp/nv-stx-minio-g1-g1-test").exists());
+    let ssm: Vec<_> = b
+        .calls()
+        .into_iter()
+        .filter(|c| c["tool"] == "ssm")
+        .collect();
+    assert_eq!(ssm.len(), 2, "{ssm:?}");
+    assert_eq!(ssm[0]["argv"][0], "push");
+    assert_eq!(ssm[1]["argv"][0], "describe");
+    assert!(ssm[1]["argv"][2].as_str().unwrap().starts_with("RETIRED "));
+    // the credential reached no argv, transcript, ledger, raw file or summary
+    let cred = std::fs::read_to_string(b.p("stub/shared/ssm/minio-g1-g1-test.txt")).unwrap();
+    let pw = cred
+        .lines()
+        .find_map(|l| l.strip_prefix("MINIO_ROOT_PASSWORD="))
+        .unwrap();
+    assert_eq!(pw.len(), 40);
+    let mut all = Vec::new();
+    files_under(&b.p("outbox"), &mut all);
+    all.push(b.p("stub/shared/argv.jsonl"));
+    for p in &all {
+        let t = std::fs::read(p).unwrap();
+        assert!(
+            !String::from_utf8_lossy(&t).contains(pw),
+            "the credential is in {}",
+            p.display()
+        );
+    }
+    assert!(!String::from_utf8_lossy(&o.stdout).contains(pw));
+    assert!(!String::from_utf8_lossy(&o.stderr).contains(pw));
+    product_shapes(&b, true);
+}
+
+#[test]
+fn the_required_sources_are_the_runners() {
+    let src = std::fs::read_to_string(driver()).unwrap();
+    let line = src
+        .lines()
+        .find(|l| l.starts_with("REQUIRED_SOURCES = "))
+        .expect("the driver names its required sources");
+    let list: Vec<String> =
+        serde_json::from_str(line.trim_start_matches("REQUIRED_SOURCES = ")).unwrap();
+    assert_eq!(list, REQUIRED_GUARD_SOURCES.to_vec());
+}
+
+#[test]
+fn plan_rows_and_defs_run_nothing() {
+    let b = Bed::new("plan", json!({}));
+    let cfg = b.p("config.json");
+    for cmd in ["plan", "rows", "defs"] {
+        let o = b.driver(&[cmd, "--config", cfg.to_str().unwrap()], true);
+        assert_eq!(o.status.code(), Some(0), "{cmd}: {}", text(&o));
+        if cmd == "defs" {
+            let defs: Vec<RunDefinition> = serde_json::from_slice(&o.stdout).unwrap();
+            assert_eq!(defs.len(), 2);
+            for d in &defs {
+                validate_definition(d).unwrap();
+                assert_eq!(d.thermal_margin_c, Some(2.0));
+            }
+        }
+        if cmd == "rows" {
+            let t = String::from_utf8_lossy(&o.stdout);
+            assert!(
+                t.contains("R07-S1")
+                    && t.contains("Operator answers, terminal /blockers, 2026-11-05 18:33")
+            );
+        }
+    }
+    assert!(b.calls().is_empty(), "nothing ran: {:?}", b.calls());
+    assert!(!b.p("outbox").exists());
+}
+
+#[test]
+fn preserve_a_pending_marker_is_cleared_then_the_session_runs() {
+    let b = Bed::new("mark", json!({"marker_pending": true}));
+    let o = b.run();
+    assert_eq!(o.status.code(), Some(0), "{}", text(&o));
+    assert_eq!(steps(&b.ledger(), "reentry")[0]["decision"], "cleared");
+    assert!(
+        b.calls()
+            .iter()
+            .any(|c| c["tool"] == "card-guard" && c["argv"][0] == "thermal-clear")
+    );
+}
+
+#[test]
+fn preserve_one_pull_back_is_retried_and_counts() {
+    let b = Bed::new(
+        "pulled",
+        json!({"modes": {"guard": {"t1-minio-1": "pulled-back:1"}}}),
+    );
+    let o = b.run();
+    assert_eq!(o.status.code(), Some(0), "{}", text(&o));
+    let l = b.ledger();
+    let t: Vec<_> = steps(&l, "tier.t1")
+        .iter()
+        .map(|s| s["decision"].as_str().unwrap().to_owned())
+        .collect();
+    assert_eq!(t, ["pulled-back", "ok"], "{l}");
+    let s = read_json(&b.p(&format!("outbox/{SESSION}/summary.json.raw")));
+    let v: Vec<_> = s["windows"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .map(|w| w["verdict"].as_str().unwrap().to_owned())
+        .collect();
+    assert!(
+        v.contains(&"throttled".to_owned()) && v.iter().filter(|x| *x == "ok").count() == 2,
+        "{v:?}"
+    );
+}
+
+#[test]
+fn deny_the_gates_stop_before_any_host_command() {
+    let t = |flags: &[&str]| -> Value {
+        json!([{"name": "t1", "op": "put", "sizes": [1048576], "concurrency": [4], "window_s": 1, "windows": 2,
+                "warmup_s": 0, "warp_flags": flags}])
+    };
+    let cases: Vec<(&str, Value, &str)> = vec![
+        ("hold", json!({"pool_hold": true}), "gate.pool-hold"),
+        ("norow", json!({"register": "no-row"}), "gate.register"),
+        ("noq4", json!({"register": "no-q4"}), "gate.ruling"),
+        ("pins", json!({"pins_bad": true}), "gate.pin"),
+        ("rec", json!({"record_bad": true}), "gate.card-guard"),
+    ];
+    for (name, opts, want) in cases {
+        let b = Bed::new(&format!("gate-{name}"), opts);
+        let o = b.run();
+        assert_eq!(o.status.code(), Some(3), "{name}: {}", text(&o));
+        assert_eq!(b.stop().as_deref(), Some(want), "{name}");
+        assert_eq!(b.host_calls(), 0, "{name}: {:?}", b.calls());
+        assert_eq!(b.ledger()["teardown"], "complete");
+    }
+    // the config refusals exit 3 before an outbox exists
+    let bad: Vec<(&str, Value, &str)> = vec![
+        (
+            "public",
+            json!({"sf_card_ip": "8.8.8.8"}),
+            "sf_card_ip must be a private",
+        ),
+        ("iperfport", json!({"port": 5201}), "not iperf3's 5201"),
+        (
+            "nomargin",
+            json!({"thermal_margin_c": null}),
+            "thermal_margin_c missing",
+        ),
+        (
+            "negmargin",
+            json!({"thermal_margin_c": -1}),
+            "thermal_margin_c must be a finite number",
+        ),
+        (
+            "lo",
+            json!({"sf_iface": "lo"}),
+            "sf_iface must be the SF netdev",
+        ),
+        (
+            "capped",
+            json!({"tiers": t(&["--rps-limit", "10"])}),
+            "q4: no cap",
+        ),
+    ];
+    for (name, cfg, want) in bad {
+        let b = Bed::new(&format!("cfg-{name}"), json!({"config": cfg}));
+        let o = b.run();
+        assert_eq!(o.status.code(), Some(3), "{name}: {}", text(&o));
+        assert!(
+            String::from_utf8_lossy(&o.stderr).contains(want),
+            "{name}: {}",
+            text(&o)
+        );
+        assert!(b.calls().is_empty() && !b.p("outbox").exists(), "{name}");
+    }
+    // without MINIO_G1_TEST=1 the test-only keys and the local runner are refused
+    let b = Bed::new("notest", json!({}));
+    let cfg = b.p("config.json");
+    let stub = b.p("stub");
+    let o = b.driver(
+        &[
+            "run",
+            "--config",
+            cfg.to_str().unwrap(),
+            "--runner",
+            "local",
+            "--stub",
+            stub.to_str().unwrap(),
+        ],
+        false,
+    );
+    assert_eq!(o.status.code(), Some(3), "{}", text(&o));
+    assert!(
+        String::from_utf8_lossy(&o.stderr).contains("is a test-only override"),
+        "{}",
+        text(&o)
+    );
+    assert!(b.calls().is_empty() && !b.p("outbox").exists());
+}
+
+/// Each injection stops the session at its named check, and the teardown still completes.
+fn stops_at(name: &str, opts: Value, want: &str) -> Bed {
+    let b = Bed::new(name, opts);
+    let o = b.run();
+    assert_eq!(o.status.code(), Some(3), "{name}: {}", text(&o));
+    assert_eq!(b.stop().as_deref(), Some(want), "{name}: {}", b.ledger());
+    assert_eq!(b.ledger()["teardown"], "complete", "{name}: {}", b.ledger());
+    assert!(
+        !b.p("mnt/minio").exists(),
+        "{name}: the data dir is removed"
+    );
+    assert!(
+        !b.p("stub/card/home/nv-stx-run-minio-g1-test").exists(),
+        "{name}"
+    );
+    product_shapes(&b, !want.starts_with("pre."));
+    b
+}
+
+/// One 10 s window, so an injection fired 1-2 s into the MinIO run (and the 4 s stale bound after it) lands inside it.
+fn long_window() -> Value {
+    json!([{"name": "t1", "op": "put", "sizes": [1048576], "concurrency": [4], "window_s": 10, "windows": 1,
+            "warmup_s": 0}])
+}
+
+#[test]
+fn deny_a_card_thermal_abort_kills_the_client_and_keeps_the_marker() {
+    let b = stops_at(
+        "thermal",
+        json!({"modes": {"guard": {"t1-minio-1": "thermal-abort:2"}}, "config": {"tiers": long_window()}}),
+        "guard.thermal-abort",
+    );
+    assert!(
+        b.p("stub/shared/client-killed").exists(),
+        "the fsp01 warp client was killed"
+    );
+    assert!(
+        b.p("stub/card/home/.local/state/nv-stx-card-guard/thermal-abort.json")
+            .exists(),
+        "the driver never removes the re-entry marker"
+    );
+}
+
+#[test]
+fn deny_pool_events_write_the_hold_and_the_next_session_waits() {
+    for (name, opts) in [
+        ("pool", json!({"modes": {"guard": {"listener": "pool:0"}}})),
+        ("xfs", json!({"klog_xfs": true})),
+    ] {
+        let b = stops_at(name, opts, "pool.hold");
+        // the next session (its own id and register row) stops at the hold before any host command
+        let mut c = read_json(&b.p("config.json"));
+        c["session_id"] = json!("g1-next");
+        std::fs::write(b.p("config.json"), c.to_string()).unwrap();
+        let mut reg = std::fs::read_to_string(b.p("register.md")).unwrap();
+        reg.push_str(
+            "| 2026-11-05 | nv-stx2 | R07-S1 (R07, q1) | session g1-next; Operator answers, terminal /blockers, \
+             2026-11-05 18:33 | teardown | - |\n",
+        );
+        std::fs::write(b.p("register.md"), reg).unwrap();
+        let n = b.host_calls();
+        let o = b.run();
+        assert_eq!(o.status.code(), Some(3), "{name}: {}", text(&o));
+        let l = read_json(&b.p("outbox/g1-next/ledger.json"));
+        assert_eq!(
+            steps(&l, "stop")[0]["decision"],
+            "gate.pool-hold",
+            "{name}: {l}"
+        );
+        assert_eq!(b.host_calls(), n, "{name}: the held session ran nothing");
+        let h = read_json(&b.p("pool-hold.json"));
+        assert_eq!(h["session_id"], SESSION, "{name}");
+        assert!(
+            h["clear"]
+                .as_str()
+                .unwrap()
+                .contains("operator confirms the pool")
+        );
+    }
+}
+
+#[test]
+fn deny_guard_and_listener_injections_stop_at_their_check() {
+    let cases: Vec<(&str, Value, &str)> = vec![
+        (
+            "hb",
+            json!({"modes": {"health_delay_s": 3}, "config": {"heartbeat_every_s": 3}}),
+            "guard.HeartbeatLost",
+        ),
+        (
+            "wildcard",
+            json!({"modes": {"wildcard": true}}),
+            "listener.wildcard",
+        ),
+        (
+            "open",
+            json!({"modes": {"open": ["10.99.1.2"]}}),
+            "listener.open:10.99.1.2",
+        ),
+        (
+            "srcbad",
+            json!({"modes": {"guard": {"listener": "sources-bad"}}}),
+            "guard.sources",
+        ),
+        (
+            "surv",
+            json!({"modes": {"guard": {"objcheck-1": "survivors"}}}),
+            "guard.survivors",
+        ),
+        (
+            "startref",
+            json!({"modes": {"guard": {"listener": "start-refused"}}}),
+            "guard.thermal-abort",
+        ),
+        (
+            "marknot",
+            json!({"marker_pending": true, "modes": {"clear": "no"}}),
+            "reentry.not-cleared",
+        ),
+        (
+            "cw",
+            json!({"modes": {"critical_warning": 4}}),
+            "pre.critical-warning",
+        ),
+    ];
+    std::thread::scope(|s| {
+        for (name, opts, want) in cases {
+            s.spawn(move || {
+                stops_at(name, opts, want);
+            });
+        }
+    });
+}
+
+#[test]
+fn deny_the_host_kingston_watch() {
+    let cases: Vec<(&str, Value, &str)> = vec![
+        (
+            "khot",
+            json!({"modes": {"guard": {"t1-minio-1": "kingston-hot:1"}}, "config": {"tiers": long_window()}}),
+            "guard.host-thermal-abort",
+        ),
+        (
+            "kstale",
+            json!({"modes": {"guard": {"t1-minio-1": "kingston-stale:1"}}, "config": {"tiers": long_window()}}),
+            "guard.host-thermal-stale",
+        ),
+        (
+            "khotstart",
+            json!({"kingston_start_hot": true}),
+            "pre.kingston-at-start",
+        ),
+    ];
+    std::thread::scope(|s| {
+        for (name, opts, want) in cases {
+            s.spawn(move || {
+                stops_at(name, opts, want);
+            });
+        }
+    });
+}
+
+#[test]
+fn deny_an_oracle_mismatch_keeps_the_windows_out_of_the_statistics() {
+    let b = Bed::new("oracle", json!({"modes": {"oracle_scale": 0.5}}));
+    let o = b.run();
+    assert_eq!(o.status.code(), Some(0), "{}", text(&o));
+    let w = steps(&b.ledger(), "window");
+    assert_eq!(w.len(), 2);
+    for x in &w {
+        assert_eq!(x["verdict"], "nodata-oracle", "{x}");
+    }
+    let s = read_json(&b.p(&format!("outbox/{SESSION}/summary.json.raw")));
+    assert!(s["rows"].as_array().unwrap().is_empty(), "{s}");
+}
+
+#[test]
+fn deny_an_incomplete_teardown_blocks_the_next_run() {
+    let b = Bed::new("torn", json!({"known_file": false}));
+    let o = b.run();
+    assert_eq!(o.status.code(), Some(3), "{}", text(&o));
+    let l = b.ledger();
+    assert_eq!(l["teardown"], "incomplete");
+    assert_eq!(l["teardown_problems"], json!(["card-listeners-or-mount"]));
+    let n = b.calls().len();
+    let o = b.run();
+    assert_eq!(o.status.code(), Some(3), "{}", text(&o));
+    assert!(
+        String::from_utf8_lossy(&o.stderr).contains("has no complete teardown"),
+        "{}",
+        text(&o)
+    );
+    assert_eq!(b.calls().len(), n, "the refused run called nothing");
+    std::fs::write(b.p("mnt/.nvmeof-write-test"), "known\n").unwrap();
+    let cfg = b.p("config.json");
+    let stub = b.p("stub");
+    let ob = b.p(&format!("outbox/{SESSION}"));
+    let o = b.driver(
+        &[
+            "teardown",
+            "--config",
+            cfg.to_str().unwrap(),
+            "--outbox",
+            ob.to_str().unwrap(),
+            "--runner",
+            "local",
+            "--stub",
+            stub.to_str().unwrap(),
+        ],
+        true,
+    );
+    assert_eq!(o.status.code(), Some(0), "{}", text(&o));
+    assert_eq!(b.ledger()["teardown"], "complete");
+}
