@@ -920,8 +920,12 @@ console's card (ADMIN §9.5 L330).
 
 `sudo nv-stxctl console transfer --url URL [pin options]` creates a claim of kind `transfer` and runs §3.4 against
 the new console. The old binding enters `Transferring`: only `observe` requests are honoured from the old console.
-On redeem success the card writes, in one batch: new binding (`binding_generation = old + 1`; (0.6) the reservation
-g of its pending `0x8021`, §3.4.2), old binding `Revoked`, consumed claim, audit. (0.6) [PROPOSED] (OD-CON-29) The
+On redeem success the card writes, in one batch: new binding (`binding_generation` = (0.6) the reservation g of its
+pending `0x8021`, §3.4.2, replacing 0.5's "old + 1"), old binding `Revoked`, consumed claim, audit. (0.6) [PROPOSED]
+Like every write that moves a binding to `Revoked`, the completing batch sets the old binding's
+`revoked_credential_floor` (key 21) to its current `credential_generation`. A later revoke of that binding therefore
+changes nothing (§3.5.2), and a revoke of a `Revoked` binding that would raise key 21 is unreachable (SEAM-13 0.32 r2's
+Recovery row for that case is a defence only). (0.6) [PROPOSED] (OD-CON-29) The
 transfer's create reserves exactly like a pairing (§3.4.1): the new binding's pending `0x8021` (claim kind
 `transfer`) carries g = `binding_floor` + 1, the stored floor and the clamp map, journalled before the create leaves
 for the new console, with the same three refusals before it. The old console sees `con.binding.released` (0.5: reason `transferred`) if
