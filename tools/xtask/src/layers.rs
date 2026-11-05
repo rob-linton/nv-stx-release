@@ -7294,9 +7294,9 @@ mod tests {
     /// SEAM-01 0.29 (nv-stx ruling, 3 November 2026), 0.52 (XO ruling, 4 November 2026) and 0.63: nv-stx-agent mints
     /// exactly these six of the kinds whose SEAM-02 §3.2 issuer cell names its management host: `PrincipalId` 0x000F,
     /// `NodeId` 0x0010, `CredentialId` 0x0018 (SEAM-02 0.30, node realm), `EnrollmentClaimId` 0x001B, `AuditEventId`
-    /// 0x00A3 (SEAM-02 0.31: the J1 writer, SEAM-18 OD-TEL-23 (a)) and `RealmId` 0x00D0. None
-    /// is kernel-issued, so `nv-stx-kernel::ids::mint` cannot draw them for it (0.53: the agent's `[mint.kernel-kinds]`
-    /// row is 0x0016 only). Its sibling binaries in the same package directory (`nv-stx-helper`) get no grant.
+    /// 0x00A3 (SEAM-02 0.31: the J1 writer, SEAM-18 OD-TEL-23 (a)) and `RealmId` 0x00D0.
+    /// `nv-stx-kernel::ids::mint` draws none of them for it (0.53: the agent's `[mint.kernel-kinds]` row is 0x0016
+    /// only); 0x00A3 is also kernel-issued since SEAM-02 0.36, for the storage kernel's audit admission alone. Its sibling binaries in the same package directory (`nv-stx-helper`) get no grant.
     #[test]
     fn ct_ws_23_agent_mints_its_issuer_kinds_only() {
         let l = layers();

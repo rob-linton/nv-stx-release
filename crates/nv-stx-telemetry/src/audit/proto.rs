@@ -551,7 +551,10 @@ pub struct Development {
 #[derive(Clone, PartialEq, ::prost::Message)]
 pub struct AuditDetails {
     /// The member.
-    #[prost(oneof = "audit_details::Details", tags = "458754, 458755, 786433")]
+    #[prost(
+        oneof = "audit_details::Details",
+        tags = "131073, 458754, 458755, 786433, 983041"
+    )]
     pub details: Option<audit_details::Details>,
 }
 
@@ -561,6 +564,9 @@ pub mod audit_details {
     /// The `details` oneof.
     #[derive(Clone, PartialEq, ::prost::Oneof)]
     pub enum Details {
+        /// 0x00020001 `io.object.published` (SEAM-05; 0.15).
+        #[prost(message, tag = "131073")]
+        IoObjectPublished(super::IoObjectPublished),
         /// 0x00070002 `mgt.claim.renewed` (SEAM-17).
         #[prost(message, tag = "458754")]
         MgtClaimRenewed(super::MgtClaimRenewed),
@@ -570,6 +576,9 @@ pub mod audit_details {
         /// 0x000C0001 `tel.audit.reserve_tier_changed` (SEAM-18).
         #[prost(message, tag = "786433")]
         TelAuditReserveTierChanged(super::TelAuditReserveTierChanged),
+        /// 0x000F0001 `rpc.request.rejected` (SEAM-08; 0.15).
+        #[prost(message, tag = "983041")]
+        RpcRequestRejected(super::RpcRequestRejected),
     }
 }
 
@@ -704,4 +713,168 @@ pub struct TelAuditReserveTierChanged {
     /// [`AuditReserve`], required.
     #[prost(enumeration = "AuditReserve", tag = "3")]
     pub reserve: i32,
+}
+
+/// `IoObjectPublished` (SEAM-05 E11; 0.15). No object key or payload digest.
+#[derive(Clone, PartialEq, ::prost::Message)]
+pub struct IoObjectPublished {
+    /// 16 bytes, SEAM-02 `CommitId`; required.
+    #[prost(bytes = "vec", tag = "1")]
+    pub commit_id: Vec<u8>,
+    /// 16 bytes, `InternalGenerationId`; required.
+    #[prost(bytes = "vec", tag = "2")]
+    pub internal_generation: Vec<u8>,
+    /// 1-27 bytes, the `PublicVersionId` text form.
+    #[prost(string, tag = "3")]
+    pub public_version_id: String,
+    /// At least 1, SEAM-03 `VersionSeq`.
+    #[prost(uint64, tag = "4")]
+    pub version_seq: u64,
+}
+
+/// `RpcRejectReason`: closed and append-only (SEAM-08 §7).
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash, PartialOrd, Ord, ::prost::Enumeration)]
+#[repr(i32)]
+pub enum RpcRejectReason {
+    /// Invalid on the wire.
+    Unspecified = 0,
+    /// `capability_invalid`.
+    CapabilityInvalid = 1,
+    /// `namespace_mismatch`.
+    NamespaceMismatch = 2,
+    /// `permit_mismatch`.
+    PermitMismatch = 3,
+    /// `permit_issuer_mismatch`.
+    PermitIssuerMismatch = 4,
+    /// `forged_peer`.
+    ForgedPeer = 5,
+}
+
+/// `RpcRequestRejected` (SEAM-08 §7; INV-TEL-55): nothing of the refused request beyond its `RequestId`.
+#[derive(Clone, PartialEq, ::prost::Message)]
+pub struct RpcRequestRejected {
+    /// [`RpcRejectReason`], required.
+    #[prost(enumeration = "RpcRejectReason", tag = "1")]
+    pub reason: i32,
+    /// 16 bytes: the verified `NodeId`, or for `forged_peer` the claimed one (empty when none was claimed).
+    #[prost(bytes = "vec", tag = "2")]
+    pub peer_node_id: Vec<u8>,
+    /// True only for a peer that passed HELLO admission.
+    #[prost(bool, tag = "3")]
+    pub peer_verified: bool,
+    /// 16 bytes; required.
+    #[prost(bytes = "vec", tag = "4")]
+    pub first_request_id: Vec<u8>,
+    /// 16 bytes; required (equal to `first_request_id` for a first-in-window record).
+    #[prost(bytes = "vec", tag = "5")]
+    pub last_request_id: Vec<u8>,
+    /// At least 1: the rejections this record stands for.
+    #[prost(uint64, tag = "6")]
+    pub folded: u64,
+}
+
+/// `ExternalStore` (an `AuditRef` `external` position).
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash, PartialOrd, Ord, ::prost::Enumeration)]
+#[repr(i32)]
+pub enum ExternalStore {
+    /// Invalid on the wire.
+    Unspecified = 0,
+    /// nv-stx-kms K1.
+    Kms = 1,
+    /// nv-stx-verifier V1.
+    Verifier = 2,
+    /// nv-stx-console C1.
+    Console = 3,
+}
+
+/// `AuditRef` (0.15): the bytes of SEAM-08 `AuditEvidence.persisted`, at most 128 bytes. Not part of `AuditEvent`.
+#[derive(Clone, PartialEq, ::prost::Message)]
+pub struct AuditRef {
+    /// Required.
+    #[prost(message, optional, tag = "1")]
+    pub stream: Option<AuditStreamRef>,
+    /// 16 bytes, not all zero; required.
+    #[prost(bytes = "vec", tag = "2")]
+    pub event_id: Vec<u8>,
+    /// Exactly one position.
+    #[prost(oneof = "audit_ref::Position", tags = "3, 4, 5, 6, 7")]
+    pub position: Option<audit_ref::Position>,
+}
+
+/// `AuditRef` positions.
+pub mod audit_ref {
+    /// The `position` oneof.
+    #[derive(Clone, PartialEq, ::prost::Oneof)]
+    pub enum Position {
+        /// T1 outbox.
+        #[prost(message, tag = "3")]
+        Outbox(super::OutboxPosition),
+        /// T2 audit head.
+        #[prost(message, tag = "4")]
+        Head(super::HeadPosition),
+        /// S1 node spool.
+        #[prost(message, tag = "5")]
+        Spool(super::SpoolPosition),
+        /// J1 host journal.
+        #[prost(message, tag = "6")]
+        Journal(super::JournalPosition),
+        /// K1, V1 or C1.
+        #[prost(message, tag = "7")]
+        External(super::ExternalPosition),
+    }
+}
+
+/// `OutboxPosition`.
+#[derive(Clone, PartialEq, ::prost::Message)]
+pub struct OutboxPosition {
+    /// At most 0xFFFF.
+    #[prost(uint32, tag = "1")]
+    pub partition: u32,
+    /// Commit order within the partition.
+    #[prost(uint64, tag = "2")]
+    pub commit_order: u64,
+}
+
+/// `HeadPosition`.
+#[derive(Clone, PartialEq, ::prost::Message)]
+pub struct HeadPosition {
+    /// At least 1.
+    #[prost(uint64, tag = "1")]
+    pub seq: u64,
+}
+
+/// `SpoolPosition`.
+#[derive(Clone, PartialEq, ::prost::Message)]
+pub struct SpoolPosition {
+    /// 16 bytes; required.
+    #[prost(bytes = "vec", tag = "1")]
+    pub node_id: Vec<u8>,
+    /// At least 1: the producer epoch.
+    #[prost(uint32, tag = "2")]
+    pub boot: u32,
+    /// At least 1, gap-free per (node, boot).
+    #[prost(uint64, tag = "3")]
+    pub seq: u64,
+}
+
+/// `JournalPosition`.
+#[derive(Clone, PartialEq, ::prost::Message)]
+pub struct JournalPosition {
+    /// 16 bytes; required.
+    #[prost(bytes = "vec", tag = "1")]
+    pub node_id: Vec<u8>,
+    /// At least 1.
+    #[prost(uint64, tag = "2")]
+    pub seq: u64,
+}
+
+/// `ExternalPosition`.
+#[derive(Clone, PartialEq, ::prost::Message)]
+pub struct ExternalPosition {
+    /// [`ExternalStore`], required.
+    #[prost(enumeration = "ExternalStore", tag = "1")]
+    pub store: i32,
+    /// The store's log index.
+    #[prost(uint64, tag = "2")]
+    pub index: u64,
 }

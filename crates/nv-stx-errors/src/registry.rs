@@ -515,7 +515,8 @@ mod tests {
                 include_str!("../../../schemas/errors/fixtures/con/codes.v1.json"),
                 "CON_",
                 0x17,
-                32,
+                // all 33 SEAM-23 §6.1 ordinals (32 at SEAM-20 0.17; CON_CLAMP_MAP_FULL, ordinal 33, since 0.28)
+                33,
             ),
             (
                 include_str!("../../../schemas/errors/fixtures/io/codes.v1.json"),
