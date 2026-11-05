@@ -754,7 +754,10 @@ async fn an_open_role_whose_host_pool_fails_is_engine_stage_no_worker() {
 /// inherent `XfsStore::write_blocking`, which `OpenPool::store()` reaches. A skipped `tests.rs` must be declared
 /// test-only by its parent (`#[cfg(test)]` on the line above `mod tests;`), and product code may pull in no source
 /// through `#[path]` (bare or inside `cfg_attr`) or `include!`, so nothing outside the scanned files can hide a write
-/// (#715 LOW-1).
+/// (#715 LOW-1). Those two are matched with every whitespace character removed, across lines, since Rust allows
+/// whitespace between their tokens. An identifier built by a macro (`paste`, `concat_idents!`) is out of reach: storage
+/// has no `paste` in its graph, `concat_idents!` is unstable, and `macro_rules!` cannot form a new identifier, so every
+/// call to a write method spells its name in the source. `include_str!` and `include_bytes!` pull in data, never code.
 #[test]
 fn no_write_path_reaches_an_opened_pool() {
     fn rs_files(dir: &std::path::Path, out: &mut Vec<std::path::PathBuf>) {
@@ -767,15 +770,119 @@ fn no_write_path_reaches_an_opened_pool() {
             }
         }
     }
-    // A file's product lines: comment lines dropped, and the file cut at a top-level inline `#[cfg(test)] mod tests {`
-    // (engines.rs), which must be the file's last item: after it, only its own closing brace may sit at column 0, so
-    // the cut can never hide product code.
-    let code_lines = |src: &str| -> Vec<(usize, String)> {
+    // Comments removed (each replaced by one space, line breaks kept), with string and char literals copied whole, so a
+    // comment between two tokens cannot split a needle (lane nv-stx's #715 MED-B (i)). A mis-lexed literal can only
+    // remove text from this copy, and the needles are matched against the copy with comments left in as well.
+    fn strip_comments(src: &str) -> String {
+        let c: Vec<char> = src.chars().collect();
+        let ident = |ch: char| ch.is_alphanumeric() || ch == '_';
+        let mut out = String::with_capacity(src.len());
+        let mut i = 0;
+        while i < c.len() {
+            let at = |k: usize| c.get(i + k).copied();
+            if at(0) == Some('/') && at(1) == Some('/') {
+                while i < c.len() && c[i] != '\n' {
+                    i += 1;
+                }
+                out.push(' ');
+            } else if at(0) == Some('/') && at(1) == Some('*') {
+                // block comments nest in Rust
+                let mut depth = 0usize;
+                while i < c.len() {
+                    if c[i] == '/' && c.get(i + 1) == Some(&'*') {
+                        depth += 1;
+                        i += 2;
+                    } else if c[i] == '*' && c.get(i + 1) == Some(&'/') {
+                        depth = depth.saturating_sub(1);
+                        i += 2;
+                        if depth == 0 {
+                            break;
+                        }
+                    } else {
+                        if c[i] == '\n' {
+                            out.push('\n');
+                        }
+                        i += 1;
+                    }
+                }
+                out.push(' ');
+            } else if at(0) == Some('r')
+                && matches!(at(1), Some('"' | '#'))
+                && (i == 0 || !ident(c[i - 1]) || (c[i - 1] == 'b' && (i < 2 || !ident(c[i - 2]))))
+            {
+                // a raw string (`r"..."`, `r#"..."#`, `br"..."`), copied to its close; `r#ident` is plain text
+                let mut j = i + 1;
+                let mut hashes = 0;
+                while c.get(j) == Some(&'#') {
+                    hashes += 1;
+                    j += 1;
+                }
+                if c.get(j) != Some(&'"') {
+                    out.push(c[i]);
+                    i += 1;
+                    continue;
+                }
+                j += 1;
+                while j < c.len() {
+                    if c[j] == '"' && (1..=hashes).all(|h| c.get(j + h) == Some(&'#')) {
+                        j += 1 + hashes;
+                        break;
+                    }
+                    j += 1;
+                }
+                let end = j.min(c.len());
+                out.extend(&c[i..end]);
+                i = end;
+            } else if at(0) == Some('"') {
+                let mut j = i + 1;
+                while j < c.len() && c[j] != '"' {
+                    if c[j] == '\\' {
+                        j += 1;
+                    }
+                    j += 1;
+                }
+                let end = (j + 1).min(c.len());
+                out.extend(&c[i..end]);
+                i = end;
+            } else if at(0) == Some('\'') && (at(1) == Some('\\') || at(2) == Some('\'')) {
+                // a char literal (`'x'`, `'\n'`, `'\''`, `'"'`); a lifetime (`'a`) is plain text
+                let mut j = if at(1) == Some('\\') { i + 3 } else { i + 2 };
+                while j < c.len() && c[j] != '\'' {
+                    j += 1;
+                }
+                let end = (j + 1).min(c.len());
+                out.extend(&c[i..end]);
+                i = end;
+            } else {
+                out.push(c[i]);
+                i += 1;
+            }
+        }
+        out
+    }
+    // A file's product lines: comment lines dropped. Only engines.rs, whose inline tests name a write path, is cut at its
+    // top-level inline `#[cfg(test)] mod tests {`: it must hold exactly one such pair (a string literal holding those
+    // lines cannot move the cut, lane nv-stx's #715 MED-C), and it must be the file's last item: after it, only its
+    // own closing brace may sit at column 0, so the cut can never hide product code. Every other file is read whole.
+    let code_lines = |f: &std::path::Path, src: &str| -> Vec<(usize, String)> {
         let lines: Vec<&str> = src.lines().collect();
-        let cut = lines
+        let pairs: Vec<usize> = lines
             .windows(2)
-            .position(|w| w[0] == "#[cfg(test)]" && w[1] == concat!("mod tests ", "{"))
-            .unwrap_or(lines.len());
+            .enumerate()
+            .filter(|(_, w)| w[0] == "#[cfg(test)]" && w[1] == concat!("mod tests ", "{"))
+            .map(|(i, _)| i)
+            .collect();
+        let cut = if f.file_name().is_some_and(|n| n == "engines.rs") {
+            assert_eq!(
+                pairs.len(),
+                1,
+                "{}: the inline test module's start must appear exactly once",
+                f.display()
+            );
+            pairs[0]
+        } else {
+            lines.len()
+        };
         for l in lines.iter().skip(cut + 2) {
             assert!(
                 l.is_empty() || l.starts_with(' ') || *l == "}",
@@ -863,7 +970,8 @@ fn no_write_path_reaches_an_opened_pool() {
             continue;
         }
         scanned += 1;
-        for (n, line) in code_lines(&std::fs::read_to_string(f).unwrap()) {
+        let lines = code_lines(f, &std::fs::read_to_string(f).unwrap());
+        for (n, line) in &lines {
             for (needle, _, _) in needles {
                 assert!(
                     !line.contains(needle),
@@ -871,22 +979,43 @@ fn no_write_path_reaches_an_opened_pool() {
                     f.display()
                 );
             }
-            // no product source outside the scanned files: no `#[path]` module (also inside `cfg_attr`, where the
-            // attribute is only `path = "..."`) and no `include!` of code
+        }
+        // no product source outside the scanned files: no `#[path]` module (also inside `cfg_attr`, where the
+        // attribute is only `path = "..."`) and no `include!` of code. Rust allows whitespace and line breaks between
+        // these tokens (`# [ path`, `include ! (`, a `path` / `=` / `"..."` split over lines), so the needles are
+        // matched against the file's product code with every whitespace character removed, across lines (#715 W1-W5),
+        // both with comments left in and with them removed (MED-B (i): `path /* c */ = ".."`)
+        let product = lines
+            .iter()
+            .map(|(_, l)| l.as_str())
+            .collect::<Vec<_>>()
+            .join("\n");
+        let stripped = strip_comments(&product);
+        // no `include` identifier at all: not `include!` in any spacing, and not a renamed import of it either
+        // (MED-B (ii): `use std::include as q;`); storage's product code has no other use of the word
+        assert!(
+            !stripped
+                .split(|ch: char| !(ch.is_alphanumeric() || ch == '_'))
+                .any(|w| w == concat!("incl", "ude")),
+            "{}: product code names the `include` macro, which pulls in a source the scan does not read",
+            f.display()
+        );
+        for text in [&product, &stripped] {
+            let squashed: String = text.chars().filter(|c| !c.is_whitespace()).collect();
             for pull in [
                 concat!("#[pa", "th"),
-                concat!("pa", "th = \""),
                 concat!("pa", "th=\""),
-                // the raw-string forms (`r"..."`, `r#"..."#`), never a bare `r`, which an ordinary `let path = root` has
-                concat!("pa", "th = r\""),
-                concat!("pa", "th = r#"),
+                // the raw-string forms (`r"..."`, `r#"..."#`), never a bare `r`, which an ordinary `let path = root`
+                // has
                 concat!("pa", "th=r\""),
                 concat!("pa", "th=r#"),
                 concat!("incl", "ude!("),
+                concat!("incl", "ude!{"),
+                concat!("incl", "ude!["),
             ] {
                 assert!(
-                    !line.contains(pull),
-                    "{}:{n}: product code pulls in a source the scan does not read ({pull}): {line}",
+                    !squashed.contains(pull),
+                    "{}: product code pulls in a source the scan does not read ({pull}, whitespace removed)",
                     f.display()
                 );
             }
@@ -894,8 +1023,53 @@ fn no_write_path_reaches_an_opened_pool() {
     }
     assert!(scanned >= 10, "harness: scanned {scanned} source files");
     assert!(skipped >= 5, "harness: checked {skipped} test files");
+    // The compiler's own list, an independent oracle (lane nv-stx's #715 MED-B): rustc's dep-info for this test binary
+    // names every source file it read, through any `#[path]`, `include!` or renamed macro, however it is spelled. Each
+    // must be a file this scan read, the manifest `main.rs`'s tests read with `include_str!`, or a file under the crate's
+    // `tests/` directory: the support module `meta_host/tests.rs` names with `#[path]` and the vectors test files read
+    // with `include_str!`. Only test code reaches `tests/`, since product code may name neither `include` nor `#[path]`
+    // (the text checks above, which also cover code a `cfg` leaves out of the test build).
+    let canon = |p: &std::path::Path| {
+        std::fs::canonicalize(p).unwrap_or_else(|e| panic!("harness: {}: {e}", p.display()))
+    };
+    let mut known: Vec<std::path::PathBuf> = files.iter().map(|p| canon(p)).collect();
+    known.push(canon(&crate_dir.join("Cargo.toml")));
+    let test_dir = canon(&crate_dir.join("tests"));
+    let exe = std::env::current_exe().expect("harness: the test binary's path");
+    let dep_file = exe.with_extension("d");
+    let dep_info = std::fs::read_to_string(&dep_file)
+        .unwrap_or_else(|e| panic!("harness: dep-info {}: {e}", dep_file.display()));
+    let rule = dep_info
+        .lines()
+        .find(|l| !l.starts_with('#') && l.contains(": "))
+        .expect("harness: a dep-info rule");
+    let (_, deps) = rule.split_once(": ").expect("harness: a dep-info rule");
+    let read: Vec<std::path::PathBuf> = deps
+        .replace("\\ ", "\u{0}")
+        .split_whitespace()
+        .map(|d| {
+            let p = std::path::PathBuf::from(d.replace('\u{0}', " "));
+            canon(&if p.is_relative() { ws.join(p) } else { p })
+        })
+        .collect();
+    let this_file = canon(&crate_dir.join("src/pools/tests.rs"));
+    assert!(
+        read.len() >= 10 && read.contains(&this_file),
+        "harness: dep-info {} names {} files, this file among them: {}",
+        dep_file.display(),
+        read.len(),
+        read.contains(&this_file)
+    );
+    for p in &read {
+        assert!(
+            known.contains(p) || p.starts_with(&test_dir),
+            "the compiler read {}, a source this scan does not read",
+            p.display()
+        );
+    }
     // the opened store: moved once, into the GET engine, and never cloned
-    let pools = code_lines(&std::fs::read_to_string(crate_dir.join("src/pools.rs")).unwrap());
+    let pools_rs = crate_dir.join("src/pools.rs");
+    let pools = code_lines(&pools_rs, &std::fs::read_to_string(&pools_rs).unwrap());
     let moved = pools
         .iter()
         .filter(|(_, l)| l.contains(concat!("GetEngine::start(meta, Arc::new(", "store)")))
