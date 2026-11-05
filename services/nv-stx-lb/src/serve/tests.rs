@@ -47,7 +47,7 @@ use nv_stx_identity::keystore::ServiceKeyStore as _;
 static ALLOC: nv_stx_alloc_count::CountingAlloc = nv_stx_alloc_count::CountingAlloc;
 
 /// The SNI name in the fixture leaf's SAN (`fixtures::service_id`).
-const NAME: &str = "lb.bed.invalid";
+pub(crate) const NAME: &str = "lb.bed.invalid";
 
 fn rt() -> tokio::runtime::Runtime {
     tokio::runtime::Builder::new_current_thread()
@@ -97,7 +97,7 @@ impl CertResolver for One {
 }
 
 /// nv-stx-net's `tls.s3` configuration over [`One`], and the issuer the client trusts.
-fn acceptor() -> (TlsAcceptor, CertificateDer<'static>) {
+pub(crate) fn acceptor() -> (TlsAcceptor, CertificateDer<'static>) {
     let id = id();
     let key = rustls::crypto::aws_lc_rs::default_provider()
         .key_provider
@@ -113,7 +113,7 @@ fn acceptor() -> (TlsAcceptor, CertificateDer<'static>) {
     (TlsAcceptor::from(Arc::new(cfg)), issuer)
 }
 
-fn connector(issuer: &CertificateDer<'static>) -> TlsConnector {
+pub(crate) fn connector(issuer: &CertificateDer<'static>) -> TlsConnector {
     let mut roots = rustls::RootCertStore::empty();
     roots.add(issuer.clone()).expect("anchor");
     let mut c = rustls::ClientConfig::builder_with_provider(Arc::new(
@@ -223,7 +223,7 @@ fn short(handshake_ms: u64, head_ms: u64) -> Limits {
     }
 }
 
-fn name() -> ServerName<'static> {
+pub(crate) fn name() -> ServerName<'static> {
     ServerName::try_from(NAME).expect("name")
 }
 
@@ -1544,6 +1544,7 @@ fn cfg(interface: &str, address: &str, port: u16) -> LbConfig {
             s3_key: PathBuf::from("/x"),
             admission_result: PathBuf::from("/x"),
             admission_signers: PathBuf::from("/x"),
+            endpoints: None,
         },
         topology: Topology {
             site: "bed".into(),
@@ -1551,6 +1552,7 @@ fn cfg(interface: &str, address: &str, port: u16) -> LbConfig {
             server: "lb".into(),
         },
         generation: 3,
+        release: [0xAB; 32],
     }
 }
 
@@ -1677,4 +1679,10 @@ fn the_limits_are_seam_07s() {
     );
     assert_eq!(num("Header block total") * 1024, HEADER_BLOCK_MAX as u64);
     assert!(l.handshakes >= 2 && l.handshake_queue == 1_024);
+    // P5-3d-2: the keep-alive bounds of the S3 front end
+    assert_eq!(num("Idle keep-alive between requests"), l.idle.as_secs());
+    assert_eq!(
+        num("Requests per connection") as usize,
+        l.requests_per_connection
+    );
 }

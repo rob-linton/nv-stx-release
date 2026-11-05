@@ -496,8 +496,10 @@ enum Phase {
     Handshake(Budget),
     /// Until the head is read: record-granular reads, within the held-bytes bound.
     Head(HeadPhase),
-    /// After the head: a pass-through.
-    Open,
+    /// After the head: a pass-through. (P5-3d-2) The head phase is kept, paused, with its tracker and record cursor,
+    /// so a keep-alive connection's next head re-enters it ([`Replay::head_again`]); a read while open drops it,
+    /// since the cursor no longer follows the records, and the connection can then read no further head.
+    Open(Option<HeadPhase>),
 }
 
 impl Phase {
@@ -508,7 +510,7 @@ impl Phase {
             // process_new_packets), so an armed reset at a record boundary is exact
             Phase::Handshake(b) => b.held.begin_read(b.header_at == 0 && !b.header_charged),
             Phase::Head(h) => h.held.begin_read(h.header_at == 0 && !h.header_charged),
-            Phase::Open => {}
+            Phase::Open(_) => {}
         }
     }
 
@@ -523,7 +525,7 @@ impl Phase {
                 h.consumed(bytes);
                 held::note_read(bytes.len());
             }
-            Phase::Open => {}
+            Phase::Open(_) => {}
         }
     }
 }
@@ -535,8 +537,6 @@ pub(crate) struct Replay<S> {
     prefix: [u8; PREFIX_LEN],
     at: usize,
     phase: Phase,
-    /// The held-bytes bound ([`HELD_BELOW`] unless [`Replay::held_below`] lowers it).
-    held_below: usize,
     inner: S,
 }
 
@@ -549,15 +549,14 @@ impl<S> Replay<S> {
             prefix,
             at: 0,
             phase: Phase::Handshake(Budget::new(HELD_BELOW)),
-            held_below: HELD_BELOW,
             inner,
         }
     }
 
     /// Sets the held-bytes bound of both phases (`Limits::held_below`; the wiring tests lower it). Called before the
-    /// first read: it starts the tracker afresh.
+    /// first read: it starts the tracker afresh. The bound lives in the tracker only (#683 review LOW: no second copy
+    /// that nothing reads).
     pub(crate) fn held_below(mut self, below: usize) -> Self {
-        self.held_below = below;
         if let Phase::Handshake(b) = &mut self.phase {
             b.held = HeldBytes::handshake(below);
         }
@@ -567,7 +566,7 @@ impl<S> Replay<S> {
     /// Ends the handshake-phase budget and starts the head phase: called once rustls reports the handshake complete.
     /// The tracker is handed over with what it holds; it is never reset here.
     pub(crate) fn handshake_done(&mut self) {
-        let head = match core::mem::replace(&mut self.phase, Phase::Open) {
+        let head = match core::mem::replace(&mut self.phase, Phase::Open(None)) {
             Phase::Handshake(b) => {
                 let server_encrypted = b.server_encrypted;
                 let head = HeadPhase::after(b);
@@ -575,19 +574,42 @@ impl<S> Replay<S> {
                 head
             }
             Phase::Head(h) => h,
-            Phase::Open => {
-                // `Open` is the terminal state `head_done` sets; a call after it is a caller bug. It stays `Open`:
-                // the tracker is never re-created.
+            Phase::Open(paused) => {
+                // `Open` is the state `head_done` sets; a call after it is a caller bug. It stays `Open`: the tracker
+                // is never re-created.
                 debug_assert!(false, "handshake_done after head_done");
+                self.phase = Phase::Open(paused);
                 return;
             }
         };
         self.phase = Phase::Head(head);
     }
 
-    /// Ends the head phase: called once the head is read. From then on reads pass straight through.
+    /// Ends the head phase: called once the head is read. From then on reads pass straight through, and the head
+    /// phase waits, paused, for [`Replay::head_again`].
     pub(crate) fn head_done(&mut self) {
-        self.phase = Phase::Open;
+        self.phase = match core::mem::replace(&mut self.phase, Phase::Open(None)) {
+            Phase::Head(h) => Phase::Open(Some(h)),
+            other => other,
+        };
+    }
+
+    /// (P5-3d-2) Re-enters the head phase before a keep-alive connection's next head: the same tracker, with what it
+    /// holds, and the same record cursor (SEAM-07 §3.3 "rustls receive-buffer use before the SigV4 verdict", 0.5:
+    /// every head read is pre-authentication). `false` when no head phase can be re-entered (still in the handshake,
+    /// or a read passed through while open): the caller then reads no further head and closes.
+    pub(crate) fn head_again(&mut self) -> bool {
+        match core::mem::replace(&mut self.phase, Phase::Open(None)) {
+            // SEAM-07 INV-S3-07: the bound holds for every head of a connection, never only the first
+            Phase::Open(Some(h)) | Phase::Head(h) => {
+                self.phase = Phase::Head(h);
+                true
+            }
+            other => {
+                self.phase = other;
+                false
+            }
+        }
     }
 
     /// `n` plaintext bytes were taken from rustls during the head read.
@@ -632,7 +654,7 @@ impl<S: AsyncRead + Unpin> AsyncRead for Replay<S> {
                 Err(r) => return Poll::Ready(Err(io::Error::other(HandshakeRefused(r)))),
                 Ok(w) => w.min(buf.remaining()),
             },
-            Phase::Open => buf.remaining(),
+            Phase::Open(_) => buf.remaining(),
         };
         let rest = this.prefix.get(this.at..).unwrap_or_default();
         if !rest.is_empty() {
@@ -642,7 +664,9 @@ impl<S: AsyncRead + Unpin> AsyncRead for Replay<S> {
             this.phase.consumed(chunk);
             return Poll::Ready(Ok(()));
         }
-        if let Phase::Open = this.phase {
+        if let Phase::Open(paused) = &mut this.phase {
+            // a read the head phase does not follow: its record cursor is lost, so no further head is read
+            *paused = None;
             return Pin::new(&mut this.inner).poll_read(cx, buf);
         }
         let dst = buf.initialize_unfilled_to(limit);

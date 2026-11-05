@@ -78,6 +78,10 @@ impl<S> HeadSource for TlsSide<tokio_rustls::server::TlsStream<Replay<S>>> {
 /// Reads into `buf` (of [`HEAD_MAX`] bytes) until the end-of-head marker, the cap or EOF; returns how far it got and
 /// the bytes read. It takes one plaintext chunk at a time and reports each take to `r` ([`HeadSource`]).
 ///
+/// (P5-3d-2, plan D2 "Carry-over") It consumes only through the end-of-head marker: the bytes after it (a pipelined
+/// next request) stay unread in the transport for the next head read, and the copies of them that landed in `buf` are
+/// wiped there. A one-response connection reads nothing more, so its behaviour is unchanged.
+///
 /// # Errors
 /// The transport's read error.
 pub(crate) async fn read_head<R: AsyncBufRead + Unpin + HeadSource>(
@@ -97,15 +101,24 @@ pub(crate) async fn read_head<R: AsyncBufRead + Unpin + HeadSource>(
         if let (Some(dst), Some(src)) = (free.get_mut(..n), chunk.get(..n)) {
             dst.copy_from_slice(src);
         }
-        r.consume(n);
-        r.returned(n);
         // the marker may straddle two reads
         let from = len.saturating_sub(END_OF_HEAD.len().saturating_sub(1));
-        len = len.saturating_add(n);
-        if buf
-            .get(from..len)
-            .is_some_and(|w| w.windows(END_OF_HEAD.len()).any(|x| x == END_OF_HEAD))
-        {
+        let end = len.saturating_add(n);
+        let marker_end = buf.get(from..end).and_then(|w| {
+            w.windows(END_OF_HEAD.len())
+                .position(|x| x == END_OF_HEAD)
+                .map(|p| from.saturating_add(p).saturating_add(END_OF_HEAD.len()))
+        });
+        // SEAM-07 INV-S3-05: the head ends at its marker; a pipelined request's bytes are the next head's, checked on
+        // their own, never dropped and never read as part of this one
+        let take = marker_end.map_or(n, |m| m.saturating_sub(len));
+        if let Some(beyond) = buf.get_mut(len.saturating_add(take)..end) {
+            beyond.zeroize();
+        }
+        r.consume(take);
+        r.returned(take);
+        len = len.saturating_add(take);
+        if marker_end.is_some() {
             return Ok((Head::Complete, len));
         }
     }
@@ -296,7 +309,7 @@ pub(crate) fn head_outcome(e: &std::io::Error) -> Outcome {
 }
 
 /// Reads what the client still sends after the response, within the drain bounds, then closes.
-async fn drain(mut tcp: TcpStream, limits: Limits) {
+pub(crate) async fn drain(mut tcp: TcpStream, limits: Limits) {
     let mut sink = vec![0u8; DRAIN_BUFFER];
     let mut left = limits.drain_bytes;
     let _ = tokio::time::timeout(limits.drain, async {
@@ -310,17 +323,21 @@ async fn drain(mut tcp: TcpStream, limits: Limits) {
     .await;
 }
 
-/// One connection: the gate's handshake permit, TLS, the head, the 503 with a freshly minted `RequestId` drawn from
-/// `entropy`, the close. `permit` holds the connection's place in the gate until the end.
-pub(crate) async fn connection<E: IdEntropy>(
+/// The TLS side of an `lb.s3` connection once its handshake completed: the head phase is open.
+pub(crate) type Tls = TlsSide<tokio_rustls::server::TlsStream<Replay<TcpStream>>>;
+
+/// The gate's handshake permit, the first-record check and the TLS handshake, within the handshake deadline (P5-3d-0,
+/// shared by the not-ready connection and, from P5-3d-2, the S3 front end's). On success the head phase is open and
+/// rustls's send buffer is bounded.
+///
+/// # Errors
+/// The [`Outcome`] of a refused or failed handshake; the connection is already closed.
+pub(crate) async fn handshake(
     tcp: TcpStream,
     acceptor: TlsAcceptor,
     gate: Arc<Gate>,
     limits: Limits,
-    permit: ConnPermit,
-    mut entropy: E,
-) -> Outcome {
-    let _permit = permit;
+) -> Result<Tls, Outcome> {
     // SEAM-12 INV-NET-18: interim lb-local deadlines (SEAM-07 §3.3): the handshake within 10 s of accept, the wait for
     // a handshake permit included
     let handshake = tokio::time::timeout(limits.handshake, async {
@@ -371,12 +388,33 @@ pub(crate) async fn connection<E: IdEntropy>(
     .await;
     let mut tls = match handshake {
         Ok(Ok(s)) => s,
-        Ok(Err(o)) => return o,
-        Err(_) => return Outcome::HandshakeTimeout,
+        Ok(Err(o)) => return Err(o),
+        Err(_) => return Err(Outcome::HandshakeTimeout),
     };
     if let Some(s) = tls.get_mut() {
         s.get_mut().1.set_buffer_limit(Some(SEND_BUFFER_LIMIT));
     }
+    Ok(tls)
+}
+
+/// One connection: the gate's handshake permit, TLS, the head, the 503 with a freshly minted `RequestId` drawn from
+/// `entropy`, the close. `permit` holds the connection's place in the gate until the end.
+pub(crate) async fn connection<E: IdEntropy>(
+    tcp: TcpStream,
+    acceptor: TlsAcceptor,
+    gate: Arc<Gate>,
+    limits: Limits,
+    permit: ConnPermit,
+    mut entropy: E,
+) -> Outcome {
+    let _permit = permit;
+    // boxed: the handshake's own state (its arguments, the first-record prefix, the accept future's handle) lives on
+    // the heap until the handshake ends, never inline beside the head buffer's state in this future
+    // (`the_connection_future_holds_no_rustls_state_inline`)
+    let mut tls = match Box::pin(handshake(tcp, acceptor, gate, limits)).await {
+        Ok(t) => t,
+        Err(o) => return o,
+    };
     let mut buf = vec![0u8; HEAD_MAX];
     // the head deadline starts when the handshake completes
     let head = tokio::time::timeout(limits.head, read_head(&mut tls, &mut buf)).await;
