@@ -16,8 +16,10 @@
 //! - **Fail-closed additions** (the safest reading; reported): rule 0 also requires the chain to start at seq 1 when
 //!   it has frames; rules 2 and 3 also require exactly one snapshot, `audit-<S>` present and no `audit-` below it;
 //!   rule 4 requires `audit-<S_new>` present; rules 1, 1b, 2 and 4 require the newest snapshot's coverage
-//!   (kept + moved + dropped = 1..=S exactly). The `audit-` files at or below T are read whole at open (bounded by the
-//!   audit share); streaming them is owed.
+//!   (kept + moved + dropped = 1..=S exactly). Every file is read whole at open: the peak is the three shares' file
+//!   bytes (`AUDIT_BUDGET` + `JOURNAL_BUDGET` + `RESERVE_BUDGET` = 11,534,336 B). The streaming open (frame by frame,
+//!   peak buffer ≤ `HEADER_LEN` + `MAX_PAYLOAD`) and T11 green are preconditions of WP-D0-05 S4c-2d (nv-stx's F7
+//!   ruling); nothing outside tests opens the journal before it.
 
 use std::collections::BTreeMap;
 use std::fs;

@@ -1786,6 +1786,68 @@ fn ct_dep_10_audit_half_open_failures() {
     assert_eq!(s.read_only(), None, "not latched: the retry opens writable");
 }
 
+/// Gate LOW (`write_audit`): a compaction stopped before the `audit-` rename (the `audit.rename` failpoint) leaves
+/// `audit-<S>.nvj.tmp` behind. DENY-side oracle: the temp file is there and the store stays writable. PRESERVE: a retry
+/// in the same session, at the same S, compacts (before the fix it failed `create_new` with EEXIST until the next open)
+/// and leaves no temp file; the reopen is writable with every audit record kept.
+#[test]
+fn ct_dep_10_a_retry_after_a_failed_audit_rename_compacts() {
+    let d = dirs("rename-retry");
+    build(&d, 6);
+    // the step number of `audit.rename`, from an uncrashed run on a copy
+    let k = {
+        let c = copy_dirs(&d, "rename-retry-probe");
+        let mut s = open(&c);
+        failpoint::arm(u64::MAX);
+        s.compact(&[&LAST])
+            .unwrap()
+            .expect("harness: the probe compacts");
+        let labels = failpoint::labels();
+        failpoint::arm(0);
+        labels.iter().position(|l| *l == "audit.rename").unwrap() as u64 + 1
+    };
+    let mut s = open(&d);
+    let pre_audit = audit_of(&s);
+    failpoint::arm(k);
+    let r = s.compact(&[&LAST]);
+    let labels = failpoint::labels();
+    failpoint::arm(0);
+    assert_eq!(labels.last(), Some(&"audit.rename"), "harness: {labels:?}");
+    assert!(matches!(r, Err(PersistError::Io(_))), "{r:?}");
+    assert_eq!(
+        s.read_only(),
+        None,
+        "a failure before the snapshot stays writable"
+    );
+    let tmps = |d: &Dirs| -> Vec<String> {
+        fs::read_dir(&d.a)
+            .unwrap()
+            .map(|e| e.unwrap().file_name().to_string_lossy().into_owned())
+            .filter(|n| n.ends_with(".nvj.tmp"))
+            .collect()
+    };
+    assert_eq!(
+        tmps(&d).len(),
+        1,
+        "harness: the failed rename leaves its temp file"
+    );
+    let report = s
+        .compact(&[&LAST])
+        .unwrap()
+        .expect("the same-session retry compacts");
+    assert!(tmps(&d).is_empty(), "no temp file left");
+    assert_eq!(audit_seqs(&d), vec![report.snapshot_seq]);
+    assert_eq!(audit_of(&s), pre_audit);
+    drop(s);
+    let s = open(&d);
+    assert_eq!(s.read_only(), None);
+    assert_eq!(
+        audit_of(&s),
+        pre_audit,
+        "every audit record kept across the reopen"
+    );
+}
+
 /// The max pairing of U8 (plan §8.2): the largest `0x8060` golden (273-byte frame) as a template with the offset of
 /// its one generation field, and the largest J1 golden event (587-byte frame).
 fn max_pairing() -> (Vec<u8>, usize, Vec<u8>) {

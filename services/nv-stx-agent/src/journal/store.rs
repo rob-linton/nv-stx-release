@@ -1825,6 +1825,15 @@ impl Store {
             if failpoint::fault(failpoint::Fault::AuditWrite) {
                 return Err(io::Error::from_raw_os_error(28));
             }
+            // A temp file left by a failed rename in this session is only ever ours, and no AuditRef or coverage
+            // depends on it: remove it, or a retry at the same S fails `create_new` with EEXIST until the next open.
+            // Part of this step (no tick of its own): a crash after it leaves no temp file, a state the open's tmp
+            // cleanup already covers, so the recorded crash states (REAL_043) stay the same.
+            if let Err(e) = fs::remove_file(&tmp)
+                && e.kind() != io::ErrorKind::NotFound
+            {
+                return Err(e);
+            }
             let mut t = OpenOptions::new().create_new(true).write(true).open(&tmp)?;
             t.write_all(bytes)?;
             tick("audit.tmp.sync")?;
