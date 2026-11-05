@@ -382,8 +382,8 @@ def fio(argv, m):
     JSON as fio prints it: `jobs[0].<rw>.bw_bytes` (write 1.8e9, read 2.4e9 B/s) and `disk_util` for the device under
     the file. Each pass's entry has both counters above zero (XFS metadata writes during a read), so judging a pass on
     the other pass's counter is visible. Modes, each naming the pass it hits (`write`|`read`) unless boolean:
-    `fio_disk` (another device name), `fio_zero_ios` (that pass's own counter 0), `fio_no_disk_util`, `fio_rc` (exit 1),
-    `fio_bad_json` (an error line, no JSON), `fio_zero_bw` (`bw_bytes` 0), `fio_keep_file` (the read pass leaves a
+    `fio_disk` (another device name), `fio_zero_ios` (that pass's own counter 0), `fio_no_disk_util`, `fio_rc` (exit 1 with the
+    JSON still printed, as fio on an I/O error), `fio_bad_json` (an error line, no JSON), `fio_zero_bw` (`bw_bytes` 0), `fio_keep_file` (the read pass leaves a
     non-empty directory where the file was, so the driver's removal fails)."""
     opt = dict(a[2:].split("=", 1) for a in argv if a.startswith("--") and "=" in a)
     rw, path = opt.get("rw"), opt.get("filename", "")
@@ -398,9 +398,10 @@ def fio(argv, m):
             write(os.path.join(path, "held"), "x\n")
     else:
         return 1
-    if m.get("fio_rc") == rw:
+    failed = m.get("fio_rc") == rw
+    if failed:
+        # as fio on an I/O error: the error on stderr, the job's JSON still printed (with its error), exit 1
         print("fio: io_u error on file: Input/output error", file=sys.stderr)
-        return 1
     if m.get("fio_bad_json") == rw:
         print("fio: error: no JSON for this pass")
         return 0
@@ -409,14 +410,14 @@ def fio(argv, m):
     if m.get("fio_zero_ios") == rw:
         own = 0
     ios = {"write_ios": own, "read_ios": other} if rw == "write" else {"read_ios": own, "write_ios": other}
-    job = {"jobname": "g1a", "error": 0, "read": {"bw_bytes": 0, "io_bytes": 0},
+    job = {"jobname": "g1a", "error": 5 if failed else 0, "read": {"bw_bytes": 0, "io_bytes": 0},
            "write": {"bw_bytes": 0, "io_bytes": 0}}
     job[rw] = {"bw_bytes": int(bw), "io_bytes": 8 << 30}
     out = {"fio version": "fio-3.36", "jobs": [job]}
     if not m.get("fio_no_disk_util"):
         out["disk_util"] = [{"name": m.get("fio_disk", "nvme1n1"), **ios, "util": 99.1}]
     print(json.dumps(out, indent=1))
-    return 0
+    return 1 if failed else 0
 
 
 def ip(host, argv, m):

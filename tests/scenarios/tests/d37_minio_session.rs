@@ -1882,13 +1882,19 @@ fn deny_stage_a_without_io_on_the_data_device_stops() {
 #[test]
 fn deny_stage_a_unreadable_fio_or_a_left_file_stops() {
     let cases: Vec<(&str, Value, &str, &str)> = vec![
+        // fio exits 1 with its JSON printed (an I/O error): the guard verdict decides, not the JSON
         (
             "rcw",
             json!({"fio_rc": "write"}),
             "stage-a.fio",
-            "write pass",
+            "write pass: the guarded fio run ended workload-failed",
         ),
-        ("rcr", json!({"fio_rc": "read"}), "stage-a.fio", "read pass"),
+        (
+            "rcr",
+            json!({"fio_rc": "read"}),
+            "stage-a.fio",
+            "read pass: the guarded fio run ended workload-failed",
+        ),
         (
             "jsw",
             json!({"fio_bad_json": "write"}),
