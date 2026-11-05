@@ -1462,6 +1462,31 @@ fn ct_dep_10_forged_states_are_read_only() {
     );
     assert_eq!(layout::classify(&e.j, &e.a).unwrap(), Rule::Five, "(ii')");
     assert_read_only_unchanged(&e, "(ii')");
+    // (ii'') a stray marker segment below M1: the fixture in which clause (ii) alone fails (R8-2). In (ii) the missing
+    // S1 also fails (iv)'s base, and in (ii') the upper marker also fails (i) and (iii), so neither isolates (ii)
+    let e = copy_dirs(&r4, "forged-ii3");
+    assert!(log_seqs(&e)[0] > 3, "harness: room below M1");
+    let low = Tombstone {
+        family: TOMBSTONE,
+        first_seq: 1,
+        last_seq: 1,
+        dropped: 1,
+    };
+    write_frames(
+        &e.j.join(log_name(2)),
+        &[
+            header(2, 0),
+            Frame {
+                flags: 0,
+                seq: 3,
+                record_type: TOMBSTONE,
+                payload_version: 1,
+                payload: tombstone::encode(&low),
+            },
+        ],
+    );
+    assert_eq!(layout::classify(&e.j, &e.a).unwrap(), Rule::Five, "(ii'')");
+    assert_read_only_unchanged(&e, "(ii'')");
     // (iii) a seq gap in (S1, S2]: a middle segment of the live run removed
     let e = copy_dirs(&r4, "forged-iii");
     let live = log_seqs(&e);
