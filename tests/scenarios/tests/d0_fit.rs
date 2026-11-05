@@ -1,35 +1,63 @@
 //! WP-D0-20 task 6 (MASTER_PLAN S1.20): the DEV-0 stack-fit harness `tests/benchmarks/dev0-fit/fit.py` and the shared
 //! fit load profile `tests/benchmarks/m0/fit-load.toml` (WP-M0-20 task 4; M0 plan §11 F06, F07, F90). Lane nv-stx2,
-//! 3 November 2026. Generic-host (ruling A); no run recorded. The rules are WP-M0-20's, as written.
+//! 3 November 2026; revised 5 November 2026 for nv-stx4's review of #672 (H1-H3, M1-M4, L1-L7). Generic-host (ruling
+//! A); no run recorded. The rules are WP-M0-20's, SEAM-19 §3.23's and #666's window rules, as written.
 //! - **PRESERVE:**
 //!   - plan resolves the preset concurrency, the pre-auth budget and the 1 % pace, and records the CP-007 gate and the
 //!     CP-008 job absent as AC-07 and AC-08 (the task 7 list), never simulated;
-//!   - a run meeting every measured condition is `Partial`, never `Fits`: absent phases, and telemetry owed with the
-//!     S3 binary. It carries the absent-component list (`absent.py check` passes) and figures split by group;
+//!   - a run meeting every measured condition, with every runnable phase sampled, one invocation per unit and a
+//!     throttle source that shows no signal, is `Partial`, never `Fits`. It carries the absent-component list
+//!     (`absent.py check` passes), figures split by group, and binds its inputs by SHA-256;
 //!   - the profile has every F06 element. The oracle is the F06 text in the M0 plan, not the profile.
 //! - **DENY:**
 //!   - Unfit: a MemAvailable dip below floor + reserve in one sample; a disk below its floor; a unit whose
-//!     memory.events `max` grew or whose peak reached `memory.max`; a 4 GiB peak over 1.05 × the 64 MiB comparator
-//!     (1.05 × exactly is met);
-//!   - `unavailable`, not met: an unlimited `memory.max`;
-//!   - NoData: a 6 s sampling gap; a baseline restart without a stable pre-run snapshot. With one, plus an OOM kill,
-//!     the restart is Unfit;
-//!   - a throttled unit is labelled and excluded (F90);
-//!   - plan with concurrency 0, or a profile missing an F06 phase, is exit 2;
+//!     memory.events `max` grew or whose in-run charge reached `memory.max`; a 4 GiB peak over 1.05 × the 64 MiB
+//!     comparator (1.05 × exactly is met), whether or not the unit's CFS quota throttled it;
+//!   - `unavailable`, not met: an unlimited `memory.max`; no throttle source; a compared phase with too few samples;
+//!   - NoData: a 6 s sampling gap; a heartbeat end; a phase without samples or with an unknown label; a restart
+//!     (a changed `InvocationID`, a counter that went down, a unit no longer active) without an OOM; a unit that is not
+//!     loaded or is in another cgroup; a thermal or frequency throttle signal; a source gone mid-run;
+//!   - a restart with an OOM observed is Unfit; a baseline restart is Unfit only when stable before the run;
+//!   - plan with concurrency 0, a profile missing an F06 phase, or a `[fits]` value that is a boolean, is exit 2;
 //!   - sample refuses a test override without FIT_TEST, and a stale heartbeat ends the run as NO DATA (3).
 //! - **Harness health:** python3 must run; otherwise NO DATA, never a pass. `fit.py` reads the profile with its own
 //!   strict TOML-subset reader (the CI builder's python has no `tomllib`). The reader also refuses a construct outside
-//!   the subset.
+//!   the subset. The digests the report binds are checked here with aws-lc-rs, an oracle independent of `fit.py`.
 #![allow(clippy::unwrap_used, clippy::expect_used, clippy::panic)]
 
 use serde_json::{Value, json};
 use std::path::{Path, PathBuf};
 use std::process::Command;
 use std::sync::atomic::{AtomicUsize, Ordering};
+use std::time::{Duration, Instant};
 
 static SEQ: AtomicUsize = AtomicUsize::new(0);
 const GIB: u64 = 1 << 30;
 const MIB: u64 = 1 << 20;
+/// The fixture's sample records: 1-3 comparator, 4-6 big PUT, 7-13 one per remaining runnable phase; 14 is the end.
+const LAST: usize = 13;
+const END: usize = 14;
+const PHASES: [&str; 13] = [
+    "big-put-comparator",
+    "big-put-comparator",
+    "big-put-comparator",
+    "big-put",
+    "big-put",
+    "big-put",
+    "matrix",
+    "multipart",
+    "tls-burst",
+    "mgmt-console-fanout",
+    "slow-reader",
+    "disconnect-put",
+    "disconnect-get",
+];
+const UNITS: [(&str, &str); 4] = [
+    ("agent", "nvstx.slice/agent"),
+    ("lb", "nvstx.slice/lb"),
+    ("storage", "nvstx.slice/storage"),
+    ("sshd", "system.slice/ssh.service"),
+];
 
 fn bench() -> PathBuf {
     PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("../benchmarks")
@@ -46,6 +74,14 @@ fn scratch(name: &str) -> PathBuf {
     d
 }
 
+fn sha256_hex(bytes: &[u8]) -> String {
+    aws_lc_rs::digest::digest(&aws_lc_rs::digest::SHA256, bytes)
+        .as_ref()
+        .iter()
+        .map(|b| format!("{b:02x}"))
+        .collect()
+}
+
 fn python_ok() {
     let o = Command::new("python3")
         .args(["-I", "-c", "import json, os, subprocess"])
@@ -54,7 +90,7 @@ fn python_ok() {
     assert!(o.status.success(), "NO DATA: python3 does not run: {o:?}");
 }
 
-fn fit(args: &[&str], env: &[(&str, &str)]) -> (i32, Value, String) {
+fn fit_cmd(args: &[&str], env: &[(&str, &str)]) -> Command {
     python_ok();
     let mut c = Command::new("python3");
     c.args(["-I", "-B"])
@@ -64,7 +100,11 @@ fn fit(args: &[&str], env: &[(&str, &str)]) -> (i32, Value, String) {
     for (k, v) in env {
         c.env(k, v);
     }
-    let o = c.output().unwrap();
+    c
+}
+
+fn fit(args: &[&str], env: &[(&str, &str)]) -> (i32, Value, String) {
+    let o = fit_cmd(args, env).output().unwrap();
     (
         o.status.code().unwrap_or(-1),
         serde_json::from_slice(&o.stdout).unwrap_or(Value::Null),
@@ -73,14 +113,17 @@ fn fit(args: &[&str], env: &[(&str, &str)]) -> (i32, Value, String) {
 }
 
 fn run_def(heartbeat: &Path) -> Value {
-    json!({"profile": "generic-host", "max_duration_s": 1800, "heartbeat_timeout_s": 15,
+    json!({"profile": "generic-host", "preset": "generic-default", "host_class": "generic-x86_64-nvme",
+           "max_duration_s": 1800, "heartbeat_timeout_s": 15,
            "heartbeat": {"source": heartbeat.display().to_string()},
            "mem_floor_bytes": GIB, "reserve_bytes": 256 * MIB,
            "disks": [{"path": "/data", "floor_bytes": 10 * GIB}],
            "units": [
-               {"name": "agent", "cgroup": "nvstx.slice/agent", "group": "core"},
-               {"name": "lb", "cgroup": "nvstx.slice/lb", "group": "role"},
-               {"name": "storage", "cgroup": "nvstx.slice/storage", "group": "role"},
+               {"name": "agent", "cgroup": "nvstx.slice/agent", "group": "core",
+                "systemd_unit": "nv-stx-agent.service"},
+               {"name": "lb", "cgroup": "nvstx.slice/lb", "group": "role", "systemd_unit": "nv-stx-lb.service"},
+               {"name": "storage", "cgroup": "nvstx.slice/storage", "group": "role",
+                "systemd_unit": "nv-stx-storage.service"},
                {"name": "sshd", "cgroup": "system.slice/ssh.service", "group": "baseline",
                 "systemd_unit": "ssh.service", "pre_run_stable_30min": false}]})
 }
@@ -89,50 +132,137 @@ fn unit(t: u64) -> Value {
     json!({"cpu_usage_usec": t * 1000, "nr_throttled": 0, "throttled_usec": 0,
            "memory_current": 100 * MIB, "memory_peak": 100 * MIB, "memory_max": GIB,
            "events_max": 0, "events_oom": 0, "events_oom_kill": 0,
-           "io_rbytes": t * 10, "io_wbytes": t * 20, "rss_bytes": 90 * MIB, "memlock_bytes": 4 * MIB})
+           "io_rbytes": t * 10, "io_wbytes": t * 20, "rss_bytes": 90 * MIB, "memlock_bytes": 4 * MIB,
+           "pinned_bytes": 2 * MIB, "unavailable": {}})
 }
 
-fn host() -> Value {
-    json!({"mem_available": 4 * GIB, "disk_free": {"/data": 100 * GIB}, "oom_kill": 0})
+/// The host at second `t`: cpu0 busy (80 %) at its maximum frequency, cpu1 idle (10 % busy) below it, as idle cores
+/// are on a real host; one cooling device that can signal (max_state 3) and one that cannot (max_state 0); the x86
+/// thermal-throttle counts steady.
+fn host(t: u64) -> Value {
+    json!({"mem_available": 4 * GIB, "disk_free": {"/data": 100 * GIB}, "oom_kill": 0,
+           "cpus": {"cpu0": {"cur_khz": 3_000_000, "max_khz": 3_000_000, "busy": 80 * t, "idle": 20 * t},
+                    "cpu1": {"cur_khz": 1_200_000, "max_khz": 3_000_000, "busy": 10 * t, "idle": 90 * t}},
+           "cooling": {"cooling_device0": {"cur": 0, "max": 3}, "cooling_device1": {"cur": 0, "max": 0}},
+           "throttle_counts": {"cpu0": {"core_throttle_count": 5, "package_throttle_count": 7}},
+           "unavailable": {}})
 }
 
-/// A healthy 9-sample run: comparator, big PUT, then the matrix, one sample per second.
+fn props(cgroup: &str, ingress: u64, egress: u64) -> Value {
+    json!({"LoadState": "loaded", "ActiveState": "active", "InvocationID": format!("inv-{}", cgroup.len()),
+           "NRestarts": "0", "IPAccounting": "yes", "IPIngressBytes": ingress.to_string(),
+           "IPEgressBytes": egress.to_string(), "ControlGroup": format!("/{cgroup}")})
+}
+
+fn systemd(ingress: u64, egress: u64) -> Value {
+    let mut m = serde_json::Map::new();
+    for (n, cg) in UNITS {
+        m.insert(n.to_owned(), props(cg, ingress, egress));
+    }
+    Value::Object(m)
+}
+
+/// A healthy run: every runnable phase sampled at 1 s (three samples each for the compared phases), one invocation
+/// per unit. `run_definition_sha256: "auto"` is replaced by `score` with the digest of the run definition it writes.
 fn samples() -> Vec<Value> {
-    let props = json!({"sshd": {"NRestarts": 0, "IPIngressBytes": 100, "IPEgressBytes": 200}});
     let mut v = vec![
         json!({"schema": "nv-stx.dev0.fit-samples.v1", "kind": "start", "t": 0.0,
-                            "systemd": props, "host": host()}),
+                            "run_definition_sha256": "auto", "fit_py_sha256": "sampler",
+                            "systemd": systemd(100, 200), "systemd_unavailable": {}, "host": host(0)}),
     ];
-    for t in 1..=9u64 {
-        let phase = match t {
-            1..=3 => "big-put-comparator",
-            4..=6 => "big-put",
-            _ => "matrix",
-        };
-        v.push(json!({"kind": "sample", "t": t as f64, "phase": phase, "host": host(),
+    for (i, phase) in PHASES.iter().enumerate() {
+        let t = i as u64 + 1;
+        v.push(json!({"kind": "sample", "t": t as f64, "phase": phase, "host": host(t),
                       "units": {"agent": unit(t), "lb": unit(t), "storage": unit(t), "sshd": unit(t)}}));
     }
-    v.push(json!({"kind": "end", "t": 10.0, "reason": "duration",
-                  "systemd": {"sshd": {"NRestarts": 0, "IPIngressBytes": 150, "IPEgressBytes": 260}},
-                  "host": host()}));
+    v.push(
+        json!({"kind": "end", "t": (END) as f64, "reason": "duration", "systemd": systemd(150, 260),
+                  "systemd_unavailable": {}, "host": host(END as u64)}),
+    );
+    assert_eq!(v.len(), END + 1);
     v
 }
 
-fn score(run: &Value, lines: &[Value]) -> (i32, Value, String) {
+/// Sets `units.<u>.<field>` in samples `from..=LAST`.
+fn set_from(s: &mut [Value], from: usize, u: &str, field: &str, v: Value) {
+    for line in &mut s[from..=LAST] {
+        line["units"][u][field] = v.clone();
+    }
+}
+
+struct Scored {
+    rc: i32,
+    doc: Value,
+    err: String,
+    run_sha: String,
+    samples_sha: String,
+}
+
+fn score_full(run: &Value, lines: &[Value]) -> Scored {
     let d = scratch("score");
     let (r, s) = (d.join("run.json"), d.join("s.jsonl"));
-    std::fs::write(&r, run.to_string()).unwrap();
+    let run_text = run.to_string();
+    std::fs::write(&r, &run_text).unwrap();
+    let run_sha = sha256_hex(run_text.as_bytes());
+    let mut lines = lines.to_vec();
+    if lines[0]["run_definition_sha256"] == "auto" {
+        lines[0]["run_definition_sha256"] = json!(run_sha);
+    }
     let body: String = lines.iter().map(|l| l.to_string() + "\n").collect();
-    std::fs::write(&s, body).unwrap();
-    let out = fit(&["score", r.to_str().unwrap(), s.to_str().unwrap()], &[]);
+    std::fs::write(&s, &body).unwrap();
+    let (rc, doc, err) = fit(&["score", r.to_str().unwrap(), s.to_str().unwrap()], &[]);
     std::fs::remove_dir_all(&d).unwrap();
-    out
+    Scored {
+        rc,
+        doc,
+        err,
+        run_sha,
+        samples_sha: sha256_hex(body.as_bytes()),
+    }
+}
+
+fn score(run: &Value, lines: &[Value]) -> (i32, Value, String) {
+    let o = score_full(run, lines);
+    (o.rc, o.doc, o.err)
 }
 
 fn status<'a>(doc: &'a Value, cond: &str) -> &'a str {
     doc["conditions"][cond]["status"]
         .as_str()
         .unwrap_or_else(|| panic!("no condition {cond}: {doc}"))
+}
+
+fn plan_args(profile: Option<&str>) -> Vec<String> {
+    let mut a = vec!["plan".to_owned()];
+    if let Some(p) = profile {
+        a.extend(["--profile".to_owned(), p.to_owned()]);
+    }
+    for x in [
+        "--concurrency",
+        "8",
+        "--preauth-budget",
+        "8",
+        "--line-rate-bps",
+        "1",
+    ] {
+        a.push(x.to_owned());
+    }
+    a
+}
+
+/// `plan` on the profile text with `from` replaced by `to`.
+fn plan_forked(from: &str, to: &str) -> (i32, Value, String) {
+    let d = scratch("forked");
+    let text = std::fs::read_to_string(bench().join("m0/fit-load.toml")).unwrap();
+    let forked = text.replace(from, to);
+    assert_ne!(forked, text, "{from:?} is not in the profile");
+    std::fs::write(d.join("p.toml"), forked).unwrap();
+    let p = d.join("p.toml").display().to_string();
+    let a = plan_args(Some(&p));
+    let a: Vec<&str> = a.iter().map(String::as_str).collect();
+    let out = fit(&a, &[]);
+    std::fs::remove_dir_all(&d).unwrap();
+    out
 }
 
 #[test]
@@ -150,7 +280,7 @@ fn plan_resolves_the_profile_and_records_the_absent_elements() {
         &[],
     );
     assert_eq!(rc, 0, "{err}");
-    let phase = |id: &str| {
+    let phase = |doc: &Value, id: &str| {
         doc["phases"]
             .as_array()
             .unwrap()
@@ -159,57 +289,53 @@ fn plan_resolves_the_profile_and_records_the_absent_elements() {
             .unwrap_or_else(|| panic!("no phase {id}"))
             .clone()
     };
-    assert_eq!(phase("matrix")["concurrency"], 64);
-    assert_eq!(phase("big-put")["concurrency"], 1);
-    assert_eq!(phase("big-put-comparator")["sizes"], json!([64 * MIB]));
-    assert_eq!(phase("tls-burst")["handshakes"], 256);
+    assert_eq!(phase(&doc, "matrix")["concurrency"], 64);
+    assert_eq!(phase(&doc, "big-put")["concurrency"], 1);
     assert_eq!(
-        phase("slow-reader")["pace_bps"],
+        phase(&doc, "big-put-comparator")["sizes"],
+        json!([64 * MIB])
+    );
+    // M3: the comparator PUT repeats for at least 5 s, so the 1 Hz sampler sees it
+    assert_eq!(phase(&doc, "big-put-comparator")["min_duration_s"], 5);
+    assert_eq!(phase(&doc, "tls-burst")["handshakes"], 256);
+    assert_eq!(
+        phase(&doc, "slow-reader")["pace_bps"],
         100_000_000,
         "1 % of line rate"
     );
     // the CP-007 gate and CP-008 job are absent from DEV-0: recorded with the task 7 IDs, never simulated
-    assert_eq!(phase("cp007-gate")["absent"], "AC-07");
-    assert_eq!(phase("cp008-job")["absent"], "AC-08");
-    assert!(phase("cp007-gate").get("ops").is_none());
+    assert_eq!(phase(&doc, "cp007-gate")["absent"], "AC-07");
+    assert_eq!(phase(&doc, "cp008-job")["absent"], "AC-08");
+    assert!(phase(&doc, "cp007-gate").get("ops").is_none());
     // DENY: concurrency 0, and a profile that lacks one of F06's phases
     for (k, v) in [("--concurrency", "0"), ("--preauth-budget", "0")] {
-        let mut a = vec![
-            "plan",
-            "--concurrency",
-            "8",
-            "--preauth-budget",
-            "8",
-            "--line-rate-bps",
-            "1",
-        ];
+        let mut a = plan_args(None);
         let i = a.iter().position(|x| *x == k).unwrap();
-        a[i + 1] = v;
+        a[i + 1] = v.to_owned();
+        let a: Vec<&str> = a.iter().map(String::as_str).collect();
         assert_eq!(fit(&a, &[]).0, 2, "{k} {v}");
     }
-    let d = scratch("forked");
-    let text = std::fs::read_to_string(bench().join("m0/fit-load.toml")).unwrap();
-    let forked = text.replace("id = \"big-put\"\n", "id = \"big-put-renamed\"\n");
-    assert_ne!(forked, text);
-    std::fs::write(d.join("p.toml"), forked).unwrap();
-    let p = d.join("p.toml").display().to_string();
-    let (rc, _, err) = fit(
-        &[
-            "plan",
-            "--profile",
-            &p,
-            "--concurrency",
-            "8",
-            "--preauth-budget",
-            "8",
-            "--line-rate-bps",
-            "1",
-        ],
-        &[],
-    );
+    let (rc, _, err) = plan_forked("id = \"big-put\"\n", "id = \"big-put-renamed\"\n");
     assert_eq!(rc, 2, "{err}");
     assert!(err.contains("big-put"), "{err}");
-    std::fs::remove_dir_all(&d).unwrap();
+    // L6: `1_00` is the integer 100 (TOML), never a float; PRESERVE paired with the plain `100` above
+    let (rc, doc, err) = plan_forked("parts = 100", "parts = 1_00");
+    assert_eq!(rc, 0, "{err}");
+    assert_eq!(phase(&doc, "multipart")["parts"], json!(100));
+    assert!(phase(&doc, "multipart")["parts"].is_u64());
+    // L6: a boolean, an underscore float and a zero count in [fits] are refused
+    for (from, to) in [
+        ("max_gap_s = 5 ", "max_gap_s = true "),
+        ("big_object_within = 0.05", "big_object_within = 0_0.05"),
+        ("min_phase_samples = 1", "min_phase_samples = 0"),
+        (
+            "compared_phase_min_samples = 3",
+            "compared_phase_min_samples = true",
+        ),
+    ] {
+        let (rc, _, err) = plan_forked(from, to);
+        assert_eq!(rc, 2, "{to}: {err}");
+    }
 }
 
 /// The profile carries every F06 element. The oracle is the F06 row of the M0 plan, parsed here: each element's words
@@ -252,6 +378,9 @@ fn the_profile_has_every_f06_element() {
     assert!(f06.contains("(empty, 4 KiB, 64 KiB, 1 MiB, 64 MiB"));
     assert!(profile.contains("sizes = [0, 4096, 65536, 1048576, 67108864]"));
     assert!(profile.contains("big_object_within = 0.05"));
+    // H2 and M3: the coverage thresholds are declared in [fits]
+    assert!(profile.contains("min_phase_samples = 1"));
+    assert!(profile.contains("compared_phase_min_samples = 3"));
     // the reader refuses what is outside the profile's TOML subset (an inline table), rather than misreading it
     let d = scratch("subset");
     std::fs::write(
@@ -260,20 +389,9 @@ fn the_profile_has_every_f06_element() {
     )
     .unwrap();
     let p = d.join("p.toml").display().to_string();
-    let (rc, _, err) = fit(
-        &[
-            "plan",
-            "--profile",
-            &p,
-            "--concurrency",
-            "8",
-            "--preauth-budget",
-            "8",
-            "--line-rate-bps",
-            "1",
-        ],
-        &[],
-    );
+    let a = plan_args(Some(&p));
+    let a: Vec<&str> = a.iter().map(String::as_str).collect();
+    let (rc, _, err) = fit(&a, &[]);
     assert_eq!(rc, 2, "{err}");
     std::fs::remove_dir_all(&d).unwrap();
 }
@@ -281,50 +399,84 @@ fn the_profile_has_every_f06_element() {
 #[test]
 fn a_run_meeting_every_measured_condition_is_partial_with_the_absent_list() {
     let d = scratch("preserve");
-    let (rc, doc, err) = score(&run_def(&d.join("hb")), &samples());
+    let run = run_def(&d.join("hb"));
+    let o = score_full(&run, &samples());
+    let (rc, doc, err) = (o.rc, &o.doc, &o.err);
     assert_eq!(rc, 0, "{err}");
     for c in [
         "sampling",
+        "phase_coverage",
+        "throttle",
         "mem_available",
         "disk_free:/data",
         "memory_max:agent",
         "memory_max:lb",
         "memory_max:storage",
+        "restart:agent",
+        "restart:lb",
+        "restart:storage",
+        "big_object:agent",
         "big_object:lb",
+        "big_object:storage",
         "baseline_restart:sshd",
     ] {
-        assert_eq!(status(&doc, c), "met", "{c}: {}", doc["conditions"][c]);
+        assert_eq!(status(doc, c), "met", "{c}: {}", doc["conditions"][c]);
     }
-    assert_eq!(status(&doc, "metadata_and_audit_progress"), "unavailable");
-    assert_eq!(status(&doc, "aborted_transfer_release"), "unavailable");
+    assert_eq!(status(doc, "metadata_and_audit_progress"), "unavailable");
+    assert_eq!(status(doc, "aborted_transfer_release"), "unavailable");
     assert_eq!(doc["absent_phases"], json!(["cp007-gate", "cp008-job"]));
     assert_eq!(doc["verdict"], "Partial", "never Fits for the DEV-0 stack");
+    assert_eq!(doc["throttled"], false);
     assert!(
-        doc.get("conditions")
-            .unwrap()
-            .get("memory_max:sshd")
-            .is_none(),
+        doc["conditions"].get("memory_max:sshd").is_none(),
         "MemoryMax is judged on nv-stx units only"
     );
+    assert!(doc["conditions"].get("restart:sshd").is_none());
     // figures: per unit, and per group (baseline, core-incremental, role) reported separately
     assert_eq!(doc["units"]["lb"]["peak_rss_bytes"], 90 * MIB);
-    assert_eq!(doc["units"]["lb"]["disk_write_bytes"], 160);
+    assert_eq!(doc["units"]["lb"]["disk_write_bytes"], 240);
     assert_eq!(doc["units"]["sshd"]["network_in_bytes"], 50);
+    assert_eq!(doc["units"]["sshd"]["network_out_bytes"], 60);
+    // L3: VmPin beside VmLck
+    assert_eq!(doc["units"]["lb"]["peak_pinned_bytes"], 2 * MIB);
+    assert_eq!(doc["units"]["lb"]["peak_memlock_bytes"], 4 * MIB);
     assert_eq!(doc["groups"]["role"]["peak_rss_bytes"], 180 * MIB);
     assert_eq!(doc["groups"]["core"]["peak_rss_bytes"], 90 * MIB);
     assert_eq!(doc["groups"]["baseline"]["peak_rss_bytes"], 90 * MIB);
     let cpu = doc["units"]["agent"]["cpu_s_per_s_mean"].as_f64().unwrap();
     assert!((cpu - 0.001).abs() < 1e-9, "{cpu}");
+    // M3: every sampled peak says it is a lower bound at the sampling rate
+    assert!(
+        doc["peak_method"].as_str().unwrap().contains("lower bound"),
+        "{}",
+        doc["peak_method"]
+    );
+    // L5: the host-wide OOM counter is named as such
+    assert!(doc["oom_kill_host_note"].as_str().unwrap().contains("host"));
+    // L4: the report binds its inputs; the digests are computed here, independently of fit.py
+    assert_eq!(doc["run_definition_sha256"], json!(o.run_sha));
+    assert_eq!(doc["samples_sha256"], json!(o.samples_sha));
+    let code = |f: &str| sha256_hex(&std::fs::read(bench().join(f)).unwrap());
+    assert_eq!(doc["fit_py_sha256"], json!(code("dev0-fit/fit.py")));
+    assert_eq!(doc["sampler_fit_py_sha256"], "sampler");
+    assert_eq!(
+        doc["imported_sha256"],
+        json!({"absent.py": code("dev0-footprint/absent.py"),
+               "footprint.py": code("dev0-footprint/footprint.py")})
+    );
+    assert_eq!(doc["preset"], "generic-default");
+    assert_eq!(doc["host_class"], "generic-x86_64-nvme");
+    assert_eq!(doc["profile"], "generic-host");
     // the report carries the task 7 list: absent.py check accepts it
     std::fs::write(d.join("r.json"), doc.to_string()).unwrap();
-    let o = Command::new("python3")
+    let out = Command::new("python3")
         .args(["-I", "-B"])
         .arg(bench().join("dev0-footprint/absent.py"))
         .arg("check")
         .arg(d.join("r.json"))
         .output()
         .unwrap();
-    assert!(o.status.success(), "{o:?}");
+    assert!(out.status.success(), "{out:?}");
     std::fs::remove_dir_all(&d).unwrap();
 }
 
@@ -341,7 +493,7 @@ fn each_fits_condition_can_fail() {
             "{cond}: {}",
             doc["conditions"]
         );
-        assert_eq!(doc["verdict"], "Unfit", "{cond}");
+        assert_eq!(doc["verdict"], "Unfit", "{cond}: {}", doc["conditions"]);
     };
     // one sample of MemAvailable below floor + reserve (1.25 GiB)
     let mut s = samples();
@@ -351,12 +503,49 @@ fn each_fits_condition_can_fail() {
     let mut s = samples();
     s[2]["host"]["disk_free"]["/data"] = json!(10 * GIB - 1);
     unfit(s, "disk_free:/data");
-    // memory.events max grew, or the peak reached memory.max
+    // memory.events max grew, or the in-run charge reached memory.max
     let mut s = samples();
-    s[9]["units"]["storage"]["events_max"] = json!(1);
+    set_from(&mut s, 9, "storage", "events_max", json!(1));
     unfit(s, "memory_max:storage");
     let mut s = samples();
-    s[4]["units"]["lb"]["memory_peak"] = json!(GIB);
+    s[7]["units"]["lb"]["memory_current"] = json!(GIB);
+    unfit(s, "memory_max:lb");
+    // L1: a lifetime memory.peak from before the run, above memory.max but unchanged in the run, is not an in-run peak
+    let mut s = samples();
+    set_from(&mut s, 1, "lb", "memory_peak", json!(2 * GIB));
+    let (_, doc, _) = score(&run, &s);
+    assert_eq!(
+        status(&doc, "memory_max:lb"),
+        "met",
+        "{}",
+        doc["conditions"]
+    );
+    assert_eq!(doc["units"]["lb"]["peak_charge_bytes"], 100 * MIB);
+    // ... and a memory.peak that rose within the run is used
+    let mut s = samples();
+    s[LAST]["units"]["lb"]["memory_peak"] = json!(GIB);
+    unfit(s, "memory_max:lb");
+    // L2: a charge at memory.max is not met even when memory.events is unreadable
+    let mut s = samples();
+    set_from(&mut s, 1, "lb", "events_max", Value::Null);
+    set_from(&mut s, 1, "lb", "events_oom_kill", Value::Null);
+    s[7]["units"]["lb"]["memory_current"] = json!(GIB);
+    let (_, doc, _) = score(&run, &s);
+    assert_eq!(
+        status(&doc, "memory_max:lb"),
+        "not met",
+        "{}",
+        doc["conditions"]
+    );
+    // PRESERVE (paired): unreadable events alone, under the limit, are NoData, never met
+    let mut s = samples();
+    set_from(&mut s, 1, "lb", "events_max", Value::Null);
+    let (_, doc, _) = score(&run, &s);
+    assert_eq!(status(&doc, "memory_max:lb"), "NoData");
+    // R6: each sample's charge is compared with that sample's memory.max, so an unreadable last one hides nothing
+    let mut s = samples();
+    s[7]["units"]["lb"]["memory_current"] = json!(GIB);
+    s[LAST]["units"]["lb"]["memory_max"] = Value::Null;
     unfit(s, "memory_max:lb");
     // the 4 GiB peak: 1.05 × the comparator is met, anything above is not (charge and RSS each)
     let at = |field: &str, v: u64| {
@@ -371,35 +560,55 @@ fn each_fits_condition_can_fail() {
         at("memory_current", 100 * MIB * 1051 / 1000),
         "big_object:lb",
     );
+    // H3 C1/C2: storage's big-put RSS at 2 × the comparator is Unfit, and stays Unfit when its CFS quota throttled
+    // it (nr_throttled is a figure, never an exclusion)
+    let mut s = samples();
+    for line in &mut s[4..=6] {
+        line["units"]["storage"]["rss_bytes"] = json!(180 * MIB);
+    }
+    unfit(s.clone(), "big_object:storage");
+    set_from(&mut s, 7, "storage", "nr_throttled", json!(3));
+    set_from(&mut s, 7, "storage", "throttled_usec", json!(9000));
+    let (_, doc, _) = score(&run, &s);
+    assert_eq!(status(&doc, "big_object:storage"), "not met");
+    assert_eq!(doc["verdict"], "Unfit");
+    assert_eq!(doc["units"]["storage"]["nr_throttled"], 3);
+    assert_eq!(doc["units"]["storage"]["throttled_usec"], 9000);
+    assert_eq!(
+        doc["groups"]["role"]["peak_rss_bytes"],
+        270 * MIB,
+        "a quota-throttled unit still counts"
+    );
     // an unlimited memory.max is unavailable (a render gap), never met
     let mut s = samples();
-    for line in s.iter_mut().filter(|l| l["kind"] == "sample") {
-        line["units"]["agent"]["memory_max"] = json!("max");
-    }
+    set_from(&mut s, 1, "agent", "memory_max", json!("max"));
     let (_, doc, _) = score(&run, &s);
     assert_eq!(status(&doc, "memory_max:agent"), "unavailable");
     assert_eq!(doc["verdict"], "Partial");
     // an OOM kill observed under an unlimited memory.max is still a failure, never "unavailable"
-    s[9]["units"]["agent"]["events_oom_kill"] = json!(1);
+    set_from(&mut s, 9, "agent", "events_oom_kill", json!(1));
     unfit(s, "memory_max:agent");
     // an unreadable charge in every sample is NoData, never a peak of 0 that passes
     let mut s = samples();
-    for line in s.iter_mut().filter(|l| l["kind"] == "sample") {
-        line["units"]["lb"]["memory_peak"] = Value::Null;
-        line["units"]["lb"]["memory_current"] = Value::Null;
-    }
+    set_from(&mut s, 1, "lb", "memory_peak", Value::Null);
+    set_from(&mut s, 1, "lb", "memory_current", Value::Null);
     let (_, doc, _) = score(&run, &s);
     assert_eq!(status(&doc, "memory_max:lb"), "NoData");
     assert_eq!(doc["verdict"], "NoData");
     // an unreadable unit figure makes its group total null, never a sum that counts it as 0; the paired group with
     // every figure readable keeps its sum
     let mut s = samples();
-    for line in s.iter_mut().filter(|l| l["kind"] == "sample") {
-        line["units"]["storage"]["rss_bytes"] = Value::Null;
+    set_from(&mut s, 1, "storage", "rss_bytes", Value::Null);
+    for line in &mut s[1..=LAST] {
+        line["units"]["storage"]["unavailable"] = json!({"rss_bytes": "unreadable"});
     }
     let (rc, doc, err) = score(&run, &s);
     assert_eq!(rc, 0, "{err}");
     assert!(doc["units"]["storage"]["peak_rss_bytes"].is_null());
+    assert_eq!(
+        doc["units"]["storage"]["reasons"]["peak_rss_bytes"],
+        "unreadable"
+    );
     assert!(
         doc["groups"]["role"]["peak_rss_bytes"].is_null(),
         "{}",
@@ -414,17 +623,16 @@ fn each_fits_condition_can_fail() {
     std::fs::remove_dir_all(&d).unwrap();
 }
 
+/// F07 sampling, the heartbeat end (M2), the baseline restart rule (M1), and the inputs the samples are bound to (L4).
 #[test]
-fn a_gap_a_restart_or_throttling_is_never_a_pass() {
+fn a_gap_a_heartbeat_or_a_baseline_restart_is_never_a_pass() {
     let d = scratch("nodata");
     let mut run = run_def(&d.join("hb"));
     // a 6 s gap between two samples (F07: over 5 s is NoData)
     let mut s = samples();
-    s.remove(4);
-    s.remove(4);
-    s.remove(4);
-    s.remove(4);
-    s.remove(4);
+    for _ in 0..5 {
+        s.remove(4);
+    }
     let (_, doc, _) = score(&run, &s);
     assert_eq!(status(&doc, "sampling"), "NoData", "{}", doc["conditions"]);
     assert_eq!(doc["verdict"], "NoData");
@@ -435,47 +643,368 @@ fn a_gap_a_restart_or_throttling_is_never_a_pass() {
     }
     let (_, doc, _) = score(&run, &s);
     assert_eq!(status(&doc, "sampling"), "met", "{}", doc["conditions"]);
+    // M2: a run the sampler ended on a stale heartbeat is NoData whatever it sampled; paired with "duration" (met)
+    let mut s = samples();
+    s[END]["reason"] = json!("heartbeat /run/hb older than 15 s");
+    let (_, doc, _) = score(&run, &s);
+    assert_eq!(status(&doc, "sampling"), "NoData", "{}", doc["conditions"]);
+    assert_eq!(doc["verdict"], "NoData");
     // a baseline restart without a stable pre-run snapshot: NoData, for the operator
     let mut s = samples();
-    let last = s.len() - 1;
-    s[last]["systemd"]["sshd"]["NRestarts"] = json!(1);
+    s[END]["systemd"]["sshd"]["NRestarts"] = json!("1");
     let (_, doc, _) = score(&run, &s);
     assert_eq!(status(&doc, "baseline_restart:sshd"), "NoData");
     assert_eq!(doc["verdict"], "NoData");
     // stable for 30 minutes before the run, and an OOM kill during it: Unfit
     run["units"][3]["pre_run_stable_30min"] = json!(true);
-    s[last]["host"]["oom_kill"] = json!(1);
+    s[END]["host"]["oom_kill"] = json!(1);
     let (_, doc, _) = score(&run, &s);
     assert_eq!(status(&doc, "baseline_restart:sshd"), "not met");
     assert_eq!(doc["verdict"], "Unfit");
-    // F90: a throttled unit is labelled and excluded from the fit statistics
+    // M1: a changed InvocationID with NRestarts unchanged is a restart too
+    let mut s = samples();
+    s[END]["systemd"]["sshd"]["InvocationID"] = json!("inv-other");
+    s[END]["host"]["oom_kill"] = json!(1);
+    let (_, doc, _) = score(&run, &s);
+    assert_eq!(status(&doc, "baseline_restart:sshd"), "not met");
+    // M1 (HIGH-2): active at the start, failed at the end with InvocationID and NRestarts unchanged, is never met:
+    // not met with the stable flag and an OOM, NoData without the OOM
+    let mut s = samples();
+    s[END]["systemd"]["sshd"]["ActiveState"] = json!("failed");
+    let (_, doc, _) = score(&run, &s);
+    assert_eq!(
+        status(&doc, "baseline_restart:sshd"),
+        "NoData",
+        "{}",
+        doc["conditions"]
+    );
+    s[END]["host"]["oom_kill"] = json!(1);
+    let (_, doc, _) = score(&run, &s);
+    assert_eq!(status(&doc, "baseline_restart:sshd"), "not met");
+    // M1: a mistyped unit (systemctl show prints LoadState=not-found and NRestarts=0) is NoData, never met
+    let mut s = samples();
+    for i in [0, END] {
+        s[i]["systemd"]["sshd"]["LoadState"] = json!("not-found");
+        s[i]["systemd"]["sshd"]["ActiveState"] = json!("inactive");
+        s[i]["systemd"]["sshd"]["InvocationID"] = json!("");
+    }
+    let (_, doc, _) = score(&run, &s);
+    assert_eq!(status(&doc, "baseline_restart:sshd"), "NoData");
+    // props systemctl could not read are NoData, never NRestarts 0
+    let mut s = samples();
+    s[END]["systemd"]["sshd"] = Value::Null;
+    s[END]["systemd_unavailable"] = json!({"sshd": "systemctl-failed"});
+    let (_, doc, _) = score(&run, &s);
+    assert_eq!(status(&doc, "baseline_restart:sshd"), "NoData");
+    // PRESERVE (paired): the same unit active at both ends, one invocation, is met (with the stable flag set)
+    let (_, doc, _) = score(&run, &samples());
+    assert_eq!(status(&doc, "baseline_restart:sshd"), "met");
+    // L4: samples whose start record is not the sampler's schema, or that a different run definition produced, are
+    // NO DATA (3); a truncated samples file (no end record) too
     let run = run_def(&d.join("hb"));
     let mut s = samples();
-    s[9]["units"]["storage"]["nr_throttled"] = json!(3);
-    let (_, doc, _) = score(&run, &s);
-    assert_eq!(doc["throttled_units"], json!(["storage"]));
-    assert_eq!(doc["units"]["storage"]["throttled"], true);
-    assert_eq!(status(&doc, "big_object:storage"), "unavailable");
-    assert_eq!(
-        doc["groups"]["role"]["peak_rss_bytes"],
-        90 * MIB,
-        "storage excluded"
-    );
-    // a truncated samples file (no end record) is NO DATA (3)
+    s[0]["schema"] = json!("nv-stx.dev0.fit-samples.v0");
+    assert_eq!(score(&run, &s).0, 3);
+    let mut s = samples();
+    s[0]["run_definition_sha256"] = json!("0".repeat(64));
+    let (rc, _, err) = score(&run, &s);
+    assert_eq!(rc, 3, "{err}");
+    assert!(err.contains("run definition"), "{err}");
     let mut s = samples();
     s.pop();
     assert_eq!(score(&run, &s).0, 3);
+    // L4: a run definition must name its preset, host class, profile and every unit's systemd unit (exit 2)
+    for (k, v) in [
+        ("preset", Value::Null),
+        ("host_class", json!("bluefield-bf3")),
+        ("profile", json!("bluefield")),
+    ] {
+        let mut r = run_def(&d.join("hb"));
+        r[k] = v;
+        assert_eq!(score(&r, &samples()).0, 2, "{k}");
+    }
+    let mut r = run_def(&d.join("hb"));
+    r["units"][0]
+        .as_object_mut()
+        .unwrap()
+        .remove("systemd_unit");
+    assert_eq!(score(&r, &samples()).0, 2);
     std::fs::remove_dir_all(&d).unwrap();
 }
 
-/// The sampler on a fake cgroup tree with one live process: per-unit fields at 1 Hz, unreadable files `null`, then the
-/// scorer reads its output. A test-only override needs FIT_TEST; a stale heartbeat ends the run as NO DATA.
+/// H1 (#666's window rule): a counter delta needs one invocation, every sample readable and no step down; a restart
+/// with an OOM observed is not met, without one NoData.
 #[test]
-fn the_sampler_records_units_and_host_at_one_hertz() {
+fn a_restart_or_a_counter_reset_is_never_a_measured_delta() {
+    let d = scratch("restart");
+    let run = run_def(&d.join("hb"));
+    // probe A: storage OOM-killed at sample 5, two unreadable samples, then the counters read low again (systemd
+    // recreated the cgroup) with no change of InvocationID recorded
+    let mut s = samples();
+    set_from(&mut s, 5, "storage", "events_oom_kill", json!(1));
+    for i in [6, 7] {
+        for f in [
+            "cpu_usage_usec",
+            "io_wbytes",
+            "io_rbytes",
+            "events_oom_kill",
+        ] {
+            s[i]["units"]["storage"][f] = Value::Null;
+        }
+        s[i]["units"]["storage"]["unavailable"] = json!({"cpu_usage_usec": "missing"});
+    }
+    for (t, line) in s[8..=LAST].iter_mut().enumerate() {
+        let t = t as u64;
+        line["units"]["storage"]["cpu_usage_usec"] = json!(t * 1000);
+        line["units"]["storage"]["io_wbytes"] = json!(t * 20);
+        line["units"]["storage"]["io_rbytes"] = json!(t * 10);
+        line["units"]["storage"]["events_oom_kill"] = json!(0);
+    }
+    let (rc, doc, err) = score(&run, &s);
+    assert_eq!(rc, 0, "{err}");
+    assert_eq!(
+        status(&doc, "memory_max:storage"),
+        "not met",
+        "{}",
+        doc["conditions"]
+    );
+    assert_eq!(status(&doc, "restart:storage"), "not met");
+    let st = &doc["units"]["storage"];
+    assert!(st["cpu_s_per_s_mean"].is_null(), "{st}");
+    assert!(st["disk_write_bytes"].is_null(), "{st}");
+    assert_eq!(st["reasons"]["cpu_s_per_s_mean"], "counter-decreased");
+    assert_eq!(st["reasons"]["disk_write_bytes"], "counter-decreased");
+    assert_eq!(doc["verdict"], "Unfit");
+    // an unreadable middle sample alone is never skipped: the delta is null, `unreadable`
+    let mut s = samples();
+    s[7]["units"]["lb"]["cpu_usage_usec"] = Value::Null;
+    s[7]["units"]["lb"]["unavailable"] = json!({"cpu_usage_usec": "unreadable"});
+    let (_, doc, _) = score(&run, &s);
+    assert!(doc["units"]["lb"]["cpu_s_per_s_mean"].is_null());
+    assert_eq!(
+        doc["units"]["lb"]["reasons"]["cpu_s_per_s_mean"],
+        "unreadable"
+    );
+    assert!(doc["units"]["lb"]["cpu_s_per_s_peak"].is_null());
+    // a changed InvocationID alone: restarted, NoData for the operator; every counter figure of the unit is null
+    let mut s = samples();
+    s[END]["systemd"]["storage"]["InvocationID"] = json!("inv-new");
+    let (_, doc, _) = score(&run, &s);
+    assert_eq!(status(&doc, "restart:storage"), "NoData");
+    assert_eq!(doc["conditions"]["restart:storage"]["reason"], "restarted");
+    assert_eq!(status(&doc, "memory_max:storage"), "NoData");
+    for f in [
+        "cpu_s_per_s_mean",
+        "disk_write_bytes",
+        "network_in_bytes",
+        "nr_throttled",
+    ] {
+        assert!(doc["units"]["storage"][f].is_null(), "{f}");
+        assert_eq!(doc["units"]["storage"]["reasons"][f], "restarted", "{f}");
+    }
+    assert_eq!(doc["verdict"], "NoData");
+    // ... with a host OOM kill in the window: not met
+    s[END]["host"]["oom_kill"] = json!(1);
+    let (_, doc, _) = score(&run, &s);
+    assert_eq!(status(&doc, "restart:storage"), "not met");
+    assert_eq!(status(&doc, "memory_max:storage"), "not met");
+    // a core unit active at the start and stopped at the end is a restart, never met
+    let mut s = samples();
+    s[END]["systemd"]["agent"]["ActiveState"] = json!("inactive");
+    let (_, doc, _) = score(&run, &s);
+    assert_eq!(status(&doc, "restart:agent"), "NoData");
+    // a role unit that is not loaded, or whose ControlGroup is not the cgroup sampled, measures nothing
+    let mut s = samples();
+    for i in [0, END] {
+        s[i]["systemd"]["lb"]["LoadState"] = json!("not-found");
+    }
+    let (_, doc, _) = score(&run, &s);
+    assert_eq!(status(&doc, "restart:lb"), "NoData");
+    assert_eq!(
+        doc["units"]["lb"]["reasons"]["cpu_s_per_s_mean"],
+        "not-loaded"
+    );
+    let mut s = samples();
+    for i in [0, END] {
+        s[i]["systemd"]["lb"]["ControlGroup"] = json!("/nvstx.slice/storage");
+    }
+    let (_, doc, _) = score(&run, &s);
+    assert_eq!(status(&doc, "restart:lb"), "NoData");
+    assert_eq!(
+        doc["units"]["lb"]["reasons"]["cpu_s_per_s_mean"],
+        "cgroup-mismatch"
+    );
+    // network: IPAccounting off, or u64::MAX (no value), is null with its reason, never a number
+    let mut s = samples();
+    s[END]["systemd"]["sshd"]["IPAccounting"] = json!("no");
+    let (_, doc, _) = score(&run, &s);
+    assert!(doc["units"]["sshd"]["network_in_bytes"].is_null());
+    assert_eq!(
+        doc["units"]["sshd"]["reasons"]["network_in_bytes"],
+        "ip-accounting-off"
+    );
+    let mut s = samples();
+    s[0]["systemd"]["sshd"]["IPEgressBytes"] = json!(u64::MAX.to_string());
+    let (_, doc, _) = score(&run, &s);
+    assert!(doc["units"]["sshd"]["network_out_bytes"].is_null());
+    assert_eq!(
+        doc["units"]["sshd"]["reasons"]["network_out_bytes"],
+        "no-value"
+    );
+    assert_eq!(
+        doc["units"]["sshd"]["network_in_bytes"], 50,
+        "PRESERVE: the other direction"
+    );
+    std::fs::remove_dir_all(&d).unwrap();
+}
+
+/// H2 and M3: every runnable phase needs samples; the compared phases need enough of them.
+#[test]
+fn a_run_that_did_not_cover_its_phases_is_never_scored_in_full() {
+    let d = scratch("coverage");
+    let run = run_def(&d.join("hb"));
+    // probe B: two samples, then the stop file
+    let mut s = samples();
+    s.drain(3..=LAST);
+    s.last_mut().unwrap()["reason"] = json!("stop file");
+    s.last_mut().unwrap()["t"] = json!(3.0);
+    let (rc, doc, err) = score(&run, &s);
+    assert_eq!(rc, 0, "{err}");
+    assert_eq!(
+        status(&doc, "phase_coverage"),
+        "NoData",
+        "{}",
+        doc["conditions"]
+    );
+    let missing = doc["conditions"]["phase_coverage"]["phases_without_samples"].clone();
+    assert!(
+        missing.as_array().unwrap().contains(&json!("matrix")),
+        "{missing}"
+    );
+    assert!(!missing.as_array().unwrap().contains(&json!("cp007-gate")));
+    assert_eq!(
+        doc["conditions"]["phase_coverage"]["end_reason"],
+        "stop file"
+    );
+    assert_eq!(doc["verdict"], "NoData");
+    // one runnable phase never sampled
+    let mut s = samples();
+    s[11]["phase"] = json!("disconnect-put");
+    let (_, doc, _) = score(&run, &s);
+    assert_eq!(status(&doc, "phase_coverage"), "NoData");
+    assert_eq!(
+        doc["conditions"]["phase_coverage"]["phases_without_samples"],
+        json!(["slow-reader"])
+    );
+    // R10: an unknown phase label (a mistyped phase file) is NoData
+    let mut s = samples();
+    s[7]["phase"] = json!("matrx");
+    let (_, doc, _) = score(&run, &s);
+    assert_eq!(status(&doc, "phase_coverage"), "NoData");
+    assert_eq!(
+        doc["conditions"]["phase_coverage"]["unknown_phases"],
+        json!(["matrx"])
+    );
+    // M3: two comparator samples are fewer than [fits].compared_phase_min_samples (3): unavailable, never judged
+    let mut s = samples();
+    s[3]["phase"] = json!("big-put");
+    let (_, doc, _) = score(&run, &s);
+    assert_eq!(
+        status(&doc, "big_object:lb"),
+        "unavailable",
+        "{}",
+        doc["conditions"]
+    );
+    assert_eq!(status(&doc, "phase_coverage"), "met");
+    std::fs::remove_dir_all(&d).unwrap();
+}
+
+/// H3 (F90, SEAM-19 §3.23): the thermal and frequency throttle of the host, never the units' CFS quota.
+#[test]
+fn a_thermal_or_frequency_throttle_excludes_the_run() {
+    let d = scratch("throttle");
+    let run = run_def(&d.join("hb"));
+    let nodata = |s: &[Value], why: &str| {
+        let (rc, doc, err) = score(&run, s);
+        assert_eq!(rc, 0, "{err}");
+        assert_eq!(
+            status(&doc, "throttle"),
+            "NoData",
+            "{why}: {}",
+            doc["conditions"]["throttle"]
+        );
+        assert_eq!(doc["verdict"], "NoData", "{why}");
+        doc
+    };
+    // a cooling device that can signal, active in one sample
+    let mut s = samples();
+    s[7]["host"]["cooling"]["cooling_device0"]["cur"] = json!(1);
+    let doc = nodata(&s, "cooling");
+    assert_eq!(doc["throttled"], true);
+    assert_eq!(doc["conditions"]["throttle"]["throttled"], true);
+    // a busy CPU (over 50 %) below its maximum frequency in a phased sample
+    let mut s = samples();
+    s[8]["host"]["cpus"]["cpu0"]["cur_khz"] = json!(2_000_000);
+    let doc = nodata(&s, "cpufreq");
+    assert_eq!(doc["throttled"], true);
+    // a thermal-throttle count that grew
+    let mut s = samples();
+    s[END]["host"]["throttle_counts"]["cpu0"]["package_throttle_count"] = json!(8);
+    nodata(&s, "throttle count");
+    // a source readable at the start and gone mid-run is stale, never "not throttled"
+    let mut s = samples();
+    s[9]["host"]["cooling"]
+        .as_object_mut()
+        .unwrap()
+        .remove("cooling_device0");
+    let doc = nodata(&s, "stale cooling");
+    assert_eq!(doc["conditions"]["throttle"]["reason"], "source-stale");
+    let mut s = samples();
+    s[9]["host"]["cpus"]["cpu0"]["busy"] = Value::Null;
+    nodata(&s, "stale busy");
+    // no source at all: unavailable (the verdict is at most Partial), never met
+    let mut s = samples();
+    for line in &mut s {
+        line["host"]["cpus"] = json!({});
+        line["host"]["cooling"] = json!({"cooling_device1": {"cur": 1, "max": 0}});
+        line["host"]["throttle_counts"] = json!({});
+    }
+    let (_, doc, _) = score(&run, &s);
+    assert_eq!(
+        status(&doc, "throttle"),
+        "unavailable",
+        "a max_state 0 device cannot signal: {}",
+        doc["conditions"]["throttle"]
+    );
+    assert_eq!(doc["verdict"], "Partial");
+    // PRESERVE (paired): the base fixture's idle cpu1 sits below its maximum, cpu0 is busy at its maximum and every
+    // cur_state is 0: met
+    let (_, doc, _) = score(&run, &samples());
+    assert_eq!(
+        status(&doc, "throttle"),
+        "met",
+        "{}",
+        doc["conditions"]["throttle"]
+    );
+    assert_eq!(doc["throttled"], false);
+    std::fs::remove_dir_all(&d).unwrap();
+}
+
+fn write_exec(path: &Path, body: &str) {
+    use std::os::unix::fs::PermissionsExt;
+    std::fs::write(path, body).unwrap();
+    std::fs::set_permissions(path, std::fs::Permissions::from_mode(0o755)).unwrap();
+}
+
+/// The sampler on a fake cgroup tree with one live process, a fake systemctl, sysfs and /proc/stat: per-unit fields,
+/// unreadable files `null` with a reason, the phase file and the stop file, then the scorer reads its output. A
+/// test-only override needs FIT_TEST; a stale heartbeat ends the run as NO DATA.
+#[test]
+fn the_sampler_records_units_host_and_throttle_sources() {
     let d = scratch("sampler");
     let cg = d.join("cg/nvstx.slice/lb");
     std::fs::create_dir_all(&cg).unwrap();
-    let mut stub = Command::new("sleep").arg("30").spawn().unwrap();
+    let mut stub = Command::new("sleep").arg("60").spawn().unwrap();
     assert!(
         Path::new(&format!("/proc/{}/status", stub.id())).exists(),
         "NO DATA: no /proc"
@@ -500,73 +1029,190 @@ fn the_sampler_records_units_and_host_at_one_hertz() {
     ] {
         std::fs::write(cg.join(f), body).unwrap();
     }
+    // a second cgroup whose io.stat carries a token that is not key=decimal: no partial sum (M4)
+    let bad = d.join("cg/nvstx.slice/agent");
+    std::fs::create_dir_all(&bad).unwrap();
+    std::fs::write(bad.join("io.stat"), "259:0 rbytes=10 wbytes=2x0\n").unwrap();
+    std::fs::write(bad.join("cpu.stat"), "nr_throttled 0\n").unwrap();
     std::fs::write(
         d.join("meminfo"),
         "MemTotal: 8000000 kB\nMemAvailable: 4000000 kB\n",
     )
     .unwrap();
     std::fs::write(d.join("vmstat"), "oom_kill 0\n").unwrap();
+    std::fs::write(
+        d.join("stat"),
+        "cpu  10 0 10 80 0 0 0 0 0 0\ncpu0 10 0 10 80 0 0 0 0 0 0\n",
+    )
+    .unwrap();
+    let sys = d.join("sys");
+    let cpufreq = sys.join("devices/system/cpu/cpu0/cpufreq");
+    std::fs::create_dir_all(&cpufreq).unwrap();
+    std::fs::write(cpufreq.join("scaling_cur_freq"), "3000000\n").unwrap();
+    std::fs::write(cpufreq.join("scaling_max_freq"), "3000000\n").unwrap();
+    let cool = sys.join("class/thermal/cooling_device0");
+    std::fs::create_dir_all(&cool).unwrap();
+    std::fs::write(cool.join("cur_state"), "0\n").unwrap();
+    std::fs::write(cool.join("max_state"), "3\n").unwrap();
+    // a fake systemctl: the unit is the last argument
+    write_exec(
+        &d.join("systemctl"),
+        "#!/bin/sh\nfor a; do u=$a; done\ncase $u in\n\
+         nv-stx-lb.service) cg=/nvstx.slice/lb;;\nnv-stx-agent.service) cg=/nvstx.slice/agent;;\n\
+         *) echo LoadState=not-found; echo ActiveState=inactive; echo InvocationID=; echo NRestarts=0; exit 0;;\nesac\n\
+         echo LoadState=loaded\necho ActiveState=active\necho InvocationID=0123abcd\necho NRestarts=0\n\
+         echo IPAccounting=yes\necho IPIngressBytes=100\necho IPEgressBytes=200\necho ControlGroup=$cg\n",
+    );
     std::fs::write(d.join("hb"), "").unwrap();
     let mut run = run_def(&d.join("hb"));
     run["units"] = json!([
-        {"name": "lb", "cgroup": "nvstx.slice/lb", "group": "role"},
-        {"name": "storage", "cgroup": "nvstx.slice/missing", "group": "role"}]);
+        {"name": "lb", "cgroup": "nvstx.slice/lb", "group": "role", "systemd_unit": "nv-stx-lb.service"},
+        {"name": "agent", "cgroup": "nvstx.slice/agent", "group": "core", "systemd_unit": "nv-stx-agent.service"},
+        {"name": "storage", "cgroup": "nvstx.slice/missing", "group": "role",
+         "systemd_unit": "nv-stx-storage.service"}]);
     run["disks"] = json!([{"path": d.display().to_string(), "floor_bytes": 1}]);
-    std::fs::write(d.join("run.json"), run.to_string()).unwrap();
+    let run_text = run.to_string();
+    std::fs::write(d.join("run.json"), &run_text).unwrap();
     let out = d.join("s.jsonl").display().to_string();
-    let args = |extra: &[&str]| {
-        let mut a = vec![
-            "sample".to_owned(),
-            "--run-def".to_owned(),
-            d.join("run.json").display().to_string(),
-            "--out".to_owned(),
-            out.clone(),
-            "--cgroup-root".to_owned(),
-            d.join("cg").display().to_string(),
-            "--duration-s".to_owned(),
-            "3".to_owned(),
-        ];
-        a.extend(extra.iter().map(|s| (*s).to_owned()));
-        a
+    let p = |n: &str| d.join(n).display().to_string();
+    let base = vec![
+        "sample".to_owned(),
+        "--run-def".to_owned(),
+        p("run.json"),
+        "--out".to_owned(),
+        out.clone(),
+        "--cgroup-root".to_owned(),
+        p("cg"),
+        "--interval-s".to_owned(),
+        "0.2".to_owned(),
+        "--phase-file".to_owned(),
+        p("phase"),
+        "--stop-file".to_owned(),
+        p("stop"),
+    ];
+    let overrides = [
+        ("--meminfo", p("meminfo")),
+        ("--vmstat", p("vmstat")),
+        ("--systemctl", p("systemctl")),
+        ("--sysfs-root", p("sys")),
+        ("--proc-stat", p("stat")),
+    ];
+    let mut all = base.clone();
+    for (k, v) in &overrides {
+        all.extend([(*k).to_owned(), v.clone()]);
+    }
+    all.extend(["--duration-s".to_owned(), "20".to_owned()]);
+    let all: Vec<&str> = all.iter().map(String::as_str).collect();
+    // DENY: each test-only override without FIT_TEST
+    for (k, v) in &overrides {
+        let mut a = base.clone();
+        a.extend([(*k).to_owned(), v.clone()]);
+        let a: Vec<&str> = a.iter().map(String::as_str).collect();
+        assert_eq!(fit(&a, &[]).0, 2, "{k}");
+    }
+    // PRESERVE: with FIT_TEST, the driver labels a phase, changes it mid-run, then ends the run by creating the stop
+    // file
+    std::fs::write(d.join("phase"), "matrix\n").unwrap();
+    let mut child = fit_cmd(&all, &[("FIT_TEST", "1")]).spawn().unwrap();
+    std::thread::sleep(Duration::from_millis(1200));
+    std::fs::write(d.join("phase"), "big-put\n").unwrap();
+    std::thread::sleep(Duration::from_millis(1200));
+    std::fs::write(d.join("stop"), "").unwrap();
+    let t0 = Instant::now();
+    let rc = loop {
+        if let Some(st) = child.try_wait().unwrap() {
+            break st.code();
+        }
+        if t0.elapsed() > Duration::from_secs(30) {
+            let _ = child.kill();
+            panic!("NO DATA: the sampler did not stop on the stop file");
+        }
+        std::thread::sleep(Duration::from_millis(50));
     };
-    let mi = d.join("meminfo").display().to_string();
-    let vm = d.join("vmstat").display().to_string();
-    let over = ["--meminfo", mi.as_str(), "--vmstat", vm.as_str()];
-    // DENY: a test-only override without FIT_TEST
-    let a = args(&over);
-    let a: Vec<&str> = a.iter().map(String::as_str).collect();
-    assert_eq!(fit(&a, &[]).0, 2);
-    // PRESERVE: with FIT_TEST, three samples in 3 s
-    let (rc, _, err) = fit(&a, &[("FIT_TEST", "1")]);
-    assert_eq!(rc, 0, "{err}");
+    assert_eq!(rc, Some(0));
     let lines: Vec<Value> = std::fs::read_to_string(&out)
         .unwrap()
         .lines()
         .map(|l| serde_json::from_str(l).unwrap())
         .collect();
+    let start = &lines[0];
+    assert_eq!(start["schema"], "nv-stx.dev0.fit-samples.v1");
+    assert_eq!(
+        start["run_definition_sha256"],
+        json!(sha256_hex(run_text.as_bytes()))
+    );
+    assert_eq!(
+        start["fit_py_sha256"],
+        json!(sha256_hex(
+            &std::fs::read(bench().join("dev0-fit/fit.py")).unwrap()
+        ))
+    );
+    assert_eq!(start["systemd"]["lb"]["LoadState"], "loaded");
+    assert_eq!(start["systemd"]["lb"]["ControlGroup"], "/nvstx.slice/lb");
+    assert_eq!(start["systemd"]["storage"]["LoadState"], "not-found");
+    let end = lines.last().unwrap();
+    assert_eq!(end["kind"], "end");
+    assert_eq!(end["reason"], "stop file");
     let ss: Vec<&Value> = lines.iter().filter(|l| l["kind"] == "sample").collect();
-    assert!(ss.len() >= 3, "{} samples", ss.len());
+    assert!(ss.len() >= 5, "{} samples", ss.len());
+    let phases: Vec<&str> = ss.iter().map(|s| s["phase"].as_str().unwrap()).collect();
+    assert_eq!(phases[0], "matrix", "{phases:?}");
+    assert_eq!(*phases.last().unwrap(), "big-put", "{phases:?}");
     let lb = &ss[0]["units"]["lb"];
     assert_eq!(lb["cpu_usage_usec"], 5000);
     assert_eq!(lb["memory_max"], "max");
     assert_eq!(lb["io_wbytes"], 20);
     assert!(lb["rss_bytes"].as_u64().unwrap() > 0, "{lb}");
+    assert!(lb["pinned_bytes"].is_u64(), "{lb}");
     assert_eq!(ss[0]["host"]["mem_available"], 4_000_000u64 * 1024);
-    assert!(
-        ss[0]["units"]["storage"]["memory_current"].is_null(),
-        "an absent cgroup is null, never 0"
-    );
-    assert_eq!(lines.last().unwrap()["reason"], "duration");
+    assert_eq!(ss[0]["host"]["cpus"]["cpu0"]["cur_khz"], 3_000_000);
+    assert_eq!(ss[0]["host"]["cpus"]["cpu0"]["busy"], 20);
+    assert_eq!(ss[0]["host"]["cpus"]["cpu0"]["idle"], 80);
+    assert_eq!(ss[0]["host"]["cooling"]["cooling_device0"]["max"], 3);
+    // an absent cgroup is null with the reason, never 0
+    let st = &ss[0]["units"]["storage"];
+    assert!(st["memory_current"].is_null(), "{st}");
+    assert_eq!(st["unavailable"]["memory_current"], "missing");
+    // M4 (#666's parse_io_wbytes): a wbytes value that is not decimal gives no partial sum, with its reason; the
+    // readable rbytes of the same file keeps its sum; a cpu.stat without usage_usec says so
+    let ag = &ss[0]["units"]["agent"];
+    assert!(ag["io_wbytes"].is_null(), "{ag}");
+    assert_eq!(ag["unavailable"]["io_wbytes"], "not-decimal");
+    assert_eq!(ag["io_rbytes"], 10, "{ag}");
+    assert_eq!(ag["unavailable"]["cpu_usage_usec"], "key-missing");
     // the scorer reads the sampler's own output
-    let (rc, doc, err) = fit(&["score", d.join("run.json").to_str().unwrap(), &out], &[]);
+    let (rc, doc, err) = fit(&["score", &p("run.json"), &out], &[]);
     assert_eq!(rc, 0, "{err}");
     assert_eq!(status(&doc, "memory_max:lb"), "unavailable");
+    assert_eq!(status(&doc, "restart:lb"), "met", "{}", doc["conditions"]);
+    assert_eq!(status(&doc, "restart:storage"), "NoData");
+    assert_eq!(
+        status(&doc, "throttle"),
+        "met",
+        "{}",
+        doc["conditions"]["throttle"]
+    );
+    assert_eq!(status(&doc, "phase_coverage"), "NoData");
+    assert_eq!(
+        doc["conditions"]["phase_coverage"]["end_reason"],
+        "stop file"
+    );
+    assert_eq!(doc["verdict"], "NoData");
+    // M2: a stop file that already exists at the start gives no samples, which the scorer reads as NoData
+    let (rc, _, err) = fit(&all, &[("FIT_TEST", "1")]);
+    assert_eq!(rc, 0, "{err}");
+    let text = std::fs::read_to_string(&out).unwrap();
+    assert!(!text.contains("\"kind\": \"sample\""), "{text}");
+    assert!(text.contains("\"reason\": \"stop file\""), "{text}");
+    let (_, doc, _) = fit(&["score", &p("run.json"), &out], &[]);
+    assert_eq!(status(&doc, "sampling"), "NoData");
+    std::fs::remove_file(d.join("stop")).unwrap();
     // DENY: a heartbeat last touched in 2001 ends the run at once as NO DATA
     let hb = std::fs::File::create(d.join("hb")).unwrap();
-    hb.set_modified(std::time::UNIX_EPOCH + std::time::Duration::from_secs(1_000_000_000))
+    hb.set_modified(std::time::UNIX_EPOCH + Duration::from_secs(1_000_000_000))
         .unwrap();
     drop(hb);
-    let (rc, _, _) = fit(&a, &[("FIT_TEST", "1")]);
+    let (rc, _, _) = fit(&all, &[("FIT_TEST", "1")]);
     assert_eq!(rc, 3);
     let text = std::fs::read_to_string(&out).unwrap();
     assert!(text.contains("\"reason\": \"heartbeat"), "{text}");
