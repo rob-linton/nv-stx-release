@@ -17,6 +17,10 @@ mod engines;
 // Q8: the C2 META host (CP-019's LbAdapter over the bed metadata source), in a bed-config-source build only
 #[cfg(feature = "bed-config-source")]
 mod meta_host;
+// D9 E2b: the pool-open pass and the GET engine's hosting; opened in a bed-config-source build (the one registration
+// source), unit-tested in every build that links CP-014
+#[cfg(all(feature = "provider-cp-014", any(test, feature = "bed-config-source")))]
+mod pools;
 // D36 D9-1 (plan §4): not wired, because every build has no live authority source until X8, the production session
 // peer arrives with D9-4, and an admitted Dispatch has no engine yet; unit-tested here
 #[allow(dead_code, reason = "wired by D9-4")]
@@ -206,6 +210,7 @@ mod bed_config_source_feature_is_bed_only {
         // it carries the bed identity, CP-019 and CP-019's own bed source (the plan's exact set)
         for part in [
             "\"bed-file-identity\"",
+            "\"provider-cp-014\"",
             "\"provider-cp-019\"",
             "\"nv-stx-cp-019-tikv-metadata?/bed-config-source\"",
         ] {

@@ -445,13 +445,7 @@ pub fn verify_header(
     if amz_date.get(..8) != Some(&auth.date[..]) {
         return Err(SigV4Error::AuthHeaderMalformed);
     }
-    // Skew (SEAM-07 §3.6.3): accepted only if date ≥ upper − 900 s and date ≤ lower + 900 s
-    let lo = expect.now.upper().as_millis().checked_sub(SKEW_MS);
-    let hi = expect.now.lower().as_millis().checked_add(SKEW_MS);
-    match (lo, hi) {
-        (Some(lo), Some(hi)) if request_time_ms >= lo && request_time_ms <= hi => {}
-        _ => return Err(SigV4Error::RequestTimeSkewed),
-    }
+    check_skew(request_time_ms, expect.now)?;
     // SEAM-07 INV-S3-02: `host` must be signed
     if !auth.is_signed(b"host") {
         return Err(SigV4Error::AuthHeaderMalformed);
@@ -477,6 +471,46 @@ pub fn verify_header(
         amz_date,
         seed_signature: auth.signature,
     })
+}
+
+/// The skew check of SEAM-07 §3.6.3, shared by [`verify_header`] and the adapter's `precheck_time` (C2): accepted
+/// only if `request_time_ms ≥ upper − 900 s` and `request_time_ms ≤ lower + 900 s`, so both sides of the qualified
+/// interval hold.
+///
+/// # Errors
+/// [`SigV4Error::RequestTimeSkewed`].
+pub(crate) fn check_skew(request_time_ms: i64, now: &QualifiedNow) -> Result<(), SigV4Error> {
+    // Skew (SEAM-07 §3.6.3): accepted only if date ≥ upper − 900 s and date ≤ lower + 900 s
+    let lo = now.upper().as_millis().checked_sub(SKEW_MS);
+    let hi = now.lower().as_millis().checked_add(SKEW_MS);
+    match (lo, hi) {
+        (Some(lo), Some(hi)) if request_time_ms >= lo && request_time_ms <= hi => Ok(()),
+        _ => Err(SigV4Error::RequestTimeSkewed),
+    }
+}
+
+/// The chunk chain of a streaming request whose header signature `verify` already accepted, rebuilt for the body
+/// validator from the same head (`x-amz-date`) and `auth` (its signature is the seed). The chunk signatures are HMACs
+/// under `k_signing`, so a chain built from a head that did not verify still refuses every chunk.
+///
+/// # Errors
+/// [`SigV4Error::AuthHeaderMalformed`] for a missing or malformed `x-amz-date`.
+pub(crate) fn chain_for(
+    head: &RawRequestHead<'_>,
+    auth: &AuthHeader<'_>,
+    k_signing: &[u8; 32],
+) -> Result<ChunkChain, SigV4Error> {
+    let amz_date = head
+        .single(b"x-amz-date", SigV4Error::AuthHeaderMalformed)?
+        .ok_or(SigV4Error::AuthHeaderMalformed)?;
+    let (amz_date, request_time_ms) = parse_amz_date(amz_date)?;
+    let seed = VerifiedHeader {
+        payload: PayloadMode::Streaming,
+        request_time_ms,
+        amz_date,
+        seed_signature: auth.signature,
+    };
+    Ok(ChunkChain::new(k_signing, &seed, auth))
 }
 
 /// Compare the declared signed-payload digest with the `IngestHasher` result, in constant time.

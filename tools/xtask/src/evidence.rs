@@ -648,8 +648,11 @@ const MAX_SCANNED_LINE: usize = 1 << 20;
 
 /// The character the escape at the start of `s` (which starts with a backslash) names, and the escape's length in
 /// bytes: `\u` and four hex digits (a UTF-16 surrogate pair as two such escapes, as JSON writes an astral character),
-/// `\u{` one to six hex digits `}`, `\U` and eight hex digits, or `\x` and two hex digits. `None` when it is none of
-/// these or names no character (a lone surrogate, a value past U+10FFFF).
+/// `\u{` one to six hex digits `}`, `\U` and eight hex digits, `\x` and two hex digits, a short escape naming a control
+/// character (`\t \n \r \0 \b \f \a \v \e \N`), or `\"` (SEAM-01 0.76: a record serialised in a JSON string). `\\` is
+/// deliberately not an escape here, so it is never paired: a nested key such as `\"\\u0073chema\"` then decodes to
+/// `"\schema"`, which the unanchored `schema` pattern still finds (SEAM-01 0.76, §3.21's stated decoding). `None` when
+/// it is none of these or names no character (a lone surrogate, a value past U+10FFFF).
 fn escape_at(s: &str) -> Option<(char, usize)> {
     fn hex(s: &str, at: usize, n: usize) -> Option<u32> {
         let d = s.get(at..at.checked_add(n)?)?;
@@ -660,8 +663,14 @@ fn escape_at(s: &str) -> Option<(char, usize)> {
     }
     match s.as_bytes().get(1)? {
         b'u' if s.as_bytes().get(2) == Some(&b'{') => {
-            // at most six digits, so the search for `}` is bounded (never the rest of a 1 MiB line)
-            let close = s.get(3..s.len().min(10))?.find('}')?;
+            // at most six digits, so the search for `}` is bounded (never the rest of a 1 MiB line). A byte search:
+            // `str::get` on that window fails when byte 10 falls inside a later character (SEAM-01 0.76, nv-stx's LOW-6
+            // on #690), and `}` is ASCII, so `3..3 + close` is on character boundaries
+            let close = s
+                .as_bytes()
+                .get(3..s.len().min(10))?
+                .iter()
+                .position(|&b| b == b'}')?;
             if close > 6 {
                 return None;
             }
@@ -692,13 +701,17 @@ fn escape_at(s: &str) -> Option<(char, usize)> {
         b'v' => Some(('\u{b}', 2)),
         b'e' => Some(('\u{1b}', 2)),
         b'N' => Some(('\u{85}', 2)),
+        // CT-WS-40 (SEAM-01 0.76; nv-stx's LOW-7 on #690): `{\"schema\":\"nv-stx.evidence.run.v1\"}` in a log line
+        b'"' => Some(('"', 2)),
         _ => None,
     }
 }
 
 /// CT-WS-40 (SEAM-01 0.74; nv-stx's MED-1 on #690): `text` with every `escape_at` escape decoded, as a JSON, TOML,
 /// YAML or Rust string reader would decode it, so an escaped `schema` key or value is found on any line, not only on
-/// a whole-line JSON value. An escape that names no character is kept as written; nothing else changes.
+/// a whole-line JSON value. An escape that names no character is kept as written, and so is every `\\` (unpaired, by
+/// decision: SEAM-01 0.76); nothing else changes. One level is decoded: a nested record whose value carries its own
+/// escape (`\"nv-stx\\u002eevidence…\"`) is not found (a stated, owed limit).
 fn decode_escapes(text: &str) -> String {
     let mut out = String::with_capacity(text.len());
     let mut rest = text;
@@ -2233,6 +2246,47 @@ sha256 = "{pin}"
     }
 
     #[test]
+    fn ct_ws_40_076_braced_escapes_before_a_wide_character_and_escaped_quotes_are_decoded() {
+        // CT-WS-40 (SEAM-01 0.76; nv-stx's LOW-6 and LOW-7 on #690). Every backslash is `b` and every invisible
+        // character is built from its code point, so the source editor cannot decode or drop one. Each DENY has a
+        // PRESERVE twin.
+        let b = '\\';
+        let (shy, zwsp) = (
+            char::from_u32(0xAD).unwrap(),
+            char::from_u32(0x200B).unwrap(),
+        );
+        for (deny, preserve) in [
+            // LOW-6: byte 10 of `\u{2e}` + U+00AD + U+200B falls inside U+200B, so a window read with `str::get` failed
+            // and the escape was kept as written
+            (
+                format!("schema: nv-stx{b}u{{2e}}{shy}{zwsp}evidence.run.v1"),
+                format!("schema: nv-stx{b}u{{2e}}{shy}{zwsp}other.v1"),
+            ),
+            // LOW-7: a record serialised in a JSON string inside a log line
+            (
+                format!("log: {{{b}\"schema{b}\":{b}\"nv-stx.evidence.run.v1{b}\"}}"),
+                format!("log: {{{b}\"schema{b}\":{b}\"nv-stx.other.v1{b}\"}}"),
+            ),
+            // `\\` stays unpaired, so a nested key with its own escape is still found (`"\schema"`)
+            (
+                format!("{{{b}\"{b}{b}u0073chema{b}\":{b}\"nv-stx.evidence.run.v1{b}\"}}"),
+                format!("{{{b}\"{b}{b}u0073chema{b}\":{b}\"nv-stx.other.v1{b}\"}}"),
+            ),
+        ] {
+            assert!(is_record_line(deny.as_bytes()), "DENY: {deny:?}");
+            assert!(
+                !is_record_line(preserve.as_bytes()),
+                "PRESERVE: {preserve:?}"
+            );
+        }
+        // exact output: `\"` decodes; `\\` is kept as two backslashes; the braced escape before a wide character decodes
+        assert_eq!(
+            decode_escapes(&format!("x{b}\"y{b}{b}z{b}u{{2e}}{shy}{zwsp}")),
+            format!("x\"y{b}{b}z.{shy}{zwsp}")
+        );
+    }
+
+    #[test]
     fn ct_ws_40_a_record_in_a_non_record_file_or_an_unknown_kind_is_refused() {
         let r = Repo::new("kind-deny");
         let line = serde_json::to_string(&r.record_value("a", &[])).unwrap();
@@ -2273,6 +2327,12 @@ sha256 = "{pin}"
             // U+E0020 (a tag character) inside the key, as JSON writes it: a surrogate pair of two escapes
             ("e9s.log", format!("sche{0}uDB40{0}uDC20ma: nv-stx.evidence.run.v1\n", '\\').into_bytes(), "e9s.log:1: "),
             ("e9b.log", format!("schema: nv-stx{0}u{{2e}}evidence.run.v1\n", '\\').into_bytes(), "e9b.log:1: "),
+            // CT-WS-40 (SEAM-01 0.76; nv-stx's LOW-7 on #690): a record serialised in a JSON string inside a log line
+            (
+                "e76.log",
+                format!("ok\nresult {{{0}\"schema{0}\":{0}\"nv-stx.evidence.run.v1{0}\"}}\n", '\\').into_bytes(),
+                "e76.log:2: a SEAM-01 record schema in a .log file",
+            ),
             (
                 "k.json.raw",
                 b"{\n  \"schema\": \"nv-stx.m0.card-guard.result.v1\",\n  \"inner\": {\"schema\": \"nv-stx.evidence.run.v1\"}\n}\n"

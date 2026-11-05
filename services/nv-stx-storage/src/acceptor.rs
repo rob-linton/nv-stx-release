@@ -379,6 +379,12 @@ impl BedIdentity {
         &self.meta_anchors
     }
 
+    /// Storage's own node, from its verified admission decision (the pool rows it may open name this node).
+    #[cfg_attr(not(feature = "bed-config-source"), allow(dead_code))]
+    pub(crate) fn node_id(&self) -> [u8; 16] {
+        self.node_id
+    }
+
     fn admission_ref(&self) -> proto::AdmissionRef {
         proto::AdmissionRef {
             admission_id: self.admission_id.to_vec(),

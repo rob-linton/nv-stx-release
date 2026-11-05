@@ -410,11 +410,14 @@ impl Operation {
             state: self.state,
         })?;
         let total = self.bytes;
+        // the lb signs as itself: the issuer it wrote is the one checked here (a missing issuer fails as `Missing`)
+        let issuer = permit.issuer.clone().unwrap_or_default();
         let cx = exec::PermitContext {
             scope: &self.scope,
             exec: &exec_ref,
             commit_id: &commit_id,
             total_len: total,
+            issuer: &issuer,
         };
         // SEAM-08 INV-RPC-06: the permit binds the stream's namespace, commit, ExecutionRef and actual length
         permit::sign_permit(&mut permit, key).map_err(OrderError::Invalid)?;

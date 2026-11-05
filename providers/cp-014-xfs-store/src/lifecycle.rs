@@ -1,0 +1,381 @@
+//! D9 E2b: CP-014's `PoolLifecycle::open` (SEAM-04 §3.21a, 0.13) and the attachment check that runs before it.
+//!
+//! `open` binds one registered pool on this node, in this order, and nothing before step 8 writes:
+//! 1. `mount_ref` is opened `O_PATH|O_DIRECTORY|O_NOFOLLOW|O_CLOEXEC`. It is a configuration reference, never an
+//!    identity (INV-PF-10).
+//! 2. The fd's `statx` mount ID selects the mountinfo entry. That entry's unescaped mount point must equal `mount_ref`,
+//!    and its device must equal the fd's `st_dev`. A missing, stacked or moved mount refuses.
+//! 3. `fstatfs` gives the filesystem type.
+//! 4. `nv-stx` is opened beneath the mount fd with `openat2` (`RESOLVE_BENEATH|NO_XDEV|NO_SYMLINKS|NO_MAGICLINKS`). The
+//!    store keeps this pool-root fd. Its own mount ID must equal the mount's, which a missing mount would break.
+//!    An absent `nv-stx` is "descriptor absent": storage never creates it (Q8).
+//! 5. The fs UUID is udev's record for the entry's device. If it is absent, the open refuses; the UUID is never guessed
+//!    and never read from `POOL.desc`.
+//! 6. `POOL.desc` is read beneath the pool-root fd.
+//! 7. `verify_pool_identity` runs the §3.4 checks.
+//!    7b. An observed `unknown` attachment admits no production pool (INV-PF-42, fail-closed).
+//! 8. The first write: `LOCK` is opened (or created) beneath the pool root, `O_CLOEXEC`, mode 0600. It must be a
+//!    regular file, and it is then `flock`ed exclusive and non-blocking (INV-PF-36). The `LOCK` fd lives as long as the
+//!    returned `OpenPool`.
+//! 9. `XfsStore` is built over the pool root with the verified descriptor's values.
+//!
+//! Every refusal is `PF_POOL_UNAVAILABLE`, carrying `IdentityMismatch` as its never-rendered source, or `PF_IO`.
+//! Every fd that `open` creates carries `O_CLOEXEC`: storage spawns plugin workers, and an inherited `LOCK` fd would keep
+//! the `flock` alive after storage exits.
+//!
+//! v1 does this blocking I/O on the polling thread, like the other §3.21a futures.
+
+use std::os::fd::{AsFd, BorrowedFd, OwnedFd};
+use std::path::Path;
+use std::sync::Arc;
+
+use nv_stx_encoded_store::pool::{
+    Attachment, AttachmentClass, PoolLifecycle, PoolRegistration, Qualification, StorageDiscovery,
+};
+use nv_stx_encoded_store::receipt::DurabilityReceipt;
+use nv_stx_encoded_store::store::{
+    EncodedRecord, EncodedStore, PfError, ReadRequest, StoreScope, WriteBatch,
+};
+use nv_stx_errors::{NvStxError, pf};
+use nv_stx_format::record::ReprRegistry;
+use nv_stx_types::ArtifactDigest;
+use nv_stx_types::id::NodeId;
+use rustix::fs::{
+    AtFlags, FileType, FlockOperation, Mode, OFlags, ResolveFlags, StatxFlags, flock, fstat, major,
+    minor, openat2, statx,
+};
+
+use crate::discovery::{HostRoots, MountEntry, read_mountinfo};
+use crate::pool_identity::{IdentityMismatch, ObservedPool, refuse, verify_pool_identity};
+use crate::probe::{POOL_ROOT, read_descriptor_at, udev_fs_uuid};
+use crate::store::{SegmentIdSource, XfsStore, XfsStoreConfig};
+
+/// The pool's lock file beneath `nv-stx/` (§3.4).
+pub const LOCK: &str = "LOCK";
+
+const BENEATH: ResolveFlags = ResolveFlags::BENEATH
+    .union(ResolveFlags::NO_XDEV)
+    .union(ResolveFlags::NO_SYMLINKS)
+    .union(ResolveFlags::NO_MAGICLINKS);
+
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+enum OpenIoError {
+    Statx,
+    Statfs,
+    Fstat,
+    LockOpen,
+    Flock,
+}
+
+impl std::fmt::Display for OpenIoError {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        write!(f, "{self:?}")
+    }
+}
+
+impl std::error::Error for OpenIoError {}
+
+fn io_err(e: OpenIoError) -> NvStxError {
+    NvStxError::builder(pf::PF_IO).source(e).build()
+}
+
+/// The two kernel facts `open` reads from an fd. The real reader is the only one outside this crate's tests, which
+/// replace it because a build host's tmp directory is rarely XFS.
+pub(crate) trait MountFacts: Send + Sync {
+    /// `fstatfs(fd).f_type`.
+    fn statfs_type(&self, fd: BorrowedFd<'_>) -> Result<u64, NvStxError>;
+    /// `statx(fd, "", AT_EMPTY_PATH, STATX_MNT_ID).stx_mnt_id` (the ID mountinfo carries, not `STATX_MNT_ID_UNIQUE`).
+    fn mount_id(&self, fd: BorrowedFd<'_>) -> Result<u64, NvStxError>;
+}
+
+/// The kernel's answers.
+pub(crate) struct RealMountFacts;
+
+impl MountFacts for RealMountFacts {
+    fn statfs_type(&self, fd: BorrowedFd<'_>) -> Result<u64, NvStxError> {
+        let s = rustix::fs::fstatfs(fd).map_err(|_| io_err(OpenIoError::Statfs))?;
+        u64::try_from(s.f_type).map_err(|_| io_err(OpenIoError::Statfs))
+    }
+
+    fn mount_id(&self, fd: BorrowedFd<'_>) -> Result<u64, NvStxError> {
+        let s = statx(fd, "", AtFlags::EMPTY_PATH, StatxFlags::MNT_ID)
+            .map_err(|_| io_err(OpenIoError::Statx))?;
+        // a kernel that did not fill the field must not read as mount 0
+        if s.stx_mask & StatxFlags::MNT_ID.bits() == 0 {
+            return Err(io_err(OpenIoError::Statx));
+        }
+        Ok(s.stx_mnt_id)
+    }
+}
+
+/// What every pool this lifecycle opens is written with, beside its verified descriptor.
+#[derive(Clone)]
+pub struct XfsLifecycleConfig {
+    /// Where mountinfo and the udev database are (`HostRoots::card()` on a node). `sys` is unused by `open`.
+    pub host: HostRoots,
+    pub ids: Arc<dyn SegmentIdSource>,
+    pub repr: Arc<dyn ReprRegistry + Send + Sync>,
+    /// §3.21a `PackageDigest`: the digest of the artifact containing CP-014.
+    pub provider_digest: ArtifactDigest,
+    pub target_size_bytes: u64,
+    /// Stubbed until S8 adoption reads the allocation's reserved block (`XfsStoreConfig`).
+    pub first_segment_generation: u64,
+}
+
+/// CP-014's `PoolLifecycle` (the §3.21a `open` subset).
+pub struct XfsLifecycle {
+    cfg: XfsLifecycleConfig,
+    facts: Box<dyn MountFacts>,
+}
+
+impl XfsLifecycle {
+    pub fn new(cfg: XfsLifecycleConfig) -> Self {
+        Self {
+            cfg,
+            facts: Box::new(RealMountFacts),
+        }
+    }
+
+    #[cfg(test)]
+    pub(crate) fn with_facts(cfg: XfsLifecycleConfig, facts: Box<dyn MountFacts>) -> Self {
+        Self { cfg, facts }
+    }
+
+    fn open_blocking(&self, mount_ref: &Path, reg: &PoolRegistration) -> Result<OpenPool, PfError> {
+        use IdentityMismatch as M;
+        // the store stamps this node into every segment header, so a zero registration node never reaches a write
+        let node = NodeId::from_bytes(reg.node_id).map_err(|_| refuse(M::Node))?;
+        // 1. the mount, by its configured path; O_DIRECTORY refuses a symlink that O_NOFOLLOW left as the link itself
+        let mount = rustix::fs::open(
+            mount_ref,
+            OFlags::PATH | OFlags::DIRECTORY | OFlags::NOFOLLOW | OFlags::CLOEXEC,
+            Mode::empty(),
+        )
+        .map_err(|_| refuse(M::MountMismatch))?;
+        // 2. the mountinfo entry the fd is on, which must be the mount mount_ref names
+        let mount_ref_mount_id = self.facts.mount_id(mount.as_fd())?;
+        let entry = entry_for(
+            &read_mountinfo(&self.cfg.host.mountinfo)?,
+            mount_ref_mount_id,
+        )?;
+        // SEAM-04 INV-PF-10: a stacked, moved or missing mount refuses; mount_ref is only a reference
+        if Path::new(&entry.mount_point) != mount_ref {
+            return Err(refuse(M::MountMismatch));
+        }
+        let st = fstat(&mount).map_err(|_| io_err(OpenIoError::Fstat))?;
+        if (major(st.st_dev), minor(st.st_dev)) != entry.dev {
+            return Err(refuse(M::MountMismatch));
+        }
+        // 3. the filesystem type
+        let statfs_type = self.facts.statfs_type(mount.as_fd())?;
+        // 4. the pool root, kept for the pool's lifetime
+        let pool_root = match openat2(
+            &mount,
+            POOL_ROOT,
+            OFlags::PATH | OFlags::DIRECTORY | OFlags::NOFOLLOW | OFlags::CLOEXEC,
+            Mode::empty(),
+            BENEATH,
+        ) {
+            Ok(fd) => fd,
+            Err(rustix::io::Errno::NOENT) => return Err(refuse(M::DescriptorAbsent)),
+            Err(_) => return Err(refuse(M::PoolRootUnusable)),
+        };
+        let pool_root_mount_id = self.facts.mount_id(pool_root.as_fd())?;
+        // 5. the fs UUID, udev's for the entry's device and never guessed
+        let fs_uuid = udev_fs_uuid(&entry, &self.cfg.host.udev_data)?
+            .ok_or(refuse(M::FsUuid))?
+            .uuid;
+        // 6.-7. the descriptor beneath the kept pool root, then every §3.4 check
+        let image = read_descriptor_at(pool_root.as_fd(), "POOL.desc")?;
+        let d = verify_pool_identity(
+            reg,
+            &ObservedPool {
+                statfs_type,
+                pool_root_mount_id,
+                mount_ref_mount_id,
+                fs_uuid,
+                descriptor: image.as_deref(),
+            },
+        )?;
+        // SEAM-04 INV-PF-42: an attachment that could not be classified may be host-exported, so it admits no production
+        if reg.attachment == Attachment::Unknown && d.qualification == Qualification::Production {
+            return Err(refuse(M::HostExportedProduction));
+        }
+        // 8. the first write
+        let lock = take_lock(pool_root.as_fd())?;
+        // 9. the store, with the verified descriptor's values
+        let store = XfsStore::new(
+            pool_root,
+            XfsStoreConfig {
+                node,
+                pool_id: d.pool_id,
+                flush_profile: d.flush_profile,
+                qualification: d.qualification,
+                provider_digest: self.cfg.provider_digest,
+                record_alignment: d.record_alignment,
+                check_block_size: d.check_block_size,
+                target_size_bytes: self.cfg.target_size_bytes,
+                first_segment_generation: self.cfg.first_segment_generation,
+            },
+            Arc::clone(&self.cfg.ids),
+            Arc::clone(&self.cfg.repr),
+        );
+        Ok(OpenPool { store, _lock: lock })
+    }
+}
+
+/// The one mountinfo entry with `mount_id`; none (the fd is on a mount the table does not list) refuses.
+fn entry_for(mounts: &[MountEntry], mount_id: u64) -> Result<MountEntry, NvStxError> {
+    let mut it = mounts.iter().filter(|m| m.mount_id == mount_id);
+    match (it.next(), it.next()) {
+        (Some(m), None) => Ok(m.clone()),
+        _ => Err(refuse(IdentityMismatch::MountMismatch)),
+    }
+}
+
+/// Opens or creates `LOCK` beneath the pool root and holds it exclusively.
+fn take_lock(pool_root: BorrowedFd<'_>) -> Result<OwnedFd, NvStxError> {
+    // SEAM-04 INV-PF-36: one owner per pool; the LOCK fd is close-on-exec, so no spawned worker inherits the flock
+    // (NOCTTY and NONBLOCK: a node planted as LOCK is never made the controlling terminal and never blocks the open,
+    // and the regular-file check below then refuses it)
+    let lock = match openat2(
+        pool_root,
+        LOCK,
+        OFlags::RDWR
+            | OFlags::CREATE
+            | OFlags::NOFOLLOW
+            | OFlags::CLOEXEC
+            | OFlags::NOCTTY
+            | OFlags::NONBLOCK,
+        Mode::RUSR | Mode::WUSR,
+        BENEATH,
+    ) {
+        Ok(fd) => fd,
+        Err(rustix::io::Errno::ISDIR | rustix::io::Errno::LOOP) => {
+            return Err(refuse(IdentityMismatch::LockNotRegular));
+        }
+        Err(_) => return Err(io_err(OpenIoError::LockOpen)),
+    };
+    let st = fstat(&lock).map_err(|_| io_err(OpenIoError::Fstat))?;
+    if FileType::from_raw_mode(st.st_mode) != FileType::RegularFile {
+        return Err(refuse(IdentityMismatch::LockNotRegular));
+    }
+    match flock(&lock, FlockOperation::NonBlockingLockExclusive) {
+        Ok(()) => Ok(lock),
+        Err(rustix::io::Errno::WOULDBLOCK) => Err(refuse(IdentityMismatch::LockHeld)),
+        Err(_) => Err(io_err(OpenIoError::Flock)),
+    }
+}
+
+impl PoolLifecycle for XfsLifecycle {
+    type Pool = OpenPool;
+
+    async fn open(&self, mount_ref: &Path, reg: &PoolRegistration) -> Result<OpenPool, PfError> {
+        self.open_blocking(mount_ref, reg)
+    }
+}
+
+/// An opened pool: the store, and the `LOCK` fd whose `flock` is released when this is dropped.
+pub struct OpenPool {
+    store: XfsStore,
+    _lock: OwnedFd,
+}
+
+impl OpenPool {
+    pub fn store(&self) -> &XfsStore {
+        &self.store
+    }
+
+    #[cfg(test)]
+    pub(crate) fn lock_fd(&self) -> BorrowedFd<'_> {
+        self._lock.as_fd()
+    }
+}
+
+impl EncodedStore for OpenPool {
+    async fn write_records(
+        &self,
+        scope: &StoreScope,
+        batch: WriteBatch<'_>,
+    ) -> Result<Vec<DurabilityReceipt>, PfError> {
+        self.store.write_records(scope, batch).await
+    }
+
+    async fn read_record<'b>(
+        &self,
+        scope: &StoreScope,
+        req: ReadRequest,
+        buf: &'b mut [u8],
+    ) -> Result<EncodedRecord<&'b mut [u8]>, PfError> {
+        self.store.read_record(scope, req, buf).await
+    }
+}
+
+/// Why a configured pool row is not opened (§8a). `as_str` is the name in the refusal log line.
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub enum AttachmentRefusal {
+    /// No discovery record has this mount: no mountinfo entry, or no XFS candidate at this mount.
+    MountAbsent,
+    /// More than one discovery record has this mount.
+    MountAmbiguous,
+    /// Discovery excluded the device (INV-PF-44).
+    Excluded,
+    /// The observed attachment class is known and differs from the row's.
+    AttachmentDiffers,
+}
+
+impl AttachmentRefusal {
+    pub fn as_str(self) -> &'static str {
+        match self {
+            Self::MountAbsent => "mount-absent",
+            Self::MountAmbiguous => "mount-ambiguous",
+            Self::Excluded => "excluded",
+            Self::AttachmentDiffers => "attachment-differs",
+        }
+    }
+}
+
+/// A row that opens, with a warning.
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub enum AttachmentWarn {
+    /// Discovery could not classify the attachment; the pool opens only through the full §3.4 check and step 7b.
+    AttachmentUnknown,
+}
+
+impl AttachmentWarn {
+    pub fn as_str(self) -> &'static str {
+        match self {
+            Self::AttachmentUnknown => "attachment-unknown",
+        }
+    }
+}
+
+/// The §8a class check of one configured row against discovery, before `open`. `records` is one successful
+/// `discover_host` pass (a failed pass is the caller's `discovery-failed`, never this function's). The returned
+/// `Attachment` is the observed one, which `PoolRegistration.attachment` carries.
+pub fn check_attachment(
+    row: AttachmentClass,
+    mount_ref: &Path,
+    records: &[StorageDiscovery],
+) -> Result<(Attachment, Option<AttachmentWarn>), AttachmentRefusal> {
+    let mut it = records
+        .iter()
+        .filter(|r| Path::new(&r.mount_ref) == mount_ref);
+    let rec = match (it.next(), it.next()) {
+        (None, _) => return Err(AttachmentRefusal::MountAbsent),
+        (Some(_), Some(_)) => return Err(AttachmentRefusal::MountAmbiguous),
+        (Some(r), None) => r,
+    };
+    // SEAM-04 INV-PF-44: an excluded device (OS disk, another owner) is never opened as a pool
+    if rec.excluded.is_some() {
+        return Err(AttachmentRefusal::Excluded);
+    }
+    match rec.attachment.class() {
+        AttachmentClass::Unknown => Ok((rec.attachment, Some(AttachmentWarn::AttachmentUnknown))),
+        c if c == row => Ok((rec.attachment, None)),
+        _ => Err(AttachmentRefusal::AttachmentDiffers),
+    }
+}
+
+#[cfg(test)]
+mod tests;

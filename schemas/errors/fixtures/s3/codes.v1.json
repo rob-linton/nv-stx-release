@@ -35,6 +35,7 @@
     "S3_LIST_SCAN_BUDGET_EXHAUSTED": "0x07000020 overloaded backoff none",
     "S3_PAYLOAD_MODE_NOT_IMPLEMENTED": "0x07000021 unsupported_feature no none",
     "S3_PRESIGNED_NOT_IMPLEMENTED": "0x07000022 unsupported_feature no none",
-    "S3_AUTHORITY_HEADER_UNSIGNED": "0x07000023 invalid_argument no none"
+    "S3_AUTHORITY_HEADER_UNSIGNED": "0x07000023 invalid_argument no none",
+    "S3_CHUNK_FRAMING_INVALID": "0x07000024 payload_invalid no none"
   }
 }

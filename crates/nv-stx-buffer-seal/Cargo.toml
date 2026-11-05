@@ -1,0 +1,25 @@
+[package]
+name = "nv-stx-buffer-seal"
+description = "the BufferSeal that only nv-stx-transport and the kernel's buffer broker can obtain; it seals the sealed TypedBuf entry points (SEAM-09 INV-TR-45, SEAM-01 CT-WS-66)"
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+publish.workspace = true
+
+# SEAM-09 INV-TR-45, SEAM-01 CT-WS-66 (0.69): no dependencies. Only nv-stx-transport (whose `mint::mint`,
+# `verify::seal_record` and `TypedBuf::set_written` take `&BufferSeal`) and nv-stx-kernel-buffers (the kernel's buffer
+# broker, which calls `issue()`) may name this crate in a manifest or in source: SEAM-01 dependency-policy.toml
+# [first-party.confined]. Rust lets a crate name only its direct dependencies, so that edge rule is the seal.
+
+[lints]
+workspace = true
+
+[package.metadata.nv-stx]
+seams-owned    = []
+seams-consumed = ["SEAM-09"]
+layer          = "base"
+role           = "library"
+unsafe-policy  = "forbid"
+unsafe-modules = []
+targets        = ["portable"]
+owner          = "framework"

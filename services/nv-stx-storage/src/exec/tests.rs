@@ -15,6 +15,7 @@ use super::*;
 
 use std::cell::RefCell;
 use std::collections::HashMap;
+use std::sync::Mutex;
 use std::sync::atomic::{AtomicUsize, Ordering};
 use std::time::Duration;
 
@@ -189,6 +190,9 @@ fn lb_claim(n: u8) -> ContextClaim {
 
 // ---- the storage side ----
 
+/// Where a version is: (scope, bucket, key, generation).
+type VersionAt = (NamespaceScope, BucketId, Vec<u8>, InternalGenerationId);
+
 #[derive(Default)]
 struct MapAuthority {
     admissions: HashMap<ServiceInstanceRef, AdmissionRef>,
@@ -197,6 +201,10 @@ struct MapAuthority {
     buckets: HashMap<(NamespaceScope, BucketId), BucketContext>,
     guards: HashMap<(NamespaceScope, BucketId), [u8; 16]>,
     fail_guard: bool,
+    /// The versions row w reads: (scope, bucket, key, generation) to the version's kind and commit. Behind a mutex so a
+    /// test can commit a version after an admission (plan §6.2).
+    versions: Mutex<HashMap<VersionAt, (VersionKind, CommitId)>>,
+    fail_versions: bool,
     reads: AtomicUsize,
 }
 
@@ -241,6 +249,38 @@ impl ExecAuthority for MapAuthority {
     ) -> Result<Option<FencingCounter>, ReadFailed> {
         self.read();
         Ok(None)
+    }
+    fn version_at(
+        &self,
+        s: &NamespaceScope,
+        b: BucketId,
+        key: &ObjectKey,
+        generation: InternalGenerationId,
+    ) -> Result<Option<CommitId>, ReadFailed> {
+        self.read();
+        if self.fail_versions {
+            return Err(ReadFailed);
+        }
+        // a version of any kind answers (an object or a delete marker, plan §6.1)
+        let versions = self.versions.lock().map_err(|_| ReadFailed)?;
+        Ok(versions
+            .get(&(*s, b, key.as_bytes().to_vec(), generation))
+            .map(|(_, commit)| *commit))
+    }
+}
+
+impl MapAuthority {
+    /// Records a committed version of `kind` at (`n`, bucket 14, "k", `generation`).
+    fn commit_version(&self, n: u8, generation: u8, kind: VersionKind) {
+        self.versions.lock().unwrap().insert(
+            (
+                ns(n),
+                tid(BUCKET),
+                KEY.to_vec(),
+                InternalGenerationId::from_bytes(raw(generation)).unwrap(),
+            ),
+            (kind, CommitId::from_bytes([0xC0; 16]).unwrap()),
+        );
     }
 }
 
@@ -369,7 +409,7 @@ fn dispatch(claim: &ContextClaim, token: Vec<u8>, grant: u64, put: bool) -> px::
             key: KEY.to_vec(),
             declared_len: Some(5),
             // SEAM-08 INV-RPC-37: a valid lb-minted generation (16 bytes, not all zeros), so the PUT passes
-            // validate_target and reaches admission's METHOD_UNSUPPORTED rather than BadId
+            // validate_target and reaches admission rather than BadId (the PUT tests below set their own)
             generation: vec![0x5A; 16],
         })
     } else {
@@ -657,6 +697,12 @@ fn preserve_a_consistent_get_is_admitted() {
     );
     assert_eq!(a.capability.header().capability_id.as_bytes(), &raw(CAP));
     assert_eq!(
+        a.target,
+        AdmittedTarget::Read {
+            generation: InternalGenerationId::from_bytes(raw(GEN)).unwrap()
+        }
+    );
+    assert_eq!(
         a.dedupe,
         DedupeKey {
             request_id: raw(REQUEST),
@@ -764,35 +810,9 @@ fn deny_1_scope_outside_the_peer() {
     }
 }
 
-/// Put (XO X7): refused with `METHOD_UNSUPPORTED` straight after row 1: no live read, no grant consumed. Row 1 still
-/// comes first.
-#[test]
-fn deny_put_is_method_unsupported_and_spends_nothing() {
-    let mut fx = Fx::std();
-    let g = fx.reserve(A, 1, fx.t0);
-    let reads = fx.reads();
-    let put = wrap(
-        A,
-        1,
-        Body::Dispatch(dispatch(&lb_claim(A), v("token-put-stage-a"), g, true)),
-        nv_stx_rpc::exec::method::DISPATCH,
-    );
-    deny(
-        fx.admit(&put, fx.at(1)),
-        AdmitCheck::Put,
-        RpcStatus::MethodUnsupported,
-        err::ERR_UNSUPPORTED,
-    );
-    assert_eq!(fx.reads(), reads, "a PUT reads no live authority");
-    // the grant is untouched: the GET of the same request spends it
-    admitted(fx.admit(&get(A, "token-get-a", g), fx.at(2)));
-    // row 1 before the PUT refusal
-    let mut fx = Fx::from(Spec {
-        peer: vec![B],
-        ..spec()
-    });
-    concealed_at(fx.admit(&put, fx.at(1)), AdmitCheck::Namespace);
-}
+// D9-1's PUT row (every PUT `METHOD_UNSUPPORTED`, XO X7) is replaced by D9-3a's admission; its three properties (no
+// live read, no grant spent, row 1 first) are kept for the Put0 row in `deny_put_without_declared_len_is_method_unsupported`
+// and `deny_put_row_1_still_first` below.
 
 /// Check a (INV-RPC-24): a foreign `route.chosen` with a token held by this worker is caught by row a alone; the same
 /// id at generation + 1 too.
@@ -1617,4 +1637,333 @@ fn two_namespaces_never_cross() {
     // PRESERVE on the same session: A's own GET still passes
     let g = fx.reserve(A, 1, fx.at(3));
     admitted(fx.admit(&get(A, "token-get-a", g), fx.at(3)));
+}
+
+// =====================================================================================================================
+// D9-3a: PUT admission (plan D36-D9-3 §4 and §13.1)
+// =====================================================================================================================
+
+/// The lb's claim for a PUT of `KEY` in namespace `n`: operation 20 (the PUT-stage tokens' operation), write access,
+/// the tokens' range [0, 1024).
+fn lb_put_claim(n: u8) -> ContextClaim {
+    let mut claim = lb_claim(n);
+    claim.operation = OperationCode(20);
+    claim.access = AccessClass::Write;
+    claim
+}
+
+/// A PUT in namespace `n` presenting `token` for `PutTarget.generation` = `raw(generation)` and `declared_len`,
+/// spending `grant`.
+fn put_with(
+    n: u8,
+    claim: &ContextClaim,
+    token: Vec<u8>,
+    generation: u8,
+    declared_len: Option<u64>,
+    grant: u64,
+) -> proto::Envelope {
+    let mut d = dispatch(claim, token, grant, true);
+    match d.target.as_mut().and_then(|t| t.kind.as_mut()) {
+        Some(px::target_identity::Kind::Put(p)) => {
+            p.generation = raw(generation).to_vec();
+            p.declared_len = declared_len;
+        }
+        _ => panic!("a Put target"),
+    }
+    wrap(n, 1, Body::Dispatch(d), nv_stx_rpc::exec::method::DISPATCH)
+}
+
+fn put(
+    n: u8,
+    token: &str,
+    generation: u8,
+    declared_len: Option<u64>,
+    grant: u64,
+) -> proto::Envelope {
+    put_with(
+        n,
+        &lb_put_claim(n),
+        v(token),
+        generation,
+        declared_len,
+        grant,
+    )
+}
+
+/// A `Write` grant in namespace `n` for route attempt `attempt`, reserved at t0 (op class 2, `credits.rs`).
+fn reserve_write(fx: &mut Fx, n: u8, attempt: u32) -> u64 {
+    let at = fx.t0;
+    fx.reserve_class(n, attempt, 2, at).unwrap().grant_id
+}
+
+/// PRESERVE (CT-RPC-53 (b)): the gen-A PUT-stage token with `PutTarget.generation` A and a declared length inside the
+/// token's range is admitted; the minted context is the lb's and the `Write` grant is consumed.
+#[test]
+fn ct_rpc_53_b_put_generation_match_admitted() {
+    let mut fx = Fx::std();
+    let g = reserve_write(&mut fx, A, 1);
+    let at = fx.at(1);
+    let a = admitted(fx.admit(&put(A, "token-put-stage-a", GEN, Some(3), g), at));
+    let lb = lb_put_claim(A);
+    let ctx = &a.ctx;
+    assert_eq!(*ctx.scope(), lb.scope);
+    assert_eq!(*ctx.principal(), lb.principal);
+    assert_eq!(ctx.operation(), lb.operation);
+    assert_eq!(ctx.access(), lb.access);
+    assert_eq!(ctx.bucket(), lb.bucket.as_ref());
+    assert_eq!(ctx.object().map(ObjectTargetClaim::of), lb.object.clone());
+    assert_eq!(ctx.request_id(), lb.request_id);
+    assert_eq!(a.capability.header().capability_id.as_bytes(), &raw(CAP));
+    // the admitted generation is the decoded PutTarget.generation (D9-3b's only source)
+    assert_eq!(
+        a.target,
+        AdmittedTarget::Put {
+            generation: InternalGenerationId::from_bytes(raw(GEN)).unwrap(),
+            declared_len: 3,
+        }
+    );
+    assert_eq!(fx.s.dedupe_len(), 1);
+    let what = GrantFor {
+        scope: ns(A),
+        class: CreditClass::Write,
+        request_id: raw(REQUEST),
+        route_attempt: 1,
+    };
+    assert!(!fx.credits.redeem(fx.s.session.unwrap(), a.grant, what, at));
+}
+
+/// DENY (CT-RPC-53 (b), SEAM-14 INV-AUZ-64): the gen-A token with `PutTarget.generation` B is refused at step 5,
+/// concealed: the same bytes as a flipped tag. No dedupe entry, no grant spent.
+#[test]
+fn ct_rpc_53_b_put_generation_mismatch_refused() {
+    let mut fx = Fx::std();
+    let g = reserve_write(&mut fx, A, 1);
+    let other = deny_capability(fx.admit(&put(A, "token-put-stage-a", GEN2, Some(3), g), fx.at(1)));
+    assert_eq!(fx.s.dedupe_len(), 0);
+    let mut flipped = put(A, "token-put-stage-a", GEN, Some(3), g);
+    flip_tag(&mut flipped);
+    assert_eq!(
+        wire(&other),
+        wire(&deny_capability(fx.admit(&flipped, fx.at(2))))
+    );
+    // the grant is unspent: the matching PUT of the same request spends it
+    admitted(fx.admit(&put(A, "token-put-stage-a", GEN, Some(3), g), fx.at(3)));
+}
+
+/// DENY Put0 (plan §19 Q2, nv-stx8): a PUT with no declared length is `METHOD_UNSUPPORTED`, before any live read; the
+/// grant is untouched.
+#[test]
+fn deny_put_without_declared_len_is_method_unsupported() {
+    let mut fx = Fx::std();
+    let g = reserve_write(&mut fx, A, 1);
+    let reads = fx.reads();
+    deny(
+        fx.admit(&put(A, "token-put-stage-a", GEN, None, g), fx.at(1)),
+        AdmitCheck::Put,
+        RpcStatus::MethodUnsupported,
+        err::ERR_UNSUPPORTED,
+    );
+    assert_eq!(fx.reads(), reads, "row Put0 reads no live authority");
+    admitted(fx.admit(&put(A, "token-put-stage-a", GEN, Some(3), g), fx.at(2)));
+}
+
+/// DENY: a declared length past the token's range [0, 1024) is refused at step 5; 1024 itself is inside.
+#[test]
+fn deny_put_declared_len_past_the_token_range() {
+    let mut fx = Fx::std();
+    let g = reserve_write(&mut fx, A, 1);
+    deny_capability(fx.admit(&put(A, "token-put-stage-a", GEN, Some(1025), g), fx.at(1)));
+    admitted(fx.admit(&put(A, "token-put-stage-a", GEN, Some(1024), g), fx.at(2)));
+}
+
+/// DENY (cross-kind): a GET token on a PUT dispatch, and a PUT token on a GET dispatch, are refused at step 5.
+#[test]
+fn deny_put_and_get_tokens_never_cross_kinds() {
+    let mut fx = Fx::std();
+    let g = reserve_write(&mut fx, A, 1);
+    let get_token_on_put = put_with(A, &lb_put_claim(A), v("token-get-a"), GEN, Some(3), g);
+    deny_capability(fx.admit(&get_token_on_put, fx.at(1)));
+    let (mut fx, _) = ready();
+    let g = fx.reserve(A, 2, fx.t0);
+    let mut put_token_on_get = get_with(A, &lb_claim(A), v("token-put-stage-a"), g);
+    set_attempt(&mut put_token_on_get, 2);
+    deny_capability(fx.admit(&put_token_on_get, fx.at(1)));
+}
+
+/// DENY (plan §4 row e): a `Read` grant redeemed for a PUT is `DECLINED_OVERLOAD`; nothing is admitted.
+#[test]
+fn deny_put_with_a_read_grant() {
+    let mut fx = Fx::std();
+    let g = fx.reserve(A, 1, fx.t0);
+    deny_credit(fx.admit(&put(A, "token-put-stage-a", GEN, Some(3), g), fx.at(1)));
+    assert_eq!(fx.s.dedupe_len(), 0);
+}
+
+/// DENY (two namespaces, plan §9): namespace B's PUT token in envelope A is refused at step 5, with the same bytes as
+/// the generation mismatch.
+#[test]
+fn deny_put_namespace_b_token_in_a() {
+    let mut fx = Fx::std();
+    let g = reserve_write(&mut fx, A, 1);
+    let cross = deny_capability(fx.admit(&put(A, "token-put-stage-b", GEN, Some(3), g), fx.at(1)));
+    let generation =
+        deny_capability(fx.admit(&put(A, "token-put-stage-a", GEN2, Some(3), g), fx.at(2)));
+    assert_eq!(wire(&cross), wire(&generation));
+}
+
+/// DENY (row 1 still first): a PUT for a namespace outside the peer is concealed before any live read, even with no
+/// declared length.
+#[test]
+fn deny_put_row_1_still_first() {
+    for declared_len in [Some(3), None] {
+        let mut fx = Fx::from(Spec {
+            peer: vec![B],
+            ..spec()
+        });
+        concealed_at(
+            fx.admit(&put(A, "token-put-stage-a", GEN, declared_len, 1), fx.at(1)),
+            AdmitCheck::Namespace,
+        );
+        assert_eq!(fx.reads(), 0);
+    }
+}
+
+/// Two namespaces on a PUT (plan §9, mutant M11): envelope A carrying namespace B's claim with A's token gets the row 1
+/// answer at d2; B's own PUT, in envelope B, is admitted on the same session.
+#[test]
+fn two_namespaces_never_cross_on_a_put() {
+    let mut fx = Fx::std();
+    let g = reserve_write(&mut fx, A, 1);
+    let env = put_with(A, &lb_put_claim(B), v("token-put-stage-a"), GEN, Some(3), g);
+    concealed_at(fx.admit(&env, fx.at(1)), AdmitCheck::ContextBinding);
+    assert_eq!(fx.s.dedupe_len(), 0);
+    let gb = reserve_write(&mut fx, B, 2);
+    let mut eb = put(B, "token-put-stage-b", GEN, Some(3), gb);
+    set_attempt(&mut eb, 2);
+    admitted(fx.admit(&eb, fx.at(2)));
+}
+
+/// PRESERVE (nv-stx's F6): a zero-length PUT declares 0 and is admitted over the empty range [0, 0).
+#[test]
+fn preserve_a_zero_length_put_is_admitted() {
+    let mut fx = Fx::std();
+    let g = reserve_write(&mut fx, A, 1);
+    let a = admitted(fx.admit(&put(A, "token-put-stage-a", GEN, Some(0), g), fx.at(1)));
+    assert!(matches!(
+        a.target,
+        AdmittedTarget::Put {
+            declared_len: 0,
+            ..
+        }
+    ));
+}
+
+/// The live authority of `fx`, to commit a version in it.
+fn authority(fx: &Fx) -> &MapAuthority {
+    fx.live.as_deref().unwrap()
+}
+
+#[track_caller]
+fn deny_generation_exists(r: Result<Admission, Refused>) -> Refused {
+    deny(
+        r,
+        AdmitCheck::Generation,
+        RpcStatus::Internal,
+        io::IO_GENERATION_EXISTS,
+    )
+}
+
+/// DENY CT-IO-59 W1 (SEAM-05 INV-IO-54): a version at the PUT's generation, an object or a delete marker, refuses it
+/// with 22 + `IO_GENERATION_EXISTS`. No dedupe entry, the grant is unspent, and one `error` record names the request,
+/// the generation and the code, never the key, the bucket or token bytes.
+#[test]
+fn ct_io_59_w1_deny_generation_exists() {
+    for kind in [VersionKind::Object, VersionKind::DeleteMarker] {
+        let mut fx = Fx::std();
+        authority(&fx).commit_version(A, GEN, kind);
+        let g = reserve_write(&mut fx, A, 1);
+        let env = put(A, "token-put-stage-a", GEN, Some(3), g);
+        let (r, events) = captured(|| fx.admit(&env, fx.at(1)));
+        deny_generation_exists(r);
+        assert_eq!(fx.s.dedupe_len(), 0);
+        let errors: Vec<&str> = events.lines().filter(|l| l.starts_with("ERROR")).collect();
+        assert_eq!(errors.len(), 1, "{events}");
+        let generation = format!("{}", InternalGenerationId::from_bytes(raw(GEN)).unwrap());
+        assert!(
+            errors[0].contains(&generation)
+                && errors[0].contains("IO_GENERATION_EXISTS")
+                && errors[0].contains("nv-stx-storage/exec.w1"),
+            "{events}"
+        );
+        let token_hex: String = v("token-put-stage-a")[..16]
+            .iter()
+            .map(|b| format!("{b:02x}"))
+            .collect();
+        let bucket_hex: String = raw(BUCKET).iter().map(|b| format!("{b:02x}")).collect();
+        assert!(
+            !events.contains(&token_hex)
+                && !events.contains(&bucket_hex)
+                && !events.contains("key="),
+            "{events}"
+        );
+        // the grant is unspent: once the version is gone, the same request's PUT spends it
+        authority(&fx).versions.lock().unwrap().clear();
+        admitted(fx.admit(&env, fx.at(2)));
+    }
+}
+
+/// DENY: a failed W1 read fails closed with 12 + `MD_AUTHORITY_UNAVAILABLE`; no dedupe entry.
+#[test]
+fn ct_io_59_w1_deny_failed_read() {
+    let mut fx = Fx::from(Spec {
+        live: Some(live_with(|m| m.fail_versions = true)),
+        ..spec()
+    });
+    let g = reserve_write(&mut fx, A, 1);
+    deny(
+        fx.admit(&put(A, "token-put-stage-a", GEN, Some(3), g), fx.at(1)),
+        AdmitCheck::Generation,
+        RpcStatus::AuthorityUnavailable,
+        md::MD_AUTHORITY_UNAVAILABLE,
+    );
+    assert_eq!(fx.s.dedupe_len(), 0);
+    // PRESERVE: a GET never reads the version (row w is PUT-only)
+    let g = fx.reserve(A, 2, fx.t0);
+    let mut env = get(A, "token-get-a", g);
+    set_attempt(&mut env, 2);
+    admitted(fx.admit(&env, fx.at(2)));
+}
+
+/// PRESERVE CT-IO-59 W1 (two namespaces): a version at the same bucket ID, key and generation in namespace B does not
+/// refuse the PUT in A.
+#[test]
+fn ct_io_59_w1_preserve_a_version_in_another_namespace() {
+    let mut fx = Fx::std();
+    authority(&fx).commit_version(B, GEN, VersionKind::Object);
+    let g = reserve_write(&mut fx, A, 1);
+    admitted(fx.admit(&put(A, "token-put-stage-a", GEN, Some(3), g), fx.at(1)));
+}
+
+/// PRESERVE (plan §6.2, M-4 precedence): a duplicate of an admitted PUT attaches even after its version is committed;
+/// it is never answered `IO_GENERATION_EXISTS`. A new route attempt reusing the generation is refused.
+#[test]
+fn ct_io_59_w1_preserve_duplicate_attaches() {
+    let mut fx = Fx::std();
+    let g = reserve_write(&mut fx, A, 1);
+    let env = put(A, "token-put-stage-a", GEN, Some(3), g);
+    let first = admitted(fx.admit(&env, fx.at(1)));
+    authority(&fx).commit_version(A, GEN, VersionKind::Object);
+    match fx.admit(&env, fx.at(2)) {
+        Ok(Admission::Duplicate(k)) => assert_eq!(k, first.dedupe),
+        other => panic!("expected Duplicate, got {other:?}"),
+    }
+    // DENY (SECURITY LOW-1): the same ids declaring another length are not the admitted attempt, so they get the
+    // concealed row 1 answer, never `Duplicate`
+    let other_len = put(A, "token-put-stage-a", GEN, Some(4), g);
+    concealed_at(fx.admit(&other_len, fx.at(2)), AdmitCheck::Dedupe);
+    // DENY: the same generation on another route attempt is a real fault
+    let g2 = reserve_write(&mut fx, A, 2);
+    let mut again = put(A, "token-put-stage-a", GEN, Some(3), g2);
+    set_attempt(&mut again, 2);
+    deny_generation_exists(fx.admit(&again, fx.at(3)));
 }

@@ -133,6 +133,9 @@ def render():
         "token-get-a-range-wide=" + token(rng=(0, 2048)).hex(),
         "token-get-a-op-other=" + token(op=OP_OTHER).hex(),
         "token-get-a-policy-other=" + token(policy=POLICY_OTHER).hex(),
+        # D9-3a (plan D36-D9-3 §13.1): namespace B's PUT token, presented in envelope A
+        "token-put-stage-b=" + token(kind="ObjectStage", ops=OPS["STAGE"] | OPS["PUBLISH"], op=OP_PUT,
+                                     ns=NS_B).hex(),
     ]
     return "\n".join(lines) + "\n"
 

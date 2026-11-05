@@ -98,11 +98,17 @@ fn round<M: Message + Default>(name: &str, bytes: &[u8]) -> M {
 fn ct_rpc_01_exec_bodies_golden_fixtures() {
     let s = scope();
     let x = exec_ref();
+    // the reference's issuer (nvrpc_exec.py: 12*16, generation 1), standing for the session peer
+    let issuer = nv_stx_rpc::proto::InstanceRef {
+        instance_id: vec![0x12; 16],
+        generation: 1,
+    };
     let cx = PermitContext {
         scope: &s,
         exec: &x,
         commit_id: &COMMIT,
         total_len: 5,
+        issuer: &issuer,
     };
     // The reference's session permit key (a fixed test vector, SEAM-08 0.6 §3.6 rule 14).
     let key = PermitKey::new(
