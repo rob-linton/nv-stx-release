@@ -11,6 +11,7 @@ use std::os::unix::fs::{FileTypeExt, MetadataExt, PermissionsExt, symlink};
 use std::os::unix::net::UnixStream;
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicU32, Ordering};
+use std::sync::{Mutex, MutexGuard, PoisonError};
 
 use super::unix::{dir_verdict, existing_verdict, runtime_dir_is_plain, verify_verdict};
 use super::*;
@@ -78,14 +79,28 @@ fn unprivileged() {
     );
 }
 
+/// HARNESS: serialises this binary's one process spawn (`foreign_gid`'s `id -G`) with every test section that drops
+/// a listener and expects its socket to be stale. A fork in flight holds a copy of every open fd until its exec, so a
+/// listener another test has just dropped stays live for that window and the probe reads it as in use (measured on
+/// the builder, 6 November 2026: 282 `SocketInUse` in 3000 stale rebinds beside a `Command` spawner, 0 without).
+/// Test code only: a product binder is not judged by a race of the test runner.
+static FORK_GATE: Mutex<()> = Mutex::new(());
+
+fn fork_gate() -> MutexGuard<'static, ()> {
+    FORK_GATE.lock().unwrap_or_else(PoisonError::into_inner)
+}
+
 /// A gid this process is not in: not its egid and not in its supplementary list, as `id -G` (coreutils, an oracle
 /// outside this crate) reports for the user this test runs as (SEAM-13 CT-WS-64 keeps the `/proc` reads in
 /// `proc_ids`).
 fn foreign_gid(rt: &Path) -> u32 {
-    let out = std::process::Command::new("id")
-        .arg("-G")
-        .output()
-        .expect("HARNESS: `id -G` must run");
+    let out = {
+        let _gate = fork_gate();
+        std::process::Command::new("id")
+            .arg("-G")
+            .output()
+            .expect("HARNESS: `id -G` must run")
+    };
     assert!(out.status.success(), "HARNESS: `id -G` failed");
     let groups: Vec<u32> = String::from_utf8(out.stdout)
         .expect("utf-8")
@@ -222,6 +237,7 @@ fn ct_net_48_refuses_a_live_socket_and_replaces_a_stale_one() {
         bind_unix(&mgmt(Some(0o660)), &MGMT, &rt, Some(gid)).unwrap_err(),
         NetError::SocketInUse
     );
+    let _gate = fork_gate();
     drop(queued);
     drop(live);
     assert!(
@@ -862,6 +878,7 @@ fn ct_net_48_seqpacket_refuses_a_live_socket_and_replaces_a_stale_one() {
     );
     let c = connect_unix_seqpacket(live.path()).expect("the live listener still accepts");
     live.accept().expect("accept");
+    let _gate = fork_gate();
     drop(c);
     drop(live);
     assert!(
@@ -971,8 +988,11 @@ fn ct_net_48_seqpacket_connect_fails_closed() {
     io(connect_unix_seqpacket(&file), "regular file");
     let stale = bind_unix_seqpacket(&supervisor(Some(0o660)), &SUP, &rt, Some(gid)).expect("bind");
     let stale_path = stale.path().to_path_buf();
-    drop(stale);
-    io(connect_unix_seqpacket(&stale_path), "stale");
+    {
+        let _gate = fork_gate();
+        drop(stale);
+        io(connect_unix_seqpacket(&stale_path), "stale");
+    }
     let stream = bind_unix(&mgmt(Some(0o660)), &MGMT, &rt, Some(gid)).expect("stream bind");
     io(connect_unix_seqpacket(stream.path()), "a stream listener");
     for p in [
