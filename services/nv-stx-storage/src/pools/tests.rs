@@ -365,6 +365,22 @@ fn a_mount_is_logged_escaped() {
 
 /// A refusal is logged once per (mount, kind) transition: the same kind again is silent, a new kind logs, and an
 /// opened pool forgets its last kind.
+/// nv-stx's LOW on #697: a refusal line carries the row (pool ID, declared class) and the observed class, so an
+/// attachment-differs line shows both classes; before a row is chosen every field is `none`.
+#[test]
+fn a_refusal_line_carries_the_row_and_the_observed_class() {
+    let r = row(A, 7, AttachmentClass::DpuPcie);
+    let (pool, declared, observed) = refusal_fields(Some(&r), Some(AttachmentClass::HostExported));
+    assert_eq!(pool, "07".repeat(16));
+    assert_eq!(declared, format!("{:?}", AttachmentClass::DpuPcie));
+    assert_eq!(observed, format!("{:?}", AttachmentClass::HostExported));
+    assert_ne!(declared, observed, "both classes are on the line");
+    assert_eq!(
+        refusal_fields(None, None),
+        ("none".to_owned(), "none".to_owned(), "none".to_owned())
+    );
+}
+
 #[test]
 fn a_refusal_is_logged_once_per_transition() {
     let mut log = RefusalLog::default();

@@ -166,6 +166,27 @@ pub(crate) fn mount_text(m: &Path) -> String {
     format!("{m:?}")
 }
 
+/// A refusal line's row fields: the row's pool ID (lowercase hex), its declared attachment class and the class
+/// discovery observed, each `none` when absent (SEAM-03 §3.16 (e): the line carries the row).
+pub(crate) fn refusal_fields(
+    row: Option<&ConfiguredRow>,
+    observed: Option<AttachmentClass>,
+) -> (String, String, String) {
+    let none = || "none".to_owned();
+    let (pool, declared) = row.map_or_else(
+        || (none(), none()),
+        |r| {
+            let hex = r.pool_id.iter().map(|b| format!("{b:02x}")).collect();
+            (hex, format!("{:?}", r.declared))
+        },
+    );
+    (
+        pool,
+        declared,
+        observed.map_or_else(none, |c| format!("{c:?}")),
+    )
+}
+
 /// The row a configured mount opens with, or why it opens with none (§7 M4, fail closed). `own_node` is storage's
 /// verified node (its admission decision): a row naming another node is refused, so the row's `node` is checked
 /// against a source independent of the operator-written `POOL.desc` (plan §10 MED-3).
@@ -254,14 +275,28 @@ impl<L, D> Inputs<L, D> {
         self.log.lock().unwrap_or_else(PoisonError::into_inner)
     }
 
-    fn refused(&self, mount: &Path, kind: &str, code: Option<ErrorCode>) {
+    /// One warn line per (mount, kind) transition: the kind, the mount reference and, once a row is chosen, the row's
+    /// pool ID and declared attachment class, plus the class discovery observed when there is one (SEAM-03 §3.16 (e));
+    /// never descriptor bytes.
+    fn refused(
+        &self,
+        mount: &Path,
+        kind: &str,
+        code: Option<ErrorCode>,
+        row: Option<&ConfiguredRow>,
+        observed: Option<AttachmentClass>,
+    ) {
         if !self.log().transition(mount, kind) {
             return;
         }
         let code = code.map_or_else(|| "none".to_owned(), |c| c.to_string());
+        let (pool, declared, observed) = refusal_fields(row, observed);
         tracing::warn!(
             mount = %mount_text(mount),
             kind,
+            pool = %pool,
+            declared = %declared,
+            observed = %observed,
             err.code = %code,
             "storage: a configured pool is not opened (SEAM-04 §3.4); the role reads pools_not_open"
         );
@@ -288,7 +323,7 @@ async fn pass<L: PoolLifecycle, D: Discover>(inp: &Inputs<L, D>) -> Pass<L::Pool
         Ok(r) => r,
         Err(e) => {
             for m in &inp.mounts {
-                inp.refused(m, "discovery-failed", Some(e.code()));
+                inp.refused(m, "discovery-failed", Some(e.code()), None, None);
             }
             return Pass::DiscoveryFailed;
         }
@@ -298,10 +333,14 @@ async fn pass<L: PoolLifecycle, D: Discover>(inp: &Inputs<L, D>) -> Pass<L::Pool
         let row = match row_for(mount, &inp.rows, inp.own_node) {
             Ok(r) => r,
             Err(kind) => {
-                inp.refused(mount, kind, None);
+                inp.refused(mount, kind, None, None, None);
                 continue;
             }
         };
+        let observed = records
+            .iter()
+            .find(|d| Path::new(&d.mount_ref) == mount.as_path())
+            .map(|d| d.attachment.class());
         let attachment = match check_attachment(row.declared, mount, &records) {
             Ok((a, warn)) => {
                 if let Some(w) = warn {
@@ -310,7 +349,7 @@ async fn pass<L: PoolLifecycle, D: Discover>(inp: &Inputs<L, D>) -> Pass<L::Pool
                 a
             }
             Err(r) => {
-                inp.refused(mount, r.as_str(), None);
+                inp.refused(mount, r.as_str(), None, Some(row), observed);
                 continue;
             }
         };
@@ -321,7 +360,13 @@ async fn pass<L: PoolLifecycle, D: Discover>(inp: &Inputs<L, D>) -> Pass<L::Pool
                 tracing::info!(mount = %mount_text(mount), "storage: pool opened (SEAM-04 §3.21a)");
                 opened.push(p);
             }
-            Err(e) => inp.refused(mount, &open_refusal_kind(&e), Some(e.code())),
+            Err(e) => inp.refused(
+                mount,
+                &open_refusal_kind(&e),
+                Some(e.code()),
+                Some(row),
+                observed,
+            ),
         }
     }
     if opened.len() == inp.mounts.len() {
