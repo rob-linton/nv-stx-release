@@ -9,10 +9,12 @@
 //!   `thermal-clear` and the session runs; a pull-back is retried once and counts. `plan`, `rows` and `defs` run
 //!   nothing.
 //! - **DENY:** each gate stops before any host command (pool hold, register row, q4 ruling, pins, card-guard
-//!   record, a public SF address, iperf3's port, a missing or negative margin, a capped warp flag, `lo`, test-only
-//!   keys without `MINIO_G1_TEST=1`). Each injection stops the session at its named check and the teardown still
-//!   completes: card thermal abort (the fsp01 client is killed, the marker stays), an NVMe-oF reset and an XFS error
-//!   (pool hold written), a lost heartbeat, the Kingston at its cut, stale or hot at the start, a wildcard bind, an
+//!   record, a public SF address, iperf3's port, a missing margin or one below q5's 2 °C, a capped warp flag, `lo`,
+//!   test-only keys without `MINIO_G1_TEST=1`); a pool hold on the card stops the session at its first card step.
+//!   Each injection stops the session at its named check and the teardown still completes: card thermal abort (the
+//!   fsp01 client is killed, the marker stays), an NVMe-oF reset (card-guard's abort, or a data-device reset line
+//!   between runs) and an XFS error, during the session or earlier in the card boot (pool hold written here and on
+//!   the card), a lost heartbeat, the Kingston at its cut, stale or hot at the start, a wildcard bind, an
 //!   open management address, a missing guard source, survivors, a start refusal, a card that does not cool,
 //!   `critical_warning`. An oracle mismatch keeps the windows out of the statistics. A teardown that cannot finish
 //!   blocks the next `run` until `teardown` completes.
@@ -121,6 +123,16 @@ impl Bed {
             .map(|s| s["decision"].as_str().unwrap().to_owned())
     }
 
+    fn stop_detail(&self) -> String {
+        self.ledger()["steps"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .find(|s| s["id"] == "stop")
+            .map(|s| s["detail"].as_str().unwrap_or_default().to_owned())
+            .unwrap_or_default()
+    }
+
     fn calls(&self) -> Vec<Value> {
         let t = std::fs::read_to_string(self.p("stub/shared/argv.jsonl")).unwrap();
         t.lines()
@@ -224,6 +236,8 @@ fn preserve_a_full_session_counts_and_tears_down() {
         assert_eq!(steps(&l, id).len(), 1, "step {id}: {l}");
     }
     assert_eq!(steps(&l, "reentry")[0]["decision"], "none-pending");
+    // the boot log's benign XFS mount lines and an nvme0 (boot SSD) line are not pool events
+    assert_eq!(steps(&l, "pre.pool")[0]["decision"], "clean", "{l}");
     assert_eq!(steps(&l, "pre.kingston")[0]["decision"], "watched");
     assert_eq!(
         steps(&l, "pre.kingston")[0]["cut_mc"],
@@ -336,6 +350,27 @@ fn plan_rows_and_defs_run_nothing() {
     assert!(!b.p("outbox").exists());
 }
 
+/// q5's 2 °C is the floor, not a fixed value: 2 and a larger margin are accepted and carried into every definition.
+#[test]
+fn preserve_the_margin_floor_accepts_2_and_more() {
+    for m in [2.0, 5.0] {
+        let b = Bed::new(
+            &format!("margin-{m}"),
+            json!({"config": {"thermal_margin_c": m}}),
+        );
+        let cfg = b.p("config.json");
+        let o = b.driver(&["defs", "--config", cfg.to_str().unwrap()], true);
+        assert_eq!(o.status.code(), Some(0), "{m}: {}", text(&o));
+        let defs: Vec<RunDefinition> = serde_json::from_slice(&o.stdout).unwrap();
+        assert_eq!(defs.len(), 2);
+        for d in &defs {
+            validate_definition(d).unwrap();
+            assert_eq!(d.thermal_margin_c, Some(m));
+        }
+        assert!(b.calls().is_empty(), "defs ran nothing");
+    }
+}
+
 #[test]
 fn preserve_a_pending_marker_is_cleared_then_the_session_runs() {
     let b = Bed::new("mark", json!({"marker_pending": true}));
@@ -414,6 +449,22 @@ fn deny_the_gates_stop_before_any_host_command() {
             "negmargin",
             json!({"thermal_margin_c": -1}),
             "thermal_margin_c must be a finite number",
+        ),
+        // q5: the operator's margin is 2 °C; less than that is refused
+        (
+            "margin0",
+            json!({"thermal_margin_c": 0}),
+            "thermal_margin_c must be a finite number >= 2.0",
+        ),
+        (
+            "margin1",
+            json!({"thermal_margin_c": 1}),
+            "thermal_margin_c must be a finite number >= 2.0",
+        ),
+        (
+            "margin19",
+            json!({"thermal_margin_c": 1.9}),
+            "thermal_margin_c must be a finite number >= 2.0",
         ),
         (
             "lo",
@@ -505,13 +556,41 @@ fn deny_a_card_thermal_abort_kills_the_client_and_keeps_the_marker() {
     );
 }
 
+/// q4: a pool event writes the hold here and on the card, and every later session waits for the operator. Events:
+/// card-guard's NVMe-oF reset abort; an XFS error or an NVMe-oF reset of the data device seen between guarded runs;
+/// either one earlier in this card boot (before the session started: the step-2 boot-wide scan, before staging).
 #[test]
 fn deny_pool_events_write_the_hold_and_the_next_session_waits() {
-    for (name, opts) in [
-        ("pool", json!({"modes": {"guard": {"listener": "pool:0"}}})),
-        ("xfs", json!({"klog_xfs": true})),
+    for (name, opts, guarded) in [
+        (
+            "pool",
+            json!({"modes": {"guard": {"listener": "pool:0"}}}),
+            true,
+        ),
+        ("xfs", json!({"klog_xfs": true}), true),
+        ("reset", json!({"klog_reset": true}), true),
+        ("bootxfs", json!({"klog_boot": "xfs"}), false),
+        ("bootreset", json!({"klog_boot": "reset"}), false),
     ] {
-        let b = stops_at(name, opts, "pool.hold");
+        let b = if guarded {
+            stops_at(name, opts, "pool.hold")
+        } else {
+            let b = Bed::new(name, opts);
+            let o = b.run();
+            assert_eq!(o.status.code(), Some(3), "{name}: {}", text(&o));
+            let l = b.ledger();
+            assert_eq!(b.stop().as_deref(), Some("pool.hold"), "{name}: {l}");
+            assert!(steps(&l, "stage").is_empty(), "{name}: nothing staged: {l}");
+            assert_eq!(l["teardown"], "complete", "{name}: {l}");
+            product_shapes(&b, false);
+            b
+        };
+        let card = read_json(&b.p("stub/card/home/.local/state/nv-stx-d37/pool-hold.json"));
+        assert_eq!(card["session_id"], SESSION, "{name}: the card keeps a copy");
+        assert!(
+            b.stop_detail().contains("tell the XO and the operator"),
+            "{name}"
+        );
         // the next session (its own id and register row) stops at the hold before any host command
         let mut c = read_json(&b.p("config.json"));
         c["session_id"] = json!("g1-next");
@@ -541,6 +620,30 @@ fn deny_pool_events_write_the_hold_and_the_next_session_waits() {
                 .contains("operator confirms the pool")
         );
     }
+}
+
+/// A hold on the card (left by a session from another checkout or account) stops this session at its first card step,
+/// with no local hold file: nothing is staged and no guarded run starts.
+#[test]
+fn deny_a_card_side_pool_hold_without_a_local_one() {
+    let b = Bed::new("cardhold", json!({"card_hold": true}));
+    assert!(!b.p("pool-hold.json").exists(), "HARNESS: no local hold");
+    let o = b.run();
+    assert_eq!(o.status.code(), Some(3), "{}", text(&o));
+    let l = b.ledger();
+    assert_eq!(b.stop().as_deref(), Some("gate.pool-hold"), "{l}");
+    assert!(steps(&l, "stage").is_empty(), "{l}");
+    assert!(
+        steps(&l, "pre.pool").is_empty(),
+        "the boot scan never ran: {l}"
+    );
+    assert_eq!(l["teardown"], "complete", "{l}");
+    product_shapes(&b, false);
+    // the driver never removes the card's hold
+    assert!(
+        b.p("stub/card/home/.local/state/nv-stx-d37/pool-hold.json")
+            .exists()
+    );
 }
 
 #[test]

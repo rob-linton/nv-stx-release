@@ -116,8 +116,26 @@ def build(d, opts):
     write(os.path.join(cr, "etc", "ssh", "ssh_host_ed25519_key.pub"), f"256 {FPR} root@card (ED25519)\n")
     if o.get("marker_pending"):
         write(os.path.join(stub, "card", "home", ".local", "state", "nv-stx-card-guard", "thermal-abort.json"), "{}")
-    write(os.path.join(sh, "klog.txt"), "1730800000.000000 card kernel: XFS (nvme1n1): metadata I/O error in "
-          "\"xfs_buf_ioend\" at daddr 0x10\n" if o.get("klog_xfs") else "1730800000.000000 card kernel: ok\n")
+    # the boot log: benign XFS and NVMe lines of a normal boot (mount, queues; an nvme0 line the data-device rule
+    # must not read as the pool), plus a pool event before the session (`klog_boot`: "xfs" or "reset")
+    boot = ("1730790000.000000 card kernel: nvme nvme0: 8/0/0 default/read/poll queues\n"
+            "1730790001.000000 card kernel: nvme nvme1: creating 8 I/O queues.\n"
+            "1730790002.000000 card kernel: XFS (nvme1n1): Mounting V5 Filesystem\n"
+            "1730790003.000000 card kernel: XFS (nvme1n1): Ending clean mount\n"
+            "1730790004.000000 card kernel: nvme nvme0: I/O 3 QID 1 timeout, reset controller\n")
+    events = {"xfs": "card kernel: XFS (nvme1n1): metadata I/O error in \"xfs_buf_ioend\" at daddr 0x10\n",
+              "reset": "card kernel: nvme nvme1: I/O 7 QID 2 timeout, reset controller\n"}
+    if o.get("klog_boot"):
+        boot += "1730790005.000000 " + events[o["klog_boot"]]
+    write(os.path.join(sh, "klog.txt"), boot)
+    # a pool event during the session (`klog_xfs`: an XFS error; `klog_reset`: an NVMe-oF reset), visible to the
+    # journal once the first guarded run has a result
+    late = "".join("1730800000.000000 " + events[k] for k, opt in (("xfs", "klog_xfs"), ("reset", "klog_reset"))
+                   if o.get(opt))
+    write(os.path.join(sh, "klog-late.txt"), late)
+    if o.get("card_hold"):
+        write(os.path.join(stub, "card", "home", ".local", "state", "nv-stx-d37", "pool-hold.json"),
+              '{"session_id": "earlier"}\n')
     tools = os.path.join(stub, "card", "tools")
     exe(os.path.join(tools, "snapshot.sh"), "#!/bin/sh\necho '{\"verdict\": \"clean\"}'\n")
     exe(os.path.join(tools, "t2-precheck.sh"), "#!/bin/sh\necho '{\"idle_rate\": 0.0}'\n")
@@ -237,6 +255,10 @@ def tool(host, name, argv):
     elif name == "journalctl":
         with open(os.path.join(shared(), "klog.txt")) as f:
             sys.stdout.write(f.read())
+        res = os.path.join(shared(), "results")
+        if os.path.isdir(res) and os.listdir(res):
+            with open(os.path.join(shared(), "klog-late.txt")) as f:
+                sys.stdout.write(f.read())
     elif name == "ssh-keygen":
         with open(argv[-1]) as f:
             sys.stdout.write(f.read())
