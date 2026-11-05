@@ -657,10 +657,9 @@ the cap, the settled rule and the relief):
     ASSUMED, from the encodings stated here.
   - A credential algorithm with larger certificates (for example a post-quantum chain) re-checks this bound before
     it is adopted (nv-stx's SEAM-19 condition (d) on #707).
-  - At a reservation the card writes the authoritative map plus the clamps applied since, less every settled entry (pruning, below). If that is still more than 64 entries,
-  the create is refused alone with
-  `CON_CLAMP_MAP_FULL` before any journal write and nothing is sent (§3.4.1, §6.1). This fails closed and costs
-  availability only.
+  - At a reservation the card writes the authoritative map plus the clamps applied since, less every settled entry
+    (pruning, below). If that is still more than 64 entries, the create is refused alone with `CON_CLAMP_MAP_FULL`
+    before any journal write, and nothing is sent (§3.4.1, §6.1). This fails closed and costs availability only.
 - **g_min.** The lowest key 6 over every `0x8021` in state `pending` (superseded ones included, which is
   conservative), `active`, `transferring` or `revoked`; `binding_floor` + 1 when there is none. These are the
   bindings the card could still activate or re-authorize. The feed never writes a `0x8021` state: the only writers
