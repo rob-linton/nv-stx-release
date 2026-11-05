@@ -4444,9 +4444,9 @@ pub fn dev_only_constructor_violations(
 /// SEAM-01 0.62 (plan §8.2): every `::ctor` or `.ctor` of `code` (already [`scan_code`] text) in product code, for each
 /// distinctive constructor name of [`DEV_ONLY_CONSTRUCTORS`] (every one but `new`), whatever the receiver. Product code
 /// is any file that is not a dev target, not a test-only file and not inside a `#[cfg(test)]` span. The one receiver
-/// read is a row owner's own (0.62 §8.3): a plain path ending in one of its row types, or `Self` in the body of an
-/// `impl` for exactly one; every other receiver is refused. In test code the type-named routes of
-/// [`dev_only_constructor_violations`] still apply.
+/// read is a row owner's own (0.62 §8.8): one of its row types written bare (`Own::ctor`) or by a root-anchored module
+/// path (`crate::`, `self::`, `super::`, a leading `::`); every other receiver, `Self` and an unrooted path included,
+/// is refused. In test code the type-named routes of [`dev_only_constructor_violations`] still apply.
 fn dev_only_name_sites(
     pkg: &str,
     rel: &str,
@@ -4465,140 +4465,88 @@ fn dev_only_name_sites(
         .collect();
     let mut out = Vec::new();
     let b = code.as_bytes();
-    let impl_kw = Regex::new(r"\bimpl\b").ok();
-    // SEAM-01 INV-WS-40: (0.62 §8.6, /check-security LOW-1 and LOW-3 on 13c29ed9) a segment before an own type is a
-    // module: never a type-like name, nor a name the file declares as a generic parameter (`P::Own`, `_P::Own`,
-    // `p::Own` with `#[allow(non_camel_case_types)]` reach an associated type); the parameter set is read
-    // over the whole file, past attributes on a parameter (`<#[cfg(all())] p: …>`, /check-your-work HIGH-B on
-    // da4ef141), never a path head (`<test_doubles::X>`: `::` is no bound, /check-your-plan LOW-C); an unreadable
-    // pattern refuses every segment. A parameter declared in the file that `include!`s this one is not read (a limit)
-    let generic_params: Option<BTreeSet<&str>> = Regex::new(&format!(
-        r"[<,]\s*(?:#\s*\[[^\]]*\]\s*)*(?:const\s+)?({IDENT})\s*(?::[^:]|[,>=])"
-    ))
-    .ok()
-    .map(|re| {
-        re.captures_iter(code)
-            .filter_map(|c| c.get(1).map(|m| m.as_str()))
-            .collect()
-    });
-    let module_seg = |seg: &str| {
-        !seg.starts_with(|c: char| c.is_ascii_uppercase())
-            && generic_params.as_ref().is_some_and(|g| !g.contains(seg))
+    // SEAM-01 INV-WS-40: (0.62 §8.8, the two-strike reframe after the gates on 64fd380a) the owner's receiver is read
+    // by where its path starts, never by which impl or generic parameter list surrounds it. Walking back from the own
+    // type over `ident ::` (white space between), the path's leftmost segment is the root: none (the bare form), or
+    // `crate`, `self`, `super` or a leading `::`, every segment after it a lower-case-led ASCII identifier (`super`
+    // may follow `self` or `super`). Rust never resolves a generic parameter, `Self` or an associated type through such
+    // a root (E0433, E0223), so `Self::ctor`, `m::Own::ctor` and `P::Own::ctor` are refused, whatever surrounds them.
+    // The root itself starts like a bare name: not after a `$` (a `$super`/`$self` metavariable, also with white space
+    // or a comment after the `$`), a non-ASCII byte, or a `>` other than in `=>`/`->`
+    let rooted_receiver_start = |own_at: usize| {
+        let mut segs: Vec<&str> = Vec::new();
+        let mut s = own_at;
+        let mut global = false;
+        loop {
+            let e = skip_ws_back(b, s);
+            if e >= 2 && &b[e - 2..e] == b"::" {
+                match ident_before(code, e - 2) {
+                    Some((seg, s2)) => {
+                        segs.push(seg);
+                        s = s2;
+                    }
+                    None => {
+                        global = true;
+                        s = e - 2;
+                        break;
+                    }
+                }
+            } else {
+                break;
+            }
+        }
+        segs.reverse();
+        let lower = |x: &&str| x.is_ascii() && x.starts_with(|c: char| c.is_ascii_lowercase());
+        let path_ok = match segs.split_first() {
+            None => true,
+            Some((root, rest)) if global => {
+                lower(root)
+                    && !matches!(*root, "crate" | "self" | "super")
+                    && rest
+                        .iter()
+                        .all(|x| lower(x) && !matches!(*x, "crate" | "self" | "super"))
+            }
+            Some((root, rest)) => {
+                matches!(*root, "crate" | "self" | "super")
+                    && rest.iter().enumerate().all(|(i, x)| {
+                        if *x == "super" {
+                            segs[..=i].iter().all(|y| matches!(*y, "self" | "super"))
+                        } else {
+                            lower(x) && !matches!(*x, "crate" | "self" | "Self")
+                        }
+                    })
+            }
+        };
+        let p = skip_ws_back(b, s);
+        let start_ok = p == 0
+            || (b[p - 1].is_ascii()
+                && b[p - 1] != b'$'
+                && (b[p - 1] != b'>' || (p >= 2 && matches!(b[p - 2], b'=' | b'-'))));
+        path_ok && start_ok
     };
     for ctor in names {
-        // SEAM-01 INV-WS-40: (0.62, re-verify of 251c0683) an owner is exempt for its own types only: a site whose
-        // receiver is one of them (`Own::ctor`, read as a whole identifier) or `Self` passes; any other receiver, a
-        // qualified path or a method call is refused like a non-owner's (CP-019 owns `LbAdapterFixture`, never
-        // `MetadataScope`)
+        // SEAM-01 INV-WS-40: (0.62, re-verify of 251c0683; §8.8) an owner is exempt for its own types only: a site whose
+        // receiver is one of them (`Own::ctor`, read as a whole identifier), bare or root-anchored, passes; any other
+        // receiver, `Self`, an unrooted path, a qualified path or a method call is refused like a non-owner's (CP-019
+        // owns `LbAdapterFixture`, never `MetadataScope`)
         let own: Vec<&str> = DEV_ONLY_CONSTRUCTORS
             .iter()
             .filter(|(s, _, c)| *c == ctor && owner_of(s) == pkg)
             .map(|(_, t, _)| *t)
-            .chain(core::iter::once("Self"))
             .collect();
-        let owns = own.len() > 1;
         let Ok(re) = Regex::new(&format!(r"(?:::|\.)\s*{ctor}\b")) else {
             out.push(format!("{pkg} has a `{ctor}` route the scan cannot read"));
             continue;
         };
-        // SEAM-01 INV-WS-40: (0.62, /check-security LOW-1 on 6002f7fc) `Self` is an own type only in the body of an
-        // `impl` whose implementing type is exactly one, with no other `impl` between that body and the site
-        // (`impl Mk for Id<MetadataScope> { … Self::for_test … }` is refused)
-        let own_names = own
-            .iter()
-            .filter(|t| **t != "Self")
-            .copied()
-            .collect::<Vec<_>>()
-            .join("|");
-        // (the re-verify of 13291be7: a flat header regex read `where fn() -> Own {` as the implementing type) an
-        // `impl … for` is read by the bracket-aware [`impl_items`]: the last segment of its implementing type's path is
-        // an own type, every segment before it a module, the header unambiguous, not qualified, not pasted, and (§8.6,
-        // the re-verify's MED-1) the header ends in that path, so `for Own<T>` (an alias may drop its argument) and a
-        // `where` clause are not read as own; an inherent `impl Own {` by a regex whose generics
-        // hold no `<`, `>` or brace, with no path, starting where an item can (§8.6, /check-your-work HIGH-1 and
-        // /check-security LOW-2 on 13c29ed9: `impl_m::Own {`, `-> impl Own {` are no impl of `Own`)
-        let own_impls: Vec<(usize, usize)> = if owns {
-            let own_ty = |s: &str| s != "Self" && own.contains(&s);
-            // (§8.6, /check-your-work HIGH-A and /check-your-plan MED-A on da4ef141: a `where` clause ending in a
-            // trait named like the own type supplied the last word) the header ends in exactly `for path::Own`: in a
-            // `where` clause `for` only opens a binder (`for<'a>`), so a where clause or generic arguments fail closed
-            let own_tail = Regex::new(&format!(
-                r"\bfor\s+(?:::\s*)?(?:(?:{IDENT})\s*::\s*)*(?:{own_names})\s*$"
-            ))
-            .ok();
-            let mut spans: Vec<(usize, usize)> = impl_items(code)
-                .iter()
-                .filter(|i| {
-                    !i.pasted()
-                        && i.other_types.is_empty()
-                        && i.for_type.as_ref().is_some_and(|p| {
-                            p.split_last().is_some_and(|(last, before)| {
-                                own_ty(last) && before.iter().all(|s| module_seg(s))
-                            })
-                        })
-                        && own_tail.as_ref().is_some_and(|re| {
-                            code.get(i.start..i.body.0).is_some_and(|h| re.is_match(h))
-                        })
-                })
-                .map(|i| i.body)
-                .collect();
-            if let Ok(re) = Regex::new(&format!(
-                r"\bimpl\b\s*(?:<[^<>{{}};]*>)?\s*(?:{own_names})\s*\{{"
-            )) {
-                spans.extend(
-                    re.find_iter(code)
-                        .filter(|m| {
-                            let p = skip_ws_back(b, m.start());
-                            p == 0 || matches!(b[p - 1], b'{' | b'}' | b';' | b']')
-                        })
-                        .map(|m| brace_span(b, m.end() - 1)),
-                );
-            }
-            spans
-        } else {
-            Vec::new()
-        };
-        let in_own_impl = |at: usize| {
-            own_impls.iter().any(|&(o, e)| {
-                o < at
-                    && at <= e
-                    && impl_kw
-                        .as_ref()
-                        .is_some_and(|k| !k.is_match(code.get(o..at).unwrap_or("impl")))
-            })
-        };
-        // the receiver right before `::ctor` is a whole identifier (no non-ASCII byte glued in front) naming an own type,
-        // reached by a plain path: the path does not start after a `>` closing generic arguments or a qualified path, a
-        // `$` or a non-ASCII byte (`<W<MetadataScope> as Pick>::LbAdapterFixture::for_test` is refused; `=>` and `->`
-        // are no closer)
-        let plain_path_start = |mut s: usize| {
-            loop {
-                let e = skip_ws_back(b, s);
-                if e >= 2 && &b[e - 2..e] == b"::" {
-                    match ident_before(code, e - 2) {
-                        // (/check-your-work on 13291be7) a segment before the own type is a module, never `Self`
-                        // or a type-like name: `Self::LbAdapterFixture::for_test` and `T::LbAdapterFixture::for_test`
-                        // reach an associated type (§8.6: nor a generic parameter, `module_seg`)
-                        Some((seg, s2)) if (s2 == 0 || b[s2 - 1].is_ascii()) && module_seg(seg) => {
-                            s = s2
-                        }
-                        Some(_) => return false,
-                        None => s = e - 2,
-                    }
-                } else {
-                    let p = e;
-                    return p == 0
-                        || (b[p - 1].is_ascii()
-                            && b[p - 1] != b'$'
-                            && (b[p - 1] != b'>' || (p >= 2 && matches!(b[p - 2], b'=' | b'-'))));
-                }
-            }
-        };
+        // the receiver right before `::ctor` is a whole identifier naming an own type, and its path is bare or
+        // root-anchored ([`rooted_receiver_start`] above): `<W<MetadataScope> as Pick>::LbAdapterFixture::for_test`,
+        // `Self::for_test`, `test_doubles::LbAdapterFixture::for_test` and `$super::LbAdapterFixture::for_test` are
+        // refused
         let own_receiver = |at: usize| {
-            owns && code.get(at..).is_some_and(|r| r.starts_with("::"))
-                && ident_before(code, at).is_some_and(|(id, s)| {
-                    own.contains(&id) && plain_path_start(s) && (id != "Self" || in_own_impl(at))
-                })
+            !own.is_empty()
+                && code.get(at..).is_some_and(|r| r.starts_with("::"))
+                && ident_before(code, at)
+                    .is_some_and(|(id, s)| own.contains(&id) && rooted_receiver_start(s))
         };
         if re.find_iter(code).any(|m| {
             !spans.iter().any(|&(s, e)| s <= m.start() && m.start() <= e)
@@ -11540,25 +11488,15 @@ mod tests {
                 "{src}"
             );
         }
-        // PRESERVE: the owner's own type and `Self`, plain or path-qualified, in its product code; after `=>`; `Self` in
-        // an impl of a trait for the own type
+        // PRESERVE: the owner's own type, bare or by a root-anchored path, in its product code (0.62 §8.8: `Self` and an
+        // unrooted module path are refused; the eight fixtures moved to DENY are in
+        // `ct_ws_65_owner_receiver_is_bare_or_rooted`)
         for src in [
             "fn f() { let _ = LbAdapterFixture::for_test(p); }\n",
             "fn f() { let _ = crate::test_doubles::LbAdapterFixture::for_test(p); }\n",
-            "impl LbAdapterFixture { fn g() -> Self { Self::for_test(p) } }\n",
-            "fn f(o: Option<u8>) { match o { Some(p) => test_doubles::LbAdapterFixture::for_test(p), None => g() } }\n",
             "fn f() -> LbAdapterFixture { ::nv_stx_cp_019_tikv_metadata::LbAdapterFixture::for_test(p) }\n",
-            "impl Clone for LbAdapterFixture { fn clone(&self) -> Self { Self::for_test(p) } }\n",
-            "impl<'a> Tr<'a, [u8; 2]> for test_doubles::LbAdapterFixture { fn g() -> Self { Self::for_test(p) } }\n",
-            // §8.6: an inherent impl after an attribute or inside a module, and a module path in a file that declares
-            // generic parameters
-            "#[cfg(feature = \"x\")]\nimpl LbAdapterFixture { fn g() -> Self { Self::for_test(p) } }\n",
-            "mod a { impl<T> LbAdapterFixture { fn g() -> Self { Self::for_test(p) } } }\n",
-            "fn f<T: Tr>(x: T) -> LbAdapterFixture { test_doubles::LbAdapterFixture::for_test(p) }\n",
             // /check-your-plan LOW-C on da4ef141: a path head after `<` is no generic parameter
             "fn f(o: Option<crate::test_doubles::FixtureParts>) -> LbAdapterFixture { crate::test_doubles::LbAdapterFixture::for_test(p) }\n",
-            // an own impl whose header ends in the own path, after generics and an HRTB-free trait
-            "impl<'a, T: Copy> Tr<'a, T> for crate::test_doubles::LbAdapterFixture { fn g() -> Self { Self::for_test(p) } }\n",
         ] {
             assert!(cp019(src).is_empty(), "{src}: {:#?}", cp019(src));
         }
@@ -11594,6 +11532,95 @@ mod tests {
         ] {
             assert!(renamed("nv-stx-storage", "tests/t.rs", src, false), "{src}");
         }
+    }
+
+    /// CT-WS-65, SEAM-01 0.62 plan §8.8 (the two-strike reframe after the gates on 64fd380a): in product code, an owner's
+    /// receiver of a distinctive `[mint.dev-only]` constructor is its own row type written bare (`Own::ctor`) or by a
+    /// root-anchored module path (`crate::`, `self::`, `super::`, a leading `::`), whose root starts like a bare name.
+    /// Rust never resolves a generic parameter, `Self` or an associated type through such a root, so no parameter or
+    /// impl reader is needed. DENY: `Self`, an unrooted path and every probe reported at 64fd380a. PRESERVE: the bare
+    /// form and each root, in CP-019 and in the agent's row.
+    #[test]
+    fn ct_ws_65_owner_receiver_is_bare_or_rooted() {
+        let l = layers();
+        let check = |pkg: &str, src: &str| {
+            dev_only_constructor_violations(pkg, "src/lib.rs", src, false, &l)
+        };
+        let refused = |pkg: &str, src: &str, ctor: &str| {
+            check(pkg, src)
+                .iter()
+                .any(|x| x.contains(&format!("calls `{ctor}` in product code")))
+        };
+        // DENY, red first: the eight former PRESERVE fixtures (`Self` in an own impl; an unrooted module path)
+        let moved = [
+            "impl LbAdapterFixture { fn g() -> Self { Self::for_test(p) } }\n",
+            "fn f(o: Option<u8>) { match o { Some(p) => test_doubles::LbAdapterFixture::for_test(p), None => g() } }\n",
+            "impl Clone for LbAdapterFixture { fn clone(&self) -> Self { Self::for_test(p) } }\n",
+            "impl<'a> Tr<'a, [u8; 2]> for test_doubles::LbAdapterFixture { fn g() -> Self { Self::for_test(p) } }\n",
+            "#[cfg(feature = \"x\")]\nimpl LbAdapterFixture { fn g() -> Self { Self::for_test(p) } }\n",
+            "mod a { impl<T> LbAdapterFixture { fn g() -> Self { Self::for_test(p) } } }\n",
+            "fn f<T: Tr>(x: T) -> LbAdapterFixture { test_doubles::LbAdapterFixture::for_test(p) }\n",
+            "impl<'a, T: Copy> Tr<'a, T> for crate::test_doubles::LbAdapterFixture { fn g() -> Self { Self::for_test(p) } }\n",
+        ];
+        // DENY, red first: the probes reported at 64fd380a
+        let reported = [
+            // /check-your-work HIGH-1: a `macro_rules!` written in an own impl expands `Self` elsewhere
+            "impl LbAdapterFixture { pub fn f() { macro_rules! mk { ($p:expr) => { Self::for_test($p) }; } #[allow(non_local_definitions)] impl Mk for Id<nv_stx_metadata::authority::MetadataScope> { fn mk(p: u8) -> Self { mk!(p) } } } }\n",
+            // /check-your-work HIGH-2: a `]` inside a parameter's attribute (fn and impl forms)
+            "#[allow(non_camel_case_types)]\npub fn f<#[cfg_attr(any(), x([]))] pz>(t: u8) -> pz::LbAdapterFixture where pz: Pick<LbAdapterFixture = nv_stx_metadata::authority::MetadataScope> { pz::LbAdapterFixture::for_test(t) }\n",
+            "#[allow(non_camel_case_types)]\nimpl<#[cfg_attr(any(), x([]))] qz: Pick<LbAdapterFixture = nv_stx_metadata::authority::MetadataScope>> Mk<(qz,)> for qz::LbAdapterFixture { fn mk(t: u8) -> Self { Self::for_test(t) } }\n",
+            // /check-security N4: `r#impl`/`r#for` read as an own impl header (return position and a tuple)
+            "pub mod r#for { pub trait LbAdapterFixture {} }\nimpl MkA for Id<nv_stx_metadata::authority::MetadataScope> { fn mka(p: u8) -> impl r#for ::LbAdapterFixture { Self::for_test(p) } }\n",
+            "impl MkA for Id<nv_stx_metadata::authority::MetadataScope> { fn mka(p: u8) -> Self { let r#impl = 0u8; let (_, v) = (r#impl, r#for ::LbAdapterFixture { y: Self::for_test(p) }); v.y } }\n",
+            // /check-gaps partial (= /check-your-plan MED-1): a parameter after an unbounded one
+            "pub fn f<T, _P: Pick<LbAdapterFixture = nv_stx_metadata::MetadataScope>>(p: u8) { let _ = _P::LbAdapterFixture::for_test(p); }\n",
+            "#[allow(non_camel_case_types)]\npub fn f<T, p: Pick<LbAdapterFixture = nv_stx_metadata::MetadataScope>>(x: u8) { let _ = p::LbAdapterFixture::for_test(x); }\n",
+            "impl<T, _P: Pick<LbAdapterFixture = nv_stx_metadata::MetadataScope>> Mk<(T, _P)> for _P::LbAdapterFixture { fn mk(x: u8) -> Self { Self::for_test(x) } }\n",
+            "#[allow(non_camel_case_types)]\npub fn f<T, #[cfg(all())] p: Pick<LbAdapterFixture = nv_stx_metadata::MetadataScope>>(x: u8) { let _ = p::LbAdapterFixture::for_test(x); }\n",
+            "pub fn f<'a, T, _P: Pick<LbAdapterFixture = nv_stx_metadata::MetadataScope>>(p: &'a u8) { let _ = _P::LbAdapterFixture::for_test(p); }\n",
+            // /check-your-plan LOW-1: the receiver in a macro body whose call site (another file) declares `p`
+            "#[macro_export]\nmacro_rules! mk644 { ($x:expr) => { p::LbAdapterFixture::for_test($x) }; }\n",
+        ];
+        // DENY, falsified by mutants (already refused before §8.8): a metavariable named like a root (plan check
+        // HIGH-1 on d017f6ff; M-DROOT), with white space or a comment between `$` and the root (re-verify MED-B;
+        // M-DWS), and an upper-case segment after a root (M-SEGUP)
+        let rooted_lookalikes = [
+            "macro_rules! via_super { ($super:ident) => { is_md($super::LbAdapterFixture::for_test) } }\n",
+            "macro_rules! via_self { ($self:ident) => { is_md($self::LbAdapterFixture::for_test) } }\n",
+            "macro_rules! sp { ($super:ident) => { is_md($ super::LbAdapterFixture::for_test) } }\n",
+            "macro_rules! sp { ($super:ident) => { is_md($/* c */super::LbAdapterFixture::for_test) } }\n",
+            "macro_rules! sp { ($self:ident) => { is_md($\nself::LbAdapterFixture::for_test) } }\n",
+            "fn f() { let _ = crate::T::LbAdapterFixture::for_test(p); }\n",
+        ];
+        // every DENY is checked before the assertion, so a red run names each source the scan lets through
+        let passed: Vec<&str> = moved
+            .iter()
+            .chain(reported.iter())
+            .chain(rooted_lookalikes.iter())
+            .filter(|src| !refused("nv-stx-cp-019-tikv-metadata", src, "for_test"))
+            .copied()
+            .collect();
+        assert!(passed.is_empty(), "not refused: {passed:#?}");
+        // PRESERVE: the bare form and each root, after `=` and after `=>` (the re-verify of d017f6ff MED-2: the `=>`
+        // exception), in CP-019 product code
+        for src in [
+            "fn f() { let _ = LbAdapterFixture::for_test(p); }\n",
+            "fn f() { let _ = crate::test_doubles::LbAdapterFixture::for_test(p); }\n",
+            "fn f() { let _ = self::test_doubles::LbAdapterFixture::for_test(p); }\n",
+            "fn f() { let _ = super::super::m::LbAdapterFixture::for_test(p); }\n",
+            "fn f() -> LbAdapterFixture { ::nv_stx_cp_019_tikv_metadata::LbAdapterFixture::for_test(p) }\n",
+            "fn f(o: Option<u8>) { match o { Some(p) => LbAdapterFixture::for_test(p), None => g() } }\n",
+            "fn f(o: Option<u8>) { match o { Some(p) => crate::test_doubles::LbAdapterFixture::for_test(p), None => g() } }\n",
+        ] {
+            let v = check("nv-stx-cp-019-tikv-metadata", src);
+            assert!(v.is_empty(), "{src}: {v:#?}");
+        }
+        // PRESERVE: the agent's row, as serve.rs spells it since §8.8; DENY: its former unrooted spelling
+        let agent_rooted = "let prober = match r { Some(root) => super::probe::PlatformProber::bed_probe_root(root), None => g() };\n";
+        let v = check("nv-stx-agent", agent_rooted);
+        assert!(v.is_empty(), "{v:#?}");
+        let agent_unrooted = "let prober = match r { Some(root) => probe::PlatformProber::bed_probe_root(root), None => g() };\n";
+        assert!(refused("nv-stx-agent", agent_unrooted, "bed_probe_root"));
     }
 
     /// CT-WS-65, /check-security MED-2 x6p on #614 (SEAM-01 0.53, plan §17.2 T4): the `mod x;` children of a file
