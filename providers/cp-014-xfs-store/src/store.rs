@@ -19,7 +19,8 @@
 //! Stubbed, labelled:
 //! - `segment_generation` comes from `XfsStoreConfig::first_segment_generation`, counting up; the allocation's
 //!   reserved block arrives with S8 adoption.
-//! - Pool adoption: the store takes an already-verified pool-root descriptor (S4a).
+//! - Pool adoption: the store takes an already-verified pool-root descriptor. Since SEAM-04 0.13 that descriptor
+//!   comes from `lifecycle::XfsLifecycle::open`, after the §3.4 checks and `LOCK`; adopt itself is still OD-PF-06.
 //!
 //! Deferred (§3.21a): the OD-PF-05 worker pool. These futures do blocking file I/O on the polling thread.
 
