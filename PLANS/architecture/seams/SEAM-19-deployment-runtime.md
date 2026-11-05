@@ -1162,6 +1162,7 @@ stateDiagram-v2
 | (0.37) `NotReady { reasons }` means the role's own preconditions are not met yet (starting, not opened, not admitted); `Unavailable { dependency }` means a required external dependency is down or failing. One fact has one shape: metadata being down is `Unavailable { dependency: Metadata }`, never a reason; pools not opened yet is the reason `PoolsNotOpen`, and a pool failing after it opened is `Unavailable { dependency: Pools }` | [PROPOSED] (lane nv-stx's ruling, 5 November 2026) |
 | (0.37) A configured role is never `Unconfigured`: that state is the empty host's (no data function configured). A storage role whose configuration names its pools reports `NotReady { reasons: [PoolsNotOpen] }` until they are open | [PROPOSED] |
 | (0.37) Only `Ready` is ready. A `ReasonCode` or `DependencyRef` a reader does not know is kept as unknown and never reads as ready | [PROPOSED] |
+| (0.39) `UnknownCode` applies to both `ReasonCode` and `DependencyRef`: their `Unknown` variant carries a private non-zero code that only `from_code` builds. `from_code` maps every known code to its named variant, so `Unknown` never holds a known code, and an unknown code reads as not ready | [PROPOSED] (lane nv-stx's ruling, 5 November 2026) |
 | (0.37) nv-stx-storage maps its hosted engines' health (nv-stx-object-io `Health`) onto `DataReady`: a stage with no live worker, or an engine whose health source is gone, is `EngineStageNoWorker`; a stage past its respawn cap is `EngineStageCapped`; an open role with no engine is `EngineStageNoWorker`. The bridge is event-driven and publishes only changes | [PROPOSED] |
 | (0.37) **Interim** until the supervisor channel (§3.7, SEAM-17 SCC `service-control.proto`; WP-M0-08 task 5): a role's `DataReady` stays in its own process (an in-process value, a log line on each change, and sd_notify `STATUS=` text for display only, never a readiness signal, L547). WP-M0-08 task 5 lifts this; no other wire form is defined meanwhile | [PROPOSED] (XO ruling, 5 November 2026) |
 | (0.37) The lb listener's readiness (SEAM-12 `ReasonCode`) reads the lb role's `DataReady`; where a data-readiness reason has a listener counterpart it carries the same name (`ClockUntrusted`). The two enums stay separate: different subjects (a role's data readiness, a listener's readiness to HAProxy) and owners | [PROPOSED] |
@@ -1234,6 +1235,13 @@ sequenceDiagram
   L-->>A: Readiness(ready) → eligible for HAProxy (SEAM-12)
   A->>H: UnitControl start nv-stx-provider@cp-020
 ```
+
+(0.39) Storage start writes nothing to a pool [PROPOSED] (lane nv-stx's ruling, 5 November 2026). A pool root is
+created only by adoption (SEAM-04 OD-PF-06; on the development bed, its init tool). "Pools verified" above is SEAM-04's
+`PoolLifecycle::open`, which runs the §3.4 checks before its first write, the pool's `LOCK`. A missing
+`<mount>/nv-stx/` therefore means the pool is not open: the role reports `NotReady { reasons: [PoolsNotOpen] }`, the
+start is not refused, and the unit stays up. Storage start still refuses a configured mount that is not a real
+directory, and an `nv-stx` that exists but is not one.
 
 Role startup rules: each role selects its codec/crypto/provider implementations once at service
 initialization where practical, not per request [ARCH] (MVP §4 L343); `nv-stx-lb` and `nv-stx-storage` run

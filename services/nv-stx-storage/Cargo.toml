@@ -33,7 +33,9 @@ bed-file-identity = ["nv-stx-identity/bed-files"]
 # build only: in neither `default` nor `generic`, and no other feature of this crate names it (checked by
 # `bed_config_source_feature_is_bed_only` in src/main.rs). Evidence from a build with it never counts for T1-100 or a
 # DoD row (C4)
-bed-config-source = ["bed-file-identity", "provider-cp-019", "nv-stx-cp-019-tikv-metadata?/bed-config-source"]
+# D9 E2b: it also names CP-014, whose `PoolLifecycle::open` opens the bed file's pools and whose store the GET engine
+# reads (already in `default`; named here so the bed build never depends on the default set)
+bed-config-source = ["bed-file-identity", "provider-cp-014", "provider-cp-019", "nv-stx-cp-019-tikv-metadata?/bed-config-source"]
 
 [dependencies]
 nv-stx-runtime = { workspace = true }
@@ -87,6 +89,9 @@ zeroize = { workspace = true }
 # D35 CT-FFI-11 (generic host): the native-absence oracle for the bin unit test and tests/ct_ffi_11_artifact.rs.
 [dev-dependencies]
 nv-stx-testkit = { workspace = true }
+# D9 E2b: the open pass's bounds (timeout, retry, stop latency) are tested on tokio's paused clock, and the GET engine on
+# a multi-thread test runtime; dev edge only, as in nv-stx-object-io
+tokio = { workspace = true, features = ["rt-multi-thread", "test-util"] }
 # D9-1a config tests build effective-config files
 serde_json = { workspace = true }
 # D9-1b: the in-process initiator and the bed fixtures of tests/storage_acceptor.rs (and the bed configs of

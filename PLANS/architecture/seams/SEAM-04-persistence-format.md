@@ -1407,6 +1407,9 @@ pub trait EncodedStore: Send + Sync + 'static {
 
 /// Pool lifecycle on this node (CP-014). Routes in SEAM-17; decisions by operator/CP-013; state of record in SEAM-03.
 pub trait PoolLifecycle: Send + Sync + 'static {
+    type Pool: EncodedStore;                                                                       // (0.13, §3.21a)
+    fn open(&self, mount_ref: &Path, reg: &PoolRegistration)                                       // (0.13, §3.21a)
+        -> impl Future<Output = Result<Self::Pool, PfError>> + Send;   // §3.4 pre-write checks, then LOCK; one owner
     fn discover(&self) -> impl Future<Output = Result<Vec<StorageDiscovery>, PfError>> + Send;    // read-only
     fn adopt(&self, policy: &ProvisioningPolicy) -> impl Future<Output = Result<PoolDescriptor, PfError>> + Send;
     fn activate(&self, pool: PoolId) -> impl Future<Output = Result<(), PfError>> + Send;
@@ -1467,11 +1470,31 @@ owner. Everything the subset leaves out is **deferred, never stood in for**.
   - a segment's owner comes from the scope, never from a record;
   - records go to one lane per (allocation, security domain, lane class, PROFILE_CONTEXT), with one `fdatasync` per
     lane per call, and each receipt is issued after it (INV-PF-11).
+- Since 0.13 (D9 E2b), the `open` subset of `PoolLifecycle`, through which nv-stx-storage binds its configured pools:
+  - `PoolRegistration { cluster_id, node_id, pool_id, fs_uuid, attachment }` (the §3.4 registration, moved unchanged
+    from CP-014 into `nv-stx-encoded-store::pool`). `attachment` is the attachment discovery observed, after the
+    caller checked its class against the registered one.
+  - `PoolLifecycle { type Pool: EncodedStore; open(mount_ref, reg) }`. `mount_ref` is a configuration reference,
+    never an identity (INV-PF-10). `open` writes nothing until every §3.4 "before the first write" check has passed,
+    in this order:
+    1. the mount is opened without following a symlink, and its `statx` mount ID selects the mountinfo entry, whose
+       mount point must equal `mount_ref` and whose device must equal the opened fd's;
+    2. the `statfs` type;
+    3. `nv-stx` is opened beneath the mount (§3.4 resolution flags), and its mount ID must equal the mount's;
+    4. the fs UUID is udev's for that device, and an absent one refuses (never guessed, never read from `POOL.desc`);
+    5. `POOL.desc` is read beneath that pool-root fd, and the §3.4 identity checks run.
+    An absent `nv-stx` is "descriptor absent": `open` never creates a pool root. An observed `unknown` attachment
+    admits no `production` descriptor, because the device may be host-exported (INV-PF-42, fail-closed). The first
+    write is `LOCK`. It is opened or created `O_CLOEXEC`, mode 0600, beneath the pool root, refused unless it is a
+    regular file, and `flock`ed exclusive and non-blocking; a held lock refuses (INV-PF-36). The lock lives as long as
+    the returned pool. Every refusal is `PF_POOL_UNAVAILABLE` (or `PF_IO` for an I/O failure), and the store's values
+    come from the verified descriptor. CT-PF-52 covers this on the build host.
 
 **Deferred** (named, so no caller expects them):
 - `descriptor`/`StoreDescriptor`, `verify`, `relocate`, `reclaim`, `seal_lanes`, `recover`, `inspect` and `capacity`.
 - `exact_generations` and the RELOCATE/RECLAIM/VERIFY/INSPECT/RECOVER ops.
-- `PoolLifecycle` and `ProtectionProvider`.
+- The rest of `PoolLifecycle` (`discover` as a trait method, `adopt`, `activate`, `set_state`, `create_allocation`),
+  and `ProtectionProvider`.
 - The `DurabilityReceipt` wire and on-disk encoding (`schemas/records/pf-durability-receipt.v1.toml`).
 - The OD-PF-05 worker pool. Until it lands, v1's futures do their blocking I/O on the thread that polls them, so a
   caller drives them from a blocking-capable thread.
@@ -1771,7 +1794,9 @@ Windows conformance, whose release gates are unchanged (MVP §21 L1566; PDE §7 
   [PROPOSED]. OD-PF-20 (closed D7, D24) decided that it satisfies PDE's "real storage accessible to the DPU" (PDE §2
   L25) for development: it is acceptable BF3 development storage (operator decision, 31 October 2026 (D7)), labelled as
   above, and its results are development storage evidence only, never durability or card-owned-disk evidence
-  (operator decision, 31 October 2026 (D24)).
+  (operator decision, 31 October 2026 (D24)). Since 0.13, the bed's descriptors are written by the test tool
+  `examples/bed-pool-init`, a stand-in for adopt until OD-PF-06. Its `provisioning_policy_id` and
+  `granted_by_capability` name no policy or capability [PROPOSED].
 - The boot NVMe sits behind the BF3 SoC's own PCIe bridges, so the card can own NVMe on its own PCIe (brief §6). It
   carries only the OS and the installed nv-stx software, packages, configuration and host journal (the journal stays
   card-local so the empty host boots without a data disk, INV-PF-23), is excluded from enrollment (INV-PF-44), holds no
@@ -1846,6 +1871,7 @@ Windows conformance, whose release gates are unchanged (MVP §21 L1566; PDE §7 
 | CT-PF-49 | Shared-profile namespace scope: two-namespace fixture on actual shared card services, XFS and TiKV/PD with separate owned records; foreign reads, scans, stale handles after cross-namespace capacity reuse and backup/restore requests fail without leaking names or content [ARCH] (MKT §11 L586; §17 L756-L757; CPD §6 L242) | real-card + multi-card |
 | CT-PF-50 | Integration evidence for every real-card/multi-card CT above uses CP-014 on actual on-card XFS; no VM, mock store, in-memory `EncodedStore` or host metadata fallback counts as integration evidence [ARCH] (MVP §18 L1335; MKT intro L11; CPD intro L11) (`bluefield` profile; `generic-host`: §3.24) | real-card (policy check on evidence bundles) |
 | CT-PF-51 | Range-read contract (INV-PF-50, 0.12), CP-014 on the build host's filesystem. An unaligned range returns exactly its covering window, its `verified` and the window's CRCs. The oracle is the test's own source payload: `crc32c_table` (the byte-table reference, independent of the `crc-fast` product path) over each block of the bytes the test wrote, never bytes re-read and never the store's table. A flipped byte in a covering block is `PF_CHECKSUM_MISMATCH` with no bytes; a flipped byte outside the window still reads. A covering window longer than `MAX_READ_WINDOW` or than `buf` is `PF_LENGTH_OVERFLOW`, paired with the same record read as a range of at most 1 MiB and whole (`blocks: None`). `VerifiedBlocks::from_table` refuses more than `MAX_VERIFIED_BLOCKS` CRCs. Range reads stay allocation-free once warm | unit |
+| CT-PF-52 | `PoolLifecycle::open` subset (§3.21a, 0.13; INV-PF-10, INV-PF-36, INV-PF-42), CP-014 on the build host's filesystem, with the `statfs`/mount-ID facts injected through a test double, a fake mountinfo and a fake udev record. The tree is laid out as `examples/bed-pool-init` writes it. A verified pool opens, holds `LOCK` (0600, `O_CLOEXEC`), and a record written through it reads back byte for byte through a second open. Each §3.4 mismatch is `PF_POOL_UNAVAILABLE` with the pool tree byte-identical and no `LOCK`: a non-XFS type, no mountinfo entry for the fd's mount ID, an entry whose mount point is not `mount_ref`, a pool root on another mount, an absent, non-XFS or different udev UUID, a descriptor that is absent, invalid or names another cluster, node, pool or fs UUID, a zero registration node, host-exported production, and production with an observed `unknown` attachment (development-only with `unknown` opens). A missing `nv-stx` is never created. A symlinked `nv-stx`, `POOL.desc` or mount is refused, and so is a `LOCK` that is a directory, FIFO or symlink. A second `open` while the first pool lives is refused, and succeeds after the drop. The oracle for the real reader is the kernel's own answers taken another way: `fstatfs` equals `stat -f`, and the `statx` mount ID is an entry at the longest mountinfo prefix. A missing `stat` is NO DATA. The real-card halves stay CT-PF-09 and CT-PF-10 | unit |
 
 ## 11 Related seams
 

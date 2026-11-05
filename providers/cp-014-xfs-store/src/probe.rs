@@ -10,6 +10,7 @@
 
 use std::ffi::OsStr;
 use std::io::Read;
+use std::os::fd::AsFd;
 use std::os::unix::ffi::OsStrExt;
 use std::path::Path;
 
@@ -120,12 +121,22 @@ fn root_occupied(root: &std::os::fd::OwnedFd) -> Result<bool, NvStxError> {
 }
 
 fn read_descriptor(root: &std::os::fd::OwnedFd) -> Result<Option<Vec<u8>>, NvStxError> {
-    let path = format!("{POOL_ROOT}/POOL.desc");
+    read_descriptor_at(root.as_fd(), &format!("{POOL_ROOT}/POOL.desc"))
+}
+
+/// Reads one descriptor image at `path` beneath `dir`: `None` when it is absent, `PF_IO` when it cannot be opened
+/// beneath `dir` (a symlink, a mount crossing, an I/O error) or is larger than one image. `PoolLifecycle::open` reads
+/// `POOL.desc` with it beneath the pool-root fd it keeps.
+pub(crate) fn read_descriptor_at(
+    dir: std::os::fd::BorrowedFd<'_>,
+    path: &str,
+) -> Result<Option<Vec<u8>>, NvStxError> {
     // SEAM-04 INV-PF-10: the descriptor is resolved beneath the verified root, never through a symlink or another mount
     let fd = match openat2(
-        root,
-        path.as_str(),
-        OFlags::RDONLY | OFlags::CLOEXEC | OFlags::NOFOLLOW,
+        dir,
+        path,
+        // NONBLOCK|NOCTTY: a FIFO or a device planted as the descriptor never blocks or becomes a controlling tty
+        OFlags::RDONLY | OFlags::CLOEXEC | OFlags::NOFOLLOW | OFlags::NOCTTY | OFlags::NONBLOCK,
         Mode::empty(),
         ResolveFlags::BENEATH
             | ResolveFlags::NO_XDEV
@@ -136,6 +147,13 @@ fn read_descriptor(root: &std::os::fd::OwnedFd) -> Result<Option<Vec<u8>>, NvStx
         Err(rustix::io::Errno::NOENT) => return Ok(None),
         Err(_) => return Err(io_err(ProbeError::DescriptorUnreadable)),
     };
+    // SEAM-04 INV-PF-10: the descriptor is a regular file; anything else is unreadable, never read
+    match fstat(&fd) {
+        Ok(st)
+            if rustix::fs::FileType::from_raw_mode(st.st_mode)
+                == rustix::fs::FileType::RegularFile => {}
+        _ => return Err(io_err(ProbeError::DescriptorUnreadable)),
+    }
     let mut buf = Vec::with_capacity(DESC_LEN);
     std::fs::File::from(fd)
         .take(u64::try_from(DESC_LEN.saturating_add(1)).unwrap_or(u64::MAX))
