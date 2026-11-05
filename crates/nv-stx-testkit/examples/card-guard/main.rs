@@ -3212,6 +3212,50 @@ mod tests {
         assert!(r.duration_s < 10.0, "{r:?}");
     }
 
+    /// The sweep's stamp is the start of each read (#703; XO): an input that answers only after about 1 s still carries
+    /// the instant its read began, and the value it delivered. Deterministic: one sweep, no loop timing involved.
+    #[test]
+    fn ct_dep_86_a_sweep_stamps_each_reading_at_the_start_of_its_read() {
+        let fx = Fx::new("d40-sweep-stamp", 70_000);
+        let fifo = fx.dir.join(ASIC0);
+        fs::remove_file(&fifo).unwrap();
+        let st = Command::new("mkfifo").arg(&fifo).status().unwrap();
+        assert!(st.success(), "harness: mkfifo");
+        let f2 = fifo.clone();
+        let writer = std::thread::spawn(move || {
+            std::thread::sleep(Duration::from_millis(1000));
+            fs::write(&f2, "71000\n").unwrap();
+        });
+        let t = Instant::now();
+        let sw = sys::sweep(&Root(fx.dir.clone()), &|| t.elapsed().as_secs_f64());
+        writer.join().unwrap();
+        assert!(
+            t.elapsed() >= Duration::from_millis(900),
+            "harness: the read waited"
+        );
+        let (rd, at) = sw
+            .readings
+            .iter()
+            .find(|(r, _)| r.key == "mlx5:0000:03:00.0:asic")
+            .expect("the ASIC");
+        assert_eq!(
+            rd.input_mc,
+            Some(71_000),
+            "the value the slow read delivered"
+        );
+        assert!(
+            *at < 0.5,
+            "stamped at the read's start, not its end ({at} s)"
+        );
+        // Readings after the slow one were read later and carry later stamps.
+        let (_, later) = sw
+            .readings
+            .iter()
+            .find(|(r, _)| r.key == "thermal_zone0")
+            .unwrap();
+        assert!(*later >= 0.9, "{later}");
+    }
+
     /// #703 LOW-3: a watched reading at or below 0 m°C mid-run is unread (stale), never a fresh cool reading.
     #[test]
     fn ct_dep_86_a_reading_at_or_below_zero_is_unread() {
