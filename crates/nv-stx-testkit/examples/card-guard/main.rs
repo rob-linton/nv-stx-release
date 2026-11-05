@@ -4338,7 +4338,11 @@ mod tests {
         };
         let (r, marked) = case(
             "d40-ip-blind-back",
-            &format!("printf '0\\n' > '@D/{ASIC0}'; sleep 3; printf '70000\\n' > '@D/{ASIC0}'"),
+            // 1 s after the restore before returning: the reader has swept fresh readings, so the last judge sees the
+            // sensor fresh and only the reader's record of the blind stretch can turn the end (mutant m33).
+            &format!(
+                "printf '0\\n' > '@D/{ASIC0}'; sleep 3; printf '70000\\n' > '@D/{ASIC0}'; sleep 1"
+            ),
         );
         assert_eq!(r.end, stale_temperatures(), "DENY (came back): {r:?}");
         assert_eq!(
