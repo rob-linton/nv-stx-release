@@ -1,0 +1,1766 @@
+//! D36 D9-3b: the PUT executor (`exec::put`; plan `PLANS/implementation/notes/D36-D9-3-put-admission-permit-plan.md`
+//! §13.2, §13.3 and §21). A child of `exec::tests`, so every stream is admitted by the real `admit` over D9-3a's
+//! fixtures (kernel `test-doubles`) and verified by the real `capability::verify` and `reverify_publish`.
+//!
+//! Oracles come from outside the product: the permit tags, the MAC input and the ETags are
+//! `tools/fixture-ref/d93_put_permit_ref.py`'s (`tests/vectors/put-permit-v1.txt`, Python `hmac`/`hashlib`); the
+//! zero-length digests are the FIPS 180-2 and RFC 1321 constants; the interim code's kind and retry are read from
+//! `schemas/errors/dm.v1.toml` and SEAM-20 §3.6's `TR_PERMIT_MISMATCH` row.
+//!
+//! The store double answers each record with a receipt; the `Publish` double records every publication and every
+//! marker read (with its scope) and answers as scripted. Every DENY is paired with a PRESERVE on the same fixture.
+//!
+//! GOAWAY. A received GOAWAY's drain budget is enforced in `nv-stx-rpc`'s session machine, which D9-3b does not change
+//! and which D9-4 wires to `PutExec`. Here, after a GOAWAY with reason DRAIN, a re-run inside the budget publishes (the
+//! drain stops new admissions, never the session key); after the session closes, its key is gone and a re-run fails
+//! step 2 (the teardown DENY). Owed elsewhere and consumed here, never tested here: GOAWAY REVOKED drain budget 0:
+//! the SEAM-08 0.15 §3.6 rule 11 in nv-stx-rpc `on_goaway`, lane nv-stx's SEAM-03 0.32 PR; D9-3b consumes it.
+#![allow(
+    clippy::unwrap_used,
+    clippy::expect_used,
+    clippy::panic,
+    clippy::indexing_slicing,
+    clippy::cast_possible_truncation
+)]
+
+use super::*;
+
+use std::cell::RefCell;
+use std::future::Future;
+use std::pin::pin;
+use std::task::{Context, Poll, Waker};
+
+use nv_stx_encoded_store::receipt::DurabilityReceipt;
+use nv_stx_encoded_store::store::{
+    EncodedRecord, EncodedStore, ReadRequest, StoreOps, StoreScope, WriteBatch,
+};
+use nv_stx_errors::{Effect, ErrorKind, NvStxError, ReconcileRef, io};
+use nv_stx_format::desc::{FlushProfile, Qualification};
+use nv_stx_format::locator::RecordLocatorV1;
+use nv_stx_object_io::pipeline::engine::{EngineLimits, PutRequest};
+use nv_stx_object_io::pipeline::publication::{PublishOutcome, PublishRequest};
+use nv_stx_rpc::exec::server::{PutState, Timeouts};
+use nv_stx_rpc::exec::{CANCEL_CLIENT_ABORT, DIGEST_SHA256};
+use nv_stx_rpc::permit::{PERMIT_ALG_HMAC_SHA256, permit_mac_input, sign_permit};
+use nv_stx_types::ArtifactDigest;
+use nv_stx_types::id::{
+    AllocationId, BucketId, CommitId, IdEntropy, InternalGenerationId, NodeId, RecordId,
+    ScopedCapabilityId,
+};
+
+use crate::exec::put::{
+    Outcome, PERMIT_MISMATCH_INTERIM, Publish, PutAnswer, PutCheck, PutExec, PutRefused, Reconciled,
+};
+
+const PERMIT_VECTORS: &str = include_str!("../../tests/vectors/put-permit-v1.txt");
+/// FIPS 180-2: SHA-256 of the empty message.
+const SHA256_EMPTY: &str = "e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855";
+/// RFC 1321 §A.5: MD5 ("") .
+const MD5_EMPTY: &str = "d41d8cd98f00b204e9800998ecf8427e";
+/// The caller's `Last-Modified` time (D9-4 reads it from SEAM-06 trusted time; `PutExec` reads no clock).
+const LAST_MODIFIED_NS: i64 = 1_762_000_000_000_000_000;
+
+fn pv(name: &str) -> Vec<u8> {
+    let hex = PERMIT_VECTORS
+        .lines()
+        .find_map(|l| l.strip_prefix(&format!("{name}=")))
+        .unwrap_or_else(|| panic!("no vector {name}"));
+    unhex(hex)
+}
+
+fn unhex(hex: &str) -> Vec<u8> {
+    (0..hex.len())
+        .step_by(2)
+        .map(|i| u8::from_str_radix(&hex[i..i + 2], 16).unwrap())
+        .collect()
+}
+
+fn block_on<F: Future>(f: F) -> F::Output {
+    let mut f = pin!(f);
+    let mut cx = Context::from_waker(Waker::noop());
+    loop {
+        if let Poll::Ready(v) = f.as_mut().poll(&mut cx) {
+            return v;
+        }
+    }
+}
+
+// ---- doubles --------------------------------------------------------------------------------------------------------
+
+/// Deterministic entropy: each draw is 16 copies of the next byte, from `first` (0xC1: commit C1, manifest C2, staging
+/// lease C3, then the records), so the permits the oracle signed bind this stream's commit.
+struct Seq(u8);
+
+impl IdEntropy for Seq {
+    fn fill(&mut self, out: &mut [u8; 16]) -> Result<(), DomainError> {
+        *out = [self.0; 16];
+        self.0 = self.0.wrapping_add(1);
+        Ok(())
+    }
+}
+
+/// Entropy that always fails.
+struct Dry;
+
+impl IdEntropy for Dry {
+    fn fill(&mut self, _: &mut [u8; 16]) -> Result<(), DomainError> {
+        Err(DomainError::InvalidId)
+    }
+}
+
+/// One record the store wrote: its id, its payload and its staging lease.
+type Written = (RecordId, Vec<u8>, [u8; 16]);
+
+/// Records every payload written and answers each record with a receipt (`EncodedStore` is `Sync`, hence the mutex).
+#[derive(Default)]
+struct MemStore {
+    written: Mutex<Vec<Written>>,
+}
+
+impl EncodedStore for MemStore {
+    async fn write_records(
+        &self,
+        scope: &StoreScope,
+        batch: WriteBatch<'_>,
+    ) -> Result<Vec<DurabilityReceipt>, NvStxError> {
+        let mut w = self.written.lock().unwrap();
+        let mut out = Vec::new();
+        for r in batch.records {
+            let n = w.len() as u64;
+            w.push((r.record_id, r.payload.to_vec(), *r.staging_lease.as_bytes()));
+            out.push(DurabilityReceipt {
+                receipt_version: 1,
+                record_id: r.record_id,
+                tenant: scope.tenant,
+                namespace: scope.namespace,
+                security_domain: r.security_domain,
+                node: NodeId::from_bytes([8; 16]).unwrap(),
+                locator: RecordLocatorV1 {
+                    span_len: 8192,
+                    offset: (n + 1) * 8192,
+                    segment_generation: 1,
+                    pool_id: [0x31; 16],
+                    allocation_id: *scope.allocation.as_bytes(),
+                    segment_id: [0x33; 16],
+                    prefix_crc: 7,
+                },
+                allocation_generation: scope.allocation_generation,
+                logical_length: r.logical_length,
+                stored_length: r.logical_length,
+                prefix_crc32c: 1,
+                payload_crc32c: 2,
+                representation: r.representation,
+                flush_profile: FlushProfile::XfsBufferedFdatasync,
+                qualification: Qualification::DevelopmentOnly,
+                sync_seq: n + 1,
+                writer_epoch: scope.writer_epoch.unwrap(),
+                staging_lease_id: r.staging_lease,
+                provider_digest: ArtifactDigest::from_cbe([0x42; 32]),
+                scope_capability: scope.capability,
+            });
+        }
+        Ok(out)
+    }
+
+    async fn read_record<'b>(
+        &self,
+        _: &StoreScope,
+        _: ReadRequest,
+        _: &'b mut [u8],
+    ) -> Result<EncodedRecord<&'b mut [u8]>, NvStxError> {
+        Err(NvStxError::builder(err::ERR_UNSUPPORTED).build())
+    }
+}
+
+/// What a marker read answers when the publication was ambiguous.
+#[derive(Clone, Copy, Debug)]
+enum Mark {
+    Committed,
+    /// A committed version at the generation whose `commit_id` is another stream's.
+    OtherCommit,
+    Abandoned,
+    Absent,
+    ReadFails,
+}
+
+/// How the publisher answers.
+#[derive(Clone, Copy, Debug)]
+enum Then {
+    Commit,
+    Fail(ErrorCode),
+    Ambiguous(Mark),
+    /// `Ok` naming another commit.
+    OkOtherCommit,
+}
+
+/// One publication as the publisher saw it.
+#[derive(Debug)]
+struct Seen {
+    generation: InternalGenerationId,
+    commit: CommitId,
+    manifest: [u8; 16],
+    digest: [u8; 32],
+    len: u64,
+    etag: Vec<u8>,
+    placement: u64,
+    committed_at_ns: i64,
+    records: Vec<RecordId>,
+    leases: Vec<[u8; 16]>,
+}
+
+/// One marker read: the scope, bucket, key and generation it was made under, and the commit it asked about.
+type Read = (
+    NamespaceScope,
+    BucketId,
+    Vec<u8>,
+    InternalGenerationId,
+    CommitId,
+);
+
+struct Pub {
+    then: Then,
+    seen: RefCell<Vec<Seen>>,
+    reads: RefCell<Vec<Read>>,
+    committed: RefCell<Vec<CommitId>>,
+}
+
+fn other_commit() -> CommitId {
+    CommitId::from_bytes([0xEE; 16]).unwrap()
+}
+
+/// What the real publication returns for an ambiguous commit: effect `unknown` with the commit that resolves it
+/// (SEAM-20 INV-ERR-13; the builder refuses an `unknown` effect without one).
+fn ambiguous(commit_id: CommitId) -> NvStxError {
+    NvStxError::builder(io::IO_COMMIT_AMBIGUOUS)
+        .effect(Effect::Unknown)
+        .reconcile(ReconcileRef::Commit {
+            commit_id: u128::from_be_bytes(*commit_id.as_bytes()),
+        })
+        .build()
+}
+
+impl Pub {
+    fn new(then: Then) -> Self {
+        Self {
+            then,
+            seen: RefCell::new(Vec::new()),
+            reads: RefCell::new(Vec::new()),
+            committed: RefCell::new(Vec::new()),
+        }
+    }
+
+    fn count(&self) -> usize {
+        self.seen.borrow().len()
+    }
+
+    fn committed(&self, c: CommitId) -> bool {
+        self.committed.borrow().contains(&c)
+    }
+}
+
+impl Publish for Pub {
+    async fn publish(&self, req: &PublishRequest<'_>) -> Result<PublishOutcome, NvStxError> {
+        self.seen.borrow_mut().push(Seen {
+            generation: req.put.generation,
+            commit: req.commit_id,
+            manifest: *req.manifest_id.as_bytes(),
+            digest: *req.verdict.digest(),
+            len: req.verdict.actual_len(),
+            etag: req.etag.clone(),
+            placement: req.placement_generation,
+            committed_at_ns: req.committed_at_ns,
+            records: req.receipts.iter().map(|r| r.record_id).collect(),
+            leases: req
+                .receipts
+                .iter()
+                .map(|r| *r.staging_lease_id.as_bytes())
+                .collect(),
+        });
+        let ok = |commit_id| PublishOutcome {
+            generation: req.put.generation,
+            version_seq: 1,
+            commit_id,
+            commit_ts: 7,
+        };
+        match self.then {
+            Then::Commit => {
+                self.committed.borrow_mut().push(req.commit_id);
+                Ok(ok(req.commit_id))
+            }
+            Then::OkOtherCommit => Ok(ok(other_commit())),
+            Then::Fail(c) => Err(NvStxError::builder(c).build()),
+            Then::Ambiguous(m) => {
+                if matches!(m, Mark::Committed) {
+                    self.committed.borrow_mut().push(req.commit_id);
+                }
+                Err(ambiguous(req.commit_id))
+            }
+        }
+    }
+
+    async fn reconcile(
+        &self,
+        ctx: &RequestContext,
+        put: &PutRequest,
+        commit_id: CommitId,
+    ) -> Result<Reconciled, NvStxError> {
+        self.reads.borrow_mut().push((
+            *ctx.scope(),
+            put.bucket,
+            put.key.as_bytes().to_vec(),
+            put.generation,
+            commit_id,
+        ));
+        let committed = |version_commit| Reconciled::Committed {
+            version_commit,
+            generation: put.generation,
+            version_seq: 1,
+            commit_ts: 7,
+        };
+        let mark = match self.then {
+            Then::Ambiguous(m) => m,
+            _ if self.committed(commit_id) => Mark::Committed,
+            _ => Mark::Absent,
+        };
+        match mark {
+            Mark::Committed if self.committed(commit_id) => Ok(committed(commit_id)),
+            Mark::Committed | Mark::Absent => Ok(Reconciled::Absent),
+            Mark::OtherCommit => Ok(committed(other_commit())),
+            Mark::Abandoned => Ok(Reconciled::Abandoned),
+            Mark::ReadFails => Err(NvStxError::builder(md::MD_AUTHORITY_UNAVAILABLE).build()),
+        }
+    }
+}
+
+// ---- fixtures -------------------------------------------------------------------------------------------------------
+
+type Put<'s> = PutExec<'s, MemStore, Seq>;
+
+/// The session peer's verified HELLO instance, the only issuer a permit may name (the oracle's 0x29 at generation 1).
+fn lb_peer() -> proto::InstanceRef {
+    proto::InstanceRef {
+        instance_id: raw(0x29).to_vec(),
+        generation: 1,
+    }
+}
+
+/// Namespace A's write scope on its allocation.
+fn store_scope() -> StoreScope {
+    StoreScope {
+        capability: ScopedCapabilityId::from_bytes(raw(CAP)).unwrap(),
+        tenant: tid(0x01),
+        namespace: tid(A),
+        allocation: AllocationId::from_bytes([0x21; 16]).unwrap(),
+        allocation_generation: 1,
+        ops: StoreOps::WRITE,
+        writer_epoch: Some(1),
+    }
+}
+
+fn cap(n: u8) -> ScopedCapabilityId {
+    ScopedCapabilityId::from_bytes(raw(n)).unwrap()
+}
+
+/// Admits a PUT of `len` bytes presenting `token` on route attempt `attempt` at 1 ms, and accepts it.
+fn open_with<'s>(
+    fx: &mut Fx,
+    store: &'s MemStore,
+    token: Vec<u8>,
+    len: u64,
+    attempt: u32,
+    entropy: Seq,
+) -> Put<'s> {
+    let g = reserve_write(fx, A, attempt);
+    let mut env = put_with(A, &lb_put_claim(A), token, GEN, Some(len), g);
+    set_attempt(&mut env, attempt);
+    let a = admitted(fx.admit(&env, fx.at(1)));
+    accept(fx, a, store, entropy)
+}
+
+fn accept<'s>(fx: &Fx, a: Admitted, store: &'s MemStore, entropy: Seq) -> Put<'s> {
+    PutExec::accept(
+        &fx.s,
+        a,
+        store,
+        store_scope(),
+        lb_peer(),
+        Timeouts::default(),
+        &EngineLimits::DEFAULT,
+        entropy,
+        fx.at(1),
+    )
+    .unwrap()
+}
+
+/// The standard stream: token-put-stage-a, `len` bytes, the first draw (execution 1, commit C1).
+fn open<'s>(fx: &mut Fx, store: &'s MemStore, len: u64) -> Put<'s> {
+    open_with(fx, store, v("token-put-stage-a"), len, 1, Seq(0xC1))
+}
+
+/// One window of `bytes` (none for an empty body), then `StreamEnd`.
+fn send(fx: &Fx, put: &mut Put<'_>, bytes: &[u8]) {
+    if !bytes.is_empty() {
+        let w = px::WindowPosted {
+            seq: 0,
+            logical_offset: 0,
+            len: bytes.len() as u32,
+            ..px::WindowPosted::default()
+        };
+        block_on(put.window(&fx.s, &w, bytes, fx.at(2))).unwrap();
+    }
+    let e = px::StreamEnd {
+        total_len: bytes.len() as u64,
+    };
+    put.stream_end(&fx.s, &e, fx.at(2)).unwrap();
+}
+
+/// The oracle's permit (`d93_put_permit_ref.py` `mac_input`) for `len` bytes with these digests and tag.
+fn permit(len: u64, sha256: Vec<u8>, md5: Vec<u8>, tag: Vec<u8>) -> px::FinalValidationPermit {
+    px::FinalValidationPermit {
+        permit_id: vec![0xD1; 16],
+        tenant: raw(0x01).to_vec(),
+        namespace: raw(A).to_vec(),
+        target: Some(px::PermitTarget {
+            kind: Some(px::permit_target::Kind::Put(px::PermitPut {
+                commit_id: vec![0xC1; 16],
+            })),
+        }),
+        exec: Some(px::ExecutionRef {
+            worker: raw(0x28).to_vec(),
+            instance_generation: 3,
+            execution_generation: 1,
+        }),
+        actual_len: len,
+        digest: Some(px::Digest {
+            alg: DIGEST_SHA256,
+            value: sha256,
+        }),
+        content_md5: md5,
+        checksums: vec![],
+        validated: 0,
+        issuer: Some(lb_peer()),
+        auth: Some(px::PermitAuth {
+            alg: PERMIT_ALG_HMAC_SHA256,
+            key_ref: vec![0x60; 16],
+            value: tag,
+            key_generation: 7,
+        }),
+    }
+}
+
+fn permit_abc() -> px::FinalValidationPermit {
+    permit(3, pv("sha256-abc"), pv("md5-abc"), pv("permit-abc-tag"))
+}
+
+fn audit_ok() -> px::AuditEvidence {
+    px::AuditEvidence {
+        required: false,
+        persisted: vec![],
+    }
+}
+
+fn run(fx: &Fx, put: &mut Put<'_>, p: &px::FinalValidationPermit, publisher: &Pub) -> PutAnswer {
+    run_at(fx, put, p, publisher, fx.at(3))
+}
+
+fn run_at(
+    fx: &Fx,
+    put: &mut Put<'_>,
+    p: &px::FinalValidationPermit,
+    publisher: &Pub,
+    at: Instant,
+) -> PutAnswer {
+    block_on(put.permit(
+        &fx.s,
+        fx.source(),
+        p,
+        audit_ok(),
+        LAST_MODIFIED_NS,
+        publisher,
+        at,
+    ))
+}
+
+#[track_caller]
+fn completed(a: PutAnswer) -> px::Completed {
+    match a {
+        PutAnswer::Completed(c) => *c,
+        other => panic!("not Completed: {other:?}"),
+    }
+}
+
+#[track_caller]
+fn refused(a: PutAnswer, check: PutCheck, status: RpcStatus, code: ErrorCode) -> PutRefused {
+    match a {
+        PutAnswer::Refused(r) => {
+            assert_eq!(
+                (r.check, r.status, r.error.code()),
+                (check, status, code),
+                "{r:?}"
+            );
+            // MED-B1 (a): only the step's own status and code are rendered
+            let wire = r.to_response();
+            assert_eq!(wire.status, status.to_wire());
+            assert_eq!(wire.error.as_ref().map(|e| e.code), Some(code.get()));
+            assert!(wire.body.is_none());
+            r
+        }
+        other => panic!("not refused: {other:?}"),
+    }
+}
+
+#[track_caller]
+fn committed_put(c: &px::Completed) -> &px::CommittedOutcome {
+    match c.outcome.as_ref().and_then(|o| o.kind.as_ref()) {
+        Some(px::outcome::Kind::Committed(o)) => o,
+        other => panic!("not Committed: {other:?}"),
+    }
+}
+
+/// A stream that never publishes: nothing published, the candidate abandoned on `WorkerPut` and in `PutExec`.
+#[track_caller]
+fn nothing_published(put: &Put<'_>, publisher: &Pub) {
+    assert_eq!(publisher.count(), 0, "publish was called");
+    assert!(!publisher.committed(put.commit_id()));
+    assert_eq!(put.state(), PutState::Abandoned);
+    assert_eq!(put.outcome(), Outcome::Resolved);
+}
+
+// =====================================================================================================================
+// §13.2 PRESERVE: the oracle permit publishes, once
+// =====================================================================================================================
+
+/// PRESERVE (CT-RPC-53 (c) / CT-IO-59, §13.2; M25's single-token PRESERVE): "abc" with the oracle permit publishes
+/// once under `PutTarget.generation`, the verdict carries the engine's own digest and length, the ETag is the oracle's,
+/// and `Completed` names the stream's commit. The permit frame carries no token: the re-run's MAC passes over the
+/// admitted bytes. The signer and the oracle agree on the MAC input and the tag. After `Completed`, a late copy of the
+/// permit is ignored (one publish) and the commit reads back as committed (MED-B1 (b)).
+#[test]
+fn put_abc_publishes_with_the_oracle_permit() {
+    let mut fx = Fx::std();
+    let store = MemStore::default();
+    let mut put = open(&mut fx, &store, 3);
+    let accepted = put.accepted();
+    assert_eq!(accepted.commit_id, vec![0xC1; 16]);
+    send(&fx, &mut put, b"abc");
+    let p = permit_abc();
+    // the signer and the independent oracle agree
+    assert_eq!(permit_mac_input(&p).unwrap(), pv("permit-abc-mac-input"));
+    let mut signed = p.clone();
+    sign_permit(&mut signed, &permit_key()).unwrap();
+    assert_eq!(signed.auth.as_ref().unwrap().value, pv("permit-abc-tag"));
+
+    let publisher = Pub::new(Then::Commit);
+    let c = completed(run(&fx, &mut put, &p, &publisher));
+    let o = committed_put(&c);
+    assert_eq!(o.internal_generation, raw(GEN).to_vec());
+    assert_eq!(o.commit_id, accepted.commit_id);
+    assert_eq!(o.public_version_id, b"null".to_vec());
+    assert_eq!(o.etag, pv("etag-abc"));
+    assert_eq!(put.state(), PutState::Committed);
+    assert_eq!(put.outcome(), Outcome::Resolved);
+
+    let seen = publisher.seen.borrow();
+    assert_eq!(seen.len(), 1);
+    let s = &seen[0];
+    assert_eq!(s.generation.as_bytes(), &raw(GEN));
+    assert_eq!(s.commit.as_bytes().to_vec(), accepted.commit_id);
+    assert_eq!(s.digest.to_vec(), pv("sha256-abc"));
+    assert_eq!(s.len, 3);
+    assert_eq!(s.etag, pv("etag-abc"));
+    assert_eq!(s.placement, 1, "pins.placement");
+    assert_eq!(
+        s.committed_at_ns, LAST_MODIFIED_NS,
+        "the caller's time, no clock read"
+    );
+    // the bytes stored are the body; generation, commit, manifest, lease and record IDs are pairwise distinct
+    let written = store.written.lock().unwrap();
+    assert_eq!(written.len(), 1);
+    assert_eq!(written[0].1, b"abc".to_vec());
+    assert_eq!(s.records, vec![written[0].0]);
+    assert_eq!(s.leases, vec![[0xC3; 16]]);
+    let ids = [
+        *s.generation.as_bytes(),
+        *s.commit.as_bytes(),
+        s.manifest,
+        s.leases[0],
+        *s.records[0].as_bytes(),
+    ];
+    let distinct: std::collections::BTreeSet<_> = ids.iter().collect();
+    assert_eq!(distinct.len(), ids.len(), "{ids:?}");
+    drop(seen);
+
+    // a late copy after Completed is ignored; still one publish
+    assert!(matches!(
+        run(&fx, &mut put, &p, &publisher),
+        PutAnswer::Ignored
+    ));
+    assert_eq!(publisher.count(), 1);
+    // the result reads back afterwards (MED-B1 (b))
+    assert!(publisher.committed(put.commit_id()));
+}
+
+// =====================================================================================================================
+// §13.2 DENY: Completed only after commit; the marker reconcile (step 5a)
+// =====================================================================================================================
+
+fn published_after(then: Then) -> (Fx, Pub, PutAnswer, Outcome, PutState, CommitId) {
+    let mut fx = Fx::std();
+    let store = MemStore::default();
+    let publisher = Pub::new(then);
+    let mut put = open(&mut fx, &store, 3);
+    send(&fx, &mut put, b"abc");
+    let a = run(&fx, &mut put, &permit_abc(), &publisher);
+    let (outcome, state, commit) = (put.outcome(), put.state(), put.commit_id());
+    drop(put);
+    (fx, publisher, a, outcome, state, commit)
+}
+
+/// DENY (M9): a definite publisher error gives no `Completed`; the candidate is abandoned with the error's own
+/// status (`MD_CONFLICT` is `overloaded`, so 23 `FAILED`, never 22).
+#[test]
+fn deny_publisher_error_no_completed() {
+    let (_fx, publisher, a, outcome, state, _) = published_after(Then::Fail(md::MD_CONFLICT));
+    refused(a, PutCheck::Publish, RpcStatus::Failed, md::MD_CONFLICT);
+    assert_eq!(publisher.count(), 1);
+    assert_eq!((outcome, state), (Outcome::Resolved, PutState::Abandoned));
+}
+
+/// DENY: `IO_GENERATION_EXISTS` gives 22 and abandons (a definite failure, nothing published).
+#[test]
+fn deny_generation_exists_abandons() {
+    let (_fx, _publisher, a, outcome, state, _) =
+        published_after(Then::Fail(io::IO_GENERATION_EXISTS));
+    refused(
+        a,
+        PutCheck::Publish,
+        RpcStatus::Internal,
+        io::IO_GENERATION_EXISTS,
+    );
+    assert_eq!((outcome, state), (Outcome::Resolved, PutState::Abandoned));
+}
+
+#[track_caller]
+fn still_unknown(a: PutAnswer, commit: CommitId) {
+    let r = refused(
+        a,
+        PutCheck::Reconcile,
+        RpcStatus::OutcomeUnknown,
+        io::IO_COMMIT_AMBIGUOUS,
+    );
+    assert_eq!(r.error.effect(), Effect::Unknown);
+    assert_eq!(
+        r.error.reconcile(),
+        Some(&ReconcileRef::Commit {
+            commit_id: u128::from_be_bytes(*commit.as_bytes())
+        })
+    );
+}
+
+/// DENY (M9, M14b's red test): an ambiguous commit whose marker is absent stays unknown: 11, `IO_COMMIT_AMBIGUOUS`,
+/// effect `unknown`, `ReconcileRef::Commit` naming the stream's commit; publish was called once and never replayed.
+#[test]
+fn deny_ambiguous_with_an_absent_marker_stays_unknown() {
+    let (_fx, publisher, a, outcome, state, commit) =
+        published_after(Then::Ambiguous(Mark::Absent));
+    still_unknown(a, commit);
+    assert_eq!(publisher.count(), 1);
+    assert_eq!(publisher.reads.borrow().len(), 1);
+    assert_eq!(outcome, Outcome::Publishing);
+    assert_eq!(state, PutState::ReadyToPublish);
+}
+
+/// DENY: an ambiguous commit whose marker read fails is the same unknown answer, never a definite failure.
+#[test]
+fn deny_ambiguous_with_a_failed_marker_read_stays_unknown() {
+    let (_fx, publisher, a, outcome, _, commit) = published_after(Then::Ambiguous(Mark::ReadFails));
+    still_unknown(a, commit);
+    assert_eq!(publisher.count(), 1);
+    assert_eq!(outcome, Outcome::Publishing);
+}
+
+/// DENY (M14's second red test): an ambiguous commit whose marker says abandoned: no `Completed`, 22 +
+/// `IO_CANDIDATE_ABANDONED` with effect `none`, and the candidate abandoned.
+#[test]
+fn deny_ambiguous_with_an_abandoned_marker() {
+    let (_fx, publisher, a, outcome, state, _) = published_after(Then::Ambiguous(Mark::Abandoned));
+    let r = refused(
+        a,
+        PutCheck::Reconcile,
+        RpcStatus::Internal,
+        io::IO_CANDIDATE_ABANDONED,
+    );
+    assert_eq!(r.error.effect(), Effect::None);
+    assert_eq!(publisher.count(), 1);
+    assert_eq!((outcome, state), (Outcome::Resolved, PutState::Abandoned));
+}
+
+/// PRESERVE (CT-IO-07, CT-ERR-19 unit parts; M14's red test, M14b's paired positive): an ambiguous commit whose marker
+/// says committed with the stream's commit gives exactly one `Completed`, with no replay.
+#[test]
+fn preserve_ambiguous_reconciled_committed() {
+    let (_fx, publisher, a, outcome, state, commit) =
+        published_after(Then::Ambiguous(Mark::Committed));
+    let c = completed(a);
+    let o = committed_put(&c);
+    assert_eq!(o.commit_id, commit.as_bytes().to_vec());
+    assert_eq!(o.internal_generation, raw(GEN).to_vec());
+    assert_eq!(publisher.count(), 1, "never replayed");
+    assert_eq!((outcome, state), (Outcome::Resolved, PutState::Committed));
+}
+
+/// DENY (F5): a committed version at the generation whose `commit_id` is not the stream's is never this stream's
+/// success: 22 + `IO_INTEGRITY_FAILURE`, and the outcome stays open. The marker read used only the stream's scope,
+/// bucket, key, generation and commit.
+#[test]
+fn deny_reconciled_version_of_another_commit() {
+    let (_fx, publisher, a, outcome, _, commit) =
+        published_after(Then::Ambiguous(Mark::OtherCommit));
+    refused(
+        a,
+        PutCheck::Reconcile,
+        RpcStatus::Internal,
+        io::IO_INTEGRITY_FAILURE,
+    );
+    assert_eq!(outcome, Outcome::Publishing);
+    let reads = publisher.reads.borrow();
+    assert_eq!(
+        *reads,
+        vec![(
+            ns(A),
+            tid(BUCKET),
+            KEY.to_vec(),
+            InternalGenerationId::from_bytes(raw(GEN)).unwrap(),
+            commit
+        )]
+    );
+}
+
+/// DENY (F5): a publish `Ok` naming another commit is never this stream's success.
+#[test]
+fn deny_publish_ok_for_another_commit() {
+    let (_fx, _publisher, a, outcome, _, _) = published_after(Then::OkOtherCommit);
+    refused(
+        a,
+        PutCheck::Publish,
+        RpcStatus::Internal,
+        io::IO_INTEGRITY_FAILURE,
+    );
+    assert_eq!(outcome, Outcome::Publishing);
+}
+
+/// DENY (D9): `audit.required` with no persisted evidence is refused before anything is published (count 0).
+#[test]
+fn deny_audit_required_without_evidence_publishes_nothing() {
+    let mut fx = Fx::std();
+    let store = MemStore::default();
+    let publisher = Pub::new(Then::Commit);
+    let mut put = open(&mut fx, &store, 3);
+    send(&fx, &mut put, b"abc");
+    let audit = px::AuditEvidence {
+        required: true,
+        persisted: vec![],
+    };
+    let a = block_on(put.permit(
+        &fx.s,
+        fx.source(),
+        &permit_abc(),
+        audit,
+        LAST_MODIFIED_NS,
+        &publisher,
+        fx.at(3),
+    ));
+    refused(a, PutCheck::Audit, RpcStatus::Internal, err::ERR_INTERNAL);
+    nothing_published(&put, &publisher);
+}
+
+/// DENY (D7): a stream dropped after its verdict and before `publish` publishes nothing; PRESERVE: the records it
+/// wrote are durable (one receipt), and the prepared verdict was the engine's.
+#[test]
+fn deny_prepared_then_dropped_publishes_nothing() {
+    let mut fx = Fx::std();
+    let store = MemStore::default();
+    let publisher = Pub::new(Then::Commit);
+    let mut put = open(&mut fx, &store, 3);
+    send(&fx, &mut put, b"abc");
+    let prepared = put
+        .prepare(&fx.s, fx.source(), &permit_abc(), fx.at(3))
+        .unwrap();
+    assert!(prepared.is_some());
+    assert_eq!(put.state(), PutState::ReadyToPublish);
+    drop(prepared);
+    drop(put);
+    assert_eq!(publisher.count(), 0);
+    assert_eq!(store.written.lock().unwrap().len(), 1);
+}
+
+// =====================================================================================================================
+// §13.3: the permit DENY table (each on the §13.2 fixture)
+// =====================================================================================================================
+
+#[track_caller]
+fn deny_permit(
+    edit: impl FnOnce(&mut px::FinalValidationPermit),
+    check: PutCheck,
+    status: RpcStatus,
+    code: ErrorCode,
+) {
+    let mut fx = Fx::std();
+    let store = MemStore::default();
+    let publisher = Pub::new(Then::Commit);
+    let mut put = open(&mut fx, &store, 3);
+    send(&fx, &mut put, b"abc");
+    let mut p = permit_abc();
+    edit(&mut p);
+    let r = refused(run(&fx, &mut put, &p, &publisher), check, status, code);
+    assert!(!r.security_event);
+    nothing_published(&put, &publisher);
+}
+
+fn auth(p: &mut px::FinalValidationPermit) -> &mut px::PermitAuth {
+    p.auth.as_mut().unwrap()
+}
+
+fn other_key(key_ref: u8) -> PermitKey {
+    PermitKey::new(
+        [key_ref; 16],
+        core::num::NonZeroU64::new(7).unwrap(),
+        [0x6C; 32],
+    )
+}
+
+/// DENY (M1's targets): fields only the MAC covers, and a wrong key under the session's `key_ref`: `Tag`, 15.
+#[test]
+fn deny_permit_mac_only_fields_and_wrong_key_bytes() {
+    let tag = |e: fn(&mut px::FinalValidationPermit)| {
+        deny_permit(
+            e,
+            PutCheck::Tag,
+            RpcStatus::PermitMismatch,
+            PERMIT_MISMATCH_INTERIM,
+        )
+    };
+    tag(|p| sign_permit(p, &other_key(0x60)).unwrap());
+    tag(|p| p.permit_id = vec![0xD2; 16]);
+    tag(|p| p.content_md5[0] ^= 1);
+    tag(|p| p.validated = 1);
+    tag(|p| {
+        p.checksums.push(px::ChecksumValue {
+            algorithm: b"CRC32C".to_vec(),
+            value: vec![0; 4],
+        })
+    });
+}
+
+/// DENY (M7a's targets): another session's key, a later key generation: `KeyUnknown`; `alg` 0 and 2: `Alg`.
+#[test]
+fn deny_permit_unknown_key_and_alg() {
+    for e in [
+        (|p: &mut px::FinalValidationPermit| sign_permit(p, &other_key(0x61)).unwrap())
+            as fn(&mut px::FinalValidationPermit),
+        |p| auth(p).key_generation = 8,
+    ] {
+        deny_permit(
+            e,
+            PutCheck::KeyUnknown,
+            RpcStatus::PermitMismatch,
+            PERMIT_MISMATCH_INTERIM,
+        );
+    }
+    for e in [
+        (|p: &mut px::FinalValidationPermit| auth(p).alg = 0) as fn(&mut px::FinalValidationPermit),
+        |p| auth(p).alg = 2,
+    ] {
+        deny_permit(
+            e,
+            PutCheck::Alg,
+            RpcStatus::PermitMismatch,
+            PERMIT_MISMATCH_INTERIM,
+        );
+    }
+}
+
+/// DENY: a flipped tenant or namespace: 5 + `DM_OWNERSHIP`, `Binding`.
+#[test]
+fn deny_permit_scope() {
+    for e in [
+        (|p: &mut px::FinalValidationPermit| p.tenant = raw(0x09).to_vec())
+            as fn(&mut px::FinalValidationPermit),
+        |p| p.namespace = raw(B).to_vec(),
+    ] {
+        deny_permit(
+            e,
+            PutCheck::Binding,
+            RpcStatus::NamespaceMismatch,
+            dm::DM_OWNERSHIP,
+        );
+    }
+}
+
+/// DENY: the commit, each `exec` field, `actual_len`, and an issuer other than the session peer (or the peer at another
+/// generation, F3): `Binding`, 15, before the MAC.
+#[test]
+fn deny_permit_binding_fields() {
+    let rows: [fn(&mut px::FinalValidationPermit); 7] = [
+        |p| {
+            p.target = Some(px::PermitTarget {
+                kind: Some(px::permit_target::Kind::Put(px::PermitPut {
+                    commit_id: vec![0xC2; 16],
+                })),
+            })
+        },
+        |p| p.exec.as_mut().unwrap().worker = raw(0x27).to_vec(),
+        |p| p.exec.as_mut().unwrap().instance_generation = 4,
+        |p| p.exec.as_mut().unwrap().execution_generation = 2,
+        |p| p.actual_len = 4,
+        |p| p.issuer.as_mut().unwrap().instance_id = raw(0x2A).to_vec(),
+        |p| p.issuer.as_mut().unwrap().generation = 2,
+    ];
+    for e in rows {
+        deny_permit(
+            e,
+            PutCheck::Binding,
+            RpcStatus::PermitMismatch,
+            PERMIT_MISMATCH_INTERIM,
+        );
+    }
+}
+
+/// DENY (M7b's target: `check` would move to `Verdict`): a digest that is not the worker's own under a valid MAC, both
+/// re-signed and the oracle's permit for the bytes "abd": `OwnDigest`, 15.
+#[test]
+fn deny_permit_digest_not_the_workers_own() {
+    let rows: [fn(&mut px::FinalValidationPermit); 2] = [
+        |p| {
+            p.digest.as_mut().unwrap().value[0] ^= 1;
+            sign_permit(p, &permit_key()).unwrap();
+        },
+        |p| {
+            *p = permit(
+                3,
+                pv("sha256-other"),
+                pv("md5-other"),
+                pv("permit-other-tag"),
+            )
+        },
+    ];
+    for e in rows {
+        deny_permit(
+            e,
+            PutCheck::OwnDigest,
+            RpcStatus::PermitMismatch,
+            PERMIT_MISMATCH_INTERIM,
+        );
+    }
+}
+
+/// DENY (F1): a 15-byte `content_md5` is a malformed permit: 21 + `ERR_MALFORMED_MESSAGE`, `Malformed`, abandoned,
+/// publish count 0.
+#[test]
+fn deny_a_short_content_md5_is_malformed() {
+    deny_permit(
+        |p| {
+            p.content_md5.pop();
+        },
+        PutCheck::Malformed,
+        RpcStatus::ProtocolViolation,
+        err::ERR_MALFORMED_MESSAGE,
+    );
+}
+
+/// DENY (M8's target): the same permit twice on one stream: the second reaches `WorkerPut`'s one-permit guard,
+/// `Order` (21), and the candidate is abandoned; the first prepared verdict then publishes nothing.
+#[test]
+fn deny_the_same_permit_twice_on_one_stream() {
+    let mut fx = Fx::std();
+    let store = MemStore::default();
+    let publisher = Pub::new(Then::Commit);
+    let mut put = open(&mut fx, &store, 3);
+    send(&fx, &mut put, b"abc");
+    let first = put
+        .prepare(&fx.s, fx.source(), &permit_abc(), fx.at(3))
+        .unwrap()
+        .unwrap();
+    let again = put
+        .prepare(&fx.s, fx.source(), &permit_abc(), fx.at(3))
+        .unwrap_err();
+    assert_eq!(
+        (again.check, again.status, again.error.code()),
+        (
+            PutCheck::Order,
+            RpcStatus::ProtocolViolation,
+            err::ERR_MALFORMED_MESSAGE
+        )
+    );
+    assert!(matches!(
+        block_on(put.publish_prepared(first, audit_ok(), LAST_MODIFIED_NS, &publisher)),
+        PutAnswer::Ignored
+    ));
+    nothing_published(&put, &publisher);
+}
+
+/// DENY: stream 1's permit on stream 2 of the same session (its own commit and execution): `Binding` (`commit_id`);
+/// PRESERVE: stream 1 still publishes with it.
+#[test]
+fn deny_stream_ones_permit_on_stream_two() {
+    let mut fx = Fx::std();
+    let store = MemStore::default();
+    let publisher = Pub::new(Then::Commit);
+    let mut one = open(&mut fx, &store, 3);
+    send(&fx, &mut one, b"abc");
+    let mut two = open_with(&mut fx, &store, v("token-put-stage-a"), 3, 2, Seq(0xE1));
+    send(&fx, &mut two, b"abc");
+    refused(
+        run(&fx, &mut two, &permit_abc(), &publisher),
+        PutCheck::Binding,
+        RpcStatus::PermitMismatch,
+        PERMIT_MISMATCH_INTERIM,
+    );
+    nothing_published(&two, &publisher);
+    completed(run(&fx, &mut one, &permit_abc(), &publisher));
+    assert_eq!(publisher.count(), 1);
+}
+
+/// DENY: the first session's permit on a new session with its own permit key: `KeyUnknown`.
+#[test]
+fn deny_a_permit_on_a_new_session() {
+    let mut fx = Fx::from(Spec {
+        permit_key: other_key(0x61),
+        ..spec()
+    });
+    let store = MemStore::default();
+    let publisher = Pub::new(Then::Commit);
+    let mut put = open(&mut fx, &store, 3);
+    send(&fx, &mut put, b"abc");
+    refused(
+        run(&fx, &mut put, &permit_abc(), &publisher),
+        PutCheck::KeyUnknown,
+        RpcStatus::PermitMismatch,
+        PERMIT_MISMATCH_INTERIM,
+    );
+    nothing_published(&put, &publisher);
+}
+
+/// DENY: a permit before `StreamEnd`: `Order` (21), abandoned.
+#[test]
+fn deny_a_permit_before_stream_end() {
+    let mut fx = Fx::std();
+    let store = MemStore::default();
+    let publisher = Pub::new(Then::Commit);
+    let mut put = open(&mut fx, &store, 3);
+    let w = px::WindowPosted {
+        len: 3,
+        ..px::WindowPosted::default()
+    };
+    block_on(put.window(&fx.s, &w, b"abc", fx.at(2))).unwrap();
+    refused(
+        run(&fx, &mut put, &permit_abc(), &publisher),
+        PutCheck::Order,
+        RpcStatus::ProtocolViolation,
+        err::ERR_MALFORMED_MESSAGE,
+    );
+    nothing_published(&put, &publisher);
+}
+
+/// DENY (M10's second target): a token without `PUBLISH` is admitted for staging, and its re-run refuses:
+/// `Publication`, 4 + `AUZ_CAPABILITY_INVALID`.
+#[test]
+fn deny_a_token_without_publish() {
+    let mut fx = Fx::std();
+    let store = MemStore::default();
+    let publisher = Pub::new(Then::Commit);
+    let mut put = open_with(
+        &mut fx,
+        &store,
+        pv("token-put-stage-only-a"),
+        3,
+        1,
+        Seq(0xC1),
+    );
+    send(&fx, &mut put, b"abc");
+    refused(
+        run(&fx, &mut put, &permit_abc(), &publisher),
+        PutCheck::Publication,
+        RpcStatus::CapabilityInvalid,
+        auz::AUZ_CAPABILITY_INVALID,
+    );
+    nothing_published(&put, &publisher);
+}
+
+// =====================================================================================================================
+// F2: once publish was called, nothing reaches WorkerPut until the outcome resolves
+// =====================================================================================================================
+
+/// DENY (F2; M19's target): after an ambiguous publish with an absent marker, a late permit and a `Cancel` are both
+/// answered with the unresolved `IO_COMMIT_AMBIGUOUS`; `WorkerPut` stays `ReadyToPublish` and publish count stays 1.
+#[test]
+fn deny_late_permit_and_cancel_while_unresolved() {
+    let mut fx = Fx::std();
+    let store = MemStore::default();
+    let publisher = Pub::new(Then::Ambiguous(Mark::Absent));
+    let mut put = open(&mut fx, &store, 3);
+    send(&fx, &mut put, b"abc");
+    let commit = put.commit_id();
+    still_unknown(run(&fx, &mut put, &permit_abc(), &publisher), commit);
+    still_unknown(run(&fx, &mut put, &permit_abc(), &publisher), commit);
+    assert_eq!(put.state(), PutState::ReadyToPublish);
+    let c = px::Cancel {
+        reason: CANCEL_CLIENT_ABORT,
+        ..px::Cancel::default()
+    };
+    still_unknown(put.cancel(&c), commit);
+    assert_eq!(put.state(), PutState::ReadyToPublish);
+    assert_eq!(put.outcome(), Outcome::Publishing);
+    assert_eq!(publisher.count(), 1);
+}
+
+/// PRESERVE (F2): before any permit, a `Cancel` abandons the stream with 10 + `ERR_CANCELLED`.
+#[test]
+fn preserve_a_cancel_before_the_permit_abandons() {
+    let mut fx = Fx::std();
+    let store = MemStore::default();
+    let publisher = Pub::new(Then::Commit);
+    let mut put = open(&mut fx, &store, 3);
+    send(&fx, &mut put, b"abc");
+    let c = px::Cancel {
+        reason: CANCEL_CLIENT_ABORT,
+        ..px::Cancel::default()
+    };
+    let r = refused(
+        put.cancel(&c),
+        PutCheck::Cancelled,
+        RpcStatus::Cancelled,
+        err::ERR_CANCELLED,
+    );
+    assert!(!r.security_event);
+    assert!(matches!(
+        run(&fx, &mut put, &permit_abc(), &publisher),
+        PutAnswer::Ignored
+    ));
+    nothing_published(&put, &publisher);
+}
+
+// =====================================================================================================================
+// F6, LOW-2 and aws-chunked: the length the token binds is the decoded one
+// =====================================================================================================================
+
+/// PRESERVE (F6; LOW-2's PRESERVE): the zero-length PUT publishes with the empty-body digests, checked against the FIPS
+/// 180-2 and RFC 1321 constants (never the engine's), with no record written and the oracle's empty ETag.
+#[test]
+fn preserve_a_zero_length_put_publishes() {
+    assert_eq!(pv("permit-empty-tag").len(), 32);
+    let mut fx = Fx::std();
+    let store = MemStore::default();
+    let publisher = Pub::new(Then::Commit);
+    let mut put = open(&mut fx, &store, 0);
+    send(&fx, &mut put, b"");
+    let p = permit(
+        0,
+        unhex(SHA256_EMPTY),
+        unhex(MD5_EMPTY),
+        pv("permit-empty-tag"),
+    );
+    let c = completed(run(&fx, &mut put, &p, &publisher));
+    assert_eq!(committed_put(&c).etag, pv("etag-empty"));
+    let seen = publisher.seen.borrow();
+    assert_eq!(seen[0].digest.to_vec(), unhex(SHA256_EMPTY));
+    assert_eq!(seen[0].len, 0);
+    assert!(seen[0].records.is_empty());
+    assert!(store.written.lock().unwrap().is_empty());
+}
+
+/// DENY (nv-stx's #699 LOW-2): a zero-length PUT whose token range starts at 1 is refused at step 5 (range [0, 0) is
+/// not inside [1, 1024)): 4 + `AUZ_CAPABILITY_INVALID`, nothing accepted.
+#[test]
+fn deny_zero_length_put_with_a_range_from_one() {
+    let mut fx = Fx::std();
+    let g = reserve_write(&mut fx, A, 1);
+    let env = put_with(
+        A,
+        &lb_put_claim(A),
+        pv("token-put-a-range-from-1"),
+        GEN,
+        Some(0),
+        g,
+    );
+    deny_capability(fx.admit(&env, fx.at(1)));
+    assert_eq!(fx.executions.last(), 0);
+}
+
+/// PRESERVE (F6, nv-stx8's aws-chunked case): the signed wire `Content-Length` (1100, past the token's range) differs
+/// from the decoded `declared_len` (3); the token binds the decoded length, so the PUT publishes.
+#[test]
+fn preserve_aws_chunked_the_decoded_length_binds() {
+    let mut fx = Fx::std();
+    let store = MemStore::default();
+    let publisher = Pub::new(Then::Commit);
+    let g = reserve_write(&mut fx, A, 1);
+    let mut env = put(A, "token-put-stage-a", GEN, Some(3), g);
+    let ev = dmut(&mut env).evidence.as_mut().unwrap();
+    ev.method = b"PUT".to_vec();
+    for (n, val) in [
+        (&b"content-length"[..], &b"1100"[..]),
+        (b"x-amz-decoded-content-length", b"3"),
+    ] {
+        ev.signed_header_names.push(n.to_vec());
+        ev.signed_header_values.push(val.to_vec());
+    }
+    let a = admitted(fx.admit(&env, fx.at(1)));
+    let mut put = accept(&fx, a, &store, Seq(0xC1));
+    send(&fx, &mut put, b"abc");
+    completed(run(&fx, &mut put, &permit_abc(), &publisher));
+    assert_eq!(publisher.seen.borrow()[0].len, 3);
+}
+
+/// DENY (the aws-chunked pair): a decoded length outside the token's range is refused at admission.
+#[test]
+fn deny_aws_chunked_a_decoded_length_past_the_range() {
+    let mut fx = Fx::std();
+    let g = reserve_write(&mut fx, A, 1);
+    deny_capability(fx.admit(&put(A, "token-put-stage-a", GEN, Some(1100), g), fx.at(1)));
+}
+
+// =====================================================================================================================
+// CT-AUZ-62's 0.25 clause at storage: the PUBLISH re-run and the revocation list
+// =====================================================================================================================
+
+/// DENY (M10, M23b, M24 inside `ttl_ms`; F4): a `revoke` between admission and the permit refuses the re-run at step 7:
+/// `Publication`, 4 + `AUZ_CAPABILITY_INVALID`, before `verdict_persisted`, with publish count 0. After it, the commit
+/// reads unpublished, and a late permit or a lost session publishes nothing (MED-B1 (a)).
+#[test]
+fn deny_revoked_between_admit_and_rerun() {
+    let mut fx = Fx::std();
+    let store = MemStore::default();
+    let publisher = Pub::new(Then::Commit);
+    let mut put = open(&mut fx, &store, 3);
+    send(&fx, &mut put, b"abc");
+    fx.s.revoke(&cap(CAP)).unwrap();
+    let r = refused(
+        run(&fx, &mut put, &permit_abc(), &publisher),
+        PutCheck::Publication,
+        RpcStatus::CapabilityInvalid,
+        auz::AUZ_CAPABILITY_INVALID,
+    );
+    assert!(!r.security_event);
+    nothing_published(&put, &publisher);
+    assert!(matches!(
+        run(&fx, &mut put, &permit_abc(), &publisher),
+        PutAnswer::Ignored
+    ));
+    put.session_lost();
+    assert_eq!(publisher.count(), 0);
+    assert!(!publisher.committed(put.commit_id()));
+}
+
+/// PRESERVE (the pair of the DENY above): a `revoke` of another id leaves the re-run passing.
+#[test]
+fn preserve_revoke_of_another_id_still_publishes() {
+    let mut fx = Fx::std();
+    let store = MemStore::default();
+    let publisher = Pub::new(Then::Commit);
+    let mut put = open(&mut fx, &store, 3);
+    send(&fx, &mut put, b"abc");
+    fx.s.revoke(&cap(CAP2)).unwrap();
+    completed(run(&fx, &mut put, &permit_abc(), &publisher));
+    assert_eq!(publisher.count(), 1);
+}
+
+/// DENY (M18, M24 after `ttl_ms`): a revoked token stays revoked past its `ttl_ms`: the re-run at 40 s is refused.
+#[test]
+fn deny_revoked_then_rerun_after_ttl() {
+    let mut fx = Fx::std();
+    let store = MemStore::default();
+    let publisher = Pub::new(Then::Commit);
+    let mut put = open(&mut fx, &store, 3);
+    send(&fx, &mut put, b"abc");
+    fx.s.revoke(&cap(CAP)).unwrap();
+    let late = fx.at(40_000);
+    refused(
+        run_at(&fx, &mut put, &permit_abc(), &publisher, late),
+        PutCheck::Publication,
+        RpcStatus::CapabilityInvalid,
+        auz::AUZ_CAPABILITY_INVALID,
+    );
+    nothing_published(&put, &publisher);
+}
+
+/// DENY (CT-AUZ-62's step-6 policy DENY at storage; E3: no cached view): a policy change between admission and the
+/// permit (the bucket's guard digest moves) refuses the re-run at step 6: `Publication`, 3 + `AUZ_STALE_GENERATION`,
+/// nothing published. The re-run read the guard afresh: the double's read count moved during it. PRESERVE:
+/// `put_abc_publishes_with_the_oracle_permit`, the same stream on the unchanged authority.
+#[test]
+fn deny_policy_change_between_admit_and_rerun() {
+    let mut fx = Fx::std();
+    let store = MemStore::default();
+    let publisher = Pub::new(Then::Commit);
+    let mut put = open(&mut fx, &store, 3);
+    send(&fx, &mut put, b"abc");
+    *authority(&fx).guard_after.lock().unwrap() = Some(Ok([0x22; 16]));
+    let before = authority(&fx).reads.load(Ordering::Relaxed);
+    refused(
+        run(&fx, &mut put, &permit_abc(), &publisher),
+        PutCheck::Publication,
+        RpcStatus::StaleGeneration,
+        auz::AUZ_STALE_GENERATION,
+    );
+    assert!(
+        authority(&fx).reads.load(Ordering::Relaxed) > before,
+        "the re-run read live authority"
+    );
+    nothing_published(&put, &publisher);
+}
+
+/// DENY (E3: `ReadFailed` is always 12): a guard read that fails at the re-run refuses with 12 `AUTHORITY_UNAVAILABLE` +
+/// `AUZ_DEPENDENCY_UNAVAILABLE` (never "not yours", "no version" or "no fence"), nothing published. PRESERVE:
+/// `put_abc_publishes_with_the_oracle_permit`.
+#[test]
+fn deny_a_failed_guard_read_at_the_rerun_is_12() {
+    let mut fx = Fx::std();
+    let store = MemStore::default();
+    let publisher = Pub::new(Then::Commit);
+    let mut put = open(&mut fx, &store, 3);
+    send(&fx, &mut put, b"abc");
+    *authority(&fx).guard_after.lock().unwrap() = Some(Err(ReadFailed));
+    let r = refused(
+        run(&fx, &mut put, &permit_abc(), &publisher),
+        PutCheck::Publication,
+        RpcStatus::AuthorityUnavailable,
+        auz::AUZ_DEPENDENCY_UNAVAILABLE,
+    );
+    assert_eq!(r.status.to_wire(), 12);
+    nothing_published(&put, &publisher);
+}
+
+/// DENY (D9 E3: the permit's view read failed, so the caller passes `None`): the re-run refuses with 12
+/// `AUTHORITY_UNAVAILABLE` + `MD_AUTHORITY_UNAVAILABLE` and nothing is published; the admission's authority never
+/// stands in for it. PRESERVE: `put_abc_publishes_with_the_oracle_permit`, the same stream with a view.
+#[test]
+fn deny_a_permit_without_a_view_is_12() {
+    let mut fx = Fx::std();
+    let store = MemStore::default();
+    let publisher = Pub::new(Then::Commit);
+    let mut put = open(&mut fx, &store, 3);
+    send(&fx, &mut put, b"abc");
+    let a = block_on(put.permit(
+        &fx.s,
+        None,
+        &permit_abc(),
+        audit_ok(),
+        LAST_MODIFIED_NS,
+        &publisher,
+        fx.at(3),
+    ));
+    let r = refused(
+        a,
+        PutCheck::Publication,
+        RpcStatus::AuthorityUnavailable,
+        md::MD_AUTHORITY_UNAVAILABLE,
+    );
+    assert_eq!(r.status.to_wire(), 12);
+    nothing_published(&put, &publisher);
+}
+
+/// DENY (D9 E3: no cached view): the re-run reads the view passed with the permit, not the admission's: a view whose
+/// guard digest moved refuses at step 6 (3 + `AUZ_STALE_GENERATION`) although the admitting authority is unchanged,
+/// and only the permit's view was read. PRESERVE: `put_abc_publishes_with_the_oracle_permit`.
+#[test]
+fn deny_the_rerun_reads_the_permits_own_view() {
+    let mut fx = Fx::std();
+    let store = MemStore::default();
+    let publisher = Pub::new(Then::Commit);
+    let mut put = open(&mut fx, &store, 3);
+    send(&fx, &mut put, b"abc");
+    let admitting = authority(&fx).reads.load(Ordering::Relaxed);
+    let fresh = live();
+    *fresh.guard_after.lock().unwrap() = Some(Ok([0x22; 16]));
+    let a = block_on(put.permit(
+        &fx.s,
+        Some(&fresh),
+        &permit_abc(),
+        audit_ok(),
+        LAST_MODIFIED_NS,
+        &publisher,
+        fx.at(3),
+    ));
+    refused(
+        a,
+        PutCheck::Publication,
+        RpcStatus::StaleGeneration,
+        auz::AUZ_STALE_GENERATION,
+    );
+    assert!(
+        fresh.reads.load(Ordering::Relaxed) > 0,
+        "the permit's view was read"
+    );
+    assert_eq!(
+        authority(&fx).reads.load(Ordering::Relaxed),
+        admitting,
+        "the admission's authority was not read again"
+    );
+    nothing_published(&put, &publisher);
+}
+
+/// The bed's CP-019 view at the re-run (D9 E3; `bed-config-source` only).
+#[cfg(feature = "bed-config-source")]
+mod bed_rerun {
+    use super::*;
+
+    use nv_stx_metadata::records::policy_state::BucketState;
+
+    use crate::exec::bed_authority::ExecReads;
+    use crate::exec::tests::bed_view;
+
+    fn permit_over(
+        fx: &Fx,
+        put: &mut Put<'_>,
+        reads: &ExecReads<
+            nv_stx_cp_019_tikv_metadata::test_doubles::MemPolicyStore,
+            &nv_stx_cp_019_tikv_metadata::test_doubles::LbAdapterFixture,
+        >,
+        publisher: &Pub,
+    ) -> PutAnswer {
+        bed_view::block(put.permit_over_reads(
+            &fx.s,
+            reads,
+            lb_service().admission,
+            &permit_abc(),
+            audit_ok(),
+            LAST_MODIFIED_NS,
+            publisher,
+            fx.at(3),
+        ))
+    }
+
+    /// DENY (E3: `guard_digest` fails closed): the re-run over a fresh view of the PUT's own scope refuses with 12 +
+    /// `AUZ_DEPENDENCY_UNAVAILABLE` and publishes nothing; the permit read exactly one new snapshot. PRESERVE: the
+    /// same stream over the map double publishes (`put_abc_publishes_with_the_oracle_permit`).
+    #[test]
+    fn deny_the_bed_rerun_reads_a_fresh_view_and_refuses_12() {
+        let stand_ins = bed_view::fixture();
+        let reads = ExecReads::new(bed_view::store(BucketState::Active), &stand_ins);
+        let mut fx = Fx::std();
+        let store = MemStore::default();
+        let publisher = Pub::new(Then::Commit);
+        let mut put = open(&mut fx, &store, 3);
+        send(&fx, &mut put, b"abc");
+        assert_eq!(reads.store().snapshots(), 0);
+        let r = refused(
+            permit_over(&fx, &mut put, &reads, &publisher),
+            PutCheck::Publication,
+            RpcStatus::AuthorityUnavailable,
+            auz::AUZ_DEPENDENCY_UNAVAILABLE,
+        );
+        assert_eq!(r.status.to_wire(), 12);
+        assert_eq!(
+            reads.store().snapshots(),
+            1,
+            "one fresh snapshot per permit"
+        );
+        nothing_published(&put, &publisher);
+    }
+
+    /// DENY (E3: `ReadFailed` maps to 12): a store that is down fails the permit's view read; the re-run refuses with
+    /// 12 + `MD_AUTHORITY_UNAVAILABLE`, never "not yours", and publishes nothing.
+    #[test]
+    fn deny_a_failed_bed_view_read_at_the_permit_is_12() {
+        let stand_ins = bed_view::fixture();
+        let mut m = bed_view::store(BucketState::Active);
+        m.set_down(true);
+        let reads = ExecReads::new(m, &stand_ins);
+        let mut fx = Fx::std();
+        let store = MemStore::default();
+        let publisher = Pub::new(Then::Commit);
+        let mut put = open(&mut fx, &store, 3);
+        send(&fx, &mut put, b"abc");
+        let r = refused(
+            permit_over(&fx, &mut put, &reads, &publisher),
+            PutCheck::Publication,
+            RpcStatus::AuthorityUnavailable,
+            md::MD_AUTHORITY_UNAVAILABLE,
+        );
+        assert_eq!(r.status.to_wire(), 12);
+        nothing_published(&put, &publisher);
+    }
+}
+
+/// DENY (SEAM-08 INV-RPC-01 at the re-run): a permit presented on a session whose authenticated peer does not
+/// authorize the PUT's namespace gets the concealed answer, 5 + `DM_OWNERSHIP`, and nothing is published (the session
+/// key and permit key are the fixture's, so only the peer check refuses). PRESERVE: the admitting session's re-run,
+/// `put_abc_publishes_with_the_oracle_permit`.
+#[test]
+fn deny_rerun_on_a_session_whose_peer_does_not_authorize_the_scope() {
+    let mut fx = Fx::std();
+    let other = Fx::from(Spec {
+        peer: vec![B],
+        ..spec()
+    });
+    let store = MemStore::default();
+    let publisher = Pub::new(Then::Commit);
+    let mut put = open(&mut fx, &store, 3);
+    send(&fx, &mut put, b"abc");
+    refused(
+        run(&other, &mut put, &permit_abc(), &publisher),
+        PutCheck::Publication,
+        RpcStatus::NamespaceMismatch,
+        dm::DM_OWNERSHIP,
+    );
+    nothing_published(&put, &publisher);
+}
+
+/// PRESERVE (i) (M16's red test): a body that streams longer than `ttl_ms` publishes while the token's first-sight entry
+/// is still held: the re-run never runs step 4.
+#[test]
+fn preserve_rerun_after_ttl_with_the_entry_held() {
+    let mut fx = Fx::std();
+    let store = MemStore::default();
+    let publisher = Pub::new(Then::Commit);
+    let mut put = open(&mut fx, &store, 3);
+    send(&fx, &mut put, b"abc");
+    assert_eq!(fx.s.seen.len(), 1, "the entry is held");
+    let late = fx.at(40_000);
+    completed(run_at(&fx, &mut put, &permit_abc(), &publisher, late));
+    assert_eq!(fx.s.seen.len(), 1);
+}
+
+/// PRESERVE (ii) (M22's red test): the entry has been reclaimed and the one-entry table refilled with a live entry (a
+/// GET of capability 64 admitted after the PUT token's `ttl_ms`), and the PUT still publishes: the re-run takes no
+/// `SeenTable`.
+#[test]
+fn preserve_rerun_after_ttl_with_the_entry_reclaimed() {
+    let mut fx = Fx::from(Spec {
+        limits: ExecLimits {
+            seen_entries: 1,
+            ..ExecLimits::default()
+        },
+        ..spec()
+    });
+    let store = MemStore::default();
+    let publisher = Pub::new(Then::Commit);
+    let mut put = open(&mut fx, &store, 3);
+    send(&fx, &mut put, b"abc");
+    let after = fx.at(31_001);
+    let g = fx.reserve(A, 2, after);
+    let mut env = get(A, "token-get-a-cap2", g);
+    set_attempt(&mut env, 2);
+    dmut(&mut env).capability_id = raw(CAP2).to_vec();
+    admitted(fx.admit(&env, after));
+    // the table holds one entry and it is capability 64's: the PUT token's was reclaimed to admit it
+    assert_eq!(fx.s.seen.len(), 1);
+    completed(run_at(
+        &fx,
+        &mut put,
+        &permit_abc(),
+        &publisher,
+        fx.at(31_002),
+    ));
+    assert_eq!(publisher.count(), 1);
+}
+
+/// PRESERVE (GOAWAY reason DRAIN): after a drain GOAWAY, a re-run inside the drain budget, on the still-live session
+/// (a drain stops new admissions, never the session key), publishes. The "after the session closes" half is
+/// `deny_rerun_after_teardown`: closing drops the session key, so the re-run fails step 2.
+#[test]
+fn preserve_goaway_drain_rerun_publishes_while_the_session_lives() {
+    let mut fx = Fx::std();
+    let store = MemStore::default();
+    let publisher = Pub::new(Then::Commit);
+    let mut put = open(&mut fx, &store, 3);
+    send(&fx, &mut put, b"abc");
+    assert!(!fx.s.torn_down());
+    completed(run(&fx, &mut put, &permit_abc(), &publisher));
+}
+
+/// Fills the session's revocation list with `n` distinct ids that are neither capability 63 nor 64.
+fn fill(s: &mut ExecSession, n: usize) -> Vec<ScopedCapabilityId> {
+    let ids: Vec<ScopedCapabilityId> = (0..n)
+        .map(|i| {
+            let mut b = [0xF0; 16];
+            b[14] = (i >> 8) as u8;
+            b[15] = i as u8;
+            ScopedCapabilityId::from_bytes(b).unwrap()
+        })
+        .collect();
+    for id in &ids {
+        s.revoke(id).unwrap();
+    }
+    ids
+}
+
+/// DENY (M23's target) and PRESERVE (an insert at exactly the bound): the list takes `REVOCATION_LIST_MAX` ids; the next
+/// new id tears the session down, and no entry is evicted.
+#[test]
+fn revoke_overflow_tears_down_and_evicts_nothing() {
+    let mut fx = Fx::std();
+    let ids = fill(&mut fx.s, REVOCATION_LIST_MAX);
+    assert!(!fx.s.torn_down(), "an insert at exactly the bound succeeds");
+    assert_eq!(fx.s.revoked_len(), REVOCATION_LIST_MAX);
+    assert!(fx.s.revoke(&cap(CAP2)).is_err());
+    assert!(fx.s.torn_down());
+    assert_eq!(fx.s.revoked_len(), REVOCATION_LIST_MAX);
+    assert!(
+        fx.s.revoked.contains(ids[0].as_bytes()),
+        "the oldest entry is kept"
+    );
+    assert!(!fx.s.revoked.contains(&raw(CAP2)));
+    // a torn-down session answers every later revoke the same way
+    assert!(fx.s.revoke(&ids[1]).is_err());
+}
+
+/// DENY (LOW-B1's pair): on a full list a new id tears down; PRESERVE: re-inserting a listed id is `Ok` and uses no
+/// room.
+#[test]
+fn revoke_reinsert_on_a_full_list_is_ok() {
+    let mut fx = Fx::std();
+    let ids = fill(&mut fx.s, REVOCATION_LIST_MAX);
+    fx.s.revoke(&ids[0]).unwrap();
+    fx.s.revoke(&ids[REVOCATION_LIST_MAX - 1]).unwrap();
+    assert!(!fx.s.torn_down());
+    assert_eq!(fx.s.revoked_len(), REVOCATION_LIST_MAX);
+    assert!(fx.s.revoke(&cap(CAP)).is_err());
+    assert!(fx.s.torn_down());
+}
+
+/// DENY (condition 1): a revoked id fails step 7 on its next presentation; PRESERVE (LOW-B5): a queued request under
+/// another `capability_id` is admitted after the revoke.
+#[test]
+fn revoke_denies_the_next_presentation_and_admits_another_id() {
+    let mut fx = Fx::std();
+    fx.s.revoke(&cap(CAP)).unwrap();
+    let g = fx.reserve(A, 1, fx.t0);
+    deny_capability(fx.admit(&get(A, "token-get-a", g), fx.at(1)));
+    let g = fx.reserve(A, 2, fx.t0);
+    let mut env = get(A, "token-get-a-cap2", g);
+    set_attempt(&mut env, 2);
+    dmut(&mut env).capability_id = raw(CAP2).to_vec();
+    admitted(fx.admit(&env, fx.at(1)));
+}
+
+/// DENY (M26's target, MED-B3; GOAWAY's "after the session closes" half): after a teardown the in-flight re-run is
+/// refused at step 2 (no `HolderContext` can be built without the session key): `Publication`, 4, nothing published.
+#[test]
+fn deny_rerun_after_teardown() {
+    let mut fx = Fx::std();
+    let store = MemStore::default();
+    let publisher = Pub::new(Then::Commit);
+    let mut put = open(&mut fx, &store, 3);
+    send(&fx, &mut put, b"abc");
+    fill(&mut fx.s, REVOCATION_LIST_MAX);
+    assert!(fx.s.revoke(&cap(CAP2)).is_err());
+    refused(
+        run(&fx, &mut put, &permit_abc(), &publisher),
+        PutCheck::Publication,
+        RpcStatus::CapabilityInvalid,
+        auz::AUZ_CAPABILITY_INVALID,
+    );
+    nothing_published(&put, &publisher);
+}
+
+/// DENY (M26's paired check, which stays green): after a teardown every new admission fails step 2, a token never
+/// revoked included.
+#[test]
+fn deny_admit_after_teardown() {
+    let mut fx = Fx::std();
+    fill(&mut fx.s, REVOCATION_LIST_MAX);
+    assert!(fx.s.revoke(&cap(CAP2)).is_err());
+    let g = fx.reserve(A, 1, fx.t0);
+    deny_capability(fx.admit(&get(A, "token-get-a", g), fx.at(1)));
+}
+
+/// DENY: a duplicate `Dispatch` attaches and draws nothing, so no second stream (and no second pass) exists; PRESERVE:
+/// the first stream publishes, once.
+#[test]
+fn a_duplicate_attaches_and_the_first_stream_publishes_once() {
+    let mut fx = Fx::std();
+    let store = MemStore::default();
+    let publisher = Pub::new(Then::Commit);
+    let g = reserve_write(&mut fx, A, 1);
+    let env = put(A, "token-put-stage-a", GEN, Some(3), g);
+    let a = admitted(fx.admit(&env, fx.at(1)));
+    assert!(matches!(
+        fx.admit(&env, fx.at(2)),
+        Ok(Admission::Duplicate(_))
+    ));
+    assert_eq!(fx.executions.last(), 1);
+    let mut put = accept(&fx, a, &store, Seq(0xC1));
+    send(&fx, &mut put, b"abc");
+    completed(run(&fx, &mut put, &permit_abc(), &publisher));
+    assert_eq!(publisher.count(), 1);
+}
+
+/// DENY: an entropy failure refuses the accept with nothing written (`Engine`); PRESERVE: `Seq` accepts (above).
+#[test]
+fn deny_an_entropy_failure_writes_nothing() {
+    let mut fx = Fx::std();
+    let store = MemStore::default();
+    let g = reserve_write(&mut fx, A, 1);
+    let a = admitted(fx.admit(&put(A, "token-put-stage-a", GEN, Some(3), g), fx.at(1)));
+    let r = PutExec::accept(
+        &fx.s,
+        a,
+        &store,
+        store_scope(),
+        lb_peer(),
+        Timeouts::default(),
+        &EngineLimits::DEFAULT,
+        Dry,
+        fx.at(1),
+    )
+    .unwrap_err();
+    assert_eq!(r.check, PutCheck::Engine);
+    assert!(store.written.lock().unwrap().is_empty());
+}
+
+// =====================================================================================================================
+// Redaction and the interim code
+// =====================================================================================================================
+
+/// `PutExec`'s and the session's `Debug` show neither the permit key's bytes nor the permit's tag (M12's target).
+#[test]
+fn put_debug_shows_no_key_or_tag() {
+    let mut fx = Fx::std();
+    let store = MemStore::default();
+    let publisher = Pub::new(Then::Commit);
+    let mut put = open(&mut fx, &store, 3);
+    send(&fx, &mut put, b"abc");
+    let tag = pv("permit-abc-tag");
+    let tag_dec = format!("{}, {}, {}", tag[0], tag[1], tag[2]);
+    let tag_hex = format!("{:02x}, {:02x}", tag[0], tag[1]);
+    for text in [format!("{put:?}"), format!("{:?}", fx.s)] {
+        for needle in ["6b, 6b", "107, 107", tag_dec.as_str(), tag_hex.as_str()] {
+            assert!(!text.contains(needle), "{needle} in {text}");
+        }
+    }
+    let a = run(&fx, &mut put, &permit_abc(), &publisher);
+    assert!(!format!("{a:?}").contains(&tag_dec));
+}
+
+/// The value of `key = "…"` in a TOML entry.
+fn field<'a>(entry: &'a str, key: &str) -> Option<&'a str> {
+    entry.lines().find_map(|l| {
+        let (k, v) = l.split_once('=')?;
+        (k.trim() == key).then(|| v.trim().trim_matches('"'))
+    })
+}
+
+/// The Q7 interim (§21.4): every status 15 carries `DM_MALFORMED_ENCODING`, whose kind and retry are
+/// `TR_PERMIT_MISMATCH`'s (SEAM-20 §3.6). Pinned against `dm.v1.toml` and the SEAM-20 row, the oracle of the owed swap.
+#[test]
+fn put_permit_interim_code_kind_and_retry() {
+    assert_eq!(PERMIT_MISMATCH_INTERIM, dm::DM_MALFORMED_ENCODING);
+    let registry = include_str!("../../../../schemas/errors/dm.v1.toml");
+    let entry = registry
+        .split("[[code]]")
+        .find(|e| field(e, "name") == Some("DM_MALFORMED_ENCODING"))
+        .expect("DM_MALFORMED_ENCODING in dm.v1.toml");
+    assert_eq!(field(entry, "kind"), Some("payload_invalid"));
+    assert_eq!(field(entry, "retry"), Some("no"));
+    let seam20 = include_str!("../../../../PLANS/architecture/seams/SEAM-20-errors-retries.md");
+    assert!(
+        seam20
+            .lines()
+            .any(|l| l == "| `TR_PERMIT_MISMATCH` | `payload_invalid` | `no` |"),
+        "SEAM-20 §3.6 TR_PERMIT_MISMATCH row"
+    );
+    let e = NvStxError::builder(PERMIT_MISMATCH_INTERIM).build();
+    assert_eq!(e.kind(), ErrorKind::PayloadInvalid);
+}
