@@ -1005,9 +1005,11 @@ from the lb's own reading of the principal, and never as a default.
   builds no `RequestContext` and mints nothing. The request stays refused with `503 DEP_NOT_READY`, so this fails
   closed. The 503 is answered only after the signature verifies, never on the `LookupCredential` answer alone. A
   known key's 503 before the signature would tell it from an unknown key's `InvalidAccessKeyId` (INV-AUZ-41). A bad
-  signature on such a key gets the same answer as on any key. Once nv-stx-lb reports readiness (SEAM-12
-  `lb.readiness`), it reports not ready for as long as this interim holds. The per-role meaning of readiness is
-  SEAM-11's (OD-TOP-25), and §13 asks for this case there. Kernel acceptance of a decision may
+  signature on such a key gets the same answer as on any key. Once nv-stx-lb reports readiness (SEAM-12 §3.11.1
+  `lb.readiness`), it reports not ready for as long as this interim holds. The per-role readiness model is
+  SEAM-19 §3.11's and the lb's endpoint is SEAM-12 §3.11.1's, and §13 asks their owners for this case. SEAM-11
+  declares no readiness type (OD-TOP-25 is only the types' crate home) and its §3.9 already takes a not-ready
+  role out of selection, so it stays a reader. Kernel acceptance of a decision may
   still run on the sealed S3 input, but no capability is issued without the authority the context carries.
 - A `home` of another tenant than the endpoint's is refused with `AUZ_NAMESPACE_MISMATCH` → `AccessDenied`, no
   detail, like check 2 and, like check 2, only after the signature verifies (the placement rule above: the answer
@@ -3080,8 +3082,10 @@ router skill `nv-stx-seams` and `.claude/skills/nv-stx-seam-authn-authz/SKILL.md
      credential binding check 4 reads, at the answer's read timestamp (§3.8 "The principal's kind and home"). Also,
      SEAM-03 §3.16 item (d)'s "like the stale-endpoint rule of item (c)" points at a rule item (c) does not state;
      this seam states the lb's `AUZ_SERVICE_NOT_ASSIGNED` re-read itself (§6).
-   - SEAM-11 (per-role readiness, OD-TOP-25) and SEAM-12 (`lb.readiness`): while the principal kind-and-home
-     interim holds (§3.8), nv-stx-lb is not ready for S3 work. Record it as an lb not-ready condition.
+   - SEAM-19 §3.11 (the per-role readiness model) and SEAM-12 §3.11.1 (`lb.readiness`): while the principal
+     kind-and-home interim holds (§3.8), nv-stx-lb is not ready for S3 work. Record it as an lb not-ready condition.
+     SEAM-11 (nv-stx5, nv-stx3) stays a reader: it declares no readiness type, OD-TOP-25 is only the crate home of
+     those types, and its §3.9 already takes a not-ready role out of selection (nv-stx5, #710 review).
 6. When a change touches an architecture decision (for example the authentication/authorization split or the
    role hierarchy), raise it for the architecture plan; seam agents do not edit `PLANS/architecture/*.md` without
    that explicit instruction.
