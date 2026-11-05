@@ -1306,7 +1306,7 @@ mod tests {
     fn def() -> RunDefinition {
         serde_json::from_value(serde_json::json!({
             "schema": RUN_DEFINITION, "run_id": "r1", "workload": ["/bin/true"], "out_dir": "/tmp/x",
-            "max_duration_s": 60, "mem_floor_kib": 1024, "root_free_floor_pct": 10.0, "thermal_margin_c": 5.0,
+            "max_duration_s": 60, "mem_floor_kib": 1024, "root_free_floor_pct": 10.0, "thermal_margin_c": 2.0,
             "thermal_rules": default_thermal_rules()
         }))
         .unwrap()
@@ -1899,7 +1899,7 @@ mod tests {
     /// finite is refused, a host definition does not need it.
     #[test]
     fn ct_dep_86_thermal_margin_is_required_on_a_card() {
-        assert!(validate_definition(&def()).is_ok(), "PRESERVE: margin 5");
+        assert!(validate_definition(&def()).is_ok(), "PRESERVE: margin 2");
         let mut d = def();
         d.thermal_margin_c = None;
         assert!(validate_definition(&d).is_err(), "DENY: missing margin");
@@ -1938,12 +1938,12 @@ mod tests {
         // sensors (the 0 K NVMe-oF controller and the acpitz view have no threshold); the re-entry time defaults to 600 s.
         let d: RunDefinition = serde_json::from_value(serde_json::json!({
             "schema": RUN_DEFINITION, "run_id": "r1", "workload": ["/bin/true"], "out_dir": "/tmp/x",
-            "max_duration_s": 60, "mem_floor_kib": 1024, "root_free_floor_pct": 10.0, "thermal_margin_c": 5.0
+            "max_duration_s": 60, "mem_floor_kib": 1024, "root_free_floor_pct": 10.0, "thermal_margin_c": 2.0
         }))
         .unwrap();
         assert!(d.thermal_rules.is_empty());
         assert_eq!(d.thermal_reentry_s, 600);
-        let e = resolve_thermal(&fsp01_readings(), &d.thermal_rules, 5.0).unwrap_err();
+        let e = resolve_thermal(&fsp01_readings(), &d.thermal_rules, 2.0).unwrap_err();
         assert!(
             e.contains(&"thermal-threshold-missing:nvme:nvme1:Composite".to_owned()),
             "DENY: {e:?}"
@@ -1956,18 +1956,19 @@ mod tests {
         );
     }
 
-    /// D40 on the card's own thresholds: within 5 °C of crit terminates, one degree more does not; the margin moves
-    /// the cut; the excluded and covered sensors never trip or refuse.
+    /// D40 on the card's own thresholds with the operator's 2 °C margin (q5): crit − 2 terminates, crit − 3 does not;
+    /// a different margin moves the cut; the excluded and covered sensors never trip or refuse.
     #[test]
     fn ct_dep_86_critical_rule_on_the_fsp01_thresholds() {
         let rules = default_thermal_rules();
         let plan =
-            resolve_thermal(&fsp01_readings(), &rules, 5.0).expect("PRESERVE: the card resolves");
+            resolve_thermal(&fsp01_readings(), &rules, 2.0).expect("PRESERVE: the card resolves");
         let get = |k: &str| plan.iter().find(|p| p.key == k).unwrap().clone();
-        assert_eq!(get("mlx5:0000:03:00.0:asic").cut_mc, Some(86_000));
-        assert_eq!(get("mlx5:0000:03:00.1:Module1").cut_mc, Some(65_000));
-        assert_eq!(get("nvme:nvme0:Composite").cut_mc, Some(80_850));
-        assert_eq!(get("thermal_zone15").cut_mc, Some(100_000));
+        assert_eq!(get("mlx5:0000:03:00.0:asic").cut_mc, Some(89_000));
+        assert_eq!(get("mlx5:0000:03:00.1:Module1").cut_mc, Some(68_000));
+        assert_eq!(get("nvme:nvme0:Composite").cut_mc, Some(83_850));
+        assert_eq!(get("thermal_zone3").cut_mc, Some(113_000));
+        assert_eq!(get("thermal_zone15").cut_mc, Some(103_000));
         assert_eq!(get("nvme:nvme1:Composite").action, ThermalAction::Exclude);
         let s1 = get("nvme:nvme0:Sensor 1");
         assert_eq!(s1.action, ThermalAction::CoveredBy);
@@ -1976,30 +1977,43 @@ mod tests {
             get("acpitz:thermal_zone0:temp1").action,
             ThermalAction::CoveredBy
         );
-        // Warning points: the NVMe max is below its cut and used; the mlx5 sensors expose none, so the cut is.
+        // Warning points: the NVMe max 81 850 is plausible and below its cut 83 850, so it is used; the mlx5 sensors
+        // expose none, so the cut is.
         assert_eq!(
-            get("nvme:nvme0:Composite").warn_mc,
-            Some(80_850),
-            "max 81 850 is above the cut 80 850"
+            (
+                get("nvme:nvme0:Composite").warn_mc,
+                get("nvme:nvme0:Composite").warn_source.as_deref()
+            ),
+            (Some(81_850), Some("max"))
         );
         assert_eq!(
             get("mlx5:0000:03:00.0:asic").warn_source.as_deref(),
             Some("cut")
         );
+        // With 5 °C the NVMe max (81 850) is above the cut (80 850), so the cut is the warning point.
+        let plan5 = resolve_thermal(&fsp01_readings(), &rules, 5.0).unwrap();
+        let c5 = plan5
+            .iter()
+            .find(|p| p.key == "nvme:nvme0:Composite")
+            .unwrap();
+        assert_eq!(
+            (c5.warn_mc, c5.warn_source.as_deref()),
+            (Some(80_850), Some("cut"))
+        );
         // The idle card is clear.
         assert_eq!(thermal_trip(&plan, &fsp01_readings(), 1.0), None);
-        // Hottest: the ASICs at 70 °C (the first in sensor order); headroom: Module0 65 000 − 53 000 = 12 000 is the
-        // smallest (ASIC 16 000, Module1 16 000, Composite 21 000, zone 15 35 000, zones 0-14 45 000).
+        // Hottest: the ASICs at 70 °C (the first in sensor order); headroom: Module0 68 000 − 53 000 = 15 000 is the
+        // smallest (ASIC 19 000, Module1 19 000, Composite 24 000, zone 15 38 000, zones 0-14 48 000).
         let (hot, head) = thermal_headroom(&plan, &fsp01_readings());
         assert_eq!(hot, Some(("mlx5:0000:03:00.0:asic".to_owned(), 70_000)));
-        assert_eq!(head, Some(12_000));
+        assert_eq!(head, Some(15_000));
         for (key, at, below) in [
-            ("mlx5:0000:03:00.0:asic", 86_000, 85_000),
-            ("mlx5:0000:03:00.1:asic", 86_000, 85_000),
-            ("mlx5:0000:03:00.0:Module0", 65_000, 64_000),
-            ("nvme:nvme0:Composite", 80_850, 79_850),
-            ("thermal_zone3", 110_000, 109_000),
-            ("thermal_zone15", 100_000, 99_000),
+            ("mlx5:0000:03:00.0:asic", 89_000, 88_000),
+            ("mlx5:0000:03:00.1:asic", 89_000, 88_000),
+            ("mlx5:0000:03:00.0:Module0", 68_000, 67_000),
+            ("nvme:nvme0:Composite", 83_850, 82_850),
+            ("thermal_zone3", 113_000, 112_000),
+            ("thermal_zone15", 103_000, 102_000),
         ] {
             let mut r = fsp01_readings();
             set(&mut r, key, at);
@@ -2016,13 +2030,19 @@ mod tests {
                 "PRESERVE: {key} at {below}"
             );
         }
-        // A different margin moves the cut: 3 °C → the ASIC terminates at 88, not at 87.
+        // A different margin moves the cut: 3 °C → the ASIC terminates at 88, not at 87; 5 °C → at 86, not at 85
+        // (the reading 88 that margin 2 lets run).
         let plan3 = resolve_thermal(&fsp01_readings(), &rules, 3.0).unwrap();
         let mut r = fsp01_readings();
         set(&mut r, "mlx5:0000:03:00.0:asic", 87_000);
         assert_eq!(thermal_trip(&plan3, &r, 1.0), None);
         set(&mut r, "mlx5:0000:03:00.0:asic", 88_000);
         assert!(thermal_trip(&plan3, &r, 1.0).is_some());
+        assert_eq!(thermal_trip(&plan, &r, 1.0), None, "margin 2 at 88");
+        set(&mut r, "mlx5:0000:03:00.0:asic", 85_000);
+        assert_eq!(thermal_trip(&plan5, &r, 1.0), None);
+        set(&mut r, "mlx5:0000:03:00.0:asic", 86_000);
+        assert!(thermal_trip(&plan5, &r, 1.0).is_some());
         // A crit_alarm terminates whatever the reading.
         let mut r = fsp01_readings();
         r[0].crit_alarm = Some(true);
@@ -2048,8 +2068,10 @@ mod tests {
         // Re-entry: every watched sensor below its warning point.
         assert!(thermal_below_warning(&plan, &fsp01_readings()));
         let mut r = fsp01_readings();
-        set(&mut r, "nvme:nvme0:Composite", 80_900);
-        assert!(!thermal_below_warning(&plan, &r));
+        set(&mut r, "nvme:nvme0:Composite", 81_850);
+        assert!(!thermal_below_warning(&plan, &r), "at the NVMe max");
+        set(&mut r, "nvme:nvme0:Composite", 81_800);
+        assert!(thermal_below_warning(&plan, &r), "just below it");
         let mut r = fsp01_readings();
         r.retain(|x| x.key != "thermal_zone2");
         assert!(
@@ -2119,19 +2141,19 @@ mod tests {
     /// The new result and sample fields round-trip, and an old result without them still parses.
     #[test]
     fn thermal_record_round_trips() {
-        let plan = resolve_thermal(&fsp01_readings(), &default_thermal_rules(), 5.0).unwrap();
+        let plan = resolve_thermal(&fsp01_readings(), &default_thermal_rules(), 2.0).unwrap();
         let rec = ThermalRecord {
-            margin_c: 5.0,
+            margin_c: 2.0,
             sensors: plan,
-            max_mc: Some(86_000),
+            max_mc: Some(89_000),
             hottest: Some("mlx5:0000:03:00.0:asic".into()),
             min_headroom_mc: Some(0),
             trip: Some(ThermalTrip {
                 trigger: "thermal-critical-margin".into(),
                 sensor: "mlx5:0000:03:00.0:asic".into(),
-                reading_mc: Some(86_000),
+                reading_mc: Some(89_000),
                 crit_mc: 91_000,
-                cut_mc: 86_000,
+                cut_mc: 89_000,
                 t_s: 3.0,
             }),
         };

@@ -2185,7 +2185,7 @@ mod tests {
             "guard": {"schema": crate::guard::RUN_DEFINITION, "run_id": "m0-ws-version-1",
                       "workload": ["./nv-stx-agent", "--version"], "out_dir": "unused", "max_duration_s": 60,
                       "mem_floor_kib": 1048576, "root_free_floor_pct": 10.0, "on_throttle": "label",
-                      "heartbeat_timeout_s": 2, "grace_s": 0, "thermal_margin_c": 5.0},
+                      "heartbeat_timeout_s": 2, "grace_s": 0, "thermal_margin_c": 2.0},
             "assertions": [{"kind": "exit-code", "id": "a-exit", "equals": 0},
                            {"kind": "stdout-contains", "id": "a-version", "text": "nv-stx-agent"}],
             "heartbeat_every_s": 0.05

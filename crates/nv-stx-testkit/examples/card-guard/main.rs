@@ -1561,7 +1561,7 @@ mod tests {
                 "schema": guard::RUN_DEFINITION, "run_id": "fx", "workload": workload,
                 "out_dir": self.dir.join("out"), "max_duration_s": max, "heartbeat_timeout_s": 5, "grace_s": 1,
                 "mem_floor_kib": 1024, "root_free_floor_pct": 0.0, "fixture_root": self.dir,
-                "platform_units": ["ssh"], "thermal_margin_c": 5.0,
+                "platform_units": ["ssh"], "thermal_margin_c": 2.0,
                 "thermal_rules": guard::default_thermal_rules(), "thermal_reentry_s": 2
             }))
             .unwrap()
@@ -1745,8 +1745,8 @@ mod tests {
 
     #[test]
     fn f09_b_nvme_counter_pulls_back_and_temperature_alone_never_does() {
-        // Above the D3 interim and the old BMC limits' lower half, one degree below the D40 cut (ASIC crit 91 − 5).
-        let fx = Fx::new("b", 85_000);
+        // Above the D3 interim and every old BMC limit's lower half, one degree below the D40 cut (ASIC crit 91 − 2).
+        let fx = Fx::new("b", 88_000);
         let mut env = fx.env();
         let hot = SMART.replace("20922", "20923");
         env.nvme_loop = fx.script("smart-t2", &format!("echo '{SMART}'; echo --; sleep 1; while :; do echo '{hot}' || exit 3; echo -- || exit 4; sleep 0.3; done"));
@@ -1763,20 +1763,20 @@ mod tests {
         assert_eq!(
             r.end,
             EndReason::Completed { exit_code: Some(0) },
-            "PRESERVE, 85 °C below the D40 cut with no throttle signal (D25): {r:?}"
+            "PRESERVE, 88 °C below the D40 cut with no throttle signal (D25): {r:?}"
         );
         assert!(
             r.last_samples
                 .iter()
-                .any(|s| s.temps_mc.values().any(|t| *t == 85_000)),
+                .any(|s| s.temps_mc.values().any(|t| *t == 88_000)),
             "temperatures are recorded"
         );
         // The D40 twin: one degree more is at the cut and terminates.
-        let fx = Fx::new("b-cut", 86_000);
+        let fx = Fx::new("b-cut", 89_000);
         let r = run(&fx.def(&["sleep", "3"], 30), &fx.env(), hb());
         assert!(
             matches!(&r.end, EndReason::StartFailed { reason } if reason == "thermal-at-start:mlx5:0000:03:00.0:asic"),
-            "DENY, 86 °C at the cut (D40): {r:?}"
+            "DENY, 89 °C at the cut (D40): {r:?}"
         );
     }
 
@@ -2560,13 +2560,14 @@ mod tests {
 
     const ASIC0: &str = "sys/class/hwmon/hwmon2/temp1_input";
 
-    /// CT-DEP-86 (SEAM-19 INV-DEP-68; operator decision, 5 November 2026 (D40)): the ASIC reaching crit − 5 = 86 °C
-    /// mid-run kills the workload's group at once (a TERM-ignoring workload with a 20 s grace dies in well under that),
-    /// records the reading and leaves the re-entry marker; 85 °C completes with the series and headroom recorded.
+    /// CT-DEP-86 (SEAM-19 INV-DEP-68; operator decision, 5 November 2026 (D40), margin 2 °C, q5): the ASIC reaching
+    /// crit − 2 = 89 °C mid-run kills the workload's group at once (a TERM-ignoring workload with a 20 s grace dies in
+    /// well under that), records the reading and leaves the re-entry marker; 88 °C (crit − 3) completes with the series
+    /// and headroom recorded.
     #[test]
     fn ct_dep_86_the_cut_terminates_at_once_and_one_degree_below_completes() {
         let fx = Fx::new("d40-cut", 70_000);
-        let w = heat(&fx, ASIC0, "86000", "trap '' TERM; sleep 30; sleep 30");
+        let w = heat(&fx, ASIC0, "89000", "trap '' TERM; sleep 30; sleep 30");
         let mut d = fx.def(&w.iter().map(String::as_str).collect::<Vec<_>>(), 60);
         d.grace_s = 20;
         let t = Instant::now();
@@ -2598,14 +2599,14 @@ mod tests {
             (
                 "thermal-critical-margin",
                 "mlx5:0000:03:00.0:asic",
-                Some(86_000),
+                Some(89_000),
                 91_000,
-                86_000
+                89_000
             )
         );
-        assert_eq!(th.max_mc, Some(86_000));
+        assert_eq!(th.max_mc, Some(89_000));
         assert_eq!(th.min_headroom_mc, Some(0));
-        assert_eq!(th.margin_c, 5.0);
+        assert_eq!(th.margin_c, 2.0);
         assert!(marker(&fx).exists(), "the re-entry marker");
         let series = fs::read_to_string(fx.dir.join("out/samples.jsonl")).unwrap();
         assert!(
@@ -2613,13 +2614,13 @@ mod tests {
                 .lines()
                 .last()
                 .unwrap()
-                .contains("\"thermal_max_mc\":86000"),
+                .contains("\"thermal_max_mc\":89000"),
             "{series}"
         );
 
-        // PRESERVE: 85 °C, one degree below the cut, completes; nothing is marked.
+        // PRESERVE: 88 °C, one degree below the cut, completes; nothing is marked.
         let fx = Fx::new("d40-below", 70_000);
-        let w = heat(&fx, ASIC0, "85000", "sleep 3");
+        let w = heat(&fx, ASIC0, "88000", "sleep 3");
         let r = run(
             &fx.def(&w.iter().map(String::as_str).collect::<Vec<_>>(), 60),
             &fx.env(),
@@ -2639,7 +2640,7 @@ mod tests {
                 th.trip.as_ref()
             ),
             (
-                Some(85_000),
+                Some(88_000),
                 Some("mlx5:0000:03:00.0:asic"),
                 Some(1_000),
                 None
@@ -2658,11 +2659,12 @@ mod tests {
         );
     }
 
-    /// A different margin moves the cut (D40: the margin is the definition's): with 3 °C the ASIC at 86 °C runs on.
+    /// A different margin moves the cut (D40: the margin is the definition's): with 3 °C the ASIC at 87 °C runs on and
+    /// 88 °C (which margin 2 lets run) terminates.
     #[test]
     fn ct_dep_86_the_margin_moves_the_cut() {
         let fx = Fx::new("d40-m3", 70_000);
-        let w = heat(&fx, ASIC0, "86000", "sleep 3");
+        let w = heat(&fx, ASIC0, "87000", "sleep 3");
         let mut d = fx.def(&w.iter().map(String::as_str).collect::<Vec<_>>(), 60);
         d.thermal_margin_c = Some(3.0);
         let r = run(&d, &fx.env(), hb());
@@ -2803,7 +2805,7 @@ mod tests {
         fs::write(fx.dir.join("sys/class/hwmon/hwmon2/temp2_crit"), "70000\n").unwrap();
         fs::write(
             fx.dir.join("sys/class/thermal/thermal_zone15/temp"),
-            "100000\n",
+            "103000\n",
         )
         .unwrap();
         refused(&ok, "thermal-at-start:thermal_zone15");
@@ -2836,7 +2838,7 @@ mod tests {
         fs::create_dir_all(marker(&fx).parent().unwrap()).unwrap();
         fs::write(marker(&fx), "{}").unwrap();
         // Hot: the ASIC at its cut (the mlx5 sensors expose no warning point, so the cut is it).
-        fs::write(fx.dir.join(ASIC0), "86000\n").unwrap();
+        fs::write(fx.dir.join(ASIC0), "89000\n").unwrap();
         let c = thermal_clear(&d, &fx.env(), hb());
         assert_eq!(
             (c.cleared, c.reason.as_deref()),

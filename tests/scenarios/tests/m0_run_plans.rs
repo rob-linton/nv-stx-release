@@ -777,8 +777,8 @@ fn every_card_definition_carries_the_d40_rules() {
     );
     assert_eq!(
         shared["thermal_margin_c"],
-        serde_json::json!(5.0),
-        "the XO's margin"
+        serde_json::json!(2.0),
+        "the operator's margin (q5, 2026-11-05 18:33)"
     );
     assert!(
         rules
@@ -810,7 +810,7 @@ fn every_card_definition_carries_the_d40_rules() {
                 .unwrap_or_else(|e| panic!("{}: {e}", p.display()));
             if def.guard_profile == GuardProfile::Card {
                 cards += 1;
-                assert_eq!(def.thermal_margin_c, Some(5.0), "{}", p.display());
+                assert_eq!(def.thermal_margin_c, Some(2.0), "{}", p.display());
                 assert_eq!(def.thermal_rules, rules, "{}", p.display());
             } else {
                 hosts += 1;
