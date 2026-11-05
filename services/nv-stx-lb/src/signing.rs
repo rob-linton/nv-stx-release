@@ -1046,6 +1046,7 @@ mod tests {
                     principal_kind: PrincipalKind::ServiceAccount,
                     principal_home: PrincipalHome::System,
                     membership: MembershipFact::Active,
+                    principal_mirror_generation: core::num::NonZeroU64::new(3).unwrap(),
                 }),
             }
         }

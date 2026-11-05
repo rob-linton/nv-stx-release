@@ -173,9 +173,11 @@ def home_tenant(t=TENANT):
 
 
 def credential_answer(k=bytes(range(32)), cred=None, principal=PRINCIPAL, ns=NS, restriction=None, not_after=1_800_000_000_000,
-                      pkind=None, home=None, membership=MEMBERSHIP_ACTIVE):
+                      pkind=None, home=None, membership=MEMBERSHIP_ACTIVE, mirror_gen=7, gen_field=None):
     """CredentialAnswer; fields 7-9 (0.32) default to LocalUser, a tenant home and Active. `pkind`/`home` take the
-    exact field bytes (b"" omits the field, as proto3 does for empty bytes); `membership` 0 omits field 9."""
+    exact field bytes (b"" omits the field, as proto3 does for empty bytes); `membership` 0 omits field 9. Field 10
+    `principal_mirror_generation` (0.32, §12 D13) defaults to 7, non-zero, so every other reject breaks only its own
+    rule; `mirror_gen` 0 omits it, and `gen_field` lays field 10's exact bytes instead (an explicit 0 is `50 00`)."""
     cred = cred_ref() if cred is None else cred
     pkind = kind(KIND_LOCAL_USER) if pkind is None else pkind
     home = home_tenant() if home is None else home
@@ -183,8 +185,9 @@ def credential_answer(k=bytes(range(32)), cred=None, principal=PRINCIPAL, ns=NS,
     if restriction is not None:
         buckets, actions = restriction
         r = f_present(5, f_repeated(1, buckets) + f_repeated(2, actions))
+    f10 = f_varint(10, mirror_gen) if gen_field is None else gen_field
     return (f_bytes(1, k) + f_bytes(2, cred) + f_bytes(3, principal) + f_bytes(4, ns) + r + f_varint(6, not_after)
-            + f_bytes(7, pkind) + f_bytes(8, home) + f_varint(9, membership))
+            + f_bytes(7, pkind) + f_bytes(8, home) + f_varint(9, membership) + f10)
 
 
 POLICY_KEYS = [gk_ns(3), gk_bucket(), gk_cred(), gk_tenant_mirror()]
@@ -342,8 +345,8 @@ LC, CA, RP, PA, RR, PL = ("lookup-credential", "credential-answer", "read-policy
 def cases():
     ok = [
         ("lookup-credential", LC, "-", "all five fields", lookup_credential()),
-        ("credential-answer-restricted", CA, "22", "one bucket, one action", credential_answer(restriction=([BUCKET], [b"s3:GetObject"]))),
-        ("credential-answer-unrestricted", CA, "22", "no restriction; a service account, the system home, membership inactive (0.32)", credential_answer(pkind=kind(KIND_SERVICE_ACCOUNT), home=home_system(), membership=MEMBERSHIP_INACTIVE)),
+        ("credential-answer-restricted", CA, "22", "one bucket, one action; principal_mirror_generation 2^32 + 1, so a 32-bit narrowing reads 1 (0.32)", credential_answer(restriction=([BUCKET], [b"s3:GetObject"]), mirror_gen=(1 << 32) + 1)),
+        ("credential-answer-unrestricted", CA, "22", "no restriction; a service account, the system home, membership inactive, principal_mirror_generation 7 (0.32)", credential_answer(pkind=kind(KIND_SERVICE_ACCOUNT), home=home_system(), membership=MEMBERSHIP_INACTIVE)),
         ("read-policy-state", RP, "-", "four keys and a bucket name", read_policy_state()),
         ("read-policy-state-no-bucket", RP, "-", "no bucket named", read_policy_state(bucket=None)),
         ("policy-state-answer", PA, "read-policy-state", "every key present, plain bucket", policy_state_answer(bucket_ctx=bucket_context())),
@@ -470,6 +473,10 @@ def cases():
         ("ca-home-trailing", CA, "22", "principal_home System with a trailing byte (0.32)", credential_answer(home=home_system() + b"\x00")),
         ("ca-membership-absent", CA, "22", "membership absent (0): never read as Active (0.32)", credential_answer(membership=0)),
         ("ca-membership-3", CA, "22", "membership 3, unknown (0.32)", credential_answer(membership=3)),
+        ("ca-membership-2pow32plus1", CA, "22", "membership 2^32 + 1: a uint32 narrowing would read Active (0.32, D16)", credential_answer(membership=(1 << 32) + 1)),
+        ("ca-kind-trailing", CA, "22", "principal_kind LocalUser with a trailing byte (0.32, D19)", credential_answer(pkind=kind(KIND_LOCAL_USER) + b"\x00")),
+        ("ca-gen-absent", CA, "22", "principal_mirror_generation absent (read as 0) (0.32, D13)", credential_answer(mirror_gen=0)),
+        ("ca-gen-0", CA, "22", "principal_mirror_generation an explicit 0, laid as 50 00 (0.32, D13)", credential_answer(gen_field=bytes([0x50, 0x00]))),
     ]
     return [(n, op, ctx, "ok", why, b) for n, op, ctx, why, b in ok] + \
            [(n, op, ctx, "reject", why, b) for n, op, ctx, why, b in bad]

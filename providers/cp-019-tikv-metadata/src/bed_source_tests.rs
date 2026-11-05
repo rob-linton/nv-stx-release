@@ -316,12 +316,16 @@ fn preserve_a_valid_file_answers_every_port() {
     assert_eq!(src.tenant_mirror(&s), NonZeroU64::new(2));
     // (SEAM-03 0.32) the row's facts, exactly as written, for that (namespace, principal) only
     let p0f = PrincipalId::from_bytes([0x0F; 16]).unwrap();
+    // (§12 D13) with the generation of that same tuple (9), served together
     assert_eq!(
         src.principal_facts(&s, &p0f),
-        Some(PrincipalFacts {
-            kind: PrincipalKind::LocalUser,
-            home: PrincipalHome::Tenant(s.tenant),
-            membership: MembershipFact::Active,
+        Some(FencedFacts {
+            facts: PrincipalFacts {
+                kind: PrincipalKind::LocalUser,
+                home: PrincipalHome::Tenant(s.tenant),
+                membership: MembershipFact::Active,
+            },
+            mirror_generation: NonZeroU64::new(9).unwrap(),
         })
     );
     assert_eq!(
@@ -566,7 +570,10 @@ fn deny_principal_facts_missing_bad_or_foreign_named_by_key() {
     v["namespaces"][0]["principal_mirrors"][0] = r;
     let p0f = PrincipalId::from_bytes([0x0F; 16]).unwrap();
     assert_eq!(
-        load(&v).unwrap().principal_facts(&scope(), &p0f),
+        load(&v)
+            .unwrap()
+            .principal_facts(&scope(), &p0f)
+            .map(|f| f.facts),
         Some(PrincipalFacts {
             kind: PrincipalKind::LocalUser,
             home: PrincipalHome::Tenant(scope().tenant),
@@ -585,7 +592,10 @@ fn deny_principal_facts_missing_bad_or_foreign_named_by_key() {
         r["home"] = "system".into();
         v["namespaces"][0]["principal_mirrors"][0] = r;
         assert_eq!(
-            load(&v).unwrap().principal_facts(&scope(), &p0f),
+            load(&v)
+                .unwrap()
+                .principal_facts(&scope(), &p0f)
+                .map(|f| f.facts),
             Some(PrincipalFacts {
                 kind,
                 home: PrincipalHome::System,

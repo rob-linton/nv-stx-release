@@ -189,15 +189,16 @@ pub trait GuardStandIns: seal::Sealed + Send + Sync {
         scope: &NamespaceScope,
         principal: &PrincipalId,
     ) -> Option<NonZeroU64>;
-    /// (SEAM-03 0.32) The principal's kind, home and membership state as `scope`'s namespace mirror holds them, from
-    /// the same (namespace, principal) row as [`principal_mirror`](Self::principal_mirror), whose generation fences
-    /// them. `None` when no facts are held, which `LookupCredential` answers exactly as an unknown access key (never a
-    /// default). The default body holds none, so an implementor that serves no facts need not name it.
+    /// (SEAM-03 0.32) The principal's kind, home and membership state as `scope`'s namespace mirror holds them,
+    /// together with the `PrincipalMirror(p)` generation of the **same** (namespace, principal) row, which fences them
+    /// (§12 D13: one call, one row; never a second [`principal_mirror`](Self::principal_mirror) lookup). `None` when no
+    /// facts are held, which `LookupCredential` answers exactly as an unknown access key (never a default). The default
+    /// body holds none, so an implementor that serves no facts need not name it.
     fn principal_facts(
         &self,
         _scope: &NamespaceScope,
         _principal: &PrincipalId,
-    ) -> Option<PrincipalFacts> {
+    ) -> Option<FencedFacts> {
         None
     }
     /// The namespace mirror of the tenant policy generation.
@@ -228,6 +229,16 @@ pub struct PrincipalFacts {
     pub home: PrincipalHome,
     /// `Active` only when the principal and its membership in the namespace are both `Active`.
     pub membership: MembershipFact,
+}
+
+/// (SEAM-03 0.32, §12 D13) A principal's facts and the `PrincipalMirror(p)` generation that fences them, both read
+/// from one namespace-mirror row at one read. `LookupCredential` answers the generation as `CredentialAnswer` field 10,
+/// and nv-stx-lb binds exactly it as the decision's `PrincipalMirror(p)` pair.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct FencedFacts {
+    pub facts: PrincipalFacts,
+    /// The row's `PrincipalMirror(p)` generation (guard kind `0x0005`); ≥ 1 by type.
+    pub mirror_generation: NonZeroU64,
 }
 
 /// The stand-in part of a [`NamespaceAuthorityView`] (SEAM-03 0.25, OD-MD-36): every field but `policy_generation`,
@@ -285,7 +296,7 @@ impl GuardStandIns for NoStandIns {
     }
     // SEAM-03 INV-MD-61 OD-MD-29: (0.32) the product path holds no principal facts, so every key answers as unknown
     // until the OD-MD-24 mirror records and SEAM-14's 0x42 body exist (uniform across keys: no existence oracle)
-    fn principal_facts(&self, _: &NamespaceScope, _: &PrincipalId) -> Option<PrincipalFacts> {
+    fn principal_facts(&self, _: &NamespaceScope, _: &PrincipalId) -> Option<FencedFacts> {
         None
     }
     fn tenant_mirror(&self, _: &NamespaceScope) -> Option<NonZeroU64> {
@@ -780,7 +791,10 @@ where
             })?;
         // SEAM-03 INV-MD-02 OD-MD-29: (0.32) the step after derive and after its per-record fault handling (0.28): the
         // principal's facts, from the endpoint's own scope
-        let facts = self.facts_of(&scope, &derived.principal, &req.endpoint)?;
+        let FencedFacts {
+            facts,
+            mirror_generation,
+        } = self.facts_of(&scope, &derived.principal, &req.endpoint)?;
         let answer = CredentialAnswer {
             // borrowed from the authority's Zeroizing key; no by-value temporary of the key (nv-stx review on #493)
             k_signing: SigningKey::from_bytes(&derived.k_signing),
@@ -797,6 +811,9 @@ where
             principal_kind: facts.kind,
             principal_home: facts.home,
             membership: facts.membership,
+            // SEAM-03 INV-MD-16: (0.32 §12 D13) the generation of the facts' own row, never a later or separate read,
+            // so a deactivation committed after this read fails the storage kernel's guard re-read
+            principal_mirror_generation: mirror_generation,
         };
         // SEAM-03 INV-MD-34: an answer never crosses into another namespace's endpoint
         if answer.check_namespace(&scope.namespace).is_err() {
@@ -817,13 +834,14 @@ where
     /// [`GuardStandIns::principal_facts`] row of `scope` (never a caller-named scope), copied whatever its membership.
     /// No row is exactly the unknown-key refusal (the one `derive` gives a key with no record), and so is a row whose
     /// home is another tenant than the endpoint's (corruption, refused in depth; post-gate delta of 6 November 2026).
+    /// The row's fencing generation comes back with the facts (§12 D13).
     fn facts_of(
         &self,
         scope: &NamespaceScope,
         principal: &PrincipalId,
         endpoint: &EndpointId,
-    ) -> Result<PrincipalFacts, NvStxError> {
-        let Some(facts) = self.ports.guards.principal_facts(scope, principal) else {
+    ) -> Result<FencedFacts, NvStxError> {
+        let Some(fenced) = self.ports.guards.principal_facts(scope, principal) else {
             // a state, not corruption: the principal is not (or no longer) mirrored in this namespace. No alarm;
             // the endpoint only, never the key
             tracing::debug!(
@@ -833,7 +851,7 @@ where
             // SEAM-14 INV-AUZ-18: the same code path and bytes as an access key with no 0x08 record (no oracle)
             return Err(auth_error(AuthError::CredentialUnknown));
         };
-        if let PrincipalHome::Tenant(home) = facts.home
+        if let PrincipalHome::Tenant(home) = fenced.facts.home
             && home != scope.tenant
         {
             // SEAM-02 INV-DM-30: a namespace's mirror never homes a principal in another tenant; such a row is
@@ -846,7 +864,7 @@ where
             // SEAM-14 INV-AUZ-18: refused exactly as an access key with no 0x08 record (no oracle)
             return Err(auth_error(AuthError::CredentialUnknown));
         }
-        Ok(facts)
+        Ok(fenced)
     }
 
     /// The `0x08` record of `akid` under `scope`, read in one snapshot, as SEAM-14's record (§3.6.11 R17). A stored

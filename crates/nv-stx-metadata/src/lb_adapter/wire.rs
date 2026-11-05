@@ -98,9 +98,13 @@ pub mod pb {
         /// (0.32) SEAM-02 `PrincipalHome`, DM-CBE.
         #[prost(bytes = "vec", tag = "8")]
         pub principal_home: Vec<u8>,
-        /// (0.32) 1 Active, 2 Inactive.
-        #[prost(uint32, tag = "9")]
-        pub membership: u32,
+        /// (0.32) 1 Active, 2 Inactive. `uint64` (D16): prost narrows `uint32` with `as u32`, so 2^32 + 1 would read
+        /// as Active; as `u64` every value above 2 is refused.
+        #[prost(uint64, tag = "9")]
+        pub membership: u64,
+        /// (0.32) The `PrincipalMirror(p)` guard generation of the facts' row; ≥ 1, required.
+        #[prost(uint64, tag = "10")]
+        pub principal_mirror_generation: u64,
     }
 
     impl core::fmt::Debug for CredentialAnswer {
@@ -469,6 +473,8 @@ pub fn encode_credential_answer(a: &CredentialAnswer) -> Result<Zeroizing<Vec<u8
         principal_kind: a.principal_kind.to_cbe_vec(),
         principal_home: a.principal_home.to_cbe_vec(),
         membership: a.membership.code(),
+        // SEAM-03 INV-MD-34: (0.32) the fencing generation is always written (≥ 1 by type)
+        principal_mirror_generation: a.principal_mirror_generation.get(),
     };
     let out = Zeroizing::new(m.encode_to_vec());
     m.k_signing.zeroize();
@@ -543,6 +549,10 @@ pub fn decode_credential_answer(
             "principal_home is not one PrincipalHome",
         )?,
         membership: MembershipFact::from_code(w.membership)?,
+        // SEAM-03 INV-MD-34: (0.32) an absent field 10 (read as 0) and an explicit 0 are refused, never defaulted
+        // (SEAM-02 INV-DM-22: a generation is never 0)
+        principal_mirror_generation: NonZeroU64::new(w.principal_mirror_generation)
+            .ok_or_else(|| reject(OP_CRED, "principal_mirror_generation absent or 0"))?,
     };
     a.check_shape()?;
     a.check_namespace(endpoint_namespace)?;

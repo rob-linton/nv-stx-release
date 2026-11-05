@@ -71,8 +71,8 @@ use tikv_client::{CheckLevel, TransactionClient, TransactionOptions};
 use {
     core::num::{NonZeroU16, NonZeroU64},
     nv_stx_cp_019_tikv_metadata::lb_adapter::{
-        AdapterPorts, EndpointDirectory, GuardStandIns, LbAdapter, NamespaceAuthorityStandIn,
-        PolicyStateStore, PrincipalFacts, ServiceAssignments,
+        AdapterPorts, EndpointDirectory, FencedFacts, GuardStandIns, LbAdapter,
+        NamespaceAuthorityStandIn, PolicyStateStore, PrincipalFacts, ServiceAssignments,
     },
     nv_stx_cp_019_tikv_metadata::test_doubles::GuardStandInsSeal,
     nv_stx_metadata::authority::{
@@ -1332,6 +1332,13 @@ async fn s10_bed_seed_lookup_credential(
             ans.principal_kind, ans.principal_home, ans.membership
         ));
     }
+    // PRESERVE (SEAM-03 0.32 §12 D13): field 10 is the generation of the facts' own row (the stand-in's 9)
+    if ans.principal_mirror_generation.get() != 9 {
+        return Err(format!(
+            "principal_mirror_generation {}",
+            ans.principal_mirror_generation
+        ));
+    }
     // PRESERVE: ReadPolicyState answers the stored generation through 0x45 -> 0x08
     let rps = ReadPolicyState {
         endpoint: ids(EndpointId::from_bytes([0x45; 16]), "endpoint")?,
@@ -1976,12 +1983,15 @@ impl GuardStandIns for S9StandIns {
             .contains(p)
             .then_some(NonZeroU64::MIN.saturating_add(2))
     }
-    // (SEAM-03 0.32) the same row's facts, fenced by the mirror generation above
-    fn principal_facts(&self, s: &NamespaceScope, p: &PrincipalId) -> Option<PrincipalFacts> {
-        (*s == self.a && p.as_bytes() == &[0x0F; 16]).then_some(PrincipalFacts {
-            kind: PrincipalKind::LocalUser,
-            home: PrincipalHome::Tenant(self.a.tenant),
-            membership: MembershipFact::Active,
+    // (SEAM-03 0.32) the same row's facts, with the mirror generation above that fences them (§12 D13: one row)
+    fn principal_facts(&self, s: &NamespaceScope, p: &PrincipalId) -> Option<FencedFacts> {
+        (*s == self.a && p.as_bytes() == &[0x0F; 16]).then_some(FencedFacts {
+            facts: PrincipalFacts {
+                kind: PrincipalKind::LocalUser,
+                home: PrincipalHome::Tenant(self.a.tenant),
+                membership: MembershipFact::Active,
+            },
+            mirror_generation: NonZeroU64::MIN.saturating_add(8),
         })
     }
     fn tenant_mirror(&self, s: &NamespaceScope) -> Option<NonZeroU64> {

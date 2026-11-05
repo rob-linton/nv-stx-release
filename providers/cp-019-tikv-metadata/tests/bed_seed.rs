@@ -949,10 +949,16 @@ fn preserve_the_success_path_reports_ids_only_and_emits_a_loadable_fragment() {
             MembershipFact::Active
         )
     );
+    // (SEAM-03 0.32 §12 D13) field 10 is the seeded row's own generation
+    assert_eq!(
+        Some(ans.principal_mirror_generation.get()),
+        f["namespaces"][0]["principal_mirrors"][0]["generation"].as_u64()
+    );
     // DENY (bed membership): the same row edited to inactive loads, and its answer carries Inactive (the bed parser
-    // cannot map every row to Active)
+    // cannot map every row to Active); the row's generation, edited to 77, is the one answered
     let mut inactive = f.clone();
     inactive["namespaces"][0]["principal_mirrors"][0]["membership"] = "inactive".into();
+    inactive["namespaces"][0]["principal_mirrors"][0]["generation"] = 77.into();
     let ans = bed_lookup(
         &i,
         &serde_json::to_vec(&inactive).unwrap(),
@@ -960,6 +966,7 @@ fn preserve_the_success_path_reports_ids_only_and_emits_a_loadable_fragment() {
         &akid,
     );
     assert_eq!(ans.membership, MembershipFact::Inactive);
+    assert_eq!(ans.principal_mirror_generation.get(), 77);
     // a second run onto the same fragment path is refused before anything is written (the file is never replaced)
     let (code2, _, err2) = {
         let (mut o, mut e) = (Vec::new(), Vec::new());

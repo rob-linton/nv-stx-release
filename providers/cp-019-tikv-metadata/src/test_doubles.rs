@@ -21,8 +21,8 @@
 // SEAM-03 INV-MD-61 OD-MD-29: every stand-in here leaves when its owner's record or API lands
 
 use crate::lb_adapter::{
-    EndpointDirectory, GuardStandIns, HolderDirectory, NamespaceAuthorityStandIn, PolicySnapshot,
-    PolicyStateStore, PrincipalFacts, ServiceAssignments,
+    EndpointDirectory, FencedFacts, GuardStandIns, HolderDirectory, NamespaceAuthorityStandIn,
+    PolicySnapshot, PolicyStateStore, PrincipalFacts, ServiceAssignments,
 };
 use crate::token_seal::{RingKey, RingKeyState, TokenRootRing};
 use nv_stx_types::principal::PrincipalHome;
@@ -77,7 +77,8 @@ pub struct FixtureParts {
     pub now_ms: u64,
     /// The fixture `s3-credential-seal` ring key.
     pub ring_key: Zeroizing<[u8; 32]>,
-    /// `(namespace, principal, generation)`: the principal mirror generations (SEAM-03 0.17, OD-MD-29; 0 refused).
+    /// `(namespace, principal, generation)`: the principal mirror generations (SEAM-03 0.17, OD-MD-29; 0 refused, and,
+    /// since 0.32 §13 L-14, a (namespace, principal) listed twice is refused).
     pub principal_mirrors: Vec<(NamespaceScope, PrincipalId, u64)>,
     /// `(namespace, principal, facts)`: the principal facts `LookupCredential` answers (SEAM-03 0.32, OD-MD-29). Refused:
     /// a (namespace, principal) listed twice; facts with no `principal_mirrors` generation for the same (namespace,
@@ -111,7 +112,8 @@ pub struct LbAdapterFixture {
     assignments: Vec<(NodeId, NamespaceScope)>,
     records: Vec<S3CredentialRecord>,
     principal_mirrors: Vec<(NamespaceScope, PrincipalId, NonZeroU64)>,
-    principal_facts: Vec<(NamespaceScope, PrincipalId, PrincipalFacts)>,
+    /// (0.32 §12 D13) each facts row joined at `for_test` with its (namespace, principal)'s mirror generation
+    principal_facts: Vec<(NamespaceScope, PrincipalId, PrincipalFacts, NonZeroU64)>,
     tenant_mirrors: Vec<(NamespaceScope, NonZeroU64)>,
     namespace_owners: Vec<(NamespaceScope, PrincipalId)>,
     namespace_authorities: Vec<(NamespaceScope, NamespaceAuthorityStandIn)>,
@@ -158,8 +160,17 @@ impl LbAdapterFixture {
             .collect::<Result<_, AuthError>>()?;
         // SEAM-02 INV-DM-22: a mirror generation is a generation, never 0
         let nz = |g: u64| NonZeroU64::new(g).ok_or(AuthError::InvalidInput);
-        let principal_mirrors = parts
-            .principal_mirrors
+        // SEAM-03 INV-MD-16: (0.32 §13 L-14) one mirror generation per (namespace, principal): two would make the
+        // facts' fencing generation, joined below, depend on list order
+        let mirrors = &parts.principal_mirrors;
+        if mirrors
+            .iter()
+            .enumerate()
+            .any(|(i, (s, p, _))| mirrors.iter().take(i).any(|(e, q, _)| e == s && q == p))
+        {
+            return Err(AuthError::InvalidInput);
+        }
+        let principal_mirrors: Vec<(NamespaceScope, PrincipalId, NonZeroU64)> = mirrors
             .iter()
             .map(|(s, p, g)| Ok((*s, *p, nz(*g)?)))
             .collect::<Result<_, AuthError>>()?;
@@ -181,6 +192,18 @@ impl LbAdapterFixture {
         }) {
             return Err(AuthError::InvalidInput);
         }
+        // SEAM-03 INV-MD-16: (0.32 §12 D13) each facts row is joined here, once, with the mirror generation of the same
+        // (namespace, principal), into one stored row; `principal_facts` answers that row, never a second lookup
+        let principal_facts = facts
+            .iter()
+            .map(|(s, p, f)| {
+                principal_mirrors
+                    .iter()
+                    .find(|(ms, mp, _)| ms == s && mp == p)
+                    .map(|(.., g)| (*s, *p, *f, *g))
+                    .ok_or(AuthError::InvalidInput)
+            })
+            .collect::<Result<_, AuthError>>()?;
         // a namespace has one tenant root principal: two values would make the answer depend on list order
         let owners = &parts.namespace_owners;
         if owners
@@ -225,7 +248,7 @@ impl LbAdapterFixture {
             assignments: parts.assignments,
             records,
             principal_mirrors,
-            principal_facts: parts.principal_facts,
+            principal_facts,
             tenant_mirrors,
             namespace_owners: parts.namespace_owners,
             namespace_authorities: parts.namespace_authorities,
@@ -377,12 +400,16 @@ impl GuardStandIns for &LbAdapterFixture {
         &self,
         scope: &NamespaceScope,
         principal: &PrincipalId,
-    ) -> Option<PrincipalFacts> {
+    ) -> Option<FencedFacts> {
         // SEAM-03 INV-MD-02: (0.32) keyed by the whole (tenant, namespace) scope and the principal, as the row holds it
+        // SEAM-03 INV-MD-16: (0.32 §12 D13) the facts and the generation of that one joined row
         self.principal_facts
             .iter()
-            .find(|(s, p, _)| s == scope && p == principal)
-            .map(|(_, _, f)| *f)
+            .find(|(s, p, ..)| s == scope && p == principal)
+            .map(|(_, _, f, g)| FencedFacts {
+                facts: *f,
+                mirror_generation: *g,
+            })
     }
     fn tenant_mirror(&self, scope: &NamespaceScope) -> Option<NonZeroU64> {
         self.tenant_mirrors

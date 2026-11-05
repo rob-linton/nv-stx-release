@@ -279,8 +279,8 @@ pub enum MembershipFact {
 }
 
 impl MembershipFact {
-    /// The wire code (`md-lb-adapter.v1.proto` `CredentialAnswer.membership`).
-    pub const fn code(self) -> u32 {
+    /// The wire code (`md-lb-adapter.v1.proto` `CredentialAnswer.membership`, `uint64` since §12 D16).
+    pub const fn code(self) -> u64 {
         match self {
             Self::Active => 1,
             Self::Inactive => 2,
@@ -290,9 +290,10 @@ impl MembershipFact {
     /// The value of a wire code.
     ///
     /// # Errors
-    /// A `ShapeReject` for 0 (absent) and every unlisted code.
-    pub fn from_code(c: u32) -> Result<Self, ShapeReject> {
+    /// A `ShapeReject` for 0 (absent) and every unlisted code, including every value above 2.
+    pub fn from_code(c: u64) -> Result<Self, ShapeReject> {
         // SEAM-03 INV-MD-38: 0 is an absent field and fails closed, never "Active"; unlisted codes are refused
+        // SEAM-03 INV-MD-34: (0.32 D16) the full u64 is matched, so 2^32 + 1 is refused instead of narrowing to Active
         match c {
             1 => Ok(Self::Active),
             2 => Ok(Self::Inactive),
@@ -305,9 +306,9 @@ impl MembershipFact {
 }
 
 /// The answer to `LookupCredential` (§3.16): the SEAM-07 §3.6.4 `SigningKeyGrant` fields as nv-stx-types and plain
-/// values, plus (0.32) the principal's kind, home and membership state, which nv-stx-lb keeps beside the grant. Never
-/// the client secret. Not `Clone`, because the key has one owner. Every field is required by type: a constructed
-/// answer always carries all three facts.
+/// values, plus (0.32) the principal's kind, home and membership state and the `PrincipalMirror(p)` generation that
+/// fences them, which nv-stx-lb keeps beside the grant. Never the client secret. Not `Clone`, because the key has one
+/// owner. Every field is required by type: a constructed answer always carries all three facts and their generation.
 #[derive(Debug)]
 pub struct CredentialAnswer {
     pub k_signing: SigningKey,
@@ -325,6 +326,10 @@ pub struct CredentialAnswer {
     pub principal_home: PrincipalHome,
     /// (0.32) SEAM-14 §3.8 check 4's input.
     pub membership: MembershipFact,
+    /// (0.32, wire field 10) The `PrincipalMirror(p)` guard generation (guard kind `0x0005`) of the same namespace
+    /// mirror row, read at the same read, as the three facts. nv-stx-lb binds exactly this generation as the
+    /// decision's `PrincipalMirror(p)` pair, never one from a later `ReadPolicyState` (§3.16 "The principal's facts").
+    pub principal_mirror_generation: NonZeroU64,
 }
 
 impl CredentialAnswer {

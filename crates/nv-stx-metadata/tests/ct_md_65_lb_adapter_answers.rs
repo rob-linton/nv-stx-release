@@ -9,6 +9,7 @@
     clippy::indexing_slicing
 )]
 
+use core::num::NonZeroU64;
 use nv_stx_metadata::lb_adapter::wire::encode_credential_answer;
 use nv_stx_metadata::lb_adapter::{
     CANDIDATES_MAX, CandidateHolder, CredentialAnswer, MembershipFact, SigningKey,
@@ -42,26 +43,29 @@ fn answer(buckets: usize, actions: usize, ns: [u8; 16]) -> CredentialAnswer {
         principal_kind: PrincipalKind::LocalUser,
         principal_home: PrincipalHome::Tenant(TenantId::from_bytes([0x11; 16]).unwrap()),
         membership: MembershipFact::Active,
+        principal_mirror_generation: NonZeroU64::new(7).unwrap(),
     }
 }
 
 /// (0.32) The largest valid answer, the figure SEAM-08 §3.28 states against `MAX_CREDENTIAL_ANSWER` (16,384): 64 bucket
-/// IDs, 64 action texts of 128 bytes, a `not_after_ms` of 10 varint bytes, a tenant home and both facts. 9,672 bytes,
-/// the same figure `tools/fixture-ref/md_lb_adapter.py`'s hand-laid wire gives (9,646 before the three facts, + 4 + 20 +
-/// 2). A shorter home, or a smaller not-after, only makes it smaller.
+/// IDs, 64 action texts of 128 bytes, a `not_after_ms` of 10 varint bytes, a tenant home, the three facts and a
+/// `principal_mirror_generation` of `u64::MAX` (10 varint bytes). 9,683 bytes, the same figure
+/// `tools/fixture-ref/md_lb_adapter.py`'s hand-laid wire gives (9,646 before the facts, + 4 + 20 + 2 + 11). A shorter
+/// home, a smaller not-after or a smaller generation only makes it smaller.
 #[test]
-fn ct_md_65_the_largest_credential_answer_is_9672_bytes() {
+fn ct_md_65_the_largest_credential_answer_is_9683_bytes() {
     let mut a = answer(64, 0, [0x22; 16]);
     a.restriction = a
         .restriction
         .map(|(b, _)| (b, (0..64).map(|_| "a".repeat(128)).collect()));
     a.not_after_ms = u64::MAX;
     a.membership = MembershipFact::Inactive;
+    a.principal_mirror_generation = NonZeroU64::MAX;
     let bytes = encode_credential_answer(&a).unwrap();
-    assert_eq!(bytes.len(), 9_672);
+    assert_eq!(bytes.len(), 9_683);
     // the System home is 16 bytes shorter, so never the maximum
     a.principal_home = PrincipalHome::System;
-    assert_eq!(encode_credential_answer(&a).unwrap().len(), 9_656);
+    assert_eq!(encode_credential_answer(&a).unwrap().len(), 9_667);
 }
 
 #[test]

@@ -55,7 +55,13 @@ message CredentialAnswer {
   // refused, and the encoder always writes all three.
   bytes principal_kind = 7;       // SEAM-02 PrincipalKind, DM-CBE u16 0x0001..0x0005
   bytes principal_home = 8;       // SEAM-02 PrincipalHome, DM-CBE: 0x0001 (System) or 0x0002 + TenantId (non-zero)
-  uint32 membership = 9;          // 1 Active, 2 Inactive; 0 (absent) and any other value are refused
+  // uint64, not uint32: prost narrows uint32 with `as u32`, so 2^32 + 1 would read as Active. Wire-identical to uint32
+  // for every valid value (varint, wire type 0).
+  uint64 membership = 9;          // 1 Active, 2 Inactive; 0 (absent) and any other value (also > 2) are refused
+  // The PrincipalMirror(p) guard generation (guard kind 0x0005) of the same namespace-mirror row, read at the same
+  // read, as fields 7-9. Required and >= 1: absent (read as 0) and 0 are refused. nv-stx-lb binds exactly this
+  // generation as the decision's PrincipalMirror(p) pair, never one from a later ReadPolicyState.
+  uint64 principal_mirror_generation = 10;
 }
 
 // --- ReadPolicyState (C2 method 8) ----------------------------------------------------------------------------------

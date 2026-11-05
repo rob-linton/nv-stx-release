@@ -77,8 +77,8 @@ use std::os::unix::fs::MetadataExt;
 use std::path::{Path, PathBuf};
 
 use crate::lb_adapter::{
-    EndpointDirectory, GuardStandIns, HolderDirectory, NamespaceAuthorityStandIn, PrincipalFacts,
-    ServiceAssignments,
+    EndpointDirectory, FencedFacts, GuardStandIns, HolderDirectory, NamespaceAuthorityStandIn,
+    PrincipalFacts, ServiceAssignments,
 };
 use crate::record_value::Row;
 use crate::token_seal::{RingKey, RingKeyState, TokenRootRing};
@@ -1647,16 +1647,20 @@ impl GuardStandIns for BedConfigSource {
             .map(|(_, g, _)| *g)
     }
     // SEAM-03 INV-MD-02 OD-MD-29: (0.32) only the asked namespace's row of that principal, never another namespace's
+    // SEAM-03 INV-MD-16: (0.32 §12 D13) the facts and the generation come from that one tuple, never two lookups
     fn principal_facts(
         &self,
         scope: &NamespaceScope,
         principal: &PrincipalId,
-    ) -> Option<PrincipalFacts> {
+    ) -> Option<FencedFacts> {
         self.facts(scope)?
             .principal_mirrors
             .iter()
             .find(|(p, ..)| p == principal)
-            .map(|(.., f)| *f)
+            .map(|(_, g, f)| FencedFacts {
+                facts: *f,
+                mirror_generation: *g,
+            })
     }
     fn tenant_mirror(&self, scope: &NamespaceScope) -> Option<NonZeroU64> {
         self.facts(scope).map(|n| n.tenant_mirror)
@@ -1776,7 +1780,7 @@ impl GuardStandIns for SharedBedSource {
         &self,
         scope: &NamespaceScope,
         principal: &PrincipalId,
-    ) -> Option<PrincipalFacts> {
+    ) -> Option<FencedFacts> {
         self.0.principal_facts(scope, principal)
     }
     fn tenant_mirror(&self, scope: &NamespaceScope) -> Option<NonZeroU64> {

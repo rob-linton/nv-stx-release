@@ -156,6 +156,9 @@ fn credential_answer(restricted: bool) -> CredentialAnswer {
         } else {
             MembershipFact::Inactive
         },
+        // 0.32 (§12 D13): 2^32 + 1 in the restricted golden, so a 32-bit narrowing anywhere in the round trip reads 1
+        principal_mirror_generation: NonZeroU64::new(if restricted { (1 << 32) + 1 } else { 7 })
+            .unwrap(),
     }
 }
 
@@ -418,6 +421,7 @@ fn same_answer(a: &CredentialAnswer, b: &CredentialAnswer) -> bool {
         && a.principal_kind == b.principal_kind
         && a.principal_home == b.principal_home
         && a.membership == b.membership
+        && a.principal_mirror_generation == b.principal_mirror_generation
 }
 
 /// Decodes one case with its decoder; for an `ok` case, also checks the value and the byte-for-byte re-encode.
@@ -542,8 +546,9 @@ fn ct_md_65_lb_adapter_wire_golden() {
     let (ok, bad): (Vec<_>, Vec<_>) = all.iter().partition(|c| c.ok);
     // 0.16 adds five D13 rejects (pa-policy-*, pa-bucket-without-policy); 0.25 adds seven ok cases (three requests,
     // four answers) and 25 view rejects (pa-view-*); 0.22 adds nine LbReadPlan rejects (the delete-marker field set,
-    // fields 12-15); 0.32 adds nine CredentialAnswer rejects (ca-kind-*, ca-home-*, ca-membership-*)
-    assert_eq!((ok.len(), bad.len()), (21, 102), "case set changed");
+    // fields 12-15); 0.32 adds nine CredentialAnswer rejects (ca-kind-*, ca-home-*, ca-membership-*), and §12 four more
+    // (ca-gen-absent, ca-gen-0, ca-membership-2pow32plus1, ca-kind-trailing)
+    assert_eq!((ok.len(), bad.len()), (21, 106), "case set changed");
     // non-vacuity (0.25): every view reject is present by name, and the wire decoder refuses each
     let view_rejects = bad
         .iter()
@@ -577,6 +582,16 @@ fn ct_md_65_lb_adapter_wire_golden() {
         ),
         ("ca-membership-absent", "membership absent or unknown"),
         ("ca-membership-3", "membership absent or unknown"),
+        // §12 D16: a uint32 mirror would narrow 2^32 + 1 to 1 (Active); as u64 it is an unlisted code
+        ("ca-membership-2pow32plus1", "membership absent or unknown"),
+        // §12 D19: the kind is consumed whole
+        (
+            "ca-kind-trailing",
+            "principal_kind is not one PrincipalKind",
+        ),
+        // §12 D13: field 10 is required and never 0
+        ("ca-gen-absent", "principal_mirror_generation absent or 0"),
+        ("ca-gen-0", "principal_mirror_generation absent or 0"),
     ] {
         let c = bad
             .iter()
@@ -600,6 +615,22 @@ fn ct_md_65_lb_adapter_wire_golden() {
         membership("credential-answer-unrestricted"),
         MembershipFact::Inactive
     );
+    // §12 PRESERVE: field 10 decodes to its exact value (2^32 + 1 is the narrowing oracle), and the encoder writes it,
+    // read from the bytes: the answer ends with tag 0x50 (field 10, varint) and the generation's varint
+    for (name, generation, tail) in [
+        (
+            "credential-answer-restricted",
+            (1u64 << 32) + 1,
+            &[0x50, 0x81, 0x80, 0x80, 0x80, 0x10][..],
+        ),
+        ("credential-answer-unrestricted", 7, &[0x50, 0x07][..]),
+    ] {
+        let c = ok.iter().find(|c| c.name == name).unwrap();
+        let a = decode_credential_answer(&c.bytes, &endpoint_ns(&c.ctx)).unwrap();
+        assert_eq!(a.principal_mirror_generation.get(), generation, "{name}");
+        let bytes = encode_credential_answer(&a).unwrap();
+        assert!(bytes.ends_with(tail), "{name}: field 10 is not written");
+    }
     // 0.25: the view rejects that one rule alone decides are refused for that rule's reason, not another
     for (name, why) in [
         ("pa-view-absent", "namespace_authority absent"),
