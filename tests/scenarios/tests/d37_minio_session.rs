@@ -902,11 +902,6 @@ fn deny_the_host_kingston_watch() {
             "guard.host-thermal-abort",
         ),
         (
-            "kstale",
-            json!({"modes": {"guard": {"t1-minio-1": "kingston-stale:1"}}, "config": {"tiers": long_window()}}),
-            "guard.host-thermal-stale",
-        ),
-        (
             "khotstart",
             json!({"kingston_start_hot": true}),
             "pre.kingston-at-start",
@@ -918,6 +913,25 @@ fn deny_the_host_kingston_watch() {
                 stops_at(name, opts, want);
             });
         }
+        // A silent watcher is caught inside the window by the stale layer, not only by the end check after
+        // the run (mutant b55: the in-run stale check disabled still stops the session, at the end).
+        s.spawn(|| {
+            let b = stops_at(
+                "kstale",
+                json!({"modes": {"guard": {"t1-minio-1": "kingston-stale:1"}}, "config": {"tiers": long_window()}}),
+                "guard.host-thermal-stale",
+            );
+            assert_eq!(
+                b.kingston_lost(),
+                [("t1-minio-1".to_owned(), "stale".to_owned())],
+                "{}",
+                b.ledger()
+            );
+            assert!(
+                b.p("stub/shared/client-killed").exists(),
+                "the stale stop killed the fsp01 client inside the window"
+            );
+        });
     });
 }
 
