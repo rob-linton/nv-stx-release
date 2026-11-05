@@ -1,0 +1,648 @@
+//! Storage opens its configured pools and hosts object-io's GET engine (D9 EXEC slice E2b). Lane nv-stx's rulings,
+//! cited below as §8, §8a and §8b (Q1-Q8), are `PLANS/implementation/notes/D36-D9-E2b-rulings.md`; §7 M1-M4 are the
+//! working plan's /check-your-plan items (lane nv-stx5's plan-d9-e2b.md), recorded in PR 697.
+//!
+//! - [`Opener`] runs the open pass on the read runtime, never inline in the step-8 loop (§7 M1): one discovery
+//!   (`discover_host`), then for every configured mount its registration row (§7 M4: a mount with no row, two rows for
+//!   one mount, or two rows for one pool ID never opens), the §8a class check (`check_attachment`) and SEAM-04
+//!   `PoolLifecycle::open` (§3.21a, 0.13). Every configured pool must open, or none is used (fail closed). A pass that
+//!   does not finish within [`POOL_OPEN_TIMEOUT`] is aborted and not retried in this process; a failed discovery is
+//!   retried every [`POOL_RETRY_INTERVAL`] (it never latches, §8a); any other refusal is SEAM-04 §3.4 `failed` until a
+//!   restart. A refusal is logged at `warn` once per (mount, kind) transition, the mount escaped ([`mount_text`]).
+//! - [`GetHost`] hosts the GET engine over exactly one open pool (lane nv-stx's Q3 ruling): more than one pool open, or
+//!   a GET pool that cannot be allocated, leaves the role `engine_stage_no_worker`.
+//! - The sizes are one place: [`GET_SLOT_BYTES`], [`GET_READ`], [`GET_POOL`], [`READ_WORKERS`].
+//!
+//! Storage start writes nothing to a pool (SEAM-19 §3.12, 0.39): the first write on a pool follows `open`'s full §3.4
+//! verification and its `LOCK`, which this module never bypasses.
+
+use std::any::Any;
+use std::collections::HashMap;
+use std::num::NonZeroUsize;
+use std::path::{Path, PathBuf};
+use std::sync::{Arc, Mutex, MutexGuard, PoisonError};
+use std::time::Duration;
+
+use aws_lc_rs::rand::{SecureRandom as _, SystemRandom};
+use nv_stx_cp_014_xfs_store::lifecycle::check_attachment;
+use nv_stx_cp_014_xfs_store::store::SegmentIdSource;
+use nv_stx_encoded_store::pool::{
+    Attachment, AttachmentClass, PoolLifecycle, PoolRegistration, StorageDiscovery,
+};
+use nv_stx_encoded_store::store::{EncodedStore, PfError};
+use nv_stx_errors::{ErrorCode, NvStxError};
+use nv_stx_kernel::ids::{self, Storage};
+use nv_stx_kernel::resources::buffers::{HostPool, PoolConfig};
+use nv_stx_object_io::pipeline::engine::EngineLimits;
+use nv_stx_object_io::pipeline::get::{GetEngine, SnapshotSource};
+use nv_stx_object_io::pipeline::read::ReadConfig;
+use nv_stx_object_io::pipeline::stage::DEFAULT_RESPAWN;
+use nv_stx_types::DomainError;
+use nv_stx_types::id::{IdEntropy, SegmentKind};
+use tokio::runtime::Handle;
+use tokio::task::JoinHandle;
+use tokio::time::Instant;
+
+use crate::engines::{Hosted, OpenDriver, Sources};
+
+/// The read runtime's worker threads (built by `serve::run` only in a bed-config-source build with `bed_source`).
+pub(crate) const READ_WORKERS: NonZeroUsize = NonZeroUsize::MIN.saturating_add(3);
+
+/// One GET slot holds one whole record of the product PUT path, so no record it writes is ever
+/// `RecordLargerThanSlot`, and the read window is 1 MiB. Derived, never retyped.
+pub(crate) const GET_SLOT_BYTES: u64 = EngineLimits::DEFAULT.record_size;
+
+/// The GET engine's read path.
+pub(crate) const GET_READ: ReadConfig = ReadConfig {
+    read_workers: 2,
+    verify_workers: 2,
+    decode_workers: 1,
+    depth: 4,
+    max_streams: 4,
+    readahead: 2,
+    respawn: DEFAULT_RESPAWN,
+};
+
+/// The GET engine's lease pool: `max_streams × (readahead + 1)` slots (each stream's windows in flight plus the one
+/// lease its consumer holds) of [`GET_SLOT_BYTES`], about 48 MiB allocated once. Memory is fixed whatever the object
+/// length (SEAM-05 INV-IO-40); exhaustion fails a stream and never waits. No ResourcePreset budget exists yet for it.
+pub(crate) const GET_POOL: PoolConfig = PoolConfig {
+    slots: 12,
+    slot_bytes: GET_SLOT_BYTES,
+    align: 4096,
+};
+
+const _: () =
+    assert!(GET_POOL.slots == 12 && GET_READ.max_streams * (GET_READ.readahead + 1) == 12);
+
+/// The longest one open pass may take before it is aborted (and not retried in this process).
+pub(crate) const POOL_OPEN_TIMEOUT: Duration = Duration::from_secs(10);
+/// The wait before a pass whose discovery failed is run again.
+pub(crate) const POOL_RETRY_INTERVAL: Duration = Duration::from_secs(10);
+
+/// A segment's sealing threshold: SEAM-04 §3.7's [ARCH] "initially 256 MiB to 1 GiB".
+#[cfg(feature = "bed-config-source")]
+const SEGMENT_TARGET_BYTES: u64 = 1 << 30;
+
+// D9 E5 owes: the digest of the artifact that contains CP-014 (SEAM-04 §3.21a `PackageDigest`). It reaches a segment
+// header only through a write, and no write path is hosted before E5 (the X7 PUT-refused-at-admit test guards it)
+#[cfg(feature = "bed-config-source")]
+const STUB_PROVIDER_DIGEST_UNTIL_E5: nv_stx_types::ArtifactDigest =
+    nv_stx_types::ArtifactDigest([0; 32]);
+
+// D9 E5 owes: S8 adoption reads the allocation's first segment generation; until then nothing writes a segment
+#[cfg(feature = "bed-config-source")]
+const STUB_FIRST_SEGMENT_GENERATION_UNTIL_S8: u64 = 1;
+
+/// CP-014's segment IDs, minted by the storage kernel (kind 0x0009) from the OS CSPRNG.
+pub(crate) struct KernelSegmentIds(SystemRandom);
+
+impl KernelSegmentIds {
+    pub(crate) fn new() -> Self {
+        Self(SystemRandom::new())
+    }
+}
+
+struct Csprng<'a>(&'a SystemRandom);
+
+impl IdEntropy for Csprng<'_> {
+    fn fill(&mut self, out: &mut [u8; 16]) -> Result<(), DomainError> {
+        // an unavailable CSPRNG yields no ID (SEAM-20 §3.6 `DM_INVALID_ID`), never zeros
+        self.0.fill(out).map_err(|_| DomainError::InvalidId)
+    }
+}
+
+impl SegmentIdSource for KernelSegmentIds {
+    fn segment_id(&self) -> Result<[u8; 16], PfError> {
+        // SEAM-02 INV-DM-24: 16 bytes from the OS CSPRNG through the storage kernel's minter, never derived, never zero
+        let id = ids::mint::<Storage, SegmentKind>(&mut Csprng(&self.0))?;
+        Ok(*id.as_bytes())
+    }
+}
+
+/// One registration row, keyed by its mount (§7 M4: `PoolRegistration` has no mount field). Deliberately no `Debug`:
+/// a mount is rendered only through [`mount_text`].
+#[derive(Clone)]
+pub(crate) struct ConfiguredRow {
+    pub(crate) mount: PathBuf,
+    /// The declared attachment class, checked against discovery before `open` (§8a).
+    pub(crate) declared: AttachmentClass,
+    pub(crate) cluster_id: [u8; 16],
+    pub(crate) node_id: [u8; 16],
+    pub(crate) pool_id: [u8; 16],
+    pub(crate) fs_uuid: [u8; 16],
+}
+
+impl ConfiguredRow {
+    /// The registration `open` checks, with the attachment discovery observed.
+    fn registration(&self, attachment: Attachment) -> PoolRegistration {
+        PoolRegistration {
+            cluster_id: self.cluster_id,
+            node_id: self.node_id,
+            pool_id: self.pool_id,
+            fs_uuid: self.fs_uuid,
+            attachment,
+        }
+    }
+
+    /// A bed file's pool row (SEAM-03 0.28 §3.16 item (e)).
+    #[cfg(feature = "bed-config-source")]
+    fn from_bed(
+        cluster: [u8; 16],
+        r: &nv_stx_cp_019_tikv_metadata::bed_source::BedPoolRow,
+    ) -> Self {
+        Self {
+            mount: r.mount.clone(),
+            declared: r.attachment,
+            cluster_id: cluster,
+            node_id: *r.node.as_bytes(),
+            pool_id: *r.pool.as_bytes(),
+            fs_uuid: r.fs_uuid,
+        }
+    }
+}
+
+/// A mount as log text: `Path`'s `Debug`, so a control character is escaped, never written raw (§8a, §8b LOW 3).
+pub(crate) fn mount_text(m: &Path) -> String {
+    format!("{m:?}")
+}
+
+/// The mount's row when exactly one row names it (what a refusal line carries before `row_for` chose a row).
+pub(crate) fn only_row<'a>(mount: &Path, rows: &'a [ConfiguredRow]) -> Option<&'a ConfiguredRow> {
+    let mut it = rows.iter().filter(|r| r.mount == mount);
+    match (it.next(), it.next()) {
+        (Some(r), None) => Some(r),
+        _ => None,
+    }
+}
+
+/// A refusal line's row fields: the row's pool ID (lowercase hex), its declared attachment class and the class
+/// discovery observed, each `none` when absent (SEAM-03 §3.16 (e): the line carries the row).
+pub(crate) fn refusal_fields(
+    row: Option<&ConfiguredRow>,
+    observed: Option<AttachmentClass>,
+) -> (String, String, String) {
+    let none = || "none".to_owned();
+    let (pool, declared) = row.map_or_else(
+        || (none(), none()),
+        |r| {
+            let hex = r.pool_id.iter().map(|b| format!("{b:02x}")).collect();
+            (hex, format!("{:?}", r.declared))
+        },
+    );
+    (
+        pool,
+        declared,
+        observed.map_or_else(none, |c| format!("{c:?}")),
+    )
+}
+
+/// The row a configured mount opens with, or why it opens with none (§7 M4, fail closed). `own_node` is storage's
+/// verified node (its admission decision): a row naming another node is refused, so the row's `node` is checked
+/// against a source independent of the operator-written `POOL.desc` (plan §10 MED-3).
+fn row_for<'a>(
+    mount: &Path,
+    rows: &'a [ConfiguredRow],
+    own_node: [u8; 16],
+) -> Result<&'a ConfiguredRow, &'static str> {
+    let mut it = rows.iter().filter(|r| r.mount == mount);
+    let row = match (it.next(), it.next()) {
+        (None, _) => return Err("no-registration-row"),
+        (Some(_), Some(_)) => return Err("duplicate-mount"),
+        (Some(r), None) => r,
+    };
+    if rows.iter().filter(|r| r.pool_id == row.pool_id).count() > 1 {
+        return Err("duplicate-pool");
+    }
+    if row.node_id != own_node {
+        return Err("foreign-node");
+    }
+    Ok(row)
+}
+
+/// The last refusal kind logged per mount, so each (mount, kind) transition is logged once.
+#[derive(Default)]
+pub(crate) struct RefusalLog {
+    last: HashMap<PathBuf, String>,
+}
+
+impl RefusalLog {
+    /// Whether `kind` is new for `mount`; records it.
+    pub(crate) fn transition(&mut self, mount: &Path, kind: &str) -> bool {
+        if self.last.get(mount).is_some_and(|k| k == kind) {
+            return false;
+        }
+        self.last.insert(mount.to_path_buf(), kind.to_owned());
+        true
+    }
+
+    fn opened(&mut self, mount: &Path) {
+        self.last.remove(mount);
+    }
+}
+
+/// Where the open pass gets its discovery records (`discover_host` on a node; a double in tests).
+pub(crate) trait Discover: Send + Sync + 'static {
+    /// One read-only discovery of the host (SEAM-04 §3.2); any failure fails the whole call.
+    fn discover(&self) -> Result<Vec<StorageDiscovery>, NvStxError>;
+}
+
+/// The node's own discovery: `/proc/self/mountinfo`, `/sys` and the udev database.
+#[cfg(feature = "bed-config-source")]
+pub(crate) struct HostDiscovery {
+    cluster: [u8; 16],
+}
+
+#[cfg(feature = "bed-config-source")]
+impl Discover for HostDiscovery {
+    fn discover(&self) -> Result<Vec<StorageDiscovery>, NvStxError> {
+        use nv_stx_cp_014_xfs_store::discovery::{HostRoots, discover_host};
+        discover_host(&HostRoots::card(), self.cluster)
+    }
+}
+
+/// The end of one open pass.
+pub(crate) enum Pass<P> {
+    /// Discovery failed: the pass is run again after [`POOL_RETRY_INTERVAL`].
+    DiscoveryFailed,
+    /// At least one configured pool was refused: SEAM-04 §3.4 `failed`, not retried before a restart.
+    NotOpen,
+    /// Every configured pool is open.
+    Opened(Vec<P>),
+}
+
+struct Inputs<L, D> {
+    lc: L,
+    discover: D,
+    mounts: Vec<PathBuf>,
+    rows: Vec<ConfiguredRow>,
+    own_node: [u8; 16],
+    log: Mutex<RefusalLog>,
+}
+
+impl<L, D> Inputs<L, D> {
+    fn log(&self) -> MutexGuard<'_, RefusalLog> {
+        self.log.lock().unwrap_or_else(PoisonError::into_inner)
+    }
+
+    /// One warn line per (mount, kind) transition: the kind, the mount reference and, once a row is chosen, the row's
+    /// pool ID and declared attachment class, plus the class discovery observed when there is one (SEAM-03 §3.16 (e));
+    /// never descriptor bytes.
+    fn refused(
+        &self,
+        mount: &Path,
+        kind: &str,
+        code: Option<ErrorCode>,
+        row: Option<&ConfiguredRow>,
+        observed: Option<AttachmentClass>,
+    ) {
+        if !self.log().transition(mount, kind) {
+            return;
+        }
+        let code = code.map_or_else(|| "none".to_owned(), |c| c.to_string());
+        let (pool, declared, observed) = refusal_fields(row, observed);
+        tracing::warn!(
+            mount = %mount_text(mount),
+            kind,
+            pool = %pool,
+            declared = %declared,
+            observed = %observed,
+            err.code = %code,
+            "storage: a configured pool is not opened (SEAM-04 §3.4); the role reads pools_not_open"
+        );
+    }
+
+    fn unknown_attachment(&self, mount: &Path, kind: &str, row: &ConfiguredRow) {
+        if self.log().transition(mount, kind) {
+            let (pool, declared, observed) =
+                refusal_fields(Some(row), Some(AttachmentClass::Unknown));
+            tracing::warn!(
+                mount = %mount_text(mount),
+                kind,
+                pool = %pool,
+                declared = %declared,
+                observed = %observed,
+                "storage: discovery cannot classify the pool's attachment; it opens only through the full §3.4 check"
+            );
+        }
+    }
+}
+
+/// A refused `open`'s kind: the never-rendered source's name (an `IdentityMismatch` or I/O step), else the code.
+fn open_refusal_kind(e: &PfError) -> String {
+    std::error::Error::source(e).map_or_else(|| e.code().to_string(), ToString::to_string)
+}
+
+async fn pass<L: PoolLifecycle, D: Discover>(inp: &Inputs<L, D>) -> Pass<L::Pool> {
+    let records = match inp.discover.discover() {
+        Ok(r) => r,
+        Err(e) => {
+            for m in &inp.mounts {
+                let row = only_row(m, &inp.rows);
+                inp.refused(m, "discovery-failed", Some(e.code()), row, None);
+            }
+            return Pass::DiscoveryFailed;
+        }
+    };
+    let mut opened = Vec::with_capacity(inp.mounts.len());
+    for mount in &inp.mounts {
+        let row = match row_for(mount, &inp.rows, inp.own_node) {
+            Ok(r) => r,
+            Err(kind) => {
+                // foreign-node and duplicate-pool have the mount's one row; no-row and duplicate-mount have none
+                inp.refused(mount, kind, None, only_row(mount, &inp.rows), None);
+                continue;
+            }
+        };
+        let observed = records
+            .iter()
+            .find(|d| Path::new(&d.mount_ref) == mount.as_path())
+            .map(|d| d.attachment.class());
+        let attachment = match check_attachment(row.declared, mount, &records) {
+            Ok((a, warn)) => {
+                if let Some(w) = warn {
+                    inp.unknown_attachment(mount, w.as_str(), row);
+                }
+                a
+            }
+            Err(r) => {
+                inp.refused(mount, r.as_str(), None, Some(row), observed);
+                continue;
+            }
+        };
+        // SEAM-04 INV-PF-10: the pool is used only after `open`'s full §3.4 verification and its `LOCK`
+        match inp.lc.open(mount, &row.registration(attachment)).await {
+            Ok(p) => {
+                inp.log().opened(mount);
+                tracing::info!(mount = %mount_text(mount), "storage: pool opened (SEAM-04 §3.21a)");
+                opened.push(p);
+            }
+            Err(e) => inp.refused(
+                mount,
+                &open_refusal_kind(&e),
+                Some(e.code()),
+                Some(row),
+                observed,
+            ),
+        }
+    }
+    if opened.len() == inp.mounts.len() {
+        Pass::Opened(opened)
+    } else {
+        Pass::NotOpen
+    }
+}
+
+enum State<P> {
+    Running {
+        task: JoinHandle<Pass<P>>,
+        deadline: Instant,
+    },
+    Waiting {
+        at: Instant,
+    },
+    Done,
+}
+
+/// The open pass's driver: spawned on the read runtime, bounded, retried only after a failed discovery.
+pub(crate) struct Opener<L: PoolLifecycle, D> {
+    inputs: Arc<Inputs<L, D>>,
+    read: Handle,
+    state: State<L::Pool>,
+}
+
+impl<L: PoolLifecycle, D: Discover> Opener<L, D> {
+    /// Spawns the first pass on `read` at once.
+    pub(crate) fn start(
+        lc: L,
+        discover: D,
+        mounts: Vec<PathBuf>,
+        rows: Vec<ConfiguredRow>,
+        own_node: [u8; 16],
+        read: Handle,
+    ) -> Self {
+        let mut o = Self {
+            inputs: Arc::new(Inputs {
+                lc,
+                discover,
+                mounts,
+                rows,
+                own_node,
+                log: Mutex::new(RefusalLog::default()),
+            }),
+            read,
+            state: State::Done,
+        };
+        o.spawn();
+        o
+    }
+
+    fn spawn(&mut self) {
+        let inputs = Arc::clone(&self.inputs);
+        let task = self.read.spawn(async move { pass(&inputs).await });
+        self.state = State::Running {
+            task,
+            deadline: Instant::now() + POOL_OPEN_TIMEOUT,
+        };
+    }
+
+    /// Resolves once, with every configured pool open; pending forever after a refusal, a timeout or an abort.
+    /// Cancel-safe: the pass, its deadline and the retry time live in `self`, never in the returned future.
+    pub(crate) async fn next_opened(&mut self) -> Vec<L::Pool> {
+        loop {
+            match &mut self.state {
+                State::Done => return std::future::pending().await,
+                State::Waiting { at } => {
+                    tokio::time::sleep_until(*at).await;
+                    self.spawn();
+                }
+                State::Running { task, deadline } => {
+                    let deadline = *deadline;
+                    let ended = tokio::select! {
+                        r = task => Some(r),
+                        () = tokio::time::sleep_until(deadline) => None,
+                    };
+                    match ended {
+                        Some(Ok(Pass::Opened(p))) => {
+                            self.state = State::Done;
+                            return p;
+                        }
+                        Some(Ok(Pass::DiscoveryFailed)) => {
+                            self.state = State::Waiting {
+                                at: Instant::now() + POOL_RETRY_INTERVAL,
+                            };
+                        }
+                        Some(Ok(Pass::NotOpen)) => self.state = State::Done,
+                        Some(Err(e)) => {
+                            tracing::error!(err.code = "ERR_INTERNAL", error = %e, "storage: the open pass ended abnormally; the role reads pools_not_open");
+                            self.state = State::Done;
+                        }
+                        None => {
+                            self.abort();
+                            tracing::error!(
+                                err.code = "ERR_DEADLINE_EXCEEDED",
+                                timeout_s = POOL_OPEN_TIMEOUT.as_secs(),
+                                "storage: the open pass did not finish in time and is not retried in this process; the role reads pools_not_open"
+                            );
+                        }
+                    }
+                }
+            }
+        }
+    }
+
+    /// Aborts a pass in flight (at stop or timeout). A pass blocked in I/O ends later; whatever it opened is dropped
+    /// then, which closes its `LOCK` fd and releases the `flock`.
+    pub(crate) fn abort(&mut self) {
+        if let State::Running { task, .. } = &self.state {
+            task.abort();
+        }
+        self.state = State::Done;
+    }
+
+    /// Whether the opener has nothing left to do (tests).
+    #[cfg(test)]
+    pub(crate) fn is_done(&self) -> bool {
+        matches!(self.state, State::Done)
+    }
+
+    /// Whether a retry is armed (tests).
+    #[cfg(test)]
+    pub(crate) fn is_waiting(&self) -> bool {
+        matches!(self.state, State::Waiting { .. })
+    }
+}
+
+/// What storage does with its pools once every one is open.
+pub(crate) trait Host<P> {
+    /// The bridge's sources, and what must live as long as the process.
+    fn host(&mut self, pools: Vec<P>) -> Hosted;
+}
+
+/// Hosts object-io's GET engine over the one open pool, on the read runtime.
+pub(crate) struct GetHost<M> {
+    meta: Option<M>,
+    read: Handle,
+    slots: PoolConfig,
+}
+
+impl<M> GetHost<M> {
+    pub(crate) fn new(meta: M, read: Handle) -> Self {
+        Self {
+            meta: Some(meta),
+            read,
+            slots: GET_POOL,
+        }
+    }
+
+    /// A host whose lease pool is `slots` instead of [`GET_POOL`] (tests: a pool that cannot be allocated).
+    #[cfg(test)]
+    pub(crate) fn with_slots(meta: M, read: Handle, slots: PoolConfig) -> Self {
+        Self {
+            meta: Some(meta),
+            read,
+            slots,
+        }
+    }
+}
+
+impl<M: SnapshotSource, P: EncodedStore + Send + Sync + 'static> Host<P> for GetHost<M> {
+    fn host(&mut self, mut pools: Vec<P>) -> Hosted {
+        let keep_pools = |pools: Vec<P>| Hosted {
+            sources: Sources::none(),
+            keep: Box::new(pools) as Box<dyn Any + Send>,
+        };
+        if pools.len() != 1 {
+            tracing::warn!(
+                pools = pools.len(),
+                "storage: the GET engine is hosted over exactly one open pool (lane nv-stx's Q3 ruling); the role reads engine_stage_no_worker"
+            );
+            return keep_pools(pools);
+        }
+        let (Some(meta), Some(store)) = (self.meta.take(), pools.pop()) else {
+            return keep_pools(pools);
+        };
+        let slots = match HostPool::new(self.slots) {
+            Ok(p) => p,
+            Err(e) => {
+                tracing::error!(err.code = "ERR_INTERNAL", error = ?e, "storage: the GET lease pool cannot be allocated; the role reads engine_stage_no_worker");
+                return keep_pools(vec![store]);
+            }
+        };
+        // object-io's precondition: the engine starts inside the runtime reserved for the read path
+        let engine = {
+            let _rt = self.read.enter();
+            GetEngine::start(meta, Arc::new(store), slots, GET_READ)
+        };
+        Hosted {
+            sources: Sources {
+                read: Some(engine.health()),
+                write: None,
+            },
+            keep: Box::new(engine),
+        }
+    }
+}
+
+/// The open pass and what follows it, as the step-8 loop drives them.
+pub(crate) struct Opening<L: PoolLifecycle, D, H> {
+    pub(crate) opener: Opener<L, D>,
+    pub(crate) host: H,
+}
+
+impl<L: PoolLifecycle, D: Discover, H: Host<L::Pool>> OpenDriver for Opening<L, D, H> {
+    async fn next(&mut self) -> Hosted {
+        let pools = self.opener.next_opened().await;
+        self.host.host(pools)
+    }
+
+    fn abort(&mut self) {
+        self.opener.abort();
+    }
+}
+
+/// The bed build's opening: CP-014's lifecycle over the bed file's pool rows, the GET engine over the shared
+/// `TikvAuthority`. Called after `READY=1`: the first pass is spawned on `read` here.
+#[cfg(feature = "bed-config-source")]
+pub(crate) fn bed_opening(
+    mounts: &[PathBuf],
+    bed: &crate::meta_host::BedMeta,
+    read: Handle,
+) -> Opening<
+    nv_stx_cp_014_xfs_store::lifecycle::XfsLifecycle,
+    HostDiscovery,
+    GetHost<crate::meta_host::SharedAuthority>,
+> {
+    use nv_stx_cp_014_xfs_store::discovery::HostRoots;
+    use nv_stx_cp_014_xfs_store::lifecycle::{XfsLifecycle, XfsLifecycleConfig};
+    use nv_stx_cp_014_xfs_store::store::BaselineRepr;
+    let src = bed.source.source();
+    let cluster = *src.cluster().as_bytes();
+    let rows = src
+        .pools()
+        .iter()
+        .map(|r| ConfiguredRow::from_bed(cluster, r))
+        .collect();
+    let lc = XfsLifecycle::new(XfsLifecycleConfig {
+        host: HostRoots::card(),
+        ids: Arc::new(KernelSegmentIds::new()),
+        repr: Arc::new(BaselineRepr),
+        provider_digest: STUB_PROVIDER_DIGEST_UNTIL_E5,
+        target_size_bytes: SEGMENT_TARGET_BYTES,
+        first_segment_generation: STUB_FIRST_SEGMENT_GENERATION_UNTIL_S8,
+    });
+    Opening {
+        opener: Opener::start(
+            lc,
+            HostDiscovery { cluster },
+            mounts.to_vec(),
+            rows,
+            bed.own_node,
+            read.clone(),
+        ),
+        host: GetHost::new(bed.meta.clone(), read),
+    }
+}
+
+#[cfg(test)]
+mod tests;

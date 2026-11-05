@@ -709,8 +709,8 @@ impl<M: SnapshotSource> GetEngine<M> {
     }
 
     /// The engine's health: `Ready` while every read-path stage has a live worker (`pipeline::health`).
-    /// nv-stx-storage's readiness bridge (`src/engines.rs`, D9 EXEC E2a) maps it onto the SEAM-19 `DataReady`; storage
-    /// hosts this engine from slice E2b.
+    /// nv-stx-storage's readiness bridge (`src/engines.rs`, D9 EXEC E2a) maps it onto the SEAM-19 `DataReady`; since
+    /// slice E2b storage hosts this engine over its one open pool (`src/pools.rs`).
     pub fn health(&self) -> tokio::sync::watch::Receiver<super::health::Health> {
         self.path.health()
     }

@@ -132,6 +132,33 @@ impl StorageDiscovery {
     }
 }
 
+/// What the pool was registered with (SEAM-03 routing state; §3.2 registration). `attachment` is the attachment
+/// observed at open, after the caller checked it against the registered class (§3.21a, 0.13).
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub struct PoolRegistration {
+    pub cluster_id: [u8; 16],
+    pub node_id: [u8; 16],
+    pub pool_id: [u8; 16],
+    pub fs_uuid: [u8; 16],
+    pub attachment: Attachment,
+}
+
+/// The `open` subset of §3.21 `PoolLifecycle` (§3.21a, 0.13): bind one registered pool on this node and return the
+/// store over it. Every §3.4 "before the first write" check runs before the first write, and the pool's exclusive
+/// `LOCK` is held for as long as the returned pool lives (INV-PF-10, INV-PF-36). Like the other §3.21a futures, v1
+/// does its blocking I/O on the polling thread.
+pub trait PoolLifecycle: Send + Sync + 'static {
+    type Pool: crate::store::EncodedStore;
+
+    /// Opens the pool `reg` names at `mount_ref`. `mount_ref` is a configuration reference, never an identity
+    /// (INV-PF-10): the mount is identified by what the opened descriptor reports.
+    fn open(
+        &self,
+        mount_ref: &std::path::Path,
+        reg: &PoolRegistration,
+    ) -> impl Future<Output = Result<Self::Pool, crate::store::PfError>> + Send;
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;

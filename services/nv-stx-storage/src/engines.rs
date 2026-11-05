@@ -1,8 +1,8 @@
 //! Storage as the engines' host (D9 EXEC slice E2a; plan `/var/tmp/nvstx-nv-stx5/plan-d9-e2.md`, lane nv-stx's
 //! scope-check rulings).
 //!
-//! What hosting object-io's engines requires of storage before any engine runs here (E2b hosts the GET engine, E5 the
-//! write path):
+//! What hosting object-io's engines requires of storage (since E2b the GET engine is hosted over the one open pool,
+//! `crate::pools`; E5 hosts the write path):
 //! - The process's panic policy is `Policy::Service` (`serve::run`, before any thread), so a panic inside a fail-stop
 //!   scope aborts the process and any other panic is contained (SEAM-01 §3.12, OD-WS-07).
 //! - [`fail_stop_opener`] is the scope opener object-io's write path takes (`WriteConfig::fail_stop`): object-io cannot
@@ -13,6 +13,7 @@
 //!
 //! - The readiness bridge B: the engines' `Health` becomes the role's SEAM-19 `DataReady` ([`spawn_readiness_bridge`]).
 //!   It stays in this process ([`DATA_READINESS_OFF_PROCESS`]) until the supervisor channel exists (WP-M0-08 task 5).
+//!   The step-8 loop respawns it once the pools are open and hosted ([`OpenDriver`], [`Hosted`]).
 //!
 //! Owed (recorded, not done here): the read path has no fail-stop wrap, which is right for host leases; when CP-015's
 //! registered read leases exist, its DMA-holding stages need the same wrap.
@@ -149,6 +150,65 @@ impl Sources {
     /// No engine hosted.
     pub(crate) fn none() -> Self {
         Self::default()
+    }
+}
+
+/// What hosting the opened pools gave the role (D9 E2b): the bridge's sources, and what must live as long as the
+/// process (the engine, or the open pools when none is hosted).
+#[cfg_attr(
+    not(all(feature = "provider-cp-014", any(test, feature = "bed-config-source"))),
+    allow(
+        dead_code,
+        reason = "built only by crate::pools, compiled with that module"
+    )
+)]
+pub(crate) struct Hosted {
+    pub(crate) sources: Sources,
+    pub(crate) keep: Box<dyn std::any::Any + Send>,
+}
+
+/// The open pass as the step-8 loop sees it (`crate::pools::Opening` in a bed-config-source build).
+pub(crate) trait OpenDriver {
+    /// Resolves once, when every configured pool is open and hosted; pending forever otherwise. Cancel-safe: the
+    /// step-8 `select!` drops it whenever another arm wins.
+    fn next(&mut self) -> impl std::future::Future<Output = Hosted>;
+    /// Stops a pass in flight (at stop).
+    fn abort(&mut self);
+}
+
+/// No registration source: nothing is opened, so the role reads `pools_not_open`.
+impl<T: OpenDriver> OpenDriver for Option<T> {
+    async fn next(&mut self) -> Hosted {
+        match self {
+            Some(d) => d.next().await,
+            None => std::future::pending().await,
+        }
+    }
+
+    fn abort(&mut self) {
+        if let Some(d) = self {
+            d.abort();
+        }
+    }
+}
+
+/// The driver of a build with no registration source (never constructed: such a build holds `None::<NoOpen>`).
+#[cfg_attr(
+    feature = "bed-config-source",
+    allow(
+        dead_code,
+        reason = "a bed-config-source build drives crate::pools::Opening"
+    )
+)]
+pub(crate) enum NoOpen {}
+
+impl OpenDriver for NoOpen {
+    async fn next(&mut self) -> Hosted {
+        match *self {}
+    }
+
+    fn abort(&mut self) {
+        match *self {}
     }
 }
 
@@ -341,9 +401,15 @@ mod tests {
         let _ = writeln!(std::io::stderr(), "{m}");
     }
 
-    /// Re-runs this test binary as a child running only [`child_entry`] with `case`; returns its output.
-    fn run_child(case: &str) -> Output {
-        Command::new(std::env::current_exe().unwrap())
+    /// The longest a child may run before the harness kills it (LOW 1).
+    const CHILD_BOUND: Duration = Duration::from_secs(60);
+
+    /// Re-runs this test binary as a child running only [`child_entry`] with `case` and `env`. The child is polled until
+    /// `bound`, then killed: `None` is a child that did not finish, a harness failure, never a pass. Its stderr is
+    /// drained by a reader thread, so a full pipe cannot stall the poll; stdout is not kept.
+    fn run_child_within(case: &str, env: &[(&str, &str)], bound: Duration) -> Option<Output> {
+        use std::io::Read as _;
+        let mut child = Command::new(std::env::current_exe().unwrap())
             .args([
                 "--exact",
                 "engines::tests::child_entry",
@@ -352,8 +418,46 @@ mod tests {
                 "1",
             ])
             .env(CHILD, case)
-            .output()
-            .expect("spawn the child (harness)")
+            .envs(env.iter().copied())
+            .stdout(std::process::Stdio::null())
+            .stderr(std::process::Stdio::piped())
+            .spawn()
+            .expect("spawn the child (harness)");
+        let mut pipe = child.stderr.take().expect("the child's stderr (harness)");
+        let reader = std::thread::spawn(move || {
+            let mut b = Vec::new();
+            let _ = pipe.read_to_end(&mut b);
+            b
+        });
+        let deadline = std::time::Instant::now() + bound;
+        let status = loop {
+            if let Some(s) = child.try_wait().expect("poll the child (harness)") {
+                break Some(s);
+            }
+            if std::time::Instant::now() >= deadline {
+                let _ = child.kill();
+                let _ = child.wait();
+                break None;
+            }
+            std::thread::sleep(Duration::from_millis(20));
+        };
+        let stderr = reader.join().unwrap_or_default();
+        status.map(|status| Output {
+            status,
+            stdout: Vec::new(),
+            stderr,
+        })
+    }
+
+    /// [`run_child_within`] with [`CHILD_BOUND`]; a child that runs past it fails the test as a harness failure.
+    fn run_child_env(case: &str, env: &[(&str, &str)]) -> Output {
+        run_child_within(case, env, CHILD_BOUND).unwrap_or_else(|| {
+            panic!("harness failure: the {case} child did not finish within {CHILD_BOUND:?}")
+        })
+    }
+
+    fn run_child(case: &str) -> Output {
+        run_child_env(case, &[])
     }
 
     fn lost(_: LostAt, _: &u32) -> &'static str {
@@ -390,32 +494,98 @@ mod tests {
             );
             let mut p = path.into_parts();
             p.input.send(0).await.unwrap();
-            let first = p.acks.next().await.expect("an ack").expect("no PathDown");
+            let first = tokio::time::timeout(ACK_BOUND, p.acks.next())
+                .await
+                .expect("an ack within the bound (harness)")
+                .expect("an ack")
+                .expect("no PathDown");
             assert_eq!(
                 first.result,
                 Err("lost"),
                 "the panicked object is answered lost"
             );
             p.input.send(1).await.unwrap();
-            let second = p.acks.next().await.expect("an ack").expect("no PathDown");
+            let second = tokio::time::timeout(ACK_BOUND, p.acks.next())
+                .await
+                .expect("an ack within the bound (harness)")
+                .expect("an ack")
+                .expect("no PathDown");
             assert_eq!(second.result, Ok(1));
             marker(NEXT_OBJECT_OK);
         });
     }
 
-    /// The child: does nothing unless the parent set [`CHILD`]. It installs the service policy, as `serve::run` does.
+    /// The child: does nothing unless the parent set [`CHILD`]. The `serve-run-policy` case branches before any install
+    /// (MED-2: only `serve::run` may install the policy there); every other case installs the service policy itself, as
+    /// `serve::run` does.
     #[test]
     fn child_entry() {
         let Ok(case) = std::env::var(CHILD) else {
             return;
         };
+        if case == "serve-run-policy" {
+            return child_serve_run_policy();
+        }
         nv_stx_runtime::install_panic_policy(nv_stx_runtime::Policy::Service).expect("install");
         marker(STARTED);
         match case.as_str() {
             "publish-panics" => child_path(true),
             "stage-panics" => child_path(false),
+            // LOW 1: a child that never finishes, for the harness bound's own test
+            "hang" => std::thread::sleep(Duration::from_secs(3600)),
             other => panic!("unknown child case {other}"),
         }
+    }
+
+    /// MED-2, the child: a real `serve::run` with a valid configuration and the malformed `NOTIFY_SOCKET` the parent
+    /// set. The start is refused (70) after the policy install and the runtime build, before any pool or socket file;
+    /// then the policy `serve::run` installed must be the service policy.
+    fn child_serve_run_policy() {
+        marker(STARTED);
+        let cfg = crate::config::tests::valid_config("e2b-med2");
+        assert_eq!(
+            crate::serve::run(&cfg),
+            70,
+            "the malformed NOTIFY_SOCKET refuses"
+        );
+        let e = nv_stx_runtime::install_panic_policy(nv_stx_runtime::Policy::Worker)
+            .expect_err("serve::run installed a policy");
+        assert_eq!(e.installed, nv_stx_runtime::Policy::Service);
+        marker(SERVICE_POLICY);
+    }
+
+    const SERVICE_POLICY: &str = "e2b-serve-run-installed-the-service-policy";
+    const ACK_BOUND: Duration = Duration::from_secs(10);
+
+    /// MED-2 (lane nv-stx's E2 condition, SEAM-01 §3.12): `serve::run` itself installs `Policy::Service` before any
+    /// thread. DENY half: a later install of another policy is refused with `installed: Service`; deleting the install
+    /// from `serve::run` turns this red (the child's `Worker` install would succeed).
+    #[test]
+    fn serve_run_installs_the_service_policy() {
+        let o = run_child_env("serve-run-policy", &[("NOTIFY_SOCKET", "relative/notify")]);
+        let err = stderr(&o);
+        assert!(
+            err.contains(STARTED),
+            "no data: the child never started: {err}"
+        );
+        assert!(o.status.success(), "child failed: {:?} {err}", o.status);
+        assert!(err.contains(SERVICE_POLICY), "{err}");
+    }
+
+    /// LOW 1: the harness bound fires. A child that never finishes is killed at the bound and reported as not finished
+    /// (a harness failure), never as a pass, and the harness returns well inside the bound plus its poll.
+    #[test]
+    fn a_hung_child_is_killed_at_the_bound() {
+        let t = std::time::Instant::now();
+        assert!(
+            run_child_within("hang", &[], Duration::from_secs(2)).is_none(),
+            "a hung child must not read as finished"
+        );
+        assert!(
+            t.elapsed() < Duration::from_secs(30),
+            "the bound held: {:?}",
+            t.elapsed()
+        );
     }
 
     const CONFIGURED: RoleFacts = RoleFacts {
@@ -570,36 +740,66 @@ mod tests {
     }
 
     /// The interim (XO ruling, WP-M0-08 task 5 lifts it): a role's data readiness goes nowhere outside this process
-    /// today. Storage names no supervisor socket anywhere in its sources, and the off-process constant is false; the
-    /// supervisor-channel work must flip both deliberately.
+    /// today. Storage names no supervisor socket, module or listener anywhere in its sources (SEAM-12's supervisor
+    /// listener row, ID 0x0005, has no nv-stx-net constant yet, so it is matched by value and by name); the readiness types are
+    /// named only where the bridge, the STATUS text and their tests live; and the off-process constant is false. The
+    /// supervisor-channel work must flip all of it deliberately. Every needle is built with `concat!`, so the scan never
+    /// finds this test's own source (D9 E2b MED-1).
     #[test]
     fn the_data_readiness_never_leaves_the_process_yet() {
-        const { assert!(!DATA_READINESS_OFF_PROCESS) };
+        // at runtime (`black_box` keeps it out of const evaluation): flipping the constant turns this test red rather
+        // than breaking the build
+        assert!(
+            !std::hint::black_box(DATA_READINESS_OFF_PROCESS),
+            "the data readiness leaves the process"
+        );
         let needles = [
             concat!("/run/nv-stx/", "supervisor"),
             concat!("supervisor", ".sock"),
+            concat!("nv_stx_runtime::", "supervisor"),
+            concat!("svc", ".supervisor"),
+            concat!("ListenerId", "(5)"),
+            concat!("ListenerId", "(0x0005)"),
+            concat!("ListenerId", "(0x5)"),
         ];
+        let types = [
+            concat!("Data", "Ready"),
+            concat!("Reason", "Code"),
+            concat!("Dependency", "Ref"),
+        ];
+        // relative to src/: the bridge and its tests, the step-8 loop, and the open-pass tests that read the readiness
+        let may_name_types = ["engines.rs", "serve.rs", "pools/tests.rs"];
         let src = std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("src");
-        let mut stack = vec![src];
-        let mut scanned = 0;
+        let mut stack = vec![src.clone()];
+        let mut scanned = Vec::new();
         while let Some(dir) = stack.pop() {
             for e in std::fs::read_dir(&dir).unwrap() {
                 let p = e.unwrap().path();
                 if p.is_dir() {
                     stack.push(p);
                 } else if p.extension().is_some_and(|x| x == "rs") {
-                    scanned += 1;
+                    let rel = p.strip_prefix(&src).unwrap().to_string_lossy().into_owned();
                     let text = std::fs::read_to_string(&p).unwrap();
                     for n in needles {
-                        assert!(!text.contains(n), "{} names {n}", p.display());
+                        assert!(!text.contains(n), "{rel} names {n}");
                     }
+                    if !may_name_types.contains(&rel.as_str()) {
+                        for t in types {
+                            assert!(!text.contains(t), "{rel} names {t}");
+                        }
+                    }
+                    scanned.push(rel);
                 }
             }
         }
-        assert!(
-            scanned > 5,
-            "the scan read storage's sources ({scanned} files)"
-        );
+        // harness: the scan read storage's sources, the allowlisted files among them, or it proves nothing
+        assert!(scanned.len() > 5, "the scan read {scanned:?}");
+        for f in may_name_types {
+            assert!(
+                scanned.iter().any(|s| s == f),
+                "harness: {f} not scanned: {scanned:?}"
+            );
+        }
     }
 
     /// STATUS shows the readiness as text, with its reasons, within the notifier's limit.

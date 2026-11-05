@@ -383,7 +383,10 @@ pub fn check_metadata(p: &Pkg, cat: &Catalogue, layers: &Layers, f: &mut Finding
         }
     }
     let role = p.meta_str("role").unwrap_or_default();
-    if (["service", "provider", "plugin", "tool"].contains(&role) || n == "nv-stx-kernel")
+    // the kernel owns no seam (SEAM-01 §3.5), and nor does its buffer broker crate (0.69, nv-stx's change 3)
+    if (["service", "provider", "plugin", "tool"].contains(&role)
+        || n == "nv-stx-kernel"
+        || n == "nv-stx-kernel-buffers")
         && !p.meta_list("seams-owned").is_empty()
     {
         f.err(format!(
@@ -1042,6 +1045,29 @@ mod tests {
         );
         check_metadata(&p, &cat, &layers, &mut f);
         assert!(f.has("seams-owned must be empty"), "{f:?}");
+    }
+
+    /// CT-WS-66 (SEAM-01 0.69, nv-stx's change 3): like the kernel, its buffer broker crate owns no seam. DENY: either
+    /// declaring `seams-owned`. PRESERVE: a library contract crate still owns its seam.
+    #[test]
+    fn ct_ws_66_the_kernel_crates_own_no_seam() {
+        let (cat, _) = fixture();
+        let layers = Layers::parse(include_str!("../../../schemas/workspace/layers.toml")).unwrap();
+        let lib = |name: &str| {
+            test_pkg(
+                name,
+                json!({"seams-owned":["SEAM-07"],"seams-consumed":[],"layer":"kernel","role":"library","unsafe-policy":"forbid","unsafe-modules":[],"targets":["portable"],"owner":"framework"}),
+                &[],
+            )
+        };
+        for name in ["nv-stx-kernel", "nv-stx-kernel-buffers"] {
+            let mut f = Findings::default();
+            check_metadata(&lib(name), &cat, &layers, &mut f);
+            assert!(f.has("seams-owned must be empty"), "{name}: {f:?}");
+        }
+        let mut f = Findings::default();
+        check_metadata(&lib("nv-stx-s3"), &cat, &layers, &mut f);
+        assert!(!f.has("seams-owned must be empty"), "{f:?}");
     }
 
     #[test]

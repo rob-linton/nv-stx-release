@@ -63,6 +63,9 @@ pub struct Decoder {
     state: State,
     line: Vec<u8>,
     owed: u64,
+    /// The `LengthMismatch` refused was a final chunk while decoded bytes were still owed (the body ended short), not
+    /// a chunk overrunning the declared length.
+    short: bool,
 }
 
 fn parse_hex_u64(s: &[u8]) -> Option<u64> {
@@ -108,12 +111,20 @@ impl Decoder {
             state: State::Header,
             line: Vec::with_capacity(MAX_HEADER_LINE),
             owed: decoded_len,
+            short: false,
         }
     }
 
     /// True after `End`.
     pub fn is_done(&self) -> bool {
         self.state == State::Done
+    }
+
+    /// After a [`ChunkError::LengthMismatch`]: true when the final chunk arrived while declared decoded bytes were
+    /// still owed (the body is short, SEAM-07 `S3_INCOMPLETE_BODY`), false when a chunk overran the declared length
+    /// (malformed framing).
+    pub fn ended_short(&self) -> bool {
+        self.short
     }
 
     /// Consume a prefix of `input` and report what it was. `(n, None)` means `n` bytes were taken and more input is
@@ -201,6 +212,7 @@ impl Decoder {
         }
         if size == 0 {
             if self.owed != 0 {
+                self.short = true;
                 return Err(ChunkError::LengthMismatch);
             }
             self.state = State::FinalCrlf { got: 0 };

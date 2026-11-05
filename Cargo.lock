@@ -2011,6 +2011,8 @@ dependencies = [
  "nv-stx-telemetry",
  "nv-stx-topology",
  "nv-stx-types",
+ "serde",
+ "serde_json",
  "tracing",
 ]
 
@@ -2059,6 +2061,10 @@ version = "0.1.0"
 
 [[package]]
 name = "nv-stx-billing"
+version = "0.1.0"
+
+[[package]]
+name = "nv-stx-buffer-seal"
 version = "0.1.0"
 
 [[package]]
@@ -2243,10 +2249,13 @@ name = "nv-stx-cp-021-s3"
 version = "0.1.0"
 dependencies = [
  "aws-lc-rs",
+ "nv-stx-errors",
  "nv-stx-locks",
  "nv-stx-s3",
  "nv-stx-scenarios",
  "nv-stx-types",
+ "tracing",
+ "zeroize",
 ]
 
 [[package]]
@@ -2393,12 +2402,22 @@ dependencies = [
  "nv-stx-alloc-count",
  "nv-stx-auth",
  "nv-stx-errors",
+ "nv-stx-kernel-buffers",
  "nv-stx-metadata",
  "nv-stx-mint-seal",
  "nv-stx-s3",
  "nv-stx-transport",
  "nv-stx-types",
  "tracing",
+]
+
+[[package]]
+name = "nv-stx-kernel-buffers"
+version = "0.1.0"
+dependencies = [
+ "nv-stx-buffer-seal",
+ "nv-stx-transport",
+ "nv-stx-types",
 ]
 
 [[package]]
@@ -2676,6 +2695,7 @@ version = "0.1.0"
 dependencies = [
  "nv-stx-dcbor",
  "nv-stx-errors",
+ "nv-stx-locks",
  "nv-stx-types",
  "zeroize",
 ]
@@ -2765,6 +2785,7 @@ name = "nv-stx-testkit"
 version = "0.1.0"
 dependencies = [
  "nv-stx-build",
+ "nv-stx-config",
  "nv-stx-errors",
  "regex",
  "rustix",
@@ -2787,6 +2808,7 @@ name = "nv-stx-transport"
 version = "0.1.0"
 dependencies = [
  "crc32c",
+ "nv-stx-buffer-seal",
  "nv-stx-format",
  "nv-stx-types",
  "rustix",

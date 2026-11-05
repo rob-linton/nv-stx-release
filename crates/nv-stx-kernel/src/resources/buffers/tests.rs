@@ -1,6 +1,12 @@
-//! The host buffer broker's tests (WP-D0-13 S1.2; nv-stx's list of 2 Nov 2026). Each refusal is paired with an
-//! acceptance on the same pool. Request contexts come from the kernel's own minting path
+//! The host buffer broker's tests through the kernel's public path (WP-D0-13 S1.2; nv-stx's list of 2 Nov 2026). Each
+//! refusal is paired with an acceptance on the same pool. Request contexts come from the kernel's own minting path
 //! (`authority::mint_request_context`), as every real grant's does.
+//!
+//! The broker is the kernel crate nv-stx-kernel-buffers, re-exported here (SEAM-01 0.69). Tests that read its private
+//! state moved with it and take their leases through its private `grant_scope`. Each of them that went through `grant`
+//! has a public-API twin here ("twin of …"), so the real grant path, from a kernel-minted context, is still exercised
+//! end to end. Where a moved test reads a freed slot through the ledger, its twin reads the next owner's `spare`
+//! region, the bytes that owner would get.
 #![allow(clippy::unwrap_used, clippy::expect_used, clippy::panic)]
 
 use super::*;
@@ -9,9 +15,14 @@ use crate::authority::{
 };
 use nv_stx_alloc_count::{CountingAlloc, count};
 use nv_stx_errors::Deadline;
-use nv_stx_types::context::{AccessClass, AdmissionRef, OperationCode, StorageFormatVersion};
+use nv_stx_transport::class::NarrowError;
+use nv_stx_transport::error::TransportError;
+use nv_stx_types::context::{
+    AccessClass, AdmissionRef, OperationCode, RequestContext, StorageFormatVersion,
+};
 use nv_stx_types::generation::{
-    AdmissionGeneration, CredentialGeneration, NamespaceEpoch, PolicyGeneration, ProfileVersion,
+    AdmissionGeneration, CredentialGeneration, ExecutionGeneration, NamespaceEpoch,
+    PolicyGeneration, ProfileVersion,
 };
 use nv_stx_types::id::{
     AdmissionId, ClusterId, CredentialId, NamespaceId, NamespaceProfileId, NodeId, PrincipalId,
@@ -23,6 +34,7 @@ use nv_stx_types::principal::{
 use nv_stx_types::profile::{NamespaceProfileRef, TrustClass};
 use nv_stx_types::scope::NamespaceScope;
 use nv_stx_types::topology::{ServiceInstanceRef, ServiceRole};
+use std::sync::Arc;
 use std::time::{Duration, Instant};
 
 // The kernel's unit-test binary counts allocations only inside `count`, per thread; every other test is unaffected.
@@ -103,18 +115,19 @@ fn pool(slots: u32, slot_bytes: u64) -> HostPool {
     .unwrap()
 }
 
-/// The free slot `i`'s window, read through the ledger (the bytes a next owner would get).
-fn free_window(p: &HostPool, i: u32) -> Vec<u8> {
-    let ledger = p.inner.ledger();
-    let mem = ledger.entries[i as usize].mem.as_deref().unwrap();
-    let off = mem.as_ptr().align_offset(p.inner.cfg.align);
-    mem[off..off + p.inner.cfg.slot_bytes as usize].to_vec()
+/// The bytes the next owner of a one-slot pool `p` would get: a fresh grant's whole `spare` region, read and
+/// released. The public stand-in for the broker crate's `free_window`.
+fn next_owner_window(p: &HostPool, slot_bytes: u64) -> Vec<u8> {
+    let mut l = p.grant(&ctx(9, 99), exec()).unwrap();
+    let bytes = l.spare(slot_bytes).unwrap().to_vec();
+    l.release();
+    bytes
 }
 
-/// Test 1. Reuse isolation. DENY: namespace B, granted the slot namespace A wrote and released, sees exactly its own
-/// `len`, and none of A's bytes, also after writing fewer bytes than A. PRESERVE: B reads back exactly what it wrote.
+/// Twin of Test 1 (reuse isolation). DENY: namespace B, granted the slot namespace A wrote and released, sees exactly
+/// its own `len`, and none of A's bytes in the rest of its window. PRESERVE: B reads back exactly what it wrote.
 #[test]
-fn reuse_isolation_b_never_sees_a_and_reads_back_its_own_bytes() {
+fn twin_reuse_isolation_b_never_sees_a_and_reads_back_its_own_bytes() {
     let p = pool(1, 4096);
     let mut a = p.grant(&ctx(1, 1), exec()).unwrap();
     a.write(&[0xA5; 1000]).unwrap();
@@ -127,45 +140,26 @@ fn reuse_isolation_b_never_sees_a_and_reads_back_its_own_bytes() {
     b.write(b"namespace-B").unwrap();
     assert_eq!(b.view(), b"namespace-B");
     assert_eq!(b.buf().len(), 11);
-    // the whole window holds no byte of A's (B wrote fewer bytes than A did)
+    // the rest of the window holds no byte of A's (B wrote fewer bytes than A did)
     assert!(
-        !b.core.window().contains(&0xA5),
+        !b.spare(4096 - 11).unwrap().contains(&0xA5),
         "an A byte survived the clear"
     );
 }
 
-/// Test 2. INV-TR-31. DENY: a stale (replayed) and a skipped ownership generation are refused with the slot unchanged
-/// and still grantable. PRESERVE: the next generation is accepted, and every real grant of one slot carries a strictly
-/// higher generation than the last.
+/// Twin of Test 2 (INV-TR-31), the half the public path can reach: every real grant of one slot carries a strictly
+/// higher ownership generation than the last. (The refusal of a presented stale or skipped generation needs the private
+/// `grant_scope`, and is tested in nv-stx-kernel-buffers.)
 #[test]
-fn stale_and_skipped_generations_are_refused_and_the_next_is_accepted() {
+fn twin_each_real_grant_of_a_slot_carries_the_next_generation() {
     let p = pool(1, 64);
     let c = ctx(1, 1);
-    let scope = |g: OwnershipGeneration| OwnerScope {
-        tenant: c.scope().tenant,
-        namespace: c.scope().namespace,
-        request: c.request_id(),
-        execution_gen: exec(),
-        owner_gen: g,
-    };
-    let first = p.grant(&c, exec()).unwrap();
-    assert_eq!(first.buf().slot().owner_gen().get(), 1);
-    first.release();
-    // generation 1 again (a replay) and generation 5 (a skip): both refused, nothing changes
-    for g in [1, 5] {
-        assert_eq!(
-            p.grant_scope(scope, Some(g)).err(),
-            Some(TransportError::StaleGeneration)
-        );
-        assert_eq!(p.available(), 1, "the slot stays free");
+    for want in 1..=3 {
+        let l = p.grant(&c, exec()).unwrap();
+        assert_eq!(l.buf().slot().owner_gen().get(), want);
+        l.release();
     }
-    assert_eq!(p.stats().stale_refused, 2);
-    // the next one is accepted
-    let second = p.grant_scope(scope, Some(2)).unwrap();
-    assert_eq!(second.buf().slot().owner_gen().get(), 2);
-    second.release();
-    let third = p.grant(&c, exec()).unwrap();
-    assert_eq!(third.buf().slot().owner_gen().get(), 3);
+    assert_eq!(p.stats().stale_refused, 0);
 }
 
 /// Test 3. DENY: a write or a spare region beyond the slot is refused and the lease is unchanged. PRESERVE: exactly
@@ -212,10 +206,10 @@ fn an_exhausted_pool_refuses_without_allocating_and_grants_after_a_release() {
     assert!(p.grant(&c, exec()).is_ok());
 }
 
-/// Test 5. INV-TR-05. After a release the slot's bytes read zero before the next grant, including bytes a provider
-/// wrote into a spare region beyond what was committed. PRESERVE: bytes past the high-water mark were never written.
+/// Twin of Test 5 (INV-TR-05). After a release the next owner's window reads zero, including bytes a provider wrote
+/// into a spare region beyond what was committed.
 #[test]
-fn a_released_slot_is_zero_including_uncommitted_spare_bytes() {
+fn twin_a_released_slot_is_zero_including_uncommitted_spare_bytes() {
     let p = pool(1, 256);
     let mut l = p.grant(&ctx(1, 1), exec()).unwrap();
     l.write(&[7; 40]).unwrap();
@@ -223,13 +217,14 @@ fn a_released_slot_is_zero_including_uncommitted_spare_bytes() {
     l.spare(100).unwrap().fill(9);
     l.commit(30).unwrap();
     assert_eq!(l.buf().len(), 70);
-    let i = l.index();
     l.release();
+    assert_eq!(p.stats().in_use, 0);
+    let next = next_owner_window(&p, 256);
+    assert_eq!(next.len(), 256);
     assert!(
-        free_window(&p, i).iter().all(|b| *b == 0),
+        next.iter().all(|b| *b == 0),
         "a written byte survived release"
     );
-    assert_eq!(p.stats().in_use, 0);
 }
 
 /// Test 6. MVP §18 L1229. With the counting allocator, a steady-state grant → write → view → release allocates
@@ -269,10 +264,11 @@ fn the_steady_state_grant_write_release_allocates_nothing() {
     control();
 }
 
-/// Test 7. Construction. DENY: an empty budget, an empty slot, a non-power-of-two alignment and an overflowing size are
-/// refused. PRESERVE: every slot window of a built pool is aligned and exactly `slot_bytes` long.
+/// Twin of Test 7 (construction). DENY: an empty budget, an empty slot, a non-power-of-two alignment and an
+/// overflowing size are refused. PRESERVE: every granted slot's window, seen through `spare` from `len` 0, is aligned
+/// and exactly `slot_bytes` long.
 #[test]
-fn construction_bounds_and_aligned_windows() {
+fn twin_construction_bounds_and_aligned_windows() {
     assert_eq!(
         PoolConfig::from_budget(100, 4096, 64),
         Err(PoolConfigError::ZeroSlots)
@@ -303,43 +299,14 @@ fn construction_bounds_and_aligned_windows() {
     let p = HostPool::new(cfg).unwrap();
     let mut held = Vec::new();
     for r in 1..=4 {
-        let l = p.grant(&ctx(1, r), exec()).unwrap();
-        let w = l.core.window();
+        let mut l = p.grant(&ctx(1, r), exec()).unwrap();
+        let index = l.index();
+        let w = l.spare(4096).unwrap();
         assert_eq!(w.len(), 4096);
-        assert_eq!(
-            w.as_ptr() as usize % 4096,
-            0,
-            "slot {} unaligned",
-            l.index()
-        );
+        assert_eq!(w.as_ptr() as usize % 4096, 0, "slot {index} unaligned");
+        assert_eq!(l.spare(4097).err(), Some(TransportError::DescriptorInvalid));
         held.push(l);
     }
-}
-
-/// The window offset is exact address arithmetic, checked to fit at construction (nv-stx's review LOW: `align_offset`
-/// may return `usize::MAX`). PRESERVE: for every address residue the offset is the distance to the next aligned
-/// address, `< align`, and the window fits a `slot + align - 1` block exactly. DENY: a block one byte short, a zero
-/// alignment, and a window ending past `usize::MAX` are refused, never assumed to fit.
-#[test]
-fn window_offset_is_exact_and_refuses_what_does_not_fit() {
-    let (align, slot) = (64usize, 4096usize);
-    let raw = slot + align - 1;
-    for addr in [0usize, 1, 63, 64, 65, 4096 + 1, usize::MAX - 62] {
-        let off = window_offset(addr, align, raw, slot).unwrap();
-        assert!(off < align, "addr {addr}: offset {off}");
-        assert_eq!(
-            addr.wrapping_add(off) % align,
-            0,
-            "addr {addr}: not aligned"
-        );
-        assert!(off + slot <= raw);
-    }
-    assert_eq!(window_offset(1, align, raw, slot), Some(63));
-    assert_eq!(window_offset(64, align, raw, slot), Some(0));
-    // DENY: one byte short of the worst case
-    assert_eq!(window_offset(1, align, raw - 1, slot), None);
-    assert_eq!(window_offset(1, 0, raw, slot), None);
-    assert_eq!(window_offset(1, align, usize::MAX, usize::MAX), None);
 }
 
 /// `{:?}` of a pool or a lease never prints slot bytes. DENY: a pattern written into a slot (leased, and after its
@@ -393,23 +360,22 @@ fn a_lease_carries_its_contexts_scope_and_request() {
     assert_eq!(b.buf().scope().execution_gen, exec());
 }
 
-/// A release after another thread panicked while holding the ledger lock still zeroes and returns the slot.
+/// Twin of the poisoning test, through the public path: a lease dropped while its thread panics (during the unwind)
+/// still zeroes and returns its slot. (Poisoning the ledger lock itself needs the private ledger, and is tested in
+/// nv-stx-kernel-buffers.)
 #[test]
-fn a_release_after_a_poisoning_panic_still_clears_and_frees_the_slot() {
+fn twin_a_lease_dropped_by_a_panicking_thread_still_clears_and_frees_the_slot() {
     let p = pool(1, 64);
     let mut l = p.grant(&ctx(1, 1), exec()).unwrap();
     l.write(&[8; 64]).unwrap();
-    let inner = Arc::clone(&p.inner);
-    let _ = std::thread::spawn(move || {
-        let _g = inner.ledger.lock().unwrap();
-        panic!("poison the ledger");
+    let joined = std::thread::spawn(move || {
+        let _held = l;
+        panic!("drop the lease in the unwind");
     })
     .join();
-    assert!(p.inner.ledger.is_poisoned());
-    let i = l.index();
-    l.release();
+    assert!(joined.is_err(), "the thread panicked");
     assert_eq!(p.available(), 1);
-    assert!(free_window(&p, i).iter().all(|b| *b == 0));
+    assert!(next_owner_window(&p, 64).iter().all(|b| *b == 0));
 }
 
 // ---- SEAM-09 0.12: the sealed record verifier on a kernel lease (CT-TR-56, CT-TR-57) ----
@@ -439,11 +405,11 @@ fn whole(bytes: &[u8]) -> RecordCheck<'static> {
     }
 }
 
-/// CT-TR-56, INV-TR-45. PRESERVE: a lease holding a record whose CRC matches becomes a `VerifiedLease` over the same
-/// slot, with the same scope and bytes. DENY: one flipped byte comes back as the unchanged `HostLease` with the CRC
-/// refusal, and dropping it zeroes and frees the slot (rule (d)).
+/// Twin of CT-TR-56 (INV-TR-45), through `grant(ctx)` and the re-exported types. PRESERVE: a lease holding a record
+/// whose CRC matches becomes a `VerifiedLease` over the same slot, with the same scope and bytes. DENY: one flipped
+/// byte comes back as the unchanged `HostLease` with the CRC refusal, and dropping it zeroes and frees the slot.
 #[test]
-fn ct_tr_56_a_lease_verifies_only_its_own_matching_bytes() {
+fn twin_ct_tr_56_a_lease_verifies_only_its_own_matching_bytes() {
     let p = pool(1, 8192);
     let rec = record(5000);
     let check = whole(&rec);
@@ -453,10 +419,9 @@ fn ct_tr_56_a_lease_verifies_only_its_own_matching_bytes() {
     let v = l.into_verified(&facts(5000), &check).unwrap();
     assert_eq!(v.view(), &rec[..]);
     assert_eq!(*v.buf().scope(), scope);
-    let i = v.index();
     drop(v);
     assert_eq!(p.available(), 1);
-    assert!(free_window(&p, i).iter().all(|b| *b == 0));
+    assert!(next_owner_window(&p, 8192).iter().all(|b| *b == 0));
 
     let mut bad = rec.clone();
     bad[2500] ^= 0x10;
@@ -468,14 +433,14 @@ fn ct_tr_56_a_lease_verifies_only_its_own_matching_bytes() {
     assert_eq!(p.available(), 0, "a refused lease still holds its slot");
     back.release();
     assert_eq!(p.available(), 1);
-    assert!(free_window(&p, i).iter().all(|b| *b == 0));
+    assert!(next_owner_window(&p, 8192).iter().all(|b| *b == 0));
 }
 
-/// CT-TR-57, INV-TR-46 and INV-TR-13. A narrowed `VerifiedLease` shows exactly its range and keeps the slot leased,
-/// unzeroed, for as long as it is held: no other request can be granted that slot. Once it is dropped the slot is
-/// zeroed and granted again. A range outside the lease is refused with the lease unchanged.
+/// Twin of CT-TR-57 (INV-TR-46 and INV-TR-13), through `grant(ctx)`. A narrowed `VerifiedLease` shows exactly its
+/// range and keeps the slot leased, unzeroed, for as long as it is held. Once it is dropped the slot is zeroed and
+/// granted again. A range outside the lease is refused with the lease unchanged.
 #[test]
-fn ct_tr_57_a_narrowed_lease_holds_its_slot_until_dropped() {
+fn twin_ct_tr_57_a_narrowed_lease_holds_its_slot_until_dropped() {
     let p = pool(1, 8192);
     let rec = record(6000);
     let mut l = p.grant(&ctx(1, 1), exec()).unwrap();
@@ -499,10 +464,9 @@ fn ct_tr_57_a_narrowed_lease_holds_its_slot_until_dropped() {
         Some(TransportError::Backpressure)
     ));
     assert_eq!(n.view(), &rec[1500..1510], "bytes intact while held");
-    let i = n.index();
     drop(n);
     assert_eq!(p.available(), 1);
-    assert!(free_window(&p, i).iter().all(|b| *b == 0));
+    assert!(next_owner_window(&p, 8192).iter().all(|b| *b == 0));
     assert!(p.grant(&ctx(2, 2), exec()).is_ok());
 }
 
