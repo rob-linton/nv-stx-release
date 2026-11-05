@@ -495,17 +495,30 @@ fn ct_tel_60_audit_ref_goldens_decode_and_reencode() {
 }
 
 /// CT-TEL-60 `AuditRef` DENY (0.15): every reference refusal is refused with the reference's reason, and its paired
-/// golden is accepted.
+/// golden is accepted. Every wrongly accepted refusal is collected before the test fails, so one run names all of
+/// them. Revision 3 (N2) pins the four refusals of a valid `external` position under T1, T2, S1 and J1: dropping
+/// them from the vectors fails here, not only in the reference's `--check`.
 #[test]
 fn ct_tel_60_audit_ref_refusals_refused_with_paired_golden() {
+    const EXTERNAL_UNDER_INTERNAL_KINDS: [&str; 4] = [
+        "refuse-ref-t1-external-position",
+        "refuse-ref-t2-external-position",
+        "refuse-ref-s1-external-position",
+        "refuse-ref-j1-external-position",
+    ];
     let v = ref_vectors();
     let mut n = 0;
+    let mut accepted = Vec::new();
+    let mut wrong_reason = Vec::new();
     for (name, c) in v.iter().filter(|(_, c)| is_refusal(c)) {
         let want = c.expect[0].strip_prefix("reject=").unwrap();
         let pair = c.expect[1].strip_prefix("pair=").unwrap();
         match decode_audit_ref(&c.bytes) {
-            Ok(_) => panic!("{name}: accepted, expected {want}"),
-            Err(e) => assert_eq!(e.reason(), want, "{name}"),
+            Ok(_) => accepted.push(format!("{name} (expected {want})")),
+            Err(e) if e.reason() != want => {
+                wrong_reason.push(format!("{name}: {} (expected {want})", e.reason()))
+            }
+            Err(_) => {}
         }
         let p = &v[pair];
         assert!(!is_refusal(p), "{name}: pair {pair} is a refusal");
@@ -515,7 +528,17 @@ fn ct_tel_60_audit_ref_refusals_refused_with_paired_golden() {
         );
         n += 1;
     }
-    assert!(n >= 48, "{n} AuditRef refusals");
+    assert!(
+        accepted.is_empty() && wrong_reason.is_empty(),
+        "accepted: {accepted:?}; wrong reason: {wrong_reason:?}"
+    );
+    for name in EXTERNAL_UNDER_INTERNAL_KINDS {
+        assert!(
+            v.get(name).is_some_and(is_refusal),
+            "{name}: missing from the vectors"
+        );
+    }
+    assert!(n >= 52, "{n} AuditRef refusals");
 }
 
 /// The bound both ways, from the contract's numbers (SEAM-18 §3.5; SEAM-08 §3.28 `AuditEvidence.persisted`): the

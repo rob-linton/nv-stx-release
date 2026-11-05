@@ -1134,6 +1134,12 @@ def ref_refusals(g):
         lambda v: v["external"].update(store=1))
     bad("refuse-ref-c1-store-verifier", "ref-external-console", "Invalid(position)",
         lambda v: v["external"].update(store=2))
+    # N2 (revision 3): a valid external position (store 1 passes the member rules) under a kind whose position is not
+    # external; only the kind's position check refuses it
+    bad("refuse-ref-t1-external-position", "ref-outbox", "Invalid(position)", swap("external", {"store": 1}))
+    bad("refuse-ref-t2-external-position", "ref-head", "Invalid(position)", swap("external", {"store": 1}))
+    bad("refuse-ref-s1-external-position", small, "Invalid(position)", swap("external", {"store": 1}))
+    bad("refuse-ref-j1-external-position", "ref-journal", "Invalid(position)", swap("external", {"store": 1}))
     bad("refuse-ref-event-id-zero", small, "Invalid(event_id)", lambda v: v.update(event_id=bytes(16)))
     bad("refuse-ref-event-id-absent", small, "Invalid(event_id)", lambda v: v.pop("event_id"))
     bad("refuse-ref-event-id-15", small, "Invalid(event_id)", lambda v: v.update(event_id=eid(2)[:15]))
