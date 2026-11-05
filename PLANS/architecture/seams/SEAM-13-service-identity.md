@@ -461,9 +461,10 @@ The request of §13 item 5 is answered.
      row puts the `0x0100` in its batch. Every batch this item covers holds its own floor record
      (`0x8013`, or `0x8021` for the binding rows: the binding and claim floors live in `0x8021`/`0x8020`, never
      duplicated in `0x8013`, §3.3 "Identity floors"). The store's own `tel.audit.reserve_tier_changed` event is not
-     Recovery-class: its class is `TierChange` (nv-stx's ruling, 5 November 2026), which SEAM-19 0.42 names (WP-D0-04
-     t3c-0, lane nv-stx3; XO ruling X3), and it carries no floor change. Under nv-stx's ruling Q-C4 (a) the store
-     refuses a tier-changed `0x0100` in any batch but its own tier-change batch, so no batch here carries one.
+     Recovery-class: its class is `TierChange` (nv-stx's ruling, 5 November 2026), owed in SEAM-19 0.42 (WP-D0-04
+     t3c-0, lane nv-stx3; XO ruling X3; §13 item 5), and it carries no floor change. Under nv-stx's ruling Q-C4 (a),
+     which t3c-0 implements, the store refuses a tier-changed `0x0100` in any batch but its own tier-change batch, so
+     no batch here carries one.
    - **Never past the budget.** The exemption lifts the tiers, never the budget. A Recovery batch may use the one
      shared 1 MiB reserve, and never more than the store's three shares together, 11 MiB in total (journal 4 MiB,
      audit 6 MiB, that reserve; three of the 16 MiB state budget's shares, SEAM-19 §3.20 budgets row). A batch the
