@@ -790,6 +790,7 @@ mod tests {
             kind: DepKind::Normal,
             optional: false,
             features: vec![],
+            default_features: true,
             first_party: false,
             vendored: true,
         });

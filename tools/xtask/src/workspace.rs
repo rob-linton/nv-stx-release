@@ -29,6 +29,8 @@ pub struct Dep {
     pub optional: bool,
     /// Features the edge enables directly.
     pub features: Vec<String>,
+    /// The edge keeps the dependency's default features (`uses_default_features`; false for `default-features = false`).
+    pub default_features: bool,
     /// A path dependency inside the repository (first-party), except vendored third-party source.
     pub first_party: bool,
     /// A path dependency into `vendor/rust/` (vendored third-party source, SEAM-01 INV-WS-51).
@@ -146,6 +148,17 @@ pub struct ThirdParty {
     pub vendored: bool,
 }
 
+/// One node of the root workspace's `cargo metadata` resolve (with `--all-features`, [`METADATA_ARGS`]).
+#[derive(Debug, Clone, Default)]
+pub struct ResolveNode {
+    /// The package's name.
+    pub name: String,
+    /// A first-party package (the rule of [`Workspace::pkgs`]: a path package under the root, not vendored).
+    pub first_party: bool,
+    /// Each resolved dependency: its package id and the kinds of the edge (`dep_kinds`; one edge may be several).
+    pub deps: Vec<(String, Vec<DepKind>)>,
+}
+
 /// The repository's first-party packages and the third-party packages they resolve to.
 #[derive(Debug, Clone, Default)]
 pub struct Workspace {
@@ -155,6 +168,8 @@ pub struct Workspace {
     pub pkgs: BTreeMap<String, Pkg>,
     /// Third-party packages by `name version`.
     pub third_party: BTreeMap<String, ThirdParty>,
+    /// The root workspace's resolve by package id (the nested `plugins/` workspace's is not read).
+    pub resolve: BTreeMap<String, ResolveNode>,
 }
 
 impl Workspace {
@@ -164,10 +179,10 @@ impl Workspace {
             root: root.to_path_buf(),
             ..Workspace::default()
         };
-        ws.add_metadata(&root.join("Cargo.toml"))?;
+        ws.add_metadata(&root.join("Cargo.toml"), true)?;
         let plugins = root.join("plugins/Cargo.toml");
         if plugins.exists() {
-            ws.add_metadata(&plugins)?;
+            ws.add_metadata(&plugins, false)?;
         }
         Ok(ws)
     }
@@ -187,7 +202,7 @@ impl Workspace {
         v
     }
 
-    fn add_metadata(&mut self, manifest: &Path) -> Result<()> {
+    fn add_metadata(&mut self, manifest: &Path, with_resolve: bool) -> Result<()> {
         let out = run_capture(
             Command::new(std::env::var("CARGO").unwrap_or_else(|_| "cargo".into()))
                 .args(METADATA_ARGS)
@@ -195,6 +210,8 @@ impl Workspace {
         )
         .with_context(|| format!("cargo metadata for {}", manifest.display()))?;
         let v: Value = serde_json::from_str(&out).context("parsing cargo metadata")?;
+        // package id -> (name, first-party), for the resolve below
+        let mut ids: BTreeMap<String, (String, bool)> = BTreeMap::new();
         for p in v["packages"].as_array().into_iter().flatten() {
             let name = p["name"].as_str().unwrap_or_default().to_owned();
             let version = p["version"].as_str().unwrap_or_default().to_owned();
@@ -214,7 +231,11 @@ impl Workspace {
             let vendor = self.root.join(VENDOR_RUST);
             // SEAM-01 INV-WS-51: a path package under vendor/rust/ is third-party, never first-party.
             let vendored = p["source"].is_null() && dir.starts_with(&vendor);
-            if p["source"].is_null() && dir.starts_with(&self.root) && !vendored {
+            let first_party = p["source"].is_null() && dir.starts_with(&self.root) && !vendored;
+            if let Some(id) = p["id"].as_str() {
+                ids.insert(id.to_owned(), (name.clone(), first_party));
+            }
+            if first_party {
                 let deps = p["dependencies"]
                     .as_array()
                     .into_iter()
@@ -228,6 +249,7 @@ impl Workspace {
                         },
                         optional: d["optional"].as_bool().unwrap_or(false),
                         features: strs(&d["features"]),
+                        default_features: d["uses_default_features"].as_bool().unwrap_or(true),
                         first_party: d["path"].as_str().is_some_and(|x| {
                             Path::new(x).starts_with(&self.root)
                                 && !Path::new(x).starts_with(&vendor)
@@ -272,7 +294,85 @@ impl Workspace {
                 self.third_party.insert(format!("{name} {version}"), tp);
             }
         }
+        if with_resolve {
+            let nodes = v["resolve"]["nodes"]
+                .as_array()
+                .context("cargo metadata has no resolve")?;
+            for n in nodes {
+                let id = n["id"].as_str().unwrap_or_default().to_owned();
+                let (name, first_party) = ids
+                    .get(&id)
+                    .cloned()
+                    .with_context(|| format!("resolve node {id} is no package"))?;
+                let deps = n["deps"]
+                    .as_array()
+                    .into_iter()
+                    .flatten()
+                    .map(|d| {
+                        let kinds = d["dep_kinds"]
+                            .as_array()
+                            .into_iter()
+                            .flatten()
+                            .map(|k| match k["kind"].as_str() {
+                                Some("dev") => DepKind::Dev,
+                                Some("build") => DepKind::Build,
+                                _ => DepKind::Normal,
+                            })
+                            .collect();
+                        (d["pkg"].as_str().unwrap_or_default().to_owned(), kinds)
+                    })
+                    .collect();
+                self.resolve.insert(
+                    id,
+                    ResolveNode {
+                        name,
+                        first_party,
+                        deps,
+                    },
+                );
+            }
+        }
         Ok(())
+    }
+
+    /// The first-party packages a build of the first-party package `start` compiles: `start` and every first-party
+    /// package reached from it over normal and build edges of the resolve (never dev edges), through third-party
+    /// packages too. Derived from cargo's resolve, never from a hand list. `None` when `start` is no first-party node of
+    /// the resolve. The resolve is `--all-features`, so this is a superset of any one configuration's.
+    pub fn fp_build_closure(&self, start: &str) -> Option<BTreeSet<String>> {
+        let mut stack: Vec<&str> = self
+            .resolve
+            .iter()
+            .filter(|(_, n)| n.first_party && n.name == start)
+            .map(|(id, _)| id.as_str())
+            .collect();
+        if stack.is_empty() {
+            return None;
+        }
+        let mut seen = BTreeSet::new();
+        while let Some(id) = stack.pop() {
+            if !seen.insert(id) {
+                continue;
+            }
+            let Some(n) = self.resolve.get(id) else {
+                continue;
+            };
+            for (dep, kinds) in &n.deps {
+                if kinds
+                    .iter()
+                    .any(|k| matches!(k, DepKind::Normal | DepKind::Build))
+                {
+                    stack.push(dep);
+                }
+            }
+        }
+        Some(
+            seen.into_iter()
+                .filter_map(|id| self.resolve.get(id))
+                .filter(|n| n.first_party)
+                .map(|n| n.name.clone())
+                .collect(),
+        )
     }
 
     /// Transitive first-party closure of `start` over normal dependencies (including `start`).
@@ -324,6 +424,7 @@ pub fn test_pkg(name: &str, meta: Value, deps: &[&str]) -> Pkg {
                         .filter(|x| !x.is_empty())
                         .map(str::to_owned)
                         .collect(),
+                    default_features: true,
                     first_party: n.starts_with("nv-stx") || n == "xtask",
                     vendored: false,
                 }

@@ -499,16 +499,37 @@ impl CanaryRow {
 }
 
 /// The cargo `--config` value that turns debug assertions off in one package of the `dev` profile (SEAM-01
-/// INV-WS-66). A `cfg(debug_assertions)` gate is evaluated in its own crate, so the canary turns them off in each owner
-/// only: the canary crate and `cargo rustc --profile check` both build with the `dev` profile, and the rest of their
-/// graphs keep their dev artifacts. A profile-wide switch rebuilt the whole third-party graph a second time (2.08× the
-/// cold canary's disk, SEAM-01 0.75 plan §16). That it reaches the owner and the bin is proven by the mutants
-/// M-WIDEN-PROF and M-WIDEN-BIN, not by reasoning.
+/// INV-WS-66). A `cfg(debug_assertions)` is evaluated in the crate being compiled, and a gate's outcome can be decided
+/// there or in a crate it expands code from: a `macro_rules!` whose arms are chosen by `cfg(debug_assertions)` in a
+/// first-party dependency of the owner (/check-security MED at 37507f4f2, probe M-WIDEN-DEPMACRO). So the canary turns
+/// them off in every first-party package of each owner's normal and build closure ([`debug_assertions_off_packages`]),
+/// never profile-wide: a profile-wide switch rebuilt the whole third-party graph a second time (2.08× the cold
+/// canary's disk, SEAM-01 0.75 plan §16). A named package override wins over `build-override`, so it also reaches a
+/// first-party build script or proc macro of the closure. That it reaches the owner, the bin and a dependency's macro is
+/// proven by the mutants M-WIDEN-PROF, M-WIDEN-BIN and M-WIDEN-DEPMACRO, not by reasoning.
 pub(crate) fn debug_assertions_off(pkg: &str) -> String {
     format!(
         "profile.dev.package.{}.debug-assertions=false",
         toml::Value::String(pkg.to_owned())
     )
+}
+
+/// SEAM-01 INV-WS-66: the packages whose debug assertions the canary's off configurations turn off for `owners`: the
+/// union of each owner's first-party normal and build closure ([`Workspace::fp_build_closure`], from cargo metadata's
+/// resolve), sorted. The third-party graph is left alone. An owner with no node in the resolve is an error, never an
+/// empty list (which would make every off configuration its on twin).
+pub(crate) fn debug_assertions_off_packages(
+    ws: &Workspace,
+    owners: &[&str],
+) -> Result<Vec<String>> {
+    let mut v = BTreeSet::new();
+    for o in owners {
+        let c = ws.fp_build_closure(o).with_context(|| {
+            format!("seal canary: owner {o} is no first-party node of cargo metadata's resolve")
+        })?;
+        v.extend(c);
+    }
+    Ok(v.into_iter().collect())
 }
 
 /// The owner-feature axis of a sealed configuration.
@@ -530,7 +551,8 @@ pub(crate) enum OwnerFeatures {
 pub(crate) struct SealedConfig {
     /// The owners' features.
     pub(crate) features: OwnerFeatures,
-    /// Debug assertions on (the `dev` profile as it is), else off in each owner ([`debug_assertions_off`]).
+    /// Debug assertions on (the `dev` profile as it is), else off in each owner's first-party closure
+    /// ([`debug_assertions_off_packages`]).
     pub(crate) debug_assertions: bool,
 }
 
@@ -595,17 +617,24 @@ impl SealedConfig {
     }
 }
 
+/// One member feature set of an owner ([`member_feature_sets`]).
+#[derive(Debug, Clone, PartialEq, Eq, PartialOrd, Ord)]
+pub(crate) struct MemberSet {
+    /// The non-sealed owner features the edge names, sorted (never `default`).
+    pub(crate) features: Vec<String>,
+    /// The owner's default features stay on. False only when the edge says `default-features = false`, names no
+    /// `default`, and the owner declares a `default` feature (otherwise defaults on and off are the same build).
+    pub(crate) defaults: bool,
+}
+
 /// SEAM-01 INV-WS-66 (the XO's condition 2 on HIGH-1): an owner's member feature sets, the distinct sets of non-sealed
 /// owner features that a root-workspace member's normal or build edge names on it (cargo metadata's dependency
-/// features), except the empty set (the defaults, S1/S3) and the wide set (S2/S4). Sorted by size, then by name. A
-/// gate that opens only on such a mix (`all(feature = "keys", not(feature = "object"))`) compiles in one of them.
-/// Not covered: a set that arises only from a member's own feature forwarding to the owner, a transitive enable, or the
-/// union `dist` resolves for one artifact.
-pub(crate) fn member_feature_sets(
-    ws: &Workspace,
-    layers: &Layers,
-    owner: &str,
-) -> Vec<Vec<String>> {
+/// features), each with the edge's `default-features` (/check-security LOW-1 at 37507f4f2), except the owner's
+/// defaults alone (S1/S3) and the wide set with defaults (S2/S4). Sorted by size, then by name, then defaults off
+/// first. A gate that opens only on such a mix (`all(feature = "keys", not(feature = "object"))`, or a default feature
+/// off) compiles in one of them. Not covered: a set that arises only from a member's own feature forwarding to the
+/// owner, a transitive enable, or the union `dist` resolves for one artifact.
+pub(crate) fn member_feature_sets(ws: &Workspace, layers: &Layers, owner: &str) -> Vec<MemberSet> {
     use crate::workspace::DepKind;
     let sealed = sealed_keys(layers);
     let plugins = ws.root.join("plugins");
@@ -614,7 +643,11 @@ pub(crate) fn member_feature_sets(
         .get(owner)
         .map(|p| pkg_non_sealed_features(p, &sealed).into_iter().collect())
         .unwrap_or_default();
-    let mut sets: BTreeSet<(usize, Vec<String>)> = BTreeSet::new();
+    let has_default = ws
+        .pkgs
+        .get(owner)
+        .is_some_and(|p| p.features.contains_key("default"));
+    let mut sets: BTreeSet<(usize, MemberSet)> = BTreeSet::new();
     for p in ws.pkgs.values().filter(|p| !p.dir.starts_with(&plugins)) {
         for d in p.deps.iter().filter(|d| {
             d.name == owner && d.first_party && matches!(d.kind, DepKind::Normal | DepKind::Build)
@@ -625,9 +658,19 @@ pub(crate) fn member_feature_sets(
                 .filter(|f| f.as_str() != "default" && !sealed.contains(&format!("{owner}/{f}")))
                 .cloned()
                 .collect();
-            if !set.is_empty() && set != wide {
-                sets.insert((set.len(), set.into_iter().collect()));
+            // SEAM-01 INV-WS-66: an edge with `default-features = false` is applied without the defaults (LOW-1)
+            let defaults =
+                d.default_features || d.features.iter().any(|f| f == "default") || !has_default;
+            if defaults && (set.is_empty() || set == wide) {
+                continue;
             }
+            sets.insert((
+                set.len(),
+                MemberSet {
+                    features: set.into_iter().collect(),
+                    defaults,
+                },
+            ));
         }
     }
     sets.into_iter().map(|(_, s)| s).collect()
@@ -648,13 +691,14 @@ pub(crate) fn member_feature_name(k: usize) -> String {
     format!("member{k}")
 }
 
-/// The cargo arguments of one `Lib`-rows canary run (the generated crate): its `wide`, `member<k>` and `unsealed`
-/// features, and debug assertions off in each of `owners`. `ct_ws_76_seal_canary_arguments_are_pinned` pins them.
+/// The cargo arguments of one `Lib`-rows canary run (the generated crate): exactly one of its `base`, `wide`,
+/// `member<k>` and `unsealed` features, and debug assertions off in each package of `da_off` (the owners' first-party
+/// closures, [`debug_assertions_off_packages`]). `ct_ws_76_seal_canary_arguments_are_pinned` pins them.
 pub(crate) fn canary_lib_args(
     manifest: &Path,
     target: &Path,
     run: CanaryRun,
-    owners: &[String],
+    da_off: &[String],
 ) -> Vec<String> {
     let mut args: Vec<String> = ["check", "--offline", MESSAGE_FORMAT, "--manifest-path"]
         .iter()
@@ -665,16 +709,15 @@ pub(crate) fn canary_lib_args(
     args.push(target.display().to_string());
     match run {
         CanaryRun::Sealed(c) => {
-            match c.features {
-                OwnerFeatures::Default => {}
-                OwnerFeatures::Wide => args.extend(["--features".to_owned(), "wide".to_owned()]),
-                OwnerFeatures::Member(k) => {
-                    args.extend(["--features".to_owned(), member_feature_name(k)])
-                }
-            }
+            let f = match c.features {
+                OwnerFeatures::Default => "base".to_owned(),
+                OwnerFeatures::Wide => "wide".to_owned(),
+                OwnerFeatures::Member(k) => member_feature_name(k),
+            };
+            args.extend(["--features".to_owned(), f]);
             if !c.debug_assertions {
-                for o in owners {
-                    args.extend(["--config".to_owned(), debug_assertions_off(o)]);
+                for p in da_off {
+                    args.extend(["--config".to_owned(), debug_assertions_off(p)]);
                 }
             }
         }
@@ -683,17 +726,27 @@ pub(crate) fn canary_lib_args(
     args
 }
 
+/// The packages a `BinPrivate` run turns debug assertions off in, and the owner's feature sets.
+#[derive(Debug, Clone, Copy)]
+pub(crate) struct BinSets<'a> {
+    /// The owner's [`pkg_non_sealed_features`].
+    pub(crate) wide: &'a [String],
+    /// The owner's [`member_feature_sets`].
+    pub(crate) members: &'a [MemberSet],
+    /// The owner's first-party closure ([`debug_assertions_off_packages`]).
+    pub(crate) da_off: &'a [String],
+}
+
 /// The cargo arguments of one `BinPrivate` canary run: `cargo rustc --profile check` of the owner's bin with the
-/// canary cfg; `wide` is the owner's [`pkg_non_sealed_features`], `members` its [`member_feature_sets`],
-/// `sealed_feature` its sealed feature (bare name).
+/// canary cfg; `sealed_feature` is its sealed feature (bare name). A member set without the defaults adds
+/// `--no-default-features`.
 pub(crate) fn canary_bin_args(
     owner: &str,
     bin: &str,
     target: &Path,
     run: CanaryRun,
     sealed_feature: &str,
-    wide: &[String],
-    members: &[Vec<String>],
+    sets: BinSets<'_>,
 ) -> Vec<String> {
     let mut args: Vec<String> = [
         "rustc",
@@ -713,19 +766,24 @@ pub(crate) fn canary_bin_args(
     args.push(target.display().to_string());
     match run {
         CanaryRun::Sealed(c) => {
-            let set: &[String] = match c.features {
-                OwnerFeatures::Default => &[],
-                OwnerFeatures::Wide => wide,
+            let (set, defaults): (&[String], bool) = match c.features {
+                OwnerFeatures::Default => (&[], true),
+                OwnerFeatures::Wide => (sets.wide, true),
                 OwnerFeatures::Member(k) => k
                     .checked_sub(1)
-                    .and_then(|i| members.get(i))
-                    .map_or(&[], Vec::as_slice),
+                    .and_then(|i| sets.members.get(i))
+                    .map_or((&[], true), |m| (m.features.as_slice(), m.defaults)),
             };
+            if !defaults {
+                args.push("--no-default-features".to_owned());
+            }
             if !set.is_empty() {
                 args.extend(["--features".to_owned(), set.join(",")]);
             }
             if !c.debug_assertions {
-                args.extend(["--config".to_owned(), debug_assertions_off(owner)]);
+                for p in sets.da_off {
+                    args.extend(["--config".to_owned(), debug_assertions_off(p)]);
+                }
             }
         }
         CanaryRun::Unsealed => args.extend(["--features".to_owned(), sealed_feature.to_owned()]),
@@ -952,16 +1010,24 @@ pub(crate) struct CanaryCrate {
     pub(crate) lib: String,
     /// Each `Lib` row: its `DEV_ONLY_CONSTRUCTORS` row and its line in `lib`.
     pub(crate) rows: Vec<(crate::layers::DevOnlyConstructor, u64)>,
-    /// The `unsealed` feature's entries: the sealed keys of the `Lib` rows, sorted.
+    /// The `base` feature's entries (S1, S3): `<owner>/default` for each `Lib` owner that declares a `default` feature,
+    /// sorted. Such an owner's dependency says `default-features = false`, so every feature below lists `base`'s entry
+    /// for it unless the configuration turns its defaults off (/check-security LOW-1). Empty on today's tree.
+    pub(crate) base: Vec<String>,
+    /// The `unsealed` feature's entries: the sealed keys of the `Lib` rows and `base`, sorted.
     pub(crate) unsealed: Vec<String>,
     /// The `wide` feature's entries: `<owner>/<feature>` for every non-sealed feature of every `Lib` owner
-    /// ([`pkg_non_sealed_features`]), sorted. Never a `[mint.dev-only]` key, never `default`.
+    /// ([`pkg_non_sealed_features`]) and `base`, sorted. Never a `[mint.dev-only]` key.
     pub(crate) wide: Vec<String>,
     /// The `member<k>` features' entries, k = 1..: `<owner>/<feature>` of each `Lib` owner's k-th
-    /// [`member_feature_sets`] entry, for the owners that have one; sorted.
+    /// [`member_feature_sets`] entry, for the owners that have one, and `base`'s entry of every owner whose k-th
+    /// configuration keeps its defaults; sorted.
     pub(crate) members: Vec<Vec<String>>,
-    /// The `Lib` owners, sorted: each gets debug assertions off in S3, S4 and the `M<k>` off runs.
+    /// The `Lib` owners, sorted.
     pub(crate) owners: Vec<String>,
+    /// The packages whose debug assertions S3, S4 and the `M<k>` off runs turn off: the owners' first-party
+    /// closures ([`debug_assertions_off_packages`]).
+    pub(crate) da_off: Vec<String>,
 }
 
 /// Builds the canary crate from `DEV_ONLY_CONSTRUCTORS`, the owners' directories and features in `ws`, and the
@@ -1008,31 +1074,62 @@ pub(crate) fn canary_crate(ws: &Workspace, layers: &Layers) -> Result<CanaryCrat
          [package]\nname = \"{CANARY_PACKAGE}\"\nversion = \"0.0.0\"\nedition = \"2024\"\npublish = false\n\n\
          [lib]\npath = \"src/lib.rs\"\n\n[dependencies]\n"
     );
+    // SEAM-01 INV-WS-66: an owner with a `default` feature is a `default-features = false` dependency, its defaults
+    // named by every configuration that keeps them (/check-security LOW-1)
+    let has_default = |o: &str| {
+        ws.pkgs
+            .get(o)
+            .is_some_and(|p| p.features.contains_key("default"))
+    };
     for (name, dir) in &deps {
-        manifest.push_str(&format!("{} = {{ path = {} }}\n", quote(name), quote(dir)));
+        let nodef = if has_default(name) {
+            ", default-features = false"
+        } else {
+            ""
+        };
+        manifest.push_str(&format!(
+            "{} = {{ path = {}{nodef} }}\n",
+            quote(name),
+            quote(dir)
+        ));
     }
+    let base: BTreeSet<String> = deps
+        .keys()
+        .filter(|o| has_default(o))
+        .map(|o| format!("{o}/default"))
+        .collect();
+    unsealed.extend(base.iter().cloned());
+    wide.extend(base.iter().cloned());
     let unsealed: Vec<String> = unsealed.into_iter().collect();
     let wide: Vec<String> = wide.into_iter().collect();
     // SEAM-01 INV-WS-66: member configuration k takes each owner's k-th member feature set
-    let mut members: Vec<BTreeSet<String>> = Vec::new();
-    for owner in deps.keys() {
-        for (i, set) in member_feature_sets(ws, layers, owner)
-            .into_iter()
-            .enumerate()
-        {
-            if members.len() <= i {
-                members.push(BTreeSet::new());
-            }
-            members[i].extend(set.into_iter().map(|f| format!("{owner}/{f}")));
-        }
-    }
-    let members: Vec<Vec<String>> = members
-        .into_iter()
-        .map(|s| s.into_iter().collect())
+    let owner_sets: Vec<(&str, Vec<MemberSet>)> = deps
+        .keys()
+        .map(|o| (*o, member_feature_sets(ws, layers, o)))
         .collect();
+    let n = owner_sets.iter().map(|(_, s)| s.len()).max().unwrap_or(0);
+    let members: Vec<Vec<String>> = (0..n)
+        .map(|i| {
+            let mut m = BTreeSet::new();
+            for (o, sets) in &owner_sets {
+                let defaults = sets.get(i).is_none_or(|s| s.defaults);
+                if let Some(s) = sets.get(i) {
+                    m.extend(s.features.iter().map(|f| format!("{o}/{f}")));
+                }
+                if defaults && has_default(o) {
+                    m.insert(format!("{o}/default"));
+                }
+            }
+            m.into_iter().collect()
+        })
+        .collect();
+    let base: Vec<String> = base.into_iter().collect();
+    let owner_names: Vec<&str> = deps.keys().copied().collect();
+    let da_off = debug_assertions_off_packages(ws, &owner_names)?;
     let list = |v: &[String]| v.iter().map(|k| quote(k)).collect::<Vec<_>>().join(", ");
     manifest.push_str(&format!(
-        "\n[features]\nunsealed = [{}]\nwide = [{}]\n",
+        "\n[features]\nbase = [{}]\nunsealed = [{}]\nwide = [{}]\n",
+        list(&base),
         list(&unsealed),
         list(&wide)
     ));
@@ -1044,10 +1141,12 @@ pub(crate) fn canary_crate(ws: &Workspace, layers: &Layers) -> Result<CanaryCrat
         manifest,
         lib,
         rows,
+        base,
         unsealed,
         wide,
         members,
         owners: deps.keys().map(|k| (*k).to_owned()).collect(),
+        da_off,
     })
 }
 
@@ -1237,7 +1336,12 @@ pub fn run_canary(root: &Path, jobs: &Option<String>, target: Option<&Path>) -> 
 
     // the Lib rows: the generated crate, outside the workspace
     let c = canary_crate(&ws, &layers)?;
+    println!("seal canary (lib rows): base = {:?}", c.base);
     println!("seal canary (lib rows): wide = {:?}", c.wide);
+    println!(
+        "seal canary (lib rows): debug assertions off in {:?}",
+        c.da_off
+    );
     for (i, m) in c.members.iter().enumerate() {
         println!(
             "seal canary (lib rows): {} = {m:?}",
@@ -1266,7 +1370,7 @@ pub fn run_canary(root: &Path, jobs: &Option<String>, target: Option<&Path>) -> 
     let run_lib = |run: CanaryRun| -> Result<RunOut> {
         // a fresh copy of the root lock before each run, so every run resolves from the same locked versions
         std::fs::write(dir.join("Cargo.lock"), &root_lock)?;
-        let args = canary_lib_args(&manifest, &target, run, &c.owners);
+        let args = canary_lib_args(&manifest, &target, run, &c.da_off);
         let label = match run {
             CanaryRun::Sealed(c) => c.label(),
             CanaryRun::Unsealed => "unsealed".to_owned(),
@@ -1314,13 +1418,18 @@ pub fn run_canary(root: &Path, jobs: &Option<String>, target: Option<&Path>) -> 
         // SEAM-01 INV-WS-66: the wide configuration, every non-sealed feature of the owner (never a sealed key)
         let wide = pkg_non_sealed_features(owner, &keys);
         let members = member_feature_sets(&ws, &layers, r.owner());
+        let da_off = debug_assertions_off_packages(&ws, &[r.owner()])?;
         println!(
-            "seal canary (in-package {}): wide = {wide:?}, member sets = {members:?}",
+            "seal canary (in-package {}): wide = {wide:?}, member sets = {members:?}, debug assertions off in {da_off:?}",
             r.owner()
         );
+        let sets = BinSets {
+            wide: &wide,
+            members: &members,
+            da_off: &da_off,
+        };
         let run_bin = |run: CanaryRun| -> Result<RunOut> {
-            let args =
-                canary_bin_args(r.owner(), &site.bin, &target, run, feature, &wide, &members);
+            let args = canary_bin_args(r.owner(), &site.bin, &target, run, feature, sets);
             let label = match run {
                 CanaryRun::Sealed(c) => c.label(),
                 CanaryRun::Unsealed => "unsealed".to_owned(),
@@ -1345,6 +1454,7 @@ pub fn run_canary(root: &Path, jobs: &Option<String>, target: Option<&Path>) -> 
 mod tests {
     use super::*;
     use crate::layers::{Canary, DEV_ONLY_CONSTRUCTORS};
+    use crate::workspace::{DepKind, ResolveNode};
     use std::collections::BTreeMap;
 
     fn s(v: &[&str]) -> Vec<String> {
@@ -1878,13 +1988,14 @@ mod tests {
             .collect()
     }
 
-    /// CT-WS-76 (INV-WS-66, /check-security HIGH-1): the canary's cargo arguments. S2 and S4 enable the wide set (the
-    /// crate's `wide` feature; the bin owner's non-sealed features), `M<k>` the k-th member set, S3, S4 and every
-    /// `M<k>` off run turn debug assertions off in each owner with `--config
-    /// profile.dev.package."<owner>".debug-assertions=false` (never profile-wide), S1 is the bare sealed run; no
-    /// sealed run names a sealed feature or `unsealed`; the unsealed run is the only one with it, at debug assertions
-    /// on. DENY for the bin: a wide or member list never adds the sealed feature (it is not in the lists the owner's
-    /// rules give, see the rows test).
+    /// CT-WS-76 (INV-WS-66, /check-security HIGH-1, MED and LOW-1 at 37507f4f2): the canary's cargo arguments. S1
+    /// enables the crate's `base` feature, S2 and S4 the wide set (the crate's `wide` feature; the bin owner's
+    /// non-sealed features), `M<k>` the k-th member set (the bin: `--no-default-features` when the set drops the
+    /// defaults); S3, S4 and every `M<k>` off run turn debug assertions off in each package of the owners' first-party
+    /// closure, one `--config profile.dev.package."<pkg>".debug-assertions=false` each, in the order given (never
+    /// profile-wide); no sealed run names a sealed feature or `unsealed`; the unsealed run is the only one with it, at
+    /// debug assertions on. DENY for the bin: a wide or member list never adds the sealed feature (it is not in the
+    /// lists the owner's rules give, see the rows test).
     #[test]
     fn ct_ws_76_seal_canary_arguments_are_pinned() {
         let m = Path::new("/r/target/xtask/seal-canary/Cargo.toml");
@@ -1909,31 +2020,31 @@ mod tests {
             debug_assertions_off("nv-stx-kernel"),
             r#"profile.dev.package."nv-stx-kernel".debug-assertions=false"#
         );
-        let owners = s(&["nv-stx-identity", "nv-stx-kernel"]);
-        let off: Vec<String> = owners.iter().map(|o| debug_assertions_off(o)).collect();
+        // the owners' closure, as debug_assertions_off_packages gives it: owners and their first-party dependencies
+        let da_off = s(&[
+            "nv-stx-errors",
+            "nv-stx-identity",
+            "nv-stx-kernel",
+            "nv-stx-types",
+        ]);
+        let off: Vec<String> = da_off.iter().map(|o| debug_assertions_off(o)).collect();
         for c in sealed_configs(2) {
-            let a = canary_lib_args(m, t, CanaryRun::Sealed(c), &owners);
+            let a = canary_lib_args(m, t, CanaryRun::Sealed(c), &da_off);
             assert_eq!(&a[..base.len()], base.as_slice(), "{}", c.label());
             let want_feature = match c.features {
-                OwnerFeatures::Default => None,
-                OwnerFeatures::Wide => Some("wide".to_owned()),
-                OwnerFeatures::Member(k) => Some(format!("member{k}")),
+                OwnerFeatures::Default => "base".to_owned(),
+                OwnerFeatures::Wide => "wide".to_owned(),
+                OwnerFeatures::Member(k) => format!("member{k}"),
             };
-            assert_eq!(
-                a.iter().filter(|x| *x == "--features").count(),
-                usize::from(want_feature.is_some()),
-                "{a:?}"
-            );
-            if let Some(f) = &want_feature {
-                assert!(feat(&a, f), "{}: {a:?}", c.label());
-            }
+            assert_eq!(a.iter().filter(|x| *x == "--features").count(), 1, "{a:?}");
+            assert!(feat(&a, &want_feature), "{}: {a:?}", c.label());
             if c.debug_assertions {
                 assert!(configs(&a).is_empty(), "{}: {a:?}", c.label());
             } else {
                 assert_eq!(
                     configs(&a),
                     off,
-                    "{}: one per owner, nothing else",
+                    "{}: one per closure package, nothing else",
                     c.label()
                 );
             }
@@ -1943,12 +2054,28 @@ mod tests {
                 "{a:?}"
             );
         }
-        let u = canary_lib_args(m, t, CanaryRun::Unsealed, &owners);
+        let u = canary_lib_args(m, t, CanaryRun::Unsealed, &da_off);
         assert_eq!(u[base.len()..], s(&["--features", "unsealed"]));
 
         let wide = s(&["generic", "x"]);
-        let members = vec![s(&["x"])];
-        let agent_off = vec![debug_assertions_off("nv-stx-agent")];
+        // M1 {x} with the defaults; M2 the defaults alone switched off (an edge with `default-features = false`)
+        let members = vec![
+            MemberSet {
+                features: s(&["x"]),
+                defaults: true,
+            },
+            MemberSet {
+                features: Vec::new(),
+                defaults: false,
+            },
+        ];
+        let agent_da = s(&["nv-stx-agent", "nv-stx-types"]);
+        let agent_off: Vec<String> = agent_da.iter().map(|p| debug_assertions_off(p)).collect();
+        let sets = BinSets {
+            wide: &wide,
+            members: &members,
+            da_off: &agent_da,
+        };
         for c in sealed_configs(2) {
             let a = canary_bin_args(
                 "nv-stx-agent",
@@ -1956,14 +2083,19 @@ mod tests {
                 t,
                 CanaryRun::Sealed(c),
                 "bed-probe-root",
-                &wide,
-                &members,
+                sets,
             );
             let want = match c.features {
                 OwnerFeatures::Default | OwnerFeatures::Member(2) => None,
                 OwnerFeatures::Wide => Some("generic,x"),
                 OwnerFeatures::Member(_) => Some("x"),
             };
+            assert_eq!(
+                a.iter().any(|x| x == "--no-default-features"),
+                c.features == OwnerFeatures::Member(2),
+                "{}: defaults off only where the member set drops them: {a:?}",
+                c.label()
+            );
             assert_eq!(
                 a.iter().filter(|x| *x == "--features").count(),
                 usize::from(want.is_some()),
@@ -1996,18 +2128,301 @@ mod tests {
             assert!(a.windows(2).any(|w| w[0] == "--profile" && w[1] == "check"));
         }
         // an owner with no non-sealed feature: S2 names no empty --features
-        let a = canary_bin_args(
-            "o",
-            "o",
-            t,
-            CanaryRun::Sealed(SEALED_CONFIGS[1]),
-            "f",
-            &[],
-            &[],
-        );
+        let none = BinSets {
+            wide: &[],
+            members: &[],
+            da_off: &agent_da,
+        };
+        let a = canary_bin_args("o", "o", t, CanaryRun::Sealed(SEALED_CONFIGS[1]), "f", none);
         assert!(!a.iter().any(|x| x == "--features"), "{a:?}");
-        let u = canary_bin_args("o", "o", t, CanaryRun::Unsealed, "f", &wide, &members);
-        assert!(feat(&u, "f") && configs(&u).is_empty(), "{u:?}");
+        let u = canary_bin_args("o", "o", t, CanaryRun::Unsealed, "f", sets);
+        assert!(
+            feat(&u, "f")
+                && configs(&u).is_empty()
+                && !u.iter().any(|x| x == "--no-default-features"),
+            "{u:?}"
+        );
+    }
+
+    /// CT-WS-76 (INV-WS-66, /check-security LOW-1 at 37507f4f2): a member edge with `default-features = false` is
+    /// applied without the owner's defaults. The real tree with two synthetic edits: the kernel declares `default =
+    /// ["keys"]` and lb's kernel edge drops the defaults. lb's set {buffers, keys} is then defaults-off, the others keep
+    /// them; the canary crate's kernel dependency says `default-features = false`, `base`, `wide` and `unsealed` name
+    /// `nv-stx-kernel/default`, and `member2` (lb's) is the only member feature without it. PRESERVE: on the real tree no
+    /// owner has a default feature, so nothing changes (the rows test).
+    #[test]
+    fn ct_ws_76_seal_canary_member_sets_honour_default_features_off() {
+        let root = crate::root();
+        let layers = Layers::load(&root).expect("layers.toml loads (harness)");
+        let mut ws = Workspace::load(&root).expect("workspace metadata loads (harness)");
+        ws.pkgs
+            .get_mut("nv-stx-kernel")
+            .expect("kernel")
+            .features
+            .insert("default".to_owned(), s(&["keys"]));
+        let lb_edge = ws
+            .pkgs
+            .get_mut("nv-stx-lb")
+            .expect("lb")
+            .deps
+            .iter_mut()
+            .find(|d| d.name == "nv-stx-kernel" && d.kind == DepKind::Normal)
+            .expect("lb's kernel edge");
+        lb_edge.default_features = false;
+        let m = |f: &[&str], defaults: bool| MemberSet {
+            features: s(f),
+            defaults,
+        };
+        assert_eq!(
+            member_feature_sets(&ws, &layers, "nv-stx-kernel"),
+            vec![
+                m(&["buffers"], true),
+                m(&["buffers", "keys"], false),
+                m(&["buffers", "keys", "object"], true)
+            ]
+        );
+        // an owner without a `default` feature: defaults on and off are one build, so the flag is ignored
+        let mut no_default = ws.clone();
+        no_default
+            .pkgs
+            .get_mut("nv-stx-kernel")
+            .expect("kernel")
+            .features
+            .remove("default");
+        assert!(
+            member_feature_sets(&no_default, &layers, "nv-stx-kernel")
+                .iter()
+                .all(|m| m.defaults)
+        );
+        let c = canary_crate(&ws, &layers).expect("the canary crate builds");
+        let t: toml::Table = toml::from_str(&c.manifest).expect("the canary manifest parses");
+        let deps = t["dependencies"].as_table().expect("dependencies");
+        assert_eq!(
+            deps["nv-stx-kernel"]
+                .get("default-features")
+                .and_then(|v| v.as_bool()),
+            Some(false),
+            "{}",
+            c.manifest
+        );
+        assert!(
+            deps["nv-stx-identity"].get("default-features").is_none(),
+            "identity has no default feature: {}",
+            c.manifest
+        );
+        let kd = "nv-stx-kernel/default".to_owned();
+        assert_eq!(c.base, vec![kd.clone()]);
+        assert!(c.wide.contains(&kd) && c.unsealed.contains(&kd));
+        assert_eq!(
+            c.members
+                .iter()
+                .map(|m| m.contains(&kd))
+                .collect::<Vec<_>>(),
+            vec![true, false, true],
+            "{:?}",
+            c.members
+        );
+        assert_eq!(
+            c.members[1],
+            s(&["nv-stx-kernel/buffers", "nv-stx-kernel/keys"])
+        );
+        let features = t["features"].as_table().expect("[features]");
+        assert_eq!(
+            features["member2"].as_array().map(Vec::len),
+            Some(2),
+            "{}",
+            c.manifest
+        );
+    }
+
+    /// A first-party resolve node for the closure tests.
+    fn node(name: &str, first_party: bool, deps: &[(&str, &[DepKind])]) -> ResolveNode {
+        ResolveNode {
+            name: name.to_owned(),
+            first_party,
+            deps: deps
+                .iter()
+                .map(|(d, k)| ((*d).to_owned(), k.to_vec()))
+                .collect(),
+        }
+    }
+
+    /// CT-WS-76 (INV-WS-66, /check-security MED at 37507f4f2): the packages the off configurations turn debug
+    /// assertions off in are each owner's first-party normal and build closure from cargo metadata's resolve.
+    /// Synthetic: a first-party dependency (normal), one reached only through a build edge, one reached only through a
+    /// third-party package, and one through an edge that is normal for one target and dev for another, are in; a
+    /// dev-only first-party dependency and every third-party package are out; an owner with no resolve node is an
+    /// error, never an empty list. Real tree: each owner's closure equals an independent derivation, `cargo tree
+    /// --workspace -e normal,build --all-features --target all` parsed into edges (cargo's own feature resolver, not
+    /// the metadata resolve), and the kernel's holds `nv-stx-types` (the probe M-WIDEN-DEPMACRO's macro home).
+    #[test]
+    fn ct_ws_76_seal_canary_debug_assertions_closure() {
+        use crate::workspace::DepKind as K;
+        let mut ws = Workspace::default();
+        for (id, n) in [
+            (
+                "own",
+                node(
+                    "owner",
+                    true,
+                    &[
+                        ("types", &[K::Normal]),
+                        ("bmac", &[K::Build]),
+                        ("serde", &[K::Normal]),
+                        ("devonly", &[K::Dev]),
+                        ("both", &[K::Dev, K::Normal]),
+                    ],
+                ),
+            ),
+            ("types", node("fp-types", true, &[("errors", &[K::Normal])])),
+            ("errors", node("fp-errors", true, &[])),
+            (
+                "bmac",
+                node("fp-build-macro", true, &[("hostdep", &[K::Normal])]),
+            ),
+            ("hostdep", node("fp-hostdep", true, &[])),
+            ("serde", node("serde", false, &[("via3p", &[K::Normal])])),
+            ("via3p", node("fp-via-third-party", true, &[])),
+            (
+                "devonly",
+                node("fp-dev-only", true, &[("dd", &[K::Normal])]),
+            ),
+            ("dd", node("fp-dev-dep", true, &[])),
+            ("both", node("fp-both", true, &[])),
+            (
+                "other",
+                node("other-owner", true, &[("types", &[K::Normal])]),
+            ),
+        ] {
+            ws.resolve.insert(id.to_owned(), n);
+        }
+        assert_eq!(
+            debug_assertions_off_packages(&ws, &["owner"]).expect("owner resolves"),
+            s(&[
+                "fp-both",
+                "fp-build-macro",
+                "fp-errors",
+                "fp-hostdep",
+                "fp-types",
+                "fp-via-third-party",
+                "owner"
+            ])
+        );
+        // two owners: the union, sorted, each package once
+        assert_eq!(
+            debug_assertions_off_packages(&ws, &["other-owner", "owner"])
+                .expect("both resolve")
+                .iter()
+                .filter(|p| *p == "fp-types")
+                .count(),
+            1
+        );
+        let e = debug_assertions_off_packages(&ws, &["owner", "missing"]).expect_err("no node");
+        assert!(format!("{e:#}").contains("missing"), "{e:#}");
+        assert!(
+            ws.fp_build_closure("serde").is_none(),
+            "a third-party name is no owner"
+        );
+
+        // the real tree, against cargo tree
+        let root = crate::root();
+        let ws = Workspace::load(&root).expect("workspace metadata loads (harness)");
+        let out =
+            std::process::Command::new(std::env::var("CARGO").unwrap_or_else(|_| "cargo".into()))
+                .current_dir(&root)
+                .args([
+                    "tree",
+                    "--locked",
+                    "--offline",
+                    "--workspace",
+                    "-e",
+                    "normal,build",
+                    "--all-features",
+                    "--target",
+                    "all",
+                    "--prefix",
+                    "depth",
+                    "-f",
+                    "{p}",
+                ])
+                .output()
+                .expect("cargo tree runs (harness)");
+        assert!(
+            out.status.success(),
+            "cargo tree: {}",
+            String::from_utf8_lossy(&out.stderr)
+        );
+        let vendor = root.join(crate::workspace::VENDOR_RUST);
+        let mut edges: BTreeMap<(String, bool), BTreeSet<(String, bool)>> = BTreeMap::new();
+        let mut stack: Vec<(String, bool)> = Vec::new();
+        for l in String::from_utf8_lossy(&out.stdout).lines() {
+            let digits = l.chars().take_while(char::is_ascii_digit).count();
+            if digits == 0 {
+                continue;
+            }
+            let depth: usize = l[..digits].parse().expect("a depth prefix");
+            let rest = &l[digits..];
+            let name = rest.split(' ').next().unwrap_or_default().to_owned();
+            // `name vX (path)` for a path package; the first parenthesis is its directory
+            let fp = rest
+                .split_once(" (")
+                .and_then(|(_, p)| p.split_once(')'))
+                .map(|(p, _)| Path::new(p))
+                .is_some_and(|p| p.starts_with(&root) && !p.starts_with(&vendor));
+            stack.truncate(depth);
+            if let Some(parent) = stack.last() {
+                edges
+                    .entry(parent.clone())
+                    .or_default()
+                    .insert((name.clone(), fp));
+            }
+            stack.push((name, fp));
+        }
+        let tree_closure = |o: &str| -> BTreeSet<String> {
+            let mut seen = BTreeSet::new();
+            let mut st = vec![(o.to_owned(), true)];
+            while let Some(k) = st.pop() {
+                if seen.insert(k.clone()) {
+                    st.extend(edges.get(&k).into_iter().flatten().cloned());
+                }
+            }
+            seen.into_iter()
+                .filter(|(_, fp)| *fp)
+                .map(|(n, _)| n)
+                .collect()
+        };
+        let owners: BTreeSet<&str> = DEV_ONLY_CONSTRUCTORS.iter().map(|r| r.owner()).collect();
+        assert!(owners.len() >= 5, "{owners:?}");
+        for o in owners {
+            let got = ws
+                .fp_build_closure(o)
+                .expect("each owner is a resolve node");
+            assert_eq!(
+                got,
+                tree_closure(o),
+                "{o}: the resolve closure against cargo tree"
+            );
+            assert!(got.contains(o), "{o} is in its own closure");
+        }
+        let kernel = ws.fp_build_closure("nv-stx-kernel").expect("kernel");
+        assert!(kernel.contains("nv-stx-types"), "{kernel:?}");
+        assert!(
+            !kernel.contains("nv-stx-storage"),
+            "no reverse edge: {kernel:?}"
+        );
+        let c = canary_crate(
+            &ws,
+            &Layers::load(&root).expect("layers.toml loads (harness)"),
+        )
+        .expect("the canary crate builds");
+        let owner_names: Vec<&str> = c.owners.iter().map(String::as_str).collect();
+        assert_eq!(
+            c.da_off,
+            debug_assertions_off_packages(&ws, &owner_names).expect("owners resolve")
+        );
+        for o in &c.owners {
+            assert!(c.da_off.contains(o), "{o} itself is off: {:?}", c.da_off);
+        }
     }
 
     /// CT-WS-76 (INV-WS-66): the canary rows on the real tree. Every `Lib` path is the owner crate's and ends in
@@ -2151,15 +2566,29 @@ mod tests {
         let features = m["features"].as_table().expect("[features]");
         assert_eq!(
             features.keys().map(String::as_str).collect::<Vec<_>>(),
-            vec!["member1", "member2", "member3", "unsealed", "wide"],
+            vec!["base", "member1", "member2", "member3", "unsealed", "wide"],
             "the canary crate declares exactly its features"
+        );
+        // no Lib owner declares a `default` feature today, so `base` is empty and no dependency drops its defaults
+        assert!(c.base.is_empty(), "{:?}", c.base);
+        assert!(
+            features["base"].as_array().is_some_and(|a| a.is_empty()),
+            "{}",
+            c.manifest
         );
 
         // XO condition 2 on HIGH-1: the member feature sets of the real tree, as `cargo metadata --no-deps` lists the
         // members' normal edges today (read by hand on 5 November 2026: lb {buffers, keys}, object-io {buffers},
         // storage {buffers, keys, object}, the verifier identity {verifier}; agent and kms name none). Dev edges are
         // not product configurations, so identity's `bed-files` (lb's and storage's dev edges) is in none.
-        let sets = |o: &str| member_feature_sets(&ws, &layers, o);
+        let sets = |o: &str| -> Vec<Vec<String>> {
+            let v = member_feature_sets(&ws, &layers, o);
+            assert!(
+                v.iter().all(|m| m.defaults),
+                "{o}: no owner has defaults to drop: {v:?}"
+            );
+            v.into_iter().map(|m| m.features).collect()
+        };
         assert_eq!(
             sets("nv-stx-kernel"),
             vec![
@@ -2221,7 +2650,10 @@ mod tests {
                 toml::Value::Array(Vec::new()),
             );
         assert_eq!(
-            member_feature_sets(&ws, &keys_sealed, "nv-stx-kernel"),
+            member_feature_sets(&ws, &keys_sealed, "nv-stx-kernel")
+                .into_iter()
+                .map(|m| m.features)
+                .collect::<Vec<_>>(),
             vec![s(&["buffers"]), s(&["buffers", "object"])]
         );
         let wide: Vec<&str> = features["wide"]
