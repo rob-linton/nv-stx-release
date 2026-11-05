@@ -304,6 +304,9 @@ struct DedupeTerms {
     bucket: [u8; 16],
     key: Vec<u8>,
     generation: [u8; 16],
+    /// `PutTarget.declared_len` for a PUT, `None` for a GET: a re-sent PUT that declares another length is not the
+    /// admitted attempt.
+    declared_len: Option<u64>,
 }
 
 #[derive(Debug)]
@@ -717,6 +720,7 @@ pub(crate) fn admit(
         bucket: *bucket.as_bytes(),
         key: key_wire.clone(),
         generation: *generation.as_bytes(),
+        declared_len,
     };
     // an entry lives admission time + grant_ttl_ms until D9-4 binds it to its stream (SEAM-08 L1108: stream lifetime
     // plus grant_ttl_ms); an expired entry frees its slot, a live one is never evicted

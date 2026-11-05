@@ -795,8 +795,10 @@ pub struct PermitContext<'a> {
     pub commit_id: &'a [u8],
     /// `StreamEnd.total_len`.
     pub total_len: u64,
-    /// The permit's issuer as this side knows it: on the worker, the session peer's verified HELLO `instance` (from
-    /// the authenticated session, never from the frame); on the lb, its own instance.
+    /// The permit's issuer as this side knows it. On the worker it is the session peer's verified HELLO `instance`
+    /// (from the authenticated session, never from the frame), and that compare is the binding. The lb's
+    /// `Operation` passes back the issuer it wrote into its own permit, so its compare is only a self-check of the
+    /// permit it signed, never a check of who signed it.
     pub issuer: &'a proto::InstanceRef,
 }
 

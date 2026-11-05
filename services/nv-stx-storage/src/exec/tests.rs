@@ -1957,6 +1957,10 @@ fn ct_io_59_w1_preserve_duplicate_attaches() {
         Ok(Admission::Duplicate(k)) => assert_eq!(k, first.dedupe),
         other => panic!("expected Duplicate, got {other:?}"),
     }
+    // DENY (SECURITY LOW-1): the same ids declaring another length are not the admitted attempt, so they get the
+    // concealed row 1 answer, never `Duplicate`
+    let other_len = put(A, "token-put-stage-a", GEN, Some(4), g);
+    concealed_at(fx.admit(&other_len, fx.at(2)), AdmitCheck::Dedupe);
     // DENY: the same generation on another route attempt is a real fault
     let g2 = reserve_write(&mut fx, A, 2);
     let mut again = put(A, "token-put-stage-a", GEN, Some(3), g2);
