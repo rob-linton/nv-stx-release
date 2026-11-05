@@ -163,6 +163,10 @@ fn refused(status: RpcStatus, rule: &'static str) -> MetaError {
     MetaError::Refused { status, rule }
 }
 
+/// The `ShapeReject::why` of SEAM-03's `CredentialAnswer::check_namespace` (nv-stx-metadata `lb_adapter.rs`); the
+/// `meta::tests` case `a_foreign_namespace_answer_is_rejected_by_its_namespace_rule` pins that the decoder still uses it.
+const FOREIGN_NAMESPACE_REJECT: &str = "answer namespace differs from the endpoint's";
+
 fn malformed(rule: &'static str) -> MetaError {
     MetaError::Malformed { rule }
 }
@@ -237,7 +241,17 @@ impl MetaClient {
             )
             .await?;
         // SEAM-03 INV-MD-34: the answer's shape and its namespace (the endpoint's), else it is never used
-        wire::decode_credential_answer(&bytes, endpoint_namespace).map_err(|_| {
+        wire::decode_credential_answer(&bytes, endpoint_namespace).map_err(|e| {
+            // SEAM-03 INV-MD-34: an answer for another namespace is a peer contract violation, never a binding
+            // answer (fix round 3b, SEAM-14 owner condition 2); the decoder does not hand back the answer's namespace,
+            // so only the endpoint's is logged, and never the access key or key material
+            if e.why == FOREIGN_NAMESPACE_REJECT {
+                tracing::error!(
+                    endpoint_namespace = ?endpoint_namespace,
+                    rule = e.why,
+                    "peer contract violation: the LookupCredential answer names another namespace; it is never used"
+                );
+            }
             fail(
                 method::LOOKUP_CREDENTIAL,
                 malformed("the CredentialAnswer is outside its SEAM-03 shape or namespace"),

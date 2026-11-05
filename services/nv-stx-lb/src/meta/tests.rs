@@ -1138,3 +1138,24 @@ fn policy_code_passes_only_the_closed_set() {
     assert_eq!(got.0, Some(md::MD_GUARD_KEY_UNKNOWN));
     assert_eq!(got.1, Some(err::ERR_INTERNAL));
 }
+
+/// Fix round 3b (SEAM-14 owner condition 2): the live META path logs a foreign-namespace `CredentialAnswer` as a peer
+/// contract violation by matching the decoder's reject. This pins that the decoder still refuses it with that exact rule,
+/// so the log cannot silently stop firing. DENY: the golden answer decoded for another endpoint namespace is refused with
+/// [`super::FOREIGN_NAMESPACE_REJECT`]. PRESERVE: the same bytes for the endpoint's own namespace decode.
+#[test]
+fn a_foreign_namespace_answer_is_rejected_by_its_namespace_rule() {
+    let bytes = md_golden("credential-answer-restricted");
+    let mut other = NS;
+    other[0] ^= 0x01;
+    let other = NamespaceId::from_bytes(other).expect("another namespace");
+    let e = wire::decode_credential_answer(&bytes, &other)
+        .expect_err("DENY: another namespace's answer is refused");
+    assert_eq!(
+        e.why,
+        super::FOREIGN_NAMESPACE_REJECT,
+        "the rule the lb's error log matches on"
+    );
+    wire::decode_credential_answer(&bytes, &ns())
+        .expect("PRESERVE: the endpoint's own namespace decodes");
+}
