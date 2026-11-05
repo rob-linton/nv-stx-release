@@ -398,15 +398,45 @@ fn ct_s3_50_host_must_equal_sni() {
         SECRET,
         0,
     );
+    // the virtual-hosted form of the alias is a Host other than SNI too: 421 from the SNI check, never the 501 the
+    // later addressing step gives a virtual-hosted request (so the SNI check, not addressing, answers it)
+    let virtual_hosted = signed_at(
+        "GET",
+        &format!("own.{NAME}"),
+        "/k",
+        &[],
+        OWNER_KEY,
+        SECRET,
+        0,
+    );
+    // an unsigned request under a foreign Host: 421 before the Authorization refusal (403) is reached
+    let anon = b"GET /own/k HTTP/1.1\r\nHost: other.bed.invalid\r\n\r\n".to_vec();
     let (a, d) = answers(
         "p-host",
         world(),
         directory(NAME),
         true,
-        vec![(NAME, other), (NAME, get_own())],
+        vec![
+            (NAME, other),
+            (NAME, virtual_hosted),
+            (NAME, anon),
+            (NAME, get_own()),
+        ],
     );
     assert_refused(&a[0], 421, "MisdirectedRequest", "Host other than SNI");
-    assert_authorized(&a[1], "Host equal to SNI");
+    assert_refused(
+        &a[1],
+        421,
+        "MisdirectedRequest",
+        "Host a virtual-hosted form of SNI",
+    );
+    assert_refused(
+        &a[2],
+        421,
+        "MisdirectedRequest",
+        "Host other than SNI, unsigned",
+    );
+    assert_authorized(&a[3], "Host equal to SNI");
     assert_eq!(d.calls(double::LOOKUP_CREDENTIAL), 1);
 }
 
