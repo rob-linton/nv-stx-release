@@ -393,7 +393,14 @@ L96); mechanics [PROPOSED]:
 | `Registered` to this console, never connected with the issued credential | yes | Re-issue: same `binding_generation`, `credential_generation + 1`, old credential revoked (crash between redeem and journal; DIST §3 L87 reconcile) |
 | `Registered` to this console, active | yes | Re-authorization of an expired/revoked credential (§3.6.3): same binding, `credential_generation + 1` |
 | `Registered` to this console | no | Requires `recovery: true` and action `console:devices.recover`; treated as recovery rotation (SEAM-13 §3.5); `key_epoch` must be greater |
+| (0.5) `Revoked` or `Transferred` | either | As the `Registered` rows above, for the `MK` check and the generation alike (0.5 changes no generation rule; a transfer still takes `prior + 1`, §3.4.2), except that a `reauthorization` of a `Transferred` record's binding is refused (`CON_OWNER_CONFLICT`): the transfer revoked it on the card. Never treated as a `Removed` tombstone, which only the console's own `DELETE` creates (§3.7.3) |
 | Card reports another console's binding (`agent` hint) and no transfer authorization | — | Allowed only as local transfer started by the node administrator (the card-side claim says so); console marks `transfer_in` |
+
+(0.5) [PROPOSED] The create request carries no claim kind, so the console derives it from `prior_binding`: absent is
+`console_pairing`; naming this console and the record's `binding_generation` is `reauthorization`; naming another
+console is `transfer`; naming this console with any other generation is `CON_OWNER_CONFLICT`. The different-`MK` row
+applies to every claim kind, a `transfer` included. 0.5 leaves unchanged how generations advance across consoles;
+that question is open as OD-CON-29.
 
 Automation (`/nv-dev-core`) uses exactly this route with `expected_fingerprint` and `expected_request_nonce_sha256`
 obtained over trusted SSH [ARCH] (ADMIN §1.3 L70; DIST §3 L92); there is no approve-all action [ARCH] (DIST §3 L92).
@@ -542,6 +549,14 @@ present exactly when the state is not `pending`, except on a record moved straig
 pending record sets no SEAM-13 floor. The device code and private keys are never in these payloads. Compaction
 never drops a binding, its generations or consumed claims [ARCH] (MVP §3 L206).
 
+(0.5) [PROPOSED] **The `transfer` claim.** The `0x8023` kind-2 body is this seam's (SEAM-17 §3.13.1 defines the
+envelope; the body's CDDL comes into this file with the binding code). It holds at least the claim ID, the old
+binding's `binding_id`, a state (pending, consumed, cancelled, or aborted on expiry or denial) and, for a §3.7.2
+offer, the `ta_id` and the authorization's `not_after`. Key 20 `transfer-pending` names that claim while the binding
+is `Transferring`. A claim that holds a `ta_id` is kept at least until `not_after` + 24 h, the same margin as key 6
+above, so it outlives the authorization: §3.7.2 step 2's held-`ta_id` check cannot lapse while the authorization
+could still be accepted, after a re-authorization (same `binding_generation`) too.
+
 #### 3.5.2 Binding lifecycle (card)
 
 ```mermaid
@@ -552,6 +567,8 @@ stateDiagram-v2
   Active --> Transferring: transfer started (local or owner-authorized §3.7.2)
   Transferring --> Active: transfer aborted or expired
   Transferring --> Revoked: new binding with another console activated (same journal batch)
+  Transferring --> Revoked: credential revoked (local or console), cancelling the pending transfer in the same journal batch (0.5)
+  Transferring --> Removed: local unregister (DELETE), cancelling the pending transfer in the same journal batch (0.5)
   Active --> Revoked: credential revoked (local or console), or card-side revoke
   Revoked --> Active: re-authorization with the same console (§3.6.3)
   Active --> Removed: local unregister (DELETE)
@@ -562,6 +579,55 @@ stateDiagram-v2
 [ARCH] At most one active binding per card by default; a PDK and a production console never both own a card
 (ADMIN §1.3 L68; DIST §2.2 L71). [PROPOSED] The card refuses to activate a second binding while one is `Active` or
 `Transferring` unless the new binding's journal batch revokes the old one atomically.
+
+**Leaving `Transferring` (0.5)** [PROPOSED]. [ARCH] Revocation works with the console offline, and there is no
+indefinite offline management authority (ADMIN §1.3 L74); rebinding needs the owner workflow or local recovery
+(DIST §3 L96). A transfer in progress therefore never blocks a revocation or an unregister:
+- **Allowed as in `Active`.** A binding in `Transferring` can have its credential revoked (locally by the node
+  administrator, or by the console through the card's handler; §3.6.2) or be unregistered (§3.7.3), exactly as in
+  `Active`. A transfer never makes either one refused.
+  At the host-journal audit floors and the state budget, the batch is classified as SEAM-13 §3.3 item 8 says (below).
+- **The transfer is cancelled in the same batch.** The binding's `0x8021` change, the `transfer` claim's `0x8023`
+  moving to cancelled (§3.7.1; for a §3.7.2 offer, the claim carries the `ta_id`), the audit record and the operation's own records
+  are one batch. That batch carries no record of another operation. A §3.7.1 local transfer's own SEAM-17 operation
+  is ended as cancelled in a later batch of its own (SEAM-17's operation rules), so the exit stays within SEAM-13
+  §3.3 item 8's batch rule. Cancelling is the fail-safe choice: a §3.7.2 transfer was started by the console whose credential may
+  now be revoked, and one in progress must never complete toward a console that console chose. It also means console A
+  can end a local transfer away from itself by revoking its own credential. That is deliberate (fail-safe over
+  availability). The node administrator then unregisters and registers with the new console (floors kept; the generation
+  that console issues is OD-CON-29's).
+- **A cancelled transfer never activates a binding.** The §3.7.1 completing batch (new binding, old binding `Revoked`,
+  consumed claim, audit) commits only if, read under the journal's single writer at commit, the old binding is still
+  `Transferring` and the `transfer` claim it names is still pending. Otherwise the redeem response is discarded,
+  nothing is journalled and the received credential is dropped (the `MK` never left the card). The revoke and
+  unregister batches re-check the same state, so whichever batch commits first wins. If the completion won, the old
+  binding is already `Revoked` (transferred): a revoke of it changes nothing and returns the binding's current view
+  (state `revoked`; SEAM-17 owns the route's response), and a `DELETE` of it moves it
+  `Revoked → Removed` as for any revoked binding (floors kept). Neither touches the new binding; revoking or
+  unregistering that is a separate request. An abort or expiry (`Transferring → Active`) commits under the same
+  precondition, so it never follows a revoke, an unregister or a completion. This precondition is the guard; the
+  cancelled `0x8023` is its record.
+  Stopping the poll alone would not do: §3.5.2's one-active-binding rule no longer applies once the old binding is
+  `Revoked` or `Removed`.
+- **The new console.** After the batch the card stops polling console B and cancels its pending device authorization
+  there when reachable (§3.4.7, `device_code` + PoP; the cancelled `0x8023` keeps its sealed `device_code` until the
+  authorization's TTL). An approved or unreachable authorization expires instead. A `RegisteredDevice` that console B
+  created from a redeem the card discarded never connects (liveness `NeverConnected`, then `Unreachable`), grants
+  nothing on the card, and is removed by B's administrator (§3.7.3).
+- **Floors and what comes next.** The `revoked_credential_floor` and the binding's floors are kept (§3.6.2, §3.7.3). A
+  discarded §3.7.2 `TransferAuthorization` is never accepted again: its `ta_id` stays in the cancelled claim for the
+  retention §3.5.1 sets, and §3.7.2 step 2 refuses a `ta_id` the card already holds. From `Revoked` the next step is
+  re-authorization with the same console (§3.6.3) followed by a new transfer, or unregister and a new registration.
+  From `Removed`, only a new registration.
+- **Audit.** The batch's audit record (`con.binding.revoked` or `con.binding.removed`, §3.25) also carries the cancelled
+  claim's ID, the `ta_id` for a §3.7.2 offer, and the initiator side (`local` or `console`).
+- **Class at the audit floors (SEAM-13 §3.3 item 8).** The `transfer` claim's cancellation written in these two batches
+  is Recovery-class: `transfer` is one of SEAM-23's claim kinds (SEAM-17 §3.17.1, codes 1-3), so SEAM-23 classifies it as
+  that record's owning seam. The batch therefore keeps the class of its binding change. The binding changes
+  `Transferring → Revoked` and `Transferring → Removed` are Recovery-class only once SEAM-13 lists them as `Recovery`
+  rows (SEAM-13 0.31, requested in §11). Until then SEAM-13's mapping rule would make every operation that can write
+  them ordinary, the `Active` revocation included. For that reason this change lands with SEAM-13 0.31 or after it, and
+  no writer implements these exits before both are on main.
 
 #### 3.5.3 Action groups and delegation
 
@@ -620,11 +686,41 @@ and revokes it on the first HELLO with the new one or at overlap end.
 
 | Initiator | Route | Effect |
 |---|---|---|
-| Console administrator | `POST S/registered-devices/{device_id}/credentials/revoke` | Console records the generation as revoked, drops the per-device queue, sends `SESSION_ERROR(CON_CREDENTIAL_REVOKED)`, closes; refuses HELLO with any generation ≤ revoked; device `registration_state = Revoked` |
-| Node administrator (card) | `POST S/console-bindings/{id}/credentials/revoke` (SEAM-17; local, works with the console offline) | Card journals `revoked_credential_floor`, closes the channel, rejects any frame bearing that generation; sends `con.binding.released` if connected |
+| Console administrator | `POST S/registered-devices/{device_id}/credentials/revoke` | Console records the generation as revoked, drops the per-device queue, sends `SESSION_ERROR(CON_CREDENTIAL_REVOKED)`, closes; refuses HELLO with any generation ≤ revoked; device `registration_state = Revoked`. (0.5) The card, on that `SESSION_ERROR` or on a HELLO refused with `CON_CREDENTIAL_REVOKED`, journals its `0x8021` → `Revoked` with `revoked_credential_floor` at the session's own `credential_generation`, from `Active` or `Transferring` (cancelling a pending transfer, §3.5.2 "Leaving `Transferring`"), only for the session's own binding (HELLO key 6) and only when that generation is its current one (below). (0.5) The console revokes every `credential_generation` up to the highest it issued for the binding |
+| Node administrator (card) | `POST S/console-bindings/{id}/credentials/revoke` (SEAM-17; local, works with the console offline) | Card journals `revoked_credential_floor`, closes the channel, rejects any frame bearing that generation; sends `con.binding.released` if connected ((0.5) reason `revoked`) |
 
 After revocation the card stops reconnecting (no backoff loop) until a local re-authorization or unregister
 [PROPOSED]; this keeps the default "no indefinite offline management authority" [ARCH] (ADMIN §1.3 L74).
+
+(0.5) [PROPOSED] The card writes a console-initiated revocation through one handler of its own, the named operation
+`con.binding.console_revoked` for SEAM-13 §3.3 item 8's mapping test, never through a route a caller selects. It is
+the "card-side revoke" of §3.5.2's `Active → Revoked` edge: the card has no other writer of `→ Revoked` than this
+handler, the node administrator's revoke route and §3.7.1's completing batch. It acts only on a
+`SESSION_ERROR(CON_CREDENTIAL_REVOKED)` or HELLO refusal received in a session whose server passed the `console-pin`
+check (§3.10). It acts only on the binding the session was opened for, the `0x8021` record whose `binding_id` is the
+session's HELLO key 6, and only while that record is `Active` or `Transferring` and the session's `credential_generation`
+is its current one, so a late notice in an earlier binding's session never touches a binding that replaced it. The floor
+it writes is that generation, never a value taken from the message. A `CON_CREDENTIAL_REVOKED` in a session of an
+older generation of the same binding (the `credential.overlap_s` window after a renewal, §3.6.1) writes nothing and
+moves the channel to `Backoff`, not `Revoked`. The card then reconnects with its current generation, and the console,
+which revokes every generation it issued for the binding, refuses that HELLO with `CON_CREDENTIAL_REVOKED`; the handler
+acts on that refusal. The card sends HELLO only with its journalled current generation (§3.6.1), so a HELLO refusal
+always concerns the current one. Any other `SESSION_ERROR` code (`CON_BINDING_STALE` included),
+a transport loss or a `GOAWAY` changes neither the binding nor a pending transfer.
+
+On the console side, `con.binding.released` carries the card's reason (§3.13: `transferred`, `revoked` or `removed`),
+because the same notice ends a completed transfer (§3.7.1) and a revocation or unregister. The console sets the
+device's `registration_state` from it, from `Registered` or `Transferring` only: `transferred` gives `Transferred`;
+`revoked` and `removed` give `Revoked`. On any of the three the console revokes every `credential_generation` up to the
+highest it issued for the binding (its own value, never one from the message), so HELLO with any of those generations
+is refused; only a later re-authorization or registration issues a usable one. A card's notice never creates the
+`Removed` tombstone, whose approval row accepts any `MK` (§3.4.3); only the console's own `DELETE` does (§3.7.3). A
+reason outside 1-3, or a missing body, changes nothing and is audited (`con.channel.rejected`, §3.25). The console sets `Transferring` only from
+`Registered`, when the card accepts its §3.7.2 offer or reports a transfer start (`BindingNotice`, §3.13), and returns
+it to `Registered` only from `Transferring`, when its own authorization expires or is denied or the card reports the
+transfer aborted (`BindingNotice`).
+Without that message the record keeps its state, and its liveness turns `Stale` and then `Unreachable`. This is
+bookkeeping only: the card's floor already refuses the revoked generation.
 
 #### 3.6.3 Expiry and re-authorization [PROPOSED] (OD-CON-11)
 
@@ -655,23 +751,25 @@ console's card (ADMIN §9.5 L330).
 `sudo nv-stxctl console transfer --url URL [pin options]` creates a claim of kind `transfer` and runs §3.4 against
 the new console. The old binding enters `Transferring`: only `observe` requests are honoured from the old console.
 On redeem success the card writes, in one batch: new binding (`binding_generation = old + 1`), old binding
-`Revoked`, consumed claim, audit. The old console sees `con.binding.released` if connected, otherwise HELLO
-rejection (`CON_BINDING_STALE`) when it is next contacted [PROPOSED].
+`Revoked`, consumed claim, audit. The old console sees `con.binding.released` (0.5: reason `transferred`) if
+connected, otherwise HELLO rejection (`CON_BINDING_STALE`) when it is next contacted [PROPOSED]. (0.5) That batch
+commits only while the old binding is still `Transferring` and the claim still pending. A revocation or unregister
+during the transfer cancels it (§3.5.2 "Leaving `Transferring`").
 
 #### 3.7.2 Owner-authorized transfer [PROPOSED] (OD-CON-14)
 
 Only when the binding's effective set includes group 8 `transfer` (opt-in at registration, never default):
 
 1. Console A: `POST S/registered-devices/{device_id}/transfer` `{to_console_url, to_console_identity, to_console_spki_sha256?, ttl_s ≤ 3600}` → `TransferAuthorization` = COSE_Sign1 (desired-state key) over `{ta_id, node_id, binding_generation, from_console_id, to_console_identity, to_pin, not_after, nonce}`.
-2. Console A sends it as `ChannelOp::Named("con.transfer.offer")`; the card checks the signature against its pinned desired-state key and the generations, stores `transfer-pending`, enters `Transferring`.
+2. Console A sends it as `ChannelOp::Named("con.transfer.offer")`; the card checks the signature against its pinned desired-state key and the generations, stores `transfer-pending`, enters `Transferring`. (0.5) It refuses an authorization whose `not_after` has passed or lies more than 3600 s plus SEAM-13's `identity.max_clock_skew_s` ahead on its trusted clock (OD-CON-22), and a `ta_id` it already holds, including one that a cancelled transfer discarded (§3.5.2 "Leaving `Transferring`").
 3. The card runs §3.4 against console B with `transfer_authorization` attached; console B's administrator still approves with fingerprint confirmation.
-4. Completion as §3.7.1. Expiry or denial returns the old binding to `Active`.
+4. Completion as §3.7.1. Expiry or denial returns the old binding to `Active`. A revocation or unregister cancels it (0.5, §3.5.2).
 
 #### 3.7.3 Unregister and removal
 
 | Side | Action | Effect |
 |---|---|---|
-| Card | `DELETE S/console-bindings/{id}` (local) | Binding `Removed`; channel closed; floors kept; local management unchanged [ARCH] (ADMIN §1.3 L62; ADMIN §8 L259) |
+| Card | `DELETE S/console-bindings/{id}` (local) | Binding `Removed`; (0.5) `con.binding.released` (reason `removed`) if connected, then channel closed; floors kept; local management unchanged [ARCH] (ADMIN §1.3 L62; ADMIN §8 L259) |
 | Console | `DELETE S/registered-devices/{device_id}` | Revokes the credential if not revoked; record becomes a `Removed` tombstone keeping `node_id`, `MK` SPKI SHA-256 and generation floors; never touches the card's data |
 
 #### 3.7.4 Console loss
@@ -957,11 +1055,12 @@ drops) [PROPOSED]:
 | 5 | `UploadProgress` | `upload_id`, verified bytes |
 | 6 | `CoreRestartImminent` | `upgrade_id` (`OperationId`, `op_…`, of the SEAM-19 `CoreUpgrade` record, §3.3) (best effort before the updater restarts the core) |
 | 7 | `CredentialInstalled` | `credential_generation` |
-| 8 | `BindingNotice` | binding state change made locally (revoke, transfer start, unregister) |
+| 8 | `BindingNotice` | binding state change made locally (revoke, transfer start, unregister; (0.5) transfer abort or expiry) |
 | 9 | `Coalesced` | `dropped` count |
 
 Card-originated `REQUEST`s use `ChannelOp::Named` and only these names: `con.credential.renew` (§3.6.1),
-`con.key.rotate` (§3.6.4), `con.binding.released` (notice before close). The console rejects any other name with
+`con.key.rotate` (§3.6.4), `con.binding.released` (notice before close; (0.5) [PROPOSED] body `{1: reason}`, `reason`
+1 `transferred`, 2 `revoked`, 3 `removed`, §3.6.2). The console rejects any other name with
 `CON_ACTION_NOT_DELEGATED` [PROPOSED].
 
 Console-originated named operations defined by this seam (all other console-originated requests are node routes or
@@ -1017,6 +1116,7 @@ stateDiagram-v2
   Handshaking --> CredentialExpired: ID_CERT_EXPIRED
   Connected --> Backoff: transport lost, GOAWAY, missed heartbeats
   Connected --> Revoked: SESSION_ERROR revoked
+  Connected --> Backoff: SESSION_ERROR revoked for an older generation of the binding (0.5)
   Backoff --> Connecting: timer
   Revoked --> Connecting: local re-authorization succeeded
   CredentialExpired --> Connecting: local re-authorization succeeded
@@ -1766,9 +1866,9 @@ details below are [PROPOSED]:
 | `con.enrollment.lookup_throttled` | failed `user_code` lookup budget exhausted (§3.4.6) | principal, count |
 | `con.enrollment.approved` / `rejected` / `expired` | ceremony transitions | `dz`, approver principal, delegated actions, reason |
 | `con.card.registered` | redeem success | `node_id`, binding and credential generations, console role |
-| `con.binding.renewed` / `revoked` / `transferred` / `removed` | credential and binding changes | generations, initiator side |
+| `con.binding.renewed` / `revoked` / `transferred` / `removed` | credential and binding changes | generations, initiator side; (0.5) for a revocation or removal that cancels a transfer (§3.5.2 "Leaving `Transferring`"), the cancelled claim's ID and, for a §3.7.2 offer, its `ta_id` |
 | `con.channel.session` | every session open/close, never sampled (A1 audit, path C1; only debug logs may be sampled [ARCH] (MVP §16 L1195; SEAM-18 INV-TEL-03); the card's reconnect backoff, §3.14.4, bounds the rate) | `cn`, replica, close reason |
-| `con.channel.rejected` | §3.12 rejections of classes 2-4 | code, `node_id`, `request_id` |
+| `con.channel.rejected` | §3.12 rejections of classes 2-4; (0.5) a `con.binding.released` the console cannot read (reason outside 1-3 or no body, §3.6.2) | code, `node_id`, `request_id` |
 | `con.artifact.imported` / `verified` / `rejected` | import pipeline | digest, kind, source, precheck statuses |
 | `con.rollout.state_changed` | each `DeviceRollout` transition | `dj`, `node_id`, from/to, wait reason, error code |
 | `con.job.created` / `cancelled` / `completed` | job lifecycle | counts |
@@ -1867,6 +1967,7 @@ keys follow SEAM-19 §3.10 (`snake_case` dotted paths, quantities carry their un
 | INV-CON-52 | The console never competes with an existing DPF, network or fleet owner's reconciliation; bare-package installation and empty-host recovery do not depend on any controller | [ARCH] (MVP §3 L212; NVI §2 NVI-04 L43); exclusion mechanism [PROPOSED] (OD-CON-28) | CT-CON-52 |
 | INV-CON-53 | New installations and updates require trust evidence within the configured maximum age; restoring a console store or an old policy snapshot cannot revive a revoked release | [ARCH] new installations and updates need trust evidence within the configured maximum age, with rollback/freeze protection (MKT §13 L667); a restored console store or old policy snapshot never revives a revoked release in the baseline [PROPOSED] (stated by the architecture for confidential deployments, MKT §13 L667); console-side gate [PROPOSED] | CT-CON-53 |
 | INV-CON-54 | A pending enrollment request is superseded or cancelled only by a newer request signed by the same card key or by the card itself with its device code and proof of possession; requests under another key for the same `node_id` never cancel it | [PROPOSED] (keeps the bounded enrollment of MVP §15 L1023 available under the floods of MVP §18 L1340) | CT-CON-54 |
+| INV-CON-55 | (0.5) A binding in `Transferring` can have its credential revoked or be unregistered exactly as in `Active`. A transfer never makes either one refused; at the host-journal audit floors and the state budget the batch is classified as SEAM-13 §3.3 item 8 says. Either one cancels the pending transfer in the same journal batch. A transfer completes only if, at commit, its old binding is still `Transferring` and its claim still pending, so a cancelled transfer never activates a binding, and a discarded `ta_id` is never accepted again | [ARCH] revocation works with the console offline; no indefinite offline management authority (ADMIN §1.3 L74); rebinding only through the owner workflow or local recovery (DIST §3 L96) + [PROPOSED] the two transitions and the commit precondition (§3.5.2) | CT-CON-55 |
 
 ## 5 Versioning and compatibility
 
@@ -2111,6 +2212,7 @@ L1574; MKT §13 L648).
 | CT-CON-52 | Card reporting an external lifecycle owner: job lists it as excluded (`ExternallyManaged`); bare-package install and local recovery still work with no controller | unit + real-card |
 | CT-CON-53 | Trust evidence older than `trust.max_age_s`: no new `Downloading` step; restore an old console store snapshot after a revocation: revoked release not delivered and HELLOs above restored generations refused | unit + real-card |
 | CT-CON-54 | Flood creates for a real card's `node_id` under foreign keys: the real request stays `Pending`, foreign ones capped at 3 and audited; same-key resubmission supersedes | unit + real-card |
+| CT-CON-55 | (0.5) Leaving `Transferring` (§3.5.2, INV-CON-55), once with a local transfer (§3.7.1) and once with a §3.7.2 offer. **PRESERVE:** a local revoke commits (binding `Revoked`, `revoked_credential_floor` at the old generation, claim cancelled, channel closed, no reconnect); a local unregister commits (`Removed`, floors kept, claim cancelled); a console-initiated revocation (`SESSION_ERROR(CON_CREDENTIAL_REVOKED)`) gives the same result as the local revoke; after a console-initiated revocation of a local transfer, unregister and a new registration with console B succeed (floors kept; the generation B issues is OD-CON-29's). A HELLO refused with `CON_CREDENTIAL_REVOKED` (the card was offline at the revoke) gives the same result as the `SESSION_ERROR` at the binding's current generation (PRESERVE) and writes nothing at an older one (DENY); after a completed transfer, a `SESSION_ERROR(CON_CREDENTIAL_REVOKED)` in a session of the old binding never touches the new binding (DENY). **DENY:** after each of them the new console's approval and redeem never activate a binding, and the binding never returns to `Active` by an abort. Race, with the redeem response held by fault injection until the revoke or unregister batch is durable: the late success journals nothing and leaves no `Active` binding. The re-offered `ta_id` is refused, also after a re-authorization (same `binding_generation`, `credential_generation + 1`) inside the authorization's `not_after`, while a fresh `TransferAuthorization` (new `ta_id`) from the re-authorized console is accepted. `SESSION_ERROR` with any other code (`CON_BINDING_STALE`), a transport loss and a `GOAWAY` leave the binding and the transfer unchanged; a `SESSION_ERROR(CON_CREDENTIAL_REVOKED)` for a generation older than the binding's current one writes nothing and moves the channel to `Backoff`; inside the renewal overlap, the reconnect at the current generation is then refused and the handler gives the local-revoke result, a pending §3.7.2 transfer included (PRESERVE); and a server that fails the `console-pin` check never reaches the handler. **Race, other order (PRESERVE):** a completing batch that commits first wins: a later revoke of the old binding reports it already `Revoked` and changes nothing, and a later `DELETE` of it moves it `Revoked → Removed` (floors kept); neither touches the new binding. **Paired control:** with no revoke, the same transfer completes (§3.7.1), and the old console's `registration_state` becomes `Transferred` from `con.binding.released` (`transferred`), while a revoke during a transfer gives `Revoked` (`revoked`). **DENY (console side):** a card's `removed` notice gives `Revoked`, never the `Removed` tombstone, so a following registration with a different `MK` without `recovery: true` and `console:devices.recover` is refused; a notice never changes a `Revoked` or `Removed` record; a reason outside 1-3 or a missing body changes nothing. An offered authorization past its `not_after`, or more than 3600 s plus `identity.max_clock_skew_s` ahead, is refused, and one of the maximum `ttl_s` from a console clock ahead by less than that skew is accepted (PRESERVE). An abort or expiry after a committed revoke, unregister or completion writes nothing. **PRESERVE (approval, §3.4.3):** from a console `Revoked` record, a same-`MK` `reauthorization` re-authorizes (same binding, `credential_generation + 1`), as from `Registered`. **DENY (approval):** a `reauthorization` of a `Transferred` record's binding, and a `prior_binding` naming this console with another generation, are refused with `CON_OWNER_CONFLICT`; a different `MK` without `recovery: true` and `console:devices.recover` is refused from a `Revoked` or `Transferred` record for every claim kind, a `transfer` included. **PRESERVE (recovery):** a different `MK` with `recovery: true`, `console:devices.recover` and a greater `key_epoch` succeeds from a `Revoked` or a `Transferred` record. A notice during a renew overlap leaves no issued generation of the binding usable at the console. The audit-floor half is SEAM-13's CT-ID-71 | unit + real-card |
 
 ## 11 Related seams
 
@@ -2122,11 +2224,11 @@ L1574; MKT §13 L648).
 | SEAM-06 locking-fencing (LK) | Trusted time for certificate validity; desired-state delivery of time policy is cluster-side | `ID_TIME_UNTRUSTED` |
 | SEAM-11 cluster-topology (TOP) | Registration ≠ membership; rollout groups use the offline-safety check; topology tags are scheduling hints | `SafetyReport`, INV-TOP-40 |
 | SEAM-12 network-topology (NET) | `console.api`/`console.pdk.local` listeners, E-01/E-17/E-18 egress, `mgmt` pre-auth class, dev-card addressing | listener codes `0x0050`, `0x0051`; OD-NET-14 |
-| SEAM-13 service-identity (ID) | Key, fingerprint, CSR and credential profile; floors; unattended grant content | `NodeFingerprint`, `KeyEpoch`, `ConsoleBindingGeneration`, `EnrollmentGrant`, `ID_*` codes |
+| SEAM-13 service-identity (ID) | Key, fingerprint, CSR and credential profile; floors; unattended grant content | `NodeFingerprint`, `KeyEpoch`, `ConsoleBindingGeneration`, `EnrollmentGrant`, `ID_*` codes; (0.5) the §3.3 item 8 classification of the `0x8021` changes: `Transferring → Revoked` and `Transferring → Removed` (§3.5.2) are requested as `Recovery` rows (SEAM-13 0.31), written by the revoke and unregister routes and the card's named handler `con.binding.console_revoked` (§3.6.2), and the `transfer` claim's cancellation in those batches is Recovery-class (classified here). Until those rows exist, SEAM-13's mapping rule makes every operation that can write these exits ordinary, so this change lands with SEAM-13 0.31 or after it |
 | SEAM-14 authn-authz (AUZ) | Console sessions, audiences, `node.console-delegate`, console-plane `ActionId`s (§3.22) and requested console role presets | `ConsoleMgmt(ConsoleId)` audience |
 | SEAM-15 key-provider (KEY) | Registration grants no keys; KMS client packages distributed here | INV-KEY-23 |
 | SEAM-16 plugin-extension (EXT) | Packages delivered here; activation and bindings stay EXT | manifest `extension`, plugin-change warning, `PackageUploadId` (`pu`, 0x004E) for every upload session including core |
-| SEAM-17 management-api (MGT) | Card routes invoked over the channel; route registry tags; `/dev/v1` schemas; `ChannelState`, `ConsoleBindingView` | `x-nv-stx-channel-group`, `DevBinding`, upload sessions, `ConsoleBindingId` (`cb`), `EnrollmentClaimId` (`nc`), `DevSessionId` (`ds`), `DebugGrantId` (`db`); core-upgrade `upgrade_id: OperationId` (SEAM-17 §3.15, OD-MGT-18) |
+| SEAM-17 management-api (MGT) | Card routes invoked over the channel; route registry tags; `/dev/v1` schemas; `ChannelState`, `ConsoleBindingView` | `x-nv-stx-channel-group`, `DevBinding`, upload sessions, `ConsoleBindingId` (`cb`), `EnrollmentClaimId` (`nc`), `DevSessionId` (`ds`), `DebugGrantId` (`db`); core-upgrade `upgrade_id: OperationId` (SEAM-17 §3.15, OD-MGT-18); (0.5) the binding revoke and `DELETE` routes (§3.17.2) carry no state precondition, so they apply in `transferring` as SEAM-23 §3.5.2 now allows, with no SEAM-17 text change; `transfer` (claim kind 2, §3.17.1) is one of SEAM-23's claim kinds, so its cancellation in those batches is classified here |
 | SEAM-18 telemetry-audit (TEL) | Audit kinds `con.*`, C1 console store path, trace propagation | `TraceContext.parent_untrusted` |
 | SEAM-19 deployment-runtime (DEP) | `.nvx` container, verification and `DEP_*` codes, core upgrade mechanics (`nv-stx-updater`, §2), host journal records `0x8020`/`0x8021` and the CON fields of `0x8023`, development-mode state machine | `ArtifactDigest` (declared in `nv-stx-types`, SEAM-02 §3.7b, so `nv-stx-console-proto` needs no `nv-stx-package` edge), `ArtifactKind`, `VerificationRecord` |
 | SEAM-20 errors-retries (ERR) | `CON_*` registry, retry classes, idempotency keys | `ErrorStatus`, `con.v1.toml` |
@@ -2168,6 +2270,7 @@ L1574; MKT §13 L648).
 | OD-CON-26 | Registry protocol and identity mapping for imports: the architecture says only "OCI-compatible registry with ORAS", enterprise mirrors and offline export (MKT §2 L65; §13 L628) and illustrates `…@sha256:<release-digest>` (MKT §9 L352) | (a) OCI reference by OCI manifest digest plus a separately checked `expected_artifact_digest` (§3.16.1); (b) define the nv-stx release digest to equal the OCI manifest digest | **Closed (1 November 2026, WP-M0-08 Gate A): (a), the recorded default only**: an OCI reference by OCI manifest digest plus a separately checked `expected_artifact_digest` (§3.16.1), under SEAM-19 §3.14's OCI projection. The qualification of the registry auth schemes and the supported registry products against the selected registries stays an M0 verification obligation and is not claimed by this closure. The recorded default: (a); the OCI layout, artifact type and media types are SEAM-19's OCI projection (SEAM-19 §3.14, OD-DEP-07), which keeps `artifact_digest` as the identity; only the auth schemes and supported registry products are qualified in M0 against the selected registries, not assumed | M0 with SEAM-19 |
 | OD-CON-27 | Group size for jobs that affect active roles: MVP §15 L1081 says appliance updates drain one node at a time; DIST §5 L138 allows bounded rolling groups with declared minimum availability | (a) groups of exactly one for active-role changes; (b) groups > 1 when the offline-safety report proves the whole group safe | (a) until M3 scale evidence justifies (b) through an architecture change | M3 with SEAM-11 |
 | OD-CON-28 | Coexistence with an external DPF/fleet controller (MVP §3 L212; NVI §2 NVI-04 L43) | (a) cards reporting an external owner for an artifact kind are excluded from console jobs of that kind and the console only stages on request; (b) the console drives the controller through `PlatformLifecycleAdapter` | (a) for M1; (b) only with a qualified adapter (SEAM-26) | M1 with SEAM-26, SEAM-19 |
+| OD-CON-29 | (0.5) Binding-generation arithmetic across consoles. The base rules give a transfer `prior + 1` (§3.4.2, §3.7.1; SEAM-17 §3.17.1 kind 2: `old + 1`) and a re-authorization or a repeated `console_pairing` the record's own generation (§3.4.3). So a transfer back to a console that already issued a higher generation for the node can repeat or undercut it (A issues up to 5, A → B gives 6, the card later pairs with C at 1, C → A gives 2); a re-registration at a console whose record is `Transferred` or `Revoked` repeats that record's generation; and a fresh console's first generation, 1, can fall below the card's binding-generation floor (SEAM-13 `FloorStore`, read from the `0x8021` records) or reuse a value its node-scoped `ConsoleBinding { node_id, below_binding_generation }` revocation subject already covers. Also undefined: a `prior_binding` that names this console when the console holds no record for the node, or only a `Removed` tombstone | (a) every new binding a console issues takes max(its record for the node, `prior_binding`) + 1, and the card checks only that a transfer increases the generation; SEAM-17 kind 2 then reads "max(record, prior) + 1"; (b) generations count per (node, console): SEAM-13's floor and revocation subject gain the console's identity; (c) the card names the next generation (its floor + 1) in the MK-signed create request, and the console issues it unless it already issued that value | (a) (the XO's ruling, 5 November 2026), co-decided with SEAM-13 and SEAM-17, which also settle whether a fresh `console_pairing` below the card's floor is admitted. Until then, a `prior_binding` that names this console when the console holds no record for the node other than a `Removed` tombstone is `CON_OWNER_CONFLICT` (§3.4.3, "any other generation") | DEV-0, before WP-D0-10's binding code issues a generation (CT-CON-55), with SEAM-13 and SEAM-17 |
 
 ## 13 Change protocol
 
@@ -2183,7 +2286,11 @@ Files that must change together with this document (router skill `nv-stx-seams`;
    `schemas/errors/con.v1.toml`, `con.*` rows of `schemas/telemetry/audit-kinds.v1.yaml`.
 5. Neighbour items when touched: SEAM-17 route registry `x-nv-stx-channel-group` tags, `ChannelState`
    (`credential_expired` value) and §3.17.4 (transfer, OD-CON-14); SEAM-19 journal record ownership rows
-   `0x8020`/`0x8021`/`0x8023`/`0x0031`/`0x0051`; SEAM-13 identity fields and tunables; SEAM-02 ID rows; SEAM-14 console-plane
+   `0x8020`/`0x8021`/`0x8023`/`0x0031`/`0x0051`; SEAM-13 identity fields and tunables, and the §3.3 item 8 class of every
+   `0x8021` transition (0.5: the two `Transferring` exits, written by the two routes and the card's named handler
+   `con.binding.console_revoked`); (0.5) the decision of OD-CON-29 on binding-generation arithmetic across consoles,
+   which moves SEAM-13's binding-generation floor and `ConsoleBinding` revocation subject and SEAM-17 §3.17.1 kind
+   2's `old + 1` with it; SEAM-02 ID rows; SEAM-14 console-plane
    `ActionId`s, console role presets and audience; SEAM-12 listener/egress rows; SEAM-18 audit kinds; SEAM-20 registry; SEAM-11 SafetyReport
    use; SEAM-16 change-warning schema copied into job records; SEAM-26 external lifecycle-owner capability
    (OD-CON-28).
@@ -2295,6 +2402,7 @@ Files that must change together with this document (router skill `nv-stx-seams`;
 | Run preconditions check enrolled card/mode generation and loaded digest | PDE §6 L133 |
 | Numbers are proposed acceptance criteria; BlueField must own or access its disks | MVP §1 L48, L50 |
 | Console name `nv-stx-console`, verifier name `nv-stx-verifier` | [PROPOSED] decision "named by product owner 31 Oct 2026" (brief §1a) |
+| (0.5) A transfer in progress never blocks a revocation or an unregister, and a cancelled transfer never activates a binding (§3.5.2, INV-CON-55) | ADMIN §1.3 L74; DIST §3 L96; lane nv-stx3's review of #687 (SEAM-13 0.30, issuecomment-6649513661, notes 3-4); XO assignment of SEAM-23 0.5, 5 November 2026 |
 
 ## Changelog
 
