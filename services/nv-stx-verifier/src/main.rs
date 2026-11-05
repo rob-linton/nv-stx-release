@@ -63,7 +63,7 @@ mod tests {
         assert_eq!(
             reg.serves(format(4)),
             cfg!(feature = "provider-attest-tpm"),
-            "format 4 iff the TPM provider is linked"
+            "format 4 iff its provider is linked"
         );
         assert!(!reg.serves(format(2)), "the unowned code is never served");
         assert_eq!(

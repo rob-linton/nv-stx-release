@@ -1350,7 +1350,7 @@ mod tests {
         );
         // PRESERVE: each profile's own formats, and DevelopmentNone for either.
         a.admit("generic-x86_64-nvme".into(), F4)
-            .expect("generic tpm");
+            .expect("generic-host format 4");
         a.admit("bf3-b3220".into(), F1).expect("bf3");
         a.admit("generic-dev".into(), EvidenceFormat::DevelopmentNone)
             .expect("generic dev");
