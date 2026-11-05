@@ -466,7 +466,7 @@ fn ct_tel_60_refusals_refused_with_paired_golden() {
         assert!(decode(&p.bytes).is_ok(), "{name}: pair {pair} refused");
         n += 1;
     }
-    assert!(n >= 41, "{n} refusals");
+    assert!(n >= 42, "{n} refusals");
 }
 
 /// CT-TEL-60 `AuditRef` PRESERVE (0.15): every reference golden decodes to the reference's fields and re-encodes

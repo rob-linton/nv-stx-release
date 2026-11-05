@@ -874,8 +874,9 @@ fn kind_rules(ev: &AuditEvent) -> Result<(), AuditCodecError> {
         "outcome",
     )?;
     ensure(id16(&ev.request_id), "request_id")?;
+    // a peer-chosen trace_id would name something of the request beyond its RequestId
     ensure(
-        ev.operation_id.is_empty() && ev.idempotency_digest.is_empty(),
+        ev.trace_id.is_empty() && ev.operation_id.is_empty() && ev.idempotency_digest.is_empty(),
         "correlation",
     )?;
     ensure(

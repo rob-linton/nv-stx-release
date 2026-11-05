@@ -413,7 +413,8 @@ def kind_rules(ev):
     need(not t.get("resource_kind", "") and not t.get("resource_id", b""), "target.resource")
     need("denied" in ev.get("outcome", {}), "outcome")
     need(id16(ev.get("request_id", b"")), "request_id")
-    need(not ev.get("operation_id", b"") and not ev.get("idempotency_digest", b""), "correlation")
+    need(not ev.get("trace_id", b"") and not ev.get("operation_id", b"") and not ev.get("idempotency_digest", b""),
+         "correlation")
     need(not ev.get("reason", "") and all(ev.get(f) is None for f in
                                           ("diff", "revisions", "effective_permissions", "extension")),
          "rpc.request.rejected fields")
@@ -824,6 +825,7 @@ def refusals(g):
     mutate("refuse-rejected-outcome-succeeded", rej, "Invalid(outcome)",
            lambda e: e.update(outcome={"succeeded": {}}))
     mutate("refuse-rejected-no-request-id", rej, "Invalid(request_id)", lambda e: e.update(request_id=b""))
+    mutate("refuse-rejected-trace-id", rej, "Invalid(correlation)", lambda e: e.update(trace_id=TRACE))
     mutate("refuse-rejected-operation-id", rej, "Invalid(correlation)", lambda e: e.update(operation_id=OPER))
     mutate("refuse-rejected-idempotency", rej, "Invalid(correlation)",
            lambda e: e.update(idempotency_digest=IDEM))
