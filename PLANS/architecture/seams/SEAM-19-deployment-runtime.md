@@ -2016,7 +2016,17 @@ re-header of an existing step journal. (0.46 revision 2, nv-stx LOW-1) The steps
   `updater.journal` did) and `fsync`s the directory.
 - **Temporary file.** `core-updater/updater.journal.tmp`, in the same directory as `updater.journal` (so the rename
   stays on one filesystem), opened from the directory's descriptor with `O_WRONLY | O_CREAT | O_EXCL | O_NOFOLLOW |
-  O_CLOEXEC` and mode 0640; `EEXIST` after the leftover step stops the compaction (the journal is left as it was).
+  O_CLOEXEC` and mode 0640. (0.46 revision 3, nv-stx LOW-8) The compaction runs under the one-appender lock: the
+  exclusive `flock` on `updater.journal` that every append takes (INV-DEP-65). It holds that lock from before the
+  leftover step until after the directory `fsync`. So no compliant updater can create the temporary between the
+  leftover step and this open, and an `EEXIST` here means something outside the contract wrote it. The compaction
+  then stops: it neither unlinks nor writes the temporary, and the journal is left as it was. If this compaction
+  was the format 1 re-header that must come before `accepted` (below), the updater refuses the new upgrade before
+  appending `accepted`, so the journal records nothing for it. The refusal's typed code is owed, together with the
+  format 1 drop rule's DEP code (§3.20). Otherwise the journal simply stays uncompacted. An appender that was waiting
+  on the lock checks, once it holds it, that its descriptor is still the file at `updater.journal` (same `st_dev`
+  and `st_ino`). If a compaction renamed over it, the appender reopens the file and locks again, so no append lands
+  in the replaced file.
   Before any byte is written it is `fchown`ed to root:`nvstx-agent` and `fchmod`ed to 0640, the owner and mode of
   `updater.journal` (U1), so the agent's `fstat` trust check accepts the renamed file.
 - **Seq numbering.** The compacted file is a fresh NVJ1 sequence: its `JournalHeader` frame has seq 1 and
@@ -2279,7 +2289,9 @@ D9-4's lb-side audit or M1). It is placed by
 - the Append rule, including the directory `fsync` at segment creation, with one difference (revision 2, nv-stx3 and
   nv-stx MED-1): a new spool segment is linked into place without replacement (`renameat2(RENAME_NOREPLACE)` of its
   `fsync`ed temporary file, or `link` then `unlink` of the temporary), never a replacing rename, so an existing,
-  unforwarded segment is never overwritten; `EEXIST` makes the spool `ReadOnly`;
+  unforwarded segment is never overwritten; `EEXIST` makes the spool `ReadOnly`. The temporary's name, its open
+  flags and the cleanup of a leftover at open are SEAM-18 §3.8's (0.46 revision 3, nv-stx MED-2 (b)), as are the
+  fail-closed listing and the write-back of the chosen boot to `boot-seq` before the first segment (MED-2 (a), (c));
 - torn-tail truncation, and `ReadOnly` on mid-file corruption. A `ReadOnly` spool refuses audited work (fail closed).
 
 Its segment names, its `boot` and the numbering of its seqs are SEAM-18's, stated once in SEAM-18 §3.8 "The spool

@@ -632,9 +632,25 @@ Segment names, boot and seqs (revision 2 of 0.15; the one statement of these rul
 spool" cites) [PROPOSED]:
 - **Names.** A segment is `s1-<boot:08x>-<created_seq:016x>.nvj` in `nv-stx-spool/storage/`, lowercase hex. The
   boot is in the name because the `0x8001` payload has no boot key; a file whose name does not parse, or whose header
-  `created_seq` differs from its name's, is corruption (`ReadOnly`).
+  `created_seq` differs from its name's, is corruption (`ReadOnly`). (revision 3, nv-stx MED-2 (b)) The one other name
+  a spool directory may hold is a segment's temporary file, `.tmp-s1-<boot:08x>-<created_seq:016x>.nvj`. Storage
+  creates it from the directory's descriptor with `O_WRONLY | O_CREAT | O_EXCL | O_NOFOLLOW | O_CLOEXEC`, writes and
+  `fdatasync`s its header frame, then links it into place without replacement (SEAM-19 §3.20 "The node spool"). It
+  never held an `AuditRef`, because no `admit` resolves before the segment is linked. So at open, before the boot is
+  chosen, every name of that form is a leftover of a crash during create: storage unlinks it and `fsync`s the
+  directory, and a crash there never leaves the spool `ReadOnly`. `EEXIST` on the temporary after that cleanup makes
+  the spool `ReadOnly`.
 - **Boot.** At open the spool's boot is `max(boot_seq, 1 + the highest boot named on disk)` (§3.7 S1 "Position"), so
   a reset `boot-seq` never reuses a position. A new segment is linked without replacement (§3.7 S1 "Durable").
+  (revision 3, nv-stx MED-2 (a), (c))
+  - **The listing fails closed.** An error listing `nv-stx-spool/storage/`, a name that cannot be `stat`ed, or a
+    short or failed read of a segment header the open needs leaves the spool unopened: audited work is refused and
+    readiness names the error. The boot never falls back to `boot_seq` alone, because that fallback would let a
+    position be reused.
+  - **The chosen boot is written back.** Before it creates the boot's first segment, storage writes the chosen boot
+    back to SEAM-19's `producers/<account>/boot-seq` under that file's own rule (temporary file, `fdatasync`,
+    rename, directory `fsync`). A failed write-back leaves the spool unopened, as above. So the counter, not only the
+    disk, carries the highest boot, and a spool that is later trimmed (OD-TEL-24) never lowers it.
 - **Seqs: one counter per (node, boot), the NVJ1 frame seq** (SEAM-19 §3.20: seq rises by exactly 1 across all
   segments, here all segments of one boot). The header frame of the boot's first segment has seq 1; every later
   frame, the headers of later segments included, takes the next seq. Each header's `created_seq` is its own frame's
@@ -649,6 +665,11 @@ spool" cites) [PROPOSED]:
   lowest `created_seq` on disk is above 1, and is not covered by the forward cursor, is a detected gap (`ReadOnly`,
   with the boot and the missing range in the diagnosis). In 0.15 nothing forwards (OD-TEL-24), so no cursor covers
   anything and every such boot is a gap.
+- **Two losses cannot be detected from the spool alone** (revision 3, nv-stx LOW-7). The first is the loss of a boot's
+  tail segment or segments, since nothing on disk records how far a boot ran. The second is the loss of every segment
+  of a boot: the written-back `boot-seq` shows that the boot existed, but not that it held records. These two losses
+  can only be detected against a record outside the spool, the forwarder's cursor (OD-TEL-24). Until it exists they
+  are a stated limit of S1, and no reader may claim that a spool it reads is complete.
 
 **Audit acknowledgment contract** (R2):
 
