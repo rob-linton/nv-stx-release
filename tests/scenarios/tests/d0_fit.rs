@@ -1082,6 +1082,89 @@ fn a_gap_a_heartbeat_or_a_baseline_restart_is_never_a_pass() {
     r["disks"][0]["floor_bytes"] = json!(-1);
     let (rc, _, err) = score(&r, &samples());
     assert_eq!(rc, 2, "{err}");
+    // check-security SEC-R19-1 (round 16): a disk path named twice let the second entry's condition overwrite the
+    // first's (a 200 GiB floor "not met", then a 1 B floor "met", scored Partial). A disk path must be a non-empty
+    // string and unique, and a unit name too (check-your-work CYW-R19-2: 1 and "1" made the sampler write a key
+    // twice); a unit or disk entry that is not an object, and a run definition nested deeper than the records' bound
+    // or holding an integer outside u64 (check-security INFO-1 / CYW-R19-1: a RecursionError ended in a traceback),
+    // are refused, exit 2. PRESERVE (paired): the one 200 GiB floor alone scores not met, the fixture's floor met
+    let mut r = run_def(&d.join("hb"));
+    r["disks"] = json!([{"path": "/data", "floor_bytes": 200 * GIB}]);
+    let (rc, doc, err) = score(&r, &samples());
+    assert_eq!(rc, 0, "{err}");
+    assert_eq!(
+        status(&doc, "disk_free:/data"),
+        "not met",
+        "{}",
+        doc["conditions"]
+    );
+    let (rc, doc, err) = score(&run_def(&d.join("hb")), &samples());
+    assert_eq!(rc, 0, "{err}");
+    assert_eq!(
+        status(&doc, "disk_free:/data"),
+        "met",
+        "{}",
+        doc["conditions"]
+    );
+    for (what, edit) in [
+        (
+            "a disk path named twice",
+            json!({"disks": [{"path": "/data", "floor_bytes": 200 * GIB}, {"path": "/data", "floor_bytes": 1}]}),
+        ),
+        (
+            "a disk path that is an integer",
+            json!({"disks": [{"path": 7, "floor_bytes": 1}, {"path": "7", "floor_bytes": 1}]}),
+        ),
+        (
+            "a disk entry that is not an object",
+            json!({"disks": ["/data"]}),
+        ),
+        (
+            "disks that are not a list",
+            json!({"disks": {"path": "/data"}}),
+        ),
+        ("a unit name that is an integer", json!({"units.0.name": 1})),
+        ("a unit name that is empty", json!({"units.0.name": ""})),
+        (
+            "a unit entry that is not an object",
+            json!({"units.0": "agent"}),
+        ),
+        (
+            "an integer outside u64",
+            json!({"reserve_bytes": json!(u64::MAX) }),
+        ),
+        ("nesting 40 deep", json!({"extra": "DEEP40"})),
+        ("nesting 100000 deep", json!({"extra": "DEEP100000"})),
+    ] {
+        let mut r = run_def(&d.join("hb"));
+        for (k, v) in edit.as_object().unwrap() {
+            match k.split('.').collect::<Vec<_>>()[..] {
+                ["units", i] => r["units"][i.parse::<usize>().unwrap()] = v.clone(),
+                ["units", i, f] => r["units"][i.parse::<usize>().unwrap()][f] = v.clone(),
+                _ => r[k] = v.clone(),
+            }
+        }
+        let mut text = r.to_string();
+        if what == "an integer outside u64" {
+            text = text.replace(&u64::MAX.to_string(), "18446744073709551616");
+        }
+        for depth in [40, 100000] {
+            let tag = format!("\"DEEP{depth}\"");
+            text = text.replace(
+                &tag,
+                &format!("{}0{}", "[".repeat(depth), "]".repeat(depth)),
+            );
+        }
+        let (rp, sp) = (d.join("bad-run.json"), d.join("bad-s.jsonl"));
+        std::fs::write(&rp, &text).unwrap();
+        let mut s = samples();
+        s[0]["run_definition_sha256"] = json!(sha256_hex(text.as_bytes()));
+        let body: String = s.iter().map(|l| l.to_string() + "\n").collect();
+        std::fs::write(&sp, body).unwrap();
+        let (rc, _, err) = fit(&["score", rp.to_str().unwrap(), sp.to_str().unwrap()], &[]);
+        assert_eq!(rc, 2, "{what}: {err}");
+        assert!(!err.contains("Traceback"), "{what}: {err}");
+    }
     std::fs::remove_dir_all(&d).unwrap();
 }
 
