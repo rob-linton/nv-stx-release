@@ -264,10 +264,12 @@ def curl(host, argv, m):
             return 7
         print("200", end="")
         return 0
-    if "-k" in argv:  # the driver's TCP probe (verbose): refused unless the injection opens this address
+    if "-k" in argv:  # the driver's TCP probe: refused unless the injection opens this address
         if ip in m.get("open", []):
             return 0
-        print(f"* connect to {ip} port {port} from 10.99.98.1 port 51000 failed: Connection refused", file=sys.stderr)
+        if "-v" in argv:  # as measured on curl 8.18: only the verbose connect line names ECONNREFUSED
+            print(f"* connect to {ip} port {port} from 10.99.98.1 port 51000 failed: Connection refused",
+                  file=sys.stderr)
         print(f"curl: (7) Failed to connect to {ip} port {port} after 0 ms: Could not connect to server",
               file=sys.stderr)
         return 7
