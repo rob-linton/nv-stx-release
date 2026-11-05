@@ -2064,6 +2064,10 @@ name = "nv-stx-billing"
 version = "0.1.0"
 
 [[package]]
+name = "nv-stx-buffer-seal"
+version = "0.1.0"
+
+[[package]]
 name = "nv-stx-build"
 version = "0.1.0"
 dependencies = [
@@ -2395,12 +2399,22 @@ dependencies = [
  "nv-stx-alloc-count",
  "nv-stx-auth",
  "nv-stx-errors",
+ "nv-stx-kernel-buffers",
  "nv-stx-metadata",
  "nv-stx-mint-seal",
  "nv-stx-s3",
  "nv-stx-transport",
  "nv-stx-types",
  "tracing",
+]
+
+[[package]]
+name = "nv-stx-kernel-buffers"
+version = "0.1.0"
+dependencies = [
+ "nv-stx-buffer-seal",
+ "nv-stx-transport",
+ "nv-stx-types",
 ]
 
 [[package]]
@@ -2790,6 +2804,7 @@ name = "nv-stx-transport"
 version = "0.1.0"
 dependencies = [
  "crc32c",
+ "nv-stx-buffer-seal",
  "nv-stx-format",
  "nv-stx-types",
  "rustix",

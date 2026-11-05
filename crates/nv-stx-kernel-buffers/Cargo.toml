@@ -1,0 +1,41 @@
+[package]
+name = "nv-stx-kernel-buffers"
+description = "the kernel's host-memory buffer broker (HostPool, HostLease, VerifiedLease), re-exported as nv_stx_kernel::resources::buffers; owns no seam (SEAM-01 §3.5)"
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+publish.workspace = true
+
+# SEAM-01 §3.5 (0.69, CT-WS-66): a kernel crate, split out of nv-stx-kernel so that the buffer broker is the only kernel
+# code that can call the sealed `TypedBuf` entry points. Its only first-party dependent is nv-stx-kernel, through the
+# kernel's feature `buffers` (dependency-policy.toml [first-party.confined]); every rule that binds nv-stx-kernel binds
+# it too (layers.toml INV-WS-08 row). It has no `[mint]` grant and enables no `nv-stx-types` `mint-*` feature: it reads
+# a kernel-minted `RequestContext` and never mints one.
+[dependencies]
+nv-stx-types = { workspace = true }
+nv-stx-transport = { workspace = true }
+# SEAM-09 INV-TR-45: `issue()` is passed to `mint::mint`, `verify::seal_record` and `TypedBuf::set_written`. Only this
+# crate and nv-stx-transport may declare nv-stx-buffer-seal ([first-party.confined]). The limit (SEAM-09 §3.4): the
+# only public items here that reach a sealed entry point are HostPool::grant (mint), HostLease::write and
+# HostLease::commit (set_written) and HostLease::into_verified (seal_record), and a new one needs SEAM-09 owner review;
+# no public item takes, returns or stores a BufferSeal, and this crate never re-exports `issue`, `BufferSeal` or the
+# seal crate, or `#[macro_export]`s a macro that issues a seal
+nv-stx-buffer-seal = { workspace = true }
+
+# No dev-dependencies: the zero-allocation tests (MVP §18 L1229) go through the public `grant(ctx)` path and so stay in
+# nv-stx-kernel, the only crate that can mint a `RequestContext`. Tests here are unit tests and one crate doctest (the
+# shadowed-`vec!` PRESERVE in lib.rs): a `tests/` file would be a separate crate, which may not name this confined crate
+# (dependency-policy.toml [first-party.confined]).
+
+[lints]
+workspace = true
+
+[package.metadata.nv-stx]
+seams-owned    = []
+seams-consumed = ["SEAM-02", "SEAM-09"]
+layer          = "kernel"
+role           = "library"
+unsafe-policy  = "forbid"
+unsafe-modules = []
+targets        = ["portable"]
+owner          = "framework"

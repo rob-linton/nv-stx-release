@@ -7,7 +7,8 @@
 
 [layers]                  # every first-party package and its layer (SEAM-01 §3.2)
 L0  = ["nv-stx-errors", "nv-stx-types",
-       "nv-stx-mint-seal"]   # SEAM-02 0.27: the MintToken; confined to nv-stx-types and nv-stx-kernel (dependency-policy)
+       "nv-stx-mint-seal",   # SEAM-02 0.27: the MintToken; confined to nv-stx-types and nv-stx-kernel (dependency-policy)
+       "nv-stx-buffer-seal"]   # 0.69 (CT-WS-66; SEAM-09 INV-TR-45): the BufferSeal; confined to nv-stx-transport and nv-stx-kernel-buffers
 L1  = ["nv-stx-format", "nv-stx-rpc", "nv-stx-kms-proto", "nv-stx-console-proto", "nv-stx-mgmt-api",
        "nv-stx-telemetry", "nv-stx-config", "nv-stx-billing",
        "nv-stx-dcbor"]   # nv-stx-dcbor: SEAM-02 §3.16b nvstx-dcbor-v1 + COSE_Sign1 (0.17); consumers add [same-layer] edges
@@ -17,7 +18,8 @@ L2  = ["nv-stx-metadata", "nv-stx-encoded-store", "nv-stx-locks", "nv-stx-s3", "
        "nv-stx-provider-abi",   # provisional (0.47): the CT-EXT-46 prototype; removed if OD-EXT-03 selects static
        "nv-stx-journal"]   # 0.48: NVJ1 codec and the updater step journal; agent and helper only (INV-WS-61)
 L2n = ["nv-stx-nvidia-sys", "nv-stx-nvidia", "nv-stx-fabric-sys", "nv-stx-fabric"]
-L3  = ["nv-stx-kernel"]
+L3  = ["nv-stx-kernel",
+       "nv-stx-kernel-buffers"]   # 0.69: the kernel's buffer broker, re-exported as resources::buffers; only the kernel depends on it
 L4  = ["nv-stx-object-io", "nv-stx-extension", "nv-stx-runtime", "nv-stx-kms-core"]
 L5  = ["nv-stx-cp-005-backup", "nv-stx-cp-006-telemetry-export", "nv-stx-cp-009-dedup",
        "nv-stx-cp-010-compression", "nv-stx-cp-011-crypto-at-rest", "nv-stx-cp-012-ec", "nv-stx-cp-013-placement",
@@ -62,6 +64,7 @@ L2 = [["nv-stx-locks", "nv-stx-metadata"], ["nv-stx-kms-client", "nv-stx-identit
 #   nv-stx-net / -transport / -locks -> nv-stx-platform    SEAM-01 OD-WS-20 default (b) = SEAM-26 OD-NVP-19 (b)
 #   nv-stx-metadata -> s3 / auth / locks / admission       SEAM-03 OD-MD-25
 L2n = [["nv-stx-nvidia", "nv-stx-nvidia-sys"], ["nv-stx-fabric", "nv-stx-fabric-sys"]]
+L3  = [["nv-stx-kernel", "nv-stx-kernel-buffers"]]   # 0.69: kernel feature `buffers` (SEAM-01 §3.5, CT-WS-66)
 L5p = [["nv-stx-plugin-sdk", "nv-stx-plugin-sdk-rt"], ["nv-stx-plugin-sdk", "nv-stx-plugin-sdk-macros"]]
 L8  = [["nv-stx-plugin", "nv-stx-build"]]   # `pack` builds through the one pipeline (SEAM-01 0.15, INV-WS-56)
 
@@ -102,7 +105,7 @@ allowed-literals = [
 [mint]                    # SEAM-01 §3.5, INV-WS-40: the only dependency edges that may enable a mint feature
 "nv-stx-types/mint-context" = ["nv-stx-kernel"]
 "nv-stx-types/mint-ids"     = ["nv-stx-kernel", "nv-stx-verifier", "nv-stx-console", "nv-stx-agent"]   # never nv-stx-metadata, CP-019 or a provider
-"*/mint"                    = ["nv-stx-kernel"]   # capabilities, buffer leases, fencing tokens
+"*/mint"                    = ["nv-stx-kernel"]   # capabilities, fencing tokens (buffer leases: the seal crate since 0.69)
 
 [mint.dev-only]           # SEAM-01 0.30 §3.5, §3.9, INV-WS-40: sealed test features, enabled only by the
                           # [dev-dependencies] of the listed packages; never a normal or build edge, a [features]
@@ -202,7 +205,7 @@ bins     = ["nv-stx-agent", "nv-stx-helper", "nv-stxctl"]
 # and the direct third-party dependencies of every crate in it (cargo-deny `wrappers` cover the full third-party graph).
 [[forbidden]]
 rule = "INV-WS-08"
-from = ["nv-stx-kernel"]
+from = ["nv-stx-kernel", "nv-stx-kernel-buffers"]   # 0.69: the broker crate is bound by every kernel rule
 to = ["nv-stx-cp-*", "nv-stx-authn-reference", "tikv-client", "hyper", "http", "quick-xml", "xml-rs", "roxmltree",
       "nv-stx-nvidia", "nv-stx-nvidia-sys", "nv-stx-fabric", "nv-stx-fabric-sys", "nv-stx-fabric-transport",
       "nv-stx-object-io", "nv-stx-extension"]
