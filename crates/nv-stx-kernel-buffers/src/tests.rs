@@ -300,22 +300,3 @@ fn ct_tr_57_a_narrowed_lease_holds_its_slot_until_dropped() {
     assert!(free_window(&p, i).iter().all(|b| *b == 0));
     assert!(grant(&p, 2, 2).is_ok());
 }
-
-/// CT-WS-66 (SEAM-01 0.69, the XO's Q4 PRESERVE; SEAM-09 INV-TR-45): the shadowed-`vec!` form of nv-stx-kernel's
-/// doctest D6a, written in a holder (a crate that declares nv-stx-buffer-seal), compiles and mints. D6a is the DENY
-/// half (E0433 in the kernel): what refuses it is the missing declaration, not the macro, so shadowing a standard
-/// macro neither opens nor closes the seal.
-#[test]
-fn ct_ws_66_a_shadowed_vec_macro_in_a_holder_mints() {
-    macro_rules! vec {
-        ($slot:expr, $scope:expr) => {
-            mint::<Raw>(&::nv_stx_buffer_seal::issue(), $slot, 3, 4096, $scope, 0)
-        };
-    }
-    let mut s = Slot::new();
-    let first = OwnershipGeneration::new(1).unwrap();
-    let b = vec![&mut s, scope(1, 1, first)].unwrap();
-    assert_eq!((b.slot().index(), b.capacity(), b.len()), (3, 4096, 0));
-    assert_eq!((b.slot().owner_gen(), b.scope().owner_gen), (first, first));
-    assert_eq!(s.owner_gen(), 1);
-}

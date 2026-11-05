@@ -2223,7 +2223,7 @@ const KEYWORDS_BEFORE_BANG: &[&str] = &[
 ///
 /// and these, because of the names around them:
 /// - a pasted last segment after `Self` in a trait impl for `TypedId`, a registry type or a metavariable, after a
-///   [`SEALED_QUALIFIERS`] name (`ids::$f`, `mint::$f`; #599 review B2), after a turbofish on a metavariable
+///   [`SEALED_QUALIFIERS`] name (`ids::$f`; #599 review B2), after a turbofish on a metavariable
 ///   (`$t::<K>::$f`), or after a qualified path holding a metavariable, `TypedId` or a registry name
 ///   (`<CommitId>::$f`); an unbalanced `>::$f` too;
 /// - a metavariable or repetition right before a [`SEALED_FNS`] name (`$s generate`, `$s new`: `$s` can be `::`), or

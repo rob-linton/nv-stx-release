@@ -5,6 +5,36 @@
 //! first-party dependent is nv-stx-kernel (SEAM-01 §3.5, 0.69). It is the only kernel code that declares
 //! nv-stx-buffer-seal, so the only kernel code that can call the sealed `TypedBuf` entry points (SEAM-09 INV-TR-45).
 //!
+//! CT-WS-66, the XO's Q4 PRESERVE: in a holder, a crate-local macro that shadows `vec!` and issues the seal compiles
+//! and mints. nv-stx-kernel's doctest D6a, the same macro in a crate that does not declare nv-stx-buffer-seal, is the
+//! DENY half (E0433): the declaration refuses it, not the macro. (A doctest, because `check-layers` refuses a
+//! `macro_rules!` that takes a std macro's name in code.)
+//! ```
+//! use nv_stx_transport::class::{OwnerScope, Raw};
+//! use nv_stx_transport::mint::mint;
+//! use nv_stx_transport::state::Slot;
+//! use nv_stx_types::generation::{ExecutionGeneration, OwnershipGeneration};
+//! use nv_stx_types::id::{NamespaceId, RequestId, TenantId};
+//! macro_rules! vec {
+//!     ($slot:expr, $scope:expr) => {
+//!         mint::<Raw>(&::nv_stx_buffer_seal::issue(), $slot, 3, 4096, $scope, 0)
+//!     };
+//! }
+//! let first = OwnershipGeneration::new(1).unwrap();
+//! let scope = OwnerScope {
+//!     tenant: TenantId::from_bytes([1; 16]).unwrap(),
+//!     namespace: NamespaceId::from_bytes([1; 16]).unwrap(),
+//!     request: RequestId::from_bytes([1; 16]).unwrap(),
+//!     execution_gen: ExecutionGeneration::new(1).unwrap(),
+//!     owner_gen: first,
+//! };
+//! let mut s = Slot::new();
+//! let b = vec!(&mut s, scope).unwrap();
+//! assert_eq!((b.slot().index(), b.capacity(), b.len()), (3, 4096, 0));
+//! assert_eq!((b.slot().owner_gen(), b.scope().owner_gen), (first, first));
+//! assert_eq!(s.owner_gen(), 1);
+//! ```
+//!
 //! - **Pools, allocated once.** A [`HostPool`] is built from a budget (`slots × slot_bytes`) and allocates every slot's
 //!   memory at construction, aligned without `unsafe` (each slot over-allocates `align − 1` bytes; its window's offset
 //!   is exact address arithmetic, checked to fit when the pool is built). Nothing is allocated or registered per object (SEAM-09 L480, MVP §18 L1229): a grant pops a free
