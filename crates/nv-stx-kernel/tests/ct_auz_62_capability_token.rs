@@ -10,17 +10,19 @@
     clippy::arithmetic_side_effects
 )]
 
+use std::cell::{Cell, RefCell};
 use std::num::NonZeroU64;
 
 use nv_stx_auth::capability::{
     CapBodyClaim, CapHeader, CapKind, CapOps, CurrencyCheck, HolderBinding, HolderContext,
-    MAX_TOKEN_LEN, MintRequest, Refusal, RequestFacts, SeenTable, SessionCapKey,
-    device_context_digest, guard_digest, mint, verify,
+    MAX_TOKEN_LEN, MintRequest, Refusal, RequestFacts, SeenTable, SessionCapKey, StagePass,
+    VerifiedCapability, device_context_digest, guard_digest, mint, reverify_publish, verify,
 };
 use nv_stx_auth::error::AuthError;
 use nv_stx_types::context::{AdmissionRef, CapabilityBinding, OperationCode};
 use nv_stx_types::generation::{
-    AdmissionGeneration, InstanceGeneration, PolicyGeneration, ProviderProfileGeneration,
+    AdmissionGeneration, ExecutionGeneration, InstanceGeneration, PolicyGeneration,
+    ProviderProfileGeneration,
 };
 use nv_stx_types::guard::{PolicyGuardKey, PolicyGuardSet};
 use nv_stx_types::handle::ByteRange;
@@ -517,6 +519,435 @@ fn ct_auz_62_steps_6_and_7_fail_closed() {
             revoked: Err(AuthError::DependencyUnavailable)
         }),
         AuthError::DependencyUnavailable
+    );
+}
+
+// =====================================================================================================================
+// CT-AUZ-62, the 0.25 clause: the PUBLISH re-run (SEAM-14 0.25 §3.15; `reverify_publish` and `StagePass` are named in
+// SEAM-14 0.29, nv-stx7, pending; D36 D9-3 plan §21.2-§21.3). Each DENY has its PRESERVE on the same fixture: a head
+// verify of the STAGE request, the pass taken for execution 1, the re-run of the same token in execution 1.
+// =====================================================================================================================
+
+const TTL_NS: u64 = 30_000 * 1_000_000;
+
+fn exec(n: u64) -> ExecutionGeneration {
+    ExecutionGeneration::new(n).unwrap()
+}
+
+/// The guard set the re-run fixture's tokens bind: a bucket policy and the S3 credential `c` (SEAM-14 §3.12), at
+/// `credential` generation.
+fn guards(credential: u64) -> [u8; 16] {
+    guard_digest(
+        &PolicyGuardSet::new(vec![
+            (
+                PolicyGuardKey::BucketPolicy {
+                    bucket: tid::<_>(3),
+                },
+                NonZeroU64::new(2).unwrap(),
+            ),
+            (
+                PolicyGuardKey::Credential {
+                    credential: tid::<_>(7),
+                },
+                NonZeroU64::new(credential).unwrap(),
+            ),
+        ])
+        .unwrap(),
+    )
+}
+
+/// A PUT token with capability id `cap`, issued at `issued_at_ms` (0: untrusted), bound to [`guards`] at generation 1.
+fn rerun_token(f: &Fixture, cap: u8, issued_at_ms: u64) -> Vec<u8> {
+    mint(
+        &MintRequest {
+            kind: CapKind::ObjectStage,
+            renewable: false,
+            capability_id: tid::<_>(cap),
+            issuer: InstanceRef {
+                id: tid::<_>(41),
+                generation: InstanceGeneration::new(1).unwrap(),
+            },
+            holder: HolderBinding {
+                instance: instance(3),
+                device_context_digest: device(),
+            },
+            issued_at_ms,
+            ttl_ms: 30_000,
+            binding: &f.binding,
+            principal: tid::<_>(8),
+            guard_digest: guards(1),
+            admission: holder_admission(2),
+            ops: CapOps::STAGE.with(CapOps::PUBLISH),
+            io: None,
+        },
+        &f.key,
+    )
+    .unwrap()
+}
+
+fn holder_admission(generation: u64) -> AdmissionRef {
+    AdmissionRef {
+        admission: tid::<_>(10),
+        generation: AdmissionGeneration::new(generation).unwrap(),
+        service: ServiceInstanceRef {
+            node: tid::<_>(5),
+            role: ServiceRole::Storage,
+        },
+    }
+}
+
+/// Live authority for the re-run: the current guard digest and holder admission, and the session's revocation list,
+/// each read at the call (a double of storage's `Currency`, which caches no view).
+struct Live {
+    guard: Cell<[u8; 16]>,
+    admission: Cell<AdmissionRef>,
+    revoked: RefCell<Vec<ScopedCapabilityId>>,
+}
+
+fn live() -> Live {
+    Live {
+        guard: Cell::new(guards(1)),
+        admission: Cell::new(holder_admission(2)),
+        revoked: RefCell::new(Vec::new()),
+    }
+}
+
+impl CurrencyCheck for Live {
+    fn is_current(&self, _: &CapHeader, body: &CapBodyClaim) -> Result<bool, AuthError> {
+        Ok(body.guard_digest == self.guard.get() && body.admission == self.admission.get())
+    }
+    fn is_revoked(&self, id: &ScopedCapabilityId) -> Result<bool, AuthError> {
+        Ok(self.revoked.borrow().contains(id))
+    }
+}
+
+fn ctx<'a>(h: &'a Holder, trusted_now_ms: Option<u64>) -> HolderContext<'a> {
+    HolderContext {
+        key: &h.key,
+        instance: instance(h.generation),
+        device_context_digest: h.device,
+        now_ns: h.now_ns,
+        trusted_now_ms,
+    }
+}
+
+/// The head: the STAGE request of the fixture PUT (generation 4, [0, 512), operation 20).
+fn head(
+    t: &[u8],
+    h: &Holder,
+    f: &Fixture,
+    a: &Live,
+    seen: &mut SeenTable,
+) -> Result<VerifiedCapability, Refusal> {
+    verify(
+        t,
+        &ctx(h, None),
+        &RequestFacts {
+            object: &f.obj,
+            generation: tid::<_>(4),
+            range: ByteRange::new(0, 512).unwrap(),
+            operation: OperationCode(20),
+            ops: CapOps::STAGE,
+        },
+        a,
+        seen,
+    )
+}
+
+/// The head's pass for execution `execution`.
+fn pass_for(t: &[u8], f: &Fixture, a: &Live, seen: &mut SeenTable, execution: u64) -> StagePass {
+    head(t, &holder(), f, a, seen)
+        .unwrap()
+        .take_stage_pass(exec(execution))
+        .expect("a STAGE head records its pass")
+}
+
+/// The re-run of `t` with `pass`, presented by execution `presenting`, for request ops `ops`.
+fn rerun_ops(
+    t: &[u8],
+    pass: StagePass,
+    presenting: u64,
+    h: &Holder,
+    trusted_now_ms: Option<u64>,
+    f: &Fixture,
+    ops: CapOps,
+    a: &Live,
+) -> Result<(), Refusal> {
+    reverify_publish(
+        t,
+        pass,
+        exec(presenting),
+        &ctx(h, trusted_now_ms),
+        &RequestFacts {
+            object: &f.obj,
+            generation: tid::<_>(4),
+            range: ByteRange::new(0, 512).unwrap(),
+            operation: OperationCode(20),
+            ops,
+        },
+        a,
+    )
+    .map(|mut v| {
+        // a re-run proves nothing further: it records no pass
+        assert!(v.take_stage_pass(exec(presenting)).is_none());
+    })
+}
+
+fn rerun(t: &[u8], pass: StagePass, h: &Holder, f: &Fixture, a: &Live) -> Result<(), Refusal> {
+    rerun_ops(t, pass, 1, h, None, f, CapOps::PUBLISH, a)
+}
+
+/// A holder `ns` later on the monotonic clock than the head's.
+fn later(ns: u64) -> Holder {
+    let mut h = holder();
+    h.now_ns += ns;
+    h
+}
+
+#[track_caller]
+fn refused(r: Result<(), Refusal>, error: AuthError, security_event: bool) {
+    let e = r.expect_err("refused");
+    assert_eq!((e.error, e.security_event), (error, security_event));
+}
+
+/// PRESERVE (i): a body that streams longer than `ttl_ms` publishes while the token's first-seen entry is still held:
+/// the re-run never repeats step 4.
+#[test]
+fn ct_auz_62_rerun_preserve_i_past_ttl_entry_held() {
+    let f = fixture();
+    let t = rerun_token(&f, 99, 0);
+    let (a, mut seen) = (live(), SeenTable::new(16));
+    let pass = pass_for(&t, &f, &a, &mut seen, 1);
+    assert_eq!(seen.len(), 1, "the entry is held");
+    assert!(rerun(&t, pass, &later(TTL_NS + 1), &f, &a).is_ok());
+}
+
+/// PRESERVE (ii): past `ttl_ms`, the token's entry reclaimed and the table refilled to its maximum with live entries
+/// (two other tokens seen after the expiry fill a two-entry table, so the first token's entry is gone), the re-run
+/// still publishes: it reads no first-seen table. The head (`verify`) would refuse here (M22).
+#[test]
+fn ct_auz_62_rerun_preserve_ii_entry_reclaimed_table_full() {
+    let f = fixture();
+    let t = rerun_token(&f, 99, 0);
+    let (a, mut seen) = (live(), SeenTable::new(2));
+    let pass = pass_for(&t, &f, &a, &mut seen, 1);
+    let after = later(TTL_NS + 1);
+    for other in [100, 101] {
+        assert!(head(&rerun_token(&f, other, 0), &after, &f, &a, &mut seen).is_ok());
+    }
+    // two live entries, both seen after the first token expired: the table is full and the first entry is gone
+    assert_eq!(seen.len(), 2, "full of live entries");
+    assert_eq!(
+        code(ok_check(&t, &after, &f, &mut seen)),
+        AuthError::CapabilityInvalid,
+        "a head verify of the token is refused now"
+    );
+    assert!(rerun(&t, pass, &after, &f, &a).is_ok());
+}
+
+/// PRESERVE (iii): trusted time past the token's expiry (`issued_at_ms + ttl_ms`), the re-run still publishes: neither
+/// half of step 4 runs at the re-run.
+#[test]
+fn ct_auz_62_rerun_preserve_iii_trusted_time_past_expiry() {
+    let f = fixture();
+    let t = rerun_token(&f, 99, 1_000);
+    let (a, mut seen) = (live(), SeenTable::new(16));
+    let pass = pass_for(&t, &f, &a, &mut seen, 1);
+    assert!(
+        rerun_ops(
+            &t,
+            pass,
+            1,
+            &holder(),
+            Some(1_000 + 30_000 + 1),
+            &f,
+            CapOps::PUBLISH,
+            &a
+        )
+        .is_ok()
+    );
+}
+
+/// DENY (the pass, nv-stx7): a pass taken for execution A presented by execution B; a pass for token X presented with
+/// token Y; a pass minted under another session key. Each is `AUZ_CAPABILITY_INVALID` with `security_event`. PRESERVE:
+/// the matching triple (token, session key, execution) publishes.
+#[test]
+fn ct_auz_62_rerun_deny_a_pass_that_is_not_its_own() {
+    let f = fixture();
+    let (x, y) = (rerun_token(&f, 99, 0), rerun_token(&f, 100, 0));
+    let a = live();
+    let mut seen = SeenTable::new(16);
+    // execution A's pass, execution B presenting it (M21)
+    let pass = pass_for(&x, &f, &a, &mut seen, 1);
+    refused(
+        rerun_ops(&x, pass, 2, &holder(), None, &f, CapOps::PUBLISH, &a),
+        AuthError::CapabilityInvalid,
+        true,
+    );
+    // token X's pass, token Y presented
+    let pass = pass_for(&x, &f, &a, &mut seen, 1);
+    head(&y, &holder(), &f, &a, &mut seen).unwrap();
+    refused(
+        rerun(&y, pass, &holder(), &f, &a),
+        AuthError::CapabilityInvalid,
+        true,
+    );
+    // a pass minted under session key 77, presented on a session whose key is 78
+    let pass = pass_for(&x, &f, &a, &mut seen, 1);
+    let mut other_session = holder();
+    other_session.key = SessionCapKey::new(78, [0x5A; 32]);
+    refused(
+        rerun(&x, pass, &other_session, &f, &a),
+        AuthError::CapabilityInvalid,
+        true,
+    );
+    // PRESERVE: the matching triple
+    let pass = pass_for(&x, &f, &a, &mut seen, 1);
+    assert!(rerun(&x, pass, &holder(), &f, &a).is_ok());
+}
+
+/// DENY: a re-run whose request ops are `STAGE` (or `STAGE | PUBLISH`) rather than exactly `PUBLISH` is refused (not a
+/// security event: the pass is its own). PRESERVE: exactly `PUBLISH`.
+#[test]
+fn ct_auz_62_rerun_deny_ops_other_than_publish() {
+    let f = fixture();
+    let t = rerun_token(&f, 99, 0);
+    let (a, mut seen) = (live(), SeenTable::new(16));
+    for ops in [CapOps::STAGE, CapOps::STAGE.with(CapOps::PUBLISH)] {
+        let pass = pass_for(&t, &f, &a, &mut seen, 1);
+        refused(
+            rerun_ops(&t, pass, 1, &holder(), None, &f, ops, &a),
+            AuthError::CapabilityInvalid,
+            false,
+        );
+    }
+    let pass = pass_for(&t, &f, &a, &mut seen, 1);
+    assert!(rerun_ops(&t, pass, 1, &holder(), None, &f, CapOps::PUBLISH, &a).is_ok());
+}
+
+/// DENY (step 6): the re-run is refused after a policy change (the guard digest moves), a credential revocation (the
+/// guard set's `Credential(c)` moves to generation 2) and a holder-admission revocation. Each refusal is final: the pass
+/// was moved into the refused call (a second re-run cannot be written, see `reverify_publish`'s `compile_fail`
+/// example), and the head records no second pass. PRESERVE: the unchanged authority publishes.
+#[test]
+fn ct_auz_62_rerun_deny_step_6_policy_credential_admission() {
+    let f = fixture();
+    let t = rerun_token(&f, 99, 0);
+    let mut seen = SeenTable::new(16);
+    let policy = live();
+    let pass = pass_for(&t, &f, &policy, &mut seen, 1);
+    policy.guard.set([0x22; 16]);
+    refused(
+        rerun(&t, pass, &holder(), &f, &policy),
+        AuthError::StaleGeneration,
+        false,
+    );
+    let credential = live();
+    let pass = pass_for(&t, &f, &credential, &mut seen, 1);
+    credential.guard.set(guards(2));
+    refused(
+        rerun(&t, pass, &holder(), &f, &credential),
+        AuthError::StaleGeneration,
+        false,
+    );
+    let admission = live();
+    let pass = pass_for(&t, &f, &admission, &mut seen, 1);
+    admission.admission.set(holder_admission(3));
+    refused(
+        rerun(&t, pass, &holder(), &f, &admission),
+        AuthError::StaleGeneration,
+        false,
+    );
+    let same = live();
+    let pass = pass_for(&t, &f, &same, &mut seen, 1);
+    assert!(rerun(&t, pass, &holder(), &f, &same).is_ok());
+}
+
+/// DENY (step 7, live): a `revoke` between the head and the re-run refuses the re-run, inside `ttl_ms` and after it
+/// (M24, nv-stx7's M23: dropping step 7 turns both red). PRESERVE: a revoke of another id does not.
+#[test]
+fn ct_auz_62_rerun_deny_step_7_revoked_inside_and_after_ttl() {
+    let f = fixture();
+    let t = rerun_token(&f, 99, 0);
+    let mut seen = SeenTable::new(16);
+    for h in [holder(), later(TTL_NS + 1)] {
+        let a = live();
+        let pass = pass_for(&t, &f, &a, &mut seen, 1);
+        a.revoked.borrow_mut().push(tid::<_>(99));
+        refused(
+            rerun(&t, pass, &h, &f, &a),
+            AuthError::CapabilityInvalid,
+            false,
+        );
+        let other = live();
+        let pass = pass_for(&t, &f, &other, &mut seen, 1);
+        other.revoked.borrow_mut().push(tid::<_>(100));
+        assert!(rerun(&t, pass, &h, &f, &other).is_ok());
+    }
+}
+
+/// DENY (step 2): after a teardown the session's key is gone; a holder with another key under the same `cap_key_id`
+/// fails the MAC. DENY (step 3b): a restarted holder (instance generation + 1). PRESERVE: the first test's triple.
+#[test]
+fn ct_auz_62_rerun_deny_teardown_and_restart() {
+    let f = fixture();
+    let t = rerun_token(&f, 99, 0);
+    let (a, mut seen) = (live(), SeenTable::new(16));
+    let pass = pass_for(&t, &f, &a, &mut seen, 1);
+    let mut new_key = holder();
+    new_key.key = SessionCapKey::new(77, [0x5B; 32]);
+    refused(
+        rerun(&t, pass, &new_key, &f, &a),
+        AuthError::CapabilityInvalid,
+        false,
+    );
+    let pass = pass_for(&t, &f, &a, &mut seen, 1);
+    let mut restarted = holder();
+    restarted.generation = 4;
+    refused(
+        rerun(&t, pass, &restarted, &f, &a),
+        AuthError::StaleGeneration,
+        false,
+    );
+    let pass = pass_for(&t, &f, &a, &mut seen, 1);
+    assert!(rerun(&t, pass, &holder(), &f, &a).is_ok());
+}
+
+/// DENY: a `PUBLISH` replayed on a new execution after `ttl_ms` has no pass, so it goes through the head (`verify`) and
+/// is refused by step 4 against the recorded first sight, while the entry is held (asserted: the table holds exactly
+/// this token's entry). The residual (D9-3 plan §21.7 MED-B4): storage runs step 4 on its monotonic clock only, so once
+/// the entry is reclaimed a replay gets a fresh first sight. PRESERVE: the same request inside `ttl_ms`.
+#[test]
+fn ct_auz_62_rerun_deny_replay_on_a_new_execution_after_ttl() {
+    let f = fixture();
+    let t = rerun_token(&f, 99, 0);
+    let (a, mut seen) = (live(), SeenTable::new(16));
+    let _first = pass_for(&t, &f, &a, &mut seen, 1);
+    let publish_head = |h: &Holder, seen: &mut SeenTable| {
+        verify(
+            &t,
+            &ctx(h, None),
+            &RequestFacts {
+                object: &f.obj,
+                generation: tid::<_>(4),
+                range: ByteRange::new(0, 512).unwrap(),
+                operation: OperationCode(20),
+                ops: CapOps::PUBLISH,
+            },
+            &a,
+            seen,
+        )
+        .map(|_| ())
+    };
+    assert!(
+        publish_head(&later(TTL_NS), &mut seen).is_ok(),
+        "inside ttl_ms"
+    );
+    assert_eq!(seen.len(), 1, "the token's entry is held");
+    refused(
+        publish_head(&later(TTL_NS + 1), &mut seen),
+        AuthError::CapabilityInvalid,
+        false,
     );
 }
 

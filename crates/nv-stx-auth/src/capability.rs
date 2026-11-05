@@ -1,6 +1,8 @@
 //! Scoped capabilities, token form (SEAM-14 §3.15, 0.12; D36 D4b): the MACed token one admitted kernel hands another
 //! across a process boundary. `mint` builds it; `verify` runs the holder's checks 1-7 in the fixed §3.15 order and
-//! stops at the first failure with no partial result.
+//! stops at the first failure with no partial result. `reverify_publish` is the 0.25 `PUBLISH` re-run in the same
+//! execution (steps 1, 2, 3a, 3b, 5, 6 and 7, never step 4), proven by the head's opaque `StagePass` (D36 D9-3b;
+//! names in SEAM-14 0.29, nv-stx7, pending). Both run one private core.
 //!
 //! - **Token.** DM-CBE(`CapHeader`, struct code `0x1401`) ‖ DM-CBE(`CapBody`, `0x1402`) ‖ tag, where
 //!   `tag = HMAC-SHA256(session_cap_key, "NXCAP1" ‖ header ‖ body)`; at most [`MAX_TOKEN_LEN`] (4,096) bytes at both
@@ -25,6 +27,7 @@ use nv_stx_types::context::{
     AdmissionRef, CapabilityBindingClaim, ExtensionContext, OperationCode,
 };
 use nv_stx_types::error::DomainError;
+use nv_stx_types::generation::ExecutionGeneration;
 use nv_stx_types::handle::ByteRange;
 use nv_stx_types::id::{
     AdmissionId, InternalGenerationId, NodeId, PrincipalId, ScopedCapabilityId,
@@ -712,11 +715,34 @@ impl SeenTable {
     }
 }
 
-/// A token that passed every step. Built only by [`verify`]; not `Clone` (SEAM-14 §3.15 value rule).
+/// The head verification's proof that a `STAGE` token passed every step on this session (SEAM-14 0.25 §3.15 "The
+/// `PUBLISH` re-run"; the API is named in SEAM-14 0.29, nv-stx7, pending). It binds the token's `capability_id`, the
+/// session's `cap_key_id` and the execution the holder drew for the stream, and [`reverify_publish`] consumes it.
+///
+/// Opaque: no public constructor, not `Clone` or `Copy`, no serde. Only this module's core mints one, and only from a
+/// head verification ([`VerifiedCapability::take_stage_pass`]); so no path reaches the re-run, which skips step 4,
+/// without a head verify that ran it.
+#[derive(Debug)]
+pub struct StagePass {
+    capability_id: ScopedCapabilityId,
+    session_key_id: u32,
+    execution: ExecutionGeneration,
+}
+
+/// What a head verification of a `STAGE` request records before the holder binds its execution.
+#[derive(Debug)]
+struct StageSeed {
+    capability_id: ScopedCapabilityId,
+    session_key_id: u32,
+}
+
+/// A token that passed every step. Built only by [`verify`] and [`reverify_publish`]; not `Clone` (SEAM-14 §3.15 value
+/// rule).
 #[derive(Debug)]
 pub struct VerifiedCapability {
     header: CapHeader,
     body: CapBodyClaim,
+    stage_pass: Option<StageSeed>,
 }
 
 impl VerifiedCapability {
@@ -729,9 +755,33 @@ impl VerifiedCapability {
     pub fn body(&self) -> &CapBodyClaim {
         &self.body
     }
+
+    /// Moves out the [`StagePass`] a head verification of a `STAGE` request recorded, bound to `execution`, the
+    /// generation the holder drew for the new execution (SEAM-08 §3.9: after the §3.8 checks and the dedupe). `Some`
+    /// exactly once; `None` for any other verification (a `READ` head, a `PUBLISH` re-run) and for a second take.
+    pub fn take_stage_pass(&mut self, execution: ExecutionGeneration) -> Option<StagePass> {
+        self.stage_pass.take().map(|s| StagePass {
+            capability_id: s.capability_id,
+            session_key_id: s.session_key_id,
+            execution,
+        })
+    }
+}
+
+/// Which run of the §3.15 steps the core performs.
+enum Phase<'a> {
+    /// The head: steps 1-7, step 4 against the session's first-seen table.
+    Head { seen: &'a mut SeenTable },
+    /// The `PUBLISH` re-run in the same execution (SEAM-14 0.25): the pass, then steps 1, 2, 3a, 3b, 5, 6 and 7,
+    /// never step 4 and no first-seen table.
+    PublishRerun {
+        pass: StagePass,
+        presenting: ExecutionGeneration,
+    },
 }
 
 /// SEAM-14 §3.15 verification at the holder, steps 1-7 in order; the first failure refuses with no partial result.
+/// A `STAGE` request records a [`StagePass`] in the result ([`VerifiedCapability::take_stage_pass`]).
 ///
 /// # Errors
 /// Step 1, 2, 3a, 4, 5, 7: `AUZ_CAPABILITY_INVALID` (3a with `security_event`); step 3b, 6: `AUZ_STALE_GENERATION`;
@@ -742,6 +792,73 @@ pub fn verify(
     request: &RequestFacts<'_>,
     currency: &dyn CurrencyCheck,
     seen: &mut SeenTable,
+) -> Result<VerifiedCapability, Refusal> {
+    run(token, holder, request, currency, Phase::Head { seen })
+}
+
+/// SEAM-14 0.25 §3.15 "The `PUBLISH` re-run" at the holder (API in SEAM-14 0.29, nv-stx7, pending): the token the
+/// head verified, presented again at publication in the same execution. It consumes `pass`, and every refusal is final.
+///
+/// Order: step 1 (the bounded decode); the pass (the token's `capability_id`, this session's `cap_key_id` and
+/// `presenting` must all equal the pass's, else `AUZ_CAPABILITY_INVALID` with `security_event`); the request's ops must
+/// be exactly `PUBLISH`; then steps 2, 3a, 3b, 5, 6 and 7. Step 4 is never run (it ran once at first sight, at the
+/// head), and no first-seen table is read: a body that streams past `ttl_ms` still publishes, and authority at
+/// publication rests on steps 5-7 (and SEAM-05 G2). Step 7 reads `currency`'s live revocation list.
+///
+/// A refusal is final: the pass moves into the call, and `StagePass` is not `Clone`, so it cannot be presented twice:
+///
+/// ```compile_fail,E0382
+/// use nv_stx_auth::capability::{CurrencyCheck, HolderContext, RequestFacts, StagePass, reverify_publish};
+/// use nv_stx_types::generation::ExecutionGeneration;
+/// fn twice(
+///     t: &[u8], p: StagePass, e: ExecutionGeneration, h: &HolderContext<'_>, r: &RequestFacts<'_>,
+///     c: &impl CurrencyCheck,
+/// ) {
+///     let _ = reverify_publish(t, p, e, h, r, c);
+///     let _ = reverify_publish(t, p, e, h, r, c);
+/// }
+/// ```
+///
+/// The twin with one presentation compiles:
+///
+/// ```
+/// use nv_stx_auth::capability::{CurrencyCheck, HolderContext, RequestFacts, StagePass, reverify_publish};
+/// use nv_stx_types::generation::ExecutionGeneration;
+/// fn once(
+///     t: &[u8], p: StagePass, e: ExecutionGeneration, h: &HolderContext<'_>, r: &RequestFacts<'_>,
+///     c: &impl CurrencyCheck,
+/// ) {
+///     let _ = reverify_publish(t, p, e, h, r, c);
+/// }
+/// ```
+///
+/// # Errors
+/// A pass mismatch, ops other than `PUBLISH`, step 1, 2, 3a, 5, 7: `AUZ_CAPABILITY_INVALID`; step 3b, 6:
+/// `AUZ_STALE_GENERATION`; a failed read in step 6 or 7 refuses with that error.
+pub fn reverify_publish(
+    token: &[u8],
+    pass: StagePass,
+    presenting: ExecutionGeneration,
+    holder: &HolderContext<'_>,
+    request: &RequestFacts<'_>,
+    currency: &impl CurrencyCheck,
+) -> Result<VerifiedCapability, Refusal> {
+    run(
+        token,
+        holder,
+        request,
+        currency,
+        Phase::PublishRerun { pass, presenting },
+    )
+}
+
+/// The one implementation of the §3.15 steps; [`verify`] and [`reverify_publish`] are its only callers.
+fn run(
+    token: &[u8],
+    holder: &HolderContext<'_>,
+    request: &RequestFacts<'_>,
+    currency: &dyn CurrencyCheck,
+    phase: Phase<'_>,
 ) -> Result<VerifiedCapability, Refusal> {
     // step 1: bounded decode, before any parsing
     if token.len() > MAX_TOKEN_LEN || token.len() < TAG_LEN {
@@ -754,6 +871,28 @@ pub fn verify(
     let body_end = token.len() - r.remaining();
     let tag = r.take(TAG_LEN).map_err(dm)?;
     r.finish().map_err(dm)?;
+    let seen = match phase {
+        Phase::Head { seen } => Some(seen),
+        Phase::PublishRerun { pass, presenting } => {
+            // SEAM-14 INV-AUZ-32: the re-run is the same token, on the same session, in the same execution; anything
+            // else presented a pass that is not its own, a security event (as step 3a)
+            if pass.capability_id != header.capability_id
+                || pass.session_key_id != holder.key.key_id
+                || pass.session_key_id != header.session_key_id
+                || pass.execution != presenting
+            {
+                return Err(Refusal {
+                    error: invalid(),
+                    security_event: true,
+                });
+            }
+            // SEAM-14 INV-AUZ-32: the re-run authorizes publication only, never more staging
+            if request.ops != CapOps::PUBLISH {
+                return Err(invalid().into());
+            }
+            None
+        }
+    };
     // step 2: the MAC under this session's key, constant time
     let (h, rest) = token.split_at(header_end);
     let (b, _) = rest.split_at(body_end - header_end);
@@ -773,18 +912,22 @@ pub fn verify(
     if header.holder.instance.generation != holder.instance.generation {
         return Err(AuthError::StaleGeneration.into());
     }
-    // step 4: lifetime from first sight on this worker's monotonic clock, and trusted time when both sides have it
-    let first = seen.first_seen(&header.capability_id, holder.now_ns, header.ttl_ms)?;
-    let ttl_ns = u64::from(header.ttl_ms).saturating_mul(1_000_000);
-    if holder.now_ns.saturating_sub(first) > ttl_ns {
-        return Err(invalid().into());
-    }
-    let trusted_expired = holder.trusted_now_ms.is_some_and(|now_ms| {
-        header.issued_at_ms != 0
-            && header.issued_at_ms.saturating_add(u64::from(header.ttl_ms)) < now_ms
-    });
-    if trusted_expired {
-        return Err(invalid().into());
+    // step 4 (the head only; SEAM-14 0.25: the PUBLISH re-run never repeats it): lifetime from first sight on this
+    // worker's monotonic clock, and trusted time when both sides have it
+    let head = seen.is_some();
+    if let Some(seen) = seen {
+        let first = seen.first_seen(&header.capability_id, holder.now_ns, header.ttl_ms)?;
+        let ttl_ns = u64::from(header.ttl_ms).saturating_mul(1_000_000);
+        if holder.now_ns.saturating_sub(first) > ttl_ns {
+            return Err(invalid().into());
+        }
+        let trusted_expired = holder.trusted_now_ms.is_some_and(|now_ms| {
+            header.issued_at_ms != 0
+                && header.issued_at_ms.saturating_add(u64::from(header.ttl_ms)) < now_ms
+        });
+        if trusted_expired {
+            return Err(invalid().into());
+        }
     }
     // step 5: the request lies within the token
     let claim = &body.binding;
@@ -805,11 +948,142 @@ pub fn verify(
     if currency.is_revoked(&header.capability_id)? {
         return Err(invalid().into());
     }
-    Ok(VerifiedCapability { header, body })
+    // the head of a STAGE request records the proof its PUBLISH re-run needs; nothing else does
+    let stage_pass = (head && request.ops.contains(CapOps::STAGE)).then(|| StageSeed {
+        capability_id: header.capability_id,
+        session_key_id: header.session_key_id,
+    });
+    Ok(VerifiedCapability {
+        header,
+        body,
+        stage_pass,
+    })
 }
 
 fn within(inner: ByteRange, outer: ByteRange) -> bool {
     outer.start() <= inner.start() && inner.end_exclusive() <= outer.end_exclusive()
+}
+
+/// SEAM-14 0.25 (D36 D9-3b): the head's `StagePass` (unit tests, because the seed is private). The tokens are the
+/// independent reference's (`tools/fixture-ref/capability_token_ref.py`, CT-AUZ-62's vectors in nv-stx-kernel), so no
+/// test here mints; the re-run's DENY and PRESERVE halves are CT-AUZ-62's, in nv-stx-kernel.
+#[cfg(test)]
+mod stage_pass {
+    #![allow(
+        clippy::unwrap_used,
+        clippy::expect_used,
+        clippy::panic,
+        clippy::indexing_slicing
+    )]
+
+    use super::*;
+    use nv_stx_types::generation::{ExecutionGeneration, InstanceGeneration};
+    use nv_stx_types::id::{IdKind, TypedId};
+    use nv_stx_types::name::ObjectKey;
+    use nv_stx_types::scope::{BucketScope, NamespaceScope};
+
+    const VECTORS: &str = include_str!("../../nv-stx-kernel/tests/vectors/capability-token-v1.txt");
+
+    fn v(name: &str) -> Vec<u8> {
+        let hex = VECTORS
+            .lines()
+            .find_map(|l| l.strip_prefix(&format!("{name}=")))
+            .unwrap_or_else(|| panic!("no vector {name}"));
+        (0..hex.len())
+            .step_by(2)
+            .map(|i| u8::from_str_radix(&hex[i..i + 2], 16).unwrap())
+            .collect()
+    }
+
+    fn tid<K: IdKind>(n: u8) -> TypedId<K> {
+        let mut b = [0u8; 16];
+        b[15] = n;
+        TypedId::from_bytes(b).unwrap()
+    }
+
+    struct Current;
+    impl CurrencyCheck for Current {
+        fn is_current(&self, _: &CapHeader, _: &CapBodyClaim) -> Result<bool, AuthError> {
+            Ok(true)
+        }
+        fn is_revoked(&self, _: &ScopedCapabilityId) -> Result<bool, AuthError> {
+            Ok(false)
+        }
+    }
+
+    /// The reference fixture: namespace 2, bucket 3, "photos/cat.jpg", generation 4, holder 40 at generation 3.
+    fn head(token: &str, op: u16, ops: CapOps) -> Result<VerifiedCapability, Refusal> {
+        let key = SessionCapKey::new(77, [0x5A; 32]);
+        let object = ObjectIdentity {
+            bucket: BucketScope {
+                ns: NamespaceScope {
+                    tenant: tid(1),
+                    namespace: tid(2),
+                },
+                bucket: tid(3),
+            },
+            key: ObjectKey::from_wire_bytes(b"photos/cat.jpg").unwrap(),
+        };
+        verify(
+            &v(token),
+            &HolderContext {
+                key: &key,
+                instance: InstanceRef {
+                    id: tid(40),
+                    generation: InstanceGeneration::new(3).unwrap(),
+                },
+                device_context_digest: device_context_digest(&tid(5), &tid(6), &[7u8; 32]),
+                now_ns: 1_000,
+                trusted_now_ms: None,
+            },
+            &RequestFacts {
+                object: &object,
+                generation: tid(4),
+                range: ByteRange::new(0, 512).unwrap(),
+                operation: OperationCode(op),
+                ops,
+            },
+            &Current,
+            &mut SeenTable::new(4),
+        )
+    }
+
+    fn exec(n: u64) -> ExecutionGeneration {
+        ExecutionGeneration::new(n).unwrap()
+    }
+
+    /// PRESERVE: the head verify of a `STAGE` request records one pass; taking it binds the drawn execution and the
+    /// token's identity and session key. DENY: a second take is `None` (the pass moves out exactly once).
+    #[test]
+    fn a_stage_head_records_one_pass_taken_once() {
+        let mut cap = head("token-put-stage", 20, CapOps::STAGE).unwrap();
+        let pass = cap
+            .take_stage_pass(exec(7))
+            .expect("a STAGE head records a pass");
+        assert_eq!(
+            (
+                pass.capability_id,
+                pass.session_key_id,
+                pass.execution.get()
+            ),
+            (cap.header().capability_id, 77, 7)
+        );
+        assert!(cap.take_stage_pass(exec(7)).is_none(), "taken once");
+        assert!(
+            cap.take_stage_pass(exec(8)).is_none(),
+            "nor for another execution"
+        );
+    }
+
+    /// DENY: a head that is not a `STAGE` request records no pass: a `READ` (GET) head, and a `PUBLISH`-only head of a
+    /// PUT token (only the staging head proves a first sight the re-run may rely on).
+    #[test]
+    fn no_pass_without_a_stage_head() {
+        let mut get = head("token-get-read", 21, CapOps::READ).unwrap();
+        assert!(get.take_stage_pass(exec(1)).is_none());
+        let mut publish_only = head("token-put-stage", 20, CapOps::PUBLISH).unwrap();
+        assert!(publish_only.take_stage_pass(exec(1)).is_none());
+    }
 }
 
 /// SEAM-14 CT-AUZ-63 (0.13): the §3.15.1 session capability key. Unit tests, because the key bytes are private: the
