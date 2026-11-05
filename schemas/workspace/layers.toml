@@ -109,7 +109,9 @@ allowed-literals = [
 
 [mint.dev-only]           # SEAM-01 0.30 §3.5, §3.9, INV-WS-40: sealed test features, enabled only by the
                           # [dev-dependencies] of the listed packages; never a normal or build edge, a [features]
-                          # entry or another feature of the owner (check-layers); `xtask dist` refuses them (INV-WS-15)
+                          # entry or another feature of the owner (check-layers); `xtask dist` refuses them (INV-WS-15).
+                          # Call sites: the compile oracle (0.75, INV-WS-66; `ci` "compile oracle (product targets)"
+                          # leaves every key here off, and "compile oracle (seal canary)" proves each owner's gate)
 "nv-stx-metadata/test-doubles" = ["nv-stx-cp-019-tikv-metadata"]   # MetadataScope::for_test, CP-019's real-TiKV test
 # 0.39: AuthenticatedNamespaceAuthority::for_test, the walking skeleton's tests (D36 S2b-2 B1); 0.49: and
 # AuthenticatedPeer::for_test (D36 D9-0/D9-1). A sealed kernel feature is exempt from [kernel-features] (INV-WS-09),
