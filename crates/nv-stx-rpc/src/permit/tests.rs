@@ -214,8 +214,8 @@ fn every_auth_defect_is_refused() {
     let mut p = signed();
     p.auth = None;
     assert_eq!(check(&p, &k).map_err(ExecError::name), Err("Missing"));
-    // SEAM-08 §3.28 (0.12): a permit signed under the session key but naming another issuer, or the peer at another
-    // generation, is refused by the binding check (15), before the MAC: the issuer is the session peer
+    // Rule (SEAM-08 §3.28, 0.12): a permit signed under the session key but naming another issuer, or the peer at
+    // another generation, is refused by the binding check (15), before the MAC: the issuer is the session peer
     type I = fn(&mut InstanceRef);
     let issuers: &[(&str, I)] = &[
         ("foreign issuer", |i| i.instance_id = vec![0x13; 16]),

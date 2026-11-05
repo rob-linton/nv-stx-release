@@ -233,8 +233,8 @@ fn every_permit_failure_abandons_and_never_publishes() {
     );
 }
 
-/// SEAM-08 §3.28 (0.12): the permit's issuer must be the session peer this `WorkerPut` was built with. A permit signed
-/// under the session key but issued by another instance abandons the stream (15); the peer's own permit matches.
+/// Rule (SEAM-08 §3.28, 0.12): the permit's issuer must be the session peer this `WorkerPut` was built with. A permit
+/// signed under the session key but issued by another instance abandons the stream (15); the peer's own permit matches.
 #[test]
 fn the_permit_issuer_is_the_session_peer() {
     // PRESERVE: the peer's permit
