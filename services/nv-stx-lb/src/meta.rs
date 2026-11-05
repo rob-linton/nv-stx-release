@@ -247,7 +247,7 @@ impl MetaClient {
             // so only the endpoint's is logged, and never the access key or key material
             if e.why == FOREIGN_NAMESPACE_REJECT {
                 tracing::error!(
-                    endpoint_namespace = ?endpoint_namespace,
+                    endpoint_namespace = %endpoint_namespace,
                     rule = e.why,
                     "peer contract violation: the LookupCredential answer names another namespace; it is never used"
                 );
