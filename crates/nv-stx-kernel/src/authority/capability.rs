@@ -53,7 +53,7 @@ use nv_stx_types::handle::ByteRange;
 use nv_stx_types::id::{BindingId, InternalGenerationId, ScopedCapabilityId};
 use nv_stx_types::scope::BucketScope;
 use nv_stx_types::topology::{InstanceRef, ServiceInstanceRef, ServiceRole};
-use nv_stx_types::version::{ObjectIdentity, ObjectVersionIdentity};
+use nv_stx_types::version::{ObjectIdentity, ObjectVersionIdentity, PublicVersionSelector};
 
 use super::SEAL;
 
@@ -122,7 +122,8 @@ pub const ISSUE_TABLE: [IssueRow; 4] = [
         access: AccessClass::Write,
         target: TargetForm::Unresolved,
     },
-    // SEAM-14 INV-AUZ-68 OD-AUZ-34: a DELETE token binds a resolved version only; an unresolved DELETE is refused
+    // SEAM-14 INV-AUZ-68 OD-AUZ-34: a DELETE token binds a resolved version that the request named (`versionId` = a
+    // token or `null`); an unresolved DELETE and a resolved one without a `versionId` are refused (K1, 0.20)
     IssueRow {
         kind: CapKind::ObjectDelete,
         operation: op::DELETE_OBJECT,
@@ -391,6 +392,20 @@ fn object_version(
             };
             if req.write_generation.is_some() {
                 return Err(refused("K1", "a write generation for a resolved kind"));
+            }
+            // SEAM-14 INV-AUZ-68 OD-AUZ-34: a DELETE token binds a version the request named (`versionId` = a token or
+            // `null`, SEAM-05 §3.19 "Permanent version deletion"); a DELETE without a `versionId` (`Current`) may create
+            // a delete marker, which v1 does not issue, whatever the bucket's versioning state
+            if row.kind == CapKind::ObjectDelete
+                && !matches!(
+                    ctx.selector(),
+                    Some(PublicVersionSelector::Id(_) | PublicVersionSelector::Null)
+                )
+            {
+                return Err(refused(
+                    "K1",
+                    "a DELETE without a versionId is not issued in this version",
+                ));
             }
             Ok(version.clone())
         }

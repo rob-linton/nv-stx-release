@@ -113,8 +113,8 @@ enum Recv {
 impl<T: Transport> BrokerSession<T> {
     /// Sends `LAUNCH`, reads `HELLO` within `hello_deadline`, negotiates and sends `HELLO_ACK`. Every worker
     /// message, `HELLO` first, must carry the kernel-attached credentials of `peer`: the pid `clone3` returned
-    /// and the slot uid (SEAM-16 §3.12.1 check 2). There is no unchecked path. An in-process test worker passes
-    /// `ExpectedPeer::this_process()`.
+    /// and the slot uid (SEAM-16 §3.12.1 check 2). There is no unchecked path. A test with an in-process worker
+    /// builds the `ExpectedPeer` from its own pid and uid; the library offers no such constructor (SEAM-16 0.23).
     pub fn start(
         t: T,
         offer: &BrokerOffer,

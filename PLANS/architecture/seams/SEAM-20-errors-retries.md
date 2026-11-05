@@ -647,7 +647,7 @@ SEAM-12 §6 and `net.v1.toml`):
 | `MGT_PATCH_PATH_INVALID` | `validation_failed` | `no` | Duplicate/overlapping/out-of-schema/protected paths (PCFG §4 L87) |
 | `MGT_TRANSPORT_PROFILE_NOT_FOR_NODE`, `MGT_TRANSPORT_PROFILE_BYPASSES_RDMA` | `validation_failed` | `no` | Field-error codes of the configuration-time transport-profile check: `generic` on a node that is not `generic-host`; a relay-only profile on a node with an admitted RDMA provider (MVP §12 L942; SEAM-17 §3.20, SEAM-09 OD-TR-19 (a); 0.8) |
 | `MGT_TRANSPORT_PROFILE_CONFLICT` | `state_conflict` | `after_change` | Admitting a `RemoteBulkTransport` provider on a node configured with a relay-only profile; change the profile first (MVP §12 L942; SEAM-17 §3.20; 0.8) |
-| `TEL_AUDIT_RESERVE_FULL` | `resource_exhausted` | `after_change` | Audited mutations rejected (MVP §16 L1195) |
+| `TEL_AUDIT_RESERVE_FULL` | `resource_exhausted` | `after_change` | Audited mutations rejected (MVP §16 L1195). (0.26) Registered in `schemas/errors/tel.v1.toml` as TEL ordinal 1, effect `none` (SEAM-18 0.11 §6; partial domain: no other TEL code is registered until SEAM-18 states its kind and `RetryClass`) |
 | `TEL_CURSOR_RESET` | `stale_generation` | `refresh` | Explicit reset/gap and new snapshot (MVP §16 L1175) |
 | `DEP_NOT_READY`, `DEP_DRAINING` | `not_ready` | `reselect` | (MVP §12 L858-L860) |
 | `DEP_UPLOAD_UNBOUND`, `DEP_ARTIFACT_LAYOUT_INVALID`, `DEP_MANIFEST_UNKNOWN_REQUIRED`, `DEP_ARTIFACT_DIGEST_MISMATCH`, `DEP_SOURCE_ARTIFACT_REJECTED` | `validation_failed` | `no` | SEAM-19 §3.15 steps 1-4 and 9 (SEAM-16 §3.6 V1-V4 and the source-only part of V8): tampered or malformed packages are rejected (CPD §6 L253; ADMIN §5.2 L202) |
@@ -1244,6 +1244,22 @@ tuple, in this order (DM-CBE/1 encodings, SEAM-02 §3.16):
   [u8;32] body_digest            SHA-256 of RFC 8785 (JCS) canonical JSON body; SHA-256 of raw bytes for non-JSON bodies
 ```
 
+(0.26) [PROPOSED] **Secret inputs are never digested.** On a route its owning seam names secret-bearing, the members
+it names as secret inputs are removed from the JSON body before JCS canonicalization, and `body_digest` covers the
+rest (SEAM-17 §3.10.5: the claim's `password`). A SHA-256 of a body holding a password is a fast, unsalted hash
+that an offline guesser can test, and it would sit at rest beside the record's other, guessable fields.
+
+A changed body still conflicts and is never executed [ARCH] (ADMIN §3 L100; INV-ERR-24). So the owning seam names,
+for each secret input it leaves out, verification material its own records already hold (SEAM-17 §3.10.5: the
+account's SEAM-14 `LocalAccountVerifier`, `0x8060`). On a replay whose `binding_digest` matches, the host checks
+each supplied secret input against that material, under the owner's hash permit (SEAM-14 §3.4), before it answers
+anything. A mismatch is `409` `ERR_IDEMPOTENCY_KEY_REUSED`, exactly as a changed `body_digest` would be: nothing
+runs, and the recorded status and `resource_id` are not shown. The check uses the material current at replay, so a
+secret changed since the first request also gives `409`, never a second execution. A route may leave a secret input
+out only if its owner names such a check; a secret input with nothing to check against stays in `body_digest`, or
+the route is not secret-bearing. Because a wrong secret recovers nothing, holding the `Idempotency-Key` alone never
+discloses a result, including on a pre-auth route (CT-ERR-11).
+
 **Record** (logical fields; byte encoding is SEAM-03's `0x0B` family for cluster scope and the host journal
 format of SEAM-19 for node scope) [PROPOSED]:
 
@@ -1253,7 +1269,7 @@ format of SEAM-19 for node scope) [PROPOSED]:
 | `binding_digest` | `[u8; 32]` | Compared on every replay |
 | `state` | `Accepted` \| `Completed` | Only committed outcomes are recorded (below) |
 | `operation_id` | `Option<OperationId>` | For `202` operations |
-| `result` | `{ http_status: u16, resource_id: Option<Id128>, body: inline ≤ 16 KiB (CP-019) or ≤ 1 KiB (node journal), else digest + resource link }` | Replayed verbatim after a scope check |
+| `result` | `{ http_status: u16, resource_id: Option<Id128>, body: inline ≤ 16 KiB (CP-019) or ≤ 1 KiB (node journal), else digest + resource link }` | Replayed verbatim after a scope check. (0.26; nv-stx ruling P12, 4 November 2026) The exception is a route its owning seam names secret-bearing, whose response returns a secret once (SEAM-17 §3.10.5: the local claim routes). Its record holds `http_status` and `resource_id` only, with no body. A replay passes the same scope check first, so a different principal never sees the status or `resource_id`, and then answers that status and resource with the owner's warning that the secret is not replayed. Its `binding_digest` leaves out the secret inputs, and the replay checks each against the owner's stored verifier before answering, `409` on a mismatch (above). A secret is never stored to make a replay possible, the rule SEAM-14 already applies to a replayed credential create (`secret: null`, SEAM-14 INV-AUZ-42, OD-AUZ-24) [ARCH] secrets returned once (ADMIN §3 L97) |
 | `created_at` | authority timestamp | Cluster: metadata-authority time (qualify in M0 whether PD TSO physical time is used); node: host wall clock with its qualification state |
 | `expires_at` | authority timestamp | `created_at + retention` (default 24 h, OD-ERR-06) |
 | `audit_ref` | audit event ID | The audit record written in the same atomic step |
@@ -1435,11 +1451,39 @@ states, [PROPOSED] mapping:
 
 The S3 codes and statuses are SEAM-07's catalogue (§3.23 there); this seam owns which code an nv-stx error
 becomes [PROPOSED throughout unless cited; the client-behaviour check is in the SEAM-07 M0 client matrix].
-Per-code overrides in a fragment (`s3 = "..."`) win over the kind default. `map::s3::to_s3(&err, op)` takes the
-S3 operation because some kinds depend on it (for example `not_found` → `NoSuchKey` vs `NoSuchUpload`). The
-architecture names no S3 error code or HTTP status: an [ARCH] tag in the Tag column covers the behaviour
+Per-code overrides in a fragment (`s3 = "..."`) win over the kind default. `map::s3::to_s3(&err, resource)` takes
+the resource the request names (`S3Resource`: `Object`, `Bucket`, `Upload`, `Version`, `ObjectLockConfiguration`,
+`ObjectLockSetting`, `Service`) because `not_found` depends on it (for example `NoSuchKey` vs `NoSuchUpload`).
+`nv-stx-errors` is L0 and cannot name `nv-stx-s3`'s operation type, so the protocol adapter maps its operation to the
+resource (0.24). A `not_found` with `Service` (a request that names no S3 resource) is a defect and renders
+`InternalError` 500, never a success; the renderer sends nothing beyond the request ID and logs the code at `error!`
+(0.24). The architecture names no S3 error code or HTTP status: an [ARCH] tag in the Tag column covers the behaviour
 (explicit, precise, fail closed, never success); every S3 code and status choice in this table is [PROPOSED]
 and must exist in the SEAM-07 catalogue.
+
+Registration [PROPOSED] (0.24). `schemas/errors/s3-mapping.v1.toml` is this table's machine form: one row per kind
+(the default code, its status and the `Retry-After` rule: `never`, `always`, or `when_hint_known` for "optional" and
+"when hint known"), and a `[not_found]` table with one row per `S3Resource`. It machine-reads the free-text cells as
+follows: `cancelled` and `transport_failure` render `ServiceUnavailable` 503 when a response can still be sent,
+`gate_indeterminate` renders `AccessDenied` 403, and `idempotency_conflict` renders `InternalError` 500 as a defensive
+default. It holds no copy of the catalogue. The `errors-registry` generator reads SEAM-07 §3.23 from its document, as
+it reads §3.21. It refuses a mapping row whose code is not a catalogue code or whose status differs from it. It does
+not check a mapping row against the §3.23 kind column. This table is the kind defaults' one source, and two of its
+rows are SEAM-20's defensive defaults that SEAM-07 does not list: `idempotency_conflict` → `InternalError` and
+`not_found` + `Service` → `InternalError`. A parenthetical in a §3.23 kind cell is an aside, not a listed kind. The
+`ServiceUnavailable` row's "(`overloaded` is `SlowDown`)" names the one kind that row excludes. The generator accepts
+a fragment's `s3` only if all of these hold:
+- it is a catalogue code with status 400-599;
+- the §3.23 "SEAM-20 kind" column lists the code's kind;
+- it differs from the kind default (an override is written only where it differs);
+- the code is not a concealed code (§3.9; every name starting `ERR_CONCEALED_`, today `ERR_CONCEALED_NOT_FOUND` and
+  `ERR_CONCEALED_DENIED`);
+- the code's kind is not `not_found`. A `not_found` code maps by resource, so it renders exactly as
+  `ERR_CONCEALED_NOT_FOUND` for every resource (INV-ERR-06).
+
+`CodeEntry::s3_override` carries the override and its status (CT-ERR-01). `ct_err_04_s3_overrides` compares the
+effective rendering of every code that SEAM-07 §3.23 or SEAM-14 §6 documents with that owner's column, and compares
+`s3-mapping.v1.toml` with this table, each read from its document (CT-ERR-04).
 
 | Kind | Default S3 code / HTTP | Common per-code overrides | Retry header | Tag |
 |---|---|---|---|---|
@@ -1625,8 +1669,8 @@ and status; it refuses an approved code whose fragment omits `http`, and allows 
 yet (CT-ERR-01). `CodeEntry::http_override` carries the status, `map::problem::http_status_for` renders it (otherwise
 the kind's status), and `Problem::check` refuses a document whose `status` is not the registered `detail_code`'s
 override when it has one, or else the status of its `code` kind (413 allowed for `limit_exceeded`; `StatusMismatch`).
-The override is the problem document's `status` only: S3 (§3.20), RPC `ErrorStatus` (§3.22) and CLI exits (§3.26)
-stay kind-based. Registered: `AUZ_RATE_LIMITED` (AUZ 30), `ADM_RATE_LIMITED`, `ADM_PREAUTH_BUDGET` (0.16) and the
+The override is the problem document's `status` only. It never affects S3, which follows §3.20 (the kind default or
+the code's `s3`), nor RPC `ErrorStatus` (§3.22) or CLI exits (§3.26), which stay kind-based. Registered: `AUZ_RATE_LIMITED` (AUZ 30), `ADM_RATE_LIMITED`, `ADM_PREAUTH_BUDGET` (0.16) and the
 four `CON_*` rows in SEAM-23's `con.v1.toml` (CON ordinals 6, 7, 9, 12; 0.17) (CT-ERR-01, CT-ERR-05):
 
 | Code | Kind | HTTP | Reason |
@@ -2010,7 +2054,7 @@ resources the development session owns [ARCH] (MVP §20 L1536; PDE §6 L131). Th
 | INV-ERR-21 | Each failure is retried by exactly one layer (§3.10 ownership table) | [PROPOSED] | CT-ERR-15 |
 | INV-ERR-22 | Overload produces a clear retryable error before memory exhaustion; reserves for quorum, repair, audit, control and diagnosis stay available | [ARCH] (MVP §18 L1237; §3 L204) | CT-ERR-22 |
 | INV-ERR-23 | Exhausted reserves or failed local persistence make affected mutations fail explicitly while read-only diagnostics remain | [ARCH] (MVP §3 L206; ADMIN §1.1 L36; MVP §20 L1418; MVP §16 L1195) | CT-ERR-43, CT-ERR-44 |
-| INV-ERR-24 | A management idempotency record binds actor scope, target, operation and body; a repeat recovers the same result; a changed body conflicts and is never executed | [ARCH] (ADMIN §3 L100; MKT §9 L302) | CT-ERR-11, CT-ERR-14 |
+| INV-ERR-24 | A management idempotency record binds actor scope, target, operation and body; a repeat recovers the same result; a changed body conflicts and is never executed. (0.26) On a secret-bearing route a secret input left out of `body_digest` is checked on replay against the owner's stored verifier, and a mismatch conflicts the same way (§3.16) | [ARCH] (ADMIN §3 L100; MKT §9 L302) | CT-ERR-11, CT-ERR-14 |
 | INV-ERR-25 | Mutation, outcome, audit/outbox transition and idempotency record are persisted atomically before acknowledgement | [ARCH] outcome and audit/outbox persisted before acknowledgement (ADMIN §3 L100; PCFG §3 L74); [PROPOSED] idempotency record in the same atomic step | CT-ERR-12 |
 | INV-ERR-26 | Long work returns `202` with an operation ID; acceptance is never reported as completion; cancellation of committed work never implies rollback | [ARCH] (ADMIN §3 L101; DIST §5 L138) | CT-ERR-31, CT-ERR-34 |
 | INV-ERR-27 | Multi-item operations report per-item outcomes; one failure never invents all-or-nothing success; overall success requires zero failed and zero indeterminate items | [ARCH] (MVP §7 L522; CPD §3 L111; COV §4 L103) | CT-ERR-24, CT-ERR-25 |
@@ -2133,17 +2177,17 @@ All numbers are [PROPOSED] engineering targets, not measurements: the architectu
 
 | ID | What | Level |
 |---|---|---|
-| CT-ERR-01 | Registry lint: unique names/ordinals, prefix matches domain byte, every entry declares a valid `kind` and a `RetryClass` `retry` (§3.6), `http` overrides only from the §3.21 approved list (read from this document; the row's kind and status; an approved code must declare it), default retry ∈ `retry_allowed`, `effect=unknown` codes declare a reconcile kind, params registered, no retired ordinal reused | unit |
+| CT-ERR-01 | Registry lint: unique names/ordinals, prefix matches domain byte, every entry declares a valid `kind` and a `RetryClass` `retry` (§3.6), `http` overrides only from the §3.21 approved list (read from this document; the row's kind and status; an approved code must declare it), default retry ∈ `retry_allowed`, `effect=unknown` codes declare a reconcile kind, params registered, no retired ordinal reused; 0.24: `s3` overrides only as a SEAM-07 §3.23 catalogue code (read from that document) of status 400-599 whose kind column lists the code's kind, never the kind default, never on a concealed code, and `s3-mapping.v1.toml` rows only as catalogue codes with their catalogue status (`ct_err_01_s3_override_only_from_the_catalogue`, `ct_err_01_s3_mapping_rules`, `ct_err_01_reads_the_s3_catalogue`) | unit |
 | CT-ERR-02 | `cargo xtask codegen --check`: generated tables and constants equal the fragments | unit |
 | CT-ERR-03 | `ErrorStatus` golden encodings; decoding rules of §3.22 (unknown code with known kind, unknown kind, oversize, missing reconcile, `FAILED` without `ErrorStatus`); every `FAILED` kind round-trips and none decodes as `INTERNAL`. 0.14: fixtures `schemas/errors/fixtures/error-status.v1/` from the independent `tools/fixture-ref/error_status.py`; tests `ct_err_03_error_status_golden` (re-encode byte-exact, classification equals the reference) and the `map::rpc` unit tests (each rule with both halves) | golden-fixture + unit |
-| CT-ERR-04 | Every kind and every per-code override renders the expected S3 code/status/XML; HEAD has no body; no `2xx` from any error; protocol-limit errors are precise | golden-fixture |
+| CT-ERR-04 | Every kind and every per-code override renders the expected S3 code/status/XML; HEAD has no body; no `2xx` from any error; protocol-limit errors are precise. 0.24, the mapping half: `ct_err_04_s3_overrides` (every code SEAM-07 §3.23 or SEAM-14 §6 documents renders that owner's code, and `s3-mapping.v1.toml` equals §3.20, each read from its document) and the `map::s3` unit tests (`not_found` by resource, `Service` → `InternalError` 500, concealed codes render as their own-scope kind, no status below 400). The XML and HEAD halves are the renderer's (SEAM-07, C2) | golden-fixture + unit |
 | CT-ERR-05 | Problem documents validate against `problem.v1.schema.json`; operator-only members absent for tenant audiences; request ID present; `status` is the §3.21 approved per-code override of a registered `detail_code`, otherwise the `code` kind's status (`StatusMismatch`) | golden-fixture |
 | CT-ERR-06 | Redaction property test: `OwnScope` params dropped for foreign scopes, `Operator` params never rendered to S3/tenant audiences, unregistered params impossible | unit |
 | CT-ERR-07 | Two namespaces with identical bucket names: foreign upload IDs, version IDs, continuation tokens, lock tokens, operation IDs and capabilities produce responses byte-identical (except request IDs) to own-scope unknown identifiers; pre-auth errors reveal no user existence; each paired with a permitted control | real-card |
 | CT-ERR-08 | Zero-plugin host: CP-021/CP-023 functions return `feature_not_installed`; management ready, data not ready; no empty tenant/object lists | real-card |
 | CT-ERR-09 | `provider_unavailable` (kill a configured provider) vs `dependency_unavailable` (stop the development KMS process, IdP or billing export target) vs `quorum_unavailable` (stop TiKV/PD) are distinct; billing outage does not affect S3 | real-card |
 | CT-ERR-10 | Selected-but-missing compression/encryption/dedup provider → explicit `plugin_missing`, never raw or `none`; unselected installed transforms do not block readiness | real-card |
-| CT-ERR-11 | Idempotency: same key+body replays (with `Idempotent-Replayed`), changed body → `409`, other actor same key → independent, concurrent duplicates → one execution, revoked actor replay → `permission_denied` | unit + real-card |
+| CT-ERR-11 | Idempotency: same key+body replays (with `Idempotent-Replayed`), changed body → `409` (0.26: on a secret-bearing route also a changed secret input, checked against the stored verifier, with no status or `resource_id` shown), other actor same key → independent, concurrent duplicates → one execution, revoked actor replay → `permission_denied` | unit + real-card |
 | CT-ERR-12 | Failpoint `mgt.journal.after_persist_before_reply`; nv-stxctl retry with the same key gets the original result; exactly one effect and one mutation audit record | real-card |
 | CT-ERR-13 | Failpoint `mgt.idempotency.store_fail`: mutation rejected and not executed | real-card |
 | CT-ERR-14 | Binding digest golden vectors (JCS canonicalisation, field order, optional fields, non-JSON bodies) | golden-fixture |

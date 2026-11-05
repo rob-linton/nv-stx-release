@@ -568,8 +568,16 @@ mod tests {
                 && l.contains("tcp 9000 minio")
                 && l.contains("udp 53 systemd-resolve")
         );
+        // The MAC and its EUI-64 link-local come from the RFC 7042 documentation block (00-00-5E-00-53-00/24),
+        // never from a capture (/check-security LOW-4 on #646).
         let ip =
-            "lo UNKNOWN 127.0.0.1/8 ::1/128\nens5 UP 10.0.4.17/24 fe80::4f2:1aff:fe3b:9c01/64\n";
+            "lo UNKNOWN 127.0.0.1/8 ::1/128\nens5 UP 10.0.4.17/24 fe80::200:5eff:fe00:5301/64\n";
+        // paired positive: the oracle sees the EUI-64 before redaction, so the empty result below is not vacuous
+        assert!(
+            leaks(ip).contains(&"fe80::200:5eff:fe00:5301".to_owned()),
+            "{:?}",
+            leaks(ip)
+        );
         let a = addrs(ip);
         assert!(a.contains("ens5 UP <addr>/24 <addr>/64"), "{a:?}");
         let route = "default via 10.0.4.1 dev ens5 proto dhcp src 10.0.4.17 metric 100\n\
@@ -583,7 +591,8 @@ mod tests {
         let mounts = "/mnt/nfs 10.0.9.2:/export nfs4 rw,addr=10.0.9.2,clientaddr=10.0.4.17\n/ /dev/nvme0n1p1 ext4 rw\n\
                       /mnt/b ip-10-0-9-3.ec2.internal:/b nfs4 rw\n/mnt/c ip-10-0-9-4:/c nfs4 rw\n";
         let m = redacted_lines(mounts);
-        let link = "ens5 UP 02:4f:aa:10:9c:01 <BROADCAST,MULTICAST,UP>\n";
+        let link = "ens5 UP 00:00:5e:00:53:01 <BROADCAST,MULTICAST,UP>\n";
+        assert_eq!(leaks(link), vec!["00:00:5e:00:53:01".to_owned()]);
         let all = [l, a, r, m, redacted_lines(link)]
             .iter()
             .flat_map(|s| s.iter().cloned())

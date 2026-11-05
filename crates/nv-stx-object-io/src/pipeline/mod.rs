@@ -28,6 +28,7 @@ pub mod digest;
 pub mod durable;
 pub mod engine;
 pub mod export;
+pub mod failstop;
 pub mod get;
 pub mod health;
 pub mod publication;

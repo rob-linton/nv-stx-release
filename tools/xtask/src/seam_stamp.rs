@@ -3882,7 +3882,22 @@ mod tests {
         let s = Scratch::new("ct-ws-69-real");
         copy_real_tree(&root, &s);
         let cat = cat_of(&s);
+        // one real-shaped pending fragment (not a `99-dry-run` one), so the baseline below is never `{}` against `{}`
+        // on a freshly stamped tree
+        let e0 = &cat.seam[0];
+        let v0 = Version::parse(&e0.version).unwrap();
+        let next0 = format!("{}.{}", v0.major, v0.minor + 1);
+        let probe = fragment_path(&e0.id, &next0, "01-baseline-probe");
+        assert!(
+            !s.0.join(&probe).exists(),
+            "the probe fragment collides with a real one"
+        );
+        s.w(&probe, &format!("{}\n", row(&next0, "baseline probe")));
         let before: BTreeSet<String> = plan(&s.0, &[]).unwrap().pending.into_iter().collect();
+        // an independent baseline (nv-stx5's review of #632): the fragment files whose row is not in their seam's
+        // block, found by reading the files and the blocks directly, so plan() dropping a real fragment is caught
+        assert_eq!(before, unapplied_fragments(&s, &cat), "plan's pending set");
+        assert!(before.contains(&probe), "the probe fragment is pending");
         let mut want = before.clone();
         for e in &cat.seam {
             let v = Version::parse(&e.version).unwrap();
@@ -4009,10 +4024,23 @@ mod tests {
             alone.set(src, view.read(src).unwrap());
             let mut alone_errs = Vec::new();
             let woke = generate_on(&alone, &mut alone_errs);
+            // The error half holds only while every generate_on error names the generator whose branch raised it, as
+            // "INV-WS-63: <name> on the stamped view: …" (nv-stx's and nv-stx3's #645 review notes); the assert below
+            // keeps that true, so an unnamed error can never stand in for this generator's branch.
+            let prefix = |name: &str| format!("INV-WS-63: {name} on the stamped view: ");
+            for e in &alone_errs {
+                assert!(
+                    crate::codegen::GENERATORS
+                        .iter()
+                        .any(|o| e.starts_with(&prefix(o.name))),
+                    "{}: a generate_on error names no generator: {e}",
+                    g.name
+                );
+            }
             assert!(
                 woke.iter()
                     .any(|(p, _)| p.starts_with(&format!("{}/", g.out_dir)))
-                    || alone_errs.iter().any(|e| e.contains(g.name)),
+                    || alone_errs.iter().any(|e| e.starts_with(&prefix(g.name))),
                 "{}: {src} alone does not run its generate_on branch (not the gating source)",
                 g.name
             );
@@ -4030,6 +4058,36 @@ mod tests {
                 g.name
             );
         }
+    }
+
+    /// Every fragment file of the scratch tree whose row (its one line) is not a row of its seam's Changelog block, as
+    /// a repository path. Reads the directory and the documents directly, never `plan`, so it is independent of
+    /// `plan`'s pending selection. It is not independent of block parsing: it shares `find_block`, `CHANGELOG_DIR` and
+    /// the catalogue with `plan`, so a `find_block` defect that dropped a row would be reported the same by both; the
+    /// test's later idempotence and stamped-view asserts partly cover that.
+    fn unapplied_fragments(s: &Scratch, cat: &Catalogue) -> BTreeSet<String> {
+        let mut out = BTreeSet::new();
+        for e in &cat.seam {
+            let dir = s.0.join(CHANGELOG_DIR).join(&e.id);
+            let Ok(entries) = std::fs::read_dir(&dir) else {
+                continue;
+            };
+            let block = find_block(&e.id, &s.r(&e.doc))
+                .unwrap()
+                .unwrap_or_else(|| panic!("{} has no Changelog block", e.doc));
+            for f in entries {
+                let name = f.unwrap().file_name().into_string().unwrap();
+                if !name.ends_with(".md") {
+                    continue;
+                }
+                let path = format!("{CHANGELOG_DIR}/{}/{name}", e.id);
+                let text = s.r(&path);
+                if !block.rows.iter().any(|r| r == text.trim_end_matches('\n')) {
+                    out.insert(path);
+                }
+            }
+        }
+        out
     }
 
     /// Copies the files a stamp reads from the real tree: catalogue, spec, documents (migrated in memory if needed),

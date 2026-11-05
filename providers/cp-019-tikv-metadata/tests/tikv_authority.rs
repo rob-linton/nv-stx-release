@@ -435,7 +435,9 @@ fn tikv_authority_on_pinned_tikv_pd() {
 
     // 5. the scenarios, through CP-019 over mTLS with the run's storage/q/cp-019 leaf (INV-MD-01)
     let tls = nv_stx_cp_019_tikv_metadata::client::MetaTls {
-        ca: PathBuf::from(&files.ca),
+        ca: nv_stx_cp_019_tikv_metadata::client::MetaCaBundle::from_meta_plane_pem(PathBuf::from(
+            &files.ca,
+        )),
         cert: PathBuf::from(client_cert),
         key: PathBuf::from(client_key),
     };

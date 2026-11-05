@@ -879,7 +879,9 @@ fn cmd_authority(bin: &Path, root: &str, source: &str, mode: Mode) -> Result<(),
     let post_start = health::probe_with(get);
 
     let tls = nv_stx_cp_019_tikv_metadata::client::MetaTls {
-        ca: PathBuf::from(&files.ca),
+        ca: nv_stx_cp_019_tikv_metadata::client::MetaCaBundle::from_meta_plane_pem(PathBuf::from(
+            &files.ca,
+        )),
         cert: PathBuf::from(client_cert),
         key: PathBuf::from(client_key),
     };

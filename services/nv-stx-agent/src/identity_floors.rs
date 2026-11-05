@@ -19,7 +19,15 @@
 //!   state, so lost or rewritten host state cannot reset the node to unclaimed [ARCH] (ADMIN §1.1 L36).
 //! - **Writes.** Each advance is one compare against the fold and one journal batch (one `fdatasync`); the fold moves
 //!   only after the batch was acknowledged. A failed write or sync is `OutcomeUnknown` and latches the handle (SEAM-20
-//!   INV-ERR-13); a refusal before the write is `Unavailable` and changes nothing.
+//!   INV-ERR-13); a refusal before the write is `Unavailable` and changes nothing. `advance`'s closure runs with the
+//!   host journal locked, so it must not call back into this store or touch any other journal owner.
+//! - **Several handles.** Clones share one state; two `open`s over the one journal are independent handles. Every
+//!   call first compares the seq of the journal's last `0x8013`/`0x8050` frame with the one the handle last folded or
+//!   wrote, under the journal lock, and on a difference refolds with the open-time checks. So floors another handle
+//!   wrote are served (and refused or latched exactly as at open), a handle never reports "not activated" over them,
+//!   and an advance never writes from a stale view, which would drop the other handle's role and latch the node as a
+//!   rollback at the next open. A latch stays: only a restart refolds a latched handle. A journal that moved but is
+//!   read-only (an I/O error of another owner) answers `Unavailable` and keeps the state.
 //!
 //! What this does not prove locally (SEAM-13 §3.3): a restore of the whole journal to an older, self-consistent copy
 //! under the same `MK`. The verifier and console copies of the floors detect that at the next exchange. Not here yet:
@@ -43,7 +51,6 @@ use nv_stx_identity::floors::{
 use nv_stx_identity::keystore::{KeyStoreError, ServiceKeyStore};
 use nv_stx_identity::node::{ActivatedIdentity, MK_KEY_NAME, NodeFingerprint};
 use nv_stx_journal::frame::Frame;
-use nv_stx_types::generation::DevelopmentEpoch;
 use nv_stx_types::id::NodeId;
 
 use crate::bootstrap_store::Journal;
@@ -61,7 +68,8 @@ enum State {
     NotActivated,
     /// The checked floors.
     Ready(IdentityFloors),
-    /// Rollback or damage found at open, or an outcome-unknown write: every call answers this.
+    /// Rollback or damage found at open or by a refold (module doc, "Several handles"), an `MK` swapped under the
+    /// handle, or an outcome-unknown write: every call answers this until a restart refolds.
     Latched(FloorError),
 }
 
@@ -69,6 +77,42 @@ struct Inner {
     journal: Arc<Mutex<dyn Journal>>,
     keys: Keys,
     state: State,
+    /// The seq of the last `0x8013` or `0x8050` frame this handle folded or wrote (`None`: no such frame).
+    seen: Option<u64>,
+}
+
+/// The seq of the journal's last `0x8013` or `0x8050` frame: the frames the fold reads.
+fn last_folded_seq(frames: &[Frame]) -> Option<u64> {
+    frames
+        .iter()
+        .rev()
+        .find(|f| f.record_type == RECORD_TYPE || f.record_type == DEVELOPMENT_MODE_RECORD)
+        .map(|f| f.seq)
+}
+
+/// Brings the handle's state up to the journal it holds locked (module doc, "Several handles").
+///
+/// # Errors
+/// [`FloorError::Unavailable`] when the journal moved but is read-only: the state is kept, never latched.
+fn sync(inner: &mut Inner, j: &dyn Journal) -> Result<(), FloorError> {
+    // SEAM-13 INV-ID-12: a latch is sticky; only a restart refolds a latched handle
+    if matches!(inner.state, State::Latched(_)) {
+        return Ok(());
+    }
+    // SEAM-13 INV-ID-12: frames only grow within one Store (seq +1 per frame, no compaction yet, journal store.rs);
+    // whoever adds compaction or snapshots must revisit this key
+    let last = last_folded_seq(j.frames());
+    if last == inner.seen {
+        return Ok(());
+    }
+    if j.read_only() {
+        // a transient I/O error of another record owner is never sticky floor damage; a restart decides
+        return Err(FloorError::Unavailable);
+    }
+    // SEAM-13 INV-ID-12: another handle's records are taken only after the checks a restart applies (fold)
+    inner.state = fold(j.frames(), false, &inner.keys);
+    inner.seen = last;
+    Ok(())
 }
 
 /// The agent's [`FloorStore`] over the host journal (module doc). Clones share one state and one journal.
@@ -149,7 +193,6 @@ fn fold_inner(frames: &[Frame], read_only: bool, keys: &Keys) -> Result<State, F
     }
     let last = prev.ok_or(FloorError::Damaged("no floors record"))?;
     let (mode, epoch) = NEVER_ENTERED;
-    let epoch = DevelopmentEpoch::new(epoch).ok_or(FloorError::Damaged("epoch"))?;
     // SEAM-13 INV-ID-12: the floors agree with the mode record (none yet: never entered)
     floors::check_mode(&last, mode, epoch)?;
     Ok(State::Ready(last))
@@ -174,32 +217,40 @@ impl JournalFloorStore {
     /// # Errors
     /// [`FloorError::Unavailable`] when the journal's lock is poisoned.
     pub(crate) fn open(journal: Arc<Mutex<dyn Journal>>, keys: Keys) -> Result<Self, FloorError> {
-        let state = {
+        let (state, seen) = {
             let j = journal.lock().map_err(|_| FloorError::Unavailable)?;
-            fold(j.frames(), j.read_only(), &keys)
+            (
+                fold(j.frames(), j.read_only(), &keys),
+                last_folded_seq(j.frames()),
+            )
         };
         Ok(Self {
             inner: Arc::new(Mutex::new(Inner {
                 journal,
                 keys,
                 state,
+                seen,
             })),
         })
     }
 
     /// Writes the first floors of a card `node::activate` just activated (SEAM-13 §3.5 step 3): key epoch 1,
-    /// `Production` at development epoch 1. Only on a handle that found no `MK` and no floors, and only for the `MK`
-    /// now in the key store.
+    /// `Production` at development epoch 1. Only on a handle whose journal holds no floors record, and only for the
+    /// `MK` now in the key store. Floors another handle wrote since open are folded first (module doc).
     ///
     /// # Errors
-    /// [`FloorError::Immutable`] (`NodeId`) when floors exist; the latched error; [`FloorError::Damaged`] when the
-    /// activation is not the key store's `MK`; [`FloorError::Unavailable`] or [`FloorError::OutcomeUnknown`] from the
-    /// journal.
+    /// [`FloorError::Immutable`] (`NodeId`) when floors exist, including floors another handle wrote since open that
+    /// pass the open-time checks; the latched error, including the check that floors written since open fail;
+    /// [`FloorError::Damaged`] when the activation is not the key store's `MK`; [`FloorError::Unavailable`] or
+    /// [`FloorError::OutcomeUnknown`] from the journal.
     pub(crate) fn create_initial(
         &self,
         activated: &ActivatedIdentity,
     ) -> Result<IdentityFloors, FloorError> {
         let mut inner = self.inner.lock().map_err(|_| FloorError::Unavailable)?;
+        let journal = Arc::clone(&inner.journal);
+        let mut j = journal.lock().map_err(|_| FloorError::Unavailable)?;
+        sync(&mut inner, &*j)?;
         match &inner.state {
             State::NotActivated => {}
             // SEAM-13 INV-ID-13: a second activation never writes a second NodeId
@@ -221,10 +272,8 @@ impl JournalFloorStore {
         }
         let key = mac_key(&inner.keys)?;
         let bytes = floors.encode(&key)?;
-        let journal = Arc::clone(&inner.journal);
-        let mut j = journal.lock().map_err(|_| FloorError::Unavailable)?;
         if j.frames().iter().any(|f| f.record_type == RECORD_TYPE) {
-            // floors appeared after open (another handle): never a second first record
+            // SEAM-13 INV-ID-13: never a second first record (unreachable after sync, kept as the write's own guard)
             return Err(FloorError::Immutable {
                 field: FloorField::NodeId,
             });
@@ -232,6 +281,7 @@ impl JournalFloorStore {
         match j.append_batch(&[(RECORD_TYPE, PAYLOAD_VERSION, bytes)]) {
             Ok(_) => {
                 inner.state = State::Ready(floors.clone());
+                inner.seen = last_folded_seq(j.frames());
                 Ok(floors)
             }
             Err(e) => {
@@ -247,7 +297,10 @@ impl JournalFloorStore {
 
 impl FloorStore for JournalFloorStore {
     fn load(&self) -> Result<IdentityFloors, FloorError> {
-        let inner = self.inner.lock().map_err(|_| FloorError::Unavailable)?;
+        let mut inner = self.inner.lock().map_err(|_| FloorError::Unavailable)?;
+        let journal = Arc::clone(&inner.journal);
+        let j = journal.lock().map_err(|_| FloorError::Unavailable)?;
+        sync(&mut inner, &*j)?;
         match &inner.state {
             State::Ready(f) => Ok(f.clone()),
             State::NotActivated => Err(FloorError::NotActivated),
@@ -260,6 +313,11 @@ impl FloorStore for JournalFloorStore {
         F: FnOnce(&mut IdentityFloors) -> Result<(), FloorError>,
     {
         let mut inner = self.inner.lock().map_err(|_| FloorError::Unavailable)?;
+        // the journal stays locked from the sync through the append: no other handle writes in between, so `f` runs
+        // on what the journal holds, never on a stale view (module doc, "Several handles")
+        let journal = Arc::clone(&inner.journal);
+        let mut j = journal.lock().map_err(|_| FloorError::Unavailable)?;
+        sync(&mut inner, &*j)?;
         let current = match &inner.state {
             State::Ready(c) => c.clone(),
             State::NotActivated => return Err(FloorError::NotActivated),
@@ -290,11 +348,10 @@ impl FloorStore for JournalFloorStore {
         let Some(bytes) = bytes else {
             return Ok(next);
         };
-        let journal = Arc::clone(&inner.journal);
-        let mut j = journal.lock().map_err(|_| FloorError::Unavailable)?;
         match j.append_batch(&[(RECORD_TYPE, PAYLOAD_VERSION, bytes)]) {
             Ok(_) => {
                 inner.state = State::Ready(next.clone());
+                inner.seen = last_folded_seq(j.frames());
                 Ok(next)
             }
             Err(e) => {

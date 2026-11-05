@@ -370,7 +370,7 @@ pub fn revalidate(
             key: key.clone(),
             selector: *selector,
         }),
-        Some(ObjectTargetClaim::Resolved(_)) => return Err(DomainError::UnsupportedSchema),
+        Some(ObjectTargetClaim::Resolved { .. }) => return Err(DomainError::UnsupportedSchema),
     };
     let ctx = RequestContext::mint(
         &SEAL,
@@ -632,12 +632,20 @@ mod tests {
     }
 
     fn resolved(n: u8, b: u8, key: &[u8]) -> nv_stx_types::version::ResolvedVersion {
+        resolved_as(n, b, key, nv_stx_types::version::PublicVersionId::Null)
+    }
+
+    fn resolved_as(
+        n: u8,
+        b: u8,
+        key: &[u8],
+        public: nv_stx_types::version::PublicVersionId,
+    ) -> nv_stx_types::version::ResolvedVersion {
         use nv_stx_types::handle::LogicalLength;
         use nv_stx_types::id::{BucketId, InternalGenerationId, ManifestId};
         use nv_stx_types::scope::BucketScope;
         use nv_stx_types::version::{
-            ObjectIdentity, ObjectVersionIdentity, PublicVersionId, ResolvedVersion, VersionKind,
-            VersionSeq,
+            ObjectIdentity, ObjectVersionIdentity, ResolvedVersion, VersionKind, VersionSeq,
         };
         let id = ObjectVersionIdentity::new(
             &super::SEAL,
@@ -654,7 +662,7 @@ mod tests {
             &super::SEAL,
             id,
             VersionSeq::new(1).unwrap(),
-            PublicVersionId::Null,
+            public,
             VersionKind::Object,
             Some(ManifestId::from_bytes([17; 16]).unwrap()),
             Some(LogicalLength::new(10)),
@@ -698,6 +706,74 @@ mod tests {
         assert_eq!(
             good.with_resolved(&super::SEAL, resolved(2, 20, b"photos/a.jpg"))
                 .unwrap_err(),
+            DomainError::ContextWidening
+        );
+    }
+
+    /// SEAM-02 0.33 (T3a, nv-stx's ruling; the K-CAP follow-up's plan-check H1): the request's selector must name the
+    /// version it binds. DENY, the concealed `ScopeMismatch`: `Id(t)` resolved to `Versioned(u)`, `Id(t)` resolved to
+    /// `Null`, and `Null` resolved to `Versioned(t)`. PRESERVE: `Id(t)` to `Versioned(t)`, `Null` to `Null`, and
+    /// `Current` to either. Order (condition 2): a context already resolved stays `ContextWidening`, even when the second
+    /// version would also mismatch its selector.
+    #[test]
+    fn ct_dm_09_the_selector_must_name_the_resolved_version() {
+        use nv_stx_types::id::InternalGenerationId;
+        use nv_stx_types::version::{PublicVersionId, VersionToken};
+        let t = VersionToken::of(InternalGenerationId::from_bytes([16; 16]).unwrap());
+        let u = VersionToken::of(InternalGenerationId::from_bytes([18; 16]).unwrap());
+        let ctx = |selector: PublicVersionSelector| {
+            let mut p = parts(2);
+            p.bucket = Some(owned_bucket(2, 20));
+            p.object = Some(ObjectTarget::Unresolved {
+                key: ObjectKey::from_wire_bytes(b"photos/a.jpg").unwrap(),
+                selector,
+            });
+            Arc::unwrap_or_clone(mint_request_context(&authority(2, 1), &local(), p).unwrap())
+        };
+        let bind = |selector, public| {
+            ctx(selector).with_resolved(&super::SEAL, resolved_as(2, 20, b"photos/a.jpg", public))
+        };
+        for (selector, public) in [
+            (PublicVersionSelector::Id(t), PublicVersionId::Versioned(u)),
+            (PublicVersionSelector::Id(t), PublicVersionId::Null),
+            (PublicVersionSelector::Null, PublicVersionId::Versioned(t)),
+        ] {
+            assert_eq!(
+                bind(selector, public).unwrap_err(),
+                DomainError::ScopeMismatch,
+                "{selector:?} resolved to {public:?}"
+            );
+        }
+        for (selector, public) in [
+            (PublicVersionSelector::Id(t), PublicVersionId::Versioned(t)),
+            (PublicVersionSelector::Null, PublicVersionId::Null),
+            (PublicVersionSelector::Current, PublicVersionId::Null),
+            (
+                PublicVersionSelector::Current,
+                PublicVersionId::Versioned(t),
+            ),
+        ] {
+            // R4: the request's selector is there before resolution and survives it unchanged
+            assert_eq!(ctx(selector).selector(), Some(selector));
+            let c = bind(selector, public).unwrap();
+            assert!(c.object_version().is_some(), "{selector:?} to {public:?}");
+            assert_eq!(c.selector(), Some(selector), "{selector:?} kept");
+            // ... and in the context's claim (SEAM-02 0.33, code 0x0003)
+            assert!(
+                matches!(
+                    c.to_claim().object,
+                    Some(ObjectTargetClaim::Resolved { selector: s, .. }) if s == selector
+                ),
+                "{selector:?} in the claim"
+            );
+        }
+        let once = bind(PublicVersionSelector::Id(t), PublicVersionId::Versioned(t)).unwrap();
+        assert_eq!(
+            once.with_resolved(
+                &super::SEAL,
+                resolved_as(2, 20, b"photos/a.jpg", PublicVersionId::Versioned(u))
+            )
+            .unwrap_err(),
             DomainError::ContextWidening
         );
     }
@@ -1125,8 +1201,9 @@ mod tests {
                 "foreign home tenant"
             );
             let mut c = claim();
-            c.object = Some(ObjectTargetClaim::Resolved(
-                nv_stx_types::context::ResolvedVersionClaim {
+            c.object = Some(ObjectTargetClaim::Resolved {
+                selector: PublicVersionSelector::Current,
+                resolved: nv_stx_types::context::ResolvedVersionClaim {
                     object: nv_stx_types::version::ObjectIdentity {
                         bucket: owned_bucket(2, 20).scope,
                         key: ObjectKey::from_wire_bytes(b"photos/a.jpg").unwrap(),
@@ -1139,7 +1216,7 @@ mod tests {
                     manifest: None,
                     logical_length: None,
                 },
-            ));
+            });
             assert_eq!(
                 check(&c, &peer(), &live()).unwrap_err(),
                 DomainError::UnsupportedSchema,

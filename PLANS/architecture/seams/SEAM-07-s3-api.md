@@ -1306,8 +1306,8 @@ matrix in M0].
 [PROPOSED; SEAM-20 approves kind, retry and effect defaults]. CP-021 raises these before the kernel (parser,
 SigV4, protocol limits) as `S3Error` values that carry a registered code, so they cross crate boundaries as
 registered codes (SEAM-20 INV-ERR-02). Ordinals are assigned append-only in this order; each entry's `s3` column
-is the per-code override that selects the §3.23 code (carried in the fragment once SEAM-20 accepts per-code `s3`
-fields; see the note after the table). Codes other seams own are not duplicated: endpoint
+is the rendering that selects the §3.23 code; the fragment carries it as a per-code `s3` field where it differs from
+the kind's SEAM-20 §3.20 default (see the note after the table). Codes other seams own are not duplicated: endpoint
 misdirection uses `NET_MISDIRECTED`, transport refusals `TR_*`, credential checks after verification `AUZ_*`,
 lock conflicts `LK_*`, continuation tokens `MD_TOKEN_INVALID`, and pre-authentication budget exhaustion SEAM-21
 `ADM_PREAUTH_BUDGET` (SEAM-21 §6.1; kind `overloaded`, S3 `503 SlowDown`), because the budget mechanism is
@@ -1356,10 +1356,16 @@ Ordinals 33-35 (0.2) were ruled by the SEAM-20 owner on 2 November 2026. Each is
 means forms nv-stx never takes and renders 400. 35 is a malformed request refused before authentication, so it is
 400-class (`InvalidRequest`), not 403: the refusal reveals nothing about any credential, bucket or object.
 
-**The `s3` override column and the fragment (0.2).** `schemas/errors/s3.v1.toml` registers every row above (name,
-ordinal, kind, retry, effect, message; ordinal 31 as `reserved`) but carries no per-code `s3` field yet, because the
-SEAM-20 generator refuses one until SEAM-20's §3.20 mapping table is registered. Until then this table's `s3` column
-is the source, and CP-021's renderer applies it, checked by a test that reads this section and the fragment.
+**The `s3` override column and the fragment (0.4).** `schemas/errors/s3.v1.toml` registers every row above (name,
+ordinal, kind, retry, effect, message; ordinal 31 as `reserved`). This table's `s3` column is the source. The fragment
+carries an `s3` field only where the column differs from the kind's SEAM-20 §3.20 default, so ordinals 9, 16, 20, 23,
+26, 27, 28, 30, 32, 33 and 34 carry none. There is no copy anywhere else:
+- SEAM-20's `errors-registry` generator reads the catalogue table above from this document. It accepts a fragment's
+  `s3` only as a catalogue code of status 400-599 whose "SEAM-20 kind" column lists the code's kind.
+- `ct_err_04_s3_overrides` compares every row's effective rendering (the fragment's `s3`, else the kind default) with
+  this column, read from this document (SEAM-20 0.24).
+- `nv_stx_errors::map::s3::to_s3` renders it. CP-021's `SigV4Error::s3_error` is checked against this same column by
+  `ct_s3_02`, until C2's renderer replaces it with `to_s3`.
 
 ### 3.24 Protocol limits
 

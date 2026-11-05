@@ -91,6 +91,8 @@ struct Code {
     source: String,
     /// The SEAM-20 §3.21 approved management HTTP status, or 0 for the kind's.
     http: i64,
+    /// The SEAM-20 §3.20 per-code S3 override and its SEAM-07 §3.23 status, or `None` for the kind's default.
+    s3: Option<(String, i64)>,
 }
 
 /// One row of SEAM-20 §3.21's "Approved per-code `http` overrides" table: (code name, kind public code, status).
@@ -139,6 +141,361 @@ pub fn parse_approved_http(doc: &str) -> Result<Vec<ApprovedHttp>, String> {
         return Err("SEAM-20 §3.21: the approved per-code `http` table has no rows".to_owned());
     }
     Ok(out)
+}
+
+/// SEAM-07's document, whose §3.23 table is the S3 error catalogue: the only source of S3 codes and their statuses
+/// (SEAM-20 §3.20). The generator reads it as it reads SEAM-20 §3.21, so it holds no copy of the catalogue.
+pub const SEAM07_DOC: &str = "PLANS/architecture/seams/SEAM-07-s3-api.md";
+/// SEAM-20 §3.20's machine form: the kind defaults and the `not_found` resource table.
+pub const S3_MAPPING: &str = "schemas/errors/s3-mapping.v1.toml";
+
+/// One SEAM-07 §3.23 catalogue row: (S3 code, HTTP status, the backticked tokens of its "SEAM-20 kind" cell).
+pub type S3CatalogueRow = (String, i64, Vec<String>);
+
+/// The cells of one Markdown table row, split on unescaped `|` (a `\|` stays inside its cell).
+fn md_cells(line: &str) -> Vec<String> {
+    let inner = line.trim().trim_start_matches('|').trim_end_matches('|');
+    let mut out = vec![];
+    let mut cur = String::new();
+    let mut escaped = false;
+    for ch in inner.chars() {
+        if ch == '|' && !escaped {
+            out.push(cur.trim().to_owned());
+            cur.clear();
+        } else {
+            cur.push(ch);
+        }
+        escaped = ch == '\\';
+    }
+    out.push(cur.trim().to_owned());
+    out
+}
+
+/// The backticked tokens of a Markdown cell, in order.
+fn md_ticks(cell: &str) -> Vec<String> {
+    cell.split('`')
+        .skip(1)
+        .step_by(2)
+        .map(str::to_owned)
+        .collect()
+}
+
+/// A Markdown cell with every parenthesised aside removed (nesting counted; an unbalanced `)` is kept as text).
+fn without_parens(cell: &str) -> String {
+    let mut depth = 0usize;
+    let mut out = String::new();
+    for ch in cell.chars() {
+        match ch {
+            '(' => depth += 1,
+            ')' if depth > 0 => depth -= 1,
+            _ if depth == 0 => out.push(ch),
+            _ => {}
+        }
+    }
+    out
+}
+
+/// Reads SEAM-07 §3.23's catalogue table: per row, the one backticked S3 code of cell 1, the integer status of cell 2
+/// and the backticked tokens of cell 4. A missing section or header, an empty table, a row without exactly one code, a
+/// status that is not a number or a duplicated code is an error, never a shorter catalogue.
+pub fn parse_s3_catalogue(doc: &str) -> Result<Vec<S3CatalogueRow>, String> {
+    let start = doc
+        .find("### 3.23 S3 error catalogue")
+        .ok_or("SEAM-07 §3.23: no `### 3.23 S3 error catalogue` section")?;
+    let rest = &doc[start..];
+    let head = rest
+        .find("| S3 code | HTTP | When | SEAM-20 kind |")
+        .ok_or("SEAM-07 §3.23: no `| S3 code | HTTP | When | SEAM-20 kind |` header")?;
+    let mut out: Vec<S3CatalogueRow> = vec![];
+    for line in rest[head..]
+        .lines()
+        .skip(2)
+        .take_while(|l| l.starts_with('|'))
+    {
+        let cells = md_cells(line);
+        let [code_cell, http, _when, kinds, ..] = cells.as_slice() else {
+            return Err(format!(
+                "SEAM-07 §3.23: a row has fewer than four cells: {line}"
+            ));
+        };
+        let [code] = md_ticks(code_cell)
+            .try_into()
+            .map_err(|_| format!("SEAM-07 §3.23: a row does not name exactly one code: {line}"))?;
+        let status: i64 = http
+            .parse()
+            .map_err(|_| format!("SEAM-07 §3.23: status `{http}` is not a number: {line}"))?;
+        if out.iter().any(|(c, _, _)| *c == code) {
+            return Err(format!("SEAM-07 §3.23: `{code}` is listed twice"));
+        }
+        // a parenthetical in the kind cell is an aside, never a listed kind: the ServiceUnavailable row's
+        // "(`overloaded` is `SlowDown`)" names the one kind that row excludes
+        out.push((code, status, md_ticks(&without_parens(kinds))));
+    }
+    if out.is_empty() {
+        return Err("SEAM-07 §3.23: the catalogue table has no rows".to_owned());
+    }
+    Ok(out)
+}
+
+/// Every `map::s3::S3Resource`, in declaration order: the keys of `s3-mapping.v1.toml`'s `[not_found]` table.
+pub const S3_RESOURCES: [&str; 7] = [
+    "Object",
+    "Bucket",
+    "Upload",
+    "Version",
+    "ObjectLockConfiguration",
+    "ObjectLockSetting",
+    "Service",
+];
+/// The `retry_after` values of `s3-mapping.v1.toml` (`map::s3::RetryAfterRule`).
+const S3_RETRY_AFTER: [&str; 3] = ["never", "always", "when_hint_known"];
+/// The name prefix of the concealed codes (SEAM-20 §3.9: `ERR_CONCEALED_NOT_FOUND`, `ERR_CONCEALED_DENIED`). They render
+/// exactly as their own-scope kind, so no code with this prefix takes an `s3` override, including one added later.
+const CONCEALED_PREFIX: &str = "ERR_CONCEALED_";
+
+/// The validated SEAM-20 §3.20 machine form.
+#[derive(Debug, Clone, Default)]
+struct S3Map {
+    /// Kind code → (S3 code, status, `retry_after`); `not_found` maps by resource and is absent.
+    defaults: BTreeMap<String, (String, i64, String)>,
+    /// (resource, S3 code, status), in [`S3_RESOURCES`] order.
+    not_found: Vec<(String, String, i64)>,
+}
+
+/// The S3 inputs of the fragment check: the SEAM-07 §3.23 catalogue and the §3.20 kind defaults.
+struct S3Inputs<'a> {
+    catalogue: &'a [S3CatalogueRow],
+    map: &'a S3Map,
+}
+
+fn catalogue_status(catalogue: &[S3CatalogueRow], code: &str) -> Option<i64> {
+    catalogue
+        .iter()
+        .find(|(c, _, _)| c == code)
+        .map(|(_, h, _)| *h)
+}
+
+/// Parses and validates `s3-mapping.v1.toml` (CT-ERR-01): one row per kind, each S3 code a SEAM-07 §3.23 code with the
+/// row's status, every status 400-599, and a `[not_found]` table with exactly one row per resource.
+fn parse_s3_mapping(
+    text: &str,
+    kinds: &Kinds,
+    catalogue: &[S3CatalogueRow],
+    errs: &mut Vec<String>,
+) -> S3Map {
+    let path = S3_MAPPING;
+    let t: toml::Table = match toml::from_str(text) {
+        Ok(t) => t,
+        Err(e) => {
+            errs.push(format!("{path}: not valid TOML: {e}"));
+            return S3Map::default();
+        }
+    };
+    unknown_keys(
+        &t,
+        &[
+            "x-nv-stx-seam",
+            "x-nv-stx-seam-version",
+            "kind",
+            "not_found",
+        ],
+        path,
+        errs,
+    );
+    let (seam, _) = header_keys(&t, path, errs);
+    if seam != "SEAM-20" {
+        errs.push(format!(
+            "{path}: the S3 mapping belongs to SEAM-20, not `{seam}`"
+        ));
+    }
+    let mut map = S3Map::default();
+    let mut seen = BTreeSet::new();
+    let rows = t
+        .get("kind")
+        .and_then(Value::as_array)
+        .cloned()
+        .unwrap_or_default();
+    for (i, row) in rows.iter().enumerate() {
+        let what = format!("{path}: kind[{i}]");
+        let Some(row) = row.as_table() else {
+            errs.push(format!("{what}: not a table"));
+            continue;
+        };
+        unknown_keys(row, &["code", "s3", "http", "retry_after"], &what, errs);
+        let code = get_str(row, "code", &what, errs);
+        let s3 = get_str(row, "s3", &what, errs);
+        let http = get_int(row, "http", &what, errs);
+        let retry_after = get_str(row, "retry_after", &what, errs);
+        if !kinds.has(&code) {
+            errs.push(format!("{what}: `{code}` is not a kinds.v1.toml kind"));
+        }
+        if !seen.insert(code.clone()) {
+            errs.push(format!("{what}: kind `{code}` has two rows"));
+        }
+        if !S3_RETRY_AFTER.contains(&retry_after.as_str()) {
+            errs.push(format!(
+                "{what}: retry_after `{retry_after}` is not one of {S3_RETRY_AFTER:?}"
+            ));
+        }
+        match (code.as_str(), s3.as_str()) {
+            ("not_found", "by_resource") if http == 404 => {}
+            ("not_found", _) => errs.push(format!(
+                "{what}: not_found maps by resource: s3 = \"by_resource\", http = 404"
+            )),
+            (_, "by_resource") => errs.push(format!("{what}: only not_found maps by resource")),
+            _ => match catalogue_status(catalogue, &s3) {
+                None => errs.push(format!(
+                    "{what}: `{s3}` is not a SEAM-07 §3.23 catalogue code"
+                )),
+                Some(h) if h != http => errs.push(format!(
+                    "{what}: http = {http}, but SEAM-07 §3.23 gives `{s3}` status {h}"
+                )),
+                Some(_) => {}
+            },
+        }
+        if !(400..=599).contains(&http) {
+            errs.push(format!(
+                "{what}: http = {http}; an error renders 400-599 (INV-ERR-01)"
+            ));
+        }
+        if code != "not_found" {
+            map.defaults.insert(code, (s3, http, retry_after));
+        }
+    }
+    for k in &kinds.rows {
+        if !seen.contains(&k.code) {
+            errs.push(format!(
+                "{path}: kind `{}` has no row (§3.20 maps every kind)",
+                k.code
+            ));
+        }
+    }
+    match t.get("not_found").and_then(Value::as_table) {
+        None => errs.push(format!("{path}: no [not_found] table")),
+        Some(nf) => {
+            let what = format!("{path}: [not_found]");
+            unknown_keys(nf, &S3_RESOURCES, &what, errs);
+            for r in S3_RESOURCES {
+                let s3 = get_str(nf, r, &what, errs);
+                match catalogue_status(catalogue, &s3) {
+                    Some(h) if (400..=599).contains(&h) => {
+                        map.not_found.push((r.to_owned(), s3, h));
+                    }
+                    Some(h) => errs.push(format!(
+                        "{what}: {r} = `{s3}` has status {h}; an error renders 400-599 (INV-ERR-01)"
+                    )),
+                    None => errs.push(format!(
+                        "{what}: {r} = `{s3}` is not a SEAM-07 §3.23 catalogue code"
+                    )),
+                }
+            }
+        }
+    }
+    map
+}
+
+/// SEAM-20 §3.20 (CT-ERR-01): a fragment's per-code `s3` override is accepted only if it is a SEAM-07 §3.23 catalogue
+/// code with status 400-599 whose "SEAM-20 kind" column lists the code's kind, it differs from the kind's default, and
+/// the code is not a concealed one (INV-ERR-06). Returns the override's status.
+fn check_s3_override(
+    name: &str,
+    kind: &str,
+    s3: &str,
+    inputs: &S3Inputs<'_>,
+) -> Result<i64, String> {
+    // SEAM-20 INV-ERR-06: a not_found code maps by resource like ERR_CONCEALED_NOT_FOUND; a fixed override would
+    // render it differently from the concealed refusal for some resource.
+    if kind == "not_found" {
+        return Err(
+            "a not_found code maps by resource (SEAM-20 §3.20) and renders exactly as ERR_CONCEALED_NOT_FOUND \
+             (INV-ERR-06), so it takes no s3 override"
+                .to_owned(),
+        );
+    }
+    if name.starts_with(CONCEALED_PREFIX) {
+        return Err(
+            "a concealed code renders exactly as its own-scope kind (SEAM-20 §3.9, INV-ERR-06), so it takes no s3 override"
+                .to_owned(),
+        );
+    }
+    let Some((_, http, kinds)) = inputs.catalogue.iter().find(|(c, _, _)| c == s3) else {
+        return Err(format!(
+            "s3 = \"{s3}\" is not a SEAM-07 §3.23 catalogue code"
+        ));
+    };
+    if !(400..=599).contains(http) {
+        return Err(format!(
+            "s3 = \"{s3}\" has status {http}; an error renders 400-599 (INV-ERR-01)"
+        ));
+    }
+    if !kinds.iter().any(|k| k == kind) {
+        return Err(format!(
+            "SEAM-07 §3.23's kind column for `{s3}` does not list this code's kind `{kind}`"
+        ));
+    }
+    if inputs
+        .map
+        .defaults
+        .get(kind)
+        .is_some_and(|(d, _, _)| d == s3)
+    {
+        return Err(format!(
+            "s3 = \"{s3}\" is kind `{kind}`'s default; an override is written only where it differs (SEAM-20 §3.20)"
+        ));
+    }
+    Ok(*http)
+}
+
+/// Renders `generated/s3_mapping.rs` from the validated §3.20 machine form.
+fn render_s3_mapping(m: &S3Map, kinds: &Kinds, source_sha: &str) -> Result<String> {
+    let mut b = String::new();
+    writeln!(
+        b,
+        "//! The SEAM-20 §3.20 kind defaults and `not_found` resource table, generated from `{S3_MAPPING}`."
+    )?;
+    writeln!(b)?;
+    writeln!(b, "use crate::generated::kinds::ErrorKind;")?;
+    writeln!(b, "use crate::map::s3::{{RetryAfterRule, S3Resource}};")?;
+    writeln!(b)?;
+    writeln!(
+        b,
+        "/// The default S3 code, status and `Retry-After` rule of a kind; `None` for `not_found`, which maps by resource."
+    )?;
+    writeln!(
+        b,
+        "pub(crate) const fn kind_default(kind: ErrorKind) -> Option<(&'static str, u16, RetryAfterRule)> {{"
+    )?;
+    writeln!(b, "    match kind {{")?;
+    for k in &kinds.rows {
+        match m.defaults.get(&k.code) {
+            Some((s3, http, ra)) => writeln!(
+                b,
+                "        ErrorKind::{} => Some(({s3:?}, {http}, RetryAfterRule::{})),",
+                camel(&k.code),
+                camel(ra)
+            )?,
+            None => writeln!(b, "        ErrorKind::{} => None,", camel(&k.code))?,
+        }
+    }
+    writeln!(b, "    }}")?;
+    writeln!(b, "}}")?;
+    writeln!(b)?;
+    writeln!(
+        b,
+        "/// The S3 code and status of a `not_found` error by resource."
+    )?;
+    writeln!(
+        b,
+        "pub(crate) const fn not_found(resource: S3Resource) -> (&'static str, u16) {{"
+    )?;
+    writeln!(b, "    match resource {{")?;
+    for (r, s3, http) in &m.not_found {
+        writeln!(b, "        S3Resource::{r} => ({s3:?}, {http}),")?;
+    }
+    writeln!(b, "    }}")?;
+    writeln!(b, "}}")?;
+    let h = header_for(NAME, VERSION, S3_MAPPING, source_sha, &b);
+    Ok(wrap(h, b))
 }
 
 /// One validated fragment.
@@ -403,6 +760,7 @@ fn parse_fragment(
     kinds: &Kinds,
     catalogue_code: &dyn Fn(&str) -> Option<String>,
     approved: &[ApprovedHttp],
+    s3: &S3Inputs<'_>,
     errs: &mut Vec<String>,
 ) -> Option<Fragment> {
     let t: toml::Table = match toml::from_str(text) {
@@ -538,6 +896,7 @@ fn parse_fragment(
             status: get_str(row, "status", &what, errs),
             source: get_str(row, "source", &what, errs),
             http: 0,
+            s3: None,
         };
         if row.get("retry_allowed").is_none() {
             errs.push(format!("{what}: `retry_allowed` is required"));
@@ -617,12 +976,15 @@ fn parse_fragment(
                 ));
             }
         }
+        // SEAM-20 INV-ERR-06: §3.20 (CT-ERR-01), a per-code S3 override only as a SEAM-07 §3.23 row for the code's kind.
         match row.get("s3") {
             None => {}
             Some(Value::String(s)) if s.is_empty() => {}
-            Some(_) => errs.push(format!(
-                "{what}: a per-code s3 override needs the §3.20 mapping table, which is not registered yet"
-            )),
+            Some(Value::String(s)) => match check_s3_override(&c.name, &c.kind, s, s3) {
+                Ok(http) => c.s3 = Some((s.clone(), http)),
+                Err(e) => errs.push(format!("{what}: {e}")),
+            },
+            Some(_) => errs.push(format!("{what}: s3 must be a string")),
         }
         // SEAM-20 OD-ERR-04: §3.21 (CT-ERR-01), a per-code management status only as a row of the approved table, with the row's
         // kind and status; an approved code must declare it, or it would render its kind's status.
@@ -929,12 +1291,20 @@ fn render_fragment(fr: &Fragment) -> Result<String> {
         writeln!(b, "        {:?},", c.message_id)?;
         writeln!(b, "        {:?},", c.message)?;
         writeln!(b, "        CodeStatus::{},", camel(&c.status))?;
-        if c.http == 0 {
+        // SEAM-20 OD-ERR-04: §3.21, only an approved row reaches `with_http` (parse_fragment), and only a checked §3.20
+        // override reaches `with_s3`; an entry with neither is unchanged.
+        let mut tail = vec![];
+        if c.http != 0 {
+            tail.push(format!(".with_http({})", c.http));
+        }
+        if let Some((s3, http)) = &c.s3 {
+            tail.push(format!(".with_s3({s3:?}, {http})"));
+        }
+        if tail.is_empty() {
             writeln!(b, "    ),")?;
         } else {
-            // SEAM-20 OD-ERR-04: §3.21, only an approved row reaches here (parse_fragment); every other entry is unchanged.
             writeln!(b, "    )")?;
-            writeln!(b, "    .with_http({}),", c.http)?;
+            writeln!(b, "    {},", tail.join("\n    "))?;
         }
     }
     writeln!(b, "];")?;
@@ -944,8 +1314,10 @@ fn render_fragment(fr: &Fragment) -> Result<String> {
 
 /// Checks that the hand-written wiring module declares every generated module and lists its entries.
 fn check_wiring(wiring: &str, modules: &[String], errs: &mut Vec<String>) {
-    if !wiring.contains("mod kinds;") {
-        errs.push(format!("{WIRING}: does not declare `mod kinds;`"));
+    for m in ["kinds", "s3_mapping"] {
+        if !wiring.contains(&format!("mod {m};")) {
+            errs.push(format!("{WIRING}: does not declare `mod {m};`"));
+        }
     }
     for m in modules {
         if !wiring.contains(&format!("mod {m};")) || !wiring.contains(&format!("{m}::ENTRIES")) {
@@ -957,20 +1329,28 @@ fn check_wiring(wiring: &str, modules: &[String], errs: &mut Vec<String>) {
 }
 
 /// Validates `kinds` plus fragments given as `(path, text)` and renders every output as `(path, text)`.
-/// `wiring` is the text of [`WIRING`]. Errors carry every lint finding.
+/// `wiring` is the text of [`WIRING`], `s3_mapping` the text of [`S3_MAPPING`] and `s3_catalogue` SEAM-07 §3.23
+/// ([`parse_s3_catalogue`]). Errors carry every lint finding.
 pub fn generate_from(
     kinds_text: &str,
     fragments: &[(String, String)],
     wiring: &str,
     catalogue_code: &dyn Fn(&str) -> Option<String>,
     approved: &[ApprovedHttp],
+    s3_mapping: &str,
+    s3_catalogue: &[S3CatalogueRow],
 ) -> Result<Vec<(String, String)>> {
     let mut errs = vec![];
     let kinds = parse_kinds(KINDS, kinds_text, &mut errs);
+    let s3_map = parse_s3_mapping(s3_mapping, &kinds, s3_catalogue, &mut errs);
+    let s3 = S3Inputs {
+        catalogue: s3_catalogue,
+        map: &s3_map,
+    };
     let mut frags = vec![];
     let mut domains = BTreeMap::new();
     for (p, t) in fragments {
-        if let Some(f) = parse_fragment(p, t, &kinds, catalogue_code, approved, &mut errs) {
+        if let Some(f) = parse_fragment(p, t, &kinds, catalogue_code, approved, &s3, &mut errs) {
             if let Some(prev) = domains.insert(f.domain, p.clone()) {
                 errs.push(format!(
                     "{p}: domain {:#04x} already used by {prev}",
@@ -992,6 +1372,10 @@ pub fn generate_from(
     for f in &frags {
         out.push((format!("{OUT_DIR}/{}.rs", f.module), render_fragment(f)?));
     }
+    out.push((
+        format!("{OUT_DIR}/s3_mapping.rs"),
+        render_s3_mapping(&s3_map, &kinds, &sha256_hex(s3_mapping.as_bytes()))?,
+    ));
     Ok(out)
 }
 
@@ -1054,12 +1438,16 @@ pub fn generate_with(
     let wiring = read(WIRING).unwrap_or_default();
     let approved =
         parse_approved_http(&read(SEAM20_DOC)?).map_err(|e| anyhow::anyhow!("CT-ERR-01: {e}"))?;
+    let s3_catalogue =
+        parse_s3_catalogue(&read(SEAM07_DOC)?).map_err(|e| anyhow::anyhow!("CT-ERR-01: {e}"))?;
     generate_from(
         &kinds_text,
         &fragments,
         &wiring,
         &|seam| cat.get(seam).map(|e| e.code.clone()),
         &approved,
+        &read(S3_MAPPING)?,
+        &s3_catalogue,
     )
 }
 
@@ -1113,7 +1501,49 @@ ordinal = 2
 note = "never used"
 "#;
 
-    const WIRING_OK: &str = "mod kinds;\nmod err;\nstatic DOMAINS = &[&err::ENTRIES];\n";
+    const WIRING_OK: &str =
+        "mod kinds;\nmod err;\nmod s3_mapping;\nstatic DOMAINS = &[&err::ENTRIES];\n";
+
+    const MAP_OK: &str = r#"x-nv-stx-seam = "SEAM-20"
+x-nv-stx-seam-version = "0.2"
+
+[[kind]]
+code = "internal"
+s3 = "InternalError"
+http = 500
+retry_after = "never"
+
+[[kind]]
+code = "outcome_unknown"
+s3 = "InternalError"
+http = 500
+retry_after = "never"
+
+[not_found]
+Object = "NoSuchKey"
+Bucket = "NoSuchBucket"
+Upload = "NoSuchKey"
+Version = "NoSuchKey"
+ObjectLockConfiguration = "NoSuchKey"
+ObjectLockSetting = "NoSuchKey"
+Service = "InternalError"
+"#;
+
+    /// A small SEAM-07 §3.23 stand-in: `TestOverride` lists kind `internal`, `SlowDown` does not, `NotModified` is
+    /// a 304.
+    fn s3_cat() -> Vec<S3CatalogueRow> {
+        let row = |c: &str, h: i64, k: &[&str]| -> S3CatalogueRow {
+            (c.to_owned(), h, k.iter().map(|s| (*s).to_owned()).collect())
+        };
+        vec![
+            row("InternalError", 500, &["internal", "outcome_unknown"]),
+            row("TestOverride", 503, &["internal"]),
+            row("SlowDown", 503, &["overloaded"]),
+            row("NotModified", 304, &["internal"]),
+            row("NoSuchKey", 404, &["not_found"]),
+            row("NoSuchBucket", 404, &["not_found"]),
+        ]
+    }
 
     fn cat(seam: &str) -> Option<String> {
         match seam {
@@ -1133,13 +1563,261 @@ note = "never used"
         wiring: &str,
         approved: &[ApprovedHttp],
     ) -> Result<Vec<(String, String)>> {
+        run_s3(kinds, frag, wiring, approved, MAP_OK)
+    }
+
+    fn run_s3(
+        kinds: &str,
+        frag: &str,
+        wiring: &str,
+        approved: &[ApprovedHttp],
+        map: &str,
+    ) -> Result<Vec<(String, String)>> {
         generate_from(
             kinds,
             &[("schemas/errors/err.v1.toml".to_owned(), frag.to_owned())],
             wiring,
             &cat,
             approved,
+            map,
+            &s3_cat(),
         )
+    }
+
+    /// FRAG_OK with `line` added to ERR_INTERNAL (the first code).
+    fn with_line(line: &str) -> String {
+        FRAG_OK.replacen(
+            "status = \"active\"\nsince = \"0.1\"\nsource = \"[PROPOSED]\"",
+            &format!("status = \"active\"\nsince = \"0.1\"\nsource = \"[PROPOSED]\"\n{line}"),
+            1,
+        )
+    }
+
+    /// SEAM-20 §3.20 (CT-ERR-01), the per-code `s3` override, both halves. PRESERVE: a §3.23 code whose kind column
+    /// lists the code's kind is emitted as `.with_s3(code, status)` with the catalogue's status, after any
+    /// `.with_http`, and the other entry is unchanged. DENY: a code outside the catalogue, a kind the column does not
+    /// list, a status below 400, the kind's own default, an override on a concealed code and a non-string value.
+    #[test]
+    fn ct_err_01_s3_override_only_from_the_catalogue() {
+        let out = run(KINDS_OK, &with_line("s3 = \"TestOverride\""), WIRING_OK).unwrap();
+        let err_rs = &out.iter().find(|(p, _)| p.ends_with("/err.rs")).unwrap().1;
+        assert_eq!(err_rs.matches(".with_s3(").count(), 1, "{err_rs}");
+        assert!(
+            err_rs.contains("    )\n    .with_s3(\"TestOverride\", 503),\n"),
+            "{err_rs}"
+        );
+        let approved = vec![("ERR_INTERNAL".to_owned(), "internal".to_owned(), 503)];
+        let both = run_approved(
+            KINDS_OK,
+            &with_line("http = 503\ns3 = \"TestOverride\""),
+            WIRING_OK,
+            &approved,
+        )
+        .unwrap();
+        let err_rs = &both.iter().find(|(p, _)| p.ends_with("/err.rs")).unwrap().1;
+        assert!(
+            err_rs.contains("    )\n    .with_http(503)\n    .with_s3(\"TestOverride\", 503),\n"),
+            "{err_rs}"
+        );
+        let plain = run(KINDS_OK, FRAG_OK, WIRING_OK).unwrap();
+        assert!(!plain.iter().any(|(_, t)| t.contains(".with_s3(")));
+        assert!(
+            run(KINDS_OK, &with_line("s3 = \"\""), WIRING_OK).is_ok(),
+            "an empty s3 is no override"
+        );
+        for (line, needle) in [
+            ("s3 = \"NoSuchThing\"", "not a SEAM-07 §3.23 catalogue code"),
+            (
+                "s3 = \"SlowDown\"",
+                "does not list this code's kind `internal`",
+            ),
+            ("s3 = \"NotModified\"", "has status 304"),
+            ("s3 = \"InternalError\"", "is kind `internal`'s default"),
+            ("s3 = 503", "s3 must be a string"),
+        ] {
+            let e = run(KINDS_OK, &with_line(line), WIRING_OK).expect_err(needle);
+            assert!(e.to_string().contains(needle), "{needle} not in: {e}");
+        }
+        let concealed =
+            with_line("s3 = \"TestOverride\"").replace("ERR_INTERNAL", "ERR_CONCEALED_DENIED");
+        let e = run(KINDS_OK, &concealed, WIRING_OK).expect_err("concealed");
+        assert!(e.to_string().contains("concealed code"), "{e}");
+        assert!(
+            run(
+                KINDS_OK,
+                &FRAG_OK.replace("ERR_INTERNAL", "ERR_CONCEALED_DENIED"),
+                WIRING_OK
+            )
+            .is_ok()
+        );
+        // INV-ERR-06: a not_found code takes no override, even a catalogue code whose column lists not_found;
+        // PRESERVE: the same check accepts a listed override on another kind.
+        let (cat, map) = (s3_cat(), S3Map::default());
+        let inputs = S3Inputs {
+            catalogue: &cat,
+            map: &map,
+        };
+        // a concealed code added later is covered by its prefix, not by a list
+        let e = check_s3_override("ERR_CONCEALED_LATER", "internal", "TestOverride", &inputs)
+            .unwrap_err();
+        assert!(e.contains("concealed code"), "{e}");
+        let e = check_s3_override("ERR_X", "not_found", "NoSuchKey", &inputs).unwrap_err();
+        assert!(e.contains("maps by resource"), "{e}");
+        assert_eq!(
+            check_s3_override("ERR_X", "internal", "TestOverride", &inputs),
+            Ok(503)
+        );
+    }
+
+    /// SEAM-20 §3.20 (CT-ERR-01), `s3-mapping.v1.toml`, both halves. PRESERVE: MAP_OK renders one arm per kind and
+    /// one per resource. DENY: a missing kind row, a status that differs from the catalogue, a code outside it, a
+    /// status below 400, an unknown `retry_after`, a missing or unknown resource and a misplaced `by_resource`.
+    #[test]
+    fn ct_err_01_s3_mapping_rules() {
+        let out = run(KINDS_OK, FRAG_OK, WIRING_OK).unwrap();
+        let m = &out
+            .iter()
+            .find(|(p, _)| p.ends_with("/s3_mapping.rs"))
+            .unwrap()
+            .1;
+        assert!(m.starts_with(
+            "// @generated by errors-registry 1; source: schemas/errors/s3-mapping.v1.toml sha256:"
+        ));
+        assert!(m.contains(
+            "        ErrorKind::Internal => Some((\"InternalError\", 500, RetryAfterRule::Never)),\n"
+        ));
+        assert!(m.contains("        S3Resource::Service => (\"InternalError\", 500),\n"));
+        // one match arm per resource (the `use` line names the type without `::`)
+        assert_eq!(m.matches("S3Resource::").count(), S3_RESOURCES.len());
+        let second = "\n[[kind]]\ncode = \"outcome_unknown\"\ns3 = \"InternalError\"\nhttp = 500\nretry_after = \"never\"\n";
+        for (map, needle) in [
+            (
+                MAP_OK.replace(second, ""),
+                "kind `outcome_unknown` has no row",
+            ),
+            (
+                MAP_OK.replacen("http = 500", "http = 503", 1),
+                "SEAM-07 §3.23 gives `InternalError` status 500",
+            ),
+            (
+                MAP_OK.replacen("s3 = \"InternalError\"", "s3 = \"Nope\"", 1),
+                "`Nope` is not a SEAM-07 §3.23 catalogue code",
+            ),
+            (
+                MAP_OK.replacen(
+                    "s3 = \"InternalError\"\nhttp = 500",
+                    "s3 = \"NotModified\"\nhttp = 304",
+                    1,
+                ),
+                "an error renders 400-599",
+            ),
+            (
+                MAP_OK.replacen("retry_after = \"never\"", "retry_after = \"sometimes\"", 1),
+                "retry_after `sometimes`",
+            ),
+            (
+                MAP_OK.replace("Service = \"InternalError\"\n", ""),
+                "[not_found]: `Service` is required",
+            ),
+            (
+                MAP_OK.replace("Service = ", "Galaxy = \"NoSuchKey\"\nService = "),
+                "unknown key `Galaxy`",
+            ),
+            (
+                MAP_OK.replacen("s3 = \"InternalError\"", "s3 = \"by_resource\"", 1),
+                "only not_found maps by resource",
+            ),
+            (
+                MAP_OK.replace("[not_found]", "[elsewhere]"),
+                "no [not_found] table",
+            ),
+            (
+                MAP_OK.replace(
+                    "[not_found]",
+                    "[[kind]]\ncode = \"internal\"\ns3 = \"InternalError\"\nhttp = 500\nretry_after = \"never\"\n\n[not_found]",
+                ),
+                "kind `internal` has two rows",
+            ),
+            (
+                MAP_OK.replace(
+                    "[not_found]",
+                    "[[kind]]\ncode = \"not_found\"\ns3 = \"by_resource\"\nhttp = 500\nretry_after = \"never\"\n\n[not_found]",
+                ),
+                "not_found maps by resource: s3 = \"by_resource\", http = 404",
+            ),
+        ] {
+            let e = run_s3(KINDS_OK, FRAG_OK, WIRING_OK, &[], &map).expect_err(needle);
+            assert!(e.to_string().contains(needle), "{needle} not in: {e}");
+        }
+        let e =
+            run(KINDS_OK, FRAG_OK, "mod kinds;\nmod err;\nerr::ENTRIES\n").expect_err("unwired");
+        assert!(e.to_string().contains("`mod s3_mapping;`"), "{e}");
+    }
+
+    /// The §3.23 reader, both halves: escaped pipes stay in their cell, a `(HTTP 421)` suffix is ignored, and a
+    /// missing section, header or status, an empty table and a duplicate are errors.
+    #[test]
+    fn ct_err_01_reads_the_s3_catalogue() {
+        let doc = "### 3.23 S3 error catalogue\n\ntext\n\n| S3 code | HTTP | When | SEAM-20 kind | Guidance |\n|---|---|---|---|---|\n| `A` | 403 | x | `unauthenticated` \\| `payload_invalid` (y) | z |\n| `B` (HTTP 421) | 421 | x | `misdirected` | z |\n\nAfter.\n";
+        let rows = parse_s3_catalogue(doc).unwrap();
+        assert_eq!(
+            rows,
+            vec![
+                (
+                    "A".to_owned(),
+                    403,
+                    vec!["unauthenticated".to_owned(), "payload_invalid".to_owned()]
+                ),
+                ("B".to_owned(), 421, vec!["misdirected".to_owned()]),
+            ]
+        );
+        assert!(parse_s3_catalogue("no section").is_err());
+        assert!(parse_s3_catalogue(&doc.replace("| S3 code |", "| Code |")).is_err());
+        assert!(parse_s3_catalogue(&doc.replace("| 403 |", "| n/a |")).is_err());
+        assert!(parse_s3_catalogue(&doc.replace("`B` (HTTP 421)", "`A`")).is_err());
+        assert!(parse_s3_catalogue(&doc.replace("`B` (HTTP 421)", "B")).is_err());
+        // a backticked kind inside a parenthetical is an aside, never a listed kind (SEAM-07's ServiceUnavailable row)
+        let aside = doc.replace(
+            "`misdirected` |",
+            "`misdirected` (`overloaded` is `SlowDown`) |",
+        );
+        assert_eq!(
+            parse_s3_catalogue(&aside).unwrap()[1].2,
+            vec!["misdirected".to_owned()]
+        );
+    }
+
+    /// The real SEAM-07 document: the catalogue reader finds the codes C2a's overrides rely on, with their statuses.
+    #[test]
+    fn ct_err_01_the_seam07_catalogue_reads() {
+        let root = Path::new(env!("CARGO_MANIFEST_DIR")).join("../..");
+        let rows = parse_s3_catalogue(&read(&root.join(SEAM07_DOC)).unwrap()).unwrap();
+        let get = |c: &str| rows.iter().find(|(n, _, _)| n == c).cloned().unwrap();
+        assert!(rows.len() >= 50, "{}", rows.len());
+        let (_, h, k) = get("SignatureDoesNotMatch");
+        assert_eq!(h, 403);
+        assert!(
+            k.contains(&"unauthenticated".to_owned()) && k.contains(&"payload_invalid".to_owned())
+        );
+        assert_eq!(get("MisdirectedRequest").1, 421);
+        assert_eq!(get("MissingContentLength").1, 411);
+        assert_eq!(get("NotModified").1, 304);
+        // DENY (nv-stx L1): ServiceUnavailable lists the availability kinds, never `overloaded` (that is SlowDown),
+        // so the generator refuses s3 = "ServiceUnavailable" on an overloaded code
+        let (_, _, k) = get("ServiceUnavailable");
+        assert!(k.contains(&"not_ready".to_owned()), "{k:?}");
+        assert!(!k.contains(&"overloaded".to_owned()), "{k:?}");
+        let map = S3Map::default();
+        let inputs = S3Inputs {
+            catalogue: &rows,
+            map: &map,
+        };
+        let e =
+            check_s3_override("X_SLOW", "overloaded", "ServiceUnavailable", &inputs).unwrap_err();
+        assert!(
+            e.contains("does not list this code's kind `overloaded`"),
+            "{e}"
+        );
     }
 
     /// SEAM-20 §3.21 (CT-ERR-01), both halves. PRESERVE: an approved row's code with the row's kind and status is
@@ -1232,7 +1910,8 @@ note = "never used"
     #[test]
     fn ct_err_01_valid_fragment_generates() {
         let out = run(KINDS_OK, FRAG_OK, WIRING_OK).expect("valid input");
-        assert_eq!(out.len(), 2);
+        assert_eq!(out.len(), 3);
+        assert_eq!(out[2].0, "crates/nv-stx-errors/src/generated/s3_mapping.rs");
         assert_eq!(out[0].0, "crates/nv-stx-errors/src/generated/kinds.rs");
         assert_eq!(out[1].0, "crates/nv-stx-errors/src/generated/err.rs");
         assert!(out[0].1.starts_with(

@@ -127,8 +127,8 @@ pub(crate) mod seal {
 /// Guard generations that have no MD record or body yet (SEAM-03 §3.16 skeleton item (d)). Since 0.21 the `0x08`
 /// credential generation is read from the record itself and is no longer a stand-in.
 ///
-/// **Sealed.** Only CP-019 implements it: [`NoStandIns`] (every product build), `bed_source::BedConfigSource`
-/// (`bed-config-source`) and the `test_doubles` fixture. A crate outside CP-019 cannot, because the supertrait's module
+/// **Sealed.** Only CP-019 implements it: [`NoStandIns`] (every product build), `bed_source::BedConfigSource` and its
+/// shared form `bed_source::SharedBedSource` (`bed-config-source`) and the `test_doubles` fixture. A crate outside CP-019 cannot, because the supertrait's module
 /// is private. In a `test-doubles` build, CP-019's own test targets go through `test_doubles::GuardStandInsSeal`. This
 /// door, compiled only with that feature:
 #[cfg_attr(not(feature = "test-doubles"), doc = "```compile_fail")]

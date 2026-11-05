@@ -147,6 +147,7 @@ impl Bed {
             "pki/st-svc-cert.pem",
             "pki/meta-cert.pem",
             "pki/st-trust.pem",
+            "pki/meta-trust.pem",
         ] {
             std::fs::write(root.join(f), "test certificate").unwrap();
         }
@@ -181,7 +182,8 @@ impl Bed {
             "NVSTX_STORAGE_BIN={}\nNVSTX_LB_BIN={}\nNVSTX_LISTEN={listen}\nNVSTX_DATA_DIRS={},{}\n\
              NVSTX_TLS_CERT={}\nNVSTX_TLS_KEY={}\nNVSTX_SERVICE_CERT={}\nNVSTX_SERVICE_KEY={}\nNVSTX_CA={}\n\
              NVSTX_STORAGE_SERVICE_CERT={}\nNVSTX_STORAGE_SERVICE_KEY={}\nNVSTX_METADATA_CERT={}\n\
-             NVSTX_METADATA_KEY={}\nNVSTX_STORAGE_TRUST={}\nNVSTX_PD_ENDPOINTS={PD}\n",
+             NVSTX_METADATA_KEY={}\nNVSTX_STORAGE_TRUST={}\nNVSTX_METADATA_TRUST={}\n\
+             NVSTX_PD_ENDPOINTS={PD}\n",
             r.join("nv-stx-storage").display(),
             r.join("nv-stx-lb").display(),
             r.join("d1").display(),
@@ -196,6 +198,7 @@ impl Bed {
             r.join("pki/meta-cert.pem").display(),
             r.join("pki/meta-key.pem").display(),
             r.join("pki/st-trust.pem").display(),
+            r.join("pki/meta-trust.pem").display(),
         );
         let p = self.rem.join("nvstx/arm.env");
         std::fs::write(&p, body).unwrap();
@@ -321,7 +324,8 @@ fn check_storage_config(b: &Bed, path: &Path) {
             "identity": {"files": {"service_cert_chain": p("pki/st-svc-cert.pem"),
                                    "service_key": p("pki/st-svc-key.pem"), "trust_bundle": p("pki/st-trust.pem"),
                                    "metadata_cert_chain": p("pki/meta-cert.pem"),
-                                   "metadata_key": p("pki/meta-key.pem")}}
+                                   "metadata_key": p("pki/meta-key.pem"),
+                                   "metadata_trust_bundle": p("pki/meta-trust.pem")}}
         })
     );
 }
@@ -436,6 +440,7 @@ fn d9_1b_storage_inputs_are_all_or_none_private_and_bounded() {
                                    "service_key": p("pki/st-svc-key.pem"), "trust_bundle": p("pki/st-trust.pem"),
                                    "metadata_cert_chain": p("pki/meta-cert.pem"),
                                    "metadata_key": p("pki/meta-key.pem"),
+                                   "metadata_trust_bundle": p("pki/meta-trust.pem"),
                                    "admission_result": p("pki/storage-admission.cose"),
                                    "admission_signers": p("pki/signers.cbor")}},
             "topology": {"site": "bed", "rack": "rack-1", "server": "storage-0"}
@@ -697,10 +702,14 @@ fn only_the_recorded_bytes_run_with_private_keys_and_the_storage_pki() {
         ),
         ("metadata key", "pki/meta-key.pem", "metadata-key-not-0600"),
         ("storage trust bundle", "pki/st-trust.pem", "no PKI file"),
+        // Q8: the meta-plane CA bundle is its own required file
+        ("metadata trust bundle", "pki/meta-trust.pem", "no PKI file"),
     ] {
         let b = Bed::new("deny", "127.0.0.1:19444");
         match prep {
-            "pki/st-trust.pem" => std::fs::remove_file(b.root.join(prep)).unwrap(),
+            "pki/st-trust.pem" | "pki/meta-trust.pem" => {
+                std::fs::remove_file(b.root.join(prep)).unwrap()
+            }
             k if k.starts_with("pki/") => chmod(&b.root.join(k), "644"),
             f => std::fs::write(b.rem.join("nvstx").join(f), "0".repeat(64) + "\n").unwrap(),
         }

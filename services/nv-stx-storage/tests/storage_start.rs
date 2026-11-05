@@ -48,7 +48,11 @@ fn scratch(tag: &str) -> Scratch {
 }
 
 fn config(dir: &Path, pool: &Path) -> PathBuf {
-    #[cfg_attr(not(feature = "bed-file-identity"), allow(unused_mut))]
+    config_with(dir, pool, |_| {})
+}
+
+/// [`config`], with `edit` applied to the `values` object before the envelope is sealed.
+fn config_with(dir: &Path, pool: &Path, edit: impl FnOnce(&mut Value)) -> PathBuf {
     let mut values = json!({
         "pools": [pool.to_str().expect("utf-8")],
         "metadata": { "pd_endpoints": ["127.0.0.1:2379"] },
@@ -63,6 +67,7 @@ fn config(dir: &Path, pool: &Path) -> PathBuf {
         values["identity"] = identity;
         values["topology"] = topology;
     }
+    edit(&mut values);
     let mut env = Map::new();
     env.insert("schema".into(), json!(nv_stx_config::effective::SCHEMA));
     env.insert("role".into(), json!("storage"));
@@ -525,4 +530,164 @@ fn a_live_socket_at_the_path_is_never_stolen() {
     st.wait_for("READY=1").expect("READY=1 over a stale socket");
     st.sigterm();
     assert_eq!(st.exit_code(), Some(0));
+}
+
+/// Runs the binary on `cfg` until READY or exit: `Ok(())` at READY (then stopped with SIGTERM, exit 0) or the exit code,
+/// with the stderr text of a refused start.
+fn start_outcome(dir: &Path, cfg: &Path) -> (Result<(), Option<i32>>, String) {
+    let p = dir.join("notify.sock");
+    let _ = std::fs::remove_file(&p);
+    let notify = UnixDatagram::bind(&p).expect("harness: notify socket");
+    notify
+        .set_read_timeout(Some(Duration::from_millis(100)))
+        .expect("harness: timeout");
+    let mut cmd = Command::new(EXE);
+    cmd.args(["--config", cfg.to_str().expect("utf-8")])
+        .env("NOTIFY_SOCKET", &p)
+        .stdin(Stdio::null())
+        .stdout(Stdio::null())
+        .stderr(Stdio::piped());
+    let mut st = Storage {
+        child: Some(cmd.spawn().expect("harness: spawn")),
+        notify: Some(notify),
+    };
+    let err = st.child.as_mut().and_then(|c| c.stderr.take());
+    let r = st.wait_for("READY=1");
+    if r.is_ok() {
+        st.sigterm();
+        assert_eq!(st.exit_code(), Some(0));
+    }
+    let mut text = String::new();
+    if let Some(mut e) = err {
+        std::io::Read::read_to_string(&mut e, &mut text).expect("harness: stderr");
+    }
+    (r, text)
+}
+
+/// Q8, the gate's DENY half in every build without `bed-config-source` (default, generic, bed-file-identity alone):
+/// a config naming `[metadata] bed_source` is refused as an unknown key (78), never READY, with or without the file;
+/// its PRESERVE pair is the same config without the key.
+#[cfg(not(feature = "bed-config-source"))]
+#[test]
+fn a_bed_source_key_is_an_unknown_key_outside_a_bed_config_source_build() {
+    let s = scratch("bedsrc-deny");
+    let pool = s.0.join("pool");
+    std::fs::create_dir(&pool).expect("pool");
+    let source = s.0.join("bed-source.json");
+    std::fs::write(&source, b"{}").expect("harness: source");
+    let cfg = config_with(&s.0, &pool, |v| {
+        v["metadata"]["bed_source"] = json!(source.to_str().expect("utf-8"));
+    });
+    let (r, text) = start_outcome(&s.0, &cfg);
+    assert_eq!(r, Err(Some(78)), "{text}");
+    assert!(text.contains("DEP_CONFIG_UNKNOWN_KEY"), "{text}");
+    // PRESERVE pair: the same config without the key starts (or, unmapped, is refused for the bed files, not the key)
+    let cfg = config(&s.0, &pool);
+    let (r, text) = start_outcome(&s.0, &cfg);
+    #[cfg(feature = "bed-file-identity")]
+    if support::bed::unmapped() {
+        assert_eq!(r, Err(Some(78)));
+        assert!(!text.contains("DEP_CONFIG_UNKNOWN_KEY"), "{text}");
+        return;
+    }
+    assert_eq!(r, Ok(()), "{text}");
+}
+
+/// A complete `nv-stx.bed-metadata-source.v1` file for `bed`'s trust domain, its two ring key files 0600 beside it
+/// (CP-019's bed_source tests' `doc()` shape).
+#[cfg(feature = "bed-config-source")]
+fn bed_source_file(dir: &Path) -> PathBuf {
+    use nv_stx_types::id::{
+        ClusterId, EndpointId, NamespaceId, NamespaceProfileId, NodeId, PrincipalId, TenantId,
+    };
+    let key = |name: &str, b: u8| {
+        let p = dir.join(name);
+        std::fs::write(&p, format!("{b:02x}").repeat(32)).expect("harness: key file");
+        std::fs::set_permissions(&p, std::fs::Permissions::from_mode(0o600)).expect("chmod");
+        p
+    };
+    let token = key("token-root-1", 0x7C);
+    let seal = key("seal-1", 0x6B);
+    let tn = TenantId::from_bytes([0x11; 16]).unwrap().to_text();
+    let ns = NamespaceId::from_bytes([0x22; 16]).unwrap().to_text();
+    let doc = json!({
+        "schema": "nv-stx.bed-metadata-source.v1",
+        "trust_domain": support::bed::TRUST_DOMAIN,
+        "cluster": ClusterId::from_bytes([0x31; 16]).unwrap().to_text(),
+        "endpoints": [{
+            "endpoint": EndpointId::from_bytes([0x45; 16]).unwrap().to_text(),
+            "generation": 7, "tenant": tn, "namespace": ns,
+        }],
+        "assignments": [{
+            "node": NodeId::from_bytes([0x4C; 16]).unwrap().to_text(),
+            "tenant": tn, "namespace": ns,
+        }],
+        "namespaces": [{
+            "tenant": tn,
+            "namespace": ns,
+            "tenant_mirror": 2,
+            "principal_mirrors": [{
+                "principal": PrincipalId::from_bytes([0x0F; 16]).unwrap().to_text(),
+                "generation": 9,
+            }],
+            "owner": PrincipalId::from_bytes([0x5B; 16]).unwrap().to_text(),
+            "default_bucket_profile": "none",
+            "namespace_authority": {
+                "profile_id": NamespaceProfileId::from_bytes([0x60; 16]).unwrap().to_text(),
+                "profile_version": 2,
+                "trust_class": "trusted-infrastructure",
+                "namespace_epoch": 3,
+                "storage_format_version": 1,
+                "authz_selection": "0001",
+                "read_audit": "not-required",
+                "storage_provider_profile_generation": 5,
+            },
+        }],
+        "token_root": [{ "key_id": 1, "state": "active", "not_after_ms": u64::MAX, "key_file": token }],
+        "token_root_active": 1,
+        "s3_credential_seal": [{ "key_id": 1, "key_file": seal }],
+    });
+    let p = dir.join("bed-source.json");
+    std::fs::write(&p, serde_json::to_vec(&doc).unwrap()).expect("harness: source");
+    p
+}
+
+/// Q8, the PRESERVE half in a `bed-config-source` build: the key is accepted and CP-019 really reads the file. A file
+/// that is not the schema refuses the start (78); the valid file passes the C2 gate and the source load and reaches the
+/// PD connection, which this harness has no PD for, so the start is refused there (70), never READY.
+#[cfg(feature = "bed-config-source")]
+#[test]
+#[allow(
+    clippy::print_stderr,
+    reason = "the harness reports why a test stopped early"
+)]
+fn a_bed_config_source_build_reads_the_bed_source_before_ready() {
+    let s = scratch("bedsrc");
+    let pool = s.0.join("pool");
+    std::fs::create_dir(&pool).expect("pool");
+    let unmapped = support::bed::unmapped();
+    let with_source = |source: &Path| {
+        config_with(&s.0, &pool, |v| {
+            v["metadata"]["bed_source"] = json!(source.to_str().expect("utf-8"));
+            // nothing listens on port 1: the connection is refused at once
+            v["metadata"]["pd_endpoints"] = json!(["127.0.0.1:1"]);
+        })
+    };
+    // DENY: a file that is not the schema
+    let garbage = s.0.join("garbage.json");
+    std::fs::write(&garbage, b"{\"schema\": \"something else\"}").expect("harness: garbage");
+    let (r, text) = start_outcome(&s.0, &with_source(&garbage));
+    assert_eq!(r, Err(Some(78)), "{text}");
+    if unmapped {
+        eprintln!(
+            "unmapped user namespace: the bed identity refuses first (78); the source was not reached (NO DATA)"
+        );
+        return;
+    }
+    assert!(text.contains("metadata.bed_source"), "{text}");
+    // PRESERVE: the valid file is read, so the start gets as far as PD
+    let (r, text) = start_outcome(&s.0, &with_source(&bed_source_file(&s.0)));
+    assert_eq!(r, Err(Some(70)), "{text}");
+    assert!(text.contains("metadata.pd_endpoints"), "{text}");
+    assert!(!text.contains("metadata.bed_source"), "{text}");
 }

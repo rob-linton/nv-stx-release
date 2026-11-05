@@ -1061,6 +1061,7 @@ Layering (lowest to highest precedence) [PROPOSED]:
 | Cluster-derived keys other seams name are ordinary scope-`desired` keys delivered as configuration generations: `billing.metering_enabled: bool` (default `false`; source CP-023 `S/billing/settings`, `BillingSystem` kind 2; reaches nv-stx-lb and nv-stx-storage, whose reported effective generation SEAM-25 uses before writing `MeteringBoundary::Enabled`), apply `hot_reload` | [PROPOSED] (SEAM-25 §3.22.4); raw storage need not wait for billing [ARCH] (MVP §21 L1566; PDE §7 L151) |
 | Each key declares `apply`: `hot_reload`, `worker_restart`, `service_restart` or `creation_only`; framework rules may narrow a release's declaration | [ARCH] (PCFG §2 L38) |
 | An authorised reapplication of earlier settings is a new generation, never an automatic rollback, and cannot weaken retention or revive fenced ownership | [ARCH] (MVP §15 L1027) |
+| (0.34) nv-stx-storage's bed-only keys (`nv-stx.storage-config.v1`). **`[metadata] bed_source`** is the path to CP-019's bed metadata source file (`nv-stx.bed-metadata-source.v1`, SEAM-03 §3.16 skeleton item (e)), in storage's existing `[metadata]` table beside `pd_endpoints`. It is accepted only in a build with storage's `bed-config-source` feature. Every other build, including `default`, `generic` and `bed-file-identity` alone, refuses it as an unknown key (exit 78, INV-DEP-41), and never ignores it. It is not an identity file, so it is not under `identity.files`. **`identity.files.metadata_trust_bundle`** is a PEM path to the anchors for PD/TiKV server chains. It is admitted with the rest of `identity.files` only in a `bed-file-identity` build, and is required whenever `metadata_cert_chain` is present. The rule that CP-019 never uses the service-plane `trust_bundle` for the meta plane is SEAM-03 §3.1's. SEAM-13 §3.15a is the authoritative list of storage's `identity.files` keys and their file rules; this row does not repeat it | [PROPOSED] (lane nv-stx, owner, 5 November 2026; lane nv-stx7, SEAM-13 owner, option (b)); unknown required ⇒ reject [ARCH] (MKT §9 L493) |
 
 ```rust
 // crates/nv-stx-config/src/effective.rs (sketch)
@@ -1147,6 +1148,28 @@ stateDiagram-v2
 | HAProxy readiness of an lb member = lb `data_ready == Ready` and not draining and admitted (probe semantics SEAM-12) | [ARCH] readiness/drain integration (MVP §3 L161); composition [PROPOSED] |
 | Single-node development status shows its limitations (no successor, no failure tolerance, no production durability) | [ARCH] (MVP §3 L232) |
 | `FencePending` holds registered memory, code mappings and buffers until completion or fencing is observed; production readiness stays closed meanwhile | [ARCH] (ADMIN §9.5 L336; PDE §5 L119) |
+| (0.37) `NotReady { reasons }` means the role's own preconditions are not met yet (starting, not opened, not admitted); `Unavailable { dependency }` means a required external dependency is down or failing. One fact has one shape: metadata being down is `Unavailable { dependency: Metadata }`, never a reason; pools not opened yet is the reason `PoolsNotOpen`, and a pool failing after it opened is `Unavailable { dependency: Pools }` | [PROPOSED] (lane nv-stx's ruling, 5 November 2026) |
+| (0.37) A configured role is never `Unconfigured`: that state is the empty host's (no data function configured). A storage role whose configuration names its pools reports `NotReady { reasons: [PoolsNotOpen] }` until they are open | [PROPOSED] |
+| (0.37) Only `Ready` is ready. A `ReasonCode` or `DependencyRef` a reader does not know is kept as unknown and never reads as ready | [PROPOSED] |
+| (0.37) nv-stx-storage maps its hosted engines' health (nv-stx-object-io `Health`) onto `DataReady`: a stage with no live worker, or an engine whose health source is gone, is `EngineStageNoWorker`; a stage past its respawn cap is `EngineStageCapped`; an open role with no engine is `EngineStageNoWorker`. The bridge is event-driven and publishes only changes | [PROPOSED] |
+| (0.37) **Interim** until the supervisor channel (§3.7, SEAM-17 SCC `service-control.proto`; WP-M0-08 task 5): a role's `DataReady` stays in its own process (an in-process value, a log line on each change, and sd_notify `STATUS=` text for display only, never a readiness signal, L547). WP-M0-08 task 5 lifts this; no other wire form is defined meanwhile | [PROPOSED] (XO ruling, 5 November 2026) |
+| (0.37) The lb listener's readiness (SEAM-12 `ReasonCode`) reads the lb role's `DataReady`; where a data-readiness reason has a listener counterpart it carries the same name (`ClockUntrusted`). The two enums stay separate: different subjects (a role's data readiness, a listener's readiness to HAProxy) and owners | [PROPOSED] |
+
+**Readiness codes (0.37)** [PROPOSED]. Code: `crates/nv-stx-config/src/readiness.rs` (`DataReady`, `ReasonCode`, `DependencyRef`). Both sets are `u16`, append-only, 0 invalid; the names are the snake_case wire names (SEAM-17's projection). The rest of the sketch above (`NodeReadiness`, `RoleReadiness`, ...) arrives with the supervisor channel. The set is shared with SEAM-11's per-role readiness semantics (OD-TOP-25 (a)).
+
+| `ReasonCode` | Name | Meaning | Raised by |
+|---|---|---|---|
+| 1 | `engine_stage_no_worker` | an engine stage has no live worker (a replacement may come), an engine's health source is gone, or an open role hosts no engine | nv-stx-storage |
+| 2 | `engine_stage_capped` | an engine stage has no live worker and reached its respawn cap; only a restart clears it | nv-stx-storage |
+| 3 | `pools_not_open` | the role's configured pools are not open yet | nv-stx-storage |
+| 4 | `admission_not_current` | the role's admission is pending or expired (SEAM-13 INV-ID-47; the detail is in `RoleReadiness.admission`) | any admitted role |
+| 5 | `clock_untrusted` | the node's clock is not trusted (as SEAM-12's listener reason) | any role |
+
+| `DependencyRef` | Name | Meaning |
+|---|---|---|
+| 1 | `metadata` | the metadata store (TiKV/PD through CP-019) |
+| 2 | `pools` | an opened data pool that failed |
+| 3 | `kms` | the selected data-KMS (an unselected one is never a failing dependency) |
 
 ### 3.12 Startup sequences
 

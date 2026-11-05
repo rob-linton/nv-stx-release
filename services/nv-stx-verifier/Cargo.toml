@@ -9,9 +9,9 @@ publish.workspace = true
 [features]
 # SEAM-01 §3.22 (D35) and SEAM-16 §3.19.6 item 6 (SEAM-13 0.25): a `bluefield` build is the default features and links
 # the BF3 attestation provider; a `generic-host` build is `--no-default-features --features generic` and links the TPM
-# provider. So each profile's graph holds only its own provider: shown by `cargo tree` on dist's two feature selections
-# (PR C's evidence manifest); a permanent `xtask dist` audit of it is the attestation-boundary guard's (PR D), since
-# `dist::audit_profile` today checks CP-015 and `nv-stx-nvidia*` only.
+# provider. So each profile's graph holds only its own provider; `xtask dist`'s graph audit refuses a build that does
+# not (`dist::audit_attestation_profile`, SEAM-01 0.51 INV-WS-62). CT-WS-63 checks both real graphs through `cargo tree`
+# (`ct_ws_63_real_verifier_graphs_hold_only_their_profile_provider`).
 # `--no-default-features` alone is the zero-provider verifier: it builds, starts and refuses every hardware format
 # (SEAM-16 §3.19.6 item 5, INV-EXT-83).
 default = ["provider-attest-bf3"]

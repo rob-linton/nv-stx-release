@@ -16,11 +16,47 @@ use std::time::Duration;
 use nv_stx_errors::{NvStxError, err};
 use rustls::crypto::{CryptoProvider, aws_lc_rs};
 
+/// The meta-plane CA bundle that PD/TiKV server chains are verified against: a PEM file path, its own type so that a
+/// service-plane trust bundle (a plain path) cannot be passed where the meta CA is expected. nv-stx-storage builds it
+/// only from its `identity.files.metadata_trust_bundle`, never from the service-plane `trust_bundle` (nv-stx ruling,
+/// 5 November 2026; SEAM-13 INV-ID-25: the planes stay separate). On the bed the two files may hold the same PEM.
+///
+/// A plain path (a service-plane trust bundle, for one) is refused where the meta CA is expected:
+///
+/// ```compile_fail
+/// use nv_stx_cp_019_tikv_metadata::client::MetaTls;
+/// let trust_bundle = std::path::PathBuf::from("/etc/nv-stx/trust.pem");
+/// let _ = MetaTls { ca: trust_bundle, cert: "/m.pem".into(), key: "/m.key".into() };
+/// ```
+///
+/// while the named meta-plane constructor compiles (so the refusal above is the type, not a missing field):
+///
+/// ```
+/// use nv_stx_cp_019_tikv_metadata::client::{MetaCaBundle, MetaTls};
+/// let ca = MetaCaBundle::from_meta_plane_pem("/etc/nv-stx/meta-ca.pem".into());
+/// let _ = MetaTls { ca, cert: "/m.pem".into(), key: "/m.key".into() };
+/// ```
+#[derive(Clone, Debug, Eq, PartialEq)]
+pub struct MetaCaBundle(PathBuf);
+
+impl MetaCaBundle {
+    /// The meta-plane CA bundle at `pem_path` (a PEM file of the `meta` plane's issuing CAs).
+    pub fn from_meta_plane_pem(pem_path: PathBuf) -> Self {
+        Self(pem_path)
+    }
+
+    /// The bundle's path.
+    pub fn path(&self) -> &std::path::Path {
+        &self.0
+    }
+}
+
 /// Paths of the `meta`-plane client credentials: the issuing CA bundle, the client certificate chain and its key.
 /// All three are required; a TiKV/PD connection without mutual TLS cannot be configured.
 #[derive(Clone, Debug, Eq, PartialEq)]
 pub struct MetaTls {
-    pub ca: PathBuf,
+    /// The meta-plane CA bundle (never the service-plane trust bundle).
+    pub ca: MetaCaBundle,
     pub cert: PathBuf,
     pub key: PathBuf,
 }
@@ -29,7 +65,11 @@ pub struct MetaTls {
 pub fn client_config(tls: &MetaTls, timeout: Duration) -> tikv_client::Config {
     // SEAM-03 INV-MD-01 OD-MD-02: the meta plane is mTLS only; every path is set, none is optional
     tikv_client::Config::default()
-        .with_security(tls.ca.clone(), tls.cert.clone(), tls.key.clone())
+        .with_security(
+            tls.ca.path().to_path_buf(),
+            tls.cert.clone(),
+            tls.key.clone(),
+        )
         .with_timeout(timeout)
 }
 
@@ -88,7 +128,7 @@ mod tests {
 
     fn tls() -> MetaTls {
         MetaTls {
-            ca: "/run/nv-stx/keys/storage/meta-ca.pem".into(),
+            ca: MetaCaBundle::from_meta_plane_pem("/run/nv-stx/keys/storage/meta-ca.pem".into()),
             cert: "/run/nv-stx/keys/storage/meta.crt".into(),
             key: "/run/nv-stx/keys/storage/meta.key".into(),
         }
@@ -97,7 +137,7 @@ mod tests {
     #[test]
     fn client_config_sets_every_tls_path_and_the_timeout() {
         let c = client_config(&tls(), Duration::from_millis(1500));
-        assert_eq!(c.ca_path, Some(tls().ca));
+        assert_eq!(c.ca_path, Some(tls().ca.path().to_path_buf()));
         assert_eq!(c.cert_path, Some(tls().cert));
         assert_eq!(c.key_path, Some(tls().key));
         assert_eq!(c.timeout, Duration::from_millis(1500));

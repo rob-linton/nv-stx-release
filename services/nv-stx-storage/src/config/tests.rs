@@ -62,6 +62,7 @@ fn with_identity(mut v: Value, tag: &str, key_mode: u32) -> Value {
         "trust_bundle": "/etc/nvstx-bed/ca.pem",
         "metadata_cert_chain": "/etc/nvstx-bed/meta.pem",
         "metadata_key": mk,
+        "metadata_trust_bundle": "/etc/nvstx-bed/meta-ca.pem",
         "admission_result": ar,
         "admission_signers": sg
     }});
@@ -611,4 +612,92 @@ fn an_oversized_file_is_refused_by_load() {
             rule: "cannot be opened"
         })
     );
+}
+
+/// Q8, the SEAM-19 owner's condition (1), DENY half at the parser: every build without `bed-config-source` (the
+/// default, `generic`, and `bed-file-identity` alone) refuses `[metadata] bed_source` as an unknown key (INV-DEP-41;
+/// `main::run` maps it to exit 78, which `tests/storage_start.rs` checks on the real binary). The PRESERVE pair is the
+/// same values without the key, which this build takes.
+#[cfg(not(feature = "bed-config-source"))]
+#[test]
+fn a_bed_source_is_refused_outside_a_bed_config_source_build() {
+    let mut v = values("no-bed-source");
+    v["metadata"]["bed_source"] = json!("/etc/nvstx-bed/bed-metadata-source.json");
+    assert_eq!(refused(v).rule(), "DEP_CONFIG_UNKNOWN_KEY");
+    // PRESERVE pair: the same values without the key load
+    assert!(parse_t(&file(values("no-bed-source-ok"), ROLE)).is_ok());
+}
+
+/// Q8, condition (1), PRESERVE half at the parser: a `bed-config-source` build takes `[metadata] bed_source` as an
+/// absolute path, and its absence builds no META host (`None`). DENY: a relative path and a `..` component.
+#[cfg(feature = "bed-config-source")]
+#[test]
+fn the_bed_config_source_build_takes_the_bed_source_path() {
+    let mut v = values("bed-source");
+    v["metadata"]["bed_source"] = json!("/etc/nvstx-bed/bed-metadata-source.json");
+    let c = parse_t(&file(v, ROLE)).expect("valid");
+    assert_eq!(
+        c.bed_source,
+        Some(PathBuf::from("/etc/nvstx-bed/bed-metadata-source.json"))
+    );
+    // PRESERVE: absent is no source (no META host, bit 15 not offered)
+    let c = parse_t(&file(values("bed-source-absent"), ROLE)).expect("valid");
+    assert_eq!(c.bed_source, None);
+    for bad in ["bed-metadata-source.json", "/etc/nvstx-bed/../x.json"] {
+        let mut v = values("bed-source-bad");
+        v["metadata"]["bed_source"] = json!(bad);
+        assert!(
+            matches!(
+                refused(v),
+                StorageConfigError::Field {
+                    key: BED_SOURCE_KEY,
+                    ..
+                }
+            ),
+            "{bad}"
+        );
+    }
+}
+
+/// Q8, condition (2): `identity.files.metadata_trust_bundle` is required with `metadata_cert_chain` in a
+/// `bed-file-identity` build. DENY: the chain present and the bundle absent, and a relative bundle path. PRESERVE: both
+/// present. (Its symlink and FIFO refusals are on the file as read at start: `acceptor::tests` and
+/// `tests/storage_acceptor.rs`.)
+#[cfg(feature = "bed-file-identity")]
+#[test]
+fn the_metadata_trust_bundle_is_required_with_the_meta_chain() {
+    // PRESERVE: both present
+    let c = parse_t(&file(values("mtb-ok"), ROLE)).expect("valid");
+    assert_eq!(
+        c.identity.metadata_trust_bundle.path(),
+        std::path::Path::new("/etc/nvstx-bed/meta-ca.pem")
+    );
+    assert!(c.identity.metadata_cert_chain.is_absolute());
+    // DENY: the chain present, the bundle absent
+    let mut v = values("mtb-absent");
+    v["identity"]["files"]
+        .as_object_mut()
+        .expect("table")
+        .remove("metadata_trust_bundle");
+    assert!(v["identity"]["files"]["metadata_cert_chain"].is_string());
+    assert!(matches!(refused(v), StorageConfigError::Effective(_)));
+    // DENY: a relative path
+    let mut v = values("mtb-rel");
+    v["identity"]["files"]["metadata_trust_bundle"] = json!("meta-ca.pem");
+    assert_eq!(
+        refused(v),
+        StorageConfigError::Field {
+            key: "identity.files.metadata_trust_bundle",
+            rule: "must be an absolute path"
+        }
+    );
+}
+
+/// Q8: a production build refuses `metadata_trust_bundle` with the rest of the identity table (an unknown key).
+#[cfg(not(feature = "bed-file-identity"))]
+#[test]
+fn a_production_build_refuses_the_metadata_trust_bundle() {
+    let mut v = values("prod-mtb");
+    v["identity"] = json!({ "files": { "metadata_trust_bundle": "/etc/nvstx-bed/meta-ca.pem" } });
+    assert_eq!(refused(v).rule(), "DEP_CONFIG_UNKNOWN_KEY");
 }

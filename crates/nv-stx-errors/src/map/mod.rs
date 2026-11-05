@@ -5,3 +5,4 @@ pub mod cli;
 #[cfg(feature = "serde")]
 pub mod problem;
 pub mod rpc;
+pub mod s3;

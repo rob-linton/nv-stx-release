@@ -1,7 +1,7 @@
 # x-nv-stx-seam: SEAM-01
 # x-nv-stx-seam-version: 0.57
 #
-# Layering DAG of the nv-stx workspace (SEAM-01 §3.3, §3.5, §3.6; INV-WS-07, -08, -09, -17, -18, -19, -40).
+# Layering DAG of the nv-stx workspace (SEAM-01 §3.3, §3.5, §3.6; INV-WS-07, -08, -09, -17, -18, -19, -40, -60, -62).
 # Unversioned append-only registry (SEAM-01 §3.18 case (c)). Enforced by `cargo xtask check-layers`.
 # Any change here is a SEAM-01 document change in the same commit (SEAM-01 §5, §13).
 
@@ -43,7 +43,8 @@ L1 = [["nv-stx-mgmt-api", "nv-stx-telemetry"],
       ["nv-stx-console-proto", "nv-stx-mgmt-api"], ["nv-stx-console-proto", "nv-stx-telemetry"],
       ["nv-stx-billing", "nv-stx-telemetry"],     # ProducerId/ProducerKind re-export (SEAM-25 §3.9)
       ["nv-stx-mgmt-api", "nv-stx-config"],       # NodeMode, readiness projections (SEAM-17 §3.18.3)
-      ["nv-stx-config", "nv-stx-dcbor"]]          # 0x8041 CoreUpgrade payload codec (SEAM-19 §3.18.1; SEAM-01 0.37)
+      ["nv-stx-config", "nv-stx-dcbor"],          # 0x8041 CoreUpgrade payload codec (SEAM-19 §3.18.1; SEAM-01 0.37)
+      ["nv-stx-mgmt-api", "nv-stx-dcbor"]]        # 0x0040/0x0042 payload codecs (SEAM-17 §3.10.5; SEAM-01 0.63, P7)
 L2 = [["nv-stx-locks", "nv-stx-metadata"], ["nv-stx-kms-client", "nv-stx-identity"],
       ["nv-stx-s3", "nv-stx-locks"], ["nv-stx-kms-client", "nv-stx-locks"],   # TrustedTime, MonotonicClock
       ["nv-stx-identity", "nv-stx-net"],
@@ -75,6 +76,28 @@ L8  = [["nv-stx-plugin", "nv-stx-build"]]   # `pack` builds through the one pipe
 
 [kms-providers]           # L5 packages that may depend on L4 nv-stx-kms-core, and only through the listed modules
 "nv-stx-cp-022-kms-adapters" = { modules = ["custody"], reason = "implements CustodyProvider/ProviderOperation (SEAM-22 §3.17); linked only into nv-stx-kms (INV-WS-19)" }
+
+[attestation-providers]   # (0.51) L5 packages that implement a hardware device-attestation format (SEAM-16 §3.19.6).
+                          # Only the [attestation-boundary] linker depends on them, by an optional normal edge
+                          # (INV-WS-62 rule (a)). Every L5 package named nv-stx-attest-* must be listed here.
+"nv-stx-attest-tpm" = "format 4 verifier half, TPM 2.0 and NitroTPM quotes (SEAM-16 §3.19.6; SEAM-13 §3.8, §3.27.1)"
+"nv-stx-attest-bf3" = "format 1 verifier half, BlueField-3 SPDM evidence (SEAM-16 §3.19.6; SEAM-13 §3.8)"
+
+[attestation-boundary]    # (0.51) INV-WS-62 (SEAM-16 INV-EXT-82, CT-EXT-92): hardware attestation vocabulary stays out of
+                          # the core, for any purpose. check-layers bakes a floor of words, prefixes and scope layers and
+                          # a ceiling of allowed literals (`tools/xtask/src/layers.rs`): this table may only tighten
+linker          = "nv-stx-verifier"   # the one package that links an attestation provider (SEAM-16 §3.19.6 item 5)
+scope-layers    = ["L0", "L1", "L2", "L2n", "L3", "L4", "L5p", "L7"]   # plus the [core-only] packages
+banned-words    = ["tpm", "tss", "pcr", "pcrs", "spdm", "redfish", "nitro", "nitrotpm", "esys", "tcti", "fapi"]
+banned-prefixes = ["tpm"]   # the TSS type prefixes TPMA/TPMI/TPML/TPMS/TPMT/TPMU and TPM2B's letter run
+# Product-code string literals that carry a banned token, each allowed only by exact (byte) equality and only in its
+# listed packages; an entry that matches no product site of its packages is stale, and stale is an error
+allowed-literals = [
+  { literal = "tpm-vendor", packages = ["nv-stx-identity"], reason = "TrustRoot::as_str, decision key 23 trust_root (SEAM-13 §3.27.1 item 8)" },
+  { literal = "nv-stx-attest-tpm", packages = ["nv-stx-identity"], reason = "the owner column of SEAM-13's static format table, format 4 (FormatOwner::Provider)" },
+  { literal = "kms-custody-tpm-bootstrap", packages = ["nv-stx-kms-core", "nv-stx-kms-proto"], reason = "the custody profile id of CustodyProfile::HardwareSealedBootstrap (SEAM-22 §3.25; SEAM-02 ProfileRef): KMS custody, not attestation" },
+  { literal = "provider-attest-tpm", packages = ["nv-stx-verifier"], reason = "the verifier's cfg(feature) link of the TPM provider (SEAM-16 §3.19.6 item 5)" },
+]
 
 [mint]                    # SEAM-01 §3.5, INV-WS-40: the only dependency edges that may enable a mint feature
 "nv-stx-types/mint-context" = ["nv-stx-kernel"]
@@ -111,8 +134,10 @@ L8  = [["nv-stx-plugin", "nv-stx-build"]]   # `pack` builds through the one pipe
 # EnrollmentClaimId 0x001B (SEAM-17 §3.10.3) and RealmId 0x00D0 (the node realm). None is kernel-issued, so
 # nv-stx-kernel::ids::mint cannot draw them for it ([mint.kernel-kinds] gives the agent 0x0016 only, SEAM-01 0.53). Its
 # other §3.2 kinds (among them OperationId 0x0017, ConsoleBindingId 0x001A and DebugGrantId 0x001E) are deferred until
-# a slice needs them, not denied on principle.
-"nv-stx-agent"    = ["0x000F", "0x0010", "0x0018", "0x001B", "0x00D0"]
+# a slice needs them, not denied on principle. SEAM-01 0.63 (SEAM-02 0.31; SEAM-18 0.10 §3.7 "Interim J1 admission",
+# OD-TEL-23 (a)) adds AuditEventId 0x00A3: the agent's J1 writer mints the event ID of each 0x0100 record it writes
+# until the kernel AuditAdmission replaces it, with no change to the bytes.
+"nv-stx-agent"    = ["0x000F", "0x0010", "0x0018", "0x001B", "0x00A3", "0x00D0"]
 
 [mint.kernel-kinds]       # SEAM-01 0.53 §3.5, INV-WS-40; SEAM-02 §3.2 "Issued by": the kernel-issued kinds each
                           # kernel-linked package draws, only as nv-stx-kernel::ids::mint::<its marker, kind>. A "*"
