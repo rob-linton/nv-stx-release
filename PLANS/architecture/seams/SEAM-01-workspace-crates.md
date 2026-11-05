@@ -859,16 +859,23 @@ into every crate of a kernel graph and a macro defined anywhere can be invoked f
       and writing one is an edit in the sealed type's owner crate, the same precondition as N3. The feature seal
       keeps it out of every artifact.
     - A function-like proc macro that re-parses its input is outside any text scan. It can join a `:` written in a
-      macro body to a `:` the invocation supplies, giving `::`. An attribute macro cannot do this, because rustc
-      parses the item before the attribute sees it. The feature seal covers this case.
+      macro body to a `:` the invocation supplies, giving `::`. An attribute macro can do the same through its own
+      arguments: rustc parses the annotated item first, never the attribute's arguments. `tracing::instrument`'s
+      `fields(x = <expr>)` is one such argument (/check-your-work HIGH-1 on 43188b85). The feature seal covers both.
   - **The limit, stated (XO ruling, 5 November 2026; the two-strike rule on #644).** The owner-receiver rule is a text
-    scan, and a text scan cannot see a path that macro expansion builds. Five gate rounds each found a new way to make
-    text look like the owner's receiver:
+    scan, and a text scan cannot see a path that macro expansion builds. Gate round after gate round found a new way to
+    make text look like the owner's receiver:
     - `Self` and generic parameters (plan §8.3-§8.7);
     - repetitions and metavariables (§8.9);
     - a function-like proc macro that joins a written `:` to a supplied one. `futures::join!(async { $s
       $c:LbAdapterFixture::for_test(4) })`, invoked as `k4!(P :=)`, compiles as `P::LbAdapterFixture::for_test`, and
-      the scan accepts it (plan check MED-1 on 9bce625a).
+      the owner-receiver rule accepts it (plan check MED-1 on 9bce625a). `check-layers` still refuses that exact
+      shape, because the sealed name passes through `join!`'s arguments, which the macro-argument rule reads
+      (/check-your-work advisory on 43188b85);
+    - an attribute macro's arguments, which no rule reads. In CP-019, `#[tracing::instrument(fields(x = P
+      $c:LbAdapterFixture::for_test(4)))]` in a `macro_rules!` body invoked with `:=` compiles, and `check-layers`
+      reports nothing (/check-your-work HIGH-1 on 43188b85). CP-019 reaches `tracing-attributes` through tikv-client
+      and tonic.
 
     Further gaps the scan does not close:
     - **An own name in a macro invocation's arguments** (`k!(P, LbAdapterFixture::for_test(x))` with the body `$p ::
@@ -877,12 +884,12 @@ into every crate of a kernel graph and a macro defined anywhere can be invoked f
     - **Test regions found by attribute position.** The scans' test regions come from `cfg_test_spans`, which accepts
       `#[cfg(test)]` in any position. So a `#[cfg(test)]` on a struct field, an enum variant or a match arm makes the
       next `{` read as test code, and a product function that opens there escapes every name rule. This is older than
-      0.62 (/check-security MED-1 on 9bce625a) and is fixed in a separate PR.
+      0.62 (/check-security MED-1 on 9bce625a) and is fixed in a separate PR (SEAM-01 0.73).
     - **N3 and N5**, above.
 
     **The guarantee is the `test-doubles` feature seal:** `[mint.dev-only]` dev-dependency edges, with `xtask dist`
-    refusing the feature in every artifact (INV-WS-15). The owners' dependency sets also matter: no owner crate
-    depends on a re-parsing proc macro today. `check-layers`' name and receiver rules are defence in depth. A
+    refusing the feature in every artifact (INV-WS-15). The owners' dependency sets are not part of it: CP-019 already
+    reaches a re-parsing attribute macro. `check-layers`' name and receiver rules are defence in depth. A
     compiler-enforced boundary for owner test constructors in product code is being researched (XO, after #644).
     Until it lands, no further token rule is added to this scan.
     - Older than 0.62: a `#[path]` spelled with `./` (`#[path = "./x.rs"]`) beside a `#[cfg(test)]` `#[path]` to the
