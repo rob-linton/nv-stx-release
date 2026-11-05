@@ -357,6 +357,8 @@ fn plan_resolves_the_profile_and_records_the_absent_elements() {
         ),
         // check-security LOW-1 (round 10): max_gap_s bounds the end record's stat_t, so it has a ceiling of 60 s
         ("max_gap_s = 5 ", "max_gap_s = 61 "),
+        // check-security SEC-R11-2 (round 11): big_object_within loosens the big-object limit; a ceiling of 1.0
+        ("big_object_within = 0.05", "big_object_within = 1.01"),
         ("big_object_within = 0.05", "big_object_within = 0_0.05"),
         ("min_phase_samples = 1", "min_phase_samples = 0"),
         (
@@ -369,6 +371,8 @@ fn plan_resolves_the_profile_and_records_the_absent_elements() {
     }
     // PRESERVE (paired with the 61 s ceiling case): 60 s is accepted
     let (rc, _, err) = plan_forked("max_gap_s = 5 ", "max_gap_s = 60 ");
+    assert_eq!(rc, 0, "{err}");
+    let (rc, _, err) = plan_forked("big_object_within = 0.05", "big_object_within = 1.0");
     assert_eq!(rc, 0, "{err}");
 }
 
@@ -716,6 +720,25 @@ fn a_gap_a_heartbeat_or_a_baseline_restart_is_never_a_pass() {
     s[END]["host"]["oom_kill"] = json!(1);
     let (_, doc, _) = score(&run, &s);
     assert_eq!(status(&doc, "baseline_restart:sshd"), "not met");
+    // check-gaps G11-2 (round 11): NRestarts is a u32 in systemd. A start value past u64 (it beat `end > start`) and
+    // one that went down within the same invocation are NoData, never met. PRESERVE (paired): unchanged, met
+    for (a, b, want) in [
+        ("18446744073709551616", "0", "NoData"),
+        ("18446744073709551616", "18446744073709551616", "NoData"),
+        ("5", "0", "NoData"),
+        ("5", "5", "met"),
+    ] {
+        let mut s = samples();
+        s[0]["systemd"]["agent"]["NRestarts"] = json!(a);
+        s[END]["systemd"]["agent"]["NRestarts"] = json!(b);
+        let (_, doc, _) = score(&run, &s);
+        assert_eq!(
+            status(&doc, "restart:agent"),
+            want,
+            "NRestarts {a} -> {b}: {}",
+            doc["conditions"]["restart:agent"]
+        );
+    }
     // M1: a mistyped unit (systemctl show prints LoadState=not-found and NRestarts=0) is NoData, never met
     let mut s = samples();
     for i in [0, END] {
@@ -892,8 +915,44 @@ fn a_gap_a_heartbeat_or_a_baseline_restart_is_never_a_pass() {
     assert_eq!(o.rc, 3, "a 2**64 mem_available: {}", o.err);
     let mut s = samples();
     s[5]["host"]["mem_available"] = json!(u64::MAX);
+    let (rc, doc, err) = score(&r, &s);
+    assert_eq!(rc, 0, "{err}");
+    // check-gaps G11-4 (round 11): the PRESERVE checks the reading was scored, not only the exit
+    assert_eq!(
+        status(&doc, "mem_available"),
+        "met",
+        "{}",
+        doc["conditions"]
+    );
+    // check-your-work CYW-R11-1 / check-security SEC-R11-1 / check-gaps G11-1 (round 11): a negative integer is outside
+    // u64 too: a memory_current of -1 scored memory_max met. Exit 3. PRESERVE (paired): 0 is a reading
+    let mut s = samples();
+    s[5]["units"]["agent"]["memory_current"] = json!(-1);
+    let (rc, _, err) = score(&r, &s);
+    assert_eq!(rc, 3, "a memory_current of -1: {err}");
+    let mut s = samples();
+    s[5]["units"]["agent"]["memory_current"] = json!(0);
     let (rc, _, err) = score(&r, &s);
     assert_eq!(rc, 0, "{err}");
+    // check-your-work CYW-R11-2 / check-security SEC-R11-3 / check-gaps G11-3 (round 11): nesting is walked to the
+    // bottom (2**64 500 deep exits 3, 0 there is scored), and nesting past the JSON parser's depth (100 000) is NO DATA
+    // (exit 3), never a RecursionError traceback (exit 1)
+    for (bottom, depth, want) in [
+        ("18446744073709551616", 500, 3),
+        ("0", 500, 0),
+        ("0", 100_000, 3),
+    ] {
+        let mut s = samples();
+        s[5]["units"]["agent"]["extra"] = json!("DEEP");
+        let o = score_text(&r, &s, |b: String| {
+            assert!(b.contains("\"DEEP\""));
+            b.replace(
+                "\"DEEP\"",
+                &format!("{}{bottom}{}", "[".repeat(depth), "]".repeat(depth)),
+            )
+        });
+        assert_eq!(o.rc, want, "{bottom} nested {depth} deep: {}", o.err);
+    }
     // check-gaps G-4 (round 8): a negative disk floor is refused like the other floors
     let mut r = run_def(&d.join("hb"));
     r["disks"][0]["floor_bytes"] = json!(-1);
@@ -1562,11 +1621,13 @@ fn a_thermal_or_frequency_throttle_excludes_the_run() {
     let doc = nodata(&s, "a cooling device active in the start record");
     assert_eq!(doc["throttled"], true);
     // check-security LOW-2 (round 8): a negative value or a zero maximum is malformed, never a reading: a cooling
-    // cur of -1, and a busy CPU at 1 000 000 kHz of a max_khz of -1 or 0 (no "below its maximum"), each stale
+    // cur of -1, and a busy CPU at 1 000 000 kHz of a max_khz of -1 or 0 (no "below its maximum"). Since round 11
+    // (check-your-work CYW-R11-1, check-gaps G11-1) a negative integer anywhere in a record is outside u64: the
+    // samples are not scored (exit 3), stricter than the round-8 stale; a zero max_khz is in range and stays stale
     let mut s = samples();
     s[5]["host"]["cooling"]["cooling_device0"]["cur"] = json!(-1);
-    let doc = nodata(&s, "a cooling cur of -1");
-    assert_eq!(doc["conditions"]["throttle"]["reason"], "source-stale");
+    let (rc, _, err) = score(&run, &s);
+    assert_eq!(rc, 3, "a cooling cur of -1: {err}");
     for max in [-1, 0] {
         let mut s = samples();
         for line in &mut s[1..] {
@@ -1574,8 +1635,13 @@ fn a_thermal_or_frequency_throttle_excludes_the_run() {
             line["host"]["cpus"]["cpu3"] =
                 json!({"cur_khz": 1_000_000, "max_khz": max, "busy": 90 * t, "idle": 10 * t});
         }
-        let doc = nodata(&s, &format!("a busy CPU with max_khz {max}"));
-        assert_eq!(doc["conditions"]["throttle"]["reason"], "source-stale");
+        if max < 0 {
+            let (rc, _, err) = score(&run, &s);
+            assert_eq!(rc, 3, "a busy CPU with max_khz {max}: {err}");
+        } else {
+            let doc = nodata(&s, &format!("a busy CPU with max_khz {max}"));
+            assert_eq!(doc["conditions"]["throttle"]["reason"], "source-stale");
+        }
     }
     // check-security INFO-4 (round 8): busy + idle cannot advance faster than the tick: a mid-run cpu3 busy 90 a
     // second below its maximum, its idle jumping by 10 000 a second (diluting it to under 1 % busy), is stale
