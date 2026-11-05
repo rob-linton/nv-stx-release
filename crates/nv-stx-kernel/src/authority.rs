@@ -368,12 +368,12 @@ pub struct PolicyViewParts {
 /// ```compile_fail
 /// // SEAM-14 INV-AUZ-18: private fields; no struct literal outside the kernel
 /// let _ = nv_stx_kernel::authority::CheckedPolicyFacts {
-///     scope: todo!(),
-///     endpoint: todo!(),
-///     profile: todo!(),
-///     policy_generation: todo!(),
-///     storage_format: todo!(),
-///     namespace_epoch: todo!(),
+///     scope: unreachable!(),
+///     endpoint: unreachable!(),
+///     profile: unreachable!(),
+///     policy_generation: unreachable!(),
+///     storage_format: unreachable!(),
+///     namespace_epoch: unreachable!(),
 /// };
 /// ```
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -447,17 +447,17 @@ impl CheckedPolicyFacts {
 /// ```compile_fail
 /// // SEAM-14 INV-AUZ-18: private fields; no struct literal outside the kernel
 /// let _ = nv_stx_kernel::authority::S3AuthorityInput {
-///     scope: todo!(),
-///     endpoint: todo!(),
-///     principal: todo!(),
-///     kind: todo!(),
-///     home: todo!(),
-///     credential: todo!(),
-///     authority: todo!(),
-///     profile: todo!(),
-///     policy_generation: todo!(),
-///     storage_format: todo!(),
-///     namespace_epoch: todo!(),
+///     scope: unreachable!(),
+///     endpoint: unreachable!(),
+///     principal: unreachable!(),
+///     kind: unreachable!(),
+///     home: unreachable!(),
+///     credential: unreachable!(),
+///     authority: unreachable!(),
+///     profile: unreachable!(),
+///     policy_generation: unreachable!(),
+///     storage_format: unreachable!(),
+///     namespace_epoch: unreachable!(),
 /// };
 /// ```
 ///

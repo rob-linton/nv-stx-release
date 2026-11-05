@@ -17,12 +17,12 @@
 //! ```compile_fail
 //! // SEAM-14 INV-AUZ-21: no struct literal outside the kernel
 //! let _ = nv_stx_kernel::authority::AcceptedDecision {
-//!     guards: todo!(),
-//!     guard_bytes: todo!(),
-//!     guard_digest: todo!(),
-//!     principal: todo!(),
-//!     scope: todo!(),
-//!     target_digest: todo!(),
+//!     guards: unreachable!(),
+//!     guard_bytes: unreachable!(),
+//!     guard_digest: unreachable!(),
+//!     principal: unreachable!(),
+//!     scope: unreachable!(),
+//!     target_digest: unreachable!(),
 //! };
 //! ```
 //!
