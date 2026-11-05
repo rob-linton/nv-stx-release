@@ -2011,6 +2011,8 @@ dependencies = [
  "nv-stx-telemetry",
  "nv-stx-topology",
  "nv-stx-types",
+ "serde",
+ "serde_json",
  "tracing",
 ]
 
@@ -2765,6 +2767,7 @@ name = "nv-stx-testkit"
 version = "0.1.0"
 dependencies = [
  "nv-stx-build",
+ "nv-stx-config",
  "nv-stx-errors",
  "regex",
  "rustix",

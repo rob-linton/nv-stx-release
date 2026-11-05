@@ -1,9 +1,11 @@
-//! A role's data readiness (SEAM-19 §3.11; INV-DEP-31: management and data readiness are separate signals, kept per
-//! role).
+//! Readiness record types (SEAM-19 §3.11; OD-DEP-29, adopting SEAM-11 OD-TOP-25 (a): the readiness record types live
+//! in L1 `nv-stx-config`). INV-DEP-31: management and data readiness are separate signals, kept per role.
 //!
-//! Only `DataReady` and its two code sets live here so far: `NodeReadiness`, `RoleReadiness` and the rest of the §3.11
-//! sketch arrive with the agent's supervisor channel (WP-M0-08 task 5), which is also what carries a role's
-//! `DataReady` to the agent. Until then no wire form exists, and a role holds its `DataReady` in process.
+//! A role's data readiness: of the §3.11 data-readiness types, only `DataReady` and its two code sets live here so far
+//! (the footprint states below are separate). `NodeReadiness`, `RoleReadiness`
+//! and the rest of the §3.11 sketch arrive with the agent's supervisor channel (WP-M0-08 task 5), which is also what
+//! carries a role's `DataReady` to the agent. Until then no wire form exists, and a role holds its `DataReady` in
+//! process.
 //!
 //! - `NotReady { reasons }`: the role's own preconditions are not met yet (starting, not opened, not admitted).
 //! - `Unavailable { dependency }`: a required external dependency is down or failing.
@@ -12,8 +14,14 @@
 //! Both code sets are append-only `u16`s with 0 invalid; a code this build does not know is kept as `Unknown` and never
 //! reads as ready. Their snake_case names are the wire names SEAM-17's projection will use. Where a reason has a
 //! counterpart in SEAM-12's listener `ReasonCode` it carries the same name; the two enums stay separate.
+//!
+//! The footprint states (`FootprintState`, `RunningState`; WP-D0-04 task 9) live here too. `nv-stx-mgmt-api` has no
+//! edge to this crate yet; it re-exports these types later, when SEAM-17's `Footprint` view is built, as that change's
+//! own edge. Until then the agent uses `nv_stx_config::readiness` directly.
 
 use core::num::NonZeroU16;
+
+use serde::{Deserialize, Serialize};
 
 /// Why a role's own preconditions are not met (SEAM-19 §3.11 table; append-only, 0 invalid).
 #[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord, Hash)]
@@ -148,9 +156,56 @@ impl DataReady {
     }
 }
 
+/// The five footprint states of MVP §18 L1358, as SEAM-17 §3.11.1 `Footprint.state` names them, in snake_case JSON.
+///
+/// `Absent` and `Dormant` describe a node where no nv-stx process runs, so only an observer outside the agent (an
+/// installer, the console, a run record) can report them; the agent's own report carries a [`RunningState`].
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum FootprintState {
+    /// `absent`: the core package is not installed.
+    Absent,
+    /// `dormant`: installed and not enabled; no process, listener, timer or traffic (SEAM-19 INV-DEP-01).
+    Dormant,
+    /// `enabled_empty`: enabled with zero installations; the agent is the only resident process (INV-DEP-02).
+    EnabledEmpty,
+    /// `active_management`: enabled and serving management requests.
+    ActiveManagement,
+    /// `enrolled_maintenance`: enrolled, with its maintenance traffic.
+    EnrolledMaintenance,
+}
+
+/// The footprint states a running agent can be in. The agent's own report only carries a running state, so it cannot
+/// emit `absent` or `dormant`.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum RunningState {
+    /// See [`FootprintState::EnabledEmpty`].
+    EnabledEmpty,
+    /// See [`FootprintState::ActiveManagement`].
+    ActiveManagement,
+    /// See [`FootprintState::EnrolledMaintenance`].
+    EnrolledMaintenance,
+}
+
+impl From<RunningState> for FootprintState {
+    fn from(s: RunningState) -> Self {
+        match s {
+            RunningState::EnabledEmpty => FootprintState::EnabledEmpty,
+            RunningState::ActiveManagement => FootprintState::ActiveManagement,
+            RunningState::EnrolledMaintenance => FootprintState::EnrolledMaintenance,
+        }
+    }
+}
+
 #[cfg(test)]
 mod tests {
-    #![allow(clippy::unwrap_used)]
+    #![allow(
+        clippy::unwrap_used,
+        clippy::expect_used,
+        clippy::panic,
+        clippy::indexing_slicing
+    )] // test module; SEAM-01 §3.11
     use super::*;
 
     const REASONS: [(u16, &str); 5] = [
@@ -196,5 +251,70 @@ mod tests {
         }
         assert!(DataReady::Ready.is_ready());
         assert_eq!(DataReady::Ready.name(), "ready");
+    }
+
+    const ALL: [(FootprintState, &str); 5] = [
+        (FootprintState::Absent, "\"absent\""),
+        (FootprintState::Dormant, "\"dormant\""),
+        (FootprintState::EnabledEmpty, "\"enabled_empty\""),
+        (FootprintState::ActiveManagement, "\"active_management\""),
+        (
+            FootprintState::EnrolledMaintenance,
+            "\"enrolled_maintenance\"",
+        ),
+    ];
+
+    #[test]
+    fn footprint_state_round_trips_all_five_snake_case_strings() {
+        for (state, json) in ALL {
+            assert_eq!(serde_json::to_string(&state).unwrap(), json);
+            assert_eq!(serde_json::from_str::<FootprintState>(json).unwrap(), state);
+        }
+    }
+
+    #[test]
+    fn unknown_or_misspelt_state_is_refused() {
+        for bad in [
+            "\"running\"",
+            "\"EnabledEmpty\"",
+            "\"enabled-empty\"",
+            "\"\"",
+            "0",
+            "null",
+        ] {
+            assert!(
+                serde_json::from_str::<FootprintState>(bad).is_err(),
+                "{bad} accepted"
+            );
+        }
+        // A running state cannot hold the two states only an outside observer reports.
+        for bad in ["\"absent\"", "\"dormant\""] {
+            assert!(
+                serde_json::from_str::<RunningState>(bad).is_err(),
+                "{bad} accepted as a running state"
+            );
+        }
+    }
+
+    #[test]
+    fn running_state_maps_to_the_matching_footprint_state() {
+        for r in [
+            RunningState::EnabledEmpty,
+            RunningState::ActiveManagement,
+            RunningState::EnrolledMaintenance,
+        ] {
+            // Exhaustive: a new running state breaks this test until it names its footprint state.
+            let expected = match r {
+                RunningState::EnabledEmpty => FootprintState::EnabledEmpty,
+                RunningState::ActiveManagement => FootprintState::ActiveManagement,
+                RunningState::EnrolledMaintenance => FootprintState::EnrolledMaintenance,
+            };
+            assert_eq!(FootprintState::from(r), expected);
+            // The two enums share their JSON spelling.
+            assert_eq!(
+                serde_json::to_string(&r).unwrap(),
+                serde_json::to_string(&FootprintState::from(r)).unwrap()
+            );
+        }
     }
 }
