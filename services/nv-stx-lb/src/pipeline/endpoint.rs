@@ -245,9 +245,10 @@ fn entry(t: &[(&str, Value<'_>)]) -> Result<Endpoint, LbConfigError> {
         b.map_err(|_| field(KEY, "an id is not its SEAM-02 kind's canonical text"))
     };
     let alias = text("alias")?;
+    // SEAM-07 INV-S3-01: an empty alias, or an empty label (`a..b`), would let `lookup`'s one-label-under match take
+    // SNIs no alias names; every label is 1..=63 bytes
     if alias.len() > 253
-        || alias.starts_with('.')
-        || alias.ends_with('.')
+        || alias.split('.').any(|l| l.is_empty() || l.len() > 63)
         || !alias
             .bytes()
             .all(|b| b.is_ascii_lowercase() || b.is_ascii_digit() || b == b'-' || b == b'.')

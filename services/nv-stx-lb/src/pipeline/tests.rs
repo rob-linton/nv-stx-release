@@ -1004,9 +1004,27 @@ fn the_endpoint_file_is_strict() {
                 good.split_once("[[endpoint]]").unwrap().1
             ),
         ),
+        // SECURITY re-run LOW-1: an empty alias would take every one-label SNI, an empty label is no DNS name
+        ("an empty alias", endpoint_file("", A)),
+        ("an empty label", endpoint_file("lb..bed.invalid", A)),
+        ("a leading dot", endpoint_file(".lb.bed.invalid", A)),
+        ("a trailing dot", endpoint_file("lb.bed.invalid.", A)),
+        (
+            "a 64-byte label",
+            endpoint_file(&format!("{}.bed.invalid", "a".repeat(64)), A),
+        ),
     ] {
         assert!(EndpointDirectory::parse(&bad).is_err(), "DENY: {what}");
     }
+    // PRESERVE: a 63-byte label is a DNS label
+    assert!(
+        EndpointDirectory::parse(&endpoint_file(
+            &format!("{}.bed.invalid", "a".repeat(63)),
+            A
+        ))
+        .is_ok(),
+        "PRESERVE: a 63-byte label"
+    );
     // DENY: a non-dev trust domain refuses the file before it is read (OD-MD-29)
     let p = std::env::temp_dir().join(format!("nvlb-ep-{}.toml", std::process::id()));
     std::fs::write(&p, &good).unwrap();
