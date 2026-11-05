@@ -4032,15 +4032,18 @@ fn dev_only_name_sites(
     // SEAM-01 INV-WS-40: (0.62 §8.6, /check-security LOW-1 and LOW-3 on 13c29ed9) a segment before an own type is a
     // module: never a type-like name, nor a name the file declares as a generic parameter (`P::Own`, `_P::Own`,
     // `p::Own` with `#[allow(non_camel_case_types)]` reach an associated type); the parameter set is read
-    // over the whole file and over-approximates (a refusal, never a pass; an unreadable pattern refuses every segment)
-    let generic_params: Option<BTreeSet<&str>> =
-        Regex::new(&format!(r"[<,]\s*(?:const\s+)?({IDENT})\s*[:,>=]"))
-            .ok()
-            .map(|re| {
-                re.captures_iter(code)
-                    .filter_map(|c| c.get(1).map(|m| m.as_str()))
-                    .collect()
-            });
+    // over the whole file, past attributes on a parameter (`<#[cfg(all())] p: …>`, /check-your-work HIGH-B on
+    // da4ef141), never a path head (`<test_doubles::X>`: `::` is no bound, /check-your-plan LOW-C); an unreadable
+    // pattern refuses every segment. A parameter declared in the file that `include!`s this one is not read (a limit)
+    let generic_params: Option<BTreeSet<&str>> = Regex::new(&format!(
+        r"[<,]\s*(?:#\s*\[[^\]]*\]\s*)*(?:const\s+)?({IDENT})\s*(?::[^:]|[,>=])"
+    ))
+    .ok()
+    .map(|re| {
+        re.captures_iter(code)
+            .filter_map(|c| c.get(1).map(|m| m.as_str()))
+            .collect()
+    });
     let module_seg = |seg: &str| {
         !seg.starts_with(|c: char| c.is_ascii_uppercase())
             && generic_params.as_ref().is_some_and(|g| !g.contains(seg))
@@ -4073,12 +4076,19 @@ fn dev_only_name_sites(
         // (the re-verify of 13291be7: a flat header regex read `where fn() -> Own {` as the implementing type) an
         // `impl … for` is read by the bracket-aware [`impl_items`]: the last segment of its implementing type's path is
         // an own type, every segment before it a module, the header unambiguous, not qualified, not pasted, and (§8.6,
-        // the re-verify's MED-1) the own type is the last word before the body, so `for Own<T>` (an alias may drop
-        // its argument) and a `where` clause are not read as own; an inherent `impl Own {` by a regex whose generics
+        // the re-verify's MED-1) the header ends in that path, so `for Own<T>` (an alias may drop its argument) and a
+        // `where` clause are not read as own; an inherent `impl Own {` by a regex whose generics
         // hold no `<`, `>` or brace, with no path, starting where an item can (§8.6, /check-your-work HIGH-1 and
         // /check-security LOW-2 on 13c29ed9: `impl_m::Own {`, `-> impl Own {` are no impl of `Own`)
         let own_impls: Vec<(usize, usize)> = if owns {
             let own_ty = |s: &str| s != "Self" && own.contains(&s);
+            // (§8.6, /check-your-work HIGH-A and /check-your-plan MED-A on da4ef141: a `where` clause ending in a
+            // trait named like the own type supplied the last word) the header ends in exactly `for path::Own`: in a
+            // `where` clause `for` only opens a binder (`for<'a>`), so a where clause or generic arguments fail closed
+            let own_tail = Regex::new(&format!(
+                r"\bfor\s+(?:::\s*)?(?:(?:{IDENT})\s*::\s*)*(?:{own_names})\s*$"
+            ))
+            .ok();
             let mut spans: Vec<(usize, usize)> = impl_items(code)
                 .iter()
                 .filter(|i| {
@@ -4089,7 +4099,9 @@ fn dev_only_name_sites(
                                 own_ty(last) && before.iter().all(|s| module_seg(s))
                             })
                         })
-                        && ident_before(code, i.body.0).is_some_and(|(id, _)| own_ty(id))
+                        && own_tail.as_ref().is_some_and(|re| {
+                            code.get(i.start..i.body.0).is_some_and(|h| re.is_match(h))
+                        })
                 })
                 .map(|i| i.body)
                 .collect();
@@ -9144,6 +9156,13 @@ mod tests {
             "pub type Id<T> = T;\nimpl Mk for Id<nv_stx_metadata::MetadataScope> { fn mk(x: u8) -> impl LbAdapterFixture { Self::for_test(x) } }\n",
             // fail closed (§8.6): an own impl with a `where` clause is not read as own
             "impl<T> Tr<T> for LbAdapterFixture where T: Copy { fn g() -> Self { Self::for_test(p) } }\n",
+            // §8.6, /check-your-work HIGH-A on da4ef141: a where clause ending in a trait named like the own type
+            "pub mod m { pub type LbAdapterFixture<T> = T; }\npub mod t { pub trait LbAdapterFixture {} }\nimpl Mk for m::LbAdapterFixture<nv_stx_metadata::MetadataScope> where u8: t::LbAdapterFixture { fn mk(p: u8) -> Self { Self::for_test(p) } }\n",
+            // §8.6, /check-your-work HIGH-B on da4ef141: an attribute on a generic parameter
+            "#[allow(non_camel_case_types)]\npub fn f<#[cfg(all())] p: Pick<LbAdapterFixture = nv_stx_metadata::MetadataScope>>(x: u8) { let _ = p::LbAdapterFixture::for_test(x); }\n",
+            "#[allow(non_camel_case_types)]\npub fn f<#[cfg(all())] p>(x: u8) where p: Pick<LbAdapterFixture = nv_stx_metadata::MetadataScope> { let _ = p::LbAdapterFixture::for_test(x); }\n",
+            // /check-security N1 on da4ef141: the impl form, the parameter kept out of the trait's arguments
+            "#[allow(non_camel_case_types)]\nimpl<#[cfg(all())] p: Pick<LbAdapterFixture = nv_stx_metadata::MetadataScope>> Mk<(p,)> for p::LbAdapterFixture { fn mk(x: u8) -> Self { Self::for_test(x) } }\n",
         ] {
             assert!(
                 cp019(src)
@@ -9179,6 +9198,10 @@ mod tests {
             "#[cfg(feature = \"x\")]\nimpl LbAdapterFixture { fn g() -> Self { Self::for_test(p) } }\n",
             "mod a { impl<T> LbAdapterFixture { fn g() -> Self { Self::for_test(p) } } }\n",
             "fn f<T: Tr>(x: T) -> LbAdapterFixture { test_doubles::LbAdapterFixture::for_test(p) }\n",
+            // /check-your-plan LOW-C on da4ef141: a path head after `<` is no generic parameter
+            "fn f(o: Option<crate::test_doubles::FixtureParts>) -> LbAdapterFixture { crate::test_doubles::LbAdapterFixture::for_test(p) }\n",
+            // an own impl whose header ends in the own path, after generics and an HRTB-free trait
+            "impl<'a, T: Copy> Tr<'a, T> for crate::test_doubles::LbAdapterFixture { fn g() -> Self { Self::for_test(p) } }\n",
         ] {
             assert!(cp019(src).is_empty(), "{src}: {:#?}", cp019(src));
         }
