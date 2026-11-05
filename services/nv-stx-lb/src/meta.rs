@@ -331,8 +331,8 @@ impl MetaClient {
         body: proto::envelope::Body,
     ) -> Result<Zeroizing<Vec<u8>>, MetaError> {
         let negotiated = self.session.features();
-        // SEAM-20 INV-ERR-20 (#652 review MED-1): the forwarded budget is what is left of the request's deadline after
-        // this hop's reserve; too little to forward refuses the call before anything is sent
+        // SEAM-20 INV-ERR-19: (#652 review MED-1) the forwarded budget is what is left of the request's deadline after
+        // this hop's reserve, sent as a relative budget; too little to forward refuses the call before anything is sent
         let sent_at = std::time::Instant::now();
         let budget = h
             .deadline
@@ -371,7 +371,7 @@ impl MetaClient {
             .map_err(|x| refused(x.status(), x.name()))?;
         let wait = Duration::from_millis(u64::from(budget.millis()));
         let envelope = Zeroizing::new(e.encode_to_vec());
-        // SEAM-08 INV-RPC-27 (#652 review MED-1): one deadline covers the stream's open (the command queue and the
+        // SEAM-08 INV-RPC-27: (#652 review MED-1) one deadline covers the stream's open (the command queue and the
         // session task included), the REQUEST's send and the answer, on this node's monotonic clock, from the instant
         // the budget was forwarded
         let until = tokio::time::Instant::from_std(sent_at)

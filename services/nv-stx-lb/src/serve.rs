@@ -356,6 +356,13 @@ pub(crate) async fn run(
                     Ok(permit) => {
                         let acceptor = acceptor.clone();
                         let gate = Arc::clone(&gate);
+                        #[cfg_attr(
+                            not(feature = "provider-cp-021"),
+                            allow(
+                                clippy::clone_on_copy,
+                                reason = "without CP-021 FrontEnd is Infallible (always None); with it, an Arc"
+                            )
+                        )]
                         let front = front.clone();
                         tasks.spawn(async move {
                             let entropy = respond::Entropy::new();

@@ -175,8 +175,9 @@ pub(crate) enum LbConfigError {
     },
     /// SEAM-06 OD-LK-25 (P5-3d-2, XO conditions of 5 November 2026): the bed's system-clock `QualifiedNow` producer
     /// (`clock = "system-bed"`) is refused outside a `dev-<id>` trust domain. It carries SEAM-19 §6's name
-    /// `DEP_CONFIG_INVALID` (not yet registered in SEAM-20's `dep.v1.toml`); no new code.
-    #[cfg(feature = "bed-file-identity")]
+    /// `DEP_CONFIG_INVALID` (not yet registered in SEAM-20's `dep.v1.toml`); no new code. Only the build with the
+    /// producer (bed and CP-021) has it.
+    #[cfg(all(feature = "bed-file-identity", feature = "provider-cp-021"))]
     BedClock {
         /// The refused trust domain (a name, never a secret).
         trust_domain: String,
@@ -192,7 +193,7 @@ impl LbConfigError {
             #[cfg(feature = "bed-file-identity")]
             LbConfigError::Admission { .. } => "DEP_CONFIG_INVALID",
             // SEAM-06 OD-LK-25: the bed clock's refusal reuses SEAM-19 §6's name (unregistered), never a new code
-            #[cfg(feature = "bed-file-identity")]
+            #[cfg(all(feature = "bed-file-identity", feature = "provider-cp-021"))]
             LbConfigError::BedClock { .. } => "DEP_CONFIG_INVALID",
         }
     }
@@ -207,7 +208,7 @@ impl core::fmt::Display for LbConfigError {
             LbConfigError::Admission { rule, id_code } => {
                 write!(f, "`identity.files.admission_result`: {rule} ({id_code})")
             }
-            #[cfg(feature = "bed-file-identity")]
+            #[cfg(all(feature = "bed-file-identity", feature = "provider-cp-021"))]
             LbConfigError::BedClock { trust_domain } => write!(
                 f,
                 "the bed clock (OD-LK-25) is refused outside a dev trust domain: `{trust_domain}`"
@@ -412,7 +413,8 @@ fn hex32(s: &str) -> Option<[u8; 32]> {
         return None;
     }
     let mut out = [0u8; 32];
-    for (o, pair) in out.iter_mut().zip(b.chunks_exact(2)) {
+    let (pairs, _) = b.as_chunks::<2>();
+    for (o, pair) in out.iter_mut().zip(pairs) {
         if !pair.iter().all(|c| matches!(c, b'0'..=b'9' | b'a'..=b'f')) {
             return None;
         }

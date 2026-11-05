@@ -598,6 +598,13 @@ impl<S> Replay<S> {
     /// holds, and the same record cursor (SEAM-07 §3.3 "rustls receive-buffer use before the SigV4 verdict", 0.5:
     /// every head read is pre-authentication). `false` when no head phase can be re-entered (still in the handshake,
     /// or a read passed through while open): the caller then reads no further head and closes.
+    #[cfg_attr(
+        not(feature = "provider-cp-021"),
+        allow(
+            dead_code,
+            reason = "only the S3 front end's keep-alive loop reads a second head"
+        )
+    )]
     pub(crate) fn head_again(&mut self) -> bool {
         match core::mem::replace(&mut self.phase, Phase::Open(None)) {
             // SEAM-07 INV-S3-07: the bound holds for every head of a connection, never only the first

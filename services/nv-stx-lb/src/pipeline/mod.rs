@@ -180,8 +180,9 @@ impl<C: MonotonicClock> Pipeline<C> {
         // SEAM-07 INV-S3-01: the namespace comes only from the binding the SNI selects; Host, path and headers never
         // choose it
         let Some(ep) = self.endpoints.lookup(&conn.sni) else {
-            // SEAM-12 INV-NET-25 OD-MD-29: interim: an SNI the leaf covers but the bed directory lacks is a
-            // post-handshake 421 (SEAM-07 0.7 §3.2 note), never a default namespace
+            // SEAM-12 INV-NET-25: no alias for the SNI is never a default namespace
+            // SEAM-03 OD-MD-29: interim: an SNI the leaf covers but the bed directory lacks is a post-handshake 421
+            // (SEAM-07 0.7 §3.2 note)
             return refuse(
                 net_codes::NET_MISDIRECTED,
                 ErrorTarget::unparsed(unparsed_head_only),

@@ -612,9 +612,11 @@ fn od_lk_25_the_bed_clock_is_refused_outside_a_dev_trust_domain_on_the_start_pat
     v["identity"] = bed.identity_json();
     let cfg = parse_mapped(&file(v, ROLE)).expect("harness: a valid bed config");
     let start_with = |trust_domain: Option<&'static str>| {
-        let mut start = crate::Start::default();
-        start.session = crate::session::tests::params(300);
-        start.trust_domain = trust_domain;
+        let start = crate::Start {
+            session: crate::session::tests::params(300),
+            trust_domain,
+            ..Default::default()
+        };
         let log = StartLog::default();
         let code = tracing::subscriber::with_default(log.clone(), || {
             // harness: a callsite another test thread hit first, with no subscriber in place, keeps a cached

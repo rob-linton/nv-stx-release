@@ -141,7 +141,8 @@ pub(crate) async fn connection<E: IdEntropy, C: MonotonicClock>(
                     why: "head_phase_lost",
                 };
             }
-            // SEAM-07 §3.3 "Idle keep-alive between requests": the wait for the next first byte, then close
+            // SEAM-07 INV-S3-07: §3.3 "Idle keep-alive between requests" bounds the wait for the next first byte, then
+            // closes with nothing rendered
             match tokio::time::timeout(limits.idle, first_byte(&mut tls)).await {
                 Ok(Ok(true)) => {}
                 Ok(Ok(false)) => {
@@ -226,7 +227,8 @@ pub(crate) async fn connection<E: IdEntropy, C: MonotonicClock>(
             err.code = answer.code.name(),
             "lb.s3 request"
         );
-        // SEAM-07 0.7 §3.3 "Requests per connection": the last one carries Connection: close
+        // SEAM-07 INV-S3-07: §3.3 "Requests per connection" (0.7) bounds one connection's requests; the last response
+        // carries Connection: close
         let last = answered >= limits.requests_per_connection;
         let closing = !answer.keep_alive || last;
         let bytes = render::frame(&answer.response, answer.head_only, closing);
