@@ -137,3 +137,26 @@ details_schema = "auz-audit-details.v1.proto#S3AccessDenied (owed)"
 owner_seam     = "SEAM-14"
 arch_source    = "MVP §16 L1091 (denied access is audited); SEAM-18 §3.6; SEAM-14 §3.21"
 action_zero    = "pre-parse-denial"
+
+# Credential-integrity and peer-namespace isolation alarms (0.16). System-only: admitted on the S1 node spool with a
+# node-scope stream and target, forwarded only into the infrastructure T2 stream, never into or fanned out to a
+# namespace or tenant stream (SEAM-18 §3.7 "Integrity alarms", which also holds the answer-first, reserve and dedupe
+# rules). `action` is the SEAM-08 nvrpc/1 code of the C2 call that read or returned the record (META 2 x 0x100 +
+# method; LookupCredential is 0x0204). The details content is SEAM-14's; SEAM-18 §3.6 fixes the field shapes.
+[[kind]]
+code           = 0x00010003
+name           = "auz.credential.seal_integrity_failed"
+stream         = "infrastructure"
+requirement    = "A1"
+details_schema = "auz-audit-details.v1.proto#CredentialSealIntegrityFailed (owed)"
+owner_seam     = "SEAM-14"
+arch_source    = "MVP §16 L1091 (security audit; one namespace's administrator cannot inspect another's records); MVP §16 L1107 (security observations of unsure tenant attribution stay system-only); SEAM-14 §3.8 0.28 (per-record integrity faults)"
+
+[[kind]]
+code           = 0x00010004
+name           = "auz.peer.namespace_mismatch"
+stream         = "infrastructure"
+requirement    = "A1"
+details_schema = "auz-audit-details.v1.proto#PeerNamespaceMismatch (owed)"
+owner_seam     = "SEAM-14"
+arch_source    = "MVP §16 L1091 (security audit; one namespace's administrator cannot inspect another's records); MVP §16 L1107 (security observations of unsure tenant attribution stay system-only); MVP §6 L448 (credential, endpoint binding and namespace service identity agree)"
