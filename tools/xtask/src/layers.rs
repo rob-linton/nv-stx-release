@@ -576,11 +576,12 @@ pub fn check(ws: &Workspace, layers: &Layers) -> Findings {
                 f.err(format!("INV-WS-40: {}: {rel}: {e}", p.name));
             }
         }
-        // SEAM-01 INV-WS-40: [mint.dev-only] constructors only in the owner and in its grantees' dev-only code (0.39)
+        // SEAM-01 INV-WS-40: (0.75) the grant scan: a package that neither owns nor is granted a [mint.dev-only] seal
+        // names its constructor in no file; in the owner's and the grantees' product code the compiler refuses it
+        // (INV-WS-66, the compile oracle)
         let test_only = test_only_src_files(&files);
         for (rel, text) in &files {
-            let test_file = test_only.contains(rel) || extra_dev.get(rel) == Some(&true);
-            for e in dev_only_constructor_violations(&p.name, rel, text, test_file, layers) {
+            for e in dev_only_grant_violations(&p.name, text, layers) {
                 f.err(format!("INV-WS-40: {}: {rel}: {e}", p.name));
             }
         }
@@ -653,6 +654,14 @@ pub fn check(ws: &Workspace, layers: &Layers) -> Findings {
                             scanned_as(&p.name, rel)
                         ));
                     }
+                    // SEAM-01 INV-WS-40: (0.75) the grant scan reads an unwalked include target (a non-`.rs` file) as
+                    // a file of the includer's package; a walked target was read above, and the scan has no file kind
+                    for e in dev_only_grant_violations(&p.name, ttext, layers) {
+                        f.err(format!(
+                            "INV-WS-40: {}: {shown} (included from {rel}): {e}",
+                            p.name
+                        ));
+                    }
                 } else {
                     // a walked file read on its own under another identity or kind (nv-stx7 L3 on #614): `#[path]` from
                     // the helper's `src/bin/` into an agent `src/` file compiles it as nv-stx-helper, and from product
@@ -672,17 +681,9 @@ pub fn check(ws: &Workspace, layers: &Layers) -> Findings {
                         }
                     }
                 }
-                // a dev-only file pulled into product code is compiled as product, so it is read again under the
-                // product rules (`#[path = "../tests/x.rs"]` from src/ must not carry a sealed constructor in)
-                if own.is_some_and(|dev| !*dev || test) {
-                    continue;
-                }
-                for e in dev_only_constructor_violations(&p.name, rel, ttext, test, layers) {
-                    f.err(format!(
-                        "INV-WS-40: {}: {shown} (included from {rel}): {e}",
-                        p.name
-                    ));
-                }
+                // SEAM-01 INV-WS-40: (0.75) a dev-only file pulled into product code is compiled as product, so the
+                // compile oracle (INV-WS-66) refuses a sealed constructor it carries in; the dev-only re-read is
+                // retired with the name scan
             }
         }
         if let Some(k) = layers.kms_providers.get(&p.name) {
@@ -2681,30 +2682,22 @@ const STD_EXPR_MACROS: &[&str] = &[
 ];
 
 /// The function names the seal scans guard (SEAM-01 0.53, MED-1): `TypedId::generate` and `ids::mint` (CT-WS-65) and
-/// the constructors of [`KERNEL_ONLY_CONSTRUCTORS`] (CT-DM-12) and [`DEV_ONLY_CONSTRUCTORS`] (each row's third
-/// column since 0.49: `for_test`, `BedCa`'s `new`; since 0.58 `PlatformProber::bed_probe_root`);
-/// `ct_ws_65_token_pasted_paths_cover_the_constructor_seals` fails when a row names a constructor missing here.
-const SEALED_FNS: &[&str] = &[
-    "generate",
-    "mint",
-    "with_resolved",
-    "new",
-    "for_test",
-    "bed_probe_root",
-];
+/// the constructors of [`KERNEL_ONLY_CONSTRUCTORS`] (CT-DM-12);
+/// `ct_ws_65_token_pasted_paths_cover_the_constructor_seals` fails when a kernel-only row names a constructor missing
+/// here. Since SEAM-01 0.75 the `[mint.dev-only]` constructors (`for_test`, `bed_probe_root`) are not here: the
+/// compiler refuses them in product code however a macro spells them (INV-WS-66, probe R-PASTE).
+const SEALED_FNS: &[&str] = &["generate", "mint", "with_resolved", "new"];
 
 /// The modules whose path segment, followed by a pasted one, can reach a sealed entry point: the kernel's `ids`
 /// (`ids::mint`). The buffer broker's `mint`, `verify` and `TypedBuf` left this list in SEAM-01 0.69: their entry
 /// points take a `&BufferSeal` that only the two holder crates can obtain, which rustc enforces (CT-WS-66).
 const SEALED_QUALIFIERS: &[&str] = &["ids"];
 
-/// The sealed types of [`KERNEL_ONLY_CONSTRUCTORS`] and [`DEV_ONLY_CONSTRUCTORS`].
+/// The sealed types of [`KERNEL_ONLY_CONSTRUCTORS`]. Since SEAM-01 0.75 not those of [`DEV_ONLY_CONSTRUCTORS`]: the
+/// compiler refuses their constructors in product code however a macro spells them (INV-WS-66, probes R-PASTE and
+/// R-ALIAS).
 fn sealed_type_names() -> Vec<&'static str> {
-    let mut v: Vec<&'static str> = KERNEL_ONLY_CONSTRUCTORS
-        .iter()
-        .map(|(t, _)| *t)
-        .chain(DEV_ONLY_CONSTRUCTORS.iter().map(|r| r.ty))
-        .collect();
+    let mut v: Vec<&'static str> = KERNEL_ONLY_CONSTRUCTORS.iter().map(|(t, _)| *t).collect();
     v.sort_unstable();
     v.dedup();
     v
@@ -2719,7 +2712,8 @@ const KEYWORDS_BEFORE_BANG: &[&str] = &[
 /// SEAM-01 0.53 (/check-security MED-1): the token-pasted paths and macro arguments of `code` (already [`scan_code`]
 /// text) that could spell a sealed function out of the seal scans' sight, each with its offset and what it is. The
 /// seals are `TypedId::generate` and `nv-stx-kernel::ids::mint` (CT-WS-65), the kernel-only constructors (CT-DM-12)
-/// and the `[mint.dev-only]` constructors (INV-WS-40); one rule serves all of them, since they share [`scan_code`].
+/// and the buffer seal (CT-WS-66); one rule serves all of them, since they share [`scan_code`]. The `[mint.dev-only]`
+/// constructors left this rule in SEAM-01 0.75: the compiler refuses them in product code (INV-WS-66).
 /// A path segment a macro supplies is invisible to a name scan, so these are refused, whatever names they hold:
 /// - a repetition joined by `::` (`$($p)::*`, MED-1 P3), unless it is a matcher (it holds `$p:frag`);
 /// - a pasted last segment (`::$f`, `::$(…)*`) after a pasted qualifier (`$a::$b`, MED-1 P2);
@@ -3096,9 +3090,10 @@ fn delimited_end(b: &[u8], open: usize) -> usize {
 
 /// SEAM-01 INV-WS-40 (0.53, /check-security MED-1): [`token_paste_sites`] of one file of `pkg`, every package but the
 /// kernel (read by [`kernel_funnel_violations`], every file but `src/ids.rs`) and `nv-stx-types`, every target and
-/// every `include!`/`#[path]` target: the files the kernel-only and dev-only constructor scans read too. Every
-/// package, not only those whose graph reaches `mint-ids`, the kernel or a sealed type: Cargo unifies `mint-ids`
-/// into every crate of a kernel graph (G7), and a macro defined in any package can be invoked from one that does.
+/// every `include!`/`#[path]` target: the files the kernel-only constructor scan reads too. Every package, not only
+/// those whose graph reaches `mint-ids`, the kernel or a sealed type: Cargo unifies `mint-ids` into every crate of a
+/// kernel graph (G7), and a macro defined in any package can be invoked from one that does. Since SEAM-01 0.75 it
+/// guards no `[mint.dev-only]` constructor: the compiler refuses those in product code (INV-WS-66).
 pub fn token_paste_violations(pkg: &str, src: &str, layers: &Layers) -> Vec<String> {
     if pkg == KERNEL || pkg == TYPES {
         return Vec::new();
@@ -3115,7 +3110,7 @@ pub fn token_paste_violations(pkg: &str, src: &str, layers: &Layers) -> Vec<Stri
         .collect();
     // SEAM-01 INV-WS-40: (0.62, plan §8) a sealed type a non-owner's macro body names reaches its constructor unseen
     v.extend(
-        macro_body_sealed_names(&code, pkg)
+        macro_body_sealed_names(&code)
             .into_iter()
             .map(|(_, w)| format!("{pkg} {w} (SEAM-01 0.62)")),
     );
@@ -3127,18 +3122,11 @@ pub fn token_paste_violations(pkg: &str, src: &str, layers: &Layers) -> Vec<Stri
 /// emitted wherever the macro is invoked, in any position: a type macro (`macro_rules! m { () => { path::Ty } }` with
 /// `type X = m!();` or `<m!()>::ctor`), a pasted keyword (`$kw X = path::Ty;` with `k!(type)`). The scans read neither
 /// as a rename, so the name is refused where it is written, as among a macro's arguments ([`token_paste_sites`]). The
-/// owner of a `[mint.dev-only]` type ([`DEV_ONLY_CONSTRUCTORS`]) may name its own type (nv-stx-metadata's
-/// `authority.rs` does); the kernel-only types' owners, the kernel and `nv-stx-types`, are not scanned here.
-fn macro_body_sealed_names(code: &str, pkg: &str) -> Vec<(usize, String)> {
-    let own: Vec<&str> = DEV_ONLY_CONSTRUCTORS
-        .iter()
-        .filter(|r| r.owner() == pkg)
-        .map(|r| r.ty)
-        .collect();
-    let names: Vec<&str> = sealed_type_names()
-        .into_iter()
-        .filter(|t| !own.contains(t))
-        .collect();
+/// kernel-only types' owners, the kernel and `nv-stx-types`, are not scanned here. Since SEAM-01 0.75 the
+/// `[mint.dev-only]` types are not read (and their owners need no exemption): the compiler refuses their constructors
+/// in product code (INV-WS-66, probe R-ALIAS).
+fn macro_body_sealed_names(code: &str) -> Vec<(usize, String)> {
+    let names: Vec<&str> = sealed_type_names();
     let mut out = Vec::new();
     if names.is_empty() {
         return out;
@@ -4179,11 +4167,15 @@ fn check_kernel_kinds_table(layers: &Layers) -> Findings {
 /// that grantee's tests (`cargo test --workspace`, `cargo check -p nv-stx-lb -p nv-stx-storage --tests`), so product
 /// code naming the constructor would compile there and only fail in a lone or `dist` build (#463 review, nv-stx7,
 /// 3 November 2026). Every sealed feature needs a row here (`ct_ws_23_every_dev_only_seal_has_a_call_site_rule`), and
-/// since 0.49 a row names its constructor, so a seal whose constructor is not `for_test` (`BedCa::new`) is scanned
+/// since 0.49 a row names its constructor, so a seal whose constructor is not `for_test` (`BedCa::new`) is checked
 /// under its own name rather than vacuously for a `for_test` that does not exist.
 ///
-/// Since 0.75 (INV-WS-66, CT-WS-76) each row also names its seal canary entry ([`Canary`]): the `ci` step "compile
-/// oracle (seal canary)" proves from it that the owner still gates the constructor behind the feature.
+/// Since 0.75 (INV-WS-66, CT-WS-76) the compiler is the guarantee for product code: the `ci` step "compile oracle
+/// (product targets)" builds every product target with the sealed features off, so product code naming a constructor
+/// fails to compile, and each row names its seal canary entry ([`Canary`]), from which the step "compile oracle (seal
+/// canary)" proves that the owner still gates the constructor behind the feature. The rows also drive the grant scan
+/// ([`dev_only_grant_violations`]), a heuristic for non-grantees' test code; the 0.62 name and owner-receiver scans and
+/// the rename rule are retired.
 pub const DEV_ONLY_CONSTRUCTORS: &[DevOnlyConstructor] = &[
     DevOnlyConstructor {
         feature: "nv-stx-metadata/test-doubles",
@@ -4276,18 +4268,18 @@ fn is_dev_target(rel: &str) -> bool {
 /// the attribute, any further attributes, and the item up to its matching closing brace. An attribute that reaches a
 /// `;` first (an out-of-line `mod x;`) covers no span here; `test_only_src_files` follows those.
 ///
-/// SEAM-01 INV-WS-40 (0.73 for every scan, /check-security MED-1 on #644): the one reader of test regions. INV-WS-62
-/// rule (d) read it from 0.51 to 0.74; since 0.75 it reads no span (an inline `#[cfg(test)]` item is product code
-/// there), so the limits below no longer apply to rule (d). A `#[cfg(test)]` covers a span only when it is attached
+/// SEAM-01 INV-WS-40 (0.73 for every scan, /check-security MED-1 on #644): the one reader of test regions. Since 0.75
+/// its callers are the kernel funnel scans alone: INV-WS-62 rule (d) reads no span (an inline `#[cfg(test)]` item is
+/// product code there), and the `[mint.dev-only]` call sites are the compile oracle's (INV-WS-66), whose grant scan
+/// reads no span either. A `#[cfg(test)]` covers a span only when it is attached
 /// to an item: after its further attributes, any visibility (`pub`, `pub(…)`) and `async`, `unsafe`, `extern`,
 /// `default` or `safe`, the next word is `mod`, `fn`, `impl`, `const`, `static`, `struct`, `enum` or `trait`. On a
 /// struct field, an enum variant, a match arm, a statement or an expression it covers nothing, because the first brace
 /// after it can open the NEXT item, whose product code would then escape (fail closed). Stated limits (SEAM-01 §3.5,
 /// XO ruling of 5 November 2026: no further grammar rule here): only the next word is read, so a `fn`-pointer tuple
 /// field, a field, variant or arm named with any of the eight item keywords as a raw identifier (`scan_code` blanks
-/// `r#`) and a const generic parameter still read as items. For the `[mint.dev-only]` scans the `test-doubles`
-/// feature seal is the guarantee; the kernel funnel has no compiler backstop, so for it these are open gaps closed
-/// only by review (OD-WS-24).
+/// `r#`) and a const generic parameter still read as items. The kernel funnel has no compiler backstop, so for it these
+/// are open gaps closed only by review (OD-WS-24).
 fn cfg_test_spans(code: &str) -> Vec<(usize, usize)> {
     cfg_test_spans_where(code, starts_item)
 }
@@ -4472,210 +4464,50 @@ pub fn test_only_src_files(files: &[(String, String)]) -> BTreeSet<String> {
         .collect()
 }
 
-/// SEAM-01 INV-WS-40 (0.39): where `pkg` may name a `[mint.dev-only]` constructor (the row's `<Type>::<ctor>`, 0.49;
-/// `for_test` for every seal but `BedCa::new`). The owner may
-/// anywhere (its own definition and tests). A grantee may only in dev-only code: `tests/`, `benches/`, `examples/`, a
-/// test-only `src/` file, or an inline `#[cfg(test)]` item. Every other package may never. Renaming the type (`Type
-/// as X`, `type X = Type`) is refused outside the owner, because a renamed path escapes the scan. `rel` is the file's
-/// path relative to the package directory.
-pub fn dev_only_constructor_violations(
-    pkg: &str,
-    rel: &str,
-    src: &str,
-    test_only_file: bool,
-    layers: &Layers,
-) -> Vec<String> {
+/// SEAM-01 INV-WS-40 (0.39; narrowed in 0.75, XO ruling on Q1 of 5 November 2026): the grant scan. A package that
+/// neither owns a `[mint.dev-only]` seal nor is granted it (`layers.toml` `[mint.dev-only]`) names its constructor
+/// (the row's `<Type>::<ctor>`) in no file of any kind: product code, `tests/`, `benches/`, `examples/`, a test-only
+/// `src/` file, an inline `#[cfg(test)]` item, an `include!`/`#[path]` target. The owner and the grantees are not read:
+/// in their product code the compiler refuses the constructor (INV-WS-66, the compile oracle), and in their test code
+/// it is theirs to use.
+///
+/// It is a heuristic for test code, and stated as one (SEAM-01 §3.5). A non-grantee's test code naming a constructor
+/// compiles in a unified test build (the `ci` test step: a grantee's dev edge turns the feature on) and fails only in
+/// the package's own `cargo test -p`, which no `ci` step runs; this scan models that lone build by name. It reads no
+/// `#[cfg(test)]` span and no rename, so an alias (`use … as X`, `type X = …`), an associated type or a macro gets
+/// past it. Routes read: the type's path, a qualified path, an `impl … for` the type (`Self::`), and a macro
+/// metavariable (`$t::ctor`, `<$t>::ctor`), whose type the scan cannot see, so it counts against every row the package
+/// is neither owner nor grantee of (#463 review F2). Since 0.49 the row's own constructor, never a hardwired
+/// `for_test`.
+pub fn dev_only_grant_violations(pkg: &str, src: &str, layers: &Layers) -> Vec<String> {
     let grants = layers.dev_only_grants();
     let code = scan_code(src);
-    let spans = cfg_test_spans(&code);
     let mut v = Vec::new();
-    for DevOnlyConstructor {
-        feature: sealed,
-        ty,
-        ctor,
-        ..
-    } in DEV_ONLY_CONSTRUCTORS
-    {
-        let owner = sealed.split_once('/').map_or(*sealed, |(o, _)| o);
-        if pkg == owner {
+    for row in DEV_ONLY_CONSTRUCTORS {
+        let grantees = grants.get(row.feature).cloned().unwrap_or_default();
+        if pkg == row.owner() || grantees.iter().any(|x| x == pkg) {
             continue;
         }
-        let granted = grants
-            .get(*sealed)
-            .is_some_and(|g| g.iter().any(|x| x == pkg));
-        // SEAM-01 INV-WS-40: (0.62, after the rebase onto e448fe34) in a grantee's whole-test file, which may reach the
-        // constructor by any route, the type named only as a generic argument of a readable alias's right-hand side is
-        // no rename (`type FxHost = MetaHost<&'static LbAdapterFixture>;` in nv-stx-storage's
-        // `src/meta_host/tests.rs`, #656); a `use … as`, an alias whose path or own generics name it, and an unreadable
-        // alias are still renames there, and everywhere else the whole-item rule decides
-        let grantee_test_file = granted && (is_dev_target(rel) || test_only_file);
-        let renamed = if grantee_test_file {
-            renames_beyond_generic_args(&code, ty)
-        } else {
-            renames(&code, ty)
-        };
-        if renamed {
-            v.push(format!(
-                "{pkg} renames {ty}; the {sealed} constructor is checked by name, so no alias is allowed"
-            ));
-        }
-        // every route to the constructor: the type's path, a qualified path, an `impl … for` the type (`Self::`), and a
-        // macro metavariable (`$t::ctor`, `<$t>::ctor`), whose type the scan cannot see (#463 review F2). SEAM-01 0.49:
-        // the row's own constructor, never a hardwired `for_test`
+        let DevOnlyConstructor {
+            feature: sealed,
+            ty,
+            ctor,
+            ..
+        } = row;
         let mut sites = sealed_ctor_sites(&code, ty, ctor);
         sites.extend(
             metavar_ctor_sites(&code, ctor)
                 .into_iter()
                 .map(|s| (s, "a macro metavariable")),
         );
-        for (at, form) in sites {
-            let in_test = is_dev_target(rel)
-                || test_only_file
-                || spans.iter().any(|&(s, e)| s <= at && at <= e);
-            if !granted || !in_test {
-                v.push(format!(
-                    "{pkg} reaches {ty}::{ctor} ({form}) outside dev-only code ({sealed}: only the tests, \
-                     benches and examples of {:?}, and #[cfg(test)] code)",
-                    grants.get(*sealed).cloned().unwrap_or_default()
-                ));
-            }
-        }
-    }
-    // SEAM-01 INV-WS-40: (0.62, plan §8.2, /check-your-plan HIGH-1 and MED-1 on 543cdfe1) a distinctive dev-only
-    // constructor name (every one but `new`) is refused on any receiver in product code: the type of `<(Ty)>::ctor`,
-    // `<<I as IntoIterator>::Item>::ctor` or `T::Item::ctor` is not text the scan reads, the name is
-    v.extend(dev_only_name_sites(pkg, rel, &code, &spans, test_only_file));
-    v
-}
-
-/// SEAM-01 0.62 (plan §8.2): every `::ctor` or `.ctor` of `code` (already [`scan_code`] text) in product code, for each
-/// distinctive constructor name of [`DEV_ONLY_CONSTRUCTORS`] (every one but `new`), whatever the receiver. Product code
-/// is any file that is not a dev target, not a test-only file and not inside a `#[cfg(test)]` span. The one receiver
-/// read is a row owner's own (0.62 §8.8): one of its row types written bare (`Own::ctor`) or by a root-anchored module
-/// path (`crate::`, `self::`, `super::`, a leading `::`); every other receiver, `Self` and an unrooted path included,
-/// is refused. In test code the type-named routes of [`dev_only_constructor_violations`] still apply.
-fn dev_only_name_sites(
-    pkg: &str,
-    rel: &str,
-    code: &str,
-    spans: &[(usize, usize)],
-    test_only_file: bool,
-) -> Vec<String> {
-    if is_dev_target(rel) || test_only_file {
-        return Vec::new();
-    }
-    let owner_of = |s: &str| s.split_once('/').map_or(s, |(o, _)| o).to_owned();
-    let names: BTreeSet<&str> = DEV_ONLY_CONSTRUCTORS
-        .iter()
-        .map(|r| r.ctor)
-        .filter(|c| *c != "new")
-        .collect();
-    let mut out = Vec::new();
-    let b = code.as_bytes();
-    // SEAM-01 INV-WS-40: (0.62 §8.8, the two-strike reframe after the gates on 64fd380a) the owner's receiver is read
-    // by where its path starts, never by which impl or generic parameter list surrounds it. Walking back from the own
-    // type over `ident ::` (white space between), the path's leftmost segment is the root: none (the bare form), or
-    // `crate`, `self`, `super` or a leading `::`, every segment after it a lower-case-led ASCII identifier (`super`
-    // may follow `self` or `super`). Rust never resolves a generic parameter, `Self` or an associated type through such
-    // a root (E0433, E0223), so `Self::ctor`, `m::Own::ctor` and `P::Own::ctor` are refused, whatever surrounds them.
-    // The root itself starts like a bare name: not after a `$` (a `$super`/`$self` metavariable, also with white space
-    // or a comment after the `$`), a non-ASCII byte, or a `>` other than in `=>`/`->`.
-    // SEAM-01 INV-WS-40: (0.62 §8.9, the gates on ccee27b4) nor after a token a macro can supply in front of it: a
-    // repetition's operator (`*`, `+`, `?`), a group's close (`)`, `]`: never before a written path, and paste's
-    // `[<$s>]`), or a metavariable (an identifier after `$`, `$c LbAdapterFixture::…`); a leading `::` needs a segment
-    let rooted_receiver_start = |own_at: usize| {
-        let mut segs: Vec<&str> = Vec::new();
-        let mut s = own_at;
-        let mut global = false;
-        loop {
-            let e = skip_ws_back(b, s);
-            if e >= 2 && &b[e - 2..e] == b"::" {
-                match ident_before(code, e - 2) {
-                    Some((seg, s2)) => {
-                        segs.push(seg);
-                        s = s2;
-                    }
-                    None => {
-                        global = true;
-                        s = e - 2;
-                        break;
-                    }
-                }
-            } else {
-                break;
-            }
-        }
-        segs.reverse();
-        let lower = |x: &&str| x.is_ascii() && x.starts_with(|c: char| c.is_ascii_lowercase());
-        let path_ok = match segs.split_first() {
-            None => !global,
-            Some((root, rest)) if global => {
-                lower(root)
-                    && !matches!(*root, "crate" | "self" | "super")
-                    && rest
-                        .iter()
-                        .all(|x| lower(x) && !matches!(*x, "crate" | "self" | "super"))
-            }
-            Some((root, rest)) => {
-                matches!(*root, "crate" | "self" | "super")
-                    && rest.iter().enumerate().all(|(i, x)| {
-                        if *x == "super" {
-                            segs[..=i].iter().all(|y| matches!(*y, "self" | "super"))
-                        } else {
-                            lower(x) && !matches!(*x, "crate" | "self" | "Self")
-                        }
-                    })
-            }
-        };
-        let p = skip_ws_back(b, s);
-        let metavariable = || {
-            ident_before(code, p).is_some_and(|(_, st)| {
-                let q = skip_ws_back(b, st);
-                q > 0 && b[q - 1] == b'$'
-            })
-        };
-        let start_ok = p == 0
-            || (b[p - 1].is_ascii()
-                && !matches!(b[p - 1], b'$' | b'*' | b'+' | b'?' | b')' | b']')
-                && (b[p - 1] != b'>' || (p >= 2 && matches!(b[p - 2], b'=' | b'-')))
-                && !metavariable());
-        path_ok && start_ok
-    };
-    for ctor in names {
-        // SEAM-01 INV-WS-40: (0.62, re-verify of 251c0683; §8.8) an owner is exempt for its own types only: a site whose
-        // receiver is one of them (`Own::ctor`, read as a whole identifier), bare or root-anchored, passes; any other
-        // receiver, `Self`, an unrooted path, a qualified path or a method call is refused like a non-owner's (CP-019
-        // owns `LbAdapterFixture`, never `MetadataScope`)
-        let own: Vec<&str> = DEV_ONLY_CONSTRUCTORS
-            .iter()
-            .filter(|r| r.ctor == ctor && owner_of(r.feature) == pkg)
-            .map(|r| r.ty)
-            .collect();
-        let Ok(re) = Regex::new(&format!(r"(?:::|\.)\s*{ctor}\b")) else {
-            out.push(format!("{pkg} has a `{ctor}` route the scan cannot read"));
-            continue;
-        };
-        // the receiver right before `::ctor` is a whole identifier naming an own type, and its path is bare or
-        // root-anchored ([`rooted_receiver_start`] above): `<W<MetadataScope> as Pick>::LbAdapterFixture::for_test`,
-        // `Self::for_test`, `test_doubles::LbAdapterFixture::for_test` and `$super::LbAdapterFixture::for_test` are
-        // refused
-        let own_receiver = |at: usize| {
-            !own.is_empty()
-                && code.get(at..).is_some_and(|r| r.starts_with("::"))
-                && ident_before(code, at)
-                    .is_some_and(|(id, s)| own.contains(&id) && rooted_receiver_start(s))
-        };
-        if re.find_iter(code).any(|m| {
-            !spans.iter().any(|&(s, e)| s <= m.start() && m.start() <= e)
-                && !own_receiver(m.start())
-        }) {
-            out.push(format!(
-                "{pkg} calls `{ctor}` in product code: a [mint.dev-only] constructor name, refused on any receiver, since \
-                 the scan cannot always read the type (`<(Ty)>::{ctor}`, `<<I as IntoIterator>::Item>::{ctor}`)"
+        for (_, form) in sites {
+            v.push(format!(
+                "{pkg} reaches {ty}::{ctor} ({form}), but neither owns {sealed} nor is granted it (grantees: \
+                 {grantees:?}); outside the owner and the grantees no file may name it"
             ));
         }
     }
-    out
+    v
 }
 
 /// The byte offsets in `code` (stripped of comments and literals) of every route to the associated function `ctor` of
@@ -4750,7 +4582,7 @@ fn metavar_ctor_sites(code: &str, ctor: &str) -> Vec<usize> {
 /// [`map_rust_whitespace`] turns the whitespace rustc accepts but `\s` and `is_ascii_whitespace` miss (U+000B,
 /// U+0085, U+200E, U+200F, U+2028, U+2029) into ASCII spaces, so `CommitId::\u{200E}generate` reads as the call it
 /// compiles to (SEAM-01 0.53, /check-security MED-1 P4). Every seal scan reads this text: the INV-WS-40 and CT-DM-12
-/// constructor scans, the `[mint.dev-only]` scan, the CT-WS-65 scans and the include and test-only walks.
+/// constructor scans, the `[mint.dev-only]` grant scan, the CT-WS-65 scans and the include and test-only walks.
 fn scan_code(src: &str) -> String {
     let code = strip_rust_noncode(&map_rust_whitespace(src));
     Regex::new(r"\br#([A-Za-z_])")
@@ -4765,37 +4597,6 @@ fn renames(code: &str, ty: &str) -> bool {
     Regex::new(&format!(r"\b{ty}(?:\s+as\b|\s*::\s*\{{[^;]*\bself\s+as\b)"))
         .is_ok_and(|re| re.is_match(code))
         || aliases_name(code, ty)
-}
-
-/// [`renames`], except that an alias naming `ty` only inside the generic arguments of its readable right-hand side
-/// (`type FxHost = MetaHost<&'static Ty>;`) is no rename: a `use … as`, an alias whose path has `ty` as a segment, one
-/// that names `ty` in its own generics or a leading `where` clause (`type X<T = Ty> = T;`), a qualified-path right-hand side
-/// naming it (`<Wrap<Ty> as Pick>::Out`), a `[<…>]` piece and an alias the reader cannot cut or read as a path still
-/// are (SEAM-01 0.62). Only a grantee's whole-test file uses it, where the
-/// constructor is allowed on every route.
-fn renames_beyond_generic_args(code: &str, ty: &str) -> bool {
-    let in_use = Regex::new(&format!(r"\b{ty}(?:\s+as\b|\s*::\s*\{{[^;]*\bself\s+as\b)"))
-        .is_ok_and(|re| re.is_match(code));
-    let word = Regex::new(&format!(r"\b{}\b", regex::escape(ty))).ok();
-    let mentions = |s: &str| word.as_ref().is_none_or(|re| re.is_match(s));
-    in_use
-        || type_aliases(code).iter().any(|a| {
-            let (Some(head), Some(item)) = (
-                code.get(a.after_name..a.rhs.0),
-                code.get(a.after_name..a.rhs_read.1),
-            ) else {
-                return true;
-            };
-            // a qualified-path right-hand side's value is an associated type the scan cannot read (fail closed)
-            let rhs = code.get(a.rhs.0..a.rhs_read.1).unwrap_or(item);
-            if item.contains("[<") || mentions(head) || (qualified_type(rhs) && mentions(rhs)) {
-                return true;
-            }
-            match &a.path {
-                Some(p) => p.iter().any(|s| s == ty),
-                None => mentions(item),
-            }
-        })
 }
 
 /// CT-WS-64's rename pattern for `ty`, a regex so that each site's offset can be reported: a `use` (or qualified-path)
@@ -6735,10 +6536,12 @@ mod tests {
         assert!(!has_ctor("PlatformProber", "for_test"));
     }
 
-    /// CT-WS-23 (SEAM-01 0.58): `nv-stx-agent/bed-probe-root` has no grantee, so its constructor
+    /// CT-WS-23 (SEAM-01 0.58; reduced in 0.75): `nv-stx-agent/bed-probe-root` has no grantee, so its constructor
     /// `PlatformProber::bed_probe_root` is the owner's alone. PRESERVE: the agent itself, in product code (the
-    /// feature-gated argv path) and in its tests. DENY: any other package, its tests included (nobody is granted), and
-    /// a rename.
+    /// feature-gated argv path, which the compile oracle builds with the feature off) and in its tests. DENY: any other
+    /// package, its tests included (nobody is granted). The rename DENY (`use … PlatformProber as P` in another package)
+    /// is retired with the rename rule (SEAM-01 0.75 §5.5): a product-code alias is refused by the compiler (INV-WS-66;
+    /// probes R-ALIAS, P6, N3b), and the agent's own product call outside its gate by probe R-AGENT.
     #[test]
     fn ct_ws_23_agent_bed_probe_root_is_owner_only() {
         const CALL: &str = "let p = PlatformProber::bed_probe_root(root);\n";
@@ -6747,70 +6550,49 @@ mod tests {
             l.dev_only_grants().get("nv-stx-agent/bed-probe-root"),
             Some(&Vec::<String>::new())
         );
-        let check = |pkg: &str, rel: &str, src: &str| {
-            dev_only_constructor_violations(pkg, rel, src, false, &l)
-        };
-        assert!(check("nv-stx-agent", "src/lifecycle/serve.rs", CALL).is_empty());
-        assert!(check("nv-stx-agent", "tests/serve.rs", CALL).is_empty());
-        let v = check("nv-stx-storage", "tests/probe.rs", CALL);
+        let check = |pkg: &str, src: &str| dev_only_grant_violations(pkg, src, &l);
+        assert!(check("nv-stx-agent", CALL).is_empty());
+        let v = check("nv-stx-storage", CALL);
         assert!(
             v.iter()
                 .any(|m| m.contains("PlatformProber::bed_probe_root")),
             "{v:?}"
         );
-        let v = check("nv-stx-lb", "src/main.rs", CALL);
+        let v = check("nv-stx-lb", CALL);
         assert!(!v.is_empty(), "{v:?}");
-        let v = check(
-            "nv-stx-storage",
-            "src/x.rs",
-            "use nv_stx_agent::PlatformProber as P;\n",
-        );
-        assert!(
-            v.iter().any(|m| m.contains("renames PlatformProber")),
-            "{v:?}"
-        );
     }
 
-    /// CT-WS-23 (SEAM-01 0.49, D36 D9-1 plan §2.3): `AuthenticatedPeer::for_test` (D9-0) sits behind the sealed
-    /// `nv-stx-kernel/test-doubles` and now has its own call-site row. PRESERVE: the kernel, storage's `tests/` and a
-    /// storage `#[cfg(test)]` item (D9-1's `exec/tests.rs` is one). DENY: storage product code, nv-stx-lb's tests (not a
-    /// grantee), object-io product code (a grantee), and a rename.
+    /// CT-WS-23 (SEAM-01 0.49, D36 D9-1 plan §2.3; reduced in 0.75): `AuthenticatedPeer::for_test` (D9-0) sits behind
+    /// the sealed `nv-stx-kernel/test-doubles` and has its own row. PRESERVE: the kernel, storage's `tests/`, a storage
+    /// `#[cfg(test)]` item (D9-1's `exec/tests.rs` is one) and object-io's `tests/`. DENY: nv-stx-lb's tests and product
+    /// code (not a grantee), a plain call and a function pointer alike. The grantees' product-code DENY (storage
+    /// `src/exec.rs`, its function pointer in `src/acceptor.rs`, object-io `src/engine.rs`) moved to the compile oracle
+    /// (INV-WS-66): probes R-PEER-S and R-PEER-O name the constructor as a function pointer in each grantee's `src/`,
+    /// and P8 behind a `#[cfg(test)]` field in the lb. The storage rename DENY is retired with the rename rule (0.75
+    /// §5.5; a product-code alias is the compiler's, probe R-ALIAS).
     #[test]
     fn ct_ws_23_kernel_peer_for_test_is_sealed() {
         const PEER: &str = "let p = AuthenticatedPeer::for_test(lb, namespaces);\n";
         let l = layers();
-        let check = |pkg: &str, rel: &str, src: &str| {
-            dev_only_constructor_violations(pkg, rel, src, false, &l)
-        };
+        let check = |pkg: &str, src: &str| dev_only_grant_violations(pkg, src, &l);
         let in_cfg_test = format!("#[cfg(test)]\nmod tests {{\n    fn t() {{ {PEER} }}\n}}\n");
-        for (pkg, rel, src) in [
-            ("nv-stx-kernel", "src/authority.rs", PEER.to_owned()),
-            ("nv-stx-storage", "tests/exec.rs", PEER.to_owned()),
-            ("nv-stx-storage", "src/exec.rs", in_cfg_test),
-            ("nv-stx-object-io", "tests/engine.rs", PEER.to_owned()),
+        for (pkg, src) in [
+            ("nv-stx-kernel", PEER.to_owned()),
+            ("nv-stx-storage", PEER.to_owned()),
+            ("nv-stx-storage", in_cfg_test),
+            ("nv-stx-object-io", PEER.to_owned()),
         ] {
-            let v = check(pkg, rel, &src);
-            assert!(v.is_empty(), "{pkg} {rel}: {v:?}");
+            let v = check(pkg, &src);
+            assert!(v.is_empty(), "{pkg}: {v:?}");
         }
-        for (pkg, rel, src) in [
-            ("nv-stx-storage", "src/exec.rs", PEER),
-            (
-                "nv-stx-storage",
-                "src/acceptor.rs",
-                "let f = AuthenticatedPeer::for_test;",
-            ),
-            ("nv-stx-lb", "tests/gateway.rs", PEER),
-            ("nv-stx-object-io", "src/engine.rs", PEER),
-            (
-                "nv-stx-storage",
-                "tests/alias.rs",
-                "use nv_stx_kernel::authority::AuthenticatedPeer as P;\n",
-            ),
+        for (pkg, src) in [
+            ("nv-stx-lb", PEER),
+            ("nv-stx-lb", "let f = AuthenticatedPeer::for_test;"),
         ] {
-            let v = check(pkg, rel, src);
+            let v = check(pkg, src);
             assert!(
                 v.iter().any(|e| e.contains("AuthenticatedPeer")),
-                "{pkg} {rel}: {v:?}"
+                "{pkg}: {v:?}"
             );
         }
     }
@@ -6888,52 +6670,39 @@ mod tests {
             let bad = ws(vec![identity(), p]);
             assert!(check_dev_only_features(&bad, &l).has("INV-WS-40"), "{name}");
         }
-        // call sites. PRESERVE: the owner's source, storage's bed support file, nv-stx-lb's tests and a #[cfg(test)]
-        // module of its src (#584's `session/tests.rs` and `admission/fixtures.rs` shape), and a mention in a comment
-        let check = |pkg: &str, rel: &str, src: &str| {
-            dev_only_constructor_violations(pkg, rel, src, false, &l)
-        };
+        // call sites, the grant scan (SEAM-01 0.75). PRESERVE: the owner's source, storage's and nv-stx-lb's tests and
+        // a #[cfg(test)] module of the lb's src (#584's `session/tests.rs` and `admission/fixtures.rs` shape), and a
+        // mention in a comment
+        let check = |pkg: &str, src: &str| dev_only_grant_violations(pkg, src, &l);
         let lb_cfg_test = format!("#[cfg(test)]\nmod tests {{\n    fn t() {{ {CA} }}\n}}\n");
-        for (pkg, rel, src) in [
-            ("nv-stx-identity", "src/cert/bed_pki.rs", CA.to_owned()),
-            ("nv-stx-storage", "tests/support/bed.rs", CA.to_owned()),
-            ("nv-stx-storage", "tests/storage_acceptor.rs", CA.to_owned()),
-            ("nv-stx-lb", "tests/support/bed.rs", CA.to_owned()),
-            ("nv-stx-lb", "src/session.rs", lb_cfg_test),
+        for (pkg, src) in [
+            ("nv-stx-identity", CA.to_owned()),
+            ("nv-stx-storage", CA.to_owned()),
+            ("nv-stx-lb", CA.to_owned()),
+            ("nv-stx-lb", lb_cfg_test),
             (
-                "nv-stx-storage",
-                "src/main.rs",
+                "nv-stx-object-io",
                 "// tests build a BedCa::new scratch CA\n".to_owned(),
             ),
         ] {
-            let v = check(pkg, rel, &src);
-            assert!(v.is_empty(), "{pkg} {rel}: {v:?}");
+            let v = check(pkg, &src);
+            assert!(v.is_empty(), "{pkg}: {v:?}");
         }
-        // DENY: storage product code, a qualified path, an impl for the type, product code after a #[cfg(test)] item
-        // ends, nv-stx-lb product code, and nv-stx-object-io's tests (not a grantee)
-        let after_item = format!("#[cfg(test)]\nfn helper() {{}}\nfn product() {{ {CA} }}\n");
-        for (pkg, rel, src) in [
-            ("nv-stx-storage", "src/main.rs", CA.to_owned()),
-            (
-                "nv-stx-storage",
-                "src/acceptor.rs",
-                "let ca = <BedCa>::new(n, a, b);\n".to_owned(),
-            ),
-            (
-                "nv-stx-storage",
-                "src/acceptor.rs",
-                "trait Make { fn make(); }\nimpl Make for BedCa { fn make() { let _ = Self::new; } }\n"
-                    .to_owned(),
-            ),
-            ("nv-stx-storage", "src/serve.rs", after_item),
-            ("nv-stx-lb", "src/session.rs", CA.to_owned()),
-            ("nv-stx-object-io", "tests/support/bed.rs", CA.to_owned()),
+        // DENY: nv-stx-object-io (not a grantee), by a plain call, a qualified path and an impl for the type. The
+        // grantees' product-code DENY (storage `src/main.rs`, `<BedCa>::new` and `impl Make for BedCa` in storage
+        // `src/acceptor.rs`, storage product code after a #[cfg(test)] item, nv-stx-lb `src/session.rs`) moved to the
+        // compile oracle (INV-WS-66): probe R-GP2 names `BedCa::new` in the lb's `src/`, and the oracle builds every
+        // product target with `bed-test-pki` off
+        for src in [
+            CA,
+            "let ca = <BedCa>::new(n, a, b);\n",
+            "trait Make { fn make(); }\nimpl Make for BedCa { fn make() { let _ = Self::new; } }\n",
         ] {
-            let v = check(pkg, rel, &src);
-            assert!(v.iter().any(|e| e.contains("BedCa")), "{pkg} {rel}: {v:?}");
+            let v = check("nv-stx-object-io", src);
+            assert!(v.iter().any(|e| e.contains("BedCa")), "{src}: {v:?}");
         }
         // DENY: the finding names the row's constructor, never a hardwired `for_test`
-        let v = check("nv-stx-storage", "src/main.rs", CA);
+        let v = check("nv-stx-object-io", CA);
         assert!(
             v.iter()
                 .any(|e| e.contains("BedCa::new") && !e.contains("for_test")),
@@ -7004,174 +6773,161 @@ mod tests {
             let bad = ws(vec![cp019(), p]);
             assert!(check_dev_only_features(&bad, &l).has("INV-WS-40"), "{name}");
         }
-        // call sites. PRESERVE: CP-019 itself and storage's tests; DENY: storage's product code and lb's tests
-        let check =
-            |pkg: &str, rel: &str| dev_only_constructor_violations(pkg, rel, FIX, false, &l);
-        assert!(check("nv-stx-cp-019-tikv-metadata", "src/lb_adapter.rs").is_empty());
-        assert!(check("nv-stx-storage", "tests/skeleton.rs").is_empty());
-        assert!(!check("nv-stx-storage", "src/main.rs").is_empty());
-        assert!(!check("nv-stx-lb", "tests/gateway.rs").is_empty());
+        // call sites, the grant scan (SEAM-01 0.75). PRESERVE: CP-019 itself and storage; DENY: lb (its tests too) and
+        // object-io. Storage's product-code DENY (`src/main.rs`) moved to the compile oracle (INV-WS-66), probe R-GP3
+        let check = |pkg: &str| dev_only_grant_violations(pkg, FIX, &l);
+        assert!(check("nv-stx-cp-019-tikv-metadata").is_empty());
+        assert!(check("nv-stx-storage").is_empty());
+        assert!(!check("nv-stx-lb").is_empty());
+        assert!(!check("nv-stx-object-io").is_empty());
     }
 
-    /// CT-WS-23 (SEAM-01 0.39, #463 review F1): a `[mint.dev-only]` constructor is named only by its owner and in the
-    /// dev-only code of its grantees, whatever features a unified build turned on.
+    /// CT-WS-23 (SEAM-01 0.39, #463 review F1; since 0.75 the grant scan, which replaces
+    /// `ct_ws_23_dev_only_constructors_stay_in_dev_only_code`): a package that neither owns nor is granted a
+    /// `[mint.dev-only]` seal names its constructor in no file, whatever features a unified build turned on. The owner
+    /// and the grantees are not read, in any file: their product code is the compile oracle's (INV-WS-66), which
+    /// refuses the former DENY cases here (a grantee's product code: storage `src/lib.rs`, object-io product code after
+    /// a `#[cfg(test)]` item ends, `<AuthenticatedNamespaceAuthority>::for_test` in object-io `src/`) as probes
+    /// R-PEER-S (storage, the same kernel seal), R-GP1 (object-io after a `#[cfg(test)]` item), R-PAREN and R-ASSOC
+    /// (qualified and associated-type paths) and M1a-c. The rename DENY (`use … as A` in storage `tests/`, `type S = …`
+    /// in CP-019 `tests/`) is retired with the rename rule: each renames a seal its package is granted, and that
+    /// compiles in the package's lone test build too, so it guarded the retired name scan, not a policy (0.75 §7.3).
     #[test]
-    fn ct_ws_23_dev_only_constructors_stay_in_dev_only_code() {
+    fn ct_ws_23_dev_only_grants_decide_who_names_a_sealed_constructor() {
         const AUTH: &str =
             "let a = AuthenticatedNamespaceAuthority::for_test(s, e, p, f, g, v, n);\n";
         const SCOPE: &str = "let s = MetadataScope::for_test(parts);\n";
         let l = layers();
-        let check = |pkg: &str, rel: &str, src: &str, test_only: bool| {
-            dev_only_constructor_violations(pkg, rel, src, test_only, &l)
-        };
+        let check = |pkg: &str, src: &str| dev_only_grant_violations(pkg, src, &l);
         let in_cfg_test =
             |body: &str| format!("#[cfg(test)]\nmod tests {{\n    fn t() {{ {body} }}\n}}\n");
-        // PRESERVE: the owner anywhere; the grantees' tests, benches, examples, test-only files and #[cfg(test)] items
-        for (pkg, rel, src, test_only) in [
-            ("nv-stx-kernel", "src/authority.rs", AUTH.to_owned(), false),
-            ("nv-stx-storage", "tests/put_get.rs", AUTH.to_owned(), false),
-            (
-                "nv-stx-object-io",
-                "benches/engine.rs",
-                AUTH.to_owned(),
-                false,
-            ),
-            (
-                "nv-stx-object-io",
-                "examples/skeleton.rs",
-                AUTH.to_owned(),
-                false,
-            ),
-            (
-                "nv-stx-object-io",
-                "src/engine_tests.rs",
-                AUTH.to_owned(),
-                true,
-            ),
-            ("nv-stx-storage", "src/lib.rs", in_cfg_test(AUTH), false),
-            (
-                "nv-stx-metadata",
-                "src/authority.rs",
-                SCOPE.to_owned(),
-                false,
-            ),
-            (
-                "nv-stx-cp-019-tikv-metadata",
-                "src/authority_tests.rs",
-                SCOPE.to_owned(),
-                true,
-            ),
-            (
-                "nv-stx-cp-019-tikv-metadata",
-                "examples/tikv-pd-fit/scenarios.rs",
-                SCOPE.to_owned(),
-                false,
-            ),
+        // PRESERVE: the owners, and each grantee of the seal, in any file (no file kind is read)
+        for (pkg, src) in [
+            ("nv-stx-kernel", AUTH.to_owned()),
+            ("nv-stx-storage", AUTH.to_owned()),
+            ("nv-stx-storage", in_cfg_test(AUTH)),
+            ("nv-stx-object-io", AUTH.to_owned()),
+            ("nv-stx-metadata", SCOPE.to_owned()),
+            ("nv-stx-cp-019-tikv-metadata", SCOPE.to_owned()),
+            ("nv-stx-cp-019-tikv-metadata", in_cfg_test(SCOPE)),
         ] {
-            let v = check(pkg, rel, &src, test_only);
-            assert!(v.is_empty(), "{pkg} {rel}: {v:?}");
+            let v = check(pkg, &src);
+            assert!(v.is_empty(), "{pkg}: {src}: {v:?}");
         }
-        // DENY: product code of a non-grantee (the reviewer's probe: nv-stx-lb src/main.rs), a non-grantee's tests, a
-        // grantee's product code, product code after a #[cfg(test)] item ends, a grantee of the other seal
+        // PRESERVE, a changed expectation (0.75): a grantee's product code passes this scan; the compile oracle refuses
+        // it (probe R-PEER-S for storage, R-GP1 for object-io)
         let after_item = format!("#[cfg(test)]\nfn helper() {{}}\nfn product() {{ {AUTH} }}\n");
-        for (pkg, rel, src) in [
-            ("nv-stx-lb", "src/main.rs", AUTH.to_owned()),
-            ("nv-stx-lb", "tests/forge.rs", AUTH.to_owned()),
-            ("nv-stx-storage", "src/lib.rs", AUTH.to_owned()),
-            ("nv-stx-object-io", "src/engine.rs", after_item),
+        assert!(check("nv-stx-object-io", &after_item).is_empty());
+        // DENY: a non-grantee (the reviewer's probe: nv-stx-lb, product code and tests alike), a grantee of the other
+        // seal only (storage naming the metadata seal, CP-019 the kernel seal)
+        for (pkg, src) in [
+            ("nv-stx-lb", AUTH),
+            ("nv-stx-lb", SCOPE),
+            ("nv-stx-storage", SCOPE),
+            ("nv-stx-cp-019-tikv-metadata", AUTH),
             (
-                "nv-stx-object-io",
-                "src/x.rs",
-                "let a = <AuthenticatedNamespaceAuthority>::for_test(x);\n".to_owned(),
-            ),
-            ("nv-stx-storage", "tests/scope.rs", SCOPE.to_owned()),
-            (
-                "nv-stx-cp-019-tikv-metadata",
-                "tests/auth.rs",
-                AUTH.to_owned(),
+                "nv-stx-lb",
+                "let a = <AuthenticatedNamespaceAuthority>::for_test(x);\n",
             ),
         ] {
-            assert!(!check(pkg, rel, &src, false).is_empty(), "{pkg} {rel}");
+            assert!(!check(pkg, src).is_empty(), "{pkg}: {src}");
         }
         // DENY (#463 review F2): the routes that name no `Type::for_test` call: `Self::` in an impl for the type, a macro
-        // metavariable, and a function pointer; refused in nv-stx-lb, and in a grantee's product code
-        for (pkg, rel, src) in [
-            (
-                "nv-stx-lb",
-                "src/main.rs",
-                "trait Local { fn f(); }\nimpl Local for AuthenticatedNamespaceAuthority {\n    fn f() { let _ = Self::for_test; }\n}",
-            ),
-            (
-                "nv-stx-lb",
-                "src/main.rs",
-                "macro_rules! r { ($t:ty) => { <$t>::for_test } }",
-            ),
-            (
-                "nv-stx-storage",
-                "src/lib.rs",
-                "macro_rules! r { ($t:ident) => { $t::for_test(a) } }",
-            ),
-            (
-                "nv-stx-lb",
-                "src/main.rs",
-                "let f = AuthenticatedNamespaceAuthority::for_test;",
-            ),
+        // metavariable, and a function pointer, in nv-stx-lb
+        for src in [
+            "trait Local { fn f(); }\nimpl Local for AuthenticatedNamespaceAuthority {\n    fn f() { let _ = Self::for_test; }\n}",
+            "macro_rules! r { ($t:ty) => { <$t>::for_test } }",
+            "let f = AuthenticatedNamespaceAuthority::for_test;",
             // #463 review F4/F5: the constructor's name as a macro token, and a raw identifier
-            (
-                "nv-stx-lb",
-                "src/main.rs",
-                "macro_rules! call { ($c:ident) => { AuthenticatedNamespaceAuthority::$c } }",
-            ),
-            (
-                "nv-stx-lb",
-                "src/main.rs",
-                "let f = AuthenticatedNamespaceAuthority::r#for_test;",
-            ),
+            "macro_rules! call { ($c:ident) => { AuthenticatedNamespaceAuthority::$c } }",
+            "let f = AuthenticatedNamespaceAuthority::r#for_test;",
         ] {
-            assert!(!check(pkg, rel, src, false).is_empty(), "{pkg} {src}");
+            assert!(!check("nv-stx-lb", src).is_empty(), "{src}");
         }
-        // PRESERVE: `Self::` in an impl for the type, in a grantee's dev-only code
+        // PRESERVE: `Self::` in an impl for the type, in a grantee
         let v = check(
             "nv-stx-storage",
-            "tests/w.rs",
             "trait Local { fn f(); }\nimpl Local for AuthenticatedNamespaceAuthority { fn f() { let _ = Self::for_test; } }",
-            false,
         );
         assert!(v.is_empty(), "{v:?}");
-        // DENY (fail closed): a metavariable hides the type, so it counts against every seal; nv-stx-storage holds the
-        // kernel seal but not the metadata seal, so even its test-only file is refused, while CP-019 holds only the
-        // metadata seal and is refused the same way
+        // DENY (fail closed): a metavariable hides the type, so it counts against every seal the package does not hold;
+        // nv-stx-storage holds the kernel seal but not the metadata seal, CP-019 only the metadata seal, so both are
+        // refused, in any file
         for pkg in ["nv-stx-storage", "nv-stx-cp-019-tikv-metadata"] {
-            let v = check(
-                pkg,
-                "src/harness.rs",
-                "macro_rules! r { ($t:ty) => { <$t>::for_test } }",
-                true,
-            );
+            let v = check(pkg, "macro_rules! r { ($t:ty) => { <$t>::for_test } }");
             assert!(
                 v.iter().any(|e| e.contains("a macro metavariable")),
                 "{pkg}: {v:?}"
             );
         }
-        // DENY: a rename escapes a name scan, so it is refused outside the owner, in tests too
-        for (pkg, src) in [
-            (
-                "nv-stx-storage",
-                "use nv_stx_kernel::authority::AuthenticatedNamespaceAuthority as A;\n",
-            ),
-            (
-                "nv-stx-cp-019-tikv-metadata",
-                "type S = nv_stx_metadata::MetadataScope;\n",
-            ),
-        ] {
-            assert!(
-                !check(pkg, "tests/alias.rs", src, false).is_empty(),
-                "{pkg}"
-            );
-        }
+        // PRESERVE: the owner of every row with that constructor name (nv-stx-agent, the only `bed_probe_root` row) may
+        // write a metavariable route; DENY: any other package
+        assert!(
+            check(
+                "nv-stx-agent",
+                "macro_rules! r { ($t:ty) => { <$t>::bed_probe_root } }"
+            )
+            .is_empty()
+        );
+        assert!(
+            check(
+                "nv-stx-lb",
+                "macro_rules! r { ($t:ty) => { <$t>::bed_probe_root } }"
+            )
+            .iter()
+            .any(|e| e.contains("PlatformProber::bed_probe_root (a macro metavariable)"))
+        );
         // PRESERVE: a mention in a comment or string is not a call
         let quiet = "// AuthenticatedNamespaceAuthority::for_test is test-only\nlet s = \"MetadataScope::for_test\";\n";
-        assert!(check("nv-stx-lb", "src/main.rs", quiet, false).is_empty());
+        assert!(check("nv-stx-lb", quiet).is_empty());
+    }
+
+    /// CT-WS-23 (SEAM-01 0.75, /check-your-plan MED-3): the grant scan reads every file `check()` reads for a package,
+    /// and an unwalked `include!` target (a non-`.rs` file) as a file of the includer's package. DENY: nv-stx-lb (no
+    /// grant) naming `MetadataScope::for_test` in `src/main.rs`, in `tests/t.rs`, and in `src/gen.in` reached by
+    /// `include!`. PRESERVE: nv-stx-storage (a grantee of the kernel seal) naming `AuthenticatedPeer::for_test` in the
+    /// same three places.
+    #[test]
+    fn ct_ws_23_grant_scan_reads_walked_files_and_include_targets() {
+        let l = layers();
+        let run = |tag: &str, name: &str, call: &str| {
+            let root = pkg_dir(
+                tag,
+                &[
+                    (
+                        "p/src/main.rs",
+                        &format!("include!(\"gen.in\");\nfn main() {{ {call} }}\n"),
+                    ),
+                    ("p/src/gen.in", &format!("fn g() {{ {call} }}\n")),
+                    ("p/tests/t.rs", &format!("fn t() {{ {call} }}\n")),
+                ],
+            );
+            let f = check(&ws(vec![tree_pkg(&root, name, "p")]), &l);
+            let _ = std::fs::remove_dir_all(&root);
+            f.errors
+                .into_iter()
+                .filter(|e| e.contains("neither owns"))
+                .collect::<Vec<_>>()
+        };
+        let e = run(
+            "ws23-grant-deny",
+            "nv-stx-lb",
+            "let _ = MetadataScope::for_test;",
+        );
+        for want in [
+            "src/main.rs: nv-stx-lb reaches MetadataScope::for_test",
+            "tests/t.rs: nv-stx-lb reaches MetadataScope::for_test",
+            "gen.in (included from src/main.rs): nv-stx-lb reaches MetadataScope::for_test",
+        ] {
+            assert!(e.iter().any(|x| x.contains(want)), "{want}: {e:#?}");
+        }
+        assert_eq!(e.len(), 3, "{e:#?}");
+        let e = run(
+            "ws23-grant-keep",
+            "nv-stx-storage",
+            "let _ = AuthenticatedPeer::for_test;",
+        );
+        assert!(e.is_empty(), "{e:#?}");
     }
 
     /// CT-WS-23 (SEAM-01 0.39): which `src/` files count as test-only. `#[cfg(test)] mod x;` (plain or with
@@ -8760,11 +8516,14 @@ mod tests {
     }
 
     /// CT-WS-65 and CT-DM-12, MED-1 for the constructor seals (SEAM-01 0.53): the general `$a::$b` and `$(…)::*`
-    /// forms and the macro-argument rule cover the kernel-only (`ResolvedVersion::new`, `RequestContext::mint`) and
-    /// the `[mint.dev-only]` (`MetadataScope::for_test`) constructors too, since every seal scan reads [`scan_code`].
-    /// DENY in nv-stx-lb (no grant of any seal): each shape, definition and invocation. PRESERVE: `Foo::new()` in
-    /// `json!` and `thread_local!` (the real tree's uses), and `$t::new()` with no sealed name in sight is left to the
-    /// CT-DM-12 metavariable rule, which refuses it on its own.
+    /// forms and the macro-argument rule cover the kernel-only constructors (`ResolvedVersion::new`,
+    /// `RequestContext::mint`) too, since every seal scan reads [`scan_code`]. DENY in nv-stx-lb (no grant of any
+    /// seal): each shape, definition and invocation. PRESERVE: `Foo::new()` in `json!` and `thread_local!` (the real
+    /// tree's uses), and `$t::new()` with no sealed name in sight is left to the CT-DM-12 metavariable rule, which
+    /// refuses it on its own. Reduced in SEAM-01 0.75: the `[mint.dev-only]` rows (`p!(nv_stx_metadata MetadataScope
+    /// for_test; o)`, `$t $s for_test(o)`, `p!(nv_stx_identity BedCa new; d)`, `BedCa $s $f(d)`) and their pin over
+    /// [`DEV_ONLY_CONSTRUCTORS`] left this rule: the compiler refuses a pasted path to a sealed constructor in product
+    /// code (INV-WS-66, probe R-PASTE), and the changed expectation is asserted below.
     #[test]
     fn ct_ws_65_token_pasted_paths_cover_the_constructor_seals() {
         let l = layers();
@@ -8787,10 +8546,6 @@ mod tests {
                 "passes `RequestContext` into the macro `p!`",
             ),
             (
-                "let s = p!(nv_stx_metadata MetadataScope for_test; o);",
-                "passes `MetadataScope` into the macro `p!`",
-            ),
-            (
                 "let v = evil!(Foo :: new ; ResolvedVersion);",
                 "passes `ResolvedVersion` into the macro `evil!`",
             ),
@@ -8802,19 +8557,6 @@ mod tests {
                 "macro_rules! g { ($t:ident $s:tt) => { $t $s new(x) } }",
                 "right before `new`",
             ),
-            (
-                "macro_rules! g { ($t:ident $s:tt) => { $t $s for_test(o) } }",
-                "right before `for_test`",
-            ),
-            // #583's triple-shaped `DEV_ONLY_CONSTRUCTORS` (SEAM-01 0.49): `BedCa`'s constructor is `new`
-            (
-                "let c = p!(nv_stx_identity BedCa new; d);",
-                "passes `BedCa` into the macro `p!`",
-            ),
-            (
-                "macro_rules! g { ($s:tt $f:ident) => { BedCa $s $f(d) } }",
-                "right after `BedCa`",
-            ),
         ] {
             let e = paste(src);
             assert!(
@@ -8822,12 +8564,24 @@ mod tests {
                 "no `{needle}` for {src}: {e:#?}"
             );
         }
-        // every sealed constructor of both tables is a guarded name, and every sealed type a guarded qualifier, so a new
-        // `DEV_ONLY_CONSTRUCTORS` row cannot escape the paste rule by its constructor's name
+        // every sealed constructor of the kernel-only table is a guarded name, and every sealed type a guarded
+        // qualifier, so a new row cannot escape the paste rule by its constructor's name
         let types = sealed_type_names();
+        // SEAM-01 0.75: no `[mint.dev-only]` name is guarded here any more (the compile oracle is their guarantee), so
+        // the former DENY rows pass this rule; probe R-PASTE is where the compiler refuses the pasted path
         for DevOnlyConstructor { ty, ctor, .. } in DEV_ONLY_CONSTRUCTORS {
-            assert!(SEALED_FNS.contains(ctor), "{ty}::{ctor} not in SEALED_FNS");
-            assert!(types.contains(ty), "{ty} not a sealed type name");
+            assert!(!types.contains(ty), "{ty} is still a sealed type name");
+            if *ctor != "new" {
+                assert!(!SEALED_FNS.contains(ctor), "{ctor} is still in SEALED_FNS");
+            }
+        }
+        for src in [
+            "let s = p!(nv_stx_metadata MetadataScope for_test; o);",
+            "macro_rules! g { ($t:ident $s:tt) => { $t $s for_test(o) } }",
+            "macro_rules! g { ($s:tt $f:ident) => { BedCa $s $f(d) } }",
+        ] {
+            let e = paste(src);
+            assert!(e.is_empty(), "{src}: {e:#?}");
         }
         for (ty, ctor) in KERNEL_ONLY_CONSTRUCTORS {
             assert!(types.contains(ty), "{ty} not a sealed type name");
@@ -9014,7 +8768,9 @@ mod tests {
     /// CT-WS-65, MED-1 P4 in the INV-WS-40 constructor scans (SEAM-01 0.53): they read the same [`scan_code`] text, so
     /// a U+200E or U+200F between path segments (which the regex `\s` misses) no longer hides a kernel-only or a
     /// dev-only constructor. DENY: `RequestContext::\u{200E}mint` and `ResolvedVersion\u{200F}::new` in the lb, and
-    /// `MetadataScope::\u{200E}for_test` in nv-stx-storage's product code. PRESERVE: the same characters in a string.
+    /// `MetadataScope::\u{200E}for_test` in nv-stx-storage (not granted the metadata seal; since SEAM-01 0.75 the grant
+    /// scan, in any file; probe R-WS is the compiler's refusal of the same spelling in product code). PRESERVE: the
+    /// same characters in a string.
     #[test]
     fn ct_ws_65_pattern_white_space_in_the_constructor_scans() {
         let l = layers();
@@ -9025,15 +8781,14 @@ mod tests {
             let e = kernel_only_constructor_violations("nv-stx-lb", src);
             assert!(e.iter().any(|x| x.contains("kernel-only")), "{src}: {e:?}");
         }
-        let e = dev_only_constructor_violations(
+        let e = dev_only_grant_violations(
             "nv-stx-storage",
-            "src/lib.rs",
             "fn f() { let s = MetadataScope::\u{200E}for_test(o); }",
-            false,
             &l,
         );
         assert!(
-            e.iter().any(|x| x.contains("outside dev-only code")),
+            e.iter()
+                .any(|x| x.contains("reaches MetadataScope::for_test")),
             "{e:?}"
         );
         assert!(
@@ -11368,6 +11123,28 @@ mod tests {
             );
             assert_eq!(f.errors.len(), 1, "{case}: {f:?}");
         }
+        // DENY (SEAM-22 owner nv-stx7's condition, 5 November 2026): a `#[cfg(test)] #[path = "…"] mod tests;` is not
+        // the exemption. The walk marks its target test-only, but the include follow reaches the target from the
+        // product file as product code (an included file inherits its includer's kind), so rule (d) reads it and the
+        // literal is reported, exactly once, in either attribute order. Only the plain `#[cfg(test)] mod tests;` above
+        // exempts a file
+        for (tag, hierarchy) in [
+            (
+                "m1-kms-path-a",
+                "pub fn f() {}\n#[cfg(test)]\n#[path = \"hierarchy/tests.rs\"]\nmod tests;\n",
+            ),
+            (
+                "m1-kms-path-b",
+                "pub fn f() {}\n#[path = \"hierarchy/tests.rs\"]\n#[cfg(test)]\nmod tests;\n",
+            ),
+        ] {
+            let f = scan62(vec![kms(tag, hierarchy)]).findings;
+            assert!(
+                f.has("INV-WS-62: (d) nv-stx-kms-core: src/hierarchy/tests.rs (included from src/hierarchy.rs):1: product literal \"tpm-bundle\""),
+                "{tag}: {f:?}"
+            );
+            assert_eq!(f.errors.len(), 1, "{tag}: {f:?}");
+        }
         // the module follow reads no span either: a module declared inside an inline #[cfg(test)] module, in a file
         // only the follow reaches (beside a package-root `lib.rs`), is product code; paired, a `#[cfg(test)] mod x;`
         let agent = |tag: &str, lib: &str| {
@@ -11400,39 +11177,17 @@ mod tests {
 
     /// CT-WS-65, continuing CT-WS-23 (SEAM-01 0.73; /check-security MED-1 on #644 at 9bce625a): a `#[cfg(test)]` on a
     /// struct field, an enum variant or a blockless match arm excludes nothing from the INV-WS-40 scans, which once
-    /// gave it the span of the NEXT item's braces. DENY, each case on its own caller: the dev-only seal for its grantee
-    /// CP-019 (`dev_only_constructor_violations`), the kernel funnel in a product file (`kernel_funnel_violations`) and
-    /// the funnel file's shape (`kernel_ids_shape_violations`). PRESERVE: a `#[cfg(test)]` on a `mod`, a `fn`, an
-    /// `impl` and a `pub(crate) unsafe fn` behind a further attribute still excludes its item, each holding a sealed
-    /// call.
+    /// gave it the span of the NEXT item's braces. DENY, each case on its own caller: the kernel funnel in a product
+    /// file (`kernel_funnel_violations`) and the funnel file's shape (`kernel_ids_shape_violations`). PRESERVE: a
+    /// `#[cfg(test)]` on a `mod`, a `fn`, an `impl` and a `pub(crate) unsafe fn` behind a further attribute still
+    /// excludes its item, each holding a funnel draw. Reduced in SEAM-01 0.75: DENY 1-3 (the same three shapes before
+    /// `MetadataScope::for_test` in CP-019 product code, `dev_only_constructor_violations`) moved to the compile oracle
+    /// (INV-WS-66), probes M1a, M1b and M1c, which read no span; the dev-only PRESERVE moved to the funnel below, the
+    /// span reader's remaining caller.
     #[test]
     fn ct_ws_65_cfg_test_on_a_field_variant_or_arm_hides_no_sealed_call() {
-        const CP019: &str = "nv-stx-cp-019-tikv-metadata";
-        const CALL: &str = "pub fn f(p: u8) -> MetadataScope { MetadataScope::for_test(p) }\n";
         let l = layers();
         let mut misses = Vec::new();
-        // DENY 1-3: the grantee's product code, where the span alone decides
-        for (case, before) in [
-            (
-                "1 struct field",
-                "pub struct S {\n    #[cfg(test)]\n    pub a: u8,\n}\n",
-            ),
-            (
-                "2 enum variant",
-                "pub enum E {\n    #[cfg(test)]\n    A,\n    B,\n}\n",
-            ),
-            (
-                "3 blockless match arm",
-                "pub fn h(x: u8) -> u8 {\n    match x {\n        #[cfg(test)]\n        0 => 1,\n        _ => 2,\n    }\n}\n",
-            ),
-        ] {
-            let src = format!("{before}{CALL}");
-            if dev_only_constructor_violations(CP019, "src/lib.rs", &src, false, &l).is_empty() {
-                misses.push(format!(
-                    "DENY {case}: MetadataScope::for_test in CP-019 product code let through"
-                ));
-            }
-        }
         // DENY 4: the kernel funnel in a product file other than src/ids.rs (both of its product filters)
         let funnel = "pub struct S {\n    #[cfg(test)]\n    a: u8,\n}\npub fn f(e: &mut E) {\n    let _ = TypedId::<RequestKind>::generate(e);\n    let _ = crate::ids::mint::<Lb, RequestKind>(e);\n}\n";
         let e = kernel_funnel_violations("src/any.rs", funnel, false, &l);
@@ -11452,34 +11207,32 @@ mod tests {
                 "DENY 5 funnel shape: no \"declares 2 function(s)\": {e:?}"
             ));
         }
-        // PRESERVE: item-attached #[cfg(test)] still excludes its item, in the grantee and in the kernel
+        // PRESERVE: item-attached #[cfg(test)] still excludes its item from the kernel funnel
+        const DRAW: &str = "let _ = TypedId::<RequestKind>::generate(&mut C);";
         for (case, src) in [
             (
                 "mod",
-                "#[cfg(test)]\nmod tests {\n    fn t(p: u8) { let _ = MetadataScope::for_test(p); }\n}\n",
+                format!("#[cfg(test)]\nmod tests {{\n    fn t() {{ {DRAW} }}\n}}\n"),
             ),
             (
                 "fn",
-                "#[cfg(test)]\nfn helper(p: u8) { let _ = MetadataScope::for_test(p); }\n",
+                format!("#[cfg(test)]\nfn helper() {{\n    {DRAW}\n}}\n"),
             ),
             (
                 "unsafe fn behind an attribute",
-                "#[cfg(test)]\n#[allow(dead_code)]\npub(crate) unsafe fn h(p: u8) { let _ = MetadataScope::for_test(p); }\n",
+                format!(
+                    "#[cfg(test)]\n#[allow(dead_code)]\npub(crate) unsafe fn h() {{ {DRAW} }}\n"
+                ),
             ),
             (
                 "impl",
-                "pub struct S;\n#[cfg(test)]\nimpl S {\n    fn t(p: u8) { let _ = MetadataScope::for_test(p); }\n}\n",
+                format!("pub struct S;\n#[cfg(test)]\nimpl S {{\n    fn t() {{ {DRAW} }}\n}}\n"),
             ),
         ] {
-            let e = dev_only_constructor_violations(CP019, "src/lib.rs", src, false, &l);
+            let e = kernel_funnel_violations("src/any.rs", &src, false, &l);
             if !e.is_empty() {
-                misses.push(format!("PRESERVE {case}: refused: {e:?}"));
+                misses.push(format!("PRESERVE kernel {case}: refused: {e:?}"));
             }
-        }
-        let kept = "#[cfg(test)]\nfn helper() {\n    let _ = TypedId::<RequestKind>::generate(&mut C);\n}\n";
-        let e = kernel_funnel_violations("src/any.rs", kept, false, &l);
-        if !e.is_empty() {
-            misses.push(format!("PRESERVE kernel fn: refused: {e:?}"));
         }
         assert!(misses.is_empty(), "{misses:#?}");
     }
@@ -12677,12 +12430,25 @@ mod tests {
     }
 
     /// CT-WS-65, nv-stx5's CHANGES REQUESTED on #644 at 0a82c5c0 (SEAM-01 0.62, plan §8): a rename binding the scans
-    /// cannot read is a rename, in all three scans that read aliases (the `[mint.dev-only]` scan, the kernel-only
-    /// constructor scan, the issuer-marker scan). (U1) An alias whose right-hand side does not read as a path, either
-    /// because it never closes (a macro body: `item! { type X = path::Ty }`, `item!(type X = path::Ty);`) or because it
-    /// is not a path (`[Ty; 1]`), renames every sealed name it mentions. (U2) An alias named by a macro metavariable
-    /// (`type $n`) or a token-pasted name (`type [<X>]`) is read. PRESERVE: a plain alias and a direct call keep their
-    /// findings, and an unclosed alias of another type does not reach a later mention of the sealed one.
+    /// cannot read is a rename, in both scans that read aliases (the kernel-only constructor scan, the issuer-marker
+    /// scan). (U1) An alias whose right-hand side does not read as a path, either because it never closes (a macro body:
+    /// `item! { type X = path::Ty }`, `item!(type X = path::Ty);`) or because it is not a path (`[Ty; 1]`), renames
+    /// every sealed name it mentions. (U2) An alias named by a macro metavariable (`type $n`) or a token-pasted name
+    /// (`type [<X>]`) is read. PRESERVE: a plain alias and a direct call keep their findings, and an unclosed alias of
+    /// another type does not reach a later mention of the sealed one.
+    ///
+    /// Reduced in SEAM-01 0.75 (plan §7.3, /check-your-plan MED-2): the `[mint.dev-only]` scan read aliases too, and its
+    /// assertions here moved to the compile oracle (INV-WS-66), which refuses any product-code route that resolves to a
+    /// sealed constructor, however it is spelled or renamed: U1/U2 on `MetadataScope` and `LbAdapterFixture`, the plain
+    /// and chained aliases, the `[<Metadata Scope>]` pieces, a generic default, a qualified-path alias and a non-ASCII
+    /// alias (probe R-ALIAS, with P6 and N3b for a re-export); the dev-only rows of the macro-body and macro-argument
+    /// rules (probe R-PASTE; their non-ASCII form is kept below on `RequestContext`); CP-019's name-scan DENY by an
+    /// associated type, a generic parameter, `Self` or a lookalike root (probes R-ASSOC, R-GENP, R-SELF, R-UNROOT, R-META,
+    /// R-REP, P7, N5b, N5c); `s.for_test()` and `Other::for_test` in product code were the name scan's
+    /// over-approximation (no sealed constructor is reached, so the compiler rightly accepts them); the owner's own
+    /// product calls, which the compiler reverses to DENY (probe P5); and the #656 `FxHost` generic-argument block,
+    /// retired with `renames_beyond_generic_args`. Kept: the grant scan's DENY of typed spellings in a non-grantee and
+    /// its PRESERVE of a mention with no call.
     #[test]
     fn ct_ws_65_unreadable_alias_bindings_are_renames() {
         let l = layers();
@@ -12697,26 +12463,7 @@ mod tests {
                 format!("paste::paste! {{ type [<X>] = {path}; }}\n"),
             ]
         };
-        let dev = |pkg: &str, src: &str| {
-            dev_only_constructor_violations(pkg, "src/lib.rs", src, false, &l)
-        };
-        // DENY (U1, U2): the `[mint.dev-only]` scan, in a grantee's product code
-        for (path, ty) in [
-            ("nv_stx_metadata::MetadataScope", "MetadataScope"),
-            (
-                "nv_stx_cp_019_tikv_metadata::LbAdapterFixture",
-                "LbAdapterFixture",
-            ),
-        ] {
-            for src in shapes(path, ty) {
-                let src = format!("{src}fn f() {{ let _ = X::for_test(parts); }}\n");
-                let e = dev("nv-stx-storage", &src);
-                assert!(
-                    e.iter().any(|x| x.contains(&format!("renames {ty}"))),
-                    "{src}: {e:#?}"
-                );
-            }
-        }
+        let dev = |pkg: &str, src: &str| dev_only_grant_violations(pkg, src, &l);
         // DENY (U1, U2): the kernel-only constructor scan
         for src in shapes("nv_stx_types::context::RequestContext", "RequestContext") {
             let src = format!("{src}fn f(p: P) {{ let _ = X::mint(p); }}\n");
@@ -12734,15 +12481,7 @@ mod tests {
                 "{src}: {e:#?}"
             );
         }
-        // PRESERVE: a plain alias (A) and the direct call (E) keep their findings
-        let a = dev(
-            "nv-stx-storage",
-            "type X = nv_stx_metadata::MetadataScope;\nfn f() { let _ = X::for_test(p); }\n",
-        );
-        assert!(
-            a.iter().any(|x| x.contains("renames MetadataScope")),
-            "{a:#?}"
-        );
+        // DENY: the direct call, in a package not granted the metadata seal (the grant scan, SEAM-01 0.75)
         let e = dev(
             "nv-stx-storage",
             "fn f() { let _ = MetadataScope::for_test(p); }\n",
@@ -12775,47 +12514,14 @@ mod tests {
             "item! { type X = u8 }\nfn f(m: Lb) {}\n",
             "Lb"
         ));
-        // DENY (U1, XO probe 2): a token-pasted piece (`[<Metadata Scope>]`), where the name never appears whole; the
-        // sealed name in the header (a generic default) or behind a qualifier (an associated type's value)
-        for src in [
-            "paste::paste! { type [<X>] = [<Metadata Scope>]; }\nfn f() { let _ = X::for_test(p); }\n",
-            "paste::paste! { type X = nv_stx_metadata::[<Metadata Scope>]; }\nfn f() { let _ = X::for_test(p); }\n",
-            "type X<T = nv_stx_metadata::MetadataScope> = T;\nfn f() { let _ = <X>::for_test(p); }\n",
-            "impl Tr for L { type O = <Option<nv_stx_metadata::MetadataScope> as IntoIterator>::Item; }\n\
-             fn f() { let _ = <L as Tr>::O::for_test(p); }\n",
-        ] {
-            let e = dev("nv-stx-storage", src);
-            assert!(
-                e.iter().any(|x| x.contains("renames MetadataScope")),
-                "{src}: {e:#?}"
-            );
-        }
-        // DENY: a name a macro supplies is refused where it is written: among the invocation's arguments (a pasted path
-        // segment `nv_stx_metadata::$t`, a pasted type `$t`), or inside a non-owner's macro_rules! body (a type macro, a
-        // pasted `type` keyword), for a `[mint.dev-only]` type and a kernel-only one
+        // DENY: a name a macro supplies is refused where it is written: among the invocation's arguments, or inside a
+        // non-owner's macro_rules! body (a type macro), for a kernel-only type
         let paste = |pkg: &str, src: &str| token_paste_violations(pkg, src, &l);
         for (pkg, src, needle) in [
             (
                 "nv-stx-storage",
-                "macro_rules! m { ($t:ident) => { type X = nv_stx_metadata::$t; }; }\nm!(MetadataScope);\n",
-                "passes `MetadataScope` into the macro `m!`",
-            ),
-            (
-                "nv-stx-storage",
-                "macro_rules! m { ($t:ty) => { type X = $t; }; }\nm!(nv_stx_metadata::MetadataScope);\n",
-                "passes `MetadataScope` into the macro `m!`",
-            ),
-            (
-                "nv-stx-storage",
-                "macro_rules! m { () => { nv_stx_metadata::MetadataScope } }\ntype X = m!();\n\
-                 fn f() { let _ = X::for_test(p); }\n",
-                "names `MetadataScope` inside a macro_rules! body",
-            ),
-            (
-                "nv-stx-storage",
-                "macro_rules! k { ($kw:tt) => { $kw X = nv_stx_metadata::MetadataScope; } }\nk!(type);\n\
-                 fn f() { let _ = X::for_test(p); }\n",
-                "names `MetadataScope` inside a macro_rules! body",
+                "macro_rules! m { ($t:ty) => { type X = $t; }; }\nm!(nv_stx_types::context::RequestContext);\n",
+                "passes `RequestContext` into the macro `m!`",
             ),
             (
                 "nv-stx-lb",
@@ -12833,11 +12539,16 @@ mod tests {
             assert!(e.iter().any(|x| x.contains(needle)), "{pkg}: {src}: {e:#?}");
         }
         // PRESERVE: the owner of a `[mint.dev-only]` type names it in its own macro bodies (nv-stx-metadata's
-        // authority.rs); a macro body naming no sealed type
+        // authority.rs), and since SEAM-01 0.75 so may any package (no dev-only type is read here); a macro body naming
+        // no sealed type
         for (pkg, src) in [
             (
                 "nv-stx-metadata",
                 "macro_rules! m { () => { MetadataScope } }\n",
+            ),
+            (
+                "nv-stx-storage",
+                "macro_rules! m { () => { nv_stx_metadata::MetadataScope } }\n",
             ),
             (
                 "nv-stx-storage",
@@ -12850,22 +12561,6 @@ mod tests {
                 "{pkg}: {src}: {e:#?}"
             );
         }
-        // DENY (XO probe 1): a chain is refused at its first link, the alias that names the sealed type, wherever it is
-        let chain = "type A = nv_stx_metadata::MetadataScope;\ntype B = A;\nfn f() { let _ = B::for_test(p); }\n";
-        assert!(
-            dev("nv-stx-storage", chain)
-                .iter()
-                .any(|x| x.contains("renames MetadataScope")),
-            "{chain}"
-        );
-        assert!(
-            dev(
-                "nv-stx-storage",
-                "pub type A = nv_stx_metadata::MetadataScope;\n"
-            )
-            .iter()
-            .any(|x| x.contains("renames MetadataScope"))
-        );
         // PRESERVE: a pasted segment inside generic arguments (`TypedId<$kind>`, nv-stx-types' alias macro), and a
         // pasted associated type (nv-stx-metadata's `type Key = $key;`) in a file that names a sealed type elsewhere:
         // the alias itself never names it, and a word outside the alias's item is not read
@@ -12881,24 +12576,17 @@ mod tests {
         assert!(!renames_by_use_or_type("type X = (LbFixture, u8);", "Lb"));
         assert!(renames_by_use_or_type("type X = (Lb, u8);", "Lb"));
         // DENY (/check-security MED-1 on 543cdfe1): non-ASCII names, which rustc accepts: an alias, a macro_rules!
-        // definition and a macro invocation named `Ä`
-        let e = dev(
-            "nv-stx-storage",
-            "type Ä = nv_stx_metadata::MetadataScope;\nfn f() { let _ = Ä::for_test(p); }\n",
-        );
-        assert!(
-            e.iter().any(|x| x.contains("renames MetadataScope")),
-            "{e:#?}"
-        );
+        // definition and a macro invocation named `Ä` (since SEAM-01 0.75 on the kernel-only `RequestContext`; the
+        // `MetadataScope` alias is probe R-ALIAS's)
         assert!(renames("type Ä = RequestContext;", "RequestContext"));
         for (src, needle) in [
             (
-                "macro_rules! Ä { () => { nv_stx_metadata::MetadataScope } }\ntype X = Ä!();\n",
-                "names `MetadataScope` inside a macro_rules! body",
+                "macro_rules! Ä { () => { nv_stx_types::context::RequestContext } }\ntype X = Ä!();\n",
+                "names `RequestContext` inside a macro_rules! body",
             ),
             (
-                "macro_rules! Ä { ($t:ty) => { type X = $t; } }\nÄ!(nv_stx_metadata::MetadataScope);\n",
-                "passes `MetadataScope` into the macro `Ä!`",
+                "macro_rules! Ä { ($t:ty) => { type X = $t; } }\nÄ!(nv_stx_types::context::RequestContext);\n",
+                "passes `RequestContext` into the macro `Ä!`",
             ),
         ] {
             let e = paste("nv-stx-storage", src);
@@ -12907,15 +12595,15 @@ mod tests {
         // PRESERVE: a non-ASCII alias of a local type
         assert!(!renames("type Ä = Local;", "RequestContext"));
         // DENY (plan §8.2, /check-your-plan HIGH-1 and MED-1 on 543cdfe1): call spellings that name the type the
-        // patterns did not match (a leading `::` or parentheses in a qualified path, a turbofish on the type), and
-        // associated-type routes, through the typed patterns and the dev-only name rule
+        // patterns did not match (a leading `::` or parentheses in a qualified path, a turbofish on the type), through
+        // the typed patterns, in storage (not granted the metadata seal). The associated-type routes
+        // (`<<Option<…> as IntoIterator>::Item>::for_test`, `<T::Item>::for_test`) and `s.for_test()` reached only
+        // the retired name rule: in product code the compiler refuses them (probe R-ASSOC), and in a non-grantee's
+        // test code they are the grant scan's stated limit (SEAM-01 0.75 §3.5)
         for src in [
             "fn f() { let _ = <::nv_stx_metadata::MetadataScope>::for_test(p); }\n",
             "fn f() { let _ = <(nv_stx_metadata::MetadataScope)>::for_test(p); }\n",
             "fn f() { let _ = nv_stx_metadata::MetadataScope::<>::for_test(p); }\n",
-            "fn f() { let _ = <<Option<nv_stx_metadata::MetadataScope> as IntoIterator>::Item>::for_test(p); }\n",
-            "fn f<T: IntoIterator<Item = nv_stx_metadata::MetadataScope>>() { let _ = <T::Item>::for_test(p); }\n",
-            "fn f(s: S) { let _ = s.for_test(); }\n",
         ] {
             let e = dev("nv-stx-storage", src);
             assert!(!e.is_empty(), "{src}");
@@ -12950,8 +12638,9 @@ mod tests {
             "use nv_stx_kernel::ids::Lb::{self as M};",
             "Lb"
         ));
-        // PRESERVE: the name rule does not reach test code, a grantee's test keeps its typed allowance, and an owner's
-        // product code is not refused by name; a `fn for_test` definition is no call; `Lbas` is not `Lb as`
+        // PRESERVE: a grantee keeps its typed allowance, in an inline `#[cfg(test)]` item and anywhere else; a method
+        // named `for_test` on a value, the owner's own call and a `fn for_test` definition are no grant-scan finding;
+        // `Lbas` is not `Lb as`
         assert!(
             dev(
                 "nv-stx-storage",
@@ -12959,16 +12648,7 @@ mod tests {
             )
             .is_empty()
         );
-        assert!(
-            dev_only_constructor_violations(
-                "nv-stx-storage",
-                "tests/t.rs",
-                "fn f(s: S) { let _ = s.for_test(); }\n",
-                false,
-                &l
-            )
-            .is_empty()
-        );
+        assert!(dev("nv-stx-storage", "fn f(s: S) { let _ = s.for_test(); }\n").is_empty());
         assert!(
             dev(
                 "nv-stx-metadata",
@@ -12978,26 +12658,13 @@ mod tests {
         );
         assert!(dev("nv-stx-storage", "fn for_test() {}\n").is_empty());
         assert!(!renames_by_use_or_type("use x::{Lbas};", "Lb"));
-        // DENY (re-verify and /check-security LOW-2 on 251c0683): an owner of one `for_test` row is exempt for its own
-        // types only, so CP-019 product code reaching MetadataScope by an associated type, or a non-owned receiver, is
-        // refused; generic arguments on the type (`<Ty<>>::ctor`) for dev-only and kernel-only types; a `{self as X}`
-        // after an empty group (/check-security LOW-1)
-        let cp019 = |src: &str| dev("nv-stx-cp-019-tikv-metadata", src);
-        for src in [
-            "fn f() { let _ = <<Option<nv_stx_metadata::MetadataScope> as IntoIterator>::Item>::for_test(p); }\n",
-            "fn f() { let _ = <nv_stx_metadata::MetadataScope<>>::for_test(p); }\n",
-            "fn f(s: S) { let _ = s.for_test(); }\n",
-            "fn f() { let _ = Other::for_test(p); }\n",
-        ] {
-            assert!(!cp019(src).is_empty(), "{src}");
-        }
         // DENY (/check-gaps task 13): generic arguments on a dev-only type in a non-grantee's test code, where only the
         // typed patterns run; first, so a mutant of the typed patterns is measured here
         for src in [
             "fn f() { let _ = <nv_stx_metadata::MetadataScope<>>::for_test(p); }\n",
             "fn f() { let _ = <nv_stx_metadata::MetadataScope::<>>::for_test(p); }\n",
         ] {
-            let e = dev_only_constructor_violations("nv-stx-lb", "tests/t.rs", src, false, &l);
+            let e = dev("nv-stx-lb", src);
             assert!(
                 e.iter()
                     .any(|x| x.contains("reaches MetadataScope::for_test (a qualified path)")),
@@ -13016,14 +12683,18 @@ mod tests {
             "use nv_stx_types::context::RequestContext::{{}, self as R};",
             "RequestContext"
         ));
-        // DENY (gates on 6002f7fc): the issuer-marker half of `{…, self as X}` (/check-gaps task 14); an own type's name
-        // reached through a qualified path or after a non-ASCII byte, and `Self` in an impl for another type
-        // (/check-security LOW-1); `Ty::<>` inside a qualified path (/check-your-plan MED-1); generic arguments on a
-        // dev-only type in a non-grantee's test code, where only the typed patterns run (/check-gaps task 13)
+        // DENY (gates on 6002f7fc): the issuer-marker half of `{…, self as X}` (/check-gaps task 14)
         assert!(renames_by_use_or_type(
             "use nv_stx_kernel::ids::Lb::{{}, self as M};",
             "Lb"
         ));
+        // PRESERVE, a changed expectation (SEAM-01 0.75): CP-019 product code reaching `MetadataScope::for_test` (CP-019
+        // is granted that seal) or its own `LbAdapterFixture::for_test` through an associated type, a generic parameter,
+        // `Self` in an impl for another type, a lookalike own name or a pasted root. Each was the retired name rule's
+        // DENY (re-verify and /check-security LOW-2 on 251c0683, gates on 6002f7fc and 13c29ed9 and da4ef141); the grant
+        // scan does not read a grantee, and the compile oracle refuses each route in product code (INV-WS-66; probes
+        // R-ASSOC, R-GENP, R-SELF, R-UNROOT, R-META, R-REP, P7, N5b, N5c)
+        let cp019 = |src: &str| dev("nv-stx-cp-019-tikv-metadata", src);
         for src in [
             "pub trait Pick { type LbAdapterFixture; }\nfn f() { let _ = <W<nv_stx_metadata::MetadataScope> as Pick>::LbAdapterFixture::for_test(p); }\n",
             "impl Z { fn f() { let _ = <W<nv_stx_metadata::MetadataScope> as Pick>::LbAdapterFixture::for_test(p); } }\n",
@@ -13066,13 +12737,7 @@ mod tests {
             // /check-security N1 on da4ef141: the impl form, the parameter kept out of the trait's arguments
             "#[allow(non_camel_case_types)]\nimpl<#[cfg(all())] p: Pick<LbAdapterFixture = nv_stx_metadata::MetadataScope>> Mk<(p,)> for p::LbAdapterFixture { fn mk(x: u8) -> Self { Self::for_test(x) } }\n",
         ] {
-            assert!(
-                cp019(src)
-                    .iter()
-                    .any(|x| x.contains("calls `for_test` in product code")),
-                "{src}: {:#?}",
-                cp019(src)
-            );
+            assert!(cp019(src).is_empty(), "{src}: {:#?}", cp019(src));
         }
         for src in [
             "fn f(p: P) { let _ = <RequestContext::<>>::mint(p); }\n",
@@ -13085,167 +12750,21 @@ mod tests {
                 "{src}"
             );
         }
-        // PRESERVE: the owner's own type, bare or by a root-anchored path, in its product code (0.62 §8.8: `Self` and an
-        // unrooted module path are refused; the eight fixtures moved to DENY are in
-        // `ct_ws_65_owner_receiver_is_bare_or_rooted`)
-        for src in [
-            "fn f() { let _ = LbAdapterFixture::for_test(p); }\n",
-            "fn f() { let _ = crate::test_doubles::LbAdapterFixture::for_test(p); }\n",
-            "fn f() -> LbAdapterFixture { ::nv_stx_cp_019_tikv_metadata::LbAdapterFixture::for_test(p) }\n",
-            // /check-your-plan LOW-C on da4ef141: a path head after `<` is no generic parameter
-            "fn f(o: Option<crate::test_doubles::FixtureParts>) -> LbAdapterFixture { crate::test_doubles::LbAdapterFixture::for_test(p) }\n",
-        ] {
-            assert!(cp019(src).is_empty(), "{src}: {:#?}", cp019(src));
-        }
-        // A dev-only type named only as a generic argument of an alias (the rebase onto e448fe34, #656's storage test
-        // file). PRESERVE: a grantee's dev-target or test-only file. DENY: the same alias in the grantee's product code
-        // and in a non-grantee's test file; in the grantee's test file, an alias whose path, own generics or unreadable
-        // right-hand side names the type, and a `use … as`
-        let fx = "type FxHost = MetaHost<&'static LbAdapterFixture, u8>;\n";
-        let renamed = |pkg: &str, rel: &str, src: &str, test_only: bool| {
-            dev_only_constructor_violations(pkg, rel, src, test_only, &l)
-                .iter()
-                .any(|x| x.contains("renames LbAdapterFixture"))
-        };
-        assert!(!renamed(
-            "nv-stx-storage",
-            "src/meta_host/tests.rs",
-            fx,
-            true
-        ));
-        assert!(!renamed("nv-stx-storage", "tests/t.rs", fx, false));
-        assert!(renamed("nv-stx-storage", "src/meta_host.rs", fx, false));
-        assert!(renamed("nv-stx-lb", "tests/t.rs", fx, false));
-        for src in [
-            "type S = nv_stx_cp_019_tikv_metadata::LbAdapterFixture;\n",
-            "type S = &'static LbAdapterFixture;\n",
-            "type X<T = LbAdapterFixture> = T;\n",
-            "type U = (LbAdapterFixture, u8);\n",
-            "type W = <Wrap<LbAdapterFixture> as Pick>::Out;\n",
-            "item! { type X = LbAdapterFixture }\n",
-            "use nv_stx_cp_019_tikv_metadata::LbAdapterFixture as F;\n",
-            "use nv_stx_cp_019_tikv_metadata::LbAdapterFixture::{{}, self as F};\n",
-            "type X = MetaHost<[<LbAdapter Fixture>]>;\n",
-        ] {
-            assert!(renamed("nv-stx-storage", "tests/t.rs", src, false), "{src}");
-        }
+        // The owner's own product calls (the former PRESERVE, bare or root-anchored) are the compiler's DENY since 0.75
+        // (probe P5); the #656 `FxHost` generic-argument block (a grantee's test-file alias) is retired with
+        // `renames_beyond_generic_args`, since the grant scan reads no rename
     }
 
-    /// CT-WS-65, SEAM-01 0.62 plan §8.8 (the two-strike reframe after the gates on 64fd380a): in product code, an owner's
-    /// receiver of a distinctive `[mint.dev-only]` constructor is its own row type written bare (`Own::ctor`) or by a
-    /// root-anchored module path (`crate::`, `self::`, `super::`, a leading `::`), whose root starts like a bare name.
-    /// Rust never resolves a generic parameter, `Self` or an associated type through such a root, so no parameter or
-    /// impl reader is needed. DENY: `Self`, an unrooted path and every probe reported at 64fd380a. PRESERVE: the bare
-    /// form and each root, in CP-019 and in the agent's row.
-    #[test]
-    fn ct_ws_65_owner_receiver_is_bare_or_rooted() {
-        let l = layers();
-        let check = |pkg: &str, src: &str| {
-            dev_only_constructor_violations(pkg, "src/lib.rs", src, false, &l)
-        };
-        let refused = |pkg: &str, src: &str, ctor: &str| {
-            check(pkg, src)
-                .iter()
-                .any(|x| x.contains(&format!("calls `{ctor}` in product code")))
-        };
-        // DENY, red first: the eight former PRESERVE fixtures (`Self` in an own impl; an unrooted module path)
-        let moved = [
-            "impl LbAdapterFixture { fn g() -> Self { Self::for_test(p) } }\n",
-            "fn f(o: Option<u8>) { match o { Some(p) => test_doubles::LbAdapterFixture::for_test(p), None => g() } }\n",
-            "impl Clone for LbAdapterFixture { fn clone(&self) -> Self { Self::for_test(p) } }\n",
-            "impl<'a> Tr<'a, [u8; 2]> for test_doubles::LbAdapterFixture { fn g() -> Self { Self::for_test(p) } }\n",
-            "#[cfg(feature = \"x\")]\nimpl LbAdapterFixture { fn g() -> Self { Self::for_test(p) } }\n",
-            "mod a { impl<T> LbAdapterFixture { fn g() -> Self { Self::for_test(p) } } }\n",
-            "fn f<T: Tr>(x: T) -> LbAdapterFixture { test_doubles::LbAdapterFixture::for_test(p) }\n",
-            "impl<'a, T: Copy> Tr<'a, T> for crate::test_doubles::LbAdapterFixture { fn g() -> Self { Self::for_test(p) } }\n",
-        ];
-        // DENY, red first: the probes reported at 64fd380a
-        let reported = [
-            // /check-your-work HIGH-1: a `macro_rules!` written in an own impl expands `Self` elsewhere
-            "impl LbAdapterFixture { pub fn f() { macro_rules! mk { ($p:expr) => { Self::for_test($p) }; } #[allow(non_local_definitions)] impl Mk for Id<nv_stx_metadata::authority::MetadataScope> { fn mk(p: u8) -> Self { mk!(p) } } } }\n",
-            // /check-your-work HIGH-2: a `]` inside a parameter's attribute (fn and impl forms)
-            "#[allow(non_camel_case_types)]\npub fn f<#[cfg_attr(any(), x([]))] pz>(t: u8) -> pz::LbAdapterFixture where pz: Pick<LbAdapterFixture = nv_stx_metadata::authority::MetadataScope> { pz::LbAdapterFixture::for_test(t) }\n",
-            "#[allow(non_camel_case_types)]\nimpl<#[cfg_attr(any(), x([]))] qz: Pick<LbAdapterFixture = nv_stx_metadata::authority::MetadataScope>> Mk<(qz,)> for qz::LbAdapterFixture { fn mk(t: u8) -> Self { Self::for_test(t) } }\n",
-            // /check-security N4: `r#impl`/`r#for` read as an own impl header (return position and a tuple)
-            "pub mod r#for { pub trait LbAdapterFixture {} }\nimpl MkA for Id<nv_stx_metadata::authority::MetadataScope> { fn mka(p: u8) -> impl r#for ::LbAdapterFixture { Self::for_test(p) } }\n",
-            "impl MkA for Id<nv_stx_metadata::authority::MetadataScope> { fn mka(p: u8) -> Self { let r#impl = 0u8; let (_, v) = (r#impl, r#for ::LbAdapterFixture { y: Self::for_test(p) }); v.y } }\n",
-            // /check-gaps partial (= /check-your-plan MED-1): a parameter after an unbounded one
-            "pub fn f<T, _P: Pick<LbAdapterFixture = nv_stx_metadata::MetadataScope>>(p: u8) { let _ = _P::LbAdapterFixture::for_test(p); }\n",
-            "#[allow(non_camel_case_types)]\npub fn f<T, p: Pick<LbAdapterFixture = nv_stx_metadata::MetadataScope>>(x: u8) { let _ = p::LbAdapterFixture::for_test(x); }\n",
-            "impl<T, _P: Pick<LbAdapterFixture = nv_stx_metadata::MetadataScope>> Mk<(T, _P)> for _P::LbAdapterFixture { fn mk(x: u8) -> Self { Self::for_test(x) } }\n",
-            "#[allow(non_camel_case_types)]\npub fn f<T, #[cfg(all())] p: Pick<LbAdapterFixture = nv_stx_metadata::MetadataScope>>(x: u8) { let _ = p::LbAdapterFixture::for_test(x); }\n",
-            "pub fn f<'a, T, _P: Pick<LbAdapterFixture = nv_stx_metadata::MetadataScope>>(p: &'a u8) { let _ = _P::LbAdapterFixture::for_test(p); }\n",
-            // /check-your-plan LOW-1: the receiver in a macro body whose call site (another file) declares `p`
-            "#[macro_export]\nmacro_rules! mk644 { ($x:expr) => { p::LbAdapterFixture::for_test($x) }; }\n",
-        ];
-        // DENY, falsified by mutants (already refused before §8.8): a metavariable named like a root (plan check
-        // HIGH-1 on d017f6ff; M-DROOT), with white space or a comment between `$` and the root (re-verify MED-B;
-        // M-DWS), and an upper-case segment after a root (M-SEGUP)
-        let rooted_lookalikes = [
-            "macro_rules! via_super { ($super:ident) => { is_md($super::LbAdapterFixture::for_test) } }\n",
-            "macro_rules! via_self { ($self:ident) => { is_md($self::LbAdapterFixture::for_test) } }\n",
-            "macro_rules! sp { ($super:ident) => { is_md($ super::LbAdapterFixture::for_test) } }\n",
-            "macro_rules! sp { ($super:ident) => { is_md($/* c */super::LbAdapterFixture::for_test) } }\n",
-            "macro_rules! sp { ($self:ident) => { is_md($\nself::LbAdapterFixture::for_test) } }\n",
-            "fn f() { let _ = crate::T::LbAdapterFixture::for_test(p); }\n",
-        ];
-        // DENY, red first (§8.9, the gates on ccee27b4: /check-your-work HIGH-1, /check-your-plan HIGH-1): a token the
-        // macro supplies before the path's leftmost segment. A repetition ends in `*`, `+` or `?` (M-KLEENE); a group
-        // in `)` or `]` (M-CLOSE, paste's `[<$s>]`); a metavariable is an identifier after `$` (M-META); and a leading
-        // `::` needs a segment before the own name (M-GLOB0)
-        let pasted_prefixes = [
-            "macro_rules! k { ($($s:ident)?; $x:expr) => { $($s::)?LbAdapterFixture::for_test($x) }; }\n",
-            "macro_rules! k { ($($s:ident)+; $x:expr) => { $($s::)+LbAdapterFixture::for_test($x) }; }\n",
-            "macro_rules! k { ($($s:tt)*; $x:expr) => { $($s)*::LbAdapterFixture::for_test($x) }; }\n",
-            "macro_rules! k { ($($s:tt)*; $x:expr) => { $( $s )* :: m :: LbAdapterFixture::for_test($x) }; }\n",
-            "macro_rules! k { ($($s:tt),*; $x:expr) => { $($s),* LbAdapterFixture::for_test($x) }; }\n",
-            "macro_rules! k { ($s:tt $c:tt) => { $s $c LbAdapterFixture::for_test(1) }; }\n",
-            "macro_rules! k { ($s:ident) => { paste::paste! { [<$s>]::m::LbAdapterFixture::for_test(1) } }; }\n",
-            "fn f() { let _ = (a)::m::LbAdapterFixture::for_test(p); }\n",
-            "fn f() { let _ = ::LbAdapterFixture::for_test(p); }\n",
-        ];
-        // every DENY is checked before the assertion, so a red run names each source the scan lets through
-        let passed: Vec<&str> = moved
-            .iter()
-            .chain(reported.iter())
-            .chain(rooted_lookalikes.iter())
-            .chain(pasted_prefixes.iter())
-            .filter(|src| !refused("nv-stx-cp-019-tikv-metadata", src, "for_test"))
-            .copied()
-            .collect();
-        assert!(passed.is_empty(), "not refused: {passed:#?}");
-        // PRESERVE: the bare form and each root, after `=` and after `=>` (the re-verify of d017f6ff MED-2: the `=>`
-        // exception), in CP-019 product code
-        for src in [
-            "fn f() { let _ = LbAdapterFixture::for_test(p); }\n",
-            "fn f() { let _ = crate::test_doubles::LbAdapterFixture::for_test(p); }\n",
-            "fn f() { let _ = self::test_doubles::LbAdapterFixture::for_test(p); }\n",
-            "fn f() { let _ = super::super::m::LbAdapterFixture::for_test(p); }\n",
-            "fn f() -> LbAdapterFixture { ::nv_stx_cp_019_tikv_metadata::LbAdapterFixture::for_test(p) }\n",
-            "fn f(o: Option<u8>) { match o { Some(p) => LbAdapterFixture::for_test(p), None => g() } }\n",
-            "fn f(o: Option<u8>) { match o { Some(p) => crate::test_doubles::LbAdapterFixture::for_test(p), None => g() } }\n",
-            // §8.9: the bytes a written path follows
-            "fn f() { g(LbAdapterFixture::for_test(p)); }\n",
-            "fn f() { g(a, LbAdapterFixture::for_test(p)); }\n",
-            "fn f() -> LbAdapterFixture { LbAdapterFixture::for_test(p) }\n",
-            "fn f() { let c = |p| LbAdapterFixture::for_test(p); }\n",
-            "fn f() -> LbAdapterFixture { return LbAdapterFixture::for_test(p); }\n",
-            "fn f() -> S { S { a: 1, ..LbAdapterFixture::for_test(p) } }\n",
-            "fn f() { let _ = ::nv_stx_cp_019_tikv_metadata::m::LbAdapterFixture::for_test(p); }\n",
-        ] {
-            let v = check("nv-stx-cp-019-tikv-metadata", src);
-            assert!(v.is_empty(), "{src}: {v:#?}");
-        }
-        // PRESERVE: the agent's row, as serve.rs spells it since §8.8; DENY: its former unrooted spelling, and a
-        // repetition before a leading `::` (§8.9)
-        let agent_rooted = "let prober = match r { Some(root) => super::probe::PlatformProber::bed_probe_root(root), None => g() };\n";
-        let v = check("nv-stx-agent", agent_rooted);
-        assert!(v.is_empty(), "{v:#?}");
-        let agent_unrooted = "let prober = match r { Some(root) => probe::PlatformProber::bed_probe_root(root), None => g() };\n";
-        assert!(refused("nv-stx-agent", agent_unrooted, "bed_probe_root"));
-        let agent_pasted = "macro_rules! k { ($($p:tt)?; $r:expr) => { $($p)?::PlatformProber::bed_probe_root($r) }; }\n";
-        assert!(refused("nv-stx-agent", agent_pasted, "bed_probe_root"));
-    }
+    // SEAM-01 0.75 (plan §5.5, §7.3): `ct_ws_65_owner_receiver_is_bare_or_rooted` is deleted with the owner-receiver
+    // rule it tested (`dev_only_name_sites`, `rooted_receiver_start`). Every DENY it held was an owner's own product
+    // code (CP-019 naming `LbAdapterFixture::for_test`, the agent `PlatformProber::bed_probe_root`) that the compile
+    // oracle now refuses whatever the receiver (INV-WS-66): probes R-SELF (`Self::for_test` in the owner's impl),
+    // R-UNROOT (an unrooted module path), R-META (a metavariable named like a root), R-REP (a repetition before the row
+    // name), R-GENP (the 64fd380a generic-parameter set), R-AGENT (`Self::bed_probe_root` outside the agent's gate) and
+    // P5 (the owner's own bare call) in `tools/xtask/fixtures/compile-oracle/probes.toml`, pinned by
+    // `oracle::probes::tests::ct_ws_76_probe_set_is_complete`. Its PRESERVE (the bare and root-anchored own calls) is
+    // reversed: the compiler grants no owner exemption, and the one real owner product call (the agent's `serve.rs`)
+    // sits under `#[cfg(feature = "bed-probe-root")]`, which both oracle runs leave off.
 
     /// CT-WS-65, /check-security MED-2 x6p on #614 (SEAM-01 0.53, plan §17.2 T4): the `mod x;` children of a file
     /// reached by `#[path]` or `include!` are read, recursively, as rustc resolves them. DENY through `check()`: the
