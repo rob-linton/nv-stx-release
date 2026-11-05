@@ -1,8 +1,9 @@
 //! CT-EXT-21 (unit half, session layer): broker `BrokerSession` and the SDK worker loop over a real
 //! `SOCK_SEQPACKET` socket pair (SEAM-16 0.3 §3.12.1-§3.12.3), with the `rust-multi-hook` template's hooks as the
 //! worker. Every refusal is paired with the normal sequence succeeding. The session checks the kernel-attached
-//! credentials of every worker message: the in-process worker threads are expected as `this_process()`, and
-//! `hello_from_unexpected_peer_is_refused` shows the check refuses another pid.
+//! credentials of every worker message: the in-process worker threads are expected as `this_process()` (this file's
+//! test helper; the library has no such constructor since SEAM-16 0.23), and `hello_from_unexpected_peer_is_refused`
+//! shows the check refuses another pid.
 //!
 //! Not proven here: spawn and sandboxing of a real worker, and fd 3 adoption under a supervisor (`sandbox::spawn`
 //! tests prove spawn and the per-process credential check; the full worker under every control is slice 4 on the
@@ -26,6 +27,14 @@ use nv_stx_plugin_sdk_rt::proto as wp;
 use nv_stx_plugin_sdk_rt::session::{self, Exit, SessionFault, WorkerConfig};
 use prost::Message;
 use rustix::net::{AddressFamily, SocketFlags, SocketType, socketpair};
+
+/// This process: the in-process worker threads send with the process's own pid and uid.
+fn this_process() -> ExpectedPeer {
+    ExpectedPeer {
+        pid: rustix::process::getpid().as_raw_nonzero().get(),
+        uid: rustix::process::getuid().as_raw(),
+    }
+}
 
 /// The template's worker source, which is also the M0 sample validator.
 #[allow(dead_code)] // `plugin!` generates a `main` that this test does not call
@@ -184,8 +193,7 @@ fn ct_ext_21_session_end_to_end() {
             &cfg(),
         )
     });
-    let mut s =
-        BrokerSession::start(b, &offer(), HELLO_DEADLINE, &ExpectedPeer::this_process()).unwrap();
+    let mut s = BrokerSession::start(b, &offer(), HELLO_DEADLINE, &this_process()).unwrap();
     assert_eq!(s.agreed().rpc_version, 1);
     // SEAM-16 INV-EXT-18: the same worker denies the request without dataset-id ...
     assert_eq!(
@@ -236,7 +244,7 @@ fn ct_ext_21_launch_nonce_and_digest_mismatch() {
             },
             expect_session_error,
         );
-        let err = BrokerSession::start(b, &offer(), HELLO_DEADLINE, &ExpectedPeer::this_process())
+        let err = BrokerSession::start(b, &offer(), HELLO_DEADLINE, &this_process())
             .err()
             .unwrap();
         assert_eq!(err, StartFailure::Refused(want), "{case}");
@@ -246,9 +254,7 @@ fn ct_ext_21_launch_nonce_and_digest_mismatch() {
     // paired positive: the echoing fake is accepted
     let (b, w) = pair();
     let fake = fake_worker(w, good_hello, consume_ack);
-    assert!(
-        BrokerSession::start(b, &offer(), HELLO_DEADLINE, &ExpectedPeer::this_process()).is_ok()
-    );
+    assert!(BrokerSession::start(b, &offer(), HELLO_DEADLINE, &this_process()).is_ok());
     fake.join().unwrap();
 }
 
@@ -270,8 +276,7 @@ fn ext_worker_crash_is_fail_closed() {
         .unwrap();
         let _ = read(s).unwrap();
     });
-    let mut s =
-        BrokerSession::start(b, &offer(), HELLO_DEADLINE, &ExpectedPeer::this_process()).unwrap();
+    let mut s = BrokerSession::start(b, &offer(), HELLO_DEADLINE, &this_process()).unwrap();
     assert_eq!(
         s.invoke(hook("put.admit"), ctx(), md(&[]), Duration::from_secs(2)),
         Ok(GateOutcome::Continue)
@@ -295,8 +300,7 @@ fn ext_hook_timeout_is_fail_closed() {
             &cfg(),
         )
     });
-    let mut s =
-        BrokerSession::start(b, &offer(), HELLO_DEADLINE, &ExpectedPeer::this_process()).unwrap();
+    let mut s = BrokerSession::start(b, &offer(), HELLO_DEADLINE, &this_process()).unwrap();
     // paired positive: a fast hook meets its deadline
     assert_eq!(
         s.invoke(
@@ -370,8 +374,7 @@ fn unspecified_decision_is_indeterminate() {
         ))
         .unwrap();
     });
-    let mut s =
-        BrokerSession::start(b, &offer(), HELLO_DEADLINE, &ExpectedPeer::this_process()).unwrap();
+    let mut s = BrokerSession::start(b, &offer(), HELLO_DEADLINE, &this_process()).unwrap();
     let mut go = || s.invoke(hook("put.admit"), ctx(), md(&[]), Duration::from_secs(2));
     assert_eq!(
         go(),
@@ -437,8 +440,7 @@ fn ct_ext_21_direction_and_stream_rules_broker() {
     for (case, hello) in bad_hellos {
         let (b, w) = pair();
         let fake = fake_worker(w, hello, expect_session_error);
-        let err =
-            BrokerSession::start(b, &offer(), HELLO_DEADLINE, &ExpectedPeer::this_process()).err();
+        let err = BrokerSession::start(b, &offer(), HELLO_DEADLINE, &this_process()).err();
         assert!(
             matches!(err, Some(StartFailure::Protocol(_))),
             "{case}: {err:?}"
@@ -461,8 +463,7 @@ fn ct_ext_21_direction_and_stream_rules_broker() {
         .unwrap();
         expect_session_error(s);
     });
-    let mut s =
-        BrokerSession::start(b, &offer(), HELLO_DEADLINE, &ExpectedPeer::this_process()).unwrap();
+    let mut s = BrokerSession::start(b, &offer(), HELLO_DEADLINE, &this_process()).unwrap();
     assert_eq!(
         s.invoke(hook("put.admit"), ctx(), md(&[]), Duration::from_secs(2)),
         Err(ExtError::WorkerCrashed)
@@ -605,8 +606,7 @@ fn worker_ping_is_answered_during_an_invocation() {
         ))
         .unwrap();
     });
-    let mut s =
-        BrokerSession::start(b, &offer(), HELLO_DEADLINE, &ExpectedPeer::this_process()).unwrap();
+    let mut s = BrokerSession::start(b, &offer(), HELLO_DEADLINE, &this_process()).unwrap();
     // the PING does not end the invocation: the result that follows it is still delivered
     assert_eq!(
         s.invoke(hook("put.admit"), ctx(), md(&[]), Duration::from_secs(2)),
@@ -620,7 +620,7 @@ fn hello_from_unexpected_peer_is_refused() {
     // the worker thread sends with this process's credentials, but the broker expects another pid
     let (b, w) = pair();
     let fake = fake_worker(w, good_hello, expect_session_error);
-    let me = ExpectedPeer::this_process();
+    let me = this_process();
     let other = ExpectedPeer {
         pid: me.pid + 1,
         ..me

@@ -33,14 +33,6 @@ pub struct ExpectedPeer {
 }
 
 impl ExpectedPeer {
-    /// This process: an in-process worker thread reports the process's own pid and uid (tests).
-    pub fn this_process() -> ExpectedPeer {
-        ExpectedPeer {
-            pid: rustix::process::getpid().as_raw_nonzero().get(),
-            uid: rustix::process::getuid().as_raw(),
-        }
-    }
-
     /// Whether `creds` identify this peer. Missing credentials never match.
     pub fn matches(&self, creds: Option<PeerCreds>) -> bool {
         // SEAM-16 INV-EXT-59: the session belongs to the process the supervisor launched, and to no other sender.
@@ -81,6 +73,14 @@ pub fn recv_with_creds(s: &UnixDatagram, buf: &mut [u8]) -> io::Result<(usize, O
 mod tests {
     use super::*;
 
+    /// This process: an in-process sender reports the process's own pid and uid. Test code only (SEAM-16 0.23).
+    fn this_process() -> ExpectedPeer {
+        ExpectedPeer {
+            pid: rustix::process::getpid().as_raw_nonzero().get(),
+            uid: rustix::process::getuid().as_raw(),
+        }
+    }
+
     #[test]
     fn credentials_identify_the_sender_process() {
         let (a, b) = UnixDatagram::pair().unwrap();
@@ -90,9 +90,9 @@ mod tests {
         let (n, creds) = recv_with_creds(&a, &mut buf).unwrap();
         assert_eq!(n, 1);
         // positive: this process sent it
-        assert!(ExpectedPeer::this_process().matches(creds));
+        assert!(this_process().matches(creds));
         // negative: another pid or uid, or no credentials at all, never matches
-        let me = ExpectedPeer::this_process();
+        let me = this_process();
         assert!(
             !ExpectedPeer {
                 pid: me.pid + 1,
@@ -108,5 +108,52 @@ mod tests {
             .matches(creds)
         );
         assert!(!me.matches(None));
+    }
+
+    /// Every `.rs` file under `dir`, recursively.
+    fn rust_sources(dir: &std::path::Path, out: &mut Vec<std::path::PathBuf>) {
+        for e in std::fs::read_dir(dir).unwrap() {
+            let p = e.unwrap().path();
+            if p.is_dir() {
+                rust_sources(&p, out);
+            } else if p.extension().is_some_and(|x| x == "rs") {
+                out.push(p);
+            }
+        }
+    }
+
+    /// Rule (SEAM-16 0.23, §3.12.1): the in-process test peer (`this_process`, the process's own pid and uid) is test code
+    /// only. No product source under this crate's `src/` defines it; the one definition allowed is this module's
+    /// helper, after peer.rs's `#[cfg(test)] mod tests`. The compiler is the stronger oracle for callers (a product
+    /// caller fails to build once the item is gone); this pins the definition itself.
+    #[test]
+    fn this_process_is_defined_only_in_test_code() {
+        let src = std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("src");
+        let mut files = Vec::new();
+        rust_sources(&src, &mut files);
+        // NO DATA guard: the walk found the crate's sources, this file among them
+        assert!(files.len() >= 20, "harness: only {} sources", files.len());
+        let me = src.join("sandbox").join("peer.rs");
+        assert!(files.contains(&me), "harness: peer.rs not found");
+        let marker = "#[cfg(test)]\nmod tests {";
+        let mut checked = 0;
+        for f in &files {
+            let text = std::fs::read_to_string(f).unwrap();
+            let product = if *f == me {
+                let (head, _) = text
+                    .split_once(marker)
+                    .expect("harness: peer.rs test marker");
+                head
+            } else {
+                text.as_str()
+            };
+            assert!(
+                !product.contains("fn this_process"),
+                "{} defines this_process outside test code",
+                f.display()
+            );
+            checked += 1;
+        }
+        assert_eq!(checked, files.len());
     }
 }
