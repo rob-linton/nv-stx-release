@@ -1293,12 +1293,13 @@ fn deny_pools_on_a_node_that_is_not_the_one_holder() {
     let (token, seal) = keys(&d);
     let base = doc(&token, &seal);
     let holders = vec![holder_row(0x61, 0x71, 1), holder_row(0x62, 0x72, 1)];
-    let not_holder = |what: &str, v: serde_json::Value| {
+    // the refused node's own text, so each case's no-value check looks for the value that case wrote
+    let not_holder = |what: &str, node: u8, v: serde_json::Value| {
         assert_pools_field(
             load(&v),
             "pools[].node",
             "is not a node in holders[]",
-            &holder_node(0x63).to_text(),
+            &holder_node(node).to_text(),
             what,
         );
     };
@@ -1306,6 +1307,7 @@ fn deny_pools_on_a_node_that_is_not_the_one_holder() {
     // any row when the file lists no holders
     not_holder(
         "not a holder",
+        0x63,
         with_pools(
             &base,
             holders.clone(),
@@ -1314,6 +1316,7 @@ fn deny_pools_on_a_node_that_is_not_the_one_holder() {
     );
     not_holder(
         "the lb assignment's node",
+        0x4C,
         with_pools(
             &base,
             holders.clone(),
@@ -1322,6 +1325,7 @@ fn deny_pools_on_a_node_that_is_not_the_one_holder() {
     );
     not_holder(
         "no holders",
+        0x61,
         with_pools(
             &base,
             vec![],
