@@ -946,6 +946,28 @@ fn ct_s3_50_keep_alive_serves_pipelined_and_sequential_requests_with_their_own_i
     );
 }
 
+/// SEAM-02 INV-DM-24 (SEAM-07 INV-S3-40): every request's id is minted, never a counter: the first requests of two
+/// connections carry different ids (a per-connection counter would repeat), each a canonical `rq_` RequestId.
+#[test]
+fn ct_s3_50_request_ids_are_minted_never_counted_across_connections() {
+    let first = |tag: &str| {
+        over_tls(tag, world(), Limits::s3(), async |mut s| {
+            s.write_all(&get_own()).await.unwrap();
+            request_id_of(&response(&mut s, false).await.expect("served").0)
+        })
+        .0
+    };
+    let (a, b) = (first("t-id-a"), first("t-id-b"));
+    for id in [&a, &b] {
+        let parsed: RequestId = id.parse().expect("a RequestId");
+        assert_eq!(&parsed.to_string(), id, "canonical spelling");
+    }
+    assert_ne!(
+        a, b,
+        "DENY: two connections' first requests never share an id"
+    );
+}
+
 #[test]
 fn ct_s3_50_a_body_request_or_a_parse_failure_closes_after_its_response() {
     for (tag, head) in [
