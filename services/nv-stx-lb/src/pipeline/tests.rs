@@ -142,6 +142,21 @@ fn signed_at(
     secret: &str,
     offset_ms: i64,
 ) -> Vec<u8> {
+    signed_query_at(method, host, path, "", extra, akid, secret, offset_ms)
+}
+
+/// [`signed_at`] with a query string, as sent (empty: none).
+#[allow(clippy::too_many_arguments)]
+fn signed_query_at(
+    method: &'static str,
+    host: &str,
+    path: &str,
+    query: &str,
+    extra: &[(&str, &str)],
+    akid: &str,
+    secret: &str,
+    offset_ms: i64,
+) -> Vec<u8> {
     let mut headers: Vec<(String, String)> = vec![("host".into(), host.into())];
     headers.extend(
         extra
@@ -153,7 +168,7 @@ fn signed_at(
         &Request {
             method,
             path,
-            query: "",
+            query,
             headers: &headers,
             payload: Payload::Unsigned,
         },
@@ -169,7 +184,8 @@ fn signed_at(
     )
     .expect("signed");
     let wire_path = s.canonical_request.split('\n').nth(1).unwrap().to_owned();
-    let mut b = format!("{method} {wire_path} HTTP/1.1\r\n").into_bytes();
+    let sep = if query.is_empty() { "" } else { "?" };
+    let mut b = format!("{method} {wire_path}{sep}{query} HTTP/1.1\r\n").into_bytes();
     for (n, v) in headers.iter().chain(s.added_headers.iter()) {
         b.extend_from_slice(format!("{n}: {v}\r\n").as_bytes());
     }
@@ -564,6 +580,26 @@ fn ct_s3_50_service_not_assigned_is_retried_exactly_once() {
 }
 
 #[test]
+fn ct_s3_50_guard_key_unknown_is_retried_exactly_once() {
+    // DENY: MD_GUARD_KEY_UNKNOWN twice is refused after exactly two reads (never a third, never authorized)
+    let mut twice = world();
+    twice.policy_codes = vec![
+        nv_stx_errors::md::MD_GUARD_KEY_UNKNOWN,
+        nv_stx_errors::md::MD_GUARD_KEY_UNKNOWN,
+    ];
+    let (a, d) = one("p-gku2", twice, get_own());
+    assert!(!authorized(&a), "MD_GUARD_KEY_UNKNOWN twice is refused");
+    assert_eq!(a.code, nv_stx_errors::md::MD_GUARD_KEY_UNKNOWN);
+    assert_eq!(d.calls(double::READ_POLICY_STATE), 2, "exactly two reads");
+    // PRESERVE: once, then OK, is authorized on the second read
+    let mut once = world();
+    once.policy_codes = vec![nv_stx_errors::md::MD_GUARD_KEY_UNKNOWN];
+    let (a, d) = one("p-gku1", once, get_own());
+    assert_authorized(&a, "once, then OK");
+    assert_eq!(d.calls(double::READ_POLICY_STATE), 2, "exactly two reads");
+}
+
+#[test]
 fn ct_s3_50_a_selected_or_missing_evaluator_is_never_owner_only() {
     let mut provider = world();
     provider.selection = Sel::Provider;
@@ -605,10 +641,85 @@ fn the_evaluator_mapping_never_falls_back_to_owner_only() {
     assert!(authz::evaluator_for(Ok(EvaluatorChoice::OwnerOnly)).is_ok());
 }
 
+/// The op gate against its oracle, CP-021's `normalize`: for every operation CP-021's `parse_head` can classify (its
+/// DEV-0 subset, the 14 below), a request signed by the independent client signer that `parse_head` classifies as that
+/// operation is authenticated through the lb's `authn::authenticate`, then normalized. SERVED holds the operation iff
+/// `normalize` answers it; every other one is `S3_OPERATION_UNSUPPORTED` (501). Operations outside the subset never
+/// reach the gate: `parse_head` itself answers them 501, so they have no request to build here.
 #[test]
 fn the_op_gate_serves_exactly_what_cp021_normalizes() {
-    // SERVED against CP-021's normalize: a GetObject and a PutObject normalize; DeleteObject does not
-    assert_eq!(SERVED, [S3OperationId::GetObject, S3OperationId::PutObject]);
+    use S3OperationId as O;
+    let cl = [("content-length", "0")];
+    let copy = [("content-length", "0"), ("x-amz-copy-source", "/own/src")];
+    let cases: [(O, &'static str, &str, &str, &[(&str, &str)]); 14] = [
+        (O::ListBuckets, "GET", "/", "", &[]),
+        (O::CreateBucket, "PUT", "/newb", "", &cl),
+        (O::DeleteBucket, "DELETE", "/own", "", &[]),
+        (O::HeadBucket, "HEAD", "/own", "", &[]),
+        (O::ListObjectsV2, "GET", "/own", "list-type=2", &[]),
+        (O::PutObject, "PUT", "/own/k", "", &cl),
+        (O::CopyObject, "PUT", "/own/k", "", &copy),
+        (O::GetObject, "GET", "/own/k", "", &[]),
+        (O::HeadObject, "HEAD", "/own/k", "", &[]),
+        (O::DeleteObject, "DELETE", "/own/k", "", &[]),
+        (O::CreateMultipartUpload, "POST", "/own/k", "uploads", &[]),
+        (
+            O::UploadPart,
+            "PUT",
+            "/own/k",
+            "partNumber=1&uploadId=u1",
+            &cl,
+        ),
+        (
+            O::CompleteMultipartUpload,
+            "POST",
+            "/own/k",
+            "uploadId=u1",
+            &cl,
+        ),
+        (
+            O::AbortMultipartUpload,
+            "DELETE",
+            "/own/k",
+            "uploadId=u1",
+            &[],
+        ),
+    ];
+    let mut normalized = Vec::new();
+    for (want, method, path, query, extra) in cases {
+        let head = signed_query_at(method, NAME, path, query, extra, OWNER_KEY, SECRET, 0);
+        let fetch = Scripted(std::sync::Mutex::new(vec![Ok(SECRET)]));
+        let (op, answer) = authenticate_head(BoottimeClock, &fetch, &head, |adapter, p, ev| {
+            let ev =
+                ev.unwrap_or_else(|e| panic!("{want:?}: authenticated: {:?}", e.error().code()));
+            (
+                p.op(),
+                adapter
+                    .normalize(p, &ev)
+                    .map(|_| ())
+                    .map_err(|e| e.error().code()),
+            )
+        });
+        assert_eq!(op, want, "parse_head classifies {method} {path}?{query}");
+        match answer {
+            Ok(()) => normalized.push(op),
+            Err(code) => assert_eq!(
+                code,
+                s3_codes::S3_OPERATION_UNSUPPORTED,
+                "{op:?}: normalize refuses an unserved op as 501 only"
+            ),
+        }
+        assert_eq!(
+            SERVED.contains(&op),
+            answer.is_ok(),
+            "{op:?}: the op gate and normalize disagree"
+        );
+    }
+    // the gate holds nothing CP-021 cannot classify, and drops nothing it normalizes
+    assert!(
+        SERVED.iter().all(|op| normalized.contains(op)) && SERVED.len() == normalized.len(),
+        "SERVED {SERVED:?} against normalized {normalized:?}"
+    );
     assert_eq!(
         authz::action_of(S3OperationId::GetObject),
         Some("s3:GetObject")
@@ -715,10 +826,24 @@ fn authenticate_with<C: MonotonicClock>(
     clock: C,
     fetch: &Scripted,
 ) -> Result<nv_stx_s3::op::VerifiedRequestEvidence, S3Error> {
+    authenticate_head(clock, fetch, &get_own(), |_, _, r| r)
+}
+
+/// `head` parsed by CP-021 and authenticated through [`authn::authenticate`]; `then` sees the adapter, the parsed
+/// request and the verdict.
+fn authenticate_head<C: MonotonicClock, R>(
+    clock: C,
+    fetch: &Scripted,
+    head: &[u8],
+    then: impl FnOnce(
+        &Cp021Adapter,
+        &ParsedRequest<'_>,
+        Result<nv_stx_s3::op::VerifiedRequestEvidence, S3Error>,
+    ) -> R,
+) -> R {
     let dir = directory(NAME);
     let ep = dir.lookup(NAME).unwrap().clone();
     let adapter = Cp021Adapter::new(ArtifactDigest([7; 32]), NonZeroU64::MIN);
-    let head = get_own();
     let ctx = ConnectionContext {
         sni_host: NAME.as_bytes(),
         endpoint_alias: ep.alias.as_bytes(),
@@ -729,9 +854,9 @@ fn authenticate_with<C: MonotonicClock>(
         source: SourceAddr::V4([127, 0, 0, 1], 1),
         request_id: mint(),
     };
-    let p: ParsedRequest<'_> = adapter.parse_head(&ctx, &head).expect("parsed");
+    let p: ParsedRequest<'_> = adapter.parse_head(&ctx, head).expect("parsed");
     let keys = LbSigningKeyProvider::new(authn::CacheOnly, clock);
-    crate::session::tests::rt().block_on(authn::authenticate(
+    let verdict = crate::session::tests::rt().block_on(authn::authenticate(
         &adapter,
         &keys,
         fetch,
@@ -739,7 +864,8 @@ fn authenticate_with<C: MonotonicClock>(
         &ctx,
         &host_now(),
         Duration::from_secs(1),
-    ))
+    ));
+    then(&adapter, &p, verdict)
 }
 
 #[test]
@@ -778,6 +904,47 @@ fn a_mismatch_refetches_once_and_verifies_with_the_refetched_grant_or_its_refusa
 }
 
 // ---- the endpoint directory -----------------------------------------------------------------------------------
+
+/// CT-S3-50 (SEAM-07 §3.5 steps 2 and 4): an exact alias beats the one-label-under match in either file order.
+#[test]
+fn ct_s3_50_an_exact_alias_wins_over_the_label_under_match_in_either_file_order() {
+    let inner = format!("x.{NAME}");
+    let outer_file = endpoint_file(NAME, A);
+    let inner_file = endpoint_file(&inner, B);
+    // the second file's `[[endpoint]]` table, appended under the first file's schema line
+    let table = |f: &str| f[f.find("[[endpoint]]").expect("a table")..].to_owned();
+    let ns = |d: &EndpointDirectory, sni: &str| d.lookup(sni).map(|e| e.binding.scope.namespace);
+    let a = Some(NamespaceId::from_bytes(A).unwrap());
+    let b = Some(NamespaceId::from_bytes(B).unwrap());
+    for (order, text) in [
+        (
+            "outer first",
+            format!("{outer_file}\n{}", table(&inner_file)),
+        ),
+        (
+            "inner first",
+            format!("{inner_file}\n{}", table(&outer_file)),
+        ),
+    ] {
+        let d = EndpointDirectory::parse(&text).expect("two endpoints load");
+        assert_eq!(d.len(), 2, "{order}");
+        // DENY: the inner alias never resolves to the outer namespace
+        assert_ne!(ns(&d, &inner), a, "{order}: {inner} captured by {NAME}");
+        // PRESERVE: each name resolves to its own binding
+        assert_eq!(ns(&d, &inner), b, "{order}: {inner}");
+        assert_eq!(ns(&d, NAME), a, "{order}: {NAME}");
+        assert_eq!(
+            ns(&d, &format!("bucket.{NAME}")),
+            a,
+            "{order}: bucket.{NAME}"
+        );
+        assert_eq!(
+            ns(&d, &format!("bucket.{inner}")),
+            b,
+            "{order}: bucket.{inner}"
+        );
+    }
+}
 
 #[test]
 fn the_endpoint_file_is_strict() {

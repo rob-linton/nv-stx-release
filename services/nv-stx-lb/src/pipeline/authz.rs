@@ -170,6 +170,16 @@ pub(crate) fn decide(
                 Err(auz::AUZ_DENIED)
             }
         },
-        Err(_) => Err(auz::AUZ_EVALUATOR_UNAVAILABLE),
+        Err(e) => {
+            let code = auz::AUZ_EVALUATOR_UNAVAILABLE;
+            // SEAM-18 `err` fields only: no bucket, key or access key ID
+            tracing::warn!(
+                err.code = code.name(),
+                err.kind = nv_stx_errors::registry::lookup(code).map(|r| r.kind().public_code()),
+                reason = ?e,
+                "the authorization evaluator made no decision; refused 503"
+            );
+            Err(code)
+        }
     }
 }

@@ -157,13 +157,17 @@ impl EndpointDirectory {
     /// (INV-S3-01).
     pub(crate) fn lookup(&self, sni: &str) -> Option<&Endpoint> {
         let sni = sni.to_ascii_lowercase();
-        self.entries.iter().find(|e| {
-            sni == e.alias
-                || sni
-                    .strip_suffix(e.alias.as_str())
-                    .and_then(|label| label.strip_suffix('.'))
-                    .is_some_and(|label| !label.is_empty() && !label.contains('.'))
-        })
+        // SEAM-07 INV-S3-01: §3.5 step 2 before step 4, over every entry and never in file order: an exact alias
+        // wins, so `bed.invalid` listed first never captures `x.bed.invalid` when `x.bed.invalid` is itself an alias
+        if let Some(e) = self.entries.iter().find(|e| e.alias == sni) {
+            return Some(e);
+        }
+        // step 4: strip exactly one non-empty first label, then the rest must equal an alias exactly
+        let (label, rest) = sni.split_once('.')?;
+        if label.is_empty() {
+            return None;
+        }
+        self.entries.iter().find(|e| e.alias == rest)
     }
 }
 

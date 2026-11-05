@@ -47,8 +47,11 @@ mod tests;
 pub(crate) use clock::{BedClock, BoottimeClock};
 pub(crate) use endpoint::EndpointDirectory;
 
-/// The operations this slice takes past the op gate (plan D3). CP-021's `normalize` serves exactly these two
-/// (`providers/cp-021-s3/src/adapter.rs`, SEAM-07 §3.9.1); `tests.rs` holds the two lists equal.
+/// The operations this slice takes past the op gate (plan D3). `tests.rs`
+/// `the_op_gate_serves_exactly_what_cp021_normalizes` holds this list to its oracle: for each of the 14 operations
+/// CP-021's `parse_head` classifies, a signed request is authenticated and normalized, and an operation is here iff
+/// `normalize` answers it (every other one is `S3_OPERATION_UNSUPPORTED`, SEAM-07 §3.9.1). Operations outside that
+/// subset are refused 501 by `parse_head` and never reach this gate.
 pub(crate) const SERVED: [S3OperationId; 2] = [S3OperationId::GetObject, S3OperationId::PutObject];
 
 /// The S3 front end, shared by the connections of one `lb.s3` listener.
@@ -77,7 +80,7 @@ impl<C> core::fmt::Debug for Pipeline<C> {
 }
 
 /// What the connection knows of itself, per request.
-#[derive(Clone, Debug)]
+#[derive(Clone)]
 pub(crate) struct ConnFacts {
     /// The TLS SNI, lower-cased (never logged: an endpoint alias).
     pub(crate) sni: String,
@@ -85,6 +88,17 @@ pub(crate) struct ConnFacts {
     pub(crate) source: SourceAddr,
     /// Whether the TLS session was resumed.
     pub(crate) resumed: bool,
+}
+
+impl core::fmt::Debug for ConnFacts {
+    // SEAM-07 INV-S3-39: shapes only; the SNI is an endpoint alias and never reaches diagnostics
+    fn fmt(&self, f: &mut core::fmt::Formatter<'_>) -> core::fmt::Result {
+        f.debug_struct("ConnFacts")
+            .field("sni_len", &self.sni.len())
+            .field("source", &self.source)
+            .field("resumed", &self.resumed)
+            .finish()
+    }
 }
 
 /// The stage a request reached, for its log line.

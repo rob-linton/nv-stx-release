@@ -1378,9 +1378,10 @@ mod tests {
 
     /// CT-S3-50 (P5-3d-2; #673 review nv-stx7 LOW-2; SEAM-14 §3.8 "No recency oracle during a ring outage",
     /// INV-AUZ-41), both halves on one cached grant (`not_after_ms` 1,900,000,000,000), with C2 down after the first
-    /// read. PRESERVE: one millisecond before `not_after_ms` the cached grant is served, with no second read. DENY: at
-    /// `not_after_ms` it is never served: it is looked up afresh, and the outage's 503 is the answer, as for an uncached
-    /// key.
+    /// read. PRESERVE: one millisecond before `not_after_ms` the cached grant is served, with no second read. DENY: with
+    /// `not_after_ms` strictly between the interval's `lower` and `upper` (the bed-clock amendment's case: a lower-bound
+    /// comparison would serve it), and again at `not_after_ms`, it is never served: it is looked up afresh, and the
+    /// outage's 503 is the answer, as for an uncached key.
     #[cfg(feature = "bed-file-identity")]
     #[test]
     fn ct_s3_50_a_cached_grant_past_not_after_is_never_served() {
@@ -1408,12 +1409,19 @@ mod tests {
         // PRESERVE: before not_after_ms, the cached grant (no second read)
         assert!(ask_at(1_899_999_999_999).is_ok());
         assert_eq!(d.calls.load(Ordering::SeqCst), 1, "served from the cache");
+        // DENY, on the protective side: not_after_ms strictly between lower (upper - 1 s) and upper is past it; the
+        // cached grant is never served (a lower-bound comparison would serve it), a fresh read answers the outage
+        assert_eq!(
+            code(ask_at(1_900_000_000_500)),
+            auz::AUZ_DEPENDENCY_UNAVAILABLE
+        );
+        assert_eq!(d.calls.load(Ordering::SeqCst), 2, "looked up afresh");
         // DENY: at not_after_ms, never the cached grant: a fresh read, and its outage
         assert_eq!(
             code(ask_at(1_900_000_000_000)),
             auz::AUZ_DEPENDENCY_UNAVAILABLE
         );
-        assert_eq!(d.calls.load(Ordering::SeqCst), 2, "looked up afresh");
+        assert_eq!(d.calls.load(Ordering::SeqCst), 3, "looked up afresh");
     }
 
     /// The longest an async test may run before it is a failure: 10× `BUDGET`, and twice the longest wait a mutant
