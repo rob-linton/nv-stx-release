@@ -2006,7 +2006,12 @@ A corrupt journal means the updater's outcome is unknown, and §3.18.2 can never
 - `dep.updater.before_restart`.
 
 **Compaction.** Only the updater (root) compacts, and never while an upgrade is unsettled. It keeps the last settled
-upgrade's records.
+upgrade's records. (0.46) It writes the compacted file as a new step journal with a format 2 kind 3 header (§3.20):
+a temporary file, `fdatasync`, rename over `updater.journal`, then a directory `fsync`. This is the one sanctioned
+re-header of an existing step journal. Before it appends `accepted` for a new upgrade, an updater that finds a format
+1 journal whose upgrades are all settled compacts it first, so a node upgraded before X10 does not keep a format 1
+journal for good. A format 1 journal with an unsettled upgrade is appended as format 1 (§3.20 "The updater across the
+switch").
 
 ### 3.19 Role, provider and third-party upgrades
 
@@ -2192,12 +2197,17 @@ node spool (below). The `0x8001` payload says which one a file is, so no reader 
   (§3.18.3). CT-DEP-87 has a golden for every accept and every refusal.
 - **Writers.** After X10b each writer creates a new file or segment with format 2 and its own kind: the host journal
   kind 1 (every segment, compaction's snapshot and marker segments included), the node spool kind 2, the updater
-  journal kind 3. An existing file is never rewritten or re-headered.
+  journal kind 3. An existing file is never rewritten or re-headered, except by the updater's compaction (§3.18.3).
+  The `0x8001` frame's `payload_version` is 1 for both formats: the format is payload key 1 only.
 - **The updater across the switch (nv-stx4's conditions).** An upgrade interrupted under the old updater leaves a
   format 1 step journal. The new updater resumes it and keeps appending to it **as format 1**: the header bytes do not
   change, and only a newly created step journal is written as format 2 kind 3 (X10b test: a format 1 file resumed and
-  appended keeps its header bytes). Readers keep accepting format 1 until a release drops it, and that release must
-  come after a release whose updater already writes format 2, so no in-flight upgrade is stranded.
+  appended keeps its header bytes). A format 1 journal whose upgrades are all settled is compacted to format 2 kind
+  3 before the next upgrade's `accepted` (§3.18.3; X10b test: a format 1 file holding one settled upgrade, then a new
+  upgrade, gives a format 2 kind 3 file with the settled records plus `accepted`, and the unsettled case keeps its
+  bytes). Readers keep accepting format 1 until a release drops it. That release must be installed by an updater that
+  already re-headers this way, so its predecessor's updater has compacted every settled format 1 journal and no
+  journal is stranded (nv-stx4, #708 review F1).
 - **What format 1 cannot prove.** A format 1 header has no `kind`, so a format 1 host journal and a format 1 updater
   journal cannot be told apart by their headers: before X10 a host-journal reader accepts a legacy updater file and the
   reverse, and X10 does not close that for format 1 files. Both stay protected by their paths and ownership (§3.9,
