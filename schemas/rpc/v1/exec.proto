@@ -206,7 +206,7 @@ message ReadDone {
 // SEAM-18 audit evidence (§3.9).
 message AuditEvidence {
   bool required = 1;
-  bytes persisted = 2;                        // SEAM-18 AuditRef bytes, <= 64; empty = none; required when `required`
+  bytes persisted = 2;                        // SEAM-18 AuditRef bytes, <= 128; empty = none; required when `required`
 }
 
 // ---------------------------------------------------------------------------------------------------------------

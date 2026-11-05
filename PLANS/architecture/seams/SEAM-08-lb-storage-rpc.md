@@ -267,8 +267,8 @@ Every `REQUEST` body is an `Envelope`; `RESPONSE` bodies are `ResponseEnvelope`.
 
 | Field | Type | Size/unit | Rule | Tag |
 |---|---|---|---|---|
-| `service` | enum `Service` | u8 range | `EXEC`, `META`, `LOAD`, `PEER`; 5 `BROKER` reserved and unused, never reassigned (OD-RPC-18 default (b)) | [PROPOSED] |
-| `method` | u32 | per-service enum | unknown method: `METHOD_UNSUPPORTED` | [PROPOSED] |
+| `service` | enum `Service` | u8 range | `EXEC`, `META`, `LOAD`, `PEER`; 5 `BROKER` reserved and unused, never reassigned (OD-RPC-18 default (b)); (0.13) 0xFF reserved and never assigned, so the request code `PRE_DISPATCH` = 0xFF00 (§3.26) names no real request | [PROPOSED] |
+| `method` | u32 | per-service enum, every value below 0x100 | unknown method: `METHOD_UNSUPPORTED`; (0.13) a method ID is always below 0x100, so the §3.26 request code `service × 0x100 + method` names exactly one (service, method) pair | [PROPOSED] |
 | `required` | `FeatureSet` | 128 bits | every feature whose semantics this message relies on; unknown bit: reject with `REQUIRED_FEATURE_UNKNOWN`, never ignore | [ARCH] reject-not-strip (MVP §4 L333); encoding [PROPOSED] |
 | `ids` | `RequestIds` | see §3.5 | always present | [ARCH] route attempt ID and delegation depth (MVP §12 L971) |
 | `scope` | `EnvelopeScope` | see below | required on EXEC, META, PEER; absent only for session-level frames, infrastructure LOAD frames and C2 `ReadTimeState` (method 9, infrastructure time records only, SEAM-03 §3.16) | [ARCH] (MVP §6 L492; CONF §1.2 L48) |
@@ -643,7 +643,9 @@ SEAM-14 §6 for that code, as SEAM-20 §3.6 classifies it: for `AUZ_CAPABILITY_I
 `refresh`) the issuing kernel (the SEAM-14 §3.15 `CapKind` issuer: the nv-stx-lb kernel for a `Dispatch`, the
 sending storage kernel for a PEER call) re-issues the capability once and redispatches before execution, then the
 request fails (this covers expiry), and the rejected token is never presented again; for `AUZ_STALE_GENERATION` the
-LB refreshes and retries once. Every `CAPABILITY_INVALID` is audited (§7).
+LB refreshes and retries once. Every `CAPABILITY_INVALID` is audited (§7). The worker raises it, so the storage
+audit admission records it: a repeat inside a fold window is counted in that window's summary and never dropped
+(SEAM-18 §3.7 "Rejection folding").
 
 | # | Check | Failure status | Tag |
 |---|---|---|---|
@@ -1368,6 +1370,14 @@ queues; route explanations stay in scoped sampled traces and object keys never e
 (MVP §16 L1099). Metric names and trace format are SEAM-18. [PROPOSED] This seam adds: session count and
 state, negotiated feature set per peer, frames rejected by reason, reconcile outcomes, permit mismatches.
 
+**The request code space (0.13).** [PROPOSED] Audit and telemetry name an `nvrpc/1` request by one `u32` code,
+`service × 0x100 + method`, using the §3.4 `service` and the §3.9 or per-service method number: EXEC `Dispatch` is
+0x0103, EXEC `Reconcile` 0x0104, META `LookupCredential` 0x0204. Method numbers stay below 0x100 while this code
+space stands, so a code names exactly one (service, method) pair. Code 0 is never used. `PRE_DISPATCH` = 0xFF00 is
+reserved and names a rejection made before a method was decoded: a forged local peer refused at accept, or a
+HELLO-stage refusal. Service 0xFF is never assigned, so `PRE_DISPATCH` never collides with a real request. SEAM-18
+§3.5 carries this code as the `action` of an `rpc.*` audit event.
+
 ### 3.27 Statelessness and affinity summary
 
 | Rule | Tag |
@@ -1428,7 +1438,8 @@ and field numbers are the same, and the wire does not change. Field numbers are 
   | `RemoteWindowRef` / `WindowRef` | ≤ 4 096 bytes |
   | ETag | 1-64 bytes |
   | `PublicVersionId` text | ≤ 27 bytes |
-  | `representation`, `AuditRef` | ≤ 64 bytes |
+  | `representation` | ≤ 64 bytes |
+  | `AuditEvidence.persisted` (one SEAM-18 §3.5 `AuditRef`) | ≤ 128 bytes (0.13; `MAX_AUDIT_REF`). The ref stays self-describing, because it is stored with the staged manifest and the published version and outlives the envelope. No feature bit: no mixed-version peers exist before the M0 freeze |
 
 - **Original request evidence.**
   - Bounds: method 1-16 bytes, host 1-255, raw path 1-4 096, raw query ≤ 8 192, credential scope 1-128.
@@ -1757,6 +1768,7 @@ code. S3-facing mapping is SEAM-07.
 | Forwarded control traffic is re-encrypted under the admitted endpoint policy; the baseline ingress topology (HAProxy TCP to nv-stx-lb, TLS termination and per-request selection there) is unchanged by optional inspection gateways | [ARCH] (NVI §5 L152; MVP §12 L876) |
 | Pre-authentication budgets apply before any credential lookup reaches C2 | [ARCH] (MVP §7 L504; CHECK L66) |
 | Security-relevant rejections (`CAPABILITY_INVALID`, `NAMESPACE_MISMATCH`, `PERMIT_MISMATCH`, forged local peer) emit audit events with no foreign identifiers | [PROPOSED] (SEAM-18) |
+| (0.13) The event is SEAM-18 `rpc.request.rejected` (0x000F0001; A1, infrastructure stream; INV-TEL-55), whose `details` this seam owns: `reason` (`capability_invalid`, `namespace_mismatch`, `permit_mismatch`, `permit_issuer_mismatch`, `forged_peer`), the peer's verified `NodeId`, whether the peer passed HELLO admission, and the first and last `RequestId` of a folded window, never the claimed namespace, bucket, key, capability, permit or token bytes. `action` is the §3.26 request code (`PRE_DISPATCH` for `forged_peer`). A rejection is audited by its `RpcStatus`, not by whether the caller conceals it: a `NAMESPACE_MISMATCH` returned as a concealed miss is still audited. All five reasons are detected by `nv-stx-storage` (the §3.8 checks and the permit match run at the worker; a forged local peer is refused at storage's accept), so they are audited through the storage spool (SEAM-18 §3.7 S1). Rejections detected by `nv-stx-lb` are not yet audited: a storage acceptor whose `HELLO_ACK` proof or admission fails the lb's checks, and an lb-side refusal of a malformed response. They wait for SEAM-19 OD-DEP-36, which decides where an lb spool lives | [PROPOSED] (SEAM-18 0.15) |
 | (0.6) The permit key is a secret. It crosses the seam only in `HELLO_ACK`, from a `Storage` acceptor to an `Lb` initiator. It is never logged, traced, persisted or echoed in an error; `Debug` redacts it; it is zeroized when dropped (§3.6 rule 14). The permit tag is compared in constant time (§3.28) | [PROPOSED] |
 | `ErrorStatus` detail parameters, `origin` and `vendor` never echo credentials, foreign IDs or object keys of another request (SEAM-20 detail-key sensitivity rules) | [ARCH] style of PCFG L93; applied here [PROPOSED] |
 
@@ -2125,6 +2137,7 @@ A change to this seam updates, in the same change set:
 | DEV-2..DEV-4 deliverables | PDE L147-L149 |
 | Same-rack preference vs cross-rack; rack-local PUT vs cost; embedded profile | MVP §18 L1311-L1312, L1316 |
 | PUT generation: lb-minted at authorization, carried in `PutTarget.generation`, bound by the PUT token, adopted at W1; no feature bit (§3.5, §3.8 check 5, §3.10, §3.14, §3.28, §5, INV-RPC-37, CT-RPC-53) | XO ruling X7 (a), 4 November 2026; MVP §6 L494; MVP §4 L339 |
+| Rejection audit: the request code space and `PRE_DISPATCH`, the 128-byte `AuditRef` bound, which rejections storage audits and which lb-side ones wait for OD-DEP-36 (§3.8, §3.26, §3.28, §7; 0.13) | MVP §16 L1085, L1091; MVP §12 L854; the X10 rulings of 5 November 2026 (nv-stx, SEAM-08 owner) |
 
 ## Changelog
 

@@ -129,6 +129,19 @@
 //! let _ = ids::mint::<Kms, InternalGenerationKind>(&mut E);
 //! ```
 //!
+//! An `AuditEventId` is the storage kernel's alone (SEAM-02 0.36); the lb marker does not admit it:
+//!
+//! ```compile_fail,E0277
+//! use nv_stx_kernel::ids::{self, Lb};
+//! use nv_stx_types::DomainError;
+//! use nv_stx_types::id::{AuditEventKind, IdEntropy};
+//! struct E;
+//! impl IdEntropy for E {
+//!     fn fill(&mut self, o: &mut [u8; 16]) -> Result<(), DomainError> { *o = [7; 16]; Ok(()) }
+//! }
+//! let _ = ids::mint::<Lb, AuditEventKind>(&mut E);
+//! ```
+//!
 //! The set itself is usable as a bound: the lb's `RequestKind` satisfies `IssuedBy<Lb>`:
 //!
 //! ```
@@ -140,11 +153,11 @@
 
 use nv_stx_types::DomainError;
 use nv_stx_types::id::{
-    AllocationKind, BucketEncryptionProfileKind, BucketKind, CommitKind, IdEntropy, IdKind,
-    InternalGenerationKind, LockSessionKind, ManifestKind, MetadataDeploymentKind, MvccLeaseKind,
-    NamespaceProfileKind, OutboxEventKind, PinKind, ProposalKind, ProtectionReceiptKind,
-    RecordKind, RequestKind, ScopedCapabilityKind, SecurityDomainKind, SegmentKind,
-    StagingLeaseKind, TypedId, UploadKind,
+    AllocationKind, AuditEventKind, BucketEncryptionProfileKind, BucketKind, CommitKind, IdEntropy,
+    IdKind, InternalGenerationKind, LockSessionKind, ManifestKind, MetadataDeploymentKind,
+    MvccLeaseKind, NamespaceProfileKind, OutboxEventKind, PinKind, ProposalKind,
+    ProtectionReceiptKind, RecordKind, RequestKind, ScopedCapabilityKind, SecurityDomainKind,
+    SegmentKind, StagingLeaseKind, TypedId, UploadKind,
 };
 
 mod sealed {
@@ -191,6 +204,7 @@ kernel_issued!(
     PinKind,                     // 0x0025 storage kernel
     ProposalKind,                // 0x0026 storage kernel
     MetadataDeploymentKind,      // 0x002C kernel at metadata-deployment bootstrap
+    AuditEventKind,              // 0x00A3 storage kernel's audit admission (SEAM-02 0.36)
     ScopedCapabilityKind, // 0x00D6 lb kernel at authorization, storage kernel per PEER hop (SEAM-02 0.23)
 );
 
@@ -357,6 +371,11 @@ mod tests {
             code.contains(&0x0004) && doc.contains(&0x0004),
             "InternalGenerationId is kernel-issued in both the minter and SEAM-02 §3.2"
         );
+        // since SEAM-02 0.36 (X10a) the storage kernel's audit admission draws each event's AuditEventId (SEAM-18 §3.7)
+        assert!(
+            code.contains(&0x00A3) && doc.contains(&0x00A3),
+            "AuditEventId is kernel-issued in both the minter and SEAM-02 §3.2"
+        );
     }
 
     /// CT-WS-65 oracle (SEAM-01 0.53, SEAM-02 0.29): each always-compiled issuer's set equals the kernel-issued
@@ -400,6 +419,11 @@ mod tests {
         assert!(lb.contains(&0x0004), "{lb:?}");
         assert!(!code["nv-stx-agent"].contains(&0x0004));
         assert!(!code["nv-stx-kms"].contains(&0x0004));
+        // X10a (SEAM-02 0.36): an AuditEventId is the storage kernel's; the lb, the agent's kernel and the kms draw none
+        // (the agent's J1 writer mints its own through `[mint.kinds]`, not through this minter)
+        for pkg in ["nv-stx-lb", "nv-stx-agent", "nv-stx-kms"] {
+            assert!(!code[pkg].contains(&0x00A3), "{pkg}");
+        }
     }
 
     /// CT-WS-65 PRESERVE (SEAM-01 0.53; no cfg: it runs in the lb's own feature set `keys,buffers`): the lb kernel
@@ -459,6 +483,9 @@ mod tests {
         assert!(s.to_text().starts_with("sg_"), "{}", s.to_text());
         let c = mint::<Storage, CommitKind>(&mut e).unwrap();
         assert!(c.to_text().starts_with("cm_"), "{}", c.to_text());
+        // the storage kernel's audit admission draws each event's AuditEventId (SEAM-02 0.36)
+        let a = mint::<Storage, AuditEventKind>(&mut e).unwrap();
+        assert!(a.to_text().starts_with("au_"), "{}", a.to_text());
     }
 
     /// The storage marker admits every kernel-issued kind (SEAM-01 0.53): its set is `KERNEL_ISSUED`.
@@ -489,6 +516,7 @@ mod tests {
             admits::<PinKind>(),
             admits::<ProposalKind>(),
             admits::<MetadataDeploymentKind>(),
+            admits::<AuditEventKind>(),
             admits::<ScopedCapabilityKind>(),
         ]
         .into();

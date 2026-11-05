@@ -895,6 +895,45 @@ fn completed_and_reconcile() {
     );
 }
 
+/// `AuditEvidence.persisted` holds one SEAM-18 `AuditRef`, bounded at 128 bytes (§3.28; SEAM-18 §3.5
+/// `MAX_AUDIT_REF_BYTES`), apart from the 64-byte `HeadConfirm.representation` bound.
+#[test]
+fn audit_persisted_bound_both_halves() {
+    let committed = CommittedOutcome {
+        internal_generation: vec![0x77; 16],
+        public_version_id: b"null".to_vec(),
+        etag: b"\"e\"".to_vec(),
+        commit_id: COMMIT.to_vec(),
+    };
+    let done = |persisted: Vec<u8>| Completed {
+        outcome: Some(Outcome {
+            kind: Some(outcome::Kind::Committed(committed.clone())),
+        }),
+        audit: Some(AuditEvidence {
+            required: true,
+            persisted,
+        }),
+    };
+    assert_eq!(MAX_AUDIT_REF, 128);
+    // PRESERVE: the largest SEAM-18 §3.5 form (99 B), one over the old 64-byte bound, and exactly the bound
+    for len in [99, MAX_SMALL_REF + 1, MAX_AUDIT_REF] {
+        assert!(
+            validate_completed(&done(vec![0xA5; len]), TargetKind::Put, &COMMIT).is_ok(),
+            "{len}"
+        );
+    }
+    // DENY: one byte past the bound
+    assert_eq!(
+        validate_completed(
+            &done(vec![0xA5; MAX_AUDIT_REF + 1]),
+            TargetKind::Put,
+            &COMMIT
+        )
+        .map_err(ExecError::name),
+        Err("Length")
+    );
+}
+
 #[test]
 fn cancels() {
     let c = |reason, tr: Option<u32>, detail: &str| Cancel {
