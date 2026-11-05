@@ -209,6 +209,8 @@ fn storage_starts_binds_reports_ready_and_stops_cleanly() {
     let s = scratch("ok");
     let pool = s.0.join("pool");
     std::fs::create_dir(&pool).expect("pool");
+    // SEAM-19 0.39 (§3.12, Q8): storage start creates no pool root, so the fixture holds one, as adoption leaves it
+    pool_root(&pool);
     let cfg = config(&s.0, &pool);
     if bed_unmapped(&s.0, &cfg) {
         return;
@@ -223,7 +225,11 @@ fn storage_starts_binds_reports_ready_and_stops_cleanly() {
         assert!(md.file_type().is_socket(), "{} is a socket", p.display());
         assert_eq!(mode(p), 0o660, "{} mode", p.display());
     }
-    assert_eq!(mode(&pool.join("nv-stx")), 0o700, "pool subtree mode");
+    assert_eq!(
+        mode(&pool.join("nv-stx")),
+        0o700,
+        "the existing pool root is untouched"
+    );
     // rpc.sock is SEQPACKET (SEAM-12 0x0021): a STREAM connect is refused, a SEQPACKET one is accepted
     assert!(
         connect(&rpc, SocketType::STREAM).is_err(),
@@ -279,8 +285,78 @@ fn storage_starts_binds_reports_ready_and_stops_cleanly() {
         std::fs::symlink_metadata(&payload).is_err(),
         "payload.sock left behind"
     );
-    // the pool subtree stays (only sockets are removed)
+    // the pool root stays (only sockets are removed)
     assert!(pool.join("nv-stx").is_dir());
+}
+
+/// A pool root as adoption (or the bed's init tool) leaves it: `<mount>/nv-stx/`, mode 0700.
+fn pool_root(pool: &Path) {
+    use std::os::unix::fs::DirBuilderExt as _;
+    std::fs::DirBuilder::new()
+        .mode(0o700)
+        .create(pool.join("nv-stx"))
+        .expect("harness: pool root");
+}
+
+impl Storage {
+    /// Waits for a notify line satisfying `want`; `Err(code)` when the child exits first.
+    fn wait_for_line(&mut self, want: impl Fn(&str) -> bool) -> Result<String, Option<i32>> {
+        let deadline = Instant::now() + WAIT;
+        let mut buf = [0u8; 2048];
+        while Instant::now() < deadline {
+            if let Some(n) = self.notify.as_ref().and_then(|s| s.recv(&mut buf).ok())
+                && let Some(l) = String::from_utf8_lossy(&buf[..n]).lines().find(|l| want(l))
+            {
+                return Ok(l.to_owned());
+            }
+            if let Some(st) = self
+                .child
+                .as_mut()
+                .and_then(|c| c.try_wait().ok().flatten())
+            {
+                return Err(st.code());
+            }
+        }
+        panic!("harness: no matching notify line within {WAIT:?} from a running child (NO DATA)");
+    }
+}
+
+/// SEAM-19 0.39 §3.12 (lane nv-stx's Q8 ruling), CT-PF-08 at storage level. DENY: a configured mount with no `nv-stx/`
+/// pool root is not created at start (INV-PF-10: on a missing device it would land on the parent filesystem). The start
+/// is not refused: READY=1, the role reads `data=not_ready (pools_not_open)`, and after the stop the root still does
+/// not exist and the mount is empty. In a build with no registration source this is the binary-level check of "no
+/// registration source: READY=1, then pools_not_open"; a bed-config-source build's open path is the bed run's.
+#[test]
+fn a_missing_pool_root_is_not_created_at_start() {
+    let s = scratch("noroot");
+    let pool = s.0.join("pool");
+    std::fs::create_dir(&pool).expect("pool");
+    let cfg = config(&s.0, &pool);
+    if bed_unmapped(&s.0, &cfg) {
+        assert!(std::fs::symlink_metadata(pool.join("nv-stx")).is_err());
+        return;
+    }
+    let mut st = Storage::spawn(&s.0, &cfg, true);
+    st.wait_for("READY=1")
+        .expect("READY=1: a missing pool root is no start refusal");
+    let status = st
+        .wait_for_line(|l| l.starts_with("STATUS=") && l.contains("data="))
+        .expect("a STATUS line");
+    assert!(
+        status.ends_with("data=not_ready (pools_not_open)"),
+        "{status}"
+    );
+    assert!(
+        std::fs::symlink_metadata(pool.join("nv-stx")).is_err(),
+        "storage start created the pool root"
+    );
+    st.sigterm();
+    assert_eq!(st.exit_code(), Some(0));
+    assert_eq!(
+        std::fs::read_dir(&pool).expect("mount").count(),
+        0,
+        "nothing written in the mount"
+    );
 }
 
 #[test]

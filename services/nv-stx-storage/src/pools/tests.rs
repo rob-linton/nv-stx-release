@@ -1,0 +1,692 @@
+//! D9 E2b, storage half: the open pass, its driver in the step-8 loop, and the GET engine's hosting (plan §3
+//! "Storage"). The `PoolLifecycle` double records its calls and registrations; the discovery double serves records or
+//! fails; the step-8 loop is the product `serve_until_stop`, with a channel for its stop source. Timed tests run on
+//! tokio's paused clock, so a bound is checked in virtual time and never waits.
+#![allow(
+    clippy::unwrap_used,
+    clippy::expect_used,
+    clippy::panic,
+    clippy::indexing_slicing
+)]
+
+use std::future::Future;
+use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
+
+use nv_stx_config::readiness::{DataReady, ReasonCode};
+use nv_stx_encoded_store::pool::{
+    DescriptorPresence, DeviceIdKind, DeviceIdentity, FabricTransport, MediaClass,
+};
+use nv_stx_encoded_store::receipt::DurabilityReceipt;
+use nv_stx_encoded_store::store::{EncodedRecord, ReadRequest, StoreScope, WriteBatch};
+use nv_stx_errors::{err, pf};
+use nv_stx_metadata::authority::{MdError, MetadataScope, ReadSnapshot, SnapshotRecord, Versioned};
+use nv_stx_object_io::pipeline::health::Health;
+use nv_stx_runtime::service::{SignalEvent, StopSignal};
+use tokio::sync::{mpsc, watch};
+
+use super::*;
+use crate::serve::{StopSource, serve_until_stop};
+
+// ---- doubles --------------------------------------------------------------------------------------------------
+
+/// An opened pool: never read here (engine health needs no read).
+struct TestPool;
+
+impl EncodedStore for TestPool {
+    async fn write_records(
+        &self,
+        _: &StoreScope,
+        _: WriteBatch<'_>,
+    ) -> Result<Vec<DurabilityReceipt>, PfError> {
+        Err(NvStxError::builder(pf::PF_POOL_UNAVAILABLE).build())
+    }
+
+    async fn read_record<'b>(
+        &self,
+        _: &StoreScope,
+        _: ReadRequest,
+        _: &'b mut [u8],
+    ) -> Result<EncodedRecord<&'b mut [u8]>, PfError> {
+        Err(NvStxError::builder(pf::PF_POOL_UNAVAILABLE).build())
+    }
+}
+
+#[derive(Clone, Copy)]
+enum Act {
+    Open,
+    Refuse,
+    /// Never completes (a pass stuck in `open`).
+    Hang,
+}
+
+/// Set when a hanging `open` future is dropped, i.e. its pass was aborted.
+struct DropFlag(Arc<AtomicBool>);
+
+impl Drop for DropFlag {
+    fn drop(&mut self) {
+        self.0.store(true, Ordering::SeqCst);
+    }
+}
+
+#[derive(Clone, Default)]
+struct Calls(Arc<Mutex<Vec<(PathBuf, PoolRegistration)>>>);
+
+impl Calls {
+    fn of(&self, m: &str) -> usize {
+        self.0
+            .lock()
+            .unwrap()
+            .iter()
+            .filter(|(p, _)| p == Path::new(m))
+            .count()
+    }
+
+    fn total(&self) -> usize {
+        self.0.lock().unwrap().len()
+    }
+}
+
+struct Lc {
+    acts: HashMap<PathBuf, Act>,
+    calls: Calls,
+    dropped: Arc<AtomicBool>,
+}
+
+impl Lc {
+    fn new(acts: &[(&str, Act)]) -> (Self, Calls, Arc<AtomicBool>) {
+        let calls = Calls::default();
+        let dropped = Arc::new(AtomicBool::new(false));
+        (
+            Self {
+                acts: acts.iter().map(|(m, a)| (PathBuf::from(m), *a)).collect(),
+                calls: calls.clone(),
+                dropped: Arc::clone(&dropped),
+            },
+            calls,
+            dropped,
+        )
+    }
+}
+
+impl PoolLifecycle for Lc {
+    type Pool = TestPool;
+
+    async fn open(&self, mount: &Path, reg: &PoolRegistration) -> Result<TestPool, PfError> {
+        self.calls
+            .0
+            .lock()
+            .unwrap()
+            .push((mount.to_path_buf(), *reg));
+        match self.acts.get(mount).copied().unwrap_or(Act::Refuse) {
+            Act::Open => Ok(TestPool),
+            Act::Refuse => Err(NvStxError::builder(pf::PF_POOL_UNAVAILABLE).build()),
+            Act::Hang => {
+                let _flag = DropFlag(Arc::clone(&self.dropped));
+                std::future::pending::<Result<TestPool, PfError>>().await
+            }
+        }
+    }
+}
+
+struct Disc {
+    fail_first: usize,
+    calls: Arc<AtomicUsize>,
+    records: Vec<StorageDiscovery>,
+}
+
+impl Disc {
+    fn new(fail_first: usize, records: Vec<StorageDiscovery>) -> (Self, Arc<AtomicUsize>) {
+        let calls = Arc::new(AtomicUsize::new(0));
+        (
+            Self {
+                fail_first,
+                calls: Arc::clone(&calls),
+                records,
+            },
+            calls,
+        )
+    }
+}
+
+impl Discover for Disc {
+    fn discover(&self) -> Result<Vec<StorageDiscovery>, NvStxError> {
+        if self.calls.fetch_add(1, Ordering::SeqCst) < self.fail_first {
+            return Err(NvStxError::builder(pf::PF_IO).build());
+        }
+        Ok(self.records.clone())
+    }
+}
+
+/// Hosts with a ready health source, standing in for the GET engine; counts its calls.
+struct TestHost(Arc<AtomicUsize>);
+
+impl Host<TestPool> for TestHost {
+    fn host(&mut self, pools: Vec<TestPool>) -> Hosted {
+        self.0.fetch_add(1, Ordering::SeqCst);
+        let (tx, rx) = watch::channel(Health::Ready);
+        Hosted {
+            sources: Sources {
+                read: Some(rx),
+                write: None,
+            },
+            keep: Box::new((pools, tx)),
+        }
+    }
+}
+
+/// A metadata source that is never opened (engine health needs no snapshot).
+enum NoSnap {}
+
+impl ReadSnapshot for NoSnap {
+    fn scope(&self) -> &MetadataScope {
+        match *self {}
+    }
+
+    fn snapshot_version(&self) -> core::num::NonZeroU64 {
+        match *self {}
+    }
+
+    #[allow(
+        unreachable_code,
+        reason = "NoSnap is uninhabited: no snapshot is ever opened"
+    )]
+    fn get<R: SnapshotRecord>(
+        &mut self,
+        _: &R::Key,
+    ) -> impl Future<Output = Result<Option<Versioned<R>>, MdError>> + Send {
+        std::future::ready::<Result<Option<Versioned<R>>, MdError>>(match *self {})
+    }
+}
+
+struct NoMeta;
+
+impl SnapshotSource for NoMeta {
+    type Snap<'a> = NoSnap;
+
+    fn open_snapshot<'a>(
+        &'a self,
+        _: &'a MetadataScope,
+    ) -> impl Future<Output = Result<NoSnap, NvStxError>> + Send + 'a {
+        std::future::ready(Err(NvStxError::builder(err::ERR_INTERNAL).build()))
+    }
+}
+
+impl StopSource for mpsc::UnboundedReceiver<SignalEvent> {
+    fn next_stop(&mut self) -> impl Future<Output = Option<SignalEvent>> {
+        self.recv()
+    }
+}
+
+// ---- fixtures -------------------------------------------------------------------------------------------------
+
+const A: &str = "/pools/a";
+const B: &str = "/pools/b";
+const C: &str = "/pools/c";
+
+fn record(mount: &str, attachment: Attachment) -> StorageDiscovery {
+    StorageDiscovery {
+        mount_ref: mount.to_owned(),
+        fs_uuid: None,
+        device: DeviceIdentity {
+            kind: DeviceIdKind::None,
+            id: Vec::new(),
+            serial: String::new(),
+        },
+        attachment,
+        size_bytes: 1,
+        free_bytes: 1,
+        media_class: MediaClass::Nvme,
+        descriptor: DescriptorPresence::None,
+        occupied: false,
+        qualification: attachment.discovery_qualification(),
+        excluded: None,
+    }
+}
+
+fn row(mount: &str, pool: u8, declared: AttachmentClass) -> ConfiguredRow {
+    ConfiguredRow {
+        mount: PathBuf::from(mount),
+        declared,
+        cluster_id: [1; 16],
+        node_id: [2; 16],
+        pool_id: [pool; 16],
+        fs_uuid: [pool.wrapping_add(100); 16],
+    }
+}
+
+fn mounts(ms: &[&str]) -> Vec<PathBuf> {
+    ms.iter().map(PathBuf::from).collect()
+}
+
+fn pcie(ms: &[&str]) -> Vec<StorageDiscovery> {
+    ms.iter().map(|m| record(m, Attachment::DpuPcie)).collect()
+}
+
+fn not_open() -> DataReady {
+    DataReady::NotReady {
+        reasons: vec![ReasonCode::PoolsNotOpen],
+    }
+}
+
+fn no_worker() -> DataReady {
+    DataReady::NotReady {
+        reasons: vec![ReasonCode::EngineStageNoWorker],
+    }
+}
+
+struct Run {
+    statuses: Vec<DataReady>,
+    hosted: Option<Box<dyn Any + Send>>,
+    elapsed: Duration,
+}
+
+/// Runs the product step-8 loop with `open` until a stop sent after `stop_after`, recording every STATUS readiness.
+/// Bounded: a loop that does not serve the stop within a minute past it fails the test.
+async fn run_until<O: OpenDriver>(open: &mut O, pools: usize, stop_after: Duration) -> Run {
+    let (tx, mut rx) = mpsc::unbounded_channel();
+    tokio::spawn(async move {
+        tokio::time::sleep(stop_after).await;
+        let _ = tx.send(SignalEvent::Stop(StopSignal::Terminate));
+    });
+    let mut statuses = Vec::new();
+    let start = Instant::now();
+    let hosted = tokio::time::timeout(
+        stop_after + Duration::from_secs(60),
+        serve_until_stop(
+            &mut rx,
+            open,
+            pools,
+            &mut |d| statuses.push(d.clone()),
+            &|| {},
+        ),
+    )
+    .await
+    .expect("the step-8 loop served the stop");
+    Run {
+        statuses,
+        hosted,
+        elapsed: start.elapsed(),
+    }
+}
+
+fn opening(
+    lc: Lc,
+    disc: Disc,
+    ms: &[&str],
+    rows: Vec<ConfiguredRow>,
+) -> (Opening<Lc, Disc, TestHost>, Arc<AtomicUsize>) {
+    let hosted = Arc::new(AtomicUsize::new(0));
+    (
+        Opening {
+            opener: Opener::start(lc, disc, mounts(ms), rows, Handle::current()),
+            host: TestHost(Arc::clone(&hosted)),
+        },
+        hosted,
+    )
+}
+
+// ---- sizes and IDs --------------------------------------------------------------------------------------------
+
+/// SEAM-02 INV-DM-24: storage's segment IDs come from the kernel minter, never zero and never repeated.
+#[test]
+fn kernel_segment_ids_are_fresh_and_never_zero() {
+    let ids = KernelSegmentIds::new();
+    let a = ids.segment_id().unwrap();
+    let b = ids.segment_id().unwrap();
+    assert_ne!(a, [0; 16]);
+    assert_ne!(b, [0; 16]);
+    assert_ne!(a, b, "two draws are distinct");
+}
+
+/// The sizes (§2 task 8): the slot is the PUT path's record size, derived; 12 slots of it; 4 read workers.
+#[test]
+fn the_get_sizes_are_derived_from_the_record_size() {
+    assert_eq!(GET_SLOT_BYTES, 4 << 20);
+    assert_eq!(GET_POOL.slot_bytes, EngineLimits::DEFAULT.record_size);
+    assert_eq!(GET_POOL.slots, 12);
+    assert_eq!(READ_WORKERS.get(), 4);
+}
+
+// ---- logging --------------------------------------------------------------------------------------------------
+
+/// §8a, §8b LOW 3: a mount is logged escaped. DENY: a newline or an escape never reaches the log raw. PRESERVE: an
+/// ordinary path, and a space and a backslash, read as themselves.
+#[test]
+fn a_mount_is_logged_escaped() {
+    let t = mount_text(Path::new("/pools/a\nforged line\u{1b}[2J"));
+    assert!(!t.contains('\n') && !t.contains('\u{1b}'), "{t}");
+    assert!(t.contains("\\n"), "{t}");
+    assert_eq!(mount_text(Path::new("/pools/a b")), "\"/pools/a b\"");
+    assert_eq!(mount_text(Path::new("/pools/a\\b")), "\"/pools/a\\\\b\"");
+}
+
+/// A refusal is logged once per (mount, kind) transition: the same kind again is silent, a new kind logs, and an
+/// opened pool forgets its last kind.
+#[test]
+fn a_refusal_is_logged_once_per_transition() {
+    let mut log = RefusalLog::default();
+    let a = Path::new(A);
+    assert!(log.transition(a, "discovery-failed"));
+    assert!(!log.transition(a, "discovery-failed"));
+    assert!(
+        log.transition(Path::new(B), "discovery-failed"),
+        "per mount"
+    );
+    assert!(log.transition(a, "mount-absent"));
+    assert!(log.transition(a, "discovery-failed"), "a change back logs");
+    log.opened(a);
+    assert!(log.transition(a, "discovery-failed"));
+}
+
+// ---- the open pass in the step-8 loop -------------------------------------------------------------------------
+
+/// PRESERVE: every configured pool opens, the host is called once, and the role reaches `Ready`; the registration is
+/// the row's, carrying the attachment discovery observed (not the declared class).
+#[tokio::test(start_paused = true)]
+async fn every_pool_opened_and_hosted_is_ready() {
+    let (lc, calls, _) = Lc::new(&[(A, Act::Open), (B, Act::Open)]);
+    let observed = Attachment::HostExported {
+        transport: FabricTransport::Rdma,
+    };
+    let (disc, _) = Disc::new(0, vec![record(A, Attachment::DpuPcie), record(B, observed)]);
+    let (mut o, hosted) = opening(
+        lc,
+        disc,
+        &[A, B],
+        vec![
+            row(A, 1, AttachmentClass::DpuPcie),
+            row(B, 2, AttachmentClass::HostExported),
+        ],
+    );
+    let r = run_until(&mut o, 2, Duration::from_secs(1)).await;
+    assert_eq!(r.statuses.first(), Some(&not_open()), "{:?}", r.statuses);
+    assert_eq!(
+        r.statuses.last(),
+        Some(&DataReady::Ready),
+        "{:?}",
+        r.statuses
+    );
+    assert_eq!(hosted.load(Ordering::SeqCst), 1);
+    assert!(r.hosted.is_some());
+    let regs = calls.0.lock().unwrap().clone();
+    assert_eq!(regs.len(), 2);
+    let b = regs.iter().find(|(m, _)| m == Path::new(B)).unwrap().1;
+    assert_eq!(
+        b,
+        PoolRegistration {
+            cluster_id: [1; 16],
+            node_id: [2; 16],
+            pool_id: [2; 16],
+            fs_uuid: [102; 16],
+            attachment: observed,
+        }
+    );
+}
+
+/// DENY: a pool that fails to open keeps the role `pools_not_open`, nothing is hosted, and the refusal is not retried
+/// (SEAM-04 §3.4 `failed`): discovery and `open` each ran once after three retry intervals.
+#[tokio::test(start_paused = true)]
+async fn a_pool_that_fails_to_open_keeps_the_role_not_ready() {
+    let (lc, calls, _) = Lc::new(&[(A, Act::Refuse)]);
+    let (disc, dcalls) = Disc::new(0, pcie(&[A]));
+    let (mut o, hosted) = opening(lc, disc, &[A], vec![row(A, 1, AttachmentClass::DpuPcie)]);
+    let r = run_until(&mut o, 1, POOL_RETRY_INTERVAL * 3).await;
+    assert_eq!(r.statuses, vec![not_open()]);
+    assert!(r.hosted.is_none());
+    assert_eq!(
+        hosted.load(Ordering::SeqCst),
+        0,
+        "no engine after a refused open"
+    );
+    assert_eq!((calls.total(), dcalls.load(Ordering::SeqCst)), (1, 1));
+}
+
+/// DENY: one refused pool of two keeps the role not ready (every pool must open). PRESERVE: the other pool's `open`
+/// still ran.
+#[tokio::test(start_paused = true)]
+async fn one_refused_pool_of_two_keeps_the_role_not_ready() {
+    let (lc, calls, _) = Lc::new(&[(A, Act::Open), (B, Act::Refuse)]);
+    let (disc, _) = Disc::new(0, pcie(&[A, B]));
+    let (mut o, hosted) = opening(
+        lc,
+        disc,
+        &[A, B],
+        vec![
+            row(A, 1, AttachmentClass::DpuPcie),
+            row(B, 2, AttachmentClass::DpuPcie),
+        ],
+    );
+    let r = run_until(&mut o, 2, Duration::from_secs(5)).await;
+    assert_eq!(r.statuses, vec![not_open()]);
+    assert_eq!(hosted.load(Ordering::SeqCst), 0);
+    assert_eq!((calls.of(A), calls.of(B)), (1, 1));
+}
+
+/// §7 M4, each DENY with its PRESERVE: a mount with no row, a mount named by two rows, and two rows naming one pool ID
+/// each leave that pool not open with zero `open` calls for it, while a well-formed pool beside them is opened.
+#[tokio::test(start_paused = true)]
+async fn the_m4_rows_never_open_and_the_rest_still_do() {
+    for (case, rows, refused) in [
+        ("no row", vec![row(A, 1, AttachmentClass::DpuPcie)], vec![B]),
+        (
+            "two rows for one mount",
+            vec![
+                row(A, 1, AttachmentClass::DpuPcie),
+                row(B, 2, AttachmentClass::DpuPcie),
+                row(B, 3, AttachmentClass::DpuPcie),
+            ],
+            vec![B],
+        ),
+        (
+            "two rows for one pool",
+            vec![
+                row(A, 1, AttachmentClass::DpuPcie),
+                row(B, 2, AttachmentClass::DpuPcie),
+                row(C, 2, AttachmentClass::DpuPcie),
+            ],
+            vec![B, C],
+        ),
+    ] {
+        let ms: Vec<&str> = if refused.contains(&C) {
+            vec![A, B, C]
+        } else {
+            vec![A, B]
+        };
+        let (lc, calls, _) = Lc::new(&[(A, Act::Open), (B, Act::Open), (C, Act::Open)]);
+        let (disc, _) = Disc::new(0, pcie(&ms));
+        let (mut o, hosted) = opening(lc, disc, &ms, rows);
+        let r = run_until(&mut o, ms.len(), Duration::from_secs(5)).await;
+        assert_eq!(r.statuses, vec![not_open()], "{case}");
+        assert_eq!(hosted.load(Ordering::SeqCst), 0, "{case}");
+        assert_eq!(calls.of(A), 1, "{case}: the well-formed pool is opened");
+        for m in refused {
+            assert_eq!(calls.of(m), 0, "{case}: {m} is never opened");
+        }
+    }
+}
+
+/// §8a: an attachment that differs, and a mount discovery does not have, are refused before `open` and never retried.
+/// PRESERVE (control): the same fixture with a matching class opens.
+#[tokio::test(start_paused = true)]
+async fn attachment_refusals_are_not_retried() {
+    let host = Attachment::HostExported {
+        transport: FabricTransport::Tcp,
+    };
+    for (case, records, opens) in [
+        ("attachment-differs", vec![record(A, host)], false),
+        ("mount-absent", vec![record(B, Attachment::DpuPcie)], false),
+        ("control", vec![record(A, Attachment::DpuPcie)], true),
+    ] {
+        let (lc, calls, _) = Lc::new(&[(A, Act::Open)]);
+        let (disc, dcalls) = Disc::new(0, records);
+        let (mut o, _) = opening(lc, disc, &[A], vec![row(A, 1, AttachmentClass::DpuPcie)]);
+        let r = run_until(&mut o, 1, POOL_RETRY_INTERVAL * 3).await;
+        assert_eq!(
+            r.statuses.last() == Some(&DataReady::Ready),
+            opens,
+            "{case}: {:?}",
+            r.statuses
+        );
+        assert_eq!(calls.total(), usize::from(opens), "{case}");
+        assert_eq!(dcalls.load(Ordering::SeqCst), 1, "{case}: never retried");
+    }
+}
+
+/// §8a, HIGH-A. DENY: a pass whose discovery fails leaves the role not ready and calls no `open`. PRESERVE: the
+/// failure never latches: the pass is run again after the retry interval, and the pool opens.
+#[tokio::test(start_paused = true)]
+async fn discovery_failed_keeps_the_role_not_ready_and_is_retried() {
+    let (lc, calls, _) = Lc::new(&[(A, Act::Open)]);
+    let (disc, dcalls) = Disc::new(1, pcie(&[A]));
+    let mut opener = Opener::start(
+        lc,
+        disc,
+        mounts(&[A]),
+        vec![row(A, 1, AttachmentClass::DpuPcie)],
+        Handle::current(),
+    );
+    let early = tokio::time::timeout(POOL_RETRY_INTERVAL / 2, opener.next_opened()).await;
+    assert!(early.is_err(), "nothing opens before the retry");
+    assert!(opener.is_waiting(), "the retry is armed");
+    assert_eq!((dcalls.load(Ordering::SeqCst), calls.total()), (1, 0));
+    let pools = opener.next_opened().await;
+    assert_eq!(pools.len(), 1);
+    assert_eq!((dcalls.load(Ordering::SeqCst), calls.total()), (2, 1));
+    assert!(opener.is_done());
+
+    // the same through the step-8 loop: not ready, then ready once the retry opens the pool
+    let (lc, _, _) = Lc::new(&[(A, Act::Open)]);
+    let (disc, _) = Disc::new(1, pcie(&[A]));
+    let (mut o, _) = opening(lc, disc, &[A], vec![row(A, 1, AttachmentClass::DpuPcie)]);
+    let r = run_until(&mut o, 1, POOL_RETRY_INTERVAL + Duration::from_secs(5)).await;
+    assert_eq!(r.statuses, vec![not_open(), DataReady::Ready]);
+}
+
+/// §7 M1. DENY: a stop during an open pass that never completes is served at once (well inside the pass's bound),
+/// nothing is hosted, and the pass is aborted (its `open` future is dropped).
+#[tokio::test(start_paused = true)]
+async fn a_stop_during_the_open_pass_is_served_at_once() {
+    let (lc, calls, dropped) = Lc::new(&[(A, Act::Hang)]);
+    let (disc, _) = Disc::new(0, pcie(&[A]));
+    let (mut o, hosted) = opening(lc, disc, &[A], vec![row(A, 1, AttachmentClass::DpuPcie)]);
+    let r = run_until(&mut o, 1, Duration::from_secs(1)).await;
+    assert!(
+        r.elapsed < POOL_OPEN_TIMEOUT,
+        "stop served after {:?}",
+        r.elapsed
+    );
+    assert_eq!(r.statuses, vec![not_open()]);
+    assert!(r.hosted.is_none());
+    assert_eq!((calls.total(), hosted.load(Ordering::SeqCst)), (1, 0));
+    tokio::time::sleep(Duration::from_millis(1)).await;
+    assert!(dropped.load(Ordering::SeqCst), "the pass was aborted");
+}
+
+/// §7 M1. DENY: a pass past `POOL_OPEN_TIMEOUT` is aborted and the role stays `pools_not_open`; it is not retried in
+/// this process (one discovery, one `open`, after three timeouts).
+#[tokio::test(start_paused = true)]
+async fn a_timed_out_open_is_not_ready() {
+    let (lc, calls, dropped) = Lc::new(&[(A, Act::Hang)]);
+    let (disc, dcalls) = Disc::new(0, pcie(&[A]));
+    let (mut o, hosted) = opening(lc, disc, &[A], vec![row(A, 1, AttachmentClass::DpuPcie)]);
+    let r = run_until(&mut o, 1, POOL_OPEN_TIMEOUT * 3).await;
+    assert_eq!(r.statuses, vec![not_open()]);
+    assert_eq!(hosted.load(Ordering::SeqCst), 0);
+    assert_eq!(
+        (dcalls.load(Ordering::SeqCst), calls.total()),
+        (1, 1),
+        "never retried"
+    );
+    assert!(dropped.load(Ordering::SeqCst), "aborted at the timeout");
+    assert!(o.opener.is_done());
+}
+
+/// A build or configuration with no registration source opens nothing: the role reads `pools_not_open`.
+#[tokio::test(start_paused = true)]
+async fn no_registration_source_never_opens_a_pool() {
+    let r = run_until(
+        &mut None::<Opening<Lc, Disc, TestHost>>,
+        2,
+        Duration::from_secs(5),
+    )
+    .await;
+    assert_eq!(r.statuses, vec![not_open()]);
+    assert!(r.hosted.is_none());
+}
+
+// ---- the GET engine's hosting ---------------------------------------------------------------------------------
+
+fn get_opening(
+    acts: &[(&str, Act)],
+    ms: &[&str],
+    host: GetHost<NoMeta>,
+) -> Opening<Lc, Disc, GetHost<NoMeta>> {
+    let (lc, _, _) = Lc::new(acts);
+    let (disc, _) = Disc::new(0, pcie(ms));
+    let rows = ms
+        .iter()
+        .zip(1u8..)
+        .map(|(m, i)| row(m, i, AttachmentClass::DpuPcie))
+        .collect();
+    Opening {
+        opener: Opener::start(lc, disc, mounts(ms), rows, Handle::current()),
+        host,
+    }
+}
+
+/// PRESERVE: one open pool hosts object-io's real `GetEngine` (on this runtime, as the read runtime) and the role
+/// reaches `Ready` once its stages are live.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn an_opened_pool_with_the_get_engine_is_ready() {
+    let mut o = get_opening(
+        &[(A, Act::Open)],
+        &[A],
+        GetHost::new(NoMeta, Handle::current()),
+    );
+    let r = run_until(&mut o, 1, Duration::from_secs(2)).await;
+    assert_eq!(r.statuses.first(), Some(&not_open()));
+    assert_eq!(
+        r.statuses.last(),
+        Some(&DataReady::Ready),
+        "{:?}",
+        r.statuses
+    );
+    let keep = r.hosted.expect("hosted");
+    assert!(keep.is::<GetEngine<NoMeta>>(), "the engine is what is kept");
+}
+
+/// Lane nv-stx's Q3 ruling. DENY: with two pools open the GET engine is not hosted and the role reads
+/// `engine_stage_no_worker`; the pools stay open (they are what is kept).
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn two_open_pools_host_no_engine() {
+    let mut o = get_opening(
+        &[(A, Act::Open), (B, Act::Open)],
+        &[A, B],
+        GetHost::new(NoMeta, Handle::current()),
+    );
+    let r = run_until(&mut o, 2, Duration::from_secs(1)).await;
+    assert_eq!(r.statuses, vec![not_open(), no_worker()]);
+    let keep = r.hosted.expect("hosted");
+    assert!(!keep.is::<GetEngine<NoMeta>>());
+    assert_eq!(
+        keep.downcast::<Vec<TestPool>>().expect("the pools").len(),
+        2
+    );
+}
+
+/// DENY: an open role whose GET lease pool cannot be allocated hosts no engine and reads `engine_stage_no_worker`.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn an_open_role_whose_host_pool_fails_is_engine_stage_no_worker() {
+    let zero = PoolConfig {
+        slots: 0,
+        ..GET_POOL
+    };
+    let mut o = get_opening(
+        &[(A, Act::Open)],
+        &[A],
+        GetHost::with_slots(NoMeta, Handle::current(), zero),
+    );
+    let r = run_until(&mut o, 1, Duration::from_secs(1)).await;
+    assert_eq!(r.statuses, vec![not_open(), no_worker()]);
+    assert!(!r.hosted.expect("hosted").is::<GetEngine<NoMeta>>());
+}

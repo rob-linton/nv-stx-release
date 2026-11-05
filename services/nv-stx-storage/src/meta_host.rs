@@ -12,11 +12,15 @@
 //! 4. CP-019 connects to PD with mutual TLS whose CA is the meta-plane bundle ([`MetaCaBundle`], never the
 //!    service-plane `trust_bundle`), within [`PD_CONNECT_TIMEOUT`]; a failure is 70 (a restart may fix it).
 //!
+//! [`build`] returns a [`BedMeta`]: the host, the one `TikvAuthority` shared as [`SharedAuthority`] (the adapter's
+//! store and, D9 E2b, the GET engine's metadata), and the bed source whose pool rows storage opens after READY.
+//!
 //! The resulting [`MetaHost`] serves each validated META request on the calling session thread through the process
 //! runtime's handle, bounded by the envelope's budget and [`MAX_META_CALL`]; a bound that runs out is
 //! `ERR_DEADLINE_EXCEEDED` (status 23 through `meta_status_for`). Nothing here logs a body or any key material.
 // SEAM-03 INV-MD-61 OD-MD-29: every bed stand-in here leaves with its owner's record or API (C4: never T1-100 evidence)
 
+use std::future::Future;
 use std::path::Path;
 use std::sync::Arc;
 use std::time::Duration;
@@ -35,6 +39,8 @@ use nv_stx_cp_019_tikv_metadata::token_seal::TokenRootRing;
 use nv_stx_errors::{NvStxError, err};
 use nv_stx_identity::cert::{self, CertificateDer, UnixTime};
 use nv_stx_identity::names::{LeafUsage, VerifiedLeaf};
+use nv_stx_metadata::authority::MetadataScope;
+use nv_stx_object_io::pipeline::get::SnapshotSource;
 use nv_stx_types::ServiceInstanceRef;
 use zeroize::Zeroizing;
 
@@ -132,11 +138,46 @@ where
     }
 }
 
-/// The host a bed build runs: one shared bed source in six ports, the real TiKV store, the bed host clock.
+/// The one CP-019 `TikvAuthority` (one PD client) of a bed build, shared by the META host and the GET engine (D9 E2b
+/// task 6). Storage's own type: it delegates `PolicyStateStore` for the adapter, and object-io's `SnapshotSource` for
+/// the GET engine, the latter through `TikvAuthority`'s own `SnapshotSource` (the `MetadataAuthority` blanket), so the
+/// fresh-timestamp rule stays in one place. It implements no `MetadataAuthority` itself, so the two impls never
+/// overlap.
+#[derive(Clone)]
+pub(crate) struct SharedAuthority(Arc<TikvAuthority>);
+
+impl PolicyStateStore for SharedAuthority {
+    type Snapshot = <TikvAuthority as PolicyStateStore>::Snapshot;
+
+    fn snapshot(&self) -> impl Future<Output = Result<Self::Snapshot, NvStxError>> + Send {
+        PolicyStateStore::snapshot(&*self.0)
+    }
+}
+
+impl SnapshotSource for SharedAuthority {
+    type Snap<'a> = <TikvAuthority as SnapshotSource>::Snap<'a>;
+
+    fn open_snapshot<'a>(
+        &'a self,
+        scope: &'a MetadataScope,
+    ) -> impl Future<Output = Result<Self::Snap<'a>, NvStxError>> + Send + 'a {
+        SnapshotSource::open_snapshot(&*self.0, scope)
+    }
+}
+
+/// What [`build`] returns: the META host, the shared authority for the GET engine, and the bed source whose pool rows
+/// are the registrations storage opens (SEAM-03 0.28 bed row; D9 E2b task 7).
+pub(crate) struct BedMeta {
+    pub(crate) host: Arc<BedMetaHost>,
+    pub(crate) meta: SharedAuthority,
+    pub(crate) source: SharedBedSource,
+}
+
+/// The host a bed build runs: one shared bed source in six ports, the shared real TiKV store, the bed host clock.
 pub(crate) type BedMetaHost = MetaHost<
     SharedBedSource,
     SharedBedSource,
-    TikvAuthority,
+    SharedAuthority,
     SharedBedSource,
     SharedBedSource,
     BedHostClock,
@@ -201,7 +242,7 @@ fn meta_chain(path: &Path) -> Result<Vec<Vec<u8>>, HostRefused> {
 pub(crate) async fn build(
     cfg: &StorageConfig,
     ident: &BedIdentity,
-) -> Result<Option<Arc<BedMetaHost>>, HostRefused> {
+) -> Result<Option<BedMeta>, HostRefused> {
     let Some(path) = cfg.bed_source.as_deref() else {
         return Ok(None);
     };
@@ -256,24 +297,31 @@ pub(crate) async fn build(
     };
     let shared = SharedBedSource::new(source);
     let cluster = shared.source().cluster();
+    // one PD client: the adapter and the GET engine share it
+    let meta = SharedAuthority(Arc::new(store));
     tracing::info!(
         trust_domain = domain.as_str(),
         "C2 META host built from the bed metadata source (bed build only)"
     );
-    Ok(Some(Arc::new(MetaHost::new(
+    let host = Arc::new(MetaHost::new(
         AdapterPorts {
             endpoints: shared.clone(),
             assignments: shared.clone(),
-            store,
+            store: meta.clone(),
             guards: shared.clone(),
             opener: shared.clone(),
             clock: BedHostClock,
             ring: shared.clone(),
-            holders: shared,
+            holders: shared.clone(),
             cluster,
         },
         tokio::runtime::Handle::current(),
-    ))))
+    ));
+    Ok(Some(BedMeta {
+        host,
+        meta,
+        source: shared,
+    }))
 }
 
 #[cfg(test)]
