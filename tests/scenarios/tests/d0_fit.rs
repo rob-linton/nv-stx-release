@@ -1163,6 +1163,95 @@ fn a_thermal_or_frequency_throttle_excludes_the_run() {
     s[9]["host"]["unavailable"] = json!({"cpus.cpu3.busy": "unparsable"});
     let doc = nodata(&s, "a source unreadable mid-run");
     assert_eq!(doc["conditions"]["throttle"]["reason"], "source-stale");
+    // check-your-work B / check-security LOW-3 (round 4): a thermal-throttle count that first appears mid-run (a CPU
+    // online after the start) and grows throttles the run, and so does a new counter on a start CPU
+    let mut s = samples();
+    for (k, line) in s.iter_mut().enumerate().skip(3) {
+        line["host"]["throttle_counts"]["cpu2"] =
+            json!({"core_throttle_count": if k < 9 { 6 } else { 9 }});
+    }
+    let doc = nodata(&s, "a throttle count on a CPU online mid-run grew");
+    assert_eq!(doc["throttled"], true);
+    let mut s = samples();
+    for (k, line) in s.iter_mut().enumerate().skip(4) {
+        line["host"]["throttle_counts"]["cpu0"]["power_limit_count"] =
+            json!(if k < 9 { 1 } else { 3 });
+    }
+    let doc = nodata(&s, "a new counter on a start CPU grew");
+    assert_eq!(doc["throttled"], true);
+    // ... a mid-run counter that resets (its CPU offline and back) takes a new baseline, and growth after it counts
+    let mut s = samples();
+    for (k, line) in s.iter_mut().enumerate().skip(3) {
+        let x = match k {
+            3..=5 => 6,
+            6..=8 => 0,
+            _ => 2,
+        };
+        line["host"]["throttle_counts"]["cpu2"] = json!({"core_throttle_count": x});
+    }
+    let doc = nodata(&s, "a mid-run counter reset, then grew");
+    assert_eq!(doc["throttled"], true);
+    // PRESERVE (paired): a counter that appears mid-run and stays put is no signal
+    let mut s = samples();
+    for line in &mut s[3..] {
+        line["host"]["throttle_counts"]["cpu2"] = json!({"core_throttle_count": 6});
+    }
+    let (_, doc, _) = score(&run, &s);
+    assert_eq!(
+        status(&doc, "throttle"),
+        "met",
+        "a steady mid-run counter: {}",
+        doc["conditions"]["throttle"]
+    );
+    // check-your-work C / check-security LOW-1 (round 4): an added-up span is judged on the lowest frequency of every
+    // record in it, not only the record that closes it. 5-jiffy intervals, cpu0 4/5 busy, below its maximum only on
+    // the odd records (each even record closes a 10-jiffy span)
+    let short = |below_on_odd: bool| {
+        let mut s = samples();
+        for (k, line) in s.iter_mut().enumerate() {
+            let k = k as u64;
+            let cur = if below_on_odd && k % 2 == 1 {
+                2_000_000
+            } else {
+                3_000_000
+            };
+            line["host"]["cpus"]["cpu0"] =
+                json!({"cur_khz": cur, "max_khz": 3_000_000, "busy": 4 * k, "idle": k});
+            line["host"]["cpus"]["cpu1"] =
+                json!({"cur_khz": 3_000_000, "max_khz": 3_000_000, "busy": k, "idle": 4 * k});
+        }
+        s
+    };
+    let doc = nodata(
+        &short(true),
+        "below its maximum only between judged records",
+    );
+    assert_eq!(doc["throttled"], true);
+    // PRESERVE (paired): the same 5-jiffy spans at the maximum in every record are met
+    let (_, doc, _) = score(&run, &short(false));
+    assert_eq!(
+        status(&doc, "throttle"),
+        "met",
+        "5-jiffy spans at the maximum: {}",
+        doc["conditions"]["throttle"]
+    );
+    // check-your-work A / check-gaps G2 (round 4): a source unreadable at the start no longer hides a signal elsewhere:
+    // labelled throttled, not only NoData `source-unreadable-at-start`
+    let mut s = samples();
+    s[0]["host"]["cooling"]["cooling_device2"] = json!({"cur": null, "max": 3});
+    s[0]["host"]["unavailable"] = json!({"cooling.cooling_device2.cur": "unreadable"});
+    s[7]["host"]["cooling"]["cooling_device0"]["cur"] = json!(1);
+    let doc = nodata(&s, "unreadable at the start, a cooling device active later");
+    assert_eq!(doc["throttled"], true);
+    // check-security LOW-2 (round 4): a CPU judged once and then frozen (its /proc/stat counters stop) is no longer
+    // measured: stale once 2 s pass with under 10 jiffies, never met
+    let mut s = samples();
+    for line in &mut s[2..] {
+        line["host"]["cpus"]["cpu0"]["busy"] = json!(80);
+        line["host"]["cpus"]["cpu0"]["idle"] = json!(20);
+    }
+    let doc = nodata(&s, "a start CPU frozen after one judged interval");
+    assert_eq!(doc["conditions"]["throttle"]["reason"], "source-stale");
     // PRESERVE (paired): the base fixture's idle cpu1 sits below its maximum, cpu0 is busy at its maximum and every
     // cur_state is 0: met
     let (_, doc, _) = score(&run, &samples());
