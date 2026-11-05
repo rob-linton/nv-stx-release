@@ -844,7 +844,8 @@ pub trait CredentialAuthority: Send + Sync {
 }
 /// The SEAM-07 §3.6.4 `SigningKeyGrant` fields with this seam's own `CredentialRestriction`. nv-stx-storage copies
 /// it into the SEAM-03 `CredentialAnswer` (the C2 `LookupCredential` response); nv-stx-lb builds the grant from that.
-/// (0.28) SEAM-03 0.32 (pending) adds the principal's kind and home to the answer beside these fields, not to the grant.
+/// (0.28) SEAM-03 0.32 (pending) adds the principal's kind and home to the answer beside these fields, never to
+/// the grant.
 pub struct DerivedSigningKey {
     pub k_signing: zeroize::Zeroizing<[u8; 32]>,   // never logged
     pub credential: CredentialRef,                 // SEAM-02: CredentialId + CredentialGeneration
