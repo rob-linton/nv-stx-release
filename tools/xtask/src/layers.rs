@@ -1117,7 +1117,7 @@ fn mod_decls(code: &str) -> Vec<(Vec<String>, String, bool, Option<bool>)> {
         return Vec::new();
     };
     let inline = inline_mod_spans_named(code);
-    let test_spans = cfg_test_item_spans(code);
+    let test_spans = cfg_test_spans(code);
     let mut out = Vec::new();
     for c in decl.captures_iter(code) {
         let (Some(m), Some(name)) = (c.get(0), c.get(1)) else {
@@ -4222,21 +4222,18 @@ fn is_dev_target(rel: &str) -> bool {
 /// The byte spans of `code` (already stripped of comments and literals) covered by an inline `#[cfg(test)]` item:
 /// the attribute, any further attributes, and the item up to its matching closing brace. An attribute that reaches a
 /// `;` first (an out-of-line `mod x;`) covers no span here; `test_only_src_files` follows those.
+///
+/// SEAM-01 INV-WS-40, INV-WS-62 (d) (0.51 for rule (d); 0.73 for every scan, /check-security MED-1 on #644): the one
+/// reader of test regions. A `#[cfg(test)]` covers a span only when it is attached to an item: after its further
+/// attributes, any visibility (`pub`, `pub(…)`) and `async`, `unsafe`, `extern`, `default` or `safe`, the next word is
+/// `mod`, `fn`, `impl`, `const`, `static`, `struct`, `enum` or `trait`. On a struct field, an enum variant, a match
+/// arm, a statement or an expression it covers nothing, because the first brace after it can open the NEXT item, whose
+/// product code would then escape (fail closed).
 fn cfg_test_spans(code: &str) -> Vec<(usize, usize)> {
-    cfg_test_spans_where(code, |_, _| true)
-}
-
-/// SEAM-01 INV-WS-62 (d): [`cfg_test_spans`] for the attestation literal rule, where a `#[cfg(test)]` covers a span only
-/// when it is attached to an item: after its further attributes, any visibility (`pub`, `pub(…)`) and `async`, `unsafe`,
-/// `extern`, `default` or `safe`, the next word is `mod`, `fn`, `impl`, `const`, `static`, `struct`, `enum` or `trait`.
-/// On a struct field, an enum variant, a match arm or a statement it covers nothing, because the first brace after it
-/// can open the NEXT item, whose product literals would then escape (fail closed). The other callers keep
-/// [`cfg_test_spans`] unchanged.
-fn cfg_test_item_spans(code: &str) -> Vec<(usize, usize)> {
     cfg_test_spans_where(code, starts_item)
 }
 
-/// Whether the stripped code `b` at `i` starts an item that [`cfg_test_item_spans`] honours a `#[cfg(test)]` on.
+/// Whether the stripped code `b` at `i` starts an item that [`cfg_test_spans`] honours a `#[cfg(test)]` on.
 fn starts_item(b: &[u8], mut i: usize) -> bool {
     loop {
         while i < b.len() && b[i].is_ascii_whitespace() {
@@ -4268,8 +4265,9 @@ fn starts_item(b: &[u8], mut i: usize) -> bool {
     }
 }
 
-/// [`cfg_test_spans`] with `accept(code, i)` deciding, at the first byte after the attributes, whether a `#[cfg(test)]`
-/// may cover a span at all.
+/// The span reader under [`cfg_test_spans`], with `accept(code, i)` deciding, at the first byte after the attributes,
+/// whether a `#[cfg(test)]` may cover a span at all. Product scans call only [`cfg_test_spans`] (`starts_item`); the
+/// CT-WS-63 test passes `|_, _| true`, the any-position reading before 0.73, as its witness of the bypass.
 fn cfg_test_spans_where(code: &str, accept: impl Fn(&[u8], usize) -> bool) -> Vec<(usize, usize)> {
     let Ok(re) = Regex::new(r"#\s*\[\s*cfg\s*\(\s*test\s*\)\s*\]") else {
         return Vec::new();
@@ -5957,7 +5955,7 @@ fn check_attestation_features(
 /// `mod x;` reaches ([`follow_sources`], #592 B1); an unreadable root, and an include or module the follow refuses, are
 /// findings (fail closed). (c) on every file: no identifier with a banned token
 /// (comments and literals blanked), except the linker's `nv_stx_attest_<x>` crate paths. (d) on product code only (not
-/// a dev target, not a test-only `src/` file, outside `#[cfg(test)]` items, [`cfg_test_item_spans`]; a product target's
+/// a dev target, not a test-only `src/` file, outside `#[cfg(test)]` items, [`cfg_test_spans`]; a product target's
 /// root and directory are product wherever they live): no string literal with a banned token unless it equals an
 /// `allowed-literals` entry of this package exactly. Doc-test code lives in doc comments and runs only in test
 /// binaries, so it stays out, like `tests/`.
@@ -6194,7 +6192,7 @@ impl SourceScan<'_> {
     /// Rule (d): the product string literals of one file (its `#[cfg(test)]` items excluded).
     fn literals(&mut self, rel: &str, text: &str) {
         // SEAM-01 INV-WS-62: only a #[cfg(test)] attached to an item excludes code (a field or arm attribute does not)
-        let spans = cfg_test_item_spans(&scan_code(text));
+        let spans = cfg_test_spans(&scan_code(text));
         for (at, lit) in string_literals(text) {
             if spans.iter().any(|&(s, e)| s <= at && at <= e) {
                 continue;
@@ -11124,16 +11122,16 @@ mod tests {
     }
 
     /// CT-WS-63 (INV-WS-62 rule (d); check-security MED-1): a `#[cfg(test)]` on a struct field, an enum variant or a match
-    /// arm excludes nothing, although [`cfg_test_spans`] (unchanged for its other callers) would give it the span of the
-    /// NEXT item's braces. DENY: the product literals after each are refused. PRESERVE: a `#[cfg(test)]` on a `mod`, a
-    /// `pub(crate) unsafe fn` behind a further attribute, an `impl` and a `pub async fn` still excludes its item, with
-    /// the same spans as before.
+    /// arm excludes nothing, although the any-position reading (`cfg_test_spans_where(…, |_, _| true)`, every scan's
+    /// reader before 0.73) would give it the span of the NEXT item's braces. DENY: the product literals after each are
+    /// refused. PRESERVE: a `#[cfg(test)]` on a `mod`, a `pub(crate) unsafe fn` behind a further attribute, an `impl`
+    /// and a `pub async fn` still excludes its item, with the same spans as the any-position reading.
     #[test]
     fn ct_ws_63_cfg_test_on_a_field_variant_or_arm_hides_no_product_literal() {
         let deny = "pub struct S {\n    #[cfg(test)]\n    a: u8,\n    b: u8,\n}\nimpl S {\n    pub fn f() -> &'static str { \"tpm-quote\" }\n}\npub enum E {\n    #[cfg(test)]\n    A,\n    B,\n}\npub fn g() -> &'static str { \"spdm-x\" }\npub fn h(x: u8) -> u8 {\n    match x {\n        #[cfg(test)]\n        0 => 1,\n        _ => 2,\n    }\n}\npub fn k() -> &'static str { \"pcr-y\" }\n";
-        // the old span rule hides all three (that is the bypass), and the item rule gives none
-        assert_eq!(cfg_test_spans(&scan_code(deny)).len(), 3);
-        assert!(cfg_test_item_spans(&scan_code(deny)).is_empty());
+        // the any-position reading hides all three (that is the bypass), and the item rule gives none
+        assert_eq!(cfg_test_spans_where(&scan_code(deny), |_, _| true).len(), 3);
+        assert!(cfg_test_spans(&scan_code(deny)).is_empty());
         let f = scan62(vec![src_pkg(
             "nv-stx-identity",
             "m1-deny",
@@ -11150,10 +11148,10 @@ mod tests {
         assert_no_misses(&misses);
         let keep = "pub struct Q;\n#[cfg(test)]\nmod tests {\n    fn t() -> &'static str { \"tpm-a\" }\n}\n#[cfg(test)]\n#[allow(dead_code)]\npub(crate) unsafe fn helper() -> &'static str { \"tpm-b\" }\n#[cfg(test)]\nimpl Q {\n    fn q() -> &'static str { \"tpm-c\" }\n}\n#[cfg(test)]\npub async fn w() -> &'static str { \"tpm-d\" }\n";
         assert_eq!(
-            cfg_test_item_spans(&scan_code(keep)),
-            cfg_test_spans(&scan_code(keep))
+            cfg_test_spans(&scan_code(keep)),
+            cfg_test_spans_where(&scan_code(keep), |_, _| true)
         );
-        assert_eq!(cfg_test_item_spans(&scan_code(keep)).len(), 4);
+        assert_eq!(cfg_test_spans(&scan_code(keep)).len(), 4);
         let f = scan62(vec![src_pkg(
             "nv-stx-identity",
             "m1-keep",
@@ -11161,6 +11159,92 @@ mod tests {
         )])
         .findings;
         assert!(f.ok(), "{f:?}");
+    }
+
+    /// CT-WS-65, continuing CT-WS-23 (SEAM-01 0.73; /check-security MED-1 on #644 at 9bce625a): a `#[cfg(test)]` on a
+    /// struct field, an enum variant or a blockless match arm excludes nothing from the INV-WS-40 scans, which once
+    /// gave it the span of the NEXT item's braces. DENY, each case on its own caller: the dev-only seal for its grantee
+    /// CP-019 (`dev_only_constructor_violations`), the kernel funnel in a product file (`kernel_funnel_violations`) and
+    /// the funnel file's shape (`kernel_ids_shape_violations`). PRESERVE: a `#[cfg(test)]` on a `mod`, a `fn`, an
+    /// `impl` and a `pub(crate) unsafe fn` behind a further attribute still excludes its item, each holding a sealed
+    /// call.
+    #[test]
+    fn ct_ws_65_cfg_test_on_a_field_variant_or_arm_hides_no_sealed_call() {
+        const CP019: &str = "nv-stx-cp-019-tikv-metadata";
+        const CALL: &str = "pub fn f(p: u8) -> MetadataScope { MetadataScope::for_test(p) }\n";
+        let l = layers();
+        let mut misses = Vec::new();
+        // DENY 1-3: the grantee's product code, where the span alone decides
+        for (case, before) in [
+            (
+                "1 struct field",
+                "pub struct S {\n    #[cfg(test)]\n    pub a: u8,\n}\n",
+            ),
+            (
+                "2 enum variant",
+                "pub enum E {\n    #[cfg(test)]\n    A,\n    B,\n}\n",
+            ),
+            (
+                "3 blockless match arm",
+                "pub fn h(x: u8) -> u8 {\n    match x {\n        #[cfg(test)]\n        0 => 1,\n        _ => 2,\n    }\n}\n",
+            ),
+        ] {
+            let src = format!("{before}{CALL}");
+            if dev_only_constructor_violations(CP019, "src/lib.rs", &src, false, &l).is_empty() {
+                misses.push(format!(
+                    "DENY {case}: MetadataScope::for_test in CP-019 product code let through"
+                ));
+            }
+        }
+        // DENY 4: the kernel funnel in a product file other than src/ids.rs (both of its product filters)
+        let funnel = "pub struct S {\n    #[cfg(test)]\n    a: u8,\n}\npub fn f(e: &mut E) {\n    let _ = TypedId::<RequestKind>::generate(e);\n    let _ = crate::ids::mint::<Lb, RequestKind>(e);\n}\n";
+        let e = kernel_funnel_violations("src/any.rs", funnel, false, &l);
+        for what in ["outside src/ids.rs", "its marker is Storage"] {
+            if !e.iter().any(|x| x.contains(what)) {
+                misses.push(format!("DENY 4 kernel funnel: no finding {what:?}: {e:?}"));
+            }
+        }
+        // DENY 5: the funnel file's shape, a second function after a field-level #[cfg(test)]
+        let real = include_str!("../../../crates/nv-stx-kernel/src/ids.rs");
+        let shape = format!(
+            "{real}\npub struct S {{\n    #[cfg(test)]\n    a: u8,\n}}\npub fn draw_any<K: KernelIssued>(e: &mut impl IdEntropy) -> Result<TypedId<K>, DomainError> {{ TypedId::generate(e) }}\n"
+        );
+        let e = kernel_ids_shape_violations(&shape, &l);
+        if !e.iter().any(|x| x.contains("declares 2 function(s)")) {
+            misses.push(format!(
+                "DENY 5 funnel shape: no \"declares 2 function(s)\": {e:?}"
+            ));
+        }
+        // PRESERVE: item-attached #[cfg(test)] still excludes its item, in the grantee and in the kernel
+        for (case, src) in [
+            (
+                "mod",
+                "#[cfg(test)]\nmod tests {\n    fn t(p: u8) { let _ = MetadataScope::for_test(p); }\n}\n",
+            ),
+            (
+                "fn",
+                "#[cfg(test)]\nfn helper(p: u8) { let _ = MetadataScope::for_test(p); }\n",
+            ),
+            (
+                "unsafe fn behind an attribute",
+                "#[cfg(test)]\n#[allow(dead_code)]\npub(crate) unsafe fn h(p: u8) { let _ = MetadataScope::for_test(p); }\n",
+            ),
+            (
+                "impl",
+                "pub struct S;\n#[cfg(test)]\nimpl S {\n    fn t(p: u8) { let _ = MetadataScope::for_test(p); }\n}\n",
+            ),
+        ] {
+            let e = dev_only_constructor_violations(CP019, "src/lib.rs", src, false, &l);
+            if !e.is_empty() {
+                misses.push(format!("PRESERVE {case}: refused: {e:?}"));
+            }
+        }
+        let kept = "#[cfg(test)]\nfn helper() {\n    let _ = TypedId::<RequestKind>::generate(&mut C);\n}\n";
+        let e = kernel_funnel_violations("src/any.rs", kept, false, &l);
+        if !e.is_empty() {
+            misses.push(format!("PRESERVE kernel fn: refused: {e:?}"));
+        }
+        assert!(misses.is_empty(), "{misses:#?}");
     }
 
     /// `p` with cargo targets (kind, name, path relative to its directory).
