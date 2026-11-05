@@ -1165,6 +1165,10 @@ fn the_authority_and_acceptance_refusals_map_to_their_codes() {
         nv_stx_errors::dep::DEP_NOT_READY
     );
     assert_eq!(
+        authz::authority_code(R::DecisionMismatch),
+        err::ERR_INTERNAL
+    );
+    assert_eq!(
         authz::accept_code(A::NotAllowed(DecisionEffect::Deny(DenyReason::NotOwner))),
         auz::AUZ_DENIED
     );

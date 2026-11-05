@@ -311,6 +311,14 @@ pub(crate) fn authority_code(r: AuthorityRefusal) -> ErrorCode {
             );
             err::ERR_INTERNAL
         }
+        // SEAM-14 INV-AUZ-21: from_s3 got another request's acceptance; the lb accepts the request it bound, so a fault
+        AuthorityRefusal::DecisionMismatch => {
+            tracing::error!(
+                err.code = err::ERR_INTERNAL.name(),
+                "the accepted decision is not the bound request's (principal or namespace)"
+            );
+            err::ERR_INTERNAL
+        }
         other => {
             tracing::error!(err.code = err::ERR_INTERNAL.name(), refusal = ?other, "the S3 authority facts do not bind");
             err::ERR_INTERNAL
@@ -341,14 +349,7 @@ pub(crate) fn accept_code(r: AcceptRefusal) -> ErrorCode {
 /// What one request's authorization produced: the kernel's acceptance and the bound input `from_s3` takes.
 #[derive(Debug)]
 pub(crate) struct Decided {
-    /// The accepted decision: the guard set and its digest (P5-3d-3b's `issue()` takes it).
-    #[cfg_attr(
-        not(test),
-        allow(
-            dead_code,
-            reason = "P5-3d-3b's issue() takes it; in 3a only the tests' probe reads it"
-        )
-    )]
+    /// The accepted decision: the guard set and its digest. `from_s3` takes it (SEC MED-1), and P5-3d-3b's `issue()`.
     pub(crate) accepted: AcceptedDecision,
     /// The cross-checked input of `AuthenticatedNamespaceAuthority::from_s3`.
     pub(crate) input: S3AuthorityInput,

@@ -15,7 +15,8 @@
 //!    keys, one retry in total), the credential's generation (CT-AUZ-26), the verified grant's credential restriction
 //!    (SEAM-14 §3.8 binding check 6), the kernel's `S3AuthorityInput::bind`, the evaluator, the kernel's
 //!    `accept_decision` (P5-3d-3a);
-//! 7. `AuthenticatedNamespaceAuthority::from_s3`: SEAM-03's `CredentialAnswer` carries no principal kind or home yet,
+//! 7. `AuthenticatedNamespaceAuthority::from_s3(input, accepted)` (the kernel feature `capabilities`; the acceptance
+//!    must be for the input's principal and namespace): SEAM-03's `CredentialAnswer` carries no principal kind or home yet,
 //!    so it refuses `PrincipalFactsMissing` and the request gets the not-ready 503 (`DEP_NOT_READY`) with no authority
 //!    and no request context minted, until the kind and home are served and P5-3d-3b dispatches. No capability is
 //!    issued before P5-3d-3b (`tests.rs` scans this crate's sources for an issuer call).
@@ -359,8 +360,9 @@ impl<C: MonotonicClock> Pipeline<C> {
                     .map(|(k, g)| (k.clone(), g.get()))
                     .collect(),
             );
-        // 7. The authority (P5-3d-3a): refused until SEAM-03 serves the principal's kind and home
-        match AuthenticatedNamespaceAuthority::from_s3(&decided.input) {
+        // 7. The authority (P5-3d-3a): from the bound input and the kernel's acceptance of the same request's decision
+        // (SEAM-14 INV-AUZ-21); refused until SEAM-03 serves the principal's kind and home
+        match AuthenticatedNamespaceAuthority::from_s3(&decided.input, &decided.accepted) {
             Err(refusal) => {
                 #[cfg(test)]
                 if refusal == nv_stx_kernel::authority::AuthorityRefusal::PrincipalFactsMissing {

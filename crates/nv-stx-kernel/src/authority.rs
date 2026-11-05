@@ -2,9 +2,11 @@
 //!
 //! A context is derived only from an [`AuthenticatedNamespaceAuthority`], never from request parts: the request can only
 //! name what the authority already covers, so a request naming another namespace is refused (INV-DM-09). The
-//! authority value has one product constructor, [`AuthenticatedNamespaceAuthority::from_s3`], which takes only an
-//! [`S3AuthorityInput`] that [`S3AuthorityInput::bind`] cross-checked after SigV4 verification (SEAM-14 §3.8, CP-021;
-//! D36 P5-3d-3a). The session path arrives with its own constructor. Otherwise only tests can build one: this crate's
+//! authority value has one product constructor, `AuthenticatedNamespaceAuthority::from_s3`, behind the feature
+//! `capabilities` (SEAM-01 `[kernel-features]`: nv-stx-lb only). It takes an [`S3AuthorityInput`] that
+//! [`S3AuthorityInput::bind`] cross-checked after SigV4 verification, and the kernel's acceptance of that request's
+//! decision, for the same principal and namespace (SEAM-14 §3.8, §3.11, CP-021; D36 P5-3d-3a). The session path
+//! arrives with its own constructor. Otherwise only tests can build one: this crate's
 //! own, and the tests of nv-stx-storage and nv-stx-object-io through the sealed `test-doubles` feature (SEAM-01 §3.5
 //! `[mint.dev-only]`), which `check-layers` admits only on their `[dev-dependencies]` and `xtask dist` refuses in every
 //! artifact. So no product build can fabricate an authority from unchecked parts.
@@ -18,6 +20,7 @@
 
 use std::collections::BTreeSet;
 use std::sync::Arc;
+use std::sync::atomic::{AtomicBool, Ordering};
 
 use nv_stx_errors::Deadline;
 use nv_stx_types::DomainError;
@@ -87,14 +90,53 @@ impl AuthenticatedNamespaceAuthority {
         self.credential
     }
 
-    /// The authority of one SigV4-verified S3 request (SEAM-14 §3.8; D36 P5-3d-3a K-AUTH). It is the only product
-    /// constructor: the input is built only by [`S3AuthorityInput::bind`], which runs the cross-checks. The principal
-    /// acts under the cluster's authority, never a node's (INV-AUZ-13).
+    /// The authority of one SigV4-verified, authorized S3 request (SEAM-14 §3.8, §3.11; D36 P5-3d-3a K-AUTH). It is the
+    /// only product constructor, and it exists only with the feature `capabilities`, which SEAM-01 `[kernel-features]`
+    /// grants to nv-stx-lb alone. The input is built only by [`S3AuthorityInput::bind`], which runs the cross-checks,
+    /// and `accepted` only by [`accept_decision`], so the type enforces the order bind → accept → authority. The
+    /// principal acts under the cluster's authority, never a node's (INV-AUZ-13).
+    ///
+    /// ```
+    /// // the compiling twin of the refusal below: the bound input and the acceptance of the same request
+    /// use nv_stx_kernel::authority::{
+    ///     AcceptedDecision, AuthenticatedNamespaceAuthority, AuthorityRefusal, S3AuthorityInput,
+    /// };
+    /// fn authority(
+    ///     input: &S3AuthorityInput,
+    ///     accepted: &AcceptedDecision,
+    /// ) -> Result<AuthenticatedNamespaceAuthority, AuthorityRefusal> {
+    ///     AuthenticatedNamespaceAuthority::from_s3(input, accepted)
+    /// }
+    /// ```
+    ///
+    /// ```compile_fail
+    /// // SEAM-14 INV-AUZ-21: no authority without the kernel's acceptance of the request's decision
+    /// use nv_stx_kernel::authority::{
+    ///     AuthenticatedNamespaceAuthority, AuthorityRefusal, S3AuthorityInput,
+    /// };
+    /// fn authority(
+    ///     input: &S3AuthorityInput,
+    /// ) -> Result<AuthenticatedNamespaceAuthority, AuthorityRefusal> {
+    ///     AuthenticatedNamespaceAuthority::from_s3(input)
+    /// }
+    /// ```
     ///
     /// # Errors
-    /// [`AuthorityRefusal::PrincipalFactsMissing`] when the principal's kind or home was not served: a
-    /// `PrincipalContext` needs both, and neither is ever defaulted, so no authority (and no request context) exists.
-    pub fn from_s3(input: &S3AuthorityInput) -> Result<Self, AuthorityRefusal> {
+    /// The first failing check, in this order:
+    /// 1. [`AuthorityRefusal::DecisionMismatch`] when `accepted` is for another principal or namespace than `input`:
+    ///    an acceptance of another request never authorizes this one.
+    /// 2. [`AuthorityRefusal::PrincipalFactsMissing`] when the principal's kind or home was not served: a
+    ///    `PrincipalContext` needs both, and neither is ever defaulted, so no authority (and no request context)
+    ///    exists.
+    #[cfg(feature = "capabilities")]
+    pub fn from_s3(
+        input: &S3AuthorityInput,
+        accepted: &AcceptedDecision,
+    ) -> Result<Self, AuthorityRefusal> {
+        // SEAM-14 INV-AUZ-21: the acceptance is of this request's decision: the same principal, in the same namespace
+        if accepted.principal() != input.principal || *accepted.scope() != input.scope {
+            return Err(AuthorityRefusal::DecisionMismatch);
+        }
         // SEAM-02 INV-DM-09: the context's principal is authenticated fact; a missing kind or home is never a default
         let (Some(kind), Some(home)) = (input.kind, input.home) else {
             return Err(AuthorityRefusal::PrincipalFactsMissing);
@@ -286,10 +328,14 @@ pub enum AuthorityRefusal {
     /// infrastructure, or storage format 0. SEAM-03's decode already refuses both, so this is a second fence:
     /// rendered `ERR_INTERNAL`.
     PolicyViewInvalid,
-    /// [`AuthenticatedNamespaceAuthority::from_s3`] only: the principal's kind or home was not served (SEAM-03
+    /// `AuthenticatedNamespaceAuthority::from_s3` only: the principal's kind or home was not served (SEAM-03
     /// `CredentialAnswer` carries neither yet), so no authority and no request context is built. Rendered
     /// `DEP_NOT_READY` (503); never a default kind or home.
     PrincipalFactsMissing,
+    /// `AuthenticatedNamespaceAuthority::from_s3` only: the accepted decision is for another principal or namespace
+    /// than the bound input. The lb accepts the decision of the same request it bound, so this is an lb fault:
+    /// rendered `ERR_INTERNAL` and logged at error level.
+    DecisionMismatch,
 }
 
 /// What CP-021's SigV4 verification established, copied field for field from SEAM-07 `VerifiedRequestEvidence`.
@@ -324,7 +370,7 @@ pub struct CredentialFacts {
     /// `CredentialAnswer.namespace_id`.
     pub namespace: NamespaceId,
     /// The owner's kind (SEAM-02 §3.6). SEAM-03 `CredentialAnswer` does not carry it yet; `None` when the caller has no
-    /// served value, and then [`AuthenticatedNamespaceAuthority::from_s3`] refuses (never a default).
+    /// served value, and then `AuthenticatedNamespaceAuthority::from_s3` refuses (never a default).
     pub principal_kind: Option<PrincipalKind>,
     /// The owner's home (SEAM-02 §3.6). A tenant home must be the endpoint's tenant (INV-DM-30); `None` as for the
     /// kind.
@@ -429,18 +475,23 @@ impl CheckedPolicyFacts {
     }
 }
 
-/// The cross-checked input of [`AuthenticatedNamespaceAuthority::from_s3`]. Only [`S3AuthorityInput::bind`] builds
+/// The cross-checked input of `AuthenticatedNamespaceAuthority::from_s3`. Only [`S3AuthorityInput::bind`] builds
 /// one. It has private fields and implements neither `Default` nor `Clone`.
 ///
 /// ```
-/// // the compiling twin of the refusals below: the only way in is `bind`, the only way out `from_s3`
+/// // the compiling twin of the refusals below: the only way in is `bind` (the way out, `from_s3`, also takes the
+/// // kernel's acceptance and exists only with the feature `capabilities`)
 /// use nv_stx_kernel::authority::{
-///     AuthenticatedNamespaceAuthority, AuthorityRefusal, S3AuthorityInput,
+///     AuthorityRefusal, CheckedPolicyFacts, CredentialFacts, EndpointFacts, S3AuthorityInput,
+///     S3EvidenceFacts,
 /// };
-/// fn authority(
-///     input: &S3AuthorityInput,
-/// ) -> Result<AuthenticatedNamespaceAuthority, AuthorityRefusal> {
-///     AuthenticatedNamespaceAuthority::from_s3(input)
+/// fn input(
+///     e: S3EvidenceFacts,
+///     c: CredentialFacts,
+///     p: CheckedPolicyFacts,
+///     f: EndpointFacts,
+/// ) -> Result<S3AuthorityInput, AuthorityRefusal> {
+///     S3AuthorityInput::bind(e, c, p, f)
 /// }
 /// ```
 ///
@@ -479,7 +530,7 @@ pub struct S3AuthorityInput {
     scope: NamespaceScope,
     endpoint: EndpointBinding,
     principal: PrincipalId,
-    /// The principal's kind and home as served; `None` is carried, never defaulted ([`AuthenticatedNamespaceAuthority::from_s3`]
+    /// The principal's kind and home as served; `None` is carried, never defaulted (`AuthenticatedNamespaceAuthority::from_s3`
     /// refuses it).
     kind: Option<PrincipalKind>,
     home: Option<PrincipalHome>,
@@ -499,8 +550,9 @@ impl S3AuthorityInput {
     /// 1. The namespace is the endpoint binding's. The evidence names that tenant, namespace, endpoint and endpoint
     ///    generation. The credential answer names that namespace. The checked policy view was read for that namespace
     ///    through that endpoint. A served tenant home is that tenant (a `System` home passes on any tenant's endpoint;
-    ///    membership is binding check 4's, outside this function). An unserved kind or home binds, with one warning,
-    ///    and [`AuthenticatedNamespaceAuthority::from_s3`] then refuses it.
+    ///    membership is binding check 4's, outside this function). An unserved kind or home binds (logged: the
+    ///    process's first occurrence at warn, later ones at debug), and `AuthenticatedNamespaceAuthority::from_s3` then
+    ///    refuses it.
     /// 2. The credential answer is the one the evidence was verified with: the same credential and principal, then the
     ///    same generation.
     /// 3. The policy view is a [`CheckedPolicyFacts`]. The type enforces this: an unchecked view cannot be passed.
@@ -548,12 +600,21 @@ impl S3AuthorityInput {
             return Err(AuthorityRefusal::CredentialGenerationMismatch);
         }
         if credential.principal_kind.is_none() || credential.principal_home.is_none() {
-            // SEAM-02 INV-DM-09: an unserved kind or home is carried as unserved, never defaulted; from_s3 refuses it
-            tracing::warn!(
-                principal = %evidence.principal,
-                namespace = %scope.namespace,
-                "principal kind/home not served; no request context can be minted"
-            );
+            // SEAM-02 INV-DM-09: an unserved kind or home is carried as unserved, never defaulted; from_s3 refuses it.
+            // Until SEAM-03 serves them every request lands here, so only the process's first one warns (SEAM-18)
+            if first_unserved_principal_facts() {
+                tracing::warn!(
+                    principal = %evidence.principal,
+                    namespace = %scope.namespace,
+                    "principal kind/home not served; no request context can be minted (later occurrences at debug)"
+                );
+            } else {
+                tracing::debug!(
+                    principal = %evidence.principal,
+                    namespace = %scope.namespace,
+                    "principal kind/home not served; no request context can be minted"
+                );
+            }
         }
         Ok(Self {
             scope,
@@ -593,6 +654,16 @@ impl S3AuthorityInput {
     pub fn policy_generation(&self) -> PolicyGeneration {
         self.policy_generation
     }
+}
+
+/// Whether [`S3AuthorityInput::bind`] has already logged unserved principal facts in this process.
+static UNSERVED_PRINCIPAL_FACTS_LOGGED: AtomicBool = AtomicBool::new(false);
+
+/// True for the process's first unserved-principal-facts occurrence only: that one is logged at warn, every later one
+/// at debug, so the interim (every request unserved until SEAM-03 serves the facts) logs one warning, not one per
+/// request, and the fact is still never silent (nv-stx7's condition).
+fn first_unserved_principal_facts() -> bool {
+    !UNSERVED_PRINCIPAL_FACTS_LOGGED.swap(true, Ordering::Relaxed)
 }
 
 /// Kernel acceptance of an authorization decision (SEAM-14 §3.11; D36 P5-3d-3a G1), behind the feature

@@ -1,4 +1,5 @@
-//! K-AUTH (D36 P5-3d-3a): `S3AuthorityInput::bind`, `CheckedPolicyFacts::check` and `from_s3`, both halves. This is the
+//! K-AUTH (D36 P5-3d-3a): `S3AuthorityInput::bind`, `CheckedPolicyFacts::check` and `from_s3` (the `from_s3` tests with
+//! the feature `capabilities`, which `from_s3` needs since the SEC MED-1 fix), both halves. This is the
 //! unit half of SEAM-14 INV-AUZ-18's binding. CT-AUZ-16 is a real-card test and is not claimed here. The fixture is
 //! shared with the acceptance tests (`accept_tests.rs`).
 #![allow(clippy::unwrap_used, clippy::expect_used)]
@@ -90,11 +91,11 @@ fn view(n: u8) -> PolicyViewParts {
     }
 }
 
-fn checked(n: u8) -> CheckedPolicyFacts {
+pub(super) fn checked(n: u8) -> CheckedPolicyFacts {
     CheckedPolicyFacts::check(view(n), &endpoint(n)).unwrap()
 }
 
-fn bind_with(
+pub(super) fn bind_with(
     evidence: S3EvidenceFacts,
     credential: CredentialFacts,
     policy: CheckedPolicyFacts,
@@ -107,13 +108,36 @@ pub(super) fn input() -> S3AuthorityInput {
     bind_with(evidence(), credential(), checked(NS)).unwrap()
 }
 
-/// The authority of the fixture's request, through the product path.
-pub(super) fn authority() -> AuthenticatedNamespaceAuthority {
-    AuthenticatedNamespaceAuthority::from_s3(&input()).unwrap()
+/// An acceptance for `principal` in `scope` that no evaluator made (the guard set holds only `Credential(c)`): what
+/// `from_s3` cross-checks is the principal and the namespace, whoever accepted. The real acceptance path is
+/// `accept_tests::preserve_from_s3_takes_the_real_acceptance_of_the_same_request`.
+#[cfg(feature = "capabilities")]
+pub(super) fn accepted_for(principal: PrincipalId, scope: NamespaceScope) -> AcceptedDecision {
+    let guards = nv_stx_types::guard::PolicyGuardSet::new(vec![(
+        nv_stx_types::guard::PolicyGuardKey::Credential {
+            credential: credential_id(CREDENTIAL),
+        },
+        std::num::NonZeroU64::new(CREDENTIAL_GEN).unwrap(),
+    )])
+    .unwrap();
+    AcceptedDecision::for_test(guards, principal, scope, [0; 32])
 }
 
-/// PRESERVE: the bound authority's namespace, principal and credential are the evidence's, it acts under the
-/// endpoint's cluster, and a request context minted from it carries them.
+/// The fixture request's acceptance: its principal, in namespace NS.
+#[cfg(feature = "capabilities")]
+pub(super) fn accepted() -> AcceptedDecision {
+    accepted_for(principal_id(PRINCIPAL), scope(NS))
+}
+
+/// The authority of the fixture's request, through the product path.
+#[cfg(feature = "capabilities")]
+pub(super) fn authority() -> AuthenticatedNamespaceAuthority {
+    AuthenticatedNamespaceAuthority::from_s3(&input(), &accepted()).unwrap()
+}
+
+/// PRESERVE: the bound input's namespace, principal and credential are the evidence's, and a system principal (no
+/// tenant home) binds too: INV-DM-30 constrains only tenant homes. The authority built from it:
+/// `preserve_the_authority_and_its_context_are_the_evidences`.
 #[test]
 fn preserve_principal_and_namespace_are_the_evidences() {
     let input = bind_with(evidence(), credential(), checked(NS)).unwrap();
@@ -126,7 +150,18 @@ fn preserve_principal_and_namespace_are_the_evidences() {
             generation: evidence().credential_generation
         }
     );
-    let a = AuthenticatedNamespaceAuthority::from_s3(&input).unwrap();
+    let mut system = credential();
+    system.principal_home = Some(PrincipalHome::System);
+    assert!(bind_with(evidence(), system, checked(NS)).is_ok());
+}
+
+/// PRESERVE: the authority built from the bound input and the matching acceptance has the evidence's namespace,
+/// principal and credential, acts under the endpoint's cluster, and a request context minted from it carries them.
+#[cfg(feature = "capabilities")]
+#[test]
+fn preserve_the_authority_and_its_context_are_the_evidences() {
+    let input = bind_with(evidence(), credential(), checked(NS)).unwrap();
+    let a = AuthenticatedNamespaceAuthority::from_s3(&input, &accepted()).unwrap();
     assert_eq!(a.principal().kind, PrincipalKind::LocalUser);
     let ev = evidence();
     assert_eq!(a.scope().tenant, ev.tenant);
@@ -186,9 +221,57 @@ fn preserve_principal_and_namespace_are_the_evidences() {
     assert!(bind_with(evidence(), system, checked(NS)).is_ok());
 }
 
-/// nv-stx7's condition (SEAM-14 0.26): DENY an unserved kind, an unserved home, and both: `bind` binds (with one
-/// warning) and `from_s3` refuses `PrincipalFactsMissing`, so no authority and no context exists, and no kind or home
-/// is ever defaulted. PRESERVE on the same fixture: both served, the authority carries exactly them.
+/// SEC MED-1 (D36 P5-3d-3a gate): DENY an acceptance of another request: one for another principal, one in another
+/// namespace of the same tenant, one in the same namespace ID under another tenant. Each is `DecisionMismatch`, with
+/// served principal facts, so the cross-check alone refuses it. PRESERVE on the same fixture: the acceptance for the
+/// input's principal and namespace builds the authority.
+#[cfg(feature = "capabilities")]
+#[test]
+fn deny_from_s3_with_the_acceptance_of_another_request() {
+    let input = input();
+    let other_tenant = NamespaceScope {
+        tenant: TenantId::from_bytes([TENANT + 1; 16]).unwrap(),
+        namespace: NamespaceId::from_bytes([NS; 16]).unwrap(),
+    };
+    for (name, acc) in [
+        (
+            "another principal",
+            accepted_for(principal_id(PRINCIPAL + 1), scope(NS)),
+        ),
+        (
+            "another namespace",
+            accepted_for(principal_id(PRINCIPAL), scope(NS + 1)),
+        ),
+        (
+            "another tenant",
+            accepted_for(principal_id(PRINCIPAL), other_tenant),
+        ),
+    ] {
+        assert_eq!(
+            AuthenticatedNamespaceAuthority::from_s3(&input, &acc).err(),
+            Some(AuthorityRefusal::DecisionMismatch),
+            "{name}"
+        );
+    }
+    let a = AuthenticatedNamespaceAuthority::from_s3(&input, &accepted()).unwrap();
+    assert_eq!(a.principal().principal, principal_id(PRINCIPAL));
+    assert_eq!(*a.scope(), scope(NS));
+}
+
+/// SEC LOW-1 (D36 P5-3d-3a gate): after any occurrence of unserved principal facts, every later one logs at debug, so
+/// the interim (every request unserved) warns once per process, not once per request.
+#[test]
+fn unserved_principal_facts_warn_once_per_process() {
+    let _ = first_unserved_principal_facts();
+    assert!(!first_unserved_principal_facts());
+    assert!(!first_unserved_principal_facts());
+}
+
+/// nv-stx7's condition (SEAM-14 0.26): DENY an unserved kind, an unserved home, and both: `bind` binds (logged) and
+/// `from_s3` refuses `PrincipalFactsMissing`, even with the matching acceptance, so no authority and no context exists,
+/// and no kind or home is ever defaulted. PRESERVE on the same fixture: both served, the authority carries exactly
+/// them.
+#[cfg(feature = "capabilities")]
 #[test]
 fn deny_from_s3_without_principal_kind_or_home() {
     let unserved = [
@@ -203,7 +286,7 @@ fn deny_from_s3_without_principal_kind_or_home() {
         let input =
             bind_with(evidence(), c, checked(NS)).expect("binds: the facts are carried unserved");
         assert_eq!(
-            AuthenticatedNamespaceAuthority::from_s3(&input).err(),
+            AuthenticatedNamespaceAuthority::from_s3(&input, &accepted()).err(),
             Some(AuthorityRefusal::PrincipalFactsMissing),
             "{kind:?} {home:?}"
         );
@@ -220,6 +303,7 @@ fn deny_from_s3_without_principal_kind_or_home() {
 /// only tenant homes). Its membership is binding check 4's, outside `bind` (see the lb report: the lb cannot express
 /// an inactive membership yet). DENY on the same fixtures: a principal homed in the first tenant on the second
 /// tenant's endpoint is `NamespaceMismatch`.
+#[cfg(feature = "capabilities")]
 #[test]
 fn preserve_a_system_home_binds_on_any_tenants_endpoint() {
     for t in [TENANT, TENANT + 1] {
@@ -242,7 +326,11 @@ fn preserve_a_system_home_binds_on_any_tenants_endpoint() {
         let mut system = credential();
         system.principal_home = Some(PrincipalHome::System);
         let input = S3AuthorityInput::bind(ev, system, policy.clone(), ep).unwrap();
-        let a = AuthenticatedNamespaceAuthority::from_s3(&input).unwrap();
+        let a = AuthenticatedNamespaceAuthority::from_s3(
+            &input,
+            &accepted_for(principal_id(PRINCIPAL), sc),
+        )
+        .unwrap();
         assert_eq!(a.scope().tenant, tenant);
         assert_eq!(a.principal().home, PrincipalHome::System);
         if t != TENANT {
@@ -358,6 +446,7 @@ fn deny_a_policy_view_that_does_not_check() {
 
 /// PRESERVE: the test authority is unchanged and holds no verified credential, so the kernel never binds a
 /// credential for it (acceptance refuses it).
+#[cfg(feature = "capabilities")]
 #[test]
 fn preserve_the_test_authority_has_no_credential() {
     let a = AuthenticatedNamespaceAuthority::for_test(

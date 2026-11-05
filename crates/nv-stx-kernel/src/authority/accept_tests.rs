@@ -7,6 +7,7 @@
 
 use super::*;
 use crate::authority::s3_input_tests as fx;
+use crate::authority::{AuthenticatedNamespaceAuthority, AuthorityRefusal};
 use nv_stx_auth::decision::{
     AuthorizationEvaluator, AuthzRequest, DenyReason, OwnerOnlyEvaluator, PolicySnapshot,
 };
@@ -175,6 +176,29 @@ fn ct_auz_19_preserve_the_accepted_set_and_digest_equal_the_oracle() {
     assert_eq!(
         a.target_digest(),
         nv_stx_auth::decision::target_digest(&fx::scope(fx::NS), &target())
+    );
+}
+
+/// SEC MED-1 PRESERVE (D36 P5-3d-3a gate): the real owner-only decision, accepted by the real `accept_decision` for the
+/// fixture's bound input, builds the authority through `from_s3`, with the input's principal and namespace. DENY on
+/// the same fixture: that acceptance presented with the bound input of another request (another principal, through
+/// the real `bind`) is `DecisionMismatch`, so no authority exists for it.
+#[test]
+fn preserve_from_s3_takes_the_real_acceptance_of_the_same_request() {
+    let snap = snapshot(5);
+    let accepted = accept(&snap, &decide(&snap)).unwrap();
+    let input = fx::input();
+    let a = AuthenticatedNamespaceAuthority::from_s3(&input, &accepted).unwrap();
+    assert_eq!(a.principal().principal, principal());
+    assert_eq!(*a.scope(), fx::scope(fx::NS));
+    let mut ev = fx::evidence();
+    ev.principal = fx::principal_id(fx::PRINCIPAL + 1);
+    let mut c = fx::credential();
+    c.principal = ev.principal;
+    let other = fx::bind_with(ev, c, fx::checked(fx::NS)).unwrap();
+    assert_eq!(
+        AuthenticatedNamespaceAuthority::from_s3(&other, &accepted).err(),
+        Some(AuthorityRefusal::DecisionMismatch)
     );
 }
 
