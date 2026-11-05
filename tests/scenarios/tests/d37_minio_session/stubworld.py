@@ -625,6 +625,13 @@ def guard(argv):
                 os.chmod(kh, 0)
             elif kind in ("kingston-watcher-exit", "kingston-watcher-held"):
                 write(os.path.join(sh, "kingston-watcher"), kind.rsplit("-", 1)[1])
+            elif kind == "lock-scratch":
+                # an entry in the card scratch that `rm -rf` cannot remove (a file in a 0555 directory): the
+                # teardown's removal fails, as it would on a card where something else holds the tree
+                lk = os.path.join(os.path.dirname(os.path.dirname(out)), "locked")
+                write(os.path.join(lk, "pinned"), "x\n")
+                os.chmod(lk, 0o555)
+                log("card", "lock-scratch", [lk])
             elif kind == "rm-s3obj":
                 # the staged s3obj.py disappears after the stage check (out_dir is <scratch>/out/<run>)
                 s3 = os.path.join(os.path.dirname(os.path.dirname(out)), "s3obj.py")

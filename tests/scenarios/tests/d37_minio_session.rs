@@ -1262,6 +1262,43 @@ fn deny_a_sigkilled_driver_is_torn_down_and_a_second_teardown_is_a_no_op() {
     assert_eq!(b.calls().len(), n, "the second teardown called nothing");
 }
 
+/// C9: a card scratch the teardown cannot remove is a teardown problem (`card-scratch`), never "deleted"; the
+/// ledger stays incomplete, so the next `run` is refused until a `teardown` finishes.
+#[test]
+fn deny_a_scratch_that_cannot_be_removed_leaves_the_teardown_incomplete() {
+    let uid = Command::new("id")
+        .arg("-u")
+        .output()
+        .expect("HARNESS: id runs");
+    assert_ne!(
+        String::from_utf8_lossy(&uid.stdout).trim(),
+        "0",
+        "HARNESS: a 0555 directory stops rm -rf only for a non-root user"
+    );
+    let b = Bed::new(
+        "lockscratch",
+        json!({"modes": {"guard": {"listener": "lock-scratch:0"}}}),
+    );
+    let o = b.run();
+    assert_eq!(o.status.code(), Some(3), "{}", text(&o));
+    assert!(b.logged("lock-scratch"), "the injection fired");
+    let l = b.ledger();
+    assert!(steps(&l, "stop").is_empty(), "the session itself ran: {l}");
+    assert_eq!(l["teardown"], "incomplete", "{l}");
+    assert!(
+        l["teardown_problems"]
+            .as_array()
+            .unwrap()
+            .contains(&json!("card-scratch")),
+        "{l}"
+    );
+    assert!(
+        String::from_utf8_lossy(&o.stdout).contains("teardown INCOMPLETE"),
+        "{}",
+        text(&o)
+    );
+}
+
 /// P2: an `s3obj.py` missing beside `objcheck.py` when the object check starts makes it NO DATA (`objcheck.s3obj`);
 /// the full session's stage list is the PRESERVE.
 #[test]
