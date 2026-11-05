@@ -807,7 +807,7 @@ fn run_with(
 
     // SEAM-19 INV-DEP-67: the window's first IP accounting reading, taken before the workload exists.
     let ip_start = ip_readings(env, &def.ip_accounting_units);
-    // SEAM-19 INV-DEP-68 (#703 review HIGH): the sensors are read off the loop from here on. Every watched sensor's
+    // SEAM-19 INV-DEP-68: the sensors are read off the loop from here on (#703 review HIGH). Every watched sensor's
     // freshness starts at this instant (never at `thermal_start`'s read, which the smart-log baseline wait can leave
     // more than 2 s behind the first tick; #703 plan check HIGH-1).
     let reader = ThermalReader::spawn(env.root.clone(), t0);

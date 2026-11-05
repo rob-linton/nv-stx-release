@@ -575,7 +575,7 @@ pub fn resolve_thermal(
             ));
         }
     }
-    // SEAM-19 INV-DEP-68 (#703 review MED): rules that leave nothing watched, or leave a required class unwatched
+    // SEAM-19 INV-DEP-68: (#703 review MED) rules that leave nothing watched, or leave a required class unwatched
     // (for example the ASICs "covered" by the ACPI zones), never start a run that reports `temperatures: ok`.
     let watching = |pat: &str| {
         plan.iter().any(|w| {
