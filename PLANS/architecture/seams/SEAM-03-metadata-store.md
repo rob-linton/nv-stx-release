@@ -2130,16 +2130,40 @@ these limits:
   2. it requires the authenticated peer's role to be `Lb`;
   3. it resolves the endpoint;
   4. it checks the assignment;
-  5. (0.21) only then does it read the `0x08` record, and only for an access key in the record form (`NX` + 18 base32;
+  5. (0.31) it checks that the `s3-credential-seal` ring is held for the endpoint's scope (SEAM-14
+     `SecretOpener::holds_ring`, SEAM-14 0.28 §3.8 "The host checks step 3a before its read"), and if not answers
+     `AUZ_DEPENDENCY_UNAVAILABLE` with no snapshot opened;
+  6. (0.21) only then does it read the `0x08` record, and only for an access key in the record form (`NX` + 18 base32;
      any other key names no record, is not read, and is answered as unknown);
-  6. SEAM-14 `RecordCredentialAuthority::derive` derives the key from that record.
+  7. SEAM-14 `RecordCredentialAuthority::derive` derives the key from that record.
 
   A non-LB peer, an unknown endpoint, a stale endpoint generation and an unassigned member all get the same
-  `AUZ_SERVICE_NOT_ASSIGNED`, before any read. A foreign and a non-existent access key get the same
-  `AUZ_CREDENTIAL_UNKNOWN` (CT-MD-60 unit half); a `Revoked`, `Disabled` or `Expired` record gets
-  `AUZ_CREDENTIAL_REVOKED`. (0.21) A failed snapshot keeps the store's failure class (`MD_QUORUM_UNAVAILABLE`, …), never
-  "unknown"; a stored `0x08` value that is malformed or foreign-owned fails closed with `AUZ_DEPENDENCY_UNAVAILABLE`,
-  logged with the endpoint and the code only.
+  `AUZ_SERVICE_NOT_ASSIGNED`, before any read. (0.31) With no ring held, every access key, whether active, revoked,
+  unknown, foreign or malformed, gets the same `AUZ_DEPENDENCY_UNAVAILABLE`, before any read: the condition does not
+  depend on the key (SEAM-14 0.28 §3.8 placement rule, "Key-independent conditions"). The adapter writes one
+  `tracing::warn!` (endpoint and reason only) per transition into the no-ring state, never one per request. A foreign
+  and a non-existent access key get the same `AUZ_CREDENTIAL_UNKNOWN` (CT-MD-60 unit half); a `Revoked`, `Disabled` or
+  `Expired` record gets `AUZ_CREDENTIAL_REVOKED`. (0.21) A failed snapshot keeps the store's failure class
+  (`MD_QUORUM_UNAVAILABLE`, …), never "unknown".
+
+  (0.31) [PROPOSED] **A fault confined to one record answers as an unknown key.** A stored `0x08` value that is
+  malformed (`MD_VALUE_MALFORMED`) or foreign-owned (`MD_OWNERSHIP_MISMATCH`) is answered exactly as an access key with
+  no record, `AUZ_CREDENTIAL_UNKNOWN`, and the record is never used. It replaces 0.21's "fails closed with
+  `AUZ_DEPENDENCY_UNAVAILABLE`". Only an existing key can have such a record, so a 503 would be an existence oracle
+  for as long as the fault lasts (SEAM-14 0.28 §3.8 "A fault confined to one record answers exactly like an unknown
+  key", site 2, the principle lane nv-stx agreed as SEAM-03 owner on 5 November 2026). The SEAM-14 AEAD failure under a
+  held ring (`AuthError::SealIntegrity`, site 1) gets the same answer, through `derive`. Three conditions hold:
+  - **By cause, never by count.** The refusal is classified by what failed (a record the adapter cannot use), never
+    by how often: no switch to a 503 after N faults.
+  - **A typed internal reason.** CP-019 keeps the reason (`malformed`, `foreign_owner` or, through `derive`, `aead`)
+    internally and passes it only to the alarm. It never reaches the answer, the wire or the lb.
+  - **Nothing cached.** The adapter caches the fault neither positively nor negatively, so a repaired record serves on
+    the next request.
+
+  The operator alarm is SEAM-14 0.28 §3.8 "The integrity alarm". Until SEAM-18 registers its kind and counter, it is
+  CP-019's interim `tracing::error!`, deduplicated per record in a 1,024-entry set that never blocks the answer. It
+  carries the reason, the tenant and namespace IDs and, only for a record that decoded, its `credential_id` and
+  generation, and never the access key ID, the secret or the sealed bytes.
 
   (0.21) **Ports and dispatch.** The adapter's ports are bound once at construction (`AdapterPorts`: endpoints,
   assignments, store, guard stand-ins, secret opener, clock; (0.22) the `cp019-token-root` ring, the holder directory
@@ -2879,7 +2903,7 @@ fsp01 notes [PROPOSED unless marked]:
 | CT-MD-57 | Outbox `class_filter`: a consumer filtered to `metering.evidence` receives only those events plus the frontier and never an object event; `touched_keys` lists every backed-up key the transaction wrote, split across events when it exceeds 16 KiB | real-card |
 | CT-MD-58 | No ID minting in MD: static check that `nv-stx-metadata` and CP-019 enable no SEAM-02 mint feature; `resolve` returns `VersionRecordView` and only the kernel mints `ResolvedVersion`; `insert_namespace` rejects an ID present live or tombstoned | unit, real-card |
 | CT-MD-59 | Lifecycle effects: each SEAM-02 §3.15 namespace transition performs the §3.20 MD effect and rejects transitions SEAM-02 does not allow (including `Suspended` → `Active` and `Suspended` → `Restoring` while `suspension_reason = dr_fenced`); the DR fence stores `suspension_reason = dr_fenced` in NamespaceOwnership and the NamespaceDescriptor mirror, and every transition out of `Suspended` clears it; a bucket entering `Deleting` releases its name in the same transaction and its `BucketId` stays tombstoned | real-card |
-| CT-MD-60 | LB adapter reads: `LookupCredential` returns only a date- and region-scoped `CredentialAnswer` (no secret bytes on the wire), rejects a request missing `endpoint_generation`, `date` or `region`, answers identically for a foreign and a non-existent access key, and rejects an unassigned endpoint; `ReadPolicyState` returns guard generations and bucket context at one read timestamp and rejects more than 32 keys or any range/prefix input; `ReadTimeState` returns the three stored time-record values byte-exact with their §3.5 headers (revisions included) to an ingress-only LB member and carries no tenant data; each paired with a permitted control. (0.21) `LookupCredential` derives from the real `0x08` record read in one snapshot (unit half: `lb_adapter_tests.rs` over a store of real encoded rows; real-store half: scenario S10 of `tikv-pd-fit`, seed → `LookupCredential` → SEAM-14's SigV4 key, and the same key at another namespace's endpoint unknown); refusals before the read open no snapshot; a malformed or foreign-owned `0x08` fails closed with `AUZ_DEPENDENCY_UNAVAILABLE`; `serve_meta` dispatches methods 4 and 8 and refuses the rest before any read | real-card |
+| CT-MD-60 | LB adapter reads: `LookupCredential` returns only a date- and region-scoped `CredentialAnswer` (no secret bytes on the wire), rejects a request missing `endpoint_generation`, `date` or `region`, answers identically for a foreign and a non-existent access key, and rejects an unassigned endpoint; `ReadPolicyState` returns guard generations and bucket context at one read timestamp and rejects more than 32 keys or any range/prefix input; `ReadTimeState` returns the three stored time-record values byte-exact with their §3.5 headers (revisions included) to an ingress-only LB member and carries no tenant data; each paired with a permitted control. (0.21) `LookupCredential` derives from the real `0x08` record read in one snapshot (unit half: `lb_adapter_tests.rs` over a store of real encoded rows; real-store half: scenario S10 of `tikv-pd-fit`, seed → `LookupCredential` → SEAM-14's SigV4 key, and the same key at another namespace's endpoint unknown); refusals before the read open no snapshot; (0.31, replacing 0.21's `AUZ_DEPENDENCY_UNAVAILABLE`) a malformed or foreign-owned `0x08`, and a sealed secret whose AEAD fails under a held ring, answer exactly as an unknown key (`AUZ_CREDENTIAL_UNKNOWN`, equal on status, `Display` and `Debug`), raise the integrity alarm once per record, cache nothing, and leave a healthy key in the same store deriving (`lb_adapter_tests.rs` `deny_malformed_or_foreign_owned_credential_state_fails_closed`, `lookup_credential_a_corrupt_sealed_record_answers_like_an_unknown_key_and_alarms_once`); (0.31) with no `s3-credential-seal` ring held for the scope, every key (active, revoked, unknown, foreign, malformed) answers the same `AUZ_DEPENDENCY_UNAVAILABLE` with no snapshot opened, and with the ring held the same keys keep their own answers (`lookup_credential_without_a_ring_answers_every_key_alike_before_any_read`); `serve_meta` dispatches methods 4 and 8 and refuses the rest before any read | real-card |
 | CT-MD-61 | Scope purposes: a `MeteringReconcile` Admin scope reads `0x61` and `0x63` of its one namespace and gets `MD_SCOPE_VIOLATION` for any other family, any `0x11`/`0x19` read by key or range, any write and any second namespace; its `count_bucket_versions` under a lease of that namespace returns, at the lease timestamp, exactly the number of `0x19` entries of kind Object and of kind DeleteMarker in the bucket (fixture with noncurrent versions, successive `null` versions and delete markers, plus a version published after the lease timestamp that is not counted), carries no key, version ID or resume position, returns zeros for a foreign and a non-existent bucket alike, never returns a partial count, and gets `MD_SCOPE_VIOLATION` under any other purpose (OD-MD-26); an evidence v2 event is not emitted while a registered metering consumer reports `max_evidence_version` 1 | unit, real-card |
 | CT-MD-62 | Backup and export reads: `scan_snapshot` under a `BackupReader` lease returns only the families SEAM-24 §3.7.4 backs up, with value bytes and §3.5 header byte-identical to the stored value (sealed values stay sealed) and S3Credential without `sealed_secret` (how both hold with R17's required field 6 is OD-MD-31; until it closes neither `0x08` nor its coupled `0x45` is read); the export path releases no MD record bytes, RecordIds, key envelopes or secret references | real-card |
 | CT-MD-63 | Endpoint registry bytes: exact and longest-suffix virtual-host lookup over reversed-label EndpointAlias keys, an alias bound to at most one non-retired endpoint, generation bump writes an EndpointTombstone that is never deleted, and every endpoint or topology write advances RoutingGeneration `0x06` in the same transaction | real-card |

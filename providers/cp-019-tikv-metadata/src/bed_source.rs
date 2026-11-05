@@ -1596,6 +1596,12 @@ impl HolderDirectory for BedConfigSource {
 }
 
 impl SecretOpener for BedConfigSource {
+    fn holds_ring(&self, scope: NamespaceScope) -> bool {
+        // SEAM-14 INV-AUZ-41 OD-AUZ-29: (0.28) the bed's own ring; an empty `s3_credential_seal` list holds none, so
+        // every key answers 503 alike
+        self.seal.holds_ring(scope)
+    }
+
     fn open(
         &self,
         scope: NamespaceScope,
@@ -1685,6 +1691,11 @@ impl HolderDirectory for SharedBedSource {
 }
 
 impl SecretOpener for SharedBedSource {
+    fn holds_ring(&self, scope: NamespaceScope) -> bool {
+        // SEAM-14 INV-AUZ-41 OD-AUZ-29: (0.28) forwarded to the one loaded source, never a default
+        self.0.holds_ring(scope)
+    }
+
     fn open(
         &self,
         scope: NamespaceScope,
