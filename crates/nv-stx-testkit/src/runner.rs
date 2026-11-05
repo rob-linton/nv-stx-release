@@ -613,6 +613,13 @@ pub fn validate_plan(p: &RunPlan, target: Target) -> Result<(), Vec<String>> {
     if p.guard.run_id != p.run_id {
         e.push("guard.run_id differs from run_id".to_owned());
     }
+    // SEAM-19 INV-DEP-68: a card plan names its critical-temperature margin (D40), refused here before anything
+    // reaches the card (the guard refuses it too).
+    e.extend(
+        crate::guard::thermal_definition_errors(&p.guard)
+            .into_iter()
+            .map(|m| format!("guard.{m}")),
+    );
     // SEAM-19 INV-DEP-59: the guard profile matches the target class; a card run never uses the host profile and a
     // generic-host run never the card one (SEAM-01 §3.22 levels).
     match (p.level, p.guard.guard_profile) {
@@ -1868,14 +1875,16 @@ pub fn run_set(
     out
 }
 
-/// The guard sources whose rules a run needs (D25's aborts and the D31-D34 drive rules): each must read `ok`.
-/// `cooling`, `cpufreq` and `temperatures` may be `not-exposed`/`cannot-signal` on a card that has none (fsp01's B3220).
-pub const REQUIRED_GUARD_SOURCES: [&str; 5] = [
+/// The guard sources whose rules a run needs (D25's aborts, the D31-D34 drive rules and, on a card, D40's critical
+/// rule, SEAM-19 INV-DEP-68): each must read `ok`. `cooling` and `cpufreq` may be `not-exposed`/`cannot-signal` on a
+/// card that has none (fsp01's B3220).
+pub const REQUIRED_GUARD_SOURCES: [&str; 6] = [
     "kernel-log",
     "nvme-smart-log",
     "pressure",
     "devlink",
     "units",
+    "temperatures",
 ];
 
 /// The `host` profile's required sources (SEAM-19 §3.28.3): the card set without `devlink`, which guards nothing on a
@@ -1884,7 +1893,8 @@ pub const HOST_REQUIRED_GUARD_SOURCES: [&str; 4] =
     ["kernel-log", "nvme-smart-log", "pressure", "units"];
 
 /// The required guard sources of a profile.
-// SEAM-19 INV-DEP-59: the card set is unchanged (devlink stays required); the host set is separate.
+// SEAM-19 INV-DEP-59: the card set keeps devlink required; the host set is separate. INV-DEP-68 adds `temperatures`
+// to the card set only (D40's critical rule is the card's).
 pub fn required_guard_sources(profile: GuardProfile) -> &'static [&'static str] {
     match profile {
         GuardProfile::Card => &REQUIRED_GUARD_SOURCES,
@@ -2175,12 +2185,73 @@ mod tests {
             "guard": {"schema": crate::guard::RUN_DEFINITION, "run_id": "m0-ws-version-1",
                       "workload": ["./nv-stx-agent", "--version"], "out_dir": "unused", "max_duration_s": 60,
                       "mem_floor_kib": 1048576, "root_free_floor_pct": 10.0, "on_throttle": "label",
-                      "heartbeat_timeout_s": 2, "grace_s": 0},
+                      "heartbeat_timeout_s": 2, "grace_s": 0, "thermal_margin_c": 5.0},
             "assertions": [{"kind": "exit-code", "id": "a-exit", "equals": 0},
                            {"kind": "stdout-contains", "id": "a-version", "text": "nv-stx-agent"}],
             "heartbeat_every_s": 0.05
         }))
         .unwrap()
+    }
+
+    /// D40 (operator decision, 5 November 2026; SEAM-19 INV-DEP-68): a card plan without its critical-temperature
+    /// margin, or with a negative one, is refused before anything reaches the card; the watch's source is required.
+    #[test]
+    fn ct_dep_86_a_card_plan_names_its_thermal_margin() {
+        assert!(
+            validate_plan(&plan(), Target::OffCardDryRun).is_ok(),
+            "PRESERVE"
+        );
+        let mut p = plan();
+        p.guard.thermal_margin_c = None;
+        let e = validate_plan(&p, Target::OffCardDryRun).unwrap_err();
+        assert!(
+            e.iter().any(|m| m.contains("thermal_margin_c")),
+            "DENY: {e:?}"
+        );
+        p.guard.thermal_margin_c = Some(-5.0);
+        assert!(
+            validate_plan(&p, Target::OffCardDryRun).is_err(),
+            "DENY: negative"
+        );
+        // The live watch is a required card source; the host profile's list is unchanged.
+        assert!(REQUIRED_GUARD_SOURCES.contains(&"temperatures"));
+        assert!(!HOST_REQUIRED_GUARD_SOURCES.contains(&"temperatures"));
+        // Behaviour, from literal source maps (not from the constant): a card guard that read the five pre-D40
+        // sources but not `temperatures` is unhealthy; with it, healthy; a host guard needs no temperatures.
+        let five: std::collections::BTreeMap<String, String> = [
+            "kernel-log",
+            "nvme-smart-log",
+            "pressure",
+            "devlink",
+            "units",
+        ]
+        .iter()
+        .map(|s| ((*s).to_owned(), "ok".to_owned()))
+        .collect();
+        let healthy = |d: &RunDefinition, s: &std::collections::BTreeMap<String, String>| {
+            matches!(guard_sources_probe(d, s).result, ProbeResult::Healthy {})
+        };
+        let card = plan().guard;
+        assert!(
+            !healthy(&card, &five),
+            "DENY: a card run without the critical watch"
+        );
+        let mut six = five.clone();
+        six.insert("temperatures".into(), "ok".into());
+        assert!(healthy(&card, &six), "PRESERVE: with it");
+        six.insert("temperatures".into(), "not-exposed".into());
+        assert!(
+            !healthy(&card, &six),
+            "DENY: not-exposed is not ok on a card"
+        );
+        let mut host = plan().guard;
+        host.guard_profile = GuardProfile::Host;
+        let mut h = five.clone();
+        h.remove("devlink");
+        assert!(
+            healthy(&host, &h),
+            "PRESERVE: the host set has no temperatures"
+        );
     }
 
     fn healthy_probes() -> Vec<u8> {

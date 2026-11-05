@@ -96,8 +96,9 @@ fn ok(out: Vec<u8>) -> std::io::Result<ScriptOutput> {
 impl Null {
     fn result_line(&self, run_id: &str) -> String {
         format!(
-            // A healthy card's guard reads every required source (runner::REQUIRED_GUARD_SOURCES; fsp01 in windows 4-5).
-            r#"{{"schema":"nv-stx.m0.card-guard.result.v1","run_id":"{run_id}","end":{},"labels":[],"duration_s":1.0,"sources":{{"kernel-log":"ok","nvme-smart-log":"ok","pressure":"ok","devlink":"ok","units":"ok"}},"survivors":[],"units_stopped":{{}},"memory_locked":true,"privileged_sampler_exited":true,"fixture_root":null,"last_samples":[]}}"#,
+            // A healthy card's guard reads every required source (runner::REQUIRED_GUARD_SOURCES; fsp01 in windows 4-5;
+            // `temperatures` is D40's critical rule, SEAM-19 INV-DEP-68).
+            r#"{{"schema":"nv-stx.m0.card-guard.result.v1","run_id":"{run_id}","end":{},"labels":[],"duration_s":1.0,"sources":{{"kernel-log":"ok","nvme-smart-log":"ok","pressure":"ok","devlink":"ok","units":"ok","temperatures":"ok"}},"survivors":[],"units_stopped":{{}},"memory_locked":true,"privileged_sampler_exited":true,"fixture_root":null,"last_samples":[]}}"#,
             self.guard_end
         )
     }
@@ -754,4 +755,73 @@ fn generic_plans_match_phase0_fit_line() {
             "{name}: data mount"
         );
     }
+}
+
+/// D40 (operator decision, 5 November 2026; SEAM-19 INV-DEP-68, CT-DEP-86): the generators' shared file holds the XO's
+/// rulings exactly as the testkit's `default_thermal_rules` (a second source written independently), and every
+/// committed card-guard definition under `tests/benchmarks/` carries that margin and those rules, each with its
+/// reason; no host definition carries them. A card definition without them would refuse its start on fsp01.
+#[test]
+fn every_card_definition_carries_the_d40_rules() {
+    use nv_stx_testkit::guard::{RunDefinition, ThermalRule, default_thermal_rules};
+    let root = PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("../benchmarks");
+    let shared: serde_json::Value = serde_json::from_str(
+        &std::fs::read_to_string(root.join("m0/card-guard-thermal.v1.json")).unwrap(),
+    )
+    .unwrap();
+    let rules: Vec<ThermalRule> = serde_json::from_value(shared["thermal_rules"].clone()).unwrap();
+    assert_eq!(
+        rules,
+        default_thermal_rules(),
+        "the shared file and the testkit agree"
+    );
+    assert_eq!(
+        shared["thermal_margin_c"],
+        serde_json::json!(5.0),
+        "the XO's margin"
+    );
+    assert!(
+        rules
+            .iter()
+            .any(|r| r.sensor == "nvme:nvme1:*" && r.reason.contains("NVMe-oF")),
+        "the nvme1 exclusion with its reason"
+    );
+    let mut stack = vec![root];
+    let (mut cards, mut hosts) = (0, 0);
+    while let Some(d) = stack.pop() {
+        for e in std::fs::read_dir(&d).unwrap() {
+            let p = e.unwrap().path();
+            if p.is_dir() {
+                stack.push(p);
+                continue;
+            }
+            if p.extension().is_none_or(|x| x != "json") {
+                continue;
+            }
+            let t = std::fs::read_to_string(&p).unwrap();
+            let Ok(v) = serde_json::from_str::<serde_json::Value>(&t) else {
+                continue;
+            };
+            let g = &v["guard"];
+            if g["schema"] != "nv-stx.m0.card-guard.run-definition.v1" {
+                continue;
+            }
+            let def: RunDefinition = serde_json::from_value(g.clone())
+                .unwrap_or_else(|e| panic!("{}: {e}", p.display()));
+            if def.guard_profile == GuardProfile::Card {
+                cards += 1;
+                assert_eq!(def.thermal_margin_c, Some(5.0), "{}", p.display());
+                assert_eq!(def.thermal_rules, rules, "{}", p.display());
+            } else {
+                hosts += 1;
+                assert!(
+                    g.get("thermal_margin_c").is_none() && g.get("thermal_rules").is_none(),
+                    "{}: the host profile has no card sensors",
+                    p.display()
+                );
+            }
+        }
+    }
+    // The committed set on 5 November 2026: 34 card and 35 host definitions; a smaller count means the walk missed some.
+    assert!(cards >= 34 && hosts >= 35, "cards {cards}, hosts {hosts}");
 }

@@ -67,6 +67,85 @@ pub(crate) fn temps(r: &Root) -> BTreeMap<String, i64> {
     out
 }
 
+fn read_mc(r: &Root, abs: &str) -> Option<i64> {
+    r.read(abs).and_then(|s| s.parse::<i64>().ok())
+}
+
+/// The basename of a sysfs `device` link (`nvme0`, `0000:03:00.0`, `thermal_zone0`), `-` when there is none.
+fn device_name(r: &Root, abs: &str) -> String {
+    fs::read_link(r.at(abs))
+        .ok()
+        .and_then(|p| p.file_name().map(|n| n.to_string_lossy().into_owned()))
+        .unwrap_or_else(|| "-".to_owned())
+}
+
+/// Every sensor with its own thresholds, for the D40 critical rule (operator decision, 5 November 2026): each hwmon
+/// `temp<n>_input` keyed `<name>:<device>:<label>` (never the hwmon index, which can change across boots), with
+/// `temp<n>_crit`, `temp<n>_crit_alarm` and `temp<n>_max`; each thermal zone with its lowest `critical` trip point and
+/// its lowest `hot`/`passive` one. An unreadable input is `None` (the caller decides whether that is a stale sensor).
+pub(crate) fn thermal_readings(r: &Root) -> Vec<nv_stx_testkit::guard::ThermalReading> {
+    use nv_stx_testkit::guard::ThermalReading;
+    let mut out = Vec::new();
+    for h in r.entries("/sys/class/hwmon") {
+        let base = format!("/sys/class/hwmon/{h}");
+        let name = r
+            .read(&format!("{base}/name"))
+            .unwrap_or_else(|| "-".to_owned());
+        let dev = device_name(r, &format!("{base}/device"));
+        for f in r.entries(&base) {
+            let Some(n) = f
+                .strip_prefix("temp")
+                .and_then(|s| s.strip_suffix("_input"))
+            else {
+                continue;
+            };
+            let label = r
+                .read(&format!("{base}/temp{n}_label"))
+                .unwrap_or_else(|| format!("temp{n}"));
+            out.push(ThermalReading {
+                key: format!("{name}:{dev}:{label}"),
+                input_mc: read_mc(r, &format!("{base}/{f}")),
+                crit_mc: read_mc(r, &format!("{base}/temp{n}_crit")),
+                crit_alarm: read_mc(r, &format!("{base}/temp{n}_crit_alarm")).map(|v| v != 0),
+                warn_mc: read_mc(r, &format!("{base}/temp{n}_max")),
+            });
+        }
+    }
+    for z in r.entries("/sys/class/thermal") {
+        if !z.starts_with("thermal_zone") {
+            continue;
+        }
+        let base = format!("/sys/class/thermal/{z}");
+        let (mut crit, mut warn): (Option<i64>, Option<i64>) = (None, None);
+        for t in r.entries(&base) {
+            let Some(k) = t
+                .strip_prefix("trip_point_")
+                .and_then(|s| s.strip_suffix("_type"))
+            else {
+                continue;
+            };
+            let kind = r.read(&format!("{base}/{t}")).unwrap_or_default();
+            let Some(v) = read_mc(r, &format!("{base}/trip_point_{k}_temp")) else {
+                continue;
+            };
+            let slot = match kind.as_str() {
+                "critical" => &mut crit,
+                "hot" | "passive" => &mut warn,
+                _ => continue,
+            };
+            *slot = Some(slot.map_or(v, |c| c.min(v)));
+        }
+        out.push(ThermalReading {
+            key: z.clone(),
+            input_mc: read_mc(r, &format!("{base}/temp")),
+            crit_mc: crit,
+            crit_alarm: None,
+            warn_mc: warn,
+        });
+    }
+    out
+}
+
 /// Cooling devices; `None` when a present device is unreadable.
 pub(crate) fn cooling(r: &Root) -> Option<Vec<Cooling>> {
     let mut v = Vec::new();
