@@ -746,18 +746,22 @@ async fn an_open_role_whose_host_pool_fails_is_engine_stage_no_worker() {
 /// `STUB_PROVIDER_DIGEST_UNTIL_E5` and `STUB_FIRST_SEGMENT_GENERATION_UNTIL_S8` stand, no write may reach an opened
 /// pool. So, outside test files, storage's source names no `EncodedStore` write and no object-io write path, and the
 /// opened store is moved once, into the GET engine, and never cloned. The harness first checks that each needle is
-/// the API its defining crate declares (an independent source), so a rename cannot make the scan vacuous. Comment
-/// lines are skipped, and the needles are split with `concat!` so this file never matches itself.
+/// the API its defining crate declares (an independent source), so a rename cannot make the scan vacuous. Files are
+/// read whole, comments included, and the needles are split with `concat!` so this file never matches itself. This is
+/// the text arm: the primary oracle is `tests/q5_product_sources.rs`, which scans exactly the files rustc read for the
+/// product binary (its dep-info), each whole, so no spelling of a pull-in and no skip rule can hide a compiled write.
 ///
 /// Each needle is the bare identifier, so every call form matches: a method call, `EncodedStore::write_records(s, ..)`,
 /// `<S as EncodedStore>::write_records(..)`, a renamed trait import (lane nv-stx's #715 MED-1 mutant B), and CP-014's
-/// inherent `XfsStore::write_blocking`, which `OpenPool::store()` reaches. A skipped `tests.rs` must be declared
-/// test-only by its parent (`#[cfg(test)]` on the line above `mod tests;`), and product code may pull in no source
+/// inherent `XfsStore::write_blocking`, which `OpenPool::store()` reaches. A file is skipped only when its parent
+/// declares it test-only (`#[cfg(test)]` on the line above `mod <name>;`; a `tests.rs` must be), and product code may pull in no source
 /// through `#[path]` (bare or inside `cfg_attr`) or `include!`, so nothing outside the scanned files can hide a write
 /// (#715 LOW-1). Those two are matched with every whitespace character removed, across lines, since Rust allows
-/// whitespace between their tokens. An identifier built by a macro (`paste`, `concat_idents!`) is out of reach: storage
-/// has no `paste` in its graph, `concat_idents!` is unstable, and `macro_rules!` cannot form a new identifier, so every
-/// call to a write method spells its name in the source. `include_str!` and `include_bytes!` pull in data, never code.
+/// whitespace between their tokens, and product code defines no `macro_rules!`, which could assemble a `#[path]` from
+/// metavariables that no needle sees. An identifier built by a macro (`paste`, `concat_idents!`) is out of reach:
+/// storage has no `paste` in its graph, `concat_idents!` is unstable, and `macro_rules!` cannot form a new identifier,
+/// so every call to a write method spells its name in the source. `include_str!` and `include_bytes!` pull in data,
+/// never code.
 #[test]
 fn no_write_path_reaches_an_opened_pool() {
     fn rs_files(dir: &std::path::Path, out: &mut Vec<std::path::PathBuf>) {
@@ -860,41 +864,13 @@ fn no_write_path_reaches_an_opened_pool() {
         }
         out
     }
-    // A file's product lines: comment lines dropped. Only engines.rs, whose inline tests name a write path, is cut at its
-    // top-level inline `#[cfg(test)] mod tests {`: it must hold exactly one such pair (a string literal holding those
-    // lines cannot move the cut, lane nv-stx's #715 MED-C), and it must be the file's last item: after it, only its
-    // own closing brace may sit at column 0, so the cut can never hide product code. Every other file is read whole.
-    let code_lines = |f: &std::path::Path, src: &str| -> Vec<(usize, String)> {
-        let lines: Vec<&str> = src.lines().collect();
-        let pairs: Vec<usize> = lines
-            .windows(2)
+    // A product file's lines, whole: no cut and no comment filter (lane nv-stx's #715 round 3, MED-F and
+    // /check-your-work's N3: a filter or a cut is a place to hide code). engines.rs's tests live out of line in
+    // `engines/tests.rs`, so no product file holds a write path even in its tests.
+    let code_lines = |src: &str| -> Vec<(usize, String)> {
+        src.lines()
             .enumerate()
-            .filter(|(_, w)| w[0] == "#[cfg(test)]" && w[1] == concat!("mod tests ", "{"))
-            .map(|(i, _)| i)
-            .collect();
-        let cut = if f.file_name().is_some_and(|n| n == "engines.rs") {
-            assert_eq!(
-                pairs.len(),
-                1,
-                "{}: the inline test module's start must appear exactly once",
-                f.display()
-            );
-            pairs[0]
-        } else {
-            lines.len()
-        };
-        for l in lines.iter().skip(cut + 2) {
-            assert!(
-                l.is_empty() || l.starts_with(' ') || *l == "}",
-                "harness: an item after the inline test module: {l}"
-            );
-        }
-        lines
-            .iter()
-            .take(cut)
-            .enumerate()
-            .filter(|(_, l)| !l.trim_start().starts_with("//"))
-            .map(|(i, l)| (i + 1, (*l).to_string()))
+            .map(|(i, l)| (i + 1, l.to_string()))
             .collect()
     };
     let crate_dir = std::path::Path::new(env!("CARGO_MANIFEST_DIR"));
@@ -937,40 +913,53 @@ fn no_write_path_reaches_an_opened_pool() {
     let mut scanned = 0;
     let mut skipped = 0;
     for f in &files {
-        if f.file_name().is_some_and(|n| n == "tests.rs") {
-            // skipped only when its parent (`<dir>.rs` beside the directory) declares it test-only
-            let parent = f
-                .parent()
-                .map(|d| d.with_extension("rs"))
-                .expect("harness: tests.rs has a directory");
-            let src = std::fs::read_to_string(&parent).unwrap_or_else(|e| {
-                panic!(
-                    "harness: {} declares {}: {e}",
-                    parent.display(),
-                    f.display()
-                )
-            });
-            let lines: Vec<&str> = src.lines().map(str::trim).collect();
-            let declared: Vec<usize> = lines
-                .iter()
-                .enumerate()
-                .filter(|(_, l)| l.ends_with(concat!("mod tests", ";")))
-                .map(|(i, _)| i)
-                .collect();
-            assert!(
+        // A module file is skipped only when its parent (`main.rs` for a file directly in `src/`, else `<dir>.rs`
+        // beside its directory) declares it test-only: `#[cfg(test)]` on the line above every `mod <name>;`. A `tests.rs`
+        // must be. Lane nv-stx's ruling on D9-3b makes a test-only module (`#[cfg(test)] mod put;`) a skipped file too.
+        // This skip trusts the parent's text, which a string literal or an inline module can spoof (round 3, MED-E), so
+        // it is advisory only: the authoritative arm, `tests/q5_product_sources.rs`, reads every file of the product
+        // binary's dep-info whole with no skip, so a spoofed skip of a compiled file is still read there.
+        let is_tests = f.file_name().is_some_and(|n| n == "tests.rs");
+        let name = f
+            .file_stem()
+            .and_then(|s| s.to_str())
+            .expect("harness: a file name");
+        let dir = f.parent().expect("harness: a directory");
+        let parent = if dir == crate_dir.join("src") {
+            dir.join("main.rs")
+        } else {
+            dir.with_extension("rs")
+        };
+        let test_only = name != "main"
+            && std::fs::read_to_string(&parent).is_ok_and(|src| {
+                let lines: Vec<&str> = src.lines().map(str::trim).collect();
+                let decl = format!("mod {name};");
+                let declared: Vec<usize> = lines
+                    .iter()
+                    .enumerate()
+                    .filter(|(_, l)| {
+                        l.ends_with(&decl)
+                            && (l.len() == decl.len() || l.ends_with(&format!(" {decl}")))
+                    })
+                    .map(|(i, _)| i)
+                    .collect();
                 !declared.is_empty()
                     && declared
                         .iter()
-                        .all(|&i| i > 0 && lines[i - 1] == "#[cfg(test)]"),
-                "{}: tests.rs is not declared test-only by {}",
-                f.display(),
-                parent.display()
-            );
+                        .all(|&i| i > 0 && lines[i - 1] == "#[cfg(test)]")
+            });
+        assert!(
+            !is_tests || test_only,
+            "{}: tests.rs is not declared test-only by {}",
+            f.display(),
+            parent.display()
+        );
+        if test_only {
             skipped += 1;
             continue;
         }
         scanned += 1;
-        let lines = code_lines(f, &std::fs::read_to_string(f).unwrap());
+        let lines = code_lines(&std::fs::read_to_string(f).unwrap());
         for (n, line) in &lines {
             for (needle, _, _) in needles {
                 assert!(
@@ -991,16 +980,17 @@ fn no_write_path_reaches_an_opened_pool() {
             .collect::<Vec<_>>()
             .join("\n");
         let stripped = strip_comments(&product);
-        // no `include` identifier at all: not `include!` in any spacing, and not a renamed import of it either
-        // (MED-B (ii): `use std::include as q;`); storage's product code has no other use of the word
-        assert!(
-            !stripped
-                .split(|ch: char| !(ch.is_alphanumeric() || ch == '_'))
-                .any(|w| w == concat!("incl", "ude")),
-            "{}: product code names the `include` macro, which pulls in a source the scan does not read",
-            f.display()
-        );
         for text in [&product, &stripped] {
+            // no `include` identifier at all, in either copy (round 3, MED-D: a mis-lexed literal can hide it from
+            // one copy only): not `include!` in any spacing, and not a renamed import of it either (MED-B (ii):
+            // `use std::include as q;`); storage's product code has no other use of the word
+            assert!(
+                !text
+                    .split(|ch: char| !(ch.is_alphanumeric() || ch == '_'))
+                    .any(|w| w == concat!("incl", "ude")),
+                "{}: product code names the `include` macro, which pulls in a source the scan does not read",
+                f.display()
+            );
             let squashed: String = text.chars().filter(|c| !c.is_whitespace()).collect();
             for pull in [
                 concat!("#[pa", "th"),
@@ -1012,6 +1002,10 @@ fn no_write_path_reaches_an_opened_pool() {
                 concat!("incl", "ude!("),
                 concat!("incl", "ude!{"),
                 concat!("incl", "ude!["),
+                // a `macro_rules!` can pass the attribute's name or value as a metavariable (`#[$a = $p]`, a `cfg_attr`
+                // holding `path = $p`), which no needle above sees; storage's product code defines none
+                // (/check-your-work N1, N2)
+                concat!("macro", "_rules!"),
             ] {
                 assert!(
                     !squashed.contains(pull),
@@ -1023,53 +1017,12 @@ fn no_write_path_reaches_an_opened_pool() {
     }
     assert!(scanned >= 10, "harness: scanned {scanned} source files");
     assert!(skipped >= 5, "harness: checked {skipped} test files");
-    // The compiler's own list, an independent oracle (lane nv-stx's #715 MED-B): rustc's dep-info for this test binary
-    // names every source file it read, through any `#[path]`, `include!` or renamed macro, however it is spelled. Each
-    // must be a file this scan read, the manifest `main.rs`'s tests read with `include_str!`, or a file under the crate's
-    // `tests/` directory: the support module `meta_host/tests.rs` names with `#[path]` and the vectors test files read
-    // with `include_str!`. Only test code reaches `tests/`, since product code may name neither `include` nor `#[path]`
-    // (the text checks above, which also cover code a `cfg` leaves out of the test build).
-    let canon = |p: &std::path::Path| {
-        std::fs::canonicalize(p).unwrap_or_else(|e| panic!("harness: {}: {e}", p.display()))
-    };
-    let mut known: Vec<std::path::PathBuf> = files.iter().map(|p| canon(p)).collect();
-    known.push(canon(&crate_dir.join("Cargo.toml")));
-    let test_dir = canon(&crate_dir.join("tests"));
-    let exe = std::env::current_exe().expect("harness: the test binary's path");
-    let dep_file = exe.with_extension("d");
-    let dep_info = std::fs::read_to_string(&dep_file)
-        .unwrap_or_else(|e| panic!("harness: dep-info {}: {e}", dep_file.display()));
-    let rule = dep_info
-        .lines()
-        .find(|l| !l.starts_with('#') && l.contains(": "))
-        .expect("harness: a dep-info rule");
-    let (_, deps) = rule.split_once(": ").expect("harness: a dep-info rule");
-    let read: Vec<std::path::PathBuf> = deps
-        .replace("\\ ", "\u{0}")
-        .split_whitespace()
-        .map(|d| {
-            let p = std::path::PathBuf::from(d.replace('\u{0}', " "));
-            canon(&if p.is_relative() { ws.join(p) } else { p })
-        })
-        .collect();
-    let this_file = canon(&crate_dir.join("src/pools/tests.rs"));
-    assert!(
-        read.len() >= 10 && read.contains(&this_file),
-        "harness: dep-info {} names {} files, this file among them: {}",
-        dep_file.display(),
-        read.len(),
-        read.contains(&this_file)
-    );
-    for p in &read {
-        assert!(
-            known.contains(p) || p.starts_with(&test_dir),
-            "the compiler read {}, a source this scan does not read",
-            p.display()
-        );
-    }
+    // The compiler's own list of what the PRODUCT build read is the primary oracle, in the integration test
+    // `tests/q5_product_sources.rs` (lane nv-stx's #715 round 3): this scan is the second line, for code a feature this
+    // run did not build leaves out.
     // the opened store: moved once, into the GET engine, and never cloned
     let pools_rs = crate_dir.join("src/pools.rs");
-    let pools = code_lines(&pools_rs, &std::fs::read_to_string(&pools_rs).unwrap());
+    let pools = code_lines(&std::fs::read_to_string(&pools_rs).unwrap());
     let moved = pools
         .iter()
         .filter(|(_, l)| l.contains(concat!("GetEngine::start(meta, Arc::new(", "store)")))
