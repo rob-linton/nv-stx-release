@@ -168,6 +168,12 @@ pub struct RunDefinition {
     /// on fsp01 the 0 K NVMe-oF controller refuses the start. The applied plan is in the result.
     #[serde(default)]
     pub thermal_rules: Vec<ThermalRule>,
+    /// `card` only, required there (#703 review, nv-stx as SEAM-19 owner, 5 November 2026): the sensor classes D40
+    /// must watch. Each pattern must match at least one watched sensor with a critical threshold, or the run never
+    /// starts (and `thermal-clear` never clears), so no rule set can leave the ASIC, the modules, the boot NVMe or the
+    /// ACPI zones unwatched. Producers emit [`default_thermal_required`].
+    #[serde(default)]
+    pub thermal_required: Vec<ThermalRequired>,
     /// `card` only: seconds every watched sensor must stay below its warning point before `thermal-clear` lifts a
     /// thermal abort (D40: 10 min). Below 600 only in a fixture run.
     #[serde(default = "default_thermal_reentry")]
@@ -250,8 +256,49 @@ pub fn default_thermal_rules() -> Vec<ThermalRule> {
             "acpitz:*",
             ThermalAction::CoveredBy,
             Some("thermal_zone*"),
-            "the ACPI zones' own hwmon view; their critical trip points are the thresholds (lane proposal, pending \
-             the XO)",
+            ACPITZ_REASON,
+        ),
+    ]
+}
+
+/// The reason of the `acpitz:*` rule, in the XO's words (ruling of 5 November 2026 on #703), with the capture that
+/// met its condition (16 pairs, 1:1, |zone − acpitz| = 0 m°C in three rounds).
+pub const ACPITZ_REASON: &str = "ACPI zones' own hwmon view; critical trips are the thresholds; XO ruling 5 November \
+     2026, conditional on the pairwise capture evidence/runs/seam19-acpitz-pairwise-fsp01-20261105/README.md";
+
+/// One entry of [`RunDefinition::thermal_required`].
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct ThermalRequired {
+    /// Sensor key pattern, as in [`ThermalRule::sensor`].
+    pub sensor: String,
+    /// Which class of the card it stands for (recorded in every definition).
+    pub reason: String,
+}
+
+/// The sensor classes D40 must watch on the fsp01 BF3 (#703 review: "at least one watched sensor per required
+/// class"), written here independently of the committed `card-guard-thermal.v1.json`, which tests compare with it.
+pub fn default_thermal_required() -> Vec<ThermalRequired> {
+    let q = |sensor: &str, reason: &str| ThermalRequired {
+        sensor: sensor.to_owned(),
+        reason: reason.to_owned(),
+    };
+    vec![
+        q(
+            "mlx5:*:asic",
+            "the BF3 ASIC (crit 91 °C, cut 89 °C at the 2 °C margin, q5)",
+        ),
+        q(
+            "mlx5:*:Module*",
+            "the network modules (crit 70 °C, cut 68 °C)",
+        ),
+        q(
+            "nvme:nvme0:Composite",
+            "the boot NVMe composite (CCTEMP 85.85 °C, cut 83.85 °C)",
+        ),
+        q(
+            "thermal_zone*",
+            "the 16 ACPI thermal zones (critical trips 105/115 °C, cuts 103/113 °C)",
         ),
     ]
 }
@@ -372,6 +419,20 @@ pub fn thermal_definition_errors(d: &RunDefinition) -> Vec<String> {
             d.thermal_reentry_s
         ));
     }
+    // SEAM-19 INV-DEP-68: the classes D40 must watch are named in every card definition, never defaulted.
+    if d.thermal_required.is_empty() {
+        e.push(
+            "thermal_required missing: a card run names the sensor classes D40 must watch"
+                .to_owned(),
+        );
+    }
+    for (i, q) in d.thermal_required.iter().enumerate() {
+        if q.sensor.trim().is_empty() || q.reason.trim().is_empty() {
+            e.push(format!(
+                "thermal_required[{i}]: an entry names its sensor pattern and its reason"
+            ));
+        }
+    }
     for (i, r) in d.thermal_rules.iter().enumerate() {
         if r.sensor.trim().is_empty() || r.reason.trim().is_empty() {
             e.push(format!(
@@ -435,6 +496,7 @@ pub fn sensor_matches(pattern: &str, key: &str) -> bool {
 pub fn resolve_thermal(
     readings: &[ThermalReading],
     rules: &[ThermalRule],
+    required: &[ThermalRequired],
     margin_c: f64,
 ) -> Result<Vec<ThermalSensorPlan>, Vec<String>> {
     if readings.is_empty() {
@@ -513,6 +575,24 @@ pub fn resolve_thermal(
             ));
         }
     }
+    // SEAM-19 INV-DEP-68 (#703 review MED): rules that leave nothing watched, or leave a required class unwatched
+    // (for example the ASICs "covered" by the ACPI zones), never start a run that reports `temperatures: ok`.
+    let watching = |pat: &str| {
+        plan.iter().any(|w| {
+            w.action == ThermalAction::Watch && w.cut_mc.is_some() && sensor_matches(pat, &w.key)
+        })
+    };
+    if !plan
+        .iter()
+        .any(|w| w.action == ThermalAction::Watch && w.cut_mc.is_some())
+    {
+        errors.push("thermal-no-watched-sensor".to_owned());
+    }
+    for q in required {
+        if !watching(&q.sensor) {
+            errors.push(format!("thermal-required-unwatched:{}", q.sensor));
+        }
+    }
     if errors.is_empty() {
         Ok(plan)
     } else {
@@ -538,8 +618,8 @@ pub fn thermal_trip(
     t_s: f64,
 ) -> Option<ThermalTrip> {
     watched(plan, readings).find_map(|(p, r)| {
-        let (crit, cut) = (p.crit_mc?, p.cut_mc?);
         let r = r?;
+        let (crit, cut) = effective_cut(p, r)?;
         let trigger = if r.crit_alarm == Some(true) {
             "thermal-crit-alarm"
         } else if r.input_mc.is_some_and(|v| v >= cut) {
@@ -558,6 +638,17 @@ pub fn thermal_trip(
     })
 }
 
+/// A watched sensor's critical threshold and cut for this reading (#703 LOW-6): the start plan's, unless the sensor
+/// now reports a lower plausible crit, which then moves the cut by the same margin. A crit that rises, or turns
+/// implausible or unreadable, never loosens the start plan.
+fn effective_cut(p: &ThermalSensorPlan, r: &ThermalReading) -> Option<(i64, i64)> {
+    let (crit, cut) = (p.crit_mc?, p.cut_mc?);
+    Some(match r.crit_mc.filter(|c| plausible_mc(*c)) {
+        Some(now) if now < crit => (now, now - (crit - cut)),
+        _ => (crit, cut),
+    })
+}
+
 /// The hottest watched reading (the first in plan order on a tie) and the smallest headroom (cut − reading) over the
 /// watched sensors that have a reading.
 pub fn thermal_headroom(
@@ -567,7 +658,10 @@ pub fn thermal_headroom(
     let mut hot: Option<(String, i64)> = None;
     let mut head: Option<i64> = None;
     for (p, r) in watched(plan, readings) {
-        let (Some(v), Some(cut)) = (r.and_then(|r| r.input_mc), p.cut_mc) else {
+        let (Some(r), Some(v)) = (r, r.and_then(|r| r.input_mc)) else {
+            continue;
+        };
+        let Some((_, cut)) = effective_cut(p, r) else {
             continue;
         };
         if hot.as_ref().is_none_or(|h| v > h.1) {
@@ -1320,7 +1414,7 @@ mod tests {
         serde_json::from_value(serde_json::json!({
             "schema": RUN_DEFINITION, "run_id": "r1", "workload": ["/bin/true"], "out_dir": "/tmp/x",
             "max_duration_s": 60, "mem_floor_kib": 1024, "root_free_floor_pct": 10.0, "thermal_margin_c": 2.0,
-            "thermal_rules": default_thermal_rules()
+            "thermal_rules": default_thermal_rules(), "thermal_required": default_thermal_required()
         }))
         .unwrap()
     }
@@ -1956,7 +2050,7 @@ mod tests {
         .unwrap();
         assert!(d.thermal_rules.is_empty());
         assert_eq!(d.thermal_reentry_s, 600);
-        let e = resolve_thermal(&fsp01_readings(), &d.thermal_rules, 2.0).unwrap_err();
+        let e = resolve_thermal(&fsp01_readings(), &d.thermal_rules, &[], 2.0).unwrap_err();
         assert!(
             e.contains(&"thermal-threshold-missing:nvme:nvme1:Composite".to_owned()),
             "DENY: {e:?}"
@@ -1974,8 +2068,8 @@ mod tests {
     #[test]
     fn ct_dep_86_critical_rule_on_the_fsp01_thresholds() {
         let rules = default_thermal_rules();
-        let plan =
-            resolve_thermal(&fsp01_readings(), &rules, 2.0).expect("PRESERVE: the card resolves");
+        let plan = resolve_thermal(&fsp01_readings(), &rules, &default_thermal_required(), 2.0)
+            .expect("PRESERVE: the card resolves");
         let get = |k: &str| plan.iter().find(|p| p.key == k).unwrap().clone();
         assert_eq!(get("mlx5:0000:03:00.0:asic").cut_mc, Some(89_000));
         assert_eq!(get("mlx5:0000:03:00.1:Module1").cut_mc, Some(68_000));
@@ -2004,7 +2098,7 @@ mod tests {
             Some("cut")
         );
         // With 5 °C the NVMe max (81 850) is above the cut (80 850), so the cut is the warning point.
-        let plan5 = resolve_thermal(&fsp01_readings(), &rules, 5.0).unwrap();
+        let plan5 = resolve_thermal(&fsp01_readings(), &rules, &[], 5.0).unwrap();
         let c5 = plan5
             .iter()
             .find(|p| p.key == "nvme:nvme0:Composite")
@@ -2045,7 +2139,8 @@ mod tests {
         }
         // A different margin moves the cut: 3 °C → the ASIC terminates at 88, not at 87; 5 °C → at 86, not at 85
         // (the reading 88 that margin 2 lets run).
-        let plan3 = resolve_thermal(&fsp01_readings(), &rules, 3.0).unwrap();
+        let plan3 =
+            resolve_thermal(&fsp01_readings(), &rules, &default_thermal_required(), 3.0).unwrap();
         let mut r = fsp01_readings();
         set(&mut r, "mlx5:0000:03:00.0:asic", 87_000);
         assert_eq!(thermal_trip(&plan3, &r, 1.0), None);
@@ -2100,7 +2195,7 @@ mod tests {
         let rules = default_thermal_rules();
         let mut r = fsp01_readings();
         r[0].crit_mc = None;
-        let e = resolve_thermal(&r, &rules, 5.0).unwrap_err();
+        let e = resolve_thermal(&r, &rules, &[], 5.0).unwrap_err();
         assert_eq!(
             e,
             vec!["thermal-threshold-missing:mlx5:0000:03:00.0:asic".to_owned()]
@@ -2109,7 +2204,7 @@ mod tests {
             let mut r = fsp01_readings();
             r[4].crit_mc = Some(bogus);
             assert!(
-                resolve_thermal(&r, &rules, 5.0).is_err(),
+                resolve_thermal(&r, &rules, &[], 5.0).is_err(),
                 "DENY: Composite crit {bogus}"
             );
         }
@@ -2120,12 +2215,12 @@ mod tests {
             ..Default::default()
         });
         assert!(
-            resolve_thermal(&r, &rules, 5.0).is_err(),
+            resolve_thermal(&r, &rules, &[], 5.0).is_err(),
             "DENY: an unknown sensor without crit"
         );
         r.last_mut().unwrap().crit_mc = Some(95_000);
         assert!(
-            resolve_thermal(&r, &rules, 5.0).is_ok(),
+            resolve_thermal(&r, &rules, &[], 5.0).is_ok(),
             "PRESERVE: with its own crit it is watched"
         );
         // nvme0's Sensor 1 is covered only while the Composite is watched.
@@ -2133,14 +2228,14 @@ mod tests {
             .into_iter()
             .filter(|x| x.key != "nvme:nvme0:Composite")
             .collect();
-        let e = resolve_thermal(&r, &rules, 5.0).unwrap_err();
+        let e = resolve_thermal(&r, &rules, &[], 5.0).unwrap_err();
         assert!(
             e.iter()
                 .any(|x| x.starts_with("thermal-cover-missing:nvme:nvme0:Sensor 1")),
             "{e:?}"
         );
         assert_eq!(
-            resolve_thermal(&[], &rules, 5.0).unwrap_err(),
+            resolve_thermal(&[], &rules, &[], 5.0).unwrap_err(),
             vec!["thermal-no-sensors".to_owned()]
         );
         // The glob.
@@ -2158,14 +2253,14 @@ mod tests {
         let rules = default_thermal_rules();
         let mut r = fsp01_readings();
         assert!(
-            resolve_thermal(&r, &rules, 2.0).is_ok(),
+            resolve_thermal(&r, &rules, &default_thermal_required(), 2.0).is_ok(),
             "PRESERVE: the fsp01 readings resolve"
         );
         let mut hot = r[0].clone();
         hot.input_mc = Some(95_000);
         r.push(hot.clone());
         r.push(hot);
-        let e = resolve_thermal(&r, &rules, 2.0).unwrap_err();
+        let e = resolve_thermal(&r, &rules, &default_thermal_required(), 2.0).unwrap_err();
         assert_eq!(
             e,
             vec![format!("thermal-duplicate-key:{}", r[0].key)],
@@ -2173,10 +2268,125 @@ mod tests {
         );
     }
 
+    /// #703 review MED (nv-stx; XO, 5 November 2026): rules that leave nothing watched, or a required class unwatched,
+    /// refuse; the fsp01 rules and classes resolve (PRESERVE). A card definition names its classes; a host one need not.
+    #[test]
+    fn ct_dep_86_the_watch_set_must_cover_every_required_class() {
+        let req = default_thermal_required();
+        assert!(
+            resolve_thermal(&fsp01_readings(), &default_thermal_rules(), &req, 2.0).is_ok(),
+            "PRESERVE: the fsp01 card"
+        );
+        let all_out = vec![ThermalRule {
+            sensor: "*".into(),
+            action: ThermalAction::Exclude,
+            covered_by: None,
+            reason: "everything".into(),
+        }];
+        let e = resolve_thermal(&fsp01_readings(), &all_out, &[], 2.0).unwrap_err();
+        assert_eq!(e, vec!["thermal-no-watched-sensor".to_owned()], "DENY");
+        let mut asic_by_zone = default_thermal_rules();
+        asic_by_zone.insert(
+            0,
+            ThermalRule {
+                sensor: "mlx5:*".into(),
+                action: ThermalAction::CoveredBy,
+                covered_by: Some("thermal_zone*".into()),
+                reason: "covered".into(),
+            },
+        );
+        assert!(
+            resolve_thermal(&fsp01_readings(), &asic_by_zone, &[], 2.0).is_ok(),
+            "the hole without the required classes"
+        );
+        let e = resolve_thermal(&fsp01_readings(), &asic_by_zone, &req, 2.0).unwrap_err();
+        assert_eq!(
+            e,
+            vec![
+                "thermal-required-unwatched:mlx5:*:asic".to_owned(),
+                "thermal-required-unwatched:mlx5:*:Module*".to_owned()
+            ],
+            "DENY"
+        );
+        // A required class whose only sensor is gone.
+        let r: Vec<_> = fsp01_readings()
+            .into_iter()
+            .filter(|x| !x.key.starts_with("thermal_zone"))
+            .collect();
+        let e = resolve_thermal(&r, &default_thermal_rules(), &req, 2.0).unwrap_err();
+        assert!(
+            e.contains(&"thermal-required-unwatched:thermal_zone*".to_owned()),
+            "{e:?}"
+        );
+        // The definition names the classes on a card, each with a reason.
+        let mut d = def();
+        d.thermal_required.clear();
+        assert!(
+            thermal_definition_errors(&d)
+                .iter()
+                .any(|m| m.starts_with("thermal_required missing")),
+            "DENY"
+        );
+        d.thermal_required = vec![ThermalRequired {
+            sensor: "mlx5:*:asic".into(),
+            reason: " ".into(),
+        }];
+        assert!(!thermal_definition_errors(&d).is_empty(), "DENY: no reason");
+        let mut h = def();
+        h.thermal_required.clear();
+        h.guard_profile = GuardProfile::Host;
+        h.guard_device = Some("/dev/nvme1n1".into());
+        assert!(thermal_definition_errors(&h).is_empty(), "PRESERVE: host");
+        assert!(thermal_definition_errors(&def()).is_empty(), "PRESERVE");
+    }
+
+    /// #703 LOW-6: a crit lowered mid-run moves the cut by the same margin; a raised or implausible one never loosens
+    /// the start plan.
+    #[test]
+    fn ct_dep_86_a_lowered_crit_moves_the_cut() {
+        let plan = resolve_thermal(
+            &fsp01_readings(),
+            &default_thermal_rules(),
+            &default_thermal_required(),
+            2.0,
+        )
+        .unwrap();
+        let k = "mlx5:0000:03:00.0:asic";
+        let mut r = fsp01_readings();
+        set(&mut r, k, 79_000);
+        assert!(thermal_trip(&plan, &r, 1.0).is_none(), "PRESERVE: 79 < 89");
+        r.iter_mut().find(|x| x.key == k).unwrap().crit_mc = Some(80_000);
+        let t = thermal_trip(&plan, &r, 1.0).expect("DENY: the new cut is 78");
+        assert_eq!(
+            (t.crit_mc, t.cut_mc, t.reading_mc),
+            (80_000, 78_000, Some(79_000))
+        );
+        assert_eq!(thermal_headroom(&plan, &r).1, Some(-1_000));
+        for loose in [Some(120_000), Some(65_261_850), Some(0), None] {
+            r.iter_mut().find(|x| x.key == k).unwrap().crit_mc = loose;
+            assert!(
+                thermal_trip(&plan, &r, 1.0).is_none(),
+                "PRESERVE: crit {loose:?} keeps the start cut 89"
+            );
+            set(&mut r, k, 89_000);
+            assert!(
+                thermal_trip(&plan, &r, 1.0).is_some(),
+                "DENY: crit {loose:?} never loosens the start cut"
+            );
+            set(&mut r, k, 79_000);
+        }
+    }
+
     /// The new result and sample fields round-trip, and an old result without them still parses.
     #[test]
     fn thermal_record_round_trips() {
-        let plan = resolve_thermal(&fsp01_readings(), &default_thermal_rules(), 2.0).unwrap();
+        let plan = resolve_thermal(
+            &fsp01_readings(),
+            &default_thermal_rules(),
+            &default_thermal_required(),
+            2.0,
+        )
+        .unwrap();
         let rec = ThermalRecord {
             margin_c: 2.0,
             sensors: plan,

@@ -763,7 +763,10 @@ fn generic_plans_match_phase0_fit_line() {
 /// reason; no host definition carries them. A card definition without them would refuse its start on fsp01.
 #[test]
 fn every_card_definition_carries_the_d40_rules() {
-    use nv_stx_testkit::guard::{RunDefinition, ThermalRule, default_thermal_rules};
+    use nv_stx_testkit::guard::{
+        RunDefinition, ThermalRequired, ThermalRule, default_thermal_required,
+        default_thermal_rules,
+    };
     let root = PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("../benchmarks");
     let shared: serde_json::Value = serde_json::from_str(
         &std::fs::read_to_string(root.join("m0/card-guard-thermal.v1.json")).unwrap(),
@@ -774,6 +777,14 @@ fn every_card_definition_carries_the_d40_rules() {
         rules,
         default_thermal_rules(),
         "the shared file and the testkit agree"
+    );
+    // #703 review MED: the classes D40 must watch, from a second source written independently.
+    let required: Vec<ThermalRequired> =
+        serde_json::from_value(shared["thermal_required"].clone()).unwrap();
+    assert_eq!(
+        required,
+        default_thermal_required(),
+        "the shared file's classes and the testkit agree"
     );
     assert_eq!(
         shared["thermal_margin_c"],
@@ -812,10 +823,13 @@ fn every_card_definition_carries_the_d40_rules() {
                 cards += 1;
                 assert_eq!(def.thermal_margin_c, Some(2.0), "{}", p.display());
                 assert_eq!(def.thermal_rules, rules, "{}", p.display());
+                assert_eq!(def.thermal_required, required, "{}", p.display());
             } else {
                 hosts += 1;
                 assert!(
-                    g.get("thermal_margin_c").is_none() && g.get("thermal_rules").is_none(),
+                    g.get("thermal_margin_c").is_none()
+                        && g.get("thermal_rules").is_none()
+                        && g.get("thermal_required").is_none(),
                     "{}: the host profile has no card sensors",
                     p.display()
                 );
