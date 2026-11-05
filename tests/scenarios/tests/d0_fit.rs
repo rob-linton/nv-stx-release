@@ -355,6 +355,8 @@ fn plan_resolves_the_profile_and_records_the_absent_elements() {
             "max_gap_s = 5 ",
             format!("max_gap_s = {} ", "9".repeat(401)).as_str(),
         ),
+        // check-security LOW-1 (round 10): max_gap_s bounds the end record's stat_t, so it has a ceiling of 60 s
+        ("max_gap_s = 5 ", "max_gap_s = 61 "),
         ("big_object_within = 0.05", "big_object_within = 0_0.05"),
         ("min_phase_samples = 1", "min_phase_samples = 0"),
         (
@@ -365,6 +367,9 @@ fn plan_resolves_the_profile_and_records_the_absent_elements() {
         let (rc, _, err) = plan_forked(from, to);
         assert_eq!(rc, 2, "{to}: {err}");
     }
+    // PRESERVE (paired with the 61 s ceiling case): 60 s is accepted
+    let (rc, _, err) = plan_forked("max_gap_s = 5 ", "max_gap_s = 60 ");
+    assert_eq!(rc, 0, "{err}");
 }
 
 /// The profile carries every F06 element. The oracle is the F06 row of the M0 plan, parsed here: each element's words
@@ -871,6 +876,24 @@ fn a_gap_a_heartbeat_or_a_baseline_restart_is_never_a_pass() {
         "{}",
         o.doc["conditions"]["throttle"]
     );
+    // check-gaps G10-1 (round 10; also check-your-work CYW-R10-1/2, check-security INFO-2/3): an integer reading
+    // outside u64 is malformed, never a reading: a 401-digit cur_khz and a 2**64 mem_available scored met. The samples
+    // are not scored, exit 3. PRESERVE (paired): mem_available u64::MAX is a reading
+    let mut s = samples();
+    s[5]["host"]["cpus"]["cpu0"]["cur_khz"] = json!("HUGE");
+    let o = score_text(&r, &s, to_huge);
+    assert_eq!(o.rc, 3, "a 401-digit cur_khz: {}", o.err);
+    let mut s = samples();
+    s[5]["host"]["mem_available"] = json!("HUGE");
+    let o = score_text(&r, &s, |b: String| {
+        assert!(b.contains("\"HUGE\""));
+        b.replace("\"HUGE\"", "18446744073709551616")
+    });
+    assert_eq!(o.rc, 3, "a 2**64 mem_available: {}", o.err);
+    let mut s = samples();
+    s[5]["host"]["mem_available"] = json!(u64::MAX);
+    let (rc, _, err) = score(&r, &s);
+    assert_eq!(rc, 0, "{err}");
     // check-gaps G-4 (round 8): a negative disk floor is refused like the other floors
     let mut r = run_def(&d.join("hb"));
     r["disks"][0]["floor_bytes"] = json!(-1);
