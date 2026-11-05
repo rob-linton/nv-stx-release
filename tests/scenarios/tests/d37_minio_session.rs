@@ -270,6 +270,13 @@ fn preserve_a_full_session_counts_and_tears_down() {
     // heartbeats flowed: the stub guard ends a run that hears none for 2 s, and the tier run lasted longer
     let tr = read_json(&b.p("stub/shared/results/t1-minio-1.json"));
     assert!(tr["duration_s"].as_f64().unwrap() > 2.0, "{tr}");
+    // every guarded run has its own run id, so the post-tier iperf3 never reuses (or overwrites) the pre-tier run's
+    // definition, out_dir or result (b05; checked on the outputs, whatever the host's `install` does with an existing
+    // file)
+    for rid in ["t1-iperf", "t1-iperf-r", "t1-iperf-post"] {
+        let r = read_json(&b.p(&format!("stub/shared/results/{rid}.json")));
+        assert_eq!(r["run_id"], rid, "{r}");
+    }
     let s = read_json(&b.p(&format!("outbox/{SESSION}/summary.json.raw")));
     assert_eq!(s["label"], LABEL);
     assert_eq!(s["qualifies"], json!(["EX-D0-16"]));
@@ -279,7 +286,7 @@ fn preserve_a_full_session_counts_and_tears_down() {
     );
     assert_eq!(s["rows"].as_array().unwrap().len(), 1);
     assert_eq!(s["rows"][0]["n"], 2);
-    // teardown: scratch, data dir and local tmp gone; the mount's known file kept; SSM pushed, then marked RETIRED
+    // teardown: scratch, data dir and local tmp gone; the mount's known file kept; SSM pushed, then deleted (q8)
     assert!(!b.p("stub/card/home/nv-stx-run-minio-g1-test").exists());
     assert!(!b.p("stub/fsp01/home/nv-stx-run-minio-g1-test").exists());
     assert!(!b.p("mnt/minio").exists());
