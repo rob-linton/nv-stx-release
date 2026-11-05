@@ -1136,7 +1136,7 @@ fn mod_decls(code: &str) -> Vec<(Vec<String>, String, bool, Option<bool>)> {
         } else {
             None
         };
-        // SEAM-01 INV-WS-62 (0.75): the declaration's own attribute only, never an enclosing span
+        // SEAM-01 INV-WS-62: the declaration's own attribute only, never an enclosing span (0.75)
         let test = cfg_test.is_match(lead);
         let mut enclosing: Vec<&(usize, usize, String)> = inline
             .iter()
@@ -11044,7 +11044,7 @@ mod tests {
             miss(&f, want, &mut misses);
         }
         assert_no_misses(&misses);
-        // SEAM-01 0.75 (plan §7.2), DENY: the same two test literals inside INLINE #[cfg(test)] modules of the product
+        // Since 0.75 (plan §7.2), DENY: the same two test literals inside INLINE #[cfg(test)] modules of the product
         // files are product code for rule (d), one finding each and nothing else (the out-of-line file stays exempt)
         let mut verifier = service_from_manifest(
             "nv-stx-verifier",
@@ -11217,7 +11217,7 @@ mod tests {
             verifier(&[("src/main.rs", product)]),
         ]);
         assert!(f.ok(), "{f:?}");
-        // SEAM-01 0.75 (plan §7.2): the verifier's only site inside an INLINE #[cfg(test)] item is a product site now,
+        // Since 0.75 (plan §7.2): the verifier's only site inside an INLINE #[cfg(test)] item is a product site now,
         // so the entry is not stale (a changed expectation)
         let in_test = "fn main() {}\n#[cfg(test)]\nmod tests {\n    #[cfg(feature = \"provider-attest-tpm\")]\n    fn f() {}\n}\n";
         let f = run(vec![
