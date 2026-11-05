@@ -308,6 +308,9 @@ name as a hierarchy separator (`nv-stx-core.slice` would be a child of `nv-stx.s
    └─ nvstx-dev.slice                  development-only on-demand debugger, dump writers (absent outside development)
 ```
 
+Every slice above carries `IPAccounting=yes` in a `[Slice]` section, as every nv-stx service and socket unit does
+(supervision rule "IP accounting" below; INV-DEP-67) [PROPOSED].
+
 **Core unit** (core-only package; installed disabled, so the package is dormant until enabled):
 
 ```ini
@@ -361,6 +364,7 @@ SystemCallFilter=@system-service
 LimitNOFILE=4096
 TasksMax=64
 CPUWeight=20
+IPAccounting=yes                        # IPv4/IPv6 counters read at each window's start and end (§3.23, INV-DEP-67)
 MemoryHigh=112M
 MemoryMax=256M                          # active-profile cap; idle targets in §3.23
 
@@ -403,6 +407,7 @@ PrivateTmp=yes
 SystemCallArchitectures=native
 LimitNOFILE=262144
 LimitCORE=0                                             # production: no core dumps of key-holding roles (§3.5 rules)
+IPAccounting=yes                                        # every nv-stx .service, .socket and .slice (INV-DEP-67); every sketch below inherits this line
 # 50-nv-stx-preset.conf drop-in supplies AllowedCPUs, MemoryHigh, MemoryMax, LimitMEMLOCK, TasksMax, IOWeight
 ```
 
@@ -449,6 +454,7 @@ ExecReload=<graceful reload of the pinned HAProxy release, qualified in M0>   # 
 ListenStream=/run/nv-stx/providers/%i/nvpv.sock
 FileDescriptorName=nvpv
 SocketMode=0660
+IPAccounting=yes                                        # a socket unit's traffic is its own, never its service's (§3.23)
 # SocketUser=nvstx-<instance> and SocketGroup=<host group> come from a helper-rendered drop-in
 # nv-stx-provider@<instance>.socket.d/50-nv-stx.conf, because the instance name (cp-023, nvi-06-dts) is not the account
 # name (nvstx-cp023, nvstx-nvi06dts; §3.2 account rule); the host group is nvstx-agent for CP-023, NVIDIA adapters and
@@ -465,6 +471,7 @@ FileDescriptorName=mgmt
 Service=nv-stx-provider@%i.service
 SocketMode=0660
 SocketGroup=nvstx-agent
+IPAccounting=yes
 # Present only when the provider's host is nv-stx-lb or nv-stx-storage and its admitted manifest declares
 # nv-stx.mgmt-handler.v1 (today cp-005, cp-020); the helper renders it and the agent starts it with the provider's units.
 # SocketUser=nvstx-<instance> comes from the drop-in nv-stx-provider-mgmt@<instance>.socket.d/50-nv-stx.conf; the drop-in
@@ -507,6 +514,7 @@ BindPaths=/run/nv-stx/workers/%i.sock         # its own broker socket only (§3.
 LimitMEMLOCK=0                                # R-15
 LimitCORE=0
 MemorySwapMax=0                               # R-14
+IPAccounting=yes                              # loopback only under PrivateNetwork=yes; counted all the same (INV-DEP-67)
 # 50-nv-stx-preset.conf drop-in for the template (nvstx-worker@.service.d/, rendered by the agent from the §3.8
 # per_worker limits and SEAM-21's envelope): MemoryMax, CPUQuota, CPUWeight, TasksMax, LimitNOFILE
 ```
@@ -549,6 +557,7 @@ Supervision rules:
 | Process exit, `SIGKILL` after `TimeoutStopSec` or supervisor restart is never treated as DMA completion | [ARCH] (PDE §5 L119; MKT §5 L188) |
 | Processes that cache intermediate keys or unwrapped DEKs (`nv-stx-kms`, `nv-stx-storage`, `nv-stx-lb` with ingress key purposes) keep them in locked, non-dumpable memory (`mlock` plus `MADV_DONTDUMP`, zeroized on eviction) inside their unit's `LimitMEMLOCK`; production units set `LimitCORE=0`; development mode may raise core-dump limits only for the disposable workload inside `nvstx-dev.slice` budgets | [ARCH] locked, non-dumpable key caches (MVP §10 L643); dumps only in development (PDE §3 L66; DIST §2.1 L63); unit settings [PROPOSED] |
 | Every role's readiness/health is answerable before a qualification run starts (through the agent's `/v1/readiness` projection of §3.11); a run that never reached the service is reported as a transport/harness failure, `NO DATA`, never as a product result | [ARCH] (MVP §18 L1282-L1284, L1291); projection [PROPOSED] |
+| **IP accounting.** Every nv-stx `.service`, `.socket` and `.slice` unit (core, role, provider, worker and third-party units alike) sets `IPAccounting=yes`, in its own type section. `.path` and `.timer` units have no cgroup and never carry it. A socket unit's traffic is accounted to the socket unit, never to the service it activates (systemd.resource-control, systemd 259), so a socket-activated provider is read from both. The counters see IPv4 and IPv6 sockets only, never RDMA or other kernel-bypass traffic, so they never stand for the data path's traffic; their per-packet cost on data-plane units is unmeasured and owed to the §3.23 workload-impact work | [PROPOSED] (INV-DEP-67, CT-DEP-83, CT-DEP-84; WP-D0-04 task 11); the socket-unit rule is systemd's documented behaviour (systemd.resource-control, systemd 259, read 4 November 2026), and the slice-subtree and D26-systemd behaviour are qualified on the card (CT-DEP-84): on fsp01 on 5 November 2026 (`dev0-ct-dep-84-02-measure`, single BF3, development evidence) the slice's deltas equalled its one transient unit's and the `PrivateNetwork=yes` unit read 0, and a unit that is not loaded read `[no data]`, never a number |
 
 Exit codes for every nv-stx service [PROPOSED]: `0` clean stop; `64` usage; `69` platform unsupported
 (actionable failure, ADMIN §1.2 L50); `70` internal error; `75` temporary failure (restart allowed);
@@ -576,6 +585,7 @@ ExecStart=/usr/lib/nv-stx/core/bin/nv-stx-helper drain-queue --queue /run/nv-stx
 CapabilityBoundingSet=CAP_CHOWN CAP_DAC_OVERRIDE CAP_FOWNER CAP_SYS_ADMIN CAP_KILL
 NoNewPrivileges=yes
 PrivateNetwork=yes                       # the helper never uses the network
+IPAccounting=yes                         # counted like every nv-stx unit; each run is a new invocation, so its counters are an observation, never a window (INV-DEP-67)
 TimeoutStartSec=300s
 ```
 
@@ -2338,7 +2348,7 @@ helper process and memory charge counts; nothing is hidden in another process or
 | Core-owned mutable state | ≤ 16 MiB default (identity/config, journal, audit, logs) with reserves/compaction (MVP §3 L197) | Directory accounting of `/var/lib/nv-stx/agent` |
 | Idle CPU | ≤ 0.1 % of one Arm core over 30 min, CPU-seconds / elapsed (MVP §3 L198) | `cpu.stat usage_usec` delta of `nvstx-core.slice` |
 | Idle wakeups and writes | ≤ 1 wakeup/s average; ≤ 1 MiB/day core-attributable writes over 24 h (MVP §3 L199) | Scheduler wakeup counting for the slice (method qualified in M0 with `perf`, present on the card); `io.stat` write bytes plus journal amplification |
-| Idle network | Zero unsolicited external traffic unenrolled (MVP §3 L200) | 24 h packet capture of every card interface (`oob_net0`, `tmfifo_net0`, uplinks, SFs) filtered to the agent's cgroup or UID, taken either at the upstream switch/host port or by an on-card capture process in its own measurement slice whose cost is reported separately; listener inventory with `ss -tulpn` at start and end |
+| Idle network | Zero unsolicited external traffic unenrolled (MVP §3 L200) | 24 h packet capture of every card interface (`oob_net0`, `tmfifo_net0`, uplinks, SFs) filtered to the agent's cgroup or UID, taken either at the upstream switch/host port or by an on-card capture process in its own measurement slice whose cost is reported separately; listener inventory with `ss -tulpn` at start and end. Every window (any duration, CT-DEP-38's 24 h capture included) also reads the systemd IP accounting counters (`IPEgressPackets`, `IPIngressPackets`, `IPEgressBytes`, `IPIngressBytes`) of `nvstx.slice` and each nv-stx unit at its start and its end, each reading paired with the unit's `InvocationID`: the window's value is end minus start within one invocation. A changed `InvocationID`, an unloaded unit, accounting off, an empty `InvocationID`, a non-decimal value or a decreasing counter makes it `Unavailable { reason }`, never 0. A zero-traffic claim needs a positive control in the same slice first (a transient unit that opens one connection and raises the counter, CT-DEP-84); without it the window is NO DATA for that claim. The counters see IP sockets only (§3.5 rule "IP accounting") |
 | Startup | ≤ 3 s launch to secure local management readiness; first activation and restart reported separately (MVP §3 L201) | Unit `ExecMainStartTimestampMonotonic` to the agent's logged `READY=1` monotonic timestamp |
 | Existing workload impact | ≤ 1 % regression in declared forwarding/storage throughput and tail latency, enabled-empty vs absent, with confidence bounds, power/temperature deltas; unresolvable ⇒ "inconclusive" (MVP §3 L202, L208) | Paired repeated runs on physical BF3 and BF4 (§9) |
 
@@ -2366,7 +2376,11 @@ pub struct FootprintReport {
     pub rss_bytes: Measured<u64>, pub pss_bytes: Measured<u64>,
     pub cgroup_memory_bytes: Measured<u64>, pub cgroup_memory_peak_bytes: Measured<u64>,
     pub cpu_usec: Measured<u64>, pub wakeups: Measured<u64>,
-    pub write_bytes: Measured<u64>, pub network_bytes: Measured<u64>,
+    pub write_bytes: Measured<u64>,
+    pub network_bytes: Measured<u64>,           // SEAM-18 §3.30's field; method: IPEgressBytes + IPIngressBytes of
+                                                // nvstx-core.slice over `interval`, within one invocation (§3.23 Idle network)
+    pub ip_egress_packets: Measured<u64>,       // IPEgressPackets delta of nvstx-core.slice, the same rule
+    pub ip_ingress_packets: Measured<u64>,      // IPIngressPackets delta of nvstx-core.slice, the same rule
     pub state_bytes: Measured<u64>, pub log_bytes: Measured<u64>, pub package_cache_bytes: Measured<u64>,
     pub limits: ResourceLimitsView,             // configured limits and reservations
     pub active_peaks: Vec<OperationPeak>,       // per declared operation class
@@ -2736,6 +2750,7 @@ The `host` profile:
 | INV-DEP-63 | An interrupted core upgrade is reconciled only by §3.18.2's table (`nv_stx_mgmt_api::upgrade::reconcile`). It reaches `completed` only when L equals `to_digest` and the core became ready within `health_gate_s`. It resolves nothing while the updater runs. It never reverts and never resumes a pre-boundary operation. Every result is a legal §3.15 transition path, and its DEP code and loaded digest meet §3.18.1's presence rules | [PROPOSED] (0.25; nv-stx ruling of 3 November 2026) |
 | INV-DEP-64 | The `committing` gate is held by the agent process that moved the record into `committing`, and only by it. It is `ready` only when that process saw readiness within `health_gate_s` of its own monotonic start, and `pending` only before the deadline. With no start (a restart found `committing`), with a clock that ran backwards, or after the deadline, it is `expired`. It is never persisted and never restarted, so no crash loop completes an upgrade or holds it pending | [PROPOSED] (0.26; nv-stx's #492 review, choice (b)) |
 | INV-DEP-65 | The updater step journal (§3.18.3) is written only by the root updater, and `installing` is durable before the package manager starts. Its `0x8042` records decode under INV-DEP-62's rules. The agent trusts the file only when it is root-owned, a regular file and not group- or other-writable. The fold ignores other upgrades and replays. It returns corrupt, meaning the outcome is unknown and never a completion, for a bad CRC before the end, a misplaced record type, an undecodable record, a changing `to_digest` or any step that does not move forward (only a replay may follow `failed`) | [PROPOSED] (0.27; nv-stx rulings U1-U5) |
+| INV-DEP-67 | Every nv-stx `.service`, `.socket` and `.slice` unit sets `IPAccounting=yes` (§3.5 rule "IP accounting"). A window's network reading is the end-minus-start delta of the counters within one invocation of the unit. A restart, an unloaded unit, accounting off, an empty `InvocationID`, a value that is not a decimal counter or a decreasing counter makes it `Unavailable`, never 0, and a zero-traffic claim stands only after a positive control raised the same counter (§3.23) | [PROPOSED] (0.35; WP-D0-04 task 11; XO rulings of 4 November 2026) |
 
 ## 5 Versioning and compatibility
 
@@ -2987,6 +3002,8 @@ not change. The `generic-host` profile adds its own rows; it never replaces one:
 | CT-DEP-78 | The `committing` gate across agent restarts (§3.18.2 "Inputs", INV-DEP-64), run as SEAM-17's CT-MGT-75 (`crates/nv-stx-mgmt-api/tests/ct_mgt_75_upgrade_gate.rs`). **Crash loop:** process 1 resolves R3 to `committing` and crashes before readiness. Processes 2 to N each find `committing` with no start, and each, ready or not, reaches `activation_uncertain` with the loaded digest `to`: never `pending` and never `completed`. **Boundaries:** ready at elapsed 0 and at exactly the gate is `ready`; ready one millisecond later is `expired`; not ready at the gate is `pending` and one millisecond later `expired`; a clock that ran backwards is `expired`. A grid of starts, times, gates and readiness equals a second formulation in the test. **PRESERVE:** process 1 ready within the gate completes. **Falsification:** no start giving `pending`, or no start with readiness giving `ready`, turns the crash-loop test red | unit |
 | CT-DEP-79 | The updater step journal (§3.18.3, INV-DEP-65), against the golden vectors of the independent reference `tools/fixture-ref/updater_step_ref.py`, plus `crates/nv-stx-config/tests/ct_dep_79_updater_step_journal.rs`. **PRESERVE:** each step decodes and re-encodes byte for byte. The happy path gives `reached_installed`. Each crash prefix (after `accepted`, `installing`, `installed`) gives its progress. Replays and other upgrades are ignored. **DENY:** each refusal vector is refused with its class: unknown keys, steps 0 and 6, `dep_code` presence and form, short or all-zero IDs, missing keys, non-canonical CBOR, payload versions 0 and 2. A backward step, the same step repeated under another `request_id`, a step after `failed`, a bad CRC mid-file, a torn frame before the end, a misplaced record type and a changing `to_digest` are each corrupt. A non-root, wrong-type or group-writable file fails the trust check. **Oracle:** the step table between this document's `updater-steps` markers equals `Step`. **Composition:** an `installing`-only journal gives `reached_installed` false, and an `installed` one gives true. These are the values §3.18.2's R4 takes to choose `DEP_INSTALL_INCOMPLETE` or `DEP_LOADED_DIGEST_MISMATCH` (CT-MGT-74 covers that mapping; no crate edge is added for it). **Falsification:** accepting a backward step, counting `installing` as installed, accepting `dep_code` on `installed`, or a wrong step code each turns a test red | unit + golden |
 | CT-DEP-82 | `nv_stx_config::devmode::NodeMode` (§3.21, 0.31), `crates/nv-stx-config/tests/ct_dep_82_node_mode.rs`. **Oracle:** the enum between this document's `node-mode` markers equals `NodeMode` in names, order and `u8` tags, in both directions. The serde text is the snake_case of each name and round-trips. Two independent sources must agree: SEAM-17 §3.18.3's mode text list, and SEAM-23 channel status field 12's tag and text pairs. **DENY:** `from_code` refuses 5, 255, 256, 2^32 and `u64::MAX`, so a narrowed 256 can never read as `Production`. Non-wire texts are refused. **Never entered:** `NEVER_ENTERED` is `(Production, 1)`. Its floor use (the SEAM-13 cross-check, the interim latch) is run as SEAM-13's CT-ID-70 and the agent's `identity_floors` tests | unit |
+| CT-DEP-83 | IP accounting on the shipped core units (§3.5, INV-DEP-67), `crates/nv-stx-config/tests/ct_dep_83_ip_accounting.rs`. **PRESERVE:** every `.service`, `.socket` and `.slice` file under `packaging/core/systemd/` sets `IPAccounting=yes` exactly once, in `[Service]`, `[Socket]` or `[Slice]`. **DENY:** a missing line, a misspelt key, the key under `[Unit]`, the key on a `.path` unit, `=no`, the key set twice and a commented-out line are each refused, and a unit type the rule does not name fails the test. **Oracle:** the file text against the unit-type rule, never a list of the edited files; the test refuses a unit set with fewer than three services, nine slices and two path units (NO DATA). **Falsification:** deleting the line from one shipped slice turns it red | unit |
+| CT-DEP-84 | IP accounting on the card (§3.23, INV-DEP-67), inside card-guard with the definition's `ip_accounting_units` set to `nvstx.slice`. **Preconditions:** the slice is active before the guard's first reading (a dormant core leaves it inactive, and its reading is then `Unavailable`, which makes the run NO DATA, never a refutation). **PRESERVE (positive control):** a transient unit `run-<id>-pc` started with `systemd-run --slice=nvstx.slice -p IPAccounting=yes` reads its own counters, opens one TCP connection, then reads them again within one invocation; its `IPEgressPackets` and the slice's rise. **DENY (paired negative):** `run-<id>-nc`, the same unit with `PrivateNetwork=yes`, attempts the same connection; its delta is `Measured` and exactly 0. **Records:** the guard's `ip_accounting` windows and the run record's (SEAM-01 0.65). A positive control that does not rise refutes the slice-subtree or D26-systemd behaviour (§3.5 rule) and is reported, never worked around. **Observation only:** the helper's counters after one of its runs (a oneshot, so a delta across runs is always `restarted`); they become an assertion only if counter reset at restart is shown first | real-card (BF3) |
 
 Tests whose hardware, peers or storage are missing on the test bed (for example remote RDMA, BF4 or DPU-owned
 storage on fsp01) report `unavailable`/`NO DATA`, never a pass with a substitute, and a run whose harness or
@@ -3299,6 +3316,7 @@ When this seam changes, the following change together in one commit or pull requ
 | One writable-device owner; no inference runtime in the tiny host; controller outage never transfers ownership | NVI §2 NVI-09 L73, NVI-14 L107, NVI-16 L119 |
 | Qualification records never present a missing result as passed | COV §3 L75 |
 | New server-side components need placement and resource qualification; no undisclosed host helper | FUTURE-FEATURES L207; FUTURE-AI-DATA-CENTER-PLAN §3 L45 |
+| Zero unsolicited traffic, measured by systemd IP accounting with a positive control; IPAccounting on every nv-stx unit and slice, counters read per window (INV-DEP-67) | MVP §3 L200; DEV-0-REAL-FOUNDATION EX-D0-02 L160, WP-D0-04 task 11 L310, WP-D0-10 step 7 L539 |
 
 ## Changelog
 

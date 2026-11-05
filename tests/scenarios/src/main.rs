@@ -351,21 +351,31 @@ fn local_session(
 }
 
 /// `--out`: a local, unpublished copy for curation (for example under the gitignored `.nv-stx-dev/`): the record as
-/// `run-record.unpublished.json` and every blob under its own name. Blob names are the runner's fixed file names and
-/// `build-provenance.json`, never paths.
+/// `run-record.unpublished.json` and every blob under its own name. Blob names are `blob_name`s of the runner's fixed
+/// file names and `build-provenance.json`, never paths, and never a bare `.json`.
 fn write_out(dir: &std::path::Path, record_json: &str, blobs: &[Blob]) -> std::io::Result<()> {
     std::fs::create_dir_all(dir)?;
     std::fs::write(dir.join("run-record.unpublished.json"), record_json)?;
     for b in blobs {
-        if b.name.contains('/') || b.name.starts_with('.') {
+        if b.name.contains('/') || b.name.starts_with('.') || b.name.ends_with(".json") {
             return Err(std::io::Error::other(format!(
-                "blob name `{}` is not a plain file name",
+                "blob name `{}` is not a plain file name, or ends in .json (raw JSON is .json.raw)",
                 b.name
             )));
         }
         std::fs::write(dir.join(&b.name), &b.bytes)?;
     }
     Ok(())
+}
+
+/// The published name of a fetched or bound file: raw JSON becomes `<name>.json.raw` (SEAM-01 0.65), so `cargo xtask
+/// evidence validate` never reads a guard result, provenance block or bound build record as a record.
+fn blob_name(n: &str) -> String {
+    if n.ends_with(".json") {
+        format!("{n}.raw")
+    } else {
+        n.to_owned()
+    }
 }
 
 fn arg(args: &[String], name: &str) -> Option<String> {
@@ -492,14 +502,14 @@ fn run_blobs(plan: &RunPlan, x: &nv_stx_testkit::runner::Execution) -> Vec<Blob>
         .files
         .iter()
         .map(|(n, b)| Blob {
-            name: n.clone(),
+            name: blob_name(n),
             bytes: b.clone(),
         })
         .collect();
     if let Some(p) = &plan.provenance {
         match serde_json::to_vec_pretty(p) {
             Ok(b) => blobs.push(Blob {
-                name: "build-provenance.json".into(),
+                name: blob_name("build-provenance.json"),
                 bytes: b,
             }),
             Err(e) => eprintln!("nv-stx-scenarios: provenance: {e}"),
@@ -1432,11 +1442,11 @@ mod tests {
         let _ = std::fs::remove_dir_all(&dir);
         let blobs = [
             Blob {
-                name: "result.json".into(),
+                name: "result.json.raw".into(),
                 bytes: b"{\"end\":1}".to_vec(),
             },
             Blob {
-                name: "build-provenance.json".into(),
+                name: "build-provenance.json.raw".into(),
                 bytes: b"{}".to_vec(),
             },
         ];
@@ -1447,10 +1457,17 @@ mod tests {
             b"{\"rec\":1}"
         );
         assert_eq!(
-            std::fs::read(dir.join("r1/result.json")).unwrap(),
+            std::fs::read(dir.join("r1/result.json.raw")).unwrap(),
             blobs[0].bytes
         );
-        assert!(dir.join("r1/build-provenance.json").is_file());
+        assert!(dir.join("r1/build-provenance.json.raw").is_file());
+        // DENY: a bare .json blob (it would be read as a record by `evidence validate`).
+        let bare = [Blob {
+            name: "result.json".into(),
+            bytes: b"{}".to_vec(),
+        }];
+        assert!(write_out(&dir.join("r3"), "{}", &bare).is_err());
+        assert!(!dir.join("r3/result.json").exists());
         // DENY: a blob name that is a path never writes outside the run directory.
         let bad = [Blob {
             name: "../escape".into(),
@@ -1458,6 +1475,51 @@ mod tests {
         }];
         assert!(write_out(&dir.join("r2"), "{}", &bad).is_err());
         assert!(!dir.join("escape").exists());
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    /// SEAM-01 0.65: the runner never emits a bare `.json` blob; the guard result, bound build records and the
+    /// provenance block are published as `.json.raw`, byte-exact, and other names are unchanged.
+    #[test]
+    fn run_blobs_publish_raw_json_as_json_raw() {
+        let plan = read_plan(
+            runs_dir()
+                .join("cg-qual-r1-positive.json")
+                .to_str()
+                .unwrap(),
+        )
+        .unwrap();
+        assert!(
+            plan.provenance.is_some(),
+            "the fixture plan carries provenance"
+        );
+        let x = nv_stx_testkit::runner::Execution {
+            files: vec![
+                ("result.json".into(), b"{\"end\":1}".to_vec()),
+                ("samples.jsonl".into(), b"{}\n".to_vec()),
+                ("workload.stdout".into(), b"ok\n".to_vec()),
+                ("build-record-agent.v1.json".into(), b"{}".to_vec()),
+            ],
+            ..Default::default()
+        };
+        let blobs = run_blobs(&plan, &x);
+        let names: Vec<&str> = blobs.iter().map(|b| b.name.as_str()).collect();
+        assert!(!names.iter().any(|n| n.ends_with(".json")), "{names:?}");
+        assert_eq!(
+            names,
+            [
+                "result.json.raw",
+                "samples.jsonl",
+                "workload.stdout",
+                "build-record-agent.v1.json.raw",
+                "build-provenance.json.raw"
+            ]
+        );
+        assert_eq!(blobs[0].bytes, b"{\"end\":1}", "byte-exact");
+        // And every one of them passes write_out.
+        let dir = std::env::temp_dir().join(format!("nvstx-scenarios-raw-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        assert!(write_out(&dir, "{}", &blobs).is_ok());
         let _ = std::fs::remove_dir_all(&dir);
     }
 

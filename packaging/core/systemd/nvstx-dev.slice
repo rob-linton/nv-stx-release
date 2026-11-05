@@ -2,3 +2,7 @@
 # debugger, dump writers); nothing runs here outside development.
 [Unit]
 Description=nv-stx development tools
+
+[Slice]
+# IP packet and byte counters for the slice (§3.5, §3.23)
+IPAccounting=yes

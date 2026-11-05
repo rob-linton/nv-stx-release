@@ -4,3 +4,8 @@
 [Unit]
 Description=nv-stx processes
 Documentation=file:/usr/lib/nv-stx/core/share/supervision-profile.json
+
+[Slice]
+# IP packet and byte counters for the slice (§3.5, §3.23); whether a slice counts its whole subtree is CT-DEP-83's
+# card measurement
+IPAccounting=yes

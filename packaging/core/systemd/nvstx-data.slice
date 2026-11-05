@@ -1,3 +1,7 @@
 # nv-stx core-only package (SEAM-19 §3.5, 0.21): child of nvstx.slice. No Delegate=: workers are their own units (D-9).
 [Unit]
 Description=nv-stx data services (nv-stx-lb, nv-stx-storage)
+
+[Slice]
+# IP packet and byte counters for the slice (§3.5, §3.23)
+IPAccounting=yes

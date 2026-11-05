@@ -6,7 +6,7 @@
 //! §3.20 classification rules, WP-M0-03 task 1).
 
 use crate::util::{Findings, read, rel, walk};
-use anyhow::Result;
+use anyhow::{Context, Result};
 use serde::{Deserialize, Serialize};
 use std::path::Path;
 
@@ -272,8 +272,136 @@ pub fn large_outside_lfs(root: &Path, files: &[std::path::PathBuf]) -> Vec<Strin
     e
 }
 
-/// Entry point: validates every `.json` (and `benchmark.toml`) under `path`, and the INV-WS-39 size rule.
-pub fn run(root: &Path, path: &str) -> Result<bool> {
+/// The SEAM-01 record namespaces: a file whose `schema` starts with one is always read as a record, even when a run
+/// record lists it as a raw file, so being listed never lets a malformed or future-major record skip CT-WS-40.
+pub const RECORD_NAMESPACES: [&str; 2] = ["nv-stx.evidence.", "nv-stx.workspace."];
+
+/// One raw file a run record lists: the digest and size the record pins.
+#[derive(Debug, Clone)]
+struct Listed {
+    sha256: String,
+    bytes: u64,
+}
+
+/// Checks that `path` (repository-relative) lies inside `record_dir` with plain components, and that no component
+/// from the repository root down to the file is a symlink and the file is a regular file.
+fn contained(root: &Path, record_dir: &str, path: &str) -> Result<(), String> {
+    if path.starts_with('/') {
+        return Err("an absolute path".to_owned());
+    }
+    let Some(rest) = path.strip_prefix(&format!("{record_dir}/")) else {
+        return Err(format!("not inside its run directory {record_dir}/"));
+    };
+    if let Some(c) = rest
+        .split('/')
+        .find(|c| c.is_empty() || *c == "." || *c == ".." || c.starts_with('.'))
+    {
+        return Err(format!("component `{c}` is not a plain name"));
+    }
+    let mut cur = root.to_path_buf();
+    let parts: Vec<&str> = path.split('/').collect();
+    for (i, c) in parts.iter().enumerate() {
+        cur.push(c);
+        let md = std::fs::symlink_metadata(&cur).map_err(|e| format!("missing: {e}"))?;
+        if md.file_type().is_symlink() {
+            return Err(format!("`{}` is a symlink", parts[..=i].join("/")));
+        }
+        if i + 1 == parts.len() && !md.file_type().is_file() {
+            return Err("not a regular file".to_owned());
+        }
+    }
+    Ok(())
+}
+
+/// The raw files the run records under `<root>/evidence` list, keyed by repository path. Only a valid, unexempted run
+/// record at `evidence/runs/<run_id>/<file>.json` lists files, and only inside `evidence/runs/<run_id>/`; every entry
+/// of such a record must be contained and present, and its bytes must match unless it is under `lfs/` (an unsmudged
+/// Git LFS pointer differs; the raw grant in `run` still checks the digest of any file it grants).
+fn listed_raw_files(
+    root: &Path,
+    exemptions: &[Exemption],
+    f: &mut Findings,
+) -> Result<std::collections::BTreeMap<String, Listed>> {
+    let mut listed = std::collections::BTreeMap::new();
+    for p in walk(&root.join("evidence"))
+        .iter()
+        .filter(|p| p.extension().is_some_and(|e| e == "json"))
+    {
+        let at = rel(root, p);
+        let parts: Vec<&str> = at.split('/').collect();
+        let [ev, runs, dir, _file] = parts.as_slice() else {
+            continue;
+        };
+        if *ev != "evidence" || *runs != "runs" {
+            continue;
+        }
+        let Ok(v) = serde_json::from_slice::<serde_json::Value>(&std::fs::read(p)?) else {
+            continue;
+        };
+        if v.get("schema").and_then(|s| s.as_str()) != Some(RUN_RECORD)
+            || exemptions.iter().any(|e| e.path == at)
+        {
+            continue;
+        }
+        let Ok(r) = nv_stx_testkit::evidence::parse(&v) else {
+            continue;
+        };
+        if !nv_stx_testkit::evidence::validate(&r).errors.is_empty() || r.run_id != *dir {
+            continue;
+        }
+        let record_dir = format!("evidence/runs/{dir}");
+        for b in &r.raw_results {
+            // SEAM-01 INV-WS-39: a raw result stays in the repository, inside its run's directory, pinned by its digest.
+            if let Err(why) = contained(root, &record_dir, &b.path) {
+                f.err(format!("{at}: raw_result {}: {why}", b.path));
+                continue;
+            }
+            if !b.path.split('/').any(|c| c == "lfs") {
+                let data = std::fs::read(root.join(&b.path))?;
+                if data.len() as u64 != b.bytes
+                    || nv_stx_testkit::runner::sha256_hex(&data) != b.sha256
+                {
+                    f.err(format!(
+                        "{at}: raw_result {}: bytes or sha256 differ from the file",
+                        b.path
+                    ));
+                }
+            }
+            listed.insert(
+                b.path.clone(),
+                Listed {
+                    sha256: b.sha256.clone(),
+                    bytes: b.bytes,
+                },
+            );
+        }
+    }
+    Ok(listed)
+}
+
+/// A `.json` file is a listed raw file, never read as a record, when its `schema` is absent or a string outside
+/// `RECORD_NAMESPACES` (or it is not JSON at all) and a run record lists its exact path with its exact bytes.
+fn is_listed_raw(
+    at: &str,
+    data: &[u8],
+    v: Option<&serde_json::Value>,
+    listed: &std::collections::BTreeMap<String, Listed>,
+) -> bool {
+    let schema_allows = match v.and_then(|v| v.get("schema")) {
+        None => true,
+        Some(serde_json::Value::String(s)) => !RECORD_NAMESPACES.iter().any(|n| s.starts_with(n)),
+        Some(_) => false,
+    };
+    schema_allows
+        && listed.get(at).is_some_and(|l| {
+            data.len() as u64 == l.bytes && nv_stx_testkit::runner::sha256_hex(data) == l.sha256
+        })
+}
+
+/// Validates every `.json` (and `benchmark.toml`) under `path`, and the INV-WS-39 size rule. A `.json` that a run
+/// record lists as a raw file (`is_listed_raw`) is counted apart and not read as a record. Returns the findings, the
+/// number of records read and the number of listed raw files.
+pub fn collect(root: &Path, path: &str) -> Result<(Findings, usize, usize)> {
     let exemptions = load_exemptions(root)?;
     let base = root.join(path);
     let files = if base.is_file() {
@@ -282,14 +410,22 @@ pub fn run(root: &Path, path: &str) -> Result<bool> {
         walk(&base)
     };
     let mut f = Findings::default();
+    let listed = listed_raw_files(root, &exemptions, &mut f)?;
     let mut n = 0;
+    let mut raw = 0;
     for p in files
         .iter()
         .filter(|p| p.extension().is_some_and(|e| e == "json"))
     {
-        n += 1;
         let at = rel(root, p);
-        match serde_json::from_str::<serde_json::Value>(&read(p)?) {
+        let data = std::fs::read(p).with_context(|| format!("reading {}", p.display()))?;
+        let v = serde_json::from_slice::<serde_json::Value>(&data);
+        if is_listed_raw(&at, &data, v.as_ref().ok(), &listed) {
+            raw += 1;
+            continue;
+        }
+        n += 1;
+        match v {
             Ok(v) => validate_or_exempt(&at, &v, &exemptions, &mut f),
             Err(e) => f.err(format!("{at}: not JSON: {e}")),
         }
@@ -312,9 +448,15 @@ pub fn run(root: &Path, path: &str) -> Result<bool> {
         n += 1;
         crate::benchmark::validate_file(root, &rel(root, p), &read(p)?, &mut f);
     }
+    Ok((f, n, raw))
+}
+
+/// Entry point of `cargo xtask evidence validate <path>`: `collect`, then the summary and the report.
+pub fn run(root: &Path, path: &str) -> Result<bool> {
+    let (f, n, raw) = collect(root, path)?;
     #[allow(clippy::print_stdout)]
     {
-        println!("evidence validate: {n} record(s) under {path}");
+        println!("evidence validate: {n} record(s), {raw} listed raw file(s) under {path}");
     }
     Ok(f.report("evidence validate"))
 }
@@ -502,5 +644,369 @@ mod tests {
         with.push("evidence/verification/2026/x.json".into());
         assert!(has_manifest(&with));
         assert!(!manifest_required(&["README.md".to_owned()]));
+    }
+
+    // CT-WS-40, listed raw files (SEAM-01 0.65): a `.json` a valid run record lists with its exact bytes is a raw
+    // file, never a record; everything else is still dispatched on its `schema` ID. Every case runs `collect`, the body
+    // of `cargo xtask evidence validate`, on a temporary repository.
+
+    const GUARD_RESULT: &[u8] =
+        br#"{"schema":"nv-stx.m0.card-guard.result.v1","end":{"kind":"Completed"}}"#;
+    const PROVENANCE: &[u8] = br#"{"source_revision":"0948fbc21"}"#;
+
+    /// A temporary repository whose `evidence/runs/a/run-record.json` (run `a`) lists `result.json` and
+    /// `build-provenance.json`.
+    struct Repo {
+        root: std::path::PathBuf,
+    }
+
+    impl Repo {
+        fn new(tag: &str) -> Repo {
+            let root =
+                std::env::temp_dir().join(format!("nvstx-ws40-{tag}-{}", std::process::id()));
+            let _ = std::fs::remove_dir_all(&root);
+            let r = Repo { root };
+            r.write("evidence/runs/a/result.json", GUARD_RESULT);
+            r.write("evidence/runs/a/build-provenance.json", PROVENANCE);
+            r.record("evidence/runs/a/run-record.json", "a", &[]);
+            let (f, n, raw) = collect(&r.root, "evidence").unwrap();
+            assert!(
+                f.ok(),
+                "PRESERVE: the base repository passes: {:?}",
+                f.errors
+            );
+            assert_eq!((n, raw), (1, 2), "one record, two listed raw files");
+            r
+        }
+
+        fn write(&self, at: &str, bytes: &[u8]) {
+            let p = self.root.join(at);
+            std::fs::create_dir_all(p.parent().unwrap()).unwrap();
+            std::fs::write(p, bytes).unwrap();
+        }
+
+        /// Writes a valid run record at `at` listing the base files plus `extra` (path, bytes for its digest).
+        fn record(&self, at: &str, run_id: &str, extra: &[(&str, &[u8])]) {
+            let v = self.record_value(run_id, extra);
+            self.write(at, serde_json::to_string_pretty(&v).unwrap().as_bytes());
+        }
+
+        fn record_value(&self, run_id: &str, extra: &[(&str, &[u8])]) -> serde_json::Value {
+            let mut v = fixture("run-record.valid.json");
+            v["run_id"] = serde_json::json!(run_id);
+            let entry = |path: &str, b: &[u8]| {
+                serde_json::json!({
+                    "path": path,
+                    "sha256": nv_stx_testkit::runner::sha256_hex(b),
+                    "bytes": b.len(),
+                })
+            };
+            let mut list = vec![
+                entry("evidence/runs/a/result.json", GUARD_RESULT),
+                entry("evidence/runs/a/build-provenance.json", PROVENANCE),
+            ];
+            list.extend(extra.iter().map(|(p, b)| entry(p, b)));
+            v["raw_results"] = serde_json::Value::Array(list);
+            v
+        }
+
+        fn findings(&self, path: &str) -> Findings {
+            collect(&self.root, path).unwrap().0
+        }
+    }
+
+    impl Drop for Repo {
+        fn drop(&mut self) {
+            let _ = std::fs::remove_dir_all(&self.root);
+        }
+    }
+
+    #[test]
+    fn ct_ws_40_listed_raw_files_pass_and_are_not_read_as_records() {
+        let r = Repo::new("preserve");
+        assert!(
+            run(&r.root, "evidence").unwrap(),
+            "PRESERVE: the gate passes"
+        );
+        let (f, n, raw) = collect(&r.root, "evidence/runs/a/result.json").unwrap();
+        assert!(
+            f.ok() && n == 0 && raw == 1,
+            "PRESERVE: single-file mode: {:?}",
+            f.errors
+        );
+    }
+
+    #[test]
+    fn ct_ws_40_an_unlisted_json_is_still_rejected() {
+        let r = Repo::new("unlisted");
+        r.write("evidence/runs/a/extra.json", PROVENANCE);
+        let f = r.findings("evidence");
+        assert!(
+            f.has("evidence/runs/a/extra.json: no `schema` ID"),
+            "{:?}",
+            f.errors
+        );
+        assert!(!run(&r.root, "evidence").unwrap());
+    }
+
+    #[test]
+    fn ct_ws_40_a_listed_file_whose_bytes_differ_is_rejected() {
+        let r = Repo::new("digest");
+        // Same length, one byte changed, still JSON with the same schema.
+        let bad = String::from_utf8_lossy(GUARD_RESULT).replace("Completed", "Completex");
+        assert_eq!(bad.len(), GUARD_RESULT.len());
+        r.write("evidence/runs/a/result.json", bad.as_bytes());
+        let f = r.findings("evidence");
+        assert!(
+            f.has("evidence/runs/a/result.json: unknown schema"),
+            "not granted: {:?}",
+            f.errors
+        );
+        assert!(
+            f.has("raw_result evidence/runs/a/result.json: bytes or sha256 differ"),
+            "the listing check names it: {:?}",
+            f.errors
+        );
+    }
+
+    #[test]
+    fn ct_ws_40_an_invalid_or_unknown_listing_record_grants_nothing() {
+        let r = Repo::new("badrecord");
+        let mut v = r.record_value("a", &[]);
+        v["dev_limitations"] = serde_json::json!(["not-a-registered-limitation"]);
+        r.write("evidence/runs/a/run-record.json", v.to_string().as_bytes());
+        let f = r.findings("evidence");
+        assert!(
+            f.has("evidence/runs/a/result.json: unknown schema"),
+            "{:?}",
+            f.errors
+        );
+        assert!(f.has("evidence/runs/a/build-provenance.json: no `schema` ID"));
+
+        let mut v = r.record_value("a", &[]);
+        v["schema"] = serde_json::json!("nv-stx.evidence.run.v9");
+        r.write("evidence/runs/a/run-record.json", v.to_string().as_bytes());
+        let f = r.findings("evidence");
+        assert!(f.has("evidence/runs/a/run-record.json: unknown schema"));
+        assert!(
+            f.has("evidence/runs/a/result.json: unknown schema"),
+            "{:?}",
+            f.errors
+        );
+    }
+
+    #[test]
+    fn ct_ws_40_an_exempt_record_grants_nothing() {
+        // The base record is valid, so only its named exemption can stop it listing: an exempt record is not
+        // validated by `evidence validate`, and so it is never trusted as a listing record (§3.21 condition (2)).
+        let r = Repo::new("exempt");
+        r.write(
+            "schemas/workspace/evidence-exemptions.toml",
+            br#"[[exempt]]
+path   = "evidence/runs/a/run-record.json"
+schema = "nv-stx.evidence.run.v1"
+reason = "test: an exempt listing record"
+until  = "never"
+"#,
+        );
+        let (f, n, raw) = collect(&r.root, "evidence").unwrap();
+        assert!(
+            f.warnings
+                .iter()
+                .any(|w| w.starts_with("evidence/runs/a/run-record.json: named exemption")),
+            "the record itself is exempt: {:?}",
+            f.warnings
+        );
+        assert_eq!((n, raw), (3, 0), "nothing is granted: {:?}", f.errors);
+        assert!(
+            f.has("evidence/runs/a/result.json: unknown schema"),
+            "{:?}",
+            f.errors
+        );
+        assert!(f.has("evidence/runs/a/build-provenance.json: no `schema` ID"));
+        let f = r.findings("evidence/runs/a/result.json");
+        assert!(
+            f.has("evidence/runs/a/result.json: unknown schema"),
+            "single-file mode: {:?}",
+            f.errors
+        );
+    }
+
+    #[test]
+    fn ct_ws_40_an_entry_outside_its_run_directory_grants_nothing() {
+        // A sibling run directory with no record of its own.
+        let r = Repo::new("sibling");
+        r.write("evidence/runs/b/x.json", PROVENANCE);
+        r.record(
+            "evidence/runs/a/run-record.json",
+            "a",
+            &[("evidence/runs/b/x.json", PROVENANCE)],
+        );
+        let f = r.findings("evidence");
+        assert!(
+            f.has("evidence/runs/b/x.json: no `schema` ID"),
+            "{:?}",
+            f.errors
+        );
+        assert!(f.has("raw_result evidence/runs/b/x.json: not inside its run directory"));
+
+        // `..` and absolute paths: the run record itself is invalid, so it lists nothing.
+        let abs = format!("{}/evidence/runs/b/x.json", r.root.display());
+        for p in ["evidence/runs/a/../b/x.json", abs.as_str()] {
+            r.record("evidence/runs/a/run-record.json", "a", &[(p, PROVENANCE)]);
+            let f = r.findings("evidence");
+            assert!(
+                f.has("not a repository-relative path"),
+                "{p}: {:?}",
+                f.errors
+            );
+            assert!(f.has("evidence/runs/b/x.json: no `schema` ID"), "{p}");
+            assert!(f.has("evidence/runs/a/result.json: unknown schema"), "{p}");
+        }
+    }
+
+    #[test]
+    fn ct_ws_40_only_a_record_in_its_own_run_directory_lists_files() {
+        let r = Repo::new("hoist");
+        r.write("evidence/runs/b/x.json", PROVENANCE);
+        r.write("evidence/verification/2026/m.json", PROVENANCE);
+        // Valid records one level up, and in a verification directory: still read as records, list nothing.
+        r.record(
+            "evidence/runs/hoist.json",
+            "hoist",
+            &[("evidence/runs/b/x.json", PROVENANCE)],
+        );
+        r.record(
+            "evidence/verification/2026/r.json",
+            "r",
+            &[("evidence/verification/2026/m.json", PROVENANCE)],
+        );
+        let f = r.findings("evidence");
+        assert!(
+            f.has("evidence/runs/b/x.json: no `schema` ID"),
+            "{:?}",
+            f.errors
+        );
+        assert!(f.has("evidence/verification/2026/m.json: no `schema` ID"));
+
+        // A record whose run_id is not its directory's name.
+        let r = Repo::new("runid");
+        r.record("evidence/runs/a/run-record.json", "b", &[]);
+        let f = r.findings("evidence");
+        assert!(
+            f.has("evidence/runs/a/result.json: unknown schema"),
+            "{:?}",
+            f.errors
+        );
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn ct_ws_40_a_symlink_never_becomes_a_listed_raw_file() {
+        use std::os::unix::fs::symlink;
+        // A listed symlinked file, checked in single-file mode.
+        let r = Repo::new("symfile");
+        r.write("outside/real.json", PROVENANCE);
+        symlink(
+            r.root.join("outside/real.json"),
+            r.root.join("evidence/runs/a/link.json"),
+        )
+        .unwrap();
+        r.record(
+            "evidence/runs/a/run-record.json",
+            "a",
+            &[("evidence/runs/a/link.json", PROVENANCE)],
+        );
+        let f = r.findings("evidence/runs/a/link.json");
+        assert!(
+            f.has("evidence/runs/a/link.json: no `schema` ID"),
+            "{:?}",
+            f.errors
+        );
+        assert!(f.has("`evidence/runs/a/link.json` is a symlink"));
+
+        // A listed file behind a symlinked directory: single-file mode, and walk mode (which never enters the link,
+        // so only the listing check can see it).
+        let r = Repo::new("symdir");
+        r.write("outside/x.json", PROVENANCE);
+        symlink(r.root.join("outside"), r.root.join("evidence/runs/a/sub")).unwrap();
+        r.record(
+            "evidence/runs/a/run-record.json",
+            "a",
+            &[("evidence/runs/a/sub/x.json", PROVENANCE)],
+        );
+        let f = r.findings("evidence/runs/a/sub/x.json");
+        assert!(
+            f.has("evidence/runs/a/sub/x.json: no `schema` ID"),
+            "{:?}",
+            f.errors
+        );
+        let f = r.findings("evidence");
+        assert!(
+            f.has("`evidence/runs/a/sub` is a symlink"),
+            "walk mode: {:?}",
+            f.errors
+        );
+    }
+
+    #[test]
+    fn ct_ws_40_a_listed_entry_that_is_missing_is_rejected() {
+        let r = Repo::new("missing");
+        r.record(
+            "evidence/runs/a/run-record.json",
+            "a",
+            &[("evidence/runs/a/gone.json", PROVENANCE)],
+        );
+        let f = r.findings("evidence");
+        assert!(
+            f.has("raw_result evidence/runs/a/gone.json: missing"),
+            "{:?}",
+            f.errors
+        );
+    }
+
+    #[test]
+    fn ct_ws_40_a_listed_seam_01_record_is_still_validated() {
+        let r = Repo::new("namespaces");
+        let cases: [(&str, &[u8], &str); 5] = [
+            (
+                "rr.json",
+                br#"{"schema":"nv-stx.evidence.run.v1","x":1}"#,
+                "rr.json: ",
+            ),
+            (
+                "vm.json",
+                br#"{"schema":"nv-stx.evidence.verification-manifest.v1"}"#,
+                "vm.json: not a valid",
+            ),
+            (
+                "br.json",
+                br#"{"schema":"nv-stx.workspace.build-record.v1"}"#,
+                "br.json: not a valid",
+            ),
+            (
+                "br9.json",
+                br#"{"schema":"nv-stx.workspace.build-record.v9"}"#,
+                "br9.json: unknown schema",
+            ),
+            ("ns.json", br#"{"schema":["x"]}"#, "ns.json: no `schema` ID"),
+        ];
+        let extra: Vec<(String, &[u8])> = cases
+            .iter()
+            .map(|(n, b, _)| (format!("evidence/runs/a/{n}"), *b))
+            .collect();
+        for (p, b) in &extra {
+            r.write(p, b);
+        }
+        let refs: Vec<(&str, &[u8])> = extra.iter().map(|(p, b)| (p.as_str(), *b)).collect();
+        r.record("evidence/runs/a/run-record.json", "a", &refs);
+        let f = r.findings("evidence");
+        for (_, _, want) in cases {
+            assert!(
+                f.has(&format!("evidence/runs/a/{want}")),
+                "{want}: {:?}",
+                f.errors
+            );
+        }
     }
 }
