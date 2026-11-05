@@ -31,6 +31,7 @@ pub const STEPS: &[&str] = &[
     "test",
     "test (feature packages, all features)",
     "zero-provider build",
+    "compile oracle (product targets)",
     "check-layers",
     "check-seams",
     "check-unsafe",
@@ -313,6 +314,12 @@ pub fn run(root: &Path, o: &Opts) -> Result<bool> {
         }
         Ok(zero)
     })?;
+    // SEAM-01 INV-WS-66 (0.75): no product target compiles a `[mint.dev-only]` constructor. `cargo check --workspace
+    // --lib --bins` with default features, then with every non-sealed member feature, never `--all-features`; each run
+    // also reads from cargo's artifact records that no owner was built with its sealed feature
+    r.step("compile oracle (product targets)", || {
+        crate::oracle::run_product(root, j, None)
+    })?;
     r.step("check-layers", || crate::layers::run(root))?;
     r.step("check-seams", || crate::seams::run(root, false))?;
     r.step("check-unsafe", || crate::unsafe_check::run(root))?;
@@ -576,6 +583,7 @@ mod tests {
         "test",
         "test (feature packages, all features)",
         "zero-provider build",
+        "compile oracle (product targets)",
         "plugins (build)",
         "fuzz (build)",
     ];
@@ -585,8 +593,9 @@ mod tests {
     }
 
     /// CT-WS-67 PRESERVE: no selection is every step, and `STEPS` is the 23 steps in the order a real train run printed
-    /// them, plus the advisory-database fetch main added later (CT-WS-46), which runs just before `check-deps`. The
-    /// fixture is a recorded run and stays as recorded.
+    /// them, plus the advisory-database fetch main added later (CT-WS-46), which runs just before `check-deps`, and
+    /// (SEAM-01 0.75, CT-WS-76) the compile oracle right after "zero-provider build". The fixture is a recorded run and
+    /// stays as recorded.
     #[test]
     fn ct_ws_67_no_selection_runs_every_step_in_order() {
         assert_eq!(selection(&[], false).expect("no selection"), None);
@@ -597,8 +606,13 @@ mod tests {
             .position(|n| *n == "check-deps")
             .expect("check-deps in the recorded run");
         want.insert(at, "cargo deny fetch (advisory database)");
+        let zp = want
+            .iter()
+            .position(|n| *n == "zero-provider build")
+            .expect("zero-provider build in the recorded run");
+        want.insert(zp + 1, "compile oracle (product targets)");
         assert_eq!(STEPS, want.as_slice());
-        assert_eq!(STEPS.len(), 24);
+        assert_eq!(STEPS.len(), 25);
         let r = Runner {
             select: &None,
             results: Vec::new(),

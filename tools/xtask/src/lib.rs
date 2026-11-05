@@ -22,6 +22,7 @@ pub mod evidence;
 mod gate_patterns;
 pub mod identifiers;
 pub mod layers;
+pub mod oracle;
 pub mod package_core;
 pub mod schemas;
 pub mod seam_migrate;
@@ -69,6 +70,9 @@ const USAGE: &str = "usage: cargo xtask <command>
   dist-compare A.json B.json        same declared payload from two builders (CT-WS-29)
   package-core --agent DIR --helper DIR --ctl DIR --out DIR --source-date-epoch N [--version V]
                                     core-only .deb from three dist outputs, installed-bytes budget (SEAM-19 §3.16)
+  compile-oracle [--canary-only] [--target-dir DIR] [-j N]
+                                    the ci compile-oracle steps alone: no product target compiles a
+                                    [mint.dev-only] constructor, and each owner gates it (§3.5, INV-WS-66)
   ci [--base REF] [-j N] [--only STEP]... | [--preflight]
                                     every gate; --only runs the named steps (repeatable, one exact name each),
                                     --preflight the static pre-flight set (no compile step) (CT-WS-67)";
@@ -222,6 +226,7 @@ pub fn run(args: &[String]) -> Result<bool> {
             }
             _ => bail!("dist-compare needs two build records"),
         },
+        Some("compile-oracle") => oracle::run_command(&root, args.get(1..).unwrap_or_default()),
         Some("ci") => {
             // CT-WS-67: a step selection; an unknown name or both flags exit 2 with the valid names
             let only = ci::only_args(args)?;
