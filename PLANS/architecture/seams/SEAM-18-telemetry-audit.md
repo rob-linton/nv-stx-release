@@ -454,7 +454,7 @@ are in §3.7 "Integrity alarms".
 
 | Kind | Rule | Text |
 |---|---|---|
-| 0x00010003 | Producer and cause | nv-stx-storage's CP-019 host, where a per-record integrity fault on a stored S3Credential `0x08` is decided (SEAM-14 §3.8 0.28): the record is never used and the caller gets the unknown key's answer |
+| 0x00010003 | Producer and cause | nv-stx-storage's CP-019 host, where a per-record integrity fault on a stored S3Credential `0x08` is decided (SEAM-14 §3.8 0.28): the record is never used and the caller gets the unknown key's answer. So the per-request `s3.access.denied` that nv-stx-lb writes to the endpoint namespace's stream, from the only answer it sees, is the unknown key's (`s3-access-denied-unknown-key`) in every field except the per-event ones (`event_id`, `occurred_unix_ns`, `clock`, `request_id`, `trace_id`). It is not byte-identical, because `event_id` is CSPRNG (§3.5 field 2) |
 | 0x00010003 | `credential_id`, `credential_generation` | `optional` SEAM-02 `CredentialId` (the internal ID, never the access key ID, the secret or sealed bytes) and `optional` u64. Present exactly when the record decoded (`aead`, `foreign_owner`); absent for `malformed`, because a record that does not decode names no credential |
 | 0x00010003 | `tenant_id`, `namespace_id` | IDs, never names: the scope the record was read under (the key header, the endpoint's namespace). Never the owner the record claims, which for `foreign_owner` is another namespace |
 | 0x00010003 | `reason` | 0 unspecified (refused), 1 `aead`, 2 `malformed`, 3 `foreign_owner` |
