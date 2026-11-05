@@ -308,6 +308,9 @@ name as a hierarchy separator (`nv-stx-core.slice` would be a child of `nv-stx.s
    └─ nvstx-dev.slice                  development-only on-demand debugger, dump writers (absent outside development)
 ```
 
+Every slice above carries `IPAccounting=yes` in a `[Slice]` section, as every nv-stx service and socket unit does
+(supervision rule "IP accounting" below; INV-DEP-67) [PROPOSED].
+
 **Core unit** (core-only package; installed disabled, so the package is dormant until enabled):
 
 ```ini
@@ -361,6 +364,7 @@ SystemCallFilter=@system-service
 LimitNOFILE=4096
 TasksMax=64
 CPUWeight=20
+IPAccounting=yes                        # IPv4/IPv6 counters read at each window's start and end (§3.23, INV-DEP-67)
 MemoryHigh=112M
 MemoryMax=256M                          # active-profile cap; idle targets in §3.23
 
@@ -403,6 +407,7 @@ PrivateTmp=yes
 SystemCallArchitectures=native
 LimitNOFILE=262144
 LimitCORE=0                                             # production: no core dumps of key-holding roles (§3.5 rules)
+IPAccounting=yes                                        # every nv-stx .service, .socket and .slice (INV-DEP-67); every sketch below inherits this line
 # 50-nv-stx-preset.conf drop-in supplies AllowedCPUs, MemoryHigh, MemoryMax, LimitMEMLOCK, TasksMax, IOWeight
 ```
 
@@ -449,6 +454,7 @@ ExecReload=<graceful reload of the pinned HAProxy release, qualified in M0>   # 
 ListenStream=/run/nv-stx/providers/%i/nvpv.sock
 FileDescriptorName=nvpv
 SocketMode=0660
+IPAccounting=yes                                        # a socket unit's traffic is its own, never its service's (§3.23)
 # SocketUser=nvstx-<instance> and SocketGroup=<host group> come from a helper-rendered drop-in
 # nv-stx-provider@<instance>.socket.d/50-nv-stx.conf, because the instance name (cp-023, nvi-06-dts) is not the account
 # name (nvstx-cp023, nvstx-nvi06dts; §3.2 account rule); the host group is nvstx-agent for CP-023, NVIDIA adapters and
@@ -465,6 +471,7 @@ FileDescriptorName=mgmt
 Service=nv-stx-provider@%i.service
 SocketMode=0660
 SocketGroup=nvstx-agent
+IPAccounting=yes
 # Present only when the provider's host is nv-stx-lb or nv-stx-storage and its admitted manifest declares
 # nv-stx.mgmt-handler.v1 (today cp-005, cp-020); the helper renders it and the agent starts it with the provider's units.
 # SocketUser=nvstx-<instance> comes from the drop-in nv-stx-provider-mgmt@<instance>.socket.d/50-nv-stx.conf; the drop-in
@@ -507,6 +514,7 @@ BindPaths=/run/nv-stx/workers/%i.sock         # its own broker socket only (§3.
 LimitMEMLOCK=0                                # R-15
 LimitCORE=0
 MemorySwapMax=0                               # R-14
+IPAccounting=yes                              # loopback only under PrivateNetwork=yes; counted all the same (INV-DEP-67)
 # 50-nv-stx-preset.conf drop-in for the template (nvstx-worker@.service.d/, rendered by the agent from the §3.8
 # per_worker limits and SEAM-21's envelope): MemoryMax, CPUQuota, CPUWeight, TasksMax, LimitNOFILE
 ```
@@ -549,6 +557,7 @@ Supervision rules:
 | Process exit, `SIGKILL` after `TimeoutStopSec` or supervisor restart is never treated as DMA completion | [ARCH] (PDE §5 L119; MKT §5 L188) |
 | Processes that cache intermediate keys or unwrapped DEKs (`nv-stx-kms`, `nv-stx-storage`, `nv-stx-lb` with ingress key purposes) keep them in locked, non-dumpable memory (`mlock` plus `MADV_DONTDUMP`, zeroized on eviction) inside their unit's `LimitMEMLOCK`; production units set `LimitCORE=0`; development mode may raise core-dump limits only for the disposable workload inside `nvstx-dev.slice` budgets | [ARCH] locked, non-dumpable key caches (MVP §10 L643); dumps only in development (PDE §3 L66; DIST §2.1 L63); unit settings [PROPOSED] |
 | Every role's readiness/health is answerable before a qualification run starts (through the agent's `/v1/readiness` projection of §3.11); a run that never reached the service is reported as a transport/harness failure, `NO DATA`, never as a product result | [ARCH] (MVP §18 L1282-L1284, L1291); projection [PROPOSED] |
+| **IP accounting.** Every nv-stx `.service`, `.socket` and `.slice` unit (core, role, provider, worker and third-party units alike) sets `IPAccounting=yes`, in its own type section. `.path` and `.timer` units have no cgroup and never carry it. A socket unit's traffic is accounted to the socket unit, never to the service it activates (systemd.resource-control, systemd 259), so a socket-activated provider is read from both. The counters see IPv4 and IPv6 sockets only, never RDMA or other kernel-bypass traffic, so they never stand for the data path's traffic; their per-packet cost on data-plane units is unmeasured and owed to the §3.23 workload-impact work | [PROPOSED] (INV-DEP-67, CT-DEP-83, CT-DEP-84; WP-D0-04 task 11); the socket-unit rule is systemd's documented behaviour (systemd.resource-control, systemd 259, read 4 November 2026), and the slice-subtree and D26-systemd behaviour are qualified on the card (CT-DEP-84): on fsp01 on 4 November 2026 22:06:14-22:14:43Z (5 November AEDT; `dev0-ct-dep-84-02-measure`, single BF3, development evidence) the slice's deltas equalled its one transient unit's and the `PrivateNetwork=yes` unit read 0, and a unit that is not loaded read `[no data]`, never a number |
 
 Exit codes for every nv-stx service [PROPOSED]: `0` clean stop; `64` usage; `69` platform unsupported
 (actionable failure, ADMIN §1.2 L50); `70` internal error; `75` temporary failure (restart allowed);
@@ -576,6 +585,7 @@ ExecStart=/usr/lib/nv-stx/core/bin/nv-stx-helper drain-queue --queue /run/nv-stx
 CapabilityBoundingSet=CAP_CHOWN CAP_DAC_OVERRIDE CAP_FOWNER CAP_SYS_ADMIN CAP_KILL
 NoNewPrivileges=yes
 PrivateNetwork=yes                       # the helper never uses the network
+IPAccounting=yes                         # counted like every nv-stx unit; each run is a new invocation, so its counters are an observation, never a window (INV-DEP-67)
 TimeoutStartSec=300s
 ```
 
@@ -2052,6 +2062,18 @@ or substitute TiKV quorum; never merged into customer metadata; an undurable ins
                                compaction, and audit events not tied to a state mutation (payload SEAM-18 §3.5)
 ```
 
+**Interim (0.41; t3c's compaction closes it)** [PROPOSED] (nv-stx rulings Q6 (a), Q10-Q16, 5 November 2026). Until
+compaction and the `audit-` scan exist, an audit event not tied to a state mutation (SEAM-18 §3.7, J1) is its own
+one-frame batch (both batch flags and bit1) in the current `log-` segment, with the next seq; its `AuditRef` is
+`Journal { node, seq }` of that frame. It is charged to the audit share only, never to the reserve, and is admitted at
+`normal`, `warn` and `mutation-floor` and refused at `recovery-floor` with `TEL_AUDIT_RESERVE_FULL` (the SEAM-18 §3.9
+treatment of an A2 read-begin record; the `tel.audit.reserve_tier_changed` event, "written from the recovery floor",
+gets its own path, never this one). The writer takes only a codec-checked SEAM-18 event whose stream is J1 and whose
+`stream.scope` is `Node(<this node's NodeId>)`, and stores its exact bytes; any other event, and every event while the
+node has no `NodeId` (SEAM-18 defines no pre-claim J1 scope), is refused before the first `write()`
+(`MGT_LOCAL_PERSIST_FAILED`, nothing written). Compaction moves such a frame to `audit-` keeping its seq. Code:
+`services/nv-stx-agent/src/journal/store.rs` (`Store::append_audit_event`, the batch class `AuditOnly`).
+
 Record frame (little-endian; every segment starts with a `JournalHeader` record):
 
 | Offset | Size | Field | Notes |
@@ -2079,7 +2101,8 @@ the SEAM-18 §3.8 batch digests cover the exact stored event bytes and a re-enco
 Batches [PROPOSED]: the records of one mutation (its state records, its `OperationRecord`, its `IdempotencyRecord`
 and its `AuditRecord`) form one batch: the first frame sets `batch_start`, the last sets `batch_end`, a one-frame
 batch sets both, and frames written outside a mutation (`JournalHeader`, snapshot records, compaction tombstones)
-set neither. A mutation is one batch; it is acknowledged only after `fdatasync`; a batch without `batch_end` at
+set neither; (0.41) an audit event not tied to a state mutation is the exception, a one-frame batch that sets both
+(the interim above). A mutation is one batch; it is acknowledged only after `fdatasync`; a batch without `batch_end` at
 replay is discarded as a whole (SEAM-17 §3.13.1). Group commit may cover batches arriving within 5 ms with one
 `fdatasync` (SEAM-17 §3.13.1). Example: console registration is two batches. `POST /v1/system/console-bindings`
 writes `ConsoleBinding` `0x8021` in state `pending` together with its `console_pairing` `EnrollmentClaim` `0x8023`
@@ -2125,15 +2148,15 @@ Record types (append-only registry; a seam needing a new type requests it throug
 | `0x80A3` | `EnforcementProposalState` | NVP | yes | SEAM-26 §3.6 |
 | `0x00A4` | `PlatformBaselineDeclaration` | NVP | no | SEAM-26 §3.6 |
 | `0x00A5` | `MatrixBinding` | NVP | no | SEAM-26 §3.6 |
-| `0x0100` | `AuditRecord` (exact `nvstx.audit.v1` protobuf bytes, SEAM-18 §3.5; inside a mutation's batch in `log-` segments, moved to `audit-` segments by compaction) | TEL | no | SEAM-17 `AuditRecord` |
+| `0x0100` | `AuditRecord` (exact `nvstx.audit.v1` protobuf bytes, SEAM-18 §3.5; inside a mutation's batch in `log-` segments, moved to `audit-` segments by compaction; (0.41, interim) an event not tied to a state mutation is a one-frame batch of its own in `log-`. Every frame of this type carries bit1, and no frame of another type does) | TEL | no | SEAM-17 `AuditRecord` |
 
 | Rule | Tag |
 |---|---|
 | Append: write the batch's frames, `fdatasync` once, then acknowledge; a new segment is created as a temp file, `fsync`ed, renamed, then the directory is `fsync`ed; a batch never spans two segments | [PROPOSED]; never acknowledge undurable mutations [ARCH] (ADMIN §1.1 L36) |
 | A mutation is one batch (`batch_start` ... `batch_end`) holding its state records, its `OperationRecord`, its `IdempotencyRecord` and its `AuditRecord`; it is acknowledged only after `fdatasync`; a batch without `batch_end` at replay is discarded as a whole (SEAM-17 §3.13.1); if the batch is refused before its first `write()` (journal `ReadOnly`, state budget refused, journal not openable), the mutation is rejected with `MGT_LOCAL_PERSIST_FAILED` (SEAM-17 §3.8, the one management-host persistence code) and nothing is acknowledged; (0.28) if the `write()` or `fdatasync()` itself fails, the batch may or may not be durable, so nothing is acknowledged and the caller gets SEAM-20 `ERR_OUTCOME_UNKNOWN` with a `ReconcileRef::Operation`. The journal then turns `ReadOnly` (`AfterIoError`), and the restart replay decides the outcome (SEAM-20 INV-ERR-13; nv-stx ruling, 4 November 2026). A failed segment roll (the new segment's temp file, `fsync`, rename or directory `fsync`) also reports the batch as unknown although none of its bytes were written: conservative, never a false "not applied" | [ARCH] audit before acknowledgment (MVP §3 L206; ADMIN §3 L100); batch mechanism [PROPOSED] |
-| Recovery: scan segments in order; a torn final frame (short read or CRC mismatch at the tail) is truncated together with the rest of its unfinished batch; a CRC mismatch before the tail, a missing seq, or a `batch_start` followed by another `batch_start` before `batch_end` makes the journal `ReadOnly` (mutations refused, diagnostics available) | [ARCH] read-only diagnosis preserved (ADMIN §1.1 L36); mechanism [PROPOSED] |
+| Recovery: scan segments in order; a torn final frame (short read or CRC mismatch at the tail) is truncated together with the rest of its unfinished batch; a CRC mismatch before the tail, a missing seq, or a `batch_start` followed by another `batch_start` before `batch_end` makes the journal `ReadOnly` (mutations refused, diagnostics available); (0.41) bit1 is set on exactly the `0x0100` frames, so a CRC-valid frame whose bit1 disagrees with its type (a `0x0100` without it, any other type with it) makes the journal `ReadOnly` wherever it is, inside an unfinished batch at the tail included: it was written that way, so it is never truncated as a torn write, while the same bytes with consistent flags in a torn tail are still truncated (nv-stx rulings Q4, Q13) | [ARCH] read-only diagnosis preserved (ADMIN §1.1 L36); mechanism [PROPOSED] |
 | Compaction writes a snapshot of live state, moves audit records from covered `log-` segments into `audit-` segments, then deletes covered segments; security records (trust, claims, bindings, identity and revocation floors, mode transitions, revocations, recovery policy, NVP controller tasks) and their history floors are never dropped; an unexported audit record is never dropped | [ARCH] compaction cannot discard required security records (MVP §3 L206) |
-| Budgets inside 16 MiB: identity/config 1 MiB, journal 4 MiB, audit 6 MiB, logs 4 MiB, reserve 1 MiB. The audit share follows the SEAM-18 §3.9 tiers: at `mutation-floor` audited mutations fail with `TEL_AUDIT_RESERVE_FULL` (SEAM-18 OD-TEL-17: one code for a full audit reserve) while reads and recovery stay available; at `recovery-floor` only recovery, break-glass and reserve-relief batches are admitted. A full state budget outside the audit share rejects mutations with `MGT_LOCAL_PERSIST_FAILED` (SEAM-17 §3.8), reads and recovery staying available | [ARCH] 16 MiB, reserves (MVP §3 L197; MVP §16 L1195); split and tiers [PROPOSED] (SEAM-18 §3.9) |
+| Budgets inside 16 MiB: identity/config 1 MiB, journal 4 MiB, audit 6 MiB, logs 4 MiB, reserve 1 MiB. The audit share follows the SEAM-18 §3.9 tiers: at `mutation-floor` audited mutations fail with `TEL_AUDIT_RESERVE_FULL` (SEAM-18 OD-TEL-17: one code for a full audit reserve) while reads and recovery stay available; at `recovery-floor` only recovery, break-glass and reserve-relief batches are admitted. A full state budget outside the audit share rejects mutations with `MGT_LOCAL_PERSIST_FAILED` (SEAM-17 §3.8), reads and recovery staying available. (0.41) A recovery-class batch (teardown, recovery identity, break-glass) carries at least one `0x0100` record and at least one state record; a batch lacking either is refused before its first `write()` with `MGT_LOCAL_PERSIST_FAILED` and nothing is written, at every tier. A recovery batch passes the floors only with its own audit record and state, and the only audit-only write admitted at a floor is the interim one-frame audit batch, refused at `recovery-floor` (nv-stx ruling on t3b, 5 November 2026) | [ARCH] 16 MiB, reserves (MVP §3 L197; MVP §16 L1195); split and tiers [PROPOSED] (SEAM-18 §3.9); the 0.41 recovery-batch shape [PROPOSED] |
 | Missing or corrupt host state never silently resets an enrolled node to unclaimed; recovery follows independently held policy and identity | [ARCH] (ADMIN §1.1 L36) |
 | The journal is never replayed or imported as tenant or cluster authority | [ARCH] (CPD §1 L45; MKT §16 L712) |
 
@@ -2338,7 +2361,7 @@ helper process and memory charge counts; nothing is hidden in another process or
 | Core-owned mutable state | ≤ 16 MiB default (identity/config, journal, audit, logs) with reserves/compaction (MVP §3 L197) | Directory accounting of `/var/lib/nv-stx/agent` |
 | Idle CPU | ≤ 0.1 % of one Arm core over 30 min, CPU-seconds / elapsed (MVP §3 L198) | `cpu.stat usage_usec` delta of `nvstx-core.slice` |
 | Idle wakeups and writes | ≤ 1 wakeup/s average; ≤ 1 MiB/day core-attributable writes over 24 h (MVP §3 L199) | Scheduler wakeup counting for the slice (method qualified in M0 with `perf`, present on the card); `io.stat` write bytes plus journal amplification |
-| Idle network | Zero unsolicited external traffic unenrolled (MVP §3 L200) | 24 h packet capture of every card interface (`oob_net0`, `tmfifo_net0`, uplinks, SFs) filtered to the agent's cgroup or UID, taken either at the upstream switch/host port or by an on-card capture process in its own measurement slice whose cost is reported separately; listener inventory with `ss -tulpn` at start and end |
+| Idle network | Zero unsolicited external traffic unenrolled (MVP §3 L200) | 24 h packet capture of every card interface (`oob_net0`, `tmfifo_net0`, uplinks, SFs) filtered to the agent's cgroup or UID, taken either at the upstream switch/host port or by an on-card capture process in its own measurement slice whose cost is reported separately; listener inventory with `ss -tulpn` at start and end. Every window (any duration, CT-DEP-38's 24 h capture included) also reads the systemd IP accounting counters (`IPEgressPackets`, `IPIngressPackets`, `IPEgressBytes`, `IPIngressBytes`) of `nvstx.slice` and each nv-stx unit at its start and its end, each reading paired with the unit's `InvocationID`: the window's value is end minus start within one invocation. A changed `InvocationID`, an unloaded unit, accounting off, an empty `InvocationID`, a non-decimal value or a decreasing counter makes it `Unavailable { reason }`, never 0. A zero-traffic claim needs a positive control in the same slice first (a transient unit that opens one connection and raises the counter, CT-DEP-84); without it the window is NO DATA for that claim. The counters see IP sockets only (§3.5 rule "IP accounting") |
 | Startup | ≤ 3 s launch to secure local management readiness; first activation and restart reported separately (MVP §3 L201) | Unit `ExecMainStartTimestampMonotonic` to the agent's logged `READY=1` monotonic timestamp |
 | Existing workload impact | ≤ 1 % regression in declared forwarding/storage throughput and tail latency, enabled-empty vs absent, with confidence bounds, power/temperature deltas; unresolvable ⇒ "inconclusive" (MVP §3 L202, L208) | Paired repeated runs on physical BF3 and BF4 (§9) |
 
@@ -2366,7 +2389,11 @@ pub struct FootprintReport {
     pub rss_bytes: Measured<u64>, pub pss_bytes: Measured<u64>,
     pub cgroup_memory_bytes: Measured<u64>, pub cgroup_memory_peak_bytes: Measured<u64>,
     pub cpu_usec: Measured<u64>, pub wakeups: Measured<u64>,
-    pub write_bytes: Measured<u64>, pub network_bytes: Measured<u64>,
+    pub write_bytes: Measured<u64>,
+    pub network_bytes: Measured<u64>,           // SEAM-18 §3.30's field; method: IPEgressBytes + IPIngressBytes of
+                                                // nvstx-core.slice over `interval`, within one invocation (§3.23 Idle network)
+    pub ip_egress_packets: Measured<u64>,       // IPEgressPackets delta of nvstx-core.slice, the same rule
+    pub ip_ingress_packets: Measured<u64>,      // IPIngressPackets delta of nvstx-core.slice, the same rule
     pub state_bytes: Measured<u64>, pub log_bytes: Measured<u64>, pub package_cache_bytes: Measured<u64>,
     pub limits: ResourceLimitsView,             // configured limits and reservations
     pub active_peaks: Vec<OperationPeak>,       // per declared operation class
@@ -2736,6 +2763,7 @@ The `host` profile:
 | INV-DEP-63 | An interrupted core upgrade is reconciled only by §3.18.2's table (`nv_stx_mgmt_api::upgrade::reconcile`). It reaches `completed` only when L equals `to_digest` and the core became ready within `health_gate_s`. It resolves nothing while the updater runs. It never reverts and never resumes a pre-boundary operation. Every result is a legal §3.15 transition path, and its DEP code and loaded digest meet §3.18.1's presence rules | [PROPOSED] (0.25; nv-stx ruling of 3 November 2026) |
 | INV-DEP-64 | The `committing` gate is held by the agent process that moved the record into `committing`, and only by it. It is `ready` only when that process saw readiness within `health_gate_s` of its own monotonic start, and `pending` only before the deadline. With no start (a restart found `committing`), with a clock that ran backwards, or after the deadline, it is `expired`. It is never persisted and never restarted, so no crash loop completes an upgrade or holds it pending | [PROPOSED] (0.26; nv-stx's #492 review, choice (b)) |
 | INV-DEP-65 | The updater step journal (§3.18.3) is written only by the root updater, and `installing` is durable before the package manager starts. Its `0x8042` records decode under INV-DEP-62's rules. The agent trusts the file only when it is root-owned, a regular file and not group- or other-writable. The fold ignores other upgrades and replays. It returns corrupt, meaning the outcome is unknown and never a completion, for a bad CRC before the end, a misplaced record type, an undecodable record, a changing `to_digest` or any step that does not move forward (only a replay may follow `failed`) | [PROPOSED] (0.27; nv-stx rulings U1-U5) |
+| INV-DEP-67 | Every nv-stx `.service`, `.socket` and `.slice` unit sets `IPAccounting=yes` (§3.5 rule "IP accounting"). A window's network reading is the end-minus-start delta of the counters within one invocation of the unit. A restart, an unloaded unit, accounting off, an empty `InvocationID`, a value that is not a decimal counter or a decreasing counter makes it `Unavailable`, never 0, and a zero-traffic claim stands only after a positive control raised the same counter (§3.23) | [PROPOSED] (0.35; WP-D0-04 task 11; XO rulings of 4 November 2026) |
 
 ## 5 Versioning and compatibility
 
@@ -2914,7 +2942,7 @@ not change. The `generic-host` profile adds its own rows; it never replaces one:
 | CT-DEP-05 | Startup ≤ 3 s target measured for first activation and restart (reported, not asserted as achieved) | real-card |
 | CT-DEP-06 | 30-minute idle CPU, RSS/PSS, cgroup charge, wakeups; 24-hour write and state drift; unavailable counters reported as unavailable | real-card |
 | CT-DEP-07 | Paired absent/dormant/enabled-empty workload regression with confidence intervals; "inconclusive" when 1 % is unresolvable | real-card (BF3), real-card (BF4) |
-| CT-DEP-08 | Host journal golden fixtures: framing, both CRCs, torn tail truncation, mid-file corruption ⇒ read-only, unknown critical/non-critical types; batch flags: a batch without `batch_end` at the tail discarded whole, nested `batch_start` ⇒ read-only; record `0x0100` round-trips the exact SEAM-18 event bytes; every §3.20 registry code decodes with its owner's payload fixture | golden-fixture |
+| CT-DEP-08 | Host journal golden fixtures: framing, both CRCs, torn tail truncation, mid-file corruption ⇒ read-only, unknown critical/non-critical types; batch flags: a batch without `batch_end` at the tail discarded whole, nested `batch_start` ⇒ read-only; record `0x0100` round-trips the exact SEAM-18 event bytes; every §3.20 registry code decodes with its owner's payload fixture; (0.41) bit1 on exactly the `0x0100` frames: a `0x0100` frame without it, or a frame of another type with it, makes the journal read-only at that frame, mid-file and inside an unfinished tail batch (never truncated), and the flag-consistent twin stays writable, or is truncated as a torn tail as before (`nv-stx-journal` `recover::tests::ct_dep_08_audit_flag_must_match_the_type`; the agent store's `ct_dep_08_a_flag_mismatch_on_disk_opens_read_only`) | golden-fixture |
 | CT-DEP-09 | `kill -9` of the agent at every journal step of install, config commit and mode transition; restart recovers; no undurable install acknowledged | unit + real-card |
 | CT-DEP-10 | Injected `ENOSPC`/`EIO` on journal and audit: mutations rejected, reads and diagnostics available; audit reserve behaviour | unit + real-card |
 | CT-DEP-11 | `.nvx` golden fixtures (`schemas/formats/fixtures/artifact/`): valid; traversal and absolute names; symlink/hardlink/device/FIFO/directory entries; GNU and pax-global records; unlisted, duplicate or reordered files; missing or later-major `nvx-layout`; trailing bytes; size and total-size mismatches; zstd expansion bomb; zstd window at the 8 MiB cap (accepted) and above it, for both the `Window_Descriptor` and a single-segment frame (window = content size); a build record that violates SEAM-01 `build-record.v1`; non-canonical manifest bytes; file and artifact digest mismatches; target and ELF-machine mismatches; development-only artifact in production; since 0.32 the §3.15 "Version facts" (goldens `node-version-facts`, `node-kernel-release-too-old`, `node-kernel-release-at-minimum` on platform files with one fact changed: the r2 BOM kernel release form and a prerelease accepted against their release, an empty, non-numeric or empty-suffix kernel and an empty or suffixed glibc refused at step 5; `target-bsp-label-vs-bom-form` pins OD-DEP-35 (a)'s exact BSP match; unit tests `verify::ct_dep_11_step5`). Oversize file count and 2 GiB limits are unit tests (a fixture would be too large to commit) | golden-fixture + unit |
@@ -2987,6 +3015,9 @@ not change. The `generic-host` profile adds its own rows; it never replaces one:
 | CT-DEP-78 | The `committing` gate across agent restarts (§3.18.2 "Inputs", INV-DEP-64), run as SEAM-17's CT-MGT-75 (`crates/nv-stx-mgmt-api/tests/ct_mgt_75_upgrade_gate.rs`). **Crash loop:** process 1 resolves R3 to `committing` and crashes before readiness. Processes 2 to N each find `committing` with no start, and each, ready or not, reaches `activation_uncertain` with the loaded digest `to`: never `pending` and never `completed`. **Boundaries:** ready at elapsed 0 and at exactly the gate is `ready`; ready one millisecond later is `expired`; not ready at the gate is `pending` and one millisecond later `expired`; a clock that ran backwards is `expired`. A grid of starts, times, gates and readiness equals a second formulation in the test. **PRESERVE:** process 1 ready within the gate completes. **Falsification:** no start giving `pending`, or no start with readiness giving `ready`, turns the crash-loop test red | unit |
 | CT-DEP-79 | The updater step journal (§3.18.3, INV-DEP-65), against the golden vectors of the independent reference `tools/fixture-ref/updater_step_ref.py`, plus `crates/nv-stx-config/tests/ct_dep_79_updater_step_journal.rs`. **PRESERVE:** each step decodes and re-encodes byte for byte. The happy path gives `reached_installed`. Each crash prefix (after `accepted`, `installing`, `installed`) gives its progress. Replays and other upgrades are ignored. **DENY:** each refusal vector is refused with its class: unknown keys, steps 0 and 6, `dep_code` presence and form, short or all-zero IDs, missing keys, non-canonical CBOR, payload versions 0 and 2. A backward step, the same step repeated under another `request_id`, a step after `failed`, a bad CRC mid-file, a torn frame before the end, a misplaced record type and a changing `to_digest` are each corrupt. A non-root, wrong-type or group-writable file fails the trust check. **Oracle:** the step table between this document's `updater-steps` markers equals `Step`. **Composition:** an `installing`-only journal gives `reached_installed` false, and an `installed` one gives true. These are the values §3.18.2's R4 takes to choose `DEP_INSTALL_INCOMPLETE` or `DEP_LOADED_DIGEST_MISMATCH` (CT-MGT-74 covers that mapping; no crate edge is added for it). **Falsification:** accepting a backward step, counting `installing` as installed, accepting `dep_code` on `installed`, or a wrong step code each turns a test red | unit + golden |
 | CT-DEP-82 | `nv_stx_config::devmode::NodeMode` (§3.21, 0.31), `crates/nv-stx-config/tests/ct_dep_82_node_mode.rs`. **Oracle:** the enum between this document's `node-mode` markers equals `NodeMode` in names, order and `u8` tags, in both directions. The serde text is the snake_case of each name and round-trips. Two independent sources must agree: SEAM-17 §3.18.3's mode text list, and SEAM-23 channel status field 12's tag and text pairs. **DENY:** `from_code` refuses 5, 255, 256, 2^32 and `u64::MAX`, so a narrowed 256 can never read as `Production`. Non-wire texts are refused. **Never entered:** `NEVER_ENTERED` is `(Production, 1)`. Its floor use (the SEAM-13 cross-check, the interim latch) is run as SEAM-13's CT-ID-70 and the agent's `identity_floors` tests | unit |
+| CT-DEP-83 | IP accounting on the shipped core units (§3.5, INV-DEP-67), `crates/nv-stx-config/tests/ct_dep_83_ip_accounting.rs`. **PRESERVE:** every `.service`, `.socket` and `.slice` file under `packaging/core/systemd/` sets `IPAccounting=yes` exactly once, in `[Service]`, `[Socket]` or `[Slice]`. **DENY:** a missing line, a misspelt key, the key under `[Unit]`, the key on a `.path` unit, `=no`, the key set twice and a commented-out line are each refused, and a unit type the rule does not name fails the test. **Oracle:** the file text against the unit-type rule, never a list of the edited files; the test refuses a unit set with fewer than three services, nine slices and two path units (NO DATA). **Falsification:** deleting the line from one shipped slice turns it red | unit |
+| CT-DEP-84 | IP accounting on the card (§3.23, INV-DEP-67), inside card-guard with the definition's `ip_accounting_units` set to `nvstx.slice`. **Preconditions:** the slice is active before the guard's first reading (a dormant core leaves it inactive, and its reading is then `Unavailable`, which makes the run NO DATA, never a refutation). **PRESERVE (positive control):** a transient unit `run-<id>-pc` started with `systemd-run --slice=nvstx.slice -p IPAccounting=yes` reads its own counters, opens one TCP connection, then reads them again within one invocation; its `IPEgressPackets` and the slice's rise. **DENY (paired negative):** `run-<id>-nc`, the same unit with `PrivateNetwork=yes`, attempts the same connection; its delta is `Measured` and exactly 0. **Records:** the guard's `ip_accounting` windows and the run record's (SEAM-01 0.65). A positive control that does not rise refutes the slice-subtree or D26-systemd behaviour (§3.5 rule) and is reported, never worked around. **Observation only:** the helper's counters after one of its runs (a oneshot, so a delta across runs is always `restarted`); they become an assertion only if counter reset at restart is shown first | real-card (BF3) |
+| CT-DEP-85 | (0.41) Audit events not tied to a state mutation (§3.20 interim) and the recovery-batch shape (§3.20 budgets row), `services/nv-stx-agent/src/journal/store.rs` tests `ct_dep_85_*`. The events are SEAM-18's golden vectors (independent reference `audit_ref.py`), decoded and never encoded by the test. **PRESERVE:** a J1 event of this node is one frame with both batch flags and bit1 at the next seq, holding its exact bytes (a `reencode=lossy` vector is stored byte for byte), charged to the audit share only and found again after a reopen; it commits at `mutation-floor`, and at a roll boundary in a new segment (header n, event n + 1, no seq gap); events and mutations interleave with consecutive seqs and the reopen recounts the same usage; a teardown or recovery action with a state record and its audit record commits at `normal` and at `recovery-floor`. **DENY:** an S1 event, a J1 event moved to S1, an event scoped to another node, and any event on a store with no `NodeId` (decided by the typed decode, SEAM-02 §3.2) are refused before any write; at `recovery-floor` the event is refused with `TEL_AUDIT_RESERVE_FULL` (at a roll boundary too, with no segment created); it never spills into the reserve; a teardown or recovery action with only state or only an audit record is refused at `normal` and at `recovery-floor` (`MGT_LOCAL_PERSIST_FAILED`, nothing written). **Falsification:** admitting the event at `recovery-floor` or refusing it at `mutation-floor`, letting it use the reserve, dropping its batch flags, re-encoding it, dropping the J1 or the node check, checking its tier after the roll, or dropping either half of the recovery-batch rule each turns a test red | unit |
 
 Tests whose hardware, peers or storage are missing on the test bed (for example remote RDMA, BF4 or DPU-owned
 storage on fsp01) report `unavailable`/`NO DATA`, never a pass with a substitute, and a run whose harness or
@@ -3299,6 +3330,7 @@ When this seam changes, the following change together in one commit or pull requ
 | One writable-device owner; no inference runtime in the tiny host; controller outage never transfers ownership | NVI §2 NVI-09 L73, NVI-14 L107, NVI-16 L119 |
 | Qualification records never present a missing result as passed | COV §3 L75 |
 | New server-side components need placement and resource qualification; no undisclosed host helper | FUTURE-FEATURES L207; FUTURE-AI-DATA-CENTER-PLAN §3 L45 |
+| Zero unsolicited traffic, measured by systemd IP accounting with a positive control; IPAccounting on every nv-stx unit and slice, counters read per window (INV-DEP-67) | MVP §3 L200; DEV-0-REAL-FOUNDATION EX-D0-02 L160, WP-D0-04 task 11 L310, WP-D0-10 step 7 L539 |
 
 ## Changelog
 

@@ -30,6 +30,11 @@ provider-fabric = ["dep:nv-stx-fabric-transport"]
 # per-process `InstanceId`) and rustix `process` and `net` (the lb's own credentials for its transport binding, the
 # socket timeouts and the closing shutdown). A production build refuses to start the client (exit 78, XO D-R3) and
 # links none of them here.
+# WP-D0-16 P5-3d-0: it also enables the bed's `lb.s3` listener (`src/serve.rs`): tokio `net` and `io-util` (the TCP
+# listener and the head read), tokio-rustls (TLS on that listener under nv-stx-net's `tls.s3` configuration) and
+# rustls-webpki (the SNI names, read from the `lb.s3` leaf's SAN). All three [library] and already in the graph
+# (tokio-rustls through CP-019, rustls-webpki through rustls and nv-stx-identity); no provider crate, so the listener
+# and its not-ready 503 build in the zero-plugin bed build too (the operator's standing order).
 bed-file-identity = [
   "nv-stx-net/bed-file-identity",
   "nv-stx-identity/bed-files",
@@ -38,6 +43,8 @@ bed-file-identity = [
   "dep:tokio",
   "dep:prost",
   "dep:aws-lc-rs",
+  "dep:tokio-rustls",
+  "dep:rustls-webpki",
 ]
 
 [dependencies]
@@ -81,12 +88,18 @@ rustix = { workspace = true, optional = true, features = ["fs", "process", "net"
 # WP-D0-16 P5-3c-2, `bed-file-identity` only: the storage session (SEAM-08 §3.6 over SEAM-09's SEQPACKET helper). tokio
 # is the only async runtime (SEAM-01 §3.13; already in the graph through nv-stx-runtime): `rt` for the blocking pool
 # (connect, send), `sync` for the reader thread's channel, `time` for the start budget and the liveness tick, `macros`
-# for `select!`. prost encodes the HELLO (OD-RPC-01 (a)); aws-lc-rs `SystemRandom` draws the nonce and the
-# `InstanceId`. All three [library], already in the graph (nv-stx-rpc, nv-stx-runtime, nv-stx-identity); no provider
+# for `select!`. prost encodes the HELLO (OD-RPC-01 (a)); aws-lc-rs `SystemRandom` draws the nonce, the `InstanceId`
+# and (P5-3d-0) the `IdEntropy` of each response's minted `RequestId` (`nv_stx_kernel::ids::mint::<Lb, RequestKind>`,
+# SEAM-01 0.53). All three [library], already in the graph (nv-stx-rpc, nv-stx-runtime, nv-stx-identity); no provider
 # crate.
-tokio = { workspace = true, optional = true, features = ["rt", "sync", "time", "macros"] }
+tokio = { workspace = true, optional = true, features = ["rt", "sync", "time", "macros", "net", "io-util"] }
 prost = { workspace = true, optional = true }
 aws-lc-rs = { workspace = true, optional = true }
+# WP-D0-16 P5-3d-0, `bed-file-identity` only: TLS on the `lb.s3` listener (the `ServerConfig` is nv-stx-net's
+# `tls::server_config(tls.s3, ..)`, built with the aws-lc-rs provider; tokio-rustls adds no provider of its own, default
+# features off) and the leaf's SAN DNS names (webpki's `EndEntityCert::valid_dns_names`)
+tokio-rustls = { workspace = true, optional = true }
+rustls-webpki = { workspace = true, optional = true }
 
 # D35 CT-FFI-11 (generic host): the native-absence oracle for the bin unit test and tests/ct_ffi_11_artifact.rs.
 [dev-dependencies]
@@ -102,6 +115,11 @@ nv-stx-dcbor = { workspace = true }
 # serverAuth, as storage requires of an initiator's leaf, INV-ID-57). `bed-test-pki` is test tooling that only
 # dev-dependencies enable (SEAM-13 §3.15a), as nv-stx-storage's tests do; no product build links it.
 nv-stx-identity = { workspace = true, features = ["bed-files", "bed-test-pki"] }
+# P5-3d-0 (XO, 5 November 2026): the serve tests measure one connection's requested peak, split by owner, against
+# SEAM-07 0.4 §3.3's pre-auth memory rows with the test-only counting allocator (SEAM-01 CT-WS-56, `peak_bytes` and
+# `attribute` since 0.59), as
+# nv-stx-storage's tests use it; a dev-dependency only, so no release graph links it
+nv-stx-alloc-count = { workspace = true }
 
 [lints]
 workspace = true

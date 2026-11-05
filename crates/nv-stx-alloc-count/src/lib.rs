@@ -21,4 +21,4 @@
 #[allow(unsafe_code)]
 mod counting;
 
-pub use counting::{AllocStats, CountingAlloc, count};
+pub use counting::{AllocStats, CountingAlloc, attribute, count};

@@ -22,7 +22,19 @@
 //! §3.13.1 budget row). The audit share's SEAM-18 §3.9 tier is checked first, before any side effect (the roll
 //! included): at `mutation-floor` and `recovery-floor` every ordinary and `LocalOnly` batch is refused with
 //! [`PersistError::AuditReserveFull`], with or without an audit record of its own (every node mutation is audited).
-//! Every `0x0100` frame, and no other, carries the `FLAG_AUDIT` bit.
+//! Every `0x0100` frame, and no other, carries the `FLAG_AUDIT` bit; since t3b (SEAM-19 0.41) the recovery scan makes a
+//! frame that disagrees `ReadOnly` (`AuditFlagMismatch`). A recovery-class batch must carry at least one `0x0100`
+//! record and at least one state record, or it is [`PersistError::Invalid`] before the tier gate and the roll (nv-stx's
+//! A4 (b) ruling as widened for t3b): a recovery batch passes the floors only with its own audit record and state.
+//!
+//! Audit events not tied to a state mutation (t3b; SEAM-19 0.41, interim until t3c's compaction moves them to `audit-`
+//! keeping their seq): [`Store::append_audit_event`] is the only path for an audit event not tied to a mutation. It
+//! takes a codec-checked SEAM-18 event of the J1 stream scoped to this store's node and writes its exact bytes as a
+//! one-frame batch (`batch_start | batch_end | FLAG_AUDIT`) in the current `log-` segment with the next seq, after
+//! `fdatasync`; the caller builds `AuditRef { stream, event_id, Journal { node, seq } }` from that seq (the store
+//! mints nothing).
+//! Its class, [`BatchClass::AuditOnly`], uses the shares only (never the reserve) and is admitted at `normal`, `warn`
+//! and `mutation-floor`, refused at `recovery-floor` with `AuditReserveFull` (nv-stx ruling Q10 (a)).
 //!
 //! SEAM-20 INV-ERR-13: the management host renders a refusal before the batch's first write (`ReadOnly`, `Budget`,
 //! `Locked`, `Invalid`) as `MGT_LOCAL_PERSIST_FAILED` (SEAM-17 §3.8, effect none), a full audit share
@@ -33,8 +45,8 @@
 //! a false "not applied". An `Io` from [`Store::open`] is a failed open, before any batch exists: that is
 //! `MGT_LOCAL_PERSIST_FAILED`, never unknown. [`PersistError::code`] is that mapping, by [`PersistPhase`].
 //!
-//! Not yet in scope: snapshots and compaction, `audit-` segments, audit events outside a mutation, the
-//! `tel.audit.reserve_tier_changed` event, group commit.
+//! Not yet in scope: snapshots and compaction, `audit-` segments, the `tel.audit.reserve_tier_changed` event (its own
+//! sealed path, admitted at both floors, after D4; never [`Store::append_audit_event`]), group commit.
 
 use std::fs::{self, File, OpenOptions, TryLockError};
 use std::io::{self, Write};
@@ -42,14 +54,19 @@ use std::path::{Path, PathBuf};
 
 use nv_stx_errors::{ErrorCode, err, mgt, tel};
 // The one NVJ1 codec (SEAM-01 0.48, INV-WS-61): frames, the recovery scan and the `JournalHeader` payload
+// `AuditRecord` (0x0100) has one definition, the codec's: the one record type charged to the audit share (SEAM-19
+// §3.20 registry; payload SEAM-18 §3.5)
+pub(crate) use nv_stx_journal::frame::AUDIT_RECORD;
 use nv_stx_journal::frame::{
     FLAG_AUDIT, FLAG_BATCH_END, FLAG_BATCH_START, Frame, HEADER_LEN, Invalid, JOURNAL_HEADER,
     MAX_PAYLOAD,
 };
 use nv_stx_journal::header::header_payload;
 use nv_stx_journal::recover::{self, State};
-use nv_stx_telemetry::audit::proto::ReserveTier;
+use nv_stx_telemetry::audit::proto::{ReserveTier, ScopeKind, StreamKind};
 use nv_stx_telemetry::audit::reserve::tier_of;
+use nv_stx_telemetry::audit::{DecodedAuditEvent, SCHEMA_VERSION};
+use nv_stx_types::id::NodeId;
 
 /// Segments roll at 1 MiB, between batches (SEAM-19 §3.20).
 pub(crate) const SEGMENT_MAX: u64 = 1 << 20;
@@ -59,8 +76,6 @@ pub(crate) const JOURNAL_BUDGET: u64 = 4 << 20;
 pub(crate) const AUDIT_BUDGET: u64 = 6 << 20;
 /// The reserve of the 16 MiB state budget (SEAM-19 §3.20 budgets; SEAM-17 §3.13.1 budget row).
 pub(crate) const RESERVE_BUDGET: u64 = 1 << 20;
-/// `AuditRecord`, the one record type charged to the audit share (SEAM-19 §3.20 registry; payload SEAM-18 §3.5).
-pub(crate) const AUDIT_RECORD: u16 = 0x0100;
 
 /// The store's three shares of the state budget, in bytes. The identity/config (1 MiB) and logs (4 MiB) shares are
 /// not this store's.
@@ -111,8 +126,13 @@ pub(crate) enum BatchClass {
     Ordinary,
     /// The shares and the reserve; refused at `mutation-floor` and `recovery-floor`.
     LocalOnly,
-    /// The shares and the reserve; admitted at both floors (recovery identity, break-glass, teardown).
+    /// The shares and the reserve; admitted at both floors (recovery identity, break-glass, teardown). Every batch
+    /// carries at least one `0x0100` record and at least one state record (t3b).
     Recovery,
+    /// One SEAM-18 event not tied to a mutation (t3b; SEAM-19 0.41 interim): the shares only, never the reserve;
+    /// admitted at `normal`, `warn` and `mutation-floor`, refused at `recovery-floor` (nv-stx ruling Q10 (a)). Reachable
+    /// only through [`Store::append_audit_event`]: no [`Operation`] has it, so it can carry no state record.
+    AuditOnly,
 }
 
 mod sealed {
@@ -164,12 +184,14 @@ pub(crate) enum PersistError {
     /// The batch's state part would exceed the journal share (or, for a reserve class, the reserve); nothing was
     /// written.
     Budget,
-    /// The audit share is at `mutation-floor` or `recovery-floor` and the batch's class may not pass it, or the batch's
-    /// audit part does not fit; nothing was written and the store stays writable.
+    /// The audit share is at a floor the batch's class may not pass (`mutation-floor` or `recovery-floor` for ordinary
+    /// and `LocalOnly` batches, `recovery-floor` for an audit-only event), or the batch's audit part does not fit;
+    /// nothing was written and the store stays writable.
     AuditReserveFull,
     /// Another store holds the journal directory.
     Locked,
-    /// The batch is empty or a record is not encodable; nothing was written.
+    /// The batch is empty or a record is not encodable, a recovery-class batch lacks its own audit record or any state
+    /// record, or an audit-only event is not a J1 event scoped to this store's node; nothing was written.
     Invalid,
     /// A write or sync failed. The outcome is **unknown** (SEAM-20 `Effect::Unknown`): the bytes may survive a crash
     /// and be found complete at the next open, so the caller must never report "not applied" and must reconcile by
@@ -529,7 +551,61 @@ impl Store {
         &mut self,
         records: &[(u16, u16, Vec<u8>)],
     ) -> Result<u64, PersistError> {
-        let class = O::CLASS;
+        self.append_class(O::CLASS, records)
+    }
+
+    /// Appends one SEAM-18 audit event not tied to a state mutation as a one-frame batch (`batch_start | batch_end`,
+    /// bit1) in the current `log-` segment, and returns that frame's `seq` only after `fdatasync` succeeded; the
+    /// caller's `AuditRef` is `Journal { node, seq }` with it (SEAM-18 §3.7 J1; SEAM-19 §3.20, 0.41 interim, which
+    /// t3c's compaction closes by moving the frame to `audit-` with its seq). The payload is the event's exact bytes,
+    /// never a re-encoding. Refusals come before any byte is written, in this order: read-only; invalid (not a J1
+    /// event, not scoped to `Node(<this store's node_id>)`, or the store has no node yet); the tier (`AuditReserveFull`
+    /// at `recovery-floor` only); then the bytes (the audit share only, never the reserve: `AuditReserveFull`; the
+    /// roll's header in the journal share: `Budget`).
+    pub(crate) fn append_audit_event(
+        &mut self,
+        ev: &DecodedAuditEvent,
+    ) -> Result<u64, PersistError> {
+        if self.read_only.is_some() {
+            return Err(PersistError::ReadOnly);
+        }
+        // LOW-T3B-1: a decoded event always has a stream (the codec refuses one without); kept as defence
+        let Some(stream) = ev.event().stream.as_ref() else {
+            return Err(PersistError::Invalid);
+        };
+        // SEAM-18 INV-TEL-01: the J1 writer records only J1 events; the codec does not cross-check the stream
+        // (OD-TEL-23 gap 4), so another path's event is refused here, not written under a Journal ref
+        if stream.stream_kind != StreamKind::J1 as i32 {
+            return Err(PersistError::Invalid);
+        }
+        // SEAM-18 INV-TEL-01: the store mints `Journal { node: self, seq }`, so the event's stream scope must be this
+        // node (nv-stx ruling Q16 (a)). Whether the store has a node at all is the typed decode's call
+        // (`NodeId::from_bytes` refuses all-zero, SEAM-02 §3.2; a validating decode, never a mint), and SEAM-18
+        // defines no pre-claim J1 scope, so an unclaimed store refuses every audit-only event. The codec already
+        // refuses an all-zero Node scope, so for a decoded event this check is defence in depth, not the first guard
+        let this_node = match stream.scope.as_ref() {
+            Some(s) => s.kind == ScopeKind::Node as i32 && s.node_id == self.node_id,
+            None => false,
+        };
+        if NodeId::from_bytes(self.node_id).is_err() || !this_node {
+            return Err(PersistError::Invalid);
+        }
+        let version = u16::try_from(SCHEMA_VERSION).map_err(|_| PersistError::Invalid)?;
+        // SEAM-19 INV-DEP-09: the exact SEAM-18 bytes as one frame in `log-` (SEAM-19 0.41 interim, t3c closes), never
+        // a re-encoding of `ev.event()` (§3.20 0x0100 row)
+        self.append_class(
+            BatchClass::AuditOnly,
+            &[(AUDIT_RECORD, version, ev.bytes().to_vec())],
+        )
+    }
+
+    /// The one append path: `class` comes from an [`Operation`] type or from [`Store::append_audit_event`], never
+    /// from a caller.
+    fn append_class(
+        &mut self,
+        class: BatchClass,
+        records: &[(u16, u16, Vec<u8>)],
+    ) -> Result<u64, PersistError> {
         if self.read_only.is_some() {
             return Err(PersistError::ReadOnly);
         }
@@ -542,15 +618,27 @@ impl Store {
         {
             return Err(PersistError::Invalid);
         }
+        // SEAM-18 INV-TEL-02: a recovery batch is admitted past the floors only with its own audit record and state
+        // (nv-stx's A4 (b) ruling, widened for t3b): an audit-only write goes through `append_audit_event` alone
+        if class == BatchClass::Recovery
+            && !(records.iter().any(|r| r.0 == AUDIT_RECORD)
+                && records.iter().any(|r| r.0 != AUDIT_RECORD))
+        {
+            return Err(PersistError::Invalid);
+        }
         // SEAM-18 INV-TEL-02: "Tier first" (§3.7 J1): the audit share's tier before any side effect, the roll included
         // SEAM-19 INV-DEP-09: at the floors only recovery batches are admitted; every other mutation is audited, so a
-        // batch cannot pass by carrying no audit record
-        if class != BatchClass::Recovery
-            && matches!(
+        // batch cannot pass by carrying no audit record. An audit-only event passes `mutation-floor` (an A2 read-begin
+        // record's treatment, SEAM-18 §3.9) and is refused at `recovery-floor` (nv-stx ruling Q10 (a), SEAM-19 0.41)
+        let refused = match class {
+            BatchClass::Ordinary | BatchClass::LocalOnly => matches!(
                 self.audit_tier(),
                 ReserveTier::MutationFloor | ReserveTier::RecoveryFloor
-            )
-        {
+            ),
+            BatchClass::AuditOnly => self.audit_tier() == ReserveTier::RecoveryFloor,
+            BatchClass::Recovery => false,
+        };
+        if refused {
             return Err(PersistError::AuditReserveFull);
         }
         let (state, audit) = records.iter().fold((0u64, 0u64), |(s, a), (t, _, p)| {
@@ -649,7 +737,8 @@ impl Store {
         };
         let audit_over = has_audit && audit > b.audit;
         match class {
-            BatchClass::Ordinary => {
+            // an audit-only event never spills into the reserve (nv-stx ruling Q10 (a)): the shares only, like a mutation
+            BatchClass::Ordinary | BatchClass::AuditOnly => {
                 if audit_over || journal > b.journal {
                     return Err(refuse(audit_over));
                 }
@@ -803,7 +892,8 @@ mod tests {
         );
     }
 
-    /// PRESERVE: a torn final batch is cut durably at open; the store stays writable and seq continues.
+    /// PRESERVE: a torn final batch is cut durably at open; the store stays writable and seq continues. The shares are
+    /// recounted after the cut (#680 LOW-1): the journal share is the file bytes left less the one 37-byte audit frame.
     #[test]
     fn a_torn_tail_is_truncated_at_open_and_appends_continue() {
         let d = tmp("torn");
@@ -830,7 +920,31 @@ mod tests {
                 .map(|f| 32 + f.payload.len() as u64)
                 .sum::<u64>()
         );
+        // one batch's audit frame: (0x0100, 5 bytes) = 37 bytes, the rest of the file is the journal share
+        assert_eq!(
+            s.usage(),
+            Usage {
+                journal_used: cut - 37,
+                audit_used: 37,
+                reserve_used: 0,
+                budgets: BUDGETS
+            }
+        );
         assert_eq!(s.append_batch(&batch(3, 10)).unwrap(), 7);
+        assert_eq!(
+            s.usage(),
+            Usage {
+                journal_used: cut - 37 + 42 + 35,
+                audit_used: 37 + 37,
+                reserve_used: 0,
+                budgets: BUDGETS
+            },
+            "the next batch is charged on top of the recount"
+        );
+        assert_eq!(
+            s.usage().journal_used + s.usage().audit_used,
+            fs::metadata(&last).unwrap().len()
+        );
         drop(s);
         assert_eq!(Store::open_settled(&d.0, NODE).unwrap().frames().len(), 7);
     }
@@ -1037,7 +1151,12 @@ mod tests {
 
     /// A fresh store with `budgets` whose audit share holds exactly `used` bytes (one ordinary `0x0100` batch).
     fn at_audit(d: &Path, budgets: Budgets, used: usize) -> Store {
-        let mut s = Store::open_with_budgets(d, NODE, budgets).unwrap(); // a fresh directory: never contended
+        at_audit_on(d, NODE, budgets, used)
+    }
+
+    /// [`at_audit`] for a store of node `node`.
+    fn at_audit_on(d: &Path, node: [u8; 16], budgets: Budgets, used: usize) -> Store {
+        let mut s = Store::open_with_budgets(d, node, budgets).unwrap(); // a fresh directory: never contended
         s.append_batch(&[aud(used - HEADER_LEN)]).unwrap();
         assert_eq!(s.usage().audit_used, used as u64, "harness: fixture");
         s
@@ -1075,6 +1194,10 @@ mod tests {
 
     fn budget(e: &PersistError) -> bool {
         matches!(e, PersistError::Budget)
+    }
+
+    fn invalid(e: &PersistError) -> bool {
+        matches!(e, PersistError::Invalid)
     }
 
     /// DENY: at `mutation-floor` (10 % free) ordinary and `LocalOnly` batches are refused before any write, a batch
@@ -1121,8 +1244,9 @@ mod tests {
         );
     }
 
-    /// MED-2: the refused batch would have rolled a segment. DENY: no new segment appears. PRESERVE: the same batch as
-    /// a teardown commits and does roll, so the fixture really is at the boundary.
+    /// MED-2: the refused batch would have rolled a segment. DENY: no new segment appears, for the ordinary batch and
+    /// (t3b) for a state-only teardown, which is `Invalid`. PRESERVE: the same state record as a teardown with its own
+    /// audit record commits and does roll, so the fixture really is at the boundary.
     #[test]
     fn ct_dep_10_a_refused_batch_at_a_roll_boundary_rolls_nothing() {
         let d = tmp("floor-roll");
@@ -1151,7 +1275,12 @@ mod tests {
             s.append_batch(&[state(60_000)])
         });
         assert_eq!(logs(&d.0).len(), 1);
-        s.append::<Teardown>(&[state(60_000)]).unwrap();
+        // t3b: a recovery batch needs its own audit record, so a state-only teardown is refused, before the roll
+        assert_refused(&mut s, &d.0, invalid, |s| {
+            s.append::<Teardown>(&[state(60_000)])
+        });
+        assert_eq!(logs(&d.0).len(), 1);
+        s.append::<Teardown>(&[state(60_000), aud(10)]).unwrap();
         assert_eq!(
             logs(&d.0).len(),
             2,
@@ -1177,7 +1306,6 @@ mod tests {
             len + (MAX_PAYLOAD as u64) > SEGMENT_MAX,
             "harness: the next large batch would roll ({len})"
         );
-        let invalid: fn(&PersistError) -> bool = |e| matches!(e, PersistError::Invalid);
         assert_refused(&mut s, &d.0, invalid, |s| {
             s.append_batch(&[state(MAX_PAYLOAD + 1)])
         });
@@ -1195,6 +1323,8 @@ mod tests {
     /// DENY: at `recovery-floor` (the audit share full) ordinary and `LocalOnly` batches are refused and nothing is
     /// written. PRESERVE: teardown and recovery actions commit, their audit frames charged to the reserve; DENY: a
     /// recovery batch larger than what the reserve has left is refused too, and the file sum never exceeds the shares.
+    /// t3b: every recovery batch here carries a state record beside its audit record (32 bytes of the journal share,
+    /// which has room, so no outcome changes); a state-only teardown is `Invalid` (nv-stx's widened A4 (b) ruling).
     #[test]
     fn ct_dep_10_recovery_floor_admits_only_recovery() {
         let d = tmp("recovery-floor");
@@ -1219,22 +1349,22 @@ mod tests {
         // PRESERVE: a teardown commits; its audit frame is written and spills into the reserve
         s.append::<Teardown>(&[state(10), aud(68)]).unwrap();
         assert_eq!(s.usage().reserve_used, 100);
-        s.append::<RecoveryAction>(&[aud(100)]).unwrap();
+        s.append::<RecoveryAction>(&[state(0), aud(100)]).unwrap();
         assert_eq!(s.usage().reserve_used, 232);
         // DENY: 268 bytes of reserve are left; a 300-byte audit frame does not fit
         assert_refused(&mut s, &d.0, reserve_full, |s| {
-            s.append::<RecoveryAction>(&[aud(268)])
+            s.append::<RecoveryAction>(&[state(0), aud(268)])
         });
         // PRESERVE: exactly what is left fits
-        s.append::<RecoveryAction>(&[aud(236)]).unwrap();
+        s.append::<RecoveryAction>(&[state(0), aud(236)]).unwrap();
         let u = s.usage();
         assert_eq!(u.budgets, SMALL);
         assert_eq!(u.reserve_used, SMALL.reserve);
         assert_refused(&mut s, &d.0, reserve_full, |s| {
-            s.append::<Teardown>(&[aud(0)])
+            s.append::<Teardown>(&[state(0), aud(0)])
         });
-        // PRESERVE: a teardown state record still fits the journal share; only the audit side is exhausted
-        s.append::<Teardown>(&[state(0)]).unwrap();
+        // DENY (t3b): a state-only teardown is refused before any byte, although its state record would fit
+        assert_refused(&mut s, &d.0, invalid, |s| s.append::<Teardown>(&[state(0)]));
         let u = s.usage();
         // the 16 MiB rule (Q2): the file sum is exactly the shares' usage and never above the three shares
         assert_eq!(file_sum(&d.0), u.journal_used + u.audit_used);
@@ -1473,6 +1603,572 @@ mod tests {
         assert_eq!(s.read_only(), None);
         for f in logs(&d.0) {
             assert!(fs::metadata(&f).unwrap().len() <= SEGMENT_MAX, "{f:?}");
+        }
+    }
+
+    // ---- t3b: audit events outside a mutation (SEAM-19 0.41, interim until t3c; CT-DEP-85, unit), the recovery-batch
+    // shape rule (CT-DEP-10 unit half, audit-reserve part), the bit1 rule on disk (CT-DEP-08) and #680's LOW-2. The
+    // fixture events are golden vectors of the independent reference `tools/fixture-ref/telemetry/audit_ref.py`
+    // (`schemas/telemetry/fixtures/audit/audit-event.v1.vectors.txt`), read by the `ct_tel_60` loader's rules and
+    // decoded by the codec; none is built with the encoder.
+
+    use nv_stx_telemetry::audit::decode;
+
+    /// One golden vector: its exact bytes and its expectation lines.
+    fn vector(name: &str) -> (Vec<u8>, Vec<String>) {
+        let path = format!(
+            "{}/../../schemas/telemetry/fixtures/audit/audit-event.v1.vectors.txt",
+            env!("CARGO_MANIFEST_DIR")
+        );
+        let text = fs::read_to_string(&path).unwrap_or_else(|e| panic!("{path}: {e}"));
+        let (mut bytes, mut expect, mut cur, mut found) = (Vec::new(), Vec::new(), false, false);
+        for line in text.lines() {
+            if line.starts_with('#') || line.trim().is_empty() {
+                continue;
+            }
+            if let Some(n) = line.strip_prefix("== ") {
+                cur = n == name;
+                found |= cur;
+                continue;
+            }
+            if !cur {
+                continue;
+            }
+            if let Some(hex) = line.strip_prefix("hex: ") {
+                for tok in hex.split_whitespace() {
+                    if let Some((h, n)) = tok.split_once('*') {
+                        let byte = u8::from_str_radix(h, 16).unwrap();
+                        bytes.extend(std::iter::repeat_n(byte, n.parse::<usize>().unwrap()));
+                    } else {
+                        for i in (0..tok.len()).step_by(2) {
+                            bytes.push(u8::from_str_radix(&tok[i..i + 2], 16).unwrap());
+                        }
+                    }
+                }
+            } else {
+                expect.push(line.to_owned());
+            }
+        }
+        assert!(found && !bytes.is_empty(), "harness: no vector {name}");
+        (bytes, expect)
+    }
+
+    /// The node the J1 vectors' streams are scoped to (`stream.scope.node_id=6e64…01` in the vectors file).
+    const VNODE: [u8; 16] = [0x6e, 0x64, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 1];
+
+    /// The decoded golden vector `name`; a J1 vector is checked to be scoped to `Node(VNODE)`.
+    fn event(name: &str) -> DecodedAuditEvent {
+        let (bytes, expect) = vector(name);
+        let ev = decode(&bytes).unwrap_or_else(|e| panic!("harness: {name}: {e}"));
+        assert_eq!(
+            ev.bytes(),
+            bytes.as_slice(),
+            "harness: decode keeps the bytes"
+        );
+        if expect.iter().any(|l| l == "stream.stream_kind=4") {
+            assert!(
+                expect
+                    .iter()
+                    .any(|l| l == "stream.scope.node_id=6e640000000000000000000000000001"),
+                "harness: {name} is scoped to VNODE"
+            );
+        }
+        ev
+    }
+
+    /// The J1 golden vector `name` with its `stream` (and nothing else) changed by byte surgery on the reference's
+    /// bytes: the stream scope's node set to `node` and the stream kind to `kind`. The stream field is found as the
+    /// one occurrence of `22 18 0a 14 08 02 12 10 <VNODE> 10 04` (field 4; scope kind Node with its 16-byte node_id;
+    /// stream_kind J1); lengths are unchanged, and the result is decoded by the codec, never encoded.
+    fn restream(name: &str, node: [u8; 16], kind: StreamKind) -> DecodedAuditEvent {
+        let mut b = vector(name).0;
+        let mut pat = vec![0x22, 0x18, 0x0a, 0x14, 0x08, 0x02, 0x12, 0x10];
+        pat.extend_from_slice(&VNODE);
+        pat.extend_from_slice(&[0x10, 0x04]);
+        let at: Vec<usize> = b
+            .windows(pat.len())
+            .enumerate()
+            .filter(|(_, w)| *w == pat.as_slice())
+            .map(|(i, _)| i)
+            .collect();
+        assert_eq!(at.len(), 1, "harness: one J1 node stream field in {name}");
+        b[at[0] + 8..at[0] + 24].copy_from_slice(&node);
+        b[at[0] + 25] = u8::try_from(kind as i32).unwrap();
+        let ev = decode(&b).unwrap_or_else(|e| panic!("harness: {name} restreamed: {e}"));
+        let stream = ev.event().stream.as_ref().unwrap();
+        assert_eq!(stream.stream_kind, kind as i32, "harness: restreamed kind");
+        assert_eq!(
+            stream.scope.as_ref().unwrap().node_id,
+            node,
+            "harness: restreamed node"
+        );
+        ev
+    }
+
+    /// An audit share of 100,000 bytes: `mutation-floor` from 90,000 bytes used, `recovery-floor` from 98,000.
+    const B100K: Budgets = Budgets {
+        journal: JOURNAL_BUDGET,
+        audit: 100_000,
+        reserve: 10_000,
+    };
+
+    /// Charges `bytes` of audit frames to the audit share in ordinary batches of at most 60,000 bytes each.
+    fn charge_audit(s: &mut Store, mut bytes: usize) {
+        while bytes > 0 {
+            let n = bytes.min(60_000);
+            assert!(n >= HEADER_LEN, "harness: a frame is at least its header");
+            s.append_batch(&[aud(n - HEADER_LEN)]).unwrap();
+            bytes -= n;
+        }
+    }
+
+    /// DENY: an event of another stream is not the J1 writer's to record: the S1 golden `s3-access-denied`, and the J1
+    /// refusal vector moved to S1 with its scope still this node; nothing is written. PRESERVE: the
+    /// `kind-local-only-refused` golden is one frame with both batch flags and bit1, at the next seq, holding the
+    /// vector's exact bytes, charged 32 + 251 bytes to the audit share and nothing to the journal share, acknowledged
+    /// after its own `fdatasync`, in a `log-` segment (nothing else appears), and found again after a reopen.
+    #[test]
+    fn ct_dep_85_an_event_outside_a_mutation_is_a_one_frame_batch() {
+        let d = tmp("event");
+        let ev = event("kind-local-only-refused");
+        assert_eq!(ev.bytes().len(), 251, "harness: the vector");
+        let mut s = Store::open_with_budgets(&d.0, VNODE, BUDGETS).unwrap(); // a fresh directory: never contended
+        s.append_batch(&batch(1, 10)).unwrap();
+        let s1 = event("s3-access-denied");
+        assert_eq!(
+            s1.event().stream.as_ref().unwrap().stream_kind,
+            StreamKind::S1 as i32,
+            "harness: an S1 event"
+        );
+        assert_refused(&mut s, &d.0, invalid, |s| s.append_audit_event(&s1));
+        let s1_here = restream("kind-local-only-refused", VNODE, StreamKind::S1);
+        assert_refused(&mut s, &d.0, invalid, |s| s.append_audit_event(&s1_here));
+        let (last, before) = (s.frames().last().unwrap().seq, s.usage());
+        let seq = s.append_audit_event(&ev).unwrap();
+        assert_eq!(seq, last + 1);
+        let f = s.frames().last().unwrap().clone();
+        assert_eq!(f.seq, seq);
+        assert_eq!(
+            f.flags,
+            FLAG_BATCH_START | FLAG_BATCH_END | FLAG_AUDIT,
+            "one frame: both batch flags and bit1"
+        );
+        assert_eq!((f.record_type, f.payload_version), (AUDIT_RECORD, 1));
+        assert_eq!(f.payload, ev.bytes());
+        assert_eq!(s.syncs(), 2, "acknowledged after its own fdatasync");
+        let u = s.usage();
+        assert_eq!(
+            (u.journal_used, u.audit_used, u.reserve_used),
+            (before.journal_used, before.audit_used + 283, 0)
+        );
+        let names: Vec<String> = snapshot(&d.0).into_iter().map(|(n, _)| n).collect();
+        assert!(
+            names
+                .iter()
+                .all(|n| n == "journal.lock" || n.starts_with("log-")),
+            "{names:?}: only log- segments (audit- is t3c's)"
+        );
+        let frames = s.frames().to_vec();
+        drop(s);
+        let s = Store::open_settled(&d.0, VNODE).unwrap();
+        assert_eq!(s.read_only(), None);
+        assert_eq!(s.frames(), frames.as_slice());
+        assert_eq!(s.usage(), u);
+    }
+
+    /// PRESERVE (oracle: the vector's `reencode=lossy`, a member this build does not define): the stored payload is
+    /// the input byte for byte, before and after a reopen, so a re-encoding (which drops the member) cannot pass.
+    #[test]
+    fn ct_dep_85_the_stored_bytes_are_never_re_encoded() {
+        let d = tmp("event-bytes");
+        let (bytes, expect) = vector("unknown-kind-raw-member");
+        assert!(
+            expect.iter().any(|l| l == "reencode=lossy"),
+            "harness: the vector carries a member a re-encoding drops"
+        );
+        let ev = event("unknown-kind-raw-member");
+        let mut s = Store::open_with_budgets(&d.0, VNODE, BUDGETS).unwrap(); // a fresh directory: never contended
+        let seq = s.append_audit_event(&ev).unwrap();
+        assert_eq!(s.frames().last().unwrap().payload, bytes);
+        drop(s);
+        let s = Store::open_settled(&d.0, VNODE).unwrap();
+        let f = s.frames().iter().find(|f| f.seq == seq).unwrap();
+        assert_eq!(f.payload, bytes, "stored byte for byte");
+        let file = fs::read(logs(&d.0).pop().unwrap()).unwrap();
+        assert!(file.windows(bytes.len()).any(|w| w == bytes.as_slice()));
+    }
+
+    /// Q10 (a). DENY: at `mutation-floor` an ordinary mutation is refused; at `recovery-floor` the event is refused
+    /// with `AuditReserveFull` although its bytes fit the audit share, nothing is written and the reserve is
+    /// untouched. PRESERVE: at `mutation-floor` the event commits into the audit share; at `recovery-floor` a teardown
+    /// with its state and audit records still commits.
+    #[test]
+    fn ct_dep_85_events_pass_mutation_floor_not_recovery_floor() {
+        let d = tmp("event-floors");
+        let ev = event("kind-local-only-refused");
+        let mut s = Store::open_with_budgets(&d.0, VNODE, B100K).unwrap(); // a fresh directory: never contended
+        charge_audit(&mut s, 90_000);
+        assert_eq!(
+            s.audit_tier(),
+            ReserveTier::MutationFloor,
+            "harness: fixture tier"
+        );
+        assert_refused(&mut s, &d.0, reserve_full, |s| s.append_batch(&[state(10)]));
+        s.append_audit_event(&ev).unwrap();
+        assert_eq!(s.usage().audit_used, 90_283);
+        assert_eq!(s.usage().reserve_used, 0);
+        // to recovery-floor through a teardown, the one class that passes mutation-floor with state
+        s.append::<Teardown>(&[state(10), aud(98_000 - 90_283 - HEADER_LEN)])
+            .unwrap();
+        assert_eq!(s.usage().audit_used, 98_000);
+        assert_eq!(
+            s.audit_tier(),
+            ReserveTier::RecoveryFloor,
+            "harness: fixture tier"
+        );
+        let u = s.usage();
+        assert!(
+            u.audit_used + frame_cost(ev.bytes()) <= u.budgets.audit,
+            "harness: the event fits by bytes"
+        );
+        assert_refused(&mut s, &d.0, reserve_full, |s| s.append_audit_event(&ev));
+        assert_eq!(s.usage().reserve_used, 0);
+        s.append::<Teardown>(&[state(10), aud(10)]).unwrap();
+    }
+
+    /// Q10 (a), the shares only. DENY: at `mutation-floor` (900 of 1,000 bytes) the 283-byte event does not fit the
+    /// audit share and is refused with `AuditReserveFull`, the reserve untouched. PRESERVE: the same bytes as a
+    /// teardown's audit record commit into the reserve.
+    #[test]
+    fn ct_dep_85_an_event_never_spills_into_the_reserve() {
+        let d = tmp("event-reserve");
+        let ev = event("kind-local-only-refused");
+        let mut s = at_audit_on(&d.0, VNODE, SMALL, 900);
+        assert_eq!(
+            s.audit_tier(),
+            ReserveTier::MutationFloor,
+            "harness: fixture tier"
+        );
+        assert_refused(&mut s, &d.0, reserve_full, |s| s.append_audit_event(&ev));
+        assert_eq!(s.usage().reserve_used, 0);
+        s.append::<Teardown>(&[state(10), (AUDIT_RECORD, 1, ev.bytes().to_vec())])
+            .unwrap();
+        assert_eq!(s.usage().reserve_used, 900 + 283 - SMALL.audit);
+    }
+
+    /// A fresh store of [`VNODE`] with [`B100K`] whose audit share holds `audit` bytes and whose one segment is 100
+    /// bytes short of `SEGMENT_MAX`, so a 283-byte event must roll a new segment.
+    fn at_roll_boundary(d: &Path, audit: usize) -> Store {
+        let mut s = Store::open_with_budgets(d, VNODE, B100K).unwrap(); // a fresh directory: never contended
+        for _ in 0..15 {
+            s.append_batch(&[state(60_000)]).unwrap();
+        }
+        let len = fs::metadata(logs(d).pop().unwrap()).unwrap().len() as usize;
+        let filler = SEGMENT_MAX as usize - 100 - audit - len;
+        s.append_batch(&[state(filler - HEADER_LEN)]).unwrap();
+        charge_audit(&mut s, audit);
+        let segs = logs(d);
+        assert_eq!(segs.len(), 1, "harness: one segment");
+        assert_eq!(
+            fs::metadata(&segs[0]).unwrap().len(),
+            SEGMENT_MAX - 100,
+            "harness: 100 bytes short of a roll"
+        );
+        s
+    }
+
+    /// DENY: at `recovery-floor` and a roll boundary the event is refused and no segment appears (the tier is checked
+    /// before the roll). PRESERVE: at `mutation-floor` at the same boundary the event commits in a new segment, whose
+    /// `JournalHeader` takes seq n and the event n + 1; the reopen is writable (no seq gap) with the same frames.
+    #[test]
+    fn ct_dep_85_an_event_at_a_roll_boundary() {
+        let ev = event("kind-local-only-refused");
+        let d = tmp("event-roll-deny");
+        let mut s = at_roll_boundary(&d.0, 98_000);
+        assert_eq!(
+            s.audit_tier(),
+            ReserveTier::RecoveryFloor,
+            "harness: fixture tier"
+        );
+        assert_refused(&mut s, &d.0, reserve_full, |s| s.append_audit_event(&ev));
+        assert_eq!(logs(&d.0).len(), 1, "no segment appears");
+        drop(s);
+        let d = tmp("event-roll-preserve");
+        let mut s = at_roll_boundary(&d.0, 90_000);
+        assert_eq!(
+            s.audit_tier(),
+            ReserveTier::MutationFloor,
+            "harness: fixture tier"
+        );
+        let n = s.frames().last().unwrap().seq + 1;
+        let seq = s.append_audit_event(&ev).unwrap();
+        assert_eq!(logs(&d.0).len(), 2, "the event rolled a segment");
+        let tail = &s.frames()[s.frames().len() - 2..];
+        assert_eq!((tail[0].record_type, tail[0].seq), (JOURNAL_HEADER, n));
+        assert_eq!(
+            (tail[1].record_type, tail[1].seq, seq),
+            (AUDIT_RECORD, n + 1, n + 1)
+        );
+        let frames = s.frames().to_vec();
+        drop(s);
+        let s = Store::open_settled_with(&d.0, VNODE, B100K).unwrap();
+        assert_eq!(
+            s.read_only(),
+            None,
+            "no seq gap: the header and the event follow on"
+        );
+        assert_eq!(s.frames(), frames.as_slice());
+    }
+
+    /// PRESERVE: batch, event, batch, event take consecutive seqs, and a reopen recounts the same usage. DENY: a bit
+    /// flipped inside the first event's payload (data after it) makes the reopened journal read-only, appends and
+    /// events are refused, and the file is never rewritten.
+    #[test]
+    fn ct_dep_85_events_and_mutations_interleave() {
+        let d = tmp("event-interleave");
+        let ev = event("kind-local-only-refused");
+        let mut s = Store::open_settled(&d.0, VNODE).unwrap();
+        assert_eq!(s.append_batch(&batch(1, 10)).unwrap(), 4);
+        assert_eq!(s.append_audit_event(&ev).unwrap(), 5);
+        assert_eq!(s.append_batch(&batch(2, 10)).unwrap(), 8);
+        assert_eq!(s.append_audit_event(&ev).unwrap(), 9);
+        let seqs: Vec<u64> = s.frames().iter().map(|f| f.seq).collect();
+        assert_eq!(seqs, (1..=9).collect::<Vec<_>>());
+        let (frames, usage) = (s.frames().to_vec(), s.usage());
+        drop(s);
+        let s = Store::open_settled(&d.0, VNODE).unwrap();
+        assert_eq!(s.read_only(), None);
+        assert_eq!(s.frames(), frames.as_slice());
+        assert_eq!(s.usage(), usage, "the recount equals the running count");
+        drop(s);
+        let path = logs(&d.0).pop().unwrap();
+        let mut b = fs::read(&path).unwrap();
+        let at = b
+            .windows(ev.bytes().len())
+            .position(|w| w == ev.bytes())
+            .unwrap();
+        b[at + 100] ^= 0x40;
+        fs::write(&path, &b).unwrap();
+        let mut s = Store::open_settled(&d.0, VNODE).unwrap();
+        assert!(
+            matches!(
+                s.read_only(),
+                Some(ReadOnlyReason::Scan(recover::ReadOnly::Corruption { .. }))
+            ),
+            "{:?}",
+            s.read_only()
+        );
+        assert_eq!(
+            s.frames(),
+            &frames[..4],
+            "the frames before it, for diagnosis"
+        );
+        assert!(matches!(
+            s.append_batch(&batch(3, 10)),
+            Err(PersistError::ReadOnly)
+        ));
+        assert!(matches!(
+            s.append_audit_event(&ev),
+            Err(PersistError::ReadOnly)
+        ));
+        drop(s);
+        assert_eq!(
+            fs::read(&path).unwrap(),
+            b,
+            "a read-only journal is never touched"
+        );
+    }
+
+    /// Q16 (a). DENY: an event whose J1 stream is scoped to another node is `Invalid` with nothing written, on a store
+    /// of this node; and a store with no node yet (all-zero, which `NodeId::from_bytes` refuses: SEAM-02 §3.2) refuses
+    /// every audit-only event, since SEAM-18 defines no pre-claim J1 scope. PRESERVE: the same vector re-scoped to this
+    /// node commits, and the unclaimed store still takes a mutation.
+    #[test]
+    fn ct_dep_85_an_event_of_another_node_is_refused() {
+        let ev = event("kind-local-only-refused");
+        let d = tmp("event-node");
+        let mut s = Store::open_with_budgets(&d.0, NODE, BUDGETS).unwrap(); // a fresh directory: never contended
+        assert_refused(&mut s, &d.0, invalid, |s| s.append_audit_event(&ev));
+        let mine = restream("kind-local-only-refused", NODE, StreamKind::J1);
+        let seq = s.append_audit_event(&mine).unwrap();
+        assert_eq!(s.frames().last().unwrap().payload, mine.bytes());
+        assert_eq!(s.frames().last().unwrap().seq, seq);
+        let third = restream("kind-local-only-refused", [9; 16], StreamKind::J1);
+        assert_refused(&mut s, &d.0, invalid, |s| s.append_audit_event(&third));
+        drop(s);
+        let d = tmp("event-unclaimed");
+        let mut s = Store::open_with_budgets(&d.0, [0; 16], BUDGETS).unwrap(); // a fresh directory: never contended
+        for e in [&ev, &mine, &third] {
+            assert_refused(&mut s, &d.0, invalid, |s| s.append_audit_event(e));
+        }
+        s.append_batch(&batch(1, 10)).unwrap();
+    }
+
+    /// The A4 (b) shape checks of one store: each DENY refused `Invalid` with nothing written and rendered
+    /// `MGT_LOCAL_PERSIST_FAILED`; each PRESERVE commits.
+    fn recovery_shape(s: &mut Store, d: &Path, refusal: &Rec) {
+        let persist = nv_stx_errors::registry::lookup_name("MGT_LOCAL_PERSIST_FAILED")
+            .unwrap()
+            .code();
+        for recs in [vec![state(10)], vec![refusal.clone()]] {
+            assert_refused(s, d, invalid, |s| s.append::<Teardown>(&recs));
+            assert_refused(s, d, invalid, |s| s.append::<RecoveryAction>(&recs));
+        }
+        let e = s
+            .append::<RecoveryAction>(std::slice::from_ref(refusal))
+            .unwrap_err();
+        assert_eq!(e.code(PersistPhase::Append), persist);
+        s.append::<Teardown>(&[state(10), aud(10)]).unwrap();
+        s.append::<RecoveryAction>(&[state(10), refusal.clone()])
+            .unwrap();
+    }
+
+    /// nv-stx's A4 (b) ruling, widened for t3b (CT-DEP-85, the recovery-batch shape of the §3.20 budgets row; it also
+    /// keeps CT-DEP-10's unit half, audit-reserve part, honest about Recovery batches). DENY: a teardown or recovery
+    /// action with only state, or with only an audit record (the `kind-local-only-refused` vector, the refusal-record
+    /// shape), is `Invalid` at `normal` and at `recovery-floor`, nothing written, `MGT_LOCAL_PERSIST_FAILED` (Q15 (a)).
+    /// PRESERVE: with a state record and its audit record both commit at both tiers (a real teardown at
+    /// `recovery-floor`); an ordinary state-only batch and an ordinary audit-only batch still commit at `normal`.
+    #[test]
+    fn ct_dep_85_recovery_batches_carry_audit() {
+        let refusal: Rec = (
+            AUDIT_RECORD,
+            1,
+            event("kind-local-only-refused").bytes().to_vec(),
+        );
+        let d = tmp("recovery-shape-normal");
+        let mut s = Store::open_with_budgets(&d.0, NODE, SMALL).unwrap(); // a fresh directory: never contended
+        assert_eq!(s.audit_tier(), ReserveTier::Normal, "harness: fixture tier");
+        recovery_shape(&mut s, &d.0, &refusal);
+        assert_eq!(s.audit_tier(), ReserveTier::Normal, "harness: still normal");
+        s.append_batch(&[state(10)]).unwrap();
+        s.append_batch(std::slice::from_ref(&refusal)).unwrap();
+        drop(s);
+        let d = tmp("recovery-shape-floor");
+        let mut s = at_audit(&d.0, SMALL, 1000);
+        assert_eq!(
+            s.audit_tier(),
+            ReserveTier::RecoveryFloor,
+            "harness: fixture tier"
+        );
+        recovery_shape(&mut s, &d.0, &refusal);
+        assert!(
+            s.usage().reserve_used > 0,
+            "the recovery batches used the reserve"
+        );
+    }
+
+    /// #680 LOW-2: the roll's `JournalHeader` is charged to the journal share before the roll, as a 64-byte bound. The
+    /// bound is the worst case (a seq ≥ 2^32 takes a 9-byte CBOR head, so the header payload is 31 bytes and the frame
+    /// 63); at these seqs the real header frame is 55 bytes, so the DENY pins the bound, not the frame size. DENY: with
+    /// the batch's cost + 63 bytes left in the journal share at a roll boundary, the batch is `Budget` and no segment
+    /// appears. PRESERVE: with + 64 left it commits and rolls, and the journal share stays within its budget.
+    #[test]
+    fn the_roll_header_is_charged() {
+        let used = 55 + 17 * 60_032u64;
+        let cost = 30_032u64;
+        assert!(used + cost > SEGMENT_MAX, "harness: the batch rolls");
+        let fill = |d: &Path, journal: u64| {
+            let budgets = Budgets { journal, ..BUDGETS };
+            let mut s = Store::open_with_budgets(d, NODE, budgets).unwrap(); // a fresh directory: never contended
+            for _ in 0..17 {
+                s.append_batch(&[state(60_000)]).unwrap();
+            }
+            assert_eq!(s.usage().journal_used, used, "harness: header and fills");
+            assert_eq!(logs(d).len(), 1, "harness: one segment");
+            s
+        };
+        let d = tmp("roll-charge-deny");
+        let mut s = fill(&d.0, used + cost + 63);
+        assert_refused(&mut s, &d.0, budget, |s| s.append_batch(&[state(30_000)]));
+        assert_eq!(logs(&d.0).len(), 1);
+        drop(s);
+        let d = tmp("roll-charge-preserve");
+        let journal = used + cost + 64;
+        let mut s = fill(&d.0, journal);
+        s.append_batch(&[state(30_000)]).unwrap();
+        assert_eq!(logs(&d.0).len(), 2, "it rolled");
+        let u = s.usage().journal_used;
+        assert_eq!(
+            u,
+            used + 55 + cost,
+            "the real header frame at this seq is 55 bytes"
+        );
+        assert!(u <= journal);
+    }
+
+    /// CT-DEP-08 on disk (SEAM-19 0.41). DENY: a CRC-valid `0x0100` frame without bit1, or a `0x8013` frame with it,
+    /// opens `ReadOnly(Scan(AuditFlagMismatch))` at that frame; appends and events are refused and the file stays
+    /// byte-identical. PRESERVE: the flag-correct twin opens writable with every frame.
+    #[test]
+    fn ct_dep_08_a_flag_mismatch_on_disk_opens_read_only() {
+        let both = FLAG_BATCH_START | FLAG_BATCH_END;
+        let frame = |seq: u64, record_type: u16, flags: u16| Frame {
+            flags,
+            seq,
+            record_type,
+            payload_version: 1,
+            payload: vec![0x11; 9],
+        };
+        let header = Frame {
+            flags: 0,
+            seq: 1,
+            record_type: JOURNAL_HEADER,
+            payload_version: 1,
+            payload: header_payload(&VNODE, 1),
+        };
+        let cases = [
+            ("0x0100 without bit1", AUDIT_RECORD, 0, FLAG_AUDIT),
+            ("0x8013 with bit1", 0x8013, FLAG_AUDIT, 0),
+        ];
+        for (what, ty, wrong, right) in cases {
+            let write = |d: &Path, bits: u16| -> (PathBuf, Vec<u8>, Vec<Frame>) {
+                fs::create_dir_all(d).unwrap();
+                let frames = vec![
+                    header.clone(),
+                    frame(2, 0x8013, both),
+                    frame(3, ty, both | bits),
+                    frame(4, 0x8013, both),
+                ];
+                let b: Vec<u8> = frames.iter().flat_map(|f| f.encode().unwrap()).collect();
+                let path = d.join("log-0000000000000001.nvj");
+                fs::write(&path, &b).unwrap();
+                (path, b, frames)
+            };
+            let d = tmp("flag-mismatch");
+            let (path, b, frames) = write(&d.0, wrong);
+            let mut s = Store::open_settled(&d.0, VNODE).unwrap();
+            let offset = frames[..2]
+                .iter()
+                .map(|f| HEADER_LEN + f.payload.len())
+                .sum();
+            assert_eq!(
+                s.read_only(),
+                Some(&ReadOnlyReason::Scan(
+                    recover::ReadOnly::AuditFlagMismatch { segment: 0, offset }
+                )),
+                "{what}"
+            );
+            assert_eq!(
+                s.frames(),
+                &frames[..2],
+                "{what}: the frames before it kept"
+            );
+            assert!(matches!(
+                s.append_batch(&batch(1, 10)),
+                Err(PersistError::ReadOnly)
+            ));
+            assert!(matches!(
+                s.append_audit_event(&event("kind-local-only-refused")),
+                Err(PersistError::ReadOnly)
+            ));
+            drop(s);
+            assert_eq!(fs::read(&path).unwrap(), b, "{what}: never rewritten");
+            let d = tmp("flag-match");
+            let (_, _, frames) = write(&d.0, right);
+            let s = Store::open_settled(&d.0, VNODE).unwrap();
+            assert_eq!(s.read_only(), None, "{what}: the twin is writable");
+            assert_eq!(s.frames(), frames.as_slice());
         }
     }
 }

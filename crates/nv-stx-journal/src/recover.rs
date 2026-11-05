@@ -11,9 +11,14 @@
 //! - A `batch_end` with no open batch breaks batch nesting the same way as a nested `batch_start`.
 //! - An open batch at the end of a segment other than the last is a batch spanning segments, which the append rule
 //!   forbids.
+//! - (SEAM-19 0.41) The audit bit (bit1) is set on exactly the `0x0100` frames. A frame whose bit1 disagrees with its
+//!   type passed both CRCs, so it was written that way: it is corruption, never a torn write, and makes the journal
+//!   read-only wherever it is, inside an unfinished batch at the tail included (never truncated as torn). The same
+//!   bytes with consistent flags in a torn tail are still truncated.
 
 use crate::frame::{
-    CRITICAL, Decoded, FLAG_BATCH_END, FLAG_BATCH_START, Frame, JOURNAL_HEADER, decode,
+    AUDIT_RECORD, CRITICAL, Decoded, FLAG_AUDIT, FLAG_BATCH_END, FLAG_BATCH_START, Frame,
+    JOURNAL_HEADER, decode,
 };
 
 /// The append-only §3.20 record-type registry this version knows.
@@ -65,6 +70,14 @@ pub enum ReadOnly {
     UnknownCritical {
         /// The unknown record type.
         record_type: u16,
+    },
+    /// (SEAM-19 0.41) A CRC-valid frame whose audit bit (bit1) disagrees with its type: a `0x0100` frame without it,
+    /// or another type with it.
+    AuditFlagMismatch {
+        /// Segment index, oldest first.
+        segment: usize,
+        /// Byte offset of the frame in the segment.
+        offset: usize,
     },
 }
 
@@ -130,6 +143,17 @@ pub fn scan(segments: &[&[u8]]) -> Recovery {
                         return ro(
                             ReadOnly::UnknownCritical {
                                 record_type: f.record_type,
+                            },
+                            frames,
+                        );
+                    }
+                    // SEAM-19 INV-DEP-09: bit1 marks exactly the 0x0100 frames (§3.20, 0.41); a CRC-valid frame that
+                    // disagrees is corruption, read-only even inside an unfinished tail batch, never truncated
+                    if (f.flags & FLAG_AUDIT != 0) != (f.record_type == AUDIT_RECORD) {
+                        return ro(
+                            ReadOnly::AuditFlagMismatch {
+                                segment: i,
+                                offset: off,
                             },
                             frames,
                         );
@@ -260,7 +284,8 @@ mod tests {
             f(2, 0x8013, BOTH),
             f(3, 0x8021, START),
             f(4, 0x0040, NONE),
-            f(5, 0x0100, END),
+            // every 0x0100 frame carries bit1 (the store's writer sets it since t3a; 0.41 makes a mismatch read-only)
+            f(5, AUDIT_RECORD, END | FLAG_AUDIT),
         ];
         let b = vec![
             f(6, JOURNAL_HEADER, NONE),
@@ -443,6 +468,100 @@ mod tests {
             f(2, 0x8013, FLAG_SNAPSHOT),
         ]);
         assert_eq!(run(&[snap]).state, State::Writable);
+    }
+
+    /// CT-DEP-08 (SEAM-19 0.41, the bit1 rule; nv-stx rulings Q4 and Q13). DENY: a `0x0100` frame without bit1 and a
+    /// `0x8013` frame with it, each mid-file and each inside an unfinished batch at the tail (whose last frame is torn),
+    /// make the journal `ReadOnly(AuditFlagMismatch)` at that frame, with the frames committed before it kept and no
+    /// truncation. PRESERVE: the same journals with correct bits are writable with every frame, and the tail case is
+    /// truncated as a torn tail, as before.
+    #[test]
+    fn ct_dep_08_audit_flag_must_match_the_type() {
+        let at = |frames: &[Frame], k: usize| seg(&frames[..k]).len();
+        // (type, flags) of the frame under test, wrong and right
+        let cases = [
+            ("0x0100 without bit1", AUDIT_RECORD, 0, FLAG_AUDIT),
+            ("0x8013 with bit1", 0x8013, FLAG_AUDIT, 0),
+        ];
+        for (what, ty, wrong, right) in cases {
+            // mid-file: a one-frame batch with complete batches before and after it
+            let mid = |bits: u16| {
+                vec![
+                    f(1, JOURNAL_HEADER, NONE),
+                    f(2, 0x8013, BOTH),
+                    f(3, ty, BOTH | bits),
+                    f(4, 0x8013, BOTH),
+                ]
+            };
+            let bad = mid(wrong);
+            let r = run(&[seg(&bad)]);
+            assert_eq!(
+                r.state,
+                State::ReadOnly(ReadOnly::AuditFlagMismatch {
+                    segment: 0,
+                    offset: at(&bad, 2)
+                }),
+                "{what}, mid-file"
+            );
+            assert_eq!(r.frames, bad[..2].to_vec(), "{what}: earlier frames kept");
+            assert_eq!(r.truncate, None, "{what}: a read-only journal is never cut");
+            let good = mid(right);
+            assert_eq!(
+                run(&[seg(&good)]),
+                Recovery {
+                    frames: good.clone(),
+                    state: State::Writable,
+                    truncate: None
+                },
+                "{what}, mid-file PRESERVE"
+            );
+            // the tail: an unfinished batch whose middle frame is the one under test and whose last frame is torn
+            let tail = |bits: u16| {
+                vec![
+                    f(1, JOURNAL_HEADER, NONE),
+                    f(2, 0x8013, BOTH),
+                    f(3, 0x8021, START),
+                    f(4, ty, bits),
+                    f(5, 0x0040, NONE),
+                ]
+            };
+            let torn = |frames: &[Frame]| {
+                let mut b = seg(frames);
+                b.truncate(b.len() - 2);
+                b
+            };
+            let bad = tail(wrong);
+            let r = run(&[torn(&bad)]);
+            assert_eq!(
+                r.state,
+                State::ReadOnly(ReadOnly::AuditFlagMismatch {
+                    segment: 0,
+                    offset: at(&bad, 3)
+                }),
+                "{what}, in an unfinished tail batch: corruption, never a torn write"
+            );
+            assert_eq!(r.frames, bad[..2].to_vec(), "{what}: committed frames kept");
+            assert_eq!(r.truncate, None, "{what}: never truncated as torn");
+            let good = tail(right);
+            let r = run(&[torn(&good)]);
+            assert_eq!(
+                (r.state, r.truncate),
+                (State::Writable, Some((0, at(&good, 2)))),
+                "{what}: the consistent twin is a torn tail, cut with its batch"
+            );
+            assert_eq!(r.frames, good[..2].to_vec());
+            // the same, with the frame under test in a second segment (the offset is per segment)
+            let first = vec![f(1, JOURNAL_HEADER, NONE), f(2, 0x8013, BOTH)];
+            let second = vec![f(3, JOURNAL_HEADER, NONE), f(4, ty, BOTH | wrong)];
+            assert_eq!(
+                run(&[seg(&first), seg(&second)]).state,
+                State::ReadOnly(ReadOnly::AuditFlagMismatch {
+                    segment: 1,
+                    offset: at(&second, 1)
+                }),
+                "{what}, second segment"
+            );
+        }
     }
 
     /// No input panics, and no committed frame ever belongs to a batch that lost its `batch_end`: every prefix

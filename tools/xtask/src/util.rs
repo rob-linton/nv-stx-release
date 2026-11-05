@@ -88,6 +88,27 @@ pub fn walk_all(dir: &Path) -> Vec<PathBuf> {
     walk_skipping(dir, &[".git"])
 }
 
+/// Every symlink under `dir` (sorted), never followed, skipping only `.git`. `walk` and `walk_all` leave symlinks out;
+/// a gate that must not skip anything silently reports these instead.
+pub fn symlinks_under(dir: &Path) -> Vec<PathBuf> {
+    let mut out = Vec::new();
+    let mut stack = vec![dir.to_path_buf()];
+    while let Some(d) = stack.pop() {
+        let Ok(rd) = std::fs::read_dir(&d) else {
+            continue;
+        };
+        for e in rd.flatten() {
+            match e.file_type() {
+                Ok(t) if t.is_symlink() => out.push(e.path()),
+                Ok(t) if t.is_dir() && e.file_name() != ".git" => stack.push(e.path()),
+                _ => {}
+            }
+        }
+    }
+    out.sort();
+    out
+}
+
 fn walk_skipping(dir: &Path, skip: &[&str]) -> Vec<PathBuf> {
     let mut out = Vec::new();
     let mut stack = vec![dir.to_path_buf()];

@@ -449,6 +449,11 @@ pub struct RunRecord {
     /// fixture"); required for `HarnessFailure` unless a probe or guard already makes the run NoData.
     #[serde(default)]
     pub harness_failure: Option<String>,
+    /// IP accounting per unit over the run, from the guard's result (SEAM-19 §3.23, INV-DEP-67; SEAM-01 0.65): each
+    /// window's two readings and its delta, which [`validate`] re-derives. Optional; absent keeps the earlier meaning
+    /// (nothing was read).
+    #[serde(default, skip_serializing_if = "std::collections::BTreeMap::is_empty")]
+    pub ip_accounting: std::collections::BTreeMap<String, crate::guard::IpWindow>,
 }
 
 /// Result of [`validate`].
@@ -595,6 +600,18 @@ pub fn validate(r: &RunRecord) -> Verdict {
     // SEAM-01 INV-WS-48: one purpose per record.
     for m in purpose_errors(r.purpose, &r.ct_ids, &r.qualifies) {
         err(m);
+    }
+    // SEAM-19 INV-DEP-67: a recorded IP window's delta is the one its readings give (one invocation, end - start, no
+    // decrease), never taken on trust.
+    for (unit, w) in &r.ip_accounting {
+        if !crate::guard::ip_unit_allowed(unit, &r.run_id) {
+            err(format!(
+                "ip_accounting {unit}: neither an nv-stx unit or slice nor a unit this run created"
+            ));
+        }
+        for m in crate::guard::ip_window_errors(unit, w) {
+            err(m);
+        }
     }
     if !is_hex(&r.source_revision, 40) {
         err("source_revision is not a 40-character lower-case git SHA".to_owned());
@@ -1427,6 +1444,12 @@ mod tests {
         match v {
             Value::Object(m) => {
                 for (k, x) in m {
+                    // A map keyed by unit name: every key is one schema path, `*` (`additionalProperties`).
+                    let k = if at == "/ip_accounting" {
+                        "*"
+                    } else {
+                        k.as_str()
+                    };
                     let p = format!("{at}/{k}");
                     out.insert(p.clone());
                     keys(x, &p, out);
@@ -1464,6 +1487,11 @@ mod tests {
         if let Some(i) = s.get("items") {
             schema_keys(i, root, &format!("{at}[]"), out);
         }
+        if let Some(a) = s.get("additionalProperties").filter(|a| a.is_object()) {
+            let path = format!("{at}/*");
+            out.insert(path.clone());
+            schema_keys(a, root, &path, out);
+        }
     }
 
     fn full_record() -> RunRecord {
@@ -1494,6 +1522,27 @@ mod tests {
         r.artifacts[0].build_id = Some("ab".into());
         r.topology[0].fabric = Some("p0-p1".into());
         r.fixtures[0].seed = Some("1".into());
+        // Both shapes of every IP sample and delta, each window consistent with its readings.
+        let c = |n| crate::guard::IpCounters {
+            egress_packets: n,
+            ingress_packets: n,
+            egress_bytes: n,
+            ingress_bytes: n,
+        };
+        let read = |n| crate::guard::IpSample::Read {
+            invocation_id: "i1".into(),
+            counters: c(n),
+        };
+        let gone = || crate::guard::IpSample::Unavailable {
+            reason: "not-loaded".into(),
+        };
+        r.ip_accounting = [
+            ("nvstx.slice", crate::guard::ip_window(read(3), read(5))),
+            ("nv-stx-x.service", crate::guard::ip_window(gone(), gone())),
+        ]
+        .into_iter()
+        .map(|(u, w)| (u.to_owned(), w))
+        .collect();
         for list in [&mut r.health_pre, &mut r.health_post] {
             list.push(ProbeRecord {
                 name: "x".into(),
@@ -1540,6 +1589,7 @@ mod tests {
             "fault_injection",
             "card_clock",
             "harness_failure",
+            "ip_accounting",
         ];
         let top: BTreeSet<&str> = schema["properties"]
             .as_object()
@@ -1596,6 +1646,38 @@ mod tests {
         assert_eq!(target_enum("host_class"), HOST_CLASSES);
         assert_eq!(target_enum("virtualization"), VIRTUALIZATION);
         assert_eq!(target_enum("write_cache"), WRITE_CACHE);
+    }
+
+    /// SEAM-19 INV-DEP-67: a record carries IP windows only for nv-stx units and slices or the run's own units.
+    #[test]
+    fn ip_accounting_keys_are_nv_stx_units_or_the_runs_own() {
+        let base = parse(&fault_run()).unwrap();
+        assert!(validate(&base).is_valid(), "{:?}", validate(&base));
+        let gone = || crate::guard::IpSample::Unavailable {
+            reason: "not-loaded".into(),
+        };
+        let with = |unit: String| {
+            let mut r = base.clone();
+            r.ip_accounting = [(unit, crate::guard::ip_window(gone(), gone()))].into();
+            validate(&r)
+        };
+        let own = format!("run-{}-pc.service", base.run_id);
+        for good in [
+            "nvstx.slice".to_owned(),
+            "nv-stx-agent.service".to_owned(),
+            own,
+        ] {
+            assert!(
+                with(good.clone()).is_valid(),
+                "{good}: {:?}",
+                with(good.clone())
+            );
+        }
+        let v = with("kubelet.service".into());
+        assert!(
+            v.errors.len() == 1 && v.errors[0].starts_with("ip_accounting kubelet.service"),
+            "{v:?}"
+        );
     }
 
     /// A generic-host record built from the valid card fixture: an x86_64 metal host, no card.

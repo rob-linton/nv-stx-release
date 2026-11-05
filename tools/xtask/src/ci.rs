@@ -5,7 +5,7 @@
 //! pre-flight set, no compile step). No selection runs every step of [`STEPS`] in order, as before.
 
 use crate::deps::FUZZ_DENY;
-use crate::evidence::has_manifest;
+use crate::evidence::manifests_counted;
 use crate::util::{run_capture, run_status, walk};
 use anyhow::{Result, bail};
 use std::path::Path;
@@ -363,10 +363,22 @@ pub fn run(root: &Path, o: &Opts) -> Result<bool> {
             );
         }
         let need = crate::evidence::manifest_required_given(&changed, pure);
-        let manifest_ok = !need || has_manifest(&changed);
+        let counted = manifests_counted(root, &changed);
+        // printed on every run, so a log shows that the check ran and what it counted
+        println!(
+            "  CT-WS-16: {} changed file(s); manifest(s) counted: {}",
+            changed.len(),
+            if counted.is_empty() {
+                "none".to_owned()
+            } else {
+                counted.join(", ")
+            }
+        );
+        let manifest_ok = !need || !counted.is_empty();
         if !manifest_ok {
             println!(
-                "  error: CT-WS-16: this change touches Rust, schemas, native code or seam documents but adds no evidence/verification/*.json"
+                "  error: CT-WS-16: this change touches Rust, schemas, native code or seam documents but adds no verification manifest (a changed .json under evidence/verification/ counts only if it exists, is no symlink and carries the schema {})",
+                crate::evidence::VERIFICATION_MANIFEST
             );
         }
         Ok(manifest_ok)

@@ -63,8 +63,13 @@ pub fn publish(root: &Path, mut rec: RunRecord, blobs: &[Blob]) -> Result<PathBu
         e.push(format!("run_id `{}` is not [A-Za-z0-9._-]+", rec.run_id));
     }
     for b in blobs {
-        if !safe_name(&b.name) || b.name == "run-record.json" {
-            e.push(format!("blob name `{}` is invalid or reserved", b.name));
+        // SEAM-01 INV-WS-39: raw JSON is published as `<name>.json.raw`, as `publish_bundle` does, so `cargo xtask
+        // evidence validate` never has to tell a raw file from a record by name (SEAM-01 0.65).
+        if !safe_name(&b.name) || b.name == "run-record.json" || b.name.ends_with(".json") {
+            e.push(format!(
+                "blob name `{}` is invalid, reserved, or ends in .json (publish raw JSON as .json.raw)",
+                b.name
+            ));
         }
     }
     if !e.is_empty() {
@@ -227,16 +232,24 @@ mod tests {
             bytes: vec![b'x'; 2 << 20],
         };
         let small = Blob {
+            name: "result.json.raw".into(),
+            bytes: b"{}".to_vec(),
+        };
+        // DENY: a bare .json blob would be read as a record by `evidence validate`; nothing is written.
+        let bare = Blob {
             name: "result.json".into(),
             bytes: b"{}".to_vec(),
         };
+        let err = publish(&r, record(), &[bare]).unwrap_err();
+        assert!(err[0].contains("ends in .json"), "{err:?}");
+        assert!(!r.join("evidence/runs/fx-publish").exists());
         let dir = publish(&r, record(), &[big.clone(), small]).unwrap();
         assert!(
             dir.join("lfs/samples.jsonl").is_file(),
             "2 MiB goes to lfs/"
         );
         assert!(
-            dir.join("result.json").is_file(),
+            dir.join("result.json.raw").is_file(),
             "small stays outside lfs/"
         );
         let rec: serde_json::Value =

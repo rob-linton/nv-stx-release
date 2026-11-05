@@ -2073,6 +2073,43 @@ pub fn assemble(plan: &RunPlan, x: &Execution) -> RunRecord {
         }
         _ => outcome,
     };
+    // SEAM-19 INV-DEP-67: every unit the plan listed has a window in the guard's result, and each delta is the one its
+    // readings give. A missing or inconsistent window is a guard defect, so the run is a harness failure, never a
+    // measurement.
+    let ip_accounting = x
+        .guard
+        .as_ref()
+        .map(|g| g.ip_accounting.clone())
+        .unwrap_or_default();
+    let ip_errors: Vec<String> = if x.guard.is_some() {
+        plan.guard
+            .ip_accounting_units
+            .iter()
+            .filter(|u| !ip_accounting.contains_key(*u))
+            .map(|u| format!("ip_accounting {u}: no window in the guard result"))
+            .chain(
+                ip_accounting
+                    .iter()
+                    .filter(|(u, _)| !plan.guard.ip_accounting_units.contains(u))
+                    .map(|(u, _)| format!("ip_accounting {u}: not listed in the definition")),
+            )
+            .chain(
+                ip_accounting
+                    .iter()
+                    .flat_map(|(u, w)| crate::guard::ip_window_errors(u, w)),
+            )
+            .collect()
+    } else {
+        Vec::new()
+    };
+    let outcome = if ip_errors.is_empty() {
+        outcome
+    } else {
+        let why = ip_errors.join("; ");
+        post.push(probe("ip-accounting", false, why.clone()));
+        harness_failure.get_or_insert(format!("card-guard: {why}"));
+        Outcome::HarnessFailure
+    };
     RunRecord {
         schema: RUN_RECORD.to_owned(),
         run_id: plan.run_id.clone(),
@@ -2112,6 +2149,11 @@ pub fn assemble(plan: &RunPlan, x: &Execution) -> RunRecord {
             sync: "set-from-host".into(),
         }),
         harness_failure,
+        ip_accounting: if ip_errors.is_empty() {
+            ip_accounting
+        } else {
+            std::collections::BTreeMap::new()
+        },
     }
 }
 
@@ -2413,6 +2455,103 @@ mod tests {
             Ok(b"\x7fELF-binary".to_vec())
         });
         assert_eq!(assemble(&plan(), &x).outcome, Outcome::Pass);
+    }
+
+    /// SEAM-19 INV-DEP-67, SEAM-01 0.65: the guard's IP windows reach the run record when every listed unit has one
+    /// whose delta its readings give; a missing, unlisted or forged window is a harness failure and is not recorded.
+    #[test]
+    fn ip_accounting_windows_reach_the_record_only_when_complete_and_consistent() {
+        let read = |inv: &str, n: u64| {
+            format!(
+                r#"{{"status":"read","invocation_id":"{inv}","counters":{{"egress_packets":{n},"ingress_packets":{n},"egress_bytes":{n},"ingress_bytes":{n}}}}}"#
+            )
+        };
+        let window = |delta: &str| {
+            format!(
+                r#"{{"start":{},"end":{},"delta":{delta}}}"#,
+                read("i1", 3),
+                read("i1", 5)
+            )
+        };
+        let good = r#"{"status":"measured","counters":{"egress_packets":2,"ingress_packets":2,"egress_bytes":2,"ingress_bytes":2}}"#;
+        let forged = r#"{"status":"measured","counters":{"egress_packets":0,"ingress_packets":0,"egress_bytes":0,"ingress_bytes":0}}"#;
+        let mut p = plan();
+        p.guard.ip_accounting_units = vec!["nvstx.slice".into()];
+        let run_with = |ip: Option<String>| {
+            let mut f = fake(DONE);
+            let line = guard_line(DONE, &[]);
+            let line = match &ip {
+                Some(ip) => line.replace(
+                    r#""last_samples":[]}"#,
+                    &format!(r#""last_samples":[],"ip_accounting":{ip}}}"#),
+                ),
+                None => line,
+            };
+            f.guard_lines = vec!["card-guard: starting".into(), line];
+            let x = execute(&p, &mut f, &FixedClock, &|_| Ok(b"\x7fELF-binary".to_vec()));
+            assemble(&p, &x)
+        };
+        // PRESERVE: a consistent window for the listed unit passes and is in the record, which validates.
+        let mut r = run_with(Some(format!(r#"{{"nvstx.slice":{}}}"#, window(good))));
+        assert_eq!(r.outcome, Outcome::Pass, "{r:?}");
+        r.secrets_removed = true; // as publish leaves it
+        assert!(validate(&r).is_valid(), "{:?}", validate(&r));
+        assert!(matches!(
+            r.ip_accounting["nvstx.slice"].delta,
+            crate::guard::IpDelta::Measured { .. }
+        ));
+        // DENY: no window, an unlisted unit, a forged delta.
+        for ip in [
+            None,
+            Some(format!(
+                r#"{{"nvstx.slice":{},"kubelet.service":{}}}"#,
+                window(good),
+                window(good)
+            )),
+            Some(format!(r#"{{"nvstx.slice":{}}}"#, window(forged))),
+        ] {
+            let r = run_with(ip.clone());
+            assert_eq!(r.outcome, Outcome::HarnessFailure, "{ip:?}: {r:?}");
+            assert!(r.ip_accounting.is_empty(), "{ip:?}");
+            assert!(
+                r.health_post.iter().any(|h| h.name == "ip-accounting"),
+                "{ip:?}"
+            );
+        }
+        // PRESERVE: a guard that aborted before the workload answers with `not-run` windows (card-guard's `finish`),
+        // and the run keeps the abort's NoData; the IP check never turns it into a harness failure.
+        let not_run = r#"{"status":"unavailable","reason":"not-run"}"#;
+        let aborted = r#"{"kind":"Aborted","trigger":"nvme0-missing","source":"sysfs"}"#;
+        let mut f = fake(aborted);
+        f.guard_lines = vec![
+            "card-guard: starting".into(),
+            guard_line(aborted, &[]).replace(
+                r#""last_samples":[]}"#,
+                &format!(
+                    r#""last_samples":[],"ip_accounting":{{"nvstx.slice":{{"start":{not_run},"end":{not_run},"delta":{{"status":"unavailable","reason":"start:not-run"}}}}}}}}"#
+                ),
+            ),
+        ];
+        let x = execute(&p, &mut f, &FixedClock, &|_| Ok(b"\x7fELF-binary".to_vec()));
+        let r = assemble(&p, &x);
+        assert_eq!(r.outcome, Outcome::NoData, "{r:?}");
+        assert!(!r.health_post.iter().any(|h| h.name == "ip-accounting"));
+        // A recorded window is re-derived by the validator too: a forged one in a record is refused.
+        let mut r = run_with(Some(format!(r#"{{"nvstx.slice":{}}}"#, window(good))));
+        r.ip_accounting.get_mut("nvstx.slice").unwrap().delta =
+            serde_json::from_str(forged).unwrap();
+        r.secrets_removed = true;
+        let v = validate(&r);
+        assert!(
+            v.errors.len() == 1 && v.errors[0].starts_with("ip_accounting nvstx.slice"),
+            "{v:?}"
+        );
+        // A plan that lists no unit gets no field: the earlier record shape, byte for byte.
+        let x = execute(&plan(), &mut fake(DONE), &FixedClock, &|_| {
+            Ok(b"\x7fELF-binary".to_vec())
+        });
+        let r = assemble(&plan(), &x);
+        assert!(!serde_json::to_string(&r).unwrap().contains("ip_accounting"));
     }
 
     /// Scripted card: answers by matching the script text; records every script it was sent.

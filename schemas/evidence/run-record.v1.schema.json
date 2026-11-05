@@ -12,6 +12,33 @@
     "sha256": { "type": "string", "pattern": "^[0-9a-f]{64}$" },
     "opt_string": { "type": ["string", "null"] },
     "utc": { "type": "string", "pattern": "^[0-9]{4}-[0-9]{2}-[0-9]{2}T[0-9]{2}:[0-9]{2}:[0-9]{2}(\\.[0-9]+)?Z$" },
+    "ip_counters": {
+      "type": "object", "additionalProperties": false,
+      "required": ["egress_packets", "ingress_packets", "egress_bytes", "ingress_bytes"],
+      "properties": {
+        "egress_packets": { "type": "integer", "minimum": 0 }, "ingress_packets": { "type": "integer", "minimum": 0 },
+        "egress_bytes": { "type": "integer", "minimum": 0 }, "ingress_bytes": { "type": "integer", "minimum": 0 }
+      }
+    },
+    "ip_unavailable": {
+      "type": "object", "additionalProperties": false, "required": ["status", "reason"],
+      "properties": { "status": { "const": "unavailable" }, "reason": { "type": "string", "minLength": 1 } }
+    },
+    "ip_sample": {
+      "oneOf": [
+        { "type": "object", "additionalProperties": false, "required": ["status", "invocation_id", "counters"],
+          "properties": { "status": { "const": "read" }, "invocation_id": { "type": "string", "minLength": 1 },
+                          "counters": { "$ref": "#/$defs/ip_counters" } } },
+        { "$ref": "#/$defs/ip_unavailable" }
+      ]
+    },
+    "ip_delta": {
+      "oneOf": [
+        { "type": "object", "additionalProperties": false, "required": ["status", "counters"],
+          "properties": { "status": { "const": "measured" }, "counters": { "$ref": "#/$defs/ip_counters" } } },
+        { "$ref": "#/$defs/ip_unavailable" }
+      ]
+    },
     "probe": {
       "type": "object", "additionalProperties": false, "required": ["name", "result"],
       "properties": {
@@ -121,6 +148,17 @@
     "harness_failure": {
       "type": ["string", "null"],
       "description": "The driver or fixture failure behind a HarnessFailure outcome (SEAM-01 §3.20); only on HarnessFailure records."
+    },
+    "ip_accounting": {
+      "type": "object",
+      "description": "Optional (SEAM-01 0.65; SEAM-19 §3.23, INV-DEP-67): per unit, the guard's IP accounting readings before the workload and before the stop units, and the delta. `cargo xtask evidence validate` re-derives each delta: Measured only within one invocation and with no decreasing counter, otherwise Unavailable, never 0.",
+      "additionalProperties": {
+        "type": "object", "additionalProperties": false, "required": ["start", "end", "delta"],
+        "properties": {
+          "start": { "$ref": "#/$defs/ip_sample" }, "end": { "$ref": "#/$defs/ip_sample" },
+          "delta": { "$ref": "#/$defs/ip_delta" }
+        }
+      }
     }
   }
 }

@@ -5,7 +5,8 @@
 //! `ERR_OUTCOME_UNKNOWN`, §6 prose, 0.15).
 //! Variants arrive with the module that raises them: `s3cred` (§3.8), `local` (§3.4) and its login-attempt throttle
 //! `local::limiter` (§3.5.1, `RateLimited`), `token`/`session` (§3.7, the token and session codes) and
-//! `node::bootstrap` (§3.19, `BootstrapClosed`, and `OutcomeUnknown` passed through from its store).
+//! `node::bootstrap` (§3.19, `BootstrapClosed`, and `OutcomeUnknown` passed through from its store) and `windows`
+//! (§3.14, `DescriptorUnsupported`, 0.23).
 
 /// Why an authentication or authorization operation was refused.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -60,6 +61,10 @@ pub enum AuthError {
     /// wrong or malformed, or the node realm already has an administrator (§3.19; SEAM-17 §3.10.3). One answer for
     /// each, so a refused consume reveals nothing about the claim's state.
     BootstrapClosed,
+    /// `AUZ_DESCRIPTOR_UNSUPPORTED`: a Windows security descriptor is malformed or uses a form outside the supported
+    /// subset (§3.14 "Binary form (0.23)"). It is refused losslessly, never stripped: nothing is constructed and the
+    /// caller's bytes are unchanged. `windows::DescriptorError` carries the reason for diagnostics.
+    DescriptorUnsupported,
     /// No `AUZ_*` code: a store write or `fdatasync` failed after the batch may have reached the file
     /// (`local::StoreError::OutcomeUnknown`), so the operation may or may not have taken effect. Never answered as
     /// `AUZ_DEPENDENCY_UNAVAILABLE`, which promises nothing happened. The host renders it as SEAM-20
@@ -88,12 +93,13 @@ impl AuthError {
             Self::SessionRevoked => Some("AUZ_SESSION_REVOKED"),
             Self::PrincipalInactive => Some("AUZ_PRINCIPAL_INACTIVE"),
             Self::BootstrapClosed => Some("AUZ_BOOTSTRAP_CLOSED"),
+            Self::DescriptorUnsupported => Some("AUZ_DESCRIPTOR_UNSUPPORTED"),
             Self::OutcomeUnknown => None,
         }
     }
 
     /// Every variant, for the §6 table test.
-    pub const ALL: [AuthError; 16] = [
+    pub const ALL: [AuthError; 17] = [
         Self::CredentialUnknown,
         Self::CredentialRevoked,
         Self::ServiceNotAssigned,
@@ -109,6 +115,7 @@ impl AuthError {
         Self::SessionRevoked,
         Self::PrincipalInactive,
         Self::BootstrapClosed,
+        Self::DescriptorUnsupported,
         Self::OutcomeUnknown,
     ];
 }

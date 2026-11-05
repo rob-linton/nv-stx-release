@@ -228,7 +228,11 @@ source identity for budgets or authority [PROPOSED; ARCH untrusted forwarded hea
 
 The budget model (`PreAuthBudgets`, `SourceKey`, `PenaltyPolicy` in `crates/nv-stx-admission/src/preauth.rs`) is
 SEAM-21's (SEAM-21 §3.16); this seam owns the S3 listener's values below (SEAM-21 §1), and exhaustion of any of
-them raises SEAM-21 `ADM_PREAUTH_BUDGET` (kind `overloaded`, S3 `503 SlowDown`, §3.23) [PROPOSED].
+them raises SEAM-21 `ADM_PREAUTH_BUDGET` (kind `overloaded`, S3 `503 SlowDown`, §3.23) [PROPOSED]. The exception
+(0.4): the three protocol-limit rows "ClientHello declared length", "Client bytes before the handshake completes" and
+"Encrypted client bytes before the handshake completes" are not budgets that run out under load. They close with no
+alert and carry no error code (below), so a malformed client never enters the overload signals. SEAM-21 §3.16's rule
+reads with this exception (its owner is notified; SEAM-21 is not changed here).
 
 Proposed defaults (all [PROPOSED]; calibrate on BF3 in M0 and on BF4 before M1; configuration keys owned
 by SEAM-19; per-member values):
@@ -240,6 +244,9 @@ by SEAM-19; per-member values):
 | TLS handshakes in progress, aggregate | 2 x CPU cores reserved for TLS | handshakes | Queue up to 1,024 then refuse |
 | New handshakes per source | 100/s, burst 200 | handshakes | Refuse |
 | TLS handshake deadline | 10 | s | Close |
+| ClientHello declared length | 16,384 | bytes | Close with no alert (TCP RST), before any byte of the message beyond its record reaches the TLS stack; logged `client_hello_too_long`; no error code. Holds for every plaintext handshake message, the ClientHello after a HelloRetryRequest included |
+| Client bytes before the handshake completes | 33,800 = 2 × (ClientHello cap + 4) + 1,024 | bytes | Close with no alert (TCP RST); logged `handshake_bytes`; no error code |
+| Encrypted client bytes before the handshake completes | 1,024 | bytes | Close with no alert (TCP RST); logged `handshake_bytes`; no error code |
 | Request head read deadline (first byte to end of headers) | 30 | s | `400 RequestTimeout` or close |
 | Request line + target length | 16 | KiB | `400` / `414` style S3 error `InvalidURI` [PROPOSED code] |
 | Header block total | 16 | KiB | `400 RequestHeaderSectionTooLarge` [PROPOSED code; OD-S3-26] |
@@ -255,7 +262,222 @@ by SEAM-19; per-member values):
 | Idle keep-alive between requests | 60 | s | Close |
 | Body progress deadline | 60 s without any new body byte | s | `400 RequestTimeout`, staging abandoned |
 | Total body duration | no cap while progress continues and length ≤ declared | - | [ARCH] full advertised object size streams (MVP §7 L504) |
-| Pre-auth memory per connection | 64 | KiB | Close |
+| Pre-auth memory per connection, lb-owned | 36 | KiB | Close |
+| Pre-auth memory per connection, TLS stack | 60 | KiB | Close. A plaintext first flight split into several messages, and a post-handshake handshake message during the head read: bounded by construction; TLS heap share not measured (0.5: the held-bytes bound in the handshake and head phases, next row) |
+| rustls receive-buffer use before the SigV4 verdict (handshake and head read) | < 28,672 (`used`; keeps the buffer in the 32 KiB capacity class: 32,768 − 4,096, std's doubling step from rustls's 4,096 read size; derived) | bytes | Close with no alert (TCP RST); logged `handshake_bytes` (handshake) or `head_held_bytes` (head read); no error code [PROPOSED, 0.5]. Bounds the receive buffer's use only; the TLS heap total is construction only, unmeasured |
+| Pre-auth memory per connection, total | 96 | KiB | Close |
+
+**The ClientHello cap and the memory rows (0.4) [PROPOSED; calibrate on BF3 in M0].**
+
+*The cap.*
+- nv-stx-lb reads the first 9 bytes of the TLS stream itself (after the PROXY v2 header on `lb.s3.proxied`), inside
+  the handshake deadline: the record header and the handshake header of the first record. It hands them to the TLS
+  stack unchanged only if all of these hold:
+  - the record type is 22 (handshake);
+  - the legacy record version is 0x0301..=0x0303;
+  - the record holds at least the 4-byte handshake header;
+  - the handshake type is 1 (ClientHello);
+  - the declared length is at most 16,384 (2^14, one TLS plaintext record).
+- Any other first record is closed with no alert (a TCP reset) and logged as a pre-auth refusal under its reason:
+  `client_hello_too_long`, `not_handshake`, `record_version`, `split_header` or `not_client_hello` (counted once the
+  SEAM-18 metric row exists; today a log line only).
+  - No reason carries an error code. The cap is a protocol limit, like "Header block total", not a budget that runs
+    out under load: `ADM_PREAUTH_BUDGET` is kind `overloaded`, which tells a caller to retry, and would mix a
+    malformed client into the overload signals. Nothing is rendered in any case.
+- Why the check runs first: the TLS stack (rustls) joins a handshake message of up to 0xffff bytes across records
+  before it can refuse it. Without the cap, a ClientHello declaring 0xfff0 bytes held 103,328 requested bytes. With
+  the cap, a first ClientHello over it reaches no byte of the TLS stack.
+- Headroom: a post-quantum ClientHello (X25519MLKEM768 plus a classical share) is about 1.5-2 KiB, and stays under
+  about 6 KiB with ECH and a large PSK ticket. That is under the cap by a factor of more than 2.5 (INV-S3-09). A
+  resuming ClientHello counts its PSK extension against the cap: a client padded to the cap that adds a PSK is
+  refused `client_hello_too_long`.
+
+*The handshake-phase rows (0.4, nv-stx's ruling of 5 November 2026, options (A) and (A′)).* The first-record check
+alone left two ways to make rustls join a large message before authentication: the second ClientHello after a
+HelloRetryRequest (a first ClientHello whose only key share is for a group `tls.s3` does not offer), which is
+plaintext and was joined to 0xffff bytes (measured 100,478 TLS-stack bytes), and the client's encrypted second
+flight. Until rustls reports the handshake complete, nv-stx-lb follows the client's records itself (`Replay` in
+`serve/hello.rs`) and hands rustls at most the rest of the record it is reading:
+- **Client bytes before the handshake completes**: 2 × (cap + 4) + 1,024, derived from the cap in code (never a second
+  literal): two ClientHellos at the cap, each with its handshake header, plus room for record headers, the
+  ChangeCipherSpec and the client Finished. A legitimate HelloRetryRequest handshake with both ClientHellos at the cap
+  sends about 32,806 bytes.
+- **Every plaintext handshake message** declares at most the cap (refused `client_hello_too_long` in the read after
+  the record carrying its header).
+- **Encrypted client bytes before the handshake completes**: 1,024. `tls.s3` asks for no client certificate, so a
+  client's encrypted flight is its Finished alone (74 bytes as a TLS 1.3 record with SHA-384). It is decided on each
+  record's header, before rustls is handed the body. Early data counts under it. `tls.s3` accepts no 0-RTT
+  (`max_early_data_size = 0`; INV-S3-04, SEAM-12 INV-NET-06), and no early data is ever processed. rustls skips
+  rejected early data, so a client whose early data fits within the allowance beside its Finished (about 950 bytes)
+  falls back to 1-RTT. More than that is refused `handshake_bytes`.
+- Why per message and not only in total: rustls's receive buffer grows by `resize(used + 4,096)`, and the vector
+  doubles from 32 KiB to 64 KiB once a partial message passes 28,672 bytes. Measured with the total budget alone, a
+  second ClientHello declaring 28,600 bytes held 51,366 TLS-stack bytes and one declaring 29,000 held 100,518. The
+  two per-message bounds keep any one partial message at most the cap plus its header. What rustls holds at once,
+  across messages and records, is bounded by the held-bytes row (0.5, below).
+- The budget ends when rustls reports the handshake complete. After a whole encrypted record (the Finished) the next
+  read yields once, so tokio-rustls's handshake loop stops there and a request pipelined behind the Finished stays in
+  the socket, never in rustls, until the handshake is complete.
+
+*The held-bytes bound (0.5, [PROPOSED]; owner's ruling of 5 November 2026, fix (1), on 0.4's two open items).* From
+the first record until the head is read, nv-stx-lb follows the client's records (`Replay` in `serve/hello.rs`, its
+handshake phase and then its head phase) and bounds what rustls holds, with one tracker (`serve/held.rs`) created for
+the handshake and handed over to the head read:
+- **Record-granular reads in both phases.** rustls is handed at most the rest of the record it is reading. The head
+  is read from rustls one plaintext chunk at a time, and each take is reported before rustls reads again. Once the
+  head is complete the head phase ends; in P5-3d-0 no TLS read follows it.
+- **The charge.** Every byte rustls is handed is charged: a record header before it is handed, the body on its
+  header's declared length, before any of it is handed. A charge that would reach 28,672 is refused: the connection is
+  closed with no alert (TCP RST), nothing rendered, no error code (a protocol limit, like the other handshake rows),
+  logged `handshake_bytes` in the handshake (the owner's fix (1) names that label) and `head_held_bytes` in the head
+  read. The handshake rows above keep their own bounds and order: whichever fires first refuses.
+- **The resets, and why each is exact.** The charge resets at the next read at a record boundary after a record that
+  armed it. rustls processes every complete record after each read (`read_tls` is followed by
+  `process_new_packets`), and nothing after that record was handed.
+  - Head read: plaintext taken arms it. rustls reads only while no plaintext is unread, so the plaintext came from the
+    record the last read completed; its bytes were discarded and no handshake message is open (rustls refuses
+    application data inside a partial handshake message).
+  - Handshake: a record that leaves no plaintext handshake message open arms it iff it is a ChangeCipherSpec, or a
+    handshake record that ended before nv-stx-lb saw its server write an encrypted (type-23) record. Until that
+    write, rustls has no handshake decrypter: `tls.s3` sends no 0.5-RTT data, so the server's whole flight is written
+    before rustls reads again, and the TLS 1.3 server installs the decrypter in the step that queues its encrypted
+    flight. So rustls processed the record in plaintext, every message in it completed and was discarded, or the
+    connection failed. A ChangeCipherSpec with no message open makes rustls discard everything up to its end.
+    nv-stx-lb learns of the server's encrypted write by following its own output's record headers over the bytes the
+    socket accepted; it parses no client byte for this.
+  - Never armed: a record that leaves a message open, an encrypted record (its messages are not visible), an alert,
+    and a handshake record after the server's encrypted write. The last two matter because of trial decryption: for a
+    ClientHello that offers early data without a usable PSK, rustls drops records it cannot decrypt but keeps them in
+    its buffer, so a plaintext boundary there may hide bytes rustls still holds. That hazard is a HYPOTHESIS from
+    reading the rustls 0.23.46 source, not measured (no client that sends it is used, per the ruling below); the rule
+    closes it by construction.
+  - The handoff at the end of the handshake carries the charge and resets nothing: an encrypted Finished record may
+    also carry the start of a message rustls joins. Carrying is exact or over.
+- **No overhead credit.** A handshake message joined across records keeps every fragment's header and tag in rustls's
+  buffer until it completes, so any per-record credit under-counts by exactly what the client controls. The resets
+  remove the drift a credit would remove, without knowing the inner content type.
+- **The bound, derived (never a literal).** 28,672 = 32,768 − 4,096. rustls 0.23.46 grows its receive buffer to
+  `min(allow_max, used + 4,096)` before each read (`msgs/deframer/buffers.rs` L218-L249; 4,096 is its `READ_SIZE`).
+  32,768 is not a rustls constant: it is the capacity class std's amortized `Vec` growth reaches from the
+  `shrink_to(4,096)` at `used` = 0 (4,096 → 8,192 → 16,384 → 32,768), which doubles to 65,536 only when `used` >
+  28,672. Between resets `used` counts only bytes handed since rustls last held none, so at every read `used` ≤ 28,671
+  and the buffer stays in the 32 KiB class. #608's handshake bracket is the empirical second source: a second
+  ClientHello declaring 28,600 bytes held 51,366 TLS-stack bytes, one declaring 29,000 held 100,518.
+- **What the row bounds.** The receive buffer's use (`used`) only. The TLS heap is that buffer's capacity, plus
+  rustls's copy of the received plaintext (≤ 16,384) and its connection state: under the 60 KiB TLS-stack row by
+  construction only, unmeasured for the layouts this row exists for.
+- **PRESERVE.** Every window (the bytes charged between two resets) of at most 28,671 bytes is admitted.
+  - Handshake: a first flight's window is one ClientHello's records, 16,388 + 5k bytes for a ClientHello at the cap in
+    k records. As clients frame it (16,384 + 4, k = 2) that is 16,398, the legitimate maximum; any framing of up to
+    2,456 records is admitted (28,668), 2,457 is refused on its last record (28,673). Each ClientHello after a
+    HelloRetryRequest is its own window, and the encrypted Finished (74 bytes with SHA-384) is carried into the head
+    read.
+  - Head read: the largest TLS 1.3 record is 5 + 16,385 + 16 = 16,406 bytes. Every stream is admitted in which no
+    record exceeds that and the records without plaintext before each plaintext record total at most 28,671 − 16,406 =
+    12,265 bytes (12,266 is refused on the plaintext record's header). The first window after a handshake carries the
+    encrypted Finished, so there the limit is 12,265 minus the Finished: 12,191 with SHA-384 (74 bytes), 12,207 with
+    SHA-256 (58). The unpadded worst case of empty records and KeyUpdates (32 × 22 + 32 × 27 = 1,568, then 16,406) is
+    inside it.
+- **Refused by design (unsupported streams, outside INV-S3-09's scope).** INV-S3-09 ([ARCH], MVP §7 L504) protects a
+  supported object stream within the protocol limits. None of these is a supported stream: no supported client sends
+  it. They are not exceptions to INV-S3-09 or SEAM-21 INV-ADM-22, and neither is changed. The classification is the
+  SEAM-07 owner's (lane nv-stx8, 5 November 2026, Q8, Q9 and Q12; Q8 restated after nv-stx's review). SEAM-21 is not
+  edited; its owner (nv-stx) adds a pointer at SEAM-21's next revision.
+  - Head read (Q8): held bytes plus the next record's header and declared body reaching 28,672. For a 16,406-byte
+    record, that means a run without plaintext of at least 12,266 bytes before it (12,192 in the first window with
+    SHA-384, 12,208 with SHA-256): padded empty records, or empty records and KeyUpdates alternating, which RFC 8446
+    allows and rustls accepts without bound. The record refused on its header may carry plaintext, which with
+    pipelining can be the start of an object body. So Q8 rests on "no supported client sends it" alone.
+  - Handshake (Q9): a window of 28,672 bytes or more, such as a ClientHello split into 2,457 records or more, or a
+    split message whose last record carries trailing bytes past 28,671 (rustls would refuse those itself, but only
+    after holding them). It carries no object-stream byte, since it comes before the handshake completes.
+  - Handshake, after the server's encrypted flight (Q12): 28,672 bytes or more of records with no ChangeCipherSpec
+    among them. No legitimate flight sends more than its ChangeCipherSpec and an encrypted Finished there. It carries
+    no object-stream byte either.
+- **Rests on.** rustls 0.23.46 and tokio-rustls 0.26.6 source facts (reads only while `wants_read`; `read_tls` is
+  followed by `process_new_packets`; deferred discard while a message is joined; application data refused inside a
+  partial handshake message; the growth rule; the empty-fragment and KeyUpdate counters; the plaintext copy; the
+  decrypter installed with the encrypted flight; trial decryption) and std's `Vec` growth at the pinned toolchain.
+  `serve::held_tests::held_bytes_bound_holds_for_these_rustls_versions` fails on any change to the three pins until
+  they are re-read, and on `tls.s3` enabling 0.5-RTT data (`send_half_rtt_data`) or early data
+  (`max_early_data_size`).
+- **Still open, not covered here.** P5-3d's body phase, if the SigV4 verdict moves after the head; the SEAM-18 metric
+  row for the refusal labels (`handshake_bytes` and `head_held_bytes` are logged, and counted once the row exists).
+
+*Proof routes, and what the rows do not cover.*
+- **Measured** (`serve::tests::a_connection_stays_under_the_pre_auth_memory_bounds`,
+  `the_handshake_budget_holds_at_its_edge_with_a_pipelined_request`): (vii) a HelloRetryRequest then a second
+  ClientHello declaring 0xfff0, refused `client_hello_too_long` with 26,862 TLS-stack bytes; (viii) a legitimate
+  HelloRetryRequest handshake with both ClientHellos at the cap, answered, TLS stack 57,214 (both release, with the
+  0.5 held-bytes bound in place); a legitimate handshake
+  re-framed to 33,796 bytes (4 under the budget) with its request pipelined, answered, and the same at 33,801,
+  refused `handshake_bytes`.
+- **Construction** (unit tests at the edge, both halves, no end-to-end measurement): the encrypted second flight,
+  bounded by the 1,024-byte check on each record header.
+- **Construction, unit-level, not a wire measurement (0.5)**: both former open items are bounded by the held-bytes
+  row above, by construction. The evidence is unit tests on nv-stx-lb's own accounting (route (1) of the operator's
+  ruling of 5 November 2026, 09:04 AEDT; the XO's final ruling on Q1 and Q2 and its Q10 conditions, 5 November 2026):
+  - the tracker on plain integers (`serve::held::tests::held_bytes_*`): the edges at 28,671/28,672 in both phases,
+    the 12,265- and 12,191-byte head windows, the split, trailing-bytes, fragmentation (2,456/2,457 records) and
+    legitimate first-flight layouts, the handoff that carries the Finished, and the arming rule (a handshake record
+    after the server's encrypted write does not arm, before it does; a ChangeCipherSpec arms; an alert never does);
+  - the head read with no TLS (`serve::held_tests::head_held_bytes_r1_*`, `_r2_*`);
+  - the wiring, with standard rustls clients that frame every record themselves, over a real socket, and the bound
+    lowered through the test-only `Limits.held_below` (`serve::held_tests::held_bytes_w_hs*`, `_v_hs*`,
+    `head_held_bytes_w1_*`, `_w3_*`, `_c1_*`): the standard ClientHello refused on its record header with 5 bytes
+    handed and completing one byte above; #608's cap-sized ClientHello, which rustls frames as 16,384 + 4, refused on
+    its second record's header at 16,398 and answered at 16,399; the server-write flag false at every ClientHello
+    read, after a HelloRetryRequest too, and true at the Finished; the head refused on its record header at a lowered
+    bound and answered at 28,672.
+  - #608's measured cases (vi) and (viii) and its pipelined-edge test still pass with the bound in place.
+
+  No test sends a post-handshake handshake message, a split first flight with trailing bytes, trial-decrypted
+  records, or any crafted record, to rustls (operator ruling, 5 November 2026, 09:04 AEDT: no crafted-record client
+  and no record-crafting tool in any form): the wire items are NOT RUN, never a pass. That the row bounds rustls's
+  receive buffer rests on the source facts and toolchain named under "The held-bytes bound" (cited, re-read on any
+  upgrade). The row bounds the receive buffer's use only; the TLS heap total for these layouts is construction only,
+  unmeasured. The 0.4 formula (ciphertext in minus plaintext out, less per-record overhead) is not used: it
+  under-counts a joined message.
+- **Construction, unit-level: the split-message first flight (0.5; was "Not proven", /check-your-plan of 5 November
+  2026)**. The hazard, a HYPOTHESIS from reading the rustls 0.23.46 source, never measured: rustls joins a handshake
+  message until its last record is whole and checks alignment only after it (`server/hs.rs` L730-L731), and
+  nv-stx-lb hands a record's whole body once its header is read. So a split ClientHello whose last record carries
+  trailing bytes could make rustls hold more than 28,672 bytes at once and double its buffer, within the 33,800-byte
+  total. The fix is the owner's (1): the held-bytes bound decided on each record header in the handshake phase,
+  refused `handshake_bytes` with TCP RST and no alert. The record-layout rule stays rejected: it constrains the
+  encoding, not the memory. The proof is by construction with the unit tests above (the split, trailing-bytes, edge
+  and fragmentation layouts at the tracker tier; the standard client refused on its header and completing one byte
+  above; #608's split ClientHello refused at 16,398 and answered at 16,399), with (vi) and (viii) measured as before.
+  What is not measured: the TLS heap share for these layouts.
+
+*What the memory rows measure.* Requested bytes through the Rust global allocator on the connection's thread, from
+accept to the SigV4 verdict (to the response, until SigV4 exists). They are upper bounds from accept to the end of
+the handshake, plus the head read's own buffers; a split first flight and a post-handshake handshake message during
+the head read are bounded by the held-bytes row (0.5), by construction, and their heap share is not measured. SEAM-21's `PreAuthBudgets.per_connection_memory` is the total row.
+- The rows do not include aws-lc's C heap or the kernel's socket buffers. Those are not measured, and the figures
+  are never read as RSS.
+- **lb-owned** is what nv-stx-lb allocates: the head buffer (`HEAD_MAX`, 32,772 bytes), the parser and the
+  connection's task.
+- **TLS stack** is everything allocated inside calls into rustls, its boxed connection state included.
+
+*How the numbers were set.* Each share is a measurement attributed to its owner, never total minus a guess.
+- The method is SEAM-01 0.59 `nv_stx_alloc_count::attribute` (CT-WS-56), test
+  `serve::tests::a_connection_stays_under_the_pre_auth_memory_bounds`.
+- Worst cases measured on 5 November 2026 (release build), with the handshake-phase rows and the held-bytes bound in
+  both phases (0.5) in place: lb-owned 33,852; TLS stack 58,514, at a ClientHello of exactly the cap; total 85,530 (a
+  `HEAD_MAX` head). Before 0.5 the TLS figure was 58,466: the held-bytes tracker sits in the TLS side's state.
+- The TLS row is the 0.4 worst case rounded up to the next 4 KiB; the margin is now 2,926 bytes, so a larger
+  certificate chain or a rustls upgrade is re-measured against it.
+- The lb-owned row drops to a new measurement when the head is parsed without the lb's own copy, and is never raised
+  back.
+
+*Aggregate.* 8,192 unauthenticated connections × 96 KiB is 768 MiB of Rust heap, inside nv-stx-lb's 2 GiB preset
+(SEAM-19 §3.8 preset table, `nv-stx-lb` row). That figure holds only where the rows hold. It excludes aws-lc's C heap
+and the kernel's buffers. Both former open items (the split-message first flight and the post-handshake message) are
+bounded by construction since 0.5, not measured. Without that bound, the estimate was about 8,192 × ~134 KB ≈ 1.10 GB
+(about 1,047 MiB: a ~100 KB TLS share beside the lb-owned head buffer, up to 33,852 measured), not 820 MB. That is
+still inside the preset, and is an estimate, not a measurement. Before 0.4 it was 512 MiB (64 KiB per connection). No SEAM-19 configuration
+key carries these values.
 
 The 8 MiB envelope covers 10,000 `<Part>` entries with checksums and 1,000 XML-escaped 1,024-byte keys
 [PROPOSED sizing]. After authentication, namespace quotas and fairness apply (SEAM-21) [ARCH] (MVP §7 L504).
@@ -928,7 +1150,8 @@ SEAM-18's `schemas/telemetry/metrics.v1.yaml` with `owner_seam = SEAM-07` (SEAM-
 | `Expect: 100-continue` | bodies | §3.4 |
 | `X-Forwarded-*`, `Forwarded` | any | Ignored for authority [ARCH] (MVP §6 L448) |
 
-Response headers emitted [PROPOSED]: `x-amz-request-id`, `x-amz-id-2`, `ETag`, `Last-Modified`,
+Response headers emitted [PROPOSED]: `x-amz-request-id`, `x-amz-id-2` (once the SEAM-13 member secret exists, §3.22),
+`ETag`, `Last-Modified`,
 `Content-Length`, `Content-Range`, `Accept-Ranges: bytes`, `x-amz-version-id`, `x-amz-delete-marker`,
 `x-amz-checksum-*` (when requested), `x-amz-object-lock-mode`, `x-amz-object-lock-retain-until-date`,
 `x-amz-object-lock-legal-hold` (when the caller may read them), `x-amz-mp-parts-count`,
@@ -1234,7 +1457,7 @@ This seam's rules [PROPOSED]:
 | Error document | `<?xml version="1.0" encoding="UTF-8"?><Error><Code/><Message/><Resource/><RequestId/><HostId/></Error>` plus operation-specific fields (e.g. `Key`, `VersionId`, `UploadId`) only for the caller's own namespace | [PROPOSED] |
 | HEAD errors | Status only, no body | [PROPOSED] |
 | `x-amz-request-id` | The canonical SEAM-02 text form of the request's `RequestId` (kind 0x0016: `rq_` + 26 lowercase Crockford base32 characters, 29 characters; SEAM-02 §3.2), whose 16 bytes are the TEL root trace ID (SEAM-18 §3.13); the same spelling as the log `req` field and the XML `<RequestId>`; present on every response including errors | [PROPOSED]; [ARCH] request IDs (MVP §7 L508) |
-| `x-amz-id-2` | base64 of HMAC-SHA256(member secret, request_id) truncated to 24 bytes; lets support correlate the member without revealing node names | [PROPOSED] |
+| `x-amz-id-2` | base64 of HMAC-SHA256(member secret, request_id) truncated to 24 bytes; lets support correlate the member without revealing node names. Emitted once the SEAM-13 member secret exists; until then absent (0.4). While it is absent, no response carries `x-amz-id-2` and the XML `<HostId/>` of a non-HEAD error body is empty, and `x-amz-request-id` and `<RequestId>` are still always present. Neither `x-amz-id-2` nor `HostId` is ever derived from a substitute for the member secret: not the request ID alone, not a node name, not a hard-coded key | [PROPOSED] |
 | `Message` | Fixed per code plus safe detail; never contains foreign names, internal IDs, node names, paths or secrets | [ARCH] no disclosure (MVP §18 test 2 L1298); [PROPOSED] text |
 | `Resource` | The request path as sent by this caller | [PROPOSED] |
 | nv-stx detail | `x-nv-stx-error-code` response header (shared name with SEAM-06 OD-LK-02) and, in XML error bodies, an optional `<NvStxDetail>` element, both carrying a registered `ErrorCode` name (SEAM-20 §3.4, for example `TR_PATH_UNAVAILABLE` or `S3_LIST_SCAN_BUDGET_EXHAUSTED`), never free-form text, only when the manifest lists that code | [PROPOSED] (OD-S3-02) |
@@ -1770,6 +1993,12 @@ offline unit work is supplementary [ARCH] (MVP §23 L1720; PDE §7 L141).
 | **M2** | Full Object Lock conformance against the Cloudian matrix; direct cuObject/NIXL qualification; multi-descriptor and cross-namespace RDMA tests; direct-worker completion and failure tests (MVP §21 L1572); multipart/COPY/direct-path parity, all-required-receipts, stale-policy and cancellation correctness (MKT §16 L730); CP-001..CP-004 complete; compatibility qualification (API-B08 M2) | Functional regression subsets | Multi-card RDMA fabric, qualified cuObject clients |
 | **M3** | Supported compatibility manifest and runbooks published; 8-64 nodes; rack ingress scale-out; rolling upgrades with mixed members (token and manifest compatibility); Rubin clients over S3/cuObject/NIXL (MVP §19 L1370); sustained performance | BF3 development results reported separately | 8-64 BF4 nodes, multiple racks, Rubin clients |
 
+Stage note (0.4) [PROPOSED]: `x-amz-id-2` and a non-empty `HostId` (§3.22) start at the stage in which SEAM-13 defines
+the member secret that keys them. Until then every response, from the first DEV-0 response on (the WP-D0-16 bed
+nv-stx-lb's not-ready `503` included), carries `x-amz-request-id` and `<RequestId>` with the same minted `RequestId`
+text, no `x-amz-id-2` and an empty `<HostId/>`. Clients and conformance tests must not require `x-amz-id-2` before
+that stage.
+
 ## 10 Conformance tests
 
 | ID | What | Level |
@@ -1841,7 +2070,7 @@ reported as NO DATA, not as product passes or failures [ARCH] (MVP §18 L1284-L1
 | SEAM-10 native-ffi (FFI) | Indirect via CP-015 | cuObject server calls |
 | SEAM-11 cluster-topology (TOP) | Worker choice for D/M/C routing classes | Rack-local PUT preference, placement hints |
 | SEAM-12 network-topology (NET) | Listeners, ports, HAProxy, DNS, SNI placement; endpoint registry and the only producer of `EndpointAliasBinding` | S3 front-end plane, readiness endpoint, PROXY protocol listeners; `nv_stx_net::endpoint::project(&EndpointRecord) -> Vec<EndpointAliasBinding>` and `EndpointState` (§3.5; SEAM-12 §3.8.6) |
-| SEAM-13 service-identity (ID) | Endpoint certificates and LB service identity | `EndpointIdentity`, service namespace assignments |
+| SEAM-13 service-identity (ID) | Endpoint certificates and LB service identity; the member secret that keys `x-amz-id-2` and `HostId` (§3.22, 0.4: both absent until SEAM-13 defines it) | `EndpointIdentity`, service namespace assignments |
 | SEAM-14 authn-authz (AUZ) | Access keys, principals, CP-018 decisions | `SigningKeyProvider`, `SigningKeyGrant`, `SigningKeyError` (single definition in §3.6.4, in `nv-stx-s3`; implemented in nv-stx-lb as an adapter over SEAM-14's `CredentialAuthority::derive`, so `nv-stx-auth` never depends on `nv-stx-s3`), `CredentialRestrictionView` mirrors SEAM-14 `CredentialRestriction`, `AUZ_*` codes carried in `SigningKeyError`, S3 action names (e.g. `s3:BypassGovernanceRetention`) |
 | SEAM-15 key-provider (KEY) | Not on the raw path; future SSE | TLS group pins for the manifest |
 | SEAM-16 plugin-extension (EXT) | Hooks after verification; lists the `ProtocolAdapter` extension point `nv-stx.protocol.s3.v1` (trait owned here, §3.9); CP-021 package | `put.admit`, `head.admit`, `list.admit`, `get.admit`, `mutation.admit` positions |

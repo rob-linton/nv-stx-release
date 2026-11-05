@@ -56,6 +56,8 @@ SystemCallFilter=@system-service
 LimitNOFILE=4096
 TasksMax=64
 CPUWeight=20
+# IPv4/IPv6 packet and byte counters of the unit, read at each window's start and end (§3.5, §3.23)
+IPAccounting=yes
 MemoryHigh=112M
 # active-profile cap; idle targets in §3.23
 MemoryMax=256M

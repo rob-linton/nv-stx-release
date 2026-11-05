@@ -12,4 +12,6 @@ ExecStart=/usr/lib/nv-stx/core/bin/nv-stx-helper core-update --queue /run/nv-stx
 NoNewPrivileges=yes
 # the updater installs from a local file with no network sources
 PrivateNetwork=yes
+# counted like every nv-stx unit (§3.5); with PrivateNetwork=yes it should read zero
+IPAccounting=yes
 TimeoutStartSec=300s
