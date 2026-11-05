@@ -785,7 +785,9 @@ into every crate of a kernel graph and a macro defined anywhere can be invoked f
       - a `type` named after the own marker, or with a pasted name, is refused ("Names that shadow").
       - Stated limit (0.73; nv-stx5's note on #644): a `use` or `type` keyword that a macro supplies (`$kw` with
         `k!(use)` or `k!(type)`) is not read by the issuer-marker rename check, so such a rename of a marker is not
-        reported. It buys no draw, because `ids::mint` still accepts only the package's own marker written literally.
+        reported. Whether the same pasted keyword also passes the shadow-name rule above, so that a foreign marker
+        could stand under the own marker's name at an `ids::mint` site, has not been probed; until it is, review
+        closes this route (owed with OD-WS-24's research, owner lane nv-stx).
   - **Call spellings and names (plan §8.2; /check-your-plan HIGH-1, MED-1 and LOW-3 and /check-security MED-1 on
     543cdfe1).**
     - The constructor patterns read a turbofish on the type (`Ty::<>::ctor`), and a qualified path with parentheses or a
