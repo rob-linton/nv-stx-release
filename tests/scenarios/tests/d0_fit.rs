@@ -758,7 +758,7 @@ fn a_gap_a_heartbeat_or_a_baseline_restart_is_never_a_pass() {
         "{}",
         doc["conditions"]["restart:agent"]
     );
-    // check-gaps G13-2 (round 13): the sampler always writes the end record's reason (`duration`, `stop-file`,
+    // check-gaps G13-2 (round 13): the sampler always writes the end record's reason (`duration`, `stop file`,
     // `heartbeat ...`); one that is missing skipped the heartbeat check and scored sampling met. Malformed: exit 3.
     // PRESERVE (paired): the fixture's "duration" scores sampling met
     let mut s = samples();
@@ -766,6 +766,20 @@ fn a_gap_a_heartbeat_or_a_baseline_restart_is_never_a_pass() {
     let (rc, _, err) = score(&run, &s);
     assert_eq!(rc, 3, "an end record without a reason: {err}");
     let (_, doc, _) = score(&run, &samples());
+    assert_eq!(status(&doc, "sampling"), "met", "{}", doc["conditions"]);
+    // check-your-work round 14 F1: only the sampler's three reasons are a reason (`duration`, `stop file`,
+    // `heartbeat <path> older than <n> s`); "", "zzz" or a "Heartbeat" in another case scored sampling met. Exit 3.
+    // PRESERVE (paired): "stop file" scores, and the heartbeat reason above is NoData
+    for bad in ["", "zzz", "Heartbeat stale", " heartbeat x"] {
+        let mut s = samples();
+        s[END]["reason"] = json!(bad);
+        let (rc, _, err) = score(&run, &s);
+        assert_eq!(rc, 3, "end reason {bad:?}: {err}");
+    }
+    let mut s = samples();
+    s[END]["reason"] = json!("stop file");
+    let (rc, doc, err) = score(&run, &s);
+    assert_eq!(rc, 0, "{err}");
     assert_eq!(status(&doc, "sampling"), "met", "{}", doc["conditions"]);
     // M1: a mistyped unit (systemctl show prints LoadState=not-found and NRestarts=0) is NoData, never met
     let mut s = samples();
