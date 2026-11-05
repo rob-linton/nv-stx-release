@@ -669,6 +669,10 @@ impl PolicyStripes {
     pub const BED_DEFAULT: Self = Self(STRIPES);
 
     /// `S`, or `None` for any S but `STRIPES`.
+    ///
+    /// The change that lets this accept an S other than `STRIPES` also brings back the mutant M-stripes-hardcoded
+    /// (`0..S` → `0..STRIPES` in the seeds) and its S = 4 and S = 8 tests, retired while S is always `STRIPES` (Q9
+    /// plan §10, ruling R-3).
     #[must_use]
     pub fn new(s: u16) -> Option<Self> {
         // SEAM-03 INV-MD-16 OD-MD-07: S must equal the stripe selection's modulus, or a publication's guard stripe
