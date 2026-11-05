@@ -13,7 +13,9 @@
 //! `recovery-floor` only recovery batches (teardown, recovery identity, break-glass) are admitted, and every other
 //! mutation is refused with `TEL_AUDIT_RESERVE_FULL`. A batch's class follows from its operation's type, never from a
 //! caller flag. `LocalOnly`, teardown and recovery batches may spill into the reserve (SEAM-17 §3.13.1); a `LocalOnly`
-//! batch only while the reserve's own tier after it stays above its `mutation-floor` (MED-4, SEAM-19 0.42).
+//! batch that takes reserve bytes is refused if the reserve's own tier after it would be `mutation-floor` or worse, and
+//! one that takes none passes the cap (MED-4, SEAM-19 0.42; #691 MED-1, SEAM-19 0.43). A `LocalOnly` batch carries at
+//! least one state record.
 //!
 //! Audit events outside a mutation (t3b; SEAM-19 0.41, interim until t3c's compaction moves them to `audit-` with
 //! their seq): `Store::append_audit_event` writes one codec-checked SEAM-18 J1 event scoped to this node as a one-frame
@@ -28,7 +30,9 @@
 //! crossing is pending (the announced tier, derived from the committed frames at open and after every commit, never
 //! persisted, differs from the current one). `Store::append_audit_event` admits the agent's
 //! `tel.audit.reserve_tier_changed` event only while a crossing is pending and its from/to and reserve match it, at
-//! every tier, using the reserve under the MED-4 cap; a tier-changed event enters the journal only through the door.
+//! every tier, using the reserve under the same cap (a roll's header into a full journal share counts as reserve bytes
+//! taken); a tier-changed event enters the journal only through the door, and only one alone in its batch moves the
+//! announced tier (SEAM-19 0.43).
 //! `Store::audit_status` reports the Q9 "audit share full, no exporter" status.
 //!
 //! Not yet in scope: snapshots and compaction, `audit-` segments, group commit, the readiness surface for the Q9
