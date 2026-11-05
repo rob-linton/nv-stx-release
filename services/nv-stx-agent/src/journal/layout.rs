@@ -169,10 +169,13 @@ pub(crate) struct Analysis {
     pub(crate) t: u64,
 }
 
-/// Every read error of the open passes through here (SEAM-19 §3.20 Recovery; plan Q-D5 as ruled by nv-stx, the
-/// owner): the open fails (`MGT_LOCAL_PERSIST_FAILED`), nothing is written and nothing is latched, so the next start
-/// retries it. The log names the file (a fixed journal name, never a path) and the errno class; readiness reports
-/// both once WP-D0-05 S4c-2d wires the open into readiness. The error is returned unchanged.
+/// Every Phase A read of the open passes through here: the journal and `audit/` directory listings and the whole-file
+/// reads of `log-`, `snapshot-` and `audit-` files (SEAM-19 §3.20 Recovery; plan Q-D5 as ruled by nv-stx, the owner).
+/// The open fails (`MGT_LOCAL_PERSIST_FAILED`), nothing is written and nothing is latched, so the next start retries
+/// it. The log names the file (a fixed journal name, never a path) and the errno class. The open's remaining I/O
+/// errors (Phase B's directory listings, `load`'s stat, existence probe and append-open) fail closed without this log
+/// line until WP-D0-05 S4c-2d, which logs every open-time I/O error and makes readiness report a failed open. The error
+/// is returned unchanged.
 fn read_failed(file: &str, e: io::Error) -> io::Error {
     // SEAM-19 INV-DEP-09: an unreadable file fails the open, never a read-only latch and never a partial open
     tracing::error!(
