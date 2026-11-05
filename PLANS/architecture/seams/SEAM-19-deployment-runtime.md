@@ -2602,9 +2602,9 @@ node spool (below). The `0x8001` payload says which one a file is, so no reader 
   reverse, and X10 does not close that for format 1 files. Both stay protected by their paths and ownership (§3.9,
   §3.18.3). The node spool never accepts format 1, so no format 1 file is ever read as a spool.
 - **Older readers (revision 2: the first text was false).** No reader before X10b decodes the `0x8001` payload. The
-  host-journal recovery scan (`crates/nv-stx-journal/src/recover.rs` L122) and the updater-journal reader
+  host-journal recovery scan (`crates/nv-stx-journal/src/recover.rs` L124) and the updater-journal reader
   (`updater.rs` L200) check only that the first frame's `record_type` is `0x8001`, and `0x8001` is in recovery's
-  `KNOWN_TYPES` (`recover.rs` L25-L26), so it never reaches the unknown-critical rule. A pre-X10b reader therefore
+  `KNOWN_TYPES` (`recover.rs` L27-L28), so it never reaches the unknown-critical rule. A pre-X10b reader therefore
   accepts a format 2 header and ignores key 4: the three-reader separation of the table above exists only from X10b.
   That is harmless: nothing reverts to a pre-X10b release (OD-DEP-03), and the new family, the spool, sits at another
   path (`<pool mount>/nv-stx-spool/storage/`, §3.9) owned by another account (`nvstx-storage`, where the host journal
