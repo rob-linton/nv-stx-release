@@ -582,7 +582,8 @@ fn tls_opts(args: &[String]) -> Result<TlsOpts, String> {
 /// The preconditions of a step that writes a run-scoped key directory (`tls`, `authority`), in order: `preflight`,
 /// then a foreign TiKV/PD (`foreign`: `foreign_running` in production; the tests inject it, so the host's processes
 /// and listeners never decide a unit test), then `{root}/nv-stx-meta/{key_dir}` left by an earlier run.
-/// `Ok(the preflight json)` or `Err(the NO DATA json the step emits)`; it creates and removes nothing.
+/// `Ok(the preflight json)` or `Err(the NO DATA json the step emits)`. It leaves nothing behind (`preflight`'s write
+/// check removes its own probe file) and never creates or removes a key directory.
 fn key_dir_gate(
     step: &str,
     key_dir: &str,
