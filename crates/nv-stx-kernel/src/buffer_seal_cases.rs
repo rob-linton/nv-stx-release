@@ -172,6 +172,23 @@
 //! }
 //! ```
 //!
+//! **D11a** (D2 for the other two entry points). `seal_record` with no seal.
+//! ```compile_fail,E0061
+//! use nv_stx_transport::class::{Raw, TypedBuf, Unverified};
+//! use nv_stx_transport::verify::{RecordCheck, RecordFacts, seal_record};
+//! fn forge(buf: TypedBuf<Raw, Unverified>, mem: &[u8], header: &RecordFacts, check: &RecordCheck<'_>) {
+//!     let _ = seal_record(buf, mem, header, check);
+//! }
+//! ```
+//!
+//! **D11b.** `set_written` with no seal.
+//! ```compile_fail,E0061
+//! use nv_stx_transport::class::{Raw, TypedBuf, Unverified};
+//! fn forge(buf: &mut TypedBuf<Raw, Unverified>, n: u64) {
+//!     let _ = buf.set_written(n);
+//! }
+//! ```
+//!
 //! **D9.** Declaring the seal crate by hand.
 //! ```compile_fail,E0463
 //! extern crate nv_stx_buffer_seal;

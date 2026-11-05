@@ -422,8 +422,9 @@ pub struct Owned {
 /// `plugins/` and `fuzz/` roots, and every other package's source, is refused.
 ///
 /// The manifest half carries the rule: a crate cannot use a library its manifest does not declare. The source half
-/// (`<crate>::` outside comments and strings) is defence in depth only, and it misses renames such as
-/// `use coset as c;`, which the manifest half catches because the dependency must still be declared.
+/// (the crate's name as a whole word outside comments and strings, since 0.69: a path, `use <crate> as c;` or
+/// `extern crate <crate>`) is defence in depth against a `-L` or `--extern` flag that makes an undeclared crate
+/// resolve. A third-party macro that writes the name is not read.
 ///
 /// Since 0.29 a `{ normal, dev }` entry allows a normal or build dependency only for `normal`, and a dev-dependency
 /// for `normal` or `dev`.
@@ -473,10 +474,11 @@ pub fn check_confined(
             }
         }
         let ok = dev_ok;
-        // A path (`<crate>::`) or an `extern crate <crate>` line, with or without `as` (CT-WS-66, nv-stx8's LOW on
-        // #664): the latter would name the crate through a `-L` link path without any manifest edge.
+        // The crate's name as a whole word anywhere in code (CT-WS-66, nv-stx8's LOW on #664), not only as a
+        // `<crate>::` path: `extern crate <crate>` and `use <crate> as x;` name it too, and a `-L` link path or a
+        // `--extern` flag would let them resolve without any manifest edge.
         let ident = regex::escape(&krate.replace('-', "_"));
-        let uses = Regex::new(&format!(r"\b{ident}\s*::|\bextern\s+crate\s+{ident}\b")).ok();
+        let uses = Regex::new(&format!(r"\b{ident}\b")).ok();
         for s in sources {
             if !ok(s)
                 && uses
@@ -1810,9 +1812,9 @@ mod tests {
                 "{path}: {f:?}"
             );
         }
-        // `extern crate` (nv-stx8's LOW on #664). DENY: an undeclared crate that names the seal crate with
-        // `extern crate`, with or without `as`, as a `-L` link path would let it. PRESERVE: the same line in a holder,
-        // and a lookalike crate name in lb.
+        // `extern crate` and `use … as` (nv-stx8's LOW on #664). DENY: an undeclared crate that names the seal crate
+        // without a `::` path, as a `-L` or `--extern` flag would let it. PRESERVE: the same line in a holder, and a
+        // lookalike crate name in lb.
         let mut f = Findings::default();
         check_confined(
             &[],
@@ -1846,6 +1848,11 @@ mod tests {
                     "services/nv-stx-storage/src/e.rs",
                     "extern  crate\n    nv_stx_buffer_seal;",
                 ),
+                owned(
+                    Some("nv-stx-object-io"),
+                    "crates/nv-stx-object-io/src/e.rs",
+                    "use nv_stx_buffer_seal as s;",
+                ),
             ],
             confined,
             &mut f,
@@ -1853,6 +1860,7 @@ mod tests {
         for path in [
             "services/nv-stx-lb/src/e.rs",
             "services/nv-stx-storage/src/e.rs",
+            "crates/nv-stx-object-io/src/e.rs",
         ] {
             assert!(
                 f.has(&format!("{path} calls the `nv-stx-buffer-seal` API")),
