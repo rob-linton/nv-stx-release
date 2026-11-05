@@ -10,8 +10,16 @@
 //!   (`verify::PINS`, `tikv-pd-METHOD.md` §1.1), and each extracted binary against its sha256 recorded in METHOD.md and
 //!   its ELF facts. Any mismatch fails before anything executes.
 //! - **Isolation of the run.** Everything lives in a fresh 0700 directory under `CARGO_TARGET_TMPDIR` (the lane's
-//!   workspace), and every listener is on 127.0.0.1 (`config.rs`). A pd-server or tikv-server already running, or a
-//!   busy port, is NO DATA: the test never adopts or stops anything it did not start.
+//!   workspace), and every listener is on 127.0.0.1 (`config.rs`), on ports claimed for this run (below). The test
+//!   never adopts or stops anything it did not start: it signals only the children it spawned (`Kids`), and its PD
+//!   health probe must be unhealthy before start through the run's own mTLS client.
+//! - **Ports** (XO ruling Q2, 5 November 2026). Copies of this test in several lanes run side by side on the shared
+//!   builder, so there is no fixed port and no host-wide `pgrep` refusal. Each run claims its PD client, PD peer and
+//!   TiKV ports in `REAL_BAND` (21000-23499, below the kernel's ephemeral range, which is never autobound) through an
+//!   `flock` on `/tmp/nvstx-tikv-port-claims-<euid>/<port>`, the one directory every lane shares (same euid). It
+//!   checks each port with a bind and holds the claims until its children have stopped. A claimed port taken before
+//!   start, too little `MemAvailable`, or no claimable port is NO DATA, never a fallback to `bind(0)`, whose released
+//!   ephemeral port another process can take (the t1 flake, `t1_bed.py` `claim_port`).
 //! - **Harness gate.** The TLS PD health probe must be unhealthy before start and healthy after start and before stop.
 //!   Otherwise the result is NO DATA (the panic message starts `NO DATA`), never a pass and never a product failure.
 //! - **Scenarios** (`examples/tikv-pd-fit/scenarios.rs`), both halves:
@@ -156,17 +164,206 @@ impl Drop for Kids {
     }
 }
 
-fn running(name: &str) -> bool {
-    // an unknown answer counts as running: the run is refused, never started next to a foreign process
-    Command::new("pgrep")
-        .args(["-x", name])
-        .stdout(Stdio::null())
-        .status()
-        .map_or(true, |s| s.success())
+/// The real run's port band: below the builder's ephemeral range (32768-60999 on 5 November 2026, slice
+/// 1105-133431-01bcc6, and checked again on every claim), clear of t1's band (24000-31999), local_meta's ports
+/// (20260, 20280, 23790, 23800) and the fit defaults (2379, 2380, 20160, 20180).
+const REAL_BAND: (u16, u16) = (21000, 23499);
+/// This file's unit tests claim only here, so they never meet a real run's claims.
+const TEST_BAND: (u16, u16) = (23500, 23699);
+const EPHEMERAL_RANGE: &str = "/proc/sys/net/ipv4/ip_local_port_range";
+/// A 6 GiB TiKV limit plus PD and slack (an idle TiKV measured 2.5 GiB RSS, tikv-pd-METHOD.md): below this the run
+/// is NO DATA, so copies in several lanes cannot push the shared builder into the OOM killer.
+const MIN_MEM_AVAILABLE: u64 = 8 << 30;
+
+/// One claimed loopback port: the `flock` on its claim file is the claim, released when this drops.
+struct PortClaim {
+    port: u16,
+    _lock: std::os::fd::OwnedFd,
 }
 
-fn port_free(port: u16) -> bool {
-    std::net::TcpListener::bind(("127.0.0.1", port)).is_ok()
+/// `/tmp/nvstx-tikv-port-claims-<euid>`: a literal path, never derived from `TMPDIR` or the lane's target dir, so
+/// every lane on the builder (one user) resolves the same directory and the claims exclude each other.
+fn claim_dir_path(base: &Path, euid: u32) -> PathBuf {
+    base.join(format!("nvstx-tikv-port-claims-{euid}"))
+}
+
+/// Creates (0700) or checks the claim directory under `base`: ours, a real directory, closed to other users.
+fn claim_dir(base: &Path) -> Result<PathBuf, String> {
+    use std::os::unix::fs::MetadataExt as _;
+    let euid = rustix::process::geteuid().as_raw();
+    let d = claim_dir_path(base, euid);
+    match DirBuilder::new().mode(0o700).create(&d) {
+        Ok(()) => {}
+        Err(e) if e.kind() == std::io::ErrorKind::AlreadyExists => {}
+        Err(e) => {
+            return Err(format!(
+                "cannot create the port claim directory {}: {e}",
+                d.display()
+            ));
+        }
+    }
+    let m = std::fs::symlink_metadata(&d)
+        .map_err(|e| format!("cannot lstat the port claim directory {}: {e}", d.display()))?;
+    if m.file_type().is_symlink() {
+        return Err(format!(
+            "the port claim directory {} is a symlink (remove it)",
+            d.display()
+        ));
+    }
+    if !m.is_dir() {
+        return Err(format!(
+            "the port claim directory {} is not a directory (remove it)",
+            d.display()
+        ));
+    }
+    if m.uid() != euid {
+        return Err(format!(
+            "the port claim directory {} belongs to uid {}, not {euid}",
+            d.display(),
+            m.uid()
+        ));
+    }
+    if m.mode() & 0o077 != 0 {
+        return Err(format!(
+            "the port claim directory {} is open to other users (mode {:o})",
+            d.display(),
+            m.mode() & 0o7777
+        ));
+    }
+    Ok(d)
+}
+
+/// The kernel's ephemeral port range from the text of `ip_local_port_range` ("lo<ws>hi").
+fn parse_ephemeral(text: &str) -> Result<(u16, u16), String> {
+    let v: Vec<u16> = text
+        .split_whitespace()
+        .map(str::parse)
+        .collect::<Result<_, _>>()
+        .map_err(|e| format!("the ephemeral port range {text:?} is not two ports: {e}"))?;
+    match v[..] {
+        [lo, hi] if lo <= hi => Ok((lo, hi)),
+        _ => Err(format!("the ephemeral port range {text:?} is not lo hi")),
+    }
+}
+
+fn read_ephemeral(path: &Path) -> Result<(u16, u16), String> {
+    let text = std::fs::read_to_string(path).map_err(|e| {
+        format!(
+            "cannot read the ephemeral port range {}: {e}",
+            path.display()
+        )
+    })?;
+    parse_ephemeral(&text)
+}
+
+/// Claims `n` loopback ports in `band` outside `ephemeral`, through `dir`: per candidate (in random order) an
+/// exclusive non-blocking `flock` on `<dir>/<port>` (skipped when another claimant holds it), then a bind (skipped
+/// when anything listens there). Fewer than `n` is an error and every partial claim is released: never a fallback.
+fn claim_ports(
+    n: usize,
+    band: (u16, u16),
+    ephemeral: (u16, u16),
+    dir: &Path,
+) -> Result<Vec<PortClaim>, String> {
+    use rustix::fs::{FlockOperation, Mode, OFlags};
+    let mut candidates: Vec<u16> = (band.0..=band.1)
+        .filter(|p| !(ephemeral.0..=ephemeral.1).contains(p))
+        .collect();
+    if candidates.is_empty() {
+        return Err(format!(
+            "the port band {}-{} lies inside the kernel's ephemeral range {}-{}",
+            band.0, band.1, ephemeral.0, ephemeral.1
+        ));
+    }
+    // Fisher-Yates from the system CSPRNG, so concurrent claimants rarely contend for one port
+    let mut r = vec![0u8; candidates.len() * 4];
+    aws_lc_rs::rand::fill(&mut r).map_err(|_| "random source".to_owned())?;
+    for i in (1..candidates.len()).rev() {
+        let w = u32::from_be_bytes([r[i * 4], r[i * 4 + 1], r[i * 4 + 2], r[i * 4 + 3]]);
+        candidates.swap(i, (w as usize) % (i + 1));
+    }
+    let mut out = Vec::with_capacity(n);
+    for port in candidates {
+        if out.len() == n {
+            break;
+        }
+        let path = dir.join(port.to_string());
+        // CLOEXEC: PD and TiKV must not inherit (and so extend) the claim
+        let fd = rustix::fs::open(
+            &path,
+            OFlags::RDWR | OFlags::CREATE | OFlags::NOFOLLOW | OFlags::CLOEXEC,
+            Mode::from_raw_mode(0o600),
+        )
+        .map_err(|e| format!("cannot open the port claim file {}: {e}", path.display()))?;
+        match rustix::fs::flock(&fd, FlockOperation::NonBlockingLockExclusive) {
+            Ok(()) => {}
+            Err(rustix::io::Errno::WOULDBLOCK) => continue, // another claimant holds it
+            Err(e) => return Err(format!("flock {}: {e}", path.display())),
+        }
+        if std::net::TcpListener::bind(("127.0.0.1", port)).is_err() {
+            continue; // something that does not claim (a listener, a fixed-port program) has it; fd drops: released
+        }
+        out.push(PortClaim { port, _lock: fd });
+    }
+    if out.len() < n {
+        return Err(format!(
+            "only {} of {n} loopback ports claimable in {}-{} (all held or in use)",
+            out.len(),
+            band.0,
+            band.1
+        ));
+    }
+    Ok(out)
+}
+
+/// Just before the first spawn: every claimed port must still bind. A port another (non-claiming) process took
+/// since the claim is NO DATA for this run; nothing is signalled.
+fn claimed_ports_still_free(claims: &[PortClaim]) -> Result<(), String> {
+    for c in claims {
+        if let Err(e) = std::net::TcpListener::bind(("127.0.0.1", c.port)) {
+            return Err(format!(
+                "claimed port 127.0.0.1:{} was taken before start ({e})",
+                c.port
+            ));
+        }
+    }
+    Ok(())
+}
+
+/// `MemAvailable` in bytes from the text of `/proc/meminfo`.
+fn mem_available(meminfo: &str) -> Result<u64, String> {
+    let line = meminfo
+        .lines()
+        .find(|l| l.starts_with("MemAvailable:"))
+        .ok_or("no MemAvailable line in /proc/meminfo")?;
+    let mut f = line.split_whitespace().skip(1);
+    match (f.next().map(str::parse::<u64>), f.next()) {
+        (Some(Ok(kb)), Some("kB")) => kb
+            .checked_mul(1024)
+            .ok_or_else(|| format!("MemAvailable {kb} kB overflows")),
+        _ => Err(format!("malformed MemAvailable line {line:?}")),
+    }
+}
+
+/// `Ok(available)` at or above `floor`, else the NO DATA reason naming both values.
+fn mem_floor(meminfo: &str, floor: u64) -> Result<u64, String> {
+    let have = mem_available(meminfo)?;
+    if have < floor {
+        return Err(format!(
+            "MemAvailable {} MiB is below the {} MiB floor for one PD + TiKV",
+            have >> 20,
+            floor >> 20
+        ));
+    }
+    Ok(have)
+}
+
+/// Wall-clock seconds for the evidence line only (two copies' overlap is read across processes); never a decision.
+fn unix_s() -> f64 {
+    #[allow(clippy::disallowed_methods)]
+    let now = std::time::SystemTime::now();
+    now.duration_since(std::time::UNIX_EPOCH)
+        .map_or(0.0, |d| d.as_secs_f64())
 }
 
 /// Raises this process's soft open-file limit to `need` (children inherit it); `Err` when the hard limit is lower.
@@ -260,6 +457,296 @@ fn artifact_checks_refuse_a_mismatch() {
     assert!(verify_digest("x", &data, TIKV_SERVER_SHA256).is_err());
 }
 
+/// Serialises this file's port tests: they bind real loopback ports in `TEST_BAND`, and a copy of this target in
+/// another lane (another remote-cargo slot, the same user, the same /tmp) would take them. Released on drop.
+struct SliceLock(#[allow(dead_code)] std::os::fd::OwnedFd);
+
+fn test_slice_lock() -> SliceLock {
+    use rustix::fs::{FlockOperation, Mode, OFlags};
+    let d = claim_dir(Path::new("/tmp")).unwrap_or_else(|e| no_data(e));
+    let p = d.join("test-slice.lock");
+    let fd = rustix::fs::open(
+        &p,
+        OFlags::RDWR | OFlags::CREATE | OFlags::NOFOLLOW | OFlags::CLOEXEC,
+        Mode::from_raw_mode(0o600),
+    )
+    .unwrap_or_else(|e| no_data(format!("{}: {e}", p.display())));
+    let t = Instant::now();
+    loop {
+        match rustix::fs::flock(&fd, FlockOperation::NonBlockingLockExclusive) {
+            Ok(()) => return SliceLock(fd),
+            Err(rustix::io::Errno::WOULDBLOCK) if t.elapsed() < Duration::from_secs(300) => {
+                std::thread::sleep(Duration::from_millis(100));
+            }
+            Err(e) => no_data(format!(
+                "the test-slice lock {} not taken in 300 s: {e}",
+                p.display()
+            )),
+        }
+    }
+}
+
+fn scratch(tag: &str) -> RunDir {
+    RunDir::create(
+        Path::new(env!("CARGO_TARGET_TMPDIR")),
+        &format!("port-claims-{tag}-{}", std::process::id()),
+    )
+}
+
+fn ports(c: &[PortClaim]) -> Vec<u16> {
+    c.iter().map(|p| p.port).collect()
+}
+
+/// PRESERVE: claims are distinct, inside the band and outside the kernel's ephemeral range; a second claimant on the
+/// same directory gets other ports while the first holds its claims; a released port is claimable again; claimed
+/// ports pass the pre-spawn check.
+#[test]
+fn port_claims_are_distinct_outside_the_ephemeral_range() {
+    let _slice = test_slice_lock();
+    let base = scratch("preserve");
+    let d = claim_dir(&base.0).unwrap();
+    let eph = read_ephemeral(Path::new(EPHEMERAL_RANGE)).unwrap();
+    let a = claim_ports(3, TEST_BAND, eph, &d).unwrap();
+    let pa = ports(&a);
+    let mut u = pa.clone();
+    u.sort_unstable();
+    u.dedup();
+    assert_eq!(u.len(), 3, "three distinct ports: {pa:?}");
+    for p in &pa {
+        assert!((TEST_BAND.0..=TEST_BAND.1).contains(p), "{p} in the band");
+        assert!(
+            !(eph.0..=eph.1).contains(p),
+            "{p} outside the ephemeral range {eph:?}"
+        );
+    }
+    let b = claim_ports(3, TEST_BAND, eph, &d).unwrap();
+    assert!(
+        ports(&b).iter().all(|p| !pa.contains(p)),
+        "{:?} vs {pa:?}",
+        ports(&b)
+    );
+    assert!(claimed_ports_still_free(&b).is_ok());
+    let p0 = pa[0];
+    assert!(
+        claim_ports(1, (p0, p0), eph, &d).is_err(),
+        "{p0} is held by the first claimant"
+    );
+    drop(a);
+    let again = claim_ports(1, (p0, p0), eph, &d).unwrap();
+    assert_eq!(
+        ports(&again),
+        vec![p0],
+        "a released port is claimable again"
+    );
+}
+
+/// DENY: a port another claimant holds, a port something listens on, a band inside the ephemeral range, and too few
+/// claimable ports are each an error, never a fallback; a refused claim holds nothing afterwards.
+#[test]
+fn port_claims_refuse_held_busy_and_bad_input() {
+    let _slice = test_slice_lock();
+    let base = scratch("deny");
+    let d = claim_dir(&base.0).unwrap();
+    let eph = read_ephemeral(Path::new(EPHEMERAL_RANGE)).unwrap();
+    // held by another claimant
+    let held = claim_ports(1, TEST_BAND, eph, &d).unwrap();
+    let p = held[0].port;
+    let e = claim_ports(1, (p, p), eph, &d).err().unwrap();
+    assert!(e.contains("only 0 of 1"), "{e}");
+    drop(held);
+    // a live listener: refused, and the claim file is released (claimable once the listener is gone)
+    let l = std::net::TcpListener::bind(("127.0.0.1", p)).unwrap();
+    let e = claim_ports(1, (p, p), eph, &d).err().unwrap();
+    assert!(e.contains("only 0 of 1"), "{e}");
+    drop(l);
+    assert_eq!(ports(&claim_ports(1, (p, p), eph, &d).unwrap()), vec![p]);
+    // the band inside the ephemeral range
+    let e = claim_ports(1, TEST_BAND, TEST_BAND, &d).err().unwrap();
+    assert!(e.contains("inside the kernel's ephemeral range"), "{e}");
+    // exhaustion: a two-port band that does hold two claims refuses three, and keeps nothing claimed
+    let lo = (TEST_BAND.0..TEST_BAND.1)
+        .find(|&q| claim_ports(2, (q, q + 1), eph, &d).is_ok())
+        .unwrap();
+    let e = claim_ports(3, (lo, lo + 1), eph, &d).err().unwrap();
+    assert!(e.contains("only 2 of 3"), "{e}");
+    assert_eq!(
+        claim_ports(2, (lo, lo + 1), eph, &d).unwrap().len(),
+        2,
+        "the partial claim was released"
+    );
+    // the ephemeral input
+    assert!(read_ephemeral(&base.0.join("absent")).is_err());
+    assert_eq!(parse_ephemeral("32768\t60999\n").unwrap(), (32768, 60999));
+    for bad in ["", "x y", "5 3", "1 2 3", "70000 70001"] {
+        assert!(parse_ephemeral(bad).is_err(), "{bad:?}");
+    }
+}
+
+/// The claim directory is one literal path per user (never TMPDIR), and refuses a symlink, a non-directory and a
+/// directory open to other users; a fresh one is created 0700.
+#[test]
+fn claim_dir_is_one_literal_path_and_refuses_unsafe_dirs() {
+    use std::os::unix::fs::{MetadataExt as _, PermissionsExt as _};
+    assert_eq!(
+        claim_dir_path(Path::new("/tmp"), 1000),
+        PathBuf::from("/tmp/nvstx-tikv-port-claims-1000")
+    );
+    let euid = rustix::process::geteuid().as_raw();
+    let ok = scratch("dir-ok");
+    let d = claim_dir(&ok.0).unwrap();
+    assert_eq!(d, claim_dir_path(&ok.0, euid));
+    assert_eq!(
+        std::fs::symlink_metadata(&d).unwrap().mode() & 0o7777,
+        0o700
+    );
+    assert_eq!(
+        claim_dir(&ok.0).unwrap(),
+        d,
+        "an existing good directory is reused"
+    );
+
+    let sym = scratch("dir-symlink");
+    std::os::unix::fs::symlink(&ok.0, claim_dir_path(&sym.0, euid)).unwrap();
+    let e = claim_dir(&sym.0).err().unwrap();
+    assert!(e.contains("is a symlink"), "{e}");
+
+    let file = scratch("dir-file");
+    std::fs::write(claim_dir_path(&file.0, euid), b"x").unwrap();
+    let e = claim_dir(&file.0).err().unwrap();
+    assert!(e.contains("is not a directory"), "{e}");
+
+    let open = scratch("dir-open");
+    let od = claim_dir_path(&open.0, euid);
+    std::fs::create_dir(&od).unwrap();
+    std::fs::set_permissions(&od, std::fs::Permissions::from_mode(0o755)).unwrap();
+    let e = claim_dir(&open.0).err().unwrap();
+    assert!(e.contains("open to other users"), "{e}");
+}
+
+/// XO condition (b): a claimed port that another process takes before start is NO DATA for this run, and the other
+/// process is not signalled: it is still running and still holds the port afterwards.
+#[test]
+fn taken_claimed_port_is_no_data_and_its_holder_survives() {
+    use std::io::BufRead as _;
+    let _slice = test_slice_lock();
+    let base = scratch("taken");
+    let d = claim_dir(&base.0).unwrap();
+    let eph = read_ephemeral(Path::new(EPHEMERAL_RANGE)).unwrap();
+    let claims = claim_ports(1, TEST_BAND, eph, &d).unwrap();
+    let p = claims[0].port;
+    let mut holder = Command::new("python3")
+        .args([
+            "-I",
+            "-c",
+            "import socket,sys,time\ns=socket.socket()\ns.bind(('127.0.0.1',int(sys.argv[1])))\ns.listen(1)\n\
+             print('held',flush=True)\ntime.sleep(120)",
+            &p.to_string(),
+        ])
+        .stdout(Stdio::piped())
+        .spawn()
+        .unwrap_or_else(|e| no_data(format!("python3: {e}")));
+    let mut line = String::new();
+    std::io::BufReader::new(holder.stdout.take().unwrap())
+        .read_line(&mut line)
+        .unwrap();
+    assert_eq!(line.trim(), "held", "the holder bound {p}");
+    let e = claimed_ports_still_free(&claims).err().unwrap();
+    assert!(
+        e.contains(&format!(
+            "claimed port 127.0.0.1:{p} was taken before start"
+        )),
+        "{e}"
+    );
+    assert!(
+        matches!(holder.try_wait(), Ok(None)),
+        "the holder was not signalled"
+    );
+    assert!(
+        std::net::TcpListener::bind(("127.0.0.1", p)).is_err(),
+        "the holder still listens on {p}"
+    );
+    holder.kill().unwrap();
+    holder.wait().unwrap();
+    assert!(
+        claimed_ports_still_free(&claims).is_ok(),
+        "free again once the holder is gone"
+    );
+}
+
+/// XO condition: too little `MemAvailable` is NO DATA (an `Err` naming both values); at or above the floor passes;
+/// a missing or malformed line is an `Err`, never a pass.
+#[test]
+fn mem_floor_is_no_data_below_and_passes_above() {
+    let at = |kb: u64| {
+        format!("MemTotal:       131072000 kB\nMemFree:  1 kB\nMemAvailable:   {kb} kB\n")
+    };
+    let floor_kb = MIN_MEM_AVAILABLE / 1024;
+    let e = mem_floor(&at(floor_kb - 1), MIN_MEM_AVAILABLE)
+        .err()
+        .unwrap();
+    assert!(e.contains("below the 8192 MiB floor"), "{e}");
+    assert_eq!(
+        mem_floor(&at(floor_kb), MIN_MEM_AVAILABLE).unwrap(),
+        MIN_MEM_AVAILABLE
+    );
+    assert_eq!(
+        mem_floor(&at(floor_kb * 4), MIN_MEM_AVAILABLE).unwrap(),
+        MIN_MEM_AVAILABLE * 4
+    );
+    for bad in [
+        "MemTotal: 1 kB\n",
+        "MemAvailable: lots kB\n",
+        "MemAvailable: 99999999 MB\n",
+        "MemAvailable:\n",
+    ] {
+        assert!(mem_floor(bad, MIN_MEM_AVAILABLE).is_err(), "{bad:?}");
+    }
+}
+
+/// XO condition (a): nothing in this file signals a process by name or refuses on another lane's process name. The
+/// only signals are `Kids::stop`'s SIGTERM to the pid of a `Child` it holds and its `kill()` of that `Child`, plus
+/// the `kill()` of this file's own python holder.
+#[test]
+fn no_name_based_signal_or_host_wide_process_refusal() {
+    let src = include_str!("tikv_authority.rs");
+    let code: Vec<&str> = src
+        .lines()
+        .filter(|l| !l.trim_start().starts_with("//"))
+        .collect();
+    for bad in [
+        ["pk", "ill"].concat(),
+        ["kill", "all"].concat(),
+        ["pg", "rep"].concat(),
+        ["pid", "of"].concat(),
+    ] {
+        let hits: Vec<&&str> = code.iter().filter(|l| l.contains(bad.as_str())).collect();
+        assert!(hits.is_empty(), "{bad}: {hits:?}");
+    }
+    // the one kill(1) call: SIGTERM to the pid of the Child being stopped, nothing else
+    let cmd = ["Command::new(\"ki", "ll\")"].concat();
+    let at: Vec<usize> = (0..code.len())
+        .filter(|&i| code[i].contains(cmd.as_str()))
+        .collect();
+    assert_eq!(at.len(), 1, "one kill(1) call: {at:?}");
+    let next = code[at[0]..]
+        .iter()
+        .take(4)
+        .copied()
+        .collect::<Vec<_>>()
+        .join(" ");
+    assert!(
+        next.contains(".arg(\"-TERM\")") && next.contains(".arg(c.id().to_string())"),
+        "kill(1) targets the held Child's pid only: {next}"
+    );
+    let kill = [".ki", "ll()"].concat();
+    let kills: Vec<&&str> = code.iter().filter(|l| l.contains(kill.as_str())).collect();
+    assert_eq!(
+        kills.len(),
+        2,
+        "Kids::stop and this file's own python holder only: {kills:?}"
+    );
+}
+
 #[test]
 #[ignore = "real TiKV/PD: downloads the pinned x86_64 v8.5.8 and starts PD and TiKV; run with --ignored (XO GO 3 Nov 2026)"]
 fn tikv_authority_on_pinned_tikv_pd() {
@@ -342,18 +829,30 @@ fn tikv_authority_on_pinned_tikv_pd() {
         let _ = std::fs::remove_file(&tar_path);
     }
 
-    // 2. preconditions on a shared builder: never adopt or disturb a foreign process
-    for name in ["pd-server", "tikv-server"] {
-        if running(name) {
-            no_data(format!("a {name} is already running on this host"));
-        }
-    }
+    // 2. preconditions on a shared builder (other lanes' copies may run beside this one): memory, then this run's
+    // own claimed ports. Declared before `kids`, so the claims drop only after the children have stopped.
+    let meminfo = std::fs::read_to_string("/proc/meminfo")
+        .unwrap_or_else(|e| no_data(format!("/proc/meminfo: {e}")));
+    let mem_available_b = mem_floor(&meminfo, MIN_MEM_AVAILABLE).unwrap_or_else(|e| no_data(e));
+    let ephemeral = read_ephemeral(Path::new(EPHEMERAL_RANGE)).unwrap_or_else(|e| no_data(e));
+    let claim_d = claim_dir(Path::new("/tmp")).unwrap_or_else(|e| no_data(e));
+    let claims = claim_ports(3, REAL_BAND, ephemeral, &claim_d).unwrap_or_else(|e| no_data(e));
+    let claim_mode = {
+        use std::os::unix::fs::MetadataExt as _;
+        std::fs::symlink_metadata(&claim_d).map_or_else(
+            |e| format!("lstat: {e}"),
+            |m| format!("{:o}", m.mode() & 0o7777),
+        )
+    };
     let mut c = config::FitConfig::starting(data.to_str().unwrap());
-    for p in [c.pd_client_port, c.pd_peer_port, c.tikv_port] {
-        if !port_free(p) {
-            no_data(format!("127.0.0.1:{p} is in use"));
-        }
-    }
+    c.pd_client_port = claims[0].port;
+    c.pd_peer_port = claims[1].port;
+    c.tikv_port = claims[2].port;
+    let port_claims = serde_json::json!({
+        "band": format!("{}-{}", REAL_BAND.0, REAL_BAND.1), "ephemeral": format!("{}-{}", ephemeral.0, ephemeral.1),
+        "dir": claim_d.display().to_string(), "dir_mode": claim_mode,
+        "ports": claims.iter().map(|p| p.port).collect::<Vec<_>>(), "mem_available_mib": mem_available_b >> 20,
+    });
     c.reserve_space = "1GiB".into();
     c.reserve_raft_space = "512MiB".into();
     let nofile = raise_nofile(c.open_files_needed()).unwrap_or_else(|e| no_data(e));
@@ -410,8 +909,10 @@ fn tikv_authority_on_pinned_tikv_pd() {
             .spawn()
             .unwrap_or_else(|e| no_data(format!("spawn {name}: {e}")))
     };
+    claimed_ports_still_free(&claims).unwrap_or_else(|e| no_data(e));
     let mut kids = Kids(Vec::new());
     let t0 = Instant::now();
+    let pd_spawned_unix_s = unix_s();
     kids.0
         .push(("pd-server", spawn("pd-server", &pd_cfg, &pd_log)));
     let pd_ready_s = wait_until(Duration::from_secs(60), || health::pd_healthy_with(get))
@@ -452,6 +953,7 @@ fn tikv_authority_on_pinned_tikv_pd() {
         .any(|(_, r)| r.is_err())
         .then(|| (log_tail(&pd_log, 10), log_tail(&tikv_log, 10)));
     let stopped = kids.stop();
+    let stopped_unix_s = unix_s();
     drop(tls_dir);
     let data_removed = run.remove();
     let healthy = post_start.is_ok() && pre_stop.is_ok();
@@ -477,7 +979,8 @@ fn tikv_authority_on_pinned_tikv_pd() {
         "harness": if healthy { "healthy" } else { "unhealthy" },
         "host": "generic-host (x86_64 AWS builder; not a card, not the D35 bed)",
         "artifacts": artifacts, "mirror": MIRROR,
-        "binds": binds,
+        "binds": binds, "port_claims": port_claims,
+        "pd_spawned_unix_s": pd_spawned_unix_s, "stopped_unix_s": stopped_unix_s,
         "client": {"identity": "storage/q/cp-019 (run-scoped meta CA)", "tls": "mTLS, aws-lc-rs"},
         "probe": {"pre": "unhealthy", "post_start": post_start.err().unwrap_or_else(|| "healthy".into()),
                   "pre_stop": pre_stop.err().unwrap_or_else(|| "healthy".into())},
