@@ -754,6 +754,18 @@ fn no_name_based_signal_or_host_wide_process_refusal() {
         2,
         "Kids::stop and this file's own python holder only: {kills:?}"
     );
+    // XO condition C2: the claim dir every lane shares is the literal /tmp one at both call sites (the real run and
+    // the test-slice lock), never TMPDIR or another per-process temp dir
+    let real = ["claim_dir(Path::new(\"/t", "mp\"))"].concat();
+    assert_eq!(
+        code.iter().filter(|l| l.contains(real.as_str())).count(),
+        2,
+        "both claim_dir call sites use /tmp"
+    );
+    for bad in [["temp", "_dir()"].concat(), ["\"TMP", "DIR\""].concat()] {
+        let hits: Vec<&&str> = code.iter().filter(|l| l.contains(bad.as_str())).collect();
+        assert!(hits.is_empty(), "{bad}: {hits:?}");
+    }
 }
 
 #[test]
