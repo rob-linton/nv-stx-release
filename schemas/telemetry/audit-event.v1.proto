@@ -387,7 +387,9 @@ enum RpcRejectReason {
   RPC_REJECT_REASON_FORGED_PEER = 5;
 }
 
-// rpc.request.rejected (SEAM-08 §7; SEAM-18 INV-TEL-55): nothing of the refused request beyond its RequestId.
+// rpc.request.rejected (SEAM-08 §7; SEAM-18 INV-TEL-55): nothing of the refused request beyond its RequestId. Its
+// envelope (SEAM-18 §3.5): stream S1 with an empty partition, node scope, request_id equal to first_request_id, and a
+// system actor only for service nv-stx-lb or nv-stx-storage.
 message RpcRequestRejected {
   RpcRejectReason reason = 1;                   // required
   bytes peer_node_id = 2;                       // 16 B: verified, or for forged_peer the claimed value (empty when none)
@@ -406,6 +408,10 @@ enum ExternalStore {
   EXTERNAL_STORE_CONSOLE = 3;
 }
 
+// Each stream kind fixes its partition and position (SEAM-18 §3.5): T1 a 2-byte BE partition equal to
+// outbox.partition, with outbox; T2 a 2-byte BE partition, with head; S1 spool, J1 journal, K1/V1/C1 external with
+// store kms/verifier/console, each with an empty partition. Only canonical bytes decode: no unknown field, no default
+// written out, fields in number order (so SEAM-05 and SEAM-08 can store and compare them).
 message AuditRef {
   AuditStreamRef stream = 1;                    // required
   bytes event_id = 2;                           // 16 B, not all zero; required

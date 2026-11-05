@@ -267,8 +267,8 @@ Every `REQUEST` body is an `Envelope`; `RESPONSE` bodies are `ResponseEnvelope`.
 
 | Field | Type | Size/unit | Rule | Tag |
 |---|---|---|---|---|
-| `service` | enum `Service` | u8 range | `EXEC`, `META`, `LOAD`, `PEER`; 5 `BROKER` reserved and unused, never reassigned (OD-RPC-18 default (b)) | [PROPOSED] |
-| `method` | u32 | per-service enum | unknown method: `METHOD_UNSUPPORTED` | [PROPOSED] |
+| `service` | enum `Service` | u8 range | `EXEC`, `META`, `LOAD`, `PEER`; 5 `BROKER` reserved and unused, never reassigned (OD-RPC-18 default (b)); (0.13) 0xFF reserved and never assigned, so the request code `PRE_DISPATCH` = 0xFF00 (§3.26) names no real request | [PROPOSED] |
+| `method` | u32 | per-service enum, every value below 0x100 | unknown method: `METHOD_UNSUPPORTED`; (0.13) a method ID is always below 0x100, so the §3.26 request code `service × 0x100 + method` names exactly one (service, method) pair | [PROPOSED] |
 | `required` | `FeatureSet` | 128 bits | every feature whose semantics this message relies on; unknown bit: reject with `REQUIRED_FEATURE_UNKNOWN`, never ignore | [ARCH] reject-not-strip (MVP §4 L333); encoding [PROPOSED] |
 | `ids` | `RequestIds` | see §3.5 | always present | [ARCH] route attempt ID and delegation depth (MVP §12 L971) |
 | `scope` | `EnvelopeScope` | see below | required on EXEC, META, PEER; absent only for session-level frames, infrastructure LOAD frames and C2 `ReadTimeState` (method 9, infrastructure time records only, SEAM-03 §3.16) | [ARCH] (MVP §6 L492; CONF §1.2 L48) |

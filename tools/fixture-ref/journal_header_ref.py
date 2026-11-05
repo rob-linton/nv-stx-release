@@ -70,6 +70,9 @@ REFUSE_VALUES = [
     ("v2-no-node", "KeySet", {1: 2, 3: SEQ, 4: 2}),
     ("v2-node-15-bytes", "Type", hdr(2, 2, node=NODE[:15])),
     ("v2-kind-as-text", "Type", hdr(2, "spool")),
+    # format 1 refusals (revision 2, nv-stx3 L7): format 1 has exactly keys 1-3, and its node_id is 16 bytes too
+    ("v1-extra-key-5", "KeySet", {**hdr(1), 5: 0}),
+    ("v1-node-15-bytes", "Type", hdr(1, node=NODE[:15])),
 ]
 
 

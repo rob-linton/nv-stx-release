@@ -1354,7 +1354,7 @@ all are namespace-scoped [ARCH] (MVP §14 L1005; MKT §3 L84).
 | `routing.invalidate` | W6 and delete commits; MT5 apply | bucket, key, generation; for MT5: subject, old/new protection generation | hint invalidation (SEAM-11), CP-005, placement aggregates (SEAM-18) |
 | `object.release-changed` | disposition transition | bucket, key, generation, new SEAM-16 `ReleaseState` | hooks, CP-005 |
 | `metering.evidence` | in the same transaction as W6, delete commit, UploadPart / UploadPartCopy part commit, Complete/Abort and permanent deletion | payload owned by SEAM-25 §3.8; at part commit the `storage.staged` delta `+P` (`+P_new − P_old` on replacement) (SEAM-25 OD-BIL-16) | CP-023 metering, SEAM-21 reconciliation |
-| `audit.required` | same transactions, when the namespace audit policy requires it (E11, SEAM-18 path T1); since 0.6 every publication transaction in every namespace (`io.object.published`, the §3.14 E11 rule) | SEAM-18 envelope | audit forwarder |
+| `audit.required` | every publication (W6) transaction, in every namespace (E11, SEAM-18 path T1; since 0.6 the §3.14 E11 rule makes it `required = true` with no namespace audit policy read, `io.object.published`); the other transactions above as SEAM-18 §3.6's `io` family row states for their kinds | SEAM-18 envelope | audit forwarder |
 
 `object.release-changed` is registered in SEAM-03 §3.6.6 (payload: bucket, key, generation, SEAM-16
 `ReleaseState`), as are `object.tags-changed` and `upload.initiated`. The class names `object.version-committed`, `object.delete-marker-committed`,
