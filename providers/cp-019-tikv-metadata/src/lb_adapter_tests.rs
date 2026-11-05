@@ -565,11 +565,15 @@ fn the_fixture_refuses_facts_listed_twice_unfenced_or_homed_in_another_tenant() 
         Some(local_user_active(0x11))
     );
     assert_eq!((&fx).principal_facts(&scope(0x11, 0x23), &p50()), None);
-    let system = PrincipalFacts {
+    // a system-homed, inactive row is served exactly as written (the fixture never maps a row to Active)
+    let system_inactive = PrincipalFacts {
+        kind: PrincipalKind::ServiceAccount,
         home: PrincipalHome::System,
-        ..local_user_active(0x11)
+        membership: MembershipFact::Inactive,
     };
-    assert!(LbAdapterFixture::for_test(parts(fenced(), vec![(a, p50(), system)])).is_ok());
+    let fx =
+        LbAdapterFixture::for_test(parts(fenced(), vec![(a, p50(), system_inactive)])).unwrap();
+    assert_eq!((&fx).principal_facts(&a, &p50()), Some(system_inactive));
 }
 
 #[test]
