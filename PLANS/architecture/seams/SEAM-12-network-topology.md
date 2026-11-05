@@ -853,6 +853,23 @@ no same-layer edge to `nv-stx-net` (SEAM-01 §3.3). It is not SEAM-02's `Endpoin
 `(EndpointId, EndpointGeneration)` pair carried in `RequestContext.endpoint`; a resolved alias supplies that pair as
 `(endpoint_id, generation)`.
 
+**Bed interim (0.8, WP-D0-16 P5-3d-2; SEAM-03 OD-MD-29)** [PROPOSED]. Until the endpoint subscription and
+`project()` exist, nv-stx-lb's endpoint view on the bed comes from the `identity.files.endpoints` fixture
+(`nv-stx.lb-endpoints.v1`, `services/nv-stx-lb/src/pipeline/endpoint.rs`).
+- **Where it loads:** only in a `bed-file-identity` build, and the load is refused unless the admission-signers trust
+  domain is `dev-<id>`.
+- **What it holds:** an lb-local stand-in, not an `EndpointAliasBinding`, so `project()` stays the only producer of
+  that projection. It carries a subset of §3.8.1's fields: alias, endpoint id and generation, tenant, namespace,
+  signing region, state and the non-zero advisory envelope generations. It has no `styles`, `security_profile`,
+  `exposure`, `tls_identity` or port.
+- **Lookup:** an SNI equal to an alias, or one label under it, selects the binding. No match is a post-handshake
+  `421` (`NET_MISDIRECTED`) and never a default namespace (INV-NET-25). The handshake still completes for an SNI the
+  `lb.s3` leaf covers, because the certificate resolver and the fixture do not yet share one source (SEAM-07 0.7
+  §3.2 interim).
+- **The launcher:** it must write the same endpoint id, generation and scope as storage's CP-019 bed file (lane
+  nv-stx2, P5-3d-5).
+- **Production:** it waits for the subscription.
+
 [PROPOSED] nv-stx does not operate DNS. The management host publishes the expected records in `N/endpoints/{id}`
 status so the operator can publish them:
 
