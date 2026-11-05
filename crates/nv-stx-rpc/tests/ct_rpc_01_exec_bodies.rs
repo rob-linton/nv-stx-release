@@ -277,9 +277,9 @@ fn ct_rpc_02_exec_bodies_truncated() {
         }
         n += 1;
     }
-    // 93 before SEAM-08 0.10 added the four PUT-generation cases
+    // 93 before SEAM-08 0.10 added the four PUT-generation cases; 97 before 0.14 added the fourteen policy-guard cases
     assert_eq!(
-        n, 97,
+        n, 111,
         "every golden case but the two unknown-variant ones and the MAC input"
     );
 }
@@ -343,6 +343,7 @@ const FIELDS: &[(&str, &str, &str, u32)] = &[
     ("exec", "Dispatch", "credit", 8),
     ("exec", "Dispatch", "transport", 9),
     ("exec", "Dispatch", "route", 10),
+    ("exec", "Dispatch", "policy_guards", 13),
     ("exec", "OriginalRequestEvidence", "method", 1),
     ("exec", "OriginalRequestEvidence", "host", 2),
     ("exec", "OriginalRequestEvidence", "raw_path", 3),

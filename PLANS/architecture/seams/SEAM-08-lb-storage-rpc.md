@@ -651,7 +651,7 @@ LB refreshes and retries once. Every `CAPABILITY_INVALID` is audited (§7).
 | 2 | Capability decodes within SEAM-14 bounds and its MAC verifies under this session's capability key (`session_key_id` = HELLO `cap_key_id`, §3.6) (SEAM-14 steps 1-2) | `CAPABILITY_INVALID` (`AUZ_CAPABILITY_INVALID`) | [ARCH] (MVP §9 L613); order and code SEAM-14 [PROPOSED] |
 | 3 | Holder binding (SEAM-14 step 3): the holder `InstanceRef` and the device context (`device_context_digest`, SEAM-14 §3.15) equal this worker; the instance generation equals this worker's current HELLO generation. (0.6, D4b) The token carries no execution generation; the execution comparison is the stream's `ExecutionRef` check (§3.9 `Accepted.exec`, §3.14 permit `exec`) | wrong worker or device context: `CAPABILITY_INVALID` (`AUZ_CAPABILITY_INVALID`); stale instance or execution generation: `STALE_GENERATION` (`AUZ_STALE_GENERATION`) | [ARCH] only the corresponding worker and device context may use it (MVP §9 L613); fence replaced instances (MVP §12 L973) |
 | 4 | Lifetime on the holder's monotonic clock, plus trusted time when both sides have it (SEAM-14 step 4) | `CAPABILITY_INVALID` (`AUZ_CAPABILITY_INVALID`); re-issued once by the issuing kernel (SEAM-20 `refresh`) | [ARCH] short-lived (MVP §9 L613); time base SEAM-14 [PROPOSED] |
-| 5 | In SEAM-14 order: request tenant, namespace, bucket, exact key, internal generation, byte range and operation lie within the capability (step 5; (0.10) for a PUT the request's internal generation is `PutTarget.generation`, never the token's own, INV-RPC-37); holder admission, policy generation and guard digest, writer fencing counter (when relevant) and binding/provider profile are current or refresh succeeds (step 6); the capability is not on the session's revocation list (step 7) | step 5 or 7: `CAPABILITY_INVALID` (`AUZ_CAPABILITY_INVALID`); step 6: `STALE_GENERATION` (`AUZ_STALE_GENERATION`) | [ARCH] (MVP §9 L613; MVP §6 L494; MKT §16 L716) |
+| 5 | In SEAM-14 order: request tenant, namespace, bucket, exact key, internal generation, byte range and operation lie within the capability (step 5; (0.10) for a PUT the request's internal generation is `PutTarget.generation`, never the token's own, INV-RPC-37); holder admission, policy generation and guard digest, writer fencing counter (when relevant) and binding/provider profile are current or refresh succeeds (step 6); the capability is not on the session's revocation list (step 7). (0.14) Step 6 checks the decision's guards from `Dispatch.policy_guards` (§3.10, §3.28), never a set the worker derives (SEAM-14 0.26 §3.15): a set whose `guard_digest` differs from the token's is `CAPABILITY_INVALID` (`AUZ_CAPABILITY_INVALID`), because it is not the set the token binds; storage re-reads the set's keys in the snapshot it admits from, one snapshot per `Dispatch`, in the envelope's namespace only, and a key with no record there (a foreign `BucketId`, a deleted record, a bound `Folder` that now reads Absent) is not current, answered `STALE_GENERATION` (`AUZ_STALE_GENERATION`) byte-identical to a changed generation (SEAM-14 0.26 §3.12); a store failure is `AUTHORITY_UNAVAILABLE` (12) with the `ErrorStatus` code SEAM-14 0.26 §3.15 names; the order of these comparisons is SEAM-14's | step 5 or 7: `CAPABILITY_INVALID` (`AUZ_CAPABILITY_INVALID`); step 6: `STALE_GENERATION` (`AUZ_STALE_GENERATION`) | [ARCH] (MVP §9 L613; MVP §6 L494; MKT §16 L716) |
 | 6 | Required namespace capability set (profile) is implemented by this worker | `DECLINED_INELIGIBLE` | [ARCH] (CONF §1.2 L56; MVP §4 L333) |
 | 7 | Enabled plugin gates for the binding generation are satisfied at this worker | gate-specific (SEAM-16) | [ARCH] (MVP §9 L613; MKT §12 L610) |
 | 8 | Commit guards apply at publication (SEAM-05/06), not only at dispatch | per guard | [ARCH] (MVP §12 L874) |
@@ -730,6 +730,7 @@ pub struct AuditEvidence { pub required: bool, pub persisted: Option<AuditRef> }
 | `op` | `S3OperationWire` (wire form of SEAM-07 `NormalizedOperation`, field tags as SEAM-07 §3.9) | the verified, normalized operation (CP-021 contract: parsed/authenticated canonical operation, namespace binding, bounded control/body validation, typed protocol/error mapping); object key bytes exactly as signed, never normalized | [ARCH] (MVP §12 L874; CPD L161; COV L121) |
 | `context` | `ContextClaim` (SEAM-02 §3.13, v1) | derived from authenticated namespace authority; re-validated by the receiving kernel | [ARCH] (MVP §4 L333) |
 | `capability` | `ScopedCapability` (SEAM-14) carried as opaque bytes plus `ScopedCapabilityId` | bound to the chosen worker and route attempt; verified by `nv-stx-auth` in the worker as §3.8 checks 2-5 (SEAM-14 §3.15 order and codes) | [ARCH] (MVP §9 L613) |
+| `policy_guards` | `PolicyGuardSet` DM-CBE bytes (SEAM-02 §3.13b) | (0.14) required: exactly the decision's `PolicyGuardSet`, the bytes whose SHA-256 prefix the capability's `guard_digest` binds (SEAM-14 0.26 §3.15). The lb sends the set its kernel digested into the token, never a rebuilt one. It names no namespace and is read only in the envelope's namespace (SEAM-14 0.26 §3.12). Storage uses it at §3.8 check 5 and never derives the set itself; structural rules in §3.28 "The policy guard set" | [PROPOSED] (0.14; SEAM-14 0.26 §3.12, §3.15) |
 | `evidence` | `OriginalRequestEvidence` | method, host, raw path, raw query (byte-exact; presigned `X-Amz-Signature` handling per OD-RPC-16), signed header names, signed header values (byte-exact), credential scope; no `Authorization` header value, no secret key | [ARCH] preserve original request (MVP §12 L874); `Authorization` omission [PROPOSED] |
 | `pins` | `PinnedGenerations` | bucket pipeline, provider profile, authorization/policy, binding, placement, topology, configuration generations; writer fence; namespace epoch; lock-policy generation | [ARCH] bucket pipeline, provider profile, authorisation, writer fence, placement (MVP §9 L592) and configuration generation (PCFG L93); [PROPOSED] adding binding (MKT §16 L716), topology (MVP §12 L840), namespace epoch (MVP §7 L568) and prefix lock-policy generation (MVP §7 L566) to the pinned set |
 | `target` | `TargetIdentity` | see below | [ARCH] (MVP §6 L494; MVP §9 L599) |
@@ -1416,13 +1417,14 @@ and field numbers are the same, and the wire does not change. Field numbers are 
 
 **Dispatch rules**
 - **Carriage bounds** for the opaque owner encodings. Each owner's decoder enforces its own bound, which may be
-  tighter.
+  tighter. (0.14) `policy_guards` is not opaque: `nv-stx-rpc` also decodes it ("The policy guard set" below).
 
   | Field | Bound |
   |---|---|
   | `op` (S3OperationWire) | 1-16 384 bytes |
   | `context` (ContextClaim v1) | 1-8 192 bytes |
   | `capability` | 1-4 096 bytes (SEAM-14 §3.15 step 1) |
+  | `policy_guards` (PolicyGuardSet DM-CBE) | 1-33 668 bytes (0.14) |
   | `writer_fence` (WriterFenceRef DM-CBE) | ≤ 64 bytes |
   | `release_token` | ≤ 256 bytes |
   | `RemoteWindowRef` / `WindowRef` | ≤ 4 096 bytes |
@@ -1456,6 +1458,35 @@ and field numbers are the same, and the wire does not change. Field numbers are 
   is optional in the schema, and not 7, which would send the lb reselecting into the same refusal. The capability's
   step 5 range for a PUT is [0, `declared_len`). An unknown-length PUT needs a feature bit. [PROPOSED] (D9-3a;
   nv-stx8's Q2 answer and the SEAM-08 owner's review, 5 November 2026)
+- **The policy guard set (0.14).** `policy_guards` (field 13) is required. It holds exactly the decision's SEAM-02
+  §3.13b `PolicyGuardSet` DM-CBE, the bytes the capability's `guard_digest` hashes (SEAM-14 0.26 §3.15): a 4-byte
+  count, then `(PolicyGuardKey, generation u64)` pairs sorted by their own encoding, one generation per key, no
+  generation 0. There is no second encoding. `validate_dispatch` decodes it strictly, before §3.8 check 1, in this
+  order; every refusal is `PROTOCOL_VIOLATION` with `ERR_MALFORMED_MESSAGE` (§3.6 rule 13):
+  - empty (absent reads as empty in proto3) or above 33 668 bytes: `Length` (field `policy_guards`);
+  - not exactly one canonical set (trailing bytes, unsorted or repeated pairs, one key with two generations, a
+    generation 0, an unknown variant code, a folder prefix above 1 024 bytes or not UTF-8): `Malformed` (field
+    `policy_guards`);
+  - 0 pairs or more than 32: `Length` (field `policy_guards`);
+  - a key kind outside `0x0001`-`0x0006` (NsPolicy, BucketPolicy, Folder, Credential, PrincipalMirror,
+    TenantMirror): `BadCode` (field `policy_guards.kind`). The administrative-domain kinds `0x0007`-`0x000A` never
+    belong to a data decision; the allowlist is the one SEAM-03 §3.16 `ReadPolicyState` applies to `guard_keys`.
+
+  **Why 32.** SEAM-03 §3.16 caps one `ReadPolicyState` at 32 guard keys, and a decision's set comes from one such
+  read: the `Credential` key is one of its ≤ 32 keys. A decision always binds its namespace stripe, so a set holds
+  1-32 pairs. The bound is coupled to SEAM-03 OD-MD-27 (the folder-discovery bound): if OD-MD-27 or SEAM-14 lets a
+  decision bind keys from more than one read, this bound moves with it, in the same change. 33 668 bytes is
+  4 + 32 × 1 052, the largest pair being a `Folder`: code 2, `BucketId` 16, the prefix's 2-byte length and 1 024
+  bytes, generation 8.
+  **No absent entry.** SEAM-14 OD-AUZ-28 (b) never folds an Absent read into a set, so an "absent" entry could only
+  arrive as a generation-0 pair, which the decode refuses. No extra rule is needed.
+  **Namespace.** The set names no namespace: it is read only in the envelope's namespace (INV-RPC-01). The worker
+  decodes the carried bytes again with the same SEAM-02 decode and uses them at §3.8 check 5; `nv-stx-rpc` returns
+  no decoded set.
+  **Frame budget.** A worst-case set beside the other fields' bounds can exceed the default `rpc.max_frame_body`
+  (65 536 B). Such a `Dispatch` fails closed as a frame `PROTOCOL_VIOLATION`, never a truncated set: nv-stx-lb
+  refuses it before sending, or the deployment negotiates a larger `max_frame_body`. The field bounds already sum
+  past 64 KiB through the signed headers. [PROPOSED] (0.14; agreed with nv-stx5 and nv-stx8, 5 November 2026)
 - **Credit.** `credit` is an explicit `grant_id` (OD-RPC-15). `route.attempt` equals `ids.route_attempt`.
 - **Route record.** `route.chosen` is a valid `InstanceRef`; `reason` is nonzero, and an unknown nonzero
   `reason` or `fallback` is kept, because the record is diagnostic. `band_floor_us <= band_ceiling_us`, and
@@ -1645,6 +1676,8 @@ minor.
 | Any field whose absence would change meaning is introduced under a new feature bit and listed in `Envelope.required` when used | [ARCH] explicit required-capability handling (MVP §4 L339); mechanism [PROPOSED] |
 | (0.10) `PutTarget.generation` (field 4) ships under `core.v1` in an `rpc-v1` minor, with no feature bit. No release has served a PUT ((0.12) main's storage acceptor, `services/nv-stx-storage/src/acceptor.rs` `serve`, answers every EXEC REQUEST `METHOD_UNSUPPORTED` (`answer_unsupported`, `ERR_UNSUPPORTED`) before any admission or live authority read, until D9-4 wires `exec::admit` to the session; from D9-3a `exec::admit` admits a PUT, but no frame reaches it, and D9-4 rewrites this row when it wires exec), so its absence has no earlier meaning to preserve, and every version mix fails closed (`BadId`, §3.28). (0.11) The staged-rollout rule below ("each release accepts its own minor and the previous minor") does not save an old PUT either: no previous minor ever accepted a PUT, so there is no earlier PUT form for a release to keep accepting | [PROPOSED] (0.10; staged-rollout note 0.11) |
 | (0.10) The no-feature-bit rule above holds only while no released nv-stx-lb sends a PUT `Dispatch`. On main none does: P5-2's exec client is a state machine only, and #584 and P5-3d-0 open a session but send no `Dispatch`. So X7 (this version) merges before the lb's PUT path (P5-3d proper) ships, and the SEAM-08 owner holds that PR behind X7. A PUT `Dispatch` sent by an lb built before this version would carry no generation and be refused `BadId`, never executed | [PROPOSED] (nv-stx8's SEAM-08 owner confirmation, 4 November 2026) |
+| (0.14) `Dispatch.policy_guards` (field 13) is required, and ships under `core.v1` in an `rpc-v1` minor with no feature bit. No release has served a `Dispatch`: main's storage acceptor, `services/nv-stx-storage/src/acceptor.rs` `serve`, answers every EXEC REQUEST `METHOD_UNSUPPORTED` (`answer_unsupported`, `ERR_UNSUPPORTED`). So an absent field has no earlier meaning to preserve, and every version mix fails closed (`Length`, §3.28). The staged-rollout rule below saves no older `Dispatch` either, because no previous minor ever served one | [PROPOSED] (0.14) |
+| (0.14) That rule holds only while no released nv-stx-lb sends a `Dispatch`. So 0.14 merges before the lb's `Dispatch` path (nv-stx8's P5-3d), that lb change fills `policy_guards`, and the SEAM-08 owner holds it behind 0.14. A `Dispatch` from an lb built before 0.14 carries no set and is refused `Length`, never executed | [PROPOSED] (0.14) |
 | The chosen decoder (prost under OD-RPC-01) does not retain unknown fields on re-encode, so a receiver must never re-encode and forward a message it received; there is no forwarding in this protocol (confirm the pinned prost version's behaviour in M0) | [PROPOSED] |
 | Staged rollout: each release accepts its own minor and the previous minor of the same major; a new feature is enabled fleet-wide only after every member advertises it (configuration generation gate via nv-stx-agent) | [ARCH] staged rollout permitted (CONF §1.3 L74); window [PROPOSED] |
 | A major version change ships first as a release that speaks both majors, then switches | [PROPOSED] |
@@ -1828,7 +1861,7 @@ thermally guarded scenarios. Performance numbers from fsp01 are not representati
 
 | ID | What | Level |
 |---|---|---|
-| CT-RPC-01 | Encode/decode every frame type and message against `schemas/rpc/v1/fixtures/`; round trip byte-exact (0.2: `frame-header.v1/` and `hello.v1/`; 0.3: `session.v1/`, which 0.4 extends with the SESSION_ERROR bodies; 0.5: `exec.v1/`, the request envelope and the exec bodies, each case with the §3.29 verdict it is built to have, from `tools/fixture-ref/nvrpc_exec.py`, test `ct_rpc_01_exec_bodies_golden_fixtures`, with `the_mirror_matches_the_proto_files`; 0.7: `exec.v1/` also holds META envelopes and responses for methods 1, 4 and 8, embedding SEAM-03's own golden bodies, each also decoded by `nv_stx_metadata::lb_adapter::wire`; 0.10: `PutTarget.generation` (field 4) in every put target, and the `BadId` cases `dispatch-put-no-generation` (also the decodable 0.9 form), `dispatch-put-generation-zero`, `-15` and `-17`; each from an independent reference under `tools/fixture-ref/`) | golden-fixture |
+| CT-RPC-01 | Encode/decode every frame type and message against `schemas/rpc/v1/fixtures/`; round trip byte-exact (0.2: `frame-header.v1/` and `hello.v1/`; 0.3: `session.v1/`, which 0.4 extends with the SESSION_ERROR bodies; 0.5: `exec.v1/`, the request envelope and the exec bodies, each case with the §3.29 verdict it is built to have, from `tools/fixture-ref/nvrpc_exec.py`, test `ct_rpc_01_exec_bodies_golden_fixtures`, with `the_mirror_matches_the_proto_files`; 0.7: `exec.v1/` also holds META envelopes and responses for methods 1, 4 and 8, embedding SEAM-03's own golden bodies, each also decoded by `nv_stx_metadata::lb_adapter::wire`; 0.10: `PutTarget.generation` (field 4) in every put target, and the `BadId` cases `dispatch-put-no-generation` (also the decodable 0.9 form), `dispatch-put-generation-zero`, `-15` and `-17`; 0.14: `Dispatch.policy_guards` (field 13, a five-pair set) in every dispatch, the ok cases `dispatch-guards-one` and `dispatch-guards-32-max-bytes` (33 668 bytes), and the `dispatch-guards-*` refusals of §3.28 (`Length`, `Malformed`, `BadCode`); each from an independent reference under `tools/fixture-ref/`) | golden-fixture |
 | CT-RPC-02 | Fuzz frame header and bodies: oversize, reserved bits, unknown types, truncated bodies; bounded allocation, correct rejection | unit (fuzz) |
 | CT-RPC-03 | HELLO negotiation matrix: majors, minors, supported/required feature sets; unknown required bit rejects the session (0.2: `negotiation.v1/`, including a newer peer under the §5 staged rollout) | golden-fixture |
 | CT-RPC-04 | Message with unknown required feature or required extension field is rejected, not stripped | golden-fixture |
@@ -1898,7 +1931,7 @@ thermally guarded scenarios. Performance numbers from fsp01 are not representati
 | SEAM-11 TOP (`SEAM-11-cluster-topology.md`) | worker identity, rack tags, load-model meaning, CP-013 scorer trait; owns routing, load and hint-cache tunables (§3.25); its hint cache detects gaps from the per-partition frontiers of C2 `SubscribeInvalidations` (§3.23 there) | `InstanceId`, `InstanceRef`, topology generation, `route.*`/`load.*`/`hints.cache_*` keys |
 | SEAM-12 NET (`SEAM-12-network-topology.md`) | listener and port registry for C1-C4 (0x0020/0x0021 admit only `Lb`/`Storage` peers); routes nv-stx-agent and `nv-stx-provider@cp-023` to the CP-019 broker on 0x0026 `storage.broker.local`, never 0x0020/0x0021 (E-22, OD-NET-23 (a); OD-RPC-18 default (b)) | listeners 0x0020 `storage.rpc`, 0x0021 `storage.rpc.local`; 0x0026 `storage.broker.local` and E-22 (carry no `nvrpc/1`) |
 | SEAM-13 ID (`SEAM-13-service-identity.md`) | mTLS certificates, admission results, channel binding (§3.14 requires HELLO `trust_bundle_generation` and, on Unix-domain sessions, `service_cert_chain`; requested: the transcript also binds `cap_key_share`); HELLO `admission_result` is checked by §3.15 checks 5-6 there | service identity, COSE_Sign1 `ServiceAdmissionDecision` (≤ 4 KiB), `AdmissionRef` |
-| SEAM-14 AUZ (`SEAM-14-authn-authz.md`) | capability format, issuance and verification (§3.15 steps = §3.8 checks 2-5, with its `AUZ_*` codes and §6 retry); session capability key derivation (requested as §3.15.1 there, OD-AUZ-04 (a)) from HELLO `cap_key_id`/`cap_key_share`; `CredentialAuthority::derive` behind C2 method 4 `LookupCredential` (OD-AUZ-01 (d)); `ReadPolicyState` on C2 method 8 (SEAM-03 OD-MD-23); (0.10) the PUT token binds the lb-minted generation that `PutTarget.generation` carries (SEAM-14 0.16 §3.15, INV-AUZ-64) | ScopedCapability, `session_key_id`, `HolderBinding` generations, SEAM-03 `CredentialAnswer` (mapped to SEAM-07 `SigningKeyGrant` in nv-stx-lb) |
+| SEAM-14 AUZ (`SEAM-14-authn-authz.md`) | capability format, issuance and verification (§3.15 steps = §3.8 checks 2-5, with its `AUZ_*` codes and §6 retry); session capability key derivation (requested as §3.15.1 there, OD-AUZ-04 (a)) from HELLO `cap_key_id`/`cap_key_share`; `CredentialAuthority::derive` behind C2 method 4 `LookupCredential` (OD-AUZ-01 (d)); `ReadPolicyState` on C2 method 8 (SEAM-03 OD-MD-23); (0.10) the PUT token binds the lb-minted generation that `PutTarget.generation` carries (SEAM-14 0.16 §3.15, INV-AUZ-64); (0.14) `Dispatch.policy_guards` carries the decision's `PolicyGuardSet`, the bytes the token's `guard_digest` binds, which storage re-reads at step 6 and never derives (SEAM-14 0.26 §3.12, §3.15) | ScopedCapability, `session_key_id`, `HolderBinding` generations, SEAM-03 `CredentialAnswer` (mapped to SEAM-07 `SigningKeyGrant` in nv-stx-lb) |
 | SEAM-15 KEY (`SEAM-15-key-provider.md`) | key availability feeds eligibility; fabric encryption keys | none in frames |
 | SEAM-16 EXT (`SEAM-16-plugin-extension.md`) | hook correlation, gates at the worker | HookCorrelation |
 | SEAM-17 MGT (`SEAM-17-management-api.md`) | configures tunables; routing diagnostics; node services drain; decided OD-RPC-13 there (OD-MGT-14: no lb/storage management listeners) | config keys |
@@ -2003,6 +2036,7 @@ A change to this seam updates, in the same change set:
 | Whole-object gate before bytes escape | MVP §9 L607 |
 | LB streams response; worker RDMA into LB buffers | MVP §9 L611 |
 | Scoped short-lived capabilities; worker enforces gates | MVP §9 L613 |
+| (0.14) `Dispatch.policy_guards`: the decision's `PolicyGuardSet` next to the token, 1-32 pairs, at most 33 668 bytes, kinds `0x0001`-`0x0006`, strict DM-CBE decode; storage re-reads it at step 6, never derives it; no feature bit (§3.8 check 5, §3.10, §3.28, §5) | XO grant of 0.14, 5 November 2026; SEAM-14 0.26 §3.12, §3.15; SEAM-03 §3.16; SEAM-02 §3.13b; MVP §9 L613; MVP §4 L339 |
 | Kernel enforces protection; no silent weaker profile | MVP §11 L756 |
 | 4+2 acknowledged only when all fragments durable | MVP §11 L770 |
 | Instance ID and rack tags | MVP §11 L776 |

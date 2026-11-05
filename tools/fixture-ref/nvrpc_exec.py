@@ -31,6 +31,9 @@ Output: one case per line, tab-separated: name, message, body hex, verdict.
   SEAM-03's own golden bodies from schemas/rpc/fixtures/md-lb-adapter/v1/cases.hex; a verdict `ok:<name>` names the
   SEAM-03 case the carried body must equal byte for byte.
   SEAM-08 0.10 adds PutTarget field 4 `generation` (5A*16 in every valid put target) and four BadId cases for it.
+  SEAM-08 0.14 adds Dispatch field 13 `policy_guards`: the decision's PolicyGuardSet, encoded here from SEAM-02
+  §3.13b and §3.16 (never from the Rust code), a five-pair owner set in every valid dispatch, two more ok cases (one
+  pair; 32 Folder pairs, exactly 33668 bytes) and the §3.28 refusals (Length, Malformed, BadCode).
 Regenerate: python3 -I tools/fixture-ref/nvrpc_exec.py schemas/rpc/v1/fixtures/exec.v1/cases.tsv
 Check:      python3 -I tools/fixture-ref/nvrpc_exec.py --check schemas/rpc/v1/fixtures/exec.v1/cases.tsv
 """
@@ -194,13 +197,69 @@ def route(attempt=1, reason=3, floor=(1 << 33), ceiling=(1 << 33) + 10, cands=1)
             + u(7, 0))
 
 
-def dispatch(read=False, tgt=None, ev=None, pn=None, credit=None, pl=None, rt=None, cap_id=bytes([0x88] * 16)):
+# SEAM-08 0.14 (§3.28 "The policy guard set"): Dispatch field 13 carries the decision's PolicyGuardSet, written here
+# from SEAM-02 §3.13b (variant codes and payloads) and §3.16 (TypedId: 16 raw bytes; FolderPrefix: 2-byte big-endian
+# length then the bytes; u16 and u64 big-endian; a set: a 4-byte big-endian count, then the entries sorted by their own
+# bytes). A pair is the key, then its generation as a u64.
+def gk(code, payload=b""):
+    return struct.pack(">H", code) + payload
+
+
+def gk_ns(stripe):
+    return gk(0x0001, struct.pack(">H", stripe))
+
+
+def gk_bucket(bucket):
+    return gk(0x0002, bucket)
+
+
+def gk_folder(bucket, prefix):
+    return gk(0x0003, bucket + struct.pack(">H", len(prefix)) + prefix)
+
+
+def gk_credential(credential):
+    return gk(0x0004, credential)
+
+
+def gk_principal_mirror(principal):
+    return gk(0x0005, principal)
+
+
+def gk_tenant_mirror():
+    return gk(0x0006)
+
+
+def guard_set(pairs, sort=True):
+    """The set form: `sort=False` keeps the given order (an unsorted, non-canonical set)."""
+    enc = [k + struct.pack(">Q", g) for k, g in pairs]
+    if sort:
+        enc.sort()
+    return struct.pack(">I", len(enc)) + b"".join(enc)
+
+
+BUCKET = bytes([0x66] * 16)
+# The owner set a plain owner-only decision binds: its namespace stripe, the bucket, the credential, the principal's
+# and the tenant's mirrors (generations above 2^32 expose a width mistake).
+OWNER_PAIRS = [(gk_ns(3), (1 << 33) + 1), (gk_bucket(BUCKET), 7), (gk_credential(bytes([0x8C] * 16)), (1 << 40) + 2),
+               (gk_principal_mirror(bytes([0x9A] * 16)), 5), (gk_tenant_mirror(), 9)]
+OWNER_GUARDS = guard_set(OWNER_PAIRS)
+
+
+def max_guards():
+    """32 Folder pairs with 1024-byte ASCII prefixes: 4 + 32 * (2 + 16 + 2 + 1024 + 8) = 33668 bytes, the bound."""
+    s = guard_set([(gk_folder(BUCKET, b"p" * 1022 + b"%02d" % i), 1 + i) for i in range(32)])
+    assert len(s) == 4 + 32 * 1052 == 33668
+    return s
+
+
+def dispatch(read=False, tgt=None, ev=None, pn=None, credit=None, pl=None, rt=None, cap_id=bytes([0x88] * 16),
+             guards=OWNER_GUARDS):
     if tgt is None:
         tgt = target(1, read_target(rng=byte_range(0, (1 << 33)))) if read else target(2, put_target(declared=0))
     return (b(1, bytes([0xC3, 0x28]) + bytes(38)) + b(2, bytes([0xFF] * 300)) + b(3, bytes([0x80] * 120))
             + b(4, cap_id) + msg(5, evidence() if ev is None else ev) + msg(6, pins() if pn is None else pn)
             + msg(7, tgt) + msg(8, credit_ref() if credit is None else credit) + msg(9, plan(read) if pl is None else pl)
-            + msg(10, route() if rt is None else rt))
+            + msg(10, route() if rt is None else rt) + b(13, guards))
 
 
 def exec_ref(worker=WORKER, igen=3, egen=EXEC_GEN):
@@ -338,6 +397,35 @@ def cases():
          envelope(18, dispatch(tgt=target(2, put_target(declared=0, generation=bytes([0x5A] * 15))))), "BadId"),
         ("dispatch-put-generation-17", "envelope",
          envelope(18, dispatch(tgt=target(2, put_target(declared=0, generation=bytes([0x5A] * 17))))), "BadId"),
+        # SEAM-08 0.14 (§3.28 "The policy guard set"): 1-32 pairs, at most 33668 bytes, kinds 0x0001-0x0006, exactly
+        # one canonical SEAM-02 set. Absent reads as empty (proto3), so "missing" and "empty" are one case.
+        ("dispatch-guards-one", "envelope", envelope(18, dispatch(guards=guard_set([(gk_ns(0), 1)]))), "ok"),
+        ("dispatch-guards-32-max-bytes", "envelope", envelope(18, dispatch(guards=max_guards())), "ok"),
+        ("dispatch-guards-missing", "envelope", envelope(18, dispatch(guards=b"")), "Length"),
+        ("dispatch-guards-count-0", "envelope", envelope(18, dispatch(guards=guard_set([]))), "Length"),
+        ("dispatch-guards-33-pairs", "envelope",
+         envelope(18, dispatch(guards=guard_set([(gk_bucket(bytes([0x40 + i] * 16)), 1) for i in range(33)]))),
+         "Length"),
+        ("dispatch-guards-33669-bytes", "envelope", envelope(18, dispatch(guards=max_guards() + b"\x00")), "Length"),
+        # the "Absent" entry: OD-AUZ-28 (b) never binds one, so it can only arrive as a generation-0 pair
+        ("dispatch-guards-generation-0", "envelope",
+         envelope(18, dispatch(guards=guard_set(OWNER_PAIRS[:-1] + [(gk_tenant_mirror(), 0)]))), "Malformed"),
+        ("dispatch-guards-unsorted", "envelope",
+         envelope(18, dispatch(guards=guard_set(list(reversed(OWNER_PAIRS)), sort=False))), "Malformed"),
+        # one key with two generations: the two pairs differ, so only the one-generation-per-key rule refuses it
+        ("dispatch-guards-duplicate-key", "envelope",
+         envelope(18, dispatch(guards=guard_set(OWNER_PAIRS + [(gk_ns(3), 2)]))), "Malformed"),
+        ("dispatch-guards-variant-000b", "envelope",
+         envelope(18, dispatch(guards=guard_set(OWNER_PAIRS + [(gk(0x000B), 1)]))), "Malformed"),
+        ("dispatch-guards-trailing-byte", "envelope", envelope(18, dispatch(guards=OWNER_GUARDS + b"\x00")),
+         "Malformed"),
+        ("dispatch-guards-folder-1025", "envelope",
+         envelope(18, dispatch(guards=guard_set([(gk_ns(0), 1), (gk_folder(BUCKET, b"p" * 1025), 1)]))), "Malformed"),
+        # the administrative-domain kinds 0x0007 SystemMirror and 0x000A System decode, and are refused by kind
+        ("dispatch-guards-kind-0007", "envelope",
+         envelope(18, dispatch(guards=guard_set(OWNER_PAIRS + [(gk(0x0007), 1)]))), "BadCode"),
+        ("dispatch-guards-kind-000a", "envelope",
+         envelope(18, dispatch(guards=guard_set(OWNER_PAIRS + [(gk(0x000A), 1)]))), "BadCode"),
         # --- responses: decode and re-encode only (no validator: the status rules are the session's)
         ("response-credit-grant", "response", response(0, body_tag=16, body=credit_grant()), "-"),
         ("response-completed-committed", "response",
