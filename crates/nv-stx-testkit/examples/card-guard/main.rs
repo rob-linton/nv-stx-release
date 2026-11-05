@@ -4077,10 +4077,13 @@ mod tests {
             .trim()
             .parse()
             .unwrap();
-        let back = std::time::SystemTime::now()
-            .duration_since(std::time::UNIX_EPOCH)
-            .unwrap()
-            .as_secs_f64();
+        // The same wall clock as the stub's stamp (`date`), read the moment the run returned.
+        let back: f64 =
+            String::from_utf8(Command::new("date").arg("+%s.%N").output().unwrap().stdout)
+                .unwrap()
+                .trim()
+                .parse()
+                .unwrap();
         assert!(back - started < 29.5, "{:.2} s", back - started);
         assert_eq!(
             r.units_stopped.get("nv-stx-fx.service").map(String::as_str),
