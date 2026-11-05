@@ -16,6 +16,7 @@ pub mod reserve;
 
 mod envelope;
 pub use envelope::{
-    AuditCodecError, DecodedAuditEvent, MAX_DETAILS_BYTES, MAX_DIFF_BYTES, MAX_EVENT_BYTES,
-    MAX_PERMISSIONS_BYTES, MAX_REASON_BYTES, SCHEMA_VERSION, decode, encode,
+    AuditCodecError, DecodedAuditEvent, MAX_AUDIT_REF_BYTES, MAX_DETAILS_BYTES, MAX_DIFF_BYTES,
+    MAX_EVENT_BYTES, MAX_PERMISSIONS_BYTES, MAX_REASON_BYTES, SCHEMA_VERSION, decode,
+    decode_audit_ref, encode, encode_audit_ref,
 };
