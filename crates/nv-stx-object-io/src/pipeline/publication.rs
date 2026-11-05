@@ -206,7 +206,8 @@ pub struct PutKey {
 /// response directly. D9-3b's caller is `nv-stx-storage`'s `exec::put::PutExec`: an unknown publication outcome goes
 /// to its marker reconcile (`Publish::reconcile`, D9-3 plan §7.2 step 5a), and only an absent marker or a failed read
 /// is answered `IO_COMMIT_AMBIGUOUS`, as status 11 with this `ReconcileRef`. No PUT reaches the write path from the
-/// exec server until D9-4 (lane nv-stx5's E4/E5) drives `PutExec` from the session.
+/// exec server: `PutExec` is `#[cfg(test)]` until the slice that serves a PUT (E5/S8 or D9-4) flips it (D9-3 plan
+/// §21.8), and only then drives it from the session.
 ///
 /// It never panics (it runs in a ticket's `Drop`, possibly while a worker unwinds).
 pub fn put_lost(at: LostAt, key: &PutKey) -> NvStxError {
@@ -674,7 +675,8 @@ async fn after_last_conflict<Md: MetadataAuthority>(
 ///   `commit_ts`, which the marker does not hold), an `Abandoned` one means a definite failure with nothing
 ///   published, and an absent one at the deadline stays `IO_COMMIT_AMBIGUOUS`, since absence never proves a commit
 ///   failed (SEAM-03 INV-MD-60). That caller is `nv-stx-storage`'s `exec::put::PutExec::publish_prepared` (D9-3b),
-///   which also requires the reconciled version's `commit_id` to be its own (`IO_INTEGRITY_FAILURE` otherwise).
+///   which also requires the reconciled version's `commit_id` to be its own (`IO_INTEGRITY_FAILURE` otherwise);
+///   `#[cfg(test)]` until the slice that serves a PUT flips it (D9-3 plan §21.8).
 /// - `IO_PUBLISH_CONFLICT`: still conflicting after [`PUBLISH_CONFLICT_RETRIES`] retries.
 /// - `ERR_DEADLINE_EXCEEDED`: the request deadline leaves no room for the next retry.
 /// - Any other store error, unchanged (SEAM-03 INV-MD-19).
