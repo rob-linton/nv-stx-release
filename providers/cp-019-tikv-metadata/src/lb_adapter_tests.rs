@@ -793,7 +793,9 @@ fn follow_up_foreign_owned_credential_state_is_recorded_without_the_key() {
         e.contains("reason=\"foreign_owner\"")
             && e.contains("tenant_id=")
             && e.contains("namespace_id=")
-            && e.contains("credential_id=None"),
+            // the record did not decode: its credential ID and generation are absent, never guessed
+            && !e.contains("credential_id")
+            && !e.contains("credential_generation"),
         "{e}"
     );
     assert!(!e.contains(AKID) && !e.contains("NXAAAA"), "{e}");
@@ -934,8 +936,8 @@ fn lookup_credential_a_corrupt_sealed_record_answers_like_an_unknown_key_and_ala
     let cid = CredentialId::from_bytes([0x49; 16]).unwrap();
     assert!(
         e.contains("reason=\"aead\"")
-            && e.contains(&format!("credential_id=Some({cid:?})"))
-            && e.contains("credential_generation=Some(")
+            && e.contains(&format!("credential_id={cid:?}"))
+            && e.contains("credential_generation=")
             && e.contains("tenant_id=")
             && e.contains("namespace_id="),
         "{e}"
@@ -1009,9 +1011,19 @@ fn the_integrity_alarm_deduplicates_per_record_and_a_new_key_after_the_cap_still
             IntegrityReason::Aead,
         );
         assert_eq!(events(&log), INTEGRITY_ALARM_KEYS + 3);
+        // the alarm never waits: while another fault holds the set, a held key's repeat is emitted (a possible repeat
+        // event), not blocked on and not lost
+        let held = alarm.seen.lock().unwrap();
+        raise(1);
+        drop(held);
+        assert_eq!(
+            events(&log),
+            INTEGRITY_ALARM_KEYS + 4,
+            "emitted, not waited on"
+        );
     });
     // every fault was counted, deduplicated or not
-    assert_eq!(alarm.faults(), INTEGRITY_ALARM_KEYS as u64 + 5);
+    assert_eq!(alarm.faults(), INTEGRITY_ALARM_KEYS as u64 + 6);
 }
 
 // --- part 3b: ReadPolicyState (SEAM-03 0.17 §3.16 skeleton item (d); OD-MD-29, OD-MD-30) ----------------------------

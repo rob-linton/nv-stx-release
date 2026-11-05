@@ -349,11 +349,16 @@ impl IntegrityAlarm {
     /// True when `key` has not been alarmed (or was evicted): it is remembered as the most recent. A key already held
     /// moves to the most recent place and is suppressed. A new key is never suppressed, so a full set evicts the least
     /// recently seen key rather than silence the alarm.
+    ///
+    /// Never waits (SEAM-18 0.16 plan check: the answer must not wait on anything the unknown-key path does not also
+    /// do): when another fault holds the set, this answers true without remembering the key, so the event may repeat
+    /// but is never lost and the caller never blocks.
     fn first_sight(&self, key: AlarmKey) -> bool {
-        let mut seen = self
-            .seen
-            .lock()
-            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        let mut seen = match self.seen.try_lock() {
+            Ok(seen) => seen,
+            Err(std::sync::TryLockError::Poisoned(p)) => p.into_inner(),
+            Err(std::sync::TryLockError::WouldBlock) => return true,
+        };
         if let Some(at) = seen.iter().position(|k| *k == key) {
             if let Some(k) = seen.remove(at) {
                 seen.push_back(k);
@@ -378,18 +383,31 @@ impl IntegrityAlarm {
             .faults
             .fetch_add(1, Ordering::Relaxed)
             .saturating_add(1);
-        if self.first_sight(key) {
-            // SEAM-14 OD-AUZ-29: interim for SEAM-18 kind auz.credential.seal_integrity_failed (owed, nv-stx3 ruling 5 Nov 2026)
-            // SEAM-14 INV-AUZ-41: IDs only, never the access key ID, the secret, the sealed bytes or the ring version
-            tracing::error!(
-                credential_id = ?credential.map(|c| c.0),
-                credential_generation = ?credential.map(|c| c.1),
+        if !self.first_sight(key) {
+            return;
+        }
+        // SEAM-14 OD-AUZ-29: interim for SEAM-18 kind auz.credential.seal_integrity_failed (owed, nv-stx3 ruling 5 Nov 2026)
+        // SEAM-14 INV-AUZ-41: IDs only, never the access key ID, the secret, the sealed bytes or the ring version. No
+        // fsync, no I/O of its own and no wait before the answer: the event goes to the installed subscriber (none in
+        // nv-stx-storage today; SEAM-18's must not block on this callsite), the counter is one atomic add
+        match credential {
+            Some((credential_id, credential_generation)) => tracing::error!(
+                ?credential_id,
+                ?credential_generation,
                 tenant_id = ?scope.tenant,
                 namespace_id = ?scope.namespace,
                 reason = reason.as_str(),
                 faults,
                 "auz.credential: integrity fault on one credential record; answered as an unknown key"
-            );
+            ),
+            // a record that did not decode has no credential ID or generation: both fields are absent
+            None => tracing::error!(
+                tenant_id = ?scope.tenant,
+                namespace_id = ?scope.namespace,
+                reason = reason.as_str(),
+                faults,
+                "auz.credential: integrity fault on one credential record; answered as an unknown key"
+            ),
         }
     }
 }
