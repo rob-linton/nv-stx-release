@@ -41,6 +41,9 @@ const FLAGS_KNOWN: u16 =
 pub const CRITICAL: u16 = 0x8000;
 /// `JournalHeader`, the first record of every segment.
 pub const JOURNAL_HEADER: u16 = 0x8001;
+/// `AuditRecord` (exact `nvstx.audit.v1` bytes, SEAM-18 §3.5): the one record type that carries [`FLAG_AUDIT`], and
+/// every frame of it does (SEAM-19 §3.20 Recovery row, 0.41).
+pub const AUDIT_RECORD: u16 = 0x0100;
 
 /// One journal record.
 #[derive(Debug, Clone, PartialEq, Eq)]
