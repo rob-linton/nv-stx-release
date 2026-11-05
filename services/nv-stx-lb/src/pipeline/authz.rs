@@ -172,7 +172,8 @@ pub(crate) fn decide(
         },
         Err(e) => {
             let code = auz::AUZ_EVALUATOR_UNAVAILABLE;
-            // SEAM-18 `err` fields only: no bucket, key or access key ID
+            // SEAM-20 INV-ERR-37: an evaluator error is logged with err.kind and err.code before its 503; no bucket,
+            // key or access key ID
             tracing::warn!(
                 err.code = code.name(),
                 err.kind = nv_stx_errors::registry::lookup(code).map(|r| r.kind().public_code()),
