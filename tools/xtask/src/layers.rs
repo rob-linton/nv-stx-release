@@ -8567,8 +8567,8 @@ mod tests {
         // every sealed constructor of the kernel-only table is a guarded name, and every sealed type a guarded
         // qualifier, so a new row cannot escape the paste rule by its constructor's name
         let types = sealed_type_names();
-        // SEAM-01 0.75: no `[mint.dev-only]` name is guarded here any more (the compile oracle is their guarantee), so
-        // the former DENY rows pass this rule; probe R-PASTE is where the compiler refuses the pasted path
+        // since SEAM-01 0.75 no `[mint.dev-only]` name is guarded here (the compile oracle is their guarantee), so the
+        // former DENY rows pass this rule; probe R-PASTE is where the compiler refuses the pasted path
         for DevOnlyConstructor { ty, ctor, .. } in DEV_ONLY_CONSTRUCTORS {
             assert!(!types.contains(ty), "{ty} is still a sealed type name");
             if *ctor != "new" {
@@ -12755,7 +12755,7 @@ mod tests {
         // `renames_beyond_generic_args`, since the grant scan reads no rename
     }
 
-    // SEAM-01 0.75 (plan §5.5, §7.3): `ct_ws_65_owner_receiver_is_bare_or_rooted` is deleted with the owner-receiver
+    // Since SEAM-01 0.75 (plan §5.5, §7.3) `ct_ws_65_owner_receiver_is_bare_or_rooted` is deleted with the owner-receiver
     // rule it tested (`dev_only_name_sites`, `rooted_receiver_start`). Every DENY it held was an owner's own product
     // code (CP-019 naming `LbAdapterFixture::for_test`, the agent `PlatformProber::bed_probe_root`) that the compile
     // oracle now refuses whatever the receiver (INV-WS-66): probes R-SELF (`Self::for_test` in the owner's impl),
