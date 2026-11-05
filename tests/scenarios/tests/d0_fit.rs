@@ -349,6 +349,12 @@ fn plan_resolves_the_profile_and_records_the_absent_elements() {
     // L6: a boolean, an underscore float and a zero count in [fits] are refused
     for (from, to) in [
         ("max_gap_s = 5 ", "max_gap_s = true "),
+        // check-gaps F-4 (round 9): 1e999 reads as infinity, and a 401-digit integer has no float (CYW-R9-2)
+        ("max_gap_s = 5 ", "max_gap_s = 1e999 "),
+        (
+            "max_gap_s = 5 ",
+            format!("max_gap_s = {} ", "9".repeat(401)).as_str(),
+        ),
         ("big_object_within = 0.05", "big_object_within = 0_0.05"),
         ("min_phase_samples = 1", "min_phase_samples = 0"),
         (
@@ -824,6 +830,47 @@ fn a_gap_a_heartbeat_or_a_baseline_restart_is_never_a_pass() {
         assert_eq!(rc, 2, "{k} {bad}: {err}");
         assert!(err.contains(k), "{k} {bad}: {err}");
     }
+    // check-your-work CYW-R9-2 / check-security INFO-3 (round 9): a number too large for a float (401 digits) is
+    // refused like a non-finite one, never a traceback: a run bound exits 2; the end record's stamp exits 3 (the
+    // samples are not scored); the end record's stat_t is stale (NoData), never met
+    let huge = "9".repeat(401);
+    let r = run_def(&d.join("hb"));
+    let text = r.to_string().replace(
+        &format!("\"max_duration_s\":{}", r["max_duration_s"]),
+        &format!("\"max_duration_s\":{huge}"),
+    );
+    assert!(text.contains(&huge));
+    let (rp, sp) = (d.join("huge-run.json"), d.join("huge-s.jsonl"));
+    std::fs::write(&rp, &text).unwrap();
+    let mut s = samples();
+    s[0]["run_definition_sha256"] = json!(sha256_hex(text.as_bytes()));
+    let body: String = s.iter().map(|l| l.to_string() + "\n").collect();
+    std::fs::write(&sp, body).unwrap();
+    let (rc, _, err) = fit(&["score", rp.to_str().unwrap(), sp.to_str().unwrap()], &[]);
+    assert_eq!(rc, 2, "{err}");
+    assert!(err.contains("max_duration_s"), "{err}");
+    let to_huge = |b: String| {
+        assert!(b.contains("\"HUGE\""));
+        b.replace("\"HUGE\"", &huge)
+    };
+    let mut s = samples();
+    s[END]["t"] = json!("HUGE");
+    let o = score_text(&r, &s, to_huge);
+    assert_eq!(o.rc, 3, "{}", o.err);
+    let mut s = samples();
+    for line in &mut s {
+        let t = line["t"].as_f64().unwrap();
+        line["host"]["stat_t"] = json!(t + 0.01);
+    }
+    s[END]["host"]["stat_t"] = json!("HUGE");
+    let o = score_text(&r, &s, to_huge);
+    assert_eq!(o.rc, 0, "{}", o.err);
+    assert_eq!(
+        status(&o.doc, "throttle"),
+        "NoData",
+        "{}",
+        o.doc["conditions"]["throttle"]
+    );
     // check-gaps G-4 (round 8): a negative disk floor is refused like the other floors
     let mut r = run_def(&d.join("hb"));
     r["disks"][0]["floor_bytes"] = json!(-1);
@@ -1530,6 +1577,88 @@ fn a_thermal_or_frequency_throttle_excludes_the_run() {
     }
     let doc = nodata(&s, "stat_t stretched past the next record's stamp");
     assert_eq!(doc["conditions"]["throttle"]["reason"], "source-stale");
+    // check-your-work CYW-R9-1 / check-security SEC-1 / check-gaps F-2 (round 9): idle jiffies the clock does not allow
+    // cannot dilute a busy CPU below its maximum. Within the tick-rate tolerance (160 a second here) the busy fraction
+    // is taken over at most USER_HZ (100) jiffies a second of stamps: 80 busy is 0.80, a signal, never met. For a CPU
+    // only seen mid-run (cpu3) and for the start source cpu0
+    for c in ["cpu3", "cpu0"] {
+        let mut s = samples();
+        for line in &mut s[1..] {
+            let t = line["t"].as_f64().unwrap() as u64;
+            line["host"]["cpus"][c] =
+                json!({"cur_khz": 2_000_000, "max_khz": 3_000_000, "busy": 80 * t, "idle": 80 * t});
+        }
+        let doc = nodata(&s, &format!("{c} at 80 busy + 80 idle a second"));
+        assert_eq!(doc["throttled"], true, "{c}");
+    }
+    // ... and in the run's last, unjudged span: cpu0 at its maximum with 75 busy + 85 idle a second (160, within the
+    // tolerance), then an end record 0.05 s after the last sample, below its maximum with 4 busy + 1 idle. Taken
+    // together with the last judged span that is 79 of 165 jiffies (0.48), but only 105 jiffies fit in 1.05 s: 0.75,
+    // stale. PRESERVE (paired): the same tail at the maximum, met. (cpu1 is dropped: its 1 s fixture rate would make
+    // the 0.05 s tail stale on its own)
+    let clock_tail = |end_khz: u64| {
+        let mut s = samples();
+        for (k, line) in s.iter_mut().enumerate() {
+            let k = k.min(END - 1) as u64;
+            let (b, i, cur) = if line["kind"] == "end" {
+                (75 * k + 4, 85 * k + 1, end_khz)
+            } else {
+                (75 * k, 85 * k, 3_000_000)
+            };
+            line["host"]["cpus"] =
+                json!({"cpu0": {"cur_khz": cur, "max_khz": 3_000_000, "busy": b, "idle": i}});
+        }
+        s[END]["t"] = json!((END - 1) as f64 + 0.05);
+        s
+    };
+    let doc = nodata(
+        &clock_tail(2_000_000),
+        "a busy tail with idle the clock does not allow",
+    );
+    assert_eq!(doc["conditions"]["throttle"]["reason"], "source-stale");
+    let (rc, doc, err) = score(&run, &clock_tail(3_000_000));
+    assert_eq!(rc, 0, "{err}");
+    assert_eq!(
+        status(&doc, "throttle"),
+        "met",
+        "the same tail at its maximum: {}",
+        doc["conditions"]["throttle"]
+    );
+    // check-gaps F-3 (round 9): the tick-rate bound itself, 150 a second plus 10, on a CPU at its maximum (no
+    // signal): 160 jiffies in a 1 s span is a reading (met), 161 is stale
+    for (idle, want) in [(150, "met"), (151, "NoData")] {
+        let mut s = samples();
+        for line in &mut s[1..] {
+            let t = line["t"].as_f64().unwrap() as u64;
+            let cpu = json!({"cur_khz": 3_000_000, "max_khz": 3_000_000, "busy": 10 * t, "idle": idle * t});
+            line["host"]["cpus"]["cpu3"] = cpu;
+        }
+        let (rc, doc, err) = score(&run, &s);
+        assert_eq!(rc, 0, "{err}");
+        assert_eq!(
+            status(&doc, "throttle"),
+            want,
+            "{} jiffies a second: {}",
+            10 + idle,
+            doc["conditions"]["throttle"]
+        );
+    }
+    // check-security SEC-2 / check-gaps F-1 (round 9): the end record's stat_t is bound too, within the profile's
+    // max_gap_s (5 s) of its own stamp; a later one would widen the last span without limit. 6 s after: stale.
+    // PRESERVE (paired): 0.5 s after, met
+    for (lag, want) in [(6.0, "NoData"), (0.5, "met")] {
+        let mut s = stamped();
+        let t = s[END]["t"].as_f64().unwrap();
+        s[END]["host"]["stat_t"] = json!(t + lag);
+        let (rc, doc, err) = score(&run, &s);
+        assert_eq!(rc, 0, "{err}");
+        assert_eq!(
+            status(&doc, "throttle"),
+            want,
+            "end stat_t {lag} s after its stamp: {}",
+            doc["conditions"]["throttle"]
+        );
+    }
     // PRESERVE (paired): the base fixture's idle cpu1 sits below its maximum, cpu0 is busy at its maximum and every
     // cur_state is 0: met
     let (_, doc, _) = score(&run, &samples());
@@ -1622,7 +1751,9 @@ fn the_sampler_records_units_host_and_throttle_sources() {
     std::fs::write(d.join("vmstat"), "oom_kill 0\n").unwrap();
     std::fs::write(
         d.join("stat"),
-        "cpu  10 0 10 80 0 0 0 0 0 0\ncpu0 10 0 10 80 0 0 0 0 0 0\n",
+        // guest 5 and guest_nice 1 are already counted in user and nice (proc(5)): busy stays 20 (check-gaps F-8,
+        // round 9)
+        "cpu  10 0 10 80 0 0 0 0 5 1\ncpu0 10 0 10 80 0 0 0 0 5 1\n",
     )
     .unwrap();
     let sys = d.join("sys");
@@ -1701,6 +1832,19 @@ fn the_sampler_records_units_host_and_throttle_sources() {
             err.contains(&format!("{k} is a test-only override")),
             "{k}: {err}"
         );
+    }
+    // DENY (check-gaps F-4, round 9): argparse's float() takes "nan" and "inf", which pass `<= 0`: refused, exit 2
+    for (k, v) in [
+        ("--interval-s", "nan"),
+        ("--interval-s", "inf"),
+        ("--duration-s", "nan"),
+    ] {
+        let mut a = base.clone();
+        a.extend([k.to_owned(), v.to_owned()]);
+        let a: Vec<&str> = a.iter().map(String::as_str).collect();
+        let (rc, _, err) = fit(&a, &[]);
+        assert_eq!(rc, 2, "{k} {v}: {err}");
+        assert!(err.contains(k), "{k} {v}: {err}");
     }
     // PRESERVE: with FIT_TEST, the driver labels a phase, changes it mid-run, then ends the run by creating the stop
     // file
