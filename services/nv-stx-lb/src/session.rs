@@ -504,8 +504,9 @@ struct VerifiedStorage {
 /// Storage as the session verified it at HELLO_ACK, kept on [`Ready`] for P5-3d-3's capability holder (SEAM-14 §3.15:
 /// the holder's `InstanceRef`, `AdmissionRef` and the inputs of `device_context_digest`). The decision's values come
 /// from the verified decision (§3.10 keys 7, 30 and 33), never from the HELLO_ACK message; the `AdmissionRef` is the
-/// HELLO_ACK's only after it was checked to name that decision, and the `InstanceRef` is the one storage's proof
-/// covers (its generation is in the transcript's acceptor endpoint).
+/// HELLO_ACK's only after it was checked to name that decision. The `InstanceRef` is the HELLO_ACK's: storage's proof
+/// binds only its instance generation (in the transcript's acceptor endpoint), not `InstanceRef.id` (#652 review,
+/// nv-stx7).
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub(crate) struct StorageFacts {
     /// Storage's instance, from its validated HELLO_ACK.
@@ -1353,7 +1354,15 @@ pub(crate) enum Held {
 }
 
 /// Keeps a Ready session (module documentation, step 6) until it is lost or `stop` resolves: the stream task of
-/// [`serve`] with no caller (until P5-3d-2 hands the [`streams::Client`] to the `lb.s3` pipeline).
+/// [`serve`] with no caller. A build without CP-021 holds it this way; with CP-021, `main` hands the
+/// [`streams::Client`] to the S3 front end (P5-3d-2).
+#[cfg_attr(
+    feature = "provider-cp-021",
+    allow(
+        dead_code,
+        reason = "the zero-plugin build's start path; unit-tested in every build"
+    )
+)]
 pub(crate) async fn hold(r: Ready, stop: impl Future<Output = ()>) -> Held {
     let (client, task) = serve(r, stop);
     drop(client);

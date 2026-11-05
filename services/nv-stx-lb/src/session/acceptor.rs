@@ -227,6 +227,8 @@ pub(crate) struct MetaSeen {
     pub(crate) request_id: Vec<u8>,
     /// Its `required` feature bits (word 0).
     pub(crate) required: Option<FeatureSet>,
+    /// (P5-3d-2) Its scope's tenant.
+    pub(crate) tenant: Vec<u8>,
     /// Its scope's namespace, `budget_ms`, `trace` and `config_generation`.
     pub(crate) namespace: Vec<u8>,
     pub(crate) budget_ms: u32,
@@ -264,7 +266,16 @@ pub(crate) struct Script {
     pub(crate) batch: usize,
     /// (P5-3d-1) For [`After::Meta`]: the full first batch waits for one message here before it is answered.
     pub(crate) release: Option<std::sync::mpsc::Receiver<()>>,
+    /// (P5-3d-2) For [`After::Meta`]: when set, every request is answered with the `ResponseEnvelope` bytes this
+    /// returns for it (the request as seen, and its index in arrival order), instead of [`Script::answers`]. The S3 front
+    /// end's tests key their answers by the envelope's namespace with it, so a namespace the lb must not bind is
+    /// answered differently from the endpoint's own.
+    pub(crate) responder: Option<Responder>,
 }
+
+/// (P5-3d-2) A computed META answer: the `ResponseEnvelope` bytes for one request, encoded by the test's own oracles
+/// (SEAM-03's `wire::encode_*`, nv-stx-rpc's prost mirror, nv-stx-errors), never by the lb.
+pub(crate) type Responder = std::sync::Arc<dyn Fn(&MetaSeen, usize) -> Vec<u8> + Send + Sync>;
 
 impl Script {
     /// A conformant script for `id`.
@@ -283,6 +294,7 @@ impl Script {
             answers: Vec::new(),
             batch: 1,
             release: None,
+            responder: None,
         }
     }
 
@@ -772,6 +784,7 @@ fn meta(
             body: inner,
             request_id: ids.request_id,
             required: e.required.map(FeatureSet::from),
+            tenant: scope.tenant,
             namespace: scope.namespace,
             budget_ms: e.budget_ms,
             trace: e.trace.clone(),
@@ -791,6 +804,12 @@ fn meta(
             }
         }
         for (id, n) in pending.drain(..).rev() {
+            if let Some(respond) = &s.responder {
+                let body = respond(&r.meta[n], n);
+                send_live(sock, machine, FrameType::Response, END_STREAM, id, &body);
+                let _ = machine.local_end(id);
+                continue;
+            }
             let answer = s
                 .answers
                 .get(n)

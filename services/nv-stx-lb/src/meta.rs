@@ -18,11 +18,11 @@
 //! The signing key of a `CredentialAnswer` stays in `Zeroizing` buffers and SEAM-03's `SigningKey`; nothing here logs a
 //! body, a key or an object key (SEAM-08 INV-RPC-19).
 
-use core::num::{NonZeroU32, NonZeroU64};
+use core::num::NonZeroU64;
 use std::time::Duration;
 
 use nv_stx_errors::map::rpc::{Call, DecodedStatus, decode_missing, decode_status};
-use nv_stx_errors::{ErrorCode, NvStxError, auz};
+use nv_stx_errors::{Deadline, ErrorCode, HopReserve, NvStxError, auz, err, md};
 use nv_stx_metadata::lb_adapter::wire;
 use nv_stx_metadata::lb_adapter::{
     CredentialAnswer, LbReadPlan, LookupCredential, PolicyStateAnswer, ReadPolicyState, ResolveRead,
@@ -32,7 +32,8 @@ use nv_stx_rpc::features::{Feature, FeatureSet};
 use nv_stx_rpc::meta::{self as rpc_meta, method};
 use nv_stx_rpc::proto;
 use nv_stx_rpc::status::RpcStatus;
-use nv_stx_types::id::{NamespaceId, RequestId};
+use nv_stx_types::NamespaceScope;
+use nv_stx_types::id::RequestId;
 use prost::Message as _;
 use zeroize::Zeroizing;
 
@@ -48,8 +49,10 @@ pub(crate) struct MetaHeader {
     pub(crate) request_id: RequestId,
     /// SEAM-08 `EnvelopeScope`: the namespace this stream binds (INV-RPC-01).
     pub(crate) scope: proto::EnvelopeScope,
-    /// The relative budget, in milliseconds: sent as `budget_ms`, and the lb's own wait for the answer.
-    pub(crate) budget_ms: NonZeroU32,
+    /// The client request's deadline on this node's monotonic clock (SEAM-20 §3.13). Each call forwards what is left
+    /// of it after the hop reserve (`Deadline::forward`, `HopReserve::STANDARD`) as `budget_ms`, and waits for the
+    /// stream's open, the REQUEST's send and the answer together within that forwarded budget (#652 review MED-1).
+    pub(crate) deadline: Deadline,
     /// SEAM-18 `TraceContext` v1.
     pub(crate) trace: [u8; 32],
     /// SEAM-19 `ConfigGeneration`.
@@ -103,10 +106,55 @@ impl MetaError {
         match self {
             MetaError::Peer { error, .. } => error.code,
             MetaError::Malformed { .. } => auz::AUZ_PROVIDER_UNAVAILABLE,
-            MetaError::Refused { .. } | MetaError::Timeout | MetaError::Lost(_) => {
-                auz::AUZ_DEPENDENCY_UNAVAILABLE
-            }
+            MetaError::Refused { status, .. } => refused_code(*status),
+            MetaError::Timeout | MetaError::Lost(_) => auz::AUZ_DEPENDENCY_UNAVAILABLE,
         }
+    }
+
+    /// (P5-3d-2, plan D7.6) The SEAM-20 code of a `ReadPolicyState` that failed this way. A peer's code passes through
+    /// only if it is one SEAM-03 §3.16 lets `ReadPolicyState` answer with ([`POLICY_PEER_CODES`]); any other code is an
+    /// answer outside the contract: `ERR_INTERNAL`, logged. The rest as [`MetaError::credential_code`].
+    pub(crate) fn policy_code(&self) -> ErrorCode {
+        match self {
+            MetaError::Peer { error, .. } => {
+                // SEAM-03 INV-MD-34: a non-OK answer outside the closed set is never passed to the client as is
+                if POLICY_PEER_CODES.contains(&error.code) {
+                    error.code
+                } else {
+                    tracing::error!(
+                        err.code = error.code.name(),
+                        "a storage ReadPolicyState answered a code outside SEAM-03 §3.16's set"
+                    );
+                    err::ERR_INTERNAL
+                }
+            }
+            other => other.credential_code(),
+        }
+    }
+}
+
+/// (P5-3d-2) The codes a `ReadPolicyState` may answer non-`OK` with (SEAM-03 §3.16 skeleton item (d), §6): the
+/// assignment refusal (the lb rereads its endpoint view and retries once), the concealed unknown-key refusal (refresh
+/// once), the folder refusal, and the availability codes.
+pub(crate) const POLICY_PEER_CODES: [ErrorCode; 7] = [
+    auz::AUZ_SERVICE_NOT_ASSIGNED,
+    md::MD_GUARD_KEY_UNKNOWN,
+    err::ERR_FEATURE_DISABLED,
+    auz::AUZ_DEPENDENCY_UNAVAILABLE,
+    auz::AUZ_PROVIDER_UNAVAILABLE,
+    err::ERR_DEPENDENCY_UNAVAILABLE,
+    err::ERR_DEADLINE_EXCEEDED,
+];
+
+/// (P5-3d-2, #652 review LOW-2) A refusal of the lb's own is mapped by its cause, never to one retryable 503: a full
+/// stream table or a draining session is load (`AUZ_DEPENDENCY_UNAVAILABLE`, 503); a budget too short to forward is
+/// `ERR_DEADLINE_TOO_SHORT`; every other refusal (a body over `max_frame_body`, a request outside its SEAM-03 shape, an
+/// envelope scope other than the endpoint's, a structural envelope rule) is the lb's own defect, `ERR_INTERNAL`.
+fn refused_code(status: RpcStatus) -> ErrorCode {
+    match status {
+        RpcStatus::ResourceExhausted | RpcStatus::Draining => auz::AUZ_DEPENDENCY_UNAVAILABLE,
+        RpcStatus::DeadlineExceeded => err::ERR_DEADLINE_TOO_SHORT,
+        _ => err::ERR_INTERNAL,
     }
 }
 
@@ -161,13 +209,17 @@ impl MetaClient {
         &self,
         h: &MetaHeader,
         req: &LookupCredential,
-        endpoint_namespace: &NamespaceId,
+        endpoint: &NamespaceScope,
     ) -> Result<CredentialAnswer, MetaError> {
-        // SEAM-08 INV-RPC-01: the stream binds the endpoint's namespace, the one the answer is checked against
-        if h.scope.namespace.as_slice() != endpoint_namespace.as_bytes().as_slice() {
+        let endpoint_namespace = &endpoint.namespace;
+        // SEAM-08 INV-RPC-01: the stream binds the endpoint's tenant and namespace (#652 review LOW-3: the tenant too),
+        // and the answer is checked against that namespace
+        if h.scope.namespace.as_slice() != endpoint_namespace.as_bytes().as_slice()
+            || h.scope.tenant.as_slice() != endpoint.tenant.as_bytes().as_slice()
+        {
             return Err(refused(
                 RpcStatus::NamespaceMismatch,
-                "the envelope scope is not the endpoint's namespace",
+                "the envelope scope is not the endpoint's tenant and namespace",
             ));
         }
         let body = wire::encode_lookup_credential(req).map_err(|_| {
@@ -227,6 +279,13 @@ impl MetaClient {
     ///
     /// # Errors
     /// [`MetaError`].
+    #[cfg_attr(
+        not(test),
+        allow(
+            dead_code,
+            reason = "the GET dispatch of WP-D0-16 P5-3d-3 calls it; unit-tested here"
+        )
+    )]
     pub(crate) async fn resolve_read(
         &self,
         h: &MetaHeader,
@@ -272,6 +331,18 @@ impl MetaClient {
         body: proto::envelope::Body,
     ) -> Result<Zeroizing<Vec<u8>>, MetaError> {
         let negotiated = self.session.features();
+        // SEAM-20 INV-ERR-20 (#652 review MED-1): the forwarded budget is what is left of the request's deadline after
+        // this hop's reserve; too little to forward refuses the call before anything is sent
+        let sent_at = std::time::Instant::now();
+        let budget = h
+            .deadline
+            .forward(sent_at, &HopReserve::STANDARD)
+            .map_err(|_| {
+                refused(
+                    RpcStatus::DeadlineExceeded,
+                    "the request's deadline leaves no budget to forward",
+                )
+            })?;
         let mut required = FeatureSet::EMPTY.with(Feature::CORE_V1);
         if method == method::READ_POLICY_STATE {
             required = required.with(Feature::META_POLICY_STATE);
@@ -288,7 +359,7 @@ impl MetaClient {
                 commit_id: Vec::new(),
             }),
             scope: Some(h.scope.clone()),
-            budget_ms: h.budget_ms.get(),
+            budget_ms: budget.millis(),
             trace: h.trace.to_vec(),
             config_generation: h.config_generation.get(),
             ext: Vec::new(),
@@ -298,16 +369,20 @@ impl MetaClient {
         // the negotiated set (and in `required`), so without it the call is refused here and never sent
         rpc_meta::validate_meta_envelope(&e, negotiated)
             .map_err(|x| refused(x.status(), x.name()))?;
-        let mut stream = self
-            .session
-            .open(Zeroizing::new(e.encode_to_vec()), true)
-            .await?;
-        // SEAM-08 INV-RPC-27: the wait is the relative budget the envelope carries, on this node's monotonic clock
-        let budget = Duration::from_millis(u64::from(h.budget_ms.get()));
-        let first = tokio::time::timeout(budget, stream.recv())
-            .await
-            .map_err(|_| MetaError::Timeout)?
-            .map_err(MetaError::Lost)?;
+        let wait = Duration::from_millis(u64::from(budget.millis()));
+        let envelope = Zeroizing::new(e.encode_to_vec());
+        // SEAM-08 INV-RPC-27 (#652 review MED-1): one deadline covers the stream's open (the command queue and the
+        // session task included), the REQUEST's send and the answer, on this node's monotonic clock, from the instant
+        // the budget was forwarded
+        let until = tokio::time::Instant::from_std(sent_at)
+            .checked_add(wait)
+            .unwrap_or_else(tokio::time::Instant::now);
+        let first = tokio::time::timeout_at(until, async {
+            let mut stream = self.session.open_unary(envelope, wait).await?;
+            stream.recv().await.map_err(MetaError::Lost)
+        })
+        .await
+        .map_err(|_| MetaError::Timeout)??;
         let Inbound::Response { body, end } = first else {
             return Err(fail(
                 method,
@@ -376,10 +451,10 @@ impl CredentialFetch for MetaCredentialFetch<'_> {
     async fn fetch(
         &self,
         req: &LookupCredential,
-        namespace: &NamespaceId,
+        endpoint: &NamespaceScope,
     ) -> Result<CredentialAnswer, NvStxError> {
         self.client
-            .lookup_credential(self.header, req, namespace)
+            .lookup_credential(self.header, req, endpoint)
             .await
             .map_err(|e| NvStxError::builder(e.credential_code()).build())
     }
