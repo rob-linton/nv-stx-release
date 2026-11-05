@@ -305,18 +305,47 @@ pub fn large_outside_lfs(root: &Path, files: &[std::path::PathBuf]) -> Vec<Strin
 /// record lists it as a raw file, so being listed never lets a malformed or future-major record skip CT-WS-40.
 pub const RECORD_NAMESPACES: [&str; 2] = ["nv-stx.evidence.", "nv-stx.workspace."];
 
-/// Invisible format characters that never belong in an ID (soft hyphen, zero-width space, non-joiner and joiner, the
-/// bidirectional marks, word joiner, the invisible operators and the byte-order mark). `normalize_id` removes them
-/// anywhere.
-const INVISIBLE: [char; 12] = [
-    '\u{00AD}', '\u{200B}', '\u{200C}', '\u{200D}', '\u{200E}', '\u{200F}', '\u{2060}', '\u{2061}',
-    '\u{2062}', '\u{2063}', '\u{2064}', '\u{FEFF}',
-];
+/// Characters that never belong in an ID and that a reader may not see: Unicode's `Default_Ignorable_Code_Point` set
+/// (soft hyphen, the combining grapheme joiner, Hangul fillers, the Khmer inherent vowels, the Mongolian and other
+/// variation selectors, zero-width space, joiners, every bidirectional mark, embedding, override and isolate, word
+/// joiner, the invisible operators, the byte-order mark, the tag characters and the reserved ignorables) plus the
+/// remaining format (`Cf`) characters (the Arabic and Syriac prepended marks, the interlinear annotation characters,
+/// the Kaithi number signs, the Egyptian hieroglyph format controls). `normalize_id` removes them anywhere.
+pub fn is_invisible(c: char) -> bool {
+    matches!(
+        c,
+        '\u{00AD}'
+            | '\u{034F}'
+            | '\u{0600}'..='\u{0605}'
+            | '\u{061C}'
+            | '\u{06DD}'
+            | '\u{070F}'
+            | '\u{0890}'..='\u{0891}'
+            | '\u{08E2}'
+            | '\u{115F}'..='\u{1160}'
+            | '\u{17B4}'..='\u{17B5}'
+            | '\u{180B}'..='\u{180F}'
+            | '\u{200B}'..='\u{200F}'
+            | '\u{202A}'..='\u{202E}'
+            | '\u{2060}'..='\u{206F}'
+            | '\u{3164}'
+            | '\u{FE00}'..='\u{FE0F}'
+            | '\u{FEFF}'
+            | '\u{FFA0}'
+            | '\u{FFF0}'..='\u{FFFB}'
+            | '\u{110BD}'
+            | '\u{110CD}'
+            | '\u{13430}'..='\u{1343F}'
+            | '\u{1BCA0}'..='\u{1BCA3}'
+            | '\u{1D173}'..='\u{1D17A}'
+            | '\u{E0000}'..='\u{E0FFF}'
+    )
+}
 
-/// An ID as a lenient reader would see it: the `INVISIBLE` characters removed anywhere, whitespace trimmed at both
-/// ends, Unicode lower case.
+/// An ID as a lenient reader would see it: the `is_invisible` characters removed anywhere, whitespace trimmed at
+/// both ends, Unicode lower case.
 pub fn normalize_id(s: &str) -> String {
-    let kept: String = s.chars().filter(|c| !INVISIBLE.contains(c)).collect();
+    let kept: String = s.chars().filter(|c| !is_invisible(*c)).collect();
     kept.trim().to_lowercase()
 }
 
@@ -1145,7 +1174,7 @@ until  = "never"
     // schemas and keys, strict JSON for a raw grant, symlinks and skipped directories, and what counts as a
     // verification manifest. Plan PLANS/implementation/notes/WS-evidence-gate-hardening.md §3.
 
-    const NEAR_MISSES: [&str; 10] = [
+    const NEAR_MISSES: [&str; 16] = [
         " nv-stx.evidence.run.v1",
         "\tnv-stx.evidence.run.v1\n",
         "\u{FEFF}nv-stx.evidence.run.v1",
@@ -1154,6 +1183,14 @@ until  = "never"
         " NV-STX.workspace.build-record.v1",
         "nv\u{200B}-stx.evidence.run.v1",
         "nv-stx.evi\u{00AD}dence.run.v1",
+        // bidirectional isolates and overrides, a tag character, a variation selector, the combining grapheme
+        // joiner and a Hangul filler (/check-your-work advisory on the first list)
+        "\u{2066}nv-stx.evidence.run.v1\u{2069}",
+        "\u{202E}nv-stx.evidence.run.v1",
+        "nv\u{E0020}-stx.evidence.run.v1",
+        "nv-stx\u{FE0F}.evidence.run.v1",
+        "\u{034F}nv-stx.evidence.run.v1",
+        "\u{3164}nv-stx.evidence.run.v1",
         // these two already start with a namespace, so the old code read them as records too; only the message is new
         "nv-stx.evidence.run.v1 ",
         "nv-stx.evidence.Run.v1",
