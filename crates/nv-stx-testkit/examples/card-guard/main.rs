@@ -3948,6 +3948,48 @@ mod tests {
         assert!(r.survivors.is_empty(), "{r:?}");
     }
 
+    /// #703 re-review: the temperatures are judged every loop pass, not once per 1 s tick. The workload heats the ASIC
+    /// to its cut 50 ms after the first tick's sample line lands (so the next tick is about 0.95 s away) and is killed
+    /// within 0.7 s on its own clock (sweep ≤ 250 ms plus one pass).
+    #[test]
+    fn ct_dep_86_the_temperatures_are_judged_every_pass() {
+        let fx = Fx::new("d40-every-pass", 70_000);
+        let d0 = fx.dir.display();
+        let w = fx.script(
+            "w-heat-after-tick",
+            &format!(
+                "trap '' TERM; while [ ! -s '{d0}/out/samples.jsonl' ]; do sleep 0.01; done; sleep 0.05; \
+                 printf '89000\\n' > '{d0}/{ASIC0}'; date +%s.%N > '{d0}/heated_at'; \
+                 while :; do date +%s.%N >> '{d0}/alive'; sleep 0.02; done"
+            ),
+        );
+        let d = fx.def(&w.iter().map(String::as_str).collect::<Vec<_>>(), 20);
+        let r = run_bounded(d, fx.env(), Duration::from_secs(30));
+        assert_eq!(
+            r.end,
+            EndReason::Aborted {
+                trigger: THERMAL_ABORT.into(),
+                source: "temperatures".into()
+            },
+            "{r:?}"
+        );
+        let f = |p: &str| -> f64 {
+            fs::read_to_string(fx.dir.join(p))
+                .unwrap()
+                .lines()
+                .last()
+                .unwrap()
+                .trim()
+                .parse()
+                .unwrap()
+        };
+        let late = f("alive") - f("heated_at");
+        assert!(
+            late < 0.7,
+            "killed {late:.2} s after the cut, one tick late: {r:?}"
+        );
+    }
+
     /// #703 re-review (plan check C'-HIGH-1): a capture is stamped at the start of its read and stale after 2 s, one
     /// cycle a second, so its budget is about 1 s. DENY: a 1.5 s `devlink` ends `source-stale` on `devlink`, and a
     /// 1.5 s `systemctl show` on `units` (one thread per kind: the slow one never ages the other); PRESERVE: 0.5 s
