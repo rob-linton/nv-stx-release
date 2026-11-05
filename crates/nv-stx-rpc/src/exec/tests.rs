@@ -53,6 +53,51 @@ fn plan(read: bool) -> TransportPlan {
     }
 }
 
+// (0.14) A PolicyGuardSet written by hand from SEAM-02 §3.13b and §3.16, never through the nv-stx-types encoder: a
+// pair is the 2-byte variant code, the payload, then the generation u64; a set is a 4-byte count, then the pairs.
+fn pair(code: u16, payload: &[u8], generation: u64) -> Vec<u8> {
+    let mut v = code.to_be_bytes().to_vec();
+    v.extend_from_slice(payload);
+    v.extend_from_slice(&generation.to_be_bytes());
+    v
+}
+
+/// The pairs in the given order (an unsorted list makes a non-canonical set).
+fn set_of(pairs: &[Vec<u8>]) -> Vec<u8> {
+    let count = u32::try_from(pairs.len()).expect("count");
+    let mut v = count.to_be_bytes().to_vec();
+    for p in pairs {
+        v.extend_from_slice(p);
+    }
+    v
+}
+
+/// The canonical set: the pairs sorted by their own bytes.
+fn guard_set(mut pairs: Vec<Vec<u8>>) -> Vec<u8> {
+    pairs.sort();
+    set_of(&pairs)
+}
+
+/// A `Folder` pair on bucket 66*16 with a 1,024-byte prefix, the largest pair (1,052 bytes).
+fn folder(i: u64, generation: u64) -> Vec<u8> {
+    let mut payload = vec![0x66; 16];
+    payload.extend_from_slice(&1024u16.to_be_bytes());
+    payload.extend_from_slice(&[b'p'; 1022]);
+    payload.extend_from_slice(format!("{i:02}").as_bytes());
+    pair(0x0003, &payload, generation)
+}
+
+/// The five pairs of a plain owner-only decision (the same set as `tools/fixture-ref/nvrpc_exec.py` `OWNER_GUARDS`).
+fn owner_pairs() -> Vec<Vec<u8>> {
+    vec![
+        pair(0x0001, &3u16.to_be_bytes(), (1 << 33) + 1),
+        pair(0x0002, &[0x66; 16], 7),
+        pair(0x0004, &[0x8C; 16], (1 << 40) + 2),
+        pair(0x0005, &[0x9A; 16], 5),
+        pair(0x0006, &[], 9),
+    ]
+}
+
 fn dispatch(read: bool) -> Dispatch {
     let kind = if read {
         target_identity::Kind::Read(ReadTarget {
@@ -115,6 +160,7 @@ fn dispatch(read: bool) -> Dispatch {
             candidates_considered: 1,
             fallback: 0,
         }),
+        policy_guards: guard_set(owner_pairs()),
     }
 }
 
@@ -410,6 +456,129 @@ fn put_target_generation() {
             },
             "{what}"
         );
+        assert_eq!(r.status(), RpcStatus::ProtocolViolation, "{what}");
+    }
+}
+
+/// `Dispatch.policy_guards` (0.14, §3.28 "The policy guard set"). The bounds are the contract's literals (32 pairs,
+/// 33,668 bytes), never the constants under test.
+#[test]
+fn dispatch_policy_guards_both_halves() {
+    fn with(guards: Vec<u8>) -> Envelope {
+        let mut e = put();
+        dmut(&mut e).policy_guards = guards;
+        e
+    }
+    fn hex(b: &[u8]) -> String {
+        b.iter().map(|x| format!("{x:02x}")).collect()
+    }
+    let owner = guard_set(owner_pairs());
+    let max = guard_set((0..32).map(|i| folder(i, 1 + i)).collect());
+    assert_eq!(max.len(), 33_668, "4 + 32 * 1,052");
+    // PRESERVE: the owner set, one pair, and the bound itself (32 pairs, 33,668 bytes) are accepted
+    for (what, g) in [
+        ("the five-pair owner set", owner.clone()),
+        (
+            "one NsPolicy pair",
+            guard_set(vec![pair(0x0001, &0u16.to_be_bytes(), 1)]),
+        ),
+        ("32 Folder pairs, 33,668 bytes", max.clone()),
+    ] {
+        assert!(
+            matches!(
+                validate_envelope(&with(g), negotiated()),
+                Ok(ExecRequest::Dispatch(_, TargetKind::Put))
+            ),
+            "{what}"
+        );
+    }
+    // PRESERVE: the carried bytes are exactly guard_digest's input. The hand encoder above agrees with the independent
+    // reference (tools/fixture-ref/nvrpc_exec.py OWNER_GUARDS); SEAM-02's decode re-encodes the carried bytes byte for
+    // byte; and their SHA-256 prefix is the one the reference computes with Python's hashlib.
+    assert_eq!(
+        hex(&owner),
+        "00000005000100030000000200000001000266666666666666666666666666666666000000000000000700048c8c8c8c\
+         8c8c8c8c8c8c8c8c8c8c8c8c000001000000000200059a9a9a9a9a9a9a9a9a9a9a9a9a9a9a9a0000000000000005\
+         00060000000000000009"
+    );
+    for carried in [&owner, &max] {
+        let set = <nv_stx_types::PolicyGuardSet as nv_stx_types::Cbe>::from_cbe_slice(carried)
+            .expect("the carried set decodes");
+        assert_eq!(&nv_stx_types::Cbe::to_cbe_vec(&set), carried);
+    }
+    let digest = aws_lc_rs::digest::digest(&aws_lc_rs::digest::SHA256, &owner);
+    assert_eq!(
+        hex(&digest.as_ref()[..16]),
+        "cf1c1b301302ba8ed504526d7f2ee7c5"
+    );
+    // DENY: each single defect, with its §3.28 refusal
+    let mut over = max.clone();
+    over.push(0);
+    assert_eq!(over.len(), 33_669);
+    let mut trailing = owner.clone();
+    trailing.push(0);
+    let ns = || pair(0x0001, &3u16.to_be_bytes(), 1);
+    let length = ExecError::Length {
+        field: "policy_guards",
+    };
+    let malformed = ExecError::Malformed {
+        field: "policy_guards",
+    };
+    let kind = |code| ExecError::BadCode {
+        field: "policy_guards.kind",
+        code,
+    };
+    for (what, g, want) in [
+        ("absent (empty)", vec![], length),
+        ("count 0", set_of(&[]), length),
+        (
+            "33 pairs",
+            guard_set(
+                (0..33u8)
+                    .map(|i| pair(0x0002, &[0x40 + i; 16], 1))
+                    .collect(),
+            ),
+            length,
+        ),
+        ("33,669 bytes", over, length),
+        // (revision 2) the count is read and bounded before the strict decode: a count of 1,025 over a one-pair body
+        // is `Length`, never the decoder's `Malformed`; fewer than 4 bytes has no count and is `Malformed`
+        (
+            "count 1,025 with a one-pair body",
+            [1025u32.to_be_bytes().to_vec(), ns()].concat(),
+            length,
+        ),
+        ("3 bytes, no count", vec![0, 0, 0], malformed),
+        (
+            "generation 0 (an Absent read)",
+            guard_set(vec![ns(), pair(0x0006, &[], 0)]),
+            malformed,
+        ),
+        ("unsorted", set_of(&[pair(0x0006, &[], 9), ns()]), malformed),
+        (
+            "one key with two generations",
+            guard_set(vec![ns(), pair(0x0001, &3u16.to_be_bytes(), 2)]),
+            malformed,
+        ),
+        (
+            "unknown variant 0x000B",
+            guard_set(vec![ns(), pair(0x000B, &[], 1)]),
+            malformed,
+        ),
+        ("trailing byte", trailing, malformed),
+        (
+            "SystemMirror 0x0007",
+            guard_set(vec![ns(), pair(0x0007, &[], 1)]),
+            kind(7),
+        ),
+        (
+            "System 0x000A",
+            guard_set(vec![ns(), pair(0x000A, &[], 1)]),
+            kind(10),
+        ),
+    ] {
+        let r = validate_envelope(&with(g), negotiated()).expect_err(what);
+        assert_eq!(r, want, "{what}");
         assert_eq!(r.status(), RpcStatus::ProtocolViolation, "{what}");
     }
 }
@@ -892,6 +1061,45 @@ fn completed_and_reconcile() {
         validate_reconcile_result(&ReconcileResult { outcome: None }, true)
             .map_err(ExecError::name),
         Err("Missing")
+    );
+}
+
+/// `AuditEvidence.persisted` holds one SEAM-18 `AuditRef`, bounded at 128 bytes (§3.28; SEAM-18 §3.5
+/// `MAX_AUDIT_REF_BYTES`), apart from the 64-byte `HeadConfirm.representation` bound.
+#[test]
+fn audit_persisted_bound_both_halves() {
+    let committed = CommittedOutcome {
+        internal_generation: vec![0x77; 16],
+        public_version_id: b"null".to_vec(),
+        etag: b"\"e\"".to_vec(),
+        commit_id: COMMIT.to_vec(),
+    };
+    let done = |persisted: Vec<u8>| Completed {
+        outcome: Some(Outcome {
+            kind: Some(outcome::Kind::Committed(committed.clone())),
+        }),
+        audit: Some(AuditEvidence {
+            required: true,
+            persisted,
+        }),
+    };
+    assert_eq!(MAX_AUDIT_REF, 128);
+    // PRESERVE: the largest SEAM-18 §3.5 form (99 B), one over the old 64-byte bound, and exactly the bound
+    for len in [99, MAX_SMALL_REF + 1, MAX_AUDIT_REF] {
+        assert!(
+            validate_completed(&done(vec![0xA5; len]), TargetKind::Put, &COMMIT).is_ok(),
+            "{len}"
+        );
+    }
+    // DENY: one byte past the bound
+    assert_eq!(
+        validate_completed(
+            &done(vec![0xA5; MAX_AUDIT_REF + 1]),
+            TargetKind::Put,
+            &COMMIT
+        )
+        .map_err(ExecError::name),
+        Err("Length")
     );
 }
 

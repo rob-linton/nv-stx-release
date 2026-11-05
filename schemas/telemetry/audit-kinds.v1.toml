@@ -79,6 +79,12 @@ prefixes = ["pf", "top"]
 code = 0x000E
 prefixes = ["nvp"]
 
+# 0.15 (X10a): lb-storage and storage-storage control rejections (SEAM-08). This is the audit-kind domain 0x000F; the
+# SEAM-02 TypedId kind code 0x000F (PrincipalId) is another code space.
+[[domain]]
+code = 0x000F
+prefixes = ["rpc"]
+
 # Kinds, in registration order (WP-D0-05 S4c-1a: the first rows).
 [[kind]]
 code           = 0x00070001
@@ -137,6 +143,29 @@ details_schema = "auz-audit-details.v1.proto#S3AccessDenied (owed)"
 owner_seam     = "SEAM-14"
 arch_source    = "MVP §16 L1091 (denied access is audited); SEAM-18 §3.6; SEAM-14 §3.21"
 action_zero    = "pre-parse-denial"
+
+# Storage-side audit admission (SEAM-18 0.15, X10a). `io.object.published` is the T1 publication record, written in
+# the publication's own MD transaction (SEAM-05 E11), required in every namespace (SEAM-05 0.6). `rpc.request.rejected`
+# is a security rejection on the storage side, admitted to the node spool S1 after the wire answer, folded per §3.7,
+# with no foreign identifier anywhere in the envelope (INV-TEL-55). Its `action` is SEAM-08's service × 0x100 + method
+# code, or SEAM-08's reserved PRE_DISPATCH code; never 0.
+[[kind]]
+code           = 0x00020001
+name           = "io.object.published"
+stream         = "namespace"
+requirement    = "A1"
+details_schema = "audit-event.v1.proto#IoObjectPublished"
+owner_seam     = "SEAM-05"
+arch_source    = "MVP §20 L1438 (mandatory audit capture for the mutation); SEAM-05 E11, INV-IO-48"
+
+[[kind]]
+code           = 0x000F0001
+name           = "rpc.request.rejected"
+stream         = "infrastructure"
+requirement    = "A1"
+details_schema = "audit-event.v1.proto#RpcRequestRejected"
+owner_seam     = "SEAM-08"
+arch_source    = "MVP §16 L1095 (security-relevant events audited); SEAM-08 §7; SEAM-18 INV-TEL-55"
 
 # Credential-integrity and peer-namespace isolation alarms (0.16). System-only: admitted on the S1 node spool with a
 # node-scope stream and target, forwarded only into the infrastructure T2 stream, never into or fanned out to a

@@ -24,7 +24,7 @@ use nv_stx_telemetry::audit::proto::{
     self, AuditEvent, actor::Actor, audit_details::Details, audit_outcome::Outcome,
     audit_source::Source, mode_stamp::Mode,
 };
-use nv_stx_telemetry::audit::{decode, encode};
+use nv_stx_telemetry::audit::{decode, decode_audit_ref, encode, encode_audit_ref};
 
 struct Case {
     bytes: Vec<u8>,
@@ -32,8 +32,30 @@ struct Case {
 }
 
 fn vectors() -> BTreeMap<String, Case> {
+    let out = read_vectors("audit-event.v1.vectors.txt");
+    assert!(
+        out.len() >= 40,
+        "the vectors file holds {} cases",
+        out.len()
+    );
+    out
+}
+
+/// The `AuditRef` vectors (SEAM-18 §3.5, 0.15) from the same reference.
+fn ref_vectors() -> BTreeMap<String, Case> {
+    let out = read_vectors("audit-ref.v1.vectors.txt");
+    assert!(
+        out.len() >= 30,
+        "the AuditRef vectors file holds {} cases",
+        out.len()
+    );
+    out
+}
+
+fn read_vectors(file: &str) -> BTreeMap<String, Case> {
     let path = PathBuf::from(env!("CARGO_MANIFEST_DIR"))
-        .join("../../schemas/telemetry/fixtures/audit/audit-event.v1.vectors.txt");
+        .join("../../schemas/telemetry/fixtures/audit")
+        .join(file);
     let text = fs::read_to_string(path).unwrap();
     let mut out = BTreeMap::new();
     let mut cur: Option<String> = None;
@@ -70,11 +92,6 @@ fn vectors() -> BTreeMap<String, Case> {
             case.expect.push(line.to_owned());
         }
     }
-    assert!(
-        out.len() >= 40,
-        "the vectors file holds {} cases",
-        out.len()
-    );
     out
 }
 
@@ -150,6 +167,50 @@ impl Flat {
             u64::from(c.route_registry_version),
         );
         self.t(&format!("{p}accepted_async"), c.accepted_async);
+    }
+
+    /// An `AuditRef` (0.15) in field-number order: stream, event_id, then the one position member.
+    fn audit_ref(r: &proto::AuditRef) -> Vec<String> {
+        use proto::audit_ref::Position;
+        let mut f = Flat::default();
+        if let Some(st) = &r.stream {
+            let p = f.m("stream");
+            if let Some(sc) = &st.scope {
+                f.scope(&format!("{p}scope"), sc);
+            }
+            f.e(&format!("{p}stream_kind"), st.stream_kind);
+            f.b(&format!("{p}partition"), &st.partition);
+        }
+        f.b("event_id", &r.event_id);
+        match &r.position {
+            Some(Position::Outbox(o)) => {
+                let p = f.m("outbox");
+                f.u(&format!("{p}partition"), u64::from(o.partition));
+                f.u(&format!("{p}commit_order"), o.commit_order);
+            }
+            Some(Position::Head(h)) => {
+                let p = f.m("head");
+                f.u(&format!("{p}seq"), h.seq);
+            }
+            Some(Position::Spool(s)) => {
+                let p = f.m("spool");
+                f.b(&format!("{p}node_id"), &s.node_id);
+                f.u(&format!("{p}boot"), u64::from(s.boot));
+                f.u(&format!("{p}seq"), s.seq);
+            }
+            Some(Position::Journal(j)) => {
+                let p = f.m("journal");
+                f.b(&format!("{p}node_id"), &j.node_id);
+                f.u(&format!("{p}seq"), j.seq);
+            }
+            Some(Position::External(e)) => {
+                let p = f.m("external");
+                f.e(&format!("{p}store"), e.store);
+                f.u(&format!("{p}index"), e.index);
+            }
+            None => {}
+        }
+        f.0
     }
 
     fn event(ev: &AuditEvent) -> Vec<String> {
@@ -333,6 +394,22 @@ impl Flat {
                     f.e(&format!("{p}to_tier"), x.to_tier);
                     f.e(&format!("{p}reserve"), x.reserve);
                 }
+                Some(Details::IoObjectPublished(x)) => {
+                    let p = f.m("details.io_object_published");
+                    f.b(&format!("{p}commit_id"), &x.commit_id);
+                    f.b(&format!("{p}internal_generation"), &x.internal_generation);
+                    f.s(&format!("{p}public_version_id"), &x.public_version_id);
+                    f.u(&format!("{p}version_seq"), x.version_seq);
+                }
+                Some(Details::RpcRequestRejected(x)) => {
+                    let p = f.m("details.rpc_request_rejected");
+                    f.e(&format!("{p}reason"), x.reason);
+                    f.b(&format!("{p}peer_node_id"), &x.peer_node_id);
+                    f.t(&format!("{p}peer_verified"), x.peer_verified);
+                    f.b(&format!("{p}first_request_id"), &x.first_request_id);
+                    f.b(&format!("{p}last_request_id"), &x.last_request_id);
+                    f.u(&format!("{p}folded"), x.folded);
+                }
                 None => {}
             }
         }
@@ -389,7 +466,128 @@ fn ct_tel_60_refusals_refused_with_paired_golden() {
         assert!(decode(&p.bytes).is_ok(), "{name}: pair {pair} refused");
         n += 1;
     }
-    assert!(n >= 41, "{n} refusals");
+    // 77 refusals since X10a revision 3, among them INV-TEL-55's `refuse-rejected-*` set, pinned by name below so
+    // deleting them from both the reference and the vectors file turns this test red
+    assert!(n >= 77, "{n} refusals");
+    for name in [
+        "refuse-rejected-namespace-stream",
+        "refuse-rejected-namespace-target",
+        "refuse-rejected-target-bucket",
+        "refuse-rejected-trace-id",
+        "refuse-rejected-operation-id",
+        "refuse-rejected-idempotency",
+        "refuse-rejected-partition",
+        "refuse-rejected-stream-kind-j1",
+        "refuse-rejected-stream-kind-t1",
+        "refuse-rejected-request-id-not-first",
+        "refuse-rejected-system-service-agent",
+        "refuse-rejected-system-service-kms",
+        "refuse-rejected-system-actor-forged",
+        "refuse-rejected-unverified-system",
+        "refuse-rejected-local-peer-verified",
+        "refuse-rejected-anonymous-actor",
+    ] {
+        assert!(
+            v.get(name).is_some_and(is_refusal),
+            "{name}: missing from the vectors"
+        );
+    }
+}
+
+/// CT-TEL-60 `AuditRef` PRESERVE (0.15): every reference golden decodes to the reference's fields and re-encodes
+/// byte for byte (Q3: only canonical bytes decode, so no golden can be lossy), one golden per stream kind.
+#[test]
+fn ct_tel_60_audit_ref_goldens_decode_and_reencode() {
+    let mut n = 0;
+    let mut kinds = std::collections::BTreeSet::new();
+    for (name, c) in ref_vectors().iter().filter(|(_, c)| !is_refusal(c)) {
+        let r = decode_audit_ref(&c.bytes)
+            .unwrap_or_else(|e| panic!("{name}: refused: {}", e.reason()));
+        assert_eq!(Flat::audit_ref(&r), c.expect[1..], "{name}: decoded fields");
+        assert_eq!(c.expect[0], "reencode=identical", "{name}");
+        let again = encode_audit_ref(&r);
+        assert_eq!(again.as_deref(), Ok(c.bytes.as_slice()), "{name}");
+        kinds.insert(r.stream.as_ref().map(|s| s.stream_kind));
+        n += 1;
+    }
+    assert!(n >= 8, "{n} AuditRef goldens");
+    // T1, T2, S1, J1, K1, V1 and C1 (proto codes 1-7), each with its own partition and position (§3.5)
+    assert_eq!(
+        kinds,
+        (1..=7).map(Some).collect(),
+        "stream kinds of the goldens"
+    );
+}
+
+/// CT-TEL-60 `AuditRef` DENY (0.15): every reference refusal is refused with the reference's reason, and its paired
+/// golden is accepted. Every wrongly accepted refusal is collected before the test fails, so one run names all of
+/// them. Revision 3 (N2) pins the four refusals of a valid `external` position under T1, T2, S1 and J1: dropping
+/// them from the vectors fails here, not only in the reference's `--check`.
+#[test]
+fn ct_tel_60_audit_ref_refusals_refused_with_paired_golden() {
+    const EXTERNAL_UNDER_INTERNAL_KINDS: [&str; 4] = [
+        "refuse-ref-t1-external-position",
+        "refuse-ref-t2-external-position",
+        "refuse-ref-s1-external-position",
+        "refuse-ref-j1-external-position",
+    ];
+    let v = ref_vectors();
+    let mut n = 0;
+    let mut accepted = Vec::new();
+    let mut wrong_reason = Vec::new();
+    for (name, c) in v.iter().filter(|(_, c)| is_refusal(c)) {
+        let want = c.expect[0].strip_prefix("reject=").unwrap();
+        let pair = c.expect[1].strip_prefix("pair=").unwrap();
+        match decode_audit_ref(&c.bytes) {
+            Ok(_) => accepted.push(format!("{name} (expected {want})")),
+            Err(e) if e.reason() != want => {
+                wrong_reason.push(format!("{name}: {} (expected {want})", e.reason()))
+            }
+            Err(_) => {}
+        }
+        let p = &v[pair];
+        assert!(!is_refusal(p), "{name}: pair {pair} is a refusal");
+        assert!(
+            decode_audit_ref(&p.bytes).is_ok(),
+            "{name}: pair {pair} refused"
+        );
+        n += 1;
+    }
+    assert!(
+        accepted.is_empty() && wrong_reason.is_empty(),
+        "accepted: {accepted:?}; wrong reason: {wrong_reason:?}"
+    );
+    for name in EXTERNAL_UNDER_INTERNAL_KINDS {
+        assert!(
+            v.get(name).is_some_and(is_refusal),
+            "{name}: missing from the vectors"
+        );
+    }
+    assert!(n >= 52, "{n} AuditRef refusals");
+}
+
+/// The bound both ways, from the contract's numbers (SEAM-18 §3.5; SEAM-08 §3.28 `AuditEvidence.persisted`): the
+/// reference's largest real form is 99 bytes and fits; 128 bytes padded with an unknown field are within the bound but
+/// not canonical (`Malformed`, Q3); 129 bytes are `RefTooLarge`, refused before parsing.
+#[test]
+fn ct_tel_60_audit_ref_vectors_hold_the_bound() {
+    let v = ref_vectors();
+    assert_eq!(v["ref-spool-largest"].bytes.len(), 99);
+    assert!(decode_audit_ref(&v["ref-spool-largest"].bytes).is_ok());
+    let at = &v["refuse-ref-at-bound-unknown-field"];
+    assert_eq!(at.bytes.len(), 128);
+    assert_eq!(at.expect[0], "reject=Malformed");
+    assert_eq!(
+        decode_audit_ref(&at.bytes).map_err(|e| e.reason()),
+        Err("Malformed".to_owned())
+    );
+    let over = &v["refuse-ref-129-bytes"];
+    assert_eq!(over.bytes.len(), 129);
+    assert_eq!(over.expect[0], "reject=RefTooLarge");
+    assert_eq!(
+        decode_audit_ref(&over.bytes).map_err(|e| e.reason()),
+        Err("RefTooLarge".to_owned())
+    );
 }
 
 /// DENY/PRESERVE (redacting Debug): a decoded golden's `Debug` names its kind and length and carries none of the
@@ -551,8 +749,8 @@ fn ct_tel_60_registry_rows_and_unknown_rendering() {
         assert_eq!(KindName(k.code).to_string(), k.name);
     }
     assert_eq!(
-        KindName(0x000F_0001).to_string(),
-        "unknown(0x000f0001)",
+        KindName(0x0010_0001).to_string(),
+        "unknown(0x00100001)",
         "never a guessed name"
     );
     assert!(
