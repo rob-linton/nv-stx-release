@@ -483,7 +483,7 @@ mod tests {
         assert!(s.to_text().starts_with("sg_"), "{}", s.to_text());
         let c = mint::<Storage, CommitKind>(&mut e).unwrap();
         assert!(c.to_text().starts_with("cm_"), "{}", c.to_text());
-        // SEAM-02 0.36: the storage kernel's audit admission draws each event's AuditEventId
+        // the storage kernel's audit admission draws each event's AuditEventId (SEAM-02 0.36)
         let a = mint::<Storage, AuditEventKind>(&mut e).unwrap();
         assert!(a.to_text().starts_with("au_"), "{}", a.to_text());
     }
