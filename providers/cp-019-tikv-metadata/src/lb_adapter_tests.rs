@@ -1202,7 +1202,8 @@ fn adapter_with_ring(store: MemPolicyStore, members: Vec<(u32, [u8; 32])>) -> Ad
         endpoints: Endpoints,
         assignments: Assignments,
         store,
-        guards: (),
+        // (SEAM-03 0.32) the default stand-in of adapter_over, so a held ring's active key still derives and answers
+        guards: facts_a(),
         opener: RingSecretOpener::new(
             members
                 .into_iter()
