@@ -1108,11 +1108,15 @@ fn seed_refusal_detail(e: &MdError) -> String {
 
 /// S10 (SEAM-03 0.21, the XO's Q1 (b) ruling C3; bed builds only): the bed seed's write path end to end on real TiKV.
 /// `bed_source::seed_credential` writes the run's `0x08` record and `0x45` row, and the LB adapter's `LookupCredential`
-/// reads that record back through `TikvAuthority` and derives the date-scoped key:
-/// - PRESERVE: the assigned lb gets SEAM-14's SigV4 key of the seeded secret (the independent oracle), and
-///   `ReadPolicyState` answers the credential's stored generation;
-/// - DENY: a second seed of the same access key writes nothing (insert-if-absent); the same key at namespace B's
-///   endpoint is unknown, with the answer of a key that exists nowhere.
+/// reads that record back through `TikvAuthority` and derives the date-scoped key. Since Q9 the seed also creates the
+/// namespace's 16 NsPolicy stripes, so it seeds N, a namespace drawn for this run that no other scenario touches:
+/// - PRESERVE: the seed into N is `Written` and N then holds stripes 0..16 at generation 1; the assigned lb gets
+///   SEAM-14's SigV4 key of the seeded secret (the independent oracle), and `ReadPolicyState` answers the
+///   credential's stored generation with N's view at generation 1;
+/// - DENY: a seed into S9's namespace A, which holds NsPolicy stripe 0 only, is refused `MD_VALUE_MALFORMED` by the
+///   partial-stripe check and writes nothing (A's stripes, `0x08` and `0x45` unchanged); a second seed of the same
+///   access key writes nothing (insert-if-absent); the same key at namespace B's endpoint is unknown, with the answer
+///   of a key that exists nowhere.
 #[cfg(all(feature = "bed-config-source", feature = "test-doubles"))]
 async fn s10_bed_seed_lookup_credential(
     auth: &TikvAuthority,
@@ -1123,7 +1127,7 @@ async fn s10_bed_seed_lookup_credential(
         Clock, CredentialKind, CredentialState, S3CredentialRecord, SECRET_LEN, date_start_ms,
         sigv4_signing_key,
     };
-    use nv_stx_cp_019_tikv_metadata::bed_source::seed_credential;
+    use nv_stx_cp_019_tikv_metadata::bed_source::{NamespaceStripes, seed_credential};
     use nv_stx_metadata::lb_adapter::LookupCredential;
     use nv_stx_metadata::lb_adapter::wire::{decode_credential_answer, encode_lookup_credential};
     use zeroize::Zeroizing;
@@ -1134,42 +1138,50 @@ async fn s10_bed_seed_lookup_credential(
             Some(self.0)
         }
     }
+    // N is drawn for this run and written only by this scenario's seed (since Q9 the seed creates a namespace's 16
+    // NsPolicy stripes, so it needs a namespace no other scenario has touched); A is S9's namespace, holding only
+    // NsPolicy stripe 0 at 4; B is S9's other namespace
+    let n = NamespaceScope {
+        tenant: ids(TenantId::from_bytes([1; 16]), "tenant")?,
+        namespace: ids(NamespaceId::from_bytes(run_bytes(0x2A)?), "namespace N")?,
+    };
     let (a, b) = (ns_scope(1, 2)?, ns_scope(1, 3)?);
     let cred = ids(CredentialId::from_bytes(run_bytes(0xCA)?), "credential")?;
     let akid = String::from_utf8(record_akid(run_bytes(0xEA)?)).map_err(|_| "akid")?;
     let ring_key = Zeroizing::new([0x6B; 32]);
     let secret = Zeroizing::new([0x5A; SECRET_LEN]);
     let rng = aws_lc_rs::rand::SystemRandom::new();
-    let rec = S3CredentialRecord {
-        credential_id: cred,
-        access_key_id: akid.clone(),
-        scope: a,
-        principal_id: ids(PrincipalId::from_bytes([0x0F; 16]), "principal")?,
-        kind: CredentialKind::Permanent,
-        restriction: None,
-        sealed_secret: seal_secret(&ring_key, 1, a, cred, &secret, &rng)
-            .map_err(|e| format!("seal: {e:?}"))?,
-        state: CredentialState::Active,
-        credential_generation: CredentialGeneration::new(4).ok_or("generation")?,
-        created_at_ms: 1,
-        expires_at_ms: None,
+    let record_in = |scope: NamespaceScope,
+                     credential_id: CredentialId,
+                     access_key_id: String|
+     -> Result<S3CredentialRecord, String> {
+        Ok(S3CredentialRecord {
+            credential_id,
+            access_key_id,
+            scope,
+            principal_id: ids(PrincipalId::from_bytes([0x0F; 16]), "principal")?,
+            kind: CredentialKind::Permanent,
+            restriction: None,
+            sealed_secret: seal_secret(&ring_key, 1, scope, credential_id, &secret, &rng)
+                .map_err(|e| format!("seal: {e:?}"))?,
+            state: CredentialState::Active,
+            credential_generation: CredentialGeneration::new(4).ok_or("generation")?,
+            created_at_ms: 1,
+            expires_at_ms: None,
+        })
     };
-    // the stored NsPolicy stripes of A before the seed, read raw, so a refusal's capture shows what the seed judged
-    let before = ns_stripe_census(raw, &a).await?;
-    seed_credential(raw, &rec).await.map_err(|e| {
-        format!(
-            "seed: {:?} ({}); A's stripes before the seed: {before}",
-            e.code(),
-            seed_refusal_detail(&e)
-        )
-    })?;
-    // DENY: a second seed of the same access key (another credential ID) writes nothing
-    let mut again = rec.clone();
-    again.credential_id = ids(CredentialId::from_bytes(run_bytes(0xCB)?), "credential 2")?;
-    if seed_credential(raw, &again).await.is_ok() {
-        return Err("a second seed of the same access key was written".into());
-    }
-    // (SEAM-03 0.25) every ReadPolicyState reads A's NsPolicy stripe 0; written here (at S9's value) so S10 stands alone
+    let raw_get = |k: Vec<u8>| async move {
+        let mut t = raw
+            .begin_optimistic()
+            .await
+            .map_err(|e| format!("raw begin: {e}"))?;
+        let v = t.get(k).await.map_err(|e| format!("raw get: {e}"));
+        let _ = t.rollback().await;
+        v
+    };
+    let key_err = |e: MdError| format!("key: {:?}", e.code());
+    // DENY (Q9): a credential seed into A, which S9 left with NsPolicy stripe 0 only, is refused by the partial-stripe
+    // check and writes nothing. A's stripe 0 is (re)written here at S9's value, so S10 stands alone
     put_owned(
         raw,
         &a,
@@ -1178,18 +1190,83 @@ async fn s10_bed_seed_lookup_credential(
             stripe: 0,
         }
         .encode_in(&a)
-        .map_err(|e| format!("key: {:?}", e.code()))?,
+        .map_err(key_err)?,
         &PolicyStripe {
             policy_generation: 4,
         },
     )
     .await?;
+    let a_before = ns_stripe_census(raw, &a).await?;
+    if a_before != "[0@4]" {
+        return Err(format!("A's stripes before the DENY: {a_before}"));
+    }
+    let into_a = record_in(
+        a,
+        ids(CredentialId::from_bytes(run_bytes(0xCC)?), "credential A")?,
+        String::from_utf8(record_akid(run_bytes(0xEC)?)).map_err(|_| "akid A")?,
+    )?;
+    match seed_credential(raw, &into_a).await {
+        Err(e)
+            if e.code() == md::MD_VALUE_MALFORMED
+                && seed_refusal_detail(&e).ends_with("(partial)") => {}
+        other => {
+            return Err(format!(
+                "a seed into partially seeded A: {:?}",
+                other.map_err(|e| (e.code(), seed_refusal_detail(&e)))
+            ));
+        }
+    }
+    let a_after = ns_stripe_census(raw, &a).await?;
+    let a_k08 = S3CredentialKey {
+        access_key_id: into_a.access_key_id.as_bytes().to_vec(),
+    }
+    .encode_in(&a)
+    .map_err(key_err)?;
+    let a_k45 = S3CredentialByIdKey {
+        credential: into_a.credential_id,
+    }
+    .encode_in(&a)
+    .map_err(key_err)?;
+    if a_after != a_before || raw_get(a_k08).await?.is_some() || raw_get(a_k45).await?.is_some() {
+        return Err(format!("the refused seed into A wrote: stripes {a_after}"));
+    }
+    // PRESERVE: the seed into N writes the credential and N's 16 NsPolicy stripes at generation 1
+    let rec = record_in(n, cred, akid.clone())?;
+    let n_before = ns_stripe_census(raw, &n).await?;
+    match seed_credential(raw, &rec).await {
+        Ok(NamespaceStripes::Written) => {}
+        other => {
+            return Err(format!(
+                "seed: {:?}; N's stripes before the seed: {n_before}",
+                other.map_err(|e| (e.code(), seed_refusal_detail(&e)))
+            ));
+        }
+    }
+    let all_16_at_1: Vec<String> = (0..16).map(|s| format!("{s}@1")).collect();
+    let n_after = ns_stripe_census(raw, &n).await?;
+    if n_after != format!("[{}]", all_16_at_1.join(", ")) {
+        return Err(format!("N's stripes after the seed: {n_after}"));
+    }
+    // DENY: a second seed of the same access key (another credential ID) writes nothing
+    let mut again = rec.clone();
+    again.credential_id = ids(CredentialId::from_bytes(run_bytes(0xCB)?), "credential 2")?;
+    if seed_credential(raw, &again).await.is_ok() {
+        return Err("a second seed of the same access key was written".into());
+    }
+    let again_k45 = S3CredentialByIdKey {
+        credential: again.credential_id,
+    }
+    .encode_in(&n)
+    .map_err(key_err)?;
+    if raw_get(again_k45).await?.is_some() || ns_stripe_census(raw, &n).await? != n_after {
+        return Err("the refused second seed wrote".into());
+    }
     let date = *b"20261104";
     let adapter = LbAdapter::new(AdapterPorts {
-        endpoints: S9Endpoints { a, b, c: None },
+        endpoints: S9Endpoints { a: n, b, c: None },
         assignments: S9Assigned,
         store: S9Store(auth),
-        guards: S9StandIns { a },
+        guards: S9StandIns { a: n },
         opener: RingSecretOpener::new([(1, ring_key.clone())])
             .map_err(|e| format!("ring: {e:?}"))?,
         clock: Fixed(date_start_ms(date).map_err(|e| format!("date: {e:?}"))? + 3_600_000),
@@ -1214,13 +1291,13 @@ async fn s10_bed_seed_lookup_credential(
         })
         .map_err(|e| format!("request: {e:?}"))
     };
-    // PRESERVE: A's endpoint derives the seeded secret's key
+    // PRESERVE: N's endpoint derives the seeded secret's key
     let bytes = adapter
         .lookup_credential(&peer, &ask(0x45, 7, &akid)?)
         .await
-        .map_err(|e| format!("A refused: {:?}", e.code()))?;
+        .map_err(|e| format!("N refused: {:?}", e.code()))?;
     let ans =
-        decode_credential_answer(&bytes, &a.namespace).map_err(|e| format!("answer: {e:?}"))?;
+        decode_credential_answer(&bytes, &n.namespace).map_err(|e| format!("answer: {e:?}"))?;
     if ans.k_signing.expose() != &*sigv4_signing_key(&secret, date, "us-east-1") {
         return Err("the derived key is not SEAM-14's SigV4 key of the seeded secret".into());
     }
@@ -1250,8 +1327,8 @@ async fn s10_bed_seed_lookup_credential(
     if got.guards != vec![(PolicyGuardKey::Credential { credential: cred }, want)] {
         return Err(format!("guards {:?}", got.guards));
     }
-    // (SEAM-03 0.25) the answer carries A's view at A's stripe 0
-    if got.namespace_authority != s9_view(&a, 4)? {
+    // (SEAM-03 0.25) the answer carries N's view at N's stripe 0, the generation 1 the seed wrote
+    if got.namespace_authority != s9_view(&n, 1)? {
         return Err(format!("view {:?}", got.namespace_authority));
     }
     // DENY: the same key at B's endpoint is unknown, exactly like a key that exists nowhere
