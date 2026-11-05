@@ -55,7 +55,7 @@ fn load_shim() -> (Arc<ShimLibrary>, PathBuf) {
 }
 
 #[test]
-#[ignore = "needs NVSTX_SHIM_LIB; run with -- --ignored (D35 CT-FFI-11 positive control)"]
+#[ignore = "env: NVSTX_SHIM_LIB; run with -- --ignored (D35 CT-FFI-11 positive control)"]
 fn ct_ffi_11_shim_load_is_detected() {
     if std::env::var_os(CHILD_ENV).is_some() {
         // Child: load and exit; the parent reads the loader's report of this process.

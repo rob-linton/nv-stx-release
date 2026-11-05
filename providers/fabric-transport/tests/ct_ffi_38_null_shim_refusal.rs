@@ -14,7 +14,7 @@ use nv_stx_fabric_transport::{
 };
 
 #[test]
-#[ignore = "needs NVSTX_FABRIC_SHIM_LIB (a built null fabric shim)"]
+#[ignore = "env: NVSTX_FABRIC_SHIM_LIB (a built null fabric shim)"]
 fn ct_ffi_38_live_null_shim_never_registers() {
     let Some(src) = std::env::var_os("NVSTX_FABRIC_SHIM_LIB") else {
         panic!(

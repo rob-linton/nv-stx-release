@@ -41,7 +41,7 @@ fn staged(tag: &str) -> Result<(FabricArtifact, PathBuf), String> {
 }
 
 #[test]
-#[ignore = "needs NVSTX_FABRIC_SHIM_LIB (a built null fabric shim)"]
+#[ignore = "env: NVSTX_FABRIC_SHIM_LIB (a built null fabric shim)"]
 fn ct_ffi_37_live_null_shim_loads_in_development_and_probes_nothing() {
     let (a, dir) = staged("dev").unwrap();
     let loaded = FabricShim::load(&a, NodeMode::Development);
@@ -59,7 +59,7 @@ fn ct_ffi_37_live_null_shim_loads_in_development_and_probes_nothing() {
 }
 
 #[test]
-#[ignore = "needs NVSTX_FABRIC_SHIM_LIB (a built null fabric shim)"]
+#[ignore = "env: NVSTX_FABRIC_SHIM_LIB (a built null fabric shim)"]
 fn ct_ffi_37_live_production_refuses_the_null_shim() {
     let (mut a, dir) = staged("prod").unwrap();
     a.signature = SignatureState::Signed;

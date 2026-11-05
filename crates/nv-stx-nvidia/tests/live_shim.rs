@@ -27,7 +27,7 @@ fn admitted(path: &Path, sha: [u8; 32], pins: [u8; 32]) -> AdmittedArtifact {
 }
 
 #[test]
-#[ignore = "needs NVSTX_SHIM_LIB; run by native/nvidia-shim/tools/qualify.sh"]
+#[ignore = "env: NVSTX_SHIM_LIB; run by native/nvidia-shim/tools/qualify.sh"]
 fn live_shim_load_admission_and_discovery() {
     use std::os::unix::fs::PermissionsExt;
     let built =

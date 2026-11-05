@@ -307,7 +307,7 @@ fn ct_tr_53_a_refused_provider_never_yields_libfabric() {
 /// The live half: the real null fabric shim, through the real loader and `select_backend`, is `None`.
 #[test]
 #[cfg(target_os = "linux")]
-#[ignore = "needs NVSTX_FABRIC_SHIM_LIB (a built null fabric shim)"]
+#[ignore = "env: NVSTX_FABRIC_SHIM_LIB (a built null fabric shim)"]
 fn ct_tr_53_live_null_shim_is_never_an_rdma_path() {
     use nv_stx_fabric_transport::{FabricArtifact, FabricShim, SignatureState};
     use std::os::unix::fs::PermissionsExt;

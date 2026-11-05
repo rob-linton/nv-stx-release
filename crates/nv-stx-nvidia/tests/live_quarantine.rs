@@ -23,7 +23,7 @@ fn sha256(bytes: &[u8]) -> [u8; 32] {
 }
 
 #[test]
-#[ignore = "needs NVSTX_SHIM_LIB_FI and NVSTX_FAULT_PLAN; run by native/nvidia-shim/tools/qualify.sh"]
+#[ignore = "env: NVSTX_SHIM_LIB_FI and NVSTX_FAULT_PLAN; run by native/nvidia-shim/tools/qualify.sh"]
 fn live_withheld_quiesced_quarantines_memory() {
     use std::os::unix::fs::PermissionsExt;
     let built = PathBuf::from(

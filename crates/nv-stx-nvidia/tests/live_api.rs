@@ -77,7 +77,7 @@ fn shim_status(r: Result<impl std::fmt::Debug, NativeError>) -> Option<ShimStatu
 }
 
 #[test]
-#[ignore = "needs NVSTX_SHIM_LIB; run by native/nvidia-shim/tools/qualify.sh"]
+#[ignore = "env: NVSTX_SHIM_LIB; run by native/nvidia-shim/tools/qualify.sh"]
 fn live_api_regions_engines_tasks() {
     let c = ctx(load("api"));
     let dev = c.open_device("nvstx_null0").expect("device");

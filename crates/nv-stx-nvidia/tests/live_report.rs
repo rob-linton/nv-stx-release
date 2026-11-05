@@ -22,7 +22,7 @@ fn sha256(bytes: &[u8]) -> [u8; 32] {
 }
 
 #[test]
-#[ignore = "needs NVSTX_SHIM_LIB; run with the live tests of native/nvidia-shim/tools/qualify.sh"]
+#[ignore = "env: NVSTX_SHIM_LIB; run with the live tests of native/nvidia-shim/tools/qualify.sh"]
 fn live_report_from_the_null_shim() {
     use std::os::unix::fs::PermissionsExt;
     let built =

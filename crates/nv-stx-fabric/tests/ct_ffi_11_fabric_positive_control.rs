@@ -15,7 +15,7 @@ use nv_stx_fabric::{FabricArtifact, FabricShim, NodeMode, SignatureState};
 use nv_stx_testkit::native_absence::observe_self;
 
 #[test]
-#[ignore = "needs NVSTX_FABRIC_SHIM_LIB (a built null fabric shim)"]
+#[ignore = "env: NVSTX_FABRIC_SHIM_LIB (a built null fabric shim)"]
 fn ct_ffi_11_fabric_shim_load_is_detected() {
     let src = std::env::var_os("NVSTX_FABRIC_SHIM_LIB").expect(
         "NO DATA: NVSTX_FABRIC_SHIM_LIB is unset; build native/fabric-shim and point it at the .so",

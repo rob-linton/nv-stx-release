@@ -769,7 +769,7 @@ fn no_name_based_signal_or_host_wide_process_refusal() {
 }
 
 #[test]
-#[ignore = "real TiKV/PD: downloads the pinned x86_64 v8.5.8 and starts PD and TiKV; run with --ignored (XO GO 3 Nov 2026)"]
+#[ignore = "env: real TiKV/PD: downloads the pinned x86_64 v8.5.8 and starts PD and TiKV; run with --ignored (XO GO 3 Nov 2026)"]
 fn tikv_authority_on_pinned_tikv_pd() {
     let platform = verify::host_platform()
         .filter(|p| **p == verify::LINUX_AMD64)
