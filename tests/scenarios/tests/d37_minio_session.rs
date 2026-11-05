@@ -353,7 +353,8 @@ fn preserve_a_full_session_counts_and_tears_down() {
         b.p(&format!("outbox/{SESSION}/raw/route-host.txt"))
             .exists()
     );
-    // the listener delta (C2): the card's wildcard sshd rows are baseline, the one new row is MinIO's SF bind
+    // the listener delta (C2, q12): the card's wildcard sshd rows are baseline; the three new rows are MinIO's SF bind
+    // and its own 127.0.0.1 and [::1] rows of the port, all by MinIO's pid
     let ls = &steps(&l, "listener")[0];
     assert!(
         ls["baseline"]
@@ -362,13 +363,62 @@ fn preserve_a_full_session_counts_and_tears_down() {
             .contains(&json!("0.0.0.0:22")),
         "{ls}"
     );
-    assert_eq!(ls["delta"].as_array().unwrap().len(), 1, "{ls}");
-    assert!(
-        ls["delta"][0]
-            .as_str()
-            .unwrap()
-            .contains("10.99.98.2:9000 "),
+    let delta: Vec<&str> = ls["delta"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .map(|v| v.as_str().unwrap())
+        .collect();
+    assert_eq!(delta.len(), 3, "{ls}");
+    assert_eq!(
+        ls["loopback"],
+        json!(["127.0.0.1:9000", "[::1]:9000"]),
         "{ls}"
+    );
+    // the raw read, against the pid the stub MinIO wrote: exactly the three approved rows, each by that pid alone, and
+    // no UDP socket of that pid
+    let raw =
+        std::fs::read_to_string(b.p(&format!("outbox/{SESSION}/raw/listener-ss.txt"))).unwrap();
+    let mut parts = raw.split("--\n");
+    let pid = parts.next().unwrap().trim().to_owned();
+    let tcp = parts.next().unwrap();
+    let udp = parts.next().unwrap_or_default();
+    for local in ["10.99.98.2:9000 ", "127.0.0.1:9000 ", "[::1]:9000 "] {
+        let hits: Vec<&str> = tcp.lines().filter(|ln| ln.contains(local)).collect();
+        assert_eq!(hits.len(), 1, "{local}: {raw}");
+        assert_eq!(hits[0].matches("pid=").count(), 1, "{local}: {raw}");
+        assert!(hits[0].contains(&format!("pid={pid},")), "{local}: {raw}");
+        assert!(delta.contains(&hits[0]), "{local}: {ls}");
+    }
+    assert!(!udp.contains(&format!("pid={pid},")), "{raw}");
+    // the two positive loopback probes ran on the card (from the stub's own call log, not the driver's), and the
+    // management probes from fsp01
+    let probes: Vec<(String, String)> = b
+        .calls()
+        .iter()
+        .filter(|c| c["tool"] == "curl" && c["argv"].as_array().unwrap().contains(&json!("-k")))
+        .map(|c| {
+            let url = c["argv"]
+                .as_array()
+                .unwrap()
+                .iter()
+                .find(|a| a.as_str().unwrap().starts_with("https://"))
+                .unwrap()
+                .as_str()
+                .unwrap()
+                .to_owned();
+            (c["host"].as_str().unwrap().to_owned(), url)
+        })
+        .collect();
+    for url in ["https://127.0.0.1:9000/", "https://[::1]:9000/"] {
+        assert!(
+            probes.contains(&("card".to_owned(), url.to_owned())),
+            "{url}: {probes:?}"
+        );
+    }
+    assert!(
+        probes.contains(&("fsp01".to_owned(), "https://10.99.1.2:9000/".to_owned())),
+        "{probes:?}"
     );
     // the Kingston watch never reported itself lost over seven watched runs that ended normally (C1)
     assert!(b.kingston_lost().is_empty(), "{l}");
@@ -1168,25 +1218,98 @@ fn deny_the_kingston_watcher_never_stops_silently() {
     });
 }
 
-/// HIGH-2 (C2): against step 2's `ss -ltnpH` baseline, the listener step's delta must be exactly MinIO's SF bind. A
-/// second MinIO listener on the SF address (an extra console) stops as `listener.extra`; one on a wildcard address,
-/// on any port, as `listener.wildcard`. The full session is the PRESERVE (wildcard sshd rows in the baseline).
+/// HIGH-2 (C2), R07-S1 as widened by the operator (/blockers NOSTROMO-q12, 2026-11-06): against step 2's `ss -ltnpH`
+/// baseline, the listener step's delta must be exactly MinIO's SF bind plus its own `127.0.0.1` and `[::1]` rows of the
+/// same port, each once and each held by MinIO's pid alone. A second MinIO listener on the SF address (an extra
+/// console), a third loopback port, another loopback address, a second copy of an approved row (loopback or card)
+/// stops as `listener.extra`; one on a wildcard address, on any port, as `listener.wildcard`. The injected row is
+/// fd 8 (the approved rows are fd 7, 9 and 10), so the detail must name it and none of the approved rows. The full
+/// session is the PRESERVE (exactly the three rows; wildcard sshd rows in the baseline).
 #[test]
-fn deny_listener_delta_extra_and_wildcard_rows() {
+fn deny_listener_delta_rows_outside_the_three() {
     let cases: Vec<(&str, &str, &str)> = vec![
         ("xconsole", "10.99.98.2:9001", "listener.extra"),
         ("xwild4", "0.0.0.0:9001", "listener.wildcard"),
         ("xwild6", "[::]:9001", "listener.wildcard"),
+        // q12's "another port": a third loopback port
+        ("xlo_port", "127.0.0.1:9001", "listener.extra"),
+        // another loopback address on the approved port
+        ("xlo_addr", "127.0.0.2:9000", "listener.extra"),
+        // a second copy of an approved loopback row, and of the card row
+        ("xlo_dup", "127.0.0.1:9000", "listener.extra"),
+        ("xcard2", "10.99.98.2:9000", "listener.extra"),
     ];
     std::thread::scope(|s| {
         for (name, bind, want) in cases {
             s.spawn(move || {
                 let b = stops_at(name, json!({"modes": {"extra_listener": bind}}), want);
+                let d = b.stop_detail();
                 assert!(
-                    b.stop_detail().contains(&format!("{bind} ")),
-                    "{name}: the injected row is the one named: {}",
-                    b.stop_detail()
+                    d.contains(&format!("{bind} ")),
+                    "{name}: the injected row is the one named: {d}"
                 );
+                if want == "listener.extra" {
+                    assert!(d.contains("fd=8)"), "{name}: {d}");
+                    for fd in ["fd=7)", "fd=9)", "fd=10)"] {
+                        assert!(!d.contains(fd), "{name}: an approved row is not named: {d}");
+                    }
+                }
+            });
+        }
+    });
+}
+
+/// q12 (operator, /blockers NOSTROMO-q12, 2026-11-06): the loopback forms must be MinIO's own, and must answer.
+/// - MinIO's loopback rows held by another pid ("another PID"), or a loopback socket shared with a second process,
+///   stop at `listener.extra`: such a row is not admitted, so no probe ever connects to it.
+/// - The card row held by another pid stops at `listener.extra` too, before any probe.
+/// - A missing loopback form stops at `listener.bind` (exactly three rows).
+/// - A UDP socket of MinIO's pid stops at `listener.udp`.
+/// - Loopback rows that do not answer a connect stop at the positive probe, `listener.loopback:127.0.0.1`, "refused".
+#[test]
+fn deny_listener_three_rows_and_the_positive_probe() {
+    let cases: Vec<(&str, Value, &str, &str)> = vec![
+        (
+            "xlo_pid",
+            json!({"loopback_pid": 1}),
+            "listener.extra",
+            "pid=1,",
+        ),
+        (
+            "xlo_shared",
+            json!({"loopback_shared": true}),
+            "listener.extra",
+            "(\"x\",pid=1,fd=3)",
+        ),
+        (
+            "xcard_pid",
+            json!({"card_pid": 1}),
+            "listener.extra",
+            "10.99.98.2:9000 ",
+        ),
+        (
+            "xlo_missing",
+            json!({"no_loopback": true}),
+            "listener.bind",
+            "[::1]:9000",
+        ),
+        ("xudp", json!({"udp_row": true}), "listener.udp", "UNCONN"),
+        (
+            "xlo_refused",
+            json!({"loopback_refuse": true}),
+            "listener.loopback:127.0.0.1",
+            "refused",
+        ),
+    ];
+    std::thread::scope(|s| {
+        for (name, modes, want, named) in cases {
+            s.spawn(move || {
+                let b = stops_at(name, json!({ "modes": modes }), want);
+                let d = b.stop_detail();
+                assert!(d.contains(named), "{name}: {d}");
+                if want == "listener.loopback:127.0.0.1" {
+                    assert_eq!(d, "refused", "{name}");
+                }
             });
         }
     });

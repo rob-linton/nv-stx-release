@@ -306,8 +306,11 @@ def tool(host, name, argv):
             return 0
         port = next((a.split(":")[-1] for a in argv if a.startswith("sport")), None)
         rows = []
-        if host == "card":
-            with open(os.path.join(shared(), "card-listen.txt")) as f:
+        # `-u` (UDP) reads the card's UDP sockets, empty unless a stub MinIO opened one (mode udp_row); TCP otherwise
+        udp = any(a.startswith("-") and "u" in a for a in argv)
+        path = os.path.join(shared(), "card-udp.txt" if udp else "card-listen.txt")
+        if host == "card" and os.path.exists(path):
+            with open(path) as f:
                 rows = [ln for ln in f.read().splitlines() if ln.strip()]
         for ln in rows:
             pid = ln.split("pid=", 1)[1].split(",", 1)[0] if "pid=" in ln else ""
@@ -467,8 +470,8 @@ def stub_sleep(argv):
 
 def curl(host, argv, m):
     url = next(a for a in argv if a.startswith("https://"))
-    ip_ = url.split("//", 1)[1].split(":", 1)[0]
-    port = url.split("//", 1)[1].split(":", 1)[1].split("/", 1)[0]
+    # host:port with the port after the last colon, so a bracketed IPv6 host (`[::1]`) stays whole
+    ip_, _, port = url.split("//", 1)[1].split("/", 1)[0].rpartition(":")
     if "/minio/health/" in url:
         first = os.path.join(shared(), "health-first")
         if not os.path.exists(first):
@@ -493,8 +496,19 @@ def curl(host, argv, m):
             return 7
         print("200", end="")
         return 0
-    if "-k" in argv:  # the driver's TCP probe: refused unless the injection opens this address
-        if ip_ in m.get("open", []):
+    if "-k" in argv:  # the driver's TCP probe: refused unless the injection opens this address, or (on the card) a
+        # live listening row's local column is exactly this address and port, as a real connect would find it
+        live_row = False
+        if host == "card" and not m.get("loopback_refuse"):
+            with open(os.path.join(shared(), "card-listen.txt")) as f:
+                for ln in f.read().splitlines():
+                    cols = ln.split()
+                    pid = ln.split("pid=", 1)[1].split(",", 1)[0] if "pid=" in ln else ""
+                    if len(cols) >= 4 and cols[3] == f"{ip_}:{port}" and pid and os.path.exists(f"/proc/{pid}"):
+                        live_row = True
+        if ip_ in m.get("open", []) or live_row:
+            if "-v" in argv:  # curl -v's connect line names the address without its brackets
+                print(f"* Connected to {ip_.strip('[]')} ({ip_.strip('[]')}) port {port}", file=sys.stderr)
             return 0
         if "-v" in argv:  # as measured on curl 8.18: only the verbose connect line names ECONNREFUSED
             print(f"* connect to {ip_} port {port} from 10.99.98.1 port 51000 failed: Connection refused",
@@ -572,12 +586,25 @@ def wrapper(argv):
     child = subprocess.Popen([sys.executable, "-I", "-c", "import time; time.sleep(3600)", "server", run])
     write(os.path.join(run, "minio.pid"), f"{child.pid}\n")
     bind = f"0.0.0.0:{listen.rsplit(':', 1)[1]}" if m.get("wildcard") else listen
-    rows = [f"LISTEN 0 4096 {bind} 0.0.0.0:* users:((\"minio\",pid={child.pid},fd=7))"]
+    port = listen.rsplit(":", 1)[1]
+    rows = [f"LISTEN 0 4096 {bind} 0.0.0.0:* users:((\"minio\",pid={m.get('card_pid', child.pid)},fd=7))"]
+    # as the pinned MinIO does on the card (capture (b), evidence/runs/d37-minio-listener-card-20261105/; its
+    # getServerListenAddrs adds every loopback address): its own 127.0.0.1 and [::1] rows on the same port
+    if not m.get("no_loopback"):
+        lpid = m.get("loopback_pid", child.pid)
+        shared_by = ',("x",pid=1,fd=3)' if m.get("loopback_shared") else ""
+        rows.append(f"LISTEN 0 4096 127.0.0.1:{port} 0.0.0.0:* users:((\"minio\",pid={lpid},fd=9){shared_by})")
+        rows.append(f"LISTEN 0 4096 [::1]:{port} [::]:* users:((\"minio\",pid={lpid},fd=10))")
     if m.get("extra_listener"):  # a second MinIO listener (a console, or a wildcard on another port)
         rows.append(f"LISTEN 0 4096 {m['extra_listener']} 0.0.0.0:* users:((\"minio\",pid={child.pid},fd=8))")
     lp = os.path.join(shared(), "card-listen.txt")
     with open(lp, "a") as f:
         f.write("".join(r + "\n" for r in rows))
+    up = os.path.join(shared(), "card-udp.txt")
+    udp_rows = ([f"UNCONN 0 0 10.99.98.2:9001 0.0.0.0:* users:((\"minio\",pid={child.pid},fd=12))"]
+                if m.get("udp_row") else [])
+    with open(up, "a") as f:
+        f.write("".join(r + "\n" for r in udp_rows))
     rec = os.path.join(run, f"wrapper-{rid}.json")
 
     def record(end, code):
@@ -588,10 +615,11 @@ def wrapper(argv):
     def clean():
         child.terminate()
         child.wait()
-        with open(lp) as f:
-            keep = [ln for ln in f.read().splitlines() if ln.strip() and ln not in rows]
-        with open(lp, "w") as f:
-            f.write("".join(r + "\n" for r in keep))
+        for path, mine in ((lp, rows), (up, udp_rows)):
+            with open(path) as f:
+                keep = [ln for ln in f.read().splitlines() if ln.strip() and ln not in mine]
+            with open(path, "w") as f:
+                f.write("".join(r + "\n" for r in keep))
 
     def on_term(signum, frame):
         clean()
