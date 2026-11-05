@@ -751,8 +751,9 @@ mod tests {
     /// DENY (SEAM-20 INV-ERR-13; SEAM-16 INV-EXT-80; nv-stx's ruling (b), 5 November 2026): a failure after the
     /// DISPATCH was written is never effect `none`. `Interrupted` and `DeadlineExceeded` always map to effect
     /// `unknown` with the `ReconcileRef` of the `DispatchIds` they carry, the ones that were dispatched, and the retry
-    /// class never invites a blind replay. This replaces the 0.23 draft's pin that mapped such an error without ids to
-    /// `ERR_INTERNAL` with effect `none`: SEAM-20 removed that rule, so no post-send error without ids exists.
+    /// class never invites a blind replay. This replaces the pin of this PR's own 0.23 draft rule, which mapped such an
+    /// error without ids to `ERR_INTERNAL` with effect `none`. SEAM-20 never held that rule: the SEAM-20 owner
+    /// (nv-stx) ruled it out on 5 November 2026 as ruling (b) under INV-ERR-13. No post-send error without ids exists.
     #[test]
     fn ct_ext_87_post_send_errors_are_never_effect_none_and_carry_the_sent_ids() {
         for r in [
