@@ -46,7 +46,7 @@ mod footprint;
 // 69) and the service main. The items steps 3-10 will read (later slices) carry their own `dead_code` allows.
 mod lifecycle;
 
-// SEAM-01 INV-WS-66 (0.75): the seal canary's in-package row for `[mint.dev-only]` `nv-stx-agent/bed-probe-root`. The
+// SEAM-01 INV-WS-66: the seal canary's in-package row for `[mint.dev-only]` `nv-stx-agent/bed-probe-root`. The
 // agent has no library target, so nothing outside it can name the constructor. The `ci` step "compile oracle (seal
 // canary)" compiles this bin with `cargo rustc -- --cfg nvstx_seal_canary` and expects exactly one error on the next
 // item with the feature off and none with it on. No product build sets that cfg.

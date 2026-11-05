@@ -315,13 +315,13 @@ pub fn run(root: &Path, o: &Opts) -> Result<bool> {
         }
         Ok(zero)
     })?;
-    // SEAM-01 INV-WS-66 (0.75): no product target compiles a `[mint.dev-only]` constructor. `cargo check --workspace
+    // SEAM-01 INV-WS-66: no product target compiles a `[mint.dev-only]` constructor. `cargo check --workspace
     // --lib --bins` with default features, then with every non-sealed member feature, never `--all-features`; each run
     // also reads from cargo's artifact records that no owner was built with its sealed feature
     r.step("compile oracle (product targets)", || {
         crate::oracle::run_product(root, j, None)
     })?;
-    // SEAM-01 INV-WS-66 (0.75): each owner still gates its constructor, one error per DEV_ONLY_CONSTRUCTORS row with
+    // SEAM-01 INV-WS-66: each owner still gates its constructor, one error per DEV_ONLY_CONSTRUCTORS row with
     // the sealed features off and none with them on (the generated canary crate, the agent's in-package row)
     r.step("compile oracle (seal canary)", || {
         crate::oracle::run_canary(root, j, None)
