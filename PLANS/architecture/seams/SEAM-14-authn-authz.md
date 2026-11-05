@@ -1195,9 +1195,23 @@ rulings of 5 November 2026).
     tenant's endpoint.
   - `CredentialMismatch` when the answer's credential or principal is not the evidence's.
   - `CredentialGenerationMismatch` when the answer's generation is not the evidence's `CredentialGeneration`.
+- **One way out, after acceptance.** `AuthenticatedNamespaceAuthority::from_s3(&S3AuthorityInput, &AcceptedDecision)`
+  is the only product constructor of the authority. It exists only with the kernel feature `capabilities`, which
+  SEAM-01 `[kernel-features]` grants to nv-stx-lb alone, so no other kernel-linking crate (agent, kms, storage,
+  object-io) can build an authority from the public facts structs. It takes the kernel's acceptance of the request's
+  decision (§3.11), so the type enforces bind → `accept_decision` → `from_s3`. It refuses, in this order, with nothing
+  built:
+  - `DecisionMismatch` when the acceptance's principal or namespace scope is not the input's: another request's
+    acceptance never authorizes this one. nv-stx-lb accepts the request it bound, so the lb renders this as
+    `ERR_INTERNAL` and logs it at error level.
+  - `PrincipalFactsMissing` (below).
+
+  (The SEC MED-1 fix of the P5-3d-3a security gate, 6 November 2026. Before it, `from_s3(&S3AuthorityInput)` was in
+  the kernel's default feature set, and "accepted before authority" rested on the lb's call order.)
 - **Principal facts are never defaulted.** The answer's `principal_kind` and `principal_home` are `Option`. Unserved,
-  `bind` logs one `tracing::warn!` and binds, and `AuthenticatedNamespaceAuthority::from_s3(&S3AuthorityInput)` refuses
-  `PrincipalFactsMissing`, so no authority and no `RequestContext` exist and nothing is minted. Kind and home come only
+  `bind` logs it and binds (the process's first occurrence at `tracing::warn!`, later ones at `debug!`, so the interim
+  warns once rather than once per request), and `from_s3` refuses `PrincipalFactsMissing`, so no authority and no
+  `RequestContext` exist and nothing is minted. Kind and home come only
   from SEAM-03's `CredentialAnswer`, filled from the namespace mirror, which is owed to lane nv-stx's next SEAM-03
   version (§3.16 `CredentialAnswer` `principal_kind`/`principal_home` and the CP-019 fill; §13). Every request that
   reaches `from_s3` is then answered as "The principal's kind and home" (0.27, above) states: 503 `DEP_NOT_READY`,
@@ -1590,7 +1604,12 @@ earlier the same day: "object ACL's are a plugin as well").
   the authority. It takes the set and the digest only from the acceptance. Before K1-K8 it refuses
   `AUZ_CAPABILITY_INVALID`, with nothing minted, when the acceptance's principal is not the authority's, its principal
   or namespace is not the context's, or its target digest differs from the one recomputed from the context's bucket
-  and key.
+  and key. Owed to P5-3d-3b, where the issuer first runs: that check does not compare the policy generation, because
+  `AcceptedDecision` carries none; 3b carries it and compares it, or states why the authority's own generation
+  (which `accept_decision` already matched) suffices.
+- **The authority takes the acceptance** (§3.8 K-AUTH "One way out"). `from_s3(&S3AuthorityInput, &AcceptedDecision)`
+  exists only with the kernel feature `capabilities` and refuses `DecisionMismatch` unless the acceptance's principal
+  and namespace scope are the input's, so no authority exists without the kernel's acceptance of the same request.
 - **nv-stx-lb's order:**
   1. `verify`;
   2. `ReadPolicyState` #1 (the bucket ID only), then the stripe, then #2 naming exactly the five keys. A bucket ID or
@@ -1602,7 +1621,7 @@ earlier the same day: "object ACL's are a plugin as well").
   6. the snapshot of #2's `Present` pairs;
   7. evaluate;
   8. `accept_decision`;
-  9. `from_s3`.
+  9. `from_s3` with the bound input and that acceptance.
 
   3a calls no issuer (SEAM-07 0.7's pipeline note); P5-3d-3b wires it.
 
@@ -2345,6 +2364,9 @@ nv-stx6's SEAM-08 0.14 ruling of 5 November 2026).
   - A missing or empty field is refused as `Length`.
   - Storage never derives the set, and SEAM-05 G2 uses the same set.
   - SEAM-08 §5 holds P5-3d behind SEAM-08 0.14; there is no feature bit.
+  - Owed to P5-3d-3b (the lb's exec client): a decision can bind more than 32 pairs, because SEAM-03 OD-MD-27 (a)
+    binds `Present` folder answers. The lb refuses such a `Dispatch` before sending it, as `ERR_LIMIT_EXCEEDED`, and
+    never lets storage's `Length` refusal close the pooled session (SEAM-08 0.14 rev 3 LOW-1).
 - **Holder step 6, in order.**
   1. After steps 1-5 (so after the MAC) and before any re-read, `guard_digest(set) ≠ token.guard_digest` is
      `AUZ_CAPABILITY_INVALID`. It is not refreshable and never reads as stale, and it never drives a metadata read.
@@ -3206,7 +3228,7 @@ brief §6) is measured and reported separately, never subtracted silently from t
 | Access-token validation, cache hit | ≤ 10 µs p99 | |
 | CP-018 product-policy decision (cached snapshot) | ≤ 100 µs p99 | excludes I/O |
 | Windows ordered check, ≤ 64 ACEs | ≤ 50 µs p99 | |
-| Guard reads per data request | ≤ 1 extra metadata round trip, batched with bucket context or head resolution | |
+| Guard reads per data request | ≤ 1 extra metadata round trip, batched with bucket context or head resolution | (0.26) Not met by the P5-3d-3a interim: nv-stx-lb makes 2 `ReadPolicyState` reads on the happy path, up to 4 with the one retry, until SEAM-03 serves a one-call stripe read (§13 request; decide by the first P5-3d performance measurement) |
 | Local password login (Argon2id at default parameters) | ≤ 1 s p99 at 2 concurrent | parameters fixed by measurement, never below the floor |
 | Built-in auth substrate idle memory | ≤ 8 MiB RSS | session table, caches, key rings |
 | Revocation deadline | ≤ 5 s | §3.18 |
@@ -3271,7 +3293,7 @@ valid credential or lease [ARCH] (MVP §18 L1291; PDE §6 L133; MKT §17 L761).
 | CT-AUZ-16 | Wrong credential/endpoint combinations, modified signed host, forged scope header, `X-Forwarded-Host`, PROXY metadata, an inspection proxy's workload context without a valid client signature, replayed presigned URL on another namespace endpoint: all fail without disclosure; reusable presigned URL, streaming signatures, duplicate slashes and encoded keys work on their own endpoint; early-data defences keep ordinary full and resumed handshakes working (MVP §18 L1298, L1305; NVI §5 L152). (0.27) Check 6, the restriction (§3.8), and the placement rule have no SEAM-14 test of their own (XO ruling, 5 November 2026: no new CT). nv-stx-lb is a consumer site, and its code homes are SEAM-07 CT-S3-50 for check 6 and CT-S3-49 for the placement. CT-S3-49 already covers an expired key answered exactly like an unknown one before the signature. Owed in CT-S3-50, with #701, is the list in §3.8's check-6 "Tests (owed)": a DENY for another bucket, another action, a no-bucket operation and (0.28) every `CopyObject`/`UploadPartCopy` under `Some(r)`, its source inside or outside `r.buckets` (until SEAM-03 answers a COPY's source bucket), and a PRESERVE for the key's own bucket and action reaching the evaluator and (0.28) a COPY under `None` reaching the evaluator. The PRESERVE with real bytes is owed with P5-3d-3b, and the pipeline-level `ListBuckets` and COPY DENYs with the slices that serve those operations. None of these exists at #701's head `151398f3` | real-card; (0.27) unit and integration at the consumer site nv-stx-lb, under SEAM-07 CT-S3-49/50 |
 | CT-AUZ-17 | Memory and log inspection of `nv-stx-lb` and workers after SigV4 traffic: no raw S3 secret present; only date-scoped keys in LB caches | real-card |
 | CT-AUZ-18 | Evaluator snapshot API cannot read another namespace (compile-time scope type + runtime ownership check) | unit |
-| CT-AUZ-19 | Kernel rejects decisions from a non-configured evaluator, stale evaluator generation, mismatched target/source digests or guard values. (0.26) Kernel acceptance as built (§3.11), in `authority::accept::tests`: PRESERVE `ct_auz_19_preserve_the_accepted_set_and_digest_equal_the_oracle` (oracle: SHA-256 over hand-encoded DM-CBE pairs, an `aws-lc-rs` dev edge, never `PolicyGuardSet`'s encoder or `guard_digest`), `ct_auz_19_preserve_a_bucket_policy_generation_change_alone_changes_the_digest`, `ct_auz_19_preserve_the_guard_bytes_are_the_encoding_the_digest_is_of`; DENY `ct_auz_19_deny_not_allowed`, `ct_auz_19_deny_principal_mismatch`, `ct_auz_19_deny_policy_generation_mismatch`, `ct_auz_19_deny_target_mismatch`, `ct_auz_19_deny_guard_not_read`, `ct_auz_19_deny_credential_generation_mismatch`, `ct_auz_19_deny_malformed`. K-AUTH (§3.8), in `authority::s3_input_tests`: `deny_from_s3_without_principal_kind_or_home` (the kind-default mutant M01 turns it red), `preserve_a_system_home_binds_on_any_tenants_endpoint`, `deny_a_foreign_namespace_from_each_source`, `deny_a_credential_answer_that_is_not_the_evidences`, `deny_a_policy_view_that_does_not_check`, `preserve_principal_and_namespace_are_the_evidences`, `preserve_the_test_authority_has_no_credential`. The lb pipeline around them (`services/nv-stx-lb/src/pipeline/tests.rs`): `ct_s3_50_an_owner_get_reaching_from_s3_is_503_not_ready_with_no_context_minted` (no `mint_request_context` reached), `inv_auz_41_the_not_ready_503_comes_only_after_verify_accepts_the_signature`, `g3_a_policy_change_between_the_reads_is_decided_on_the_second_read`, `g3_a_bucket_id_or_view_changed_once_is_served_and_twice_refused`, `g3_a_missing_bucket_answers_identically_whichever_read_finds_it`, `ct_s3_50_an_absent_non_folder_guard_is_refused_at_decode`, `present_pairs_never_default_an_absent_guard`, `root_trace_is_the_request_id_with_namespace_scope_no_parent_no_flags`, `p5_3d_3a_the_lb_calls_no_capability_issuer_before_3b`, and credential binding check 6's `binding_check_6_no_answered_bucket_is_outside_a_restriction` (#701 fix 3). Owed (§3.8): the inactive-membership DENY and active-only PRESERVE of check 4, with SEAM-03 0.32 | unit |
+| CT-AUZ-19 | Kernel rejects decisions from a non-configured evaluator, stale evaluator generation, mismatched target/source digests or guard values. (0.26) Kernel acceptance as built (§3.11), in `authority::accept::tests`: PRESERVE `ct_auz_19_preserve_the_accepted_set_and_digest_equal_the_oracle` (oracle: SHA-256 over hand-encoded DM-CBE pairs, an `aws-lc-rs` dev edge, never `PolicyGuardSet`'s encoder or `guard_digest`), `ct_auz_19_preserve_a_bucket_policy_generation_change_alone_changes_the_digest`, `ct_auz_19_preserve_the_guard_bytes_are_the_encoding_the_digest_is_of`; DENY `ct_auz_19_deny_not_allowed`, `ct_auz_19_deny_principal_mismatch`, `ct_auz_19_deny_policy_generation_mismatch`, `ct_auz_19_deny_target_mismatch`, `ct_auz_19_deny_guard_not_read`, `ct_auz_19_deny_credential_generation_mismatch`, `ct_auz_19_deny_malformed`, and (the SEC MED-1 fix) `preserve_from_s3_takes_the_real_acceptance_of_the_same_request` (the real acceptance builds the authority; with another request's bound input it is `DecisionMismatch`). K-AUTH (§3.8), in `authority::s3_input_tests` (the `from_s3` tests with the feature `capabilities`): `deny_from_s3_with_the_acceptance_of_another_request` (another principal, namespace or tenant: `DecisionMismatch`; the drop-the-cross-check mutant turns it red), `preserve_the_authority_and_its_context_are_the_evidences`, `unserved_principal_facts_warn_once_per_process`, the `compile_fail` doctest on `from_s3` (no authority without an acceptance), `deny_from_s3_without_principal_kind_or_home` (the kind-default mutant M01 turns it red), `preserve_a_system_home_binds_on_any_tenants_endpoint`, `deny_a_foreign_namespace_from_each_source`, `deny_a_credential_answer_that_is_not_the_evidences`, `deny_a_policy_view_that_does_not_check`, `preserve_principal_and_namespace_are_the_evidences`, `preserve_the_test_authority_has_no_credential`. The lb pipeline around them (`services/nv-stx-lb/src/pipeline/tests.rs`): `ct_s3_50_an_owner_get_reaching_from_s3_is_503_not_ready_with_no_context_minted` (no `mint_request_context` reached), `inv_auz_41_the_not_ready_503_comes_only_after_verify_accepts_the_signature`, `g3_a_policy_change_between_the_reads_is_decided_on_the_second_read`, `g3_a_bucket_id_or_view_changed_once_is_served_and_twice_refused`, `g3_a_missing_bucket_answers_identically_whichever_read_finds_it`, `ct_s3_50_an_absent_non_folder_guard_is_refused_at_decode`, `present_pairs_never_default_an_absent_guard`, `root_trace_is_the_request_id_with_namespace_scope_no_parent_no_flags`, `p5_3d_3a_the_lb_calls_no_capability_issuer_before_3b`, and credential binding check 6's `binding_check_6_no_answered_bucket_is_outside_a_restriction` (#701 fix 3). Owed (§3.8): the inactive-membership DENY and active-only PRESERVE of check 4, with SEAM-03 0.32 | unit |
 | CT-AUZ-20 | Plugin `Continue` and a signal advisor `Allow`-like payload on a request CP-018 denied: request stays denied; a plugin denial on an allowed request denies; forged/stale observations, unknown tenant mappings and policy timeout produce no role grant, cross-namespace event or key release (CPD §3 L135; NVI §6 L174) | unit + real-card |
 | CT-AUZ-21 | Product policy allows + Windows denies, and the reverse: both denied | unit + golden-fixture |
 | CT-AUZ-22 | Ordered evaluation fixtures: allow-before-deny ordering, null DACL, empty DACL, inherit-only skipping, owner implicit rights. (0.23) Code `providers/cp-018-authz/tests/ct_auz_22_ordered_eval.rs`, vectors `tests/vectors/windows-access-v1.txt` from `tools/fixture-ref/windows_sd_ref.py`. It proves the code equals the 0.23 text, not that the text equals Windows (§9 Q10) | golden-fixture |
@@ -3448,7 +3470,8 @@ router skill `nv-stx-seams` and `.claude/skills/nv-stx-seam-authn-authz/SKILL.md
 
    (0.26) Open requests from this version:
    - nv-stx (SEAM-03): a one-call stripe read, so that nv-stx-lb need not read `ReadPolicyState` twice (§3.11 "Kernel
-     acceptance as built").
+     acceptance as built"). Decide by: before the first P5-3d performance measurement. Until then the §15 target "Guard
+     reads per data request" is not met (2 reads on the happy path, up to 4).
    - nv-stx and nv-stx5 (SEAM-03, CP-019): the membership's active state in the `PrincipalMirror` facts (SEAM-03 0.32),
      which owes credential binding check 4's DENY and PRESERVE (§3.8 K-AUTH); `CredentialAnswer` `principal_kind` and
      `principal_home` from the namespace mirror are the (0.27) request below.

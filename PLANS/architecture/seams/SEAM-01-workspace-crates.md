@@ -592,11 +592,13 @@ on the resolved graph, so the optional edge counts only where the feature is on.
 check are X10b's; until they land no kernel feature reaches `nv-stx-journal`.
 (0.64; K-CAP, SEAM-14 0.18 §3.15 "Issuer"; 0.78, SEAM-14 0.26) [PROPOSED] The feature `capabilities` compiles
 `kernel::authority::capability` and `kernel::authority::accept`: kernel `capabilities` = the token issuer and decision
-acceptance (`accept_decision`). It carries the kernel's only normal edge to `nv-stx-auth` (L3 → L2, optional), and that
+acceptance (`accept_decision`). It also gates `AuthenticatedNamespaceAuthority::from_s3`, which takes that acceptance
+(SEAM-14 0.26 §3.8 K-AUTH, the P5-3d-3a gate fix), so no package outside `[kernel-features]`' `capabilities` grant
+(nv-stx-lb) can build an S3 authority. It carries the kernel's only normal edge to `nv-stx-auth` (L3 → L2, optional), and that
 edge enables `nv-stx-auth/mint`, which `[mint]` `"*/mint"` grants to the kernel alone (INV-WS-40). Since 0.78 `tracing`
 (`[library]`) is a normal, unconditional kernel edge, no longer behind the feature: the ungated K-AUTH
-`S3AuthorityInput::bind` logs one `tracing::warn!` when a principal's kind or tenant home is not served (the SEAM-14
-owner's condition: logged, never defaulted), beside the issuer's one warning per refused issuance. Every service graph
+`S3AuthorityInput::bind` logs it when a principal's kind or tenant home is not served, the process's first occurrence
+at `tracing::warn!` and later ones at `debug!` (the SEAM-14 owner's condition: logged, never defaulted), beside the issuer's one warning per refused issuance. Every service graph
 that links the kernel already had `tracing`. A build without the feature (the kms,
 agent and verifier graphs, and storage until it issues attenuated per-hop tokens) links no minting code of
 nv-stx-auth. The `nv-stx-auth` dev-dependency with `mint` stays for CT-AUZ-62, and a dev-dependency on `nv-stx-s3` (L2)
