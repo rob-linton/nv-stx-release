@@ -1618,3 +1618,184 @@ fn two_namespaces_never_cross() {
     let g = fx.reserve(A, 1, fx.at(3));
     admitted(fx.admit(&get(A, "token-get-a", g), fx.at(3)));
 }
+
+// =====================================================================================================================
+// D9-3a: PUT admission (plan D36-D9-3 §4 and §13.1)
+// =====================================================================================================================
+
+/// The lb's claim for a PUT of `KEY` in namespace `n`: operation 20 (the PUT-stage tokens' operation), write access,
+/// the tokens' range [0, 1024).
+fn lb_put_claim(n: u8) -> ContextClaim {
+    let mut claim = lb_claim(n);
+    claim.operation = OperationCode(20);
+    claim.access = AccessClass::Write;
+    claim
+}
+
+/// A PUT in namespace `n` presenting `token` for `PutTarget.generation` = `raw(generation)` and `declared_len`,
+/// spending `grant`.
+fn put_with(
+    n: u8,
+    claim: &ContextClaim,
+    token: Vec<u8>,
+    generation: u8,
+    declared_len: Option<u64>,
+    grant: u64,
+) -> proto::Envelope {
+    let mut d = dispatch(claim, token, grant, true);
+    match d.target.as_mut().and_then(|t| t.kind.as_mut()) {
+        Some(px::target_identity::Kind::Put(p)) => {
+            p.generation = raw(generation).to_vec();
+            p.declared_len = declared_len;
+        }
+        _ => panic!("a Put target"),
+    }
+    wrap(n, 1, Body::Dispatch(d), nv_stx_rpc::exec::method::DISPATCH)
+}
+
+fn put(
+    n: u8,
+    token: &str,
+    generation: u8,
+    declared_len: Option<u64>,
+    grant: u64,
+) -> proto::Envelope {
+    put_with(
+        n,
+        &lb_put_claim(n),
+        v(token),
+        generation,
+        declared_len,
+        grant,
+    )
+}
+
+/// A `Write` grant in namespace `n` for route attempt `attempt`, reserved at t0 (op class 2, `credits.rs`).
+fn reserve_write(fx: &mut Fx, n: u8, attempt: u32) -> u64 {
+    let at = fx.t0;
+    fx.reserve_class(n, attempt, 2, at).unwrap().grant_id
+}
+
+/// PRESERVE (CT-RPC-53 (b)): the gen-A PUT-stage token with `PutTarget.generation` A and a declared length inside the
+/// token's range is admitted; the minted context is the lb's and the `Write` grant is consumed.
+#[test]
+fn ct_rpc_53_b_put_generation_match_admitted() {
+    let mut fx = Fx::std();
+    let g = reserve_write(&mut fx, A, 1);
+    let at = fx.at(1);
+    let a = admitted(fx.admit(&put(A, "token-put-stage-a", GEN, Some(3), g), at));
+    let lb = lb_put_claim(A);
+    let ctx = &a.ctx;
+    assert_eq!(*ctx.scope(), lb.scope);
+    assert_eq!(*ctx.principal(), lb.principal);
+    assert_eq!(ctx.operation(), lb.operation);
+    assert_eq!(ctx.access(), lb.access);
+    assert_eq!(ctx.bucket(), lb.bucket.as_ref());
+    assert_eq!(ctx.object().map(ObjectTargetClaim::of), lb.object.clone());
+    assert_eq!(ctx.request_id(), lb.request_id);
+    assert_eq!(a.capability.header().capability_id.as_bytes(), &raw(CAP));
+    assert_eq!(fx.s.dedupe_len(), 1);
+    let what = GrantFor {
+        scope: ns(A),
+        class: CreditClass::Write,
+        request_id: raw(REQUEST),
+        route_attempt: 1,
+    };
+    assert!(!fx.credits.redeem(fx.s.session.unwrap(), a.grant, what, at));
+}
+
+/// DENY (CT-RPC-53 (b), SEAM-14 INV-AUZ-64): the gen-A token with `PutTarget.generation` B is refused at step 5,
+/// concealed: the same bytes as a flipped tag. No dedupe entry, no grant spent.
+#[test]
+fn ct_rpc_53_b_put_generation_mismatch_refused() {
+    let mut fx = Fx::std();
+    let g = reserve_write(&mut fx, A, 1);
+    let other = deny_capability(fx.admit(&put(A, "token-put-stage-a", GEN2, Some(3), g), fx.at(1)));
+    assert_eq!(fx.s.dedupe_len(), 0);
+    let mut flipped = put(A, "token-put-stage-a", GEN, Some(3), g);
+    flip_tag(&mut flipped);
+    assert_eq!(
+        wire(&other),
+        wire(&deny_capability(fx.admit(&flipped, fx.at(2))))
+    );
+    // the grant is unspent: the matching PUT of the same request spends it
+    admitted(fx.admit(&put(A, "token-put-stage-a", GEN, Some(3), g), fx.at(3)));
+}
+
+/// DENY Put0 (plan §19 Q2, nv-stx8): a PUT with no declared length is `METHOD_UNSUPPORTED`, before any live read; the
+/// grant is untouched.
+#[test]
+fn deny_put_without_declared_len_is_method_unsupported() {
+    let mut fx = Fx::std();
+    let g = reserve_write(&mut fx, A, 1);
+    let reads = fx.reads();
+    deny(
+        fx.admit(&put(A, "token-put-stage-a", GEN, None, g), fx.at(1)),
+        AdmitCheck::Put,
+        RpcStatus::MethodUnsupported,
+        err::ERR_UNSUPPORTED,
+    );
+    assert_eq!(fx.reads(), reads, "row Put0 reads no live authority");
+    admitted(fx.admit(&put(A, "token-put-stage-a", GEN, Some(3), g), fx.at(2)));
+}
+
+/// DENY: a declared length past the token's range [0, 1024) is refused at step 5; 1024 itself is inside.
+#[test]
+fn deny_put_declared_len_past_the_token_range() {
+    let mut fx = Fx::std();
+    let g = reserve_write(&mut fx, A, 1);
+    deny_capability(fx.admit(&put(A, "token-put-stage-a", GEN, Some(1025), g), fx.at(1)));
+    admitted(fx.admit(&put(A, "token-put-stage-a", GEN, Some(1024), g), fx.at(2)));
+}
+
+/// DENY (cross-kind): a GET token on a PUT dispatch, and a PUT token on a GET dispatch, are refused at step 5.
+#[test]
+fn deny_put_and_get_tokens_never_cross_kinds() {
+    let mut fx = Fx::std();
+    let g = reserve_write(&mut fx, A, 1);
+    let get_token_on_put = put_with(A, &lb_put_claim(A), v("token-get-a"), GEN, Some(3), g);
+    deny_capability(fx.admit(&get_token_on_put, fx.at(1)));
+    let (mut fx, _) = ready();
+    let g = fx.reserve(A, 2, fx.t0);
+    let mut put_token_on_get = get_with(A, &lb_claim(A), v("token-put-stage-a"), g);
+    set_attempt(&mut put_token_on_get, 2);
+    deny_capability(fx.admit(&put_token_on_get, fx.at(1)));
+}
+
+/// DENY (plan §4 row e): a `Read` grant redeemed for a PUT is `DECLINED_OVERLOAD`; nothing is admitted.
+#[test]
+fn deny_put_with_a_read_grant() {
+    let mut fx = Fx::std();
+    let g = fx.reserve(A, 1, fx.t0);
+    deny_credit(fx.admit(&put(A, "token-put-stage-a", GEN, Some(3), g), fx.at(1)));
+    assert_eq!(fx.s.dedupe_len(), 0);
+}
+
+/// DENY (two namespaces, plan §9): namespace B's PUT token in envelope A is refused at step 5, with the same bytes as
+/// the generation mismatch.
+#[test]
+fn deny_put_namespace_b_token_in_a() {
+    let mut fx = Fx::std();
+    let g = reserve_write(&mut fx, A, 1);
+    let cross = deny_capability(fx.admit(&put(A, "token-put-stage-b", GEN, Some(3), g), fx.at(1)));
+    let generation =
+        deny_capability(fx.admit(&put(A, "token-put-stage-a", GEN2, Some(3), g), fx.at(2)));
+    assert_eq!(wire(&cross), wire(&generation));
+}
+
+/// DENY (row 1 still first): a PUT for a namespace outside the peer is concealed before any live read, even with no
+/// declared length.
+#[test]
+fn deny_put_row_1_still_first() {
+    for declared_len in [Some(3), None] {
+        let mut fx = Fx::from(Spec {
+            peer: vec![B],
+            ..spec()
+        });
+        concealed_at(
+            fx.admit(&put(A, "token-put-stage-a", GEN, declared_len, 1), fx.at(1)),
+            AdmitCheck::Namespace,
+        );
+        assert_eq!(fx.reads(), 0);
+    }
+}
