@@ -38,6 +38,7 @@ use nv_stx_identity::evidence::IdCode;
 use nv_stx_identity::peer_binding::{
     self, Endpoint, SignerSide, TranscriptFields, Transport as BindingTransport,
 };
+use nv_stx_net::proc_ids::{self, OwnerRefusal};
 use nv_stx_rpc::features::{Feature, FeatureSet};
 use nv_stx_rpc::frame::{
     self, DEFAULT_MAX_FRAME_BODY, DecodeLimits, Disposition, FrameHeader, FrameType, HEADER_LEN,
@@ -94,7 +95,8 @@ pub(crate) struct StartParams {
     pub(crate) budget: Duration,
     /// SEAM-08 §3.25 session tunables (defaults).
     pub(crate) session: SessionConfig,
-    /// This process's `(uid, overflow uid)` view, for the admission files and the peer's uid.
+    /// This process's [`ProcessIds`](nv_stx_net::proc_ids::ProcessIds) view (effective uid, overflow uid), for the
+    /// admission files and the peer's uid. Crate-private, so no caller outside the lb chooses the view.
     pub(crate) uids: UidView,
 }
 
@@ -642,19 +644,22 @@ fn verify_storage(
     })
 }
 
-/// The bed's `SO_PEERCRED` rule (XO D-R3): storage runs as this process's own, mapped uid; returns its pid as `u32`.
+/// The bed's `SO_PEERCRED` rule (XO D-R3): storage runs as this process's own, mapped uid, decided by SEAM-13's one
+/// owner rule ([`proc_ids::owner_rule`], INV-ID-58) with the peer's uid as the owner; returns its pid as `u32`.
 fn check_peer(cred: PeerCred, uids: UidView) -> Result<u32, SessionError> {
-    let (me, overflow) =
+    let ids =
         uids("storage peer").map_err(|_| SessionError::PeerCred("this process's uid view"))?;
     // SEAM-09 OD-TR-05: bed-only deviation (XO D-R3): lb and storage run as one uid, not distinct service uids; an
     // unmapped uid cannot be told apart from any other, so it admits no peer (fail closed)
-    if me == overflow {
-        return Err(SessionError::PeerCred(
-            "this process's uid is unmapped; the peer cannot be told apart",
-        ));
-    }
-    if cred.uid != me {
-        return Err(SessionError::PeerUid { peer: cred.uid });
+    // SEAM-13 INV-ID-58: the one owner rule, with the peer's SO_PEERCRED uid as the owner, the unmapped refusal first
+    match proc_ids::owner_rule(cred.uid, ids) {
+        Ok(()) => {}
+        Err(OwnerRefusal::NotOwner) => return Err(SessionError::PeerUid { peer: cred.uid }),
+        Err(_) => {
+            return Err(SessionError::PeerCred(
+                "this process's uid is unmapped; the peer cannot be told apart",
+            ));
+        }
     }
     u32::try_from(cred.pid).map_err(|_| SessionError::PeerCred("the peer's pid"))
 }

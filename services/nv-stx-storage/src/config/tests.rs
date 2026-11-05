@@ -79,9 +79,12 @@ fn with_identity(v: Value, _tag: &str, _key_mode: u32) -> Value {
 /// the invalid uid `(uid_t)-1`), as nv-stx-lb's tests do. Every bed parse here uses it, so each rule is proven in every
 /// environment, an unmapped user namespace (the aarch64 ci leg) included; the real view has its own test.
 #[cfg(feature = "bed-file-identity")]
-fn mapped_uids(key: &'static str) -> Result<(u32, u32), StorageConfigError> {
-    let (me, _) = process_uids(key)?;
-    Ok((me, u32::MAX))
+fn mapped_uids(key: &'static str) -> Result<ProcessIds, StorageConfigError> {
+    let me = process_uids(key)?.euid;
+    Ok(ProcessIds {
+        euid: me,
+        overflow: u32::MAX,
+    })
 }
 
 #[cfg(feature = "bed-file-identity")]
@@ -353,7 +356,9 @@ fn the_bed_build_takes_paths_and_checks_the_key_files() {
     let foreign = "/etc/ssh/ssh_host_ed25519_key";
     {
         use std::os::unix::fs::MetadataExt;
-        let (me, _) = process_uids("probe").expect("harness: the process uid view");
+        let me = process_uids("probe")
+            .expect("harness: the process uid view")
+            .euid;
         let md = std::fs::symlink_metadata(foreign)
             .unwrap_or_else(|_| panic!("harness: NO DATA, {foreign} is absent"));
         assert!(
@@ -392,43 +397,48 @@ fn the_bed_build_takes_paths_and_checks_the_key_files() {
 }
 
 /// nv-stx7's finding on D9-1a: the owner rule is a pure function over the facts, so both halves hold in every
-/// environment. The owner comes from `/proc/self/status`, never from the owner of `/proc/self`.
+/// environment. The ids come from SEAM-13's one reader, `nv_stx_net::proc_ids` (the effective uid of the `Uid:` line;
+/// the owner of a `/proc` path is never used), and the rule is its `owner_rule` (INV-ID-58).
 #[cfg(feature = "bed-file-identity")]
 #[test]
 fn the_owner_rule_fails_closed_when_ownership_cannot_be_established() {
     const K: &str = "identity.files.service_key";
     const OVERFLOW: u32 = 65_534;
+    let ids = |euid, overflow| ProcessIds { euid, overflow };
     let facts = |owner| KeyFileFacts {
         regular: true,
         mode: 0o100_600,
         owner,
     };
     // PRESERVE: a mapped 0600 file owned by our own uid
-    assert_eq!(check_key_facts(facts(1001), 1001, OVERFLOW, K), Ok(()));
+    assert_eq!(check_key_facts(facts(1001), ids(1001, OVERFLOW), K), Ok(()));
     // DENY: our euid is the overflow uid (an unmapped user namespace), even with owner == euid
     assert_eq!(
-        check_key_facts(facts(OVERFLOW), OVERFLOW, OVERFLOW, K),
+        check_key_facts(facts(OVERFLOW), ids(OVERFLOW, OVERFLOW), K),
         Err(StorageConfigError::Field {
             key: K,
             rule: "cannot establish file ownership (this process's uid is unmapped)"
         })
     );
-    // DENY: a root-owned key when our euid is not 0 (the non-dumpable /proc/self case)
+    // DENY: a root-owned key when our euid is not 0 (a key another uid owns)
     assert_eq!(
-        check_key_facts(facts(0), 1001, OVERFLOW, K),
+        check_key_facts(facts(0), ids(1001, OVERFLOW), K),
         Err(StorageConfigError::Field {
             key: K,
             rule: "must be owned by storage's uid"
         })
     );
-    assert_eq!(owner_rule(0, 1001, OVERFLOW), Err(OwnerRefusal::Foreign));
     assert_eq!(
-        owner_rule(OVERFLOW, OVERFLOW, OVERFLOW),
+        proc_ids::owner_rule(0, ids(1001, OVERFLOW)),
+        Err(OwnerRefusal::NotOwner)
+    );
+    assert_eq!(
+        proc_ids::owner_rule(OVERFLOW, ids(OVERFLOW, OVERFLOW)),
         Err(OwnerRefusal::Unmapped)
     );
-    assert_eq!(owner_rule(1001, 1001, OVERFLOW), Ok(()));
+    assert_eq!(proc_ids::owner_rule(1001, ids(1001, OVERFLOW)), Ok(()));
     // the real view reads field 2 (the euid) of the Uid: line; independent oracle: rustix's geteuid
-    let (me, overflow) = read_process_uids().expect("harness: /proc readable");
+    let ProcessIds { euid: me, overflow } = proc_ids::current().expect("harness: /proc readable");
     assert_eq!(me, rustix::process::geteuid().as_raw());
     assert_ne!(overflow, 0, "the overflow uid is never root");
 }

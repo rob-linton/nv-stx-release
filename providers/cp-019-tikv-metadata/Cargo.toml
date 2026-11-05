@@ -11,7 +11,7 @@ workspace = true
 
 [package.metadata.nv-stx]
 seams-owned    = []
-seams-consumed = ["SEAM-03", "SEAM-04", "SEAM-13", "SEAM-14"]
+seams-consumed = ["SEAM-03", "SEAM-04", "SEAM-12", "SEAM-13", "SEAM-14"]
 layer          = "provider"
 role           = "provider"
 unsafe-policy  = "forbid"
@@ -45,6 +45,9 @@ tracing       = { workspace = true }   # SEAM-18: the adapter's invariant-break 
 # SEAM-03 0.21 OD-MD-29 (the XO's Q1 (b) ruling): optional, enabled only by `bed-config-source` below. SEAM-13
 # `names::VerifiedLeaf` is the bed source's trust-domain gate; serde/serde_json parse its one JSON file
 nv-stx-identity = { workspace = true, optional = true }
+# SEAM-13 0.24 (INV-ID-58): the bed source's key-file owner check takes this process's ids only from SEAM-13's one
+# reader `nv_stx_net::proc_ids` (L5 -> L2, downward); optional, enabled only by `bed-config-source` with the rest
+nv-stx-net      = { workspace = true, optional = true }
 serde           = { workspace = true, optional = true }
 serde_json      = { workspace = true, optional = true }
 
@@ -61,7 +64,7 @@ test-doubles = []
 # and no other feature of this crate enables it (`bed_source_feature_is_bed_only` checks this manifest); storage's
 # own `bed-config-source` feature forwards to it in a bed build only (D9-1b). It refuses to start unless the node's
 # verified trust domain is `dev-*` (C2). Evidence from a build with it never counts for T1-100 or a DoD row (C4)
-bed-config-source = ["dep:nv-stx-identity", "dep:serde", "dep:serde_json"]
+bed-config-source = ["dep:nv-stx-identity", "dep:nv-stx-net", "dep:serde", "dep:serde_json"]
 
 # WP-M0-11 test tooling (MASTER_PLAN §9.2.5: probes live under the real crate's examples/, never a product binary).
 # Dev-dependencies only: nothing here enters the CP-019 library or the nv-stx-storage artifact.

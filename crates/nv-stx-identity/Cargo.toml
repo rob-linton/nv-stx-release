@@ -27,6 +27,11 @@ nv-stx-types = { workspace = true }
 # SEAM-13 §3.10 (0.17): the admission-decision codec is a nvstx-dcbor-v1 COSE_Sign1 (SEAM-02 §3.16b); L2 -> L1, and
 # this crate names neither coset nor ciborium (deny.toml wrappers, INV-WS-57)
 nv-stx-dcbor = { workspace = true }
+# SEAM-13 §3.5 item 1 (0.24, INV-ID-58): the key store takes the process's uids from the one reader,
+# nv_stx_net::proc_ids; the allowed [same-layer] L2 edge identity -> net (net never depends on identity). The same
+# edge serves tests/ct_id_63_mgmt_tls.rs (SEAM-12 CT-NET-47, the production tls.mgmt server_config with this seam's
+# pinned client), which had it as a dev edge before 0.24
+nv-stx-net = { workspace = true }
 # SEAM-13 §3.3: `IdentityFloors.mode` is SEAM-19's `nv_stx_config::devmode::NodeMode` (§3.21; OD-DEP-29); L2 -> L1
 nv-stx-config = { workspace = true }
 aws-lc-rs = { workspace = true }
@@ -43,9 +48,6 @@ rcgen = { workspace = true }
 nv-stx-errors = { workspace = true }
 # tests/ct_id_63_mgmt_tls.rs only: the independent parser of the `mgmt` certificate fields (dependency-policy `[tool]`)
 x509-parser = { workspace = true }
-# tests/ct_id_63_mgmt_tls.rs only: SEAM-12 CT-NET-47, the production tls.mgmt server_config with this seam's pinned
-# client (the same-layer edge nv-stx-identity -> nv-stx-net is listed in layers.toml; a dev edge, no feature)
-nv-stx-net = { workspace = true }
 # examples/crypto-bench.rs only (WP-M0-10 task 4): Argon2id (OD-AUZ-03), MD5 (OD-S3-20) and two CRC32C candidates
 # (OD-PF-02 / OD-TR-03), which aws-lc-rs 1.18.2 lacks; no normal dependency of this crate changes
 argon2 = { workspace = true }

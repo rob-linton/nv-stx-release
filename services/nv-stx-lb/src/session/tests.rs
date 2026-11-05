@@ -19,6 +19,7 @@ use nv_stx_transport::local_ipc::seqpacket::SeqpacketListener;
 use super::*;
 use crate::admission::fixtures::{self, Bed, TTL_MS, write};
 use crate::config::IdentityFiles;
+use nv_stx_net::proc_ids::ProcessIds;
 
 #[path = "acceptor.rs"]
 pub(crate) mod acceptor;
@@ -29,15 +30,21 @@ use acceptor::{
 
 /// The uid view of a mapped process (as `config/tests.rs`): this process's own uid and an overflow uid that can never
 /// equal it, so every rule here is proven in every environment, the aarch64 ci leg's unmapped namespace included.
-pub(crate) fn mapped(key: &'static str) -> Result<(u32, u32), LbConfigError> {
-    let (me, _) = process_uids(key)?;
-    Ok((me, u32::MAX))
+pub(crate) fn mapped(key: &'static str) -> Result<ProcessIds, LbConfigError> {
+    let me = process_uids(key)?.euid;
+    Ok(ProcessIds {
+        euid: me,
+        overflow: u32::MAX,
+    })
 }
 
 /// A view in which this process runs as another uid than the one the kernel reports for it.
-fn another_uid(key: &'static str) -> Result<(u32, u32), LbConfigError> {
-    let (me, _) = process_uids(key)?;
-    Ok((me.wrapping_add(1), u32::MAX))
+fn another_uid(key: &'static str) -> Result<ProcessIds, LbConfigError> {
+    let me = process_uids(key)?.euid;
+    Ok(ProcessIds {
+        euid: me.wrapping_add(1),
+        overflow: u32::MAX,
+    })
 }
 
 pub(crate) fn params(budget_ms: u64) -> StartParams {
@@ -191,7 +198,7 @@ fn deny_a_storage_peer_running_as_another_uid() {
     let mut p = params(10_000);
     p.uids = another_uid;
     let (out, r) = run(&c, storage, script, p, None);
-    let (me, _) = process_uids("oracle").expect("harness: uid");
+    let me = process_uids("oracle").expect("harness: uid").euid;
     assert_eq!(out.err(), Some(SessionError::PeerUid { peer: me }));
     assert!(
         r.accepted && !r.hello_seen,
@@ -211,8 +218,18 @@ fn the_peer_uid_rule_fails_closed_on_an_unmapped_own_uid() {
         uid: me,
         gid: 5,
     };
-    let mapped_view: UidView = |_| Ok((ME, 65_534));
-    let unmapped_view: UidView = |_| Ok((ME, ME));
+    let mapped_view: UidView = |_| {
+        Ok(ProcessIds {
+            euid: ME,
+            overflow: 65_534,
+        })
+    };
+    let unmapped_view: UidView = |_| {
+        Ok(ProcessIds {
+            euid: ME,
+            overflow: ME,
+        })
+    };
     let unreadable: UidView = |k| Err(field(k, "unreadable"));
     assert_eq!(check_peer(cred, mapped_view), Ok(77));
     assert_eq!(

@@ -1,0 +1,310 @@
+//! The one reader of this process's uids for an "owned by this process" check (SEAM-13 §3.5 item 1, INV-ID-58).
+//!
+//! Every first-party check that a file or a peer belongs to this process takes its ids from here: the key store
+//! (`nv_stx_identity::keystore`, through its SEAM-13 names `check_owned_by_process` and `check_uid_is_process`),
+//! nv-stx-lb's bed key files, admission files and storage session `SO_PEERCRED` check (`session::check_peer`), this
+//! crate's bed file identity (`tls::bed_file`),
+//! nv-stx-storage's bed key files and its acceptor's `SO_PEERCRED` check, and CP-019's bed source key files
+//! (`bed_source::check_owner`). SEAM-01 CT-WS-64 (`cargo xtask
+//! check-layers`) refuses another raw reader in product code: this file is the only one that may name the two `/proc` paths and the `Uid:` key. It lives in
+//! nv-stx-net for layering: nv-stx-identity → nv-stx-net is an allowed same-layer edge, and the reverse would close a
+//! cycle.
+//!
+//! - [`current`] reads the effective uid (field 2 of the `Uid:` line of `/proc/self/status`) and the kernel overflow
+//!   uid (`/proc/sys/kernel/overflowuid`), and fails closed when either cannot be read or parsed.
+//! - [`owner_rule`] (pure) refuses first when the effective uid IS the overflow uid ([`OwnerRefusal::Unmapped`]), then
+//!   when the owner is another uid ([`OwnerRefusal::NotOwner`]). `SO_PEERCRED` uses it with the peer's uid as `owner`.
+//!
+//! Why the overflow comparison: in a user namespace with no uid map, every owner the kernel reports, root's and this
+//! process's own included, reads as the overflow uid (measured under `unshare -U` on kernel 7.0: `Uid: 65534 65534
+//! 65534 65534`, no `uid_map` line, `/etc/passwd` owned by 65534; nv-stx8's aarch64 runner showed the same), so an
+//! "owner == me" comparison alone passes for anyone's file. Why `Uid:` field 2 and never the owner of a `/proc` path:
+//! measured on kernel 7.0 with `stat -L`, which follows the `/proc/self` link as `std::fs::metadata` does,
+//! `/proc/self` keeps the effective uid as its owner even for a non-dumpable process, `/proc/self/status` turns
+//! root-owned for a non-dumpable process, and in an unmapped user namespace both read as 65534. Neither owner is used:
+//! the effective uid comes from field 2 of the `Uid:` line. The filesystem uid that file access uses equals the
+//! effective uid unless `setfsuid` is called, which nv-stx never does.
+//!
+//! No public bypass: [`ProcessIds`] is plain data, and every consumer takes its own view through [`current`] (a test
+//! view stays crate-private in the consumer). `parse` is crate-private, and CT-WS-64 refuses a `ProcessIds` struct
+//! literal in product code outside this file.
+//!
+//! SEAM-12 §3.19 (0.6) lists this module: `ProcessIds`, `parse` and `owner_rule` are pure, and `current` reads the two
+//! `/proc` files; the rule and its text are SEAM-13's.
+
+use core::fmt;
+
+/// The status file whose `Uid:` line gives the effective uid.
+const STATUS: &str = "/proc/self/status";
+
+/// What an unmapped uid reads as in this kernel.
+const OVERFLOWUID: &str = "/proc/sys/kernel/overflowuid";
+
+/// The ids an ownership check needs: this process's effective uid and the kernel's overflow uid.
+///
+/// Plain data: a value grants nothing by itself, since each consumer takes its own through [`current`]. Tests build
+/// simulated views (an unmapped namespace is `euid == overflow`).
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct ProcessIds {
+    /// The effective uid (field 2 of the `Uid:` line).
+    pub euid: u32,
+    /// `/proc/sys/kernel/overflowuid`.
+    pub overflow: u32,
+}
+
+/// Why the ids could not be read. Every case is a refusal (fail closed); each consumer maps it onto its own error.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+#[non_exhaustive]
+pub enum ProcIdsError {
+    /// `/proc/self/status` could not be read.
+    StatusUnreadable,
+    /// No single `Uid:` line with four numeric fields.
+    StatusMalformed,
+    /// `/proc/sys/kernel/overflowuid` could not be read.
+    OverflowUnreadable,
+    /// The overflow uid is empty or not a decimal `u32`.
+    OverflowMalformed,
+}
+
+impl fmt::Display for ProcIdsError {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.write_str(match self {
+            ProcIdsError::StatusUnreadable => "/proc/self/status is unreadable",
+            ProcIdsError::StatusMalformed => "no single well-formed Uid: line in /proc/self/status",
+            ProcIdsError::OverflowUnreadable => "/proc/sys/kernel/overflowuid is unreadable",
+            ProcIdsError::OverflowMalformed => "malformed /proc/sys/kernel/overflowuid",
+        })
+    }
+}
+
+impl std::error::Error for ProcIdsError {}
+
+/// Why [`owner_rule`] refused.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+#[non_exhaustive]
+pub enum OwnerRefusal {
+    /// The effective uid is the overflow uid: this process runs in a user namespace that does not map it, where every
+    /// owner reads as that uid, so ownership cannot be established.
+    Unmapped,
+    /// The owner is not this process's effective uid.
+    NotOwner,
+}
+
+impl fmt::Display for OwnerRefusal {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.write_str(match self {
+            OwnerRefusal::Unmapped => {
+                "the process uid is the overflow uid (an unmapped user namespace)"
+            }
+            OwnerRefusal::NotOwner => "not owned by the process uid",
+        })
+    }
+}
+
+impl std::error::Error for OwnerRefusal {}
+
+/// A decimal `u32` with no sign, no space and at least one digit.
+fn decimal(s: &str) -> Option<u32> {
+    if s.is_empty() || !s.bytes().all(|b| b.is_ascii_digit()) {
+        return None;
+    }
+    s.parse().ok()
+}
+
+/// The pure half of [`current`]: `status` is the text of `/proc/self/status`, `overflow` that of
+/// `/proc/sys/kernel/overflowuid`. It does not judge `euid == overflow`; that is [`owner_rule`]'s.
+pub(crate) fn parse(status: &str, overflow: &str) -> Result<ProcessIds, ProcIdsError> {
+    // SEAM-13 INV-ID-58: the effective uid is field 2 of the one Uid: line (real, effective, saved, filesystem)
+    let mut uid_lines = status.lines().filter_map(|l| l.strip_prefix("Uid:"));
+    let (Some(uids), None) = (uid_lines.next(), uid_lines.next()) else {
+        return Err(ProcIdsError::StatusMalformed);
+    };
+    let fields: Vec<&str> = uids.split_whitespace().collect();
+    // All four fields must be decimal, not only the one taken: a line that is not the kernel's format is refused.
+    let euid = match fields.as_slice() {
+        [real, effective, saved, filesystem]
+            if [real, saved, filesystem]
+                .iter()
+                .all(|f| decimal(f).is_some()) =>
+        {
+            decimal(effective)
+        }
+        _ => None,
+    }
+    .ok_or(ProcIdsError::StatusMalformed)?;
+    let overflow = decimal(overflow.trim()).ok_or(ProcIdsError::OverflowMalformed)?;
+    Ok(ProcessIds { euid, overflow })
+}
+
+/// This process's ids, read from `/proc/self/status` and `/proc/sys/kernel/overflowuid`.
+///
+/// # Errors
+/// [`ProcIdsError`] when either file cannot be read or parsed: the caller refuses (fails closed), never assumes.
+pub fn current() -> Result<ProcessIds, ProcIdsError> {
+    // SEAM-13 INV-ID-58: an unreadable or malformed source is a refusal, never a default uid
+    let status = std::fs::read_to_string(STATUS).map_err(|_| ProcIdsError::StatusUnreadable)?;
+    let overflow =
+        std::fs::read_to_string(OVERFLOWUID).map_err(|_| ProcIdsError::OverflowUnreadable)?;
+    parse(&status, &overflow)
+}
+
+/// Whether `owner` (a file's owner, or a peer's uid from `SO_PEERCRED`) is this process, under `ids`.
+///
+/// # Errors
+/// [`OwnerRefusal::Unmapped`] when `ids.euid == ids.overflow` (checked first, whatever the owner);
+/// [`OwnerRefusal::NotOwner`] when `owner != ids.euid`.
+pub fn owner_rule(owner: u32, ids: ProcessIds) -> Result<(), OwnerRefusal> {
+    // SEAM-13 INV-ID-58: where every owner reads as the overflow uid, no owner comparison means anything
+    if ids.euid == ids.overflow {
+        return Err(OwnerRefusal::Unmapped);
+    }
+    if owner != ids.euid {
+        return Err(OwnerRefusal::NotOwner);
+    }
+    Ok(())
+}
+
+/// SEAM-13 CT-ID-68 (0.24; INV-ID-58): the reader and the rule, both halves. The parse table and the owner rule are
+/// pure, so they hold in every environment; one test checks [`current`] against two independent oracles
+/// (`/proc/self/uid_map`, and the owner the kernel reports for a file this test creates).
+#[cfg(test)]
+mod ct_id_68 {
+    #![allow(clippy::unwrap_used, clippy::expect_used, clippy::panic)]
+    use super::*;
+
+    const fn ids(euid: u32, overflow: u32) -> ProcessIds {
+        ProcessIds { euid, overflow }
+    }
+
+    /// `parse` takes the effective uid (the second `Uid:` field), and refuses what it cannot read.
+    #[test]
+    fn ct_id_68_parse_reads_the_effective_uid_and_fails_closed() {
+        let p = parse(
+            "Name:\tx\nUid:\t1000\t2000\t3000\t4000\nGid:\t1\t1\t1\t1\n",
+            "65534\n",
+        )
+        .unwrap();
+        assert_eq!(p, ids(2000, 65_534));
+        for (status, overflow, want, what) in [
+            (
+                "Name:\tx\n",
+                "65534",
+                ProcIdsError::StatusMalformed,
+                "no Uid line",
+            ),
+            (
+                "Uid:\t1000\t2000\n",
+                "65534",
+                ProcIdsError::StatusMalformed,
+                "short Uid line",
+            ),
+            (
+                "Uid:\t1000\tx\t3000\t4000\n",
+                "65534",
+                ProcIdsError::StatusMalformed,
+                "non-numeric euid",
+            ),
+            (
+                "Uid:\t1000\t2000\tx\t4000\n",
+                "65534",
+                ProcIdsError::StatusMalformed,
+                "non-numeric field 3 (saved uid)",
+            ),
+            (
+                "Uid:\t1000\t+2000\t3000\t4000\n",
+                "65534",
+                ProcIdsError::StatusMalformed,
+                "signed euid",
+            ),
+            (
+                "Uid:\t1\t2\t3\t4\nUid:\t1\t2\t3\t4\n",
+                "65534",
+                ProcIdsError::StatusMalformed,
+                "two Uid lines",
+            ),
+            (
+                "Uid:\t1000\t2000\t3000\t4000\n",
+                "",
+                ProcIdsError::OverflowMalformed,
+                "empty overflowuid",
+            ),
+            (
+                "Uid:\t1000\t2000\t3000\t4000\n",
+                "-1",
+                ProcIdsError::OverflowMalformed,
+                "malformed overflowuid",
+            ),
+            (
+                "Uid:\t1000\t2000\t3000\t4000\n",
+                "garbage",
+                ProcIdsError::OverflowMalformed,
+                "non-numeric overflowuid",
+            ),
+        ] {
+            assert_eq!(parse(status, overflow), Err(want), "{what}");
+        }
+        // PRESERVE, the neighbour of the field-3 DENY: the same line with field 3 numeric parses.
+        assert_eq!(
+            parse("Uid:\t1000\t2000\t3000\t4000\n", "65534"),
+            Ok(ids(2000, 65_534))
+        );
+        // The unmapped view parses (it is a fact, not a format error); owner_rule is what refuses it.
+        let unmapped = parse("Uid:\t65534\t65534\t65534\t65534\n", "65534").unwrap();
+        assert_eq!(unmapped, ids(65_534, 65_534));
+        assert_eq!(owner_rule(65_534, unmapped), Err(OwnerRefusal::Unmapped));
+    }
+
+    /// The owner rule, both halves (the XO's two cases: the process uid is the overflow uid; a file's owner reads as
+    /// the overflow uid in a mapped namespace).
+    #[test]
+    fn ct_id_68_the_owner_rule() {
+        // DENY: unmapped, whatever the owner (root's file reads as 65534 there, as does our own); checked first
+        for owner in [65_534, 0, 1000] {
+            assert_eq!(
+                owner_rule(owner, ids(65_534, 65_534)),
+                Err(OwnerRefusal::Unmapped),
+                "owner {owner}"
+            );
+        }
+        // DENY: mapped, but not ours (root's, or an owner that reads as the overflow uid)
+        for owner in [0, 65_534] {
+            assert_eq!(
+                owner_rule(owner, ids(1000, 65_534)),
+                Err(OwnerRefusal::NotOwner),
+                "owner {owner}"
+            );
+        }
+        // PRESERVE: mapped and ours
+        assert_eq!(owner_rule(1000, ids(1000, 65_534)), Ok(()));
+    }
+
+    /// `current` against independent oracles. Both files are readable in every environment this runs in, so
+    /// `current` succeeds. With `/proc/self/uid_map` empty (an unmapped user namespace) the effective uid is the
+    /// overflow uid and the rule refuses any owner; with a map, the owner the kernel reports for a file this test just
+    /// created (its fsuid, read by `stat`, not through the status file) is accepted.
+    #[test]
+    fn ct_id_68_current_agrees_with_the_environment() {
+        use std::os::unix::fs::MetadataExt;
+        let unmapped_ns = std::fs::read_to_string("/proc/self/uid_map")
+            .expect("harness: /proc/self/uid_map")
+            .trim()
+            .is_empty();
+        let now = current().expect("harness: both /proc files are readable");
+        assert_eq!(now.euid == now.overflow, unmapped_ns, "{now:?}");
+        let f = std::env::temp_dir().join(format!("nvstx-ct-id-68-{}", std::process::id()));
+        let _ = std::fs::remove_file(&f);
+        std::fs::write(&f, b"x").expect("harness: scratch file");
+        let owner = std::fs::metadata(&f).expect("harness: stat").uid();
+        let _ = std::fs::remove_file(&f);
+        if unmapped_ns {
+            assert_eq!(owner_rule(owner, now), Err(OwnerRefusal::Unmapped));
+            assert_eq!(owner_rule(0, now), Err(OwnerRefusal::Unmapped));
+        } else {
+            assert_eq!(owner_rule(owner, now), Ok(()), "own file, {now:?}");
+            assert_eq!(
+                owner_rule(owner.wrapping_add(1), now),
+                Err(OwnerRefusal::NotOwner)
+            );
+        }
+    }
+}

@@ -10,6 +10,8 @@ use std::net::{IpAddr, SocketAddr};
 use std::path::{Component, Path, PathBuf};
 
 use nv_stx_config::effective::{ConfigError, EffectiveConfig};
+#[cfg(feature = "bed-file-identity")]
+use nv_stx_net::proc_ids::{self, OwnerRefusal, ProcessIds};
 use serde::Deserialize;
 
 /// SEAM-19 §3.9: the runtime directory.
@@ -287,60 +289,18 @@ fn pd_endpoints(raw: &[String]) -> Result<Vec<SocketAddr>, StorageConfigError> {
     Ok(out)
 }
 
-/// Why an owner cannot be accepted as this process's own (the shared rule of the private files and the acceptor's
-/// `SO_PEERCRED` check; nv-stx7's finding on D9-1a, mirroring nv-stx-lb's `check_key_facts`).
+/// Where the key-file check reads this process's view of uids, for the key it reports against: [`process_uids`] in the
+/// product; a test may pass another view of the same process (`config/tests.rs`). Crate-private, so no caller outside
+/// storage chooses the view (SEAM-13 §3.5 item 1: no public bypass).
 #[cfg(feature = "bed-file-identity")]
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
-pub(crate) enum OwnerRefusal {
-    /// This process's uid is the kernel overflow uid: it runs in a user namespace that does not map it, where every
-    /// unmapped owner (root's included) reads as that same uid, so ownership cannot be established.
-    Unmapped,
-    /// Another uid.
-    Foreign,
-}
+pub(crate) type UidView = fn(&'static str) -> Result<ProcessIds, StorageConfigError>;
 
-/// The owner rule, pure so that it holds in every environment: `owner` must be this process's effective uid `me`, and
-/// `me` must not be the kernel overflow uid (fail closed in an unmapped user namespace).
+/// This process's view, from SEAM-13's one reader ([`proc_ids::current`]): its effective uid and the kernel overflow
+/// uid, what an unmapped uid reads as. Either source unreadable or malformed refuses `key` (fail closed).
 #[cfg(feature = "bed-file-identity")]
-pub(crate) fn owner_rule(owner: u32, me: u32, overflow: u32) -> Result<(), OwnerRefusal> {
-    // SEAM-13 INV-ID-56: an owner that cannot be told apart from ours is never accepted (to switch to
-    // nv_stx_identity::keystore::check_owned_by_process once SEAM-13 0.24 merges)
-    if me == overflow {
-        return Err(OwnerRefusal::Unmapped);
-    }
-    if owner != me {
-        return Err(OwnerRefusal::Foreign);
-    }
-    Ok(())
-}
-
-/// This process's view of uids: its effective uid, from field 2 of the `Uid:` line of `/proc/self/status` (the owner of
-/// `/proc/self` would read as root for a non-dumpable process, which would let a root-owned key pass as ours), and the
-/// kernel overflow uid (`/proc/sys/kernel/overflowuid`), what an unmapped uid reads as. `None` when either is
-/// unreadable, which every caller refuses (fail closed).
-#[cfg(feature = "bed-file-identity")]
-pub(crate) fn read_process_uids() -> Option<(u32, u32)> {
-    let status = std::fs::read_to_string("/proc/self/status").ok()?;
-    let me = status
-        .lines()
-        .find_map(|l| l.strip_prefix("Uid:"))
-        .and_then(|ids| ids.split_whitespace().nth(1))
-        .and_then(|euid| euid.parse::<u32>().ok())?;
-    let overflow = std::fs::read_to_string("/proc/sys/kernel/overflowuid")
-        .ok()
-        .and_then(|s| s.trim().parse::<u32>().ok())?;
-    Some((me, overflow))
-}
-
-/// Where the key-file check reads this process's view of uids: `(me, overflow)` for the key it reports against.
-/// [`process_uids`] in the product; a test may pass another view of the same process (`config/tests.rs`).
-#[cfg(feature = "bed-file-identity")]
-pub(crate) type UidView = fn(&'static str) -> Result<(u32, u32), StorageConfigError>;
-
-/// [`read_process_uids`] as a configuration refusal for `key`.
-#[cfg(feature = "bed-file-identity")]
-pub(crate) fn process_uids(key: &'static str) -> Result<(u32, u32), StorageConfigError> {
-    read_process_uids().ok_or_else(|| field(key, "cannot read this process's uid view"))
+pub(crate) fn process_uids(key: &'static str) -> Result<ProcessIds, StorageConfigError> {
+    // SEAM-13 INV-ID-58: the process's ids come only from nv_stx_net::proc_ids, and a reader refusal refuses the key
+    proc_ids::current().map_err(|_| field(key, "cannot read this process's uid view"))
 }
 
 /// What [`check_key_facts`] judges about a private file, read without following a symlink.
@@ -355,12 +315,15 @@ pub(crate) struct KeyFileFacts {
     pub(crate) owner: u32,
 }
 
-/// The private-file rule, pure: a regular file, mode 0600 or tighter (no group or other bits), and [`owner_rule`].
+/// The private-file rule, pure so that it holds in every environment: a regular file, mode 0600 or tighter (no group or
+/// other bits), and SEAM-13's one owner rule ([`proc_ids::owner_rule`]) against `ids`. When the effective uid is the
+/// kernel overflow uid, this process runs in a user namespace that does not map it, where every owner the kernel
+/// reports (root's and this process's own included) reads as that same uid, so ownership cannot be established and the
+/// file is refused (fail closed).
 #[cfg(feature = "bed-file-identity")]
 pub(crate) fn check_key_facts(
     f: KeyFileFacts,
-    me: u32,
-    overflow: u32,
+    ids: ProcessIds,
     key: &'static str,
 ) -> Result<(), StorageConfigError> {
     if !f.regular {
@@ -369,13 +332,14 @@ pub(crate) fn check_key_facts(
     if f.mode & 0o077 != 0 {
         return Err(field(key, "must be mode 0600 or tighter"));
     }
-    match owner_rule(f.owner, me, overflow) {
+    // SEAM-13 INV-ID-58: the one owner rule, the unmapped refusal first; any refusal refuses the file
+    match proc_ids::owner_rule(f.owner, ids) {
         Ok(()) => Ok(()),
-        Err(OwnerRefusal::Unmapped) => Err(field(
+        Err(OwnerRefusal::NotOwner) => Err(field(key, "must be owned by storage's uid")),
+        Err(_) => Err(field(
             key,
             "cannot establish file ownership (this process's uid is unmapped)",
         )),
-        Err(OwnerRefusal::Foreign) => Err(field(key, "must be owned by storage's uid")),
     }
 }
 
@@ -384,13 +348,13 @@ pub(crate) fn check_key_facts(
 fn private_key_file(p: &Path, key: &'static str, uids: UidView) -> Result<(), StorageConfigError> {
     use std::os::unix::fs::MetadataExt;
     let md = std::fs::symlink_metadata(p).map_err(|_| field(key, "cannot be read"))?;
-    let (me, overflow) = uids(key)?;
+    let ids = uids(key)?;
     let facts = KeyFileFacts {
         regular: md.file_type().is_file(),
         mode: md.mode(),
         owner: md.uid(),
     };
-    check_key_facts(facts, me, overflow, key)
+    check_key_facts(facts, ids, key)
 }
 
 /// Reads and validates storage's effective configuration (SEAM-19 §3.10, `nv-stx.storage-config.v1`), with this

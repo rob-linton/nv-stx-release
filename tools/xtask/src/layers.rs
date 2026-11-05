@@ -573,6 +573,18 @@ pub fn check(ws: &Workspace, layers: &Layers) -> Findings {
                 f.err(format!("INV-WS-40: {}: {rel}: {e}", p.name));
             }
         }
+        // SEAM-13 INV-ID-58: the process's uids are read only by nv_stx_net::proc_ids (SEAM-01 CT-WS-64, 0.55)
+        let shown = p
+            .dir
+            .strip_prefix(&ws.root)
+            .map(|d| d.to_string_lossy().into_owned())
+            .unwrap_or_else(|_| p.dir.to_string_lossy().into_owned());
+        // (the walked files and every file they reach through `include!` or `#[path]`, one function the tests call)
+        for e in
+            proc_self_reader_findings(&p.name, layers.layer_of(&p.name), &shown, &p.dir, &files)
+        {
+            f.err(e);
+        }
         // SEAM-01 INV-WS-40: `include!` and `#[path]` targets of any extension are compiled, so the same scans read
         // them; a computed include, an out-of-package include in product code and a missing target are refused
         // (0.43, follow-up G)
@@ -611,7 +623,7 @@ pub fn check(ws: &Workspace, layers: &Layers) -> Findings {
             for e in errs {
                 f.err(format!("INV-WS-40: {}: {rel}: {e}", p.name));
             }
-            for (target, ttext) in &reached {
+            for (target, ttext, _) in &reached {
                 let shown = target.display();
                 let own = scanned.get(target);
                 // the kernel-only scan does not depend on the file's kind, so a walked file is already covered
@@ -869,21 +881,32 @@ fn literal_at(raw: &str, at: usize, what: &'static str) -> IncludeSite {
     }
 }
 
-/// Follows the `include!`/`#[path]` targets of `file` (text `raw`) recursively and returns every reached file as
-/// (canonical path, text), with the refusals: a computed site, a renamed `include` macro, a `#[path]` in an inline
-/// module, a missing or unreadable target, and, when `product`, a target outside `pkg_dir`. A reached file inherits
-/// `product` from the file that includes it (SEAM-01 0.43, INV-WS-40). Every reached file's out-of-line `mod x;`
-/// children ([`module_children`]) are reached too, recursively, under the same checks (0.53).
+/// One file reached by [`follow_includes`]: (canonical path, text, every site that reaches it as (the file holding
+/// the site, `"include!"`, `"#[path]"` or `"mod"`)). A file is read and followed once, but every reaching site is
+/// kept, so a rule that depends on how a file is pulled in (CT-WS-64: `include!` compiles a test-only file into its
+/// includer, a `#[cfg(test)] #[path]` module or `mod x;` child does not) sees each route (SEAM-01 0.55).
+pub type ReachedFile = (
+    std::path::PathBuf,
+    String,
+    Vec<(std::path::PathBuf, &'static str)>,
+);
+
+/// Follows the `include!`/`#[path]` targets of `file` (text `raw`) recursively and returns every reached file as a
+/// [`ReachedFile`], with the refusals: a computed site, a renamed `include` macro, a `#[path]` in an inline module, a
+/// missing or unreadable target, and, when `product`, a target outside `pkg_dir`. A reached file inherits `product`
+/// from the file that includes it (SEAM-01 0.43, INV-WS-40). Every reached file's out-of-line `mod x;` children
+/// ([`module_children`]) are reached too, recursively, under the same checks (0.53), with the route `"mod"`.
 pub fn follow_includes(
     pkg_dir: &Path,
     file: &Path,
     raw: &str,
     product: bool,
-) -> (Vec<(std::path::PathBuf, String)>, Vec<String>) {
-    let mut reached = Vec::new();
+) -> (Vec<ReachedFile>, Vec<String>) {
+    let mut reached: Vec<ReachedFile> = Vec::new();
     let mut errs = Vec::new();
     let root = std::fs::canonicalize(pkg_dir).unwrap_or_else(|_| pkg_dir.to_path_buf());
-    let mut seen = BTreeSet::new();
+    // canonical path -> index into `reached` (usize::MAX for a target refused as unreadable)
+    let mut seen: BTreeMap<std::path::PathBuf, usize> = BTreeMap::new();
     // (file, text, how its `mod x;` children resolve: None for the walked file itself, whose children the main
     // walk and `target_module_files` read; Some((resolution path, owns its directory)) for a reached file)
     type Entry = (
@@ -915,19 +938,27 @@ pub fn follow_includes(
                     ));
                     continue;
                 }
-                if !seen.insert(canon.clone()) {
+                // a file already reached gains this child declaration as another route
+                if let Some(&k) = seen.get(&canon) {
+                    if let Some(r) = reached.get_mut(k) {
+                        r.2.push((from.clone(), "mod"));
+                    }
                     continue;
                 }
                 match read(&canon) {
                     Ok(t) => {
-                        reached.push((canon.clone(), t.clone()));
+                        seen.insert(canon.clone(), reached.len());
+                        reached.push((canon.clone(), t.clone(), vec![(from.clone(), "mod")]));
                         stack.push((canon, t, Some((child, child_owns))));
                     }
-                    Err(_) => errs.push(format!(
-                        "`mod` child {} of {} is not readable (fail closed)",
-                        child.display(),
-                        from.display()
-                    )),
+                    Err(_) => {
+                        seen.insert(canon, usize::MAX);
+                        errs.push(format!(
+                            "`mod` child {} of {} is not readable (fail closed)",
+                            child.display(),
+                            from.display()
+                        ));
+                    }
                 }
             }
         }
@@ -974,20 +1005,29 @@ pub fn follow_includes(
                 ));
                 continue;
             }
-            if !seen.insert(target.clone()) {
+            // a file already reached gains this site as another route, and is not read or followed again (an
+            // unreadable one is refused once)
+            if let Some(&k) = seen.get(&target) {
+                if let Some(r) = reached.get_mut(k) {
+                    r.2.push((from.clone(), what));
+                }
                 continue;
             }
             match read(&target) {
                 Ok(t) => {
-                    reached.push((target.clone(), t.clone()));
+                    seen.insert(target.clone(), reached.len());
+                    reached.push((target.clone(), t.clone(), vec![(from.clone(), what)]));
                     // a `#[path]` target and an `include!`d file both resolve their children beside themselves
                     let at = dir.join(&lit);
                     stack.push((target, t, Some((at, true))));
                 }
-                Err(_) => errs.push(format!(
-                    "{what} \"{lit}\" in {} names no readable file (fail closed)",
-                    from.display()
-                )),
+                Err(_) => {
+                    seen.insert(target, usize::MAX);
+                    errs.push(format!(
+                        "{what} \"{lit}\" in {} names no readable file (fail closed)",
+                        from.display()
+                    ));
+                }
             }
         }
     }
@@ -4691,6 +4731,16 @@ fn renames_beyond_generic_args(code: &str, ty: &str) -> bool {
         })
 }
 
+/// CT-WS-64's rename pattern for `ty`, a regex so that each site's offset can be reported: a `use` (or qualified-path)
+/// `Ty as`, a grouped self-rename `Ty::{self as X}` (the form SEAM-01 0.62 added to [`renames`]), and a type alias
+/// `type X = path::Ty` (with generics on the alias). [`renames`] itself reads aliases with their brackets since SEAM-01
+/// 0.62 (#644); CT-WS-64 keeps this regex, so an alias form only [`renames`] reads is a named CT-WS-64 evasion.
+fn rename_pattern(ty: &str) -> String {
+    format!(
+        r"\b{ty}\s+as\b|\b{ty}\s*::\s*\{{[^;]*\bself\s+as\b|\btype\s+[A-Za-z_][A-Za-z0-9_]*\s*(?:<[^>]*>)?\s*=\s*[A-Za-z0-9_:]*\b{ty}\b"
+    )
+}
+
 /// The kernel-only constructors of SEAM-02 (INV-DM-32, OD-DM-17; CT-DM-12), as (type, associated function).
 pub const KERNEL_ONLY_CONSTRUCTORS: &[(&str, &str)] = &[
     ("RequestContext", "mint"),
@@ -4894,6 +4944,515 @@ pub fn kms_module_violations(src: &str, modules: &[String]) -> Vec<String> {
         }
     }
     v
+}
+
+/// The package and file of SEAM-13's one process-uid reader, `nv_stx_net::proc_ids` (SEAM-13 §3.5 item 1, INV-ID-58;
+/// SEAM-01 §3.21 `check-layers`, CT-WS-64, 0.55). It is the only product file allowed the forms below.
+pub const PROC_IDS_PACKAGE: &str = "nv-stx-net";
+/// [`PROC_IDS_PACKAGE`]'s reader file, relative to the package directory.
+pub const PROC_IDS_FILE: &str = "src/proc_ids.rs";
+/// The one allowlisted file, relative to the repository root (`ct_ws_64_the_allowlist_is_one_real_file`).
+pub const PROC_IDS_READER: &str = "crates/nv-stx-net/src/proc_ids.rs";
+
+/// The string literals (plain, raw, byte or C, compared after unescaping) that mean "this code reads the process's
+/// uids itself": the status file and its `Uid:` key, the overflow uid, and `/proc/self` (whose owner was the old
+/// fail-open idiom). A longer literal that merely contains one (a harness message, `/proc/self/fd`) is not refused.
+pub const PROC_SELF_LITERALS: &[&str] = &[
+    "/proc/self/status",
+    "/proc/sys/kernel/overflowuid",
+    "Uid:",
+    "/proc/self",
+    "/proc/self/",
+];
+
+/// Every string literal of `src` outside comments, as (byte offset of its first byte, including any `b`/`r`/`c` prefix;
+/// its content, unescaped). Comments are skipped and literals kept at their source offsets, so an offset can be tested
+/// against [`cfg_test_spans`], which runs on [`scan_code`] (same offsets). Handles `"…"`, `b"…"`, `c"…"`, raw `r"…"`,
+/// `r#"…"#`, `br…`, `cr…`, char literals (so `'"'` opens no string) and lifetimes (SEAM-01 0.55, CT-WS-64).
+pub fn proc_self_string_literals(src: &str) -> Vec<(usize, String)> {
+    literals(src)
+        .into_iter()
+        .filter(|(_, _, ch)| !ch)
+        .map(|(at, text, _)| (at, text))
+        .collect()
+}
+
+/// [`proc_self_string_literals`] plus the char literals (unescaped), in source order, as (offset, content, is a char
+/// literal). `concat!` takes both, so its join reads both (CT-WS-64 (e)).
+fn literals(src: &str) -> Vec<(usize, String, bool)> {
+    let b = src.as_bytes();
+    let n = b.len();
+    let mut out = Vec::new();
+    let mut i = 0;
+    let ident = |k: usize| k > 0 && (b[k - 1].is_ascii_alphanumeric() || b[k - 1] == b'_');
+    while i < n {
+        let c = b[i];
+        if c == b'/' && b.get(i + 1) == Some(&b'/') {
+            while i < n && b[i] != b'\n' {
+                i += 1;
+            }
+            continue;
+        }
+        if c == b'/' && b.get(i + 1) == Some(&b'*') {
+            let mut depth = 0usize;
+            while i < n {
+                if b[i] == b'/' && b.get(i + 1) == Some(&b'*') {
+                    depth += 1;
+                    i += 2;
+                } else if b[i] == b'*' && b.get(i + 1) == Some(&b'/') {
+                    depth = depth.saturating_sub(1);
+                    i += 2;
+                    if depth == 0 {
+                        break;
+                    }
+                } else {
+                    i += 1;
+                }
+            }
+            continue;
+        }
+        // an optional `b` or `c` prefix, then an optional `r`, then the hashes of a raw string; a letter inside an
+        // identifier (`crate`, `for"`) starts no literal
+        let start = i;
+        let fresh = !ident(i);
+        let prefixed =
+            fresh && (c == b'b' || c == b'c') && matches!(b.get(i + 1), Some(b'"' | b'r'));
+        let j = if prefixed { i + 1 } else { i };
+        if fresh && b.get(j) == Some(&b'r') {
+            let mut k = j + 1;
+            while k < n && b[k] == b'#' {
+                k += 1;
+            }
+            if b.get(k) == Some(&b'"') {
+                let hashes = k - (j + 1);
+                let body = k + 1;
+                let closes = |e: usize| {
+                    b[e] == b'"'
+                        && b.get(e + 1..e + 1 + hashes)
+                            .is_some_and(|h| h.iter().all(|&x| x == b'#'))
+                };
+                let mut e = body;
+                while e < n && !closes(e) {
+                    e += 1;
+                }
+                out.push((
+                    start,
+                    String::from_utf8_lossy(&b[body..e]).into_owned(),
+                    false,
+                ));
+                i = (e + 1 + hashes).min(n);
+                continue;
+            }
+            // `r#ident` (a raw identifier), `br`/`cr` as an identifier, or a plain `r`: code
+            i = j + 1;
+            continue;
+        }
+        if b.get(j) == Some(&b'"') {
+            let (text, end) = unescape_string(b, j + 1);
+            out.push((start, text, false));
+            i = end;
+            continue;
+        }
+        if c == b'\'' {
+            // a char literal ('x', '\n', '\'', '\u{..}', a multi-byte char) or a lifetime ('a)
+            let close = if b.get(i + 1) == Some(&b'\\') {
+                b.get(i + 3..)
+                    .unwrap_or_default()
+                    .iter()
+                    .take(10)
+                    .position(|&x| x == b'\'')
+                    .map(|p| i + 3 + p)
+            } else {
+                let len = b.get(i + 1).map_or(1, |&f| utf8_char_len(f));
+                (b.get(i + 1 + len) == Some(&b'\'')).then_some(i + 1 + len)
+            };
+            if let Some(e) = close {
+                // the content: an escape is unescaped as in a string (`'\''`, `'\x66'`, `'\u{66}'`), else read as is
+                let inner = &b[i + 1..e];
+                let text = if inner.first() == Some(&b'\\') {
+                    let mut quoted = inner.to_vec();
+                    quoted.push(b'"');
+                    unescape_string(&quoted, 0).0
+                } else {
+                    String::from_utf8_lossy(inner).into_owned()
+                };
+                out.push((start, text, true));
+            }
+            i = close.map_or(i + 1, |e| e + 1);
+            continue;
+        }
+        i += 1;
+    }
+    out
+}
+
+fn utf8_char_len(first: u8) -> usize {
+    match first {
+        0x00..=0x7f => 1,
+        0xc0..=0xdf => 2,
+        0xe0..=0xef => 3,
+        _ => 4,
+    }
+}
+
+/// The content of a non-raw string literal whose body starts at `from`, unescaped (`\n`, `\t`, `\r`, `\0`, `\\`, `\'`,
+/// `\"`, `\xHH`, `\u{…}`, and a line continuation), with the offset just past its closing quote.
+fn unescape_string(b: &[u8], from: usize) -> (String, usize) {
+    let n = b.len();
+    let mut bytes = Vec::new();
+    let mut i = from;
+    while i < n && b[i] != b'"' {
+        if b[i] != b'\\' || i + 1 >= n {
+            bytes.push(b[i]);
+            i += 1;
+            continue;
+        }
+        let e = b[i + 1];
+        i += 2;
+        match e {
+            b'n' => bytes.push(b'\n'),
+            b't' => bytes.push(b'\t'),
+            b'r' => bytes.push(b'\r'),
+            b'0' => bytes.push(0),
+            b'\\' | b'\'' | b'"' => bytes.push(e),
+            b'x' => {
+                let hex = b.get(i..i + 2).and_then(|h| std::str::from_utf8(h).ok());
+                match hex.and_then(|h| u8::from_str_radix(h, 16).ok()) {
+                    Some(v) => {
+                        bytes.extend(char::from(v).to_string().as_bytes());
+                        i += 2;
+                    }
+                    None => bytes.extend_from_slice(b"\\x"),
+                }
+            }
+            b'u' if b.get(i) == Some(&b'{') => {
+                let close = b[i..].iter().position(|&x| x == b'}').map(|p| i + p);
+                let ch = close
+                    .and_then(|c| std::str::from_utf8(&b[i + 1..c]).ok())
+                    .and_then(|h| u32::from_str_radix(&h.replace('_', ""), 16).ok())
+                    .and_then(char::from_u32);
+                match (ch, close) {
+                    (Some(ch), Some(c)) => {
+                        bytes.extend(ch.to_string().as_bytes());
+                        i = c + 1;
+                    }
+                    _ => bytes.extend_from_slice(b"\\u"),
+                }
+            }
+            b'\n' | b'\r' => {
+                while i < n && b[i].is_ascii_whitespace() {
+                    i += 1;
+                }
+            }
+            other => {
+                bytes.push(b'\\');
+                bytes.push(other);
+            }
+        }
+    }
+    (String::from_utf8_lossy(&bytes).into_owned(), (i + 1).min(n))
+}
+
+/// Every `concat!` invocation of `code` (the stripped text, offsets equal to `src`'s), as (offset of `concat`, the
+/// string and char literals between its delimiters joined in source order, unescaped). The closing delimiter is found
+/// by depth on the stripped text, where literal contents are blank; an unbalanced invocation runs to the end (fail
+/// closed). A computed piece (`env!`, `stringify!`, an integer or bool) adds nothing, and a nested macro's literal
+/// arguments join too (CT-WS-64 (e)).
+fn concat_joins(code: &str, src: &str) -> Vec<(usize, String)> {
+    let Ok(re) = Regex::new(r"\bconcat\s*!\s*[\(\[\{]") else {
+        return Vec::new();
+    };
+    let lits = literals(src);
+    let b = code.as_bytes();
+    re.find_iter(code)
+        .map(|m| {
+            let open = m.end() - 1;
+            let mut depth = 0usize;
+            let mut end = b.len();
+            for (k, &c) in b.iter().enumerate().skip(open) {
+                match c {
+                    b'(' | b'[' | b'{' => depth += 1,
+                    b')' | b']' | b'}' => {
+                        depth = depth.saturating_sub(1);
+                        if depth == 0 {
+                            end = k;
+                            break;
+                        }
+                    }
+                    _ => {}
+                }
+            }
+            let joined = lits
+                .iter()
+                .filter(|(at, _, _)| open < *at && *at < end)
+                .map(|(_, text, _)| text.as_str())
+                .collect();
+            (m.start(), joined)
+        })
+        .collect()
+}
+
+/// The CT-WS-64 sites of one file of package `pkg` (`rel` relative to the package directory), as (1-based line,
+/// what was found). Exempt: the allowlisted reader, dev targets (`tests/`, `benches/`, `examples/`), a test-only
+/// `src/` file and any site inside an inline `#[cfg(test)]` item, so tests may read `/proc` as an independent oracle
+/// and build simulated `ProcessIds`. Refused elsewhere (SEAM-01 §3.21 `check-layers`):
+/// - a [`PROC_SELF_LITERALS`] literal (plain, raw, byte or C, after unescaping);
+/// - a `ProcessIds` struct literal or `impl` block (every product `ProcessIds` comes from `proc_ids::current()`), and
+///   `proc_ids::parse`;
+/// - (0.55 rev 7, nv-stx's N2 (c)) a rename, `ProcessIds as …` (also a qualified path `<ProcessIds as Tr>`) or a type
+///   alias `type X = …ProcessIds`, and (rev 16) a grouped `ProcessIds::{self as …}` ([`rename_pattern`], the regex
+///   form of the pre-0.62 [`renames`] plus its `{self as}` case), since a renamed path escapes the name scan;
+/// - (d) the forms above with any Pattern_White_Space between their tokens ([`scan_code`]'s
+///   [`crate::util::map_rust_whitespace`], one space per byte, since SEAM-01 0.53);
+/// - (e) a `concat!` whose string and char literals join to a [`PROC_SELF_LITERALS`] entry or to any text starting
+///   with `/proc/self`. That prefix rule is wider than the plain-literal rule on purpose: the literal
+///   `"/proc/self/fd"` passes, `concat!("/proc/sel", "f/fd")` is refused, since a split path exists only to hide;
+/// - (f) a field write `.euid =` or `.overflow =`, compound assignments (`^=`, `&=`, `<<=`, …) included, on any
+///   type with a field of that name (a comparison `==`, `!=`, `<=`, `>=`, a match arm's `=>` and a read pass);
+/// - (0.55 rev 10, U1) any trait impl for `ProcessIds` (`impl Tr for ProcessIds where Self: Sized { .. }`), whose
+///   `Self { .. }` builds one with no `ProcessIds {` in sight; (rev 11) also with a parenthesised self type
+///   (`for (ProcessIds)`) or a root path (`for ::nv_stx_net::proc_ids::ProcessIds`);
+/// - (rev 11) any inherent impl of `ProcessIds` (`impl ProcessIds where Self: Sized { .. }`, `impl (ProcessIds) {`),
+///   which only nv-stx-net itself can write;
+/// - (0.55 rev 10, U2) a renamed `concat` macro (`use std::concat as cc;`), which the (e) join cannot follow.
+///
+/// [`proc_self_reader_findings`] adds the files reached through `include!` and `#[path]` ((a), (b)).
+///
+/// A heuristic, not a security boundary. Named evasions (SEAM-01 §3.21): `format!("/proc/{}/status", pid)` and any
+/// runtime-built path (`push_str`, `[..].concat()`, `Path::join`); `/proc/thread-self`; a computed `strip_prefix`
+/// key; `rustix`/libc `getuid`/`geteuid`; a write through `&mut ids.euid` or `std::mem::swap`, or a function taking
+/// `&mut ProcessIds`; a `ProcessIds` built by a function in another crate behind a trait; a `macro_rules!` struct
+/// literal through a metavariable (`m!(ProcessIds)` with a `$t { euid: 0, overflow: 0 }` transcriber), and (U3) a
+/// `concat!` fed by `macro_rules!` metavariables (`macro_rules! j { ($($s:literal),*) => { concat!($($s),*) } }`
+/// with `j!("/proc/se", "lf/status")`), whose pieces sit at the call site, not inside the `concat!`; a generic or
+/// parenthesised alias (`type Id<T> = T;` then `Id::<ProcessIds> { … }`, `type I = (ProcessIds);`); a path from
+/// `include_str!`, `env!` or `option_env!`, and a `stringify!` piece in `concat!`; `unsafe` `transmute` or
+/// `mem::zeroed` into `ProcessIds` (only in unsafe-allowlisted crates). The sealed constructor (private fields) is the
+/// follow-up.
+pub fn proc_self_reader_violations(
+    pkg: &str,
+    rel: &str,
+    src: &str,
+    test_only_file: bool,
+) -> Vec<(usize, String)> {
+    if (pkg == PROC_IDS_PACKAGE && rel == PROC_IDS_FILE) || is_dev_target(rel) || test_only_file {
+        return Vec::new();
+    }
+    // SEAM-13 INV-ID-58: Pattern_White_Space before the spans and every regex, one space per byte (CT-WS-64 (d)):
+    // the shared `scan_code` maps it through `util::map_rust_whitespace` since SEAM-01 0.53 (#614), so offsets and
+    // `cfg_test_spans` stay aligned with the source
+    let code = scan_code(src);
+    let spans = cfg_test_spans(&code);
+    let in_test = |at: usize| spans.iter().any(|&(s, e)| s <= at && at <= e);
+    let line = |at: usize| {
+        src.as_bytes()
+            .iter()
+            .take(at)
+            .filter(|&&c| c == b'\n')
+            .count()
+            + 1
+    };
+    let mut v = Vec::new();
+    for (at, text) in proc_self_string_literals(src) {
+        if PROC_SELF_LITERALS.contains(&text.as_str()) && !in_test(at) {
+            v.push((line(at), format!("the string literal {text:?}")));
+        }
+    }
+    // (e) a path split across `concat!` pieces, reported on the `concat!` line
+    for (at, joined) in concat_joins(&code, src) {
+        let hides =
+            PROC_SELF_LITERALS.contains(&joined.as_str()) || joined.starts_with("/proc/self");
+        if hides && !in_test(at) {
+            v.push((line(at), format!("a concat! joining to {joined:?}")));
+        }
+    }
+    // `ProcessIds {` builds or names a value of the type (a struct literal, a pattern, an `impl` block whose `Self { .. }`
+    // would build one); a return type `-> ProcessIds {` (group 1) builds nothing and passes
+    let rename = format!("()(?:{})", rename_pattern("ProcessIds"));
+    let forms = [
+        (
+            r"(->\s*)?(?:[A-Za-z0-9_]+\s*::\s*)*\bProcessIds\s*\{",
+            "a ProcessIds struct literal or impl block",
+        ),
+        (r"()\bproc_ids\s*::\s*parse\b", "proc_ids::parse"),
+        (r"()\bproc_ids\s*::\s*\{[^}]*\bparse\b", "proc_ids::parse"),
+        // (c) a renamed path escapes the name scan (`rename_pattern`)
+        (
+            rename.as_str(),
+            "a ProcessIds rename (`as` or a type alias)",
+        ),
+        // (f) an assignment or compound assignment to the field, never a comparison (`==`, `!=`, `<=`, `>=`) or a
+        // match arm's `=>` (a guard `if ids.overflow => …`)
+        (
+            r"()\.\s*(?:euid|overflow)\b\s*(?:<<|>>|[-+*/%^&|])?=(?:[^=>]|$)",
+            "a write to a ProcessIds field (.euid or .overflow)",
+        ),
+        // (0.55 rev 10, U1) any trait impl for the type, `where` clause or not: `Self { .. }` inside it builds one
+        // with no `ProcessIds {` in sight (the `sealed_ctor_sites` "an impl for the type" shape). (rev 11, CYW r16
+        // P1) The self type may be parenthesised, `for (ProcessIds)`, or start at the root, `for ::krate::ProcessIds`
+        (
+            r"()\bimpl\b[^{;]*\bfor\b[\s(:]*(?:[A-Za-z0-9_]+\s*::\s*)*ProcessIds\b",
+            "a trait impl for ProcessIds",
+        ),
+        // (rev 11, CYW r16 P2) an inherent impl, `impl ProcessIds where Self: Sized { .. }` or `impl (ProcessIds) {`,
+        // whose `Self { .. }` the struct-literal form cannot see (only nv-stx-net may write one: E0116 elsewhere)
+        (
+            r"()\bimpl\b\s*(?:<[^<>{;]*>)?[\s(:]*(?:[A-Za-z0-9_]+\s*::\s*)*ProcessIds\b",
+            "an inherent impl of ProcessIds",
+        ),
+        // (0.55 rev 10, U2) a renamed `concat` macro: the (e) join finds `concat!` by name, so it cannot follow the
+        // alias (the rename refusal INV-WS-40 applies to `include`)
+        (
+            r"()\bconcat\s+as\b",
+            "a concat rename (`use … concat as …`)",
+        ),
+    ];
+    for (pat, what) in forms {
+        if let Ok(re) = Regex::new(pat) {
+            for c in re.captures_iter(&code) {
+                let (Some(m), returns) = (c.get(0), c.get(1).is_some_and(|g| !g.is_empty())) else {
+                    continue;
+                };
+                if !returns && !in_test(m.start()) {
+                    v.push((line(m.start()), what.to_owned()));
+                }
+            }
+        }
+    }
+    v.sort();
+    v.dedup();
+    v
+}
+
+/// What a walked file of a package is, for CT-WS-64's reached-file rule.
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum WalkedKind {
+    /// A `src/` file a product build compiles.
+    Product,
+    /// A `src/` file only `#[cfg(test)]` builds compile ([`test_only_src_files`]).
+    TestOnly,
+    /// A dev target: `tests/`, `benches/`, `examples/`.
+    Dev,
+}
+
+/// CT-WS-64 over one package at `dir`: every product file outside [`PROC_IDS_READER`] in a package outside layer `T`
+/// (test tooling, never an `[artifacts]` edge), and every file a product file reaches through `include!` or `#[path]`
+/// (nv-stx's N2 (a), (b); 0.55 rev 7). `files` are (path relative to the package directory, source), as `check`
+/// collects them; `shown` is the package directory relative to the repository root. `check` calls this one function,
+/// and so do the tests, on a package on disk.
+///
+/// The per-reached-file rule, for each file a product (walked, not test-only) `src/` file `rel` reaches, through a
+/// site in product code (`rel` itself, or a file this rule reads as product):
+/// - not a walked file (`.inc`, `.txt`, outside `src/`): read as product under `rel`, so `proc_ids.rs` may include a
+///   helper and `include!("proc_ids.rs")` from `bind.rs` is refused;
+/// - a walked dev target (`#[path = "../tests/x.rs"]`): read as product;
+/// - a walked test-only `src/` file: read as product when an `include!` reaches it. A `#[path]` site in a walked
+///   product file is a module declaration whose `#[cfg(test)]` [`test_only_src_files`] already resolved (the real
+///   tree's `#[cfg(test)] #[path = "bed_source_tests.rs"] mod tests;`), so it is not; a `#[path]` site in any other
+///   file (one [`test_only_src_files`] does not read as product) is read as product, failing closed;
+/// - a walked product file: skipped, since it is scanned, and follows its own sites, as an includer itself; except
+///   the reader [`PROC_IDS_FILE`], which is exempt only as itself, so another file pulling it in is refused.
+///
+/// Since SEAM-01 0.53 [`follow_includes`] also reaches the out-of-line `mod x;` children of every reached file, with
+/// the route `"mod"` (never of the walked file itself, whose children the walk reads). A `"mod"` site is in a reached
+/// file, so the rules above apply to it as to a `#[path]` site in a file that is not a walked product file: a child
+/// reached from a file read as product is read as product, even a walked test-only child (fail closed).
+///
+/// The sites of a file are read with one kind per file: an `include!` inside an inline `#[cfg(test)]` item of a
+/// product file is read as product (a fail-closed limit, not an evasion).
+pub fn proc_self_reader_findings(
+    pkg: &str,
+    layer: Option<&str>,
+    shown: &str,
+    dir: &Path,
+    files: &[(String, String)],
+) -> Vec<String> {
+    if layer == Some("T") {
+        return Vec::new();
+    }
+    let test_only = test_only_src_files(files);
+    let finding = |at: &str, line: usize, what: &str| {
+        format!(
+            "INV-ID-58 (SEAM-13, CT-WS-64): {at}:{line}: {what} outside {PROC_IDS_READER}; \
+             product code takes the process's uids only from nv_stx_net::proc_ids::current()"
+        )
+    };
+    let mut out = Vec::new();
+    for (rel, text) in files {
+        for (line, what) in proc_self_reader_violations(pkg, rel, text, test_only.contains(rel)) {
+            out.push(finding(&format!("{shown}/{rel}"), line, &what));
+        }
+    }
+    let root = std::fs::canonicalize(dir).unwrap_or_else(|_| dir.to_path_buf());
+    let walked: BTreeMap<std::path::PathBuf, WalkedKind> = files
+        .iter()
+        .filter_map(|(rel, _)| {
+            let kind = if !rel.starts_with("src/") {
+                WalkedKind::Dev
+            } else if test_only.contains(rel) {
+                WalkedKind::TestOnly
+            } else {
+                WalkedKind::Product
+            };
+            std::fs::canonicalize(dir.join(rel)).ok().map(|c| (c, kind))
+        })
+        .collect();
+    for (rel, text) in files {
+        if !rel.starts_with("src/") || test_only.contains(rel) {
+            continue;
+        }
+        let includer = dir.join(rel);
+        let (reached, _) = follow_includes(dir, &includer, text, true);
+        // the files whose sites are product code: the includer and each reached file read as product (a fixpoint, so
+        // a file reached first through a test-only route and again through a product one is still read)
+        let mut live: BTreeSet<std::path::PathBuf> = BTreeSet::from([includer.clone()]);
+        let resolved = |from: &std::path::PathBuf| {
+            *from == includer || walked.get(from) == Some(&WalkedKind::Product)
+        };
+        // the reader is exempt only as itself: pulled into another file, it is that file's code
+        let is_reader = |target: &std::path::PathBuf| {
+            pkg == PROC_IDS_PACKAGE
+                && target
+                    .strip_prefix(&root)
+                    .is_ok_and(|t| t == Path::new(PROC_IDS_FILE))
+        };
+        loop {
+            let before = live.len();
+            for (target, _, sites) in &reached {
+                if live.contains(target) {
+                    continue;
+                }
+                let product = sites.iter().any(|(from, what)| {
+                    live.contains(from)
+                        && match walked.get(target) {
+                            None | Some(WalkedKind::Dev) => true,
+                            Some(WalkedKind::TestOnly) => *what == "include!" || !resolved(from),
+                            Some(WalkedKind::Product) => is_reader(target),
+                        }
+                });
+                if product {
+                    live.insert(target.clone());
+                }
+            }
+            if live.len() == before {
+                break;
+            }
+        }
+        for (target, ttext, _) in &reached {
+            if !live.contains(target) {
+                continue;
+            }
+            let at = target.strip_prefix(&root).map_or_else(
+                |_| target.display().to_string(),
+                |t| format!("{shown}/{}", t.display()),
+            );
+            // read under the includer's path, as product: the text is compiled into the includer's crate
+            for (line, what) in proc_self_reader_violations(pkg, rel, ttext, false) {
+                out.push(finding(&at, line, &format!("{what} (reached from {rel})")));
+            }
+        }
+    }
+    out
 }
 
 // ---------------------------------------------------------------------------------------------------------------------
@@ -7101,7 +7660,7 @@ mod tests {
     fn scan_with_includes(dir: &Path, entry: &str, product: bool) -> Vec<String> {
         let raw = std::fs::read_to_string(dir.join(entry)).unwrap();
         let (reached, mut errs) = follow_includes(dir, &dir.join(entry), &raw, product);
-        for (_, t) in reached {
+        for (_, t, _) in reached {
             errs.extend(kernel_only_constructor_violations("nv-stx-lb", &t));
         }
         errs
@@ -9099,6 +9658,751 @@ mod tests {
                 "{pkg} {rel}"
             );
         }
+    }
+
+    /// CT-WS-64 (SEAM-01 0.55; SEAM-13 §3.5 item 1, INV-ID-58): product code reads no process uid itself. DENY: each
+    /// form planted in a product file of a package outside layer T, reported on its line. PRESERVE: the allowlisted
+    /// reader, comments, `#[cfg(test)]` items, dev targets, the longer harness literals, a test-only `src/` file and a
+    /// layer-T package; each paired with the DENY of the same text, so no pass is vacuous.
+    #[test]
+    fn ct_ws_64_product_code_reads_no_process_uids() {
+        let product =
+            |src: &str| proc_self_reader_violations("nv-stx-lb", "src/config.rs", src, false);
+        let lit = |l: &str| format!("the string literal {l:?}");
+        // DENY: every literal form, plain, raw, byte and escaped; the site's line is reported
+        for (src, found) in [
+            ("let _ = std::fs::metadata(\"/proc/self\");", "/proc/self"),
+            (
+                "let _ = std::fs::symlink_metadata(\"/proc/self\");",
+                "/proc/self",
+            ),
+            (
+                "let _ = std::fs::read_to_string(\"/proc/self/status\");",
+                "/proc/self/status",
+            ),
+            (
+                "let _ = s.lines().find_map(|l| l.strip_prefix(\"Uid:\"));",
+                "Uid:",
+            ),
+            (
+                "let _ = std::fs::read(\"/proc/sys/kernel/overflowuid\");",
+                "/proc/sys/kernel/overflowuid",
+            ),
+            (
+                "let _ = Path::new(\"/proc/self/\").join(\"status\");",
+                "/proc/self/",
+            ),
+            ("let _ = r\"/proc/self/status\";", "/proc/self/status"),
+            ("let _ = r#\"Uid:\"#;", "Uid:"),
+            ("let _ = b\"Uid:\";", "Uid:"),
+            ("let _ = br\"/proc/self\";", "/proc/self"),
+            ("let _ = \"Uid\\x3a\";", "Uid:"),
+            ("let _ = \"/proc/self\\u{2f}status\";", "/proc/self/status"),
+            (
+                "let q = '\"'; let _ = std::fs::metadata(\"/proc/self\");",
+                "/proc/self",
+            ),
+        ] {
+            let text = format!("// line one\nfn f(s: &str) {{\n    {src}\n}}\n");
+            assert_eq!(product(&text), vec![(3, lit(found))], "{src}");
+        }
+        // DENY: a simulated view built in product code, an impl block on the type, and the crate-private parse
+        let built = "fn f() -> u32 {\n    let v = nv_stx_net::proc_ids::ProcessIds { euid: 0, overflow: 1 };\n    v.euid\n}\n";
+        assert_eq!(
+            product(built),
+            vec![(2, "a ProcessIds struct literal or impl block".to_owned())]
+        );
+        // (0.55 rev 10) a trait impl is also the U1 impl form, so the site carries both findings
+        let imp = "trait Forge { fn forge() -> Self; }\nimpl Forge for ProcessIds {\n    fn forge() -> Self { todo() }\n}\n";
+        assert_eq!(
+            product(imp),
+            vec![
+                (2, "a ProcessIds struct literal or impl block".to_owned()),
+                (2, "a trait impl for ProcessIds".to_owned())
+            ]
+        );
+        for src in [
+            "fn f() { let _ = crate::proc_ids::parse(a, b); }",
+            "use crate::proc_ids::{current, parse};",
+        ] {
+            assert_eq!(
+                proc_self_reader_violations("nv-stx-net", "src/tls/bed_file.rs", src, false),
+                vec![(1, "proc_ids::parse".to_owned())],
+                "{src}"
+            );
+        }
+        // DENY: product code after a #[cfg(test)] item ends, and in a binary
+        let after =
+            "#[cfg(test)]\nfn t() {}\nfn p() { let _ = std::fs::metadata(\"/proc/self\"); }\n";
+        assert_eq!(product(after), vec![(3, lit("/proc/self"))]);
+        assert_eq!(
+            proc_self_reader_violations("nv-stx-storage", "src/main.rs", after, false),
+            vec![(3, lit("/proc/self"))]
+        );
+        // PRESERVE: the allowlisted reader holds every form; the same text in another package's product file is refused
+        let reader = "const S: &str = \"/proc/self/status\";\nconst O: &str = \"/proc/sys/kernel/overflowuid\";\n\
+                      fn p(s: &str) -> Option<&str> { s.strip_prefix(\"Uid:\") }\n\
+                      fn i() -> ProcessIds { ProcessIds { euid: 1, overflow: 2 } }\n\
+                      fn q() { let _ = proc_ids::parse(\"\", \"\"); }\n";
+        assert!(
+            proc_self_reader_violations(PROC_IDS_PACKAGE, PROC_IDS_FILE, reader, false).is_empty()
+        );
+        assert_eq!(
+            proc_self_reader_violations("nv-stx-net", "src/bind.rs", reader, false).len(),
+            5
+        );
+        assert_eq!(
+            proc_self_reader_violations("nv-stx-lb", PROC_IDS_FILE, reader, false).len(),
+            5
+        );
+        // PRESERVE: comments (line, block, doc) and a #[cfg(test)] item; a return type builds nothing; reading the
+        // reader's API is the point
+        for src in [
+            "// let _ = std::fs::metadata(\"/proc/self\");\nfn f() {}\n",
+            "/* strip_prefix(\"Uid:\") /* nested \"/proc/self\" */ */\nfn f() {}\n",
+            "/// The owner of `\"/proc/self\"` was the old idiom.\nfn f() {}\n",
+            "#[cfg(test)]\nmod t {\n    fn own() -> u32 { let _ = std::fs::read_to_string(\"/proc/self/status\"); let _ = ProcessIds { euid: 1, overflow: 2 }; 0 }\n}\n",
+            "fn v(key: &str) -> Result<ProcessIds, E> { proc_ids::current().map_err(|_| e(key)) }\n",
+            "fn v() -> nv_stx_net::proc_ids::ProcessIds {\n    nv_stx_net::proc_ids::current().unwrap_or_else(|_| todo())\n}\n",
+            "fn r(o: u32, ids: ProcessIds) -> bool { proc_ids::owner_rule(o, ids).is_ok() }\n",
+        ] {
+            assert!(product(src).is_empty(), "{src}");
+        }
+        // PRESERVE: longer literals that only contain a form (harness messages, other /proc files)
+        for src in [
+            "let _ = \"harness: /proc/self unreadable\";",
+            "let _ = std::fs::read_dir(\"/proc/self/fd\");",
+            "let _ = \"Uid: \";",
+            "let _ = \"/proc/self/status is unreadable\";",
+        ] {
+            assert!(product(src).is_empty(), "{src}");
+        }
+        // PRESERVE: dev targets and a test-only file; DENY: the same text as product code
+        let planted = "fn f() { let _ = std::fs::metadata(\"/proc/self\"); }\n";
+        for rel in ["tests/ct.rs", "benches/b.rs", "examples/e/main.rs"] {
+            assert!(
+                proc_self_reader_violations("nv-stx-lb", rel, planted, false).is_empty(),
+                "{rel}"
+            );
+        }
+        assert!(
+            proc_self_reader_violations("nv-stx-lb", "src/config/tests.rs", planted, true)
+                .is_empty()
+        );
+        assert_eq!(product(planted), vec![(1, lit("/proc/self"))]);
+    }
+
+    /// CT-WS-64 over a package: an out-of-line `#[cfg(test)] mod tests;` file is a test-only file (exempt), the same file
+    /// behind a plain `mod tests;` is product code (refused); a layer-T package's `src/` passes (testkit's
+    /// `native_absence` reads `/proc/self/status` for `VmLck`), the same files in an L7 package are refused. Each finding
+    /// names the file from the repository root.
+    #[test]
+    fn ct_ws_64_test_only_files_and_layer_t_are_exempt() {
+        let planted = "fn helper() { let _ = std::fs::metadata(\"/proc/self\").unwrap(); }\n";
+        let with = |tag: &str, decl: &str| {
+            ct64_pkg(
+                tag,
+                &[
+                    (
+                        "src/config.rs",
+                        &format!("fn product() {{}}\n{decl}\nmod tests;\n"),
+                    ),
+                    ("src/config/tests.rs", planted),
+                ],
+            )
+        };
+        let shown = "services/nv-stx-storage";
+        let (d, files) = with("exempt-test", "#[cfg(test)]");
+        assert!(
+            proc_self_reader_findings("nv-stx-storage", Some("L7"), shown, &d, &files).is_empty()
+        );
+        let (d, files) = with("exempt-plain", "");
+        assert_eq!(
+            proc_self_reader_findings("nv-stx-storage", Some("L7"), shown, &d, &files),
+            vec![format!(
+                "INV-ID-58 (SEAM-13, CT-WS-64): services/nv-stx-storage/src/config/tests.rs:1: the string literal \
+                 \"/proc/self\" outside {PROC_IDS_READER}; product code takes the process's uids only from \
+                 nv_stx_net::proc_ids::current()"
+            )]
+        );
+        let (d, testkit) = ct64_pkg(
+            "exempt-t",
+            &[(
+                "src/native_absence.rs",
+                "fn vmlck() { let _ = std::fs::read_to_string(\"/proc/self/status\"); }\n",
+            )],
+        );
+        assert!(
+            proc_self_reader_findings(
+                "nv-stx-testkit",
+                Some("T"),
+                "crates/nv-stx-testkit",
+                &d,
+                &testkit
+            )
+            .is_empty()
+        );
+        assert_eq!(
+            proc_self_reader_findings(
+                "nv-stx-agent",
+                Some("L7"),
+                "services/nv-stx-agent",
+                &d,
+                &testkit
+            )
+            .len(),
+            1
+        );
+    }
+
+    /// A scratch package on disk for CT-WS-64 (`files` relative to it) and its walked files, collected as `check`
+    /// collects them: every `.rs` file under `src/`, `examples/`, `tests/` and `benches/`, relative to the package.
+    fn ct64_pkg(tag: &str, files: &[(&str, &str)]) -> (std::path::PathBuf, Vec<(String, String)>) {
+        let d = pkg_dir(&format!("ct64-{tag}"), files);
+        let mut walked = Vec::new();
+        for sub in ["src", "examples", "tests", "benches"] {
+            for (path, text) in rust_sources(&d.join(sub)) {
+                let rel = Path::new(&path)
+                    .strip_prefix(&d)
+                    .map(|r| r.to_string_lossy().into_owned())
+                    .unwrap_or_else(|_| path.clone());
+                walked.push((rel, text));
+            }
+        }
+        (d, walked)
+    }
+
+    /// The CT-WS-64 finding text for `at` (from the repository root), as `proc_self_reader_findings` writes it.
+    fn ct64_finding(at: &str, what: &str) -> String {
+        format!(
+            "INV-ID-58 (SEAM-13, CT-WS-64): {at}: {what} outside {PROC_IDS_READER}; product code takes the \
+             process's uids only from nv_stx_net::proc_ids::current()"
+        )
+    }
+
+    /// CT-WS-64 (0.55 rev 14, /check-your-work advisory at 0b78b59e): since SEAM-01 0.53 `follow_includes` also reaches
+    /// the out-of-line `mod x;` children of every reached file, with the route `"mod"`. A child reached from a file
+    /// read as product is product, whether or not the walk calls it test-only, because rustc compiles it into the
+    /// includer; an `include!` in a test-only file reaches nothing product. Each PRESERVE has a DENY of the same text.
+    #[test]
+    fn ct_ws_64_mod_children_of_reached_files_are_read() {
+        const SHOWN: &str = "services/nv-stx-storage";
+        let lit = "fn f() { let _ = std::fs::read_to_string(\"/proc/self/status\"); }\n";
+        let clean = "fn g() {}\n";
+        let status = "the string literal \"/proc/self/status\"";
+        let run = |tag: &str, files: &[(&str, &str)]| {
+            let (d, walked) = ct64_pkg(tag, files);
+            proc_self_reader_findings("nv-stx-storage", Some("L7"), SHOWN, &d, &walked)
+        };
+        // DENY: a product `include!` of a non-walked file whose `mod sub;` child (beside it) holds the literal
+        assert_eq!(
+            run(
+                "mod-inc",
+                &[
+                    ("src/lib.rs", "include!(\"../gen/x.inc\");\n"),
+                    ("gen/x.inc", "mod sub;\n"),
+                    ("gen/sub.rs", lit)
+                ]
+            ),
+            vec![ct64_finding(
+                &format!("{SHOWN}/gen/sub.rs:1"),
+                &format!("{status} (reached from src/lib.rs)")
+            )]
+        );
+        // DENY: the child is a walked file the walk calls test-only (a `#[cfg(test)] mod inc;` owns it), but an
+        // included file in product code declares it too, so it is compiled into product code
+        assert_eq!(
+            run(
+                "mod-test-only",
+                &[
+                    ("src/lib.rs", "mod a;\n#[cfg(test)]\nmod inc;\n"),
+                    ("src/inc.rs", "mod h2;\n"),
+                    ("src/a.rs", "include!(\"inc/x.inc\");\n"),
+                    ("src/inc/x.inc", "mod h2;\n"),
+                    ("src/inc/h2.rs", lit)
+                ]
+            ),
+            vec![ct64_finding(
+                &format!("{SHOWN}/src/inc/h2.rs:1"),
+                &format!("{status} (reached from src/a.rs)")
+            )]
+        );
+        // PRESERVE: the first DENY's shape with a clean child
+        assert!(
+            run(
+                "mod-clean",
+                &[
+                    ("src/lib.rs", "include!(\"../gen/x.inc\");\n"),
+                    ("gen/x.inc", "mod sub;\n"),
+                    ("gen/sub.rs", clean)
+                ]
+            )
+            .is_empty()
+        );
+        // PRESERVE: the first DENY's text, included from a test-only file
+        assert!(
+            run(
+                "mod-from-test",
+                &[
+                    ("src/lib.rs", "#[cfg(test)]\nmod t;\n"),
+                    ("src/t.rs", "include!(\"../gen/x.inc\");\n"),
+                    ("gen/x.inc", "mod sub;\n"),
+                    ("gen/sub.rs", lit)
+                ]
+            )
+            .is_empty()
+        );
+    }
+
+    /// CT-WS-64 (0.55 rev 7, nv-stx's N2 (a), (b)): a file reached through `include!` or `#[path]` is read under its
+    /// includer's kind, through the one function `check` calls, on packages on disk. Each DENY names the exact file,
+    /// line and form; each PRESERVE has a DENY of the same text.
+    #[test]
+    fn ct_ws_64_include_and_path_targets_are_read_as_their_includer() {
+        const SHOWN: &str = "services/nv-stx-storage";
+        let lit = "fn f() { let _ = std::fs::read_to_string(\"/proc/self/status\"); }\n";
+        let status = "the string literal \"/proc/self/status\"";
+        let run = |tag: &str, layer: &str, files: &[(&str, &str)]| {
+            let (d, walked) = ct64_pkg(tag, files);
+            proc_self_reader_findings("nv-stx-storage", Some(layer), SHOWN, &d, &walked)
+        };
+        // DENY (a): a product `include!` of a `.inc` holding the literal
+        assert_eq!(
+            run(
+                "a-inc",
+                "L7",
+                &[("src/lib.rs", "include!(\"x.inc\");\n"), ("src/x.inc", lit)]
+            ),
+            vec![ct64_finding(
+                &format!("{SHOWN}/src/x.inc:1"),
+                &format!("{status} (reached from src/lib.rs)")
+            )]
+        );
+        // DENY (b): the included `.rs` file is also a `#[cfg(test)] mod`, so the walked scan exempts it; the
+        // `include!` compiles it into product code
+        assert_eq!(
+            run(
+                "b-rs",
+                "L7",
+                &[
+                    ("src/lib.rs", "#[cfg(test)]\nmod x;\ninclude!(\"x.rs\");\n"),
+                    ("src/x.rs", lit)
+                ]
+            ),
+            vec![ct64_finding(
+                &format!("{SHOWN}/src/x.rs:1"),
+                &format!("{status} (reached from src/lib.rs)")
+            )]
+        );
+        // DENY (a): a dev target pulled into product code by `#[path]`
+        assert_eq!(
+            run(
+                "a-dev",
+                "L7",
+                &[
+                    ("src/lib.rs", "#[path = \"../tests/x.rs\"]\nmod x;\n"),
+                    ("tests/x.rs", lit)
+                ]
+            ),
+            vec![ct64_finding(
+                &format!("{SHOWN}/tests/x.rs:1"),
+                &format!("{status} (reached from src/lib.rs)")
+            )]
+        );
+        // DENY: a file reached first through a test-only module and again through a product `include!` chain (the
+        // routes are all kept, so the order of the follow does not hide it)
+        assert_eq!(
+            run(
+                "two-routes",
+                "L7",
+                &[
+                    (
+                        "src/lib.rs",
+                        "#[cfg(test)]\n#[path = \"t.rs\"]\nmod t;\ninclude!(\"x.inc\");\n"
+                    ),
+                    ("src/t.rs", "include!(\"y.inc\");\n"),
+                    ("src/x.inc", "include!(\"y.inc\");\n"),
+                    ("src/y.inc", lit),
+                ]
+            ),
+            vec![ct64_finding(
+                &format!("{SHOWN}/src/y.inc:1"),
+                &format!("{status} (reached from src/lib.rs)")
+            )]
+        );
+        // fail-closed limit: an `include!` inside an inline `#[cfg(test)]` item of a product file is read as product
+        assert_eq!(
+            run(
+                "inline-test",
+                "L7",
+                &[
+                    (
+                        "src/lib.rs",
+                        "#[cfg(test)]\nmod t {\n    include!(\"x.inc\");\n}\n"
+                    ),
+                    ("src/x.inc", lit)
+                ]
+            ),
+            vec![ct64_finding(
+                &format!("{SHOWN}/src/x.inc:1"),
+                &format!("{status} (reached from src/lib.rs)")
+            )]
+        );
+        // PRESERVE: the same include from an out-of-line test-only module and from a `tests/` file
+        assert!(
+            run(
+                "p-test-mod",
+                "L7",
+                &[
+                    ("src/lib.rs", "#[cfg(test)]\nmod t;\n"),
+                    ("src/t.rs", "include!(\"x.inc\");\n"),
+                    ("src/x.inc", lit),
+                ]
+            )
+            .is_empty()
+        );
+        assert!(
+            run(
+                "p-tests-dir",
+                "L7",
+                &[
+                    ("tests/it.rs", "include!(\"x.inc\");\n"),
+                    ("tests/x.inc", lit)
+                ]
+            )
+            .is_empty()
+        );
+        // PRESERVE: the real tree's shape (CP-019's `bed_source.rs:835-837`): a `#[cfg(test)] #[path]` test module
+        // holding a simulated view and the literal; the DENY (b) above is the same file reached by `include!`
+        assert!(run(
+            "p-real-shape",
+            "L5",
+            &[
+                (
+                    "src/a.rs",
+                    "fn p() {}\n#[cfg(test)]\n#[path = \"a_tests.rs\"]\nmod tests;\n"
+                ),
+                (
+                    "src/a_tests.rs",
+                    "fn t() {\n    let _ = ProcessIds { euid: 1, overflow: 2 };\n    let _ = std::fs::read_to_string(\"/proc/self/status\");\n}\n"
+                ),
+            ]
+        )
+        .is_empty());
+        // PRESERVE: a layer-T package's product `include!`; DENY: the same package in L7
+        let t_files: &[(&str, &str)] =
+            &[("src/lib.rs", "include!(\"x.inc\");\n"), ("src/x.inc", lit)];
+        assert!(run("p-layer-t", "T", t_files).is_empty());
+        assert_eq!(
+            run("p-layer-t-l7", "L7", t_files),
+            vec![ct64_finding(
+                &format!("{SHOWN}/src/x.inc:1"),
+                &format!("{status} (reached from src/lib.rs)")
+            )]
+        );
+        // PRESERVE: the reader including a helper; DENY: another nv-stx-net file including the reader
+        let net = |tag: &str, files: &[(&str, &str)]| {
+            let (d, walked) = ct64_pkg(tag, files);
+            proc_self_reader_findings(
+                PROC_IDS_PACKAGE,
+                Some("L2"),
+                "crates/nv-stx-net",
+                &d,
+                &walked,
+            )
+        };
+        assert!(
+            net(
+                "p-reader-helper",
+                &[
+                    ("src/proc_ids.rs", "include!(\"helper.inc\");\n"),
+                    ("src/helper.inc", lit)
+                ]
+            )
+            .is_empty()
+        );
+        assert_eq!(
+            net(
+                "reader-included",
+                &[
+                    ("src/proc_ids.rs", lit),
+                    ("src/bind.rs", "include!(\"proc_ids.rs\");\n")
+                ]
+            ),
+            vec![ct64_finding(
+                "crates/nv-stx-net/src/proc_ids.rs:1",
+                &format!("{status} (reached from src/bind.rs)")
+            )]
+        );
+    }
+
+    /// CT-WS-64 (0.55 rev 7, nv-stx's N2 (c)-(f)): renames, Pattern_White_Space, `concat!` joins and field writes.
+    /// Each DENY is reported on its line with its form; each PRESERVE is the nearest legitimate text.
+    #[test]
+    fn ct_ws_64_renames_whitespace_concat_and_field_writes() {
+        let product =
+            |src: &str| proc_self_reader_violations("nv-stx-lb", "src/config.rs", src, false);
+        let rename = "a ProcessIds rename (`as` or a type alias)".to_owned();
+        let built = "a ProcessIds struct literal or impl block".to_owned();
+        let write = "a write to a ProcessIds field (.euid or .overflow)".to_owned();
+        let joined = |j: &str| format!("a concat! joining to {j:?}");
+        // DENY (c): a `use` rename and type aliases, plain and qualified
+        for src in [
+            "use nv_stx_net::proc_ids::ProcessIds as Ids;",
+            "use nv_stx_net::proc_ids::{current, ProcessIds as Ids};",
+            "type Ids = ProcessIds;",
+            "type Ids = nv_stx_net::proc_ids::ProcessIds;",
+            // (0.55 rev 16, the delta /check-security MED-1) the grouped self-rename SEAM-01 0.62 reads in `renames`
+            "use nv_stx_net::proc_ids::ProcessIds::{self as P};",
+            "use nv_stx_net::proc_ids::{current, ProcessIds::{self as P}};",
+            "use nv_stx_net::proc_ids::ProcessIds :: { self as P };",
+        ] {
+            assert_eq!(product(src), vec![(1, rename.clone())], "{src}");
+        }
+        // PRESERVE (c): the import without a rename, the reader itself, and a rename in a test module
+        for src in [
+            "use nv_stx_net::proc_ids::ProcessIds;",
+            "use nv_stx_net::proc_ids::ProcessIds::{self};",
+            "#[cfg(test)]\nmod t {\n    use super::ProcessIds as Ids;\n}\n",
+        ] {
+            assert!(product(src).is_empty(), "{src}");
+        }
+        assert!(
+            proc_self_reader_violations(
+                PROC_IDS_PACKAGE,
+                PROC_IDS_FILE,
+                "type Ids = ProcessIds;",
+                false
+            )
+            .is_empty()
+        );
+        // DENY (d): U+200E (and the other Pattern_White_Space marks) between the type and its brace
+        for mark in ['\u{200e}', '\u{200f}', '\u{2028}', '\u{85}'] {
+            let src =
+                format!("fn f() {{\n    let _ = ProcessIds{mark}{{ euid: 0, overflow: 1 }};\n}}\n");
+            assert_eq!(product(&src), vec![(2, built.clone())], "{mark:?}");
+        }
+        // PRESERVE (d): the same text in a test module
+        assert!(product(
+            "#[cfg(test)]\nmod t {\n    fn v() { let _ = ProcessIds\u{200e}{ euid: 0, overflow: 1 }; }\n}\n"
+        )
+        .is_empty());
+        // DENY (d), the offset case: 20 marks (60 bytes) before a product literal, then a `#[cfg(test)]` item within
+        // 40 bytes after it. A map of one space per code point would move the item's span 40 bytes earlier, over the
+        // literal; one space per byte keeps it refused, on its own line
+        let marks = "\u{200e}".repeat(20);
+        let offset = format!(
+            "fn a() {{}}{marks}\nfn p() {{ let _ = std::fs::read_to_string(\"/proc/self/status\"); }}\n\
+             #[cfg(test)]\nmod t {{\n    // padding padding padding padding padding padding\n}}\n"
+        );
+        assert_eq!(
+            product(&offset),
+            vec![(2, "the string literal \"/proc/self/status\"".to_owned())]
+        );
+        // DENY (e): string and char pieces joined, also escaped; reported on the `concat!` line
+        for (src, j) in [
+            (
+                "let _ = concat!(\"/proc/se\", \"lf/status\");",
+                "/proc/self/status",
+            ),
+            (
+                "let _ = concat!(\"/proc/sel\", 'f', \"/status\");",
+                "/proc/self/status",
+            ),
+            (
+                "let _ = concat!(\"/proc/sel\", '\\x66', \"/status\");",
+                "/proc/self/status",
+            ),
+            ("let _ = concat!(\"U\", \"id\", ':');", "Uid:"),
+            (
+                "let _ = concat![\"/proc/sys/kernel/\", \"overflowuid\"];",
+                "/proc/sys/kernel/overflowuid",
+            ),
+            // the prefix rule, wider than the plain literal's on purpose: `"/proc/self/fd"` passes as a literal
+            ("let _ = concat!(\"/proc/sel\", \"f/fd\");", "/proc/self/fd"),
+        ] {
+            assert_eq!(product(src), vec![(1, joined(j))], "{src}");
+        }
+        assert_eq!(
+            product(
+                "fn f() {\n    let _ = concat!(\n        \"/proc/se\",\n        \"lf/status\"\n    );\n}\n"
+            ),
+            vec![(2, joined("/proc/self/status"))]
+        );
+        // PRESERVE (e): joins that name nothing, and the same split path in a test module
+        for src in [
+            "let _ = concat!(\"a\", \"b\");",
+            "let _ = concat!(\"/proc/\", \"cpuinfo\");",
+            "let _ = concat!(env!(\"CARGO_PKG_NAME\"), \"/x\");",
+            "#[cfg(test)]\nmod t {\n    const S: &str = concat!(\"/proc/se\", \"lf/status\");\n}\n",
+        ] {
+            assert!(product(src).is_empty(), "{src}");
+        }
+        // DENY (f): a field write, a compound assignment and a shift-assignment
+        for src in [
+            "ids.euid = 0;",
+            "ids.overflow = ids.euid;",
+            "ids.euid ^= ids.euid;",
+            "ids.euid &= 0;",
+            "ids . euid <<= 1;",
+        ] {
+            assert_eq!(product(src), vec![(1, write.clone())], "{src}");
+        }
+        // PRESERVE (f): comparisons and reads, and a write in a test module
+        for src in [
+            "let z = ids.euid == 0;",
+            "let e = ids.euid;",
+            "let s = ids.euid <= 5;",
+            "let n = ids.euid != 0;",
+            "let g = ids.overflow >= 1;",
+            "let m = match x { y => ids.euid };",
+            "let m = match x { _ if ids.overflow => 1, _ => 0 };",
+            "#[cfg(test)]\nmod t {\n    fn w(mut ids: ProcessIds) { ids.euid = 0; }\n}\n",
+        ] {
+            assert!(product(src).is_empty(), "{src}");
+        }
+    }
+
+    /// CT-WS-64 (0.55 rev 10, plan REVISION 7b U1, U2): a trait impl for `ProcessIds` with a `where` clause (whose
+    /// `Self { .. }` escapes the struct-literal form) and a renamed `concat` macro (which the (e) join cannot follow).
+    /// Each DENY names its line and form; each PRESERVE is the same text in a test module, the reader, or unrenamed.
+    #[test]
+    fn ct_ws_64_trait_impls_and_concat_renames() {
+        let product =
+            |src: &str| proc_self_reader_violations("nv-stx-lb", "src/config.rs", src, false);
+        let built = "a ProcessIds struct literal or impl block".to_owned();
+        let imp = "a trait impl for ProcessIds".to_owned();
+        let cc = "a concat rename (`use … concat as …`)".to_owned();
+        let where_form = "pub trait Mk { fn mk() -> Self; }\n\
+             impl Mk for ProcessIds where Self: Sized {\n    fn mk() -> Self { Self { euid: 0, overflow: 0 } }\n}\n";
+        // DENY (U1): the `where` form, found by the impl form alone, and a qualified one
+        assert_eq!(product(where_form), vec![(2, imp.clone())]);
+        assert_eq!(
+            product(
+                "impl<T> Mk for nv_stx_net::proc_ids::ProcessIds\nwhere\n    T: Sized,\n{\n}\n"
+            ),
+            vec![(1, imp.clone())]
+        );
+        // DENY (U1): `impl Default for ProcessIds {` (the struct-literal form also sees its brace)
+        assert_eq!(
+            product(
+                "impl Default for ProcessIds {\n    fn default() -> Self { Self { euid: 0, overflow: 0 } }\n}\n"
+            ),
+            vec![(1, built.clone()), (1, imp.clone())]
+        );
+        // the inherent `impl ProcessIds {` stays caught by the struct-literal form, and (rev 11) by the inherent form
+        let inherent = "an inherent impl of ProcessIds".to_owned();
+        assert_eq!(
+            product("impl ProcessIds {\n}\n"),
+            vec![(1, built.clone()), (1, inherent.clone())]
+        );
+        // DENY (rev 11, CYW r16 P1): a parenthesised self type and a root path, each compiled by rustc in the probe
+        let paren_form = "impl Mk for (ProcessIds) {\n    fn mk() -> Self { Self { euid: 0, overflow: 0 } }\n}\n";
+        for src in [
+            paren_form,
+            "impl Mk for ((ProcessIds)) where Self: Sized {\n}\n",
+            "impl Mk for ::nv_stx_net::proc_ids::ProcessIds where Self: Sized {\n}\n",
+            "impl Mk for(ProcessIds) {\n}\n",
+        ] {
+            assert_eq!(product(src), vec![(1, imp.clone())], "{src}");
+        }
+        // DENY (rev 11, CYW r16 P2): an inherent impl with a `where` clause, parenthesised, or with a lifetime
+        let inherent_where = "impl ProcessIds where Self: Sized {\n    fn mk() -> Self { Self { euid: 0, overflow: 0 } }\n}\n";
+        for src in [
+            inherent_where,
+            "impl (ProcessIds) {\n}\n",
+            "impl<'a> crate::proc_ids::ProcessIds where Self: 'a {\n}\n",
+        ] {
+            assert_eq!(product(src), vec![(1, inherent.clone())], "{src}");
+        }
+        // PRESERVE (U1): the same in a test module and in the reader; an impl for another type naming it elsewhere
+        let in_test = format!("#[cfg(test)]\nmod t {{\n{where_form}}}\n");
+        assert!(product(&in_test).is_empty());
+        assert!(
+            proc_self_reader_violations(PROC_IDS_PACKAGE, PROC_IDS_FILE, where_form, false)
+                .is_empty()
+        );
+        // PRESERVE (rev 11): the P1 and P2 forms in a test module and in the reader
+        for src in [paren_form, inherent_where] {
+            let in_test = format!("#[cfg(test)]\nmod t {{\n{src}}}\n");
+            assert!(product(&in_test).is_empty(), "{src}");
+            assert!(
+                proc_self_reader_violations(PROC_IDS_PACKAGE, PROC_IDS_FILE, src, false).is_empty(),
+                "{src}"
+            );
+        }
+        for src in [
+            "impl From<ProcessIds> for Other {\n}\n",
+            "impl Mk for ProcessIdsView where Self: Sized {\n}\n",
+            "fn f(ids: &ProcessIds) -> u32 { for x in [1] { let _ = x; } ids.euid() }\n",
+            // (rev 11) the self type is another type: an argument, a bound, a generic parameter, an `impl Trait`
+            "impl<T: Into<ProcessIds>> Mk for T {\n}\n",
+            "impl Mk for Wrapper where Wrapper: Into<ProcessIds> {\n}\n",
+            "impl (ProcessIdsView) {\n}\n",
+            "fn g(x: impl Into<ProcessIds>) -> impl Iterator<Item = ProcessIds> { todo() }\n",
+        ] {
+            assert!(product(src).is_empty(), "{src}");
+        }
+        // DENY (U2): `concat` renamed through `std` and `core`, also grouped
+        for src in [
+            "use std::concat as cc;",
+            "use core::concat as c2;",
+            "use std::{concat as cc, vec};",
+        ] {
+            assert_eq!(product(src), vec![(1, cc.clone())], "{src}");
+        }
+        // PRESERVE (U2): the import without a rename, the plain macro, a slice `concat()` cast, and a test module
+        for src in [
+            "use std::concat;",
+            "let _ = concat!(\"a\", \"b\");",
+            "let n = [[1u8], [2u8]].concat().len() as u32;",
+            "#[cfg(test)]\nmod t {\n    use std::concat as cc;\n}\n",
+        ] {
+            assert!(product(src).is_empty(), "{src}");
+        }
+    }
+
+    /// CT-WS-64: the allowlist is exactly one real file, the reader, and that file really holds the forms the rule
+    /// refuses elsewhere (so the exemption is what lets it pass, not an absence of forms).
+    #[test]
+    fn ct_ws_64_the_allowlist_is_one_real_file() {
+        assert_eq!(
+            PROC_IDS_READER,
+            format!("crates/{PROC_IDS_PACKAGE}/{PROC_IDS_FILE}")
+        );
+        let real = read(&crate::root().join(PROC_IDS_READER)).expect("harness: the reader file");
+        assert!(
+            proc_self_reader_violations(PROC_IDS_PACKAGE, PROC_IDS_FILE, &real, false).is_empty()
+        );
+        let elsewhere = proc_self_reader_violations("nv-stx-lb", "src/config.rs", &real, false);
+        for form in ["/proc/self/status", "/proc/sys/kernel/overflowuid", "Uid:"] {
+            assert!(
+                elsewhere
+                    .iter()
+                    .any(|(_, w)| w == &format!("the string literal {form:?}")),
+                "{form}: {elsewhere:?}"
+            );
+        }
+    }
+
+    /// CT-WS-64 on the real tree: no product file outside the reader reads the process's uids (every copy, nv-stx-lb's,
+    /// nv-stx-storage's, CP-019's and the bed file identity's, is on `nv_stx_net::proc_ids` since SEAM-13 0.24); the failure
+    /// prints each finding.
+    #[test]
+    fn ct_ws_64_the_real_tree_reads_process_uids_only_in_the_reader() {
+        let root = crate::root();
+        let w = Workspace::load(&root).expect("harness: the workspace loads");
+        let l = Layers::load(&root).expect("harness: layers.toml");
+        assert!(
+            w.pkgs.contains_key(PROC_IDS_PACKAGE),
+            "harness: {PROC_IDS_PACKAGE} is a member"
+        );
+        let found: Vec<String> = check(&w, &l)
+            .errors
+            .into_iter()
+            .filter(|e| e.contains("(SEAM-13, CT-WS-64)"))
+            .collect();
+        assert!(found.is_empty(), "{found:#?}");
     }
 
     // ---- CT-WS-63 (SEAM-01 0.51, INV-WS-62; SEAM-16 CT-EXT-92's identifier half) ----

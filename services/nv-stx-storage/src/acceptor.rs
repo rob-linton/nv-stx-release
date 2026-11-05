@@ -64,10 +64,9 @@ use prost::Message;
 use rustix::event::{PollFd, PollFlags, Timespec};
 use zeroize::{Zeroize, Zeroizing};
 
-use crate::config::{
-    IdentityFiles, KeyFileFacts, OwnerRefusal, TopologyValues, check_key_facts, owner_rule,
-    read_process_uids,
-};
+use nv_stx_net::proc_ids::{self, OwnerRefusal, ProcessIds};
+
+use crate::config::{IdentityFiles, KeyFileFacts, TopologyValues, check_key_facts};
 
 /// At most this many concurrent sessions (plan §3 step 1); a further connection is closed at once.
 pub(crate) const MAX_SESSIONS: usize = 8;
@@ -125,10 +124,12 @@ pub(crate) fn bed_system_clock() -> (u64, UnixTime) {
     )
 }
 
-/// This process's `(euid, overflow uid)` view (the config's [`read_process_uids`]); unreadable refuses the start.
-fn uids() -> Result<(u32, u32), IdentityRefused> {
-    read_process_uids()
-        .ok_or_else(|| refused("uid view", "/proc/self/status or overflowuid unreadable"))
+/// This process's effective uid and overflow uid, from SEAM-13's one reader ([`proc_ids::current`]); unreadable or
+/// malformed refuses the start.
+fn uids() -> Result<ProcessIds, IdentityRefused> {
+    // SEAM-13 INV-ID-58: the process's ids come only from nv_stx_net::proc_ids, and a reader refusal refuses the start
+    proc_ids::current()
+        .map_err(|_| refused("uid view", "/proc/self/status or overflowuid unreadable"))
 }
 
 /// Reads an identity file with no symlink followed, bounded by `cap` bytes. The open never blocks (`O_NONBLOCK`: a FIFO
@@ -160,14 +161,14 @@ pub(crate) fn read_identity_file(
         return Err(refused(key, "not a regular file"));
     }
     if private {
-        let (me, overflow) = uids()?;
+        let ids = uids()?;
         let facts = KeyFileFacts {
             regular: md.file_type().is_file(),
             mode: md.mode(),
             owner: md.uid(),
         };
-        // SEAM-13 INV-ID-56: the same owner rule as the configuration check, on the descriptor actually read
-        check_key_facts(facts, me, overflow, key).map_err(|e| refused(key, e))?;
+        // SEAM-13 INV-ID-58: the same owner rule as the configuration check, on the descriptor actually read
+        check_key_facts(facts, ids, key).map_err(|e| refused(key, e))?;
     }
     let mut bytes = Zeroizing::new(Vec::new());
     file.take(cap.saturating_add(1))
@@ -402,14 +403,16 @@ pub(crate) enum PeerRefusal {
     BadPid,
 }
 
-/// The bed's `SO_PEERCRED` rule: the peer must run as storage's own, mapped uid (`own_uid` ≠ `overflow`); returns its
-/// pid as `u32`.
-pub(crate) fn admit_peer(own_uid: u32, overflow: u32, peer: PeerCred) -> Result<u32, PeerRefusal> {
+/// The bed's `SO_PEERCRED` rule: the peer must run as storage's own, mapped uid, judged by SEAM-13's one owner rule
+/// ([`proc_ids::owner_rule`]) with the peer's uid as the owner and `own` (this process's view, never chosen by a caller
+/// outside storage) as the ids; returns its pid as `u32`.
+pub(crate) fn admit_peer(own: ProcessIds, peer: PeerCred) -> Result<u32, PeerRefusal> {
     // SEAM-09 OD-TR-05: bed-only deviation (XO D-R3): the bed runs lb and storage as one uid, not distinct service uids
-    match owner_rule(peer.uid, own_uid, overflow) {
+    // SEAM-13 INV-ID-58: the one owner rule, the unmapped refusal first; any refusal closes the connection
+    match proc_ids::owner_rule(peer.uid, own) {
         Ok(()) => {}
-        Err(OwnerRefusal::Unmapped) => return Err(PeerRefusal::Unmapped),
-        Err(OwnerRefusal::Foreign) => return Err(PeerRefusal::OtherUid),
+        Err(OwnerRefusal::NotOwner) => return Err(PeerRefusal::OtherUid),
+        Err(_) => return Err(PeerRefusal::Unmapped),
     }
     u32::try_from(peer.pid).map_err(|_| PeerRefusal::BadPid)
 }
@@ -452,8 +455,9 @@ pub(crate) struct ProcessCtx {
     meta: Option<Arc<dyn MetaServe>>,
     ident: BedIdentity,
     socket_path: Vec<u8>,
-    uid: u32,
-    overflow: u32,
+    /// This process's view of uids ([`uids`]), read once at start: `ids.euid` is the uid `SO_PEERCRED` reports to the
+    /// lb, and [`admit_peer`] judges each peer against the whole view.
+    ids: ProcessIds,
     gid: u32,
     pid: u32,
     instance_id: [u8; 16],
@@ -501,14 +505,13 @@ impl ProcessCtx {
         instance_id[0] |= 1;
         let pid = u32::try_from(rustix::process::getpid().as_raw_nonzero().get())
             .map_err(|_| refused("pid", "out of range"))?;
-        let (uid, overflow) = uids()?;
+        let ids = uids()?;
         Ok(Self {
             meta,
             ident,
             socket_path: socket_path.as_os_str().as_bytes().to_vec(),
             // SO_PEERCRED reports these to the lb: the effective ids and the pid at listen()
-            uid,
-            overflow,
+            ids,
             gid: rustix::process::getegid().as_raw(),
             pid,
             instance_id,
@@ -981,7 +984,7 @@ fn serve_connection(sock: SeqpacketSocket, ctx: &ProcessCtx, stop: &AtomicBool) 
         return;
     };
     // SEAM-09 OD-TR-05: bed-only same-uid rule; any other peer is closed with no bytes
-    let lb_pid = match admit_peer(ctx.uid, ctx.overflow, cred) {
+    let lb_pid = match admit_peer(ctx.ids, cred) {
         Ok(p) => p,
         Err(r) => {
             tracing::warn!(reason = ?r, "nvrpc/1 connection closed: peer refused");
@@ -1105,7 +1108,7 @@ fn handshake(
         // SEAM-13 INV-ID-55: our own SO_PEERCRED values over the exact bound socket path (§3.14)
         transport_binding: peer_binding::unix_transport_binding(
             &ctx.socket_path,
-            ctx.uid,
+            ctx.ids.euid,
             ctx.gid,
             ctx.pid,
         ),
@@ -1501,20 +1504,25 @@ mod tests {
         PeerCred { pid, uid, gid: 7 }
     }
 
+    /// A simulated view of this process's ids (the test seam; product code takes its view from `proc_ids::current`).
+    const fn ids(euid: u32, overflow: u32) -> ProcessIds {
+        ProcessIds { euid, overflow }
+    }
+
     #[test]
     fn the_peer_must_run_as_storages_own_uid() {
         // PRESERVE: storage's own, mapped uid; its pid as u32
-        assert_eq!(admit_peer(ME, OVERFLOW, cred(ME, 4242)), Ok(4242));
+        assert_eq!(admit_peer(ids(ME, OVERFLOW), cred(ME, 4242)), Ok(4242));
         // DENY: another uid (root included), whatever its gid or pid
         for uid in [0, ME + 1, OVERFLOW, u32::MAX] {
             assert_eq!(
-                admit_peer(ME, OVERFLOW, cred(uid, 4242)),
+                admit_peer(ids(ME, OVERFLOW), cred(uid, 4242)),
                 Err(PeerRefusal::OtherUid)
             );
         }
         // DENY: a pid that does not convert
         assert_eq!(
-            admit_peer(ME, OVERFLOW, cred(ME, -1)),
+            admit_peer(ids(ME, OVERFLOW), cred(ME, -1)),
             Err(PeerRefusal::BadPid)
         );
     }
@@ -1524,11 +1532,11 @@ mod tests {
         // DENY: storage's own uid is the overflow uid (an unmapped user namespace), so an unmapped peer, root's
         // included, reads as the same uid: refused even though peer uid == own uid
         assert_eq!(
-            admit_peer(OVERFLOW, OVERFLOW, cred(OVERFLOW, 4242)),
+            admit_peer(ids(OVERFLOW, OVERFLOW), cred(OVERFLOW, 4242)),
             Err(PeerRefusal::Unmapped)
         );
         // PRESERVE pair: the same peer and pid with a mapped uid view
-        assert_eq!(admit_peer(ME, OVERFLOW, cred(ME, 4242)), Ok(4242));
+        assert_eq!(admit_peer(ids(ME, OVERFLOW), cred(ME, 4242)), Ok(4242));
     }
 
     #[test]

@@ -12,9 +12,12 @@ use super::*;
 /// The uid view of a mapped process: this process's own uid, and an overflow uid that can never equal it (`u32::MAX`,
 /// the invalid uid `(uid_t)-1`). Every test except the real-path one parses with it, so each rule is proven in every
 /// environment, the aarch64 ci leg's unmapped user namespace included.
-fn mapped_uids(key: &'static str) -> Result<(u32, u32), LbConfigError> {
-    let (me, _) = process_uids(key)?;
-    Ok((me, u32::MAX))
+fn mapped_uids(key: &'static str) -> Result<ProcessIds, LbConfigError> {
+    let me = process_uids(key)?.euid;
+    Ok(ProcessIds {
+        euid: me,
+        overflow: u32::MAX,
+    })
 }
 
 fn parse_mapped(bytes: &[u8]) -> Result<LbConfig, LbConfigError> {
@@ -28,7 +31,8 @@ fn parse_mapped(bytes: &[u8]) -> Result<LbConfig, LbConfigError> {
 fn unmapped() -> bool {
     let map = std::fs::read_to_string("/proc/self/uid_map").expect("harness: /proc/self/uid_map");
     let unmapped = map.lines().next().is_none();
-    let (me, overflow) = process_uids("oracle").expect("harness: the process uid view");
+    let ProcessIds { euid: me, overflow } =
+        process_uids("oracle").expect("harness: the process uid view");
     assert_eq!(
         unmapped,
         me == overflow,
@@ -330,7 +334,9 @@ fn the_bed_build_takes_paths_and_checks_the_key_files() {
     // aarch64 leg's unmapped namespace reads root's file as our own overflow uid), the probe is not run; the pure test
     // carries the rule there, and the_process_view_of_ownership_is_fail_closed the unmapped real path.
     let foreign = "/etc/ssh/ssh_host_ed25519_key";
-    let (me, _) = process_uids("probe").expect("harness: the process uid view");
+    let me = process_uids("probe")
+        .expect("harness: the process uid view")
+        .euid;
     let probe_ok = {
         use std::os::unix::fs::MetadataExt;
         std::fs::symlink_metadata(foreign)
@@ -376,7 +382,7 @@ fn key_file_rules_hold_in_every_environment() {
         owner: 1000,
     };
     let rule = |f, me, overflow| {
-        check_key_facts(f, me, overflow, K).map_err(|e| match e {
+        check_key_facts(f, ProcessIds { euid: me, overflow }, K).map_err(|e| match e {
             LbConfigError::Field { key, rule } => {
                 assert_eq!(key, K);
                 rule

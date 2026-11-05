@@ -224,9 +224,14 @@ fn keys(d: &Dir) -> (PathBuf, PathBuf) {
 /// The uid view of a mapped process: this process's own uid, and an overflow uid that can never equal it (`u32::MAX`,
 /// the invalid uid `(uid_t)-1`). Every test except the real-view one loads with it, so each rule is proven in every
 /// environment, the aarch64 leg's unmapped user namespace included (nv-stx-lb's `config/tests.rs` pattern).
-fn mapped_uids() -> Result<(u32, u32), &'static str> {
-    let (me, _) = process_uids()?;
-    Ok((me, u32::MAX))
+fn mapped_uids() -> Result<ProcessIds, &'static str> {
+    let me = process_uids()?.euid;
+    Ok(ids(me, u32::MAX))
+}
+
+/// A simulated view of this process's ids (the test seam; the product takes its view from `proc_ids::current`).
+const fn ids(euid: u32, overflow: u32) -> ProcessIds {
+    ProcessIds { euid, overflow }
 }
 
 /// Whether this process runs in a user namespace that does not map its uid. The oracle is `/proc/self/uid_map`, which
@@ -236,7 +241,7 @@ fn mapped_uids() -> Result<(u32, u32), &'static str> {
 fn unmapped() -> bool {
     let map = std::fs::read_to_string("/proc/self/uid_map").expect("harness: /proc/self/uid_map");
     let unmapped = map.lines().next().is_none();
-    let (me, overflow) = process_uids().expect("harness: the process uid view");
+    let ProcessIds { euid: me, overflow } = process_uids().expect("harness: the process uid view");
     assert_eq!(
         unmapped,
         me == overflow,
@@ -1469,21 +1474,21 @@ fn b1_the_owner_rule_holds_in_every_environment() {
     // the pure rule: DENY another owner, and our own uid when it is the overflow uid; PRESERVE our own mapped uid
     let unmapped_rule = "cannot establish file ownership (this process's uid is unmapped)";
     let other_rule = "must be owned by this process's uid";
-    assert_eq!(check_owner(1000, 1000, 65534), Ok(()));
-    assert_eq!(check_owner(0, 1000, 65534), Err(other_rule));
-    assert_eq!(check_owner(1001, 1000, 65534), Err(other_rule));
-    assert_eq!(check_owner(65534, 65534, 65534), Err(unmapped_rule));
-    assert_eq!(check_owner(0, 65534, 65534), Err(unmapped_rule));
+    assert_eq!(check_owner(1000, ids(1000, 65534)), Ok(()));
+    assert_eq!(check_owner(0, ids(1000, 65534)), Err(other_rule));
+    assert_eq!(check_owner(1001, ids(1000, 65534)), Err(other_rule));
+    assert_eq!(check_owner(65534, ids(65534, 65534)), Err(unmapped_rule));
+    assert_eq!(check_owner(0, ids(65534, 65534)), Err(unmapped_rule));
     // through real files: every key read takes the view it is given, and refuses before it opens anything
     let d = Dir::new("owner");
     let (token, seal) = keys(&d);
     let owner = owner_of(&seal);
-    thread_local!(static VIEW: core::cell::Cell<Result<(u32, u32), &'static str>> =
+    thread_local!(static VIEW: core::cell::Cell<Result<ProcessIds, &'static str>> =
         const { core::cell::Cell::new(Err("unset")) });
-    fn view() -> Result<(u32, u32), &'static str> {
+    fn view() -> Result<ProcessIds, &'static str> {
         VIEW.with(core::cell::Cell::get)
     }
-    let with = |v: Result<(u32, u32), &'static str>| {
+    let with = |v: Result<ProcessIds, &'static str>| {
         VIEW.with(|c| c.set(v));
         BedConfigSource::from_json_with(
             &serde_json::to_vec(&doc(&token, &seal)).unwrap(),
@@ -1495,10 +1500,10 @@ fn b1_the_owner_rule_holds_in_every_environment() {
     for (what, v, rule) in [
         (
             "another uid",
-            Ok((owner.wrapping_add(1), u32::MAX)),
+            Ok(ids(owner.wrapping_add(1), u32::MAX)),
             other_rule,
         ),
-        ("our uid unmapped", Ok((owner, owner)), unmapped_rule),
+        ("our uid unmapped", Ok(ids(owner, owner)), unmapped_rule),
         ("an unreadable view", Err(unreadable), unreadable),
     ] {
         match with(v) {
@@ -1509,7 +1514,7 @@ fn b1_the_owner_rule_holds_in_every_environment() {
         assert!(read_private_file_with(&seal, 65, view).is_err(), "{what}");
     }
     // PRESERVE: the same files, owned by the uid the view reports, mapped
-    assert!(with(Ok((owner, u32::MAX))).is_ok());
+    assert!(with(Ok(ids(owner, u32::MAX))).is_ok());
 }
 
 #[test]
@@ -1518,7 +1523,7 @@ fn b1_a_root_owned_private_file_is_refused_by_owner() {
     // rule reads metadata only, before any open, so the file's contents are never read. Where no such file exists, or
     // this process is root, the pure table of `b1_the_owner_rule_holds_in_every_environment` (owner 0) carries it.
     use std::os::unix::fs::MetadataExt;
-    let (me, _) = mapped_uids().unwrap();
+    let me = mapped_uids().unwrap().euid;
     let root_file = [
         "/etc/ssh/ssh_host_ed25519_key",
         "/etc/ssh/ssh_host_ecdsa_key",
@@ -1573,7 +1578,7 @@ fn b1_the_process_view_of_ownership_is_fail_closed() {
     } else {
         assert!(got.is_ok(), "a mapped process takes its own files: {got:?}");
         // and the product view reports the euid that owns the files it just wrote
-        assert_eq!(process_uids().unwrap().0, owner_of(&seal));
+        assert_eq!(process_uids().unwrap().euid, owner_of(&seal));
         eprintln!("b1 process view: the mapped arm ran (accepted its own files)");
     }
 }
@@ -1595,7 +1600,7 @@ fn b1_the_product_view_refuses_in_an_unmapped_namespace() {
             eprintln!("nvstx-b1-child: mapped");
             return;
         }
-        let (me, overflow) = process_uids().expect("the product view");
+        let ProcessIds { euid: me, overflow } = process_uids().expect("the product view");
         assert_eq!(
             me, overflow,
             "an unmapped euid must read as the overflow uid"

@@ -22,6 +22,7 @@ use rustls::sign::CertifiedKey;
 use zeroize::Zeroizing;
 
 use super::CertResolver;
+use crate::proc_ids::{self, OwnerRefusal, ProcIdsError, ProcessIds};
 
 /// The largest PEM file read (a chain of a few certificates, or one key, is far smaller).
 pub const MAX_PEM_BYTES: u64 = 1 << 20;
@@ -152,27 +153,16 @@ fn read_bounded(f: File, which: BedFile) -> Result<Zeroizing<Vec<u8>>, BedFileEr
     Ok(buf)
 }
 
-/// The effective uid in a `/proc/self/status` text (the second field of its `Uid:` line), unless it equals the kernel
-/// overflow uid `overflow` (an unmapped uid, whose files cannot be told apart from other unmapped owners).
-fn euid_from(status: &str, overflow: &str) -> Option<u32> {
-    let euid = status
-        .lines()
-        .find_map(|l| l.strip_prefix("Uid:"))
-        .and_then(|ids| ids.split_whitespace().nth(1))
-        .and_then(|e| e.parse::<u32>().ok())?;
-    let overflow = overflow.trim().parse::<u32>().ok()?;
-    (euid != overflow).then_some(euid)
+/// The reader's answer as this resolver's error: ids that cannot be read establish no uid (fail closed).
+fn ids_from(read: Result<ProcessIds, ProcIdsError>) -> Result<ProcessIds, BedFileError> {
+    read.map_err(|_| BedFileError::KeyOwnerUnknown)
 }
 
-/// This process's effective uid, the same view as nv-stx-lb's P5-3a key-file check: the `Uid:` line of
-/// `/proc/self/status`, never the owner of `/proc/self`, which reads as root for a non-dumpable process (for example
-/// one started from a binary with file capabilities). An unreadable or unmapped uid fails closed.
-fn process_euid() -> Result<u32, BedFileError> {
-    let status =
-        std::fs::read_to_string("/proc/self/status").map_err(|_| BedFileError::KeyOwnerUnknown)?;
-    let overflow = std::fs::read_to_string("/proc/sys/kernel/overflowuid")
-        .map_err(|_| BedFileError::KeyOwnerUnknown)?;
-    euid_from(&status, &overflow).ok_or(BedFileError::KeyOwnerUnknown)
+/// This process's ids, from SEAM-13's one reader ([`proc_ids::current`], SEAM-13 §3.5 item 1, INV-ID-58), the same
+/// view as nv-stx-lb's P5-3a key-file check: the effective uid and the kernel overflow uid. An unreadable source fails
+/// closed here; an unmapped uid fails closed in [`check_key_meta`].
+fn process_ids() -> Result<ProcessIds, BedFileError> {
+    ids_from(proc_ids::current())
 }
 
 /// The facts of a key file the checks read: from `lstat` before the open, or `fstat` on the open handle.
@@ -198,8 +188,8 @@ impl KeyMeta {
 }
 
 /// The checks before the open, the same as the lb's P5-3a validation: a regular file (no symlink), 0600 or tighter,
-/// owned by `euid`.
-fn check_key_meta(checked: KeyMeta, euid: u32) -> Result<(), BedFileError> {
+/// owned by this process's effective uid under `ids` ([`proc_ids::owner_rule`]: an unmapped uid establishes no owner).
+fn check_key_meta(checked: KeyMeta, ids: ProcessIds) -> Result<(), BedFileError> {
     if !checked.regular {
         return Err(BedFileError::KeyNotRegularFile);
     }
@@ -207,10 +197,12 @@ fn check_key_meta(checked: KeyMeta, euid: u32) -> Result<(), BedFileError> {
     if checked.mode & 0o077 != 0 {
         return Err(BedFileError::KeyPermissions);
     }
-    if checked.uid != euid {
-        return Err(BedFileError::KeyOwner);
+    // SEAM-13 INV-ID-58: the one owner rule; where every owner reads as the overflow uid, no owner is ours
+    match proc_ids::owner_rule(checked.uid, ids) {
+        Ok(()) => Ok(()),
+        Err(OwnerRefusal::NotOwner) => Err(BedFileError::KeyOwner),
+        Err(_) => Err(BedFileError::KeyOwnerUnknown),
     }
-    Ok(())
 }
 
 /// The check after the open: the handle is the file that was checked, still a regular file.
@@ -230,7 +222,7 @@ fn open_key(path: &Path) -> Result<File, BedFileError> {
     if !checked.regular {
         return Err(BedFileError::KeyNotRegularFile);
     }
-    check_key_meta(checked, process_euid()?)?;
+    check_key_meta(checked, process_ids()?)?;
     let f = File::open(path).map_err(|_| BedFileError::Unreadable(BedFile::Key))?;
     let held = f
         .metadata()
@@ -375,23 +367,44 @@ mod tests {
         );
     }
 
-    /// CT-NET-46, INV-NET-37: the owner check compares against the effective uid of `/proc/self/status` (the lb's view),
-    /// not the owner of `/proc/self`, which is root for a non-dumpable process. PRESERVE: the effective uid (second
-    /// field) is read, also when it differs from the real one. DENY: an unmapped uid (equal to the overflow uid), a
-    /// missing or malformed `Uid:` line and an unreadable overflow uid establish no uid.
+    /// CT-NET-46, INV-NET-37, through SEAM-13's one reader (INV-ID-58, CT-ID-68): the owner check compares against the
+    /// effective uid of `/proc/self/status` (the lb's view), never the owner of a `/proc` path. PRESERVE: the effective
+    /// uid (second field) is read, also when it differs from the real one, and owns its key. DENY: an unmapped uid (equal
+    /// to the overflow uid), a missing or malformed `Uid:` line and an unreadable overflow uid establish no uid.
     #[test]
     fn ct_net_46_owner_check_uses_the_effective_uid() {
+        let read = |status: &str, overflow: &str| ids_from(proc_ids::parse(status, overflow));
+        let key = |uid| KeyMeta {
+            regular: true,
+            mode: 0o100_600,
+            uid,
+            dev: 7,
+            ino: 42,
+        };
         let status =
             "Name:\tnv-stx-lb\nUid:\t1000\t1001\t1001\t1001\nGid:\t1000\t1000\t1000\t1000\n";
-        assert_eq!(euid_from(status, "65534\n"), Some(1001));
+        let ids = read(status, "65534\n").unwrap();
+        assert_eq!(ids.euid, 1001);
+        assert_eq!(check_key_meta(key(1001), ids), Ok(()));
+        assert_eq!(check_key_meta(key(1000), ids), Err(BedFileError::KeyOwner));
+        let unmapped = read("Uid:\t65534\t65534\t65534\t65534\n", "65534\n").unwrap();
         assert_eq!(
-            euid_from("Uid:\t65534\t65534\t65534\t65534\n", "65534\n"),
-            None
+            check_key_meta(key(65_534), unmapped),
+            Err(BedFileError::KeyOwnerUnknown)
         );
-        assert_eq!(euid_from("Gid:\t1000\t1000\n", "65534\n"), None);
-        assert_eq!(euid_from("Uid:\t1000\n", "65534\n"), None);
-        assert_eq!(euid_from("Uid:\t1000\tx\n", "65534\n"), None);
-        assert_eq!(euid_from(status, ""), None);
+        assert_eq!(
+            read("Gid:\t1000\t1000\n", "65534\n"),
+            Err(BedFileError::KeyOwnerUnknown)
+        );
+        assert_eq!(
+            read("Uid:\t1000\n", "65534\n"),
+            Err(BedFileError::KeyOwnerUnknown)
+        );
+        assert_eq!(
+            read("Uid:\t1000\tx\n", "65534\n"),
+            Err(BedFileError::KeyOwnerUnknown)
+        );
+        assert_eq!(read(status, ""), Err(BedFileError::KeyOwnerUnknown));
     }
 
     /// CT-NET-46, INV-NET-37: the key-file decisions on their own (a non-root test cannot make a file of another uid or
@@ -406,22 +419,38 @@ mod tests {
             dev: 7,
             ino: 42,
         };
-        assert_eq!(check_key_meta(ok, 1001), Ok(()));
+        // a mapped view (euid, the overflow uid 65534)
+        let me = |euid| ProcessIds {
+            euid,
+            overflow: 65_534,
+        };
+        assert_eq!(check_key_meta(ok, me(1001)), Ok(()));
         assert_eq!(
             check_key_meta(
                 KeyMeta {
                     mode: 0o100_400,
                     ..ok
                 },
-                1001
+                me(1001)
             ),
             Ok(())
         );
-        assert_eq!(check_key_meta(ok, 1000), Err(BedFileError::KeyOwner));
-        assert_eq!(check_key_meta(ok, 0), Err(BedFileError::KeyOwner));
+        assert_eq!(check_key_meta(ok, me(1000)), Err(BedFileError::KeyOwner));
+        assert_eq!(check_key_meta(ok, me(0)), Err(BedFileError::KeyOwner));
+        // DENY: the unmapped view (euid = overflow), even for a key that reads as owned by that uid
+        assert_eq!(
+            check_key_meta(
+                ok,
+                ProcessIds {
+                    euid: 1001,
+                    overflow: 1001
+                }
+            ),
+            Err(BedFileError::KeyOwnerUnknown)
+        );
         for mode in [0o100_640, 0o100_604, 0o100_610, 0o100_601] {
             assert_eq!(
-                check_key_meta(KeyMeta { mode, ..ok }, 1001),
+                check_key_meta(KeyMeta { mode, ..ok }, me(1001)),
                 Err(BedFileError::KeyPermissions),
                 "{mode:o}"
             );
@@ -432,7 +461,7 @@ mod tests {
                     regular: false,
                     ..ok
                 },
-                1001
+                me(1001)
             ),
             Err(BedFileError::KeyNotRegularFile)
         );
