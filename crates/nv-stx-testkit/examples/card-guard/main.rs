@@ -355,6 +355,10 @@ struct ThermalReader {
     latest: Arc<Mutex<Option<sys::Sweep>>>,
     stop: Arc<AtomicBool>,
     max_sweep_us: Arc<AtomicU64>,
+    /// Per sensor, the start of the latest good read that ended a stretch of more than 2 s without one (#703 round-6
+    /// SEC LOW-1). The reader sees every sweep, so a stretch that ended while the main thread was not looking (the
+    /// SIGKILL wait, the IP readings) is still seen; the main thread's own view would also count its own pauses.
+    recovered: Arc<Mutex<BTreeMap<String, f64>>>,
 }
 
 /// SEAM-19 INV-DEP-68 (#703 re-review, nv-stx MED): one capture (`devlink`, or `systemctl show` of the platform units)
@@ -426,14 +430,35 @@ impl ThermalReader {
         let latest = Arc::new(Mutex::new(None));
         let stop = Arc::new(AtomicBool::new(false));
         let max_sweep_us = Arc::new(AtomicU64::new(0));
-        let (l, s, m) = (latest.clone(), stop.clone(), max_sweep_us.clone());
+        let recovered = Arc::new(Mutex::new(BTreeMap::new()));
+        let (l, s, m, rc) = (
+            latest.clone(),
+            stop.clone(),
+            max_sweep_us.clone(),
+            recovered.clone(),
+        );
         std::thread::spawn(move || {
             std::thread::sleep(first_delay);
+            // The start of each sensor's latest good read seen by this thread.
+            let mut good: BTreeMap<String, f64> = BTreeMap::new();
             while !s.load(Ordering::SeqCst) {
                 let began = Instant::now();
                 let sw = sys::sweep(&root, &|| t0.elapsed().as_secs_f64());
                 let took = u64::try_from(began.elapsed().as_micros()).unwrap_or(u64::MAX);
                 m.fetch_max(took, Ordering::SeqCst);
+                for (rdg, at) in &sw.readings {
+                    if rdg.input_mc.is_none() {
+                        continue;
+                    }
+                    let prev = good.get(&rdg.key).copied();
+                    if let Some(p) = prev
+                        && guard::stale(p, *at)
+                        && let Ok(mut g) = rc.lock()
+                    {
+                        g.insert(rdg.key.clone(), *at);
+                    }
+                    good.insert(rdg.key.clone(), prev.map_or(*at, |p| p.max(*at)));
+                }
                 if let Ok(mut g) = l.lock() {
                     *g = Some(sw);
                 }
@@ -444,6 +469,16 @@ impl ThermalReader {
             latest,
             stop,
             max_sweep_us,
+            recovered,
+        }
+    }
+
+    /// Whether one of `keys` came back after more than 2 s without a good read, with the good read starting after
+    /// `since` (seconds from `t0`). An unreadable record counts as yes (fail closed).
+    fn recovered_after<'a>(&self, mut keys: impl Iterator<Item = &'a String>, since: f64) -> bool {
+        match self.recovered.lock() {
+            Ok(g) => keys.any(|k| g.get(k).is_some_and(|at| *at > since)),
+            Err(_) => true,
         }
     }
 
@@ -1480,6 +1515,9 @@ fn run_with(
         }
     };
     let duration = w0.elapsed().as_secs_f64();
+    // The loop's end on the reader's clock: a sensor that comes back after this from more than 2 s without a good read
+    // was blind in the post-loop phase (#703 round-6 SEC LOW-1).
+    let loop_end_t = now();
     // The captures are the loop's: none runs during the grace or the unit stops. Each kind's longest is recorded.
     for (k, cr) in [("devlink", &dev_reader), ("units", &unit_reader)] {
         if let Some(s) = cr.as_ref().and_then(CaptureReader::max_s) {
@@ -1610,6 +1648,19 @@ fn run_with(
             judge();
             result.units_stopped.insert(u.clone(), ok);
         }
+        // Once after the last stop, or after the IP readings when there is none: the SIGKILL wait and the IP readings
+        // judge nothing themselves (#703 round-6 SEC LOW-1).
+        judge();
+    }
+    // A blind stretch that ended before the main thread looked again (in the SIGKILL wait or the IP readings): the
+    // reader saw it.
+    post_stale |= reader.recovered_after(good_at.keys(), loop_end_t);
+    // Recorded for every end (round-6 GAPS A2), not only the `Completed` end it turns below: the guard-sources probe
+    // then refuses a `Pass` on it too.
+    if post_stale {
+        result
+            .sources
+            .insert("temperatures".into(), "stale-after-loop".into());
     }
     // Only an end that could count is turned: an abort, a pull-back or a lost heartbeat never counts already and
     // keeps its own cause (#703 round-5 gates).
@@ -4198,9 +4249,9 @@ mod tests {
 
     /// #703 round-5 gates: one staleness rule for every post-loop phase. DENY: the workload's leader exits 0 at once
     /// and leaves a TERM-ignoring child that swaps the ASIC input for a FIFO (the reader blocks); the sensor goes stale
-    /// inside the 6 s SIGTERM grace, which escalates to SIGKILL, and the `Completed` end becomes `source-stale` (no
-    /// stop units, so only the grace can see it), with no re-entry hold. PRESERVE: the same child exiting by itself
-    /// after 2 s with the sensor fresh leaves `Completed`.
+    /// inside the 15 s SIGTERM grace, which escalates to SIGKILL at once (back within 9 s of the swap), and the
+    /// `Completed` end becomes `source-stale` (no stop units, so only the grace can see it), with no re-entry hold.
+    /// PRESERVE: the same child exiting by itself after 2 s with the sensor fresh leaves `Completed`.
     #[test]
     fn ct_dep_86_a_stale_sensor_during_the_grace_never_counts() {
         let fx = Fx::new("d40-grace-stale", 70_000);
@@ -4208,18 +4259,36 @@ mod tests {
         let w = fx.script(
             "grace-fifo",
             &format!(
-                "( trap '' TERM; sleep 0.3; rm -f '{d0}/{ASIC0}'; mkfifo '{d0}/{ASIC0}'; exec sleep 30 ) & exit 0"
+                "( trap '' TERM; sleep 0.3; rm -f '{d0}/{ASIC0}'; mkfifo '{d0}/{ASIC0}'; \
+                 date +%s.%N > '{d0}/swapped_at'; exec sleep 60 ) & exit 0"
             ),
         );
         let wr: Vec<&str> = w.iter().map(String::as_str).collect();
         let mut d = fx.def(&wr, 20);
-        d.grace_s = 6;
-        let r = run_bounded(d, fx.env(), Duration::from_secs(40));
+        // Long enough that a guard that only waits it out (no escalation) cannot meet the bound below.
+        d.grace_s = 15;
+        let r = run_bounded(d, fx.env(), Duration::from_secs(50));
+        // The same wall clock as the child's stamp (`date`), read the moment the run returned (#703 round-6 CYW
+        // HIGH-1: `duration_s` ends with the loop, before the grace, so it cannot time the escalation).
+        let back: f64 =
+            String::from_utf8(Command::new("date").arg("+%s.%N").output().unwrap().stdout)
+                .unwrap()
+                .trim()
+                .parse()
+                .unwrap();
         release_fifo(&fx);
+        let swapped: f64 = fs::read_to_string(fx.dir.join("swapped_at"))
+            .unwrap()
+            .trim()
+            .parse()
+            .unwrap();
         assert_eq!(r.end, stale_temperatures(), "DENY: {r:?}");
+        // Stale about 2 s after the swap, SIGKILL at once, then the sampler wait (≤ 4 s); waiting out the 15 s grace
+        // fails it.
         assert!(
-            r.duration_s < 10.0,
-            "SIGKILL before the grace ran out: {r:?}"
+            back - swapped < 9.0,
+            "SIGKILL before the grace ran out: {:.2} s after the swap",
+            back - swapped
         );
         assert!(!marker(&fx).exists(), "{r:?}");
 
@@ -4235,6 +4304,69 @@ mod tests {
             "PRESERVE: {r:?}"
         );
         assert!(!marker(&fx).exists());
+    }
+
+    /// #703 round-6 SEC LOW-1: the SIGKILL wait and the IP readings judge nothing themselves. A `systemctl show` of the
+    /// IP accounting (after the workload ran) that zeroes the ASIC input (no reading) for 3 s:
+    /// - DENY, the input restored before it returns: the reader saw the blind stretch, so `Completed` becomes
+    ///   `source-stale` and `temperatures` reads `stale-after-loop`, with no marker;
+    /// - DENY, the input left at 0: the last judge after the stops sees it stale;
+    /// - PRESERVE, a 3 s IP reading with the input untouched stays `Completed` (the main thread's own pause is no
+    ///   blind sensor).
+    #[test]
+    fn ct_dep_86_a_blind_stretch_in_the_ip_readings_never_counts() {
+        let case = |name: &str, body: &str| {
+            let fx = Fx::new(name, 70_000);
+            let d0 = fx.dir.display();
+            let mut env = fx.env();
+            env.systemctl_ip = fx.script(
+                "sysip-blind",
+                &format!(
+                    "if [ -e '{d0}/ran' ]; then {}; fi\n\
+                     echo LoadState=loaded; echo InvocationID=inv; echo IPAccounting=yes\n\
+                     echo IPEgressPackets=1; echo IPIngressPackets=1; echo IPEgressBytes=1; echo IPIngressBytes=1",
+                    body.replace("@D", &d0.to_string())
+                ),
+            );
+            let w = fx.script("w-ran", &format!("touch '{d0}/ran'"));
+            let wr: Vec<&str> = w.iter().map(String::as_str).collect();
+            let mut d = fx.def(&wr, 20);
+            d.ip_accounting_units = vec!["nv-stx-fx.service".into()];
+            let r = run_bounded(d, env, Duration::from_secs(40));
+            let marked = marker(&fx).exists();
+            (r, marked)
+        };
+        let (r, marked) = case(
+            "d40-ip-blind-back",
+            &format!("printf '0\\n' > '@D/{ASIC0}'; sleep 3; printf '70000\\n' > '@D/{ASIC0}'"),
+        );
+        assert_eq!(r.end, stale_temperatures(), "DENY (came back): {r:?}");
+        assert_eq!(
+            r.sources.get("temperatures").map(String::as_str),
+            Some("stale-after-loop"),
+            "{r:?}"
+        );
+        assert!(!marked, "{r:?}");
+
+        let (r, marked) = case(
+            "d40-ip-blind-still",
+            &format!("printf '0\\n' > '@D/{ASIC0}'; sleep 3"),
+        );
+        assert_eq!(r.end, stale_temperatures(), "DENY (still blind): {r:?}");
+        assert!(!marked, "{r:?}");
+
+        let (r, marked) = case("d40-ip-slow-fresh", "sleep 3");
+        assert_eq!(
+            r.end,
+            EndReason::Completed { exit_code: Some(0) },
+            "PRESERVE: {r:?}"
+        );
+        assert_eq!(
+            r.sources.get("temperatures").map(String::as_str),
+            Some("ok"),
+            "{r:?}"
+        );
+        assert!(!marked, "{r:?}");
     }
 
     /// PRESERVE (#703 plan check HIGH-1): the first smart-log document arriving 2.5 s after start (inside the 3 s
