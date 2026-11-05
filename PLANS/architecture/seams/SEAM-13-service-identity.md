@@ -457,7 +457,8 @@ The request of §13 item 5 is answered.
      a Recovery-class batch without at least one `0x0100` (nv-stx's ruling 4(b) on #680; WP-D0-04 t3b/t3c, SEAM-19
      §3.20, §13 item 5). It does not hold today, and it lands before any Recovery-class floor writer (S4c-2) merges.
      Until then every writer of a `Recovery` row puts the `0x0100` in its batch itself. Every batch this item covers
-     also holds its `0x8013` record; an audit-only Recovery batch (SEAM-18 §3.9's tier-change event) stays valid.
+     also holds its own floor record (`0x8013`, or `0x8021` for the binding rows, §3.3 "`IdentityFloors` in code");
+     an audit-only Recovery batch (SEAM-18 §3.9's tier-change event) stays valid.
    - **Never past the budget.** The exemption lifts the tiers, never the budget. A Recovery batch may use the one
      shared 1 MiB reserve, and never more than the store's three shares (journal 4 MiB, audit 6 MiB, that reserve) of
      the 16 MiB state budget (SEAM-19 §3.20 budgets row). A batch the reserve cannot hold is refused before its first
@@ -477,7 +478,7 @@ The request of §13 item 5 is answered.
    |---|---|---|
    | Activation: the first floors record (`create_initial`, §3.5 step 3), or `cluster_id` set at join | `0x8013` | `Ordinary`: refusing it leaves the card unactivated or unjoined |
    | A role's `AdmissionGeneration` advanced by a new decision. An admission is withdrawn only as a revocation-feed entry (§3.16; the `prod`-decision revocation of §3.21), never by a key-9 advance. A new decision may narrow a scope (a higher `scope_generation`, §3.12), but peers re-check scope per stream from desired state (SEAM-08 §3.8 check 1), so refusing the advance keeps no access the narrowing withdraws | `0x8013` key 9 | `Ordinary` |
-   | `revocation_feed_generation` advanced by applied deltas that carry at least one entry (§3.16 rule 1; each entry revokes its `subject`). A message with no entries (a heartbeat, §3.16 key 9) is no `Recovery` row: if it advances key 8 at all it is ordinary, so automated feed traffic never draws on the shared reserve. One key-8 advance that applies several messages is this row only if every message it applies carries at least one entry | `0x8013` key 8 | `Recovery` |
+   | `revocation_feed_generation` advanced by applied deltas that carry at least one entry (§3.16 rule 1; each entry revokes its `subject`). A message with no entries (a heartbeat, §3.16 key 9) is no `Recovery` row: if it advances key 8 at all it is ordinary, so automated feed traffic never draws on the shared reserve. One key-8 advance that applies several messages is this row only if every message it applies carries at least one entry; the applier writes the messages that carry entries in a batch of their own | `0x8013` key 8 | `Recovery` |
    | `revocation_feed_generation` advanced by a snapshot whose revoked set is a superset of the installed one (the comparison reads only the revoked set; `generation` is the advance itself) | `0x8013` key 8 | `Recovery` |
    | `revocation_feed_generation` advanced by any other snapshot (one that drops an installed entry) | `0x8013` key 8 | `Ordinary` |
    | `trust_bundle_generation` advanced by a removal-only bundle. Against the installed bundle, every §3.4 field is compared: `version`, `trust_domain`, `cluster_id` and `extensions` are equal; `generation` is greater (the advance itself); `issued_at_ms` is not compared; `min_peer_bundle` is not lower; the `planes`, `verifier_members`, `feed_signers` and `nvidia_roots` entries are each a subset (a kept verifier member keeps its `id`, `node` and `cert` unchanged, and its `capabilities` are a subset); and `retired` is a superset | `0x8013` key 7 | `Recovery` |
@@ -495,7 +496,8 @@ The request of §13 item 5 is answered.
      - **Routes.** The writer derives the class from the compiled route registry row (SEAM-17), and a test checks
        the mapping (nv-stx's ruling 4(a) on #680).
      - **Writers that are not routes** (the revocation-feed applier, the trust-bundle installer, admission renewal,
-       the recovery `MK` rotation and the continuity `MK` rotation): each is a named operation type, listed in the
+       the recovery `MK` rotation, the continuity `MK` rotation, and the agent's handler for a console-initiated
+       credential revocation, SEAM-23 §3.6.2): each is a named operation type, listed in the
        same mapping test. The two rotations are separate operation types: the §3.5 trigger in the agent's code (the
        development-exit flow, the compromise or key-store recovery command, the schedule) picks one, never a reason
        a caller supplies.
