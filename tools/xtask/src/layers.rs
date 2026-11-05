@@ -4229,9 +4229,10 @@ fn is_dev_target(rel: &str) -> bool {
 /// `mod`, `fn`, `impl`, `const`, `static`, `struct`, `enum` or `trait`. On a struct field, an enum variant, a match
 /// arm, a statement or an expression it covers nothing, because the first brace after it can open the NEXT item, whose
 /// product code would then escape (fail closed). Stated limits (SEAM-01 §3.5, XO ruling of 5 November 2026: no further
-/// grammar rule here): only the next word is read, so a `fn`-pointer tuple field, a raw-identifier `r#fn`/`r#mod`/
-/// `r#impl` field, variant or arm (`scan_code` blanks `r#`) and a const generic parameter still read as items. The
-/// `test-doubles` feature seal is the guarantee.
+/// grammar rule here): only the next word is read, so a `fn`-pointer tuple field, a field, variant or arm named with
+/// any of the eight item keywords as a raw identifier (`scan_code` blanks `r#`) and a const generic parameter still
+/// read as items. For the `[mint.dev-only]` scans the `test-doubles` feature seal is the guarantee; rule (d) and the
+/// kernel funnel have no compiler backstop, so for them these are open gaps closed only by review.
 fn cfg_test_spans(code: &str) -> Vec<(usize, usize)> {
     cfg_test_spans_where(code, starts_item)
 }
