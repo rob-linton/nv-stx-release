@@ -1312,6 +1312,7 @@ Source: [SEAM-23 §12](SEAM-23-console-distribution.md#12-open-decisions). Skill
 | OD-CON-26 | Registry protocol and identity mapping for imports: the architecture says only "OCI-compatible registry with ORAS", enterprise mirrors and offline … | (a); OCI layout, artifact type and media types from the SEAM-19 §3.14 OCI projection (OD-DEP-07); only auth schemes and registry products are qualified in M0 | M0 with SEAM-19 | closed in draft |
 | OD-CON-27 | Group size for jobs that affect active roles: MVP §15 L1081 says appliance updates drain one node at a time; DIST §5 L138 allows bounded rolling … | (a) until M3 scale evidence justifies (b) through an architecture change | M3 with SEAM-11 | open |
 | OD-CON-28 | Coexistence with an external DPF/fleet controller (MVP §3 L212; NVI §2 NVI-04 L43) | (a) for M1; (b) only with a qualified adapter (SEAM-26) | M1 with SEAM-26, SEAM-19 | open |
+| OD-CON-29 | Binding-generation arithmetic across consoles: a transfer back, a re-registration or a fresh console can repeat or undercut a generation already issued, against SEAM-13's floor and `ConsoleBinding` subject and SEAM-17 kind 2's `old + 1` … | (a) every new binding takes max(console's record, `prior_binding`) + 1, and the card checks only a transfer's increase (the XO's ruling, 5 November 2026) | DEV-0, before WP-D0-10's binding code, with SEAM-13, SEAM-17 | open |
 
 ### SEAM-24 BAK: Backup, PITR, restore and namespace export
 
