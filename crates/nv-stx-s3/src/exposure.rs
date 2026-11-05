@@ -5,11 +5,19 @@
 //! manifest builder calls first:
 //! - the two credential codes are refused: naming `AUZ_CREDENTIAL_REVOKED` (or its distinction from
 //!   `AUZ_CREDENTIAL_UNKNOWN`) would tell a key-ID holder that a revoked key exists (SEAM-14 §6);
+//! - the two binding codes are refused: naming `AUZ_NAMESPACE_MISMATCH` or `AUZ_SERVICE_NOT_ASSIGNED` would tell a
+//!   client about another namespace's credential or the service assignment (SEAM-07 INV-S3-03, SEAM-14 §6 "no
+//!   foreign detail");
 //! - every `ERR_CONCEALED_`-prefixed name is refused: a concealed refusal renders like its own-scope form and never
 //!   appears as a detail code (SEAM-20 INV-ERR-06, the same prefix rule as the `errors-registry` generator).
 
-/// The credential codes never exposed (SEAM-14 §6).
-const REFUSED: [&str; 2] = ["AUZ_CREDENTIAL_UNKNOWN", "AUZ_CREDENTIAL_REVOKED"];
+/// The credential and binding codes never exposed (SEAM-14 §6, SEAM-07 INV-S3-03).
+const REFUSED: [&str; 4] = [
+    "AUZ_CREDENTIAL_UNKNOWN",
+    "AUZ_CREDENTIAL_REVOKED",
+    "AUZ_NAMESPACE_MISMATCH",
+    "AUZ_SERVICE_NOT_ASSIGNED",
+];
 
 /// The prefix of SEAM-20's concealed codes.
 const CONCEALED_PREFIX: &str = "ERR_CONCEALED_";
@@ -29,7 +37,7 @@ impl std::error::Error for NotExposable {}
 /// Whether `code_name` may be carried by `x-nv-stx-error-code` or `<NvStxDetail>`.
 ///
 /// # Errors
-/// [`NotExposable`] for the two credential codes and every `ERR_CONCEALED_` name.
+/// [`NotExposable`] for the two credential codes, the two binding codes and every `ERR_CONCEALED_` name.
 pub fn check_exposable(code_name: &str) -> Result<(), NotExposable> {
     // SEAM-07 INV-S3-14: nothing about a hidden credential or a concealed entry reaches a response
     if REFUSED.contains(&code_name) || code_name.starts_with(CONCEALED_PREFIX) {
@@ -52,10 +60,10 @@ pub fn check_manifest_codes<'a>(
 mod tests {
     use super::*;
 
-    /// DENY: each credential code and a concealed name, alone and inside a list. PRESERVE: the §3.20 and §3.17
-    /// examples `TR_REQUIRES_HTTPS` and `LK_FENCED`, alone and as a list.
+    /// DENY: each credential code, each binding code and a concealed name, alone and inside a list. PRESERVE: the
+    /// §3.20 and §3.17 examples `TR_REQUIRES_HTTPS` and `LK_FENCED`, alone and as a list.
     #[test]
-    fn ct_s3_49_credential_and_concealed_codes_are_never_exposed() {
+    fn ct_s3_49_credential_binding_and_concealed_codes_are_never_exposed() {
         let ok = ["TR_REQUIRES_HTTPS", "LK_FENCED"];
         for name in ok {
             assert_eq!(check_exposable(name), Ok(()), "{name}");
@@ -64,6 +72,8 @@ mod tests {
         for bad in [
             "AUZ_CREDENTIAL_UNKNOWN",
             "AUZ_CREDENTIAL_REVOKED",
+            "AUZ_NAMESPACE_MISMATCH",
+            "AUZ_SERVICE_NOT_ASSIGNED",
             "ERR_CONCEALED_NOT_FOUND",
             "ERR_CONCEALED_DENIED",
         ] {

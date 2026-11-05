@@ -705,9 +705,9 @@ impl S3ProtocolAdapter for Cp021Adapter {
                 req.region(),
             )
             .map_err(|e| S3Error::new(e.0))?;
-        // SEAM-14 INV-AUZ-29: a grant past its not_after_ms (SEAM-14 §3.8: credential expiry or the scope window) is
-        // never used; measured on the protective side (QualifiedNow.upper), and answered like a revoked credential
-        // (§3.8 check 5), which renders as an unknown one
+        // SEAM-14 INV-AUZ-18: binding check 3 (Active, unexpired) at the head only: a grant past its not_after_ms
+        // (SEAM-14 §3.8 L834, a validity bound, not a deadline) is never used; measured on the protective side
+        // (QualifiedNow.upper), and answered like a revoked credential, which renders as an unknown one
         let expired = u64::try_from(now.upper().as_millis())
             .map_or(true, |upper| grant.not_after_ms <= upper);
         if expired {
@@ -822,14 +822,21 @@ impl S3ProtocolAdapter for Cp021Adapter {
         let grant: SigningKeyGrant = keys
             .signing_key(&endpoint, req.access_key_id(), req.date(), req.region())
             .map_err(|e| S3Error::new(e.0))?;
-        // SEAM-07 INV-S3-02: the body is checked under the credential verify accepted; a grant whose credential or
-        // generation changed fails closed, never passes. Expiry (`not_after_ms`) is decided once, at the head, in
-        // `verify`; this re-fetch does not re-check it (an open question to SEAM-14, INV-AUZ-29)
+        // SEAM-14 INV-AUZ-18: binding check 2 first: a re-fetched grant for another namespace is a binding refusal,
+        // never a retryable change
+        if grant.namespace_id != ev.namespace {
+            return Err(fail(auz::AUZ_NAMESPACE_MISMATCH));
+        }
+        // SEAM-07 INV-S3-02: the body is checked under the credential verify accepted. A changed credential or
+        // generation is a guard change after the decision (SEAM-14 §3.12: Credential(c) is bumped on disable, revoke
+        // or expiry change; §6: AUZ_POLICY_CHANGED, refresh and retry); a changed principal under the same credential
+        // and generation is impossible by contract and fails closed the same way. Expiry is decided once, at the head,
+        // in `verify` (binding check 3); withdrawal during the body is G2's at publication (SEAM-14 INV-AUZ-28)
         if grant.credential.id != ev.credential
             || grant.credential.generation != ev.credential_generation
-            || grant.namespace_id != ev.namespace
+            || grant.principal != ev.principal
         {
-            return Err(fail(codes::S3_SIGNATURE_MISMATCH));
+            return Err(fail(auz::AUZ_POLICY_CHANGED));
         }
         let wire_len = match req.framing() {
             Framing::Length(n) => n,

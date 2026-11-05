@@ -98,6 +98,8 @@ struct Keys {
     namespace: Option<NamespaceId>,
     /// A credential other than `credential(..)` (the access key now resolves to another credential).
     credential_id: Option<CredentialId>,
+    /// A principal other than `principal()` under the same credential and generation (impossible by contract).
+    principal: Option<PrincipalId>,
     /// The grant's `not_after_ms` (default: never expires).
     not_after_ms: u64,
     /// A refusal instead of a grant (the provider's registered code).
@@ -126,6 +128,7 @@ impl Keys {
             generation,
             namespace: None,
             credential_id: None,
+            principal: None,
             not_after_ms: u64::MAX,
             refuse: None,
         }
@@ -133,6 +136,19 @@ impl Keys {
     fn foreign_namespace() -> Self {
         Self {
             namespace: Some(NamespaceId::from_bytes(id16(12)).unwrap()),
+            ..Self::new()
+        }
+    }
+    /// Another namespace and a changed generation at once: the binding refusal must win over the guard change.
+    fn foreign_namespace_rotated() -> Self {
+        Self {
+            namespace: Some(NamespaceId::from_bytes(id16(12)).unwrap()),
+            ..Self::at(2)
+        }
+    }
+    fn other_principal() -> Self {
+        Self {
+            principal: Some(PrincipalId::from_bytes(id16(15)).unwrap()),
             ..Self::new()
         }
     }
@@ -167,7 +183,7 @@ impl SigningKeyProvider for Keys {
         Ok(SigningKeyGrant {
             k_signing: Zeroizing::new(k_signing(EXAMPLE_SECRET, date, region.as_str(), "s3")),
             credential,
-            principal: principal(),
+            principal: self.principal.unwrap_or_else(principal),
             namespace_id: self.namespace.unwrap_or(endpoint.scope.namespace),
             restriction: None,
             not_after_ms: self.not_after_ms,
@@ -611,9 +627,10 @@ fn ct_s3_49_namespace_binding_is_checked_after_the_signature() {
     assert_eq!(ev.namespace, endpoint_ref().scope.namespace);
 }
 
-/// SEAM-14 §3.8 (`not_after_ms`, a validity bound) and INV-AUZ-29. DENY: a grant whose `not_after_ms` is at or before
-/// the protective side of the qualified interval (`QualifiedNow.upper`) is never used; it is answered like a revoked
-/// credential (§3.8 check 5), which renders exactly as an unknown one. PRESERVE: a grant valid past `upper` verifies.
+/// SEAM-14 §3.8 binding check 3 (`not_after_ms`, a validity bound, decided at the head; SEAM-07 §3.9 "Time"). DENY: a
+/// grant whose `not_after_ms` is at or before the protective side of the qualified interval (`QualifiedNow.upper`) is
+/// never used; it is answered like a revoked credential, which renders exactly as an unknown one. PRESERVE: a grant
+/// valid past `upper` verifies.
 #[test]
 fn ct_s3_49_an_expired_grant_is_refused_on_the_protective_side() {
     let a = adapter();
@@ -1497,35 +1514,84 @@ fn ct_s3_49_body_signatures_lengths_and_digests_are_enforced() {
     );
 }
 
-/// D2 (rev4 L8): `body_validator` fetches the grant again and fails closed when its credential generation differs
-/// from the evidence's (DENY), and builds the validator when it matches (PRESERVE).
+/// SEAM-14 §3.12 / §6 (rev7, nv-stx7 MED-1). `body_validator` fetches the grant again. A changed credential
+/// generation is a guard change after the decision. DENY: `AUZ_POLICY_CHANGED`, rendered `503 ServiceUnavailable`
+/// (refresh and retry), never a 403 that sends a client with the right secret looking for a secret problem.
+/// PRESERVE: the same generation builds the validator.
 #[test]
 fn ct_s3_49_body_validator_refuses_a_changed_grant() {
     let rotated = Keys::at(2);
     let Err(e) = example_validator(&s3_chunked_example(), &rotated) else {
         panic!("a changed grant built a validator");
     };
-    assert_eq!(code(&e), "S3_SIGNATURE_MISMATCH");
+    assert_eq!(code(&e), "AUZ_POLICY_CHANGED");
+    assert_eq!(rendered(&e), (503, "ServiceUnavailable".into()));
     assert_eq!(rotated.calls(), 1);
     let same = Keys::new();
     assert!(example_validator(&s3_chunked_example(), &same).is_ok());
     assert_eq!(same.calls(), 1);
 }
 
-/// DENY: a re-fetched grant that names another credential, or another namespace, than the evidence fails closed with
-/// `S3_SIGNATURE_MISMATCH`. PRESERVE: the evidence's own credential and namespace build the validator.
+/// DENY:
+/// - a re-fetched grant naming another credential, or another principal under the same credential and generation,
+///   is `AUZ_POLICY_CHANGED` (503);
+/// - one for another namespace is `AUZ_NAMESPACE_MISMATCH` (binding check 2, `403 AccessDenied`);
+/// - another namespace together with a changed generation is still `AUZ_NAMESPACE_MISMATCH`: the binding check runs
+///   first, so a foreign grant never reads as a retryable change.
+///
+/// PRESERVE: the evidence's own credential, principal and namespace build the validator.
 #[test]
-fn ct_s3_49_body_validator_refuses_another_credential_or_namespace() {
-    for (what, keys) in [
-        ("another credential", Keys::other_credential()),
-        ("another namespace", Keys::foreign_namespace()),
+fn ct_s3_49_body_validator_refuses_another_credential_principal_or_namespace() {
+    for (what, keys, code_name, status, s3_code) in [
+        (
+            "another credential",
+            Keys::other_credential(),
+            "AUZ_POLICY_CHANGED",
+            503,
+            "ServiceUnavailable",
+        ),
+        (
+            "another principal",
+            Keys::other_principal(),
+            "AUZ_POLICY_CHANGED",
+            503,
+            "ServiceUnavailable",
+        ),
+        (
+            "another namespace",
+            Keys::foreign_namespace(),
+            "AUZ_NAMESPACE_MISMATCH",
+            403,
+            "AccessDenied",
+        ),
+        (
+            "another namespace and a new generation",
+            Keys::foreign_namespace_rotated(),
+            "AUZ_NAMESPACE_MISMATCH",
+            403,
+            "AccessDenied",
+        ),
     ] {
         let Err(e) = example_validator(&s3_chunked_example(), &keys) else {
             panic!("{what}: a validator was built");
         };
-        assert_eq!(code(&e), "S3_SIGNATURE_MISMATCH", "{what}");
+        assert_eq!(code(&e), code_name, "{what}");
+        assert_eq!(rendered(&e), (status, s3_code.into()), "{what}");
         assert_eq!(keys.calls(), 1, "{what}");
     }
+    assert!(example_validator(&s3_chunked_example(), &Keys::new()).is_ok());
+}
+
+/// rev7, nv-stx7 LOW-4a. DENY: a refusal on the re-fetch (the provider's `AUZ_DEPENDENCY_UNAVAILABLE`) passes
+/// through unchanged, and no validator is built. PRESERVE: the same request with a granting provider builds one.
+#[test]
+fn ct_s3_49_body_validator_passes_a_refetch_refusal_through() {
+    let refusing = Keys::refusing(auz::AUZ_DEPENDENCY_UNAVAILABLE);
+    let Err(e) = example_validator(&s3_chunked_example(), &refusing) else {
+        panic!("a refused re-fetch built a validator");
+    };
+    assert_eq!(code(&e), "AUZ_DEPENDENCY_UNAVAILABLE");
+    assert_eq!(refusing.calls(), 1);
     assert!(example_validator(&s3_chunked_example(), &Keys::new()).is_ok());
 }
 
