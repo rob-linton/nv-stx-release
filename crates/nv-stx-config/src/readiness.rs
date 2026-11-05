@@ -23,6 +23,25 @@ use core::num::NonZeroU16;
 
 use serde::{Deserialize, Serialize};
 
+/// A non-zero code this build does not know, kept as received (SEAM-19 §3.11, 0.39). It is used by both `ReasonCode`
+/// and `DependencyRef`. Only their `from_code` builds one, and only for a code it does not know, so `Unknown` can never
+/// carry a known code:
+///
+/// ```compile_fail
+/// use core::num::NonZeroU16;
+/// use nv_stx_config::readiness::{ReasonCode, UnknownCode};
+/// let _ = ReasonCode::Unknown(UnknownCode(NonZeroU16::new(3).unwrap()));
+/// ```
+#[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord, Hash)]
+pub struct UnknownCode(NonZeroU16);
+
+impl UnknownCode {
+    /// The code as received.
+    pub const fn get(self) -> u16 {
+        self.0.get()
+    }
+}
+
 /// Why a role's own preconditions are not met (SEAM-19 §3.11 table; append-only, 0 invalid).
 #[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord, Hash)]
 pub enum ReasonCode {
@@ -37,7 +56,7 @@ pub enum ReasonCode {
     /// The node's clock is not trusted (SEAM-12's `ClockUntrusted`). (5)
     ClockUntrusted,
     /// A code this build does not know. It never reads as ready.
-    Unknown(NonZeroU16),
+    Unknown(UnknownCode),
 }
 
 impl ReasonCode {
@@ -53,7 +72,13 @@ impl ReasonCode {
         }
     }
 
-    /// The reason for `code`; `None` for the invalid 0. A code this build does not know is `Unknown`.
+    /// The reason for `code`; `None` for the invalid 0. A code this build does not know is `Unknown`:
+    ///
+    /// ```
+    /// use nv_stx_config::readiness::ReasonCode;
+    /// let r = ReasonCode::from_code(6).expect("6 is not 0");
+    /// assert!(matches!(r, ReasonCode::Unknown(u) if u.get() == 6));
+    /// ```
     pub const fn from_code(code: u16) -> Option<Self> {
         Some(match code {
             1 => Self::EngineStageNoWorker,
@@ -62,7 +87,7 @@ impl ReasonCode {
             4 => Self::AdmissionNotCurrent,
             5 => Self::ClockUntrusted,
             n => match NonZeroU16::new(n) {
-                Some(n) => Self::Unknown(n),
+                Some(n) => Self::Unknown(UnknownCode(n)),
                 None => return None,
             },
         })
@@ -92,7 +117,7 @@ pub enum DependencyRef {
     /// The selected data-KMS. (3)
     Kms,
     /// A dependency this build does not know.
-    Unknown(NonZeroU16),
+    Unknown(UnknownCode),
 }
 
 impl DependencyRef {
@@ -113,7 +138,7 @@ impl DependencyRef {
             2 => Self::Pools,
             3 => Self::Kms,
             n => match NonZeroU16::new(n) {
-                Some(n) => Self::Unknown(n),
+                Some(n) => Self::Unknown(UnknownCode(n)),
                 None => return None,
             },
         })
@@ -231,6 +256,102 @@ mod tests {
         }
         assert_eq!(ReasonCode::from_code(0), None, "0 is invalid");
         assert_eq!(DependencyRef::from_code(0), None, "0 is invalid");
+        // LOW 2: the first unassigned code of each set is pinned as Unknown, so assigning it is a visible change here
+        let r = ReasonCode::from_code(6).unwrap();
+        assert!(matches!(r, ReasonCode::Unknown(u) if u.get() == 6));
+        assert_eq!((r.code(), r.name()), (6, "unknown"));
+        let d = DependencyRef::from_code(4).unwrap();
+        assert!(matches!(d, DependencyRef::Unknown(u) if u.get() == 4));
+        assert_eq!((d.code(), d.name()), (4, "unknown"));
+        // LOW 3: every known code round-trips to its own variant, never to Unknown, across the whole u16 space
+        for c in 1..=u16::MAX {
+            let r = ReasonCode::from_code(c).unwrap();
+            assert_eq!(r.code(), c);
+            assert_eq!(matches!(r, ReasonCode::Unknown(_)), c > 5, "{c}");
+            let d = DependencyRef::from_code(c).unwrap();
+            assert_eq!(d.code(), c);
+            assert_eq!(matches!(d, DependencyRef::Unknown(_)), c > 3, "{c}");
+        }
+    }
+
+    /// MED-1 (D9 E2b): no wire form exists yet for the data-readiness types (module doc), so nothing may encode
+    /// `DataReady`, `ReasonCode`, `DependencyRef` or `UnknownCode`. The attributes on each of those declarations name no
+    /// serde trait, protobuf derive, DM-CBE or byte encoder; `readiness.rs` names no protobuf, DM-CBE or byte encoder at
+    /// all; and no file of this crate implements a serde trait for them. The footprint states in this file are
+    /// SEAM-19 0.36's (#666) and serialise by design, so the serde needles are scoped to the guarded declarations, not
+    /// the whole file. Every needle is built with `concat!`, so this scan never finds its own source.
+    #[test]
+    fn readiness_types_have_no_encoding_yet() {
+        fn rs_files(dir: &std::path::Path, out: &mut Vec<std::path::PathBuf>) {
+            for e in std::fs::read_dir(dir).unwrap() {
+                let p = e.unwrap().path();
+                if p.is_dir() {
+                    rs_files(&p, out);
+                } else if p.extension().is_some_and(|x| x == "rs") {
+                    out.push(p);
+                }
+            }
+        }
+        let src = std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("src");
+        let mut files = Vec::new();
+        rs_files(&src, &mut files);
+        // harness: the scan sees this file and the rest of the crate, or it proves nothing
+        assert!(files.len() >= 2, "harness: {files:?}");
+        let me = std::fs::read_to_string(src.join("readiness.rs")).unwrap();
+        for needle in [
+            concat!("pro", "st"),
+            concat!("Cb", "e"),
+            concat!("to_", "bytes"),
+        ] {
+            assert!(!me.contains(needle), "readiness.rs names {needle}");
+        }
+        let encoders = [
+            concat!("Seri", "alize"),
+            concat!("Deseri", "alize"),
+            concat!("pro", "st"),
+            concat!("Cb", "e"),
+        ];
+        let lines: Vec<&str> = me.lines().collect();
+        for decl in [
+            "pub enum DataReady ",
+            "pub enum ReasonCode ",
+            "pub enum DependencyRef ",
+            "pub struct UnknownCode(",
+        ] {
+            let at = lines
+                .iter()
+                .position(|l| l.starts_with(decl))
+                .unwrap_or_else(|| panic!("harness: {decl} not found"));
+            // the attribute and doc lines directly above the declaration, up to the previous blank line
+            let attrs: Vec<&&str> = lines[..at]
+                .iter()
+                .rev()
+                .take_while(|l| !l.trim().is_empty())
+                .filter(|l| l.trim_start().starts_with("#["))
+                .collect();
+            // harness: each declaration's derive line is in view, or the scan proves nothing
+            assert!(
+                attrs.iter().any(|a| a.contains("derive(")),
+                "harness: no derive above {decl}"
+            );
+            for a in attrs {
+                let hit = encoders.iter().find(|e| a.contains(*e));
+                assert!(hit.is_none(), "{decl}: {a}");
+            }
+        }
+        let traits = [concat!("Seri", "alize"), concat!("Deseri", "alize")];
+        let types = ["DataReady", "ReasonCode", "DependencyRef", "UnknownCode"];
+        for f in &files {
+            let text = std::fs::read_to_string(f).unwrap();
+            for line in text
+                .lines()
+                .filter(|l| l.trim_start().starts_with(concat!("im", "pl")))
+            {
+                let encodes = traits.iter().any(|t| line.contains(t));
+                let ours = types.iter().any(|t| line.contains(&format!(" for {t}")));
+                assert!(!(encodes && ours), "{}: {line}", f.display());
+            }
+        }
     }
 
     /// DENY (lane nv-stx's ruling): a code this build does not know is kept, and a role reporting it is not ready;
