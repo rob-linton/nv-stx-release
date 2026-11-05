@@ -2187,6 +2187,9 @@ version = "0.1.0"
 [[package]]
 name = "nv-stx-cp-018-authz"
 version = "0.1.0"
+dependencies = [
+ "nv-stx-auth",
+]
 
 [[package]]
 name = "nv-stx-cp-019-tikv-metadata"

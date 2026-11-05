@@ -6,6 +6,11 @@ edition.workspace = true
 rust-version.workspace = true
 publish.workspace = true
 
+[dependencies]
+# SEAM-14 §3.14 (0.23): the descriptor types and codec live in nv_stx_auth::windows; this crate holds the evaluation
+# (L5 -> L2, a downward edge)
+nv-stx-auth = { workspace = true }
+
 [lints]
 workspace = true
 

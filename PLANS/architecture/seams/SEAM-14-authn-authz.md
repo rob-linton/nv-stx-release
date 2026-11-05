@@ -1441,16 +1441,17 @@ set) byte string; the parsed structure is an index over it. SDDL (MS-DTYP §2.5.
 round-trips that would change bytes are reported, never applied silently.
 
 ```rust
-// crates/nv-stx-auth/src/windows/mod.rs  (types and codecs; evaluation lives in providers/cp-018-authz)
-pub struct Sid { pub revision: u8 /* =1 */, pub authority: [u8; 6], pub sub: ArrayVec<u32, 15> }
-pub struct Ace { pub ace_type: u8, pub flags: u8, pub mask: u32, pub sid: Sid, pub raw: Box<[u8]> }
-pub struct Acl { pub revision: u8 /* 2 */, pub aces: Vec<Ace> }            // order preserved exactly
+// crates/nv-stx-auth/src/windows/  (types and codecs; evaluation lives in providers/cp-018-authz)
+// (0.23) Fields are private and read through accessors, so no value disagrees with the bytes it came from.
+pub struct Sid { revision: u8 /* =1 */, authority: [u8; 6], sub: [u32; 15], sub_count: u8 /* 0..=15 */ }
+pub struct Ace { ace_type: u8, flags: u8, mask: u32, sid: Sid }  // types 0x00-0x02 only: the body is the mask and SID
+pub struct Acl { revision: u8 /* 2 */, aces: Vec<Ace> }                    // order preserved exactly
 pub struct SecurityDescriptor {
-    pub control: u16,
-    pub owner: Option<Sid>, pub group: Option<Sid>,
-    pub dacl: Option<Acl>,   // None = null DACL (all access); Some(empty) = empty DACL (no access)
-    pub sacl: Option<Acl>,
-    pub canonical: Box<[u8]>,                    // self-relative bytes, ≤ 64 KiB
+    control: u16,
+    owner: Option<Sid>, group: Option<Sid>,
+    dacl: Option<Acl>,   // None = null DACL; Some(empty) = empty DACL (only the owner's implicit rights, 0.23)
+    sacl: Option<Acl>,
+    canonical: Box<[u8]>,                        // the accepted self-relative bytes, ≤ 64 KiB
 }
 pub struct DescriptorRecord {                    // security-descriptor.v1.json
     pub descriptor_id: DescriptorId, pub owner: NamespaceScope, pub generation: DescriptorGeneration,
@@ -1473,6 +1474,33 @@ pub struct IdentityMapping {                     // identity-mapping.v1.json, na
 }
 ```
 
+Binary form (0.23) [PROPOSED; following MS-DTYP §2.4 as read, qualify against the reference Windows environment,
+DEV-3 §9 Q10]. `SecurityDescriptor::from_self_relative(bytes)` accepts a descriptor only when every rule below holds,
+and otherwise fails `AUZ_DESCRIPTOR_UNSUPPORTED` with a typed reason. It constructs nothing and leaves the caller's
+bytes untouched. One code covers malformed bytes too (§6):
+- **Header (20 bytes):** `Revision` 1, `Sbz1` 0, `Control` with `SE_SELF_RELATIVE` set and no bit outside the seven of
+  the control-bit row below. The four offsets follow, in the order owner, group, SACL, DACL. The total is ≤ 65,536
+  bytes.
+- **Present flags:** `SE_DACL_PRESENT` clear with a non-zero DACL offset is refused, and so is `SE_DACL_PROTECTED` or
+  `SE_DACL_AUTO_INHERITED` set without `SE_DACL_PRESENT`. The same holds for the SACL bits.
+- **Null versus empty DACL:** `SE_DACL_PRESENT` set with offset 0, and `SE_DACL_PRESENT` clear, are both a null DACL
+  (`dacl == None`). A present ACL with no ACEs is an empty DACL. The canonical bytes keep which encoding was used.
+  The owner and group may be absent (offset 0).
+- **Layout:** each present component starts at a 4-byte-aligned offset ≥ 20. No two components overlap, and with the
+  header they cover the buffer exactly: no gap and no trailing byte. Any component order is accepted.
+- **ACL:** `AclRevision` 2 (revision 4, which exists for object ACEs, is refused), `Sbz1` 0, `Sbz2` 0, and `AclSize` =
+  8 + the sum of the ACE sizes (no slack), holding exactly `AceCount` ACEs.
+- **ACE:** `AceSize` = 8 + the SID's size. `AceFlags` has no bit outside the seven of the ACE-flags row. A DACL holds
+  only types 0x00 and 0x01, and a SACL only type 0x02. Every other placement or type is refused (rows below).
+- **SID:** `Revision` 1, `SubAuthorityCount` ≤ 15, a 6-byte big-endian authority, then little-endian sub-authorities.
+- **Canonical bytes:** `canonical` is the accepted input byte for byte, and the parsed fields are an index over it.
+
+`SecurityDescriptor::encode(control, owner, group, sacl, dacl)` builds a descriptor in one layout: header, SACL, DACL,
+owner, group, each immediately after the previous one. That is the order the open-source impacket 0.12.0
+`SR_SECURITY_DESCRIPTOR.getData` writes; nothing here is a statement about Windows. `encode` refuses anything
+`from_self_relative` would refuse, and its output re-parses. A descriptor accepted in another component order keeps its
+own bytes. Re-encoding its parts gives different bytes, and SDDL import reports that, never applies it silently.
+
 Constants supported (Microsoft MS-DTYP values; support matrix [PROPOSED]):
 
 | Item | Value | M1 subset | M2 full |
@@ -1487,15 +1515,42 @@ Constants supported (Microsoft MS-DTYP values; support matrix [PROPOSED]):
 | Control bits | `SE_DACL_PRESENT` 0x0004, `SE_SACL_PRESENT` 0x0010, `SE_DACL_AUTO_INHERITED` 0x0400, `SE_SACL_AUTO_INHERITED` 0x0800, `SE_DACL_PROTECTED` 0x1000, `SE_SACL_PROTECTED` 0x2000, `SE_SELF_RELATIVE` 0x8000 | all | all |
 | File rights | `FILE_READ_DATA`/`LIST_DIRECTORY` 0x1, `FILE_WRITE_DATA`/`ADD_FILE` 0x2, `FILE_APPEND_DATA`/`ADD_SUBDIRECTORY` 0x4, `FILE_READ_EA` 0x8, `FILE_WRITE_EA` 0x10, `FILE_EXECUTE`/`TRAVERSE` 0x20, `FILE_DELETE_CHILD` 0x40, `FILE_READ_ATTRIBUTES` 0x80, `FILE_WRITE_ATTRIBUTES` 0x100, `DELETE` 0x10000, `READ_CONTROL` 0x20000, `WRITE_DAC` 0x40000, `WRITE_OWNER` 0x80000, `SYNCHRONIZE` 0x100000, `ACCESS_SYSTEM_SECURITY` 0x1000000 | all | all |
 | Generic mapping | `GENERIC_READ` → 0x120089, `GENERIC_WRITE` → 0x120116, `GENERIC_EXECUTE` → 0x1200A0, `GENERIC_ALL` → 0x1F01FF | all | all |
-| Well-known SIDs | `S-1-1-0` Everyone, `S-1-3-0` Creator Owner, `S-1-3-1` Creator Group, `S-1-5-11` Authenticated Users | all | all |
+| Well-known SIDs | `S-1-1-0` Everyone, `S-1-3-0` Creator Owner, `S-1-3-1` Creator Group, `S-1-3-4` Owner Rights (0.23, "Access check details"), `S-1-5-11` Authenticated Users | all | all |
 | Privileges (take ownership, backup/restore, security) | - | none granted; traverse bypass per OD-AUZ-12 | qualified with integrity/privilege behaviour and identity lifecycle [ARCH] (MVP §13 L991) |
 
 Access check (CP-018, ordered; [ARCH] ordering rules as cited, algorithm [PROPOSED] following MS-DTYP):
-`dacl == None ⇒ grant requested`; `dacl == Some([])` ⇒ deny; otherwise walk ACEs in stored order, skip
-`INHERIT_ONLY`, match ACE SID against the caller's SID token (principal SID + valid group SIDs + well-known), a
-deny ACE intersecting still-ungranted requested bits ⇒ deny, an allow ACE grants its bits; all requested bits
-granted ⇒ allow; end of list ⇒ deny. The owner implicitly holds `READ_CONTROL | WRITE_DAC` unless an `OWNER RIGHTS`
-ACE is present.
+`dacl == None ⇒ grant requested`; (0.23) `dacl == Some([])` ⇒ nothing beyond the owner's implicit rights; otherwise
+walk ACEs in stored order, skip `INHERIT_ONLY`, match ACE SID against the caller's SID token (principal SID + valid
+group SIDs + well-known), a deny ACE intersecting still-ungranted requested bits ⇒ deny, an allow ACE grants its
+bits; all requested bits granted ⇒ allow; end of list ⇒ deny. The owner implicitly holds `READ_CONTROL | WRITE_DAC`
+unless an `OWNER RIGHTS` ACE is present.
+
+Access check details (0.23) [PROPOSED; following MS-DTYP §2.5.3.2 as read; each item is a qualification item for the
+reference Windows environment, DEV-3 §9 Q10, and nothing here is a Windows fact]. The code is
+`nv_stx_cp_018_authz::access::access_check(sd, token, requested)`:
+- **Request.** `requested` is mapped through the generic mapping first. A request of 0, one holding
+  `MAXIMUM_ALLOWED` (0x02000000), or one holding a bit outside the matrix's file rights and generic rights is a caller
+  error (`InvalidInput`) and is never evaluated.
+- **No privilege.** `ACCESS_SYSTEM_SECURITY` is never granted in M1, because no privilege is (the matrix's privileges
+  row), whatever the ACEs say. `access_check` also grants no traverse bypass and never adds `FILE_TRAVERSE`. OD-AUZ-12's
+  default belongs to the path walk, not to this check.
+- **Generic bits in ACEs.** ACE masks are mapped through the generic mapping at evaluation (qualify, Q10).
+- **Owner implicit rights.** When the descriptor has an owner, the token's `user` or one of its `groups` equals the
+  owner SID, and no ACE of the DACL names `OWNER RIGHTS` `S-1-3-4` (inherit-only ACEs included, the fail-closed
+  reading), then `READ_CONTROL | WRITE_DAC` are granted **before** the walk.
+  - A later deny ACE does not revoke them.
+  - An owner SID matched only through an implicit well-known SID (Everyone, Authenticated Users) confers nothing.
+  - Which owner a write may assign is a write-path check (SDDL import, the evaluator).
+- **Well-known SIDs.**
+  - `OWNER RIGHTS` matches in an effective ACE when the token holds the owner SID.
+  - `CREATOR OWNER` `S-1-3-0` and `CREATOR GROUP` `S-1-3-1` are inheritance placeholders and match no caller in an
+    effective ACE.
+  - Everyone `S-1-1-0` and Authenticated Users `S-1-5-11` match every token, because every nv-stx caller is
+    authenticated (§3.13; there is no anonymous S3 principal).
+- **Null DACL.** A null DACL grants every requested bit except `ACCESS_SYSTEM_SECURITY` at this layer. That is never a
+  standalone allow: product policy still applies (INV-AUZ-23, §3.10).
+- **Token construction** (principal SID, valid group SIDs, realm, OD-AUZ-10) is the SID resolver's job, not this
+  check's.
 
 Inheritance and freshness [PROPOSED]: on creation, the child descriptor is computed from the nearest explicit
 ancestor chain (folder separator `/`, explicit records only, walk bounded by `nearest_explicit_ancestor`, ≤ 64
@@ -2687,8 +2742,8 @@ valid credential or lease [ARCH] (MVP §18 L1291; PDE §6 L133; MKT §17 L761).
 | CT-AUZ-19 | Kernel rejects decisions from a non-configured evaluator, stale evaluator generation, mismatched target/source digests or guard values | unit |
 | CT-AUZ-20 | Plugin `Continue` and a signal advisor `Allow`-like payload on a request CP-018 denied: request stays denied; a plugin denial on an allowed request denies; forged/stale observations, unknown tenant mappings and policy timeout produce no role grant, cross-namespace event or key release (CPD §3 L135; NVI §6 L174) | unit + real-card |
 | CT-AUZ-21 | Product policy allows + Windows denies, and the reverse: both denied | unit + golden-fixture |
-| CT-AUZ-22 | Ordered evaluation fixtures: allow-before-deny ordering, null DACL, empty DACL, inherit-only skipping, owner implicit rights | golden-fixture |
-| CT-AUZ-23 | Unsupported ACE types, conditional ACEs (M1), object ACEs: rejected with descriptor unchanged; supported descriptors round-trip byte-exact through SDDL and binary | golden-fixture |
+| CT-AUZ-22 | Ordered evaluation fixtures: allow-before-deny ordering, null DACL, empty DACL, inherit-only skipping, owner implicit rights. (0.23) Code `providers/cp-018-authz/tests/ct_auz_22_ordered_eval.rs`, vectors `tests/vectors/windows-access-v1.txt` from `tools/fixture-ref/windows_sd_ref.py`. It proves the code equals the 0.23 text, not that the text equals Windows (§9 Q10) | golden-fixture |
+| CT-AUZ-23 | Unsupported ACE types, conditional ACEs (M1), object ACEs: rejected with descriptor unchanged; supported descriptors round-trip byte-exact through SDDL and binary. (0.23) Binary half: `crates/nv-stx-auth/tests/ct_auz_23_descriptor_binary.rs`, vectors `tests/vectors/windows-sd-v1.txt` from `windows_sd_ref.py`, whose two packers come from two open-source layout sources and must agree. The SDDL half follows with the SDDL codec | golden-fixture |
 | CT-AUZ-24 | Same SID string and same group name in two namespaces' realms: no cross access; inheritance stops at namespace root. Within one namespace, lookup by subject and lookup by SID return the same mapping; a mapping naming a SID that another subject holds, or held before its mapping was deleted, fails `AUZ_SID_IN_USE`; a deleted mapping's SID row stays `Retired` and an ACE naming it grants nothing to a newly mapped subject | real-card |
 | CT-AUZ-25 | Folder ACL change on a prefix with many descendants: before the propagation job reaches a child, access uses the new generation (revoked access denied immediately) | real-card |
 | CT-AUZ-26 | Race revocation against publication and conditional overwrite under concurrent writers; no publication commits after a revocation that committed first (MVP §6 L498) | real-card (single member), multi-card (DEV-4) |
@@ -2977,6 +3032,7 @@ follow the same append-only rule.
 | (0.18) The lb kernel's issuer: every bound field from the kernel-minted context, the K1-K8 rules, the kind table, the caller inputs and their sources, LIST and delete-marker refusals (§3.15 "Issuer", INV-AUZ-68, CT-AUZ-68, OD-AUZ-33, OD-AUZ-34) | MVP §9 L613 (the bound scope; public aliases resolved first); MVP §4 L333; MVP §18 L1323; XO rulings of 4 and 5 November 2026 (K-CAP plan, LIST, delete markers); nv-stx's confirmation (b) of 4 November 2026 as X7/SEAM-05 owner; SEAM-03 0.25 `PolicyStateAnswer` field 9 (agreed with nv-stx5) |
 | (0.18) The owed #607 and #613 review items: PHC parameter order, the node store's damage latch after an unknown rehash write, a failed segment roll as outcome unknown, the realm-pin refusal's attribution, the S4-7 test home, the `0x8060` fold rule, the HostMaintenance action set (§3.4, §3.19, §6, §10, OD-AUZ-35) | ADMIN §1.1 L36, L46; SEAM-19 0.28 §3.20; SEAM-20 INV-ERR-13; XO ruling of 4 November 2026 (the owed items ride in this version) |
 | (0.22) The claim attempt budget is the remote consume's only; the two replay renderings of a secret-bearing route; what `AUZ_SECRET_ALREADY_DELIVERED` answers (§3.5.1, §3.7, §6, OD-AUZ-37) | ADMIN §3 L97 (secrets returned once), L100 (repeated requests recover the same result); SEAM-17 §3.9 `secret_not_replayed`, §3.10.5, §3.17.1, INV-MGT-30; SEAM-20 §3.16; nv-stx7's #649/#650 review notes of 5 November 2026; nv-stx's OD-AUZ-37 ruling (a) as SEAM-20 co-owner, 5 November 2026 |
+| (0.23) The Windows descriptor core: the `Sid` shape, the binary-form acceptance rules, the encoder layout, the access-check details (empty DACL and the owner's implicit rights, `OWNER RIGHTS`, creator placeholders, generic mapping, no privilege, no traverse bypass) (§3.14, §10 CT-AUZ-22/-23) | MVP §13 L979-L983, L991; MS-DTYP §2.4 and §2.5.3.2 as read, qualify (DEV-3 §9 Q10); open-source layout witnesses impacket 0.12.0 `ldaptypes.py` and Linux v6.8 `fs/smb/client/cifsacl.h`; XO register of 5 November 2026 (WP-D3-07 S1) |
 
 ## Changelog
 
