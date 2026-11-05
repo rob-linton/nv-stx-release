@@ -769,23 +769,39 @@ fn ct_auz_62_rerun_preserve_iii_trusted_time_past_expiry() {
     );
 }
 
-/// DENY (the pass, nv-stx7): a pass taken for execution A presented by execution B; a pass for token X presented with
-/// token Y; a pass minted under another session key. Each is `AUZ_CAPABILITY_INVALID` with `security_event`. PRESERVE:
-/// the matching triple (token, session key, execution) publishes.
+/// The fixture under session key 78 (other key bytes), and a holder on that session: a token minted here carries the
+/// same capability id as the key-77 one, so only the pass's session key tells them apart.
+fn session_78() -> (Fixture, Holder) {
+    let mut f = fixture();
+    f.key = SessionCapKey::new(78, [0x5B; 32]);
+    let mut h = holder();
+    h.key = SessionCapKey::new(78, [0x5B; 32]);
+    (f, h)
+}
+
+/// DENY (the pass, nv-stx7; M21): a pass taken for execution A presented by execution B is `AUZ_CAPABILITY_INVALID`
+/// with `security_event`. PRESERVE: `ct_auz_62_rerun_preserve_the_matching_triple`.
 #[test]
-fn ct_auz_62_rerun_deny_a_pass_that_is_not_its_own() {
+fn ct_auz_62_rerun_deny_a_pass_for_another_execution() {
     let f = fixture();
-    let (x, y) = (rerun_token(&f, 99, 0), rerun_token(&f, 100, 0));
-    let a = live();
-    let mut seen = SeenTable::new(16);
-    // execution A's pass, execution B presenting it (M21)
+    let x = rerun_token(&f, 99, 0);
+    let (a, mut seen) = (live(), SeenTable::new(16));
     let pass = pass_for(&x, &f, &a, &mut seen, 1);
     refused(
         rerun_ops(&x, pass, 2, &holder(), None, &f, CapOps::PUBLISH, &a),
         AuthError::CapabilityInvalid,
         true,
     );
-    // token X's pass, token Y presented
+}
+
+/// DENY (the pass, nv-stx7; M28, CT-AUZ-62-local): a pass for token X presented with token Y (another capability id,
+/// both heads admitted on this session) is `AUZ_CAPABILITY_INVALID` with `security_event`. PRESERVE:
+/// `ct_auz_62_rerun_preserve_the_matching_triple`.
+#[test]
+fn ct_auz_62_rerun_deny_a_pass_for_another_token() {
+    let f = fixture();
+    let (x, y) = (rerun_token(&f, 99, 0), rerun_token(&f, 100, 0));
+    let (a, mut seen) = (live(), SeenTable::new(16));
     let pass = pass_for(&x, &f, &a, &mut seen, 1);
     head(&y, &holder(), &f, &a, &mut seen).unwrap();
     refused(
@@ -793,18 +809,50 @@ fn ct_auz_62_rerun_deny_a_pass_that_is_not_its_own() {
         AuthError::CapabilityInvalid,
         true,
     );
-    // a pass minted under session key 77, presented on a session whose key is 78
-    let pass = pass_for(&x, &f, &a, &mut seen, 1);
-    let mut other_session = holder();
-    other_session.key = SessionCapKey::new(78, [0x5A; 32]);
+}
+
+/// DENY (the pass, nv-stx7; M27, CT-AUZ-62-local): a pass minted under session key 77 presented on session key 78 with
+/// a token of the same capability id minted under key 78 (steps 1-7 all hold for that token on that session; only the
+/// pass is foreign) is `AUZ_CAPABILITY_INVALID` with `security_event`; so is the key-77 token itself on session 78.
+/// PRESERVE: `ct_auz_62_rerun_preserve_the_matching_triple` (both sessions).
+#[test]
+fn ct_auz_62_rerun_deny_a_pass_minted_under_another_session_key() {
+    let f = fixture();
+    let x = rerun_token(&f, 99, 0);
+    let a = live();
+    let pass = pass_for(&x, &f, &a, &mut SeenTable::new(16), 1);
+    let (f78, h78) = session_78();
+    let x78 = rerun_token(&f78, 99, 0);
+    head(&x78, &h78, &f78, &a, &mut SeenTable::new(16)).unwrap();
     refused(
-        rerun(&x, pass, &other_session, &f, &a),
+        rerun(&x78, pass, &h78, &f78, &a),
         AuthError::CapabilityInvalid,
         true,
     );
-    // PRESERVE: the matching triple
-    let pass = pass_for(&x, &f, &a, &mut seen, 1);
+    let pass = pass_for(&x, &f, &a, &mut SeenTable::new(16), 1);
+    refused(
+        rerun(&x, pass, &h78, &f, &a),
+        AuthError::CapabilityInvalid,
+        true,
+    );
+}
+
+/// PRESERVE (the pass, nv-stx7): the matching triple (token, session key, execution) publishes, on session key 77 and
+/// on session key 78 (each session's own head, token and execution).
+#[test]
+fn ct_auz_62_rerun_preserve_the_matching_triple() {
+    let f = fixture();
+    let x = rerun_token(&f, 99, 0);
+    let a = live();
+    let pass = pass_for(&x, &f, &a, &mut SeenTable::new(16), 1);
     assert!(rerun(&x, pass, &holder(), &f, &a).is_ok());
+    let (f78, h78) = session_78();
+    let x78 = rerun_token(&f78, 99, 0);
+    let pass = head(&x78, &h78, &f78, &a, &mut SeenTable::new(16))
+        .unwrap()
+        .take_stage_pass(exec(1))
+        .expect("a STAGE head records its pass");
+    assert!(rerun(&x78, pass, &h78, &f78, &a).is_ok());
 }
 
 /// DENY: a re-run whose request ops are `STAGE` (or `STAGE | PUBLISH`) rather than exactly `PUBLISH` is refused (not a
