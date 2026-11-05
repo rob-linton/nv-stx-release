@@ -35,6 +35,11 @@ use std::time::{Duration, Instant};
 static SEQ: AtomicUsize = AtomicUsize::new(0);
 const GIB: u64 = 1 << 30;
 const MIB: u64 = 1 << 20;
+/// The fixture sampler's code digests: 64 lowercase hex digits, as `code_digests` writes them (#672 round 20, the
+/// closed schema's exact types; the values stand for a sampler, never compared with a file)
+const SAMPLER_SHA: &str = "5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a";
+const ABSENT_SHA: &str = "a0a0a0a0a0a0a0a0a0a0a0a0a0a0a0a0a0a0a0a0a0a0a0a0a0a0a0a0a0a0a0a0";
+const FOOTPRINT_SHA: &str = "f0f0f0f0f0f0f0f0f0f0f0f0f0f0f0f0f0f0f0f0f0f0f0f0f0f0f0f0f0f0f0f0";
 /// The fixture's sample records: 1-3 comparator, 4-6 big PUT, 7-13 one per remaining runnable phase; 14 is the end.
 const LAST: usize = 13;
 const END: usize = 14;
@@ -169,7 +174,8 @@ fn systemd(ingress: u64, egress: u64) -> Value {
 fn samples() -> Vec<Value> {
     let mut v = vec![
         json!({"schema": "nv-stx.dev0.fit-samples.v1", "kind": "start", "t": 0.0,
-                            "run_definition_sha256": "auto", "fit_py_sha256": "sampler",
+                            "run_definition_sha256": "auto", "fit_py_sha256": SAMPLER_SHA,
+                            "imported_sha256": {"absent.py": ABSENT_SHA, "footprint.py": FOOTPRINT_SHA},
                             "test_overrides": false, "cgroup_root": "/sys/fs/cgroup",
                             "systemd": systemd(100, 200), "systemd_unavailable": {}, "host": host(0)}),
     ];
@@ -498,7 +504,7 @@ fn a_run_meeting_every_measured_condition_is_partial_with_the_absent_list() {
     assert_eq!(doc["samples_sha256"], json!(o.samples_sha));
     let code = |f: &str| sha256_hex(&std::fs::read(bench().join(f)).unwrap());
     assert_eq!(doc["fit_py_sha256"], json!(code("dev0-fit/fit.py")));
-    assert_eq!(doc["sampler_fit_py_sha256"], "sampler");
+    assert_eq!(doc["sampler_fit_py_sha256"], SAMPLER_SHA);
     assert_eq!(
         doc["imported_sha256"],
         json!({"absent.py": code("dev0-footprint/absent.py"),
@@ -565,6 +571,23 @@ fn each_fits_condition_can_fail() {
     let mut s = samples();
     s[LAST]["units"]["lb"]["memory_peak"] = json!(GIB);
     unfit(s, "memory_max:lb");
+    // #672 round 20 (check-security LOW-1 on 012abeaa): memory.peak is a high-water mark, so a peak that fell within
+    // one invocation is a reset systemd did not report, like any counter that went down: never met (restart-like,
+    // NoData without an OOM), where a 2 GiB peak over the 1 GiB limit that fell back scored met
+    let mut s = samples();
+    for line in &mut s[5..=7] {
+        line["units"]["lb"]["memory_peak"] = json!(2 * GIB);
+    }
+    let (rc, doc, err) = score(&run, &s);
+    assert_eq!(rc, 0, "{err}");
+    for key in ["memory_max:lb", "restart:lb"] {
+        assert_eq!(
+            status(&doc, key),
+            "NoData",
+            "a memory.peak that fell, {key}: {}",
+            doc["conditions"][key]
+        );
+    }
     // L2: a charge at memory.max is not met even when memory.events is unreadable
     let mut s = samples();
     set_from(&mut s, 1, "lb", "events_max", Value::Null);
@@ -1619,7 +1642,7 @@ fn a_malformed_input_is_refused_by_the_closed_schema() {
         (
             "a stamp that is a string",
             at(3, |x| x["t"] = json!("x")),
-            "record 3.t is not a finite number".into(),
+            "record 3.t is not a finite float >= 0".into(),
         ),
         (
             "a unit the run does not name",
@@ -1714,14 +1737,78 @@ fn a_malformed_input_is_refused_by_the_closed_schema() {
         (
             "a binding that is not a string",
             at(0, |x| x["run_definition_sha256"] = json!(7)),
-            "run_definition_sha256 is not a string".into(),
+            "run_definition_sha256 is not 64 lowercase hex digits".into(),
+        ),
+        // round 20 (check-your-work round 19, in letter; the XO's ruling): the closed schema's exact types
+        (
+            "a binding that is not hex",
+            at(0, |x| x["run_definition_sha256"] = json!("abc")),
+            "run_definition_sha256 is not 64 lowercase hex digits".into(),
+        ),
+        (
+            "a sampler digest that is not hex",
+            at(0, |x| x["fit_py_sha256"] = json!("sampler")),
+            "fit_py_sha256 is not 64 lowercase hex digits".into(),
+        ),
+        (
+            "imported_sha256 missing",
+            at(0, |x| {
+                x.as_object_mut().unwrap().remove("imported_sha256");
+            }),
+            "record 0 lacks 'imported_sha256'".into(),
+        ),
+        (
+            "an extra imported digest",
+            at(0, |x| x["imported_sha256"]["x.py"] = json!(ABSENT_SHA)),
+            "imported_sha256 has an unknown key 'x.py'".into(),
+        ),
+        (
+            "an imported digest that is not hex",
+            at(0, |x| x["imported_sha256"]["absent.py"] = json!("y")),
+            "imported_sha256.absent.py is not 64 lowercase hex digits".into(),
+        ),
+        (
+            "an integer stamp",
+            at(3, |x| x["t"] = json!(3)),
+            "record 3.t is not a finite float >= 0".into(),
+        ),
+        (
+            "a negative stat_t",
+            at(3, |x| x["host"]["stat_t"] = json!(-1.0)),
+            "record 3.host.stat_t is not a finite float >= 0".into(),
+        ),
+        (
+            "an unknown unit unavailable key",
+            at(3, |x| {
+                x["units"]["lb"]["unavailable"]["bogus"] = json!("missing")
+            }),
+            "units.lb.unavailable has a key 'bogus'".into(),
+        ),
+        (
+            "an unknown host unavailable key",
+            at(3, |x| x["host"]["unavailable"]["bogus"] = json!("missing")),
+            "host.unavailable has a key 'bogus'".into(),
+        ),
+        (
+            "a disk reason for a path the run does not name",
+            at(3, |x| {
+                x["host"]["unavailable"]["disk_free:/other"] = json!("unreadable")
+            }),
+            "host.unavailable has a key 'disk_free:/other'".into(),
+        ),
+        (
+            "a cpu reason for a field the sampler never names",
+            at(3, |x| {
+                x["host"]["unavailable"]["cpus.cpu0.idle"] = json!("missing")
+            }),
+            "host.unavailable has a key 'cpus.cpu0.idle'".into(),
         ),
         // round 18 (check-your-work F1 / check-security LOW-1 on d1ae1f82): the sampler stamps every /proc/stat
         // read, so a record without its stamp is malformed; without it the 2 s rule fell back to the record stamps
         (
             "stat_t null",
             at(3, |x| x["host"]["stat_t"] = Value::Null),
-            "record 3.host.stat_t is not a finite number".into(),
+            "record 3.host.stat_t is not a finite float >= 0".into(),
         ),
         (
             "stat_t missing",
@@ -1891,6 +1978,23 @@ fn a_malformed_input_is_refused_by_the_closed_schema() {
         s[0]["systemd"][u]["InvocationID"] = json!("");
     }
     ok(&run, &s, "two units with an empty InvocationID");
+    // round 20: a reason under a key the sampler writes (the run's own disk path, raw) conforms and reads unreadable
+    let mut s = samples();
+    s[3]["host"]["disk_free"]["/data"] = Value::Null;
+    s[3]["host"]["unavailable"]["disk_free:/data"] = json!("unreadable");
+    s[3]["units"]["lb"]["rss_bytes"] = Value::Null;
+    s[3]["units"]["lb"]["unavailable"]["rss_bytes"] = json!("no-processes");
+    let doc = ok(
+        &run,
+        &s,
+        "a disk and a unit reason under the sampler's keys",
+    );
+    assert_eq!(
+        status(&doc, "disk_free:/data"),
+        "NoData",
+        "{}",
+        doc["conditions"]
+    );
     // the XO's ruling: a group with no member units reports null totals, never 0. PRESERVE: a group with members sums
     let mut r = run_def(&d.join("hb"));
     r["units"][1]["group"] = json!("baseline");
