@@ -7,7 +7,8 @@
 
 [layers]                  # every first-party package and its layer (SEAM-01 §3.2)
 L0  = ["nv-stx-errors", "nv-stx-types",
-       "nv-stx-mint-seal"]   # SEAM-02 0.27: the MintToken; confined to nv-stx-types and nv-stx-kernel (dependency-policy)
+       "nv-stx-mint-seal",   # SEAM-02 0.27: the MintToken; confined to nv-stx-types and nv-stx-kernel (dependency-policy)
+       "nv-stx-peer-seal"]   # SEAM-12 0.8: the sealed PeerCred; confined to nv-stx-net (dependency-policy, CT-WS-72)
 L1  = ["nv-stx-format", "nv-stx-rpc", "nv-stx-kms-proto", "nv-stx-console-proto", "nv-stx-mgmt-api",
        "nv-stx-telemetry", "nv-stx-config", "nv-stx-billing",
        "nv-stx-dcbor"]   # nv-stx-dcbor: SEAM-02 §3.16b nvstx-dcbor-v1 + COSE_Sign1 (0.17); consumers add [same-layer] edges

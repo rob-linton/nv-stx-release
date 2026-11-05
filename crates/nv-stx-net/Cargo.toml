@@ -15,6 +15,12 @@ bed-file-identity = ["dep:zeroize"]
 [dependencies]
 nv-stx-errors = { workspace = true }
 nv-stx-types = { workspace = true }
+# src/bind/unix.rs (SEAM-12 0.8, §3.4 steps 7-9 for `Unix` plans): the sealed peer credential its accept builds
+# (L2 -> L0; confined to this crate, dependency-policy.toml), and rustix's safe `net` (socket, bind, listen, accept,
+# SO_PEERCRED) and `fs` (lstat, chownat, chmod) wrappers, so the crate stays #![forbid(unsafe_code)] (nv-stx's ruling
+# P2: rustix `net` for nv-stx-net, no libc)
+nv-stx-peer-seal = { workspace = true }
+rustix = { workspace = true, features = ["net", "fs"] }
 # src/tls.rs: listener rustls ServerConfig builders (SEAM-12 §3.19), aws-lc-rs provider only (SEAM-01 INV-WS-52)
 rustls = { workspace = true }
 # src/tls/bed_file.rs only: the PEM key buffer is zeroized on drop (feature `bed-file-identity`)

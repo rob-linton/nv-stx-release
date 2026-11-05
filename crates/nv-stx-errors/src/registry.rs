@@ -289,7 +289,10 @@ mod tests {
             assert_eq!(e.retry().name(), retry, "{name} retry");
             seen += 1;
         }
-        assert_eq!(seen, 25, "the 25 live SEAM-12 §6 rows");
+        assert_eq!(
+            seen, 27,
+            "the 27 live SEAM-12 §6 rows (0.8 adds ordinals 27 and 28)"
+        );
         assert_eq!(
             entries().filter(|e| e.code().domain() == 0x0C).count(),
             seen,
@@ -499,7 +502,7 @@ mod tests {
                 include_str!("../../../schemas/errors/fixtures/net/codes.v1.json"),
                 "NET_",
                 0x0C,
-                25,
+                27,
             ),
             (
                 include_str!("../../../schemas/errors/fixtures/adm/codes.v1.json"),
