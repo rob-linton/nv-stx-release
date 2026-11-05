@@ -949,7 +949,7 @@ fn run(
         return Err(invalid().into());
     }
     // the head of a STAGE request records the proof its PUBLISH re-run needs; nothing else does
-    let stage_pass = (head && request.ops.contains(CapOps::STAGE)).then(|| StageSeed {
+    let stage_pass = (head && request.ops.contains(CapOps::STAGE)).then_some(StageSeed {
         capability_id: header.capability_id,
         session_key_id: header.session_key_id,
     });
