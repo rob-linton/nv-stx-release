@@ -1139,10 +1139,12 @@ fn policy_code_passes_only_the_closed_set() {
     assert_eq!(got.1, Some(err::ERR_INTERNAL));
 }
 
-/// Fix round 3b (SEAM-14 owner condition 2): the live META path logs a foreign-namespace `CredentialAnswer` as a peer
-/// contract violation by matching the decoder's reject. This pins that the decoder still refuses it with that exact rule,
-/// so the log cannot silently stop firing. DENY: the golden answer decoded for another endpoint namespace is refused with
-/// [`super::FOREIGN_NAMESPACE_REJECT`]. PRESERVE: the same bytes for the endpoint's own namespace decode.
+/// Fix round 3b (SEAM-14 owner condition 2), kept by fix round 3e: the live META path tells a foreign-namespace
+/// `CredentialAnswer` (answered as an unknown key, with the rate-limited alarm) from any other unusable answer (503) by
+/// matching the decoder's reject. This pins that the decoder still refuses it with that exact rule, so the unknown-key
+/// answer and the alarm cannot silently turn back into a 503 with no alarm. DENY: the golden answer decoded for another
+/// endpoint namespace is refused with [`super::FOREIGN_NAMESPACE_REJECT`]. PRESERVE: the same bytes for the endpoint's
+/// own namespace decode.
 #[test]
 fn a_foreign_namespace_answer_is_rejected_by_its_namespace_rule() {
     let bytes = md_golden("credential-answer-restricted");
@@ -1158,4 +1160,111 @@ fn a_foreign_namespace_answer_is_rejected_by_its_namespace_rule() {
     );
     wire::decode_credential_answer(&bytes, &ns())
         .expect("PRESERVE: the endpoint's own namespace decodes");
+}
+
+/// Fix round 3e on the live META path (the SEAM-14 owner's revised ruling on G2). Over a real session, through
+/// `MetaCredentialFetch` and the provider's `grant_for`: DENY: storage answers an endpoint of namespace `OTHER` with the
+/// golden answer of namespace `NS`; SEAM-03's decoder refuses it, and the request is answered `AUZ_CREDENTIAL_UNKNOWN`
+/// with an `ErrorStatus` equal field for field to the next request's, where storage answers the same endpoint's lookup
+/// `AUZ_CREDENTIAL_UNKNOWN` itself (a real unknown key); nothing is cached, and the alarm counted it on the META path
+/// only. PRESERVE: on the same session the endpoint of namespace `NS` is granted. Mutant MF17 (a 503 at the site) turns
+/// the DENY red.
+#[test]
+fn a_foreign_namespace_meta_answer_answers_as_an_unknown_key() {
+    struct Clock;
+    impl MonotonicClock for Clock {
+        fn boottime_ns(&self) -> u64 {
+            1
+        }
+    }
+    struct NoLookup;
+    impl CredentialLookup for NoLookup {
+        fn lookup(&self, _: &LookupCredential) -> Result<CredentialAnswer, NvStxError> {
+            Err(NvStxError::builder(auz::AUZ_DEPENDENCY_UNAVAILABLE).build())
+        }
+    }
+    let mut other = NS;
+    other[0] ^= 0x01;
+    let g = golden_lookup();
+    let endpoint_of = |n: [u8; 16]| EndpointBindingRef {
+        binding: EndpointBinding {
+            endpoint: g.endpoint,
+            generation: EndpointGeneration::new(g.endpoint_generation.get()).expect("gen"),
+        },
+        scope: NamespaceScope {
+            tenant: TypedId::from_bytes([0x11; 16]).expect("tenant"),
+            namespace: NamespaceId::from_bytes(n).expect("ns"),
+        },
+    };
+    let (foreign_ep, own_ep) = (endpoint_of(other), endpoint_of(NS));
+    let akid = AccessKeyId::new(&g.access_key_id).expect("akid");
+    let date = SigV4Date::new(g.date).expect("date");
+    let region = SigningRegion::new(g.region.as_bytes()).expect("region");
+    let provider = Arc::new(LbSigningKeyProvider::new(NoLookup, Clock));
+    let p2 = Arc::clone(&provider);
+    let (got, _, r) = with_meta(
+        "m-ans-foreign",
+        |s| {
+            Script::meta(
+                s,
+                vec![
+                    Answer::Golden("meta-response-credential-answer"),
+                    Answer::Code(auz::AUZ_CREDENTIAL_UNKNOWN),
+                    Answer::Golden("meta-response-credential-answer"),
+                ],
+            )
+        },
+        async move |m| {
+            let ask = async |ns: [u8; 16], last: u8, ep: &EndpointBindingRef| {
+                let h = header(ns, last);
+                let f = MetaCredentialFetch {
+                    client: &m,
+                    header: &h,
+                };
+                p2.grant_for(&f, ep, &akid, date, &region, &qnow()).await
+            };
+            let foreign = ask(other, 1, &foreign_ep)
+                .await
+                .err()
+                .map(|e| e.0.to_status());
+            let cached = p2.counters().0;
+            let unknown = ask(other, 2, &foreign_ep)
+                .await
+                .err()
+                .map(|e| e.0.to_status());
+            let own = ask(NS, 3, &own_ep).await.is_ok();
+            (foreign, cached, unknown, own)
+        },
+    );
+    let (foreign, cached, unknown, own) = got;
+    let foreign = foreign.expect("DENY: refused");
+    assert_eq!(
+        ErrorCode::from_wire(foreign.code),
+        Some(auz::AUZ_CREDENTIAL_UNKNOWN),
+        "DENY: an unknown key's code, never a 503"
+    );
+    assert_eq!(
+        Some(foreign),
+        unknown,
+        "the same ErrorStatus as storage's own unknown-key answer"
+    );
+    assert_eq!(cached, 0, "nothing of the foreign answer is cached");
+    assert_eq!(
+        provider.alarm_occurrences(crate::signing::AlarmPath::Meta),
+        1
+    );
+    assert_eq!(
+        provider.alarm_occurrences(crate::signing::AlarmPath::Cache),
+        0,
+        "the decoder refused it first; the cache check never saw it"
+    );
+    assert!(own, "PRESERVE: the endpoint's own namespace is granted");
+    assert_eq!(r.meta.len(), 3, "one C2 read per request, no refetch");
+    assert_eq!(
+        MetaError::ForeignNamespace {
+            rule: super::FOREIGN_NAMESPACE_REJECT
+        }
+        .credential_code(),
+        auz::AUZ_CREDENTIAL_UNKNOWN
+    );
 }

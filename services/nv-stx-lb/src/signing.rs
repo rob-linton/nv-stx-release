@@ -30,11 +30,17 @@
 //!   slow lookup delays no other key. Two concurrent misses for one key on the signing path may both look up; both
 //!   grants are valid.
 //! - **Answer integrity (namespace).** The lookup runs under the endpoint's namespace, so an answer naming another
-//!   namespace is the peer breaking the `LookupCredential` contract (SEAM-03 INV-MD-34), not a fact about the key: it
-//!   is refused before anything is taken from it or cached, logged once at error level with the two namespace IDs only,
-//!   and answered `AUZ_DEPENDENCY_UNAVAILABLE`, as any other unusable answer (fix round 3b, the SEAM-14 owner's ruling
-//!   (a)). SEAM-14 binding check 2 stays CP-021's, after the signature. The third part of INV-S3-03, the serving
-//!   member's namespace assignment, is the lb pipeline's (WP-D0-16 P5-3).
+//!   namespace is the peer breaking the `LookupCredential` contract (SEAM-03 INV-MD-34). It is refused before anything
+//!   is taken from it or cached, and answered **exactly as an unknown key**: `AUZ_CREDENTIAL_UNKNOWN` (403
+//!   `InvalidAccessKeyId`), with the unknown key's cache effect (the key is evicted; nothing is cached, positively or
+//!   negatively, so a repaired peer serves the next request). Any other answer than a miss's would tell a client that
+//!   the key exists in another tenant's namespace (SEAM-14 INV-AUZ-41; fix round 3e, the SEAM-14 owner's revised ruling
+//!   on G2, with the SEAM-03 owner). It is classified by its cause, never by a count: no number of faults turns it into
+//!   a 503. Both paths reach it here: the grant cache's own check (`path` "cache") and the live META client, whose
+//!   SEAM-03 decoder refuses the answer first ([`FetchError::ForeignNamespace`], `path` "meta"). Each occurrence is
+//!   counted, and the error-level "peer contract violation" alarm is rate-limited to one line per (endpoint namespace,
+//!   path) per [`PEER_ALARM_WINDOW_NS`] ([`PeerAlarm`]). SEAM-14 binding check 2 stays CP-021's, after the signature.
+//!   The third part of INV-S3-03, the serving member's namespace assignment, is the lb pipeline's (WP-D0-16 P5-3).
 //! - **Expiry (P5-3d-2).** `not_after_ms` is wall-clock time. The asynchronous front takes the request's
 //!   `QualifiedNow` and never serves a cached grant at or past it (`grant_for`; SEAM-14 §3.8, INV-AUZ-41): the grant is
 //!   evicted and looked up afresh. The synchronous path has only the monotonic clock; the lb pipeline never answers
@@ -43,6 +49,7 @@
 
 use std::collections::{BTreeMap, HashMap};
 use std::future::Future;
+use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::{Condvar, Mutex};
 use std::time::{Duration, Instant};
 
@@ -65,6 +72,112 @@ pub(crate) const MAX_STALENESS_NS: u64 = 5_000_000_000;
 pub(crate) const REFETCH_REUSE_NS: u64 = 1_000_000_000;
 /// Bound on the refetch flight table: in-flight and recently completed refetches (one per grant-cache key).
 pub(crate) const MAX_FLIGHTS: usize = MAX_ENTRIES;
+/// (Fix round 3e) The foreign-namespace alarm logs at most one line per (endpoint namespace, path) per 60 s on the
+/// provider's boottime clock; every occurrence is still counted ([`PeerAlarm`]).
+pub(crate) const PEER_ALARM_WINDOW_NS: u64 = 60_000_000_000;
+/// Bound on the alarm's (endpoint namespace, path) map: when it is full, a new key first drops the keys whose window has
+/// passed, then evicts the key logged longest ago (whose next event then logs).
+pub(crate) const PEER_ALARM_MAX_KEYS: usize = 1_024;
+/// The alarm's `path` field for the grant cache's own check ([`LbSigningKeyProvider`]'s `admit`).
+pub(crate) const PATH_CACHE: &str = "cache";
+/// The alarm's `path` field for the live META client's SEAM-03 decode refusal ([`FetchError::ForeignNamespace`]).
+pub(crate) const PATH_META: &str = "meta";
+
+/// Where a foreign-namespace `CredentialAnswer` was refused: the alarm's dedupe key is (endpoint namespace, path).
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
+pub(crate) enum AlarmPath {
+    /// The grant cache's admit check ([`PATH_CACHE`]).
+    Cache,
+    /// The live META decode refusal ([`PATH_META`]).
+    Meta,
+}
+
+impl AlarmPath {
+    /// The `path` field of the alarm's log line.
+    pub(crate) const fn label(self) -> &'static str {
+        match self {
+            AlarmPath::Cache => PATH_CACHE,
+            AlarmPath::Meta => PATH_META,
+        }
+    }
+}
+
+/// (Fix round 3e) The rate limiter of the "peer contract violation" alarm, and its occurrence counts.
+///
+/// [`PeerAlarm::should_log`] counts every occurrence on its path, then answers whether this one is logged: the first
+/// event of a (namespace, path) key logs, a repeat within [`PEER_ALARM_WINDOW_NS`] of the last logged one is
+/// suppressed, and the first after the window logs again. It decides only whether a line is written, never the request's
+/// answer (SEAM-18 INV-TEL-36). The map is bounded by [`PEER_ALARM_MAX_KEYS`]. No metric is exported: the counts are the
+/// lb's own, until SEAM-18 registers the kind and its rows.
+pub(crate) struct PeerAlarm {
+    last_logged: Mutex<HashMap<(NamespaceId, AlarmPath), u64>>,
+    cache_occurrences: AtomicU64,
+    meta_occurrences: AtomicU64,
+}
+
+impl PeerAlarm {
+    /// An alarm that has seen nothing.
+    pub(crate) fn new() -> Self {
+        Self {
+            last_logged: Mutex::new(HashMap::new()),
+            cache_occurrences: AtomicU64::new(0),
+            meta_occurrences: AtomicU64::new(0),
+        }
+    }
+
+    fn counter(&self, path: AlarmPath) -> &AtomicU64 {
+        match path {
+            AlarmPath::Cache => &self.cache_occurrences,
+            AlarmPath::Meta => &self.meta_occurrences,
+        }
+    }
+
+    /// Counts one occurrence on `path` for the endpoint namespace `ns` at `clock`'s now; `true` when it is to be logged.
+    pub(crate) fn should_log<C: MonotonicClock>(
+        &self,
+        clock: &C,
+        ns: NamespaceId,
+        path: AlarmPath,
+    ) -> bool {
+        // every occurrence is counted, the suppressed ones too: classified by cause, the count only observes
+        self.counter(path).fetch_add(1, Ordering::Relaxed);
+        let now = clock.boottime_ns();
+        // the answer comes first: a short in-memory critical section (one map lookup, at most one bounded sweep) with no
+        // I/O under it; the caller logs, if at all, after the lock is released
+        let mut last = self.last_logged.lock().unwrap_or_else(|p| p.into_inner());
+        let key = (ns, path);
+        if let Some(at) = last.get(&key) {
+            if now.saturating_sub(*at) < PEER_ALARM_WINDOW_NS {
+                return false;
+            }
+        } else if last.len() >= PEER_ALARM_MAX_KEYS {
+            last.retain(|_, at| now.saturating_sub(*at) < PEER_ALARM_WINDOW_NS);
+            if last.len() >= PEER_ALARM_MAX_KEYS {
+                let oldest = last.iter().min_by_key(|(_, at)| **at).map(|(k, _)| *k);
+                if let Some(oldest) = oldest {
+                    last.remove(&oldest);
+                }
+            }
+        }
+        last.insert(key, now);
+        true
+    }
+
+    /// Every occurrence counted on `path`, logged or suppressed (tests only).
+    #[cfg(test)]
+    pub(crate) fn occurrences(&self, path: AlarmPath) -> u64 {
+        self.counter(path).load(Ordering::Relaxed)
+    }
+
+    /// How many (namespace, path) keys the map holds (tests only).
+    #[cfg(test)]
+    pub(crate) fn tracked(&self) -> usize {
+        self.last_logged
+            .lock()
+            .unwrap_or_else(|p| p.into_inner())
+            .len()
+    }
+}
 
 /// The C2 `LookupCredential` call (SEAM-03 §3.16, method 4). The lb's META client implements it (WP-D0-16 P5-3).
 pub(crate) trait CredentialLookup: Send + Sync {
@@ -91,12 +204,32 @@ pub(crate) trait CredentialFetch {
     /// and the answer must carry that namespace.
     ///
     /// # Errors
-    /// The error the C2 answer carried, unchanged, or the lb's own code for a call that got no answer.
+    /// [`FetchError::Status`]: the error the C2 answer carried, unchanged, or the lb's own code for a call that got no
+    /// answer; [`FetchError::ForeignNamespace`]: an answer that named another namespace than `endpoint`'s.
     fn fetch(
         &self,
         req: &LookupCredential,
         endpoint: &NamespaceScope,
-    ) -> impl Future<Output = Result<CredentialAnswer, NvStxError>> + Send;
+    ) -> impl Future<Output = Result<CredentialAnswer, FetchError>> + Send;
+}
+
+/// Why an asynchronous C2 read gave the provider no answer it may use.
+#[derive(Debug)]
+pub(crate) enum FetchError {
+    /// The error the C2 answer carried, unchanged, or the lb's own code for a call that got no answer.
+    Status(NvStxError),
+    /// (Fix round 3e) The answer named another namespace than the endpoint's: SEAM-03's decoder refused it with `rule`
+    /// and handed nothing of it back. The provider answers it as an unknown key and raises the alarm ([`PATH_META`]).
+    ForeignNamespace {
+        /// The decoder's rule.
+        rule: &'static str,
+    },
+}
+
+impl From<NvStxError> for FetchError {
+    fn from(e: NvStxError) -> Self {
+        FetchError::Status(e)
+    }
 }
 
 #[derive(Clone, PartialEq, Eq, Hash)]
@@ -230,6 +363,8 @@ pub(crate) struct LbSigningKeyProvider<L, C> {
     /// (P5-3d-1) Wakes the asynchronous refetch's waiters, as `flight_done` wakes the synchronous ones.
     #[cfg(feature = "bed-file-identity")]
     refetch_done: tokio::sync::Notify,
+    /// (Fix round 3e) The foreign-namespace alarm of both paths, on this provider's clock.
+    alarm: PeerAlarm,
 }
 
 /// Clears a `Running` flight that ends without an outcome (an unwinding lookup, or a cancelled asynchronous one), so
@@ -333,7 +468,14 @@ impl<L: CredentialLookup, C: MonotonicClock> LbSigningKeyProvider<L, C> {
             flight_done: Condvar::new(),
             #[cfg(feature = "bed-file-identity")]
             refetch_done: tokio::sync::Notify::new(),
+            alarm: PeerAlarm::new(),
         }
+    }
+
+    /// Every foreign-namespace answer counted on `path`, logged or suppressed (tests only).
+    #[cfg(test)]
+    pub(crate) fn alarm_occurrences(&self, path: AlarmPath) -> u64 {
+        self.alarm.occurrences(path)
     }
 
     /// Arms the guard of a flight this caller leads.
@@ -442,7 +584,10 @@ impl<L: CredentialLookup, C: MonotonicClock> LbSigningKeyProvider<L, C> {
         key: &Key,
         asked_at_ns: u64,
     ) -> Result<Entry, NvStxError> {
-        let answer = self.lookup.lookup(&request_of(endpoint, key));
+        let answer = self
+            .lookup
+            .lookup(&request_of(endpoint, key))
+            .map_err(FetchError::Status);
         self.admit(endpoint, key, asked_at_ns, answer)
     }
 
@@ -451,7 +596,8 @@ impl<L: CredentialLookup, C: MonotonicClock> LbSigningKeyProvider<L, C> {
     /// synchronous `signing_key` answers from the cache. No lock is held across the await.
     ///
     /// # Errors
-    /// As [`SigningKeyProvider::signing_key`]: the C2 answer's error unchanged, or the shape and namespace refusals.
+    /// As [`SigningKeyProvider::signing_key`]: the C2 answer's error unchanged, the shape refusal, or a foreign-namespace
+    /// answer as `AUZ_CREDENTIAL_UNKNOWN`.
     ///
     /// (P5-3d-2, #673 review nv-stx7 LOW-2; SEAM-14 §3.8 "No recency oracle during a ring outage") `now` is the
     /// request's qualified time: a cached grant whose `not_after_ms` is at or before `now.upper()` is never served. It
@@ -488,16 +634,34 @@ impl<L: CredentialLookup, C: MonotonicClock> LbSigningKeyProvider<L, C> {
         endpoint: &EndpointBindingRef,
         key: &Key,
         asked_at_ns: u64,
-        answer: Result<CredentialAnswer, NvStxError>,
+        answer: Result<CredentialAnswer, FetchError>,
     ) -> Result<Entry, NvStxError> {
+        let endpoint_namespace = endpoint.scope.namespace;
         let answer = match answer {
             Ok(a) => a,
-            Err(e) => {
+            Err(FetchError::Status(e)) => {
                 if evicts(e.code()) {
                     // SEAM-14 INV-AUZ-30: an unknown or revoked credential is evicted at once (§3.8), never served again
                     self.with_cache(|c| c.evict(key));
                 }
                 return Err(e);
+            }
+            Err(FetchError::ForeignNamespace { rule }) => {
+                // SEAM-03 INV-MD-34: the live META path; SEAM-03's decoder refused an answer naming another namespace
+                if self
+                    .alarm
+                    .should_log(&self.clock, endpoint_namespace, AlarmPath::Meta)
+                {
+                    // SEAM-18 INV-TEL-07: the path, the endpoint's namespace ID and the decoder's rule only; never the
+                    // access key ID or any key material
+                    tracing::error!(
+                        path = AlarmPath::Meta.label(),
+                        endpoint_namespace = %endpoint_namespace,
+                        rule,
+                        "peer contract violation: a LookupCredential answer names another namespace than the endpoint's; answered as an unknown key"
+                    );
+                }
+                return Err(self.as_unknown(key));
             }
         };
         let fail = |code| NvStxError::builder(code).build();
@@ -509,17 +673,24 @@ impl<L: CredentialLookup, C: MonotonicClock> LbSigningKeyProvider<L, C> {
             .map_err(|_| fail(auz::AUZ_DEPENDENCY_UNAVAILABLE))?;
         // SEAM-03 INV-MD-34: answer integrity, checked before anything is taken from the answer or cached. The lookup
         // ran under the endpoint's namespace, so an answer naming another one is the peer breaking the LookupCredential
-        // contract and says nothing about the key: it is never cached or used, and the request fails closed with
-        // CP-019's failure (AUZ_DEPENDENCY_UNAVAILABLE), as any other unusable answer. This is not SEAM-14 binding
-        // check 2, which CP-021 still runs after the signature (fix round 3b, the SEAM-14 owner's ruling on G2 (a)).
-        if answer.namespace_id != endpoint.scope.namespace {
-            // SEAM-18 INV-TEL-07: the two namespace IDs only; never the access key ID or any key material
-            tracing::error!(
-                endpoint_namespace = %endpoint.scope.namespace,
-                answer_namespace = %answer.namespace_id,
-                "peer contract violation: a LookupCredential answer names another namespace than the endpoint's"
-            );
-            return Err(fail(auz::AUZ_DEPENDENCY_UNAVAILABLE));
+        // contract: it is never cached or used, and it is answered as an unknown key (`as_unknown`). This is not SEAM-14
+        // binding check 2, which CP-021 still runs after the signature (fix round 3e, the SEAM-14 owner's revised ruling
+        // on G2).
+        if answer.namespace_id != endpoint_namespace {
+            if self
+                .alarm
+                .should_log(&self.clock, endpoint_namespace, AlarmPath::Cache)
+            {
+                // SEAM-18 INV-TEL-07: the path and the two namespace IDs only; never the access key ID or any key
+                // material
+                tracing::error!(
+                    path = AlarmPath::Cache.label(),
+                    endpoint_namespace = %endpoint_namespace,
+                    answer_namespace = %answer.namespace_id,
+                    "peer contract violation: a LookupCredential answer names another namespace than the endpoint's; answered as an unknown key"
+                );
+            }
+            return Err(self.as_unknown(key));
         }
         let restriction = match &answer.restriction {
             None => None,
@@ -547,6 +718,17 @@ impl<L: CredentialLookup, C: MonotonicClock> LbSigningKeyProvider<L, C> {
         Ok(entry)
     }
 
+    /// (Fix round 3e) A foreign-namespace answer, on either path, as a miss: the key's entry evicted, as an unknown
+    /// credential's, nothing cached, and `AUZ_CREDENTIAL_UNKNOWN`, built exactly as the code of a C2 answer that found
+    /// no key.
+    fn as_unknown(&self, key: &Key) -> NvStxError {
+        // SEAM-14 INV-AUZ-41: the answer of a key that exists nowhere, so no response tells another tenant's key from a
+        // miss; classified by its cause, never by a count (no number of faults makes it a 503)
+        self.with_cache(|c| c.evict(key));
+        // SEAM-07 INV-S3-14: the error body says nothing about another namespace
+        NvStxError::builder(auz::AUZ_CREDENTIAL_UNKNOWN).build()
+    }
+
     /// SEAM-14 §3.8 "No recency oracle during a ring outage": CP-021's answer to a signature mismatch on a cached
     /// grant. The grant is refetched over C2 and the request is answered from the refetch, never from the cache.
     ///
@@ -558,8 +740,8 @@ impl<L: CredentialLookup, C: MonotonicClock> LbSigningKeyProvider<L, C> {
     ///   the same 503.
     ///
     /// # Errors
-    /// The refetch's own error (`AUZ_CREDENTIAL_UNKNOWN`, `AUZ_CREDENTIAL_REVOKED`, an availability code, the shape and
-    /// namespace refusals), or `AUZ_DEPENDENCY_UNAVAILABLE` as above.
+    /// The refetch's own error (`AUZ_CREDENTIAL_UNKNOWN`, also for a foreign-namespace answer; `AUZ_CREDENTIAL_REVOKED`;
+    /// an availability code; the shape refusal), or `AUZ_DEPENDENCY_UNAVAILABLE` as above.
     #[cfg_attr(
         not(test),
         allow(
@@ -934,76 +1116,226 @@ mod tests {
         )
     }
 
-    /// Fix round 3b, G2 (the SEAM-14 owner's ruling (a)): answer integrity (SEAM-03 INV-MD-34), not binding check 2.
-    /// DENY: the C2 answer for endpoint 2's lookup names namespace 3: refused `AUZ_DEPENDENCY_UNAVAILABLE` (CP-019's
-    /// failure, the code of any other unusable answer, the shape reject's here), before any cache insert: the cache holds
-    /// no entry for the key, nothing is served from it, and the next request looks up again. PRESERVE on the same
-    /// fixture: the same-namespace answer for endpoint 2 is granted and cached; the endpoint of namespace 3 gets its
-    /// grant. Mutant MF14 (the check removed) turns the DENY red.
+    /// The full `ErrorStatus` of a refusal: what the front end renders from (code, kind, retry and the rest).
+    fn status(r: Result<SigningKeyGrant, SigningKeyError>) -> nv_stx_errors::map::rpc::ErrorStatus {
+        match r {
+            Ok(_) => panic!("granted where a refusal was expected"),
+            Err(e) => e.0.to_status(),
+        }
+    }
+
+    /// Fix round 3e (the SEAM-14 owner's revised ruling on G2; renamed from
+    /// `a_foreign_namespace_answer_is_a_peer_failure_and_never_cached`, which pinned 503 `AUZ_DEPENDENCY_UNAVAILABLE`).
+    /// Answer integrity (SEAM-03 INV-MD-34), not binding check 2, answered as a miss (SEAM-14 INV-AUZ-41).
+    /// DENY: the C2 answer for endpoint 2's lookup names namespace 3: refused `AUZ_CREDENTIAL_UNKNOWN`, its `ErrorStatus`
+    /// equal field for field to a real unknown key's on the same endpoint, before any cache insert: the cache holds no
+    /// entry for the key, and the alarm counted the occurrence on the cache path. No negative cache: the next request
+    /// looks up again (and is answered the same). PRESERVE on the same fixture: the endpoint of namespace 3 gets its
+    /// grant; once the peer is repaired, the next request on endpoint 2 is granted and cached. Mutant MF17 (a 503 at
+    /// the site) turns the DENY red.
     #[test]
-    fn a_foreign_namespace_answer_is_a_peer_failure_and_never_cached() {
+    fn a_foreign_namespace_answer_answers_as_an_unknown_key_and_is_never_cached() {
         let clock = Clock::default();
         let d = Double::new(NS3);
         let p = LbSigningKeyProvider::new(&d, &clock);
-        let foreign = code(ask(&p, &endpoint(2), "NXAKID"));
-        assert_eq!(foreign, auz::AUZ_DEPENDENCY_UNAVAILABLE);
+        let foreign = status(ask(&p, &endpoint(2), "NXAKID"));
+        assert_eq!(
+            ErrorCode::from_wire(foreign.code),
+            Some(auz::AUZ_CREDENTIAL_UNKNOWN),
+            "DENY: answered as an unknown key, never a 503"
+        );
+        // the reference: a real unknown key on the same endpoint
+        let unknown = Double::new(Reply::Unknown);
+        let pu = LbSigningKeyProvider::new(&unknown, &clock);
+        assert_eq!(
+            foreign,
+            status(ask(&pu, &endpoint(2), "NXAKID")),
+            "the same ErrorStatus as a key that exists nowhere"
+        );
         assert!(
             !holds(&p, &endpoint(2), "NXAKID"),
             "nothing of the foreign answer is cached"
         );
         assert_eq!(p.counters().0, 0);
-        assert_eq!(
-            code(ask(&p, &endpoint(2), "NXAKID")),
-            auz::AUZ_DEPENDENCY_UNAVAILABLE
-        );
+        assert_eq!(p.alarm_occurrences(AlarmPath::Cache), 1);
+        assert_eq!(p.alarm_occurrences(AlarmPath::Meta), 0);
+        assert_eq!(status(ask(&p, &endpoint(2), "NXAKID")), foreign);
         assert_eq!(
             d.calls.load(Ordering::SeqCst),
             2,
-            "never served, looked up again"
+            "never negatively cached: looked up again"
         );
-        // the same code as another unusable answer (an answer outside its shape)
-        let shape = Double::new(Reply::Ok {
-            ns: 2,
-            restricted: true,
-            oversize: true,
-        });
-        let ps = LbSigningKeyProvider::new(&shape, &clock);
-        assert_eq!(code(ask(&ps, &endpoint(2), "NXAKID")), foreign);
+        assert_eq!(
+            p.alarm_occurrences(AlarmPath::Cache),
+            2,
+            "every occurrence is counted"
+        );
         // PRESERVE: the endpoint of the answer's namespace gets its grant
         assert!(ask(&p, &endpoint(3), "NXAKID").is_ok());
-        // PRESERVE: the same-namespace answer for endpoint 2 is granted and cached
+        // PRESERVE: the peer repaired, the next request for endpoint 2 is granted and cached
         d.set(OK2);
-        let g = ask(&p, &endpoint(2), "NXAKID").expect("PRESERVE: same namespace");
+        let g = ask(&p, &endpoint(2), "NXAKID").expect("PRESERVE: the repaired peer serves");
         assert_eq!(g.namespace_id, tid::<_>(2));
         assert!(holds(&p, &endpoint(2), "NXAKID"));
     }
 
-    /// G2 on the refetch path. DENY: a refetch after a signature mismatch that answers another namespace is refused
-    /// `AUZ_DEPENDENCY_UNAVAILABLE` and never replaces the cached grant (the cache still serves namespace 2's grant,
-    /// with no further read). PRESERVE: a same-namespace refetch is granted.
+    /// Fix round 3e on the refetch path (renamed from `a_foreign_namespace_refetch_never_replaces_the_cached_grant`,
+    /// which pinned 503 `AUZ_DEPENDENCY_UNAVAILABLE` and kept the earlier grant cached). DENY: a refetch after a
+    /// signature mismatch that answers another namespace is refused exactly as an unknown-key refetch: the same
+    /// `ErrorStatus`, and the cached grant evicted as an unknown credential's is (SEAM-14 §3.8), never replaced by the
+    /// foreign answer. PRESERVE: the peer repaired, the next request looks up again and is granted (no negative cache);
+    /// after the 1 s reuse window a same-namespace refetch is granted.
     #[test]
-    fn a_foreign_namespace_refetch_never_replaces_the_cached_grant() {
+    fn a_foreign_namespace_refetch_answers_as_an_unknown_one_and_evicts() {
         let clock = Clock::default();
         let d = Double::new(OK2);
         let p = LbSigningKeyProvider::new(&d, &clock);
         assert!(ask(&p, &endpoint(2), "NXAKID").is_ok());
         d.set(NS3);
+        let foreign = status(refetch(&p, &endpoint(2), "NXAKID", BUDGET));
+        // the reference: the same sequence where the refetch finds the key unknown
+        let u = Double::new(OK2);
+        let pu = LbSigningKeyProvider::new(&u, &clock);
+        assert!(ask(&pu, &endpoint(2), "NXAKID").is_ok());
+        u.set(Reply::Unknown);
         assert_eq!(
-            code(refetch(&p, &endpoint(2), "NXAKID", BUDGET)),
-            auz::AUZ_DEPENDENCY_UNAVAILABLE
+            foreign,
+            status(refetch(&pu, &endpoint(2), "NXAKID", BUDGET)),
+            "DENY: the same ErrorStatus as an unknown-key refetch"
         );
+        assert_eq!(
+            ErrorCode::from_wire(foreign.code),
+            Some(auz::AUZ_CREDENTIAL_UNKNOWN)
+        );
+        assert_eq!(
+            holds(&p, &endpoint(2), "NXAKID"),
+            holds(&pu, &endpoint(2), "NXAKID"),
+            "the same cache effect as an unknown-key refetch"
+        );
+        assert!(
+            !holds(&p, &endpoint(2), "NXAKID"),
+            "evicted, never replaced"
+        );
+        assert_eq!(p.alarm_occurrences(AlarmPath::Cache), 1);
+        // PRESERVE: the peer repaired, the next request looks up again and is granted
+        d.set(OK2);
         let calls = d.calls.load(Ordering::SeqCst);
-        let g = ask(&p, &endpoint(2), "NXAKID").expect("the earlier grant is still cached");
+        let g = ask(&p, &endpoint(2), "NXAKID").expect("PRESERVE: the repaired peer serves");
         assert_eq!(g.namespace_id, tid::<_>(2));
-        assert_eq!(
-            d.calls.load(Ordering::SeqCst),
-            calls,
-            "served from the cache"
-        );
+        assert_eq!(d.calls.load(Ordering::SeqCst), calls + 1, "looked up again");
         // PRESERVE: after the 1 s reuse window, a same-namespace refetch is granted
         clock.advance(REFETCH_REUSE_NS + 1);
-        d.set(OK2);
         assert!(refetch(&p, &endpoint(2), "NXAKID", BUDGET).is_ok());
+    }
+
+    fn nsid(i: u32) -> NamespaceId {
+        let [a, b, c, d] = i.to_be_bytes();
+        TypedId::from_bytes([1, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, a, b, c, d]).unwrap()
+    }
+
+    /// Fix round 3e, the alarm's rate limiter on an injected clock (it answers whether to log; the lb has no capture
+    /// layer, so the answer is asserted, never the log output). The first event of a (namespace, path) key logs; a repeat
+    /// within the window is suppressed, up to its last nanosecond; the first event at the window's end logs again, and
+    /// the window restarts there. Every event is counted, the suppressed ones too. Mutants MF18a (never suppress) and
+    /// MF18b (always suppress) turn it red.
+    #[test]
+    fn the_peer_alarm_logs_the_first_suppresses_repeats_and_logs_after_the_window() {
+        let clock = Clock::default();
+        let a = PeerAlarm::new();
+        let ns = nsid(1);
+        assert!(
+            a.should_log(&&clock, ns, AlarmPath::Cache),
+            "the first event logs"
+        );
+        clock.advance(1);
+        assert!(
+            !a.should_log(&&clock, ns, AlarmPath::Cache),
+            "a repeat is suppressed"
+        );
+        clock.advance(PEER_ALARM_WINDOW_NS - 2);
+        assert!(
+            !a.should_log(&&clock, ns, AlarmPath::Cache),
+            "suppressed to the window's last nanosecond"
+        );
+        clock.advance(1);
+        assert!(
+            a.should_log(&&clock, ns, AlarmPath::Cache),
+            "after the window it logs again"
+        );
+        clock.advance(1);
+        assert!(
+            !a.should_log(&&clock, ns, AlarmPath::Cache),
+            "the window restarts at the line logged"
+        );
+        assert_eq!(
+            a.occurrences(AlarmPath::Cache),
+            5,
+            "the three suppressed events are counted too"
+        );
+        assert_eq!(a.occurrences(AlarmPath::Meta), 0);
+    }
+
+    /// The two paths of one namespace, and two namespaces on one path, are rate-limited independently, and each path
+    /// has its own count.
+    #[test]
+    fn the_peer_alarm_limits_paths_and_namespaces_independently() {
+        let clock = Clock::default();
+        let a = PeerAlarm::new();
+        let (n1, n2) = (nsid(1), nsid(2));
+        assert!(a.should_log(&&clock, n1, AlarmPath::Cache));
+        assert!(
+            a.should_log(&&clock, n1, AlarmPath::Meta),
+            "the META path of the same namespace has its own window"
+        );
+        assert!(
+            a.should_log(&&clock, n2, AlarmPath::Cache),
+            "another namespace has its own window"
+        );
+        assert!(!a.should_log(&&clock, n1, AlarmPath::Cache));
+        assert!(!a.should_log(&&clock, n1, AlarmPath::Meta));
+        assert!(!a.should_log(&&clock, n2, AlarmPath::Cache));
+        assert_eq!(a.occurrences(AlarmPath::Cache), 4);
+        assert_eq!(a.occurrences(AlarmPath::Meta), 2);
+        assert_eq!(AlarmPath::Cache.label(), "cache");
+        assert_eq!(AlarmPath::Meta.label(), "meta");
+    }
+
+    /// The map is bounded: at most [`PEER_ALARM_MAX_KEYS`] keys; a new key when it is full evicts the key logged longest
+    /// ago (whose next event then logs again), while a recent key stays suppressed. A key whose window has passed is
+    /// dropped before anything live is evicted.
+    #[test]
+    fn the_peer_alarm_map_is_bounded_and_evicts_the_oldest() {
+        let clock = Clock::default();
+        let a = PeerAlarm::new();
+        let max = u32::try_from(PEER_ALARM_MAX_KEYS).unwrap();
+        for i in 0..max {
+            assert!(a.should_log(&&clock, nsid(i), AlarmPath::Cache));
+            clock.advance(1);
+        }
+        assert_eq!(a.tracked(), PEER_ALARM_MAX_KEYS);
+        assert!(
+            a.should_log(&&clock, nsid(max), AlarmPath::Cache),
+            "a new key logs"
+        );
+        assert_eq!(a.tracked(), PEER_ALARM_MAX_KEYS, "bounded");
+        assert!(
+            a.should_log(&&clock, nsid(0), AlarmPath::Cache),
+            "the oldest key was evicted, so it logs again"
+        );
+        assert_eq!(a.tracked(), PEER_ALARM_MAX_KEYS, "still bounded");
+        assert!(
+            !a.should_log(&&clock, nsid(max - 1), AlarmPath::Cache),
+            "a recent key is still suppressed"
+        );
+        // past every window: a new key drops the expired keys instead of evicting a live one
+        clock.advance(PEER_ALARM_WINDOW_NS);
+        assert!(a.should_log(&&clock, nsid(max + 1), AlarmPath::Cache));
+        assert_eq!(a.tracked(), 1, "the expired keys were dropped");
+        assert_eq!(
+            a.occurrences(AlarmPath::Cache),
+            u64::from(max) + 4,
+            "every event counted"
+        );
     }
 
     /// DENY: an answer outside its shape (65 buckets) fails closed, as CP-019's failure `AUZ_DEPENDENCY_UNAVAILABLE`
@@ -1446,12 +1778,12 @@ mod tests {
             &self,
             req: &LookupCredential,
             _endpoint: &NamespaceScope,
-        ) -> Result<CredentialAnswer, NvStxError> {
+        ) -> Result<CredentialAnswer, FetchError> {
             self.started.notify_one();
             if let Some(g) = &self.gate {
                 g.acquire().await.unwrap().forget();
             }
-            self.d.lookup(req)
+            self.d.lookup(req).map_err(FetchError::Status)
         }
     }
 

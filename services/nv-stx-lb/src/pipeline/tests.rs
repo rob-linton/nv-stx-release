@@ -840,44 +840,62 @@ fn ct_s3_50_the_refetched_grants_restriction_decides() {
     );
 }
 
-/// Fix round 3b, G2 (the SEAM-14 owner's ruling (a)): a credential answer naming another namespace than the endpoint's
-/// is the peer breaking the `LookupCredential` contract (SEAM-03 INV-MD-34), never a fact about the key, and never
-/// SEAM-14 binding check 2 (CP-021's, after the signature). DENY: the double answers the owner's key of A with namespace
-/// B: 503 `AUZ_DEPENDENCY_UNAVAILABLE` at authentication, never authorized, one lookup and no refetch, rendered byte for
-/// byte as another unusable answer (a 31-byte key, outside its SEAM-03 shape) but for the request id. PRESERVE on the
-/// same fixture: the same-namespace answer is authorized. (On this front the META client's SEAM-03 decode refuses the
-/// answer first; the grant cache's own check, `admit`, is the unit test
-/// `a_foreign_namespace_answer_is_a_peer_failure_and_never_cached`.)
+/// Fix round 3e (the SEAM-14 owner's revised ruling on G2; renamed from
+/// `ct_s3_50_a_foreign_namespace_answer_is_an_unusable_answer`, which pinned 503 `AUZ_DEPENDENCY_UNAVAILABLE`): a
+/// credential answer naming another namespace than the endpoint's is the peer breaking the `LookupCredential` contract
+/// (SEAM-03 INV-MD-34), and it is answered exactly as an unknown key, because any other answer would tell the client the
+/// key exists in another tenant's namespace (SEAM-14 INV-AUZ-41, SEAM-07 INV-S3-14). It is never SEAM-14 binding check 2
+/// (CP-021's, after the signature). DENY: the double answers the owner's key of A with namespace B: 403
+/// `InvalidAccessKeyId` (`AUZ_CREDENTIAL_UNKNOWN`) at authentication, never authorized, one lookup and no refetch,
+/// rendered byte for byte as the next request's, a real unknown key on the same endpoint and connection fixture, but for
+/// the request id. PRESERVE: no negative cache: the peer repaired, the next request with the owner's key looks up again
+/// and is authorized. (On this front the META client's SEAM-03 decode refuses the answer first; the grant cache's own
+/// check is the unit test `a_foreign_namespace_answer_answers_as_an_unknown_key_and_is_never_cached`.) Mutant MF17 (a
+/// 503 at the site) turns the DENY red.
 #[test]
-fn ct_s3_50_a_foreign_namespace_answer_is_an_unusable_answer() {
+fn ct_s3_50_a_foreign_namespace_answer_renders_as_an_unknown_key() {
     let mut foreign = world();
     foreign.answer_namespace = Some(B);
-    let (a, d) = one("p-ans-foreign", foreign, get_own());
-    assert!(!authorized(&a), "DENY: never authorized");
+    foreign.answer_namespace_lookups = Some(1);
+    let unknown = signed_at("GET", NAME, "/own/k", &[], UNKNOWN_KEY, SECRET, 0);
+    let (a, d) = answers(
+        "p-ans-foreign",
+        foreign,
+        directory(NAME),
+        true,
+        vec![(NAME, get_own()), (NAME, unknown), (NAME, get_own())],
+    );
+    assert!(!authorized(&a[0]), "DENY: never authorized");
     assert_refused(
-        &a,
-        503,
-        "ServiceUnavailable",
+        &a[0],
+        403,
+        "InvalidAccessKeyId",
         "an answer naming namespace B",
     );
-    assert_eq!(a.code, auz::AUZ_DEPENDENCY_UNAVAILABLE);
-    assert_eq!(a.stage, Stage::Authn);
+    assert_eq!(a[0].code, auz::AUZ_CREDENTIAL_UNKNOWN);
+    assert_eq!(a[0].stage, Stage::Authn);
+    assert_refused(
+        &a[1],
+        403,
+        "InvalidAccessKeyId",
+        "the reference: an unknown key",
+    );
+    assert_eq!(a[1].code, auz::AUZ_CREDENTIAL_UNKNOWN);
+    assert_eq!(
+        masked(&a[0]),
+        masked(&a[1]),
+        "rendered byte for byte as an unknown key"
+    );
+    assert_authorized(&a[2], "the repaired peer's answer on the next request");
     assert_eq!(
         d.calls(double::LOOKUP_CREDENTIAL),
-        1,
-        "one lookup, no refetch"
+        3,
+        "one lookup each, no refetch, and the foreign answer never cached"
     );
-    let mut short = world();
-    short.short_key = true;
-    let (s, _) = one("p-ans-short", short, get_own());
-    assert_eq!(s.code, auz::AUZ_DEPENDENCY_UNAVAILABLE, "the reference");
-    assert_eq!(
-        masked(&a),
-        masked(&s),
-        "rendered as another unusable answer"
+    assert!(
+        d.namespaces().iter().all(|n| n.as_slice() == A),
+        "every lookup was made under A"
     );
-    let (ok, _) = one("p-ans-own", world(), get_own());
-    assert_authorized(&ok, "the same-namespace answer");
 }
 
 // Binding check 6 (SEAM-14 §3.8) as a pure function, `authz::within_restriction(r, touches)` (fix round 3, the owner
@@ -1157,7 +1175,7 @@ impl crate::signing::CredentialFetch for Scripted {
         &self,
         req: &LookupCredential,
         _: &NamespaceScope,
-    ) -> Result<CredentialAnswer, NvStxError> {
+    ) -> Result<CredentialAnswer, crate::signing::FetchError> {
         let next = self.0.lock().unwrap().remove(0);
         let secret = next.map_err(|c| NvStxError::builder(c).build())?;
         Ok(CredentialAnswer {

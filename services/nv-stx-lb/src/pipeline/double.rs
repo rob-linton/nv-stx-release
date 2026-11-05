@@ -84,6 +84,9 @@ pub(crate) struct Double {
     /// A broken peer: every credential answer names this namespace instead of the key's own (the lookup is still
     /// keyed by the envelope's namespace).
     pub(crate) answer_namespace: Option<[u8; 16]>,
+    /// With `answer_namespace`: only the first this many credential answers name it, and the later ones are the key's
+    /// own again (the peer repaired); `None`: every answer.
+    pub(crate) answer_namespace_lookups: Option<usize>,
     /// A broken peer: every credential answer carries a 31-byte `k_signing` (outside its SEAM-03 shape).
     pub(crate) short_key: bool,
     /// What it saw: (method, namespace) per request.
@@ -208,6 +211,7 @@ impl Double {
             restrictions: Vec::new(),
             later_restrictions: Vec::new(),
             answer_namespace: None,
+            answer_namespace_lookups: None,
             short_key: false,
             seen: Mutex::new(Vec::new()),
         }
@@ -288,6 +292,17 @@ impl Double {
             CredState::Active => {}
         }
         let date = std::str::from_utf8(&req.date).expect("date");
+        // this lookup's ordinal (`respond` records it before answering)
+        let nth = self
+            .seen
+            .lock()
+            .unwrap()
+            .iter()
+            .filter(|(m, _)| *m == LOOKUP_CREDENTIAL)
+            .count();
+        let answer_namespace = self
+            .answer_namespace
+            .filter(|_| self.answer_namespace_lookups.is_none_or(|n| nth <= n));
         let later_restriction = rotated
             .then(|| {
                 self.later_restrictions
@@ -302,7 +317,7 @@ impl Double {
                 generation: CredentialGeneration::new(1).expect("generation"),
             },
             principal: PrincipalId::from_bytes(c.principal).expect("principal"),
-            namespace_id: NamespaceId::from_bytes(self.answer_namespace.unwrap_or(c.namespace))
+            namespace_id: NamespaceId::from_bytes(answer_namespace.unwrap_or(c.namespace))
                 .expect("namespace"),
             restriction: later_restriction
                 .or_else(|| self.restrictions.iter().find(|(k, _, _)| *k == c.akid))

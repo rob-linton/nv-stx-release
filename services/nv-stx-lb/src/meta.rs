@@ -38,7 +38,7 @@ use prost::Message as _;
 use zeroize::Zeroizing;
 
 use crate::session::streams::{Client, Ending, Inbound, OpenError};
-use crate::signing::CredentialFetch;
+use crate::signing::{CredentialFetch, FetchError};
 
 /// The request header of one META call (SEAM-08 §3.4, §3.5). Every value is the caller's: the `RequestId` from the lb
 /// kernel's minter, the scope and generations from the endpoint and namespace view (plan §6 Q1), the budget left of
@@ -85,6 +85,13 @@ pub(crate) enum MetaError {
     Timeout,
     /// The stream ended without an answer.
     Lost(Ending),
+    /// (Fix round 3e) A `CredentialAnswer` naming another namespace than the endpoint's: SEAM-03's decoder refused it
+    /// with `rule` ([`FOREIGN_NAMESPACE_REJECT`]) and handed nothing of it back. The signing path answers it as an
+    /// unknown key and raises its rate-limited alarm (`crate::signing::FetchError::ForeignNamespace`).
+    ForeignNamespace {
+        /// The decoder's rule.
+        rule: &'static str,
+    },
 }
 
 impl MetaError {
@@ -96,19 +103,23 @@ impl MetaError {
             MetaError::Malformed { .. } => "malformed",
             MetaError::Timeout => "timeout",
             MetaError::Lost(_) => "lost",
+            MetaError::ForeignNamespace { .. } => "foreign_namespace",
         }
     }
 
     /// The SEAM-20 code of a credential lookup that failed this way (the signing path's codes): storage's own code
     /// unchanged; an answer outside its shape `AUZ_DEPENDENCY_UNAVAILABLE` (CP-019 failed; as the cache's own shape
     /// check; never `AUZ_PROVIDER_UNAVAILABLE`, which SEAM-14 §6 keeps for an external authentication provider); no
-    /// answer `AUZ_DEPENDENCY_UNAVAILABLE` (the uncached path's 503 in an outage).
+    /// answer `AUZ_DEPENDENCY_UNAVAILABLE` (the uncached path's 503 in an outage); an answer naming another namespace
+    /// `AUZ_CREDENTIAL_UNKNOWN`, the code of a key that exists nowhere (fix round 3e).
     pub(crate) fn credential_code(&self) -> ErrorCode {
         match self {
             MetaError::Peer { error, .. } => error.code,
             MetaError::Malformed { .. } => auz::AUZ_DEPENDENCY_UNAVAILABLE,
             MetaError::Refused { status, .. } => refused_code(*status),
             MetaError::Timeout | MetaError::Lost(_) => auz::AUZ_DEPENDENCY_UNAVAILABLE,
+            // SEAM-14 INV-AUZ-41: a foreign-namespace answer is answered as a miss, never as a peer failure (503)
+            MetaError::ForeignNamespace { .. } => auz::AUZ_CREDENTIAL_UNKNOWN,
         }
     }
 
@@ -164,7 +175,8 @@ fn refused(status: RpcStatus, rule: &'static str) -> MetaError {
 }
 
 /// The `ShapeReject::why` of SEAM-03's `CredentialAnswer::check_namespace` (nv-stx-metadata `lb_adapter.rs`); the
-/// `meta::tests` case `a_foreign_namespace_answer_is_rejected_by_its_namespace_rule` pins that the decoder still uses it.
+/// `meta::tests` case `a_foreign_namespace_answer_is_rejected_by_its_namespace_rule` pins that the decoder still uses it,
+/// so a foreign answer always reaches [`MetaError::ForeignNamespace`] (an unknown key's answer), never `Malformed` (503).
 const FOREIGN_NAMESPACE_REJECT: &str = "answer namespace differs from the endpoint's";
 
 fn malformed(rule: &'static str) -> MetaError {
@@ -242,15 +254,16 @@ impl MetaClient {
             .await?;
         // SEAM-03 INV-MD-34: the answer's shape and its namespace (the endpoint's), else it is never used
         wire::decode_credential_answer(&bytes, endpoint_namespace).map_err(|e| {
-            // SEAM-03 INV-MD-34: an answer for another namespace is a peer contract violation, never a binding
-            // answer (fix round 3b, SEAM-14 owner condition 2); the decoder does not hand back the answer's namespace,
-            // so only the endpoint's is logged, and never the access key or key material
+            // SEAM-03 INV-MD-34: an answer for another namespace is a peer contract violation, never a binding answer;
+            // it is returned as its own error, which the signing path answers as an unknown key (SEAM-14 INV-AUZ-41)
+            // and logs through its rate-limited alarm (`path` "meta": the endpoint's namespace ID and this rule only;
+            // the decoder hands back nothing of the answer). Fix round 3e, the SEAM-14 owner's revised ruling on G2.
+            // Interim until SEAM-03 gives its decode refusals a typed discriminator: the refusal is classified as a
+            // namespace refusal ONLY by the pinned rule string (`meta::tests` case
+            // `a_foreign_namespace_answer_is_rejected_by_its_namespace_rule`). Every other decode refusal is a
+            // key-independent peer-protocol fault and stays `Malformed` (503 `AUZ_DEPENDENCY_UNAVAILABLE`), no alarm.
             if e.why == FOREIGN_NAMESPACE_REJECT {
-                tracing::error!(
-                    endpoint_namespace = %endpoint_namespace,
-                    rule = e.why,
-                    "peer contract violation: the LookupCredential answer names another namespace; it is never used"
-                );
+                return MetaError::ForeignNamespace { rule: e.why };
             }
             fail(
                 method::LOOKUP_CREDENTIAL,
@@ -467,11 +480,15 @@ impl CredentialFetch for MetaCredentialFetch<'_> {
         &self,
         req: &LookupCredential,
         endpoint: &NamespaceScope,
-    ) -> Result<CredentialAnswer, NvStxError> {
+    ) -> Result<CredentialAnswer, FetchError> {
         self.client
             .lookup_credential(self.header, req, endpoint)
             .await
-            .map_err(|e| NvStxError::builder(e.credential_code()).build())
+            .map_err(|e| match e {
+                // SEAM-03 INV-MD-34: the provider answers it as an unknown key and raises the alarm ("meta")
+                MetaError::ForeignNamespace { rule } => FetchError::ForeignNamespace { rule },
+                other => FetchError::Status(NvStxError::builder(other.credential_code()).build()),
+            })
     }
 }
 
