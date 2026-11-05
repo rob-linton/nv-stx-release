@@ -586,8 +586,10 @@ console-binding = {             ; record 0x8021 (critical)
   ? 19: uint,                   ; last accepted desired-state revision (§3.15.3)
   ? 20: transfer-pending,       ; §3.7.2
   ? 21: uint,                   ; revoked_credential_floor (highest revoked credential_generation)
-  22: uint,                     ; (0.6) binding_floor read before this reservation (§3.4.2); key 6 = this + 1
-  23: revocation-clamps,        ; (0.6) cumulative ConsoleBinding clamp map at this reservation
+  ? 22: uint,                   ; (0.6) binding_floor read before this reservation (§3.4.2); key 6 = this + 1;
+                                ; present exactly when state = 0 (pending), absent in every other state
+  ? 23: revocation-clamps,      ; (0.6) cumulative ConsoleBinding clamp map at this reservation; present exactly
+                                ; when state = 0 (pending), absent in every other state (the decoder enforces both)
 }
 revocation-clamps = { * clamp-key => clamp-value }   ; (0.6) ≤ 64 entries (the cap); order and uniqueness from the
                                                      ; deterministic encoding (map keys sorted bytewise, no duplicates)
@@ -857,7 +859,9 @@ After revocation the card stops reconnecting (no backoff loop) until a local re-
 [PROPOSED]; this keeps the default "no indefinite offline management authority" [ARCH] (ADMIN §1.3 L74).
 
 (0.5) [PROPOSED] The card writes a console-initiated revocation through one handler of its own, the named operation
-`con.binding.console_revoked` for SEAM-13 §3.3 item 8's mapping test, never through a route a caller selects. It is
+`con.binding.console_revoked` for SEAM-13 §3.3 item 8's mapping test, never through a route a caller selects. ((0.6)
+`con.binding.console_revoked` is a SEAM-23 operation name for that handler, not a SEAM-18 audit kind; the handler's
+audit event is `con.binding.revoked`, §3.25. nv-stx's #694 review; SEAM-13 0.33 says the same on its side.) It is
 the "card-side revoke" of §3.5.2's `Active → Revoked` edge: the card has no other writer of `→ Revoked` than this
 handler, the node administrator's revoke route and §3.7.1's completing batch. It acts only on a
 `SESSION_ERROR(CON_CREDENTIAL_REVOKED)` or HELLO refusal received in a session whose server passed the `console-pin`
