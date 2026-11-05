@@ -1828,6 +1828,21 @@ fn deny_put_row_1_still_first() {
     }
 }
 
+/// Two namespaces on a PUT (plan §9, mutant M11): envelope A carrying namespace B's claim with A's token gets the row 1
+/// answer at d2; B's own PUT, in envelope B, is admitted on the same session.
+#[test]
+fn two_namespaces_never_cross_on_a_put() {
+    let mut fx = Fx::std();
+    let g = reserve_write(&mut fx, A, 1);
+    let env = put_with(A, &lb_put_claim(B), v("token-put-stage-a"), GEN, Some(3), g);
+    concealed_at(fx.admit(&env, fx.at(1)), AdmitCheck::ContextBinding);
+    assert_eq!(fx.s.dedupe_len(), 0);
+    let gb = reserve_write(&mut fx, B, 2);
+    let mut eb = put(B, "token-put-stage-b", GEN, Some(3), gb);
+    set_attempt(&mut eb, 2);
+    admitted(fx.admit(&eb, fx.at(2)));
+}
+
 /// PRESERVE (nv-stx's F6): a zero-length PUT declares 0 and is admitted over the empty range [0, 0).
 #[test]
 fn preserve_a_zero_length_put_is_admitted() {
