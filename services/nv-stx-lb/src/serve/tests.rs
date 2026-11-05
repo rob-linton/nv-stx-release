@@ -49,14 +49,14 @@ static ALLOC: nv_stx_alloc_count::CountingAlloc = nv_stx_alloc_count::CountingAl
 /// The SNI name in the fixture leaf's SAN (`fixtures::service_id`).
 pub(crate) const NAME: &str = "lb.bed.invalid";
 
-fn rt() -> tokio::runtime::Runtime {
+pub(super) fn rt() -> tokio::runtime::Runtime {
     tokio::runtime::Builder::new_current_thread()
         .enable_all()
         .build()
         .expect("harness: a tokio runtime")
 }
 
-fn now_s() -> u64 {
+pub(super) fn now_s() -> u64 {
     crate::admission::system_now_ms().expect("harness: clock") / 1000
 }
 
@@ -237,7 +237,7 @@ fn tls_error(e: &std::io::Error) -> Option<rustls::Error> {
 // ---- the 503 ----------------------------------------------------------------------------------------------------
 
 /// The SEAM-07 §3.23 row the 503 renders: read from the seam document (an oracle this module did not write).
-fn seam07() -> String {
+pub(super) fn seam07() -> String {
     std::fs::read_to_string(
         Path::new(env!("CARGO_MANIFEST_DIR"))
             .join("../../PLANS/architecture/seams/SEAM-07-s3-api.md"),
@@ -246,7 +246,7 @@ fn seam07() -> String {
 }
 
 /// The cells of the first table row of `doc` whose first cell is `first`.
-fn row(doc: &str, first: &str) -> Vec<String> {
+pub(super) fn row(doc: &str, first: &str) -> Vec<String> {
     let line = doc
         .lines()
         .find(|l| l.starts_with(&format!("| {first} |")))
@@ -312,7 +312,7 @@ fn measured<R: Send + 'static>(
 /// A TLS 1.3 client configuration trusting `issuer`, offering `alpn`, with X25519MLKEM768 first and X25519 second,
 /// as a post-quantum client sends them: a key share for each. The workspace builds rustls without
 /// `prefer-post-quantum`, so its default list starts with X25519 and would send no hybrid share.
-fn client_config(
+pub(super) fn client_config(
     issuer: &CertificateDer<'static>,
     alpn: Vec<Vec<u8>>,
 ) -> Arc<rustls::ClientConfig> {
@@ -333,7 +333,7 @@ fn client_config(
 }
 
 /// The declared length of the ClientHello a client with `cfg` sends: its first record's handshake header.
-fn client_hello_len(cfg: &Arc<rustls::ClientConfig>) -> u32 {
+pub(super) fn client_hello_len(cfg: &Arc<rustls::ClientConfig>) -> u32 {
     let mut c = rustls::ClientConnection::new(Arc::clone(cfg), name()).expect("harness: client");
     let mut out = Vec::new();
     while c.wants_write() {
@@ -345,11 +345,11 @@ fn client_hello_len(cfg: &Arc<rustls::ClientConfig>) -> u32 {
 
 /// ALPN tokens that pad the ClientHello to exactly `target` declared bytes: `http/1.1` (the one `tls.s3` serves)
 /// first, then unique filler tokens. Each token adds its length plus one byte.
-fn padded_alpn(issuer: &CertificateDer<'static>, target: u32) -> Vec<Vec<u8>> {
+pub(super) fn padded_alpn(issuer: &CertificateDer<'static>, target: u32) -> Vec<Vec<u8>> {
     pad_alpn_for(|a| client_config(issuer, a), target)
 }
 
-fn pad_alpn_for(
+pub(super) fn pad_alpn_for(
     make: impl Fn(Vec<Vec<u8>>) -> Arc<rustls::ClientConfig>,
     target: u32,
 ) -> Vec<Vec<u8>> {
@@ -432,7 +432,10 @@ fn raw_hello(declared: u32) -> impl FnOnce(SocketAddr) + Send + 'static {
 /// A TLS 1.3 client configuration whose first ClientHello draws a HelloRetryRequest from `tls.s3`: its one key share
 /// is for secp384r1, which `tls.s3` does not offer, and X25519 is in its supported groups. rustls answers the HRR
 /// with a second ClientHello carrying an X25519 share.
-fn hrr_config(issuer: &CertificateDer<'static>, alpn: Vec<Vec<u8>>) -> Arc<rustls::ClientConfig> {
+pub(super) fn hrr_config(
+    issuer: &CertificateDer<'static>,
+    alpn: Vec<Vec<u8>>,
+) -> Arc<rustls::ClientConfig> {
     let mut roots = rustls::RootCertStore::empty();
     roots.add(issuer.clone()).expect("anchor");
     let mut provider = rustls::crypto::aws_lc_rs::default_provider();
@@ -1631,58 +1634,131 @@ fn the_lb_s3_spec_matches_the_seam_12_rows() {
     assert_eq!(r[1], format!("`{}`", s.name));
     assert_eq!(r[3], "Frontend");
     assert_eq!(s.plane, NetworkPlane::Frontend);
-    assert!(
-        r[4].contains("TLS (S3 policy)") && r[4].contains("`http/1.1`"),
-        "{r:?}"
-    );
+    // the transport cell, parsed: "TCP, TLS (<P> policy), `<alpn>`...; <later notes>"
+    let parts: Vec<&str> = r[4].split(';').next().expect("cell").split(", ").collect();
+    assert_eq!(parts.first(), Some(&"TCP"), "{r:?}");
+    let policy = parts
+        .get(1)
+        .and_then(|p| p.strip_prefix("TLS ("))
+        .and_then(|p| p.strip_suffix(" policy)"))
+        .unwrap_or_else(|| panic!("harness: no TLS policy in {r:?}"));
     assert_eq!(
-        s.transport,
-        ListenerTransport::TcpTls {
-            alpn: &["http/1.1"]
-        }
+        s.tls_policy.map(str::to_owned),
+        Some(format!("tls.{}", policy.to_ascii_lowercase()))
     );
-    assert_eq!(r[5], s.default_port.expect("port").to_string());
+    let alpn: Vec<&str> = parts
+        .iter()
+        .skip(2)
+        .filter_map(|p| p.strip_prefix('`').and_then(|p| p.strip_suffix('`')))
+        .collect();
+    let ListenerTransport::TcpTls { alpn: served } = &s.transport else {
+        panic!("lb.s3 is TCP + TLS: {:?}", s.transport);
+    };
+    assert_eq!(
+        alpn,
+        served.to_vec(),
+        "the ALPN tokens before the first ';'"
+    );
+    assert_eq!(r[5].parse::<u16>().ok(), s.default_port);
     assert_eq!(r[8], "`s3`");
     assert_eq!(s.preauth, PreAuthClass::S3);
-    assert_eq!(s.tls_policy, Some("tls.s3"));
+    // the §3.7 `s3` row, each cell parsed (numbers, `N s` durations and the handshake factor and queue)
     let s3 = row(&doc, "`s3`");
-    assert_eq!(s3[2].replace(',', ""), ACCEPT_BACKLOG.to_string());
+    let n = |c: &str| -> u64 {
+        c.replace(',', "")
+            .parse()
+            .unwrap_or_else(|_| panic!("harness: {c}"))
+    };
+    let secs = |c: &str| -> u64 {
+        n(c.split(" (")
+            .next()
+            .and_then(|v| v.strip_suffix(" s"))
+            .unwrap_or_else(|| panic!("harness: {c}")))
+    };
+    let l = Limits::s3();
+    assert_eq!(n(&s3[2]), ACCEPT_BACKLOG as u64);
+    assert_eq!(n(&s3[3]), l.connections as u64);
+    assert_eq!(n(&s3[4]), l.per_source as u64);
+    let (factor, queue) = (
+        factor_in(&s3[5], " × CPU cores"),
+        queue_in(&s3[5], "a queue of up to "),
+    );
+    let cores = std::thread::available_parallelism().map_or(1, std::num::NonZeroUsize::get);
+    assert_eq!((l.handshakes, l.handshake_queue), (factor * cores, queue));
+    assert_eq!(secs(&s3[8]), l.handshake.as_secs());
+    assert_eq!(secs(&s3[9]), l.idle.as_secs());
+}
+
+/// `k` of `"<k><mark>..."`: the per-core factor of a handshake row (SEAM-12 §3.7, SEAM-07 §3.3).
+fn factor_in(cell: &str, mark: &str) -> usize {
+    cell.split_once(mark)
+        .and_then(|(k, _)| k.trim().parse().ok())
+        .unwrap_or_else(|| panic!("harness: no factor in {cell}"))
+}
+
+/// `q` of `"...<mark><q> ..."`, thousands separators allowed: the queue bound of a handshake row.
+fn queue_in(cell: &str, mark: &str) -> usize {
+    cell.split_once(mark)
+        .and_then(|(_, q)| q.split_whitespace().next())
+        .and_then(|q| q.trim_end_matches(',').replace(',', "").parse().ok())
+        .unwrap_or_else(|| panic!("harness: no queue in {cell}"))
 }
 
 /// SEAM-07 §3.3's S3 listener values, read from the seam document.
 #[test]
 fn the_limits_are_seam_07s() {
     let doc = seam07();
-    let num = |first: &str| -> u64 {
-        row(&doc, first)[1]
+    // a row's value converted by its own unit column: `s` to seconds, `KiB` to bytes, counts as they are; any other
+    // unit is a harness failure, so a unit change in the document cannot pass silently
+    let value = |first: &str, unit: &str| -> u64 {
+        let r = row(&doc, first);
+        assert_eq!(r[2], unit, "the unit of {first}");
+        let v: u64 = r[1]
             .replace(',', "")
             .parse()
-            .unwrap_or_else(|_| panic!("harness: {first}"))
+            .unwrap_or_else(|_| panic!("harness: {first}"));
+        match unit {
+            "KiB" => v * 1024,
+            "s" | "connections" | "requests" => v,
+            other => panic!("harness: unit {other}"),
+        }
     };
     let l = Limits::s3();
     assert_eq!(
-        num("Unauthenticated connections, aggregate"),
+        value("Unauthenticated connections, aggregate", "connections"),
         l.connections as u64
     );
     assert_eq!(
-        num("Unauthenticated connections per source"),
+        value("Unauthenticated connections per source", "connections"),
         l.per_source as u64
     );
-    assert_eq!(num("TLS handshake deadline"), l.handshake.as_secs());
+    assert_eq!(value("TLS handshake deadline", "s"), l.handshake.as_secs());
     assert_eq!(
-        num("Request head read deadline (first byte to end of headers)"),
+        value(
+            "Request head read deadline (first byte to end of headers)",
+            "s"
+        ),
         l.head.as_secs()
     );
     assert_eq!(
-        num("Request line + target length") * 1024,
+        value("Request line + target length", "KiB"),
         REQUEST_LINE_MAX as u64
     );
-    assert_eq!(num("Header block total") * 1024, HEADER_BLOCK_MAX as u64);
-    assert!(l.handshakes >= 2 && l.handshake_queue == 1_024);
+    assert_eq!(value("Header block total", "KiB"), HEADER_BLOCK_MAX as u64);
+    // "2 x CPU cores reserved for TLS" with "Queue up to 1,024 then refuse": factor and queue, parsed
+    let hs = row(&doc, "TLS handshakes in progress, aggregate");
+    assert_eq!(hs[2], "handshakes", "the unit of the handshake row");
+    let factor = factor_in(&hs[1], " x CPU cores");
+    let queue = queue_in(&hs[3], "Queue up to ");
+    let cores = std::thread::available_parallelism().map_or(1, std::num::NonZeroUsize::get);
+    assert_eq!((l.handshakes, l.handshake_queue), (factor * cores, queue));
     // P5-3d-2: the keep-alive bounds of the S3 front end
-    assert_eq!(num("Idle keep-alive between requests"), l.idle.as_secs());
     assert_eq!(
-        num("Requests per connection") as usize,
+        value("Idle keep-alive between requests", "s"),
+        l.idle.as_secs()
+    );
+    assert_eq!(
+        value("Requests per connection", "requests") as usize,
         l.requests_per_connection
     );
 }

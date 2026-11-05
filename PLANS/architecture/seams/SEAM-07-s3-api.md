@@ -594,8 +594,10 @@ Rules:
   - **Missing fields:** it carries a subset of SEAM-12 §3.8.1's: no `styles`, `security_profile`, `exposure`,
     `tls_identity` or port. So step 6 (`security_profile` → 421) is not enforced by the interim, and only the bed
     runs it.
-  - **Matching:** an SNI equal to an alias, or one label under it, selects the binding. The namespace comes from that
-    binding only (INV-S3-01).
+  - **Matching:** steps 2 and 4 in that order, over every entry and never in file order. An SNI equal to an alias
+    selects that binding; only if none is equal, one non-empty first label is stripped and the rest must equal an
+    alias exactly. So `x.bed.invalid`, itself an alias, is never captured by `bed.invalid` listed before it. The
+    namespace comes from that binding only (INV-S3-01).
   - **Production:** it waits for `endpoint::project()` over the endpoint subscription.
 - A virtual-hosted bucket label must be a single DNS label; dotted bucket names use path-style where
   wildcard certificate coverage is insufficient [ARCH] (MVP §6 L448).
@@ -659,7 +661,7 @@ specification; the exact revision and SDK golden vectors are pinned in M0 [PROPO
 | Request time `x-amz-date` (or `X-Amz-Date`) must be within ±15 min of trusted time: accepted only if `x-amz-date ≥ QualifiedNow.upper − 900 s` and `x-amz-date ≤ QualifiedNow.lower + 900 s`, so the check holds for every instant in the qualified interval | [PROPOSED] |
 | Presigned `X-Amz-Expires` in 1..=604,800 s; expiry measured from `X-Amz-Date`; the URL is expired once `QualifiedNow.upper ≥ X-Amz-Date + X-Amz-Expires` (the protective side of the interval, as SEAM-06's expiry rule) | [PROPOSED] |
 | Trusted time comes from SEAM-06 `TrustedTime` (§3.15.4 there); skew and presigned-expiry checks use `QualifiedNow.lower` and `upper` (SEAM-06 §3.15.4); `TrustedTime::now()` returning `Err(TimeUnavailable)` makes the member S3-not-ready and new requests get `503 ServiceUnavailable` (kind `freshness_unavailable`). The system realtime clock is never a source (SEAM-06 §3.15.4 rule 8), with the one named bed exception in the next row. nv-stx-lb members verify SigV4, so they need a `TrustedTime` service; SEAM-06 OD-LK-08's default places a `time::Evaluator` in nv-stx-lb as well as nv-stx-storage, reading the time records through SEAM-03 §3.16 `ReadTimeState` (OD-S3-23). `nv-stx-s3` names the trait through the listed edge `nv-stx-s3` → `nv-stx-locks` (SEAM-01 §3.3) | [PROPOSED] (OD-S3-23); [ARCH] authenticated bounded-error time (MVP §7 L552) |
-| (0.7) **The bed exception, never a relaxation (SEAM-06 OD-LK-25).** Until SEAM-06's `TrustedClock` producer exists, nv-stx-lb has exactly one `QualifiedNow` producer: the host realtime clock widened by ±1 s (`clock = "system-bed"`, logged once at start). It runs only where both hold: a `bed-file-identity` build, and an admission-signers file naming a `dev-<id>` trust domain. It serves only this subsection's skew check, never an expiry, lease or retention decision. Any other trust domain refuses it at start (`LbConfigError::BedClock`, rule `DEP_CONFIG_INVALID`, the SEAM-19 §6 name not yet registered in SEAM-20; a `tracing::error!` naming OD-LK-25 and the refused domain). The lb then exits 78 and `lb.s3` is never bound. A build without the feature has no producer, and the front end answers `503` (`AUZ_TIME_UNTRUSTED`); nothing falls back to the system clock. On a host whose clock is wrong, every request is `403 RequestTimeTooSkewed`, so a bed launcher checks clock sync first | [PROPOSED] (SEAM-06 OD-LK-25) |
+| (0.7) **The bed exception, never a relaxation (SEAM-06 OD-LK-25).** Until SEAM-06's `TrustedClock` producer exists, nv-stx-lb has exactly one `QualifiedNow` producer: the host realtime clock widened by ±1 s (`clock = "system-bed"`, logged once at start). It runs only where both hold: a `bed-file-identity` build, and an admission-signers file naming a `dev-<id>` trust domain. It serves exactly two head-time uses that read the same interval: this subsection's skew check, and head-time credential validity (§3.9 binding check 3, `not_after_ms <= upper` refuses; and the lb grant cache, which never serves a cached grant at or past its `not_after_ms` measured against `upper`, §3.6.4). Both only refuse (credential validity at or past `upper`) and never extend anything; it never decides a lease, retention, Object Lock, a writer lock or a publication guard. A host clock error moves credential expiry on the bed by at most that error. Any other trust domain refuses it at start (`LbConfigError::BedClock`, rule `DEP_CONFIG_INVALID`, the SEAM-19 §6 name not yet registered in SEAM-20; a `tracing::error!` naming OD-LK-25 and the refused domain). The lb then exits 78 and `lb.s3` is never bound. A build without the feature has no producer, and the front end answers `503` (`AUZ_TIME_UNTRUSTED`); nothing falls back to the system clock. Host clock sync is a hard dependency of the exception (SEAM-06 §3.15.6, XO ruling of 5 November 2026): the bed refuses to serve unless chrony or ntp reports synced with an offset under 500 ms, checked at launch and periodically, refusing on loss of sync; that precheck is owned by the P5-3d-5 bed launcher, not by nv-stx-lb. Without it, on a host whose clock is wrong, every request is `403 RequestTimeTooSkewed` | [PROPOSED] (SEAM-06 OD-LK-25) |
 
 #### 3.6.4 Inputs from SEAM-14
 
@@ -1045,7 +1047,8 @@ pub trait ProtocolAdapter: Send + Sync {
     fn instance_generation(&self) -> NonZeroU64;  // SEAM-16
 }
 
-/// The S3 binding. Object safe: nv-stx-lb holds CP-021 as `Box<dyn S3ProtocolAdapter>`.
+/// The S3 binding. nv-stx-lb holds the statically linked CP-021 (the concrete `Cp021Adapter` since 0.7);
+/// the trait stays object safe.
 pub trait S3ProtocolAdapter: ProtocolAdapter {
     fn parse_head<'a>(&self, conn: &ConnectionContext<'_>, head: &'a [u8])
         -> Result<ParsedRequest<'a>, S3Error>;
@@ -1729,8 +1732,9 @@ does not serve:
   - `x-amz-grant-*`, and an `x-amz-acl` other than `private` (OD-S3-08; `private` is accepted);
   - the three Object Lock headers (§3.17) and `x-amz-tagging` (OD-S3-25), which the 0.3 operation model cannot carry;
   - `x-amz-website-redirect-location` and `x-amz-mfa` (`fields.rejected[]`);
-  - `x-amz-expected-bucket-owner` and `x-amz-source-expected-bucket-owner`, until P5-3d-2 supplies the bucket owner
-    they are compared with (a mismatch is then 403);
+  - `x-amz-expected-bucket-owner` and `x-amz-source-expected-bucket-owner`, until a later P5-3d slice compares them
+    with the bucket owner (a mismatch is then 403). Since 0.7 the lb's `ReadPolicyState` answer carries
+    `bucket_owner` (P5-3d-2), but nothing compares it with the header yet, so the headers stay 501;
 - on PutObject, an `x-amz-storage-class` other than `STANDARD`, with ordinal 12 `S3_STORAGE_CLASS_INVALID`
   (`400 InvalidStorageClass`, §3.10);
 - on GetObject, with ordinal 27 (501): `x-amz-server-side-encryption*` (SSE-C included), `x-amz-grant-*` and the two

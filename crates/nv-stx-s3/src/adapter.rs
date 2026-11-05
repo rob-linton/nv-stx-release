@@ -1,9 +1,10 @@
 //! The protocol-adapter contract (SEAM-07 §3.9 "Protocol adapter", 0.6). `ProtocolAdapter` is the [ARCH] contract
 //! family (MVP §20 L1492); its shape here is [PROPOSED].
 //!
-//! - [`ProtocolAdapter`] identifies the adapter. [`S3ProtocolAdapter`] is its S3 binding, object safe: nv-stx-lb holds
-//!   CP-021 as `Box<dyn S3ProtocolAdapter>`. The methods are lifetime-generic instead of the sketch's associated types,
-//!   because a parsed request that borrows the head would need a generic associated type, which is not dyn-compatible.
+//! - [`ProtocolAdapter`] identifies the adapter. [`S3ProtocolAdapter`] is its S3 binding. nv-stx-lb holds the
+//!   statically linked CP-021 (the concrete `Cp021Adapter` since SEAM-07 0.7); the trait stays object safe. The
+//!   methods are lifetime-generic instead of the sketch's associated types, because a parsed request that borrows the
+//!   head would need a generic associated type, which is not dyn-compatible.
 //! - The adapter's own [`ProtocolAdapter::adapter_digest`] is reporting, not enforcement. What makes the adapter the
 //!   configured trusted module is the static link (SEAM-16, "Static in nv-stx-lb"). The kernel compares the evidence's
 //!   `adapter_digest` with its own configured value, never with the adapter's claim.

@@ -1107,7 +1107,8 @@ mod tests {
     }
 
     /// PRESERVE: exactly the budget passes, and no read crosses a record boundary, so bytes after a record stay
-    /// unread; after `handshake_done` the stream passes through. DENY: one byte over the budget is refused
+    /// unread; after `handshake_done` the head phase hands on whole records under the held-bytes bound (reads pass
+    /// straight through only after `head_done`). DENY: one byte over the budget is refused
     /// `handshake_bytes`, after exactly the budget was handed on.
     #[test]
     fn the_handshake_budget_is_exact_and_record_granular() {
@@ -1161,7 +1162,9 @@ mod tests {
         // record 1's header (5) and the prefix's body bytes (4), the rest of its body (96), record 2's header (5)
         // and body (50)
         assert_eq!(sizes, vec![5, 4, 96, 5, 50]);
-        // after the handshake: no budget, no record boundaries
+        // after the handshake the handshake budget ends and the head phase begins (`handshake_done`): reads stay
+        // record-granular under the held-bytes bound, which these two small records are well within, so all of them
+        // are handed on
         let mut r = Replay::new(p2, two.get(PREFIX_LEN..).expect("rest"));
         r.handshake_done();
         let (got, err) = drain(&mut r, 4096);

@@ -3,10 +3,15 @@
 //! - [`BoottimeClock`]: SEAM-06 `MonotonicClock` on `CLOCK_BOOTTIME`, as the trait specifies, for the grant cache's
 //!   5 s staleness bound and the refetch reuse window (SEAM-14 §3.8, §3.18).
 //! - [`BedClock`]: the bed's interim `QualifiedNow` producer (SEAM-06 OD-LK-25): the host's realtime clock widened by a
-//!   fixed [`BED_HALF_WIDTH_MS`] on each side, for CP-021's SigV4 skew check only. It is a named exception to SEAM-06
-//!   §3.15.4 rule 8 ("the system realtime clock is never a source"), and exists only in a `bed-file-identity` build on
-//!   a `dev-<id>` trust domain ([`BedClock::admit`]); everywhere else there is no producer and the front end answers
-//!   503 `AUZ_TIME_UNTRUSTED` (SEAM-07 §3.6.3). It never decides an expiry, a lease or retention.
+//!   fixed [`BED_HALF_WIDTH_MS`] on each side. It is a named exception to SEAM-06 §3.15.4 rule 8 ("the system realtime
+//!   clock is never a source"), never a relaxation, and exists only in a `bed-file-identity` build on a `dev-<id>`
+//!   trust domain ([`BedClock::admit`]); everywhere else there is no producer and the front end answers 503
+//!   `AUZ_TIME_UNTRUSTED` (SEAM-07 §3.6.3), failing closed. Its interval serves exactly two head-time uses: CP-021's
+//!   SigV4 skew check, and the credential-validity checks that read the same interval (SEAM-07 §3.9 binding check 3;
+//!   the lb grant cache's `not_after_ms` bound in `signing.rs`). Both only refuse, credential validity at or past
+//!   `upper`, and never extend anything. It never decides a lease, retention, Object Lock, a writer lock or a
+//!   publication guard. A host clock error moves credential expiry on the bed by at most that error, which is why host
+//!   clock sync is a hard dependency of the exception, enforced by the P5-3d-5 bed launcher (SEAM-06 §3.15.6).
 
 use nv_stx_identity::names::is_dev_trust_domain;
 use nv_stx_locks::time::{MonotonicClock, QualifiedNow, TimeEvidenceId, UnixMillis};

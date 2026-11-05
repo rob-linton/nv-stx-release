@@ -649,16 +649,19 @@ fn the_evaluator_mapping_never_falls_back_to_owner_only() {
 #[test]
 fn the_op_gate_serves_exactly_what_cp021_normalizes() {
     use S3OperationId as O;
-    let cl = [("content-length", "0")];
-    let copy = [("content-length", "0"), ("x-amz-copy-source", "/own/src")];
-    let cases: [(O, &'static str, &str, &str, &[(&str, &str)]); 14] = [
+    /// (operation, method, path, query, extra signed headers)
+    type Case = (O, &'static str, &'static str, &'static str, Headers);
+    type Headers = &'static [(&'static str, &'static str)];
+    const CL: Headers = &[("content-length", "0")];
+    const COPY: Headers = &[("content-length", "0"), ("x-amz-copy-source", "/own/src")];
+    let cases: [Case; 14] = [
         (O::ListBuckets, "GET", "/", "", &[]),
-        (O::CreateBucket, "PUT", "/newb", "", &cl),
+        (O::CreateBucket, "PUT", "/newb", "", CL),
         (O::DeleteBucket, "DELETE", "/own", "", &[]),
         (O::HeadBucket, "HEAD", "/own", "", &[]),
         (O::ListObjectsV2, "GET", "/own", "list-type=2", &[]),
-        (O::PutObject, "PUT", "/own/k", "", &cl),
-        (O::CopyObject, "PUT", "/own/k", "", &copy),
+        (O::PutObject, "PUT", "/own/k", "", CL),
+        (O::CopyObject, "PUT", "/own/k", "", COPY),
         (O::GetObject, "GET", "/own/k", "", &[]),
         (O::HeadObject, "HEAD", "/own/k", "", &[]),
         (O::DeleteObject, "DELETE", "/own/k", "", &[]),
@@ -668,14 +671,14 @@ fn the_op_gate_serves_exactly_what_cp021_normalizes() {
             "PUT",
             "/own/k",
             "partNumber=1&uploadId=u1",
-            &cl,
+            CL,
         ),
         (
             O::CompleteMultipartUpload,
             "POST",
             "/own/k",
             "uploadId=u1",
-            &cl,
+            CL,
         ),
         (
             O::AbortMultipartUpload,
