@@ -32,6 +32,7 @@ pub const STEPS: &[&str] = &[
     "test (feature packages, all features)",
     "zero-provider build",
     "compile oracle (product targets)",
+    "compile oracle (seal canary)",
     "check-layers",
     "check-seams",
     "check-unsafe",
@@ -320,6 +321,11 @@ pub fn run(root: &Path, o: &Opts) -> Result<bool> {
     r.step("compile oracle (product targets)", || {
         crate::oracle::run_product(root, j, None)
     })?;
+    // SEAM-01 INV-WS-66 (0.75): each owner still gates its constructor, one error per DEV_ONLY_CONSTRUCTORS row with
+    // the sealed features off and none with them on (the generated canary crate, the agent's in-package row)
+    r.step("compile oracle (seal canary)", || {
+        crate::oracle::run_canary(root, j, None)
+    })?;
     r.step("check-layers", || crate::layers::run(root))?;
     r.step("check-seams", || crate::seams::run(root, false))?;
     r.step("check-unsafe", || crate::unsafe_check::run(root))?;
@@ -584,6 +590,7 @@ mod tests {
         "test (feature packages, all features)",
         "zero-provider build",
         "compile oracle (product targets)",
+        "compile oracle (seal canary)",
         "plugins (build)",
         "fuzz (build)",
     ];
@@ -611,8 +618,9 @@ mod tests {
             .position(|n| *n == "zero-provider build")
             .expect("zero-provider build in the recorded run");
         want.insert(zp + 1, "compile oracle (product targets)");
+        want.insert(zp + 2, "compile oracle (seal canary)");
         assert_eq!(STEPS, want.as_slice());
-        assert_eq!(STEPS.len(), 25);
+        assert_eq!(STEPS.len(), 26);
         let r = Runner {
             select: &None,
             results: Vec::new(),

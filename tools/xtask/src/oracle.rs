@@ -198,9 +198,9 @@ pub(crate) fn read_message(line: &str, m: &mut Messages) -> Option<String> {
     }
 }
 
-/// Runs one JSON cargo command from `root`: stdout is read line by line (diagnostics rendered to stderr as they
-/// arrive), stderr passes through. Returns cargo's success and the messages.
-pub(crate) fn run_json(cmd: &mut Command) -> Result<(bool, Messages)> {
+/// Runs one JSON cargo command from `root`: stdout is read line by line (with `show`, diagnostics rendered to stderr
+/// as they arrive), stderr passes through. Returns cargo's success and the messages.
+pub(crate) fn run_json(cmd: &mut Command, show: bool) -> Result<(bool, Messages)> {
     let mut child = cmd
         .stdout(Stdio::piped())
         .stderr(Stdio::inherit())
@@ -210,7 +210,9 @@ pub(crate) fn run_json(cmd: &mut Command) -> Result<(bool, Messages)> {
     if let Some(out) = child.stdout.take() {
         for line in BufReader::new(out).lines() {
             let line = line.context("reading cargo's JSON output")?;
-            if let Some(r) = read_message(&line, &mut m) {
+            if let Some(r) = read_message(&line, &mut m)
+                && show
+            {
                 eprint!("{r}");
             }
         }
@@ -290,7 +292,7 @@ pub(crate) fn sealed_features_off(
             ));
         }
         for a in &mine {
-            if a.features.iter().any(|f| *f == o.feature) {
+            if a.features.contains(&o.feature) {
                 problems.push(format!(
                     "{}: the owner {} was built with its sealed feature {:?} (features {:?})",
                     o.key, o.pkg, o.feature, a.features
@@ -330,7 +332,7 @@ pub fn run_product(root: &Path, jobs: &Option<String>, target: Option<&Path>) ->
         }
         let mut c = cargo(root, &args, jobs);
         c.env("CARGO_TARGET_DIR", &target);
-        let (ok, m) = run_json(&mut c)?;
+        let (ok, m) = run_json(&mut c, true)?;
         let errors = m.errors();
         if !ok || !errors.is_empty() {
             all = false;
@@ -386,17 +388,536 @@ pub fn run_command(root: &Path, args: &[String]) -> Result<bool> {
             ),
         }
     }
-    if canary_only {
-        bail!(
-            "compile-oracle: --canary-only: the seal canary is not built yet (SEAM-01 0.75 Part C)"
+    let mut ok = true;
+    if !canary_only {
+        ok &= run_product(root, &jobs, target.as_deref())?;
+    }
+    ok &= run_canary(root, &jobs, target.as_deref())?;
+    Ok(ok)
+}
+
+// ---------------------------------------------------------------------------------------------------------------
+// The seal canary (SEAM-01 0.75 §3.5, INV-WS-66; XO condition (c)): each owner still gates its constructor.
+// ---------------------------------------------------------------------------------------------------------------
+
+/// The cfg of the in-package canary rows (`BinPrivate`). No product build sets it; the root manifest's
+/// `unexpected_cfgs` check-cfg list names it.
+pub(crate) const CANARY_CFG: &str = "nvstx_seal_canary";
+
+/// The generated canary package's name, and its directory under the repository root (never committed: `target/`).
+pub(crate) const CANARY_PACKAGE: &str = "nvstx-seal-canary";
+pub(crate) const CANARY_DIR: &str = "target/xtask/seal-canary";
+
+/// The codes a sealed `Lib` row may fail with: an associated function or module the build does not have.
+pub(crate) const LIB_CODES: &[&str] = &["E0599", "E0425", "E0432", "E0433"];
+/// The codes a sealed `BinPrivate` row may fail with: its type is always there, only the constructor is gated.
+pub(crate) const BIN_PRIVATE_CODES: &[&str] = &["E0599", "E0425"];
+
+/// One canary row as one sealed run sees it.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub(crate) struct CanaryRow {
+    /// `feature Type::ctor`, for reports.
+    pub(crate) label: String,
+    /// The file names rustc may give the row's file (relative to its cwd, or absolute).
+    pub(crate) files: Vec<String>,
+    /// The row's line (1-based).
+    pub(crate) line: u64,
+    /// The codes its one sealed error may carry.
+    pub(crate) codes: &'static [&'static str],
+}
+
+impl CanaryRow {
+    fn holds(&self, d: &Diag) -> bool {
+        d.line == Some(self.line) && d.file.as_ref().is_some_and(|f| self.files.contains(f))
+    }
+}
+
+/// The seal canary's outcome, as the advisory canary's (CT-WS-05).
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub(crate) enum CanaryVerdict {
+    /// Every row failed exactly once with the features off, with an allowed code, and nothing failed with them on.
+    Pass,
+    /// A row compiled with its feature off: the owner's gate is gone.
+    ProductFailure(String),
+    /// The runs prove nothing (NO DATA; the step still fails): an unsealed error, an error off the rows, two errors
+    /// on a row, a foreign code, a code-less error, or cargo failing with no compiler error.
+    HarnessFailure(String),
+}
+
+/// rustc's closing summary, an error with no code and no span that every failing crate prints.
+fn is_closing_line(d: &Diag) -> bool {
+    d.code.is_none()
+        && d.file.is_none()
+        && (d.message.starts_with("aborting due to") || d.message.starts_with("could not compile"))
+}
+
+/// Judges one canary's two runs: `sealed` (features off) and `unsealed` (features on), each (cargo's success, the
+/// messages).
+pub(crate) fn canary_verdict(
+    rows: &[CanaryRow],
+    sealed: (bool, &Messages),
+    unsealed: (bool, &Messages),
+) -> CanaryVerdict {
+    let unsealed_errors: Vec<&Diag> = unsealed.1.errors();
+    if !unsealed.0 || !unsealed_errors.is_empty() {
+        return CanaryVerdict::HarnessFailure(format!(
+            "the unsealed run (features on) failed, so a canary path is not real: {}",
+            unsealed_errors
+                .iter()
+                .take(3)
+                .map(|d| d.short())
+                .collect::<Vec<_>>()
+                .join("; ")
+        ));
+    }
+    let mut count = vec![0usize; rows.len()];
+    let mut real = 0;
+    for d in sealed.1.errors() {
+        if is_closing_line(d) {
+            continue;
+        }
+        real += 1;
+        if d.code.is_none() {
+            return CanaryVerdict::HarnessFailure(format!(
+                "a sealed error with no code: {}",
+                d.short()
+            ));
+        }
+        let Some(i) = rows.iter().position(|r| r.holds(d)) else {
+            return CanaryVerdict::HarnessFailure(format!(
+                "a sealed error off the canary rows: {}",
+                d.short()
+            ));
+        };
+        if !d
+            .code
+            .as_deref()
+            .is_some_and(|c| rows[i].codes.contains(&c))
+        {
+            return CanaryVerdict::HarnessFailure(format!(
+                "row {}: code outside {:?}: {}",
+                rows[i].label,
+                rows[i].codes,
+                d.short()
+            ));
+        }
+        count[i] += 1;
+    }
+    if let Some(i) = count.iter().position(|n| *n > 1) {
+        return CanaryVerdict::HarnessFailure(format!(
+            "row {} failed {} times; each row must fail exactly once",
+            rows[i].label, count[i]
+        ));
+    }
+    if !sealed.0 && real == 0 {
+        return CanaryVerdict::HarnessFailure(
+            "the sealed run failed with no compiler error (resolution or the harness)".to_owned(),
         );
     }
-    run_product(root, &jobs, target.as_deref())
+    let open: Vec<&str> = rows
+        .iter()
+        .zip(&count)
+        .filter(|(_, n)| **n == 0)
+        .map(|(r, _)| r.label.as_str())
+        .collect();
+    if !open.is_empty() {
+        return CanaryVerdict::ProductFailure(format!(
+            "compiled with the sealed feature off, so the owner no longer gates it: {open:?}"
+        ));
+    }
+    CanaryVerdict::Pass
+}
+
+/// One `[[package]]` of a lockfile: (name, version, source) and its checksum.
+type LockEntry = ((String, String, Option<String>), Option<String>);
+
+fn lock_entries(text: &str) -> std::result::Result<Vec<LockEntry>, String> {
+    let t: toml::Table =
+        toml::from_str(text).map_err(|e| format!("lockfile does not parse: {e}"))?;
+    let s = |p: &toml::Value, k: &str| p.get(k).and_then(|v| v.as_str()).map(str::to_owned);
+    Ok(t.get("package")
+        .and_then(|p| p.as_array())
+        .into_iter()
+        .flatten()
+        .map(|p| {
+            (
+                (
+                    s(p, "name").unwrap_or_default(),
+                    s(p, "version").unwrap_or_default(),
+                    s(p, "source"),
+                ),
+                s(p, "checksum"),
+            )
+        })
+        .collect())
+}
+
+/// SEAM-01 INV-WS-66: the canary resolves `--offline` from a copy of the root lockfile without `--locked` (it must
+/// add its own root and drop the members it does not reach), so this is its locked guarantee: every package of the
+/// canary's lock is in the root lock with the same name, version, source and checksum, and only the canary's own
+/// root (no source) is extra. `Err` lists every difference.
+pub(crate) fn lock_is_subset(
+    root_lock: &str,
+    canary_lock: &str,
+) -> std::result::Result<(), Vec<String>> {
+    let root = lock_entries(root_lock).map_err(|e| vec![format!("root {e}")])?;
+    let canary = lock_entries(canary_lock).map_err(|e| vec![format!("canary {e}")])?;
+    let root: std::collections::BTreeMap<_, _> = root.into_iter().collect();
+    let mut problems = Vec::new();
+    let mut own = 0;
+    for (key, sum) in &canary {
+        if key.0 == CANARY_PACKAGE && key.2.is_none() {
+            own += 1;
+            continue;
+        }
+        match root.get(key) {
+            None => problems.push(format!(
+                "{} {} ({}) is not in the root Cargo.lock",
+                key.0,
+                key.1,
+                key.2.as_deref().unwrap_or("path")
+            )),
+            Some(r) if r != sum => problems.push(format!(
+                "{} {}: checksum {:?} differs from the root Cargo.lock's {:?}",
+                key.0, key.1, sum, r
+            )),
+            Some(_) => {}
+        }
+    }
+    if own != 1 {
+        problems.push(format!(
+            "the canary's own root appears {own} times, not once"
+        ));
+    }
+    if problems.is_empty() {
+        Ok(())
+    } else {
+        Err(problems)
+    }
+}
+
+/// The generated canary crate for the `Lib` rows.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub(crate) struct CanaryCrate {
+    /// `Cargo.toml`.
+    pub(crate) manifest: String,
+    /// `src/lib.rs`.
+    pub(crate) lib: String,
+    /// Each `Lib` row: its `DEV_ONLY_CONSTRUCTORS` row and its line in `lib`.
+    pub(crate) rows: Vec<(crate::layers::DevOnlyConstructor, u64)>,
+    /// The `unsealed` feature's entries: the sealed keys of the `Lib` rows, sorted.
+    pub(crate) unsealed: Vec<String>,
+}
+
+/// Builds the canary crate from `DEV_ONLY_CONSTRUCTORS` and the owners' directories in `ws`.
+pub(crate) fn canary_crate(ws: &Workspace) -> Result<CanaryCrate> {
+    use crate::layers::{Canary, DEV_ONLY_CONSTRUCTORS};
+    let quote = |s: &str| toml::Value::String(s.to_owned()).to_string();
+    let mut lib = String::from(
+        "//! Generated by `cargo xtask` (SEAM-01 0.75, INV-WS-66): the seal canary. Never committed.\n#![allow(unused)]\n",
+    );
+    let mut rows = Vec::new();
+    let mut deps = std::collections::BTreeMap::new();
+    let mut unsealed = BTreeSet::new();
+    for r in DEV_ONLY_CONSTRUCTORS {
+        let Canary::Lib(path) = r.canary else {
+            continue;
+        };
+        let owner = r.owner();
+        let p = ws.pkgs.get(owner).with_context(|| {
+            format!("seal canary: owner {owner} of {} is no package", r.feature)
+        })?;
+        let dir = p
+            .dir
+            .to_str()
+            .with_context(|| format!("seal canary: {owner}'s directory is not UTF-8"))?;
+        deps.insert(owner, dir.to_owned());
+        unsealed.insert(r.feature.to_owned());
+        let i = rows.len();
+        rows.push((*r, lib.lines().count() as u64 + 1));
+        lib.push_str(&format!(
+            "pub fn r{i}() -> usize {{ core::mem::size_of_val(&{path}) }}\n"
+        ));
+    }
+    let mut manifest = format!(
+        "# Generated by `cargo xtask` (SEAM-01 0.75, INV-WS-66): the seal canary, outside the workspace. Never committed.\n\
+         [package]\nname = \"{CANARY_PACKAGE}\"\nversion = \"0.0.0\"\nedition = \"2024\"\npublish = false\n\n\
+         [lib]\npath = \"src/lib.rs\"\n\n[dependencies]\n"
+    );
+    for (name, dir) in &deps {
+        manifest.push_str(&format!("{} = {{ path = {} }}\n", quote(name), quote(dir)));
+    }
+    let unsealed: Vec<String> = unsealed.into_iter().collect();
+    manifest.push_str(&format!(
+        "\n[features]\nunsealed = [{}]\n\n[workspace]\n",
+        unsealed
+            .iter()
+            .map(|k| quote(k))
+            .collect::<Vec<_>>()
+            .join(", ")
+    ));
+    Ok(CanaryCrate {
+        manifest,
+        lib,
+        rows,
+        unsealed,
+    })
+}
+
+/// A `BinPrivate` row's in-package canary site: the owner's bin target and the line naming `<ty>::<ctor>` under the
+/// one `#[cfg(nvstx_seal_canary)]` attribute for it in that target's root.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub(crate) struct BinSite {
+    /// The bin target's name.
+    pub(crate) bin: String,
+    /// The crate root, absolute.
+    pub(crate) file: PathBuf,
+    /// The line naming `<ty>::<ctor>` (1-based).
+    pub(crate) line: u64,
+}
+
+/// The lines of `src` that name `ty::ctor` in the item under a `#[cfg(nvstx_seal_canary)]` attribute line (the first
+/// such line within the next five), one per attribute.
+pub(crate) fn canary_lines(src: &str, ty: &str, ctor: &str) -> Vec<u64> {
+    let attr = format!("#[cfg({CANARY_CFG})]");
+    let name = format!("{ty}::{ctor}");
+    let lines: Vec<&str> = src.lines().collect();
+    let mut v = Vec::new();
+    for (i, l) in lines.iter().enumerate() {
+        if l.trim() != attr {
+            continue;
+        }
+        if let Some(j) = (i + 1..lines.len().min(i + 6)).find(|j| lines[*j].contains(&name)) {
+            v.push(j as u64 + 1);
+        }
+    }
+    v
+}
+
+/// SEAM-01 INV-WS-66: the in-package site of a `BinPrivate` row. The owner must have no `lib` target, and exactly one
+/// of its bin roots must hold exactly one canary line for the row.
+pub(crate) fn bin_private_site(
+    ws: &Workspace,
+    r: &crate::layers::DevOnlyConstructor,
+) -> Result<BinSite> {
+    let owner = r.owner();
+    let p = ws
+        .pkgs
+        .get(owner)
+        .with_context(|| format!("seal canary: owner {owner} of {} is no package", r.feature))?;
+    if p.targets.iter().any(|t| t.kind.iter().any(|k| k == "lib")) {
+        bail!(
+            "seal canary: {} is BinPrivate but {owner} has a lib target; name it as Lib(<path>)",
+            r.feature
+        );
+    }
+    let mut found = Vec::new();
+    for t in p
+        .targets
+        .iter()
+        .filter(|t| t.kind.iter().any(|k| k == "bin"))
+    {
+        let src = std::fs::read_to_string(&t.src_path)
+            .with_context(|| format!("seal canary: reading {}", t.src_path.display()))?;
+        for line in canary_lines(&src, r.ty, r.ctor) {
+            found.push(BinSite {
+                bin: t.name.clone(),
+                file: t.src_path.clone(),
+                line,
+            });
+        }
+    }
+    match found.len() {
+        1 => Ok(found.remove(0)),
+        n => bail!(
+            "seal canary: {} ({}::{}) needs exactly one `#[cfg({CANARY_CFG})]` line naming it in a bin root of {owner}; found {n}",
+            r.feature,
+            r.ty,
+            r.ctor
+        ),
+    }
+}
+
+/// The names rustc may give `file` when cargo runs it for a package of the workspace at `root`.
+fn file_names(root: &Path, file: &Path) -> Vec<String> {
+    let mut v = vec![file.display().to_string()];
+    if let Ok(rel) = file.strip_prefix(root) {
+        v.push(rel.display().to_string());
+    }
+    v
+}
+
+/// Prints and returns one canary's verdict.
+#[allow(clippy::print_stdout)] // CLI report
+fn report(which: &str, rows: &[CanaryRow], sealed: &Messages, v: &CanaryVerdict) -> bool {
+    for r in rows {
+        let hits: Vec<String> = sealed
+            .errors()
+            .into_iter()
+            .filter(|d| r.holds(d))
+            .map(|d| d.code.clone().unwrap_or_else(|| "-".to_owned()))
+            .collect();
+        println!(
+            "seal canary {which}: row {} (line {}): sealed error(s) {hits:?}",
+            r.label, r.line
+        );
+    }
+    match v {
+        CanaryVerdict::Pass => {
+            println!(
+                "seal canary {which}: pass, {} row(s) each refused once with the sealed features off and compiled with them on",
+                rows.len()
+            );
+            true
+        }
+        CanaryVerdict::ProductFailure(m) => {
+            println!("  error: INV-WS-66 seal canary {which}: PRODUCT FAILURE: {m}");
+            false
+        }
+        CanaryVerdict::HarnessFailure(m) => {
+            println!("  error: INV-WS-66 seal canary {which}: HARNESS FAILURE (no data): {m}");
+            for d in sealed.errors().iter().take(10) {
+                println!("    sealed: {}", d.short());
+            }
+            false
+        }
+    }
+}
+
+/// The `ci` step "compile oracle (seal canary)" (SEAM-01 INV-WS-66): the generated crate for the `Lib` rows and the
+/// in-package run of each `BinPrivate` row, each sealed and unsealed. `target`, when given, replaces
+/// [`target_dir`].
+#[allow(clippy::print_stdout)] // CLI report
+pub fn run_canary(root: &Path, jobs: &Option<String>, target: Option<&Path>) -> Result<bool> {
+    use crate::layers::{Canary, DEV_ONLY_CONSTRUCTORS};
+    let ws = Workspace::load(root)?;
+    let layers = Layers::load(root)?;
+    let target = target.map_or_else(|| target_dir(root), Path::to_path_buf);
+    println!("seal canary: target directory {}", target.display());
+    let keys: BTreeSet<String> = layers.dev_only_grants().into_keys().collect();
+    let mut ok = true;
+    for r in DEV_ONLY_CONSTRUCTORS {
+        if !keys.contains(r.feature) {
+            println!(
+                "  error: INV-WS-66 seal canary: DEV_ONLY_CONSTRUCTORS row {} is no [mint.dev-only] key",
+                r.feature
+            );
+            ok = false;
+        }
+    }
+    for k in &keys {
+        if !DEV_ONLY_CONSTRUCTORS.iter().any(|r| r.feature == k) {
+            println!(
+                "  error: INV-WS-66 seal canary: [mint.dev-only] {k} has no DEV_ONLY_CONSTRUCTORS row"
+            );
+            ok = false;
+        }
+    }
+
+    // the Lib rows: the generated crate, outside the workspace
+    let c = canary_crate(&ws)?;
+    let dir = root.join(CANARY_DIR);
+    std::fs::create_dir_all(dir.join("src"))?;
+    std::fs::write(dir.join("Cargo.toml"), &c.manifest)?;
+    std::fs::write(dir.join("src/lib.rs"), &c.lib)?;
+    let root_lock =
+        std::fs::read_to_string(root.join("Cargo.lock")).context("reading Cargo.lock")?;
+    let lib_file = dir.join("src/lib.rs");
+    let lib_rows: Vec<CanaryRow> = c
+        .rows
+        .iter()
+        .map(|(r, line)| CanaryRow {
+            label: format!("{} {}::{}", r.feature, r.ty, r.ctor),
+            files: vec!["src/lib.rs".to_owned(), lib_file.display().to_string()],
+            line: *line,
+            codes: LIB_CODES,
+        })
+        .collect();
+    let manifest = dir.join("Cargo.toml");
+    let mut lock_problems = Vec::new();
+    let mut run_lib = |features: bool| -> Result<(bool, Messages)> {
+        // a fresh copy of the root lock before each run, so both runs resolve from the same locked versions
+        std::fs::write(dir.join("Cargo.lock"), &root_lock)?;
+        let mut args: Vec<String> = ["check", "--offline", MESSAGE_FORMAT, "--manifest-path"]
+            .iter()
+            .map(|s| (*s).to_owned())
+            .collect();
+        args.push(manifest.display().to_string());
+        args.push("--target-dir".to_owned());
+        args.push(target.display().to_string());
+        if features {
+            args.extend(["--features".to_owned(), "unsealed".to_owned()]);
+        }
+        println!("seal canary (lib rows): cargo {}", args.join(" "));
+        let out = run_json(&mut cargo(root, &args, jobs), features)?;
+        match std::fs::read_to_string(dir.join("Cargo.lock")) {
+            Ok(l) => {
+                if let Err(p) = lock_is_subset(&root_lock, &l) {
+                    lock_problems.extend(p);
+                }
+            }
+            Err(e) => lock_problems.push(format!("the canary wrote no Cargo.lock: {e}")),
+        }
+        Ok(out)
+    };
+    let sealed = run_lib(false)?;
+    let unsealed = run_lib(true)?;
+    let mut v = canary_verdict(&lib_rows, (sealed.0, &sealed.1), (unsealed.0, &unsealed.1));
+    if !lock_problems.is_empty() {
+        v = CanaryVerdict::HarnessFailure(format!(
+            "the canary's Cargo.lock is not a subset of the root lock: {lock_problems:?}"
+        ));
+    }
+    ok &= report("(lib rows)", &lib_rows, &sealed.1, &v);
+
+    // the BinPrivate rows: the owner's own crate root, compiled with the canary cfg
+    for r in DEV_ONLY_CONSTRUCTORS
+        .iter()
+        .filter(|r| r.canary == Canary::BinPrivate)
+    {
+        let site = bin_private_site(&ws, r)?;
+        let row = CanaryRow {
+            label: format!("{} {}::{}", r.feature, r.ty, r.ctor),
+            files: file_names(root, &site.file),
+            line: site.line,
+            codes: BIN_PRIVATE_CODES,
+        };
+        let feature = r.feature.split_once('/').map_or(r.feature, |(_, f)| f);
+        let run_bin = |features: bool| -> Result<(bool, Messages)> {
+            let mut args: Vec<String> = ["rustc", "--locked", "-p", r.owner(), "--bin", &site.bin]
+                .iter()
+                .map(|s| (*s).to_owned())
+                .collect();
+            args.extend(
+                ["--profile", "check", MESSAGE_FORMAT, "--target-dir"]
+                    .iter()
+                    .map(|s| (*s).to_owned()),
+            );
+            args.push(target.display().to_string());
+            if features {
+                args.extend(["--features".to_owned(), feature.to_owned()]);
+            }
+            args.extend(["--".to_owned(), "--cfg".to_owned(), CANARY_CFG.to_owned()]);
+            println!(
+                "seal canary (in-package {}): cargo {}",
+                r.owner(),
+                args.join(" ")
+            );
+            run_json(&mut cargo(root, &args, jobs), features)
+        };
+        let sealed = run_bin(false)?;
+        let unsealed = run_bin(true)?;
+        let rows = [row];
+        let v = canary_verdict(&rows, (sealed.0, &sealed.1), (unsealed.0, &unsealed.1));
+        ok &= report(&format!("(in-package {})", r.owner()), &rows, &sealed.1, &v);
+    }
+    Ok(ok)
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::layers::{Canary, DEV_ONLY_CONSTRUCTORS};
     use std::collections::BTreeMap;
 
     fn s(v: &[&str]) -> Vec<String> {
@@ -664,5 +1185,338 @@ mod tests {
             read_message(r#"{"reason":"build-finished","success":true}"#, &mut m),
             None
         );
+    }
+
+    fn diag(code: Option<&str>, file: Option<&str>, line: Option<u64>, msg: &str) -> Diag {
+        Diag {
+            level: "error".to_owned(),
+            code: code.map(str::to_owned),
+            file: file.map(str::to_owned),
+            line,
+            message: msg.to_owned(),
+        }
+    }
+
+    fn msgs(d: Vec<Diag>) -> Messages {
+        Messages {
+            artifacts: Vec::new(),
+            diags: d,
+        }
+    }
+
+    fn rows() -> Vec<CanaryRow> {
+        [3u64, 4]
+            .iter()
+            .map(|l| CanaryRow {
+                label: format!("row{l}"),
+                files: s(&["src/lib.rs", "/r/target/xtask/seal-canary/src/lib.rs"]),
+                line: *l,
+                codes: LIB_CODES,
+            })
+            .collect()
+    }
+
+    /// CT-WS-76 (INV-WS-66, XO condition (c)): the seal canary's verdict. DENY: a row that compiles with its feature off
+    /// is a product failure naming it (the owner dropped its gate). PRESERVE: one allowed error per row, rustc's
+    /// closing line ignored, and a clean unsealed run is a pass. Harness failures (NO DATA, never a pass): two errors
+    /// on one row, an error off the rows, a code outside the set, a code-less error, a failing unsealed run, and a
+    /// sealed run that failed with no compiler error.
+    #[test]
+    fn ct_ws_76_seal_canary_verdict() {
+        let rows = rows();
+        let clean = msgs(Vec::new());
+        let closing = diag(None, None, None, "aborting due to 2 previous errors");
+        let good = msgs(vec![
+            diag(Some("E0599"), Some("src/lib.rs"), Some(3), "no fn for_test"),
+            diag(
+                Some("E0433"),
+                Some("/r/target/xtask/seal-canary/src/lib.rs"),
+                Some(4),
+                "could not find bed_pki",
+            ),
+            closing.clone(),
+        ]);
+        // PRESERVE
+        assert_eq!(
+            canary_verdict(&rows, (false, &good), (true, &clean)),
+            CanaryVerdict::Pass
+        );
+        // DENY: row 4 compiled with the feature off
+        let open = msgs(vec![
+            diag(Some("E0599"), Some("src/lib.rs"), Some(3), "no fn for_test"),
+            closing.clone(),
+        ]);
+        match canary_verdict(&rows, (false, &open), (true, &clean)) {
+            CanaryVerdict::ProductFailure(m) => {
+                assert!(m.contains("row4") && !m.contains("row3"), "{m}")
+            }
+            v => panic!("a row with no sealed error is a product failure: {v:?}"),
+        }
+        // every row open, the sealed run green: still a product failure, not a pass
+        assert!(matches!(
+            canary_verdict(&rows, (true, &clean), (true, &clean)),
+            CanaryVerdict::ProductFailure(_)
+        ));
+        let harness = |sealed: (bool, &Messages), unsealed: (bool, &Messages), what: &str| {
+            match canary_verdict(&rows, sealed, unsealed) {
+                CanaryVerdict::HarnessFailure(m) => assert!(m.contains(what), "{what}: {m}"),
+                v => panic!("{what}: a harness failure, never {v:?}"),
+            }
+        };
+        // two errors on one row
+        let mut two = good.clone();
+        two.diags
+            .push(diag(Some("E0599"), Some("src/lib.rs"), Some(3), "again"));
+        harness((false, &two), (true, &clean), "exactly once");
+        // an error off the rows (another line; another file, such as an owner that no longer compiles)
+        let mut off = good.clone();
+        off.diags.push(diag(
+            Some("E0599"),
+            Some("src/lib.rs"),
+            Some(9),
+            "elsewhere",
+        ));
+        harness((false, &off), (true, &clean), "off the canary rows");
+        let mut owner = good.clone();
+        owner.diags.push(diag(
+            Some("E0412"),
+            Some("/r/crates/nv-stx-metadata/src/authority.rs"),
+            Some(300),
+            "cannot find type",
+        ));
+        harness((false, &owner), (true, &clean), "off the canary rows");
+        // a code outside the set (a type error on the row is no seal)
+        let foreign = msgs(vec![
+            diag(
+                Some("E0308"),
+                Some("src/lib.rs"),
+                Some(3),
+                "mismatched types",
+            ),
+            diag(Some("E0599"), Some("src/lib.rs"), Some(4), "no fn"),
+        ]);
+        harness((false, &foreign), (true, &clean), "code outside");
+        // a code-less error other than rustc's closing line
+        let mut codeless = good.clone();
+        codeless
+            .diags
+            .push(diag(None, Some("src/lib.rs"), Some(3), "something"));
+        harness((false, &codeless), (true, &clean), "no code");
+        // the unsealed run fails: a canary path is not real (a typo), whatever the sealed run says
+        let typo = msgs(vec![diag(
+            Some("E0425"),
+            Some("src/lib.rs"),
+            Some(4),
+            "cannot find function",
+        )]);
+        harness((false, &good), (false, &typo), "unsealed run");
+        harness((false, &good), (false, &clean), "unsealed run");
+        // the sealed run failed with no compiler error at all (resolution, the network, the harness)
+        harness((false, &clean), (true, &clean), "no compiler error");
+        harness(
+            (false, &msgs(vec![closing])),
+            (true, &clean),
+            "no compiler error",
+        );
+        // a warning is not an error
+        let mut warned = good.clone();
+        warned.diags.push(Diag {
+            level: "warning".to_owned(),
+            ..diag(Some("E0000"), Some("src/lib.rs"), Some(7), "unused")
+        });
+        assert_eq!(
+            canary_verdict(&rows, (false, &warned), (true, &clean)),
+            CanaryVerdict::Pass
+        );
+    }
+
+    /// CT-WS-76 (INV-WS-66): the canary rows on the real tree. Every `Lib` path is the owner crate's and ends in
+    /// `::<ty>::<ctor>`; `BinPrivate` only where the owner has no `lib` target, with exactly one canary line in its
+    /// crate root and the cfg in the root manifest's check-cfg list; every `[mint.dev-only]` key has a row; the
+    /// generated crate holds one line per `Lib` row at the recorded lines, and `unsealed` exactly their keys.
+    #[test]
+    fn ct_ws_76_seal_canary_rows() {
+        let root = crate::root();
+        let ws = Workspace::load(&root).expect("workspace metadata loads (harness)");
+        let layers = Layers::load(&root).expect("layers.toml loads (harness)");
+        let keys: BTreeSet<String> = layers.dev_only_grants().into_keys().collect();
+        let ruled: BTreeSet<String> = DEV_ONLY_CONSTRUCTORS
+            .iter()
+            .map(|r| r.feature.to_owned())
+            .collect();
+        assert_eq!(
+            keys, ruled,
+            "every [mint.dev-only] key has a row, and no row is stray"
+        );
+        let mut lib_rows = 0;
+        let mut bin_rows = 0;
+        for r in DEV_ONLY_CONSTRUCTORS {
+            let p = ws.pkgs.get(r.owner()).expect("the owner is a package");
+            let has_lib = p.targets.iter().any(|t| t.kind.iter().any(|k| k == "lib"));
+            match r.canary {
+                Canary::Lib(path) => {
+                    lib_rows += 1;
+                    let krate = r.owner().replace('-', "_");
+                    assert!(
+                        path.starts_with(&format!("{krate}::")),
+                        "{}: {path} is not a path into {krate}",
+                        r.feature
+                    );
+                    assert!(
+                        path.ends_with(&format!("::{}::{}", r.ty, r.ctor)),
+                        "{}: {path} does not end in ::{}::{}",
+                        r.feature,
+                        r.ty,
+                        r.ctor
+                    );
+                    assert!(has_lib, "{}: a Lib row needs a library owner", r.feature);
+                }
+                Canary::BinPrivate => {
+                    bin_rows += 1;
+                    assert!(
+                        !has_lib,
+                        "{}: BinPrivate is for an owner with no lib target",
+                        r.feature
+                    );
+                    let site =
+                        bin_private_site(&ws, r).expect("exactly one in-package canary line");
+                    let src = std::fs::read_to_string(&site.file).expect("crate root readable");
+                    let line = src
+                        .lines()
+                        .nth(site.line as usize - 1)
+                        .expect("the recorded line exists");
+                    assert!(line.contains(&format!("{}::{}", r.ty, r.ctor)), "{line}");
+                }
+            }
+        }
+        assert_eq!((lib_rows, bin_rows), (5, 1), "the real tree's rows");
+        // the agent: its crate root, one line; a second line or none is refused by the same reader
+        let agent = DEV_ONLY_CONSTRUCTORS
+            .iter()
+            .find(|r| r.canary == Canary::BinPrivate)
+            .expect("the agent row");
+        let src = "#[cfg(nvstx_seal_canary)]\nconst _: fn(&Path) -> PlatformProber =\n    crate::x::PlatformProber::bed_probe_root;\n";
+        assert_eq!(canary_lines(src, agent.ty, agent.ctor), vec![3]);
+        assert_eq!(canary_lines(&src.repeat(2), agent.ty, agent.ctor).len(), 2);
+        assert!(
+            canary_lines(
+                "// #[cfg(nvstx_seal_canary)] PlatformProber::bed_probe_root\n",
+                agent.ty,
+                agent.ctor
+            )
+            .is_empty()
+        );
+        // the lint: the cfg is declared, so the canary line compiles without an unexpected_cfgs error
+        let cargo: toml::Table = toml::from_str(
+            &std::fs::read_to_string(root.join("Cargo.toml")).expect("root manifest (harness)"),
+        )
+        .expect("root manifest parses");
+        let check_cfg: Vec<&str> =
+            cargo["workspace"]["lints"]["rust"]["unexpected_cfgs"]["check-cfg"]
+                .as_array()
+                .expect("a check-cfg list")
+                .iter()
+                .filter_map(|v| v.as_str())
+                .collect();
+        assert!(
+            check_cfg.contains(&"cfg(nvstx_seal_canary)"),
+            "{check_cfg:?}"
+        );
+        // the generated crate
+        let c = canary_crate(&ws).expect("the canary crate builds");
+        assert_eq!(c.rows.len(), lib_rows);
+        let lines: Vec<&str> = c.lib.lines().collect();
+        let fns = lines.iter().filter(|l| l.starts_with("pub fn r")).count();
+        assert_eq!(fns, lib_rows, "one line per Lib row");
+        for (r, line) in &c.rows {
+            let Canary::Lib(path) = r.canary else {
+                panic!("only Lib rows are generated")
+            };
+            let at = lines[*line as usize - 1];
+            assert!(at.contains(&format!("&{path})")), "line {line}: {at}");
+        }
+        let want: BTreeSet<String> = DEV_ONLY_CONSTRUCTORS
+            .iter()
+            .filter(|r| matches!(r.canary, Canary::Lib(_)))
+            .map(|r| r.feature.to_owned())
+            .collect();
+        assert_eq!(c.unsealed, want.into_iter().collect::<Vec<_>>());
+        let m: toml::Table = toml::from_str(&c.manifest).expect("the canary manifest parses");
+        assert!(
+            m.contains_key("workspace"),
+            "its own workspace root, never a member"
+        );
+        assert_eq!(m["package"]["name"].as_str(), Some(CANARY_PACKAGE));
+        let deps = m["dependencies"].as_table().expect("dependencies");
+        assert_eq!(deps.len(), 4, "one path dependency per Lib owner: {deps:?}");
+        for (name, d) in deps {
+            let path = d["path"].as_str().expect("a path dependency");
+            assert_eq!(Path::new(path), ws.pkgs[name].dir, "{name}");
+            assert!(d.get("features").is_none() && d.get("default-features").is_none());
+        }
+        let unsealed: Vec<&str> = m["features"]["unsealed"]
+            .as_array()
+            .expect("unsealed")
+            .iter()
+            .filter_map(|v| v.as_str())
+            .collect();
+        assert_eq!(
+            unsealed,
+            c.unsealed.iter().map(String::as_str).collect::<Vec<_>>()
+        );
+    }
+
+    const ROOT_LOCK: &str = r#"version = 4
+
+[[package]]
+name = "a"
+version = "1.0.0"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "aaaa"
+
+[[package]]
+name = "b"
+version = "2.0.0"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "bbbb"
+
+[[package]]
+name = "nv-stx-metadata"
+version = "0.1.0"
+dependencies = ["a"]
+
+[[package]]
+name = "nv-stx-lb"
+version = "0.1.0"
+dependencies = ["b", "nv-stx-metadata"]
+"#;
+
+    /// CT-WS-76 (INV-WS-66): the canary resolves offline from a copy of the root lock, and its lock must stay a subset.
+    /// PRESERVE: the root lock minus an unreached member and package, plus the canary's own root. DENY: a changed
+    /// version, a changed checksum, an extra package, the canary's root missing.
+    #[test]
+    fn ct_ws_76_seal_canary_lock_is_a_subset() {
+        let canary_root = "\n[[package]]\nname = \"nvstx-seal-canary\"\nversion = \"0.0.0\"\ndependencies = [\"nv-stx-metadata\"]\n";
+        let pruned = format!(
+            "version = 4\n\n[[package]]\nname = \"a\"\nversion = \"1.0.0\"\nsource = \"registry+https://github.com/rust-lang/crates.io-index\"\nchecksum = \"aaaa\"\n\n[[package]]\nname = \"nv-stx-metadata\"\nversion = \"0.1.0\"\ndependencies = [\"a\"]\n{canary_root}"
+        );
+        assert_eq!(lock_is_subset(ROOT_LOCK, &pruned), Ok(()));
+        let deny = |lock: String, what: &str| {
+            let e = lock_is_subset(ROOT_LOCK, &lock).expect_err(what);
+            assert!(e.iter().any(|p| p.contains(what)), "{what}: {e:?}");
+        };
+        deny(
+            pruned.replace("1.0.0", "1.0.1"),
+            "is not in the root Cargo.lock",
+        );
+        deny(pruned.replace("aaaa", "abcd"), "checksum");
+        deny(
+            format!(
+                "{pruned}\n[[package]]\nname = \"c\"\nversion = \"3.0.0\"\nsource = \"registry+https://github.com/rust-lang/crates.io-index\"\nchecksum = \"cccc\"\n"
+            ),
+            "c 3.0.0",
+        );
+        deny(pruned.replace(canary_root, ""), "appears 0 times");
+        deny("not toml [[".to_owned(), "does not parse");
     }
 }

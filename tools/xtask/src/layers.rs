@@ -2704,7 +2704,7 @@ fn sealed_type_names() -> Vec<&'static str> {
     let mut v: Vec<&'static str> = KERNEL_ONLY_CONSTRUCTORS
         .iter()
         .map(|(t, _)| *t)
-        .chain(DEV_ONLY_CONSTRUCTORS.iter().map(|(_, t, _)| *t))
+        .chain(DEV_ONLY_CONSTRUCTORS.iter().map(|r| r.ty))
         .collect();
     v.sort_unstable();
     v.dedup();
@@ -3133,8 +3133,8 @@ pub fn token_paste_violations(pkg: &str, src: &str, layers: &Layers) -> Vec<Stri
 fn macro_body_sealed_names(code: &str, pkg: &str) -> Vec<(usize, String)> {
     let own: Vec<&str> = DEV_ONLY_CONSTRUCTORS
         .iter()
-        .filter(|(sealed, _, _)| sealed.split_once('/').map_or(*sealed, |(o, _)| o) == pkg)
-        .map(|(_, t, _)| *t)
+        .filter(|r| r.owner() == pkg)
+        .map(|r| r.ty)
         .collect();
     let names: Vec<&str> = sealed_type_names()
         .into_iter()
@@ -4182,34 +4182,88 @@ fn check_kernel_kinds_table(layers: &Layers) -> Findings {
 /// 3 November 2026). Every sealed feature needs a row here (`ct_ws_23_every_dev_only_seal_has_a_call_site_rule`), and
 /// since 0.49 a row names its constructor, so a seal whose constructor is not `for_test` (`BedCa::new`) is scanned
 /// under its own name rather than vacuously for a `for_test` that does not exist.
-pub const DEV_ONLY_CONSTRUCTORS: &[(&str, &str, &str)] = &[
-    ("nv-stx-metadata/test-doubles", "MetadataScope", "for_test"),
-    (
-        "nv-stx-kernel/test-doubles",
-        "AuthenticatedNamespaceAuthority",
-        "for_test",
-    ),
+///
+/// Since 0.75 (INV-WS-66, CT-WS-76) each row also names its seal canary entry ([`Canary`]): the `ci` step "compile
+/// oracle (seal canary)" proves from it that the owner still gates the constructor behind the feature.
+pub const DEV_ONLY_CONSTRUCTORS: &[DevOnlyConstructor] = &[
+    DevOnlyConstructor {
+        feature: "nv-stx-metadata/test-doubles",
+        ty: "MetadataScope",
+        ctor: "for_test",
+        canary: Canary::Lib("nv_stx_metadata::authority::MetadataScope::for_test"),
+    },
+    DevOnlyConstructor {
+        feature: "nv-stx-kernel/test-doubles",
+        ty: "AuthenticatedNamespaceAuthority",
+        ctor: "for_test",
+        canary: Canary::Lib("nv_stx_kernel::authority::AuthenticatedNamespaceAuthority::for_test"),
+    },
     // since SEAM-01 0.49: D9-0's session peer, behind the same kernel feature (D36 D9-1 plan §2.3)
-    (
-        "nv-stx-kernel/test-doubles",
-        "AuthenticatedPeer",
-        "for_test",
-    ),
-    (
-        "nv-stx-cp-019-tikv-metadata/test-doubles",
-        "LbAdapterFixture",
-        "for_test",
-    ),
+    DevOnlyConstructor {
+        feature: "nv-stx-kernel/test-doubles",
+        ty: "AuthenticatedPeer",
+        ctor: "for_test",
+        canary: Canary::Lib("nv_stx_kernel::authority::AuthenticatedPeer::for_test"),
+    },
+    DevOnlyConstructor {
+        feature: "nv-stx-cp-019-tikv-metadata/test-doubles",
+        ty: "LbAdapterFixture",
+        ctor: "for_test",
+        canary: Canary::Lib(
+            "nv_stx_cp_019_tikv_metadata::test_doubles::LbAdapterFixture::for_test",
+        ),
+    },
     // since SEAM-01 0.49: the bed tests' scratch CA (SEAM-13 §3.15a), whose only constructor is `new`
-    ("nv-stx-identity/bed-test-pki", "BedCa", "new"),
+    DevOnlyConstructor {
+        feature: "nv-stx-identity/bed-test-pki",
+        ty: "BedCa",
+        ctor: "new",
+        canary: Canary::Lib("nv_stx_identity::cert::bed_pki::BedCa::new"),
+    },
     // since SEAM-01 0.58: the agent's prober under an injected root (SEAM-19 §3.27). No grantee, so only the owner
-    // (nv-stx-agent) may name it; the row bites on an `include!`/`#[path]` of probe.rs from another package
-    (
-        "nv-stx-agent/bed-probe-root",
-        "PlatformProber",
-        "bed_probe_root",
-    ),
+    // (nv-stx-agent) may name it; the row bites on an `include!`/`#[path]` of probe.rs from another package. The agent
+    // has no library target, so its canary row is the in-package `cfg(nvstx_seal_canary)` line in `src/main.rs`
+    DevOnlyConstructor {
+        feature: "nv-stx-agent/bed-probe-root",
+        ty: "PlatformProber",
+        ctor: "bed_probe_root",
+        canary: Canary::BinPrivate,
+    },
 ];
+
+/// One row of [`DEV_ONLY_CONSTRUCTORS`] (a struct since SEAM-01 0.75; before, the triple (feature, type, constructor)).
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct DevOnlyConstructor {
+    /// The `layers.toml` `[mint.dev-only]` key, `owner/feature`.
+    pub feature: &'static str,
+    /// The sealed type.
+    pub ty: &'static str,
+    /// Its constructor (an associated function).
+    pub ctor: &'static str,
+    /// Where the seal canary names it (SEAM-01 0.75, INV-WS-66).
+    pub canary: Canary,
+}
+
+impl DevOnlyConstructor {
+    /// The owner package: the key's part before `/`.
+    pub fn owner(&self) -> &'static str {
+        self.feature
+            .split_once('/')
+            .map_or(self.feature, |(o, _)| o)
+    }
+}
+
+/// Where the seal canary (SEAM-01 0.75 §3.5, INV-WS-66) names a `[mint.dev-only]` constructor.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum Canary {
+    /// The constructor's full path from outside its package (`<crate>::…::<Type>::<ctor>`), compiled from the
+    /// generated canary crate under `target/xtask/seal-canary/`.
+    Lib(&'static str),
+    /// An owner with no library target, whose constructor nothing outside the package can name: its crate root holds
+    /// one `#[cfg(nvstx_seal_canary)]` line naming `<Type>::<ctor>`, compiled by `cargo rustc -- --cfg
+    /// nvstx_seal_canary`. Allowed only where the owner has no `lib` target (`ct_ws_76_seal_canary_rows`).
+    BinPrivate,
+}
 
 /// Whether `rel` (a path relative to its package directory) is a dev-only target: integration tests, benches and
 /// examples are compiled only with `[dev-dependencies]`.
@@ -4434,7 +4488,13 @@ pub fn dev_only_constructor_violations(
     let code = scan_code(src);
     let spans = cfg_test_spans(&code);
     let mut v = Vec::new();
-    for (sealed, ty, ctor) in DEV_ONLY_CONSTRUCTORS {
+    for DevOnlyConstructor {
+        feature: sealed,
+        ty,
+        ctor,
+        ..
+    } in DEV_ONLY_CONSTRUCTORS
+    {
         let owner = sealed.split_once('/').map_or(*sealed, |(o, _)| o);
         if pkg == owner {
             continue;
@@ -4506,7 +4566,7 @@ fn dev_only_name_sites(
     let owner_of = |s: &str| s.split_once('/').map_or(s, |(o, _)| o).to_owned();
     let names: BTreeSet<&str> = DEV_ONLY_CONSTRUCTORS
         .iter()
-        .map(|(_, _, c)| *c)
+        .map(|r| r.ctor)
         .filter(|c| *c != "new")
         .collect();
     let mut out = Vec::new();
@@ -4587,8 +4647,8 @@ fn dev_only_name_sites(
         // owns `LbAdapterFixture`, never `MetadataScope`)
         let own: Vec<&str> = DEV_ONLY_CONSTRUCTORS
             .iter()
-            .filter(|(s, _, c)| *c == ctor && owner_of(s) == pkg)
-            .map(|(_, t, _)| *t)
+            .filter(|r| r.ctor == ctor && owner_of(r.feature) == pkg)
+            .map(|r| r.ty)
             .collect();
         let Ok(re) = Regex::new(&format!(r"(?:::|\.)\s*{ctor}\b")) else {
             out.push(format!("{pkg} has a `{ctor}` route the scan cannot read"));
@@ -6612,7 +6672,7 @@ mod tests {
         let sealed: BTreeSet<String> = layers().dev_only_grants().into_keys().collect();
         let ruled: BTreeSet<String> = DEV_ONLY_CONSTRUCTORS
             .iter()
-            .map(|(s, _, _)| (*s).to_owned())
+            .map(|r| r.feature.to_owned())
             .collect();
         assert_eq!(sealed, ruled);
         assert!(sealed.contains("nv-stx-kernel/test-doubles"));
@@ -6658,7 +6718,13 @@ mod tests {
                 .filter_map(|(_, src)| inherent(src, ty))
                 .any(|block| block.contains(&format!("fn {ctor}(")))
         };
-        for (sealed, ty, ctor) in DEV_ONLY_CONSTRUCTORS {
+        for DevOnlyConstructor {
+            feature: sealed,
+            ty,
+            ctor,
+            ..
+        } in DEV_ONLY_CONSTRUCTORS
+        {
             assert!(has_ctor(ty, ctor), "{sealed}: {ty} has no fn {ctor}");
         }
         // DENY (falsification of the oracle): the vacuous row this table once risked is caught
@@ -8757,7 +8823,7 @@ mod tests {
         // every sealed constructor of both tables is a guarded name, and every sealed type a guarded qualifier, so a new
         // `DEV_ONLY_CONSTRUCTORS` row cannot escape the paste rule by its constructor's name
         let types = sealed_type_names();
-        for (_, ty, ctor) in DEV_ONLY_CONSTRUCTORS {
+        for DevOnlyConstructor { ty, ctor, .. } in DEV_ONLY_CONSTRUCTORS {
             assert!(SEALED_FNS.contains(ctor), "{ty}::{ctor} not in SEALED_FNS");
             assert!(types.contains(ty), "{ty} not a sealed type name");
         }

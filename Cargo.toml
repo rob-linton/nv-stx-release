@@ -248,7 +248,9 @@ unsafe_op_in_unsafe_fn = "deny"
 rust_2018_idioms       = { level = "deny", priority = -1 }
 unreachable_pub        = "warn"
 unused_must_use        = "deny"
-unexpected_cfgs        = { level = "deny", check-cfg = ["cfg(fuzzing)"] }   # set by cargo-fuzz for fuzz/ targets
+unexpected_cfgs        = { level = "deny", check-cfg = ["cfg(fuzzing)", "cfg(nvstx_seal_canary)"] }
+# cfg(fuzzing): set by cargo-fuzz for fuzz/ targets. cfg(nvstx_seal_canary) (SEAM-01 0.75, INV-WS-66): set only by the
+# ci seal canary's `cargo rustc` on a bin-only owner's in-package canary row, never by a product build
 
 [workspace.lints.clippy]
 undocumented_unsafe_blocks    = "deny"   # every unsafe block has // SAFETY: (MVP §4 L292)
