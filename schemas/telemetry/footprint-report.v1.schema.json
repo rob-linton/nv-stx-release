@@ -1,0 +1,150 @@
+{
+  "$schema": "https://json-schema.org/draft/2020-12/schema",
+  "$id": "https://nv-stx.invalid/schemas/telemetry/footprint-report.v1.schema.json",
+  "x-nv-stx-seam": "SEAM-19",
+  "x-nv-stx-seam-version": "0.28",
+  "title": "nv-stx core footprint report v1 (SEAM-19 §3.23 FootprintReport; shared with SEAM-18 §3.30)",
+  "description": "The agent's own measurement of nvstx-core.slice over one interval, as serialized by services/nv-stx-agent/src/footprint (serde, Serialize only). Members appear in the SEAM-19 §3.23 sketch order (core_version, core_artifact, platform, state, interval, then the fourteen measured fields); JSON Schema cannot express order, so readers must not depend on it. Every measured field is SEAM-17 §3.11.1's Measured<u64> form: a measurement or an explicit unavailable with a reason, never a 0 standing in for a missing source (SEAM-19 §3.23, SEAM-17 INV-MGT-44). u64 values are canonical decimal strings (SEAM-17's u64 rule), including the interval's monotonic milliseconds, which count from a process-local origin and compare only within one agent process. wall_quality is a report label only, never a SEAM-26 clock-quality observation. v1 has no limits or active_peaks member; they arrive with role units and a preset in force as footprint-report.v2, and v1 refuses unknown members.",
+  "type": "object",
+  "required": [
+    "core_version", "core_artifact", "platform", "state", "interval",
+    "installed_delta_bytes", "rss_bytes", "pss_bytes", "cgroup_memory_bytes", "cgroup_memory_peak_bytes",
+    "cpu_usec", "wakeups", "write_bytes", "network_bytes", "ip_egress_packets", "ip_ingress_packets",
+    "state_bytes", "log_bytes", "package_cache_bytes"
+  ],
+  "additionalProperties": false,
+  "properties": {
+    "core_version": { "type": "string", "minLength": 1 },
+    "core_artifact": { "$ref": "#/$defs/core_artifact" },
+    "platform": { "$ref": "#/$defs/platform" },
+    "state": { "$ref": "#/$defs/state" },
+    "interval": { "$ref": "#/$defs/interval" },
+    "installed_delta_bytes": { "$ref": "#/$defs/measured_u64" },
+    "rss_bytes": { "$ref": "#/$defs/measured_u64" },
+    "pss_bytes": { "$ref": "#/$defs/measured_u64" },
+    "cgroup_memory_bytes": { "$ref": "#/$defs/measured_u64" },
+    "cgroup_memory_peak_bytes": { "$ref": "#/$defs/measured_u64" },
+    "cpu_usec": { "$ref": "#/$defs/measured_u64" },
+    "wakeups": { "$ref": "#/$defs/measured_u64" },
+    "write_bytes": { "$ref": "#/$defs/measured_u64" },
+    "network_bytes": { "$ref": "#/$defs/measured_u64" },
+    "ip_egress_packets": { "$ref": "#/$defs/measured_u64" },
+    "ip_ingress_packets": { "$ref": "#/$defs/measured_u64" },
+    "state_bytes": { "$ref": "#/$defs/measured_u64" },
+    "log_bytes": { "$ref": "#/$defs/measured_u64" },
+    "package_cache_bytes": { "$ref": "#/$defs/measured_u64" }
+  },
+  "$defs": {
+    "u64_string": {
+      "description": "A u64 as a canonical decimal string: digits only, no sign, no leading zero except \"0\" itself (SEAM-17's u64 rule). The pattern admits 20-digit values above 18446744073709551615, which a pattern cannot bound; the Rust decoder refuses them.",
+      "type": "string",
+      "pattern": "^(0|[1-9][0-9]{0,19})$"
+    },
+    "rfc3339_millis": {
+      "description": "SEAM-17 §3.4 Rfc3339Millis: an RFC 3339 UTC timestamp with exactly millisecond precision.",
+      "type": "string",
+      "pattern": "^[0-9]{4}-[0-9]{2}-[0-9]{2}T[0-9]{2}:[0-9]{2}:[0-9]{2}\\.[0-9]{3}Z$"
+    },
+    "artifact_digest": {
+      "description": "SEAM-02 §3.7b ArtifactDigest text form.",
+      "type": "string",
+      "pattern": "^sha256:[0-9a-f]{64}$"
+    },
+    "measured_u64": {
+      "description": "SEAM-17 §3.11.1 Measured<u64>. An unavailable reading carries no value member.",
+      "oneOf": [
+        {
+          "type": "object",
+          "required": ["status", "value", "interval_s", "method", "as_of"],
+          "additionalProperties": false,
+          "properties": {
+            "status": { "const": "measured" },
+            "value": { "type": "string", "pattern": "^(0|[1-9][0-9]{0,19})$", "description": "SEAM-17 0.17: a u64 as a canonical decimal string; values above 18446744073709551615 match the pattern but the decoder refuses them." },
+            "interval_s": { "type": "integer", "minimum": 1, "maximum": 4294967295 },
+            "method": { "type": "string", "minLength": 1 },
+            "as_of": { "type": "string", "pattern": "^[0-9]{4}-[0-9]{2}-[0-9]{2}T[0-9]{2}:[0-9]{2}:[0-9]{2}\\.[0-9]{3}Z$" }
+          }
+        },
+        {
+          "type": "object",
+          "required": ["status", "reason"],
+          "additionalProperties": false,
+          "properties": {
+            "status": { "const": "unavailable" },
+            "reason": { "type": "string", "minLength": 1 }
+          }
+        }
+      ]
+    },
+    "core_artifact": {
+      "description": "The loaded core's artifact digest, or why it is unknown (no core install record exists yet).",
+      "oneOf": [
+        {
+          "type": "object",
+          "required": ["status", "digest"],
+          "additionalProperties": false,
+          "properties": {
+            "status": { "const": "known" },
+            "digest": { "$ref": "#/$defs/artifact_digest" }
+          }
+        },
+        {
+          "type": "object",
+          "required": ["status", "reason"],
+          "additionalProperties": false,
+          "properties": {
+            "status": { "const": "unavailable" },
+            "reason": { "type": "string", "minLength": 1 }
+          }
+        }
+      ]
+    },
+    "state": {
+      "description": "nv_stx_config::readiness::FootprintState (the five MVP §18 states). The agent builds it only from a RunningState, so its own report never carries absent or dormant; the schema lists all five, as SEAM-17 §3.11.1 does.",
+      "enum": ["absent", "dormant", "enabled_empty", "active_management", "enrolled_maintenance"]
+    },
+    "wall_quality": {
+      "description": "synchronized: systemd-timesyncd's flag file existed at both ends of the interval; unknown otherwise (never \"unsynchronized\").",
+      "enum": ["synchronized", "unknown"]
+    },
+    "interval": {
+      "type": "object",
+      "required": ["start_monotonic_ms", "end_monotonic_ms", "start_wall", "end_wall", "wall_quality"],
+      "additionalProperties": false,
+      "properties": {
+        "start_monotonic_ms": { "$ref": "#/$defs/u64_string" },
+        "end_monotonic_ms": { "$ref": "#/$defs/u64_string" },
+        "start_wall": { "$ref": "#/$defs/rfc3339_millis" },
+        "end_wall": { "$ref": "#/$defs/rfc3339_millis" },
+        "wall_quality": { "$ref": "#/$defs/wall_quality" }
+      }
+    },
+    "platform": {
+      "description": "nv_stx_package::PlatformFacts with its own field names (the facts the lifecycle preflight probed). card and bsp are empty on a generic-host node; host_class is null on a BlueField.",
+      "type": "object",
+      "required": [
+        "deployment_profile", "host_class", "triple", "cpu_features", "glibc", "kernel", "os", "bsp", "doca", "card",
+        "installed_abis", "installed_dependencies"
+      ],
+      "additionalProperties": false,
+      "properties": {
+        "deployment_profile": { "enum": ["bluefield", "generic-host"] },
+        "host_class": { "enum": ["generic-x86_64-nvme", "generic-aarch64-nvme", null] },
+        "triple": { "type": "string", "minLength": 1 },
+        "cpu_features": { "type": "array", "items": { "type": "string", "minLength": 1 } },
+        "glibc": { "type": "string", "minLength": 1 },
+        "kernel": { "type": "string", "minLength": 1 },
+        "os": { "type": "string", "minLength": 1 },
+        "bsp": { "type": "string" },
+        "doca": { "type": ["string", "null"], "minLength": 1 },
+        "card": { "type": "string" },
+        "installed_abis": {
+          "description": "Installed ABI versions by manifest abi key; a map, so its members are the keys.",
+          "type": "object",
+          "additionalProperties": { "type": "array", "items": { "type": "string", "minLength": 1 } }
+        },
+        "installed_dependencies": { "type": "array", "items": { "$ref": "#/$defs/artifact_digest" } }
+      }
+    }
+  }
+}

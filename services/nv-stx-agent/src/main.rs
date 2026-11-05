@@ -37,6 +37,11 @@ mod identity_floors;
 #[allow(dead_code)]
 mod upgrade;
 
+// WP-D0-04 task 9 (T4): the core footprint report over `nvstx-core.slice` (SEAM-19 0.36 §3.23), a library with its
+// tests; it is served on demand once the first management or supervisor surface exists.
+#[cfg_attr(not(test), allow(dead_code))]
+mod footprint;
+
 // WP-D0-04 T2d and tasks 1-2: startup step 2 (node.toml, exit 78), the BOM preflight over one probe snapshot (exit
 // 69) and the service main. The items steps 3-10 will read (later slices) carry their own `dead_code` allows.
 mod lifecycle;

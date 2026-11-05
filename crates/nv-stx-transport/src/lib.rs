@@ -11,14 +11,12 @@ pub mod buffer;
 pub mod class;
 pub mod error;
 pub mod local_ipc;
-/// SEAM-09 §3.4 (0.7): the broker's sealed constructor. Only `nv-stx-kernel` may enable `mint` (SEAM-01 INV-WS-40).
-#[cfg(any(test, feature = "mint"))]
+/// SEAM-09 §3.4 (0.7): the broker's sealed constructor. Sealed by `&nv_stx_buffer_seal::BufferSeal` (SEAM-09 0.14,
+/// INV-TR-45), which only this crate and the kernel's buffer broker can obtain (SEAM-01 CT-WS-66).
 pub mod mint;
 pub mod profile;
 pub mod segment;
 pub mod state;
-/// SEAM-09 §3.4 (0.12): the sealed record verifier. Behind `mint`, and its call sites are sealed to the kernel's
-/// `resources::buffers` by SEAM-01's call-site scan (CT-WS-66).
-#[cfg(any(test, feature = "mint"))]
+/// SEAM-09 §3.4 (0.12): the sealed record verifier, sealed the same way as [`mint`].
 pub mod verify;
 pub mod window;

@@ -6,7 +6,7 @@ use anyhow::{Context, Result, bail};
 use regex::Regex;
 use serde::Deserialize;
 use std::collections::{BTreeMap, BTreeSet};
-use std::path::Path;
+use std::path::{Path, PathBuf};
 
 /// One `[[forbidden]]` rule.
 #[derive(Debug, Clone, Deserialize)]
@@ -499,6 +499,24 @@ pub fn check(ws: &Workspace, layers: &Layers) -> Findings {
         // since a feature-unified build compiles them all)
         let mut files = Vec::new();
         for sub in ["src", "examples", "tests", "benches"] {
+            // SEAM-01 INV-WS-40: the walk does not follow a symlink, so a symlinked file or directory would compile
+            // unread by every scan here (a second copy of a scanned file): refuse it.
+            let (links, unreadable) = package_symlinks(&p.dir.join(sub));
+            for s in links {
+                f.err(format!(
+                    "INV-WS-40: {}: a symlink under a package's src/, examples/, tests/ or benches/ is not read by \
+                     the source scans; replace it with the file it points to (CT-WS-66)",
+                    s.display()
+                ));
+            }
+            // fail closed: a directory the walk cannot list could hold a file no scan reads (#664 owner review L3)
+            for d in unreadable {
+                f.err(format!(
+                    "INV-WS-40: {}: could not be read under a package's src/, examples/, tests/ or benches/, so the \
+                     source scans cannot check it; make it readable (CT-WS-66)",
+                    d.display()
+                ));
+            }
             for (path, text) in rust_sources(&p.dir.join(sub)) {
                 for e in kernel_only_constructor_violations(&p.name, &text) {
                     f.err(format!("INV-WS-40: {path}: {e}"));
@@ -507,10 +525,6 @@ pub fn check(ws: &Workspace, layers: &Layers) -> Findings {
                     .strip_prefix(&p.dir)
                     .map(|r| r.to_string_lossy().into_owned())
                     .unwrap_or_else(|_| path.clone());
-                // SEAM-01 INV-WS-40: the buffer broker's sealed entry points, every target (CT-WS-66; SEAM-09 INV-TR-45)
-                for e in buffer_seal_violations(&p.name, &rel, &text) {
-                    f.err(format!("INV-WS-40: {path}: {e}"));
-                }
                 files.push((rel, text));
             }
         }
@@ -550,9 +564,6 @@ pub fn check(ws: &Workspace, layers: &Layers) -> Findings {
                     ));
                 }
                 for e in kernel_only_constructor_violations(&p.name, &text) {
-                    f.err(format!("INV-WS-40: {shown}: {e}"));
-                }
-                for e in buffer_seal_violations(&p.name, &rel, &text) {
                     f.err(format!("INV-WS-40: {shown}: {e}"));
                 }
                 extra_dev.insert(rel.clone(), dev);
@@ -633,11 +644,6 @@ pub fn check(ws: &Workspace, layers: &Layers) -> Findings {
                     }
                     // an included file is compiled as the includer's: read it under the includer's kind
                     for e in mint_seal_violations(&p.name, rel, ttext) {
-                        f.err(format!("INV-WS-40: {shown} (included from {rel}): {e}"));
-                    }
-                    // an included file is read under the includer's location: only an include from the kernel's
-                    // buffers module may carry a sealed buffer entry point
-                    for e in buffer_seal_violations(&p.name, rel, ttext) {
                         f.err(format!("INV-WS-40: {shown} (included from {rel}): {e}"));
                     }
                     // SEAM-01 INV-WS-40: an included file is read under its includer's package and kind (0.53, G5)
@@ -2685,14 +2691,13 @@ const SEALED_FNS: &[&str] = &[
     "with_resolved",
     "new",
     "for_test",
-    "seal_record",
-    "set_written",
     "bed_probe_root",
 ];
 
-/// The modules and types whose path segment, followed by a pasted one, can reach a sealed entry point: the kernel's
-/// `ids` (`ids::mint`) and the buffer broker's `mint`, `verify` and `TypedBuf` (CT-WS-66, `BUFFER_SEALED_SITES`).
-const SEALED_QUALIFIERS: &[&str] = &["ids", "mint", "verify", "TypedBuf"];
+/// The modules whose path segment, followed by a pasted one, can reach a sealed entry point: the kernel's `ids`
+/// (`ids::mint`). The buffer broker's `mint`, `verify` and `TypedBuf` left this list in SEAM-01 0.69: their entry
+/// points take a `&BufferSeal` that only the two holder crates can obtain, which rustc enforces (CT-WS-66).
+const SEALED_QUALIFIERS: &[&str] = &["ids"];
 
 /// The sealed types of [`KERNEL_ONLY_CONSTRUCTORS`] and [`DEV_ONLY_CONSTRUCTORS`].
 fn sealed_type_names() -> Vec<&'static str> {
@@ -2722,7 +2727,7 @@ const KEYWORDS_BEFORE_BANG: &[&str] = &[
 ///
 /// and these, because of the names around them:
 /// - a pasted last segment after `Self` in a trait impl for `TypedId`, a registry type or a metavariable, after a
-///   [`SEALED_QUALIFIERS`] name (`ids::$f`, `mint::$f`; #599 review B2), after a turbofish on a metavariable
+///   [`SEALED_QUALIFIERS`] name (`ids::$f`; #599 review B2), after a turbofish on a metavariable
 ///   (`$t::<K>::$f`), or after a qualified path holding a metavariable, `TypedId` or a registry name
 ///   (`<CommitId>::$f`); an unbalanced `>::$f` too;
 /// - a metavariable or repetition right before a [`SEALED_FNS`] name (`$s generate`, `$s new`: `$s` can be `::`), or
@@ -2798,7 +2803,7 @@ fn token_paste_sites(code: &str, kinds: &KindNames) -> Vec<(usize, String)> {
             } else if let Some((id, _)) =
                 ident_before(code, q).filter(|(id, _)| SEALED_QUALIFIERS.contains(id))
             {
-                // `ids::$f` is also refused by `ids_mint_sites`; `mint::$f` by `BUFFER_SEALED_SITES`
+                // `ids::$f` is also refused by `ids_mint_sites`
                 Some(format!(
                     "pastes the function name after `{id}` (`{id}::$f`), which can name a sealed entry point"
                 ))
@@ -3600,8 +3605,7 @@ fn ids_mint_sites(
                 v.push((
                     m.start(),
                     format!(
-                        "{who} names `::mint` after {p}, which can expand to nv-stx-kernel::ids or the buffer \
-                         broker's mint module (SEAM-01 0.53, \
+                        "{who} names `::mint` after {p}, which can expand to nv-stx-kernel::ids (SEAM-01 0.53, \
                          MED-1)"
                     ),
                 ));
@@ -4880,49 +4884,38 @@ pub fn mint_seal_violations(pkg: &str, rel: &str, src: &str) -> Vec<String> {
     v
 }
 
-/// The buffer broker's sealed entry points (SEAM-09 0.12 §3.4; SEAM-01 INV-WS-40, CT-WS-66), as (what, pattern over
-/// [`scan_code`] text). `nv-stx-transport/mint` exposes them, and the kernel's `buffers` feature enables it, so feature
-/// unification compiles them into every crate whose graph links the kernel with `buffers` (lb, storage, object-io): the
-/// cfg gate is not a seal and this scan is. Each is matched by its name, so an imported or re-exported path is caught at
-/// the `use` and at the call alike; the module `mint` is matched on any path segment after it (`mint::mint`,
-/// `mint::{..}`, `mint::*`, and since 0.53 a macro metavariable `mint::$f`), but not on a turbofish (`mint::<K>`, the
-/// kernel's SEAM-02 ID minter `ids::mint`), and a rename (`mint as x`) is refused. Since 0.53 (#599 review B2), a
-/// metavariable before `::mint`, `::seal_record` or `::set_written` is refused too (`$m::mint::<Raw>` with `g!(mint)`):
-/// a metavariable counts against every seal (§3.5).
-pub const BUFFER_SEALED_SITES: &[(&str, &str)] = &[
-    ("verify::seal_record", r"\bseal_record\b"),
-    ("TypedBuf::set_written", r"\bset_written\b"),
-    ("the mint module", r"\bmint\s*::\s*[A-Za-z_{*$]"),
-    ("a rename of mint", r"\bmint\s+as\b"),
-    (
-        "a sealed entry point after a macro metavariable",
-        r"\$\s*[A-Za-z_][A-Za-z0-9_]*\s*::\s*(?:mint|seal_record|set_written)\b",
-    ),
-];
-
-/// SEAM-01 INV-WS-40 (CT-WS-66; SEAM-09 INV-TR-45): only `nv-stx-transport` (the owner) and the kernel's
-/// `resources::buffers` module (`src/resources/buffers/`, the broker and `HostLease::into_verified`) may reach the
-/// broker's sealed entry points: the record verifier `verify::seal_record`, the constructor `mint::mint` and the write
-/// count `TypedBuf::set_written`. Every target counts (tests and examples too: a feature-unified build compiles them),
-/// and the rest of the kernel is refused like any other package. `rel` is the file's path relative to the package
-/// directory.
-pub fn buffer_seal_violations(pkg: &str, rel: &str, src: &str) -> Vec<String> {
-    if pkg == "nv-stx-transport"
-        || (pkg == "nv-stx-kernel" && rel.starts_with("src/resources/buffers/"))
-    {
-        return Vec::new();
+/// Every symlink (file or directory) under `dir`, without following any, and every directory or entry under it that
+/// could not be read (CT-WS-66, SEAM-01 0.69), as (symlinks, unreadable). The source walk skips both, so check-layers
+/// refuses them instead of reading past them: a directory the walk cannot list could hold a file no scan reads (fail
+/// closed, #664 owner review L3). An absent `dir` (a package without `benches/`) is neither.
+fn package_symlinks(dir: &Path) -> (Vec<PathBuf>, Vec<PathBuf>) {
+    let (mut links, mut unreadable) = (Vec::new(), Vec::new());
+    if std::fs::symlink_metadata(dir).is_err_and(|e| e.kind() == std::io::ErrorKind::NotFound) {
+        return (links, unreadable);
     }
-    let code = scan_code(src);
-    let mut v = BTreeSet::new();
-    for (what, pat) in BUFFER_SEALED_SITES {
-        if Regex::new(pat).is_ok_and(|re| re.is_match(&code)) {
-            v.insert(format!(
-                "{pkg} reaches {what}: the buffer broker's sealed entry points are the kernel's resources::buffers \
-                 only (SEAM-09 INV-TR-45)"
-            ));
+    let mut stack = vec![dir.to_path_buf()];
+    while let Some(d) = stack.pop() {
+        let Ok(rd) = std::fs::read_dir(&d) else {
+            unreadable.push(d);
+            continue;
+        };
+        for e in rd {
+            let Ok(e) = e else {
+                unreadable.push(d.clone());
+                continue;
+            };
+            match e.file_type() {
+                Ok(t) if t.is_symlink() => links.push(e.path()),
+                Ok(t) if t.is_dir() => stack.push(e.path()),
+                Ok(_) => {}
+                Err(_) => unreadable.push(e.path()),
+            }
         }
     }
-    v.into_iter().collect()
+    links.sort();
+    unreadable.sort();
+    unreadable.dedup();
+    (links, unreadable)
 }
 
 /// A `[kms-providers]` package may name only its listed `nv_stx_kms_core` modules (CT-WS-37).
@@ -6404,6 +6397,54 @@ mod tests {
             test_pkg("nv-stx-console", json!({}), &["nv-stx-types/mint-ids"]),
         ]);
         assert!(check_feature_grants(&ok, &l).ok());
+    }
+
+    /// CT-WS-66 (SEAM-01 0.69, nv-stx's changes 1 and 4): the kernel's buffer broker crate is bound by every kernel rule.
+    /// DENY: nv-stx-kernel-buffers -> nv-stx-object-io (and -> a provider) under INV-WS-08; it enabling
+    /// `nv-stx-types/mint-context` or `mint-ids` (it has no `[mint]` grant); the reverse same-layer edge to the kernel.
+    /// PRESERVE: the kernel -> nv-stx-kernel-buffers (feature `buffers`), and the broker crate's own edges to
+    /// nv-stx-transport, nv-stx-types and nv-stx-buffer-seal.
+    #[test]
+    fn ct_ws_66_the_broker_crate_is_bound_by_the_kernel_rules() {
+        let l = layers();
+        assert_eq!(l.layer_of("nv-stx-kernel-buffers"), Some("L3"));
+        assert_eq!(l.layer_of("nv-stx-buffer-seal"), Some("L0"));
+        // PRESERVE
+        let good = ws(vec![
+            test_pkg("nv-stx-kernel", json!({}), &["nv-stx-kernel-buffers"]),
+            test_pkg(
+                "nv-stx-kernel-buffers",
+                json!({}),
+                &["nv-stx-transport", "nv-stx-types", "nv-stx-buffer-seal"],
+            ),
+            test_pkg("nv-stx-transport", json!({}), &["nv-stx-buffer-seal"]),
+        ]);
+        assert!(only_edges(&good, &l).ok(), "{:?}", only_edges(&good, &l));
+        // DENY: INV-WS-08, the kernel's forbidden edges
+        for to in [
+            "nv-stx-object-io",
+            "nv-stx-cp-014-xfs-store",
+            "nv-stx-extension",
+        ] {
+            let bad = ws(vec![test_pkg("nv-stx-kernel-buffers", json!({}), &[to])]);
+            assert!(
+                check_forbidden(&bad, &l).has("INV-WS-08"),
+                "nv-stx-kernel-buffers -> {to}: {:?}",
+                check_forbidden(&bad, &l)
+            );
+        }
+        // DENY: no mint grant
+        for feat in ["nv-stx-types/mint-context", "nv-stx-types/mint-ids"] {
+            let bad = ws(vec![test_pkg("nv-stx-kernel-buffers", json!({}), &[feat])]);
+            assert!(check_feature_grants(&bad, &l).has("INV-WS-40"), "{feat}");
+        }
+        // DENY: the broker crate never depends on the kernel (one same-layer direction only)
+        let back = ws(vec![test_pkg(
+            "nv-stx-kernel-buffers",
+            json!({}),
+            &["nv-stx-kernel"],
+        )]);
+        assert!(!only_edges(&back, &l).ok());
     }
 
     /// CT-WS-23 (SEAM-01 0.30): `[mint.dev-only]` seals `nv-stx-metadata/test-doubles` to CP-019's
@@ -8876,21 +8917,18 @@ mod tests {
         assert!(e[0].contains("not a DM registry kind marker"), "{e:#?}");
     }
 
-    /// CT-WS-66 and CT-DM-12, #599's review B1 and B2 (SEAM-01 0.53). B1, DENY: `['\'','"']` before a sealed name
-    /// (the reviewer's shapes) no longer hides it from the buffer seal or the kernel-only constructor scan. B2, DENY: a
-    /// metavariable next to the broker's `mint` (`mint::$f::<Raw>` and `$m::mint::<Raw>`, each with `g!(mint)`) is
-    /// refused by CT-WS-66's own scan and by the token-paste rule, each on its own. PRESERVE: the same files without
-    /// the sealed name, and the kernel's `ids::mint::<K>` turbofish, pass the buffer seal.
+    /// CT-DM-12 and CT-WS-65, #599's review B1 and B2 (SEAM-01 0.53), the halves that outlive CT-WS-66's text scan
+    /// (retired in 0.69). B1, DENY: `['\'','"']` before a sealed name (the reviewer's shape) does not hide it from the
+    /// kernel-only constructor scan; PRESERVE: the same file with another type's `mint` passes. B2, DENY: a
+    /// metavariable right before `mint` (`$m::mint::<Raw>` with `g!(mint)`) is refused by the MED-1 rules, because
+    /// `$m` can be the kernel's `ids`. (`nv_stx_transport::mint::$f` is no longer refused by text: since 0.69 the
+    /// transport's entry points take a `&BufferSeal`, which rustc keeps from every crate but the two holders.)
     #[test]
-    fn ct_ws_66_char_literals_and_pasted_mint_paths_are_refused() {
+    fn ct_ws_65_char_literals_and_a_metavariable_before_mint_are_refused() {
         let l = layers();
         let trick = "let a = ['\\'','\"'];";
-        let b1 = format!("{trick} let _ = nv_stx_transport::verify::seal_record; let s = \"\";");
-        assert!(!buffer_seal_violations("nv-stx-object-io", "src/lib.rs", &b1).is_empty());
         let b1c = format!("{trick} let c = RequestContext::mint(x); let s = \"\";");
         assert!(!kernel_only_constructor_violations("nv-stx-lb", &b1c).is_empty());
-        let plain = format!("{trick} let _ = nv_stx_transport::verify::checked; let s = \"\";");
-        assert!(buffer_seal_violations("nv-stx-object-io", "src/lib.rs", &plain).is_empty());
         assert!(
             kernel_only_constructor_violations(
                 "nv-stx-lb",
@@ -8898,29 +8936,9 @@ mod tests {
             )
             .is_empty()
         );
-        for src in [
-            "macro_rules! g { ($f:ident) => { nv_stx_transport::mint::$f::<Raw>(s) } }\nlet b = g!(mint);",
-            "macro_rules! g { ($m:ident) => { $m::mint::<Raw>(s) } }\nlet b = g!(mint);",
-        ] {
-            let seal = buffer_seal_violations("nv-stx-lb", "src/lib.rs", src);
-            assert!(!seal.is_empty(), "CT-WS-66 alone: {src}");
-            let paste = mint_scan("nv-stx-lb", "src/lib.rs", src, false, &l);
-            assert!(!paste.is_empty(), "the MED-1 rules alone: {src}");
-        }
-        let e = token_paste_violations(
-            "nv-stx-lb",
-            "macro_rules! g { ($f:ident) => { nv_stx_transport::mint::$f::<Raw>(s) } }",
-            &l,
-        );
-        assert!(e.iter().any(|x| x.contains("after `mint`")), "{e:#?}");
-        assert!(
-            buffer_seal_violations(
-                "nv-stx-lb",
-                "src/lib.rs",
-                "let r = ids::mint::<Lb, RequestKind>(e);"
-            )
-            .is_empty()
-        );
+        let src = "macro_rules! g { ($m:ident) => { $m::mint::<Raw>(s) } }\nlet b = g!(mint);";
+        let paste = mint_scan("nv-stx-lb", "src/lib.rs", src, false, &l);
+        assert!(!paste.is_empty(), "the MED-1 rules: {src}");
     }
 
     /// CT-WS-65, MED-1 P4 in the INV-WS-40 constructor scans (SEAM-01 0.53): they read the same [`scan_code`] text, so
@@ -8958,11 +8976,11 @@ mod tests {
     }
 
     /// CT-WS-65, MED-1 two-sided over `check()` (SEAM-01 0.53): the four probes of /check-security MED-1, as files of
-    /// nv-stx-agent. DENY: P1 `$m::mint` (the new `::mint` check, the older INV-DM-32 metavariable scan and, since
-    /// #599's review B2, the CT-WS-66 buffer seal: a metavariable counts against every seal), P2 and P3
-    /// (definition and invocation each), and P4 (U+200E/U+200F between path segments, drawing an lb kind and
-    /// `CommitId`). PRESERVE in the same files: the agent's own `NodeId::\u{200E}generate` and
-    /// `ids::mint\u{2028}::<Agent, RequestKind>`, and the real tree's pasting macros. Exactly nine findings.
+    /// nv-stx-agent. DENY: P1 `$m::mint` (the new `::mint` check and the older INV-DM-32 metavariable scan; CT-WS-66's
+    /// text scan, a third finding here until SEAM-01 0.69, is retired), P2 and P3 (definition and invocation each),
+    /// and P4 (U+200E/U+200F between path segments, drawing an lb kind and `CommitId`). PRESERVE in the same files:
+    /// the agent's own `NodeId::\u{200E}generate` and `ids::mint\u{2028}::<Agent, RequestKind>`, and the real tree's
+    /// pasting macros. Exactly eight findings.
     #[test]
     fn ct_ws_65_med1_probes_refused_in_check() {
         let preserve = PASTE_PRESERVE.join("\n");
@@ -9005,10 +9023,6 @@ mod tests {
         let want = [
             ("p1.rs", "names `::mint` after a macro metavariable"),
             ("p1.rs", "calls ::mint on a macro metavariable"),
-            (
-                "p1.rs",
-                "reaches a sealed entry point after a macro metavariable",
-            ),
             ("p2.rs", "after a macro metavariable (`$a::$b`)"),
             ("p2.rs", "passes `generate` into the macro `p2!`"),
             ("p3.rs", "a macro repetition joined by `::`"),
@@ -9561,103 +9575,51 @@ mod tests {
         );
     }
 
-    /// CT-WS-66 (INV-WS-40; SEAM-09 INV-TR-45). DENY: every route to the buffer broker's sealed entry points from
-    /// another package, or from the kernel outside `resources::buffers`, in any target. PRESERVE: the owner, the
-    /// kernel's buffers module, comments and strings, and the kernel's SEAM-02 ID minter `ids::mint::<K>`.
+    /// INV-WS-40 (since SEAM-01 0.69): a symlinked file or directory inside a package is listed, so check-layers
+    /// refuses it (the source walk skips it, so it would compile unread by every scan), and so is a directory the
+    /// walk cannot list; a plain file, a plain directory and an absent directory are not.
     #[test]
-    fn ct_ws_66_buffer_seals_reach_only_the_kernel_buffers_module() {
-        let deny: &[(&str, &str, &str)] = &[
-            (
-                "nv-stx-object-io",
-                "src/pipeline/get.rs",
-                "fn f(b: B, m: &[u8], h: &H, c: &C) { let _ = nv_stx_transport::verify::seal_record(b, m, h, c); }",
-            ),
-            (
-                "nv-stx-object-io",
-                "src/a.rs",
-                "use nv_stx_transport::verify::seal_record;\nfn f() { let _ = seal_record; }",
-            ),
-            (
-                "nv-stx-storage",
-                "src/windows.rs",
-                "fn f(b: &mut B) { let _ = b.set_written(10); }",
-            ),
-            ("nv-stx-lb", "src/x.rs", "use nv_stx_transport::mint::mint;"),
-            (
-                "nv-stx-lb",
-                "src/x.rs",
-                "use nv_stx_transport as t;\nfn f() { let _ = t::mint::mint::<R>; }",
-            ),
-            (
-                "nv-stx-lb",
-                "src/x.rs",
-                "use nv_stx_transport::{mint as m};",
-            ),
-            ("nv-stx-lb", "src/x.rs", "use nv_stx_transport::mint::*;"),
-            (
-                "nv-stx-lb",
-                "src/x.rs",
-                "use nv_stx_transport::mint::{mint as g};",
-            ),
-            ("nv-stx-lb", "src/x.rs", "fn f() { let _ = r#seal_record; }"),
-            // the kernel outside its buffers module is refused like any package
-            (
-                "nv-stx-kernel",
-                "src/authority.rs",
-                "fn f() { let _ = nv_stx_transport::verify::seal_record; }",
-            ),
-            // tests and examples count: a feature-unified build compiles them
-            (
-                "nv-stx-object-io",
-                "tests/get.rs",
-                "#[test] fn t() { let _ = seal_record; }",
-            ),
-        ];
-        for (pkg, rel, src) in deny {
-            assert!(
-                !buffer_seal_violations(pkg, rel, src).is_empty(),
-                "{pkg} {rel}: {src}"
-            );
-        }
-        let preserve: &[(&str, &str, &str)] = &[
-            (
-                "nv-stx-transport",
-                "src/verify.rs",
-                "pub fn seal_record() {} fn g(b: &mut B) { b.set_written(1); crate::mint::mint(); }",
-            ),
-            (
-                "nv-stx-kernel",
-                "src/resources/buffers/mod.rs",
-                "use nv_stx_transport::mint::{MintError, mint};\nuse nv_stx_transport::verify::seal_record;\nfn f(b: &mut B) { b.set_written(1); }",
-            ),
-            (
-                "nv-stx-kernel",
-                "src/resources/buffers/tests.rs",
-                "fn t() { let _ = seal_record; }",
-            ),
-            (
-                "nv-stx-object-io",
-                "src/pipeline/get.rs",
-                "// the kernel lease calls seal_record and set_written; mint::mint is the broker's\nconst S: &str = \"seal_record mint::mint set_written\";",
-            ),
-            (
-                "nv-stx-kernel",
-                "src/ids.rs",
-                "fn t() { let id = mint::<ScopedCapabilityKind>(&mut e); }",
-            ),
-            (
-                "nv-stx-object-io",
-                "src/pipeline/get.rs",
-                "use nv_stx_kernel::resources::buffers::{HostLease, RecordCheck, VerifiedLease};\nfn f(l: HostLease, h: &H, c: &RecordCheck) { let _ = l.into_verified(h, c); }",
-            ),
-        ];
-        for (pkg, rel, src) in preserve {
-            assert_eq!(
-                buffer_seal_violations(pkg, rel, src),
-                Vec::<String>::new(),
-                "{pkg} {rel}"
-            );
-        }
+    fn ct_ws_40_symlinked_and_unreadable_package_paths_are_listed() {
+        // A symlinked file or directory inside a package is listed (check-layers refuses it: the source walk skips
+        // it, so `src/forge.rs -> mint.rs` would compile unread); a plain file and a plain directory are not.
+        let d = std::env::temp_dir().join(format!("nvstx-ct-ws-40-ln-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&d);
+        std::fs::create_dir_all(d.join("src/plain")).unwrap();
+        std::fs::write(d.join("src/mint.rs"), "pub fn mint() {}").unwrap();
+        std::fs::write(d.join("src/plain/x.rs"), "").unwrap();
+        std::os::unix::fs::symlink(d.join("src/mint.rs"), d.join("src/forge.rs")).unwrap();
+        std::os::unix::fs::symlink(d.join("src/plain"), d.join("src/linked")).unwrap();
+        let (got, unreadable) = package_symlinks(&d.join("src"));
+        // #664 owner review L3: a directory the walk cannot list is a finding (fail closed), not a silent skip; an
+        // absent directory (a package without `benches/`) is neither
+        std::fs::create_dir_all(d.join("src/sealed/inner")).unwrap();
+        std::fs::write(d.join("src/sealed/inner/forge.rs"), "pub fn mint() {}").unwrap();
+        use std::os::unix::fs::PermissionsExt;
+        std::fs::set_permissions(d.join("src/sealed"), std::fs::Permissions::from_mode(0o000))
+            .unwrap();
+        let (_, locked) = package_symlinks(&d.join("src"));
+        let (absent_links, absent) = package_symlinks(&d.join("benches"));
+        std::fs::set_permissions(d.join("src/sealed"), std::fs::Permissions::from_mode(0o755))
+            .unwrap();
+        let _ = std::fs::remove_dir_all(&d);
+        assert_eq!(
+            got.iter()
+                .filter_map(|p| p.file_name())
+                .map(|n| n.to_string_lossy().into_owned())
+                .collect::<Vec<_>>(),
+            vec!["forge.rs".to_owned(), "linked".to_owned()]
+        );
+        assert_eq!(unreadable, Vec::<PathBuf>::new());
+        assert_eq!(
+            locked
+                .iter()
+                .filter_map(|p| p.file_name())
+                .map(|n| n.to_string_lossy().into_owned())
+                .collect::<Vec<_>>(),
+            vec!["sealed".to_owned()],
+            "an unreadable directory must be listed (a test run as root cannot lock it; this one must not be)"
+        );
+        assert_eq!((absent_links, absent), (Vec::new(), Vec::new()));
     }
 
     /// CT-WS-64 (SEAM-01 0.55; SEAM-13 §3.5 item 1, INV-ID-58): product code reads no process uid itself. DENY: each

@@ -1,0 +1,518 @@
+//! The protocol-adapter contract (SEAM-07 §3.9 "Protocol adapter", 0.6). `ProtocolAdapter` is the [ARCH] contract
+//! family (MVP §20 L1492); its shape here is [PROPOSED].
+//!
+//! - [`ProtocolAdapter`] identifies the adapter. [`S3ProtocolAdapter`] is its S3 binding, object safe: nv-stx-lb holds
+//!   CP-021 as `Box<dyn S3ProtocolAdapter>`. The methods are lifetime-generic instead of the sketch's associated types,
+//!   because a parsed request that borrows the head would need a generic associated type, which is not dyn-compatible.
+//! - The adapter's own [`ProtocolAdapter::adapter_digest`] is reporting, not enforcement. What makes the adapter the
+//!   configured trusted module is the static link (SEAM-16, "Static in nv-stx-lb"). The kernel compares the evidence's
+//!   `adapter_digest` with its own configured value, never with the adapter's claim.
+//! - The lb drives one request in this order: `parse_head`, `precheck_time`, its grant lookup (`SigningKeyProvider`),
+//!   `verify`, `normalize`, `body_validator`; `render_error` at any failure. `parse_head` and `precheck_time` take no
+//!   key provider, so every check they make runs before any lookup by the shape of the signatures.
+
+use core::num::NonZeroU64;
+
+use nv_stx_errors::map::s3::S3Resource;
+use nv_stx_errors::{ErrorCode, NvStxError};
+use nv_stx_locks::time::QualifiedNow;
+use nv_stx_types::ArtifactDigest;
+use nv_stx_types::id::RequestId;
+
+use crate::op::{
+    Addressing, NormalizedOperation, S3OperationId, SourceAddr, TransportFacts,
+    VerifiedRequestEvidence,
+};
+use crate::sigv4::{AccessKeyId, EndpointBindingRef, SigV4Date, SigningKeyProvider, SigningRegion};
+
+/// The protocol-adapter family (MVP §20 L1492): what every protocol adapter reports about itself.
+pub trait ProtocolAdapter: Send + Sync {
+    /// The digest of the artifact the adapter is built into (SEAM-19 `ArtifactDigest` of the lb's build record),
+    /// given at construction. Reporting only: the kernel compares the evidence with its configured value.
+    fn adapter_digest(&self) -> ArtifactDigest;
+    /// The adapter's instance generation (SEAM-16).
+    fn instance_generation(&self) -> NonZeroU64;
+}
+
+/// The S3 binding of [`ProtocolAdapter`]. CP-021 implements it; nv-stx-lb calls it in process.
+pub trait S3ProtocolAdapter: ProtocolAdapter {
+    /// Parse a complete request head (the lb has already bounded it by its `HEAD_MAX`) and run, in order, before any
+    /// lookup: `Host` equals SNI (else `421`); the endpoint state (`Suspended` `403`, `Pending`/`Retired` `421`); the
+    /// `Authorization` refusals (presigned, trailer mode, unsupported form, anonymous, malformed, unsigned
+    /// `x-nv-stx-*`); the credential scope against the endpoint (service `s3`, region, the `x-amz-date` day); the
+    /// addressing style; the operation classification (anything not served is `501`).
+    ///
+    /// # Errors
+    /// [`S3Error`] carrying the registered code of the first failed check.
+    fn parse_head<'a>(
+        &self,
+        conn: &ConnectionContext<'_>,
+        head: &'a [u8],
+    ) -> Result<ParsedRequest<'a>, S3Error>;
+
+    /// The ±15 min skew bound on both sides of the qualified interval (§3.6.3), so a skewed request is refused before
+    /// the lb's grant lookup. `verify` checks it again.
+    ///
+    /// # Errors
+    /// `S3_REQUEST_TIME_SKEWED`, or `S3_AUTH_HEADER_MALFORMED` for a missing or malformed `x-amz-date`.
+    fn precheck_time(&self, req: &ParsedRequest<'_>, now: &QualifiedNow) -> Result<(), S3Error>;
+
+    /// Verify the header signature over the original bytes with the key the provider grants for the request's scope
+    /// (§3.6.2-§3.6.4). The lb has fetched the grant into its cache, so `keys` answers synchronously.
+    ///
+    /// # Errors
+    /// [`S3Error`]: the provider's registered code, or the SigV4 refusal.
+    fn verify(
+        &self,
+        req: &ParsedRequest<'_>,
+        conn: &ConnectionContext<'_>,
+        keys: &dyn SigningKeyProvider,
+        now: &QualifiedNow,
+    ) -> Result<VerifiedRequestEvidence, S3Error>;
+
+    /// The normalized operation of a request with no control body (§3.9). Operations that need a control body arrive
+    /// through [`S3ProtocolAdapter::normalize_control`].
+    ///
+    /// # Errors
+    /// [`S3Error`]: `501` for an operation, header or mode not served, `400`-class for bad arguments.
+    fn normalize(
+        &self,
+        req: &ParsedRequest<'_>,
+        ev: &VerifiedRequestEvidence,
+    ) -> Result<NormalizedOperation, S3Error>;
+
+    /// The stateful validator of the request body. It fetches the grant again and refuses, fail closed, when its
+    /// credential or generation differs from the evidence's.
+    ///
+    /// # Errors
+    /// [`S3Error`]: the provider's code, `S3_SIGNATURE_MISMATCH` for a changed grant, `411` for an unframed body.
+    fn body_validator(
+        &self,
+        req: &ParsedRequest<'_>,
+        ev: &VerifiedRequestEvidence,
+        keys: &dyn SigningKeyProvider,
+    ) -> Result<Box<dyn BodyValidator>, S3Error>;
+
+    /// The normalized operation of a request with a control body (the bounded XML envelope, §3.3). No operation of
+    /// this version takes one, so the default answers `501`; an operation that needs one overrides it, additively.
+    ///
+    /// # Errors
+    /// `S3_OPERATION_UNSUPPORTED` (`501 NotImplemented`) unless overridden.
+    fn normalize_control(
+        &self,
+        req: &ParsedRequest<'_>,
+        ev: &VerifiedRequestEvidence,
+        control: &[u8],
+    ) -> Result<NormalizedOperation, S3Error> {
+        let _ = (req, ev, control);
+        // SEAM-07 INV-S3-22: an operation outside the manifest is an explicit 501, never a silent success
+        Err(S3Error::code(nv_stx_errors::s3::S3_OPERATION_UNSUPPORTED))
+    }
+
+    /// The §3.22 error response for `err`: the S3 code, status and `Retry-After` rule from SEAM-20 §3.20, the
+    /// registered message template, `x-amz-request-id` equal to `<RequestId>`; no body for HEAD.
+    fn render_error(
+        &self,
+        err: &S3Error,
+        target: ErrorTarget,
+        request_id: &RequestId,
+    ) -> S3Response;
+}
+
+/// The endpoint's lifecycle state as the lb read it (SEAM-12 §3.8.1 `EndpointState`, copied value for value; this
+/// crate has no `nv-stx-net` edge, SEAM-01 §3.3).
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
+pub enum EndpointStateView {
+    /// Not yet published.
+    Pending,
+    /// Serving.
+    Active,
+    /// Suspended: new access is denied.
+    Suspended,
+    /// Retired; the generation stays tombstoned.
+    Retired,
+}
+
+/// What the lb knows about the connection and the endpoint a request arrived on (§3.5). The lb builds one per
+/// request: it borrows, and it carries that request's minted `RequestId`.
+#[derive(Clone, Copy)]
+pub struct ConnectionContext<'a> {
+    /// The TLS SNI host, lower case.
+    pub sni_host: &'a [u8],
+    /// The alias the SNI and authority binding matched (§3.5 step 2), lower case.
+    pub endpoint_alias: &'a [u8],
+    /// The endpoint, its generation, tenant and namespace.
+    pub endpoint: EndpointBindingRef,
+    /// The endpoint's `signing_region` (§3.5, OD-S3-06), beside the binding, not inside it.
+    pub signing_region: &'a SigningRegion,
+    /// The endpoint's state, read per request.
+    pub state: EndpointStateView,
+    /// The ingress transport facts.
+    pub transport: TransportFacts,
+    /// The client address: audit and budgets only, never authority.
+    pub source: SourceAddr,
+    /// The request's `RequestId`, minted by the lb (SEAM-18 INV-TEL-45).
+    pub request_id: RequestId,
+}
+
+impl core::fmt::Debug for ConnectionContext<'_> {
+    fn fmt(&self, f: &mut core::fmt::Formatter<'_>) -> core::fmt::Result {
+        // SEAM-07 INV-S3-39: host names and the client address are customer data; shapes only
+        f.debug_struct("ConnectionContext")
+            .field("sni_host_len", &self.sni_host.len())
+            .field("endpoint", &self.endpoint.binding.endpoint)
+            .field("state", &self.state)
+            .field("request_id", &self.request_id)
+            .finish_non_exhaustive()
+    }
+}
+
+/// How the request body is framed at the HTTP layer (aws-chunked is a content encoding over a `Length` body).
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Framing {
+    /// No body.
+    None,
+    /// `Content-Length` bytes.
+    Length(u64),
+    /// `Transfer-Encoding: chunked`.
+    Chunked,
+}
+
+/// A parsed request head: borrowed slices of the head as received, the classified operation and the credential
+/// scope. Built only by an adapter's `parse_head` ([`ParsedRequest::new`] is for adapters, R2).
+pub struct ParsedRequest<'a> {
+    p: ParsedParts<'a>,
+}
+
+/// The parts of a [`ParsedRequest`]. For adapter implementations only.
+#[doc(hidden)]
+pub struct ParsedParts<'a> {
+    /// The head's length, the final empty line included: the body starts here.
+    pub head_len: usize,
+    /// The method token.
+    pub method: &'a [u8],
+    /// The path as received, before `?`.
+    pub raw_path: &'a [u8],
+    /// The query as received, after `?` (empty when absent).
+    pub raw_query: &'a [u8],
+    /// Header pairs in wire order.
+    pub headers: Vec<(&'a [u8], &'a [u8])>,
+    /// The `Host` value.
+    pub authority: &'a [u8],
+    /// The body framing.
+    pub framing: Framing,
+    /// `Expect: 100-continue`.
+    pub expect_continue: bool,
+    /// False after `Connection: close`.
+    pub keep_alive: bool,
+    /// The classified operation.
+    pub op: S3OperationId,
+    /// The bucket, from the once-decoded path.
+    pub bucket: Option<Vec<u8>>,
+    /// The key, from the once-decoded path.
+    pub key: Option<Vec<u8>>,
+    /// The addressing style.
+    pub addressing: Addressing,
+    /// The credential-scope access key ID.
+    pub access_key_id: AccessKeyId,
+    /// The credential-scope date.
+    pub date: SigV4Date,
+    /// The credential-scope region.
+    pub region: SigningRegion,
+    /// The request's `RequestId` (from the connection context).
+    pub request_id: RequestId,
+}
+
+impl<'a> ParsedRequest<'a> {
+    /// For adapter implementations only: the parts a `parse_head` produced.
+    #[doc(hidden)]
+    pub fn new(parts: ParsedParts<'a>) -> Self {
+        Self { p: parts }
+    }
+    /// The head's length; the body starts at this offset.
+    pub fn head_len(&self) -> usize {
+        self.p.head_len
+    }
+    /// The method token.
+    pub fn method(&self) -> &'a [u8] {
+        self.p.method
+    }
+    /// The path as received.
+    pub fn raw_path(&self) -> &'a [u8] {
+        self.p.raw_path
+    }
+    /// The query as received (empty when absent).
+    pub fn raw_query(&self) -> &'a [u8] {
+        self.p.raw_query
+    }
+    /// Header pairs in wire order.
+    pub fn headers(&self) -> &[(&'a [u8], &'a [u8])] {
+        &self.p.headers
+    }
+    /// The first value of header `name` (ASCII case-insensitive).
+    pub fn header(&self, name: &[u8]) -> Option<&'a [u8]> {
+        self.p
+            .headers
+            .iter()
+            .find(|(n, _)| n.eq_ignore_ascii_case(name))
+            .map(|&(_, v)| v)
+    }
+    /// The `Host` value.
+    pub fn authority(&self) -> &'a [u8] {
+        self.p.authority
+    }
+    /// The body framing.
+    pub fn framing(&self) -> Framing {
+        self.p.framing
+    }
+    /// `Expect: 100-continue` was sent.
+    pub fn expect_continue(&self) -> bool {
+        self.p.expect_continue
+    }
+    /// False after `Connection: close`.
+    pub fn keep_alive(&self) -> bool {
+        self.p.keep_alive
+    }
+    /// The classified operation.
+    pub fn op(&self) -> S3OperationId {
+        self.p.op
+    }
+    /// The bucket, once decoded.
+    pub fn bucket(&self) -> Option<&[u8]> {
+        self.p.bucket.as_deref()
+    }
+    /// The key, once decoded.
+    pub fn key(&self) -> Option<&[u8]> {
+        self.p.key.as_deref()
+    }
+    /// The addressing style.
+    pub fn addressing(&self) -> Addressing {
+        self.p.addressing
+    }
+    /// The credential-scope access key ID.
+    pub fn access_key_id(&self) -> &AccessKeyId {
+        &self.p.access_key_id
+    }
+    /// The credential-scope date.
+    pub fn date(&self) -> SigV4Date {
+        self.p.date
+    }
+    /// The credential-scope region.
+    pub fn region(&self) -> &SigningRegion {
+        &self.p.region
+    }
+    /// The request's `RequestId`.
+    pub fn request_id(&self) -> &RequestId {
+        &self.p.request_id
+    }
+    /// Whether the query names a `versionId` (selects `S3Resource::Version` for Get/Head errors).
+    pub fn version_selected(&self) -> bool {
+        self.p
+            .raw_query
+            .split(|&c| c == b'&')
+            .any(|p| p == b"versionId" || p.starts_with(b"versionId="))
+    }
+}
+
+impl core::fmt::Debug for ParsedRequest<'_> {
+    fn fmt(&self, f: &mut core::fmt::Formatter<'_>) -> core::fmt::Result {
+        // SEAM-07 INV-S3-39: paths, header values and the access key ID are customer data; shapes only
+        f.debug_struct("ParsedRequest")
+            .field("op", &self.p.op)
+            .field("head_len", &self.p.head_len)
+            .field("path_len", &self.p.raw_path.len())
+            .field("query_len", &self.p.raw_query.len())
+            .field("headers", &self.p.headers.len())
+            .field("framing", &self.p.framing)
+            .field("addressing", &self.p.addressing)
+            .field("request_id", &self.p.request_id)
+            .finish_non_exhaustive()
+    }
+}
+
+/// What an error response is rendered for. Known even when `parse_head` failed: the lb reads the method token.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct ErrorTarget {
+    /// The request was a HEAD: no body (SEAM-20 §3.20).
+    pub head_only: bool,
+    /// The classified operation; `None` when the request failed before classification.
+    pub op: Option<S3OperationId>,
+    /// The query named a `versionId` ([`ParsedRequest::version_selected`]); false when `parse_head` failed.
+    pub version_selected: bool,
+}
+
+impl ErrorTarget {
+    /// The target of a parsed request.
+    pub fn for_request(req: &ParsedRequest<'_>) -> Self {
+        Self {
+            head_only: req.method() == b"HEAD",
+            op: Some(req.op()),
+            version_selected: req.version_selected(),
+        }
+    }
+
+    /// The target of a request that failed before classification.
+    pub fn unparsed(head_only: bool) -> Self {
+        Self {
+            head_only,
+            op: None,
+            version_selected: false,
+        }
+    }
+
+    /// The resource a `not_found` is about (SEAM-20 §3.20 "by resource"). A request that failed before
+    /// classification names none: [`S3Resource::Service`], whose only resource-dependent kind cannot occur there.
+    pub fn resource(&self) -> S3Resource {
+        let Some(op) = self.op else {
+            return S3Resource::Service;
+        };
+        // An exhaustive match, no wildcard: a new operation must choose its resource here (this crate defines the
+        // `#[non_exhaustive]` enum, so the compiler enforces it).
+        match op {
+            S3OperationId::ListBuckets => S3Resource::Service,
+            S3OperationId::CreateBucket
+            | S3OperationId::DeleteBucket
+            | S3OperationId::HeadBucket
+            | S3OperationId::GetBucketLocation
+            | S3OperationId::GetBucketVersioning
+            | S3OperationId::PutBucketVersioning
+            | S3OperationId::ListObjectsV2
+            | S3OperationId::ListObjects
+            | S3OperationId::ListObjectVersions
+            | S3OperationId::DeleteObjects
+            | S3OperationId::ListMultipartUploads
+            | S3OperationId::PutBucketLifecycleConfiguration
+            | S3OperationId::GetBucketLifecycleConfiguration
+            | S3OperationId::DeleteBucketLifecycle
+            | S3OperationId::PutBucketNotificationConfiguration
+            | S3OperationId::GetBucketNotificationConfiguration => S3Resource::Bucket,
+            S3OperationId::GetObject | S3OperationId::HeadObject if self.version_selected => {
+                S3Resource::Version
+            }
+            S3OperationId::GetObject
+            | S3OperationId::HeadObject
+            | S3OperationId::PutObject
+            | S3OperationId::DeleteObject
+            | S3OperationId::CopyObject
+            | S3OperationId::GetObjectTagging
+            | S3OperationId::PutObjectTagging
+            | S3OperationId::DeleteObjectTagging
+            | S3OperationId::CreateMultipartUpload => S3Resource::Object,
+            S3OperationId::UploadPart
+            | S3OperationId::UploadPartCopy
+            | S3OperationId::CompleteMultipartUpload
+            | S3OperationId::AbortMultipartUpload
+            | S3OperationId::ListParts => S3Resource::Upload,
+            S3OperationId::PutObjectLockConfiguration
+            | S3OperationId::GetObjectLockConfiguration => S3Resource::ObjectLockConfiguration,
+            S3OperationId::PutObjectRetention
+            | S3OperationId::GetObjectRetention
+            | S3OperationId::PutObjectLegalHold
+            | S3OperationId::GetObjectLegalHold => S3Resource::ObjectLockSetting,
+        }
+    }
+}
+
+/// An S3-path error: a registered SEAM-20 error (§3.23). CP-021 renders it through SEAM-20 §3.20.
+pub struct S3Error(NvStxError);
+
+impl S3Error {
+    /// Wrap a registered error.
+    pub fn new(err: NvStxError) -> Self {
+        Self(err)
+    }
+    /// The registry defaults of `code`.
+    pub fn code(code: ErrorCode) -> Self {
+        Self(NvStxError::builder(code).build())
+    }
+    /// The error.
+    pub fn error(&self) -> &NvStxError {
+        &self.0
+    }
+    /// The error, unwrapped.
+    pub fn into_inner(self) -> NvStxError {
+        self.0
+    }
+    /// The registered code name (`ERR_UNKNOWN_CODE` for a code this build does not know).
+    pub fn code_name(&self) -> &'static str {
+        self.0.entry().map_or("ERR_UNKNOWN_CODE", |e| e.name())
+    }
+}
+
+impl From<NvStxError> for S3Error {
+    fn from(err: NvStxError) -> Self {
+        Self(err)
+    }
+}
+
+impl core::fmt::Debug for S3Error {
+    fn fmt(&self, f: &mut core::fmt::Formatter<'_>) -> core::fmt::Result {
+        // SEAM-07 INV-S3-39: the registered code name only
+        f.debug_tuple("S3Error").field(&self.code_name()).finish()
+    }
+}
+
+impl core::fmt::Display for S3Error {
+    fn fmt(&self, f: &mut core::fmt::Formatter<'_>) -> core::fmt::Result {
+        f.write_str(self.code_name())
+    }
+}
+
+impl std::error::Error for S3Error {}
+
+/// A rendered response: status, headers and body. The lb frames it (`Content-Length`, `Connection`).
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct S3Response {
+    /// The HTTP status.
+    pub status: u16,
+    /// Headers, in order.
+    pub headers: Vec<(&'static str, String)>,
+    /// The body; empty for HEAD.
+    pub body: Vec<u8>,
+}
+
+impl S3Response {
+    /// The first value of header `name` (ASCII case-insensitive).
+    pub fn header(&self, name: &str) -> Option<&str> {
+        self.headers
+            .iter()
+            .find(|(n, _)| n.eq_ignore_ascii_case(name))
+            .map(|(_, v)| v.as_str())
+    }
+}
+
+/// How much one [`BodyValidator::feed`] call took and gave.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct Fed {
+    /// Wire bytes consumed from the input; never past the declared wire length, so a pipelined next request is
+    /// untouched.
+    pub consumed: usize,
+    /// Decoded bytes written to the start of the caller's slots.
+    pub produced: usize,
+}
+
+/// What a completed body proved.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct FinalValidation {
+    /// The decoded length.
+    pub decoded_length: u64,
+    /// The SHA-256 of the decoded bytes, bound into the permit.
+    pub received_digest: [u8; 32],
+}
+
+/// The stateful validator of one request body. It never buffers a whole object.
+pub trait BodyValidator: Send {
+    /// Take the next received wire bytes and write the decoded bytes into `out`. Call again with the rest of the
+    /// input when `consumed` is short of it.
+    ///
+    /// # Errors
+    /// [`S3Error`]: framing, chunk signature or length; the stream is then aborted.
+    fn feed(&mut self, wire: &[u8], out: &mut [u8]) -> Result<Fed, S3Error>;
+
+    /// The end of the stream: succeeds only when the framing, the length, every chunk signature and the signed
+    /// digest validated.
+    ///
+    /// # Errors
+    /// [`S3Error`]: `S3_INCOMPLETE_BODY`, `S3_CONTENT_SHA256_MISMATCH`.
+    fn finish(self: Box<Self>) -> Result<FinalValidation, S3Error>;
+}

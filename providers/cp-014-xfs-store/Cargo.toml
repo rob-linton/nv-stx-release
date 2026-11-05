@@ -45,3 +45,11 @@ nv-stx-alloc-count = { workspace = true }
 name = "xfs-durability-probe"
 path = "examples/xfs-durability-probe/main.rs"
 test = true
+
+# D9 E2b Q2: the development bed's POOL.desc / ALLOC.desc writer (SEAM-04 §3.4-§3.6), a stand-in for adopt (OD-PF-06).
+# Bed test tooling, never packaged (SEAM-01 INV-WS-50: `dist --example` builds it as artifact_kind "example"); its unit
+# tests run with the crate's tests.
+[[example]]
+name = "bed-pool-init"
+path = "examples/bed-pool-init/main.rs"
+test = true

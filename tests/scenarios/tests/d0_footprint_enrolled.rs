@@ -258,6 +258,16 @@ fn f5_the_heartbeat_is_the_cards_recorded_one() {
     let (rc, doc, err) = score(&stale, &json!([with_hb(81_920, 120)]));
     assert_eq!(rc, 2, "{doc}");
     assert!(err.contains("run definition expects 10"), "{err}");
+    // the refusal names the window by position, and by label when it has one (#526 review nit: never "window None")
+    assert!(err.contains("window #0 ('w')"), "{err}");
+    let mut unlabelled = with_hb(81_920, 120);
+    unlabelled.as_object_mut().unwrap().remove("label");
+    let (rc, _, err) = score(&stale, &json!([with_hb(81_920, 10), unlabelled]));
+    assert_eq!(rc, 2);
+    assert!(
+        err.contains("window #1 recorded") && !err.contains("None"),
+        "{err}"
+    );
     // DENY: a window without the recorded heartbeat is unavailable, never a pass, even with a run definition
     let mut w = window(em, Some(1), "bytes", 0, false);
     w.as_object_mut().unwrap().remove("channel_heartbeat");
