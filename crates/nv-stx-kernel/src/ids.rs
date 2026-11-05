@@ -129,6 +129,19 @@
 //! let _ = ids::mint::<Kms, InternalGenerationKind>(&mut E);
 //! ```
 //!
+//! An `AuditEventId` is the storage kernel's alone (SEAM-02 0.36); the lb marker does not admit it:
+//!
+//! ```compile_fail,E0277
+//! use nv_stx_kernel::ids::{self, Lb};
+//! use nv_stx_types::DomainError;
+//! use nv_stx_types::id::{AuditEventKind, IdEntropy};
+//! struct E;
+//! impl IdEntropy for E {
+//!     fn fill(&mut self, o: &mut [u8; 16]) -> Result<(), DomainError> { *o = [7; 16]; Ok(()) }
+//! }
+//! let _ = ids::mint::<Lb, AuditEventKind>(&mut E);
+//! ```
+//!
 //! The set itself is usable as a bound: the lb's `RequestKind` satisfies `IssuedBy<Lb>`:
 //!
 //! ```
@@ -470,6 +483,9 @@ mod tests {
         assert!(s.to_text().starts_with("sg_"), "{}", s.to_text());
         let c = mint::<Storage, CommitKind>(&mut e).unwrap();
         assert!(c.to_text().starts_with("cm_"), "{}", c.to_text());
+        // SEAM-02 0.36: the storage kernel's audit admission draws each event's AuditEventId
+        let a = mint::<Storage, AuditEventKind>(&mut e).unwrap();
+        assert!(a.to_text().starts_with("au_"), "{}", a.to_text());
     }
 
     /// The storage marker admits every kernel-issued kind (SEAM-01 0.53): its set is `KERNEL_ISSUED`.
@@ -500,6 +516,7 @@ mod tests {
             admits::<PinKind>(),
             admits::<ProposalKind>(),
             admits::<MetadataDeploymentKind>(),
+            admits::<AuditEventKind>(),
             admits::<ScopedCapabilityKind>(),
         ]
         .into();
