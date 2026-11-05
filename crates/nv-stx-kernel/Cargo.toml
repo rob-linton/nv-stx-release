@@ -48,6 +48,9 @@ nv-stx-metadata = { workspace = true }
 # SEAM-14 §3.15 (0.12, D36 D4b): mint and verify a scoped-capability token end to end. Only the kernel can build the
 # `CapabilityBinding` a token binds and enable `nv-stx-auth/mint`, so nv-stx-auth cannot test this itself (CT-AUZ-62)
 nv-stx-auth = { workspace = true, features = ["mint"] }
+# P5-3d-3a (SEAM-14 §3.12): the acceptance tests' oracle digest, SHA-256 over hand-encoded DM-CBE guard pairs, so the
+# expected value never comes from `PolicyGuardSet`'s encoder or `guard_digest`; a dev edge only (no kernel crypto)
+aws-lc-rs = { workspace = true }
 # CT-AUZ-68 (SEAM-14 §3.15 "Issuer", K2): the independent oracle of the issuer's operation codes, SEAM-07 §3.9's
 # `S3OperationId::code()`; a dev edge only (L3 -> L2), so the kernel itself never names nv-stx-s3
 nv-stx-s3 = { workspace = true }
