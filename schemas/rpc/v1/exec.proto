@@ -54,6 +54,9 @@ message Dispatch {
   bytes context = 2;                          // ContextClaim v1 (SEAM-02 §3.13), 1..=8192 bytes
   bytes capability = 3;                       // ScopedCapability token (SEAM-14 §3.15), 1..=4096 bytes (§3.15 step 1)
   bytes capability_id = 4;                    // 16-byte ScopedCapabilityId (SEAM-02 0x00D6)
+  bytes policy_guards = 13;                   // (0.14) required: the decision's PolicyGuardSet DM-CBE (SEAM-02
+                                              // §3.13b), the bytes the token's guard_digest hashes; 1-32 pairs,
+                                              // kinds 0x0001-0x0006, 1..=33668 bytes, decoded strictly (§3.28)
   OriginalRequestEvidence evidence = 5;       // required
   PinnedGenerations pins = 6;                 // required
   TargetIdentity target = 7;                  // required

@@ -82,6 +82,9 @@ pub struct Dispatch {
     /// The route record.
     #[prost(message, optional, tag = "10")]
     pub route: Option<RouteDecisionRecord>,
+    /// (0.14) The decision's `PolicyGuardSet` DM-CBE (SEAM-02 §3.13b), the bytes the token's `guard_digest` hashes.
+    #[prost(bytes = "vec", tag = "13")]
+    pub policy_guards: Vec<u8>,
 }
 
 /// The original request, byte-exact (§3.10).
