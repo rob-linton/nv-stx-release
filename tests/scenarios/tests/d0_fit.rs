@@ -168,6 +168,7 @@ fn samples() -> Vec<Value> {
     let mut v = vec![
         json!({"schema": "nv-stx.dev0.fit-samples.v1", "kind": "start", "t": 0.0,
                             "run_definition_sha256": "auto", "fit_py_sha256": "sampler",
+                            "test_overrides": false, "cgroup_root": "/sys/fs/cgroup",
                             "systemd": systemd(100, 200), "systemd_unavailable": {}, "host": host(0)}),
     ];
     for (i, phase) in PHASES.iter().enumerate() {
@@ -199,6 +200,12 @@ struct Scored {
 }
 
 fn score_full(run: &Value, lines: &[Value]) -> Scored {
+    score_text(run, lines, |b| b)
+}
+
+/// `score_full` with the samples file's text passed through `edit` (for bytes `serde_json` cannot write, such as
+/// `NaN`).
+fn score_text(run: &Value, lines: &[Value], edit: impl Fn(String) -> String) -> Scored {
     let d = scratch("score");
     let (r, s) = (d.join("run.json"), d.join("s.jsonl"));
     let run_text = run.to_string();
@@ -208,7 +215,7 @@ fn score_full(run: &Value, lines: &[Value]) -> Scored {
     if lines[0]["run_definition_sha256"] == "auto" {
         lines[0]["run_definition_sha256"] = json!(run_sha);
     }
-    let body: String = lines.iter().map(|l| l.to_string() + "\n").collect();
+    let body = edit(lines.iter().map(|l| l.to_string() + "\n").collect());
     std::fs::write(&s, &body).unwrap();
     let (rc, doc, err) = fit(&["score", r.to_str().unwrap(), s.to_str().unwrap()], &[]);
     std::fs::remove_dir_all(&d).unwrap();
@@ -243,7 +250,7 @@ fn plan_args(profile: Option<&str>) -> Vec<String> {
         "--preauth-budget",
         "8",
         "--line-rate-bps",
-        "1",
+        "10000000000",
     ] {
         a.push(x.to_owned());
     }
@@ -318,6 +325,17 @@ fn plan_resolves_the_profile_and_records_the_absent_elements() {
     let (rc, _, err) = plan_forked("id = \"big-put\"\n", "id = \"big-put-renamed\"\n");
     assert_eq!(rc, 2, "{err}");
     assert!(err.contains("big-put"), "{err}");
+    // a phase needing a component that is neither runnable nor in the absent list is refused, never dropped
+    let (rc, _, err) = plan_forked("requires = \"CP-007 gate\"", "requires = \"CP-099 gate\"");
+    assert_eq!(rc, 2, "{err}");
+    // a line rate whose 1 % pace rounds to 0 bit/s is refused, never a reader that never reads
+    let mut a = plan_args(None);
+    let n = a.len();
+    a[n - 1] = "99".to_owned();
+    let a: Vec<&str> = a.iter().map(String::as_str).collect();
+    let (rc, _, err) = fit(&a, &[]);
+    assert_eq!(rc, 2, "{err}");
+    assert!(err.contains("pace"), "{err}");
     // L6: `1_00` is the integer 100 (TOML), never a float; PRESERVE paired with the plain `100` above
     let (rc, doc, err) = plan_forked("parts = 100", "parts = 1_00");
     assert_eq!(rc, 0, "{err}");
@@ -405,6 +423,7 @@ fn a_run_meeting_every_measured_condition_is_partial_with_the_absent_list() {
     assert_eq!(rc, 0, "{err}");
     for c in [
         "sampling",
+        "sample_origin",
         "phase_coverage",
         "throttle",
         "mem_available",
@@ -696,6 +715,23 @@ fn a_gap_a_heartbeat_or_a_baseline_restart_is_never_a_pass() {
     s[END]["systemd_unavailable"] = json!({"sshd": "systemctl-failed"});
     let (_, doc, _) = score(&run, &s);
     assert_eq!(status(&doc, "baseline_restart:sshd"), "NoData");
+    // R3 (check-gaps): a baseline unit whose ControlGroup is not the cgroup sampled never lends that cgroup's OOM kills
+    // to its restart: NoData; PRESERVE (paired): the same restart and kills in its own cgroup are not met
+    let mut s = samples();
+    s[END]["systemd"]["sshd"]["NRestarts"] = json!("1");
+    set_from(&mut s, 9, "sshd", "events_oom_kill", json!(1));
+    let (_, doc, _) = score(&run, &s);
+    assert_eq!(status(&doc, "baseline_restart:sshd"), "not met");
+    for i in [0, END] {
+        s[i]["systemd"]["sshd"]["ControlGroup"] = json!("/system.slice/other.service");
+    }
+    let (_, doc, _) = score(&run, &s);
+    assert_eq!(
+        status(&doc, "baseline_restart:sshd"),
+        "NoData",
+        "{}",
+        doc["conditions"]["baseline_restart:sshd"]
+    );
     // PRESERVE (paired): the same unit active at both ends, one invocation, is met (with the stable flag set)
     let (_, doc, _) = score(&run, &samples());
     assert_eq!(status(&doc, "baseline_restart:sshd"), "met");
@@ -713,6 +749,25 @@ fn a_gap_a_heartbeat_or_a_baseline_restart_is_never_a_pass() {
     let mut s = samples();
     s.pop();
     assert_eq!(score(&run, &s).0, 3);
+    // check-your-work: a NaN stamp, or stamps that do not increase, hide a gap: NO DATA (3)
+    let o = score_text(&run, &samples(), |b| b.replace("\"t\":7.0", "\"t\":NaN"));
+    assert_eq!(o.rc, 3, "{}", o.err);
+    let mut s = samples();
+    s[7]["t"] = json!(6.0);
+    assert_eq!(score(&run, &s).0, 3);
+    // check-security: samples taken under test-only overrides, or that do not say how they were taken, are never
+    // scored as a bed's measurement; PRESERVE (paired): the base fixture says neither and is met
+    let (_, doc, _) = score(&run, &samples());
+    assert_eq!(status(&doc, "sample_origin"), "met");
+    let mut s = samples();
+    s[0]["test_overrides"] = json!(true);
+    let (_, doc, _) = score(&run, &s);
+    assert_eq!(status(&doc, "sample_origin"), "NoData");
+    assert_eq!(doc["verdict"], "NoData");
+    let mut s = samples();
+    s[0].as_object_mut().unwrap().remove("test_overrides");
+    let (_, doc, _) = score(&run, &s);
+    assert_eq!(status(&doc, "sample_origin"), "NoData");
     // L4: a run definition must name its preset, host class, profile and every unit's systemd unit (exit 2)
     for (k, v) in [
         ("preset", Value::Null),
@@ -786,6 +841,19 @@ fn a_restart_or_a_counter_reset_is_never_a_measured_delta() {
         "unreadable"
     );
     assert!(doc["units"]["lb"]["cpu_s_per_s_peak"].is_null());
+    // D1 (check-gaps): a restart with a memory.events `max` breach, no kill and no host OOM, is an OOM observed: not
+    // met (Unfit), never NoData
+    let mut s = samples();
+    s[END]["systemd"]["storage"]["InvocationID"] = json!("inv-new");
+    set_from(&mut s, 9, "storage", "events_max", json!(1));
+    let (_, doc, _) = score(&run, &s);
+    assert_eq!(
+        status(&doc, "restart:storage"),
+        "not met",
+        "{}",
+        doc["conditions"]["restart:storage"]
+    );
+    assert_eq!(doc["verdict"], "Unfit");
     // a changed InvocationID alone: restarted, NoData for the operator; every counter figure of the unit is null
     let mut s = samples();
     s[END]["systemd"]["storage"]["InvocationID"] = json!("inv-new");
@@ -916,6 +984,20 @@ fn a_run_that_did_not_cover_its_phases_is_never_scored_in_full() {
         doc["conditions"]
     );
     assert_eq!(status(&doc, "phase_coverage"), "met");
+    // check-your-work: the count that matters is the readable samples, so one readable RSS among three big-put
+    // samples is no comparison; the charge (all readable) is still compared
+    let mut s = samples();
+    for line in &mut s[4..=5] {
+        line["units"]["lb"]["rss_bytes"] = Value::Null;
+    }
+    let (_, doc, _) = score(&run, &s);
+    assert_eq!(
+        status(&doc, "big_object:lb"),
+        "unavailable",
+        "{}",
+        doc["conditions"]["big_object:lb"]
+    );
+    assert!(doc["conditions"]["big_object:lb"]["charge"]["big_peak"].is_u64());
     std::fs::remove_dir_all(&d).unwrap();
 }
 
@@ -962,6 +1044,25 @@ fn a_thermal_or_frequency_throttle_excludes_the_run() {
     let mut s = samples();
     s[9]["host"]["cpus"]["cpu0"]["busy"] = Value::Null;
     nodata(&s, "stale busy");
+    // check-your-work: a busy CPU below its maximum in a sample the driver left unlabelled still throttles the run
+    let mut s = samples();
+    s[8]["phase"] = Value::Null;
+    s[8]["host"]["cpus"]["cpu0"]["cur_khz"] = json!(2_000_000);
+    nodata(&s, "cpufreq, unlabelled sample");
+    // check-security: a source present but unreadable at the start is never dropped (it could throttle unseen)
+    let mut s = samples();
+    s[0]["host"]["cooling"]["cooling_device2"] = json!({"cur": null, "max": 3});
+    s[0]["host"]["unavailable"] = json!({"cooling.cooling_device2.cur": "unreadable"});
+    let doc = nodata(&s, "cooling unreadable at start");
+    assert_eq!(
+        doc["conditions"]["throttle"]["reason"],
+        "source-unreadable-at-start"
+    );
+    let mut s = samples();
+    s[0]["host"]["cpus"]["cpu2"] =
+        json!({"cur_khz": null, "max_khz": 3_000_000, "busy": 0, "idle": 0});
+    s[0]["host"]["unavailable"] = json!({"cpus.cpu2.cur_khz": "unreadable"});
+    nodata(&s, "cpufreq unreadable at start");
     // no source at all: unavailable (the verdict is at most Partial), never met
     let mut s = samples();
     for line in &mut s {
@@ -990,6 +1091,16 @@ fn a_thermal_or_frequency_throttle_excludes_the_run() {
     std::fs::remove_dir_all(&d).unwrap();
 }
 
+/// A child process killed and reaped when the guard drops, also when a test panics first (check-your-work).
+struct KillOnDrop(std::process::Child);
+
+impl Drop for KillOnDrop {
+    fn drop(&mut self) {
+        let _ = self.0.kill();
+        let _ = self.0.wait();
+    }
+}
+
 fn write_exec(path: &Path, body: &str) {
     use std::os::unix::fs::PermissionsExt;
     std::fs::write(path, body).unwrap();
@@ -1004,9 +1115,17 @@ fn the_sampler_records_units_host_and_throttle_sources() {
     let d = scratch("sampler");
     let cg = d.join("cg/nvstx.slice/lb");
     std::fs::create_dir_all(&cg).unwrap();
-    let mut stub = Command::new("sleep").arg("60").spawn().unwrap();
+    let stub = KillOnDrop(
+        Command::new("sleep")
+            .arg("60")
+            .stdin(std::process::Stdio::null())
+            .stdout(std::process::Stdio::null())
+            .stderr(std::process::Stdio::null())
+            .spawn()
+            .unwrap(),
+    );
     assert!(
-        Path::new(&format!("/proc/{}/status", stub.id())).exists(),
+        Path::new(&format!("/proc/{}/status", stub.0.id())).exists(),
         "NO DATA: no /proc"
     );
     for (f, body) in [
@@ -1025,7 +1144,7 @@ fn the_sampler_records_units_host_and_throttle_sources() {
             "io.stat",
             "259:0 rbytes=10 wbytes=20 rios=1 wios=1\n".to_owned(),
         ),
-        ("cgroup.procs", format!("{}\n", stub.id())),
+        ("cgroup.procs", format!("{}\n", stub.0.id())),
     ] {
         std::fs::write(cg.join(f), body).unwrap();
     }
@@ -1065,8 +1184,10 @@ fn the_sampler_records_units_host_and_throttle_sources() {
     );
     std::fs::write(d.join("hb"), "").unwrap();
     let mut run = run_def(&d.join("hb"));
+    // lb's cgroup is written with a leading slash, as its ControlGroup reads: it is still under the cgroup root
+    // (check-your-work)
     run["units"] = json!([
-        {"name": "lb", "cgroup": "nvstx.slice/lb", "group": "role", "systemd_unit": "nv-stx-lb.service"},
+        {"name": "lb", "cgroup": "/nvstx.slice/lb", "group": "role", "systemd_unit": "nv-stx-lb.service"},
         {"name": "agent", "cgroup": "nvstx.slice/agent", "group": "core", "systemd_unit": "nv-stx-agent.service"},
         {"name": "storage", "cgroup": "nvstx.slice/missing", "group": "role",
          "systemd_unit": "nv-stx-storage.service"}]);
@@ -1081,8 +1202,6 @@ fn the_sampler_records_units_host_and_throttle_sources() {
         p("run.json"),
         "--out".to_owned(),
         out.clone(),
-        "--cgroup-root".to_owned(),
-        p("cg"),
         "--interval-s".to_owned(),
         "0.2".to_owned(),
         "--phase-file".to_owned(),
@@ -1091,6 +1210,7 @@ fn the_sampler_records_units_host_and_throttle_sources() {
         p("stop"),
     ];
     let overrides = [
+        ("--cgroup-root", p("cg")),
         ("--meminfo", p("meminfo")),
         ("--vmstat", p("vmstat")),
         ("--systemctl", p("systemctl")),
@@ -1103,12 +1223,17 @@ fn the_sampler_records_units_host_and_throttle_sources() {
     }
     all.extend(["--duration-s".to_owned(), "20".to_owned()]);
     let all: Vec<&str> = all.iter().map(String::as_str).collect();
-    // DENY: each test-only override without FIT_TEST
+    // DENY: each test-only override without FIT_TEST, refused for that reason (check-security)
     for (k, v) in &overrides {
         let mut a = base.clone();
         a.extend([(*k).to_owned(), v.clone()]);
         let a: Vec<&str> = a.iter().map(String::as_str).collect();
-        assert_eq!(fit(&a, &[]).0, 2, "{k}");
+        let (rc, _, err) = fit(&a, &[]);
+        assert_eq!(rc, 2, "{k}: {err}");
+        assert!(
+            err.contains(&format!("{k} is a test-only override")),
+            "{k}: {err}"
+        );
     }
     // PRESERVE: with FIT_TEST, the driver labels a phase, changes it mid-run, then ends the run by creating the stop
     // file
@@ -1150,6 +1275,9 @@ fn the_sampler_records_units_host_and_throttle_sources() {
     assert_eq!(start["systemd"]["lb"]["LoadState"], "loaded");
     assert_eq!(start["systemd"]["lb"]["ControlGroup"], "/nvstx.slice/lb");
     assert_eq!(start["systemd"]["storage"]["LoadState"], "not-found");
+    // the start record says how the samples were taken (check-security)
+    assert_eq!(start["test_overrides"], true);
+    assert_eq!(start["cgroup_root"], json!(p("cg")));
     let end = lines.last().unwrap();
     assert_eq!(end["kind"], "end");
     assert_eq!(end["reason"], "stop file");
@@ -1197,6 +1325,7 @@ fn the_sampler_records_units_host_and_throttle_sources() {
         doc["conditions"]["phase_coverage"]["end_reason"],
         "stop file"
     );
+    assert_eq!(status(&doc, "sample_origin"), "NoData");
     assert_eq!(doc["verdict"], "NoData");
     // M2: a stop file that already exists at the start gives no samples, which the scorer reads as NoData
     let (rc, _, err) = fit(&all, &[("FIT_TEST", "1")]);
@@ -1206,6 +1335,7 @@ fn the_sampler_records_units_host_and_throttle_sources() {
     assert!(text.contains("\"reason\": \"stop file\""), "{text}");
     let (_, doc, _) = fit(&["score", &p("run.json"), &out], &[]);
     assert_eq!(status(&doc, "sampling"), "NoData");
+    assert_eq!(status(&doc, "phase_coverage"), "NoData");
     std::fs::remove_file(d.join("stop")).unwrap();
     // DENY: a heartbeat last touched in 2001 ends the run at once as NO DATA
     let hb = std::fs::File::create(d.join("hb")).unwrap();
@@ -1216,7 +1346,6 @@ fn the_sampler_records_units_host_and_throttle_sources() {
     assert_eq!(rc, 3);
     let text = std::fs::read_to_string(&out).unwrap();
     assert!(text.contains("\"reason\": \"heartbeat"), "{text}");
-    let _ = stub.kill();
-    let _ = stub.wait();
+    drop(stub);
     std::fs::remove_dir_all(&d).unwrap();
 }
