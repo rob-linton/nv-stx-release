@@ -322,12 +322,13 @@ mod tests {
                 .iter()
                 .position(|l| l.starts_with(decl))
                 .unwrap_or_else(|| panic!("harness: {decl} not found"));
-            // the attribute and doc lines directly above the declaration, up to the previous blank line
+            // every non-comment line directly above the declaration, up to the previous blank line: the attributes,
+            // including the continuation lines of a derive list rustfmt has wrapped
             let attrs: Vec<&&str> = lines[..at]
                 .iter()
                 .rev()
                 .take_while(|l| !l.trim().is_empty())
-                .filter(|l| l.trim_start().starts_with("#["))
+                .filter(|l| !l.trim_start().starts_with("//"))
                 .collect();
             // harness: each declaration's derive line is in view, or the scan proves nothing
             assert!(
