@@ -9,16 +9,18 @@
 //! |---|---|---|
 //! | 0 | the worker has a live authority source | 12 `AUTHORITY_UNAVAILABLE` + `MD_AUTHORITY_UNAVAILABLE` |
 //! | 1 | the envelope namespace is one the session peer is authorized for (§3.8 row 1) | 5 `NAMESPACE_MISMATCH` + `DM_OWNERSHIP`, concealed |
-//! | Put | D9-1 is GET-only (XO X7): a PUT is refused here, so it never reads live authority or consumes a grant | 8 `METHOD_UNSUPPORTED` + `ERR_UNSUPPORTED` |
+//! | T | the target by kind (D9-3a): a GET names a `ReadTarget`, a PUT a `PutTarget` | 21 `PROTOCOL_VIOLATION` + `DM_MALFORMED_ENCODING` |
+//! | Put0 | a PUT declares its decoded length (D9-3a): refused before any live read or token check | 8 `METHOD_UNSUPPORTED` + `ERR_UNSUPPORTED` |
 //! | a | `route.chosen` is this worker's `InstanceRef`, id and generation (INV-RPC-24) | 3 `STALE_GENERATION` + `DM_STALE_GENERATION` |
 //! | c | the pinned namespace epoch is current | absent: as row 1; stale: 3 |
 //! | b0 | the `ContextClaim` decodes | 21 `PROTOCOL_VIOLATION` + `DM_MALFORMED_ENCODING` |
-//! | b | SEAM-14 `capability::verify` steps 1-7; the token is the one `capability_id` names (§3.8 rows 2-5) | 4 `CAPABILITY_INVALID`, 3, or 12 |
+//! | b | SEAM-14 `capability::verify` steps 1-7 with the kind's facts (a PUT: `PutTarget.generation`, [0, declared length), `STAGE`); the token is the one `capability_id` names (§3.8 rows 2-5) | 4 `CAPABILITY_INVALID`, 3, or 12 |
 //! | d | kernel `revalidate` mints a fresh context from the claim (SEAM-02 §3.13) | as row 1, 3, 23 `FAILED` or 21 |
 //! | d2 | the minted context names the envelope's scope, request, bucket and key, and its generations | as row 1, or 3 |
 //! | d3 | the token's binding names that context: object, range, operation, worker, fence, policy, principal | 4 |
 //! | 2 | dedupe on (`request_id`, `route_attempt`), after every authorization check | `Duplicate`; mismatched: as row 1; full: 20 `RESOURCE_EXHAUSTED` |
-//! | e | the credit grant is this session's, live, unconsumed and for these terms; it is consumed | 1 `DECLINED_OVERLOAD` + `ERR_RESERVE_EXHAUSTED` |
+//! | w | a PUT only: no version of any kind exists at its generation (SEAM-05 W1) | 22 `INTERNAL` + `IO_GENERATION_EXISTS`; a failed read: 12 + `MD_AUTHORITY_UNAVAILABLE` |
+//! | e | the credit grant is this session's, live, unconsumed, of the kind's class (GET `Read`, PUT `Write`) and for these terms; it is consumed | 1 `DECLINED_OVERLOAD` + `ERR_RESERVE_EXHAUSTED` |
 //!
 //! `admit` is §3.8 checks 1-5 only: checks 6 (the namespace capability set) and 7 (plugin gates) land with the engine
 //! in D9-4, so `admit` is never the whole of §3.8. The codes marked interim in the plan (`DM_OWNERSHIP`,
@@ -38,7 +40,7 @@ use nv_stx_auth::capability::{
     VerifiedCapability,
 };
 use nv_stx_auth::error::AuthError;
-use nv_stx_errors::{Deadline, ErrorCode, NvStxError, RemainingBudget, auz, dm, err, md};
+use nv_stx_errors::{Deadline, ErrorCode, NvStxError, RemainingBudget, auz, dm, err, io, md};
 use nv_stx_kernel::authority::{self, AuthenticatedPeer, LiveAuthority, LocalService};
 use nv_stx_rpc::exec::TargetKind;
 use nv_stx_rpc::proto;
@@ -47,7 +49,7 @@ use nv_stx_rpc::status::RpcStatus;
 use nv_stx_types::context::{ContextClaim, ObjectTarget, RequestContext};
 use nv_stx_types::generation::FencingCounter;
 use nv_stx_types::handle::ByteRange;
-use nv_stx_types::id::{BucketId, InternalGenerationId, NamespaceId, TenantId};
+use nv_stx_types::id::{BucketId, CommitId, InternalGenerationId, NamespaceId, TenantId};
 use nv_stx_types::name::ObjectKey;
 use nv_stx_types::scope::{BucketScope, NamespaceScope};
 use nv_stx_types::topology::InstanceRef;
@@ -87,6 +89,15 @@ pub(crate) trait ExecAuthority: LiveAuthority + Send + Sync {
         bucket: BucketId,
         key: &ObjectKey,
     ) -> Result<Option<FencingCounter>, ReadFailed>;
+    /// The commit of the version of any kind (an object or a delete marker) at (bucket, key, generation), in a scope
+    /// that owns the bucket: the SEAM-05 W1 point read of a PUT's generation (D9-3 plan §6).
+    fn version_at(
+        &self,
+        scope: &NamespaceScope,
+        bucket: BucketId,
+        key: &ObjectKey,
+        generation: InternalGenerationId,
+    ) -> Result<Option<CommitId>, ReadFailed>;
 }
 
 /// The worker's authority source. `None` refuses every `Dispatch` before anything is decoded (plan §2.1): a
@@ -132,8 +143,10 @@ pub(crate) enum AdmitCheck {
     Authority,
     /// 1.
     Namespace,
-    /// A PUT target (X7).
+    /// Put0: a PUT with no declared length (D9-3a).
     Put,
+    /// w: a PUT's generation already names a version (SEAM-05 W1).
+    Generation,
     /// a.
     Route,
     /// c.
@@ -236,6 +249,33 @@ fn capability_invalid(check: AdmitCheck) -> Refused {
     )
 }
 
+/// Where row w's security event says it came from.
+const W1_ORIGIN: &str = "nv-stx-storage/exec.w1";
+
+/// Row w: the PUT's generation already names a version (SEAM-05 W1, D9-3 plan §6.1). Never retried.
+fn generation_exists(ctx: &RequestContext, generation: InternalGenerationId) -> Refused {
+    let e = refused(
+        AdmitCheck::Generation,
+        RpcStatus::Internal,
+        io::IO_GENERATION_EXISTS,
+        false,
+    );
+    // SEAM-05 INV-IO-54: a PUT naming a committed version's generation is refused at W1 and logged as a security event
+    // with X5-b2's field set: the request, the generation and the error, never the key, the bucket or token bytes
+    // (SEAM-18 INV-TEL-10). Not audit: no SEAM-18 kind exists for it (SEAM-05 §6)
+    tracing::error!(
+        request_id = %ctx.request_id(),
+        generation = %generation,
+        err.code = %e.error.code(),
+        err.kind = e.error.kind().public_code(),
+        err.retry = e.error.retry().name(),
+        err.effect = e.error.effect().name(),
+        origin = W1_ORIGIN,
+        "exec.w1: the PUT's generation already names a version; refused (security event)"
+    );
+    e
+}
+
 fn id16(b: &[u8]) -> Option<[u8; 16]> {
     <[u8; 16]>::try_from(b).ok()
 }
@@ -283,6 +323,26 @@ pub(crate) struct Admitted {
     pub(crate) grant: u64,
     /// The recorded dedupe entry.
     pub(crate) dedupe: DedupeKey,
+    /// What the `Dispatch` names, by kind.
+    pub(crate) target: AdmittedTarget,
+}
+
+/// The target an admitted `Dispatch` names, by kind (D9-3 plan §4).
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) enum AdmittedTarget {
+    /// A GET of `ReadTarget.generation`.
+    Read {
+        /// The generation read.
+        generation: InternalGenerationId,
+    },
+    /// A PUT. `generation` is the decoded `PutTarget.generation`, the lb-minted one the token was checked against: the
+    /// only source the publication reads, never the token's own value (SEAM-05 INV-IO-54).
+    Put {
+        /// The generation the PUT publishes.
+        generation: InternalGenerationId,
+        /// The decoded length the PUT declares.
+        declared_len: u64,
+    },
 }
 
 /// The outcome of a `Dispatch` that passed every check.
@@ -495,20 +555,27 @@ pub(crate) fn admit(
     if !s.peer.authorizes(&scope.namespace) {
         return Err(concealed(AdmitCheck::Namespace));
     }
-    // Put: D9-1 is GET-only (XO X7); straight after row 1, so a PUT reads no live authority and consumes no grant
-    if kind == TargetKind::Put {
-        return Err(refused(
-            AdmitCheck::Put,
-            RpcStatus::MethodUnsupported,
-            err::ERR_UNSUPPORTED,
-            false,
-        ));
-    }
-    let Some(px::target_identity::Kind::Read(target)) =
-        d.target.as_ref().and_then(|t| t.kind.as_ref())
-    else {
-        return Err(structure());
-    };
+    // T: the target by kind (D9-3 plan §4); validate_envelope already tied `kind` to the body's target
+    let (bucket_wire, key_wire, generation_wire, declared_len, target_range) =
+        match (kind, d.target.as_ref().and_then(|t| t.kind.as_ref())) {
+            (TargetKind::Read, Some(px::target_identity::Kind::Read(t))) => {
+                (&t.bucket, &t.key, &t.generation, None, t.range)
+            }
+            (TargetKind::Put, Some(px::target_identity::Kind::Put(t))) => {
+                // Put0: a PUT names its decoded length (the lb always knows it; SEAM-08 §5). Without one it is
+                // refused straight after row 1, so it reads no live authority and consumes no grant
+                let Some(len) = t.declared_len else {
+                    return Err(refused(
+                        AdmitCheck::Put,
+                        RpcStatus::MethodUnsupported,
+                        err::ERR_UNSUPPORTED,
+                        false,
+                    ));
+                };
+                (&t.bucket, &t.key, &t.generation, Some(len), None)
+            }
+            _ => return Err(structure()),
+        };
     // SEAM-08 INV-RPC-24: (a) the route names this worker at its current generation
     let chosen = d
         .route
@@ -540,23 +607,31 @@ pub(crate) fn admit(
         )
     })?;
     // b: SEAM-14 §3.15 steps 1-7 against the request the envelope names
-    let bucket = id16(&target.bucket)
+    let bucket = id16(bucket_wire)
         .and_then(|b| BucketId::from_bytes(b).ok())
         .ok_or_else(structure)?;
-    let key = ObjectKey::from_wire_bytes(&target.key).map_err(|_| structure())?;
-    let generation = id16(&target.generation)
+    let key = ObjectKey::from_wire_bytes(key_wire).map_err(|_| structure())?;
+    // SEAM-08 INV-RPC-37: for a PUT this is `PutTarget.generation`, which validate_target refused when absent, short
+    // or all zeros
+    let generation = id16(generation_wire)
         .and_then(|g| InternalGenerationId::from_bytes(g).ok())
         .ok_or_else(structure)?;
     let object = ObjectIdentity {
         bucket: BucketScope { ns: scope, bucket },
         key,
     };
-    // the range the request touches: the target's, else the claim's authorized range; with neither, nothing to bound
-    let range = match target.range {
-        Some(r) => ByteRange::new(r.start, r.end_exclusive),
-        None => claim.authorized_range,
+    // the range the request touches. A GET: the target's, else the claim's authorized range; with neither, nothing to
+    // bound. A PUT: [0, declared length), which the token's range must contain
+    let range = match (declared_len, target_range) {
+        (Some(len), _) => ByteRange::new(0, len),
+        (None, Some(r)) => ByteRange::new(r.start, r.end_exclusive),
+        (None, None) => claim.authorized_range,
     }
     .ok_or_else(|| capability_invalid(AdmitCheck::Capability))?;
+    let (ops, class) = match declared_len {
+        Some(_) => (CapOps::STAGE, CreditClass::Write),
+        None => (CapOps::READ, CreditClass::Read),
+    };
     let holder = HolderContext {
         key: &s.cap_key,
         instance: s.local.instance,
@@ -565,12 +640,13 @@ pub(crate) fn admit(
         // the bed has no SEAM-06 trusted time; step 4 is monotonic only (plan §7)
         trusted_now_ms: None,
     };
+    // SEAM-14 INV-AUZ-64: step 5 compares PutTarget.generation, never the token's
     let facts = RequestFacts {
         object: &object,
         generation,
         range,
         operation: claim.operation,
-        ops: CapOps::READ,
+        ops,
     };
     let currency = currency::Currency {
         authority: &*source,
@@ -598,7 +674,7 @@ pub(crate) fn admit(
     // envelope's generations (stale)
     let same_object = matches!(
         ctx.object(),
-        Some(ObjectTarget::Unresolved { key, .. }) if key.as_bytes() == target.key.as_slice()
+        Some(ObjectTarget::Unresolved { key, .. }) if key.as_bytes() == key_wire.as_slice()
     );
     if *ctx.scope() != scope
         || ctx.request_id().as_bytes().as_slice() != ids.request_id.as_slice()
@@ -639,7 +715,7 @@ pub(crate) fn admit(
         scope,
         capability_id: *cap.header().capability_id.as_bytes(),
         bucket: *bucket.as_bytes(),
-        key: target.key.clone(),
+        key: key_wire.clone(),
         generation: *generation.as_bytes(),
     };
     // an entry lives admission time + grant_ttl_ms until D9-4 binds it to its stream (SEAM-08 L1108: stream lifetime
@@ -664,14 +740,39 @@ pub(crate) fn admit(
     let expires = received_at
         .checked_add(credits::GRANT_TTL)
         .ok_or_else(|| overload(AdmitCheck::Dedupe))?;
+    // w: SEAM-05 W1, a PUT's generation names no version yet. After rows 1, d, d2 and d3, so the read only touches the
+    // authorized namespace's bucket; after row 2, so a duplicate of an admitted attempt attaches instead (plan §6.2).
+    // W6's expected-absent E2 write stays the authoritative refusal
+    let target = match declared_len {
+        Some(declared_len) => {
+            match source.version_at(&scope, bucket, &object.key, generation) {
+                Ok(None) => {}
+                Ok(Some(_)) => return Err(generation_exists(&ctx, generation)),
+                Err(ReadFailed) => {
+                    return Err(refused(
+                        AdmitCheck::Generation,
+                        RpcStatus::AuthorityUnavailable,
+                        md::MD_AUTHORITY_UNAVAILABLE,
+                        false,
+                    ));
+                }
+            }
+            AdmittedTarget::Put {
+                generation,
+                declared_len,
+            }
+        }
+        None => AdmittedTarget::Read { generation },
+    };
     // e: SEAM-08 INV-RPC-09, the grant is consumed last, so no refusal above spends one
     let grant = match d.credit.as_ref().and_then(|c| c.kind.as_ref()) {
         Some(px::credit_ref::Kind::GrantId(g)) => *g,
         None => return Err(structure()),
     };
+    // the grant's class is the kind's: a Read grant never pays for a PUT, nor a Write grant for a GET
     let what = GrantFor {
         scope,
-        class: CreditClass::Read,
+        class,
         request_id,
         route_attempt: ids.route_attempt,
     };
@@ -687,5 +788,6 @@ pub(crate) fn admit(
         capability: cap,
         grant,
         dedupe,
+        target,
     })))
 }

@@ -79,6 +79,14 @@ fn unsigned() -> FinalValidationPermit {
     }
 }
 
+/// The session peer the permits below were issued by (their `issuer`).
+fn peer() -> InstanceRef {
+    InstanceRef {
+        instance_id: vec![0x12; 16],
+        generation: 1,
+    }
+}
+
 fn signed() -> FinalValidationPermit {
     let mut p = unsigned();
     sign_permit(&mut p, &key()).expect("sign");
@@ -86,12 +94,13 @@ fn signed() -> FinalValidationPermit {
 }
 
 fn check(p: &FinalValidationPermit, keys: &impl PermitKeys) -> Result<(), ExecError> {
-    let (s, x) = (scope(), exec_ref());
+    let (s, x, i) = (scope(), exec_ref(), peer());
     let cx = PermitContext {
         scope: &s,
         exec: &x,
         commit_id: &COMMIT,
         total_len: p.actual_len,
+        issuer: &i,
     };
     verify_permit(p, &cx, keys)
 }
@@ -205,6 +214,25 @@ fn every_auth_defect_is_refused() {
     let mut p = signed();
     p.auth = None;
     assert_eq!(check(&p, &k).map_err(ExecError::name), Err("Missing"));
+    // SEAM-08 §3.28 (0.12): a permit signed under the session key but naming another issuer, or the peer at another
+    // generation, is refused by the binding check (15), before the MAC: the issuer is the session peer
+    type I = fn(&mut InstanceRef);
+    let issuers: &[(&str, I)] = &[
+        ("foreign issuer", |i| i.instance_id = vec![0x13; 16]),
+        ("issuer generation + 1", |i| i.generation += 1),
+    ];
+    for (what, m) in issuers {
+        let mut p = unsigned();
+        m(p.issuer.as_mut().expect("issuer"));
+        sign_permit(&mut p, &k).expect(what);
+        let e = check(&p, &k).expect_err(what);
+        assert_eq!(e, ExecError::PermitBinding { field: "issuer" }, "{what}");
+        assert_eq!(
+            e.status(),
+            crate::status::RpcStatus::PermitMismatch,
+            "{what}"
+        );
+    }
 }
 
 #[test]

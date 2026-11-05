@@ -795,6 +795,9 @@ pub struct PermitContext<'a> {
     pub commit_id: &'a [u8],
     /// `StreamEnd.total_len`.
     pub total_len: u64,
+    /// The permit's issuer as this side knows it: on the worker, the session peer's verified HELLO `instance` (from
+    /// the authenticated session, never from the frame); on the lb, its own instance.
+    pub issuer: &'a proto::InstanceRef,
 }
 
 /// Checks a `FinalValidationPermit`'s structure and its binding to the stream (§3.14), everything but `auth`.
@@ -873,6 +876,11 @@ pub fn validate_permit_binding(
     let i = need(&p.issuer, "issuer")?;
     id(&i.instance_id, "issuer.instance_id")?;
     nonzero(i.generation, "issuer.generation")?;
+    // SEAM-08 INV-RPC-06: the issuer is the session peer (id and generation), so a durable verdict never names an lb
+    // instance that did not issue the permit, and a key that outlives its session still binds to its peer
+    if i != cx.issuer {
+        return Err(ExecError::PermitBinding { field: "issuer" });
+    }
     let a = need(&p.auth, "auth")?;
     bounded(&a.key_ref, 1, MAX_PERMIT_KEY_REF, "auth.key_ref")?;
     bounded(&a.value, 1, MAX_PERMIT_AUTH, "auth.value")?;
