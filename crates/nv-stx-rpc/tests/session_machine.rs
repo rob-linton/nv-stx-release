@@ -750,12 +750,13 @@ fn frames_on_never_opened_streams() {
 }
 
 /// Rule 11: `drain_budget_ms` 0 means "no drain time": the open streams are handed over at the next tick (the
-/// receiver's own budget does not lengthen it); a positive budget still waits.
+/// receiver's own budget does not lengthen it); a positive budget still waits. (0.15: `DRAIN`, since `REVOKED` drains
+/// with budget 0 whatever the frame carries, so it would no longer exercise the sent budget.)
 #[test]
 fn zero_drain_budget_drains_at_the_next_tick() {
     let zero = proto::GoAway {
         last_accepted_stream: 2,
-        reason: GoAwayReason::Revoked.code(),
+        reason: GoAwayReason::Drain.code(),
         drain_budget_ms: 0,
     }
     .encode_to_vec();
@@ -773,7 +774,7 @@ fn zero_drain_budget_drains_at_the_next_tick() {
     );
     let one = proto::GoAway {
         last_accepted_stream: 2,
-        reason: GoAwayReason::Revoked.code(),
+        reason: GoAwayReason::Drain.code(),
         drain_budget_ms: 1,
     }
     .encode_to_vec();
@@ -782,6 +783,80 @@ fn zero_drain_budget_drains_at_the_next_tick() {
     assert!(frame(&mut s, FrameType::GoAway, 0, 0, &one, 100).is_empty());
     assert!(s.poll(100).is_empty());
     assert_eq!(s.phase(), Phase::Draining);
+}
+
+/// Rule 11 (0.15; nv-stx owner ruling, 6 November 2026): `REVOKED` drains with budget 0, enforced by the receiver
+/// whatever `drain_budget_ms` the frame carries. The drain deadline is the GOAWAY's own tick.
+#[test]
+fn revoked_goaway_drains_with_budget_zero_whatever_it_carries() {
+    let revoked = proto::GoAway {
+        last_accepted_stream: 2,
+        reason: GoAwayReason::Revoked.code(),
+        drain_budget_ms: 30_000,
+    }
+    .encode_to_vec();
+    let mut s = ready(8, 4);
+    let id = s.open_stream().unwrap();
+    assert!(frame(&mut s, FrameType::GoAway, 0, 0, &revoked, 100).is_empty());
+    assert_eq!(s.phase(), Phase::Draining);
+    // the deadline is exactly 100: one tick earlier nothing closes, at 100 the open stream is handed over
+    assert!(
+        s.poll(99)
+            .iter()
+            .all(|a| !matches!(a, Action::Close { .. } | Action::Abandoned(_)))
+    );
+    assert_eq!(
+        s.poll(100),
+        vec![
+            Action::Abandoned(vec![id]),
+            Action::Close {
+                status: RpcStatus::DeadlineExceeded
+            }
+        ]
+    );
+}
+
+/// PRESERVE pair of the above: `DRAIN`, the other known reasons and an unknown reason (read as `DRAIN`) with the same
+/// 30 000 ms keep min(sent, `rpc.session_drain_ms`); with a sent 10 000 below the configured 30 000 the minimum is the
+/// sender's.
+#[test]
+fn non_revoked_goaway_keeps_the_minimum_budget() {
+    for reason in [
+        GoAwayReason::Drain.code(),
+        GoAwayReason::AdmissionRefreshFailed.code(),
+        GoAwayReason::CapKeyRotation.code(),
+        99,
+    ] {
+        for (sent, deadline) in [(30_000u32, 30_100u64), (10_000, 10_100)] {
+            let g = proto::GoAway {
+                last_accepted_stream: 2,
+                reason,
+                drain_budget_ms: sent,
+            }
+            .encode_to_vec();
+            let mut s = ready(8, 4);
+            let id = s.open_stream().unwrap();
+            assert!(frame(&mut s, FrameType::GoAway, 0, 0, &g, 100).is_empty());
+            for t in [100, deadline - 1] {
+                assert!(
+                    s.poll(t)
+                        .iter()
+                        .all(|a| !matches!(a, Action::Close { .. } | Action::Abandoned(_))),
+                    "reason {reason} sent {sent} at {t}"
+                );
+            }
+            assert_eq!(
+                s.poll(deadline),
+                vec![
+                    Action::Abandoned(vec![id]),
+                    Action::Close {
+                        status: RpcStatus::DeadlineExceeded
+                    }
+                ],
+                "reason {reason} sent {sent}"
+            );
+        }
+    }
 }
 
 // The SESSION_ERROR body (§3.6 rule 13, SEAM-08 0.4).

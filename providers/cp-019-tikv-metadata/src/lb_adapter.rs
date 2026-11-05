@@ -223,7 +223,8 @@ pub trait GuardStandIns: seal::Sealed + Send + Sync {
 pub struct PrincipalFacts {
     /// SEAM-02 §3.6 `PrincipalKind`.
     pub kind: PrincipalKind,
-    /// SEAM-02 §3.6 `PrincipalHome`. Passed through: the kernel refuses a tenant home outside its tenant (INV-DM-30).
+    /// SEAM-02 §3.6 `PrincipalHome`. Passed through, except that `lookup_credential` answers a tenant home outside the
+    /// endpoint's tenant as an unknown key (defence in depth); the kernel refuses one too (INV-DM-30).
     pub home: PrincipalHome,
     /// `Active` only when the principal and its membership in the namespace are both `Active`.
     pub membership: MembershipFact,
@@ -814,26 +815,38 @@ where
 
     /// (SEAM-03 0.32) The derived credential's principal's facts in the endpoint's namespace: the
     /// [`GuardStandIns::principal_facts`] row of `scope` (never a caller-named scope), copied whatever its membership.
-    /// No row is exactly the unknown-key refusal (the one `derive` gives a key with no record).
+    /// No row is exactly the unknown-key refusal (the one `derive` gives a key with no record), and so is a row whose
+    /// home is another tenant than the endpoint's (corruption, refused in depth; post-gate delta of 6 November 2026).
     fn facts_of(
         &self,
         scope: &NamespaceScope,
         principal: &PrincipalId,
         endpoint: &EndpointId,
     ) -> Result<PrincipalFacts, NvStxError> {
-        self.ports
-            .guards
-            .principal_facts(scope, principal)
-            .ok_or_else(|| {
-                // a state, not corruption: the principal is not (or no longer) mirrored in this namespace. No alarm;
-                // the endpoint only, never the key
-                tracing::debug!(
-                    endpoint = ?endpoint,
-                    "md.lb_adapter: no principal facts in the endpoint's namespace; answered as an unknown key"
-                );
-                // SEAM-14 INV-AUZ-18: the same code path and bytes as an access key with no 0x08 record (no oracle)
-                auth_error(AuthError::CredentialUnknown)
-            })
+        let Some(facts) = self.ports.guards.principal_facts(scope, principal) else {
+            // a state, not corruption: the principal is not (or no longer) mirrored in this namespace. No alarm;
+            // the endpoint only, never the key
+            tracing::debug!(
+                endpoint = ?endpoint,
+                "md.lb_adapter: no principal facts in the endpoint's namespace; answered as an unknown key"
+            );
+            // SEAM-14 INV-AUZ-18: the same code path and bytes as an access key with no 0x08 record (no oracle)
+            return Err(auth_error(AuthError::CredentialUnknown));
+        };
+        if let PrincipalHome::Tenant(home) = facts.home
+            && home != scope.tenant
+        {
+            // SEAM-02 INV-DM-30: a namespace's mirror never homes a principal in another tenant; such a row is
+            // corruption (the fixture and the bed source refuse to hold one), so it alarms. The endpoint only, never
+            // the key, the principal or either tenant
+            tracing::warn!(
+                endpoint = ?endpoint,
+                "md.lb_adapter: principal facts homed in another tenant; answered as an unknown key"
+            );
+            // SEAM-14 INV-AUZ-18: refused exactly as an access key with no 0x08 record (no oracle)
+            return Err(auth_error(AuthError::CredentialUnknown));
+        }
+        Ok(facts)
     }
 
     /// The `0x08` record of `akid` under `scope`, read in one snapshot, as SEAM-14's record (§3.6.11 R17). A stored

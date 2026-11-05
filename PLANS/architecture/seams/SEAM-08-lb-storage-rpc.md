@@ -518,6 +518,13 @@ Rules:
     - The receiver's streams above the mark were never processed and are safe to reselect (§3.17). It drains within
       min(the sender's budget, its own `rpc.session_drain_ms`). A `drain_budget_ms` of 0 means no drain time: the open
       streams are handed over at the receiver's next tick (for example on `REVOKED`).
+    - [PROPOSED] (0.15; nv-stx owner ruling, 6 November 2026) `REVOKED` (4) has drain budget 0, and the **receiver**
+      enforces it whatever `drain_budget_ms` the frame carries: its drain deadline is the GOAWAY's own tick. The
+      sender SHOULD send 0, but the receiver never relies on it. A `PUBLISH` in flight when the session is revoked is
+      re-run on another session, and that re-run is SEAM-14 INV-AUZ-30's next bounded revalidation, so it fails
+      closed. `DRAIN` and every other reason keep the budget above, min(the sender's budget,
+      `rpc.session_drain_ms`). The `CapRevoke` frame and the `ExecutionGeneration` draw rule are owed to this seam's
+      next version (text only here).
     - `reason` 0 is `PROTOCOL_VIOLATION`. A mark naming a stream the receiver never opened is `PROTOCOL_VIOLATION`.
     - A later GOAWAY may lower the mark, never raise it, and the shortest budget applies. The sender therefore encodes
       the lowest mark it has sent, even after a REQUEST it ignored above that mark.

@@ -491,6 +491,33 @@ fn deny_no_facts_answers_byte_identically_to_an_unknown_key() {
 }
 
 #[test]
+fn deny_facts_homed_in_another_tenant_answer_byte_identically_to_an_unknown_key() {
+    // (post-gate delta of 6 November 2026, security LOW-2) namespace A (tenant 0x11) mirrors principal 0x50 with a
+    // home in tenant 0x12: corruption (SEAM-02 INV-DM-30), refused in depth exactly as a key with no 0x08 record
+    let foreign_home = Facts(vec![(scope(0x11, 0x22), p50(), local_user_active(0x12))]);
+    let a = adapter_with(store(), foreign_home);
+    let foreign = lookup(&a, &lb(), &request(0x45, 7, AKID)).expect_err("foreign home");
+    let unknown =
+        lookup(&a, &lb(), &request(0x45, 7, "NXZZZZZZZZZZZZZZZZZZ")).expect_err("unknown key");
+    assert_eq!(foreign.code(), auz::AUZ_CREDENTIAL_UNKNOWN);
+    assert_eq!(foreign.code(), unknown.code());
+    assert_eq!(format!("{foreign}"), format!("{unknown}"));
+    assert_eq!(format!("{foreign:?}"), format!("{unknown:?}"));
+    // PRESERVE pairs: the same store and key answer when the home is the endpoint's tenant or the system
+    // (preserve_the_principal_facts_ride_in_the_answer checks the facts carried)
+    let system = PrincipalFacts {
+        kind: PrincipalKind::ServiceAccount,
+        home: PrincipalHome::System,
+        membership: MembershipFact::Active,
+    };
+    for facts in [local_user_active(0x11), system] {
+        let a = adapter_with(store(), Facts(vec![(scope(0x11, 0x22), p50(), facts)]));
+        let ans = answer_a(&lookup(&a, &lb(), &request(0x45, 7, AKID)).unwrap());
+        assert_eq!(ans.principal_home, facts.home);
+    }
+}
+
+#[test]
 fn deny_the_product_path_holds_no_facts_so_every_key_is_unknown() {
     let a = LbAdapter::new(AdapterPorts {
         endpoints: Endpoints,
