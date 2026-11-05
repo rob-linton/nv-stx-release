@@ -14,8 +14,15 @@
 //! mutation is refused with `TEL_AUDIT_RESERVE_FULL`. A batch's class follows from its operation's type, never from a
 //! caller flag. `LocalOnly`, teardown and recovery batches may spill into the reserve (SEAM-17 §3.13.1).
 //!
-//! Not yet in scope: snapshots and compaction, `audit-` segments, audit events outside a mutation, the
-//! `tel.audit.reserve_tier_changed` event, group commit.
+//! Audit events outside a mutation (t3b; SEAM-19 0.41, interim until t3c's compaction moves them to `audit-` with
+//! their seq): `Store::append_audit_event` writes one codec-checked SEAM-18 J1 event scoped to this node as a one-frame
+//! batch (both batch flags, bit1) in the current `log-` segment, charged to the audit share only, admitted up to
+//! `mutation-floor` and refused at `recovery-floor`; it is the only path for an audit event not tied to a mutation.
+//! A recovery-class batch must carry its own `0x0100` record and a state record. The recovery scan makes a frame
+//! whose bit1 disagrees with its type `ReadOnly`.
+//!
+//! Not yet in scope: snapshots and compaction, `audit-` segments, the `tel.audit.reserve_tier_changed` event, group
+//! commit.
 //!
 //! SEAM-19 INV-DEP-09: a mutation whose state or audit record cannot be persisted is rejected, and read-only
 //! diagnosis remains. Recovery never resets state: a damaged journal becomes `ReadOnly`, never empty.
