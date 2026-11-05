@@ -71,23 +71,40 @@ pub(crate) fn oracle_args(run: OracleRun, features: &[String]) -> Vec<String> {
 /// (the nested `plugins/` workspace excluded, as in `Workspace::feature_packages`) except `default` and the keys of
 /// `layers.toml` `[mint.dev-only]`. Sorted.
 pub(crate) fn non_sealed_features(ws: &Workspace, layers: &Layers) -> Vec<String> {
-    let sealed: BTreeSet<String> = layers.dev_only_grants().into_keys().collect();
+    let sealed = sealed_keys(layers);
     let plugins = ws.root.join("plugins");
     let mut v: Vec<String> = ws
         .pkgs
         .values()
         .filter(|p| !p.dir.starts_with(&plugins))
         .flat_map(|p| {
-            p.features
-                .keys()
-                .filter(|f| f.as_str() != "default")
+            pkg_non_sealed_features(p, &sealed)
+                .into_iter()
                 .map(|f| format!("{}/{f}", p.name))
                 .collect::<Vec<_>>()
         })
-        .filter(|k| !sealed.contains(k))
         .collect();
     v.sort();
     v
+}
+
+/// The `layers.toml` `[mint.dev-only]` keys, `package/feature`.
+pub(crate) fn sealed_keys(layers: &Layers) -> BTreeSet<String> {
+    layers.dev_only_grants().into_keys().collect()
+}
+
+/// SEAM-01 INV-WS-66: one package's non-sealed features, the rule of [`non_sealed_features`] for one package: its
+/// `[features]` keys as cargo metadata lists them, except `default` and every `[mint.dev-only]` key (`sealed`).
+/// Sorted, bare feature names. The seal canary's "wide" configuration enables exactly these on each owner.
+pub(crate) fn pkg_non_sealed_features(
+    p: &crate::workspace::Pkg,
+    sealed: &BTreeSet<String>,
+) -> Vec<String> {
+    p.features
+        .keys()
+        .filter(|f| f.as_str() != "default" && !sealed.contains(&format!("{}/{f}", p.name)))
+        .cloned()
+        .collect()
 }
 
 /// The target directory of the oracle's cargo runs, given the value of `CARGO_TARGET_DIR` (SEAM-01 §3.5): that
@@ -445,7 +462,8 @@ pub fn run_command(root: &Path, args: &[String]) -> Result<bool> {
 }
 
 // ---------------------------------------------------------------------------------------------------------------
-// The seal canary (SEAM-01 0.75 §3.5, INV-WS-66; XO condition (c)): each owner still gates its constructor.
+// The seal canary (SEAM-01 0.75 §3.5, INV-WS-66; XO condition (c)): each owner still gates its constructor, in each
+// of the four sealed configurations {default, every non-sealed owner feature} × {debug assertions on, off}.
 // ---------------------------------------------------------------------------------------------------------------
 
 /// The cfg of the in-package canary rows (`BinPrivate`). No product build sets it; the root manifest's
@@ -480,10 +498,149 @@ impl CanaryRow {
     }
 }
 
+/// The cargo `--config` value of the canary's debug-assertions-off runs. The canary crate and `cargo rustc --profile
+/// check` both build with the `dev` profile, so this reaches every crate of their graphs (proven by the mutants
+/// M-WIDEN-PROF and M-WIDEN-BIN, SEAM-01 0.75 plan §16, not by reasoning).
+pub(crate) const DEBUG_ASSERTIONS_OFF: &str = "profile.dev.debug-assertions=false";
+
+/// One sealed configuration of the seal canary (SEAM-01 INV-WS-66, /check-security HIGH-1 at e06dd2aab): the owner's
+/// features (its defaults, or "wide": every non-sealed feature, [`pkg_non_sealed_features`]) × debug assertions. A
+/// gate that opens on a non-sealed owner feature or on `not(debug_assertions)` compiles the row in one of them.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) struct SealedConfig {
+    /// Every non-sealed feature of each owner on (else the owner's defaults).
+    pub(crate) wide: bool,
+    /// Debug assertions on (the `dev` profile as it is), else off ([`DEBUG_ASSERTIONS_OFF`]).
+    pub(crate) debug_assertions: bool,
+}
+
+/// The four sealed configurations, S1..S4: the 2×2 of the axes the canary controls. Every row must be refused exactly
+/// once in each.
+pub(crate) const SEALED_CONFIGS: [SealedConfig; 4] = [
+    SealedConfig {
+        wide: false,
+        debug_assertions: true,
+    },
+    SealedConfig {
+        wide: true,
+        debug_assertions: true,
+    },
+    SealedConfig {
+        wide: false,
+        debug_assertions: false,
+    },
+    SealedConfig {
+        wide: true,
+        debug_assertions: false,
+    },
+];
+
+impl SealedConfig {
+    /// `S1 (default features, debug assertions on)`, ... in [`SEALED_CONFIGS`] order.
+    pub(crate) fn label(self) -> String {
+        let n = SEALED_CONFIGS
+            .iter()
+            .position(|c| *c == self)
+            .map_or(0, |i| i + 1);
+        format!(
+            "S{n} ({} features, debug assertions {})",
+            if self.wide { "wide" } else { "default" },
+            if self.debug_assertions { "on" } else { "off" }
+        )
+    }
+}
+
+/// One canary cargo run: a sealed configuration, or the unsealed run (the sealed keys on, defaults, debug assertions
+/// on) that proves each canary path real.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) enum CanaryRun {
+    /// Features off, in one configuration.
+    Sealed(SealedConfig),
+    /// Features on.
+    Unsealed,
+}
+
+/// The cargo arguments of one `Lib`-rows canary run (the generated crate): its `wide` and `unsealed` features and
+/// the debug-assertions switch. `ct_ws_76_seal_canary_arguments_are_pinned` pins them.
+pub(crate) fn canary_lib_args(manifest: &Path, target: &Path, run: CanaryRun) -> Vec<String> {
+    let mut args: Vec<String> = ["check", "--offline", MESSAGE_FORMAT, "--manifest-path"]
+        .iter()
+        .map(|s| (*s).to_owned())
+        .collect();
+    args.push(manifest.display().to_string());
+    args.push("--target-dir".to_owned());
+    args.push(target.display().to_string());
+    match run {
+        CanaryRun::Sealed(c) => {
+            if c.wide {
+                args.extend(["--features".to_owned(), "wide".to_owned()]);
+            }
+            if !c.debug_assertions {
+                args.extend(["--config".to_owned(), DEBUG_ASSERTIONS_OFF.to_owned()]);
+            }
+        }
+        CanaryRun::Unsealed => args.extend(["--features".to_owned(), "unsealed".to_owned()]),
+    }
+    args
+}
+
+/// The cargo arguments of one `BinPrivate` canary run: `cargo rustc --profile check` of the owner's bin with the
+/// canary cfg; `wide` is the owner's [`pkg_non_sealed_features`], `sealed_feature` its sealed feature (bare name).
+pub(crate) fn canary_bin_args(
+    owner: &str,
+    bin: &str,
+    target: &Path,
+    run: CanaryRun,
+    sealed_feature: &str,
+    wide: &[String],
+) -> Vec<String> {
+    let mut args: Vec<String> = [
+        "rustc",
+        "--locked",
+        "-p",
+        owner,
+        "--bin",
+        bin,
+        "--profile",
+        "check",
+        MESSAGE_FORMAT,
+        "--target-dir",
+    ]
+    .iter()
+    .map(|s| (*s).to_owned())
+    .collect();
+    args.push(target.display().to_string());
+    match run {
+        CanaryRun::Sealed(c) => {
+            if c.wide && !wide.is_empty() {
+                args.extend(["--features".to_owned(), wide.join(",")]);
+            }
+            if !c.debug_assertions {
+                args.extend(["--config".to_owned(), DEBUG_ASSERTIONS_OFF.to_owned()]);
+            }
+        }
+        CanaryRun::Unsealed => args.extend(["--features".to_owned(), sealed_feature.to_owned()]),
+    }
+    args.extend(["--".to_owned(), "--cfg".to_owned(), CANARY_CFG.to_owned()]);
+    args
+}
+
+/// One sealed run as the verdict reads it.
+#[derive(Debug, Clone)]
+pub(crate) struct SealedRun<'a> {
+    /// The configuration's label ([`SealedConfig::label`]).
+    pub(crate) label: String,
+    /// cargo's success.
+    pub(crate) ok: bool,
+    /// What it reported.
+    pub(crate) messages: &'a Messages,
+}
+
 /// The seal canary's outcome, as the advisory canary's (CT-WS-05).
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub(crate) enum CanaryVerdict {
-    /// Every row failed exactly once with the features off, with an allowed code, and nothing failed with them on.
+    /// Every row failed exactly once in every sealed run, with an allowed code, and nothing failed with the features
+    /// on.
     Pass,
     /// A row compiled with its feature off: the owner's gate is gone.
     ProductFailure(String),
@@ -499,11 +656,14 @@ fn is_closing_line(d: &Diag) -> bool {
         && (d.message.starts_with("aborting due to") || d.message.starts_with("could not compile"))
 }
 
-/// Judges one canary's two runs: `sealed` (features off) and `unsealed` (features on), each (cargo's success, the
-/// messages).
+/// Judges one canary's runs: every `sealed` run (features off, one per [`SEALED_CONFIGS`] entry) and the `unsealed`
+/// run (features on, as (cargo's success, the messages)). A pass needs the unsealed run clean and every sealed run to
+/// refuse each row exactly once with nothing off the rows. A harness problem in any run is a harness failure (NO
+/// DATA), never hidden by another run's result: its message also names any run that compiled a row. Otherwise a row
+/// that compiled in any sealed run is a product failure naming the run and the row.
 pub(crate) fn canary_verdict(
     rows: &[CanaryRow],
-    sealed: (bool, &Messages),
+    sealed: &[SealedRun<'_>],
     unsealed: (bool, &Messages),
 ) -> CanaryVerdict {
     let unsealed_errors: Vec<&Diag> = unsealed.1.errors();
@@ -518,6 +678,36 @@ pub(crate) fn canary_verdict(
                 .join("; ")
         ));
     }
+    if sealed.is_empty() {
+        return CanaryVerdict::HarnessFailure("no sealed run, so nothing was refused".to_owned());
+    }
+    let mut harness = Vec::new();
+    let mut product = Vec::new();
+    for s in sealed {
+        match sealed_run_verdict(rows, (s.ok, s.messages)) {
+            CanaryVerdict::Pass => {}
+            CanaryVerdict::ProductFailure(m) => product.push(format!("{}: {m}", s.label)),
+            CanaryVerdict::HarnessFailure(m) => harness.push(format!("{}: {m}", s.label)),
+        }
+    }
+    if !harness.is_empty() {
+        let mut m = harness.join("; ");
+        if !product.is_empty() {
+            m.push_str(&format!(
+                "; and, in the runs with no harness problem: {}",
+                product.join("; ")
+            ));
+        }
+        return CanaryVerdict::HarnessFailure(m);
+    }
+    if !product.is_empty() {
+        return CanaryVerdict::ProductFailure(product.join("; "));
+    }
+    CanaryVerdict::Pass
+}
+
+/// Judges one sealed run (features off) on its own: (cargo's success, the messages).
+fn sealed_run_verdict(rows: &[CanaryRow], sealed: (bool, &Messages)) -> CanaryVerdict {
     let mut count = vec![0usize; rows.len()];
     let mut real = 0;
     for d in sealed.1.errors() {
@@ -655,11 +845,16 @@ pub(crate) struct CanaryCrate {
     pub(crate) rows: Vec<(crate::layers::DevOnlyConstructor, u64)>,
     /// The `unsealed` feature's entries: the sealed keys of the `Lib` rows, sorted.
     pub(crate) unsealed: Vec<String>,
+    /// The `wide` feature's entries: `<owner>/<feature>` for every non-sealed feature of every `Lib` owner
+    /// ([`pkg_non_sealed_features`]), sorted. Never a `[mint.dev-only]` key, never `default`.
+    pub(crate) wide: Vec<String>,
 }
 
-/// Builds the canary crate from `DEV_ONLY_CONSTRUCTORS` and the owners' directories in `ws`.
-pub(crate) fn canary_crate(ws: &Workspace) -> Result<CanaryCrate> {
+/// Builds the canary crate from `DEV_ONLY_CONSTRUCTORS`, the owners' directories and features in `ws`, and the
+/// `[mint.dev-only]` keys of `layers` (kept out of `wide`).
+pub(crate) fn canary_crate(ws: &Workspace, layers: &Layers) -> Result<CanaryCrate> {
     use crate::layers::{Canary, DEV_ONLY_CONSTRUCTORS};
+    let sealed = sealed_keys(layers);
     let quote = |s: &str| toml::Value::String(s.to_owned()).to_string();
     let mut lib = String::from(
         "//! Generated by `cargo xtask` (SEAM-01 0.75, INV-WS-66): the seal canary. Never committed.\n#![allow(unused)]\n",
@@ -667,6 +862,7 @@ pub(crate) fn canary_crate(ws: &Workspace) -> Result<CanaryCrate> {
     let mut rows = Vec::new();
     let mut deps = std::collections::BTreeMap::new();
     let mut unsealed = BTreeSet::new();
+    let mut wide = BTreeSet::new();
     for r in DEV_ONLY_CONSTRUCTORS {
         let Canary::Lib(path) = r.canary else {
             continue;
@@ -681,6 +877,12 @@ pub(crate) fn canary_crate(ws: &Workspace) -> Result<CanaryCrate> {
             .with_context(|| format!("seal canary: {owner}'s directory is not UTF-8"))?;
         deps.insert(owner, dir.to_owned());
         unsealed.insert(r.feature.to_owned());
+        // SEAM-01 INV-WS-66: the wide configuration, every non-sealed owner feature (never a sealed key)
+        wide.extend(
+            pkg_non_sealed_features(p, &sealed)
+                .into_iter()
+                .map(|f| format!("{owner}/{f}")),
+        );
         let i = rows.len();
         rows.push((*r, lib.lines().count() as u64 + 1));
         lib.push_str(&format!(
@@ -696,19 +898,19 @@ pub(crate) fn canary_crate(ws: &Workspace) -> Result<CanaryCrate> {
         manifest.push_str(&format!("{} = {{ path = {} }}\n", quote(name), quote(dir)));
     }
     let unsealed: Vec<String> = unsealed.into_iter().collect();
+    let wide: Vec<String> = wide.into_iter().collect();
+    let list = |v: &[String]| v.iter().map(|k| quote(k)).collect::<Vec<_>>().join(", ");
     manifest.push_str(&format!(
-        "\n[features]\nunsealed = [{}]\n\n[workspace]\n",
-        unsealed
-            .iter()
-            .map(|k| quote(k))
-            .collect::<Vec<_>>()
-            .join(", ")
+        "\n[features]\nunsealed = [{}]\nwide = [{}]\n\n[workspace]\n",
+        list(&unsealed),
+        list(&wide)
     ));
     Ok(CanaryCrate {
         manifest,
         lib,
         rows,
         unsealed,
+        wide,
     })
 }
 
@@ -797,24 +999,28 @@ fn file_names(root: &Path, file: &Path) -> Vec<String> {
 
 /// Prints and returns one canary's verdict.
 #[allow(clippy::print_stdout)] // CLI report
-fn report(which: &str, rows: &[CanaryRow], sealed: &Messages, v: &CanaryVerdict) -> bool {
-    for r in rows {
-        let hits: Vec<String> = sealed
-            .errors()
-            .into_iter()
-            .filter(|d| r.holds(d))
-            .map(|d| d.code.clone().unwrap_or_else(|| "-".to_owned()))
-            .collect();
-        println!(
-            "seal canary {which}: row {} (line {}): sealed error(s) {hits:?}",
-            r.label, r.line
-        );
+fn report(which: &str, rows: &[CanaryRow], sealed: &[SealedRun<'_>], v: &CanaryVerdict) -> bool {
+    for s in sealed {
+        for r in rows {
+            let hits: Vec<String> = s
+                .messages
+                .errors()
+                .into_iter()
+                .filter(|d| r.holds(d))
+                .map(|d| d.code.clone().unwrap_or_else(|| "-".to_owned()))
+                .collect();
+            println!(
+                "seal canary {which} {}: row {} (line {}): sealed error(s) {hits:?}",
+                s.label, r.label, r.line
+            );
+        }
     }
     match v {
         CanaryVerdict::Pass => {
             println!(
-                "seal canary {which}: pass, {} row(s) each refused once with the sealed features off and compiled with them on",
-                rows.len()
+                "seal canary {which}: pass, {} row(s) each refused once in each of {} sealed configuration(s) and compiled with the sealed features on",
+                rows.len(),
+                sealed.len()
             );
             true
         }
@@ -824,16 +1030,45 @@ fn report(which: &str, rows: &[CanaryRow], sealed: &Messages, v: &CanaryVerdict)
         }
         CanaryVerdict::HarnessFailure(m) => {
             println!("  error: INV-WS-66 seal canary {which}: HARNESS FAILURE (no data): {m}");
-            for d in sealed.errors().iter().take(10) {
-                println!("    sealed: {}", d.short());
+            for s in sealed {
+                for d in s.messages.errors().iter().take(10) {
+                    println!("    sealed {}: {}", s.label, d.short());
+                }
             }
             false
         }
     }
 }
 
+/// Runs every sealed configuration, then the unsealed run, through `run`; returns (each sealed run's label and
+/// output, the unsealed output).
+type RunOut = (bool, Messages);
+fn canary_runs(
+    mut run: impl FnMut(CanaryRun) -> Result<RunOut>,
+) -> Result<(Vec<(String, RunOut)>, RunOut)> {
+    let mut sealed = Vec::new();
+    for c in SEALED_CONFIGS {
+        sealed.push((c.label(), run(CanaryRun::Sealed(c))?));
+    }
+    let unsealed = run(CanaryRun::Unsealed)?;
+    Ok((sealed, unsealed))
+}
+
+/// The verdict's view of [`canary_runs`]' sealed outputs.
+fn sealed_view(sealed: &[(String, RunOut)]) -> Vec<SealedRun<'_>> {
+    sealed
+        .iter()
+        .map(|(label, (ok, m))| SealedRun {
+            label: label.clone(),
+            ok: *ok,
+            messages: m,
+        })
+        .collect()
+}
+
 /// The `ci` step "compile oracle (seal canary)" (SEAM-01 INV-WS-66): the generated crate for the `Lib` rows and the
-/// in-package run of each `BinPrivate` row, each sealed and unsealed. `target`, when given, replaces
+/// in-package run of each `BinPrivate` row, each sealed in every [`SEALED_CONFIGS`] entry and once unsealed. `target`,
+/// when given, replaces
 /// [`target_dir`].
 #[allow(clippy::print_stdout)] // CLI report
 pub fn run_canary(root: &Path, jobs: &Option<String>, target: Option<&Path>) -> Result<bool> {
@@ -863,7 +1098,8 @@ pub fn run_canary(root: &Path, jobs: &Option<String>, target: Option<&Path>) -> 
     }
 
     // the Lib rows: the generated crate, outside the workspace
-    let c = canary_crate(&ws)?;
+    let c = canary_crate(&ws, &layers)?;
+    println!("seal canary (lib rows): wide = {:?}", c.wide);
     let dir = root.join(CANARY_DIR);
     std::fs::create_dir_all(dir.join("src"))?;
     std::fs::write(dir.join("Cargo.toml"), &c.manifest)?;
@@ -883,40 +1119,36 @@ pub fn run_canary(root: &Path, jobs: &Option<String>, target: Option<&Path>) -> 
         .collect();
     let manifest = dir.join("Cargo.toml");
     let mut lock_problems = Vec::new();
-    let mut run_lib = |features: bool| -> Result<(bool, Messages)> {
-        // a fresh copy of the root lock before each run, so both runs resolve from the same locked versions
+    let run_lib = |run: CanaryRun| -> Result<RunOut> {
+        // a fresh copy of the root lock before each run, so every run resolves from the same locked versions
         std::fs::write(dir.join("Cargo.lock"), &root_lock)?;
-        let mut args: Vec<String> = ["check", "--offline", MESSAGE_FORMAT, "--manifest-path"]
-            .iter()
-            .map(|s| (*s).to_owned())
-            .collect();
-        args.push(manifest.display().to_string());
-        args.push("--target-dir".to_owned());
-        args.push(target.display().to_string());
-        if features {
-            args.extend(["--features".to_owned(), "unsealed".to_owned()]);
-        }
-        println!("seal canary (lib rows): cargo {}", args.join(" "));
-        let out = run_json(&mut cargo(root, &args, jobs), features)?;
+        let args = canary_lib_args(&manifest, &target, run);
+        let label = match run {
+            CanaryRun::Sealed(c) => c.label(),
+            CanaryRun::Unsealed => "unsealed".to_owned(),
+        };
+        println!("seal canary (lib rows) {label}: cargo {}", args.join(" "));
+        let out = run_json(&mut cargo(root, &args, jobs), run == CanaryRun::Unsealed)?;
+        // SEAM-01 INV-WS-66: the locked guarantee holds for every run, sealed or not
         match std::fs::read_to_string(dir.join("Cargo.lock")) {
             Ok(l) => {
                 if let Err(p) = lock_is_subset(&root_lock, &l) {
-                    lock_problems.extend(p);
+                    lock_problems.extend(p.into_iter().map(|p| format!("{label}: {p}")));
                 }
             }
-            Err(e) => lock_problems.push(format!("the canary wrote no Cargo.lock: {e}")),
+            Err(e) => lock_problems.push(format!("{label}: the canary wrote no Cargo.lock: {e}")),
         }
         Ok(out)
     };
-    let sealed = run_lib(false)?;
-    let unsealed = run_lib(true)?;
-    let mut v = canary_verdict(&lib_rows, (sealed.0, &sealed.1), (unsealed.0, &unsealed.1));
+    let (sealed, unsealed) = canary_runs(run_lib)?;
+    let view = sealed_view(&sealed);
+    let mut v = canary_verdict(&lib_rows, &view, (unsealed.0, &unsealed.1));
     if !lock_problems.is_empty() {
         v = CanaryVerdict::HarnessFailure(format!(
             "the canary's Cargo.lock is not a subset of the root lock: {lock_problems:?}"
         ));
     }
-    ok &= report("(lib rows)", &lib_rows, &sealed.1, &v);
+    ok &= report("(lib rows)", &lib_rows, &view, &v);
 
     // the BinPrivate rows: the owner's own crate root, compiled with the canary cfg
     for r in DEV_ONLY_CONSTRUCTORS
@@ -931,33 +1163,31 @@ pub fn run_canary(root: &Path, jobs: &Option<String>, target: Option<&Path>) -> 
             codes: BIN_PRIVATE_CODES,
         };
         let feature = r.feature.split_once('/').map_or(r.feature, |(_, f)| f);
-        let run_bin = |features: bool| -> Result<(bool, Messages)> {
-            let mut args: Vec<String> = ["rustc", "--locked", "-p", r.owner(), "--bin", &site.bin]
-                .iter()
-                .map(|s| (*s).to_owned())
-                .collect();
-            args.extend(
-                ["--profile", "check", MESSAGE_FORMAT, "--target-dir"]
-                    .iter()
-                    .map(|s| (*s).to_owned()),
-            );
-            args.push(target.display().to_string());
-            if features {
-                args.extend(["--features".to_owned(), feature.to_owned()]);
-            }
-            args.extend(["--".to_owned(), "--cfg".to_owned(), CANARY_CFG.to_owned()]);
+        let owner = ws
+            .pkgs
+            .get(r.owner())
+            .with_context(|| format!("seal canary: owner {} is no package", r.owner()))?;
+        // SEAM-01 INV-WS-66: the wide configuration, every non-sealed feature of the owner (never a sealed key)
+        let wide = pkg_non_sealed_features(owner, &keys);
+        println!("seal canary (in-package {}): wide = {wide:?}", r.owner());
+        let run_bin = |run: CanaryRun| -> Result<RunOut> {
+            let args = canary_bin_args(r.owner(), &site.bin, &target, run, feature, &wide);
+            let label = match run {
+                CanaryRun::Sealed(c) => c.label(),
+                CanaryRun::Unsealed => "unsealed".to_owned(),
+            };
             println!(
-                "seal canary (in-package {}): cargo {}",
+                "seal canary (in-package {}) {label}: cargo {}",
                 r.owner(),
                 args.join(" ")
             );
-            run_json(&mut cargo(root, &args, jobs), features)
+            run_json(&mut cargo(root, &args, jobs), run == CanaryRun::Unsealed)
         };
-        let sealed = run_bin(false)?;
-        let unsealed = run_bin(true)?;
+        let (sealed, unsealed) = canary_runs(run_bin)?;
+        let view = sealed_view(&sealed);
         let rows = [row];
-        let v = canary_verdict(&rows, (sealed.0, &sealed.1), (unsealed.0, &unsealed.1));
-        ok &= report(&format!("(in-package {})", r.owner()), &rows, &sealed.1, &v);
+        let v = canary_verdict(&rows, &view, (unsealed.0, &unsealed.1));
+        ok &= report(&format!("(in-package {})", r.owner()), &rows, &view, &v);
     }
     Ok(ok)
 }
@@ -1287,7 +1517,7 @@ mod tests {
         ]);
         // PRESERVE
         assert_eq!(
-            canary_verdict(&rows, (false, &good), (true, &clean)),
+            canary_verdict(&rows, &all4(false, &good), (true, &clean)),
             CanaryVerdict::Pass
         );
         // DENY: row 4 compiled with the feature off
@@ -1295,7 +1525,7 @@ mod tests {
             diag(Some("E0599"), Some("src/lib.rs"), Some(3), "no fn for_test"),
             closing.clone(),
         ]);
-        match canary_verdict(&rows, (false, &open), (true, &clean)) {
+        match canary_verdict(&rows, &all4(false, &open), (true, &clean)) {
             CanaryVerdict::ProductFailure(m) => {
                 assert!(m.contains("row4") && !m.contains("row3"), "{m}")
             }
@@ -1303,11 +1533,11 @@ mod tests {
         }
         // every row open, the sealed run green: still a product failure, not a pass
         assert!(matches!(
-            canary_verdict(&rows, (true, &clean), (true, &clean)),
+            canary_verdict(&rows, &all4(true, &clean), (true, &clean)),
             CanaryVerdict::ProductFailure(_)
         ));
         let harness = |sealed: (bool, &Messages), unsealed: (bool, &Messages), what: &str| {
-            match canary_verdict(&rows, sealed, unsealed) {
+            match canary_verdict(&rows, &all4(sealed.0, sealed.1), unsealed) {
                 CanaryVerdict::HarnessFailure(m) => assert!(m.contains(what), "{what}: {m}"),
                 v => panic!("{what}: a harness failure, never {v:?}"),
             }
@@ -1374,9 +1604,158 @@ mod tests {
             ..diag(Some("E0000"), Some("src/lib.rs"), Some(7), "unused")
         });
         assert_eq!(
-            canary_verdict(&rows, (false, &warned), (true, &clean)),
+            canary_verdict(&rows, &all4(false, &warned), (true, &clean)),
             CanaryVerdict::Pass
         );
+
+        // /check-security HIGH-1: every sealed configuration must refuse every row. DENY, one per mutant class: the
+        // row compiles in only S2 (a gate widened by a non-sealed owner feature, M-WIDEN-FEAT), only S3 and S4 (a
+        // gate widened by `not(debug_assertions)`, M-WIDEN-PROF), or only S4; each is a product failure naming that
+        // configuration and the row, never a pass, and the clean configurations are not named.
+        for open_in in [vec![1usize], vec![2, 3], vec![3], vec![0]] {
+            let runs: Vec<SealedRun<'_>> = SEALED_CONFIGS
+                .iter()
+                .enumerate()
+                .map(|(i, c)| SealedRun {
+                    label: c.label(),
+                    ok: false,
+                    messages: if open_in.contains(&i) { &open } else { &good },
+                })
+                .collect();
+            match canary_verdict(&rows, &runs, (true, &clean)) {
+                CanaryVerdict::ProductFailure(m) => {
+                    for (i, c) in SEALED_CONFIGS.iter().enumerate() {
+                        assert_eq!(
+                            m.contains(&c.label()),
+                            open_in.contains(&i),
+                            "{open_in:?}: {m}"
+                        );
+                    }
+                    assert!(m.contains("row4") && !m.contains("row3"), "{m}");
+                }
+                v => panic!("{open_in:?}: a row open in one configuration fails, never {v:?}"),
+            }
+        }
+        // a harness problem in one configuration is NO DATA even when another configuration shows an open row,
+        // and the message still names the open row
+        let runs = vec![
+            SealedRun {
+                label: SEALED_CONFIGS[0].label(),
+                ok: false,
+                messages: &off,
+            },
+            SealedRun {
+                label: SEALED_CONFIGS[1].label(),
+                ok: false,
+                messages: &open,
+            },
+        ];
+        match canary_verdict(&rows, &runs, (true, &clean)) {
+            CanaryVerdict::HarnessFailure(m) => {
+                assert!(
+                    m.contains("off the canary rows") && m.contains("row4"),
+                    "{m}"
+                )
+            }
+            v => panic!("a harness problem is never hidden: {v:?}"),
+        }
+        // no sealed run at all proves nothing
+        assert!(matches!(
+            canary_verdict(&rows, &[], (true, &clean)),
+            CanaryVerdict::HarnessFailure(_)
+        ));
+        // the labels: four distinct configurations, the 2×2 of the two axes, in S1..S4 order
+        let labels: Vec<String> = SEALED_CONFIGS.iter().map(|c| c.label()).collect();
+        assert_eq!(
+            labels,
+            s(&[
+                "S1 (default features, debug assertions on)",
+                "S2 (wide features, debug assertions on)",
+                "S3 (default features, debug assertions off)",
+                "S4 (wide features, debug assertions off)",
+            ])
+        );
+    }
+
+    /// Every sealed configuration with the same output.
+    fn all4(ok: bool, m: &Messages) -> Vec<SealedRun<'_>> {
+        SEALED_CONFIGS
+            .iter()
+            .map(|c| SealedRun {
+                label: c.label(),
+                ok,
+                messages: m,
+            })
+            .collect()
+    }
+
+    /// CT-WS-76 (INV-WS-66, /check-security HIGH-1): the canary's cargo arguments. S2 and S4 enable the wide set (the
+    /// crate's `wide` feature; the bin owner's non-sealed features), S3 and S4 turn debug assertions off with
+    /// `--config profile.dev.debug-assertions=false`, S1 is the bare sealed run; no sealed run names a sealed feature
+    /// or `unsealed`; the unsealed run is the only one with it, at debug assertions on. DENY for the bin: a wide list
+    /// never adds the sealed feature (it is not in the list the owner's rule gives, see the rows test).
+    #[test]
+    fn ct_ws_76_seal_canary_arguments_are_pinned() {
+        let m = Path::new("/r/target/xtask/seal-canary/Cargo.toml");
+        let t = Path::new("/t");
+        let base = s(&[
+            "check",
+            "--offline",
+            "--message-format=json",
+            "--manifest-path",
+            "/r/target/xtask/seal-canary/Cargo.toml",
+            "--target-dir",
+            "/t",
+        ]);
+        let feat = |v: &[String], f: &str| v.windows(2).any(|w| w[0] == "--features" && w[1] == f);
+        let da_off = |v: &[String]| {
+            v.windows(2)
+                .any(|w| w[0] == "--config" && w[1] == DEBUG_ASSERTIONS_OFF)
+        };
+        assert_eq!(DEBUG_ASSERTIONS_OFF, "profile.dev.debug-assertions=false");
+        for c in SEALED_CONFIGS {
+            let a = canary_lib_args(m, t, CanaryRun::Sealed(c));
+            assert_eq!(&a[..base.len()], base.as_slice(), "{}", c.label());
+            assert_eq!(feat(&a, "wide"), c.wide, "{}: {a:?}", c.label());
+            assert_eq!(da_off(&a), !c.debug_assertions, "{}: {a:?}", c.label());
+            assert!(!a.iter().any(|x| x == "unsealed"), "{a:?}");
+            assert_eq!(
+                a.len(),
+                base.len() + 2 * usize::from(c.wide) + 2 * usize::from(!c.debug_assertions)
+            );
+        }
+        let u = canary_lib_args(m, t, CanaryRun::Unsealed);
+        assert_eq!(u[base.len()..], s(&["--features", "unsealed"]));
+
+        let wide = s(&["generic", "x"]);
+        for c in SEALED_CONFIGS {
+            let a = canary_bin_args(
+                "nv-stx-agent",
+                "nv-stx-agent",
+                t,
+                CanaryRun::Sealed(c),
+                "bed-probe-root",
+                &wide,
+            );
+            assert_eq!(feat(&a, "generic,x"), c.wide, "{}: {a:?}", c.label());
+            assert_eq!(da_off(&a), !c.debug_assertions, "{}: {a:?}", c.label());
+            assert!(!a.iter().any(|x| x.contains("bed-probe-root")), "{a:?}");
+            assert_eq!(a[a.len() - 3..], s(&["--", "--cfg", CANARY_CFG]), "{a:?}");
+            let dashdash = a.iter().position(|x| x == "--").expect("--");
+            assert!(
+                a.iter()
+                    .position(|x| x == "--config")
+                    .is_none_or(|i| i < dashdash),
+                "--config is cargo's, before `--`: {a:?}"
+            );
+            assert_eq!(a[..4], s(&["rustc", "--locked", "-p", "nv-stx-agent"]));
+            assert!(a.windows(2).any(|w| w[0] == "--profile" && w[1] == "check"));
+        }
+        // an owner with no non-sealed feature: S2 names no empty --features
+        let a = canary_bin_args("o", "o", t, CanaryRun::Sealed(SEALED_CONFIGS[1]), "f", &[]);
+        assert!(!a.iter().any(|x| x == "--features"), "{a:?}");
+        let u = canary_bin_args("o", "o", t, CanaryRun::Unsealed, "f", &wide);
+        assert!(feat(&u, "f") && !da_off(&u), "{u:?}");
     }
 
     /// CT-WS-76 (INV-WS-66): the canary rows on the real tree. Every `Lib` path is the owner crate's and ends in
@@ -1472,7 +1851,7 @@ mod tests {
             "{check_cfg:?}"
         );
         // the generated crate
-        let c = canary_crate(&ws).expect("the canary crate builds");
+        let c = canary_crate(&ws, &layers).expect("the canary crate builds");
         assert_eq!(c.rows.len(), lib_rows);
         let lines: Vec<&str> = c.lib.lines().collect();
         let fns = lines.iter().filter(|l| l.starts_with("pub fn r")).count();
@@ -1513,6 +1892,112 @@ mod tests {
             unsealed,
             c.unsealed.iter().map(String::as_str).collect::<Vec<_>>()
         );
+
+        // /check-security HIGH-1: the `wide` feature lists exactly every non-sealed feature of every Lib owner.
+        // A second source: each owner's manifest read as TOML (its [features] keys, plus an implicit feature for an
+        // optional [dependencies] entry no `dep:` names), minus `default` and the [mint.dev-only] keys.
+        let features = m["features"].as_table().expect("[features]");
+        assert_eq!(
+            features.keys().map(String::as_str).collect::<Vec<_>>(),
+            vec!["unsealed", "wide"],
+            "the canary crate declares exactly its two features"
+        );
+        let wide: Vec<&str> = features["wide"]
+            .as_array()
+            .expect("wide")
+            .iter()
+            .filter_map(|v| v.as_str())
+            .collect();
+        assert_eq!(wide, c.wide.iter().map(String::as_str).collect::<Vec<_>>());
+        let mut want_wide = BTreeSet::new();
+        for name in deps.keys() {
+            let t: toml::Table = toml::from_str(
+                &std::fs::read_to_string(ws.pkgs[name].dir.join("Cargo.toml"))
+                    .expect("owner manifest (harness)"),
+            )
+            .expect("owner manifest parses");
+            let declared = t
+                .get("features")
+                .and_then(|f| f.as_table())
+                .cloned()
+                .unwrap_or_default();
+            let named_dep = |d: &str| {
+                declared.values().any(|v| {
+                    v.as_array()
+                        .is_some_and(|a| a.iter().any(|e| e.as_str() == Some(&format!("dep:{d}"))))
+                })
+            };
+            let implicit: Vec<String> = t
+                .get("dependencies")
+                .and_then(|d| d.as_table())
+                .into_iter()
+                .flatten()
+                .filter(|(_, v)| v.get("optional").and_then(|o| o.as_bool()) == Some(true))
+                .map(|(k, _)| k.clone())
+                .filter(|k| !named_dep(k))
+                .collect();
+            for f in declared.keys().cloned().chain(implicit) {
+                let k = format!("{name}/{f}");
+                if f != "default" && !keys.contains(&k) {
+                    want_wide.insert(k);
+                }
+            }
+        }
+        assert_eq!(
+            c.wide,
+            want_wide.into_iter().collect::<Vec<_>>(),
+            "wide is every non-sealed feature of the Lib owners"
+        );
+        // DENY: no sealed key and no `default` in wide (identity's sealed `bed-test-pki` chains to the non-sealed
+        // `bed-files`, which is in; the sealed key itself is not)
+        for k in &c.wide {
+            assert!(!keys.contains(k), "{k} is sealed and never in wide");
+            assert!(!k.ends_with("/default"), "{k}");
+        }
+        for k in [
+            "nv-stx-kernel/object",
+            "nv-stx-kernel/keys",
+            "nv-stx-identity/bed-files",
+            "nv-stx-cp-019-tikv-metadata/bed-config-source",
+        ] {
+            assert!(
+                c.wide.iter().any(|w| w == k),
+                "{k} is a real non-sealed owner feature: {:?}",
+                c.wide
+            );
+        }
+        // DENY on a synthetic Layers: a sealed key among an owner's features leaves wide, and only it
+        let extra = "nv-stx-kernel/object";
+        let mut more = layers.clone();
+        more.mint
+            .get_mut("dev-only")
+            .and_then(|t| t.as_table_mut())
+            .expect("[mint.dev-only]")
+            .insert(extra.to_owned(), toml::Value::Array(Vec::new()));
+        let c2 = canary_crate(&ws, &more).expect("the canary crate builds");
+        assert!(!c2.wide.iter().any(|k| k == extra), "{:?}", c2.wide);
+        assert_eq!(c2.wide.len() + 1, c.wide.len());
+        assert!(
+            !c2.manifest.contains(&format!("\"{extra}\"")),
+            "{}",
+            c2.manifest
+        );
+        // the BinPrivate owner's wide list: its non-sealed features, never its sealed one
+        let agent_wide = pkg_non_sealed_features(&ws.pkgs[agent.owner()], &keys);
+        assert_eq!(agent_wide, s(&["generic"]));
+        let sealed_more = sealed_keys(&{
+            let mut l = layers.clone();
+            l.mint
+                .get_mut("dev-only")
+                .and_then(|t| t.as_table_mut())
+                .expect("[mint.dev-only]")
+                .insert(
+                    "nv-stx-agent/generic".to_owned(),
+                    toml::Value::Array(Vec::new()),
+                );
+            l
+        });
+        assert!(pkg_non_sealed_features(&ws.pkgs[agent.owner()], &sealed_more).is_empty());
     }
 
     const ROOT_LOCK: &str = r#"version = 4
