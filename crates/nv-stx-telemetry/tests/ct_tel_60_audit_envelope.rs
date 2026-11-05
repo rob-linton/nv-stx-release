@@ -333,6 +333,22 @@ impl Flat {
                     f.e(&format!("{p}to_tier"), x.to_tier);
                     f.e(&format!("{p}reserve"), x.reserve);
                 }
+                Some(Details::IoObjectPublished(x)) => {
+                    let p = f.m("details.io_object_published");
+                    f.b(&format!("{p}commit_id"), &x.commit_id);
+                    f.b(&format!("{p}internal_generation"), &x.internal_generation);
+                    f.s(&format!("{p}public_version_id"), &x.public_version_id);
+                    f.u(&format!("{p}version_seq"), x.version_seq);
+                }
+                Some(Details::RpcRequestRejected(x)) => {
+                    let p = f.m("details.rpc_request_rejected");
+                    f.e(&format!("{p}reason"), x.reason);
+                    f.b(&format!("{p}peer_node_id"), &x.peer_node_id);
+                    f.t(&format!("{p}peer_verified"), x.peer_verified);
+                    f.b(&format!("{p}first_request_id"), &x.first_request_id);
+                    f.b(&format!("{p}last_request_id"), &x.last_request_id);
+                    f.u(&format!("{p}folded"), x.folded);
+                }
                 None => {}
             }
         }
@@ -551,8 +567,8 @@ fn ct_tel_60_registry_rows_and_unknown_rendering() {
         assert_eq!(KindName(k.code).to_string(), k.name);
     }
     assert_eq!(
-        KindName(0x000F_0001).to_string(),
-        "unknown(0x000f0001)",
+        KindName(0x0010_0001).to_string(),
+        "unknown(0x00100001)",
         "never a guessed name"
     );
     assert!(

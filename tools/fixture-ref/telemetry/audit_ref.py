@@ -393,6 +393,35 @@ def validate(ev):
     elif "production" not in md:
         raise Reject("Mode")
     need(utf8len(ev.get("reason", "")) <= 512, "reason")
+    kind_rules(ev)
+
+
+K_REJECTED = 0x000F0001
+FORGED_PEER = 5
+
+
+def kind_rules(ev):
+    """0.15: rpc.request.rejected names nothing of the refused request beyond its RequestId (INV-TEL-55)."""
+    if ev.get("kind_code") != K_REJECTED:
+        return
+    node = lambda s: s is not None and s.get("kind", 0) == 2  # noqa: E731
+    need(node(ev.get("stream", {}).get("scope")), "stream.scope")
+    t = ev.get("target", {})
+    need(node(t.get("scope")), "target.scope")
+    need(not t.get("resource_kind", "") and not t.get("resource_id", b""), "target.resource")
+    need("denied" in ev.get("outcome", {}), "outcome")
+    need(id16(ev.get("request_id", b"")), "request_id")
+    need(not ev.get("operation_id", b"") and not ev.get("idempotency_digest", b""), "correlation")
+    need(not ev.get("reason", "") and all(ev.get(f) is None for f in
+                                          ("diff", "revisions", "effective_permissions", "extension")),
+         "rpc.request.rejected fields")
+    r = ev.get("details", {}).get("rpc_request_rejected")
+    if r is None:
+        raise Reject("Missing(details)")
+    forged = r.get("reason", 0) == FORGED_PEER
+    verified = r.get("peer_verified", False)
+    a = ev.get("actor", {})
+    need(("system" in a and not forged and verified) or ("local_peer" in a and forged and not verified), "actor")
 
 
 def registry():
@@ -433,6 +462,17 @@ def validate_member(name, m):
         f, t = m.get("from_tier", 0), m.get("to_tier", 0)
         need(f in (1, 2, 3, 4) and t in (1, 2, 3, 4) and f != t, "details.tier")
         need(m.get("reserve", 0) in range(1, 8), "details.reserve")
+    elif name == "io_object_published":
+        need(id16(m.get("commit_id", b"")), "details.commit_id")
+        need(id16(m.get("internal_generation", b"")), "details.internal_generation")
+        need(1 <= utf8len(m.get("public_version_id", "")) <= 27, "details.public_version_id")
+        need(m.get("version_seq", 0) >= 1, "details.version_seq")
+    elif name == "rpc_request_rejected":
+        need(m.get("reason", 0) in range(1, 6), "details.reason")
+        peer = m.get("peer_node_id", b"")
+        need(id16(peer) if m.get("peer_verified", False) else opt_len(peer, 16), "details.peer_node_id")
+        need(id16(m.get("first_request_id", b"")) and id16(m.get("last_request_id", b"")), "details.request_id")
+        need(m.get("folded", 0) >= 1, "details.folded")
 
 
 def decode_event(b):
@@ -514,6 +554,16 @@ K_S3_ALLOWED, K_S3_DENIED = 0x00010001, 0x00010002
 BUCKET = bytes.fromhex("626b0000000000000000000000000009")
 GET_OBJECT = 21  # nv_stx_s3::op::S3OperationId::GetObject
 NODE_SCOPE = {"kind": 2, "node_id": NODE}
+# 0.15
+K_PUBLISHED = 0x00020001
+PUT_OBJECT = 20  # nv_stx_s3::op::S3OperationId::PutObject
+COMMIT = bytes.fromhex("636d000000000000000000000000000a")
+GENERATION = bytes.fromhex("6765000000000000000000000000000b")
+PEER = bytes.fromhex("6e64000000000000000000000000000c")
+REQ2 = bytes.fromhex("7271000000000000000000000000000d")
+REQ3 = bytes.fromhex("7271000000000000000000000000000e")
+EXEC_DISPATCH = 0x0103  # SEAM-08 0.13 §3.26: service 1 EXEC x 0x100 + method 3 Dispatch
+PRE_DISPATCH = 0xFF00  # SEAM-08 0.13 §3.26: the reserved code of a rejection before a method is decoded
 
 
 def eid(n):
@@ -570,6 +620,38 @@ def goldens():
               details={"tel_audit_reserve_tier_changed": {"from_tier": 2, "to_tier": 3, "reserve": 2}},
               request_id=b"")
     g["kind-reserve-tier-changed"] = ev
+    # 0.15: io.object.published, the T1 publication record in the namespace stream (SEAM-05 E11)
+    ns_stream = {"kind": 4, "tenant_id": TENANT, "namespace_id": NAMESPACE}
+    ev = base(19, K_PUBLISHED)
+    ev.update(stream={"scope": dict(ns_stream), "stream_kind": 1, "partition": b"\x00\x07"},
+              source={"live": {"node_id": NODE, "service": "storage", "boot_epoch": 2}},
+              actor={"principal": {"principal_id": PRINCIPAL, "realm": "s3", "authn_method": "sigv4"}},
+              target={"scope": dict(ns_stream), "resource_kind": "bucket", "resource_id": BUCKET},
+              action=PUT_OBJECT, trace_id=REQ,
+              details={"io_object_published": {"commit_id": COMMIT, "internal_generation": GENERATION,
+                                               "public_version_id": "null", "version_seq": 1}})
+    g["kind-io-object-published"] = ev
+    # 0.15: rpc.request.rejected from an admitted lb (a system actor naming its verified role), first in its window
+    ev = base(20, K_REJECTED)
+    ev.update(stream={"scope": dict(NODE_SCOPE), "stream_kind": 3},
+              source={"live": {"node_id": NODE, "service": "storage", "boot_epoch": 2}},
+              actor={"system": {"service": "nv-stx-lb"}}, target={"scope": dict(NODE_SCOPE)},
+              action=EXEC_DISPATCH, outcome={"denied": {"reason": "AUZ_CAPABILITY_INVALID"}},
+              details={"rpc_request_rejected": {"reason": 1, "peer_node_id": PEER, "peer_verified": True,
+                                                "first_request_id": REQ, "last_request_id": REQ, "folded": 1}})
+    g["kind-rpc-request-rejected"] = ev
+    # its window's summary: 59 more, the first and last RequestId they cover (§3.7 "Rejection folding")
+    ev = _copy(g["kind-rpc-request-rejected"])
+    ev.update(event_id=eid(21), occurred_unix_ns=T0 + 21, request_id=REQ2)
+    ev["details"]["rpc_request_rejected"].update(first_request_id=REQ2, last_request_id=REQ3, folded=59)
+    g["rpc-request-rejected-summary"] = ev
+    # a forged local peer refused at accept: local_peer actor, claimed NodeId unverified, PRE_DISPATCH action
+    ev = _copy(g["kind-rpc-request-rejected"])
+    ev.update(event_id=eid(22), occurred_unix_ns=T0 + 22,
+              actor={"local_peer": {"uid": 998, "gid": 998, "pid": 5150, "loginuid": 4294967295}},
+              action=PRE_DISPATCH, outcome={"denied": {"reason": "ID_ROLE_MISMATCH"}})
+    ev["details"]["rpc_request_rejected"].update(reason=5, peer_verified=False)
+    g["rpc-request-rejected-forged-peer"] = ev
     # every outcome (succeeded and denied above)
     ev = base(5)
     ev["outcome"] = {"failed": {"error_code": "MGT_LOCAL_PERSIST_FAILED"}}
@@ -644,7 +726,7 @@ def goldens():
               action=GET_OBJECT, outcome={"denied": {"reason": "AUZ_CREDENTIAL_UNKNOWN"}}, trace_id=REQ)
     g["s3-access-denied-unknown-key"] = ev
     # unknown kinds are kept and rendered unknown(<code>)
-    ev = base(12, 0x000F0001)
+    ev = base(12, 0x00100001)  # 0x000F0001 until 0.15 registered it as rpc.request.rejected
     g["unknown-kind"] = ev
     ev = base(13, 0x00080001)
     ev["details"] = {"__raw__": key(0x00080001, 2) + bytes([2, 0x08, 0x01])}
@@ -699,7 +781,7 @@ def refusals(g):
     mutate("refuse-details-mismatch", "kind-claim-renewed", "DetailsMismatch",
            lambda e: e.update(details=refused()))
     mutate("refuse-details-unknown-member-mismatch", "unknown-kind", "DetailsMismatch",
-           lambda e: e.update(details={"__raw__": key(0x000F0002, 2) + b"\x00"}))
+           lambda e: e.update(details={"__raw__": key(0x00100002, 2) + b"\x00"}))
     mutate("refuse-details-empty", "kind-claim-renewed", "DetailsMismatch", lambda e: e.update(details={}))
     mutate("refuse-details-missing", "kind-claim-renewed", "Missing(details)", lambda e: e.pop("details"))
     mutate("refuse-details-generation-zero", "kind-claim-renewed", "Invalid(details.secret_generation)",
@@ -721,13 +803,62 @@ def refusals(g):
     # singular fields (§3.5): a second kind code (each alone valid), a second actor, a repeated sub-message field (prost
     # would merge it, a replacing decoder would not), a second member of one oneof
     mutate("refuse-duplicate-kind-code", "unknown-kind", "Malformed",
-           lambda e: e.update(__raw__=key(3, 0) + varint(0x000F0002)))
+           lambda e: e.update(__raw__=key(3, 0) + varint(0x00100002)))
     mutate("refuse-duplicate-actor", "kind-claim-renewed", "Malformed",
            lambda e: e.update(__raw__=field_bytes(8, encode("Actor", {"anonymous": {}}))))
     mutate("refuse-duplicate-stream-scope", "kind-claim-renewed", "Malformed",
            lambda e: e["stream"].update(__raw__=field_bytes(1, encode("TelemetryScope", {"kind": 1}))))
     mutate("refuse-oneof-two-members", "kind-claim-renewed", "Malformed",
            lambda e: e["actor"].update(__raw__=field_bytes(5, b"")))
+    # 0.15, CT-TEL-61 (INV-TEL-55): rpc.request.rejected carries nothing of the request beyond its RequestId
+    ns_scope = {"kind": 4, "tenant_id": TENANT, "namespace_id": NAMESPACE}
+    rej = "kind-rpc-request-rejected"
+    mutate("refuse-rejected-namespace-stream", rej, "Invalid(stream.scope)",
+           lambda e: e["stream"].update(scope=dict(ns_scope)))
+    mutate("refuse-rejected-namespace-target", rej, "Invalid(target.scope)",
+           lambda e: e["target"].update(scope=dict(ns_scope)))
+    mutate("refuse-rejected-target-bucket", rej, "Invalid(target.resource)",
+           lambda e: e["target"].update(resource_kind="bucket", resource_id=BUCKET))
+    mutate("refuse-rejected-outcome-succeeded", rej, "Invalid(outcome)",
+           lambda e: e.update(outcome={"succeeded": {}}))
+    mutate("refuse-rejected-no-request-id", rej, "Invalid(request_id)", lambda e: e.update(request_id=b""))
+    mutate("refuse-rejected-operation-id", rej, "Invalid(correlation)", lambda e: e.update(operation_id=OPER))
+    mutate("refuse-rejected-idempotency", rej, "Invalid(correlation)",
+           lambda e: e.update(idempotency_digest=IDEM))
+    for f, v in (("reason", "the claimed namespace"), ("revisions", {"old_revision": 1, "new_revision": 2}),
+                 ("diff", {"redacted_json": "{}"}),
+                 ("effective_permissions", {"action": "x", "policy_generation": 1, "decision": "deny"}),
+                 ("extension", {"hook": "put.admit"})):
+        mutate(f"refuse-rejected-{f.replace('_', '-')}", rej, "Invalid(rpc.request.rejected fields)",
+               lambda e, f=f, v=v: e.update({f: _copy(v)}))
+    mutate("refuse-rejected-no-details", rej, "Missing(details)", lambda e: e.pop("details"))
+    mutate("refuse-rejected-system-actor-forged", "rpc-request-rejected-forged-peer", "Invalid(actor)",
+           lambda e: e.update(actor={"system": {"service": "nv-stx-lb"}}))
+    mutate("refuse-rejected-local-peer-verified", rej, "Invalid(actor)",
+           lambda e: e.update(actor={"local_peer": {"uid": 998, "gid": 998, "pid": 5150, "loginuid": 0}}))
+    mutate("refuse-rejected-unverified-system", rej, "Invalid(actor)",
+           lambda e: e["details"]["rpc_request_rejected"].update(peer_verified=False))
+    mutate("refuse-rejected-anonymous-actor", rej, "Invalid(actor)", lambda e: e.update(actor={"anonymous": {}}))
+    mutate("refuse-rejected-reason-zero", rej, "Invalid(details.reason)",
+           lambda e: e["details"]["rpc_request_rejected"].update(reason=0))
+    mutate("refuse-rejected-folded-zero", rej, "Invalid(details.folded)",
+           lambda e: e["details"]["rpc_request_rejected"].update(folded=0))
+    mutate("refuse-rejected-verified-no-peer", rej, "Invalid(details.peer_node_id)",
+           lambda e: e["details"]["rpc_request_rejected"].update(peer_node_id=b""))
+    mutate("refuse-rejected-last-request-short", rej, "Invalid(details.request_id)",
+           lambda e: e["details"]["rpc_request_rejected"].update(last_request_id=bytes([1] * 15)))
+    mutate("refuse-rejected-action-zero", rej, "Missing(action)", lambda e: e.update(action=0))
+    mutate("refuse-rejected-repeated-request-id", rej, "Malformed",
+           lambda e: e["details"]["rpc_request_rejected"].update(__raw__=key(4, 2) + bytes([16]) + REQ))
+    mutate("refuse-published-version-seq-zero", "kind-io-object-published", "Invalid(details.version_seq)",
+           lambda e: e["details"]["io_object_published"].update(version_seq=0))
+    mutate("refuse-published-commit-id-short", "kind-io-object-published", "Invalid(details.commit_id)",
+           lambda e: e["details"]["io_object_published"].update(commit_id=bytes([1] * 15)))
+    mutate("refuse-published-version-id-long", "kind-io-object-published",
+           "Invalid(details.public_version_id)",
+           lambda e: e["details"]["io_object_published"].update(public_version_id="v" * 28))
+    mutate("refuse-published-no-details", "kind-io-object-published", "Missing(details)",
+           lambda e: e.pop("details"))
     good = encode("AuditEvent", g["kind-claim-renewed"])
     out.append(("refuse-malformed-truncated", "kind-claim-renewed", "Malformed", good[:-1]))
     # an undefined field whose key is above u32::MAX (number 2**29, wire 0), and one whose varint value overflows 64

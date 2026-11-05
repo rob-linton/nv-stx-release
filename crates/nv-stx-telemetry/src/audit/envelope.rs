@@ -39,6 +39,8 @@ pub const MAX_DIFF_BYTES: usize = 4 * 1024;
 pub const MAX_PERMISSIONS_BYTES: usize = 1024;
 /// Largest `reason` (field 22).
 pub const MAX_REASON_BYTES: usize = 512;
+/// Largest encoded `AuditRef` (0.15), the bound of SEAM-08 `AuditEvidence.persisted`.
+pub const MAX_AUDIT_REF_BYTES: usize = 128;
 
 /// Why an event was refused. [`AuditCodecError::reason`] is the stable name the golden vectors use.
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -73,14 +75,20 @@ pub enum AuditCodecError {
     Outcome,
     /// `mode` is neither `production` nor `development{epoch, signature_policy}`.
     Mode,
+    /// An encoded `AuditRef` exceeds [`MAX_AUDIT_REF_BYTES`] (0.15).
+    RefTooLarge {
+        /// Its length.
+        len: usize,
+    },
 }
 
 impl AuditCodecError {
     /// The stable reason name: `EventTooLarge`, `DetailsTooLarge`, `Malformed`, `SchemaVersion`, `Missing(<field>)`,
-    /// `Invalid(<field>)`, `DetailsMismatch`, `Outcome` or `Mode`.
+    /// `Invalid(<field>)`, `DetailsMismatch`, `Outcome`, `Mode` or `RefTooLarge`.
     #[must_use]
     pub fn reason(&self) -> String {
         match self {
+            Self::RefTooLarge { .. } => "RefTooLarge".into(),
             Self::EventTooLarge { .. } => "EventTooLarge".into(),
             Self::DetailsTooLarge { .. } => "DetailsTooLarge".into(),
             Self::Malformed => "Malformed".into(),
@@ -104,6 +112,12 @@ impl fmt::Display for AuditCodecError {
                 write!(f, "audit details of {len} bytes exceed {MAX_DETAILS_BYTES}")
             }
             Self::SchemaVersion(v) => write!(f, "audit schema_version {v} is not supported"),
+            Self::RefTooLarge { len } => {
+                write!(
+                    f,
+                    "audit reference of {len} bytes exceeds {MAX_AUDIT_REF_BYTES}"
+                )
+            }
             Self::DetailsMismatch { kind_code, member } => write!(
                 f,
                 "audit details member {member:?} does not match kind {}",
@@ -286,9 +300,11 @@ const MGT_MEMBER: Shape = Shape {
 const DETAILS: Shape = Shape {
     oneof: true,
     subs: &[
+        (kinds::IO_OBJECT_PUBLISHED, &LEAF),
         (kinds::MGT_CLAIM_RENEWED, &MGT_MEMBER),
         (kinds::MGT_LOCAL_ONLY_REFUSED, &MGT_MEMBER),
         (kinds::TEL_AUDIT_RESERVE_TIER_CHANGED, &LEAF),
+        (kinds::RPC_REQUEST_REJECTED, &LEAF),
     ],
 };
 /// `AuditEvent`: 4 stream, 6 clock, 7 source, 8 actor, 9 target, 11 outcome, 16-18 and 20 stubs, 21 mode, 23 details.
@@ -341,9 +357,11 @@ fn singular(b: &[u8], shape: &Shape) -> Result<(), AuditCodecError> {
 /// The field number of a `details` member this build defines.
 fn member_number(d: &Details) -> u32 {
     match d {
+        Details::IoObjectPublished(_) => kinds::IO_OBJECT_PUBLISHED,
         Details::MgtClaimRenewed(_) => kinds::MGT_CLAIM_RENEWED,
         Details::MgtLocalOnlyRefused(_) => kinds::MGT_LOCAL_ONLY_REFUSED,
         Details::TelAuditReserveTierChanged(_) => kinds::TEL_AUDIT_RESERVE_TIER_CHANGED,
+        Details::RpcRequestRejected(_) => kinds::RPC_REQUEST_REJECTED,
     }
 }
 
@@ -639,7 +657,7 @@ fn validate(ev: &AuditEvent) -> Result<(), AuditCodecError> {
         None => return Err(ModeErr),
     }
     ensure(ev.reason.len() <= MAX_REASON_BYTES, "reason")?;
-    Ok(())
+    kind_rules(ev)
 }
 
 /// A code name of SEAM-20 registry shape: `[A-Z][A-Z0-9_]{0,63}`. Registration is not checked here.
@@ -703,7 +721,183 @@ fn validate_details(d: &Details) -> Result<(), AuditCodecError> {
                 "details.reserve",
             )
         }
+        Details::IoObjectPublished(p) => {
+            ensure(id16(&p.commit_id), "details.commit_id")?;
+            ensure(id16(&p.internal_generation), "details.internal_generation")?;
+            ensure(
+                !p.public_version_id.is_empty() && p.public_version_id.len() <= 27,
+                "details.public_version_id",
+            )?;
+            ensure(p.version_seq >= 1, "details.version_seq")
+        }
+        Details::RpcRequestRejected(r) => {
+            ensure(
+                !matches!(
+                    proto::RpcRejectReason::try_from(r.reason),
+                    Err(_) | Ok(proto::RpcRejectReason::Unspecified)
+                ),
+                "details.reason",
+            )?;
+            // a verified peer is named; a forged peer's claim may be absent
+            ensure(
+                if r.peer_verified {
+                    id16(&r.peer_node_id)
+                } else {
+                    opt_len(&r.peer_node_id, 16)
+                },
+                "details.peer_node_id",
+            )?;
+            ensure(
+                id16(&r.first_request_id) && id16(&r.last_request_id),
+                "details.request_id",
+            )?;
+            ensure(r.folded >= 1, "details.folded")
+        }
     }
+}
+
+/// `AuditRef`: field 1 is an `AuditStreamRef`; fields 3-7 are the members of one oneof of leaf positions.
+const REF_STREAM: Shape = WITH_SCOPE;
+const REF_POSITIONS: [u32; 5] = [3, 4, 5, 6, 7];
+
+/// Encodes an `AuditRef` (§3.5, 0.15), refusing one the contract does not allow.
+///
+/// # Errors
+/// `RefTooLarge`, then the first value outside the contract.
+pub fn encode_audit_ref(r: &proto::AuditRef) -> Result<Vec<u8>, AuditCodecError> {
+    let len = r.encoded_len();
+    if len > MAX_AUDIT_REF_BYTES {
+        return Err(AuditCodecError::RefTooLarge { len });
+    }
+    validate_ref(r)?;
+    Ok(r.encode_to_vec())
+}
+
+/// Decodes and checks an `AuditRef` (§3.5, 0.15).
+///
+/// # Errors
+/// `RefTooLarge`; `Malformed` for bytes that are not this message, a repeated field or a second position; then the
+/// first value outside the contract.
+pub fn decode_audit_ref(bytes: &[u8]) -> Result<proto::AuditRef, AuditCodecError> {
+    if bytes.len() > MAX_AUDIT_REF_BYTES {
+        return Err(AuditCodecError::RefTooLarge { len: bytes.len() });
+    }
+    let top = fields(bytes).ok_or(AuditCodecError::Malformed)?;
+    let mut numbers: Vec<u32> = top.iter().map(|(n, _, _)| *n).collect();
+    numbers.sort_unstable();
+    // one occurrence of every field, and at most one position (§3.5 "Singular")
+    if numbers.windows(2).any(|w| w.first() == w.get(1))
+        || numbers.iter().filter(|n| REF_POSITIONS.contains(n)).count() > 1
+    {
+        return Err(AuditCodecError::Malformed);
+    }
+    for (number, wire, range) in top {
+        let level = bytes.get(range).ok_or(AuditCodecError::Malformed)?;
+        if number == 1 && wire == 2 {
+            singular(level, &REF_STREAM)?;
+        } else if REF_POSITIONS.contains(&number) && wire == 2 {
+            singular(level, &LEAF)?;
+        }
+    }
+    let r = proto::AuditRef::decode(bytes).map_err(|_| AuditCodecError::Malformed)?;
+    validate_ref(&r)?;
+    Ok(r)
+}
+
+fn validate_ref(r: &proto::AuditRef) -> Result<(), AuditCodecError> {
+    use proto::audit_ref::Position;
+    let stream = r
+        .stream
+        .as_ref()
+        .ok_or(AuditCodecError::Missing("stream"))?;
+    scope_ok(stream.scope.as_ref(), "stream.scope")?;
+    ensure(
+        !matches!(
+            proto::StreamKind::try_from(stream.stream_kind),
+            Err(_) | Ok(proto::StreamKind::Unspecified)
+        ),
+        "stream.stream_kind",
+    )?;
+    ensure(stream.partition.len() <= 16, "stream.partition")?;
+    ensure(id16(&r.event_id), "event_id")?;
+    match r.position.as_ref() {
+        Some(Position::Outbox(o)) => ensure(o.partition <= 0xFFFF, "position.partition"),
+        Some(Position::Head(h)) => ensure(h.seq >= 1, "position.seq"),
+        Some(Position::Spool(s)) => ensure(
+            id16(&s.node_id) && s.boot >= 1 && s.seq >= 1,
+            "position.spool",
+        ),
+        Some(Position::Journal(j)) => ensure(id16(&j.node_id) && j.seq >= 1, "position.journal"),
+        Some(Position::External(e)) => ensure(
+            !matches!(
+                proto::ExternalStore::try_from(e.store),
+                Err(_) | Ok(proto::ExternalStore::Unspecified)
+            ),
+            "position.store",
+        ),
+        None => Err(AuditCodecError::Missing("position")),
+    }
+}
+
+/// Rules of one kind on the whole envelope (§3.5 "`rpc.request.rejected` envelope").
+fn kind_rules(ev: &AuditEvent) -> Result<(), AuditCodecError> {
+    if ev.kind_code != kinds::RPC_REQUEST_REJECTED {
+        return Ok(());
+    }
+    // SEAM-18 INV-TEL-55: node scope only, no resource, nothing of the request but its RequestId
+    let node_scope = |s: Option<&TelemetryScope>| {
+        s.is_some_and(|s| {
+            matches!(
+                proto::ScopeKind::try_from(s.kind),
+                Ok(proto::ScopeKind::Node)
+            )
+        })
+    };
+    ensure(
+        node_scope(ev.stream.as_ref().and_then(|s| s.scope.as_ref())),
+        "stream.scope",
+    )?;
+    let target = ev.target.as_ref();
+    ensure(
+        node_scope(target.and_then(|t| t.scope.as_ref())),
+        "target.scope",
+    )?;
+    ensure(
+        target.is_some_and(|t| t.resource_kind.is_empty() && t.resource_id.is_empty()),
+        "target.resource",
+    )?;
+    ensure(
+        matches!(
+            ev.outcome.as_ref().and_then(|o| o.outcome.as_ref()),
+            Some(Outcome::Denied(_))
+        ),
+        "outcome",
+    )?;
+    ensure(id16(&ev.request_id), "request_id")?;
+    ensure(
+        ev.operation_id.is_empty() && ev.idempotency_digest.is_empty(),
+        "correlation",
+    )?;
+    ensure(
+        ev.reason.is_empty()
+            && ev.diff.is_none()
+            && ev.revisions.is_none()
+            && ev.effective_permissions.is_none()
+            && ev.extension.is_none(),
+        "rpc.request.rejected fields",
+    )?;
+    // a system actor only for an admitted peer; a forged peer is a local_peer, never named by its claim
+    let rejected = match ev.details.as_ref().and_then(|d| d.details.as_ref()) {
+        Some(Details::RpcRequestRejected(r)) => r,
+        _ => return Err(AuditCodecError::Missing("details")),
+    };
+    let forged = rejected.reason == proto::RpcRejectReason::ForgedPeer as i32;
+    let actor_ok = match ev.actor.as_ref().and_then(|a| a.actor.as_ref()) {
+        Some(ActorForm::System(_)) => !forged && rejected.peer_verified,
+        Some(ActorForm::LocalPeer(_)) => forged && !rejected.peer_verified,
+        _ => false,
+    };
+    ensure(actor_ok, "actor")
 }
 
 #[cfg(test)]
@@ -1097,5 +1291,123 @@ mod tests {
         walk(&msgs, "AuditEvent", &EVENT, &mut seen);
         // every level reached: the event, its 12 message fields and their descendants
         assert!(seen > 20, "walked only {seen} levels");
+    }
+
+    /// The largest `AuditRef` form of §3.5 (0.15): a namespace stream with a 16-byte partition and a spool position.
+    fn largest_ref() -> proto::AuditRef {
+        proto::AuditRef {
+            stream: Some(proto::AuditStreamRef {
+                scope: Some(TelemetryScope {
+                    kind: proto::ScopeKind::Namespace as i32,
+                    node_id: vec![],
+                    tenant_id: vec![0x74; 16],
+                    namespace_id: vec![0x6e; 16],
+                }),
+                stream_kind: proto::StreamKind::S1 as i32,
+                partition: vec![0xFF; 16],
+            }),
+            event_id: vec![0xA0; 16],
+            position: Some(proto::audit_ref::Position::Spool(proto::SpoolPosition {
+                node_id: vec![0x6e; 16],
+                boot: u32::MAX,
+                seq: u64::MAX,
+            })),
+        }
+    }
+
+    /// SEAM-18 0.15 §3.5 `AuditRef`: the largest real form fits the 128-byte bound and round-trips; a reference one
+    /// byte over the bound is refused before it is parsed (SEAM-08 0.13 `AuditEvidence.persisted`).
+    #[test]
+    fn audit_ref_bound_both_halves() {
+        let r = largest_ref();
+        let bytes = encode_audit_ref(&r).unwrap();
+        assert!(bytes.len() <= MAX_AUDIT_REF_BYTES, "{}", bytes.len());
+        assert!(
+            bytes.len() >= 90,
+            "the largest form is about 97 bytes: {}",
+            bytes.len()
+        );
+        assert_eq!(decode_audit_ref(&bytes).unwrap(), r);
+        let mut over = bytes.clone();
+        over.resize(MAX_AUDIT_REF_BYTES + 1, 0);
+        assert_eq!(
+            decode_audit_ref(&over).map_err(|e| e.reason()),
+            Err("RefTooLarge".to_owned())
+        );
+        let mut at = bytes;
+        // pad with an undefined length-delimited field (99) up to exactly the bound: accepted
+        let pad = MAX_AUDIT_REF_BYTES - at.len() - 3;
+        at.extend_from_slice(&[0x9A, 0x06, u8::try_from(pad).unwrap()]);
+        at.resize(MAX_AUDIT_REF_BYTES, 0x41);
+        assert!(decode_audit_ref(&at).is_ok());
+    }
+
+    /// SEAM-18 0.15 §3.5 `AuditRef`: each refusal, paired with the valid reference it differs from.
+    #[test]
+    fn audit_ref_refusals_with_pairs() {
+        let ok = largest_ref();
+        assert!(encode_audit_ref(&ok).is_ok());
+        let refuse = |f: &dyn Fn(&mut proto::AuditRef)| {
+            let mut r = largest_ref();
+            f(&mut r);
+            encode_audit_ref(&r).map_err(|e| e.reason())
+        };
+        let spool = |r: &mut proto::AuditRef| match r.position.as_mut() {
+            Some(proto::audit_ref::Position::Spool(s)) => s.clone(),
+            _ => unreachable!(),
+        };
+        assert_eq!(
+            refuse(&|r| r.position = None),
+            Err("Missing(position)".into())
+        );
+        assert_eq!(refuse(&|r| r.stream = None), Err("Missing(stream)".into()));
+        assert_eq!(
+            refuse(&|r| r.event_id = vec![0; 16]),
+            Err("Invalid(event_id)".into())
+        );
+        assert_eq!(
+            refuse(&|r| {
+                let mut s = spool(r);
+                s.boot = 0;
+                r.position = Some(proto::audit_ref::Position::Spool(s));
+            }),
+            Err("Invalid(position.spool)".into())
+        );
+        assert_eq!(
+            refuse(&|r| r.position =
+                Some(proto::audit_ref::Position::Outbox(proto::OutboxPosition {
+                    partition: 0x1_0000,
+                    commit_order: 1,
+                }))),
+            Err("Invalid(position.partition)".into())
+        );
+        assert_eq!(
+            refuse(&|r| r.position = Some(proto::audit_ref::Position::External(
+                proto::ExternalPosition { store: 0, index: 1 }
+            ))),
+            Err("Invalid(position.store)".into())
+        );
+        // two positions, and a repeated event_id: refused on the wire (§3.5 "Singular")
+        let bytes = encode_audit_ref(&ok).unwrap();
+        let mut two = bytes;
+        two.extend_from_slice(&[0x22, 0x02, 0x08, 0x01]); // a second position, `head {seq: 1}`
+        assert_eq!(
+            decode_audit_ref(&two).map_err(|e| e.reason()),
+            Err("Malformed".into())
+        );
+        // a smaller reference, so the repeated field stays inside the size bound and the walk is what refuses it
+        let mut small = ok;
+        if let Some(s) = small.stream.as_mut() {
+            s.partition.clear();
+        }
+        let mut repeated = encode_audit_ref(&small).unwrap();
+        assert!(decode_audit_ref(&repeated).is_ok());
+        repeated.push(0x12);
+        repeated.push(16);
+        repeated.extend_from_slice(&[0xA1; 16]);
+        assert_eq!(
+            decode_audit_ref(&repeated).map_err(|e| e.reason()),
+            Err("Malformed".into())
+        );
     }
 }

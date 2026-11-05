@@ -288,7 +288,9 @@ message AuditDetails {
     // carries no details, or a member it cannot decode, which is kept as raw bytes.
     MgtClaimRenewed mgt_claim_renewed = 458754;                       // 0x00070002, SEAM-17
     MgtLocalOnlyRefused mgt_local_only_refused = 458755;              // 0x00070003, SEAM-17
+    IoObjectPublished io_object_published = 131073;                   // 0x00020001, SEAM-05 (0.15)
     TelAuditReserveTierChanged tel_audit_reserve_tier_changed = 786433; // 0x000C0001, SEAM-18
+    RpcRequestRejected rpc_request_rejected = 983041;                 // 0x000F0001, SEAM-08 (0.15)
   }
 }
 
@@ -360,4 +362,83 @@ message TelAuditReserveTierChanged {
   ReserveTier from_tier = 1;                    // required
   ReserveTier to_tier = 2;                      // required, different from from_tier
   AuditReserve reserve = 3;                     // required
+}
+
+// --- SEAM-05 member (0.15; held here like the SEAM-17 members) ---
+
+// io.object.published (SEAM-05 E11): the publication's T1 record. No object key or payload digest: the bucket is
+// target.resource_id, and the object key enters only as the S3-class redacted AuditTarget addition (owed).
+message IoObjectPublished {
+  bytes commit_id = 1;                          // 16 B, SEAM-02 CommitId; required
+  bytes internal_generation = 2;                // 16 B, InternalGenerationId; required
+  string public_version_id = 3;                 // 1-27 B, the PublicVersionId text form (SEAM-08 §3.28)
+  uint64 version_seq = 4;                       // >= 1, SEAM-03 VersionSeq
+}
+
+// --- SEAM-08 member (0.15; held here like the SEAM-17 members) ---
+
+// Closed and append-only; 0 is refused. AUZ_STALE_GENERATION (a refresh) is not a reason.
+enum RpcRejectReason {
+  RPC_REJECT_REASON_UNSPECIFIED = 0;
+  RPC_REJECT_REASON_CAPABILITY_INVALID = 1;
+  RPC_REJECT_REASON_NAMESPACE_MISMATCH = 2;
+  RPC_REJECT_REASON_PERMIT_MISMATCH = 3;
+  RPC_REJECT_REASON_PERMIT_ISSUER_MISMATCH = 4;
+  RPC_REJECT_REASON_FORGED_PEER = 5;
+}
+
+// rpc.request.rejected (SEAM-08 §7; SEAM-18 INV-TEL-55): nothing of the refused request beyond its RequestId.
+message RpcRequestRejected {
+  RpcRejectReason reason = 1;                   // required
+  bytes peer_node_id = 2;                       // 16 B: verified, or for forged_peer the claimed value (empty when none)
+  bool peer_verified = 3;                       // true only for a peer that passed HELLO admission; false for forged_peer
+  bytes first_request_id = 4;                   // 16 B; required
+  bytes last_request_id = 5;                    // 16 B; required (= first for a first-in-window record)
+  uint64 folded = 6;                            // >= 1: the rejections this record stands for (SEAM-18 §3.7)
+}
+
+// --- AuditRef (0.15): the bytes of SEAM-08 AuditEvidence.persisted, at most 128 B. Not part of AuditEvent. ---
+
+enum ExternalStore {
+  EXTERNAL_STORE_UNSPECIFIED = 0;
+  EXTERNAL_STORE_KMS = 1;
+  EXTERNAL_STORE_VERIFIER = 2;
+  EXTERNAL_STORE_CONSOLE = 3;
+}
+
+message AuditRef {
+  AuditStreamRef stream = 1;                    // required
+  bytes event_id = 2;                           // 16 B, not all zero; required
+  oneof position {                              // exactly one
+    OutboxPosition outbox = 3;
+    HeadPosition head = 4;
+    SpoolPosition spool = 5;
+    JournalPosition journal = 6;
+    ExternalPosition external = 7;
+  }
+}
+
+message OutboxPosition {
+  uint32 partition = 1;                         // <= 0xFFFF
+  uint64 commit_order = 2;
+}
+
+message HeadPosition {
+  uint64 seq = 1;                               // >= 1
+}
+
+message SpoolPosition {
+  bytes node_id = 1;                            // 16 B; required
+  uint32 boot = 2;                              // >= 1, the producer epoch (§3.18 boot_seq)
+  uint64 seq = 3;                               // >= 1, gap-free per (node, boot)
+}
+
+message JournalPosition {
+  bytes node_id = 1;                            // 16 B; required
+  uint64 seq = 2;                               // >= 1
+}
+
+message ExternalPosition {
+  ExternalStore store = 1;                      // required
+  uint64 index = 2;
 }
