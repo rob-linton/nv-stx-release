@@ -818,6 +818,25 @@ fn ct_auz_26_lb_credential_read_ahead_or_behind_is_policy_changed() {
     assert_authorized(&a, "Credential(c) at the evidence's generation");
     assert_eq!(d.calls(double::READ_POLICY_STATE), 2);
     assert_eq!(p.facts_missing, 1, "reached from_s3");
+    // The lb's own check, not only the kernel acceptance after it: a request outside the credential's restriction is
+    // AUZ_POLICY_CHANGED while the generation is moved (the check precedes binding check 6, so the acceptance is never
+    // reached) and the restriction's AUZ_DENIED at the evidence's generation (PRESERVE of the order)
+    let outside = || signed_at("GET", NAME, "/own2/k", &[], GET_ONLY_KEY, SECRET, 0);
+    let (changed, denied) = (auz::AUZ_POLICY_CHANGED, auz::AUZ_DENIED);
+    for (tag, answer, guard, code, what) in [
+        ("p-c26-r-ahead", 2, 3, changed, "one ahead"),
+        ("p-c26-r-behind", 3, 2, changed, "one behind"),
+        ("p-c26-r-equal", 3, 3, denied, "equal: check 6"),
+    ] {
+        let mut d = world();
+        d.answer_generation = answer;
+        d.credential_generation = guard;
+        let (a, d, p) = one_probed(tag, d, outside());
+        assert_eq!(a.code, code, "outside the restriction, {what}");
+        assert_eq!(a.stage, Stage::Authz, "{what}");
+        assert_eq!(d.calls(double::READ_POLICY_STATE), 2, "{what}: no retry");
+        assert!(p.accepted.is_empty(), "{what}: nothing accepted");
+    }
 }
 
 /// The stripe oracle (`schemas/records/md/fixtures/policy-stripe/v1/stripes.tsv`, from `tools/fixture-ref/md_stripe.py`):
