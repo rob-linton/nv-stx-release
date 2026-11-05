@@ -5,7 +5,7 @@
 //! another major. Run records (`nv-stx.evidence.run.v1`) are validated by `nv-stx-testkit::evidence` (SEAM-01
 //! §3.20 classification rules, WP-M0-03 task 1).
 
-use crate::util::{Findings, read, rel, walk};
+use crate::util::{Findings, read, rel, walk_all};
 use anyhow::{Context, Result};
 use serde::{Deserialize, Serialize};
 use std::path::Path;
@@ -109,6 +109,11 @@ pub fn check_build_record(r: &BuildRecord, f: &mut Findings, at: &str) {
 
 /// Validates one JSON record by its schema ID.
 pub fn validate_value(at: &str, v: &serde_json::Value, f: &mut Findings) {
+    for k in near_miss_keys(v) {
+        f.err(format!(
+            "CT-WS-40: {at}: key `{k}` is a near miss of `schema`; rejected"
+        ));
+    }
     match v.get("schema").and_then(|s| s.as_str()) {
         None => f.err(format!("CT-WS-40: {at}: no `schema` ID; rejected")),
         Some(BUILD_RECORD) => match serde_json::from_value::<BuildRecord>(v.clone()) {
@@ -164,6 +169,10 @@ pub fn validate_value(at: &str, v: &serde_json::Value, f: &mut Findings) {
             }
             Err(e) => f.err(format!("{at}: {e}")),
         },
+        Some(other) if schema_near_miss(other) => f.err(format!(
+            "CT-WS-40: {at}: schema `{other}` is a near miss of a SEAM-01 record namespace (whitespace, invisible \
+             characters or case); rejected"
+        )),
         Some(other) => f.err(format!(
             "CT-WS-40: {at}: unknown schema `{other}`; rejected, never read as another major"
         )),
@@ -189,11 +198,31 @@ pub fn manifest_required_given(changed: &[String], pure_stamp: bool) -> bool {
     manifest_required(changed) && !pure_stamp
 }
 
-/// True when `changed` adds or modifies a verification manifest.
-pub fn has_manifest(changed: &[String]) -> bool {
+/// True when `changed` adds or modifies a verification manifest (`manifests_counted` is not empty).
+pub fn has_manifest(root: &Path, changed: &[String]) -> bool {
+    !manifests_counted(root, changed).is_empty()
+}
+
+/// The changed paths that are verification manifests: a `.json` under `evidence/verification/` with plain components,
+/// present as a regular file reached through no symlink, that parses as JSON and carries exactly the manifest schema.
+/// Anything else, including a run record there, a deleted path or an unreadable file, counts for nothing.
+pub fn manifests_counted<'a>(root: &Path, changed: &'a [String]) -> Vec<&'a str> {
+    // SEAM-01 INV-WS-27: a change records itself in a verification manifest, so only a real one satisfies CT-WS-16.
+    let is_manifest = |p: &str| {
+        p.ends_with(".json")
+            && contained(root, "evidence/verification", p).is_ok()
+            && std::fs::read(root.join(p))
+                .ok()
+                .and_then(|d| serde_json::from_slice::<serde_json::Value>(&d).ok())
+                .is_some_and(|v| {
+                    v.get("schema").and_then(|s| s.as_str()) == Some(VERIFICATION_MANIFEST)
+                })
+    };
     changed
         .iter()
-        .any(|p| p.starts_with("evidence/verification/") && p.ends_with(".json"))
+        .map(String::as_str)
+        .filter(|p| is_manifest(p))
+        .collect()
 }
 
 /// One named exemption from `schemas/workspace/evidence-exemptions.toml`.
@@ -276,6 +305,76 @@ pub fn large_outside_lfs(root: &Path, files: &[std::path::PathBuf]) -> Vec<Strin
 /// record lists it as a raw file, so being listed never lets a malformed or future-major record skip CT-WS-40.
 pub const RECORD_NAMESPACES: [&str; 2] = ["nv-stx.evidence.", "nv-stx.workspace."];
 
+/// Characters that never belong in an ID and that a reader may not see: Unicode's `Default_Ignorable_Code_Point` set
+/// (soft hyphen, the combining grapheme joiner, Hangul fillers, the Khmer inherent vowels, the Mongolian and other
+/// variation selectors, zero-width space, joiners, every bidirectional mark, embedding, override and isolate, word
+/// joiner, the invisible operators, the byte-order mark, the tag characters and the reserved ignorables) plus the
+/// remaining format (`Cf`) characters (the Arabic and Syriac prepended marks, the interlinear annotation characters,
+/// the Kaithi number signs, the Egyptian hieroglyph format controls), and every control (`Cc`: C0, DEL, C1; Python's
+/// `str.strip` removes U+001C-U+001F, Rust's `trim` does not). `normalize_id` removes them anywhere.
+pub fn is_invisible(c: char) -> bool {
+    c.is_control()
+        || matches!(
+            c,
+            '\u{00AD}'
+                | '\u{034F}'
+                | '\u{0600}'..='\u{0605}'
+                | '\u{061C}'
+                | '\u{06DD}'
+                | '\u{070F}'
+                | '\u{0890}'..='\u{0891}'
+                | '\u{08E2}'
+                | '\u{115F}'..='\u{1160}'
+                | '\u{17B4}'..='\u{17B5}'
+                | '\u{180B}'..='\u{180F}'
+                | '\u{200B}'..='\u{200F}'
+                | '\u{202A}'..='\u{202E}'
+                | '\u{2060}'..='\u{206F}'
+                | '\u{3164}'
+                | '\u{FE00}'..='\u{FE0F}'
+                | '\u{FEFF}'
+                | '\u{FFA0}'
+                | '\u{FFF0}'..='\u{FFFB}'
+                | '\u{110BD}'
+                | '\u{110CD}'
+                | '\u{13430}'..='\u{1343F}'
+                | '\u{1BCA0}'..='\u{1BCA3}'
+                | '\u{1D173}'..='\u{1D17A}'
+                | '\u{E0000}'..='\u{E0FFF}'
+        )
+}
+
+/// An ID as a lenient reader would see it: the `is_invisible` characters removed anywhere, whitespace trimmed at
+/// both ends, Unicode lower case.
+pub fn normalize_id(s: &str) -> String {
+    let kept: String = s.chars().filter(|c| !is_invisible(*c)).collect();
+    kept.trim().to_lowercase()
+}
+
+/// True when the normalized `schema` lies in a SEAM-01 record namespace: such a file is always read as a record.
+fn in_record_namespace(s: &str) -> bool {
+    let n = normalize_id(s);
+    RECORD_NAMESPACES.iter().any(|ns| n.starts_with(ns))
+}
+
+/// CT-WS-40: a `schema` that reaches a record namespace only after `normalize_id` (whitespace, invisible characters or
+/// case). An exact spelling, known or an unknown major, is never a near miss.
+pub fn schema_near_miss(s: &str) -> bool {
+    in_record_namespace(s) && normalize_id(s) != s
+}
+
+/// CT-WS-40: the top-level keys that are a near miss of `schema` (`"Schema"`, `" schema"`).
+fn near_miss_keys(v: &serde_json::Value) -> Vec<&str> {
+    v.as_object()
+        .map(|o| {
+            o.keys()
+                .filter(|k| k.as_str() != "schema" && normalize_id(k) == "schema")
+                .map(String::as_str)
+                .collect()
+        })
+        .unwrap_or_default()
+}
+
 /// One raw file a run record lists: the digest and size the record pins.
 #[derive(Debug, Clone)]
 struct Listed {
@@ -323,7 +422,7 @@ fn listed_raw_files(
     f: &mut Findings,
 ) -> Result<std::collections::BTreeMap<String, Listed>> {
     let mut listed = std::collections::BTreeMap::new();
-    for p in walk(&root.join("evidence"))
+    for p in walk_all(&root.join("evidence"))
         .iter()
         .filter(|p| p.extension().is_some_and(|e| e == "json"))
     {
@@ -379,17 +478,25 @@ fn listed_raw_files(
     Ok(listed)
 }
 
-/// A `.json` file is a listed raw file, never read as a record, when its `schema` is absent or a string outside
-/// `RECORD_NAMESPACES` (or it is not JSON at all) and a run record lists its exact path with its exact bytes.
+/// A `.json` file is a listed raw file, never read as a record, when it parses as one strict JSON value (no BOM, no
+/// trailing bytes), has no near-miss `schema` key, its `schema` is absent or a string whose normalized form
+/// (`normalize_id`) lies outside `RECORD_NAMESPACES`, and a run record lists its exact path with its exact bytes.
 fn is_listed_raw(
     at: &str,
     data: &[u8],
     v: Option<&serde_json::Value>,
     listed: &std::collections::BTreeMap<String, Listed>,
 ) -> bool {
-    let schema_allows = match v.and_then(|v| v.get("schema")) {
+    // A file a strict parser refuses could still hold a record for a lenient reader: never raw (nv-stx5 LOW-1).
+    let Some(v) = v else {
+        return false;
+    };
+    if !near_miss_keys(v).is_empty() {
+        return false;
+    }
+    let schema_allows = match v.get("schema") {
         None => true,
-        Some(serde_json::Value::String(s)) => !RECORD_NAMESPACES.iter().any(|n| s.starts_with(n)),
+        Some(serde_json::Value::String(s)) => !in_record_namespace(s),
         Some(_) => false,
     };
     schema_allows
@@ -398,19 +505,60 @@ fn is_listed_raw(
         })
 }
 
+/// Why `path` (as given to `evidence validate`) is not read: an absolute path, a `..` component, or a component from
+/// the repository root down that is a symlink. `None` for a plain path, present or not.
+fn path_refusal(root: &Path, path: &str) -> Option<String> {
+    if path.starts_with('/') || Path::new(path).is_absolute() {
+        return Some("an absolute path".to_owned());
+    }
+    let parts: Vec<&str> = path
+        .split('/')
+        .filter(|c| !c.is_empty() && *c != ".")
+        .collect();
+    if parts.contains(&"..") {
+        return Some("a `..` component".to_owned());
+    }
+    let mut cur = root.to_path_buf();
+    for c in &parts {
+        cur.push(c);
+        match std::fs::symlink_metadata(&cur) {
+            Ok(md) if md.file_type().is_symlink() => {
+                return Some("the path is (or lies under) a symlink".to_owned());
+            }
+            Ok(_) => {}
+            Err(_) => break,
+        }
+    }
+    None
+}
+
 /// Validates every `.json` (and `benchmark.toml`) under `path`, and the INV-WS-39 size rule. A `.json` that a run
 /// record lists as a raw file (`is_listed_raw`) is counted apart and not read as a record. Returns the findings, the
 /// number of records read and the number of listed raw files.
 pub fn collect(root: &Path, path: &str) -> Result<(Findings, usize, usize)> {
     let exemptions = load_exemptions(root)?;
+    let mut f = Findings::default();
+    let listed = listed_raw_files(root, &exemptions, &mut f)?;
+    // CT-WS-40: the validated path itself is read only when it is a plain repository path reached through no symlink,
+    // in both modes; the listing check above still runs.
+    if let Some(why) = path_refusal(root, path) {
+        f.err(format!("CT-WS-40: {path}: {why}; not read"));
+        return Ok((f, 0, 0));
+    }
     let base = root.join(path);
     let files = if base.is_file() {
         vec![base.clone()]
     } else {
-        walk(&base)
+        // CT-WS-40: a symlink under the path is never followed by the walk, so it is reported, never skipped silently.
+        for s in crate::util::symlinks_under(&base) {
+            f.err(format!(
+                "CT-WS-40: {}: a symlink under {path} is never validated; rejected",
+                rel(root, &s)
+            ));
+        }
+        // Every directory name is walked (`walk` would skip `build`, `target` and the like).
+        walk_all(&base)
     };
-    let mut f = Findings::default();
-    let listed = listed_raw_files(root, &exemptions, &mut f)?;
     let mut n = 0;
     let mut raw = 0;
     for p in files
@@ -435,7 +583,7 @@ pub fn collect(root: &Path, path: &str) -> Result<(Findings, usize, usize)> {
     let every = if base.is_file() {
         vec![base.clone()]
     } else {
-        crate::util::walk_all(&base)
+        walk_all(&base)
     };
     for e in large_outside_lfs(root, &every) {
         f.err(e);
@@ -638,11 +786,16 @@ mod tests {
 
     #[test]
     fn ct_ws_16_manifest_required_for_contract_changes() {
+        let r = Repo::new("ws16-base");
+        r.write(
+            "evidence/verification/2026/x.json",
+            &serde_json::to_vec(&fixture("verification-manifest.valid.json")).unwrap(),
+        );
         let rust = vec!["crates/nv-stx-types/src/lib.rs".to_owned()];
-        assert!(manifest_required(&rust) && !has_manifest(&rust));
+        assert!(manifest_required(&rust) && !has_manifest(&r.root, &rust));
         let mut with = rust.clone();
         with.push("evidence/verification/2026/x.json".into());
-        assert!(has_manifest(&with));
+        assert!(has_manifest(&r.root, &with));
         assert!(!manifest_required(&["README.md".to_owned()]));
     }
 
@@ -917,16 +1070,19 @@ until  = "never"
             "a",
             &[("evidence/runs/a/link.json", PROVENANCE)],
         );
+        // Single-file mode refuses the symlinked path and never reads its target (since the hardening; it used to
+        // validate the target); the listing check still runs.
         let f = r.findings("evidence/runs/a/link.json");
         assert!(
-            f.has("evidence/runs/a/link.json: no `schema` ID"),
+            f.has("CT-WS-40: evidence/runs/a/link.json: the path is (or lies under) a symlink; not read"),
             "{:?}",
             f.errors
         );
+        assert!(!f.has("no `schema` ID"), "target not read: {:?}", f.errors);
         assert!(f.has("`evidence/runs/a/link.json` is a symlink"));
 
-        // A listed file behind a symlinked directory: single-file mode, and walk mode (which never enters the link,
-        // so only the listing check can see it).
+        // A listed file behind a symlinked directory: single-file mode, and walk mode (which never enters the link: it
+        // reports the link itself, and the listing check names the listed entry).
         let r = Repo::new("symdir");
         r.write("outside/x.json", PROVENANCE);
         symlink(r.root.join("outside"), r.root.join("evidence/runs/a/sub")).unwrap();
@@ -937,13 +1093,19 @@ until  = "never"
         );
         let f = r.findings("evidence/runs/a/sub/x.json");
         assert!(
-            f.has("evidence/runs/a/sub/x.json: no `schema` ID"),
+            f.has("CT-WS-40: evidence/runs/a/sub/x.json: the path is (or lies under) a symlink; not read"),
             "{:?}",
             f.errors
         );
+        assert!(!f.has("no `schema` ID"), "target not read: {:?}", f.errors);
         let f = r.findings("evidence");
         assert!(
             f.has("`evidence/runs/a/sub` is a symlink"),
+            "walk mode: {:?}",
+            f.errors
+        );
+        assert!(
+            f.has("CT-WS-40: evidence/runs/a/sub: a symlink under evidence is never validated"),
             "walk mode: {:?}",
             f.errors
         );
@@ -1008,5 +1170,401 @@ until  = "never"
                 f.errors
             );
         }
+    }
+
+    // The evidence-gate hardening (XO rulings (1)-(3) of 5 November 2026; nv-stx5's review LOWs on #653): near-miss
+    // schemas and keys, strict JSON for a raw grant, symlinks and skipped directories, and what counts as a
+    // verification manifest. Plan PLANS/implementation/notes/WS-evidence-gate-hardening.md §3.
+
+    const NEAR_MISSES: [&str; 18] = [
+        " nv-stx.evidence.run.v1",
+        "\tnv-stx.evidence.run.v1\n",
+        "\u{FEFF}nv-stx.evidence.run.v1",
+        "NV-STX.EVIDENCE.RUN.V1",
+        "Nv-Stx.Evidence.run.v1",
+        " NV-STX.workspace.build-record.v1",
+        "nv\u{200B}-stx.evidence.run.v1",
+        "nv-stx.evi\u{00AD}dence.run.v1",
+        // bidirectional isolates and overrides, a tag character, a variation selector, the combining grapheme
+        // joiner and a Hangul filler (/check-your-work advisory on the first list)
+        "\u{2066}nv-stx.evidence.run.v1\u{2069}",
+        "\u{202E}nv-stx.evidence.run.v1",
+        "nv\u{E0020}-stx.evidence.run.v1",
+        "nv-stx\u{FE0F}.evidence.run.v1",
+        "\u{034F}nv-stx.evidence.run.v1",
+        "\u{3164}nv-stx.evidence.run.v1",
+        // controls: U+001C, which Python's str.strip removes and Rust's trim keeps, and an interior NUL
+        // (/check-security LOW-1)
+        "\u{001C}nv-stx.evidence.run.v1",
+        "nv\u{0000}-stx.evidence.run.v1",
+        // these two already start with a namespace, so the old code read them as records too; only the message is new
+        "nv-stx.evidence.run.v1 ",
+        "nv-stx.evidence.Run.v1",
+    ];
+
+    fn schema_bytes(s: &str) -> Vec<u8> {
+        serde_json::to_vec(&serde_json::json!({ "schema": s, "x": 1 })).unwrap()
+    }
+
+    #[test]
+    fn ct_ws_40_a_listed_near_miss_schema_is_read_as_a_record() {
+        let r = Repo::new("nearmiss");
+        let files: Vec<(String, Vec<u8>)> = NEAR_MISSES
+            .iter()
+            .enumerate()
+            .map(|(i, s)| (format!("evidence/runs/a/n{i}.json"), schema_bytes(s)))
+            .collect();
+        for (p, b) in &files {
+            r.write(p, b);
+        }
+        let refs: Vec<(&str, &[u8])> = files
+            .iter()
+            .map(|(p, b)| (p.as_str(), b.as_slice()))
+            .collect();
+        r.record("evidence/runs/a/run-record.json", "a", &refs);
+        let (f, n, raw) = collect(&r.root, "evidence").unwrap();
+        assert_eq!(
+            (n, raw),
+            (1 + NEAR_MISSES.len(), 2),
+            "DENY: every near miss is read as a record, none is raw: {:?}",
+            f.errors
+        );
+        for (p, _) in &files {
+            assert!(
+                f.has(&format!("CT-WS-40: {p}: schema `"))
+                    && f.has("is a near miss of a SEAM-01 record namespace"),
+                "{p}: {:?}",
+                f.errors
+            );
+        }
+        // single-file mode
+        let (f, n, raw) = collect(&r.root, "evidence/runs/a/n0.json").unwrap();
+        assert!(
+            (n, raw) == (1, 0)
+                && f.has(
+                    "evidence/runs/a/n0.json: schema ` nv-stx.evidence.run.v1` is a near miss"
+                ),
+            "{:?}",
+            f.errors
+        );
+    }
+
+    #[test]
+    fn ct_ws_40_an_unlisted_near_miss_schema_is_named_a_near_miss() {
+        let r = Repo::new("nearmiss-unlisted");
+        for (i, s) in NEAR_MISSES.iter().enumerate() {
+            r.write(&format!("evidence/runs/a/u{i}.json"), &schema_bytes(s));
+        }
+        let f = r.findings("evidence");
+        for i in 0..NEAR_MISSES.len() {
+            assert!(
+                f.has(&format!("CT-WS-40: evidence/runs/a/u{i}.json: schema `")),
+                "u{i}: {:?}",
+                f.errors
+            );
+        }
+        assert_eq!(
+            f.errors
+                .iter()
+                .filter(|e| e.contains("is a near miss"))
+                .count(),
+            NEAR_MISSES.len(),
+            "{:?}",
+            f.errors
+        );
+    }
+
+    #[test]
+    fn ct_ws_40_a_near_miss_schema_key_is_read_as_a_record() {
+        let r = Repo::new("nearmiss-key");
+        let k1 = br#"{"Schema":"nv-stx.evidence.run.v1","x":1}"#;
+        let k2 = br#"{" schema":"nv-stx.evidence.run.v1","x":1}"#;
+        r.write("evidence/runs/a/k1.json", k1);
+        r.write("evidence/runs/a/k2.json", k2);
+        r.record(
+            "evidence/runs/a/run-record.json",
+            "a",
+            &[
+                ("evidence/runs/a/k1.json", k1),
+                ("evidence/runs/a/k2.json", k2),
+            ],
+        );
+        let (f, n, raw) = collect(&r.root, "evidence").unwrap();
+        assert_eq!((n, raw), (3, 2), "DENY: neither is raw: {:?}", f.errors);
+        assert!(
+            f.has("CT-WS-40: evidence/runs/a/k1.json: key `Schema` is a near miss of `schema`")
+                && f.has(
+                    "CT-WS-40: evidence/runs/a/k2.json: key ` schema` is a near miss of `schema`"
+                ),
+            "{:?}",
+            f.errors
+        );
+    }
+
+    #[test]
+    fn ct_ws_40_foreign_schemas_stay_raw_and_exact_majors_keep_their_message() {
+        let r = Repo::new("nearmiss-preserve");
+        let cases: [&[u8]; 4] = [
+            br#"{"schema":"acme.result.v1"}"#,
+            br#"{"schema":"nv-stx.m0.card-guard.result.v1"}"#,
+            br#"{"schema":"nv-stx-acme.v1"}"#,
+            br#"{"x":1}"#,
+        ];
+        let files: Vec<(String, &[u8])> = cases
+            .iter()
+            .enumerate()
+            .map(|(i, b)| (format!("evidence/runs/a/f{i}.json"), *b))
+            .collect();
+        for (p, b) in &files {
+            r.write(p, b);
+        }
+        let refs: Vec<(&str, &[u8])> = files.iter().map(|(p, b)| (p.as_str(), *b)).collect();
+        r.record("evidence/runs/a/run-record.json", "a", &refs);
+        let (f, n, raw) = collect(&r.root, "evidence").unwrap();
+        assert!(
+            f.ok() && (n, raw) == (1, 2 + cases.len()),
+            "PRESERVE: foreign and schemaless listed files stay raw: {:?}",
+            f.errors
+        );
+        // an exact unknown major is not a near miss
+        r.write(
+            "evidence/runs/a/v9.json",
+            br#"{"schema":"nv-stx.evidence.run.v9"}"#,
+        );
+        let f = r.findings("evidence");
+        assert!(
+            f.has("evidence/runs/a/v9.json: unknown schema `nv-stx.evidence.run.v9`")
+                && !f.has("near miss"),
+            "{:?}",
+            f.errors
+        );
+    }
+
+    #[test]
+    fn ct_ws_40_a_listed_file_that_is_not_strict_json_is_never_raw() {
+        let r = Repo::new("strict-json");
+        let record = serde_json::to_vec(&fixture("run-record.valid.json")).unwrap();
+        let bom = [b"\xEF\xBB\xBF".as_slice(), record.as_slice()].concat();
+        let trailing = [record.as_slice(), b"\n{}"].concat();
+        let garbage = [record.as_slice(), b" x"].concat();
+        let files = [
+            ("evidence/runs/a/bom.json", bom.as_slice()),
+            ("evidence/runs/a/trailing.json", trailing.as_slice()),
+            ("evidence/runs/a/garbage.json", garbage.as_slice()),
+        ];
+        for (p, b) in files {
+            r.write(p, b);
+        }
+        r.record("evidence/runs/a/run-record.json", "a", &files);
+        let (f, n, raw) = collect(&r.root, "evidence").unwrap();
+        assert_eq!((n, raw), (4, 2), "DENY: none is raw: {:?}", f.errors);
+        for (p, _) in files {
+            assert!(f.has(&format!("{p}: not JSON")), "{p}: {:?}", f.errors);
+        }
+    }
+
+    #[test]
+    fn ct_ws_40_a_listed_entry_with_a_dot_prefixed_component_grants_nothing() {
+        let r = Repo::new("dotdir");
+        r.write("evidence/runs/a/.h/x.json", PROVENANCE);
+        r.record(
+            "evidence/runs/a/run-record.json",
+            "a",
+            &[("evidence/runs/a/.h/x.json", PROVENANCE)],
+        );
+        let (f, _, raw) = collect(&r.root, "evidence").unwrap();
+        assert!(
+            raw == 2
+                && f.has(
+                    "raw_result evidence/runs/a/.h/x.json: component `.h` is not a plain name"
+                ),
+            "{:?}",
+            f.errors
+        );
+    }
+
+    #[test]
+    fn ct_ws_40_an_lfs_entry_is_checked_for_presence_only() {
+        let listed: &[u8] = b"the real content";
+        let pointer: &[u8] = b"version https://git-lfs.github.com/spec/v1";
+        // PRESERVE: under a component named exactly `lfs`, other bytes (an unsmudged pointer) pass the whole run
+        let r = Repo::new("lfs");
+        r.write("evidence/runs/a/lfs/raw.bin", pointer);
+        r.record(
+            "evidence/runs/a/run-record.json",
+            "a",
+            &[("evidence/runs/a/lfs/raw.bin", listed)],
+        );
+        let f = r.findings("evidence");
+        assert!(f.ok(), "PRESERVE: {:?}", f.errors);
+        // DENY: the same entry outside `lfs/`, and under a component that merely contains `lfs`
+        for p in ["evidence/runs/a/raw.bin", "evidence/runs/a/xlfs/raw.bin"] {
+            let r = Repo::new("nolfs");
+            r.write(p, pointer);
+            r.record("evidence/runs/a/run-record.json", "a", &[(p, listed)]);
+            let f = r.findings("evidence");
+            assert!(
+                f.has(&format!("raw_result {p}: bytes or sha256 differ")),
+                "{p}: {:?}",
+                f.errors
+            );
+        }
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn ct_ws_40_walk_mode_reports_every_symlink_and_skips_no_directory() {
+        use std::os::unix::fs::symlink;
+        let bad: &[u8] = br#"{"schema":"nv-stx.evidence.run.v1","x":1}"#;
+        // (a) a symlinked .json, (b) a symlinked directory holding one, (c) a dangling symlink
+        let r = Repo::new("walk-sym");
+        r.write("outside/bad.json", bad);
+        symlink(
+            r.root.join("outside/bad.json"),
+            r.root.join("evidence/runs/a/l.json"),
+        )
+        .unwrap();
+        symlink(r.root.join("outside"), r.root.join("evidence/runs/b")).unwrap();
+        symlink(
+            r.root.join("outside/none.json"),
+            r.root.join("evidence/runs/a/d.json"),
+        )
+        .unwrap();
+        let f = r.findings("evidence");
+        for p in [
+            "evidence/runs/a/l.json",
+            "evidence/runs/b",
+            "evidence/runs/a/d.json",
+        ] {
+            assert!(
+                f.has(&format!(
+                    "CT-WS-40: {p}: a symlink under evidence is never validated; rejected"
+                )),
+                "DENY {p}: {:?}",
+                f.errors
+            );
+        }
+        assert!(!run(&r.root, "evidence").unwrap());
+        // (d) a directory `walk` would skip by name
+        let r = Repo::new("walk-build");
+        r.write("evidence/x/build/bad.json", bad);
+        let f = r.findings("evidence");
+        assert!(
+            f.has("evidence/x/build/bad.json: "),
+            "DENY build/: {:?}",
+            f.errors
+        );
+        // (e) the validated path is itself a symlinked directory holding only a valid record: the refusal is the only
+        // finding, so following the link would have passed
+        let r = Repo::new("walk-base");
+        r.write(
+            "outside2/r.json",
+            &serde_json::to_vec(&fixture("run-record.valid.json")).unwrap(),
+        );
+        symlink(r.root.join("outside2"), r.root.join("evidence/lnk")).unwrap();
+        let f = r.findings("evidence/lnk");
+        assert_eq!(
+            f.errors,
+            vec![
+                "CT-WS-40: evidence/lnk: the path is (or lies under) a symlink; not read"
+                    .to_owned()
+            ],
+            "DENY base"
+        );
+        // an absolute path and a `..` path are refused
+        let f = r.findings("/etc");
+        assert!(
+            f.has("CT-WS-40: /etc: an absolute path; not read"),
+            "{:?}",
+            f.errors
+        );
+        let f = r.findings("evidence/../evidence");
+        assert!(f.has("a `..` component; not read"), "{:?}", f.errors);
+    }
+
+    #[test]
+    fn ct_ws_40_a_lister_in_a_directory_named_build_still_lists() {
+        // PRESERVE: the listing check walks every directory name, as `collect` does
+        let r = Repo::new("lister-build");
+        r.write("evidence/runs/build/result.json", GUARD_RESULT);
+        let mut v = r.record_value("build", &[]);
+        v["raw_results"] = serde_json::json!([{
+            "path": "evidence/runs/build/result.json",
+            "sha256": nv_stx_testkit::runner::sha256_hex(GUARD_RESULT),
+            "bytes": GUARD_RESULT.len(),
+        }]);
+        r.write(
+            "evidence/runs/build/run-record.json",
+            serde_json::to_string_pretty(&v).unwrap().as_bytes(),
+        );
+        let (f, n, raw) = collect(&r.root, "evidence").unwrap();
+        assert!(f.ok() && (n, raw) == (2, 3), "{:?}", f.errors);
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn ct_ws_16_only_a_real_verification_manifest_counts() {
+        use std::os::unix::fs::symlink;
+        let r = Repo::new("ws16");
+        let manifest = serde_json::to_vec(&fixture("verification-manifest.valid.json")).unwrap();
+        let mut v9 = fixture("verification-manifest.valid.json");
+        v9["schema"] = serde_json::json!("nv-stx.evidence.verification-manifest.v9");
+        let mut near = fixture("verification-manifest.valid.json");
+        near["schema"] = serde_json::json!(" nv-stx.evidence.verification-manifest.v1");
+        r.write("evidence/verification/2026/m.json", &manifest);
+        r.write(
+            "evidence/verification/2026/rr.json",
+            &serde_json::to_vec(&fixture("run-record.valid.json")).unwrap(),
+        );
+        r.write(
+            "evidence/verification/2026/v9.json",
+            &serde_json::to_vec(&v9).unwrap(),
+        );
+        r.write(
+            "evidence/verification/2026/near.json",
+            &serde_json::to_vec(&near).unwrap(),
+        );
+        r.write("evidence/verification/2026/bad.json", b"{ not json");
+        r.write("outside3/m.json", &manifest);
+        symlink(
+            r.root.join("evidence/verification/2026/m.json"),
+            r.root.join("evidence/verification/2026/link.json"),
+        )
+        .unwrap();
+        symlink(
+            r.root.join("outside3"),
+            r.root.join("evidence/verification/lnk"),
+        )
+        .unwrap();
+        for p in [
+            "evidence/verification/2026/rr.json",
+            "evidence/verification/2026/v9.json",
+            "evidence/verification/2026/near.json",
+            "evidence/verification/2026/gone.json",
+            "evidence/verification/2026/link.json",
+            "evidence/verification/lnk/m.json",
+            "evidence/verification/2026/bad.json",
+            "evidence/verification/../verification/2026/m.json",
+            "evidence/runs/a/run-record.json",
+        ] {
+            assert!(
+                !has_manifest(&r.root, &["crates/x/src/lib.rs".to_owned(), p.to_owned()]),
+                "DENY: {p} is not a verification manifest"
+            );
+        }
+        // PRESERVE: the real manifest counts, alone and among other changed paths
+        assert!(has_manifest(
+            &r.root,
+            &["evidence/verification/2026/m.json".to_owned()]
+        ));
+        let changed = [
+            "crates/x/src/lib.rs".to_owned(),
+            "evidence/verification/2026/rr.json".to_owned(),
+            "evidence/verification/2026/m.json".to_owned(),
+        ];
+        assert_eq!(
+            manifests_counted(&r.root, &changed),
+            vec!["evidence/verification/2026/m.json"]
+        );
     }
 }
