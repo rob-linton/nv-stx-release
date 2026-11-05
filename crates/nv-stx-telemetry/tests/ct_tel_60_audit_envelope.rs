@@ -24,7 +24,7 @@ use nv_stx_telemetry::audit::proto::{
     self, AuditEvent, actor::Actor, audit_details::Details, audit_outcome::Outcome,
     audit_source::Source, mode_stamp::Mode,
 };
-use nv_stx_telemetry::audit::{decode, encode};
+use nv_stx_telemetry::audit::{decode, decode_audit_ref, encode, encode_audit_ref};
 
 struct Case {
     bytes: Vec<u8>,
@@ -32,8 +32,30 @@ struct Case {
 }
 
 fn vectors() -> BTreeMap<String, Case> {
+    let out = read_vectors("audit-event.v1.vectors.txt");
+    assert!(
+        out.len() >= 40,
+        "the vectors file holds {} cases",
+        out.len()
+    );
+    out
+}
+
+/// The `AuditRef` vectors (SEAM-18 §3.5, 0.15) from the same reference.
+fn ref_vectors() -> BTreeMap<String, Case> {
+    let out = read_vectors("audit-ref.v1.vectors.txt");
+    assert!(
+        out.len() >= 30,
+        "the AuditRef vectors file holds {} cases",
+        out.len()
+    );
+    out
+}
+
+fn read_vectors(file: &str) -> BTreeMap<String, Case> {
     let path = PathBuf::from(env!("CARGO_MANIFEST_DIR"))
-        .join("../../schemas/telemetry/fixtures/audit/audit-event.v1.vectors.txt");
+        .join("../../schemas/telemetry/fixtures/audit")
+        .join(file);
     let text = fs::read_to_string(path).unwrap();
     let mut out = BTreeMap::new();
     let mut cur: Option<String> = None;
@@ -70,11 +92,6 @@ fn vectors() -> BTreeMap<String, Case> {
             case.expect.push(line.to_owned());
         }
     }
-    assert!(
-        out.len() >= 40,
-        "the vectors file holds {} cases",
-        out.len()
-    );
     out
 }
 
@@ -150,6 +167,50 @@ impl Flat {
             u64::from(c.route_registry_version),
         );
         self.t(&format!("{p}accepted_async"), c.accepted_async);
+    }
+
+    /// An `AuditRef` (0.15) in field-number order: stream, event_id, then the one position member.
+    fn audit_ref(r: &proto::AuditRef) -> Vec<String> {
+        use proto::audit_ref::Position;
+        let mut f = Flat::default();
+        if let Some(st) = &r.stream {
+            let p = f.m("stream");
+            if let Some(sc) = &st.scope {
+                f.scope(&format!("{p}scope"), sc);
+            }
+            f.e(&format!("{p}stream_kind"), st.stream_kind);
+            f.b(&format!("{p}partition"), &st.partition);
+        }
+        f.b("event_id", &r.event_id);
+        match &r.position {
+            Some(Position::Outbox(o)) => {
+                let p = f.m("outbox");
+                f.u(&format!("{p}partition"), u64::from(o.partition));
+                f.u(&format!("{p}commit_order"), o.commit_order);
+            }
+            Some(Position::Head(h)) => {
+                let p = f.m("head");
+                f.u(&format!("{p}seq"), h.seq);
+            }
+            Some(Position::Spool(s)) => {
+                let p = f.m("spool");
+                f.b(&format!("{p}node_id"), &s.node_id);
+                f.u(&format!("{p}boot"), u64::from(s.boot));
+                f.u(&format!("{p}seq"), s.seq);
+            }
+            Some(Position::Journal(j)) => {
+                let p = f.m("journal");
+                f.b(&format!("{p}node_id"), &j.node_id);
+                f.u(&format!("{p}seq"), j.seq);
+            }
+            Some(Position::External(e)) => {
+                let p = f.m("external");
+                f.e(&format!("{p}store"), e.store);
+                f.u(&format!("{p}index"), e.index);
+            }
+            None => {}
+        }
+        f.0
     }
 
     fn event(ev: &AuditEvent) -> Vec<String> {
@@ -406,6 +467,68 @@ fn ct_tel_60_refusals_refused_with_paired_golden() {
         n += 1;
     }
     assert!(n >= 41, "{n} refusals");
+}
+
+/// CT-TEL-60 `AuditRef` PRESERVE (0.15): every reference golden decodes to the reference's fields and re-encodes
+/// byte for byte; the 128-byte one, padded with an undefined field, is accepted and never re-encodes to its bytes.
+#[test]
+fn ct_tel_60_audit_ref_goldens_decode_and_reencode() {
+    let mut n = 0;
+    for (name, c) in ref_vectors().iter().filter(|(_, c)| !is_refusal(c)) {
+        let r = decode_audit_ref(&c.bytes)
+            .unwrap_or_else(|e| panic!("{name}: refused: {}", e.reason()));
+        assert_eq!(Flat::audit_ref(&r), c.expect[1..], "{name}: decoded fields");
+        let again = encode_audit_ref(&r);
+        match c.expect[0].as_str() {
+            "reencode=identical" => assert_eq!(again.as_deref(), Ok(c.bytes.as_slice()), "{name}"),
+            "reencode=lossy" => {
+                assert_ne!(again.as_deref(), Ok(c.bytes.as_slice()), "{name}")
+            }
+            other => panic!("{name}: {other}"),
+        }
+        n += 1;
+    }
+    assert!(n >= 7, "{n} AuditRef goldens");
+}
+
+/// CT-TEL-60 `AuditRef` DENY (0.15): every reference refusal is refused with the reference's reason, and its paired
+/// golden is accepted.
+#[test]
+fn ct_tel_60_audit_ref_refusals_refused_with_paired_golden() {
+    let v = ref_vectors();
+    let mut n = 0;
+    for (name, c) in v.iter().filter(|(_, c)| is_refusal(c)) {
+        let want = c.expect[0].strip_prefix("reject=").unwrap();
+        let pair = c.expect[1].strip_prefix("pair=").unwrap();
+        match decode_audit_ref(&c.bytes) {
+            Ok(_) => panic!("{name}: accepted, expected {want}"),
+            Err(e) => assert_eq!(e.reason(), want, "{name}"),
+        }
+        let p = &v[pair];
+        assert!(!is_refusal(p), "{name}: pair {pair} is a refusal");
+        assert!(
+            decode_audit_ref(&p.bytes).is_ok(),
+            "{name}: pair {pair} refused"
+        );
+        n += 1;
+    }
+    assert!(n >= 25, "{n} AuditRef refusals");
+}
+
+/// The bound both ways, from the contract's numbers (SEAM-18 §3.5; SEAM-08 §3.28 `AuditEvidence.persisted`): the
+/// reference's largest real form is 117 bytes, a 128-byte reference is a golden, a 129-byte one is `RefTooLarge`.
+#[test]
+fn ct_tel_60_audit_ref_vectors_hold_the_bound() {
+    let v = ref_vectors();
+    assert_eq!(v["ref-spool-largest"].bytes.len(), 117);
+    assert!(
+        v.values()
+            .any(|c| !is_refusal(c) && c.bytes.len() == 128 && decode_audit_ref(&c.bytes).is_ok())
+    );
+    assert!(
+        v.values()
+            .any(|c| c.bytes.len() == 129 && c.expect[0] == "reject=RefTooLarge")
+    );
 }
 
 /// DENY/PRESERVE (redacting Debug): a decoded golden's `Debug` names its kind and length and carries none of the

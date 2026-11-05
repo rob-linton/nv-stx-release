@@ -15,9 +15,11 @@ Usage (always `python3 -I`, standard library only):
                                                                # and require its expectation
   python3 -I tools/fixture-ref/telemetry/audit_ref.py --lint   # the registry lint only
 
-Vectors: one file, `schemas/telemetry/fixtures/audit/audit-event.v1.vectors.txt` (format in its header). A golden
-case's expectation is `kind=<rendered kind>`, `reencode=identical|lossy` and the flattened fields; a refusal's is
-`reject=<Reason>` and `pair=<golden case>` (the valid vector the refusal differs from).
+Vectors: `schemas/telemetry/fixtures/audit/audit-event.v1.vectors.txt` (format in its header). A golden case's
+expectation is `kind=<rendered kind>`, `reencode=identical|lossy` and the flattened fields; a refusal's is
+`reject=<Reason>` and `pair=<golden case>` (the valid vector the refusal differs from). Since 0.15 also
+`audit-ref.v1.vectors.txt` beside it: the `AuditRef` (§3.5) goldens, among them the 117-byte largest real form and a
+128-byte one, and its refusals, among them 129 bytes (`RefTooLarge`); a golden expects `reencode=` and the fields.
 
 Flattened form, one `path=value` line per field in field-number order, depth first: an implicit-presence scalar only
 when it is not its default; an `optional` scalar when present; a present message (and a set oneof member, named by
@@ -923,7 +925,177 @@ def lint():
     return errs
 
 
+# --------------------------------------------------------------------------------------------------- AuditRef (0.15)
+MAX_REF = 128  # §3.5 (0.15): an AuditRef is at most 128 bytes, the bound of SEAM-08 0.13 `AuditEvidence.persisted`
+LARGEST_REF = 117  # §3.5 (0.15): the largest real form, a namespace stream with a 16-byte partition and a spool
+# position with boot u32::MAX and seq u64::MAX
+
+
+def validate_ref(r):
+    """The §3.5 `AuditRef` rules in field order: the stream (scope, kind, partition), event_id, the one position."""
+    st = r.get("stream")
+    if st is None:
+        raise Reject("Missing(stream)")
+    scope_ok(st.get("scope"), "stream.scope")
+    sk = st.get("stream_kind", 0)
+    need(sk != 0 and sk in ENUMS["StreamKind"].values(), "stream.stream_kind")
+    need(len(st.get("partition", b"")) <= 16, "stream.partition")
+    need(id16(r.get("event_id", b"")), "event_id")
+    if "outbox" in r:
+        need(r["outbox"].get("partition", 0) <= 0xFFFF, "position.partition")
+    elif "head" in r:
+        need(r["head"].get("seq", 0) >= 1, "position.seq")
+    elif "spool" in r:
+        s = r["spool"]
+        need(id16(s.get("node_id", b"")) and s.get("boot", 0) >= 1 and s.get("seq", 0) >= 1, "position.spool")
+    elif "journal" in r:
+        j = r["journal"]
+        need(id16(j.get("node_id", b"")) and j.get("seq", 0) >= 1, "position.journal")
+    elif "external" in r:
+        store = r["external"].get("store", 0)
+        need(store != 0 and store in ENUMS["ExternalStore"].values(), "position.store")
+    else:
+        raise Reject("Missing(position)")
+
+
+def decode_ref(b):
+    """The reference `AuditRef` decoder: the size bound before any parsing, the singular wire rule (one occurrence of
+    every field, one position), then the field rules."""
+    if len(b) > MAX_REF:
+        raise Reject("RefTooLarge")
+    r = decode("AuditRef", b)
+    validate_ref(r)
+    return r
+
+
+def ref_stream(scope=None, kind=3, partition=b""):
+    return {"scope": scope or {"kind": 4, "tenant_id": TENANT, "namespace_id": NAMESPACE}, "stream_kind": kind,
+            "partition": partition}
+
+
+def ref_goldens():
+    """{case: AuditRef value}: the largest real form, a small one, and one per position member."""
+    return {
+        "ref-spool-largest": {"stream": ref_stream(partition=b"\xff" * 16), "event_id": eid(1),
+                              "spool": {"node_id": NODE, "boot": 0xFFFFFFFF, "seq": (1 << 64) - 1}},
+        "ref-spool-small": {"stream": ref_stream(), "event_id": eid(2), "spool": {"node_id": NODE, "boot": 1, "seq": 1}},
+        "ref-outbox": {"stream": ref_stream(kind=1, partition=b"\x00\x07"), "event_id": eid(3),
+                       "outbox": {"partition": 0xFFFF, "commit_order": 7}},
+        "ref-head": {"stream": ref_stream(scope=NODE_SCOPE, kind=2), "event_id": eid(4), "head": {"seq": 1}},
+        "ref-journal": {"stream": ref_stream(scope=NODE_SCOPE, kind=4), "event_id": eid(5),
+                        "journal": {"node_id": NODE, "seq": 9}},
+        "ref-external": {"stream": ref_stream(scope={"kind": 1}, kind=5), "event_id": eid(6),
+                         "external": {"store": 1, "index": 0}},
+    }
+
+
+def ref_padded(n):
+    """The largest real form padded to exactly n bytes with an undefined length-delimited field (99): bytes a decoder
+    accepts within the bound and must never re-encode to the same bytes."""
+    b = encode("AuditRef", ref_goldens()["ref-spool-largest"])
+    pad = n - len(b) - 3
+    return b + bytes([0x9A, 0x06, pad]) + b"A" * pad
+
+
+def ref_refusals(g):
+    """[(case, pair, reason, bytes)]: each refusal differs from its paired golden in one rule."""
+    out = []
+
+    def bad(case, pair, reason, mutate):
+        v = _copy(g[pair])
+        mutate(v)
+        out.append((case, pair, reason, encode("AuditRef", v)))
+
+    small, largest = "ref-spool-small", "ref-spool-largest"
+    out.append(("refuse-ref-129-bytes", "ref-at-bound", "RefTooLarge", ref_padded(MAX_REF + 1)))
+    bad("refuse-ref-no-stream", small, "Missing(stream)", lambda v: v.pop("stream"))
+    bad("refuse-ref-no-scope", small, "Missing(stream.scope)", lambda v: v["stream"].pop("scope"))
+    bad("refuse-ref-scope-shape", small, "Invalid(stream.scope)",
+        lambda v: v["stream"]["scope"].update(node_id=NODE))
+    bad("refuse-ref-stream-kind-0", small, "Invalid(stream.stream_kind)", lambda v: v["stream"].pop("stream_kind"))
+    bad("refuse-ref-stream-kind-unknown", small, "Invalid(stream.stream_kind)",
+        lambda v: v["stream"].update(stream_kind=8))
+    bad("refuse-ref-partition-17", largest, "Invalid(stream.partition)",
+        lambda v: v["stream"].update(partition=b"\xff" * 17))
+    bad("refuse-ref-event-id-zero", small, "Invalid(event_id)", lambda v: v.update(event_id=bytes(16)))
+    bad("refuse-ref-event-id-absent", small, "Invalid(event_id)", lambda v: v.pop("event_id"))
+    bad("refuse-ref-event-id-15", small, "Invalid(event_id)", lambda v: v.update(event_id=eid(2)[:15]))
+    bad("refuse-ref-no-position", small, "Missing(position)", lambda v: v.pop("spool"))
+    bad("refuse-ref-spool-boot-0", small, "Invalid(position.spool)", lambda v: v["spool"].pop("boot"))
+    bad("refuse-ref-spool-seq-0", small, "Invalid(position.spool)", lambda v: v["spool"].pop("seq"))
+    bad("refuse-ref-spool-node-15", small, "Invalid(position.spool)",
+        lambda v: v["spool"].update(node_id=NODE[:15]))
+    bad("refuse-ref-outbox-partition", "ref-outbox", "Invalid(position.partition)",
+        lambda v: v["outbox"].update(partition=0x10000))
+    bad("refuse-ref-head-seq-0", "ref-head", "Invalid(position.seq)", lambda v: v["head"].pop("seq"))
+    bad("refuse-ref-journal-seq-0", "ref-journal", "Invalid(position.journal)", lambda v: v["journal"].pop("seq"))
+    bad("refuse-ref-journal-node-zero", "ref-journal", "Invalid(position.journal)",
+        lambda v: v["journal"].update(node_id=bytes(16)))
+    bad("refuse-ref-external-store-0", "ref-external", "Invalid(position.store)", lambda v: v["external"].pop("store"))
+    bad("refuse-ref-external-store-unknown", "ref-external", "Invalid(position.store)",
+        lambda v: v["external"].update(store=4))
+    # the singular wire rule (§3.5): a second position, a repeated field at each level, a truncated position
+    bad("refuse-ref-two-positions", small, "Malformed", lambda v: v.update(__raw__=bytes([0x22, 0x02, 0x08, 0x01])))
+    bad("refuse-ref-repeated-event-id", small, "Malformed",
+        lambda v: v.update(__raw__=bytes([0x12, 0x10]) + eid(2)))
+    bad("refuse-ref-repeated-stream-kind", small, "Malformed", lambda v: v["stream"].update(__raw__=b"\x10\x03"))
+    bad("refuse-ref-repeated-scope-kind", small, "Malformed",
+        lambda v: v["stream"]["scope"].update(__raw__=b"\x08\x04"))
+    bad("refuse-ref-repeated-spool-seq", small, "Malformed", lambda v: v["spool"].update(__raw__=b"\x18\x01"))
+    out.append(("refuse-ref-truncated", largest, "Malformed", encode("AuditRef", g[largest])[:-1]))
+    return out
+
+
+def render_ref_cases():
+    """[(case, bytes, expectation lines)] of the AuditRef file: goldens, the 128-byte padded golden, then refusals."""
+    g, out = ref_goldens(), []
+    for case, r in g.items():
+        out.append((case, encode("AuditRef", r), ["reencode=identical"] + flatten("AuditRef", r)))
+    at = ref_padded(MAX_REF)
+    out.append(("ref-at-bound", at, ["reencode=lossy"] + flatten("AuditRef", decode_ref(at))))
+    for case, pair, reason, b in ref_refusals(g):
+        out.append((case, b, [f"reject={reason}", f"pair={pair}"]))
+    return out
+
+
+def check_ref(text):
+    """The AuditRef file's expectations, decoded with this reference, and the bound it must carry."""
+    errs, cases = [], parse_text(text)
+    for case, (b, exp) in cases.items():
+        head = dict(l.split("=", 1) for l in exp[:2])
+        try:
+            r, got = decode_ref(b), None
+        except Reject as e:
+            got = str(e)
+        if "reject" in head:
+            if got != head["reject"]:
+                errs.append(f"{case}: reference gives {got}, expected reject={head['reject']}")
+            if head["pair"] not in cases or cases[head["pair"]][1][0].startswith("reject="):
+                errs.append(f"{case}: pair {head['pair']} is not a golden case")
+        elif got is not None:
+            errs.append(f"{case}: golden refused by the reference: {got}")
+        elif flatten("AuditRef", r) != exp[1:]:
+            errs.append(f"{case}: decoded fields differ from the expectation")
+    goldens = {c: (b, exp) for c, (b, exp) in cases.items() if not exp[0].startswith("reject=")}
+    if len(goldens.get("ref-spool-largest", (b"", []))[0]) != LARGEST_REF:
+        errs.append(f"ref-spool-largest is not the {LARGEST_REF}-byte largest real form")
+    if not any(len(b) == MAX_REF for b, _exp in goldens.values()):
+        errs.append(f"no golden of exactly {MAX_REF} bytes")
+    if not any(len(b) == MAX_REF + 1 and exp[0] == "reject=RefTooLarge" for b, exp in cases.values()):
+        errs.append(f"no {MAX_REF + 1}-byte RefTooLarge refusal")
+    for member in ("outbox", "head", "spool", "journal", "external"):
+        if not any(f"{member}={{}}" in exp for _b, exp in goldens.values()):
+            errs.append(f"no AuditRef golden with a {member} position")
+    return errs
+
+
 # --------------------------------------------------------------------------------------------------- files
+REF_VECTORS = "audit-ref.v1.vectors.txt"
+REF_HEADER = """# nvstx.audit.v1 AuditRef vectors (SEAM-18 §3.5, 0.15; the bytes of SEAM-08 0.13 `AuditEvidence.persisted`, at most
+# 128), generated by tools/fixture-ref/telemetry/audit_ref.py (independent reference; regenerate with --write, verify
+# with --check). Blocks as in audit-event.v1.vectors.txt. A golden case expects `reencode=identical|lossy` and the
+# flattened AuditRef fields; a refusal expects `reject=<Reason>` and `pair=<golden case>`.
+"""
 VECTORS = "audit-event.v1.vectors.txt"
 HEADER = """# nvstx.audit.v1 vectors (SEAM-18 §3.5, 0.10; CT-TEL-60), generated by tools/fixture-ref/telemetry/audit_ref.py
 # (independent reference; regenerate with --write, verify with --check). One block per case:
@@ -985,11 +1157,15 @@ def render_cases():
     return out
 
 
-def render_text():
-    parts = [HEADER]
-    for case, b, exp in render_cases():
+def render_text(header=HEADER, cases=render_cases):
+    parts = [header]
+    for case, b, exp in cases():
         parts.append("\n".join([f"== {case}"] + hex_lines(b) + exp) + "\n")
     return "\n".join(parts)
+
+
+def render_ref_text():
+    return render_text(REF_HEADER, render_ref_cases)
 
 
 def parse_text(text):
@@ -1014,7 +1190,11 @@ def check():
     path = FIX / VECTORS
     if not path.is_file() or path.read_text() != text:
         errs.append(f"{path.relative_to(ROOT)}: differs from the reference (run --write)")
-    extra = [p.name for p in FIX.iterdir() if p.name != VECTORS] if FIX.is_dir() else []
+    ref_text, ref_path = render_ref_text(), FIX / REF_VECTORS
+    if not ref_path.is_file() or ref_path.read_text() != ref_text:
+        errs.append(f"{ref_path.relative_to(ROOT)}: differs from the reference (run --write)")
+    errs += check_ref(ref_text)
+    extra = [p.name for p in FIX.iterdir() if p.name not in (VECTORS, REF_VECTORS)] if FIX.is_dir() else []
     errs += [f"{name}: not produced by the reference" for name in extra]
     cases = parse_text(text)
     for case, (b, exp) in cases.items():
@@ -1054,6 +1234,8 @@ def write(out):
     out.mkdir(parents=True, exist_ok=True)
     (out / VECTORS).write_text(render_text())
     print(f"audit_ref: wrote {len(render_cases())} vectors to {out / VECTORS}")
+    (out / REF_VECTORS).write_text(render_ref_text())
+    print(f"audit_ref: wrote {len(render_ref_cases())} AuditRef vectors to {out / REF_VECTORS}")
     return 0
 
 

@@ -1325,11 +1325,9 @@ mod tests {
         let r = largest_ref();
         let bytes = encode_audit_ref(&r).unwrap();
         assert!(bytes.len() <= BOUND, "{}", bytes.len());
-        assert!(
-            bytes.len() >= 90,
-            "the largest form is about 97 bytes: {}",
-            bytes.len()
-        );
+        // hand-counted (SEAM-18 §3.5): stream 2 + (2 + 38 scope + 2 kind + 18 partition) = 62, event_id 18,
+        // spool 2 + (18 node + 6 boot u32::MAX + 11 seq u64::MAX) = 37
+        assert_eq!(bytes.len(), 117, "the largest form is 117 bytes");
         assert_eq!(decode_audit_ref(&bytes).unwrap(), r);
         let mut over = bytes.clone();
         over.resize(BOUND + 1, 0);
