@@ -858,8 +858,9 @@ passed is not an expiry change: it does not advance `CredentialGeneration`, so a
 refuses publication. Any other move to `Expired` is a withdrawal and does advance it: an administrative change to the
 expiry, and namespace deletion, which expires every S3 credential of the namespace (§3.23). The binding of `Credential(c)` into an S3 data
 decision's guard set is owed with nv-stx8's C2 line (P5-3d-3, whose request-context mint binds it), and G2's re-read at publication with the PUT
-publication slice. Until P5-3d-3 binds it, nothing catches a revocation during the body, neither G2 nor the §3.15
-re-run. The unit halves are owed with SEAM-07's C2 (#673).
+publication slice. Until P5-3d-3 binds it, nothing catches a credential withdrawn during the body, neither G2 nor
+the §3.15 re-run (an explicit capability revoke is still caught by step 7 at the re-run), so until then the S3 data
+path falls short of INV-AUZ-30's in-flight half for credentials. The unit halves are owed with SEAM-07's C2 (#673).
 
 [PROPOSED] (0.8) `derive` checks in this order, and the first failure wins:
 1. The caller's role is `Lb`, else `AUZ_SERVICE_NOT_ASSIGNED`. Only nv-stx-lb receives derived keys (INV-AUZ-19).
@@ -2968,7 +2969,10 @@ router skill `nv-stx-seams` and `.claude/skills/nv-stx-seam-authn-authz/SKILL.md
      token's publication open (§3.15 "The `PUBLISH` re-run", point 4).
    - SEAM-08: the session-close reason when a step-7 revocation does not fit and tears the session down (§3.15),
      and whether a long lb ↔ storage session should rotate before its step-7 list fills. The list keeps every
-     revocation for the session's lifetime, so a full list costs a teardown: availability, never safety.
+     revocation for the session's lifetime, so a full list costs a teardown: availability, never safety. The answer
+     must cover the list filled on purpose: explicit revokes are SEAM-08 cancels, which a client drives by starting
+     and aborting PUTs, so a shared lb ↔ storage session must rotate or bound its list before it fills, or one
+     tenant's cancels tear the session down for every tenant on it.
    - nv-stx8 (P5-3d-3): the request-context mint binds `Credential(c)` at the evidence's `CredentialGeneration`
      (§3.8, CT-AUZ-26).
 6. When a change touches an architecture decision (for example the authentication/authorization split or the
