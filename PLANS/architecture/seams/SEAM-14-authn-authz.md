@@ -1072,7 +1072,7 @@ current `x-amz-date` would reach step 6 for an `Active` key only, which is an or
 
 (0.28) [PROPOSED] **Step 7 under a held ring, and the residuals.** With step 3a, a ring outage no longer reaches step 7.
 With site 1, an AEAD failure under a held ring answers like an unknown key. One step-7 case keeps its 503: a record
-sealed under a `key_id` the held ring lacks. Two causes produce it:
+sealed under a `key_id` the held ring lacks. Three causes produce it:
 - **Retirement.** A member left the ring while records sealed under it remain. SEAM-13 §3.19's purpose table keeps a
   member `VerifyOnly` until the re-seal job finishes. The SEAM-13 0.33 draft's D1 lets a member leave only after every
   record sealed under it has been re-sealed. It has not landed yet.
