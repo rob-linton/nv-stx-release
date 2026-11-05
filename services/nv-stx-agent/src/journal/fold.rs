@@ -1,0 +1,85 @@
+//! Compaction folding (SEAM-19 §3.20, 0.44; nv-stx's ruling of 5 November 2026 on Q-E1 (b), constraints 1-3, and the
+//! operator's acceptance of the MVP §3 L206 reading: "keep the current security state and its rollback floors, plus
+//! every security event; older same-key copies may fold").
+//!
+//! The store never decodes a payload. Liveness belongs to each record type's payload owner, which registers a
+//! [`FoldOwner`] in its own module (`identity_floors.rs` for `0x8013`, `bootstrap_store.rs` for `0x8023` kind 4 and
+//! `0x8060`). An owner is a pure value: it holds codecs, step functions and key handles, never a lock or a journal
+//! handle, because [`super::store::Store::compact`] runs under the journal lock.
+//!
+//! The per-type table:
+//! - **Folds under an owner rule:** [`FOLD_ELIGIBLE`] (`0x8013`, `0x8023` kind 4, `0x8060`), and nothing else. An
+//!   eligible type with no owner is kept whole.
+//! - **Never folds:** the event-type security records (`0x8050` mode transitions, `0x8020` consumed claims, `0x8012`
+//!   recovery policy, `0x80A2` NVP controller tasks), `0x0100` audit (moved to `audit-`, never dropped) and the store's
+//!   own `0x8001`/`0x8002`. An owner claiming one is refused.
+//! - **Kept until the payload owner registers a rule** (a SEAM-19 version change to [`FOLD_ELIGIBLE`]): every other
+//!   type, `0x0061` included (kept whole in 0.44; a later version may fold it under operator ruling q10 and SEAM-14
+//!   0.25 §3.19).
+//!
+//! The procedure ([`plan`]): owners are validated against the allowlist; each owner sees only the frames of the types
+//! it claims; frames are grouped by `(record_type, key)`; the max-seq frame of each group is kept and every other
+//! frame of the group is dropped only if the owner's `may_drop(superseded, kept)` says so; the owner's `check(full,
+//! folded)` must then hold; and a store-side post-condition, independent of every owner, is checked before anything is
+//! written. Any refusal writes nothing and leaves the store writable.
+
+use std::collections::BTreeSet;
+
+use nv_stx_journal::frame::Frame;
+
+// SEAM-19 INV-DEP-09: the allowlist of record types an owner may fold (nv-stx MED-1 (a)); adding one is a SEAM-19
+// version change under the router
+pub(crate) const FOLD_ELIGIBLE: &[u16] = &[0x8013, 0x8023, 0x8060];
+
+/// An owner-defined key, opaque to the store: frames of one record type with equal keys are copies of one live value.
+#[derive(Debug, Clone, PartialEq, Eq, PartialOrd, Ord)]
+pub(crate) struct FoldKey(pub(crate) Vec<u8>);
+
+/// Why an owner refuses a compaction (named in the store's `tracing::warn!`).
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) enum FoldError {
+    /// The frame's payload does not decode far enough to key it: damage, never a drop.
+    Undecodable(&'static str),
+    /// The history fails the owner's rule (a lowered floor, a reopened claim, a generation decrease).
+    Refused(&'static str),
+}
+
+/// A record type's payload owner's fold rule (nv-stx MED-2: a pure value, never a handle).
+pub(crate) trait FoldOwner {
+    /// The record types this owner folds; each must be in [`FOLD_ELIGIBLE`] and claimed by no other owner.
+    fn record_types(&self) -> &'static [u16];
+    /// The frame's key, or `None` to keep this frame verbatim (a kind the owner does not fold).
+    fn key(&self, f: &Frame) -> Result<Option<FoldKey>, FoldError>;
+    /// Whether `superseded` (an older frame of `kept`'s group) may be dropped beside `kept`, the group's max-seq frame.
+    fn may_drop(&self, superseded: &Frame, kept: &Frame) -> Result<bool, FoldError>;
+    /// The whole-fold proof: the owner's own fold over `full` (every frame of its types) succeeds and equals its fold
+    /// over `folded` (what the snapshot keeps of them); every `None`-keyed frame is in `folded`.
+    fn check(&self, full: &[&Frame], folded: &[&Frame]) -> Result<(), FoldError>;
+}
+
+/// What a fold drops: the seqs, and the record type of each.
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+pub(crate) struct FoldPlan {
+    /// The dropped frames, as `(seq, record_type)`.
+    pub(crate) dropped: BTreeSet<(u64, u16)>,
+}
+
+/// Why a fold was refused: the record type (0 for an owner-set refusal) and the reason, for the store's log.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) struct FoldRefusal {
+    /// The record type concerned, or 0.
+    pub(crate) record_type: u16,
+    /// The reason.
+    pub(crate) why: &'static str,
+}
+
+/// Plans the fold of `base` (every state frame of the snapshot and the live chain: no `0x8001`, no `0x0100`, no
+/// `0x8002`; in seq order) under `owners`.
+///
+/// # Errors
+/// [`FoldRefusal`]: an owner outside the allowlist or claiming a type twice, a key or `may_drop` error, a failed
+/// `check`, or the store-side post-condition.
+pub(crate) fn plan(base: &[Frame], owners: &[&dyn FoldOwner]) -> Result<FoldPlan, FoldRefusal> {
+    let _ = (base, owners);
+    Ok(FoldPlan::default())
+}

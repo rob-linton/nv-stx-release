@@ -47,6 +47,7 @@ use nv_stx_types::generation::CredentialGeneration;
 use nv_stx_types::id::{CredentialId, NodeId, RealmId};
 use nv_stx_types::principal::AuthorityScope;
 
+use crate::journal::fold::{FoldError, FoldKey, FoldOwner};
 use crate::journal::store::{PersistError, Store};
 
 /// What this store needs of the host journal: the agent's [`Store`], or a fault-injecting fake in tests.
@@ -489,6 +490,31 @@ impl LocalCredentialStore for JournalBootstrapStore {
             inner.fold.put_account(next);
             Ok(Recorded::Current)
         })
+    }
+}
+
+/// The fold owner of `0x8023` kind 4 and `0x8060` (SEAM-19 0.44 compaction folding; SEAM-14 §3.19, SEAM-17 §3.13.1;
+/// plan §8.10.2, §8.18): a pure value (MED-2), holding nothing but the codec.
+pub(crate) struct BootstrapFold;
+
+impl FoldOwner for BootstrapFold {
+    fn record_types(&self) -> &'static [u16] {
+        &[CLAIM_RECORD_TYPE, ACCOUNT_RECORD_TYPE]
+    }
+
+    fn key(&self, f: &Frame) -> Result<Option<FoldKey>, FoldError> {
+        let _ = f;
+        Ok(None)
+    }
+
+    fn may_drop(&self, superseded: &Frame, kept: &Frame) -> Result<bool, FoldError> {
+        let _ = (superseded, kept);
+        Ok(false)
+    }
+
+    fn check(&self, full: &[&Frame], folded: &[&Frame]) -> Result<(), FoldError> {
+        let _ = (full, folded);
+        Ok(())
     }
 }
 

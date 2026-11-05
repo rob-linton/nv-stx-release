@@ -88,6 +88,7 @@ use nv_stx_journal::frame::{
 };
 use nv_stx_journal::header::header_payload;
 use nv_stx_journal::recover::{self, State};
+use nv_stx_journal::tombstone::Tombstone;
 use nv_stx_telemetry::audit::kinds::TEL_AUDIT_RESERVE_TIER_CHANGED;
 use nv_stx_telemetry::audit::proto::audit_details::Details;
 use nv_stx_telemetry::audit::proto::{
@@ -96,6 +97,9 @@ use nv_stx_telemetry::audit::proto::{
 use nv_stx_telemetry::audit::reserve::tier_of;
 use nv_stx_telemetry::audit::{DecodedAuditEvent, SCHEMA_VERSION, decode};
 use nv_stx_types::id::NodeId;
+
+use super::fold::FoldOwner;
+use super::layout::Rule;
 
 /// Segments roll at 1 MiB, between batches (SEAM-19 §3.20).
 pub(crate) const SEGMENT_MAX: u64 = 1 << 20;
@@ -182,6 +186,9 @@ pub(crate) enum AuditShareStatus {
     Ok,
     /// The audit share is at `mutation-floor` or worse (audited mutations are refused) and no exporter exists.
     FullNoExporter,
+    /// The audit share is at `mutation-floor` or worse and an exporter exists that has not relieved it yet (Q-E4: never
+    /// `Ok` at a floor). Unreachable while [`EXPORTER`] is `false`.
+    FullExportPending,
 }
 
 // SEAM-18 INV-TEL-02: owed to the readiness surface (SEAM-19 with SEAM-11, OD-TOP-25), which does not exist yet; the
@@ -192,13 +199,134 @@ pub(crate) const AUDIT_FULL_NO_EXPORTER_REASON: &str = "audit share full, no exp
 /// DEV-3); while it is `false` a full audit share can only be relieved by an operator (XO ruling Q9 (a)).
 const EXPORTER: bool = false;
 
+/// The Q-E4 reason text of [`AuditShareStatus::FullExportPending`].
+pub(crate) const AUDIT_FULL_EXPORT_PENDING_REASON: &str = "audit share full, export pending";
+
+#[cfg(test)]
+thread_local! {
+    /// Test harness only: [`exporter`] answers this instead of [`EXPORTER`] when set (Q-E4's exporter-on rows).
+    pub(crate) static EXPORTER_OVERRIDE: std::cell::Cell<Option<bool>> = const { std::cell::Cell::new(None) };
+}
+
+/// Whether an exporter exists ([`EXPORTER`]; a test may override it on its own thread).
+fn exporter() -> bool {
+    #[cfg(test)]
+    if let Some(on) = EXPORTER_OVERRIDE.with(std::cell::Cell::get) {
+        return on;
+    }
+    EXPORTER
+}
+
 impl AuditShareStatus {
     /// The reason text, when the status is not `Ok`.
     pub(crate) fn reason(self) -> Option<&'static str> {
         match self {
             AuditShareStatus::Ok => None,
             AuditShareStatus::FullNoExporter => Some(AUDIT_FULL_NO_EXPORTER_REASON),
+            AuditShareStatus::FullExportPending => Some(AUDIT_FULL_EXPORT_PENDING_REASON),
         }
+    }
+}
+
+/// What a completed compaction did (SEAM-19 0.44 §3.20 Compaction).
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub(crate) struct CompactReport {
+    /// The snapshot's seq S: the last committed seq it covers.
+    pub(crate) snapshot_seq: u64,
+    /// State frames the snapshot keeps.
+    pub(crate) kept: u64,
+    /// Frames the snapshot's tombstones stand for, this compaction's and earlier ones' (covered headers and markers
+    /// included): the marker's key 4.
+    pub(crate) dropped: u64,
+    /// `0x0100` frames moved to `audit-<S>`.
+    pub(crate) moved: u64,
+}
+
+/// Test-only failpoints of the compaction and open steps (SEAM-19 0.44; plan §8.11 M6, §8.16 L2): every syscall step
+/// calls [`failpoint::tick`] first, so a test can stop a run before any step `k` (a crash) and enumerate every crash
+/// state, or inject one named fault.
+pub(crate) mod failpoint {
+    use std::io;
+
+    /// A named fault.
+    #[derive(Debug, Clone, Copy, PartialEq, Eq)]
+    pub(crate) enum Fault {
+        /// `ENOSPC` writing the `audit-` temp file.
+        AuditWrite,
+        /// `EIO` on the `audit/` directory fsync after the rename.
+        AuditDirSync,
+        /// The `audit-` read-back returns one frame fewer.
+        AuditReadBack,
+        /// `ENOSPC` writing the snapshot temp file.
+        SnapshotWrite,
+        /// `EIO` on the journal directory fsync after the snapshot rename.
+        SnapshotDirSync,
+        /// The snapshot read-back sees one flipped payload byte.
+        SnapshotReadBack,
+        /// `EIO` reading an `audit-` file at open.
+        OpenAuditRead,
+    }
+
+    #[cfg(test)]
+    thread_local! {
+        static CRASH_AT: std::cell::Cell<u64> = const { std::cell::Cell::new(0) };
+        static TICKS: std::cell::Cell<u64> = const { std::cell::Cell::new(0) };
+        static LABELS: std::cell::RefCell<Vec<&'static str>> = const { std::cell::RefCell::new(Vec::new()) };
+        static FAULT: std::cell::Cell<Option<Fault>> = const { std::cell::Cell::new(None) };
+    }
+
+    /// Test harness: crash before the `k`-th step from now (1-based; 0 never), clearing the step count and labels.
+    #[cfg(test)]
+    pub(crate) fn arm(k: u64) {
+        CRASH_AT.with(|c| c.set(k));
+        TICKS.with(|t| t.set(0));
+        LABELS.with(|l| l.borrow_mut().clear());
+    }
+
+    /// Test harness: inject `f` (or nothing) from now on.
+    #[cfg(test)]
+    pub(crate) fn inject(f: Option<Fault>) {
+        FAULT.with(|x| x.set(f));
+    }
+
+    /// Test harness: the steps ticked since [`arm`], by label.
+    #[cfg(test)]
+    pub(crate) fn labels() -> Vec<&'static str> {
+        LABELS.with(|l| l.borrow().clone())
+    }
+
+    /// Before each syscall step: a crash armed at this step stops the run here.
+    #[cfg(test)]
+    pub(crate) fn tick(label: &'static str) -> io::Result<()> {
+        let n = TICKS.with(|t| {
+            let n = t.get().saturating_add(1);
+            t.set(n);
+            n
+        });
+        LABELS.with(|l| l.borrow_mut().push(label));
+        if CRASH_AT.with(std::cell::Cell::get) == n {
+            return Err(io::Error::other(format!("failpoint: crash before {label}")));
+        }
+        Ok(())
+    }
+
+    /// Outside tests every step runs.
+    #[cfg(not(test))]
+    #[allow(clippy::unnecessary_wraps)]
+    pub(crate) fn tick(_label: &'static str) -> io::Result<()> {
+        Ok(())
+    }
+
+    /// Whether `f` is injected.
+    #[cfg(test)]
+    pub(crate) fn fault(f: Fault) -> bool {
+        FAULT.with(std::cell::Cell::get) == Some(f)
+    }
+
+    /// Outside tests nothing is injected.
+    #[cfg(not(test))]
+    pub(crate) fn fault(_f: Fault) -> bool {
+        false
     }
 }
 
@@ -317,8 +445,30 @@ pub(crate) enum ReadOnlyReason {
     Scan(recover::ReadOnly),
     /// A `log-` file whose name is not `log-<16 lowercase hex>.nvj`.
     BadSegmentName(String),
-    /// A write or sync failed after open.
+    /// A write or sync failed after open, or a compaction step failed after its snapshot rename (until reopen).
     AfterIoError,
+    /// The 0.44 open's rule 5: the directories match no open rule (SEAM-19 0.44; the reason names the first check
+    /// that failed). Nothing was written.
+    Layout(&'static str),
+    /// `snapshot-<seq>` does not scan at `offset` (`recover::scan_snapshot`).
+    Snapshot {
+        /// The snapshot's seq.
+        seq: u64,
+        /// Byte offset of the refused frame.
+        offset: usize,
+    },
+    /// The newest snapshot's kept frames, tombstone runs and `audit-` records do not cover 1..=S exactly.
+    SnapshotCoverage,
+    /// `audit-<seq>` does not scan at `offset`.
+    Audit {
+        /// The file's seq.
+        seq: u64,
+        /// Byte offset of the refused frame.
+        offset: usize,
+    },
+    /// An orphan `audit-<seq>` above the newest snapshot holds a record that is not in the live `log-` chain: it is
+    /// kept, never unlinked.
+    OrphanUnproven(u64),
 }
 
 struct Segment {
@@ -331,6 +481,16 @@ struct Segment {
 /// An open journal.
 pub(crate) struct Store {
     dir: PathBuf,
+    /// The `audit/` directory of `audit-<S>` files (SEAM-19 §3.20 layout; created by the first compaction).
+    audit_dir: PathBuf,
+    /// The segment size at which a new batch rolls ([`SEGMENT_MAX`]; a test may lower it).
+    segment_max: u64,
+    /// The newest snapshot's seq S, or 0 when none exists.
+    snapshot_seq: u64,
+    /// The newest snapshot's tombstone runs (diagnostic; never in [`Store::frames`]).
+    tombstones: Vec<Tombstone>,
+    /// The open rule this store was opened under (§8.19.3).
+    open_rule: Rule,
     _lock: File,
     node_id: [u8; 16],
     read_only: Option<ReadOnlyReason>,
@@ -421,6 +581,14 @@ fn above_mutation_floor(t: ReserveTier) -> bool {
 
 fn sync_dir(dir: &Path) -> io::Result<()> {
     File::open(dir)?.sync_all()
+}
+
+/// The `audit/` directory of a journal opened by [`Store::open`]: `<dir>.audit` beside it (a harness convention, D10;
+/// the agent's layout is [`Store::open_agent`]'s).
+pub(crate) fn audit_dir_of(dir: &Path) -> PathBuf {
+    let mut name = dir.file_name().map(std::ffi::OsStr::to_os_string).unwrap_or_default();
+    name.push(".audit");
+    dir.with_file_name(name)
 }
 
 fn segment_seq(name: &str) -> Option<u64> {
@@ -535,13 +703,28 @@ impl Store {
         node_id: [u8; 16],
         budgets: Budgets,
     ) -> Result<Store, PersistError> {
-        let mut store = Self::open_scan(dir, node_id, budgets)?;
+        Self::open_dirs(dir, &audit_dir_of(dir), node_id, budgets)
+    }
+
+    /// [`Store::open`] of the journal directory `dir` and the `audit/` directory `audit`, with the given shares.
+    pub(crate) fn open_dirs(
+        dir: &Path,
+        audit: &Path,
+        node_id: [u8; 16],
+        budgets: Budgets,
+    ) -> Result<Store, PersistError> {
+        let mut store = Self::open_scan(dir, audit, node_id, budgets)?;
         store.observe();
         Ok(store)
     }
 
     /// The lock, the recovery scan and the recounts of [`Store::open_with_budgets`].
-    fn open_scan(dir: &Path, node_id: [u8; 16], budgets: Budgets) -> Result<Store, PersistError> {
+    fn open_scan(
+        dir: &Path,
+        audit: &Path,
+        node_id: [u8; 16],
+        budgets: Budgets,
+    ) -> Result<Store, PersistError> {
         fs::create_dir_all(dir).map_err(PersistError::Io)?;
         let lock = OpenOptions::new()
             .create(true)
@@ -556,6 +739,11 @@ impl Store {
         }
         let mut store = Store {
             dir: dir.to_path_buf(),
+            audit_dir: audit.to_path_buf(),
+            segment_max: SEGMENT_MAX,
+            snapshot_seq: 0,
+            tombstones: Vec::new(),
+            open_rule: Rule::Zero,
             _lock: lock,
             node_id,
             read_only: None,
@@ -874,7 +1062,7 @@ impl Store {
         let roll = self
             .segment
             .as_ref()
-            .is_none_or(|s| s.has_batches && s.len.saturating_add(size) > SEGMENT_MAX);
+            .is_none_or(|s| s.has_batches && s.len.saturating_add(size) > self.segment_max);
         let header_cost = if roll {
             len_u64(HEADER_LEN).saturating_add(32)
         } else {
@@ -1020,11 +1208,77 @@ impl Store {
             self.audit_tier(),
             ReserveTier::MutationFloor | ReserveTier::RecoveryFloor
         );
-        if floor && !EXPORTER {
+        if floor && !exporter() {
             AuditShareStatus::FullNoExporter
         } else {
             AuditShareStatus::Ok
         }
+    }
+
+    /// Opens the agent's journal under `state_root`: `state_root/journal` and `state_root/audit` (SEAM-19 §3.20
+    /// layout).
+    pub(crate) fn open_agent(state_root: &Path, node_id: [u8; 16]) -> Result<Store, PersistError> {
+        Self::open_dirs(
+            &state_root.join("journal"),
+            &state_root.join("audit"),
+            node_id,
+            BUDGETS,
+        )
+    }
+
+    /// Whether a compaction would cover a closed segment (at least two live `log-` segments).
+    pub(crate) fn compaction_due(&self) -> bool {
+        false
+    }
+
+    /// Compacts the journal (SEAM-19 0.44 §3.20 Compaction): folds under `owners`, moves the covered `0x0100` frames to
+    /// `audit-<S>`, writes `snapshot-<S>` and the marker segment `log-<S+1>`, and unlinks the covered `log-` segments.
+    /// `Ok(None)`: nothing to compact, nothing written.
+    ///
+    /// # Errors
+    /// [`PersistError::ReadOnly`]; [`PersistError::Invalid`] for an owner or fold refusal (nothing written, writable);
+    /// [`PersistError::Budget`] when the transient does not fit the total (nothing written, writable);
+    /// [`PersistError::Io`]: before the snapshot rename the store stays writable (L6), after it it is read-only until
+    /// reopen.
+    pub(crate) fn compact(
+        &mut self,
+        owners: &[&dyn FoldOwner],
+    ) -> Result<Option<CompactReport>, PersistError> {
+        let _ = owners;
+        Ok(None)
+    }
+
+    /// The `0x0100` frames moved to `audit-` files, re-read from disk in seq order, one frame at a time.
+    pub(crate) fn audit_frames(&self) -> impl Iterator<Item = Result<Frame, PersistError>> + use<> {
+        std::iter::empty()
+    }
+
+    /// The newest snapshot's tombstone runs (diagnostic).
+    pub(crate) fn tombstones(&self) -> &[Tombstone] {
+        &self.tombstones
+    }
+
+    /// The newest snapshot's seq, 0 when none exists.
+    pub(crate) fn snapshot_seq(&self) -> u64 {
+        self.snapshot_seq
+    }
+
+    /// The `audit/` directory.
+    pub(crate) fn audit_dir(&self) -> &Path {
+        &self.audit_dir
+    }
+
+    /// The open rule this store was opened under.
+    #[cfg(test)]
+    pub(crate) fn open_rule(&self) -> Rule {
+        self.open_rule
+    }
+
+    /// Test harness only: roll segments at `max` bytes (small segments for the crash matrix; a 0.43 reader accepts
+    /// them).
+    #[cfg(test)]
+    pub(crate) fn set_segment_max(&mut self, max: u64) {
+        self.segment_max = max;
     }
 
     /// Logs what changed since the last open or commit: a newly pending crossing (once per pending pair) and the Q9

@@ -54,6 +54,7 @@ use nv_stx_journal::frame::Frame;
 use nv_stx_types::id::NodeId;
 
 use crate::bootstrap_store::Journal;
+use crate::journal::fold::{FoldError, FoldKey, FoldOwner};
 use crate::journal::store::PersistError;
 
 /// SEAM-19 host-journal record type `0x8050 DevelopmentModeTransition`.
@@ -364,6 +365,41 @@ impl FloorStore for JournalFloorStore {
                 Err(err)
             }
         }
+    }
+}
+
+/// The `0x8013 IdentityFloors` fold owner (SEAM-19 0.44 compaction folding; SEAM-13 §3.3; plan §8.10.2): a pure value
+/// holding the key store only (MED-2: never a lock or a journal handle; L2: the MAC key is derived inside `check`,
+/// never held across calls).
+pub(crate) struct IdentityFloorsFold {
+    keys: Keys,
+}
+
+impl IdentityFloorsFold {
+    /// The owner over the card's key store.
+    pub(crate) fn new(keys: Keys) -> Self {
+        IdentityFloorsFold { keys }
+    }
+}
+
+impl FoldOwner for IdentityFloorsFold {
+    fn record_types(&self) -> &'static [u16] {
+        &[RECORD_TYPE]
+    }
+
+    fn key(&self, f: &Frame) -> Result<Option<FoldKey>, FoldError> {
+        let _ = (f, &self.keys);
+        Ok(None)
+    }
+
+    fn may_drop(&self, superseded: &Frame, kept: &Frame) -> Result<bool, FoldError> {
+        let _ = (superseded, kept);
+        Ok(false)
+    }
+
+    fn check(&self, full: &[&Frame], folded: &[&Frame]) -> Result<(), FoldError> {
+        let _ = (full, folded);
+        Ok(())
     }
 }
 

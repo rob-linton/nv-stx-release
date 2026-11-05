@@ -47,4 +47,8 @@
     clippy::arithmetic_side_effects
 )]
 
+pub(crate) mod fold;
+pub(crate) mod layout;
+#[cfg(test)]
+pub(crate) mod old_reader;
 pub(crate) mod store;
