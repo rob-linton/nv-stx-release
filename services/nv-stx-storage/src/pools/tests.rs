@@ -750,9 +750,10 @@ async fn an_open_role_whose_host_pool_fails_is_engine_stage_no_worker() {
 /// lines are skipped, and the needles are split with `concat!` so this file never matches itself.
 ///
 /// Each needle is the bare identifier, so every call form matches: a method call, `EncodedStore::write_records(s, ..)`,
-/// `<S as EncodedStore>::write_records(..)`, a renamed trait import (lane nv-stx's #715 MED-1 mutant B). A skipped
-/// `tests.rs` must be declared test-only by its parent (`#[cfg(test)]` on the line above `mod tests;`), and product
-/// code may pull in no source through `#[path]` or `include!`, so nothing outside the scanned files can hide a write
+/// `<S as EncodedStore>::write_records(..)`, a renamed trait import (lane nv-stx's #715 MED-1 mutant B), and CP-014's
+/// inherent `XfsStore::write_blocking`, which `OpenPool::store()` reaches. A skipped `tests.rs` must be declared
+/// test-only by its parent (`#[cfg(test)]` on the line above `mod tests;`), and product code may pull in no source
+/// through `#[path]` (bare or inside `cfg_attr`) or `include!`, so nothing outside the scanned files can hide a write
 /// (#715 LOW-1).
 #[test]
 fn no_write_path_reaches_an_opened_pool() {
@@ -797,6 +798,12 @@ fn no_write_path_reaches_an_opened_pool() {
             concat!("write", "_records"),
             "crates/nv-stx-encoded-store/src/store.rs",
             concat!("fn write", "_records("),
+        ),
+        (
+            // CP-014's synchronous write, one call from `OpenPool::store()` (the same write `write_records` runs)
+            concat!("write", "_blocking"),
+            "providers/cp-014-xfs-store/src/store.rs",
+            concat!("pub fn write", "_blocking("),
         ),
         (
             concat!("start", "_write_path"),
@@ -864,8 +871,14 @@ fn no_write_path_reaches_an_opened_pool() {
                     f.display()
                 );
             }
-            // no product source outside the scanned files: no `#[path]` module and no `include!` of code
-            for pull in [concat!("#[pa", "th"), concat!("incl", "ude!(")] {
+            // no product source outside the scanned files: no `#[path]` module (also inside `cfg_attr`, where the
+            // attribute is only `path = "..."`) and no `include!` of code
+            for pull in [
+                concat!("#[pa", "th"),
+                concat!("pa", "th = \""),
+                concat!("pa", "th=\""),
+                concat!("incl", "ude!("),
+            ] {
                 assert!(
                     !line.contains(pull),
                     "{}:{n}: product code pulls in a source the scan does not read ({pull}): {line}",
