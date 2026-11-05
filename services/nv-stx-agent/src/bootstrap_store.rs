@@ -502,18 +502,78 @@ impl FoldOwner for BootstrapFold {
         &[CLAIM_RECORD_TYPE, ACCOUNT_RECORD_TYPE]
     }
 
+    /// `0x8023` kind 4: `(4, claim_id)` (nv-stx7's §8.18 consent); every other kind is SEAM-23's and kept verbatim
+    /// (`None`). `0x8060`: the `credential_id`. A frame that does not decode is damage, never a drop.
     fn key(&self, f: &Frame) -> Result<Option<FoldKey>, FoldError> {
-        let _ = f;
-        Ok(None)
+        if f.payload_version != PAYLOAD_VERSION {
+            return Err(FoldError::Undecodable("an unknown payload version"));
+        }
+        match f.record_type {
+            CLAIM_RECORD_TYPE => match codec::decode_claim_record(&f.payload, f.payload_version) {
+                Ok(ClaimRecord::NodeActivation(rec)) => {
+                    let mut k = vec![4u8];
+                    k.extend_from_slice(rec.claim.claim_id.as_bytes());
+                    Ok(Some(FoldKey(k)))
+                }
+                // SEAM-23 INV-CON-07: console pairing, transfer, reauthorization and join claims never fold here
+                Ok(ClaimRecord::Other(_)) => Ok(None),
+                Err(_) => Err(FoldError::Undecodable("a 0x8023 frame does not decode")),
+            },
+            ACCOUNT_RECORD_TYPE => codec::decode_account(&f.payload, f.payload_version)
+                .map(|a| Some(FoldKey(a.record.credential_id.as_bytes().to_vec())))
+                .map_err(|_| FoldError::Undecodable("a 0x8060 frame does not decode")),
+            _ => Err(FoldError::Undecodable("not a bootstrap record type")),
+        }
     }
 
+    /// A kind-4 claim's older revisions may go beside its latest. An account's older record may go only at a strictly
+    /// lower generation than the kept one: equal generations (rehash records) are all kept.
     fn may_drop(&self, superseded: &Frame, kept: &Frame) -> Result<bool, FoldError> {
-        let _ = (superseded, kept);
-        Ok(false)
+        match superseded.record_type {
+            CLAIM_RECORD_TYPE => Ok(true),
+            ACCOUNT_RECORD_TYPE => {
+                let generation = |f: &Frame| {
+                    codec::decode_account(&f.payload, f.payload_version)
+                        .map(|a| a.record.generation.get())
+                        .map_err(|_| FoldError::Undecodable("a 0x8060 frame does not decode"))
+                };
+                // SEAM-14 INV-AUZ-04: a generation floor is never lost: only a strictly older one folds
+                Ok(generation(superseded)? < generation(kept)?)
+            }
+            _ => Err(FoldError::Undecodable("not a bootstrap record type")),
+        }
     }
 
+    /// The open-time fold over `full` and over `folded` both succeed (every step legal, so a reopened claim or a
+    /// lowered generation refuses the compaction) and give the same claim and the same accounts; every `0x8023` frame
+    /// that decodes as another kind is in `folded` (decoded here, independent of [`Self::key`]).
     fn check(&self, full: &[&Frame], folded: &[&Frame]) -> Result<(), FoldError> {
-        let _ = (full, folded);
+        let own = |v: &[&Frame]| v.iter().map(|f| (*f).clone()).collect::<Vec<Frame>>();
+        let whole = Fold::from_frames(&own(full))
+            .ok_or(FoldError::Refused("the bootstrap history does not fold"))?;
+        let kept = Fold::from_frames(&own(folded)).ok_or(FoldError::Refused(
+            "the folded bootstrap records do not fold",
+        ))?;
+        if whole.claim != kept.claim {
+            return Err(FoldError::Refused("the folded claim differs"));
+        }
+        let sorted = |mut a: Vec<AccountRecord>| {
+            a.sort_by_key(|r| *r.record.credential_id.as_bytes());
+            a
+        };
+        if sorted(whole.accounts) != sorted(kept.accounts) {
+            return Err(FoldError::Refused("the folded accounts differ"));
+        }
+        // SEAM-23 INV-CON-07: another kind's claim (a consumed console pairing included) is never dropped
+        for f in full.iter().filter(|f| f.record_type == CLAIM_RECORD_TYPE) {
+            let other = matches!(
+                codec::decode_claim_record(&f.payload, f.payload_version),
+                Ok(ClaimRecord::Other(_))
+            );
+            if other && !folded.iter().any(|g| g.seq == f.seq && *g == *f) {
+                return Err(FoldError::Refused("a claim of another kind is dropped"));
+            }
+        }
         Ok(())
     }
 }
@@ -2072,7 +2132,7 @@ mod tests {
         let h = handle(&j);
         create_and_consume(&h);
         let n = accounts(&j);
-        let auth = LocalAccountAuthenticator::new(h, raised.clone()).unwrap();
+        let auth = LocalAccountAuthenticator::new(h, raised).unwrap();
         for _ in 0..2 {
             auth.verify(realm(), &name("admin1"), &SecretBytes::submitted(PW))
                 .unwrap();
@@ -2095,7 +2155,7 @@ mod tests {
                     inner: h.clone(),
                     barrier,
                 },
-                raised.clone(),
+                raised,
             )
             .unwrap(),
         );

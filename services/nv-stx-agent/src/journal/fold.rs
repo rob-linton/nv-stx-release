@@ -23,7 +23,7 @@
 //! folded)` must then hold; and a store-side post-condition, independent of every owner, is checked before anything is
 //! written. Any refusal writes nothing and leaves the store writable.
 
-use std::collections::BTreeSet;
+use std::collections::{BTreeMap, BTreeSet};
 
 use nv_stx_journal::frame::Frame;
 
@@ -80,8 +80,80 @@ pub(crate) struct FoldRefusal {
 /// [`FoldRefusal`]: an owner outside the allowlist or claiming a type twice, a key or `may_drop` error, a failed
 /// `check`, or the store-side post-condition.
 pub(crate) fn plan(base: &[Frame], owners: &[&dyn FoldOwner]) -> Result<FoldPlan, FoldRefusal> {
-    let _ = (base, owners);
-    Ok(FoldPlan::default())
+    validate(owners)?;
+    let mut dropped = BTreeSet::new();
+    for owner in owners {
+        let types = owner.record_types();
+        let mine: Vec<&Frame> = base
+            .iter()
+            .filter(|f| types.contains(&f.record_type))
+            .collect();
+        // groups by (record type, key): one key never spans two types (M3)
+        let mut groups: BTreeMap<(u16, FoldKey), Vec<&Frame>> = BTreeMap::new();
+        for f in &mine {
+            match owner.key(f) {
+                Ok(Some(k)) => groups.entry((f.record_type, k)).or_default().push(f),
+                Ok(None) => {}
+                Err(e) => return Err(refusal(f.record_type, e)),
+            }
+        }
+        for ((ty, _), group) in &groups {
+            let Some(kept) = group.iter().max_by_key(|f| f.seq) else {
+                continue;
+            };
+            for f in group {
+                if f.seq == kept.seq {
+                    continue;
+                }
+                if owner.may_drop(f, kept).map_err(|e| refusal(*ty, e))? {
+                    dropped.insert((f.seq, *ty));
+                }
+            }
+        }
+        let folded: Vec<&Frame> = mine
+            .iter()
+            .copied()
+            .filter(|f| !dropped.contains(&(f.seq, f.record_type)))
+            .collect();
+        owner
+            .check(&mine, &folded)
+            .map_err(|e| refusal(types.first().copied().unwrap_or(0), e))?;
+    }
+    // SEAM-19 INV-DEP-09: the store's own proof, independent of the grouping above (MED-1 (d))
+    postcondition(base, owners, &dropped)?;
+    Ok(FoldPlan { dropped })
+}
+
+/// The owner set against the allowlist: every claimed type eligible, none claimed twice (MED-1 (a), (b)).
+fn validate(owners: &[&dyn FoldOwner]) -> Result<(), FoldRefusal> {
+    let mut seen = BTreeSet::new();
+    for owner in owners {
+        for ty in owner.record_types() {
+            // SEAM-19 INV-DEP-09: 0x0100, 0x8001, 0x8002 and every event type are outside the allowlist
+            if !FOLD_ELIGIBLE.contains(ty) {
+                return Err(FoldRefusal {
+                    record_type: *ty,
+                    why: "the record type is not fold-eligible",
+                });
+            }
+            if !seen.insert(*ty) {
+                return Err(FoldRefusal {
+                    record_type: *ty,
+                    why: "two owners claim the record type",
+                });
+            }
+        }
+    }
+    Ok(())
+}
+
+fn refusal(record_type: u16, e: FoldError) -> FoldRefusal {
+    FoldRefusal {
+        record_type,
+        why: match e {
+            FoldError::Undecodable(w) | FoldError::Refused(w) => w,
+        },
+    }
 }
 
 /// The store-side post-condition (MED-1 (d)), independent of the plan's own grouping: only claimed eligible types are
@@ -95,6 +167,47 @@ pub(crate) fn postcondition(
     owners: &[&dyn FoldOwner],
     dropped: &BTreeSet<(u64, u16)>,
 ) -> Result<(), FoldRefusal> {
-    let _ = (base, owners, dropped);
+    validate(owners)?;
+    let no = |record_type: u16, why: &'static str| Err(FoldRefusal { record_type, why });
+    let by_seq: BTreeMap<u64, &Frame> = base.iter().map(|f| (f.seq, f)).collect();
+    let claimed = |ty: u16| owners.iter().any(|o| o.record_types().contains(&ty));
+    for (seq, ty) in dropped {
+        let Some(f) = by_seq.get(seq) else {
+            return no(*ty, "a dropped seq is not in the base");
+        };
+        if f.record_type != *ty {
+            return no(*ty, "a dropped seq names another record type");
+        }
+        // SEAM-18 INV-TEL-05: never an audit, header, tombstone or unclaimed frame
+        if !FOLD_ELIGIBLE.contains(ty) || !claimed(*ty) {
+            return no(*ty, "a dropped frame's type is not claimed and eligible");
+        }
+    }
+    // the max-seq frame of every (record type, key) group stays; a None-keyed frame is never dropped
+    let mut max: BTreeMap<(u16, FoldKey), u64> = BTreeMap::new();
+    for owner in owners {
+        for f in base
+            .iter()
+            .filter(|f| owner.record_types().contains(&f.record_type))
+        {
+            let key = owner.key(f).map_err(|e| refusal(f.record_type, e))?;
+            match key {
+                Some(k) => {
+                    let m = max.entry((f.record_type, k)).or_insert(f.seq);
+                    *m = (*m).max(f.seq);
+                }
+                None if dropped.contains(&(f.seq, f.record_type)) => {
+                    return no(f.record_type, "a frame the owner keeps verbatim is dropped");
+                }
+                None => {}
+            }
+        }
+    }
+    if let Some(((ty, _), _)) = max
+        .iter()
+        .find(|((ty, _), seq)| dropped.contains(&(**seq, *ty)))
+    {
+        return no(*ty, "a key's max-seq frame is dropped");
+    }
     Ok(())
 }
