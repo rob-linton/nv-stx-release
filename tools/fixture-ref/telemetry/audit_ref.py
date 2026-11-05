@@ -15,9 +15,13 @@ Usage (always `python3 -I`, standard library only):
                                                                # and require its expectation
   python3 -I tools/fixture-ref/telemetry/audit_ref.py --lint   # the registry lint only
 
-Vectors: one file, `schemas/telemetry/fixtures/audit/audit-event.v1.vectors.txt` (format in its header). A golden
-case's expectation is `kind=<rendered kind>`, `reencode=identical|lossy` and the flattened fields; a refusal's is
-`reject=<Reason>` and `pair=<golden case>` (the valid vector the refusal differs from).
+Vectors: `schemas/telemetry/fixtures/audit/audit-event.v1.vectors.txt` (format in its header). A golden case's
+expectation is `kind=<rendered kind>`, `reencode=identical|lossy` and the flattened fields; a refusal's is
+`reject=<Reason>` and `pair=<golden case>` (the valid vector the refusal differs from). Since 0.15 also
+`audit-ref.v1.vectors.txt` beside it: the `AuditRef` (§3.5) goldens, among them the 99-byte largest real form and one
+per stream kind with its partition and position, and its refusals, among them 128 bytes padded with an unknown field
+(`Malformed`: only canonical bytes decode) and 129 bytes (`RefTooLarge`); a golden expects `reencode=identical` and
+the fields.
 
 Flattened form, one `path=value` line per field in field-number order, depth first: an implicit-presence scalar only
 when it is not its default; an `optional` scalar when present; a present message (and a set oneof member, named by
@@ -393,6 +397,41 @@ def validate(ev):
     elif "production" not in md:
         raise Reject("Mode")
     need(utf8len(ev.get("reason", "")) <= 512, "reason")
+    kind_rules(ev)
+
+
+K_REJECTED = 0x000F0001
+FORGED_PEER = 5
+
+
+def kind_rules(ev):
+    """0.15: rpc.request.rejected names nothing of the refused request beyond its RequestId (INV-TEL-55)."""
+    if ev.get("kind_code") != K_REJECTED:
+        return
+    node = lambda s: s is not None and s.get("kind", 0) == 2  # noqa: E731
+    st = ev.get("stream", {})
+    need(node(st.get("scope")), "stream.scope")
+    need(st.get("stream_kind", 0) == 3, "stream.stream_kind")  # S1, the node spool (Q2, L3)
+    need(not st.get("partition", b""), "stream.partition")  # S1 has no partition dimension (Q2)
+    t = ev.get("target", {})
+    need(node(t.get("scope")), "target.scope")
+    need(not t.get("resource_kind", "") and not t.get("resource_id", b""), "target.resource")
+    need("denied" in ev.get("outcome", {}), "outcome")
+    need(id16(ev.get("request_id", b"")), "request_id")
+    need(not ev.get("trace_id", b"") and not ev.get("operation_id", b"") and not ev.get("idempotency_digest", b""),
+         "correlation")
+    need(not ev.get("reason", "") and all(ev.get(f) is None for f in
+                                          ("diff", "revisions", "effective_permissions", "extension")),
+         "rpc.request.rejected fields")
+    r = ev.get("details", {}).get("rpc_request_rejected")
+    if r is None:
+        raise Reject("Missing(details)")
+    need(ev.get("request_id", b"") == r.get("first_request_id", b""), "request_id")  # L3: the first one it counts
+    forged = r.get("reason", 0) == FORGED_PEER
+    verified = r.get("peer_verified", False)
+    a = ev.get("actor", {})
+    system_ok = "system" in a and a["system"].get("service", "") in ("nv-stx-lb", "nv-stx-storage")  # L3: nvrpc roles
+    need((system_ok and not forged and verified) or ("local_peer" in a and forged and not verified), "actor")
 
 
 def registry():
@@ -433,6 +472,17 @@ def validate_member(name, m):
         f, t = m.get("from_tier", 0), m.get("to_tier", 0)
         need(f in (1, 2, 3, 4) and t in (1, 2, 3, 4) and f != t, "details.tier")
         need(m.get("reserve", 0) in range(1, 8), "details.reserve")
+    elif name == "io_object_published":
+        need(id16(m.get("commit_id", b"")), "details.commit_id")
+        need(id16(m.get("internal_generation", b"")), "details.internal_generation")
+        need(1 <= utf8len(m.get("public_version_id", "")) <= 27, "details.public_version_id")
+        need(m.get("version_seq", 0) >= 1, "details.version_seq")
+    elif name == "rpc_request_rejected":
+        need(m.get("reason", 0) in range(1, 6), "details.reason")
+        peer = m.get("peer_node_id", b"")
+        need(id16(peer) if m.get("peer_verified", False) else opt_len(peer, 16), "details.peer_node_id")
+        need(id16(m.get("first_request_id", b"")) and id16(m.get("last_request_id", b"")), "details.request_id")
+        need(m.get("folded", 0) >= 1, "details.folded")
 
 
 def decode_event(b):
@@ -514,6 +564,16 @@ K_S3_ALLOWED, K_S3_DENIED = 0x00010001, 0x00010002
 BUCKET = bytes.fromhex("626b0000000000000000000000000009")
 GET_OBJECT = 21  # nv_stx_s3::op::S3OperationId::GetObject
 NODE_SCOPE = {"kind": 2, "node_id": NODE}
+# 0.15
+K_PUBLISHED = 0x00020001
+PUT_OBJECT = 20  # nv_stx_s3::op::S3OperationId::PutObject
+COMMIT = bytes.fromhex("636d000000000000000000000000000a")
+GENERATION = bytes.fromhex("6765000000000000000000000000000b")
+PEER = bytes.fromhex("6e64000000000000000000000000000c")
+REQ2 = bytes.fromhex("7271000000000000000000000000000d")
+REQ3 = bytes.fromhex("7271000000000000000000000000000e")
+EXEC_DISPATCH = 0x0103  # SEAM-08 0.13 §3.26: service 1 EXEC x 0x100 + method 3 Dispatch
+PRE_DISPATCH = 0xFF00  # SEAM-08 0.13 §3.26: the reserved code of a rejection before a method is decoded
 
 
 def eid(n):
@@ -570,6 +630,42 @@ def goldens():
               details={"tel_audit_reserve_tier_changed": {"from_tier": 2, "to_tier": 3, "reserve": 2}},
               request_id=b"")
     g["kind-reserve-tier-changed"] = ev
+    # 0.15: io.object.published, the T1 publication record in the namespace stream (SEAM-05 E11)
+    ns_stream = {"kind": 4, "tenant_id": TENANT, "namespace_id": NAMESPACE}
+    ev = base(19, K_PUBLISHED)
+    ev.update(stream={"scope": dict(ns_stream), "stream_kind": 1, "partition": b"\x00\x07"},
+              source={"live": {"node_id": NODE, "service": "storage", "boot_epoch": 2}},
+              actor={"principal": {"principal_id": PRINCIPAL, "realm": "s3", "authn_method": "sigv4"}},
+              target={"scope": dict(ns_stream), "resource_kind": "bucket", "resource_id": BUCKET},
+              action=PUT_OBJECT, trace_id=REQ,
+              details={"io_object_published": {"commit_id": COMMIT, "internal_generation": GENERATION,
+                                               "public_version_id": "null", "version_seq": 1}})
+    g["kind-io-object-published"] = ev
+    # 0.15: rpc.request.rejected from an admitted lb (a system actor naming its verified role), first in its window
+    ev = base(20, K_REJECTED)
+    ev.update(stream={"scope": dict(NODE_SCOPE), "stream_kind": 3},
+              source={"live": {"node_id": NODE, "service": "storage", "boot_epoch": 2}},
+              actor={"system": {"service": "nv-stx-lb"}}, target={"scope": dict(NODE_SCOPE)},
+              action=EXEC_DISPATCH, outcome={"denied": {"reason": "AUZ_CAPABILITY_INVALID"}},
+              details={"rpc_request_rejected": {"reason": 1, "peer_node_id": PEER, "peer_verified": True,
+                                                "first_request_id": REQ, "last_request_id": REQ, "folded": 1}})
+    g["kind-rpc-request-rejected"] = ev
+    # its window's summary: 59 more, the first and last RequestId they cover (§3.7 "Rejection folding")
+    ev = _copy(g["kind-rpc-request-rejected"])
+    ev.update(event_id=eid(21), occurred_unix_ns=T0 + 21, request_id=REQ2)
+    ev["details"]["rpc_request_rejected"].update(first_request_id=REQ2, last_request_id=REQ3, folded=59)
+    g["rpc-request-rejected-summary"] = ev
+    # a forged local peer refused at accept: local_peer actor, claimed NodeId unverified, PRE_DISPATCH action
+    ev = _copy(g["kind-rpc-request-rejected"])
+    ev.update(event_id=eid(22), occurred_unix_ns=T0 + 22,
+              actor={"local_peer": {"uid": 998, "gid": 998, "pid": 5150, "loginuid": 4294967295}},
+              action=PRE_DISPATCH, outcome={"denied": {"reason": "ID_ROLE_MISMATCH"}})
+    ev["details"]["rpc_request_rejected"].update(reason=5, peer_verified=False)
+    g["rpc-request-rejected-forged-peer"] = ev
+    # storage-to-storage control: an admitted storage peer, the other nvrpc/1 role a system actor may name
+    ev = _copy(g["kind-rpc-request-rejected"])
+    ev.update(event_id=eid(23), occurred_unix_ns=T0 + 23, actor={"system": {"service": "nv-stx-storage"}})
+    g["rpc-request-rejected-storage-peer"] = ev
     # every outcome (succeeded and denied above)
     ev = base(5)
     ev["outcome"] = {"failed": {"error_code": "MGT_LOCAL_PERSIST_FAILED"}}
@@ -644,7 +740,7 @@ def goldens():
               action=GET_OBJECT, outcome={"denied": {"reason": "AUZ_CREDENTIAL_UNKNOWN"}}, trace_id=REQ)
     g["s3-access-denied-unknown-key"] = ev
     # unknown kinds are kept and rendered unknown(<code>)
-    ev = base(12, 0x000F0001)
+    ev = base(12, 0x00100001)  # 0x000F0001 until 0.15 registered it as rpc.request.rejected
     g["unknown-kind"] = ev
     ev = base(13, 0x00080001)
     ev["details"] = {"__raw__": key(0x00080001, 2) + bytes([2, 0x08, 0x01])}
@@ -699,7 +795,7 @@ def refusals(g):
     mutate("refuse-details-mismatch", "kind-claim-renewed", "DetailsMismatch",
            lambda e: e.update(details=refused()))
     mutate("refuse-details-unknown-member-mismatch", "unknown-kind", "DetailsMismatch",
-           lambda e: e.update(details={"__raw__": key(0x000F0002, 2) + b"\x00"}))
+           lambda e: e.update(details={"__raw__": key(0x00100002, 2) + b"\x00"}))
     mutate("refuse-details-empty", "kind-claim-renewed", "DetailsMismatch", lambda e: e.update(details={}))
     mutate("refuse-details-missing", "kind-claim-renewed", "Missing(details)", lambda e: e.pop("details"))
     mutate("refuse-details-generation-zero", "kind-claim-renewed", "Invalid(details.secret_generation)",
@@ -721,13 +817,77 @@ def refusals(g):
     # singular fields (§3.5): a second kind code (each alone valid), a second actor, a repeated sub-message field (prost
     # would merge it, a replacing decoder would not), a second member of one oneof
     mutate("refuse-duplicate-kind-code", "unknown-kind", "Malformed",
-           lambda e: e.update(__raw__=key(3, 0) + varint(0x000F0002)))
+           lambda e: e.update(__raw__=key(3, 0) + varint(0x00100002)))
     mutate("refuse-duplicate-actor", "kind-claim-renewed", "Malformed",
            lambda e: e.update(__raw__=field_bytes(8, encode("Actor", {"anonymous": {}}))))
     mutate("refuse-duplicate-stream-scope", "kind-claim-renewed", "Malformed",
            lambda e: e["stream"].update(__raw__=field_bytes(1, encode("TelemetryScope", {"kind": 1}))))
     mutate("refuse-oneof-two-members", "kind-claim-renewed", "Malformed",
            lambda e: e["actor"].update(__raw__=field_bytes(5, b"")))
+    # 0.15, CT-TEL-61 (INV-TEL-55): rpc.request.rejected carries nothing of the request beyond its RequestId
+    ns_scope = {"kind": 4, "tenant_id": TENANT, "namespace_id": NAMESPACE}
+    rej = "kind-rpc-request-rejected"
+    mutate("refuse-rejected-namespace-stream", rej, "Invalid(stream.scope)",
+           lambda e: e["stream"].update(scope=dict(ns_scope)))
+    # Q2: the node spool has no partition; L3: the stream is S1, the RequestId is the first counted, the system actor
+    # names an nvrpc/1 role
+    mutate("refuse-rejected-partition", rej, "Invalid(stream.partition)",
+           lambda e: e["stream"].update(partition=b"\x00\x07"))
+    mutate("refuse-rejected-stream-kind-j1", rej, "Invalid(stream.stream_kind)",
+           lambda e: e["stream"].update(stream_kind=4))
+    mutate("refuse-rejected-stream-kind-t1", rej, "Invalid(stream.stream_kind)",
+           lambda e: e["stream"].update(stream_kind=1))
+    mutate("refuse-rejected-request-id-not-first", "rpc-request-rejected-summary", "Invalid(request_id)",
+           lambda e: e.update(request_id=REQ3))
+    mutate("refuse-rejected-system-service-agent", "rpc-request-rejected-storage-peer", "Invalid(actor)",
+           lambda e: e["actor"]["system"].update(service="nv-stx-agent"))
+    mutate("refuse-rejected-system-service-kms", rej, "Invalid(actor)",
+           lambda e: e["actor"]["system"].update(service="nv-stx-kms"))
+    mutate("refuse-rejected-namespace-target", rej, "Invalid(target.scope)",
+           lambda e: e["target"].update(scope=dict(ns_scope)))
+    mutate("refuse-rejected-target-bucket", rej, "Invalid(target.resource)",
+           lambda e: e["target"].update(resource_kind="bucket", resource_id=BUCKET))
+    mutate("refuse-rejected-outcome-succeeded", rej, "Invalid(outcome)",
+           lambda e: e.update(outcome={"succeeded": {}}))
+    mutate("refuse-rejected-no-request-id", rej, "Invalid(request_id)", lambda e: e.update(request_id=b""))
+    mutate("refuse-rejected-trace-id", rej, "Invalid(correlation)", lambda e: e.update(trace_id=TRACE))
+    mutate("refuse-rejected-operation-id", rej, "Invalid(correlation)", lambda e: e.update(operation_id=OPER))
+    mutate("refuse-rejected-idempotency", rej, "Invalid(correlation)",
+           lambda e: e.update(idempotency_digest=IDEM))
+    for f, v in (("reason", "the claimed namespace"), ("revisions", {"old_revision": 1, "new_revision": 2}),
+                 ("diff", {"redacted_json": "{}"}),
+                 ("effective_permissions", {"action": "x", "policy_generation": 1, "decision": "deny"}),
+                 ("extension", {"hook": "put.admit"})):
+        mutate(f"refuse-rejected-{f.replace('_', '-')}", rej, "Invalid(rpc.request.rejected fields)",
+               lambda e, f=f, v=v: e.update({f: _copy(v)}))
+    mutate("refuse-rejected-no-details", rej, "Missing(details)", lambda e: e.pop("details"))
+    mutate("refuse-rejected-system-actor-forged", "rpc-request-rejected-forged-peer", "Invalid(actor)",
+           lambda e: e.update(actor={"system": {"service": "nv-stx-lb"}}))
+    mutate("refuse-rejected-local-peer-verified", rej, "Invalid(actor)",
+           lambda e: e.update(actor={"local_peer": {"uid": 998, "gid": 998, "pid": 5150, "loginuid": 0}}))
+    mutate("refuse-rejected-unverified-system", rej, "Invalid(actor)",
+           lambda e: e["details"]["rpc_request_rejected"].update(peer_verified=False))
+    mutate("refuse-rejected-anonymous-actor", rej, "Invalid(actor)", lambda e: e.update(actor={"anonymous": {}}))
+    mutate("refuse-rejected-reason-zero", rej, "Invalid(details.reason)",
+           lambda e: e["details"]["rpc_request_rejected"].update(reason=0))
+    mutate("refuse-rejected-folded-zero", rej, "Invalid(details.folded)",
+           lambda e: e["details"]["rpc_request_rejected"].update(folded=0))
+    mutate("refuse-rejected-verified-no-peer", rej, "Invalid(details.peer_node_id)",
+           lambda e: e["details"]["rpc_request_rejected"].update(peer_node_id=b""))
+    mutate("refuse-rejected-last-request-short", rej, "Invalid(details.request_id)",
+           lambda e: e["details"]["rpc_request_rejected"].update(last_request_id=bytes([1] * 15)))
+    mutate("refuse-rejected-action-zero", rej, "Missing(action)", lambda e: e.update(action=0))
+    mutate("refuse-rejected-repeated-request-id", rej, "Malformed",
+           lambda e: e["details"]["rpc_request_rejected"].update(__raw__=key(4, 2) + bytes([16]) + REQ))
+    mutate("refuse-published-version-seq-zero", "kind-io-object-published", "Invalid(details.version_seq)",
+           lambda e: e["details"]["io_object_published"].update(version_seq=0))
+    mutate("refuse-published-commit-id-short", "kind-io-object-published", "Invalid(details.commit_id)",
+           lambda e: e["details"]["io_object_published"].update(commit_id=bytes([1] * 15)))
+    mutate("refuse-published-version-id-long", "kind-io-object-published",
+           "Invalid(details.public_version_id)",
+           lambda e: e["details"]["io_object_published"].update(public_version_id="v" * 28))
+    mutate("refuse-published-no-details", "kind-io-object-published", "Missing(details)",
+           lambda e: e.pop("details"))
     good = encode("AuditEvent", g["kind-claim-renewed"])
     out.append(("refuse-malformed-truncated", "kind-claim-renewed", "Malformed", good[:-1]))
     # an undefined field whose key is above u32::MAX (number 2**29, wire 0), and one whose varint value overflows 64
@@ -792,7 +952,279 @@ def lint():
     return errs
 
 
+# --------------------------------------------------------------------------------------------------- AuditRef (0.15)
+MAX_REF = 128  # §3.5 (0.15): an AuditRef is at most 128 bytes, the bound of SEAM-08 0.13 `AuditEvidence.persisted`
+LARGEST_REF = 99  # §3.5 (0.15): the largest real form, a namespace S1 stream (no partition) and a spool position with
+# boot u32::MAX and seq u64::MAX; `largest_forms()` recomputes it over every stream kind
+T1, T2, S1, J1, K1, V1, C1 = 1, 2, 3, 4, 5, 6, 7
+# §3.5 (0.15): the position member and, for external, the store each stream kind fixes
+KIND_POSITION = {T1: ("outbox", None), T2: ("head", None), S1: ("spool", None), J1: ("journal", None),
+                 K1: ("external", 1), V1: ("external", 2), C1: ("external", 3)}
+
+
+def validate_ref(r):
+    """The §3.5 `AuditRef` rules in field order: the stream (scope, kind, the kind's partition), event_id, the one
+    position's member rules, the kind's position, and a T1 partition equal to the outbox partition."""
+    st = r.get("stream")
+    if st is None:
+        raise Reject("Missing(stream)")
+    scope_ok(st.get("scope"), "stream.scope")
+    sk = st.get("stream_kind", 0)
+    need(sk != 0 and sk in ENUMS["StreamKind"].values(), "stream.stream_kind")
+    part = st.get("partition", b"")
+    need(len(part) == (2 if sk in (T1, T2) else 0), "stream.partition")
+    need(id16(r.get("event_id", b"")), "event_id")
+    ref_position_ok(r)
+    member, store = KIND_POSITION[sk]
+    need(member in r and (store is None or r[member].get("store", 0) == store), "position")
+    if sk == T1:
+        need(part == r["outbox"].get("partition", 0).to_bytes(2, "big"), "stream.partition")
+
+
+def ref_position_ok(r):
+    """The member rules of the one position."""
+    if "outbox" in r:
+        need(r["outbox"].get("partition", 0) <= 0xFFFF, "position.partition")
+    elif "head" in r:
+        need(r["head"].get("seq", 0) >= 1, "position.seq")
+    elif "spool" in r:
+        s = r["spool"]
+        need(id16(s.get("node_id", b"")) and s.get("boot", 0) >= 1 and s.get("seq", 0) >= 1, "position.spool")
+    elif "journal" in r:
+        j = r["journal"]
+        need(id16(j.get("node_id", b"")) and j.get("seq", 0) >= 1, "position.journal")
+    elif "external" in r:
+        store = r["external"].get("store", 0)
+        need(store != 0 and store in ENUMS["ExternalStore"].values(), "position.store")
+    else:
+        raise Reject("Missing(position)")
+
+
+def decode_ref(b):
+    """The reference `AuditRef` decoder: the size bound before any parsing, the singular wire rule (one occurrence of
+    every field, one position), the canonical rule (the bytes are exactly this reference's encoding of what they decode
+    to: no unknown field, no default written out, fields in number order; Q3), then the field rules."""
+    if len(b) > MAX_REF:
+        raise Reject("RefTooLarge")
+    r = decode("AuditRef", b)
+    if encode("AuditRef", r) != b:
+        raise Reject("Malformed")
+    validate_ref(r)
+    return r
+
+
+def ref_stream(scope=None, kind=3, partition=b""):
+    return {"scope": scope or {"kind": 4, "tenant_id": TENANT, "namespace_id": NAMESPACE}, "stream_kind": kind,
+            "partition": partition}
+
+
+def ref_goldens():
+    """{case: AuditRef value}: the largest real form, a small one, and one per stream kind with its position."""
+    return {
+        "ref-spool-largest": {"stream": ref_stream(), "event_id": eid(1),
+                              "spool": {"node_id": NODE, "boot": 0xFFFFFFFF, "seq": (1 << 64) - 1}},
+        "ref-spool-small": {"stream": ref_stream(), "event_id": eid(2), "spool": {"node_id": NODE, "boot": 1, "seq": 1}},
+        "ref-outbox": {"stream": ref_stream(kind=T1, partition=b"\xff\xff"), "event_id": eid(3),
+                       "outbox": {"partition": 0xFFFF, "commit_order": 7}},
+        "ref-head": {"stream": ref_stream(scope=NODE_SCOPE, kind=T2, partition=b"\x00\x03"), "event_id": eid(4),
+                     "head": {"seq": 1}},
+        "ref-journal": {"stream": ref_stream(scope=NODE_SCOPE, kind=J1), "event_id": eid(5),
+                        "journal": {"node_id": NODE, "seq": 9}},
+        "ref-external": {"stream": ref_stream(scope={"kind": 1}, kind=K1), "event_id": eid(6),
+                         "external": {"store": 1, "index": 0}},
+        "ref-external-verifier": {"stream": ref_stream(scope={"kind": 1}, kind=V1), "event_id": eid(7),
+                                  "external": {"store": 2, "index": 3}},
+        "ref-external-console": {"stream": ref_stream(scope={"kind": 1}, kind=C1), "event_id": eid(8),
+                                 "external": {"store": 3, "index": 4}},
+    }
+
+
+def largest_forms():
+    """{stream kind: (encoded AuditRef length, encoded AuditStreamRef body length)} of each kind's largest form: a
+    namespace scope, the kind's partition and position, every integer at its maximum."""
+    big = {"outbox": {"partition": 0xFFFF, "commit_order": (1 << 64) - 1}, "head": {"seq": (1 << 64) - 1},
+           "spool": {"node_id": NODE, "boot": 0xFFFFFFFF, "seq": (1 << 64) - 1},
+           "journal": {"node_id": NODE, "seq": (1 << 64) - 1}}
+    out = {}
+    for sk, (member, store) in KIND_POSITION.items():
+        st = ref_stream(kind=sk, partition=b"\xff\xff" if sk in (T1, T2) else b"")
+        pos = big.get(member) or {"store": store, "index": (1 << 64) - 1}
+        r = {"stream": st, "event_id": eid(1), member: pos}
+        validate_ref(r)
+        out[sk] = (len(encode("AuditRef", r)), len(encode("AuditStreamRef", st)))
+    return out
+
+
+def ref_padded(n):
+    """The largest real form padded to exactly n bytes with an undefined length-delimited field (99): bytes within
+    the bound that are not canonical, so a decoder refuses them (Q3)."""
+    b = encode("AuditRef", ref_goldens()["ref-spool-largest"])
+    pad = n - len(b) - 3
+    return b + bytes([0x9A, 0x06, pad]) + b"A" * pad
+
+
+def ref_refusals(g):
+    """[(case, pair, reason, bytes)]: each refusal differs from its paired golden in one rule."""
+    out = []
+
+    def bad(case, pair, reason, mutate):
+        v = _copy(g[pair])
+        mutate(v)
+        out.append((case, pair, reason, encode("AuditRef", v)))
+
+    small, largest = "ref-spool-small", "ref-spool-largest"
+    out.append(("refuse-ref-129-bytes", largest, "RefTooLarge", ref_padded(MAX_REF + 1)))
+    # Q3: canonical bytes only. 128 bytes padded with an unknown field (was the golden `ref-at-bound`), a small unknown
+    # field, a default written out, fields out of number order
+    out.append(("refuse-ref-at-bound-unknown-field", largest, "Malformed", ref_padded(MAX_REF)))
+    bad("refuse-ref-unknown-field", small, "Malformed", lambda v: v.update(__raw__=bytes([0x40, 0x01])))
+    bad("refuse-ref-explicit-default", "ref-external", "Malformed",
+        lambda v: v["external"].update(__raw__=bytes([0x10, 0x00])))
+    sm = encode("AuditRef", g[small])
+    st_len = 2 + sm[1]
+    out.append(("refuse-ref-fields-out-of-order", small, "Malformed", sm[st_len:st_len + 18] + sm[:st_len]
+                + sm[st_len + 18:]))
+    bad("refuse-ref-no-stream", small, "Missing(stream)", lambda v: v.pop("stream"))
+    bad("refuse-ref-no-scope", small, "Missing(stream.scope)", lambda v: v["stream"].pop("scope"))
+    bad("refuse-ref-scope-shape", small, "Invalid(stream.scope)",
+        lambda v: v["stream"]["scope"].update(node_id=NODE))
+    bad("refuse-ref-stream-kind-0", small, "Invalid(stream.stream_kind)", lambda v: v["stream"].pop("stream_kind"))
+    bad("refuse-ref-stream-kind-unknown", small, "Invalid(stream.stream_kind)",
+        lambda v: v["stream"].update(stream_kind=8))
+    bad("refuse-ref-partition-17", largest, "Invalid(stream.partition)",
+        lambda v: v["stream"].update(partition=b"\xff" * 17))
+    # MED-2: each stream kind fixes its partition. T1 and T2 two bytes (a T1 one equal to the outbox partition), the
+    # others none; each refusal paired with its kind's golden
+    bad("refuse-ref-t1-partition-empty", "ref-outbox", "Invalid(stream.partition)",
+        lambda v: v["stream"].update(partition=b""))
+    bad("refuse-ref-t1-partition-3-bytes", "ref-outbox", "Invalid(stream.partition)",
+        lambda v: v["stream"].update(partition=b"\x00\xff\xff"))
+    bad("refuse-ref-t1-partition-not-outbox", "ref-outbox", "Invalid(stream.partition)",
+        lambda v: v["stream"].update(partition=b"\x00\x07"))
+    bad("refuse-ref-t2-partition-empty", "ref-head", "Invalid(stream.partition)",
+        lambda v: v["stream"].update(partition=b""))
+    bad("refuse-ref-t2-partition-16", "ref-head", "Invalid(stream.partition)",
+        lambda v: v["stream"].update(partition=b"\xff" * 16))
+    bad("refuse-ref-s1-partition", small, "Invalid(stream.partition)",
+        lambda v: v["stream"].update(partition=b"\x00\x07"))
+    bad("refuse-ref-j1-partition", "ref-journal", "Invalid(stream.partition)",
+        lambda v: v["stream"].update(partition=b"\x00\x01"))
+    bad("refuse-ref-k1-partition", "ref-external", "Invalid(stream.partition)",
+        lambda v: v["stream"].update(partition=b"\x00\x01"))
+    bad("refuse-ref-v1-partition", "ref-external-verifier", "Invalid(stream.partition)",
+        lambda v: v["stream"].update(partition=b"\x01"))
+    bad("refuse-ref-c1-partition", "ref-external-console", "Invalid(stream.partition)",
+        lambda v: v["stream"].update(partition=b"\x00\x01"))
+    # MED-2: each stream kind fixes its position (and, for external, the store)
+    def swap(member, value):
+        def f(v):
+            for m in ("outbox", "head", "spool", "journal", "external"):
+                v.pop(m, None)
+            v[member] = value
+        return f
+    bad("refuse-ref-t1-head-position", "ref-outbox", "Invalid(position)", swap("head", {"seq": 7}))
+    bad("refuse-ref-t2-outbox-position", "ref-head", "Invalid(position)",
+        swap("outbox", {"partition": 3, "commit_order": 1}))
+    bad("refuse-ref-s1-journal-position", small, "Invalid(position)", swap("journal", {"node_id": NODE, "seq": 1}))
+    bad("refuse-ref-j1-spool-position", "ref-journal", "Invalid(position)",
+        swap("spool", {"node_id": NODE, "boot": 1, "seq": 9}))
+    bad("refuse-ref-k1-head-position", "ref-external", "Invalid(position)", swap("head", {"seq": 1}))
+    bad("refuse-ref-k1-store-console", "ref-external", "Invalid(position)", lambda v: v["external"].update(store=3))
+    bad("refuse-ref-v1-store-kms", "ref-external-verifier", "Invalid(position)",
+        lambda v: v["external"].update(store=1))
+    bad("refuse-ref-c1-store-verifier", "ref-external-console", "Invalid(position)",
+        lambda v: v["external"].update(store=2))
+    # N2 (revision 3): a valid external position (store 1 passes the member rules) under a kind whose position is not
+    # external; only the kind's position check refuses it
+    bad("refuse-ref-t1-external-position", "ref-outbox", "Invalid(position)", swap("external", {"store": 1}))
+    bad("refuse-ref-t2-external-position", "ref-head", "Invalid(position)", swap("external", {"store": 1}))
+    bad("refuse-ref-s1-external-position", small, "Invalid(position)", swap("external", {"store": 1}))
+    bad("refuse-ref-j1-external-position", "ref-journal", "Invalid(position)", swap("external", {"store": 1}))
+    bad("refuse-ref-event-id-zero", small, "Invalid(event_id)", lambda v: v.update(event_id=bytes(16)))
+    bad("refuse-ref-event-id-absent", small, "Invalid(event_id)", lambda v: v.pop("event_id"))
+    bad("refuse-ref-event-id-15", small, "Invalid(event_id)", lambda v: v.update(event_id=eid(2)[:15]))
+    bad("refuse-ref-no-position", small, "Missing(position)", lambda v: v.pop("spool"))
+    bad("refuse-ref-spool-boot-0", small, "Invalid(position.spool)", lambda v: v["spool"].pop("boot"))
+    bad("refuse-ref-spool-seq-0", small, "Invalid(position.spool)", lambda v: v["spool"].pop("seq"))
+    bad("refuse-ref-spool-node-15", small, "Invalid(position.spool)",
+        lambda v: v["spool"].update(node_id=NODE[:15]))
+    bad("refuse-ref-outbox-partition", "ref-outbox", "Invalid(position.partition)",
+        lambda v: v["outbox"].update(partition=0x10000))
+    bad("refuse-ref-head-seq-0", "ref-head", "Invalid(position.seq)", lambda v: v["head"].pop("seq"))
+    bad("refuse-ref-journal-seq-0", "ref-journal", "Invalid(position.journal)", lambda v: v["journal"].pop("seq"))
+    bad("refuse-ref-journal-node-zero", "ref-journal", "Invalid(position.journal)",
+        lambda v: v["journal"].update(node_id=bytes(16)))
+    bad("refuse-ref-external-store-0", "ref-external", "Invalid(position.store)", lambda v: v["external"].pop("store"))
+    bad("refuse-ref-external-store-unknown", "ref-external", "Invalid(position.store)",
+        lambda v: v["external"].update(store=4))
+    # the singular wire rule (§3.5): a second position, a repeated field at each level, a truncated position
+    bad("refuse-ref-two-positions", small, "Malformed", lambda v: v.update(__raw__=bytes([0x22, 0x02, 0x08, 0x01])))
+    bad("refuse-ref-repeated-event-id", small, "Malformed",
+        lambda v: v.update(__raw__=bytes([0x12, 0x10]) + eid(2)))
+    bad("refuse-ref-repeated-stream-kind", small, "Malformed", lambda v: v["stream"].update(__raw__=b"\x10\x03"))
+    bad("refuse-ref-repeated-scope-kind", small, "Malformed",
+        lambda v: v["stream"]["scope"].update(__raw__=b"\x08\x04"))
+    bad("refuse-ref-repeated-spool-seq", small, "Malformed", lambda v: v["spool"].update(__raw__=b"\x18\x01"))
+    out.append(("refuse-ref-truncated", largest, "Malformed", encode("AuditRef", g[largest])[:-1]))
+    return out
+
+
+def render_ref_cases():
+    """[(case, bytes, expectation lines)] of the AuditRef file: goldens, then refusals."""
+    g, out = ref_goldens(), []
+    for case, r in g.items():
+        out.append((case, encode("AuditRef", r), ["reencode=identical"] + flatten("AuditRef", r)))
+    for case, pair, reason, b in ref_refusals(g):
+        out.append((case, b, [f"reject={reason}", f"pair={pair}"]))
+    return out
+
+
+def check_ref(text):
+    """The AuditRef file's expectations, decoded with this reference, and the bound it must carry."""
+    errs, cases = [], parse_text(text)
+    for case, (b, exp) in cases.items():
+        head = dict(l.split("=", 1) for l in exp[:2])
+        try:
+            r, got = decode_ref(b), None
+        except Reject as e:
+            got = str(e)
+        if "reject" in head:
+            if got != head["reject"]:
+                errs.append(f"{case}: reference gives {got}, expected reject={head['reject']}")
+            if head["pair"] not in cases or cases[head["pair"]][1][0].startswith("reject="):
+                errs.append(f"{case}: pair {head['pair']} is not a golden case")
+        elif got is not None:
+            errs.append(f"{case}: golden refused by the reference: {got}")
+        elif flatten("AuditRef", r) != exp[1:]:
+            errs.append(f"{case}: decoded fields differ from the expectation")
+    goldens = {c: (b, exp) for c, (b, exp) in cases.items() if not exp[0].startswith("reject=")}
+    forms = largest_forms()
+    if max(n for n, _s in forms.values()) != LARGEST_REF:
+        errs.append(f"the largest real form is {max(n for n, _s in forms.values())} bytes, not {LARGEST_REF}")
+    if len(goldens.get("ref-spool-largest", (b"", []))[0]) != LARGEST_REF:
+        errs.append(f"ref-spool-largest is not the {LARGEST_REF}-byte largest real form")
+    if any(exp[0] != "reencode=identical" for _b, exp in goldens.values()):
+        errs.append("an AuditRef golden that does not re-encode identically (Q3: only canonical bytes decode)")
+    if not any(len(b) == MAX_REF and exp[0] == "reject=Malformed" for b, exp in cases.values()):
+        errs.append(f"no {MAX_REF}-byte unknown-field Malformed refusal")
+    if not any(len(b) == MAX_REF + 1 and exp[0] == "reject=RefTooLarge" for b, exp in cases.values()):
+        errs.append(f"no {MAX_REF + 1}-byte RefTooLarge refusal")
+    for member in ("outbox", "head", "spool", "journal", "external"):
+        if not any(f"{member}={{}}" in exp for _b, exp in goldens.values()):
+            errs.append(f"no AuditRef golden with a {member} position")
+    kinds = {int(l.split("=", 1)[1]) for _b, exp in goldens.values() for l in exp if l.startswith("stream.stream_kind=")}
+    if kinds != set(KIND_POSITION):
+        errs.append(f"AuditRef goldens cover stream kinds {sorted(kinds)}, not all of {sorted(KIND_POSITION)}")
+    return errs
+
+
 # --------------------------------------------------------------------------------------------------- files
+REF_VECTORS = "audit-ref.v1.vectors.txt"
+REF_HEADER = """# nvstx.audit.v1 AuditRef vectors (SEAM-18 §3.5, 0.15; the bytes of SEAM-08 0.13 `AuditEvidence.persisted`, at most
+# 128), generated by tools/fixture-ref/telemetry/audit_ref.py (independent reference; regenerate with --write, verify
+# with --check). Blocks as in audit-event.v1.vectors.txt. A golden case expects `reencode=identical` (only canonical
+# bytes decode) and the flattened AuditRef fields; a refusal expects `reject=<Reason>` and `pair=<golden case>`.
+"""
 VECTORS = "audit-event.v1.vectors.txt"
 HEADER = """# nvstx.audit.v1 vectors (SEAM-18 §3.5, 0.10; CT-TEL-60), generated by tools/fixture-ref/telemetry/audit_ref.py
 # (independent reference; regenerate with --write, verify with --check). One block per case:
@@ -854,11 +1286,15 @@ def render_cases():
     return out
 
 
-def render_text():
-    parts = [HEADER]
-    for case, b, exp in render_cases():
+def render_text(header=HEADER, cases=render_cases):
+    parts = [header]
+    for case, b, exp in cases():
         parts.append("\n".join([f"== {case}"] + hex_lines(b) + exp) + "\n")
     return "\n".join(parts)
+
+
+def render_ref_text():
+    return render_text(REF_HEADER, render_ref_cases)
 
 
 def parse_text(text):
@@ -883,7 +1319,11 @@ def check():
     path = FIX / VECTORS
     if not path.is_file() or path.read_text() != text:
         errs.append(f"{path.relative_to(ROOT)}: differs from the reference (run --write)")
-    extra = [p.name for p in FIX.iterdir() if p.name != VECTORS] if FIX.is_dir() else []
+    ref_text, ref_path = render_ref_text(), FIX / REF_VECTORS
+    if not ref_path.is_file() or ref_path.read_text() != ref_text:
+        errs.append(f"{ref_path.relative_to(ROOT)}: differs from the reference (run --write)")
+    errs += check_ref(ref_text)
+    extra = [p.name for p in FIX.iterdir() if p.name not in (VECTORS, REF_VECTORS)] if FIX.is_dir() else []
     errs += [f"{name}: not produced by the reference" for name in extra]
     cases = parse_text(text)
     for case, (b, exp) in cases.items():
@@ -923,6 +1363,8 @@ def write(out):
     out.mkdir(parents=True, exist_ok=True)
     (out / VECTORS).write_text(render_text())
     print(f"audit_ref: wrote {len(render_cases())} vectors to {out / VECTORS}")
+    (out / REF_VECTORS).write_text(render_ref_text())
+    print(f"audit_ref: wrote {len(render_ref_cases())} AuditRef vectors to {out / REF_VECTORS}")
     return 0
 
 

@@ -232,6 +232,9 @@ pub(crate) struct MetaSeen {
     pub(crate) budget_ms: u32,
     pub(crate) trace: Vec<u8>,
     pub(crate) config_generation: u64,
+    /// (SEAM-08 0.14 revision 2) The REQUEST body exactly as it arrived (any service: an EXEC `Dispatch` is recorded
+    /// too, with `refused` naming why it is not a META envelope).
+    pub(crate) envelope: Vec<u8>,
 }
 
 /// The acceptor's script.
@@ -773,6 +776,7 @@ fn meta(
             budget_ms: e.budget_ms,
             trace: e.trace.clone(),
             config_generation: e.config_generation,
+            envelope: body,
         });
         pending.push((h.stream_id(), r.meta.len() - 1));
         let batch = if first { s.batch.max(1) } else { 1 };
