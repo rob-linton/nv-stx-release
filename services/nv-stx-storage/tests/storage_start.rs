@@ -209,7 +209,7 @@ fn storage_starts_binds_reports_ready_and_stops_cleanly() {
     let s = scratch("ok");
     let pool = s.0.join("pool");
     std::fs::create_dir(&pool).expect("pool");
-    // SEAM-19 0.39 (§3.12, Q8): storage start creates no pool root, so the fixture holds one, as adoption leaves it
+    // Q8 (SEAM-19 0.39, §3.12): storage start creates no pool root, so the fixture holds one, as adoption leaves it
     pool_root(&pool);
     let cfg = config(&s.0, &pool);
     if bed_unmapped(&s.0, &cfg) {
