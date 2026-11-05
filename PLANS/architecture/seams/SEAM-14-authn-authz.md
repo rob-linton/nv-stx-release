@@ -2337,7 +2337,8 @@ SEAM-05 G2 (§3.8 "Expiry is checked at the head"). The code is D9-3b's (nv-stx6
 (0.26) [PROPOSED] **Guard-set carriage** (SEAM-08 0.14 `Dispatch.policy_guards`, field 13; nv-stx7's rulings and
 nv-stx6's SEAM-08 0.14 ruling of 5 November 2026).
 - **The set travels with the token.** The sorted guard set is carried in `guard_digest`'s one encoding (§3.12): kinds
-  `0x0001`-`0x0006`, at most 32 pairs (the SEAM-03 §3.16 `ReadPolicyState` `guard_keys` cap), and no `Absent` entry
+  `0x0001`-`0x0006`, 1 to 32 pairs (at most the SEAM-03 §3.16 `ReadPolicyState` `guard_keys` cap; never empty, because
+  `accept_decision` always binds the `Credential(c)` pair; SEAM-08 0.14 `Dispatch.policy_guards`), and no `Absent` entry
   (OD-AUZ-28 (b)).
   - P5-3d-3b's lb fills field 13 with exactly `AcceptedDecision::guard_bytes()` (§3.11 "Kernel acceptance as built").
   - A missing or empty field is refused as `Length`.
