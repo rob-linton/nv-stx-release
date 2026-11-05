@@ -236,10 +236,17 @@ fn entry_for(mounts: &[MountEntry], mount_id: u64) -> Result<MountEntry, NvStxEr
 /// Opens or creates `LOCK` beneath the pool root and holds it exclusively.
 fn take_lock(pool_root: BorrowedFd<'_>) -> Result<OwnedFd, NvStxError> {
     // SEAM-04 INV-PF-36: one owner per pool; the LOCK fd is close-on-exec, so no spawned worker inherits the flock
+    // (NOCTTY and NONBLOCK: a node planted as LOCK is never made the controlling terminal and never blocks the open,
+    // and the regular-file check below then refuses it)
     let lock = match openat2(
         pool_root,
         LOCK,
-        OFlags::RDWR | OFlags::CREATE | OFlags::NOFOLLOW | OFlags::CLOEXEC,
+        OFlags::RDWR
+            | OFlags::CREATE
+            | OFlags::NOFOLLOW
+            | OFlags::CLOEXEC
+            | OFlags::NOCTTY
+            | OFlags::NONBLOCK,
         Mode::RUSR | Mode::WUSR,
         BENEATH,
     ) {
