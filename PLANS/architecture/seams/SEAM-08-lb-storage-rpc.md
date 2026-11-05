@@ -1478,11 +1478,16 @@ and field numbers are the same, and the wire does not change. Field numbers are 
 
   **Why 32.** SEAM-03 §3.16 caps one `ReadPolicyState` at 32 guard keys, and a decision's set comes from one such
   read: the `Credential` key is one of its ≤ 32 keys. A decision always binds its namespace stripe, so a set holds
-  1-32 pairs. (Revision 2) SEAM-03 OD-MD-27's default (a) keeps one `ReadPolicyState` and adds a separate
-  folder-discovery list of up to 128 prefixes, whose answers are discovery only and never bound. So the 32-pair
-  bound moves only if a decision comes to bind more than 32 keys in its guard set, in the same change as that rule.
-  33 668 bytes is 4 + 32 × 1 052, the largest pair being a `Folder`: code 2, `BucketId` 16, the prefix's 2-byte
-  length and 1 024 bytes, generation 8.
+  1-32 pairs. (Revision 3, correcting revision 2; the SEAM-08 owner's LOW-1) SEAM-03 OD-MD-27's default (a) keeps
+  one `ReadPolicyState` and adds a separate folder-discovery list of up to 128 prefixes. That list's `Absent`
+  answers are never bound, but a `Present` answer (an explicit ancestor `FolderSecurity` record) is bound (SEAM-03
+  §12 OD-MD-27). So under (a) a decision can bind more than 32 pairs. Such a set is small (short prefixes encode in
+  about 1 KB) and fits the frame budget, and the lb's set type allows 1 024 pairs. But storage refuses a count above
+  32 as `Length`, a §6.1 row 21 `PROTOCOL_VIOLATION` that closes the pooled session for every namespace on it. The
+  lb therefore checks the pair bound before sending ("Frame budget" below). The 32-pair wire bound moves only in
+  the same change as a decision that makes storage accept more.
+  33 668 bytes is 4 + 32 × 1 052, the largest pair being a `Folder` (kind `0x0003`): a 2-byte kind code, `BucketId`
+  16, the prefix's 2-byte length and 1 024 bytes, generation 8.
   **No absent entry.** SEAM-14 OD-AUZ-28 (b) never folds an Absent read into a set, so an "absent" entry could only
   arrive as a generation-0 pair, which the decode refuses. No extra rule is needed.
   **Namespace.** The set names no namespace: it is read only in the envelope's namespace (INV-RPC-01). The worker
@@ -1503,14 +1508,19 @@ and field numbers are the same, and the wire does not change. Field numbers are 
     and the overflow comes from guard-set depth the operator controls. The S3 error message stays generic and
     reveals nothing of the policy structure.
   - Operator visibility (the SEAM-08 owner's condition): on the refusal the lb logs one `tracing::warn!` and
-    increments one metric. Both carry the encoded sizes (`op`, signed headers, `policy_guards` and the total
-    envelope) and the pair count, never a folder name, prefix or ID. No metric fits in `schemas/telemetry/` today
+    increments one metric. Both carry the encoded sizes (the request target within `op`, `op` as a whole, signed
+    headers, `policy_guards` and the total envelope) and the pair count, never a folder name, prefix, key or ID. No metric fits in `schemas/telemetry/` today
     (`metrics.v1.yaml` is not yet created), so the metric's row is owed to SEAM-18's owner, lane nv-stx3; this seam
     names no metric.
   - The receiver path stays as it is: an over-bound frame is §6.1 row 21 `PROTOCOL_VIOLATION`, which closes the
     session of a non-compliant sender.
-  - Owed code: the `streams::open` `TooLarge` refusal → `ERR_LIMIT_EXCEEDED` mapping for exec, and the warn and
-    metric, are P5-3d's exec client (lane nv-stx8). The sender half proven here is that `streams::open` refuses
+  - The pair bound (revision 3, the SEAM-08 owner's LOW-1). Before sending, the lb also refuses a decision whose
+    guard set holds more than 32 pairs (possible under OD-MD-27 (a), above). The refusal is the same as for the
+    frame: nothing sent, no other worker or session, `ERR_LIMIT_EXCEEDED`, and one warn and the metric with the
+    pair count. So storage's `Length` refusal, and the session close that comes with it, is reached only by a
+    non-compliant sender.
+  - Owed code (lane nv-stx8, P5-3d's exec client): the `streams::open` `TooLarge` refusal → `ERR_LIMIT_EXCEEDED`
+    mapping for exec, the pre-send 32-pair check, and the warn and metric for both. The sender half proven here is that `streams::open` refuses
     before any stream or byte (CT-RPC-02).
   - A deployment may negotiate a larger `max_frame_body` (up to the 1 MiB hard cap) to carry deeper sets.
 
@@ -1891,13 +1901,13 @@ thermally guarded scenarios. Performance numbers from fsp01 are not representati
 | ID | What | Level |
 |---|---|---|
 | CT-RPC-01 | Encode/decode every frame type and message against `schemas/rpc/v1/fixtures/`; round trip byte-exact (0.2: `frame-header.v1/` and `hello.v1/`; 0.3: `session.v1/`, which 0.4 extends with the SESSION_ERROR bodies; 0.5: `exec.v1/`, the request envelope and the exec bodies, each case with the §3.29 verdict it is built to have, from `tools/fixture-ref/nvrpc_exec.py`, test `ct_rpc_01_exec_bodies_golden_fixtures`, with `the_mirror_matches_the_proto_files`; 0.7: `exec.v1/` also holds META envelopes and responses for methods 1, 4 and 8, embedding SEAM-03's own golden bodies, each also decoded by `nv_stx_metadata::lb_adapter::wire`; 0.10: `PutTarget.generation` (field 4) in every put target, and the `BadId` cases `dispatch-put-no-generation` (also the decodable 0.9 form), `dispatch-put-generation-zero`, `-15` and `-17`; 0.14: `Dispatch.policy_guards` (field 13, a five-pair set) in every dispatch, the ok cases `dispatch-guards-one` and `dispatch-guards-32-max-bytes` (33 668 bytes), and the `dispatch-guards-*` refusals of §3.28 (`Length`, `Malformed`, `BadCode`), with revision 2's `dispatch-guards-count-1025` (`Length` by the count step, before the decode); each from an independent reference under `tools/fixture-ref/`) | golden-fixture |
-| CT-RPC-02 | Fuzz frame header and bodies: oversize, reserved bits, unknown types, truncated bodies; bounded allocation, correct rejection. (0.14) Sender half: an envelope over the peer's negotiated `max_frame_body` is never sent; nv-stx-lb refuses it before opening a stream and writes no bytes (§3.28 "Frame budget"; `services/nv-stx-lb/src/session/tests.rs` `a_dispatch_with_a_worst_case_guard_set_over_max_frame_body_is_never_sent`, with `a_dispatch_with_the_deepest_guard_set_that_fits_is_sent_whole` its PRESERVE half) | unit (fuzz) |
+| CT-RPC-02 | Fuzz frame header and bodies: oversize, reserved bits, unknown types, truncated bodies; bounded allocation, correct rejection. (0.14) Sender half: an envelope over the peer's negotiated `max_frame_body` is never sent; nv-stx-lb refuses it before opening a stream and writes no bytes (§3.28 "Frame budget"; `services/nv-stx-lb/src/session/tests.rs` `a_dispatch_with_a_worst_case_guard_set_over_max_frame_body_is_never_sent`, with `a_dispatch_with_the_deepest_guard_set_that_fits_is_sent_whole` its PRESERVE half; the pre-send 32-pair refusal is owed with P5-3d's exec client) | unit (fuzz); sender half: lb session test (`--all-features`) |
 | CT-RPC-03 | HELLO negotiation matrix: majors, minors, supported/required feature sets; unknown required bit rejects the session (0.2: `negotiation.v1/`, including a newer peer under the §5 staged rollout) | golden-fixture |
 | CT-RPC-04 | Message with unknown required feature or required extension field is rejected, not stripped | golden-fixture |
 | CT-RPC-05 | Forged local peer (wrong uid, missing or invalid identity proof, wrong role) rejected on the UDS socket | real-card |
 | CT-RPC-06 | Remote session without client certificate, with an unadmitted device, wrong role or early data rejected; resumed full handshakes still work | real-card (smoke) / multi-card |
 | CT-RPC-07 | Stream namespace differs from capability or peer authorization: `NAMESPACE_MISMATCH`; same-name namespaces in two tenants stay separate; part of the shared-profile conformance suite (namespace scope in trusted processes/listeners, stale handles after cross-namespace capacity reuse; CPD L242; MKT §17 L756) | real-card |
-| CT-RPC-08 | Capability field mismatches (worker, generation, range, operation, expiry, fence) each rejected; no dispatch before authentication. (0.10) For a PUT the generation compared is `PutTarget.generation` (CT-RPC-53 (b)). (0.14) `Dispatch.policy_guards`: each §3.28 strict-decode refusal (`Length`, `Malformed`, `BadCode`, all `PROTOCOL_VIOLATION`) before §3.8 check 1, and a set whose `guard_digest`, computed over the bytes as carried, differs from the token's: `CAPABILITY_INVALID` at check 5, before any re-read | unit + real-card |
+| CT-RPC-08 | Capability field mismatches (worker, generation, range, operation, expiry, fence) each rejected; no dispatch before authentication. (0.10) For a PUT the generation compared is `PutTarget.generation` (CT-RPC-53 (b)). (0.14) `Dispatch.policy_guards`: each §3.28 strict-decode refusal (`Length`, `Malformed`, `BadCode`, all `PROTOCOL_VIOLATION`) before §3.8 check 1, and a set whose `guard_digest`, computed over the bytes as carried, differs from the token's: `CAPABILITY_INVALID` at check 5, before any re-read. (Revision 3) A key of the set that is not current in the envelope's namespace (absent, recorded only in another namespace, or at a changed generation) gives `STALE_GENERATION` at check 5, and the three answers are byte-identical; PRESERVE: the exact set with every key current passes check 5. The storage half is E3's (lane nv-stx5) | unit + real-card |
 | CT-RPC-09 | Policy generation advanced or plugin gate enabled after the LB check: worker refreshes or rejects; gate not bypassed | real-card |
 | CT-RPC-10 | Parity suite: the same S3/multipart/retention/lock scenarios produce identical outcomes over local IPC and remote transport; original request bytes preserved (encoded keys, duplicate slashes); this is the release-gate "protocol/path parity for S3, local and RDMA work" (COV L91; MVP §18 L1317) | real-card + multi-card |
 | CT-RPC-11 | Invalid streaming signature, trailer or checksum after windows reached the worker: never published | real-card |
