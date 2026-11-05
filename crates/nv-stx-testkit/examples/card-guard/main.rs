@@ -616,7 +616,7 @@ fn thermal_pending(env: &Env) -> Result<bool, String> {
 /// written would leave no re-entry hold, so an unwritable directory refuses the start (fail closed), never at trip time.
 fn thermal_state_writable(env: &Env) -> Result<(), String> {
     let probe = |e: std::io::Error| format!("thermal-state-unwritable:{}", e.kind());
-    std::fs::create_dir_all(&env.thermal_state).map_err(probe)?;
+    state_dir(env).map_err(probe)?;
     write_atomic(&env.thermal_state, THERMAL_PROBE, "").map_err(probe)?;
     std::fs::remove_file(env.thermal_state.join(THERMAL_PROBE)).map_err(probe)
 }
@@ -1571,10 +1571,12 @@ fn run_with(
         .map(|(u, (s, e))| (u, guard::ip_window(s, e)))
         .collect();
     // #703 re-review LOW: each stop is bounded (POST_UNIT_STOP, under the runner's 30 s per unit), and the temperatures
-    // are still judged while the units stop: a trip there ends the run `thermal-abort` with its marker, written once.
+    // are still judged while the units stop: a trip there ends the run `thermal-abort` with its marker, written once; a
+    // watched sensor going stale there (round-4 gates, SEC MED-1) turns an end that could count into `source-stale`.
     let mut late_trip: Option<ThermalTrip> = None;
-    for u in &def.stop_units {
-        let ok = run_unit_cmd(&env.systemctl_stop, u, POST_UNIT_STOP, &mut || {
+    let mut late_stale = false;
+    {
+        let mut judge = || {
             if tripped || late_trip.is_some() {
                 return;
             }
@@ -1585,9 +1587,22 @@ fn run_with(
                 .latest()
                 .map(|x| refresh(&mut good_at, x.readings))
                 .unwrap_or_default();
-            late_trip = guard::thermal_trip(plan, &rd, now());
-        });
-        result.units_stopped.insert(u.clone(), ok);
+            let tnow = now();
+            late_trip = guard::thermal_trip(plan, &rd, tnow);
+            late_stale |= good_at.values().any(|g| guard::stale(*g, tnow));
+        };
+        for u in &def.stop_units {
+            let ok = run_unit_cmd(&env.systemctl_stop, u, POST_UNIT_STOP, &mut judge);
+            // Once more after the stop returned (it may return before the first poll).
+            judge();
+            result.units_stopped.insert(u.clone(), ok);
+        }
+    }
+    if late_trip.is_none() && late_stale && !matches!(end, EndReason::Aborted { .. }) {
+        end = EndReason::Aborted {
+            trigger: "source-stale".into(),
+            source: "temperatures".into(),
+        };
     }
     if let (Some(trip), Some(rec)) = (late_trip, result.thermal.as_mut()) {
         end = EndReason::Aborted {
@@ -4049,13 +4064,24 @@ mod tests {
         let d0 = fx.dir.display();
         env.systemctl_stop = fx.script(
             "sysstop-hot-hang",
-            &format!("printf '89000\\n' > '{d0}/{ASIC0}'; exec sleep 40"),
+            &format!(
+                "date +%s.%N > '{d0}/stop_started'; printf '89000\\n' > '{d0}/{ASIC0}'; exec sleep 40"
+            ),
         );
         let mut d = fx.def(&["true"], 20);
         d.stop_units = vec!["nv-stx-fx.service".into()];
-        let t = Instant::now();
         let r = run_bounded(d, env, Duration::from_secs(45));
-        assert!(t.elapsed() < Duration::from_secs(35), "{:?}", t.elapsed());
+        // From the stop's start to the run's return: the 25 s bound plus the sampler wait (≤ 4 s); 30 s fails it.
+        let started: f64 = fs::read_to_string(fx.dir.join("stop_started"))
+            .unwrap()
+            .trim()
+            .parse()
+            .unwrap();
+        let back = std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .unwrap()
+            .as_secs_f64();
+        assert!(back - started < 29.5, "{:.2} s", back - started);
         assert_eq!(
             r.units_stopped.get("nv-stx-fx.service").map(String::as_str),
             Some("timeout"),
@@ -4074,6 +4100,55 @@ mod tests {
             "{r:?}"
         );
         assert!(marker(&fx).exists(), "the re-entry hold");
+    }
+
+    /// #703 round-4 gates (SEC MED-1, SEC LOW-2): staleness is judged during the unit stops too. DENY: a stop that
+    /// replaces the ASIC input with a FIFO (the reader blocks) and takes 4 s turns a completed run into `source-stale`;
+    /// PRESERVE: a cool stop of 3 s (many polls) leaves `Completed` and `stopped`.
+    #[test]
+    fn ct_dep_86_a_stale_sensor_during_the_unit_stops_never_counts() {
+        let fx = Fx::new("d40-stop-stale", 70_000);
+        let mut env = fx.env();
+        let d0 = fx.dir.display();
+        env.systemctl_stop = fx.script(
+            "sysstop-fifo",
+            &format!("rm -f '{d0}/{ASIC0}'; mkfifo '{d0}/{ASIC0}'; sleep 4"),
+        );
+        let mut d = fx.def(&["true"], 20);
+        d.stop_units = vec!["nv-stx-fx.service".into()];
+        let r = run_bounded(d, env, Duration::from_secs(40));
+        release_fifo(&fx);
+        assert_eq!(
+            r.end,
+            EndReason::Aborted {
+                trigger: "source-stale".into(),
+                source: "temperatures".into()
+            },
+            "DENY: {r:?}"
+        );
+        assert_eq!(
+            r.units_stopped.get("nv-stx-fx.service").map(String::as_str),
+            Some("stopped"),
+            "{r:?}"
+        );
+
+        let fx = Fx::new("d40-stop-cool", 70_000);
+        let mut env = fx.env();
+        env.systemctl_stop = fx.script("sysstop-slow-cool", "sleep 3");
+        let mut d = fx.def(&["true"], 20);
+        d.stop_units = vec!["nv-stx-fx.service".into()];
+        let r = run_bounded(d, env, Duration::from_secs(40));
+        assert_eq!(
+            r.end,
+            EndReason::Completed { exit_code: Some(0) },
+            "PRESERVE: {r:?}"
+        );
+        assert_eq!(
+            r.units_stopped.get("nv-stx-fx.service").map(String::as_str),
+            Some("stopped"),
+            "{r:?}"
+        );
+        assert!(!marker(&fx).exists());
     }
 
     /// PRESERVE (#703 plan check HIGH-1): the first smart-log document arriving 2.5 s after start (inside the 3 s

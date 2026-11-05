@@ -1627,7 +1627,7 @@ fn run_guarded(plan: &RunPlan, t: &mut dyn Transport, scratch: &str) -> Option<G
 /// SEAM-19 INV-DEP-68 (#703 review HIGH): the runner's outer wall-clock limit on one guarded stream, beyond
 /// card-guard's own maximum duration and grace: the pre-workload phase (captures, the 3 s smart-log baseline wait),
 /// the post-loop phase (the 4 s sampler wait, the IP readings) and [`RUNNER_STOP_UNIT_S`] for each stop unit, whose
-/// `systemctl stop` card-guard runs serially without a bound of its own.
+/// `systemctl stop` card-guard runs serially, each bounded at 25 s (its `POST_UNIT_STOP`, #703 re-review).
 pub const RUNNER_OUTER_SLACK_S: u64 = 60;
 /// The outer limit's allowance per stop unit.
 pub const RUNNER_STOP_UNIT_S: u64 = 30;
