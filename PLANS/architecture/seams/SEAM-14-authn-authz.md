@@ -1016,9 +1016,10 @@ answers 503 at the site turns the DENY red. Sites 1 and 2 are tested here (CT-AU
   SEAM-18 owner: code `0x00010003`, stream `infrastructure`, requirement A1, with one counter labelled by `reason`.
   Site 3, the lb's peer-answer fault, gets the kind `auz.peer.namespace_mismatch` (`0x00010004`) and its own counter.
   §13 names both counters as owed. Audit records fold repeats per record and reason over a
-  window, so the audit reserve cannot be flooded. They carry the access-key ID and the namespace, never the secret or
-  the sealed bytes (the principle agreed with nv-stx). The exact details are SEAM-18's to fix in its row, which lands
-  in a later SEAM-18 version (§13).
+  window, so the audit reserve cannot be flooded. They carry the credential ID and generation when the record decoded
+  (both absent when it did not), the tenant and namespace IDs and the reason. They never carry the access key ID, the
+  secret or the sealed bytes, as the interim below does not. The exact details are SEAM-18's to fix in its row, which
+  lands in a later SEAM-18 version (§13).
 - **Interim.** nv-stx3 ruled it as SEAM-18 owner on 5 November 2026, and it holds until those rows exist. In the CP-019
   host, where the per-record refusal is decided, one `tracing::error!` is written with SEAM-18 field names only:
   `credential_id`, `credential_generation`, `tenant_id`, `namespace_id` (IDs, never names) and `reason` (`aead`,
