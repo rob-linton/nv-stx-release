@@ -17,8 +17,9 @@ nv-stx-transport = { workspace = true }
 # SEAM-09 INV-TR-45: `issue()` is passed to `mint::mint`, `verify::seal_record` and `TypedBuf::set_written`. Only this
 # crate and nv-stx-transport may declare nv-stx-buffer-seal ([first-party.confined]). The limit (SEAM-09 §3.4): the
 # only public items here that reach a sealed entry point are HostPool::grant (mint), HostLease::write and
-# HostLease::commit (set_written) and HostLease::into_verified (seal_record); no public item takes, returns or stores a
-# BufferSeal, and this crate never re-exports `issue`, `BufferSeal` or the seal crate
+# HostLease::commit (set_written) and HostLease::into_verified (seal_record), and a new one needs SEAM-09 owner review;
+# no public item takes, returns or stores a BufferSeal, and this crate never re-exports `issue`, `BufferSeal` or the
+# seal crate, or `#[macro_export]`s a macro that issues a seal
 nv-stx-buffer-seal = { workspace = true }
 
 # No dev-dependencies: the zero-allocation tests (MVP §18 L1229) go through the public `grant(ctx)` path and so stay in

@@ -11,11 +11,15 @@
 //! The limit (SEAM-09 §3.4) is a set of review checks, not something this crate can refuse:
 //! - the only public items of nv-stx-kernel-buffers that reach a sealed entry point are `HostPool::grant` (reaches
 //!   `mint::mint`), `HostLease::write` and `HostLease::commit` (each reaches `set_written`) and
-//!   `HostLease::into_verified` (reaches `seal_record`);
+//!   `HostLease::into_verified` (reaches `seal_record`), and a new one needs SEAM-09 owner review;
 //! - apart from the three entry points themselves, no public item of either holder takes, returns or stores a
-//!   [`BufferSeal`], and neither holder re-exports [`issue`], [`BufferSeal`] or this crate;
-//! - `unsafe` code in a crate that declares nv-stx-transport can conjure a reference to this zero-sized type, so a new
-//!   `unsafe-allowlist.toml` module in such a crate needs SEAM-01 owner review.
+//!   [`BufferSeal`], and neither holder re-exports [`issue`], [`BufferSeal`] or this crate, or `#[macro_export]`s a
+//!   macro that issues a seal;
+//! - `unsafe` code can conjure a reference to this zero-sized type without naming this crate: by type inference in a
+//!   crate that declares nv-stx-transport, or through a generic item an allowlisted crate exports (a `pub` function
+//!   returning a `&T` or a `T` for any `T` out of nothing), which a crate that declares the transport can call with no
+//!   `unsafe` of its own. So every new `unsafe-allowlist.toml` module, whatever its dependencies, needs SEAM-01 owner
+//!   review, and no allowlisted module exports such an item.
 //!
 //! The type has a private field and no `Clone`, `Copy` or `Default`, so no other crate can build or duplicate one:
 //!
