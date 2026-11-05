@@ -237,6 +237,10 @@ pub struct Exemption {
     pub reason: String,
     /// What removes the exemption.
     pub until: String,
+    /// Optional pin (SEAM-01 0.74): the SHA-256 of the file's bytes, lower-case hex. A pinned entry applies only to
+    /// those bytes; any edit voids it, and the record is validated again.
+    #[serde(default)]
+    pub sha256: Option<String>,
 }
 
 #[derive(Debug, Clone, Default, Deserialize)]
@@ -253,13 +257,40 @@ pub fn load_exemptions(root: &Path) -> Result<Vec<Exemption>> {
         return Ok(Vec::new());
     }
     let e: Exemptions = toml::from_str(&read(&p)?)?;
+    // Fail closed: a pin that is not 64 lower-case hex digits could never match, and would void its entry silently;
+    // and a second entry for the same path and schema would shadow (or be shadowed by) a pinned one.
+    let mut seen = std::collections::BTreeSet::new();
+    for x in &e.exempt {
+        if !seen.insert((x.path.as_str(), x.schema.as_str())) {
+            anyhow::bail!(
+                "{}: two exemptions for {} with schema {}; one entry per path and schema",
+                p.display(),
+                x.path,
+                x.schema
+            );
+        }
+        if let Some(pin) = &x.sha256
+            && (pin.len() != 64
+                || !pin
+                    .bytes()
+                    .all(|b| b.is_ascii_digit() || (b'a'..=b'f').contains(&b)))
+        {
+            anyhow::bail!(
+                "{}: exemption for {}: sha256 `{pin}` is not 64 lower-case hex digits",
+                p.display(),
+                x.path
+            );
+        }
+    }
     Ok(e.exempt)
 }
 
-/// Validates one record unless a named exemption matches its exact path and schema ID.
+/// Validates one record unless a named exemption matches its exact path and schema ID and, when the entry is pinned,
+/// the SHA-256 of `data`. A pinned entry whose pin differs is void: that is an error, and the record is validated too.
 pub fn validate_or_exempt(
     at: &str,
     v: &serde_json::Value,
+    data: &[u8],
     exemptions: &[Exemption],
     f: &mut Findings,
 ) {
@@ -268,11 +299,20 @@ pub fn validate_or_exempt(
         .iter()
         .find(|e| e.path == at && e.schema == schema)
     {
-        f.warn(format!(
-            "{at}: named exemption ({}); until {}",
-            e.reason, e.until
-        ));
-        return;
+        let actual = nv_stx_testkit::runner::sha256_hex(data);
+        match &e.sha256 {
+            // CT-WS-40: a pinned exemption covers only the bytes it was written for.
+            Some(pin) if *pin != actual => f.err(format!(
+                "CT-WS-40: {at}: exemption pin sha256 {pin} does not match the file ({actual}); the exemption is void"
+            )),
+            _ => {
+                f.warn(format!(
+                    "{at}: named exemption ({}); until {}",
+                    e.reason, e.until
+                ));
+                return;
+            }
+        }
     }
     validate_value(at, v, f);
 }
@@ -505,6 +545,251 @@ fn is_listed_raw(
         })
 }
 
+/// The kind of a file under `evidence/` (SEAM-01 0.74, §3.21), decided once, case-sensitively, from its file name.
+/// Every file under `evidence/` has one; an `Unclassified` file is an error, and adding a kind is a SEAM-01 change.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum FileKind {
+    /// A `.json` record (or a listed raw `.json`).
+    Json,
+    /// A `.json.raw`: read as a record when it names one (`names_record`), else raw output.
+    JsonRaw,
+    /// A `benchmark.toml` definition (CT-WS-45).
+    Benchmark,
+    /// A `.nvx` package: binary, never read as text.
+    Package,
+    /// A `.md` document (a README): not content-scanned, since it may quote a record's `schema` line.
+    Document,
+    /// A digest list: a name ending in `SHA256SUMS`, or `.check`, `.redacted`, `.unredacted`.
+    DigestList,
+    /// Raw tool output of a listed extension.
+    RawOutput,
+    /// Anything else: an error.
+    Unclassified,
+}
+
+/// The raw-output extensions (`FileKind::RawOutput`), exactly the kinds committed evidence holds (SEAM-01 0.74).
+pub const RAW_OUTPUT_EXTENSIONS: [&str; 15] = [
+    "txt", "stdout", "stderr", "raw", "log", "tsv", "jsonl", "sh", "out", "py", "hex", "toml",
+    "run", "yaml", "bin",
+];
+
+impl FileKind {
+    /// The kind of a file named `name` (the last path component), matched case-sensitively.
+    pub fn of(name: &str) -> FileKind {
+        if name == "benchmark.toml" {
+            return FileKind::Benchmark;
+        }
+        if name.ends_with(".json.raw") {
+            return FileKind::JsonRaw;
+        }
+        if name.ends_with(".json") {
+            return FileKind::Json;
+        }
+        if name.ends_with(".nvx") {
+            return FileKind::Package;
+        }
+        if name.ends_with(".md") {
+            return FileKind::Document;
+        }
+        if name.ends_with("SHA256SUMS")
+            || [".check", ".redacted", ".unredacted"]
+                .iter()
+                .any(|s| name.ends_with(s))
+        {
+            return FileKind::DigestList;
+        }
+        match name.rsplit_once('.') {
+            Some((stem, ext)) if !stem.is_empty() && RAW_OUTPUT_EXTENSIONS.contains(&ext) => {
+                FileKind::RawOutput
+            }
+            _ => FileKind::Unclassified,
+        }
+    }
+}
+
+/// CT-WS-40 (SEAM-01 0.74): a JSON value names a SEAM-01 record when it is an object whose `schema` is a string in a
+/// record namespace (after `normalize_id`), or a non-string `schema`, or that has a near-miss `schema` key.
+fn names_record(v: &serde_json::Value) -> bool {
+    let Some(o) = v.as_object() else {
+        return false;
+    };
+    if !near_miss_keys(v).is_empty() {
+        return true;
+    }
+    match o.get("schema") {
+        None => false,
+        Some(serde_json::Value::String(s)) => in_record_namespace(s),
+        Some(_) => true,
+    }
+}
+
+/// The first JSON value of `data` after an optional UTF-8 byte-order mark and leading whitespace, as a lenient reader
+/// sees it.
+fn lenient_first_value(data: &[u8]) -> Option<serde_json::Value> {
+    let d = data.strip_prefix(b"\xEF\xBB\xBF").unwrap_or(data);
+    serde_json::Deserializer::from_slice(d)
+        .into_iter::<serde_json::Value>()
+        .next()?
+        .ok()
+}
+
+/// A `schema` key whose value names a record namespace, on a line already lower-cased with the `is_invisible`
+/// characters removed. Quotes may repeat (a TOML `"""` string).
+/// `None` only if the constant pattern failed to compile; the scan then fails closed (every line is reported).
+static RECORD_SCHEMA_LINE: std::sync::LazyLock<Option<regex::Regex>> =
+    std::sync::LazyLock::new(|| {
+        regex::Regex::new(r#"["']*schema["']*\s*[:=]\s*["']*\s*nv-stx\.(evidence|workspace)\."#)
+            .ok()
+    });
+
+/// The longest line prefix the content scan keeps (1 MiB); the rest of a longer line is read and dropped, so memory
+/// stays bounded on a binary file under `lfs/` with no newline.
+const MAX_SCANNED_LINE: usize = 1 << 20;
+
+/// The character the escape at the start of `s` (which starts with a backslash) names, and the escape's length in
+/// bytes: `\u` and four hex digits (a UTF-16 surrogate pair as two such escapes, as JSON writes an astral character),
+/// `\u{` one to six hex digits `}`, `\U` and eight hex digits, or `\x` and two hex digits. `None` when it is none of
+/// these or names no character (a lone surrogate, a value past U+10FFFF).
+fn escape_at(s: &str) -> Option<(char, usize)> {
+    fn hex(s: &str, at: usize, n: usize) -> Option<u32> {
+        let d = s.get(at..at.checked_add(n)?)?;
+        if d.is_empty() || !d.bytes().all(|b| b.is_ascii_hexdigit()) {
+            return None;
+        }
+        u32::from_str_radix(d, 16).ok()
+    }
+    match s.as_bytes().get(1)? {
+        b'u' if s.as_bytes().get(2) == Some(&b'{') => {
+            // at most six digits, so the search for `}` is bounded (never the rest of a 1 MiB line)
+            let close = s.get(3..s.len().min(10))?.find('}')?;
+            if close > 6 {
+                return None;
+            }
+            Some((char::from_u32(hex(s, 3, close)?)?, close + 4))
+        }
+        b'u' => {
+            let v = hex(s, 2, 4)?;
+            if (0xD800..0xDC00).contains(&v) && s.get(6..8) == Some("\\u") {
+                let lo = hex(s, 8, 4)?;
+                if (0xDC00..0xE000).contains(&lo) {
+                    let c = 0x10000 + ((v - 0xD800) << 10) + (lo - 0xDC00);
+                    return Some((char::from_u32(c)?, 12));
+                }
+            }
+            Some((char::from_u32(v)?, 6))
+        }
+        b'U' => Some((char::from_u32(hex(s, 2, 8)?)?, 10)),
+        b'x' => Some((char::from_u32(hex(s, 2, 2)?)?, 4)),
+        // the short escapes of JSON, TOML and YAML that name a control character (/check-your-work advisory on
+        // 74b0eed56): `"sche\tma"` is a key with a tab inside, and `is_invisible` removes it like a literal tab
+        b't' => Some(('\t', 2)),
+        b'n' => Some(('\n', 2)),
+        b'r' => Some(('\r', 2)),
+        b'0' => Some(('\0', 2)),
+        b'b' => Some(('\u{8}', 2)),
+        b'f' => Some(('\u{c}', 2)),
+        b'a' => Some(('\u{7}', 2)),
+        b'v' => Some(('\u{b}', 2)),
+        b'e' => Some(('\u{1b}', 2)),
+        b'N' => Some(('\u{85}', 2)),
+        _ => None,
+    }
+}
+
+/// CT-WS-40 (SEAM-01 0.74; nv-stx's MED-1 on #690): `text` with every `escape_at` escape decoded, as a JSON, TOML,
+/// YAML or Rust string reader would decode it, so an escaped `schema` key or value is found on any line, not only on
+/// a whole-line JSON value. An escape that names no character is kept as written; nothing else changes.
+fn decode_escapes(text: &str) -> String {
+    let mut out = String::with_capacity(text.len());
+    let mut rest = text;
+    while let Some(i) = rest.find('\\') {
+        out.push_str(&rest[..i]);
+        rest = &rest[i..];
+        match escape_at(rest) {
+            Some((c, used)) => {
+                out.push(c);
+                rest = &rest[used..];
+            }
+            None => {
+                out.push('\\');
+                rest = &rest[1..];
+            }
+        }
+    }
+    out.push_str(rest);
+    out
+}
+
+/// Whether one line of a non-record file holds a SEAM-01 record (`record_lines`). The `schema` pattern is tried on the
+/// line as written and with its escapes decoded (`decode_escapes`), each with the `is_invisible` characters removed
+/// and lower-cased.
+fn is_record_line(line: &[u8]) -> bool {
+    let text = String::from_utf8_lossy(line);
+    let json_record = serde_json::from_str::<serde_json::Value>(&text)
+        .ok()
+        .is_some_and(|v| names_record(&v));
+    let schema_line = |t: &str| {
+        let kept: String = t.chars().filter(|c| !is_invisible(*c)).collect();
+        RECORD_SCHEMA_LINE
+            .as_ref()
+            .is_none_or(|re| re.is_match(&kept.to_lowercase()))
+    };
+    json_record
+        || schema_line(&text)
+        || (text.contains('\\') && schema_line(&decode_escapes(&text)))
+}
+
+/// CT-WS-40 (SEAM-01 0.74): the 1-based numbers of the lines of a non-record file that hold a SEAM-01 record: a line
+/// that is one strict JSON object naming a record (`names_record`, so `\u` escapes are decoded), or a line holding a
+/// `schema` key whose value names a record namespace once the `is_invisible` characters are removed and the line is
+/// lower-cased. The scan is per line: a key and its value on different lines are not found (a stated limit); only the
+/// first `MAX_SCANNED_LINE` bytes of a line are scanned.
+fn record_lines<R: std::io::BufRead>(mut r: R) -> std::io::Result<Vec<usize>> {
+    let mut hits = Vec::new();
+    let mut line = Vec::new();
+    let mut no = 0usize;
+    loop {
+        let buf = r.fill_buf()?;
+        if buf.is_empty() {
+            if !line.is_empty() {
+                no += 1;
+                if is_record_line(&line) {
+                    hits.push(no);
+                }
+            }
+            return Ok(hits);
+        }
+        let (part, used, ends) = match buf.iter().position(|b| *b == b'\n') {
+            Some(i) => (&buf[..i], i + 1, true),
+            None => (buf, buf.len(), false),
+        };
+        let room = MAX_SCANNED_LINE.saturating_sub(line.len());
+        line.extend_from_slice(&part[..part.len().min(room)]);
+        r.consume(used);
+        if ends {
+            no += 1;
+            if is_record_line(&line) {
+                hits.push(no);
+            }
+            line.clear();
+        }
+    }
+}
+
+/// CT-WS-40 (SEAM-01 0.74): scans the non-record file `p` (shown as `at`, of kind `label`) and reports each record line.
+fn scan_non_record(p: &Path, at: &str, label: &str, f: &mut Findings) -> Result<()> {
+    let file = std::fs::File::open(p).with_context(|| format!("reading {}", p.display()))?;
+    let lines = record_lines(std::io::BufReader::new(file))
+        .with_context(|| format!("reading {}", p.display()))?;
+    for l in lines {
+        f.err(format!(
+            "CT-WS-40: {at}:{l}: a SEAM-01 record schema in a .{label} file; a record lives in a .json file (or \
+             benchmark.toml)"
+        ));
+    }
+    Ok(())
+}
+
 /// Why `path` (as given to `evidence validate`) is not read: an absolute path, a `..` component, or a component from
 /// the repository root down that is a symlink. `None` for a plain path, present or not.
 fn path_refusal(root: &Path, path: &str) -> Option<String> {
@@ -532,9 +817,10 @@ fn path_refusal(root: &Path, path: &str) -> Option<String> {
     None
 }
 
-/// Validates every `.json` (and `benchmark.toml`) under `path`, and the INV-WS-39 size rule. A `.json` that a run
-/// record lists as a raw file (`is_listed_raw`) is counted apart and not read as a record. Returns the findings, the
-/// number of records read and the number of listed raw files.
+/// Validates every `.json` (and `benchmark.toml`) under `path`, every `.json.raw` that names a record (`names_record`),
+/// the kind and content of every file under `evidence/` (`FileKind`, SEAM-01 0.74), and the INV-WS-39 size rule. A
+/// `.json` that a run record lists as a raw file (`is_listed_raw`) is counted apart and not read as a record. Returns
+/// the findings, the number of records read and the number of listed raw files.
 pub fn collect(root: &Path, path: &str) -> Result<(Findings, usize, usize)> {
     let exemptions = load_exemptions(root)?;
     let mut f = Findings::default();
@@ -546,6 +832,13 @@ pub fn collect(root: &Path, path: &str) -> Result<(Findings, usize, usize)> {
         return Ok((f, 0, 0));
     }
     let base = root.join(path);
+    // CT-WS-40 (SEAM-01 0.74): a path that does not exist validates nothing, and that is an error, never a pass.
+    if std::fs::symlink_metadata(&base).is_err() {
+        f.err(format!(
+            "CT-WS-40: {path}: does not exist; nothing validated"
+        ));
+        return Ok((f, 0, 0));
+    }
     let files = if base.is_file() {
         vec![base.clone()]
     } else {
@@ -561,21 +854,57 @@ pub fn collect(root: &Path, path: &str) -> Result<(Findings, usize, usize)> {
     };
     let mut n = 0;
     let mut raw = 0;
-    for p in files
-        .iter()
-        .filter(|p| p.extension().is_some_and(|e| e == "json"))
-    {
+    for p in &files {
         let at = rel(root, p);
-        let data = std::fs::read(p).with_context(|| format!("reading {}", p.display()))?;
-        let v = serde_json::from_slice::<serde_json::Value>(&data);
-        if is_listed_raw(&at, &data, v.as_ref().ok(), &listed) {
-            raw += 1;
-            continue;
-        }
-        n += 1;
-        match v {
-            Ok(v) => validate_or_exempt(&at, &v, &exemptions, &mut f),
-            Err(e) => f.err(format!("{at}: not JSON: {e}")),
+        // CT-WS-40 (SEAM-01 0.74): `FileKind::of` is the one place a file's kind is decided; a name that is not UTF-8
+        // has no kind.
+        let name = p.file_name().and_then(|s| s.to_str()).unwrap_or("");
+        let in_evidence = at.starts_with("evidence/");
+        match FileKind::of(name) {
+            FileKind::Json => {
+                let data = std::fs::read(p).with_context(|| format!("reading {}", p.display()))?;
+                let v = serde_json::from_slice::<serde_json::Value>(&data);
+                if is_listed_raw(&at, &data, v.as_ref().ok(), &listed) {
+                    raw += 1;
+                    continue;
+                }
+                n += 1;
+                match v {
+                    Ok(v) => validate_or_exempt(&at, &v, &data, &exemptions, &mut f),
+                    Err(e) => f.err(format!("{at}: not JSON: {e}")),
+                }
+            }
+            // CT-WS-40: a `.json.raw` that names a record (strictly, or in the first value a lenient reader sees) is a
+            // record, validated like a `.json`; being listed by a run record never makes it raw. Any other one is raw
+            // output, content-scanned under `evidence/`.
+            FileKind::JsonRaw => {
+                let data = std::fs::read(p).with_context(|| format!("reading {}", p.display()))?;
+                let v = serde_json::from_slice::<serde_json::Value>(&data);
+                let names = match &v {
+                    Ok(v) => names_record(v),
+                    Err(_) => lenient_first_value(&data).is_some_and(|v| names_record(&v)),
+                };
+                if names {
+                    n += 1;
+                    match v {
+                        Ok(v) => validate_or_exempt(&at, &v, &data, &exemptions, &mut f),
+                        Err(e) => f.err(format!("{at}: not JSON: {e}")),
+                    }
+                } else if in_evidence {
+                    scan_non_record(p, &at, "json.raw", &mut f)?;
+                }
+            }
+            FileKind::DigestList | FileKind::RawOutput if in_evidence => {
+                let label = name.rsplit_once('.').map_or(name, |(_, e)| e);
+                scan_non_record(p, &at, label, &mut f)?;
+            }
+            FileKind::Unclassified if in_evidence => f.err(format!(
+                "CT-WS-40: {at}: an unclassified file kind; a record lives in .json, raw output needs a kind SEAM-01 \
+                 §3.21 lists"
+            )),
+            // Benchmarks are read below; packages and documents are never content-scanned (stated limits); outside
+            // `evidence/` only `.json` and `.json.raw` are read.
+            _ => {}
         }
     }
     // SEAM-01 INV-WS-39: a large committed file lives under an `lfs/` directory, which `.gitattributes` routes to Git
@@ -719,21 +1048,24 @@ mod tests {
             schema: "nv-stx.m0.probe.v0".into(),
             reason: "r".into(),
             until: "u".into(),
+            sha256: None,
         }];
         let v = serde_json::json!({"schema": "nv-stx.m0.probe.v0"});
+        let data = br#"{"schema":"nv-stx.m0.probe.v0"}"#;
         let mut f = Findings::default();
-        validate_or_exempt("evidence/runs/a/r.json", &v, &ex, &mut f);
+        validate_or_exempt("evidence/runs/a/r.json", &v, data, &ex, &mut f);
         assert!(
             f.ok() && f.warnings.len() == 1,
             "exempt records are reported, not skipped silently"
         );
         let mut f = Findings::default();
-        validate_or_exempt("evidence/runs/b/r.json", &v, &ex, &mut f);
+        validate_or_exempt("evidence/runs/b/r.json", &v, data, &ex, &mut f);
         assert!(f.has("unknown schema"), "another path is not covered");
         let mut f = Findings::default();
         validate_or_exempt(
             "evidence/runs/a/r.json",
             &serde_json::json!({"schema": "nv-stx.m0.probe.v1"}),
+            data,
             &ex,
             &mut f,
         );
@@ -1202,6 +1534,12 @@ until  = "never"
         "nv-stx.evidence.Run.v1",
     ];
 
+    /// A JSON object whose key is `schema` with U+200D (zero-width joiner) after `sche`, written as a JSON `\u` escape,
+    /// holding `"<value>"` and `"x":1`.
+    fn json_escaped_zwj_key(value: &str) -> Vec<u8> {
+        format!(r#"{{"sche{}u200dma":"{value}","x":1}}"#, '\\').into_bytes()
+    }
+
     fn schema_bytes(s: &str) -> Vec<u8> {
         serde_json::to_vec(&serde_json::json!({ "schema": s, "x": 1 })).unwrap()
     }
@@ -1279,22 +1617,30 @@ until  = "never"
         let r = Repo::new("nearmiss-key");
         let k1 = br#"{"Schema":"nv-stx.evidence.run.v1","x":1}"#;
         let k2 = br#"{" schema":"nv-stx.evidence.run.v1","x":1}"#;
+        // J8 (SEAM-01 0.74): a key holding an invisible character, written as a JSON `\u` escape of U+200D (built with
+        // `format!` so the source stays ASCII), so the bytes are valid JSON.
+        let k3 = json_escaped_zwj_key("nv-stx.evidence.run.v1");
         r.write("evidence/runs/a/k1.json", k1);
         r.write("evidence/runs/a/k2.json", k2);
+        r.write("evidence/runs/a/k3.json", &k3);
         r.record(
             "evidence/runs/a/run-record.json",
             "a",
             &[
                 ("evidence/runs/a/k1.json", k1),
                 ("evidence/runs/a/k2.json", k2),
+                ("evidence/runs/a/k3.json", &k3),
             ],
         );
         let (f, n, raw) = collect(&r.root, "evidence").unwrap();
-        assert_eq!((n, raw), (3, 2), "DENY: neither is raw: {:?}", f.errors);
+        assert_eq!((n, raw), (4, 2), "DENY: none is raw: {:?}", f.errors);
         assert!(
             f.has("CT-WS-40: evidence/runs/a/k1.json: key `Schema` is a near miss of `schema`")
                 && f.has(
                     "CT-WS-40: evidence/runs/a/k2.json: key ` schema` is a near miss of `schema`"
+                )
+                && f.has(
+                    "CT-WS-40: evidence/runs/a/k3.json: key `sche\u{200d}ma` is a near miss of `schema`"
                 ),
             "{:?}",
             f.errors
@@ -1566,5 +1912,508 @@ until  = "never"
             manifests_counted(&r.root, &changed),
             vec!["evidence/verification/2026/m.json"]
         );
+    }
+
+    // CT-WS-40 (SEAM-01 0.74): a `.json.raw` that names a record is a record (E1), an exemption may pin its bytes (E2),
+    // a missing path fails (E5), and every file under `evidence/` has a kind and is content-scanned (E7).
+
+    const BOM: &[u8] = b"\xEF\xBB\xBF";
+
+    fn with_bom(b: &[u8]) -> Vec<u8> {
+        [BOM, b].concat()
+    }
+
+    #[test]
+    fn ct_ws_40_a_json_raw_that_names_a_record_is_validated() {
+        let r = Repo::new("jr-deny");
+        let mut missing = r.record_value("a", &[]);
+        missing.as_object_mut().unwrap().remove("run_id");
+        let cases: Vec<(&str, Vec<u8>, String)> = vec![
+            (
+                "j1-missing",
+                serde_json::to_vec_pretty(&missing).unwrap(),
+                "evidence/runs/a/j1-missing.json.raw: ".into(),
+            ),
+            (
+                "j1-v9",
+                br#"{"schema":"nv-stx.evidence.run.v9"}"#.to_vec(),
+                "CT-WS-40: evidence/runs/a/j1-v9.json.raw: unknown schema".into(),
+            ),
+            (
+                "j1-space",
+                br#"{"schema":" nv-stx.evidence.run.v1"}"#.to_vec(),
+                "CT-WS-40: evidence/runs/a/j1-space.json.raw: schema ` nv-stx.evidence.run.v1` is a near miss"
+                    .into(),
+            ),
+            (
+                "j1-nonstr",
+                br#"{"schema":["nv-stx.evidence.run.v1"]}"#.to_vec(),
+                "CT-WS-40: evidence/runs/a/j1-nonstr.json.raw: no `schema` ID".into(),
+            ),
+            (
+                "j1-key",
+                json_escaped_zwj_key("nv-stx.m0.card-guard.result.v1"),
+                "CT-WS-40: evidence/runs/a/j1-key.json.raw: key `sche\u{200d}ma` is a near miss".into(),
+            ),
+            (
+                "j1-bom",
+                with_bom(br#"{"schema":"nv-stx.evidence.run.v1"}"#),
+                "evidence/runs/a/j1-bom.json.raw: not JSON".into(),
+            ),
+            (
+                "j1-bomkey",
+                with_bom(br#"{"Schema":"nv-stx.m0.card-guard.result.v1"}"#),
+                "evidence/runs/a/j1-bomkey.json.raw: not JSON".into(),
+            ),
+        ];
+        for (name, b, _) in &cases {
+            r.write(&format!("evidence/runs/a/{name}.json.raw"), b);
+        }
+        let (f, n, raw) = collect(&r.root, "evidence").unwrap();
+        assert_eq!(
+            (n, raw),
+            (1 + cases.len(), 2),
+            "DENY: every one is read as a record: {:?}",
+            f.errors
+        );
+        for (name, _, want) in &cases {
+            assert!(f.has(want), "{name}: want `{want}` in {:?}", f.errors);
+        }
+    }
+
+    #[test]
+    fn ct_ws_40_a_listed_json_raw_record_is_still_validated() {
+        let r = Repo::new("jr-listed");
+        let b = br#"{"schema":"nv-stx.evidence.run.v1","x":1}"#;
+        r.write("evidence/runs/a/j2.json.raw", b);
+        r.record(
+            "evidence/runs/a/run-record.json",
+            "a",
+            &[("evidence/runs/a/j2.json.raw", b)],
+        );
+        let (f, n, raw) = collect(&r.root, "evidence").unwrap();
+        assert_eq!(
+            (n, raw),
+            (2, 2),
+            "DENY: listing never makes it raw: {:?}",
+            f.errors
+        );
+        assert!(f.has("evidence/runs/a/j2.json.raw: "), "{:?}", f.errors);
+    }
+
+    #[test]
+    fn ct_ws_40_valid_json_raw_records_pass_and_other_json_raw_stays_raw() {
+        let r = Repo::new("jr-preserve");
+        let rr = serde_json::to_vec_pretty(&r.record_value("a", &[])).unwrap();
+        let br = serde_json::to_vec_pretty(&ws_fixture("build-record.valid.json")).unwrap();
+        r.write("evidence/runs/a/rr.json.raw", &rr);
+        r.write("evidence/runs/a/br.json.raw", &br);
+        let raws: [(&str, &[u8]); 4] = [
+            ("noschema", b"{\"x\":1}\n"),
+            ("foreign", GUARD_RESULT),
+            ("array", b"[1, 2, {\"x\": 3}]"),
+            ("text", b"hello\nworld\n"),
+        ];
+        for (name, b) in raws {
+            r.write(&format!("evidence/runs/a/{name}.json.raw"), b);
+        }
+        let (f, n, raw) = collect(&r.root, "evidence").unwrap();
+        assert!(f.ok(), "PRESERVE: {:?}", f.errors);
+        assert_eq!(
+            (n, raw),
+            (3, 2),
+            "two .json.raw records, the rest raw and uncounted"
+        );
+        // single-file mode, both ways (J3s)
+        let (f, n, raw) = collect(&r.root, "evidence/runs/a/rr.json.raw").unwrap();
+        assert!(f.ok() && (n, raw) == (1, 0), "{:?}", f.errors);
+        let (f, n, raw) = collect(&r.root, "evidence/runs/a/foreign.json.raw").unwrap();
+        assert!(f.ok() && (n, raw) == (0, 0), "{:?}", f.errors);
+        r.write(
+            "evidence/runs/a/bad.json.raw",
+            br#"{"schema":"nv-stx.evidence.run.v1"}"#,
+        );
+        let (f, n, _) = collect(&r.root, "evidence/runs/a/bad.json.raw").unwrap();
+        assert!(
+            !f.ok() && n == 1,
+            "DENY in single-file mode: {:?}",
+            f.errors
+        );
+    }
+
+    #[test]
+    fn ct_ws_40_a_json_raw_run_record_lists_nothing() {
+        let r = Repo::new("jr-grant");
+        let g: &[u8] =
+            br#"{"schema":"nv-stx.m0.card-guard.result.v1","end":{"kind":"Completed"},"g":1}"#;
+        r.write("evidence/runs/a/g.json", g);
+        let lister = r.record_value("a", &[("evidence/runs/a/g.json", g)]);
+        r.write(
+            "evidence/runs/a/lister.json.raw",
+            &serde_json::to_vec_pretty(&lister).unwrap(),
+        );
+        let (f, n, raw) = collect(&r.root, "evidence").unwrap();
+        assert_eq!((n, raw), (3, 2), "{:?}", f.errors);
+        assert!(
+            f.has("evidence/runs/a/g.json: unknown schema"),
+            "a valid .json.raw run record grants nothing: {:?}",
+            f.errors
+        );
+    }
+
+    #[test]
+    fn ct_ws_40_a_pinned_exemption_covers_only_its_bytes() {
+        let r = Repo::new("jr-pin");
+        let p = br#"{"schema":"nv-stx.evidence.run.v1","x":1}"#;
+        let pin = nv_stx_testkit::runner::sha256_hex(p);
+        r.write("evidence/runs/a/p.json.raw", p);
+        r.write("evidence/runs/a/q.json.raw", p);
+        r.write(
+            "schemas/workspace/evidence-exemptions.toml",
+            format!(
+                r#"[[exempt]]
+path   = "evidence/runs/a/p.json.raw"
+schema = "nv-stx.evidence.run.v1"
+reason = "test: a pinned exemption"
+until  = "never"
+sha256 = "{pin}"
+
+[[exempt]]
+path   = "evidence/runs/a/q.json.raw"
+schema = "nv-stx.evidence.run.v1"
+reason = "test: an unpinned exemption"
+until  = "never"
+"#
+            )
+            .as_bytes(),
+        );
+        let (f, n, _) = collect(&r.root, "evidence").unwrap();
+        assert!(
+            f.ok() && n == 3,
+            "PRESERVE: the pinned bytes pass: {:?}",
+            f.errors
+        );
+        for w in ["p.json.raw: named exemption", "q.json.raw: named exemption"] {
+            assert!(
+                f.warnings.iter().any(|x| x.contains(w)),
+                "{w}: {:?}",
+                f.warnings
+            );
+        }
+        // DENY: one byte edited re-opens validation and the void pin is named.
+        r.write(
+            "evidence/runs/a/p.json.raw",
+            br#"{"schema":"nv-stx.evidence.run.v1","x":2}"#,
+        );
+        let f = r.findings("evidence");
+        assert!(
+            f.has(&format!(
+                "CT-WS-40: evidence/runs/a/p.json.raw: exemption pin sha256 {pin} does not match the file"
+            )),
+            "{:?}",
+            f.errors
+        );
+        assert!(
+            f.errors
+                .iter()
+                .any(|e| e.starts_with("evidence/runs/a/p.json.raw: ")),
+            "the record is validated too: {:?}",
+            f.errors
+        );
+        // DENY: an edit that makes the record valid still fails, on the pin alone.
+        r.write(
+            "evidence/runs/a/p.json.raw",
+            &serde_json::to_vec_pretty(&r.record_value("a", &[])).unwrap(),
+        );
+        let f = r.findings("evidence");
+        assert!(
+            f.errors.len() == 1 && f.has("p.json.raw: exemption pin sha256"),
+            "{:?}",
+            f.errors
+        );
+        // A malformed pin is a load error.
+        r.write(
+            "schemas/workspace/evidence-exemptions.toml",
+            br#"[[exempt]]
+path   = "evidence/runs/a/p.json.raw"
+schema = "nv-stx.evidence.run.v1"
+reason = "test"
+until  = "never"
+sha256 = "ABC"
+"#,
+        );
+        let e = collect(&r.root, "evidence").unwrap_err();
+        assert!(
+            format!("{e:#}").contains("is not 64 lower-case hex digits"),
+            "{e:#}"
+        );
+        // An unpinned duplicate cannot shadow a pinned entry: two entries for one path and schema fail the load.
+        r.write(
+            "schemas/workspace/evidence-exemptions.toml",
+            format!(
+                r#"[[exempt]]
+path   = "evidence/runs/a/p.json.raw"
+schema = "nv-stx.evidence.run.v1"
+reason = "test: an unpinned duplicate"
+until  = "never"
+
+[[exempt]]
+path   = "evidence/runs/a/p.json.raw"
+schema = "nv-stx.evidence.run.v1"
+reason = "test: the pinned entry"
+until  = "never"
+sha256 = "{pin}"
+"#
+            )
+            .as_bytes(),
+        );
+        let e = collect(&r.root, "evidence").unwrap_err();
+        assert!(
+            format!("{e:#}").contains("two exemptions for evidence/runs/a/p.json.raw"),
+            "{e:#}"
+        );
+    }
+
+    #[test]
+    fn ct_ws_40_a_missing_path_fails_and_an_empty_directory_passes() {
+        let r = Repo::new("jr-missing");
+        for p in ["evidence/runs/a/nope.json", "evidence/missing"] {
+            let (f, n, raw) = collect(&r.root, p).unwrap();
+            assert!(
+                (n, raw) == (0, 0)
+                    && f.has(&format!("CT-WS-40: {p}: does not exist; nothing validated")),
+                "DENY {p}: {:?}",
+                f.errors
+            );
+        }
+        std::fs::create_dir_all(r.root.join("evidence/empty")).unwrap();
+        let (f, n, raw) = collect(&r.root, "evidence/empty").unwrap();
+        assert!(f.ok() && (n, raw) == (0, 0), "PRESERVE: {:?}", f.errors);
+    }
+
+    #[test]
+    fn ct_ws_40_escapes_are_decoded_before_the_schema_scan() {
+        // nv-stx's MED-1 on #690. Every backslash is `b`, so the source editor cannot decode an escape.
+        let b = '\\';
+        for l in [
+            format!("schema = \"nv-stx{b}u002Eevidence.run.v1\""),
+            format!("schema: nv-stx{b}x2Eworkspace.build-record.v1"),
+            format!("{b}u0073chema: nv-stx.evidence.run.v1"),
+            format!("[{{\"schema\": \"nv-stx{b}u002eevidence.run.v1\"}}]"),
+            // /check-your-work advisory on 74b0eed56: a short escape naming a control character inside the key
+            format!("\"sche{b}tma\" = \"nv-stx.evidence.run.v1\""),
+            format!("sch{b}0ema: nv-stx.workspace.build-record.v1"),
+        ] {
+            assert!(is_record_line(l.as_bytes()), "DENY: {l}");
+        }
+        // the same advisory: a line of unclosed `\u{` escapes is scanned in linear time (the `}` search is bounded)
+        let unclosed = format!("{b}u{{").repeat(200_000);
+        let started = std::time::Instant::now();
+        assert!(!is_record_line(unclosed.as_bytes()));
+        assert!(
+            started.elapsed() < std::time::Duration::from_secs(5),
+            "{:?}",
+            started.elapsed()
+        );
+        for l in [
+            format!("schema = \"nv-stx{b}u002Eother.v1\""),
+            format!("path: C:{b}x{b}users{b}u12 and schema"),
+            format!("{b}uD800 lone, {b}u{{110000}} too big, {b}x2 short, {b}u{{1234567}} too long"),
+            "a line with nothing escaped".to_string(),
+        ] {
+            assert!(!is_record_line(l.as_bytes()), "PRESERVE: {l}");
+        }
+        let smile = char::from_u32(0x1F600).unwrap();
+        assert_eq!(
+            decode_escapes(&format!(
+                "a{b}u0041{b}x42{b}U00000043{b}u{{44}}{b}uD83D{b}uDE00{b}q{b}uD800{b}u0041"
+            )),
+            format!("aABCD{smile}{b}q{b}uD800A")
+        );
+    }
+
+    #[test]
+    fn ct_ws_40_a_record_in_a_non_record_file_or_an_unknown_kind_is_refused() {
+        let r = Repo::new("kind-deny");
+        let line = serde_json::to_string(&r.record_value("a", &[])).unwrap();
+        let cases: Vec<(&str, Vec<u8>, &str)> = vec![
+            ("r.yaml", b"id: 1\nschema: nv-stx.evidence.run.v1\n".to_vec(), "r.yaml:2: a SEAM-01 record schema in a .yaml file"),
+            ("s.jsonl", format!("{{\"x\":1}}\n{line}\n").into_bytes(), "s.jsonl:2: a SEAM-01 record schema in a .jsonl file"),
+            (
+                "e.jsonl",
+                // Every `.` of the value written as the JSON escape for U+002E (built with `format!`: only the strict
+                // JSON line check (a) decodes it).
+                format!(
+                    r#"{{"schema":"nv-stx{0}u002eevidence{0}u002erun{0}u002ev1"}}"#,
+                    '\\'
+                )
+                .into_bytes(),
+                "e.jsonl:1: a SEAM-01 record schema in a .jsonl file",
+            ),
+            ("t.toml", b"schema = \"NV-STX.evidence.run.v1\"\n".to_vec(), "t.toml:1: "),
+            ("t3.toml", b"a = 1\nschema = \"\"\"nv-stx.workspace.build-record.v1\"\"\"\n".to_vec(), "t3.toml:2: "),
+            ("n.txt", br#"{" schema":"nv-stx.m0.card-guard.result.v1"}"#.to_vec(), "n.txt:1: a SEAM-01 record schema in a .txt file"),
+            ("z.log", "schema: nv\u{200b}-stx.evidence.run.v1\n".as_bytes().to_vec(), "z.log:1: "),
+            // J9 (nv-stx's MED-1 on #690): an escaped `schema` key or value outside a whole-line JSON value. Every
+            // backslash is the `format!` argument, so the source editor cannot decode the escape.
+            ("e9.toml", format!("schema = \"nv-stx{0}u002Eevidence.run.v1\"\n", '\\').into_bytes(), "e9.toml:1: "),
+            ("e9.yaml", format!("schema: \"nv-stx{0}x2eevidence.run.v1\"\n", '\\').into_bytes(), "e9.yaml:1: "),
+            ("e9u.yaml", format!("sch{0}U00000065ma: nv-stx.evidence.run.v1\n", '\\').into_bytes(), "e9u.yaml:1: "),
+            (
+                "e9.jsonl",
+                format!(r#"[{{"schema":"nv-stx{0}u002eevidence.run.v1"}}]"#, '\\').into_bytes(),
+                "e9.jsonl:1: a SEAM-01 record schema in a .jsonl file",
+            ),
+            (
+                "e9.txt",
+                format!("{{\n  \"schema\": \"nv-stx{0}u002eworkspace.build-record.v1\",\n  \"x\": 1\n}}\n", '\\')
+                    .into_bytes(),
+                "e9.txt:2: a SEAM-01 record schema in a .txt file",
+            ),
+            // U+E0020 (a tag character) inside the key, as JSON writes it: a surrogate pair of two escapes
+            ("e9s.log", format!("sche{0}uDB40{0}uDC20ma: nv-stx.evidence.run.v1\n", '\\').into_bytes(), "e9s.log:1: "),
+            ("e9b.log", format!("schema: nv-stx{0}u{{2e}}evidence.run.v1\n", '\\').into_bytes(), "e9b.log:1: "),
+            (
+                "k.json.raw",
+                b"{\n  \"schema\": \"nv-stx.m0.card-guard.result.v1\",\n  \"inner\": {\"schema\": \"nv-stx.evidence.run.v1\"}\n}\n"
+                    .to_vec(),
+                "k.json.raw:3: a SEAM-01 record schema in a .json.raw file",
+            ),
+            ("x.xyz", b"anything\n".to_vec(), "x.xyz: an unclassified file kind"),
+            ("x.JSON", line.clone().into_bytes(), "x.JSON: an unclassified file kind"),
+        ];
+        for (name, b, _) in &cases {
+            r.write(&format!("evidence/runs/a/{name}"), b);
+        }
+        let (f, n, raw) = collect(&r.root, "evidence").unwrap();
+        assert_eq!((n, raw), (1, 2), "none of them is a record: {:?}", f.errors);
+        for (name, _, want) in &cases {
+            assert!(
+                f.has(&format!("CT-WS-40: evidence/runs/a/{want}")),
+                "{name}: want `{want}` in {:?}",
+                f.errors
+            );
+        }
+        assert_eq!(
+            f.errors.len(),
+            cases.len(),
+            "one error each: {:?}",
+            f.errors
+        );
+        // single-file mode classifies the one file the same way
+        let f = r.findings("evidence/runs/a/r.yaml");
+        assert!(
+            f.has("CT-WS-40: evidence/runs/a/r.yaml:2: "),
+            "{:?}",
+            f.errors
+        );
+    }
+
+    #[test]
+    fn ct_ws_40_every_listed_kind_without_a_record_passes() {
+        let r = Repo::new("kind-preserve");
+        let files: [(&str, &[u8]); 12] = [
+            ("pkg/a.nvx", b"\x00\x01NVX\xff\xfe\x00binary"),
+            // A stated limit: a `.nvx` package is never read, so even a record schema inside one is not found.
+            ("pkg/b.nvx", b"\x00schema: nv-stx.evidence.run.v1\xff"),
+            (
+                "user-data.yaml",
+                b"#cloud-config\nusers:\n  - name: ubuntu\nruncmd:\n  - echo schema\n",
+            ),
+            (
+                "out.txt",
+                b"hello\nschema: nv-stx.m0.card-guard.result.v1\n",
+            ),
+            ("run.log", b"step 1 ok\n"),
+            ("lfs/raw.bin", b"\x00\x01\x02\x03\xff"),
+            (
+                "README.md",
+                b"Run record:\n\n```\nschema: nv-stx.evidence.run.v1\n```\n",
+            ),
+            ("SHA256SUMS", b"0000  out.txt\n"),
+            ("x.SHA256SUMS", b"0000  run.log\n"),
+            ("cmd.stdout", b"ok\n"),
+            ("cmd.stderr", b""),
+            ("probe.sh", b"#!/bin/sh\necho schema\n"),
+        ];
+        for (name, b) in files {
+            r.write(&format!("evidence/runs/a/{name}"), b);
+        }
+        let (f, n, raw) = collect(&r.root, "evidence").unwrap();
+        assert!(f.ok(), "PRESERVE: {:?}", f.errors);
+        assert_eq!((n, raw), (1, 2));
+    }
+
+    #[test]
+    fn ct_ws_40_kinds_and_content_are_checked_only_under_evidence() {
+        let r = Repo::new("kind-scope");
+        let yaml: &[u8] = b"schema: nv-stx.evidence.run.v1\n";
+        r.write("outside/x.xyz", b"anything\n");
+        r.write("outside/r.yaml", yaml);
+        let (f, n, raw) = collect(&r.root, ".").unwrap();
+        assert!(
+            f.ok() && (n, raw) == (1, 2),
+            "PRESERVE: outside evidence/ only .json and .json.raw are read: {:?}",
+            f.errors
+        );
+        r.write("evidence/runs/a/x.xyz", b"anything\n");
+        r.write("evidence/runs/a/r.yaml", yaml);
+        let f = r.findings(".");
+        assert!(
+            f.has("CT-WS-40: evidence/runs/a/x.xyz: an unclassified file kind")
+                && f.has("CT-WS-40: evidence/runs/a/r.yaml:1: ")
+                && f.errors.len() == 2,
+            "DENY: the same files under evidence/ are refused, in a walk of `.`: {:?}",
+            f.errors
+        );
+    }
+
+    #[test]
+    fn ct_ws_40_file_kinds_are_decided_by_one_case_sensitive_table() {
+        use FileKind::*;
+        for (name, kind) in [
+            ("benchmark.toml", Benchmark),
+            ("x.toml", RawOutput),
+            ("x.json", Json),
+            ("x.json.raw", JsonRaw),
+            ("x.raw", RawOutput),
+            ("x.nvx", Package),
+            ("README.md", Document),
+            ("SHA256SUMS", DigestList),
+            ("a.SHA256SUMS", DigestList),
+            ("a.check", DigestList),
+            ("a.redacted", DigestList),
+            ("a.unredacted", DigestList),
+            ("a.bin", RawOutput),
+            ("x.JSON", Unclassified),
+            ("x.Log", Unclassified),
+            ("x.xyz", Unclassified),
+            (".log", Unclassified),
+            ("noext", Unclassified),
+        ] {
+            assert_eq!(FileKind::of(name), kind, "{name}");
+        }
+    }
+
+    #[test]
+    fn ct_ws_40_the_line_scan_is_bounded_and_counts_lines() {
+        let mut long = vec![b'a'; MAX_SCANNED_LINE * 2];
+        long.extend_from_slice(
+            b"\r\nschema = \"nv-stx.workspace.build-record.v1\"\r\nlast schema: nv-stx.evidence.x",
+        );
+        assert_eq!(
+            record_lines(std::io::Cursor::new(long)).unwrap(),
+            vec![2, 3]
+        );
+        // A record schema past the first MAX_SCANNED_LINE bytes of a line is not found (a stated limit).
+        let mut tail = vec![b' '; MAX_SCANNED_LINE];
+        tail.extend_from_slice(b"schema: nv-stx.evidence.run.v1\n");
+        assert!(record_lines(std::io::Cursor::new(tail)).unwrap().is_empty());
+        // UTF-16 text in the ASCII range: its NUL bytes are removed as control characters.
+        let utf16: Vec<u8> = "schema: nv-stx.evidence.run.v1\n"
+            .encode_utf16()
+            .flat_map(u16::to_le_bytes)
+            .collect();
+        assert_eq!(record_lines(std::io::Cursor::new(utf16)).unwrap(), vec![1]);
     }
 }
