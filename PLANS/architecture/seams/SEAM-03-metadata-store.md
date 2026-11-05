@@ -2028,6 +2028,11 @@ SEAM-08's):
 - **Bounds and checks.** A decode runs the operation's existing shape checks (`check_shape`; for
   `PolicyStateAnswer`, `check_against` its request; for `CredentialAnswer`, `check_namespace` against the
   endpoint's). It also applies `LbReadPlan.etag` ≤ 64 bytes (§3.6.11 R3). An encoder runs the same checks first.
+  (0.32) [PROPOSED] Owed (lane nv-stx with nv-stx5, SEAM-03 owners; #701 residual): the lb adapter decoder's shape
+  checks run before the namespace check, so an answer that is both foreign-namespace and malformed is refused as 503,
+  not the unknown-key 403. Only a storage peer that bypasses this seam's encoder can produce it. The fix is a typed
+  decode-refusal discriminator, with the namespace checked before the shape. It lands before nv-stx-lb runs against a
+  non-bed CP-019, and at the latest by the M0 freeze. nv-stx-lb then replaces its string match with it.
 - **Unknown fields** are ignored (proto3), never echoed, and carry no meaning in v1.
 - **Secret.** `CredentialAnswer.k_signing` is exactly 32 bytes and secret. It travels only on the SEAM-08 C2 channel
   (mutually authenticated or local IPC), is never logged (`Debug` redacted on both the type and its prost mirror),
