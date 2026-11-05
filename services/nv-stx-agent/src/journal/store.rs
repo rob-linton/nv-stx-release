@@ -17,9 +17,10 @@
 //!
 //! Batch classes ([`BatchClass`]) follow from the operation's type ([`Operation`], sealed here), never from a caller
 //! flag: an ordinary mutation ([`Mutation`], what [`Store::append_batch`] writes) uses the shares only; a `LocalOnly`
-//! route's mutation ([`LocalOnlyMutation`]) may also use the reserve; teardown ([`Teardown`]: disable, revoke, remove)
-//! and recovery-identity or break-glass actions ([`RecoveryAction`]) may use the reserve and pass both floors (SEAM-17
-//! §3.13.1 budget row). The audit share's SEAM-18 §3.9 tier is checked first, before any side effect (the roll
+//! route's mutation ([`LocalOnlyMutation`]) may also use the reserve, but only while the reserve's own SEAM-18 §3.9 tier
+//! after the batch stays above its `mutation-floor` (MED-4, SEAM-19 0.42), so at least 10 % of the reserve is always
+//! left for recovery; teardown ([`Teardown`]: disable, revoke, remove) and recovery-identity or break-glass actions
+//! ([`RecoveryAction`]) may use the whole reserve and pass both floors (SEAM-17 §3.13.1 budget row). The audit share's SEAM-18 §3.9 tier is checked first, before any side effect (the roll
 //! included): at `mutation-floor` and `recovery-floor` every ordinary and `LocalOnly` batch is refused with
 //! [`PersistError::AuditReserveFull`], with or without an audit record of its own (every node mutation is audited).
 //! Every `0x0100` frame, and no other, carries the `FLAG_AUDIT` bit; since t3b (SEAM-19 0.41) the recovery scan makes a
@@ -34,7 +35,25 @@
 //! `fdatasync`; the caller builds `AuditRef { stream, event_id, Journal { node, seq } }` from that seq (the store
 //! mints nothing).
 //! Its class, [`BatchClass::AuditOnly`], uses the shares only (never the reserve) and is admitted at `normal`, `warn`
-//! and `mutation-floor`, refused at `recovery-floor` with `AuditReserveFull` (nv-stx ruling Q10 (a)).
+//! and `mutation-floor`, refused at `recovery-floor` with `AuditReserveFull` (nv-stx ruling Q10 (a)). An ordinary
+//! batch of `0x0100` records alone ([`Store::append_batch`]) is still an audit-only write, but it is refused at both
+//! floors like every ordinary batch; so the only audit-only writes admitted at a floor are this one-frame event (at
+//! `mutation-floor`) plus the tier-change door below (at every tier).
+//!
+//! The tier-change door (t3c-0; SEAM-19 0.42; nv-stx ruling (b), T1, T2 and Q-C1..Q-C4, 5 November 2026). The store
+//! decides from its own [`tier_of`] on the audit share whether a crossing is pending ([`Store::pending_crossing`]):
+//! the tier it last announced differs from the current one. "Announced" is derived by one function over the
+//! committed frames (the `to_tier` of the last `tel.audit.reserve_tier_changed` frame of this node's J1 stream for the
+//! host-journal share), at open and after every commit, and is never persisted; several crossings collapse into one
+//! pending pair. The event itself is built by the agent's D4 audit writer and enters through
+//! [`Store::append_audit_event`], which admits it under [`BatchClass::TierChange`] (chosen by the store from the decoded
+//! event, never an [`Operation`]) only while a crossing is pending, its details' `from_tier`/`to_tier` equal the pending
+//! pair and its `reserve` is `HostJournalShare`; anything else is `Invalid`, nothing pending included. A tier-changed
+//! event enters the journal only through the door: a decodable `0x0100` of that kind in any other batch is `Invalid`
+//! before any write. `TierChange` is admitted at every tier and may use the reserve after the shares, capped like a
+//! `LocalOnly` batch (MED-4, Q-C1): after the batch the reserve's own tier must stay above its `mutation-floor`, else
+//! `AuditReserveFull` with nothing written, and the crossing stays pending. [`Store::audit_status`] reports the Q9
+//! "audit share full, no exporter" condition.
 //!
 //! SEAM-20 INV-ERR-13: the management host renders a refusal before the batch's first write (`ReadOnly`, `Budget`,
 //! `Locked`, `Invalid`) as `MGT_LOCAL_PERSIST_FAILED` (SEAM-17 §3.8, effect none), a full audit share
@@ -45,8 +64,8 @@
 //! a false "not applied". An `Io` from [`Store::open`] is a failed open, before any batch exists: that is
 //! `MGT_LOCAL_PERSIST_FAILED`, never unknown. [`PersistError::code`] is that mapping, by [`PersistPhase`].
 //!
-//! Not yet in scope: snapshots and compaction, `audit-` segments, the `tel.audit.reserve_tier_changed` event (its own
-//! sealed path, admitted at both floors, after D4; never [`Store::append_audit_event`]), group commit.
+//! Not yet in scope: snapshots and compaction, `audit-` segments, group commit, the readiness surface for the Q9
+//! status (owed to SEAM-19 with SEAM-11, OD-TOP-25).
 
 use std::fs::{self, File, OpenOptions, TryLockError};
 use std::io::{self, Write};
@@ -63,9 +82,13 @@ use nv_stx_journal::frame::{
 };
 use nv_stx_journal::header::header_payload;
 use nv_stx_journal::recover::{self, State};
-use nv_stx_telemetry::audit::proto::{ReserveTier, ScopeKind, StreamKind};
+use nv_stx_telemetry::audit::kinds::TEL_AUDIT_RESERVE_TIER_CHANGED;
+use nv_stx_telemetry::audit::proto::audit_details::Details;
+use nv_stx_telemetry::audit::proto::{
+    AuditReserve, ReserveTier, ScopeKind, StreamKind, TelAuditReserveTierChanged,
+};
 use nv_stx_telemetry::audit::reserve::tier_of;
-use nv_stx_telemetry::audit::{DecodedAuditEvent, SCHEMA_VERSION};
+use nv_stx_telemetry::audit::{DecodedAuditEvent, SCHEMA_VERSION, decode};
 use nv_stx_types::id::NodeId;
 
 /// Segments roll at 1 MiB, between batches (SEAM-19 §3.20).
@@ -124,15 +147,50 @@ pub(crate) struct Usage {
 pub(crate) enum BatchClass {
     /// The shares only; refused at `mutation-floor` and `recovery-floor`.
     Ordinary,
-    /// The shares and the reserve; refused at `mutation-floor` and `recovery-floor`.
+    /// The shares and the reserve, capped (MED-4): the reserve's own tier after the batch stays above its
+    /// `mutation-floor`; refused at `mutation-floor` and `recovery-floor` of the audit share.
     LocalOnly,
     /// The shares and the reserve; admitted at both floors (recovery identity, break-glass, teardown). Every batch
     /// carries at least one `0x0100` record and at least one state record (t3b).
     Recovery,
     /// One SEAM-18 event not tied to a mutation (t3b; SEAM-19 0.41 interim): the shares only, never the reserve;
     /// admitted at `normal`, `warn` and `mutation-floor`, refused at `recovery-floor` (nv-stx ruling Q10 (a)). Reachable
-    /// only through [`Store::append_audit_event`]: no [`Operation`] has it, so it can carry no state record.
+    /// only through [`Store::append_audit_event`]: no [`Operation`] has it, so it can carry no state record. Never a
+    /// `tel.audit.reserve_tier_changed` event (that kind is [`BatchClass::TierChange`]'s alone, Q-C4 (a)).
     AuditOnly,
+    /// The tier-change door (t3c-0; SEAM-19 0.42; nv-stx ruling (b), Q-C1, Q-C4 (a)): exactly one `0x0100` record, the
+    /// `tel.audit.reserve_tier_changed` event of this node's J1 stream announcing the pending crossing of the audit
+    /// share. Admitted at every tier; the shares first, then the reserve, capped like [`BatchClass::LocalOnly`].
+    /// Chosen by the store from the decoded event in [`Store::append_audit_event`], never by a caller: no
+    /// [`Operation`] has it.
+    TierChange,
+}
+
+/// The Q9 status of the audit share (XO ruling Q9 (a); nv-stx Q-C3: text only, no readiness reason code).
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) enum AuditShareStatus {
+    /// Audited mutations are admitted, or an exporter could relieve the share.
+    Ok,
+    /// The audit share is at `mutation-floor` or worse (audited mutations are refused) and no exporter exists.
+    FullNoExporter,
+}
+
+// SEAM-18 INV-TEL-02: owed to the readiness surface (SEAM-19 with SEAM-11, OD-TOP-25), which does not exist yet; the
+// one definition of the Q9 reason text (nv-stx Q-C3: no readiness reason code is registered)
+pub(crate) const AUDIT_FULL_NO_EXPORTER_REASON: &str = "audit share full, no exporter";
+
+/// Whether an exporter can drain the host journal's audit share. None exists until CP-006 (SEAM-18 §3.8 R2 export,
+/// DEV-3); while it is `false` a full audit share can only be relieved by an operator (XO ruling Q9 (a)).
+const EXPORTER: bool = false;
+
+impl AuditShareStatus {
+    /// The reason text, when the status is not `Ok`.
+    pub(crate) fn reason(self) -> Option<&'static str> {
+        match self {
+            AuditShareStatus::Ok => None,
+            AuditShareStatus::FullNoExporter => Some(AUDIT_FULL_NO_EXPORTER_REASON),
+        }
+    }
 }
 
 mod sealed {
@@ -185,13 +243,15 @@ pub(crate) enum PersistError {
     /// written.
     Budget,
     /// The audit share is at a floor the batch's class may not pass (`mutation-floor` or `recovery-floor` for ordinary
-    /// and `LocalOnly` batches, `recovery-floor` for an audit-only event), or the batch's audit part does not fit;
-    /// nothing was written and the store stays writable.
+    /// and `LocalOnly` batches, `recovery-floor` for an audit-only event), or the batch's audit part does not fit, or
+    /// the tier-change event does not fit under the reserve's cap (the crossing stays pending); nothing was written and
+    /// the store stays writable.
     AuditReserveFull,
     /// Another store holds the journal directory.
     Locked,
     /// The batch is empty or a record is not encodable, a recovery-class batch lacks its own audit record or any state
-    /// record, or an audit-only event is not a J1 event scoped to this store's node; nothing was written.
+    /// record, an audit-only event is not a J1 event scoped to this store's node, or a `tel.audit.reserve_tier_changed`
+    /// event comes outside the door or does not match the pending crossing (SEAM-19 0.42); nothing was written.
     Invalid,
     /// A write or sync failed. The outcome is **unknown** (SEAM-20 `Effect::Unknown`): the bytes may survive a crash
     /// and be found complete at the next open, so the caller must never report "not applied" and must reconcile by
@@ -271,6 +331,78 @@ pub(crate) struct Store {
     audit_used: u64,
     budgets: Budgets,
     syncs: u64,
+    /// The audit share's tier the journal last announced ([`announced_after`] over the committed frames); never
+    /// persisted (nv-stx T2).
+    announced: ReserveTier,
+    /// The pending crossing last warned about, so a crossing is logged once, never per batch.
+    warned_pending: Option<(ReserveTier, ReserveTier)>,
+    /// Whether [`Store::audit_status`] was `FullNoExporter` when last observed (one warn on entry, one on exit).
+    full_no_exporter: bool,
+}
+
+/// The `tel.audit.reserve_tier_changed` details of a decoded event of that kind, else `None`.
+fn tier_change(ev: &DecodedAuditEvent) -> Option<&TelAuditReserveTierChanged> {
+    if ev.event().kind_code != TEL_AUDIT_RESERVE_TIER_CHANGED {
+        return None;
+    }
+    match ev.event().details.as_ref()?.details.as_ref()? {
+        Details::TelAuditReserveTierChanged(t) => Some(t),
+        _ => None,
+    }
+}
+
+/// The one derivation of the announced tier (nv-stx T2, check-your-plan H1, Q-C4 (a)): the `to_tier` of the last frame
+/// among `frames` that announces a crossing of this store's audit share, else `start`. A frame counts only if it is a
+/// `0x0100` whose bytes decode, whose stream is J1 scoped `Node(node)`, whose kind is `tel.audit.reserve_tier_changed`
+/// and whose details name `reserve = HostJournalShare`; every other frame (an opaque or undecodable `0x0100` included)
+/// is ignored, which errs towards "pending again" (one extra event), never a lost one. It is a fold, so running it over
+/// a commit's frames from the previous value gives what running it over every committed frame gives: the live value
+/// equals the value after a restart. Called at open (from `Normal`) and after every commit.
+fn announced_after(frames: &[Frame], node: &[u8; 16], start: ReserveTier) -> ReserveTier {
+    frames
+        .iter()
+        .filter(|f| f.record_type == AUDIT_RECORD)
+        .fold(start, |at, f| {
+            let Ok(ev) = decode(&f.payload) else {
+                return at;
+            };
+            let Some(stream) = ev.event().stream.as_ref() else {
+                return at;
+            };
+            let this_node = stream
+                .scope
+                .as_ref()
+                .is_some_and(|s| s.kind == ScopeKind::Node as i32 && s.node_id == node);
+            match tier_change(&ev) {
+                Some(t)
+                    if stream.stream_kind == StreamKind::J1 as i32
+                        && this_node
+                        && t.reserve == AuditReserve::HostJournalShare as i32 =>
+                {
+                    match ReserveTier::try_from(t.to_tier) {
+                        Ok(ReserveTier::Unspecified) | Err(_) => at,
+                        Ok(to) => to,
+                    }
+                }
+                _ => at,
+            }
+        })
+}
+
+/// The SEAM-18 §3.9 tier name, for log context.
+fn tier_name(t: ReserveTier) -> &'static str {
+    match t {
+        ReserveTier::Unspecified => "unspecified",
+        ReserveTier::Normal => "normal",
+        ReserveTier::Warn => "warn",
+        ReserveTier::MutationFloor => "mutation-floor",
+        ReserveTier::RecoveryFloor => "recovery-floor",
+    }
+}
+
+/// Whether a reserve tier leaves the reserve above its own `mutation-floor` (MED-4, Q-C1).
+fn above_mutation_floor(t: ReserveTier) -> bool {
+    matches!(t, ReserveTier::Normal | ReserveTier::Warn)
 }
 
 fn sync_dir(dir: &Path) -> io::Result<()> {
@@ -312,6 +444,10 @@ thread_local! {
     /// each test on its own thread, so another test's retries never count here. The regression test reads it to show
     /// the race it guards against really happened in its own run.
     pub(crate) static SETTLE_RETRIES: std::cell::Cell<u64> = const { std::cell::Cell::new(0) };
+    /// Test harness only: the pending-crossing warns a store emitted on this thread (one per new pending pair).
+    pub(crate) static PENDING_WARNS: std::cell::Cell<u64> = const { std::cell::Cell::new(0) };
+    /// Test harness only: the Q9 status warns a store emitted on this thread, (entries, exits).
+    pub(crate) static STATUS_WARNS: std::cell::Cell<(u64, u64)> = const { std::cell::Cell::new((0, 0)) };
 }
 
 impl Store {
@@ -377,6 +513,13 @@ impl Store {
         node_id: [u8; 16],
         budgets: Budgets,
     ) -> Result<Store, PersistError> {
+        let mut store = Self::open_scan(dir, node_id, budgets)?;
+        store.observe();
+        Ok(store)
+    }
+
+    /// The lock, the recovery scan and the recounts of [`Store::open_with_budgets`].
+    fn open_scan(dir: &Path, node_id: [u8; 16], budgets: Budgets) -> Result<Store, PersistError> {
         fs::create_dir_all(dir).map_err(PersistError::Io)?;
         let lock = OpenOptions::new()
             .create(true)
@@ -401,6 +544,9 @@ impl Store {
             audit_used: 0,
             budgets,
             syncs: 0,
+            announced: ReserveTier::Normal,
+            warned_pending: None,
+            full_no_exporter: false,
         };
         let mut names: Vec<(u64, String)> = Vec::new();
         for e in fs::read_dir(dir).map_err(PersistError::Io)? {
@@ -437,6 +583,9 @@ impl Store {
         let mut lens: Vec<u64> = bytes.iter().map(|b| len_u64(b.len())).collect();
         // SEAM-19 INV-DEP-09: the shares are recounted from the disk, so a reopen never forgets a full audit share
         store.audit_used = audit_bytes(&store.frames);
+        // SEAM-18 INV-TEL-02: the announced tier is re-derived from the recovered frames, never persisted (nv-stx T2),
+        // so a crossing that was refused or never announced before a restart is pending again
+        store.announced = announced_after(&store.frames, &store.node_id, ReserveTier::Normal);
         store.journal_used = lens
             .iter()
             .fold(0u64, |a, b| a.saturating_add(*b))
@@ -541,6 +690,7 @@ impl Store {
         &mut self,
         records: &[(u16, u16, Vec<u8>)],
     ) -> Result<u64, PersistError> {
+        // S4c-2d owes: an Ordinary batch's 0x0100 gets append_audit_event's J1 and Node(self) checks (Q12, Q16)
         self.append::<Mutation>(records)
     }
 
@@ -562,6 +712,13 @@ impl Store {
     /// event, not scoped to `Node(<this store's node_id>)`, or the store has no node yet); the tier (`AuditReserveFull`
     /// at `recovery-floor` only); then the bytes (the audit share only, never the reserve: `AuditReserveFull`; the
     /// roll's header in the journal share: `Budget`).
+    ///
+    /// The tier-change door (SEAM-19 0.42): a `tel.audit.reserve_tier_changed` event is admitted, as
+    /// [`BatchClass::TierChange`], only while a crossing is pending ([`Store::pending_crossing`]), its details'
+    /// `from_tier`/`to_tier` equal the pending pair and its `reserve` is `HostJournalShare`; otherwise it is `Invalid`
+    /// with nothing written, nothing pending included (Q-C4 (a)). It passes every tier and may use the reserve under
+    /// the MED-4 cap (`AuditReserveFull` when it does not fit, the crossing still pending). Its commit re-derives the
+    /// announced tier, which clears the crossing.
     pub(crate) fn append_audit_event(
         &mut self,
         ev: &DecodedAuditEvent,
@@ -590,17 +747,35 @@ impl Store {
         if NodeId::from_bytes(self.node_id).is_err() || !this_node {
             return Err(PersistError::Invalid);
         }
+        // SEAM-18 INV-TEL-02: the tier-change door (SEAM-19 0.42; nv-stx ruling (b), T1, Q-C4 (a)). The class is the
+        // store's, chosen from the decoded event; the event is the D4 writer's, and the store mints nothing
+        let class = if ev.event().kind_code == TEL_AUDIT_RESERVE_TIER_CHANGED {
+            // LOW-T3C-1 as ruled: a details decode failure (defence: the codec already refuses it), no crossing
+            // pending, other tiers than the pending pair, or another reserve never claims the crossing
+            let Some(t) = tier_change(ev) else {
+                return Err(PersistError::Invalid);
+            };
+            let Some((from, to)) = self.pending_crossing() else {
+                return Err(PersistError::Invalid);
+            };
+            if t.from_tier != from as i32
+                || t.to_tier != to as i32
+                || t.reserve != AuditReserve::HostJournalShare as i32
+            {
+                return Err(PersistError::Invalid);
+            }
+            BatchClass::TierChange
+        } else {
+            BatchClass::AuditOnly
+        };
         let version = u16::try_from(SCHEMA_VERSION).map_err(|_| PersistError::Invalid)?;
         // SEAM-19 INV-DEP-09: the exact SEAM-18 bytes as one frame in `log-` (SEAM-19 0.41 interim, t3c closes), never
         // a re-encoding of `ev.event()` (§3.20 0x0100 row)
-        self.append_class(
-            BatchClass::AuditOnly,
-            &[(AUDIT_RECORD, version, ev.bytes().to_vec())],
-        )
+        self.append_class(class, &[(AUDIT_RECORD, version, ev.bytes().to_vec())])
     }
 
     /// The one append path: `class` comes from an [`Operation`] type or from [`Store::append_audit_event`], never
-    /// from a caller.
+    /// from a caller. After the commit the announced tier is re-derived over the committed frames.
     fn append_class(
         &mut self,
         class: BatchClass,
@@ -615,6 +790,23 @@ impl Store {
             || records
                 .iter()
                 .any(|(t, _, p)| *t == JOURNAL_HEADER || p.len() > MAX_PAYLOAD)
+        {
+            return Err(PersistError::Invalid);
+        }
+        // SEAM-18 INV-TEL-02: a tier-changed event enters the journal only through the door (nv-stx Q-C4 (a), SEAM-19
+        // 0.42): in any other batch a `0x0100` that decodes as that kind is refused before any write, so no frame the
+        // door never judged can move the announced tier at the next open. Opaque `0x0100` bytes pass as before
+        if class != BatchClass::TierChange
+            && records.iter().any(|(t, _, p)| {
+                *t == AUDIT_RECORD
+                    && decode(p)
+                        .is_ok_and(|ev| ev.event().kind_code == TEL_AUDIT_RESERVE_TIER_CHANGED)
+            })
+        {
+            return Err(PersistError::Invalid);
+        }
+        // the door's batch is exactly its one event (defence: `append_audit_event` builds it)
+        if class == BatchClass::TierChange && !matches!(records, [(t, _, _)] if *t == AUDIT_RECORD)
         {
             return Err(PersistError::Invalid);
         }
@@ -636,7 +828,8 @@ impl Store {
                 ReserveTier::MutationFloor | ReserveTier::RecoveryFloor
             ),
             BatchClass::AuditOnly => self.audit_tier() == ReserveTier::RecoveryFloor,
-            BatchClass::Recovery => false,
+            // the tier-change event is "written from the recovery floor" (SEAM-18 §3.9; SEAM-19 0.42): every tier
+            BatchClass::Recovery | BatchClass::TierChange => false,
         };
         if refused {
             return Err(PersistError::AuditReserveFull);
@@ -714,7 +907,11 @@ impl Store {
         self.audit_used = self.audit_used.saturating_add(audit);
         let last = frames.last().map_or(first, |f| f.seq);
         self.next_seq = last.saturating_add(1);
+        // SEAM-18 INV-TEL-02: the same derivation as at open, continued over this commit's frames (nv-stx T2, H1), so
+        // the live announced tier always equals the one a restart derives; the door's commit clears its crossing
+        self.announced = announced_after(&frames, &self.node_id, self.announced);
         self.frames.extend(frames);
+        self.observe();
         Ok(last)
     }
 
@@ -728,14 +925,19 @@ impl Store {
         has_audit: bool,
     ) -> Result<(), PersistError> {
         let b = self.budgets;
+        // the door's refusals are all `AuditReserveFull`: its one record is audit (SEAM-19 0.42)
         let refuse = |audit_over: bool| {
-            if audit_over {
+            if audit_over || class == BatchClass::TierChange {
                 PersistError::AuditReserveFull
             } else {
                 PersistError::Budget
             }
         };
         let audit_over = has_audit && audit > b.audit;
+        // what the reserve holds after the batch
+        let spill = journal
+            .saturating_sub(b.journal)
+            .saturating_add(audit.saturating_sub(b.audit));
         match class {
             // an audit-only event never spills into the reserve (nv-stx ruling Q10 (a)): the shares only, like a mutation
             BatchClass::Ordinary | BatchClass::AuditOnly => {
@@ -743,10 +945,16 @@ impl Store {
                     return Err(refuse(audit_over));
                 }
             }
-            BatchClass::LocalOnly | BatchClass::Recovery => {
-                let spill = journal
-                    .saturating_sub(b.journal)
-                    .saturating_add(audit.saturating_sub(b.audit));
+            // SEAM-19 INV-DEP-09: MED-4 (nv-stx ruling on #680) and Q-C1 (SEAM-19 0.42): a LocalOnly batch and the
+            // tier-change event may use the reserve only while its own SEAM-18 §3.9 tier after the batch stays above
+            // its mutation-floor, so at least 10 % of the reserve is always left for recovery batches
+            BatchClass::LocalOnly | BatchClass::TierChange => {
+                if spill > b.reserve || !above_mutation_floor(tier_of(spill, b.reserve)) {
+                    return Err(refuse(audit_over));
+                }
+            }
+            // recovery keeps the whole reserve
+            BatchClass::Recovery => {
                 if spill > b.reserve {
                     return Err(refuse(audit_over));
                 }
@@ -762,6 +970,77 @@ impl Store {
     /// The SEAM-18 §3.9 tier of the audit share.
     pub(crate) fn audit_tier(&self) -> ReserveTier {
         tier_of(self.audit_used, self.budgets.audit)
+    }
+
+    /// The crossing of the audit share's tier that the journal has not announced yet, as `(from, to)`: the tier last
+    /// announced and the current one, when they differ (nv-stx ruling (b), T2). Several crossings collapse into one
+    /// pair (Q-C2), and a crossing back to the announced tier leaves nothing pending.
+    pub(crate) fn pending_crossing(&self) -> Option<(ReserveTier, ReserveTier)> {
+        let now = self.audit_tier();
+        (self.announced != now).then_some((self.announced, now))
+    }
+
+    /// The Q9 status of the audit share (XO ruling Q9 (a)): `FullNoExporter` at `mutation-floor` or worse while no
+    /// exporter exists (always, until CP-006). Queryable here; its readiness surface is owed (SEAM-19 with SEAM-11,
+    /// OD-TOP-25).
+    pub(crate) fn audit_status(&self) -> AuditShareStatus {
+        let floor = matches!(
+            self.audit_tier(),
+            ReserveTier::MutationFloor | ReserveTier::RecoveryFloor
+        );
+        if floor && !EXPORTER {
+            AuditShareStatus::FullNoExporter
+        } else {
+            AuditShareStatus::Ok
+        }
+    }
+
+    /// Logs what changed since the last open or commit: a newly pending crossing (once per pending pair) and the Q9
+    /// status's entry and exit (once each), never once per batch. The fields are free-form log context (SEAM-18 §3.4
+    /// `f`, no registered field).
+    fn observe(&mut self) {
+        let pending = self.pending_crossing();
+        if pending != self.warned_pending {
+            if let Some((from, to)) = pending {
+                tracing::warn!(
+                    f.from = tier_name(from),
+                    f.to = tier_name(to),
+                    f.audit_used = self.audit_used,
+                    f.audit_budget = self.budgets.audit,
+                    "host journal audit share crossed a tier; tel.audit.reserve_tier_changed is pending"
+                );
+                #[cfg(test)]
+                PENDING_WARNS.with(|n| n.set(n.get().saturating_add(1)));
+            }
+            self.warned_pending = pending;
+        }
+        let full = self.audit_status() == AuditShareStatus::FullNoExporter;
+        if full != self.full_no_exporter {
+            if full {
+                tracing::warn!(
+                    f.reason = AUDIT_FULL_NO_EXPORTER_REASON,
+                    f.audit_used = self.audit_used,
+                    f.audit_budget = self.budgets.audit,
+                    "host journal audit status entered FullNoExporter"
+                );
+            } else {
+                tracing::warn!(
+                    f.audit_used = self.audit_used,
+                    f.audit_budget = self.budgets.audit,
+                    "host journal audit status left FullNoExporter"
+                );
+            }
+            #[cfg(test)]
+            STATUS_WARNS.with(|n| {
+                let (entries, exits) = n.get();
+                n.set(if full {
+                    (entries.saturating_add(1), exits)
+                } else {
+                    (entries, exits.saturating_add(1))
+                });
+            });
+            self.full_no_exporter = full;
+        }
     }
 
     /// What the store holds against its shares.
@@ -2170,5 +2449,780 @@ mod tests {
             assert_eq!(s.read_only(), None, "{what}: the twin is writable");
             assert_eq!(s.frames(), frames.as_slice());
         }
+    }
+
+    // ---- t3c-0: the tier-change door (SEAM-19 0.42; nv-stx ruling (b), T1, T2, Q-C1, Q-C2, Q-C4 (a); CT-DEP-85, unit),
+    // the MED-4 reserve cap, and the Q9 status and measurement. The door events are SEAM-18's golden vector
+    // `kind-reserve-tier-changed` (J1, `Node(VNODE)`, from 2 to 3, reserve 2), restreamed to this node by `restream` and
+    // with its details byte-patched by `tier_event`; each is decoded by the codec and none is built with the encoder.
+
+    use nv_stx_telemetry::audit::proto::ReserveTier::{
+        MutationFloor as MF, Normal, RecoveryFloor as RF, Warn,
+    };
+    use std::cell::Cell;
+
+    const HJ: AuditReserve = AuditReserve::HostJournalShare;
+
+    /// The `kind-reserve-tier-changed` golden vector restreamed to J1 `Node(node)`, with its details' tail
+    /// `06 08 02 10 03 18 02` (length 6; from_tier 2, to_tier 3, reserve 2) patched to `from`, `to` and `reserve` (one
+    /// occurrence asserted). The codec decodes the result, and the harness checks that it reads back the patched values.
+    fn tier_event(
+        node: [u8; 16],
+        from: ReserveTier,
+        to: ReserveTier,
+        reserve: AuditReserve,
+    ) -> DecodedAuditEvent {
+        let mut b = restream("kind-reserve-tier-changed", node, StreamKind::J1)
+            .bytes()
+            .to_vec();
+        let pat = [0x06, 0x08, 0x02, 0x10, 0x03, 0x18, 0x02];
+        let at: Vec<usize> = b
+            .windows(pat.len())
+            .enumerate()
+            .filter(|(_, w)| *w == pat.as_slice())
+            .map(|(i, _)| i)
+            .collect();
+        assert_eq!(at.len(), 1, "harness: one details tail in the vector");
+        b[at[0] + 2] = u8::try_from(from as i32).unwrap();
+        b[at[0] + 4] = u8::try_from(to as i32).unwrap();
+        b[at[0] + 6] = u8::try_from(reserve as i32).unwrap();
+        let ev = decode(&b).unwrap_or_else(|e| panic!("harness: patched tier event: {e}"));
+        assert_eq!(
+            ev.event().kind_code,
+            TEL_AUDIT_RESERVE_TIER_CHANGED,
+            "harness: kind"
+        );
+        let Some(Details::TelAuditReserveTierChanged(t)) =
+            ev.event().details.as_ref().and_then(|d| d.details.as_ref())
+        else {
+            panic!("harness: no tier-changed details");
+        };
+        assert_eq!(
+            (t.from_tier, t.to_tier, t.reserve),
+            (from as i32, to as i32, reserve as i32),
+            "harness: decode reports the patched values"
+        );
+        ev
+    }
+
+    /// Live == restart (check-your-plan H1): drops `s`, reopens the journal with `budgets`, and asserts that the
+    /// announced tier, the pending crossing, the usage and the frames equal their values before the drop.
+    fn reopen_same(s: Store, d: &Path, node: [u8; 16], budgets: Budgets) -> Store {
+        let (announced, pending, usage, frames) = (
+            s.announced,
+            s.pending_crossing(),
+            s.usage(),
+            s.frames().to_vec(),
+        );
+        drop(s);
+        let s = Store::open_settled_with(d, node, budgets).unwrap();
+        assert_eq!(s.read_only(), None);
+        assert_eq!(
+            s.announced, announced,
+            "the live announced tier equals the re-derived one"
+        );
+        assert_eq!(s.pending_crossing(), pending, "live == restart: pending");
+        assert_eq!(s.usage(), usage);
+        assert_eq!(s.frames(), frames.as_slice());
+        s
+    }
+
+    /// A fresh store of [`NODE`] with [`SMALL`] whose audit share is full (`recovery-floor`, 1,000 of 1,000 bytes) and
+    /// that has announced nothing: the crossing `normal -> recovery-floor` is pending and the reserve is untouched.
+    fn at_floor_pending(d: &Path) -> Store {
+        let s = at_audit(d, SMALL, 1000);
+        assert_eq!(s.audit_tier(), RF, "harness: fixture tier");
+        assert_eq!(
+            s.pending_crossing(),
+            Some((Normal, RF)),
+            "harness: fixture pending"
+        );
+        assert_eq!(
+            s.usage().reserve_used,
+            0,
+            "harness: the reserve is untouched"
+        );
+        s
+    }
+
+    /// Whether any committed frame decodes as a tier-changed event.
+    fn holds_tier_event(s: &Store) -> bool {
+        s.frames().iter().any(|f| {
+            f.record_type == AUDIT_RECORD
+                && decode(&f.payload)
+                    .is_ok_and(|e| e.event().kind_code == TEL_AUDIT_RESERVE_TIER_CHANGED)
+        })
+    }
+
+    /// The door (ruling (b), T1). DENY on the fixture (`recovery-floor`, `normal -> recovery-floor` pending): another J1
+    /// kind of this node (the `kind-local-only-refused` refusal record) is `AuditReserveFull`, nothing written.
+    /// PRESERVE: the matching tier-changed event commits as one frame with both batch flags and bit1 and its exact bytes,
+    /// takes its 187 bytes from the reserve (the audit share is full), and clears the crossing; a reopen derives the same.
+    #[test]
+    fn ct_dep_85_the_tier_change_event_commits_at_recovery_floor() {
+        let d = tmp("door");
+        let mut s = at_floor_pending(&d.0);
+        let other = restream("kind-local-only-refused", NODE, StreamKind::J1);
+        assert_refused(&mut s, &d.0, reserve_full, |s| s.append_audit_event(&other));
+        let ev = tier_event(NODE, Normal, RF, HJ);
+        assert_eq!(ev.bytes().len(), 155, "harness: the vector");
+        let last = s.frames().last().unwrap().seq;
+        let seq = s.append_audit_event(&ev).unwrap();
+        assert_eq!(seq, last + 1);
+        let f = s.frames().last().unwrap();
+        assert_eq!(
+            (f.record_type, f.flags),
+            (AUDIT_RECORD, FLAG_BATCH_START | FLAG_BATCH_END | FLAG_AUDIT)
+        );
+        assert_eq!(f.payload, ev.bytes(), "the exact bytes");
+        assert_eq!(s.usage().reserve_used, 187, "the event used the reserve");
+        assert_eq!(s.audit_tier(), RF);
+        assert_eq!(
+            s.pending_crossing(),
+            None,
+            "the commit cleared the crossing"
+        );
+        assert_eq!(s.announced, RF);
+        reopen_same(s, &d.0, NODE, SMALL);
+    }
+
+    /// At most one event per crossing (ruling (b), Q-C4 (a)). DENY: once the crossing's event committed, the same event
+    /// again, and an event for the reverse pair, are `Invalid` with nothing written (nothing is pending, and a
+    /// tier-changed event with nothing pending is never an ordinary audit-only event), also after a restart. PRESERVE:
+    /// the first event commits.
+    #[test]
+    fn ct_dep_85_a_second_event_for_the_same_crossing_is_refused() {
+        let d = tmp("door-second");
+        let mut s = at_floor_pending(&d.0);
+        let ev = tier_event(NODE, Normal, RF, HJ);
+        s.append_audit_event(&ev).unwrap();
+        assert_eq!(s.pending_crossing(), None, "harness: nothing pending");
+        let back = tier_event(NODE, RF, Normal, HJ);
+        assert_refused(&mut s, &d.0, invalid, |s| s.append_audit_event(&ev));
+        assert_refused(&mut s, &d.0, invalid, |s| s.append_audit_event(&back));
+        let mut s = reopen_same(s, &d.0, NODE, SMALL);
+        assert_refused(&mut s, &d.0, invalid, |s| s.append_audit_event(&ev));
+    }
+
+    /// T1 and nv-stx's `reserve == 2` ruling. DENY on the fixture: from/to swapped, a stale `to`, a wrong `from`, the
+    /// node spool's reserve, and another node's event are each `Invalid` with nothing written, and the crossing is still
+    /// pending after each. PRESERVE: then the matching event commits.
+    #[test]
+    fn ct_dep_85_wrong_tiers_or_reserve_never_claim_the_crossing() {
+        let d = tmp("door-wrong");
+        let mut s = at_floor_pending(&d.0);
+        for (what, ev) in [
+            ("swapped", tier_event(NODE, RF, Normal, HJ)),
+            ("stale to", tier_event(NODE, Normal, MF, HJ)),
+            ("wrong from", tier_event(NODE, Warn, RF, HJ)),
+            (
+                "node spool",
+                tier_event(NODE, Normal, RF, AuditReserve::NodeSpool),
+            ),
+            ("another node", tier_event([9; 16], Normal, RF, HJ)),
+        ] {
+            assert_refused(&mut s, &d.0, invalid, |s| s.append_audit_event(&ev));
+            assert_eq!(
+                s.pending_crossing(),
+                Some((Normal, RF)),
+                "{what}: still pending"
+            );
+        }
+        s.append_audit_event(&tier_event(NODE, Normal, RF, HJ))
+            .unwrap();
+        assert_eq!(s.pending_crossing(), None);
+        reopen_same(s, &d.0, NODE, SMALL);
+    }
+
+    /// Q-C4 (a). DENY: at `normal` with nothing pending, tier-changed events (normal -> warn, warn -> normal,
+    /// normal -> recovery-floor) are `Invalid` with nothing written, not ordinary audit-only events. PRESERVE: the
+    /// refusal-record vector of this node still commits as an audit-only event (the audit share only).
+    #[test]
+    fn ct_dep_85_no_crossing_pending_is_invalid() {
+        let d = tmp("door-nothing");
+        let mut s = Store::open_with_budgets(&d.0, NODE, SMALL).unwrap(); // a fresh directory: never contended
+        assert_eq!(
+            (s.audit_tier(), s.pending_crossing()),
+            (Normal, None),
+            "harness: fixture"
+        );
+        for ev in [
+            tier_event(NODE, Normal, Warn, HJ),
+            tier_event(NODE, Warn, Normal, HJ),
+            tier_event(NODE, Normal, RF, HJ),
+        ] {
+            assert_refused(&mut s, &d.0, invalid, |s| s.append_audit_event(&ev));
+        }
+        let other = restream("kind-local-only-refused", NODE, StreamKind::J1);
+        s.append_audit_event(&other).unwrap();
+        assert_eq!(
+            s.usage().audit_used,
+            283,
+            "the 251-byte event, the audit share"
+        );
+        assert_eq!(s.usage().reserve_used, 0);
+        assert_eq!(s.pending_crossing(), None);
+        reopen_same(s, &d.0, NODE, SMALL);
+    }
+
+    /// Refused, never lost (ruling (b), T2, Q-C1). DENY: with the reserve at 300 of 500 bytes the event's 187 bytes would
+    /// take the reserve to its own `mutation-floor`, so it is `AuditReserveFull` with nothing written, the crossing still
+    /// pending; after a reopen it is pending again and still refused. PRESERVE: reopened with a larger reserve and the
+    /// same audit share (MED-T3C-2, so the tier and the pending pair are unchanged) the same event commits.
+    #[test]
+    fn ct_dep_85_refused_not_lost_and_re_derived_after_restart() {
+        let d = tmp("door-refused");
+        let mut s = at_floor_pending(&d.0);
+        s.append::<Teardown>(&[state(0), aud(300 - HEADER_LEN)])
+            .unwrap();
+        assert_eq!(s.usage().reserve_used, 300, "harness: fixture reserve");
+        assert_eq!(
+            tier_of(300 + 187, SMALL.reserve),
+            MF,
+            "harness: the event would take the reserve to its floor"
+        );
+        let ev = tier_event(NODE, Normal, RF, HJ);
+        assert_refused(&mut s, &d.0, reserve_full, |s| s.append_audit_event(&ev));
+        assert_eq!(
+            s.pending_crossing(),
+            Some((Normal, RF)),
+            "refused, never dropped"
+        );
+        let mut s = reopen_same(s, &d.0, NODE, SMALL);
+        assert_refused(&mut s, &d.0, reserve_full, |s| s.append_audit_event(&ev));
+        drop(s);
+        let relief = Budgets {
+            reserve: 5000,
+            ..SMALL
+        };
+        let mut s = Store::open_settled_with(&d.0, NODE, relief).unwrap();
+        assert_eq!(s.audit_tier(), RF, "harness: the same tier");
+        assert_eq!(
+            s.pending_crossing(),
+            Some((Normal, RF)),
+            "T2: pending again after the restart"
+        );
+        s.append_audit_event(&ev).unwrap();
+        assert_eq!(s.usage().reserve_used, 487);
+        assert_eq!(s.pending_crossing(), None);
+        reopen_same(s, &d.0, NODE, relief);
+    }
+
+    /// Q-C2 and the open rule. PRESERVE: normal -> warn -> mutation-floor -> recovery-floor with nothing announced is one
+    /// pending pair from `normal` at each step, logged once per new pair and never per batch; after a restart (no
+    /// tier-changed event, tier not `normal`) it is pending again. DENY: the intermediate pairs never claim it.
+    /// PRESERVE: the collapsed pair's event commits.
+    #[test]
+    fn ct_dep_85_crossings_collapse_to_one_pending_pair() {
+        let warns = || PENDING_WARNS.with(Cell::get);
+        let d = tmp("door-collapse");
+        let w0 = warns();
+        let mut s = Store::open_with_budgets(&d.0, NODE, B100K).unwrap(); // a fresh directory: never contended
+        assert_eq!(s.pending_crossing(), None, "harness: fixture");
+        charge_audit(&mut s, 75_000);
+        assert_eq!(s.audit_tier(), Warn, "harness: fixture tier");
+        assert_eq!(s.pending_crossing(), Some((Normal, Warn)));
+        charge_audit(&mut s, 15_000);
+        assert_eq!(s.audit_tier(), MF, "harness: fixture tier");
+        assert_eq!(s.pending_crossing(), Some((Normal, MF)), "one pair");
+        s.append::<Teardown>(&[state(10), aud(8_000 - HEADER_LEN)])
+            .unwrap();
+        assert_eq!(s.audit_tier(), RF, "harness: fixture tier");
+        assert_eq!(s.pending_crossing(), Some((Normal, RF)), "one pair");
+        assert_eq!(warns() - w0, 3, "one warn per new pending pair");
+        let w1 = warns();
+        let mut s = reopen_same(s, &d.0, NODE, B100K);
+        assert_eq!(warns() - w1, 1, "a reopen logs its pending crossing once");
+        for ev in [
+            tier_event(NODE, Normal, Warn, HJ),
+            tier_event(NODE, Normal, MF, HJ),
+            tier_event(NODE, Warn, MF, HJ),
+        ] {
+            assert_refused(&mut s, &d.0, invalid, |s| s.append_audit_event(&ev));
+        }
+        s.append_audit_event(&tier_event(NODE, Normal, RF, HJ))
+            .unwrap();
+        assert_eq!(s.pending_crossing(), None);
+        reopen_same(s, &d.0, NODE, B100K);
+    }
+
+    /// Q-C2's condition (nv-stx). PRESERVE: a store at `mutation-floor` that never wrote its event, reopened with a
+    /// larger audit share (relief), is back at `normal`: from == to, so nothing is pending and no event is owed. DENY:
+    /// both directions' events are `Invalid`, and the journal holds no tier-changed event.
+    #[test]
+    fn ct_dep_85_a_crossing_back_down_collapses_to_nothing() {
+        let d = tmp("door-back");
+        let s = at_audit(&d.0, SMALL, 900);
+        assert_eq!(
+            s.pending_crossing(),
+            Some((Normal, MF)),
+            "harness: fixture pending"
+        );
+        drop(s);
+        let relief = Budgets {
+            audit: 10_000,
+            ..SMALL
+        };
+        let mut s = Store::open_settled_with(&d.0, NODE, relief).unwrap();
+        assert_eq!(s.audit_tier(), Normal, "harness: relief");
+        assert_eq!(s.pending_crossing(), None, "from == to: nothing pending");
+        for ev in [
+            tier_event(NODE, Normal, MF, HJ),
+            tier_event(NODE, MF, Normal, HJ),
+        ] {
+            assert_refused(&mut s, &d.0, invalid, |s| s.append_audit_event(&ev));
+        }
+        assert!(!holds_tier_event(&s), "no event was written");
+        reopen_same(s, &d.0, NODE, relief);
+    }
+
+    /// Q-C4 (a): a tier-changed event enters the journal only through the door. DENY: at `normal` with nothing pending,
+    /// the tier-changed vector through `append_audit_event`, alone or beside state in an ordinary batch, in a `LocalOnly`
+    /// batch, a teardown and a recovery action is `Invalid` with the whole directory unchanged; at a real pending
+    /// crossing (`recovery-floor`) a teardown or recovery action carrying the matching event is still `Invalid`.
+    /// PRESERVE: the refusal-record vector of this node commits through both paths, an opaque `aud` in a mutation batch
+    /// still commits (the t3a/t3b shape), the announced tier never moves, and at the floor the door's own event and a
+    /// teardown with the refusal record commit.
+    #[test]
+    fn ct_dep_85_a_tier_changed_event_outside_the_door_never_moves_announced() {
+        let refusal = restream("kind-local-only-refused", NODE, StreamKind::J1);
+        let refusal_rec: Rec = (AUDIT_RECORD, 1, refusal.bytes().to_vec());
+        let d = tmp("door-outside-normal");
+        let mut s = Store::open_with_budgets(&d.0, NODE, SMALL).unwrap(); // a fresh directory: never contended
+        let ev = tier_event(NODE, Normal, Warn, HJ);
+        let rec: Rec = (AUDIT_RECORD, 1, ev.bytes().to_vec());
+        assert_eq!(s.pending_crossing(), None, "harness: nothing pending");
+        assert_refused(&mut s, &d.0, invalid, |s| s.append_audit_event(&ev));
+        assert_refused(&mut s, &d.0, invalid, |s| {
+            s.append_batch(std::slice::from_ref(&rec))
+        });
+        assert_refused(&mut s, &d.0, invalid, |s| {
+            s.append_batch(&[state(10), rec.clone()])
+        });
+        assert_refused(&mut s, &d.0, invalid, |s| {
+            s.append::<LocalOnlyMutation>(&[state(10), rec.clone()])
+        });
+        assert_refused(&mut s, &d.0, invalid, |s| {
+            s.append::<Teardown>(&[state(10), rec.clone()])
+        });
+        assert_refused(&mut s, &d.0, invalid, |s| {
+            s.append::<RecoveryAction>(&[state(10), refusal_rec.clone(), rec.clone()])
+        });
+        s.append_audit_event(&refusal).unwrap();
+        s.append_batch(&[state(10), refusal_rec.clone()]).unwrap();
+        s.append_batch(&[state(10), aud(10)]).unwrap();
+        assert_eq!(s.announced, Normal);
+        assert!(!holds_tier_event(&s));
+        drop(reopen_same(s, &d.0, NODE, SMALL));
+        let d = tmp("door-outside-floor");
+        let mut s = at_floor_pending(&d.0);
+        let ev = tier_event(NODE, Normal, RF, HJ);
+        let rec: Rec = (AUDIT_RECORD, 1, ev.bytes().to_vec());
+        assert_refused(&mut s, &d.0, invalid, |s| {
+            s.append::<Teardown>(&[state(10), rec.clone()])
+        });
+        assert_refused(&mut s, &d.0, invalid, |s| {
+            s.append::<RecoveryAction>(&[state(10), rec.clone()])
+        });
+        assert_eq!(s.pending_crossing(), Some((Normal, RF)));
+        s.append_audit_event(&ev).unwrap();
+        s.append::<Teardown>(&[state(10), refusal_rec]).unwrap();
+        assert_eq!(s.pending_crossing(), None);
+        reopen_same(s, &d.0, NODE, SMALL);
+    }
+
+    /// Q-C4 (a) regression (check-your-plan H1's example). DENY: at `warn` (normal -> warn pending) a stale
+    /// `warn -> recovery-floor` event is `Invalid` through the door and through an ordinary batch, and a reopen still
+    /// announces `normal`. PRESERVE: when the tier really reaches `recovery-floor`, `normal -> recovery-floor` is pending
+    /// and its event is written.
+    #[test]
+    fn ct_dep_85_a_stale_event_never_hides_a_real_crossing() {
+        let d = tmp("door-stale");
+        let mut s = Store::open_with_budgets(&d.0, NODE, B100K).unwrap(); // a fresh directory: never contended
+        charge_audit(&mut s, 75_000);
+        assert_eq!(
+            s.pending_crossing(),
+            Some((Normal, Warn)),
+            "harness: fixture pending"
+        );
+        let stale = tier_event(NODE, Warn, RF, HJ);
+        assert_refused(&mut s, &d.0, invalid, |s| s.append_audit_event(&stale));
+        assert_refused(&mut s, &d.0, invalid, |s| {
+            s.append_batch(&[(AUDIT_RECORD, 1, stale.bytes().to_vec())])
+        });
+        let mut s = reopen_same(s, &d.0, NODE, B100K);
+        assert_eq!(s.announced, Normal, "the stale event never moved it");
+        charge_audit(&mut s, 15_000);
+        s.append::<Teardown>(&[state(10), aud(8_000 - HEADER_LEN)])
+            .unwrap();
+        assert_eq!(s.pending_crossing(), Some((Normal, RF)));
+        s.append_audit_event(&tier_event(NODE, Normal, RF, HJ))
+            .unwrap();
+        assert_eq!(s.pending_crossing(), None);
+        reopen_same(s, &d.0, NODE, B100K);
+    }
+
+    /// MED-4 (nv-stx ruling on #680; SEAM-19 0.42), judged after the batch. Journal share full, reserve 1,000 bytes,
+    /// whose own `mutation-floor` starts at 900 bytes used. DENY: a `LocalOnly` batch whose 900-byte frame would take
+    /// the reserve to its floor is `Budget` with nothing written, and so is the smallest one once the reserve holds 899
+    /// bytes. PRESERVE: the 899-byte batch commits (the reserve at `warn`), and a teardown at the same reserve level
+    /// commits past the cap (recovery keeps the whole reserve).
+    #[test]
+    fn ct_dep_85_local_only_leaves_the_reserve_above_its_floor() {
+        let d = tmp("med4");
+        let budgets = Budgets {
+            journal: 400,
+            audit: 10_000,
+            reserve: 1000,
+        };
+        let mut s = Store::open_with_budgets(&d.0, NODE, budgets).unwrap(); // a fresh directory: never contended
+        fill_journal(&mut s);
+        assert_eq!(s.usage().reserve_used, 0, "harness: fixture reserve");
+        assert_eq!(tier_of(900, 1000), MF, "harness: 900 bytes is the floor");
+        assert_eq!(tier_of(899, 1000), Warn, "harness: 899 bytes is not");
+        assert_refused(&mut s, &d.0, budget, |s| {
+            s.append::<LocalOnlyMutation>(&[state(900 - HEADER_LEN)])
+        });
+        s.append::<LocalOnlyMutation>(&[state(899 - HEADER_LEN)])
+            .unwrap();
+        assert_eq!(s.usage().reserve_used, 899);
+        assert_refused(&mut s, &d.0, budget, |s| {
+            s.append::<LocalOnlyMutation>(&[state(0)])
+        });
+        s.append::<Teardown>(&[state(0), aud(0)]).unwrap();
+        assert_eq!(s.usage().reserve_used, 931, "past the LocalOnly cap");
+        reopen_same(s, &d.0, NODE, budgets);
+    }
+
+    /// Q9 (XO ruling (a); nv-stx Q-C3). PRESERVE: `Ok` with no reason at `normal` and at `warn`. DENY: at
+    /// `mutation-floor` and at `recovery-floor` the status is `FullNoExporter` with the exact reason text, and an audited
+    /// mutation is indeed refused. The entry is logged once per store, never per batch.
+    #[test]
+    fn ct_dep_85_audit_status_is_full_no_exporter_at_mutation_floor() {
+        let warns = || STATUS_WARNS.with(Cell::get);
+        let d = tmp("q9-normal");
+        let s = Store::open_with_budgets(&d.0, NODE, SMALL).unwrap(); // a fresh directory: never contended
+        assert_eq!(s.audit_tier(), Normal, "harness: fixture tier");
+        assert_eq!(
+            (s.audit_status(), s.audit_status().reason()),
+            (AuditShareStatus::Ok, None)
+        );
+        let d = tmp("q9-warn");
+        let s = at_audit(&d.0, SMALL, 899);
+        assert_eq!(s.audit_tier(), Warn, "harness: fixture tier");
+        assert_eq!(s.audit_status(), AuditShareStatus::Ok);
+        let w0 = warns();
+        let d = tmp("q9-floor");
+        let mut s = at_audit(&d.0, SMALL, 900);
+        assert_eq!(s.audit_tier(), MF, "harness: fixture tier");
+        assert_eq!(s.audit_status(), AuditShareStatus::FullNoExporter);
+        assert_eq!(
+            s.audit_status().reason(),
+            Some("audit share full, no exporter")
+        );
+        assert_refused(&mut s, &d.0, reserve_full, |s| s.append_batch(&[state(10)]));
+        s.append::<Teardown>(&[state(10), aud(100 - HEADER_LEN)])
+            .unwrap();
+        s.append::<Teardown>(&[state(10), aud(10)]).unwrap();
+        assert_eq!(s.audit_tier(), RF, "harness: fixture tier");
+        assert_eq!(s.audit_status(), AuditShareStatus::FullNoExporter);
+        assert_eq!(
+            warns(),
+            (w0.0 + 1, w0.1),
+            "one warn on entry, none per batch"
+        );
+        let s = reopen_same(s, &d.0, NODE, SMALL);
+        assert_eq!(s.audit_status(), AuditShareStatus::FullNoExporter);
+        assert_eq!(warns(), (w0.0 + 2, w0.1), "a reopen logs its entry once");
+    }
+
+    // ---- Q9 measurement (XO ruling Q9 (a); plan §5.3 task 7, H3, MED-T3C-4, LOW-T3C-4): the real store at the product
+    // BUDGETS, filled with mutations of the DEV-0 shape (one real state record and one real J1 audit event, both golden
+    // vectors of independent references), until the first refusal. Each count is checked against an arithmetic oracle.
+
+    fn unhex(s: &str) -> Vec<u8> {
+        (0..s.len())
+            .step_by(2)
+            .map(|i| u8::from_str_radix(&s[i..i + 2], 16).unwrap())
+            .collect()
+    }
+
+    /// The J1 golden events a mutation's batch may carry, as (name, bytes), by size: every J1 vector of the SEAM-18
+    /// vectors file (`schemas/telemetry/fixtures/audit/audit-event.v1.vectors.txt`, reference `audit_ref.py`) that
+    /// decodes and has a registered kind other than the door's (`tel.audit.reserve_tier_changed` is door-only, Q-C4 (a)).
+    fn j1_mutation_events() -> Vec<(String, Vec<u8>)> {
+        let path = format!(
+            "{}/../../schemas/telemetry/fixtures/audit/audit-event.v1.vectors.txt",
+            env!("CARGO_MANIFEST_DIR")
+        );
+        let text = fs::read_to_string(&path).unwrap_or_else(|e| panic!("{path}: {e}"));
+        let mut v: Vec<(String, Vec<u8>)> = text
+            .lines()
+            .filter_map(|l| l.strip_prefix("== "))
+            .filter(|n| !n.starts_with("refuse-"))
+            .filter_map(|n| {
+                let (bytes, expect) = vector(n);
+                let j1 = expect.iter().any(|l| l == "stream.stream_kind=4");
+                let kind = expect.iter().find(|l| l.starts_with("kind="))?;
+                let registered = !kind.starts_with("kind=unknown(")
+                    && kind != "kind=tel.audit.reserve_tier_changed";
+                (j1 && registered).then(|| {
+                    assert!(decode(&bytes).is_ok(), "harness: {n} decodes");
+                    (n.to_owned(), bytes)
+                })
+            })
+            .collect();
+        v.sort_by(|a, b| (a.1.len(), &a.0).cmp(&(b.1.len(), &b.0)));
+        assert!(v.len() >= 3, "harness: J1 vectors {}", v.len());
+        v
+    }
+
+    /// The golden state records this agent writes, as (name, record type, payload), by size: `0x8013 IdentityFloors`
+    /// (`crates/nv-stx-identity/tests/vectors/identity-floors-v1.txt`, its `v-*` cases, reference
+    /// `identity_floors_ref.py`), and the `0x8023` kind-4 claims and `0x8060` accounts
+    /// (`crates/nv-stx-auth/tests/vectors/host-journal-auz-v1.txt`, its `accept` lines, reference
+    /// `auz_host_journal_ref.py`), the records `identity_floors.rs` and `bootstrap_store.rs` write.
+    fn state_records() -> Vec<(String, u16, Vec<u8>)> {
+        let root = format!("{}/../..", env!("CARGO_MANIFEST_DIR"));
+        let floors = fs::read_to_string(format!(
+            "{root}/crates/nv-stx-identity/tests/vectors/identity-floors-v1.txt"
+        ))
+        .unwrap();
+        let auz = fs::read_to_string(format!(
+            "{root}/crates/nv-stx-auth/tests/vectors/host-journal-auz-v1.txt"
+        ))
+        .unwrap();
+        let mut v = Vec::new();
+        let mut case = String::new();
+        for l in floors.lines() {
+            if let Some(c) = l.strip_prefix("[case ") {
+                case = c.trim_end_matches(']').to_owned();
+            } else if let Some(h) = l.strip_prefix("bytes=")
+                && case.starts_with("v-")
+            {
+                v.push((format!("0x8013 {case}"), 0x8013, unhex(h)));
+            }
+        }
+        for l in auz.lines() {
+            let t: Vec<&str> = l.split_whitespace().collect();
+            if t.first() != Some(&"accept") || t.len() < 5 {
+                continue;
+            }
+            let ty = u16::from_str_radix(t[1], 16).unwrap();
+            if ty == 0x8060 || (ty == 0x8023 && t[3].starts_with("k=4;")) {
+                v.push((format!("{:#06x} {}", ty, t[2]), ty, unhex(t[t.len() - 1])));
+            }
+        }
+        v.sort_by(|a, b| (a.2.len(), &a.0).cmp(&(b.2.len(), &b.0)));
+        assert!(
+            v.iter().any(|r| r.1 == 0x8013)
+                && v.iter().any(|r| r.1 == 0x8023)
+                && v.iter().any(|r| r.1 == 0x8060),
+            "harness: the three record types"
+        );
+        v
+    }
+
+    /// One fill to the first refusal: (commits, the commit after which the audit share first reached
+    /// `mutation-floor`, the refusal).
+    fn fill(d: &Path, budgets: Budgets, recs: &[Rec]) -> (u64, Option<u64>, &'static str) {
+        let mut s = Store::open_with_budgets(d, NODE, budgets).unwrap(); // a fresh directory: never contended
+        let (mut commits, mut floor_at) = (0u64, None);
+        loop {
+            assert!(commits < 400_000, "harness: no refusal");
+            match s.append_batch(recs) {
+                Ok(_) => {
+                    commits += 1;
+                    if floor_at.is_none() && s.audit_tier() == MF {
+                        floor_at = Some(commits);
+                    }
+                }
+                Err(PersistError::Budget) => return (commits, floor_at, "Budget"),
+                Err(PersistError::AuditReserveFull) => {
+                    return (commits, floor_at, "AuditReserveFull");
+                }
+                Err(e) => panic!("batch {}: {e}", commits + 1),
+            }
+        }
+    }
+
+    /// Arithmetic oracle, audit share: the smallest n with (A − n × frame) × 100 ≤ pct × A, pct read from SEAM-18
+    /// §3.9's `mutation-floor` row.
+    fn oracle_audit(frame: u64) -> u64 {
+        let pct = doc_free_percent("mutation-floor");
+        (AUDIT_BUDGET * (100 - pct)).div_ceil(100 * frame)
+    }
+
+    /// Arithmetic oracle, journal share: the most batches whose `state`-byte frames fit the 4 MiB share beside one
+    /// header per 1 MiB segment (a header frame is 55-59 bytes; 57 is used), when each batch is `state + audit` bytes.
+    fn oracle_journal(state: u64, audit: u64) -> u64 {
+        let per_segment = (SEGMENT_MAX - 57) / (state + audit);
+        let used = |n: u64| n.div_ceil(per_segment).max(1) * 57 + n * state;
+        let mut n = JOURNAL_BUDGET / state;
+        while used(n) > JOURNAL_BUDGET {
+            n -= 1;
+        }
+        n
+    }
+
+    /// Measures one pairing in three runs at once (each in its own directory and thread): the product BUDGETS (which
+    /// limit refuses first, after how many mutations); the audit share alone widened four times (the journal share's
+    /// limit); the journal share alone widened four times (the audit share's `mutation-floor`). Every share is charged
+    /// only by its own record types, so a widened share leaves the other's count unchanged, and the product run must
+    /// equal the smaller of the two exactly. Asserts each count within one batch of its oracle and prints the line the
+    /// manifest quotes.
+    #[allow(clippy::print_stdout)] // harness output: the Q9 numbers, quoted in the verification manifest
+    fn measure(tag: &str, st: &(String, u16, Vec<u8>), au: &(String, Vec<u8>)) {
+        let recs: Vec<Rec> = vec![(st.1, 1, st.2.clone()), (AUDIT_RECORD, 1, au.1.clone())];
+        let (cs, ca) = (frame_cost(&st.2), frame_cost(&au.1));
+        let run = |budgets: Budgets, what: &str| {
+            let d = tmp(&format!("q9-{tag}-{what}"));
+            fill(&d.0, budgets, &recs)
+        };
+        let (product, audit_wide, journal_wide) = std::thread::scope(|sc| {
+            let p = sc.spawn(|| run(BUDGETS, "product"));
+            let a = sc.spawn(|| {
+                run(
+                    Budgets {
+                        audit: 4 * AUDIT_BUDGET,
+                        ..BUDGETS
+                    },
+                    "audit-wide",
+                )
+            });
+            let j = sc.spawn(|| {
+                run(
+                    Budgets {
+                        journal: 4 * JOURNAL_BUDGET,
+                        ..BUDGETS
+                    },
+                    "journal-wide",
+                )
+            });
+            (p.join().unwrap(), a.join().unwrap(), j.join().unwrap())
+        });
+        assert_eq!(audit_wide.2, "Budget", "{tag}: the journal share binds");
+        assert_eq!(
+            journal_wide.2, "AuditReserveFull",
+            "{tag}: the audit share binds"
+        );
+        assert_eq!(
+            journal_wide.1,
+            Some(journal_wide.0),
+            "{tag}: refused right after the floor"
+        );
+        let (floor_at, journal_full_at) = (journal_wide.0, audit_wide.0);
+        assert_eq!(
+            product.0,
+            floor_at.min(journal_full_at),
+            "{tag}: the product run stops at the first limit"
+        );
+        assert_eq!(
+            product.2,
+            if floor_at <= journal_full_at {
+                "AuditReserveFull"
+            } else {
+                "Budget"
+            },
+            "{tag}: the product run's refusal"
+        );
+        let (oa, oj) = (oracle_audit(ca), oracle_journal(cs, ca));
+        assert!(
+            floor_at.abs_diff(oa) <= 1,
+            "{tag}: floor {floor_at}, oracle {oa}"
+        );
+        assert!(
+            journal_full_at.abs_diff(oj) <= 1,
+            "{tag}: journal {journal_full_at}, oracle {oj}"
+        );
+        let first_limit = if product.2 == "Budget" {
+            "journal share"
+        } else {
+            "audit share (mutation-floor)"
+        };
+        println!(
+            "Q9 {tag}: state {} ({} B frame) + audit {} ({} B frame): audit share at mutation-floor after {floor_at} \
+             mutations (oracle {oa}); journal share full after {journal_full_at} (oracle {oj}); first: {first_limit} \
+             after {}",
+            st.0,
+            cs,
+            au.0,
+            ca,
+            floor_at.min(journal_full_at)
+        );
+    }
+
+    /// Q9, the smallest state record with the smallest J1 event.
+    #[test]
+    fn q9_measurement_smallest_sizes() {
+        let (st, au) = (state_records(), j1_mutation_events());
+        measure("min", &st[0], &au[0]);
+    }
+
+    /// Q9, the median state record with the median J1 event.
+    #[test]
+    fn q9_measurement_median_sizes() {
+        let (st, au) = (state_records(), j1_mutation_events());
+        measure("median", &st[st.len() / 2], &au[au.len() / 2]);
+    }
+
+    /// Q9, the largest state record with the largest J1 event.
+    #[test]
+    fn q9_measurement_largest_sizes() {
+        let (st, au) = (state_records(), j1_mutation_events());
+        measure("max", &st[st.len() - 1], &au[au.len() - 1]);
+    }
+
+    /// Q9, the largest state record with the smallest J1 event: the pairing in which the journal share binds first
+    /// (check-your-plan H3).
+    #[test]
+    fn q9_measurement_largest_state_smallest_event() {
+        let (st, au) = (state_records(), j1_mutation_events());
+        measure("cross", &st[st.len() - 1], &au[0]);
+    }
+
+    /// Q9, the second line (plan task 7; LOW-T3C-4): S4c-2d's refusal records (the `kind-local-only-refused` vector of
+    /// this node, 283-byte frames) through `append_audit_event` alone, counted to `mutation-floor` and to the first
+    /// refusal (`recovery-floor`), checked against the oracle. The time figure is an ESTIMATE under a stated model: one
+    /// uid refused continuously at the ruled rate of one record per 60 s, nothing else written.
+    #[test]
+    #[allow(clippy::print_stdout)] // harness output: the Q9 numbers, quoted in the verification manifest
+    fn q9_measurement_refusal_records() {
+        let ev = restream("kind-local-only-refused", NODE, StreamKind::J1);
+        let d = tmp("q9-refusals");
+        let mut s = Store::open_with_budgets(&d.0, NODE, BUDGETS).unwrap(); // a fresh directory: never contended
+        let (mut commits, mut floor_at) = (0u64, None);
+        let refused = loop {
+            assert!(commits < 100_000, "harness: no refusal");
+            match s.append_audit_event(&ev) {
+                Ok(_) => {
+                    commits += 1;
+                    if floor_at.is_none() && s.audit_tier() == MF {
+                        floor_at = Some(commits);
+                    }
+                }
+                Err(e) => break e,
+            }
+        };
+        assert!(
+            matches!(refused, PersistError::AuditReserveFull),
+            "{refused}"
+        );
+        assert_eq!(s.audit_tier(), RF, "refused at recovery-floor");
+        let floor_at = floor_at.unwrap();
+        let frame = frame_cost(ev.bytes());
+        let oa = oracle_audit(frame);
+        let rf_pct = doc_free_percent("recovery-floor");
+        let orf = (AUDIT_BUDGET * (100 - rf_pct)).div_ceil(100 * frame);
+        assert!(floor_at.abs_diff(oa) <= 1, "floor {floor_at}, oracle {oa}");
+        assert!(
+            commits.abs_diff(orf) <= 1,
+            "refused after {commits}, oracle {orf}"
+        );
+        println!(
+            "Q9 refusal records: {frame} B frames: mutation-floor after {floor_at} (oracle {oa}), refused after \
+             {commits} (oracle {orf}); ESTIMATE, one uid at one record per 60 s: {:.1} h to mutation-floor",
+            floor_at as f64 / 60.0
+        );
     }
 }

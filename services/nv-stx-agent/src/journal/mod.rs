@@ -12,17 +12,27 @@
 //! `nv_stx_telemetry::audit::reserve::tier_of`, checked before any side effect: at `mutation-floor` and
 //! `recovery-floor` only recovery batches (teardown, recovery identity, break-glass) are admitted, and every other
 //! mutation is refused with `TEL_AUDIT_RESERVE_FULL`. A batch's class follows from its operation's type, never from a
-//! caller flag. `LocalOnly`, teardown and recovery batches may spill into the reserve (SEAM-17 §3.13.1).
+//! caller flag. `LocalOnly`, teardown and recovery batches may spill into the reserve (SEAM-17 §3.13.1); a `LocalOnly`
+//! batch only while the reserve's own tier after it stays above its `mutation-floor` (MED-4, SEAM-19 0.42).
 //!
 //! Audit events outside a mutation (t3b; SEAM-19 0.41, interim until t3c's compaction moves them to `audit-` with
 //! their seq): `Store::append_audit_event` writes one codec-checked SEAM-18 J1 event scoped to this node as a one-frame
 //! batch (both batch flags, bit1) in the current `log-` segment, charged to the audit share only, admitted up to
 //! `mutation-floor` and refused at `recovery-floor`; it is the only path for an audit event not tied to a mutation.
+//! An ordinary batch of `0x0100` records alone is also an audit-only write but is refused at both floors, so the only
+//! audit-only writes admitted at a floor are that one-frame event plus the tier-change door.
 //! A recovery-class batch must carry its own `0x0100` record and a state record. The recovery scan makes a frame
 //! whose bit1 disagrees with its type `ReadOnly`.
 //!
-//! Not yet in scope: snapshots and compaction, `audit-` segments, the `tel.audit.reserve_tier_changed` event, group
-//! commit.
+//! The tier-change door (t3c-0; SEAM-19 0.42): the store decides from its own tier of the audit share whether a
+//! crossing is pending (the announced tier, derived from the committed frames at open and after every commit, never
+//! persisted, differs from the current one). `Store::append_audit_event` admits the agent's
+//! `tel.audit.reserve_tier_changed` event only while a crossing is pending and its from/to and reserve match it, at
+//! every tier, using the reserve under the MED-4 cap; a tier-changed event enters the journal only through the door.
+//! `Store::audit_status` reports the Q9 "audit share full, no exporter" status.
+//!
+//! Not yet in scope: snapshots and compaction, `audit-` segments, group commit, the readiness surface for the Q9
+//! status.
 //!
 //! SEAM-19 INV-DEP-09: a mutation whose state or audit record cannot be persisted is rejected, and read-only
 //! diagnosis remains. Recovery never resets state: a damaged journal becomes `ReadOnly`, never empty.
