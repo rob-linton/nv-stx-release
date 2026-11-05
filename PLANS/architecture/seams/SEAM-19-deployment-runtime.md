@@ -2357,7 +2357,7 @@ Phase A, classification, read-only under the journal lock:
   decoded `audit-` and snapshot frames, so the resident peak is of that order (not measured). The streaming open
   (phase A frame by frame, peak buffer ≤ `HEADER_LEN` + `MAX_PAYLOAD` = 65,568 B) and T11
   (`ct_dep_08_open_streams_audit_in_bounded_memory`) green are preconditions of WP-D0-05 S4c-2d; S4c-2d does not merge
-  without them (nv-stx ruling, 6 Nov 2026). No product path opens the journal before S4c-2d.
+  without them (nv-stx ruling, 5 Nov 2026). No product path opens the journal before S4c-2d.
 - Scan the live run and each leftover segment separately (the two runs above), and compute, without applying it, the
   torn-tail truncation of the globally last segment. Never run one whole-chain 0.43 scan over every `log-`.
 - **Damage scope.** Corruption applies to frames 0 and 1 of a marker segment only: a `log-<X>` whose frame 1 decodes
