@@ -1,0 +1,275 @@
+//! One `lb.s3` connection of the S3 front end (WP-D0-16 P5-3d-2, plan D2): the handshake as #608 does it, then a
+//! keep-alive loop of one head at a time. Each head is read in the head phase (its held-bytes bound, SEAM-07 §3.3
+//! 0.5), within the idle deadline before its first byte (60 s; then close, nothing rendered) and the head deadline
+//! from that byte (30 s); each request gets its own `RequestId` and its own answer ([`super::Pipeline::answer`]).
+//! The connection closes after a response that is not keep-alive (a body, `Connection: close`, a head that did not
+//! parse), after [`Limits::requests_per_connection`] requests, or when the client closes.
+
+use std::net::SocketAddr;
+use std::pin::Pin;
+use std::sync::Arc;
+use std::time::Instant;
+
+use nv_stx_errors::Deadline;
+use nv_stx_locks::time::MonotonicClock;
+use nv_stx_s3::op::SourceAddr;
+use nv_stx_types::id::{IdEntropy, RequestKind};
+use rustls::HandshakeKind;
+use tokio::io::{AsyncBufRead, AsyncWriteExt as _};
+use tokio::net::TcpStream;
+use tokio_rustls::TlsAcceptor;
+use zeroize::Zeroize as _;
+
+use super::{ConnFacts, Pipeline, render};
+use crate::serve::LB_S3_NAME;
+use crate::serve::gate::{ConnPermit, Gate, Limits};
+use crate::serve::respond::{self, HEAD_MAX, Head, Outcome, Tls, drain, head_outcome, read_head};
+
+/// How a front-end connection ended.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) enum ConnOutcome {
+    /// Before any request: the gate, the first record or the handshake ([`Outcome`]).
+    Handshake(Outcome),
+    /// The handshake completed without an SNI, which nv-stx-net's resolver refuses: closed, nothing rendered.
+    NoSni,
+    /// After `requests` answered requests (possibly none), for `why`.
+    Closed {
+        /// The requests answered.
+        requests: usize,
+        /// Why the connection closed.
+        why: &'static str,
+    },
+}
+
+impl ConnOutcome {
+    /// Logs the outcome (SEAM-18 fields; never the peer, the SNI or a request byte).
+    pub(crate) fn log(self) {
+        match self {
+            ConnOutcome::Handshake(o) => o.log(),
+            ConnOutcome::NoSni => tracing::error!(
+                listener = LB_S3_NAME,
+                outcome = "no_sni",
+                "lb.s3 handshake completed without SNI; closed with no response"
+            ),
+            ConnOutcome::Closed { requests, why } => tracing::debug!(
+                listener = LB_S3_NAME,
+                outcome = why,
+                requests,
+                "lb.s3 connection"
+            ),
+        }
+    }
+}
+
+/// The client address as CP-021 takes it.
+pub(crate) fn source_of(peer: SocketAddr) -> SourceAddr {
+    match peer {
+        SocketAddr::V4(a) => SourceAddr::V4(a.ip().octets(), a.port()),
+        SocketAddr::V6(a) => SourceAddr::V6(a.ip().octets(), a.port()),
+    }
+}
+
+/// Waits for the next request's first byte. `Ok(false)`: the client closed.
+async fn first_byte(tls: &mut Tls) -> std::io::Result<bool> {
+    std::future::poll_fn(|cx| {
+        Pin::new(&mut *tls)
+            .poll_fill_buf(cx)
+            .map_ok(|b| !b.is_empty())
+    })
+    .await
+}
+
+/// `close_notify`, then the drain, as #608 closes.
+async fn close(tls: Tls, limits: Limits) {
+    let mut tls = tls;
+    let _ = tokio::time::timeout(limits.respond, tls.shutdown()).await;
+    if let Some(tcp) = tls.take(|s| s.into_inner().0.into_inner()) {
+        drain(tcp, limits).await;
+    }
+}
+
+/// One connection of the S3 front end. `permit` holds its place in the gate until the end.
+#[allow(
+    clippy::too_many_arguments,
+    reason = "the accept loop's per-connection inputs, as respond::connection takes them, plus the pipeline"
+)]
+pub(crate) async fn connection<E: IdEntropy, C: MonotonicClock>(
+    tcp: TcpStream,
+    peer: SocketAddr,
+    acceptor: TlsAcceptor,
+    gate: Arc<Gate>,
+    limits: Limits,
+    permit: ConnPermit,
+    mut entropy: E,
+    pipeline: Arc<Pipeline<C>>,
+) -> ConnOutcome {
+    let _permit = permit;
+    // boxed, as respond::connection does: the handshake's state is on the heap only while it runs
+    let mut tls = match Box::pin(respond::handshake(tcp, acceptor, gate, limits)).await {
+        Ok(t) => t,
+        Err(o) => return ConnOutcome::Handshake(o),
+    };
+    // SEAM-07 INV-S3-05: the SNI is read once from the handshake; every request's Host is checked against it
+    // (parse_head), and there is no other connection-local namespace
+    let (sni, resumed) = match tls.get_mut().map(|s| s.get_ref().1) {
+        Some(c) => (
+            c.server_name().map(str::to_ascii_lowercase),
+            c.handshake_kind() == Some(HandshakeKind::Resumed),
+        ),
+        None => (None, false),
+    };
+    let Some(sni) = sni else {
+        // SEAM-12 INV-NET-25: nv-stx-net's SniRequired resolver fails such a handshake; defensive close, no fallback
+        let _ = tokio::time::timeout(limits.respond, tls.shutdown()).await;
+        return ConnOutcome::NoSni;
+    };
+    let facts = ConnFacts {
+        sni,
+        source: source_of(peer),
+        resumed,
+    };
+    let mut buf = vec![0u8; HEAD_MAX];
+    let mut answered = 0usize;
+    loop {
+        if answered > 0 {
+            // SEAM-07 INV-S3-07: every head is read within the head phase's held-bytes bound, never only the first
+            let again = tls.get_mut().is_some_and(|s| s.get_mut().0.head_again());
+            if !again {
+                close(tls, limits).await;
+                return ConnOutcome::Closed {
+                    requests: answered,
+                    why: "head_phase_lost",
+                };
+            }
+            // SEAM-07 §3.3 "Idle keep-alive between requests": the wait for the next first byte, then close
+            match tokio::time::timeout(limits.idle, first_byte(&mut tls)).await {
+                Ok(Ok(true)) => {}
+                Ok(Ok(false)) => {
+                    close(tls, limits).await;
+                    return ConnOutcome::Closed {
+                        requests: answered,
+                        why: "client_closed",
+                    };
+                }
+                Ok(Err(e)) => return refused_head(tls, answered, &e),
+                Err(_) => {
+                    close(tls, limits).await;
+                    return ConnOutcome::Closed {
+                        requests: answered,
+                        why: "idle_timeout",
+                    };
+                }
+            }
+        }
+        // the head deadline runs from the first byte (from the handshake's end for the first request, as #608)
+        let started = Instant::now();
+        let head = tokio::time::timeout(limits.head, read_head(&mut tls, &mut buf)).await;
+        if let Some(s) = tls.get_mut() {
+            s.get_mut().0.head_done();
+        }
+        let len = match head {
+            Ok(Ok((Head::Complete | Head::Capped, n))) => n,
+            Ok(Ok((Head::Eof, _))) => {
+                buf.zeroize();
+                close(tls, limits).await;
+                return ConnOutcome::Closed {
+                    requests: answered,
+                    why: "client_closed",
+                };
+            }
+            Ok(Err(e)) => {
+                buf.zeroize();
+                return refused_head(tls, answered, &e);
+            }
+            Err(_) => {
+                buf.zeroize();
+                // an expired head deadline closes the connection (SEAM-07 §3.3, "or close")
+                let _ = tokio::time::timeout(limits.respond, tls.shutdown()).await;
+                return ConnOutcome::Closed {
+                    requests: answered,
+                    why: "head_timeout",
+                };
+            }
+        };
+        // SEAM-02 INV-DM-24: one RequestId per request from the lb kernel's minter, never a counter or a substitute
+        let request_id =
+            match nv_stx_kernel::ids::mint::<nv_stx_kernel::ids::Lb, RequestKind>(&mut entropy) {
+                Ok(id) => id,
+                Err(_) => {
+                    buf.zeroize();
+                    let _ = tokio::time::timeout(limits.respond, tls.shutdown()).await;
+                    return ConnOutcome::Closed {
+                        requests: answered,
+                        why: "request_id_unavailable",
+                    };
+                }
+            };
+        let deadline = Deadline::after(started, limits.head);
+        let answer = pipeline
+            .answer(
+                &facts,
+                buf.get(..len).unwrap_or_default(),
+                request_id,
+                deadline,
+            )
+            .await;
+        // the head may carry an Authorization value (secret-class, SEAM-08 INV-RPC-19): wiped after its last use. The
+        // slice, never the Vec: `Vec::zeroize` also clears it to length 0, and the next head would read into nothing
+        buf.as_mut_slice().zeroize();
+        answered = answered.saturating_add(1);
+        tracing::debug!(
+            listener = LB_S3_NAME,
+            req = %request_id,
+            op = ?answer.op,
+            stage = answer.stage.name(),
+            status = answer.response.status,
+            err.code = answer.code.name(),
+            "lb.s3 request"
+        );
+        // SEAM-07 0.7 §3.3 "Requests per connection": the last one carries Connection: close
+        let last = answered >= limits.requests_per_connection;
+        let closing = !answer.keep_alive || last;
+        let bytes = render::frame(&answer.response, answer.head_only, closing);
+        let sent = tokio::time::timeout(limits.respond, async {
+            tls.write_all(&bytes).await?;
+            tls.flush().await
+        })
+        .await;
+        if !matches!(sent, Ok(Ok(()))) {
+            return ConnOutcome::Closed {
+                requests: answered,
+                why: "write_failed",
+            };
+        }
+        if closing {
+            close(tls, limits).await;
+            return ConnOutcome::Closed {
+                requests: answered,
+                why: if last {
+                    "request_cap"
+                } else {
+                    "not_keep_alive"
+                },
+            };
+        }
+    }
+}
+
+/// A head read that failed: the held-bytes refusal closes with no alert (as a refused first record), anything else is
+/// the client gone.
+fn refused_head(tls: Tls, answered: usize, e: &std::io::Error) -> ConnOutcome {
+    if matches!(head_outcome(e), Outcome::HeadRefused(_)) {
+        // SEAM-12 INV-NET-18: closed with no alert, nothing rendered (SEAM-07 §3.3)
+        if let Some(tcp) = tls.take(|s| s.into_inner().0.into_inner()) {
+            crate::serve::refuse(tcp);
+        }
+        return ConnOutcome::Closed {
+            requests: answered,
+            why: "head_held_bytes",
+        };
+    }
+    ConnOutcome::Closed {
+        requests: answered,
+        why: "transport",
+    }
+}

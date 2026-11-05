@@ -110,6 +110,12 @@ pub(crate) struct IdentityFiles {
     pub(crate) admission_result: PathBuf,
     /// SEAM-13 §3.15a (0.22): the bed's unsigned admission-signers file (`dev-*` only, INV-ID-56). Required.
     pub(crate) admission_signers: PathBuf,
+    /// WP-D0-16 P5-3d-2 (XO ruling Q3, 5 November 2026): the bed's `lb.s3` endpoint directory
+    /// (`nv-stx.lb-endpoints.v1`, `crate::pipeline::endpoint`), a stand-in for SEAM-12's endpoint subscription (SEAM-03
+    /// OD-MD-29). Optional: without it the directory is empty and every `lb.s3` request is 421. Refused on a non-dev
+    /// trust domain at load.
+    #[serde(default)]
+    pub(crate) endpoints: Option<PathBuf>,
 }
 
 /// The validated configuration.
@@ -129,6 +135,9 @@ pub(crate) struct LbConfig {
     pub(crate) topology: Topology,
     /// The effective-config generation.
     pub(crate) generation: u64,
+    /// The effective config's `release`: the SHA-256 of the role release whose schema validated it (SEAM-19 §3.10).
+    /// (P5-3d-2) The S3 front end names CP-021's adapter by it until the lb's own build record is readable at run time.
+    pub(crate) release: [u8; 32],
 }
 
 impl LbConfig {
@@ -164,6 +173,14 @@ pub(crate) enum LbConfigError {
         /// The SEAM-13 `ID_*` code (`DecisionError::code`).
         id_code: &'static str,
     },
+    /// SEAM-06 OD-LK-25 (P5-3d-2, XO conditions of 5 November 2026): the bed's system-clock `QualifiedNow` producer
+    /// (`clock = "system-bed"`) is refused outside a `dev-<id>` trust domain. It carries SEAM-19 §6's name
+    /// `DEP_CONFIG_INVALID` (not yet registered in SEAM-20's `dep.v1.toml`); no new code.
+    #[cfg(feature = "bed-file-identity")]
+    BedClock {
+        /// The refused trust domain (a name, never a secret).
+        trust_domain: String,
+    },
 }
 
 impl LbConfigError {
@@ -174,6 +191,9 @@ impl LbConfigError {
             LbConfigError::Field { .. } => "DEP_CONFIG_INVALID",
             #[cfg(feature = "bed-file-identity")]
             LbConfigError::Admission { .. } => "DEP_CONFIG_INVALID",
+            // SEAM-06 OD-LK-25: the bed clock's refusal reuses SEAM-19 §6's name (unregistered), never a new code
+            #[cfg(feature = "bed-file-identity")]
+            LbConfigError::BedClock { .. } => "DEP_CONFIG_INVALID",
         }
     }
 }
@@ -187,6 +207,11 @@ impl core::fmt::Display for LbConfigError {
             LbConfigError::Admission { rule, id_code } => {
                 write!(f, "`identity.files.admission_result`: {rule} ({id_code})")
             }
+            #[cfg(feature = "bed-file-identity")]
+            LbConfigError::BedClock { trust_domain } => write!(
+                f,
+                "the bed clock (OD-LK-25) is refused outside a dev trust domain: `{trust_domain}`"
+            ),
         }
     }
 }
@@ -327,6 +352,12 @@ pub(crate) fn parse_with(bytes: &[u8], uids: UidView) -> Result<LbConfig, LbConf
                 return Err(field(key, "must be an absolute path"));
             }
         }
+        if f.endpoints.as_ref().is_some_and(|p| !p.is_absolute()) {
+            return Err(field(
+                "identity.files.endpoints",
+                "must be an absolute path",
+            ));
+        }
         // SEAM-08 INV-RPC-19: only paths in the config; private keys must not be readable by anyone else
         private_key_file(&f.service_key, "identity.files.service_key", uids)?;
         private_key_file(&f.s3_key, "identity.files.s3_key", uids)?;
@@ -369,7 +400,25 @@ pub(crate) fn parse_with(bytes: &[u8], uids: UidView) -> Result<LbConfig, LbConf
         #[cfg(feature = "bed-file-identity")]
         topology,
         generation: eff.generation,
+        release: hex32(&eff.release)
+            .ok_or(LbConfigError::Effective(ConfigError::Envelope("release")))?,
     })
+}
+
+/// 64 lowercase hex digits as 32 bytes (the envelope's `release`, already checked by nv-stx-config).
+fn hex32(s: &str) -> Option<[u8; 32]> {
+    let b = s.as_bytes();
+    if b.len() != 64 {
+        return None;
+    }
+    let mut out = [0u8; 32];
+    for (o, pair) in out.iter_mut().zip(b.chunks_exact(2)) {
+        if !pair.iter().all(|c| matches!(c, b'0'..=b'9' | b'a'..=b'f')) {
+            return None;
+        }
+        *o = u8::from_str_radix(std::str::from_utf8(pair).ok()?, 16).ok()?;
+    }
+    Some(out)
 }
 
 /// Reads the file at `path`, bounded (SEAM-19 §3.10), then [`parse`].

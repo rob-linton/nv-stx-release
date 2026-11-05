@@ -48,6 +48,7 @@ fn files(b: &Bed) -> IdentityFiles {
         s3_key: b.s3_key.clone(),
         admission_result: b.admission_result.clone(),
         admission_signers: b.admission_signers.clone(),
+        endpoints: None,
     }
 }
 

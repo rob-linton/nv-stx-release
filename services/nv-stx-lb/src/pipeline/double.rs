@@ -1,0 +1,354 @@
+//! A storage double for the S3 front end's tests (P5-3d-2): it answers the lb's C2 META requests the way a CP-019
+//! broker would, keyed by the envelope's namespace, with every body encoded by SEAM-03's own `wire::encode_*` over values
+//! built here (or over SEAM-03's golden `md-lb-adapter` answers), never by the lb. Shared by path with
+//! `tests/lb_ready.rs`, so it names only external crates.
+#![allow(
+    clippy::expect_used,
+    clippy::unwrap_used,
+    clippy::panic,
+    clippy::indexing_slicing,
+    dead_code,
+    reason = "test double; each harness uses part of it"
+)]
+
+use std::path::Path;
+use std::sync::Mutex;
+
+use nv_stx_errors::{ErrorCode, NvStxError};
+use nv_stx_metadata::lb_adapter::{
+    CredentialAnswer, GuardRead, PolicyStateAnswer, SigningKey, wire,
+};
+use nv_stx_rpc::proto;
+use nv_stx_rpc::status::RpcStatus;
+use nv_stx_types::generation::CredentialGeneration;
+use nv_stx_types::id::{CredentialId, NamespaceId, PrincipalId};
+use nv_stx_types::profile::Selection;
+use nv_stx_types::{CredentialRef, PolicyGuardKey};
+use prost::Message as _;
+
+/// The META methods (SEAM-08 §3.28).
+pub(crate) const LOOKUP_CREDENTIAL: u32 = 4;
+/// `ReadPolicyState`.
+pub(crate) const READ_POLICY_STATE: u32 = 8;
+
+/// A credential's state at the double.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) enum CredState {
+    /// Granted.
+    Active,
+    /// `AUZ_CREDENTIAL_UNKNOWN`.
+    Unknown,
+    /// `AUZ_CREDENTIAL_REVOKED`.
+    Revoked,
+}
+
+/// One access key.
+#[derive(Clone, Debug)]
+pub(crate) struct Cred {
+    pub(crate) akid: String,
+    pub(crate) secret: String,
+    pub(crate) principal: [u8; 16],
+    pub(crate) namespace: [u8; 16],
+    pub(crate) state: CredState,
+}
+
+/// The authorization selection the namespace view answers.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) enum Sel {
+    /// Explicit `none`: owner-only.
+    None,
+    /// A selected provider (SEAM-03's golden provider view).
+    Provider,
+    /// The view (wire field 6) left out of the answer.
+    Missing,
+}
+
+/// The double's state.
+pub(crate) struct Double {
+    /// Its access keys.
+    pub(crate) creds: Vec<Cred>,
+    /// Its buckets: (namespace, name, owner).
+    pub(crate) buckets: Vec<([u8; 16], Vec<u8>, [u8; 16])>,
+    /// The authorization selection of every namespace.
+    pub(crate) selection: Sel,
+    /// The codes the first `ReadPolicyState` calls answer, in order; the later ones answer OK.
+    pub(crate) policy_codes: Vec<ErrorCode>,
+    /// After a mismatch: the answers to the later lookups of an access key, in order (a rotated secret, or a refusal).
+    pub(crate) later: Mutex<Vec<(String, Result<String, ErrorCode>)>>,
+    /// What it saw: (method, namespace) per request.
+    pub(crate) seen: Mutex<Vec<(u32, Vec<u8>)>>,
+}
+
+/// The validity bound of every grant the double answers (1 January 2100).
+pub(crate) const NOT_AFTER_MS: u64 = 4_102_444_800_000;
+
+/// SigV4's kSigning for `secret` on (date, region, "s3"), computed here with aws-lc-rs HMAC (AWS's published
+/// derivation), never by the lb or CP-021.
+pub(crate) fn k_signing(secret: &str, date: &str, region: &str) -> [u8; 32] {
+    use aws_lc_rs::hmac;
+    let mac = |k: &[u8], m: &[u8]| {
+        let t = hmac::sign(&hmac::Key::new(hmac::HMAC_SHA256, k), m);
+        t.as_ref().to_vec()
+    };
+    let k = mac(format!("AWS4{secret}").as_bytes(), date.as_bytes());
+    let k = mac(&k, region.as_bytes());
+    let k = mac(&k, b"s3");
+    let k = mac(&k, b"aws4_request");
+    k.try_into().expect("32 bytes")
+}
+
+/// One SEAM-03 golden `md-lb-adapter` case's bytes.
+pub(crate) fn md_golden(name: &str) -> Vec<u8> {
+    let p = Path::new(env!("CARGO_MANIFEST_DIR"))
+        .join("../../schemas/rpc/fixtures/md-lb-adapter/v1/cases.hex");
+    let t = std::fs::read_to_string(&p).expect("harness: the golden md-lb-adapter cases");
+    let mut current: Option<&str> = None;
+    let mut hex = String::new();
+    for line in t.lines() {
+        if let Some(n) = line.strip_prefix("# name: ") {
+            if current == Some(name) {
+                break;
+            }
+            current = Some(n.trim());
+            hex.clear();
+        } else if current == Some(name) && !line.starts_with('#') {
+            hex.push_str(line.trim());
+        }
+    }
+    assert!(
+        current == Some(name) && !hex.is_empty(),
+        "harness: no golden case {name}"
+    );
+    (0..hex.len())
+        .step_by(2)
+        .map(|i| u8::from_str_radix(&hex[i..i + 2], 16).expect("hex"))
+        .collect()
+}
+
+/// A `ResponseEnvelope` answering OK with `body`.
+fn ok(body: proto::response_envelope::Body) -> Vec<u8> {
+    proto::ResponseEnvelope {
+        status: RpcStatus::Ok.to_wire(),
+        error: None,
+        required: None,
+        body: Some(body),
+    }
+    .encode_to_vec()
+}
+
+/// A `FAILED` `ResponseEnvelope` carrying `code`'s `ErrorStatus` (nv-stx-errors' encoder).
+pub(crate) fn failed(code: ErrorCode) -> Vec<u8> {
+    proto::ResponseEnvelope {
+        status: RpcStatus::Failed.to_wire(),
+        error: Some(NvStxError::builder(code).build().to_status().into()),
+        required: None,
+        body: None,
+    }
+    .encode_to_vec()
+}
+
+/// `bytes` (a protobuf message) without its top-level field `field`: a hand walk of the wire format (varint and
+/// length-delimited fields only, which is all a `PolicyStateAnswer` holds).
+pub(crate) fn without_field(bytes: &[u8], field: u64) -> Vec<u8> {
+    fn varint(b: &[u8], at: &mut usize) -> u64 {
+        let mut v = 0u64;
+        let mut shift = 0;
+        loop {
+            let x = b[*at];
+            *at += 1;
+            v |= u64::from(x & 0x7f) << shift;
+            if x & 0x80 == 0 {
+                return v;
+            }
+            shift += 7;
+        }
+    }
+    let mut out = Vec::new();
+    let mut at = 0;
+    while at < bytes.len() {
+        let start = at;
+        let key = varint(bytes, &mut at);
+        match key & 7 {
+            0 => {
+                varint(bytes, &mut at);
+            }
+            2 => {
+                let len = usize::try_from(varint(bytes, &mut at)).expect("len");
+                at += len;
+            }
+            w => panic!("harness: wire type {w} in a PolicyStateAnswer"),
+        }
+        if key >> 3 != field {
+            out.extend_from_slice(&bytes[start..at]);
+        }
+    }
+    out
+}
+
+impl Double {
+    /// A double with `creds` and `buckets`, owner-only selection, no refusals.
+    pub(crate) fn new(creds: Vec<Cred>, buckets: Vec<([u8; 16], Vec<u8>, [u8; 16])>) -> Self {
+        Self {
+            creds,
+            buckets,
+            selection: Sel::None,
+            policy_codes: Vec::new(),
+            later: Mutex::new(Vec::new()),
+            seen: Mutex::new(Vec::new()),
+        }
+    }
+
+    /// How many requests of `method` it answered.
+    pub(crate) fn calls(&self, method: u32) -> usize {
+        self.seen
+            .lock()
+            .unwrap()
+            .iter()
+            .filter(|(m, _)| *m == method)
+            .count()
+    }
+
+    /// Every envelope namespace it saw.
+    pub(crate) fn namespaces(&self) -> Vec<Vec<u8>> {
+        self.seen
+            .lock()
+            .unwrap()
+            .iter()
+            .map(|(_, n)| n.clone())
+            .collect()
+    }
+
+    /// The `ResponseEnvelope` for one META request: `method`, the envelope's `namespace`, the SEAM-03 `body`.
+    pub(crate) fn respond(&self, method: u32, namespace: &[u8], body: &[u8]) -> Vec<u8> {
+        let policy_index = {
+            let mut s = self.seen.lock().unwrap();
+            s.push((method, namespace.to_vec()));
+            s.iter().filter(|(m, _)| *m == READ_POLICY_STATE).count()
+        };
+        match method {
+            LOOKUP_CREDENTIAL => self.lookup(body),
+            READ_POLICY_STATE => self.policy(namespace, body, policy_index - 1),
+            m => panic!("harness: META method {m}"),
+        }
+    }
+
+    fn lookup(&self, body: &[u8]) -> Vec<u8> {
+        let req = wire::decode_lookup_credential(body).expect("harness: the lb's LookupCredential");
+        let akid = String::from_utf8(req.access_key_id.clone()).expect("ascii");
+        let Some(c) = self.creds.iter().find(|c| c.akid == akid) else {
+            return failed(nv_stx_errors::auz::AUZ_CREDENTIAL_UNKNOWN);
+        };
+        let mut secret = c.secret.clone();
+        {
+            let mut later = self.later.lock().unwrap();
+            let seen_before = self
+                .seen
+                .lock()
+                .unwrap()
+                .iter()
+                .filter(|(m, _)| *m == LOOKUP_CREDENTIAL)
+                .count();
+            if seen_before > 1
+                && let Some(i) = later.iter().position(|(a, _)| *a == akid)
+            {
+                match later.remove(i).1 {
+                    Ok(s) => secret = s,
+                    Err(code) => return failed(code),
+                }
+            }
+        }
+        match c.state {
+            CredState::Unknown => return failed(nv_stx_errors::auz::AUZ_CREDENTIAL_UNKNOWN),
+            CredState::Revoked => return failed(nv_stx_errors::auz::AUZ_CREDENTIAL_REVOKED),
+            CredState::Active => {}
+        }
+        let date = std::str::from_utf8(&req.date).expect("date");
+        let a = CredentialAnswer {
+            k_signing: SigningKey::new(k_signing(&secret, date, &req.region)),
+            credential: CredentialRef {
+                id: CredentialId::from_bytes(cred_id(&c.akid)).expect("credential"),
+                generation: CredentialGeneration::new(1).expect("generation"),
+            },
+            principal: PrincipalId::from_bytes(c.principal).expect("principal"),
+            namespace_id: NamespaceId::from_bytes(c.namespace).expect("namespace"),
+            restriction: None,
+            not_after_ms: NOT_AFTER_MS,
+        };
+        let bytes = wire::encode_credential_answer(&a).expect("harness: a credential answer");
+        ok(proto::response_envelope::Body::CredentialAnswer(
+            bytes.to_vec(),
+        ))
+    }
+
+    fn policy(&self, namespace: &[u8], body: &[u8], index: usize) -> Vec<u8> {
+        if let Some(code) = self.policy_codes.get(index) {
+            return failed(*code);
+        }
+        let req = wire::decode_read_policy_state(body).expect("harness: the lb's ReadPolicyState");
+        let golden_req = wire::decode_read_policy_state(&md_golden("read-policy-state"))
+            .expect("golden request");
+        let base =
+            wire::decode_policy_state_answer(&md_golden("policy-state-answer-owners"), &golden_req)
+                .expect("golden answer");
+        let mut a: PolicyStateAnswer = base.clone();
+        let generation = a.namespace_authority.policy_generation;
+        a.guards = req
+            .guard_keys
+            .iter()
+            .map(|k| {
+                let g = match k {
+                    PolicyGuardKey::NsPolicy { .. } => generation.get(),
+                    _ => 1,
+                };
+                (
+                    k.clone(),
+                    GuardRead::Present(core::num::NonZeroU64::new(g).expect("g")),
+                )
+            })
+            .collect();
+        let owner = req.bucket.as_ref().and_then(|name| {
+            self.buckets
+                .iter()
+                .find(|(ns, b, _)| ns.as_slice() == namespace && b == name)
+                .map(|(_, _, o)| *o)
+        });
+        match owner {
+            Some(o) => {
+                a.bucket_owner = Some(PrincipalId::from_bytes(o).expect("owner"));
+            }
+            None => {
+                // absent in this namespace, whether it exists elsewhere or nowhere: the same answer (SEAM-03 §3.16)
+                a.bucket = None;
+                a.bucket_policy = None;
+                a.bucket_owner = None;
+            }
+        }
+        if self.selection == Sel::Provider {
+            let view = wire::decode_policy_state_answer(
+                &md_golden("policy-state-answer-provider-view"),
+                &golden_req,
+            )
+            .expect("golden provider view");
+            a.namespace_authority.authz_selection = view.namespace_authority.authz_selection;
+        } else {
+            a.namespace_authority.authz_selection = Selection::None;
+        }
+        let bytes = wire::encode_policy_state_answer(&a, &req).expect("harness: a policy answer");
+        let bytes = if self.selection == Sel::Missing {
+            without_field(&bytes, 6)
+        } else {
+            bytes
+        };
+        ok(proto::response_envelope::Body::PolicyStateAnswer(bytes))
+    }
+}
+
+/// A credential id derived from the access key (distinct per key, never zero).
+pub(crate) fn cred_id(akid: &str) -> [u8; 16] {
+    let mut id = [0x61u8; 16];
+    for (i, b) in akid.bytes().enumerate() {
+        id[i % 16] ^= b;
+    }
+    id[0] |= 1;
+    id
+}

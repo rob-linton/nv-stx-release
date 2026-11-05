@@ -1,0 +1,293 @@
+//! The bed lb's S3 front end up to "authenticated and authorized" (WP-D0-16 P5-3d-2; plan
+//! `/var/tmp/nvstx-nv-stx8/plan-p5-3d-2.md` D1-D9). Built only with `provider-cp-021` and `bed-file-identity`: the
+//! storage session, its META client and the `lb.s3` listener are bed-only, and without CP-021 the listener keeps
+//! #608's not-ready 503 (SEAM-07 §3.26).
+//!
+//! Per request, in order (each refusal rendered by CP-021's `render_error`, SEAM-07 §3.22):
+//! 1. the endpoint, from the TLS SNI only, in the bed's endpoint directory ([`endpoint`]; no alias: 421);
+//! 2. CP-021's `parse_head` (Host equal to SNI, endpoint state, the unsigned `x-nv-stx-*` header, scope, addressing,
+//!    classification);
+//! 3. the op gate: only GetObject and PutObject go further, every other operation is 501 before any lookup (D3);
+//! 4. qualified time ([`clock`]; none: 503 `AUZ_TIME_UNTRUSTED`) and CP-021's `precheck_time`;
+//! 5. authentication ([`authn`]): the grant through C2 `LookupCredential`, `verify` against it pinned, one refetch on a
+//!    signature mismatch;
+//! 6. authorization ([`authz`]): C2 `ReadPolicyState`, the evaluator, the decision;
+//! 7. an authorized request gets the not-ready 503 (`DEP_NOT_READY`) until P5-3d-3 dispatches it.
+//!
+//! No per-connection state outlives its connection and nothing durable is held here (SEAM-07 INV-S3-27).
+
+use core::num::NonZeroU64;
+use std::time::Instant;
+
+use nv_stx_cp_021_s3::adapter::Cp021Adapter;
+use nv_stx_errors::{Deadline, ErrorCode, auz, dep, net as net_codes, s3 as s3_codes};
+use nv_stx_locks::time::MonotonicClock;
+use nv_stx_s3::adapter::{
+    ConnectionContext, ErrorTarget, Framing, S3Error, S3ProtocolAdapter as _, S3Response,
+};
+use nv_stx_s3::op::{S3OperationId, SourceAddr, TransportFacts};
+use nv_stx_telemetry::{TraceContext, TraceFlags, TraceScope};
+use nv_stx_types::id::RequestId;
+
+use crate::meta::{MetaClient, MetaCredentialFetch, MetaHeader};
+use crate::signing::LbSigningKeyProvider;
+
+pub(crate) mod authn;
+pub(crate) mod authz;
+pub(crate) mod clock;
+pub(crate) mod connection;
+pub(crate) mod endpoint;
+pub(crate) mod render;
+
+#[cfg(test)]
+pub(crate) mod double;
+#[cfg(test)]
+mod tests;
+
+pub(crate) use clock::{BedClock, BoottimeClock};
+pub(crate) use endpoint::EndpointDirectory;
+
+/// The operations this slice takes past the op gate (plan D3). CP-021's `normalize` serves exactly these two
+/// (`providers/cp-021-s3/src/adapter.rs`, SEAM-07 §3.9.1); `tests.rs` holds the two lists equal.
+pub(crate) const SERVED: [S3OperationId; 2] = [S3OperationId::GetObject, S3OperationId::PutObject];
+
+/// The S3 front end, shared by the connections of one `lb.s3` listener.
+pub(crate) struct Pipeline<C = BoottimeClock> {
+    /// CP-021, in process.
+    pub(crate) adapter: Cp021Adapter,
+    /// The bed's endpoint view (D5).
+    pub(crate) endpoints: EndpointDirectory,
+    /// The qualified-time producer (D6); `None`: no producer, every request 503.
+    pub(crate) clock: Option<BedClock>,
+    /// The C2 META client on the storage session.
+    pub(crate) meta: MetaClient,
+    /// The grant cache and its fetch front (D4).
+    pub(crate) keys: LbSigningKeyProvider<authn::CacheOnly, C>,
+    /// SEAM-19 `ConfigGeneration` of every META envelope.
+    pub(crate) config_generation: NonZeroU64,
+}
+
+impl<C> core::fmt::Debug for Pipeline<C> {
+    fn fmt(&self, f: &mut core::fmt::Formatter<'_>) -> core::fmt::Result {
+        f.debug_struct("Pipeline")
+            .field("endpoints", &self.endpoints.len())
+            .field("clock", &self.clock.is_some())
+            .finish_non_exhaustive()
+    }
+}
+
+/// What the connection knows of itself, per request.
+#[derive(Clone, Debug)]
+pub(crate) struct ConnFacts {
+    /// The TLS SNI, lower-cased (never logged: an endpoint alias).
+    pub(crate) sni: String,
+    /// The TCP peer (audit and budgets only, never authority).
+    pub(crate) source: SourceAddr,
+    /// Whether the TLS session was resumed.
+    pub(crate) resumed: bool,
+}
+
+/// The stage a request reached, for its log line.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) enum Stage {
+    /// No endpoint for the SNI.
+    Endpoint,
+    /// `parse_head` refused it.
+    Parse,
+    /// The op gate refused it.
+    OpGate,
+    /// No qualified time, or the skew precheck.
+    Time,
+    /// Authentication refused it.
+    Authn,
+    /// Authorization refused it.
+    Authz,
+    /// Authorized (answered not-ready until dispatch exists).
+    Authorized,
+}
+
+impl Stage {
+    /// A stable name.
+    pub(crate) fn name(self) -> &'static str {
+        match self {
+            Stage::Endpoint => "endpoint",
+            Stage::Parse => "parse",
+            Stage::OpGate => "op_gate",
+            Stage::Time => "time",
+            Stage::Authn => "authn",
+            Stage::Authz => "authz",
+            Stage::Authorized => "authorized",
+        }
+    }
+}
+
+/// One request's answer.
+#[derive(Debug)]
+pub(crate) struct Answer {
+    /// The rendered response.
+    pub(crate) response: S3Response,
+    /// HEAD: no body.
+    pub(crate) head_only: bool,
+    /// The connection may read another request after it (plan D2.5).
+    pub(crate) keep_alive: bool,
+    /// How far the request got.
+    pub(crate) stage: Stage,
+    /// The registered code of the response.
+    pub(crate) code: ErrorCode,
+    /// The classified operation, once `parse_head` succeeded.
+    pub(crate) op: Option<S3OperationId>,
+}
+
+/// The `TraceContext` of a request the lb roots: its `RequestId` is the trace ID (SEAM-18 INV-TEL-45), namespace scope,
+/// not sampled, no parent span.
+fn root_trace(request_id: &RequestId) -> [u8; 32] {
+    // SEAM-18 INV-TEL-45: the root trace ID of an external request is its RequestId, minted by the lb
+    TraceContext {
+        flags: TraceFlags::default(),
+        scope: TraceScope::Namespace,
+        trace_id: *request_id.as_bytes(),
+        parent_span_id: [0; 8],
+        sample_rate_ppm: 0,
+    }
+    .encode()
+}
+
+impl<C: MonotonicClock> Pipeline<C> {
+    /// The answer to one request head. `deadline` is the request's own (from its first byte); the META calls forward
+    /// what is left of it.
+    pub(crate) async fn answer(
+        &self,
+        conn: &ConnFacts,
+        head: &[u8],
+        request_id: RequestId,
+        deadline: Deadline,
+    ) -> Answer {
+        let unparsed_head_only = head.starts_with(b"HEAD ");
+        let refuse = |code: ErrorCode, target: ErrorTarget, stage: Stage, keep_alive: bool| {
+            let response = self
+                .adapter
+                .render_error(&S3Error::code(code), target, &request_id);
+            Answer {
+                response,
+                head_only: target.head_only,
+                keep_alive,
+                stage,
+                code,
+                op: target.op,
+            }
+        };
+        // 1. The endpoint, from the SNI only
+        // SEAM-07 INV-S3-01: the namespace comes only from the binding the SNI selects; Host, path and headers never
+        // choose it
+        let Some(ep) = self.endpoints.lookup(&conn.sni) else {
+            // SEAM-12 INV-NET-25 OD-MD-29: interim: an SNI the leaf covers but the bed directory lacks is a
+            // post-handshake 421 (SEAM-07 0.7 §3.2 note), never a default namespace
+            return refuse(
+                net_codes::NET_MISDIRECTED,
+                ErrorTarget::unparsed(unparsed_head_only),
+                Stage::Endpoint,
+                false,
+            );
+        };
+        let ctx = ConnectionContext {
+            sni_host: conn.sni.as_bytes(),
+            endpoint_alias: ep.alias.as_bytes(),
+            endpoint: ep.binding,
+            signing_region: &ep.region,
+            state: ep.state,
+            transport: TransportFacts {
+                resumed: conn.resumed,
+            },
+            source: conn.source,
+            request_id,
+        };
+        // 2. parse_head
+        let p = match self.adapter.parse_head(&ctx, head) {
+            Ok(p) => p,
+            Err(e) => {
+                let target = ErrorTarget::unparsed(unparsed_head_only);
+                let response = self.adapter.render_error(&e, target, &request_id);
+                return Answer {
+                    response,
+                    head_only: target.head_only,
+                    keep_alive: false,
+                    stage: Stage::Parse,
+                    code: e.error().code(),
+                    op: None,
+                };
+            }
+        };
+        let target = ErrorTarget::for_request(&p);
+        // plan D2.5 (SEAM-07 §3.2): keep-alive only when the framing is known to end at the head: no body, or an empty
+        // one; any body (chunked included) closes after the response, since this slice reads and drains none
+        let keep_alive =
+            p.keep_alive() && matches!(p.framing(), Framing::None | Framing::Length(0));
+        let fail = |e: S3Error, stage: Stage| {
+            let response = self.adapter.render_error(&e, target, &request_id);
+            Answer {
+                response,
+                head_only: target.head_only,
+                keep_alive,
+                stage,
+                code: e.error().code(),
+                op: Some(p.op()),
+            }
+        };
+        // 3. The op gate, before any lookup
+        // SEAM-07 INV-S3-22: an operation outside the served set is an explicit 501 before precheck_time, a lookup or
+        // verify
+        if !SERVED.contains(&p.op()) {
+            return fail(
+                S3Error::code(s3_codes::S3_OPERATION_UNSUPPORTED),
+                Stage::OpGate,
+            );
+        }
+        // 4. Qualified time
+        // SEAM-06 OD-LK-25: the bed producer only (dev trust domain, bed-file-identity); none: 503, never the system
+        // clock
+        let Some(now) = self.clock.as_ref().and_then(BedClock::now) else {
+            return fail(S3Error::code(auz::AUZ_TIME_UNTRUSTED), Stage::Time);
+        };
+        if let Err(e) = self.adapter.precheck_time(&p, &now) {
+            return fail(e, Stage::Time);
+        }
+        // 5. Authentication
+        let header = MetaHeader {
+            request_id,
+            // SEAM-08 INV-RPC-01: the envelope scope is the SNI binding's, never the Host label's
+            scope: ep.scope.clone(),
+            deadline,
+            trace: root_trace(&request_id),
+            config_generation: self.config_generation,
+        };
+        let fetch = MetaCredentialFetch {
+            client: &self.meta,
+            header: &header,
+        };
+        let budget = deadline.remaining(Instant::now()).unwrap_or_default();
+        let ev =
+            match authn::authenticate(&self.adapter, &self.keys, &fetch, &p, &ctx, &now, budget)
+                .await
+            {
+                Ok(ev) => ev,
+                Err(e) => return fail(e, Stage::Authn),
+            };
+        // 6. Authorization
+        let Some(bucket) = p.bucket() else {
+            tracing::error!("a served object operation without a bucket passed parse_head");
+            return fail(
+                S3Error::code(nv_stx_errors::err::ERR_INTERNAL),
+                Stage::Authz,
+            );
+        };
+        let decided = match authz::read_policy_state(&self.meta, &header, &ev, bucket).await {
+            Ok(answer) => authz::decide(&ep.binding.scope, p.op(), p.key(), &ev, &answer),
+            Err(code) => Err(code),
+        };
+        if let Err(code) = decided {
+            return fail(S3Error::code(code), Stage::Authz);
+        }
+        // 7. Authorized: not ready until dispatch (P5-3d-3)
+        fail(S3Error::code(dep::DEP_NOT_READY), Stage::Authorized)
+    }
+}

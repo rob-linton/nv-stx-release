@@ -2494,6 +2494,7 @@ dependencies = [
  "nv-stx-rpc",
  "nv-stx-runtime",
  "nv-stx-s3",
+ "nv-stx-scenarios",
  "nv-stx-telemetry",
  "nv-stx-testkit",
  "nv-stx-topology",

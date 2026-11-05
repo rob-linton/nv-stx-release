@@ -1,0 +1,1103 @@
+//! CT-S3-50 (SEAM-07 0.7 §10; WP-D0-16 P5-3d-2 plan §3): the lb's S3 front end, both halves of every rule on one
+//! fixture. The pipeline runs on a real storage session against the in-process acceptor (`session/acceptor.rs`), whose
+//! META answers come from the storage double (`double.rs`, SEAM-03's own encoders, keyed by the envelope's namespace);
+//! the connection rules run over real rustls on loopback with the fixture `tls.s3` acceptor of `serve/tests.rs`.
+//!
+//! Oracles, none of them the code under test: requests are signed by nv-stx4's independent AWS SigV4 client signer
+//! (`nv_stx_scenarios::sigv4`, #347), and kSigning is derived by `double::k_signing` with aws-lc-rs HMAC; the expected
+//! S3 codes and statuses are SEAM-07 §3.23's, written here as literals; byte comparisons are of two rendered responses.
+#![allow(
+    clippy::expect_used,
+    clippy::unwrap_used,
+    clippy::panic,
+    clippy::indexing_slicing,
+    clippy::arithmetic_side_effects,
+    reason = "tests"
+)]
+
+use std::net::{Ipv4Addr, SocketAddr};
+use std::sync::Arc;
+use std::sync::atomic::{AtomicU64, Ordering};
+use std::time::Duration;
+
+use nv_stx_auth::decision::{ChoiceError, EvaluatorChoice};
+use nv_stx_errors::{NvStxError, auz, err};
+use nv_stx_locks::time::{QualifiedNow, TimeEvidenceId, UnixMillis};
+use nv_stx_metadata::lb_adapter::{CredentialAnswer, LookupCredential, SigningKey};
+use nv_stx_s3::adapter::ParsedRequest;
+use nv_stx_scenarios::sigv4::{Credentials, Payload, Request, SigningParams, UriMode, sign};
+use nv_stx_types::generation::{CredentialGeneration, TimePolicyGeneration};
+use nv_stx_types::id::{
+    CredentialId, EndpointId, NamespaceId, NamespaceProfileId, NodeId, PrincipalId, RequestKind,
+    TenantId,
+};
+use nv_stx_types::{ArtifactDigest, CredentialRef, NamespaceScope};
+use tokio::io::{AsyncReadExt as _, AsyncWriteExt as _};
+use tokio::net::{TcpListener, TcpStream};
+
+use super::double::{self, Cred, CredState, Double, Sel};
+use super::*;
+use crate::serve::gate::{Gate, Limits};
+use crate::serve::respond::Entropy;
+use crate::serve::tests::{NAME, acceptor, connector, name};
+use crate::session::tests::acceptor::{Script, StorageId};
+use crate::session::tests::{case, with_streams};
+
+const T: [u8; 16] = [0x11; 16];
+/// The namespace the endpoint binds.
+const A: [u8; 16] = [0x22; 16];
+/// Another namespace of the same tenant.
+const B: [u8; 16] = [0x23; 16];
+const EP: [u8; 16] = [0x31; 16];
+const OWNER: [u8; 16] = [0x51; 16];
+const OTHER: [u8; 16] = [0x52; 16];
+const REGION: &str = "us-east-1";
+const OWNER_KEY: &str = "AKIDBEDOWNER0000001";
+const OTHER_KEY: &str = "AKIDBEDOTHER0000001";
+const UNKNOWN_KEY: &str = "AKIDBEDUNKNOWN00001";
+const REVOKED_KEY: &str = "AKIDBEDREVOKED00001";
+const SECRET: &str = "bed-owner-secret-key-0001";
+const OTHER_SECRET: &str = "bed-other-secret-key-0001";
+
+fn creds() -> Vec<Cred> {
+    let c = |akid: &str, secret: &str, principal, state| Cred {
+        akid: akid.into(),
+        secret: secret.into(),
+        principal,
+        namespace: A,
+        state,
+    };
+    vec![
+        c(OWNER_KEY, SECRET, OWNER, CredState::Active),
+        c(OTHER_KEY, OTHER_SECRET, OTHER, CredState::Active),
+        c(REVOKED_KEY, SECRET, OWNER, CredState::Revoked),
+    ]
+}
+
+/// `own` in A (the caller's), `b` in B only (owned by the caller there too).
+fn buckets() -> Vec<([u8; 16], Vec<u8>, [u8; 16])> {
+    vec![(A, b"own".to_vec(), OWNER), (B, b"b".to_vec(), OWNER)]
+}
+
+fn world() -> Double {
+    Double::new(creds(), buckets())
+}
+
+/// The endpoint file text binding `alias` to namespace `ns` (the format of `endpoint.rs`).
+fn endpoint_file(alias: &str, ns: [u8; 16]) -> String {
+    format!(
+        "# a bed endpoint\nschema = \"nv-stx.lb-endpoints.v1\"\n\n[[endpoint]]\nalias = \"{alias}\"\nendpoint = \"{}\"\n\
+         generation = 1\ntenant = \"{}\"\nnamespace = \"{}\"\nsigning_region = \"{REGION}\"\nstate = \"active\"\n\
+         profile_id = \"{}\"\nprofile_version = 1\npolicy_generation = 4\nnamespace_epoch = 2\nstorage_format_version = 1\n",
+        EndpointId::from_bytes(EP).unwrap(),
+        TenantId::from_bytes(T).unwrap(),
+        NamespaceId::from_bytes(ns).unwrap(),
+        NamespaceProfileId::from_bytes([0x33; 16]).unwrap(),
+    )
+}
+
+fn directory(alias: &str) -> EndpointDirectory {
+    EndpointDirectory::parse(&endpoint_file(alias, A)).expect("the fixture directory")
+}
+
+fn node() -> NodeId {
+    NodeId::from_bytes([0x5A; 16]).unwrap()
+}
+
+/// Days since the epoch as (year, month, day) (H. Hinnant's civil_from_days).
+fn civil(days: i64) -> (i64, u32, u32) {
+    let z = days + 719_468;
+    let era = z.div_euclid(146_097);
+    let doe = z.rem_euclid(146_097);
+    let yoe = (doe - doe / 1460 + doe / 36_524 - doe / 146_096) / 365;
+    let doy = doe - (365 * yoe + yoe / 4 - yoe / 100);
+    let mp = (5 * doy + 2) / 153;
+    let d = u32::try_from(doy - (153 * mp + 2) / 5 + 1).unwrap();
+    let m = u32::try_from(if mp < 10 { mp + 3 } else { mp - 9 }).unwrap();
+    (yoe + era * 400 + i64::from(m <= 2), m, d)
+}
+
+/// `x-amz-date` of the host clock now plus `offset_ms`.
+fn amz_date(offset_ms: i64) -> String {
+    let ms = i64::try_from(crate::admission::system_now_ms().unwrap()).unwrap() + offset_ms;
+    let s = ms.div_euclid(1000);
+    let (y, mo, d) = civil(s.div_euclid(86_400));
+    let t = s.rem_euclid(86_400);
+    format!(
+        "{y:04}{mo:02}{d:02}T{:02}{:02}{:02}Z",
+        t / 3600,
+        t / 60 % 60,
+        t % 60
+    )
+}
+
+/// A request head signed by the independent client signer for `akid`/`secret` at host-clock time + `offset_ms`.
+#[allow(clippy::too_many_arguments)]
+fn signed_at(
+    method: &'static str,
+    host: &str,
+    path: &str,
+    extra: &[(&str, &str)],
+    akid: &str,
+    secret: &str,
+    offset_ms: i64,
+) -> Vec<u8> {
+    let mut headers: Vec<(String, String)> = vec![("host".into(), host.into())];
+    headers.extend(
+        extra
+            .iter()
+            .map(|(n, v)| ((*n).to_owned(), (*v).to_owned())),
+    );
+    let date = amz_date(offset_ms);
+    let s = sign(
+        &Request {
+            method,
+            path,
+            query: "",
+            headers: &headers,
+            payload: Payload::Unsigned,
+        },
+        &SigningParams {
+            region: REGION,
+            service: "s3",
+            amz_date: &date,
+            uri_mode: UriMode::S3,
+            content_sha256_header: true,
+            omit_session_token: false,
+        },
+        &Credentials::new(akid, secret),
+    )
+    .expect("signed");
+    let wire_path = s.canonical_request.split('\n').nth(1).unwrap().to_owned();
+    let mut b = format!("{method} {wire_path} HTTP/1.1\r\n").into_bytes();
+    for (n, v) in headers.iter().chain(s.added_headers.iter()) {
+        b.extend_from_slice(format!("{n}: {v}\r\n").as_bytes());
+    }
+    b.extend_from_slice(format!("Authorization: {}\r\n\r\n", s.authorization_header).as_bytes());
+    b
+}
+
+fn signed(method: &'static str, path: &str, extra: &[(&str, &str)]) -> Vec<u8> {
+    signed_at(method, NAME, path, extra, OWNER_KEY, SECRET, 0)
+}
+
+fn get_own() -> Vec<u8> {
+    signed("GET", "/own/k", &[])
+}
+
+fn mint() -> RequestId {
+    nv_stx_kernel::ids::mint::<nv_stx_kernel::ids::Lb, RequestKind>(&mut Entropy::new()).unwrap()
+}
+
+fn facts(sni: &str) -> ConnFacts {
+    ConnFacts {
+        sni: sni.to_owned(),
+        source: SourceAddr::V4([127, 0, 0, 1], 40_000),
+        resumed: false,
+    }
+}
+
+fn pipeline(
+    dir: EndpointDirectory,
+    clock: bool,
+    client: crate::session::streams::Client,
+) -> Pipeline {
+    Pipeline {
+        adapter: Cp021Adapter::new(ArtifactDigest([7; 32]), NonZeroU64::MIN),
+        endpoints: dir,
+        clock: clock.then(|| BedClock::admit("dev-bed", node()).expect("the bed clock")),
+        meta: MetaClient::new(client),
+        keys: LbSigningKeyProvider::new(authn::CacheOnly, BoottimeClock),
+        config_generation: NonZeroU64::new(3).unwrap(),
+    }
+}
+
+fn script(s: &StorageId, d: &Arc<Double>) -> Script {
+    let d = Arc::clone(d);
+    let mut sc = Script::meta(s, Vec::new());
+    sc.policy_state = true;
+    sc.responder = Some(Arc::new(
+        move |seen: &crate::session::tests::acceptor::MetaSeen, _| {
+            d.respond(seen.method, &seen.namespace, &seen.body)
+        },
+    ));
+    sc
+}
+
+/// The answers to `reqs` (SNI, head), in order, on one pipeline over a real session served by `d`.
+fn answers(
+    tag: &str,
+    d: Double,
+    dir: EndpointDirectory,
+    clock: bool,
+    reqs: Vec<(&str, Vec<u8>)>,
+) -> (Vec<Answer>, Arc<Double>) {
+    let d = Arc::new(d);
+    let (c, storage) = case(tag);
+    let sc = script(&storage, &d);
+    let (out, _, _) = with_streams(&c, storage, sc, async move |client| {
+        let p = pipeline(dir, clock, client);
+        let mut out = Vec::new();
+        for (sni, head) in reqs {
+            let deadline = Deadline::after(Instant::now(), Duration::from_secs(5));
+            out.push(p.answer(&facts(sni), &head, mint(), deadline).await);
+        }
+        out
+    });
+    (out, d)
+}
+
+fn one(tag: &str, d: Double, head: Vec<u8>) -> (Answer, Arc<Double>) {
+    let (mut a, d) = answers(tag, d, directory(NAME), true, vec![(NAME, head)]);
+    (a.remove(0), d)
+}
+
+/// The `<Code>` of a rendered error body ("" for none).
+fn s3_code(a: &Answer) -> String {
+    let b = String::from_utf8(a.response.body.clone()).unwrap();
+    b.split_once("<Code>")
+        .and_then(|(_, r)| r.split_once("</Code>"))
+        .map(|(c, _)| c.to_owned())
+        .unwrap_or_default()
+}
+
+fn message(a: &Answer) -> String {
+    let b = String::from_utf8(a.response.body.clone()).unwrap();
+    b.split_once("<Message>")
+        .and_then(|(_, r)| r.split_once("</Message>"))
+        .map(|(c, _)| c.to_owned())
+        .unwrap_or_default()
+}
+
+/// The response's wire bytes with its request id replaced, for byte comparisons of two responses.
+fn masked(a: &Answer) -> Vec<u8> {
+    let id = a
+        .response
+        .headers
+        .iter()
+        .find(|(n, _)| *n == "x-amz-request-id")
+        .map(|(_, v)| v.clone())
+        .expect("x-amz-request-id");
+    let bytes = render::frame(&a.response, a.head_only, !a.keep_alive);
+    String::from_utf8(bytes)
+        .unwrap()
+        .replace(&id, "rq_X")
+        .into_bytes()
+}
+
+fn authorized(a: &Answer) -> bool {
+    a.stage == Stage::Authorized
+        && a.response.status == 503
+        && a.code == nv_stx_errors::dep::DEP_NOT_READY
+        && s3_code(a) == "ServiceUnavailable"
+}
+
+fn assert_authorized(a: &Answer, what: &str) {
+    assert!(
+        authorized(a),
+        "PRESERVE {what}: authorized (503 DEP_NOT_READY), got {} {:?} {} {:?}",
+        a.response.status,
+        a.stage,
+        s3_code(a),
+        a.code.name()
+    );
+}
+
+fn assert_refused(a: &Answer, status: u16, code: &str, what: &str) {
+    assert_eq!(
+        (a.response.status, s3_code(a).as_str()),
+        (status, code),
+        "DENY {what}: stage {:?}, err {:?}",
+        a.stage,
+        a.code.name()
+    );
+}
+
+// ---- authentication ---------------------------------------------------------------------------------------------
+
+#[test]
+fn ct_s3_50_a_wrong_signature_is_403_and_the_right_one_is_authorized() {
+    let bad = signed_at("GET", NAME, "/own/k", &[], OWNER_KEY, "not-the-secret", 0);
+    let (a, d) = answers(
+        "p-sig",
+        world(),
+        directory(NAME),
+        true,
+        vec![(NAME, bad), (NAME, get_own())],
+    );
+    assert_refused(&a[0], 403, "SignatureDoesNotMatch", "a wrong signature");
+    assert_eq!(a[0].stage, Stage::Authn);
+    assert_authorized(&a[1], "the same request signed right");
+    // the mismatch refetched once (2 lookups), the good request was answered from the cache it refilled
+    assert_eq!(d.calls(double::LOOKUP_CREDENTIAL), 2);
+}
+
+#[test]
+fn ct_s3_50_unknown_and_revoked_keys_render_alike_and_an_active_key_is_authorized() {
+    let unknown = signed_at("GET", NAME, "/own/k", &[], UNKNOWN_KEY, SECRET, 0);
+    let revoked = signed_at("GET", NAME, "/own/k", &[], REVOKED_KEY, SECRET, 0);
+    let (a, _) = answers(
+        "p-keys",
+        world(),
+        directory(NAME),
+        true,
+        vec![(NAME, unknown), (NAME, revoked), (NAME, get_own())],
+    );
+    assert_refused(&a[0], 403, "InvalidAccessKeyId", "an unknown key");
+    assert_refused(&a[1], 403, "InvalidAccessKeyId", "a revoked key");
+    // SEAM-14 INV-AUZ-31: byte for byte the same response but for the request id
+    assert_eq!(masked(&a[0]), masked(&a[1]));
+    assert_authorized(&a[2], "an active key");
+}
+
+#[test]
+fn ct_s3_50_no_authorization_is_403_access_denied_and_signed_is_authorized() {
+    let anon = format!("GET /own/k HTTP/1.1\r\nHost: {NAME}\r\n\r\n").into_bytes();
+    let (a, d) = answers(
+        "p-anon",
+        world(),
+        directory(NAME),
+        true,
+        vec![(NAME, anon), (NAME, get_own())],
+    );
+    assert_refused(&a[0], 403, "AccessDenied", "no Authorization (OD-S3-07)");
+    assert!(!a[0].keep_alive, "a head that failed parse_head closes");
+    assert_authorized(&a[1], "signed");
+    assert_eq!(
+        d.calls(double::LOOKUP_CREDENTIAL),
+        1,
+        "the anonymous request looked nothing up"
+    );
+}
+
+#[test]
+fn ct_s3_50_an_unsigned_nv_stx_header_is_refused_before_any_lookup() {
+    let mut unsigned = get_own();
+    // an x-nv-stx-* header outside SignedHeaders, added after signing
+    let at = unsigned.len() - 2;
+    unsigned.splice(at..at, b"x-nv-stx-lock-token: abc\r\n".iter().copied());
+    let (a, d) = one("p-unsigned", world(), unsigned);
+    assert_refused(&a, 400, "InvalidRequest", "an unsigned x-nv-stx-* header");
+    assert_eq!(
+        d.calls(double::LOOKUP_CREDENTIAL),
+        0,
+        "refused before any lookup"
+    );
+    let (a, _) = one("p-unsigned-ok", world(), get_own());
+    assert_authorized(&a, "no unsigned authority header");
+}
+
+#[test]
+fn ct_s3_50_host_must_equal_sni() {
+    let other = signed_at(
+        "GET",
+        "other.bed.invalid",
+        "/own/k",
+        &[],
+        OWNER_KEY,
+        SECRET,
+        0,
+    );
+    let (a, d) = answers(
+        "p-host",
+        world(),
+        directory(NAME),
+        true,
+        vec![(NAME, other), (NAME, get_own())],
+    );
+    assert_refused(&a[0], 421, "MisdirectedRequest", "Host other than SNI");
+    assert_authorized(&a[1], "Host equal to SNI");
+    assert_eq!(d.calls(double::LOOKUP_CREDENTIAL), 1);
+}
+
+#[test]
+fn ct_s3_50_an_sni_no_alias_matches_is_421_with_no_lookup() {
+    // the leaf covers NAME; the directory binds only another alias
+    let (a, d) = answers(
+        "p-alias",
+        world(),
+        directory("other.bed.invalid"),
+        true,
+        vec![(NAME, get_own())],
+    );
+    assert_refused(&a[0], 421, "MisdirectedRequest", "no alias for the SNI");
+    assert_eq!(a[0].stage, Stage::Endpoint);
+    assert!(d.seen.lock().unwrap().is_empty(), "no META call");
+    let (a, _) = one("p-alias-ok", world(), get_own());
+    assert_authorized(&a, "the alias");
+}
+
+#[test]
+fn ct_s3_50_the_skew_bound_is_checked_before_any_lookup() {
+    let skewed = signed_at("GET", NAME, "/own/k", &[], OWNER_KEY, SECRET, 16 * 60_000);
+    let (a, d) = one("p-skew", world(), skewed);
+    assert_refused(&a, 403, "RequestTimeTooSkewed", "16 min ahead");
+    assert_eq!(d.calls(double::LOOKUP_CREDENTIAL), 0);
+    let near = signed_at("GET", NAME, "/own/k", &[], OWNER_KEY, SECRET, 14 * 60_000);
+    let (a, _) = one("p-skew-ok", world(), near);
+    assert_authorized(&a, "14 min ahead");
+}
+
+#[test]
+fn ct_s3_50_no_qualified_time_is_503_and_the_bed_clock_authorizes() {
+    let (a, d) = answers(
+        "p-clock",
+        world(),
+        directory(NAME),
+        false,
+        vec![(NAME, get_own())],
+    );
+    assert_eq!(a[0].response.status, 503);
+    assert_eq!(
+        a[0].code,
+        auz::AUZ_TIME_UNTRUSTED,
+        "SEAM-07 §3.6.3: no admitted time source"
+    );
+    assert!(!authorized(&a[0]), "never the authorized answer");
+    assert_ne!(message(&a[0]), "", "a message");
+    assert!(d.seen.lock().unwrap().is_empty());
+    let (a, _) = one("p-clock-ok", world(), get_own());
+    assert_authorized(&a, "Some(BedClock)");
+}
+
+#[test]
+fn ct_s3_50_delete_object_is_501_before_any_lookup() {
+    let del = signed("DELETE", "/own/k", &[]);
+    let (a, d) = one("p-del", world(), del);
+    assert_refused(&a, 501, "NotImplemented", "DeleteObject");
+    assert_eq!(a.stage, Stage::OpGate);
+    assert!(d.seen.lock().unwrap().is_empty(), "no META call");
+    let (a, _) = one("p-del-ok", world(), get_own());
+    assert_authorized(&a, "GetObject");
+}
+
+// ---- authorization ----------------------------------------------------------------------------------------------
+
+#[test]
+fn ct_s3_50_a_non_owner_is_denied_and_the_owner_is_authorized() {
+    let other = signed_at("GET", NAME, "/own/k", &[], OTHER_KEY, OTHER_SECRET, 0);
+    let (a, _) = answers(
+        "p-owner",
+        world(),
+        directory(NAME),
+        true,
+        vec![(NAME, other), (NAME, get_own())],
+    );
+    assert_refused(&a[0], 403, "AccessDenied", "a non-owner principal");
+    assert_eq!(a[0].code, auz::AUZ_DENIED);
+    assert_authorized(&a[1], "the bucket owner");
+}
+
+#[test]
+fn ct_s3_50_another_namespaces_bucket_is_an_absent_bucket() {
+    // `b` exists only in B (owned by the caller there); the lb is bound to A by SNI, so `b` is absent here, byte for byte
+    // as a bucket that exists nowhere; `own` (in A) is authorized. Every envelope carries A.
+    let (a, d) = answers(
+        "p-foreign",
+        world(),
+        directory(NAME),
+        true,
+        vec![
+            (NAME, signed("GET", "/b/k", &[])),
+            (NAME, signed("GET", "/nowhere/k", &[])),
+            (NAME, get_own()),
+        ],
+    );
+    assert_eq!(a[0].code, err::ERR_CONCEALED_NOT_FOUND);
+    assert_eq!(a[0].response.status, 404);
+    assert_eq!(
+        masked(&a[0]),
+        masked(&a[1]),
+        "a foreign bucket answers as an absent one"
+    );
+    assert_authorized(&a[2], "own bucket");
+    let seen = d.namespaces();
+    assert!(!seen.is_empty());
+    assert!(
+        seen.iter().all(|n| n.as_slice() == A),
+        "every envelope binds A: {seen:?}"
+    );
+}
+
+#[test]
+fn ct_s3_50_service_not_assigned_is_retried_exactly_once() {
+    let mut twice = world();
+    twice.policy_codes = vec![auz::AUZ_SERVICE_NOT_ASSIGNED, auz::AUZ_SERVICE_NOT_ASSIGNED];
+    let (a, d) = one("p-sna2", twice, get_own());
+    assert_refused(&a, 403, "AccessDenied", "AUZ_SERVICE_NOT_ASSIGNED twice");
+    assert_eq!(d.calls(double::READ_POLICY_STATE), 2, "exactly two reads");
+    let mut once = world();
+    once.policy_codes = vec![auz::AUZ_SERVICE_NOT_ASSIGNED];
+    let (a, d) = one("p-sna1", once, get_own());
+    assert_authorized(&a, "once, then OK");
+    assert_eq!(d.calls(double::READ_POLICY_STATE), 2, "exactly two reads");
+}
+
+#[test]
+fn ct_s3_50_a_selected_or_missing_evaluator_is_never_owner_only() {
+    let mut provider = world();
+    provider.selection = Sel::Provider;
+    let (a, _) = one("p-sel", provider, get_own());
+    assert_eq!(
+        (a.response.status, a.code),
+        (503, auz::AUZ_EVALUATOR_UNAVAILABLE)
+    );
+    let mut missing = world();
+    missing.selection = Sel::Missing;
+    let (a, _) = one("p-sel-missing", missing, get_own());
+    assert_eq!(
+        (a.response.status, a.code),
+        (503, auz::AUZ_PROVIDER_UNAVAILABLE),
+        "no field 6: malformed"
+    );
+    // PRESERVE: explicit none is owner-only, which decides both ways (the owner row above)
+    let (a, _) = one("p-sel-none", world(), get_own());
+    assert_authorized(&a, "explicit none, the owner");
+}
+
+#[test]
+fn the_evaluator_mapping_never_falls_back_to_owner_only() {
+    let code = |r: Result<_, _>| authz::evaluator_for(r).err();
+    assert_eq!(
+        code(Err(ChoiceError::SelectionMissing)),
+        Some(auz::AUZ_EVALUATOR_UNAVAILABLE)
+    );
+    assert_eq!(
+        code(Err(ChoiceError::ProviderUnavailable)),
+        Some(auz::AUZ_EVALUATOR_UNAVAILABLE)
+    );
+    assert_eq!(
+        code(Err(ChoiceError::SelectionInvalid(
+            nv_stx_types::DomainError::MalformedEncoding
+        ))),
+        Some(err::ERR_INTERNAL)
+    );
+    assert!(authz::evaluator_for(Ok(EvaluatorChoice::OwnerOnly)).is_ok());
+}
+
+#[test]
+fn the_op_gate_serves_exactly_what_cp021_normalizes() {
+    // SERVED against CP-021's normalize: a GetObject and a PutObject normalize; DeleteObject does not
+    assert_eq!(SERVED, [S3OperationId::GetObject, S3OperationId::PutObject]);
+    assert_eq!(
+        authz::action_of(S3OperationId::GetObject),
+        Some("s3:GetObject")
+    );
+    assert_eq!(
+        authz::action_of(S3OperationId::PutObject),
+        Some("s3:PutObject")
+    );
+    assert_eq!(authz::action_of(S3OperationId::DeleteObject), None);
+}
+
+// ---- framing --------------------------------------------------------------------------------------------------
+
+#[test]
+fn ct_s3_50_a_body_or_connection_close_ends_keep_alive() {
+    let (a, _) = answers(
+        "p-frame",
+        world(),
+        directory(NAME),
+        true,
+        vec![
+            (NAME, signed("PUT", "/own/k", &[("content-length", "5")])),
+            (
+                NAME,
+                signed("PUT", "/own/k", &[("transfer-encoding", "chunked")]),
+            ),
+            (NAME, signed("GET", "/own/k", &[("connection", "close")])),
+            (NAME, get_own()),
+            (NAME, signed("PUT", "/own/k", &[("content-length", "0")])),
+        ],
+    );
+    for (i, what) in ["Content-Length 5", "chunked", "Connection: close"]
+        .iter()
+        .enumerate()
+    {
+        assert_authorized(&a[i], what);
+        assert!(!a[i].keep_alive, "DENY: {what} closes");
+    }
+    assert!(
+        a[3].keep_alive,
+        "PRESERVE: a body-less GET keeps the connection"
+    );
+    assert!(
+        a[4].keep_alive,
+        "PRESERVE: an empty body keeps the connection"
+    );
+}
+
+// ---- the PinnedGrant and the refetch (authn.rs) ---------------------------------------------------------------
+
+/// The first reading 0 ns, every later one 5 s + 1 ns: an entry fetched at the first is stale at the second.
+struct Stepping(AtomicU64);
+impl MonotonicClock for Stepping {
+    fn boottime_ns(&self) -> u64 {
+        if self.0.fetch_add(1, Ordering::SeqCst) == 0 {
+            0
+        } else {
+            5_000_000_001
+        }
+    }
+}
+
+/// A C2 front answering the owner's key with each secret of `secrets` in turn (an `Err` a refusal).
+struct Scripted(std::sync::Mutex<Vec<Result<&'static str, nv_stx_errors::ErrorCode>>>);
+impl crate::signing::CredentialFetch for Scripted {
+    async fn fetch(
+        &self,
+        req: &LookupCredential,
+        _: &NamespaceScope,
+    ) -> Result<CredentialAnswer, NvStxError> {
+        let next = self.0.lock().unwrap().remove(0);
+        let secret = next.map_err(|c| NvStxError::builder(c).build())?;
+        Ok(CredentialAnswer {
+            k_signing: SigningKey::new(double::k_signing(
+                secret,
+                std::str::from_utf8(&req.date).unwrap(),
+                &req.region,
+            )),
+            credential: CredentialRef {
+                id: CredentialId::from_bytes(double::cred_id(OWNER_KEY)).unwrap(),
+                generation: CredentialGeneration::new(1).unwrap(),
+            },
+            principal: PrincipalId::from_bytes(OWNER).unwrap(),
+            namespace_id: NamespaceId::from_bytes(A).unwrap(),
+            restriction: None,
+            not_after_ms: double::NOT_AFTER_MS,
+        })
+    }
+}
+
+fn host_now() -> QualifiedNow {
+    let ms = i64::try_from(crate::admission::system_now_ms().unwrap()).unwrap();
+    QualifiedNow::new(
+        UnixMillis::from_millis(ms - 1_000),
+        UnixMillis::from_millis(ms + 1_000),
+        TimePolicyGeneration::new(1).unwrap(),
+        TimeEvidenceId::new(1).unwrap(),
+        node(),
+    )
+    .unwrap()
+}
+
+fn authenticate_with<C: MonotonicClock>(
+    clock: C,
+    fetch: &Scripted,
+) -> Result<nv_stx_s3::op::VerifiedRequestEvidence, S3Error> {
+    let dir = directory(NAME);
+    let ep = dir.lookup(NAME).unwrap().clone();
+    let adapter = Cp021Adapter::new(ArtifactDigest([7; 32]), NonZeroU64::MIN);
+    let head = get_own();
+    let ctx = ConnectionContext {
+        sni_host: NAME.as_bytes(),
+        endpoint_alias: ep.alias.as_bytes(),
+        endpoint: ep.binding,
+        signing_region: &ep.region,
+        state: ep.state,
+        transport: TransportFacts { resumed: false },
+        source: SourceAddr::V4([127, 0, 0, 1], 1),
+        request_id: mint(),
+    };
+    let p: ParsedRequest<'_> = adapter.parse_head(&ctx, &head).expect("parsed");
+    let keys = LbSigningKeyProvider::new(authn::CacheOnly, clock);
+    crate::session::tests::rt().block_on(authn::authenticate(
+        &adapter,
+        &keys,
+        fetch,
+        &p,
+        &ctx,
+        &host_now(),
+        Duration::from_secs(1),
+    ))
+}
+
+#[test]
+fn a_grant_aging_past_5_s_between_the_fetch_and_verify_still_verifies() {
+    // the grant is fetched at 0 ns and verify runs when the cache would call it stale (5 s + 1 ns): the pinned grant
+    // answers it, never the cache (which would miss and give a valid request ERR_INTERNAL)
+    let fetch = Scripted(std::sync::Mutex::new(vec![Ok(SECRET)]));
+    let ev = authenticate_with(Stepping(AtomicU64::new(0)), &fetch)
+        .expect("PRESERVE: verified with the pinned grant");
+    assert_eq!(ev.principal, PrincipalId::from_bytes(OWNER).unwrap());
+}
+
+#[test]
+fn a_mismatch_refetches_once_and_verifies_with_the_refetched_grant_or_its_refusal() {
+    // PRESERVE: the cached grant is an old secret's; the refetch returns the rotated one, which verifies
+    let rotated = Scripted(std::sync::Mutex::new(vec![Ok("an-old-secret"), Ok(SECRET)]));
+    assert!(
+        authenticate_with(BoottimeClock, &rotated).is_ok(),
+        "verified with the refetched grant"
+    );
+    // DENY: the refetch answers revoked: 403 InvalidAccessKeyId, never SignatureDoesNotMatch
+    let revoked = Scripted(std::sync::Mutex::new(vec![
+        Ok("an-old-secret"),
+        Err(auz::AUZ_CREDENTIAL_REVOKED),
+    ]));
+    let e = authenticate_with(BoottimeClock, &revoked).expect_err("refused");
+    assert_eq!(e.error().code(), auz::AUZ_CREDENTIAL_REVOKED);
+    // DENY: a second mismatch after the refetch is SignatureDoesNotMatch, with no third read
+    let wrong = Scripted(std::sync::Mutex::new(vec![
+        Ok("an-old-secret"),
+        Ok("still-wrong"),
+    ]));
+    let e = authenticate_with(BoottimeClock, &wrong).expect_err("refused");
+    assert_eq!(e.error().code(), nv_stx_errors::s3::S3_SIGNATURE_MISMATCH);
+    assert!(wrong.0.lock().unwrap().is_empty(), "exactly two reads");
+}
+
+// ---- the endpoint directory -----------------------------------------------------------------------------------
+
+#[test]
+fn the_endpoint_file_is_strict() {
+    let good = endpoint_file(NAME, A);
+    let d = EndpointDirectory::parse(&good).expect("PRESERVE: the fixture");
+    assert_eq!(d.len(), 1);
+    assert!(d.lookup(NAME).is_some());
+    assert!(d.lookup("LB.BED.INVALID").is_some(), "matched in lowercase");
+    assert!(
+        d.lookup(&format!("bucket.{NAME}")).is_some(),
+        "one label under the alias"
+    );
+    assert!(
+        d.lookup(&format!("a.b.{NAME}")).is_none(),
+        "two labels under it"
+    );
+    assert!(
+        d.lookup("xlb.bed.invalid").is_none(),
+        "a suffix that is no label boundary"
+    );
+    for (what, bad) in [
+        (
+            "no schema line",
+            good.replace("schema = \"nv-stx.lb-endpoints.v1\"\n", ""),
+        ),
+        (
+            "an unknown key",
+            good.replace("state = \"active\"", "state = \"active\"\nport = 443"),
+        ),
+        (
+            "a repeated key",
+            good.replace("generation = 1", "generation = 1\ngeneration = 2"),
+        ),
+        (
+            "a zero generation",
+            good.replace("generation = 1", "generation = 0"),
+        ),
+        (
+            "an inline comment",
+            good.replace("generation = 1", "generation = 1 # one"),
+        ),
+        ("an unknown state", good.replace("\"active\"", "\"live\"")),
+        (
+            "an id of another kind",
+            good.replace(
+                &EndpointId::from_bytes(EP).unwrap().to_string(),
+                &TenantId::from_bytes(T).unwrap().to_string(),
+            ),
+        ),
+        (
+            "a duplicate alias",
+            format!(
+                "{good}[[endpoint]]{}",
+                good.split_once("[[endpoint]]").unwrap().1
+            ),
+        ),
+    ] {
+        assert!(EndpointDirectory::parse(&bad).is_err(), "DENY: {what}");
+    }
+    // DENY: a non-dev trust domain refuses the file before it is read (OD-MD-29)
+    let p = std::env::temp_dir().join(format!("nvlb-ep-{}.toml", std::process::id()));
+    std::fs::write(&p, &good).unwrap();
+    assert!(EndpointDirectory::load(&p, "prod-x").is_err());
+    let _ = std::fs::remove_file(&p);
+}
+
+// ---- the connection loop (real TLS) ---------------------------------------------------------------------------
+
+/// One response read off `s`: its head and body (`Content-Length`, none for HEAD); `None` at EOF or a failed read.
+async fn response(
+    s: &mut tokio_rustls::client::TlsStream<TcpStream>,
+    head_only: bool,
+) -> Option<(String, Vec<u8>)> {
+    let mut head = Vec::new();
+    let mut b = [0u8; 1];
+    while !head.ends_with(b"\r\n\r\n") {
+        match tokio::time::timeout(Duration::from_secs(5), s.read(&mut b)).await {
+            Ok(Ok(1)) => head.push(b[0]),
+            _ => return None,
+        }
+    }
+    let head = String::from_utf8(head).unwrap();
+    let len = head
+        .lines()
+        .find_map(|l| l.strip_prefix("Content-Length: "))
+        .map_or(0, |v| v.trim().parse::<usize>().unwrap());
+    let mut body = vec![0u8; if head_only { 0 } else { len }];
+    s.read_exact(&mut body).await.ok()?;
+    Some((head, body))
+}
+
+/// A later request on a kept-alive connection reached the authorized stage: the 503 that keeps the connection, never
+/// a parse refusal (which closes) or nothing.
+fn assert_authorized_503(r: Option<&(String, Vec<u8>)>, what: &str) {
+    let Some((h, body)) = r else {
+        panic!("{what}: no response");
+    };
+    assert!(h.starts_with("HTTP/1.1 503 "), "{what}: {h}");
+    assert!(!h.contains("Connection: close"), "{what}: {h}");
+    // the authorized stage's 503 (SEAM-20's registered DEP_NOT_READY message), not another 503 (time, evaluator)
+    let want = nv_stx_errors::registry::lookup(nv_stx_errors::dep::DEP_NOT_READY)
+        .expect("registered")
+        .message();
+    let body = String::from_utf8_lossy(body);
+    assert!(
+        body.contains(&format!("<Message>{want}</Message>")),
+        "{what}: {body}"
+    );
+}
+
+fn request_id_of(head: &str) -> String {
+    head.lines()
+        .find_map(|l| l.strip_prefix("x-amz-request-id: "))
+        .expect("x-amz-request-id")
+        .to_owned()
+}
+
+/// Whether the connection ends with nothing more to read within 3 s.
+async fn closes(s: &mut tokio_rustls::client::TlsStream<TcpStream>) -> bool {
+    let mut b = [0u8; 64];
+    matches!(
+        tokio::time::timeout(Duration::from_secs(3), s.read(&mut b)).await,
+        Ok(Ok(0) | Err(_))
+    )
+}
+
+/// Runs `client` against one front-end connection served under `limits`, on a pipeline over `d`.
+fn over_tls<T>(
+    tag: &str,
+    d: Double,
+    limits: Limits,
+    client: impl AsyncFnOnce(tokio_rustls::client::TlsStream<TcpStream>) -> T,
+) -> (T, connection::ConnOutcome) {
+    let d = Arc::new(d);
+    let (c, storage) = case(tag);
+    let sc = script(&storage, &d);
+    let (out, _, _) = with_streams(&c, storage, sc, async move |session| {
+        let p = Arc::new(pipeline(directory(NAME), true, session));
+        let (acc, issuer) = acceptor();
+        let l = TcpListener::bind(SocketAddr::from((Ipv4Addr::LOCALHOST, 0)))
+            .await
+            .unwrap();
+        let addr = l.local_addr().unwrap();
+        let server = tokio::spawn(async move {
+            let (tcp, peer) = l.accept().await.unwrap();
+            let gate = Gate::new(limits);
+            let permit = gate.admit(peer.ip()).unwrap();
+            connection::connection(tcp, peer, acc, gate, limits, permit, Entropy::new(), p).await
+        });
+        let tcp = TcpStream::connect(addr).await.unwrap();
+        let s = connector(&issuer).connect(name(), tcp).await.expect("TLS");
+        let out = client(s).await;
+        (out, server.await.unwrap())
+    });
+    out
+}
+
+#[test]
+fn ct_s3_50_keep_alive_serves_pipelined_and_sequential_requests_with_their_own_ids() {
+    let ((ids, closed), o) = over_tls("t-keep", world(), Limits::s3(), async |mut s| {
+        // two body-less GETs pipelined in one write (one TLS record)
+        let mut two = get_own();
+        two.extend(get_own());
+        s.write_all(&two).await.unwrap();
+        let (h1, _) = response(&mut s, false).await.expect("the first");
+        let (h2, _) = response(&mut s, false).await.expect("the second");
+        // a third, sent after the two were read, with Connection: close
+        s.write_all(&signed("GET", "/own/k", &[("connection", "close")]))
+            .await
+            .unwrap();
+        let third = response(&mut s, false).await;
+        let closed = closes(&mut s).await;
+        ((h1, h2, third), closed)
+    });
+    let ((h1, h2, third), closed) = (ids, closed);
+    let Some((h3, _)) = third else {
+        panic!("the third: none; the connection ended {o:?}; h1 {h1}; h2 {h2}");
+    };
+    for h in [&h1, &h2, &h3] {
+        assert!(h.starts_with("HTTP/1.1 503 "), "{h}");
+    }
+    assert!(!h1.contains("Connection: close") && !h2.contains("Connection: close"));
+    assert!(h3.contains("Connection: close"), "{h3}");
+    let ids = [request_id_of(&h1), request_id_of(&h2), request_id_of(&h3)];
+    assert!(
+        ids[0] != ids[1] && ids[1] != ids[2] && ids[0] != ids[2],
+        "{ids:?}"
+    );
+    assert!(closed, "closed after Connection: close");
+    assert_eq!(
+        o,
+        connection::ConnOutcome::Closed {
+            requests: 3,
+            why: "not_keep_alive"
+        }
+    );
+}
+
+#[test]
+fn ct_s3_50_a_body_request_or_a_parse_failure_closes_after_its_response() {
+    for (tag, head) in [
+        (
+            "t-body",
+            signed("PUT", "/own/k", &[("content-length", "5")]),
+        ),
+        (
+            "t-chunked",
+            signed("PUT", "/own/k", &[("transfer-encoding", "chunked")]),
+        ),
+        (
+            "t-parse",
+            format!("GET /own/k HTTP/1.1\r\nHost: {NAME}\r\n\r\n").into_bytes(),
+        ),
+    ] {
+        let ((h, closed), _) = over_tls(tag, world(), Limits::s3(), async |mut s| {
+            s.write_all(&head).await.unwrap();
+            let (h, _) = response(&mut s, false).await.expect("a response");
+            (h, closes(&mut s).await)
+        });
+        assert!(h.contains("Connection: close"), "DENY {tag}: {h}");
+        assert!(closed, "DENY {tag}: closed after the response");
+    }
+}
+
+#[test]
+fn ct_s3_50_every_head_is_read_within_the_held_bytes_bound() {
+    let limits = Limits {
+        held_below: 4_096,
+        ..Limits::s3()
+    };
+    // DENY: the second head in one record of about 6 KiB: closed with nothing rendered
+    let pad = "p".repeat(6_000);
+    let ((first, second), o) = over_tls("t-held", world(), limits, async |mut s| {
+        s.write_all(&get_own()).await.unwrap();
+        let first = response(&mut s, false).await;
+        s.write_all(&signed("GET", "/own/k", &[("x-pad", &pad)]))
+            .await
+            .unwrap();
+        (first.is_some(), response(&mut s, false).await)
+    });
+    assert!(first, "harness: the first head is served under the bound");
+    assert!(second.is_none(), "DENY: no response to the second head");
+    assert_eq!(
+        o,
+        connection::ConnOutcome::Closed {
+            requests: 1,
+            why: "head_held_bytes"
+        }
+    );
+    // PRESERVE: a second head under the bound is served
+    let (second, _) = over_tls("t-held-ok", world(), limits, async |mut s| {
+        s.write_all(&get_own()).await.unwrap();
+        response(&mut s, false).await.expect("first");
+        s.write_all(&get_own()).await.unwrap();
+        response(&mut s, false).await
+    });
+    assert_authorized_503(second.as_ref(), "PRESERVE: the second head is served");
+}
+
+#[test]
+fn ct_s3_50_the_idle_deadline_closes_with_nothing_rendered() {
+    let limits = Limits {
+        idle: Duration::from_millis(300),
+        ..Limits::s3()
+    };
+    let (late, o) = over_tls("t-idle", world(), limits, async |mut s| {
+        s.write_all(&get_own()).await.unwrap();
+        response(&mut s, false).await.expect("first");
+        tokio::time::sleep(Duration::from_millis(900)).await;
+        let _ = s.write_all(&get_own()).await;
+        response(&mut s, false).await
+    });
+    assert!(
+        late.is_none(),
+        "DENY: nothing rendered after the idle deadline"
+    );
+    assert_eq!(
+        o,
+        connection::ConnOutcome::Closed {
+            requests: 1,
+            why: "idle_timeout"
+        }
+    );
+    let (early, _) = over_tls("t-idle-ok", world(), limits, async |mut s| {
+        s.write_all(&get_own()).await.unwrap();
+        response(&mut s, false).await.expect("first");
+        tokio::time::sleep(Duration::from_millis(50)).await;
+        s.write_all(&get_own()).await.unwrap();
+        response(&mut s, false).await
+    });
+    assert_authorized_503(
+        early.as_ref(),
+        "PRESERVE: a request inside the idle deadline is served",
+    );
+}
+
+#[test]
+fn ct_s3_50_the_request_cap_closes_after_its_last_request() {
+    let limits = Limits {
+        requests_per_connection: 3,
+        ..Limits::s3()
+    };
+    let ((heads, closed), o) = over_tls("t-cap", world(), limits, async |mut s| {
+        let mut heads = Vec::new();
+        for _ in 0..3 {
+            s.write_all(&get_own()).await.unwrap();
+            match response(&mut s, false).await {
+                Some((h, _)) => heads.push(h),
+                None => break,
+            }
+        }
+        let _ = s.write_all(&get_own()).await;
+        (heads, closes(&mut s).await)
+    });
+    assert_eq!(
+        heads.len(),
+        3,
+        "PRESERVE: 3 served; the connection ended {o:?}"
+    );
+    assert!(
+        !heads[0].contains("Connection: close") && !heads[1].contains("Connection: close"),
+        "PRESERVE"
+    );
+    assert!(
+        heads[2].contains("Connection: close"),
+        "the cap's last response says so"
+    );
+    assert!(closed, "DENY: request cap + 1 is never served");
+    assert_eq!(
+        o,
+        connection::ConnOutcome::Closed {
+            requests: 3,
+            why: "request_cap"
+        }
+    );
+}
+
+#[test]
+fn ct_s3_50_a_head_request_gets_no_body_and_keeps_the_connection() {
+    let ((h, next), _) = over_tls("t-head", world(), Limits::s3(), async |mut s| {
+        s.write_all(&signed("HEAD", "/own/k", &[])).await.unwrap();
+        let (h, body) = response(&mut s, true).await.expect("head");
+        assert!(body.is_empty());
+        s.write_all(&get_own()).await.unwrap();
+        (h, response(&mut s, false).await)
+    });
+    assert!(h.starts_with("HTTP/1.1 "), "{h}");
+    assert!(
+        !h.contains("Content-Length"),
+        "a HEAD error is the status alone: {h}"
+    );
+    assert_authorized_503(next.as_ref(), "the connection serves the next request");
+}
